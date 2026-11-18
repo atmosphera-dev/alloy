@@ -71,6 +71,32 @@ TEST(LinuxProtectionReportTest, SeparatesBoundaryLimitsAndUsernsRequirement) {
   EXPECT_NE((*fields)[4].find("not-OS-enforced"), std::string::npos);
 }
 
+TEST(LinuxProtectionReportTest, DevelopmentalUnavailableRequiresExplicitRouteAndNativeSandbox) {
+  const auto observed = ObservedSandbox();
+  EXPECT_FALSE(LinuxProtectionFields(0, observed));
+  EXPECT_FALSE(LinuxProtectionFields(1, observed, true));
+  EXPECT_FALSE(LinuxProtectionFields(2, observed, true));
+  EXPECT_FALSE(LinuxProtectionFields(4, observed, true));
+  auto fields = LinuxProtectionFields(0, observed, true);
+  ASSERT_TRUE(fields);
+  EXPECT_EQ((*fields)[0], "unavailable");
+  EXPECT_EQ((*fields)[2], "verified-tmpfs");
+  EXPECT_EQ((*fields)[1].find("landlock"), std::string::npos);
+  EXPECT_NE((*fields)[1].find("no-filesystem-enforcement"), std::string::npos);
+  EXPECT_NE((*fields)[4].find("filesystem-writes-not-denied"), std::string::npos);
+  auto missing = observed;
+  missing.observed = false;
+  EXPECT_FALSE(LinuxProtectionFields(0, missing, true));
+  missing = observed; missing.browser_nnp = false;
+  EXPECT_FALSE(LinuxProtectionFields(0, missing, true));
+  missing = observed; missing.renderer_seccomp = 0;
+  EXPECT_FALSE(LinuxProtectionFields(0, missing, true));
+  missing = observed; missing.renderer_capabilities = 1;
+  EXPECT_FALSE(LinuxProtectionFields(0, missing, true));
+  missing = observed; missing.route = "setuid";
+  EXPECT_FALSE(LinuxProtectionFields(0, missing, true));
+}
+
 TEST(LinuxLockLaunchTest, RemappingCannotClobberALaterSource) {
   int registration[2], remote[2];
   ASSERT_EQ(pipe2(registration, O_CLOEXEC), 0);

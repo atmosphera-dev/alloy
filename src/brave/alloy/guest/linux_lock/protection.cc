@@ -80,8 +80,9 @@ std::string LinuxUserNamespaceUnavailableReason() {
 }
 
 std::optional<std::array<std::string, 5>> LinuxProtectionFields(
-    int abi, const LinuxSandboxFacts& sandbox) {
-  if (abi < 3 || !sandbox.observed || !sandbox.browser_nnp ||
+    int abi, const LinuxSandboxFacts& sandbox, bool developmental_unavailable) {
+  if ((developmental_unavailable ? abi != 0 : abi < 3) ||
+      !sandbox.observed || !sandbox.browser_nnp ||
       !sandbox.renderer_nnp || sandbox.renderer_seccomp != 2 ||
       sandbox.renderer_capabilities ||
       sandbox.route != "userns")
@@ -89,9 +90,9 @@ std::optional<std::array<std::string, 5>> LinuxProtectionFields(
 
   base::DictValue coverage;
   coverage.Set("before_engine", true);
-  coverage.Set("browser", "landlock");
-  coverage.Set("ordinary_fork_exec", "inherited-landlock");
-  coverage.Set("zygote_forks", "inherited-landlock");
+  coverage.Set("browser", developmental_unavailable ? "unavailable" : "landlock");
+  coverage.Set("ordinary_fork_exec", developmental_unavailable ? "no-filesystem-enforcement" : "inherited-landlock");
+  coverage.Set("zygote_forks", developmental_unavailable ? "no-filesystem-enforcement" : "inherited-landlock");
   coverage.Set("runtime_supervision", "registered-native-entries-and-pidfds");
   coverage.Set("setuid_entry", "disabled-in-guest-mode");
   coverage.Set("flatpak_external_entries", "unavailable");
@@ -115,15 +116,15 @@ std::optional<std::array<std::string, 5>> LinuxProtectionFields(
   native.Set("renderer", std::move(renderer));
   native.Set("other_roles", "upstream-role-specific; no blanket-seccomp-claim");
   native.Set("setuid_helper", "never-used-in-guest-mode");
-  native.Set("oom_adjustment", "native-truncating-writes-refused; renderer-scores-inherited");
+  native.Set("oom_adjustment", developmental_unavailable ? "upstream-native" : "native-truncating-writes-refused; renderer-scores-inherited");
 
   base::DictValue limits;
-  limits.Set("backend", "landlock");
+  limits.Set("backend", developmental_unavailable ? "unavailable" : "landlock");
   limits.Set("abi", abi);
-  limits.Set("handled", "write,truncate,create,remove,rename,link; device-node-creation-denied-even-in-RAM");
-  limits.Set("procfs_exception", "WRITE_FILE across procfs, not per-PID; no truncate/create/remove grant");
+  limits.Set("handled", developmental_unavailable ? "none; filesystem-writes-not-denied; managed-writer-redirection-only" : "write,truncate,create,remove,rename,link; device-node-creation-denied-even-in-RAM");
+  limits.Set("procfs_exception", developmental_unavailable ? "not-restricted" : "WRITE_FILE across procfs, not per-PID; no truncate/create/remove grant");
   limits.Set("process_isolation", "not-isolated-from-other-same-user-processes; non-truncating-procfs-writes-can-change-their-oom-score,coredump-filter,clear_refs,sched,autogroup; private-process-view-planned-after-first-release");
-  limits.Set("device_exceptions", "/dev/null,/dev/random,/dev/urandom WRITE_FILE");
+  limits.Set("device_exceptions", developmental_unavailable ? "not-restricted" : "/dev/null,/dev/random,/dev/urandom WRITE_FILE");
   limits.Set("metadata_and_atime", "not-refused-by-Landlock");
   limits.Set("preopened_capabilities", "Landlock-does-not-revoke; bootstrap-closes-ungranted-FDs-and-replaces-stdio; exec-discards-old-mappings");
   limits.Set("setup_directory_capabilities", "supervisor-only; dropped-before-engine");
@@ -138,7 +139,7 @@ std::optional<std::array<std::string, 5>> LinuxProtectionFields(
   auto encoded_native = base::WriteJson(native);
   auto encoded_limits = base::WriteJson(limits);
   if (!encoded_coverage || !encoded_native || !encoded_limits) return std::nullopt;
-  return std::array<std::string, 5>{"data-writes-denied", std::move(*encoded_coverage),
+  return std::array<std::string, 5>{developmental_unavailable ? "unavailable" : "data-writes-denied", std::move(*encoded_coverage),
       "verified-tmpfs", std::move(*encoded_native), std::move(*encoded_limits)};
 }
 }  // namespace alloy::guest

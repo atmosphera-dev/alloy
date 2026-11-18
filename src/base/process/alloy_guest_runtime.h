@@ -25,6 +25,7 @@ struct alloy_guest_bootstrap_facts {
   unsigned int handles_closed;
   unsigned int inherited_nnp;
   unsigned int owns_browser_control;
+  unsigned int developmental_unavailable;
 };
 
 // Only the static bootstrap uses pre_engine=1. Registration succeeds only after

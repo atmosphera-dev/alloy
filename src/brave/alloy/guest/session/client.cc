@@ -651,7 +651,8 @@ class SessionImpl final : public AlloyGuestSession {
     std::unique_ptr<stream::ResourceLane> resources;
     std::string reason = "failed";
     StateChanged("STARTING");
-    bool launched = !core_->IsClosing() && LaunchSupervisor(&child);
+    bool launched = !core_->IsClosing() && LaunchSupervisor(&child,
+        settings_.developmental && settings_.required == Protection::kUnavailable);
     if (launched)
       core_->SetChannel(child.channel);
     if (launched)

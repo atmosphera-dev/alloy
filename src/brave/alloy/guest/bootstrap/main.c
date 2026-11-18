@@ -86,7 +86,8 @@ static int sanitize_environment(void) {
       "ALLOY_GUEST_RUNTIME", "ALLOY_GUEST_BOOTSTRAP", "GSETTINGS_BACKEND",
       "GIO_USE_VFS", "DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS", "NO_AT_BRIDGE",
        "MESA_SHADER_CACHE_DISABLE", "__GL_SHADER_DISK_CACHE",
-      "ALLOY_GUEST_SCRATCH_FD", "ALLOY_GUEST_LOCK_ABI", "ALLOY_GUEST_CEF_ROOT",
+       "ALLOY_GUEST_SCRATCH_FD", "ALLOY_GUEST_LOCK_ABI", "ALLOY_GUEST_CEF_ROOT",
+       "ALLOY_GUEST_DEVELOPMENTAL_UNAVAILABLE",
       "FONTCONFIG_FILE", "ALLOY_GUEST_PRESERVE_FDS",
       // Chromium's namespace_sandbox.cc sets these on its child launch. They
       // preserve its native boot/sandbox handshake, not app-supplied authority.
@@ -154,12 +155,23 @@ int main(int argc, char** argv) {
   // Landlock itself pins its grant; keeping an open directory in the engine
   // would bypass Chromium's chroot and fail its mandatory open-directory check.
   int needs_setup = !getenv("ALLOY_GUEST_LOCK_ABI");
-  if ((needs_setup && (!alloy_lock_writer_paths() || !alloy_lock_enforce())) ||
-      !alloy_lock_drop_setup_capability())
-    return 125;
+  const char* selected = getenv("ALLOY_GUEST_DEVELOPMENTAL_UNAVAILABLE");
+  int developmental = selected && !strcmp(selected, "1");
+  if (needs_setup) {
+    if (!alloy_lock_writer_paths()) return 125;
+    if (developmental) {
+      // Explicit app-selected absence of enforcement, not a failed-lock retry.
+      // Retain Chromium's no_new_privs/userns route and all runtime supervision.
+      if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
+          setenv("ALLOY_GUEST_LOCK_ABI", "0", 1)) return 125;
+    } else if (!alloy_lock_enforce()) {
+      return 125;
+    }
+  }
+  if (!alloy_lock_drop_setup_capability()) return 125;
   struct alloy_guest_bootstrap_facts facts = {
       ALLOY_GUEST_FACTS_MAGIC, getpid(), 1, 1,
-      inherited_nnp, !child};
+      inherited_nnp, !child, developmental};
   int facts_fd = (int)syscall(SYS_memfd_create, "alloy-bootstrap", MFD_ALLOW_SEALING);
   if (facts_fd < 0 || write(facts_fd, &facts, sizeof(facts)) != sizeof(facts) ||
       fcntl(facts_fd, F_ADD_SEALS,

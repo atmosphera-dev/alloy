@@ -516,15 +516,18 @@ int RunBrowser(const CefMainArgs& args) {
       (supported_features & ~kKnownFeatures))
     return 125;
   struct alloy_guest_bootstrap_facts facts = {};
+  const bool developmental = settings.developmental && settings.required == Protection::kUnavailable;
   if (pread(ALLOY_GUEST_FACTS_FD, &facts, sizeof(facts), 0) != sizeof(facts) ||
       facts.magic != ALLOY_GUEST_FACTS_MAGIC || facts.process != getpid() ||
       !facts.before_engine || !facts.handles_closed ||
+      facts.developmental_unavailable != static_cast<unsigned int>(developmental) ||
       fcntl(ALLOY_GUEST_LIVENESS_FD, F_GETOWN) != getpid())
     return 125;
   const char* scratch = getenv("ALLOY_GUEST_CEF_ROOT");
   const char* lock_abi = getenv("ALLOY_GUEST_LOCK_ABI");
   int abi = 0;
-  if (!scratch || !lock_abi || !base::StringToInt(lock_abi, &abi) || abi < 3 ||
+  if (!scratch || !lock_abi || !base::StringToInt(lock_abi, &abi) ||
+      (developmental ? abi != 0 : abi < 3) ||
       prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1)
     return 125;
   const std::string unavailable = LinuxUserNamespaceUnavailableReason();
@@ -592,7 +595,7 @@ int RunBrowser(const CefMainArgs& args) {
   report.bootstrap_before_engine = true;
   report.inherited_handles_closed = true;
   report.runtime_supervision = true;
-  report.filesystem = Protection::kDataWritesDenied;
+  report.filesystem = developmental ? Protection::kUnavailable : Protection::kDataWritesDenied;
   report.ram_scratch = true;
   ControlQueue outgoing;
   Envelope prepared;
@@ -716,7 +719,7 @@ int RunBrowser(const CefMainArgs& args) {
       }
     }
     if (!closing && preflight && preflight->done() && !prepared_queued) {
-      auto protection = LinuxProtectionFields(abi, preflight->facts());
+      auto protection = LinuxProtectionFields(abi, preflight->facts(), developmental);
       if (!protection || !PackFields({(*protection)[0], (*protection)[1], (*protection)[2],
               (*protection)[3], (*protection)[4], "1", "1", "1", std::to_string(features)},
               &prepared.payload) || !session.Prepared(report)) {

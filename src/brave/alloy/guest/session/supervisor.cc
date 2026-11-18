@@ -32,7 +32,7 @@ std::string BundledBootstrap() {
   return library.substr(0, separator + 1) + "alloy_guest_host";
 }
 
-bool LaunchSupervisor(Supervisor* child) {
+bool LaunchSupervisor(Supervisor* child, bool developmental_unavailable) {
   std::string bootstrap = BundledBootstrap();
   if (bootstrap.empty() || access(bootstrap.c_str(), X_OK))
     return false;
@@ -67,6 +67,9 @@ bool LaunchSupervisor(Supervisor* child) {
       "GSETTINGS_BACKEND=memory", "GIO_USE_VFS=local",
       "DBUS_SESSION_BUS_ADDRESS=disabled:", "NO_AT_BRIDGE=1",
       "MESA_SHADER_CACHE_DISABLE=true", "__GL_SHADER_DISK_CACHE=0"};
+  // Derived from both immutable settings, never copied from ambient app state.
+  environment.emplace_back(std::string("ALLOY_GUEST_DEVELOPMENTAL_UNAVAILABLE=") +
+                           (developmental_unavailable ? "1" : "0"));
   // Explicit native path inputs only. Never copy loader, plugin, graphics,
   // credential, desktop-bus, display or audio environment wholesale. M2 owns
   // verified RAM redirection; these inputs make no no-disk claim in M1.

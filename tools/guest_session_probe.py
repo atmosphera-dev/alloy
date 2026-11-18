@@ -277,7 +277,7 @@ def foundation(out, evidence, fixtures):
             fixtures.navigation_release.set()
             processes.close()
     with Client(out, evidence / 'lifecycle') as client:
-        report = client.start(policy='manual')
+        report = client.start(policy='manual', required='data-writes-denied')
         assert report['filesystem'] == 'data-writes-denied' and report['stream_available']
         assert not report['extensions_unavailable']
         client.send('create guest ' + fixtures.base + '/title/NOT_ADMITTED')

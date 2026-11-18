@@ -40,7 +40,7 @@ struct LinuxSandboxFacts {
 };
 // These are report values, not session policy or a second extension dispatcher.
 std::optional<std::array<std::string, 5>> LinuxProtectionFields(
-    int abi, const LinuxSandboxFacts& sandbox);
+    int abi, const LinuxSandboxFacts& sandbox, bool developmental_unavailable = false);
 }  // namespace alloy::guest
 #endif
 #endif

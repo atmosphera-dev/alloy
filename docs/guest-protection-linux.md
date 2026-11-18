@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
 # Linux guest protection
 
-Guest sessions require Landlock ABI 3 or newer, verified tmpfs scratch and
+Protected guest sessions require Landlock ABI 3 or newer, verified tmpfs scratch and
 Chromium's user-namespace sandbox. They never use `chrome-sandbox`, a setuid
 relay or `--no-sandbox`. Normal, non-guest Alloy retains its existing sandbox
 selection. The app inspects `OnPrepared` and explicitly accepts protection;
@@ -15,7 +15,37 @@ the domain; native runtime entries register kernel identities and liveness
 channels with the unprivileged supervisor. Writable app output handles are not
 part of this protocol. M3's one ordered extension route remains unchanged.
 
-## What the report means
+## Explicit developmental route
+
+Only settings with both `allow_developmental_unavailable=true` and required
+protection `"unavailable"` select the developmental route. The immutable
+settings determine the native launch choice; ambient app environment cannot
+opt in. Bootstrap skips Landlock on that route, but retains verified RAM writer
+paths, no_new_privs, ungranted-handle closure, the native userns sandbox and
+registered descendant supervision. Its sealed facts must match Hello settings
+before engine initialization. There is no automatic retry after enforcement
+failure, and no change to protected requests.
+
+PREPARED explicitly reports filesystem protection `"unavailable"`, ABI zero
+and no filesystem enforcement. The app must accept that report before any
+requested page is admitted. Managed writer redirection is not a write-denial
+boundary: arbitrary filesystem writes remain possible. Missing native sandbox
+support still refuses activation, including on this route.
+
+The route probe denies only Landlock ruleset creation in its test process
+lineage. It verifies explicit acceptance, an actual page response and owned
+teardown; missing opt-in, stronger requests and ambient-marker spoofing refuse.
+Run inside assigned DigitalOcean task `gm-m4` (`alloy-gm-m4`), workspace
+`/home/builder/work/alloy`, TMPDIR `/home/builder/work/tmp`:
+
+```sh
+python3 repo/tools/guest_developmental_probe.py --out src/out/Verify_Alloy --evidence evidence/guest-mode/m4/developmental-route-01
+```
+
+Require `GUEST_DEVELOPMENTAL_ROUTE_PASS`. This proves the developmental contract,
+not protected containment or GPU performance.
+
+## What the protected report means
 
 | # | Field | Meaning |
 |---|---|---|

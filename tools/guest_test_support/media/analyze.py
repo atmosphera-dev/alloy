@@ -1,0 +1,143 @@
+# SPDX-FileCopyrightText: 2026 Alex Indigo
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Inspect actual decoded recording and virtual display/audio-device samples."""
+from array import array
+import bisect
+import json
+from pathlib import Path
+import statistics
+import subprocess
+
+
+def rows(path):
+    with Path(path).open() as source:
+        return [json.loads(line) for line in source if line.strip()]
+
+
+def observed_flashes(pictures, audio_start, audio_end):
+    """Require audio coverage, never infer it from the last detected beep.
+
+    Pictures may outlive source PCM during close. Exclude only events outside
+    its independently measured half-open interval, not unmatched interior events.
+    """
+    assert audio_start < audio_end
+    found, excluded, previous = [], [], False
+    for time, flash in pictures:
+        if flash and not previous:
+            (found if audio_start <= time < audio_end else excluded).append(time)
+        previous = flash
+    return found, excluded
+
+
+def pulse_samples(samples, rate=48000, channels=1):
+    # Fixture pulses recur every two seconds. A one-second refractory interval
+    # groups a pulse's individual carrier cycles, not independent source events.
+    found, previous = [], -rate
+    for frame in range(0, len(samples) // channels):
+        if abs(samples[frame * channels]) > 0.12 and frame - previous >= rate:
+            found.append(frame)
+            previous = frame
+    return found
+
+
+def pair(video, audio, warmup=5):
+    assert video and audio, 'no decoded flash/beep observations'
+    origin = max(video[0], audio[0])
+    pairs = []
+    for flash in video:
+        if flash < origin + warmup:
+            continue
+        index = bisect.bisect_left(audio, flash)
+        candidates = audio[max(0, index - 1):index + 1]
+        if not candidates:
+            continue
+        beep = min(candidates, key=lambda point: abs(point - flash))
+        assert abs(beep - flash) < 0.5, ('unpaired flash', flash, beep)
+        pairs.append((flash, (flash - beep) * 1000000))
+    assert len(pairs) >= 3, pairs
+    width = min(10, max(1, len(pairs) // 4))
+    first = statistics.median(value for _, value in pairs[:width])
+    last = statistics.median(value for _, value in pairs[-width:])
+    return dict(pairs=len(pairs), max_abs_offset_us=max(abs(v) for _, v in pairs),
+        first_offset_us=first, last_offset_us=last, drift_change_us=last - first,
+        observed_span_seconds=pairs[-1][0] - pairs[0][0], offsets=pairs)
+
+
+def recording(root):
+    # Video owns its incoming picture timeline. Observe actual decoded PTS;
+    # neither frame index/60 nor audio's origin is the video's clock.
+    timing = json.loads(subprocess.check_output(['ffprobe', '-v', 'error',
+        '-select_streams', 'v:0', '-show_frames', '-show_entries',
+        'frame=best_effort_timestamp_time', '-of', 'json', str(root / 'recording.mkv')], timeout=1800))
+    video_times = [float(v['best_effort_timestamp_time']) for v in timing['frames']]
+    audio_timing = json.loads(subprocess.check_output(['ffprobe', '-v', 'error',
+        '-select_streams', 'a:0', '-show_entries', 'stream=start_time',
+        '-of', 'json', str(root / 'recording.mkv')], timeout=30))
+    audio_origin = float(audio_timing['streams'][0]['start_time'])
+    raw = subprocess.check_output(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(root / 'recording.mkv'),
+        '-map', '0:v:0', '-vf', 'crop=256:64:0:0,scale=32:8:flags=neighbor,format=gray',
+        '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1'], timeout=1800)
+    assert len(raw) % 256 == 0
+    assert len(video_times) == len(raw) // 256, 'decoded pixels/PTS count differs'
+    moments, numbers = [], []
+    for index in range(len(raw) // 256):
+        pixels = raw[index * 256:(index + 1) * 256]
+        bits = sum((int(pixels[bit] > 127) << bit) for bit in range(32))
+        if bits >> 24 == 0xa5:
+            numbers.append(bits & 0xffffff)
+        flash = pixels[6 * 32 + 2] > 200
+        moments.append((video_times[index], flash))
+    audio_bytes = subprocess.check_output(['ffmpeg', '-v', 'error', '-nostdin',
+        '-i', str(root / 'recording.mkv'), '-map', '0:a:0', '-f', 'f32le',
+        '-ac', '1', '-ar', '48000', 'pipe:1'], timeout=1800)
+    audio = array('f'); audio.frombytes(audio_bytes)
+    beeps = [audio_origin + frame / 48000 for frame in pulse_samples(audio)]
+    audio_end = audio_origin + len(audio) / 48000
+    flashes, excluded = observed_flashes(moments, audio_origin, audio_end)
+    return dict(unique_frames=len(set(numbers)), decoded_frames=len(raw) // 256,
+        audio_frames=len(audio), audio_observation_seconds=[audio_origin, audio_end],
+        excluded_unobserved_flashes=excluded, av=pair(flashes, beeps))
+
+
+def presentation(root):
+    pictures = rows(root / 'presented.jsonl')
+    state = json.loads((root / 'result.json').read_text())
+    source_start = state['audio_base_us']
+    source_end = source_start + state['audio_frames'] * 1000000 / 48000
+    references, excluded = observed_flashes(
+        [(v['reference_us'], v['flash']) for v in pictures], source_start, source_end)
+    selected = set(references)
+    flashes = [v['app_us'] / 1000000 for i, v in enumerate(pictures)
+        if v['flash'] and (i == 0 or not pictures[i-1]['flash']) and v['reference_us'] in selected]
+    timing = rows(root / 'monitor.jsonl')
+    samples = array('f'); samples.frombytes((root / 'monitor.f32').read_bytes())
+    beeps = []
+    indices = [row['first_sample'] for row in timing]
+    for sample in pulse_samples(samples, channels=2):
+        index = bisect.bisect_right(indices, sample) - 1
+        assert index >= 0
+        row = timing[index]
+        beeps.append((row['first_app_us'] + (sample - row['first_sample']) * 1000000 / 48000) / 1000000)
+    return dict(unique_frames=len({row['number'] for row in pictures if row['numbered']}),
+        ticks=len(pictures), source_audio_observation_us=[source_start, source_end],
+        excluded_unobserved_flash_references_us=excluded, av=pair(flashes, beeps))
+
+
+def input_latency(events, root):
+    pictures = rows(root / 'presented.jsonl')
+    clicks = [e for e in events if e['event'] == 'click-queued']
+    transitions, previous = [], False
+    for row in pictures:
+        if row['response'] != previous:
+            transitions.append(row['app_us'])
+        previous = row['response']
+    latencies = []
+    # The source-start click is not a response-toggle probe.
+    for click in clicks[1:]:
+        matches = [t for t in transitions if t >= click['capture_us']]
+        if matches:
+            latencies.append(matches[0] - click['capture_us'])
+    assert latencies, 'no app-presented input responses'
+    latencies.sort()
+    return dict(samples=len(latencies), p95_us=latencies[min(len(latencies) - 1, int(len(latencies) * .95))],
+                max_us=max(latencies), values=latencies)

@@ -1,0 +1,47 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// Standalone display-consumer proof. Runs only on the assigned cloud guest;
+// no browser, CEF, GPU emulation, audio or hardware acceptance is claimed.
+#include "brave/alloy/guest/media/reference_wayland.h"
+#include <cstdlib>
+#include <iostream>
+#include <time.h>
+int main(int argc, char** argv) {
+  if (argc != 3) return 2;
+  auto clock = [] {
+    timespec at{}; clock_gettime(CLOCK_MONOTONIC, &at);
+    return uint64_t(at.tv_sec) * 1000000 + at.tv_nsec / 1000;
+  };
+  const auto start = clock();
+  const auto duration = uint64_t(std::strtoul(argv[2], nullptr, 10)) * 1000000;
+  uint64_t previous = UINT64_MAX;
+  std::shared_ptr<alloy::reference::WindowPicture> picture;
+  alloy::reference::WaylandWindow window;
+  size_t count = 0;
+  auto select = [&]() -> std::shared_ptr<const alloy::reference::WindowPicture> {
+    const auto number = (clock() - start) * 60 / 1000000;
+    if (number == previous) return picture;
+    previous = number;
+    auto pixels = std::make_shared<std::vector<uint8_t>>(1920 * 1080 * 4, 0);
+    const uint32_t bits = 0xa5000000 | number;
+    for (int y = 0; y < 1080; ++y) for (int x = 0; x < 1920; ++x) {
+      const size_t at = (size_t(y) * 1920 + x) * 4;
+      uint8_t value = y < 8 && x < 256 ? ((bits >> (x / 8)) & 1) * 255 : 60;
+      (*pixels)[at] = (*pixels)[at + 1] = (*pixels)[at + 2] = value; (*pixels)[at + 3] = 255;
+    }
+    picture = std::make_shared<alloy::reference::WindowPicture>();
+    picture->width = 1920; picture->height = 1080; picture->stride = 1920 * 4;
+    picture->pixels = std::move(pixels); picture->reference_us = start + number * 1000000 / 60;
+    picture->ready_app_us = clock();
+    picture->fields = ",\"number\":" + std::to_string(number) + ",\"numbered\":true,\"reference_us\":" +
+        std::to_string(picture->reference_us);
+    return picture;
+  };
+  const bool ok = window.Run(argv[1], clock, select,
+      [&](const auto&, const auto&) { ++count; },
+      [](std::string event, std::string fields) {
+        std::cout << "{\"event\":\"" << event << "\"" << fields << "}\n";
+      }, [&] { return clock() - start >= duration; });
+  std::cout << "PROBE_END " << ok << " " << count << std::endl;
+  return ok && count > 0 ? 0 : 1;
+}

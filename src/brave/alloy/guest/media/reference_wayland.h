@@ -1,0 +1,39 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#ifndef BRAVE_ALLOY_GUEST_MEDIA_REFERENCE_WAYLAND_H_
+#define BRAVE_ALLOY_GUEST_MEDIA_REFERENCE_WAYLAND_H_
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+namespace alloy::reference {
+// App-only native display consumer. No guest, audio or recorder ownership.
+struct WindowPicture {
+  std::shared_ptr<const std::vector<uint8_t>> pixels;
+  int width = 0, height = 0;
+  size_t stride = 0;
+  uint64_t reference_us = 0, ready_app_us = 0;
+  std::string fields;
+};
+struct WindowPresentation {
+  uint64_t commit = 0, app_us = 0, raw_ns = 0;
+  uint32_t refresh_ns = 0, flags = 0;
+  uint64_t sequence = 0, mapping_uncertainty_us = 0;
+};
+class WaylandWindow {
+ public:
+  using Clock = std::function<uint64_t()>;
+  using Report = std::function<void(std::string, std::string)>;
+  using Select = std::function<std::shared_ptr<const WindowPicture>()>;
+  using Presented = std::function<void(const WindowPicture&, const WindowPresentation&)>;
+  WaylandWindow();
+  ~WaylandWindow();
+  bool Run(const std::string& root, Clock clock, Select select, Presented presented,
+           Report report, std::function<bool()> stop);
+ private:
+  class State;
+  std::unique_ptr<State> state_;
+};
+}  // namespace alloy::reference
+#endif

@@ -1,0 +1,690 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Alex Indigo
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""User-only ark acceptance. Validation and dry runs belong on gm-m4."""
+import argparse
+import ctypes
+import datetime
+import fcntl
+import functools
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import select
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import tempfile
+import time
+
+
+class RunFailure(RuntimeError):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise RunFailure(message)
+
+
+def save(path, value):
+    path.write_text(json.dumps(value, indent=2) + '\n')
+
+
+def sha256(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def verify_bundle(root):
+    require(root == root.resolve(), 'Use the real bundle directory, not a symlink.')
+    manifest = root / 'SHA256SUMS'
+    require(manifest.is_file(), 'The bundle manifest is missing. Ask for a fresh bundle.')
+    names = set()
+    for line in manifest.read_text().splitlines():
+        digest, name = line.split('  ', 1)
+        relative = Path(name)
+        require(re.fullmatch('[0-9a-f]{64}', digest) and not relative.is_absolute()
+                and '..' not in relative.parts and name not in names, 'Invalid bundle manifest.')
+        names.add(name)
+        path = root / relative
+        require(path.resolve().is_relative_to(root) and path.is_file(),
+                f'Missing bundle file: {name}. Runtime may have been cleaned up.')
+        require(sha256(path) == digest, f'Checksum mismatch: {name}. Do not run this bundle.')
+    require({'runtime/libcef.so', 'runtime/alloy_guest_host', 'runtime/alloy_guest_engine',
+             'runtime/alloy_guest_media_consumer', 'fixtures/source.mp4', 'fixtures/player.html',
+             'support/ark_media_test.py', 'run-ark-media-test', 'bundle.json'} <= names,
+            'The bundle manifest does not contain all required run inputs.')
+    metadata = json.loads((root / 'bundle.json').read_text())
+    require(metadata['configuration'] == 'Release_Alloy', 'This is not a Release bundle.')
+    return metadata
+
+
+def select_sink(sinks, codec_root=Path('/proc/asound')):
+    candidates = []
+    for sink in sinks:
+        properties = sink.get('properties', {})
+        card = str(properties.get('alsa.card', ''))
+        if not card.isdecimal() or 'analog-stereo' not in sink.get('name', ''):
+            continue
+        codecs = list((codec_root / ('card' + card)).glob('codec#*'))
+        if not any('Codec: Realtek ALC269VC' in path.read_text() for path in codecs):
+            continue
+        if not re.fullmatch(r'[a-zA-Z0-9_.:-]+', sink['name']):
+            continue
+        if sink.get('monitor_source_name') != sink['name'] + '.monitor':
+            continue
+        candidates.append(sink)
+    require(len(candidates) == 1,
+            'Need one available Realtek ALC269VC analog-stereo output. Select its analog profile in your normal audio settings, then retry.')
+    return candidates[0]
+
+
+def capture(command, timeout=30, **kwargs):
+    try:
+        return subprocess.check_output(command, stderr=subprocess.PIPE, timeout=timeout, **kwargs)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RunFailure(f'Cannot query {command[0]}: {error}') from error
+
+
+def verify_audio_route(pid, hardware):
+    env = dict(os.environ, PULSE_SERVER=hardware['audio_server'])
+    streams = json.loads(capture(['pactl', '--format=json', 'list', 'sink-inputs'], env=env))
+    ours = [stream for stream in streams if str(stream.get('properties', {}).get('application.process.id')) == str(pid)]
+    require(len(ours) == 1 and int(ours[0]['sink']) == int(hardware['sink']['index']),
+            'The reference app is not connected to the selected Realtek output. No virtual/default-device result will be accepted.')
+
+
+def wayland_session(env=None):
+    env = os.environ if env is None else env
+    display, runtime = env.get('WAYLAND_DISPLAY'), env.get('XDG_RUNTIME_DIR')
+    message = 'Run this from your niri desktop session.'
+    require(bool(display and runtime) and Path(runtime).is_absolute(), message)
+    path = Path(display) if Path(display).is_absolute() else Path(runtime) / display
+    try:
+        require(stat.S_ISSOCK(path.stat().st_mode), message)
+    except OSError as error:
+        raise RunFailure(message) from error
+    return dict(wayland_display=display, xdg_runtime_dir=runtime, wayland_socket=str(path))
+
+
+def preflight(root, metadata):
+    require(os.geteuid() != 0, 'Run this as your normal user, without sudo.')
+    require(socket.gethostname() == 'ark', 'This hardware acceptance bundle is for the user to run on ark.')
+    require(platform.machine() == 'x86_64', 'This bundle requires x86-64 Linux.')
+    session = wayland_session()
+    missing = [name for name in ('pactl', 'ffmpeg', 'ffprobe') if not shutil.which(name)]
+    require(not missing, 'Missing programs: ' + ', '.join(missing) + '. Install them before retrying; this script installs nothing.')
+    # x86-64 Landlock create_ruleset(NULL, 0, VERSION): query only, no policy changes.
+    libc = ctypes.CDLL(None, use_errno=True)
+    abi = libc.syscall(444, 0, 0, 1)
+    require(abi >= 3, 'Landlock ABI 3 or newer must be enabled. No developmental fallback will run.')
+    nodes = []
+    for entry in Path('/sys/class/drm').glob('renderD*'):
+        text = (entry / 'device/uevent').read_text()
+        node = Path('/dev/dri') / entry.name
+        if 'PCI_ID=8086:E212' in text and 'DRIVER=xe' in text and node.exists():
+            nodes.append(node)
+    require(len(nodes) == 1 and os.access(nodes[0], os.R_OK | os.W_OK),
+            'The Arc Pro B50 render node is missing or inaccessible to your user.')
+    server = os.environ.get('PULSE_SERVER') or 'unix:' + os.environ.get('XDG_RUNTIME_DIR', '') + '/pulse/native'
+    require(server.startswith('unix:/'), 'Use ark\'s local PipeWire/Pulse socket, not a remote audio server.')
+    pulse_socket = Path(server[5:])
+    require(pulse_socket.exists() and stat.S_ISSOCK(pulse_socket.stat().st_mode),
+            'Your local PipeWire/Pulse audio socket is unavailable. Run from your logged-in user session.')
+    pulse_env = dict(os.environ, PULSE_SERVER=server)
+    sinks = json.loads(capture(['pactl', '--format=json', 'list', 'sinks'], env=pulse_env))
+    sink = select_sink(sinks)
+    # Derived from PCM/monitor/mux copies, timing logs and the delivered fixture.
+    seconds = 60 + 1800 + 2 * 20
+    required = seconds * (48000 * 8 * 3 + 100 * 2048 + 60 * 2048) + 2 * (root / 'fixtures/source.mp4').stat().st_size
+    free = shutil.disk_usage(root).free
+    require(free >= required, f'Need about {required / 2**30:.1f} GiB free inside the bundle filesystem; only {free / 2**30:.1f} GiB is free.')
+    for name in ('alloy_guest_host', 'alloy_guest_engine', 'alloy_guest_media_consumer'):
+        require(os.access(root / 'runtime' / name, os.X_OK), f'Runtime file is not executable: {name}.')
+    return dict(landlock_abi=abi, gpu_node=str(nodes[0]), audio_server=server, sink=sink,
+                free_bytes=free, estimated_output_bytes=required, configuration=metadata['configuration'],
+                **session, display_route='existing-wayland-session', display_measurements={})
+
+
+def child_pids(parent):
+    result, pending = set(), [parent]
+    while pending:
+        pid = pending.pop()
+        for task in (Path('/proc') / str(pid) / 'task').glob('*'):
+            try:
+                children = (task / 'children').read_text().split()
+            except FileNotFoundError:
+                continue
+            for value in children:
+                child = int(value)
+                if child not in result:
+                    result.add(child)
+                    pending.append(child)
+    return result
+
+
+class ScratchTracker:
+    def __init__(self, parent, shm=Path('/dev/shm')):
+        self.parent, self.shm = parent, shm
+        self.before = self.entries()
+        self.owned = {}
+
+    def entries(self):
+        entries = {}
+        for path in self.shm.glob('alloy-guest-*'):
+            try:
+                info = path.lstat()
+                entries[str(path)] = dict(device=info.st_dev, inode=info.st_ino, uid=info.st_uid)
+            except FileNotFoundError:
+                continue
+        return entries
+
+    def observe(self):
+        for pid in child_pids(self.parent):
+            for fd in (Path('/proc') / str(pid) / 'fd').glob('*'):
+                try:
+                    target = Path(os.readlink(fd))
+                    if target.parent == self.shm and target.name.startswith('alloy-guest-'):
+                        info = fd.stat()
+                        self.owned[str(target)] = dict(device=info.st_dev, inode=info.st_ino, uid=info.st_uid, observed_pid=pid)
+                except (FileNotFoundError, PermissionError):
+                    continue
+
+    def finish(self):
+        after = self.entries()
+        leftovers = []
+        for path, identity in after.items():
+            owned = self.owned.get(path)
+            if owned and (identity['device'], identity['inode']) == (owned['device'], owned['inode']):
+                leftovers.append(dict(path=path, attribution='observed in an owned runtime process', **identity))
+            elif identity != self.before.get(path) and identity['uid'] == os.getuid():
+                # A fast startup failure may exit before its setup FD is observed.
+                # Do not claim these belong to us, delete them or silently pass.
+                leftovers.append(dict(path=path, attribution='new same-user entry; ownership unproven', **identity))
+        return dict(observed_owned=self.owned, leftovers=leftovers, passed=not leftovers,
+                    action='No RAM entries are deleted by this script; product cleanup owns its scratch.')
+
+
+def belongs_to(pid, parent):
+    seen = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        try:
+            text = (Path('/proc') / str(pid) / 'stat').read_text()
+        except (FileNotFoundError, PermissionError):
+            return False
+        pid = int(text[text.rfind(')') + 2:].split()[1])
+        if pid == parent:
+            return True
+    return False
+
+
+def cleanup_children():
+    # main() is a subreaper, so escaped/orphaned owned children return here.
+    handles = {}
+    start = time.monotonic()
+    try:
+        while True:
+            for pid, handle in list(handles.items()):
+                if select.select([handle], [], [], 0)[0]:
+                    os.close(handle)
+                    del handles[pid]
+            while True:
+                try:
+                    if not os.waitpid(-1, os.WNOHANG)[0]:
+                        break
+                except ChildProcessError:
+                    break
+            pending = child_pids(os.getpid())
+            if not pending:
+                return dict(passed=True, remaining_pids=[])
+            for pid in pending:
+                if pid not in handles:
+                    try:
+                        handle = os.pidfd_open(pid)
+                        # Pin identity, then establish ancestry before signalling.
+                        if not belongs_to(pid, os.getpid()) or select.select([handle], [], [], 0)[0]:
+                            os.close(handle)
+                            continue
+                        handles[pid] = handle
+                        signal.pidfd_send_signal(handle, signal.SIGTERM)
+                    except ProcessLookupError:
+                        continue
+                if time.monotonic() - start >= 5:
+                    try:
+                        signal.pidfd_send_signal(handles[pid], signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            if time.monotonic() - start >= 15:
+                return dict(passed=False, remaining_pids=sorted(child_pids(os.getpid())))
+            select.select(list(handles.values()), [], [], .05)
+    finally:
+        for handle in handles.values():
+            os.close(handle)
+
+
+def environment(root, runtime, audio):
+    require(root.is_dir() and root == root.resolve(), 'Invalid private runtime directory.')
+    env = dict(os.environ)
+    for key in ('DISPLAY', 'WAYLAND_SOCKET', 'LD_PRELOAD', 'LD_AUDIT',
+                'ALLOY_GUEST_RUNTIME', 'ALLOY_GUEST_BOOTSTRAP', 'ALLOY_GUEST_DEVELOPMENTAL_UNAVAILABLE'):
+        env.pop(key, None)
+    for name, leaf in [('HOME', 'home'), ('TMPDIR', 'tmp'), ('XDG_CONFIG_HOME', 'config'),
+                       ('XDG_CACHE_HOME', 'cache'), ('XDG_DATA_HOME', 'data'),
+                       ('XDG_STATE_HOME', 'state')]:
+        path = root / leaf
+        path.mkdir(mode=0o700)
+        env[name] = str(path)
+    # The compositor connection uses the user's original session, not a private
+    # runtime directory. These are connection inputs, not disk scratch paths.
+    for key, field in [('WAYLAND_DISPLAY', 'wayland_display'), ('XDG_RUNTIME_DIR', 'xdg_runtime_dir')]:
+        if field in audio:
+            env[key] = audio[field]
+    env.update(LD_LIBRARY_PATH=str(runtime), PYTHONDONTWRITEBYTECODE='1',
+               LANG='C.UTF-8', LC_ALL='C.UTF-8',
+               DBUS_SESSION_BUS_ADDRESS='disabled:', DBUS_SYSTEM_BUS_ADDRESS='disabled:',
+               GSETTINGS_BACKEND='memory', GIO_USE_VFS='local', NO_AT_BRIDGE='1',
+               MESA_SHADER_CACHE_DISABLE='true', __GL_SHADER_DISK_CACHE='0',
+               PULSE_SERVER=audio['audio_server'], PULSE_SINK=audio['sink']['name'])
+    return env
+
+
+class MediaClient:
+    def __init__(self, runtime, evidence, env, arguments, scratch):
+        self.scratch = scratch
+        self.log = (evidence / 'consumer.log').open('xb')
+        self.process = subprocess.Popen([str(runtime / 'alloy_guest_media_consumer'), *arguments],
+            cwd=runtime, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            start_new_session=True)
+        self.events, self.buffer = [], b''
+        self.last_observation = 0
+
+    def send(self, command):
+        self.process.stdin.write((command + '\n').encode())
+        self.process.stdin.flush()
+
+    def pump(self, timeout=.1):
+        if time.monotonic() - self.last_observation >= .5:
+            self.scratch.observe()
+            self.last_observation = time.monotonic()
+        if not select.select([self.process.stdout], [], [], timeout)[0]:
+            return
+        data = os.read(self.process.stdout.fileno(), 262144)
+        require(bool(data), f'Reference app stopped (status {self.process.poll()}). Protected GPU startup or playback failed; see consumer.log.')
+        self.log.write(data)
+        self.log.flush()
+        self.buffer += data
+        while b'\n' in self.buffer:
+            line, self.buffer = self.buffer.split(b'\n', 1)
+            if line.startswith(b'GUEST_MEDIA_EVENT '):
+                event = json.loads(line.removeprefix(b'GUEST_MEDIA_EVENT '))
+                require(event['event'] not in ('unavailable', 'invalid-command', 'player-error', 'display-error'),
+                        f'Reference app failure: {event}. No weaker mode will be tried.')
+                require(event['event'] != 'closed' or event.get('reason') == 'closed',
+                        f'Protected guest refused startup or closed unexpectedly: {event}. No weaker mode will be tried.')
+                self.events.append(event)
+
+    def wait(self, kind, predicate=lambda _: True, after=0, timeout=60):
+        deadline = time.monotonic() + timeout
+        while True:
+            for event in self.events[after:]:
+                if event['event'] == kind and predicate(event):
+                    return event
+            require(time.monotonic() < deadline, f'Timed out waiting for {kind}; see consumer.log.')
+            self.pump()
+
+    def command(self, command, event, predicate=lambda _: True):
+        after = len(self.events)
+        self.send(command)
+        return self.wait(event, predicate, after)
+
+    def finish(self):
+        self.send('quit')
+        self.wait('finished', timeout=240)
+        require(self.process.wait(timeout=30) == 0, 'Reference app failed during close.')
+
+    def close(self):
+        if self.process.poll() is None:
+            try:
+                self.send('quit')
+                self.process.wait(timeout=15)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        self.log.close()
+
+
+def gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_error, visibility_valid=True):
+    checks = dict(protected_gpu=True, zero_picture_holdback=state['presentation_delay_us'] == 0,
+        audio_preserved=observed == state['source_audio_frames'] == state['playback_source_audio_frames']
+            and recording['audio_frames'] == state['source_audio_frames'] + state['timestamp_gap_frames'],
+        no_recorder_gaps=state['video_gaps'] == state['audio_gaps'] == 0,
+        live_av=live['av']['max_abs_offset_us'] <= 40000 if visibility_valid else None,
+        recorded_av=recording['av']['max_abs_offset_us'] <= 40000,
+        live_drift=abs(live['av']['drift_change_us']) <= 20000 if visibility_valid else None,
+        recorded_drift=abs(recording['av']['drift_change_us']) <= 20000,
+        input_p95=inputs['p95_us'] <= 50000 if visibility_valid else None,
+        rates=all(v >= 59 for v in rates.values()) if visibility_valid else None,
+        delivery_rate=rates['delivery'] >= 59, recording_rate=rates['recording'] >= 59,
+        presentation_rate=rates['presentation'] >= 59 if visibility_valid else None,
+        preserved_picture_pts=pts_error <= 1001, encoded_and_muxed=state['encoded'] and state['muxed'] and not state['failed'])
+    if seconds == 1800:
+        checks.update(input_probes=inputs['samples'] >= 100 if visibility_valid else None,
+                      duration=min(live['av']['observed_span_seconds'], recording['av']['observed_span_seconds']) >= 1800
+                          if visibility_valid else None)
+    return checks
+
+
+def assessment(root, events, seconds, analyze, visibility):
+    app = root / 'app'
+    state = json.loads((app / 'result.json').read_text())
+    valid = visibility['valid']
+    # Preserve all raw data. Never grade visibility-invalid live observations or
+    # shorten their duration, while still checking independent recorder results.
+    live = analyze.presentation(app) if valid else None
+    recording = analyze.recording(app)
+    inputs = analyze.input_latency(events, app) if valid else None
+    first, last = 5 * 60, (5 + seconds) * 60
+    delivered = {v['number'] for v in events if v['event'] == 'frame' and v['numbered']
+                 and v['gpu'] and first <= v['number'] < last}
+    presented = {v['number'] for v in analyze.rows(app / 'presented.jsonl')
+                 if v['numbered'] and first <= v['number'] < last}
+    recorded = set()
+    command = ['ffmpeg', '-v', 'error', '-nostdin', '-i', str(app / 'recording.mkv'),
+               '-map', '0:v:0', '-vf', 'crop=256:64:0:0,scale=32:8:flags=neighbor,format=gray',
+               '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1']
+    with (root / 'rate-decode.log').open('xb') as log:
+        decoder = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log)
+        highest = 0
+        while True:
+            pixels = decoder.stdout.read(256)
+            if not pixels:
+                break
+            require(len(pixels) == 256, 'Incomplete decoded recording frame.')
+            number = sum(int(pixels[i] > 127) << i for i in range(32))
+            if number >> 24 == 0xa5:
+                number &= 0xffffff
+                highest = max(highest, number)
+                if first <= number < last:
+                    recorded.add(number)
+        require(decoder.wait(timeout=30) == 0 and highest >= last, 'The recording does not cover the complete source window.')
+    rates = {name: len(values) / seconds for name, values in [('delivery', delivered), ('presentation', presented), ('recording', recorded)]}
+    timing = json.loads(capture(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_frames',
+        '-show_entries', 'frame=best_effort_timestamp_time', '-of', 'json', str(app / 'recording.mkv')], timeout=1800))
+    pts = [float(v['best_effort_timestamp_time']) * 1000000 for v in timing['frames']]
+    supplied = analyze.rows(app / 'recorded.jsonl')
+    require(len(pts) == len(supplied) == recording['decoded_frames'] == state['video_frames'],
+            'Recording picture count changed during encoding/muxing.')
+    origin = min(state['audio_base_us'], state['video_base_us'])
+    pts_error = max(abs(at - (v['reference_us'] - origin)) for at, v in zip(pts, supplied))
+    observed = sum(v['frames'] for v in events if v['event'] == 'pcm')
+    checks = gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_error, valid)
+    return dict(seconds=seconds, checks=checks, passed=all(checks.values()), rates=rates,
+                app=state, live_av=live['av'] if valid else None, recorded_av=recording['av'], input=inputs,
+                status='FAIL' if any(v is False for v in checks.values()) else ('PASS' if valid else 'INVALID'),
+                max_picture_pts_error_us=pts_error)
+
+
+def run_stage(bundle, results, name, seconds, hardware, analyze):
+    root = results / name
+    root.mkdir()
+    scratch = ScratchTracker(os.getpid())
+    client = server = None
+    temporary = None
+    result = dict(passed=False, seconds=seconds, scope='Protected GPU, real analog audio and existing-session Wayland window; user-run on ark')
+    receipts = []
+    try:
+        temporary = Path(tempfile.mkdtemp(prefix=name[0], dir=bundle / 'tmp'))
+        env = environment(temporary, bundle / 'runtime', hardware)
+
+        class Handler(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                if self.path != '/source-report':
+                    self.send_error(404)
+                    return
+                size = int(self.headers['Content-Length'])
+                value = json.loads(self.rfile.read(size))
+                value['app_receive_monotonic_ns'] = time.monotonic_ns()
+                receipts.append(value)
+                self.send_response(204)
+                self.end_headers()
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Handler, directory=str(bundle / 'fixtures')))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        client = MediaClient(bundle / 'runtime', root, env,
+            ['--gpu-adapter', hardware['gpu_node'], '--gpu-display', hardware['wayland_socket'], '--wayland-window'], scratch)
+        prepared = client.wait('prepared')
+        require(prepared['protection'] == 'data-writes-denied' and prepared['media'],
+                'Protected media is unavailable. No developmental or CPU fallback will run.')
+        result['prepared'] = prepared
+        client.wait('configured', lambda v: v['generation'] >= 2)
+        client.wait('audio-state', lambda v: v['state'] == 'configured')
+        client.wait('clock', lambda v: v['generation'] > 0)
+        client.command('record ' + str(root / 'app') + ' 0', 'recording', lambda v: v['ok'])
+        client.send(f'navigate http://127.0.0.1:{server.server_port}/player.html')
+        client.wait('load', lambda v: v['status'] == 200)
+        client.command('click 960 540', 'click-queued')
+        client.wait('title', lambda v: v['title'] == 'M4_MEDIA_PLAYING')
+        client.wait('frame', lambda v: v['numbered'] and v['gpu'])
+        client.wait('pcm', lambda v: v['peak'] > .1)
+        verify_audio_route(client.process.pid, hardware)
+        start = sync = click = time.monotonic()
+        next_route_check = start + 60
+        next_report = start + 300
+        while time.monotonic() - start < seconds + 10:
+            now = time.monotonic()
+            if now >= sync:
+                client.send('clock')
+                sync = now + 1
+            if now >= click:
+                client.send('click 104 48')
+                click = now + 5
+            if now >= next_report:
+                print(f'{name}: {int((now - start) / 60)} of {int(seconds / 60)} minutes collected; final decoded results come after recording closes.', flush=True)
+                next_report = now + 300
+            if now >= next_route_check:
+                verify_audio_route(client.process.pid, hardware)
+                next_route_check = now + 60
+            client.pump(.05)
+        client.finish()
+        scratch.observe()
+        from guest_test_support.media import visibility
+        display = visibility.inspect(analyze.rows(root / 'app/display.jsonl'))
+        result['visibility'] = display
+        hardware.setdefault('display_measurements', {})[name] = dict(display, evidence=f'{name}/app/display.jsonl')
+        save(results / 'hardware.json', hardware)
+        result.update(assessment(root, client.events, seconds, analyze, display))
+    except KeyboardInterrupt:
+        result['error'] = 'Stopped with Ctrl-C.'
+        raise
+    except Exception as error:
+        result['error'] = str(error)
+        print(f'{name}: FAIL - {error}', flush=True)
+    finally:
+        previous_interrupt = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        cleanup_errors = []
+        def attempt(label, callback):
+            try:
+                return callback()
+            except Exception as error:
+                cleanup_errors.append(label + ': ' + str(error))
+                return None
+        attempt('Observe owned scratch', scratch.observe)
+        if client:
+            attempt('Close reference app', client.close)
+        if server:
+            attempt('Stop fixture server', server.shutdown)
+            attempt('Close fixture server', server.server_close)
+        processes = attempt('Reap owned processes', cleanup_children) or dict(passed=False, remaining_pids=[])
+        # RAM inspection still runs even if any process-cleanup operation failed.
+        check = attempt('Inspect remaining RAM scratch', scratch.finish) or dict(passed=False, leftovers=[])
+        if temporary:
+            attempt('Remove owned app temporary directory', lambda: shutil.rmtree(temporary))
+        result['scratch_cleanup'] = check
+        result['process_cleanup'] = processes
+        result['cleanup_errors'] = cleanup_errors
+        result['passed'] = bool(result['passed'] and check['passed'] and processes['passed'] and not cleanup_errors)
+        if 'visibility' not in result and (root / 'app/display.jsonl').exists():
+            def retain_display():
+                from guest_test_support.media import visibility
+                events = [json.loads(line) for line in (root / 'app/display.jsonl').read_text().splitlines() if line]
+                result['visibility'] = visibility.inspect(events, observation_end_app_us=time.monotonic_ns() // 1000)
+                hardware.setdefault('display_measurements', {})[name] = dict(result['visibility'], evidence=f'{name}/app/display.jsonl')
+                save(results / 'hardware.json', hardware)
+            attempt('Retain display feedback', retain_display)
+        if 'error' in result or cleanup_errors or not check['passed'] or not processes['passed']:
+            result['status'] = 'FAIL'
+        else:
+            result.setdefault('status', 'PASS' if result['passed'] else 'FAIL')
+        if not processes['passed']:
+            print('FAIL - owned processes remain: ' + str(processes['remaining_pids']), flush=True)
+        if check['leftovers']:
+            print('FAIL - RAM scratch remains; nothing was deleted:', flush=True)
+            for entry in check['leftovers']:
+                print('  ' + entry['path'] + ' (' + entry['attribution'] + ')', flush=True)
+        for error in cleanup_errors:
+            print('FAIL - cleanup: ' + error, flush=True)
+        save(root / 'source-receipts.json', receipts)
+        save(root / 'result.json', result)
+        signal.signal(signal.SIGINT, previous_interrupt)
+    return result
+
+
+def print_table(stages, passed, status=None):
+    print('\nCheck                         Result')
+    print('----------------------------  ------')
+    print(f'{"Overall":28}  {status or ("PASS" if passed else "FAIL")}')
+    for name, result in stages.items():
+        print(f'{name:28}  {result.get("status", "PASS" if result["passed"] else "FAIL")}')
+        for check, passed in result.get('checks', {}).items():
+            if not passed:
+                print(f'  {check:26}  {"INVALID" if passed is None else "FAIL"}')
+        if result.get('visibility', {}).get('status') == 'INVALID':
+            print('  Window visibility/timing      INVALID (see result.json intervals)')
+        if not result.get('scratch_cleanup', {}).get('passed', False):
+            print('  RAM scratch cleanup          FAIL')
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--bundle', type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--dry-run', action='store_true', help='Verify files and show the plan; never probe hardware or launch programs.')
+    mode.add_argument('--cleanup', action='store_true', help='Remove only the delivered runtime; keep results and all RAM entries.')
+    args = parser.parse_args(argv)
+    bundle = args.bundle.absolute()
+    require(bundle == bundle.resolve(), 'The bundle path must not be a symlink.')
+    os.umask(0o077)
+    with (bundle / '.run.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RunFailure('Another run is active in this bundle. Wait for it to finish.') from error
+        if args.cleanup:
+            runtime = bundle / 'runtime'
+            require(not runtime.is_symlink(), 'Refusing to remove a symlinked runtime directory.')
+            if runtime.exists():
+                shutil.rmtree(runtime)
+            print('Runtime removed. Results, fixtures and support files are kept; no RAM entries were deleted.')
+            return 0
+        if args.dry_run:
+            verify_bundle(bundle)
+            print('DRY RUN ONLY: checksum verification passed; no hardware probes or processes started.')
+            print('Plan: protected GPU + explicit Realtek analog sink; 60-second short check, then 1800-second sustained gate.')
+            print('Display: existing Wayland window and presentation feedback; suppressed/throttled callbacks produce INVALID intervals.')
+            print('Normal, failed and interrupted runs verify owned RAM scratch cleanup and preserve failures.')
+            return 0
+        try:
+            session = wayland_session()
+        except RunFailure as error:
+            print(str(error), flush=True)
+            return 1
+        (bundle / 'tmp').mkdir(exist_ok=True)
+        os.environ['TMPDIR'] = str(bundle / 'tmp')
+        sys.path.insert(0, str(bundle / 'support'))
+        from guest_test_support.media import analyze
+        stamp = datetime.datetime.now().astimezone().strftime('%Y-%m-%d_%H%M%S')
+        results = bundle / 'results' / stamp
+        results.mkdir(parents=True)
+        stages = {}
+        whole_scratch = ScratchTracker(os.getpid())
+        control = None
+        try:
+            metadata = verify_bundle(bundle)
+            # Keep even pactl's client cookie/config/temp writes in the bundle.
+            # Capture the existing user-session socket before replacing XDG paths.
+            server = os.environ.get('PULSE_SERVER') or 'unix:' + os.environ.get('XDG_RUNTIME_DIR', '') + '/pulse/native'
+            control = Path(tempfile.mkdtemp(prefix='c', dir=bundle / 'tmp'))
+            private = environment(control, bundle / 'runtime', dict(audio_server=server, sink=dict(name=''), **session))
+            for key in ('HOME', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME',
+                         'XDG_STATE_HOME', 'PULSE_SERVER', 'DBUS_SESSION_BUS_ADDRESS',
+                        'DBUS_SYSTEM_BUS_ADDRESS'):
+                os.environ[key] = private[key]
+            hardware = preflight(bundle, metadata)
+            save(results / 'hardware.json', hardware)
+            # Reap adopted descendants from our own children, not desktop processes.
+            require(ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0,
+                    'Cannot establish owned-child cleanup.')
+            for name, seconds in [('short', 60), ('sustained', 1800)]:
+                print(f'Running {name} check ({seconds} seconds), with sound on the Realtek analog output.', flush=True)
+                stages[name] = run_stage(bundle, results, name, seconds, hardware, analyze)
+                if 'error' in stages[name]:
+                    break
+        except KeyboardInterrupt:
+            save(results / 'interrupted.json', dict(error='Stopped with Ctrl-C.', passed=False))
+            print('\nStopped. Failure and scratch cleanup details are in ' + str(results))
+            return 130
+        except Exception as error:
+            save(results / 'preflight-failure.json', dict(error=str(error), passed=False))
+            print('FAIL - ' + str(error), flush=True)
+            return 1
+        finally:
+            for stage in stages.values():
+                whole_scratch.owned.update(stage['scratch_cleanup'].get('observed_owned', {}))
+            try:
+                scratch_check = whole_scratch.finish()
+            except OSError as error:
+                scratch_check = dict(passed=False, leftovers=[], error=str(error))
+            save(results / 'scratch-cleanup.json', scratch_check)
+            if 'error' in scratch_check:
+                print('FAIL - could not verify RAM scratch cleanup: ' + scratch_check['error'])
+            if scratch_check['leftovers']:
+                print('FAIL - new RAM scratch entries remain; ownership details are recorded, and nothing was deleted:')
+                for entry in scratch_check['leftovers']:
+                    print('  ' + entry['path'])
+            control_error = None
+            if control:
+                try:
+                    shutil.rmtree(control)
+                except OSError as error:
+                    control_error = str(error)
+                    print('FAIL - private control-directory cleanup: ' + control_error)
+            passed = not control_error and scratch_check['passed'] and len(stages) == 2 and all(v['passed'] for v in stages.values())
+            status = 'PASS' if passed else 'FAIL'
+            if not control_error and scratch_check['passed'] and len(stages) == 2 and \
+                    all(s.get('status') in ('PASS', 'INVALID') for s in stages.values()) and not passed:
+                status = 'INVALID'
+            save(results / 'summary.json', dict(stages=stages, scratch_cleanup=scratch_check,
+                 control_cleanup_error=control_error, passed=bool(passed), status=status))
+            print_table(stages, passed, status)
+            print('Results: ' + str(results), flush=True)
+        return 0 if passed else 1
+
+
+if __name__ == '__main__':
+    try:
+        raise SystemExit(main())
+    except (RunFailure, OSError, ValueError) as error:
+        print('FAIL - ' + str(error), file=sys.stderr)
+        raise SystemExit(1)

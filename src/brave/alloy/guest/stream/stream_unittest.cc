@@ -120,17 +120,23 @@ TEST(GuestFrames, SeparatePopupSequenceAndDroppedSend) {
 TEST(GuestFrames, MetadataRoundtripRejectsWrongFormatStrideAndBounds) {
   FramePool pool;
   ASSERT_TRUE(pool.Configure(1, 16));
-  auto frame = pool.Capture(kOwner, 1, 0, 2, 2, kPixels.data(), 42);
+  auto frame = pool.Capture(kOwner, 1, 0, 2, 2, kPixels.data(), 42, 17, 1234567);
   ASSERT_TRUE(frame);
   std::string payload;
   ASSERT_TRUE(PackFrame(*frame, &payload));
   FrameInfo decoded;
   ASSERT_TRUE(UnpackFrame(kOwner, payload, &decoded));
   EXPECT_EQ(16u, decoded.bytes); EXPECT_EQ(42u, decoded.time_us);
-  payload.back() = 'x';
+  EXPECT_TRUE(decoded.has_reference);
+  EXPECT_EQ(17u, decoded.reference_time_us);
+  EXPECT_EQ(1234567, decoded.source_time_us);
+  std::vector<std::string> fields;
+  ASSERT_TRUE(UnpackFields(payload, 14, &fields));
+  fields[10] = "wrong-format";
+  ASSERT_TRUE(PackFields(fields, &payload));
   EXPECT_FALSE(UnpackFrame(kOwner, payload, &decoded));
   PackFields({"1", "1", "1", "0", "0", "0", "2", "2", "4", "16",
-               "BGRA8-premultiplied-sRGB-full"}, &payload);
+               "BGRA8-premultiplied-sRGB-full", "0", "0", "0"}, &payload);
   EXPECT_FALSE(UnpackFrame(kOwner, payload, &decoded));
 }
 TEST(GuestResources, IdentitySequenceAndTransferredOwnership) {

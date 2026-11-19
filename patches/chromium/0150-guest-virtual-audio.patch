@@ -1,0 +1,43 @@
+--- a/media/audio/linux/audio_manager_linux.cc
++++ b/media/audio/linux/audio_manager_linux.cc
+@@ -9,6 +9,10 @@
+ #include "base/logging.h"
+ #include "build/build_config.h"
+ #include "media/audio/fake_audio_manager.h"
++#if BUILDFLAG(IS_LINUX)
++#include "base/process/alloy_guest_runtime.h"
++#include "brave/alloy/guest/media/audio_output.h"
++#endif
+ #include "media/base/media_switches.h"
+ #include "media/media_buildflags.h"
+ 
+@@ -29,6 +33,13 @@
+ std::unique_ptr<media::AudioManager> CreateAudioManager(
+     std::unique_ptr<AudioThread> audio_thread,
+     AudioLogFactory* audio_log_factory) {
++#if BUILDFLAG(IS_LINUX)
++  if (alloy_guest_is_runtime()) {
++    return std::make_unique<AlloyGuestAudioManager>(std::move(audio_thread),
++                                                   audio_log_factory);
++  }
++#endif
++
+   // For testing allow audio output to be disabled.
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+           switches::kDisableAudioOutput)) {
+--- a/media/audio/BUILD.gn
++++ b/media/audio/BUILD.gn
+@@ -315,6 +315,13 @@
+     sources += [ "linux/audio_manager_linux.cc" ]
+   }
+ 
++  if (is_linux) {
++    sources += [
++      "//brave/alloy/guest/media/audio_output.cc",
++      "//brave/alloy/guest/media/audio_output.h",
++    ]
++  }
++
+   if (use_alsa) {
+     libs += [ "asound" ]
+     sources += [

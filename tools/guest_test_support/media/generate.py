@@ -1,0 +1,50 @@
+# SPDX-FileCopyrightText: 2026 Alex Indigo
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Continuous timestamped numbered 1080p60 flash/beep source, generated in the guest."""
+import json
+from pathlib import Path
+import subprocess
+import time
+
+
+def generate(destination: Path, seconds: int):
+    destination.mkdir(parents=True, exist_ok=True)
+    video = destination / f'numbered-high-{seconds}s.mp4'
+    receipt = video.with_suffix('.json')
+    if video.exists():
+        data = json.loads(receipt.read_text())
+        assert data['seconds'] == seconds and data['source_frames'] == seconds * 60
+        return video
+    filters = []
+    for bit in range(32):
+        if bit < 24:
+            enable = f":enable='mod(floor(n/{1 << bit}),2)'"
+        elif (0xa5 >> (bit - 24)) & 1:
+            enable = ''
+        else:
+            continue
+        filters.append(f'drawbox=x={bit * 8}:y=0:w=8:h=16:color=white:t=fill{enable}')
+    filters.append("drawbox=x=0:y=32:w=64:h=32:color=white:t=fill:enable='lt(mod(n,120),2)'")
+    # The quiet continuous carrier prevents normal audible-state hysteresis from
+    # intentionally ending capture between beeps. Both pulse trains have PTS 0.
+    audio = (f'aevalsrc=0.01*sin(2*PI*83*t)+'
+             f'if(lt(mod(t\\,2)\\,0.02)\\,0.75*sin(2*PI*1000*t)\\,0):s=48000:d={seconds}')
+    command = ['ffmpeg', '-hide_banner', '-nostdin', '-n', '-f', 'lavfi', '-i',
+               f'color=black:s=1920x1080:r=60:d={seconds}', '-f', 'lavfi', '-i', audio,
+               '-vf', ','.join(filters), '-c:v', 'libx264', '-preset', 'veryfast',
+               '-crf', '18', '-profile:v', 'high', '-pix_fmt', 'yuv420p', '-g', '60', '-c:a', 'aac',
+               '-b:a', '192k', '-ac', '2', '-movflags', '+faststart', str(video)]
+    start = time.monotonic()
+    with video.with_suffix('.log').open('xb') as log:
+        subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True,
+                       timeout=max(300, seconds * 2))
+    raw = subprocess.check_output(['ffprobe', '-v', 'error', '-show_streams',
+                                    '-show_format', '-of', 'json', str(video)], timeout=30)
+    streams = json.loads(raw)
+    picture = next(s for s in streams['streams'] if s['codec_type'] == 'video')
+    assert picture['width'] == 1920 and picture['height'] == 1080
+    assert picture['profile'] == 'High' and picture['pix_fmt'] == 'yuv420p'
+    assert picture['avg_frame_rate'] == '60/1' and int(picture['nb_frames']) == seconds * 60
+    receipt.write_text(json.dumps(dict(seconds=seconds, source_frames=seconds * 60,
+        generator_seconds=time.monotonic() - start, command=command, streams=streams), indent=2) + '\n')
+    return video

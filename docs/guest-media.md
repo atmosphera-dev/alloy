@@ -1,0 +1,244 @@
+<!-- SPDX-FileCopyrightText: 2026 Alex Indigo -->
+<!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
+# Experimental guest GPU leases, PCM and source time
+
+`view->GetMedia()` attaches through the existing guest session's ordered
+extension dispatch and inherited resource lane. It is not another session,
+transport or request-context owner. The `media` feature currently means PCM
+and source timing. GPU pictures use M3's same stream/resource/release route,
+not another media session. Native GPU acceptance remains pending; fake-backend
+CPU tests do not establish hardware or normal-video 1080p60 performance.
+
+## Optional Linux GPU pictures
+
+`AlloyCreateGuestGpuSettings` keeps the existing session/protection inputs and
+additionally selects a render-node path, an explicit Wayland socket's absolute
+path, and whether pictures use dma-buf leases or shared memory. The socket is
+app-owned in the private harness, or the selected existing session in user-run
+native acceptance. The service is explicit because the pinned headless Ozone backend
+returns test pixmaps, not exportable native buffers. The app owns that service;
+the guest never implicitly selects an ambient desktop display. The original CPU settings
+factory remains headless. Native startup/copy failure never selects a different
+transport or weaker protection. Real protected startup also requires the lock
+owner's appropriate render-device capability; the GPU adapter does not alter
+that policy or bypass it.
+
+Call the same stream Start/Configure methods with app-selected slot/byte credits.
+For a GPU frame, `GetGpuBuffer()` returns a separately retainable counted lease.
+GetStride is zero and ReadPixels returns zero: no hidden CPU readback. The GPU
+lease exposes its render-node device identity, DRM ARGB8888/sRGB/premultiplied
+format, modifier, and all plane strides/offsets. CopyPlaneHandle and
+CopyAcquireFence return new app-owned CLOEXEC descriptors, or -1. Import/wait
+the acquire sync_file before reading. Descriptor numbers are not wire identity.
+
+CEF planes are borrowed only during OnAcceleratedPaint. The native EGL/GBM
+adapter copies the full visible image into different transport-owned storage
+and completes every source read before returning, including on error exits.
+It preserves/restores native EGL state and uses explicit system EGL entry
+points rather than Chromium's ANGLE symbols. Original source/reference time,
+document, geometry generation, surface, attempted sequence and gaps accompany
+the ordinary M3 control announcement and SCM_RIGHTS resource packet.
+
+Presentation and recording retain frame or GPU-buffer references independently.
+Each asynchronous GPU consumer calls AddReleaseFence with its sync_file before
+dropping its reference. The input FD is duplicated, not stolen. The last counted
+reference retires storage only after every consumer fence completes, using one
+stream-owned asynchronous retirement worker. Native paint/UI/audio callbacks
+never wait for a consumer. Failed fences do not authorize producer slot reuse.
+Retained descriptors remain valid after navigation, resize, GPU generation loss
+and session close. If no fence is registered, dropping the last reference means
+the app has already completed all GPU use.
+
+Capacity includes retained old generations. GPU credits conservatively charge
+each plane's complete FD extent, even if planes share backing. A full pool or
+resource lane drops a new picture and advances explicit loss/sequence counters;
+it never overwrites a lease, spills to disk or waits on an app. GPU recovery
+creates a fresh copier/generation while old owned resources retain their original
+tokens and charges. GPU-to-CPU selection is explicit, not an error fallback.
+
+CPU-only tests cover layout/extent validation, fake callback-to-owned copies,
+exhaustion, original-owner/token release, generation retirement, independently
+retained public frame/buffer references and delayed/multiple/failed fence
+retirement. Ordinary files/eventfds are rejected at real dma-buf/sync_file
+ingress. Fake storage and fence probes do not prove native driver behavior.
+
+## App-only sound
+
+The guest Linux audio-manager factory selects its virtual timer-backed output
+before native backend initialization or enumeration. It never creates a
+Pulse, ALSA or CRAS manager. Only the app has a playback destination. This
+remains true before capture starts, if capture errors, after it stops and
+during teardown. CEF's tab-loopback mute is not the speaker boundary.
+
+Call `GetMedia()->Start(handler, rate, channel_layout, frames_per_packet,
+packet_slots, byte_budget)` once. Chromium validates the requested format.
+The callback `OnStreamState("configured", ...)` confirms admission; a true
+return from Start only confirms queueing. Attaching to an already audible
+page starts capture using that actual native source. Navigation stops the old
+capture before replacement admission rather than relabelling its queued PCM.
+Missing/error states never enable native playback or disk spill.
+
+The audio callback copies planar float32 samples into preallocated sealed memfd
+slots before returning to CEF. No consumer callback runs there, and a held slot
+is never overwritten. The app retains separate counted packet references for
+playback and recording; the last release returns only that original owner/token.
+The slots and byte budget include retained old-source leases. Exhaustion drops
+new packets, advances sample positions and reports gaps. Native glitch duration
+and source epochs are preserved. Old packet samples remain readable after close.
+Memfds and app memory may swap; this is not a physical no-disk guarantee.
+
+## One reference clock
+
+Input dispatch, extension receipts, frame references and PCM share one immutable
+session TimeTicks origin. Frames keep callback capture time separately from
+Chromium's original frame reference and capture-relative source timestamp.
+`HasReferenceTime()` distinguishes a missing reference; arrival time is never
+silently substituted. Guest software composition uses timestamped frame-sink
+capture too, not the direct software Draw IPC that lacks a source reference.
+
+PCM's `GetReferenceTimeUs()` describes the first sample on the session clock.
+`GetSourceTimeUs()` preserves Chromium audio TimeTicks in microseconds, not the
+legacy CEF callback's truncated milliseconds or its misleading epoch wording.
+Source generations reset sample positions after navigation/restart/discontinuity;
+the session clock itself does not reset or move backwards.
+
+`SynchronizeClock()` exchanges four timestamps and reports
+`guest_us = app_us + offset_us`, an uncertainty bound and mapping generation.
+The tightest compatible sample is retained. Incompatible intervals start a new
+mapping epoch. Generation zero explicitly retires a failed/cancelled exchange;
+final OnClosed retires remaining exchanges. Use `GetAppTimeUs()` for app input
+capture in the same domain. The app schedules video against its playback
+device's presentation clock, with its own buffering/resampling and loss choices.
+
+## Reference consumers and acceptance
+
+`alloy_guest_media_consumer` is a test app, not part of the guest library. Its
+clocked virtual display copies actual leased pixels into its own framebuffer.
+Its playback and monitor require an explicit Pulse server. By default they use
+the private `alloy_app` sink and its monitor, never the default desktop. The
+user-run hardware acceptance driver explicitly selects a verified real analog
+sink with `PULSE_SINK`; playback and the matching `<sink>.monitor` then share
+that hardware destination. This does not change the server's default device,
+volume, profile or routing for other applications. Recording uses independent
+references/queues, an app-owned FFmpeg encoder, audio file and final muxer.
+The reference app selects eight queued video and 32 queued audio recorder
+credits, below its negotiated 16 picture/64 PCM slots. Recorder overload is
+reported and does not synchronously stall presentation or guest callbacks.
+
+The user-run acceptance bundle selects `--wayland-window`. This app-only native
+consumer opens an ordinary xdg_toplevel in the user's existing Wayland session;
+it starts no compositor and changes no desktop or audio settings. The original
+WAYLAND_DISPLAY and XDG_RUNTIME_DIR remain connection inputs, while writable
+HOME/config/cache/data/state and TMPDIR are bundle-local. Missing session prints
+`Run this from your niri desktop session.` The explicit GPU source display
+socket for this route is the same existing session socket, not a newly created
+private display. The guest still uses its existing sanitized launch boundary.
+
+Each native surface commit copies the already-read-back leased picture to an
+app-owned wl_shm buffer, scaled to the normal window's configured geometry.
+Buffers are not overwritten before wl_buffer.release. This is not zero-copy
+scanout, and it does not change source/recording geometry or transport/audio
+buffer requests. Frame callbacks pace commits; source references still determine
+which pictures are due, with no added picture holdback. The latest picture is
+repainted even without a new source picture so source inactivity cannot conceal
+callback suppression. The recorder retains its own independent source path.
+
+wp_presentation feedback owns a unique surface-commit ID and immutable picture
+identity. Only actual presented feedback supplies native presented.jsonl times;
+commits, discards, pending feedback, callbacks and output modes are separately
+recorded in display.jsonl. Raw clock timestamps, refresh periods, sequence and
+flags are retained. CLOCK_MONOTONIC and CLOCK_MONOTONIC_RAW are explicitly
+bracket-mapped to the app clock at feedback receipt; receipt time is never used
+as presentation time. The selected output comes from sync_output, not monitor
+enumeration order. hardware.json includes per-stage refresh/feedback summaries
+and paths to the full raw evidence.
+
+Suppressed/throttled callbacks and missing/delayed feedback make their affected
+intervals INVALID. An isolated discarded picture under healthy cadence remains
+a measured missing presentation, not an excuse to invalidate a frame-rate
+failure. The fixed measurement window is not
+shortened. Affected live A/V, drift, presentation rate and input gates are null,
+not silently passed or failed; independent delivery/recording/audio checks remain
+evaluated. Cleanup and actual runtime failures remain FAIL. These protocol
+signals cannot prove absence of partial occlusion: the user must keep the whole
+window visible and uncovered. Synthetic cloud output proves this consumer and
+classification logic only, never real-display or protected GPU acceptance.
+
+With `--gpu-adapter <render-node> --gpu-display <private-socket>`, the test app
+imports the public dma-buf lease through system EGL/GBM, checks the adapter,
+waits its acquire sync_file and registers a real release sync_file. An explicit
+app-owned readback creates immutable BGRA snapshot bytes shared by the virtual
+display and encoder, which keep independent frame references. This reference
+consumer's readback cost is not a zero-copy presentation claim; the SDK's GPU
+ReadPixels still returns zero. Retained-GPU checks reimport and reread actual
+native storage rather than accepting cached snapshots as lifetime evidence.
+
+Only the explicit `--developmental-unavailable` test-app option requests and
+accepts unavailable filesystem enforcement. Without it the app still requires
+data-writes-denied. Developmental hardware measurements do not establish
+protected GPU acceptance. The deterministic source uses H.264 High/yuv420p,
+not lossless High 4:4:4 Predictive; its receipt verifies profile and frame count.
+That syntax check alone does not prove which decoder Chromium selected.
+
+Live presentation selects the last picture whose source reference time is due.
+A future picture stays queued even when it is closer than the current picture;
+missing pictures never advance a later visual event. An expected display
+reference can also be later than its capture callback. Recording consumes each
+incoming picture's own reference timestamp, anchored at the first picture,
+rather than re-sampling pictures on an audio-origin 60 Hz grid. The app sends
+timestamped raw BGRA to its FFmpeg child, which preserves frame PTS instead of
+duplicating/skipping pictures to force a fixed frame rate. Muxing preserves the
+relative first-picture/first-audio offset and does not truncate audio. Analysis
+reads actual decoded picture timestamps and the audio track's starting timestamp.
+
+The reference command `record <directory> [audio-delay-us]` presents pictures
+as soon as their session reference is due, waking on arrival or that deadline
+without another fixed display tick. The default audio delay (argument 0) is the
+rolling median of actual reference-to-presented-pixels latency over the last 120
+pictures available before their deadline. Already-late arrivals are counted
+separately: their historical backlog must not seed an audio FIFO delay. Before
+the first timely observation the estimate is zero. A nonzero argument selects an audio-only delay for
+measurement; it never delays pictures. The app observes the Pulse stream's
+playback position, write/read indices, sink latency and playing state before
+submission instead of reconstructing device progress from a fixed FIFO delay.
+Fresh write-position minus playback-position timing locates queued samples;
+stopped streams use their raw sink/read/write timing. If the native device is
+stopped with source bytes queued after underrun, the app explicitly starts
+those bytes without waiting for another source packet to satisfy prebuffer.
+That start changes neither buffer attributes nor sample positions/content.
+Playback logs separately record PCM arrival, app queue residence, scheduling
+waits, write duration and the before/after native device observations.
+Device FIFO delay is not a separate video clock. Existing buffers are not
+resized, and generation transitions drain rather than flush source audio.
+Recording uses every packet's session reference, not its first timestamp plus
+sample counts. Positive timestamp gaps become reported silence; overlapping
+references fail explicitly instead of silently skipping source samples. The
+result records zero picture holdback, measured/selected audio delay, picture
+latency observations, source audio frames and inserted gap frames.
+These scheduling semantics do not themselves establish latency acceptance.
+
+The deadline-wakeup description above is for the older virtual consumer. Native
+Wayland mode admits due pictures on compositor callbacks and measures picture
+latency only when the compositor reports presentation, not when a CPU framebuffer
+is published. The audio correction and unchanged buffer requests are shared.
+
+The numbered source has original 1920x1080, 60 fps video with a binary frame ID,
+timestamped flash/beep pulses and a quiet carrier to keep audible-state capture
+active. The driver compares source, delivered, presented and decoded-recording
+counts separately. A/V acceptance inspects final decoded pixels and PCM and the
+app's display/audio-monitor observations, not callback counts or timestamps alone.
+Virtual endpoints are reference consumers, not a laptop display/speaker latency
+or performance guarantee. No measurements are claimed by this document.
+
+All workloads run in the assigned `alloy-gm-m4` DigitalOcean CPU guest, workspace
+`/home/builder/work/alloy`, disk TMPDIR `/home/builder/work/tmp`. The PCM bring-up
+and A/V commands are:
+
+```sh
+python3 repo/tools/guest_media_probe.py --out src/out/Verify_Alloy --check pcm --seconds 10 --evidence evidence/guest-mode/m4/pcm-source-01
+python3 repo/tools/guest_media_probe.py --out src/out/Verify_Alloy --check av-input --seconds 1800 --evidence evidence/guest-mode/m4/cpu-av-01
+```
+
+Protected GPU acceptance still waits for its named hardware/lock route. This slice does not change storage
+policy or production request logging and does not provide microphone/camera,
+native integration, physical-device performance or macOS/Windows parity.

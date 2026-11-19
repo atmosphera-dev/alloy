@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/session/client.h"
+#include "brave/alloy/guest/media/gpu_types.h"
 
 #include <atomic>
 #include <cerrno>
@@ -27,6 +28,7 @@
 #include "brave/alloy/guest/stream/stream_client.h"
 #include "brave/alloy/guest/integration/integration_client.h"
 #include "brave/alloy/guest/accessibility/accessibility_client.h"
+#include "brave/alloy/guest/media/media_client.h"
 #include "cef/include/cef_api_hash.h"
 #include "cef/include/cef_version.h"
 #include "cef/libcef/common/api_version_util.h"
@@ -62,7 +64,12 @@ bool ValidateSettings(const Settings& settings) {
          !ProtectionName(settings.required).empty() &&
          (!settings.developmental || settings.required == Protection::kUnavailable) &&
          settings.data_directory.find('\0') == std::string::npos &&
-         (settings.data_directory.empty() || settings.data_directory[0] == '/');
+         (settings.data_directory.empty() || settings.data_directory[0] == '/') &&
+         (settings.gpu_adapter.empty()
+             ? settings.gpu_display.empty() && !settings.gpu_frames
+             : media::GpuAdapterPath(settings.gpu_adapter) && !settings.gpu_display.empty() &&
+               settings.gpu_display[0] == '/' && settings.gpu_display.find('\0') == std::string::npos &&
+               settings.gpu_display.size() < 108);
 }
 
 std::string BuildIdentity() {
@@ -82,6 +89,9 @@ class SettingsImpl final : public AlloyGuestSettings {
   CefString GetRequiredProtection() override { return ProtectionName(settings_.required); }
   bool AllowsDevelopmentalUnavailable() override { return settings_.developmental; }
   CefString GetReadOnlyDataDirectory() override { return settings_.data_directory; }
+  CefString GetGpuAdapter() override { return settings_.gpu_adapter; }
+  CefString GetGpuDisplay() override { return settings_.gpu_display; }
+  bool UsesGpuFrames() override { return settings_.gpu_frames; }
  private:
   const Settings settings_;
   IMPLEMENT_REFCOUNTING(SettingsImpl);
@@ -371,6 +381,15 @@ class ViewImpl final : public AlloyGuestView {
   ViewImpl(uint64_t id, std::weak_ptr<ClientCore> client)
       : id_(id), client_(std::move(client)) {}
   uint64_t GetId() override { return id_; }
+  CefRefPtr<AlloyGuestMedia> GetMedia() override {
+    std::lock_guard guard(media_mutex_);
+    if (!media_) {
+      auto client = client_.lock();
+      if (!client || closed_) return nullptr;
+      media_ = media::MakeClient(client->Endpoint(id_));
+    }
+    return media_;
+  }
   CefRefPtr<AlloyGuestStream> GetStream() override {
     std::lock_guard guard(stream_mutex_);
     if (!stream_) {
@@ -443,6 +462,8 @@ class ViewImpl final : public AlloyGuestView {
   std::mutex integration_mutex_;
   CefRefPtr<AlloyGuestIntegration> integration_;
   CefRefPtr<AlloyGuestAccessibility> accessibility_;
+  std::mutex media_mutex_;
+  CefRefPtr<AlloyGuestMedia> media_;
   IMPLEMENT_REFCOUNTING(ViewImpl);
 };
 
@@ -664,7 +685,8 @@ class SessionImpl final : public AlloyGuestSession {
       launched = PackFields({BuildIdentity(), ApiIdentity(), settings_.mode,
                              settings_.network, ProtectionName(settings_.required),
                              settings_.developmental ? "1" : "0", settings_.data_directory,
-                             std::to_string(kKnownFeatures)},
+                              std::to_string(kKnownFeatures), settings_.gpu_adapter,
+                              settings_.gpu_display, settings_.gpu_frames ? "1" : "0"},
                             &hello.payload);
       outgoing.push_back(std::move(hello));
     }
@@ -883,6 +905,24 @@ CefRefPtr<AlloyGuestSettings> AlloyCreateGuestSettings(
   return new alloy::guest::SettingsImpl(std::move(settings));
 }
 
+CefRefPtr<AlloyGuestSettings> AlloyCreateGuestGpuSettings(
+    const CefString& storage_mode, const CefString& network_state,
+    const CefString& required_protection, bool allow_developmental_unavailable,
+    const CefString& read_only_data_directory, const CefString& gpu_adapter,
+    const CefString& gpu_display, bool gpu_frames) {
+  CEF_API_REQUIRE_ADDED(CEF_EXPERIMENTAL);
+  alloy::guest::Settings settings;
+  settings.mode = storage_mode.ToString(); settings.network = network_state.ToString();
+  settings.developmental = allow_developmental_unavailable;
+  settings.data_directory = read_only_data_directory.ToString();
+  settings.gpu_adapter = gpu_adapter.ToString(); settings.gpu_display = gpu_display.ToString();
+  settings.gpu_frames = gpu_frames;
+  if (settings.gpu_adapter.empty() ||
+      !alloy::guest::ParseProtection(required_protection.ToString(), &settings.required) ||
+      !alloy::guest::ValidateSettings(settings)) return nullptr;
+  return new alloy::guest::SettingsImpl(std::move(settings));
+}
+
 CefRefPtr<AlloyGuestSession> AlloyStartGuestSession(
     CefRefPtr<AlloyGuestSettings> settings,
     CefRefPtr<AlloyGuestSessionHandler> handler) {
@@ -894,6 +934,9 @@ CefRefPtr<AlloyGuestSession> AlloyStartGuestSession(
   copied.network = settings->GetNetworkState().ToString();
   copied.developmental = settings->AllowsDevelopmentalUnavailable();
   copied.data_directory = settings->GetReadOnlyDataDirectory().ToString();
+  copied.gpu_adapter = settings->GetGpuAdapter().ToString();
+  copied.gpu_display = settings->GetGpuDisplay().ToString();
+  copied.gpu_frames = settings->UsesGpuFrames();
   if (!alloy::guest::ParseProtection(settings->GetRequiredProtection().ToString(), &copied.required) ||
       !alloy::guest::ValidateSettings(copied))
     return nullptr;

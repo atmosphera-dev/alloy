@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Alex Indigo
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Package the exact Release outputs and only the inputs used by ark's runner."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+
+from guest_test_support.media.generate import generate
+from ark_media_test import environment
+
+
+def digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--destination', type=Path, required=True)
+    args = parser.parse_args()
+    assert socket.gethostname() == 'alloy-gm-m4'
+    assert os.environ['TMPDIR'] == '/home/builder/work/tmp'
+    repo = Path(__file__).resolve().parents[1]
+    work = repo.parent
+    out = work / 'src/out/Release_Alloy'
+    assert (out / 'args.gn').read_bytes() == (repo / 'tools/args/release.gn').read_bytes()
+    destination = args.destination.absolute()
+    assert destination.is_relative_to(work) and destination == destination.resolve()
+    assert not destination.exists()
+    destination.mkdir(parents=True)
+    runtime = destination / 'runtime'
+    runtime.mkdir()
+    required = ['libcef.so', 'alloy_guest_host', 'alloy_guest_engine', 'alloy_guest_media_consumer']
+    files = {out / name for name in required}
+    assert all(path.is_file() for path in files)
+    libraries = {'libEGL.so', 'libGLESv2.so', 'libvk_swiftshader.so', 'libvulkan.so.1'}
+    files.update(path for path in out.iterdir() if path.is_file() and (
+        path.suffix in ('.pak', '.bin', '.dat') or path.name in libraries | {'vk_swiftshader_icd.json'}))
+    assert (out / 'locales/en-US.pak').is_file()
+    files.update(path for path in (out / 'locales').glob('en-US*.pak') if path.is_file())
+    for path in sorted(files):
+        target = runtime / path.relative_to(out)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, target)
+    # Exercise the real app's CEF ABI/hash gate without starting a session.
+    # sdk_consumer.cc returns 2 for an unknown argument, after its ABI check.
+    link_root = destination.parent / (destination.name + '-link-check')
+    link_root.mkdir(mode=0o700)
+    link_env = environment(link_root, runtime, dict(audio_server='unix:/unused', sink=dict(name='alloy_app')))
+    linked = subprocess.run([str(runtime / 'alloy_guest_media_consumer'), '--ark-bundle-link-check'],
+        cwd=runtime, env=link_env, capture_output=True, text=True, timeout=30)
+    assert linked.returncode == 2, (linked.returncode, linked.stdout, linked.stderr)
+    (work / 'evidence/ark-release-link-check-01.json').write_text(json.dumps(dict(
+        returncode=linked.returncode, expected=2, scope='Release app/library ABI and loader check only; no guest session or hardware test'), indent=2) + '\n')
+    shutil.copy2(work / 'src/cef/LICENSE.txt', runtime / 'LICENSE.cef.txt')
+    shutil.copy2(repo / 'LICENSE.md', runtime / 'LICENSE.alloy.md')
+    for name in ('COPYING', 'COPYING.LESSER'):
+        shutil.copy2(repo / name, runtime / name)
+    fixtures = destination / 'fixtures'
+    fixtures.mkdir()
+    # Source lasts longer than the 5-second warmup + 1800-second window + close.
+    source = generate(work / 'support/m4/ark-fixture', 1820)
+    shutil.copy2(source, fixtures / 'source.mp4')
+    shutil.copy2(source.with_suffix('.json'), fixtures / 'source.json')
+    shutil.copy2(repo / 'tools/guest_test_support/media/player.html', fixtures / 'player.html')
+    support = destination / 'support'
+    support.mkdir()
+    shutil.copy2(repo / 'tools/ark_media_test.py', support / 'ark_media_test.py')
+    shutil.copy2(repo / 'tools/run-ark-media-test', destination / 'run-ark-media-test')
+    (destination / 'run-ark-media-test').chmod(0o755)
+    for name in ('guest_test_support/__init__.py', 'guest_test_support/media/__init__.py',
+                 'guest_test_support/media/analyze.py', 'guest_test_support/media/visibility.py'):
+        target = support / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(repo / 'tools' / name, target)
+    inputs = {}
+    for name in ('sdk_consumer.cc', 'reference_player.cc', 'reference_audio_device.h', 'reference_timeline.h',
+                 'reference_picture.cc', 'reference_picture.h', 'reference_video_pipe.h',
+                 'reference_player.h', 'reference_wayland.h', 'reference_wayland.cc'):
+        inputs[name] = digest(repo / 'src/brave/alloy/guest/media' / name)
+    metadata = dict(configuration='Release_Alloy', source_inputs=inputs,
+        source_delivery_sha256=digest(work / 'evidence/ark-release-final-source-01.json'),
+        args_gn=(out / 'args.gn').read_text(),
+        runtime_sha256={name: digest(runtime / name) for name in required},
+        scope='User-run protected GPU and real analog audio acceptance; not yet measured on ark',
+        display_route='existing-wayland-session',
+        build_identity_sha256=digest(out / 'gen/brave/alloy/guest/build_identity.h'))
+    (destination / 'bundle.json').write_text(json.dumps(metadata, indent=2) + '\n')
+    manifest = ''.join(digest(path) + '  ' + str(path.relative_to(destination)) + '\n'
+        for path in sorted(destination.rglob('*')) if path.is_file())
+    (destination / 'SHA256SUMS').write_text(manifest)
+    subprocess.run(['sha256sum', '-c', 'SHA256SUMS'], cwd=destination, check=True)
+    subprocess.run(['bash', '-n', str(destination / 'run-ark-media-test')], check=True)
+    subprocess.run([str(destination / 'run-ark-media-test'), '--dry-run'], cwd=destination, check=True)
+    print('ARK_MEDIA_BUNDLE_PACKAGED', destination, digest(destination / 'SHA256SUMS'), flush=True)
+
+
+if __name__ == '__main__':
+    main()

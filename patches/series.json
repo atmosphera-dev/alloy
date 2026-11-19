@@ -1084,6 +1084,11 @@
       "stage": "after-prune"
     },
     {
+      "patch": "chromium/0150-guest-virtual-audio.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
       "patch": "chromium/0160-guest-clipboard.patch",
       "root": ".",
       "stage": "after-prune"
@@ -1185,6 +1190,11 @@
     },
     {
       "patch": "cef/0170-guest-accessibility.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0151-guest-source-time-and-pcm.patch",
       "root": "cef",
       "stage": "after-prune"
     }

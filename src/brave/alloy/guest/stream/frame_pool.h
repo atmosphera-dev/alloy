@@ -10,29 +10,9 @@
 #include <string>
 #include <vector>
 #include "base/files/scoped_file.h"
-#include "brave/alloy/guest/protocol/session.h"
+#include "brave/alloy/guest/stream/frame_info.h"
 
 namespace alloy::guest::stream {
-// Full frames are always independently usable. Damage is conservatively the
-// whole image, including after a gap. CPU OnPaint supplies no capture timestamp:
-// time_us is the session-clock callback capture time, not source video time.
-struct FrameInfo {
-  Owner owner;
-  uint64_t token = 0;
-  uint64_t generation = 0;
-  uint64_t sequence = 0;
-  uint64_t dropped = 0;
-  uint64_t time_us = 0;
-  uint64_t surface = 0;
-  int width = 0;
-  int height = 0;
-  size_t stride = 0;
-  size_t bytes = 0;
-};
-bool FrameBytes(int width, int height, size_t* stride, size_t* bytes);
-bool PackFrame(const FrameInfo& info, std::string* payload);
-bool UnpackFrame(const Owner& owner, const std::string& payload, FrameInfo* info);
-
 class FramePool {
  public:
   FramePool();
@@ -44,7 +24,9 @@ class FramePool {
   // the exact original owner/token releases it; generations never reuse tokens.
   std::optional<FrameInfo> Capture(Owner owner, uint64_t generation,
                                   uint64_t surface, int width, int height,
-                                  const void* pixels, uint64_t time_us);
+                                   const void* pixels, uint64_t time_us,
+                                   std::optional<uint64_t> reference = {},
+                                   int64_t source_time_us = 0);
   int Handle(uint64_t token) const;
   bool Release(const Owner& owner, uint64_t token);
   void Drop(const Owner& owner, uint64_t token);

@@ -1,0 +1,479 @@
+# SPDX-FileCopyrightText: 2026 Alex Indigo
+# SPDX-License-Identifier: LGPL-3.0-or-later
+import contextlib
+import copy
+import io
+import json
+import os
+import socket
+import subprocess
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import ark_media_test as runner
+from guest_test_support.media import client as private_client
+from guest_test_support.media import visibility
+
+
+class ArkRunnerTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def sink(self, index=1, card=1):
+        codec = self.root / ('card' + str(card))
+        codec.mkdir(exist_ok=True)
+        (codec / 'codec#0').write_text('Codec: Realtek ALC269VC\n')
+        name = f'alsa_output.pci-{index}.analog-stereo'
+        return dict(index=index, name=name, monitor_source_name=name + '.monitor', properties={'alsa.card': str(card)})
+
+    def test_selects_real_realtek_not_null_or_hdmi(self):
+        sink = self.sink()
+        null = dict(name='alloy_app', monitor_source_name='alloy_app.monitor', properties={})
+        hdmi = dict(name='alsa_output.hdmi-stereo', properties={'alsa.card': '0'})
+        self.assertEqual(runner.select_sink([null, hdmi, sink], self.root), sink)
+
+    def test_missing_real_device_is_not_default_fallback(self):
+        with self.assertRaises(runner.RunFailure):
+            runner.select_sink([dict(name='alloy_app', properties={})], self.root)
+
+    def test_ambiguous_real_devices_refuse(self):
+        with self.assertRaises(runner.RunFailure):
+            runner.select_sink([self.sink(1), self.sink(2)], self.root)
+
+    def test_monitor_must_match_selected_sink(self):
+        sink = self.sink()
+        sink['monitor_source_name'] = 'alloy_app.monitor'
+        with self.assertRaises(runner.RunFailure):
+            runner.select_sink([sink], self.root)
+
+    def test_stream_route_is_checked_without_mutation(self):
+        hardware = dict(audio_server='unix:/socket', sink=self.sink())
+        stream = dict(sink=1, properties={'application.process.id': '123'})
+        with mock.patch.object(runner, 'capture', return_value=json.dumps([stream]).encode()) as query:
+            runner.verify_audio_route(123, hardware)
+            self.assertEqual(query.call_args.args[0], ['pactl', '--format=json', 'list', 'sink-inputs'])
+        stream['sink'] = 2
+        with mock.patch.object(runner, 'capture', return_value=json.dumps([stream]).encode()):
+            with self.assertRaises(runner.RunFailure):
+                runner.verify_audio_route(123, hardware)
+
+    def test_protected_startup_refusal_is_immediate_not_a_weaker_retry(self):
+        client = runner.MediaClient.__new__(runner.MediaClient)
+        client.process = mock.Mock()
+        client.log = io.BytesIO()
+        client.scratch = mock.Mock()
+        client.events, client.buffer = [], b''
+        client.last_observation = float('inf')
+        event = b'GUEST_MEDIA_EVENT {"event":"closed","reason":"protection-unavailable"}\n'
+        with mock.patch.object(runner.select, 'select', return_value=([client.process.stdout], [], [])), \
+             mock.patch.object(runner.os, 'read', return_value=event):
+            with self.assertRaisesRegex(runner.RunFailure, 'Protected guest refused startup'):
+                client.pump()
+
+    def test_private_disk_paths_preserve_existing_wayland_and_audio_sockets(self):
+        hardware = dict(audio_server='unix:/run/user/1000/pulse/native', sink=self.sink(),
+                        wayland_display='desktop', xdg_runtime_dir='/run/user/1000')
+        with mock.patch.dict(os.environ, {'WAYLAND_DISPLAY': 'desktop', 'XDG_RUNTIME_DIR': '/run/user/1000', 'DISPLAY': ':0'}):
+            env = runner.environment(self.root, self.root / 'runtime', hardware)
+        for key in ('HOME', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME'):
+            self.assertTrue(Path(env[key]).is_relative_to(self.root))
+        self.assertEqual(env['PULSE_SERVER'], hardware['audio_server'])
+        self.assertEqual(env['PULSE_SINK'], hardware['sink']['name'])
+        self.assertEqual(env['LANG'], 'C.UTF-8')
+        self.assertEqual(env['WAYLAND_DISPLAY'], 'desktop')
+        self.assertEqual(env['XDG_RUNTIME_DIR'], '/run/user/1000')
+        self.assertNotIn('DISPLAY', env)
+
+    def test_existing_private_fixture_never_inherits_desktop_sink(self):
+        env = dict(PULSE_SINK='alsa_output.desktop.analog-stereo')
+        with mock.patch.object(private_client, 'environment', return_value=env), \
+             mock.patch.object(private_client, 'AudioService') as service, \
+             mock.patch.object(private_client.subprocess, 'Popen') as spawn:
+            service.return_value.server = 'unix:/private/pulse.socket'
+            client = private_client.Client(self.root / 'out', self.root, playback=True)
+            self.addCleanup(client.log.close)
+            self.assertEqual(spawn.call_args.kwargs['env']['PULSE_SINK'], 'alloy_app')
+            self.assertEqual(spawn.call_args.kwargs['env']['PULSE_SERVER'], 'unix:/private/pulse.socket')
+
+    def test_preexisting_scratch_is_untouched(self):
+        existing = self.root / 'alloy-guest-existing'
+        existing.mkdir()
+        tracker = runner.ScratchTracker(os.getpid(), self.root)
+        self.assertTrue(tracker.finish()['passed'])
+        self.assertTrue(existing.is_dir())
+
+    def test_owned_scratch_leftover_fails_without_deleting(self):
+        tracker = runner.ScratchTracker(os.getpid(), self.root)
+        path = self.root / 'alloy-guest-ours'
+        path.mkdir()
+        info = path.stat()
+        tracker.owned[str(path)] = dict(device=info.st_dev, inode=info.st_ino, uid=info.st_uid)
+        check = tracker.finish()
+        self.assertFalse(check['passed'])
+        self.assertEqual(check['leftovers'][0]['attribution'], 'observed in an owned runtime process')
+        self.assertTrue(path.is_dir())
+
+    def test_fast_failure_unattributed_scratch_is_reported_not_deleted(self):
+        tracker = runner.ScratchTracker(os.getpid(), self.root)
+        path = self.root / 'alloy-guest-unattributed'
+        path.mkdir()
+        check = tracker.finish()
+        self.assertFalse(check['passed'])
+        self.assertIn('ownership unproven', check['leftovers'][0]['attribution'])
+        self.assertTrue(path.is_dir())
+
+    def test_product_removed_scratch_passes(self):
+        tracker = runner.ScratchTracker(os.getpid(), self.root)
+        path = self.root / 'alloy-guest-ours'
+        path.mkdir()
+        info = path.stat()
+        tracker.owned[str(path)] = dict(device=info.st_dev, inode=info.st_ino, uid=info.st_uid)
+        path.rmdir()
+        self.assertTrue(tracker.finish()['passed'])
+
+    def test_scratch_attribution_observes_owned_process_descriptor(self):
+        tracker = runner.ScratchTracker(os.getpid(), self.root)
+        path = self.root / 'alloy-guest-held'
+        path.mkdir()
+        child = subprocess.Popen([sys.executable, '-c',
+            'import os,signal,sys;fd=os.open(sys.argv[1],os.O_RDONLY|os.O_DIRECTORY);print("ready",flush=True);signal.pause()',
+            str(path)], stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(child.stdout.readline().strip(), 'ready')
+            tracker.observe()
+            self.assertEqual(tracker.owned[str(path)]['observed_pid'], child.pid)
+            self.assertFalse(tracker.finish()['passed'])
+        finally:
+            child.terminate()
+            child.wait(timeout=10)
+            child.stdout.close()
+
+    def test_owned_subreaper_cleanup_reaps_detached_grandchild(self):
+        helper = '''
+import ctypes,os,subprocess,sys,time
+import ark_media_test as runner
+assert ctypes.CDLL(None).prctl(36,1,0,0,0)==0
+code="import subprocess,sys;child=subprocess.Popen([sys.executable,'-c','import signal;signal.pause()'],start_new_session=True);print(child.pid,flush=True)"
+parent=subprocess.Popen([sys.executable,'-c',code],stdout=subprocess.PIPE,text=True)
+grandchild=int(parent.stdout.readline())
+parent.wait(timeout=10)
+runner.cleanup_children()
+assert not os.path.exists('/proc/'+str(grandchild)),grandchild
+print('OWNED_DESCENDANTS_REAPED')
+'''
+        env = dict(os.environ, PYTHONPATH=str(Path(runner.__file__).parent))
+        output = subprocess.check_output([sys.executable, '-c', helper], env=env, text=True, timeout=30)
+        self.assertIn('OWNED_DESCENDANTS_REAPED', output)
+
+    def test_each_stage_exit_checks_scratch_and_cleans_only_owned_children(self):
+        (self.root / 'tmp').mkdir()
+        for mode in ('normal', 'failure', 'interrupt', 'cleanup-failure'):
+            results = self.root / mode
+            results.mkdir()
+            clock = [0]
+            tracker = mock.Mock()
+            tracker.finish.return_value = dict(passed=True, leftovers=[], observed_owned={})
+            fake_client = mock.Mock()
+            fake_client.wait.return_value = dict(protection='data-writes-denied', media=True)
+            fake_client.process.pid = 123
+            fake_client.events = []
+            fake_client.pump.side_effect = lambda _: clock.__setitem__(0, clock[0] + 20)
+
+            def env(path, *_):
+                if mode == 'failure':
+                    raise runner.RunFailure('expected startup failure')
+                if mode == 'interrupt':
+                    raise KeyboardInterrupt()
+                return dict(WAYLAND_DISPLAY='desktop', XDG_RUNTIME_DIR='/run/user/1000')
+
+            with mock.patch.object(runner, 'ScratchTracker', return_value=tracker), \
+                 mock.patch.object(runner, 'environment', side_effect=env), \
+                 mock.patch.object(runner, 'MediaClient', return_value=fake_client), \
+                 mock.patch.object(runner, 'verify_audio_route'), \
+                 mock.patch.object(runner, 'assessment', return_value=dict(passed=True, checks={})), \
+                 mock.patch.object(visibility, 'inspect', return_value=dict(valid=True, status='VALID')), \
+                 mock.patch.object(runner, 'cleanup_children', return_value=dict(passed=True, remaining_pids=[])) as cleanup, \
+                 mock.patch.object(runner.subprocess, 'Popen', side_effect=AssertionError('Runner started an extra process')), \
+                 mock.patch.object(runner.http.server, 'ThreadingHTTPServer') as server, \
+                 mock.patch.object(runner.time, 'monotonic', side_effect=lambda: clock[0]), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                server.return_value.server_port = 12345
+                if mode == 'cleanup-failure':
+                    cleanup.side_effect = OSError('expected cleanup failure')
+                if mode == 'interrupt':
+                    with self.assertRaises(KeyboardInterrupt):
+                        runner.run_stage(self.root, results, 'test', 0, dict(gpu_node='/dev/dri/test', wayland_socket='/run/user/1000/desktop'), mock.Mock())
+                else:
+                    result = runner.run_stage(self.root, results, 'test', 0, dict(gpu_node='/dev/dri/test', wayland_socket='/run/user/1000/desktop'), mock.Mock())
+                    self.assertEqual(result['passed'], mode == 'normal')
+                tracker.finish.assert_called_once()
+                cleanup.assert_called_once()
+            persisted = json.loads((results / 'test/result.json').read_text())
+            self.assertTrue(persisted['scratch_cleanup']['passed'])
+            if mode == 'cleanup-failure':
+                self.assertTrue(persisted['cleanup_errors'])
+                self.assertFalse(persisted['passed'])
+            self.assertFalse(any((self.root / 'tmp').iterdir()))
+
+    def bundle(self):
+        names = ['runtime/libcef.so', 'runtime/alloy_guest_host', 'runtime/alloy_guest_engine',
+                 'runtime/alloy_guest_media_consumer', 'fixtures/source.mp4', 'fixtures/player.html',
+                 'support/ark_media_test.py', 'run-ark-media-test']
+        for name in names:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+        (self.root / 'bundle.json').write_text(json.dumps(dict(configuration='Release_Alloy')))
+        names.append('bundle.json')
+        (self.root / 'SHA256SUMS').write_text(''.join(runner.sha256(self.root / n) + '  ' + n + '\n' for n in names))
+
+    def test_dry_run_launches_nothing_and_never_probes_hardware(self):
+        self.bundle()
+        with mock.patch.object(runner, 'preflight', side_effect=AssertionError('hardware probe')), \
+             mock.patch.object(runner.subprocess, 'Popen', side_effect=AssertionError('program started')), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(runner.main(['--bundle', str(self.root), '--dry-run']), 0)
+
+    def test_checksum_failure_stops_before_execution(self):
+        self.bundle()
+        (self.root / 'runtime/libcef.so').write_text('different')
+        with self.assertRaisesRegex(runner.RunFailure, 'Checksum mismatch'):
+            runner.verify_bundle(self.root)
+
+    def test_preflight_failure_is_saved_with_cleanup_and_overall_failure(self):
+        self.bundle()
+        output = io.StringIO()
+        tracker = mock.Mock(owned={})
+        tracker.finish.return_value = dict(passed=True, leftovers=[])
+        with mock.patch.dict(os.environ), \
+             mock.patch.object(runner, 'ScratchTracker', return_value=tracker), \
+             mock.patch.object(runner, 'wayland_session', return_value=dict(wayland_display='wayland-0', xdg_runtime_dir='/run/user/1000')), \
+             mock.patch.object(runner, 'preflight', side_effect=runner.RunFailure('missing FFmpeg')), \
+             contextlib.redirect_stdout(output):
+            self.assertEqual(runner.main(['--bundle', str(self.root)]), 1)
+        result = next((self.root / 'results').iterdir())
+        self.assertFalse(json.loads((result / 'summary.json').read_text())['passed'])
+        self.assertTrue(json.loads((result / 'scratch-cleanup.json').read_text())['passed'])
+        self.assertEqual(json.loads((result / 'preflight-failure.json').read_text())['error'], 'missing FFmpeg')
+        self.assertIn('Overall', output.getvalue())
+
+    def test_verify_cannot_escape_bundle(self):
+        self.bundle()
+        with (self.root / 'SHA256SUMS').open('a') as stream:
+            stream.write('0' * 64 + '  ../outside\n')
+        with self.assertRaisesRegex(runner.RunFailure, 'Invalid bundle manifest'):
+            runner.verify_bundle(self.root)
+
+    def test_cleanup_keeps_results_and_fixtures(self):
+        self.bundle()
+        (self.root / 'results').mkdir()
+        result = self.root / 'results/result.json'
+        result.write_text('keep')
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(runner.main(['--bundle', str(self.root), '--cleanup']), 0)
+        self.assertFalse((self.root / 'runtime').exists())
+        self.assertEqual(result.read_text(), 'keep')
+        self.assertTrue((self.root / 'fixtures/source.mp4').exists())
+
+    def test_cleanup_refuses_symlinked_runtime(self):
+        target = self.root / 'other'
+        target.mkdir()
+        (self.root / 'runtime').symlink_to(target, target_is_directory=True)
+        with self.assertRaises(runner.RunFailure):
+            runner.main(['--bundle', str(self.root), '--cleanup'])
+        self.assertTrue(target.exists())
+
+    def gate_values(self):
+        state = dict(presentation_delay_us=0, source_audio_frames=480, playback_source_audio_frames=480,
+                     timestamp_gap_frames=0, video_gaps=0, audio_gaps=0, encoded=True, muxed=True, failed=False)
+        av = dict(max_abs_offset_us=40000, drift_change_us=-20000, observed_span_seconds=1800)
+        return dict(seconds=1800, state=state, live=dict(av=av.copy()),
+                    recording=dict(audio_frames=480, av=av.copy()), inputs=dict(p95_us=50000, samples=100),
+                    rates=dict(delivery=59, presentation=59, recording=59), observed=480, pts_error=1000)
+
+    def test_exact_thresholds_pass(self):
+        self.assertTrue(all(runner.gate_checks(**self.gate_values()).values()))
+
+    def test_live_recorded_drift_input_rate_and_probes_fail_independently(self):
+        base = self.gate_values()
+        cases = [('live', 'av', 'max_abs_offset_us', 40001, 'live_av'),
+                 ('recording', 'av', 'drift_change_us', -20001, 'recorded_drift')]
+        for first, second, key, value, check in cases:
+            data = copy.deepcopy(base)
+            data[first][second][key] = value
+            self.assertFalse(runner.gate_checks(**data)[check])
+        data = copy.deepcopy(base)
+        data['inputs']['p95_us'] = 50001
+        self.assertFalse(runner.gate_checks(**data)['input_p95'])
+        data['inputs'].update(p95_us=50000, samples=99)
+        self.assertFalse(runner.gate_checks(**data)['input_probes'])
+        data = copy.deepcopy(base)
+        data['rates']['recording'] = 58.999
+        self.assertFalse(runner.gate_checks(**data)['rates'])
+
+    def test_short_run_does_not_claim_full_duration_or_probe_gate(self):
+        data = self.gate_values()
+        data['seconds'] = 60
+        checks = runner.gate_checks(**data)
+        self.assertNotIn('duration', checks)
+        self.assertNotIn('input_probes', checks)
+
+    def test_missing_session_message_is_exact_and_starts_no_work(self):
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(runner, 'preflight', side_effect=AssertionError('preflight started')), \
+             mock.patch.object(runner.subprocess, 'Popen', side_effect=AssertionError('process started')), \
+             contextlib.redirect_stdout(output):
+            self.assertEqual(runner.main(['--bundle', str(self.root)]), 1)
+        self.assertEqual(output.getvalue(), 'Run this from your niri desktop session.\n')
+        self.assertFalse((self.root / 'results').exists())
+
+    def test_relative_and_absolute_session_sockets_preserve_environment_values(self):
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(str(self.root / 'desktop'))
+            for name in ('desktop', str(self.root / 'desktop')):
+                session = runner.wayland_session(dict(WAYLAND_DISPLAY=name, XDG_RUNTIME_DIR=str(self.root)))
+                self.assertEqual(session['wayland_display'], name)
+                self.assertEqual(session['xdg_runtime_dir'], str(self.root))
+                self.assertEqual(session['wayland_socket'], str(self.root / 'desktop'))
+
+    def test_non_socket_session_refuses_without_connecting(self):
+        (self.root / 'desktop').touch()
+        with self.assertRaisesRegex(runner.RunFailure, '^Run this from your niri desktop session.$'):
+            runner.wayland_session(dict(WAYLAND_DISPLAY='desktop', XDG_RUNTIME_DIR=str(self.root)))
+
+    def test_invalid_visibility_is_not_a_silent_pass_or_failure(self):
+        data = self.gate_values()
+        data.update(live=None, inputs=None, visibility_valid=False)
+        checks = runner.gate_checks(**data)
+        for key in ('live_av', 'live_drift', 'input_p95', 'input_probes', 'presentation_rate', 'duration', 'rates'):
+            self.assertIsNone(checks[key], key)
+        self.assertTrue(checks['recorded_av'])
+        self.assertTrue(checks['audio_preserved'])
+        data['rates']['recording'] = 58
+        self.assertFalse(runner.gate_checks(**data)['recording_rate'])
+
+    def test_invalid_stages_remain_invalid_in_summary_and_exit_nonzero(self):
+        self.bundle()
+        result = dict(passed=False, status='INVALID', checks={'live_av': None},
+                      scratch_cleanup=dict(passed=True, leftovers=[], observed_owned={}))
+        output = io.StringIO()
+        tracker = mock.Mock(owned={})
+        tracker.finish.return_value = dict(passed=True, leftovers=[])
+        with mock.patch.dict(os.environ), \
+             mock.patch.object(runner, 'ScratchTracker', return_value=tracker), \
+             mock.patch.object(runner, 'wayland_session', return_value=dict(wayland_display='wayland-0', xdg_runtime_dir='/run/user/1000')), \
+             mock.patch.object(runner, 'preflight', return_value={}), \
+             mock.patch.object(runner, 'run_stage', return_value=result), \
+             mock.patch.object(runner.ctypes, 'CDLL') as libc, \
+             contextlib.redirect_stdout(output):
+            libc.return_value.prctl.return_value = 0
+            self.assertEqual(runner.main(['--bundle', str(self.root)]), 1)
+        folder = next((self.root / 'results').iterdir())
+        summary = json.loads((folder / 'summary.json').read_text())
+        self.assertEqual(summary['status'], 'INVALID')
+        self.assertFalse(summary['passed'])
+        self.assertIn('INVALID', output.getvalue())
+
+
+class VisibilityTests(unittest.TestCase):
+    def events(self):
+        result = [dict(event='presentation-clock', app_us=1, clock_id=1, compatible=True),
+                  dict(event='output-mode', app_us=2, output=1, width=3840, height=2160, refresh_millihz=144000),
+                  dict(event='output-mode', app_us=3, output=2, width=1920, height=1080, refresh_millihz=60000)]
+        for index in range(60):
+            submitted = 1000000 + index * 16667
+            result.extend([dict(event='surface-commit', app_us=submitted, commit=index + 1, number=index),
+                dict(event='frame-callback', app_us=submitted + 16667, commit=index + 1),
+                dict(event='presentation-feedback', app_us=submitted + 16700, commit=index + 1,
+                     submitted_app_us=submitted, presented_app_us=submitted + 16000, number=index,
+                     raw_ns=(submitted + 16000) * 1000, refresh_ns=16666667, flags=7, output=2,
+                     sequence=index + 1, mapping_uncertainty_us=1)])
+        result.append(dict(event='window-end', app_us=result[-1]['app_us'] + 1000))
+        return sorted(result, key=lambda e: e['app_us'])
+
+    def test_normal_feedback_uses_synchronized_output_not_first_monitor(self):
+        check = visibility.inspect(self.events())
+        self.assertTrue(check['valid'], check)
+        self.assertEqual(check['outputs'][0]['refresh_hz'], 60)
+        self.assertEqual(check['outputs'][0]['output'], 2)
+        self.assertEqual(check['presentation_feedback']['count'], 60)
+
+    def test_stopped_callbacks_mark_the_actual_tail_invalid(self):
+        events = self.events()
+        cutoff = 1500000
+        events = [e for e in events if e['event'] != 'frame-callback' or e['app_us'] < cutoff]
+        check = visibility.inspect(events)
+        self.assertFalse(check['valid'])
+        interval = check['invalid_intervals'][-1]
+        self.assertLess(interval['start_app_us'], cutoff)
+        self.assertEqual(interval['end_app_us'], events[-1]['app_us'])
+
+    def test_abrupt_exit_keeps_the_unobserved_tail_instead_of_stopping_at_last_event(self):
+        events = [e for e in self.events() if e['event'] != 'window-end']
+        boundary = events[-1]['app_us'] + 2000000
+        check = visibility.inspect(events, observation_end_app_us=boundary)
+        self.assertEqual(check['status'], 'INVALID')
+        self.assertEqual(check['end_boundary'], 'observer-end')
+        self.assertEqual(check['invalid_intervals'][-1]['end_app_us'], boundary)
+
+    def test_empty_startup_log_cannot_invent_an_uptime_long_visibility_interval(self):
+        check = visibility.inspect([], observation_end_app_us=90000000000)
+        self.assertEqual(check['status'], 'INVALID')
+        self.assertEqual(check['observation_app_us'], [90000000000, 90000000000])
+
+    def test_throttled_callbacks_are_invalid_not_59fps_failure(self):
+        events = [e for e in self.events() if e['event'] != 'frame-callback' or e['commit'] % 2 == 0]
+        check = visibility.inspect(events)
+        self.assertEqual(check['status'], 'INVALID')
+        self.assertTrue(any('throttled' in i['reason'] for i in check['invalid_intervals']))
+
+    def test_high_refresh_half_rate_callbacks_are_also_throttled(self):
+        events = self.events()
+        for e in events:
+            if e['event'] == 'output-mode' and e['output'] == 2:
+                e['refresh_millihz'] = 120000
+            elif e['event'] == 'presentation-feedback':
+                e['refresh_ns'] = 8333333
+        self.assertTrue(any('throttled' in i['reason'] for i in visibility.inspect(events)['invalid_intervals']))
+
+    def test_missing_feedback_does_not_use_commit_time_as_presentation(self):
+        events = [e for e in self.events() if e['event'] != 'presentation-feedback']
+        check = visibility.inspect(events)
+        self.assertFalse(check['valid'])
+        self.assertEqual(check['presentation_feedback']['count'], 0)
+
+    def test_discarded_picture_does_not_invalidate_otherwise_healthy_cadence(self):
+        events = self.events()
+        row = next(e for e in events if e['event'] == 'presentation-feedback')
+        row['event'] = 'presentation-discarded'
+        check = visibility.inspect(events)
+        self.assertTrue(check['valid'])
+        self.assertEqual(check['presentation_feedback']['count'], 59)
+        self.assertEqual(check['presentation_feedback']['discarded'], 1)
+
+    def test_brief_pending_feedback_at_normal_close_is_recorded_not_fabricated(self):
+        events = self.events()
+        events.append(dict(event='feedback-pending', app_us=events[-1]['app_us'], commit=61))
+        check = visibility.inspect(events)
+        self.assertTrue(check['valid'])
+        self.assertEqual(check['presentation_feedback']['pending_at_close'], 1)
+
+    def test_unknown_refresh_and_clock_cannot_pass(self):
+        events = self.events()
+        for e in events:
+            if e['event'] == 'output-mode':
+                e['refresh_millihz'] = 0
+            if e['event'] == 'presentation-clock':
+                e['compatible'] = False
+        self.assertFalse(visibility.inspect(events)['valid'])
+
+
+if __name__ == '__main__':
+    unittest.main()

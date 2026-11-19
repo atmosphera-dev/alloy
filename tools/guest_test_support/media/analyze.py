@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Inspect actual decoded recording and virtual display/audio-device samples."""
+"""Inspect decoded recordings and app presentation/audio-device observations."""
 from array import array
 import bisect
 import json

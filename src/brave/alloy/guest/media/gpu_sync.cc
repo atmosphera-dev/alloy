@@ -1,0 +1,81 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "brave/alloy/guest/media/gpu_sync.h"
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <linux/sync_file.h>
+#include <mutex>
+#include <sys/ioctl.h>
+#include <thread>
+#include <utility>
+namespace alloy::guest::media {
+namespace {
+bool Info(int fd, sync_file_info* info) {
+  int result;
+  do { result = ioctl(fd, SYNC_IOC_FILE_INFO, info); } while (result < 0 && errno == EINTR);
+  return result == 0;
+}
+}
+bool IsSyncFile(int fd) { sync_file_info info = {}; return fd >= 0 && Info(fd, &info); }
+FenceState ProbeSyncFile(int fd) {
+  sync_file_info info = {};
+  if (!Info(fd, &info) || info.status < 0) return FenceState::kError;
+  return info.status ? FenceState::kComplete : FenceState::kPending;
+}
+struct GpuRetirements::State {
+  struct Pending {
+    std::vector<base::ScopedFD> resources, fences;
+    std::function<void(bool)> done;
+  };
+  explicit State(FenceProbe value) : probe(std::move(value)) {}
+  void Run() {
+    std::vector<Pending> active;
+    for (;;) {
+      {
+        std::unique_lock lock(mutex);
+        if (active.empty()) cv.wait(lock, [this] { return stopping || !incoming.empty(); });
+        for (auto& item : incoming) active.push_back(std::move(item));
+        incoming.clear();
+        if (active.empty() && stopping) return;
+      }
+      for (auto it = active.begin(); it != active.end();) {
+        bool complete = true, failed = false;
+        for (const auto& fd : it->fences) {
+          auto result = probe(fd.get());
+          failed |= result == FenceState::kError;
+          complete &= result != FenceState::kPending;
+        }
+        if (complete) {
+          auto done = std::move(it->done);
+          it = active.erase(it);
+          done(!failed);
+        } else { ++it; }
+      }
+      std::unique_lock lock(mutex);
+      if (!active.empty()) cv.wait_for(lock, std::chrono::milliseconds(5), [this] { return !incoming.empty(); });
+    }
+  }
+  const FenceProbe probe;
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool stopping = false;
+  std::vector<Pending> incoming;
+};
+GpuRetirements::GpuRetirements(FenceProbe probe) : state_(std::make_shared<State>(std::move(probe))) {
+  std::thread([state = state_] { state->Run(); }).detach();
+}
+GpuRetirements::~GpuRetirements() {
+  { std::lock_guard lock(state_->mutex); state_->stopping = true; }
+  state_->cv.notify_one();
+}
+void GpuRetirements::Retire(std::vector<base::ScopedFD> resources,
+                           std::vector<base::ScopedFD> fences, std::function<void(bool)> done) {
+  if (fences.empty()) { resources.clear(); done(true); return; }
+  {
+    std::lock_guard lock(state_->mutex);
+    state_->incoming.push_back({std::move(resources), std::move(fences), std::move(done)});
+  }
+  state_->cv.notify_one();
+}
+}  // namespace alloy::guest::media

@@ -51,6 +51,23 @@ class AlloyGuestSettings : public virtual CefBaseRefCounted {
   ///
   /*--cef()--*/
   virtual CefString GetReadOnlyDataDirectory() = 0;
+  ///
+  /// Return the explicitly selected Linux render-node path, or empty for CPU.
+  ///
+  /*--cef()--*/
+  virtual CefString GetGpuAdapter() = 0;
+  ///
+  /// Return the app-owned private Wayland socket's absolute path. No ambient
+  /// desktop display is used. The app owns this service and its lifetime.
+  ///
+  /*--cef()--*/
+  virtual CefString GetGpuDisplay() = 0;
+  ///
+  /// True selects transport-owned dma-bufs. False with a GPU adapter selects
+  /// shared-memory pictures composed on that GPU. No automatic fallback.
+  ///
+  /*--cef()--*/
+  virtual bool UsesGpuFrames() = 0;
 };
 
 ///
@@ -136,6 +153,12 @@ class AlloyGuestView : public virtual CefBaseRefCounted {
   ///
   /*--cef()--*/
   virtual CefRefPtr<AlloyGuestAccessibility> GetAccessibility() = 0;
+  ///
+  /// Return this view's app-only PCM and reference-clock endpoint, using the
+  /// same session authority and resource lane as its picture stream.
+  ///
+  /*--cef()--*/
+  virtual CefRefPtr<AlloyGuestMedia> GetMedia() = 0;
   ///
   /// Queue a URL while ACTIVE, using CEF's normal scheme validation and native
   /// admission. Invalid URLs return false before queuing and do not change the
@@ -248,6 +271,22 @@ CefRefPtr<AlloyGuestSettings> AlloyCreateGuestSettings(
     const CefString& storage_mode, const CefString& network_state,
     const CefString& required_protection, bool allow_developmental_unavailable,
     const CefString& read_only_data_directory);
+
+///
+/// EXPERIMENTAL: Same session/protection contract with an explicit Linux GPU
+/// adapter and app-owned private Wayland service. The pinned headless Ozone
+/// backend cannot export native pixmaps. |gpu_display| is an absolute socket
+/// path for that private service, never an implicit desktop connection.
+/// |gpu_frames| selects dma-buf leases rather than GPU-composed CPU pictures.
+/// Invalid settings or unavailable native startup never select CPU or weaken
+/// filesystem protection. The app closes this service after session closure.
+///
+/*--cef(added=experimental,optional_param=read_only_data_directory)--*/
+CefRefPtr<AlloyGuestSettings> AlloyCreateGuestGpuSettings(
+    const CefString& storage_mode, const CefString& network_state,
+    const CefString& required_protection, bool allow_developmental_unavailable,
+    const CefString& read_only_data_directory, const CefString& gpu_adapter,
+    const CefString& gpu_display, bool gpu_frames);
 
 ///
 /// EXPERIMENTAL: Start a separate bundled browser-host using the inherited

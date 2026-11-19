@@ -1,0 +1,287 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "brave/alloy/guest/media/audio_output.h"
+#include "brave/alloy/guest/media/pcm_ring.h"
+#include "brave/alloy/guest/media/reference_time_bridge.h"
+#include "brave/alloy/guest/media/session_clock.h"
+#include "brave/alloy/guest/media/reference_timeline.h"
+#include <array>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <thread>
+#include <unistd.h>
+#include "base/functional/callback_helpers.h"
+#include "base/test/task_environment.h"
+#include "brave/alloy/guest/session/extensions.h"
+#include "media/audio/audio_device_description.h"
+#include "media/audio/audio_device_info_accessor_for_tests.h"
+#include "media/audio/audio_manager.h"
+#include "media/audio/test_audio_thread.h"
+#include "media/base/audio_parameters.h"
+#include "testing/gtest/include/gtest/gtest.h"
+namespace alloy::guest::media {
+namespace {
+const Owner kOwner{1, 2, 3, 4};
+constexpr std::array<float, 4> kLeft{0.25f, -0.25f, 0.5f, -0.5f};
+constexpr std::array<float, 4> kRight{-0.75f, 0.75f, -1.0f, 1.0f};
+const float* kPcm[] = {kLeft.data(), kRight.data()};
+bool Configure(PcmRing& ring, uint32_t slots = 2) {
+  return ring.Configure(slots, slots * 32, 48000, ::media::CHANNEL_LAYOUT_STEREO, 2, 4);
+}
+TEST(GuestPcm, CopiesPlanesBeforeCallbackReturns) {
+  PcmRing ring;
+  ASSERT_TRUE(Configure(ring));
+  std::array<float, 4> left = kLeft;
+  const float* data[] = {left.data(), kRight.data()};
+  ASSERT_TRUE(ring.Capture(kOwner, data, 4, 123, 1234567, 0));
+  left.fill(0);
+  auto packet = ring.Take(); ASSERT_TRUE(packet);
+  std::array<float, 8> actual;
+  ASSERT_EQ(32, pread(ring.Handle(packet->token), actual.data(), 32, 0));
+  for (int i = 0; i < 4; ++i) { EXPECT_EQ(kLeft[i], actual[i]); EXPECT_EQ(kRight[i], actual[i + 4]); }
+  EXPECT_EQ(123u, packet->time_us);
+  EXPECT_EQ(1234567, packet->source_us);
+}
+TEST(GuestPcm, FullPoolDropsWithoutOverwritingAndReportsSampleGap) {
+  PcmRing ring; ASSERT_TRUE(Configure(ring, 1));
+  ASSERT_TRUE(ring.Capture(kOwner, kPcm, 4, 1, 1001, 0));
+  auto held = ring.Take(); ASSERT_TRUE(held);
+  EXPECT_FALSE(ring.Capture(kOwner, kPcm, 4, 2, 1002, 0));
+  EXPECT_EQ(4u, ring.dropped_frames());
+  std::array<float, 8> actual;
+  ASSERT_EQ(32, pread(ring.Handle(held->token), actual.data(), 32, 0));
+  EXPECT_EQ(kLeft[0], actual[0]);
+  EXPECT_TRUE(ring.Release(kOwner, held->token));
+  ASSERT_TRUE(ring.Capture(kOwner, kPcm, 4, 3, 1003, 0));
+  auto next = ring.Take(); ASSERT_TRUE(next);
+  EXPECT_EQ(8u, next->first_sample); EXPECT_EQ(3u, next->sequence);
+  EXPECT_EQ(4u, next->dropped_frames);
+}
+TEST(GuestPcm, OriginalOwnerAndTokenAreTheOnlyReleaseAuthority) {
+  PcmRing ring; ASSERT_TRUE(Configure(ring, 1));
+  ASSERT_TRUE(ring.Capture(kOwner, kPcm, 4, 1, 1, 0));
+  auto packet = ring.Take(); ASSERT_TRUE(packet);
+  auto wrong = kOwner; ++wrong.document;
+  EXPECT_FALSE(ring.Release(wrong, packet->token));
+  EXPECT_FALSE(ring.Release(kOwner, packet->token + 1));
+  EXPECT_TRUE(ring.Release(kOwner, packet->token));
+  EXPECT_FALSE(ring.Release(kOwner, packet->token));
+}
+TEST(GuestPcm, NavigationAndRestartRetireSourceEpochWithoutMutatingOldLease) {
+  PcmRing ring; ASSERT_TRUE(Configure(ring));
+  ASSERT_TRUE(ring.Capture(kOwner, kPcm, 4, 1, 1, 0));
+  auto first = ring.Take(); ASSERT_TRUE(first);
+  auto next_owner = kOwner; ++next_owner.document;
+  ASSERT_TRUE(ring.Capture(next_owner, kPcm, 4, 2, 2, 0));
+  auto next = ring.Take(); ASSERT_TRUE(next);
+  EXPECT_GT(next->generation, first->generation); EXPECT_EQ(0u, next->first_sample);
+  EXPECT_TRUE(ring.Release(kOwner, first->token));
+  ASSERT_TRUE(ring.Capture(next_owner, kPcm, 4, 3, 3, 0, true));
+  auto restarted = ring.Take(); ASSERT_TRUE(restarted);
+  EXPECT_GT(restarted->generation, next->generation); EXPECT_EQ(0u, restarted->first_sample);
+}
+TEST(GuestPcm, NativeGlitchHasDurationAndMissingSamplePositions) {
+  PcmRing ring; ASSERT_TRUE(Configure(ring));
+  ASSERT_TRUE(ring.Capture(kOwner, kPcm, 4, 1, 1, 1000));
+  auto packet = ring.Take(); ASSERT_TRUE(packet);
+  EXPECT_EQ(48u, packet->first_sample); EXPECT_EQ(48u, packet->dropped_frames);
+  EXPECT_EQ(1000u, packet->gap_us);
+}
+TEST(GuestPcm, ShortPacketIsTightlyPackedAndBoundsAreExact) {
+  PcmRing ring; ASSERT_TRUE(Configure(ring));
+  ASSERT_TRUE(ring.Capture(kOwner, kPcm, 2, 1, 1, 0));
+  auto packet = ring.Take(); ASSERT_TRUE(packet); EXPECT_EQ(16u, packet->bytes);
+  std::array<float, 4> actual;
+  ASSERT_EQ(16, pread(ring.Handle(packet->token), actual.data(), 16, 0));
+  EXPECT_EQ(kLeft[0], actual[0]); EXPECT_EQ(kLeft[1], actual[1]);
+  EXPECT_EQ(kRight[0], actual[2]); EXPECT_EQ(kRight[1], actual[3]);
+}
+TEST(GuestPcm, SealsRefuseWritesAndResizeAndMappingSurvivesProducer) {
+  void* mapping = MAP_FAILED;
+  {
+    PcmRing ring; ASSERT_TRUE(Configure(ring));
+    ASSERT_TRUE(ring.Capture(kOwner, kPcm, 4, 1, 1, 0));
+    auto packet = ring.Take(); ASSERT_TRUE(packet);
+    const int fd = ring.Handle(packet->token);
+    EXPECT_LT(pwrite(fd, kLeft.data(), 4, 0), 0);
+    EXPECT_LT(ftruncate(fd, 0), 0);
+    EXPECT_EQ(MAP_FAILED, mmap(nullptr, 32, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    mapping = mmap(nullptr, 32, PROT_READ, MAP_SHARED, fd, 0);
+    ASSERT_NE(MAP_FAILED, mapping);
+    ring.Retire(); EXPECT_FALSE(ring.Capture(kOwner, kPcm, 4, 2, 2, 0));
+  }
+  EXPECT_EQ(kLeft[0], static_cast<const float*>(mapping)[0]);
+  EXPECT_EQ(0, munmap(mapping, 32));
+}
+TEST(GuestPcm, InvalidConfigurationAndPacketsCannotCrossCapacity) {
+  PcmRing ring;
+  EXPECT_FALSE(ring.Configure(0, 32, 48000, 3, 2, 4));
+  EXPECT_FALSE(ring.Configure(2, 63, 48000, 3, 2, 4));
+  EXPECT_FALSE(ring.Configure(1, 32, 0, 3, 2, 4));
+  ASSERT_TRUE(Configure(ring, 1));
+  EXPECT_FALSE(Configure(ring));
+  EXPECT_FALSE(ring.Capture(kOwner, nullptr, 4, 1, 1, 0));
+  EXPECT_FALSE(ring.Capture(kOwner, kPcm, 5, 1, 1, 0));
+  EXPECT_FALSE(ring.Ready()); EXPECT_EQ(9u, ring.dropped_frames());
+}
+TEST(GuestPcm, MetadataCarriesMicrosecondsAndRejectsMalformedExtents) {
+  PcmRing ring; ASSERT_TRUE(Configure(ring));
+  ASSERT_TRUE(ring.Capture(kOwner, kPcm, 4, 1234567, 2345678, 0));
+  auto packet = ring.Take(); ASSERT_TRUE(packet);
+  std::string text; ASSERT_TRUE(PackPcm(*packet, &text));
+  PcmInfo copy; ASSERT_TRUE(UnpackPcm(kOwner, text, &copy));
+  EXPECT_EQ(1234567u, copy.time_us); EXPECT_EQ(2345678, copy.source_us);
+  std::vector<std::string> fields; ASSERT_TRUE(UnpackFields(text, 14, &fields));
+  fields[12] = "31"; ASSERT_TRUE(PackFields(fields, &text)); EXPECT_FALSE(UnpackPcm(kOwner, text, &copy));
+  fields[12] = "32"; fields[13] = "other";
+  ASSERT_TRUE(PackFields(fields, &text)); EXPECT_FALSE(UnpackPcm(kOwner, text, &copy));
+}
+TEST(GuestClock, SourceReferenceIsNotCallbackArrivalAndCannotPrecedeOrigin) {
+  const auto origin = base::TimeTicks() + base::Seconds(10);
+  SessionClock clock(origin);
+  EXPECT_EQ(1234567u, clock.Map(origin + base::Microseconds(1234567)));
+  EXPECT_FALSE(clock.Map(base::TimeTicks()));
+  EXPECT_FALSE(clock.Map(origin - base::Microseconds(1)));
+}
+TEST(GuestClock, ExchangesBoundOffsetAndPreferTightestSample) {
+  ClockMapping clock;
+  auto first = clock.Observe(1000000, 100, 110, 1000030); ASSERT_TRUE(first);
+  EXPECT_EQ(-999910, first->offset_us); EXPECT_LE(first->uncertainty_us, 11u);
+  auto second = clock.Observe(2000000, 1000100, 1000100, 2000020); ASSERT_TRUE(second);
+  EXPECT_EQ(first->generation, second->generation);
+  auto wide = clock.Observe(3000000, 2000100, 2000200, 3000400); ASSERT_TRUE(wide);
+  EXPECT_EQ(second->uncertainty_us, wide->uncertainty_us);
+}
+TEST(GuestClock, DiscontinuityResetsMappingAndInvalidExchangeDoesNot) {
+  ClockMapping clock;
+  auto a = clock.Observe(1000, 500, 500, 1020); ASSERT_TRUE(a);
+  auto b = clock.Observe(2000, 3000, 3000, 2020); ASSERT_TRUE(b);
+  EXPECT_GT(b->generation, a->generation);
+  EXPECT_FALSE(clock.Observe(4000, 1, 2, 3000));
+  EXPECT_FALSE(clock.Observe(1, 10, 20, 2));
+}
+TEST(GuestClock, CallbackScopesRestoreNestedReferencesAndAreThreadLocal) {
+  EXPECT_EQ(nullptr, ScopedSourceReference::Frame());
+  SourceReference reference{base::TimeTicks() + base::Seconds(1), 1234567, 0};
+  ScopedSourceReference outer(ScopedSourceReference::Kind::kFrame, reference);
+  EXPECT_EQ(1234567, ScopedSourceReference::Frame()->source_us);
+  {
+    ScopedSourceReference inner(ScopedSourceReference::Kind::kAudio,
+                                 {reference.reference, 7654321, 1000});
+    EXPECT_EQ(1234567, ScopedSourceReference::Frame()->source_us);
+    EXPECT_EQ(7654321, ScopedSourceReference::Audio()->source_us);
+    EXPECT_EQ(1000u, ScopedSourceReference::Audio()->gap_us);
+    std::thread thread([] { EXPECT_EQ(nullptr, ScopedSourceReference::Frame());
+                            EXPECT_EQ(nullptr, ScopedSourceReference::Audio()); });
+    thread.join();
+  }
+  EXPECT_EQ(nullptr, ScopedSourceReference::Audio());
+}
+TEST(GuestAudioOutput, FactorySelectsVirtualDeviceBeforeNativeBackends) {
+  base::test::TaskEnvironment tasks;
+  const char* previous = getenv("ALLOY_GUEST_RUNTIME");
+  const std::optional<std::string> saved = previous ? std::make_optional<std::string>(previous) : std::nullopt;
+  ASSERT_EQ(0, setenv("ALLOY_GUEST_RUNTIME", "1", 1));
+  auto manager = ::media::AudioManager::CreateForTesting(std::make_unique<::media::TestAudioThread>(false));
+  ::media::AudioDeviceInfoAccessorForTests devices(manager.get());
+  EXPECT_EQ("AlloyGuestAppOnly", manager->GetName());
+  EXPECT_TRUE(devices.HasAudioOutputDevices()); EXPECT_FALSE(devices.HasAudioInputDevices());
+  ::media::AudioDeviceDescriptions output, input;
+  devices.GetAudioOutputDeviceDescriptions(&output);
+  devices.GetAudioInputDeviceDescriptions(&input);
+  EXPECT_EQ(1u, output.size()); EXPECT_TRUE(input.empty());
+  ::media::AudioParameters params(::media::AudioParameters::AUDIO_PCM_LOW_LATENCY,
+      ::media::ChannelLayoutConfig::Stereo(), 48000, 480);
+  EXPECT_EQ(nullptr, manager->MakeAudioInputStream(params,
+      ::media::AudioDeviceDescription::kDefaultDeviceId, base::DoNothing()));
+  EXPECT_EQ(nullptr, manager->MakeAudioOutputStream(params, "native-speakers", base::DoNothing()));
+  auto* stream = manager->MakeAudioOutputStream(params,
+      ::media::AudioDeviceDescription::kDefaultDeviceId, base::DoNothing());
+  ASSERT_NE(nullptr, stream); EXPECT_TRUE(stream->Open()); stream->Close();
+  EXPECT_TRUE(manager->Shutdown()); manager.reset();
+  if (saved) EXPECT_EQ(0, setenv("ALLOY_GUEST_RUNTIME", saved->c_str(), 1));
+  else EXPECT_EQ(0, unsetenv("ALLOY_GUEST_RUNTIME"));
+}
+struct TimedPicture {
+  uint64_t time;
+  uint64_t GetReferenceTimeUs() const { return time; }
+};
+TEST(GuestPresentation, MissingPicturesCannotPromoteAFutureFlash) {
+  TimedPicture previous{78126357}, flash{78193023};
+  TimedPicture* current = &previous;
+  std::deque<TimedPicture*> queue{&flash};
+  alloy::reference::SelectPicture(queue, current, 78160057);
+  EXPECT_EQ(&previous, current);
+  ASSERT_EQ(1u, queue.size());
+  alloy::reference::SelectPicture(queue, current, flash.time);
+  EXPECT_EQ(&flash, current); EXPECT_TRUE(queue.empty());
+}
+TEST(GuestPresentation, StartupWaitsForFirstDuePictureAndDrainsOnlyDueOnes) {
+  TimedPicture a{100}, b{200}, c{300};
+  TimedPicture* current = nullptr;
+  std::deque<TimedPicture*> queue{&a, &b, &c};
+  alloy::reference::SelectPicture(queue, current, 99);
+  EXPECT_EQ(nullptr, current); EXPECT_EQ(3u, queue.size());
+  alloy::reference::SelectPicture(queue, current, 250);
+  EXPECT_EQ(&b, current); ASSERT_EQ(1u, queue.size());
+  EXPECT_EQ(&c, queue.front());
+}
+TEST(GuestPresentation, AudioDelayDoesNotHoldBackPictures) {
+  constexpr int64_t offset = -1000000000000LL;
+  constexpr uint64_t picture = 2000000, path_latency = 1500;
+  const uint64_t due_at = 1000000000000ULL + picture;
+  EXPECT_EQ(picture, alloy::reference::PresentationReference(due_at, offset, 0));
+  alloy::reference::PictureLatency latency;
+  latency.Observe(picture, due_at - 1000, due_at + path_latency, offset);
+  EXPECT_EQ(path_latency, latency.delay_us());
+  EXPECT_EQ(0, alloy::reference::AudioWriteWait(picture, due_at + path_latency - 20000, offset, latency.delay_us(), 20000));
+  EXPECT_EQ(10000, alloy::reference::AudioWriteWait(picture, due_at + path_latency - 30000, offset, latency.delay_us(), 20000));
+  EXPECT_EQ(0u, alloy::reference::PresentationReference(10, -20, 0));
+}
+TEST(GuestPresentation, PictureLatencyTracksRecentPresentationsNotHeldFrontAge) {
+  alloy::reference::PictureLatency latency;
+  EXPECT_EQ(0u, latency.delay_us());
+  latency.Observe(100, 99, 101, 0);
+  latency.Observe(200, 199, 202, 0);
+  latency.Observe(300, 299, 100300, 0);
+  EXPECT_EQ(2u, latency.delay_us());
+  for (int i = 0; i < 120; ++i) latency.Observe(1000, 999, 1007, 0);
+  EXPECT_EQ(7u, latency.delay_us());
+  EXPECT_EQ(123u, latency.observations());
+}
+TEST(GuestPresentation, OverdueStartupPicturesCannotSeedAudioDelay) {
+  alloy::reference::PictureLatency latency;
+  latency.Observe(100, 78000, 78371, 0);
+  latency.Observe(200, 49000, 50034, 0);
+  EXPECT_EQ(0u, latency.delay_us());
+  EXPECT_EQ(2u, latency.late_arrivals());
+  latency.Observe(100000, 99000, 100800, 0);
+  EXPECT_EQ(800u, latency.delay_us());
+}
+TEST(GuestPresentation, RecordingKeepsPositiveReferenceGapsWithinOneSourceGeneration) {
+  constexpr uint64_t origin = 1860163;
+  EXPECT_EQ(0u, alloy::reference::RecordingSamplePosition(origin, origin, 48000));
+  EXPECT_EQ(480u, alloy::reference::RecordingSamplePosition(origin + 10000, origin, 48000));
+  // A source sample counter can remain contiguous across a timestamp jump.
+  // Both consumers must still honor the timestamp, without dropping samples.
+  EXPECT_EQ(1440u, alloy::reference::RecordingSamplePosition(origin + 30000, origin, 48000));
+}
+TEST(GuestPresentation, RecorderVideoOwnsIncomingReferencesNotAnAudioPhase) {
+  alloy::reference::PictureTimeline timeline;
+  uint64_t pts = 0;
+  EXPECT_TRUE(timeline.Accept(1000000, &pts)); EXPECT_EQ(0u, pts);
+  EXPECT_TRUE(timeline.Accept(1016610, &pts)); EXPECT_EQ(16610u, pts);
+  EXPECT_TRUE(timeline.Accept(1033560, &pts)); EXPECT_EQ(33560u, pts);
+  EXPECT_FALSE(timeline.Accept(1033000, &pts));
+  EXPECT_TRUE(timeline.Accept(1083512, &pts)); EXPECT_EQ(83512u, pts);
+  EXPECT_EQ(1000000u, timeline.origin_us());
+}
+TEST(GuestPresentation, NativeStoppedPositionWithQueuedAudioRequiresStart) {
+  EXPECT_FALSE(alloy::reference::AudioNeedsStart(true, 7680, 11520));
+  EXPECT_FALSE(alloy::reference::AudioNeedsStart(false, 7680, 7680));
+  EXPECT_FALSE(alloy::reference::AudioNeedsStart(false, 7680, 7600));
+  EXPECT_TRUE(alloy::reference::AudioNeedsStart(false, 7680, 11520));
+}
+}  // namespace
+}  // namespace alloy::guest::media

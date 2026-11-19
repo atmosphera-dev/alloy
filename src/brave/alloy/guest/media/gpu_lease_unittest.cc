@@ -1,0 +1,124 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "brave/alloy/guest/media/gpu_lease.h"
+#include "brave/alloy/guest/media/gpu_pool.h"
+#include "cef/include/alloy/alloy_guest_session.h"
+#include "cef/include/cef_api_hash.h"
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <fcntl.h>
+#include <mutex>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include "testing/gtest/include/gtest/gtest.h"
+namespace alloy::guest::media {
+namespace {
+GpuAllocation FakeStorage() {
+  GpuAllocation a;
+  a.layout = {123, kGpuArgb8888, 0, {{8, 0, 16}}};
+  base::ScopedFD fd(memfd_create("gpu-lease-test-double", MFD_CLOEXEC));
+  EXPECT_EQ(0, ftruncate(fd.get(), 16)); EXPECT_EQ(16, pwrite(fd.get(), "owned-pixels-1234", 16, 0));
+  a.planes.push_back(std::move(fd)); a.acquire.reset(eventfd(1, EFD_CLOEXEC)); return a;
+}
+stream::FrameInfo Info(const GpuAllocation& a) {
+  stream::FrameInfo info;
+  info.owner = {1, 2, 3, 4}; info.token = 1; info.generation = 7; info.sequence = 8;
+  info.width = info.height = 2; info.bytes = 16; info.gpu = a.layout; return info;
+}
+TEST(GuestGpuLease, IndependentFrameAndNativeConsumerReferencesRetireExactlyOnce) {
+  auto a = FakeStorage(); auto info = Info(a); int released = 0;
+  auto frame = MakeValidatedGpuFrame(info, std::move(a), std::make_shared<GpuRetirements>(), [&] { ++released; });
+  auto recorder = frame;
+  auto presentation_buffer = frame->GetGpuBuffer();
+  EXPECT_EQ(2, frame->GetWidth()); EXPECT_EQ(7u, frame->GetGeneration());
+  EXPECT_EQ(0u, frame->GetStride()); EXPECT_EQ(0u, frame->ReadPixels(nullptr, 0, 0));
+  frame = nullptr; EXPECT_EQ(0, released);
+  recorder = nullptr; EXPECT_EQ(0, released);
+  base::ScopedFD fd(presentation_buffer->CopyPlaneHandle(0)); ASSERT_TRUE(fd.is_valid());
+  EXPECT_TRUE(fcntl(fd.get(), F_GETFD) & FD_CLOEXEC);
+  EXPECT_EQ(-1, presentation_buffer->CopyPlaneHandle(1));
+  EXPECT_EQ(8u, presentation_buffer->GetPlaneStride(0));
+  EXPECT_EQ(kGpuArgb8888, presentation_buffer->GetDrmFormat());
+  EXPECT_FALSE(presentation_buffer->AddReleaseFence(fd.get()));
+  EXPECT_FALSE(presentation_buffer->AddReleaseFence(-1));
+  presentation_buffer = nullptr; EXPECT_EQ(1, released);
+  std::array<char, 16> pixels; ASSERT_EQ(16, pread(fd.get(), pixels.data(), 16, 0));
+  EXPECT_EQ(0, memcmp(pixels.data(), "owned-pixels-1234", 16));
+}
+TEST(GuestGpuLease, IngressRefusesMemfdOrEventfdMasqueradingAsNativeGpuResources) {
+  auto a = FakeStorage(); auto info = Info(a); int released = 0;
+  auto handles = std::move(a.planes); handles.push_back(std::move(a.acquire));
+  EXPECT_EQ(nullptr, ImportGpuFrame(info, std::move(handles), std::make_shared<GpuRetirements>(), [&] { ++released; }));
+  EXPECT_EQ(1, released);
+}
+TEST(GuestGpuLease, MissingDescriptorsAndMalformedMetadataReleaseOnlyTheOriginalToken) {
+  auto a = FakeStorage(); auto info = Info(a); int released = 0;
+  EXPECT_EQ(nullptr, ImportGpuFrame(info, {}, std::make_shared<GpuRetirements>(), [&] { ++released; }));
+  info.gpu.planes[0].offset = UINT64_MAX;
+  EXPECT_EQ(nullptr, ImportGpuFrame(info, {}, std::make_shared<GpuRetirements>(), [&] { ++released; }));
+  EXPECT_EQ(2, released);
+}
+TEST(GuestGpuLease, RetainedNativeBufferDoesNotDependOnParentFrameOrSessionLifetime) {
+  auto storage = FakeStorage(); auto info = Info(storage); int released = 0;
+  base::ScopedFD original(fcntl(storage.planes[0].get(), F_DUPFD_CLOEXEC, 0));
+  auto retirements = std::make_shared<GpuRetirements>();
+  auto frame = MakeValidatedGpuFrame(info, std::move(storage), retirements, [&] { ++released; });
+  auto buffer = frame->GetGpuBuffer();
+  frame = nullptr; retirements.reset(); original.reset();
+  base::ScopedFD plane(buffer->CopyPlaneHandle(0)), fence(buffer->CopyAcquireFence());
+  EXPECT_EQ(123u, buffer->GetAdapterDevice()); EXPECT_TRUE(plane.is_valid()); EXPECT_TRUE(fence.is_valid());
+  EXPECT_TRUE(fcntl(fence.get(), F_GETFD) & FD_CLOEXEC);
+  EXPECT_EQ(0, released);
+  std::array<char, 16> pixels; ASSERT_EQ(16, pread(plane.get(), pixels.data(), 16, 0));
+  EXPECT_EQ(0, memcmp(pixels.data(), "owned-pixels-1234", 16));
+  buffer = nullptr; EXPECT_EQ(1, released);
+}
+TEST(GuestGpuSettings, ExplicitAdapterPrivateDisplayAndUnchangedProtection) {
+  const char* hash = cef_api_hash(CEF_API_VERSION, 0); ASSERT_NE(nullptr, hash);
+  auto settings = AlloyCreateGuestGpuSettings("memory", "keep", "data-writes-denied", false, "",
+      "/dev/dri/renderD128", "/run/user/1000/alloy-private-wayland", true);
+  ASSERT_NE(nullptr, settings); EXPECT_TRUE(settings->UsesGpuFrames());
+  EXPECT_EQ("data-writes-denied", settings->GetRequiredProtection().ToString());
+  EXPECT_FALSE(settings->AllowsDevelopmentalUnavailable());
+  EXPECT_EQ("/dev/dri/renderD128", settings->GetGpuAdapter().ToString());
+  EXPECT_EQ(nullptr, AlloyCreateGuestGpuSettings("memory", "keep", "data-writes-denied", false, "", "", "/run/wayland", true));
+  EXPECT_EQ(nullptr, AlloyCreateGuestGpuSettings("memory", "keep", "data-writes-denied", false, "", "/dev/dri/renderD128", "", true));
+  EXPECT_EQ(nullptr, AlloyCreateGuestGpuSettings("memory", "keep", "data-writes-denied", false, "", "/dev/dri/card0", "/run/wayland", true));
+  auto cpu = AlloyCreateGuestSettings("memory", "keep", "data-writes-denied", false, "");
+  ASSERT_NE(nullptr, cpu); EXPECT_TRUE(cpu->GetGpuAdapter().empty()); EXPECT_FALSE(cpu->UsesGpuFrames());
+}
+TEST(GuestGpuNative, InvalidOrMissingRenderNodesCannotSelectAnotherDevice) {
+  EXPECT_EQ(nullptr, CreateNativeGpuCopier(""));
+  EXPECT_EQ(nullptr, CreateNativeGpuCopier("/dev/null"));
+  EXPECT_EQ(nullptr, CreateNativeGpuCopier("/dev/dri/renderD99999999"));
+}
+TEST(GuestGpuLease, BothConsumerFencesGateTheOriginalReleaseAfterFinalReference) {
+  auto storage = FakeStorage(); const auto info = Info(storage);
+  const int owned = storage.planes[0].get();
+  base::ScopedFD a(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)), b(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+  std::mutex mutex; std::condition_variable cv; int released = 0;
+  auto retirements = std::make_shared<GpuRetirements>([](int fd) {
+    pollfd p{fd, POLLIN, 0};
+    return poll(&p, 1, 0) == 1 && (p.revents & POLLIN) ? FenceState::kComplete : FenceState::kPending;
+  });
+  auto frame = MakeValidatedGpuFrame(info, std::move(storage), retirements, [&] {
+    std::lock_guard lock(mutex); ++released; cv.notify_one();
+  }, [](int) { return true; });  // Internal fake fence ingress; public ingress still requires sync_file.
+  auto display = frame->GetGpuBuffer(), recorder = frame->GetGpuBuffer();
+  ASSERT_TRUE(display->AddReleaseFence(a.get())); ASSERT_TRUE(recorder->AddReleaseFence(b.get()));
+  frame = nullptr; display = nullptr; retirements.reset();
+  const uint64_t signal = 1; ASSERT_EQ(8, write(a.get(), &signal, 8));
+  recorder = nullptr;
+  { std::unique_lock lock(mutex); EXPECT_FALSE(cv.wait_for(lock, std::chrono::milliseconds(30), [&] { return released; })); }
+  EXPECT_NE(-1, fcntl(owned, F_GETFD));
+  ASSERT_EQ(8, write(b.get(), &signal, 8));
+  { std::unique_lock lock(mutex); ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return released; })); EXPECT_EQ(1, released); }
+  EXPECT_EQ(-1, fcntl(owned, F_GETFD));
+}
+}  // namespace
+}  // namespace alloy::guest::media

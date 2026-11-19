@@ -3,10 +3,11 @@
 source_set("stream") {
   sources = [ "provider.cc", "frame_pool.cc", "frame_pool.h",
               "interaction.cc", "popup.cc", "popup.h" ]
-  deps = [ "..:provider_api" ]
+  deps = [ "..:provider_api", "../media:gpu" ]
   public_deps = [ ":resources" ]
 }
 source_set("resources") {
-  sources = [ "resource_lane.h", "resource_lane.cc", "interaction.h" ]
+  sources = [ "resource_lane.h", "resource_lane.cc", "interaction.h", "frame_info.h",
+              "../media/gpu_types.h" ]
   public_deps = [ "../protocol", "//base" ]
 }

@@ -12,6 +12,7 @@
 #include <utility>
 #include "base/strings/string_number_conversions.h"
 #include "brave/alloy/guest/stream/lease.h"
+#include "brave/alloy/guest/media/gpu_lease.h"
 #include "brave/alloy/guest/stream/input.h"
 #include "cef/include/alloy/alloy_guest_session.h"
 #include <atomic>
@@ -218,8 +219,8 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     FrameInfo info;
     if (!UnpackExtension(resource.envelope.payload, &request) ||
         request.feature != Feature::kStream || request.operation != "frame" ||
-        resource.handles.size() != 1 ||
-        !UnpackFrame(resource.envelope.owner, request.payload, &info) || request.id != info.token) {
+        !UnpackFrame(resource.envelope.owner, request.payload, &info) || request.id != info.token ||
+        resource.handles.size() != (info.gpu.planes.empty() ? 1 : info.gpu.planes.size() + 1)) {
       Unavailable();
       return;
     }
@@ -297,7 +298,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     FrameInfo info;
     std::string description;
     bool announced = false;
-    base::ScopedFD handle;
+    std::vector<base::ScopedFD> handles;
   };
   void QueueInteraction(Owner owner, InteractionData input) {
     auto receipt = MakeInteraction(owner, std::move(input));
@@ -326,7 +327,8 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   void Accept(Owner owner, const std::string& description, stream::Resource* resource) {
     FrameInfo info;
     if (!UnpackFrame(owner, description, &info)) { Unavailable(); return; }
-    base::ScopedFD ready;
+    std::vector<base::ScopedFD> ready;
+    std::shared_ptr<media::GpuRetirements> retirements;
     bool stale = false;
     {
       std::lock_guard lock(mutex_);
@@ -347,22 +349,32 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       auto& pending = found->second;
       if (pending.info.owner != owner || pending.description != description) return;
       if (resource) {
-        if (pending.handle.is_valid()) return;
-        pending.handle = std::move(resource->handles[0]);
+        if (!pending.handles.empty()) return;
+        pending.handles = std::move(resource->handles);
       } else {
         if (pending.announced) return;
         pending.announced = true;
       }
       stale = Older(owner, owner_);
-      if (!stale && (!pending.announced || !pending.handle.is_valid())) return;
-      ready = std::move(pending.handle);
+      if (!stale && (!pending.announced || pending.handles.empty())) return;
+      ready = std::move(pending.handles);
       pending_.erase(found);
+      if (!stale && !info.gpu.planes.empty()) {
+        if (!gpu_retirements_) gpu_retirements_ = std::make_shared<media::GpuRetirements>();
+        retirements = gpu_retirements_;
+      }
     }
     if (stale) { Released(info); return; }
     std::weak_ptr<State> weak = shared_from_this();
-    auto frame = ImportFrame(info, std::move(ready), [weak, info] {
+    auto release = [weak, info] {
       if (auto self = weak.lock()) self->Released(info);
-    });
+    };
+    CefRefPtr<AlloyGuestFrame> frame;
+    if (info.gpu.planes.empty()) {
+      frame = ImportFrame(info, std::move(ready[0]), std::move(release));
+    } else {
+      frame = media::ImportGpuFrame(info, std::move(ready), std::move(retirements), std::move(release));
+    }
     if (!frame) { Unavailable(); return; }
     std::lock_guard lock(mutex_);
     if (retired_) return;
@@ -410,6 +422,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   std::map<uint64_t, Pending> pending_;
   std::map<uint64_t, size_t> live_;
   std::map<uint64_t, Window> windows_;
+  std::shared_ptr<media::GpuRetirements> gpu_retirements_;
 };
 class Client final : public AlloyGuestStream {
  public:

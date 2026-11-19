@@ -1,0 +1,31 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#ifndef BRAVE_ALLOY_GUEST_MEDIA_GPU_SYNC_H_
+#define BRAVE_ALLOY_GUEST_MEDIA_GPU_SYNC_H_
+#include <functional>
+#include <memory>
+#include <vector>
+#include "base/files/scoped_file.h"
+namespace alloy::guest::media {
+enum class FenceState { kPending, kComplete, kError };
+bool IsSyncFile(int fd);
+FenceState ProbeSyncFile(int fd);
+using FenceProbe = std::function<FenceState(int)>;
+// One retirement worker per stream. It owns all descriptors until every GPU
+// consumer fence completes, even after stream/session shutdown. No final-ref
+// destructor or CEF callback waits for a consumer. Failed fences never return
+// a producer slot for reuse.
+class GpuRetirements {
+ public:
+  explicit GpuRetirements(FenceProbe probe = ProbeSyncFile);
+  ~GpuRetirements();
+  GpuRetirements(const GpuRetirements&) = delete;
+  GpuRetirements& operator=(const GpuRetirements&) = delete;
+  void Retire(std::vector<base::ScopedFD> resources,
+              std::vector<base::ScopedFD> fences, std::function<void(bool)> done);
+ private:
+  struct State;
+  std::shared_ptr<State> state_;
+};
+}  // namespace alloy::guest::media
+#endif

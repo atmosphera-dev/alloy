@@ -5,6 +5,7 @@
 #pragma once
 #include "include/cef_base.h"
 #include "include/cef_values.h"
+#include "include/alloy/alloy_guest_media.h"
 #include <vector>
 #if CEF_API_ADDED(CEF_EXPERIMENTAL)
 class AlloyGuestViewHandler;
@@ -107,7 +108,8 @@ class AlloyGuestInteraction : public virtual CefBaseRefCounted {
   virtual CefRefPtr<CefDictionaryValue> GetDetails() = 0;
 };
 ///
-/// EXPERIMENTAL: One immutable full BGRA8, premultiplied-alpha, sRGB CPU picture.
+/// EXPERIMENTAL: One immutable full picture. CPU storage is BGRA8,
+/// premultiplied-alpha, sRGB; GPU storage is the negotiated dma-buf lease.
 /// Its upper-left origin, stride and dimensions are in physical pixels. Retain
 /// independent references for presentation and recording; the producer cannot
 /// reuse its shared-memory slot until the last reference is released. ReadPixels
@@ -116,6 +118,14 @@ class AlloyGuestInteraction : public virtual CefBaseRefCounted {
 /*--cef(source=library,added=experimental)--*/
 class AlloyGuestFrame : public virtual CefBaseRefCounted {
  public:
+  ///
+  /// Return the transport-owned GPU lease, or null for sealed CPU storage.
+  /// GPU pictures have no CPU stride; ReadPixels returns zero, never a hidden
+  /// readback or transport fallback. GetByteSize is the conservative plane-FD
+  /// extent credit (shared backing appearing in several planes is counted per plane).
+  ///
+  /*--cef()--*/
+  virtual CefRefPtr<AlloyGuestGpuBuffer> GetGpuBuffer() = 0;
   ///
   /// Return the session-local view ID.
   ///
@@ -148,11 +158,28 @@ class AlloyGuestFrame : public virtual CefBaseRefCounted {
   /*--cef()--*/
   virtual uint64_t GetDroppedCount() = 0;
   ///
-  /// Session-monotonic microseconds at callback capture. CPU paint has no source
-  /// video timestamp. This is not app/guest clock synchronization or A/V sync.
+  /// Session-monotonic microseconds at callback capture, distinct from the
+  /// original compositor reference. Do not synchronize using callback arrival.
   ///
   /*--cef()--*/
   virtual uint64_t GetCaptureTimeUs() = 0;
+  ///
+  /// True when the original Chromium frame reference time was available.
+  ///
+  /*--cef()--*/
+  virtual bool HasReferenceTime() = 0;
+  ///
+  /// Original frame reference on the session clock, in microseconds. Valid only
+  /// when HasReferenceTime is true. PCM and input use this same clock origin.
+  ///
+  /*--cef()--*/
+  virtual uint64_t GetReferenceTimeUs() = 0;
+  ///
+  /// Original Chromium capture-relative frame timestamp, in microseconds.
+  /// This is source metadata, not a Unix epoch or callback-arrival timestamp.
+  ///
+  /*--cef()--*/
+  virtual int64_t GetSourceTimeUs() = 0;
   ///
   /// Return physical pixel width.
   ///

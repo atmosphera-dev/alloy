@@ -4,8 +4,10 @@
 #define BRAVE_ALLOY_GUEST_STREAM_VIEW_H_
 
 #include <functional>
+#include "base/time/time.h"
 #include "brave/alloy/guest/session/extensions.h"
 #include "brave/alloy/guest/stream/frame_pool.h"
+#include "brave/alloy/guest/media/gpu_pool.h"
 #include "brave/alloy/guest/stream/input.h"
 #include "cef/include/cef_browser.h"
 
@@ -15,7 +17,9 @@ using SendResource = std::function<bool(Envelope, const std::vector<int>&)>;
 class View {
  public:
   View(Owner owner, int width, int height, StreamEvent event,
-       SendResource resource, std::function<uint64_t()> clock);
+        SendResource resource, std::function<uint64_t()> clock,
+        std::function<std::optional<uint64_t>(base::TimeTicks)> reference_clock = {},
+        std::string gpu_adapter = {}, bool gpu_frames = false);
   void Bind(CefRefPtr<CefBrowser> browser);
   bool InitialGeometry(int width, int height, double scale);
   bool started() const { return started_ && !retired_; }
@@ -30,6 +34,8 @@ class View {
   bool Screen(CefScreenInfo& screen) const;
   bool ScreenPoint(int x, int y, int& screen_x, int& screen_y) const;
   void Paint(uint64_t surface, const void* pixels, int width, int height);
+  void AcceleratedPaint(uint64_t surface, const CefAcceleratedPaintInfo& info);
+  void PumpGpu();
   void PopupShow(bool visible);
   void PopupSize(const CefRect& rectangle);
   void Cursor(cef_cursor_type_t type, const CefCursorInfo& info);
@@ -51,6 +57,10 @@ class View {
   bool retired_ = false;
   bool starved_ = false;
   FramePool pool_;
+  const std::string gpu_adapter_;
+  const bool gpu_frames_;
+  std::unique_ptr<media::GpuPool> gpu_pool_;
+  base::TimeTicks next_gpu_frame_;
   Input input_;
   bool popup_visible_ = false;
   CefRect popup_;
@@ -58,6 +68,7 @@ class View {
   const StreamEvent event_;
   const SendResource resource_;
   const std::function<uint64_t()> clock_;
+  const std::function<std::optional<uint64_t>(base::TimeTicks)> reference_clock_;
 };
 }  // namespace alloy::guest::stream
 #endif

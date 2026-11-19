@@ -11,6 +11,7 @@ _implementation = [
   "session/interactions.h", "session/interactions.cc",
   "stream/resource_lane.h", "stream/resource_lane.cc",
   "stream/frame_pool.h", "stream/frame_pool.cc",
+  "stream/frame_info.h",
   "stream/lease.h", "stream/lease.cc", "stream/stream_client.h", "stream/stream_client.cc",
   "stream/view.h", "stream/view.cc",
   "session/view_adoption.h", "stream/input.h", "stream/input.cc",
@@ -30,6 +31,12 @@ _implementation = [
   "accessibility/ownership.h", "accessibility/ownership.cc",
   "accessibility/accessibility_client.h", "accessibility/accessibility_client.cc",
   "//cef/include/alloy/alloy_guest_accessibility.h",
+  "media/audio_output.h", "media/audio_output.cc", "media/session_clock.h", "media/session_clock.cc",
+  "media/reference_time_bridge.h", "media/reference_time_bridge.cc",
+  "media/pcm_ring.h", "media/pcm_ring.cc", "media/media_host.h", "media/media_host.cc",
+  "media/media_client.h", "media/media_client.cc",
+  "media/gpu_types.h", "media/gpu_types.cc", "media/gpu_pool.h", "media/gpu_pool.cc",
+  "media/gpu_sync.h", "media/gpu_sync.cc", "media/gpu_native.cc", "media/gpu_lease.h", "media/gpu_lease.cc",
   "namespace_lock/provider.cc", "capture/provider.cc",
   "integration/request_owner.h", "integration/request_owner.cc",
   "integration/native_requests.h", "integration/native_requests.cc",
@@ -141,6 +148,7 @@ _implementation = [
   "//cef/include/alloy/alloy_guest_session.h",
   "//cef/include/alloy/alloy_guest_protection.h",
   "//cef/include/alloy/alloy_guest_stream.h",
+  "//cef/include/alloy/alloy_guest_media.h",
 ]
 
 action("build_identity") {
@@ -183,7 +191,8 @@ action("alloy_guest_host") {
   args = [ "--root", rebase_path("//", root_build_dir),
            "--out", rebase_path(outputs[0], root_build_dir) ]
   deps = [ ":alloy_guest_engine", ":alloy_guest_sdk_consumer", ":alloy_guest_stream_consumer",
-           ":alloy_guest_integration_consumer", ":alloy_guest_accessibility_consumer" ]
+           ":alloy_guest_integration_consumer", ":alloy_guest_accessibility_consumer",
+           ":alloy_guest_media_consumer" ]
 }
 
 executable("alloy_guest_engine") {
@@ -206,6 +215,33 @@ executable("alloy_guest_stream_consumer") {
   testonly = true
   sources = [ "stream/sdk_consumer.cc" ]
   deps = [ "//cef:libcef", "//cef:libcef_dll_wrapper" ]
+  configs += [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
+  use_libcxx_modules = false
+}
+
+executable("alloy_guest_media_consumer") {
+  testonly = true
+  sources = [ "media/sdk_consumer.cc", "media/reference_player.cc", "media/reference_player.h",
+               "media/reference_timeline.h", "media/reference_picture.h", "media/reference_picture.cc",
+               "media/reference_audio_device.h", "media/reference_video_pipe.h",
+               "media/reference_wayland.h", "media/reference_wayland.cc" ]
+  deps = [ "//cef:libcef", "//cef:libcef_dll_wrapper", "//third_party/wayland:wayland_client",
+           "//third_party/wayland-protocols:xdg_shell_protocol",
+           "//third_party/wayland-protocols:presentation_time_protocol" ]
+  configs += [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
+  libs = [ "pulse-simple", "pulse" ]
+  use_libcxx_modules = false
+}
+
+test("alloy_guest_media_unittests") {
+  sources = [ "media/media_unittest.cc", "media/reference_timeline.h", "media/gpu_unittest.cc" ]
+  deps = [ ":foundation", "media", "media:reference_time", "//media", "//media:test_support",
+           "//base/test:run_all_unittests", "//base/test:test_support", "//testing/gtest" ]
+}
+test("alloy_guest_gpu_lease_unittests") {
+  sources = [ "media/gpu_lease_unittest.cc", "media/gpu_lease.cc", "media/gpu_native.cc" ]
+  deps = [ ":foundation", "media:gpu", "//cef:libcef", "//cef:libcef_dll_wrapper",
+           "//base/test:run_all_unittests", "//base/test:test_support", "//testing/gtest" ]
   configs += [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
   use_libcxx_modules = false
 }

@@ -1,0 +1,621 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "brave/alloy/guest/media/reference_player.h"
+#include "brave/alloy/guest/media/reference_timeline.h"
+#include "brave/alloy/guest/media/reference_video_pipe.h"
+#include "brave/alloy/guest/media/reference_audio_device.h"
+#include "brave/alloy/guest/media/reference_wayland.h"
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cerrno>
+#include <cstdlib>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <pulse/error.h>
+#include <pulse/simple.h>
+#include <spawn.h>
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+extern char** environ;
+namespace alloy::reference {
+PictureCode Inspect(int width, int height, size_t stride,
+                     const std::function<size_t(void*, size_t, size_t)>& read) {
+  auto pixel = [&](int x, int y) {
+    std::array<uint8_t, 4> value{};
+    x = std::clamp(x * width / 1920, 0, width - 1);
+    y = std::clamp(y * height / 1080, 0, height - 1);
+    read(value.data(), 4, stride * y + x * 4);
+    return value;
+  };
+  uint32_t bits = 0;
+  for (int i = 0; i < 32; ++i)
+    if (pixel(i * 8 + 4, 4)[1] > 127) bits |= uint32_t{1} << i;
+  auto flash = pixel(16, 48), response = pixel(104, 48);
+  uint64_t hash = 1469598103934665603ULL;
+  // A central video ROI excludes the surrounding player controls/stats panel.
+  for (int y = 0; y < 9; ++y) for (int x = 0; x < 16; ++x) {
+    auto value = pixel(480 + x * 60, 270 + y * 60);
+    for (auto byte : value) hash = (hash ^ byte) * 1099511628211ULL;
+  }
+  return {(bits >> 24) == 0xa5, bits & 0xffffff,
+          flash[0] > 200 && flash[1] > 200 && flash[2] > 200,
+          response[0] > 200 && response[1] < 60 && response[2] > 200, hash};
+}
+PictureCode Inspect(CefRefPtr<AlloyGuestFrame> frame) {
+  return Inspect(frame->GetWidth(), frame->GetHeight(), frame->GetStride(),
+      [frame](void* out, size_t size, size_t offset) { return frame->ReadPixels(out, size, offset); });
+}
+PictureCode Inspect(const Picture& picture) {
+  return Inspect(picture.GetWidth(), picture.GetHeight(), picture.GetStride(),
+      [&picture](void* out, size_t size, size_t offset) { return picture.ReadPixels(out, size, offset); });
+}
+namespace {
+bool Write(int fd, const void* data, size_t bytes) {
+  auto* p = static_cast<const char*>(data);
+  while (bytes) {
+    ssize_t n = write(fd, p, bytes);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    p += n; bytes -= n;
+  }
+  return true;
+}
+std::vector<float> Interleaved(CefRefPtr<AlloyGuestAudioPacket> packet) {
+  std::vector<float> planar(packet->GetByteSize() / sizeof(float)), output(planar.size());
+  if (packet->ReadSamples(planar.data(), packet->GetByteSize(), 0) != packet->GetByteSize()) return {};
+  const int frames = packet->GetFrames(), channels = packet->GetChannels();
+  for (int f = 0; f < frames; ++f)
+    for (int c = 0; c < channels; ++c)
+      output[f * channels + c] = planar[c * frames + f];
+  return output;
+}
+pid_t Spawn(std::vector<std::string> args, int input, const std::string& log) {
+  int fd = open(log.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (fd < 0) return -1;
+  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_init(&actions);
+  posix_spawn_file_actions_adddup2(&actions, fd, STDERR_FILENO);
+  posix_spawn_file_actions_adddup2(&actions, fd, STDOUT_FILENO);
+  if (input >= 0) posix_spawn_file_actions_adddup2(&actions, input, STDIN_FILENO);
+  std::vector<char*> argv;
+  for (auto& arg : args) argv.push_back(arg.data());
+  argv.push_back(nullptr);
+  pid_t pid = -1;
+  int error = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+  posix_spawn_file_actions_destroy(&actions); close(fd);
+  return error ? -1 : pid;
+}
+bool Wait(pid_t pid) {
+  int status = 0;
+  if (pid < 0) return false;
+  while (waitpid(pid, &status, 0) < 0) { if (errno != EINTR) return false; }
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+}
+class Player::State {
+ public:
+  bool Start(std::string root, std::function<uint64_t()> clock, Report report, uint64_t delay_us, bool wayland_window) {
+    if (started_ || !std::filesystem::create_directories(root)) return false;
+    root_ = std::move(root); now_ = std::move(clock); report_ = std::move(report);
+    configured_audio_delay_us_ = delay_us;
+    wayland_window_ = wayland_window;
+    report_("audio-delay", ",\"microseconds\":" + std::to_string(delay_us) +
+        ",\"mode\":\"" + (delay_us ? "explicit-audio-only" : "measured-picture-path") + "\"");
+    presented_.open(root_ + "/presented.jsonl"); recorded_.open(root_ + "/recorded.jsonl");
+    playback_.open(root_ + "/playback.jsonl"); monitor_.open(root_ + "/monitor.jsonl");
+    monitor_pcm_.open(root_ + "/monitor.f32", std::ios::binary);
+    audio_.open(root_ + "/audio.f32", std::ios::binary);
+    if (!presented_ || !recorded_ || !playback_ || !monitor_ || !monitor_pcm_ || !audio_) return false;
+    int pipe[2];
+    if (pipe2(pipe, O_CLOEXEC)) return false;
+    encoder_ = Spawn({"ffmpeg", "-hide_banner", "-nostdin", "-n", "-f", "matroska", "-i", "pipe:0",
+        "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "0", "-pix_fmt", "yuv420p",
+        "-fps_mode", "passthrough", "-enc_time_base", "1:1000000",
+        "-g", "60", "-threads", "8", root_ + "/video.mkv"}, pipe[0], root_ + "/encoder.log");
+    close(pipe[0]); video_pipe_ = pipe[1];
+    if (encoder_ < 0) { close(video_pipe_); video_pipe_ = -1; return false; }
+    const auto header = video_pipe::Header(1920, 1080);
+    if (!Write(video_pipe_, header.data(), header.size())) { close(video_pipe_); video_pipe_ = -1; Wait(encoder_); return false; }
+    started_ = true;
+    playback_thread_ = std::thread([this] { Playback(); });
+    monitor_thread_ = std::thread([this] { Monitor(); });
+    audio_thread_ = std::thread([this] { RecordAudio(); });
+    renderer_thread_ = std::thread([this] { Render(); });
+    recorder_thread_ = std::thread([this] { RecordVideo(); });
+    // Player publishes this State only after Start returns. Do not admit PCM
+    // while the native device is still starting: a blocking first device write
+    // otherwise creates a permanent FIFO delay at equal producer/device rates.
+    std::unique_lock lock(mutex_);
+    cv_.wait(lock, [this] { return playback_prepared_ || failed_; });
+    return playback_prepared_ && !failed_;
+  }
+  void Picture(const alloy::reference::Picture& picture) {
+    if (!started_ || stopping_ || picture.frame->GetSurface()) return;
+    if (!picture.HasReferenceTime()) { Fail("missing-frame-reference"); return; }
+    bool gap = false;
+    {
+      std::lock_guard lock(mutex_);
+      auto ready = std::make_shared<alloy::reference::Picture>(picture);
+      ready->ready_app_us = now_();
+      display_frames_.push_back(std::move(ready));
+      // These are the reference app's recorder credits, not an engine quota.
+      // The remaining negotiated slots keep presentation independent of a slow encoder.
+      if (record_frames_.size() < 8) record_frames_.push_back(std::make_shared<alloy::reference::Picture>(picture));
+      else { ++video_gaps_; gap = true; }
+    }
+    if (gap) report_("recorder-gap", ",\"kind\":\"video\"");
+    cv_.notify_all();
+  }
+  void Audio(CefRefPtr<AlloyGuestAudioPacket> packet) {
+    if (!started_ || stopping_) return;
+    if (packet->GetSampleRate() != 48000 || packet->GetChannels() != 2) {
+      Fail("reference-device-format"); return;
+    }
+    bool gap = false;
+    {
+      std::lock_guard lock(mutex_);
+      if (!audio_base_) audio_base_ = packet->GetReferenceTimeUs();
+      play_audio_.push_back({packet, now_()});
+      if (record_audio_.size() < 32) record_audio_.push_back(packet);
+      else { ++audio_gaps_; gap = true; }
+    }
+    if (gap) report_("recorder-gap", ",\"kind\":\"audio\"");
+    cv_.notify_all();
+  }
+  void Clock(int64_t offset, uint64_t uncertainty, uint64_t generation) {
+    if (!generation) return;
+    std::lock_guard lock(mutex_); offset_ = offset; uncertainty_ = uncertainty; clock_ready_ = true;
+    cv_.notify_all();
+  }
+  void SourceState(const std::string& state) {
+    std::lock_guard lock(mutex_);
+    if (state == "stopped" || state == "error") source_stopped_ = true;
+    else if (state == "started") source_stopped_ = false;
+    cv_.notify_all();
+  }
+  void RecorderDelay(unsigned value) { recorder_delay_.store(value); }
+  bool Finish() {
+    if (!started_) return false;
+    stopping_ = true; cv_.notify_all();
+    playback_thread_.join(); monitor_thread_.join(); audio_thread_.join();
+    renderer_thread_.join(); recorder_thread_.join();
+    close(video_pipe_); video_pipe_ = -1;
+    const bool encoded = Wait(encoder_); encoder_ = -1;
+    presented_.close(); recorded_.close(); playback_.close(); monitor_.close();
+    audio_.close(); monitor_pcm_.close();
+    bool muxed = false;
+    if (encoded && audio_samples_ && video_frames_) {
+      const auto origin = std::min(video_base_, audio_base_);
+      auto seconds = [](uint64_t us) { return std::to_string(us / 1000000) + "." +
+          std::to_string(1000000 + us % 1000000).substr(1); };
+      muxed = Wait(Spawn({"ffmpeg", "-hide_banner", "-nostdin", "-n", "-copyts",
+          "-itsoffset", seconds(video_base_ - origin), "-i", root_ + "/video.mkv",
+          "-itsoffset", seconds(audio_base_ - origin), "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", root_ + "/audio.f32",
+          "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "pcm_f32le",
+          root_ + "/recording.mkv"}, -1, root_ + "/muxer.log"));
+    }
+    std::ofstream result(root_ + "/result.json");
+    result << "{\"encoded\":" << (encoded ? "true" : "false") << ",\"muxed\":" << (muxed ? "true" : "false")
+           << ",\"audio_frames\":" << audio_samples_ << ",\"video_frames\":" << video_frames_
+           << ",\"video_gaps\":" << video_gaps_ << ",\"audio_gaps\":" << audio_gaps_
+           << ",\"audio_base_us\":" << audio_base_ << ",\"presentation_delay_us\":0"
+           << ",\"video_base_us\":" << video_base_
+           << ",\"audio_delay_us\":" << (configured_audio_delay_us_ ? configured_audio_delay_us_ : picture_latency_.delay_us())
+           << ",\"picture_latency_us\":" << picture_latency_.delay_us()
+           << ",\"picture_latency_observations\":" << picture_latency_.observations()
+           << ",\"late_picture_arrivals\":" << picture_latency_.late_arrivals()
+           << ",\"source_audio_frames\":" << source_audio_frames_ << ",\"timestamp_gap_frames\":" << timestamp_gap_frames_
+            << ",\"playback_source_audio_frames\":" << playback_source_audio_frames_
+            << ",\"playback_device_starts\":" << playback_device_starts_
+           << ",\"failed\":" << (failed_ ? "true" : "false") << "}\n";
+    started_ = false;
+    return encoded && muxed && !failed_;
+  }
+  ~State() { if (started_) Finish(); }
+ private:
+  void Fail(const char* reason) {
+    if (!failed_.exchange(true)) report_("player-error", ",\"reason\":\"" + std::string(reason) + "\"");
+    cv_.notify_all();
+  }
+  static std::string PlaybackSink() {
+    const char* selected = getenv("PULSE_SINK");
+    return selected && *selected ? selected : "alloy_app";
+  }
+  pa_simple* Device(pa_stream_direction_t direction) {
+    const char* server = getenv("PULSE_SERVER");
+    if (!server || !*server) { Fail("private-audio-server-required"); return nullptr; }
+    pa_sample_spec spec{PA_SAMPLE_FLOAT32LE, 48000, 2};
+    pa_buffer_attr attributes{uint32_t(-1), 7680, 7680, 3840, 3840};
+    int error = 0;
+    const auto destination = PlaybackSink() + (direction == PA_STREAM_PLAYBACK ? "" : ".monitor");
+    auto* device = pa_simple_new(server, "alloy-reference-app", direction,
+        destination.c_str(),
+        "app-only-reference", &spec, nullptr, &attributes, &error);
+    if (!device) Fail("private-audio-device-open");
+    return device;
+  }
+  void Playback() {
+    AudioDevice output;
+    const auto sink = PlaybackSink();
+    const bool opened = output.Open(getenv("PULSE_SERVER"), sink.c_str());
+    auto* device = opened ? &output : nullptr;
+    if (!device) Fail("private-audio-device-open");
+    if (device) {
+      // Prime exactly the configured 20 ms prebuffer, then observe actual
+      // consumption, not mere acceptance into the server's stream queue.
+      // This is before source admission; no source samples are thrown away.
+      std::array<float, 1920> silence{};
+      if (!device->Write(silence.data(), sizeof(silence)) || !device->Drain()) {
+        Fail("audio-device-prepare");
+      } else {
+        { std::lock_guard lock(mutex_); playback_prepared_ = true; }
+        cv_.notify_all();
+      }
+    }
+    uint64_t generation = 0, end = 0;
+    while (device && !failed_) {
+      CefRefPtr<AlloyGuestAudioPacket> packet;
+      bool silence = false;
+      uint64_t arrival = 0, dequeued = 0;
+      size_t queued_packets = 0;
+      {
+        std::unique_lock lock(mutex_);
+        cv_.wait_for(lock, std::chrono::milliseconds(10), [this] {
+          return stopping_ || failed_ || !play_audio_.empty();
+        });
+        if (!play_audio_.empty()) {
+          packet = play_audio_.front().packet; arrival = play_audio_.front().arrival_us;
+          play_audio_.pop_front(); queued_packets = play_audio_.size(); dequeued = now_();
+        }
+        else if (stopping_ || failed_) break;
+        else if (source_stopped_ && end) silence = true;
+        else continue;
+      }
+      std::vector<float> samples = packet ? Interleaved(packet) : std::vector<float>(960, 0);
+      if (samples.empty()) { Fail("audio-copy"); break; }
+      if (packet && generation != packet->GetGeneration()) {
+        // Preserve every source sample on a generation transition as well.
+        if (generation && !device->Drain()) { Fail("audio-generation-drain"); break; }
+        generation = packet->GetGeneration();
+      }
+      std::optional<AudioDevice::Timing> before;
+      const uint64_t wait_started = now_();
+      if (packet) {
+        for (;;) {
+          before = device->Observe(now_);
+          if (!before) { Fail("audio-presentation-clock"); break; }
+          // Native write position minus reported playback position locates the
+          // next sample on the device timeline, including underrun state. A
+          // stopped stream's raw sink/read/write timing describes its queued
+          // bytes; an interpolator frozen after underrun is not a running FIFO.
+          const uint64_t queued = std::max<int64_t>(0,
+              before->playing ? before->latency_us : before->raw_latency_us);
+          std::unique_lock lock(mutex_);
+          if (failed_) break;
+          if (!clock_ready_) {
+            cv_.wait(lock, [this] { return clock_ready_ || failed_; });
+            continue;
+          }
+          const auto delay = configured_audio_delay_us_ ? configured_audio_delay_us_ : picture_latency_.delay_us();
+          const int64_t wait = AudioWriteWait(packet->GetReferenceTimeUs(), now_(), offset_, delay, queued);
+          if (wait <= 0) break;
+          // Re-evaluate after clock exchanges and device consumption. A close
+          // drains queued source audio on the same timeline; it never discards it.
+          cv_.wait_for(lock, std::chrono::microseconds(std::min<int64_t>(wait, 10000)));
+        }
+        if (failed_) break;
+      }
+      const auto write_started = now_();
+      if (!device->Write(samples.data(), samples.size() * 4)) { Fail("audio-write"); break; }
+      const auto write_done = now_();
+      if (packet) playback_source_audio_frames_ += packet->GetFrames();
+      auto after = device->Observe(now_);
+      if (!after) { Fail("audio-presentation-clock"); break; }
+      const bool triggered = AudioNeedsStart(after->playing, after->read_index, after->write_index);
+      if (triggered) {
+        // Pulse's own state reports data waiting for prebuffer after a stop.
+        // Trigger consumption without changing attributes, positions or samples.
+        if (!device->StartQueued()) { Fail("audio-device-start"); break; }
+        ++playback_device_starts_;
+        after = device->Observe(now_);
+        if (!after) { Fail("audio-presentation-clock"); break; }
+      }
+      const auto latency = std::max<int64_t>(0, after->latency_us);
+      end = packet ? packet->GetReferenceTimeUs() + uint64_t(packet->GetFrames()) * 1000000 / 48000 : end + 10000;
+      const auto at = now_();
+      playback_ << "{\"app_us\":" << at << ",\"source_end_us\":" << end
+                << ",\"device_latency_us\":" << latency << ",\"silence\":" << (silence ? "true" : "false")
+                << ",\"arrival_us\":" << arrival << ",\"dequeued_us\":" << dequeued
+                << ",\"wait_started_us\":" << wait_started << ",\"write_started_us\":" << write_started
+                << ",\"write_done_us\":" << write_done << ",\"queued_packets\":" << queued_packets
+                << ",\"device_started\":" << (triggered ? "true" : "false")
+                << ",\"sequence\":" << (packet ? packet->GetSequence() : 0)
+                << ",\"reference_us\":" << (packet ? packet->GetReferenceTimeUs() : 0);
+      auto timing = [this](const char* name, const AudioDevice::Timing& t) {
+        playback_ << ",\"" << name << "\":{\"app_us\":" << t.app_us
+                  << ",\"position_us\":" << t.position_us << ",\"latency_us\":" << t.latency_us
+                  << ",\"reported_latency_us\":" << t.reported_latency_us << ",\"raw_latency_us\":" << t.raw_latency_us
+                  << ",\"sink_us\":" << t.sink_us << ",\"transport_us\":" << t.transport_us
+                  << ",\"read_index\":" << t.read_index << ",\"write_index\":" << t.write_index
+                  << ",\"since_underrun\":" << t.since_underrun
+                  << ",\"tlength\":" << t.tlength << ",\"prebuf\":" << t.prebuf << ",\"minreq\":" << t.minreq
+                  << ",\"playing\":" << (t.playing ? "true" : "false") << "}";
+      };
+      if (before) timing("before", *before);
+      timing("after", *after); playback_ << "}\n";
+      cv_.notify_all();
+    }
+    if (device && !failed_ && !device->Drain()) Fail("audio-final-drain");
+    playback_done_ = true;
+  }
+  void Monitor() {
+    auto* device = Device(PA_STREAM_RECORD);
+    std::array<float, 960> samples{};
+    uint64_t position = 0;
+    while (device && !failed_ && !playback_done_) {
+      int error = 0;
+      if (pa_simple_read(device, samples.data(), sizeof(samples), &error)) { Fail("monitor-read"); break; }
+      const auto latency = pa_simple_get_latency(device, &error);
+      if (latency == pa_usec_t(-1)) { Fail("monitor-clock"); break; }
+      const auto at = now_();
+      monitor_pcm_.write(reinterpret_cast<const char*>(samples.data()), sizeof(samples));
+      monitor_ << "{\"first_sample\":" << position << ",\"first_app_us\":"
+               << (at > latency + 10000 ? at - latency - 10000 : 0)
+               << ",\"latency_us\":" << latency << "}\n";
+      position += 480;
+    }
+    if (device) pa_simple_free(device);
+  }
+  void Render() {
+    if (wayland_window_) { RenderWindow(); return; }
+    uint64_t tick = 0;
+    std::shared_ptr<const alloy::reference::Picture> front;
+    while (!stopping_ && !failed_) {
+      uint64_t wanted = 0;
+      {
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock, [this] {
+          return stopping_ || failed_ || (clock_ready_ && !display_frames_.empty());
+        });
+        if (stopping_ || failed_) break;
+        const auto wait = AudioWriteWait(display_frames_.front()->GetReferenceTimeUs(), now_(), offset_, 0, 0);
+        if (wait > 0) {
+          // Arrival, a clock exchange or the earliest source deadline can wake
+          // us. There is no independent display sampling tick or audio delay.
+          cv_.wait_for(lock, std::chrono::microseconds(wait));
+          continue;
+        }
+        wanted = PresentationReference(now_(), offset_, 0);
+        SelectPicture(display_frames_, front, wanted);
+      }
+      if (front) {
+        // GPU readback already produced an immutable app-owned BGRA snapshot.
+        // Publishing this independently retained Picture is the virtual display
+        // commit; copying that entire snapshot again adds no ownership or pixels.
+        if (!front->pixels) {
+          auto pixels = std::make_shared<std::vector<uint8_t>>(front->GetByteSize());
+          if (front->ReadPixels(pixels->data(), pixels->size(), 0) != pixels->size()) { Fail("display-copy"); break; }
+          auto owned = std::make_shared<alloy::reference::Picture>(*front);
+          owned->pixels = std::move(pixels); front = std::move(owned);
+        }
+        const auto at = now_();
+        uint64_t latency = 0, audio_delay = 0;
+        {
+          std::lock_guard lock(mutex_);
+          picture_latency_.Observe(front->GetReferenceTimeUs(), front->ready_app_us, at, offset_);
+          latency = picture_latency_.delay_us();
+          audio_delay = configured_audio_delay_us_ ? configured_audio_delay_us_ : latency;
+        }
+        cv_.notify_all();
+        const auto code = Inspect(*front);
+        presented_ << "{\"tick\":" << tick << ",\"app_us\":" << at << ",\"target_ref_us\":" << wanted
+                    << ",\"reference_us\":" << front->GetReferenceTimeUs()
+                    << ",\"ready_app_us\":" << front->ready_app_us
+                    << ",\"picture_latency_us\":" << latency << ",\"audio_delay_us\":" << audio_delay
+                   << ",\"document\":" << front->GetDocumentId() << ",\"generation\":" << front->GetGeneration()
+                   << ",\"numbered\":" << (code.valid ? "true" : "false") << ",\"number\":" << code.number
+                   << ",\"content_hash\":" << code.content_hash
+                   << ",\"flash\":" << (code.flash ? "true" : "false")
+                   << ",\"response\":" << (code.response ? "true" : "false") << "}\n";
+      }
+      ++tick;
+    }
+  }
+  void RenderWindow() {
+    WaylandWindow window;
+    std::shared_ptr<const alloy::reference::Picture> front;
+    std::shared_ptr<const WindowPicture> selected;
+    auto select = [this, &front, &selected]() -> std::shared_ptr<const WindowPicture> {
+      auto previous = front;
+      {
+        std::lock_guard lock(mutex_);
+        if (!clock_ready_) return nullptr;
+        SelectPicture(display_frames_, front, PresentationReference(now_(), offset_, 0));
+      }
+      if (!front) return nullptr;
+      if (previous == front && selected) return selected;
+      if (!front->pixels) {
+        auto pixels = std::make_shared<std::vector<uint8_t>>(front->GetByteSize());
+        if (front->ReadPixels(pixels->data(), pixels->size(), 0) != pixels->size()) {
+          Fail("window-picture-copy"); return nullptr;
+        }
+        auto owned = std::make_shared<alloy::reference::Picture>(*front);
+        owned->pixels = std::move(pixels); front = std::move(owned);
+      }
+      const auto code = Inspect(*front);
+      auto picture = std::make_shared<WindowPicture>();
+      picture->pixels = front->pixels; picture->width = front->GetWidth(); picture->height = front->GetHeight();
+      picture->stride = front->GetStride(); picture->reference_us = front->GetReferenceTimeUs();
+      picture->ready_app_us = front->ready_app_us;
+      picture->fields = ",\"reference_us\":" + std::to_string(picture->reference_us) +
+          ",\"ready_app_us\":" + std::to_string(picture->ready_app_us) +
+          ",\"document\":" + std::to_string(front->GetDocumentId()) +
+          ",\"generation\":" + std::to_string(front->GetGeneration()) +
+          ",\"picture_sequence\":" + std::to_string(front->frame->GetSequence()) +
+          ",\"numbered\":" + (code.valid ? "true" : "false") + ",\"number\":" + std::to_string(code.number) +
+          ",\"content_hash\":" + std::to_string(code.content_hash) +
+          ",\"flash\":" + (code.flash ? "true" : "false") + ",\"response\":" + (code.response ? "true" : "false");
+      selected = std::move(picture); return selected;
+    };
+    uint64_t previous_reference = 0;
+    auto presented = [this, &previous_reference](const WindowPicture& picture, const WindowPresentation& feedback) {
+      uint64_t latency, audio_delay;
+      {
+        std::lock_guard lock(mutex_);
+        if (picture.reference_us != previous_reference)
+          picture_latency_.Observe(picture.reference_us, picture.ready_app_us, feedback.app_us, offset_);
+        previous_reference = picture.reference_us;
+        latency = picture_latency_.delay_us();
+        audio_delay = configured_audio_delay_us_ ? configured_audio_delay_us_ : latency;
+      }
+      cv_.notify_all();
+      presented_ << "{\"tick\":" << feedback.commit << ",\"commit\":" << feedback.commit
+          << ",\"app_us\":" << feedback.app_us << ",\"presentation_raw_ns\":" << feedback.raw_ns
+          << ",\"refresh_ns\":" << feedback.refresh_ns << ",\"presentation_flags\":" << feedback.flags
+          << ",\"mapping_uncertainty_us\":" << feedback.mapping_uncertainty_us
+          << ",\"picture_latency_us\":" << latency << ",\"audio_delay_us\":" << audio_delay << picture.fields << "}\n";
+    };
+    if (!window.Run(root_, now_, select, presented, report_, [this] { return stopping_ || failed_; }))
+      Fail("native-wayland-presentation");
+  }
+  void RecordAudio() {
+    std::vector<float> zeros(960, 0);
+    for (;;) {
+      CefRefPtr<AlloyGuestAudioPacket> packet;
+      {
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock, [this] { return stopping_ || failed_ || !record_audio_.empty(); });
+        if (record_audio_.empty()) { if (stopping_ || failed_) break; else continue; }
+        packet = record_audio_.front(); record_audio_.pop_front();
+      }
+      // Use every packet's absolute session reference, not a second timeline
+      // reconstructed from the first timestamp and a source sample counter.
+      const uint64_t target = RecordingSamplePosition(packet->GetReferenceTimeUs(), audio_base_, 48000);
+      if (target < audio_samples_) { Fail("recorder-overlapping-audio-reference"); break; }
+      if (target > audio_samples_) {
+        timestamp_gap_frames_ += target - audio_samples_;
+        report_("recorder-timestamp-gap", ",\"frames\":" + std::to_string(target - audio_samples_));
+      }
+      while (audio_samples_ < target) {
+        auto frames = std::min<uint64_t>(480, target - audio_samples_);
+        audio_.write(reinterpret_cast<const char*>(zeros.data()), frames * 8);
+        audio_samples_ += frames;
+      }
+      auto samples = Interleaved(packet);
+      if (samples.empty()) { Fail("recorder-audio-copy"); break; }
+      audio_.write(reinterpret_cast<const char*>(samples.data()), packet->GetFrames() * 8);
+      audio_samples_ += packet->GetFrames();
+      source_audio_frames_ += packet->GetFrames();
+      if (!audio_) { Fail("recorder-audio-write"); break; }
+      {
+        std::lock_guard lock(mutex_);
+        record_audio_end_ = audio_base_ + audio_samples_ * 1000000 / 48000;
+      }
+      cv_.notify_all();
+    }
+    audio_done_ = true; cv_.notify_all();
+  }
+  void RecordVideo() {
+    std::shared_ptr<const alloy::reference::Picture> current;
+    std::vector<uint8_t> canvas(1920 * 1080 * 4, 0);
+    PictureTimeline timeline;
+    for (;;) {
+      uint64_t wanted = 0;
+      {
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock, [this] { return stopping_ || failed_ || !record_frames_.empty(); });
+        if (failed_) break;
+        if (record_frames_.empty()) { if (stopping_) break; else continue; }
+        current = record_frames_.front(); record_frames_.pop_front();
+        wanted = current->GetReferenceTimeUs();
+      }
+      uint64_t pts = 0;
+      if (!timeline.Accept(wanted, &pts)) { Fail("recorder-nonmonotonic-picture-reference"); break; }
+      video_base_ = timeline.origin_us();
+      PictureCode code{};
+      if (current) {
+        const int width = current->GetWidth(), height = current->GetHeight();
+        const size_t stride = current->GetStride();
+        if (width == 1920 && height == 1080 && stride == 1920 * 4) {
+          if (current->ReadPixels(canvas.data(), canvas.size(), 0) != canvas.size()) { Fail("recorder-video-copy"); break; }
+        } else {
+          std::vector<uint8_t> pixels(current->GetByteSize());
+          if (current->ReadPixels(pixels.data(), pixels.size(), 0) != pixels.size()) { Fail("recorder-video-copy"); break; }
+          for (int y = 0; y < 1080; ++y) for (int x = 0; x < 1920; ++x) {
+            const auto src = stride * (y * height / 1080) + (x * width / 1920) * 4;
+            memcpy(canvas.data() + (size_t(y) * 1920 + x) * 4, pixels.data() + src, 4);
+          }
+        }
+        code = Inspect(1920, 1080, 1920 * 4, [&canvas](void* out, size_t bytes, size_t offset) {
+          if (offset + bytes > canvas.size()) return size_t{0};
+          memcpy(out, canvas.data() + offset, bytes); return bytes;
+        });
+      }
+      auto delay = recorder_delay_.load();
+      if (delay) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+      const auto prefix = video_pipe::PicturePrefix(pts, canvas.size());
+      if (!Write(video_pipe_, prefix.data(), prefix.size()) ||
+          !Write(video_pipe_, canvas.data(), canvas.size())) { Fail("encoder-pipe"); break; }
+      recorded_ << "{\"index\":" << video_frames_ << ",\"target_ref_us\":" << wanted
+                 << ",\"reference_us\":" << (current ? current->GetReferenceTimeUs() : 0)
+                 << ",\"pts_us\":" << pts
+                << ",\"generation\":" << (current ? current->GetGeneration() : 0)
+                << ",\"numbered\":" << (code.valid ? "true" : "false") << ",\"number\":" << code.number
+                << ",\"content_hash\":" << code.content_hash
+                << ",\"flash\":" << (code.flash ? "true" : "false") << "}\n";
+      ++video_frames_;
+    }
+  }
+  std::atomic<bool> started_{false};
+  std::atomic<bool> stopping_{false}, failed_{false}, playback_done_{false}, audio_done_{false};
+  std::atomic<unsigned> recorder_delay_{0};
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::string root_;
+  std::function<uint64_t()> now_;
+  Report report_;
+  int video_pipe_ = -1;
+  pid_t encoder_ = -1;
+  bool clock_ready_ = false, source_stopped_ = false;
+  bool playback_prepared_ = false;
+  bool wayland_window_ = false;
+  int64_t offset_ = 0;
+  uint64_t uncertainty_ = 0, audio_base_ = 0, video_base_ = 0, record_audio_end_ = 0;
+   uint64_t configured_audio_delay_us_ = 0;
+   PictureLatency picture_latency_;
+  uint64_t audio_samples_ = 0, video_frames_ = 0, video_gaps_ = 0, audio_gaps_ = 0;
+    uint64_t source_audio_frames_ = 0, timestamp_gap_frames_ = 0, playback_source_audio_frames_ = 0;
+  uint64_t playback_device_starts_ = 0;
+  std::deque<std::shared_ptr<const alloy::reference::Picture>> display_frames_, record_frames_;
+  struct PlayPacket { CefRefPtr<AlloyGuestAudioPacket> packet; uint64_t arrival_us; };
+  std::deque<PlayPacket> play_audio_;
+  std::deque<CefRefPtr<AlloyGuestAudioPacket>> record_audio_;
+  std::ofstream presented_, recorded_, playback_, monitor_, monitor_pcm_, audio_;
+  std::thread playback_thread_, monitor_thread_, audio_thread_, renderer_thread_, recorder_thread_;
+};
+Player::Player() = default;
+Player::~Player() = default;
+bool Player::Start(std::string root, std::function<uint64_t()> clock, Report report, uint64_t delay_us, bool wayland_window) {
+  if (GetState()) return false;
+  auto state = std::make_shared<State>();
+  if (!state->Start(std::move(root), std::move(clock), std::move(report), delay_us, wayland_window)) return false;
+  { std::lock_guard lock(state_mutex_); state_ = std::move(state); }
+  return true;
+}
+std::shared_ptr<Player::State> Player::GetState() { std::lock_guard lock(state_mutex_); return state_; }
+void Player::Picture(const alloy::reference::Picture& picture) { if (auto state = GetState()) state->Picture(picture); }
+void Player::Audio(CefRefPtr<AlloyGuestAudioPacket> packet) { if (auto state = GetState()) state->Audio(packet); }
+void Player::Clock(int64_t offset, uint64_t uncertainty, uint64_t generation) { if (auto state = GetState()) state->Clock(offset, uncertainty, generation); }
+void Player::SourceState(const std::string& value) { if (auto state = GetState()) state->SourceState(value); }
+void Player::RecorderDelay(unsigned value) { if (auto state = GetState()) state->RecorderDelay(value); }
+bool Player::Finish() { auto state = GetState(); return state && state->Finish(); }
+}  // namespace alloy::reference

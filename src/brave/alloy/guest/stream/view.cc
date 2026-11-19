@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/stream/view.h"
+#include "brave/alloy/guest/media/reference_time_bridge.h"
 
 #include <cmath>
 #include <limits>
@@ -35,9 +36,13 @@ bool Pixels(int width, int height, double scale, gfx::Size* result) {
 }
 }
 View::View(Owner owner, int width, int height, StreamEvent event,
-           SendResource resource, std::function<uint64_t()> clock)
-    : owner_(owner), width_(width), height_(height), event_(std::move(event)),
-      resource_(std::move(resource)), clock_(std::move(clock)) {}
+           SendResource resource, std::function<uint64_t()> clock,
+           std::function<std::optional<uint64_t>(base::TimeTicks)> reference_clock,
+           std::string gpu_adapter, bool gpu_frames)
+     : owner_(owner), width_(width), height_(height), gpu_adapter_(std::move(gpu_adapter)),
+       gpu_frames_(gpu_frames), event_(std::move(event)),
+       resource_(std::move(resource)), clock_(std::move(clock)),
+       reference_clock_(std::move(reference_clock)) {}
 void View::Bind(CefRefPtr<CefBrowser> browser) { browser_ = browser; }
 bool View::PixelSize(CefSize& size) const {
   gfx::Size pixels;
@@ -56,6 +61,8 @@ bool View::InitialGeometry(int width, int height, double scale) {
 }
 void View::SetOwner(Owner owner) {
   if (retired_ || owner == owner_) return;
+  if (gpu_pool_ && owner.generation != owner_.generation)
+    gpu_pool_->ResetCopier(media::CreateNativeGpuCopier(gpu_adapter_));
   if (owner.document != owner_.document) {
     input_.Reset(); popup_visible_ = false; popup_ = CefRect();
   }
@@ -71,6 +78,7 @@ void View::SetOwner(Owner owner) {
 void View::Retire() {
   retired_ = true;
   pool_.Retire();
+  if (gpu_pool_) gpu_pool_->Retire();
   browser_ = nullptr;
 }
 bool View::Screen(CefScreenInfo& screen) const {
@@ -99,14 +107,17 @@ void View::Configured() {
   if (browser_) browser_->GetHost()->Invalidate(PET_VIEW);
 }
 void View::Paint(uint64_t surface, const void* pixels, int width, int height) {
-  if (retired_ || !started_) return;
+  if (retired_ || !started_ || gpu_frames_) return;
   gfx::Size physical;
   const auto dimensions = surface ? popup_ : rect();
   if ((surface && !popup_visible_) || !Pixels(dimensions.width, dimensions.height, scale_, &physical)) return;
   // CEF may deliver an old-size paint while a resize is in flight. It must not
   // acquire the replacement geometry's identity.
   if (width != physical.width() || height != physical.height()) return;
-  auto info = pool_.Capture(owner_, generation_, surface, width, height, pixels, clock_());
+  const auto* source = media::ScopedSourceReference::Frame();
+  auto reference = source && reference_clock_ ? reference_clock_(source->reference) : std::nullopt;
+  auto info = pool_.Capture(owner_, generation_, surface, width, height, pixels, clock_(),
+                             reference, source ? source->source_us : 0);
   if (!info) { starved_ = true; return; }
   std::string description, packet;
   PackFrame(*info, &description);
@@ -119,6 +130,45 @@ void View::Paint(uint64_t surface, const void* pixels, int width, int height) {
   }
   // A control announcement is the ordering barrier. A resource arriving first
   // cannot be presented until control admits this exact original owner/token.
+  event_(owner_, "frame", std::move(description));
+}
+void View::PumpGpu() {
+  if (!started() || !gpu_frames_ || !browser_) return;
+  const auto now = base::TimeTicks::Now();
+  if (next_gpu_frame_.is_null()) next_gpu_frame_ = now;
+  if (now < next_gpu_frame_) return;
+  const auto period = base::Microseconds(1000000 / fps_);
+  next_gpu_frame_ += period * ((now - next_gpu_frame_).InMicroseconds() / period.InMicroseconds() + 1);
+  browser_->GetHost()->SendExternalBeginFrame();
+}
+void View::AcceleratedPaint(uint64_t surface, const CefAcceleratedPaintInfo& native) {
+  if (!started() || !gpu_pool_) return;
+  const auto dimensions = surface ? popup_ : rect();
+  gfx::Size physical;
+  if ((surface && !popup_visible_) || !Pixels(dimensions.width, dimensions.height, scale_, &physical) ||
+      native.extra.visible_rect.width != physical.width() || native.extra.visible_rect.height != physical.height()) return;
+  media::GpuSource source;
+  source.width = physical.width(); source.height = physical.height(); source.modifier = native.modifier;
+  source.coded_width = native.extra.coded_size.width; source.coded_height = native.extra.coded_size.height;
+  source.x = native.extra.visible_rect.x; source.y = native.extra.visible_rect.y;
+  if (native.format == CEF_COLOR_TYPE_BGRA_8888) source.format = media::kGpuArgb8888;
+  else if (native.format == CEF_COLOR_TYPE_RGBA_8888) source.format = media::kGpuAbgr8888;
+  else { event_(owner_, "unavailable", {}); return; }
+  if (native.plane_count <= 0 || native.plane_count > 4) { event_(owner_, "unavailable", {}); return; }
+  for (int i = 0; i < native.plane_count; ++i) {
+    source.handles.push_back(native.planes[i].fd);
+    source.planes.push_back({native.planes[i].stride, native.planes[i].offset, 0});
+  }
+  const auto* timing = media::ScopedSourceReference::Frame();
+  auto reference = timing && reference_clock_ ? reference_clock_(timing->reference) : std::nullopt;
+  auto info = gpu_pool_->Capture(owner_, generation_, surface, source, clock_(), reference,
+                                 timing ? timing->source_us : 0);
+  if (!info) { starved_ = true; return; }
+  std::string description, packet;
+  if (!PackFrame(*info, &description) || !PackExtension({Feature::kStream, info->token, "frame", description}, &packet) ||
+      !resource_({Message::kExtensionResource, {}, 0, owner_, std::move(packet)}, gpu_pool_->Handles(info->token))) {
+    gpu_pool_->Drop(info->owner, info->token); starved_ = true; return;
+  }
   event_(owner_, "frame", std::move(description));
 }
 void View::PopupState() {
@@ -212,10 +262,14 @@ void View::Call(const Owner& owner, const std::string& operation,
         !ParseUnsigned(fields[1], &values[1]) ||
         !Pixels(width_, height_, scale_, &physical) ||
         !FrameBytes(physical.width(), physical.height(), &stride, &bytes) ||
-        bytes > values[1] || !pool_.Configure(values[0], values[1])) {
+        bytes > values[1]) {
       reply(ProviderResult::kFailed, {});
       return;
     }
+    if (gpu_frames_) {
+      gpu_pool_ = std::make_unique<media::GpuPool>(media::CreateNativeGpuCopier(gpu_adapter_));
+      if (!gpu_pool_->Configure(values[0], values[1])) { gpu_pool_.reset(); reply(ProviderResult::kUnavailable, {}); return; }
+    } else if (!pool_.Configure(values[0], values[1])) { reply(ProviderResult::kFailed, {}); return; }
     started_ = true;
     byte_budget_ = values[1];
     Configured();
@@ -237,6 +291,7 @@ void View::Call(const Owner& owner, const std::string& operation,
       return;
     }
     width_ = width; height_ = height; scale_ = static_cast<float>(scale); fps_ = values[3];
+    next_gpu_frame_ = base::TimeTicks();
     ++generation_;
     browser_->GetHost()->SetWindowlessFrameRate(fps_);
     browser_->GetHost()->NotifyScreenInfoChanged();
@@ -251,7 +306,7 @@ void View::Call(const Owner& owner, const std::string& operation,
 void View::Release(const Owner& original, const std::string& payload, ProviderReply reply) {
   uint64_t token = 0;
   bool released = ParseUnsigned(payload, &token) && original.view == owner_.view &&
-                   pool_.Release(original, token);
+                    (gpu_frames_ ? gpu_pool_ && gpu_pool_->Release(original, token) : pool_.Release(original, token));
   if (released && !retired_ && browser_ && std::exchange(starved_, false))
     browser_->GetHost()->Invalidate(PET_VIEW);
   reply(released ? ProviderResult::kOk : ProviderResult::kFailed, {});

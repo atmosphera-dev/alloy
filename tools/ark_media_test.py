@@ -390,6 +390,24 @@ def gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_er
     return checks
 
 
+def monitor_measurement(app, hardware, analyze):
+    route = json.loads((app / 'monitor-route.json').read_text())
+    require(route['mode'] == 'sink-input-on-selected-sink' and
+            route['sink_name'] == hardware['sink']['name'] and
+            route['sink_index'] == hardware['sink']['index'],
+            'Live monitor is not isolated on the selected hardware sink.')
+    timing = analyze.rows(app / 'monitor.jsonl')
+    require(bool(timing), 'No hardware-clock monitor timing was captured.')
+    require(all(all(row[key] == route[key] for key in ('sink_input', 'sink_index', 'monitor_source_index'))
+                for row in timing), 'Live monitor route changed during observation.')
+    return dict(route=route, clock='Pulse sound-card domain; signed latency mapped to app monotonic time',
+        reported_latency_us=dict(min=min(row['latency_us'] for row in timing),
+                                 max=max(row['latency_us'] for row in timing)),
+        sink_latency_us=dict(min=min(row['sink_us'] for row in timing), max=max(row['sink_us'] for row in timing)),
+        chunks=len(timing), frames=sum(row['frames'] for row in timing),
+        timing_evidence='app/monitor.jsonl', pcm_evidence='app/monitor.f32')
+
+
 def assessment(root, events, seconds, analyze, visibility):
     app = root / 'app'
     state = json.loads((app / 'result.json').read_text())
@@ -531,6 +549,9 @@ def run_stage(bundle, results, name, seconds, hardware, analyze):
         from guest_test_support.media import visibility
         display = visibility.inspect(analyze.rows(root / 'app/display.jsonl'))
         result['visibility'] = display
+        audio_measurement = monitor_measurement(root / 'app', hardware, analyze)
+        result['live_audio_monitor'] = audio_measurement
+        hardware.setdefault('audio_measurements', {})[name] = audio_measurement
         hardware.setdefault('display_measurements', {})[name] = dict(display, evidence=f'{name}/app/display.jsonl')
         save(results / 'hardware.json', hardware)
         result.update(assessment(root, client.events, seconds, analyze, display))

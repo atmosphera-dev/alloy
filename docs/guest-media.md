@@ -117,14 +117,25 @@ clocked virtual display copies actual leased pixels into its own framebuffer.
 Its playback and monitor require an explicit Pulse server. By default they use
 the private `alloy_app` sink and its monitor, never the default desktop. The
 user-run hardware acceptance driver explicitly selects a verified real analog
-sink with `PULSE_SINK`; playback and the matching `<sink>.monitor` then share
-that hardware destination. This does not change the server's default device,
+sink with `PULSE_SINK`; playback and a direct monitor of only that playback sink-input
+then share that hardware destination. The monitor is bound before connection
+and verifies that its source monitors the actual playback sink. Other programs'
+audio cannot enter this observation. Closing other audio players is useful
+advice to reduce desktop load, not a test prerequisite.
+This does not change the server's default device,
 volume, profile or routing for other applications. Recording uses independent
 references/queues, an app-owned FFmpeg encoder, audio file and final muxer.
 The recorded audio is source PCM, not the playback sink monitor. Only the live
 audio observation uses that monitor. Final muxing stream-copies both encoded
 video and float PCM with their source-relative offsets; it never re-encodes PCM
 through a filter path that can reset the first audio timestamp to zero.
+`monitor-route.json` identifies the playback sink-input, sink and monitor source.
+Every `monitor.jsonl` PCM chunk records Pulse's sound-card-domain stream time,
+signed reported latency, sink/source/transport latency and read/write indices.
+Signed latency is retained even when samples have not yet played. Its app-clock
+mapping subtracts that signed latency and the chunk duration after consumption;
+it is not a producer timer or a new virtual sink. Hardware results summarize
+the route and reported latency ranges and retain the raw timing evidence.
 The reference app selects eight queued video and 32 queued audio recorder
 credits, below its negotiated 16 picture/64 PCM slots. Recorder overload is
 reported and does not synchronously stall presentation or guest callbacks.

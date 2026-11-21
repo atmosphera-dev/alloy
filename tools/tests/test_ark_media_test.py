@@ -82,6 +82,22 @@ class ArkRunnerTests(unittest.TestCase):
             with self.assertRaises(runner.RunFailure):
                 runner.verify_audio_route(123, hardware)
 
+    def test_monitor_result_preserves_route_and_signed_device_latency(self):
+        from guest_test_support.media import analyze
+        route = dict(mode='sink-input-on-selected-sink', sink_name=self.sink()['name'],
+                     sink_index=1, sink_input=42, monitor_source_index=7)
+        (self.root / 'monitor-route.json').write_text(json.dumps(route))
+        rows = [dict(route, latency_us=latency, sink_us=20000, frames=480) for latency in (-12000, 3000)]
+        (self.root / 'monitor.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        result = runner.monitor_measurement(self.root, dict(sink=self.sink()), analyze)
+        self.assertEqual(result['reported_latency_us'], dict(min=-12000, max=3000))
+        self.assertEqual(result['frames'], 960)
+        self.assertEqual(result['route']['sink_input'], 42)
+        rows[-1]['sink_input'] = 43
+        (self.root / 'monitor.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        with self.assertRaisesRegex(runner.RunFailure, 'route changed'):
+            runner.monitor_measurement(self.root, dict(sink=self.sink()), analyze)
+
     def test_protected_startup_refusal_is_immediate_not_a_weaker_retry(self):
         client = runner.MediaClient.__new__(runner.MediaClient)
         client.process = mock.Mock()
@@ -216,6 +232,7 @@ print('OWNED_DESCENDANTS_REAPED')
                  mock.patch.object(runner, 'environment', side_effect=env), \
                  mock.patch.object(runner, 'MediaClient', return_value=fake_client), \
                  mock.patch.object(runner, 'verify_audio_route'), \
+                 mock.patch.object(runner, 'monitor_measurement', return_value=dict(chunks=1)), \
                  mock.patch.object(runner, 'assessment', return_value=dict(passed=True, checks={})), \
                  mock.patch.object(visibility, 'inspect', return_value=dict(valid=True, status='VALID')), \
                  mock.patch.object(runner, 'cleanup_children', return_value=dict(passed=True, remaining_pids=[])) as cleanup, \

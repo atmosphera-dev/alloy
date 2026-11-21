@@ -19,7 +19,6 @@
 #include <fstream>
 #include <mutex>
 #include <pulse/error.h>
-#include <pulse/simple.h>
 #include <spawn.h>
 #include <fcntl.h>
 #include <sys/wait.h>
@@ -136,8 +135,8 @@ class Player::State {
     // while the native device is still starting: a blocking first device write
     // otherwise creates a permanent FIFO delay at equal producer/device rates.
     std::unique_lock lock(mutex_);
-    cv_.wait(lock, [this] { return playback_prepared_ || failed_; });
-    return playback_prepared_ && !failed_;
+    cv_.wait(lock, [this] { return (playback_prepared_ && monitor_prepared_) || failed_; });
+    return playback_prepared_ && monitor_prepared_ && !failed_;
   }
   void Picture(const alloy::reference::Picture& picture) {
     if (!started_ || stopping_ || picture.frame->GetSurface()) return;
@@ -225,24 +224,10 @@ class Player::State {
     const char* selected = getenv("PULSE_SINK");
     return selected && *selected ? selected : "alloy_app";
   }
-  pa_simple* Device(pa_stream_direction_t direction) {
-    const char* server = getenv("PULSE_SERVER");
-    if (!server || !*server) { Fail("private-audio-server-required"); return nullptr; }
-    pa_sample_spec spec{PA_SAMPLE_FLOAT32LE, 48000, 2};
-    pa_buffer_attr attributes{uint32_t(-1), 7680, 7680, 3840, 3840};
-    int error = 0;
-    const auto destination = PlaybackSink() + (direction == PA_STREAM_PLAYBACK ? "" : ".monitor");
-    auto* device = pa_simple_new(server, "alloy-reference-app", direction,
-        destination.c_str(),
-        "app-only-reference", &spec, nullptr, &attributes, &error);
-    if (!device) Fail("private-audio-device-open");
-    return device;
-  }
   void Playback() {
-    AudioDevice output;
     const auto sink = PlaybackSink();
-    const bool opened = output.Open(getenv("PULSE_SERVER"), sink.c_str());
-    auto* device = opened ? &output : nullptr;
+    const bool opened = output_.Open(getenv("PULSE_SERVER"), sink.c_str());
+    auto* device = opened ? &output_ : nullptr;
     if (!device) Fail("private-audio-device-open");
     if (device) {
       // Prime exactly the configured 20 ms prebuffer, then observe actual
@@ -252,7 +237,7 @@ class Player::State {
       if (!device->Write(silence.data(), sizeof(silence)) || !device->Drain()) {
         Fail("audio-device-prepare");
       } else {
-        { std::lock_guard lock(mutex_); playback_prepared_ = true; }
+        { std::lock_guard lock(mutex_); playback_route_ = device->route(); playback_prepared_ = true; }
         cv_.notify_all();
       }
     }
@@ -353,22 +338,47 @@ class Player::State {
     playback_done_ = true;
   }
   void Monitor() {
-    auto* device = Device(PA_STREAM_RECORD);
-    std::array<float, 960> samples{};
-    uint64_t position = 0;
-    while (device && !failed_ && !playback_done_) {
-      int error = 0;
-      if (pa_simple_read(device, samples.data(), sizeof(samples), &error)) { Fail("monitor-read"); break; }
-      const auto latency = pa_simple_get_latency(device, &error);
-      if (latency == pa_usec_t(-1)) { Fail("monitor-clock"); break; }
-      const auto at = now_();
-      monitor_pcm_.write(reinterpret_cast<const char*>(samples.data()), sizeof(samples));
-      monitor_ << "{\"first_sample\":" << position << ",\"first_app_us\":"
-               << (at > latency + 10000 ? at - latency - 10000 : 0)
-               << ",\"latency_us\":" << latency << "}\n";
-      position += 480;
+    std::optional<AudioDevice::Route> route;
+    {
+      std::unique_lock lock(mutex_);
+      cv_.wait(lock, [this] { return playback_prepared_ || failed_ || stopping_; });
+      if (failed_ || stopping_) return;
+      route = playback_route_;
     }
-    if (device) pa_simple_free(device);
+    AudioDevice device;
+    if (!route || !device.OpenMonitor(getenv("PULSE_SERVER"), *route)) {
+      Fail("sink-input-monitor-open"); return;
+    }
+    const auto identity = ",\"sink_input\":" + std::to_string(route->sink_input) +
+        ",\"sink_index\":" + std::to_string(route->sink) +
+        ",\"monitor_source_index\":" + std::to_string(route->monitor_source) +
+        ",\"sink_name\":\"" + route->sink_name + "\",\"monitor_source_name\":\"" + route->monitor_name + "\"";
+    std::ofstream(root_ + "/monitor-route.json") << "{\"mode\":\"sink-input-on-selected-sink\"" << identity << "}\n";
+    report_("audio-monitor", identity);
+    { std::lock_guard lock(mutex_); monitor_prepared_ = true; }
+    cv_.notify_all();
+    uint64_t position = 0;
+    while (!failed_) {
+      AudioDevice::Capture capture;
+      if (!device.Read(now_, &capture)) { Fail("monitor-read-or-clock"); break; }
+      if (capture.samples.empty()) {
+        if (playback_done_) break;
+        std::unique_lock lock(mutex_);
+        cv_.wait_for(lock, std::chrono::milliseconds(2));
+        continue;
+      }
+      const auto& t = capture.timing;
+      monitor_pcm_.write(reinterpret_cast<const char*>(capture.samples.data()), capture.samples.size() * sizeof(float));
+      monitor_ << "{\"first_sample\":" << position << ",\"first_app_us\":" << capture.first_app_us
+          << ",\"frames\":" << capture.samples.size() / 2 << ",\"app_us\":" << t.app_us
+          << ",\"latency_us\":" << t.reported_latency_us << ",\"position_us\":" << t.position_us
+          << ",\"raw_latency_us\":" << t.raw_latency_us << ",\"sink_us\":" << t.sink_us
+          << ",\"source_us\":" << t.source_us << ",\"transport_us\":" << t.transport_us
+          << ",\"read_index\":" << t.read_index << ",\"write_index\":" << t.write_index
+          << ",\"playing\":" << (t.playing ? "true" : "false") << identity << "}\n";
+      if (!monitor_pcm_ || !monitor_) { Fail("monitor-evidence-write"); break; }
+      position += capture.samples.size() / 2;
+    }
   }
   void Render() {
     if (wayland_window_) { RenderWindow(); return; }
@@ -581,7 +591,10 @@ class Player::State {
   int video_pipe_ = -1;
   pid_t encoder_ = -1;
   bool clock_ready_ = false, source_stopped_ = false;
-  bool playback_prepared_ = false;
+  bool playback_prepared_ = false, monitor_prepared_ = false;
+  // Both calling threads finish before the playback stream is destroyed.
+  AudioDevice output_;
+  std::optional<AudioDevice::Route> playback_route_;
   bool wayland_window_ = false;
   int64_t offset_ = 0;
   uint64_t uncertainty_ = 0, audio_base_ = 0, video_base_ = 0, record_audio_end_ = 0;

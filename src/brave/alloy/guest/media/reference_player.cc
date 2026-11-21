@@ -224,6 +224,7 @@ class Player::State {
     stopping_ = true; cv_.notify_all(); window_.Wake();
     playback_thread_.join(); monitor_thread_.join(); audio_thread_.join();
     renderer_thread_.join(); readback_thread_.join(); recorder_thread_.join();
+    WritePlaybackObservations();
     for (const auto& observation : native_presentations_) {
       if (observation.picture.identity_fields && observation.picture.identity_fields().empty())
         Fail("missing-presented-picture-identity");
@@ -361,14 +362,26 @@ class Player::State {
       const auto latency = std::max<int64_t>(0, after->latency_us);
       end = packet ? packet->GetReferenceTimeUs() + uint64_t(packet->GetFrames()) * 1000000 / 48000 : end + 10000;
       const auto at = now_();
-      playback_ << "{\"app_us\":" << at << ",\"source_end_us\":" << end
-                << ",\"device_latency_us\":" << latency << ",\"silence\":" << (silence ? "true" : "false")
-                << ",\"arrival_us\":" << arrival << ",\"dequeued_us\":" << dequeued
-                << ",\"wait_started_us\":" << wait_started << ",\"write_started_us\":" << write_started
-                << ",\"write_done_us\":" << write_done << ",\"queued_packets\":" << queued_packets
-                << ",\"device_started\":" << (triggered ? "true" : "false")
-                << ",\"sequence\":" << (packet ? packet->GetSequence() : 0)
-                << ",\"reference_us\":" << (packet ? packet->GetReferenceTimeUs() : 0);
+      // Evidence must not perform formatting or filesystem I/O on the device
+      // deadline. Keep values only, with no packet leases; serialize after the
+      // native stream has drained, like deferred native presentation identity.
+      playback_observations_.push_back({at, end, static_cast<uint64_t>(latency), arrival, dequeued,
+          wait_started, write_started, write_done, queued_packets, silence, triggered,
+          packet ? packet->GetSequence() : 0, packet ? packet->GetReferenceTimeUs() : 0, before, *after});
+      cv_.notify_all();
+    }
+    if (device && !failed_ && !device->Drain()) Fail("audio-final-drain");
+    playback_done_ = true;
+  }
+  void WritePlaybackObservations() {
+    for (const auto& row : playback_observations_) {
+      playback_ << "{\"app_us\":" << row.app_us << ",\"source_end_us\":" << row.source_end_us
+                << ",\"device_latency_us\":" << row.device_latency_us << ",\"silence\":" << (row.silence ? "true" : "false")
+                << ",\"arrival_us\":" << row.arrival_us << ",\"dequeued_us\":" << row.dequeued_us
+                << ",\"wait_started_us\":" << row.wait_started_us << ",\"write_started_us\":" << row.write_started_us
+                << ",\"write_done_us\":" << row.write_done_us << ",\"queued_packets\":" << row.queued_packets
+                << ",\"device_started\":" << (row.triggered ? "true" : "false")
+                << ",\"sequence\":" << row.sequence << ",\"reference_us\":" << row.reference_us;
       auto timing = [this](const char* name, const AudioDevice::Timing& t) {
         playback_ << ",\"" << name << "\":{\"app_us\":" << t.app_us
                   << ",\"position_us\":" << t.position_us << ",\"latency_us\":" << t.latency_us
@@ -379,12 +392,11 @@ class Player::State {
                   << ",\"tlength\":" << t.tlength << ",\"prebuf\":" << t.prebuf << ",\"minreq\":" << t.minreq
                   << ",\"playing\":" << (t.playing ? "true" : "false") << "}";
       };
-      if (before) timing("before", *before);
-      timing("after", *after); playback_ << "}\n";
-      cv_.notify_all();
+      if (row.before) timing("before", *row.before);
+      timing("after", row.after); playback_ << "}\n";
     }
-    if (device && !failed_ && !device->Drain()) Fail("audio-final-drain");
-    playback_done_ = true;
+    playback_observations_.clear();
+    if (!playback_) Fail("playback-evidence-write");
   }
   void Monitor() {
     std::optional<AudioDevice::Route> route;
@@ -701,6 +713,16 @@ class Player::State {
   WaylandWindow window_;
   struct NativeObservation { WindowPicture picture; WindowPresentation feedback; uint64_t latency, audio_delay; };
   std::vector<NativeObservation> native_presentations_;
+  struct PlaybackObservation {
+    uint64_t app_us, source_end_us, device_latency_us, arrival_us, dequeued_us;
+    uint64_t wait_started_us, write_started_us, write_done_us;
+    size_t queued_packets;
+    bool silence, triggered;
+    uint64_t sequence, reference_us;
+    std::optional<AudioDevice::Timing> before;
+    AudioDevice::Timing after;
+  };
+  std::deque<PlaybackObservation> playback_observations_;
   int64_t offset_ = 0;
   uint64_t uncertainty_ = 0, audio_base_ = 0, video_base_ = 0, record_audio_end_ = 0;
    uint64_t configured_audio_delay_us_ = 0;

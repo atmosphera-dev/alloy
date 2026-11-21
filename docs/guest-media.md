@@ -265,6 +265,15 @@ those bytes without waiting for another source packet to satisfy prebuffer.
 That start changes neither buffer attributes nor sample positions/content.
 Playback logs separately record PCM arrival, app queue residence, scheduling
 waits, write duration and the before/after native device observations.
+Playback retains copied timing values without packet leases and writes those
+rows only after the native stream has drained. Formatting and filesystem writes
+cannot stall its device deadline; timestamps still describe the original live
+observations, not serialization time. All rows remain available after Finish,
+and an evidence-write failure fails the run. The blocked-log regression in
+`tools/tests/run_reference_playback_log.py` injects a 150 ms write/writev stall
+into the standalone Player's playback log and checks PCM continuity, preserved
+source frames and complete timing rows. It uses a private Pulse fixture, not
+the user's desktop or a protected engine.
 Device FIFO delay is not a separate video clock. Existing buffers are not
 resized, and generation transitions drain rather than flush source audio.
 Recording uses every packet's session reference, not its first timestamp plus

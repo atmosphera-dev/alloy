@@ -8,6 +8,53 @@
 #include <limits>
 #include <vector>
 namespace alloy::reference {
+// Native fixed-refresh feedback owns the earliest next scanout opportunity.
+// CPU submission time is not presentation time. Unknown/variable feedback keeps
+// due-only eligibility; output changes never inherit another output's phase.
+class PresentationClock {
+ public:
+  void Observe(uint64_t app_us, uint32_t refresh_ns, uint64_t sequence,
+               uint32_t output, uint64_t uncertainty_us, bool vsync) {
+    if (!refresh_ns || !vsync || !output) { Reset(); return; }
+    if (valid_ && output == output_ && refresh_ns == period_ && sequence > sequence_ && app_us >= last_us_) {
+      const uint64_t steps = sequence - sequence_;
+      const __int128 error = static_cast<__int128>(app_us - last_us_) * 1000 -
+          static_cast<__int128>(steps) * period_;
+      const auto variation = static_cast<uint64_t>(error < 0 ? -error : error);
+      variation_ns_ = std::max(variation_ns_, (variation + steps - 1) / steps);
+    } else {
+      variation_ns_ = 0;
+      latched_us_ = 0;
+    }
+    valid_ = true; last_us_ = app_us; period_ = refresh_ns;
+    sequence_ = sequence; output_ = output; uncertainty_ns_ = uncertainty_us * 1000;
+  }
+  uint64_t Target(uint64_t now_us) const {
+    if (!valid_) return now_us;
+    auto next_after = [this](uint64_t time_us) -> __int128 {
+      const __int128 elapsed = (static_cast<__int128>(time_us) - last_us_) * 1000;
+      const __int128 cycles = elapsed >= 0 ? elapsed / period_ : -((-elapsed + period_ - 1) / period_);
+      return static_cast<__int128>(last_us_) * 1000 + (cycles + 1) * period_;
+    };
+    __int128 next = next_after(now_us);
+    // Frame callbacks are emitted after the compositor has latched/rendered
+    // that cycle (niri::redraw -> backend.render -> send_frame_callbacks).
+    // A new commit cannot join that already-rendered scanout. Use the callback's
+    // timestamp, not its possibly delayed delivery, to locate the next cycle.
+    if (latched_us_) next = std::max(next, next_after(latched_us_) + period_);
+    const uint64_t steps = next > static_cast<__int128>(last_us_) * 1000 ?
+        static_cast<uint64_t>((next - static_cast<__int128>(last_us_) * 1000) / period_) : 1;
+    next -= static_cast<__int128>(steps) * variation_ns_ + uncertainty_ns_;
+    return next > static_cast<__int128>(now_us) * 1000 ? static_cast<uint64_t>(next / 1000) : now_us;
+  }
+  void Latched(uint64_t callback_app_us) { if (valid_) latched_us_ = std::max(latched_us_, callback_app_us); }
+  void Reset() { valid_ = false; latched_us_ = 0; }
+ private:
+  bool valid_ = false;
+  uint64_t last_us_ = 0, sequence_ = 0, uncertainty_ns_ = 0, variation_ns_ = 0;
+  uint32_t period_ = 0, output_ = 0;
+  uint64_t latched_us_ = 0;
+};
 // Pictures use the session clock directly, with no added holdback. Only audio
 // accounts for the observed picture path and actual queued device latency.
 inline uint64_t PresentationReference(uint64_t app_us, int64_t offset_us, uint64_t delay_us) {

@@ -412,6 +412,8 @@ def assessment(root, events, seconds, analyze, visibility):
     app = root / 'app'
     state = json.loads((app / 'result.json').read_text())
     valid = visibility['valid']
+    pictures = analyze.rows(app / 'presented.jsonl')
+    references = analyze.presentation_references(pictures)
     # Preserve all raw data. Never grade visibility-invalid live observations or
     # shorten their duration, while still checking independent recorder results.
     live = analyze.presentation(app) if valid else None
@@ -420,7 +422,7 @@ def assessment(root, events, seconds, analyze, visibility):
     first, last = 5 * 60, (5 + seconds) * 60
     delivered = {v['number'] for v in events if v['event'] == 'frame' and v['numbered']
                  and v['gpu'] and first <= v['number'] < last}
-    presented = {v['number'] for v in analyze.rows(app / 'presented.jsonl')
+    presented = {v['number'] for v in pictures
                  if v['numbered'] and first <= v['number'] < last}
     recorded = set()
     command = ['ffmpeg', '-v', 'error', '-nostdin', '-i', str(app / 'recording.mkv'),
@@ -452,10 +454,11 @@ def assessment(root, events, seconds, analyze, visibility):
     pts_error = max(abs(at - (v['reference_us'] - origin)) for at, v in zip(pts, supplied))
     observed = sum(v['frames'] for v in events if v['event'] == 'pcm')
     checks = gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_error, valid)
+    checks['source_reference_not_early'] = references['passed']
     return dict(seconds=seconds, checks=checks, passed=all(checks.values()), rates=rates,
                 app=state, live_av=live['av'] if valid else None, recorded_av=recording['av'], input=inputs,
                 status='FAIL' if any(v is False for v in checks.values()) else ('PASS' if valid else 'INVALID'),
-                max_picture_pts_error_us=pts_error)
+                max_picture_pts_error_us=pts_error, source_reference_presentation=references)
 
 
 class FixtureServer(http.server.ThreadingHTTPServer):

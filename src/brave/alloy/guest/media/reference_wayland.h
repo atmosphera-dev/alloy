@@ -8,13 +8,30 @@
 #include <string>
 #include <vector>
 namespace alloy::reference {
+struct WindowGpuPicture {
+  struct Plane { int fd = -1; uint32_t stride = 0, offset = 0; };
+  std::vector<Plane> planes;
+  uint32_t format = 0;
+  uint64_t modifier = 0;
+  int acquire_fence = -1;
+  // The callback owns a separate public lease and registers the actual
+  // compositor-read completion fence before that reference is released.
+  std::function<bool(int)> release;
+  ~WindowGpuPicture();
+};
 // App-only native display consumer. No guest, audio or recorder ownership.
 struct WindowPicture {
   std::shared_ptr<const std::vector<uint8_t>> pixels;
+  std::shared_ptr<const WindowGpuPicture> gpu;
   int width = 0, height = 0;
   size_t stride = 0;
   uint64_t reference_us = 0, ready_app_us = 0;
+  uint64_t selected_app_us = 0, selected_reference_us = 0;
+  uint64_t next_due_app_us = 0;
+  uint64_t reference_app_us = 0;
   std::string fields;
+  std::function<std::string()> identity_fields;
+  std::string Fields() const { return fields + (identity_fields ? identity_fields() : ""); }
 };
 struct WindowPresentation {
   uint64_t commit = 0, app_us = 0, raw_ns = 0;
@@ -25,10 +42,11 @@ class WaylandWindow {
  public:
   using Clock = std::function<uint64_t()>;
   using Report = std::function<void(std::string, std::string)>;
-  using Select = std::function<std::shared_ptr<const WindowPicture>()>;
+  using Select = std::function<std::shared_ptr<const WindowPicture>(uint64_t presentation_target_app_us)>;
   using Presented = std::function<void(const WindowPicture&, const WindowPresentation&)>;
   WaylandWindow();
   ~WaylandWindow();
+  void Wake();
   bool Run(const std::string& root, Clock clock, Select select, Presented presented,
            Report report, std::function<bool()> stop);
  private:

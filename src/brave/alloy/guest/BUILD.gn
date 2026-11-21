@@ -226,8 +226,10 @@ executable("alloy_guest_media_consumer") {
                "media/reference_audio_device.h", "media/reference_video_pipe.h", "media/reference_mux.h",
                "media/reference_wayland.h", "media/reference_wayland.cc" ]
   deps = [ "//cef:libcef", "//cef:libcef_dll_wrapper", "//third_party/wayland:wayland_client",
-           "//third_party/wayland-protocols:xdg_shell_protocol",
-           "//third_party/wayland-protocols:presentation_time_protocol" ]
+            "//third_party/wayland-protocols:xdg_shell_protocol",
+            "//third_party/wayland-protocols:linux_dmabuf_protocol",
+            "//third_party/wayland-protocols:viewporter_protocol",
+            "//third_party/wayland-protocols:presentation_time_protocol" ]
   configs += [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
   libs = [ "pulse-simple", "pulse" ]
   use_libcxx_modules = false

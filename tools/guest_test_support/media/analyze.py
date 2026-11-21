@@ -14,6 +14,18 @@ def rows(path):
         return [json.loads(line) for line in source if line.strip()]
 
 
+def presentation_references(pictures):
+    """Check actual feedback against source references, including clock bounds."""
+    assert pictures, 'no actual presentation feedback'
+    margins = [row['app_us'] - row['mapping_uncertainty_us'] - row['reference_app_us']
+               for row in pictures]
+    assert all(row['reference_app_us'] > 0 for row in pictures), 'missing app-domain source reference'
+    return dict(passed=min(margins) >= 0, presentations=len(pictures),
+                early_presentations=sum(value < 0 for value in margins),
+                min_reference_margin_us=min(margins), max_reference_margin_us=max(margins),
+                scope='All actual presented pictures; source and presentation mapping uncertainties retained')
+
+
 def observed_flashes(pictures, audio_start, audio_end):
     """Require audio coverage, never infer it from the last detected beep.
 

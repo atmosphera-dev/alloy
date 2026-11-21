@@ -149,14 +149,38 @@ HOME/config/cache/data/state and TMPDIR are bundle-local. Missing session prints
 socket for this route is the same existing session socket, not a newly created
 private display. The guest still uses its existing sanitized launch boundary.
 
-Each native surface commit copies the already-read-back leased picture to an
-app-owned wl_shm buffer, scaled to the normal window's configured geometry.
-Buffers are not overwritten before wl_buffer.release. This is not zero-copy
-scanout, and it does not change source/recording geometry or transport/audio
-buffer requests. Frame callbacks pace commits; source references still determine
-which pictures are due, with no added picture holdback. The latest picture is
+Native GPU ingress admits the public dma-buf lease without waiting for CPU
+readback. The presenter waits the original acquire fence, imports the advertised
+format/modifier through linux-dmabuf and uses viewporter for normal-window
+geometry. Each imported buffer owns an independent lease. On wl_buffer.release,
+kernel-exported sync_files covering every plane's consumers are registered as
+release fences before that lease retires. Failure is explicit, not a CPU
+fallback. CPU pictures use released app-owned wl_shm buffers instead. Neither
+path changes source/recording geometry or transport/audio buffer requests.
+Frame callbacks pace repaints; source references determine
+which pictures are eligible for the next actual scanout opportunity, with no
+added picture holdback. A ready source picture can update a released surface buffer even while the single requested
+repaint callback is pending. It does not allocate additional buffers on that path.
+A distinct source-latch callback owns each new source update until the compositor
+has sampled it; another source cannot overwrite that unlatched picture. Repaint
+cadence still uses one separate callback. Source changes therefore do not wait behind an
+obsolete repaint selected before copying/scaling. Picture arrival and clock
+updates wake the native consumer through its own eventfd; the earliest queued
+source deadline bounds its wait. Repaints damage/commit existing surface content
+without attaching or re-scaling another buffer. On fixed-refresh VSYNC output,
+actual feedback phase, output sequence and refresh period identify the next
+opportunity; observed phase variation and clock-mapping uncertainty reduce the
+selection horizon. Already-ready pictures for that opportunity may be submitted
+before their reference. Unknown or variable cadence retains due-only selection.
+Actual feedback before a picture's app-mapped reference is an explicit failure,
+not a clamped or excluded observation. The latest picture is
 repainted even without a new source picture so source inactivity cannot conceal
-callback suppression. The recorder retains its own independent source path.
+callback suppression. Independent recorder readback and encoding workers share
+the unchanged eight queued recorder credits plus the active encoder. Readback
+publishes decoded identity, then releases its engine frame; encoder backlog
+holds only CPU bytes and metadata. Final presentation rows resolve that identity
+after recorder drain, retaining the original actual feedback timestamp. Missing
+identity or recorder overload remains a failure.
 
 wp_presentation feedback owns a unique surface-commit ID and immutable picture
 identity. Only actual presented feedback supplies native presented.jsonl times;
@@ -167,6 +191,11 @@ bracket-mapped to the app clock at feedback receipt; receipt time is never used
 as presentation time. The selected output comes from sync_output, not monitor
 enumeration order. hardware.json includes per-stage refresh/feedback summaries
 and paths to the full raw evidence.
+
+Admission timestamps are shared by the independent display/recording references.
+Recorded picture rows retain readiness even for unsubmitted pictures; display
+rows retain selection time/reference and post-copy submission time. Together
+these distinguish late availability from app sampling and compositor loss.
 
 Callbacks or presentation feedback stopping for more than 250 ms, or callbacks
 sustained below 75% of synchronized output refresh over at least two seconds,
@@ -203,8 +232,13 @@ protected GPU acceptance. The deterministic source uses H.264 High/yuv420p,
 not lossless High 4:4:4 Predictive; its receipt verifies profile and frame count.
 That syntax check alone does not prove which decoder Chromium selected.
 
-Live presentation selects the last picture whose source reference time is due.
-A future picture stays queued even when it is closer than the current picture;
+The virtual consumer selects the last source-due picture. The native consumer
+selects the latest retained eligible source picture and gives it one latch
+opportunity before another source can replace it. At admission, a
+picture superseded by another already-due picture can retire; future pictures
+remain queued. The result counts these app-side retirements separately.
+Eligibility uses the consumer's presentation target, not necessarily CPU submission time.
+A picture beyond that target stays queued even when closer than the current picture;
 missing pictures never advance a later visual event. An expected display
 reference can also be later than its capture callback. Recording consumes each
 incoming picture's own reference timestamp, anchored at the first picture,
@@ -241,7 +275,8 @@ latency observations, source audio frames and inserted gap frames.
 These scheduling semantics do not themselves establish latency acceptance.
 
 The deadline-wakeup description above is for the older virtual consumer. Native
-Wayland mode admits due pictures on compositor callbacks and measures picture
+Wayland mode uses the feedback-owned next presentation opportunity, wakes on
+source arrival/deadlines independently of repaint callbacks, and measures picture
 latency only when the compositor reports presentation, not when a CPU framebuffer
 is published. The audio correction and unchanged buffer requests are shared.
 

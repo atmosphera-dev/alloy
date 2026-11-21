@@ -58,7 +58,29 @@ PictureCode Inspect(const Picture& picture) {
   return Inspect(picture.GetWidth(), picture.GetHeight(), picture.GetStride(),
       [&picture](void* out, size_t size, size_t offset) { return picture.ReadPixels(out, size, offset); });
 }
+std::string PictureCodeFields(const PictureCode& code) {
+  return ",\"numbered\":" + std::string(code.valid ? "true" : "false") + ",\"number\":" + std::to_string(code.number) +
+      ",\"content_hash\":" + std::to_string(code.content_hash) + ",\"flash\":" + (code.flash ? "true" : "false") +
+      ",\"response\":" + (code.response ? "true" : "false");
+}
 namespace {
+std::shared_ptr<const WindowGpuPicture> NativeGpu(CefRefPtr<AlloyGuestFrame> frame) {
+  auto buffer = frame->GetGpuBuffer();
+  if (!buffer || buffer->GetDrmFormat() != 0x34325241 || !buffer->GetPlaneCount() || buffer->GetPlaneCount() > 4)
+    return nullptr;
+  auto picture = std::make_shared<WindowGpuPicture>();
+  picture->format = buffer->GetDrmFormat(); picture->modifier = buffer->GetModifier();
+  picture->acquire_fence = buffer->CopyAcquireFence();
+  if (picture->acquire_fence < 0) return nullptr;
+  for (size_t i = 0; i < buffer->GetPlaneCount(); ++i) {
+    const int fd = buffer->CopyPlaneHandle(i);
+    const auto offset = buffer->GetPlaneOffset(i), stride = uint64_t(buffer->GetPlaneStride(i));
+    if (fd < 0 || !stride || offset > UINT32_MAX) { if (fd >= 0) close(fd); return nullptr; }
+    picture->planes.push_back({fd, static_cast<uint32_t>(stride), static_cast<uint32_t>(offset)});
+  }
+  picture->release = [buffer](int fence) { return buffer->AddReleaseFence(fence); };
+  return picture;
+}
 bool Write(int fd, const void* data, size_t bytes) {
   auto* p = static_cast<const char*>(data);
   while (bytes) {
@@ -130,6 +152,7 @@ class Player::State {
     monitor_thread_ = std::thread([this] { Monitor(); });
     audio_thread_ = std::thread([this] { RecordAudio(); });
     renderer_thread_ = std::thread([this] { Render(); });
+    readback_thread_ = std::thread([this] { Readback(); });
     recorder_thread_ = std::thread([this] { RecordVideo(); });
     // Player publishes this State only after Start returns. Do not admit PCM
     // while the native device is still starting: a blocking first device write
@@ -146,14 +169,26 @@ class Player::State {
       std::lock_guard lock(mutex_);
       auto ready = std::make_shared<alloy::reference::Picture>(picture);
       ready->ready_app_us = now_();
-      display_frames_.push_back(std::move(ready));
+      display_frames_.push_back(ready);
+      // Source-latch backpressure cannot pin every engine credit when a window
+      // is hidden. Retire only pictures superseded by another already-due
+      // picture; future references remain queued, with no fixed quota or hold.
+      const auto due = clock_ready_ ? PresentationReference(now_(), offset_, 0) : 0;
+      while (display_frames_.size() > 1 && display_frames_[1]->GetReferenceTimeUs() <= due) {
+        display_frames_.pop_front(); ++display_retired_pictures_;
+      }
       // These are the reference app's recorder credits, not an engine quota.
       // The remaining negotiated slots keep presentation independent of a slow encoder.
-      if (record_frames_.size() < 8) record_frames_.push_back(std::make_shared<alloy::reference::Picture>(picture));
+      if (recorder_queued_ < 8) {
+        ++recorder_queued_;
+        if (!ready->pixels && ready->readback) readback_frames_.push_back(std::move(ready));
+        else record_frames_.push_back(std::move(ready));
+      }
       else { ++video_gaps_; gap = true; }
     }
     if (gap) report_("recorder-gap", ",\"kind\":\"video\"");
     cv_.notify_all();
+    window_.Wake();
   }
   void Audio(CefRefPtr<AlloyGuestAudioPacket> packet) {
     if (!started_ || stopping_) return;
@@ -175,6 +210,7 @@ class Player::State {
     if (!generation) return;
     std::lock_guard lock(mutex_); offset_ = offset; uncertainty_ = uncertainty; clock_ready_ = true;
     cv_.notify_all();
+    window_.Wake();
   }
   void SourceState(const std::string& state) {
     std::lock_guard lock(mutex_);
@@ -185,9 +221,21 @@ class Player::State {
   void RecorderDelay(unsigned value) { recorder_delay_.store(value); }
   bool Finish() {
     if (!started_) return false;
-    stopping_ = true; cv_.notify_all();
+    stopping_ = true; cv_.notify_all(); window_.Wake();
     playback_thread_.join(); monitor_thread_.join(); audio_thread_.join();
-    renderer_thread_.join(); recorder_thread_.join();
+    renderer_thread_.join(); readback_thread_.join(); recorder_thread_.join();
+    for (const auto& observation : native_presentations_) {
+      if (observation.picture.identity_fields && observation.picture.identity_fields().empty())
+        Fail("missing-presented-picture-identity");
+      const auto& feedback = observation.feedback;
+      presented_ << "{\"tick\":" << feedback.commit << ",\"commit\":" << feedback.commit
+          << ",\"app_us\":" << feedback.app_us << ",\"presentation_raw_ns\":" << feedback.raw_ns
+          << ",\"refresh_ns\":" << feedback.refresh_ns << ",\"presentation_flags\":" << feedback.flags
+          << ",\"mapping_uncertainty_us\":" << feedback.mapping_uncertainty_us
+          << ",\"picture_latency_us\":" << observation.latency << ",\"audio_delay_us\":" << observation.audio_delay
+          << observation.picture.Fields() << "}\n";
+    }
+    native_presentations_.clear();
     close(video_pipe_); video_pipe_ = -1;
     const bool encoded = Wait(encoder_); encoder_ = -1;
     presented_.close(); recorded_.close(); playback_.close(); monitor_.close();
@@ -209,7 +257,8 @@ class Player::State {
            << ",\"late_picture_arrivals\":" << picture_latency_.late_arrivals()
            << ",\"source_audio_frames\":" << source_audio_frames_ << ",\"timestamp_gap_frames\":" << timestamp_gap_frames_
             << ",\"playback_source_audio_frames\":" << playback_source_audio_frames_
-            << ",\"playback_device_starts\":" << playback_device_starts_
+             << ",\"playback_device_starts\":" << playback_device_starts_
+             << ",\"display_retired_pictures\":" << display_retired_pictures_
            << ",\"failed\":" << (failed_ ? "true" : "false") << "}\n";
     started_ = false;
     return encoded && muxed && !failed_;
@@ -436,19 +485,34 @@ class Player::State {
     }
   }
   void RenderWindow() {
-    WaylandWindow window;
     std::shared_ptr<const alloy::reference::Picture> front;
     std::shared_ptr<const WindowPicture> selected;
-    auto select = [this, &front, &selected]() -> std::shared_ptr<const WindowPicture> {
+    auto select = [this, &front, &selected](uint64_t target_app_us) -> std::shared_ptr<const WindowPicture> {
       auto previous = front;
+      const auto selection_started = now_();
+      uint64_t selection_reference = 0;
+      uint64_t next_due = 0;
       {
         std::lock_guard lock(mutex_);
         if (!clock_ready_) return nullptr;
-        SelectPicture(display_frames_, front, PresentationReference(now_(), offset_, 0));
+        selection_reference = PresentationReference(target_app_us, offset_, uncertainty_);
+        SelectPicture(display_frames_, front, selection_reference);
+        if (!display_frames_.empty()) {
+          const auto now = now_();
+          const auto wait = AudioWriteWait(display_frames_.front()->GetReferenceTimeUs(), now, offset_, 0, 0);
+          next_due = now + std::max<int64_t>(0, wait);
+        }
       }
       if (!front) return nullptr;
-      if (previous == front && selected) return selected;
-      if (!front->pixels) {
+      if (previous == front && selected) {
+        auto update = std::make_shared<WindowPicture>(*selected);
+        update->selected_app_us = selection_started;
+        update->selected_reference_us = selection_reference;
+        update->next_due_app_us = next_due;
+        return update;
+      }
+      const bool direct_gpu = !front->pixels && front->frame->GetGpuBuffer();
+      if (!front->pixels && !direct_gpu) {
         auto pixels = std::make_shared<std::vector<uint8_t>>(front->GetByteSize());
         if (front->ReadPixels(pixels->data(), pixels->size(), 0) != pixels->size()) {
           Fail("window-picture-copy"); return nullptr;
@@ -456,19 +520,31 @@ class Player::State {
         auto owned = std::make_shared<alloy::reference::Picture>(*front);
         owned->pixels = std::move(pixels); front = std::move(owned);
       }
-      const auto code = Inspect(*front);
       auto picture = std::make_shared<WindowPicture>();
       picture->pixels = front->pixels; picture->width = front->GetWidth(); picture->height = front->GetHeight();
+      if (direct_gpu) {
+        picture->gpu = NativeGpu(front->frame);
+        if (!picture->gpu || !front->identity) { Fail("native-gpu-lease"); return nullptr; }
+        auto identity = front->identity;
+        picture->identity_fields = [identity] { return identity->Fields(); };
+      }
       picture->stride = front->GetStride(); picture->reference_us = front->GetReferenceTimeUs();
       picture->ready_app_us = front->ready_app_us;
+      picture->selected_app_us = selection_started;
+      picture->selected_reference_us = selection_reference;
+      picture->next_due_app_us = next_due;
+      {
+        std::lock_guard lock(mutex_);
+        const auto reference_app = AudioWriteWait(picture->reference_us, 0, offset_, uncertainty_, 0);
+        picture->reference_app_us = std::max<int64_t>(0, reference_app);
+      }
       picture->fields = ",\"reference_us\":" + std::to_string(picture->reference_us) +
+          ",\"reference_app_us\":" + std::to_string(picture->reference_app_us) +
           ",\"ready_app_us\":" + std::to_string(picture->ready_app_us) +
           ",\"document\":" + std::to_string(front->GetDocumentId()) +
           ",\"generation\":" + std::to_string(front->GetGeneration()) +
-          ",\"picture_sequence\":" + std::to_string(front->frame->GetSequence()) +
-          ",\"numbered\":" + (code.valid ? "true" : "false") + ",\"number\":" + std::to_string(code.number) +
-          ",\"content_hash\":" + std::to_string(code.content_hash) +
-          ",\"flash\":" + (code.flash ? "true" : "false") + ",\"response\":" + (code.response ? "true" : "false");
+          ",\"picture_sequence\":" + std::to_string(front->frame->GetSequence());
+      if (!direct_gpu) picture->fields += PictureCodeFields(Inspect(*front));
       selected = std::move(picture); return selected;
     };
     uint64_t previous_reference = 0;
@@ -483,13 +559,10 @@ class Player::State {
         audio_delay = configured_audio_delay_us_ ? configured_audio_delay_us_ : latency;
       }
       cv_.notify_all();
-      presented_ << "{\"tick\":" << feedback.commit << ",\"commit\":" << feedback.commit
-          << ",\"app_us\":" << feedback.app_us << ",\"presentation_raw_ns\":" << feedback.raw_ns
-          << ",\"refresh_ns\":" << feedback.refresh_ns << ",\"presentation_flags\":" << feedback.flags
-          << ",\"mapping_uncertainty_us\":" << feedback.mapping_uncertainty_us
-          << ",\"picture_latency_us\":" << latency << ",\"audio_delay_us\":" << audio_delay << picture.fields << "}\n";
+      auto metadata = picture; metadata.pixels.reset(); metadata.gpu.reset();
+      native_presentations_.push_back({std::move(metadata), feedback, latency, audio_delay});
     };
-    if (!window.Run(root_, now_, select, presented, report_, [this] { return stopping_ || failed_; }))
+    if (!window_.Run(root_, now_, select, presented, report_, [this] { return stopping_ || failed_; }))
       Fail("native-wayland-presentation");
   }
   void RecordAudio() {
@@ -529,6 +602,29 @@ class Player::State {
     }
     audio_done_ = true; cv_.notify_all();
   }
+  void Readback() {
+    for (;;) {
+      std::shared_ptr<const alloy::reference::Picture> raw;
+      {
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock, [this] { return stopping_ || failed_ || !readback_frames_.empty(); });
+        if (failed_ || (readback_frames_.empty() && stopping_)) break;
+        if (readback_frames_.empty()) continue;
+        raw = readback_frames_.front(); readback_frames_.pop_front();
+      }
+      auto snapshot = std::make_shared<alloy::reference::Picture>(*raw);
+      snapshot->pixels = snapshot->readback(snapshot->frame);
+      snapshot->readback_ready_app_us = now_();
+      if (!snapshot->pixels) { Fail("recorder-gpu-readback"); break; }
+      if (snapshot->on_readback) snapshot->on_readback(*snapshot);
+      // Encoder backlog retains only CPU bytes/metadata, not engine GPU slots.
+      snapshot->ReleaseFrameAfterReadback();
+      { std::lock_guard lock(mutex_); record_frames_.push_back(std::move(snapshot)); }
+      cv_.notify_all();
+    }
+    { std::lock_guard lock(mutex_); readback_done_ = true; }
+    cv_.notify_all();
+  }
   void RecordVideo() {
     std::shared_ptr<const alloy::reference::Picture> current;
     std::vector<uint8_t> canvas(1920 * 1080 * 4, 0);
@@ -537,21 +633,24 @@ class Player::State {
       uint64_t wanted = 0;
       {
         std::unique_lock lock(mutex_);
-        cv_.wait(lock, [this] { return stopping_ || failed_ || !record_frames_.empty(); });
+        cv_.wait(lock, [this] { return failed_ || !record_frames_.empty() || (stopping_ && readback_done_); });
         if (failed_) break;
-        if (record_frames_.empty()) { if (stopping_) break; else continue; }
+        if (record_frames_.empty()) { if (stopping_ && readback_done_) break; else continue; }
         current = record_frames_.front(); record_frames_.pop_front();
+        --recorder_queued_;
         wanted = current->GetReferenceTimeUs();
       }
       uint64_t pts = 0;
       if (!timeline.Accept(wanted, &pts)) { Fail("recorder-nonmonotonic-picture-reference"); break; }
       video_base_ = timeline.origin_us();
       PictureCode code{};
+      const std::vector<uint8_t>* encoded_pixels = &canvas;
       if (current) {
         const int width = current->GetWidth(), height = current->GetHeight();
         const size_t stride = current->GetStride();
         if (width == 1920 && height == 1080 && stride == 1920 * 4) {
-          if (current->ReadPixels(canvas.data(), canvas.size(), 0) != canvas.size()) { Fail("recorder-video-copy"); break; }
+          if (current->pixels && current->pixels->size() == canvas.size()) encoded_pixels = current->pixels.get();
+          else if (current->ReadPixels(canvas.data(), canvas.size(), 0) != canvas.size()) { Fail("recorder-video-copy"); break; }
         } else {
           std::vector<uint8_t> pixels(current->GetByteSize());
           if (current->ReadPixels(pixels.data(), pixels.size(), 0) != pixels.size()) { Fail("recorder-video-copy"); break; }
@@ -560,18 +659,20 @@ class Player::State {
             memcpy(canvas.data() + (size_t(y) * 1920 + x) * 4, pixels.data() + src, 4);
           }
         }
-        code = Inspect(1920, 1080, 1920 * 4, [&canvas](void* out, size_t bytes, size_t offset) {
-          if (offset + bytes > canvas.size()) return size_t{0};
-          memcpy(out, canvas.data() + offset, bytes); return bytes;
+        code = Inspect(1920, 1080, 1920 * 4, [encoded_pixels](void* out, size_t bytes, size_t offset) {
+          if (offset + bytes > encoded_pixels->size()) return size_t{0};
+          memcpy(out, encoded_pixels->data() + offset, bytes); return bytes;
         });
       }
       auto delay = recorder_delay_.load();
       if (delay) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-      const auto prefix = video_pipe::PicturePrefix(pts, canvas.size());
+      const auto prefix = video_pipe::PicturePrefix(pts, encoded_pixels->size());
       if (!Write(video_pipe_, prefix.data(), prefix.size()) ||
-          !Write(video_pipe_, canvas.data(), canvas.size())) { Fail("encoder-pipe"); break; }
+          !Write(video_pipe_, encoded_pixels->data(), encoded_pixels->size())) { Fail("encoder-pipe"); break; }
       recorded_ << "{\"index\":" << video_frames_ << ",\"target_ref_us\":" << wanted
-                 << ",\"reference_us\":" << (current ? current->GetReferenceTimeUs() : 0)
+                  << ",\"reference_us\":" << (current ? current->GetReferenceTimeUs() : 0)
+                  << ",\"ready_app_us\":" << (current ? current->ready_app_us : 0)
+                  << ",\"readback_ready_app_us\":" << (current ? current->readback_ready_app_us : 0)
                  << ",\"pts_us\":" << pts
                 << ",\"generation\":" << (current ? current->GetGeneration() : 0)
                 << ",\"numbered\":" << (code.valid ? "true" : "false") << ",\"number\":" << code.number
@@ -583,6 +684,7 @@ class Player::State {
   std::atomic<bool> started_{false};
   std::atomic<bool> stopping_{false}, failed_{false}, playback_done_{false}, audio_done_{false};
   std::atomic<unsigned> recorder_delay_{0};
+  std::atomic<uint64_t> display_retired_pictures_{0};
   std::mutex mutex_;
   std::condition_variable cv_;
   std::string root_;
@@ -596,6 +698,9 @@ class Player::State {
   AudioDevice output_;
   std::optional<AudioDevice::Route> playback_route_;
   bool wayland_window_ = false;
+  WaylandWindow window_;
+  struct NativeObservation { WindowPicture picture; WindowPresentation feedback; uint64_t latency, audio_delay; };
+  std::vector<NativeObservation> native_presentations_;
   int64_t offset_ = 0;
   uint64_t uncertainty_ = 0, audio_base_ = 0, video_base_ = 0, record_audio_end_ = 0;
    uint64_t configured_audio_delay_us_ = 0;
@@ -604,11 +709,14 @@ class Player::State {
     uint64_t source_audio_frames_ = 0, timestamp_gap_frames_ = 0, playback_source_audio_frames_ = 0;
   uint64_t playback_device_starts_ = 0;
   std::deque<std::shared_ptr<const alloy::reference::Picture>> display_frames_, record_frames_;
+  std::deque<std::shared_ptr<const alloy::reference::Picture>> readback_frames_;
+  size_t recorder_queued_ = 0;
+  bool readback_done_ = false;
   struct PlayPacket { CefRefPtr<AlloyGuestAudioPacket> packet; uint64_t arrival_us; };
   std::deque<PlayPacket> play_audio_;
   std::deque<CefRefPtr<AlloyGuestAudioPacket>> record_audio_;
   std::ofstream presented_, recorded_, playback_, monitor_, monitor_pcm_, audio_;
-  std::thread playback_thread_, monitor_thread_, audio_thread_, renderer_thread_, recorder_thread_;
+  std::thread playback_thread_, monitor_thread_, audio_thread_, renderer_thread_, readback_thread_, recorder_thread_;
 };
 Player::Player() = default;
 Player::~Player() = default;

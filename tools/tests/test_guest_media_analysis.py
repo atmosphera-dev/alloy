@@ -5,10 +5,28 @@ from pathlib import Path
 import sys
 import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from guest_test_support.media.analyze import observed_flashes, pair, pulse_samples
+from guest_test_support.media.analyze import observed_flashes, pair, pulse_samples, presentation_references
 
 
 class MediaAnalysisTests(unittest.TestCase):
+    def test_early_presentation_is_checked_against_source_and_clock_bound(self):
+        pictures = [dict(app_us=1010, reference_app_us=1000, mapping_uncertainty_us=2),
+                    dict(app_us=2012, reference_app_us=2000, mapping_uncertainty_us=3)]
+        result = presentation_references(pictures)
+        self.assertTrue(result['passed'])
+        self.assertEqual(result['min_reference_margin_us'], 8)
+        pictures[-1]['app_us'] = 2002
+        result = presentation_references(pictures)
+        self.assertFalse(result['passed'])
+        self.assertEqual(result['early_presentations'], 1)
+        self.assertEqual(result['min_reference_margin_us'], -1)
+
+    def test_missing_reference_is_not_an_assumed_due_picture(self):
+        with self.assertRaises(AssertionError):
+            presentation_references([])
+        with self.assertRaises(KeyError):
+            presentation_references([dict(app_us=10, mapping_uncertainty_us=1)])
+
     def test_flash_beep_offset_and_drift_remain_distinct(self):
         audio = list(range(0, 42, 2))
         video = [t + .012 for t in audio]

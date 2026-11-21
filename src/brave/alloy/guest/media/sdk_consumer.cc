@@ -7,6 +7,8 @@
 #include "brave/alloy/guest/media/reference_player.h"
 #include <csignal>
 #include <algorithm>
+#include <atomic>
+#include <sys/stat.h>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -52,7 +54,12 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
         ? AlloyCreateGuestSettings("memory", "keep", protection, developmental, "")
         : AlloyCreateGuestGpuSettings("memory", "keep", protection, developmental, "", node, display, true);
     gpu_mode_ = !node.empty();
-    if (gpu_mode_) gpu_reader_ = std::make_unique<alloy::reference::GpuReader>(node);
+    if (gpu_mode_) {
+      struct stat device{};
+      if (stat(node.c_str(), &device) || !S_ISCHR(device.st_mode)) return false;
+      adapter_ = device.st_rdev;
+      gpu_reader_ = std::make_unique<alloy::reference::GpuReader>(node);
+    }
     auto session = AlloyStartGuestSession(settings, this);
     if (!session) return false;
     std::lock_guard lock(mutex_); if (!session_) session_ = session;
@@ -107,13 +114,35 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   void OnFrame(CefRefPtr<AlloyGuestFrame> frame) override {
     if (frame->GetSurface()) return;
     alloy::reference::Picture picture{frame, nullptr};
+    if (gpu_mode_ && wayland_window_ && player_started_) {
+      auto gpu = frame->GetGpuBuffer(); char forbidden;
+      if (!gpu || gpu->GetAdapterDevice() != adapter_ || frame->ReadPixels(&forbidden, 1, 0)) {
+        OnUnavailable(); return;
+      }
+      picture.identity = std::make_shared<alloy::reference::PictureIdentity>();
+      picture.readback = [this](CefRefPtr<AlloyGuestFrame> value) { return gpu_reader_->Read(value); };
+      picture.on_readback = [this](const alloy::reference::Picture& value) { Observed(value); };
+      Event("frame-arrival", ",\"document\":" + std::to_string(frame->GetDocumentId()) +
+          ",\"generation\":" + std::to_string(frame->GetGeneration()) +
+          ",\"sequence\":" + std::to_string(frame->GetSequence()) +
+          ",\"reference_us\":" + std::to_string(frame->GetReferenceTimeUs()));
+      // The native presenter owns a separate lease immediately. Recorder
+      // readback/encoding cannot block this SDK dispatch lane or native input.
+      player_.Picture(picture);
+      return;
+    }
     if (gpu_mode_) {
       char forbidden;
       if (!frame->GetGpuBuffer() || frame->ReadPixels(&forbidden, 1, 0) != 0 ||
           !(picture.pixels = gpu_reader_->Read(frame))) { OnUnavailable(); return; }
     }
-    auto code = alloy::reference::Inspect(picture);
     player_.Picture(picture);
+    Observed(picture);
+  }
+  void Observed(const alloy::reference::Picture& picture) {
+    auto frame = picture.frame;
+    const auto code = alloy::reference::Inspect(picture);
+    if (picture.identity) picture.identity->Publish(alloy::reference::PictureCodeFields(code));
     Event("frame", ",\"gpu\":" + std::string(gpu_mode_ ? "true" : "false") +
           ",\"document\":" + std::to_string(frame->GetDocumentId()) +
           ",\"generation\":" + std::to_string(frame->GetGeneration()) +
@@ -123,11 +152,9 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
           ",\"has_reference\":" + (frame->HasReferenceTime() ? "true" : "false") +
           ",\"reference_us\":" + std::to_string(frame->GetReferenceTimeUs()) +
           ",\"source_us\":" + std::to_string(frame->GetSourceTimeUs()) +
-          ",\"numbered\":" + (code.valid ? "true" : "false") +
-          ",\"number\":" + std::to_string(code.number) +
-          ",\"content_hash\":" + std::to_string(code.content_hash) +
-          ",\"flash\":" + (code.flash ? "true" : "false") +
-          ",\"response\":" + (code.response ? "true" : "false"));
+          ",\"ready_app_us\":" + std::to_string(picture.ready_app_us) +
+          ",\"readback_ready_app_us\":" + std::to_string(picture.readback_ready_app_us) +
+          alloy::reference::PictureCodeFields(code));
     std::lock_guard lock(mutex_); latest_ = std::make_shared<alloy::reference::Picture>(picture);
     if (retain_gpu_) {
       HeldFrame held{frame, Hash(picture.pixels->data(), picture.pixels->size())};
@@ -335,9 +362,10 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   std::condition_variable cv_;
   bool closed_ = false, failed_ = false, retain_ = false;
   bool stall_media_ = false;
-  bool player_started_ = false;
+    std::atomic<bool> player_started_{false};
   bool wayland_window_ = false;
-  bool gpu_mode_ = false, retain_gpu_ = false;
+    bool gpu_mode_ = false, retain_gpu_ = false;
+    uint64_t adapter_ = 0;
   std::unique_ptr<alloy::reference::GpuReader> gpu_reader_;
   std::vector<HeldFrame> gpu_presentation_, gpu_recorder_;
   alloy::reference::Player player_;

@@ -7,7 +7,9 @@
 #include <iostream>
 #include <time.h>
 int main(int argc, char** argv) {
-  if (argc != 3) return 2;
+  if (argc != 3 && argc != 4) return 2;
+  const uint64_t rate = argc == 4 ? std::strtoul(argv[3], nullptr, 10) : 60;
+  if (!rate) return 2;
   auto clock = [] {
     timespec at{}; clock_gettime(CLOCK_MONOTONIC, &at);
     return uint64_t(at.tv_sec) * 1000000 + at.tv_nsec / 1000;
@@ -18,8 +20,8 @@ int main(int argc, char** argv) {
   std::shared_ptr<alloy::reference::WindowPicture> picture;
   alloy::reference::WaylandWindow window;
   size_t count = 0;
-  auto select = [&]() -> std::shared_ptr<const alloy::reference::WindowPicture> {
-    const auto number = (clock() - start) * 60 / 1000000;
+  auto select = [&](uint64_t target) -> std::shared_ptr<const alloy::reference::WindowPicture> {
+    const auto number = (target - start) * rate / 1000000;
     if (number == previous) return picture;
     previous = number;
     auto pixels = std::make_shared<std::vector<uint8_t>>(1920 * 1080 * 4, 0);
@@ -31,10 +33,12 @@ int main(int argc, char** argv) {
     }
     picture = std::make_shared<alloy::reference::WindowPicture>();
     picture->width = 1920; picture->height = 1080; picture->stride = 1920 * 4;
-    picture->pixels = std::move(pixels); picture->reference_us = start + number * 1000000 / 60;
+    picture->pixels = std::move(pixels); picture->reference_us = start + number * 1000000 / rate;
     picture->ready_app_us = clock();
+    picture->next_due_app_us = start + (number + 1) * 1000000 / rate;
+    picture->reference_app_us = picture->reference_us;
     picture->fields = ",\"number\":" + std::to_string(number) + ",\"numbered\":true,\"reference_us\":" +
-        std::to_string(picture->reference_us);
+        std::to_string(picture->reference_us) + ",\"reference_app_us\":" + std::to_string(picture->reference_app_us);
     return picture;
   };
   const bool ok = window.Run(argv[1], clock, select,

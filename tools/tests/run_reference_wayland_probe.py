@@ -32,7 +32,8 @@ def main():
         path.mkdir(mode=0o700)
         env[key] = str(path)
     env.update(DBUS_SESSION_BUS_ADDRESS='disabled:', GSETTINGS_BACKEND='memory')
-    configured_size = len(sys.argv) > 2 and sys.argv[2] == '--configured-size'
+    configured_size = '--configured-size' in sys.argv[2:]
+    source_updates = '--source-updates' in sys.argv[2:]
     outcomes = {}
     with (run / 'compositor.log').open('wb') as log:
         compositor = subprocess.Popen(['weston', '--backend=headless', '--renderer=pixman',
@@ -48,7 +49,11 @@ def main():
                 stage = run / name
                 stage.mkdir()
                 with (stage / 'probe.log').open('wb') as output:
-                    probe = subprocess.Popen([str(root / 'probe'), str(stage), '6'], env=env,
+                    # 20 Hz source against 60 Hz output includes both source
+                    # commits and callback-only repaints. Arrival during a
+                    # repaint may publish, but a new source waits for its own
+                    # latch acknowledgement before another source replaces it.
+                    probe = subprocess.Popen([str(root / 'probe'), str(stage), '6', *(['20'] if source_updates else [])], env=env,
                         stdout=output, stderr=subprocess.STDOUT)
                     try:
                         if name != 'normal':
@@ -70,7 +75,29 @@ def main():
                 assert all(row['number'] == commits[row['commit']]['number'] for row in shown)
                 assert len({row['number'] for row in shown}) > 30
                 assert all(row['raw_ns'] > 0 and row['presented_app_us'] > 0 for row in shown)
+                assert all(row['presented_app_us'] >= row['reference_app_us'] + row['mapping_uncertainty_us']
+                           for row in shown), 'A picture was presented before its source reference'
                 assert check['presentation_feedback']['count'] == len(shown)
+                pending_callback, pending_source, updates = None, None, 0
+                for row in rows:
+                    if row['event'] == 'surface-commit':
+                        if row.get('source_update'):
+                            assert pending_source is None, ('Unlatched source was overwritten', row)
+                            pending_source = row['commit']
+                        if row.get('callback_pending'):
+                            assert pending_callback is not None, row
+                            updates += 1
+                        else:
+                            assert pending_callback is None, row
+                            pending_callback = row['commit']
+                    elif row['event'] == 'frame-callback':
+                        assert row['commit'] == pending_callback, row
+                        pending_callback = None
+                    elif row['event'] == 'source-latched':
+                        assert row['commit'] == pending_source, row
+                        pending_source = None
+                if source_updates:
+                    assert updates > 0, ('Source updates blocked by pending repaint callback', name, updates)
                 geometries = [dict(width=e['width'], height=e['height']) for e in rows if e['event'] == 'window-configure']
                 assert geometries
                 if configured_size:
@@ -81,6 +108,8 @@ def main():
                 # Synthetic compositor scheduling may have isolated delayed
                 # callbacks. Keep those as INVALID, never weaken the analyser.
                 outcomes[name] = dict(check, picture_ids_checked=True, configured_geometry=geometries,
+                    source_updates_while_callback_pending=updates, at_most_one_callback=True,
+                    source_latch_ownership=True,
                     scope='Cloud synthetic output: native surface/feedback logic only, not ark hardware acceptance')
         finally:
             compositor.send_signal(signal.SIGCONT)

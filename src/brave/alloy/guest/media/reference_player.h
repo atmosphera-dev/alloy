@@ -16,6 +16,7 @@ PictureCode Inspect(int width, int height, size_t stride,
                      const std::function<size_t(void*, size_t, size_t)>& read);
 PictureCode Inspect(CefRefPtr<AlloyGuestFrame> frame);
 PictureCode Inspect(const Picture& picture);
+std::string PictureCodeFields(const PictureCode& code);
 // App-owned presentation and explicit Pulse sink. Native Wayland mode observes
 // compositor presentation; the older private harness uses a virtual framebuffer.
 // Recording has separate references/queues and an app-owned FFmpeg destination.

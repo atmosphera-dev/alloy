@@ -37,6 +37,12 @@ class Player {
   std::shared_ptr<State> GetState();
   std::mutex state_mutex_;
   std::shared_ptr<State> state_;
+  // Clock mappings belong to the session/player, not to a later recording
+  // State. Generation zero retires an exchange, never the last valid mapping.
+  struct ClockSample {
+    int64_t offset = 0;
+    uint64_t uncertainty = 0, generation = 0;
+  } clock_;
 };
 }  // namespace alloy::reference
 #endif

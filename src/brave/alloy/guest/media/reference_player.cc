@@ -603,13 +603,25 @@ bool Player::Start(std::string root, std::function<uint64_t()> clock, Report rep
   if (GetState()) return false;
   auto state = std::make_shared<State>();
   if (!state->Start(std::move(root), std::move(clock), std::move(report), delay_us, wayland_window)) return false;
-  { std::lock_guard lock(state_mutex_); state_ = std::move(state); }
+  {
+    std::lock_guard lock(state_mutex_);
+    // Samples can precede Start or arrive while native device setup blocks.
+    // Apply the latest one and publish the consumer under the same owner lock,
+    // so there is no lost-sample gap between preparation and publication.
+    if (clock_.generation) state->Clock(clock_.offset, clock_.uncertainty, clock_.generation);
+    state_ = std::move(state);
+  }
   return true;
 }
 std::shared_ptr<Player::State> Player::GetState() { std::lock_guard lock(state_mutex_); return state_; }
 void Player::Picture(const alloy::reference::Picture& picture) { if (auto state = GetState()) state->Picture(picture); }
 void Player::Audio(CefRefPtr<AlloyGuestAudioPacket> packet) { if (auto state = GetState()) state->Audio(packet); }
-void Player::Clock(int64_t offset, uint64_t uncertainty, uint64_t generation) { if (auto state = GetState()) state->Clock(offset, uncertainty, generation); }
+void Player::Clock(int64_t offset, uint64_t uncertainty, uint64_t generation) {
+  if (!generation) return;
+  std::lock_guard lock(state_mutex_);
+  clock_ = {offset, uncertainty, generation};
+  if (state_) state_->Clock(offset, uncertainty, generation);
+}
 void Player::SourceState(const std::string& value) { if (auto state = GetState()) state->SourceState(value); }
 void Player::RecorderDelay(unsigned value) { if (auto state = GetState()) state->RecorderDelay(value); }
 bool Player::Finish() { auto state = GetState(); return state && state->Finish(); }

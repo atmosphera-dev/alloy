@@ -234,6 +234,17 @@ Wayland mode admits due pictures on compositor callbacks and measures picture
 latency only when the compositor reports presentation, not when a CPU framebuffer
 is published. The audio correction and unchanged buffer requests are shared.
 
+The reference player owns its last successful session-clock mapping independently
+of recording startup. It retains samples received before `record` and during
+native device preparation, then applies the latest sample atomically when
+publishing the new recording State. A navigation-cancelled exchange (generation
+zero) does not erase that earlier mapping. This prevents startup from retaining
+all PCM credits while waiting for a mapping that was already supplied; it adds
+no clock retry, picture delay, audio discard or change to cancellation semantics.
+`tools/tests/run_reference_clock_startup.py` exercises the actual Player with
+64 PCM leases, samples before/during/after startup, and a subsequent cancelled
+exchange; it verifies every source sample drains without another clock sample.
+
 The numbered source has original 1920x1080, 60 fps video with a binary frame ID,
 timestamped flash/beep pulses and a quiet carrier to keep audible-state capture
 active. The driver compares source, delivered, presented and decoded-recording

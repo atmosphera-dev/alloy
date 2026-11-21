@@ -8,6 +8,41 @@ occlusion, and cannot establish that every pixel remained uncovered.
 import statistics
 
 
+class LiveWarning:
+    """Warn during suppressed feedback, even if no further event arrives.
+
+    This is advice, not a visibility assertion or a replacement for inspect().
+    A quarter-second debounce avoids terminal spam from ordinary dispatch jitter;
+    the stricter validity intervals below are unchanged.
+    """
+    def __init__(self, report=print):
+        self.report = report
+        self.started = self.callback = self.feedback = None
+        self.closed = self.warned = False
+
+    def observe(self, event):
+        kind = event['event']
+        if kind == 'surface-commit' and self.started is None:
+            self.started = event['app_us']
+        elif kind == 'frame-callback':
+            self.callback = event['app_us']
+        elif kind == 'presentation-feedback':
+            self.feedback = event['app_us']
+        elif kind == 'window-end':
+            self.closed = True
+
+    def check(self, now_us):
+        if self.started is None or self.closed:
+            return
+        suppressed = any(now_us - (at if at is not None else self.started) > 250000
+                         for at in (self.callback, self.feedback))
+        if suppressed and not self.warned:
+            self.report('Window hidden: keep it visible (compositor callbacks/presentation stopped; interval INVALID).')
+        elif self.warned and not suppressed:
+            self.report('Window presentation resumed. Earlier hidden intervals remain INVALID.')
+        self.warned = suppressed
+
+
 def inspect(events, observation_end_app_us=None):
     modes = {e['output']: e for e in events if e['event'] == 'output-mode'}
     feedback = [e for e in events if e['event'] == 'presentation-feedback']

@@ -25,6 +25,25 @@ class ArkRunnerTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
+    def test_fixture_disconnects_are_quiet_but_other_errors_are_saved(self):
+        server = runner.FixtureServer.__new__(runner.FixtureServer)
+        server.error_path = self.root / 'fixture-errors.log'
+        server.error_lock = runner.threading.Lock()
+        terminal = io.StringIO()
+        with contextlib.redirect_stderr(terminal):
+            for error in (ConnectionResetError('browser closed'), BrokenPipeError('browser closed')):
+                try:
+                    raise error
+                except type(error):
+                    server.handle_error(None, ('127.0.0.1', 1234))
+            self.assertFalse(server.error_path.exists())
+            try:
+                raise ValueError('unexpected request failure')
+            except ValueError:
+                server.handle_error(None, ('127.0.0.1', 1234))
+        self.assertEqual(terminal.getvalue(), '')
+        self.assertIn('ValueError: unexpected request failure', server.error_path.read_text())
+
     def sink(self, index=1, card=1):
         codec = self.root / ('card' + str(card))
         codec.mkdir(exist_ok=True)
@@ -70,6 +89,7 @@ class ArkRunnerTests(unittest.TestCase):
         client.scratch = mock.Mock()
         client.events, client.buffer = [], b''
         client.last_observation = float('inf')
+        client.visibility_warning = visibility.LiveWarning()
         event = b'GUEST_MEDIA_EVENT {"event":"closed","reason":"protection-unavailable"}\n'
         with mock.patch.object(runner.select, 'select', return_value=([client.process.stdout], [], [])), \
              mock.patch.object(runner.os, 'read', return_value=event):
@@ -200,7 +220,7 @@ print('OWNED_DESCENDANTS_REAPED')
                  mock.patch.object(visibility, 'inspect', return_value=dict(valid=True, status='VALID')), \
                  mock.patch.object(runner, 'cleanup_children', return_value=dict(passed=True, remaining_pids=[])) as cleanup, \
                  mock.patch.object(runner.subprocess, 'Popen', side_effect=AssertionError('Runner started an extra process')), \
-                 mock.patch.object(runner.http.server, 'ThreadingHTTPServer') as server, \
+                 mock.patch.object(runner, 'FixtureServer') as server, \
                  mock.patch.object(runner.time, 'monotonic', side_effect=lambda: clock[0]), \
                  contextlib.redirect_stdout(io.StringIO()):
                 server.return_value.server_port = 12345
@@ -383,6 +403,38 @@ print('OWNED_DESCENDANTS_REAPED')
 
 
 class VisibilityTests(unittest.TestCase):
+    def test_live_warning_runs_before_callbacks_resume_and_is_not_repeated(self):
+        messages = []
+        live = visibility.LiveWarning(messages.append)
+        live.observe(dict(event='surface-commit', app_us=1000000))
+        live.observe(dict(event='frame-callback', app_us=1016667))
+        live.observe(dict(event='presentation-feedback', app_us=1016700))
+        live.check(1050000)
+        self.assertEqual(messages, [])
+        live.check(1300000)
+        live.check(2300000)
+        self.assertEqual(len(messages), 1)
+        self.assertIn('Window hidden: keep it visible', messages[0])
+        live.observe(dict(event='frame-callback', app_us=2300000))
+        live.check(2300000)
+        self.assertEqual(len(messages), 1)  # Throttled callback alone is not recovery.
+        live.observe(dict(event='presentation-feedback', app_us=2300000))
+        live.check(2300000)
+        self.assertEqual(len(messages), 2)
+        self.assertIn('remain INVALID', messages[1])
+        live.observe(dict(event='window-end', app_us=2300001))
+        live.check(9000000)
+        self.assertEqual(len(messages), 2)
+
+    def test_live_warning_waits_for_surface_and_catches_missing_first_feedback(self):
+        messages = []
+        live = visibility.LiveWarning(messages.append)
+        live.check(9000000)
+        self.assertEqual(messages, [])
+        live.observe(dict(event='surface-commit', app_us=9000000))
+        live.check(9250001)
+        self.assertEqual(len(messages), 1)
+
     def events(self):
         result = [dict(event='presentation-clock', app_us=1, clock_id=1, compatible=True),
                   dict(event='output-mode', app_us=2, output=1, width=3840, height=2160, refresh_millihz=144000),

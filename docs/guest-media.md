@@ -121,6 +121,10 @@ sink with `PULSE_SINK`; playback and the matching `<sink>.monitor` then share
 that hardware destination. This does not change the server's default device,
 volume, profile or routing for other applications. Recording uses independent
 references/queues, an app-owned FFmpeg encoder, audio file and final muxer.
+The recorded audio is source PCM, not the playback sink monitor. Only the live
+audio observation uses that monitor. Final muxing stream-copies both encoded
+video and float PCM with their source-relative offsets; it never re-encodes PCM
+through a filter path that can reset the first audio timestamp to zero.
 The reference app selects eight queued video and 32 queued audio recorder
 credits, below its negotiated 16 picture/64 PCM slots. Recorder overload is
 reported and does not synchronously stall presentation or guest callbacks.
@@ -163,6 +167,11 @@ evaluated. Cleanup and actual runtime failures remain FAIL. These protocol
 signals cannot prove absence of partial occlusion: the user must keep the whole
 window visible and uncovered. Synthetic cloud output proves this consumer and
 classification logic only, never real-display or protected GPU acceptance.
+During collection the runner prints `Window hidden: keep it visible` when
+callbacks or presentation feedback stop for a quarter-second, without waiting
+for them to resume. This advisory does not relax the stricter validity checks.
+Expected fixture HTTP connection resets and broken pipes are silent; other
+request errors go to the stage's `fixture-errors.log`, not the terminal.
 
 With `--gpu-adapter <render-node> --gpu-display <private-socket>`, the test app
 imports the public dma-buf lease through system EGL/GBM, checks the adapter,

@@ -24,6 +24,9 @@ import sys
 import threading
 import tempfile
 import time
+import traceback
+
+from guest_test_support.media.visibility import LiveWarning
 
 
 class RunFailure(RuntimeError):
@@ -307,6 +310,7 @@ class MediaClient:
             start_new_session=True)
         self.events, self.buffer = [], b''
         self.last_observation = 0
+        self.visibility_warning = LiveWarning(lambda text: print(text, flush=True))
 
     def send(self, command):
         self.process.stdin.write((command + '\n').encode())
@@ -317,6 +321,7 @@ class MediaClient:
             self.scratch.observe()
             self.last_observation = time.monotonic()
         if not select.select([self.process.stdout], [], [], timeout)[0]:
+            self.visibility_warning.check(time.monotonic_ns() // 1000)
             return
         data = os.read(self.process.stdout.fileno(), 262144)
         require(bool(data), f'Reference app stopped (status {self.process.poll()}). Protected GPU startup or playback failed; see consumer.log.')
@@ -332,6 +337,8 @@ class MediaClient:
                 require(event['event'] != 'closed' or event.get('reason') == 'closed',
                         f'Protected guest refused startup or closed unexpectedly: {event}. No weaker mode will be tried.')
                 self.events.append(event)
+                self.visibility_warning.observe(event)
+        self.visibility_warning.check(time.monotonic_ns() // 1000)
 
     def wait(self, kind, predicate=lambda _: True, after=0, timeout=60):
         deadline = time.monotonic() + timeout
@@ -433,6 +440,24 @@ def assessment(root, events, seconds, analyze, visibility):
                 max_picture_pts_error_us=pts_error)
 
 
+class FixtureServer(http.server.ThreadingHTTPServer):
+    def __init__(self, address, handler, error_path):
+        self.error_path = error_path
+        self.error_lock = threading.Lock()
+        super().__init__(address, handler)
+
+    def log_error(self, message):
+        with self.error_lock, self.error_path.open('a') as log:
+            log.write(message + '\n')
+
+    def handle_error(self, request, client_address):
+        # Browsers cancel speculative/range requests on navigation and close.
+        # Unexpected handler failures remain diagnosable, never on the terminal.
+        error = sys.exc_info()[1]
+        if not isinstance(error, (ConnectionResetError, BrokenPipeError)):
+            self.log_error(''.join(traceback.format_exception(*sys.exc_info())))
+
+
 def run_stage(bundle, results, name, seconds, hardware, analyze):
     root = results / name
     root.mkdir()
@@ -449,6 +474,9 @@ def run_stage(bundle, results, name, seconds, hardware, analyze):
             def log_message(self, *_):
                 pass
 
+            def log_error(self, format, *args):
+                self.server.log_error(format % args)
+
             def do_POST(self):
                 if self.path != '/source-report':
                     self.send_error(404)
@@ -460,7 +488,8 @@ def run_stage(bundle, results, name, seconds, hardware, analyze):
                 self.send_response(204)
                 self.end_headers()
 
-        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Handler, directory=str(bundle / 'fixtures')))
+        server = FixtureServer(('127.0.0.1', 0), functools.partial(Handler, directory=str(bundle / 'fixtures')),
+                               root / 'fixture-errors.log')
         threading.Thread(target=server.serve_forever, daemon=True).start()
         client = MediaClient(bundle / 'runtime', root, env,
             ['--gpu-adapter', hardware['gpu_node'], '--gpu-display', hardware['wayland_socket'], '--wayland-window'], scratch)

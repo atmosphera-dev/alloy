@@ -3,6 +3,7 @@
 #include "brave/alloy/guest/media/reference_player.h"
 #include "brave/alloy/guest/media/reference_timeline.h"
 #include "brave/alloy/guest/media/reference_video_pipe.h"
+#include "brave/alloy/guest/media/reference_mux.h"
 #include "brave/alloy/guest/media/reference_audio_device.h"
 #include "brave/alloy/guest/media/reference_wayland.h"
 #include <algorithm>
@@ -194,14 +195,8 @@ class Player::State {
     audio_.close(); monitor_pcm_.close();
     bool muxed = false;
     if (encoded && audio_samples_ && video_frames_) {
-      const auto origin = std::min(video_base_, audio_base_);
-      auto seconds = [](uint64_t us) { return std::to_string(us / 1000000) + "." +
-          std::to_string(1000000 + us % 1000000).substr(1); };
-      muxed = Wait(Spawn({"ffmpeg", "-hide_banner", "-nostdin", "-n", "-copyts",
-          "-itsoffset", seconds(video_base_ - origin), "-i", root_ + "/video.mkv",
-          "-itsoffset", seconds(audio_base_ - origin), "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", root_ + "/audio.f32",
-          "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "pcm_f32le",
-          root_ + "/recording.mkv"}, -1, root_ + "/muxer.log"));
+      muxed = Wait(Spawn(RecordingMuxArguments(root_, video_base_, audio_base_),
+                         -1, root_ + "/muxer.log"));
     }
     std::ofstream result(root_ + "/result.json");
     result << "{\"encoded\":" << (encoded ? "true" : "false") << ",\"muxed\":" << (muxed ? "true" : "false")

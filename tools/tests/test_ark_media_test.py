@@ -435,11 +435,11 @@ class VisibilityTests(unittest.TestCase):
         live.check(9250001)
         self.assertEqual(len(messages), 1)
 
-    def events(self):
+    def events(self, count=60):
         result = [dict(event='presentation-clock', app_us=1, clock_id=1, compatible=True),
                   dict(event='output-mode', app_us=2, output=1, width=3840, height=2160, refresh_millihz=144000),
                   dict(event='output-mode', app_us=3, output=2, width=1920, height=1080, refresh_millihz=60000)]
-        for index in range(60):
+        for index in range(count):
             submitted = 1000000 + index * 16667
             result.extend([dict(event='surface-commit', app_us=submitted, commit=index + 1, number=index),
                 dict(event='frame-callback', app_us=submitted + 16667, commit=index + 1),
@@ -481,13 +481,13 @@ class VisibilityTests(unittest.TestCase):
         self.assertEqual(check['observation_app_us'], [90000000000, 90000000000])
 
     def test_throttled_callbacks_are_invalid_not_59fps_failure(self):
-        events = [e for e in self.events() if e['event'] != 'frame-callback' or e['commit'] % 2 == 0]
+        events = [e for e in self.events(count=180) if e['event'] != 'frame-callback' or e['commit'] % 2 == 0]
         check = visibility.inspect(events)
         self.assertEqual(check['status'], 'INVALID')
         self.assertTrue(any('throttled' in i['reason'] for i in check['invalid_intervals']))
 
     def test_high_refresh_half_rate_callbacks_are_also_throttled(self):
-        events = self.events()
+        events = self.events(count=180)
         for e in events:
             if e['event'] == 'output-mode' and e['output'] == 2:
                 e['refresh_millihz'] = 120000

@@ -601,6 +601,11 @@ def print_table(stages, passed, status=None):
                 print(f'  {check:26}  {"INVALID" if passed is None else "FAIL"}')
         if result.get('visibility', {}).get('status') == 'INVALID':
             print('  Window visibility/timing      INVALID (see result.json intervals)')
+        missed = result.get('visibility', {}).get('missed_frames')
+        if missed:
+            print('  Missed refreshes (short gaps): callback estimate '
+                  f'{missed["estimated_callback_refreshes_missed"]}, '
+                  f'presentation {missed["presentation_refreshes_missed"]}')
         if not result.get('scratch_cleanup', {}).get('passed', False):
             print('  RAM scratch cleanup          FAIL')
 

@@ -157,8 +157,11 @@ as presentation time. The selected output comes from sync_output, not monitor
 enumeration order. hardware.json includes per-stage refresh/feedback summaries
 and paths to the full raw evidence.
 
-Suppressed/throttled callbacks and missing/delayed feedback make their affected
-intervals INVALID. An isolated discarded picture under healthy cadence remains
+Callbacks or presentation feedback stopping for more than 250 ms, or callbacks
+sustained below 75% of synchronized output refresh over at least two seconds,
+make their affected intervals INVALID. Ordinary missed vblanks stay valid and
+are measured, including short-gap callback estimates and actual presentation
+sequence gaps in `visibility.missed_frames`. An isolated discarded picture under healthy cadence remains
 a measured missing presentation, not an excuse to invalidate a frame-rate
 failure. The fixed measurement window is not
 shortened. Affected live A/V, drift, presentation rate and input gates are null,
@@ -169,7 +172,7 @@ window visible and uncovered. Synthetic cloud output proves this consumer and
 classification logic only, never real-display or protected GPU acceptance.
 During collection the runner prints `Window hidden: keep it visible` when
 callbacks or presentation feedback stop for a quarter-second, without waiting
-for them to resume. This advisory does not relax the stricter validity checks.
+for them to resume, or on sustained throttling. Acceptance gates are unchanged.
 Expected fixture HTTP connection resets and broken pipes are silent; other
 request errors go to the stage's `fixture-errors.log`, not the terminal.
 

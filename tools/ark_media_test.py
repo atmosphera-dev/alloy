@@ -549,7 +549,12 @@ class FixtureServer(http.server.ThreadingHTTPServer):
             self.log_error(''.join(traceback.format_exception(*sys.exc_info())))
 
 
-def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=None):
+def probe_interval(index):
+    # Diagnostic only: spread source/display phases without overlapping responses.
+    return .413 + ((index * 37) % 97) / 1000
+
+
+def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=None, input_probes=0):
     root = results / name
     root.mkdir()
     scratch = ScratchTracker(os.getpid())
@@ -602,6 +607,9 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
         client.wait('pcm', lambda v: v['peak'] > .1)
         verify_audio_route(client.process.pid, hardware)
         start = sync = click = time.monotonic()
+        probes_sent = 0
+        if input_probes:
+            click += 5
         wall_start = wall_time()
         start_app_us = time.monotonic_ns() // 1000
         grade_start = start_app_us + 5000000
@@ -616,9 +624,10 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
                 if now >= sync:
                     client.send('clock')
                     sync = now + 1
-                if now >= click:
+                if now >= click and (not input_probes or probes_sent < input_probes):
                     client.send('click 104 48')
-                    click = now + 5
+                    probes_sent += 1
+                    click = now + (probe_interval(probes_sent) if input_probes else 5)
                 if now >= next_report:
                     minutes = coverage.seconds(grade_start, time.monotonic_ns() // 1000) / 60
                     print(f'{name}: {minutes:.2f} / {seconds / 60:.0f} valid minutes; '
@@ -639,6 +648,10 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
             wall_seconds=wall_time() - wall_start, requested_valid_seconds=seconds,
             cap_reached=wall_time() >= deadline, output_unavailable=output_unavailable)
         result['collection'] = collection
+        if input_probes:
+            result['input_diagnostic'] = dict(requested_probes=input_probes, sent_probes=probes_sent,
+                schedule='5-second startup, then 413-509 ms phase-spreading intervals',
+                scope='Diagnostic short; normal 5-second acceptance cadence unchanged')
         if collection['cap_reached'] and collection['valid_seconds'] < seconds:
             result['coverage_message'] = 'insufficient valid coverage'
             print(f'insufficient valid coverage: {collection["valid_seconds"] / 60:.2f} valid minutes; '
@@ -654,6 +667,11 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
         hardware.setdefault('display_measurements', {})[name] = dict(display, evidence=f'{name}/app/display.jsonl')
         save(results / 'hardware.json', hardware)
         result.update(assessment(root, client.events, seconds, analyze, display, collection))
+        if input_probes:
+            result['checks']['diagnostic_input_population'] = bool(
+                result['input_endpoints']['valid_presentation']['samples'] >= input_probes)
+            result['status'] = check_status(result['checks'])
+            result['passed'] = result['status'] == 'PASS'
         if collection['valid_seconds'] < seconds or output_unavailable:
             result['passed'] = False
             if result.get('status') == 'PASS':
@@ -749,7 +767,13 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--dry-run', action='store_true', help='Verify files and show the plan; never probe hardware or launch programs.')
     mode.add_argument('--cleanup', action='store_true', help='Remove only the delivered runtime; keep results and all RAM entries.')
+    mode.add_argument('--input-probes', type=int, metavar='N',
+                      help='Diagnostic short with N phase-spread input probes; not sustained acceptance.')
     args = parser.parse_args(argv)
+    if args.input_probes is not None:
+        require(args.input_probes >= 100, 'The click-to-screen diagnostic needs at least 100 probes.')
+    diagnostic_short = args.input_probes is not None
+    requested_stages = [('short', 60)] if diagnostic_short else [('short', 60), ('sustained', 1800)]
     bundle = args.bundle.absolute()
     require(bundle == bundle.resolve(), 'The bundle path must not be a symlink.')
     os.umask(0o077)
@@ -804,10 +828,11 @@ def main(argv=None):
             # Reap adopted descendants from our own children, not desktop processes.
             require(ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0,
                     'Cannot establish owned-child cleanup.')
-            for name, seconds in [('short', 60), ('sustained', 1800)]:
+            for name, seconds in requested_stages:
                 print(f'Running {name} check ({seconds} seconds), with sound on the Realtek analog output.', flush=True)
                 stage_deadline = min(wall_deadline, wall_time() + 140) if name == 'short' else wall_deadline
-                stages[name] = run_stage(bundle, results, name, seconds, hardware, analyze, stage_deadline)
+                stages[name] = run_stage(bundle, results, name, seconds, hardware, analyze, stage_deadline,
+                                         input_probes=args.input_probes or 0)
                 if 'error' in stages[name] or stages[name].get('collection', {}).get('output_unavailable') or wall_time() >= wall_deadline:
                     break
         except KeyboardInterrupt:
@@ -839,13 +864,17 @@ def main(argv=None):
                 except OSError as error:
                     control_error = str(error)
                     print('FAIL - private control-directory cleanup: ' + control_error)
-            passed = not control_error and scratch_check['passed'] and len(stages) == 2 and all(v['passed'] for v in stages.values())
+            passed = not control_error and scratch_check['passed'] and len(stages) == len(requested_stages) and all(v['passed'] for v in stages.values())
             status = 'PASS' if passed else 'FAIL'
-            if not control_error and scratch_check['passed'] and len(stages) == 2 and \
+            if not control_error and scratch_check['passed'] and len(stages) == len(requested_stages) and \
                     all(s.get('status') in ('PASS', 'INVALID') for s in stages.values()) and not passed:
                 status = 'INVALID'
             save(results / 'summary.json', dict(stages=stages, scratch_cleanup=scratch_check,
-                 control_cleanup_error=control_error, passed=bool(passed), status=status))
+                 control_cleanup_error=control_error, passed=bool(passed), status=status,
+                 mode='input-diagnostic' if args.input_probes is not None else 'full',
+                 full_acceptance=bool(passed and not diagnostic_short)))
+            if diagnostic_short:
+                print('SHORT CHECK ONLY - sustained acceptance was not run.', flush=True)
             print_table(stages, passed, status)
             print('Results: ' + str(results), flush=True)
         return 0 if passed else 1

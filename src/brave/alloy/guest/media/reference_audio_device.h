@@ -10,6 +10,7 @@
 #include <cstring>
 #include <vector>
 #include <pulse/pulseaudio.h>
+#include <pulse/error.h>
 #include <pulse/thread-mainloop.h>
 namespace alloy::reference {
 // One app-owned playback or sink-input monitor stream. Each instance has one
@@ -30,6 +31,16 @@ class AudioDevice {
   struct Route {
     uint32_t sink_input = PA_INVALID_INDEX, sink = PA_INVALID_INDEX, monitor_source = PA_INVALID_INDEX;
     std::string sink_name, monitor_name;
+  };
+  enum class Status { kReady, kTimingUnavailable, kOutputGone, kFailure };
+  struct Observation {
+    Status status = Status::kReady;
+    std::optional<Timing> timing;
+    uint64_t app_us = 0;
+    const char* operation = "none";
+    int error = 0, context_state = 0, stream_state = 0, suspended = 0;
+    uint32_t device = PA_INVALID_INDEX;
+    bool read_corrupt = false, write_corrupt = false;
   };
   std::optional<Route> route() const { return route_; }
   bool Open(const char* server, const char* sink) {
@@ -69,6 +80,8 @@ class AudioDevice {
       pa_stream_set_write_callback(stream_, Writable, this);
       pa_stream_set_read_callback(stream_, Writable, this);
       pa_stream_set_latency_update_callback(stream_, StreamChanged, this);
+      pa_stream_set_moved_callback(stream_, StreamChanged, this);
+      pa_stream_set_suspended_callback(stream_, StreamChanged, this);
       const pa_buffer_attr attributes{uint32_t(-1), 7680, 7680, 3840, 3840};
       const auto flags = static_cast<pa_stream_flags_t>(PA_STREAM_INTERPOLATE_TIMING |
           PA_STREAM_ADJUST_LATENCY | PA_STREAM_AUTO_TIMING_UPDATE);
@@ -103,47 +116,64 @@ class AudioDevice {
  public:
   struct Capture {
     std::vector<float> samples;
-    Timing timing;
+    std::optional<Timing> timing;
     int64_t first_app_us = 0;
+    Observation observation;
+    size_t missing_frames = 0;
   };
   // Nonblocking with respect to sample arrival. The owner can stop even when
-  // the input is idle. A hole or corrupt timing fails rather than fabricating
-  // audio or switching to the whole-output monitor.
+  // the input is idle. Sample holes and unavailable timing are explicit missing
+  // observations, never fabricated PCM/timestamps or playback/recorder failures.
   bool Read(const std::function<uint64_t()>& clock, Capture* capture) {
     capture->samples.clear();
+    capture->first_app_us = 0;
+    capture->observation = {};
+    capture->missing_frames = 0;
     pa_threaded_mainloop_lock(loop_);
-    bool ok = recording_ && Good();
+    capture->timing.reset();
+    bool ok = recording_ && DeviceReady();
     const size_t available = ok ? pa_stream_readable_size(stream_) : size_t(-1);
     ok = ok && available != size_t(-1);
     if (ok && available) {
       const void* data = nullptr;
       size_t bytes = 0;
-      ok = pa_stream_peek(stream_, &data, &bytes) >= 0 && data && bytes && bytes % 8 == 0;
+      ok = pa_stream_peek(stream_, &data, &bytes) >= 0 && bytes % 8 == 0;
       if (ok) {
-        capture->samples.resize(bytes / sizeof(float));
-        memcpy(capture->samples.data(), data, bytes);
-        ok = pa_stream_drop(stream_) >= 0;
+        if (data && bytes) {
+          capture->samples.resize(bytes / sizeof(float));
+          memcpy(capture->samples.data(), data, bytes);
+        } else {
+          capture->missing_frames = bytes / 8;
+          capture->observation = State(clock, "monitor-hole");
+          capture->observation.status = Status::kTimingUnavailable;
+        }
+        if (bytes) ok = pa_stream_drop(stream_) >= 0;
       }
     }
+    if (!ok) {
+      capture->observation = State(clock, "monitor-read");
+      if (capture->observation.status == Status::kReady) capture->observation.status = Status::kFailure;
+    }
     pa_threaded_mainloop_unlock(loop_);
-    if (!ok || capture->samples.empty()) return ok;
-    const auto timing = Observe(clock);
-    if (!timing) return false;
-    capture->timing = *timing;
+    if (!ok || capture->samples.empty()) return ok || capture->observation.status == Status::kTimingUnavailable;
+    capture->observation = Observe(clock);
+    if (capture->observation.status == Status::kTimingUnavailable) return true;
+    if (!capture->observation.timing) return false;
+    capture->timing = capture->observation.timing;
     // After drop, latency locates the END of this chunk. Monitor latency may
     // be negative: these samples can still be ahead of the hardware playhead.
-    capture->first_app_us = static_cast<int64_t>(timing->app_us) - timing->reported_latency_us -
+    capture->first_app_us = static_cast<int64_t>(capture->timing->app_us) - capture->timing->reported_latency_us -
         static_cast<int64_t>(capture->samples.size() / 2 * 1000000 / 48000);
     return true;
   }
   bool Write(const void* data, size_t bytes) {
     pa_threaded_mainloop_lock(loop_);
-    bool ok = Good();
+    bool ok = DeviceReady();
     const auto* source = static_cast<const uint8_t*>(data);
     while (ok && bytes) {
       const size_t writable = pa_stream_writable_size(stream_);
       if (writable == size_t(-1)) { ok = false; break; }
-      if (!writable) { pa_threaded_mainloop_wait(loop_); ok = Good(); continue; }
+      if (!writable) { pa_threaded_mainloop_wait(loop_); ok = DeviceReady(); continue; }
       const size_t count = std::min(bytes, writable);
       ok = pa_stream_write(stream_, source, count, nullptr, 0, PA_SEEK_RELATIVE) >= 0;
       source += count; bytes -= count;
@@ -163,19 +193,29 @@ class AudioDevice {
     const bool ok = Good() && Wait(pa_stream_trigger(stream_, Completed, this));
     pa_threaded_mainloop_unlock(loop_); return ok;
   }
-  std::optional<Timing> Observe(const std::function<uint64_t()>& clock) {
+  Observation Health(const std::function<uint64_t()>& clock, const char* operation) {
     pa_threaded_mainloop_lock(loop_);
+    auto result = State(clock, operation);
+    pa_threaded_mainloop_unlock(loop_);
+    return result;
+  }
+  Observation Observe(const std::function<uint64_t()>& clock) {
+    pa_threaded_mainloop_lock(loop_);
+    auto result = State(clock, "timing-update");
     success_ = false;
-    bool ok = Good() && route_ && pa_stream_get_device_index(stream_) ==
-        (recording_ ? route_->monitor_source : route_->sink) &&
-        Wait(pa_stream_update_timing_info(stream_, Completed, this));
+    bool ok = result.status == Status::kReady && Wait(pa_stream_update_timing_info(stream_, Completed, this));
+    const bool updated = ok;
     Timing value;
     pa_usec_t latency = 0, position = 0;
     int negative = 0;
     const auto* info = ok ? pa_stream_get_timing_info(stream_) : nullptr;
-    ok = info && !info->read_index_corrupt && !info->write_index_corrupt &&
-        pa_stream_get_latency(stream_, &latency, &negative) >= 0 &&
-        pa_stream_get_time(stream_, &position) >= 0;
+    if (ok) {
+      result.operation = "timing-info";
+      if (info) { result.read_corrupt = info->read_index_corrupt; result.write_corrupt = info->write_index_corrupt; }
+      ok = info && !result.read_corrupt && !result.write_corrupt;
+      if (ok) { result.operation = "latency"; ok = pa_stream_get_latency(stream_, &latency, &negative) >= 0; }
+      if (ok) { result.operation = "position"; ok = pa_stream_get_time(stream_, &position) >= 0; }
+    }
     if (ok) {
       value.app_us = clock(); value.position_us = position;
       value.reported_latency_us = negative ? -static_cast<int64_t>(latency) : static_cast<int64_t>(latency);
@@ -193,8 +233,19 @@ class AudioDevice {
       const auto* attributes = pa_stream_get_buffer_attr(stream_);
       if (attributes) { value.tlength = attributes->tlength; value.prebuf = attributes->prebuf; value.minreq = attributes->minreq; }
     }
+    if (ok) { result.timing = value; result.app_us = value.app_us; }
+    else {
+      const auto health = State(clock, result.operation);
+      result.app_us = health.app_us; result.error = health.error;
+      result.context_state = health.context_state; result.stream_state = health.stream_state;
+      result.device = health.device; result.suspended = health.suspended;
+      result.status = health.status;
+      if (result.status == Status::kReady)
+        result.status = updated && (result.read_corrupt || result.write_corrupt) ? Status::kTimingUnavailable :
+            FatalError(result.error) ? Status::kFailure : Status::kTimingUnavailable;
+    }
     pa_threaded_mainloop_unlock(loop_);
-    return ok ? std::optional<Timing>(value) : std::nullopt;
+    return result;
   }
   ~AudioDevice() {
     if (running_) pa_threaded_mainloop_stop(loop_);
@@ -203,15 +254,36 @@ class AudioDevice {
     if (loop_) pa_threaded_mainloop_free(loop_);
   }
  private:
+  static bool FatalError(int error) {
+    return error == PA_ERR_PROTOCOL || error == PA_ERR_INVALID || error == PA_ERR_INTERNAL || error == PA_ERR_IO;
+  }
+  bool DeviceReady() const {
+    return Good() && pa_stream_get_state(stream_) == PA_STREAM_READY &&
+        pa_stream_is_suspended(stream_) == 0 && (!route_ || pa_stream_get_device_index(stream_) ==
+            (recording_ ? route_->monitor_source : route_->sink));
+  }
+  Observation State(const std::function<uint64_t()>& clock, const char* operation) const {
+    Observation result;
+    result.app_us = clock(); result.operation = operation;
+    result.error = context_ ? pa_context_errno(context_) : PA_ERR_BADSTATE;
+    result.context_state = context_ ? pa_context_get_state(context_) : PA_CONTEXT_UNCONNECTED;
+    result.stream_state = stream_ ? pa_stream_get_state(stream_) : PA_STREAM_UNCONNECTED;
+    if (stream_ && result.stream_state == PA_STREAM_READY) {
+      result.device = pa_stream_get_device_index(stream_);
+      result.suspended = pa_stream_is_suspended(stream_);
+    }
+    if (!DeviceReady()) result.status = FatalError(result.error) ? Status::kFailure : Status::kOutputGone;
+    return result;
+  }
   bool Good() const {
     return context_ && PA_CONTEXT_IS_GOOD(pa_context_get_state(context_)) &&
         stream_ && PA_STREAM_IS_GOOD(pa_stream_get_state(stream_));
   }
   bool Wait(pa_operation* operation) {
     if (!operation) return false;
-    while (pa_operation_get_state(operation) == PA_OPERATION_RUNNING && Good())
+    while (pa_operation_get_state(operation) == PA_OPERATION_RUNNING && DeviceReady())
       pa_threaded_mainloop_wait(loop_);
-    const bool ok = Good() && pa_operation_get_state(operation) == PA_OPERATION_DONE && success_;
+    const bool ok = DeviceReady() && pa_operation_get_state(operation) == PA_OPERATION_DONE && success_;
     if (pa_operation_get_state(operation) == PA_OPERATION_RUNNING) pa_operation_cancel(operation);
     pa_operation_unref(operation); return ok;
   }

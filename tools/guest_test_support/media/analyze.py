@@ -7,6 +7,27 @@ import json
 from pathlib import Path
 import statistics
 import subprocess
+from .coverage import contains, complement, merged
+
+
+def audio_invalid_intervals(root, end_app_us):
+    path = root / 'audio-observations.jsonl'
+    if not path.exists():
+        return []
+    invalid = []
+    observations = rows(path)
+    for channel in ('playback', 'monitor'):
+        previous, start = None, None
+        for row in (row for row in observations if row['channel'] == channel):
+            if row['status'] != 'ready' and start is None:
+                start = previous['app_us'] if previous else row['app_us']
+            elif row['status'] == 'ready' and start is not None:
+                invalid.append((start, row['app_us']))
+                start = None
+            previous = row
+        if start is not None:
+            invalid.append((start, end_app_us))
+    return merged(invalid)
 
 
 def rows(path):
@@ -52,7 +73,9 @@ def pulse_samples(samples, rate=48000, channels=1):
     return found
 
 
-def pair(video, audio, warmup=5):
+def pair(video, audio, warmup=5, valid_intervals=None, allow_partial=False):
+    if (valid_intervals is not None or allow_partial) and (not video or not audio):
+        return None
     assert video and audio, 'no decoded flash/beep observations'
     origin = max(video[0], audio[0])
     pairs = []
@@ -64,8 +87,13 @@ def pair(video, audio, warmup=5):
         if not candidates:
             continue
         beep = min(candidates, key=lambda point: abs(point - flash))
+        if valid_intervals is not None and not contains(valid_intervals, min(beep, flash) * 1000000,
+                                                       max(beep, flash) * 1000000):
+            continue
         assert abs(beep - flash) < 0.5, ('unpaired flash', flash, beep)
         pairs.append((flash, (flash - beep) * 1000000))
+    if (valid_intervals is not None or allow_partial) and len(pairs) < 3:
+        return None
     assert len(pairs) >= 3, pairs
     width = min(10, max(1, len(pairs) // 4))
     first = statistics.median(value for _, value in pairs[:width])
@@ -75,7 +103,7 @@ def pair(video, audio, warmup=5):
         observed_span_seconds=pairs[-1][0] - pairs[0][0], offsets=pairs)
 
 
-def recording(root):
+def recording(root, allow_partial=False):
     # Video owns its incoming picture timeline. Observe actual decoded PTS;
     # neither frame index/60 nor audio's origin is the video's clock.
     timing = json.loads(subprocess.check_output(['ffprobe', '-v', 'error',
@@ -108,10 +136,10 @@ def recording(root):
     flashes, excluded = observed_flashes(moments, audio_origin, audio_end)
     return dict(unique_frames=len(set(numbers)), decoded_frames=len(raw) // 256,
         audio_frames=len(audio), audio_observation_seconds=[audio_origin, audio_end],
-        excluded_unobserved_flashes=excluded, av=pair(flashes, beeps))
+        excluded_unobserved_flashes=excluded, av=pair(flashes, beeps, allow_partial=allow_partial))
 
 
-def presentation(root):
+def presentation(root, valid_intervals=None):
     pictures = rows(root / 'presented.jsonl')
     state = json.loads((root / 'result.json').read_text())
     source_start = state['audio_base_us']
@@ -129,13 +157,15 @@ def presentation(root):
         index = bisect.bisect_right(indices, sample) - 1
         assert index >= 0
         row = timing[index]
+        if not row.get('timing_valid', True):
+            continue
         beeps.append((row['first_app_us'] + (sample - row['first_sample']) * 1000000 / 48000) / 1000000)
     return dict(unique_frames=len({row['number'] for row in pictures if row['numbered']}),
         ticks=len(pictures), source_audio_observation_us=[source_start, source_end],
-        excluded_unobserved_flash_references_us=excluded, av=pair(flashes, beeps))
+        excluded_unobserved_flash_references_us=excluded, av=pair(flashes, beeps, valid_intervals=valid_intervals))
 
 
-def input_latency(events, root):
+def input_latency(events, root, valid_intervals=None):
     pictures = rows(root / 'presented.jsonl')
     clicks = [e for e in events if e['event'] == 'click-queued']
     transitions, previous = [], False
@@ -148,7 +178,10 @@ def input_latency(events, root):
     for click in clicks[1:]:
         matches = [t for t in transitions if t >= click['capture_us']]
         if matches:
-            latencies.append(matches[0] - click['capture_us'])
+            if valid_intervals is None or contains(valid_intervals, click['capture_us'], matches[0]):
+                latencies.append(matches[0] - click['capture_us'])
+    if valid_intervals is not None and not latencies:
+        return None
     assert latencies, 'no app-presented input responses'
     latencies.sort()
     return dict(samples=len(latencies), p95_us=latencies[min(len(latencies) - 1, int(len(latencies) * .95))],

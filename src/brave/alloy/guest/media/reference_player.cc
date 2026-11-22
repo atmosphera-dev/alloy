@@ -199,7 +199,7 @@ class Player::State {
     {
       std::lock_guard lock(mutex_);
       if (!audio_base_) audio_base_ = packet->GetReferenceTimeUs();
-      play_audio_.push_back({packet, now_()});
+      if (!output_lost_) play_audio_.push_back({packet, now_()});
       if (record_audio_.size() < 32) record_audio_.push_back(packet);
       else { ++audio_gaps_; gap = true; }
     }
@@ -225,6 +225,7 @@ class Player::State {
     playback_thread_.join(); monitor_thread_.join(); audio_thread_.join();
     renderer_thread_.join(); readback_thread_.join(); recorder_thread_.join();
     WritePlaybackObservations();
+    WriteAudioObservations();
     for (const auto& observation : native_presentations_) {
       if (observation.picture.identity_fields && observation.picture.identity_fields().empty())
         Fail("missing-presented-picture-identity");
@@ -259,7 +260,8 @@ class Player::State {
            << ",\"source_audio_frames\":" << source_audio_frames_ << ",\"timestamp_gap_frames\":" << timestamp_gap_frames_
             << ",\"playback_source_audio_frames\":" << playback_source_audio_frames_
              << ",\"playback_device_starts\":" << playback_device_starts_
-             << ",\"display_retired_pictures\":" << display_retired_pictures_
+              << ",\"display_retired_pictures\":" << display_retired_pictures_
+            << ",\"output_lost\":" << (output_lost_ ? "true" : "false")
            << ",\"failed\":" << (failed_ ? "true" : "false") << "}\n";
     started_ = false;
     return encoded && muxed && !failed_;
@@ -273,6 +275,43 @@ class Player::State {
   static std::string PlaybackSink() {
     const char* selected = getenv("PULSE_SINK");
     return selected && *selected ? selected : "alloy_app";
+  }
+  bool AudioObservation(const AudioDevice::Observation& value, bool monitor) {
+    auto& observations = monitor ? monitor_clock_ : playback_clock_;
+    auto& previous = monitor ? last_monitor_clock_ : last_playback_clock_;
+    if (value.status != previous.status) {
+      if (previous.app_us && previous.status == AudioDevice::Status::kReady) observations.push_back(previous);
+      observations.push_back(value);
+    }
+    previous = value;
+    if (value.status == AudioDevice::Status::kOutputGone) {
+      if (!output_lost_.exchange(true))
+        report_("output-unavailable", ",\"app_us\":" + std::to_string(value.app_us) +
+            ",\"operation\":\"" + value.operation + "\",\"error\":" + std::to_string(value.error));
+      cv_.notify_all();
+      return false;
+    }
+    if (value.status == AudioDevice::Status::kFailure) { Fail("audio-device-failure"); return false; }
+    return true;
+  }
+  void WriteAudioObservations() {
+    std::ofstream log(root_ + "/audio-observations.jsonl");
+    auto write = [&](const auto& observations, const char* channel) {
+      for (const auto& value : observations) {
+        const char* status = value.status == AudioDevice::Status::kReady ? "ready" :
+            value.status == AudioDevice::Status::kTimingUnavailable ? "timing-unavailable" :
+            value.status == AudioDevice::Status::kOutputGone ? "output-gone" : "failure";
+        log << "{\"channel\":\"" << channel << "\",\"status\":\"" << status << "\",\"app_us\":" << value.app_us
+            << ",\"operation\":\"" << value.operation << "\",\"error\":" << value.error
+            << ",\"context_state\":" << value.context_state << ",\"stream_state\":" << value.stream_state
+            << ",\"device\":" << value.device << ",\"suspended\":" << value.suspended
+            << ",\"read_corrupt\":" << (value.read_corrupt ? "true" : "false")
+            << ",\"write_corrupt\":" << (value.write_corrupt ? "true" : "false") << "}\n";
+      }
+    };
+    write(playback_clock_, "playback"); write(monitor_clock_, "monitor");
+    log.close();
+    if (!log) Fail("audio-observation-write");
   }
   void Playback() {
     const auto sink = PlaybackSink();
@@ -292,7 +331,7 @@ class Player::State {
       }
     }
     uint64_t generation = 0, end = 0;
-    while (device && !failed_) {
+    while (device && !failed_ && !output_lost_) {
       CefRefPtr<AlloyGuestAudioPacket> packet;
       bool silence = false;
       uint64_t arrival = 0, dequeued = 0;
@@ -321,8 +360,12 @@ class Player::State {
       const uint64_t wait_started = now_();
       if (packet) {
         for (;;) {
-          before = device->Observe(now_);
-          if (!before) { Fail("audio-presentation-clock"); break; }
+          const auto observation = device->Observe(now_);
+          if (!AudioObservation(observation, false)) break;
+          before = observation.timing;
+          // Timing availability is not transport health. Preserve PCM through
+          // the writable native FIFO; never invent latency or wait on an observer.
+          if (!before) break;
           // Native write position minus reported playback position locates the
           // next sample on the device timeline, including underrun state. A
           // stopped stream's raw sink/read/write timing describes its queued
@@ -342,24 +385,32 @@ class Player::State {
           // drains queued source audio on the same timeline; it never discards it.
           cv_.wait_for(lock, std::chrono::microseconds(std::min<int64_t>(wait, 10000)));
         }
-        if (failed_) break;
+        if (failed_ || output_lost_) break;
       }
       const auto write_started = now_();
-      if (!device->Write(samples.data(), samples.size() * 4)) { Fail("audio-write"); break; }
+      if (!device->Write(samples.data(), samples.size() * 4)) {
+        if (AudioObservation(device->Health(now_, "write"), false)) Fail("audio-write");
+        break;
+      }
       const auto write_done = now_();
       if (packet) playback_source_audio_frames_ += packet->GetFrames();
-      auto after = device->Observe(now_);
-      if (!after) { Fail("audio-presentation-clock"); break; }
-      const bool triggered = AudioNeedsStart(after->playing, after->read_index, after->write_index);
+      auto observation = device->Observe(now_);
+      if (!AudioObservation(observation, false)) break;
+      auto after = observation.timing;
+      const bool triggered = after && AudioNeedsStart(after->playing, after->read_index, after->write_index);
       if (triggered) {
         // Pulse's own state reports data waiting for prebuffer after a stop.
         // Trigger consumption without changing attributes, positions or samples.
-        if (!device->StartQueued()) { Fail("audio-device-start"); break; }
+        if (!device->StartQueued()) {
+          if (AudioObservation(device->Health(now_, "start"), false)) Fail("audio-device-start");
+          break;
+        }
         ++playback_device_starts_;
-        after = device->Observe(now_);
-        if (!after) { Fail("audio-presentation-clock"); break; }
+        observation = device->Observe(now_);
+        if (!AudioObservation(observation, false)) break;
+        after = observation.timing;
       }
-      const auto latency = std::max<int64_t>(0, after->latency_us);
+      const auto latency = after ? std::max<int64_t>(0, after->latency_us) : 0;
       end = packet ? packet->GetReferenceTimeUs() + uint64_t(packet->GetFrames()) * 1000000 / 48000 : end + 10000;
       const auto at = now_();
       // Evidence must not perform formatting or filesystem I/O on the device
@@ -367,16 +418,20 @@ class Player::State {
       // native stream has drained, like deferred native presentation identity.
       playback_observations_.push_back({at, end, static_cast<uint64_t>(latency), arrival, dequeued,
           wait_started, write_started, write_done, queued_packets, silence, triggered,
-          packet ? packet->GetSequence() : 0, packet ? packet->GetReferenceTimeUs() : 0, before, *after});
+          packet ? packet->GetSequence() : 0, packet ? packet->GetReferenceTimeUs() : 0, before, after});
       cv_.notify_all();
     }
-    if (device && !failed_ && !device->Drain()) Fail("audio-final-drain");
+    if (device && !failed_ && !output_lost_ && !device->Drain()) {
+      if (AudioObservation(device->Health(now_, "drain"), false)) Fail("audio-final-drain");
+    }
     playback_done_ = true;
   }
   void WritePlaybackObservations() {
     for (const auto& row : playback_observations_) {
       playback_ << "{\"app_us\":" << row.app_us << ",\"source_end_us\":" << row.source_end_us
-                << ",\"device_latency_us\":" << row.device_latency_us << ",\"silence\":" << (row.silence ? "true" : "false")
+                << ",\"device_latency_us\":" << (row.after ? std::to_string(row.device_latency_us) : "null")
+                << ",\"timing_valid\":" << (row.before && row.after ? "true" : "false")
+                << ",\"silence\":" << (row.silence ? "true" : "false")
                 << ",\"arrival_us\":" << row.arrival_us << ",\"dequeued_us\":" << row.dequeued_us
                 << ",\"wait_started_us\":" << row.wait_started_us << ",\"write_started_us\":" << row.write_started_us
                 << ",\"write_done_us\":" << row.write_done_us << ",\"queued_packets\":" << row.queued_packets
@@ -393,7 +448,8 @@ class Player::State {
                   << ",\"playing\":" << (t.playing ? "true" : "false") << "}";
       };
       if (row.before) timing("before", *row.before);
-      timing("after", row.after); playback_ << "}\n";
+      if (row.after) timing("after", *row.after);
+      playback_ << "}\n";
     }
     playback_observations_.clear();
     if (!playback_) Fail("playback-evidence-write");
@@ -419,24 +475,36 @@ class Player::State {
     { std::lock_guard lock(mutex_); monitor_prepared_ = true; }
     cv_.notify_all();
     uint64_t position = 0;
-    while (!failed_) {
+    while (!failed_ && !output_lost_) {
       AudioDevice::Capture capture;
-      if (!device.Read(now_, &capture)) { Fail("monitor-read-or-clock"); break; }
+      if (!device.Read(now_, &capture)) {
+        if (AudioObservation(capture.observation, true)) Fail("monitor-read-or-clock");
+        break;
+      }
+      if (capture.observation.app_us && !AudioObservation(capture.observation, true)) break;
+      if (capture.missing_frames) {
+        monitor_ << "{\"first_sample\":" << position << ",\"first_app_us\":null,\"timing_valid\":false,\"frames\":0"
+            << ",\"missing_frames\":" << capture.missing_frames << ",\"app_us\":" << capture.observation.app_us
+            << identity << "}\n";
+        if (!monitor_) { Fail("monitor-evidence-write"); break; }
+      }
       if (capture.samples.empty()) {
         if (playback_done_) break;
         std::unique_lock lock(mutex_);
         cv_.wait_for(lock, std::chrono::milliseconds(2));
         continue;
       }
-      const auto& t = capture.timing;
+      const auto t = capture.timing.value_or(AudioDevice::Timing{});
+      auto measured = [&capture](auto value) { return capture.timing ? std::to_string(value) : "null"; };
       monitor_pcm_.write(reinterpret_cast<const char*>(capture.samples.data()), capture.samples.size() * sizeof(float));
-      monitor_ << "{\"first_sample\":" << position << ",\"first_app_us\":" << capture.first_app_us
-          << ",\"frames\":" << capture.samples.size() / 2 << ",\"app_us\":" << t.app_us
-          << ",\"latency_us\":" << t.reported_latency_us << ",\"position_us\":" << t.position_us
-          << ",\"raw_latency_us\":" << t.raw_latency_us << ",\"sink_us\":" << t.sink_us
-          << ",\"source_us\":" << t.source_us << ",\"transport_us\":" << t.transport_us
-          << ",\"read_index\":" << t.read_index << ",\"write_index\":" << t.write_index
-          << ",\"playing\":" << (t.playing ? "true" : "false") << identity << "}\n";
+      monitor_ << "{\"first_sample\":" << position << ",\"first_app_us\":" << measured(capture.first_app_us)
+          << ",\"timing_valid\":" << (capture.timing ? "true" : "false")
+          << ",\"frames\":" << capture.samples.size() / 2 << ",\"app_us\":" << capture.observation.app_us
+          << ",\"latency_us\":" << measured(t.reported_latency_us) << ",\"position_us\":" << measured(t.position_us)
+          << ",\"raw_latency_us\":" << measured(t.raw_latency_us) << ",\"sink_us\":" << measured(t.sink_us)
+          << ",\"source_us\":" << measured(t.source_us) << ",\"transport_us\":" << measured(t.transport_us)
+          << ",\"read_index\":" << measured(t.read_index) << ",\"write_index\":" << measured(t.write_index)
+          << ",\"playing\":" << (capture.timing ? (t.playing ? "true" : "false") : "null") << identity << "}\n";
       if (!monitor_pcm_ || !monitor_) { Fail("monitor-evidence-write"); break; }
       position += capture.samples.size() / 2;
     }
@@ -695,6 +763,7 @@ class Player::State {
   }
   std::atomic<bool> started_{false};
   std::atomic<bool> stopping_{false}, failed_{false}, playback_done_{false}, audio_done_{false};
+  std::atomic<bool> output_lost_{false};
   std::atomic<unsigned> recorder_delay_{0};
   std::atomic<uint64_t> display_retired_pictures_{0};
   std::mutex mutex_;
@@ -720,9 +789,11 @@ class Player::State {
     bool silence, triggered;
     uint64_t sequence, reference_us;
     std::optional<AudioDevice::Timing> before;
-    AudioDevice::Timing after;
+    std::optional<AudioDevice::Timing> after;
   };
   std::deque<PlaybackObservation> playback_observations_;
+  std::deque<AudioDevice::Observation> playback_clock_, monitor_clock_;
+  AudioDevice::Observation last_playback_clock_, last_monitor_clock_;
   int64_t offset_ = 0;
   uint64_t uncertainty_ = 0, audio_base_ = 0, video_base_ = 0, record_audio_end_ = 0;
    uint64_t configured_audio_delay_us_ = 0;

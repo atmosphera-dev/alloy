@@ -64,8 +64,8 @@ def main():
         shutil.copy2(repo / name, runtime / name)
     fixtures = destination / 'fixtures'
     fixtures.mkdir()
-    # Source lasts longer than the 5-second warmup + 1800-second window + close.
-    source = generate(work / 'support/m4/ark-fixture', 1820)
+    # Preserve monotone unique source IDs through the complete wall-time cap.
+    source = generate(work / 'support/m4/ark-fixture', 3620)
     shutil.copy2(source, fixtures / 'source.mp4')
     shutil.copy2(source.with_suffix('.json'), fixtures / 'source.json')
     shutil.copy2(repo / 'tools/guest_test_support/media/player.html', fixtures / 'player.html')
@@ -75,10 +75,12 @@ def main():
     shutil.copy2(repo / 'tools/run-ark-media-test', destination / 'run-ark-media-test')
     (destination / 'run-ark-media-test').chmod(0o755)
     for name in ('guest_test_support/__init__.py', 'guest_test_support/media/__init__.py',
-                 'guest_test_support/media/analyze.py', 'guest_test_support/media/visibility.py'):
+                  'guest_test_support/media/analyze.py', 'guest_test_support/media/visibility.py',
+                  'guest_test_support/media/coverage.py', 'guest_test_support/media/endpoints.py'):
         target = support / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(repo / 'tools' / name, target)
+    shutil.copy2(repo / 'tools/guest_test_support/media/ark-instructions.md', destination / 'README.md')
     inputs = {}
     for name in ('sdk_consumer.cc', 'reference_player.cc', 'reference_audio_device.h', 'reference_timeline.h',
                  'reference_picture.cc', 'reference_picture.h', 'reference_video_pipe.h',

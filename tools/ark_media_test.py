@@ -27,10 +27,30 @@ import time
 import traceback
 
 from guest_test_support.media.visibility import LiveWarning
+from guest_test_support.media.coverage import PresentationCoverage, complement, contains, merged
 
 
 class RunFailure(RuntimeError):
     pass
+
+
+class OutputUnavailable(RunFailure):
+    def __init__(self, app_us=None, detail=None):
+        self.app_us = app_us if app_us is not None else time.monotonic_ns() // 1000
+        self.detail = detail
+        super().__init__('screen or sound output went away at ' + local_app_time(self.app_us))
+
+
+def local_app_time(app_us):
+    at = datetime.datetime.now().astimezone() + datetime.timedelta(
+        microseconds=app_us - time.monotonic_ns() // 1000)
+    return at.strftime('%Y-%m-%d %H:%M:%S %Z')
+
+
+def wall_time():
+    # Linux BOOTTIME includes system suspend without wall-clock/NTP jumps. App
+    # observations stay on their original monotonic clock; only the cap uses it.
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
 def require(condition, message):
@@ -100,10 +120,16 @@ def capture(command, timeout=30, **kwargs):
 
 def verify_audio_route(pid, hardware):
     env = dict(os.environ, PULSE_SERVER=hardware['audio_server'])
-    streams = json.loads(capture(['pactl', '--format=json', 'list', 'sink-inputs'], env=env))
+    try:
+        streams = json.loads(capture(['pactl', '--format=json', 'list', 'sink-inputs'], env=env))
+    except RunFailure as error:
+        raise OutputUnavailable(detail=str(error)) from error
     ours = [stream for stream in streams if str(stream.get('properties', {}).get('application.process.id')) == str(pid)]
-    require(len(ours) == 1 and int(ours[0]['sink']) == int(hardware['sink']['index']),
-            'The reference app is not connected to the selected Realtek output. No virtual/default-device result will be accepted.')
+    try:
+        require(len(ours) == 1 and int(ours[0]['sink']) == int(hardware['sink']['index']),
+                'The reference app is not connected to the selected Realtek output. No virtual/default-device result will be accepted.')
+    except RunFailure as error:
+        raise OutputUnavailable(detail=str(error)) from error
 
 
 def wayland_session(env=None):
@@ -147,7 +173,7 @@ def preflight(root, metadata):
     sinks = json.loads(capture(['pactl', '--format=json', 'list', 'sinks'], env=pulse_env))
     sink = select_sink(sinks)
     # Derived from PCM/monitor/mux copies, timing logs and the delivered fixture.
-    seconds = 60 + 1800 + 2 * 20
+    seconds = 3600 + 2 * 20
     required = seconds * (48000 * 8 * 3 + 100 * 2048 + 60 * 2048) + 2 * (root / 'fixtures/source.mp4').stat().st_size
     free = shutil.disk_usage(root).free
     require(free >= required, f'Need about {required / 2**30:.1f} GiB free inside the bundle filesystem; only {free / 2**30:.1f} GiB is free.')
@@ -311,6 +337,7 @@ class MediaClient:
         self.events, self.buffer = [], b''
         self.last_observation = 0
         self.visibility_warning = LiveWarning(lambda text: print(text, flush=True))
+        self.coverage = PresentationCoverage()
 
     def send(self, command):
         self.process.stdin.write((command + '\n').encode())
@@ -332,12 +359,17 @@ class MediaClient:
             line, self.buffer = self.buffer.split(b'\n', 1)
             if line.startswith(b'GUEST_MEDIA_EVENT '):
                 event = json.loads(line.removeprefix(b'GUEST_MEDIA_EVENT '))
+                if event['event'] == 'output-unavailable':
+                    self.events.append(event)
+                    raise OutputUnavailable(event['app_us'], detail=event)
                 require(event['event'] not in ('unavailable', 'invalid-command', 'player-error', 'display-error'),
                         f'Reference app failure: {event}. No weaker mode will be tried.')
                 require(event['event'] != 'closed' or event.get('reason') == 'closed',
                         f'Protected guest refused startup or closed unexpectedly: {event}. No weaker mode will be tried.')
                 self.events.append(event)
                 self.visibility_warning.observe(event)
+                if getattr(self, 'coverage', None) is not None:
+                    self.coverage.observe(event)
         self.visibility_warning.check(time.monotonic_ns() // 1000)
 
     def wait(self, kind, predicate=lambda _: True, after=0, timeout=60):
@@ -369,24 +401,33 @@ class MediaClient:
         self.log.close()
 
 
-def gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_error, visibility_valid=True):
+def check_status(checks):
+    if all(value is True for value in checks.values()):
+        return 'PASS'
+    return 'FAIL' if any(value is False for value in checks.values()) else 'INVALID'
+
+
+def gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_error, visibility_valid=True,
+                coverage_seconds=None):
     checks = dict(protected_gpu=True, zero_picture_holdback=state['presentation_delay_us'] == 0,
         audio_preserved=observed == state['source_audio_frames'] == state['playback_source_audio_frames']
             and recording['audio_frames'] == state['source_audio_frames'] + state['timestamp_gap_frames'],
         no_recorder_gaps=state['video_gaps'] == state['audio_gaps'] == 0,
-        live_av=live['av']['max_abs_offset_us'] <= 40000 if visibility_valid else None,
-        recorded_av=recording['av']['max_abs_offset_us'] <= 40000,
-        live_drift=abs(live['av']['drift_change_us']) <= 20000 if visibility_valid else None,
-        recorded_drift=abs(recording['av']['drift_change_us']) <= 20000,
-        input_p95=inputs['p95_us'] <= 50000 if visibility_valid else None,
+        live_av=live['av']['max_abs_offset_us'] <= 40000 if visibility_valid and live and live['av'] else None,
+        recorded_av=recording['av']['max_abs_offset_us'] <= 40000 if recording['av'] else None,
+        live_drift=abs(live['av']['drift_change_us']) <= 20000 if visibility_valid and live and live['av'] else None,
+        recorded_drift=abs(recording['av']['drift_change_us']) <= 20000 if recording['av'] else None,
+        input_p95=inputs['p95_us'] <= 50000 if visibility_valid and inputs else None,
         rates=all(v >= 59 for v in rates.values()) if visibility_valid else None,
         delivery_rate=rates['delivery'] >= 59, recording_rate=rates['recording'] >= 59,
         presentation_rate=rates['presentation'] >= 59 if visibility_valid else None,
         preserved_picture_pts=pts_error <= 1001, encoded_and_muxed=state['encoded'] and state['muxed'] and not state['failed'])
     if seconds == 1800:
-        checks.update(input_probes=inputs['samples'] >= 100 if visibility_valid else None,
-                      duration=min(live['av']['observed_span_seconds'], recording['av']['observed_span_seconds']) >= 1800
-                          if visibility_valid else None)
+        checks.update(input_probes=inputs['samples'] >= 100 if visibility_valid and inputs else None,
+                      duration=(min(coverage_seconds, recording['av']['observed_span_seconds']) >= 1800
+                                if coverage_seconds is not None else
+                                min(live['av']['observed_span_seconds'], recording['av']['observed_span_seconds']) >= 1800)
+                          if visibility_valid and live and live['av'] and recording['av'] else None)
     return checks
 
 
@@ -400,30 +441,51 @@ def monitor_measurement(app, hardware, analyze):
     require(bool(timing), 'No hardware-clock monitor timing was captured.')
     require(all(all(row[key] == route[key] for key in ('sink_input', 'sink_index', 'monitor_source_index'))
                 for row in timing), 'Live monitor route changed during observation.')
+    usable = [row for row in timing if row.get('timing_valid', True)]
     return dict(route=route, clock='Pulse sound-card domain; signed latency mapped to app monotonic time',
-        reported_latency_us=dict(min=min(row['latency_us'] for row in timing),
-                                 max=max(row['latency_us'] for row in timing)),
-        sink_latency_us=dict(min=min(row['sink_us'] for row in timing), max=max(row['sink_us'] for row in timing)),
+        invalid_timing_chunks=len(timing)-len(usable),
+        missing_monitor_frames=sum(row.get('missing_frames',0) for row in timing),
+        reported_latency_us=dict(min=min((row['latency_us'] for row in usable), default=None),
+                                 max=max((row['latency_us'] for row in usable), default=None)),
+        sink_latency_us=dict(min=min((row['sink_us'] for row in usable), default=None),
+                             max=max((row['sink_us'] for row in usable), default=None)),
         chunks=len(timing), frames=sum(row['frames'] for row in timing),
         timing_evidence='app/monitor.jsonl', pcm_evidence='app/monitor.f32')
 
 
-def assessment(root, events, seconds, analyze, visibility):
+def assessment(root, events, seconds, analyze, visibility, collection=None):
     app = root / 'app'
     state = json.loads((app / 'result.json').read_text())
-    valid = visibility['valid']
+    valid_intervals = collection['valid_intervals'] if collection else None
+    valid = bool(valid_intervals) if collection else visibility['valid']
     pictures = analyze.rows(app / 'presented.jsonl')
-    references = analyze.presentation_references(pictures)
+    references = analyze.presentation_references(pictures) if pictures else dict(passed=None, presentations=0,
+        early_presentations=None, scope='No actual presentation feedback; reference gate unavailable, not passed.')
     # Preserve all raw data. Never grade visibility-invalid live observations or
     # shorten their duration, while still checking independent recorder results.
-    live = analyze.presentation(app) if valid else None
-    recording = analyze.recording(app)
-    inputs = analyze.input_latency(events, app) if valid else None
+    audio_invalid = analyze.audio_invalid_intervals(app, collection['end_app_us']) if collection else []
+    av_intervals = [part for start, end in valid_intervals for part in complement(start, end, audio_invalid)] if collection else None
+    live = analyze.presentation(app, valid_intervals=av_intervals) if valid else None
+    recording = analyze.recording(app, allow_partial=True) if collection else analyze.recording(app)
+    if collection:
+        from guest_test_support.media.endpoints import export
+        # Input never had an A/V/source-rate warmup exclusion. Preserve its
+        # original population; only actual invalid visibility intervals filter it.
+        endpoints = export(events, app, collection['input_valid_intervals'])
+        inputs = endpoints['valid_presentation'] if endpoints['valid_presentation']['samples'] else None
+    else:
+        endpoints = None
+        inputs = analyze.input_latency(events, app) if valid else None
     first, last = 5 * 60, (5 + seconds) * 60
+    rate_seconds = seconds
+    if collection:
+        last = max(v['number'] for v in events if v['event'] == 'frame' and v['numbered'])
+        rate_seconds = max(0, (last - first) / 60)
     delivered = {v['number'] for v in events if v['event'] == 'frame' and v['numbered']
                  and v['gpu'] and first <= v['number'] < last}
     presented = {v['number'] for v in pictures
-                 if v['numbered'] and first <= v['number'] < last}
+                  if v['numbered'] and first <= v['number'] < last and
+                  (valid_intervals is None or contains(valid_intervals, v['app_us']))}
     recorded = set()
     command = ['ffmpeg', '-v', 'error', '-nostdin', '-i', str(app / 'recording.mkv'),
                '-map', '0:v:0', '-vf', 'crop=256:64:0:0,scale=32:8:flags=neighbor,format=gray',
@@ -443,7 +505,9 @@ def assessment(root, events, seconds, analyze, visibility):
                 if first <= number < last:
                     recorded.add(number)
         require(decoder.wait(timeout=30) == 0 and highest >= last, 'The recording does not cover the complete source window.')
-    rates = {name: len(values) / seconds for name, values in [('delivery', delivered), ('presentation', presented), ('recording', recorded)]}
+    rates = {name: len(values) / (collection['valid_seconds'] if collection and name == 'presentation' else rate_seconds)
+             if (collection['valid_seconds'] if collection and name == 'presentation' else rate_seconds) > 0 else 0
+             for name, values in [('delivery', delivered), ('presentation', presented), ('recording', recorded)]}
     timing = json.loads(capture(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_frames',
         '-show_entries', 'frame=best_effort_timestamp_time', '-of', 'json', str(app / 'recording.mkv')], timeout=1800))
     pts = [float(v['best_effort_timestamp_time']) * 1000000 for v in timing['frames']]
@@ -453,11 +517,17 @@ def assessment(root, events, seconds, analyze, visibility):
     origin = min(state['audio_base_us'], state['video_base_us'])
     pts_error = max(abs(at - (v['reference_us'] - origin)) for at, v in zip(pts, supplied))
     observed = sum(v['frames'] for v in events if v['event'] == 'pcm')
-    checks = gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_error, valid)
+    checks = gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_error, valid,
+                         coverage_seconds=collection['valid_seconds'] if collection else None)
+    if collection and collection.get('output_unavailable'):
+        checks['audio_preserved'] = None
+    checks['recording_audio_preserved'] = observed == state['source_audio_frames'] and \
+        recording['audio_frames'] == state['source_audio_frames'] + state['timestamp_gap_frames']
     checks['source_reference_not_early'] = references['passed']
-    return dict(seconds=seconds, checks=checks, passed=all(checks.values()), rates=rates,
-                app=state, live_av=live['av'] if valid else None, recorded_av=recording['av'], input=inputs,
-                status='FAIL' if any(v is False for v in checks.values()) else ('PASS' if valid else 'INVALID'),
+    return dict(seconds=seconds, checks=checks, passed=check_status(checks) == 'PASS', rates=rates,
+                app=state, live_av=live['av'] if live else None, recorded_av=recording['av'], input=inputs,
+                input_endpoints=endpoints, audio_invalid_intervals=audio_invalid,
+                status=check_status(checks),
                 max_picture_pts_error_us=pts_error, source_reference_presentation=references)
 
 
@@ -479,7 +549,7 @@ class FixtureServer(http.server.ThreadingHTTPServer):
             self.log_error(''.join(traceback.format_exception(*sys.exc_info())))
 
 
-def run_stage(bundle, results, name, seconds, hardware, analyze):
+def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=None):
     root = results / name
     root.mkdir()
     scratch = ScratchTracker(os.getpid())
@@ -514,6 +584,8 @@ def run_stage(bundle, results, name, seconds, hardware, analyze):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         client = MediaClient(bundle / 'runtime', root, env,
             ['--gpu-adapter', hardware['gpu_node'], '--gpu-display', hardware['wayland_socket'], '--wayland-window'], scratch)
+        coverage = PresentationCoverage()
+        client.coverage = coverage
         prepared = client.wait('prepared')
         require(prepared['protection'] == 'data-writes-denied' and prepared['media'],
                 'Protected media is unavailable. No developmental or CPU fallback will run.')
@@ -530,23 +602,47 @@ def run_stage(bundle, results, name, seconds, hardware, analyze):
         client.wait('pcm', lambda v: v['peak'] > .1)
         verify_audio_route(client.process.pid, hardware)
         start = sync = click = time.monotonic()
+        wall_start = wall_time()
+        start_app_us = time.monotonic_ns() // 1000
+        grade_start = start_app_us + 5000000
+        deadline = wall_deadline if wall_deadline is not None else wall_start + 2 * (seconds + 10)
         next_route_check = start + 60
-        next_report = start + 300
-        while time.monotonic() - start < seconds + 10:
-            now = time.monotonic()
-            if now >= sync:
-                client.send('clock')
-                sync = now + 1
-            if now >= click:
-                client.send('click 104 48')
-                click = now + 5
-            if now >= next_report:
-                print(f'{name}: {int((now - start) / 60)} of {int(seconds / 60)} minutes collected; final decoded results come after recording closes.', flush=True)
-                next_report = now + 300
-            if now >= next_route_check:
-                verify_audio_route(client.process.pid, hardware)
-                next_route_check = now + 60
-            client.pump(.05)
+        next_report = start + 60
+        output_unavailable = None
+        target = seconds + 5 if seconds else 0
+        try:
+            while wall_time() < deadline and coverage.seconds(grade_start, time.monotonic_ns() // 1000) < target:
+                now = time.monotonic()
+                if now >= sync:
+                    client.send('clock')
+                    sync = now + 1
+                if now >= click:
+                    client.send('click 104 48')
+                    click = now + 5
+                if now >= next_report:
+                    minutes = coverage.seconds(grade_start, time.monotonic_ns() // 1000) / 60
+                    print(f'{name}: {minutes:.2f} / {seconds / 60:.0f} valid minutes; '
+                          f'{(wall_time() - wall_start) / 60:.1f} wall minutes. Recording continues.', flush=True)
+                    next_report += 60
+                if now >= next_route_check:
+                    verify_audio_route(client.process.pid, hardware)
+                    next_route_check = now + 60
+                client.pump(.05)
+        except OutputUnavailable as error:
+            output_unavailable = dict(message=str(error), app_us=error.app_us, detail=error.detail)
+            print(str(error), flush=True)
+        end_app_us = time.monotonic_ns() // 1000
+        collection = dict(start_app_us=start_app_us, end_app_us=end_app_us, warmup_end_app_us=grade_start,
+            valid_intervals=coverage.intervals(grade_start, end_app_us),
+            input_valid_intervals=coverage.intervals(start_app_us, end_app_us),
+            valid_seconds=coverage.seconds(grade_start, end_app_us, confirmed=False),
+            wall_seconds=wall_time() - wall_start, requested_valid_seconds=seconds,
+            cap_reached=wall_time() >= deadline, output_unavailable=output_unavailable)
+        result['collection'] = collection
+        if collection['cap_reached'] and collection['valid_seconds'] < seconds:
+            result['coverage_message'] = 'insufficient valid coverage'
+            print(f'insufficient valid coverage: {collection["valid_seconds"] / 60:.2f} valid minutes; '
+                  'invalid intervals retained in result.json.', flush=True)
         client.finish()
         scratch.observe()
         from guest_test_support.media import visibility
@@ -557,7 +653,11 @@ def run_stage(bundle, results, name, seconds, hardware, analyze):
         hardware.setdefault('audio_measurements', {})[name] = audio_measurement
         hardware.setdefault('display_measurements', {})[name] = dict(display, evidence=f'{name}/app/display.jsonl')
         save(results / 'hardware.json', hardware)
-        result.update(assessment(root, client.events, seconds, analyze, display))
+        result.update(assessment(root, client.events, seconds, analyze, display, collection))
+        if collection['valid_seconds'] < seconds or output_unavailable:
+            result['passed'] = False
+            if result.get('status') == 'PASS':
+                result['status'] = 'INVALID'
     except KeyboardInterrupt:
         result['error'] = 'Stopped with Ctrl-C.'
         raise
@@ -620,11 +720,20 @@ def print_table(stages, passed, status=None):
     print(f'{"Overall":28}  {status or ("PASS" if passed else "FAIL")}')
     for name, result in stages.items():
         print(f'{name:28}  {result.get("status", "PASS" if result["passed"] else "FAIL")}')
+        collection = result.get('collection')
+        if collection:
+            print(f'  Valid presentation minutes    {collection["valid_seconds"] / 60:.2f}; '
+                  f'wall minutes {collection["wall_seconds"] / 60:.2f}')
+            if result.get('coverage_message'):
+                print('  ' + result['coverage_message'])
         for check, passed in result.get('checks', {}).items():
             if not passed:
                 print(f'  {check:26}  {"INVALID" if passed is None else "FAIL"}')
         if result.get('visibility', {}).get('status') == 'INVALID':
-            print('  Window visibility/timing      INVALID (see result.json intervals)')
+            print('  Window visibility/timing      INVALID intervals excluded; valid intervals graded')
+            intervals = result['visibility']['invalid_intervals']
+            for start, end in merged((row['start_app_us'], row['end_app_us']) for row in intervals):
+                print('    INVALID ' + local_app_time(start) + ' to ' + local_app_time(end))
         missed = result.get('visibility', {}).get('missed_frames')
         if missed:
             print('  Missed refreshes (short gaps): callback estimate '
@@ -659,7 +768,7 @@ def main(argv=None):
         if args.dry_run:
             verify_bundle(bundle)
             print('DRY RUN ONLY: checksum verification passed; no hardware probes or processes started.')
-            print('Plan: protected GPU + explicit Realtek analog sink; 60-second short check, then 1800-second sustained gate.')
+            print('Plan: protected GPU + explicit Realtek analog sink; short check, then 1800 valid presentation seconds, capped at 60 wall minutes.')
             print('Display: existing Wayland window and presentation feedback; suppressed/throttled callbacks produce INVALID intervals.')
             print('Normal, failed and interrupted runs verify owned RAM scratch cleanup and preserve failures.')
             return 0
@@ -678,6 +787,7 @@ def main(argv=None):
         stages = {}
         whole_scratch = ScratchTracker(os.getpid())
         control = None
+        wall_deadline = wall_time() + 3600
         try:
             metadata = verify_bundle(bundle)
             # Keep even pactl's client cookie/config/temp writes in the bundle.
@@ -696,8 +806,9 @@ def main(argv=None):
                     'Cannot establish owned-child cleanup.')
             for name, seconds in [('short', 60), ('sustained', 1800)]:
                 print(f'Running {name} check ({seconds} seconds), with sound on the Realtek analog output.', flush=True)
-                stages[name] = run_stage(bundle, results, name, seconds, hardware, analyze)
-                if 'error' in stages[name]:
+                stage_deadline = min(wall_deadline, wall_time() + 140) if name == 'short' else wall_deadline
+                stages[name] = run_stage(bundle, results, name, seconds, hardware, analyze, stage_deadline)
+                if 'error' in stages[name] or stages[name].get('collection', {}).get('output_unavailable') or wall_time() >= wall_deadline:
                     break
         except KeyboardInterrupt:
             save(results / 'interrupted.json', dict(error='Stopped with Ctrl-C.', passed=False))

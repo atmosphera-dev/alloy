@@ -203,16 +203,30 @@ make their affected intervals INVALID. Ordinary missed vblanks stay valid and
 are measured, including short-gap callback estimates and actual presentation
 sequence gaps in `visibility.missed_frames`. An isolated discarded picture under healthy cadence remains
 a measured missing presentation, not an excuse to invalidate a frame-rate
-failure. The fixed measurement window is not
-shortened. Affected live A/V, drift, presentation rate and input gates are null,
-not silently passed or failed; independent delivery/recording/audio checks remain
-evaluated. Cleanup and actual runtime failures remain FAIL. These protocol
+failure. Every invalid interval is retained. Live A/V, drift, presentation rate
+and input grade only observations wholly within valid intervals; they resume
+after feedback returns. Missing observations and intervals crossing a hidden
+episode are never replaced or cross-matched to a later input probe. Independent
+delivery, recording and source-PCM checks include the entire recording, even
+while the screen is hidden. Recorder/I/O/protocol faults remain failures.
+No early source-reference presentation is excluded. These protocol
 signals cannot prove absence of partial occlusion: the user must keep the whole
 window visible and uncovered. Synthetic cloud output proves this consumer and
 classification logic only, never real-display or protected GPU acceptance.
 During collection the runner prints `Window hidden: keep it visible` when
 callbacks or presentation feedback stop for a quarter-second, without waiting
 for them to resume, or on sustained throttling. Acceptance gates are unchanged.
+The guest, native audio and recorder do not stop for this condition. The full
+invocation collects 30 minutes of valid presentation time, with the existing
+warmup/close observation headroom, up to a hard 60-minute wall collection cap
+across the invocation. Valid minutes are printed every minute. At the cap it
+reports `insufficient valid coverage`, valid minutes and the invalid intervals;
+it never claims full acceptance from a shorter valid sample. Normal duration,
+including finalization/analysis, is about 35-40 minutes when the screen stays on.
+Normal recording finalization and existing cleanup/Ctrl-C handling follow
+collection; the cap never authorizes force-killing a draining recording.
+The source fixture lasts 3620 seconds with monotone unique IDs, not a loop that
+resets IDs or timestamps. See `tools/guest_test_support/media/ark-instructions.md`.
 Expected fixture HTTP connection resets and broken pipes are silent; other
 request errors go to the stage's `fixture-errors.log`, not the terminal.
 
@@ -274,6 +288,26 @@ and an evidence-write failure fails the run. The blocked-log regression in
 into the standalone Player's playback log and checks PCM continuity, preserved
 source frames and complete timing rows. It uses a private Pulse fixture, not
 the user's desktop or a protected engine.
+Native audio transport health is separate from timing-observation availability.
+A healthy READY stream can temporarily have unavailable/corrupt timing indices;
+that sample does not set the player's global failure flag. PCM continues through
+the native writable FIFO without invented latency or retained observer waits.
+The app retains timed operation/state/error/route/index diagnostics and invalid
+clock brackets in `audio-observations.jsonl`. Monitor PCM is retained even when
+its chunk cannot be mapped; those rows explicitly have `timing_valid:false` and
+are excluded from timing calculations. Fresh observations resume audio grading.
+The selected sink moving, suspending or disappearing produces an immediate
+`output-unavailable` receipt, not a new sink selection or a recorder failure.
+The runner ends collection with `screen or sound output went away at <time>`
+and finalizes independent recording normally. Genuine native/protocol or I/O
+errors still fail explicitly. Missing timing and display suppression cannot
+silently excuse recorder gaps or change buffer requests, source references,
+input endpoints or numeric gates.
+`tools/tests/run_reference_hidden.py` exercises the actual Player, PCM, native
+window and decoded recording under stopped/resumed synthetic compositor feedback,
+one timing hole on a healthy stream and private sound-server loss. The protected
+CPU guest integration also checks guest frame/PCM delivery and recorded pictures
+during hidden time. These synthetic checks do not establish hardware acceptance.
 Device FIFO delay is not a separate video clock. Existing buffers are not
 resized, and generation transitions drain rather than flush source audio.
 Recording uses every packet's session reference, not its first timestamp plus

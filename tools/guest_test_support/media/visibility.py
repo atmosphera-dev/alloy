@@ -136,6 +136,7 @@ def inspect(events, observation_end_app_us=None):
                   long_callback_gaps=0, long_feedback_gaps=0,
                   scope='Short gaps <=250 ms only; callback missed refreshes are estimates, presentation counts use output sequence gaps.')
     previous_feedback = None
+    removed_at = unknown_at = None
     for event in ordered:
         kind, at = event['event'], event['app_us']
         if kind == 'output-mode':
@@ -144,7 +145,15 @@ def inspect(events, observation_end_app_us=None):
             output = event['output']
             period = output_period(event, current_modes)
             if not period:
-                invalid(event['submitted_app_us'], at, 'Synchronized output refresh is unavailable.')
+                if unknown_at is None:
+                    unknown_at = last_feedback
+                invalid(unknown_at, at, 'Synchronized output refresh is unavailable.')
+            elif unknown_at is not None:
+                invalid(unknown_at, at, 'Synchronized output refresh was unavailable before recovery.')
+                unknown_at = None
+            if removed_at is not None:
+                invalid(removed_at, at, 'Synchronized output was removed before presentation resumed.')
+                removed_at = None
             if event['presented_app_us'] < event['submitted_app_us'] - event['mapping_uncertainty_us']:
                 invalid(event['submitted_app_us'], at, 'Feedback precedes its surface commit.')
             feedback_periods.append(at - last_feedback)
@@ -180,7 +189,11 @@ def inspect(events, observation_end_app_us=None):
                                            min_rate_ratio=low['rate_ratio']))
             last_callback = at
         elif kind == 'output-removed' and event['output'] == output:
-            invalid(at, end, 'Synchronized output was removed.')
+            removed_at = at
+    if removed_at is not None:
+        invalid(removed_at, end, 'Synchronized output was removed.')
+    if unknown_at is not None:
+        invalid(unknown_at, end, 'Synchronized output refresh did not resume.')
     if end - last_callback > STOP_GAP_US:
         invalid(last_callback, end, 'Frame callbacks did not resume for more than 250 ms before window close.')
     if end - last_feedback > STOP_GAP_US:

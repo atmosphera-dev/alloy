@@ -65,7 +65,11 @@ int main(int argc, char** argv) {
       if (!monitor.Read(Now, &capture)) { failed = true; break; }
       if (capture.samples.empty()) break;
       isolated.insert(isolated.end(), capture.samples.begin(), capture.samples.end());
-      const auto& t = capture.timing;
+      if (!capture.timing) {
+        timing << "{\"timing_valid\":false,\"app_us\":" << capture.observation.app_us << "}\n";
+        continue;
+      }
+      const auto& t = *capture.timing;
       min_latency = std::min(min_latency, t.reported_latency_us);
       max_latency = std::max(max_latency, t.reported_latency_us);
       // position_us is from Pulse's sound-card clock, not the producer timer.

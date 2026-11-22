@@ -133,13 +133,7 @@ void View::Paint(uint64_t surface, const void* pixels, int width, int height) {
   event_(owner_, "frame", std::move(description));
 }
 void View::PumpGpu() {
-  if (!started() || !gpu_frames_ || !browser_) return;
-  const auto now = base::TimeTicks::Now();
-  if (next_gpu_frame_.is_null()) next_gpu_frame_ = now;
-  if (now < next_gpu_frame_) return;
-  const auto period = base::Microseconds(1000000 / fps_);
-  next_gpu_frame_ += period * ((now - next_gpu_frame_).InMicroseconds() / period.InMicroseconds() + 1);
-  browser_->GetHost()->SendExternalBeginFrame();
+  // CEF's configured native frame source owns cadence, including input damage.
 }
 void View::AcceleratedPaint(uint64_t surface, const CefAcceleratedPaintInfo& native) {
   if (!started() || !gpu_pool_) return;

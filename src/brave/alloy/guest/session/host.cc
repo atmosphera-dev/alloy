@@ -287,7 +287,7 @@ class NativeView final : public CefClient,
     popup_requests_[popup_id] = child->view;
     window.SetAsWindowless(kNullWindowHandle);
     window.shared_texture_enabled = gpu_frames_;
-    window.external_begin_frame_enabled = gpu_frames_;
+    window.external_begin_frame_enabled = false;
     client = child->client;
     return false;
   }
@@ -878,7 +878,7 @@ int RunBrowser(const CefMainArgs& args) {
       CefWindowInfo window;
       window.SetAsWindowless(kNullWindowHandle);
       window.shared_texture_enabled = settings.gpu_frames;
-      window.external_begin_frame_enabled = settings.gpu_frames;
+      window.external_begin_frame_enabled = false;
       CefBrowserSettings browser_settings;
       if (!CefBrowserHost::CreateBrowserSync(window, view, "", browser_settings, nullptr, context)) {
         session.RetireView(owner->view);

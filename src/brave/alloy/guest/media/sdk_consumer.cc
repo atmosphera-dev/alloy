@@ -47,8 +47,9 @@ uint64_t Hash(const void* data, size_t bytes) {
 class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
                        public AlloyGuestStreamHandler, public AlloyGuestMediaHandler {
  public:
-  bool Start(bool developmental, const std::string& node, const std::string& display, bool window) {
+  bool Start(bool developmental, const std::string& node, const std::string& display, bool window, bool native_timing) {
     wayland_window_ = window;
+    native_timing_ = native_timing;
     const std::string protection = developmental ? "unavailable" : "data-writes-denied";
     auto settings = node.empty()
         ? AlloyCreateGuestSettings("memory", "keep", protection, developmental, "")
@@ -110,6 +111,13 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     Event("configured", ",\"generation\":" + std::to_string(generation) +
           ",\"width\":" + std::to_string(width) + ",\"height\":" + std::to_string(height) +
           ",\"scale\":" + std::to_string(scale));
+  }
+  void OnPresentationTiming(uint64_t epoch, bool phased, uint64_t begin,
+                            uint64_t interval, uint64_t budget) override {
+    Event("native-frame-clock", ",\"epoch\":" + std::to_string(epoch) +
+        ",\"phased\":" + (phased ? "true" : "false") +
+        ",\"begin_us\":" + std::to_string(begin) + ",\"interval_us\":" + std::to_string(interval) +
+        ",\"budget_us\":" + std::to_string(budget));
   }
   void OnFrame(CefRefPtr<AlloyGuestFrame> frame) override {
     if (frame->GetSurface()) return;
@@ -237,8 +245,21 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     } else if (command == "record") {
       std::string path; input >> path;
       uint64_t delay_us = 0; input >> delay_us;
+      alloy::reference::Player::Timing timing;
+      if (native_timing_) timing = [this](alloy::reference::Player::PresentationTiming value) {
+        CefRefPtr<AlloyGuestStream> stream;
+        { std::lock_guard lock(mutex_); stream = stream_; }
+        const bool queued = stream && stream->ReportPresentationFeedback(value.document, value.generation,
+            value.epoch, value.reference, value.ready, value.selected, value.submitted,
+            value.latched, value.presented, value.refresh_ns, value.uncertainty);
+        Event("presentation-timing-sample", ",\"queued\":" + std::string(queued ? "true" : "false") +
+            ",\"epoch\":" + std::to_string(value.epoch) + ",\"reference_us\":" + std::to_string(value.reference) +
+            ",\"ready_us\":" + std::to_string(value.ready) + ",\"selected_us\":" + std::to_string(value.selected) +
+            ",\"submitted_us\":" + std::to_string(value.submitted) + ",\"latched_us\":" + std::to_string(value.latched) +
+            ",\"presented_us\":" + std::to_string(value.presented) + ",\"uncertainty_us\":" + std::to_string(value.uncertainty));
+      };
       bool ok = media && player_.Start(path, [media] { return media->GetAppTimeUs(); },
-          [](std::string name, std::string fields) { Event(name, fields); }, delay_us, wayland_window_);
+          [](std::string name, std::string fields) { Event(name, fields); }, delay_us, wayland_window_, std::move(timing));
       if (ok) { player_started_ = true; media->SynchronizeClock(); }
       Event("recording", ",\"ok\":" + std::string(ok ? "true" : "false"));
     } else if (command == "recorder-delay") {
@@ -364,6 +385,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   bool stall_media_ = false;
     std::atomic<bool> player_started_{false};
   bool wayland_window_ = false;
+  bool native_timing_ = false;
     bool gpu_mode_ = false, retain_gpu_ = false;
     uint64_t adapter_ = 0;
   std::unique_ptr<alloy::reference::GpuReader> gpu_reader_;
@@ -385,18 +407,20 @@ int main(int argc, char** argv) {
   if (!hash || std::strcmp(hash, CEF_API_HASH_PLATFORM)) return 125;
   bool developmental = false;
   bool window = false;
+  bool native_timing = false;
   std::string node, display;
   for (int i = 1; i < argc; ++i) {
     const std::string argument = argv[i];
     if (argument == "--developmental-unavailable") developmental = true;
     else if (argument == "--wayland-window") window = true;
+    else if (argument == "--native-frame-timing") native_timing = true;
     else if (argument == "--gpu-adapter" && i + 1 < argc) node = argv[++i];
     else if (argument == "--gpu-display" && i + 1 < argc) display = argv[++i];
     else return 2;
   }
   if (node.empty() != display.empty()) return 2;
   CefRefPtr<Consumer> consumer = new Consumer;
-  if (!consumer->Start(developmental, node, display, window)) return 1;
+  if (!consumer->Start(developmental, node, display, window, native_timing)) return 1;
   std::string line;
   while (std::getline(std::cin, line) && consumer->Command(line)) {}
   if (!consumer->Finish()) return 1;

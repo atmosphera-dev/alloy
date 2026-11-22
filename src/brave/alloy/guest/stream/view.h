@@ -12,6 +12,7 @@
 #include "cef/include/cef_browser.h"
 
 namespace alloy::guest::stream {
+class NativeFrameClock;
 using StreamEvent = std::function<void(Owner, std::string, std::string)>;
 using SendResource = std::function<bool(Envelope, const std::vector<int>&)>;
 class View {
@@ -45,6 +46,7 @@ class View {
   void Release(const Owner& original, const std::string& payload, ProviderReply reply);
  private:
   void Configured();
+  void ResetFrameClock();
   void PopupState();
   Owner owner_;
   int width_;
@@ -53,6 +55,8 @@ class View {
   int fps_ = 30;
   uint64_t generation_ = 1;
   uint64_t byte_budget_ = 0;
+  uint32_t frame_slots_ = 0;
+  std::shared_ptr<NativeFrameClock> frame_clock_;
   bool started_ = false;
   bool retired_ = false;
   bool starved_ = false;

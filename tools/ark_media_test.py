@@ -554,7 +554,7 @@ def probe_interval(index):
     return .413 + ((index * 37) % 97) / 1000
 
 
-def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=None, input_probes=0):
+def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=None, input_probes=0, native_frame_timing=False):
     root = results / name
     root.mkdir()
     scratch = ScratchTracker(os.getpid())
@@ -588,7 +588,8 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
                                root / 'fixture-errors.log')
         threading.Thread(target=server.serve_forever, daemon=True).start()
         client = MediaClient(bundle / 'runtime', root, env,
-            ['--gpu-adapter', hardware['gpu_node'], '--gpu-display', hardware['wayland_socket'], '--wayland-window'], scratch)
+            ['--gpu-adapter', hardware['gpu_node'], '--gpu-display', hardware['wayland_socket'], '--wayland-window'] +
+            (['--native-frame-timing'] if native_frame_timing else []), scratch)
         coverage = PresentationCoverage()
         client.coverage = coverage
         prepared = client.wait('prepared')
@@ -764,6 +765,7 @@ def print_table(stages, passed, status=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bundle', type=Path, required=True)
+    parser.add_argument('--native-frame-timing', action='store_true', help='Opt in to copied native presentation timing feedback.')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--dry-run', action='store_true', help='Verify files and show the plan; never probe hardware or launch programs.')
     mode.add_argument('--cleanup', action='store_true', help='Remove only the delivered runtime; keep results and all RAM entries.')
@@ -832,7 +834,7 @@ def main(argv=None):
                 print(f'Running {name} check ({seconds} seconds), with sound on the Realtek analog output.', flush=True)
                 stage_deadline = min(wall_deadline, wall_time() + 140) if name == 'short' else wall_deadline
                 stages[name] = run_stage(bundle, results, name, seconds, hardware, analyze, stage_deadline,
-                                         input_probes=args.input_probes or 0)
+                                         input_probes=args.input_probes or 0, native_frame_timing=args.native_frame_timing)
                 if 'error' in stages[name] or stages[name].get('collection', {}).get('output_unavailable') or wall_time() >= wall_deadline:
                     break
         except KeyboardInterrupt:
@@ -872,6 +874,7 @@ def main(argv=None):
             save(results / 'summary.json', dict(stages=stages, scratch_cleanup=scratch_check,
                  control_cleanup_error=control_error, passed=bool(passed), status=status,
                  mode='input-diagnostic' if args.input_probes is not None else 'full',
+                 native_frame_timing=args.native_frame_timing,
                  full_acceptance=bool(passed and not diagnostic_short)))
             if diagnostic_short:
                 print('SHORT CHECK ONLY - sustained acceptance was not run.', flush=True)

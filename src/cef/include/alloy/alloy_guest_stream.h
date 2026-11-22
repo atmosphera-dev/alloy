@@ -225,6 +225,15 @@ class AlloyGuestStreamHandler : public virtual CefBaseRefCounted {
   virtual void OnConfigured(uint64_t generation, int width, int height,
                             double scale) = 0;
   ///
+  /// Optional native frame-clock receipt, only after presentation timing was
+  /// explicitly supplied. begin_time_us is an observed native BeginFrame on
+  /// the session clock, not a derived timestamp or proof of screen latency.
+  /// phased confirms native timing application; budget_us is measured work.
+  ///
+  /*--cef()--*/
+  virtual void OnPresentationTiming(uint64_t output_epoch, bool phased,
+      uint64_t begin_time_us, uint64_t interval_us, uint64_t budget_us) {}
+  ///
   /// A full independently usable picture, including recovery after any gap.
   /// Retain the frame to use it after this callback; no history is retained.
   ///
@@ -311,6 +320,23 @@ class AlloyGuestStream : public virtual CefBaseRefCounted {
   /*--cef()--*/
   virtual bool Configure(int width, int height, double scale,
                          int frames_per_second) = 0;
+  ///
+  /// EXPERIMENTAL and optional: copied native output timing, on the immutable
+  /// session clock using the existing media clock mapping. The source reference
+  /// is unchanged. ready is source admission; selected/submitted bound actual
+  /// app submission work. latch and presented are actual native observations,
+  /// never callback arrival times. uncertainty includes clock mapping and latch
+  /// timestamp quantization. output_epoch increases on output/clock changes.
+  /// All-zero timing fields clear that epoch; later feedback needs a new epoch.
+  /// Original document/geometry must match. True means queued, not applied.
+  /// One outstanding call plus the latest copied sample bounds pending timing.
+  /// An app that never calls this method retains ordinary automatic cadence.
+  ///
+  /*--cef()--*/
+  virtual bool ReportPresentationFeedback(uint64_t document, uint64_t generation,
+      uint64_t output_epoch, uint64_t source_reference_us, uint64_t ready_us,
+      uint64_t selected_us, uint64_t submitted_us, uint64_t latch_us,
+      uint64_t presented_us, uint32_t refresh_ns, uint64_t uncertainty_us) { return false; }
   ///
   /// Queue a pointer action (move, leave, down or up). Coordinates are DIP local
   /// to the target surface. Document and geometry must still match. All Send*

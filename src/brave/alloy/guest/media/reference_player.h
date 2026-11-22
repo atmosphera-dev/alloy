@@ -23,10 +23,17 @@ std::string PictureCodeFields(const PictureCode& code);
 class Player {
  public:
   using Report = std::function<void(std::string, std::string)>;
+  struct PresentationTiming {
+    uint64_t document = 0, generation = 0, epoch = 0, reference = 0;
+    uint64_t ready = 0, selected = 0, submitted = 0, latched = 0, presented = 0;
+    uint32_t refresh_ns = 0;
+    uint64_t uncertainty = 0;
+  };
+  using Timing = std::function<void(PresentationTiming)>;
   Player();
   ~Player();
   bool Start(std::string root, std::function<uint64_t()> app_clock, Report report,
-              uint64_t audio_delay_us = 0, bool wayland_window = false);
+              uint64_t audio_delay_us = 0, bool wayland_window = false, Timing timing = {});
   void Picture(const alloy::reference::Picture& picture);
   void Audio(CefRefPtr<AlloyGuestAudioPacket> packet);
   void Clock(int64_t offset, uint64_t uncertainty, uint64_t generation);

@@ -111,6 +111,44 @@ GPU, sound, clock synchronization, native clipboard/files/capture and AX remain
 later milestones. Nothing here changes memory/stateless behavior or production
 request-logging policy; the consumer retains only explicit synthetic fixtures.
 
+## Optional native presentation timing
+
+`ReportPresentationFeedback` accepts copied per-view output observations on the
+existing session clock. It does not retain a picture lease or change its source
+reference. The document and geometry must still match. Output/clock changes
+need increasing output epochs; all-zero timing fields clear the current epoch.
+Only the latest pending sample is retained while one update is in flight.
+
+The native OSR clock learns production/submission cost from matching actual
+BeginFrame receipts and phases its automatic cadence against the observed latch.
+Cost history and receipt history use the negotiated picture capacity. Requested
+capture cadence still applies. Invalid/unachievable timing, mapping loss and
+recovery restore unphased cadence. No feedback call means no native observer or
+phase application. `OnPresentationTiming` distinguishes actual native receipts
+from successful command queueing; neither proves physical-screen latency.
+
+The reference app opts in with `--native-frame-timing`. Its output owner sends
+explicit clears for suppressed/unsupported output while audio and recording
+continue. Experimental SDK bindings and the app must be rebuilt together.
+
+Inside the assigned `alloy-gm-m4` cloud guest, with
+`TMPDIR=/home/builder/work/tmp`, compare a checksum-retained fae636b runtime
+against the candidate using `tools/tests/run_feedback_off_comparison.py` with
+`--baseline`, `--candidate` and `--evidence` paths under
+`/home/builder/work/alloy`. Executables belong under `src/out/` to use the
+guest's existing user-namespace allowance. Three alternating 100-probe rounds
+compare p95 against the observed baseline repeat range. CPU probes wait for the
+previous response commit before the next phase-spread interval. All commits,
+missing probes, visibility and A/V results are retained; physical-visibility
+exclusions do not hide commit regressions. This is a relative CPU regression
+check, not a physical latency, frame-rate or A/V acceptance pass.
+
+`tools/tests/run_presentation_feedback.py --runtime <candidate> --evidence
+<guest-evidence-directory>` exercises copied timing/unsupported-output fallback
+on the same private virtual-display route. Positive native phase application,
+clear, mapping-loss and recovery contracts also have deterministic native tests.
+Real-screen qualification still requires the separately authorized ark short.
+
 ## Native input and one live interaction feed
 
 SendPointer, SendWheel, SendKey, SendTouch, SendFocus and SendCaptureLost use

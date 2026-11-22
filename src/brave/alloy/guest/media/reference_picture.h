@@ -34,6 +34,7 @@ struct Picture {
   // App queue readiness, not a replacement for the source session reference.
   uint64_t ready_app_us = 0;
   uint64_t readback_ready_app_us = 0;
+  uint64_t acquire_ready_app_us = 0;
   std::shared_ptr<PictureIdentity> identity;
   std::function<std::shared_ptr<const std::vector<uint8_t>>(CefRefPtr<AlloyGuestFrame>)> readback;
   std::function<void(const Picture&)> on_readback;

@@ -1,0 +1,199 @@
+--- a/libcef/browser/alloy/alloy_browser_host_impl.cc
++++ b/libcef/browser/alloy/alloy_browser_host_impl.cc
+@@ -467,6 +467,15 @@
+   }
+ }
+ 
++#if BUILDFLAG(IS_LINUX)
++bool AlloyBrowserHostImpl::SetAlloyGuestFrameClock(
++    std::shared_ptr<alloy::guest::stream::NativeFrameClock> clock) {
++  CEF_REQUIRE_UIT();
++  return alloy_guest_is_runtime() && platform_delegate_ &&
++      platform_delegate_->SetAlloyGuestFrameClock(std::move(clock));
++}
++#endif
++
+ // AlloyBrowserHostImpl public methods.
+ // -----------------------------------------------------------------------------
+ 
+--- a/libcef/browser/alloy/alloy_browser_host_impl.h
++++ b/libcef/browser/alloy/alloy_browser_host_impl.h
+@@ -26,6 +26,7 @@
+ #include "content/public/browser/web_contents_observer.h"
+ 
+ class CefAudioCapturer;
++namespace alloy::guest::stream { class NativeFrameClock; }
+ class CefBrowserInfo;
+ class SiteInstance;
+ 
+@@ -92,6 +93,10 @@
+   void SendCaptureLostEvent() override;
+   int GetWindowlessFrameRate() override;
+   void SetWindowlessFrameRate(int frame_rate) override;
++#if BUILDFLAG(IS_LINUX)
++  bool SetAlloyGuestFrameClock(
++      std::shared_ptr<alloy::guest::stream::NativeFrameClock> clock);
++#endif
+   void ImeSetComposition(const CefString& text,
+                          const std::vector<CefCompositionUnderline>& underlines,
+                          const CefRange& replacement_range,
+--- a/libcef/browser/browser_platform_delegate.h
++++ b/libcef/browser/browser_platform_delegate.h
+@@ -7,6 +7,7 @@
+ #define CEF_LIBCEF_BROWSER_BROWSER_PLATFORM_DELEGATE_H_
+ 
+ #include <string>
++#include <memory>
+ #include <vector>
+ 
+ #include "base/functional/callback_forward.h"
+@@ -23,6 +24,7 @@
+ #include "ui/base/window_open_disposition.h"
+ 
+ class GURL;
++namespace alloy::guest::stream { class NativeFrameClock; }
+ 
+ namespace blink {
+ class WebGestureEvent;
+@@ -317,6 +319,10 @@
+ 
+   // Set the windowless frame rate. Only used with windowless rendering.
+   virtual void SetWindowlessFrameRate(int frame_rate);
++#if BUILDFLAG(IS_LINUX)
++  virtual bool SetAlloyGuestFrameClock(
++      std::shared_ptr<alloy::guest::stream::NativeFrameClock>) { return false; }
++#endif
+ 
+   // IME-related callbacks. See documentation in CefBrowser and
+   // CefRenderHandler. Only used with windowless rendering.
+--- a/libcef/browser/osr/browser_platform_delegate_osr.cc
++++ b/libcef/browser/osr/browser_platform_delegate_osr.cc
+@@ -297,6 +297,14 @@
+     view->UpdateFrameRate();
+   }
+ }
++
++#if BUILDFLAG(IS_LINUX)
++bool CefBrowserPlatformDelegateOsr::SetAlloyGuestFrameClock(
++    std::shared_ptr<alloy::guest::stream::NativeFrameClock> clock) {
++  auto* view = GetOSRHostView();
++  return view && view->SetAlloyGuestFrameClock(std::move(clock));
++}
++#endif
+ 
+ void CefBrowserPlatformDelegateOsr::ImeSetComposition(
+     const CefString& text,
+--- a/libcef/browser/osr/browser_platform_delegate_osr.h
++++ b/libcef/browser/osr/browser_platform_delegate_osr.h
+@@ -61,6 +61,10 @@
+   void Invalidate(cef_paint_element_type_t type) override;
+   void SendExternalBeginFrame() override;
+   void SetWindowlessFrameRate(int frame_rate) override;
++#if BUILDFLAG(IS_LINUX)
++  bool SetAlloyGuestFrameClock(
++      std::shared_ptr<alloy::guest::stream::NativeFrameClock> clock) override;
++#endif
+   void ImeSetComposition(const CefString& text,
+                          const std::vector<CefCompositionUnderline>& underlines,
+                          const CefRange& replacement_range,
+--- a/libcef/browser/osr/render_widget_host_view_osr.cc
++++ b/libcef/browser/osr/render_widget_host_view_osr.cc
+@@ -316,6 +316,9 @@
+ }
+ 
+ void CefRenderWidgetHostViewOSR::ReleaseCompositor() {
++#if BUILDFLAG(IS_LINUX)
++  SetAlloyGuestFrameClock(nullptr);
++#endif
+   if (!compositor_) {
+     return;  // already released
+   }
+@@ -1740,6 +1743,39 @@
+   return ui::TEXT_INPUT_TYPE_NONE;
+ }
+ 
++#if BUILDFLAG(IS_LINUX)
++bool CefRenderWidgetHostViewOSR::SetAlloyGuestFrameClock(
++    std::shared_ptr<alloy::guest::stream::NativeFrameClock> clock) {
++  if (alloy_frame_clock_) {
++    if (compositor_) compositor_->RemoveSimpleBeginFrameObserver(this);
++    alloy_frame_clock_->Detach();
++    if (compositor_) compositor_->SetDisplayVSyncParameters(
++        base::TimeTicks::Now(), base::Microseconds(frame_rate_threshold_us_));
++  }
++  alloy_frame_clock_ = std::move(clock);
++  if (!alloy_frame_clock_) return true;
++  if (!compositor_ || !frame_rate_threshold_us_) { alloy_frame_clock_.reset(); return false; }
++  alloy_frame_clock_->Attach([this](std::optional<alloy::guest::stream::NativeFramePhase> phase) {
++    if (!compositor_) return;
++    compositor_->SetDisplayVSyncParameters(phase ? phase->timebase : base::TimeTicks::Now(),
++        phase ? phase->interval : base::Microseconds(frame_rate_threshold_us_));
++  });
++  compositor_->AddSimpleBeginFrameObserver(this);
++  return true;
++}
++void CefRenderWidgetHostViewOSR::OnBeginFrame(base::TimeTicks begin, base::TimeDelta interval,
++    std::optional<base::TimeTicks> first_coalesced) {
++  if (alloy_frame_clock_) alloy_frame_clock_->BeginFrame(begin, interval, first_coalesced.has_value());
++}
++void CefRenderWidgetHostViewOSR::OnBeginFrameSourceShuttingDown() {
++  if (alloy_frame_clock_) {
++    if (compositor_) compositor_->RemoveSimpleBeginFrameObserver(this);
++    alloy_frame_clock_->Detach();
++  }
++  alloy_frame_clock_.reset();
++}
++#endif
++
+ void CefRenderWidgetHostViewOSR::SetFrameRate() {
+   CefRefPtr<AlloyBrowserHostImpl> browser;
+   if (parent_host_view_) {
+--- a/libcef/browser/osr/render_widget_host_view_osr.h
++++ b/libcef/browser/osr/render_widget_host_view_osr.h
+@@ -14,6 +14,9 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "build/build_config.h"
++#if BUILDFLAG(IS_LINUX)
++#include "brave/alloy/guest/stream/native_frame_clock.h"
++#endif
+ #include "cc/layers/deadline_policy.h"
+ #include "cef/include/cef_base.h"
+ #include "cef/include/cef_browser.h"
+@@ -98,7 +101,11 @@
+       public content::RenderFrameMetadataProvider::Observer,
+       public ui::CompositorDelegate,
+       public content::TextInputManager::Observer,
+-      public ui::GestureProviderClient {
++      public ui::GestureProviderClient
++#if BUILDFLAG(IS_LINUX)
++      , public ui::HostBeginFrameObserver::SimpleBeginFrameObserver
++#endif
++{
+  public:
+   CefRenderWidgetHostViewOSR(SkColor background_color,
+                              bool use_shared_texture,
+@@ -257,6 +264,13 @@
+   bool ShouldRouteEvents() const;
+   void SetFocus(bool focus);
+   void UpdateFrameRate();
++#if BUILDFLAG(IS_LINUX)
++  bool SetAlloyGuestFrameClock(
++      std::shared_ptr<alloy::guest::stream::NativeFrameClock> clock);
++  void OnBeginFrame(base::TimeTicks begin, base::TimeDelta interval,
++      std::optional<base::TimeTicks> first_coalesced) override;
++  void OnBeginFrameSourceShuttingDown() override;
++#endif
+ 
+   gfx::Size SizeInPixels();
+   void OnPaint(const gfx::Rect& damage_rect,
+@@ -395,6 +409,9 @@
+   int frame_rate_threshold_us_ = 0;
+ 
+   std::unique_ptr<ui::Compositor> compositor_;
++#if BUILDFLAG(IS_LINUX)
++  std::shared_ptr<alloy::guest::stream::NativeFrameClock> alloy_frame_clock_;
++#endif
+   std::unique_ptr<content::DelegatedFrameHost> delegated_frame_host_;
+   std::unique_ptr<content::DelegatedFrameHostClient>
+       delegated_frame_host_client_;

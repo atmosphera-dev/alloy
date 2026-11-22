@@ -26,6 +26,8 @@ struct WindowPicture {
   int width = 0, height = 0;
   size_t stride = 0;
   uint64_t reference_us = 0, ready_app_us = 0;
+  uint64_t document = 0, generation = 0, clock_generation = 0;
+  uint64_t acquire_ready_app_us = 0;
   uint64_t selected_app_us = 0, selected_reference_us = 0;
   uint64_t next_due_app_us = 0;
   uint64_t reference_app_us = 0;
@@ -37,6 +39,9 @@ struct WindowPresentation {
   uint64_t commit = 0, app_us = 0, raw_ns = 0;
   uint32_t refresh_ns = 0, flags = 0;
   uint64_t sequence = 0, mapping_uncertainty_us = 0;
+  uint64_t acquired_app_us = 0, submitted_app_us = 0, latched_app_us = 0;
+  uint64_t output_epoch = 0;
+  bool source_update = false, stable = false;
 };
 class WaylandWindow {
  public:
@@ -48,7 +53,7 @@ class WaylandWindow {
   ~WaylandWindow();
   void Wake();
   bool Run(const std::string& root, Clock clock, Select select, Presented presented,
-           Report report, std::function<bool()> stop);
+           Report report, std::function<bool()> stop, std::function<void()> timing_reset = {});
  private:
   class State;
   std::unique_ptr<State> state_;

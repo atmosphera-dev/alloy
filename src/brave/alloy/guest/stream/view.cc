@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/stream/view.h"
 #include "brave/alloy/guest/media/reference_time_bridge.h"
+#include "brave/alloy/guest/stream/native_frame_clock.h"
+#include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
 
 #include <cmath>
 #include <limits>
@@ -61,6 +63,7 @@ bool View::InitialGeometry(int width, int height, double scale) {
 }
 void View::SetOwner(Owner owner) {
   if (retired_ || owner == owner_) return;
+  ResetFrameClock();
   if (gpu_pool_ && owner.generation != owner_.generation)
     gpu_pool_->ResetCopier(media::CreateNativeGpuCopier(gpu_adapter_));
   if (owner.document != owner_.document) {
@@ -76,10 +79,19 @@ void View::SetOwner(Owner owner) {
   PopupState();
 }
 void View::Retire() {
+  ResetFrameClock();
   retired_ = true;
   pool_.Retire();
   if (gpu_pool_) gpu_pool_->Retire();
   browser_ = nullptr;
+}
+void View::ResetFrameClock() {
+  if (!frame_clock_) return;
+  if (browser_) {
+    auto host = AlloyBrowserHostImpl::FromBaseChecked(CefBrowserHostBase::FromBrowser(browser_));
+    if (host) host->SetAlloyGuestFrameClock(nullptr);
+  }
+  frame_clock_->Detach(); frame_clock_.reset();
 }
 bool View::Screen(CefScreenInfo& screen) const {
   screen.device_scale_factor = scale_;
@@ -247,6 +259,32 @@ void View::Call(const Owner& owner, const std::string& operation,
     } else {
       input_.Dispatch(owner, generation_, rect(), popup_visible_, popup_, browser_, std::move(input), clock_, std::move(receipt));
     }
+  } else if (operation == "presentation-timing") {
+    uint64_t timing[10] = {};
+    if (!started_ || !document_ready || !UnpackFields(payload, 10, &fields)) {
+      reply(ProviderResult::kFailed, {}); return;
+    }
+    for (unsigned i = 0; i < 10; ++i)
+      if (!ParseUnsigned(fields[i], &timing[i])) { reply(ProviderResult::kFailed, {}); return; }
+    PresentationTiming sample{timing[1], timing[2], timing[3], timing[4], timing[5],
+                              timing[6], timing[7], timing[8], timing[9]};
+    if (timing[0] != generation_ || !sample.Valid(clock_())) {
+      reply(ProviderResult::kFailed, {}); return;
+    }
+    if (!frame_clock_) frame_clock_ = std::make_shared<NativeFrameClock>(fps_, frame_slots_, reference_clock_,
+        [this](uint64_t epoch, bool phased, uint64_t begin, uint64_t interval, uint64_t budget) {
+      std::string body;
+      if (PackFields({std::to_string(generation_), std::to_string(epoch), phased ? "1" : "0",
+          std::to_string(begin), std::to_string(interval), std::to_string(budget)}, &body))
+        event_(owner_, "native-frame-clock", std::move(body));
+    });
+    if (!sample.clear() && !frame_clock_->attached()) {
+      auto host = AlloyBrowserHostImpl::FromBaseChecked(CefBrowserHostBase::FromBrowser(browser_));
+      if (!host || !host->SetAlloyGuestFrameClock(frame_clock_)) {
+        frame_clock_.reset(); reply(ProviderResult::kUnavailable, {}); return;
+      }
+    }
+    if (!frame_clock_->Update(sample)) { reply(ProviderResult::kFailed, {}); return; }
   } else if (operation == "start") {
     size_t stride = 0, bytes = 0;
     gfx::Size physical;
@@ -265,6 +303,7 @@ void View::Call(const Owner& owner, const std::string& operation,
       if (!gpu_pool_->Configure(values[0], values[1])) { gpu_pool_.reset(); reply(ProviderResult::kUnavailable, {}); return; }
     } else if (!pool_.Configure(values[0], values[1])) { reply(ProviderResult::kFailed, {}); return; }
     started_ = true;
+    frame_slots_ = values[0];
     byte_budget_ = values[1];
     Configured();
   } else if (operation == "configure") {
@@ -284,6 +323,7 @@ void View::Call(const Owner& owner, const std::string& operation,
       reply(ProviderResult::kFailed, {});
       return;
     }
+    ResetFrameClock();
     width_ = width; height_ = height; scale_ = static_cast<float>(scale); fps_ = values[3];
     next_gpu_frame_ = base::TimeTicks();
     ++generation_;

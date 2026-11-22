@@ -14,6 +14,7 @@
 #include "brave/alloy/guest/stream/lease.h"
 #include "brave/alloy/guest/media/gpu_lease.h"
 #include "brave/alloy/guest/stream/input.h"
+#include "brave/alloy/guest/stream/presentation_timing.h"
 #include "cef/include/alloy/alloy_guest_session.h"
 #include <atomic>
 
@@ -92,8 +93,37 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     original.document = document;
     return endpoint_.interact(Feature::kStream, original, "input", std::move(input));
   }
+  bool Timing(uint64_t document, uint64_t generation, const PresentationTiming& sample) {
+    if (!sample.Valid(std::numeric_limits<uint64_t>::max())) return false;
+    std::string payload;
+    if (!PackFields({std::to_string(generation), std::to_string(sample.epoch),
+        std::to_string(sample.reference), std::to_string(sample.ready), std::to_string(sample.selected),
+        std::to_string(sample.submitted), std::to_string(sample.latched), std::to_string(sample.presented),
+        std::to_string(sample.refresh_ns), std::to_string(sample.uncertainty)}, &payload)) return false;
+    std::optional<TimingCall> call;
+    uint64_t ticket = 0;
+    {
+      std::lock_guard lock(mutex_);
+      if (!started_ || retired_ || document != owner_.document || generation != generation_) return false;
+      call = timing_.Put(TimingCall{owner_, std::move(payload)});
+      if (call) ticket = ++timing_ticket_;
+    }
+    return !call || SendTiming(std::move(*call), ticket);
+  }
   void Event(Owner owner, std::string operation, std::string payload) override {
-    if (operation == "configured") {
+    if (operation == "native-frame-clock") {
+      std::vector<std::string> fields; uint64_t values[6] = {};
+      if (!UnpackFields(payload, 6, &fields)) { Unavailable(); return; }
+      for (unsigned i = 0; i < 6; ++i)
+        if (!ParseUnsigned(fields[i], &values[i])) { Unavailable(); return; }
+      if (values[2] > 1) { Unavailable(); return; }
+      std::lock_guard lock(mutex_);
+      if (retired_ || owner != owner_ || values[0] != generation_) return;
+      tasks_.push_back([this, epoch=values[1], phased=values[2]!=0, begin=values[3], interval=values[4], budget=values[5]] {
+        handler_->OnPresentationTiming(epoch, phased, begin, interval, budget);
+      });
+      cv_.notify_one();
+    } else if (operation == "configured") {
       std::vector<std::string> fields;
       uint64_t generation = 0;
       int width = 0, height = 0;
@@ -109,6 +139,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       std::lock_guard lock(mutex_);
       if (retired_ || owner != owner_ || generation <= generation_) return;
       generation_ = generation;
+      timing_.Reset(); ++timing_ticket_;
       tasks_.push_back([this, generation, width, height, scale] {
         handler_->OnConfigured(generation, width, height, scale);
       });
@@ -231,6 +262,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     {
       std::lock_guard lock(mutex_);
       if (Older(owner, owner_)) return;
+      if (owner != owner_) { timing_.Reset(); ++timing_ticket_; }
       owner_ = owner;
       for (auto found = windows_.begin(); found != windows_.end();) {
         if (found->second.owner != owner) {
@@ -260,6 +292,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       std::lock_guard lock(mutex_);
       if (retired_) return;
       retired_ = true;
+      timing_.Reset(); ++timing_ticket_;
       windows_.clear();
       pending.swap(pending_);
       cv_.notify_one();
@@ -270,6 +303,28 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     cv_.wait(lock, [this] { return done_; });
   }
  private:
+  struct TimingCall { Owner owner; std::string payload; };
+  bool SendTiming(TimingCall call, uint64_t ticket) {
+    std::weak_ptr<State> weak = shared_from_this();
+    const bool queued = endpoint_.owned_call(Feature::kStream, call.owner, "presentation-timing", std::move(call.payload),
+        [weak, ticket](ProviderResult result, uint64_t, std::string) {
+          if (auto self = weak.lock()) self->TimingComplete(ticket, result);
+        });
+    if (!queued) TimingComplete(ticket, ProviderResult::kFailed);
+    return queued;
+  }
+  void TimingComplete(uint64_t ticket, ProviderResult result) {
+    std::optional<TimingCall> next;
+    uint64_t next_ticket = 0;
+    {
+      std::lock_guard lock(mutex_);
+      if (retired_ || timing_ticket_ != ticket) return;
+      next = timing_.Complete();
+      if (next) next_ticket = ++timing_ticket_;
+    }
+    if (result != ProviderResult::kOk && result != ProviderResult::kCancelled) Unavailable();
+    if (next) SendTiming(std::move(*next), next_ticket);
+  }
   struct Window { Owner owner; bool announced; };
   bool DecideWindow(uint64_t id, bool allow, int width, int height, double scale,
                      CefRefPtr<AlloyGuestViewHandler> handler) {
@@ -417,6 +472,8 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   uint64_t budget_ = 0, bytes_ = 0, generation_ = 0;
   uint64_t last_resource_ = 0, last_announcement_ = 0;
   Owner owner_;
+  TimingMailbox<TimingCall> timing_;
+  uint64_t timing_ticket_ = 0;
   CefRefPtr<AlloyGuestStreamHandler> handler_;
   std::deque<std::function<void()>> tasks_;
   std::map<uint64_t, Pending> pending_;
@@ -438,6 +495,12 @@ class Client final : public AlloyGuestStream {
     if (!PackFields({std::to_string(width), std::to_string(height),
                      base::NumberToString(scale), std::to_string(fps)}, &payload)) return false;
     return state_->Call("configure", std::move(payload));
+  }
+  bool ReportPresentationFeedback(uint64_t document, uint64_t generation, uint64_t epoch,
+      uint64_t reference, uint64_t ready, uint64_t selected, uint64_t submitted,
+      uint64_t latched, uint64_t presented, uint32_t refresh_ns, uint64_t uncertainty) override {
+    return state_->Timing(document, generation,
+        PresentationTiming{epoch, reference, ready, selected, submitted, latched, presented, refresh_ns, uncertainty});
   }
   uint64_t SendPointer(const CefString& source, uint64_t document, uint64_t generation,
       uint64_t surface, int x, int y, const CefString& action, int button, int clicks,

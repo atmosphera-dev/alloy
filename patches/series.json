@@ -1197,6 +1197,11 @@
       "patch": "cef/0151-guest-source-time-and-pcm.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0152-guest-presentation-clock.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

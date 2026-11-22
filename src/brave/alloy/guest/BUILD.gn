@@ -14,6 +14,7 @@ _implementation = [
   "stream/frame_info.h",
   "stream/lease.h", "stream/lease.cc", "stream/stream_client.h", "stream/stream_client.cc",
   "stream/view.h", "stream/view.cc",
+  "stream/presentation_timing.h", "stream/native_frame_clock.h",
   "session/view_adoption.h", "stream/input.h", "stream/input.cc",
   "stream/interaction.h", "stream/interaction.cc", "stream/popup.h", "stream/popup.cc",
   "protocol/session.cc", "protocol/session.h", "protocol/wire.h",
@@ -106,6 +107,9 @@ _implementation = [
   "//cef/libcef/browser/download_manager_delegate_impl.cc",
   "//cef/libcef/browser/osr/alloy_guest_drag_sequence.h",
   "//cef/libcef/browser/osr/browser_platform_delegate_osr.h",
+  "//cef/libcef/browser/browser_platform_delegate.h",
+  "//cef/libcef/browser/osr/render_widget_host_view_osr.h",
+  "//cef/libcef/browser/osr/render_widget_host_view_osr.cc",
   "//cef/libcef/browser/osr/browser_platform_delegate_osr.cc",
   "//content/browser/renderer_host/alloy_guest_clipboard.h",
   "//content/browser/renderer_host/alloy_guest_clipboard.cc",
@@ -249,7 +253,7 @@ test("alloy_guest_gpu_lease_unittests") {
 }
 
 test("alloy_guest_stream_unittests") {
-  sources = [ "stream/stream_unittest.cc" ]
+  sources = [ "stream/stream_unittest.cc", "stream/native_frame_clock_unittest.cc" ]
   deps = [ ":foundation", "stream", "stream:resources", "//base/test:run_all_unittests",
            "//base/test:test_support", "//testing/gtest" ]
 }

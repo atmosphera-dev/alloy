@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <poll.h>
 #include <pulse/error.h>
 #include <spawn.h>
 #include <fcntl.h>
@@ -125,9 +126,10 @@ bool Wait(pid_t pid) {
 }
 class Player::State {
  public:
-  bool Start(std::string root, std::function<uint64_t()> clock, Report report, uint64_t delay_us, bool wayland_window) {
+  bool Start(std::string root, std::function<uint64_t()> clock, Report report, uint64_t delay_us, bool wayland_window, Timing timing) {
     if (started_ || !std::filesystem::create_directories(root)) return false;
     root_ = std::move(root); now_ = std::move(clock); report_ = std::move(report);
+    timing_ = std::move(timing);
     configured_audio_delay_us_ = delay_us;
     wayland_window_ = wayland_window;
     report_("audio-delay", ",\"microseconds\":" + std::to_string(delay_us) +
@@ -168,7 +170,19 @@ class Player::State {
     {
       std::lock_guard lock(mutex_);
       auto ready = std::make_shared<alloy::reference::Picture>(picture);
+      timing_document_ = picture.GetDocumentId(); timing_geometry_ = picture.GetGeneration();
       ready->ready_app_us = now_();
+      if (timing_) {
+        if (auto gpu = picture.frame->GetGpuBuffer()) {
+          const int fence = gpu->CopyAcquireFence();
+          if (fence >= 0) {
+            pollfd descriptor{fence, POLLIN, 0};
+            if (poll(&descriptor, 1, 0) > 0 && (descriptor.revents & POLLIN))
+              ready->acquire_ready_app_us = now_();
+            close(fence);
+          }
+        }
+      }
       display_frames_.push_back(ready);
       // Source-latch backpressure cannot pin every engine credit when a window
       // is hidden. Retire only pictures superseded by another already-due
@@ -208,7 +222,14 @@ class Player::State {
   }
   void Clock(int64_t offset, uint64_t uncertainty, uint64_t generation) {
     if (!generation) return;
-    std::lock_guard lock(mutex_); offset_ = offset; uncertainty_ = uncertainty; clock_ready_ = true;
+    PresentationTiming clear;
+    {
+      std::lock_guard lock(mutex_);
+      if (clock_generation_ && generation != clock_generation_) clear = ClearTiming();
+      clock_generation_ = generation;
+      offset_ = offset; uncertainty_ = uncertainty; clock_ready_ = true;
+    }
+    if (timing_ && clear.document) timing_(clear);
     cv_.notify_all();
     window_.Wake();
   }
@@ -271,6 +292,14 @@ class Player::State {
   void Fail(const char* reason) {
     if (!failed_.exchange(true)) report_("player-error", ",\"reason\":\"" + std::string(reason) + "\"");
     cv_.notify_all();
+  }
+  // Caller holds mutex_. A clear retires the old epoch; new observations always
+  // use its successor. It contains copied identity only, never a picture lease.
+  PresentationTiming ClearTiming() {
+    PresentationTiming sample;
+    sample.document = timing_document_; sample.generation = timing_geometry_;
+    sample.epoch = timing_epoch_++;
+    return sample;
   }
   static std::string PlaybackSink() {
     const char* selected = getenv("PULSE_SINK");
@@ -610,11 +639,14 @@ class Player::State {
       }
       picture->stride = front->GetStride(); picture->reference_us = front->GetReferenceTimeUs();
       picture->ready_app_us = front->ready_app_us;
+      picture->acquire_ready_app_us = front->acquire_ready_app_us;
+      picture->document = front->GetDocumentId(); picture->generation = front->GetGeneration();
       picture->selected_app_us = selection_started;
       picture->selected_reference_us = selection_reference;
       picture->next_due_app_us = next_due;
       {
         std::lock_guard lock(mutex_);
+        picture->clock_generation = clock_generation_;
         const auto reference_app = AudioWriteWait(picture->reference_us, 0, offset_, uncertainty_, 0);
         picture->reference_app_us = std::max<int64_t>(0, reference_app);
       }
@@ -630,6 +662,7 @@ class Player::State {
     uint64_t previous_reference = 0;
     auto presented = [this, &previous_reference](const WindowPicture& picture, const WindowPresentation& feedback) {
       uint64_t latency, audio_delay;
+      PresentationTiming timing;
       {
         std::lock_guard lock(mutex_);
         if (picture.reference_us != previous_reference)
@@ -637,12 +670,34 @@ class Player::State {
         previous_reference = picture.reference_us;
         latency = picture_latency_.delay_us();
         audio_delay = configured_audio_delay_us_ ? configured_audio_delay_us_ : latency;
+        if (timing_ && feedback.stable && feedback.source_update && feedback.latched_app_us &&
+            picture.clock_generation == clock_generation_ && picture.document == timing_document_ &&
+            picture.generation == timing_geometry_) {
+          auto mapped = [this](uint64_t value) { return PresentationReference(value, offset_, 0); };
+          timing = {picture.document, picture.generation, timing_epoch_, picture.reference_us,
+              mapped(std::max(picture.ready_app_us, feedback.acquired_app_us)),
+              mapped(std::max(picture.selected_app_us, feedback.acquired_app_us)),
+              mapped(feedback.submitted_app_us), mapped(feedback.latched_app_us),
+              mapped(feedback.app_us), feedback.refresh_ns, 0};
+          // Use the selector's actual margin, including output phase variation
+          // and both clock mappings, rather than an independent phase offset.
+          if (timing.presented >= picture.selected_reference_us)
+            timing.uncertainty = timing.presented - picture.selected_reference_us;
+          if (static_cast<__int128>(timing.uncertainty) * 1000 >= timing.refresh_ns)
+            timing = ClearTiming();
+        }
       }
+      if (timing_ && timing.document) timing_(timing);
       cv_.notify_all();
       auto metadata = picture; metadata.pixels.reset(); metadata.gpu.reset();
       native_presentations_.push_back({std::move(metadata), feedback, latency, audio_delay});
     };
-    if (!window_.Run(root_, now_, select, presented, report_, [this] { return stopping_ || failed_; }))
+    auto reset = [this] {
+      PresentationTiming clear;
+      { std::lock_guard lock(mutex_); clear = ClearTiming(); }
+      if (timing_ && clear.document) timing_(clear);
+    };
+    if (!window_.Run(root_, now_, select, presented, report_, [this] { return stopping_ || failed_; }, reset))
       Fail("native-wayland-presentation");
   }
   void RecordAudio() {
@@ -771,6 +826,8 @@ class Player::State {
   std::string root_;
   std::function<uint64_t()> now_;
   Report report_;
+  Timing timing_;
+  uint64_t timing_epoch_ = 1, timing_document_ = 0, timing_geometry_ = 0, clock_generation_ = 0;
   int video_pipe_ = -1;
   pid_t encoder_ = -1;
   bool clock_ready_ = false, source_stopped_ = false;
@@ -813,10 +870,10 @@ class Player::State {
 };
 Player::Player() = default;
 Player::~Player() = default;
-bool Player::Start(std::string root, std::function<uint64_t()> clock, Report report, uint64_t delay_us, bool wayland_window) {
+bool Player::Start(std::string root, std::function<uint64_t()> clock, Report report, uint64_t delay_us, bool wayland_window, Timing timing) {
   if (GetState()) return false;
   auto state = std::make_shared<State>();
-  if (!state->Start(std::move(root), std::move(clock), std::move(report), delay_us, wayland_window)) return false;
+  if (!state->Start(std::move(root), std::move(clock), std::move(report), delay_us, wayland_window, std::move(timing))) return false;
   {
     std::lock_guard lock(state_mutex_);
     // Samples can precede Start or arrive while native device setup blocks.

@@ -53,8 +53,9 @@ class WaylandWindow::State {
     if (wake_ >= 0) close(wake_);
   }
   bool Run(const std::string& root, Clock clock, Select select, Presented presented,
-           Report report, std::function<bool()> stop) {
+           Report report, std::function<bool()> stop, std::function<void()> timing_reset) {
     clock_ = std::move(clock); report_ = std::move(report); presented_ = std::move(presented);
+    timing_reset_ = std::move(timing_reset);
     log_.open(root + "/display.jsonl");
     if (!log_ || wake_ < 0) return false;
     display_ = wl_display_connect(nullptr);
@@ -67,6 +68,13 @@ class WaylandWindow::State {
     const uint64_t startup = clock_();
     while (!stop() && !failed_) {
       if (!Pump()) { failed_ = true; break; }
+      // Same stopped-output criterion as media/visibility.py, applied by the
+      // native output owner. It clears phase only; source/audio/recording run on.
+      const auto now = clock_();
+      if (!timing_stopped_ && last_feedback_ &&
+          (now - last_feedback_ > 250000 || (last_callback_ && now - last_callback_ > 250000))) {
+        ResetTiming(); timing_stopped_ = true;
+      }
       if (!surface_ && compositor_ && shell_ && shm_ && presentation_ && clock_ready_) {
         surface_ = wl_compositor_create_surface(compositor_);
         static const wl_surface_listener surface_listener = [] {
@@ -97,6 +105,7 @@ class WaylandWindow::State {
         if (ready < 0 || (fence.revents & (POLLERR | POLLNVAL))) { failed_ = true; break; }
         if (!ready || !(fence.revents & POLLIN)) { prepared_picture_ = picture; next_due_ = 0; continue; }
         prepared_picture_.reset();
+        acquired_ = clock_();
       }
       // A callback requests the next pacing opportunity, not permission to
       // publish source changes. A picture can become due after that callback
@@ -158,10 +167,13 @@ class WaylandWindow::State {
     uint32_t output = 0;
     bool callback_pending = false;
     bool source_update = false;
+    uint64_t acquired = 0, latched = 0, output_epoch = 0;
   };
   static std::string Identity(const Pending& pending) {
     return ",\"commit\":" + std::to_string(pending.commit) +
         ",\"submitted_app_us\":" + std::to_string(pending.submitted) +
+        ",\"acquired_app_us\":" + std::to_string(pending.acquired) +
+        ",\"latched_app_us\":" + std::to_string(pending.latched) +
         ",\"selected_app_us\":" + std::to_string(pending.picture.selected_app_us) +
         ",\"selected_reference_us\":" + std::to_string(pending.picture.selected_reference_us) +
         ",\"callback_pending\":" + (pending.callback_pending ? "true" : "false") +
@@ -212,6 +224,7 @@ class WaylandWindow::State {
     auto& s = *static_cast<State*>(data);
     auto found = s.outputs_.find(id);
     if (found != s.outputs_.end()) {
+      s.ResetTiming();
       s.Emit("output-removed", ",\"output\":" + std::to_string(id));
       wl_output_destroy(found->second->proxy); s.outputs_.erase(found);
     }
@@ -245,7 +258,7 @@ class WaylandWindow::State {
   static void Enter(void* data, wl_surface*, wl_output* output) { static_cast<State*>(data)->SurfaceOutput("surface-enter", output); }
   static void Leave(void* data, wl_surface*, wl_output* output) { static_cast<State*>(data)->SurfaceOutput("surface-leave", output); }
   void SurfaceOutput(const char* kind, wl_output* proxy) {
-    phase_.Reset();
+    ResetTiming();
     for (auto& [id, output] : outputs_)
       if (output->proxy == proxy) Emit(kind, ",\"output\":" + std::to_string(id));
   }
@@ -296,7 +309,7 @@ class WaylandWindow::State {
     s.Emit("frame-callback", ",\"commit\":" + std::to_string(s.callback_commit_) + ",\"callback_ms\":" + std::to_string(time));
     wl_callback_destroy(callback); s.callback_ = nullptr;
   }
-  void Latched(uint32_t time) {
+  uint64_t Latched(uint32_t time) {
     const auto received = clock_();
     timespec sample{};
     if (!clock_gettime(CLOCK_MONOTONIC, &sample)) {
@@ -306,12 +319,18 @@ class WaylandWindow::State {
       // those 32 bits and retain the lower bound of their 1 ms resolution.
       // Another compositor's incompatible timestamp base cannot underflow us.
       const uint64_t age_us = elapsed_ms * 1000 + server_us % 1000 + 1;
-      if (age_us < received) phase_.Latched(received - age_us);
+      if (age_us < received) {
+        phase_.Latched(received - age_us);
+        return received - age_us;
+      }
     }
+    return 0;
   }
   static void SourceFrame(void* data, wl_callback* callback, uint32_t time) {
     auto& s = *static_cast<State*>(data);
-    s.Latched(time);
+    const auto latch = s.Latched(time);
+    for (auto& [proxy, pending] : s.feedback_)
+      if (pending->commit == s.source_commit_) pending->latched = latch;
     s.Emit("source-latched", ",\"commit\":" + std::to_string(s.source_commit_) + ",\"callback_ms\":" + std::to_string(time));
     wl_callback_destroy(callback); s.source_callback_ = nullptr;
   }
@@ -332,6 +351,15 @@ class WaylandWindow::State {
     if (mapped <= 0 || ns >= 1000000000) { s.failed_ = true; return; }
     WindowPresentation result{pending.commit, static_cast<uint64_t>(mapped), raw, refresh, flags,
         (uint64_t{seq_hi} << 32) | seq_lo, (after - before + 1) / 2 + 1};
+    result.acquired_app_us = pending.acquired; result.submitted_app_us = pending.submitted;
+    result.latched_app_us = pending.latched; result.output_epoch = pending.output_epoch;
+    result.source_update = pending.source_update;
+    result.stable = pending.output && refresh && (flags & WP_PRESENTATION_FEEDBACK_KIND_VSYNC);
+    if (!result.stable || (s.feedback_output_ &&
+        (s.feedback_output_ != pending.output || s.feedback_refresh_ != refresh))) s.ResetTiming();
+    result.stable = result.stable && pending.output_epoch == s.output_epoch_;
+    s.feedback_output_ = pending.output; s.feedback_refresh_ = refresh;
+    s.last_feedback_ = after; s.timing_stopped_ = false;
     s.phase_.Observe(result.app_us, refresh, result.sequence, pending.output,
         result.mapping_uncertainty_us, flags & WP_PRESENTATION_FEEDBACK_KIND_VSYNC);
     s.Emit("presentation-feedback", Identity(pending) + ",\"presented_app_us\":" + std::to_string(result.app_us) +
@@ -351,6 +379,10 @@ class WaylandWindow::State {
     auto& pending = *static_cast<Pending*>(data); auto& s = *pending.owner;
     s.Emit("presentation-discarded", Identity(pending));
     wp_presentation_feedback_destroy(proxy); s.feedback_.erase(proxy);
+  }
+  void ResetTiming() {
+    phase_.Reset(); ++output_epoch_;
+    if (timing_reset_) timing_reset_();
   }
   void Free(Buffer& buffer) {
     if (buffer.gpu) CompleteGpu(buffer);
@@ -427,6 +459,9 @@ class WaylandWindow::State {
     auto pending = std::make_unique<Pending>(Pending{this, ++commit_, clock_(), *picture});
     pending->callback_pending = callback_ != nullptr;
     pending->source_update = !repaint;
+    pending->acquired = picture->gpu ?
+        (picture->acquire_ready_app_us ? picture->acquire_ready_app_us : acquired_) : picture->ready_app_us;
+    pending->output_epoch = output_epoch_;
     pending->picture.pixels.reset();
     pending->picture.gpu.reset();
     auto* feedback = wp_presentation_feedback(presentation_, surface_);
@@ -481,6 +516,7 @@ class WaylandWindow::State {
   Clock clock_;
   Report report_;
   Presented presented_;
+  std::function<void()> timing_reset_;
   std::ofstream log_;
   wl_display* display_ = nullptr;
   wl_registry* registry_ = nullptr;
@@ -502,6 +538,9 @@ class WaylandWindow::State {
   int width_ = 960, height_ = 540;
   uint64_t commit_ = 0, callback_commit_ = 0, last_callback_ = 0;
   uint64_t source_commit_ = 0;
+  uint64_t acquired_ = 0, output_epoch_ = 1, last_feedback_ = 0;
+  uint32_t feedback_output_ = 0, feedback_refresh_ = 0;
+  bool timing_stopped_ = false;
   const int wake_;
   uint64_t next_due_ = 0;
   PresentationClock phase_;
@@ -520,7 +559,7 @@ WaylandWindow::WaylandWindow() : state_(std::make_unique<State>()) {}
 WaylandWindow::~WaylandWindow() = default;
 void WaylandWindow::Wake() { state_->Wake(); }
 bool WaylandWindow::Run(const std::string& root, Clock clock, Select select, Presented presented,
-                        Report report, std::function<bool()> stop) {
-  return state_->Run(root, std::move(clock), std::move(select), std::move(presented), std::move(report), std::move(stop));
+                        Report report, std::function<bool()> stop, std::function<void()> timing_reset) {
+  return state_->Run(root, std::move(clock), std::move(select), std::move(presented), std::move(report), std::move(stop), std::move(timing_reset));
 }
 }  // namespace alloy::reference

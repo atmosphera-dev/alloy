@@ -68,7 +68,8 @@ def main():
     source = generate(work / 'support/m4/ark-fixture', 3620)
     shutil.copy2(source, fixtures / 'source.mp4')
     shutil.copy2(source.with_suffix('.json'), fixtures / 'source.json')
-    shutil.copy2(repo / 'tools/guest_test_support/media/player.html', fixtures / 'player.html')
+    for name in ('player.html', 'interactive.html'):
+        shutil.copy2(repo / 'tools/guest_test_support/media' / name, fixtures / name)
     support = destination / 'support'
     support.mkdir()
     shutil.copy2(repo / 'tools/ark_media_test.py', support / 'ark_media_test.py')

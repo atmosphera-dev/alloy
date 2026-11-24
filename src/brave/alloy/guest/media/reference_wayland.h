@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #ifndef BRAVE_ALLOY_GUEST_MEDIA_REFERENCE_WAYLAND_H_
 #define BRAVE_ALLOY_GUEST_MEDIA_REFERENCE_WAYLAND_H_
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -31,6 +32,7 @@ struct WindowPicture {
   uint64_t selected_app_us = 0, selected_reference_us = 0;
   uint64_t next_due_app_us = 0;
   uint64_t reference_app_us = 0;
+  std::shared_ptr<std::atomic<uint64_t>> click_marker;
   std::string fields;
   std::function<std::string()> identity_fields;
   std::string Fields() const { return fields + (identity_fields ? identity_fields() : ""); }
@@ -43,6 +45,22 @@ struct WindowPresentation {
   uint64_t output_epoch = 0;
   bool source_update = false, stable = false;
 };
+// References are the displayed view, not the compositor's window geometry.
+struct WindowInput {
+  enum Kind { kMove, kLeave, kButton, kWheel, kFocus, kKeymap, kKey, kModifiers };
+  Kind kind;
+  uint64_t document = 0, generation = 0, captured = 0;
+  int x = 0, y = 0, dx = 0, dy = 0;
+  uint32_t code = 0, state = 0, latched = 0, locked = 0, group = 0;
+  int fd = -1;
+};
+struct InteractiveWindow {
+  bool local_page = false;
+  std::function<uint64_t(const WindowInput&)> input;
+  std::function<uint64_t(uint64_t)> dispatch_time;
+  std::function<void(void*, int, int, const std::string&)> draw;
+  std::atomic<uint64_t> inspect_until{0};
+};
 class WaylandWindow {
  public:
   using Clock = std::function<uint64_t()>;
@@ -53,7 +71,8 @@ class WaylandWindow {
   ~WaylandWindow();
   void Wake();
   bool Run(const std::string& root, Clock clock, Select select, Presented presented,
-           Report report, std::function<bool()> stop, std::function<void()> timing_reset = {});
+           Report report, std::function<bool()> stop, std::function<void()> timing_reset = {},
+           std::shared_ptr<InteractiveWindow> interactive = {});
  private:
   class State;
   std::unique_ptr<State> state_;

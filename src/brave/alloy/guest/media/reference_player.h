@@ -11,6 +11,7 @@
 #include "include/alloy/alloy_guest_stream.h"
 #include "brave/alloy/guest/media/reference_picture.h"
 namespace alloy::reference {
+struct InteractiveWindow;
 struct PictureCode { bool valid; uint32_t number; bool flash; bool response; uint64_t content_hash; };
 PictureCode Inspect(int width, int height, size_t stride,
                      const std::function<size_t(void*, size_t, size_t)>& read);
@@ -33,7 +34,8 @@ class Player {
   Player();
   ~Player();
   bool Start(std::string root, std::function<uint64_t()> app_clock, Report report,
-              uint64_t audio_delay_us = 0, bool wayland_window = false, Timing timing = {});
+              uint64_t audio_delay_us = 0, bool wayland_window = false, Timing timing = {},
+              std::shared_ptr<InteractiveWindow> interactive = {});
   void Picture(const alloy::reference::Picture& picture);
   void Audio(CefRefPtr<AlloyGuestAudioPacket> packet);
   void Clock(int64_t offset, uint64_t uncertainty, uint64_t generation);

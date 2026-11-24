@@ -277,6 +277,19 @@ print('OWNED_DESCENDANTS_REAPED')
              contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(runner.main(['--bundle', str(self.root), '--dry-run']), 0)
 
+    def test_interactive_dispatches_without_running_acceptance(self):
+        self.bundle()
+        session = dict(wayland_display='wayland-0', xdg_runtime_dir='/run/user/1000')
+        for args, url in ((['--interactive'], ''), (['--interactive', 'https://example.com/'], 'https://example.com/')):
+            with self.subTest(args=args), \
+                 mock.patch.object(runner, 'wayland_session', return_value=session), \
+                 mock.patch.object(runner, 'interactive_session', return_value=0) as interactive, \
+                 mock.patch.object(runner, 'run_stage') as stage:
+                self.assertEqual(runner.main(['--bundle', str(self.root), *args]), 0)
+            stage.assert_not_called()
+            interactive.assert_called_once()
+            self.assertEqual(interactive.call_args.args[2:], (url, False, session))
+
     def test_checksum_failure_stops_before_execution(self):
         self.bundle()
         (self.root / 'runtime/libcef.so').write_text('different')

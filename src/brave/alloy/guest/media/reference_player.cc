@@ -123,15 +123,38 @@ bool Wait(pid_t pid) {
   while (waitpid(pid, &status, 0) < 0) { if (errno != EINTR) return false; }
   return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
+// The default page writes its pointer-down ordinal and coordinates in three
+// opaque pixels. Decode only the immutable frame, never a live DOM query.
+uint64_t ClickMarker(const Picture& picture) {
+  uint8_t pixel[3][4]{};
+  if (picture.GetWidth() < 24 || picture.GetHeight() < 4) return 1;
+  for (int i = 0; i < 3; ++i)
+    if (picture.ReadPixels(pixel[i], 4, 2 * picture.GetStride() + (i * 8 + 4) * 4) != 4) return 1;
+  if (pixel[0][0] != 61 || pixel[0][1] != 117 || pixel[0][2] != 181) return 1;
+  return (1ULL << 48) | (uint64_t(pixel[2][0]) << 40) | (uint64_t(pixel[2][1]) << 32) |
+      (uint64_t(pixel[2][2]) << 24) | (uint64_t(pixel[1][0]) << 16) |
+      (uint64_t(pixel[1][1]) << 8) | uint64_t(pixel[1][2]);
+}
 }
 class Player::State {
  public:
-  bool Start(std::string root, std::function<uint64_t()> clock, Report report, uint64_t delay_us, bool wayland_window, Timing timing) {
+  bool Start(std::string root, std::function<uint64_t()> clock, Report report, uint64_t delay_us,
+             bool wayland_window, Timing timing, std::shared_ptr<InteractiveWindow> interactive) {
     if (started_ || !std::filesystem::create_directories(root)) return false;
     root_ = std::move(root); now_ = std::move(clock); report_ = std::move(report);
     timing_ = std::move(timing);
     configured_audio_delay_us_ = delay_us;
     wayland_window_ = wayland_window;
+    interactive_ = std::move(interactive);
+    if (interactive_) {
+      started_ = true;
+      playback_thread_ = std::thread([this] { Playback(); });
+      renderer_thread_ = std::thread([this] { RenderWindow(); });
+      if (interactive_->local_page) readback_thread_ = std::thread([this] { Readback(); });
+      std::unique_lock lock(mutex_);
+      cv_.wait(lock, [this] { return playback_prepared_ || failed_; });
+      return playback_prepared_ && !failed_;
+    }
     report_("audio-delay", ",\"microseconds\":" + std::to_string(delay_us) +
         ",\"mode\":\"" + (delay_us ? "explicit-audio-only" : "measured-picture-path") + "\"");
     presented_.open(root_ + "/presented.jsonl"); recorded_.open(root_ + "/recorded.jsonl");
@@ -183,6 +206,14 @@ class Player::State {
           }
         }
       }
+      if (interactive_ && interactive_->local_page && ready->ready_app_us <= interactive_->inspect_until) {
+        if (ready->readback && readback_frames_.size() < 3) {
+          ready->click_marker = std::make_shared<std::atomic<uint64_t>>(0);
+          readback_frames_.push_back(ready);
+        } else if (!ready->readback) {
+          ready->click_marker = std::make_shared<std::atomic<uint64_t>>(ClickMarker(*ready));
+        }
+      }
       display_frames_.push_back(ready);
       // Source-latch backpressure cannot pin every engine credit when a window
       // is hidden. Retire only pictures superseded by another already-due
@@ -193,7 +224,9 @@ class Player::State {
       }
       // These are the reference app's recorder credits, not an engine quota.
       // The remaining negotiated slots keep presentation independent of a slow encoder.
-      if (recorder_queued_ < 8) {
+      if (interactive_) {
+        // Display owns the source; marker inspection retains at most three queued leases.
+      } else if (recorder_queued_ < 8) {
         ++recorder_queued_;
         if (!ready->pixels && ready->readback) readback_frames_.push_back(std::move(ready));
         else record_frames_.push_back(std::move(ready));
@@ -214,7 +247,9 @@ class Player::State {
       std::lock_guard lock(mutex_);
       if (!audio_base_) audio_base_ = packet->GetReferenceTimeUs();
       if (!output_lost_) play_audio_.push_back({packet, now_()});
-      if (record_audio_.size() < 32) record_audio_.push_back(packet);
+      if (interactive_) {
+        // Interactive mode plays audio but makes no recording.
+      } else if (record_audio_.size() < 32) record_audio_.push_back(packet);
       else { ++audio_gaps_; gap = true; }
     }
     if (gap) report_("recorder-gap", ",\"kind\":\"audio\"");
@@ -243,6 +278,12 @@ class Player::State {
   bool Finish() {
     if (!started_) return false;
     stopping_ = true; cv_.notify_all(); window_.Wake();
+    if (interactive_) {
+      playback_thread_.join(); renderer_thread_.join();
+      if (readback_thread_.joinable()) readback_thread_.join();
+      started_ = false;
+      return !failed_ && !output_lost_;
+    }
     playback_thread_.join(); monitor_thread_.join(); audio_thread_.join();
     renderer_thread_.join(); readback_thread_.join(); recorder_thread_.join();
     WritePlaybackObservations();
@@ -308,7 +349,7 @@ class Player::State {
   bool AudioObservation(const AudioDevice::Observation& value, bool monitor) {
     auto& observations = monitor ? monitor_clock_ : playback_clock_;
     auto& previous = monitor ? last_monitor_clock_ : last_playback_clock_;
-    if (value.status != previous.status) {
+    if (!interactive_ && value.status != previous.status) {
       if (previous.app_us && previous.status == AudioDevice::Status::kReady) observations.push_back(previous);
       observations.push_back(value);
     }
@@ -404,7 +445,8 @@ class Player::State {
           std::unique_lock lock(mutex_);
           if (failed_) break;
           if (!clock_ready_) {
-            cv_.wait(lock, [this] { return clock_ready_ || failed_; });
+            cv_.wait(lock, [this] { return clock_ready_ || failed_ || stopping_; });
+            if (!clock_ready_) break;
             continue;
           }
           const auto delay = configured_audio_delay_us_ ? configured_audio_delay_us_ : picture_latency_.delay_us();
@@ -445,7 +487,7 @@ class Player::State {
       // Evidence must not perform formatting or filesystem I/O on the device
       // deadline. Keep values only, with no packet leases; serialize after the
       // native stream has drained, like deferred native presentation identity.
-      playback_observations_.push_back({at, end, static_cast<uint64_t>(latency), arrival, dequeued,
+      if (!interactive_) playback_observations_.push_back({at, end, static_cast<uint64_t>(latency), arrival, dequeued,
           wait_started, write_started, write_done, queued_packets, silence, triggered,
           packet ? packet->GetSequence() : 0, packet ? packet->GetReferenceTimeUs() : 0, before, after});
       cv_.notify_all();
@@ -640,6 +682,7 @@ class Player::State {
       picture->stride = front->GetStride(); picture->reference_us = front->GetReferenceTimeUs();
       picture->ready_app_us = front->ready_app_us;
       picture->acquire_ready_app_us = front->acquire_ready_app_us;
+      picture->click_marker = front->click_marker;
       picture->document = front->GetDocumentId(); picture->generation = front->GetGeneration();
       picture->selected_app_us = selection_started;
       picture->selected_reference_us = selection_reference;
@@ -656,7 +699,7 @@ class Player::State {
           ",\"document\":" + std::to_string(front->GetDocumentId()) +
           ",\"generation\":" + std::to_string(front->GetGeneration()) +
           ",\"picture_sequence\":" + std::to_string(front->frame->GetSequence());
-      if (!direct_gpu) picture->fields += PictureCodeFields(Inspect(*front));
+      if (!interactive_ && !direct_gpu) picture->fields += PictureCodeFields(Inspect(*front));
       selected = std::move(picture); return selected;
     };
     uint64_t previous_reference = 0;
@@ -689,6 +732,7 @@ class Player::State {
       }
       if (timing_ && timing.document) timing_(timing);
       cv_.notify_all();
+      if (interactive_) return;
       auto metadata = picture; metadata.pixels.reset(); metadata.gpu.reset();
       native_presentations_.push_back({std::move(metadata), feedback, latency, audio_delay});
     };
@@ -697,7 +741,7 @@ class Player::State {
       { std::lock_guard lock(mutex_); clear = ClearTiming(); }
       if (timing_ && clear.document) timing_(clear);
     };
-    if (!window_.Run(root_, now_, select, presented, report_, [this] { return stopping_ || failed_; }, reset))
+    if (!window_.Run(root_, now_, select, presented, report_, [this] { return stopping_ || failed_; }, reset, interactive_))
       Fail("native-wayland-presentation");
   }
   void RecordAudio() {
@@ -750,6 +794,11 @@ class Player::State {
       auto snapshot = std::make_shared<alloy::reference::Picture>(*raw);
       snapshot->pixels = snapshot->readback(snapshot->frame);
       snapshot->readback_ready_app_us = now_();
+      if (interactive_) {
+        raw->click_marker->store(snapshot->pixels ? ClickMarker(*snapshot) : 1);
+        window_.Wake();
+        continue;
+      }
       if (!snapshot->pixels) { Fail("recorder-gpu-readback"); break; }
       if (snapshot->on_readback) snapshot->on_readback(*snapshot);
       // Encoder backlog retains only CPU bytes/metadata, not engine GPU slots.
@@ -827,6 +876,7 @@ class Player::State {
   std::function<uint64_t()> now_;
   Report report_;
   Timing timing_;
+  std::shared_ptr<InteractiveWindow> interactive_;
   uint64_t timing_epoch_ = 1, timing_document_ = 0, timing_geometry_ = 0, clock_generation_ = 0;
   int video_pipe_ = -1;
   pid_t encoder_ = -1;
@@ -870,10 +920,12 @@ class Player::State {
 };
 Player::Player() = default;
 Player::~Player() = default;
-bool Player::Start(std::string root, std::function<uint64_t()> clock, Report report, uint64_t delay_us, bool wayland_window, Timing timing) {
+bool Player::Start(std::string root, std::function<uint64_t()> clock, Report report, uint64_t delay_us,
+                   bool wayland_window, Timing timing, std::shared_ptr<InteractiveWindow> interactive) {
   if (GetState()) return false;
   auto state = std::make_shared<State>();
-  if (!state->Start(std::move(root), std::move(clock), std::move(report), delay_us, wayland_window, std::move(timing))) return false;
+  if (!state->Start(std::move(root), std::move(clock), std::move(report), delay_us, wayland_window,
+                    std::move(timing), std::move(interactive))) return false;
   {
     std::lock_guard lock(state_mutex_);
     // Samples can precede Start or arrive while native device setup blocks.

@@ -3,12 +3,15 @@
 #include "brave/alloy/guest/media/reference_wayland.h"
 #include "brave/alloy/guest/media/reference_timeline.h"
 #include <algorithm>
+#include <cmath>
 #include <cerrno>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <set>
 #include <linux/dma-buf.h>
+#include <linux/input-event-codes.h>
 #include <sys/ioctl.h>
 #include <poll.h>
 #include <sys/mman.h>
@@ -33,6 +36,15 @@ class WaylandWindow::State {
     if (wake_ >= 0) { const auto ignored = write(wake_, &value, sizeof(value)); (void)ignored; }
   }
   ~State() {
+    if (pointer_) wl_pointer_destroy(pointer_);
+    if (keyboard_) wl_keyboard_destroy(keyboard_);
+    if (seat_) wl_seat_destroy(seat_);
+    if (hud_role_) wl_subsurface_destroy(hud_role_);
+    if (hud_) wl_surface_destroy(hud_);
+    if (cursor_) wl_surface_destroy(cursor_);
+    if (cursor_buffer_) Free(*cursor_buffer_);
+    if (subcompositor_) wl_subcompositor_destroy(subcompositor_);
+    for (auto& slot : hud_buffers_) Free(*slot);
     for (auto& [proxy, pending] : feedback_) wp_presentation_feedback_destroy(proxy);
     if (callback_) wl_callback_destroy(callback_);
     if (source_callback_) wl_callback_destroy(source_callback_);
@@ -53,11 +65,13 @@ class WaylandWindow::State {
     if (wake_ >= 0) close(wake_);
   }
   bool Run(const std::string& root, Clock clock, Select select, Presented presented,
-           Report report, std::function<bool()> stop, std::function<void()> timing_reset) {
+           Report report, std::function<bool()> stop, std::function<void()> timing_reset,
+           std::shared_ptr<InteractiveWindow> interactive) {
     clock_ = std::move(clock); report_ = std::move(report); presented_ = std::move(presented);
     timing_reset_ = std::move(timing_reset);
-    log_.open(root + "/display.jsonl");
-    if (!log_ || wake_ < 0) return false;
+    interactive_ = std::move(interactive);
+    if (!interactive_) log_.open(root + "/display.jsonl");
+    if ((!interactive_ && !log_) || wake_ < 0) return false;
     display_ = wl_display_connect(nullptr);
     if (!display_) return false;
     registry_ = wl_display_get_registry(display_);
@@ -66,8 +80,9 @@ class WaylandWindow::State {
     // Bounded poll/dispatch also handles initial globals/configure; no blocking
     // roundtrip can strand teardown if the compositor stops responding.
     const uint64_t startup = clock_();
-    while (!stop() && !failed_) {
+    while (!stop() && !failed_ && !closing_) {
       if (!Pump()) { failed_ = true; break; }
+      if (closing_) break;
       // Same stopped-output criterion as media/visibility.py, applied by the
       // native output owner. It clears phase only; source/audio/recording run on.
       const auto now = clock_();
@@ -75,7 +90,8 @@ class WaylandWindow::State {
           (now - last_feedback_ > 250000 || (last_callback_ && now - last_callback_ > 250000))) {
         ResetTiming(); timing_stopped_ = true;
       }
-      if (!surface_ && compositor_ && shell_ && shm_ && presentation_ && clock_ready_) {
+      if (!surface_ && compositor_ && shell_ && shm_ && presentation_ && clock_ready_ &&
+          (!interactive_ || subcompositor_)) {
         surface_ = wl_compositor_create_surface(compositor_);
         static const wl_surface_listener surface_listener = [] {
           wl_surface_listener listener{}; listener.enter = Enter; listener.leave = Leave; return listener;
@@ -87,11 +103,21 @@ class WaylandWindow::State {
         toplevel_ = xdg_surface_get_toplevel(shell_surface_);
         static const xdg_toplevel_listener top_listener{Size, Closed, Bounds, Capabilities};
         xdg_toplevel_add_listener(toplevel_, &top_listener, this);
-        xdg_toplevel_set_title(toplevel_, "Alloy M4 - keep this window visible");
+        xdg_toplevel_set_title(toplevel_, interactive_ ? "Alloy click feel" : "Alloy M4 - keep this window visible");
         xdg_toplevel_set_app_id(toplevel_, "alloy-m4-reference");
+        if (interactive_) {
+          hud_ = wl_compositor_create_surface(compositor_);
+          hud_role_ = wl_subcompositor_get_subsurface(subcompositor_, hud_, surface_);
+          wl_subsurface_set_desync(hud_role_);
+          wl_subsurface_set_position(hud_role_, 8, 8);
+          auto* empty = wl_compositor_create_region(compositor_);
+          wl_surface_set_input_region(hud_, empty); wl_region_destroy(empty);
+          xdg_toplevel_set_min_size(toplevel_, 280, 180);
+        }
         wl_surface_commit(surface_);
         Emit("window-created", "");
       }
+      if (interactive_) UpdateClick();
       // Release superseded source references even while callbacks are stopped.
       // A source commit owns its output opportunity until the compositor has
       // latched it. Advancing a mailbox meanwhile can overwrite an otherwise
@@ -138,6 +164,7 @@ class WaylandWindow::State {
     for (auto& [proxy, pending] : feedback_)
       Emit("feedback-pending", Identity(*pending));
     Emit("window-end", ",\"last_callback_app_us\":" + std::to_string(last_callback_));
+    if (closing_ && !failed_) Emit("window-closed", "");
     return !failed_;
   }
  private:
@@ -181,8 +208,13 @@ class WaylandWindow::State {
   }
   void Emit(const std::string& event, const std::string& fields) {
     const auto stamped = ",\"app_us\":" + std::to_string(clock_()) + fields;
-    log_ << "{\"event\":\"" << event << "\"" << stamped << "}\n";
-    log_.flush();
+    if (interactive_) {
+      if (event != "window-created" && event != "window-closed" && event != "display-error" &&
+          event != "click-timing" && event != "click-started") return;
+    } else {
+      log_ << "{\"event\":\"" << event << "\"" << stamped << "}\n";
+      log_.flush();
+    }
     report_(event, stamped);
   }
   static void Global(void* data, wl_registry* registry, uint32_t id, const char* name, uint32_t version) {
@@ -191,6 +223,14 @@ class WaylandWindow::State {
       s.compositor_ = static_cast<wl_compositor*>(wl_registry_bind(registry, id, &wl_compositor_interface, std::min(version, 4u)));
     else if (!strcmp(name, "wl_shm"))
       s.shm_ = static_cast<wl_shm*>(wl_registry_bind(registry, id, &wl_shm_interface, 1));
+    else if (s.interactive_ && !strcmp(name, "wl_subcompositor"))
+      s.subcompositor_ = static_cast<wl_subcompositor*>(wl_registry_bind(registry, id, &wl_subcompositor_interface, 1));
+    else if (s.interactive_ && !s.seat_ && !strcmp(name, "wl_seat")) {
+      s.seat_id_ = id;
+      s.seat_ = static_cast<wl_seat*>(wl_registry_bind(registry, id, &wl_seat_interface, 1));
+      static const wl_seat_listener listener{SeatCapabilities, SeatName};
+      wl_seat_add_listener(s.seat_, &listener, &s);
+    }
     else if (!strcmp(name, "xdg_wm_base")) {
       s.shell_ = static_cast<xdg_wm_base*>(wl_registry_bind(registry, id, &xdg_wm_base_interface, 1));
       static const xdg_wm_base_listener listener{Ping};
@@ -222,6 +262,10 @@ class WaylandWindow::State {
   }
   static void Removed(void* data, wl_registry*, uint32_t id) {
     auto& s = *static_cast<State*>(data);
+    if (s.seat_ && id == s.seat_id_) {
+      SeatCapabilities(data, s.seat_, 0);
+      wl_seat_destroy(s.seat_); s.seat_ = nullptr;
+    }
     auto found = s.outputs_.find(id);
     if (found != s.outputs_.end()) {
       s.ResetTiming();
@@ -274,10 +318,203 @@ class WaylandWindow::State {
   }
   static void Closed(void* data, xdg_toplevel*) {
     auto& s = *static_cast<State*>(data);
+    if (s.interactive_) { s.closing_ = true; return; }
     s.Emit("display-error", ",\"reason\":\"Window closed before the test finished\""); s.failed_ = true;
   }
   static void Bounds(void*, xdg_toplevel*, int32_t, int32_t) {}
   static void Capabilities(void*, xdg_toplevel*, wl_array*) {}
+  static void SeatName(void*, wl_seat*, const char*) {}
+  static void SeatCapabilities(void* data, wl_seat* seat, uint32_t caps) {
+    auto& s = *static_cast<State*>(data);
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !s.pointer_) {
+      s.pointer_ = wl_seat_get_pointer(seat);
+      static const wl_pointer_listener listener = [] {
+        wl_pointer_listener value{};
+        value.enter = PointerEnter; value.leave = PointerLeave; value.motion = PointerMove;
+        value.button = PointerButton; value.axis = PointerAxis;
+        return value;
+      }();
+      wl_pointer_add_listener(s.pointer_, &listener, &s);
+    } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && s.pointer_) {
+      wl_pointer_destroy(s.pointer_); s.pointer_ = nullptr; s.pointer_inside_ = false;
+    }
+    if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !s.keyboard_) {
+      s.keyboard_ = wl_seat_get_keyboard(seat);
+      static const wl_keyboard_listener listener = [] {
+        wl_keyboard_listener value{};
+        value.keymap = Keymap; value.enter = KeyboardEnter; value.leave = KeyboardLeave;
+        value.key = Key; value.modifiers = Modifiers;
+        return value;
+      }();
+      wl_keyboard_add_listener(s.keyboard_, &listener, &s);
+    } else if (!(caps & WL_SEAT_CAPABILITY_KEYBOARD) && s.keyboard_) {
+      s.KeyboardFocus(false);
+      wl_keyboard_destroy(s.keyboard_); s.keyboard_ = nullptr;
+    }
+  }
+  uint64_t Send(WindowInput input) {
+    if (closing_ || !submitted_picture_ || !submitted_picture_->document) return 0;
+    input.document = submitted_picture_->document;
+    input.generation = submitted_picture_->generation;
+    if (!input.captured) input.captured = clock_();
+    input.x = std::floor(wl_fixed_to_double(pointer_x_) * submitted_picture_->width / submitted_width_);
+    input.y = std::floor(wl_fixed_to_double(pointer_y_) * submitted_picture_->height / submitted_height_);
+    if (keyboard_focus_ && (input.document != focus_document_ || input.generation != focus_generation_) &&
+        input.kind != WindowInput::kFocus) {
+      auto focus = input; focus.kind = WindowInput::kFocus; focus.state = true;
+      if (interactive_->input(focus)) { focus_document_ = input.document; focus_generation_ = input.generation; }
+    }
+    const bool press = input.kind == WindowInput::kButton && input.code == BTN_LEFT && input.state;
+    if (press && interactive_->local_page) interactive_->inspect_until = input.captured + 3000000;
+    const auto id = interactive_->input(input);
+    if (id && press) {
+      if (click_document_ != input.document) { click_document_ = input.document; click_ordinal_ = 0; }
+      ++click_ordinal_;
+      click_ = input; click_id_ = id; click_frames_.clear();
+      SetHud("waiting");
+      Emit("click-started", "");
+    }
+    return id;
+  }
+  static void PointerEnter(void* data, wl_pointer* pointer, uint32_t serial, wl_surface* surface, wl_fixed_t x, wl_fixed_t y) {
+    auto& s = *static_cast<State*>(data);
+    if (surface != s.surface_) return;
+    s.pointer_inside_ = true;
+    if (!s.cursor_) s.CreateCursor();
+    if (s.cursor_) wl_pointer_set_cursor(pointer, serial, s.cursor_, 0, 0);
+    PointerMove(data, nullptr, 0, x, y);
+  }
+  static void PointerLeave(void* data, wl_pointer*, uint32_t, wl_surface*) {
+    auto& s = *static_cast<State*>(data);
+    if (s.pointer_inside_) s.Send({WindowInput::kLeave});
+    s.pointer_inside_ = false;
+  }
+  static void PointerMove(void* data, wl_pointer*, uint32_t, wl_fixed_t x, wl_fixed_t y) {
+    auto& s = *static_cast<State*>(data);
+    s.pointer_x_ = x; s.pointer_y_ = y;
+    if (s.pointer_inside_) s.Send({WindowInput::kMove});
+  }
+  static void PointerButton(void* data, wl_pointer*, uint32_t, uint32_t, uint32_t button, uint32_t state) {
+    auto& s = *static_cast<State*>(data);
+    if (s.pointer_inside_) s.Send({.kind = WindowInput::kButton, .code = button, .state = state});
+  }
+  static void PointerAxis(void* data, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t value) {
+    auto& s = *static_cast<State*>(data);
+    if (!s.pointer_inside_) return;
+    // Wayland's positive scroll direction is opposite to CEF's wheel delta.
+    auto& remainder = axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? s.scroll_y_ : s.scroll_x_;
+    remainder -= wl_fixed_to_double(value);
+    const int delta = std::trunc(remainder); remainder -= delta;
+    if (!delta) return;
+    WindowInput input{WindowInput::kWheel};
+    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) input.dy = delta;
+    else input.dx = delta;
+    s.Send(input);
+  }
+  void KeyboardFocus(bool focused) {
+    keyboard_focus_ = focused;
+    if (Send({.kind = WindowInput::kFocus, .state = focused}) && focused) {
+      focus_document_ = submitted_picture_->document;
+      focus_generation_ = submitted_picture_->generation;
+    } else { focus_document_ = 0; focus_generation_ = 0; }
+  }
+  static void KeyboardEnter(void* data, wl_keyboard*, uint32_t, wl_surface* surface, wl_array*) {
+    auto& s = *static_cast<State*>(data);
+    if (surface == s.surface_) s.KeyboardFocus(true);
+  }
+  static void KeyboardLeave(void* data, wl_keyboard*, uint32_t, wl_surface*) {
+    static_cast<State*>(data)->KeyboardFocus(false);
+  }
+  static void Keymap(void* data, wl_keyboard*, uint32_t format, int fd, uint32_t size) {
+    auto& s = *static_cast<State*>(data);
+    if (format == WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1)
+      s.interactive_->input({.kind = WindowInput::kKeymap, .code = size, .fd = fd});
+    close(fd);
+  }
+  static void Key(void* data, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t state) {
+    auto& s = *static_cast<State*>(data);
+    if (s.keyboard_focus_) s.Send({.kind = WindowInput::kKey, .code = key, .state = state});
+  }
+  static void Modifiers(void* data, wl_keyboard*, uint32_t, uint32_t depressed, uint32_t latched,
+                        uint32_t locked, uint32_t group) {
+    static_cast<State*>(data)->interactive_->input({.kind = WindowInput::kModifiers,
+        .code = depressed, .latched = latched, .locked = locked, .group = group});
+  }
+  void SetHud(std::string text) {
+    hud_text_ = (interactive_->local_page ? "Click to screen: " : "Next frame (estimate): ") + text;
+  }
+  void CreateCursor() {
+    auto buffer = std::make_unique<Buffer>();
+    if (!Allocate(*buffer, 14, 20, WL_SHM_FORMAT_ARGB8888)) return;
+    auto* pixels = static_cast<uint32_t*>(buffer->data);
+    // A small neutral arrow; keep pointer state independent of page paint.
+    for (int y = 0; y < buffer->height; ++y) {
+      const int edge = y < 14 ? (y * 3) / 4 : 0;
+      for (int x = 0; x < buffer->width; ++x) {
+        const int tail = (y - 10) / 3;
+        const bool shaft = y >= 11 && y < 19 && x >= tail && x < tail + 4;
+        const bool body = y < 14 && x <= edge && (y < 11 || x < 5 || x + y <= 22);
+        if (body || shaft) pixels[y * buffer->width + x] = (body && x > 0 && x < edge - 1 && y < 12) ||
+            (shaft && x > tail && x < tail + 3 && y < 18) ? 0xffffffff : 0xff14181d;
+      }
+    }
+    cursor_ = wl_compositor_create_surface(compositor_);
+    wl_surface_attach(cursor_, buffer->proxy, 0, 0);
+    wl_surface_damage(cursor_, 0, 0, buffer->width, buffer->height);
+    wl_surface_commit(cursor_);
+    cursor_buffer_ = std::move(buffer);
+  }
+  void ObserveClick(const WindowPicture& picture, const WindowPresentation& feedback) {
+    if (!click_.captured || picture.document != click_.document || picture.generation != click_.generation ||
+        picture.ready_app_us < click_.captured || feedback.app_us < click_.captured + feedback.mapping_uncertainty_us)
+      return;
+    if (!interactive_->local_page && !feedback.source_update) return;
+    if (click_frames_.size() < 192)
+      click_frames_.push_back({picture.click_marker, feedback, picture.reference_app_us});
+  }
+  void UpdateClick() {
+    while (click_.captured && !click_frames_.empty()) {
+      const auto& [marker, feedback, reference] = click_frames_.front();
+      if (interactive_->local_page) {
+        const uint64_t bits = marker ? marker->load() : 1;
+        if (!bits) break;  // Readback joins by immutable frame, not arrival order.
+        const auto expected = (click_ordinal_ & 65535) | (uint64_t(click_.x) << 16) | (uint64_t(click_.y) << 32);
+        if (bits != ((1ULL << 48) | expected)) { click_frames_.pop_front(); continue; }
+      } else {
+        const auto dispatch = interactive_->dispatch_time(click_id_);
+        if (!dispatch) break;
+        if (reference < dispatch) { click_frames_.pop_front(); continue; }
+      }
+      const auto us = feedback.app_us - click_.captured;
+      const auto tenths = (us + 50) / 100;
+      SetHud(std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + " ms");
+      Emit("click-timing", ",\"microseconds\":" + std::to_string(us) +
+          ",\"presentation_flags\":" + std::to_string(feedback.flags));
+      click_.captured = 0; click_frames_.clear();
+      interactive_->inspect_until = 0;
+    }
+    if (click_.captured && clock_() - click_.captured >= 3000000) {
+      click_.captured = 0; click_frames_.clear(); SetHud("no sample");
+    }
+    if (!hud_ || !configured_) return;
+    if (hud_text_.empty()) SetHud("click to measure");
+    if (hud_text_ == drawn_text_) return;
+    for (auto& slot : hud_buffers_) if (!slot->busy) { DrawHud(*slot); return; }
+    if (hud_buffers_.size() < 2) {
+      auto slot = std::make_unique<Buffer>();
+      if (!Allocate(*slot, 252, 32)) { failed_ = true; return; }
+      hud_buffers_.push_back(std::move(slot));
+      DrawHud(*hud_buffers_.back());
+    }
+  }
+  void DrawHud(Buffer& buffer) {
+    interactive_->draw(buffer.data, buffer.width, buffer.height, hud_text_);
+    wl_surface_attach(hud_, buffer.proxy, 0, 0);
+    wl_surface_damage(hud_, 0, 0, buffer.width, buffer.height);
+    wl_surface_commit(hud_);
+    buffer.busy = true;
+    drawn_text_ = hud_text_;
+  }
   static void Released(void* data, wl_buffer*) {
     auto& buffer = *static_cast<Buffer*>(data);
     if (buffer.gpu) {
@@ -368,6 +605,7 @@ class WaylandWindow::State {
         ",\"output\":" + std::to_string(pending.output) + ",\"clock_mapping_delta_us\":" + std::to_string(delta) +
         ",\"mapping_uncertainty_us\":" + std::to_string(result.mapping_uncertainty_us));
     s.presented_(pending.picture, result);
+    if (s.interactive_) s.ObserveClick(pending.picture, result);
     if (pending.picture.reference_app_us &&
         result.app_us < pending.picture.reference_app_us + result.mapping_uncertainty_us) {
       s.Emit("display-error", Identity(pending) + ",\"reason\":\"picture presented before source reference\"");
@@ -390,10 +628,10 @@ class WaylandWindow::State {
     if (buffer.data != MAP_FAILED) munmap(buffer.data, buffer.bytes);
     buffer = Buffer{};
   }
-  bool Allocate(Buffer& buffer) {
+  bool Allocate(Buffer& buffer, int width, int height, uint32_t format = WL_SHM_FORMAT_XRGB8888) {
     Free(buffer);
-    if (width_ <= 0 || height_ <= 0 || uint64_t(width_) * height_ * 4 > INT32_MAX) return false;
-    buffer.width = width_; buffer.height = height_; buffer.bytes = size_t(width_) * height_ * 4;
+    if (width <= 0 || height <= 0 || uint64_t(width) * height * 4 > INT32_MAX) return false;
+    buffer.width = width; buffer.height = height; buffer.bytes = size_t(width) * height * 4;
     buffer.owner = this;
     const int fd = memfd_create("alloy-reference-window", MFD_CLOEXEC);
     if (fd < 0) return false;
@@ -401,7 +639,7 @@ class WaylandWindow::State {
     buffer.data = mmap(nullptr, buffer.bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (buffer.data == MAP_FAILED) { close(fd); return false; }
     auto* pool = wl_shm_create_pool(shm_, fd, buffer.bytes); close(fd);
-    buffer.proxy = wl_shm_pool_create_buffer(pool, 0, width_, height_, width_ * 4, WL_SHM_FORMAT_XRGB8888);
+    buffer.proxy = wl_shm_pool_create_buffer(pool, 0, width, height, width * 4, format);
     wl_shm_pool_destroy(pool);
     static const wl_buffer_listener listener{Released};
     wl_buffer_add_listener(buffer.proxy, &listener, &buffer);
@@ -441,7 +679,7 @@ class WaylandWindow::State {
         wl_buffer_add_listener(free->proxy, &listener, free);
         if (!viewport_) viewport_ = wp_viewporter_get_viewport(viewporter_, surface_);
       } else {
-      if ((!free->proxy || free->width != width_ || free->height != height_) && !Allocate(*free)) return false;
+      if ((!free->proxy || free->width != width_ || free->height != height_) && !Allocate(*free, width_, height_)) return false;
       if (columns_.size() != size_t(width_) || source_width_ != picture->width) {
         columns_.resize(width_); source_width_ = picture->width;
         for (int x = 0; x < width_; ++x) columns_[x] = size_t(x * int64_t(picture->width) / width_) * 4;
@@ -518,6 +756,30 @@ class WaylandWindow::State {
   Presented presented_;
   std::function<void()> timing_reset_;
   std::ofstream log_;
+  std::shared_ptr<InteractiveWindow> interactive_;
+  wl_seat* seat_ = nullptr;
+  wl_pointer* pointer_ = nullptr;
+  wl_keyboard* keyboard_ = nullptr;
+  wl_subcompositor* subcompositor_ = nullptr;
+  wl_subsurface* hud_role_ = nullptr;
+  wl_surface* hud_ = nullptr;
+  wl_surface* cursor_ = nullptr;
+  std::unique_ptr<Buffer> cursor_buffer_;
+  uint32_t seat_id_ = 0;
+  bool pointer_inside_ = false, keyboard_focus_ = false, closing_ = false;
+  wl_fixed_t pointer_x_ = 0, pointer_y_ = 0;
+  double scroll_x_ = 0, scroll_y_ = 0;
+  uint64_t focus_document_ = 0, focus_generation_ = 0, click_ordinal_ = 0, click_document_ = 0;
+  uint64_t click_id_ = 0;
+  WindowInput click_{WindowInput::kButton};
+  struct ClickFrame {
+    std::shared_ptr<std::atomic<uint64_t>> marker;
+    WindowPresentation feedback;
+    uint64_t reference_app_us;
+  };
+  std::deque<ClickFrame> click_frames_;
+  std::string hud_text_, drawn_text_;
+  std::vector<std::unique_ptr<Buffer>> hud_buffers_;
   wl_display* display_ = nullptr;
   wl_registry* registry_ = nullptr;
   wl_compositor* compositor_ = nullptr;
@@ -559,7 +821,9 @@ WaylandWindow::WaylandWindow() : state_(std::make_unique<State>()) {}
 WaylandWindow::~WaylandWindow() = default;
 void WaylandWindow::Wake() { state_->Wake(); }
 bool WaylandWindow::Run(const std::string& root, Clock clock, Select select, Presented presented,
-                        Report report, std::function<bool()> stop, std::function<void()> timing_reset) {
-  return state_->Run(root, std::move(clock), std::move(select), std::move(presented), std::move(report), std::move(stop), std::move(timing_reset));
+                        Report report, std::function<bool()> stop, std::function<void()> timing_reset,
+                        std::shared_ptr<InteractiveWindow> interactive) {
+  return state_->Run(root, std::move(clock), std::move(select), std::move(presented), std::move(report),
+                     std::move(stop), std::move(timing_reset), std::move(interactive));
 }
 }  // namespace alloy::reference

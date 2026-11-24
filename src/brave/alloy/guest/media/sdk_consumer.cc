@@ -5,6 +5,11 @@
 #include "include/cef_api_hash.h"
 #include "include/cef_parser.h"
 #include "brave/alloy/guest/media/reference_player.h"
+#include "brave/alloy/guest/media/reference_wayland.h"
+#include <cairo/cairo.h>
+#include <linux/input-event-codes.h>
+#include <sys/mman.h>
+#include <xkbcommon/xkbcommon.h>
 #include <csignal>
 #include <algorithm>
 #include <atomic>
@@ -43,6 +48,130 @@ uint64_t Hash(const void* data, size_t bytes) {
   uint64_t hash = 1469598103934665603ULL;
   for (size_t i = 0; i < bytes; ++i) hash = (hash ^ static_cast<const uint8_t*>(data)[i]) * 1099511628211ULL;
   return hash;
+}
+using alloy::reference::InteractiveWindow;
+using alloy::reference::WindowInput;
+class Keyboard {
+ public:
+  ~Keyboard() { xkb_state_unref(state_); xkb_context_unref(context_); }
+  void Keymap(int fd, uint32_t size) {
+    if (!context_ || !size) return;
+    const auto bytes = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (bytes == MAP_FAILED) return;
+    auto* keymap = xkb_keymap_new_from_buffer(context_, static_cast<const char*>(bytes), size - 1,
+        XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    munmap(bytes, size);
+    if (!keymap) return;
+    auto* state = xkb_state_new(keymap);
+    xkb_keymap_unref(keymap);
+    if (state) { xkb_state_unref(state_); state_ = state; }
+  }
+  void Modifiers(const WindowInput& event) {
+    if (state_) xkb_state_update_mask(state_, event.code, event.latched, event.locked, 0, 0, event.group);
+  }
+  uint32_t Flags() const {
+    uint32_t flags = 0;
+    if (Active(XKB_MOD_NAME_SHIFT)) flags |= EVENTFLAG_SHIFT_DOWN;
+    if (Active(XKB_MOD_NAME_CTRL)) flags |= EVENTFLAG_CONTROL_DOWN;
+    if (Active(XKB_MOD_NAME_ALT)) flags |= EVENTFLAG_ALT_DOWN;
+    if (Active(XKB_MOD_NAME_LOGO)) flags |= EVENTFLAG_COMMAND_DOWN;
+    if (Active(XKB_MOD_NAME_CAPS)) flags |= EVENTFLAG_CAPS_LOCK_ON;
+    if (Active(XKB_MOD_NAME_NUM)) flags |= EVENTFLAG_NUM_LOCK_ON;
+    return flags;
+  }
+  uint64_t Send(CefRefPtr<AlloyGuestStream> stream, const WindowInput& input) const {
+    if (!state_) return 0;
+    const auto code = input.code + 8;  // XKB keycodes are evdev codes + 8.
+    auto* keymap = xkb_state_get_keymap(state_);
+    const xkb_keysym_t* plain = nullptr;
+    auto symbol = xkb_state_key_get_one_sym(state_, code);
+    if (xkb_keymap_key_get_syms_by_level(keymap, code, xkb_state_key_get_layout(state_, code), 0, &plain) == 1)
+      symbol = plain[0];
+    auto send = [&](const CefKeyEvent& event) {
+      return stream->SendKey("wayland", input.document, input.generation, event, input.captured);
+    };
+    CefKeyEvent event;
+    event.type = input.state ? KEYEVENT_RAWKEYDOWN : KEYEVENT_KEYUP;
+    event.native_key_code = code;
+    event.windows_key_code = VirtualKey(symbol);
+    event.modifiers = Flags();
+    event.is_system_key = (event.modifiers & EVENTFLAG_ALT_DOWN) != 0;
+    const auto text = xkb_state_key_get_utf32(state_, code);
+    const auto unmodified = xkb_keysym_to_utf32(symbol);
+    if (text <= 0xffff) event.character = text;
+    if (unmodified <= 0xffff) event.unmodified_character = unmodified;
+    const auto id = send(event);
+    if (id && input.state && (text >= 32 || text == '\r') && text != 127 &&
+        !(event.modifiers & (EVENTFLAG_CONTROL_DOWN | EVENTFLAG_COMMAND_DOWN))) {
+      event.type = KEYEVENT_CHAR;
+      // Unlike a physical key, CEF CHAR takes its value in windows_key_code.
+      auto send_unit = [&](uint16_t unit) {
+        event.windows_key_code = event.character = unit;
+        send(event);
+      };
+      if (text <= 0xffff) send_unit(text);
+      else { send_unit(0xd800 + ((text - 0x10000) >> 10)); send_unit(0xdc00 + (text & 1023)); }
+    }
+    return id;
+  }
+ private:
+  bool Active(const char* name) const {
+    return state_ && xkb_state_mod_name_is_active(state_, name, XKB_STATE_MODS_EFFECTIVE) > 0;
+  }
+  static int VirtualKey(xkb_keysym_t symbol) {
+    if (symbol >= XKB_KEY_a && symbol <= XKB_KEY_z) return 'A' + symbol - XKB_KEY_a;
+    if ((symbol >= XKB_KEY_A && symbol <= XKB_KEY_Z) || (symbol >= XKB_KEY_0 && symbol <= XKB_KEY_9)) return symbol;
+    if (symbol >= XKB_KEY_F1 && symbol <= XKB_KEY_F24) return 0x70 + symbol - XKB_KEY_F1;
+    const auto plain = xkb_keysym_to_utf32(symbol);
+    switch (symbol) {
+      case XKB_KEY_BackSpace: return 0x08;
+      case XKB_KEY_Tab: case XKB_KEY_ISO_Left_Tab: return 0x09;
+      case XKB_KEY_Return: case XKB_KEY_KP_Enter: return 0x0d;
+      case XKB_KEY_Shift_L: case XKB_KEY_Shift_R: return 0x10;
+      case XKB_KEY_Control_L: case XKB_KEY_Control_R: return 0x11;
+      case XKB_KEY_Alt_L: case XKB_KEY_Alt_R: return 0x12;
+      case XKB_KEY_Escape: return 0x1b;
+      case XKB_KEY_Page_Up: return 0x21;
+      case XKB_KEY_Page_Down: return 0x22;
+      case XKB_KEY_End: return 0x23;
+      case XKB_KEY_Home: return 0x24;
+      case XKB_KEY_Left: return 0x25;
+      case XKB_KEY_Up: return 0x26;
+      case XKB_KEY_Right: return 0x27;
+      case XKB_KEY_Down: return 0x28;
+      case XKB_KEY_Insert: return 0x2d;
+      case XKB_KEY_Delete: return 0x2e;
+      case XKB_KEY_semicolon: return 0xba;
+      case XKB_KEY_equal: return 0xbb;
+      case XKB_KEY_comma: return 0xbc;
+      case XKB_KEY_minus: return 0xbd;
+      case XKB_KEY_period: return 0xbe;
+      case XKB_KEY_slash: return 0xbf;
+      case XKB_KEY_grave: return 0xc0;
+      case XKB_KEY_bracketleft: return 0xdb;
+      case XKB_KEY_backslash: return 0xdc;
+      case XKB_KEY_bracketright: return 0xdd;
+      case XKB_KEY_apostrophe: return 0xde;
+      default: return plain == ' ' ? ' ' : 0;
+    }
+  }
+  xkb_context* context_ = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+  xkb_state* state_ = nullptr;
+};
+void DrawClickTiming(void* data, int width, int height, const std::string& text) {
+  auto* surface = cairo_image_surface_create_for_data(static_cast<unsigned char*>(data), CAIRO_FORMAT_RGB24,
+      width, height, width * 4);
+  auto* context = cairo_create(surface);
+  cairo_set_source_rgb(context, .10, .12, .15); cairo_paint(context);
+  cairo_set_source_rgb(context, .96, .97, .99);
+  cairo_select_font_face(context, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+  cairo_set_font_size(context, 14);
+  cairo_font_extents_t metrics{};
+  cairo_font_extents(context, &metrics);
+  cairo_move_to(context, 10, (height + metrics.ascent - metrics.descent) / 2);
+  cairo_show_text(context, text.c_str());
+  cairo_surface_flush(surface);
+  cairo_destroy(context); cairo_surface_destroy(surface);
 }
 class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
                        public AlloyGuestStreamHandler, public AlloyGuestMediaHandler {
@@ -97,6 +226,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     if (audio) media->SynchronizeClock();
   }
   void OnTitleChanged(CefRefPtr<AlloyGuestView>, uint64_t document, const CefString& title) override {
+    if (interactive_) return;
     Event("title", ",\"document\":" + std::to_string(document) + ",\"title\":" + Quote(title.ToString()));
   }
   void OnNavigationComplete(CefRefPtr<AlloyGuestView>, uint64_t document, int status) override {
@@ -130,7 +260,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
       picture.identity = std::make_shared<alloy::reference::PictureIdentity>();
       picture.readback = [this](CefRefPtr<AlloyGuestFrame> value) { return gpu_reader_->Read(value); };
       picture.on_readback = [this](const alloy::reference::Picture& value) { Observed(value); };
-      Event("frame-arrival", ",\"document\":" + std::to_string(frame->GetDocumentId()) +
+      if (!interactive_) Event("frame-arrival", ",\"document\":" + std::to_string(frame->GetDocumentId()) +
           ",\"generation\":" + std::to_string(frame->GetGeneration()) +
           ",\"sequence\":" + std::to_string(frame->GetSequence()) +
           ",\"reference_us\":" + std::to_string(frame->GetReferenceTimeUs()));
@@ -145,7 +275,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
           !(picture.pixels = gpu_reader_->Read(frame))) { OnUnavailable(); return; }
     }
     player_.Picture(picture);
-    Observed(picture);
+    if (!interactive_) Observed(picture);
   }
   void Observed(const alloy::reference::Picture& picture) {
     auto frame = picture.frame;
@@ -171,6 +301,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   }
   void OnAudioPacket(CefRefPtr<AlloyGuestAudioPacket> packet) override {
     player_.Audio(packet);
+    if (interactive_) return;
     std::vector<float> data(packet->GetByteSize() / sizeof(float));
     if (packet->ReadSamples(data.data(), packet->GetByteSize(), 0) != packet->GetByteSize()) {
       OnUnavailable(); return;
@@ -205,6 +336,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   }
   void OnClockSample(int64_t offset, uint64_t uncertainty, uint64_t generation) override {
     player_.Clock(offset, uncertainty, generation);
+    if (generation) { std::lock_guard lock(mutex_); clock_offset_ = offset; clock_valid_ = true; }
     Event("clock", ",\"offset_us\":" + std::to_string(offset) +
           ",\"uncertainty_us\":" + std::to_string(uncertainty) +
           ",\"generation\":" + std::to_string(generation));
@@ -212,6 +344,18 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   void OnUnavailable() override { Event("unavailable"); }
   void OnClosed() override { Event("extension-closed"); }
   void OnInteraction(CefRefPtr<AlloyGuestInteraction> value) override {
+    if (interactive_) {
+      auto details = value->GetDetails();
+      if (value->GetKind() == "pointer" && value->GetOutcome() == "accepted" && details &&
+          details->GetString("action") == "down" && details->GetInt("button") == 0) {
+        std::lock_guard lock(mutex_);
+        const int64_t app = static_cast<int64_t>(value->GetDispatchTimeUs()) - clock_offset_;
+        if (clock_valid_ && app > 0) {
+          last_dispatched_click_ = value->GetId(); last_dispatch_app_us_ = app;
+        }
+      }
+      return;
+    }
     auto details = CefValue::Create(); details->SetDictionary(value->GetDetails());
     Event("interaction", ",\"id\":" + std::to_string(value->GetId()) +
           ",\"capture_us\":" + std::to_string(value->GetAppCaptureTimeUs()) +
@@ -240,11 +384,27 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
       view = view_; stream = stream_; media = media_; document = document_; geometry = geometry_;
     }
     if (command == "navigate") {
-      std::string url; input >> url;
+      std::string url; std::getline(input >> std::ws, url);
       Event("navigate-queued", ",\"ok\":" + std::string(view && view->Navigate(url) ? "true" : "false"));
-    } else if (command == "record") {
-      std::string path; input >> path;
-      uint64_t delay_us = 0; input >> delay_us;
+    } else if (command == "record" || command == "interactive") {
+      const bool interactive = command == "interactive";
+      std::string path;
+      uint64_t delay_us = 0;
+      std::shared_ptr<InteractiveWindow> window;
+      if (interactive) {
+        std::string kind; input >> kind;
+        std::getline(input >> std::ws, path);
+        if (!wayland_window_ || player_started_ || (kind != "local" && kind != "url")) { Event("invalid-command"); return true; }
+        window = std::make_shared<InteractiveWindow>();
+        window->local_page = kind == "local";
+        window->input = [this](const WindowInput& event) { return NativeInput(event); };
+        window->dispatch_time = [this](uint64_t id) {
+          std::lock_guard lock(mutex_);
+          return id == last_dispatched_click_ ? last_dispatch_app_us_ : uint64_t{0};
+        };
+        window->draw = DrawClickTiming;
+        interactive_ = true;
+      } else { input >> path >> delay_us; }
       alloy::reference::Player::Timing timing;
       if (native_timing_) timing = [this](alloy::reference::Player::PresentationTiming value) {
         CefRefPtr<AlloyGuestStream> stream;
@@ -259,9 +419,10 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
             ",\"presented_us\":" + std::to_string(value.presented) + ",\"uncertainty_us\":" + std::to_string(value.uncertainty));
       };
       bool ok = media && player_.Start(path, [media] { return media->GetAppTimeUs(); },
-          [](std::string name, std::string fields) { Event(name, fields); }, delay_us, wayland_window_, std::move(timing));
+          [](std::string name, std::string fields) { Event(name, fields); }, delay_us, wayland_window_,
+          std::move(timing), std::move(window));
       if (ok) { player_started_ = true; media->SynchronizeClock(); }
-      Event("recording", ",\"ok\":" + std::string(ok ? "true" : "false"));
+      Event(interactive ? "interactive-ready" : "recording", ",\"ok\":" + std::string(ok ? "true" : "false"));
     } else if (command == "recorder-delay") {
       unsigned value; input >> value;
       player_.RecorderDelay(value);
@@ -377,13 +538,54 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     return ok;
   }
  private:
+  uint64_t NativeInput(const WindowInput& event) {
+    if (event.kind == WindowInput::kKeymap) { keyboard_.Keymap(event.fd, event.code); return 0; }
+    if (event.kind == WindowInput::kModifiers) { keyboard_.Modifiers(event); return 0; }
+    CefRefPtr<AlloyGuestStream> stream;
+    { std::lock_guard lock(mutex_); stream = stream_; }
+    if (!stream) return 0;
+    switch (event.kind) {
+      case WindowInput::kFocus:
+        if (!event.state && buttons_) {
+          buttons_ = 0;
+          stream->SendCaptureLost("wayland", event.document, event.generation, event.captured);
+        }
+        return stream->SendFocus("wayland", event.document, event.generation, event.state, event.captured);
+      case WindowInput::kMove: case WindowInput::kLeave: case WindowInput::kButton: {
+        int button = 0;
+        const char* action = event.kind == WindowInput::kMove ? "move" : "leave";
+        if (event.kind == WindowInput::kButton) {
+          uint32_t flag = EVENTFLAG_LEFT_MOUSE_BUTTON;
+          if (event.code == BTN_MIDDLE) { button = 1; flag = EVENTFLAG_MIDDLE_MOUSE_BUTTON; }
+          else if (event.code == BTN_RIGHT) { button = 2; flag = EVENTFLAG_RIGHT_MOUSE_BUTTON; }
+          else if (event.code != BTN_LEFT) return 0;
+          if (event.state) buttons_ |= flag;
+          else buttons_ &= ~flag;
+          action = event.state ? "down" : "up";
+        }
+        return stream->SendPointer("wayland", event.document, event.generation, 0, event.x, event.y,
+            action, button, 1, buttons_ | keyboard_.Flags(), event.captured);
+      }
+      case WindowInput::kWheel:
+        return stream->SendWheel("wayland", event.document, event.generation, 0, event.x, event.y,
+            event.dx, event.dy, buttons_ | keyboard_.Flags(), event.captured);
+      case WindowInput::kKey: return keyboard_.Send(stream, event);
+      default: return 0;
+    }
+  }
   struct Held { CefRefPtr<AlloyGuestAudioPacket> packet; uint64_t hash; };
   struct HeldFrame { CefRefPtr<AlloyGuestFrame> frame; uint64_t hash; };
   std::mutex mutex_;
   std::condition_variable cv_;
   bool closed_ = false, failed_ = false, retain_ = false;
   bool stall_media_ = false;
-    std::atomic<bool> player_started_{false};
+  std::atomic<bool> player_started_{false};
+  std::atomic<bool> interactive_{false};
+  Keyboard keyboard_;
+  uint32_t buttons_ = 0;
+  int64_t clock_offset_ = 0;
+  uint64_t last_dispatched_click_ = 0, last_dispatch_app_us_ = 0;
+  bool clock_valid_ = false;
   bool wayland_window_ = false;
   bool native_timing_ = false;
     bool gpu_mode_ = false, retain_gpu_ = false;

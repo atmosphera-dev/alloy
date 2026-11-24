@@ -1,0 +1,115 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: 2026 Alex Indigo -->
+<!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Alloy click feel</title>
+<style>
+  :root { color-scheme: light dark; font: 30px system-ui, sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: Canvas; color: CanvasText; }
+  main { max-width: 1600px; margin: auto; padding: 104px 48px 36px; }
+  h1 { font-size: 1.9rem; margin: 0; }
+  h2 { font-size: 1rem; margin: 0; }
+  p { margin: .3rem 0 0; }
+  header { padding-bottom: .9rem; border-bottom: 1px solid GrayText; }
+  section { display: grid; gap: .35rem; min-width: 0; }
+  button, input { font: inherit; color: inherit; border: 1px solid GrayText; border-radius: 6px; padding: .35rem .6rem; }
+  button { background: ButtonFace; cursor: pointer; white-space: nowrap; }
+  button:hover { border-color: #147564; }
+  button:active { color: white; background: #147564; }
+  input { width: 100%; background: Field; }
+  :focus-visible { outline: 3px solid #147564; outline-offset: 4px; }
+  .controls, .workspace { display: grid; gap: 1.2rem; margin-top: 1rem; }
+  .controls { grid-template-columns: 1fr 1fr; }
+  .workspace { grid-template-columns: 2fr 1fr; }
+  .buttons { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+  output { font-variant-numeric: tabular-nums; }
+  #draw, ol { width: 100%; height: 532px; border: 1px solid GrayText; border-radius: 8px; }
+  #draw { display: block; cursor: crosshair; }
+  ol { overflow: auto; margin: 0; padding: 0 1rem 0 2.4rem; }
+  li { padding: .45rem 0; border-bottom: 1px solid GrayText; }
+  #marker { position: fixed; inset: 0 auto auto 0; pointer-events: none; }
+  @media (max-width: 840px) {
+    :root { font-size: 19px; }
+    main { padding: 66px 18px 24px; }
+    .controls, .workspace { grid-template-columns: 1fr; }
+    #draw, ol { height: 260px; }
+  }
+</style>
+<main>
+  <header>
+    <h1>Alloy click feel</h1>
+    <p>Try fast clicks, typing and scrolling. Notice how quickly each action shows up.</p>
+  </header>
+  <div class="controls">
+    <section aria-labelledby="buttons-title">
+      <h2 id="buttons-title">Buttons</h2>
+      <div class="buttons">
+        <button id="count" type="button">Add one</button>
+        <button id="clear" type="button">Clear dots</button>
+        <output id="total" for="count">0 clicks</output>
+      </div>
+    </section>
+    <section>
+      <label for="letters"><strong>Text field</strong></label>
+      <input id="letters" type="text" autocomplete="off" placeholder="Type a few words">
+    </section>
+  </div>
+  <div class="workspace">
+    <section aria-labelledby="draw-title">
+      <h2 id="draw-title">Click to draw</h2>
+      <canvas id="draw" aria-label="Canvas that draws a dot wherever you press"></canvas>
+    </section>
+    <section aria-labelledby="scroll-title">
+      <h2 id="scroll-title">Scroll the list</h2>
+      <ol id="list" aria-label="Scrollable list" tabindex="0"></ol>
+    </section>
+  </div>
+</main>
+<canvas id="marker" width="24" height="5" aria-hidden="true"></canvas>
+<script>
+  const draw = document.querySelector('#draw');
+  const dots = draw.getContext('2d');
+  const marker = document.querySelector('#marker').getContext('2d', {alpha: false});
+  const list = document.querySelector('#list');
+  const total = document.querySelector('#total');
+  let presses = 0, clicks = 0;
+  const dotColors = ['#147564', '#006a9c', '#9d246b'];
+  function code(slot, r, g, b) {
+    marker.fillStyle = `rgb(${r}, ${g}, ${b})`;
+    marker.fillRect(slot * 8, 0, 8, 5);
+  }
+  code(0, 181, 117, 61);
+  new ResizeObserver(() => {
+    draw.width = draw.clientWidth;
+    draw.height = draw.clientHeight;
+  }).observe(draw);
+  document.querySelector('#count').onclick = () => {
+    ++clicks;
+    total.value = `${clicks} ${clicks === 1 ? 'click' : 'clicks'}`;
+  };
+  document.querySelector('#clear').onclick = () => dots.clearRect(0, 0, draw.width, draw.height);
+  for (let n = 1; n <= 60; n++) {
+    const item = document.createElement('li');
+    item.textContent = `Row ${n}`;
+    list.append(item);
+  }
+  document.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    ++presses;
+    const x = Math.floor(event.clientX), y = Math.floor(event.clientY);
+    if (event.target === draw) {
+      const box = draw.getBoundingClientRect();
+      dots.fillStyle = dotColors[presses % dotColors.length];
+      dots.beginPath();
+      dots.arc(x - box.left - draw.clientLeft, y - box.top - draw.clientTop, 9, 0, 2 * Math.PI);
+      dots.fill();
+    }
+    // Write the marker in the same guest paint as the pointerdown response.
+    code(1, presses & 255, (presses >> 8) & 255, x & 255);
+    code(2, (x >> 8) & 255, y & 255, (y >> 8) & 255);
+  }, true);
+</script>
+</html>

@@ -145,12 +145,13 @@ def wayland_session(env=None):
     return dict(wayland_display=display, xdg_runtime_dir=runtime, wayland_socket=str(path))
 
 
-def preflight(root, metadata):
+def preflight(root, metadata, *, interactive=False):
     require(os.geteuid() != 0, 'Run this as your normal user, without sudo.')
     require(socket.gethostname() == 'ark', 'This hardware acceptance bundle is for the user to run on ark.')
     require(platform.machine() == 'x86_64', 'This bundle requires x86-64 Linux.')
     session = wayland_session()
-    missing = [name for name in ('pactl', 'ffmpeg', 'ffprobe') if not shutil.which(name)]
+    programs = ('pactl',) if interactive else ('pactl', 'ffmpeg', 'ffprobe')
+    missing = [name for name in programs if not shutil.which(name)]
     require(not missing, 'Missing programs: ' + ', '.join(missing) + '. Install them before retrying; this script installs nothing.')
     # x86-64 Landlock create_ruleset(NULL, 0, VERSION): query only, no policy changes.
     libc = ctypes.CDLL(None, use_errno=True)
@@ -175,6 +176,8 @@ def preflight(root, metadata):
     # Derived from PCM/monitor/mux copies, timing logs and the delivered fixture.
     seconds = 3600 + 2 * 20
     required = seconds * (48000 * 8 * 3 + 100 * 2048 + 60 * 2048) + 2 * (root / 'fixtures/source.mp4').stat().st_size
+    if interactive:
+        required = 0  # No recording or long-run disk estimate.
     free = shutil.disk_usage(root).free
     require(free >= required, f'Need about {required / 2**30:.1f} GiB free inside the bundle filesystem; only {free / 2**30:.1f} GiB is free.')
     for name in ('alloy_guest_host', 'alloy_guest_engine', 'alloy_guest_media_consumer'):
@@ -328,7 +331,7 @@ def environment(root, runtime, audio):
 
 
 class MediaClient:
-    def __init__(self, runtime, evidence, env, arguments, scratch):
+    def __init__(self, runtime, evidence, env, arguments, scratch, interactive=False):
         self.scratch = scratch
         self.log = (evidence / 'consumer.log').open('xb')
         self.process = subprocess.Popen([str(runtime / 'alloy_guest_media_consumer'), *arguments],
@@ -336,8 +339,8 @@ class MediaClient:
             start_new_session=True)
         self.events, self.buffer = [], b''
         self.last_observation = 0
-        self.visibility_warning = LiveWarning(lambda text: print(text, flush=True))
-        self.coverage = PresentationCoverage()
+        self.visibility_warning = None if interactive else LiveWarning(lambda text: print(text, flush=True))
+        self.coverage = None if interactive else PresentationCoverage()
 
     def send(self, command):
         self.process.stdin.write((command + '\n').encode())
@@ -348,7 +351,8 @@ class MediaClient:
             self.scratch.observe()
             self.last_observation = time.monotonic()
         if not select.select([self.process.stdout], [], [], timeout)[0]:
-            self.visibility_warning.check(time.monotonic_ns() // 1000)
+            if self.visibility_warning:
+                self.visibility_warning.check(time.monotonic_ns() // 1000)
             return
         data = os.read(self.process.stdout.fileno(), 262144)
         require(bool(data), f'Reference app stopped (status {self.process.poll()}). Protected GPU startup or playback failed; see consumer.log.')
@@ -367,10 +371,12 @@ class MediaClient:
                 require(event['event'] != 'closed' or event.get('reason') == 'closed',
                         f'Protected guest refused startup or closed unexpectedly: {event}. No weaker mode will be tried.')
                 self.events.append(event)
-                self.visibility_warning.observe(event)
+                if self.visibility_warning:
+                    self.visibility_warning.observe(event)
                 if getattr(self, 'coverage', None) is not None:
                     self.coverage.observe(event)
-        self.visibility_warning.check(time.monotonic_ns() // 1000)
+        if self.visibility_warning:
+            self.visibility_warning.check(time.monotonic_ns() // 1000)
 
     def wait(self, kind, predicate=lambda _: True, after=0, timeout=60):
         deadline = time.monotonic() + timeout
@@ -547,6 +553,133 @@ class FixtureServer(http.server.ThreadingHTTPServer):
         error = sys.exc_info()[1]
         if not isinstance(error, (ConnectionResetError, BrokenPipeError)):
             self.log_error(''.join(traceback.format_exception(*sys.exc_info())))
+
+
+def interactive_session(bundle, results, url, native_timing, session):
+    default_page = not url
+    summary = dict(mode='interactive', timing='measured' if default_page else 'next-frame-estimate',
+                   clicks=0, samples=0, last_click_ms=None, ended='startup')
+    scratch = ScratchTracker(os.getpid())
+    client = server = server_thread = None
+    status = 0
+    try:
+        metadata = verify_bundle(bundle)
+        if default_page:
+            require(any(line.split('  ', 1)[1] == 'fixtures/interactive.html'
+                        for line in (bundle / 'SHA256SUMS').read_text().splitlines()),
+                    'Refresh the bundle to get the built-in click page.')
+        require(all(ord(c) >= 32 and ord(c) != 127 for c in url), 'The URL contains a control character.')
+        require(ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0,
+                'Cannot establish owned-child cleanup.')
+        with tempfile.TemporaryDirectory(prefix='interactive-', dir=bundle / 'tmp') as temporary:
+            runtime = bundle / 'runtime'
+            # Give the audio query and reference app private writable paths.
+            control = Path(temporary) / 'control'
+            control.mkdir(mode=0o700)
+            server_address = os.environ.get('PULSE_SERVER') or 'unix:' + session['xdg_runtime_dir'] + '/pulse/native'
+            private = environment(control, runtime, dict(audio_server=server_address, sink=dict(name=''), **session))
+            original = {k: os.environ.get(k) for k in ('HOME', 'TMPDIR', 'XDG_CONFIG_HOME', 'PULSE_SERVER')}
+            try:
+                os.environ.update({key: private[key] for key in original})
+                hardware = preflight(bundle, metadata, interactive=True)
+            finally:
+                for key, value in original.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+            app_root = Path(temporary) / 'private'
+            app_root.mkdir(mode=0o700)
+            env = environment(app_root, runtime, hardware)
+            if default_page:
+                page = (bundle / 'fixtures/interactive.html').read_bytes()
+
+                class Page(http.server.BaseHTTPRequestHandler):
+                    def do_GET(self):
+                        if self.path != '/interactive.html':
+                            self.send_error(404)
+                            return
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/html; charset=utf-8')
+                        self.send_header('Content-Length', str(len(page)))
+                        self.end_headers()
+                        self.wfile.write(page)
+
+                    def log_message(self, *_):
+                        pass
+
+                server = FixtureServer(('127.0.0.1', 0), Page, results / 'fixture-errors.log')
+                server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+                server_thread.start()
+                url = f'http://127.0.0.1:{server.server_port}/interactive.html'
+            arguments = ['--wayland-window']
+            if hardware['gpu_node']:
+                arguments += ['--gpu-adapter', hardware['gpu_node'], '--gpu-display', hardware['wayland_socket']]
+            if native_timing:
+                arguments += ['--native-frame-timing']
+            client = MediaClient(runtime, results, env, arguments, scratch, interactive=True)
+            try:
+                prepared = client.wait('prepared')
+                require(prepared['protection'] == 'data-writes-denied' and prepared['media'],
+                        'Protected media is unavailable. No weaker mode will be tried.')
+                client.wait('configured', lambda v: v['generation'] >= 2)
+                client.wait('audio-state', lambda v: v['state'] == 'configured')
+                client.wait('clock', lambda v: v['generation'] > 0)
+                client.command(f'interactive {"local" if default_page else "url"} {temporary}/app',
+                               'interactive-ready', lambda v: v['ok'])
+                verify_audio_route(client.process.pid, hardware)
+                client.command('navigate ' + url, 'navigate-queued', lambda v: v['ok'])
+                print('Click, type or scroll in the Alloy window. Close it when you are done.', flush=True)
+                next_sync = time.monotonic() + 1
+                finished = False
+                while not finished:
+                    for event in client.events:
+                        if event['event'] == 'click-started':
+                            summary['clicks'] += 1
+                            summary['last_click_ms'] = None
+                        elif event['event'] == 'click-timing':
+                            summary['samples'] += 1
+                            summary['last_click_ms'] = event['microseconds'] / 1000
+                        elif event['event'] == 'window-closed':
+                            finished = True
+                    client.events.clear()
+                    if not finished:
+                        client.pump()
+                        if time.monotonic() >= next_sync:
+                            client.send('clock')
+                            next_sync = time.monotonic() + 1
+                client.finish()
+                summary['ended'] = 'window closed'
+            finally:
+                client.close()
+                client = None
+    except KeyboardInterrupt:
+        summary['ended'] = 'interrupted'
+        status = 130
+    except Exception as error:
+        summary.update(ended='stopped', error=str(error))
+        print(str(error), flush=True)
+        status = 1
+    finally:
+        previous_interrupt = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            if client:
+                client.close()
+            if server:
+                if server_thread and server_thread.is_alive():
+                    server.shutdown()
+                    server_thread.join()
+                server.server_close()
+            processes, ram = cleanup_children(), scratch.finish()
+            summary.update(remaining_pids=processes['remaining_pids'], ram_leftovers=ram['leftovers'])
+            if processes['remaining_pids'] or ram['leftovers']:
+                print('See the summary for remaining processes or RAM scratch.', flush=True)
+                status = status or 1
+        finally:
+            save(results / 'summary.json', summary)
+            signal.signal(signal.SIGINT, previous_interrupt)
+            print('Summary: ' + str(results / 'summary.json'), flush=True)
+    return status
 
 
 def probe_interval(index):
@@ -769,6 +902,8 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--dry-run', action='store_true', help='Verify files and show the plan; never probe hardware or launch programs.')
     mode.add_argument('--cleanup', action='store_true', help='Remove only the delivered runtime; keep results and all RAM entries.')
+    mode.add_argument('--interactive', nargs='?', const='', metavar='URL',
+                      help='Try real input in a protected window; no automated checks or recording.')
     mode.add_argument('--input-probes', type=int, metavar='N',
                       help='Diagnostic short with N phase-spread input probes; not sustained acceptance.')
     args = parser.parse_args(argv)
@@ -804,6 +939,11 @@ def main(argv=None):
             print(str(error), flush=True)
             return 1
         (bundle / 'tmp').mkdir(exist_ok=True)
+        if args.interactive is not None:
+            (bundle / 'results').mkdir(exist_ok=True)
+            stamp = datetime.datetime.now().astimezone().strftime('%Y-%m-%d_%H%M%S')
+            results = Path(tempfile.mkdtemp(prefix=stamp + '-interactive-', dir=bundle / 'results'))
+            return interactive_session(bundle, results, args.interactive, args.native_frame_timing, session)
         os.environ['TMPDIR'] = str(bundle / 'tmp')
         sys.path.insert(0, str(bundle / 'support'))
         from guest_test_support.media import analyze

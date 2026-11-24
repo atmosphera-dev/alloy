@@ -235,7 +235,7 @@ executable("alloy_guest_media_consumer") {
             "//third_party/wayland-protocols:viewporter_protocol",
             "//third_party/wayland-protocols:presentation_time_protocol" ]
   configs += [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
-  libs = [ "pulse-simple", "pulse" ]
+  libs = [ "pulse-simple", "pulse", "xkbcommon", "cairo" ]
   use_libcxx_modules = false
 }
 

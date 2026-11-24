@@ -5,6 +5,7 @@
 // App-only snapshot, not a library fallback or another transport. Each queue
 // owns its own Picture value/reference; immutable readback bytes can be shared.
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <functional>
@@ -36,6 +37,7 @@ struct Picture {
   uint64_t readback_ready_app_us = 0;
   uint64_t acquire_ready_app_us = 0;
   std::shared_ptr<PictureIdentity> identity;
+  std::shared_ptr<std::atomic<uint64_t>> click_marker;
   std::function<std::shared_ptr<const std::vector<uint8_t>>(CefRefPtr<AlloyGuestFrame>)> readback;
   std::function<void(const Picture&)> on_readback;
   std::shared_ptr<const Metadata> metadata;

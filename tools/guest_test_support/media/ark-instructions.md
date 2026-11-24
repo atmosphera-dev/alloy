@@ -1,5 +1,13 @@
 # Alloy M4 hardware test on ark
 
+## Try click feel by hand
+
+1. In your normal niri terminal, run `~/TemporaryFiles/alloy/plans/guest-mode/m4-fast-video-sound/ark-run/run-ark-media-test --interactive`.
+2. Click the buttons and draw dots on the canvas; try both single clicks and quick bursts.
+3. Type in the text field and scroll the list to see how they respond.
+4. The corner shows click-to-screen time; add a quoted URL after `--interactive` to try your own page, where it shows a next-frame estimate instead.
+5. Close the window and tell us how it felt. The terminal prints the path to your short summary; there is no pass or fail.
+
 From a terminal in your existing niri session, run `./run-ark-media-test`.
 
 The full run takes about **35-40 minutes when the screen stays on**, including

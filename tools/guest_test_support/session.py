@@ -5,13 +5,16 @@ import json
 import os
 from pathlib import Path
 import queue
+import pwd
 import re
+import select
 import signal
 import subprocess
 import threading
 import time
 
 from .display import environment
+from .certificate import stage_nss_certificate
 
 
 def descendants(pid):
@@ -38,14 +41,24 @@ def descendants(pid):
     return found
 
 
-def process_role(arguments):
+def process_role(arguments, executable=None):
     # Chromium rewrites /proc/cmdline to one space-separated process title.
     # Before that rewrite, the same flags are distinct NUL-separated arguments.
-    title = b' '.join(arguments)
-    if re.search(rb'(?:^|\s)--alloy-supervisor(?:\s|$)', title):
-        return 'supervisor'
-    match = re.search(rb'(?:^|\s)--type=([a-z0-9-]+)(?:\s|$)', title)
-    return match[1].decode() if match else 'browser'
+    fields = [field for field in arguments if field]
+    if len(fields) == 1:
+        title = fields[0]
+        prefix = os.fsencode(executable) if executable is not None else title.split(b' ', 1)[0]
+        fields = title[len(prefix):].split() if title.startswith(prefix) else []
+    else:
+        fields = fields[1:]  # argv[0] is a path, never a role token.
+    for role in (b'--alloy-wait-owner', b'--alloy-supervisor'):
+        if role in fields:
+            return 'wait-owner' if role == b'--alloy-wait-owner' else 'supervisor'
+    for field in fields:
+        match = re.fullmatch(rb'--type=([a-z0-9-]+)', field)
+        if match:
+            return match[1].decode()
+    return 'browser'
 
 
 class OwnedProcesses:
@@ -65,7 +78,7 @@ class OwnedProcesses:
             if exe not in {out / 'alloy_guest_host', out / 'alloy_guest_engine'}:
                 os.close(handle)
                 continue
-            role = process_role(argv)
+            role = process_role(argv, str(exe))
             self.members.append({'pid': pid, 'exe': str(exe), 'role': role})
             self.handles.append(handle)
 
@@ -98,6 +111,62 @@ class OwnedProcesses:
         for handle in self.handles:
             os.close(handle)
         self.handles.clear()
+
+
+def kill_renderers(handles, wait_for_exit=True):
+    """Signal original renderer identities; optionally observe their actual exit."""
+    targets = [(row, fd) for row, fd in handles if row['role'] == 'renderer']
+    assert targets, 'No captured renderer for the immediate-crash regression'
+    for row, fd in targets:
+        signal.pidfd_send_signal(fd, signal.SIGKILL)
+    if not wait_for_exit:
+        return [row for row, fd in targets]
+    deadline = time.monotonic() + 30
+    for row, fd in targets:
+        event = select.poll()
+        event.register(fd, select.POLLIN)
+        assert event.poll(max(0, int((deadline - time.monotonic()) * 1000))), row
+    return [row for row, fd in targets]
+
+
+RENDERER_CRASH_ABORT = -10000
+
+
+def navigate_after_crash(client, view, url, title):
+    """The app reacts to one crash outcome with one new navigation, never a timer."""
+    after = len(client.events)
+    client.send(f'navigate guest {view} {url}')
+    request = client.wait('guest', 'navigate-queued', after=after)['request']
+    assert request > 0
+    first = client.wait('guest', 'load', lambda value: value['view'] == view, after=after)
+    assert first['request'] == request, first
+    assert first['status'] in (200, RENDERER_CRASH_ABORT), first
+    outcomes = [first]
+    loaded = first
+    if first['status'] == RENDERER_CRASH_ABORT:
+        assert first['reason'] == 'renderer-crash', first
+        # This is a new explicit app request made only in response to the abort.
+        following = len(client.events)
+        client.send(f'navigate guest {view} {url}')
+        retry = client.wait('guest', 'navigate-queued', after=following)['request']
+        assert retry > request
+        loaded = client.wait('guest', 'load', lambda value: value['view'] == view,
+                             after=following)
+        assert loaded['request'] == retry and loaded['status'] == 200 and \
+            loaded['document'] > first['document'], loaded
+        outcomes.append(loaded)
+    client.wait('guest', 'title', lambda value: value['view'] == view and
+                value['document'] == loaded['document'] and value['title'] == title, after=after)
+    return dict(after=after, outcomes=outcomes, loaded=loaded)
+
+
+def assert_navigation_outcomes(client, observation):
+    """Check after terminal close/reader drain, not a delay-based quiet window."""
+    expected = observation['outcomes']
+    view = expected[0]['view']
+    actual = [value for value in client.events[observation['after']:]
+              if value['name'] == 'guest' and value['event'] == 'load' and value['view'] == view]
+    assert actual == expected, (actual, expected)
 
 
 class Client:
@@ -188,7 +257,8 @@ class Client:
             try:
                 if (proc / 'exe').resolve(strict=True) != self.out.resolve() / 'alloy_guest_host':
                     continue
-                if process_role((proc / 'cmdline').read_bytes().split(b'\0')) != 'supervisor':
+                if process_role((proc / 'cmdline').read_bytes().split(b'\0'),
+                                str(self.out.resolve() / 'alloy_guest_host')) != 'supervisor':
                     continue
                 # The supervisor owns the authoritative RAM pin. Chromium
                 # relocates/overwrites its initial environment for process
@@ -198,28 +268,25 @@ class Client:
                         target = descriptor.readlink()
                     except FileNotFoundError:
                         continue
-                    if target.name.startswith(f'alloy-guest-{os.getuid()}-') and target.is_dir():
-                        roots.add(target)
+                    if str(target) == '/dev/shm':
+                        roots.add(Path('/proc') / str(pid) / 'root/dev/shm')
             except (FileNotFoundError, ProcessLookupError):
                 continue
         assert len(roots) == 1, 'Expected the one newly prepared supervisor RAM pin'
         scratch = roots.pop()
-        assert scratch.is_absolute() and scratch.resolve(strict=True) == scratch
+        # Preserve the proc magic-link traversal into this exact mount view;
+        # realpath would collapse it back into the observer's /dev/shm.
+        assert scratch.is_absolute()
         info = scratch.stat()
+        assert info.st_dev != os.stat('/dev/shm').st_dev
         assert info.st_uid == os.getuid() and info.st_mode & 0o777 == 0o700
         backing = subprocess.run(['stat', '-f', '--format=%T', str(scratch)],
                                  text=True, capture_output=True, check=True).stdout.strip()
         assert backing == 'tmpfs', (scratch, backing)
-        home, data = scratch / 'home', scratch / 'data'
         with (self.root / ('guest-certificate-input-' + name + '.log')).open('x') as log:
-            for nss in (home / '.pki/nssdb', data / 'pki/nssdb'):
-                assert nss.resolve(strict=True) == nss and nss.is_dir(), nss
-                if not (nss / 'cert9.db').exists():
-                    subprocess.run(['certutil', '-N', '--empty-password', '-d', 'sql:' + str(nss)],
-                        env=self.env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=20)
-                subprocess.run(['certutil', '-A', '-d', 'sql:' + str(nss), '-n', 'Alloy guest fixture',
-                    '-t', 'C,,', '-i', str(self.trusted_certificate)], env=self.env,
-                    stdout=log, stderr=subprocess.STDOUT, check=True, timeout=20)
+            for relative in ('home/.pki/nssdb', 'data/pki/nssdb'):
+                stage_nss_certificate(int(scratch.parts[2]), relative, self.trusted_certificate,
+                                      pwd.getpwuid(os.getuid()).pw_name, log, self.env)
 
     def active(self, name='guest'):
         return self.wait(name, 'state', lambda value: value['state'] == 'ACTIVE')

@@ -4,7 +4,7 @@
 
 Linux guest sessions apply pre-engine Landlock write refusal and verified RAM
 scratch, with Chromium's user-namespace sandbox. See `guest-protection-linux.md`
-for the actual limits, including same-user procfs control writes and metadata.
+for the actual limits, including deliberate same-user inspection and metadata.
 M3 adds the experimental CPU stream capability described in `guest-streaming.md`;
 native integration and accessibility have separate capability reports. Required
 protection that is unavailable refuses admission; it never selects an in-process
@@ -53,9 +53,30 @@ whose `Navigate` method uses CEF's URL/scheme admission. This is not a remote `C
 facade. Multiple views use one context; different sessions use different
 contexts and browser crash groups.
 
-Invalid URLs return false from Navigate before admission; they do not change
-the live document or emit a load-completion callback for it. Native URL
-normalization is shared with CEF, including bare-hostname scheme insertion.
+`Navigate` returns a nonzero, increasing request ID local to that view, or zero
+if rejected. Invalid URLs are rejected before admission; they do not change the
+live document or emit a completion. Native URL normalization is shared with CEF,
+including bare-hostname scheme insertion.
+
+A queued navigation belongs to its view, not a URL or stream generation. Each
+accepted request gets exactly one `OnNavigationComplete(view, request, document,
+status)`, including failure, cancellation by a newer request, or retirement on
+close. A request cancelled before native start reports `ERR_ABORTED` (-3) and
+document 0; it is not attributed to the current document. Native-initiated
+loads retain their document reports with request 0. Title and frame events
+remain keyed by document.
+A navigation racing an external kill either loads or completes with
+`ALLOY_GUEST_NAVIGATION_RENDERER_CRASHED` (-10000), distinguishable from native
+app/user cancellation (`ERR_ABORTED`, -3). The constant is declared in
+`include/internal/alloy_guest_navigation_types.h` for C and C++ consumers.
+The app receives an actual outcome, not just the earlier queue acknowledgement.
+There is no automatic retry: after a crash abort the next app-requested navigation
+loads in a new renderer. A replacement document or closed view still retires
+the original intent explicitly. No process-readiness check can serialize a
+navigation with a kill sent outside the browser before that process exits.
+Native document adoption is independent of that single-use outcome: a pending
+cross-site renderer can still commit after the old primary crashes. Its matching
+document, title and stream become live without a second completion callback.
 
 ## Sequences, ownership and shutdown
 
@@ -63,7 +84,7 @@ normalization is shared with CEF, including bare-hostname scheme insertion.
 |---|---|---|
 | 1 | Lifecycle | STARTING, PREPARED, ACTIVE, CLOSING, CLOSED; failures are explicit |
 | 2 | Callbacks | One dedicated serialized client sequence per session, independent of app-side CEF UI |
-| 3 | Queued methods | True means queued, not completed; callbacks observe actual creation, page title/load or terminal retirement |
+| 3 | Queued methods | True (or a nonzero navigation request ID) means queued, not completed; callbacks observe actual results |
 | 4 | Reentrancy | Callbacks may close/release owners; closing synchronously stops new client admission |
 | 5 | Identity | Session, view, native document, request and stream generation remain distinct; IDs are not authority |
 | 6 | Close | Graceful: cancel view owners, run native browser close (page handlers may delay), then wait for supervisor teardown/reaping |
@@ -87,18 +108,66 @@ observations under their explicit evidence directories.
 
 ## Process and extension boundary
 
-The app uses `posix_spawn`. Its fixed static entry closes ungranted inherited
+The app uses a C-only
+`clone3(CLONE_PIDFD|CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNS)` adapter,
+not a shell, a spawn-then-pin sequence or post-fork C++. The top static entry is
+PID 1 in the guest enclosure. Its original pidfd exists atomically with the
+process; its death makes Linux kill and reap every enclosure member, including
+stopped processes and native forks that have not registered yet. The app's
+signal mask, dispositions, child reaper and namespace membership stay unchanged.
+
+Before its fixed exec, the enclosure child makes mount propagation private,
+mounts procfs for its PID namespace and starts its own POSIX session. Real CEF
+needs matching `/proc/<pid>` lookups for native renderer status; the inherited
+outer procfs resolves those local numbers to unrelated processes. This does not
+add a read-only filesystem view or IPC isolation, or expand proc write grants.
+
+The enclosure also mounts its own 1 GiB tmpfs at its private `/dev/shm`, with
+noexec, nosuid and nodev. HOME, XDG, CEF and temporary writer paths use that
+mount; no `alloy-guest-*` directory is created in shared RAM or on disk. The
+kernel reclaims the mount after the last reference ends, including app/init or
+supervisor SIGKILL. Cleanup does not depend on a supervisor walking directories.
+This is not a same-user tenant boundary: a program deliberately inspecting
+`/proc/<pid>/root` can read scratch and hold a reference that retains its memory
+after the guest ends. The report discloses this observer limit; no dumpable or
+extra isolation mechanism is selected.
+
+The static init owns a real SIGKILL/waitid probe and a gated supervisor. READY
+and the app's Close/Terminate share one locked admission decision. One dedicated
+app-side custody thread performs capability checks, signals and final waits.
+Close/Terminate post requests; the calling thread's later seccomp or signal
+policy does not supply teardown authority. The custody thread remains responsive
+while the callback worker is blocked, including when init or its supervisor is
+stopped. Failed force attempts remain pending and retry. A refused final wait
+retains the exact pidfd and retries without publishing completion or dropping
+the reaping obligation. Failures remain recorded even after eventual cleanup.
+Final completion waits for the original init's exit barrier, not control EOF or
+the FINISHED receipt alone. App forks close inherited session handles without
+shutting down the parent's endpoints. No product close timeout is selected.
+
+Alloy's static children use the same clone3 pinned creation primitive. Native
+Chromium namespace/zygote forks remain inside the kernel enclosure. The fixed
+static entry closes ungranted inherited
 handles and stdio, sanitizes loader/plugin/desktop environment, registers the
 runtime with the supervisor, and seals actual pre-engine facts before the fixed
 engine exec. The Linux lock adds actual write refusal and managed RAM paths;
 bootstrap startup facts alone are not the enforcement proof.
 
-The supervisor obtains kernel sender credentials and pidfds before acknowledging
+The supervisor obtains kernel sender credentials, pins the process, then proves
+the private registration peer is still live before acknowledging
 each entry. Native exec and zygote-fork routes preserve registration capability
 and obtain fresh liveness endpoints. Peer endpoints do not leak into descendants.
 Threadless Linux liveness notification preserves Chromium's single-threaded
 sandbox setup; parent-death signals are supplementary, not the cleanup authority.
 Close and runtime admission share one supervisor sequence.
+
+Before admission, refused clone3 flags, user-namespace ID mapping,
+`pidfd_send_signal(SIGKILL)` or `waitid(P_PIDFD)` produce an unavailable report
+naming the operation and errno. Resource exhaustion or a corrupt/failed launch
+is a failure, not a successful cleanup or a weaker retry. No clone fallback or
+newer `SO_PEERPIDFD` baseline is used. Flatpak, strict Snap and default Docker
+seccomp do not currently support this route when their policies deny those
+operations. Flatpak's parked adapter is not enabled by an environment marker.
 
 The control envelope negotiates protocol, build, experimental API hash and
 feature availability. It uses explicit byte order, exact lengths and ordered
@@ -125,6 +194,31 @@ CPU startup is not GPU transport or 1080p60 evidence. Scratch, swap, external
 services, metadata and persistence limits remain in the copied protection report.
 
 ## Verification
+
+Lifetime custody verification uses cloudbuild task `gm-lifetime`, guest
+`alloy-gm-lifetime`, workspace `/home/builder/work/alloy`, with
+`TMPDIR=/home/builder/work/tmp`. On that guest, after the matching build:
+
+```sh
+python3 repo/tools/guest_lifetime_probe.py --evidence evidence/lifetime-fixtures-new
+python3 repo/tools/guest_lifetime_sdk_probe.py --out src/out/Verify_Alloy --evidence evidence/lifetime-sdk-new
+python3 repo/tools/testdata/guest-lifetime/zygote_probe.py --out src/out/Verify_Alloy --evidence evidence/lifetime-zygote-new
+python3 repo/tools/guest_scratch_probe.py --out src/out/Verify_Alloy --evidence evidence/lifetime-scratch-new
+python3 repo/tools/guest_lock_probe.py --expected-hostname alloy-gm-lifetime --out src/out/Verify_Alloy --check all --evidence evidence/lifetime-lock-new
+```
+
+The lifetime matrices exercise default SIGCHLD, SIG_IGN, SA_NOCLDWAIT and an
+app-owned reaper. Fixture-only PID reuse, seccomp filters and interposition do
+not change the product launch path. The receive/fork test holds a newly received
+pidfd before publication and verifies the app's fork closes it. The root-only
+zygote tracer holds an actual Chromium newborn before registration, detaches it
+in confirmed SIGSTOP, and retains its original pidfd across custodian loss.
+Each invocation needs a new evidence path; repeat the SDK, zygote and existing
+gates against Release as well.
+The scratch matrix verifies ordinary mount invisibility and no remaining mount,
+open-file or mapped-file reference after death, except its explicit same-user
+observer cases. Those verify retention until the observer closes its handle or
+unmaps the file, including a mapping whose descriptor was already closed.
 
 The M1 execution plan names DigitalOcean `alloy-gm-m1`, task `gm-m1`, allocated
 in sfo2 under addendum 01. All commands run there, from

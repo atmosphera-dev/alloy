@@ -16,7 +16,9 @@ import time
 from workspace import validate_output, workspace_path
 from guest_test_support.display import environment
 from guest_test_support.fixtures import Fixtures, tracker_loopback_aliases
-from guest_test_support.session import Client, OwnedProcesses, descendants
+from guest_test_support.native_consumer import native_consumer_executable
+from guest_test_support.session import (Client, OwnedProcesses, descendants, kill_renderers,
+                                       navigate_after_crash, assert_navigation_outcomes)
 
 REPO = Path(__file__).resolve().parents[1]
 WORK = workspace_path(REPO)
@@ -36,19 +38,31 @@ def frame(kind, payload=b'', version=1, session=b'\x01' + b'\0' * 15):
 
 
 def incompatible(out, root, kind):
+    with native_consumer_executable(out) as driver:
+        return _incompatible(out, root, kind, driver)
+
+
+def _incompatible(out, root, kind, driver):
     env = environment(root, out)
-    env.update(ALLOY_GUEST_RUNTIME='1', ALLOY_GUEST_BOOTSTRAP=str(out / 'alloy_guest_host'))
     control, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    resources, resource_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    process = os.posix_spawn(str(out / 'alloy_guest_host'),
-        [str(out / 'alloy_guest_host'), '--alloy-supervisor'], env,
-        file_actions=[(os.POSIX_SPAWN_DUP2, peer.fileno(), 198),
-                      (os.POSIX_SPAWN_DUP2, resource_peer.fileno(), 200)])
-    peer.close()
-    resource_peer.close()
-    handle = os.pidfd_open(process)
+    handle = None
+    process = None
     control.settimeout(120)
     try:
+        pinned = root / 'pinned_spawn.o'
+        source = REPO / 'src/brave/alloy/guest'
+        with (root / 'compile-wire.log').open('x') as log:
+            subprocess.run(['gcc', '-std=c11', '-O2', '-I', str(REPO / 'src'), '-c',
+                            str(source / 'linux_lock/pinned_spawn.c'), '-o', str(pinned)],
+                           stdout=log, stderr=subprocess.STDOUT, check=True)
+            subprocess.run(['g++', '-std=c++20', '-Wall', '-Wextra', '-Werror', '-pthread',
+                            '-I', str(REPO / 'src'), str(source / 'session/supervisor.cc'),
+                            str(REPO / 'tools/guest_test_support/wire_driver.cc'), str(pinned),
+                            '-ldl', '-o', str(driver)], stdout=log, stderr=subprocess.STDOUT, check=True)
+        process = subprocess.Popen([str(driver), kind], env=env, stdin=peer,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        peer.close()
+        handle = os.pidfd_open(process.pid)
         build = 'wrong-build'
         if kind == 'api':
             identity = (out / 'gen/brave/alloy/guest/build_identity.h').read_text()
@@ -66,18 +80,27 @@ def incompatible(out, root, kind):
         poll = select.poll()
         poll.register(handle, select.POLLIN)
         assert poll.poll(30000), 'incompatible peer did not exit/reap'
-        got, status = os.waitpid(process, 0)
-        assert got == process
-        return {'case': kind + '-mismatch', 'supervisor': process, 'status': status,
+        status = process.wait(timeout=30)
+        assert status == 0, status
+        return {'case': kind + '-mismatch', 'app': process.pid, 'status': status,
+                'expected_cleanup': 'failed' if kind == 'version' else 'clean',
                 'response': response.hex(), 'admitted': False}
     finally:
         control.close()
-        resources.close()
-        os.close(handle)
+        peer.close()
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(timeout=30)
+        if handle is not None:
+            os.close(handle)
 
 
 def compile_c(out, evidence):
-    executable = evidence / 'guest_c_sdk_consumer'
+    with native_consumer_executable(out) as executable:
+        return _compile_c(out, evidence, executable)
+
+
+def _compile_c(out, evidence, executable):
     command = ['gcc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-pthread',
                 '-DUSING_CEF_SHARED', '-I', str(WORK / 'src'),
                 '-I', str(WORK / 'src/cef'), '-I', str(out / 'gen/cef'),
@@ -112,7 +135,7 @@ def foundation(out, evidence, fixtures):
                     '-I', str(REPO / 'src'), '-I', str(WORK / 'src'),
                     str(REPO / 'tools/guest_test_support/registration_exit.c'),
                     *[str(REPO / 'src/brave/alloy/guest/linux_lock' / (leaf + '.c'))
-                      for leaf in ('ram_scratch', 'child_launch')],
+                      for leaf in ('ram_scratch', 'child_launch', 'pinned_spawn')],
                     '-o', str(registration)], check=True)
     with (evidence / 'registration-exit.log').open('x') as log:
         subprocess.run([str(registration)], stdout=log, stderr=subprocess.STDOUT,
@@ -203,7 +226,7 @@ def foundation(out, evidence, fixtures):
         after = len(client.events)
         client.send(f'navigate guest {page["view"]} http://[')
         rejected = client.wait('guest', 'navigate-queued', after=after)
-        assert rejected['ok'] is False, rejected
+        assert rejected['request'] == 0 and rejected['ok'] is False, rejected
         client.send(f'navigate guest {page["view"]} {fixtures.base}/title/VALID_AFTER_INVALID')
         resumed = client.wait('guest', 'title', lambda v: v['title'] == 'VALID_AFTER_INVALID', after=after)
         assert resumed['view'] == page['view'] and resumed['document'] > page['document']
@@ -214,7 +237,7 @@ def foundation(out, evidence, fixtures):
         blank = client.wait('guest', 'view-ready', after=after)
         after = len(client.events)
         client.send(f'navigate guest {blank["view"]} http://[')
-        assert client.wait('guest', 'navigate-queued', after=after)['ok'] is False
+        assert client.wait('guest', 'navigate-queued', after=after)['request'] == 0
         client.send(f'navigate guest {blank["view"]} {fixtures.base}/title/VALID_BLANK_OWNER')
         client.wait('guest', 'title', lambda v: v['view'] == blank['view'] and v['title'] == 'VALID_BLANK_OWNER',
                     after=after)
@@ -394,6 +417,47 @@ def foundation(out, evidence, fixtures):
     return rows
 
 
+def recovery(out, evidence, fixtures, client_factory=None, interrupt=None, close_observer=None,
+             observe=None):
+    """Race the kill, then separately observe exit: one outcome and next-load recovery."""
+    client_factory = client_factory or Client
+    close_observer = close_observer or close_and_observe
+    if interrupt is None:
+        def interrupt(client, wait_for_exit):
+            processes = OwnedProcesses(client.process.pid, out)
+            try:
+                return kill_renderers(zip(processes.members, processes.handles), wait_for_exit)
+            finally:
+                processes.close()
+    if observe is None:
+        def observe(client):
+            processes = OwnedProcesses(client.process.pid, out)
+            try:
+                return processes.members
+            finally:
+                processes.close()
+    rows = []
+    for mode in ('race', 'exited'):
+        with client_factory(out, evidence / mode / 'client') as client:
+            client.start()
+            client.active()
+            page = client.page(fixtures.base + '/title/BEFORE_IMMEDIATE_CRASH', 'BEFORE_IMMEDIATE_CRASH')
+            client.wait('guest', 'load', lambda value: value['view'] == page['view'] and value['status'] == 200)
+            killed = interrupt(client, mode == 'exited')
+            observation = navigate_after_crash(client, page['view'],
+                fixtures.base + '/title/IMMEDIATE_CRASH_RECOVERED', 'IMMEDIATE_CRASH_RECOVERED')
+            assert observation['loaded']['document'] > page['document'], observation
+            replacements = [row for row in observe(client) if row['role'] == 'renderer' and
+                            row['pid'] not in {item['pid'] for item in killed}]
+            assert replacements, 'No replacement renderer after the crash'
+            close_observer(client, out)
+            client.finish()
+            assert_navigation_outcomes(client, observation)
+            rows.append(dict(case='renderer-crash-navigation-' + mode, killed=killed,
+                             outcomes=observation['outcomes'], replacements=replacements))
+    return rows
+
+
 def smoke(out, evidence, fixtures):
     with Client(out, evidence / 'client') as client:
         client.start()
@@ -441,10 +505,36 @@ def blocking(out, evidence, fixtures, data):
     return rows
 
 
+def navigation_pair(out, evidence, fixtures, identical):
+    first_title = 'REQUEST_B' if identical else 'REQUEST_A'
+    second = f'{fixtures.base}/title/REQUEST_B'
+    with Client(out, evidence / 'client') as client:
+        client.start()
+        client.active()
+        client.send(f'create guest {fixtures.base}/title/{first_title} {second}')
+        view = client.wait('guest', 'view-ready')['view']
+        client.wait('guest', 'load', lambda v: v['status'] == 200)
+        close_and_observe(client, out)
+        client.finish()
+        queued = [v for v in client.events if v['event'] == 'navigate-queued']
+        outcomes = [v for v in client.events if v['event'] == 'load' and v['view'] == view]
+        assert len(queued) == 2 and all(v['ok'] for v in queued), queued
+        requests = [v.get('request', 0) for v in queued]
+        assert 0 < requests[0] < requests[1], ('distinct returned navigation IDs', queued, outcomes)
+        assert [(v.get('request'), v['status']) for v in outcomes] == [
+            (requests[0], -3), (requests[1], 200)], ('one outcome per ID', queued, outcomes)
+        assert outcomes[0]['document'] == 0 and outcomes[1]['document'] > 0, outcomes
+        assert any(v['event'] == 'title' and v['view'] == view and
+                   v['document'] == outcomes[1]['document'] and v['title'] == 'REQUEST_B'
+                   for v in client.events), client.events
+        return [dict(queued=queued, outcomes=outcomes)]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--check', choices=('foundation', 'smoke', 'blocking'), required=True)
+    parser.add_argument('--check', choices=('foundation', 'smoke', 'blocking', 'recovery',
+                                           'navigation-pair', 'navigation-identical'), required=True)
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--alloy-data-dir', type=Path)
     args = parser.parse_args(argv)
@@ -466,13 +556,19 @@ def main(argv=None):
                 rows = foundation(out, evidence, fixtures)
             elif args.check == 'smoke':
                 rows = smoke(out, evidence, fixtures)
+            elif args.check == 'recovery':
+                rows = recovery(out, evidence, fixtures)
+            elif args.check in ('navigation-pair', 'navigation-identical'):
+                rows = navigation_pair(out, evidence, fixtures, args.check == 'navigation-identical')
             else:
                 rows = blocking(out, evidence, fixtures, args.alloy_data_dir.resolve())
             (evidence / 'fixture-requests.json').write_text(json.dumps(fixtures.requests, indent=2) + '\n')
         result.update(status='passed', cases=rows, seconds=time.monotonic() - started)
         (evidence / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
         marker = {'foundation': 'GUEST_FOUNDATION_PASS', 'smoke': 'GUEST_SMOKE_PASS',
-                  'blocking': 'GUEST_BLOCKING_PASS'}[args.check]
+                  'blocking': 'GUEST_BLOCKING_PASS', 'recovery': 'GUEST_RECOVERY_PASS',
+                  'navigation-pair': 'GUEST_NAVIGATION_PAIR_PASS',
+                  'navigation-identical': 'GUEST_NAVIGATION_IDENTICAL_PASS'}[args.check]
         print(marker, flush=True)
         return 0
     except BaseException as error:

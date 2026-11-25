@@ -227,12 +227,21 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     if (audio) media->SynchronizeClock();
   }
   void OnTitleChanged(CefRefPtr<AlloyGuestView>, uint64_t document, const CefString& title) override {
+    AdmitDocument(document);
     if (interactive_) return;
     Event("title", ",\"document\":" + std::to_string(document) + ",\"title\":" + Quote(title.ToString()));
   }
-  void OnNavigationComplete(CefRefPtr<AlloyGuestView>, uint64_t document, int status) override {
-    { std::lock_guard lock(mutex_); document_ = document; }
-    Event("load", ",\"document\":" + std::to_string(document) + ",\"status\":" + std::to_string(status));
+  void OnNavigationComplete(CefRefPtr<AlloyGuestView>, uint64_t request,
+                            uint64_t document, int status) override {
+    Event("load", ",\"request\":" + std::to_string(request) +
+          ",\"document\":" + std::to_string(document) + ",\"status\":" + std::to_string(status));
+  }
+  void AdmitDocument(uint64_t document) {
+    // A terminal navigation outcome need not represent an admitted document.
+    // Like the stream reference consumer, track ownership from live delivery.
+    if (!document) return;
+    std::lock_guard lock(mutex_);
+    document_ = document;
   }
   void OnClosed(CefRefPtr<AlloyGuestView>, const CefString& reason) override {
     Event("view-closed", ",\"reason\":" + Quote(reason.ToString()));
@@ -252,6 +261,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   }
   void OnFrame(CefRefPtr<AlloyGuestFrame> frame) override {
     if (frame->GetSurface()) return;
+    AdmitDocument(frame->GetDocumentId());
     alloy::reference::Picture picture{frame, nullptr};
     if (gpu_mode_ && wayland_window_ && player_started_) {
       auto gpu = frame->GetGpuBuffer(); char forbidden;
@@ -386,7 +396,9 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     }
     if (command == "navigate") {
       std::string url; std::getline(input >> std::ws, url);
-      Event("navigate-queued", ",\"ok\":" + std::string(view && view->Navigate(url) ? "true" : "false"));
+      const auto request = view ? view->Navigate(url) : 0;
+      Event("navigate-queued", ",\"ok\":" + std::string(request ? "true" : "false") +
+            ",\"request\":" + std::to_string(request));
     } else if (command == "record" || command == "interactive") {
       const bool interactive = command == "interactive";
       std::string path;

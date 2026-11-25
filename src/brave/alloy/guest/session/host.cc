@@ -17,6 +17,7 @@
 
 #include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <fcntl.h>
 #include <functional>
@@ -577,6 +578,8 @@ int RunBrowser(const CefMainArgs& args) {
       facts.magic != ALLOY_GUEST_FACTS_MAGIC || facts.process != getpid() ||
       !facts.before_engine || !facts.handles_closed ||
       facts.developmental_unavailable != static_cast<unsigned int>(developmental) ||
+      strnlen(facts.gpu_adapter, sizeof(facts.gpu_adapter)) == sizeof(facts.gpu_adapter) ||
+      settings.gpu_adapter != facts.gpu_adapter ||
       fcntl(ALLOY_GUEST_LIVENESS_FD, F_GETOWN) != getpid())
     return 125;
   const char* scratch = getenv("ALLOY_GUEST_CEF_ROOT");
@@ -792,7 +795,7 @@ int RunBrowser(const CefMainArgs& args) {
       }
     }
     if (!closing && preflight && preflight->done() && !prepared_queued) {
-      auto protection = LinuxProtectionFields(abi, preflight->facts(), developmental);
+      auto protection = LinuxProtectionFields(abi, preflight->facts(), developmental, settings.gpu_adapter);
       if (!protection || !PackFields({(*protection)[0], (*protection)[1], (*protection)[2],
               (*protection)[3], (*protection)[4], "1", "1", "1", std::to_string(features)},
               &prepared.payload) || !session.Prepared(report)) {

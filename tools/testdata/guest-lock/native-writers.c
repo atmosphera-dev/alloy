@@ -13,7 +13,7 @@ int main(int argc, char** argv) {
   if (argc < 2 || !alloy_lock_prepare_scratch()) return 1;
   pid_t child = fork();
   if (!child) {
-    if (!alloy_lock_writer_paths() || !alloy_lock_enforce() ||
+    if (!alloy_lock_writer_paths() || !alloy_lock_enforce(NULL) ||
         !alloy_lock_drop_setup_capability()) _exit(2);
     execv(argv[1], argv + 1);
     _exit(3);

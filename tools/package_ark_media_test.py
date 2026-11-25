@@ -91,7 +91,7 @@ def main():
         source_delivery_sha256=digest(work / 'evidence/ark-release-final-source-01.json'),
         args_gn=(out / 'args.gn').read_text(),
         runtime_sha256={name: digest(runtime / name) for name in required},
-        scope='User-run protected GPU and real analog audio acceptance; not yet measured on ark',
+        scope='User-run protected GPU and current default ALSA hardware audio acceptance; not yet measured on ark',
         display_route='existing-wayland-session',
         build_identity_sha256=digest(out / 'gen/brave/alloy/guest/build_identity.h'))
     (destination / 'bundle.json').write_text(json.dumps(metadata, indent=2) + '\n')

@@ -91,24 +91,31 @@ def verify_bundle(root):
     return metadata
 
 
-def select_sink(sinks, codec_root=Path('/proc/asound')):
-    candidates = []
-    for sink in sinks:
-        properties = sink.get('properties', {})
-        card = str(properties.get('alsa.card', ''))
-        if not card.isdecimal() or 'analog-stereo' not in sink.get('name', ''):
-            continue
-        codecs = list((codec_root / ('card' + card)).glob('codec#*'))
-        if not any('Codec: Realtek ALC269VC' in path.read_text() for path in codecs):
-            continue
-        if not re.fullmatch(r'[a-zA-Z0-9_.:-]+', sink['name']):
-            continue
-        if sink.get('monitor_source_name') != sink['name'] + '.monitor':
-            continue
-        candidates.append(sink)
-    require(len(candidates) == 1,
-            'Need one available Realtek ALC269VC analog-stereo output. Select its analog profile in your normal audio settings, then retry.')
-    return candidates[0]
+def select_sink(sinks, default_name, cards):
+    message = (f'Current default output "{default_name or "none"}" is not a real ALSA hardware sink. '
+               'Choose a real ALSA hardware output (alsa_output.*) as your default, then retry. '
+               'Null, virtual and network outputs cannot be used; this script changes no audio settings.')
+    matches = [sink for sink in sinks if sink.get('name') == default_name]
+    require(len(matches) == 1 and bool(re.fullmatch(r'alsa_output\.[a-zA-Z0-9_.:-]+', default_name)), message)
+    sink = matches[0]
+    sink_properties = sink.get('properties', {})
+    card_id = sink.get('card', sink_properties.get('device.id', ''))
+    associated = [card for card in cards if str(card.get('index')) == str(card_id)]
+    require(str(card_id).isdecimal() and len(associated) == 1, message)
+    card = associated[0]
+    properties = dict(card.get('properties', {}), **sink_properties)
+    alsa_card = str(properties.get('alsa.card', properties.get('api.alsa.card', '')))
+    require(alsa_card.isdecimal() and properties.get('device.api', 'alsa') == 'alsa'
+            and properties.get('device.class', 'sound') == 'sound', message)
+    require(sink.get('monitor_source_name', sink.get('monitor_source')) == default_name + '.monitor',
+            f'The current hardware output "{default_name}" needs its matching audio monitor before this test can run.')
+    profile = card.get('active_profile')
+    if isinstance(profile, dict):
+        profile = profile.get('name')
+    return sink, dict(name=default_name,
+        card=dict(index=card['index'], name=card.get('name'), alsa_card=alsa_card),
+        profile=profile, sample_specification=sink.get('sample_specification'),
+        reported_latency=sink.get('latency'), configured_latency=sink.get('configured_latency'))
 
 
 def capture(command, timeout=30, **kwargs):
@@ -127,7 +134,7 @@ def verify_audio_route(pid, hardware):
     ours = [stream for stream in streams if str(stream.get('properties', {}).get('application.process.id')) == str(pid)]
     try:
         require(len(ours) == 1 and int(ours[0]['sink']) == int(hardware['sink']['index']),
-                'The reference app is not connected to the selected Realtek output. No virtual/default-device result will be accepted.')
+                'The reference app is not connected to the selected hardware output. No virtual or different-device result will be accepted.')
     except RunFailure as error:
         raise OutputUnavailable(detail=str(error)) from error
 
@@ -171,8 +178,10 @@ def preflight(root, metadata, *, interactive=False):
     require(pulse_socket.exists() and stat.S_ISSOCK(pulse_socket.stat().st_mode),
             'Your local PipeWire/Pulse audio socket is unavailable. Run from your logged-in user session.')
     pulse_env = dict(os.environ, PULSE_SERVER=server)
+    default_name = capture(['pactl', 'get-default-sink'], env=pulse_env).decode().strip()
     sinks = json.loads(capture(['pactl', '--format=json', 'list', 'sinks'], env=pulse_env))
-    sink = select_sink(sinks)
+    cards = json.loads(capture(['pactl', '--format=json', 'list', 'cards'], env=pulse_env))
+    sink, audio_output = select_sink(sinks, default_name, cards)
     # Derived from PCM/monitor/mux copies, timing logs and the delivered fixture.
     seconds = 3600 + 2 * 20
     required = seconds * (48000 * 8 * 3 + 100 * 2048 + 60 * 2048) + 2 * (root / 'fixtures/source.mp4').stat().st_size
@@ -182,7 +191,7 @@ def preflight(root, metadata, *, interactive=False):
     require(free >= required, f'Need about {required / 2**30:.1f} GiB free inside the bundle filesystem; only {free / 2**30:.1f} GiB is free.')
     for name in ('alloy_guest_host', 'alloy_guest_engine', 'alloy_guest_media_consumer'):
         require(os.access(root / 'runtime' / name, os.X_OK), f'Runtime file is not executable: {name}.')
-    return dict(landlock_abi=abi, gpu_node=str(nodes[0]), audio_server=server, sink=sink,
+    return dict(landlock_abi=abi, gpu_node=str(nodes[0]), audio_server=server, sink=sink, audio_output=audio_output,
                 free_bytes=free, estimated_output_bytes=required, configuration=metadata['configuration'],
                 **session, display_route='existing-wayland-session', display_measurements={})
 
@@ -693,7 +702,7 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
     scratch = ScratchTracker(os.getpid())
     client = server = None
     temporary = None
-    result = dict(passed=False, seconds=seconds, scope='Protected GPU, real analog audio and existing-session Wayland window; user-run on ark')
+    result = dict(passed=False, seconds=seconds, scope='Protected GPU, current real ALSA hardware output and existing-session Wayland window; user-run on ark')
     receipts = []
     try:
         temporary = Path(tempfile.mkdtemp(prefix=name[0], dir=bundle / 'tmp'))
@@ -902,6 +911,7 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--dry-run', action='store_true', help='Verify files and show the plan; never probe hardware or launch programs.')
     mode.add_argument('--cleanup', action='store_true', help='Remove only the delivered runtime; keep results and all RAM entries.')
+    mode.add_argument('--short-only', action='store_true', help='Run only the 60-second short check; not full acceptance.')
     mode.add_argument('--interactive', nargs='?', const='', metavar='URL',
                       help='Try real input in a protected window; no automated checks or recording.')
     mode.add_argument('--input-probes', type=int, metavar='N',
@@ -909,7 +919,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.input_probes is not None:
         require(args.input_probes >= 100, 'The click-to-screen diagnostic needs at least 100 probes.')
-    diagnostic_short = args.input_probes is not None
+    diagnostic_short = args.short_only or args.input_probes is not None
     requested_stages = [('short', 60)] if diagnostic_short else [('short', 60), ('sustained', 1800)]
     bundle = args.bundle.absolute()
     require(bundle == bundle.resolve(), 'The bundle path must not be a symlink.')
@@ -929,7 +939,7 @@ def main(argv=None):
         if args.dry_run:
             verify_bundle(bundle)
             print('DRY RUN ONLY: checksum verification passed; no hardware probes or processes started.')
-            print('Plan: protected GPU + explicit Realtek analog sink; short check, then 1800 valid presentation seconds, capped at 60 wall minutes.')
+            print('Plan: protected GPU + current default ALSA hardware sink; short check, then 1800 valid presentation seconds, capped at 60 wall minutes.')
             print('Display: existing Wayland window and presentation feedback; suppressed/throttled callbacks produce INVALID intervals.')
             print('Normal, failed and interrupted runs verify owned RAM scratch cleanup and preserve failures.')
             return 0
@@ -971,7 +981,7 @@ def main(argv=None):
             require(ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0,
                     'Cannot establish owned-child cleanup.')
             for name, seconds in requested_stages:
-                print(f'Running {name} check ({seconds} seconds), with sound on the Realtek analog output.', flush=True)
+                print(f'Running {name} check ({seconds} seconds), with sound on {hardware["sink"]["name"]}.', flush=True)
                 stage_deadline = min(wall_deadline, wall_time() + 140) if name == 'short' else wall_deadline
                 stages[name] = run_stage(bundle, results, name, seconds, hardware, analyze, stage_deadline,
                                          input_probes=args.input_probes or 0, native_frame_timing=args.native_frame_timing)
@@ -1013,8 +1023,8 @@ def main(argv=None):
                 status = 'INVALID'
             save(results / 'summary.json', dict(stages=stages, scratch_cleanup=scratch_check,
                  control_cleanup_error=control_error, passed=bool(passed), status=status,
-                 mode='input-diagnostic' if args.input_probes is not None else 'full',
-                 native_frame_timing=args.native_frame_timing,
+                  mode='input-diagnostic' if args.input_probes is not None else ('short-only' if args.short_only else 'full'),
+                  native_frame_timing=args.native_frame_timing,
                  full_acceptance=bool(passed and not diagnostic_short)))
             if diagnostic_short:
                 print('SHORT CHECK ONLY - sustained acceptance was not run.', flush=True)

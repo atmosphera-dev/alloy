@@ -673,7 +673,8 @@ class SessionImpl final : public AlloyGuestSession {
     std::string reason = "failed";
     StateChanged("STARTING");
     bool launched = !core_->IsClosing() && LaunchSupervisor(&child,
-        settings_.developmental && settings_.required == Protection::kUnavailable);
+        settings_.developmental && settings_.required == Protection::kUnavailable,
+        settings_.gpu_adapter);
     if (launched)
       core_->SetChannel(child.channel);
     if (launched)

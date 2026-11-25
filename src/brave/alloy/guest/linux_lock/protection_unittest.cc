@@ -124,6 +124,17 @@ TEST(LinuxLockLaunchTest, RemappingCannotClobberALaterSource) {
   EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
+TEST(LinuxProtectionReportTest, DisclosesOnlyTheExplicitRenderNodeException) {
+  auto cpu = LinuxProtectionFields(4, ObservedSandbox());
+  ASSERT_TRUE(cpu);
+  EXPECT_EQ((*cpu)[4].find("renderD"), std::string::npos);
+  auto gpu = LinuxProtectionFields(4, ObservedSandbox(), false, "/dev/dri/renderD128");
+  ASSERT_TRUE(gpu);
+  EXPECT_NE((*gpu)[4].find("/dev/dri/renderD128 WRITE_FILE"), std::string::npos);
+  EXPECT_EQ((*gpu)[4].find("/dev/dri/card"), std::string::npos);
+  EXPECT_NE((*gpu)[4].find("no truncate/create/remove"), std::string::npos);
+}
+
 class LinuxLockTest : public testing::Test {
  protected:
   void SetUp() override {
@@ -136,7 +147,8 @@ class LinuxLockTest : public testing::Test {
   // owns cleanup, including the volatile root that Landlock cannot unlink from
   // its otherwise ungranted parent hierarchy.
   int Run(const std::function<bool()>& body,
-          const std::function<bool()>& prepare = [] { return true; }) {
+           const std::function<bool()>& prepare = [] { return true; },
+           const char* render_node = nullptr) {
     int pipe_fds[2];
     EXPECT_EQ(pipe(pipe_fds), 0);
     pid_t pid = fork();
@@ -149,7 +161,7 @@ class LinuxLockTest : public testing::Test {
       ssize_t count = readlink(alias, scratch, sizeof(scratch));
       if (count <= 0 || write(pipe_fds[1], scratch, count) != count) _exit(11);
       close(pipe_fds[1]);
-      if (!prepare() || !alloy_lock_enforce()) _exit(12);
+      if (!prepare() || !alloy_lock_enforce(render_node)) _exit(12);
       _exit(body() ? 0 : 13);
     }
     close(pipe_fds[1]);
@@ -249,6 +261,33 @@ TEST_F(LinuxLockTest, DeniesDurableWritesAndBothTruncateForms) {
     fd = open(sentinel_.c_str(), O_RDONLY | O_TRUNC | O_CLOEXEC);
     return fd < 0 && errno == EACCES;
   }), 0);
+  EXPECT_TRUE(Unchanged());
+}
+
+TEST_F(LinuxLockTest, RenderGrantRejectsNonRenderPathsAndDeviceAliases) {
+  for (const char* path : {"/dev/null", "/dev/dri", "/dev/dri/card0",
+                           "/dev/dri/renderD128/../card0", "/dev/dri/renderD99999999"}) {
+    EXPECT_EQ(Run([] { return true; }, [] { return true; }, path), 12) << path;
+  }
+  EXPECT_TRUE(Unchanged());
+}
+
+TEST_F(LinuxLockTest, SelectedRenderGrantDoesNotAuthorizeOtherNodesOrDiskWrites) {
+  // CPU build guests may provide two disposable DRM character inodes without
+  // a driver. ENXIO proves access passed Landlock and reached device dispatch;
+  // EACCES proves the other inode was refused. This is not GPU runtime proof.
+  if (!getenv("ALLOY_LOCK_TEST_RENDER_NODES")) GTEST_SKIP() << "No disposable render-node fixture";
+  EXPECT_EQ(Run([this] {
+    int selected = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    if (selected < 0 && errno != ENXIO && errno != ENODEV) return false;
+    if (selected >= 0) close(selected);
+    int other = open("/dev/dri/renderD129", O_RDWR | O_CLOEXEC);
+    if (other >= 0 || errno != EACCES) return false;
+    int truncated = open(sentinel_.c_str(), O_RDONLY | O_TRUNC | O_CLOEXEC);
+    if (truncated >= 0 || errno != EACCES) return false;
+    int disk = open(sentinel_.c_str(), O_WRONLY | O_CLOEXEC);
+    return disk < 0 && errno == EACCES;
+  }, [] { return true; }, "/dev/dri/renderD128"), 0);
   EXPECT_TRUE(Unchanged());
 }
 

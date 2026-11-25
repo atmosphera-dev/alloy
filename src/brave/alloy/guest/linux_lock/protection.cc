@@ -80,7 +80,8 @@ std::string LinuxUserNamespaceUnavailableReason() {
 }
 
 std::optional<std::array<std::string, 5>> LinuxProtectionFields(
-    int abi, const LinuxSandboxFacts& sandbox, bool developmental_unavailable) {
+    int abi, const LinuxSandboxFacts& sandbox, bool developmental_unavailable,
+    const std::string& render_node) {
   if ((developmental_unavailable ? abi != 0 : abi < 3) ||
       !sandbox.observed || !sandbox.browser_nnp ||
       !sandbox.renderer_nnp || sandbox.renderer_seccomp != 2 ||
@@ -125,6 +126,9 @@ std::optional<std::array<std::string, 5>> LinuxProtectionFields(
   limits.Set("procfs_exception", developmental_unavailable ? "not-restricted" : "WRITE_FILE across procfs, not per-PID; no truncate/create/remove grant");
   limits.Set("process_isolation", "not-isolated-from-other-same-user-processes; non-truncating-procfs-writes-can-change-their-oom-score,coredump-filter,clear_refs,sched,autogroup; private-process-view-planned-after-first-release");
   limits.Set("device_exceptions", developmental_unavailable ? "not-restricted" : "/dev/null,/dev/random,/dev/urandom WRITE_FILE");
+  if (!developmental_unavailable && !render_node.empty()) {
+    limits.Set("render_device_exception", render_node + " WRITE_FILE; app-selected DRM render inode only; no truncate/create/remove");
+  }
   limits.Set("metadata_and_atime", "not-refused-by-Landlock");
   limits.Set("preopened_capabilities", "Landlock-does-not-revoke; bootstrap-closes-ungranted-FDs-and-replaces-stdio; exec-discards-old-mappings");
   limits.Set("setup_directory_capabilities", "supervisor-only; dropped-before-engine");

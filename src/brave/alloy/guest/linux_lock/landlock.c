@@ -11,7 +11,10 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 
 static int grant(int ruleset, const char* path, unsigned long long rights) {
@@ -23,7 +26,30 @@ static int grant(int ruleset, const char* path, unsigned long long rights) {
   return result == 0;
 }
 
-int alloy_lock_enforce(void) {
+static int grant_render_node(int ruleset, const char* path) {
+  if (!path || !*path) return 1;
+  if (strncmp(path, "/dev/dri/renderD", 16)) return 0;
+  int fd = open(path, O_PATH | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return 0;
+  struct stat metadata;
+  char expected[32];
+  // DRM render minors occupy 128..255 on major 226, unlike primary/card and
+  // control nodes. Reject regular files, symlinks and aliases to other devices.
+  int valid = !fstat(fd, &metadata) && S_ISCHR(metadata.st_mode) &&
+      major(metadata.st_rdev) == 226 && minor(metadata.st_rdev) >= 128 &&
+      minor(metadata.st_rdev) <= 255;
+  if (valid) {
+    snprintf(expected, sizeof(expected), "/dev/dri/renderD%u", minor(metadata.st_rdev));
+    valid = !strcmp(path, expected);
+  }
+  struct landlock_path_beneath_attr rule = {
+      .allowed_access = LANDLOCK_ACCESS_FS_WRITE_FILE, .parent_fd = fd};
+  int ok = valid && !syscall(SYS_landlock_add_rule, ruleset, LANDLOCK_RULE_PATH_BENEATH, &rule, 0);
+  close(fd);
+  return ok;
+}
+
+int alloy_lock_enforce(const char* render_node) {
   int abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
   if (abi < 3 || !alloy_lock_scratch_valid()) return 0;
   unsigned long long rights = LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE |
@@ -45,6 +71,7 @@ int alloy_lock_enforce(void) {
       grant(ruleset, "/dev/null", LANDLOCK_ACCESS_FS_WRITE_FILE) &&
       grant(ruleset, "/dev/urandom", LANDLOCK_ACCESS_FS_WRITE_FILE) &&
       grant(ruleset, "/dev/random", LANDLOCK_ACCESS_FS_WRITE_FILE) &&
+      grant_render_node(ruleset, render_node) &&
       !prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) &&
       !syscall(SYS_landlock_restrict_self, ruleset, 0);
   close(ruleset);

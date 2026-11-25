@@ -199,7 +199,8 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
                     CefRefPtr<AlloyGuestCapabilities> caps) override {
     { std::lock_guard lock(mutex_); session_ = session; }
     Event("prepared", ",\"media\":" + std::string(caps->IsAvailable("media") ? "true" : "false") +
-          ",\"protection\":" + Quote(report->GetFilesystem().ToString()));
+          ",\"protection\":" + Quote(report->GetFilesystem().ToString()) +
+          ",\"limits\":" + Quote(report->GetLimits().ToString()));
     session->Accept();
   }
   void OnStateChanged(CefRefPtr<AlloyGuestSession> session, const CefString& state) override {

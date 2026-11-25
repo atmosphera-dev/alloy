@@ -19,9 +19,12 @@ native acceptance. The service is explicit because the pinned headless Ozone bac
 returns test pixmaps, not exportable native buffers. The app owns that service;
 the guest never implicitly selects an ambient desktop display. The original CPU settings
 factory remains headless. Native startup/copy failure never selects a different
-transport or weaker protection. Real protected startup also requires the lock
-owner's appropriate render-device capability; the GPU adapter does not alter
-that policy or bypass it.
+transport or weaker protection. Protected GPU startup carries that immutable
+adapter selection to the static lock owner before loading libcef. It grants
+WRITE_FILE only to the validated selected DRM render inode, not its parent
+directory or any primary/card node, and discloses the exception in PREPARED.
+The browser verifies that sealed launch facts match its settings. CPU sessions
+receive no render-device exception; ambient app variables cannot add one.
 
 Call the same stream Start/Configure methods with app-selected slot/byte credits.
 For a GPU frame, `GetGpuBuffer()` returns a separately retainable counted lease.
@@ -116,14 +119,18 @@ device's presentation clock, with its own buffering/resampling and loss choices.
 clocked virtual display copies actual leased pixels into its own framebuffer.
 Its playback and monitor require an explicit Pulse server. By default they use
 the private `alloy_app` sink and its monitor, never the default desktop. The
-user-run hardware acceptance driver explicitly selects a verified real analog
-sink with `PULSE_SINK`; playback and a direct monitor of only that playback sink-input
+user-run hardware acceptance driver reads the current default sink and requires
+a real `alsa_output.*` hardware sink with an ALSA card association, rejecting
+null, virtual and network outputs. It explicitly selects that sink with
+`PULSE_SINK`; playback and a direct monitor of only that playback sink-input
 then share that hardware destination. The monitor is bound before connection
 and verifies that its source monitors the actual playback sink. Other programs'
 audio cannot enter this observation. Closing other audio players is useful
 advice to reduce desktop load, not a test prerequisite.
 This does not change the server's default device,
-volume, profile or routing for other applications. Recording uses independent
+volume, profile or routing for other applications. `hardware.json` records its
+name, card, active profile, sample specification and reported latency.
+Recording uses independent
 references/queues, an app-owned FFmpeg encoder, audio file and final muxer.
 The recorded audio is source PCM, not the playback sink monitor. Only the live
 audio observation uses that monitor. Final muxing stream-copies both encoded
@@ -139,6 +146,10 @@ the route and reported latency ranges and retain the raw timing evidence.
 The reference app selects eight queued video and 32 queued audio recorder
 credits, below its negotiated 16 picture/64 PCM slots. Recorder overload is
 reported and does not synchronously stall presentation or guest callbacks.
+
+The bundle runner supports `--short-only` for a 60-second smoke without
+launching sustained acceptance; its summary explicitly records that full
+acceptance was not run. The default command still runs both stages.
 
 The user-run acceptance bundle selects `--wayland-window`. This app-only native
 consumer opens an ordinary xdg_toplevel in the user's existing Wayland session;

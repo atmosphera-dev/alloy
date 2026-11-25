@@ -75,8 +75,15 @@ namespace-local CAP_SYS_ADMIN to create child PID namespaces. Renderers drop
 capabilities and use seccomp. This is not host-root privilege or a claim that
 every role has a renderer's seccomp/capability state.
 
-The only writable device exceptions are `/dev/null`, `/dev/random` and
-`/dev/urandom`; creating block/character devices is refused even in RAM.
+CPU sessions grant device writes only to `/dev/null`, `/dev/random` and
+`/dev/urandom`. An explicit GPU session additionally grants WRITE_FILE to its
+one app-selected DRM render-node inode, never `/dev/dri` or primary/card nodes.
+The static entry rejects symlinks, non-character files, non-DRM devices and
+name/device-minor mismatches before libcef loads. The selected path comes from
+immutable settings, not ambient app environment; sealed bootstrap facts must
+match the later Hello selection. Children inherit the same domain. The report
+discloses the exact selected exception. It grants no truncate, creation or
+removal rights; creating block/character devices is refused even in RAM.
 Landlock does not refuse chmod, utime, xattrs or atime updates, revoke existing
 writable FDs/mappings, provide read secrecy or enforce an ambient IPC firewall.
 Admission closes inherited capabilities; it does not change those kernel

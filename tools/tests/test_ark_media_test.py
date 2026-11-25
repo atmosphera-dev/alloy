@@ -45,31 +45,80 @@ class ArkRunnerTests(unittest.TestCase):
         self.assertIn('ValueError: unexpected request failure', server.error_path.read_text())
 
     def sink(self, index=1, card=1):
-        codec = self.root / ('card' + str(card))
-        codec.mkdir(exist_ok=True)
-        (codec / 'codec#0').write_text('Codec: Realtek ALC269VC\n')
-        name = f'alsa_output.pci-{index}.analog-stereo'
-        return dict(index=index, name=name, monitor_source_name=name + '.monitor', properties={'alsa.card': str(card)})
+        name = f'alsa_output.pci-{index}.hdmi-stereo'
+        return dict(index=index, card=card, name=name, monitor_source_name=name + '.monitor',
+                    sample_specification='s32le 2ch 48000Hz', latency={'actual': 1200, 'configured': 20000},
+                    properties={'alsa.card': str(card), 'device.api': 'alsa', 'device.class': 'sound'})
 
-    def test_selects_real_realtek_not_null_or_hdmi(self):
+    def card(self, index=1):
+        return dict(index=index, name=f'alsa_card.pci-{index}', active_profile='output:hdmi-stereo',
+                     properties={'device.api': 'alsa', 'api.alsa.card': str(index)})
+
+    def test_selects_current_default_hdmi_and_records_hardware_metadata(self):
         sink = self.sink()
         null = dict(name='alloy_app', monitor_source_name='alloy_app.monitor', properties={})
-        hdmi = dict(name='alsa_output.hdmi-stereo', properties={'alsa.card': '0'})
-        self.assertEqual(runner.select_sink([null, hdmi, sink], self.root), sink)
+        selected, metadata = runner.select_sink([null, sink], sink['name'], [self.card()])
+        self.assertEqual(selected, sink)
+        self.assertEqual(metadata['name'], sink['name'])
+        self.assertEqual(metadata['card'], dict(index=1, name='alsa_card.pci-1', alsa_card='1'))
+        self.assertEqual(metadata['profile'], 'output:hdmi-stereo')
+        self.assertEqual(metadata['sample_specification'], 's32le 2ch 48000Hz')
+        self.assertEqual(metadata['reported_latency'], sink['latency'])
 
-    def test_missing_real_device_is_not_default_fallback(self):
-        with self.assertRaises(runner.RunFailure):
-            runner.select_sink([dict(name='alloy_app', properties={})], self.root)
+    def test_virtual_or_network_default_never_falls_back_to_other_hardware(self):
+        real = self.sink()
+        for name in ('alloy_app', 'auto_null', 'tunnel.remote', 'alsa_output.fake'):
+            virtual = dict(name=name, monitor_source_name=name + '.monitor', card=None, properties={})
+            with self.subTest(name=name), self.assertRaisesRegex(runner.RunFailure, 'real ALSA hardware'):
+                runner.select_sink([real, virtual], name, [self.card()])
 
-    def test_ambiguous_real_devices_refuse(self):
+    def test_missing_default_never_selects_a_different_sink(self):
         with self.assertRaises(runner.RunFailure):
-            runner.select_sink([self.sink(1), self.sink(2)], self.root)
+            runner.select_sink([self.sink()], 'missing', [self.card()])
+
+    def test_multiple_hardware_outputs_use_only_the_current_default(self):
+        first, second = self.sink(1, 1), self.sink(2, 2)
+        second['name'] = second['name'].replace('hdmi-stereo', 'analog-stereo')
+        second['monitor_source_name'] = second['name'] + '.monitor'
+        selected, _ = runner.select_sink([first, second], second['name'], [self.card(1), self.card(2)])
+        self.assertEqual(selected, second)
+
+    def test_alsa_named_filter_or_missing_alsa_card_is_not_hardware(self):
+        for properties in ({'device.api': 'pipewire', 'alsa.card': '1'},
+                           {'device.api': 'alsa', 'device.class': 'filter', 'alsa.card': '1'}):
+            sink = self.sink()
+            sink['properties'] = properties
+            with self.assertRaises(runner.RunFailure):
+                runner.select_sink([sink], sink['name'], [self.card()])
+        sink = self.sink()
+        with self.assertRaises(runner.RunFailure):
+            runner.select_sink([sink], sink['name'], [])
+
+    def test_pipewire_alsa_properties_and_dictionary_profile_are_recorded(self):
+        sink, card = self.sink(), self.card()
+        sink['properties'].pop('alsa.card')
+        card['active_profile'] = {'name': 'output:hdmi-stereo'}
+        _, metadata = runner.select_sink([sink], sink['name'], [card])
+        self.assertEqual(metadata['card']['alsa_card'], '1')
+        self.assertEqual(metadata['profile'], 'output:hdmi-stereo')
+
+    def test_pipewire_pactl_schema_links_hardware_card_and_monitor(self):
+        sink = self.sink()
+        del sink['card']
+        sink['properties']['device.id'] = '1'
+        sink['monitor_source'] = sink.pop('monitor_source_name')
+        selected, metadata = runner.select_sink([sink], sink['name'], [self.card()])
+        self.assertEqual(selected, sink)
+        self.assertEqual(metadata['card']['index'], 1)
+        sink['properties']['device.id'] = '2'
+        with self.assertRaises(runner.RunFailure):
+            runner.select_sink([sink], sink['name'], [self.card()])
 
     def test_monitor_must_match_selected_sink(self):
         sink = self.sink()
         sink['monitor_source_name'] = 'alloy_app.monitor'
         with self.assertRaises(runner.RunFailure):
-            runner.select_sink([sink], self.root)
+            runner.select_sink([sink], sink['name'], [self.card()])
 
     def test_stream_route_is_checked_without_mutation(self):
         hardware = dict(audio_server='unix:/socket', sink=self.sink())
@@ -277,6 +326,29 @@ print('OWNED_DESCENDANTS_REAPED')
              contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(runner.main(['--bundle', str(self.root), '--dry-run']), 0)
 
+    def test_short_only_never_launches_sustained_or_claims_full_acceptance(self):
+        self.bundle()
+        result = dict(passed=True, status='PASS', checks={},
+                      scratch_cleanup=dict(passed=True, leftovers=[], observed_owned={}))
+        tracker = mock.Mock(owned={})
+        tracker.finish.return_value = dict(passed=True, leftovers=[])
+        with mock.patch.dict(os.environ), \
+             mock.patch.object(runner, 'ScratchTracker', return_value=tracker), \
+             mock.patch.object(runner, 'wayland_session', return_value=dict(wayland_display='wayland-0', xdg_runtime_dir='/run/user/1000')), \
+             mock.patch.object(runner, 'preflight', return_value=dict(sink=self.sink())), \
+             mock.patch.object(runner, 'run_stage', return_value=result) as stage, \
+             mock.patch.object(runner.ctypes, 'CDLL') as libc, \
+             contextlib.redirect_stdout(io.StringIO()):
+            libc.return_value.prctl.return_value = 0
+            self.assertEqual(runner.main(['--bundle', str(self.root), '--short-only']), 0)
+        stage.assert_called_once()
+        self.assertEqual(stage.call_args.args[2:4], ('short', 60))
+        folder = next((self.root / 'results').iterdir())
+        summary = json.loads((folder / 'summary.json').read_text())
+        self.assertTrue(summary['passed'])
+        self.assertEqual(summary['mode'], 'short-only')
+        self.assertFalse(summary['full_acceptance'])
+
     def test_interactive_dispatches_without_running_acceptance(self):
         self.bundle()
         session = dict(wayland_display='wayland-0', xdg_runtime_dir='/run/user/1000')
@@ -419,7 +491,7 @@ print('OWNED_DESCENDANTS_REAPED')
         with mock.patch.dict(os.environ), \
              mock.patch.object(runner, 'ScratchTracker', return_value=tracker), \
              mock.patch.object(runner, 'wayland_session', return_value=dict(wayland_display='wayland-0', xdg_runtime_dir='/run/user/1000')), \
-             mock.patch.object(runner, 'preflight', return_value={}), \
+             mock.patch.object(runner, 'preflight', return_value=dict(sink=self.sink())), \
              mock.patch.object(runner, 'run_stage', return_value=result), \
              mock.patch.object(runner.ctypes, 'CDLL') as libc, \
              contextlib.redirect_stdout(output):

@@ -16,7 +16,8 @@ struct Supervisor {
 
 // Resolve only the bootstrap bundled beside this library, never a caller path.
 std::string BundledBootstrap();
-bool LaunchSupervisor(Supervisor* child, bool developmental_unavailable);
+bool LaunchSupervisor(Supervisor* child, bool developmental_unavailable,
+                      const std::string& gpu_adapter);
 // Close control, then reap the exact direct child. Never terminate by a numeric
 // PID received from a message or a process group that could contain app work.
 void ReapSupervisor(Supervisor* child);

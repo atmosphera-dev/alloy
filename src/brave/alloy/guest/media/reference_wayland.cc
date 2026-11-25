@@ -18,6 +18,7 @@
 #include <sys/eventfd.h>
 #include <time.h>
 #include <unistd.h>
+#include <utility>
 #include <wayland-client.h>
 #include "presentation-time-client-protocol.h"
 #include "xdg-shell-client-protocol.h"
@@ -91,7 +92,7 @@ class WaylandWindow::State {
         ResetTiming(); timing_stopped_ = true;
       }
       if (!surface_ && compositor_ && shell_ && shm_ && presentation_ && clock_ready_ &&
-          (!interactive_ || subcompositor_)) {
+           (!interactive_ || !interactive_->draw || subcompositor_)) {
         surface_ = wl_compositor_create_surface(compositor_);
         static const wl_surface_listener surface_listener = [] {
           wl_surface_listener listener{}; listener.enter = Enter; listener.leave = Leave; return listener;
@@ -105,7 +106,7 @@ class WaylandWindow::State {
         xdg_toplevel_add_listener(toplevel_, &top_listener, this);
         xdg_toplevel_set_title(toplevel_, interactive_ ? "Alloy click feel" : "Alloy M4 - keep this window visible");
         xdg_toplevel_set_app_id(toplevel_, "alloy-m4-reference");
-        if (interactive_) {
+        if (interactive_ && interactive_->draw) {
           hud_ = wl_compositor_create_surface(compositor_);
           hud_role_ = wl_subcompositor_get_subsurface(subcompositor_, hud_, surface_);
           wl_subsurface_set_desync(hud_role_);
@@ -117,7 +118,7 @@ class WaylandWindow::State {
         wl_surface_commit(surface_);
         Emit("window-created", "");
       }
-      if (interactive_) UpdateClick();
+      if (hud_) UpdateClick();
       // Release superseded source references even while callbacks are stopped.
       // A source commit owns its output opportunity until the compositor has
       // latched it. Advancing a mailbox meanwhile can overwrite an otherwise
@@ -210,7 +211,7 @@ class WaylandWindow::State {
     const auto stamped = ",\"app_us\":" + std::to_string(clock_()) + fields;
     if (interactive_) {
       if (event != "window-created" && event != "window-closed" && event != "display-error" &&
-          event != "click-timing" && event != "click-started") return;
+          event != "click-timing" && event != "click-started" && event != "raw-axis") return;
     } else {
       log_ << "{\"event\":\"" << event << "\"" << stamped << "}\n";
       log_.flush();
@@ -227,7 +228,8 @@ class WaylandWindow::State {
       s.subcompositor_ = static_cast<wl_subcompositor*>(wl_registry_bind(registry, id, &wl_subcompositor_interface, 1));
     else if (s.interactive_ && !s.seat_ && !strcmp(name, "wl_seat")) {
       s.seat_id_ = id;
-      s.seat_ = static_cast<wl_seat*>(wl_registry_bind(registry, id, &wl_seat_interface, 1));
+      s.seat_ = static_cast<wl_seat*>(wl_registry_bind(registry, id, &wl_seat_interface,
+                                                     std::min(version, 8u)));
       static const wl_seat_listener listener{SeatCapabilities, SeatName};
       wl_seat_add_listener(s.seat_, &listener, &s);
     }
@@ -315,6 +317,8 @@ class WaylandWindow::State {
     auto& s = *static_cast<State*>(data);
     if (width > 0) s.width_ = width;
     if (height > 0) s.height_ = height;
+    if (width > 0 && height > 0 && s.interactive_ && s.interactive_->resize)
+      s.interactive_->resize(width, height);
   }
   static void Closed(void* data, xdg_toplevel*) {
     auto& s = *static_cast<State*>(data);
@@ -332,10 +336,14 @@ class WaylandWindow::State {
         wl_pointer_listener value{};
         value.enter = PointerEnter; value.leave = PointerLeave; value.motion = PointerMove;
         value.button = PointerButton; value.axis = PointerAxis;
+        value.frame = PointerFrame; value.axis_source = PointerAxisSource;
+        value.axis_stop = PointerAxisStop; value.axis_discrete = PointerAxisDiscrete;
+        value.axis_value120 = PointerAxisValue120;
         return value;
       }();
       wl_pointer_add_listener(s.pointer_, &listener, &s);
     } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && s.pointer_) {
+      s.Send({WindowInput::kCaptureLost});
       wl_pointer_destroy(s.pointer_); s.pointer_ = nullptr; s.pointer_inside_ = false;
     }
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !s.keyboard_) {
@@ -344,6 +352,7 @@ class WaylandWindow::State {
         wl_keyboard_listener value{};
         value.keymap = Keymap; value.enter = KeyboardEnter; value.leave = KeyboardLeave;
         value.key = Key; value.modifiers = Modifiers;
+        value.repeat_info = RepeatInfo;
         return value;
       }();
       wl_keyboard_add_listener(s.keyboard_, &listener, &s);
@@ -357,8 +366,8 @@ class WaylandWindow::State {
     input.document = submitted_picture_->document;
     input.generation = submitted_picture_->generation;
     if (!input.captured) input.captured = clock_();
-    input.x = std::floor(wl_fixed_to_double(pointer_x_) * submitted_picture_->width / submitted_width_);
-    input.y = std::floor(wl_fixed_to_double(pointer_y_) * submitted_picture_->height / submitted_height_);
+    input.x = wl_fixed_to_double(pointer_x_) * submitted_picture_->width / submitted_width_;
+    input.y = wl_fixed_to_double(pointer_y_) * submitted_picture_->height / submitted_height_;
     if (keyboard_focus_ && (input.document != focus_document_ || input.generation != focus_generation_) &&
         input.kind != WindowInput::kFocus) {
       auto focus = input; focus.kind = WindowInput::kFocus; focus.state = true;
@@ -367,7 +376,7 @@ class WaylandWindow::State {
     const bool press = input.kind == WindowInput::kButton && input.code == BTN_LEFT && input.state;
     if (press && interactive_->local_page) interactive_->inspect_until = input.captured + 3000000;
     const auto id = interactive_->input(input);
-    if (id && press) {
+    if (id && press && hud_) {
       if (click_document_ != input.document) { click_document_ = input.document; click_ordinal_ = 0; }
       ++click_ordinal_;
       click_ = input; click_id_ = id; click_frames_.clear();
@@ -382,7 +391,8 @@ class WaylandWindow::State {
     s.pointer_inside_ = true;
     if (!s.cursor_) s.CreateCursor();
     if (s.cursor_) wl_pointer_set_cursor(pointer, serial, s.cursor_, 0, 0);
-    PointerMove(data, nullptr, 0, x, y);
+    s.pointer_x_ = x; s.pointer_y_ = y;
+    s.Send({WindowInput::kEnter});
   }
   static void PointerLeave(void* data, wl_pointer*, uint32_t, wl_surface*) {
     auto& s = *static_cast<State*>(data);
@@ -398,18 +408,56 @@ class WaylandWindow::State {
     auto& s = *static_cast<State*>(data);
     if (s.pointer_inside_) s.Send({.kind = WindowInput::kButton, .code = button, .state = state});
   }
-  static void PointerAxis(void* data, wl_pointer*, uint32_t, uint32_t axis, wl_fixed_t value) {
+  WindowInput::Axis& Axis(uint32_t axis) {
+    return axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? wheel_.vertical : wheel_.horizontal;
+  }
+  void MarkAxis() { if (!wheel_.captured) wheel_.captured = clock_(); }
+  static void PointerAxis(void* data, wl_pointer* pointer, uint32_t, uint32_t axis, wl_fixed_t value) {
     auto& s = *static_cast<State*>(data);
-    if (!s.pointer_inside_) return;
-    // Wayland's positive scroll direction is opposite to CEF's wheel delta.
-    auto& remainder = axis == WL_POINTER_AXIS_VERTICAL_SCROLL ? s.scroll_y_ : s.scroll_x_;
-    remainder -= wl_fixed_to_double(value);
-    const int delta = std::trunc(remainder); remainder -= delta;
-    if (!delta) return;
-    WindowInput input{WindowInput::kWheel};
-    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) input.dy = delta;
-    else input.dx = delta;
-    s.Send(input);
+    s.MarkAxis();
+    s.Axis(axis).dip += wl_fixed_to_double(value);
+    if (wl_proxy_get_version(reinterpret_cast<wl_proxy*>(pointer)) < WL_POINTER_FRAME_SINCE_VERSION)
+      PointerFrame(data, pointer);
+  }
+  static void PointerAxisSource(void* data, wl_pointer*, uint32_t source) {
+    auto& s = *static_cast<State*>(data);
+    s.MarkAxis();
+    s.wheel_.axis_source = source <= WL_POINTER_AXIS_SOURCE_WHEEL_TILT ? source : 4;
+  }
+  static void PointerAxisStop(void* data, wl_pointer*, uint32_t, uint32_t axis) {
+    auto& s = *static_cast<State*>(data);
+    s.MarkAxis();
+    s.Axis(axis).stop = true;
+  }
+  static void PointerAxisValue120(void* data, wl_pointer*, uint32_t axis, int32_t value120) {
+    auto& s = *static_cast<State*>(data);
+    s.MarkAxis();
+    auto& a = s.Axis(axis);
+    a.has120 = true;
+    a.value120 = static_cast<int32_t>(std::clamp(int64_t(a.value120) + value120,
+        int64_t(INT32_MIN), int64_t(INT32_MAX)));
+  }
+  static void PointerAxisDiscrete(void* data, wl_pointer* pointer, uint32_t axis, int32_t steps) {
+    PointerAxisValue120(data, pointer, axis, static_cast<int32_t>(std::clamp(
+        int64_t(steps) * 120, int64_t(INT32_MIN), int64_t(INT32_MAX))));
+  }
+  static void PointerFrame(void* data, wl_pointer*) {
+    auto& s = *static_cast<State*>(data);
+    auto frame = std::exchange(s.wheel_, WindowInput{WindowInput::kWheel});
+    if (!frame.captured) return;
+    const auto fields = [](const WindowInput::Axis& a) {
+      return "{\"dip\":" + std::to_string(a.dip) + ",\"value120\":" +
+          (a.has120 ? std::to_string(a.value120) : "null") +
+          ",\"stop\":" + (a.stop ? "true}" : "false}");
+    };
+    s.Emit("raw-axis", ",\"source\":" + std::to_string(frame.axis_source) +
+        ",\"capture_us\":" + std::to_string(frame.captured) +
+        ",\"horizontal\":" + fields(frame.horizontal) + ",\"vertical\":" + fields(frame.vertical));
+    if (s.pointer_inside_) s.Send(frame);
+  }
+  static void RepeatInfo(void* data, wl_keyboard*, int32_t rate, int32_t delay) {
+    auto& s = *static_cast<State*>(data);
+    s.interactive_->input({.kind = WindowInput::kRepeatInfo, .repeat_rate = rate, .repeat_delay = delay});
   }
   void KeyboardFocus(bool focused) {
     keyboard_focus_ = focused;
@@ -739,7 +787,9 @@ class WaylandWindow::State {
         {wl_display_get_fd(display_), static_cast<short>(POLLIN | (flushed < 0 ? POLLOUT : 0)), 0},
         {wake_, POLLIN, 0}};
     const auto now = clock_();
-    const uint64_t wait_us = next_due_ ? std::min<uint64_t>(5000, next_due_ > now ? next_due_ - now : 0) : 5000;
+    const uint64_t repeat = interactive_ && interactive_->repeat_deadline ? interactive_->repeat_deadline() : 0;
+    const uint64_t due = next_due_ && repeat ? std::min(next_due_, repeat) : std::max(next_due_, repeat);
+    const uint64_t wait_us = due ? std::min<uint64_t>(5000, due > now ? due - now : 0) : 5000;
     const timespec timeout{0, static_cast<long>(wait_us * 1000)};
     int n;
     do { n = ppoll(descriptors, 2, &timeout, nullptr); } while (n < 0 && errno == EINTR);
@@ -749,7 +799,11 @@ class WaylandWindow::State {
     if (descriptors[0].revents & POLLIN) { if (wl_display_read_events(display_) < 0) return false; }
     else wl_display_cancel_read(display_);
     if (descriptors[1].revents & POLLIN) { uint64_t value; const auto ignored = read(wake_, &value, sizeof(value)); (void)ignored; }
-    return wl_display_dispatch_pending(display_) >= 0;
+    if (wl_display_dispatch_pending(display_) < 0) return false;
+    if (repeat && !closing_ && clock_() >= repeat) {
+      interactive_->input({.kind = WindowInput::kRepeatTick, .captured = clock_()});
+    }
+    return true;
   }
   Clock clock_;
   Report report_;
@@ -768,7 +822,7 @@ class WaylandWindow::State {
   uint32_t seat_id_ = 0;
   bool pointer_inside_ = false, keyboard_focus_ = false, closing_ = false;
   wl_fixed_t pointer_x_ = 0, pointer_y_ = 0;
-  double scroll_x_ = 0, scroll_y_ = 0;
+  WindowInput wheel_{WindowInput::kWheel};
   uint64_t focus_document_ = 0, focus_generation_ = 0, click_ordinal_ = 0, click_document_ = 0;
   uint64_t click_id_ = 0;
   WindowInput click_{WindowInput::kButton};

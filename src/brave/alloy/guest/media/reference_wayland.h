@@ -47,16 +47,27 @@ struct WindowPresentation {
 };
 // References are the displayed view, not the compositor's window geometry.
 struct WindowInput {
-  enum Kind { kMove, kLeave, kButton, kWheel, kFocus, kKeymap, kKey, kModifiers };
+  enum Kind { kMove, kEnter, kLeave, kButton, kWheel, kFocus, kKeymap, kKey,
+              kModifiers, kRepeatInfo, kRepeatTick, kCaptureLost };
   Kind kind;
   uint64_t document = 0, generation = 0, captured = 0;
-  int x = 0, y = 0, dx = 0, dy = 0;
+  double x = 0, y = 0;
+  struct Axis {
+    double dip = 0;
+    bool has120 = false;
+    int32_t value120 = 0;
+    bool stop = false;
+  };
+  Axis horizontal, vertical;
+  int axis_source = 4, repeat_rate = 0, repeat_delay = 0;
   uint32_t code = 0, state = 0, latched = 0, locked = 0, group = 0;
   int fd = -1;
 };
 struct InteractiveWindow {
   bool local_page = false;
   std::function<uint64_t(const WindowInput&)> input;
+  std::function<uint64_t()> repeat_deadline;
+  std::function<void(int, int)> resize;
   std::function<uint64_t(uint64_t)> dispatch_time;
   std::function<void(void*, int, int, const std::string&)> draw;
   std::atomic<uint64_t> inspect_until{0};

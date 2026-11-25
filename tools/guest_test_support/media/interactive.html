@@ -59,8 +59,8 @@
   </div>
   <div class="workspace">
     <section aria-labelledby="draw-title">
-      <h2 id="draw-title">Click to draw</h2>
-      <canvas id="draw" aria-label="Canvas that draws a dot wherever you press"></canvas>
+      <h2 id="draw-title">Draw on the canvas</h2>
+      <canvas id="draw" aria-label="Canvas for drawing with a pressed pointer"></canvas>
     </section>
     <section aria-labelledby="scroll-title">
       <h2 id="scroll-title">Scroll the list</h2>
@@ -76,13 +76,20 @@
   const list = document.querySelector('#list');
   const total = document.querySelector('#total');
   let presses = 0, clicks = 0;
+  let stroke = null;
   const dotColors = ['#147564', '#006a9c', '#9d246b'];
+  function canvasPoint(event) {
+    const box = draw.getBoundingClientRect();
+    return [event.clientX - box.left - draw.clientLeft,
+      event.clientY - box.top - draw.clientTop];
+  }
   function code(slot, r, g, b) {
     marker.fillStyle = `rgb(${r}, ${g}, ${b})`;
     marker.fillRect(slot * 8, 0, 8, 5);
   }
   code(0, 181, 117, 61);
   new ResizeObserver(() => {
+    stroke = null;
     draw.width = draw.clientWidth;
     draw.height = draw.clientHeight;
   }).observe(draw);
@@ -90,7 +97,10 @@
     ++clicks;
     total.value = `${clicks} ${clicks === 1 ? 'click' : 'clicks'}`;
   };
-  document.querySelector('#clear').onclick = () => dots.clearRect(0, 0, draw.width, draw.height);
+  document.querySelector('#clear').onclick = () => {
+    stroke = null;
+    dots.clearRect(0, 0, draw.width, draw.height);
+  };
   for (let n = 1; n <= 60; n++) {
     const item = document.createElement('li');
     item.textContent = `Row ${n}`;
@@ -101,15 +111,39 @@
     ++presses;
     const x = Math.floor(event.clientX), y = Math.floor(event.clientY);
     if (event.target === draw) {
-      const box = draw.getBoundingClientRect();
-      dots.fillStyle = dotColors[presses % dotColors.length];
+      const point = canvasPoint(event);
+      const color = dotColors[presses % dotColors.length];
+      stroke = {id: event.pointerId, point, color};
+      dots.fillStyle = color;
       dots.beginPath();
-      dots.arc(x - box.left - draw.clientLeft, y - box.top - draw.clientTop, 9, 0, 2 * Math.PI);
+      dots.arc(...point, 9, 0, 2 * Math.PI);
       dots.fill();
     }
     // Write the marker in the same guest paint as the pointerdown response.
     code(1, presses & 255, (presses >> 8) & 255, x & 255);
     code(2, (x >> 8) & 255, y & 255, (y >> 8) & 255);
   }, true);
+  draw.addEventListener('pointermove', event => {
+    if (!stroke || stroke.id !== event.pointerId) return;
+    if (!(event.buttons & 1)) {
+      stroke = null;
+      return;
+    }
+    const point = canvasPoint(event);
+    dots.strokeStyle = stroke.color;
+    dots.lineWidth = 18;
+    dots.lineCap = 'round';
+    dots.beginPath();
+    dots.moveTo(...stroke.point);
+    dots.lineTo(...point);
+    dots.stroke();
+    stroke.point = point;
+  });
+  for (const type of ['pointerup', 'pointercancel', 'pointerleave']) {
+    draw.addEventListener(type, event => {
+      if (stroke?.id === event.pointerId) stroke = null;
+    });
+  }
+  window.addEventListener('blur', () => { stroke = null; });
 </script>
 </html>

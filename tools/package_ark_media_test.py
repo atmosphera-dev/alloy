@@ -85,8 +85,11 @@ def main():
     inputs = {}
     for name in ('sdk_consumer.cc', 'reference_player.cc', 'reference_audio_device.h', 'reference_timeline.h',
                  'reference_picture.cc', 'reference_picture.h', 'reference_video_pipe.h',
-                 'reference_player.h', 'reference_wayland.h', 'reference_wayland.cc', 'reference_mux.h'):
+                 'reference_player.h', 'reference_wayland.h', 'reference_wayland.cc', 'reference_mux.h',
+                 'reference_input.h'):
         inputs[name] = digest(repo / 'src/brave/alloy/guest/media' / name)
+    inputs['alloy_input.h'] = digest(repo / 'src/cef/include/alloy/alloy_input.h')
+    inputs['shared_input.cc'] = digest(repo / 'src/brave/alloy/guest/stream/shared_input.cc')
     metadata = dict(configuration='Release_Alloy', source_inputs=inputs,
         source_delivery_sha256=digest(work / 'evidence/ark-release-final-source-01.json'),
         args_gn=(out / 'args.gn').read_text(),

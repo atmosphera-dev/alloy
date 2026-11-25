@@ -1212,6 +1212,11 @@
       "patch": "cef/0171-guest-navigation-request-ids.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0172-shared-seat-input.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

@@ -1,0 +1,19 @@
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -1188,6 +1188,7 @@
+       "//brave/alloy/guest/session/supervisor.cc",
+       "//brave/alloy/guest/session/host.cc",
+       "//brave/alloy/guest/stream/stream_client.cc",
++      "//brave/alloy/guest/stream/shared_input.cc",
+       "//brave/alloy/guest/stream/lease.cc",
+       "//brave/alloy/guest/stream/view.cc",
+       "//brave/alloy/guest/media/media_host.cc",
+@@ -1217,7 +1218,7 @@
+       "//brave/alloy/guest/accessibility/ownership.h",
+       "//brave/alloy/guest/accessibility/ownership.cc",
+     ]
+-    libs = [ "dl" ]
++    libs = [ "dl", "xkbcommon" ]
+   } else {
+     sources += [ "//brave/alloy/guest/session/unavailable.cc" ]
+   }

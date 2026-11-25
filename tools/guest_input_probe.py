@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Alex Indigo
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Exercise real Wayland input against the interactive Alloy fixture."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from functools import partial
+import http.server
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import threading
+import time
+
+from ark_media_test import MediaClient, ScratchTracker, environment
+from guest_test_support.media.devices import AudioService
+from guest_test_support.media.input_checks import check_input
+from guest_test_support.media.input_wayland import VirtualSeat
+
+
+def wait(observe, process, seconds=25):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if result := observe():
+            return result
+        if process.poll() is not None:
+            raise RuntimeError(f'child exited with {process.returncode}')
+        time.sleep(.05)
+    raise TimeoutError(f'no result from {observe}')
+
+
+def stop(process, sig=signal.SIGTERM):
+    if process.poll() is None:
+        process.send_signal(sig)
+        try:
+            process.wait(6)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(10)
+
+
+class Fixture:
+    def __init__(self, fixture, evidence):
+        page = Path(__file__).parent / 'guest_test_support/media'
+        logger = (page / 'input_observer.js').read_bytes().replace(b'</script>', b'<\\/script>')
+        self.page = fixture.read_bytes() + b'\n<script>\n' + logger + b'\n</script>\n'
+        self.rows = []
+        self.evidence = evidence
+        self.lock = threading.Lock()
+        self.console_offset = 0
+        self.console = None
+
+    def events(self, path):
+        with self.lock:
+            if self.console and self.console.exists():
+                with self.console.open('rb') as stream:
+                    stream.seek(self.console_offset)
+                    for line in stream:
+                        if not line.endswith(b'\n'):
+                            break
+                        self.console_offset += len(line)
+                        if line.startswith(b'ALLOY_INPUT_PAGE '):
+                            self._record(json.loads(line.removeprefix(b'ALLOY_INPUT_PAGE ')))
+            return [r for r in self.rows if r['path'] == path]
+
+    def observe(self, row):
+        with self.lock:
+            self._record(row)
+
+    def _record(self, row):
+        self.rows.append(row)
+        with (self.evidence / 'page.jsonl').open('a') as log:
+            print(json.dumps(row), file=log)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def __init__(self, fixture, *args):
+        self.fixture = fixture
+        super().__init__(*args)
+
+    def log_message(self, message, *args):
+        if self.command == 'GET':
+            with (self.fixture.evidence / 'http.log').open('a') as log:
+                print(message % args, file=log)
+
+    def do_POST(self):
+        if self.path != '/event':
+            self.send_error(404)
+            return
+        self.fixture.observe(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+        self.send_response(204)
+        self.end_headers()
+
+    def do_GET(self):
+        if self.path not in ('/us', '/de'):
+            self.send_error(404)
+            return
+        page = self.fixture.page
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(page)))
+        self.end_headers()
+        self.wfile.write(page)
+
+
+def perform(seat, ready, layout, env, fixture, path, process):
+    def target(name, fx, fy):
+        x, y, width, height = ready[name]
+        view_width, view_height = ready['size']
+        return ((x + fx * width) * 960 / view_width, (y + fy * height) * 540 / view_height)
+
+    left, y = target('draw', .2, .4)
+    right, _ = target('draw', .8, .4)
+    # Page readiness can precede the first input-eligible Wayland buffer. A
+    # trusted pointermove proves the displayed page has acquired the pointer.
+    def pointer_ready():
+        seat.point(left + 2, y)
+        seat.point(left, y)
+        return any(r['type'] == 'pointermove' and r['target'] == 'draw' and
+                   r['trusted'] for r in fixture.events(path))
+
+    wait(pointer_ready, process)
+    seat.point(left, y)
+    seat.button(1)
+    for i in range(1, 5):
+        seat.point(left + (right - left) * i / 4, y)
+    seat.button(0)
+    seat.point(right - 25, y)
+    seat.point(*target('list', .5, .4))
+    seat.axis(0, 70, 1)
+    time.sleep(.35)
+    seat.axis(0, -70, -1)
+    time.sleep(.35)
+    # Chromium may coalesce wheel messages while the renderer is busy. Wait
+    # for each expected delivery before the next input frame so the probe can
+    # distinguish remainder carry from the final aggregate distance.
+    def wheels(count):
+        wait(lambda: sum(r['type'] == 'wheel' for r in fixture.events(path)) >= count,
+             process, seconds=5)
+
+    wheels(2)
+    seat.axis(1, 3.75)
+    wheels(3)
+    seat.axis(1, 3.75)
+    wheels(4)
+    seat.axis(1)
+    seat.axis(1, 1.75)
+    wheels(5)
+    seat.axis(1)
+    seat.point(*target('field', .85, .5))
+    seat.button(1)
+    seat.button(0)
+    seat.chord(30)  # KEY_A in both layouts
+    seat.key(45, 1)
+    seat.key(45, 0)
+    seat.chord(44 if layout == 'us' else 21)  # XKB layout's logical Z
+    seat.key(107, 1)  # End, to keep repeat separate from undo's selection
+    seat.key(107, 0)
+    seat.key(45, 1)
+    time.sleep(1)
+    seat.key(45, 0)
+    # Real compositor blur, not a page blur() call. Repeat must not survive it.
+    seat.key(45, 1)
+    time.sleep(.85)
+    sway_command(env, 'workspace alloy-input-blur')
+    time.sleep(.45)
+    seat.key(45, 0)
+    sway_command(env, 'workspace 1')
+    time.sleep(.45)
+
+
+def sway_command(env, command):
+    value = json.loads(subprocess.check_output(['swaymsg', '-r', command], env=env, timeout=10))
+    assert all(row['success'] for row in value), value
+
+
+def regular_retirement(seat, ready, env, fixture, path, case):
+    # The regular adapter retires the presented target when the toplevel owner
+    # asks for a different view size, even while Wayland still owns the grab.
+    x, y, width, height = ready['field']
+    vw, vh = ready['size']
+    px, py = (x + width / 2) * 960 / vw, (y + height / 2) * 540 / vh
+    seat.point(px, py)
+    sequence = max(r['seq'] for r in fixture.events(path))
+    seat.button(1)
+    seat.point(px + 2, py)
+    held = wait(lambda: next((r for r in fixture.events(path) if r['type'] == 'gotpointercapture'
+                             and r['target'] == 'letters' and r['seq'] > sequence), None), case)
+    sway_command(env, '[app_id="alloy-m4-reference"] floating enable, resize set 850 480')
+    wait(lambda: next((r for r in fixture.events(path) if r['type'] == 'resized' and
+                       r['seq'] > held['seq'] and r['size'] == [1700, 960]), None), case)
+    time.sleep(.4)
+    seat.point(px + 3, py)
+    seat.button(0)
+    seat.point(px + 4, py)
+    rows = [r for r in fixture.events(path) if r['seq'] > held['seq']]
+    assert not any(r['type'] == 'pointerup' for r in rows), rows
+    assert any(r['type'] == 'pointermove' and r['buttons'] == 0 for r in rows), rows
+    assert sum(r['type'] == 'lostpointercapture' for r in rows) <= 1, rows
+
+
+def run_layout(bundle, guest_out, regular, fixture_path, output, layout):
+    # Wayland and Sway IPC use sockaddr_un. Evidence directory names must not
+    # affect whether the compositor can bind its sockets.
+    with TemporaryDirectory(prefix='si-', dir=os.environ['TMPDIR']) as runtime:
+        return run_layout_in(bundle, guest_out, regular, fixture_path, output,
+                             layout, Path(runtime))
+
+
+def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runtime):
+    output.mkdir()
+    config = output / 'sway.conf'
+    config.write_text('xwayland disable\noutput * mode 960x540\ndefault_border none\n')
+    env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), WLR_BACKENDS='headless',
+               WLR_HEADLESS_OUTPUTS='1', WLR_RENDERER='pixman', WLR_LIBINPUT_NO_DEVICES='1',
+               XKB_DEFAULT_LAYOUT=layout)
+    for key in ('DISPLAY', 'WAYLAND_DISPLAY', 'SWAYSOCK'):
+        env.pop(key, None)
+    fixture = Fixture(fixture_path, output)
+    path = '/' + layout
+    with ExitStack() as stack:
+        if bundle or guest_out:
+            audio = AudioService(output / 'pulse', env)
+            stack.callback(audio.close)
+            env['PULSE_SERVER'] = audio.server
+        log = stack.enter_context((output / 'sway.log').open('wb'))
+        sway = subprocess.Popen(['sway', '--config', str(config)], env=env,
+                                stdout=log, stderr=subprocess.STDOUT)
+        stack.callback(stop, sway)
+        sock = wait(lambda: next((p for p in runtime.glob('wayland-*') if p.is_socket()), None), sway)
+        env['WAYLAND_DISPLAY'] = sock.name
+        env['SWAYSOCK'] = str(wait(lambda: next(runtime.glob('sway-ipc*.sock'), None), sway))
+        seat = stack.enter_context(VirtualSeat(sock))
+        seat.keyboard(layout)
+        server = stack.enter_context(http.server.ThreadingHTTPServer(('127.0.0.1', 0),
+                                                                     partial(Handler, fixture)))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        stack.callback(server.shutdown)
+        log = stack.enter_context((output / 'app.log').open('wb'))
+        target = f'http://127.0.0.1:{server.server_port}{path}'
+        env['WAYLAND_DEBUG'] = 'client'
+        if bundle or guest_out:
+            sinks = subprocess.check_output(['pactl', '--format=json', 'list', 'sinks'], env=env, timeout=10)
+            sink = next(s for s in json.loads(sinks) if s['name'] == 'alloy_app')
+            hw = dict(gpu_node=None, audio_server=audio.server, sink=sink, wayland_socket=str(sock),
+                      wayland_display=sock.name, xdg_runtime_dir=str(runtime))
+            if bundle:
+                wrapper = ('import json,sys; import ark_media_test as r; '
+                           'r.preflight=lambda *a,**k: json.loads(sys.argv[1]); '
+                           'raise SystemExit(r.main(sys.argv[2:]))')
+                previous = set((bundle / 'results').iterdir())
+                env['PYTHONPATH'] = str(bundle / 'support')
+                command = [sys.executable, '-c', wrapper, json.dumps(hw), '--bundle', str(bundle),
+                           '--interactive', target]
+            else:
+                app_private = output / 'app-private'
+                app_private.mkdir(mode=0o700)
+                guest_env = environment(app_private, guest_out, hw)
+                guest_env['WAYLAND_DEBUG'] = 'client'
+                client = MediaClient(guest_out, output, guest_env, ['--wayland-window'],
+                                     ScratchTracker(os.getpid()), interactive=True)
+                stack.callback(client.close)
+                prepared = client.wait('prepared')
+                assert prepared['protection'] == 'data-writes-denied' and prepared['media'], prepared
+                client.wait('configured', lambda row: row['generation'] >= 2)
+                client.wait('audio-state', lambda row: row['state'] == 'configured')
+                client.wait('clock', lambda row: row['generation'] > 0)
+                client.command(f'interactive url {output}/guest-display', 'interactive-ready',
+                               lambda row: row['ok'])
+                client.command('navigate ' + target, 'navigate-queued', lambda row: row['ok'])
+                command = None
+        else:
+            env['LD_LIBRARY_PATH'] = str(regular.parent)
+            fixture.console = output / 'page-console.log'
+            local = output / (layout + '.html')
+            local.write_bytes(fixture.page)
+            target = local.as_uri()
+            command = [str(regular), target, str(output), '--ozone-platform=headless', '--disable-gpu']
+        if command:
+            case = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+            stack.callback(stop, case, signal.SIGINT)
+        else:
+            case = client.process
+            client.wait('window-created')
+        ready = wait(lambda: next((r for r in fixture.events(path) if r['type'] == 'ready'), None), case)
+        if bundle:
+            result, = set((bundle / 'results').iterdir()) - previous
+            app_log = result / 'consumer.log'
+        elif regular:
+            app_log = output / 'app.log'
+        else:
+            app_log = output / 'consumer.log'
+        wait(lambda: b'"event":"window-created"' in app_log.read_bytes(), case)
+        time.sleep(.6)
+        if guest_out:
+            with ThreadPoolExecutor(max_workers=1) as input_worker:
+                action = input_worker.submit(perform, seat, ready, layout, env, fixture, path, case)
+                while not action.done():
+                    client.pump()
+                    client.events.clear()
+                action.result()
+        else:
+            perform(seat, ready, layout, env, fixture, path, case)
+        if regular:
+            regular_retirement(seat, ready, env, fixture, path, case)
+        subprocess.run(['swaymsg', '[app_id="alloy-m4-reference"]', 'kill'],
+                       env=env, check=True, timeout=10, stdout=log)
+        if guest_out:
+            client.wait('window-closed')
+            client.finish()
+        else:
+            assert case.wait(20) == 0
+        if bundle:
+            for name in ('consumer.log', 'summary.json'):
+                (output / name).write_bytes((result / name).read_bytes())
+        return check_input(fixture.events(path), layout)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--bundle', type=Path)
+    mode.add_argument('--guest-out', type=Path)
+    mode.add_argument('--regular', type=Path)
+    parser.add_argument('--evidence', type=Path, required=True)
+    parser.add_argument('--fixture', type=Path, help='serve a candidate page without replacing the bundle')
+    args = parser.parse_args()
+    assert socket.gethostname() == 'alloy-gm-m4'
+    assert os.environ['TMPDIR'] == '/home/builder/work/tmp'
+    bundle = args.bundle.resolve() if args.bundle else None
+    guest_out = args.guest_out.resolve() if args.guest_out else None
+    regular = args.regular.resolve() if args.regular else None
+    if bundle:
+        (bundle / 'results').mkdir(exist_ok=True)
+    args.evidence.mkdir()
+    fixture = args.fixture or (bundle / 'fixtures/interactive.html' if bundle else
+                               Path(__file__).parent / 'guest_test_support/media/interactive.html')
+    verdict = {layout: run_layout(bundle, guest_out, regular, fixture, args.evidence.resolve() / layout, layout)
+               for layout in ('us', 'de')}
+    (args.evidence / 'verdict.json').write_text(json.dumps(verdict, indent=2) + '\n')
+    print(json.dumps(verdict))
+    return int(any(verdict.values()))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

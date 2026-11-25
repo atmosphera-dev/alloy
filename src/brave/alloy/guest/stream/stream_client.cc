@@ -93,6 +93,11 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     original.document = document;
     return endpoint_.interact(Feature::kStream, original, "input", std::move(input));
   }
+  bool IsInputEpochCurrent(uint64_t view, uint64_t document, uint64_t generation) {
+    std::lock_guard lock(mutex_);
+    return started_ && !retired_ && owner_.view == view && owner_.document == document &&
+        generation_ == generation;
+  }
   bool Timing(uint64_t document, uint64_t generation, const PresentationTiming& sample) {
     if (!sample.Valid(std::numeric_limits<uint64_t>::max())) return false;
     std::string payload;
@@ -488,6 +493,9 @@ class Client final : public AlloyGuestStream {
   bool Start(CefRefPtr<AlloyGuestStreamHandler> handler, uint32_t slots, uint64_t budget) override {
     return state_->Start(std::move(handler), slots, budget);
   }
+  bool IsInputEpochCurrent(uint64_t view, uint64_t doc, uint64_t gen) {
+    return state_->IsInputEpochCurrent(view, doc, gen);
+  }
   bool Configure(int width, int height, double scale, int fps) override {
     if (width <= 0 || height <= 0 || !std::isfinite(scale) || scale <= 0 || fps < 1 || fps > 60)
       return false;
@@ -590,5 +598,9 @@ class Client final : public AlloyGuestStream {
 }
 CefRefPtr<AlloyGuestStream> MakeClient(ExtensionEndpoint endpoint, ViewAdoption adopt) {
   return new Client(std::move(endpoint), std::move(adopt));
+}
+bool IsInputEpochCurrent(CefRefPtr<AlloyGuestStream> stream, uint64_t view,
+                         uint64_t document, uint64_t generation) {
+  return stream && static_cast<Client*>(stream.get())->IsInputEpochCurrent(view, document, generation);
 }
 }  // namespace alloy::guest::stream

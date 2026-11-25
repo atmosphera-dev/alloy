@@ -18,7 +18,8 @@ bool MapSurfacePoint(const CefRect& view, bool popup_visible,
 class Input {
  public:
   using Receipt = std::function<void(Owner, InteractionData)>;
-  void Reset() { touches_.clear(); buttons_.clear(); }
+  void RetirePointer(CefRefPtr<CefBrowser> browser);
+  void ResetTouches() { touches_.clear(); }
   void Dispatch(Owner owner, uint64_t generation, const CefRect& view,
                 bool popup_visible, const CefRect& popup,
                 CefRefPtr<CefBrowser> browser, InteractionData input,

@@ -591,6 +591,24 @@ def edge_checks(out, evidence, base, case):
             # release from CEF's legacy notification. Normal up still does that.
             action('pointer', f'up {x} {y} 0 0 1 0')
             state(lambda v: v['captureLost'] > 1, before)
+        elif case == 'resize-during-press':
+            rectangle = snapshot['rectangles']['capture']
+            x, y = round(rectangle['x'] + 10), round(rectangle['y'] + 10)
+            before = len(client.events)
+            action('pointer', f'down {x} {y} 0 0 1 16')
+            action('pointer', f'move {x + 1} {y} 0 0 0 16')
+            state(lambda v: v['captureGot'] == 1, before)
+            old = geometry['generation']
+            client.command('configure 540 370 1', 'configure-queued', lambda v: v['ok'])
+            geometry = client.wait('configured', lambda v: v['width'] == 540)
+            late = client.command(f'input 1 app {page["document"]} {old} 123457 pointer '
+                                  f'up {x} {y} 0 0 1 0', 'queued-input')
+            receipt = client.wait('interaction', lambda v: v['id'] == late['id'])
+            assert receipt['outcome'] == 'rejected:stale-generation', receipt
+            action('pointer', 'move -20 -20 0 0 0 0', outcomes=('rejected:coordinates',))
+            action('pointer', f'move {x} {y} 0 0 0 0')
+            action('pointer', f'down {x} {y} 0 0 1 16')
+            action('pointer', f'up {x} {y} 0 0 1 0')
         elif case == 'non-committing-navigation':
             before = len(client.events)
             client.command('navigate ' + base + '/no-content', 'navigate-queued', lambda v: v['ok'])
@@ -742,7 +760,7 @@ def startup_failure(out, evidence):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--check', choices=('frames', 'cross-site-crash', 'all'), required=True)
+    parser.add_argument('--check', choices=('frames', 'cross-site-crash', 'resize-during-press', 'all'), required=True)
     parser.add_argument('--evidence', type=Path, required=True)
     args = parser.parse_args(argv)
     out = args.out.resolve()
@@ -768,12 +786,15 @@ def main(argv=None):
     start = time.monotonic()
     try:
         base = f'http://127.0.0.1:{server.server_port}'
-        rows = [] if args.check == 'cross-site-crash' else frames(out, evidence, base)
+        rows = frames(out, evidence, base) if args.check in ('frames', 'all') else []
+        if args.check == 'resize-during-press':
+            rows.append(edge_checks(out, evidence / args.check, base, args.check))
         if args.check in ('cross-site-crash', 'all'):
             rows.append(cross_site_crash(out, evidence / 'cross-site-crash', base, server))
         if args.check == 'all':
             rows.extend(input_checks(out, evidence / 'input', f'http://127.0.0.1:{server.server_port}', server))
-            for case in ('empty-text', 'touch-capture', 'pointer-capture', 'non-committing-navigation', 'full-budget-resize'):
+            for case in ('empty-text', 'touch-capture', 'pointer-capture', 'resize-during-press',
+                         'non-committing-navigation', 'full-budget-resize'):
                 rows.append(edge_checks(out, evidence / case, f'http://127.0.0.1:{server.server_port}', case))
             rows.append(startup_failure(out, evidence / 'startup-failure'))
         result.update(status='passed', cases=rows, seconds=time.monotonic() - start)

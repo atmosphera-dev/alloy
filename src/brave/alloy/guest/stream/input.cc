@@ -106,6 +106,11 @@ bool MapSurfacePoint(const CefRect& view, bool visible, const CefRect& popup,
   *root_x = x; *root_y = y;
   return true;
 }
+void Input::RetirePointer(CefRefPtr<CefBrowser> browser) {
+  if (buttons_.empty()) return;
+  buttons_.clear();
+  if (browser) browser->GetHost()->SendCaptureLostEvent();
+}
 void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
                       bool visible, const CefRect& popup, CefRefPtr<CefBrowser> browser,
                       InteractionData input, std::function<uint64_t()> clock, Receipt receipt) {

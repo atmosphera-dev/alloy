@@ -67,20 +67,28 @@ void View::SetOwner(Owner owner) {
   if (gpu_pool_ && owner.generation != owner_.generation)
     gpu_pool_->ResetCopier(media::CreateNativeGpuCopier(gpu_adapter_));
   if (owner.document != owner_.document) {
-    input_.Reset(); popup_visible_ = false; popup_ = CefRect();
+    input_.ResetTouches(); popup_visible_ = false; popup_ = CefRect();
   }
   owner_ = owner;
-  if (generation_ == std::numeric_limits<uint64_t>::max()) {
-    Retire();
-    return;
-  }
-  ++generation_;
+  if (!AdvanceInputGeneration()) return;
   Configured();
   PopupState();
+}
+bool View::AdvanceInputGeneration() {
+  if (generation_ == std::numeric_limits<uint64_t>::max()) {
+    Retire();
+    return false;
+  }
+  ++generation_;
+  // The allowance for captured motion belongs to the generation being
+  // retired. Do not wait for an app event addressed to the replacement.
+  input_.RetirePointer(browser_);
+  return !retired_;
 }
 void View::Retire() {
   ResetFrameClock();
   retired_ = true;
+  input_.RetirePointer(browser_);
   pool_.Retire();
   if (gpu_pool_) gpu_pool_->Retire();
   browser_ = nullptr;
@@ -187,14 +195,12 @@ void View::PopupState() {
 void View::PopupShow(bool visible) {
   if (retired_ || popup_visible_ == visible) return;
   popup_visible_ = visible;
-  if (generation_ == std::numeric_limits<uint64_t>::max()) { Retire(); return; }
-  ++generation_; Configured(); PopupState();
+  if (AdvanceInputGeneration()) { Configured(); PopupState(); }
 }
 void View::PopupSize(const CefRect& rectangle) {
   if (retired_ || rectangle.width <= 0 || rectangle.height <= 0) return;
   popup_ = rectangle;
-  if (generation_ == std::numeric_limits<uint64_t>::max()) { Retire(); return; }
-  ++generation_; Configured(); PopupState();
+  if (AdvanceInputGeneration()) { Configured(); PopupState(); }
 }
 void View::Cursor(cef_cursor_type_t type, const CefCursorInfo& info) {
   if (!started_ || retired_ || type < 0 || type >= CT_NUM_VALUES) return;
@@ -326,7 +332,9 @@ void View::Call(const Owner& owner, const std::string& operation,
     ResetFrameClock();
     width_ = width; height_ = height; scale_ = static_cast<float>(scale); fps_ = values[3];
     next_gpu_frame_ = base::TimeTicks();
-    ++generation_;
+    if (!AdvanceInputGeneration()) {
+      reply(ProviderResult::kCancelled, {}); return;
+    }
     browser_->GetHost()->SetWindowlessFrameRate(fps_);
     browser_->GetHost()->NotifyScreenInfoChanged();
     browser_->GetHost()->WasResized();

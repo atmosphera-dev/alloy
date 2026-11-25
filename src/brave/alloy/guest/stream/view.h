@@ -47,6 +47,7 @@ class View {
  private:
   void Configured();
   void ResetFrameClock();
+  bool AdvanceInputGeneration();
   void PopupState();
   Owner owner_;
   int width_;

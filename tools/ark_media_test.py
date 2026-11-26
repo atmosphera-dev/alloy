@@ -211,7 +211,8 @@ def preflight(root, metadata, results, *, interactive=False, render_node=None):
     libc = ctypes.CDLL(None, use_errno=True)
     abi = libc.syscall(444, 0, 0, 1)
     require(abi >= 3, 'Landlock ABI 3 or newer must be enabled. No developmental fallback will run.')
-    gpu = select_render_node(render_node)
+    # An optional hardware inventory entry, never a guest launch capability.
+    gpu = select_render_node(render_node) if render_node else None
     server = os.environ.get('PULSE_SERVER') or 'unix:' + os.environ.get('XDG_RUNTIME_DIR', '') + '/pulse/native'
     require(server.startswith('unix:/'), 'Use your local PipeWire/Pulse socket, not a remote audio server.')
     pulse_socket = Path(server[5:])
@@ -231,7 +232,7 @@ def preflight(root, metadata, results, *, interactive=False, render_node=None):
     require(free >= required, f'Need about {required / 2**30:.1f} GiB free on the results filesystem; only {free / 2**30:.1f} GiB is free.')
     for name in ('alloy_guest_host', 'alloy_guest_engine', 'alloy_guest_media_consumer'):
         require(os.access(root / 'runtime' / name, os.X_OK), f'Runtime file is not executable: {name}.')
-    return dict(landlock_abi=abi, gpu_node=gpu['node'], gpu=gpu, audio_server=server, sink=sink, audio_output=audio_output,
+    return dict(landlock_abi=abi, gpu=gpu, audio_server=server, sink=sink, audio_output=audio_output,
                 free_bytes=free, estimated_output_bytes=required, configuration=metadata['configuration'],
                 **session, display_route='existing-wayland-session', display_measurements={})
 
@@ -404,7 +405,7 @@ class MediaClient:
                 self.visibility_warning.check(time.monotonic_ns() // 1000)
             return
         data = os.read(self.process.stdout.fileno(), 262144)
-        require(bool(data), f'Reference app stopped (status {self.process.poll()}). Protected GPU startup or playback failed; see consumer.log.')
+        require(bool(data), f'Reference app stopped (status {self.process.poll()}). Protected startup or playback failed; see consumer.log.')
         self.log.write(data)
         self.log.flush()
         self.buffer += data
@@ -464,7 +465,7 @@ def check_status(checks):
 
 def gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_error, visibility_valid=True,
                 coverage_seconds=None):
-    checks = dict(protected_gpu=True, zero_picture_holdback=state['presentation_delay_us'] == 0,
+    checks = dict(protected_shared_memory=True, zero_picture_holdback=state['presentation_delay_us'] == 0,
         audio_preserved=observed == state['source_audio_frames'] == state['playback_source_audio_frames']
             and recording['audio_frames'] == state['source_audio_frames'] + state['timestamp_gap_frames'],
         no_recorder_gaps=state['video_gaps'] == state['audio_gaps'] == 0,
@@ -537,7 +538,7 @@ def assessment(root, events, seconds, analyze, visibility, collection=None):
         last = max(v['number'] for v in events if v['event'] == 'frame' and v['numbered'])
         rate_seconds = max(0, (last - first) / 60)
     delivered = {v['number'] for v in events if v['event'] == 'frame' and v['numbered']
-                 and v['gpu'] and first <= v['number'] < last}
+                 and not v['gpu'] and first <= v['number'] < last}
     presented = {v['number'] for v in pictures
                   if v['numbered'] and first <= v['number'] < last and
                   (valid_intervals is None or contains(valid_intervals, v['app_us']))}
@@ -663,15 +664,16 @@ def interactive_session(bundle, results, url, native_timing, session, render_nod
                 server_thread = threading.Thread(target=server.serve_forever, daemon=True)
                 server_thread.start()
                 url = f'http://127.0.0.1:{server.server_port}/interactive.html'
-            arguments = ['--wayland-window', '--gpu-adapter', hardware['gpu_node'],
-                         '--gpu-display', hardware['wayland_socket']]
+            arguments = ['--wayland-window']
             if native_timing:
                 arguments += ['--native-frame-timing']
             client = MediaClient(runtime, results, env, arguments, scratch, interactive=True)
             try:
                 prepared = client.wait('prepared')
-                require(prepared['protection'] == 'data-writes-denied' and prepared['media'],
+                require(prepared['protection'] == 'data-writes-denied' and prepared['media'] and
+                        prepared.get('gpu_pictures') is False,
                         'Protected media is unavailable. No weaker mode will be tried.')
+                print('GPU pictures unavailable: no display-less allocator. Using protected shared memory.', flush=True)
                 client.wait('configured', lambda v: v['generation'] >= 2)
                 client.wait('audio-state', lambda v: v['state'] == 'configured')
                 client.wait('clock', lambda v: v['generation'] > 0)
@@ -744,7 +746,7 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
     client = server = None
     temporary = None
     result = dict(passed=False, seconds=seconds, gpu=hardware.get('gpu'),
-                  scope='Protected GPU, current real ALSA hardware output and existing-session Wayland window')
+                  scope='Protected shared-memory pictures, real ALSA output, app-only Wayland window; not GPU acceptance')
     receipts = []
     try:
         temporary = Path(tempfile.mkdtemp(prefix='private-', dir=root))
@@ -772,13 +774,15 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
                                root / 'fixture-errors.log')
         threading.Thread(target=server.serve_forever, daemon=True).start()
         client = MediaClient(bundle / 'runtime', root, env,
-            ['--gpu-adapter', hardware['gpu_node'], '--gpu-display', hardware['wayland_socket'], '--wayland-window'] +
+            ['--wayland-window'] +
             (['--native-frame-timing'] if native_frame_timing else []), scratch)
         coverage = PresentationCoverage()
         client.coverage = coverage
         prepared = client.wait('prepared')
-        require(prepared['protection'] == 'data-writes-denied' and prepared['media'],
-                'Protected media is unavailable. No developmental or CPU fallback will run.')
+        require(prepared['protection'] == 'data-writes-denied' and prepared['media'] and
+                prepared.get('gpu_pictures') is False,
+                'Protected shared-memory media is unavailable. No weaker protection will be tried.')
+        print('GPU pictures unavailable: no display-less allocator. Using protected shared memory.', flush=True)
         result['prepared'] = prepared
         client.wait('configured', lambda v: v['generation'] >= 2)
         client.wait('audio-state', lambda v: v['state'] == 'configured')
@@ -789,7 +793,7 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
         client.wait('load', lambda v: v['status'] == 200)
         client.command('click 960 540', 'click-queued')
         client.wait('title', lambda v: v['title'] == 'M4_MEDIA_PLAYING')
-        client.wait('frame', lambda v: v['numbered'] and v['gpu'])
+        client.wait('frame', lambda v: v['numbered'] and not v['gpu'])
         client.wait('pcm', lambda v: v['peak'] > .1)
         verify_audio_route(client.process.pid, hardware)
         start = sync = click = time.monotonic()
@@ -964,7 +968,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bundle', type=Path, required=True)
     parser.add_argument('--native-frame-timing', action='store_true', help='Opt in to copied native presentation timing feedback.')
-    parser.add_argument('--render-node', metavar='/dev/dri/renderDN', help='Use this GPU render node instead of auto-selecting one.')
+    parser.add_argument('--render-node', metavar='/dev/dri/renderDN', help='Optionally record this GPU in the hardware inventory; never pass it to the guest.')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--dry-run', action='store_true', help='Verify files and show the plan; never probe hardware or launch programs.')
     mode.add_argument('--cleanup', action='store_true', help='Remove only the delivered runtime; keep results and all RAM entries.')
@@ -983,7 +987,7 @@ def main(argv=None):
     if args.dry_run:
         verify_bundle(bundle)
         print('DRY RUN ONLY: checksum verification passed; no hardware probes or processes started.')
-        print('Plan: protected GPU + current default ALSA hardware sink; short check, then 1800 valid presentation seconds, capped at 60 wall minutes.')
+        print('Plan: protected shared-memory pictures + current default ALSA hardware sink; short check, then 1800 valid presentation seconds, capped at 60 wall minutes. Not GPU acceptance.')
         print('Display: existing Wayland window and presentation feedback; suppressed/throttled callbacks produce INVALID intervals.')
         print('Normal, failed and interrupted runs verify owned RAM scratch cleanup and preserve failures.')
         return 0

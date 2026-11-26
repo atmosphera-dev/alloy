@@ -130,6 +130,8 @@ std::optional<std::array<std::string, 5>> LinuxProtectionFields(
   limits.Set("procfs_exception", developmental_unavailable ? "not-restricted on private procfs" : "WRITE_FILE across private procfs, not per-PID; no truncate/create/remove grant");
   limits.Set("process_isolation", "not-isolated-from-other-same-user-processes-for-ambient-IPC; PID/procfs-view-and-POSIX-session-are-private; not-a-distinct-host-UID; non-process-procfs-controls-not-virtualized");
   limits.Set("device_exceptions", developmental_unavailable ? "not-restricted" : "/dev/null,/dev/random,/dev/urandom WRITE_FILE");
+  limits.Set("desktop_handoff", "no app display or session bus environment, endpoint or descriptor");
+  limits.Set("gpu_pictures", "GPU pictures unavailable: no display-less allocator");
   if (!developmental_unavailable && !render_node.empty()) {
     limits.Set("render_device_exception", render_node + " WRITE_FILE; app-selected DRM render inode only; no truncate/create/remove");
   }

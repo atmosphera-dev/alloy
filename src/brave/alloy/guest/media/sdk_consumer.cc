@@ -75,13 +75,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     auto settings = node.empty()
         ? AlloyCreateGuestSettings("memory", "keep", protection, developmental, "")
         : AlloyCreateGuestGpuSettings("memory", "keep", protection, developmental, "", node, display, true);
-    gpu_mode_ = !node.empty();
-    if (gpu_mode_) {
-      struct stat device{};
-      if (stat(node.c_str(), &device) || !S_ISCHR(device.st_mode)) return false;
-      adapter_ = device.st_rdev;
-      gpu_reader_ = std::make_unique<alloy::reference::GpuReader>(node);
-    }
+    requested_adapter_ = node;
     auto session = AlloyStartGuestSession(settings, this);
     if (!session) return false;
     std::lock_guard lock(mutex_); if (!session_) session_ = session;
@@ -89,8 +83,21 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   }
   void OnPrepared(CefRefPtr<AlloyGuestSession> session, CefRefPtr<AlloyGuestProtection> report,
                     CefRefPtr<AlloyGuestCapabilities> caps) override {
-    { std::lock_guard lock(mutex_); session_ = session; }
+    const bool gpu_pictures = caps->IsAvailable("gpu_pictures");
+    const bool gpu_mode = !requested_adapter_.empty() && gpu_pictures;
+    if (gpu_mode) {
+      struct stat device{};
+      if (stat(requested_adapter_.c_str(), &device) || !S_ISCHR(device.st_mode)) {
+        OnUnavailable();
+        session->Terminate();
+        return;
+      }
+      adapter_ = device.st_rdev;
+      gpu_reader_ = std::make_unique<alloy::reference::GpuReader>(requested_adapter_);
+    }
+    { std::lock_guard lock(mutex_); session_ = session; gpu_mode_ = gpu_mode; }
     Event("prepared", ",\"media\":" + std::string(caps->IsAvailable("media") ? "true" : "false") +
+          ",\"gpu_pictures\":" + (gpu_pictures ? "true" : "false") +
           ",\"protection\":" + Quote(report->GetFilesystem().ToString()) +
           ",\"limits\":" + Quote(report->GetLimits().ToString()));
     session->Accept();
@@ -198,7 +205,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     auto frame = picture.frame;
     const auto code = alloy::reference::Inspect(picture);
     if (picture.identity) picture.identity->Publish(alloy::reference::PictureCodeFields(code));
-    Event("frame", ",\"gpu\":" + std::string(gpu_mode_ ? "true" : "false") +
+    Event("frame", ",\"gpu\":" + std::string(frame->GetGpuBuffer() ? "true" : "false") +
           ",\"document\":" + std::to_string(frame->GetDocumentId()) +
           ",\"generation\":" + std::to_string(frame->GetGeneration()) +
           ",\"sequence\":" + std::to_string(frame->GetSequence()) +
@@ -493,6 +500,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   bool native_timing_ = false;
     bool gpu_mode_ = false, retain_gpu_ = false;
     uint64_t adapter_ = 0;
+  std::string requested_adapter_;
   std::unique_ptr<alloy::reference::GpuReader> gpu_reader_;
   std::vector<HeldFrame> gpu_presentation_, gpu_recorder_;
   alloy::reference::Player player_;
@@ -523,7 +531,7 @@ int main(int argc, char** argv) {
     else if (argument == "--gpu-display" && i + 1 < argc) display = argv[++i];
     else return 2;
   }
-  if (node.empty() != display.empty()) return 2;
+  if (node.empty() && !display.empty()) return 2;
   CefRefPtr<Consumer> consumer = new Consumer;
   if (!consumer->Start(developmental, node, display, window, native_timing)) return 1;
   std::string line;

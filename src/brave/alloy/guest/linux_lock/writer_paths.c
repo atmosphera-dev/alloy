@@ -62,7 +62,6 @@ int alloy_lock_writer_paths(void) {
   }
   return !setenv("FONTCONFIG_FILE", config, 1) &&
       !setenv("GSETTINGS_BACKEND", "memory", 1) && !setenv("GIO_USE_VFS", "local", 1) &&
-      !setenv("DBUS_SESSION_BUS_ADDRESS", "disabled:", 1) &&
       !setenv("DBUS_SYSTEM_BUS_ADDRESS", "disabled:", 1) && !setenv("NO_AT_BRIDGE", "1", 1) &&
       !setenv("MESA_SHADER_CACHE_DISABLE", "true", 1) && !setenv("__GL_SHADER_DISK_CACHE", "0", 1);
 }

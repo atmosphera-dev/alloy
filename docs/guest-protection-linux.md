@@ -58,7 +58,11 @@ not protected containment or GPU performance.
 Known writers use private RAM HOME, XDG config/cache/data/state/runtime, native
 temporary paths, an explicit CEF root, both NSS destinations and Fontconfig
 caches. GSettings is memory-backed, GIO local, ambient session-bus activation
-disabled and graphics disk caches disabled. Existing memory/stateless store
+inputs are absent, and graphics disk caches are disabled. The launch owner
+constructs an allowlisted environment rather than copying app values. The
+desktop Wayland/X and bus descriptors are not inherited; only the app presenter
+uses the desktop connection. This is not a general ambient IPC firewall.
+Existing memory/stateless store
 owners remain authoritative. Guest logs and crash files are suppressed.
 
 The lifetime enclosure has its own PID namespace, matching private procfs and
@@ -76,15 +80,11 @@ namespace-local CAP_SYS_ADMIN to create child PID namespaces. Renderers drop
 capabilities and use seccomp. This is not host-root privilege or a claim that
 every role has a renderer's seccomp/capability state.
 
-CPU sessions grant device writes only to `/dev/null`, `/dev/random` and
-`/dev/urandom`. An explicit GPU session additionally grants WRITE_FILE to its
-one app-selected DRM render-node inode, never `/dev/dri` or primary/card nodes.
-The static entry rejects symlinks, non-character files, non-DRM devices and
-name/device-minor mismatches before libcef loads. The selected path comes from
-immutable settings, not ambient app environment; sealed bootstrap facts must
-match the later Hello selection. Children inherit the same domain. The report
-discloses the exact selected exception. It grants no truncate, creation or
-removal rights; creating block/character devices is refused even in RAM.
+Device writes are granted only to `/dev/null`, `/dev/random` and `/dev/urandom`.
+No GPU session currently gets a device exception: PREPARED reports `GPU
+pictures unavailable: no display-less allocator`. The app can accept CPU
+shared-memory pictures without changing its requested protection. Creating
+block/character devices is refused even in RAM.
 Landlock does not refuse chmod, utime, xattrs or atime updates, revoke existing
 writable FDs/mappings, provide read secrecy or enforce an ambient IPC firewall.
 Admission closes inherited capabilities; it does not change those kernel

@@ -244,19 +244,15 @@ int SpawnBootstrap(const std::string& bootstrap, Supervisor* child, const char**
       socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, resources) ||
       socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, status)) error = errno;
   if (!error) {
+    // Build the environment here, without reading any app environment values.
+    // Bootstrap owns writer paths and service policy inside its RAM scratch.
     std::vector<std::string> environment = {
         "PATH=/usr/bin:/bin", "LANG=C.UTF-8", "ALLOY_GUEST_RUNTIME=1",
-        "ALLOY_GUEST_BOOTSTRAP=" + bootstrap, "GSETTINGS_BACKEND=memory", "GIO_USE_VFS=local",
-        "DBUS_SESSION_BUS_ADDRESS=disabled:", "NO_AT_BRIDGE=1",
-        "MESA_SHADER_CACHE_DISABLE=true", "__GL_SHADER_DISK_CACHE=0"};
-    // These launch facts come only from immutable app settings, not getenv.
+        "ALLOY_GUEST_BOOTSTRAP=" + bootstrap};
+    // These launch facts come only from immutable settings, not getenv.
     environment.emplace_back(std::string("ALLOY_GUEST_DEVELOPMENTAL_UNAVAILABLE=") +
                              (developmental_unavailable ? "1" : "0"));
     environment.emplace_back("ALLOY_GUEST_GPU_ADAPTER=" + gpu_adapter);
-    for (const char* name : {"HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
-                            "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"}) {
-      if (const char* value = getenv(name)) environment.emplace_back(std::string(name) + "=" + value);
-    }
     std::vector<char*> env;
     for (auto& field : environment) env.push_back(field.data());
     env.push_back(nullptr);

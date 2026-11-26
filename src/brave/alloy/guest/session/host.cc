@@ -582,16 +582,10 @@ class HostApp final : public CefApp, public CefBrowserProcessHandler {
   void OnContextInitialized() override { *ready_ = true; }
   void OnBeforeCommandLineProcessing(const CefString& process,
                                       CefRefPtr<CefCommandLine> command) override {
-    // CPU uses headless Ozone; native GPU uses the explicit private service.
-    // Neither path uses the user's compositor or disables Chromium's sandbox.
-    command->AppendSwitchWithValue("ozone-platform", settings_.gpu_adapter.empty() ? "headless" : "wayland");
+    // No guest display service. Shared-memory OSR uses the existing CPU route.
+    command->AppendSwitchWithValue("ozone-platform", "headless");
     command->AppendSwitchWithValue("use-gl", "angle");
-    command->AppendSwitchWithValue("use-angle", settings_.gpu_adapter.empty() ? "swiftshader" : "gl");
-    if (!settings_.gpu_adapter.empty()) {
-      command->AppendSwitchWithValue("render-node-override", settings_.gpu_adapter);
-      command->AppendSwitch("disable-software-rasterizer");
-      command->AppendSwitch("disable-software-compositing-fallback");
-    }
+    command->AppendSwitchWithValue("use-angle", "swiftshader");
     command->AppendSwitch("disable-breakpad");
     // Brave disables this native web API by default. The dedicated guest has
     // app-owned external-file adapters; ordinary in-process apps stay unchanged.
@@ -648,10 +642,9 @@ int RunBrowser(const CefMainArgs& args) {
   settings.network = fields[3];
   settings.developmental = fields[5] == "1";
   settings.data_directory = fields[6];
-  settings.gpu_adapter = fields[8]; settings.gpu_display = fields[9];
-  settings.gpu_frames = fields[10] == "1";
   uint64_t supported_features = 0;
-  if ((fields[5] != "0" && fields[5] != "1") || (fields[10] != "0" && fields[10] != "1") ||
+  if ((fields[5] != "0" && fields[5] != "1") || !fields[8].empty() ||
+      !fields[9].empty() || fields[10] != "0" ||
       !ParseProtection(fields[4], &settings.required) || !ValidateSettings(settings) ||
       !base::StringToUint64(fields[7], &supported_features) ||
       (supported_features & ~kKnownFeatures))
@@ -682,9 +675,6 @@ int RunBrowser(const CefMainArgs& args) {
   CefString(&cef_settings.browser_subprocess_path) = BundledBootstrap();
   auto global_ready = std::make_shared<bool>(false);
   auto context_ready = std::make_shared<bool>(false);
-  // This explicit private service was accepted as immutable session input.
-  // Never inherit the app's ambient desktop display (bootstrap removed it).
-  if (!settings.gpu_display.empty() && setenv("WAYLAND_DISPLAY", settings.gpu_display.c_str(), 1)) return 125;
   CefRefPtr<HostApp> app = new HostApp(settings, global_ready);
   if (!CefInitialize(args, cef_settings, app, nullptr))
     return 125;

@@ -94,8 +94,8 @@ def main():
         source_delivery_sha256=digest(work / 'evidence/ark-release-final-source-01.json'),
         args_gn=(out / 'args.gn').read_text(),
         runtime_sha256={name: digest(runtime / name) for name in required},
-        scope='User-run protected GPU and current default ALSA hardware audio acceptance',
-        display_route='existing-wayland-session',
+        scope='User-run protected shared-memory pictures and default ALSA audio; GPU pictures unavailable',
+        display_route='app-presenter-only existing Wayland session; headless guest',
         build_identity_sha256=digest(out / 'gen/brave/alloy/guest/build_identity.h'))
     (support / 'bundle.json').write_text(json.dumps(metadata, indent=2) + '\n')
     manifest = ''.join(digest(path) + '  ' + str(path.relative_to(destination)) + '\n'

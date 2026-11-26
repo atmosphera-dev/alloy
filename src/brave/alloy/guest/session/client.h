@@ -14,7 +14,6 @@ struct Settings {
   bool developmental = false;
   std::string data_directory;
   std::string gpu_adapter;
-  std::string gpu_display;
   bool gpu_frames = false;
 };
 bool ParseProtection(const std::string& value, Protection* protection);

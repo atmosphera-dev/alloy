@@ -316,7 +316,7 @@ print('OWNED_DESCENDANTS_REAPED')
             tracker = mock.Mock()
             tracker.finish.return_value = dict(passed=True, leftovers=[], observed_owned={})
             fake_client = mock.Mock()
-            fake_client.wait.return_value = dict(protection='data-writes-denied', media=True)
+            fake_client.wait.return_value = dict(protection='data-writes-denied', media=True, gpu_pictures=False)
             fake_client.process.pid = 123
             fake_client.events = []
             fake_client.pump.side_effect = lambda _: clock.__setitem__(0, clock[0] + 20)
@@ -330,7 +330,7 @@ print('OWNED_DESCENDANTS_REAPED')
 
             with mock.patch.object(runner, 'ScratchTracker', return_value=tracker), \
                  mock.patch.object(runner, 'environment', side_effect=env), \
-                 mock.patch.object(runner, 'MediaClient', return_value=fake_client), \
+                 mock.patch.object(runner, 'MediaClient', return_value=fake_client) as launch, \
                  mock.patch.object(runner, 'verify_audio_route'), \
                  mock.patch.object(runner, 'monitor_measurement', return_value=dict(chunks=1)), \
                  mock.patch.object(runner, 'assessment', return_value=dict(passed=True, checks={})), \
@@ -349,6 +349,8 @@ print('OWNED_DESCENDANTS_REAPED')
                 else:
                     result = runner.run_stage(self.root, results, 'test', 0, dict(gpu_node='/dev/dri/test', wayland_socket='/run/user/1000/desktop'), mock.Mock())
                     self.assertEqual(result['passed'], mode == 'normal')
+                if mode in ('normal', 'cleanup-failure'):
+                    self.assertEqual(launch.call_args.args[3], ['--wayland-window'])
                 tracker.finish.assert_called_once()
                 cleanup.assert_called_once()
             persisted = json.loads((results / 'test/result.json').read_text())

@@ -189,10 +189,8 @@ class LinuxLockTest : public testing::Test {
 
 TEST_F(LinuxLockTest, VerifiedRamWritesAndNativePaths) {
   EXPECT_EQ(Run([] {
-    for (const char* name : {"DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS"}) {
-      const char* value = getenv(name);
-      if (!value || std::string(value) != "disabled:") return false;
-    }
+    const char* system_bus = getenv("DBUS_SYSTEM_BUS_ADDRESS");
+    if (!system_bus || std::string(system_bus) != "disabled:") return false;
     for (const char* name : {"HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
          "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "TMPDIR", "ALLOY_GUEST_CEF_ROOT"}) {
       const char* value = getenv(name);

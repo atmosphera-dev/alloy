@@ -11,15 +11,16 @@ from .devices import AudioService
 
 
 class Client:
-    def __init__(self, out, evidence, playback=False, arguments=()):
+    def __init__(self, out, evidence, playback=False, arguments=(), *, launch_environment=None, pass_fds=()):
         env = environment(evidence / 'runtime', out)
+        env.update(launch_environment or {})
         self.audio = AudioService(evidence / 'audio-service', env) if playback else None
         if self.audio:
             env['PULSE_SERVER'] = self.audio.server
             env['PULSE_SINK'] = 'alloy_app'
         self.log = (evidence / 'consumer.log').open('xb')
         self.process = subprocess.Popen([str(out / 'alloy_guest_media_consumer'), *arguments],
-            cwd=out, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            cwd=out, env=env, pass_fds=pass_fds, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.events = []
         self.buffer = b''
 

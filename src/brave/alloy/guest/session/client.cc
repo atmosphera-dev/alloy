@@ -68,10 +68,8 @@ bool ValidateSettings(const Settings& settings) {
          settings.data_directory.find('\0') == std::string::npos &&
          (settings.data_directory.empty() || settings.data_directory[0] == '/') &&
          (settings.gpu_adapter.empty()
-             ? settings.gpu_display.empty() && !settings.gpu_frames
-             : media::GpuAdapterPath(settings.gpu_adapter) && !settings.gpu_display.empty() &&
-               settings.gpu_display[0] == '/' && settings.gpu_display.find('\0') == std::string::npos &&
-               settings.gpu_display.size() < 108);
+             ? !settings.gpu_frames
+             : media::GpuAdapterPath(settings.gpu_adapter));
 }
 
 std::string BuildIdentity() {
@@ -92,7 +90,7 @@ class SettingsImpl final : public AlloyGuestSettings {
   bool AllowsDevelopmentalUnavailable() override { return settings_.developmental; }
   CefString GetReadOnlyDataDirectory() override { return settings_.data_directory; }
   CefString GetGpuAdapter() override { return settings_.gpu_adapter; }
-  CefString GetGpuDisplay() override { return settings_.gpu_display; }
+  CefString GetGpuDisplay() override { return {}; }
   bool UsesGpuFrames() override { return settings_.gpu_frames; }
  private:
   const Settings settings_;
@@ -779,8 +777,7 @@ class SessionImpl final : public AlloyGuestSession {
     if (!core_->IsClosing()) {
       outcome = StartSupervisor(&child, &unavailable,
           [&](Supervisor* value) { return core_->InstallCustody(value); },
-          settings_.developmental && settings_.required == Protection::kUnavailable,
-          settings_.gpu_adapter);
+          settings_.developmental && settings_.required == Protection::kUnavailable);
     }
     bool launched = outcome == LaunchOutcome::kReady && core_->Admit();
     if (outcome == LaunchOutcome::kUnavailable && !core_->IsClosing()) {
@@ -798,8 +795,9 @@ class SessionImpl final : public AlloyGuestSession {
       launched = PackFields({BuildIdentity(), ApiIdentity(), settings_.mode,
                              settings_.network, ProtectionName(settings_.required),
                              settings_.developmental ? "1" : "0", settings_.data_directory,
-                              std::to_string(kKnownFeatures), settings_.gpu_adapter,
-                              settings_.gpu_display, settings_.gpu_frames ? "1" : "0"},
+                             // GPU configuration is disabled until there is a
+                             // display-less allocator; these slots are reserved.
+                             std::to_string(kKnownFeatures), "", "", "0"},
                             &hello.payload);
       outgoing.push_back(std::move(hello));
     }
@@ -1033,13 +1031,13 @@ CefRefPtr<AlloyGuestSettings> AlloyCreateGuestGpuSettings(
     const CefString& storage_mode, const CefString& network_state,
     const CefString& required_protection, bool allow_developmental_unavailable,
     const CefString& read_only_data_directory, const CefString& gpu_adapter,
-    const CefString& gpu_display, bool gpu_frames) {
+    const CefString& /*gpu_display*/, bool gpu_frames) {
   CEF_API_REQUIRE_ADDED(CEF_EXPERIMENTAL);
   alloy::guest::Settings settings;
   settings.mode = storage_mode.ToString(); settings.network = network_state.ToString();
   settings.developmental = allow_developmental_unavailable;
   settings.data_directory = read_only_data_directory.ToString();
-  settings.gpu_adapter = gpu_adapter.ToString(); settings.gpu_display = gpu_display.ToString();
+  settings.gpu_adapter = gpu_adapter.ToString();
   settings.gpu_frames = gpu_frames;
   if (settings.gpu_adapter.empty() ||
       !alloy::guest::ParseProtection(required_protection.ToString(), &settings.required) ||
@@ -1059,7 +1057,6 @@ CefRefPtr<AlloyGuestSession> AlloyStartGuestSession(
   copied.developmental = settings->AllowsDevelopmentalUnavailable();
   copied.data_directory = settings->GetReadOnlyDataDirectory().ToString();
   copied.gpu_adapter = settings->GetGpuAdapter().ToString();
-  copied.gpu_display = settings->GetGpuDisplay().ToString();
   copied.gpu_frames = settings->UsesGpuFrames();
   if (!alloy::guest::ParseProtection(settings->GetRequiredProtection().ToString(), &copied.required) ||
       !alloy::guest::ValidateSettings(copied))

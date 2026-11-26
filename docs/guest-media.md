@@ -11,20 +11,16 @@ CPU tests do not establish hardware or normal-video 1080p60 performance.
 
 ## Optional Linux GPU pictures
 
-`AlloyCreateGuestGpuSettings` keeps the existing session/protection inputs and
-additionally selects a render-node path, an explicit Wayland socket's absolute
-path, and whether pictures use dma-buf leases or shared memory. The socket is
-app-owned in the private harness, or the selected existing session in user-run
-native acceptance. The service is explicit because the pinned headless Ozone backend
-returns test pixmaps, not exportable native buffers. The app owns that service;
-the guest never implicitly selects an ambient desktop display. The original CPU settings
-factory remains headless. Native startup/copy failure never selects a different
-transport or weaker protection. Protected GPU startup carries that immutable
-adapter selection to the static lock owner before loading libcef. It grants
-WRITE_FILE only to the validated selected DRM render inode, not its parent
-directory or any primary/card node, and discloses the exception in PREPARED.
-The browser verifies that sealed launch facts match its settings. CPU sessions
-receive no render-device exception; ambient app variables cannot add one.
+GPU picture requests are currently declined: the pinned headless Ozone
+allocator cannot export native pixmaps. `OnPrepared` reports
+`IsAvailable("gpu_pictures") == false` and `GPU pictures unavailable: no
+display-less allocator`. An app can accept the existing CPU shared-memory
+picture path under the same protection, or decline. No render node is granted.
+The legacy `gpu_display` parameter is ignored. Only the app presenter connects
+to Wayland; the guest gets no desktop display service.
+
+The lease API below describes the native transport for when it is available;
+it does not imply present availability.
 
 Call the same stream Start/Configure methods with app-selected slot/byte credits.
 For a GPU frame, `GetGpuBuffer()` returns a separately retainable counted lease.

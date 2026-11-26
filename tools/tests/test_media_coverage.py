@@ -99,7 +99,7 @@ class CoverageTests(unittest.TestCase):
             root=Path(directory);(root/'tmp').mkdir();results=root/'results';results.mkdir()
             clock=[0.]
             client=mock.Mock(events=[])
-            client.wait.return_value=dict(protection='data-writes-denied',media=True)
+            client.wait.return_value=dict(protection='data-writes-denied',media=True,gpu_pictures=False)
             client.process.pid=123
             client.pump.side_effect=lambda _:clock.__setitem__(0,clock[0]+60)
             tracker=mock.Mock();tracker.finish.return_value=dict(passed=True,leftovers=[],observed_owned={})

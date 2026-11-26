@@ -11,6 +11,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import socket
 import subprocess
@@ -44,6 +45,51 @@ def stop(process, sig=signal.SIGTERM):
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(10)
+
+
+def x11_display(stack, env, output):
+    # Only the regular lane uses X11, for Chromium's native OS clipboard.
+    # Both lanes still get the same virtual keyboard/pointer through Sway.
+    log = stack.enter_context((output / 'xvfb.log').open('wb'))
+    r, w = os.pipe()
+    try:
+        xvfb = subprocess.Popen(['Xvfb', '-nolisten', 'tcp', '-displayfd', str(w)],
+                                env=env, pass_fds=(w,), stdout=log, stderr=log)
+        stack.callback(stop, xvfb)
+        if not select.select([r], [], [], 10)[0]:
+            raise TimeoutError('Xvfb did not report a display')
+        display = os.read(r, 32).strip().decode('ascii')
+        if not display.isdecimal():
+            raise RuntimeError('Xvfb did not start')
+        env['DISPLAY'] = ':' + display
+    finally:
+        os.close(r)
+        os.close(w)
+
+
+class NativeClipboard:
+    def __init__(self, stack, env, output, x11):
+        self.stack, self.env = stack, env
+        self.log = stack.enter_context((output / 'native-clipboard.log').open('wb'))
+        if x11:
+            args = ['xclip', '-selection', 'clipboard', '-target', 'UTF8_STRING']
+            self.read, self.write = args + ['-out'], args + ['-quiet', '-in']
+        else:
+            self.read = ['wl-paste', '--no-newline', '--type', 'text/plain;charset=utf-8']
+            self.write = ['wl-copy', '--foreground', '--type', 'text/plain;charset=utf-8']
+
+    def get(self):
+        result = subprocess.run(self.read, env=self.env, stdout=subprocess.PIPE,
+                                stderr=self.log, timeout=5, check=False)
+        return result.stdout if result.returncode == 0 else None
+
+    def put(self, data):
+        owner = subprocess.Popen(self.write, env=self.env, stdin=subprocess.PIPE,
+                                 stdout=self.log, stderr=self.log)
+        self.stack.callback(stop, owner)
+        with owner.stdin:
+            owner.stdin.write(data)
+        wait(lambda: self.get() == data, owner, seconds=5)
 
 
 class Fixture:
@@ -110,7 +156,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(page)
 
 
-def perform(seat, ready, layout, env, fixture, path, process):
+def perform(seat, ready, layout, env, fixture, path, process, clipboard):
     def target(name, fx, fy):
         x, y, width, height = ready[name]
         view_width, view_height = ready['size']
@@ -174,6 +220,43 @@ def perform(seat, ready, layout, env, fixture, path, process):
     seat.key(45, 0)
     sway_command(env, 'workspace 1')
     time.sleep(.45)
+    seat.point(*target('field', .85, .5))
+    seat.button(1)
+    seat.button(0)
+    return check_clipboard(seat, clipboard, fixture, path, process)
+
+
+def check_clipboard(seat, clipboard, fixture, path, process):
+    failures = []
+    clipboard.put(b'native clipboard before Ctrl+C')
+    seat.chord(30)  # Ctrl+A
+    seat.chord(46)  # Ctrl+C
+    copy = wait(lambda: next((r for r in fixture.events(path) if r['type'] == 'copy'
+                              and r['trusted'] and r['target'] == 'letters'), None),
+                process, seconds=5)
+    expected = copy['value'].encode('utf-8')
+    assert expected and (copy['start'], copy['end']) == (0, len(copy['value']))
+    try:
+        wait(lambda: clipboard.get() == expected, process, seconds=3)
+        (fixture.evidence / 'copied.utf8').write_bytes(expected)
+    except TimeoutError:
+        failures.append('clipboard-copy-bytes')
+
+    # An independent native owner replaces the copied data. This cannot pass
+    # by merely echoing the previously copied bytes from an in-app cache.
+    pasted = 'Native: caf\u00e9 \u20ac \U0001f680'
+    clipboard.put(pasted.encode('utf-8'))
+    seat.chord(30)  # Ctrl+A
+    seat.chord(47)  # Ctrl+V
+    try:
+        row = wait(lambda: next((r for r in fixture.events(path) if r['seq'] > copy['seq']
+                   and r['type'] == 'input' and r['inputType'] == 'insertFromPaste'
+                   and r['trusted'] and r['target'] == 'letters' and r['value'] == pasted), None),
+                   process, seconds=5)
+        (fixture.evidence / 'pasted.utf8').write_bytes(row['value'].encode('utf-8'))
+    except TimeoutError:
+        failures.append('clipboard-paste-bytes')
+    return failures
 
 
 def sway_command(env, command):
@@ -237,6 +320,9 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
         sock = wait(lambda: next((p for p in runtime.glob('wayland-*') if p.is_socket()), None), sway)
         env['WAYLAND_DISPLAY'] = sock.name
         env['SWAYSOCK'] = str(wait(lambda: next(runtime.glob('sway-ipc*.sock'), None), sway))
+        if regular:
+            x11_display(stack, env, output)
+        clipboard = NativeClipboard(stack, env, output, x11=bool(regular))
         seat = stack.enter_context(VirtualSeat(sock))
         seat.keyboard(layout)
         server = stack.enter_context(http.server.ThreadingHTTPServer(('127.0.0.1', 0),
@@ -282,7 +368,7 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
             local = output / (layout + '.html')
             local.write_bytes(fixture.page)
             target = local.as_uri()
-            command = [str(regular), target, str(output), '--ozone-platform=headless', '--disable-gpu']
+            command = [str(regular), target, str(output), '--ozone-platform=x11', '--disable-gpu']
         if command:
             case = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
             stack.callback(stop, case, signal.SIGINT)
@@ -301,13 +387,13 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
         time.sleep(.6)
         if guest_out:
             with ThreadPoolExecutor(max_workers=1) as input_worker:
-                action = input_worker.submit(perform, seat, ready, layout, env, fixture, path, case)
+                action = input_worker.submit(perform, seat, ready, layout, env, fixture, path, case, clipboard)
                 while not action.done():
                     client.pump()
                     client.events.clear()
-                action.result()
+                clipboard_failures = action.result()
         else:
-            perform(seat, ready, layout, env, fixture, path, case)
+            clipboard_failures = perform(seat, ready, layout, env, fixture, path, case, clipboard)
         if regular:
             regular_retirement(seat, ready, env, fixture, path, case)
         subprocess.run(['swaymsg', '[app_id="alloy-m4-reference"]', 'kill'],
@@ -320,7 +406,7 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
         if bundle:
             for name in ('consumer.log', 'summary.json'):
                 (output / name).write_bytes((result / name).read_bytes())
-        return check_input(fixture.events(path), layout)
+        return check_input(fixture.events(path), layout) + clipboard_failures
 
 
 def main():

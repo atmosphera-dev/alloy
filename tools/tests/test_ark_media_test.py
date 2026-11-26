@@ -6,6 +6,7 @@ import io
 import json
 import os
 import socket
+import stat
 import subprocess
 from pathlib import Path
 import sys
@@ -24,6 +25,56 @@ class ArkRunnerTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        self.state = self.root.parent / (self.root.name + '-state')
+        self.addCleanup(runner.shutil.rmtree, self.state, True)
+        env = mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(self.state)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.results = self.state / 'alloy-guest-test/results'
+
+    def test_render_node_selection_prefers_boot_gpu_and_records_identity(self):
+        sysfs = self.root / 'drm'
+        devfs = self.root / 'dev'
+        devfs.mkdir()
+        for minor, boot, driver in ((128, 0, 'amdgpu'), (129, 1, 'i915')):
+            (devfs / f'renderD{minor}').touch()
+            device = sysfs / f'renderD{minor}' / 'device'
+            device.mkdir(parents=True)
+            (device / 'uevent').write_text(f'DRIVER={driver}\nPCI_ID=8086:1234\n')
+            (device / 'boot_vga').write_text(str(boot))
+            (device / 'label').write_text(f'Test GPU {minor}\n')
+        with mock.patch.object(runner, 'usable_render_node', return_value=True):
+            self.assertEqual(runner.select_render_node(sysfs=sysfs, devfs=devfs),
+                             dict(node='/dev/dri/renderD129', driver='i915', name='Test GPU 129',
+                                  pci_id='8086:1234', pci_slot=None))
+            self.assertEqual(runner.select_render_node('/dev/dri/renderD128', sysfs=sysfs)['driver'], 'amdgpu')
+            with self.assertRaisesRegex(runner.RunFailure, 'Use --render-node'):
+                runner.select_render_node('/dev/dri/card0', sysfs=sysfs)
+        with mock.patch.object(runner, 'usable_render_node', return_value=False):
+            for override in (None, '/dev/dri/renderD128'):
+                with self.assertRaisesRegex(runner.RunFailure, 'No usable DRM render node'):
+                    runner.select_render_node(override, sysfs=sysfs, devfs=devfs)
+
+    def test_render_node_requires_the_native_grants_exact_character_device(self):
+        node = Path('/dev/dri/renderD128')
+        for mode, major, minor, expected in ((stat.S_IFCHR, 226, 128, True),
+              (stat.S_IFLNK, 226, 128, False), (stat.S_IFCHR, 226, 129, False),
+              (stat.S_IFREG, 226, 128, False), (stat.S_IFCHR, 1, 128, False)):
+            info = mock.Mock(st_mode=mode, st_rdev=os.makedev(major, minor))
+            with mock.patch.object(Path, 'lstat', return_value=info), \
+                 mock.patch.object(runner.os, 'access', return_value=True):
+                self.assertEqual(runner.usable_render_node(node), expected)
+
+    def test_state_paths_use_xdg_default_and_refuse_writes_to_bundle_or_builds(self):
+        home = self.root.parent / (self.root.name + '-home')
+        with mock.patch.object(Path, 'home', return_value=home):
+            for value in ('', 'relative'):
+                with mock.patch.dict(os.environ, {'XDG_STATE_HOME': value}):
+                    self.assertEqual(runner.state_directory(self.root), home / '.local/state/alloy-guest-test')
+            for value in (self.root / 'state', home / 'Builds/state'):
+                with mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(value)}):
+                    with self.assertRaisesRegex(runner.RunFailure, 'outside the bundle and ~/Builds'):
+                        runner.state_directory(self.root)
 
     def test_fixture_disconnects_are_quiet_but_other_errors_are_saved(self):
         server = runner.FixtureServer.__new__(runner.FixtureServer)
@@ -310,13 +361,13 @@ print('OWNED_DESCENDANTS_REAPED')
     def bundle(self):
         names = ['runtime/libcef.so', 'runtime/alloy_guest_host', 'runtime/alloy_guest_engine',
                  'runtime/alloy_guest_media_consumer', 'fixtures/source.mp4', 'fixtures/player.html',
-                 'support/ark_media_test.py', 'run-ark-media-test']
+                 'support/ark_media_test.py', 'run-guest-test']
         for name in names:
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(name)
-        (self.root / 'bundle.json').write_text(json.dumps(dict(configuration='Release_Alloy')))
-        names.append('bundle.json')
+        (self.root / 'support/bundle.json').write_text(json.dumps(dict(configuration='Release_Alloy')))
+        names.append('support/bundle.json')
         (self.root / 'SHA256SUMS').write_text(''.join(runner.sha256(self.root / n) + '  ' + n + '\n' for n in names))
 
     def test_dry_run_launches_nothing_and_never_probes_hardware(self):
@@ -328,6 +379,7 @@ print('OWNED_DESCENDANTS_REAPED')
 
     def test_short_only_never_launches_sustained_or_claims_full_acceptance(self):
         self.bundle()
+        gpu = dict(name='Test GPU', driver='test', node='/dev/dri/renderD128')
         result = dict(passed=True, status='PASS', checks={},
                       scratch_cleanup=dict(passed=True, leftovers=[], observed_owned={}))
         tracker = mock.Mock(owned={})
@@ -335,16 +387,21 @@ print('OWNED_DESCENDANTS_REAPED')
         with mock.patch.dict(os.environ), \
              mock.patch.object(runner, 'ScratchTracker', return_value=tracker), \
              mock.patch.object(runner, 'wayland_session', return_value=dict(wayland_display='wayland-0', xdg_runtime_dir='/run/user/1000')), \
-             mock.patch.object(runner, 'preflight', return_value=dict(sink=self.sink())), \
+             mock.patch.object(runner, 'preflight', return_value=dict(sink=self.sink(), gpu=gpu)) as preflight, \
              mock.patch.object(runner, 'run_stage', return_value=result) as stage, \
              mock.patch.object(runner.ctypes, 'CDLL') as libc, \
              contextlib.redirect_stdout(io.StringIO()):
             libc.return_value.prctl.return_value = 0
-            self.assertEqual(runner.main(['--bundle', str(self.root), '--short-only']), 0)
+            self.assertEqual(runner.main(['--bundle', str(self.root), '--short-only', '--render-node', gpu['node']]), 0)
         stage.assert_called_once()
         self.assertEqual(stage.call_args.args[2:4], ('short', 60))
-        folder = next((self.root / 'results').iterdir())
+        folder = next(self.results.iterdir())
+        self.assertEqual(preflight.call_args.kwargs['render_node'], gpu['node'])
+        self.assertEqual(json.loads((folder / 'hardware.json').read_text())['gpu'], gpu)
+        self.assertFalse((self.root / 'results').exists())
+        self.assertFalse((self.root / 'tmp').exists())
         summary = json.loads((folder / 'summary.json').read_text())
+        self.assertEqual(summary['gpu'], gpu)
         self.assertTrue(summary['passed'])
         self.assertEqual(summary['mode'], 'short-only')
         self.assertFalse(summary['full_acceptance'])
@@ -357,10 +414,12 @@ print('OWNED_DESCENDANTS_REAPED')
                  mock.patch.object(runner, 'wayland_session', return_value=session), \
                  mock.patch.object(runner, 'interactive_session', return_value=0) as interactive, \
                  mock.patch.object(runner, 'run_stage') as stage:
-                self.assertEqual(runner.main(['--bundle', str(self.root), *args]), 0)
+                self.assertEqual(runner.main(['--bundle', str(self.root), '--render-node', '/dev/dri/renderD128', *args]), 0)
             stage.assert_not_called()
             interactive.assert_called_once()
             self.assertEqual(interactive.call_args.args[2:], (url, False, session))
+            self.assertEqual(interactive.call_args.kwargs['render_node'], '/dev/dri/renderD128')
+            self.assertEqual(interactive.call_args.args[1].parent, self.results)
 
     def test_checksum_failure_stops_before_execution(self):
         self.bundle()
@@ -379,7 +438,7 @@ print('OWNED_DESCENDANTS_REAPED')
              mock.patch.object(runner, 'preflight', side_effect=runner.RunFailure('missing FFmpeg')), \
              contextlib.redirect_stdout(output):
             self.assertEqual(runner.main(['--bundle', str(self.root)]), 1)
-        result = next((self.root / 'results').iterdir())
+        result = next(self.results.iterdir())
         self.assertFalse(json.loads((result / 'summary.json').read_text())['passed'])
         self.assertTrue(json.loads((result / 'scratch-cleanup.json').read_text())['passed'])
         self.assertEqual(json.loads((result / 'preflight-failure.json').read_text())['error'], 'missing FFmpeg')
@@ -453,7 +512,7 @@ print('OWNED_DESCENDANTS_REAPED')
              mock.patch.object(runner.subprocess, 'Popen', side_effect=AssertionError('process started')), \
              contextlib.redirect_stdout(output):
             self.assertEqual(runner.main(['--bundle', str(self.root)]), 1)
-        self.assertEqual(output.getvalue(), 'Run this from your niri desktop session.\n')
+        self.assertEqual(output.getvalue(), 'Run this from your Wayland desktop session.\n')
         self.assertFalse((self.root / 'results').exists())
 
     def test_relative_and_absolute_session_sockets_preserve_environment_values(self):
@@ -467,7 +526,7 @@ print('OWNED_DESCENDANTS_REAPED')
 
     def test_non_socket_session_refuses_without_connecting(self):
         (self.root / 'desktop').touch()
-        with self.assertRaisesRegex(runner.RunFailure, '^Run this from your niri desktop session.$'):
+        with self.assertRaisesRegex(runner.RunFailure, '^Run this from your Wayland desktop session.$'):
             runner.wayland_session(dict(WAYLAND_DISPLAY='desktop', XDG_RUNTIME_DIR=str(self.root)))
 
     def test_invalid_visibility_is_not_a_silent_pass_or_failure(self):
@@ -497,7 +556,7 @@ print('OWNED_DESCENDANTS_REAPED')
              contextlib.redirect_stdout(output):
             libc.return_value.prctl.return_value = 0
             self.assertEqual(runner.main(['--bundle', str(self.root)]), 1)
-        folder = next((self.root / 'results').iterdir())
+        folder = next(self.results.iterdir())
         summary = json.loads((folder / 'summary.json').read_text())
         self.assertEqual(summary['status'], 'INVALID')
         self.assertFalse(summary['passed'])

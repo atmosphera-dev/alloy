@@ -22,10 +22,11 @@ class ClickDiagnosticTests(unittest.TestCase):
 
     def test_mode_is_short_not_full_acceptance(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            state = Path(directory) / 'state'
+            root = Path(directory) / 'bundle'
             tracker = mock.Mock(owned={}); tracker.finish.return_value = dict(passed=True, leftovers=[])
             result = dict(passed=True, status='PASS', checks={}, scratch_cleanup=dict(passed=True))
-            with mock.patch.dict(os.environ), \
+            with mock.patch.dict(os.environ, {'XDG_STATE_HOME': str(state)}), \
                  mock.patch.object(runner, 'wayland_session', return_value={}), \
                  mock.patch.object(runner, 'verify_bundle', return_value={}), \
                  mock.patch.object(runner, 'preflight', return_value=dict(sink=dict(name='test'))), \
@@ -37,7 +38,7 @@ class ClickDiagnosticTests(unittest.TestCase):
             self.assertEqual(stage.call_count, 1)
             self.assertEqual(stage.call_args.args[2:4], ('short', 60))
             self.assertEqual(stage.call_args.kwargs['input_probes'], 100)
-            summary = json.loads(next((root/'results').glob('*/summary.json')).read_text())
+            summary = json.loads(next((state / 'alloy-guest-test/results').glob('*/summary.json')).read_text())
             self.assertEqual(summary['mode'], 'input-diagnostic')
             self.assertFalse(summary['full_acceptance'])
 

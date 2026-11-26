@@ -18,7 +18,7 @@ function canvasAlpha(x, y) {
     Math.floor(y - box.top - draw.clientTop), 1, 1).data[3];
 }
 for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel',
-  'wheel', 'scroll', 'keydown', 'keyup', 'beforeinput', 'input', 'focus', 'blur',
+  'wheel', 'scroll', 'keydown', 'keyup', 'beforeinput', 'input', 'copy', 'focus', 'blur',
   'gotpointercapture', 'lostpointercapture']) {
   document.addEventListener(type, event => {
     const row = {

@@ -236,7 +236,8 @@ executable("alloy_guest_media_consumer") {
   sources = [ "media/sdk_consumer.cc", "media/reference_player.cc", "media/reference_player.h",
                "media/reference_timeline.h", "media/reference_picture.h", "media/reference_picture.cc",
                "media/reference_audio_device.h", "media/reference_video_pipe.h", "media/reference_mux.h",
-               "media/reference_wayland.h", "media/reference_wayland.cc", "media/reference_input.h" ]
+               "media/reference_wayland.h", "media/reference_wayland.cc", "media/reference_input.h",
+               "media/reference_clipboard.cc", "media/reference_clipboard.h" ]
   deps = [ "//cef:libcef", "//cef:libcef_dll_wrapper", "//third_party/wayland:wayland_client",
             "//third_party/wayland-protocols:xdg_shell_protocol",
             "//third_party/wayland-protocols:linux_dmabuf_protocol",
@@ -250,7 +251,8 @@ executable("alloy_guest_media_consumer") {
 executable("alloy_regular_input_probe") {
   testonly = true
   sources = [ "media/regular_input_probe.cc", "media/reference_input.h",
-               "media/reference_wayland.cc", "media/reference_wayland.h" ]
+               "media/reference_wayland.cc", "media/reference_wayland.h",
+               "media/reference_clipboard.cc", "media/reference_clipboard.h" ]
   deps = [ "//cef:libcef", "//cef:libcef_dll_wrapper", "//third_party/wayland:wayland_client",
             "//third_party/wayland-protocols:xdg_shell_protocol",
             "//third_party/wayland-protocols:linux_dmabuf_protocol",

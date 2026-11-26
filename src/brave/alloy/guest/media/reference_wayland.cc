@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/media/reference_wayland.h"
+#include "brave/alloy/guest/media/reference_clipboard.h"
 #include "brave/alloy/guest/media/reference_timeline.h"
 #include <algorithm>
 #include <cmath>
@@ -37,6 +38,7 @@ class WaylandWindow::State {
     if (wake_ >= 0) { const auto ignored = write(wake_, &value, sizeof(value)); (void)ignored; }
   }
   ~State() {
+    clipboard_.reset();
     if (pointer_) wl_pointer_destroy(pointer_);
     if (keyboard_) wl_keyboard_destroy(keyboard_);
     if (seat_) wl_seat_destroy(seat_);
@@ -71,6 +73,8 @@ class WaylandWindow::State {
     clock_ = std::move(clock); report_ = std::move(report); presented_ = std::move(presented);
     timing_reset_ = std::move(timing_reset);
     interactive_ = std::move(interactive);
+    if (interactive_ && interactive_->clipboard)
+      clipboard_ = std::make_unique<WaylandClipboard>(interactive_->clipboard);
     if (!interactive_) log_.open(root + "/display.jsonl");
     if ((!interactive_ && !log_) || wake_ < 0) return false;
     display_ = wl_display_connect(nullptr);
@@ -164,6 +168,7 @@ class WaylandWindow::State {
     // Do not turn unresolved feedback into a fictitious presentation at exit.
     for (auto& [proxy, pending] : feedback_)
       Emit("feedback-pending", Identity(*pending));
+    clipboard_.reset();
     Emit("window-end", ",\"last_callback_app_us\":" + std::to_string(last_callback_));
     if (closing_ && !failed_) Emit("window-closed", "");
     return !failed_;
@@ -232,8 +237,11 @@ class WaylandWindow::State {
                                                      std::min(version, 8u)));
       static const wl_seat_listener listener{SeatCapabilities, SeatName};
       wl_seat_add_listener(s.seat_, &listener, &s);
-    }
-    else if (!strcmp(name, "xdg_wm_base")) {
+      if (s.clipboard_) s.clipboard_->SetSeat(s.seat_);
+    } else if (s.clipboard_ && !strcmp(name, "wl_data_device_manager") && version >= 2) {
+      s.clipboard_->SetManager(static_cast<wl_data_device_manager*>(
+          wl_registry_bind(registry, id, &wl_data_device_manager_interface, 2)));
+    } else if (!strcmp(name, "xdg_wm_base")) {
       s.shell_ = static_cast<xdg_wm_base*>(wl_registry_bind(registry, id, &xdg_wm_base_interface, 1));
       static const xdg_wm_base_listener listener{Ping};
       xdg_wm_base_add_listener(s.shell_, &listener, &s);
@@ -266,6 +274,7 @@ class WaylandWindow::State {
     auto& s = *static_cast<State*>(data);
     if (s.seat_ && id == s.seat_id_) {
       SeatCapabilities(data, s.seat_, 0);
+      if (s.clipboard_) s.clipboard_->SetSeat(nullptr);
       wl_seat_destroy(s.seat_); s.seat_ = nullptr;
     }
     auto found = s.outputs_.find(id);
@@ -461,6 +470,7 @@ class WaylandWindow::State {
   }
   void KeyboardFocus(bool focused) {
     keyboard_focus_ = focused;
+    if (clipboard_) clipboard_->Focus(focused);
     if (Send({.kind = WindowInput::kFocus, .state = focused}) && focused) {
       focus_document_ = submitted_picture_->document;
       focus_generation_ = submitted_picture_->generation;
@@ -479,9 +489,11 @@ class WaylandWindow::State {
       s.interactive_->input({.kind = WindowInput::kKeymap, .code = size, .fd = fd});
     close(fd);
   }
-  static void Key(void* data, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t state) {
+  static void Key(void* data, wl_keyboard*, uint32_t serial, uint32_t, uint32_t key, uint32_t state) {
     auto& s = *static_cast<State*>(data);
-    if (s.keyboard_focus_) s.Send({.kind = WindowInput::kKey, .code = key, .state = state});
+    if (!s.keyboard_focus_) return;
+    if (s.Send({.kind = WindowInput::kKey, .code = key, .state = state}) && state && s.clipboard_)
+      s.clipboard_->Key(serial, s.submitted_picture_->document);
   }
   static void Modifiers(void* data, wl_keyboard*, uint32_t, uint32_t depressed, uint32_t latched,
                         uint32_t locked, uint32_t group) {
@@ -800,6 +812,8 @@ class WaylandWindow::State {
     else wl_display_cancel_read(display_);
     if (descriptors[1].revents & POLLIN) { uint64_t value; const auto ignored = read(wake_, &value, sizeof(value)); (void)ignored; }
     if (wl_display_dispatch_pending(display_) < 0) return false;
+    if (clipboard_)
+      clipboard_->Pump(submitted_picture_ ? submitted_picture_->document : 0, clock_());
     if (repeat && !closing_ && clock_() >= repeat) {
       interactive_->input({.kind = WindowInput::kRepeatTick, .captured = clock_()});
     }
@@ -811,6 +825,7 @@ class WaylandWindow::State {
   std::function<void()> timing_reset_;
   std::ofstream log_;
   std::shared_ptr<InteractiveWindow> interactive_;
+  std::unique_ptr<WaylandClipboard> clipboard_;
   wl_seat* seat_ = nullptr;
   wl_pointer* pointer_ = nullptr;
   wl_keyboard* keyboard_ = nullptr;

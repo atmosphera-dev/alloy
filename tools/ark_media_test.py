@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""User-only ark acceptance. Validation and dry runs belong on gm-m4."""
+"""Run the Alloy guest hardware test from a Wayland desktop session."""
 import argparse
 import ctypes
 import datetime
@@ -17,7 +17,6 @@ import re
 import select
 import shutil
 import signal
-import socket
 import stat
 import subprocess
 import sys
@@ -84,9 +83,9 @@ def verify_bundle(root):
         require(sha256(path) == digest, f'Checksum mismatch: {name}. Do not run this bundle.')
     require({'runtime/libcef.so', 'runtime/alloy_guest_host', 'runtime/alloy_guest_engine',
              'runtime/alloy_guest_media_consumer', 'fixtures/source.mp4', 'fixtures/player.html',
-             'support/ark_media_test.py', 'run-ark-media-test', 'bundle.json'} <= names,
+             'support/ark_media_test.py', 'run-guest-test', 'support/bundle.json'} <= names,
             'The bundle manifest does not contain all required run inputs.')
-    metadata = json.loads((root / 'bundle.json').read_text())
+    metadata = json.loads((root / 'support/bundle.json').read_text())
     require(metadata['configuration'] == 'Release_Alloy', 'This is not a Release bundle.')
     return metadata
 
@@ -142,7 +141,7 @@ def verify_audio_route(pid, hardware):
 def wayland_session(env=None):
     env = os.environ if env is None else env
     display, runtime = env.get('WAYLAND_DISPLAY'), env.get('XDG_RUNTIME_DIR')
-    message = 'Run this from your niri desktop session.'
+    message = 'Run this from your Wayland desktop session.'
     require(bool(display and runtime) and Path(runtime).is_absolute(), message)
     path = Path(display) if Path(display).is_absolute() else Path(runtime) / display
     try:
@@ -152,9 +151,57 @@ def wayland_session(env=None):
     return dict(wayland_display=display, xdg_runtime_dir=runtime, wayland_socket=str(path))
 
 
-def preflight(root, metadata, *, interactive=False):
+def read_sysfs(path):
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ''
+
+
+def usable_render_node(node):
+    # Match the native Landlock render-node gate; never pass an alias or card node.
+    try:
+        info = node.lstat()
+    except OSError:
+        return False
+    return (stat.S_ISCHR(info.st_mode) and os.major(info.st_rdev) == 226
+            and 128 <= os.minor(info.st_rdev) <= 255
+            and str(node) == f'/dev/dri/renderD{os.minor(info.st_rdev)}'
+            and os.access(node, os.R_OK | os.W_OK))
+
+
+def select_render_node(override=None, *, sysfs=Path('/sys/class/drm'), devfs=Path('/dev/dri')):
+    message = 'No usable DRM render node. Your user needs read/write access to a GPU render node.'
+    if override is not None:
+        require(re.fullmatch(r'/dev/dri/renderD(?:12[89]|1[3-9][0-9]|2[0-4][0-9]|25[0-5])', override),
+                'Use --render-node /dev/dri/renderDN (not a card node or symlink).')
+        candidates = [Path(override)]
+    else:
+        candidates = [Path('/dev/dri') / entry.name for entry in devfs.glob('renderD*')
+                      if re.fullmatch(r'renderD[0-9]{3}', entry.name)]
+    candidates = [node for node in candidates if usable_render_node(node)]
+    require(candidates, message if override is None else f'{message} Selected: {override}.')
+    # Prefer the boot GPU when known, then use stable render-minor order.
+    node = min(candidates, key=lambda n: (read_sysfs(sysfs / n.name / 'device/boot_vga') != '1', n.name))
+    device = sysfs / node.name / 'device'
+    uevent = dict(line.split('=', 1) for line in read_sysfs(device / 'uevent').splitlines() if '=' in line)
+    driver = uevent.get('DRIVER') or (device / 'driver').resolve().name
+    require(driver != 'driver', f'{message} Cannot identify the driver for {node}.')
+    pci_id, pci_slot = uevent.get('PCI_ID'), uevent.get('PCI_SLOT_NAME')
+    name = read_sysfs(device / 'label')
+    if not name and pci_slot and shutil.which('lspci'):
+        try:
+            line = capture(['lspci', '-Dnn', '-s', pci_slot], timeout=5).decode(errors='replace').strip()
+            if ': ' in line:
+                name = line.split(': ', 1)[1]
+        except RunFailure:
+            pass  # PCI IDs remain available even without a device-name database.
+    name = name or (f'PCI GPU [{pci_id}]' if pci_id else uevent.get('OF_FULLNAME') or f'{driver} GPU')
+    return dict(node=str(node), driver=driver, name=name, pci_id=pci_id, pci_slot=pci_slot)
+
+
+def preflight(root, metadata, results, *, interactive=False, render_node=None):
     require(os.geteuid() != 0, 'Run this as your normal user, without sudo.')
-    require(socket.gethostname() == 'ark', 'This hardware acceptance bundle is for the user to run on ark.')
     require(platform.machine() == 'x86_64', 'This bundle requires x86-64 Linux.')
     session = wayland_session()
     programs = ('pactl',) if interactive else ('pactl', 'ffmpeg', 'ffprobe')
@@ -164,16 +211,9 @@ def preflight(root, metadata, *, interactive=False):
     libc = ctypes.CDLL(None, use_errno=True)
     abi = libc.syscall(444, 0, 0, 1)
     require(abi >= 3, 'Landlock ABI 3 or newer must be enabled. No developmental fallback will run.')
-    nodes = []
-    for entry in Path('/sys/class/drm').glob('renderD*'):
-        text = (entry / 'device/uevent').read_text()
-        node = Path('/dev/dri') / entry.name
-        if 'PCI_ID=8086:E212' in text and 'DRIVER=xe' in text and node.exists():
-            nodes.append(node)
-    require(len(nodes) == 1 and os.access(nodes[0], os.R_OK | os.W_OK),
-            'The Arc Pro B50 render node is missing or inaccessible to your user.')
+    gpu = select_render_node(render_node)
     server = os.environ.get('PULSE_SERVER') or 'unix:' + os.environ.get('XDG_RUNTIME_DIR', '') + '/pulse/native'
-    require(server.startswith('unix:/'), 'Use ark\'s local PipeWire/Pulse socket, not a remote audio server.')
+    require(server.startswith('unix:/'), 'Use your local PipeWire/Pulse socket, not a remote audio server.')
     pulse_socket = Path(server[5:])
     require(pulse_socket.exists() and stat.S_ISSOCK(pulse_socket.stat().st_mode),
             'Your local PipeWire/Pulse audio socket is unavailable. Run from your logged-in user session.')
@@ -187,11 +227,11 @@ def preflight(root, metadata, *, interactive=False):
     required = seconds * (48000 * 8 * 3 + 100 * 2048 + 60 * 2048) + 2 * (root / 'fixtures/source.mp4').stat().st_size
     if interactive:
         required = 0  # No recording or long-run disk estimate.
-    free = shutil.disk_usage(root).free
-    require(free >= required, f'Need about {required / 2**30:.1f} GiB free inside the bundle filesystem; only {free / 2**30:.1f} GiB is free.')
+    free = shutil.disk_usage(results).free
+    require(free >= required, f'Need about {required / 2**30:.1f} GiB free on the results filesystem; only {free / 2**30:.1f} GiB is free.')
     for name in ('alloy_guest_host', 'alloy_guest_engine', 'alloy_guest_media_consumer'):
         require(os.access(root / 'runtime' / name, os.X_OK), f'Runtime file is not executable: {name}.')
-    return dict(landlock_abi=abi, gpu_node=str(nodes[0]), audio_server=server, sink=sink, audio_output=audio_output,
+    return dict(landlock_abi=abi, gpu_node=gpu['node'], gpu=gpu, audio_server=server, sink=sink, audio_output=audio_output,
                 free_bytes=free, estimated_output_bytes=required, configuration=metadata['configuration'],
                 **session, display_route='existing-wayland-session', display_measurements={})
 
@@ -344,7 +384,7 @@ class MediaClient:
         self.scratch = scratch
         self.log = (evidence / 'consumer.log').open('xb')
         self.process = subprocess.Popen([str(runtime / 'alloy_guest_media_consumer'), *arguments],
-            cwd=runtime, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            cwd=evidence, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             start_new_session=True)
         self.events, self.buffer = [], b''
         self.last_observation = 0
@@ -564,7 +604,7 @@ class FixtureServer(http.server.ThreadingHTTPServer):
             self.log_error(''.join(traceback.format_exception(*sys.exc_info())))
 
 
-def interactive_session(bundle, results, url, native_timing, session):
+def interactive_session(bundle, results, url, native_timing, session, render_node=None):
     default_page = not url
     summary = dict(mode='interactive', timing='measured' if default_page else 'next-frame-estimate',
                    clicks=0, samples=0, last_click_ms=None, ended='startup')
@@ -580,7 +620,7 @@ def interactive_session(bundle, results, url, native_timing, session):
         require(all(ord(c) >= 32 and ord(c) != 127 for c in url), 'The URL contains a control character.')
         require(ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0,
                 'Cannot establish owned-child cleanup.')
-        with tempfile.TemporaryDirectory(prefix='interactive-', dir=bundle / 'tmp') as temporary:
+        with tempfile.TemporaryDirectory(prefix='interactive-', dir=results) as temporary:
             runtime = bundle / 'runtime'
             # Give the audio query and reference app private writable paths.
             control = Path(temporary) / 'control'
@@ -590,13 +630,15 @@ def interactive_session(bundle, results, url, native_timing, session):
             original = {k: os.environ.get(k) for k in ('HOME', 'TMPDIR', 'XDG_CONFIG_HOME', 'PULSE_SERVER')}
             try:
                 os.environ.update({key: private[key] for key in original})
-                hardware = preflight(bundle, metadata, interactive=True)
+                hardware = preflight(bundle, metadata, results, interactive=True, render_node=render_node)
             finally:
                 for key, value in original.items():
                     if value is None:
                         os.environ.pop(key, None)
                     else:
                         os.environ[key] = value
+            save(results / 'hardware.json', hardware)
+            summary['gpu'] = hardware['gpu']
             app_root = Path(temporary) / 'private'
             app_root.mkdir(mode=0o700)
             env = environment(app_root, runtime, hardware)
@@ -621,9 +663,8 @@ def interactive_session(bundle, results, url, native_timing, session):
                 server_thread = threading.Thread(target=server.serve_forever, daemon=True)
                 server_thread.start()
                 url = f'http://127.0.0.1:{server.server_port}/interactive.html'
-            arguments = ['--wayland-window']
-            if hardware['gpu_node']:
-                arguments += ['--gpu-adapter', hardware['gpu_node'], '--gpu-display', hardware['wayland_socket']]
+            arguments = ['--wayland-window', '--gpu-adapter', hardware['gpu_node'],
+                         '--gpu-display', hardware['wayland_socket']]
             if native_timing:
                 arguments += ['--native-frame-timing']
             client = MediaClient(runtime, results, env, arguments, scratch, interactive=True)
@@ -634,7 +675,7 @@ def interactive_session(bundle, results, url, native_timing, session):
                 client.wait('configured', lambda v: v['generation'] >= 2)
                 client.wait('audio-state', lambda v: v['state'] == 'configured')
                 client.wait('clock', lambda v: v['generation'] > 0)
-                client.command(f'interactive {"local" if default_page else "url"} {temporary}/app',
+                client.command(f'interactive {"local" if default_page else "url"} {Path(temporary).name}/app',
                                'interactive-ready', lambda v: v['ok'])
                 verify_audio_route(client.process.pid, hardware)
                 client.command('navigate ' + url, 'navigate-queued', lambda v: v['ok'])
@@ -702,10 +743,11 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
     scratch = ScratchTracker(os.getpid())
     client = server = None
     temporary = None
-    result = dict(passed=False, seconds=seconds, scope='Protected GPU, current real ALSA hardware output and existing-session Wayland window; user-run on ark')
+    result = dict(passed=False, seconds=seconds, gpu=hardware.get('gpu'),
+                  scope='Protected GPU, current real ALSA hardware output and existing-session Wayland window')
     receipts = []
     try:
-        temporary = Path(tempfile.mkdtemp(prefix=name[0], dir=bundle / 'tmp'))
+        temporary = Path(tempfile.mkdtemp(prefix='private-', dir=root))
         env = environment(temporary, bundle / 'runtime', hardware)
 
         class Handler(http.server.SimpleHTTPRequestHandler):
@@ -741,7 +783,8 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
         client.wait('configured', lambda v: v['generation'] >= 2)
         client.wait('audio-state', lambda v: v['state'] == 'configured')
         client.wait('clock', lambda v: v['generation'] > 0)
-        client.command('record ' + str(root / 'app') + ' 0', 'recording', lambda v: v['ok'])
+        # The native command reads a single path token; cwd is this stage's results directory.
+        client.command('record app 0', 'recording', lambda v: v['ok'])
         client.send(f'navigate http://127.0.0.1:{server.server_port}/player.html')
         client.wait('load', lambda v: v['status'] == 200)
         client.command('click 960 540', 'click-queued')
@@ -904,10 +947,24 @@ def print_table(stages, passed, status=None):
             print('  RAM scratch cleanup          FAIL')
 
 
+def state_directory(bundle):
+    home = Path.home()
+    state = Path(os.environ.get('XDG_STATE_HOME', ''))
+    if not state.is_absolute():
+        state = home / '.local/state'
+    root = state / 'alloy-guest-test'
+    protected = (bundle.resolve(), (home / 'Builds').resolve())
+    for path in (root, root / 'results', root / '.run.lock'):
+        require(not any(path.resolve().is_relative_to(parent) for parent in protected),
+                'Set XDG_STATE_HOME to a directory outside the bundle and ~/Builds.')
+    return root
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bundle', type=Path, required=True)
     parser.add_argument('--native-frame-timing', action='store_true', help='Opt in to copied native presentation timing feedback.')
+    parser.add_argument('--render-node', metavar='/dev/dri/renderDN', help='Use this GPU render node instead of auto-selecting one.')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--dry-run', action='store_true', help='Verify files and show the plan; never probe hardware or launch programs.')
     mode.add_argument('--cleanup', action='store_true', help='Remove only the delivered runtime; keep results and all RAM entries.')
@@ -923,12 +980,21 @@ def main(argv=None):
     requested_stages = [('short', 60)] if diagnostic_short else [('short', 60), ('sustained', 1800)]
     bundle = args.bundle.absolute()
     require(bundle == bundle.resolve(), 'The bundle path must not be a symlink.')
+    if args.dry_run:
+        verify_bundle(bundle)
+        print('DRY RUN ONLY: checksum verification passed; no hardware probes or processes started.')
+        print('Plan: protected GPU + current default ALSA hardware sink; short check, then 1800 valid presentation seconds, capped at 60 wall minutes.')
+        print('Display: existing Wayland window and presentation feedback; suppressed/throttled callbacks produce INVALID intervals.')
+        print('Normal, failed and interrupted runs verify owned RAM scratch cleanup and preserve failures.')
+        return 0
     os.umask(0o077)
-    with (bundle / '.run.lock').open('a') as lock:
+    state = state_directory(bundle)
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / '.run.lock').open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise RunFailure('Another run is active in this bundle. Wait for it to finish.') from error
+            raise RunFailure('Another Alloy guest test is active. Wait for it to finish.') from error
         if args.cleanup:
             runtime = bundle / 'runtime'
             require(not runtime.is_symlink(), 'Refusing to remove a symlinked runtime directory.')
@@ -936,46 +1002,37 @@ def main(argv=None):
                 shutil.rmtree(runtime)
             print('Runtime removed. Results, fixtures and support files are kept; no RAM entries were deleted.')
             return 0
-        if args.dry_run:
-            verify_bundle(bundle)
-            print('DRY RUN ONLY: checksum verification passed; no hardware probes or processes started.')
-            print('Plan: protected GPU + current default ALSA hardware sink; short check, then 1800 valid presentation seconds, capped at 60 wall minutes.')
-            print('Display: existing Wayland window and presentation feedback; suppressed/throttled callbacks produce INVALID intervals.')
-            print('Normal, failed and interrupted runs verify owned RAM scratch cleanup and preserve failures.')
-            return 0
         try:
             session = wayland_session()
         except RunFailure as error:
             print(str(error), flush=True)
             return 1
-        (bundle / 'tmp').mkdir(exist_ok=True)
+        results_root = (state / 'results').resolve()
+        results_root.mkdir(exist_ok=True)
+        stamp = datetime.datetime.now().astimezone().strftime('%Y-%m-%d_%H%M%S')
+        label = 'interactive-' if args.interactive is not None else ''
+        results = Path(tempfile.mkdtemp(prefix=stamp + '-' + label, dir=results_root))
         if args.interactive is not None:
-            (bundle / 'results').mkdir(exist_ok=True)
-            stamp = datetime.datetime.now().astimezone().strftime('%Y-%m-%d_%H%M%S')
-            results = Path(tempfile.mkdtemp(prefix=stamp + '-interactive-', dir=bundle / 'results'))
-            return interactive_session(bundle, results, args.interactive, args.native_frame_timing, session)
-        os.environ['TMPDIR'] = str(bundle / 'tmp')
+            return interactive_session(bundle, results, args.interactive, args.native_frame_timing, session,
+                                       render_node=args.render_node)
         sys.path.insert(0, str(bundle / 'support'))
         from guest_test_support.media import analyze
-        stamp = datetime.datetime.now().astimezone().strftime('%Y-%m-%d_%H%M%S')
-        results = bundle / 'results' / stamp
-        results.mkdir(parents=True)
         stages = {}
         whole_scratch = ScratchTracker(os.getpid())
-        control = None
+        control = hardware = None
         wall_deadline = wall_time() + 3600
         try:
             metadata = verify_bundle(bundle)
-            # Keep even pactl's client cookie/config/temp writes in the bundle.
+            # Keep even pactl's client cookie/config/temp writes private.
             # Capture the existing user-session socket before replacing XDG paths.
             server = os.environ.get('PULSE_SERVER') or 'unix:' + os.environ.get('XDG_RUNTIME_DIR', '') + '/pulse/native'
-            control = Path(tempfile.mkdtemp(prefix='c', dir=bundle / 'tmp'))
+            control = Path(tempfile.mkdtemp(prefix='control-', dir=results))
             private = environment(control, bundle / 'runtime', dict(audio_server=server, sink=dict(name=''), **session))
             for key in ('HOME', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME',
                          'XDG_STATE_HOME', 'PULSE_SERVER', 'DBUS_SESSION_BUS_ADDRESS',
                         'DBUS_SYSTEM_BUS_ADDRESS'):
                 os.environ[key] = private[key]
-            hardware = preflight(bundle, metadata)
+            hardware = preflight(bundle, metadata, results, render_node=args.render_node)
             save(results / 'hardware.json', hardware)
             # Reap adopted descendants from our own children, not desktop processes.
             require(ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0,
@@ -1022,6 +1079,7 @@ def main(argv=None):
                     all(s.get('status') in ('PASS', 'INVALID') for s in stages.values()) and not passed:
                 status = 'INVALID'
             save(results / 'summary.json', dict(stages=stages, scratch_cleanup=scratch_check,
+                  gpu=hardware.get('gpu') if hardware else None,
                  control_cleanup_error=control_error, passed=bool(passed), status=status,
                   mode='input-diagnostic' if args.input_probes is not None else ('short-only' if args.short_only else 'full'),
                   native_frame_timing=args.native_frame_timing,

@@ -5,6 +5,7 @@
 #include "include/cef_api_hash.h"
 #include "include/cef_parser.h"
 #include "brave/alloy/guest/media/reference_player.h"
+#include "brave/alloy/guest/media/reference_clipboard.h"
 #include "brave/alloy/guest/media/reference_input.h"
 #include <cairo/cairo.h>
 #include <linux/input-event-codes.h>
@@ -315,6 +316,8 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
         if (!wayland_window_ || player_started_ || (kind != "local" && kind != "url")) { Event("invalid-command"); return true; }
         window = std::make_shared<InteractiveWindow>();
         window->local_page = kind == "local";
+        if (view) window->clipboard = alloy::reference::StartReferenceClipboard(view->GetIntegration());
+        if (!window->clipboard) Event("clipboard-unavailable");
         window->input = [this](const WindowInput& event) { return NativeInput(event); };
         window->repeat_deadline = [this] { return input_seat_ ? input_seat_->GetRepeatDeadlineUs() : 0; };
         window->dispatch_time = [this](uint64_t id) {

@@ -2,13 +2,13 @@
 
 ## Try click feel by hand
 
-1. In your normal niri terminal, run `~/TemporaryFiles/alloy/plans/guest-mode/m4-fast-video-sound/ark-run/run-ark-media-test --interactive`.
+1. From the unpacked bundle in a Wayland terminal, run `./run-guest-test --interactive`.
 2. Click the buttons and draw dots on the canvas; try both single clicks and quick bursts.
-3. Type in the text field and scroll the list to see how they respond.
+3. Type in the text field and scroll the list. Ctrl+C and Ctrl+V work with other apps through the system clipboard. Desktop clipboard managers may keep history outside Alloy's control, so use non-sensitive sample text.
 4. The corner shows click-to-screen time; add a quoted URL after `--interactive` to try your own page, where it shows a next-frame estimate instead.
 5. Close the window and tell us how it felt. The terminal prints the path to your short summary; there is no pass or fail.
 
-From a terminal in your existing niri session, run `./run-ark-media-test`.
+From the unpacked bundle in a Wayland terminal, run `./run-guest-test`.
 
 The full run takes about **35-40 minutes when the screen stays on**, including
 recording finalization and analysis. It collects **30 minutes of valid
@@ -34,6 +34,7 @@ still fail the run.
 
 Ctrl-C retains partial evidence and uses the existing owned-process and RAM
 cleanup. Do not force-kill the terminal while it is finalizing. Results remain
-under `results/<local timestamp>/`. Each stage includes every input probe with
+under `$XDG_STATE_HOME/alloy-guest-test/results/` (by default
+`~/.local/state/alloy-guest-test/results/`). Each stage includes every input probe with
 commit and physical presentation endpoints, identities and invalid/missing flags.
 Thresholds and the physical-presentation input gate are unchanged.

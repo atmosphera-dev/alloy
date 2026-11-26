@@ -26,3 +26,14 @@ either. Regular dispatch is ordered on CEF UI and checks retirement again.
 The corresponding low-level CEF and guest APIs remain available; do not also
 send the same seat event through those APIs. Touch, IME, shell shortcuts and OS
 clipboard are outside the shared seat.
+
+The interactive guest reference app connects the existing M5 clipboard provider
+to the focused Wayland seat's ordinary copy/paste selection. The compositor
+handles ownership and transfers; only copied bytes cross the M5 connector.
+There is no guest clipboard fallback or grant for script clipboard access. The
+reference app follows Chromium on Linux: an explicit copy can publish despite
+the no-history and no-cloud flags, but concealed copies are refused. System
+clipboard managers may retain history outside Alloy's control. M5 continues to
+pass the original flags to apps so they can enforce stricter policies. The
+regular OSR parity lane uses Chromium's native X11 clipboard on a private
+display; Wayland still provides the same keyboard and pointer sequence.

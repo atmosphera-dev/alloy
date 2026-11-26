@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Package the exact Release outputs and only the inputs used by ark's runner."""
+"""Package the exact Release outputs and only the inputs used by the guest test."""
 import argparse
 import hashlib
 import json
@@ -73,20 +73,20 @@ def main():
     support = destination / 'support'
     support.mkdir()
     shutil.copy2(repo / 'tools/ark_media_test.py', support / 'ark_media_test.py')
-    shutil.copy2(repo / 'tools/run-ark-media-test', destination / 'run-ark-media-test')
-    (destination / 'run-ark-media-test').chmod(0o755)
+    shutil.copy2(repo / 'tools/run-guest-test', destination / 'run-guest-test')
+    (destination / 'run-guest-test').chmod(0o755)
     for name in ('guest_test_support/__init__.py', 'guest_test_support/media/__init__.py',
                   'guest_test_support/media/analyze.py', 'guest_test_support/media/visibility.py',
                   'guest_test_support/media/coverage.py', 'guest_test_support/media/endpoints.py'):
         target = support / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(repo / 'tools' / name, target)
-    shutil.copy2(repo / 'tools/guest_test_support/media/ark-instructions.md', destination / 'README.md')
+    shutil.copy2(repo / 'tools/guest_test_support/media/guest-test-README.md', destination / 'README.md')
     inputs = {}
     for name in ('sdk_consumer.cc', 'reference_player.cc', 'reference_audio_device.h', 'reference_timeline.h',
                  'reference_picture.cc', 'reference_picture.h', 'reference_video_pipe.h',
                  'reference_player.h', 'reference_wayland.h', 'reference_wayland.cc', 'reference_mux.h',
-                 'reference_input.h'):
+                 'reference_input.h', 'reference_clipboard.cc', 'reference_clipboard.h'):
         inputs[name] = digest(repo / 'src/brave/alloy/guest/media' / name)
     inputs['alloy_input.h'] = digest(repo / 'src/cef/include/alloy/alloy_input.h')
     inputs['shared_input.cc'] = digest(repo / 'src/brave/alloy/guest/stream/shared_input.cc')
@@ -94,16 +94,16 @@ def main():
         source_delivery_sha256=digest(work / 'evidence/ark-release-final-source-01.json'),
         args_gn=(out / 'args.gn').read_text(),
         runtime_sha256={name: digest(runtime / name) for name in required},
-        scope='User-run protected GPU and current default ALSA hardware audio acceptance; not yet measured on ark',
+        scope='User-run protected GPU and current default ALSA hardware audio acceptance',
         display_route='existing-wayland-session',
         build_identity_sha256=digest(out / 'gen/brave/alloy/guest/build_identity.h'))
-    (destination / 'bundle.json').write_text(json.dumps(metadata, indent=2) + '\n')
+    (support / 'bundle.json').write_text(json.dumps(metadata, indent=2) + '\n')
     manifest = ''.join(digest(path) + '  ' + str(path.relative_to(destination)) + '\n'
         for path in sorted(destination.rglob('*')) if path.is_file())
     (destination / 'SHA256SUMS').write_text(manifest)
     subprocess.run(['sha256sum', '-c', 'SHA256SUMS'], cwd=destination, check=True)
-    subprocess.run(['bash', '-n', str(destination / 'run-ark-media-test')], check=True)
-    subprocess.run([str(destination / 'run-ark-media-test'), '--dry-run'], cwd=destination, check=True)
+    subprocess.run(['bash', '-n', str(destination / 'run-guest-test')], check=True)
+    subprocess.run([str(destination / 'run-guest-test'), '--dry-run'], cwd=destination, check=True)
     print('ARK_MEDIA_BUNDLE_PACKAGED', destination, digest(destination / 'SHA256SUMS'), flush=True)
 
 

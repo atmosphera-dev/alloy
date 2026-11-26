@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 namespace alloy::reference {
+class ClipboardRequests;
 struct WindowGpuPicture {
   struct Plane { int fd = -1; uint32_t stride = 0, offset = 0; };
   std::vector<Plane> planes;
@@ -65,6 +66,7 @@ struct WindowInput {
 };
 struct InteractiveWindow {
   bool local_page = false;
+  std::shared_ptr<ClipboardRequests> clipboard;
   std::function<uint64_t(const WindowInput&)> input;
   std::function<uint64_t()> repeat_deadline;
   std::function<void(int, int)> resize;

@@ -95,6 +95,11 @@ class Peer {
   bool Send(int channel, const Envelope& envelope);
   bool Receive(int channel, Envelope* envelope);
   bool HasPendingSend() const { return !outgoing_.empty(); }
+  bool DiscardBeforeSend() {
+    if (offset_) return false;
+    outgoing_.clear();
+    return true;
+  }
 
  private:
   SessionId session_;

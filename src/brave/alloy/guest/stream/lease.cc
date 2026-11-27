@@ -12,8 +12,9 @@ namespace alloy::guest::stream {
 namespace {
 class Frame final : public AlloyGuestFrame {
  public:
-  Frame(FrameInfo info, void* pixels, std::function<void()> release)
-      : info_(info), pixels_(pixels), release_(std::move(release)) {}
+  Frame(FrameInfo info, void* pixels, std::function<void()> release,
+        std::shared_ptr<FrameMembership> membership)
+      : info_(info), pixels_(pixels), release_(std::move(release)), membership_(std::move(membership), this) {}
   CefRefPtr<AlloyGuestGpuBuffer> GetGpuBuffer() override { return nullptr; }
   uint64_t GetViewId() override { return info_.owner.view; }
   uint64_t GetDocumentId() override { return info_.owner.document; }
@@ -43,11 +44,13 @@ class Frame final : public AlloyGuestFrame {
   const FrameInfo info_;
   void* const pixels_;
   const std::function<void()> release_;
+  const FrameMembership::Registration membership_;
   IMPLEMENT_REFCOUNTING(Frame);
 };
 }
 CefRefPtr<AlloyGuestFrame> ImportFrame(FrameInfo info, base::ScopedFD handle,
-                                      std::function<void()> release) {
+                                      std::function<void()> release,
+                                      std::shared_ptr<FrameMembership> membership) {
   struct stat metadata = {};
   constexpr int seals = F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL;
   const int actual_seals = handle.is_valid() ? fcntl(handle.get(), F_GET_SEALS) : -1;
@@ -63,6 +66,6 @@ CefRefPtr<AlloyGuestFrame> ImportFrame(FrameInfo info, base::ScopedFD handle,
     release();
     return nullptr;
   }
-  return new Frame(info, pixels, std::move(release));
+  return new Frame(info, pixels, std::move(release), std::move(membership));
 }
 }  // namespace alloy::guest::stream

@@ -207,32 +207,47 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     PcmInfo info;
     if (!UnpackPcm(owner, description, &info)) { Unavailable(); return; }
     base::ScopedFD handle;
-    bool stale;
+    bool stale = false, declined = false;
     {
       std::lock_guard lock(mutex_);
       if (retired_) return;
-      if (info.rate != rate_ || info.channels != channels_ || info.layout != layout_ ||
-          info.frames > frames_ || info.bytes > extent_) return;
       uint64_t& last = resource ? last_resource_ : last_announcement_;
-      if (info.token <= last) return;
-      last = info.token;
+      const bool late = info.token <= last;
+      last = std::max(last, info.token);
       auto found = pending_.find(info.token);
       if (found == pending_.end()) {
-        if (live_.contains(info.token) || live_.size() >= slots_ ||
-            live_.size() >= budget_ / extent_) return;
-        live_.emplace(info.token, true);
-        Pending pending; pending.info = info; pending.description = description;
-        found = pending_.emplace(info.token, std::move(pending)).first;
+        // Never mistake a duplicate lane message for permission to return
+        // a retained packet. Untracked rejected tokens, however, still owe
+        // the producer its original slot.
+        if (live_.contains(info.token)) return;
+        declined = late || info.token <= last_seen_ ||
+            info.rate != rate_ || info.channels != channels_ || info.layout != layout_ ||
+            info.frames > frames_ || info.bytes > extent_ || live_.size() >= slots_ ||
+            live_.size() >= budget_ / extent_;
+        last_seen_ = std::max(last_seen_, info.token);
+        if (!declined) {
+          live_.emplace(info.token, true);
+          Pending pending; pending.info = info; pending.description = description;
+          found = pending_.emplace(info.token, std::move(pending)).first;
+        }
       }
-      auto& pending = found->second;
-      if (pending.info.owner != owner || pending.description != description) return;
-      if (resource) pending.handle = std::move(resource->handles[0]);
-      else pending.announced = true;
-      stale = Older(owner, owner_);
-      if (!stale && (!pending.announced || !pending.handle.is_valid())) return;
-      handle = std::move(pending.handle);
-      pending_.erase(found);
+      if (!declined) {
+        auto& pending = found->second;
+        if (pending.info.owner != owner || pending.description != description) return;
+        if (resource) {
+          if (pending.handle.is_valid()) return;
+          pending.handle = std::move(resource->handles[0]);
+        } else {
+          if (pending.announced) return;
+          pending.announced = true;
+        }
+        stale = late || Older(owner, owner_);
+        if (!stale && (!pending.announced || !pending.handle.is_valid())) return;
+        handle = std::move(pending.handle);
+        pending_.erase(found);
+      }
     }
+    if (declined) { endpoint_.release(Feature::kMedia, info.owner, std::to_string(info.token)); return; }
     if (stale) { Released(info); return; }
     struct stat stat = {};
     constexpr int seals = F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL;
@@ -281,6 +296,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   std::optional<std::pair<std::string, uint64_t>> latest_state_, error_state_;
   uint32_t slots_ = 0;
   uint64_t budget_ = 0, last_resource_ = 0, last_announcement_ = 0;
+  uint64_t last_seen_ = 0;
   size_t extent_ = 0;
   int rate_ = 0, layout_ = 0, channels_ = 0, frames_ = 0;
   Owner owner_;

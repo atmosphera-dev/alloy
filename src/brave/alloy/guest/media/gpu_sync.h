@@ -11,14 +11,15 @@ enum class FenceState { kPending, kComplete, kError };
 bool IsSyncFile(int fd);
 FenceState ProbeSyncFile(int fd);
 using FenceProbe = std::function<FenceState(int)>;
-// One retirement worker per stream. It owns all descriptors until every GPU
-// consumer fence completes, even after stream/session shutdown. No final-ref
-// destructor or CEF callback waits for a consumer. Failed fences never return
-// a producer slot for reuse.
+// One retirement worker per stream. Holds descriptors until all consumer
+// fences finish, a fence fails or the stream explicitly stops retirement.
+// Stop and destruction never wait on fences. Failure/stop is not permission
+// to reuse producer storage.
 class GpuRetirements {
  public:
   explicit GpuRetirements(FenceProbe probe = ProbeSyncFile);
   ~GpuRetirements();
+  void Stop();
   GpuRetirements(const GpuRetirements&) = delete;
   GpuRetirements& operator=(const GpuRetirements&) = delete;
   void Retire(std::vector<base::ScopedFD> resources,

@@ -64,15 +64,22 @@ class Target final : public AlloyInputTarget {
   Target(CefRefPtr<CefBrowserHost> host, const CefRect& surface)
       : host_(std::move(host)), surface_(surface) {}
   Target(CefRefPtr<AlloyGuestStream> stream, uint64_t view, uint64_t doc, uint64_t gen, uint64_t surface)
-      : stream_(std::move(stream)), view_(view), document_(doc), generation_(gen), guest_surface_(surface) {}
+      : stream_(std::move(stream)), view_(view), document_(doc), generation_(gen), guest_surface_(surface),
+        guest_identity_(std::to_string(++next_identity_)) {}
 
   void Retire() override {
     if (host_ && !CEF_CURRENTLY_ON_UIT()) return;
-    if (retired_.exchange(true)) return;
+    if (retired_->exchange(true)) return;
     if (host_ && std::exchange(ui_buttons_, 0u)) host_->SendCaptureLostEvent();
+    if (stream_ && alloy::guest::stream::IsInputEpochCurrent(stream_, view_, document_, generation_)) {
+      auto details = CefDictionaryValue::Create();
+      details->SetString("target-identity", guest_identity_);
+      alloy::guest::stream::SendTargetInput(stream_, "input-target-retired", document_, generation_,
+          0, 0, "capture-lost", std::move(details));
+    }
   }
   bool retired() const {
-    return retired_.load() || (stream_ && !alloy::guest::stream::IsInputEpochCurrent(
+    return retired_->load() || (stream_ && !alloy::guest::stream::IsInputEpochCurrent(
         stream_, view_, document_, generation_));
   }
 
@@ -84,26 +91,48 @@ class Target final : public AlloyInputTarget {
           CefRefPtr<Target>(this), command, value));
     }
     const auto& m = value.mouse;
+    auto details = CefDictionaryValue::Create();
+    details->SetString("target-identity", guest_identity_);
+    const char* kind = nullptr;
+    uint64_t surface = 0;
     switch (command) {
       case Command::kMove: case Command::kLeave: case Command::kDown: case Command::kUp:
-        *id = stream_->SendPointer(raw.source, document_, generation_, guest_surface_,
-            m.x, m.y, command == Command::kMove ? "move" : command == Command::kLeave ? "leave" :
-            command == Command::kDown ? "down" : "up", value.button, 1, m.modifiers, raw.time);
+        kind = "pointer";
+        surface = guest_surface_;
+        details->SetInt("x", m.x); details->SetInt("y", m.y);
+        details->SetString("action", command == Command::kMove ? "move" : command == Command::kLeave ? "leave" :
+            command == Command::kDown ? "down" : "up");
+        details->SetInt("button", value.button); details->SetInt("clicks", 1);
+        details->SetDouble("modifiers", m.modifiers);
         break;
       case Command::kWheel:
-        *id = stream_->SendWheel(raw.source, document_, generation_, guest_surface_,
-            m.x, m.y, value.dx, value.dy, m.modifiers, raw.time);
+        kind = "wheel";
+        surface = guest_surface_;
+        details->SetInt("x", m.x); details->SetInt("y", m.y);
+        details->SetInt("delta_x", value.dx); details->SetInt("delta_y", value.dy);
+        details->SetDouble("modifiers", m.modifiers);
         break;
       case Command::kKey:
-        *id = stream_->SendKey(raw.source, document_, generation_, value.key, raw.time);
+        kind = "key";
+        details->SetInt("type", value.key.type);
+        details->SetInt("windows_key_code", value.key.windows_key_code);
+        details->SetInt("native_key_code", value.key.native_key_code);
+        details->SetDouble("modifiers", value.key.modifiers);
+        details->SetInt("character", value.key.character);
+        details->SetInt("unmodified_character", value.key.unmodified_character);
+        details->SetBool("system", value.key.is_system_key);
+        details->SetBool("editable", value.key.focus_on_editable_field);
         break;
       case Command::kFocus:
-        *id = stream_->SendFocus(raw.source, document_, generation_, value.focus, raw.time);
+        kind = "focus";
+        details->SetBool("focused", value.focus);
         break;
       case Command::kCaptureLost:
-        *id = stream_->SendCaptureLost(raw.source, document_, generation_, raw.time);
+        kind = "capture-lost";
         break;
     }
+    *id = alloy::guest::stream::SendTargetInput(stream_, raw.source, document_, generation_,
+        surface, raw.time, kind, std::move(details), retired_);
     return *id != 0;
   }
 
@@ -144,7 +173,9 @@ class Target final : public AlloyInputTarget {
   const CefRect surface_;
   const CefRefPtr<AlloyGuestStream> stream_;
   const uint64_t view_ = 0, document_ = 0, generation_ = 0, guest_surface_ = 0;
-  std::atomic<bool> retired_{false};
+  inline static std::atomic<uint64_t> next_identity_{0};
+  const std::string guest_identity_;
+  const std::shared_ptr<std::atomic<bool>> retired_ = std::make_shared<std::atomic<bool>>(false);
   unsigned ui_buttons_ = 0;  // CEF UI only.
   IMPLEMENT_REFCOUNTING(Target);
 };
@@ -456,9 +487,7 @@ CefRefPtr<AlloyInputTarget> AlloyCreateBrowserInputTarget(CefRefPtr<CefBrowserHo
 }
 CefRefPtr<AlloyInputTarget> AlloyCreateGuestInputTarget(CefRefPtr<AlloyGuestStream> stream,
                                                         CefRefPtr<AlloyGuestFrame> frame) {
-  if (!stream || !frame || !frame->GetDocumentId() || !frame->GetGeneration() || frame->GetSurface() > 1 ||
-      !alloy::guest::stream::IsInputEpochCurrent(stream, frame->GetViewId(), frame->GetDocumentId(),
-                                               frame->GetGeneration()))
+  if (!alloy::guest::stream::CanTargetFrame(stream, frame))
     return nullptr;
   return new Target(std::move(stream), frame->GetViewId(), frame->GetDocumentId(),
                     frame->GetGeneration(), frame->GetSurface());

@@ -531,8 +531,11 @@ def edge_checks(out, evidence, base, case):
         before = len(client.events)
         client.command('configure 520 360 1', 'configure-queued', lambda v: v['ok'])
         geometry = client.wait('configured', lambda v: v['width'] == 520, after=before)
+        if case in ('seat-retirement', 'queued-seat-retirement'):
+            client.command('seat-track-frames', 'seat-tracking')
         after = len(client.events)
-        client.command('navigate ' + base + '/input.html', 'navigate-queued', lambda v: v['ok'])
+        fixture = '/input.html' + ('?timing' if case == 'popup-timing' else '')
+        client.command('navigate ' + base + fixture, 'navigate-queued', lambda v: v['ok'])
         page = client.wait('title', lambda v: v['title'].startswith('INPUT:'), after=after)
         snapshot = json.loads(page['title'][6:])
         frame = client.wait('frame', lambda v: v['document'] == page['document'], after=after)
@@ -591,6 +594,78 @@ def edge_checks(out, evidence, base, case):
             # release from CEF's legacy notification. Normal up still does that.
             action('pointer', f'up {x} {y} 0 0 1 0')
             state(lambda v: v['captureLost'] > 1, before)
+        elif case in ('seat-retirement', 'queued-seat-retirement'):
+            rectangle = snapshot['rectangles']['capture']
+            x, y = round(rectangle['x'] + 10), round(rectangle['y'] + 10)
+            client.send('seat-hold-frame')
+            held = client.wait('seat-frame-held')
+            assert held['generation'] == geometry['generation'], held
+            assert client.command('seat create', 'seat-command')['target']
+            if case == 'queued-seat-retirement':
+                client.command(f'seat retire-on-title {x} {y}', 'seat-command')
+                button = snapshot['rectangles']['click']
+                bx, by = round(button['x'] + 10), round(button['y'] + 10)
+                action('pointer', f'down {bx} {by} 0 0 1 16')
+                action('pointer', f'up {bx} {by} 0 0 1 0')
+                queued = client.wait('seat-queued-and-retired')
+                assert queued['id'], queued
+                receipt = client.wait('interaction', lambda v: v['id'] == queued['id'])
+                assert receipt['outcome'] == 'cancelled-unobserved' and not receipt['dispatch_us'], (
+                    'queued retired target reached native dispatch', receipt)
+            else:
+                down = client.command(f'seat press {x} {y}', 'seat-command')
+                assert down['id'], down
+                receipt = client.wait('interaction', lambda v: v['id'] == down['id'])
+                assert receipt['outcome'] == 'accepted', receipt
+                action('pointer', 'move -20 -20 0 0 0 16')
+                client.command('seat retire', 'seat-command')
+            assert client.command('seat create', 'seat-command')['target']
+            action('pointer', 'move -20 -20 0 0 0 16', outcomes=('rejected:coordinates',))
+        elif case == 'popup-timing':
+            def feedback(generation, epoch, reference, begin, presented):
+                return client.command(
+                    f'feedback {page["document"]} {generation} {epoch} {reference} '
+                    f'{begin} {begin} {begin + 100} {presented - 1000} {presented} 33333333 10',
+                    'feedback-queued', lambda v: v['ok'])
+
+            epoch = 91
+            stamp = frame['capture_us']
+            assert stamp > 2000
+            before = len(client.events)
+            feedback(geometry['generation'], epoch, stamp - 2000, stamp - 2000, stamp)
+            # Match an actual native begin receipt, not a guessed clock.
+            observed = client.wait('native-frame-clock', lambda v: v['epoch'] == epoch, after=before)
+            for _ in range(12):
+                reference = observed['begin'] + observed['interval']
+                newer = client.wait('native-frame-clock', lambda v: v['begin'] >= reference, after=before)
+                before = len(client.events)
+                feedback(geometry['generation'], epoch, reference, observed['begin'] + 200, reference)
+                observed = client.wait('native-frame-clock', lambda v: v['begin'] > newer['begin'], after=before)
+                if observed['phased']:
+                    break
+            assert observed['phased'] and observed['budget'] > 0, observed
+
+            select_rect = snapshot['rectangles']['select']
+            sx, sy = round(select_rect['x'] + 10), round(select_rect['y'] + 10)
+            before = len(client.events)
+            action('pointer', f'down {sx} {sy} 0 0 1 16')
+            action('pointer', f'up {sx} {sy} 0 0 1 0', outcomes=('accepted', 'rejected:stale-generation'))
+            popup = client.wait('popup', lambda v: v['visible'] and v['width'] > 0, after=before)
+            assert popup['generation'] > geometry['generation'], popup
+            popup_at = client.events.index(popup)
+            rendered = client.wait('frame', lambda v: v['generation'] == popup['generation'] and
+                                   v['surface'] == 1, after=popup_at)
+            for _ in range(3):
+                rendered = client.wait('frame', lambda v: v['generation'] == popup['generation'] and
+                                       v['sequence'] > rendered['sequence'], after=popup_at)
+            receipt_begin = len(client.events)
+            stamp = rendered['capture_us']
+            feedback(popup['generation'], epoch + 1, 1, stamp - 2000, stamp)
+            replacement = client.wait('native-frame-clock', lambda v: v['epoch'] == epoch + 1,
+                                      after=receipt_begin)
+            assert not replacement['phased'], replacement
+            assert not any(v['event'] == 'native-frame-clock' and v['epoch'] == epoch
+                           for v in client.events[popup_at + 1:]), 'popup relabelled a retired phase receipt'
         elif case == 'resize-during-press':
             rectangle = snapshot['rectangles']['capture']
             x, y = round(rectangle['x'] + 10), round(rectangle['y'] + 10)
@@ -760,7 +835,9 @@ def startup_failure(out, evidence):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--check', choices=('frames', 'cross-site-crash', 'resize-during-press', 'all'), required=True)
+    parser.add_argument('--check', choices=('frames', 'cross-site-crash', 'resize-during-press',
+                                            'seat-retirement', 'queued-seat-retirement', 'popup-timing', 'all'),
+                        required=True)
     parser.add_argument('--evidence', type=Path, required=True)
     args = parser.parse_args(argv)
     out = args.out.resolve()
@@ -787,13 +864,14 @@ def main(argv=None):
     try:
         base = f'http://127.0.0.1:{server.server_port}'
         rows = frames(out, evidence, base) if args.check in ('frames', 'all') else []
-        if args.check == 'resize-during-press':
+        if args.check in ('resize-during-press', 'seat-retirement', 'queued-seat-retirement', 'popup-timing'):
             rows.append(edge_checks(out, evidence / args.check, base, args.check))
         if args.check in ('cross-site-crash', 'all'):
             rows.append(cross_site_crash(out, evidence / 'cross-site-crash', base, server))
         if args.check == 'all':
             rows.extend(input_checks(out, evidence / 'input', f'http://127.0.0.1:{server.server_port}', server))
-            for case in ('empty-text', 'touch-capture', 'pointer-capture', 'resize-during-press',
+            for case in ('empty-text', 'touch-capture', 'pointer-capture', 'seat-retirement',
+                         'queued-seat-retirement', 'popup-timing', 'resize-during-press',
                          'non-committing-navigation', 'full-budget-resize'):
                 rows.append(edge_checks(out, evidence / case, f'http://127.0.0.1:{server.server_port}', case))
             rows.append(startup_failure(out, evidence / 'startup-failure'))

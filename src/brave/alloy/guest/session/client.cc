@@ -139,6 +139,7 @@ struct Command {
   std::string operation;
   ExtensionCompletion completion;
   std::optional<Owner> original_owner;
+  std::shared_ptr<const std::atomic<bool>> cancelled;
 };
 
 struct ClientCore : public std::enable_shared_from_this<ClientCore> {
@@ -350,15 +351,22 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
         auto& state = core->client_states[feature];
         if (!state && !core->closing) state = create();
         return state;
+      },
+      [weak, view](Feature feature, Owner original, std::string operation, stream::InteractionData input,
+                   std::shared_ptr<const std::atomic<bool>> cancelled) {
+        auto core = weak.lock();
+        return core ? core->Interact(view, feature, original, std::move(operation), std::move(input),
+                                     std::move(cancelled)) : 0;
       }
     };
   }
   uint64_t Interact(uint64_t view, Feature feature, Owner original,
-                     std::string operation, stream::InteractionData input) {
+                     std::string operation, stream::InteractionData input,
+                     std::shared_ptr<const std::atomic<bool>> cancelled = {}) {
     std::lock_guard guard(mutex);
     auto next = interactions.Next(view);
     if (closing || state != "ACTIVE" || original.view != view ||
-        !extension_owners.contains(view) || !next) return 0;
+        !extension_owners.contains(view) || !next || (cancelled && cancelled->load())) return 0;
     input.id = *next;
     std::string payload, envelope;
     if (!stream::FitsInteraction(input) || !stream::PackInteraction(input, &payload) ||
@@ -366,6 +374,7 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     Command command; command.kind = Message::kExtensionCall;
     command.view = view; command.feature = feature; command.operation = std::move(operation);
     command.payload = std::move(payload); command.original_owner = original;
+    command.cancelled = std::move(cancelled);
     std::weak_ptr<ClientCore> weak = shared_from_this();
     command.completion = [weak, view, id = input.id](ProviderResult result, uint64_t time, std::string) {
       if (auto core = weak.lock()) core->FinishInteraction(view, id, result, time);
@@ -788,7 +797,13 @@ class SessionImpl final : public AlloyGuestSession {
     }
     if (launched)
       resources = std::make_unique<stream::ResourceLane>(child.resources, id_);
-    std::deque<Envelope> outgoing;
+    struct Outgoing {
+      Envelope envelope;
+      std::shared_ptr<const std::atomic<bool>> cancelled;
+      uint64_t extension = 0;
+      Feature feature = Feature::kStream;
+    };
+    std::deque<Outgoing> outgoing;
     if (launched) {
       Envelope hello;
       hello.message = Message::kHello;
@@ -799,7 +814,7 @@ class SessionImpl final : public AlloyGuestSession {
                              // display-less allocator; these slots are reserved.
                              std::to_string(kKnownFeatures), "", "", "0"},
                             &hello.payload);
-      outgoing.push_back(std::move(hello));
+      outgoing.push_back({std::move(hello), {}});
     }
     uint64_t next_request = 1;
     uint64_t next_extension = 1;
@@ -830,19 +845,19 @@ class SessionImpl final : public AlloyGuestSession {
         // Finish an already-started logical frame, but discard all unsent work.
         // Never replace a partially sent frame with a different message.
         if (peer.HasPendingSend() && !outgoing.empty()) {
-          Envelope pending = std::move(outgoing.front());
+          auto pending = std::move(outgoing.front());
           outgoing.clear();
           outgoing.push_back(std::move(pending));
         } else {
           outgoing.clear();
         }
-        outgoing.push_back({Message::kClose, {}, 0, {}, {}});
+        outgoing.push_back({{Message::kClose, {}, 0, {}, {}}, {}});
       }
       auto commands = core_->TakeCommands();
       while (!commands.empty()) {
         Command command = std::move(commands.front());
         commands.pop_front();
-        if (core_->IsClosing()) {
+        if (core_->IsClosing() || (command.cancelled && command.cancelled->load())) {
           cancel_command(command);
           continue;
         }
@@ -858,6 +873,7 @@ class SessionImpl final : public AlloyGuestSession {
         }
         Envelope envelope;
         envelope.message = command.kind;
+        uint64_t extension = 0;
         if (command.kind == Message::kAccept) {
           if (!session.Accept(settings_.required, settings_.developmental)) {
             close_reason = "refused";
@@ -908,14 +924,15 @@ class SessionImpl final : public AlloyGuestSession {
               running = false;
               break;
             }
-            if (!pending_extensions_.Add(next_extension++, {
+            extension = next_extension++;
+            if (!pending_extensions_.Add(extension, {
                 envelope.owner, command.feature, std::move(command.completion)})) {
               running = false;
               break;
             }
           }
         }
-        outgoing.push_back(std::move(envelope));
+        outgoing.push_back({std::move(envelope), std::move(command.cancelled), extension, command.feature});
       }
       if (!running) {
         for (auto& command : commands) cancel_command(command);
@@ -952,7 +969,14 @@ class SessionImpl final : public AlloyGuestSession {
         }
       }
       if ((events[0].revents & POLLOUT) && !outgoing.empty()) {
-        if (peer.Send(child.channel, outgoing.front()))
+        auto& next = outgoing.front();
+        if (next.cancelled && next.cancelled->load() && peer.DiscardBeforeSend()) {
+          ExtensionReplies::Pending cancelled;
+          if (pending_extensions_.Take(next.extension, next.envelope.owner, next.feature, &cancelled) !=
+              ExtensionReplies::Match::kReady) break;
+          if (cancelled.completion) cancelled.completion(ProviderResult::kCancelled, 0, {});
+          outgoing.pop_front();
+        } else if (peer.Send(child.channel, next.envelope))
           outgoing.pop_front();
         else if (errno != EAGAIN && errno != EWOULDBLOCK)
           break;

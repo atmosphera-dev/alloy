@@ -13,6 +13,7 @@ _implementation = [
   "stream/resource_lane.h", "stream/resource_lane.cc",
   "stream/frame_pool.h", "stream/frame_pool.cc",
   "stream/frame_info.h",
+  "stream/frame_membership.h",
   "stream/lease.h", "stream/lease.cc", "stream/stream_client.h", "stream/stream_client.cc",
   "stream/view.h", "stream/view.cc",
   "stream/presentation_timing.h", "stream/native_frame_clock.h",
@@ -267,9 +268,24 @@ test("alloy_guest_media_unittests") {
   deps = [ ":foundation", "media", "media:reference_time", "//media", "//media:test_support",
            "//base/test:run_all_unittests", "//base/test:test_support", "//testing/gtest" ]
 }
+source_set("stream_client_test_support") {
+  testonly = true
+  sources = [ "stream/input.cc", "stream/lease.cc", "stream/stream_client.cc",
+              "stream/stream_client_unittest.cc" ]
+  deps = [ ":foundation", "media:gpu", "//cef:libcef", "//cef:cef_make_headers", "//testing/gtest" ]
+  configs += [ "//cef:libcef_autogen_config", "//cef:libcef_includes_config" ]
+}
+source_set("media_client_test_support") {
+  testonly = true
+  sources = [ "media/media_client.cc", "media/media_client_unittest.cc" ]
+  deps = [ ":foundation", "media", "//cef:libcef", "//cef:cef_make_headers", "//media",
+           "//testing/gtest" ]
+  configs += [ "//cef:libcef_autogen_config", "//cef:libcef_includes_config" ]
+}
 test("alloy_guest_gpu_lease_unittests") {
   sources = [ "media/gpu_lease_unittest.cc", "media/gpu_lease.cc", "media/gpu_native.cc" ]
-  deps = [ ":foundation", "media:gpu", "//cef:libcef", "//cef:libcef_dll_wrapper",
+  deps = [ ":foundation", ":stream_client_test_support", ":media_client_test_support",
+           "media:gpu", "//cef:libcef", "//cef:libcef_dll_wrapper",
            "//base/test:run_all_unittests", "//base/test:test_support", "//testing/gtest" ]
   configs += [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
   use_libcxx_modules = false

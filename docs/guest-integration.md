@@ -77,6 +77,16 @@ the app sink outcome through the shared live interaction feed; consumers that
 need storage proof observe the actual app clipboard. A failed sink does not
 retroactively rewrite the already-resolved native page promise.
 
+The reference Wayland provider rechecks the original guest request after
+staging its bytes. It sends `wl_data_device.set_selection` for its source and
+waits for the following `wl_display.sync` callback without blocking either
+event loop. Success means the compositor processed the requests through that
+sync and had not cancelled this source by then. It does not prove another
+client read the bytes or that the selection persisted. A protocol error, a
+missing data device, or cancellation before sync denies the pending write.
+Cancellation after sync is normal selection replacement and does not undo
+success. No private clipboard format is offered.
+
 ## Menus, editing, drag and fullscreen
 
 Menu requests copy CEF's model before callback return. Items carry native command

@@ -37,7 +37,14 @@ struct GpuRetirements::State {
         if (active.empty()) cv.wait(lock, [this] { return stopping || !incoming.empty(); });
         for (auto& item : incoming) active.push_back(std::move(item));
         incoming.clear();
-        if (active.empty() && stopping) return;
+        if (stopping) {
+          lock.unlock();
+          for (auto& item : active) {
+            item.resources.clear(); item.fences.clear();
+            item.done(false);
+          }
+          return;
+        }
       }
       for (auto it = active.begin(); it != active.end();) {
         bool complete = true, failed = false;
@@ -46,14 +53,14 @@ struct GpuRetirements::State {
           failed |= result == FenceState::kError;
           complete &= result != FenceState::kPending;
         }
-        if (complete) {
+        if (complete || failed) {
           auto done = std::move(it->done);
           it = active.erase(it);
           done(!failed);
         } else { ++it; }
       }
       std::unique_lock lock(mutex);
-      if (!active.empty()) cv.wait_for(lock, std::chrono::milliseconds(5), [this] { return !incoming.empty(); });
+      if (!active.empty()) cv.wait_for(lock, std::chrono::milliseconds(5), [this] { return stopping || !incoming.empty(); });
     }
   }
   const FenceProbe probe;
@@ -65,17 +72,23 @@ struct GpuRetirements::State {
 GpuRetirements::GpuRetirements(FenceProbe probe) : state_(std::make_shared<State>(std::move(probe))) {
   std::thread([state = state_] { state->Run(); }).detach();
 }
-GpuRetirements::~GpuRetirements() {
+GpuRetirements::~GpuRetirements() { Stop(); }
+void GpuRetirements::Stop() {
   { std::lock_guard lock(state_->mutex); state_->stopping = true; }
   state_->cv.notify_one();
 }
 void GpuRetirements::Retire(std::vector<base::ScopedFD> resources,
                            std::vector<base::ScopedFD> fences, std::function<void(bool)> done) {
-  if (fences.empty()) { resources.clear(); done(true); return; }
+  bool stopped;
   {
     std::lock_guard lock(state_->mutex);
-    state_->incoming.push_back({std::move(resources), std::move(fences), std::move(done)});
+    stopped = state_->stopping;
+    if (!stopped && !fences.empty()) {
+      state_->incoming.push_back({std::move(resources), std::move(fences), std::move(done)});
+      state_->cv.notify_one();
+      return;
+    }
   }
-  state_->cv.notify_one();
+  resources.clear(); fences.clear(); done(!stopped);
 }
 }  // namespace alloy::guest::media

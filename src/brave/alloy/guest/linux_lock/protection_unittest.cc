@@ -275,9 +275,9 @@ TEST_F(LinuxLockTest, SelectedRenderGrantDoesNotAuthorizeOtherNodesOrDiskWrites)
   // CPU build guests may provide two disposable DRM character inodes without
   // a driver. ENXIO proves access passed Landlock and reached device dispatch;
   // EACCES proves the other inode was refused. This is not GPU runtime proof.
-  if (!getenv("ALLOY_LOCK_TEST_RENDER_NODES")) GTEST_SKIP() << "No disposable render-node fixture";
+  constexpr const char* selected_node = "/dev/dri/renderD128";
   EXPECT_EQ(Run([this] {
-    int selected = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    int selected = open(selected_node, O_RDWR | O_CLOEXEC);
     if (selected < 0 && errno != ENXIO && errno != ENODEV) return false;
     if (selected >= 0) close(selected);
     int other = open("/dev/dri/renderD129", O_RDWR | O_CLOEXEC);
@@ -285,8 +285,13 @@ TEST_F(LinuxLockTest, SelectedRenderGrantDoesNotAuthorizeOtherNodesOrDiskWrites)
     int truncated = open(sentinel_.c_str(), O_RDONLY | O_TRUNC | O_CLOEXEC);
     if (truncated >= 0 || errno != EACCES) return false;
     int disk = open(sentinel_.c_str(), O_WRONLY | O_CLOEXEC);
-    return disk < 0 && errno == EACCES;
-  }, [] { return true; }, "/dev/dri/renderD128"), 0);
+    if (disk >= 0 || errno != EACCES) return false;
+    const char* abi = getenv("ALLOY_GUEST_LOCK_ABI");
+    const auto report = abi ? LinuxProtectionFields(atoi(abi), ObservedSandbox(), false, selected_node)
+                            : std::nullopt;
+    return report && (*report)[4].find("/dev/dri/renderD128 WRITE_FILE") != std::string::npos &&
+           (*report)[4].find("renderD129") == std::string::npos;
+  }, [] { return true; }, selected_node), 0);
   EXPECT_TRUE(Unchanged());
 }
 

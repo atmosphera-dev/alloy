@@ -8,6 +8,7 @@
 #include <memory>
 
 struct wl_data_device_manager;
+struct wl_display;
 struct wl_seat;
 
 namespace alloy::reference {
@@ -21,7 +22,7 @@ std::shared_ptr<ClipboardRequests> StartReferenceClipboard(
 
 class WaylandClipboard {
  public:
-  explicit WaylandClipboard(std::shared_ptr<ClipboardRequests> requests);
+  WaylandClipboard(wl_display* display, std::shared_ptr<ClipboardRequests> requests);
   ~WaylandClipboard();
   void SetManager(wl_data_device_manager* manager);
   void SetSeat(wl_seat* seat);

@@ -269,6 +269,8 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   void OnClosed() override { Event("extension-closed"); }
   void OnInteraction(CefRefPtr<AlloyGuestInteraction> value) override {
     if (interactive_) {
+      if (value->GetKind() == "clipboard-write-outcome")
+        Event("clipboard-write-result", ",\"outcome\":" + Quote(value->GetOutcome().ToString()));
       auto details = value->GetDetails();
       if (value->GetKind() == "pointer" && value->GetOutcome() == "accepted" && details &&
           details->GetString("action") == "down" && details->GetInt("button") == 0) {

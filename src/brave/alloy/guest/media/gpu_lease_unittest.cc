@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <fcntl.h>
+#include <future>
 #include <mutex>
 #include <poll.h>
 #include <sys/eventfd.h>
@@ -111,7 +112,7 @@ TEST(GuestGpuLease, BothConsumerFencesGateTheOriginalReleaseAfterFinalReference)
   }, [](int) { return true; });  // Internal fake fence ingress; public ingress still requires sync_file.
   auto display = frame->GetGpuBuffer(), recorder = frame->GetGpuBuffer();
   ASSERT_TRUE(display->AddReleaseFence(a.get())); ASSERT_TRUE(recorder->AddReleaseFence(b.get()));
-  frame = nullptr; display = nullptr; retirements.reset();
+  frame = nullptr; display = nullptr;
   const uint64_t signal = 1; ASSERT_EQ(8, write(a.get(), &signal, 8));
   recorder = nullptr;
   { std::unique_lock lock(mutex); EXPECT_FALSE(cv.wait_for(lock, std::chrono::milliseconds(30), [&] { return released; })); }
@@ -119,6 +120,64 @@ TEST(GuestGpuLease, BothConsumerFencesGateTheOriginalReleaseAfterFinalReference)
   ASSERT_EQ(8, write(b.get(), &signal, 8));
   { std::unique_lock lock(mutex); ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return released; })); EXPECT_EQ(1, released); }
   EXPECT_EQ(-1, fcntl(owned, F_GETFD));
+}
+
+TEST(GuestGpuLease, ErrorSettlesFailedEvenWithAnotherPendingFence) {
+  auto storage = FakeStorage();
+  auto info = Info(storage);
+  const int owned = storage.planes[0].get();
+  base::ScopedFD broken(eventfd(1, EFD_CLOEXEC)), pending(eventfd(0, EFD_CLOEXEC));
+  struct Result { std::mutex mutex; std::condition_variable cv; int releases = 0, failures = 0; };
+  auto result = std::make_shared<Result>();
+  auto retirements = std::make_shared<GpuRetirements>([](int fd) {
+    pollfd p{fd, POLLIN, 0};
+    return poll(&p, 1, 0) == 1 ? FenceState::kError : FenceState::kPending;
+  });
+  auto frame = MakeValidatedGpuFrame(info, std::move(storage), retirements, [result] {
+    std::lock_guard lock(result->mutex); ++result->releases; result->cv.notify_one();
+  }, [](int) { return true; }, [result] {
+    std::lock_guard lock(result->mutex); ++result->failures; result->cv.notify_one();
+  });
+  ASSERT_TRUE(frame->GetGpuBuffer()->AddReleaseFence(broken.get()));
+  ASSERT_TRUE(frame->GetGpuBuffer()->AddReleaseFence(pending.get()));
+  frame = nullptr;
+  {
+    std::unique_lock lock(result->mutex);
+    EXPECT_TRUE(result->cv.wait_for(lock, std::chrono::seconds(1), [&] { return result->failures; }));
+    EXPECT_EQ(0, result->releases);
+    EXPECT_EQ(1, result->failures);
+    EXPECT_EQ(-1, fcntl(owned, F_GETFD));
+  }
+  // Let the old implementation exit too, even when proving the regression.
+  const uint64_t signal = 1;
+  ASSERT_EQ(8, write(pending.get(), &signal, 8));
+}
+
+TEST(GuestGpuLease, ClosingRetirementOwnerSettlesIndefinitelyPendingFence) {
+  auto storage = FakeStorage();
+  auto info = Info(storage);
+  const int owned = storage.planes[0].get();
+  base::ScopedFD pending(eventfd(0, EFD_CLOEXEC));
+  auto result = std::make_shared<std::promise<bool>>();
+  auto observed = result->get_future();
+  auto retirements = std::make_shared<GpuRetirements>([](int fd) {
+    pollfd p{fd, POLLIN, 0};
+    return poll(&p, 1, 0) == 1 ? FenceState::kError : FenceState::kPending;
+  });
+  auto frame = MakeValidatedGpuFrame(info, std::move(storage), retirements,
+      [result] { result->set_value(true); }, [](int) { return true; },
+      [result] { result->set_value(false); });
+  ASSERT_TRUE(frame->GetGpuBuffer()->AddReleaseFence(pending.get()));
+  frame = nullptr;
+  retirements.reset();
+  if (observed.wait_for(std::chrono::seconds(1)) == std::future_status::ready) {
+    EXPECT_FALSE(observed.get());
+    EXPECT_EQ(-1, fcntl(owned, F_GETFD));
+  } else {
+    ADD_FAILURE() << "shutdown did not settle the pending lease";
+    const uint64_t signal = 1;
+    EXPECT_EQ(8, write(pending.get(), &signal, 8));
+  }
 }
 }  // namespace
 }  // namespace alloy::guest::media

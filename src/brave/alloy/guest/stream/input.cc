@@ -41,7 +41,11 @@ class Interaction final : public AlloyGuestInteraction {
   uint64_t GetAppCaptureTimeUs() override { return data_.capture_us; }
   uint64_t GetDispatchTimeUs() override { return data_.dispatch_us; }
   CefString GetOutcome() override { return data_.outcome; }
-  CefRefPtr<CefDictionaryValue> GetDetails() override { return ParseDetails(data_.details); }
+  CefRefPtr<CefDictionaryValue> GetDetails() override {
+    auto details = ParseDetails(data_.details);
+    if (details) details->Remove("target-identity");
+    return details;
+  }
  private:
   const Owner owner_;
   const InteractionData data_;
@@ -126,6 +130,8 @@ void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
   if (!input.outcome.empty() || input.dispatch_us) { reject("invalid"); return; }
   auto data = ParseDetails(input.details);
   if (!data || !browser) { reject("invalid"); return; }
+  std::string identity;
+  if (data->HasKey("target-identity")) identity = data->GetString("target-identity").ToString();
   auto host = browser->GetHost();
   std::function<void()> dispatch;
   int x = 0, y = 0;
@@ -156,7 +162,7 @@ void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
       int button = 0, clicks = 0;
       if (!Integer(data, "button", &button) || button < MBT_LEFT || button > MBT_RIGHT ||
           !Integer(data, "clicks", &clicks) || clicks < 1) { reject("invalid"); return; }
-      if (action == "down") buttons_.insert(button);
+      if (action == "down") buttons_.insert_or_assign(button, identity);
       else buttons_.erase(button);
       dispatch = [host, event, button, clicks, up = action == "up"] {
         host->SendMouseClickEvent(event, static_cast<cef_mouse_button_type_t>(button), up, clicks);
@@ -204,7 +210,13 @@ void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
     if (!Boolean(data, "focused", &focused)) { reject("invalid"); return; }
     dispatch = [host, focused] { host->SetFocus(focused); };
   } else if (input.kind == "capture-lost") {
-    dispatch = [this, host] { buttons_.clear(); host->SendCaptureLostEvent(); };
+    dispatch = [this, host, identity = std::move(identity)] {
+      if (identity.empty()) {
+        buttons_.clear(); host->SendCaptureLostEvent();
+      } else if (std::erase_if(buttons_, [&](const auto& button) { return button.second == identity; })) {
+        host->SendCaptureLostEvent();
+      }
+    };
   } else if (input.kind == "ime-set" || input.kind == "ime-commit") {
     if (data->GetType("text") != VTYPE_STRING) { reject("invalid"); return; }
     auto text = data->GetString("text");

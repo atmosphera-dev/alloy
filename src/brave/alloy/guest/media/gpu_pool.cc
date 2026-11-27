@@ -57,5 +57,11 @@ void GpuPool::Drop(Owner owner, uint64_t token) {
   ++dropped_[it->second.info.surface]; Release(owner, token);
 }
 void GpuPool::Retire() { retired_ = true; live_.clear(); bytes_ = 0; }
+bool GpuPool::FailLease(Owner owner, uint64_t token) {
+  const auto slot = live_.find(token);
+  if (slot == live_.end() || slot->second.info.owner != owner) return false;
+  Retire();  // Terminal: no failed allocation (or pool credit) may be reused.
+  return true;
+}
 void GpuPool::ResetCopier(std::unique_ptr<GpuCopier> copier) { copier_ = std::move(copier); }
 }  // namespace alloy::guest::media

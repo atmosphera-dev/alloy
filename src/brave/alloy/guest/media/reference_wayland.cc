@@ -73,12 +73,12 @@ class WaylandWindow::State {
     clock_ = std::move(clock); report_ = std::move(report); presented_ = std::move(presented);
     timing_reset_ = std::move(timing_reset);
     interactive_ = std::move(interactive);
-    if (interactive_ && interactive_->clipboard)
-      clipboard_ = std::make_unique<WaylandClipboard>(interactive_->clipboard);
     if (!interactive_) log_.open(root + "/display.jsonl");
     if ((!interactive_ && !log_) || wake_ < 0) return false;
     display_ = wl_display_connect(nullptr);
     if (!display_) return false;
+    if (interactive_ && interactive_->clipboard)
+      clipboard_ = std::make_unique<WaylandClipboard>(display_, interactive_->clipboard);
     registry_ = wl_display_get_registry(display_);
     static const wl_registry_listener registry_listener{Global, Removed};
     wl_registry_add_listener(registry_, &registry_listener, this);

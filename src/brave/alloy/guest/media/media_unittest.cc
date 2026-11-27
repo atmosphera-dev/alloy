@@ -68,6 +68,27 @@ TEST(GuestPcm, OriginalOwnerAndTokenAreTheOnlyReleaseAuthority) {
   EXPECT_TRUE(ring.Release(kOwner, packet->token));
   EXPECT_FALSE(ring.Release(kOwner, packet->token));
 }
+TEST(GuestPcm, PublicationDuringTakePreservesTokenOrderAndReclaimsSlots) {
+  PcmRing ring;
+  ASSERT_TRUE(Configure(ring, 2));
+  auto first = ring.TakeForTest([&] {
+    // The old UI scan just passed free slot A. Complete both captures
+    // before it inspects B; no scheduler timing is involved.
+    EXPECT_TRUE(ring.Capture(kOwner, kPcm, 4, 1, 1, 0));
+    EXPECT_TRUE(ring.Capture(kOwner, kPcm, 4, 2, 2, 0));
+  });
+  if (!first) first = ring.Take();
+  auto second = ring.Take();
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(second);
+  EXPECT_EQ(1u, first->token);
+  EXPECT_EQ(2u, second->token);
+  EXPECT_TRUE(ring.Release(first->owner, first->token));
+  EXPECT_TRUE(ring.Release(second->owner, second->token));
+  EXPECT_FALSE(ring.Ready());
+  EXPECT_TRUE(ring.Capture(kOwner, kPcm, 4, 3, 3, 0));
+  EXPECT_TRUE(ring.Capture(kOwner, kPcm, 4, 4, 4, 0));
+}
 TEST(GuestPcm, NavigationAndRestartRetireSourceEpochWithoutMutatingOldLease) {
   PcmRing ring; ASSERT_TRUE(Configure(ring));
   ASSERT_TRUE(ring.Capture(kOwner, kPcm, 4, 1, 1, 0));

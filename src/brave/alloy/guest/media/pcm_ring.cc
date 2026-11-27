@@ -69,6 +69,7 @@ bool PcmRing::Configure(uint32_t count, uint64_t budget, int rate, int layout,
     slots.push_back(std::move(slot));
   }
   slots_ = std::move(slots);
+  ready_.resize(slots_.size() + 1);
   rate_ = rate; layout_ = layout; channels_ = channels; max_frames_ = max_frames;
   return true;
 }
@@ -115,24 +116,32 @@ bool PcmRing::Capture(Owner owner, const float* const* input, int frames,
     slot->info = {owner, sequence_, generation_, sequence_, first, dropped_.load(),
                   time, source, gap, rate_, channels_, layout_, frames, bytes};
     slot->state.store(Slot::kReady, std::memory_order_release);
+    const size_t tail = published_.load(std::memory_order_relaxed);
+    ready_[tail] = slot.get();
+    published_.store((tail + 1) % ready_.size(), std::memory_order_release);
     return true;
   }
   Gap(frames);
   return false;
 }
 std::optional<PcmInfo> PcmRing::Take() {
-  Slot* next = nullptr;
-  for (const auto& slot : slots_)
-    if (slot->state.load(std::memory_order_acquire) == Slot::kReady &&
-        (!next || slot->info.sequence < next->info.sequence)) next = slot.get();
-  if (!next) return std::nullopt;
+  return Take(nullptr);
+}
+std::optional<PcmInfo> PcmRing::TakeForTest(const std::function<void()>& observed) {
+  return Take(&observed);
+}
+std::optional<PcmInfo> PcmRing::Take(const std::function<void()>* observed) {
+  const size_t head = read_.load(std::memory_order_relaxed);
+  const size_t tail = published_.load(std::memory_order_acquire);
+  if (observed) (*observed)();
+  if (head == tail) return std::nullopt;
+  Slot* next = ready_[head];
   next->state.store(Slot::kLeased, std::memory_order_release);
+  read_.store((head + 1) % ready_.size(), std::memory_order_relaxed);
   return next->info;
 }
 bool PcmRing::Ready() const {
-  for (const auto& slot : slots_)
-    if (slot->state.load(std::memory_order_acquire) == Slot::kReady) return true;
-  return false;
+  return read_.load(std::memory_order_relaxed) != published_.load(std::memory_order_acquire);
 }
 int PcmRing::Handle(uint64_t token) const {
   for (const auto& slot : slots_)

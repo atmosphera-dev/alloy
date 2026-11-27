@@ -4,6 +4,7 @@
 #define BRAVE_ALLOY_GUEST_STREAM_INPUT_H_
 #include <set>
 #include <functional>
+#include <map>
 #include "brave/alloy/guest/stream/interaction.h"
 #include "cef/include/alloy/alloy_guest_stream.h"
 #include "cef/include/cef_browser.h"
@@ -27,7 +28,7 @@ class Input {
  private:
   uint64_t last_id_ = 0;
   std::set<int> touches_;
-  std::set<int> buttons_;
+  std::map<int, std::string> buttons_;
 };
 }  // namespace alloy::guest::stream
 #endif

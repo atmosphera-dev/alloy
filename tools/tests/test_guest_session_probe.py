@@ -22,7 +22,7 @@ TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 import guest_session_probe as probe
 from guest_test_support.fixtures import Fixtures
-from guest_test_support.session import (Client, descendants, process_role, kill_renderers,
+from guest_test_support.session import (Client, OwnedProcesses, descendants, process_role, kill_renderers,
     navigate_after_crash, assert_navigation_outcomes, RENDERER_CRASH_ABORT)
 
 
@@ -177,6 +177,36 @@ class GuestProbeTests(unittest.TestCase):
             self.assertEqual(role, process_role([b'/engine --type=' + role.encode() + b' --flag', b'']))
         self.assertEqual('browser', process_role([b'/engine', b'']))
         self.assertEqual('supervisor', process_role([b'/host', b'--alloy-supervisor', b'']))
+
+    def test_inherited_zygote_title_requires_positive_dedicated_worker_comm(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            out = root / 'out with spaces'
+            out.mkdir()
+            engine = out / 'alloy_guest_engine'
+            engine.touch()
+            proc = root / 'proc'
+            for pid, comm, role in ((11, 'DedicatedWorker', 'zygote'),
+                                    (12, 'alloy_guest_eng', 'zygote'),
+                                    (13, None, 'zygote'),
+                                    (14, 'DedicatedWorker', 'utility')):
+                row = proc / str(pid)
+                row.mkdir(parents=True)
+                (row / 'exe').symlink_to(engine)
+                (row / 'cmdline').write_bytes(os.fsencode(engine) + b' --type=' + role.encode() + b'\0')
+                if comm is not None:
+                    task = row / 'task' / str(pid + 100)
+                    task.mkdir(parents=True)
+                    (task / 'comm').write_text(comm + '\n')
+            with patch('guest_test_support.session.descendants', return_value=[11, 12, 13, 14]), \
+                 patch('guest_test_support.session.Path', return_value=proc), \
+                 patch('guest_test_support.session.os.pidfd_open', side_effect=lambda _: os.open('/proc/self', os.O_RDONLY)):
+                owned = OwnedProcesses(10, out)
+                try:
+                    self.assertEqual(['renderer', 'zygote', 'zygote', 'utility'],
+                                     [p['role'] for p in owned.members])
+                finally:
+                    owned.close()
 
     def test_process_walk_includes_worker_thread_children(self):
         ready, release = threading.Event(), threading.Event()

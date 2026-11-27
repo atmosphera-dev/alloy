@@ -74,4 +74,11 @@ addEventListener('message', event => {
 addEventListener('scroll', report); addEventListener('resize', report);
 addEventListener('focus', report); addEventListener('blur', report);
 setInterval(report, 100); report();
+if (location.search === '?timing') {
+  let shade = 0;
+  requestAnimationFrame(function animate() {
+    click.style.backgroundColor = `rgb(${shade++ % 255}, 40, 40)`;
+    requestAnimationFrame(animate);
+  });
+}
 </script>

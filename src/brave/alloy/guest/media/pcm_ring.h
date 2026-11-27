@@ -3,6 +3,7 @@
 #ifndef BRAVE_ALLOY_GUEST_MEDIA_PCM_RING_H_
 #define BRAVE_ALLOY_GUEST_MEDIA_PCM_RING_H_
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -35,14 +36,22 @@ class PcmRing {
                 bool restart = false);
   void Gap(uint64_t frames);
   std::optional<PcmInfo> Take();
+  // Run the producer between the first consumer observation and dequeue.
+  // Only used by the deterministic interleaving test.
+  std::optional<PcmInfo> TakeForTest(const std::function<void()>& observed);
   int Handle(uint64_t token) const;
   bool Release(Owner owner, uint64_t token);
   bool Ready() const;
   uint64_t dropped_frames() const { return dropped_.load(); }
   void Retire();
  private:
+  std::optional<PcmInfo> Take(const std::function<void()>* observed);
   struct Slot;
   std::vector<std::unique_ptr<Slot>> slots_;
+  // Single producer appends, single UI consumer removes. One extra entry
+  // distinguishes empty from full; only a free slot can enter the queue.
+  std::vector<Slot*> ready_;
+  std::atomic<size_t> read_{0}, published_{0};
   std::atomic<bool> retired_{false};
   std::atomic<uint64_t> dropped_{0};
   int rate_ = 0, layout_ = 0, channels_ = 0, max_frames_ = 0;

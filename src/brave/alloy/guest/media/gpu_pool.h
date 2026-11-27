@@ -16,6 +16,7 @@ class GpuPool {
       std::optional<uint64_t> reference, int64_t source_time);
   std::vector<int> Handles(uint64_t token) const;
   bool Release(Owner owner, uint64_t token);
+  bool FailLease(Owner owner, uint64_t token);
   void Drop(Owner owner, uint64_t token);
   void Retire();
   void ResetCopier(std::unique_ptr<GpuCopier> copier);

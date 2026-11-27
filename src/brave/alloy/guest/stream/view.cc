@@ -63,7 +63,6 @@ bool View::InitialGeometry(int width, int height, double scale) {
 }
 void View::SetOwner(Owner owner) {
   if (retired_ || owner == owner_) return;
-  ResetFrameClock();
   if (gpu_pool_ && owner.generation != owner_.generation)
     gpu_pool_->ResetCopier(media::CreateNativeGpuCopier(gpu_adapter_));
   if (owner.document != owner_.document) {
@@ -79,6 +78,7 @@ bool View::AdvanceInputGeneration() {
     Retire();
     return false;
   }
+  ResetFrameClock();
   ++generation_;
   // The allowance for captured motion belongs to the generation being
   // retired. Do not wait for an app event addressed to the replacement.
@@ -278,11 +278,12 @@ void View::Call(const Owner& owner, const std::string& operation,
       reply(ProviderResult::kFailed, {}); return;
     }
     if (!frame_clock_) frame_clock_ = std::make_shared<NativeFrameClock>(fps_, frame_slots_, reference_clock_,
-        [this](uint64_t epoch, bool phased, uint64_t begin, uint64_t interval, uint64_t budget) {
+        [event = event_, owner = owner_, generation = generation_](
+            uint64_t epoch, bool phased, uint64_t begin, uint64_t interval, uint64_t budget) {
       std::string body;
-      if (PackFields({std::to_string(generation_), std::to_string(epoch), phased ? "1" : "0",
+      if (PackFields({std::to_string(generation), std::to_string(epoch), phased ? "1" : "0",
           std::to_string(begin), std::to_string(interval), std::to_string(budget)}, &body))
-        event_(owner_, "native-frame-clock", std::move(body));
+        event(owner, "native-frame-clock", std::move(body));
     });
     if (!sample.clear() && !frame_clock_->attached()) {
       auto host = AlloyBrowserHostImpl::FromBaseChecked(CefBrowserHostBase::FromBrowser(browser_));
@@ -329,7 +330,6 @@ void View::Call(const Owner& owner, const std::string& operation,
       reply(ProviderResult::kFailed, {});
       return;
     }
-    ResetFrameClock();
     width_ = width; height_ = height; scale_ = static_cast<float>(scale); fps_ = values[3];
     next_gpu_frame_ = base::TimeTicks();
     if (!AdvanceInputGeneration()) {
@@ -347,6 +347,12 @@ void View::Call(const Owner& owner, const std::string& operation,
 }
 void View::Release(const Owner& original, const std::string& payload, ProviderReply reply) {
   uint64_t token = 0;
+  if (payload.starts_with("failed:")) {
+    bool retired = gpu_pool_ && original.view == owner_.view &&
+        ParseUnsigned(payload.substr(7), &token) && gpu_pool_->FailLease(original, token);
+    reply(retired ? ProviderResult::kOk : ProviderResult::kFailed, {});
+    return;
+  }
   bool released = ParseUnsigned(payload, &token) && original.view == owner_.view &&
                     (gpu_frames_ ? gpu_pool_ && gpu_pool_->Release(original, token) : pool_.Release(original, token));
   if (released && !retired_ && browser_ && std::exchange(starved_, false))

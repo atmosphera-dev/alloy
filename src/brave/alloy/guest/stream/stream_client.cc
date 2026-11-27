@@ -42,8 +42,9 @@ class Popup final : public AlloyGuestPopup {
 };
 class State final : public ExtensionSink, public std::enable_shared_from_this<State> {
  public:
-  State(ExtensionEndpoint endpoint, ViewAdoption adopt)
-      : endpoint_(std::move(endpoint)), adopt_(std::move(adopt)) {}
+  State(ExtensionEndpoint endpoint, ViewAdoption adopt, GpuFrameImport import, media::FenceProbe probe)
+      : endpoint_(std::move(endpoint)), adopt_(std::move(adopt)), gpu_import_(import),
+        gpu_probe_(std::move(probe)) {}
   bool Start(CefRefPtr<AlloyGuestStreamHandler> handler, uint32_t slots, uint64_t budget) {
     if (!handler || !slots || !budget || slots > budget / 4) return false;
     {
@@ -81,7 +82,8 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   }
   uint64_t Send(const CefString& source, uint64_t document, uint64_t generation,
                 uint64_t surface, uint64_t capture, const std::string& kind,
-                CefRefPtr<CefDictionaryValue> details) {
+                CefRefPtr<CefDictionaryValue> details,
+                std::shared_ptr<const std::atomic<bool>> cancelled = {}) {
     if (source.empty() || !generation || surface > 1) return 0;
     const std::string json = WriteDetails(details);
     if (json.empty()) return 0;
@@ -91,6 +93,8 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
                            source.ToString(), kind, {}, json};
     Owner original = owner_;
     original.document = document;
+    if (cancelled)
+      return endpoint_.transient_interact(Feature::kStream, original, "input", std::move(input), std::move(cancelled));
     return endpoint_.interact(Feature::kStream, original, "input", std::move(input));
   }
   bool IsInputEpochCurrent(uint64_t view, uint64_t document, uint64_t generation) {
@@ -98,6 +102,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     return started_ && !retired_ && owner_.view == view && owner_.document == document &&
         generation_ == generation;
   }
+  bool HasFrame(const AlloyGuestFrame* frame) const { return membership_->Contains(frame); }
   bool Timing(uint64_t document, uint64_t generation, const PresentationTiming& sample) {
     if (!sample.Valid(std::numeric_limits<uint64_t>::max())) return false;
     std::string payload;
@@ -124,9 +129,24 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       if (values[2] > 1) { Unavailable(); return; }
       std::lock_guard lock(mutex_);
       if (retired_ || owner != owner_ || values[0] != generation_) return;
-      tasks_.push_back([this, epoch=values[1], phased=values[2]!=0, begin=values[3], interval=values[4], budget=values[5]] {
-        handler_->OnPresentationTiming(epoch, phased, begin, interval, budget);
-      });
+      timing_receipt_ = TimingReceipt{owner, values[0], values[1], values[2] != 0,
+                                     values[3], values[4], values[5]};
+      if (!timing_dispatch_queued_) {
+        timing_dispatch_queued_ = true;
+        tasks_.push_back([this, ticket = timing_receipt_ticket_] {
+          std::optional<TimingReceipt> receipt;
+          {
+            std::lock_guard guard(mutex_);
+            if (ticket != timing_receipt_ticket_) return;
+            timing_dispatch_queued_ = false;
+            receipt = std::exchange(timing_receipt_, std::nullopt);
+            if (retired_ || !receipt || receipt->owner != owner_ ||
+                receipt->generation != generation_) return;
+          }
+          handler_->OnPresentationTiming(receipt->epoch, receipt->phased, receipt->begin,
+                                         receipt->interval, receipt->budget);
+        });
+      }
       cv_.notify_one();
     } else if (operation == "configured") {
       std::vector<std::string> fields;
@@ -145,6 +165,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       if (retired_ || owner != owner_ || generation <= generation_) return;
       generation_ = generation;
       timing_.Reset(); ++timing_ticket_;
+      DropTimingReceipts();
       tasks_.push_back([this, generation, width, height, scale] {
         handler_->OnConfigured(generation, width, height, scale);
       });
@@ -267,7 +288,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     {
       std::lock_guard lock(mutex_);
       if (Older(owner, owner_)) return;
-      if (owner != owner_) { timing_.Reset(); ++timing_ticket_; }
+      if (owner != owner_) { timing_.Reset(); ++timing_ticket_; DropTimingReceipts(); }
       owner_ = owner;
       for (auto found = windows_.begin(); found != windows_.end();) {
         if (found->second.owner != owner) {
@@ -293,15 +314,19 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   }
   void Retire() override {
     std::map<uint64_t, Pending> pending;
+    std::shared_ptr<media::GpuRetirements> gpu;
     {
       std::lock_guard lock(mutex_);
       if (retired_) return;
       retired_ = true;
       timing_.Reset(); ++timing_ticket_;
+      DropTimingReceipts();
       windows_.clear();
       pending.swap(pending_);
+      gpu = std::move(gpu_retirements_);
       cv_.notify_one();
     }
+    if (gpu) gpu->Stop();
   }
   void Wait() override {
     std::unique_lock lock(mutex_);
@@ -309,6 +334,17 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   }
  private:
   struct TimingCall { Owner owner; std::string payload; };
+  struct TimingReceipt {
+    Owner owner;
+    uint64_t generation, epoch;
+    bool phased;
+    uint64_t begin, interval, budget;
+  };
+  void DropTimingReceipts() {
+    timing_receipt_.reset();
+    timing_dispatch_queued_ = false;
+    ++timing_receipt_ticket_;
+  }
   bool SendTiming(TimingCall call, uint64_t ticket) {
     std::weak_ptr<State> weak = shared_from_this();
     const bool queued = endpoint_.owned_call(Feature::kStream, call.owner, "presentation-timing", std::move(call.payload),
@@ -384,6 +420,21 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     // The native pool separately checks the complete original owner and token.
     endpoint_.release(Feature::kStream, info.owner, std::to_string(info.token));
   }
+  void FailedGpuLease(FrameInfo info) {
+    std::shared_ptr<media::GpuRetirements> gpu;
+    {
+      std::lock_guard lock(mutex_);
+      if (retired_ || gpu_failed_ || !live_.contains(info.token)) return;
+      gpu_failed_ = true;
+      pending_.clear();
+      live_.clear();
+      bytes_ = 0;
+      gpu = std::move(gpu_retirements_);
+    }
+    endpoint_.release(Feature::kStream, info.owner, "failed:" + std::to_string(info.token));
+    if (gpu) gpu->Stop();
+    Unavailable();
+  }
   void Accept(Owner owner, const std::string& description, stream::Resource* resource) {
     FrameInfo info;
     if (!UnpackFrame(owner, description, &info)) { Unavailable(); return; }
@@ -392,7 +443,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     bool stale = false;
     {
       std::lock_guard lock(mutex_);
-      if (retired_) return;
+      if (retired_ || gpu_failed_) return;
       uint64_t& last = resource ? last_resource_ : last_announcement_;
       if (info.token <= last) return;
       last = info.token;
@@ -420,7 +471,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       ready = std::move(pending.handles);
       pending_.erase(found);
       if (!stale && !info.gpu.planes.empty()) {
-        if (!gpu_retirements_) gpu_retirements_ = std::make_shared<media::GpuRetirements>();
+        if (!gpu_retirements_) gpu_retirements_ = std::make_shared<media::GpuRetirements>(gpu_probe_);
         retirements = gpu_retirements_;
       }
     }
@@ -431,16 +482,17 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     };
     CefRefPtr<AlloyGuestFrame> frame;
     if (info.gpu.planes.empty()) {
-      frame = ImportFrame(info, std::move(ready[0]), std::move(release));
+      frame = ImportFrame(info, std::move(ready[0]), std::move(release), membership_);
     } else {
-      frame = media::ImportGpuFrame(info, std::move(ready), std::move(retirements), std::move(release));
+      frame = gpu_import_(info, std::move(ready), std::move(retirements), std::move(release),
+          [weak, info] { if (auto self = weak.lock()) self->FailedGpuLease(info); }, membership_);
     }
     if (!frame) { Unavailable(); return; }
     std::lock_guard lock(mutex_);
     if (retired_) return;
     tasks_.push_back([this, info, frame] {
       bool current;
-      { std::lock_guard guard(mutex_); current = !retired_ && info.owner == owner_ &&
+      { std::lock_guard guard(mutex_); current = !retired_ && !gpu_failed_ && info.owner == owner_ &&
                                                     info.generation == generation_; }
       if (current) handler_->OnFrame(frame);
     });
@@ -470,6 +522,9 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   }
   const ExtensionEndpoint endpoint_;
   const ViewAdoption adopt_;
+  const GpuFrameImport gpu_import_;
+  const media::FenceProbe gpu_probe_;
+  const std::shared_ptr<FrameMembership> membership_ = std::make_shared<FrameMembership>();
   std::mutex mutex_;
   std::condition_variable cv_;
   bool started_ = false, retired_ = false, done_ = false;
@@ -478,7 +533,11 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   uint64_t last_resource_ = 0, last_announcement_ = 0;
   Owner owner_;
   TimingMailbox<TimingCall> timing_;
+  std::optional<TimingReceipt> timing_receipt_;
+  bool timing_dispatch_queued_ = false;
+  bool gpu_failed_ = false;
   uint64_t timing_ticket_ = 0;
+  uint64_t timing_receipt_ticket_ = 0;
   CefRefPtr<AlloyGuestStreamHandler> handler_;
   std::deque<std::function<void()>> tasks_;
   std::map<uint64_t, Pending> pending_;
@@ -488,13 +547,20 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
 };
 class Client final : public AlloyGuestStream {
  public:
-  Client(ExtensionEndpoint endpoint, ViewAdoption adopt)
-      : state_(std::make_shared<State>(std::move(endpoint), std::move(adopt))) {}
+  Client(ExtensionEndpoint endpoint, ViewAdoption adopt, GpuFrameImport import, media::FenceProbe probe)
+      : state_(std::make_shared<State>(std::move(endpoint), std::move(adopt), import, std::move(probe))) {}
   bool Start(CefRefPtr<AlloyGuestStreamHandler> handler, uint32_t slots, uint64_t budget) override {
     return state_->Start(std::move(handler), slots, budget);
   }
   bool IsInputEpochCurrent(uint64_t view, uint64_t doc, uint64_t gen) {
     return state_->IsInputEpochCurrent(view, doc, gen);
+  }
+  bool HasFrame(const AlloyGuestFrame* frame) const { return state_->HasFrame(frame); }
+  uint64_t SendTarget(const CefString& source, uint64_t document, uint64_t generation,
+      uint64_t surface, uint64_t capture, const char* kind, CefRefPtr<CefDictionaryValue> details,
+      std::shared_ptr<const std::atomic<bool>> cancelled) {
+    return state_->Send(source, document, generation, surface, capture, kind,
+                        std::move(details), std::move(cancelled));
   }
   bool Configure(int width, int height, double scale, int fps) override {
     if (width <= 0 || height <= 0 || !std::isfinite(scale) || scale <= 0 || fps < 1 || fps > 60)
@@ -596,11 +662,24 @@ class Client final : public AlloyGuestStream {
   IMPLEMENT_REFCOUNTING(Client);
 };
 }
-CefRefPtr<AlloyGuestStream> MakeClient(ExtensionEndpoint endpoint, ViewAdoption adopt) {
-  return new Client(std::move(endpoint), std::move(adopt));
+CefRefPtr<AlloyGuestStream> MakeClient(ExtensionEndpoint endpoint, ViewAdoption adopt,
+    GpuFrameImport import, media::FenceProbe probe) {
+  return new Client(std::move(endpoint), std::move(adopt), import, std::move(probe));
 }
 bool IsInputEpochCurrent(CefRefPtr<AlloyGuestStream> stream, uint64_t view,
                          uint64_t document, uint64_t generation) {
   return stream && static_cast<Client*>(stream.get())->IsInputEpochCurrent(view, document, generation);
+}
+bool CanTargetFrame(CefRefPtr<AlloyGuestStream> stream, CefRefPtr<AlloyGuestFrame> frame) {
+  return stream && frame && static_cast<Client*>(stream.get())->HasFrame(frame.get()) &&
+      frame->GetDocumentId() && frame->GetGeneration() && frame->GetSurface() <= 1 &&
+      IsInputEpochCurrent(stream, frame->GetViewId(), frame->GetDocumentId(), frame->GetGeneration());
+}
+uint64_t SendTargetInput(CefRefPtr<AlloyGuestStream> stream, const CefString& source,
+    uint64_t document, uint64_t generation, uint64_t surface, uint64_t capture,
+    const char* kind, CefRefPtr<CefDictionaryValue> details,
+    std::shared_ptr<const std::atomic<bool>> cancelled) {
+  return static_cast<Client*>(stream.get())->SendTarget(source, document, generation, surface,
+      capture, kind, std::move(details), std::move(cancelled));
 }
 }  // namespace alloy::guest::stream

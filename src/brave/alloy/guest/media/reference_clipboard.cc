@@ -15,6 +15,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -64,7 +65,19 @@ struct Copy : std::enable_shared_from_this<Copy> {
   // M5 data objects are request-scoped. Redeem each format in acknowledged
   // pieces and publish none of them if any of the reads fails or retires.
   void Read() {
-    if (index == request->GetFormatCount()) { ready(shared_from_this()); return; }
+    if (index == request->GetFormatCount()) {
+      // Ask the original native request owner once more after staging the
+      // bytes. An old data object or a locally queued completion is not
+      // authority to start an external write.
+      auto authority = request->GetData(0);
+      auto check = new DataReader([self = shared_from_this()](bool ok, uint64_t,
+                                                            CefRefPtr<CefBinaryValue>) {
+        if (ok) self->ready(self);
+        else self->request->Deny();
+      });
+      if (!authority || !authority->Read(0, 0, check)) request->Deny();
+      return;
+    }
     auto data = request->GetData(index);
     const auto name = request->GetFormatName(index).ToString();
     const std::string format(Format(name));
@@ -111,7 +124,20 @@ class ClipboardRequests {
       : integration_(std::move(integration)) {}
   void Post(Request request, std::shared_ptr<Copy> copy = {}) {
     std::lock_guard lock(mutex_);
-    if (open_) work_.emplace_back(std::move(request), std::move(copy));
+    if (!open_) return;
+    if (request->IsWrite()) {
+      if (!copy) writes_.insert(request->GetId());
+      else if (!writes_.contains(request->GetId())) return;
+    }
+    work_.emplace_back(std::move(request), std::move(copy));
+  }
+  void End(uint64_t id) {
+    std::lock_guard lock(mutex_);
+    writes_.erase(id);
+  }
+  bool Current(const Request& request) {
+    std::lock_guard lock(mutex_);
+    return open_ && writes_.contains(request->GetId());
   }
   Work Take() {
     std::lock_guard lock(mutex_);
@@ -123,6 +149,7 @@ class ClipboardRequests {
     {
       std::lock_guard lock(mutex_);
       open_ = false;
+      writes_.clear();
       discarded.swap(work_);
       integration = std::move(integration_);
     }
@@ -137,6 +164,7 @@ class ClipboardRequests {
   std::mutex mutex_;
   CefRefPtr<AlloyGuestIntegration> integration_;
   Work work_;
+  std::set<uint64_t> writes_;
   bool open_ = true;
 };
 
@@ -159,7 +187,9 @@ class Provider final : public AlloyGuestIntegrationHandler {
   void OnFullscreenRequest(CefRefPtr<AlloyGuestFullscreenRequest>) override {}
   void OnFullscreenChanged(uint64_t, uint64_t, bool) override {}
   void OnDragOperationChanged(int, uint64_t) override {}
-  void OnRequestEnded(uint64_t, const CefString&) override {}
+  void OnRequestEnded(uint64_t id, const CefString&) override {
+    if (auto requests = requests_.lock()) requests->End(id);
+  }
   void OnUnavailable() override { OnClosed(); }
   void OnClosed() override { if (auto requests = requests_.lock()) requests->Close(); }
  private:
@@ -177,13 +207,14 @@ std::shared_ptr<ClipboardRequests> StartReferenceClipboard(
 
 class WaylandClipboard::State {
  public:
-  explicit State(std::shared_ptr<ClipboardRequests> requests) : requests_(std::move(requests)) {
+  State(wl_display* display, std::shared_ptr<ClipboardRequests> requests)
+      : display_(display), requests_(std::move(requests)) {
     if (getrandom(&salt_, sizeof(salt_), GRND_NONBLOCK) != sizeof(salt_)) salt_ = 0;
     Change();
   }
   ~State() {
-    requests_->Close();
     ResetDevice();
+    requests_->Close();
     for (const auto& [source, bytes] : sources_) wl_data_source_destroy(source);
     if (manager_) wl_data_device_manager_destroy(manager_);
   }
@@ -212,6 +243,13 @@ class WaylandClipboard::State {
   void Pump(uint64_t document, uint64_t now) {
     document_ = document;
     now_ = now;
+    std::vector<wl_data_source*> abandoned;
+    for (const auto& [callback, publication] : publications_) {
+      if (now_ >= publication.deadline || !Admit(publication.request) ||
+          !requests_->Current(publication.request) || wl_display_get_error(display_))
+        abandoned.push_back(publication.source);
+    }
+    for (auto* source : abandoned) Cancel(this, source);
     for (auto& [request, copy] : requests_->Take()) {
       if (!Admit(request)) { request->Deny(); continue; }
       if (copy) Publish(*copy);
@@ -266,6 +304,11 @@ class WaylandClipboard::State {
     uint64_t deadline;
     size_t offset = 0;
   };
+  struct Publication {
+    wl_data_source* source;
+    Request request;
+    uint64_t deadline;
+  };
   bool Admit(const Request& request) const {
     return device_ && focused_ && !sequence_.empty() && document_ &&
            request->GetDocumentId() == document_ && request->GetBuffer() == 0;
@@ -280,6 +323,7 @@ class WaylandClipboard::State {
     sequence_ = token;
   }
   void ResetDevice() {
+    while (!publications_.empty()) Cancel(this, publications_.begin()->second.source);
     Focus(false);
     Select(nullptr);
     for (const auto& [offer, types] : pending_) wl_data_offer_destroy(offer);
@@ -376,10 +420,12 @@ class WaylandClipboard::State {
     copy->Read();
   }
   void Publish(Copy& copy) {
-    if (copy.focus_epoch != focus_epoch_ || key_document_ != document_) {
+    if (!device_ || !requests_->Current(copy.request) || wl_display_get_error(display_) ||
+        copy.focus_epoch != focus_epoch_ || key_document_ != document_) {
       copy.request->Deny(); return;
     }
     auto* source = wl_data_device_manager_create_data_source(manager_);
+    if (!source) { copy.request->Deny(); return; }
     static const wl_data_source_listener listener{
         [](void*, wl_data_source*, const char*) {}, Send, Cancel, nullptr, nullptr, nullptr};
     wl_data_source_add_listener(source, &listener, this);
@@ -390,11 +436,23 @@ class WaylandClipboard::State {
         for (auto mime : kUtf8Types) wl_data_source_offer(source, mime.data());
       } else wl_data_source_offer(source, format.c_str());
     }
-    // The app has accepted the full source. If M5 rejects its completion
-    // (e.g. the original document retired), never expose it to the compositor.
-    if (copy.request->CompleteWrite("wayland-clipboard", now_))
-      wl_data_device_set_selection(device_, source, copy.serial);
-    else Cancel(this, source);
+    wl_data_device_set_selection(device_, source, copy.serial);
+    auto* sync = wl_display_sync(display_);
+    if (!sync) { copy.request->Deny(); Cancel(this, source); return; }
+    publications_.emplace(sync, Publication{source, copy.request, now_ + kTransferUs});
+    static const wl_callback_listener listener_sync{Synced};
+    wl_callback_add_listener(sync, &listener_sync, this);
+  }
+  static void Synced(void* data, wl_callback* sync, uint32_t) {
+    auto& s = *static_cast<State*>(data);
+    auto done = s.publications_.extract(sync);
+    wl_callback_destroy(sync);
+    if (!done) return;
+    auto& value = done.mapped();
+    if (s.device_ && !wl_display_get_error(s.display_) && s.Admit(value.request) &&
+        s.requests_->Current(value.request) && value.request->CompleteWrite("wayland-clipboard", s.now_)) return;
+    value.request->Deny();
+    Cancel(data, value.source);
   }
   static void Send(void* data, wl_data_source* source, const char* mime, int32_t fd) {
     auto& s = *static_cast<State*>(data);
@@ -407,10 +465,18 @@ class WaylandClipboard::State {
   }
   static void Cancel(void* data, wl_data_source* source) {
     auto& s = *static_cast<State*>(data);
+    for (auto it = s.publications_.begin(); it != s.publications_.end(); ++it) {
+      if (it->second.source != source) continue;
+      it->second.request->Deny();
+      wl_callback_destroy(it->first);
+      s.publications_.erase(it);
+      break;
+    }
     s.sources_.erase(source);
     wl_data_source_destroy(source);
   }
 
+  wl_display* const display_;
   const std::shared_ptr<ClipboardRequests> requests_;
   wl_data_device_manager* manager_ = nullptr;
   wl_seat* seat_ = nullptr;
@@ -419,6 +485,7 @@ class WaylandClipboard::State {
   std::map<wl_data_offer*, Formats> pending_;
   Formats offered_;
   std::map<wl_data_source*, std::map<std::string, std::shared_ptr<const std::string>>> sources_;
+  std::map<wl_callback*, Publication> publications_;
   std::vector<Incoming> reads_;
   std::vector<Outgoing> writes_;
   std::string sequence_;
@@ -428,8 +495,8 @@ class WaylandClipboard::State {
   bool focused_ = false;
 };
 
-WaylandClipboard::WaylandClipboard(std::shared_ptr<ClipboardRequests> requests)
-    : state_(std::make_unique<State>(std::move(requests))) {}
+WaylandClipboard::WaylandClipboard(wl_display* display, std::shared_ptr<ClipboardRequests> requests)
+    : state_(std::make_unique<State>(display, std::move(requests))) {}
 WaylandClipboard::~WaylandClipboard() = default;
 void WaylandClipboard::SetManager(wl_data_device_manager* manager) { state_->SetManager(manager); }
 void WaylandClipboard::SetSeat(wl_seat* seat) { state_->SetSeat(seat); }

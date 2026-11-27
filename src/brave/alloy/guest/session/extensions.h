@@ -4,6 +4,7 @@
 #define BRAVE_ALLOY_GUEST_SESSION_EXTENSIONS_H_
 
 #include <functional>
+#include <atomic>
 #include <memory>
 #include <map>
 #include <string>
@@ -47,6 +48,8 @@ struct ExtensionEndpoint {
   std::function<uint64_t(Feature, Owner, std::string, stream::InteractionData)> interact;
   std::function<std::shared_ptr<ExtensionClientState>(Feature,
       std::function<std::shared_ptr<ExtensionClientState>()>)> shared_state;
+  std::function<uint64_t(Feature, Owner, std::string, stream::InteractionData,
+      std::shared_ptr<const std::atomic<bool>>)> transient_interact;
 };
 
 struct ExtensionRequest {

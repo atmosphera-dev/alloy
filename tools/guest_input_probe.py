@@ -10,6 +10,7 @@ from functools import partial
 import http.server
 import json
 import os
+import re
 from pathlib import Path
 import select
 import signal
@@ -24,6 +25,7 @@ from ark_media_test import MediaClient, ScratchTracker, environment
 from guest_test_support.media.devices import AudioService
 from guest_test_support.media.input_checks import check_input
 from guest_test_support.media.input_wayland import VirtualSeat
+from guest_test_support.media.selection_fixture import SelectionFixture
 
 
 def wait(observe, process, seconds=25):
@@ -259,6 +261,82 @@ def check_clipboard(seat, clipboard, fixture, path, process):
     return failures
 
 
+def check_clipboard_confirmation(text):
+    """A successful byte transfer still needs a server-processed publication."""
+    sent = re.search(r'wl_data_device[@#]\d+\.set_selection\([^\n]+', text)
+    if not sent:
+        return 'clipboard-selection-not-sent'
+    tail = text[sent.end():]
+    # No running presentation or input command issues a display sync here.
+    synced = re.search(r'wl_display[@#]\d+\.sync\(new id wl_callback[@#](\d+)\)', tail)
+    if not synced:
+        return 'clipboard-selection-missing-sync'
+    done = re.search(r'wl_callback[@#]' + synced[1] + r'\.done\(', tail[synced.end():])
+    if not done:
+        return 'clipboard-selection-missing-done'
+    accepted = re.search(r'"event":"clipboard-write-result"[^\n]*"outcome":"accepted"', tail)
+    if not accepted or accepted.start() <= synced.end() + done.start():
+        return 'clipboard-success-without-confirmation'
+    return None
+
+
+def check_clipboard_denial(seat, ready, clipboard, fixture, path, client, fault, target):
+    old = b'clipboard before rejected write'
+    after = len(client.events)
+
+    def copy():
+        clipboard.put(old)
+        x, y, width, height = ready['field']
+        vw, vh = ready['size']
+        seat.point((x + width * .85) * 960 / vw, (y + height / 2) * 540 / vh)
+        seat.button(1)
+        seat.button(0)
+        seat.chord(30)
+        seat.chord(46)
+        wait(lambda: any(row['type'] == 'copy' and row['trusted'] and row['target'] == 'letters'
+                         for row in fixture.events(path)), client.process, seconds=5)
+
+    # The Wayland trace shares the app's stdout pipe with verdicts. Drain
+    # it during input, as in the success lane, or the app can block mid-key.
+    with ThreadPoolExecutor(max_workers=1) as input_worker:
+        action = input_worker.submit(copy)
+        while not action.done():
+            client.pump()
+        action.result()
+
+    if fault.mode == 'retire':
+        deadline = time.monotonic() + 5
+        while True:
+            assert not any(v['event'] == 'clipboard-write-result' and v['outcome'] == 'accepted'
+                           for v in client.events[after:]), 'clipboard accepted before owner could retire'
+            if 'publish-sync-done' in fault.received:
+                break
+            assert time.monotonic() < deadline, fault.received
+            client.pump()
+        # The compositor has processed the requests but its confirmation has
+        # not reached the app. Commit a different guest document first.
+        old_document = max(v.get('document', 0) for v in client.events)
+        navigation = client.command('navigate ' + target.rsplit('/', 1)[0] + '/de', 'navigate-queued')
+        assert navigation['ok'], navigation
+        client.wait('load', lambda row: row['request'] == navigation['request'] and
+                    row['document'] > old_document and row['status'] == 200, timeout=10)
+        fault.release.set()
+        pattern = rb'wl_data_source[@#]' + str(fault.selection).encode() + rb'\.destroy\('
+        deadline = time.monotonic() + 5
+        while not re.search(pattern, (fixture.evidence / 'consumer.log').read_bytes()):
+            client.pump()
+            assert time.monotonic() < deadline, 'retired clipboard source kept its desktop lease'
+    else:
+        result = client.wait('clipboard-write-result', after=after, timeout=10)
+        assert result['outcome'] == 'rejected:denied', ('unaccepted desktop write reported success', result)
+        if fault.mode == 'cancel':
+            assert fault.received[:2] == ['set-selection', 'cancelled'], fault.received
+        else:
+            assert fault.received == ['data-device-manager-omitted'], fault.received
+    assert clipboard.get() == old, 'rejected publication changed clipboard bytes'
+    return []
+
+
 def sway_command(env, command):
     value = json.loads(subprocess.check_output(['swaymsg', '-r', command], env=env, timeout=10))
     assert all(row['success'] for row in value), value
@@ -289,15 +367,15 @@ def regular_retirement(seat, ready, env, fixture, path, case):
     assert sum(r['type'] == 'lostpointercapture' for r in rows) <= 1, rows
 
 
-def run_layout(bundle, guest_out, regular, fixture_path, output, layout):
+def run_layout(bundle, guest_out, regular, fixture_path, output, layout, fault_mode=None):
     # Wayland and Sway IPC use sockaddr_un. Evidence directory names must not
     # affect whether the compositor can bind its sockets.
     with TemporaryDirectory(prefix='si-', dir=os.environ['TMPDIR']) as runtime:
         return run_layout_in(bundle, guest_out, regular, fixture_path, output,
-                             layout, Path(runtime))
+                             layout, Path(runtime), fault_mode)
 
 
-def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runtime):
+def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runtime, fault_mode):
     output.mkdir()
     config = output / 'sway.conf'
     config.write_text('xwayland disable\noutput * mode 960x540\ndefault_border none\n')
@@ -310,7 +388,7 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
     path = '/' + layout
     with ExitStack() as stack:
         if bundle or guest_out:
-            audio = AudioService(output / 'pulse', env)
+            audio = AudioService(output / 'pulse', env, runtime / 'pulse.sock')
             stack.callback(audio.close)
             env['PULSE_SERVER'] = audio.server
         log = stack.enter_context((output / 'sway.log').open('wb'))
@@ -335,8 +413,14 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
         if bundle or guest_out:
             sinks = subprocess.check_output(['pactl', '--format=json', 'list', 'sinks'], env=env, timeout=10)
             sink = next(s for s in json.loads(sinks) if s['name'] == 'alloy_app')
-            hw = dict(gpu_node=None, audio_server=audio.server, sink=sink, wayland_socket=str(sock),
-                      wayland_display=sock.name, xdg_runtime_dir=str(runtime))
+            fault = stack.enter_context(SelectionFixture(sock, fault_mode)) if fault_mode else None
+            display = fault.path if fault else sock
+            if fault:
+                stack.callback(lambda: (output / 'selection-fault.json').write_text(json.dumps({
+                    'events': fault.received, 'failure': repr(fault.failure),
+                }) + '\n'))
+            hw = dict(gpu_node=None, audio_server=audio.server, sink=sink, wayland_socket=str(display),
+                      wayland_display=display.name, xdg_runtime_dir=str(runtime))
             if bundle:
                 wrapper = ('import json,sys; import ark_media_test as r; '
                            'r.preflight=lambda *a,**k: json.loads(sys.argv[1]); '
@@ -385,7 +469,9 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
             app_log = output / 'consumer.log'
         wait(lambda: b'"event":"window-created"' in app_log.read_bytes(), case)
         time.sleep(.6)
-        if guest_out:
+        if fault_mode:
+            clipboard_failures = check_clipboard_denial(seat, ready, clipboard, fixture, path, client, fault, target)
+        elif guest_out:
             with ThreadPoolExecutor(max_workers=1) as input_worker:
                 action = input_worker.submit(perform, seat, ready, layout, env, fixture, path, case, clipboard)
                 while not action.done():
@@ -396,17 +482,25 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
             clipboard_failures = perform(seat, ready, layout, env, fixture, path, case, clipboard)
         if regular:
             regular_retirement(seat, ready, env, fixture, path, case)
+        if fault_mode:
+            fault.closing.set()
         subprocess.run(['swaymsg', '[app_id="alloy-m4-reference"]', 'kill'],
                        env=env, check=True, timeout=10, stdout=log)
         if guest_out:
             client.wait('window-closed')
             client.finish()
+            if fault_mode:
+                assert not any(row['event'] == 'clipboard-write-result' and row['outcome'] == 'accepted'
+                               for row in client.events), 'rejected clipboard write accepted'
+            else:
+                if failure := check_clipboard_confirmation(app_log.read_text(errors='replace')):
+                    clipboard_failures.append(failure)
         else:
             assert case.wait(20) == 0
         if bundle:
             for name in ('consumer.log', 'summary.json'):
                 (output / name).write_bytes((result / name).read_bytes())
-        return check_input(fixture.events(path), layout) + clipboard_failures
+        return (check_input(fixture.events(path), layout) if not fault_mode else []) + clipboard_failures
 
 
 def main():
@@ -417,7 +511,10 @@ def main():
     mode.add_argument('--regular', type=Path)
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--fixture', type=Path, help='serve a candidate page without replacing the bundle')
+    parser.add_argument('--selection-fault', choices=('cancel', 'missing-device', 'retire'))
     args = parser.parse_args()
+    if args.selection_fault and not args.guest_out:
+        parser.error('--selection-fault requires --guest-out')
     assert socket.gethostname() == 'alloy-gm-m4'
     assert os.environ['TMPDIR'] == '/home/builder/work/tmp'
     bundle = args.bundle.resolve() if args.bundle else None
@@ -428,8 +525,9 @@ def main():
     args.evidence.mkdir()
     fixture = args.fixture or (bundle / 'fixtures/interactive.html' if bundle else
                                Path(__file__).parent / 'guest_test_support/media/interactive.html')
-    verdict = {layout: run_layout(bundle, guest_out, regular, fixture, args.evidence.resolve() / layout, layout)
-               for layout in ('us', 'de')}
+    layouts = ('us',) if args.selection_fault else ('us', 'de')
+    verdict = {layout: run_layout(bundle, guest_out, regular, fixture, args.evidence.resolve() / layout,
+                                  layout, args.selection_fault) for layout in layouts}
     (args.evidence / 'verdict.json').write_text(json.dumps(verdict, indent=2) + '\n')
     print(json.dumps(verdict))
     return int(any(verdict.values()))

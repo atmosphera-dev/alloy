@@ -67,10 +67,11 @@ class OwnedProcesses:
         self.handles = []
         for pid in descendants(app_pid):
             handle = None
+            proc = Path('/proc') / str(pid)
             try:
                 handle = os.pidfd_open(pid)
-                exe = (Path('/proc') / str(pid) / 'exe').resolve(strict=True)
-                argv = (Path('/proc') / str(pid) / 'cmdline').read_bytes().split(b'\0')
+                exe = (proc / 'exe').resolve(strict=True)
+                argv = (proc / 'cmdline').read_bytes().split(b'\0')
             except (FileNotFoundError, ProcessLookupError):
                 if handle is not None:
                     os.close(handle)
@@ -79,6 +80,22 @@ class OwnedProcesses:
                 os.close(handle)
                 continue
             role = process_role(argv, str(exe))
+            if exe.name == 'alloy_guest_engine' and role == 'zygote':
+                # A renderer fork can retain its parent's title. A fixture's
+                # live Blink dedicated worker identifies its renderer without
+                # inferring it from ancestry or counting the spare zygotes.
+                try:
+                    tasks = list((proc / 'task').iterdir())
+                except FileNotFoundError:
+                    tasks = []
+                for task in tasks:
+                    try:
+                        comm = (task / 'comm').read_text().rstrip('\n')
+                    except FileNotFoundError:
+                        continue
+                    if comm == 'DedicatedWorker':
+                        role = 'renderer'
+                        break
             self.members.append({'pid': pid, 'exe': str(exe), 'role': role})
             self.handles.append(handle)
 

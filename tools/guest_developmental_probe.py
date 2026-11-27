@@ -23,9 +23,19 @@ class Page(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.hits += 1
-        body = b'<title>DEVELOPMENTAL_OK</title>'
+        if self.path == '/developmental-worker.js':
+            body = b'postMessage("DEVELOPMENTAL_OK"); setInterval(() => {}, 1000);'
+            content_type = 'application/javascript'
+        else:
+            # Chromium can keep the zygote title after forking. Wait for a
+            # process-owned Blink worker before taking the original census.
+            body = b'''<!doctype html><script>
+const worker = new Worker('/developmental-worker.js');
+worker.onmessage = event => { document.title = event.data; };
+</script>'''
+            content_type = 'text/html'
         self.send_response(200)
-        self.send_header('Content-Type', 'text/html')
+        self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)

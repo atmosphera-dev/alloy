@@ -165,7 +165,8 @@ class LinuxLockTest : public testing::Test {
       ssize_t count = readlink(alias, scratch, sizeof(scratch));
       if (count <= 0 || write(pipe_fds[1], scratch, count) != count) _exit(11);
       close(pipe_fds[1]);
-      if (!prepare() || !alloy_lock_enforce(render_node)) _exit(12);
+      int render_granted = 0;
+      if (!prepare() || !alloy_lock_enforce(render_node, &render_granted)) _exit(12);
       _exit(body() ? 0 : 13);
     }
     close(pipe_fds[1]);
@@ -266,7 +267,10 @@ TEST_F(LinuxLockTest, DeniesDurableWritesAndBothTruncateForms) {
 TEST_F(LinuxLockTest, RenderGrantRejectsNonRenderPathsAndDeviceAliases) {
   for (const char* path : {"/dev/null", "/dev/dri", "/dev/dri/card0",
                            "/dev/dri/renderD128/../card0", "/dev/dri/renderD99999999"}) {
-    EXPECT_EQ(Run([] { return true; }, [] { return true; }, path), 12) << path;
+    EXPECT_EQ(Run([this] {
+      int fd = open(sentinel_.c_str(), O_WRONLY | O_CLOEXEC);
+      return fd < 0 && errno == EACCES;
+    }, [] { return true; }, path), 0) << path;
   }
   EXPECT_TRUE(Unchanged());
 }

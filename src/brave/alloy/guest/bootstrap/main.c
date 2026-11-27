@@ -198,6 +198,7 @@ int main(int argc, char** argv) {
   const char* selected = getenv("ALLOY_GUEST_DEVELOPMENTAL_UNAVAILABLE");
   const char* gpu_adapter = getenv("ALLOY_GUEST_GPU_ADAPTER");
   int developmental = selected && !strcmp(selected, "1");
+  int render_granted = 0;
   if (needs_setup) {
     if (!alloy_lock_writer_paths()) return 125;
     if (developmental) {
@@ -205,7 +206,7 @@ int main(int argc, char** argv) {
       // Retain Chromium's no_new_privs/userns route and all runtime supervision.
       if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
           setenv("ALLOY_GUEST_LOCK_ABI", "0", 1)) return 125;
-    } else if (!alloy_lock_enforce(gpu_adapter)) {
+    } else if (!alloy_lock_enforce(gpu_adapter, &render_granted)) {
       return 125;
     }
   }
@@ -213,7 +214,8 @@ int main(int argc, char** argv) {
   struct alloy_guest_bootstrap_facts facts = {
       .magic = ALLOY_GUEST_FACTS_MAGIC, .process = getpid(),
       .before_engine = 1, .handles_closed = 1, .inherited_nnp = inherited_nnp,
-      .owns_browser_control = !child, .developmental_unavailable = developmental};
+      .owns_browser_control = !child, .developmental_unavailable = developmental,
+      .gpu_granted = render_granted};
   if (gpu_adapter && snprintf(facts.gpu_adapter, sizeof(facts.gpu_adapter), "%s", gpu_adapter) >=
                          (int)sizeof(facts.gpu_adapter)) return 125;
   int facts_fd = (int)syscall(SYS_memfd_create, "alloy-bootstrap", MFD_ALLOW_SEALING);

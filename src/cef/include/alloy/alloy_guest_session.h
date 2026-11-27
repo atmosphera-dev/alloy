@@ -285,12 +285,11 @@ CefRefPtr<AlloyGuestSettings> AlloyCreateGuestSettings(
 ///
 /// EXPERIMENTAL: Request GPU pictures with an explicit Linux render node.
 /// |gpu_display| is ignored for compatibility; no display service is handed to
-/// the guest. Until a display-less allocator is available no render node is
-/// granted, gpu_pictures reports false, and GetLimits reports "GPU pictures
-/// unavailable: no display-less allocator". OnPrepared lets the app accept
-/// shared-memory CPU pictures with its requested protection, or decline.
+/// the guest. OnPrepared reports whether display-less DMA-BUF allocation and
+/// capture are ready. If not, the app can accept shared-memory CPU pictures
+/// with its requested protection, or decline.
 ///
-/*--cef(added=experimental,optional_param=read_only_data_directory)--*/
+/*--cef(added=experimental,optional_param=read_only_data_directory,optional_param=gpu_display)--*/
 CefRefPtr<AlloyGuestSettings> AlloyCreateGuestGpuSettings(
     const CefString& storage_mode, const CefString& network_state,
     const CefString& required_protection, bool allow_developmental_unavailable,

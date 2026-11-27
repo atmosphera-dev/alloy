@@ -673,7 +673,7 @@ def interactive_session(bundle, results, url, native_timing, session, render_nod
                 require(prepared['protection'] == 'data-writes-denied' and prepared['media'] and
                         prepared.get('gpu_pictures') is False,
                         'Protected media is unavailable. No weaker mode will be tried.')
-                print('GPU pictures unavailable: no display-less allocator. Using protected shared memory.', flush=True)
+                print('GPU pictures not requested. Using protected shared memory.', flush=True)
                 client.wait('configured', lambda v: v['generation'] >= 2)
                 client.wait('audio-state', lambda v: v['state'] == 'configured')
                 client.wait('clock', lambda v: v['generation'] > 0)
@@ -782,7 +782,7 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
         require(prepared['protection'] == 'data-writes-denied' and prepared['media'] and
                 prepared.get('gpu_pictures') is False,
                 'Protected shared-memory media is unavailable. No weaker protection will be tried.')
-        print('GPU pictures unavailable: no display-less allocator. Using protected shared memory.', flush=True)
+        print('GPU pictures not requested. Using protected shared memory.', flush=True)
         result['prepared'] = prepared
         client.wait('configured', lambda v: v['generation'] >= 2)
         client.wait('audio-state', lambda v: v['state'] == 'configured')

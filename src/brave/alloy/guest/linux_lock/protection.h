@@ -16,7 +16,8 @@ void alloy_lock_remove_scratch(void);
 int alloy_lock_writer_paths(void);
 // Optional immutable app-selected DRM render node; never a directory or an
 // ambient environment grant. The rule pins the validated character inode.
-int alloy_lock_enforce(const char* render_node);
+// A refused render-node rule still applies the full CPU ruleset.
+int alloy_lock_enforce(const char* render_node, int* render_granted);
 int alloy_lock_preserves(int fd);
 
 #ifdef __cplusplus
@@ -43,7 +44,9 @@ struct LinuxSandboxFacts {
 // These are report values, not session policy or a second extension dispatcher.
 std::optional<std::array<std::string, 5>> LinuxProtectionFields(
     int abi, const LinuxSandboxFacts& sandbox, bool developmental_unavailable = false,
-    const std::string& render_node = {});
+    const std::string& granted_render_node = {},
+    const std::string& requested_render_node = {}, bool gpu_ready = false,
+    bool gpu_node_usable = false);
 }  // namespace alloy::guest
 #endif
 #endif

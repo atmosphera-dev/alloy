@@ -27,7 +27,7 @@ static int grant(int ruleset, const char* path, unsigned long long rights) {
 }
 
 static int grant_render_node(int ruleset, const char* path) {
-  if (!path || !*path) return 1;
+  if (!path || !*path) return 0;
   if (strncmp(path, "/dev/dri/renderD", 16)) return 0;
   int fd = open(path, O_PATH | O_CLOEXEC | O_NOFOLLOW);
   if (fd < 0) return 0;
@@ -49,7 +49,8 @@ static int grant_render_node(int ruleset, const char* path) {
   return ok;
 }
 
-int alloy_lock_enforce(const char* render_node) {
+int alloy_lock_enforce(const char* render_node, int* render_granted) {
+  *render_granted = 0;
   int abi = syscall(SYS_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
   if (abi < 3 || !alloy_lock_scratch_valid()) return 0;
   unsigned long long rights = LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE |
@@ -70,13 +71,15 @@ int alloy_lock_enforce(const char* render_node) {
       grant(ruleset, "/proc", LANDLOCK_ACCESS_FS_WRITE_FILE) &&
       grant(ruleset, "/dev/null", LANDLOCK_ACCESS_FS_WRITE_FILE) &&
       grant(ruleset, "/dev/urandom", LANDLOCK_ACCESS_FS_WRITE_FILE) &&
-      grant(ruleset, "/dev/random", LANDLOCK_ACCESS_FS_WRITE_FILE) &&
-      grant_render_node(ruleset, render_node) &&
-      !prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) &&
+      grant(ruleset, "/dev/random", LANDLOCK_ACCESS_FS_WRITE_FILE);
+  int render_rule = ok && grant_render_node(ruleset, render_node);
+  ok = ok && !prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) &&
       !syscall(SYS_landlock_restrict_self, ruleset, 0);
   close(ruleset);
   if (!ok) return 0;
   char value[32];
   snprintf(value, sizeof(value), "%d", abi);
-  return !setenv("ALLOY_GUEST_LOCK_ABI", value, 1);
+  if (setenv("ALLOY_GUEST_LOCK_ABI", value, 1)) return 0;
+  *render_granted = render_rule;
+  return 1;
 }

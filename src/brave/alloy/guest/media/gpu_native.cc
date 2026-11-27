@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #include "third_party/khronos/EGL/egl.h"
 #include "third_party/khronos/EGL/eglext.h"
@@ -32,9 +33,12 @@ class Native final : public GpuCopier {
   }
   bool Initialize(const std::string& path) {
     if (!GpuAdapterPath(path)) return false;
-    fd_.reset(open(path.c_str(), O_RDWR | O_CLOEXEC));
+    fd_.reset(open(path.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW));
     struct stat metadata = {};
-    if (!fd_.is_valid() || fstat(fd_.get(), &metadata) || !S_ISCHR(metadata.st_mode)) return false;
+    if (!fd_.is_valid() || fstat(fd_.get(), &metadata) || !S_ISCHR(metadata.st_mode) ||
+        major(metadata.st_rdev) != 226 || minor(metadata.st_rdev) < 128 ||
+        minor(metadata.st_rdev) > 255 ||
+        path != "/dev/dri/renderD" + std::to_string(minor(metadata.st_rdev))) return false;
     adapter_ = metadata.st_rdev;
     egl_library_ = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
     gbm_library_ = dlopen("libgbm.so.1", RTLD_NOW | RTLD_LOCAL);
@@ -83,6 +87,23 @@ class Native final : public GpuCopier {
     if (!renderer || strstr(reinterpret_cast<const char*>(renderer), "llvmpipe") ||
         strstr(reinterpret_cast<const char*>(renderer), "SwiftShader")) return false;
     return true;
+  }
+  bool Probe() {
+    constexpr int kSize = 16;
+    const uint64_t linear[] = {0};  // DRM_FORMAT_MOD_LINEAR
+    auto* bo = gbm_bo_create_with_modifiers2_(device_, kSize, kSize,
+        kGpuArgb8888, linear, 1, GBM_BO_USE_RENDERING);
+    if (!bo) return false;
+    GpuAllocation result;
+    bool copied = false;
+    if (gbm_bo_get_plane_count_(bo) == 1) {
+      base::ScopedFD fd(gbm_bo_get_fd_for_plane_(bo, 0));
+      copied = Copy({kSize, kSize, kGpuArgb8888, gbm_bo_get_modifier_(bo),
+          {fd.get()}, {{gbm_bo_get_stride_for_plane_(bo, 0),
+                      gbm_bo_get_offset_(bo, 0), 0}}}, &result);
+    }
+    gbm_bo_destroy_(bo);
+    return copied && ValidateGpuHandles(result);
   }
   bool Copy(const GpuSource& source, GpuAllocation* output) override {
     if (!output || !ValidateGpuSource(source)) return false;
@@ -222,5 +243,9 @@ class Native final : public GpuCopier {
 std::unique_ptr<GpuCopier> CreateNativeGpuCopier(const std::string& adapter) {
   auto result = std::make_unique<Native>();
   return result->Initialize(adapter) ? std::move(result) : nullptr;
+}
+bool ProbeNativeGpuCopier(const std::string& adapter) {
+  Native copier;
+  return copier.Initialize(adapter) && copier.Probe();
 }
 }  // namespace alloy::guest::media

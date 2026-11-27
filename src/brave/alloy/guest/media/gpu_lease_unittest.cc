@@ -79,16 +79,20 @@ TEST(GuestGpuLease, RetainedNativeBufferDoesNotDependOnParentFrameOrSessionLifet
   EXPECT_EQ(0, memcmp(pixels.data(), "owned-pixels-1234", 16));
   buffer = nullptr; EXPECT_EQ(1, released);
 }
-TEST(GuestGpuSettings, ExplicitAdapterPrivateDisplayAndUnchangedProtection) {
+TEST(GuestGpuSettings, ExplicitAdapterWithoutDisplayAndUnchangedProtection) {
   const char* hash = cef_api_hash(CEF_API_VERSION, 0); ASSERT_NE(nullptr, hash);
   auto settings = AlloyCreateGuestGpuSettings("memory", "keep", "data-writes-denied", false, "",
-      "/dev/dri/renderD128", "/run/user/1000/alloy-private-wayland", true);
+      "/dev/dri/renderD128", "", true);
   ASSERT_NE(nullptr, settings); EXPECT_TRUE(settings->UsesGpuFrames());
   EXPECT_EQ("data-writes-denied", settings->GetRequiredProtection().ToString());
   EXPECT_FALSE(settings->AllowsDevelopmentalUnavailable());
   EXPECT_EQ("/dev/dri/renderD128", settings->GetGpuAdapter().ToString());
   EXPECT_EQ(nullptr, AlloyCreateGuestGpuSettings("memory", "keep", "data-writes-denied", false, "", "", "/run/wayland", true));
-  EXPECT_EQ(nullptr, AlloyCreateGuestGpuSettings("memory", "keep", "data-writes-denied", false, "", "/dev/dri/renderD128", "", true));
+  auto legacy = AlloyCreateGuestGpuSettings("memory", "keep", "data-writes-denied", false, "",
+      "/dev/dri/renderD128", "/run/user/1000/alloy-private-wayland", true);
+  ASSERT_NE(nullptr, legacy);
+  EXPECT_TRUE(legacy->UsesGpuFrames());
+  EXPECT_EQ(settings->GetGpuAdapter().ToString(), legacy->GetGpuAdapter().ToString());
   EXPECT_EQ(nullptr, AlloyCreateGuestGpuSettings("memory", "keep", "data-writes-denied", false, "", "/dev/dri/card0", "/run/wayland", true));
   auto cpu = AlloyCreateGuestSettings("memory", "keep", "data-writes-denied", false, "");
   ASSERT_NE(nullptr, cpu); EXPECT_TRUE(cpu->GetGpuAdapter().empty()); EXPECT_FALSE(cpu->UsesGpuFrames());

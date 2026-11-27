@@ -35,7 +35,11 @@ class Page(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def probe(out, evidence, node):
+def probe(out, evidence, node, unusable):
+    if node and not unusable:
+        assert not os.path.lexists(node), f'refusal case requires an absent render node: {node}'
+    if unusable:
+        assert node and Path(node).is_char_device(), f'not an existing DRM device: {node}'
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='b1-')))
         listeners = {}
@@ -51,10 +55,11 @@ def probe(out, evidence, node):
             pairs.append(first)
         app = dict(WAYLAND_DISPLAY=str(root / 'wayland'), XDG_RUNTIME_DIR=str(root),
                    DISPLAY=':88', WAYLAND_SOCKET=str(pairs[0].fileno()),
-                   XAUTHORITY=str(root / 'x'), DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(root / 'bus'))
+                   XAUTHORITY=str(root / 'x'), DBUS_SESSION_BUS_ADDRESS='unix:path=' + str(root / 'bus'),
+                   DBUS_SYSTEM_BUS_ADDRESS='unix:path=' + str(root / 'bus'), XDG_SESSION_TYPE='wayland')
         fds = tuple(s.fileno() for s in pairs)
         handles = {os.readlink(f'/proc/self/fd/{fd}') for fd in fds}
-        client = Client(out, evidence, arguments=['--gpu-adapter', node, '--gpu-display', app['WAYLAND_DISPLAY']],
+        client = Client(out, evidence, arguments=(['--gpu-adapter', node] if node else []),
                         launch_environment=app, pass_fds=fds)
         stack.callback(client.dispose)
         assert all(entries(client.process.pid).get(k) == v for k, v in app.items()), 'app inputs missing'
@@ -78,7 +83,21 @@ def probe(out, evidence, node):
             client.pump(.1)
         prepared = client.wait('prepared')
         assert prepared['protection'] == 'data-writes-denied', prepared
-        assert 'GPU pictures unavailable: no display-less allocator' in prepared['limits'], prepared
+        limits = json.loads(prepared['limits'])
+        refusal = limits['gpu_pictures']
+        if unusable:
+            # The node can fail to open after the grant (e.g. DAC), or open
+            # without supporting the allocator. Neither may publish GPU.
+            assert refusal in ('GPU pictures unavailable: selected render node unavailable',
+                               'GPU pictures unavailable: display-less allocator or capture failed'), prepared
+        else:
+            assert refusal == ('GPU pictures unavailable: selected render node unavailable' if node else
+                               'GPU pictures not requested'), prepared
+        assert limits.get('requested_render_node') == node, prepared
+        if unusable:
+            assert limits['render_device_exception'].startswith(node + ' WRITE_FILE;'), prepared
+        else:
+            assert 'render_device_exception' not in limits, prepared
         assert prepared['gpu_pictures'] is False and prepared['media'], prepared
         assert client.wait('load', lambda v: v['status'] == 200)
         assert client.wait('frame', lambda v: v['document'] > 0)['gpu'] is False
@@ -91,7 +110,11 @@ def probe(out, evidence, node):
             for row in owned.members:
                 pid = row['pid']
                 env = entries(pid)
-                assert not (set(app) - {'XDG_RUNTIME_DIR'}).intersection(env), (row, set(app).intersection(env))
+                assert not (set(app) - {'XDG_RUNTIME_DIR', 'DBUS_SYSTEM_BUS_ADDRESS'}).intersection(env), (
+                    row, set(app).intersection(env))
+                # The managed-writer policy sets a private disabled sentinel;
+                # do not confuse it with inheriting the app's bus endpoint.
+                assert env.get('DBUS_SYSTEM_BUS_ADDRESS', 'disabled:') == 'disabled:', row
                 runtime = env.get('XDG_RUNTIME_DIR', '')
                 assert not runtime or runtime.startswith('/dev/shm/'), (row, runtime)
                 observed = subprocess.check_output(['sudo', '-n', 'ls', '-1l', f'/proc/{pid}/fd'], text=True)
@@ -108,10 +131,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--evidence', type=Path, required=True)
-    parser.add_argument('--render-node', default='/dev/dri/renderD128')
+    parser.add_argument('--render-node', default='/dev/dri/renderD255',
+                        help='absent render node for the explicit GPU-refusal case')
+    parser.add_argument('--cpu', action='store_true', help='request no GPU at all')
+    parser.add_argument('--unusable', action='store_true', help='node exists but cannot allocate native pixmaps')
     args = parser.parse_args()
     assert socket.gethostname() == 'alloy-gm-m4', 'run only on the assigned cloud guest'
-    probe(args.out.resolve(), args.evidence, args.render_node)
+    assert not (args.cpu and args.unusable)
+    probe(args.out.resolve(), args.evidence, None if args.cpu else args.render_node, args.unusable)
     print('GUEST_DESKTOP_ISOLATION_PASS')
 
 

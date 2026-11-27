@@ -116,6 +116,7 @@ class CapabilitiesImpl final : public AlloyGuestCapabilities {
   explicit CapabilitiesImpl(uint64_t features) : features_(features) {}
   bool IsAvailable(const CefString& feature) override {
     auto name = feature.ToString();
+    if (name == "gpu_pictures") return (features_ & kGpuPicturesCapability) != 0;
     for (size_t index = 0; index < kFeatureNames.size(); ++index)
       if (name == kFeatureNames[index])
         return (features_ & (uint64_t{1} << index)) != 0;
@@ -678,7 +679,8 @@ class SessionImpl final : public AlloyGuestSession {
       uint64_t features = 0;
       auto parsed = std::from_chars(fields[8].data(), fields[8].data() + fields[8].size(), features);
       if (parsed.ec != std::errc() || parsed.ptr != fields[8].data() + fields[8].size() ||
-          (features & ~kKnownFeatures))
+          (features & ~(kKnownFeatures | kGpuPicturesCapability)) ||
+          ((features & kGpuPicturesCapability) && !settings_.gpu_frames))
         return false;
       report.bootstrap_before_engine = true;
       report.inherited_handles_closed = true;
@@ -786,7 +788,8 @@ class SessionImpl final : public AlloyGuestSession {
     if (!core_->IsClosing()) {
       outcome = StartSupervisor(&child, &unavailable,
           [&](Supervisor* value) { return core_->InstallCustody(value); },
-          settings_.developmental && settings_.required == Protection::kUnavailable);
+          settings_.developmental && settings_.required == Protection::kUnavailable,
+          settings_.gpu_frames ? settings_.gpu_adapter : std::string());
     }
     bool launched = outcome == LaunchOutcome::kReady && core_->Admit();
     if (outcome == LaunchOutcome::kUnavailable && !core_->IsClosing()) {
@@ -810,9 +813,8 @@ class SessionImpl final : public AlloyGuestSession {
       launched = PackFields({BuildIdentity(), ApiIdentity(), settings_.mode,
                              settings_.network, ProtectionName(settings_.required),
                              settings_.developmental ? "1" : "0", settings_.data_directory,
-                             // GPU configuration is disabled until there is a
-                             // display-less allocator; these slots are reserved.
-                             std::to_string(kKnownFeatures), "", "", "0"},
+                             std::to_string(kKnownFeatures), settings_.gpu_adapter,
+                             "", settings_.gpu_frames ? "1" : "0"},
                             &hello.payload);
       outgoing.push_back({std::move(hello), {}});
     }

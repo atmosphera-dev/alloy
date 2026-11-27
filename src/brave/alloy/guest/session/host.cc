@@ -582,10 +582,18 @@ class HostApp final : public CefApp, public CefBrowserProcessHandler {
   void OnContextInitialized() override { *ready_ = true; }
   void OnBeforeCommandLineProcessing(const CefString& process,
                                       CefRefPtr<CefCommandLine> command) override {
-    // No guest display service. Shared-memory OSR uses the existing CPU route.
+    // No guest display service. The GPU child uses the same selected node.
     command->AppendSwitchWithValue("ozone-platform", "headless");
-    command->AppendSwitchWithValue("use-gl", "angle");
-    command->AppendSwitchWithValue("use-angle", "swiftshader");
+    if (settings_.gpu_frames) {
+      command->AppendSwitchWithValue("use-gl", "egl");
+      command->AppendSwitchWithValue("alloy-headless-render-node", settings_.gpu_adapter);
+      command->AppendSwitch("enable-native-gpu-memory-buffers");
+      command->AppendSwitch("disable-accelerated-video-decode");
+      command->AppendSwitch("disable-accelerated-video-encode");
+    } else {
+      command->AppendSwitchWithValue("use-gl", "angle");
+      command->AppendSwitchWithValue("use-angle", "swiftshader");
+    }
     command->AppendSwitch("disable-breakpad");
     // Brave disables this native web API by default. The dedicated guest has
     // app-owned external-file adapters; ordinary in-process apps stay unchanged.
@@ -642,21 +650,25 @@ int RunBrowser(const CefMainArgs& args) {
   settings.network = fields[3];
   settings.developmental = fields[5] == "1";
   settings.data_directory = fields[6];
+  settings.gpu_adapter = fields[8];
+  settings.gpu_frames = fields[10] == "1";
   uint64_t supported_features = 0;
-  if ((fields[5] != "0" && fields[5] != "1") || !fields[8].empty() ||
-      !fields[9].empty() || fields[10] != "0" ||
+  if ((fields[5] != "0" && fields[5] != "1") ||
+      !fields[9].empty() || (fields[10] != "0" && fields[10] != "1") ||
       !ParseProtection(fields[4], &settings.required) || !ValidateSettings(settings) ||
       !base::StringToUint64(fields[7], &supported_features) ||
       (supported_features & ~kKnownFeatures))
     return 125;
   struct alloy_guest_bootstrap_facts facts = {};
   const bool developmental = settings.developmental && settings.required == Protection::kUnavailable;
+  const std::string requested_node = settings.gpu_frames ? settings.gpu_adapter : std::string();
   if (pread(ALLOY_GUEST_FACTS_FD, &facts, sizeof(facts), 0) != sizeof(facts) ||
       facts.magic != ALLOY_GUEST_FACTS_MAGIC || facts.process != getpid() ||
       !facts.before_engine || !facts.handles_closed ||
       facts.developmental_unavailable != static_cast<unsigned int>(developmental) ||
       strnlen(facts.gpu_adapter, sizeof(facts.gpu_adapter)) == sizeof(facts.gpu_adapter) ||
-      settings.gpu_adapter != facts.gpu_adapter ||
+      requested_node != facts.gpu_adapter || facts.gpu_granted > 1 ||
+      (facts.gpu_granted && (developmental || requested_node.empty())) ||
       fcntl(ALLOY_GUEST_LIVENESS_FD, F_GETOWN) != getpid())
     return 125;
   const char* scratch = getenv("ALLOY_GUEST_CEF_ROOT");
@@ -668,6 +680,9 @@ int RunBrowser(const CefMainArgs& args) {
     return 125;
   const std::string unavailable = LinuxUserNamespaceUnavailableReason();
   if (!unavailable.empty()) return UnavailableBrowser(peer, unavailable);
+  const bool node_usable = !requested_node.empty() &&
+      (facts.gpu_granted || developmental) && !access(requested_node.c_str(), R_OK | W_OK);
+  settings.gpu_frames = node_usable && media::ProbeNativeGpuCopier(requested_node);
   CefSettings cef_settings;
   cef_settings.windowless_rendering_enabled = true;
   cef_settings.log_severity = LOGSEVERITY_DISABLE;
@@ -757,7 +772,9 @@ int RunBrowser(const CefMainArgs& args) {
   CefRefPtr<LinuxSandboxPreflight> preflight;
   bool prepared_queued = false;
   bool prepared_delivered = false;
-  auto gpu_epoch = std::make_unique<GpuEpoch>([&views] {
+  bool gpu_crashed_before_prepared = false;
+  auto gpu_epoch = std::make_unique<GpuEpoch>([&views, &prepared_queued, &gpu_crashed_before_prepared] {
+    if (!prepared_queued) gpu_crashed_before_prepared = true;
     for (auto& [id, view] : views)
       view->StreamLost(false);
   });
@@ -863,13 +880,17 @@ int RunBrowser(const CefMainArgs& args) {
     }
     if (!closing && *context_ready && !preflight) {
       preflight = new LinuxSandboxPreflight;
-      if (!preflight->Start(context)) {
+      if (!preflight->Start(context, settings.gpu_frames ? requested_node : std::string())) {
         failed = true;
         close();
       }
     }
     if (!closing && preflight && preflight->done() && !prepared_queued) {
-      auto protection = LinuxProtectionFields(abi, preflight->facts(), developmental, settings.gpu_adapter);
+      settings.gpu_frames = preflight->gpu_ready() && !gpu_crashed_before_prepared;
+      auto protection = LinuxProtectionFields(abi, preflight->facts(), developmental,
+          facts.gpu_granted ? requested_node : std::string(), requested_node,
+          settings.gpu_frames, node_usable);
+      if (settings.gpu_frames) features |= kGpuPicturesCapability;
       if (!protection || !PackFields({(*protection)[0], (*protection)[1], (*protection)[2],
               (*protection)[3], (*protection)[4], "1", "1", "1", std::to_string(features)},
               &prepared.payload) || !session.Prepared(report)) {

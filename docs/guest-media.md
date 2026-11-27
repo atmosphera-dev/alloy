@@ -6,21 +6,19 @@
 extension dispatch and inherited resource lane. It is not another session,
 transport or request-context owner. The `media` feature currently means PCM
 and source timing. GPU pictures use M3's same stream/resource/release route,
-not another media session. Native GPU acceptance remains pending; fake-backend
-CPU tests do not establish hardware or normal-video 1080p60 performance.
+not another media session. Fake-backend CPU tests do not establish hardware
+performance or normal-video 1080p60 performance.
 
 ## Optional Linux GPU pictures
 
-GPU picture requests are currently declined: the pinned headless Ozone
-allocator cannot export native pixmaps. `OnPrepared` reports
-`IsAvailable("gpu_pictures") == false` and `GPU pictures unavailable: no
-display-less allocator`. An app can accept the existing CPU shared-memory
-picture path under the same protection, or decline. No render node is granted.
-The legacy `gpu_display` parameter is ignored. Only the app presenter connects
-to Wayland; the guest gets no desktop display service.
-
-The lease API below describes the native transport for when it is available;
-it does not imply present availability.
+An app can request GPU pictures with an explicit Linux DRM render node.
+Headless Ozone uses GBM to allocate DMA-BUFs on that node and uses surfaceless
+EGL to render and import them. `OnPrepared` reports `IsAvailable("gpu_pictures")`
+only after a private accelerated frame has been copied and fenced. If the
+node, allocator, or capture is unavailable, the report says why and the app
+can accept shared-memory CPU pictures under the same protection, or decline.
+The legacy `gpu_display` parameter is ignored and can be empty. Only an app
+presenter can connect to Wayland; the guest receives no desktop display service.
 
 Call the same stream Start/Configure methods with app-selected slot/byte credits.
 For a GPU frame, `GetGpuBuffer()` returns a separately retainable counted lease.
@@ -237,7 +235,7 @@ resets IDs or timestamps. See `tools/guest_test_support/media/ark-instructions.m
 Expected fixture HTTP connection resets and broken pipes are silent; other
 request errors go to the stage's `fixture-errors.log`, not the terminal.
 
-With `--gpu-adapter <render-node> --gpu-display <private-socket>`, the test app
+With `--gpu-adapter <render-node>`, the test app
 imports the public dma-buf lease through system EGL/GBM, checks the adapter,
 waits its acquire sync_file and registers a real release sync_file. An explicit
 app-owned readback creates immutable BGRA snapshot bytes shared by the virtual

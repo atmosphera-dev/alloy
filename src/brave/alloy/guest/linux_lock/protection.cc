@@ -81,7 +81,8 @@ std::string LinuxUserNamespaceUnavailableReason() {
 
 std::optional<std::array<std::string, 5>> LinuxProtectionFields(
     int abi, const LinuxSandboxFacts& sandbox, bool developmental_unavailable,
-    const std::string& render_node) {
+    const std::string& render_node, const std::string& requested_render_node,
+    bool gpu_ready, bool gpu_node_usable) {
   if ((developmental_unavailable ? abi != 0 : abi < 3) ||
       !sandbox.observed || !sandbox.browser_nnp ||
       !sandbox.renderer_nnp || sandbox.renderer_seccomp != 2 ||
@@ -131,7 +132,14 @@ std::optional<std::array<std::string, 5>> LinuxProtectionFields(
   limits.Set("process_isolation", "not-isolated-from-other-same-user-processes-for-ambient-IPC; PID/procfs-view-and-POSIX-session-are-private; not-a-distinct-host-UID; non-process-procfs-controls-not-virtualized");
   limits.Set("device_exceptions", developmental_unavailable ? "not-restricted" : "/dev/null,/dev/random,/dev/urandom WRITE_FILE");
   limits.Set("desktop_handoff", "no app display or session bus environment, endpoint or descriptor");
-  limits.Set("gpu_pictures", "GPU pictures unavailable: no display-less allocator");
+  if (requested_render_node.empty()) {
+    limits.Set("gpu_pictures", "GPU pictures not requested");
+  } else {
+    limits.Set("requested_render_node", requested_render_node);
+    limits.Set("gpu_pictures", gpu_ready ? "GPU pictures available: display-less DMA-BUF"
+        : gpu_node_usable ? "GPU pictures unavailable: display-less allocator or capture failed"
+                          : "GPU pictures unavailable: selected render node unavailable");
+  }
   if (!developmental_unavailable && !render_node.empty()) {
     limits.Set("render_device_exception", render_node + " WRITE_FILE; app-selected DRM render inode only; no truncate/create/remove");
   }

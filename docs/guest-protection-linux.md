@@ -80,10 +80,13 @@ namespace-local CAP_SYS_ADMIN to create child PID namespaces. Renderers drop
 capabilities and use seccomp. This is not host-root privilege or a claim that
 every role has a renderer's seccomp/capability state.
 
-Device writes are granted only to `/dev/null`, `/dev/random` and `/dev/urandom`.
-No GPU session currently gets a device exception: PREPARED reports `GPU
-pictures unavailable: no display-less allocator`. The app can accept CPU
-shared-memory pictures without changing its requested protection. Creating
+Device writes are granted to `/dev/null`, `/dev/random`, and `/dev/urandom`.
+For a GPU request, the bootstrap can additionally grant WRITE_FILE on the one
+app-selected DRM render inode, not its parent, a primary node, or any other
+render node. PREPARED distinguishes the requested path, any device exception
+actually installed, and whether GPU picture capture succeeded. If the grant
+cannot be made, the ordinary CPU Landlock rules still apply. The app can accept
+CPU shared-memory pictures without changing its requested protection. Creating
 block/character devices is refused even in RAM.
 Landlock does not refuse chmod, utime, xattrs or atime updates, revoke existing
 writable FDs/mappings, provide read secrecy or enforce an ambient IPC firewall.

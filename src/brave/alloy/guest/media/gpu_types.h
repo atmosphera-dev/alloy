@@ -52,5 +52,6 @@ class GpuCopier {
   virtual bool Copy(const GpuSource& source, GpuAllocation* output) = 0;
 };
 std::unique_ptr<GpuCopier> CreateNativeGpuCopier(const std::string& adapter);
+bool ProbeNativeGpuCopier(const std::string& adapter);
 }  // namespace alloy::guest::media
 #endif

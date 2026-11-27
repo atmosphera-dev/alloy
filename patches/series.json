@@ -1089,6 +1089,11 @@
       "stage": "after-prune"
     },
     {
+      "patch": "chromium/0151-guest-headless-gbm.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
       "patch": "chromium/0160-guest-clipboard.patch",
       "root": ".",
       "stage": "after-prune"

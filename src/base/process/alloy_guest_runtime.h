@@ -49,6 +49,7 @@ struct alloy_guest_bootstrap_facts {
   unsigned int inherited_nnp;
   unsigned int owns_browser_control;
   unsigned int developmental_unavailable;
+  unsigned int gpu_granted;
   // Exact immutable launch selection, sealed before loading libcef. Empty for
   // CPU sessions. The browser must match it against its Hello settings.
   char gpu_adapter[32];

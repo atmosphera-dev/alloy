@@ -1,0 +1,614 @@
+diff --git a/content/browser/gpu/gpu_process_host.cc b/content/browser/gpu/gpu_process_host.cc
+index deb077f..d13caee 100644
+--- a/content/browser/gpu/gpu_process_host.cc
++++ b/content/browser/gpu/gpu_process_host.cc
+@@ -321,6 +321,9 @@ static const char* const kSwitchNames[] = {
+     switches::kOzoneDumpFile,
+     switches::kEnableNativeGpuMemoryBuffers,
+     switches::kRenderNodeOverride,
++#if BUILDFLAG(IS_LINUX)
++    "alloy-headless-render-node",
++#endif
+ #endif
+ #if BUILDFLAG(IS_LINUX)
+     switches::kX11Display,
+diff --git a/ui/ozone/platform/headless/BUILD.gn b/ui/ozone/platform/headless/BUILD.gn
+index dc07e2b..69712f6 100644
+--- a/ui/ozone/platform/headless/BUILD.gn
++++ b/ui/ozone/platform/headless/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("//gpu/vulkan/features.gni")
++import("//testing/test.gni")
+ 
+ visibility = [ "//ui/ozone/*" ]
+ 
+@@ -49,6 +50,17 @@ source_set("headless") {
+     deps += [ "//ui/base/ime/fuchsia" ]
+   }
+ 
++  if (is_linux) {
++    deps += [
++      "//build/config/linux/libdrm",
++      "//third_party/minigbm",
++      "//ui/gfx:memory_buffer",
++      "//ui/gfx/linux:drm",
++      "//ui/gfx/linux:gbm",
++      "//ui/ozone:native_pixmap_usage",
++    ]
++  }
++
+   if (enable_vulkan && (is_linux || is_fuchsia)) {
+     sources += [
+       "vulkan_implementation_headless.cc",
+@@ -74,3 +86,23 @@ source_set("headless_unittests") {
+     "//ui/ozone:test_support",
+   ]
+ }
++
++if (is_linux) {
++  # Run apart from ozone_unittests: this exercises GPU-only initialization
++  # with its own process-global Ozone instance and explicit render-node input.
++  test("headless_gbm_unittests") {
++    sources = [ "headless_gbm_unittest.cc" ]
++    deps = [
++      ":headless",
++      "//base",
++      "//base/test:run_all_unittests",
++      "//base/test:test_support",
++      "//components/viz/common/resources:shared_image_format",
++      "//testing/gtest",
++      "//ui/gfx",
++      "//ui/gfx:memory_buffer",
++      "//ui/gfx/geometry",
++      "//ui/ozone",
++    ]
++  }
++}
+diff --git a/ui/ozone/platform/headless/client_native_pixmap_factory_headless.cc b/ui/ozone/platform/headless/client_native_pixmap_factory_headless.cc
+index 1204716..4263f60 100644
+--- a/ui/ozone/platform/headless/client_native_pixmap_factory_headless.cc
++++ b/ui/ozone/platform/headless/client_native_pixmap_factory_headless.cc
+@@ -6,9 +6,60 @@
+ 
+ #include "ui/ozone/common/stub_client_native_pixmap_factory.h"
+ 
++#include "build/build_config.h"
++#if BUILDFLAG(IS_LINUX)
++#include <algorithm>
++#include <memory>
++#include <utility>
++
++#include "base/command_line.h"
++#include "base/numerics/safe_conversions.h"
++#include "components/viz/common/resources/shared_image_format.h"
++#include "ui/gfx/client_native_pixmap.h"
++#include "ui/gfx/client_native_pixmap_factory.h"
++#include "ui/gfx/geometry/size.h"
++#include "ui/gfx/linux/client_native_pixmap_factory_dmabuf.h"
++#include "ui/gfx/native_pixmap_handle.h"
++#include "ui/ozone/platform/headless/headless_surface_factory.h"
++#endif
++
+ namespace ui {
++#if BUILDFLAG(IS_LINUX)
++namespace {
++
++class HeadlessDmaBufFactory final : public gfx::ClientNativePixmapFactory {
++ public:
++  std::unique_ptr<gfx::ClientNativePixmap> ImportFromHandle(
++      gfx::NativePixmapHandle handle,
++      const gfx::Size& size,
++      viz::SharedImageFormat format,
++      gfx::BufferUsage usage) override {
++    // The upstream factory assumes nonempty planes and the opaque GPU_READ
++    // path does not validate their descriptors or stride at all.
++    if (size.IsEmpty() || handle.planes.empty() || handle.planes.size() > 4 ||
++        handle.planes.size() < static_cast<size_t>(format.NumberOfPlanes()) ||
++        !std::ranges::all_of(handle.planes, [](const auto& plane) {
++          return plane.fd.is_valid() && plane.stride && plane.size &&
++                 base::IsValueInRangeForNumericType<int>(plane.stride);
++        })) {
++      return nullptr;
++    }
++    return dmabuf_->ImportFromHandle(std::move(handle), size, format, usage);
++  }
++
++ private:
++  const std::unique_ptr<gfx::ClientNativePixmapFactory> dmabuf_{
++      gfx::CreateClientNativePixmapFactoryDmabuf()};
++};
++
++}  // namespace
++#endif
+ 
+ gfx::ClientNativePixmapFactory* CreateClientNativePixmapFactoryHeadless() {
++#if BUILDFLAG(IS_LINUX)
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(kHeadlessRenderNode))
++    return new HeadlessDmaBufFactory;
++#endif
+   return CreateStubClientNativePixmapFactory();
+ }
+ 
+diff --git a/ui/ozone/platform/headless/headless_gbm_unittest.cc b/ui/ozone/platform/headless/headless_gbm_unittest.cc
+new file mode 100644
+index 0000000..b503ecb
+--- /dev/null
++++ b/ui/ozone/platform/headless/headless_gbm_unittest.cc
+@@ -0,0 +1,81 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include <stdlib.h>
++
++#include <memory>
++#include <optional>
++#include <utility>
++
++#include "base/command_line.h"
++#include "base/files/scoped_file.h"
++#include "base/test/scoped_command_line.h"
++#include "components/viz/common/resources/shared_image_format.h"
++#include "testing/gtest/include/gtest/gtest.h"
++#include "ui/gfx/buffer_types.h"
++#include "ui/gfx/client_native_pixmap.h"
++#include "ui/gfx/client_native_pixmap_factory.h"
++#include "ui/gfx/geometry/size.h"
++#include "ui/gfx/native_pixmap.h"
++#include "ui/gfx/native_pixmap_handle.h"
++#include "ui/ozone/platform/headless/client_native_pixmap_factory_headless.h"
++#include "ui/ozone/platform/headless/headless_surface_factory.h"
++#include "ui/ozone/public/ozone_platform.h"
++#include "ui/ozone/public/ozone_switches.h"
++
++namespace ui {
++namespace {
++
++constexpr auto kFormat = viz::SinglePlaneFormat::kBGRA_8888;
++constexpr gfx::Size kSize(16, 16);
++
++TEST(HeadlessGbmTest, OffByDefaultKeepsTestPixmap) {
++  HeadlessSurfaceFactory factory{base::FilePath()};
++  auto pixmap = factory.CreateNativePixmap(gfx::kNullAcceleratedWidget, nullptr,
++                                          kSize, kFormat,
++                                          gfx::BufferUsage::GPU_READ,
++                                          std::nullopt);
++  ASSERT_TRUE(pixmap);
++  EXPECT_FALSE(pixmap->AreDmaBufFdsValid());
++}
++
++TEST(HeadlessGbmTest, WrongNodeCannotAllocateNativePixmap) {
++  base::test::ScopedCommandLine command;
++  command.GetProcessCommandLine()->AppendSwitchASCII(switches::kOzonePlatform,
++                                                     "headless");
++  command.GetProcessCommandLine()->AppendSwitchASCII(
++      "alloy-headless-render-node", "/dev/null");
++  OzonePlatform::InitializeForGPU({});
++  auto* ozone = OzonePlatform::GetInstance();
++  EXPECT_FALSE(ozone->GetPlatformRuntimeProperties().supports_native_pixmaps);
++  EXPECT_FALSE(ozone->GetSurfaceFactoryOzone()->CreateNativePixmap(
++      gfx::kNullAcceleratedWidget, nullptr, kSize, kFormat,
++      gfx::BufferUsage::GPU_READ, std::nullopt));
++}
++
++TEST(HeadlessGbmTest, ClientRejectsEmptyAndInvalidPlanes) {
++  // The stock stub aborts; distinguish that from the real importer's refusal.
++  EXPECT_EXIT(
++      {
++        base::test::ScopedCommandLine command;
++        command.GetProcessCommandLine()->AppendSwitchASCII(
++            "alloy-headless-render-node", "/dev/null");
++        std::unique_ptr<gfx::ClientNativePixmapFactory> factory(
++            CreateClientNativePixmapFactoryHeadless());
++        if (factory->ImportFromHandle({}, kSize, kFormat,
++                                      gfx::BufferUsage::GPU_READ)) {
++          _Exit(1);
++        }
++        gfx::NativePixmapHandle invalid;
++        invalid.planes.emplace_back(64, 0, 1024, base::ScopedFD());
++        _Exit(factory->ImportFromHandle(std::move(invalid), kSize, kFormat,
++                                        gfx::BufferUsage::GPU_READ)
++                  ? 2
++                  : 0);
++      },
++      ::testing::ExitedWithCode(0), "");
++}
++
++}  // namespace
++}  // namespace ui
+diff --git a/ui/ozone/platform/headless/headless_surface_factory.cc b/ui/ozone/platform/headless/headless_surface_factory.cc
+index cba1102..2d065df 100644
+--- a/ui/ozone/platform/headless/headless_surface_factory.cc
++++ b/ui/ozone/platform/headless/headless_surface_factory.cc
+@@ -26,6 +26,7 @@
+ #include "ui/gfx/codec/png_codec.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+ #include "ui/gfx/native_pixmap.h"
++#include "ui/gfx/native_pixmap_handle.h"
+ #include "ui/gfx/vsync_provider.h"
+ #include "ui/gl/gl_surface_egl.h"
+ #include "ui/ozone/common/egl_util.h"
+@@ -35,6 +36,23 @@
+ #include "ui/ozone/platform/headless/headless_window_manager.h"
+ #include "ui/ozone/public/surface_ozone_canvas.h"
+ 
++#if BUILDFLAG(IS_LINUX)
++#include <fcntl.h>
++#include <xf86drm.h>
++
++#include "base/files/scoped_file.h"
++#include "base/numerics/safe_conversions.h"
++#include "base/posix/eintr_wrapper.h"
++#include "ui/gfx/linux/drm_util_linux.h"
++#include "ui/gfx/linux/gbm_buffer.h"
++#include "ui/gfx/linux/gbm_util.h"
++#include "ui/gfx/linux/gbm_wrapper.h"
++#include "ui/gfx/linux/native_pixmap_dmabuf.h"
++#include "ui/gl/gl_bindings.h"
++#include "ui/ozone/common/native_pixmap_egl_binding.h"
++#include "ui/ozone/public/native_pixmap_usage_utils.h"
++#endif
++
+ #if BUILDFLAG(ENABLE_VULKAN) && (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_FUCHSIA))
+ #include "ui/ozone/platform/headless/vulkan_implementation_headless.h"
+ #endif
+@@ -177,6 +195,8 @@ class TestPixmap : public gfx::NativePixmap {
+   viz::SharedImageFormat format_;
+ };
+ 
++}  // namespace
++
+ class GLOzoneEGLHeadless : public GLOzoneEGL {
+  public:
+   GLOzoneEGLHeadless(const base::FilePath& base_path) : base_path_(base_path) {}
+@@ -186,6 +206,106 @@ class GLOzoneEGLHeadless : public GLOzoneEGL {
+ 
+   ~GLOzoneEGLHeadless() override = default;
+ 
++#if BUILDFLAG(IS_LINUX)
++  void InitializeRenderNode(const base::FilePath& path) {
++    render_node_requested_ = true;
++    // Like Wayland, open the render node before starting the GPU sandbox,
++    // and keep the fd alive for the GBM device. Never discover another node.
++    base::ScopedFD fd(HANDLE_EINTR(
++        open(path.value().c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW)));
++    if (!fd.is_valid()) {
++      PLOG(ERROR) << "Headless GBM could not open " << path;
++      return;
++    }
++    if (drmGetNodeTypeFromFd(fd.get()) != DRM_NODE_RENDER) {
++      LOG(ERROR) << "Headless GBM refused non-render node " << path;
++      return;
++    }
++    struct gbm_device* device = gbm_create_device(fd.get());
++    if (!device) {
++      LOG(ERROR) << "Headless GBM could not initialize " << path;
++      return;
++    }
++    auto gbm = WrapGbmDevice(device);
++    // A render fd and a GBM device can exist without a working allocator
++    // (e.g. a non-accelerated virtio node). Test an actual export.
++    auto buffer = gbm->CreateBuffer(GBM_FORMAT_ARGB8888, gfx::Size(16, 16),
++                                    GBM_BO_USE_RENDERING | GBM_BO_USE_LINEAR);
++    if (!buffer || !buffer->AreFdsValid())
++      return;
++    auto handle = buffer->ExportHandle();
++    if (handle.planes.size() != 1 || !handle.planes[0].fd.is_valid() ||
++        !gfx::CanFitImageForSizeAndFormat(handle, gfx::Size(16, 16),
++                                        viz::SinglePlaneFormat::kBGRA_8888,
++                                        /*assume_single_memory_object=*/false)) {
++      return;
++    }
++    drm_fd_ = std::move(fd);
++    native_display_ = gl::EGLDisplayPlatform(
++        reinterpret_cast<EGLNativeDisplayType>(device), EGL_PLATFORM_GBM_KHR);
++    gbm_device_ = std::move(gbm);
++    probe_handle_ = std::move(handle);
++  }
++
++  bool render_node_requested() const { return render_node_requested_; }
++  GbmDevice* gbm_device() const { return gbm_device_.get(); }
++
++  gl::GLDisplay* InitializeGLOneOffPlatform(
++      bool supports_angle, std::vector<gl::DisplayType> init_displays,
++      gl::GpuPreference gpu_preference) override {
++    auto* result = GLOzoneEGL::InitializeGLOneOffPlatform(
++        supports_angle, std::move(init_displays), gpu_preference);
++    if (!result || !gbm_device_ || supports_angle || imports_dmabuf_)
++      return result;
++    auto* egl = result->GetAs<gl::GLDisplayEGL>();
++    const auto& plane = probe_handle_.planes.front();
++    if (!egl->IsEGLSurfacelessContextSupported() ||
++        !egl->ext->b_EGL_EXT_image_dma_buf_import ||
++        !base::IsValueInRangeForNumericType<EGLint>(plane.offset)) {
++      return result;
++    }
++    const EGLint attributes[] = {
++        EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_LINUX_DRM_FOURCC_EXT,
++        GBM_FORMAT_ARGB8888, EGL_DMA_BUF_PLANE0_FD_EXT, plane.fd.get(),
++        EGL_DMA_BUF_PLANE0_OFFSET_EXT, static_cast<EGLint>(plane.offset),
++        EGL_DMA_BUF_PLANE0_PITCH_EXT, static_cast<EGLint>(plane.stride),
++        EGL_NONE};
++    EGLImageKHR image = eglCreateImageKHR(egl->GetDisplay(), EGL_NO_CONTEXT,
++                                         EGL_LINUX_DMA_BUF_EXT, nullptr,
++                                         attributes);
++    if (image != EGL_NO_IMAGE_KHR) {
++      eglDestroyImageKHR(egl->GetDisplay(), image);
++      imports_dmabuf_ = true;
++    }
++    return result;
++  }
++
++  void ShutdownGL(gl::GLDisplay* display) override {
++    imports_dmabuf_ = false;
++    GLOzoneEGL::ShutdownGL(display);
++  }
++
++  bool CanImportNativePixmap(viz::SharedImageFormat format) override {
++    return imports_dmabuf_ &&
++           NativePixmapEGLBinding::IsSharedImageFormatSupported(format);
++  }
++
++  std::unique_ptr<NativePixmapGLBinding> ImportNativePixmap(
++      scoped_refptr<gfx::NativePixmap> pixmap,
++      viz::SharedImageFormat plane_format,
++      std::optional<int> plane_index,
++      gfx::Size plane_size,
++      const gfx::ColorSpace& color_space,
++      GLenum target,
++      GLuint texture_id) override {
++    if (!CanImportNativePixmap(plane_format))
++      return nullptr;
++    return NativePixmapEGLBinding::Create(std::move(pixmap), plane_format,
++                                          plane_index, plane_size, color_space,
++                                          target, texture_id);
++  }
++#endif
++
+   // GLOzone:
+   scoped_refptr<gl::GLSurface> CreateViewGLSurface(
+       gl::GLDisplay* display,
+@@ -198,6 +318,14 @@ class GLOzoneEGLHeadless : public GLOzoneEGL {
+   scoped_refptr<gl::GLSurface> CreateOffscreenGLSurface(
+       gl::GLDisplay* display,
+       const gfx::Size& size) override {
++#if BUILDFLAG(IS_LINUX)
++    if (gbm_device_ && gl::GetGLImplementation() == gl::kGLImplementationEGLGLES2 &&
++        size.IsEmpty() &&
++        display->GetAs<gl::GLDisplayEGL>()->IsEGLSurfacelessContextSupported()) {
++      return gl::InitializeGLSurface(base::MakeRefCounted<gl::SurfacelessEGL>(
++          display->GetAs<gl::GLDisplayEGL>(), size));
++    }
++#endif
+     return gl::InitializeGLSurface(
+         base::MakeRefCounted<gl::PbufferGLSurfaceEGL>(
+             display->GetAs<gl::GLDisplayEGL>(), size));
+@@ -206,31 +334,63 @@ class GLOzoneEGLHeadless : public GLOzoneEGL {
+  protected:
+   // GLOzoneEGL:
+   gl::EGLDisplayPlatform GetNativeDisplay() override {
++#if BUILDFLAG(IS_LINUX)
++    if (gbm_device_ && gl::GetGLImplementation() == gl::kGLImplementationEGLGLES2)
++      return native_display_;
++#endif
+     return gl::EGLDisplayPlatform(EGL_DEFAULT_DISPLAY);
+   }
+ 
+   bool LoadGLES2Bindings(
+       const gl::GLImplementationParts& implementation) override {
++#if BUILDFLAG(IS_LINUX)
++    if (render_node_requested_ && !gbm_device_ &&
++        implementation.gl == gl::kGLImplementationEGLGLES2)
++      return false;
++#endif
+     return LoadDefaultEGLGLES2Bindings(implementation);
+   }
+ 
+  private:
+   base::FilePath base_path_;
++#if BUILDFLAG(IS_LINUX)
++  bool render_node_requested_ = false;
++  bool imports_dmabuf_ = false;
++  base::ScopedFD drm_fd_;
++  std::unique_ptr<GbmDevice> gbm_device_;
++  gfx::NativePixmapHandle probe_handle_;
++  gl::EGLDisplayPlatform native_display_;
++#endif
+ };
+ 
+-}  // namespace
+-
+ HeadlessSurfaceFactory::HeadlessSurfaceFactory(base::FilePath base_path)
+     : base_path_(base_path),
+-      swiftshader_implementation_(
++      egl_implementation_(
+           std::make_unique<GLOzoneEGLHeadless>(base_path)) {
+   CheckBasePath();
+ }
+ 
+ HeadlessSurfaceFactory::~HeadlessSurfaceFactory() = default;
+ 
++#if BUILDFLAG(IS_LINUX)
++void HeadlessSurfaceFactory::InitializeRenderNode(const base::FilePath& path) {
++  egl_implementation_->InitializeRenderNode(path);
++}
++
++bool HeadlessSurfaceFactory::SupportsNativePixmaps() const {
++  return IsFormatSupportedForTexturing(viz::SinglePlaneFormat::kBGRA_8888) &&
++         egl_implementation_->gbm_device() &&
++         !gl::IsSoftwareGLImplementation(gl::GetGLImplementationParts());
++}
++#endif
++
+ std::vector<gl::GLImplementationParts>
+ HeadlessSurfaceFactory::GetAllowedGLImplementations() {
++#if BUILDFLAG(IS_LINUX)
++  if (egl_implementation_->render_node_requested())
++    return {gl::GLImplementationParts(gl::kGLImplementationEGLGLES2),
++            gl::GLImplementationParts(gl::kGLImplementationEGLANGLE)};
++#endif
+   return std::vector<gl::GLImplementationParts>{
+       gl::GLImplementationParts(gl::kGLImplementationEGLANGLE),
+   };
+@@ -241,7 +401,7 @@ GLOzone* HeadlessSurfaceFactory::GetGLOzone(
+   switch (implementation.gl) {
+     case gl::kGLImplementationEGLGLES2:
+     case gl::kGLImplementationEGLANGLE:
+-      return swiftshader_implementation_.get();
++      return egl_implementation_.get();
+ 
+     default:
+       return nullptr;
+@@ -260,9 +420,66 @@ scoped_refptr<gfx::NativePixmap> HeadlessSurfaceFactory::CreateNativePixmap(
+     viz::SharedImageFormat format,
+     gfx::BufferUsage usage,
+     std::optional<gfx::Size> framebuffer_size) {
++#if BUILDFLAG(IS_LINUX)
++  if (egl_implementation_->render_node_requested()) {
++    if (size.IsEmpty() || device_queue || (framebuffer_size &&
++                         !gfx::Rect(size).Contains(gfx::Rect(*framebuffer_size))) ||
++        !CanCreateNativePixmapForFormat(format)) {
++      return nullptr;
++    }
++    const uint32_t flags =
++        NativePixmapUsageToGbmFlags(BufferUsageToNativePixmapUsage(usage));
++    auto bo = egl_implementation_->gbm_device()->CreateBuffer(
++        GetFourCCFormatFromSharedImageFormat(format), size, flags);
++    if (!bo || !bo->AreFdsValid())
++      return nullptr;
++    return CreateNativePixmapFromHandle(widget, size, format, bo->ExportHandle());
++  }
++#endif
+   return new TestPixmap(format);
+ }
+ 
++scoped_refptr<gfx::NativePixmap>
++HeadlessSurfaceFactory::CreateNativePixmapFromHandle(
++    gfx::AcceleratedWidget widget,
++    gfx::Size size,
++    viz::SharedImageFormat format,
++    gfx::NativePixmapHandle handle) {
++#if BUILDFLAG(IS_LINUX)
++  if (egl_implementation_->CanImportNativePixmap(format) && !size.IsEmpty() &&
++      !handle.planes.empty() &&
++      handle.planes.size() >= static_cast<size_t>(format.NumberOfPlanes()) &&
++      handle.planes.size() <= 4) {
++    auto pixmap = base::MakeRefCounted<gfx::NativePixmapDmaBuf>(
++        size, format, std::move(handle));
++    if (pixmap->AreDmaBufFdsValid())
++      return pixmap;
++  }
++#endif
++  return nullptr;
++}
++
++bool HeadlessSurfaceFactory::CanCreateNativePixmapForFormat(
++    viz::SharedImageFormat format) {
++#if BUILDFLAG(IS_LINUX)
++  if (egl_implementation_->render_node_requested())
++    return IsFormatSupportedForTexturing(format);
++#endif
++  return SurfaceFactoryOzone::CanCreateNativePixmapForFormat(format);
++}
++
++bool HeadlessSurfaceFactory::IsFormatSupportedForTexturing(
++    viz::SharedImageFormat format) const {
++#if BUILDFLAG(IS_LINUX)
++  if (egl_implementation_->render_node_requested()) {
++    return egl_implementation_->CanImportNativePixmap(format) &&
++           egl_implementation_->gbm_device()->CanCreateBufferForFormat(
++               GetFourCCFormatFromSharedImageFormat(format));
++  }
++#endif
++  return SurfaceFactoryOzone::IsFormatSupportedForTexturing(format);
++}
++
+ void HeadlessSurfaceFactory::CheckBasePath() const {
+   if (base_path_.empty())
+     return;
+diff --git a/ui/ozone/platform/headless/headless_surface_factory.h b/ui/ozone/platform/headless/headless_surface_factory.h
+index 1995b33..e8edcc4 100644
+--- a/ui/ozone/platform/headless/headless_surface_factory.h
++++ b/ui/ozone/platform/headless/headless_surface_factory.h
+@@ -9,11 +9,18 @@
+ #include <vector>
+ 
+ #include "base/files/file_path.h"
++#include "build/build_config.h"
+ #include "ui/ozone/public/gl_ozone.h"
+ #include "ui/ozone/public/surface_factory_ozone.h"
+ 
+ namespace ui {
+ 
++#if BUILDFLAG(IS_LINUX)
++inline constexpr char kHeadlessRenderNode[] = "alloy-headless-render-node";
++#endif
++
++class GLOzoneEGLHeadless;
++
+ class HeadlessSurfaceFactory : public SurfaceFactoryOzone {
+  public:
+   explicit HeadlessSurfaceFactory(base::FilePath base_path);
+@@ -23,6 +30,11 @@ class HeadlessSurfaceFactory : public SurfaceFactoryOzone {
+ 
+   ~HeadlessSurfaceFactory() override;
+ 
++#if BUILDFLAG(IS_LINUX)
++  void InitializeRenderNode(const base::FilePath& path);
++  bool SupportsNativePixmaps() const;
++#endif
++
+   // SurfaceFactoryOzone:
+   std::vector<gl::GLImplementationParts> GetAllowedGLImplementations() override;
+   GLOzone* GetGLOzone(const gl::GLImplementationParts& implementation) override;
+@@ -40,6 +52,13 @@ class HeadlessSurfaceFactory : public SurfaceFactoryOzone {
+       viz::SharedImageFormat format,
+       gfx::BufferUsage usage,
+       std::optional<gfx::Size> framebuffer_size) override;
++  scoped_refptr<gfx::NativePixmap> CreateNativePixmapFromHandle(
++      gfx::AcceleratedWidget widget,
++      gfx::Size size,
++      viz::SharedImageFormat format,
++      gfx::NativePixmapHandle handle) override;
++  bool CanCreateNativePixmapForFormat(viz::SharedImageFormat format) override;
++  bool IsFormatSupportedForTexturing(viz::SharedImageFormat format) const override;
+ 
+  private:
+   void CheckBasePath() const;
+@@ -47,7 +66,7 @@ class HeadlessSurfaceFactory : public SurfaceFactoryOzone {
+   // Base path for window output PNGs.
+   base::FilePath base_path_;
+ 
+-  std::unique_ptr<GLOzone> swiftshader_implementation_;
++  std::unique_ptr<GLOzoneEGLHeadless> egl_implementation_;
+ };
+ 
+ }  // namespace ui
+diff --git a/ui/ozone/platform/headless/ozone_platform_headless.cc b/ui/ozone/platform/headless/ozone_platform_headless.cc
+index 559973c..2461845 100644
+--- a/ui/ozone/platform/headless/ozone_platform_headless.cc
++++ b/ui/ozone/platform/headless/ozone_platform_headless.cc
+@@ -140,7 +140,21 @@ class OzonePlatformHeadlessImpl : public OzonePlatformHeadless {
+   void InitializeGPU(const InitParams& params) override {
+     if (!surface_factory_)
+       surface_factory_ = std::make_unique<HeadlessSurfaceFactory>(file_path_);
++#if BUILDFLAG(IS_LINUX)
++    const auto* command = base::CommandLine::ForCurrentProcess();
++    if (command->HasSwitch(kHeadlessRenderNode))
++      surface_factory_->InitializeRenderNode(command->GetSwitchValuePath(kHeadlessRenderNode));
++#endif
++  }
++
++#if BUILDFLAG(IS_LINUX)
++  const PlatformRuntimeProperties& GetPlatformRuntimeProperties() override {
++    static PlatformRuntimeProperties properties;
++    properties.supports_native_pixmaps =
++        surface_factory_ && surface_factory_->SupportsNativePixmaps();
++    return properties;
+   }
++#endif
+ 
+  private:
+   std::unique_ptr<KeyboardLayoutEngine> keyboard_layout_engine_;

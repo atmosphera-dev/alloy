@@ -17,6 +17,8 @@ inline constexpr std::array<std::string_view, 7> kFeatureNames = {
     "linux_lock", "stream", "media", "integration", "accessibility",
     "namespace_lock", "capture"};
 inline constexpr uint64_t kKnownFeatures = (uint64_t{1} << kFeatureNames.size()) - 1;
+// PREPARED-only capability; it does not own an extension provider.
+inline constexpr uint64_t kGpuPicturesCapability = uint64_t{1} << 63;
 enum class ProviderResult { kOk, kUnavailable, kCancelled, kFailed };
 using ProviderReply = std::function<void(ProviderResult, std::string)>;
 using ProviderCall = std::function<void(const Owner&, const std::string&,

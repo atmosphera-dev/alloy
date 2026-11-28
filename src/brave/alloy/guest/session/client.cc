@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <poll.h>
+#include <set>
 #include <sys/eventfd.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -22,6 +23,7 @@
 #include <utility>
 
 #include "brave/alloy/guest/build_identity.h"
+#include "brave/alloy/guest/linux_lock/protection.h"
 #include "brave/alloy/guest/providers.h"
 #include "brave/alloy/guest/session/supervisor.h"
 #include "brave/alloy/guest/session/extensions.h"
@@ -140,8 +142,17 @@ struct Command {
   std::string operation;
   ExtensionCompletion completion;
   std::optional<Owner> original_owner;
-  std::shared_ptr<const std::atomic<bool>> cancelled;
+  std::shared_ptr<const base::ScopedFD> revocation;
+  std::shared_ptr<const base::ScopedFD> view_guard;
 };
+
+bool Revoked(const std::shared_ptr<const base::ScopedFD>& revocation) {
+  if (!revocation) return false;
+  pollfd check{revocation->get(), POLLIN, 0};
+  int ready;
+  do { ready = poll(&check, 1, 0); } while (ready < 0 && errno == EINTR);
+  return ready != 0;
+}
 
 struct ClientCore : public std::enable_shared_from_this<ClientCore> {
   enum class Admission { kStarting, kReady, kAdmitted, kCancelled };
@@ -149,8 +160,15 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
   ~ClientCore() { close(wake); }
   bool Enqueue(Command command, const std::string& required_state) {
     std::lock_guard guard(mutex);
-    if (closing || state != required_state)
+    if (closing || state != required_state ||
+        (command.kind == Message::kExtensionCall && closing_views.contains(command.view) &&
+         command.operation != "@release"))
       return false;
+    if (IsViewWork(command.feature, command.operation)) {
+      auto gate = view_gates.find(command.view);
+      if (gate == view_gates.end()) return false;
+      command.view_guard = gate->second.read;
+    }
     commands.push_back(std::move(command));
     WakeCallback()();
     return true;
@@ -197,6 +215,7 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
       return;
     closing = true;
     state = "CLOSING";
+    view_gates.clear();
     // No browser was admitted yet: cancellation must also reach a stopped init
     // or probe, rather than depending on either process servicing socket EOF.
     if (admission != Admission::kAdmitted) ForceCustodyLocked();
@@ -210,6 +229,7 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     terminated = true;
     closing = true;
     state = "CLOSING";
+    view_gates.clear();
     // The custody owner disconnects and forces independently of callbacks.
     ForceCustodyLocked();
   }
@@ -313,7 +333,7 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
           std::lock_guard guard(core->mutex);
           auto found = core->extension_owners.find(view);
           if (core->closing || found == core->extension_owners.end() ||
-              core->sinks.contains({view, feature})) return false;
+              core->closing_views.contains(view) || core->sinks.contains({view, feature})) return false;
           owner = found->second;
           core->sinks.emplace(std::make_pair(view, feature), sink);
         }
@@ -354,20 +374,22 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
         return state;
       },
       [weak, view](Feature feature, Owner original, std::string operation, stream::InteractionData input,
-                   std::shared_ptr<const std::atomic<bool>> cancelled) {
+                   std::shared_ptr<const base::ScopedFD> revocation) {
         auto core = weak.lock();
         return core ? core->Interact(view, feature, original, std::move(operation), std::move(input),
-                                     std::move(cancelled)) : 0;
+                                     std::move(revocation)) : 0;
       }
     };
   }
   uint64_t Interact(uint64_t view, Feature feature, Owner original,
                      std::string operation, stream::InteractionData input,
-                     std::shared_ptr<const std::atomic<bool>> cancelled = {}) {
+                     std::shared_ptr<const base::ScopedFD> revocation = {}) {
     std::lock_guard guard(mutex);
     auto next = interactions.Next(view);
-    if (closing || state != "ACTIVE" || original.view != view ||
-        !extension_owners.contains(view) || !next || (cancelled && cancelled->load())) return 0;
+    auto gate = view_gates.find(view);
+    if (closing || state != "ACTIVE" || original.view != view || closing_views.contains(view) ||
+        !extension_owners.contains(view) || !next || Revoked(revocation) ||
+        (IsViewWork(feature, operation) && gate == view_gates.end())) return 0;
     input.id = *next;
     std::string payload, envelope;
     if (!stream::FitsInteraction(input) || !stream::PackInteraction(input, &payload) ||
@@ -375,7 +397,8 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     Command command; command.kind = Message::kExtensionCall;
     command.view = view; command.feature = feature; command.operation = std::move(operation);
     command.payload = std::move(payload); command.original_owner = original;
-    command.cancelled = std::move(cancelled);
+    command.revocation = std::move(revocation);
+    if (IsViewWork(feature, command.operation)) command.view_guard = gate->second.read;
     std::weak_ptr<ClientCore> weak = shared_from_this();
     command.completion = [weak, view, id = input.id](ProviderResult result, uint64_t time, std::string) {
       if (auto core = weak.lock()) core->FinishInteraction(view, id, result, time);
@@ -389,6 +412,7 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
   bool ReceiveInteraction(Feature feature, Owner original, const std::string& payload) {
     stream::InteractionData value;
     if (!stream::UnpackInteraction(payload, &value) || value.outcome.empty()) return false;
+    std::lock_guard delivery(interaction_delivery);
     std::shared_ptr<ExtensionSink> sink;
     {
       std::lock_guard guard(mutex);
@@ -401,24 +425,38 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     return true;
   }
   void FinishInteraction(uint64_t view, uint64_t id, ProviderResult result, uint64_t time) {
+    std::lock_guard delivery(interaction_delivery);
     std::optional<Interactions::Action> action;
     std::shared_ptr<ExtensionSink> sink;
     {
       std::lock_guard guard(mutex);
       action = interactions.Complete(view, id);
       if (!action) return;
+      auto current = extension_owners.find(view);
+      if (result == ProviderResult::kCancelled && !closing &&
+          (current == extension_owners.end() || current->second != action->owner))
+        result = ProviderResult::kRetired;
       if (auto receiver = sinks.find({view, Feature::kStream}); receiver != sinks.end()) sink = receiver->second;
     }
-    action->input.dispatch_us = time;
+    action->input.dispatch_us = result == ProviderResult::kRetired ? 0 : time;
     action->input.outcome = result == ProviderResult::kUnavailable ? "unavailable" :
-        result == ProviderResult::kFailed ? "rejected:invalid" : "cancelled-unobserved";
+        result == ProviderResult::kFailed ? "rejected:invalid" :
+        result == ProviderResult::kRetired ? "retired" : "cancelled-unobserved";
     std::string payload;
     if (sink && stream::PackInteraction(action->input, &payload)) sink->Event(action->owner, stream::kInteractionOperation, std::move(payload));
   }
-  void ExtensionOwner(Owner owner) {
+  void ExtensionOwner(Owner owner, bool new_view = false) {
     std::vector<std::shared_ptr<ExtensionSink>> notify;
     {
       std::lock_guard guard(mutex);
+      if (new_view) {
+        int pipe[2];
+        if (pipe2(pipe, O_CLOEXEC | O_NONBLOCK) == 0)
+          view_gates.try_emplace(owner.view, ViewGate{
+              std::make_shared<const base::ScopedFD>(pipe[0]), base::ScopedFD(pipe[1])});
+      } else if (!extension_owners.contains(owner.view) || closing_views.contains(owner.view)) {
+        return;  // A received generation never reopens an app-retired view.
+      }
       extension_owners[owner.view] = owner;
       interactions.BeginView(owner.view);
       for (const auto& [key, sink] : sinks)
@@ -431,19 +469,39 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     auto found = sinks.find({view, feature});
     return found == sinks.end() ? nullptr : found->second;
   }
-  void RetireExtensions(uint64_t view) {
+  void RetireExtensions(uint64_t view, bool draining = false, bool native_closed = false) {
+    std::lock_guard delivery(interaction_delivery);
     std::vector<std::shared_ptr<ExtensionSink>> retire;
+    std::shared_ptr<ExtensionSink> stream_sink;
+    std::vector<Interactions::Action> terminal;
     {
       std::lock_guard guard(mutex);
-      extension_owners.erase(view);
-      interactions.RetireView(view);
+      view_gates.erase(view); // Revoke before removing any local queued work.
+      if (draining) {
+        if (!extension_owners.contains(view) || !closing_views.insert(view).second) return;
+      } else {
+        closing_views.erase(view);
+        extension_owners.erase(view);
+        terminal = interactions.RetireView(view);
+      }
       for (auto it = sinks.begin(); it != sinks.end();) {
         if (it->first.first == view) {
+          if (it->first.second == Feature::kStream) {
+            stream_sink = it->second;
+            if (draining) { ++it; continue; }
+          }
           retire.push_back(it->second);
           retired_sinks.push_back(it->second);
           it = sinks.erase(it);
         } else { ++it; }
       }
+    }
+    if (stream_sink && draining) stream_sink->Revoke();
+    if (stream_sink) for (auto& action : terminal) {
+      action.input.outcome = native_closed ? "retired" : "cancelled-unobserved";
+      std::string payload;
+      if (stream::PackInteraction(action.input, &payload))
+        stream_sink->Event(action.owner, stream::kInteractionOperation, std::move(payload));
     }
     for (const auto& sink : retire) sink->Retire();
   }
@@ -453,6 +511,15 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     for (const auto& sink : retired) sink->Wait();
   }
   const int wake;
+  struct ViewGate {
+    std::shared_ptr<const base::ScopedFD> read;
+    base::ScopedFD write;
+  };
+  std::map<uint64_t, ViewGate> view_gates;
+  std::set<uint64_t> closing_views;
+  // Serialize publishing the terminal interaction with retiring its sink.
+  // Never acquire this mutex with the command mutex already held.
+  std::mutex interaction_delivery;
   std::mutex mutex;
   std::string state = "STARTING";
   bool closing = false;
@@ -537,7 +604,7 @@ class ViewImpl final : public AlloyGuestView {
     if (closed_.exchange(true))
       return;
     if (auto client = client_.lock()) {
-      client->RetireExtensions(id_);
+      client->RetireExtensions(id_, /*draining=*/true);
       Command command;
       command.kind = Message::kCloseView;
       command.view = id_;
@@ -611,14 +678,14 @@ class SessionImpl final : public AlloyGuestSession {
   void StateChanged(const std::string& state) {
     if (core_->SetState(state)) handler_->OnStateChanged(this, state);
   }
-  void CancelView(uint64_t id, const std::string& reason) {
+  void CancelView(uint64_t id, const std::string& reason, bool native_closed = false) {
     auto found = views_.find(id);
     if (found == views_.end())
       return;
     ViewEntry entry = std::move(found->second);
     entry.view->Retire();
     auto pending = core_->RetireNavigations(id);
-    core_->RetireExtensions(id);
+    core_->RetireExtensions(id, /*draining=*/false, native_closed);
     views_.erase(found);
     if (entry.offer_parent)
       if (auto sink = core_->Sink(entry.offer_parent->first, entry.offer_parent->second)) sink->ViewRetired(id);
@@ -634,6 +701,15 @@ class SessionImpl final : public AlloyGuestSession {
       entry.handler->OnNavigationComplete(entry.view, owner.request, owner.document, status);
   }
   bool Dispatch(Envelope envelope, Session* session, std::string* reason) {
+    if (envelope.message == Message::kGpuPicturesLost) {
+      if (session->state() != State::kActive || envelope.owner != Owner{} ||
+          !envelope.payload.empty() || !(active_features_ & kGpuPicturesCapability) ||
+          !LinuxRecordGpuPicturesLost(active_limits_)) return false;
+      active_features_ &= ~kGpuPicturesCapability;
+      // The public PREPARED snapshots are intentionally unchanged. This
+      // ordered, one-shot transition is the app reporting seam.
+      return true;
+    }
     if (envelope.message == Message::kExtensionViewOffer) {
       ExtensionRequest offer;
       std::vector<std::string> fields;
@@ -646,7 +722,7 @@ class SessionImpl final : public AlloyGuestSession {
       ViewEntry entry{new ViewImpl(envelope.owner.view, core_), nullptr, false,
                        std::make_pair(opener.view, offer.feature)};
       views_.emplace(envelope.owner.view, std::move(entry));
-      core_->ExtensionOwner(envelope.owner);
+      core_->ExtensionOwner(envelope.owner, true);
       auto sink = session->Owns(opener) ? core_->Sink(opener.view, offer.feature) : nullptr;
       if (sink) {
         std::string payload;
@@ -665,7 +741,8 @@ class SessionImpl final : public AlloyGuestSession {
       auto match = pending_extensions_.Take(reply.id, envelope.owner, reply.feature, &pending);
       if (match == ExtensionReplies::Match::kUnknown) return true;
       if (match == ExtensionReplies::Match::kInvalid) return false;
-      if (!session->Owns(pending.owner)) reply.result = ProviderResult::kCancelled;
+      if (!session->Owns(pending.owner) && reply.result != ProviderResult::kRetired)
+        reply.result = ProviderResult::kCancelled;
       if (pending.completion) pending.completion(reply.result, reply.completed_us, std::move(reply.payload));
       return true;
     }
@@ -688,6 +765,8 @@ class SessionImpl final : public AlloyGuestSession {
       report.ram_scratch = fields[2] == "verified-tmpfs";
       if (!session->Prepared(report))
         return false;
+      active_features_ = features;
+      active_limits_ = fields[4];
       StateChanged("PREPARED");
       if (!core_->IsClosing())
         handler_->OnPrepared(this, new ProtectionImpl(std::move(fields)),
@@ -715,7 +794,8 @@ class SessionImpl final : public AlloyGuestSession {
     auto handler = found->second.handler;
     if (envelope.message == Message::kViewClosed) {
       session->RetireView(view->GetId());
-      CancelView(view->GetId(), envelope.payload == "failed" ? "failed" : "closed");
+      CancelView(view->GetId(), envelope.payload == "failed" ? "failed" : "closed",
+                 /*native_closed=*/true);
       return true;
     }
     if (envelope.message == Message::kDocumentStarted ||
@@ -802,9 +882,12 @@ class SessionImpl final : public AlloyGuestSession {
       resources = std::make_unique<stream::ResourceLane>(child.resources, id_);
     struct Outgoing {
       Envelope envelope;
-      std::shared_ptr<const std::atomic<bool>> cancelled;
+      std::shared_ptr<const base::ScopedFD> revocation;
       uint64_t extension = 0;
       Feature feature = Feature::kStream;
+      bool guard_sent = false;
+      std::shared_ptr<const base::ScopedFD> view_guard = {};
+      std::string operation = {};
     };
     std::deque<Outgoing> outgoing;
     if (launched) {
@@ -823,8 +906,8 @@ class SessionImpl final : public AlloyGuestSession {
     bool running = launched;
     bool closing_started = false;
     std::string close_reason;
-    auto cancel_command = [this](Command& command) {
-      if (command.completion) command.completion(ProviderResult::kCancelled, 0, {});
+    auto cancel_command = [this](Command& command, ProviderResult result = ProviderResult::kCancelled) {
+      if (command.completion) command.completion(result, 0, {});
       if (command.handler) {
         CefRefPtr<ViewImpl> view = new ViewImpl(command.kind == Message::kExtensionViewOffer ? command.view : 0, core_);
         view->Retire();
@@ -859,8 +942,8 @@ class SessionImpl final : public AlloyGuestSession {
       while (!commands.empty()) {
         Command command = std::move(commands.front());
         commands.pop_front();
-        if (core_->IsClosing() || (command.cancelled && command.cancelled->load())) {
-          cancel_command(command);
+        if (core_->IsClosing() || Revoked(command.revocation) || Revoked(command.view_guard)) {
+          cancel_command(command, core_->IsClosing() ? ProviderResult::kCancelled : ProviderResult::kRetired);
           continue;
         }
         if (command.kind == Message::kExtensionViewOffer) {
@@ -893,7 +976,7 @@ class SessionImpl final : public AlloyGuestSession {
           envelope.owner = *owner;
           ViewEntry entry{new ViewImpl(owner->view, core_), command.handler, false};
           views_.emplace(owner->view, std::move(entry));
-          core_->ExtensionOwner(*owner);
+          core_->ExtensionOwner(*owner, true);
         } else {
           auto owner = session.Find(command.view);
           if (!owner) {
@@ -915,8 +998,6 @@ class SessionImpl final : public AlloyGuestSession {
             }
             envelope.owner.request = command.request;
             envelope.payload = std::move(command.payload);
-          } else if (command.kind == Message::kCloseView) {
-            session.RetireView(command.view);
           } else if (command.kind == Message::kExtensionCall) {
             if (command.original_owner) envelope.owner = *command.original_owner;
             if (next_extension == std::numeric_limits<uint64_t>::max() ||
@@ -934,7 +1015,9 @@ class SessionImpl final : public AlloyGuestSession {
             }
           }
         }
-        outgoing.push_back({std::move(envelope), std::move(command.cancelled), extension, command.feature});
+        outgoing.push_back({std::move(envelope), std::move(command.revocation), extension,
+                            command.feature, false, std::move(command.view_guard),
+                            std::move(command.operation)});
       }
       if (!running) {
         for (auto& command : commands) cancel_command(command);
@@ -944,9 +1027,10 @@ class SessionImpl final : public AlloyGuestSession {
         for (auto& command : commands) cancel_command(command);
         continue;
       }
-      pollfd events[] = {{child.channel, static_cast<short>(POLLIN | (outgoing.empty() ? 0 : POLLOUT)), 0},
+      const bool needs_guard = !outgoing.empty() && outgoing.front().view_guard && !outgoing.front().guard_sent;
+      pollfd events[] = {{child.channel, static_cast<short>(POLLIN | (outgoing.empty() || needs_guard ? 0 : POLLOUT)), 0},
                          {core_->wake, POLLIN, 0}, {child.pidfd, POLLIN, 0},
-                         {child.resources, POLLIN, 0}};
+                         {child.resources, static_cast<short>(POLLIN | (needs_guard ? POLLOUT : 0)), 0}};
       int observed;
       do { observed = poll(events, 4, -1); } while (observed < 0 && errno == EINTR);
       if (observed < 0)
@@ -970,14 +1054,25 @@ class SessionImpl final : public AlloyGuestSession {
           break;
         }
       }
-      if ((events[0].revents & POLLOUT) && !outgoing.empty()) {
+      if (((events[0].revents | events[3].revents) & POLLOUT) && !outgoing.empty()) {
         auto& next = outgoing.front();
-        if (next.cancelled && next.cancelled->load() && peer.DiscardBeforeSend()) {
+        if (!next.guard_sent && (Revoked(next.revocation) || Revoked(next.view_guard)) &&
+            peer.DiscardBeforeSend()) {
           ExtensionReplies::Pending cancelled;
           if (pending_extensions_.Take(next.extension, next.envelope.owner, next.feature, &cancelled) !=
               ExtensionReplies::Match::kReady) break;
-          if (cancelled.completion) cancelled.completion(ProviderResult::kCancelled, 0, {});
+          if (cancelled.completion) cancelled.completion(ProviderResult::kRetired, 0, {});
           outgoing.pop_front();
+        } else if (needs_guard) {
+          // Pair one read-only duplicate with each command. Once the handle
+          // is sent, the control half must follow even if the pipe revokes.
+          Envelope guard;
+          guard.owner = next.envelope.owner;
+          if (!PackExtension({next.feature, next.extension, next.operation, {}}, &guard.payload)) break;
+          std::vector<int> handles{next.view_guard->get()};
+          if (next.revocation) handles.push_back(next.revocation->get());
+          if (resources->Send(std::move(guard), handles)) next.guard_sent = true;
+          else if (errno != EAGAIN && errno != EWOULDBLOCK) break;
         } else if (peer.Send(child.channel, next.envelope))
           outgoing.pop_front();
         else if (errno != EAGAIN && errno != EWOULDBLOCK)
@@ -1031,6 +1126,8 @@ class SessionImpl final : public AlloyGuestSession {
   const SessionId id_;
   const std::shared_ptr<ClientCore> core_;
   std::map<uint64_t, ViewEntry> views_;
+  uint64_t active_features_ = 0;
+  std::string active_limits_;
   ExtensionReplies pending_extensions_;
   IMPLEMENT_REFCOUNTING(SessionImpl);
 };

@@ -41,12 +41,16 @@ struct LinuxSandboxFacts {
   int native_flags = 0;
   std::string route;
 };
+enum class StartupCompositor { kSoftware, kGpu };
 // These are report values, not session policy or a second extension dispatcher.
 std::optional<std::array<std::string, 5>> LinuxProtectionFields(
     int abi, const LinuxSandboxFacts& sandbox, bool developmental_unavailable = false,
     const std::string& granted_render_node = {},
     const std::string& requested_render_node = {}, bool gpu_ready = false,
-    bool gpu_node_usable = false);
+    bool gpu_node_usable = false,
+    StartupCompositor startup_compositor = StartupCompositor::kSoftware);
+// Replaces only the live availability text, never the startup compositor or grant.
+bool LinuxRecordGpuPicturesLost(std::string& limits_json);
 }  // namespace alloy::guest
 #endif
 #endif

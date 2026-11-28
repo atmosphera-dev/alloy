@@ -19,10 +19,11 @@ inline constexpr std::array<std::string_view, 7> kFeatureNames = {
 inline constexpr uint64_t kKnownFeatures = (uint64_t{1} << kFeatureNames.size()) - 1;
 // PREPARED-only capability; it does not own an extension provider.
 inline constexpr uint64_t kGpuPicturesCapability = uint64_t{1} << 63;
-enum class ProviderResult { kOk, kUnavailable, kCancelled, kFailed };
+enum class ProviderResult { kOk, kUnavailable, kCancelled, kFailed, kRetired };
 using ProviderReply = std::function<void(ProviderResult, std::string)>;
 using ProviderCall = std::function<void(const Owner&, const std::string&,
                                        const std::string&, ProviderReply)>;
+using DeliveryCheck = std::function<bool()>;
 
 // No default native implementation. Each leaf owner injects its own operations
 // without importing the session consumer. The control owner retains identity,
@@ -33,6 +34,10 @@ struct Provider {
   // owner/token. It cannot admit content work and does not require a still-live
   // document: leases may outlive navigation/resize. Every leaf validates tokens.
   ProviderCall release = {};
+  // A synchronous call must consume its delivery check on the owner sequence
+  // before acting. It must not retain the check or its borrowed resources.
+  std::function<void(const Owner&, const std::string&, const std::string&,
+                     ProviderReply, DeliveryCheck)> guarded_call = {};
   bool available() const { return !!call; }
 };
 Provider LinuxLockProvider(ProviderCall call = {});
@@ -58,7 +63,7 @@ class Providers {
   void Admit();
   bool Available(Feature feature) const;
   void Invoke(Feature feature, Owner owner, const std::string& operation,
-               const std::string& payload, ProviderReply reply);
+               const std::string& payload, ProviderReply reply, DeliveryCheck check = {});
   void Cancel(const Owner& owner);
   void Close();
  private:

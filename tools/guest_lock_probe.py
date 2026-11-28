@@ -49,8 +49,12 @@ while pending:
     if pid in seen: continue
     seen.add(pid); p=pathlib.Path('/proc')/str(pid)
     try:
+        threads=[]
         for task in (p/'task').iterdir():
-            pending.extend(map(int,(task/'children').read_text().split()))
+            try:
+                pending.extend(map(int,(task/'children').read_text().split()))
+                threads.append((task/'comm').read_text().rstrip('\n'))
+            except FileNotFoundError: pass
         exe=str((p/'exe').resolve(strict=True))
         if pathlib.Path(exe).name not in ('alloy_guest_host','alloy_guest_engine'): continue
         arguments=[os.fsdecode(a) for a in (p/'cmdline').read_bytes().split(b'\0') if a]
@@ -60,7 +64,7 @@ while pending:
         for fd in (p/'fd').iterdir():
             try: fds[fd.name]=str(fd.readlink())
             except FileNotFoundError: pass
-        rows.append(dict(pid=pid,exe=exe,argv=argv,arguments=arguments,status={k:v.strip() for k,v in status.items()},
+        rows.append(dict(pid=pid,exe=exe,argv=argv,arguments=arguments,threads=threads,status={k:v.strip() for k,v in status.items()},
             fds=fds,maps=(p/'maps').read_text(),oom_score_adj=int((p/'oom_score_adj').read_text()),
             namespaces={n:str((p/'ns'/n).readlink()) for n in ('user','pid','net')},
             apparmor=(p/'attr/current').read_text().strip()))
@@ -123,7 +127,8 @@ def role_of(row):
     arguments = row.get('arguments')
     if arguments is None:
         arguments = shlex.split(row['argv'])  # Legacy synthetic receipts only.
-    return process_role([os.fsencode(field) for field in arguments], row.get('exe'))
+    return process_role([os.fsencode(field) for field in arguments], row.get('exe'),
+                        lambda: row.get('threads', ()))
 
 
 def scratch_of(rows):

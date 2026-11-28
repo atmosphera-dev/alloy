@@ -19,6 +19,6 @@ bool CanTargetFrame(CefRefPtr<AlloyGuestStream> stream, CefRefPtr<AlloyGuestFram
 uint64_t SendTargetInput(CefRefPtr<AlloyGuestStream> stream, const CefString& source,
     uint64_t document, uint64_t generation, uint64_t surface, uint64_t capture,
     const char* kind, CefRefPtr<CefDictionaryValue> details,
-    std::shared_ptr<const std::atomic<bool>> cancelled = {});
+    std::shared_ptr<const base::ScopedFD> revocation = {});
 }  // namespace alloy::guest::stream
 #endif

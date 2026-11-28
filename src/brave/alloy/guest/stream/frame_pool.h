@@ -20,13 +20,15 @@ class FramePool {
   FramePool(const FramePool&) = delete;
   FramePool& operator=(const FramePool&) = delete;
   bool Configure(uint32_t slots, uint64_t byte_budget);
+  void StartAfterGpu(FrameProgress progress) { progress_ = progress; }
   // Only the producer sequence writes slots. A leased slot is immutable until
   // the exact original owner/token releases it; generations never reuse tokens.
   std::optional<FrameInfo> Capture(Owner owner, uint64_t generation,
                                   uint64_t surface, int width, int height,
                                    const void* pixels, uint64_t time_us,
                                    std::optional<uint64_t> reference = {},
-                                   int64_t source_time_us = 0);
+                                  int64_t source_time_us = 0,
+                                  size_t gpu_slots = 0, uint64_t gpu_bytes = 0);
   int Handle(uint64_t token) const;
   bool Release(const Owner& owner, uint64_t token);
   void Drop(const Owner& owner, uint64_t token);
@@ -36,9 +38,7 @@ class FramePool {
   std::vector<std::unique_ptr<Slot>> slots_;
   uint32_t capacity_ = 0;
   uint64_t budget_ = 0;
-  uint64_t next_token_ = 1;
-  uint64_t sequence_[2] = {};
-  uint64_t dropped_[2] = {};
+  FrameProgress progress_;
   bool retired_ = false;
 };
 }  // namespace alloy::guest::stream

@@ -65,6 +65,27 @@ class ArkRunnerTests(unittest.TestCase):
                  mock.patch.object(runner.os, 'access', return_value=True):
                 self.assertEqual(runner.usable_render_node(node), expected)
 
+    def test_selected_render_node_requires_a_matching_picture_after_navigation(self):
+        gpu = {'gpu': {'node': '/dev/dri/renderD128'}}
+        self.assertEqual(runner.picture_arguments(gpu), ['--gpu-adapter', '/dev/dri/renderD128'])
+        self.assertEqual(runner.picture_arguments({}), [])
+
+        # Exercise the real event wait. An old DMA-BUF or a new CPU frame
+        # cannot satisfy the GPU gate, even if prepared advertised support.
+        client = runner.MediaClient.__new__(runner.MediaClient)
+        old_gpu = dict(event='frame', gpu=True, numbered=True)
+        cpu = dict(event='frame', gpu=False, numbered=True)
+        client.events = [old_gpu, cpu]
+        client.pump = mock.Mock()
+        numbered = lambda event: event['numbered']
+        with mock.patch.object(runner.time, 'monotonic', side_effect=[0, 61]):
+            with self.assertRaisesRegex(runner.RunFailure, 'Timed out waiting for frame'):
+                runner.wait_for_picture(client, gpu, numbered, after=1)
+        self.assertIs(runner.wait_for_picture(client, {}, numbered, after=1), cpu)
+        fresh_gpu = old_gpu.copy()
+        client.events += [dict(old_gpu, numbered=False), fresh_gpu]
+        self.assertIs(runner.wait_for_picture(client, gpu, numbered, after=1), fresh_gpu)
+
     def test_state_paths_use_xdg_default_and_refuse_writes_to_bundle_or_builds(self):
         home = self.root.parent / (self.root.name + '-home')
         with mock.patch.object(Path, 'home', return_value=home):

@@ -4,7 +4,6 @@
 #define BRAVE_ALLOY_GUEST_SESSION_EXTENSIONS_H_
 
 #include <functional>
-#include <atomic>
 #include <memory>
 #include <map>
 #include <string>
@@ -13,6 +12,12 @@
 #include "brave/alloy/guest/stream/interaction.h"
 
 namespace alloy::guest {
+inline constexpr char kGuardedInputOperation[] = "target-input";
+inline bool IsViewWork(Feature feature, std::string_view operation) {
+  return (feature == Feature::kStream && (operation == "input" ||
+      operation == kGuardedInputOperation || operation == "presentation-timing")) ||
+      (feature == Feature::kIntegration && operation == "complete-ui");
+}
 // One internal route for all extension owners. Public typed adapters receive
 // callbacks; they do not know or reach into the session implementation.
 // Completion time is on the guest's session clock; zero means no native
@@ -28,6 +33,8 @@ class ExtensionSink {
   virtual void Resource(stream::Resource resource) = 0;
   virtual void OwnerChanged(Owner owner) = 0;
   virtual void ViewRetired(uint64_t view) = 0;
+  // Stop admitting content callbacks while terminal native receipts drain.
+  virtual void Revoke() { Retire(); }
   virtual void Retire() = 0;
   virtual void Wait() = 0;
 };
@@ -49,7 +56,7 @@ struct ExtensionEndpoint {
   std::function<std::shared_ptr<ExtensionClientState>(Feature,
       std::function<std::shared_ptr<ExtensionClientState>()>)> shared_state;
   std::function<uint64_t(Feature, Owner, std::string, stream::InteractionData,
-      std::shared_ptr<const std::atomic<bool>>)> transient_interact;
+      std::shared_ptr<const base::ScopedFD>)> transient_interact;
 };
 
 struct ExtensionRequest {

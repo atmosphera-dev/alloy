@@ -175,6 +175,10 @@ own source labels, redaction and retention; Alloy retains only pending work.
 Acceptance is not proof of DOM effect or an exact first responding frame.
 `cancelled-unobserved` makes an interrupted/unobserved dispatch explicit,
 rather than claiming it succeeded or certainly did nothing.
+An input whose owner or target generation retired completes once as `retired`,
+with no native dispatch timestamp. A seat target can revoke presses already on
+the ordered control lane: the guest checks a call-matched, read-only revocation
+pipe immediately before native dispatch and closes it before entering CEF.
 
 The session's shared Interactions tracker allocates IDs atomically with command
 admission for every feature, validates exact original-owner/feature receipts

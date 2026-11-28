@@ -1222,6 +1222,16 @@
       "patch": "cef/0172-shared-seat-input.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0173-guest-software-paint-fallback.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0174-guest-raster-render-pass.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

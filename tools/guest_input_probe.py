@@ -262,7 +262,9 @@ def check_clipboard(seat, clipboard, fixture, path, process):
 
 
 def check_clipboard_confirmation(text):
-    """A successful byte transfer still needs a server-processed publication."""
+    """An offer is reported after the server processes publication, not accepts it."""
+    if re.search(r'"event":"clipboard-write-result"[^\n]*"outcome":"accepted"', text):
+        return 'clipboard-offer-mislabeled-as-accepted'
     sent = re.search(r'wl_data_device[@#]\d+\.set_selection\([^\n]+', text)
     if not sent:
         return 'clipboard-selection-not-sent'
@@ -274,14 +276,14 @@ def check_clipboard_confirmation(text):
     done = re.search(r'wl_callback[@#]' + synced[1] + r'\.done\(', tail[synced.end():])
     if not done:
         return 'clipboard-selection-missing-done'
-    accepted = re.search(r'"event":"clipboard-write-result"[^\n]*"outcome":"accepted"', tail)
-    if not accepted or accepted.start() <= synced.end() + done.start():
-        return 'clipboard-success-without-confirmation'
+    offered = re.search(r'"event":"clipboard-write-result"[^\n]*"outcome":"offered"', tail)
+    if not offered or offered.start() <= synced.end() + done.start():
+        return 'clipboard-offer-without-sync'
     return None
 
 
-def check_clipboard_denial(seat, ready, clipboard, fixture, path, client, fault, target):
-    old = b'clipboard before rejected write'
+def check_clipboard_fault(seat, ready, clipboard, fixture, path, client, fault, target):
+    old = b'clipboard before uncommitted write'
     after = len(client.events)
 
     def copy():
@@ -307,25 +309,42 @@ def check_clipboard_denial(seat, ready, clipboard, fixture, path, client, fault,
     if fault.mode == 'retire':
         deadline = time.monotonic() + 5
         while True:
-            assert not any(v['event'] == 'clipboard-write-result' and v['outcome'] == 'accepted'
-                           for v in client.events[after:]), 'clipboard accepted before owner could retire'
+            assert not any(v['event'] == 'clipboard-write-result' and v['outcome'] == 'offered'
+                           for v in client.events[after:]), 'clipboard offered before owner could retire'
             if 'publish-sync-done' in fault.received:
                 break
             assert time.monotonic() < deadline, fault.received
             client.pump()
-        # The compositor has processed the requests but its confirmation has
-        # not reached the app. Commit a different guest document first.
-        old_document = max(v.get('document', 0) for v in client.events)
-        navigation = client.command('navigate ' + target.rsplit('/', 1)[0] + '/de', 'navigate-queued')
-        assert navigation['ok'], navigation
-        client.wait('load', lambda row: row['request'] == navigation['request'] and
-                    row['document'] > old_document and row['status'] == 200, timeout=10)
-        fault.release.set()
+        # A separate desktop client sees the real forwarded selection and
+        # opens the pipe while the publisher has not received sync.done.
+        with ThreadPoolExecutor(max_workers=1) as reader:
+            paste = reader.submit(clipboard.get)
+            deadline = time.monotonic() + 3
+            while 'source-send' not in fault.received:
+                assert time.monotonic() < deadline, ('reader never got the forwarded offer', fault.received)
+                client.pump(.05)
+            old_document = max(v.get('document', 0) for v in client.events)
+            navigation = client.command('navigate ' + target.rsplit('/', 1)[0] + '/de', 'navigate-queued')
+            assert navigation['ok'], navigation
+            client.wait('load', lambda row: row['request'] == navigation['request'] and
+                        row['document'] > old_document and row['status'] == 200, timeout=10)
+            fault.release.set()
+            while not paste.done():
+                client.pump(.05)
+            received = paste.result()
+            assert received == b'', ('retired clipboard leaked bytes', received)
         pattern = rb'wl_data_source[@#]' + str(fault.selection).encode() + rb'\.destroy\('
         deadline = time.monotonic() + 5
         while not re.search(pattern, (fixture.evidence / 'consumer.log').read_bytes()):
             client.pump()
             assert time.monotonic() < deadline, 'retired clipboard source kept its desktop lease'
+        return []
+    elif fault.mode == 'ignore':
+        # Model a compositor that ignores set_selection (e.g. stale serial)
+        # without sending cancelled. Processing must not be called acceptance.
+        result = client.wait('clipboard-write-result', after=after, timeout=10)
+        assert fault.received[:3] == ['set-selection', 'publish-sync', 'publish-sync-done'], fault.received
+        assert result['outcome'] == 'offered', ('clipboard offer mislabeled', result)
     else:
         result = client.wait('clipboard-write-result', after=after, timeout=10)
         assert result['outcome'] == 'rejected:denied', ('unaccepted desktop write reported success', result)
@@ -333,7 +352,7 @@ def check_clipboard_denial(seat, ready, clipboard, fixture, path, client, fault,
             assert fault.received[:2] == ['set-selection', 'cancelled'], fault.received
         else:
             assert fault.received == ['data-device-manager-omitted'], fault.received
-    assert clipboard.get() == old, 'rejected publication changed clipboard bytes'
+    assert clipboard.get() == old, 'fault fixture changed clipboard bytes'
     return []
 
 
@@ -470,7 +489,7 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
         wait(lambda: b'"event":"window-created"' in app_log.read_bytes(), case)
         time.sleep(.6)
         if fault_mode:
-            clipboard_failures = check_clipboard_denial(seat, ready, clipboard, fixture, path, client, fault, target)
+            clipboard_failures = check_clipboard_fault(seat, ready, clipboard, fixture, path, client, fault, target)
         elif guest_out:
             with ThreadPoolExecutor(max_workers=1) as input_worker:
                 action = input_worker.submit(perform, seat, ready, layout, env, fixture, path, case, clipboard)
@@ -490,9 +509,15 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
             client.wait('window-closed')
             client.finish()
             if fault_mode:
-                assert not any(row['event'] == 'clipboard-write-result' and row['outcome'] == 'accepted'
-                               for row in client.events), 'rejected clipboard write accepted'
-            else:
+                outcomes = [row['outcome'] for row in client.events if row['event'] == 'clipboard-write-result']
+                assert 'accepted' not in outcomes, ('clipboard offer mislabeled', outcomes)
+                if fault_mode == 'ignore':
+                    assert outcomes == ['offered'], outcomes
+                elif fault_mode == 'retire':
+                    assert 'offered' not in outcomes, ('retired write reported offered', outcomes)
+                else:
+                    assert outcomes == ['rejected:denied'], outcomes
+            if fault_mode in (None, 'ignore'):
                 if failure := check_clipboard_confirmation(app_log.read_text(errors='replace')):
                     clipboard_failures.append(failure)
         else:
@@ -511,7 +536,7 @@ def main():
     mode.add_argument('--regular', type=Path)
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--fixture', type=Path, help='serve a candidate page without replacing the bundle')
-    parser.add_argument('--selection-fault', choices=('cancel', 'missing-device', 'retire'))
+    parser.add_argument('--selection-fault', choices=('cancel', 'ignore', 'missing-device', 'retire'))
     args = parser.parse_args()
     if args.selection_fault and not args.guest_out:
         parser.error('--selection-fault requires --guest-out')

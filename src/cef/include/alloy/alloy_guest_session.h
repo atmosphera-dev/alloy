@@ -80,9 +80,10 @@ class AlloyGuestCapabilities : public virtual CefBaseRefCounted {
  public:
   ///
   /// Query an extension name: linux_lock, stream, media, integration,
-  /// accessibility, namespace_lock, capture or gpu_pictures. GPU pictures
-  /// currently report false. GetLimits explains why; pictures use shared
-  /// memory on this route. Foundation reports all false.
+  /// accessibility, namespace_lock, capture or gpu_pictures. For gpu_pictures,
+  /// this reports whether the prepared session negotiated DMA-BUF pictures,
+  /// not whether a particular view has delivered one. Foundation reports all
+  /// false.
   ///
   /*--cef()--*/
   virtual bool IsAvailable(const CefString& feature) = 0;

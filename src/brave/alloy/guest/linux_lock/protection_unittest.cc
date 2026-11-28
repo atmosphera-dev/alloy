@@ -21,6 +21,7 @@
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
+#include "base/json/json_reader.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace alloy::guest {
@@ -138,6 +139,48 @@ TEST(LinuxProtectionReportTest, DisclosesOnlyTheExplicitRenderNodeException) {
   EXPECT_NE((*gpu)[4].find("/dev/dri/renderD128 WRITE_FILE"), std::string::npos);
   EXPECT_EQ((*gpu)[4].find("/dev/dri/card"), std::string::npos);
   EXPECT_NE((*gpu)[4].find("no truncate/create/remove"), std::string::npos);
+}
+
+TEST(LinuxProtectionReportTest, DistinguishesStartupCompositorFromPictureAvailability) {
+  constexpr char node[] = "/dev/dri/renderD128";
+  struct Scenario {
+    const char* requested;
+    const char* granted;
+    bool usable;
+    bool ready;
+    StartupCompositor startup;
+    const char* compositor;
+    const char* availability;
+  };
+  for (const auto& scenario : {
+           Scenario{"", "", false, false, StartupCompositor::kSoftware,
+                    "software", "GPU pictures not requested"},
+           Scenario{node, "", false, false, StartupCompositor::kSoftware,
+                    "software", "GPU pictures unavailable: selected render node unavailable"},
+           Scenario{node, node, true, false, StartupCompositor::kSoftware,
+                    "software", "GPU pictures unavailable: display-less allocator or capture failed"},
+           Scenario{node, node, true, false, StartupCompositor::kGpu,
+                    "gpu", "GPU pictures unavailable: display-less allocator or capture failed"},
+           Scenario{node, node, true, true, StartupCompositor::kGpu,
+                    "gpu", "GPU pictures available: display-less DMA-BUF"},
+       }) {
+    auto report = LinuxProtectionFields(4, ObservedSandbox(), false,
+        scenario.granted, scenario.requested, scenario.ready, scenario.usable, scenario.startup);
+    ASSERT_TRUE(report);
+    auto limits = base::JSONReader::ReadDict((*report)[4], base::JSON_PARSE_RFC);
+    ASSERT_TRUE(limits);
+    ASSERT_NE(limits->FindString("startup_compositor"), nullptr);
+    EXPECT_EQ(*limits->FindString("startup_compositor"), scenario.compositor);
+    ASSERT_NE(limits->FindString("gpu_pictures"), nullptr);
+    EXPECT_EQ(*limits->FindString("gpu_pictures"), scenario.availability);
+    if (scenario.ready) {
+      ASSERT_TRUE(LinuxRecordGpuPicturesLost((*report)[4]));
+      auto after = base::JSONReader::ReadDict((*report)[4], base::JSON_PARSE_RFC);
+      ASSERT_TRUE(after);
+      limits->Set("gpu_pictures", "GPU pictures unavailable: live capture lost; using shared memory");
+      EXPECT_EQ(*after, *limits);
+    }
+  }
 }
 
 class LinuxLockTest : public testing::Test {
@@ -278,24 +321,28 @@ TEST_F(LinuxLockTest, RenderGrantRejectsNonRenderPathsAndDeviceAliases) {
 TEST_F(LinuxLockTest, SelectedRenderGrantDoesNotAuthorizeOtherNodesOrDiskWrites) {
   // CPU build guests may provide two disposable DRM character inodes without
   // a driver. ENXIO proves access passed Landlock and reached device dispatch;
-  // EACCES proves the other inode was refused. This is not GPU runtime proof.
-  constexpr const char* selected_node = "/dev/dri/renderD128";
-  EXPECT_EQ(Run([this] {
-    int selected = open(selected_node, O_RDWR | O_CLOEXEC);
-    if (selected < 0 && errno != ENXIO && errno != ENODEV) return false;
-    if (selected >= 0) close(selected);
-    int other = open("/dev/dri/renderD129", O_RDWR | O_CLOEXEC);
-    if (other >= 0 || errno != EACCES) return false;
-    int truncated = open(sentinel_.c_str(), O_RDONLY | O_TRUNC | O_CLOEXEC);
-    if (truncated >= 0 || errno != EACCES) return false;
-    int disk = open(sentinel_.c_str(), O_WRONLY | O_CLOEXEC);
-    if (disk >= 0 || errno != EACCES) return false;
-    const char* abi = getenv("ALLOY_GUEST_LOCK_ABI");
-    const auto report = abi ? LinuxProtectionFields(atoi(abi), ObservedSandbox(), false, selected_node)
-                            : std::nullopt;
-    return report && (*report)[4].find("/dev/dri/renderD128 WRITE_FILE") != std::string::npos &&
-           (*report)[4].find("renderD129") == std::string::npos;
-  }, [] { return true; }, selected_node), 0);
+  // EACCES proves denial. Reverse the selected inode to show both outcomes
+  // follow the kernel grant, not fixture permissions or formatted limits.
+  constexpr const char* nodes[] = {"/dev/dri/renderD128", "/dev/dri/renderD129"};
+  for (int selected : {-1, 0, 1}) {
+    SCOPED_TRACE(selected < 0 ? "no grant" : nodes[selected]);
+    EXPECT_EQ(Run([this, selected] {
+      for (int i = 0; i < 2; ++i) {
+        int fd = open(nodes[i], O_RDWR | O_CLOEXEC);
+        const int error = fd < 0 ? errno : 0;
+        if (fd >= 0) close(fd);
+        if (i == selected) {
+          if (error && error != ENXIO && error != ENODEV) return false;
+        } else if (error != EACCES) {
+          return false;
+        }
+      }
+      int truncated = open(sentinel_.c_str(), O_RDONLY | O_TRUNC | O_CLOEXEC);
+      if (truncated >= 0 || errno != EACCES) return false;
+      int disk = open(sentinel_.c_str(), O_WRONLY | O_CLOEXEC);
+      return disk < 0 && errno == EACCES;
+    }, [] { return true; }, selected < 0 ? nullptr : nodes[selected]), 0);
+  }
   EXPECT_TRUE(Unchanged());
 }
 

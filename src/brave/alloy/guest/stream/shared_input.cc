@@ -4,6 +4,8 @@
 
 #include <linux/input-event-codes.h>
 #include <xkbcommon/xkbcommon.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include <array>
 #include <atomic>
@@ -63,13 +65,17 @@ class Target final : public AlloyInputTarget {
  public:
   Target(CefRefPtr<CefBrowserHost> host, const CefRect& surface)
       : host_(std::move(host)), surface_(surface) {}
-  Target(CefRefPtr<AlloyGuestStream> stream, uint64_t view, uint64_t doc, uint64_t gen, uint64_t surface)
+  Target(CefRefPtr<AlloyGuestStream> stream, uint64_t view, uint64_t doc, uint64_t gen,
+         uint64_t surface, base::ScopedFD read_end, base::ScopedFD write_end)
       : stream_(std::move(stream)), view_(view), document_(doc), generation_(gen), guest_surface_(surface),
-        guest_identity_(std::to_string(++next_identity_)) {}
+        guest_identity_(std::to_string(++next_identity_)),
+        revocation_read_(std::make_shared<const base::ScopedFD>(std::move(read_end))),
+        revocation_write_(std::move(write_end)) {}
 
   void Retire() override {
     if (host_ && !CEF_CURRENTLY_ON_UIT()) return;
-    if (retired_->exchange(true)) return;
+    if (retired_.exchange(true)) return;
+    revocation_write_.reset();
     if (host_ && std::exchange(ui_buttons_, 0u)) host_->SendCaptureLostEvent();
     if (stream_ && alloy::guest::stream::IsInputEpochCurrent(stream_, view_, document_, generation_)) {
       auto details = CefDictionaryValue::Create();
@@ -79,7 +85,7 @@ class Target final : public AlloyInputTarget {
     }
   }
   bool retired() const {
-    return retired_->load() || (stream_ && !alloy::guest::stream::IsInputEpochCurrent(
+    return retired_.load() || (stream_ && !alloy::guest::stream::IsInputEpochCurrent(
         stream_, view_, document_, generation_));
   }
 
@@ -132,7 +138,7 @@ class Target final : public AlloyInputTarget {
         break;
     }
     *id = alloy::guest::stream::SendTargetInput(stream_, raw.source, document_, generation_,
-        surface, raw.time, kind, std::move(details), retired_);
+        surface, raw.time, kind, std::move(details), revocation_read_);
     return *id != 0;
   }
 
@@ -175,7 +181,9 @@ class Target final : public AlloyInputTarget {
   const uint64_t view_ = 0, document_ = 0, generation_ = 0, guest_surface_ = 0;
   inline static std::atomic<uint64_t> next_identity_{0};
   const std::string guest_identity_;
-  const std::shared_ptr<std::atomic<bool>> retired_ = std::make_shared<std::atomic<bool>>(false);
+  const std::shared_ptr<const base::ScopedFD> revocation_read_;
+  base::ScopedFD revocation_write_;
+  std::atomic<bool> retired_{false};
   unsigned ui_buttons_ = 0;  // CEF UI only.
   IMPLEMENT_REFCOUNTING(Target);
 };
@@ -489,8 +497,11 @@ CefRefPtr<AlloyInputTarget> AlloyCreateGuestInputTarget(CefRefPtr<AlloyGuestStre
                                                         CefRefPtr<AlloyGuestFrame> frame) {
   if (!alloy::guest::stream::CanTargetFrame(stream, frame))
     return nullptr;
+  int pipe[2];
+  if (pipe2(pipe, O_CLOEXEC | O_NONBLOCK) != 0) return nullptr;
   return new Target(std::move(stream), frame->GetViewId(), frame->GetDocumentId(),
-                    frame->GetGeneration(), frame->GetSurface());
+                    frame->GetGeneration(), frame->GetSurface(), base::ScopedFD(pipe[0]),
+                    base::ScopedFD(pipe[1]));
 }
 CefRefPtr<AlloyRawInput> AlloyInputKeymap(const void* bytes, size_t size) {
   if (!bytes || !size || size > 16 * 1024 * 1024) return nullptr;

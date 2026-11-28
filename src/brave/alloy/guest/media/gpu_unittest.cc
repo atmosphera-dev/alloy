@@ -141,6 +141,61 @@ TEST(GuestGpuPool, CopyOrSendFailuresProduceExplicitSequenceGaps) {
   auto third = pool.Capture(kOwner, 1, 0, f.source, 3, {}, 0); ASSERT_TRUE(third);
   EXPECT_EQ(3u, third->sequence); EXPECT_EQ(2u, third->dropped);
 }
+class FaultCopier final : public GpuCopier {
+ public:
+  enum Fault { kAllocation, kCopy };
+  explicit FaultCopier(Fault fault) : fault_(fault) {}
+  bool Copy(const GpuSource& source, GpuAllocation* output) override {
+    // The private 32x32 preflight succeeds; fail only at real-view size.
+    if (source.width > 32 && fault_ == kAllocation) return false;
+    base::ScopedFD owned(memfd_create("gpu-fault-test", MFD_CLOEXEC));
+    const uint64_t stride = source.width * 4;
+    const uint64_t bytes = stride * source.height;
+    if (!owned.is_valid() || ftruncate(owned.get(), bytes)) return false;
+    if (source.width > 32 && fault_ == kCopy) return false;
+    output->layout = {123, kGpuArgb8888, 0, {{static_cast<uint32_t>(stride), 0, bytes}}};
+    output->planes.push_back(std::move(owned));
+    output->acquire.reset(eventfd(1, EFD_CLOEXEC));
+    return output->acquire.is_valid();
+  }
+ private:
+  const Fault fault_;
+};
+void CheckRealViewFault(FaultCopier::Fault fault) {
+  auto copier = std::make_unique<FaultCopier>(fault);
+  auto fd = Memory();
+  ASSERT_TRUE(fd.is_valid());
+  GpuSource source{32, 32, kGpuArgb8888, 0, {fd.get()}, {{128, 0, 4096}}};
+  GpuAllocation preflight;
+  ASSERT_TRUE(copier->Copy(source, &preflight));
+  GpuPool actual(std::move(copier));
+  ASSERT_TRUE(actual.Configure(1, 16384));
+  source.width = source.height = 64;
+  source.planes[0] = {256, 0, 16384};
+  bool unavailable = false;
+  EXPECT_FALSE(actual.Capture(kOwner, 1, 0, source, 1, {}, 0, &unavailable));
+  EXPECT_TRUE(unavailable);
+}
+TEST(GuestGpuPool, RealViewAllocationFailureAfterSuccessfulPreflight) {
+  CheckRealViewFault(FaultCopier::kAllocation);
+}
+TEST(GuestGpuPool, RealViewCopyFailureAfterSuccessfulPreflight) {
+  CheckRealViewFault(FaultCopier::kCopy);
+}
+TEST(GuestGpuPool, ResetWithoutReplacementReportsLossAndPreservesOriginalLease) {
+  Fixture f;
+  GpuPool pool(std::move(f.copier));
+  ASSERT_TRUE(pool.Configure(2, 32));
+  auto frame = pool.Capture(kOwner, 1, 0, f.source, 1, {}, 0);
+  ASSERT_TRUE(frame);
+  EXPECT_FALSE(pool.ResetCopier(nullptr));
+  ASSERT_EQ(2u, pool.Handles(frame->token).size());
+  char actual[16];
+  ASSERT_EQ(16, pread(pool.Handles(frame->token)[0], actual, sizeof(actual), 0));
+  EXPECT_EQ(0, memcmp(actual, "owned-pixels-1234", 16));
+  EXPECT_TRUE(pool.Release(kOwner, frame->token));
+  EXPECT_FALSE(pool.Release(kOwner, frame->token));
+}
 TEST(GuestGpuPool, SurfaceSequencesAreIndependentAndInvalidConfigurationRefuses) {
   Fixture f; GpuPool pool(std::move(f.copier)); EXPECT_FALSE(pool.Configure(0, 16));
   ASSERT_TRUE(pool.Configure(2, 32)); EXPECT_FALSE(pool.Configure(2, 32));

@@ -73,6 +73,7 @@ class Bridge final : public content::AlloyGuestIntegration {
 
 struct NativeRequests::PendingInfo {
   Operation operation;
+  uint64_t generation = 0;
   base::RepeatingCallback<bool(const base::DictValue&,
                                 const std::vector<std::string>&)> validate;
   bool accepted = false;
@@ -198,14 +199,16 @@ void NativeRequests::Request(content::RenderFrameHost* original,
   }
   const Owner owner = owner_;
   const auto native_admission = Capture(original, false);
+  const uint64_t clipboard_generation = operation == Operation::kClipboardWrite ? generation_() : 0;
   data.details.Set("requesting-origin", original->GetLastCommittedOrigin().Serialize());
   data.details.Set("embedding-origin",
                    original->GetMainFrame()->GetLastCommittedOrigin().Serialize());
   if (!data.details.contains("generation"))
     data.details.Set("generation", std::to_string(generation_()));
-  auto admitted = [native_admission,
+  auto admitted = [native_admission, weak = weak_.GetWeakPtr(), clipboard_generation,
                     adapter = std::move(data.admitted)] {
-    return native_admission && native_admission.Run() &&
+    return (!clipboard_generation || (weak && weak->generation_() == clipboard_generation)) &&
+        native_admission && native_admission.Run() &&
         (!adapter || adapter.Run());
   };
   std::string metadata, sizes;
@@ -222,6 +225,7 @@ void NativeRequests::Request(content::RenderFrameHost* original,
   auto request_id = std::make_shared<uint64_t>(0);
   auto info = std::make_shared<PendingInfo>();
   info->operation = operation;
+  info->generation = clipboard_generation;
   info->ui_reply = operation == Operation::kMenu || operation == Operation::kDragSource ||
       operation == Operation::kFullscreen || operation == Operation::kClipboardWrite ||
       operation == Operation::kSelectFiles || operation == Operation::kDownload ||
@@ -273,7 +277,7 @@ void NativeRequests::Request(content::RenderFrameHost* original,
 }
 
 void NativeRequests::Call(Owner owner, const std::string& operation,
-                           const std::string& payload, ProviderReply reply) {
+                           const std::string& payload, ProviderReply reply, DeliveryCheck check) {
   if (closed_ || owner != owner_) {
     reply(ProviderResult::kCancelled, {});
     return;
@@ -326,15 +330,29 @@ void NativeRequests::Call(Owner owner, const std::string& operation,
     auto found = valid ? pending_.find(request_id) : pending_.end();
     auto info = found == pending_.end() ? nullptr : found->second;
     valid = valid && info && info->ui_reply;
+    const bool clipboard_write = action.kind == "clipboard-write-outcome";
+    if (info && info->generation && action.generation != info->generation) {
+      reply(ProviderResult::kFailed, {});
+      return;
+    }
     const auto event = event_;
     action.dispatch_us = clock_();
+    if (check && !check()) { reply(ProviderResult::kRetired, {}); return; }
     const bool finished = valid && requests_.Finish(owner, request_id,
         details->GetBool("allow"), details->GetString("reply").ToString());
-    action.outcome = finished && info->accepted ? "accepted" : "rejected:denied";
+    if (clipboard_write && !finished) {
+      action.dispatch_us = 0;
+      action.outcome = "retired";
+    } else if (!finished || !info->accepted) {
+      action.outcome = "rejected:denied";
+    } else {
+      action.outcome = info->operation == Operation::kClipboardWrite ? "offered" : "accepted";
+    }
     std::string receipt;
     if (stream::PackInteraction(action, &receipt))
       event(owner, stream::kInteractionOperation, std::move(receipt));
-    reply(finished ? ProviderResult::kOk : ProviderResult::kFailed, {});
+    reply(finished ? ProviderResult::kOk :
+          clipboard_write ? ProviderResult::kRetired : ProviderResult::kFailed, {});
     return;
   }
   if (operation == "clipboard-changed" && payload.empty()) {

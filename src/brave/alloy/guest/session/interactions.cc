@@ -36,8 +36,13 @@ std::optional<Interactions::Action> Interactions::Complete(uint64_t view, uint64
   auto action = std::move(found->second); pending_.erase(found);
   return action;
 }
-void Interactions::RetireView(uint64_t view) {
+std::vector<Interactions::Action> Interactions::RetireView(uint64_t view) {
   ids_.erase(view);
-  std::erase_if(pending_, [view](const auto& action) { return action.first.first == view; });
+  std::vector<Action> retired;
+  for (auto it = pending_.lower_bound({view, 0}); it != pending_.end() && it->first.first == view;) {
+    retired.push_back(std::move(it->second));
+    it = pending_.erase(it);
+  }
+  return retired;
 }
 }  // namespace alloy::guest

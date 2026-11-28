@@ -40,6 +40,24 @@ class WorkerRendererTests(unittest.TestCase):
              patch.object(probe, 'Path', side_effect=AssertionError('Exited pid must not be looked up')):
             self.assertEqual([], probe.worker_renderers(self.processes()))
 
+    def test_worker_proves_renderer_identity_after_held_census(self):
+        # The transport can begin while the fork still has its zygote title
+        # and the renderer's threads have not started. The actual worker
+        # must later be observed on this same pinned process.
+        processes = Mock(members=[dict(pid=11, role='zygote')], handles=[21])
+        poll = Mock()
+        poll.poll.return_value = []
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            task = root / '11' / 'task' / '11'
+            task.mkdir(parents=True)
+            with patch.object(probe, 'Path', return_value=root), \
+                 patch.object(probe.select, 'poll', return_value=poll):
+                (task / 'comm').write_text('Zygote\n')
+                self.assertEqual([], probe.worker_renderers(processes))
+                (task / 'comm').write_text('DedicatedWorker\n')
+                self.assertEqual([(processes.members[0], 21)], probe.worker_renderers(processes))
+
     def test_process_without_worker_is_not_admitted(self):
         # Exercise the real proc task path, not only the fixture's fake tree.
         # No renderer identity is inferred from ordering or the command line.

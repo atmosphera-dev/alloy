@@ -178,7 +178,7 @@ class GuestProbeTests(unittest.TestCase):
         self.assertEqual('browser', process_role([b'/engine', b'']))
         self.assertEqual('supervisor', process_role([b'/host', b'--alloy-supervisor', b'']))
 
-    def test_inherited_zygote_title_requires_positive_dedicated_worker_comm(self):
+    def test_inherited_zygote_title_requires_positive_native_thread_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             out = root / 'out with spaces'
@@ -189,7 +189,10 @@ class GuestProbeTests(unittest.TestCase):
             for pid, comm, role in ((11, 'DedicatedWorker', 'zygote'),
                                     (12, 'alloy_guest_eng', 'zygote'),
                                     (13, None, 'zygote'),
-                                    (14, 'DedicatedWorker', 'utility')):
+                                    (14, 'DedicatedWorker', 'utility'),
+                                    (15, 'Compositor', 'zygote'),
+                                    (16, 'VizCompositorTh', 'zygote'),
+                                    (17, 'Chrome_ChildIOT', 'zygote')):
                 row = proc / str(pid)
                 row.mkdir(parents=True)
                 (row / 'exe').symlink_to(engine)
@@ -198,12 +201,13 @@ class GuestProbeTests(unittest.TestCase):
                     task = row / 'task' / str(pid + 100)
                     task.mkdir(parents=True)
                     (task / 'comm').write_text(comm + '\n')
-            with patch('guest_test_support.session.descendants', return_value=[11, 12, 13, 14]), \
+            with patch('guest_test_support.session.descendants', return_value=list(range(11, 18))), \
                  patch('guest_test_support.session.Path', return_value=proc), \
                  patch('guest_test_support.session.os.pidfd_open', side_effect=lambda _: os.open('/proc/self', os.O_RDONLY)):
                 owned = OwnedProcesses(10, out)
                 try:
-                    self.assertEqual(['renderer', 'zygote', 'zygote', 'utility'],
+                    self.assertEqual(['renderer', 'zygote', 'zygote', 'utility',
+                                      'renderer', 'gpu-process', 'zygote'],
                                      [p['role'] for p in owned.members])
                 finally:
                     owned.close()

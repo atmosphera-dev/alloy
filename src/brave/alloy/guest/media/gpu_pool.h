@@ -13,20 +13,25 @@ class GpuPool {
   bool Configure(uint32_t slots, uint64_t bytes);
   std::optional<stream::FrameInfo> Capture(Owner owner, uint64_t generation,
       uint64_t surface, const GpuSource& source, uint64_t capture,
-      std::optional<uint64_t> reference, int64_t source_time);
+      std::optional<uint64_t> reference, int64_t source_time,
+      bool* unavailable = nullptr);
   std::vector<int> Handles(uint64_t token) const;
   bool Release(Owner owner, uint64_t token);
   bool FailLease(Owner owner, uint64_t token);
   void Drop(Owner owner, uint64_t token);
   void Retire();
-  void ResetCopier(std::unique_ptr<GpuCopier> copier);
+  bool ResetCopier(std::unique_ptr<GpuCopier> copier);
+  // Stop production, but keep old leases charged until their original release.
+  stream::FrameProgress StopCapture();
+  size_t held_slots() const { return live_.size(); }
+  uint64_t held_bytes() const { return bytes_; }
  private:
   struct Slot { stream::FrameInfo info; GpuAllocation allocation; };
   std::unique_ptr<GpuCopier> copier_;
   std::map<uint64_t, Slot> live_;
   uint32_t capacity_ = 0;
-  uint64_t budget_ = 0, bytes_ = 0, next_token_ = 1;
-  uint64_t sequence_[2] = {}, dropped_[2] = {};
+  uint64_t budget_ = 0, bytes_ = 0;
+  stream::FrameProgress progress_;
   bool retired_ = false;
 };
 }  // namespace alloy::guest::media

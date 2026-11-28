@@ -5,6 +5,7 @@
 #include <set>
 #include <functional>
 #include <map>
+#include "brave/alloy/guest/providers.h"
 #include "brave/alloy/guest/stream/interaction.h"
 #include "cef/include/alloy/alloy_guest_stream.h"
 #include "cef/include/cef_browser.h"
@@ -24,7 +25,7 @@ class Input {
   void Dispatch(Owner owner, uint64_t generation, const CefRect& view,
                 bool popup_visible, const CefRect& popup,
                 CefRefPtr<CefBrowser> browser, InteractionData input,
-                std::function<uint64_t()> clock, Receipt receipt);
+                std::function<uint64_t()> clock, Receipt receipt, DeliveryCheck check = {});
  private:
   uint64_t last_id_ = 0;
   std::set<int> touches_;

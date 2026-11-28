@@ -137,7 +137,8 @@ class SelectionFixture:
                     # Reject the source and send cancelled before any later sync.
                     downstream.sendall(wire(self.selection, (8 << 16) | 2))
                     self.received.append('cancelled')
-                return b''
+                if self.mode != 'retire':
+                    return b''
             elif object_id == 1 and opcode == 0 and self.selection and not self.callback:
                 self.callback = arg()
                 self.received.append('publish-sync')
@@ -145,6 +146,8 @@ class SelectionFixture:
             if self.mode == 'missing-device':
                 self.received.append('data-device-manager-omitted')
                 return b''
+        elif self.mode == 'retire' and object_id == self.selection and opcode == 1:
+            self.received.append('source-send')
         elif self.callback and (object_id == self.callback and opcode == 0 or
                                 object_id == 1 and opcode == 1 and arg() == self.callback):
             if object_id == self.callback:

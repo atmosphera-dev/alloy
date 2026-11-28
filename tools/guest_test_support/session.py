@@ -41,7 +41,7 @@ def descendants(pid):
     return found
 
 
-def process_role(arguments, executable=None):
+def process_role(arguments, executable=None, threads=lambda: ()):
     # Chromium rewrites /proc/cmdline to one space-separated process title.
     # Before that rewrite, the same flags are distinct NUL-separated arguments.
     fields = [field for field in arguments if field]
@@ -57,8 +57,31 @@ def process_role(arguments, executable=None):
     for field in fields:
         match = re.fullmatch(rb'--type=([a-z0-9-]+)', field)
         if match:
-            return match[1].decode()
+            role = match[1].decode()
+            if role == 'zygote':
+                # Linux can retain the zygote title after the child enters
+                # its native main. Use positive, role-specific Chromium thread
+                # identities; common child threads and ancestry cannot prove
+                # that a renderer or GPU process was admitted.
+                names = set(threads())
+                if names & {'CrGpuMain', 'VizCompositorTh', 'GpuWatchdog'}:
+                    return 'gpu-process'
+                if names & {'CrRendererMain', 'Compositor', 'DedicatedWorker'}:
+                    return 'renderer'
+            return role
     return 'browser'
+
+
+def process_threads(proc):
+    try:
+        tasks = list((proc / 'task').iterdir())
+    except FileNotFoundError:
+        return
+    for task in tasks:
+        try:
+            yield (task / 'comm').read_text().rstrip('\n')
+        except FileNotFoundError:
+            continue
 
 
 class OwnedProcesses:
@@ -79,23 +102,7 @@ class OwnedProcesses:
             if exe not in {out / 'alloy_guest_host', out / 'alloy_guest_engine'}:
                 os.close(handle)
                 continue
-            role = process_role(argv, str(exe))
-            if exe.name == 'alloy_guest_engine' and role == 'zygote':
-                # A renderer fork can retain its parent's title. A fixture's
-                # live Blink dedicated worker identifies its renderer without
-                # inferring it from ancestry or counting the spare zygotes.
-                try:
-                    tasks = list((proc / 'task').iterdir())
-                except FileNotFoundError:
-                    tasks = []
-                for task in tasks:
-                    try:
-                        comm = (task / 'comm').read_text().rstrip('\n')
-                    except FileNotFoundError:
-                        continue
-                    if comm == 'DedicatedWorker':
-                        role = 'renderer'
-                        break
+            role = process_role(argv, str(exe), lambda: process_threads(proc))
             self.members.append({'pid': pid, 'exe': str(exe), 'role': role})
             self.handles.append(handle)
 

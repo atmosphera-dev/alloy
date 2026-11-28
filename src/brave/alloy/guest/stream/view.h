@@ -20,7 +20,8 @@ class View {
   View(Owner owner, int width, int height, StreamEvent event,
         SendResource resource, std::function<uint64_t()> clock,
         std::function<std::optional<uint64_t>(base::TimeTicks)> reference_clock = {},
-        std::string gpu_adapter = {}, bool gpu_frames = false);
+        std::string gpu_adapter = {}, bool gpu_frames = false,
+        std::function<void()> gpu_pictures_lost = {});
   void Bind(CefRefPtr<CefBrowser> browser);
   bool InitialGeometry(int width, int height, double scale);
   bool started() const { return started_ && !retired_; }
@@ -36,13 +37,16 @@ class View {
   bool ScreenPoint(int x, int y, int& screen_x, int& screen_y) const;
   void Paint(uint64_t surface, const void* pixels, int width, int height);
   void AcceleratedPaint(uint64_t surface, const CefAcceleratedPaintInfo& info);
+  bool uses_gpu_pictures() const { return gpu_frames_; }
+  bool UseCpuPictures();
   void PumpGpu();
   void PopupShow(bool visible);
   void PopupSize(const CefRect& rectangle);
   void Cursor(cef_cursor_type_t type, const CefCursorInfo& info);
   void Ime(const CefRange& selection, const std::vector<CefRect>& bounds);
   void Call(const Owner& owner, const std::string& operation,
-            const std::string& payload, bool document_ready, ProviderReply reply);
+            const std::string& payload, bool document_ready, ProviderReply reply,
+            DeliveryCheck check = {});
   void Release(const Owner& original, const std::string& payload, ProviderReply reply);
  private:
   void Configured();
@@ -63,9 +67,8 @@ class View {
   bool starved_ = false;
   FramePool pool_;
   const std::string gpu_adapter_;
-  const bool gpu_frames_;
+  bool gpu_frames_;
   std::unique_ptr<media::GpuPool> gpu_pool_;
-  base::TimeTicks next_gpu_frame_;
   Input input_;
   bool popup_visible_ = false;
   CefRect popup_;
@@ -74,6 +77,7 @@ class View {
   const SendResource resource_;
   const std::function<uint64_t()> clock_;
   const std::function<std::optional<uint64_t>(base::TimeTicks)> reference_clock_;
+  const std::function<void()> gpu_pictures_lost_;
 };
 }  // namespace alloy::guest::stream
 #endif

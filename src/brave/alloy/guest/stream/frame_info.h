@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #ifndef BRAVE_ALLOY_GUEST_STREAM_FRAME_INFO_H_
 #define BRAVE_ALLOY_GUEST_STREAM_FRAME_INFO_H_
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -10,6 +11,12 @@
 #include "brave/alloy/guest/media/gpu_types.h"
 #include "brave/alloy/guest/protocol/session.h"
 namespace alloy::guest::stream {
+// Transport identity and loss counters survive producer replacement.
+struct FrameProgress {
+  uint64_t next_token = 1;
+  std::array<uint64_t, 2> sequence = {}, dropped = {};
+};
+
 // Shared resource metadata. CPU and GPU producers use the same M3 owner,
 // announcement, credit and release contract, not each other's pool internals.
 struct FrameInfo {

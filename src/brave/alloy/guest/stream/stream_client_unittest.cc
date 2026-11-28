@@ -101,9 +101,50 @@ TEST(GuestStreamClient, DoesNotDeliverReceiptQueuedBeforeGeometryChanged) {
   EXPECT_EQ(0u, handler->receipts) << "delivered stale timing epoch " << handler->last_epoch;
 }
 
-TEST(GuestStreamClient, EqualNumericOwnersDoNotAuthorizeFramesFromElsewhere) {
+TEST(GuestStreamClient, LateHalfDoesNotCompleteRetiredFrameTwice) {
+  StreamFixture f;
+  std::vector<std::pair<Owner, std::string>> released;
+  f.release = [&](Feature feature, Owner owner, std::string payload) {
+    EXPECT_EQ(Feature::kStream, feature);
+    released.emplace_back(owner, std::move(payload));
+    return true;
+  };
+  CefRefPtr<Handler> handler = new Handler;
+  ASSERT_TRUE(f.stream->Start(handler, 1, 16));
+  f.Event("configured", {"4", "2", "2", "1"});
+
+  FrameInfo info;
+  info.owner = kOwner;
+  info.generation = 4;
+  info.token = info.sequence = 1;
+  info.width = info.height = 2;
+  info.stride = 8;
+  info.bytes = 16;
+  std::string description, packet;
+  ASSERT_TRUE(PackFrame(info, &description));
+  ASSERT_TRUE(PackExtension({Feature::kStream, info.token, "frame", description}, &packet));
+  auto delivered = handler->picture.get_future();
+  f.sink->Event(kOwner, "frame", description);
+  f.sink->OwnerChanged({1, 3, 4, 5});
+  ASSERT_EQ(1u, released.size());
+  EXPECT_EQ(kOwner, released.front().first);
+
+  Resource late;
+  late.envelope = {Message::kExtensionResource, {}, 0, kOwner, std::move(packet)};
+  late.handles.emplace_back(memfd_create("retired-frame-fixture", MFD_CLOEXEC));
+  ASSERT_TRUE(late.handles.back().is_valid());
+  f.sink->Resource(std::move(late));
+  EXPECT_EQ(1u, released.size()) << "late resource recreated an already retired lease";
+  EXPECT_EQ("retired:1", released.front().second);
+  f.sink->Retire();
+  f.sink->Wait();
+  EXPECT_EQ(std::future_status::timeout, delivered.wait_for(std::chrono::seconds(0)));
+}
+
+TEST(GuestStreamClient, ImportedCpuFrameBelongsOnlyToItsDeliveringStream) {
   StreamFixture a, b;
   CefRefPtr<Handler> ha = new Handler, hb = new Handler;
+  auto delivered = ha->picture.get_future();
   ASSERT_TRUE(a.stream->Start(ha, 2, 1024));
   ASSERT_TRUE(b.stream->Start(hb, 2, 1024));
   a.Event("configured", {"4", "10", "10", "1"});
@@ -112,6 +153,7 @@ TEST(GuestStreamClient, EqualNumericOwnersDoNotAuthorizeFramesFromElsewhere) {
   FrameInfo info;
   info.owner = kOwner;
   info.generation = 4;
+  info.token = info.sequence = 1;
   info.width = info.height = 2;
   info.stride = 8;
   info.bytes = 16;
@@ -120,20 +162,75 @@ TEST(GuestStreamClient, EqualNumericOwnersDoNotAuthorizeFramesFromElsewhere) {
   ASSERT_EQ(0, ftruncate(pixels.get(), 16));
   ASSERT_EQ(0, fcntl(pixels.get(), F_ADD_SEALS,
       F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL));
-  auto cpu = ImportFrame(info, std::move(pixels), [] {});
+  std::string description, packet;
+  ASSERT_TRUE(PackFrame(info, &description));
+  ASSERT_TRUE(PackExtension({Feature::kStream, info.token, "frame", description}, &packet));
+  Resource resource;
+  resource.envelope = {Message::kExtensionResource, {}, 0, kOwner, std::move(packet)};
+  resource.handles.push_back(std::move(pixels));
+  a.sink->Resource(std::move(resource));
+  a.sink->Event(kOwner, "frame", std::move(description));
+  ASSERT_EQ(std::future_status::ready, delivered.wait_for(std::chrono::seconds(3)));
+  auto cpu = delivered.get();
   ASSERT_TRUE(cpu);
-
-  media::GpuAllocation storage;
-  storage.layout = {123, media::kGpuArgb8888, 0, {{8, 0, 16}}};
-  storage.planes.emplace_back(memfd_create("stream-gpu-fixture", MFD_CLOEXEC));
-  storage.acquire.reset(eventfd(1, EFD_CLOEXEC));
-  info.stride = 0;
-  info.gpu = storage.layout;
-  auto gpu = media::MakeValidatedGpuFrame(info, std::move(storage),
-      std::make_shared<media::GpuRetirements>(), [] {});
-  ASSERT_TRUE(gpu);
+  ASSERT_FALSE(cpu->GetGpuBuffer());
+  EXPECT_TRUE(CanTargetFrame(a.stream, cpu)) << "delivering stream rejected its CPU frame";
   EXPECT_FALSE(CanTargetFrame(b.stream, cpu)) << "foreign CPU frame was accepted";
-  EXPECT_FALSE(CanTargetFrame(b.stream, gpu)) << "foreign GPU frame was accepted";
+}
+
+TEST(GuestStreamClient, CpuGenerationRetiresIncompleteGpuJoinExactlyOnce) {
+  StreamFixture f;
+  int retired = 0;
+  f.release = [&](Feature feature, Owner owner, std::string payload) {
+    EXPECT_EQ(Feature::kStream, feature);
+    EXPECT_EQ(kOwner, owner);
+    if (payload == "retired:1") ++retired;
+    return true;
+  };
+  CefRefPtr<Handler> handler = new Handler;
+  auto delivered = handler->picture.get_future();
+  ASSERT_TRUE(f.stream->Start(handler, 1, 16));
+  f.Event("configured", {"4", "2", "2", "1"});
+  FrameInfo info;
+  info.owner = kOwner;
+  info.generation = 4;
+  info.token = info.sequence = 1;
+  info.width = info.height = 2;
+  info.bytes = 16;
+  info.gpu = {123, media::kGpuArgb8888, 0, {{8, 0, 16}}};
+  auto packet = [&] {
+    std::string description, payload;
+    EXPECT_TRUE(PackFrame(info, &description));
+    EXPECT_TRUE(PackExtension({Feature::kStream, info.token, "frame", description}, &payload));
+    f.sink->Event(kOwner, "frame", std::move(description));
+    return Envelope{Message::kExtensionResource, {}, 0, kOwner, std::move(payload)};
+  };
+  Resource old;
+  old.envelope = packet();
+  old.handles.emplace_back(memfd_create("retired-gpu", MFD_CLOEXEC));
+  old.handles.emplace_back(eventfd(1, EFD_CLOEXEC));
+  f.Event("configured", {"6", "2", "2", "1"});
+  EXPECT_EQ(1, retired);
+  f.sink->Resource(std::move(old));
+  EXPECT_EQ(1, retired);
+
+  info.generation = 6;
+  info.token = info.sequence = 2;
+  info.stride = 8;
+  info.gpu = {};
+  Resource cpu;
+  cpu.envelope = packet();
+  cpu.handles.emplace_back(memfd_create("replacement-cpu", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+  ASSERT_TRUE(cpu.handles.front().is_valid());
+  ASSERT_EQ(0, ftruncate(cpu.handles.front().get(), 16));
+  ASSERT_EQ(0, fcntl(cpu.handles.front().get(), F_ADD_SEALS,
+                    F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL));
+  f.sink->Resource(std::move(cpu));
+  ASSERT_EQ(std::future_status::ready, delivered.wait_for(std::chrono::seconds(3)));
+  auto frame = delivered.get();
+  ASSERT_TRUE(frame);
+  EXPECT_FALSE(frame->GetGpuBuffer());
+  EXPECT_EQ(2u, frame->GetSequence());
 }
 
 class TestCopier final : public media::GpuCopier {

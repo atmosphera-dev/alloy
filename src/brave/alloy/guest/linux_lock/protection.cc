@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
+#include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/strings/string_util.h"
 #include "base/values.h"
@@ -82,7 +83,7 @@ std::string LinuxUserNamespaceUnavailableReason() {
 std::optional<std::array<std::string, 5>> LinuxProtectionFields(
     int abi, const LinuxSandboxFacts& sandbox, bool developmental_unavailable,
     const std::string& render_node, const std::string& requested_render_node,
-    bool gpu_ready, bool gpu_node_usable) {
+    bool gpu_ready, bool gpu_node_usable, StartupCompositor startup_compositor) {
   if ((developmental_unavailable ? abi != 0 : abi < 3) ||
       !sandbox.observed || !sandbox.browser_nnp ||
       !sandbox.renderer_nnp || sandbox.renderer_seccomp != 2 ||
@@ -132,6 +133,7 @@ std::optional<std::array<std::string, 5>> LinuxProtectionFields(
   limits.Set("process_isolation", "not-isolated-from-other-same-user-processes-for-ambient-IPC; PID/procfs-view-and-POSIX-session-are-private; not-a-distinct-host-UID; non-process-procfs-controls-not-virtualized");
   limits.Set("device_exceptions", developmental_unavailable ? "not-restricted" : "/dev/null,/dev/random,/dev/urandom WRITE_FILE");
   limits.Set("desktop_handoff", "no app display or session bus environment, endpoint or descriptor");
+  limits.Set("startup_compositor", startup_compositor == StartupCompositor::kGpu ? "gpu" : "software");
   if (requested_render_node.empty()) {
     limits.Set("gpu_pictures", "GPU pictures not requested");
   } else {
@@ -159,5 +161,14 @@ std::optional<std::array<std::string, 5>> LinuxProtectionFields(
   if (!encoded_coverage || !encoded_native || !encoded_limits) return std::nullopt;
   return std::array<std::string, 5>{developmental_unavailable ? "unavailable" : "data-writes-denied", std::move(*encoded_coverage),
       "verified-tmpfs", std::move(*encoded_native), std::move(*encoded_limits)};
+}
+bool LinuxRecordGpuPicturesLost(std::string& limits_json) {
+  auto limits = base::JSONReader::ReadDict(limits_json, base::JSON_PARSE_RFC);
+  if (!limits || !limits->FindString("requested_render_node")) return false;
+  limits->Set("gpu_pictures", "GPU pictures unavailable: live capture lost; using shared memory");
+  auto encoded = base::WriteJson(*limits);
+  if (!encoded) return false;
+  limits_json = std::move(*encoded);
+  return true;
 }
 }  // namespace alloy::guest

@@ -4,6 +4,7 @@
 #define BRAVE_ALLOY_GUEST_SESSION_INTERACTIONS_H_
 #include <map>
 #include <optional>
+#include <vector>
 #include "brave/alloy/guest/providers.h"
 #include "brave/alloy/guest/stream/interaction.h"
 namespace alloy::guest {
@@ -19,7 +20,7 @@ class Interactions {
   bool Track(Feature feature, Owner owner, stream::InteractionData input);
   Receipt Receive(Feature feature, Owner owner, const stream::InteractionData& receipt);
   std::optional<Action> Complete(uint64_t view, uint64_t id);
-  void RetireView(uint64_t view);
+  std::vector<Action> RetireView(uint64_t view);
  private:
   std::map<uint64_t, uint64_t> ids_;
   std::map<std::pair<uint64_t, uint64_t>, Action> pending_;

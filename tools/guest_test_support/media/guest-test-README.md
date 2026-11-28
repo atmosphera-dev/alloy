@@ -15,15 +15,16 @@ Run `./run-guest-test` for the full test: a short check, then 30 minutes of
 valid playback, plus time to finish the recording and analysis. Keep the
 test window visible and the screen on; the runner does not prevent sleep.
 
-This build explicitly uses protected shared-memory CPU pictures: GPU pictures
-are unavailable because the guest has no display-less allocator. Only the app
-presenter connects to your Wayland session. This is not GPU acceptance.
+The runner requires protected DMA-BUF pictures when it selects a usable GPU
+render node. With no usable node, it requests protected shared-memory CPU
+pictures instead. Only the app presenter connects to your Wayland session.
+The dry run checks the package, not GPU or audio hardware.
 
 Requires x86-64 Linux with Landlock ABI 3 or newer, a Wayland desktop,
 Python 3.11+, `pactl`, and a real default ALSA sound output
 on local PipeWire or PulseAudio. The full test also needs `ffmpeg` and `ffprobe`.
-`--render-node /dev/dri/renderDN` only records optional device inventory; the
-guest does not use it.
+Use `--render-node /dev/dri/renderDN` to require a specific render node instead
+of letting the runner choose one.
 
 Results go to `$XDG_STATE_HOME/alloy-guest-test/results` (default:
 `~/.local/state/alloy-guest-test/results`).

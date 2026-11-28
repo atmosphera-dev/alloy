@@ -11,25 +11,34 @@ bool GpuPool::Configure(uint32_t slots, uint64_t bytes) {
 }
 std::optional<stream::FrameInfo> GpuPool::Capture(Owner owner, uint64_t generation,
     uint64_t surface, const GpuSource& source, uint64_t capture,
-    std::optional<uint64_t> reference, int64_t source_time) {
+    std::optional<uint64_t> reference, int64_t source_time, bool* unavailable) {
+  if (unavailable) *unavailable = false;
   if (surface > 1 || retired_ || !capacity_ || !generation) return std::nullopt;
-  auto& sequence = sequence_[surface];
+  auto& sequence = progress_.sequence[surface];
   if (sequence == std::numeric_limits<uint64_t>::max()) { Retire(); return std::nullopt; }
   ++sequence;
-  auto drop = [&]() -> std::optional<stream::FrameInfo> { ++dropped_[surface]; return std::nullopt; };
+  auto drop = [&]() -> std::optional<stream::FrameInfo> {
+    ++progress_.dropped[surface];
+    return std::nullopt;
+  };
   size_t stride = 0, minimum = 0;
-  if (!ValidateGpuSource(source) || !stream::FrameBytes(source.width, source.height, &stride, &minimum) ||
-      live_.size() >= capacity_ || minimum > budget_ - bytes_ ||
-      next_token_ == std::numeric_limits<uint64_t>::max()) return drop();
+  if (live_.size() >= capacity_ || progress_.next_token == std::numeric_limits<uint64_t>::max()) return drop();
+  const bool valid_source = ValidateGpuSource(source) &&
+      stream::FrameBytes(source.width, source.height, &stride, &minimum);
+  if (valid_source && minimum > budget_ - bytes_) return drop();
   GpuAllocation allocation;
   uint64_t bytes = 0;
-  if (!copier_ || !copier_->Copy(source, &allocation) ||
+  if (!valid_source || !copier_ || !copier_->Copy(source, &allocation) ||
       !GpuLayoutBytes(allocation.layout, source.width, source.height, &bytes) ||
       allocation.planes.size() != allocation.layout.planes.size() || !allocation.acquire.is_valid() ||
-      bytes > budget_ - bytes_) return drop();
+      bytes > budget_) {
+    if (unavailable) *unavailable = true;
+    return drop();
+  }
+  if (bytes > budget_ - bytes_) return drop();
   stream::FrameInfo info;
-  info.owner = owner; info.token = next_token_++; info.generation = generation;
-  info.sequence = sequence; info.dropped = dropped_[surface]; info.time_us = capture;
+  info.owner = owner; info.token = progress_.next_token++; info.generation = generation;
+  info.sequence = sequence; info.dropped = progress_.dropped[surface]; info.time_us = capture;
   info.surface = surface; info.width = source.width; info.height = source.height;
   info.bytes = bytes; info.has_reference = reference.has_value();
   info.reference_time_us = reference.value_or(0); info.source_time_us = source_time;
@@ -54,14 +63,24 @@ bool GpuPool::Release(Owner owner, uint64_t token) {
 void GpuPool::Drop(Owner owner, uint64_t token) {
   auto it = live_.find(token);
   if (it == live_.end() || it->second.info.owner != owner) return;
-  ++dropped_[it->second.info.surface]; Release(owner, token);
+  ++progress_.dropped[it->second.info.surface]; Release(owner, token);
 }
 void GpuPool::Retire() { retired_ = true; live_.clear(); bytes_ = 0; }
 bool GpuPool::FailLease(Owner owner, uint64_t token) {
   const auto slot = live_.find(token);
   if (slot == live_.end() || slot->second.info.owner != owner) return false;
-  Retire();  // Terminal: no failed allocation (or pool credit) may be reused.
+  // This pool never reuses native allocations. Stop producing, settle the
+  // failed lease alone, and leave the other leases with their original owners.
+  copier_.reset();
+  Release(owner, token);
   return true;
 }
-void GpuPool::ResetCopier(std::unique_ptr<GpuCopier> copier) { copier_ = std::move(copier); }
+bool GpuPool::ResetCopier(std::unique_ptr<GpuCopier> copier) {
+  copier_ = std::move(copier);
+  return !!copier_;
+}
+stream::FrameProgress GpuPool::StopCapture() {
+  copier_.reset();
+  return progress_;
+}
 }  // namespace alloy::guest::media

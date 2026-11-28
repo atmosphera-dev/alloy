@@ -20,6 +20,12 @@ can accept shared-memory CPU pictures under the same protection, or decline.
 The legacy `gpu_display` parameter is ignored and can be empty. Only an app
 presenter can connect to Wayland; the guest receives no desktop display service.
 
+Without an admitted render node and allocator at startup, the guest selects the
+software display compositor and still uses timestamped frame-sink capture.
+The Linux limits report records `startup_compositor` (`software` or `gpu`)
+separately from GPU picture availability. Losing GPU pictures after launch
+uses CPU readback without changing the startup compositor.
+
 Call the same stream Start/Configure methods with app-selected slot/byte credits.
 For a GPU frame, `GetGpuBuffer()` returns a separately retainable counted lease.
 GetStride is zero and ReadPixels returns zero: no hidden CPU readback. The GPU

@@ -352,7 +352,7 @@ def input_checks(out, evidence, base, server):
         _, snapshot = state(lambda v: v['dpr'] == 1.5, after=after)
         x, y = center(snapshot, 'click')
         stale = send('pointer', f'down {x} {y} 0 0 1 16', generation=old_generation)
-        assert stale['outcome'] == 'rejected:stale-generation', stale
+        assert stale['outcome'] == 'retired' and not stale['dispatch_us'], stale
         before = len(client.events)
         action = click(snapshot, 'click', 'agent')
         _, snapshot = state(lambda v: v['clicks'] == 2, after=before)
@@ -425,7 +425,7 @@ def input_checks(out, evidence, base, server):
         down = send('pointer', f'down {px} {py} 1 0 1 16')
         up = send('pointer', f'up {px} {py} 1 0 1 0')
         assert down['outcome'] == 'accepted', down
-        assert up['outcome'] in ('accepted', 'rejected:stale-generation'), up
+        assert up['outcome'] in ('accepted', 'retired'), up
         _, snapshot = state(lambda v: v['selected'] == 'c', after=before)
         client.wait('popup', lambda v: v['view'] == 1 and not v['visible'], after=before)
         before = len(client.events)
@@ -479,7 +479,7 @@ def input_checks(out, evidence, base, server):
             for action, modifiers in (('down', 16), ('up', 0)):
                 refused = send('pointer', f'{action} {x} {y} 0 0 1 {modifiers}',
                                document=document, generation=pending_geometry['generation'])
-                assert refused['outcome'] in ('rejected:document-not-ready', 'cancelled-unobserved'), refused
+                assert refused['outcome'] in ('rejected:document-not-ready', 'retired'), refused
                 pending_refusals.append(refused)
         with server.click_lock:
             assert server.clicks == previous_clicks, 'pending navigation dispatched a click to its old page'
@@ -522,6 +522,40 @@ def input_checks(out, evidence, base, server):
         (evidence / 'events.json').write_text(json.dumps(client.events, indent=2) + '\n')
 
 
+def retire_buffered_press(client, out, x, y):
+    with_processes = OwnedProcesses(client.process.pid, out)
+    try:
+        (browser, handle), = [(row, fd) for row, fd in zip(with_processes.members, with_processes.handles)
+                             if row['exe'].endswith('/alloy_guest_engine') and row['role'] == 'browser']
+        proc = Path('/proc') / str(browser['pid'])
+        # Guest engine's private control endpoint (alloy_guest_runtime.h).
+        control = os.readlink(proc / 'fd' / '198').removeprefix('socket:[').removesuffix(']')
+
+        def buffered():
+            rows = subprocess.check_output(['ss', '-xanH'], text=True).splitlines()
+            row, = [row.split() for row in rows if len(row.split()) > 5 and row.split()[5] == control]
+            return int(row[2])
+
+        signal.pidfd_send_signal(handle, signal.SIGSTOP)
+        try:
+            deadline = time.monotonic() + 5
+            while '\nState:\tT' not in (proc / 'status').read_text():
+                assert time.monotonic() < deadline, 'engine did not stop'
+                time.sleep(.01)
+            assert buffered() == 0, 'control lane was not quiet before the press'
+            press = client.command(f'seat press {x} {y}', 'seat-command')
+            assert press['id'], press
+            while buffered() == 0:
+                assert time.monotonic() < deadline, 'press never reached the stopped engine socket'
+                time.sleep(.01)
+            client.command('seat retire', 'seat-command')
+        finally:
+            signal.pidfd_send_signal(handle, signal.SIGCONT)
+        return press['id']
+    finally:
+        with_processes.close()
+
+
 def edge_checks(out, evidence, base, case):
     evidence.mkdir()
     client = Client(out, evidence)
@@ -531,7 +565,7 @@ def edge_checks(out, evidence, base, case):
         before = len(client.events)
         client.command('configure 520 360 1', 'configure-queued', lambda v: v['ok'])
         geometry = client.wait('configured', lambda v: v['width'] == 520, after=before)
-        if case in ('seat-retirement', 'queued-seat-retirement'):
+        if case in ('seat-retirement', 'queued-seat-retirement', 'in-flight-seat-retirement'):
             client.command('seat-track-frames', 'seat-tracking')
         after = len(client.events)
         fixture = '/input.html' + ('?timing' if case == 'popup-timing' else '')
@@ -594,14 +628,28 @@ def edge_checks(out, evidence, base, case):
             # release from CEF's legacy notification. Normal up still does that.
             action('pointer', f'up {x} {y} 0 0 1 0')
             state(lambda v: v['captureLost'] > 1, before)
-        elif case in ('seat-retirement', 'queued-seat-retirement'):
+        elif case in ('seat-retirement', 'queued-seat-retirement', 'in-flight-seat-retirement'):
             rectangle = snapshot['rectangles']['capture']
             x, y = round(rectangle['x'] + 10), round(rectangle['y'] + 10)
             client.send('seat-hold-frame')
             held = client.wait('seat-frame-held')
             assert held['generation'] == geometry['generation'], held
             assert client.command('seat create', 'seat-command')['target']
-            if case == 'queued-seat-retirement':
+            if case == 'in-flight-seat-retirement':
+                before = len(client.events)
+                retired = retire_buffered_press(client, out, x, y)
+                receipt = client.wait('interaction', lambda v: v['id'] == retired, after=before)
+                if receipt['outcome'] == 'accepted':
+                    state(lambda v: v['captureDown'] > 0, before)
+                assert receipt['outcome'] == 'retired' and not receipt['dispatch_us'], (
+                    'in-flight retired press reached native dispatch', receipt)
+                assert client.command('seat create', 'seat-command')['target']
+                action('pointer', f'down {x} {y} 0 0 1 16')
+                action('pointer', f'up {x} {y} 0 0 1 0')
+                state(lambda v: v['captureDown'] == 1, before)
+                assert len([v for v in client.events[before:] if v['event'] == 'interaction' and
+                            v['id'] == retired]) == 1
+            elif case == 'queued-seat-retirement':
                 client.command(f'seat retire-on-title {x} {y}', 'seat-command')
                 button = snapshot['rectangles']['click']
                 bx, by = round(button['x'] + 10), round(button['y'] + 10)
@@ -610,7 +658,7 @@ def edge_checks(out, evidence, base, case):
                 queued = client.wait('seat-queued-and-retired')
                 assert queued['id'], queued
                 receipt = client.wait('interaction', lambda v: v['id'] == queued['id'])
-                assert receipt['outcome'] == 'cancelled-unobserved' and not receipt['dispatch_us'], (
+                assert receipt['outcome'] == 'retired' and not receipt['dispatch_us'], (
                     'queued retired target reached native dispatch', receipt)
             else:
                 down = client.command(f'seat press {x} {y}', 'seat-command')
@@ -649,7 +697,7 @@ def edge_checks(out, evidence, base, case):
             sx, sy = round(select_rect['x'] + 10), round(select_rect['y'] + 10)
             before = len(client.events)
             action('pointer', f'down {sx} {sy} 0 0 1 16')
-            action('pointer', f'up {sx} {sy} 0 0 1 0', outcomes=('accepted', 'rejected:stale-generation'))
+            action('pointer', f'up {sx} {sy} 0 0 1 0', outcomes=('accepted', 'retired'))
             popup = client.wait('popup', lambda v: v['visible'] and v['width'] > 0, after=before)
             assert popup['generation'] > geometry['generation'], popup
             popup_at = client.events.index(popup)
@@ -679,7 +727,7 @@ def edge_checks(out, evidence, base, case):
             late = client.command(f'input 1 app {page["document"]} {old} 123457 pointer '
                                   f'up {x} {y} 0 0 1 0', 'queued-input')
             receipt = client.wait('interaction', lambda v: v['id'] == late['id'])
-            assert receipt['outcome'] == 'rejected:stale-generation', receipt
+            assert receipt['outcome'] == 'retired' and not receipt['dispatch_us'], receipt
             action('pointer', 'move -20 -20 0 0 0 0', outcomes=('rejected:coordinates',))
             action('pointer', f'move {x} {y} 0 0 0 0')
             action('pointer', f'down {x} {y} 0 0 1 16')
@@ -696,7 +744,7 @@ def edge_checks(out, evidence, base, case):
             page = load
             for event, modifiers in (('down', 16), ('up', 0)):
                 action('pointer', f'{event} 20 20 0 0 1 {modifiers}', document=old_document,
-                       outcomes=('cancelled-unobserved', 'rejected:stale-generation'))
+                       outcomes=('retired',))
             action('pointer', 'down 20 20 0 0 1 16')
             action('pointer', 'up 20 20 0 0 1 0')
             state(lambda v: v['clicks'] == 1, before)
@@ -723,7 +771,10 @@ def worker_renderers(processes):
     """A live fixture worker identifies its actual renderer, not Chromium's spare."""
     result = []
     for row, handle in zip(processes.members, processes.handles):
-        if row['role'] != 'renderer':
+        # A snapshot taken before Chromium starts the renderer's threads may
+        # still label that fork as a zygote. Use the live worker on the same
+        # pinned process as positive evidence, not the old role label.
+        if row['role'] not in ('renderer', 'zygote'):
             continue
         poll = select.poll()
         poll.register(handle, select.POLLIN)
@@ -734,7 +785,7 @@ def worker_renderers(processes):
                      for task in (Path('/proc') / str(row['pid']) / 'task').iterdir()]
         except FileNotFoundError:
             continue
-        if 'DedicatedWorker' in names:
+        if 'DedicatedWorker' in names and not poll.poll(0):
             result.append((row, handle))
     return result
 
@@ -766,9 +817,13 @@ def cross_site_crash(out, evidence, base, server):
         queued_b = client.command('navigate ' + cross_site, 'navigate-queued', lambda v: v['ok'])
         assert server.cross_site_waiting.wait(30), 'B did not reach the held server'
         pending = OwnedProcesses(client.process.pid, out)
-        others = [row for row in pending.members if row['role'] == 'renderer' and row != old]
+        # Snapshot identities before A dies. The held HTTP request can be
+        # observed before B's renderer threads are initialized. The assertion
+        # below identifies B positively within this exact pre-crash census.
+        others = [row for row in pending.members if row['role'] in ('renderer', 'zygote')
+                  and row['pid'] != old['pid']]
         assert others, ('No separate renderer while B is held', pending.members)
-        receipt['pending_renderers'] = others
+        receipt['pending_renderer_candidates'] = others
         signal.pidfd_send_signal(handle, signal.SIGKILL)
         poll = select.poll()
         poll.register(handle, select.POLLIN)
@@ -782,7 +837,7 @@ def cross_site_crash(out, evidence, base, server):
         assert server.cross_site_executed_B.wait(30), 'Held B did not execute after A died'
         committed = worker_renderers(pending)
         assert len(committed) == 1 and committed[0][0] in others, committed
-        receipt['committed_renderer'] = committed[0][0]
+        receipt['committed_renderer'] = dict(committed[0][0], role='renderer')
         title = client.wait('title', lambda v: v['title'] == 'CUSTODY_B' and
                             v['document'] == outcome['document'], after=after, timeout=30)
         frame = client.wait('frame', lambda v: v['document'] == title['document'] and
@@ -836,7 +891,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--check', choices=('frames', 'cross-site-crash', 'resize-during-press',
-                                            'seat-retirement', 'queued-seat-retirement', 'popup-timing', 'all'),
+                                            'seat-retirement', 'queued-seat-retirement',
+                                            'in-flight-seat-retirement', 'popup-timing', 'all'),
                         required=True)
     parser.add_argument('--evidence', type=Path, required=True)
     args = parser.parse_args(argv)
@@ -864,14 +920,15 @@ def main(argv=None):
     try:
         base = f'http://127.0.0.1:{server.server_port}'
         rows = frames(out, evidence, base) if args.check in ('frames', 'all') else []
-        if args.check in ('resize-during-press', 'seat-retirement', 'queued-seat-retirement', 'popup-timing'):
+        if args.check in ('resize-during-press', 'seat-retirement', 'queued-seat-retirement',
+                          'in-flight-seat-retirement', 'popup-timing'):
             rows.append(edge_checks(out, evidence / args.check, base, args.check))
         if args.check in ('cross-site-crash', 'all'):
             rows.append(cross_site_crash(out, evidence / 'cross-site-crash', base, server))
         if args.check == 'all':
             rows.extend(input_checks(out, evidence / 'input', f'http://127.0.0.1:{server.server_port}', server))
             for case in ('empty-text', 'touch-capture', 'pointer-capture', 'seat-retirement',
-                         'queued-seat-retirement', 'popup-timing', 'resize-during-press',
+                         'queued-seat-retirement', 'in-flight-seat-retirement', 'popup-timing', 'resize-during-press',
                          'non-committing-navigation', 'full-budget-resize'):
                 rows.append(edge_checks(out, evidence / case, f'http://127.0.0.1:{server.server_port}', case))
             rows.append(startup_failure(out, evidence / 'startup-failure'))

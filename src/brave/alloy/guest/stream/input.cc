@@ -117,15 +117,22 @@ void Input::RetirePointer(CefRefPtr<CefBrowser> browser) {
 }
 void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
                       bool visible, const CefRect& popup, CefRefPtr<CefBrowser> browser,
-                      InteractionData input, std::function<uint64_t()> clock, Receipt receipt) {
+                      InteractionData input, std::function<uint64_t()> clock, Receipt receipt,
+                      DeliveryCheck check) {
+  auto retire = [&] {
+    input.dispatch_us = 0;
+    input.outcome = "retired";
+    receipt(owner, std::move(input));
+  };
   auto reject = [&](const char* reason) {
+    if (check && !check()) { retire(); return; }
     input.dispatch_us = clock(); input.outcome = std::string("rejected:") + reason;
     receipt(owner, std::move(input));
   };
   if (input.id <= last_id_) { reject("event-order"); return; }
   last_id_ = input.id;
   if (input.document != owner.document || input.generation != generation) {
-    reject("stale-generation"); return;
+    retire(); return;
   }
   if (!input.outcome.empty() || input.dispatch_us) { reject("invalid"); return; }
   auto data = ParseDetails(input.details);
@@ -162,9 +169,9 @@ void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
       int button = 0, clicks = 0;
       if (!Integer(data, "button", &button) || button < MBT_LEFT || button > MBT_RIGHT ||
           !Integer(data, "clicks", &clicks) || clicks < 1) { reject("invalid"); return; }
-      if (action == "down") buttons_.insert_or_assign(button, identity);
-      else buttons_.erase(button);
-      dispatch = [host, event, button, clicks, up = action == "up"] {
+      dispatch = [this, host, event, button, clicks, identity, up = action == "up"] {
+        if (up) buttons_.erase(button);
+        else buttons_.insert_or_assign(button, identity);
         host->SendMouseClickEvent(event, static_cast<cef_mouse_button_type_t>(button), up, clicks);
       };
     }
@@ -198,13 +205,15 @@ void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
         !point(px, py, type != CEF_TET_PRESSED && touches_.contains(event.id))) { reject("invalid"); return; }
     if ((type == CEF_TET_PRESSED && (touches_.contains(event.id) || touches_.size() >= 16)) ||
         (type != CEF_TET_PRESSED && !touches_.contains(event.id))) { reject("touch-order"); return; }
-    if (type == CEF_TET_PRESSED) touches_.insert(event.id);
-    else if (type != CEF_TET_MOVED) touches_.erase(event.id);
     event.type = static_cast<cef_touch_event_type_t>(type); event.pointer_type = static_cast<cef_pointer_type_t>(pointer);
     event.x = root_x; event.y = root_y;
     event.radius_x = rx; event.radius_y = ry; event.rotation_angle = rotation; event.pressure = pressure;
     event.modifiers = static_cast<uint32_t>(modifiers);
-    dispatch = [host, event] { host->SendTouchEvent(event); };
+    dispatch = [this, host, event] {
+      if (event.type == CEF_TET_PRESSED) touches_.insert(event.id);
+      else if (event.type != CEF_TET_MOVED) touches_.erase(event.id);
+      host->SendTouchEvent(event);
+    };
   } else if (input.kind == "focus") {
     bool focused = false;
     if (!Boolean(data, "focused", &focused)) { reject("invalid"); return; }
@@ -258,6 +267,7 @@ void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
     dispatch = [host] { host->ImeCancelComposition(); };
   }
   if (!dispatch) { reject("invalid"); return; }
+  if (check && !check()) { retire(); return; }
   // Queue the receipt before the native call can synchronously change owners.
   // The host cannot transmit the queue until this native dispatch returns.
   input.dispatch_us = clock(); input.outcome = "accepted";

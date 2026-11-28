@@ -76,18 +76,18 @@ bool FramePool::Configure(uint32_t slots, uint64_t byte_budget) {
 std::optional<FrameInfo> FramePool::Capture(
     Owner owner, uint64_t generation, uint64_t surface, int width, int height,
     const void* pixels, uint64_t time_us, std::optional<uint64_t> reference,
-    int64_t source_time_us) {
+    int64_t source_time_us, size_t gpu_slots, uint64_t gpu_bytes) {
   if (retired_ || !capacity_ || surface > 1 || !generation || !pixels ||
-      sequence_[surface] == std::numeric_limits<uint64_t>::max() ||
-      next_token_ == std::numeric_limits<uint64_t>::max()) return std::nullopt;
-  ++sequence_[surface];
+      progress_.sequence[surface] == std::numeric_limits<uint64_t>::max() ||
+      progress_.next_token == std::numeric_limits<uint64_t>::max()) return std::nullopt;
+  ++progress_.sequence[surface];
   size_t stride = 0, bytes = 0;
-  if (!FrameBytes(width, height, &stride, &bytes) || bytes > budget_) {
-    ++dropped_[surface];
+  if (!FrameBytes(width, height, &stride, &bytes) || gpu_bytes > budget_ || bytes > budget_ - gpu_bytes) {
+    ++progress_.dropped[surface];
     return std::nullopt;
   }
   Slot* selected = nullptr;
-  uint64_t allocated = 0;
+  uint64_t allocated = gpu_bytes;
   for (const auto& slot : slots_) {
     allocated += slot->bytes;
     if (!slot->leased && slot->bytes == bytes) selected = slot.get();
@@ -99,14 +99,14 @@ std::optional<FrameInfo> FramePool::Capture(
       allocated -= slot->bytes;
       return true;
     });
-    if (slots_.size() >= capacity_ || bytes > budget_ - allocated) {
-      ++dropped_[surface];
+    if (gpu_slots >= capacity_ || slots_.size() >= capacity_ - gpu_slots || bytes > budget_ - allocated) {
+      ++progress_.dropped[surface];
       return std::nullopt;
     }
     auto slot = std::make_unique<Slot>();
     slot->handle.reset(memfd_create("alloy-frame", MFD_CLOEXEC | MFD_ALLOW_SEALING));
     if (!slot->handle.is_valid() || ftruncate(slot->handle.get(), bytes)) {
-      ++dropped_[surface];
+      ++progress_.dropped[surface];
       return std::nullopt;
     }
     slot->bytes = bytes;
@@ -117,15 +117,15 @@ std::optional<FrameInfo> FramePool::Capture(
     if (slot->mapping == MAP_FAILED ||
         fcntl(slot->handle.get(), F_ADD_SEALS,
                F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL)) {
-      ++dropped_[surface];
+      ++progress_.dropped[surface];
       return std::nullopt;
     }
     selected = slot.get();
     slots_.push_back(std::move(slot));
   }
   memcpy(selected->mapping, pixels, bytes);
-  selected->info = {owner, next_token_++, generation, sequence_[surface],
-                    dropped_[surface], time_us, surface, width, height,
+  selected->info = {owner, progress_.next_token++, generation, progress_.sequence[surface],
+                    progress_.dropped[surface], time_us, surface, width, height,
                     stride, bytes, reference.has_value(), reference.value_or(0), source_time_us, {}};
   selected->leased = true;
   return selected->info;
@@ -147,7 +147,7 @@ bool FramePool::Release(const Owner& owner, uint64_t token) {
 void FramePool::Drop(const Owner& owner, uint64_t token) {
   for (const auto& slot : slots_) {
     if (slot->leased && slot->info.owner == owner && slot->info.token == token) {
-      ++dropped_[slot->info.surface];
+      ++progress_.dropped[slot->info.surface];
       slot->leased = false;
       return;
     }

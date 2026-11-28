@@ -211,8 +211,8 @@ def preflight(root, metadata, results, *, interactive=False, render_node=None):
     libc = ctypes.CDLL(None, use_errno=True)
     abi = libc.syscall(444, 0, 0, 1)
     require(abi >= 3, 'Landlock ABI 3 or newer must be enabled. No developmental fallback will run.')
-    # An optional hardware inventory entry, never a guest launch capability.
-    gpu = select_render_node(render_node) if render_node else None
+    have_gpu = any(usable_render_node(node) for node in Path('/dev/dri').glob('renderD*'))
+    gpu = select_render_node(render_node) if render_node or have_gpu else None
     server = os.environ.get('PULSE_SERVER') or 'unix:' + os.environ.get('XDG_RUNTIME_DIR', '') + '/pulse/native'
     require(server.startswith('unix:/'), 'Use your local PipeWire/Pulse socket, not a remote audio server.')
     pulse_socket = Path(server[5:])
@@ -465,7 +465,7 @@ def check_status(checks):
 
 def gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_error, visibility_valid=True,
                 coverage_seconds=None):
-    checks = dict(protected_shared_memory=True, zero_picture_holdback=state['presentation_delay_us'] == 0,
+    checks = dict(protected_pictures=True, zero_picture_holdback=state['presentation_delay_us'] == 0,
         audio_preserved=observed == state['source_audio_frames'] == state['playback_source_audio_frames']
             and recording['audio_frames'] == state['source_audio_frames'] + state['timestamp_gap_frames'],
         no_recorder_gaps=state['video_gaps'] == state['audio_gaps'] == 0,
@@ -537,8 +537,9 @@ def assessment(root, events, seconds, analyze, visibility, collection=None):
     if collection:
         last = max(v['number'] for v in events if v['event'] == 'frame' and v['numbered'])
         rate_seconds = max(0, (last - first) / 60)
+    gpu = next(v['gpu_pictures'] for v in events if v['event'] == 'prepared')
     delivered = {v['number'] for v in events if v['event'] == 'frame' and v['numbered']
-                 and not v['gpu'] and first <= v['number'] < last}
+                 and v['gpu'] == gpu and first <= v['number'] < last}
     presented = {v['number'] for v in pictures
                   if v['numbered'] and first <= v['number'] < last and
                   (valid_intervals is None or contains(valid_intervals, v['app_us']))}
@@ -605,6 +606,32 @@ class FixtureServer(http.server.ThreadingHTTPServer):
             self.log_error(''.join(traceback.format_exception(*sys.exc_info())))
 
 
+def picture_arguments(hardware):
+    gpu = hardware.get('gpu')
+    return ['--gpu-adapter', gpu['node']] if gpu else []
+
+
+def verify_picture_mode(prepared, hardware):
+    gpu = hardware.get('gpu')
+    require(prepared['protection'] == 'data-writes-denied' and prepared['media'] and
+            prepared.get('gpu_pictures') is bool(gpu),
+            'Requested protected media is unavailable. No weaker mode will be tried.')
+    if not gpu:
+        print('No usable render node. Using protected shared memory.', flush=True)
+        return
+    limits = json.loads(prepared['limits'])
+    node = gpu['node']
+    require(limits.get('requested_render_node') == node and
+            limits.get('render_device_exception', '').startswith(node + ' WRITE_FILE;'),
+            f'The protected launch did not report the selected render grant: {node}.')
+    print(f'Requiring protected DMA-BUF pictures on {node}.', flush=True)
+
+
+def wait_for_picture(client, hardware, predicate, *, after):
+    gpu = bool(hardware.get('gpu'))
+    return client.wait('frame', lambda v: v['gpu'] is gpu and predicate(v), after=after)
+
+
 def interactive_session(bundle, results, url, native_timing, session, render_node=None):
     default_page = not url
     summary = dict(mode='interactive', timing='measured' if default_page else 'next-frame-estimate',
@@ -664,23 +691,23 @@ def interactive_session(bundle, results, url, native_timing, session, render_nod
                 server_thread = threading.Thread(target=server.serve_forever, daemon=True)
                 server_thread.start()
                 url = f'http://127.0.0.1:{server.server_port}/interactive.html'
-            arguments = ['--wayland-window']
+            arguments = ['--wayland-window'] + picture_arguments(hardware)
             if native_timing:
                 arguments += ['--native-frame-timing']
             client = MediaClient(runtime, results, env, arguments, scratch, interactive=True)
             try:
                 prepared = client.wait('prepared')
-                require(prepared['protection'] == 'data-writes-denied' and prepared['media'] and
-                        prepared.get('gpu_pictures') is False,
-                        'Protected media is unavailable. No weaker mode will be tried.')
-                print('GPU pictures not requested. Using protected shared memory.', flush=True)
+                verify_picture_mode(prepared, hardware)
                 client.wait('configured', lambda v: v['generation'] >= 2)
                 client.wait('audio-state', lambda v: v['state'] == 'configured')
                 client.wait('clock', lambda v: v['generation'] > 0)
                 client.command(f'interactive {"local" if default_page else "url"} {Path(temporary).name}/app',
                                'interactive-ready', lambda v: v['ok'])
                 verify_audio_route(client.process.pid, hardware)
+                after = len(client.events)
                 client.command('navigate ' + url, 'navigate-queued', lambda v: v['ok'])
+                if hardware.get('gpu'):
+                    wait_for_picture(client, hardware, lambda v: v['document'] > 0, after=after)
                 print('Click, type or scroll in the Alloy window. Close it when you are done.', flush=True)
                 next_sync = time.monotonic() + 1
                 finished = False
@@ -746,7 +773,7 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
     client = server = None
     temporary = None
     result = dict(passed=False, seconds=seconds, gpu=hardware.get('gpu'),
-                  scope='Protected shared-memory pictures, real ALSA output, app-only Wayland window; not GPU acceptance')
+                  scope='Protected pictures, real ALSA output and app-only Wayland window; DMA-BUF required when a render node is available')
     receipts = []
     try:
         temporary = Path(tempfile.mkdtemp(prefix='private-', dir=root))
@@ -774,26 +801,24 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
                                root / 'fixture-errors.log')
         threading.Thread(target=server.serve_forever, daemon=True).start()
         client = MediaClient(bundle / 'runtime', root, env,
-            ['--wayland-window'] +
+            ['--wayland-window'] + picture_arguments(hardware) +
             (['--native-frame-timing'] if native_frame_timing else []), scratch)
         coverage = PresentationCoverage()
         client.coverage = coverage
         prepared = client.wait('prepared')
-        require(prepared['protection'] == 'data-writes-denied' and prepared['media'] and
-                prepared.get('gpu_pictures') is False,
-                'Protected shared-memory media is unavailable. No weaker protection will be tried.')
-        print('GPU pictures not requested. Using protected shared memory.', flush=True)
+        verify_picture_mode(prepared, hardware)
         result['prepared'] = prepared
         client.wait('configured', lambda v: v['generation'] >= 2)
         client.wait('audio-state', lambda v: v['state'] == 'configured')
         client.wait('clock', lambda v: v['generation'] > 0)
         # The native command reads a single path token; cwd is this stage's results directory.
         client.command('record app 0', 'recording', lambda v: v['ok'])
+        after = len(client.events)
         client.send(f'navigate http://127.0.0.1:{server.server_port}/player.html')
         client.wait('load', lambda v: v['status'] == 200)
         client.command('click 960 540', 'click-queued')
         client.wait('title', lambda v: v['title'] == 'M4_MEDIA_PLAYING')
-        client.wait('frame', lambda v: v['numbered'] and not v['gpu'])
+        wait_for_picture(client, hardware, lambda v: v['numbered'], after=after)
         client.wait('pcm', lambda v: v['peak'] > .1)
         verify_audio_route(client.process.pid, hardware)
         start = sync = click = time.monotonic()
@@ -968,7 +993,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bundle', type=Path, required=True)
     parser.add_argument('--native-frame-timing', action='store_true', help='Opt in to copied native presentation timing feedback.')
-    parser.add_argument('--render-node', metavar='/dev/dri/renderDN', help='Optionally record this GPU in the hardware inventory; never pass it to the guest.')
+    parser.add_argument('--render-node', metavar='/dev/dri/renderDN', help='Require this render node instead of auto-selecting an available one.')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--dry-run', action='store_true', help='Verify files and show the plan; never probe hardware or launch programs.')
     mode.add_argument('--cleanup', action='store_true', help='Remove only the delivered runtime; keep results and all RAM entries.')
@@ -987,7 +1012,7 @@ def main(argv=None):
     if args.dry_run:
         verify_bundle(bundle)
         print('DRY RUN ONLY: checksum verification passed; no hardware probes or processes started.')
-        print('Plan: protected shared-memory pictures + current default ALSA hardware sink; short check, then 1800 valid presentation seconds, capped at 60 wall minutes. Not GPU acceptance.')
+        print('Plan: protected pictures (DMA-BUF when a render node is available) + current default ALSA hardware sink; short check, then 1800 valid presentation seconds, capped at 60 wall minutes.')
         print('Display: existing Wayland window and presentation feedback; suppressed/throttled callbacks produce INVALID intervals.')
         print('Normal, failed and interrupted runs verify owned RAM scratch cleanup and preserve failures.')
         return 0

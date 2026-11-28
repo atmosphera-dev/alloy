@@ -3,9 +3,12 @@
 #ifndef BRAVE_ALLOY_GUEST_MEDIA_REFERENCE_TIMELINE_H_
 #define BRAVE_ALLOY_GUEST_MEDIA_REFERENCE_TIMELINE_H_
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <optional>
 #include <vector>
 namespace alloy::reference {
 // Native fixed-refresh feedback owns the earliest next scanout opportunity.
@@ -76,6 +79,89 @@ inline int64_t AudioWriteWait(uint64_t reference_us, uint64_t app_us, int64_t of
 inline bool AudioNeedsStart(bool playing, int64_t read_index, int64_t write_index) {
   return !playing && write_index > read_index;
 }
+
+// Pulse reports an underflow byte index, not a source generation. This owner
+// appends relative to the stream's zero-based write index. Match notifications
+// to bytes submitted during the current live lifetime, not cached timing.
+class LiveAudioUnderflow {
+ public:
+  struct Event { int64_t index; uint64_t app_us; };
+
+  void Submitted(size_t bytes, bool live) {
+    written_ += static_cast<int64_t>(bytes);
+    if (!live) Reset();
+    // The first rescue packet can be submitted before the producer finishes
+    // dispatching the same burst. Once a native queue's worth has been
+    // submitted, this underflow no longer authorizes a live cut.
+    constexpr int64_t kResumeQueueBytes = 2 * 480 * 2 * sizeof(float);
+    if (pending_ && written_ - notified_at_write_ >= kResumeQueueBytes) pending_.reset();
+  }
+  void Reset() { cutoff_ = written_; pending_.reset(); }
+  template <typename Clock>
+  bool Notify(int64_t index, const Clock& clock) {
+    if (index <= cutoff_ || index > written_) return false;
+    cutoff_ = index;
+    notified_at_write_ = written_;
+    pending_ = Event{index, clock()};
+    return true;
+  }
+  bool pending() const { return pending_.has_value(); }
+  std::optional<Event> Take() {
+    auto event = pending_;
+    pending_.reset();
+    return event;
+  }
+ private:
+  int64_t written_ = 0, cutoff_ = 0, notified_at_write_ = 0;
+  std::optional<Event> pending_;
+};
+
+inline uint64_t AudioFrameReference(uint64_t reference_us, size_t frame) {
+  return reference_us + uint64_t(frame) * 1000000 / 48000;
+}
+
+class LiveAudioRun {
+ public:
+  static constexpr size_t kTargetFrames = 480;
+  explicit LiveAudioRun(uint64_t generation) : generation_(generation) {}
+  bool Include(uint64_t generation, uint64_t first, uint64_t reference_us, size_t count, uint64_t gap_us) {
+    const auto reference_diff = std::max(reference_us, next_reference_) - std::min(reference_us, next_reference_);
+    // Allow integer microsecond rounding, not a source-timeline gap.
+    if (generation != generation_ || !count ||
+        (frames_ && (first != next_ || gap_us || reference_diff > 1))) return false;
+    next_ = first + count;
+    next_reference_ = AudioFrameReference(reference_us, count);
+    frames_ += count;
+    return true;
+  }
+  size_t frames() const { return frames_; }
+  size_t excess() const { return frames_ - std::min(frames_, kTargetFrames); }
+ private:
+  uint64_t generation_, next_ = 0, next_reference_ = 0;
+  size_t frames_ = 0;
+};
+
+// Fade a held last submitted stereo value into the new PCM, not omitted PCM.
+// The existing frame count is unchanged and the fade may span packet edges.
+class LiveAudioSplice {
+ public:
+  static constexpr size_t kFrames = 240;
+  void Begin(const std::array<float, 2>& from) { from_ = from; frame_ = 0; }
+  void Reset() { frame_ = kFrames; }
+  void Apply(float* stereo, size_t frames) {
+    for (size_t i = 0; i < frames && frame_ < kFrames - 1; ++i, ++frame_) {
+      const float mix = static_cast<float>(frame_) / (kFrames - 1);
+      for (size_t channel = 0; channel < from_.size(); ++channel) {
+        float& sample = stereo[2 * i + channel];
+        sample = frame_ ? from_[channel] * (1.0f - mix) + sample * mix : from_[channel];
+      }
+    }
+  }
+ private:
+  std::array<float, 2> from_{};
+  size_t frame_ = kFrames;
+};
+
 inline uint64_t RecordingSamplePosition(uint64_t reference_us, uint64_t origin_us, uint32_t rate) {
   if (reference_us <= origin_us) return 0;
   const __int128 frames = static_cast<__int128>(reference_us - origin_us) * rate / 1000000;

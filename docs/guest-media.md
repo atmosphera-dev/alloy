@@ -23,10 +23,15 @@ presenter can connect to Wayland; the guest receives no desktop display service.
 Without an admitted render node and allocator at startup, the guest selects the
 software display compositor and still uses timestamped frame-sink capture.
 The Linux limits report records `startup_compositor` (`software` or `gpu`)
-separately from GPU picture availability. Losing GPU pictures after launch
-uses CPU readback without changing the startup compositor.
+separately from live picture availability. `OnPrepared` and its
+`IsAvailable("gpu_pictures")` remain startup snapshots. Recovery changes
+capture preference, not the startup compositor selection or device grant.
 
 Call the same stream Start/Configure methods with app-selected slot/byte credits.
+In a GPU-enabled session, each view may switch between GPU and CPU pictures at
+any frame, in either direction. Apps must accept both and use `GetGpuBuffer()`
+on each frame to choose how to read it. A null result identifies a CPU picture.
+There is no new callback or renegotiation to acknowledge.
 For a GPU frame, `GetGpuBuffer()` returns a separately retainable counted lease.
 GetStride is zero and ReadPixels returns zero: no hidden CPU readback. The GPU
 lease exposes its render-node device identity, DRM ARGB8888/sRGB/premultiplied
@@ -56,8 +61,11 @@ Capacity includes retained old generations. GPU credits conservatively charge
 each plane's complete FD extent, even if planes share backing. A full pool or
 resource lane drops a new picture and advances explicit loss/sequence counters;
 it never overwrites a lease, spills to disk or waits on an app. GPU recovery
-creates a fresh copier/generation while old owned resources retain their original
-tokens and charges. GPU-to-CPU selection is explicit, not an error fallback.
+uses shared-memory readback during an outage and retries after Chromium's
+replacement GPU service is ready, with extra backoff for allocation/copy
+failures. If repeated failures reach Chromium's crash limit, the guest stays
+on CPU pictures for the rest of the session. A fresh copier and capture
+generation do not change old leases' tokens or credits.
 
 CPU-only tests cover layout/extent validation, fake callback-to-owned copies,
 exhaustion, original-owner/token release, generation retirement, independently
@@ -320,7 +328,33 @@ one timing hole on a healthy stream and private sound-server loss. The protected
 CPU guest integration also checks guest frame/PCM delivery and recorded pictures
 during hidden time. These synthetic checks do not establish hardware acceptance.
 Device FIFO delay is not a separate video clock. Existing buffers are not
-resized, and generation transitions drain rather than flush source audio.
+resized, and generation transitions drain rather than flush submitted audio.
+Only a native Pulse underflow attributed to submitted live PCM permits one
+live catch-up decision, during the first native queue of resumed real PCM in
+that source lifetime. A lone rescue packet does not spend the confirmation. Priming,
+draining, source stop, output loss and unavailable clock observations do not
+permit a cut. The reference player removes only the oldest unsubmitted frames
+in excess of one 10 ms packet (480 frames of the contiguous source generation).
+Pulse's existing native queue is untouched. A 5 ms stereo crossfade from the
+last submitted stereo value into the retained PCM smooths the splice without
+replaying the omitted frames or changing the retained source timestamps.
+This affects only live playback; SDK samples, the independent recording, device
+clock, picture pacing, protection and acceptance limits are unchanged.
+
+`live-audio-shed.jsonl` contains one `live-audio-shed` row per cut, and the
+same fields are emitted in the consumer report, including interactive mode.
+Both are deferred until Finish. Each row includes decision `app_us`, Pulse
+callback `underflow_app_us` and `underflow_index` (bytes), source `generation`,
+`shed_frames`, eligible app `queue_frames_before`/`queue_frames_after`, and the
+half-open source reference range `omitted_reference_start_us` to
+`omitted_reference_end_us`. `first_retained_reference_us` identifies where the
+splice resumes. `playback_source_audio_frames` and `playback_live_shed_frames`
+are cumulative at the decision. On a healthy, drained run the final totals in
+`result.json` sum to `source_audio_frames`; shed frames are never counted as
+submitted. Playback timing rows use the first actually submitted frame's
+reference, including when it starts partway through a source packet. A cut is
+not an exemption from monitored A/V or recorded-source checks.
+
 Recording uses every packet's session reference, not its first timestamp plus
 sample counts. Positive timestamp gaps become reported silence; overlapping
 references fail explicitly instead of silently skipping source samples. The

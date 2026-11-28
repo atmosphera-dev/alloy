@@ -1232,6 +1232,11 @@
       "patch": "chromium/0174-guest-raster-render-pass.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0175-guest-gpu-service-recovery.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

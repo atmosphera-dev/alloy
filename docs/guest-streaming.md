@@ -13,9 +13,15 @@ Standalone SDK consumers first select/verify CEF's API version using
 `cef_api_hash(CEF_API_VERSION, 0)` against `CEF_API_HASH_PLATFORM`; this needs
 neither CefExecuteProcess nor CefInitialize in the app.
 
-## CPU pictures and leases
+## Pictures and leases
 
-OnFrame supplies an immutable, complete BGRA8 image with premultiplied alpha,
+OnFrame supplies an immutable, complete picture. In GPU-enabled sessions, a
+view may switch between DMA-BUF leases and shared-memory frames at any frame,
+both ways. Check `GetGpuBuffer()` on each frame and support both kinds; startup
+capability is not a promise about later frames. See [GPU leases](guest-media.md)
+for the GPU path.
+
+A CPU frame is BGRA8 with premultiplied alpha,
 sRGB color and an upper-left origin. Width/height/stride are physical pixels;
 view geometry is DIP. Every frame is independently usable: conservative damage
 is the whole picture, so skipped paint sequences always recover with a full

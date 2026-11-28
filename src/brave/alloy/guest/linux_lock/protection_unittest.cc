@@ -174,11 +174,15 @@ TEST(LinuxProtectionReportTest, DistinguishesStartupCompositorFromPictureAvailab
     ASSERT_NE(limits->FindString("gpu_pictures"), nullptr);
     EXPECT_EQ(*limits->FindString("gpu_pictures"), scenario.availability);
     if (scenario.ready) {
-      ASSERT_TRUE(LinuxRecordGpuPicturesLost((*report)[4]));
-      auto after = base::JSONReader::ReadDict((*report)[4], base::JSON_PARSE_RFC);
-      ASSERT_TRUE(after);
-      limits->Set("gpu_pictures", "GPU pictures unavailable: live capture lost; using shared memory");
-      EXPECT_EQ(*after, *limits);
+      const auto start = (*report)[4];
+      ASSERT_TRUE(LinuxRecordGpuPictureMode((*report)[4], GpuPictureMode::kCpu));
+      limits->Set("gpu_pictures", "GPU pictures recovering; using shared memory");
+      EXPECT_EQ(base::JSONReader::ReadDict((*report)[4], base::JSON_PARSE_RFC), limits);
+      ASSERT_TRUE(LinuxRecordGpuPictureMode((*report)[4], GpuPictureMode::kGpu));
+      EXPECT_EQ((*report)[4], start);
+      ASSERT_TRUE(LinuxRecordGpuPictureMode((*report)[4], GpuPictureMode::kCpuOnly));
+      limits->Set("gpu_pictures", "GPU pictures unavailable for this session; using shared memory");
+      EXPECT_EQ(base::JSONReader::ReadDict((*report)[4], base::JSON_PARSE_RFC), limits);
     }
   }
 }

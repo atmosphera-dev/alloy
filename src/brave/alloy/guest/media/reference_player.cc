@@ -20,6 +20,7 @@
 #include <mutex>
 #include <poll.h>
 #include <pulse/error.h>
+#include <sstream>
 #include <spawn.h>
 #include <fcntl.h>
 #include <sys/wait.h>
@@ -270,17 +271,21 @@ class Player::State {
   }
   void SourceState(const std::string& state) {
     std::lock_guard lock(mutex_);
-    if (state == "stopped" || state == "error") source_stopped_ = true;
-    else if (state == "started") source_stopped_ = false;
+    bool stopped = source_stopped_;
+    if (state == "stopped" || state == "error") stopped = true;
+    else if (state == "started") stopped = false;
+    if (stopped != source_stopped_) { source_stopped_ = stopped; ++source_state_epoch_; }
     cv_.notify_all();
   }
   void RecorderDelay(unsigned value) { recorder_delay_.store(value); }
   bool Finish() {
     if (!started_) return false;
-    stopping_ = true; cv_.notify_all(); window_.Wake();
+    { std::lock_guard lock(mutex_); stopping_ = true; }
+    cv_.notify_all(); window_.Wake();
     if (interactive_) {
       playback_thread_.join(); renderer_thread_.join();
       if (readback_thread_.joinable()) readback_thread_.join();
+      WriteLiveAudioSheds();
       started_ = false;
       return !failed_ && !output_lost_;
     }
@@ -288,6 +293,7 @@ class Player::State {
     renderer_thread_.join(); readback_thread_.join(); recorder_thread_.join();
     WritePlaybackObservations();
     WriteAudioObservations();
+    WriteLiveAudioSheds();
     for (const auto& observation : native_presentations_) {
       if (observation.picture.identity_fields && observation.picture.identity_fields().empty())
         Fail("missing-presented-picture-identity");
@@ -320,7 +326,8 @@ class Player::State {
            << ",\"picture_latency_observations\":" << picture_latency_.observations()
            << ",\"late_picture_arrivals\":" << picture_latency_.late_arrivals()
            << ",\"source_audio_frames\":" << source_audio_frames_ << ",\"timestamp_gap_frames\":" << timestamp_gap_frames_
-            << ",\"playback_source_audio_frames\":" << playback_source_audio_frames_
+             << ",\"playback_source_audio_frames\":" << playback_source_audio_frames_
+             << ",\"playback_live_shed_frames\":" << playback_live_shed_frames_
              << ",\"playback_device_starts\":" << playback_device_starts_
               << ",\"display_retired_pictures\":" << display_retired_pictures_
             << ",\"output_lost\":" << (output_lost_ ? "true" : "false")
@@ -383,9 +390,59 @@ class Player::State {
     log.close();
     if (!log) Fail("audio-observation-write");
   }
+  // Caller holds mutex_. Only play_audio_ is edited, before any of these
+  // samples have been submitted. Return the frame offset of the retained head.
+  std::optional<size_t> ShedLiveAudio(const LiveAudioUnderflow::Event& event, uint64_t generation,
+                                      std::vector<CefRefPtr<AlloyGuestAudioPacket>>& retired) {
+    LiveAudioRun run(generation);
+    for (const auto& queued : play_audio_) {
+      const auto& packet = queued.packet;
+      const int frames = packet->GetFrames();
+      if (frames <= 0 || !run.Include(packet->GetGeneration(), packet->GetFirstSample(), packet->GetReferenceTimeUs(),
+                                      frames, packet->GetGapTimeUs())) break;
+    }
+    const size_t excess = run.excess();
+    if (!excess) return std::nullopt;
+    const uint64_t at = now_(), start = play_audio_.front().packet->GetReferenceTimeUs();
+    uint64_t end = start;
+    size_t remaining = excess;
+    while (remaining) {
+      auto& front = play_audio_.front().packet;
+      const size_t frames = front->GetFrames();
+      end = AudioFrameReference(front->GetReferenceTimeUs(), std::min(frames, remaining));
+      if (remaining < frames) break;
+      remaining -= frames;
+      retired.push_back(std::move(front));
+      play_audio_.pop_front();
+    }
+    playback_live_shed_frames_ += excess;
+    live_audio_sheds_.push_back({event, at, generation, excess, run.frames(), run.frames() - excess,
+        start, end, AudioFrameReference(play_audio_.front().packet->GetReferenceTimeUs(), remaining),
+        playback_source_audio_frames_, playback_live_shed_frames_});
+    return remaining;
+  }
+  void WriteLiveAudioSheds() {
+    // Finish owns reporting, after the writer has stopped, even for a window
+    // without recording. Keep the same structured event in the proof file.
+    std::ofstream log(root_ + "/live-audio-shed.jsonl");
+    for (const auto& row : live_audio_sheds_) {
+      std::ostringstream fields;
+      fields << ",\"app_us\":" << row.app_us << ",\"underflow_app_us\":" << row.underflow.app_us
+             << ",\"underflow_index\":" << row.underflow.index << ",\"generation\":" << row.generation
+             << ",\"shed_frames\":" << row.frames << ",\"queue_frames_before\":" << row.before
+             << ",\"queue_frames_after\":" << row.after << ",\"omitted_reference_start_us\":" << row.start
+             << ",\"omitted_reference_end_us\":" << row.end << ",\"first_retained_reference_us\":" << row.retained
+             << ",\"playback_source_audio_frames\":" << row.submitted << ",\"playback_live_shed_frames\":" << row.total;
+      const auto suffix = fields.str();
+      log << "{\"event\":\"live-audio-shed\"" << suffix << "}\n";
+      report_("live-audio-shed", suffix);
+    }
+    log.close();
+    if (!log) Fail("live-audio-shed-write");
+  }
   void Playback() {
     const auto sink = PlaybackSink();
-    const bool opened = output_.Open(getenv("PULSE_SERVER"), sink.c_str());
+    const bool opened = output_.Open(getenv("PULSE_SERVER"), sink.c_str(), now_);
     auto* device = opened ? &output_ : nullptr;
     if (!device) Fail("private-audio-device-open");
     if (device) {
@@ -400,18 +457,43 @@ class Player::State {
         cv_.notify_all();
       }
     }
-    uint64_t generation = 0, end = 0;
+    uint64_t generation = 0, source_epoch = 0, end = 0;
+    std::optional<std::array<float, 2>> submitted_tail;
+    LiveAudioSplice splice;
     while (device && !failed_ && !output_lost_) {
       CefRefPtr<AlloyGuestAudioPacket> packet;
-      bool silence = false;
+      std::vector<CefRefPtr<AlloyGuestAudioPacket>> retired;
+      bool silence = false, live = false, reset = false;
       uint64_t arrival = 0, dequeued = 0;
-      size_t queued_packets = 0;
+      size_t queued_packets = 0, skip_frames = 0;
       {
         std::unique_lock lock(mutex_);
         cv_.wait_for(lock, std::chrono::milliseconds(10), [this] {
           return stopping_ || failed_ || !play_audio_.empty();
         });
         if (!play_audio_.empty()) {
+          const bool same_lifetime = source_epoch == source_state_epoch_ &&
+              generation == play_audio_.front().packet->GetGeneration();
+          // Don't spend the confirmation on a lone rescue packet. The
+          // native owner expires it after one native queue of resumed writes.
+          if (same_lifetime && submitted_tail && !source_stopped_ && !stopping_ &&
+              (play_audio_.size() > 1 || play_audio_.front().packet->GetFrames() > static_cast<int>(LiveAudioRun::kTargetFrames)) &&
+              !failed_ && !output_lost_ && device->HasLiveUnderflow()) {
+            // Never wait for Pulse while holding the ingress / picture lock.
+            lock.unlock();
+            const auto event = device->TakeLiveUnderflow();
+            lock.lock();
+            if (event && source_epoch == source_state_epoch_ && !source_stopped_ &&
+                !stopping_ && !failed_ && !output_lost_) {
+              if (const auto skip = ShedLiveAudio(*event, generation, retired)) {
+                skip_frames = *skip;
+                splice.Begin(*submitted_tail);
+              }
+            }
+          }
+          live = !source_stopped_ && !stopping_;
+          reset = !same_lifetime || source_epoch != source_state_epoch_ || !live;
+          source_epoch = source_state_epoch_;
           packet = play_audio_.front().packet; arrival = play_audio_.front().arrival_us;
           play_audio_.pop_front(); queued_packets = play_audio_.size(); dequeued = now_();
         }
@@ -419,13 +501,20 @@ class Player::State {
         else if (source_stopped_ && end) silence = true;
         else continue;
       }
+      retired.clear();  // Release shed live leases outside the shared lock.
+      if (reset || silence) { submitted_tail.reset(); splice.Reset(); }
       std::vector<float> samples = packet ? Interleaved(packet) : std::vector<float>(960, 0);
-      if (samples.empty()) { Fail("audio-copy"); break; }
-      if (packet && generation != packet->GetGeneration()) {
-        // Preserve every source sample on a generation transition as well.
-        if (generation && !device->Drain()) { Fail("audio-generation-drain"); break; }
-        generation = packet->GetGeneration();
+      if (samples.size() <= 2 * skip_frames) { Fail("audio-copy"); break; }
+      if (packet && generation && generation != packet->GetGeneration()) {
+        if (!device->Drain()) { Fail("audio-generation-drain"); break; }
+      } else if (reset && live) {
+        device->ResetLiveUnderflow();
       }
+      if (packet) generation = packet->GetGeneration();
+      const auto reference = packet ? AudioFrameReference(packet->GetReferenceTimeUs(), skip_frames) : 0;
+      auto* pcm = samples.data() + 2 * skip_frames;
+      const size_t count = samples.size() - 2 * skip_frames;
+      if (live) splice.Apply(pcm, count / 2);
       std::optional<AudioDevice::Timing> before;
       const uint64_t wait_started = now_();
       if (packet) {
@@ -450,7 +539,7 @@ class Player::State {
             continue;
           }
           const auto delay = configured_audio_delay_us_ ? configured_audio_delay_us_ : picture_latency_.delay_us();
-          const int64_t wait = AudioWriteWait(packet->GetReferenceTimeUs(), now_(), offset_, delay, queued);
+          const int64_t wait = AudioWriteWait(reference, now_(), offset_, delay, queued);
           if (wait <= 0) break;
           // Re-evaluate after clock exchanges and device consumption. A close
           // drains queued source audio on the same timeline; it never discards it.
@@ -459,12 +548,15 @@ class Player::State {
         if (failed_ || output_lost_) break;
       }
       const auto write_started = now_();
-      if (!device->Write(samples.data(), samples.size() * 4)) {
+      size_t submitted = 0;
+      const bool written = device->Write(pcm, count * sizeof(float), live, &submitted);
+      if (packet) playback_source_audio_frames_ += submitted / (2 * sizeof(float));
+      if (!written) {
         if (AudioObservation(device->Health(now_, "write"), false)) Fail("audio-write");
         break;
       }
       const auto write_done = now_();
-      if (packet) playback_source_audio_frames_ += packet->GetFrames();
+      if (live) submitted_tail = std::array<float, 2>{pcm[count - 2], pcm[count - 1]};
       auto observation = device->Observe(now_);
       if (!AudioObservation(observation, false)) break;
       auto after = observation.timing;
@@ -482,14 +574,14 @@ class Player::State {
         after = observation.timing;
       }
       const auto latency = after ? std::max<int64_t>(0, after->latency_us) : 0;
-      end = packet ? packet->GetReferenceTimeUs() + uint64_t(packet->GetFrames()) * 1000000 / 48000 : end + 10000;
+      end = packet ? AudioFrameReference(packet->GetReferenceTimeUs(), packet->GetFrames()) : end + 10000;
       const auto at = now_();
       // Evidence must not perform formatting or filesystem I/O on the device
       // deadline. Keep values only, with no packet leases; serialize after the
       // native stream has drained, like deferred native presentation identity.
       if (!interactive_) playback_observations_.push_back({at, end, static_cast<uint64_t>(latency), arrival, dequeued,
           wait_started, write_started, write_done, queued_packets, silence, triggered,
-          packet ? packet->GetSequence() : 0, packet ? packet->GetReferenceTimeUs() : 0, before, after});
+          packet ? packet->GetSequence() : 0, reference, before, after});
       cv_.notify_all();
     }
     if (device && !failed_ && !output_lost_ && !device->Drain()) {
@@ -881,6 +973,7 @@ class Player::State {
   int video_pipe_ = -1;
   pid_t encoder_ = -1;
   bool clock_ready_ = false, source_stopped_ = false;
+  uint64_t source_state_epoch_ = 0;
   bool playback_prepared_ = false, monitor_prepared_ = false;
   // Both calling threads finish before the playback stream is destroyed.
   AudioDevice output_;
@@ -899,6 +992,14 @@ class Player::State {
     std::optional<AudioDevice::Timing> after;
   };
   std::deque<PlaybackObservation> playback_observations_;
+  struct LiveAudioShed {
+    LiveAudioUnderflow::Event underflow;
+    uint64_t app_us, generation;
+    size_t frames, before, after;
+    uint64_t start, end, retained, submitted, total;
+  };
+  std::deque<LiveAudioShed> live_audio_sheds_;
+  uint64_t playback_live_shed_frames_ = 0;
   std::deque<AudioDevice::Observation> playback_clock_, monitor_clock_;
   AudioDevice::Observation last_playback_clock_, last_monitor_clock_;
   int64_t offset_ = 0;

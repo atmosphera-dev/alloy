@@ -77,7 +77,7 @@ std::optional<FrameInfo> FramePool::Capture(
     Owner owner, uint64_t generation, uint64_t surface, int width, int height,
     const void* pixels, uint64_t time_us, std::optional<uint64_t> reference,
     int64_t source_time_us, size_t gpu_slots, uint64_t gpu_bytes) {
-  if (retired_ || !capacity_ || surface > 1 || !generation || !pixels ||
+  if (retired_ || !capturing_ || !capacity_ || surface > 1 || !generation || !pixels ||
       progress_.sequence[surface] == std::numeric_limits<uint64_t>::max() ||
       progress_.next_token == std::numeric_limits<uint64_t>::max()) return std::nullopt;
   ++progress_.sequence[surface];
@@ -136,13 +136,24 @@ int FramePool::Handle(uint64_t token) const {
   return -1;
 }
 bool FramePool::Release(const Owner& owner, uint64_t token) {
-  for (const auto& slot : slots_) {
-    if (slot->leased && slot->info.owner == owner && slot->info.token == token) {
-      slot->leased = false;
+  for (auto slot = slots_.begin(); slot != slots_.end(); ++slot) {
+    if ((*slot)->leased && (*slot)->info.owner == owner && (*slot)->info.token == token) {
+      if (capturing_) (*slot)->leased = false;
+      else slots_.erase(slot);
       return true;
     }
   }
   return false;
+}
+FrameProgress FramePool::StopCapture() {
+  capturing_ = false;
+  std::erase_if(slots_, [](const auto& slot) { return !slot->leased; });
+  return progress_;
+}
+uint64_t FramePool::held_bytes() const {
+  uint64_t bytes = 0;
+  for (const auto& slot : slots_) bytes += slot->bytes;
+  return bytes;
 }
 void FramePool::Drop(const Owner& owner, uint64_t token) {
   for (const auto& slot : slots_) {

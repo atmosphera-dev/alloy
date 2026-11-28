@@ -6,6 +6,7 @@
 #include "brave/alloy/guest/session/control_queue.h"
 #include "brave/alloy/guest/session/extensions.h"
 #include "brave/alloy/guest/stream/view.h"
+#include "brave/alloy/guest/stream/gpu_recovery.h"
 #include "brave/alloy/guest/stream/popup.h"
 #include "brave/alloy/guest/integration/native_requests.h"
 #include "brave/alloy/guest/integration/menus.h"
@@ -25,6 +26,7 @@
 #include <limits.h>
 #include <map>
 #include <memory>
+#include <optional>
 #include <poll.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
@@ -51,8 +53,7 @@
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/navigation_handle_user_data.h"
 #include "content/public/browser/page_navigator.h"
-#include "content/public/browser/gpu_data_manager.h"
-#include "content/public/browser/gpu_data_manager_observer.h"
+#include "content/browser/gpu/gpu_process_host.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
@@ -71,15 +72,21 @@ using CreatePopup = std::function<std::optional<PopupClient>(Owner, std::string,
                                                             int, bool, CefRect)>;
 using Created = std::function<void(Owner)>;
 
-class GpuEpoch final : public content::GpuDataManagerObserver {
+using GpuHost = content::GpuProcessHost;
+using GpuRecovery = stream::GpuRecovery;
+GpuRecovery::Service Service(const GpuHost::AlloyGuestService& service) {
+  return {service.id, static_cast<int>(service.mode), service.native_pictures};
+}
+GpuRecovery::Budget CrashBudget(const GpuHost::AlloyGuestService& service) {
+  return {service.crash_limit, service.forgiveness};
+}
+
+class GpuEpoch final {
  public:
-  explicit GpuEpoch(std::function<void()> lost) : lost_(std::move(lost)) {
-    content::GpuDataManager::GetInstance()->AddObserver(this);
+  explicit GpuEpoch(GpuHost::AlloyGuestCrashCallback crash) {
+    GpuHost::SetAlloyGuestCrashCallback(std::move(crash));
   }
-  ~GpuEpoch() override { content::GpuDataManager::GetInstance()->RemoveObserver(this); }
-  void OnGpuProcessCrashed() override { lost_(); }
- private:
-  const std::function<void()> lost_;
+  ~GpuEpoch() { GpuHost::SetAlloyGuestCrashCallback({}); }
 };
 
 // A view knows its native children and injected callbacks, never its session
@@ -99,13 +106,15 @@ class NativeView final : public CefClient,
               std::function<uint64_t()> clock,
               std::shared_ptr<const media::SessionClock> reference_clock, CreatePopup create_popup,
               Created created, std::function<void(uint64_t)> abort_popup,
-              bool pending_popup, const Settings& settings, std::function<void()> gpu_pictures_lost)
+              bool pending_popup, std::string gpu_adapter, bool gpu_frames,
+              std::function<void()> gpu_pictures_lost, std::function<void(bool)> picture_sent)
       : owner_(owner), emit_(std::move(emit)),
          begin_document_(std::move(begin_document)), restart_(std::move(restart)),
           stream_(owner, width, height, std::move(stream_event),
                   resource, clock,
                   [reference_clock](base::TimeTicks value) { return reference_clock->Map(value); },
-                  settings.gpu_adapter, settings.gpu_frames, std::move(gpu_pictures_lost)),
+                  std::move(gpu_adapter), gpu_frames, std::move(gpu_pictures_lost),
+                  std::move(picture_sent)),
           integration_(owner, std::move(integration_event), [this](Owner original) {
             return !closing_ && original == owner_ && DocumentReady();
            }, clock, [this] { return stream_.generation(); },
@@ -175,22 +184,23 @@ class NativeView final : public CefClient,
                            const RectList&, const CefAcceleratedPaintInfo& info) override {
     if (DocumentReady()) stream_.AcceleratedPaint(type == PET_POPUP ? 1 : 0, info);
   }
-  void PumpGpu() { stream_.PumpGpu(); }
-  void UseCpuPictures() {
-    const auto previous = stream_.generation();
-    if (!stream_.UseCpuPictures()) return;
-    GeometryChanged(previous);
-    if (browser_) {
-      // A copy failure can originate in CefVideoConsumerOSR::OnFrameCaptured.
-      // Do not destroy the old consumer until that callback has returned.
-      base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
-          FROM_HERE, base::BindOnce(&NativeView::UseSoftwarePaint, weak_.GetWeakPtr()));
-    }
+  bool producing_pictures() const {
+    return !closing_ && !pending_popup_ && browser_ && stream_.started();
   }
-  void UseSoftwarePaint() {
+  bool uses_gpu_pictures() const { return stream_.uses_gpu_pictures(); }
+  bool SetGpuPictures(bool enabled) {
+    if (closing_ || stream_.uses_gpu_pictures() == enabled) return true;
+    const auto previous = stream_.generation();
+    const bool switched = enabled ? stream_.TryGpuPictures() : stream_.UseCpuPictures();
+    if (!switched) return !stream_.started();
+    GeometryChanged(previous);
+    SyncCapturePreference();
+    return true;
+  }
+  void SyncCapturePreference() {
     if (closing_ || !browser_) return;
     auto host = AlloyBrowserHostImpl::FromBaseChecked(CefBrowserHostBase::FromBrowser(browser_));
-    if (host) host->UseAlloyGuestSoftwarePaint();
+    if (host) host->SetAlloyGuestSharedTexture(stream_.uses_gpu_pictures());
   }
   bool GetScreenInfo(CefRefPtr<CefBrowser>, CefScreenInfo& info) override {
     return stream_.Screen(info);
@@ -247,7 +257,12 @@ class NativeView final : public CefClient,
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     browser_ = browser;
     stream_.Bind(browser);
-    if (!stream_.uses_gpu_pictures()) UseSoftwarePaint();
+    auto host = AlloyBrowserHostImpl::FromBaseChecked(CefBrowserHostBase::FromBrowser(browser_));
+    if (host) host->SetAlloyGuestGpuCaptureFailure(base::BindRepeating(
+        [](base::WeakPtr<NativeView> view) {
+          if (view && !view->closing_) view->stream_.GpuCaptureFailed();
+        }, weak_.GetWeakPtr()));
+    SyncCapturePreference();
     actions_->Bind(browser);
     Observe(CefBrowserHostBase::FromBrowser(browser)->GetWebContents());
     integration_.Bind(web_contents());
@@ -813,24 +828,74 @@ int RunBrowser(const CefMainArgs& args) {
   bool prepared_queued = false;
   bool prepared_delivered = false;
   bool gpu_crashed_before_prepared = false;
-  auto gpu_epoch = std::make_unique<GpuEpoch>([&views, &prepared_queued, &gpu_crashed_before_prepared] {
-    if (!prepared_queued) gpu_crashed_before_prepared = true;
-    for (auto& [id, view] : views)
-      view->StreamLost(false);
-  });
+  std::optional<GpuRecovery> gpu_recovery;
+  bool gpu_picture_failed = false;
+  bool cpu_progress = false;
+  bool gpu_capture_requested = false;
+  GpuHost::AlloyGuestService last_gpu_service;
+  auto gpu_epoch = std::make_unique<GpuEpoch>(base::BindRepeating(
+      [](bool* early_crash, std::optional<GpuRecovery>* recovery,
+         GpuHost::AlloyGuestService failed, base::TimeTicks time) {
+        if (*recovery) (*recovery)->ProcessCrashed(Service(failed), CrashBudget(failed), time);
+        else *early_crash = true;
+      }, &gpu_crashed_before_prepared, &gpu_recovery));
   bool failed = false;
   bool closing = false;
   uint64_t last_extension = 0;
   auto emit = [&outgoing, &peer](Envelope envelope) {
     outgoing.Push(std::move(envelope), peer.HasPendingSend());
   };
-  auto gpu_pictures_lost = [&] {
-    if (!std::exchange(settings.gpu_frames, false)) return;
-    features &= ~kGpuPicturesCapability;
-    CHECK(LinuxRecordGpuPicturesLost(active_limits));
-    // Order the private session loss before any replacement configuration.
-    emit({Message::kGpuPicturesLost, {}, 0, {}, {}});
-    for (auto& [id, view] : views) view->UseCpuPictures();
+  auto gpu_pictures_lost = [&] { gpu_picture_failed = true; };
+  auto picture_sent = [&](bool gpu) {
+    if (gpu) {
+      if (gpu_recovery && !gpu_picture_failed) gpu_recovery->GpuPicture();
+    } else {
+      cpu_progress = true;
+    }
+  };
+  auto reported_gpu = GpuPictureMode::kGpu;
+  auto update_gpu = [&] {
+    if (!settings.gpu_frames || !gpu_recovery || session.state() != State::kActive)
+      return;
+    const auto service = GpuHost::GetAlloyGuestService();
+    if (last_gpu_service.id && service.id != last_gpu_service.id)
+      gpu_recovery->ServiceLost(Service(last_gpu_service));
+    last_gpu_service = service;
+    const auto now = base::TimeTicks::Now();
+    if (std::exchange(gpu_picture_failed, false)) {
+      if (service.id) gpu_recovery->PictureFailed(Service(service), CrashBudget(service), now);
+      else gpu_recovery->ServiceLost({});
+    }
+
+    // Change CEF consumers off the paint/stop callback stack. The CPU path
+    // stays selected until a replacement service and actual readback progress
+    // have been observed (or no live stream needs a fallback frame).
+    if (!gpu_recovery->wants_gpu() && gpu_capture_requested) {
+      gpu_capture_requested = false;
+      cpu_progress = false;
+      for (auto& [id, view] : views) view->SetGpuPictures(false);
+    }
+    using Recovery = GpuRecovery::State;
+    const auto mode = gpu_recovery->state() == Recovery::kGpu ? GpuPictureMode::kGpu :
+        gpu_recovery->state() == Recovery::kCpuOnly ? GpuPictureMode::kCpuOnly : GpuPictureMode::kCpu;
+    if (mode != reported_gpu) {
+      CHECK(LinuxRecordGpuPictureMode(active_limits, mode));
+      reported_gpu = mode;
+      emit({Message::kGpuPictureMode, {}, 0, {}, GpuPictureModeName(mode)});
+    }
+
+    if (gpu_recovery->state() != Recovery::kCpu) return;
+    const bool needs_cpu_picture = std::ranges::any_of(views, [](const auto& entry) {
+      return entry.second->producing_pictures();
+    });
+    if (!gpu_recovery->BeginRetry(Service(service), now, cpu_progress || !needs_cpu_picture)) return;
+    gpu_capture_requested = true;
+    for (auto& [id, view] : views) {
+      if (!view->SetGpuPictures(true)) {
+        gpu_picture_failed = true;
+        break;
+      }
+    }
   };
   popups = std::make_unique<stream::Popups>([emit](Owner opener, Owner child, std::string metadata) {
     std::string body, packed;
@@ -865,7 +930,8 @@ int RunBrowser(const CefMainArgs& args) {
         std::move(event), [&resources](Envelope envelope, const std::vector<int>& handles) {
           return resources.Send(std::move(envelope), handles);
         }, std::move(integration_event), clock, reference_clock, create_popup, std::move(created),
-        [&popups](uint64_t id) { popups->Abort(id); }, pending, settings, gpu_pictures_lost));
+        [&popups](uint64_t id) { popups->Abort(id); }, pending, settings.gpu_adapter,
+        gpu_capture_requested, gpu_pictures_lost, picture_sent));
   };
   create_popup = [&](Owner opener, std::string url, std::string name, int disposition,
                       bool gesture, CefRect bounds) -> std::optional<PopupClient> {
@@ -909,10 +975,7 @@ int RunBrowser(const CefMainArgs& args) {
       view->Close();
   };
   while (true) {
-    // External pumping is scheduled by downstream progress, never by an
-    // unbounded producer queue. Control I/O stays live while native work yields.
-    if (outgoing.CanProduce() && !closing)
-      for (auto& [id, view] : views) view->PumpGpu();
+    if (outgoing.CanProduce() && !closing) update_gpu();
     outgoing.Pump(ALLOY_GUEST_CONTROL_FD, closing);
     if (preflight) preflight->Drain();
     if (!closing && *global_ready && !context) {
@@ -946,6 +1009,9 @@ int RunBrowser(const CefMainArgs& args) {
         close();
       } else {
         active_limits = std::move((*protection)[4]);
+        gpu_recovery.emplace(settings.gpu_frames);
+        gpu_capture_requested = settings.gpu_frames;
+        last_gpu_service = GpuHost::GetAlloyGuestService();
         prepared_queued = true;
         outgoing.Push(std::move(prepared));
       }
@@ -1024,7 +1090,7 @@ int RunBrowser(const CefMainArgs& args) {
       views.emplace(owner->view, view);
       CefWindowInfo window;
       window.SetAsWindowless(kNullWindowHandle);
-      window.shared_texture_enabled = settings.gpu_frames;
+      window.shared_texture_enabled = view->uses_gpu_pictures();
       window.external_begin_frame_enabled = false;
       CefBrowserSettings browser_settings;
       if (!CefBrowserHost::CreateBrowserSync(window, view, "", browser_settings, nullptr, context)) {

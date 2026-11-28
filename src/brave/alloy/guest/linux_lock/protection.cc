@@ -162,10 +162,27 @@ std::optional<std::array<std::string, 5>> LinuxProtectionFields(
   return std::array<std::string, 5>{developmental_unavailable ? "unavailable" : "data-writes-denied", std::move(*encoded_coverage),
       "verified-tmpfs", std::move(*encoded_native), std::move(*encoded_limits)};
 }
-bool LinuxRecordGpuPicturesLost(std::string& limits_json) {
+const char* GpuPictureModeName(GpuPictureMode mode) {
+  switch (mode) {
+    case GpuPictureMode::kGpu: return "gpu";
+    case GpuPictureMode::kCpu: return "cpu";
+    case GpuPictureMode::kCpuOnly: return "cpu-only";
+  }
+}
+bool LinuxRecordGpuPictureMode(std::string& limits_json, GpuPictureMode mode) {
   auto limits = base::JSONReader::ReadDict(limits_json, base::JSON_PARSE_RFC);
   if (!limits || !limits->FindString("requested_render_node")) return false;
-  limits->Set("gpu_pictures", "GPU pictures unavailable: live capture lost; using shared memory");
+  switch (mode) {
+    case GpuPictureMode::kGpu:
+      limits->Set("gpu_pictures", "GPU pictures available: display-less DMA-BUF");
+      break;
+    case GpuPictureMode::kCpu:
+      limits->Set("gpu_pictures", "GPU pictures recovering; using shared memory");
+      break;
+    case GpuPictureMode::kCpuOnly:
+      limits->Set("gpu_pictures", "GPU pictures unavailable for this session; using shared memory");
+      break;
+  }
   auto encoded = base::WriteJson(*limits);
   if (!encoded) return false;
   limits_json = std::move(*encoded);

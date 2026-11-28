@@ -153,7 +153,8 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       uint64_t generation = 0;
       int width = 0, height = 0;
       double scale = 0;
-      if (!UnpackFields(payload, 4, &fields) ||
+      const bool observe_cpu = UnpackFields(payload, 5, &fields) && fields[4] == "observe-cpu";
+      if ((!observe_cpu && !UnpackFields(payload, 4, &fields)) ||
           !ParseUnsigned(fields[0], &generation) || !generation ||
           !base::StringToInt(fields[1], &width) || width <= 0 ||
           !base::StringToInt(fields[2], &height) || height <= 0 ||
@@ -166,6 +167,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
         std::lock_guard lock(mutex_);
         if (retired_ || owner != owner_ || generation <= generation_) return;
         generation_ = generation;
+        observe_cpu_picture_ = observe_cpu;
         timing_.Reset(); ++timing_ticket_;
         DropTimingReceipts();
         TakeStaleFrames(stale);
@@ -530,12 +532,18 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     if (retired_) return;
     tasks_.push_back([this, info, frame] {
       bool current;
+      bool observed_cpu = false;
       {
         std::lock_guard guard(mutex_);
         current = Current(info.owner, info.generation);
         if (!current && live_.contains(info.token)) retired_frames_.insert(info.token);
+        if (current && IsAdvancingCpuPicture(info))
+          observed_cpu = std::exchange(observe_cpu_picture_, false);
       }
       if (current) handler_->OnFrame(frame);
+      // A wire send isn't delivery: the next configuration could otherwise
+      // retire the only CPU picture while its callback is still queued.
+      if (observed_cpu) Call("picture-observed", std::to_string(info.generation));
     });
     cv_.notify_one();
   }
@@ -593,6 +601,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   std::deque<Task> tasks_;
   bool revoked_ = false;
   std::map<uint64_t, Pending> pending_;
+  bool observe_cpu_picture_ = false;
   std::set<uint64_t> retired_frames_;
   std::map<uint64_t, size_t> live_;
   std::map<uint64_t, Window> windows_;

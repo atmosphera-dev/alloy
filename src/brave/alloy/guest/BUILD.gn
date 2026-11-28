@@ -16,6 +16,11 @@ _implementation = [
   "stream/frame_membership.h",
   "stream/lease.h", "stream/lease.cc", "stream/stream_client.h", "stream/stream_client.cc",
   "stream/view.h", "stream/view.cc",
+  "stream/gpu_recovery.h", "stream/picture_pools.h",
+  "//content/browser/gpu/gpu_process_host.h", "//content/browser/gpu/gpu_process_host.cc",
+  "//components/viz/host/host_frame_sink_manager.cc",
+  "//components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc",
+  "//cef/libcef/browser/osr/video_consumer_osr.h", "//cef/libcef/browser/osr/video_consumer_osr.cc",
   "stream/presentation_timing.h", "stream/native_frame_clock.h",
   "session/view_adoption.h", "stream/input.h", "stream/input.cc",
   "stream/interaction.h", "stream/interaction.cc", "stream/popup.h", "stream/popup.cc",
@@ -265,7 +270,7 @@ executable("alloy_regular_input_probe") {
 
 test("alloy_guest_media_unittests") {
   sources = [ "media/media_unittest.cc", "media/reference_timeline.h", "media/gpu_unittest.cc" ]
-  deps = [ ":foundation", "media", "media:reference_time", "//media", "//media:test_support",
+  deps = [ ":foundation", "stream", "media", "media:reference_time", "//media", "//media:test_support",
            "//base/test:run_all_unittests", "//base/test:test_support", "//testing/gtest" ]
 }
 source_set("stream_client_test_support") {
@@ -292,7 +297,8 @@ test("alloy_guest_gpu_lease_unittests") {
 }
 
 test("alloy_guest_stream_unittests") {
-  sources = [ "stream/stream_unittest.cc", "stream/native_frame_clock_unittest.cc" ]
+  sources = [ "stream/stream_unittest.cc", "stream/native_frame_clock_unittest.cc",
+              "stream/gpu_recovery_unittest.cc" ]
   deps = [ ":foundation", "stream", "stream:resources", "//base/test:run_all_unittests",
            "//base/test:test_support", "//testing/gtest" ]
 }

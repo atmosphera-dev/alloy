@@ -47,7 +47,7 @@ enum class Message : uint16_t {
   kExtensionEvent,
   kExtensionResource,
   kExtensionViewOffer,
-  kGpuPicturesLost,
+  kGpuPictureMode,
 };
 static_assert(static_cast<int>(Message::kClose) == ALLOY_GUEST_CLOSE_MESSAGE);
 static_assert(static_cast<int>(Message::kClosed) == ALLOY_GUEST_CLOSED_MESSAGE);

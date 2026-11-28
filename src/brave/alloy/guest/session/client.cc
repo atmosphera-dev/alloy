@@ -701,14 +701,17 @@ class SessionImpl final : public AlloyGuestSession {
       entry.handler->OnNavigationComplete(entry.view, owner.request, owner.document, status);
   }
   bool Dispatch(Envelope envelope, Session* session, std::string* reason) {
-    if (envelope.message == Message::kGpuPicturesLost) {
+    if (envelope.message == Message::kGpuPictureMode) {
       if (session->state() != State::kActive || envelope.owner != Owner{} ||
-          !envelope.payload.empty() || !(active_features_ & kGpuPicturesCapability) ||
-          !LinuxRecordGpuPicturesLost(active_limits_)) return false;
-      active_features_ &= ~kGpuPicturesCapability;
-      // The public PREPARED snapshots are intentionally unchanged. This
-      // ordered, one-shot transition is the app reporting seam.
-      return true;
+          !startup_gpu_pictures_ || active_gpu_mode_ == GpuPictureMode::kCpuOnly) return false;
+      for (auto mode : {GpuPictureMode::kGpu, GpuPictureMode::kCpu, GpuPictureMode::kCpuOnly}) {
+        if (envelope.payload != GpuPictureModeName(mode)) continue;
+        if (mode == active_gpu_mode_ || !LinuxRecordGpuPictureMode(active_limits_, mode)) return false;
+        active_gpu_mode_ = mode;
+        // Only this private report changes. OnPrepared snapshots are immutable.
+        return true;
+      }
+      return false;
     }
     if (envelope.message == Message::kExtensionViewOffer) {
       ExtensionRequest offer;
@@ -765,7 +768,7 @@ class SessionImpl final : public AlloyGuestSession {
       report.ram_scratch = fields[2] == "verified-tmpfs";
       if (!session->Prepared(report))
         return false;
-      active_features_ = features;
+      startup_gpu_pictures_ = features & kGpuPicturesCapability;
       active_limits_ = fields[4];
       StateChanged("PREPARED");
       if (!core_->IsClosing())
@@ -1126,7 +1129,8 @@ class SessionImpl final : public AlloyGuestSession {
   const SessionId id_;
   const std::shared_ptr<ClientCore> core_;
   std::map<uint64_t, ViewEntry> views_;
-  uint64_t active_features_ = 0;
+  bool startup_gpu_pictures_ = false;
+  GpuPictureMode active_gpu_mode_ = GpuPictureMode::kGpu;
   std::string active_limits_;
   ExtensionReplies pending_extensions_;
   IMPLEMENT_REFCOUNTING(SessionImpl);

@@ -176,11 +176,14 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
       }
     }
     alloy::reference::Picture picture{frame, nullptr};
-    if (gpu_mode_ && wayland_window_ && player_started_) {
-      auto gpu = frame->GetGpuBuffer(); char forbidden;
-      if (!gpu || gpu->GetAdapterDevice() != adapter_ || frame->ReadPixels(&forbidden, 1, 0)) {
+    auto gpu = frame->GetGpuBuffer();
+    if (gpu) {
+      char forbidden;
+      if (!gpu_reader_ || gpu->GetAdapterDevice() != adapter_ || frame->ReadPixels(&forbidden, 1, 0)) {
         OnUnavailable(); return;
       }
+    }
+    if (gpu && wayland_window_ && player_started_) {
       picture.identity = std::make_shared<alloy::reference::PictureIdentity>();
       picture.readback = [this](CefRefPtr<AlloyGuestFrame> value) { return gpu_reader_->Read(value); };
       picture.on_readback = [this](const alloy::reference::Picture& value) { Observed(value); };
@@ -193,11 +196,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
       player_.Picture(picture);
       return;
     }
-    if (gpu_mode_) {
-      char forbidden;
-      if (!frame->GetGpuBuffer() || frame->ReadPixels(&forbidden, 1, 0) != 0 ||
-          !(picture.pixels = gpu_reader_->Read(frame))) { OnUnavailable(); return; }
-    }
+    if (gpu && !(picture.pixels = gpu_reader_->Read(frame))) { OnUnavailable(); return; }
     player_.Picture(picture);
     if (!interactive_) Observed(picture);
   }
@@ -218,7 +217,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
           ",\"readback_ready_app_us\":" + std::to_string(picture.readback_ready_app_us) +
           alloy::reference::PictureCodeFields(code));
     std::lock_guard lock(mutex_); latest_ = std::make_shared<alloy::reference::Picture>(picture);
-    if (retain_gpu_) {
+    if (retain_gpu_ && frame->GetGpuBuffer()) {
       HeldFrame held{frame, Hash(picture.pixels->data(), picture.pixels->size())};
       gpu_presentation_.push_back(held); gpu_recorder_.push_back(held);
     }

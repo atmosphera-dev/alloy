@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/media/gpu_pool.h"
 #include "brave/alloy/guest/media/gpu_sync.h"
+#include "brave/alloy/guest/stream/gpu_recovery.h"
+#include "brave/alloy/guest/stream/picture_pools.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -195,6 +197,89 @@ TEST(GuestGpuPool, ResetWithoutReplacementReportsLossAndPreservesOriginalLease) 
   EXPECT_EQ(0, memcmp(actual, "owned-pixels-1234", 16));
   EXPECT_TRUE(pool.Release(kOwner, frame->token));
   EXPECT_FALSE(pool.Release(kOwner, frame->token));
+}
+TEST(GuestGpuPool, FailureFromAnOldLeaseDoesNotStopTheRecoveredCopier) {
+  Fixture f;
+  GpuPool pool(std::move(f.copier));
+  ASSERT_TRUE(pool.Configure(2, 32));
+  const auto old = pool.Capture(kOwner, 1, 0, f.source, 1, {}, 0);
+  ASSERT_TRUE(old);
+  pool.StopCapture();
+  ASSERT_TRUE(pool.ResetCopier(std::make_unique<FakeCopier>()));
+  EXPECT_TRUE(pool.FailLease(kOwner, old->token));
+  EXPECT_FALSE(pool.FailLease(kOwner, old->token));
+  bool unavailable = false;
+  const auto recovered = pool.Capture(kOwner, 2, 0, f.source, 2, {}, 0, &unavailable);
+  EXPECT_FALSE(unavailable);
+  ASSERT_TRUE(recovered);
+  EXPECT_GT(recovered->token, old->token);
+  EXPECT_TRUE(pool.Release(kOwner, recovered->token));
+  EXPECT_FALSE(pool.Release(kOwner, recovered->token));
+}
+
+TEST(GuestGpuRecoveryFault, CopyFailureCpuProgressAndGpuReturnShareCredits) {
+  using Recovery = stream::GpuRecovery;
+  constexpr Recovery::Service service{1, 1, true};
+  constexpr Recovery::Budget budget{3, base::Minutes(5)};
+  auto now = base::TimeTicks() + base::Seconds(1);
+  Recovery recovery(true);
+  stream::PicturePools pictures;
+  // Two 16-byte pictures can be live, even though there are three slots.
+  ASSERT_TRUE(pictures.Configure(3, 32));
+  Fixture f;
+  pictures.UseGpu(std::move(f.copier));
+  bool failed = false;
+  auto old = pictures.CaptureGpu(kOwner, 1, 0, f.source, 1, {}, 0, &failed);
+  ASSERT_TRUE(old);
+  ASSERT_FALSE(failed);
+  base::ScopedFD original(fcntl(pictures.GpuHandles(old->token)[0], F_DUPFD_CLOEXEC, 0));
+  ASSERT_TRUE(original.is_valid());
+  f.raw->fail = true;
+  EXPECT_FALSE(pictures.CaptureGpu(kOwner, 1, 0, f.source, 2, {}, 0, &failed));
+  ASSERT_TRUE(failed);
+  recovery.PictureFailed(service, budget, now);
+  pictures.UseCpu();
+
+  constexpr char pixels[] = "cpu-frame-after!";
+  auto cpu = pictures.CaptureCpu(kOwner, 2, 0, 2, 2, pixels, 3, {}, 0);
+  ASSERT_TRUE(cpu);
+  EXPECT_TRUE(cpu->gpu.planes.empty());
+  EXPECT_EQ(cpu->sequence, 3u);
+  EXPECT_EQ(cpu->dropped, 1u);
+  EXPECT_GT(cpu->token, old->token);
+  EXPECT_FALSE(pictures.CaptureCpu(kOwner, 2, 0, 2, 2, pixels, 4, {}, 0));
+
+  now += base::Seconds(1);
+  ASSERT_TRUE(recovery.BeginRetry(service, now, true));
+  pictures.UseGpu(std::make_unique<FakeCopier>());
+  EXPECT_FALSE(pictures.CaptureGpu(kOwner, 3, 0, f.source, 5, {}, 0, &failed));
+  EXPECT_FALSE(failed);  // Old CPU and GPU bytes are credit, not GPU failure.
+  bool current_copier = true;
+  auto wrong_owner = kOwner;
+  ++wrong_owner.generation;
+  EXPECT_FALSE(pictures.FailGpuLease(wrong_owner, old->token, &current_copier));
+  EXPECT_TRUE(pictures.FailGpuLease(kOwner, old->token, &current_copier));
+  EXPECT_FALSE(current_copier);
+  EXPECT_FALSE(pictures.Release(kOwner, old->token));
+  auto gpu = pictures.CaptureGpu(kOwner, 3, 0, f.source, 6, {}, 0, &failed);
+  ASSERT_TRUE(gpu);
+  EXPECT_FALSE(failed);
+  EXPECT_FALSE(gpu->gpu.planes.empty());
+  EXPECT_EQ(gpu->sequence, 6u);
+  EXPECT_EQ(gpu->dropped, 3u);
+  EXPECT_GT(gpu->token, cpu->token);
+  recovery.GpuPicture();
+  EXPECT_EQ(recovery.state(), Recovery::State::kGpu);
+
+  std::array<char, 16> actual;
+  ASSERT_EQ(16, pread(original.get(), actual.data(), actual.size(), 0));
+  EXPECT_EQ(0, memcmp(actual.data(), "owned-pixels-1234", actual.size()));
+  ASSERT_EQ(16, pread(pictures.CpuHandle(cpu->token), actual.data(), actual.size(), 0));
+  EXPECT_EQ(0, memcmp(actual.data(), pixels, actual.size()));
+  EXPECT_TRUE(pictures.Release(kOwner, cpu->token));
+  EXPECT_FALSE(pictures.Release(kOwner, cpu->token));
+  EXPECT_TRUE(pictures.Release(kOwner, gpu->token));
+  EXPECT_FALSE(pictures.Release(kOwner, gpu->token));
 }
 TEST(GuestGpuPool, SurfaceSequencesAreIndependentAndInvalidConfigurationRefuses) {
   Fixture f; GpuPool pool(std::move(f.copier)); EXPECT_FALSE(pool.Configure(0, 16));

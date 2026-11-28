@@ -3,12 +3,12 @@
 #ifndef BRAVE_ALLOY_GUEST_STREAM_VIEW_H_
 #define BRAVE_ALLOY_GUEST_STREAM_VIEW_H_
 
+#include <array>
 #include <functional>
 #include "base/time/time.h"
 #include "brave/alloy/guest/session/extensions.h"
-#include "brave/alloy/guest/stream/frame_pool.h"
-#include "brave/alloy/guest/media/gpu_pool.h"
 #include "brave/alloy/guest/stream/input.h"
+#include "brave/alloy/guest/stream/picture_pools.h"
 #include "cef/include/cef_browser.h"
 
 namespace alloy::guest::stream {
@@ -21,7 +21,8 @@ class View {
         SendResource resource, std::function<uint64_t()> clock,
         std::function<std::optional<uint64_t>(base::TimeTicks)> reference_clock = {},
         std::string gpu_adapter = {}, bool gpu_frames = false,
-        std::function<void()> gpu_pictures_lost = {});
+        std::function<void()> gpu_pictures_lost = {},
+        std::function<void(bool)> picture_progress = {});
   void Bind(CefRefPtr<CefBrowser> browser);
   bool InitialGeometry(int width, int height, double scale);
   bool started() const { return started_ && !retired_; }
@@ -39,7 +40,8 @@ class View {
   void AcceleratedPaint(uint64_t surface, const CefAcceleratedPaintInfo& info);
   bool uses_gpu_pictures() const { return gpu_frames_; }
   bool UseCpuPictures();
-  void PumpGpu();
+  bool TryGpuPictures();
+  void GpuCaptureFailed();
   void PopupShow(bool visible);
   void PopupSize(const CefRect& rectangle);
   void Cursor(cef_cursor_type_t type, const CefCursorInfo& info);
@@ -64,11 +66,13 @@ class View {
   std::shared_ptr<NativeFrameClock> frame_clock_;
   bool started_ = false;
   bool retired_ = false;
-  bool starved_ = false;
-  FramePool pool_;
+  std::array<bool, 2> starved_ = {};
+  PicturePools pictures_;
   const std::string gpu_adapter_;
   bool gpu_frames_;
-  std::unique_ptr<media::GpuPool> gpu_pool_;
+  bool gpu_capture_failed_ = false;
+  bool await_cpu_picture_ = false;
+  bool cpu_picture_sent_ = false;
   Input input_;
   bool popup_visible_ = false;
   CefRect popup_;
@@ -78,6 +82,7 @@ class View {
   const std::function<uint64_t()> clock_;
   const std::function<std::optional<uint64_t>(base::TimeTicks)> reference_clock_;
   const std::function<void()> gpu_pictures_lost_;
+  const std::function<void(bool)> picture_progress_;
 };
 }  // namespace alloy::guest::stream
 #endif

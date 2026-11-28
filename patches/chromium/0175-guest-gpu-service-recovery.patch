@@ -1,0 +1,231 @@
+--- a/content/browser/gpu/gpu_process_host.h
++++ b/content/browser/gpu/gpu_process_host.h
+@@ -57,6 +57,23 @@
+  public:
+   static int GetGpuCrashCount();
+ 
++#if BUILDFLAG(IS_LINUX)
++  struct AlloyGuestService {
++    int id = 0;
++    gpu::GpuMode mode = gpu::GpuMode::UNKNOWN;
++    bool native_pictures = false;
++    int crash_limit = 0;
++    base::TimeDelta forgiveness;
++  };
++  // Does not create, validate or shut down a host. A launched child is not
++  // ready until its GPU service has delivered DidInitialize(). UI only.
++  CONTENT_EXPORT static AlloyGuestService GetAlloyGuestService();
++  using AlloyGuestCrashCallback =
++      base::RepeatingCallback<void(AlloyGuestService, base::TimeTicks)>;
++  CONTENT_EXPORT static void SetAlloyGuestCrashCallback(
++      AlloyGuestCrashCallback callback);
++#endif
++
+   // Creates a new GpuProcessHost (if |force_create| is turned on) or gets an
+   // existing one, resulting in the launching of a GPU process if required.
+   // Returns null on failure. It is not safe to store the pointer once control
+@@ -249,6 +268,10 @@
+   // The GPU process reported failure to initialize.
+   bool did_fail_initialize_ = false;
+ 
++#if BUILDFLAG(IS_LINUX)
++  bool alloy_guest_service_initialized_ = false;
++#endif
++
+   // The total number of GPU process crashes.
+   static base::subtle::Atomic32 gpu_crash_count_;
+   static bool crashed_before_;
+--- a/content/browser/gpu/gpu_process_host.cc
++++ b/content/browser/gpu/gpu_process_host.cc
+@@ -29,6 +29,7 @@
+ #include "base/message_loop/message_pump_type.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/histogram_macros.h"
++#include "base/no_destructor.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/single_thread_task_runner.h"
+@@ -372,5 +373,12 @@
+ // only be accessed from the UI thread.
+ std::array<GpuProcessHost*, GPU_PROCESS_KIND_COUNT> g_gpu_process_hosts;
+ 
++#if BUILDFLAG(IS_LINUX)
++GpuProcessHost::AlloyGuestCrashCallback& GuestCrashCallbackStorage() {
++  static base::NoDestructor<GpuProcessHost::AlloyGuestCrashCallback> callback;
++  return *callback;
++}
++#endif
++
+ static void RunCallbackOnUI(
+     GpuProcessKind kind,
+@@ -743,5 +752,27 @@
+ }
+ 
++#if BUILDFLAG(IS_LINUX)
++GpuProcessHost::AlloyGuestService GpuProcessHost::GetAlloyGuestService() {
++  CHECK_CURRENTLY_ON(BrowserThread::UI);
++  const auto* host = g_gpu_process_hosts[GPU_PROCESS_KIND_SANDBOXED];
++  if (!host || !host->valid_ || !host->alloy_guest_service_initialized_) {
++    return {};
++  }
++  const auto mode = host->mode_;
++  const bool hardware = mode == gpu::GpuMode::HARDWARE_GL ||
++                        mode == gpu::GpuMode::HARDWARE_VULKAN ||
++                        mode == gpu::GpuMode::HARDWARE_GRAPHITE;
++  return {host->host_id_, mode,
++          hardware && !GpuDataManagerImpl::GetInstance()->IsGpuCompositingDisabled(),
++          host->GetFallbackCrashLimit(), base::Minutes(GetForgiveMinutes(mode))};
++}
++
++void GpuProcessHost::SetAlloyGuestCrashCallback(AlloyGuestCrashCallback callback) {
++  CHECK_CURRENTLY_ON(BrowserThread::UI);
++  GuestCrashCallbackStorage() = std::move(callback);
++}
++#endif
++
+ // static
+ int GpuProcessHost::GetGpuCrashCount() {
+   return static_cast<int>(base::subtle::NoBarrier_Load(&gpu_crash_count_));
+@@ -1077,6 +1108,9 @@
+     gpu_data_manager->UpdateGpuExtraInfo(gpu_extra_info);
+     // The GPU process might change the actual GpuMode after initialization.
+     mode_ = gpu_data_manager->GetGpuMode();
++#if BUILDFLAG(IS_LINUX)
++    alloy_guest_service_initialized_ = true;
++#endif
+   }
+ 
+ #if BUILDFLAG(IS_ANDROID)
+@@ -1506,6 +1540,14 @@
+   // It's possible GPU mode fallback has already happened. In this case, |mode_|
+   // will still be the mode of the failed process.
+   IncrementCrashCount(mode_);
++#if BUILDFLAG(IS_LINUX)
++  alloy_guest_service_initialized_ = false;
++  if (auto& callback = GuestCrashCallbackStorage()) {
++    callback.Run({host_id_, mode_, false, GetFallbackCrashLimit(),
++                  base::Minutes(GetForgiveMinutes(mode_))},
++                 base::TimeTicks::Now());
++  }
++#endif
+   auto* const histogram = GetProcessLifetimeUmaName(mode_);
+   if (histogram) {
+     base::UmaHistogramExactLinear(
+--- a/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
++++ b/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
+@@ -5,2 +5,7 @@
+ #include "components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.h"
++
++#include "build/build_config.h"
++#if BUILDFLAG(IS_LINUX)
++#include "base/process/alloy_guest_runtime.h"
++#endif
+ 
+@@ -1407,5 +1412,16 @@
+       // MappableSI ARGB results are written to the existing pool texture.
+       if (result->IsEmpty()) {
++#if BUILDFLAG(IS_LINUX)
++        // A generic empty result can be normal same-source coalescing. Only
++        // an actual shared-image copy failure should stop native capture.
++        if (buffer_format_preference_ == mojom::BufferFormatPreference::
++                                             kPreferSharedImageWithNativeHandle &&
++            result->error() == CopyOutputResult::Error::kSharedImageCopyFailed &&
++            alloy_guest_is_runtime()) {
++          Stop();
++          return;
++        }
++#endif
+         frame_capture.CaptureFailed(
+             CaptureResult::kMappableSharedImageReadbackFailed);
+       } else {
+--- a/components/viz/host/host_frame_sink_manager.cc
++++ b/components/viz/host/host_frame_sink_manager.cc
+@@ -361,6 +361,11 @@
+ void HostFrameSinkManager::CreateVideoCapturer(
+     mojo::PendingReceiver<mojom::FrameSinkVideoCapturer> receiver,
+     uint32_t capture_version_source) {
++  // A client can replace its capturer before Viz has rebound the manager.
++  // Dropping the receiver lets ClientFrameSinkVideoCapturer reconnect normally.
++  if (!frame_sink_manager_) {
++    return;
++  }
+   frame_sink_manager_->CreateVideoCapturer(std::move(receiver),
+                                            capture_version_source);
+ }
+--- a/components/viz/common/frame_sinks/copy_output_result.h
++++ b/components/viz/common/frame_sinks/copy_output_result.h
+@@ -78,6 +78,8 @@
+     kUnknown,
+     kTimeout,
+     kEmbeddingTokenChanged,
++    // A renderer attempted the copy but could not use its graphics resources.
++    kSharedImageCopyFailed,
+   };
+ 
+   // Maximum number of planes allowed when returning software NV12 results.
+--- a/services/viz/public/cpp/compositing/copy_output_result_mojom_traits.cc
++++ b/services/viz/public/cpp/compositing/copy_output_result_mojom_traits.cc
+@@ -111,6 +111,8 @@
+   switch (error) {
+     case viz::CopyOutputResult::Error::kNone:
+       return viz::mojom::CopyOutputResultError::kNone;
++    // The explicit copy failure is consumed only inside Viz.
++    case viz::CopyOutputResult::Error::kSharedImageCopyFailed:
+     case viz::CopyOutputResult::Error::kUnknown:
+       return viz::mojom::CopyOutputResultError::kUnknown;
+     case viz::CopyOutputResult::Error::kTimeout:
+--- a/components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.cc
++++ b/components/viz/service/display_embedder/skia_output_surface_impl_on_gpu.cc
+@@ -990,6 +990,7 @@
+ 
+   if (!representation) {
+     DLOG(ERROR) << "Failed to create shared image.";
++    request->SendError(CopyOutputResult::Error::kSharedImageCopyFailed);
+     return;
+   }
+ 
+@@ -1026,6 +1027,7 @@
+       /*final_msaa_count=*/1, surface_props, &begin_semaphores, &end_semaphores,
+       allow_unclear_access);
+   if (!scoped_write) {
++    request->SendError(CopyOutputResult::Error::kSharedImageCopyFailed);
+     return;
+   }
+ 
+@@ -1093,6 +1095,7 @@
+     if (!FlushAndSubmitCopyOutput("CopyOutputRGBA", scoped_write->surface(),
+                                   end_semaphores, representation.get(),
+                                   scoped_write.get())) {
++      request->SendError(CopyOutputResult::Error::kSharedImageCopyFailed);
+       return;
+     }
+ 
+--- a/content/browser/compositor/surface_utils.cc
++++ b/content/browser/compositor/surface_utils.cc
+@@ -44,6 +44,7 @@
+       case viz::CopyOutputResult::Error::kNone:
+         return base::unexpected<CopyFromSurfaceError>(
+             CopyFromSurfaceError::kVizSentEmptyBitmap);
++      case viz::CopyOutputResult::Error::kSharedImageCopyFailed:
+       case viz::CopyOutputResult::Error::kUnknown:
+         return base::unexpected<CopyFromSurfaceError>(
+             CopyFromSurfaceError::kUnknownVizError);
+--- a/components/viz/service/display/software_renderer.cc
++++ b/components/viz/service/display/software_renderer.cc
+@@ -720,6 +720,7 @@
+ 
+     if (!representation) {
+       DLOG(ERROR) << "BlitRequest: Couldn't create shared image representation";
++      request->SendError(CopyOutputResult::Error::kSharedImageCopyFailed);
+       return;
+     }
+ 
+@@ -738,6 +739,7 @@
+     auto read_access = representation->BeginScopedReadAccess();
+     if (!read_access) {
+       DLOG(ERROR) << "BlitRequest: Couldn't access the shared image";
++      request->SendError(CopyOutputResult::Error::kSharedImageCopyFailed);
+       return;
+     }
+ 
+ }

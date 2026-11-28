@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #ifndef BRAVE_ALLOY_GUEST_MEDIA_REFERENCE_AUDIO_DEVICE_H_
 #define BRAVE_ALLOY_GUEST_MEDIA_REFERENCE_AUDIO_DEVICE_H_
+#include "reference_timeline.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -14,8 +16,8 @@
 #include <pulse/thread-mainloop.h>
 namespace alloy::reference {
 // One app-owned playback or sink-input monitor stream. Each instance has one
-// calling thread; PA callbacks only signal its mainloop. Monitor samples retain
-// the selected sink's sound-card clock, not a new virtual output's clock.
+// calling thread; PA callbacks only latch state and signal its mainloop.
+// Monitor samples retain the selected sink's sound-card clock.
 class AudioDevice {
  public:
   AudioDevice() = default;
@@ -43,7 +45,8 @@ class AudioDevice {
     bool read_corrupt = false, write_corrupt = false;
   };
   std::optional<Route> route() const { return route_; }
-  bool Open(const char* server, const char* sink) {
+  bool Open(const char* server, const char* sink, const std::function<uint64_t()>& clock = {}) {
+    underflow_clock_ = clock;
     return Connect(server, sink, nullptr);
   }
   bool OpenMonitor(const char* server, const Route& route) {
@@ -80,8 +83,8 @@ class AudioDevice {
       pa_stream_set_write_callback(stream_, Writable, this);
       pa_stream_set_read_callback(stream_, Writable, this);
       pa_stream_set_latency_update_callback(stream_, StreamChanged, this);
-      pa_stream_set_moved_callback(stream_, StreamChanged, this);
-      pa_stream_set_suspended_callback(stream_, StreamChanged, this);
+      pa_stream_set_moved_callback(stream_, DeviceChanged, this);
+      pa_stream_set_suspended_callback(stream_, DeviceChanged, this);
       const pa_buffer_attr attributes{uint32_t(-1), 7680, 7680, 3840, 3840};
       const auto flags = static_cast<pa_stream_flags_t>(PA_STREAM_INTERPOLATE_TIMING |
           PA_STREAM_ADJUST_LATENCY | PA_STREAM_AUTO_TIMING_UPDATE);
@@ -90,6 +93,7 @@ class AudioDevice {
         ok = pa_stream_set_monitor_stream(stream_, route_->sink_input) >= 0 &&
             pa_stream_connect_record(stream_, sink, &attributes, record_flags) >= 0;
       } else {
+        if (underflow_clock_) pa_stream_set_underflow_callback(stream_, Underflow, this);
         ok = pa_stream_connect_playback(stream_, sink, &attributes, flags, nullptr, nullptr) >= 0;
       }
     }
@@ -166,8 +170,10 @@ class AudioDevice {
         static_cast<int64_t>(capture->samples.size() / 2 * 1000000 / 48000);
     return true;
   }
-  bool Write(const void* data, size_t bytes) {
+  bool Write(const void* data, size_t bytes, bool live = false, size_t* submitted = nullptr) {
     pa_threaded_mainloop_lock(loop_);
+    if (submitted) *submitted = 0;
+    if (!live) DisarmUnderflow();
     bool ok = DeviceReady();
     const auto* source = static_cast<const uint8_t*>(data);
     while (ok && bytes) {
@@ -176,6 +182,10 @@ class AudioDevice {
       if (!writable) { pa_threaded_mainloop_wait(loop_); ok = DeviceReady(); continue; }
       const size_t count = std::min(bytes, writable);
       ok = pa_stream_write(stream_, source, count, nullptr, 0, PA_SEEK_RELATIVE) >= 0;
+      if (!ok) break;
+      underflow_.Submitted(count, live);
+      if (underflow_pending_ && !underflow_.pending()) underflow_pending_ = false;
+      if (submitted) *submitted += count;
       source += count; bytes -= count;
     }
     pa_threaded_mainloop_unlock(loop_);
@@ -183,9 +193,25 @@ class AudioDevice {
   }
   bool Drain() {
     pa_threaded_mainloop_lock(loop_);
+    DisarmUnderflow();
     success_ = false;
     const bool ok = Good() && Wait(pa_stream_drain(stream_, Completed, this));
     pa_threaded_mainloop_unlock(loop_); return ok;
+  }
+  void ResetLiveUnderflow() {
+    pa_threaded_mainloop_lock(loop_);
+    DisarmUnderflow();
+    pa_threaded_mainloop_unlock(loop_);
+  }
+  // No new mainloop-lock wait in the ordinary, no-underflow packet path.
+  bool HasLiveUnderflow() const { return underflow_pending_.load(); }
+  std::optional<LiveAudioUnderflow::Event> TakeLiveUnderflow() {
+    pa_threaded_mainloop_lock(loop_);
+    if (!DeviceReady()) DisarmUnderflow();
+    auto event = underflow_.Take();
+    underflow_pending_ = false;
+    pa_threaded_mainloop_unlock(loop_);
+    return event;
   }
   bool StartQueued() {
     pa_threaded_mainloop_lock(loop_);
@@ -201,21 +227,17 @@ class AudioDevice {
   }
   Observation Observe(const std::function<uint64_t()>& clock) {
     pa_threaded_mainloop_lock(loop_);
-    auto result = State(clock, "timing-update");
-    success_ = false;
-    bool ok = result.status == Status::kReady && Wait(pa_stream_update_timing_info(stream_, Completed, this));
-    const bool updated = ok;
+    auto result = State(clock, "timing-info");
+    // Use Pulse's asynchronously refreshed, interpolated clock. An explicit
+    // timing round trip here can starve the PCM writer while the server is busy.
+    const auto* info = result.status == Status::kReady ? pa_stream_get_timing_info(stream_) : nullptr;
+    if (info) { result.read_corrupt = info->read_index_corrupt; result.write_corrupt = info->write_index_corrupt; }
+    bool ok = info && !result.read_corrupt && !result.write_corrupt;
     Timing value;
     pa_usec_t latency = 0, position = 0;
     int negative = 0;
-    const auto* info = ok ? pa_stream_get_timing_info(stream_) : nullptr;
-    if (ok) {
-      result.operation = "timing-info";
-      if (info) { result.read_corrupt = info->read_index_corrupt; result.write_corrupt = info->write_index_corrupt; }
-      ok = info && !result.read_corrupt && !result.write_corrupt;
-      if (ok) { result.operation = "latency"; ok = pa_stream_get_latency(stream_, &latency, &negative) >= 0; }
-      if (ok) { result.operation = "position"; ok = pa_stream_get_time(stream_, &position) >= 0; }
-    }
+    if (ok) { result.operation = "latency"; ok = pa_stream_get_latency(stream_, &latency, &negative) >= 0; }
+    if (ok) { result.operation = "position"; ok = pa_stream_get_time(stream_, &position) >= 0; }
     if (ok) {
       value.app_us = clock(); value.position_us = position;
       value.reported_latency_us = negative ? -static_cast<int64_t>(latency) : static_cast<int64_t>(latency);
@@ -241,7 +263,7 @@ class AudioDevice {
       result.device = health.device; result.suspended = health.suspended;
       result.status = health.status;
       if (result.status == Status::kReady)
-        result.status = updated && (result.read_corrupt || result.write_corrupt) ? Status::kTimingUnavailable :
+        result.status = (result.read_corrupt || result.write_corrupt) ? Status::kTimingUnavailable :
             FatalError(result.error) ? Status::kFailure : Status::kTimingUnavailable;
     }
     pa_threaded_mainloop_unlock(loop_);
@@ -289,6 +311,21 @@ class AudioDevice {
   }
   static void ContextChanged(pa_context*, void* data) { Signal(data); }
   static void StreamChanged(pa_stream*, void* data) { Signal(data); }
+  void DisarmUnderflow() {
+    underflow_.Reset();
+    underflow_pending_ = false;
+  }
+  static void DeviceChanged(pa_stream*, void* data) {
+    auto* self = static_cast<AudioDevice*>(data);
+    self->DisarmUnderflow();
+    Signal(data);
+  }
+  static void Underflow(pa_stream* stream, void* data) {
+    auto* self = static_cast<AudioDevice*>(data);
+    if (self->DeviceReady() &&
+        self->underflow_.Notify(pa_stream_get_underflow_index(stream), self->underflow_clock_))
+      self->underflow_pending_ = true;
+  }
   static void Writable(pa_stream*, size_t, void* data) { Signal(data); }
   static void Completed(pa_stream*, int success, void* data) {
     auto* self = static_cast<AudioDevice*>(data); self->success_ = success; Signal(data);
@@ -316,6 +353,9 @@ class AudioDevice {
   pa_stream* stream_ = nullptr;
   bool running_ = false, success_ = false, recording_ = false;
   std::optional<Route> route_;
+  LiveAudioUnderflow underflow_;
+  std::atomic<bool> underflow_pending_{false};
+  std::function<uint64_t()> underflow_clock_;
 };
 }  // namespace alloy::reference
 #endif

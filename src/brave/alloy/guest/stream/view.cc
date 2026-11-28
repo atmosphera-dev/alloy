@@ -42,12 +42,14 @@ View::View(Owner owner, int width, int height, StreamEvent event,
            SendResource resource, std::function<uint64_t()> clock,
            std::function<std::optional<uint64_t>(base::TimeTicks)> reference_clock,
            std::string gpu_adapter, bool gpu_frames,
-           std::function<void()> gpu_pictures_lost)
+           std::function<void()> gpu_pictures_lost,
+           std::function<void(bool)> picture_progress)
      : owner_(owner), width_(width), height_(height), gpu_adapter_(std::move(gpu_adapter)),
        gpu_frames_(gpu_frames), event_(std::move(event)),
        resource_(std::move(resource)), clock_(std::move(clock)),
        reference_clock_(std::move(reference_clock)),
-       gpu_pictures_lost_(std::move(gpu_pictures_lost)) {}
+       gpu_pictures_lost_(std::move(gpu_pictures_lost)),
+       picture_progress_(std::move(picture_progress)) {}
 void View::Bind(CefRefPtr<CefBrowser> browser) { browser_ = browser; }
 bool View::PixelSize(CefSize& size) const {
   gfx::Size pixels;
@@ -66,17 +68,17 @@ bool View::InitialGeometry(int width, int height, double scale) {
 }
 void View::SetOwner(Owner owner) {
   if (retired_ || owner == owner_) return;
-  const bool replace_copier = gpu_frames_ && owner.generation != owner_.generation;
+  const bool replace_copier = gpu_frames_ && !gpu_capture_failed_ && started_ &&
+      owner.generation != owner_.generation;
   if (owner.document != owner_.document) {
     input_.ResetTouches(); popup_visible_ = false; popup_ = CefRect();
   }
   owner_ = owner;
   if (replace_copier) {
-    auto copier = media::CreateNativeGpuCopier(gpu_adapter_);
-    if (gpu_pool_ ? !gpu_pool_->ResetCopier(std::move(copier)) : !copier) {
-      gpu_pictures_lost_();  // Configures the CPU generation under the new owner.
-      return;
-    }
+    if (auto copier = media::CreateNativeGpuCopier(gpu_adapter_))
+      pictures_.UseGpu(std::move(copier));
+    else
+      GpuCaptureFailed();
   }
   if (!AdvanceInputGeneration()) return;
   Configured();
@@ -98,8 +100,7 @@ void View::Retire() {
   ResetFrameClock();
   retired_ = true;
   input_.RetirePointer(browser_);
-  pool_.Retire();
-  if (gpu_pool_) gpu_pool_->Retire();
+  pictures_.Retire();
   browser_ = nullptr;
 }
 void View::ResetFrameClock() {
@@ -129,17 +130,40 @@ bool View::ScreenPoint(int x, int y, int& screen_x, int& screen_y) const {
 }
 void View::Configured() {
   if (!started_ || retired_) return;
+  cpu_picture_sent_ = false;
   std::string payload;
-  PackFields({std::to_string(generation_), std::to_string(width_),
-               std::to_string(height_), base::NumberToString(scale_)}, &payload);
+  std::vector<std::string> fields{std::to_string(generation_), std::to_string(width_),
+      std::to_string(height_), base::NumberToString(scale_)};
+  if (await_cpu_picture_) fields.push_back("observe-cpu");
+  PackFields(fields, &payload);
   event_(owner_, "configured", std::move(payload));
   if (browser_) browser_->GetHost()->Invalidate(PET_VIEW);
 }
 bool View::UseCpuPictures() {
   if (retired_ || !std::exchange(gpu_frames_, false)) return false;
-  if (gpu_pool_) pool_.StartAfterGpu(gpu_pool_->StopCapture());
+  gpu_capture_failed_ = false;
+  await_cpu_picture_ = true;
+  pictures_.UseCpu();
   if (AdvanceInputGeneration()) { Configured(); PopupState(); }
   return !retired_;
+}
+bool View::TryGpuPictures() {
+  if (retired_ || gpu_frames_) return false;
+  if (started_) {
+    // Do not stop CPU production until the new copier has opened the same
+    // admitted node. The pool keeps every old lease through both switches.
+    auto copier = media::CreateNativeGpuCopier(gpu_adapter_);
+    if (!copier) return false;
+    pictures_.UseGpu(std::move(copier));
+  }
+  gpu_frames_ = true;
+  await_cpu_picture_ = false;
+  if (AdvanceInputGeneration()) { Configured(); PopupState(); }
+  return !retired_;
+}
+void View::GpuCaptureFailed() {
+  if (retired_ || !gpu_frames_ || std::exchange(gpu_capture_failed_, true)) return;
+  if (gpu_pictures_lost_) gpu_pictures_lost_();
 }
 void View::Paint(uint64_t surface, const void* pixels, int width, int height) {
   if (retired_ || !started_ || gpu_frames_) return;
@@ -151,29 +175,30 @@ void View::Paint(uint64_t surface, const void* pixels, int width, int height) {
   if (width != physical.width() || height != physical.height()) return;
   const auto* source = media::ScopedSourceReference::Frame();
   auto reference = source && reference_clock_ ? reference_clock_(source->reference) : std::nullopt;
-  auto info = pool_.Capture(owner_, generation_, surface, width, height, pixels, clock_(),
-                             reference, source ? source->source_us : 0,
-                             gpu_pool_ ? gpu_pool_->held_slots() : 0,
-                             gpu_pool_ ? gpu_pool_->held_bytes() : 0);
-  if (!info) { starved_ = true; return; }
+  auto info = pictures_.CaptureCpu(owner_, generation_, surface, width, height, pixels, clock_(),
+                                   reference, source ? source->source_us : 0);
+  if (!info) { starved_[surface] = true; return; }
   std::string description, packet;
   PackFrame(*info, &description);
   PackExtension({Feature::kStream, info->token, "frame", description}, &packet);
   if (!resource_({Message::kExtensionResource, {}, 0, owner_, std::move(packet)},
-                  {pool_.Handle(info->token)})) {
-    pool_.Drop(info->owner, info->token);
-    starved_ = true;
+                   {pictures_.CpuHandle(info->token)})) {
+    pictures_.Drop(info->owner, info->token);
+    starved_[surface] = true;
     return;
   }
   // A control announcement is the ordering barrier. A resource arriving first
   // cannot be presented until control admits this exact original owner/token.
   event_(owner_, "frame", std::move(description));
-}
-void View::PumpGpu() {
-  // CEF's configured native frame source owns cadence, including input damage.
+  if (await_cpu_picture_ && !cpu_picture_sent_ && !surface) {
+    cpu_picture_sent_ = IsAdvancingCpuPicture(*info);
+    // An idle view can lack compositor damage after the rebind frame.
+    if (!cpu_picture_sent_ && browser_)
+      browser_->GetHost()->Invalidate(PET_VIEW);
+  }
 }
 void View::AcceleratedPaint(uint64_t surface, const CefAcceleratedPaintInfo& native) {
-  if (!started() || !gpu_frames_ || !gpu_pool_) return;
+  if (!started() || !gpu_frames_ || gpu_capture_failed_) return;
   const auto dimensions = surface ? popup_ : rect();
   gfx::Size physical;
   if ((surface && !popup_visible_) || !Pixels(dimensions.width, dimensions.height, scale_, &physical) ||
@@ -193,16 +218,17 @@ void View::AcceleratedPaint(uint64_t surface, const CefAcceleratedPaintInfo& nat
   const auto* timing = media::ScopedSourceReference::Frame();
   auto reference = timing && reference_clock_ ? reference_clock_(timing->reference) : std::nullopt;
   bool unavailable = false;
-  auto info = gpu_pool_->Capture(owner_, generation_, surface, source, clock_(), reference,
-                                 timing ? timing->source_us : 0, &unavailable);
-  if (unavailable) { gpu_pictures_lost_(); return; }
-  if (!info) { starved_ = true; return; }
+  auto info = pictures_.CaptureGpu(owner_, generation_, surface, source, clock_(), reference,
+                                   timing ? timing->source_us : 0, &unavailable);
+  if (unavailable) { GpuCaptureFailed(); return; }
+  if (!info) { starved_[surface] = true; return; }
   std::string description, packet;
   if (!PackFrame(*info, &description) || !PackExtension({Feature::kStream, info->token, "frame", description}, &packet) ||
-      !resource_({Message::kExtensionResource, {}, 0, owner_, std::move(packet)}, gpu_pool_->Handles(info->token))) {
-    gpu_pool_->Drop(info->owner, info->token); starved_ = true; return;
+      !resource_({Message::kExtensionResource, {}, 0, owner_, std::move(packet)}, pictures_.GpuHandles(info->token))) {
+    pictures_.Drop(info->owner, info->token); starved_[surface] = true; return;
   }
   event_(owner_, "frame", std::move(description));
+  if (picture_progress_) picture_progress_(true);
 }
 void View::PopupState() {
   if (!started_ || retired_) return;
@@ -319,6 +345,14 @@ void View::Call(const Owner& owner, const std::string& operation,
       }
     }
     if (!frame_clock_->Update(sample)) { reply(ProviderResult::kFailed, {}); return; }
+  } else if (operation == "picture-observed") {
+    uint64_t generation = 0;
+    if (!ParseUnsigned(payload, &generation) || generation != generation_ ||
+        gpu_frames_ || !await_cpu_picture_ || !cpu_picture_sent_) {
+      reply(ProviderResult::kRetired, {}); return;
+    }
+    await_cpu_picture_ = false;
+    if (picture_progress_) picture_progress_(false);
   } else if (operation == "start") {
     size_t stride = 0, bytes = 0;
     gfx::Size physical;
@@ -332,20 +366,17 @@ void View::Call(const Owner& owner, const std::string& operation,
       reply(ProviderResult::kFailed, {});
       return;
     }
-    if (!pool_.Configure(values[0], values[1])) { reply(ProviderResult::kFailed, {}); return; }
+    if (!pictures_.Configure(values[0], values[1])) { reply(ProviderResult::kFailed, {}); return; }
     bool lost = false;
     if (gpu_frames_) {
       auto copier = media::CreateNativeGpuCopier(gpu_adapter_);
       lost = !copier;
-      if (copier) {
-        gpu_pool_ = std::make_unique<media::GpuPool>(std::move(copier));
-        CHECK(gpu_pool_->Configure(values[0], values[1]));
-      }
+      if (copier) pictures_.UseGpu(std::move(copier));
     }
     started_ = true;
     frame_slots_ = values[0];
     byte_budget_ = values[1];
-    if (lost) gpu_pictures_lost_();
+    if (lost) GpuCaptureFailed();
     else Configured();
   } else if (operation == "configure") {
     double scale = 0;
@@ -382,16 +413,19 @@ void View::Release(const Owner& original, const std::string& payload, ProviderRe
   uint64_t token = 0;
   bool released = false;
   if (payload.starts_with("failed:")) {
-    released = gpu_pool_ && original.view == owner_.view &&
-        ParseUnsigned(payload.substr(7), &token) && gpu_pool_->FailLease(original, token);
-    if (released && gpu_frames_) gpu_pictures_lost_();
+    bool current_copier = false;
+    released = original.view == owner_.view && ParseUnsigned(payload.substr(7), &token) &&
+        pictures_.FailGpuLease(original, token, &current_copier);
+    if (current_copier) GpuCaptureFailed();
   } else {
     const auto release_token = payload.starts_with("retired:") ? payload.substr(8) : payload;
     released = ParseUnsigned(release_token, &token) && original.view == owner_.view &&
-        ((gpu_pool_ && gpu_pool_->Release(original, token)) || pool_.Release(original, token));
+        pictures_.Release(original, token);
   }
-  if (released && !retired_ && browser_ && std::exchange(starved_, false))
-    browser_->GetHost()->Invalidate(PET_VIEW);
+  if (released && !retired_ && browser_) {
+    if (std::exchange(starved_[0], false)) browser_->GetHost()->Invalidate(PET_VIEW);
+    if (std::exchange(starved_[1], false) && popup_visible_) browser_->GetHost()->Invalidate(PET_POPUP);
+  }
   reply(released ? ProviderResult::kOk : ProviderResult::kFailed, {});
 }
 }  // namespace alloy::guest::stream

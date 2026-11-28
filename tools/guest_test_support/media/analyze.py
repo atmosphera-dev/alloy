@@ -103,7 +103,7 @@ def pair(video, audio, warmup=5, valid_intervals=None, allow_partial=False):
         observed_span_seconds=pairs[-1][0] - pairs[0][0], offsets=pairs)
 
 
-def recording(root, allow_partial=False):
+def recording(root, allow_partial=False, *, require_numbered_flash=False):
     # Video owns its incoming picture timeline. Observe actual decoded PTS;
     # neither frame index/60 nor audio's origin is the video's clock.
     timing = json.loads(subprocess.check_output(['ffprobe', '-v', 'error',
@@ -125,7 +125,7 @@ def recording(root, allow_partial=False):
         bits = sum((int(pixels[bit] > 127) << bit) for bit in range(32))
         if bits >> 24 == 0xa5:
             numbers.append(bits & 0xffffff)
-        flash = pixels[6 * 32 + 2] > 200
+        flash = pixels[6 * 32 + 2] > 200 and (not require_numbered_flash or bits >> 24 == 0xa5)
         moments.append((video_times[index], flash))
     audio_bytes = subprocess.check_output(['ffmpeg', '-v', 'error', '-nostdin',
         '-i', str(root / 'recording.mkv'), '-map', '0:a:0', '-f', 'f32le',

@@ -42,6 +42,8 @@ struct LinuxSandboxFacts {
   std::string route;
 };
 enum class StartupCompositor { kSoftware, kGpu };
+enum class GpuPictureMode { kGpu, kCpu, kCpuOnly };
+const char* GpuPictureModeName(GpuPictureMode mode);
 // These are report values, not session policy or a second extension dispatcher.
 std::optional<std::array<std::string, 5>> LinuxProtectionFields(
     int abi, const LinuxSandboxFacts& sandbox, bool developmental_unavailable = false,
@@ -50,7 +52,7 @@ std::optional<std::array<std::string, 5>> LinuxProtectionFields(
     bool gpu_node_usable = false,
     StartupCompositor startup_compositor = StartupCompositor::kSoftware);
 // Replaces only the live availability text, never the startup compositor or grant.
-bool LinuxRecordGpuPicturesLost(std::string& limits_json);
+bool LinuxRecordGpuPictureMode(std::string& limits_json, GpuPictureMode mode);
 }  // namespace alloy::guest
 #endif
 #endif

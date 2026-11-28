@@ -304,5 +304,72 @@ TEST(GuestPresentation, NativeStoppedPositionWithQueuedAudioRequiresStart) {
   EXPECT_FALSE(alloy::reference::AudioNeedsStart(false, 7680, 7600));
   EXPECT_TRUE(alloy::reference::AudioNeedsStart(false, 7680, 11520));
 }
+TEST(GuestPresentation, LiveUnderflowRequiresSubmittedSourceAndIsOneShot) {
+  alloy::reference::LiveAudioUnderflow underflow;
+  auto clock = [] { return uint64_t{123}; };
+  underflow.Submitted(7680, false);  // Priming silence.
+  underflow.Notify(7680, clock);
+  EXPECT_FALSE(underflow.Take());
+  underflow.Submitted(3840, true);
+  underflow.Notify(7680, clock);   // Delayed priming notification.
+  underflow.Notify(-1, clock);     // No index available.
+  underflow.Notify(15360, clock);  // Not submitted by this producer yet.
+  EXPECT_FALSE(underflow.Take());
+  underflow.Notify(11520, clock);
+  auto event = underflow.Take();
+  ASSERT_TRUE(event);
+  EXPECT_EQ(11520, event->index);
+  EXPECT_EQ(123u, event->app_us);
+  underflow.Notify(11520, clock);
+  EXPECT_FALSE(underflow.Take());
+  underflow.Submitted(3840, true);
+  underflow.Notify(15360, clock);
+  underflow.Reset();              // Drain, source boundary or sink change.
+  EXPECT_FALSE(underflow.Take());
+  underflow.Submitted(3840, true);
+  underflow.Notify(15360, clock);  // Notification from the previous lifetime.
+  EXPECT_FALSE(underflow.Take());
+  underflow.Notify(19200, clock);
+  underflow.Submitted(3840, true);  // First rescue packet leaves a burst eligible.
+  EXPECT_TRUE(underflow.pending());
+  underflow.Submitted(3840, true);  // One native queue resumed; never cut later.
+  EXPECT_FALSE(underflow.Take());
+}
+TEST(GuestPresentation, LiveCatchUpKeepsTenMillisecondsWithinOneContiguousGeneration) {
+  alloy::reference::LiveAudioRun run(4);
+  EXPECT_TRUE(run.Include(4, 960, 1000000, 240, 0));
+  EXPECT_EQ(0u, run.excess());
+  EXPECT_TRUE(run.Include(4, 1200, 1005000, 480, 0));
+  EXPECT_EQ(240u, run.excess());
+  EXPECT_FALSE(run.Include(5, 1680, 1015000, 480, 0));
+  EXPECT_FALSE(run.Include(4, 1681, 1015000, 480, 0));
+  EXPECT_FALSE(run.Include(4, 1680, 1015000, 480, 1000));
+  EXPECT_FALSE(run.Include(4, 1680, 1016000, 480, 0));
+  EXPECT_TRUE(run.Include(4, 1680, 1015001, 360, 0));
+  EXPECT_EQ(1080u, run.frames());
+  EXPECT_EQ(600u, run.excess());  // One full packet plus part of the next.
+  EXPECT_EQ(1007500u, alloy::reference::AudioFrameReference(1000000, 360));
+}
+TEST(GuestPresentation, LiveCatchUpCrossfadePreservesStereoAndEndsAcrossPackets) {
+  alloy::reference::LiveAudioSplice splice;
+  splice.Begin({1.0f, -1.0f});
+  std::array<float, 2> first{0.0f, 0.5f};
+  splice.Apply(first.data(), 1);
+  EXPECT_FLOAT_EQ(1.0f, first[0]);
+  EXPECT_FLOAT_EQ(-1.0f, first[1]);
+  std::array<float, 480> rest{};
+  for (size_t frame = 0; frame < rest.size() / 2; ++frame) rest[2 * frame + 1] = 0.5f;
+  splice.Apply(rest.data(), rest.size() / 2);
+  EXPECT_GT(rest[0], 0.0f);
+  EXPECT_LT(rest[1], 0.5f);
+  EXPECT_FLOAT_EQ(0.0f, rest[476]);
+  EXPECT_FLOAT_EQ(0.5f, rest[477]);
+  EXPECT_FLOAT_EQ(0.5f, rest[479]);
+  splice.Begin({-0.5f, 1.0f});
+  splice.Reset();
+  splice.Apply(first.data(), 1);
+  EXPECT_FLOAT_EQ(1.0f, first[0]);
+  EXPECT_FLOAT_EQ(-1.0f, first[1]);
+}
 }  // namespace
 }  // namespace alloy::guest::media

@@ -29,6 +29,12 @@ struct FrameInfo {
   int64_t source_time_us = 0;
   media::GpuLayout gpu;
 };
+inline bool IsAdvancingCpuPicture(const FrameInfo& info) {
+  // A new Viz capturer stamps its first delivered picture at zero. That
+  // picture can be the blank rebind frame, rather than resumed capture.
+  return info.surface == 0 && info.gpu.planes.empty() && info.has_reference &&
+         info.source_time_us > 0;
+}
 inline bool FrameBytes(int width, int height, size_t* stride, size_t* bytes) {
   if (width <= 0 || height <= 0 ||
       static_cast<size_t>(width) > std::numeric_limits<size_t>::max() / 4) return false;

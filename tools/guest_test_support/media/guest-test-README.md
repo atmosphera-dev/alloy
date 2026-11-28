@@ -18,6 +18,9 @@ test window visible and the screen on; the runner does not prevent sleep.
 The runner requires protected DMA-BUF pictures when it selects a usable GPU
 render node. With no usable node, it requests protected shared-memory CPU
 pictures instead. Only the app presenter connects to your Wayland session.
+If GPU capture fails during a run, the guest can send shared-memory pictures
+while it recovers, then return to DMA-BUF pictures. The startup GPU capability
+does not change. Repeated failures keep the session on shared-memory pictures.
 The dry run checks the package, not GPU or audio hardware.
 
 Requires x86-64 Linux with Landlock ABI 3 or newer, a Wayland desktop,

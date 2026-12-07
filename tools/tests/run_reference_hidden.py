@@ -17,8 +17,25 @@ import time
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import ark_media_test as runner
 from guest_test_support.media.devices import AudioService
-from guest_test_support.media.coverage import PresentationCoverage, contains
-from guest_test_support.media import visibility
+from guest_test_support.media.coverage import PresentationCoverage
+from guest_test_support.media import suppression, visibility
+
+
+def assert_live_writes(rows, hidden, shown):
+    """Require a continuous run of real device submissions spanning both markers."""
+    writes = [row for row in rows if not row['silence']]
+    assert hidden < shown
+    before = [row for row in writes if row['write_done_us'] < hidden]
+    during = [row for row in writes if hidden <= row['write_started_us'] and row['write_done_us'] < shown]
+    after = [row for row in writes if shown <= row['write_started_us']]
+    assert before and during and after, 'Missing source writes before, during or after hide'
+    first, last = before[-1], after[0]
+    run = writes[writes.index(first):writes.index(last)+1]
+    for previous, current in zip(run, run[1:]):
+        assert (current['sequence'] == previous['sequence'] + 1 and
+                current['reference_us'] == previous['source_end_us'] and
+                not current['device_started']), ('Interrupted live device writes across hide/show', previous, current)
+    return dict(before_sequence=first['sequence'], hidden_writes=len(during), after_sequence=last['sequence'])
 
 
 def main():
@@ -70,14 +87,12 @@ def main():
                     time.sleep(.02)
                 time.sleep(3)
                 if name=='hidden-resumed':
-                    compositor.send_signal(signal.SIGSTOP)
-                    hidden_start=time.monotonic_ns()//1000
+                    hidden_start=suppression.hide(compositor)
                     before={leaf:(case/'app'/leaf).stat().st_size for leaf in ('audio.f32','recorded.jsonl')}
                     time.sleep(3)
                     after={leaf:(case/'app'/leaf).stat().st_size for leaf in before}
                     assert all(after[leaf]>before[leaf] for leaf in before),(before,after)
-                    compositor.send_signal(signal.SIGCONT)
-                    hidden_end=time.monotonic_ns()//1000
+                    hidden_end=suppression.show(compositor)
                     outcome['hidden_window_app_us']=[hidden_start,hidden_end]
                     outcome['recorder_advanced_while_hidden']=dict(before=before,after=after)
                 elif name=='output-lost':
@@ -87,6 +102,9 @@ def main():
                 assert state['encoded'] and state['muxed'] and not state['failed'],state
                 assert state['audio_frames']==state['source_audio_frames']==1200*480,state
                 assert state['video_frames']==240 and state['video_gaps']==state['audio_gaps']==state['timestamp_gap_frames']==0,state
+                if name=='hidden-resumed':
+                    writes=[json.loads(line) for line in (case/'app/playback.jsonl').read_text().splitlines()]
+                    outcome['live_writes']=assert_live_writes(writes,hidden_start,hidden_end)
                 if name!='output-lost':assert state['playback_source_audio_frames']==1200*480,state
                 display=[json.loads(line) for line in (case/'app/display.jsonl').read_text().splitlines()]
                 shown=[json.loads(line) for line in (case/'app/presented.jsonl').read_text().splitlines()]
@@ -94,16 +112,9 @@ def main():
                 coverage=PresentationCoverage()
                 for row in display:coverage.observe(row)
                 first=next(row['app_us'] for row in display if row['event']=='surface-commit')
-                end=display[-1]['app_us'];intervals=coverage.intervals(first,end)
+                end=display[-1]['app_us']
                 if name=='hidden-resumed':
-                    assert not contains(intervals,hidden_start+500000,hidden_end-500000)
-                    assert any(row['app_us']>hidden_end+1000000 for row in shown)
-                    assert coverage.seconds(first,end,False)<(end-first)/1e6-2
-                    before_seconds=sum(max(0,min(right,hidden_start)-left) for left,right in intervals)/1e6
-                    resumed_seconds=sum(max(0,right-max(left,hidden_end)) for left,right in intervals)/1e6
-                    assert before_seconds>0 and resumed_seconds>0,(before_seconds,resumed_seconds,intervals)
-                    outcome['qualified_before_seconds']=before_seconds
-                    outcome['qualified_resumed_seconds']=resumed_seconds
+                    outcome['suppression']=suppression.assert_classified(display,hidden_start,hidden_end)
                 observations=[json.loads(line) for line in (case/'app/audio-observations.jsonl').read_text().splitlines()]
                 if name=='timing-hole':
                     assert 'TIMING_HOLE_INJECTED state=2' in (case/'fixture.log').read_text()

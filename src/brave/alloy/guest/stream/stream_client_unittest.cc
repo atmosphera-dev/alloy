@@ -3,8 +3,10 @@
 #include "brave/alloy/guest/stream/stream_client.h"
 
 #include <chrono>
+#include <atomic>
 #include <future>
 #include <mutex>
+#include <thread>
 #include <fcntl.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
@@ -13,6 +15,8 @@
 #include "brave/alloy/guest/media/gpu_lease.h"
 #include "brave/alloy/guest/media/gpu_pool.h"
 #include "brave/alloy/guest/stream/lease.h"
+#include "brave/alloy/guest/stream/input.h"
+#include "brave/alloy/guest/session/view_referee.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace alloy::guest::stream {
@@ -24,13 +28,18 @@ class Handler final : public AlloyGuestStreamHandler {
   Handler() : unblock_(unblock.get_future()) {}
 
   void OnConfigured(uint64_t generation, int, int, double) override {
+    events.push_back("configured:" + std::to_string(generation));
     if (generation == 5) {
       entered.set_value();
       unblock_.wait();
     }
     if (generation == 6) advanced.set_value();
   }
-  void OnFrame(CefRefPtr<AlloyGuestFrame> frame) override { picture.set_value(std::move(frame)); }
+  void OnFrame(CefRefPtr<AlloyGuestFrame> frame) override {
+    events.push_back("frame:" + std::to_string(frame->GetSequence()));
+    if (on_frame) on_frame();
+    picture.set_value(std::move(frame));
+  }
   void OnPopup(bool, const CefRect&, uint64_t) override {}
   void OnWindowOpen(CefRefPtr<AlloyGuestPopup>, const CefString&, const CefString&,
                     int, bool, const CefRect&) override {}
@@ -39,17 +48,20 @@ class Handler final : public AlloyGuestStreamHandler {
   void OnCursor(int, CefRefPtr<CefBinaryValue>, int, int, int, int, double, uint64_t) override {}
   void OnImeBounds(const CefRange&, const std::vector<CefRect>&, uint64_t) override {}
   void OnPresentationTiming(uint64_t epoch, bool, uint64_t, uint64_t, uint64_t) override {
+    events.push_back("timing:" + std::to_string(epoch));
     last_epoch = epoch;
     ++receipts;
   }
   void OnUnavailable() override { unavailable.set_value(); }
-  void OnClosed() override {}
+  void OnClosed() override { events.push_back("closed"); }
 
   std::promise<void> entered, unblock, advanced;
   std::promise<void> unavailable;
   std::promise<CefRefPtr<AlloyGuestFrame>> picture;
   uint64_t last_epoch = 0;
   unsigned receipts = 0;
+  std::vector<std::string> events;
+  std::function<void()> on_frame;
 
  private:
   std::future<void> unblock_;
@@ -66,7 +78,15 @@ struct StreamFixture {
       sink->OwnerChanged(kOwner);
       return true;
     };
-    endpoint.call = [](Feature, std::string, std::string, ExtensionCompletion) { return true; };
+    endpoint.call = [this](Feature feature, std::string operation, std::string payload, ExtensionCompletion reply) {
+      return call ? call(feature, std::move(operation), std::move(payload), std::move(reply)) : true;
+    };
+    endpoint.referee = [this] { return referee; };
+    endpoint.owned_call = [this](Feature feature, Owner owner, std::string operation,
+        std::string payload, ExtensionCompletion completion) {
+      return owned_call && owned_call(feature, owner, std::move(operation),
+                                     std::move(payload), std::move(completion));
+    };
     endpoint.release = [this](Feature feature, Owner owner, std::string payload) {
       if (release) return release(feature, owner, std::move(payload));
       return true;
@@ -84,9 +104,77 @@ struct StreamFixture {
   std::shared_ptr<ExtensionSink> sink;
   CefRefPtr<AlloyGuestStream> stream;
   decltype(ExtensionEndpoint::release) release;
+  ExtensionCall call;
+  decltype(ExtensionEndpoint::owned_call) owned_call;
+  std::shared_ptr<ViewReferee> referee = std::make_shared<ViewReferee>(kOwner.view);
 };
 
-TEST(GuestStreamClient, DoesNotDeliverReceiptQueuedBeforeGeometryChanged) {
+TEST(GuestNativeInput, HeldTouchesCancelOriginalLastEventOnceBeforeEpochReuse) {
+  for (bool close : {false, true}) for (bool release_first : {false, true}) {
+    SCOPED_TRACE(close);
+    SCOPED_TRACE(release_first);
+    auto referee = std::make_shared<ViewReferee>(kOwner.view);
+    Input input(referee);
+    std::vector<CefTouchEvent> delivered;
+    auto send = [&](const CefTouchEvent& event) { delivered.push_back(event); };
+    CefTouchEvent event;
+    event.id = 7; event.type = CEF_TET_PRESSED; event.x = 10; event.y = 20;
+    input.DispatchTouch(kOwner, 5, event, send);
+    event.type = CEF_TET_MOVED; event.x = 30; event.y = 40;
+    input.DispatchTouch(kOwner, 5, event, send);
+    if (release_first) {
+      event.type = CEF_TET_RELEASED;
+      input.DispatchTouch(kOwner, 5, event, send);
+    }
+    if (close) referee->BeginClose();
+    else referee->Advance(kOwner, 6);
+    ASSERT_EQ(3u, delivered.size());
+    EXPECT_EQ(release_first ? CEF_TET_RELEASED : CEF_TET_CANCELLED, delivered.back().type);
+    EXPECT_EQ(7, delivered.back().id);
+    EXPECT_EQ(30, delivered.back().x);
+    EXPECT_EQ(40, delivered.back().y);
+    if (!close) {
+      event.type = CEF_TET_PRESSED;
+      input.DispatchTouch(kOwner, 6, event, send);
+      ASSERT_EQ(4u, delivered.size());
+      EXPECT_EQ(CEF_TET_PRESSED, delivered.back().type);
+    }
+    referee->BeginClose();
+    EXPECT_EQ(close ? 3u : 5u, delivered.size());
+  }
+}
+
+TEST(GuestNativeInput, MouseCaptureClearsBeforeNativeReentryAndHasOneEnding) {
+  for (bool explicit_loss : {false, true}) for (bool release_first : {false, true}) {
+    auto referee = std::make_shared<ViewReferee>(kOwner.view);
+    Input input(referee);
+    unsigned lost = 0;
+    auto native_lost = [&] {
+      ++lost;
+      // A reentrant retirement sees cleared capture state, not another loss.
+      referee->Advance(kOwner, 6);
+    };
+    input.DispatchButton(kOwner, 5, MBT_LEFT, "left-target", false, native_lost);
+    input.DispatchButton(kOwner, 5, MBT_RIGHT, "right-target", false, native_lost);
+    if (release_first) {
+      input.DispatchButton(kOwner, 5, MBT_LEFT, "left-target", true, native_lost);
+      input.DispatchButton(kOwner, 5, MBT_RIGHT, "right-target", true, native_lost);
+    } else if (explicit_loss) {
+      input.CaptureLost("unknown-target", native_lost);
+      EXPECT_EQ(0u, lost);
+      input.CaptureLost({}, native_lost);
+    }
+    referee->Advance(kOwner, 6);
+    EXPECT_EQ(release_first ? 0u : 1u, lost);
+    input.DispatchButton(kOwner, 6, MBT_LEFT, "replacement", false, native_lost);
+    referee->BeginClose();
+    EXPECT_EQ(release_first ? 1u : 2u, lost);
+    referee->BeginClose();
+    EXPECT_EQ(release_first ? 1u : 2u, lost);
+  }
+}
+
+TEST(GuestStreamClient, ReadyTimingDrainsBeforeGeometryAndLateTimingCannotFollow) {
   StreamFixture f;
   CefRefPtr<Handler> handler = new Handler;
   auto entered = handler->entered.get_future(), advanced = handler->advanced.get_future();
@@ -95,10 +183,151 @@ TEST(GuestStreamClient, DoesNotDeliverReceiptQueuedBeforeGeometryChanged) {
   EXPECT_EQ(std::future_status::ready, entered.wait_for(std::chrono::seconds(3)));
   f.Event("native-frame-clock", {"5", "91", "1", "1", "2", "3"});
   f.Event("configured", {"6", "10", "10", "1"});
+  f.Event("native-frame-clock", {"5", "92", "1", "1", "2", "3"});
   f.Event("popup", {"6", "1", "0", "0", "3", "3", "DIP"});
   handler->unblock.set_value();
   ASSERT_EQ(std::future_status::ready, advanced.wait_for(std::chrono::seconds(3)));
-  EXPECT_EQ(0u, handler->receipts) << "delivered stale timing epoch " << handler->last_epoch;
+  EXPECT_EQ(1u, handler->receipts);
+  EXPECT_EQ(91u, handler->last_epoch);
+  EXPECT_EQ((std::vector<std::string>{"configured:5", "timing:91", "configured:6"}), handler->events);
+}
+
+TEST(GuestStreamClient, ReadyTimingDrainsBeforeCloseAndLateTimingCannotFollow) {
+  StreamFixture f;
+  CefRefPtr<Handler> handler = new Handler;
+  auto entered = handler->entered.get_future();
+  ASSERT_TRUE(f.stream->Start(handler, 2, 1024));
+  f.Event("configured", {"5", "10", "10", "1"});
+  EXPECT_EQ(std::future_status::ready, entered.wait_for(std::chrono::seconds(3)));
+  f.Event("native-frame-clock", {"5", "91", "1", "1", "2", "3"});
+  f.sink->Revoke();
+  f.Event("native-frame-clock", {"5", "92", "1", "1", "2", "3"});
+  f.sink->Retire();
+  handler->unblock.set_value();
+  f.sink->Wait();
+  EXPECT_EQ((std::vector<std::string>{"configured:5", "timing:91", "closed"}), handler->events);
+}
+
+TEST(GuestStreamClient, ReadyTimingIsLatestWinsWithinButNotAcrossEpochs) {
+  StreamFixture f;
+  CefRefPtr<Handler> handler = new Handler;
+  auto entered = handler->entered.get_future();
+  ASSERT_TRUE(f.stream->Start(handler, 2, 1024));
+  f.Event("configured", {"5", "10", "10", "1"});
+  ASSERT_EQ(std::future_status::ready, entered.wait_for(std::chrono::seconds(3)));
+  f.Event("native-frame-clock", {"5", "90", "1", "1", "2", "3"});
+  f.Event("native-frame-clock", {"5", "91", "1", "1", "2", "3"});
+  f.Event("configured", {"6", "10", "10", "1"});
+  f.Event("native-frame-clock", {"6", "92", "1", "1", "2", "3"});
+  f.sink->Revoke();
+  f.sink->Retire();
+  handler->unblock.set_value();
+  f.sink->Wait();
+  EXPECT_EQ(2u, handler->receipts);
+  EXPECT_EQ((std::vector<std::string>{"configured:5", "timing:91", "timing:92", "closed"}),
+            handler->events);
+}
+
+TEST(GuestStreamClient, TimingCallsShareRefereeAndRetireLatestPendingWithoutRevival) {
+  StreamFixture f;
+  CefRefPtr<Handler> handler = new Handler;
+  auto entered = handler->entered.get_future();
+  ASSERT_TRUE(f.stream->Start(handler, 2, 1024));
+  f.Event("configured", {"5", "10", "10", "1"});
+  ASSERT_EQ(std::future_status::ready, entered.wait_for(std::chrono::seconds(3)));
+  std::vector<ExtensionCompletion> completions;
+  std::vector<uint64_t> epochs;
+  f.owned_call = [&](Feature feature, Owner owner, std::string operation,
+      std::string payload, ExtensionCompletion completion) {
+    EXPECT_EQ(Feature::kStream, feature);
+    EXPECT_EQ(kOwner, owner);
+    EXPECT_EQ("presentation-timing", operation);
+    std::vector<std::string> fields;
+    EXPECT_TRUE(UnpackFields(payload, 10, &fields));
+    uint64_t epoch = 0;
+    EXPECT_TRUE(ParseUnsigned(fields[1], &epoch));
+    epochs.push_back(epoch);
+    completions.push_back(std::move(completion));
+    return true;
+  };
+  auto clear = [&](uint64_t generation, uint64_t epoch) {
+    return f.stream->ReportPresentationFeedback(kOwner.document, generation, epoch,
+        0, 0, 0, 0, 0, 0, 0, 0);
+  };
+  ASSERT_TRUE(clear(5, 1));
+  for (uint64_t epoch = 2; epoch <= 100000; ++epoch) ASSERT_TRUE(clear(5, epoch));
+  ASSERT_EQ(1u, completions.size());
+  auto first = completions[0];
+  first(ProviderResult::kOk, 0, {});
+  EXPECT_EQ((std::vector<uint64_t>{1, 100000}), epochs);
+  ASSERT_TRUE(clear(5, 100001));
+  // A single shared-referee boundary must retire both the active call and its
+  // pending replacement, without needing adapter-specific cancellation.
+  f.referee->Advance(kOwner, 6, true);
+  completions[1](ProviderResult::kOk, 0, {});
+  first(ProviderResult::kFailed, 0, {});
+  EXPECT_EQ((std::vector<uint64_t>{1, 100000}), epochs);
+  f.Event("configured", {"6", "10", "10", "1"});
+  ASSERT_TRUE(clear(6, 100002));
+  ASSERT_EQ(3u, completions.size());
+  completions[2](ProviderResult::kOk, 0, {});
+  f.sink->Revoke();
+  f.sink->Retire();
+  handler->unblock.set_value();
+  f.sink->Wait();
+  EXPECT_EQ((std::vector<uint64_t>{1, 100000, 100002}), epochs);
+}
+
+TEST(GuestStreamClient, ImportedFrameDrainsBeforeSwitchOrClose) {
+  for (bool close : {false, true}) {
+    SCOPED_TRACE(close);
+    StreamFixture f;
+    CefRefPtr<Handler> handler = new Handler;
+    auto entered = handler->entered.get_future(), advanced = handler->advanced.get_future();
+    ASSERT_TRUE(f.stream->Start(handler, 2, 1024));
+    f.Event("configured", {"5", "2", "2", "1"});
+    EXPECT_EQ(std::future_status::ready, entered.wait_for(std::chrono::seconds(3)));
+    FrameInfo info;
+    info.owner = kOwner;
+    info.generation = 5;
+    info.token = info.sequence = 1;
+    info.width = info.height = 2;
+    info.stride = 8;
+    info.bytes = 16;
+    std::string description, packet;
+    ASSERT_TRUE(PackFrame(info, &description));
+    ASSERT_TRUE(PackExtension({Feature::kStream, info.token, "frame", description}, &packet));
+    Resource resource;
+    resource.envelope = {Message::kExtensionResource, {}, 0, kOwner, std::move(packet)};
+    resource.handles.emplace_back(memfd_create("referee-ready-frame", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+    ASSERT_TRUE(resource.handles.front().is_valid());
+    ASSERT_EQ(0, ftruncate(resource.handles.front().get(), 16));
+    ASSERT_EQ(0, fcntl(resource.handles.front().get(), F_ADD_SEALS,
+        F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL));
+    f.sink->Resource(std::move(resource));
+    f.sink->Event(kOwner, "frame", description);
+    if (close) {
+      f.sink->Revoke();
+      f.sink->Retire();
+      handler->unblock.set_value();
+    } else {
+      f.Event("configured", {"6", "2", "2", "1"});
+      handler->unblock.set_value();
+      EXPECT_EQ(std::future_status::ready, advanced.wait_for(std::chrono::seconds(3)));
+      f.sink->Retire();
+    }
+    f.sink->Wait();
+    // Even when the callback lane was blocked, the complete imported picture
+    // belonged to the old epoch before retirement, not to its replacement.
+    const auto expected = close ?
+        std::vector<std::string>{"configured:5", "frame:1", "closed"} :
+        std::vector<std::string>{"configured:5", "frame:1", "configured:6", "closed"};
+    EXPECT_EQ(expected, handler->events);
+    auto delivered = handler->picture.get_future();
+    EXPECT_EQ(std::future_status::ready, delivered.wait_for(std::chrono::seconds(0)));
+    if (delivered.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+      EXPECT_FALSE(CanTargetFrame(f.stream, delivered.get()));
+  }
 }
 
 TEST(GuestStreamClient, LateHalfDoesNotCompleteRetiredFrameTwice) {
@@ -141,6 +370,62 @@ TEST(GuestStreamClient, LateHalfDoesNotCompleteRetiredFrameTwice) {
   EXPECT_EQ(std::future_status::timeout, delivered.wait_for(std::chrono::seconds(0)));
 }
 
+TEST(GuestStreamClient, SwitchDuringImportWaitsForStorageSafetyWithoutDeliveringUnreadyFrame) {
+  std::promise<void> importing, allow_import;
+  auto entered = importing.get_future(), resume = allow_import.get_future();
+  struct ImportGate { std::promise<void>* entered; std::future<void>* resume; };
+  static ImportGate gate;
+  gate = {&importing, &resume};
+  StreamFixture f([](FrameInfo info, std::vector<base::ScopedFD> handles,
+      std::shared_ptr<media::GpuRetirements>, std::function<void()> release,
+      std::function<void()>, std::shared_ptr<FrameMembership> membership) {
+    gate.entered->set_value();
+    gate.resume->wait();
+    // The fake importer preserves the native import's independent reference
+    // and final release, without requiring a real GPU in this ordering proof.
+    info.stride = 8;
+    return ImportFrame(info, std::move(handles.front()), std::move(release), std::move(membership));
+  });
+  std::promise<std::string> released;
+  auto credit = released.get_future();
+  f.release = [&](Feature, Owner original, std::string payload) {
+    EXPECT_EQ(kOwner, original);
+    released.set_value(std::move(payload));
+    return true;
+  };
+  CefRefPtr<Handler> handler = new Handler;
+  auto picture = handler->picture.get_future();
+  ASSERT_TRUE(f.stream->Start(handler, 1, 16));
+  f.Event("configured", {"4", "2", "2", "1"});
+  FrameInfo info;
+  info.owner = kOwner; info.generation = 4; info.token = info.sequence = 1;
+  info.width = info.height = 2; info.bytes = 16;
+  info.gpu = {123, media::kGpuArgb8888, 0, {{8, 0, 16}}};
+  std::string description, packet;
+  ASSERT_TRUE(PackFrame(info, &description));
+  ASSERT_TRUE(PackExtension({Feature::kStream, info.token, "frame", description}, &packet));
+  Resource resource;
+  resource.envelope = {Message::kExtensionResource, {}, 0, kOwner, std::move(packet)};
+  resource.handles.emplace_back(memfd_create("held-import", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+  ASSERT_TRUE(resource.handles.front().is_valid());
+  ASSERT_EQ(0, ftruncate(resource.handles.front().get(), 16));
+  ASSERT_EQ(0, fcntl(resource.handles.front().get(), F_ADD_SEALS,
+      F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL));
+  resource.handles.emplace_back(eventfd(1, EFD_CLOEXEC));
+  f.sink->Event(kOwner, "frame", description);
+  std::thread worker([&] { f.sink->Resource(std::move(resource)); });
+  EXPECT_EQ(std::future_status::ready, entered.wait_for(std::chrono::seconds(3)));
+  f.Event("configured", {"6", "2", "2", "1"});
+  EXPECT_EQ(std::future_status::timeout, credit.wait_for(std::chrono::seconds(0)));
+  allow_import.set_value();
+  worker.join();
+  ASSERT_EQ(std::future_status::ready, credit.wait_for(std::chrono::seconds(3)));
+  EXPECT_EQ("retired:1", credit.get());
+  f.sink->Retire();
+  f.sink->Wait();
+  EXPECT_EQ(std::future_status::timeout, picture.wait_for(std::chrono::seconds(0)));
+}
+
 TEST(GuestStreamClient, ImportedCpuFrameBelongsOnlyToItsDeliveringStream) {
   StreamFixture a, b;
   CefRefPtr<Handler> ha = new Handler, hb = new Handler;
@@ -176,6 +461,60 @@ TEST(GuestStreamClient, ImportedCpuFrameBelongsOnlyToItsDeliveringStream) {
   ASSERT_FALSE(cpu->GetGpuBuffer());
   EXPECT_TRUE(CanTargetFrame(a.stream, cpu)) << "delivering stream rejected its CPU frame";
   EXPECT_FALSE(CanTargetFrame(b.stream, cpu)) << "foreign CPU frame was accepted";
+}
+
+TEST(GuestStreamClient, CpuObservationCarriesExactEpochAndTokenOnlyAfterTheCurrentCallbackReturns) {
+  for (bool replace_in_callback : {false, true}) {
+    StreamFixture f;
+    CefRefPtr<Handler> handler = new Handler;
+    std::promise<void> entered, leave;
+    auto entered_future = entered.get_future();
+    auto leave_future = leave.get_future();
+    std::atomic<unsigned> observations{0};
+    std::promise<void> observed;
+    auto observed_future = observed.get_future();
+    f.call = [&](Feature, std::string operation, std::string payload, ExtensionCompletion) {
+      if (operation == "picture-observed") {
+        std::vector<std::string> fields;
+        EXPECT_TRUE(UnpackFields(payload, 3, &fields));
+        EXPECT_EQ((std::vector<std::string>{"4", "9", "1"}), fields);
+        ++observations;
+        observed.set_value();
+      }
+      return true;
+    };
+    handler->on_frame = [&] {
+      entered.set_value();
+      leave_future.wait();
+      if (replace_in_callback) f.Event("configured", {"6", "2", "2", "1", "observe-cpu", "9"});
+    };
+    auto delivered = handler->picture.get_future();
+    ASSERT_TRUE(f.stream->Start(handler, 2, 1024));
+    f.Event("configured", {"4", "2", "2", "1", "observe-cpu", "9"});
+    FrameInfo info;
+    info.owner = kOwner; info.generation = 4; info.token = info.sequence = 1;
+    info.width = info.height = 2; info.stride = 8; info.bytes = 16;
+    info.has_reference = true; info.reference_time_us = 10; info.source_time_us = 1;
+    std::string description, packet;
+    ASSERT_TRUE(PackFrame(info, &description));
+    ASSERT_TRUE(PackExtension({Feature::kStream, info.token, "frame", description}, &packet));
+    Resource resource;
+    resource.envelope = {Message::kExtensionResource, {}, 0, kOwner, std::move(packet)};
+    resource.handles.emplace_back(memfd_create("observation", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+    ASSERT_EQ(0, ftruncate(resource.handles[0].get(), 16));
+    ASSERT_EQ(0, fcntl(resource.handles[0].get(), F_ADD_SEALS,
+        F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL));
+    f.sink->Event(kOwner, "frame", description);
+    f.sink->Resource(std::move(resource));
+    ASSERT_EQ(std::future_status::ready, entered_future.wait_for(std::chrono::seconds(3)));
+    EXPECT_EQ(0u, observations.load());
+    leave.set_value();
+    ASSERT_EQ(std::future_status::ready, delivered.wait_for(std::chrono::seconds(3)));
+    if (!replace_in_callback)
+      ASSERT_EQ(std::future_status::ready, observed_future.wait_for(std::chrono::seconds(3)));
+    f.sink->Retire(); f.sink->Wait();
+    EXPECT_EQ(replace_in_callback ? 0u : 1u, observations.load());
+  }
 }
 
 TEST(GuestStreamClient, CpuGenerationRetiresIncompleteGpuJoinExactlyOnce) {

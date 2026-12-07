@@ -75,9 +75,12 @@ def main():
     shutil.copy2(repo / 'tools/ark_media_test.py', support / 'ark_media_test.py')
     shutil.copy2(repo / 'tools/run-guest-test', destination / 'run-guest-test')
     (destination / 'run-guest-test').chmod(0o755)
-    for name in ('guest_test_support/__init__.py', 'guest_test_support/media/__init__.py',
+    for name in ('guest_test_support/__init__.py', 'guest_test_support/desktop_isolation.py',
+                  'guest_test_support/session.py', 'guest_test_support/display.py', 'guest_test_support/certificate.py',
+                  'guest_test_support/media/__init__.py',
                   'guest_test_support/media/analyze.py', 'guest_test_support/media/visibility.py',
-                  'guest_test_support/media/coverage.py', 'guest_test_support/media/endpoints.py'):
+                  'guest_test_support/media/coverage.py', 'guest_test_support/media/endpoints.py',
+                  'guest_test_support/media/mux_timing.py'):
         target = support / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(repo / 'tools' / name, target)

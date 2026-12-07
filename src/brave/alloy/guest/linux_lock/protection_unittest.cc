@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/linux_lock/protection.h"
+#include "brave/alloy/guest/bootstrap/facts.h"
 #include "brave/alloy/guest/linux_lock/child_launch.h"
 #include "brave/alloy/guest/linux_lock/test_private_scratch.h"
 
@@ -15,6 +16,7 @@
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -22,6 +24,7 @@
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/json/json_reader.h"
+#include "base/strings/string_number_conversions.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace alloy::guest {
@@ -200,6 +203,11 @@ class LinuxLockTest : public testing::Test {
   int Run(const std::function<bool()>& body,
            const std::function<bool()>& prepare = [] { return true; },
            const char* render_node = nullptr) {
+    return RunWithGrant([&body](int) { return body(); }, prepare, render_node);
+  }
+
+  int RunWithGrant(const std::function<bool(int)>& body,
+                   const std::function<bool()>& prepare, const char* render_node) {
     int pipe_fds[2];
     EXPECT_EQ(pipe(pipe_fds), 0);
     pid_t pid = fork();
@@ -214,7 +222,7 @@ class LinuxLockTest : public testing::Test {
       close(pipe_fds[1]);
       int render_granted = 0;
       if (!prepare() || !alloy_lock_enforce(render_node, &render_granted)) _exit(12);
-      _exit(body() ? 0 : 13);
+      _exit(body(render_granted) ? 0 : 13);
     }
     close(pipe_fds[1]);
     char scratch[PATH_MAX];
@@ -322,15 +330,58 @@ TEST_F(LinuxLockTest, RenderGrantRejectsNonRenderPathsAndDeviceAliases) {
   EXPECT_TRUE(Unchanged());
 }
 
+bool VerifyRenderGrantReport(const char* requested, const char* selected, int grant) {
+  int abi = 0;
+  const char* lock_abi = getenv("ALLOY_GUEST_LOCK_ABI");
+  if (!lock_abi || !base::StringToInt(lock_abi, &abi)) return false;
+  const int fd = alloy_guest_seal_facts(requested, grant, 0, 0, 0);
+  if (fd < 0) return false;
+  struct alloy_guest_bootstrap_facts facts = {};
+  const int seals = fcntl(fd, F_GET_SEALS);
+  const ssize_t read = pread(fd, &facts, sizeof(facts), 0);
+  close(fd);
+  const std::string expected_request = requested ? requested : "";
+  if (seals != (F_SEAL_SEAL | F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) ||
+      read != sizeof(facts) || facts.magic != ALLOY_GUEST_FACTS_MAGIC ||
+      facts.process != getpid() || expected_request != facts.gpu_adapter ||
+      facts.gpu_granted != static_cast<unsigned>(selected != nullptr))
+    return false;
+  // The fixture tests the grant, not Chromium's distinct sandbox preflight.
+  // Use the production SDK report path with the sealed facts of this child.
+  const auto fields = LinuxProtectionFieldsFromBootstrap(abi, ObservedSandbox(),
+      facts, false, selected != nullptr, StartupCompositor::kSoftware);
+  if (!fields || (*fields)[0] != "data-writes-denied") return false;
+  const auto limits = base::JSONReader::ReadDict((*fields)[4], base::JSON_PARSE_RFC);
+  if (!limits) return false;
+  const auto* actual_request = limits->FindString("requested_render_node");
+  const auto* exception = limits->FindString("render_device_exception");
+  const auto* pictures = limits->FindString("gpu_pictures");
+  return (requested ? actual_request && *actual_request == requested : !actual_request) &&
+      (selected ? exception && *exception == std::string(selected) +
+          " WRITE_FILE; app-selected DRM render inode only; no truncate/create/remove" : !exception) &&
+      pictures && *pictures == (!requested ? "GPU pictures not requested" :
+          selected ? "GPU pictures unavailable: display-less allocator or capture failed" :
+                     "GPU pictures unavailable: selected render node unavailable");
+}
+
 TEST_F(LinuxLockTest, SelectedRenderGrantDoesNotAuthorizeOtherNodesOrDiskWrites) {
   // CPU build guests may provide two disposable DRM character inodes without
   // a driver. ENXIO proves access passed Landlock and reached device dispatch;
   // EACCES proves denial. Reverse the selected inode to show both outcomes
   // follow the kernel grant, not fixture permissions or formatted limits.
   constexpr const char* nodes[] = {"/dev/dri/renderD128", "/dev/dri/renderD129"};
-  for (int selected : {-1, 0, 1}) {
-    SCOPED_TRACE(selected < 0 ? "no grant" : nodes[selected]);
-    EXPECT_EQ(Run([this, selected] {
+  for (unsigned i = 0; i < 2; ++i) {
+    struct stat metadata;
+    ASSERT_EQ(lstat(nodes[i], &metadata), 0) << "Run tools/run_guest_lock_unittests.sh";
+    ASSERT_TRUE(S_ISCHR(metadata.st_mode));
+    ASSERT_EQ(metadata.st_rdev, makedev(226, 128 + i));
+  }
+  for (const char* requested : {static_cast<const char*>(nullptr), nodes[0], nodes[1],
+                                "/dev/dri/renderD255", "/dev/dri/card0", "/dev/null"}) {
+    SCOPED_TRACE(requested ? requested : "no GPU requested");
+    int selected = requested && std::string(requested) == nodes[0] ? 0 :
+                   requested && std::string(requested) == nodes[1] ? 1 : -1;
+    EXPECT_EQ(RunWithGrant([this, selected, requested](int grant) {
       for (int i = 0; i < 2; ++i) {
         int fd = open(nodes[i], O_RDWR | O_CLOEXEC);
         const int error = fd < 0 ? errno : 0;
@@ -344,8 +395,9 @@ TEST_F(LinuxLockTest, SelectedRenderGrantDoesNotAuthorizeOtherNodesOrDiskWrites)
       int truncated = open(sentinel_.c_str(), O_RDONLY | O_TRUNC | O_CLOEXEC);
       if (truncated >= 0 || errno != EACCES) return false;
       int disk = open(sentinel_.c_str(), O_WRONLY | O_CLOEXEC);
-      return disk < 0 && errno == EACCES;
-    }, [] { return true; }, selected < 0 ? nullptr : nodes[selected]), 0);
+      return disk < 0 && errno == EACCES &&
+          VerifyRenderGrantReport(requested, selected < 0 ? nullptr : nodes[selected], grant);
+    }, [] { return true; }, requested), 0);
   }
   EXPECT_TRUE(Unchanged());
 }

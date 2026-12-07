@@ -13,6 +13,8 @@
 #include <optional>
 #include <thread>
 #include <utility>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "brave/alloy/guest/stream/input.h"
 #include "base/unguessable_token.h"
@@ -38,6 +40,9 @@ struct Request : public std::enable_shared_from_this<Request> {
   Post post;
   std::atomic<bool> active{true}, replied{false}, announced{false}, file_reply_queued{false};
   std::mutex mutex;
+  std::shared_ptr<const base::ScopedFD> publication_read;
+  base::ScopedFD publication_write;
+  bool publication_reply_queued = false;
   CefRefPtr<AlloyGuestFile> file, destination;
   std::vector<CefRefPtr<AlloyGuestFile>> files;
   std::function<CefRefPtr<CefListValue>(const std::vector<CefRefPtr<AlloyGuestFile>>&)> register_files;
@@ -50,6 +55,16 @@ struct Request : public std::enable_shared_from_this<Request> {
         std::move(operation), std::move(payload), std::move(reply));
   }
   void End();
+  bool PreparePublication() {
+    if (kind != "clipboard-write") return true;
+    std::lock_guard lock(mutex);
+    if (publication_read) return publication_write.is_valid();
+    int ends[2];
+    if (pipe2(ends, O_CLOEXEC | O_NONBLOCK) != 0) return false;
+    publication_read = std::make_shared<const base::ScopedFD>(ends[0]);
+    publication_write.reset(ends[1]);
+    return true;
+  }
   bool Respond(std::string metadata, std::vector<std::string> bytes,
                  std::string source = "app-integration", uint64_t capture = 0, bool reserved = false);
   bool IsUiReply() const {
@@ -85,6 +100,17 @@ struct Request : public std::enable_shared_from_this<Request> {
                        std::string source, uint64_t capture) {
     if (IsUiReply()) {
       auto action = UiReply(allow, std::move(metadata), std::move(source), capture);
+      if (kind == "clipboard-write") {
+        std::shared_ptr<const base::ScopedFD> guard;
+        {
+          std::lock_guard lock(mutex);
+          if (publication_reply_queued) return false;
+          publication_reply_queued = true;
+          guard = publication_read;
+        }
+        return action && active && guard && endpoint.transient_interact(
+            Feature::kIntegration, owner, kGuardedPublicationOperation, std::move(*action), guard) != 0;
+      }
       return action && active && endpoint.interact(Feature::kIntegration, owner,
           "complete-ui", std::move(*action)) != 0;
     }
@@ -93,6 +119,24 @@ struct Request : public std::enable_shared_from_this<Request> {
         Call("complete", std::move(payload), [](ProviderResult, uint64_t, std::string) {});
   }
   void Deny() {
+    if (kind == "clipboard-write") {
+      if (!active) return;
+      bool needs_reply;
+      {
+        std::lock_guard lock(mutex);
+        publication_write.reset();
+        needs_reply = !std::exchange(publication_reply_queued, true);
+      }
+      replied = true;
+      if (needs_reply) {
+        auto action = UiReply(false, "{}", "app-integration", 0);
+        if (action) endpoint.interact(Feature::kIntegration, owner, "complete-ui", std::move(*action));
+      }
+      // Cancellation must reach the native request even if its single-use
+      // reply was consumed or the guarded commit is dropped before transport.
+      Call("cancel-publication", std::to_string(id), [](ProviderResult, uint64_t, std::string) {});
+      return;
+    }
     if (!active || replied.exchange(true)) return;
     FinishReply(false, "{}", "app-integration", 0);
   }
@@ -164,7 +208,7 @@ struct Read : public std::enable_shared_from_this<Read> {
 void Request::End() {
   active = false;
   std::vector<std::weak_ptr<Read>> cancelled;
-  { std::lock_guard lock(mutex); cancelled.swap(reads); }
+  { std::lock_guard lock(mutex); publication_write.reset(); cancelled.swap(reads); }
   for (const auto& weak : cancelled)
     if (auto read = weak.lock()) read->Finish(false);
 }
@@ -202,6 +246,7 @@ struct Upload : public std::enable_shared_from_this<Upload> {
 bool Request::Respond(std::string metadata, std::vector<std::string> bytes,
                         std::string source, uint64_t capture, bool reserved) {
   if (!active || metadata.empty()) return false;
+  if (!PreparePublication()) return false;
   // Validate the final action before consuming the single-use reply or sending
   // its upload preamble. An unqueueable action must leave the request usable
   // for a corrected reply or cancellation, not strand native UI indefinitely.

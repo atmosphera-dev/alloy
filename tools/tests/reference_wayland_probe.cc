@@ -5,7 +5,18 @@
 #include "brave/alloy/guest/media/reference_wayland.h"
 #include <cstdlib>
 #include <iostream>
+#include <poll.h>
+#include <string_view>
 #include <time.h>
+#include <unistd.h>
+
+namespace {
+bool StopPipeClosed() {
+  pollfd input{STDIN_FILENO, POLLIN, 0};
+  return poll(&input, 1, 0) > 0 && (input.revents & POLLHUP);
+}
+}  // namespace
+
 int main(int argc, char** argv) {
   if (argc != 3 && argc != 4) return 2;
   const uint64_t rate = argc == 4 ? std::strtoul(argv[3], nullptr, 10) : 60;
@@ -15,7 +26,9 @@ int main(int argc, char** argv) {
     return uint64_t(at.tv_sec) * 1000000 + at.tv_nsec / 1000;
   };
   const auto start = clock();
+  const bool supervised = std::string_view(argv[2]) == "until-stdin-closed";
   const auto duration = uint64_t(std::strtoul(argv[2], nullptr, 10)) * 1000000;
+  if (!supervised && !duration) return 2;
   uint64_t previous = UINT64_MAX;
   std::shared_ptr<alloy::reference::WindowPicture> picture;
   alloy::reference::WaylandWindow window;
@@ -45,7 +58,7 @@ int main(int argc, char** argv) {
       [&](const auto&, const auto&) { ++count; },
       [](std::string event, std::string fields) {
         std::cout << "{\"event\":\"" << event << "\"" << fields << "}\n";
-      }, [&] { return clock() - start >= duration; });
+       }, [&] { return supervised ? StopPipeClosed() : clock() - start >= duration; });
   std::cout << "PROBE_END " << ok << " " << count << std::endl;
   return ok && count > 0 ? 0 : 1;
 }

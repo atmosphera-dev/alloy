@@ -338,16 +338,19 @@ TEST(GuestPresentation, LiveUnderflowRequiresSubmittedSourceAndIsOneShot) {
 TEST(GuestPresentation, LiveCatchUpKeepsTenMillisecondsWithinOneContiguousGeneration) {
   alloy::reference::LiveAudioRun run(4);
   EXPECT_TRUE(run.Include(4, 960, 1000000, 240, 0));
-  EXPECT_EQ(0u, run.excess());
+  EXPECT_EQ(0u, run.excess(1015000));
   EXPECT_TRUE(run.Include(4, 1200, 1005000, 480, 0));
-  EXPECT_EQ(240u, run.excess());
+  EXPECT_EQ(240u, run.excess(1015000));
   EXPECT_FALSE(run.Include(5, 1680, 1015000, 480, 0));
   EXPECT_FALSE(run.Include(4, 1681, 1015000, 480, 0));
   EXPECT_FALSE(run.Include(4, 1680, 1015000, 480, 1000));
   EXPECT_FALSE(run.Include(4, 1680, 1016000, 480, 0));
   EXPECT_TRUE(run.Include(4, 1680, 1015001, 360, 0));
   EXPECT_EQ(1080u, run.frames());
-  EXPECT_EQ(600u, run.excess());  // One full packet plus part of the next.
+  EXPECT_EQ(0u, run.excess(999999));   // No source samples have come due.
+  EXPECT_EQ(0u, run.excess(1010000));  // Keep one due packet and all preroll.
+  EXPECT_EQ(120u, run.excess(1012500));
+  EXPECT_EQ(600u, run.excess(1022500));  // One full packet plus part of the next.
   EXPECT_EQ(1007500u, alloy::reference::AudioFrameReference(1000000, 360));
 }
 TEST(GuestPresentation, LiveCatchUpCrossfadePreservesStereoAndEndsAcrossPackets) {

@@ -150,5 +150,55 @@ TEST(GuestIntegrationRequests, ProviderLossRetiresAndRefusesNewRequests) {
   EXPECT_EQ(completed, 2);
 }
 
+TEST(GuestIntegrationRequests, PublicationCancelAndCommitShareOneNativeEnding) {
+  for (bool cancel_first : {false, true}) for (bool guard_live : {false, true}) {
+    auto referee = std::make_shared<ViewReferee>(kOriginal.view);
+    RequestOwner requests(referee);
+    unsigned calls = 0;
+    bool offered = false;
+    const auto id = requests.Begin(kOriginal, [] { return true; },
+        [&](bool allowed, std::string, std::vector<std::string>) {
+          ++calls; offered = allowed;
+          EXPECT_EQ(0u, requests.pending());
+          referee->BeginClose();
+        }, {}, 8, [](const std::string& details, const auto&) { return details == "valid"; });
+    ASSERT_NE(0u, id);
+    EXPECT_TRUE(requests.Respond(kOriginal, id, {}));
+    if (cancel_first) EXPECT_TRUE(requests.CancelPublication(kOriginal, id));
+    EXPECT_EQ(!cancel_first && guard_live,
+        requests.Finish(kOriginal, id, true, "valid", [=] { return guard_live; }));
+    EXPECT_FALSE(requests.CancelPublication(kOriginal, id));
+    EXPECT_FALSE(requests.Finish(kOriginal, id, true, "valid"));
+    EXPECT_EQ(1u, calls);
+    EXPECT_EQ(!cancel_first && guard_live, offered);
+  }
+}
+
+TEST(GuestIntegrationRequests, PublicationValidationPrecedesCommitAndRetirementDrains) {
+  for (int retirement = 0; retirement < 5; ++retirement) {
+    auto referee = std::make_shared<ViewReferee>(kOriginal.view);
+    RequestOwner requests(referee);
+    unsigned calls = 0;
+    bool live = true;
+    const auto id = requests.Begin(kOriginal, [&] { return live; },
+        [&](bool allowed, std::string, std::vector<std::string>) {
+          ++calls; EXPECT_FALSE(allowed);
+        }, {}, 8, [](const auto&, const auto&) { return false; });
+    if (retirement == 0) {
+      EXPECT_TRUE(requests.Respond(kOriginal, id, {}));
+      EXPECT_TRUE(requests.Finish(kOriginal, id, true, "invalid"));
+    } else if (retirement == 1) {
+      live = false; requests.Sweep();
+    } else if (retirement == 2) requests.Cancel(kOriginal);
+    else if (retirement == 3) requests.Close();
+    else referee->Advance(kOriginal, 9);
+    EXPECT_EQ(1u, calls);
+    EXPECT_EQ(0u, requests.pending());
+    EXPECT_FALSE(requests.CancelPublication(kReplacement, id));
+    referee->BeginClose();
+    EXPECT_EQ(1u, calls);
+  }
+}
+
 }  // namespace
 }  // namespace alloy::guest::integration

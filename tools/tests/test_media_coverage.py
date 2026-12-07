@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 import contextlib
 import io
@@ -11,9 +12,69 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from guest_test_support.media.coverage import PresentationCoverage, complement, contains
-from guest_test_support.media import analyze, visibility, endpoints
+from guest_test_support.media import analyze, endpoints, suppression, visibility
 import test_ark_media_test
 import ark_media_test as runner
+from run_reference_hidden import assert_live_writes
+from run_reference_wayland_probe import wait_for_recovery
+
+
+class SuppressionTests(unittest.TestCase):
+    def test_live_audio_requires_completed_contiguous_source_writes_across_hide_and_show(self):
+        rows = [dict(sequence=i, reference_us=i * 10000, source_end_us=(i + 1) * 10000,
+                     write_started_us=at, write_done_us=at + 1, silence=False, device_started=False)
+                for i, at in enumerate((1, 20000, 2999999, 3000001), 1)]
+        self.assertEqual(assert_live_writes(rows, 10000, 3000000)['hidden_writes'], 1)
+        with self.assertRaisesRegex(AssertionError, 'Interrupted live device writes'):
+            assert_live_writes([rows[0], rows[2] | {'write_done_us': 2999999}, rows[3]], 10000, 3000000)
+        with self.assertRaisesRegex(AssertionError, 'Interrupted live device writes'):
+            assert_live_writes([rows[0], rows[1] | {'device_started': True}, *rows[2:]], 10000, 3000000)
+        with self.assertRaisesRegex(AssertionError, 'Missing source writes'):
+            assert_live_writes([rows[0], rows[1] | {'silence': True}, *rows[2:]], 10000, 3000000)
+
+    @staticmethod
+    def display(last):
+        rows = [dict(event='presentation-clock', compatible=True, app_us=1),
+                dict(event='output-mode', output=1, refresh_millihz=60000, app_us=2)]
+
+        def picture(at):
+            return [dict(event='surface-commit', app_us=at, submitted_app_us=at, commit=at),
+                    dict(event='frame-callback', app_us=at+100, commit=at),
+                    dict(event='presentation-feedback', app_us=at+300, presented_app_us=at+200,
+                         commit=at, submitted_app_us=at, mapping_uncertainty_us=0,
+                         output=1, refresh_ns=16666667, sequence=at, flags=1)]
+
+        return rows + [row for at in (1000, 17667, 34334, *range(400000, last+1, 16667)) for row in picture(at)]
+
+    def test_classification_requires_the_hidden_gap_and_qualified_resumed_feedback(self):
+        rows = self.display(433334)
+        proof = suppression.assert_classified(rows, 35000, 399999)
+        self.assertEqual(proof['resumed']['commit'], 416667)
+        self.assertIsNone(suppression.assert_classified(rows[:11], 35000, end=400000)['resumed'])
+        with self.assertRaises(AssertionError):
+            suppression.assert_classified(rows, 35000, 440000, end=450000)
+        with self.assertRaises(AssertionError):
+            suppression.assert_classified(rows, 35000, 425000)
+
+    def test_probe_closes_only_after_recovery_is_confirmed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'display.jsonl'
+            pending = self.display(433334)
+            recovered = self.display(3600000)
+            path.write_text(''.join(json.dumps(row)+'\n' for row in pending))
+            probe = mock.Mock()
+            probe.poll.return_value = None
+
+            def extend_trace(_):
+                probe.stdin.close.assert_not_called()
+                with path.open('a') as trace:
+                    trace.writelines(json.dumps(row)+'\n' for row in recovered[len(pending):])
+
+            with mock.patch('run_reference_wayland_probe.time.sleep', side_effect=extend_trace) as wait:
+                proof = wait_for_recovery(probe, path, 35000, 399999, time.monotonic()+3)
+            wait.assert_called_once()
+            probe.stdin.close.assert_called_once()
+            self.assertEqual(proof['resumed']['commit'], 416667)
 
 
 class CoverageTests(unittest.TestCase):
@@ -100,6 +161,7 @@ class CoverageTests(unittest.TestCase):
             clock=[0.]
             client=mock.Mock(events=[])
             client.wait.return_value=dict(protection='data-writes-denied',media=True,gpu_pictures=False)
+            client.command.return_value = dict(id=1, capture_us=0)
             client.process.pid=123
             client.pump.side_effect=lambda _:clock.__setitem__(0,clock[0]+60)
             tracker=mock.Mock();tracker.finish.return_value=dict(passed=True,leftovers=[],observed_owned={})
@@ -154,14 +216,15 @@ class CoverageTests(unittest.TestCase):
             events=[dict(event='click-queued',id=0,capture_us=1)]
             for i,at in enumerate((1000,2000,3000)):
                 events.extend([dict(event='click-queued',id=i+1,capture_us=at),
-                    dict(event='interaction',id=i+1,kind='pointer',capture_us=at,dispatch_us=100+i*100,outcome='accepted')])
-            for i,response in enumerate((True,False)):
-                events.append(dict(event='frame',sequence=i+1,response=response,capture_us=110+i*100))
-            commits=[dict(event='surface-commit',commit=i+1,picture_sequence=i+1,submitted_app_us=1030+i*1000) for i in range(2)]
-            presented=[dict(commit=i+1,picture_sequence=i+1,app_us=1060+i*1000,response=response)
-                       for i,response in enumerate((True,False))]
-            for name,rows in (('display',commits),('presented',presented)):
-                (root/(name+'.jsonl')).write_text(''.join(json.dumps(row)+'\n' for row in rows))
+                    dict(event='interaction',id=i+1,kind='pointer',capture_us=at,dispatch_us=100+i*100,
+                         document=1,generation=2,outcome='accepted')])
+                if i < 2:
+                    events.append(dict(event='frame',sequence=i+1,response=i == 0,capture_us=110+i*100,
+                                       document=1,generation=2,ready_app_us=at+20))
+                    identity=dict(commit=i+1,picture_sequence=i+1,document=1,generation=2,
+                                  ready_app_us=at+20,submitted_app_us=at+30)
+                    events.extend([dict(event='surface-commit', **identity, app_us=at+31, source_update=True),
+                                   dict(event='presentation-feedback', **identity, app_us=at+61, presented_app_us=at+60)])
             result=endpoints.export(events,root,[(1500,2500)])
             self.assertEqual(result['probes'],3)
             self.assertEqual(result['missing_commit'],1)
@@ -175,6 +238,29 @@ class CoverageTests(unittest.TestCase):
             self.assertFalse(rows[0]['presentation_valid'])
             self.assertTrue(rows[1]['presentation_valid'])
             self.assertTrue(rows[2]['missing_presentation'])
+
+    def test_trace_rejects_stale_frames_rejected_dispatch_and_wrong_feedback(self):
+        click = dict(event='click-queued', id=42, capture_us=100)
+        identity = dict(document=1, generation=4)
+        receipt = dict(event='interaction', id=42, kind='pointer', capture_us=100, dispatch_us=10,
+                       outcome='accepted', **identity)
+        frame = dict(event='frame', sequence=7, response=True, capture_us=11, ready_app_us=0, **identity)
+        commit = dict(event='surface-commit', commit=8, picture_sequence=7, submitted_app_us=300,
+                      app_us=301, source_update=True, ready_app_us=200, **identity)
+        feedback = dict(event='presentation-feedback', commit=8, picture_sequence=7, submitted_app_us=300,
+                        presented_app_us=400, app_us=401)
+        events = [click, receipt, frame, commit, feedback]
+        self.assertEqual(endpoints.trace(events, click, True, 402)[3], feedback)
+        self.assertIsNone(endpoints.trace(events, click, True, 401)[3])
+        for index, change in [(1, dict(outcome='rejected')), (1, dict(id=43)),
+                              (2, dict(capture_us=9)), (2, dict(response=False)),
+                              (3, dict(picture_sequence=6)), (4, dict(commit=9)),
+                              (4, dict(picture_sequence=6)), (4, dict(presented_app_us=299))]:
+            with self.subTest(change=change):
+                altered = events.copy()
+                altered[index] = dict(altered[index], **change)
+                self.assertIsNone(endpoints.trace(altered, click, True)[3])
+        self.assertIsNone(endpoints.trace([click, receipt, frame, feedback, commit], click, True)[3])
 
 
 if __name__ == '__main__':

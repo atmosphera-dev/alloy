@@ -256,6 +256,33 @@ class ArkRunnerTests(unittest.TestCase):
             client = private_client.Client(self.root / 'out', self.root, playback=True)
             self.addCleanup(client.log.close)
             self.assertEqual(spawn.call_args.kwargs['env']['PULSE_SINK'], 'alloy_app')
+
+    def test_desktop_isolation_inputs_keep_the_real_compositor_and_pass_poison_fds(self):
+        with contextlib.ExitStack() as stack:
+            compositor = stack.enter_context(socket.socket(socket.AF_UNIX))
+            compositor.bind(str(self.root / 'desktop'))
+            compositor.listen()
+            hardware = dict(gpu=dict(node='/dev/dri/renderD128'), xdg_runtime_dir=str(self.root),
+                            wayland_display='desktop')
+            isolation, env, fds = runner.desktop_isolation_inputs(stack, hardware, {'PULSE_SERVER': 'pulse'}, self.root)
+            connection, _ = compositor.accept()
+            stack.enter_context(connection)
+            self.assertEqual(env['PULSE_SERVER'], 'pulse')
+            self.assertNotEqual(env['WAYLAND_DISPLAY'], str(self.root / 'desktop'))
+            self.assertEqual(len(isolation.handles), 4)
+            self.assertIn(int(env['WAYLAND_SOCKET']), fds)
+            isolation.check_listeners()
+            with mock.patch.object(runner.subprocess, 'Popen') as spawn:
+                client = runner.MediaClient(self.root, self.root, env, ['--wayland-window'], mock.Mock(), pass_fds=fds)
+                stack.callback(client.log.close)
+                self.assertIs(spawn.call_args.kwargs['env'], env)
+                self.assertEqual(spawn.call_args.kwargs['pass_fds'], fds)
+            poison = stack.enter_context(socket.socket(socket.AF_UNIX))
+            poison.connect(env['WAYLAND_DISPLAY'])
+            with self.assertRaisesRegex(AssertionError, 'DESKTOP_SOCKET_CONNECTED: wayland'):
+                isolation.check_listeners()
+        with self.assertRaisesRegex(runner.RunFailure, 'requires a selected render node'):
+            runner.desktop_isolation_inputs(None, {}, {}, self.root)
             self.assertEqual(spawn.call_args.kwargs['env']['PULSE_SERVER'], 'unix:/private/pulse.socket')
 
     def test_preexisting_scratch_is_untouched(self):
@@ -330,7 +357,7 @@ print('OWNED_DESCENDANTS_REAPED')
 
     def test_each_stage_exit_checks_scratch_and_cleans_only_owned_children(self):
         (self.root / 'tmp').mkdir()
-        for mode in ('normal', 'failure', 'interrupt', 'cleanup-failure'):
+        for mode in ('normal', 'failure', 'interrupt', 'cleanup-failure', 'isolation', 'isolation-leak'):
             results = self.root / mode
             results.mkdir()
             clock = [0]
@@ -341,6 +368,21 @@ print('OWNED_DESCENDANTS_REAPED')
             fake_client.process.pid = 123
             fake_client.events = []
             fake_client.pump.side_effect = lambda _: clock.__setitem__(0, clock[0] + 20)
+            isolated = mode.startswith('isolation')
+            hardware = dict(wayland_socket='/run/user/1000/desktop')
+            poisoned_env, fds = {'WAYLAND_DISPLAY': 'poison'}, (42, 43)
+            isolation = mock.Mock()
+            isolation.check_guest.return_value.members = [{'pid': 456, 'role': 'browser'}]
+            picture = dict(event='frame', gpu=isolated, numbered=True)
+            if isolated:
+                node = '/dev/dri/renderD128'
+                hardware['gpu'] = dict(node=node)
+                prepared = dict(protection='data-writes-denied', media=True, gpu_pictures=True,
+                                limits=json.dumps(dict(requested_render_node=node,
+                                                       render_device_exception=node + ' WRITE_FILE;')))
+                fake_client.wait.return_value = prepared
+                if mode == 'isolation-leak':
+                    isolation.check_guest.side_effect = AssertionError('guest inherited desktop descriptor')
 
             def env(path, *_):
                 if mode == 'failure':
@@ -352,6 +394,8 @@ print('OWNED_DESCENDANTS_REAPED')
             with mock.patch.object(runner, 'ScratchTracker', return_value=tracker), \
                  mock.patch.object(runner, 'environment', side_effect=env), \
                  mock.patch.object(runner, 'MediaClient', return_value=fake_client) as launch, \
+                 mock.patch.object(runner, 'desktop_isolation_inputs', return_value=(isolation, poisoned_env, fds)), \
+                 mock.patch.object(runner, 'wait_for_picture', return_value=picture) as delivery, \
                  mock.patch.object(runner, 'verify_audio_route'), \
                  mock.patch.object(runner, 'monitor_measurement', return_value=dict(chunks=1)), \
                  mock.patch.object(runner, 'assessment', return_value=dict(passed=True, checks={})), \
@@ -366,12 +410,26 @@ print('OWNED_DESCENDANTS_REAPED')
                     cleanup.side_effect = OSError('expected cleanup failure')
                 if mode == 'interrupt':
                     with self.assertRaises(KeyboardInterrupt):
-                        runner.run_stage(self.root, results, 'test', 0, dict(gpu_node='/dev/dri/test', wayland_socket='/run/user/1000/desktop'), mock.Mock())
+                        runner.run_stage(self.root, results, 'test', 0, hardware, mock.Mock())
                 else:
-                    result = runner.run_stage(self.root, results, 'test', 0, dict(gpu_node='/dev/dri/test', wayland_socket='/run/user/1000/desktop'), mock.Mock())
-                    self.assertEqual(result['passed'], mode == 'normal')
+                    result = runner.run_stage(self.root, results, 'test', 0, hardware, mock.Mock(),
+                                              desktop_isolation_dir=self.root if isolated else None)
+                    self.assertEqual(result['passed'], mode in ('normal', 'isolation'))
                 if mode in ('normal', 'cleanup-failure'):
                     self.assertEqual(launch.call_args.args[3], ['--wayland-window'])
+                    self.assertEqual(launch.call_args.kwargs['pass_fds'], ())
+                if isolated:
+                    self.assertEqual(launch.call_args.args[2:4], (poisoned_env, ['--wayland-window', '--gpu-adapter', node]))
+                    self.assertEqual(launch.call_args.kwargs['pass_fds'], fds)
+                    isolation.check_app.assert_called_once_with(123)
+                    self.assertEqual(delivery.call_args.args[:2], (fake_client, hardware))
+                    isolation.check_guest.assert_called_once_with(123, self.root / 'runtime')
+                    if mode == 'isolation':
+                        isolation.check_guest.return_value.exited.assert_called_once()
+                        self.assertEqual(isolation.check_listeners.call_count, 2)
+                        self.assertEqual(result['desktop_isolation']['picture'], picture)
+                    else:
+                        self.assertIn('guest inherited desktop descriptor', result['error'])
                 tracker.finish.assert_called_once()
                 cleanup.assert_called_once()
             persisted = json.loads((results / 'test/result.json').read_text())
@@ -499,7 +557,8 @@ print('OWNED_DESCENDANTS_REAPED')
         av = dict(max_abs_offset_us=40000, drift_change_us=-20000, observed_span_seconds=1800)
         return dict(seconds=1800, state=state, live=dict(av=av.copy()),
                     recording=dict(audio_frames=480, av=av.copy()), inputs=dict(p95_us=50000, samples=100),
-                    rates=dict(delivery=59, presentation=59, recording=59), observed=480, pts_error=1000)
+                     rates=dict(delivery=59, presentation=59, recording=59), observed=480, pts_verified=True,
+                     input_order=True)
 
     def test_exact_thresholds_pass(self):
         self.assertTrue(all(runner.gate_checks(**self.gate_values()).values()))
@@ -514,7 +573,10 @@ print('OWNED_DESCENDANTS_REAPED')
             self.assertFalse(runner.gate_checks(**data)[check])
         data = copy.deepcopy(base)
         data['inputs']['p95_us'] = 50001
-        self.assertFalse(runner.gate_checks(**data)['input_p95'])
+        self.assertTrue(runner.gate_checks(**data)['input_order'])
+        data['input_order'] = False
+        self.assertFalse(runner.gate_checks(**data)['input_order'])
+        data['input_order'] = True
         data['inputs'].update(p95_us=50000, samples=99)
         self.assertFalse(runner.gate_checks(**data)['input_probes'])
         data = copy.deepcopy(base)
@@ -556,7 +618,7 @@ print('OWNED_DESCENDANTS_REAPED')
         data = self.gate_values()
         data.update(live=None, inputs=None, visibility_valid=False)
         checks = runner.gate_checks(**data)
-        for key in ('live_av', 'live_drift', 'input_p95', 'input_probes', 'presentation_rate', 'duration', 'rates'):
+        for key in ('live_av', 'live_drift', 'input_order', 'input_probes', 'presentation_rate', 'duration', 'rates'):
             self.assertIsNone(checks[key], key)
         self.assertTrue(checks['recorded_av'])
         self.assertTrue(checks['audio_preserved'])

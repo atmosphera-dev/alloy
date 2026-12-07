@@ -4,14 +4,13 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include "base/process/alloy_guest_runtime.h"
+#include "brave/alloy/guest/bootstrap/facts.h"
 #include "brave/alloy/guest/linux_lock/protection.h"
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <linux/memfd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +18,6 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 int alloy_guest_supervise(const char* bootstrap);
@@ -211,17 +209,8 @@ int main(int argc, char** argv) {
     }
   }
   if (!alloy_lock_drop_setup_capability()) return 125;
-  struct alloy_guest_bootstrap_facts facts = {
-      .magic = ALLOY_GUEST_FACTS_MAGIC, .process = getpid(),
-      .before_engine = 1, .handles_closed = 1, .inherited_nnp = inherited_nnp,
-      .owns_browser_control = !child, .developmental_unavailable = developmental,
-      .gpu_granted = render_granted};
-  if (gpu_adapter && snprintf(facts.gpu_adapter, sizeof(facts.gpu_adapter), "%s", gpu_adapter) >=
-                         (int)sizeof(facts.gpu_adapter)) return 125;
-  int facts_fd = (int)syscall(SYS_memfd_create, "alloy-bootstrap", MFD_ALLOW_SEALING);
-  if (facts_fd < 0 || write(facts_fd, &facts, sizeof(facts)) != sizeof(facts) ||
-      fcntl(facts_fd, F_ADD_SEALS,
-            F_SEAL_SEAL | F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) ||
+  int facts_fd = alloy_guest_seal_facts(gpu_adapter, render_granted, inherited_nnp, child, developmental);
+  if (facts_fd < 0 ||
       (facts_fd != ALLOY_GUEST_FACTS_FD &&
        dup2(facts_fd, ALLOY_GUEST_FACTS_FD) < 0))
     return 125;

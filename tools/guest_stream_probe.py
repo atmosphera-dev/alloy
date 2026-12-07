@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Observe CPU stream/lease and native interaction results through the SDK."""
 import argparse
+from contextlib import contextmanager
 from functools import partial
 import http.server
 import json
@@ -49,6 +50,11 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
+        if path == '/pressed':
+            self.server.native_press.set()
+            self.send_response(204)
+            self.end_headers()
+            return
         if path == '/no-content':
             self.send_response(204)
             self.end_headers()
@@ -89,11 +95,11 @@ fetch('/custody-executed-''' + label + '''');};
 
 
 class Client:
-    def __init__(self, out, evidence):
+    def __init__(self, out, evidence, arguments=()):
         env = environment(evidence / 'runtime', out)
         assert 'DISPLAY' not in env and 'WAYLAND_DISPLAY' not in env
         self.log = (evidence / 'consumer.log').open('xb')
-        self.process = subprocess.Popen([str(out / 'alloy_guest_stream_consumer')],
+        self.process = subprocess.Popen([str(out / 'alloy_guest_stream_consumer'), *arguments],
             cwd=out, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT)
         self.buffer = b''
@@ -522,7 +528,8 @@ def input_checks(out, evidence, base, server):
         (evidence / 'events.json').write_text(json.dumps(client.events, indent=2) + '\n')
 
 
-def retire_buffered_press(client, out, x, y):
+@contextmanager
+def stopped_control(client, out):
     with_processes = OwnedProcesses(client.process.pid, out)
     try:
         (browser, handle), = [(row, fd) for row, fd in zip(with_processes.members, with_processes.handles)
@@ -542,21 +549,123 @@ def retire_buffered_press(client, out, x, y):
             while '\nState:\tT' not in (proc / 'status').read_text():
                 assert time.monotonic() < deadline, 'engine did not stop'
                 time.sleep(.01)
-            assert buffered() == 0, 'control lane was not quiet before the press'
-            press = client.command(f'seat press {x} {y}', 'seat-command')
-            assert press['id'], press
-            while buffered() == 0:
-                assert time.monotonic() < deadline, 'press never reached the stopped engine socket'
-                time.sleep(.01)
-            client.command('seat retire', 'seat-command')
+            yield buffered
         finally:
             signal.pidfd_send_signal(handle, signal.SIGCONT)
-        return press['id']
     finally:
         with_processes.close()
 
 
-def edge_checks(out, evidence, base, case):
+def wait_for_buffered_command(buffered, before):
+    deadline = time.monotonic() + 5
+    while buffered() <= before:
+        assert time.monotonic() < deadline, 'command never reached the stopped engine socket'
+        time.sleep(.01)
+
+
+def retire_buffered_press(client, out, x, y):
+    with stopped_control(client, out) as buffered:
+        before = buffered()
+        assert before == 0, 'control lane was not quiet before the press'
+        press = client.command(f'seat press {x} {y}', 'seat-command')
+        assert press['id'], press
+        wait_for_buffered_command(buffered, before)
+        client.command('seat retire', 'seat-command')
+    return press['id']
+
+
+def close_racing_press(client, out, page, geometry, snapshot, server, native_first):
+    target = page['view']
+    rect = snapshot['rectangles']['capture']
+    x, y = round(rect['x'] + 10), round(rect['y'] + 10)
+    server.native_press.clear()
+    client.command('ready-barrier 2', 'ready-barrier', lambda v: v['view'] == 2)
+    with stopped_control(client, out) as buffered:
+        before = buffered()
+        client.command('create-view', 'create-queued', lambda v: v['ok'])
+        wait_for_buffered_command(buffered, before)
+        before = buffered()
+        press = client.command(f'input {target} app {page["document"]} {geometry["generation"]} '
+                               f'123456 pointer down {x} {y} 0 0 1 16', 'queued-input')
+        assert press['id']
+        wait_for_buffered_command(buffered, before)
+        if not native_first:
+            client.send(f'close-view {target}')
+            # FIFO on the fixture's stdin lane: close has already revoked the
+            # original view before this acknowledgement.
+            client.command('ready-barrier 0', 'ready-barrier', lambda v: not v['view'])
+    if native_first:
+        try:
+            client.wait('ready-blocked', lambda v: v['view'] == 2)
+            assert server.native_press.wait(5), 'the press did not reach the original page'
+            assert not any(v['event'] == 'interaction' and v['id'] == press['id'] for v in client.events)
+            client.send(f'close-view {target}')
+        finally:
+            client.command('ready-barrier 0', 'ready-barrier', lambda v: not v['view'])
+    result = client.wait('interaction', lambda v: v['id'] == press['id'])
+    assert result['outcome'] == ('accepted' if native_first else 'retired'), result
+    assert bool(result['dispatch_us']) == native_first, result
+    client.wait('stream-closed', lambda v: v['view'] == target)
+    assert [v for v in client.events if v['event'] == 'interaction' and v['view'] == target and
+            v['id'] == press['id']] == [result]
+    assert server.native_press.is_set() == native_first
+
+
+def held_touch_epoch(client, geometry, page, snapshot, action, state):
+    rectangle = snapshot['rectangles']['touch']
+    x = round(rectangle['x'] + rectangle['width'] / 2)
+    y = round(rectangle['y'] + 10)
+    action('touch', f'7 1 {x} {y} 0 0.5 1 1 0 0 0')
+    mark = len(client.events)
+    client.command('configure 540 370 1', 'configure-queued', lambda v: v['ok'])
+    next_geometry = client.wait('configured', lambda v: v['width'] == 540, after=mark)
+    assert next_geometry['generation'] > geometry['generation']
+    late = client.command(f'input 1 app {page["document"]} {geometry["generation"]} 123457 '
+                          f'touch 7 0 {x} {y} 0 0 1 1 0 0 0', 'queued-input')
+    terminal = client.wait('interaction', lambda v: v['id'] == late['id'])
+    assert terminal['outcome'] == 'retired' and not terminal['dispatch_us'], terminal
+    # Test ID reuse first: this exposes stale native state independently of
+    # whether the page has consumed the old touch's cancellation yet.
+    action('touch', f'7 1 {x} {y} 0 0.5 1 1 0 0 0', generation=next_geometry['generation'])
+    action('touch', f'7 0 {x} {y} 0 0 1 1 0 0 0', generation=next_geometry['generation'])
+    state(lambda v: v['touchCancels'] == 1 and v['touches'] == 1, mark)
+
+
+def recovery_overlap(out, evidence, base, node):
+    evidence.mkdir()
+    client = Client(out, evidence, ('--gpu-node', node))
+    try:
+        assert client.wait('prepared')['gpu_pictures']
+        first = client.wait('view-ready')['view']
+        client.wait('configured', lambda v: v['view'] == first)
+        client.command(f'navigate-view {first} {base}/damage.html', 'navigate-queued', lambda v: v['ok'])
+        live = client.wait('recovery-frame', lambda v: v['view'] == first and v['document'] and v['gpu'])
+        client.command(f'cpu-barrier {first}', 'cpu-barrier', lambda v: v['view'] == first)
+        owned = OwnedProcesses(client.process.pid, out)
+        try:
+            (evidence / 'injected.json').write_text(json.dumps(owned.kill('gpu-process')) + '\n')
+        finally:
+            owned.close()
+        client.wait('recovery-frame', lambda v: v['view'] == first and not v['gpu'] and
+                    v['generation'] > live['generation'])
+        client.command('create-view', 'create-queued', lambda v: v['ok'])
+        second = client.wait('view-ready', lambda v: v['view'] != first)['view']
+        client.wait('configured', lambda v: v['view'] == second)
+        client.command(f'navigate-view {second} {base}/damage.html', 'navigate-queued', lambda v: v['ok'])
+        client.wait('recovery-frame', lambda v: v['view'] == second and v['document'] and not v['gpu'])
+        client.send(f'close-view {first}')
+        client.wait('view-closed', lambda v: v['view'] == first)
+        client.command('cpu-barrier 0', 'cpu-barrier', lambda v: not v['view'])
+        mark = len(client.events)
+        client.wait('recovery-frame', lambda v: v['view'] == second and v['document'] and v['gpu'], after=mark)
+        client.finish()
+        return {'case': 'recovery-overlap', 'status': 'passed'}
+    finally:
+        client.dispose()
+        (evidence / 'events.json').write_text(json.dumps(client.events, indent=2) + '\n')
+
+
+def edge_checks(out, evidence, base, case, server=None):
     evidence.mkdir()
     client = Client(out, evidence)
     try:
@@ -568,17 +677,19 @@ def edge_checks(out, evidence, base, case):
         if case in ('seat-retirement', 'queued-seat-retirement', 'in-flight-seat-retirement'):
             client.command('seat-track-frames', 'seat-tracking')
         after = len(client.events)
-        fixture = '/input.html' + ('?timing' if case == 'popup-timing' else '')
+        fixture = '/input.html' + ('?timing' if case == 'popup-timing' else
+                                   '?close-race' if case.startswith('close-') else '')
         client.command('navigate ' + base + fixture, 'navigate-queued', lambda v: v['ok'])
         page = client.wait('title', lambda v: v['title'].startswith('INPUT:'), after=after)
         snapshot = json.loads(page['title'][6:])
         frame = client.wait('frame', lambda v: v['document'] == page['document'], after=after)
         geometry = next(v for v in reversed(client.events) if v['event'] == 'configured')
 
-        def action(kind, arguments='', document=None, outcomes=('accepted',)):
+        def action(kind, arguments='', document=None, outcomes=('accepted',), generation=None):
             queued = client.command(
                 f'input 1 app {page["document"] if document is None else document} '
-                f'{geometry["generation"]} 123456 {kind} {arguments}', 'queued-input')
+                f'{geometry["generation"] if generation is None else generation} '
+                f'123456 {kind} {arguments}', 'queued-input')
             assert queued['id'] > 0, queued
             receipt = client.wait('interaction', lambda v: v['id'] == queued['id'])
             assert receipt['outcome'] in outcomes, receipt
@@ -591,6 +702,11 @@ def edge_checks(out, evidence, base, case):
         action('focus', '1')
         if case == 'empty-text':
             action('ime-empty')
+        elif case in ('close-before-native', 'close-after-native'):
+            close_racing_press(client, out, page, geometry, snapshot, server,
+                               native_first=case == 'close-after-native')
+        elif case == 'held-touch-epoch':
+            held_touch_epoch(client, geometry, page, snapshot, action, state)
         elif case == 'touch-capture':
             rectangle = snapshot['rectangles']['touch']
             x, y = round(rectangle['x'] + rectangle['width'] / 2), round(rectangle['y'] + 10)
@@ -890,12 +1006,16 @@ def startup_failure(out, evidence):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--check', choices=('frames', 'cross-site-crash', 'resize-during-press',
+    parser.add_argument('--check', choices=('frames', 'cross-site-crash', 'resize-during-press', 'held-touch-epoch',
+                                            'close-before-native', 'close-after-native', 'recovery-overlap',
                                             'seat-retirement', 'queued-seat-retirement',
                                             'in-flight-seat-retirement', 'popup-timing', 'all'),
                         required=True)
     parser.add_argument('--evidence', type=Path, required=True)
+    parser.add_argument('--gpu-node')
     args = parser.parse_args(argv)
+    if (args.check == 'recovery-overlap') != bool(args.gpu_node):
+        parser.error('--gpu-node is required only for recovery-overlap')
     out = args.out.resolve()
     validate_output(WORK, out, REPO)
     evidence = args.evidence.resolve()
@@ -913,6 +1033,7 @@ def main(argv=None):
     server.cross_site_executed_B = threading.Event()
     server.click_lock = threading.Lock()
     server.clicks = 0
+    server.native_press = threading.Event()
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
     result = {'check': args.check, 'status': 'running'}
@@ -920,17 +1041,21 @@ def main(argv=None):
     try:
         base = f'http://127.0.0.1:{server.server_port}'
         rows = frames(out, evidence, base) if args.check in ('frames', 'all') else []
-        if args.check in ('resize-during-press', 'seat-retirement', 'queued-seat-retirement',
+        if args.check == 'recovery-overlap':
+            rows.append(recovery_overlap(out, evidence / args.check, base, args.gpu_node))
+        if args.check in ('resize-during-press', 'held-touch-epoch', 'close-before-native', 'close-after-native',
+                          'seat-retirement', 'queued-seat-retirement',
                           'in-flight-seat-retirement', 'popup-timing'):
-            rows.append(edge_checks(out, evidence / args.check, base, args.check))
+            rows.append(edge_checks(out, evidence / args.check, base, args.check, server))
         if args.check in ('cross-site-crash', 'all'):
             rows.append(cross_site_crash(out, evidence / 'cross-site-crash', base, server))
         if args.check == 'all':
             rows.extend(input_checks(out, evidence / 'input', f'http://127.0.0.1:{server.server_port}', server))
             for case in ('empty-text', 'touch-capture', 'pointer-capture', 'seat-retirement',
                          'queued-seat-retirement', 'in-flight-seat-retirement', 'popup-timing', 'resize-during-press',
+                         'held-touch-epoch', 'close-before-native', 'close-after-native',
                          'non-committing-navigation', 'full-budget-resize'):
-                rows.append(edge_checks(out, evidence / case, f'http://127.0.0.1:{server.server_port}', case))
+                rows.append(edge_checks(out, evidence / case, base, case, server))
             rows.append(startup_failure(out, evidence / 'startup-failure'))
         result.update(status='passed', cases=rows, seconds=time.monotonic() - start)
         print('GUEST_STREAM_PASS', flush=True)

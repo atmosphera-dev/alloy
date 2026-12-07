@@ -102,9 +102,16 @@ class GuestProbeTests(unittest.TestCase):
                     context = ssl.create_default_context(cafile=fixtures.certificate)
                     self.assertIn(b'trackerExecuted=true', urlopen(
                         fixtures.base + '/gtag/js', context=context, timeout=3).read())
-                    started = time.monotonic()
-                    fixtures.server.shutdown()
-                    self.assertLess(time.monotonic() - started, 2)
+                    stopped = threading.Event()
+                    def shutdown_fixture():
+                        fixtures.server.shutdown()
+                        stopped.set()
+                    worker = threading.Thread(target=shutdown_fixture, daemon=True)
+                    worker.start()
+                    # Watchdog only: shutdown must finish while the idle peer
+                    # remains open, not within a performance ceiling.
+                    self.assertTrue(stopped.wait(timeout=3))
+                    worker.join()
                 finally:
                     idle.close()
 

@@ -45,7 +45,13 @@ click.addEventListener('click', () => {
 });
 touch.addEventListener('pointerup', event => { if (event.pointerType === 'touch') { state.touches++; report(); } });
 touch.addEventListener('pointercancel', event => { if (event.pointerType === 'touch') { state.touchCancels++; report(); } });
-capture.addEventListener('pointerdown', event => { state.captureDown++; capture.setPointerCapture(event.pointerId); report(); });
+function capturePress(event) {
+  state.captureDown++;
+  capture.setPointerCapture(event.pointerId);
+  if (location.search === '?close-race') fetch('pressed').catch(() => {});
+  report();
+}
+capture.addEventListener('pointerdown', capturePress);
 capture.addEventListener('gotpointercapture', () => { state.captureGot++; report(); });
 capture.addEventListener('lostpointercapture', () => { state.captureLost++; report(); });
 for (const name of ['compositionstart','compositionupdate','compositionend'])

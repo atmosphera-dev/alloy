@@ -282,7 +282,40 @@ def check_clipboard_confirmation(text):
     return None
 
 
-def check_clipboard_fault(seat, ready, clipboard, fixture, path, client, fault, target):
+def wait_for_source_destroy(client, fixture, fault):
+    pattern = rb'wl_data_source[@#]' + str(fault.selection).encode() + rb'\.destroy\('
+    deadline = time.monotonic() + 5
+    while not re.search(pattern, (fixture.evidence / 'consumer.log').read_bytes()):
+        client.pump()
+        assert time.monotonic() < deadline, 'retired clipboard source kept its desktop lease'
+
+
+def cancel_racing_clipboard_commit(client, fixture, fault, after, guest_out):
+    from guest_stream_probe import stopped_control
+
+    if fault.mode == 'cancel-before-commit':
+        deadline = time.monotonic() + 5
+        while 'publish-sync-done' not in fault.received:
+            assert time.monotonic() < deadline, fault.received
+            client.pump(.05)
+        # The fixture has captured sync.done but has not delivered it. Hold
+        # native commit until the app has processed sync.done then cancelled.
+        with stopped_control(client, guest_out):
+            fault.release.set()
+            wait_for_source_destroy(client, fixture, fault)
+        expected = 'rejected:denied'
+    else:
+        result = client.wait('clipboard-write-result', after=after, timeout=10)
+        assert result['outcome'] == 'offered', result
+        fault.release.set()
+        wait_for_source_destroy(client, fixture, fault)
+        expected = 'offered'
+    result = client.wait('clipboard-write-result', after=after, timeout=10)
+    assert fault.received[:4] == ['set-selection', 'publish-sync', 'publish-sync-done', 'cancelled']
+    assert result['outcome'] == expected, result
+
+
+def check_clipboard_fault(seat, ready, clipboard, fixture, path, client, fault, target, guest_out):
     old = b'clipboard before uncommitted write'
     after = len(client.events)
 
@@ -333,12 +366,10 @@ def check_clipboard_fault(seat, ready, clipboard, fixture, path, client, fault, 
                 client.pump(.05)
             received = paste.result()
             assert received == b'', ('retired clipboard leaked bytes', received)
-        pattern = rb'wl_data_source[@#]' + str(fault.selection).encode() + rb'\.destroy\('
-        deadline = time.monotonic() + 5
-        while not re.search(pattern, (fixture.evidence / 'consumer.log').read_bytes()):
-            client.pump()
-            assert time.monotonic() < deadline, 'retired clipboard source kept its desktop lease'
+        wait_for_source_destroy(client, fixture, fault)
         return []
+    elif fault.mode in ('cancel-before-commit', 'cancel-after-commit'):
+        cancel_racing_clipboard_commit(client, fixture, fault, after, guest_out)
     elif fault.mode == 'ignore':
         # Model a compositor that ignores set_selection (e.g. stale serial)
         # without sending cancelled. Processing must not be called acceptance.
@@ -489,7 +520,8 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
         wait(lambda: b'"event":"window-created"' in app_log.read_bytes(), case)
         time.sleep(.6)
         if fault_mode:
-            clipboard_failures = check_clipboard_fault(seat, ready, clipboard, fixture, path, client, fault, target)
+            clipboard_failures = check_clipboard_fault(seat, ready, clipboard, fixture, path,
+                                                       client, fault, target, guest_out)
         elif guest_out:
             with ThreadPoolExecutor(max_workers=1) as input_worker:
                 action = input_worker.submit(perform, seat, ready, layout, env, fixture, path, case, clipboard)
@@ -511,7 +543,7 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
             if fault_mode:
                 outcomes = [row['outcome'] for row in client.events if row['event'] == 'clipboard-write-result']
                 assert 'accepted' not in outcomes, ('clipboard offer mislabeled', outcomes)
-                if fault_mode == 'ignore':
+                if fault_mode in ('ignore', 'cancel-after-commit'):
                     assert outcomes == ['offered'], outcomes
                 elif fault_mode == 'retire':
                     assert 'offered' not in outcomes, ('retired write reported offered', outcomes)
@@ -536,7 +568,8 @@ def main():
     mode.add_argument('--regular', type=Path)
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--fixture', type=Path, help='serve a candidate page without replacing the bundle')
-    parser.add_argument('--selection-fault', choices=('cancel', 'ignore', 'missing-device', 'retire'))
+    parser.add_argument('--selection-fault', choices=('cancel', 'ignore', 'missing-device', 'retire',
+                                                      'cancel-before-commit', 'cancel-after-commit'))
     args = parser.parse_args()
     if args.selection_fault and not args.guest_out:
         parser.error('--selection-fault requires --guest-out')

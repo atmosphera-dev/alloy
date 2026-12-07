@@ -20,9 +20,10 @@ class View {
   View(Owner owner, int width, int height, StreamEvent event,
         SendResource resource, std::function<uint64_t()> clock,
         std::function<std::optional<uint64_t>(base::TimeTicks)> reference_clock = {},
-        std::string gpu_adapter = {}, bool gpu_frames = false,
-        std::function<void()> gpu_pictures_lost = {},
-        std::function<void(bool)> picture_progress = {});
+         std::string gpu_adapter = {}, bool gpu_frames = false,
+         std::function<void()> gpu_pictures_lost = {},
+         std::function<void(bool)> picture_progress = {},
+         std::shared_ptr<ViewReferee> referee = {});
   void Bind(CefRefPtr<CefBrowser> browser);
   bool InitialGeometry(int width, int height, double scale);
   bool started() const { return started_ && !retired_; }
@@ -40,6 +41,8 @@ class View {
   void AcceleratedPaint(uint64_t surface, const CefAcceleratedPaintInfo& info);
   bool uses_gpu_pictures() const { return gpu_frames_; }
   bool UseCpuPictures();
+  void ArmCpu(uint64_t epoch);
+  bool HasCpu(uint64_t epoch) const;
   bool TryGpuPictures();
   void GpuCaptureFailed();
   void PopupShow(bool visible);
@@ -67,12 +70,12 @@ class View {
   bool started_ = false;
   bool retired_ = false;
   std::array<bool, 2> starved_ = {};
+  const std::shared_ptr<ViewReferee> referee_;
   PicturePools pictures_;
   const std::string gpu_adapter_;
   bool gpu_frames_;
   bool gpu_capture_failed_ = false;
-  bool await_cpu_picture_ = false;
-  bool cpu_picture_sent_ = false;
+  uint64_t cpu_epoch_ = 0;
   Input input_;
   bool popup_visible_ = false;
   CefRect popup_;

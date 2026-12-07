@@ -120,6 +120,13 @@ inline uint64_t AudioFrameReference(uint64_t reference_us, size_t frame) {
   return reference_us + uint64_t(frame) * 1000000 / 48000;
 }
 
+inline uint64_t RecordingSamplePosition(uint64_t reference_us, uint64_t origin_us, uint32_t rate) {
+  if (reference_us <= origin_us) return 0;
+  const __int128 frames = static_cast<__int128>(reference_us - origin_us) * rate / 1000000;
+  return frames > std::numeric_limits<uint64_t>::max() ? std::numeric_limits<uint64_t>::max()
+                                                      : static_cast<uint64_t>(frames);
+}
+
 class LiveAudioRun {
  public:
   static constexpr size_t kTargetFrames = 480;
@@ -129,15 +136,20 @@ class LiveAudioRun {
     // Allow integer microsecond rounding, not a source-timeline gap.
     if (generation != generation_ || !count ||
         (frames_ && (first != next_ || gap_us || reference_diff > 1))) return false;
+    if (!frames_) start_reference_ = reference_us;
     next_ = first + count;
     next_reference_ = AudioFrameReference(reference_us, count);
     frames_ += count;
     return true;
   }
   size_t frames() const { return frames_; }
-  size_t excess() const { return frames_ - std::min(frames_, kTargetFrames); }
+  size_t excess(uint64_t due_reference_us) const {
+    // Future PCM is preroll for the chosen A/V alignment, not a stall backlog.
+    const size_t due = std::min<uint64_t>(frames_, RecordingSamplePosition(due_reference_us, start_reference_, 48000));
+    return due - std::min(due, kTargetFrames);
+  }
  private:
-  uint64_t generation_, next_ = 0, next_reference_ = 0;
+  uint64_t generation_, next_ = 0, next_reference_ = 0, start_reference_ = 0;
   size_t frames_ = 0;
 };
 
@@ -162,12 +174,6 @@ class LiveAudioSplice {
   size_t frame_ = kFrames;
 };
 
-inline uint64_t RecordingSamplePosition(uint64_t reference_us, uint64_t origin_us, uint32_t rate) {
-  if (reference_us <= origin_us) return 0;
-  const __int128 frames = static_cast<__int128>(reference_us - origin_us) * rate / 1000000;
-  return frames > std::numeric_limits<uint64_t>::max() ? std::numeric_limits<uint64_t>::max()
-                                                      : static_cast<uint64_t>(frames);
-}
 // Recorder video owns its incoming picture references. Audio's first packet
 // cannot select the sampling phase, duplicate pictures or move their events.
 class PictureTimeline {

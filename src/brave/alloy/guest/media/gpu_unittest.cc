@@ -223,7 +223,8 @@ TEST(GuestGpuRecoveryFault, CopyFailureCpuProgressAndGpuReturnShareCredits) {
   constexpr Recovery::Budget budget{3, base::Minutes(5)};
   auto now = base::TimeTicks() + base::Seconds(1);
   Recovery recovery(true);
-  stream::PicturePools pictures;
+  auto referee = std::make_shared<ViewReferee>(kOwner.view);
+  stream::PicturePools pictures(referee);
   // Two 16-byte pictures can be live, even though there are three slots.
   ASSERT_TRUE(pictures.Configure(3, 32));
   Fixture f;
@@ -232,6 +233,9 @@ TEST(GuestGpuRecoveryFault, CopyFailureCpuProgressAndGpuReturnShareCredits) {
   auto old = pictures.CaptureGpu(kOwner, 1, 0, f.source, 1, {}, 0, &failed);
   ASSERT_TRUE(old);
   ASSERT_FALSE(failed);
+  unsigned announced = 0;
+  EXPECT_TRUE(pictures.Publish(kOwner, old->token, [&] { ++announced; }));
+  EXPECT_FALSE(pictures.Publish(kOwner, old->token, [&] { ++announced; }));
   base::ScopedFD original(fcntl(pictures.GpuHandles(old->token)[0], F_DUPFD_CLOEXEC, 0));
   ASSERT_TRUE(original.is_valid());
   f.raw->fail = true;
@@ -239,10 +243,12 @@ TEST(GuestGpuRecoveryFault, CopyFailureCpuProgressAndGpuReturnShareCredits) {
   ASSERT_TRUE(failed);
   recovery.PictureFailed(service, budget, now);
   pictures.UseCpu();
+  referee->Advance(kOwner, 2);
 
   constexpr char pixels[] = "cpu-frame-after!";
   auto cpu = pictures.CaptureCpu(kOwner, 2, 0, 2, 2, pixels, 3, {}, 0);
   ASSERT_TRUE(cpu);
+  EXPECT_TRUE(pictures.Publish(kOwner, cpu->token, [&] { ++announced; }));
   EXPECT_TRUE(cpu->gpu.planes.empty());
   EXPECT_EQ(cpu->sequence, 3u);
   EXPECT_EQ(cpu->dropped, 1u);
@@ -252,6 +258,7 @@ TEST(GuestGpuRecoveryFault, CopyFailureCpuProgressAndGpuReturnShareCredits) {
   now += base::Seconds(1);
   ASSERT_TRUE(recovery.BeginRetry(service, now, true));
   pictures.UseGpu(std::make_unique<FakeCopier>());
+  referee->Advance(kOwner, 3);
   EXPECT_FALSE(pictures.CaptureGpu(kOwner, 3, 0, f.source, 5, {}, 0, &failed));
   EXPECT_FALSE(failed);  // Old CPU and GPU bytes are credit, not GPU failure.
   bool current_copier = true;
@@ -263,6 +270,8 @@ TEST(GuestGpuRecoveryFault, CopyFailureCpuProgressAndGpuReturnShareCredits) {
   EXPECT_FALSE(pictures.Release(kOwner, old->token));
   auto gpu = pictures.CaptureGpu(kOwner, 3, 0, f.source, 6, {}, 0, &failed);
   ASSERT_TRUE(gpu);
+  EXPECT_TRUE(pictures.Publish(kOwner, gpu->token, [&] { ++announced; }));
+  EXPECT_EQ(3u, announced);
   EXPECT_FALSE(failed);
   EXPECT_FALSE(gpu->gpu.planes.empty());
   EXPECT_EQ(gpu->sequence, 6u);
@@ -280,6 +289,30 @@ TEST(GuestGpuRecoveryFault, CopyFailureCpuProgressAndGpuReturnShareCredits) {
   EXPECT_FALSE(pictures.Release(kOwner, cpu->token));
   EXPECT_TRUE(pictures.Release(kOwner, gpu->token));
   EXPECT_FALSE(pictures.Release(kOwner, gpu->token));
+}
+TEST(GuestGpuRecoveryFault, RefereeRetiresProducerEligibilityWithoutReturningStorageCredit) {
+  for (bool close : {false, true}) {
+    auto referee = std::make_shared<ViewReferee>(kOwner.view);
+    stream::PicturePools pictures(referee);
+    ASSERT_TRUE(pictures.Configure(1, 16));
+    constexpr char pixels[] = "cpu-frame-after!";
+    auto frame = pictures.CaptureCpu(kOwner, 1, 0, 2, 2, pixels, 1, {}, 0);
+    ASSERT_TRUE(frame);
+    const int handle = pictures.CpuHandle(frame->token);
+    if (close) referee->BeginClose();
+    else referee->Advance(kOwner, 2);
+    unsigned announced = 0;
+    EXPECT_FALSE(pictures.Publish(kOwner, frame->token, [&] { ++announced; }));
+    EXPECT_FALSE(pictures.CaptureCpu(kOwner, 2, 0, 2, 2, pixels, 2, {}, 0));
+    EXPECT_EQ(handle, pictures.CpuHandle(frame->token));
+    EXPECT_TRUE(pictures.Release(kOwner, frame->token));
+    EXPECT_FALSE(pictures.Release(kOwner, frame->token));
+    auto fresh = pictures.CaptureCpu(kOwner, 2, 0, 2, 2, pixels, 3, {}, 0);
+    EXPECT_EQ(!close, fresh.has_value());
+    if (fresh) pictures.Drop(kOwner, fresh->token);
+    EXPECT_EQ(0u, announced);
+    pictures.Retire();
+  }
 }
 TEST(GuestGpuPool, SurfaceSequencesAreIndependentAndInvalidConfigurationRefuses) {
   Fixture f; GpuPool pool(std::move(f.copier)); EXPECT_FALSE(pool.Configure(0, 16));
@@ -315,7 +348,18 @@ TEST(GuestGpuSync, EveryConsumerFenceRetainsResourcesWithoutBlockingFinalRelease
   }
   EXPECT_NE(-1, fcntl(raw, F_GETFD));
   const uint64_t signal = 1; ASSERT_EQ(8, write(a.get(), &signal, 8));
-  { std::unique_lock lock(mutex); EXPECT_FALSE(cv.wait_for(lock, std::chrono::milliseconds(30), [&] { return done; })); }
+  bool processed = false;
+  std::vector<base::ScopedFD> marker;
+  marker.emplace_back(eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK));
+  queue.Retire({}, std::move(marker), [&](bool ok) {
+    EXPECT_TRUE(ok);
+    std::lock_guard lock(mutex); processed = true; cv.notify_one();
+  });
+  {
+    std::unique_lock lock(mutex);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return processed; }));
+    EXPECT_FALSE(done);  // The worker passed the original lease with only a signalled.
+  }
   EXPECT_NE(-1, fcntl(raw, F_GETFD)); ASSERT_EQ(8, write(b.get(), &signal, 8));
   { std::unique_lock lock(mutex); ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return done; })); }
   EXPECT_TRUE(success); EXPECT_EQ(-1, fcntl(raw, F_GETFD));

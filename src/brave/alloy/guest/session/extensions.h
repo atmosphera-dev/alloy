@@ -12,11 +12,14 @@
 #include "brave/alloy/guest/stream/interaction.h"
 
 namespace alloy::guest {
+class ViewReferee;
 inline constexpr char kGuardedInputOperation[] = "target-input";
+inline constexpr char kGuardedPublicationOperation[] = "complete-publication-ui";
 inline bool IsViewWork(Feature feature, std::string_view operation) {
   return (feature == Feature::kStream && (operation == "input" ||
       operation == kGuardedInputOperation || operation == "presentation-timing")) ||
-      (feature == Feature::kIntegration && operation == "complete-ui");
+      (feature == Feature::kIntegration && (operation == "complete-ui" ||
+          operation == kGuardedPublicationOperation));
 }
 // One internal route for all extension owners. Public typed adapters receive
 // callbacks; they do not know or reach into the session implementation.
@@ -57,6 +60,7 @@ struct ExtensionEndpoint {
       std::function<std::shared_ptr<ExtensionClientState>()>)> shared_state;
   std::function<uint64_t(Feature, Owner, std::string, stream::InteractionData,
       std::shared_ptr<const base::ScopedFD>)> transient_interact;
+  std::function<std::shared_ptr<ViewReferee>()> referee;
 };
 
 struct ExtensionRequest {

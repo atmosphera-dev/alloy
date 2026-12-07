@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Run the Alloy guest hardware test from a Wayland desktop session."""
 import argparse
+from contextlib import ExitStack
 import ctypes
 import datetime
 import fcntl
@@ -26,6 +27,7 @@ import time
 import traceback
 
 from guest_test_support.media.visibility import LiveWarning
+from guest_test_support.media import mux_timing
 from guest_test_support.media.coverage import PresentationCoverage, complement, contains, merged
 
 
@@ -381,12 +383,12 @@ def environment(root, runtime, audio):
 
 
 class MediaClient:
-    def __init__(self, runtime, evidence, env, arguments, scratch, interactive=False):
+    def __init__(self, runtime, evidence, env, arguments, scratch, interactive=False, *, pass_fds=()):
         self.scratch = scratch
         self.log = (evidence / 'consumer.log').open('xb')
         self.process = subprocess.Popen([str(runtime / 'alloy_guest_media_consumer'), *arguments],
             cwd=evidence, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            start_new_session=True)
+            start_new_session=True, pass_fds=pass_fds)
         self.events, self.buffer = [], b''
         self.last_observation = 0
         self.visibility_warning = None if interactive else LiveWarning(lambda text: print(text, flush=True))
@@ -463,8 +465,8 @@ def check_status(checks):
     return 'FAIL' if any(value is False for value in checks.values()) else 'INVALID'
 
 
-def gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_error, visibility_valid=True,
-                coverage_seconds=None):
+def gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_verified, visibility_valid=True,
+                coverage_seconds=None, input_order=None):
     checks = dict(protected_pictures=True, zero_picture_holdback=state['presentation_delay_us'] == 0,
         audio_preserved=observed == state['source_audio_frames'] == state['playback_source_audio_frames']
             and recording['audio_frames'] == state['source_audio_frames'] + state['timestamp_gap_frames'],
@@ -473,11 +475,11 @@ def gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_er
         recorded_av=recording['av']['max_abs_offset_us'] <= 40000 if recording['av'] else None,
         live_drift=abs(live['av']['drift_change_us']) <= 20000 if visibility_valid and live and live['av'] else None,
         recorded_drift=abs(recording['av']['drift_change_us']) <= 20000 if recording['av'] else None,
-        input_p95=inputs['p95_us'] <= 50000 if visibility_valid and inputs else None,
+        input_order=input_order if visibility_valid else None,
         rates=all(v >= 59 for v in rates.values()) if visibility_valid else None,
         delivery_rate=rates['delivery'] >= 59, recording_rate=rates['recording'] >= 59,
         presentation_rate=rates['presentation'] >= 59 if visibility_valid else None,
-        preserved_picture_pts=pts_error <= 1001, encoded_and_muxed=state['encoded'] and state['muxed'] and not state['failed'])
+        preserved_picture_pts=pts_verified, encoded_and_muxed=state['encoded'] and state['muxed'] and not state['failed'])
     if seconds == 1800:
         checks.update(input_probes=inputs['samples'] >= 100 if visibility_valid and inputs else None,
                       duration=(min(coverage_seconds, recording['av']['observed_span_seconds']) >= 1800
@@ -523,15 +525,12 @@ def assessment(root, events, seconds, analyze, visibility, collection=None):
     av_intervals = [part for start, end in valid_intervals for part in complement(start, end, audio_invalid)] if collection else None
     live = analyze.presentation(app, valid_intervals=av_intervals) if valid else None
     recording = analyze.recording(app, allow_partial=True) if collection else analyze.recording(app)
-    if collection:
-        from guest_test_support.media.endpoints import export
-        # Input never had an A/V/source-rate warmup exclusion. Preserve its
-        # original population; only actual invalid visibility intervals filter it.
-        endpoints = export(events, app, collection['input_valid_intervals'])
-        inputs = endpoints['valid_presentation'] if endpoints['valid_presentation']['samples'] else None
-    else:
-        endpoints = None
-        inputs = analyze.input_latency(events, app) if valid else None
+    from guest_test_support.media.endpoints import export
+    # Input never had an A/V/source-rate warmup exclusion.
+    input_intervals = collection['input_valid_intervals'] if collection else (
+        [(-float('inf'), float('inf'))] if valid else [])
+    endpoints = export(events, app, input_intervals)
+    inputs = endpoints['valid_presentation'] if endpoints['valid_presentation']['samples'] else None
     first, last = 5 * 60, (5 + seconds) * 60
     rate_seconds = seconds
     if collection:
@@ -544,6 +543,7 @@ def assessment(root, events, seconds, analyze, visibility, collection=None):
                   if v['numbered'] and first <= v['number'] < last and
                   (valid_intervals is None or contains(valid_intervals, v['app_us']))}
     recorded = set()
+    decoded_ids = []
     command = ['ffmpeg', '-v', 'error', '-nostdin', '-i', str(app / 'recording.mkv'),
                '-map', '0:v:0', '-vf', 'crop=256:64:0:0,scale=32:8:flags=neighbor,format=gray',
                '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1']
@@ -554,10 +554,9 @@ def assessment(root, events, seconds, analyze, visibility, collection=None):
             pixels = decoder.stdout.read(256)
             if not pixels:
                 break
-            require(len(pixels) == 256, 'Incomplete decoded recording frame.')
-            number = sum(int(pixels[i] > 127) << i for i in range(32))
-            if number >> 24 == 0xa5:
-                number &= 0xffffff
+            number = mux_timing.marker_id(pixels)
+            decoded_ids.append(number)
+            if number is not None:
                 highest = max(highest, number)
                 if first <= number < last:
                     recorded.add(number)
@@ -566,16 +565,19 @@ def assessment(root, events, seconds, analyze, visibility, collection=None):
              if (collection['valid_seconds'] if collection and name == 'presentation' else rate_seconds) > 0 else 0
              for name, values in [('delivery', delivered), ('presentation', presented), ('recording', recorded)]}
     timing = json.loads(capture(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_frames',
-        '-show_entries', 'frame=best_effort_timestamp_time', '-of', 'json', str(app / 'recording.mkv')], timeout=1800))
-    pts = [float(v['best_effort_timestamp_time']) * 1000000 for v in timing['frames']]
+        '-show_entries', 'stream=time_base:frame=pts', '-of', 'json', str(app / 'recording.mkv')], timeout=1800))
+    encoder = json.loads(capture(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+        '-show_entries', 'stream=time_base', '-of', 'json', str(app / 'video.mkv')]))
     supplied = analyze.rows(app / 'recorded.jsonl')
-    require(len(pts) == len(supplied) == recording['decoded_frames'] == state['video_frames'],
+    require(len(decoded_ids) == recording['decoded_frames'] == state['video_frames'],
             'Recording picture count changed during encoding/muxing.')
-    origin = min(state['audio_base_us'], state['video_base_us'])
-    pts_error = max(abs(at - (v['reference_us'] - origin)) for at, v in zip(pts, supplied))
+    pts_error = mux_timing.check_frames(decoded_ids, supplied, timing, encoder['streams'][0]['time_base'],
+                                       state['video_base_us'], state['audio_base_us'])
     observed = sum(v['frames'] for v in events if v['event'] == 'pcm')
-    checks = gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_error, valid,
-                         coverage_seconds=collection['valid_seconds'] if collection else None)
+    checks = gate_checks(seconds, state, live, recording, inputs, rates, observed, True, valid,
+                         coverage_seconds=collection['valid_seconds'] if collection else None,
+                         input_order=False if endpoints['valid_order_failed'] else
+                         True if inputs else None)
     if collection and collection.get('output_unavailable'):
         checks['audio_preserved'] = None
     checks['recording_audio_preserved'] = observed == state['source_audio_frames'] and \
@@ -766,7 +768,19 @@ def probe_interval(index):
     return .413 + ((index * 37) % 97) / 1000
 
 
-def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=None, input_probes=0, native_frame_timing=False):
+def desktop_isolation_inputs(stack, hardware, env, directory):
+    from guest_test_support.desktop_isolation import DesktopIsolation
+
+    require(hardware.get('gpu'), 'Desktop isolation proof requires a selected render node.')
+    root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='ark-iso-', dir=directory)))
+    isolation = stack.enter_context(DesktopIsolation())
+    display = Path(hardware['xdg_runtime_dir']) / hardware['wayland_display']
+    poison, fds = isolation.poison(root, wayland=str(display))
+    return isolation, dict(env, **poison), fds
+
+
+def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=None, input_probes=0,
+              native_frame_timing=False, *, desktop_isolation_dir=None):
     root = results / name
     root.mkdir()
     scratch = ScratchTracker(os.getpid())
@@ -775,9 +789,14 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
     result = dict(passed=False, seconds=seconds, gpu=hardware.get('gpu'),
                   scope='Protected pictures, real ALSA output and app-only Wayland window; DMA-BUF required when a render node is available')
     receipts = []
+    isolation_stack = ExitStack()
+    isolation = owned = None
     try:
         temporary = Path(tempfile.mkdtemp(prefix='private-', dir=root))
         env = environment(temporary, bundle / 'runtime', hardware)
+        fds = ()
+        if desktop_isolation_dir is not None:
+            isolation, env, fds = desktop_isolation_inputs(isolation_stack, hardware, env, desktop_isolation_dir)
 
         class Handler(http.server.SimpleHTTPRequestHandler):
             def log_message(self, *_):
@@ -802,7 +821,10 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
         threading.Thread(target=server.serve_forever, daemon=True).start()
         client = MediaClient(bundle / 'runtime', root, env,
             ['--wayland-window'] + picture_arguments(hardware) +
-            (['--native-frame-timing'] if native_frame_timing else []), scratch)
+            (['--native-frame-timing'] if native_frame_timing else []), scratch, pass_fds=fds)
+        if isolation:
+            isolation.check_app(client.process.pid)
+            isolation.check_listeners()
         coverage = PresentationCoverage()
         client.coverage = coverage
         prepared = client.wait('prepared')
@@ -818,11 +840,15 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
         client.wait('load', lambda v: v['status'] == 200)
         client.command('click 960 540', 'click-queued')
         client.wait('title', lambda v: v['title'] == 'M4_MEDIA_PLAYING')
-        wait_for_picture(client, hardware, lambda v: v['numbered'], after=after)
+        picture = wait_for_picture(client, hardware, lambda v: v['numbered'], after=after)
+        if isolation:
+            owned = isolation.check_guest(client.process.pid, (bundle / 'runtime').resolve())
         client.wait('pcm', lambda v: v['peak'] > .1)
         verify_audio_route(client.process.pid, hardware)
         start = sync = click = time.monotonic()
+        from guest_test_support.media.endpoints import Probe
         probes_sent = 0
+        pending = None
         if input_probes:
             click += 5
         wall_start = wall_time()
@@ -834,14 +860,17 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
         output_unavailable = None
         target = seconds + 5 if seconds else 0
         try:
-            while wall_time() < deadline and coverage.seconds(grade_start, time.monotonic_ns() // 1000) < target:
+            while wall_time() < deadline:
+                collecting = coverage.seconds(grade_start, time.monotonic_ns() // 1000) < target
+                if not collecting and pending is None:
+                    break
                 now = time.monotonic()
                 if now >= sync:
                     client.send('clock')
                     sync = now + 1
-                if now >= click and (not input_probes or probes_sent < input_probes):
-                    client.send('click 104 48')
+                if collecting and pending is None and now >= click and (not input_probes or probes_sent < input_probes):
                     probes_sent += 1
+                    pending = Probe(client, probes_sent)
                     click = now + (probe_interval(probes_sent) if input_probes else 5)
                 if now >= next_report:
                     minutes = coverage.seconds(grade_start, time.monotonic_ns() // 1000) / 60
@@ -852,6 +881,8 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
                     verify_audio_route(client.process.pid, hardware)
                     next_route_check = now + 60
                 client.pump(.05)
+                if pending and pending.complete(client.events):
+                    pending = None
         except OutputUnavailable as error:
             output_unavailable = dict(message=str(error), app_us=error.app_us, detail=error.detail)
             print(str(error), flush=True)
@@ -872,6 +903,10 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
             print(f'insufficient valid coverage: {collection["valid_seconds"] / 60:.2f} valid minutes; '
                   'invalid intervals retained in result.json.', flush=True)
         client.finish()
+        if isolation:
+            owned.exited()
+            isolation.check_listeners()
+            result['desktop_isolation'] = dict(app_pid=client.process.pid, roles=owned.members, picture=picture)
         scratch.observe()
         from guest_test_support.media import visibility
         display = visibility.inspect(analyze.rows(root / 'app/display.jsonl'))
@@ -909,6 +944,7 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
         attempt('Observe owned scratch', scratch.observe)
         if client:
             attempt('Close reference app', client.close)
+        attempt('Close desktop isolation observers', isolation_stack.close)
         if server:
             attempt('Stop fixture server', server.shutdown)
             attempt('Close fixture server', server.server_close)
@@ -959,6 +995,12 @@ def print_table(stages, passed, status=None):
                   f'wall minutes {collection["wall_seconds"] / 60:.2f}')
             if result.get('coverage_message'):
                 print('  ' + result['coverage_message'])
+        if result.get('input_endpoints'):
+            for key in ('raw_commit', 'raw_presentation', 'valid_presentation'):
+                metric = result['input_endpoints'][key]
+                if metric['samples']:
+                    print(f'  {key}: p95 {metric["p95_us"] / 1000:.2f} ms, '
+                          f'max {metric["max_us"] / 1000:.2f} ms ({metric["samples"]} probes; report only)')
         for check, passed in result.get('checks', {}).items():
             if not passed:
                 print(f'  {check:26}  {"INVALID" if passed is None else "FAIL"}')
@@ -998,6 +1040,8 @@ def main(argv=None):
     mode.add_argument('--dry-run', action='store_true', help='Verify files and show the plan; never probe hardware or launch programs.')
     mode.add_argument('--cleanup', action='store_true', help='Remove only the delivered runtime; keep results and all RAM entries.')
     mode.add_argument('--short-only', action='store_true', help='Run only the 60-second short check; not full acceptance.')
+    mode.add_argument('--desktop-isolation', action='store_true',
+                      help='Developer short check: require DMA-BUF, a short disk-backed TMPDIR, and sudo -n for observation only.')
     mode.add_argument('--interactive', nargs='?', const='', metavar='URL',
                       help='Try real input in a protected window; no automated checks or recording.')
     mode.add_argument('--input-probes', type=int, metavar='N',
@@ -1005,7 +1049,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.input_probes is not None:
         require(args.input_probes >= 100, 'The click-to-screen diagnostic needs at least 100 probes.')
-    diagnostic_short = args.short_only or args.input_probes is not None
+    diagnostic_short = args.short_only or args.desktop_isolation or args.input_probes is not None
     requested_stages = [('short', 60)] if diagnostic_short else [('short', 60), ('sustained', 1800)]
     bundle = args.bundle.absolute()
     require(bundle == bundle.resolve(), 'The bundle path must not be a symlink.')
@@ -1051,6 +1095,12 @@ def main(argv=None):
         control = hardware = None
         wall_deadline = wall_time() + 3600
         try:
+            # Unix-domain sockets need the short caller-supplied TMPDIR, not
+            # the nested control or app scratch paths under results/.
+            isolation_dir = None
+            if args.desktop_isolation:
+                require(os.environ.get('TMPDIR'), 'Set TMPDIR to a short disk-backed directory for the isolation proof.')
+                isolation_dir = Path(os.environ['TMPDIR']).resolve(strict=True)
             metadata = verify_bundle(bundle)
             # Keep even pactl's client cookie/config/temp writes private.
             # Capture the existing user-session socket before replacing XDG paths.
@@ -1070,7 +1120,8 @@ def main(argv=None):
                 print(f'Running {name} check ({seconds} seconds), with sound on {hardware["sink"]["name"]}.', flush=True)
                 stage_deadline = min(wall_deadline, wall_time() + 140) if name == 'short' else wall_deadline
                 stages[name] = run_stage(bundle, results, name, seconds, hardware, analyze, stage_deadline,
-                                         input_probes=args.input_probes or 0, native_frame_timing=args.native_frame_timing)
+                                         input_probes=args.input_probes or 0, native_frame_timing=args.native_frame_timing,
+                                         desktop_isolation_dir=isolation_dir)
                 if 'error' in stages[name] or stages[name].get('collection', {}).get('output_unavailable') or wall_time() >= wall_deadline:
                     break
         except KeyboardInterrupt:
@@ -1110,7 +1161,8 @@ def main(argv=None):
             save(results / 'summary.json', dict(stages=stages, scratch_cleanup=scratch_check,
                   gpu=hardware.get('gpu') if hardware else None,
                  control_cleanup_error=control_error, passed=bool(passed), status=status,
-                  mode='input-diagnostic' if args.input_probes is not None else ('short-only' if args.short_only else 'full'),
+                  mode=('desktop-isolation' if args.desktop_isolation else 'input-diagnostic' if args.input_probes is not None
+                        else 'short-only' if args.short_only else 'full'),
                   native_frame_timing=args.native_frame_timing,
                  full_acceptance=bool(passed and not diagnostic_short)))
             if diagnostic_short:

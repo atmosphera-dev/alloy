@@ -87,21 +87,5 @@ class PresentationTimingModel {
   std::deque<uint64_t> costs_;
   std::optional<FramePhase> phase_;
 };
-// One outstanding operation plus the newest unsent copied sample. No lease or
-// callback is retained in this mailbox; the endpoint owns call cancellation.
-template <class Sample> class TimingMailbox {
- public:
-  std::optional<Sample> Put(Sample sample) {
-    if (in_flight_) { latest_ = std::move(sample); return {}; }
-    in_flight_ = true; return sample;
-  }
-  std::optional<Sample> Complete() {
-    auto result = std::move(latest_); latest_.reset(); in_flight_ = result.has_value(); return result;
-  }
-  void Reset() { latest_.reset(); in_flight_ = false; }
- private:
-  bool in_flight_ = false;
-  std::optional<Sample> latest_;
-};
 }  // namespace alloy::guest::stream
 #endif

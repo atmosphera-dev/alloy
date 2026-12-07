@@ -37,4 +37,5 @@ cleanup. Do not force-kill the terminal while it is finalizing. Results remain
 under `$XDG_STATE_HOME/alloy-guest-test/results/` (by default
 `~/.local/state/alloy-guest-test/results/`). Each stage includes every input probe with
 commit and physical presentation endpoints, identities and invalid/missing flags.
-Thresholds and the physical-presentation input gate are unchanged.
+Probes check the order from accepted dispatch to the matching changed frame,
+commit and presented feedback. Click latency is reported, not graded.

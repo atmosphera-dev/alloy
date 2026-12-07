@@ -4,6 +4,7 @@
 #define BRAVE_ALLOY_GUEST_INTEGRATION_NATIVE_REQUESTS_H_
 
 #include "base/memory/weak_ptr.h"
+#include "base/task/single_thread_task_runner.h"
 #include "brave/alloy/guest/integration/request_owner.h"
 #include "brave/alloy/guest/providers.h"
 #include "brave/alloy/guest/stream/interaction.h"
@@ -18,10 +19,12 @@ class NativeRequests : public content::WebContentsObserver {
   using Event = std::function<void(Owner, std::string, std::string)>;
   using Owns = std::function<bool(Owner)>;
   using UiDispatch = std::function<void(Owner, const stream::InteractionData&,
-                                         std::function<void(std::string)>)>;
+                                         std::function<void(std::string)>, DeliveryCheck)>;
   NativeRequests(Owner owner, Event event, Owns owns,
                    std::function<uint64_t()> clock,
-                   std::function<uint64_t()> generation, UiDispatch ui);
+                    std::function<uint64_t()> generation, UiDispatch ui,
+                    std::shared_ptr<ViewReferee> referee,
+                    scoped_refptr<base::SingleThreadTaskRunner> deadline_runner = {});
   ~NativeRequests() override;
   void Bind(content::WebContents* contents);
   void SetOwner(Owner owner);
@@ -42,12 +45,19 @@ class NativeRequests : public content::WebContentsObserver {
   base::RepeatingCallback<bool()> Capture(content::RenderFrameHost* original,
       bool document_only, base::OnceClosure retired = {}, int64_t download_navigation = 0);
   std::vector<base::OnceClosure> TakeRetiredCaptures();
+  struct PendingAction;
+  std::shared_ptr<PendingAction> AdmitAction(Owner owner, stream::InteractionData action,
+                                            ProviderReply reply);
+  static void FinishAction(std::shared_ptr<PendingAction> action, std::string outcome);
+  std::vector<std::weak_ptr<PendingAction>> pending_actions_;
   Owner owner_;
   const Event event_;
   const Owns owns_;
   const std::function<uint64_t()> clock_;
   const std::function<uint64_t()> generation_;
   const UiDispatch ui_;
+  const std::shared_ptr<ViewReferee> referee_;
+  const scoped_refptr<base::SingleThreadTaskRunner> deadline_runner_;
   bool attached_ = false;
   bool closed_ = false;
   RequestOwner requests_;

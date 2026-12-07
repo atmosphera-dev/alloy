@@ -1,0 +1,232 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "brave/alloy/guest/session/view_referee.h"
+
+#include "testing/gtest/include/gtest/gtest.h"
+
+namespace alloy::guest {
+namespace {
+constexpr Owner kOwner{1, 2, 3, 4};
+constexpr ViewReferee::Kind kKinds[] = {
+    ViewReferee::Kind::kInteraction, ViewReferee::Kind::kHeldTouch,
+    ViewReferee::Kind::kMouseCapture, ViewReferee::Kind::kPublication,
+    ViewReferee::Kind::kFrame, ViewReferee::Kind::kLease,
+    ViewReferee::Kind::kTiming, ViewReferee::Kind::kCpuObservation};
+using Outcome = ViewReferee::Outcome;
+
+TEST(GuestViewReferee, EveryKindHasOneWinnerAcrossCloseAndSwitch) {
+  for (auto kind : kKinds) for (bool close : {false, true})
+      for (bool resolve_first : {false, true}) {
+    SCOPED_TRACE(static_cast<int>(kind));
+    SCOPED_TRACE(close);
+    SCOPED_TRACE(resolve_first);
+    ViewReferee referee(kOwner.view);
+    std::vector<Outcome> outcomes;
+    const auto ticket = referee.Admit({kOwner, 5, kind, 7},
+        [&](Outcome outcome) { outcomes.push_back(outcome); });
+    ASSERT_NE(0u, ticket);
+    EXPECT_TRUE(referee.Pending(ticket));
+    EXPECT_EQ(0u, referee.Admit({kOwner, 5, kind, 7}, {}));
+    if (resolve_first) EXPECT_TRUE(referee.Resolve(ticket, Outcome::kDelivered));
+    if (close) referee.BeginClose();
+    else referee.Advance(kOwner, 6);
+    EXPECT_FALSE(referee.Resolve(ticket, Outcome::kDelivered));
+    EXPECT_FALSE(referee.Resolve(ticket, Outcome::kFailed));
+    EXPECT_FALSE(referee.Pending(ticket));
+    ASSERT_EQ(1u, outcomes.size());
+    EXPECT_EQ(resolve_first ? Outcome::kDelivered : Outcome::kRetired, outcomes[0]);
+    if (close) EXPECT_EQ(0u, referee.Admit({kOwner, 6, kind, 8}, {}));
+  }
+}
+TEST(GuestViewReferee, AdvanceRetainsOnlyTheExactCurrentOwnerAndEpoch) {
+  ViewReferee referee(kOwner.view);
+  auto replacement = kOwner; ++replacement.document;
+  unsigned retired = 0, delivered = 0;
+  for (auto owner : {kOwner, replacement}) for (uint64_t epoch : {5u, 6u}) {
+    referee.Admit({owner, epoch, ViewReferee::Kind::kFrame, epoch},
+        [&](Outcome outcome) {
+          if (outcome == Outcome::kRetired) ++retired;
+          else ++delivered;
+        });
+  }
+  EXPECT_EQ(0u, referee.Admit({Owner{9}, 6, ViewReferee::Kind::kFrame, 7}, {}));
+  referee.Advance(replacement, 6);
+  EXPECT_EQ(3u, retired);
+  referee.BeginClose();
+  EXPECT_EQ(4u, retired);
+  EXPECT_EQ(0u, delivered);
+}
+TEST(GuestViewReferee, FrameAndLeaseAdmissionIsAtomicAgainstRetirementAndFailure) {
+  ViewReferee referee(kOwner.view);
+  const ViewReferee::Key frame{kOwner, 5, ViewReferee::Kind::kFrame, 1};
+  const ViewReferee::Key lease{kOwner, 5, ViewReferee::Kind::kLease, 1};
+  std::vector<Outcome> frames, leases;
+  auto frame_effect = [&](Outcome outcome) { frames.push_back(outcome); };
+  auto lease_effect = [&](Outcome outcome) { leases.push_back(outcome); };
+  // A failed second admission must leave no first ticket to retire or deliver.
+  auto invalid = frame; invalid.owner.view = 9;
+  EXPECT_EQ((std::pair<ViewReferee::Ticket, ViewReferee::Ticket>{}),
+      referee.AdmitPair(lease, lease_effect, invalid, frame_effect));
+  auto pair = referee.AdmitPair(lease, lease_effect, frame, frame_effect);
+  ASSERT_NE(0u, pair.first);
+  ASSERT_NE(0u, pair.second);
+  EXPECT_TRUE(referee.Resolve(pair.second, Outcome::kDelivered));
+  referee.Advance(kOwner, 6);
+  EXPECT_EQ((std::vector<Outcome>{Outcome::kDelivered}), frames);
+  EXPECT_EQ((std::vector<Outcome>{Outcome::kRetired}), leases);
+  referee.BeginClose();
+  EXPECT_EQ((std::pair<ViewReferee::Ticket, ViewReferee::Ticket>{}),
+      referee.AdmitPair(lease, lease_effect, frame, frame_effect));
+  EXPECT_EQ(1u, frames.size());
+  EXPECT_EQ(1u, leases.size());
+}
+TEST(GuestViewReferee, CommitAndCancellationKeepTheFirstOutcomeAcrossReentry) {
+  for (bool cancel_first : {false, true}) for (bool admitted : {false, true}) {
+    ViewReferee referee(kOwner.view);
+    std::vector<Outcome> outcomes;
+    unsigned native = 0;
+    auto ticket = referee.Admit({kOwner, 5, ViewReferee::Kind::kPublication, 7},
+        [&](Outcome outcome) {
+          outcomes.push_back(outcome);
+          referee.BeginClose();
+          EXPECT_FALSE(referee.Resolve(1, Outcome::kFailed));
+        });
+    if (cancel_first) EXPECT_TRUE(referee.Resolve(ticket, Outcome::kCancelled));
+    EXPECT_EQ(!cancel_first && admitted, referee.Commit(ticket, [=] { return admitted; }, [&] {
+      ++native;
+      // Closing inside the native call cannot change its claimed outcome.
+      referee.BeginClose();
+      EXPECT_FALSE(referee.Resolve(ticket, Outcome::kCancelled));
+    }));
+    EXPECT_EQ(!cancel_first && admitted ? 1u : 0u, native);
+    ASSERT_EQ(1u, outcomes.size());
+    EXPECT_EQ(cancel_first ? Outcome::kCancelled :
+        admitted ? Outcome::kDelivered : Outcome::kRetired, outcomes[0]);
+  }
+}
+TEST(GuestViewReferee, ReentrantNativeCloseAndSwitchBoundariesFollowAllClaimedEffects) {
+  ViewReferee referee(kOwner.view);
+  std::vector<std::string> events;
+  const auto ticket = referee.Admit({kOwner, 5, ViewReferee::Kind::kInteraction, 1},
+      [&](Outcome) { events.push_back("receipt"); });
+  EXPECT_TRUE(referee.Commit(ticket, {}, [&] {
+    events.push_back("native");
+    referee.Advance(kOwner, 6);
+    referee.Boundary([&] {
+      events.push_back("configured");
+      referee.Boundary([&] { events.push_back("nested"); });
+    });
+    referee.BeginClose();
+    referee.Boundary([&] { events.push_back("closed"); });
+    EXPECT_EQ((std::vector<std::string>{"native"}), events);
+  }));
+  EXPECT_EQ((std::vector<std::string>{"native", "receipt", "configured", "closed", "nested"}), events);
+  referee.Boundary([&] { events.push_back("immediate"); });
+  EXPECT_EQ("immediate", events.back());
+}
+TEST(GuestViewReferee, TerminalDrainPreservesNativeResultsAndOrdersMissingReceipts) {
+  for (bool peer_closed : {false, true}) {
+    ViewReferee referee(kOwner.view);
+    std::vector<ViewReferee::Action> delivered;
+    for (uint64_t id : {1u, 2u}) {
+      stream::InteractionData input{id, kOwner.document, 5, 0, 7, 0, "app", "key", {}, "{}"};
+      ASSERT_TRUE(referee.AdmitInteraction(Feature::kStream, kOwner, input,
+          [&](ViewReferee::Action action) { delivered.push_back(std::move(action)); }));
+      if (id == 2) {
+        input.outcome = "accepted"; input.dispatch_us = 42;
+        EXPECT_EQ(ViewReferee::Receipt::kPending,
+            referee.ResolveInteraction(Feature::kStream, kOwner, input));
+      }
+    }
+    referee.BeginClose(true);
+    EXPECT_FALSE(referee.CompleteInteraction(1, ProviderResult::kCancelled, 17, kOwner));
+    EXPECT_TRUE(delivered.empty());
+    EXPECT_FALSE(referee.NextInteraction());
+    referee.EndDrain(peer_closed);
+    ASSERT_EQ(2u, delivered.size());
+    EXPECT_EQ(peer_closed ? "retired" : "cancelled-unobserved", delivered[0].input.outcome);
+    EXPECT_EQ("accepted", delivered[1].input.outcome);
+    EXPECT_EQ(42u, delivered[1].input.dispatch_us);
+    referee.EndDrain(peer_closed);
+    EXPECT_EQ(2u, delivered.size());
+  }
+}
+TEST(GuestViewReferee, LiveTransportCancellationCannotStrandOrderedReceipts) {
+  ViewReferee referee(kOwner.view);
+  std::vector<ViewReferee::Action> delivered;
+  const auto deliver = [&](ViewReferee::Action action) { delivered.push_back(std::move(action)); };
+  auto current = kOwner;
+  ++current.document;
+  stream::InteractionData stale{1, kOwner.document, 5, 0, 7, 0, "agent", "ax", {}, "{}"};
+  stream::InteractionData live{2, current.document, 6, 0, 9, 0, "app", "key", {}, "{}"};
+  ASSERT_TRUE(referee.AdmitInteraction(Feature::kAccessibility, kOwner, stale, deliver));
+  ASSERT_TRUE(referee.AdmitInteraction(Feature::kStream, current, live, deliver));
+  EXPECT_FALSE(referee.CompleteInteraction(2, ProviderResult::kOk, 11, current));
+  live.outcome = "accepted";
+  live.dispatch_us = 42;
+  EXPECT_EQ(ViewReferee::Receipt::kPending, referee.ResolveInteraction(Feature::kStream, current, live));
+  ASSERT_TRUE(referee.CompleteInteraction(1, ProviderResult::kCancelled, 17, current));
+  ASSERT_EQ(2u, delivered.size());
+  EXPECT_EQ(kOwner, delivered[0].owner);
+  EXPECT_EQ("retired", delivered[0].input.outcome);
+  EXPECT_EQ(0u, delivered[0].input.dispatch_us);
+  EXPECT_EQ("accepted", delivered[1].input.outcome);
+  EXPECT_EQ(42u, delivered[1].input.dispatch_us);
+  EXPECT_FALSE(referee.CompleteInteraction(1, ProviderResult::kCancelled, 18, current));
+  live.id = 3;
+  live.outcome.clear();
+  live.dispatch_us = 0;
+  ASSERT_TRUE(referee.AdmitInteraction(Feature::kStream, current, live, deliver));
+  ASSERT_TRUE(referee.CompleteInteraction(3, ProviderResult::kCancelled, 50, current));
+  ASSERT_EQ(3u, delivered.size());
+  EXPECT_EQ("cancelled-unobserved", delivered[2].input.outcome);
+  EXPECT_EQ(50u, delivered[2].input.dispatch_us);
+}
+TEST(GuestViewReferee, CpuObservationRequiresTheExactEligibleLiveEpochAndToken) {
+  ViewReferee referee(kOwner.view);
+  referee.ArmCpu(kOwner, 5, 9);
+  EXPECT_FALSE(referee.HasCpu(kOwner, 5, 9));
+  EXPECT_FALSE(referee.ObserveCpu(kOwner, 5, 9, 1));
+  EXPECT_TRUE(referee.CpuPicture(kOwner, 5, 9, 1));
+  EXPECT_FALSE(referee.CpuPicture(kOwner, 5, 9, 1));
+  EXPECT_FALSE(referee.ObserveCpu(kOwner, 5, 8, 1));
+  EXPECT_FALSE(referee.ObserveCpu(kOwner, 4, 9, 1));
+  auto other = kOwner; ++other.document;
+  EXPECT_FALSE(referee.ObserveCpu(other, 5, 9, 1));
+  referee.ForgetCpu(other, 1);
+  referee.ForgetCpu(kOwner, 1);
+  EXPECT_FALSE(referee.ObserveCpu(kOwner, 5, 9, 1));
+  EXPECT_TRUE(referee.CpuPicture(kOwner, 5, 9, 2));
+  EXPECT_TRUE(referee.ObserveCpu(kOwner, 5, 9, 2));
+  EXPECT_TRUE(referee.HasCpu(kOwner, 5, 9));
+  EXPECT_FALSE(referee.ObserveCpu(kOwner, 5, 9, 2));
+  referee.ArmCpu(kOwner, 5, 9);
+  EXPECT_TRUE(referee.HasCpu(kOwner, 5, 9));
+  referee.Advance(kOwner, 6);
+  EXPECT_FALSE(referee.HasCpu(kOwner, 5, 9));
+  referee.ArmCpu(kOwner, 6, 9);
+  EXPECT_FALSE(referee.ObserveCpu(kOwner, 6, 9, 2));
+  EXPECT_TRUE(referee.CpuPicture(kOwner, 6, 9, 3));
+  referee.ArmCpu(kOwner, 6, 10);
+  EXPECT_FALSE(referee.ObserveCpu(kOwner, 6, 9, 3));
+  EXPECT_TRUE(referee.CpuPicture(kOwner, 6, 10, 4));
+  referee.BeginClose();
+  referee.ArmCpu(kOwner, 6, 10);
+  EXPECT_FALSE(referee.ObserveCpu(kOwner, 6, 10, 4));
+  EXPECT_FALSE(referee.HasCpu(kOwner, 6, 10));
+}
+TEST(GuestViewReferee, RecoveryMembershipUsesEveryCurrentProducingViewsOwnObservation) {
+  ViewReferee a(1), b(2);
+  const Owner owner_b{2, 2, 3, 4};
+  a.ArmCpu(kOwner, 5, 9);
+  a.CpuPicture(kOwner, 5, 9, 1);
+  b.ArmCpu(owner_b, 5, 9);
+  a.BeginClose();
+  EXPECT_FALSE(a.ObserveCpu(kOwner, 5, 9, 1));
+  EXPECT_FALSE(b.HasCpu(owner_b, 5, 9));
+  EXPECT_TRUE(b.CpuPicture(owner_b, 5, 9, 1));
+  EXPECT_TRUE(b.ObserveCpu(owner_b, 5, 9, 1));
+  EXPECT_TRUE(b.HasCpu(owner_b, 5, 9));
+}
+}  // namespace
+}  // namespace alloy::guest

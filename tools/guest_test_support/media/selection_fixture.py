@@ -69,10 +69,7 @@ class SelectionFixture:
                 for fds in rights.values():
                     stack.callback(self.close_rights, fds)
                 while not self.stop.is_set():
-                    if self.held and self.release.is_set():
-                        for message in self.held:
-                            downstream.sendall(message)
-                        self.held.clear()
+                    self.release_publication(downstream)
                     ready, _, _ = select.select(list(buffers), [], [], .1)
                     for peer in ready:
                         # Neither modified message carries descriptors. Forward
@@ -110,6 +107,17 @@ class SelectionFixture:
             if self.closing.is_set() and isinstance(exc, (ConnectionResetError, BrokenPipeError)):
                 return
             self.failure = exc
+
+    def release_publication(self, downstream):
+        if not self.release.is_set():
+            return
+        for message in self.held:
+            downstream.sendall(message)
+        self.held.clear()
+        if self.mode in ('cancel-before-commit', 'cancel-after-commit') and self.callback and \
+                'publish-sync-done' in self.received and 'cancelled' not in self.received:
+            downstream.sendall(wire(self.selection, (8 << 16) | 2))
+            self.received.append('cancelled')
 
     @staticmethod
     def close_rights(fds):
@@ -152,7 +160,7 @@ class SelectionFixture:
                                 object_id == 1 and opcode == 1 and arg() == self.callback):
             if object_id == self.callback:
                 self.received.append('publish-sync-done')
-            if self.mode == 'retire' and not self.release.is_set():
+            if self.mode in ('retire', 'cancel-before-commit') and not self.release.is_set():
                 self.held.append(message)
                 return b''
         return message

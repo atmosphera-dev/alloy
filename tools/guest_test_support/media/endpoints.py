@@ -5,50 +5,79 @@ import json
 from .coverage import contains
 
 
+def trace(events, click, expected, end=float('inf')):
+    """Join the alternating pixel response to the accepted pointer-down and its actual presentation."""
+    start = click['capture_us']
+    receipt = next((row for row in events if row['event'] == 'interaction' and
+                    row.get('kind') == 'pointer' and row['id'] == click['id']), None)
+    frames, commits = {}, {}
+    if receipt and receipt['outcome'] == 'accepted' and click['id'] and receipt['dispatch_us'] and \
+            receipt['capture_us'] == start:
+        # Dispatch and frame capture share the guest clock; queue, picture
+        # ready, submission and presentation share the app clock.
+        for row in events:
+            if row['event'] == 'frame' and row.get('response') == expected and \
+                    (row['document'], row['generation']) == (receipt['document'], receipt['generation']) and \
+                    row['capture_us'] >= receipt['dispatch_us']:
+                frames[row['sequence']] = row
+        for index, row in enumerate(events):
+            frame = frames.get(row.get('picture_sequence'))
+            if row['event'] == 'surface-commit' and frame and \
+                    (row['document'], row['generation']) == (frame['document'], frame['generation']) and \
+                    start <= row['ready_app_us'] <= row['submitted_app_us'] <= row['app_us'] < end:
+                commits[row['commit']] = (index, row)
+    committed = next((row for _, row in commits.values() if row['source_update']), None)
+    presented = presented_commit = None
+    for index, row in enumerate(events):
+        if row['event'] != 'presentation-feedback' or row['commit'] not in commits:
+            continue
+        commit_index, commit = commits[row['commit']]
+        if commit_index < index and row['picture_sequence'] == commit['picture_sequence'] and \
+                row['submitted_app_us'] == commit['submitted_app_us'] and \
+                commit['submitted_app_us'] <= row['presented_app_us'] <= row['app_us'] < end:
+            presented, presented_commit = row, commit
+            break
+    return receipt, frames, committed, presented, presented_commit
+
+
+class Probe:
+    """Allow only one outstanding toggle, until matching feedback has arrived."""
+    def __init__(self, client, index):
+        self.after = len(client.events)
+        self.click = client.command('click 104 48', 'click-queued')
+        self.expected = index % 2 == 1
+
+    def complete(self, events):
+        return trace(events[self.after:], self.click, self.expected)[3] is not None
+
+
 def export(events, root, valid_intervals):
-    from .analyze import rows
-    clicks = [row for row in events if row['event'] == 'click-queued'][1:]
-    frames = {row['sequence']: row for row in events if row['event'] == 'frame'}
-    commits = [row for row in rows(root / 'display.jsonl') if row['event'] == 'surface-commit']
-    by_commit = {row['commit']: row for row in commits}
-    shown, previous = [], False
-    for row in rows(root / 'presented.jsonl'):
-        if row['response'] != previous:
-            shown.append(row)
-        previous = row['response']
-    receipts = {row['id']: row for row in events if row['event'] == 'interaction' and row.get('kind') == 'pointer'}
-    changes, previous = [], False
-    for frame in sorted(frames.values(), key=lambda row: row['sequence']):
-        if frame['response'] != previous:
-            changes.append(frame)
-        previous = frame['response']
+    clicks = [i for i, row in enumerate(events) if row['event'] == 'click-queued'][1:]
     probes = []
-    for i, click in enumerate(clicks):
+    for i, index in enumerate(clicks):
+        click = events[index]
         start = click['capture_us']
-        end = clicks[i + 1]['capture_us'] if i + 1 < len(clicks) else float('inf')
-        expected = i % 2 == 0
-        receipt = receipts.get(click['id'])
-        next_receipt = receipts.get(clicks[i + 1]['id']) if i + 1 < len(clicks) else None
-        change = next((frame for frame in changes if receipt and frame['capture_us'] >= receipt['dispatch_us'] and
-                       (not next_receipt or frame['capture_us'] < next_receipt['dispatch_us']) and
-                       frame['response'] == expected), None)
-        eligible = [row for row in commits if change and start <= row['submitted_app_us'] < end and
-                    row.get('picture_sequence', -1) >= change['sequence'] and
-                    frames.get(row.get('picture_sequence'), {}).get('response') == expected]
-        committed = min(eligible, key=lambda row: row['submitted_app_us']) if eligible else None
-        presented = next((row for row in shown if start <= row['app_us'] < end and row['response'] == expected), None)
-        presented_commit = by_commit.get(presented['commit']) if presented else None
+        stop = clicks[i + 1] if i + 1 < len(clicks) else len(events)
+        end = events[stop]['capture_us'] if stop < len(events) else float('inf')
+        # A fast receipt may reach stdout before click-queued. IDs and clocks,
+        # not the order of independent stdout writers, join those events.
+        begin = clicks[i - 1] + 1 if i else 0
+        receipt, frames, committed, presented, presented_commit = trace(
+            events[begin:stop], click, i % 2 == 0, end)
         probe = dict(probe=i + 1, click=click, pointer_down_receipt=receipt,
-            source_transition=change, first_response_commit=committed,
+            source_transition=min(frames.values(), key=lambda row: row['sequence'], default=None),
+            first_response_commit=committed,
             first_response_frame=frames.get(committed.get('picture_sequence')) if committed else None,
             first_physical_response=presented, commit_of_first_physical_response=presented_commit,
             first_presented_frame=frames.get(presented.get('picture_sequence')) if presented else None,
             input_to_commit_us=committed['submitted_app_us'] - start if committed else None,
             input_to_presented_picture_commit_us=presented_commit['submitted_app_us'] - start if presented_commit else None,
-            input_to_physical_presentation_us=presented['app_us'] - start if presented else None,
+            input_to_physical_presentation_us=presented['presented_app_us'] - start if presented else None,
+            ordered=presented is not None,
+            started_valid=contains(valid_intervals, start),
             missing_commit=committed is None, missing_presentation=presented is None,
             commit_valid=bool(committed and contains(valid_intervals, start, committed['submitted_app_us'])),
-            presentation_valid=bool(presented and contains(valid_intervals, start, presented['app_us'])))
+            presentation_valid=bool(presented and contains(valid_intervals, start, presented['presented_app_us'])))
         probes.append(probe)
 
     def summary(key, validity=None):
@@ -57,6 +86,8 @@ def export(events, root, valid_intervals):
                     max_us=max(values) if values else None, values=values)
     result = dict(probes=len(probes), missing_commit=sum(row['missing_commit'] for row in probes),
         missing_presentation=sum(row['missing_presentation'] for row in probes),
+        ordered_probes=sum(row['ordered'] for row in probes),
+        valid_order_failed=sum(row['started_valid'] and not row['ordered'] for row in probes),
         raw_commit=summary('input_to_commit_us'), raw_presentation=summary('input_to_physical_presentation_us'),
         valid_commit=summary('input_to_commit_us', 'commit_valid'),
         valid_presentation=summary('input_to_physical_presentation_us', 'presentation_valid'),

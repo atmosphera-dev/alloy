@@ -41,11 +41,14 @@ bool Pixels(int width, int height, double scale, gfx::Size* result) {
 View::View(Owner owner, int width, int height, StreamEvent event,
            SendResource resource, std::function<uint64_t()> clock,
            std::function<std::optional<uint64_t>(base::TimeTicks)> reference_clock,
-           std::string gpu_adapter, bool gpu_frames,
-           std::function<void()> gpu_pictures_lost,
-           std::function<void(bool)> picture_progress)
-     : owner_(owner), width_(width), height_(height), gpu_adapter_(std::move(gpu_adapter)),
-       gpu_frames_(gpu_frames), event_(std::move(event)),
+            std::string gpu_adapter, bool gpu_frames,
+            std::function<void()> gpu_pictures_lost,
+            std::function<void(bool)> picture_progress,
+            std::shared_ptr<ViewReferee> referee)
+     : owner_(owner), width_(width), height_(height),
+        referee_(referee ? std::move(referee) : std::make_shared<ViewReferee>(owner.view)),
+        pictures_(referee_), gpu_adapter_(std::move(gpu_adapter)), gpu_frames_(gpu_frames),
+        input_(referee_), event_(std::move(event)),
        resource_(std::move(resource)), clock_(std::move(clock)),
        reference_clock_(std::move(reference_clock)),
        gpu_pictures_lost_(std::move(gpu_pictures_lost)),
@@ -71,7 +74,7 @@ void View::SetOwner(Owner owner) {
   const bool replace_copier = gpu_frames_ && !gpu_capture_failed_ && started_ &&
       owner.generation != owner_.generation;
   if (owner.document != owner_.document) {
-    input_.ResetTouches(); popup_visible_ = false; popup_ = CefRect();
+    popup_visible_ = false; popup_ = CefRect();
   }
   owner_ = owner;
   if (replace_copier) {
@@ -91,15 +94,15 @@ bool View::AdvanceInputGeneration() {
   }
   ResetFrameClock();
   ++generation_;
-  // The allowance for captured motion belongs to the generation being
-  // retired. Do not wait for an app event addressed to the replacement.
-  input_.RetirePointer(browser_);
+  // Retire original native input before publishing replacement geometry.
+  // Held touch cancellation and capture loss clear state before CEF reentry.
+  referee_->Advance(owner_, generation_);
   return !retired_;
 }
 void View::Retire() {
   ResetFrameClock();
   retired_ = true;
-  input_.RetirePointer(browser_);
+  referee_->BeginClose();
   pictures_.Retire();
   browser_ = nullptr;
 }
@@ -130,22 +133,34 @@ bool View::ScreenPoint(int x, int y, int& screen_x, int& screen_y) const {
 }
 void View::Configured() {
   if (!started_ || retired_) return;
-  cpu_picture_sent_ = false;
+  if (cpu_epoch_ && !gpu_frames_) referee_->ArmCpu(owner_, generation_, cpu_epoch_);
   std::string payload;
   std::vector<std::string> fields{std::to_string(generation_), std::to_string(width_),
       std::to_string(height_), base::NumberToString(scale_)};
-  if (await_cpu_picture_) fields.push_back("observe-cpu");
+  if (cpu_epoch_ && !gpu_frames_) {
+    fields.push_back("observe-cpu");
+    fields.push_back(std::to_string(cpu_epoch_));
+  }
   PackFields(fields, &payload);
-  event_(owner_, "configured", std::move(payload));
+  referee_->Boundary([event = event_, owner = owner_, payload = std::move(payload)]() mutable {
+    event(owner, "configured", std::move(payload));
+  });
   if (browser_) browser_->GetHost()->Invalidate(PET_VIEW);
 }
 bool View::UseCpuPictures() {
   if (retired_ || !std::exchange(gpu_frames_, false)) return false;
   gpu_capture_failed_ = false;
-  await_cpu_picture_ = true;
   pictures_.UseCpu();
   if (AdvanceInputGeneration()) { Configured(); PopupState(); }
   return !retired_;
+}
+void View::ArmCpu(uint64_t epoch) {
+  if (retired_ || !epoch || cpu_epoch_ == epoch) return;
+  cpu_epoch_ = epoch;
+  if (!gpu_frames_ && started_) Configured();
+}
+bool View::HasCpu(uint64_t epoch) const {
+  return referee_->HasCpu(owner_, generation_, epoch);
 }
 bool View::TryGpuPictures() {
   if (retired_ || gpu_frames_) return false;
@@ -157,7 +172,7 @@ bool View::TryGpuPictures() {
     pictures_.UseGpu(std::move(copier));
   }
   gpu_frames_ = true;
-  await_cpu_picture_ = false;
+  cpu_epoch_ = 0;
   if (AdvanceInputGeneration()) { Configured(); PopupState(); }
   return !retired_;
 }
@@ -189,11 +204,14 @@ void View::Paint(uint64_t surface, const void* pixels, int width, int height) {
   }
   // A control announcement is the ordering barrier. A resource arriving first
   // cannot be presented until control admits this exact original owner/token.
-  event_(owner_, "frame", std::move(description));
-  if (await_cpu_picture_ && !cpu_picture_sent_ && !surface) {
-    cpu_picture_sent_ = IsAdvancingCpuPicture(*info);
+  if (!pictures_.Publish(owner_, info->token, [&] { event_(owner_, "frame", std::move(description)); })) {
+    pictures_.Drop(info->owner, info->token); return;
+  }
+  if (cpu_epoch_ && !HasCpu(cpu_epoch_) && !surface) {
+    const bool advancing = IsAdvancingCpuPicture(*info);
+    if (advancing) referee_->CpuPicture(owner_, generation_, cpu_epoch_, info->token);
     // An idle view can lack compositor damage after the rebind frame.
-    if (!cpu_picture_sent_ && browser_)
+    if (!advancing && browser_)
       browser_->GetHost()->Invalidate(PET_VIEW);
   }
 }
@@ -227,7 +245,9 @@ void View::AcceleratedPaint(uint64_t surface, const CefAcceleratedPaintInfo& nat
       !resource_({Message::kExtensionResource, {}, 0, owner_, std::move(packet)}, pictures_.GpuHandles(info->token))) {
     pictures_.Drop(info->owner, info->token); starved_[surface] = true; return;
   }
-  event_(owner_, "frame", std::move(description));
+  if (!pictures_.Publish(owner_, info->token, [&] { event_(owner_, "frame", std::move(description)); })) {
+    pictures_.Drop(info->owner, info->token); return;
+  }
   if (picture_progress_) picture_progress_(true);
 }
 void View::PopupState() {
@@ -337,7 +357,7 @@ void View::Call(const Owner& owner, const std::string& operation,
       if (PackFields({std::to_string(generation), std::to_string(epoch), phased ? "1" : "0",
           std::to_string(begin), std::to_string(interval), std::to_string(budget)}, &body))
         event(owner, "native-frame-clock", std::move(body));
-    });
+    }, referee_, owner_, generation_);
     if (!sample.clear() && !frame_clock_->attached()) {
       auto host = AlloyBrowserHostImpl::FromBaseChecked(CefBrowserHostBase::FromBrowser(browser_));
       if (!host || !host->SetAlloyGuestFrameClock(frame_clock_)) {
@@ -346,13 +366,13 @@ void View::Call(const Owner& owner, const std::string& operation,
     }
     if (!frame_clock_->Update(sample)) { reply(ProviderResult::kFailed, {}); return; }
   } else if (operation == "picture-observed") {
-    uint64_t generation = 0;
-    if (!ParseUnsigned(payload, &generation) || generation != generation_ ||
-        gpu_frames_ || !await_cpu_picture_ || !cpu_picture_sent_) {
+    uint64_t generation = 0, epoch = 0, token = 0;
+    if (!UnpackFields(payload, 3, &fields) ||
+        !ParseUnsigned(fields[0], &generation) || !ParseUnsigned(fields[1], &epoch) ||
+        !ParseUnsigned(fields[2], &token) || generation != generation_ ||
+        gpu_frames_ || epoch != cpu_epoch_ || !referee_->ObserveCpu(owner, generation, epoch, token)) {
       reply(ProviderResult::kRetired, {}); return;
     }
-    await_cpu_picture_ = false;
-    if (picture_progress_) picture_progress_(false);
   } else if (operation == "start") {
     size_t stride = 0, bytes = 0;
     gfx::Size physical;

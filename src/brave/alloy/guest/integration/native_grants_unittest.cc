@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/site_records/request_context_policy.h"
 #include "brave/alloy/guest/integration/native_requests.h"
+#include "brave/alloy/guest/session/extensions.h"
 #include "content/browser/download/alloy_guest_download.h"
 #include "content/browser/file_system_access/alloy_guest_file_binding.h"
 #include "base/unguessable_token.h"
 #include "base/functional/bind.h"
+#include "base/test/test_mock_time_task_runner.h"
 #include "chrome/browser/extensions/chrome_extension_system.h"
 #include "chrome/browser/extensions/chrome_extension_system_factory.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
@@ -26,6 +28,47 @@
 namespace alloy::guest::integration {
 namespace {
 class GuestNativeSettingsTest : public ChromeRenderViewHostTestHarness {};
+class GuestNativeDeadlineTest : public ChromeRenderViewHostTestHarness {};
+
+TEST_F(GuestNativeDeadlineTest, NativeClipboardDeadlineRetiresBeforeAnyLateProviderReply) {
+  site_records::RequestContextPolicy::AttachMemory(*profile());
+  content::WebContentsTester::For(web_contents())->NavigateAndCommit(GURL("https://deadline.test/"));
+  const Owner owner{1, 1, 1, 1};
+  uint64_t request_id = 0;
+  std::vector<std::string> endings;
+  const auto deadline_runner = base::MakeRefCounted<base::TestMockTimeTaskRunner>();
+  NativeRequests requests(owner, [&](Owner, std::string operation, std::string payload) {
+    std::vector<std::string> fields;
+    if (operation == "request") {
+      ASSERT_TRUE(UnpackFields(payload, 5, &fields));
+      ASSERT_TRUE(ParseUnsigned(fields[0], &request_id));
+    } else if (operation == "request-ended") {
+      ASSERT_TRUE(UnpackFields(payload, 2, &fields));
+      endings.push_back(fields[1]);
+    }
+  }, [](Owner) { return true; }, [] { return 1u; }, [] { return 1u; }, {},
+      std::make_shared<ViewReferee>(owner.view), deadline_runner);
+  requests.Bind(web_contents());
+  requests.Call(owner, "start", "", [](ProviderResult result, auto) { EXPECT_EQ(ProviderResult::kOk, result); });
+  unsigned completed = 0;
+  content::AlloyGuestIntegration::Get(web_contents()->GetPrimaryMainFrame())->Request(
+      web_contents()->GetPrimaryMainFrame(), content::AlloyGuestIntegration::Operation::kClipboardRead, {},
+      base::BindOnce([](unsigned* count, std::optional<content::AlloyGuestIntegrationData> result) {
+        ++*count; EXPECT_FALSE(result);
+      }, &completed));
+  ASSERT_NE(0u, request_id);
+  deadline_runner->FastForwardBy(content::AlloyGuestIntegration::kClipboardReadTimeout - base::Microseconds(1));
+  EXPECT_EQ(0u, completed);
+  EXPECT_TRUE(endings.empty());
+  deadline_runner->FastForwardBy(base::Microseconds(1));
+  EXPECT_EQ(1u, completed);
+  EXPECT_EQ((std::vector<std::string>{"retired"}), endings);
+  std::string reply;
+  ASSERT_TRUE(PackFields({std::to_string(request_id), "0", "{}"}, &reply));
+  requests.Call(owner, "complete", reply, [](ProviderResult result, auto) { EXPECT_EQ(ProviderResult::kFailed, result); });
+  EXPECT_EQ(1u, completed);
+  requests.Close();
+}
 
 TEST_F(GuestNativeSettingsTest, MemoryNativeGrantsUseExistingDocumentSettingsOwner) {
   auto* memory = TestingProfile::Builder().BuildOffTheRecord(profile(),
@@ -79,7 +122,8 @@ TEST_F(GuestNativeSettingsTest, SubframeNavigationRetiresPendingNativeReadsBefor
       GURL("https://nested.test/"), grandchild);
   const Owner owner{1, 1, 1, 1};
   NativeRequests requests(owner, [](Owner, std::string, std::string) {},
-      [](Owner) { return true; }, [] { return 1u; }, [] { return 1u; }, {});
+      [](Owner) { return true; }, [] { return 1u; }, [] { return 1u; }, {},
+      std::make_shared<ViewReferee>(owner.view));
   requests.Bind(web_contents());
   requests.Call(owner, "start", "", [](ProviderResult result, std::string) {
     EXPECT_EQ(result, ProviderResult::kOk);
@@ -133,7 +177,8 @@ TEST_F(GuestNativeSettingsTest, TransferredFileBindingCannotBorrowTheSelectedSou
   child = content::NavigationSimulator::NavigateAndCommitFromDocument(GURL("https://child.test/"), child);
   const Owner owner{1, 1, 1, 1};
   NativeRequests requests(owner, [](Owner, std::string, std::string) {},
-      [](Owner) { return true; }, [] { return 1u; }, [] { return 1u; }, {});
+      [](Owner) { return true; }, [] { return 1u; }, [] { return 1u; }, {},
+      std::make_shared<ViewReferee>(owner.view));
   requests.Bind(web_contents());
   requests.Call(owner, "start", "", [](ProviderResult, std::string) {});
   content::AlloyGuestFileMetadata metadata;

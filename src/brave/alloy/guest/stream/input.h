@@ -7,6 +7,7 @@
 #include <map>
 #include "brave/alloy/guest/providers.h"
 #include "brave/alloy/guest/stream/interaction.h"
+#include "brave/alloy/guest/session/view_referee.h"
 #include "cef/include/alloy/alloy_guest_stream.h"
 #include "cef/include/cef_browser.h"
 namespace alloy::guest::stream {
@@ -20,16 +21,23 @@ bool MapSurfacePoint(const CefRect& view, bool popup_visible,
 class Input {
  public:
   using Receipt = std::function<void(Owner, InteractionData)>;
-  void RetirePointer(CefRefPtr<CefBrowser> browser);
-  void ResetTouches() { touches_.clear(); }
+  using SendTouch = std::function<void(const CefTouchEvent&)>;
+  explicit Input(std::shared_ptr<ViewReferee> referee) : referee_(std::move(referee)) {}
+  void DispatchTouch(Owner owner, uint64_t epoch, const CefTouchEvent& event, SendTouch send);
+  void DispatchButton(Owner owner, uint64_t epoch, int button, std::string identity,
+                      bool up, std::function<void()> lost);
+  void CaptureLost(const std::string& identity, std::function<void()> lost);
   void Dispatch(Owner owner, uint64_t generation, const CefRect& view,
                 bool popup_visible, const CefRect& popup,
                 CefRefPtr<CefBrowser> browser, InteractionData input,
                 std::function<uint64_t()> clock, Receipt receipt, DeliveryCheck check = {});
  private:
   uint64_t last_id_ = 0;
-  std::set<int> touches_;
+  struct HeldTouch { CefTouchEvent event; ViewReferee::Ticket ticket = 0; };
+  const std::shared_ptr<ViewReferee> referee_;
+  std::map<int, std::shared_ptr<HeldTouch>> touches_;
   std::map<int, std::string> buttons_;
+  ViewReferee::Ticket capture_ = 0;
 };
 }  // namespace alloy::guest::stream
 #endif

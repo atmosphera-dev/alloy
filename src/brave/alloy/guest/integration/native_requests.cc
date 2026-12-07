@@ -80,6 +80,46 @@ struct NativeRequests::PendingInfo {
   bool ui_reply = false;
 };
 
+struct NativeRequests::PendingAction {
+  std::shared_ptr<ViewReferee> referee;
+  ViewReferee::Ticket ticket = 0;
+  stream::InteractionData action;
+  std::function<uint64_t()> clock;
+  ProviderResult result = ProviderResult::kOk;
+};
+
+std::shared_ptr<NativeRequests::PendingAction> NativeRequests::AdmitAction(
+    Owner owner, stream::InteractionData action, ProviderReply reply) {
+  auto pending = std::make_shared<PendingAction>();
+  pending->referee = referee_;
+  pending->action = std::move(action);
+  pending->clock = clock_;
+  ViewReferee::Effect finish =
+      [pending, event = event_, owner, reply = std::move(reply)](ViewReferee::Outcome outcome) mutable {
+        auto& value = pending->action;
+        if (outcome != ViewReferee::Outcome::kDelivered) {
+          value.dispatch_us = 0;
+          value.outcome = "retired";
+          pending->result = ProviderResult::kRetired;
+        }
+        std::string receipt;
+        if (stream::PackInteraction(value, &receipt)) event(owner, stream::kInteractionOperation, std::move(receipt));
+        reply(pending->result, {});
+      };
+  pending->ticket = referee_->Admit(
+      {owner, pending->action.generation, ViewReferee::Kind::kInteraction, pending->action.id}, finish);
+  if (!pending->ticket) finish(ViewReferee::Outcome::kRetired);
+  std::erase_if(pending_actions_, [](const auto& action) { return action.expired(); });
+  pending_actions_.push_back(pending);
+  return pending;
+}
+
+void NativeRequests::FinishAction(std::shared_ptr<PendingAction> pending, std::string outcome) {
+  pending->action.dispatch_us = outcome == "retired" ? 0 : pending->clock();
+  pending->action.outcome = std::move(outcome);
+  pending->referee->Resolve(pending->ticket, ViewReferee::Outcome::kDelivered);
+}
+
 // An integration operation's lifetime, not a permission/site-state owner.
 // All adapters share this lease; navigation retires it before a blocked old
 // renderer can delay commit and therefore delay WeakDocumentPtr invalidation.
@@ -92,9 +132,12 @@ struct NativeRequests::DocumentCapture {
 
 NativeRequests::NativeRequests(Owner owner, Event event, Owns owns,
                                 std::function<uint64_t()> clock,
-                                std::function<uint64_t()> generation, UiDispatch ui)
+                                std::function<uint64_t()> generation, UiDispatch ui,
+                                std::shared_ptr<ViewReferee> referee,
+                                scoped_refptr<base::SingleThreadTaskRunner> deadline_runner)
     : owner_(owner), event_(std::move(event)), owns_(std::move(owns)),
-      clock_(std::move(clock)), generation_(std::move(generation)), ui_(std::move(ui)) {}
+      clock_(std::move(clock)), generation_(std::move(generation)), ui_(std::move(ui)),
+      referee_(std::move(referee)), deadline_runner_(std::move(deadline_runner)), requests_(referee_) {}
 NativeRequests::~NativeRequests() { Close(); }
 
 void NativeRequests::Bind(content::WebContents* contents) {
@@ -241,7 +284,7 @@ void NativeRequests::Request(content::RenderFrameHost* original,
         auto parsed = allowed ? base::JSONReader::ReadDict(
             details, base::JSON_PARSE_RFC) : std::nullopt;
         std::optional<content::AlloyGuestIntegrationData> result;
-        if (parsed && (!info->validate || info->validate.Run(*parsed, bytes)))
+        if (parsed)
           result.emplace(std::move(*parsed), std::move(bytes));
         const auto* response_status = result ? result->details.FindString("status") : nullptr;
         info->accepted = result && (!response_status || *response_status == "ok");
@@ -250,13 +293,18 @@ void NativeRequests::Request(content::RenderFrameHost* original,
         PackFields({std::to_string(*request_id), result ? "completed" : "retired"}, &status);
         if (*request_id) event(owner, "request-ended", std::move(status));
         std::move(*native_reply).Run(std::move(result));
-      }, std::move(data.bytes));
+      }, std::move(data.bytes), clipboard_generation,
+      [validate = info->validate](const std::string& details, const std::vector<std::string>& bytes) {
+        auto parsed = base::JSONReader::ReadDict(details, base::JSON_PARSE_RFC);
+        return parsed && (!validate || validate.Run(*parsed, bytes));
+      });
   *request_id = id;
   if (!id) return;
   pending_.emplace(id, info);
   if (operation == Operation::kClipboardRead ||
       operation == Operation::kClipboardSequence) {
-    base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
+    const auto runner = deadline_runner_ ? deadline_runner_ : base::SingleThreadTaskRunner::GetCurrentDefault();
+    runner->PostDelayedTask(
         FROM_HERE, base::BindOnce([](base::WeakPtr<NativeRequests> self,
                                      Owner original, uint64_t request) {
           if (self) self->requests_.Finish(original, request, false, {});
@@ -295,6 +343,12 @@ void NativeRequests::Call(Owner owner, const std::string& operation,
   }
   if (!attached_) { reply(ProviderResult::kUnavailable, {}); return; }
   if (!owns_(owner)) { reply(ProviderResult::kCancelled, {}); return; }
+  if (operation == "cancel-publication") {
+    uint64_t id = 0;
+    const bool cancelled = ParseUnsigned(payload, &id) && requests_.CancelPublication(owner, id);
+    reply(cancelled ? ProviderResult::kOk : ProviderResult::kRetired, {});
+    return;
+  }
   if (operation == "complete-ui" || operation == "ui") {
     stream::InteractionData action;
     if (!stream::UnpackInteraction(payload, &action) || !action.id ||
@@ -303,21 +357,15 @@ void NativeRequests::Call(Owner owner, const std::string& operation,
       reply(ProviderResult::kFailed, {}); return;
     }
     last_action_ = action.id;
+    auto pending_action = AdmitAction(owner, action, std::move(reply));
+    if (!pending_action->ticket) return;
     if (operation == "ui") {
-      const auto event = event_;
       const auto dispatch = ui_;
-      auto completion = [weak = weak_.GetWeakPtr(), event, clock = clock_, owner,
-                           action, reply = std::move(reply)](std::string outcome) mutable {
-        if (!weak || weak->closed_ || weak->owner_ != owner) {
-          reply(ProviderResult::kCancelled, {}); return;
-        }
-        action.dispatch_us = clock(); action.outcome = std::move(outcome);
-        std::string receipt;
-        if (stream::PackInteraction(action, &receipt))
-          event(owner, stream::kInteractionOperation, std::move(receipt));
-        reply(ProviderResult::kOk, {});
+      auto completion = [pending_action](std::string outcome) {
+        FinishAction(pending_action, std::move(outcome));
       };
-      if (dispatch) dispatch(owner, action, std::move(completion));
+      if (dispatch) dispatch(owner, action, std::move(completion),
+          [pending_action] { return pending_action->referee->Pending(pending_action->ticket); });
       else completion("rejected:invalid");
       return;
     }
@@ -332,27 +380,27 @@ void NativeRequests::Call(Owner owner, const std::string& operation,
     valid = valid && info && info->ui_reply;
     const bool clipboard_write = action.kind == "clipboard-write-outcome";
     if (info && info->generation && action.generation != info->generation) {
-      reply(ProviderResult::kFailed, {});
+      pending_action->result = ProviderResult::kFailed;
+      FinishAction(pending_action, "retired");
       return;
     }
-    const auto event = event_;
-    action.dispatch_us = clock_();
-    if (check && !check()) { reply(ProviderResult::kRetired, {}); return; }
-    const bool finished = valid && requests_.Finish(owner, request_id,
-        details->GetBool("allow"), details->GetString("reply").ToString());
-    if (clipboard_write && !finished) {
-      action.dispatch_us = 0;
-      action.outcome = "retired";
-    } else if (!finished || !info->accepted) {
-      action.outcome = "rejected:denied";
-    } else {
-      action.outcome = info->operation == Operation::kClipboardWrite ? "offered" : "accepted";
-    }
-    std::string receipt;
-    if (stream::PackInteraction(action, &receipt))
-      event(owner, stream::kInteractionOperation, std::move(receipt));
-    reply(finished ? ProviderResult::kOk :
-          clipboard_write ? ProviderResult::kRetired : ProviderResult::kFailed, {});
+    referee_->Commit(pending_action->ticket, {}, [&] {
+      const auto current_generation = generation_();
+      const bool finished = valid && requests_.Finish(owner, request_id,
+          details->GetBool("allow"), details->GetString("reply").ToString(), std::move(check));
+      auto& result = pending_action->action;
+      result.dispatch_us = pending_action->clock();
+      if (clipboard_write && !finished && action.generation != current_generation) {
+        result.dispatch_us = 0;
+        result.outcome = "retired";
+      } else if (!finished || !info->accepted) {
+        result.outcome = "rejected:denied";
+      } else {
+        result.outcome = info->operation == Operation::kClipboardWrite ? "offered" : "accepted";
+      }
+      pending_action->result = finished ? ProviderResult::kOk :
+          clipboard_write ? ProviderResult::kRetired : ProviderResult::kFailed;
+    });
     return;
   }
   if (operation == "clipboard-changed" && payload.empty()) {
@@ -428,7 +476,11 @@ void NativeRequests::Close() {
   closed_ = true;
   attached_ = false;
   auto callbacks = TakeRetiredCaptures();
+  const auto referee = referee_;
+  auto actions = std::move(pending_actions_);
   requests_.Close();
+  for (const auto& weak : actions)
+    if (auto action = weak.lock()) referee->Resolve(action->ticket, ViewReferee::Outcome::kRetired);
   for (auto& callback : callbacks) std::move(callback).Run();
 }
 

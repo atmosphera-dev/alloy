@@ -96,7 +96,12 @@ and byte credits bound outstanding descriptors, queued pictures and app leases.
 Session/view control callbacks remain on M1's dedicated serialized sequence.
 Stream callbacks use a separate serialized sequence, so a stalled stream
 handler does not stall control or native teardown. Retirement stops new stream
-admission, drops queued old callbacks and gives one final stream OnClosed.
+admission and drops ordinary queued callbacks, but drains already imported
+frame payloads and produced timing receipts before the boundary's OnConfigured
+or final stream OnClosed. Claimed interaction endings also drain before OnClosed.
+Incomplete resource joins
+retire once; a late half cannot recreate their credit. Generation retirement
+does not return a retained lease before its references and fences are safe.
 Session OnClosed waits for stream completion after owned processes are reaped.
 An app that stalls its own callback may delay that final notification, not the
 forced process teardown. Release retained session/handler cycles explicitly.
@@ -143,11 +148,11 @@ against the candidate using `tools/tests/run_feedback_off_comparison.py` with
 `--baseline`, `--candidate` and `--evidence` paths under
 `/home/builder/work/alloy`. Executables belong under `src/out/` to use the
 guest's existing user-namespace allowance. Three alternating 100-probe rounds
-compare p95 against the observed baseline repeat range. CPU probes wait for the
-previous response commit before the next phase-spread interval. All commits,
-missing probes, visibility and A/V results are retained; physical-visibility
-exclusions do not hide commit regressions. This is a relative CPU regression
-check, not a physical latency, frame-rate or A/V acceptance pass.
+report both endpoints' p95 and the observed baseline repeat range without a
+speed gate. Each CPU probe requires accepted dispatch, the matching changed
+frame, its commit and compositor presented feedback before the next probe.
+Feedback-off runs must send and receive no SDK timing traffic. This is not
+a hardware latency, frame-rate or A/V acceptance pass.
 
 `tools/tests/run_presentation_feedback.py --runtime <candidate> --evidence
 <guest-evidence-directory>` exercises copied timing/unsupported-output fallback
@@ -172,6 +177,10 @@ Capture-loss notification follows pinned CEF's legacy widget/plugin-capture
 semantics; it does not mean JavaScript Element.releasePointerCapture. DOM
 pointer capture still follows the native pointer-event lifecycle. The connector
 retires its pressed-button containment allowance when capture loss is dispatched.
+The NativeView referee also ends held input at each geometry/owner boundary:
+each held touch receives one native cancellation using its last event, and
+mouse capture is released once. Held state is cleared before native reentry,
+so the replacement epoch may safely reuse the same touch ID.
 
 Methods return an ordered view-local event ID, or zero when unqueued.
 OnInteraction reports actual native accepted/rejected dispatch, original app
@@ -186,14 +195,30 @@ with no native dispatch timestamp. A seat target can revoke presses already on
 the ordered control lane: the guest checks a call-matched, read-only revocation
 pipe immediately before native dispatch and closes it before entering CEF.
 
-The session's shared Interactions tracker allocates IDs atomically with command
-admission for every feature, validates exact original-owner/feature receipts
-and removes completion state before delivery. Native and generic completion
-paths cannot produce duplicate echoes. Later menu and AX producers use
+The view's shared referee allocates IDs atomically with command admission for
+every feature, validates exact original-owner/feature receipts and drains them
+in admission order after claiming each result once. A transport reply alone
+cannot replace a native result. Native and generic completion paths cannot
+produce duplicate echoes. Later menu and AX producers use
 ExtensionEndpoint.interact, the same metadata codec and reserved @interaction
 event, not a new injection path, ID allocator or history store. The existing
 logical control-envelope bound is checked with receipt space reserved before
 an action is admitted. Other providers remain unavailable until implemented.
+
+Native integration actions use that view's referee too. Clipboard publication
+has its own revocation pipe alongside the view pipe: preparation and Wayland
+sync do not commit it. Cancellation before the final native claim denies the
+request once, even after its reply was queued; a committed publication retains
+`offered`, never claims selection acceptance. Reentrant close and configured
+notifications wait until already-claimed native receipts have been queued.
+
+GPU recovery asks every current picture-producing view for an observation in
+the exact recovery epoch. The SDK acknowledges only after `OnFrame` returns,
+carrying the original stream generation and advancing main-surface CPU token.
+Seed pictures, popup pictures, sends alone and old callbacks cannot satisfy a
+replacement epoch. Views started during fallback join this check; closed views
+drop out. Pool storage and all consumer fences still own safe buffer release,
+independently of a frame or lease ticket's retirement.
 
 ## Popups and cursor
 

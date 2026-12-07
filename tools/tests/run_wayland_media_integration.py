@@ -21,7 +21,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ark_media_test as runner
 from guest_media_probe import Handler
-from guest_test_support.media import analyze, visibility
+from guest_test_support.media import analyze, suppression, visibility
 from guest_test_support.media.devices import AudioService
 
 
@@ -50,10 +50,12 @@ def main():
     scratch = runner.ScratchTracker(os.getpid())
     compositor = audio = client = server = None
     result = dict(passed=False, scope='Cloud protected CPU source, synthetic native window and null audio only; no ark hardware acceptance')
+    config = root / 'weston.ini'
+    config.write_text('[core]\nrepaint-window=16\n')
     try:
         with (root / 'compositor.log').open('xb') as log:
             compositor = subprocess.Popen(['weston', '--backend=headless', '--renderer=pixman',
-                '--width=1280', '--height=720', '--idle-time=0', '--no-config', '--socket=w'],
+                '--width=1280', '--height=720', '--idle-time=0', '--config=' + str(config), '--socket=w'],
                 env=env, stdout=log, stderr=subprocess.STDOUT)
         deadline = time.monotonic() + 20
         while not (runtime / 'w').exists():
@@ -88,17 +90,15 @@ def main():
         while time.monotonic() - start < 30:
             now = time.monotonic()
             if args.hidden and not hidden and now - start >= 10:
-                compositor.send_signal(signal.SIGSTOP)
+                hidden_window = [suppression.hide(compositor), None]
                 hidden = True
-                hidden_window = [time.monotonic_ns() // 1000, None]
                 hidden_counts = (len([e for e in client.events if e['event'] == 'frame']),
                                  len([e for e in client.events if e['event'] == 'pcm']))
             if hidden and not resumed and now - start >= 13:
                 resumed = True
-                hidden_window[1] = time.monotonic_ns() // 1000
                 assert len([e for e in client.events if e['event'] == 'frame']) > hidden_counts[0]
                 assert len([e for e in client.events if e['event'] == 'pcm']) > hidden_counts[1]
-                compositor.send_signal(signal.SIGCONT)
+                hidden_window[1] = suppression.show(compositor)
             if now >= sync:
                 client.send('clock'); sync = now + 1
             if now >= click:
@@ -119,11 +119,8 @@ def main():
         assert decoded['audio_frames'] == state['source_audio_frames'] + state['timestamp_gap_frames']
         assert decoded['decoded_frames'] == state['video_frames'] > 100
         if args.hidden:
-            from guest_test_support.media.coverage import contains
-            intervals = client.coverage.intervals(start * 1000000, rows[-1]['app_us'])
             assert hidden_window and hidden_window[1]
-            assert not contains(intervals, hidden_window[0] + 500000, hidden_window[1] - 500000)
-            assert any(row['presented_app_us'] > hidden_window[1] + 1000000 for row in shown)
+            result['suppression'] = suppression.assert_classified(rows, *hidden_window)
             # Recording includes source references from the suppressed interval,
             # not merely the visible pictures before/after it.
             recorded = analyze.rows(root / 'app/recorded.jsonl')

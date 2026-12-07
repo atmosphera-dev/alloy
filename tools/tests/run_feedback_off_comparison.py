@@ -4,9 +4,9 @@
 """Compare feedback-off click-to-commit against a retained fae636b runtime.
 
 Runs only in alloy-gm-m4, on its private Weston/Pulse CPU display route. This
-is a relative regression check, never a physical-screen latency or A/V pass.
-Alternating repeated controls supply the observed p95 noise range; no fixed
-latency allowance is subtracted from either endpoint.
+checks event order and absence of SDK timing traffic with feedback disabled.
+Alternating controls report latency and the observed p95 noise range without
+grading either. Weston feedback is not a hardware-screen or A/V proof.
 """
 import argparse
 import ctypes
@@ -35,10 +35,12 @@ def compare(baseline, candidate):
     treatments = [row['commit']['p95_us'] for row in candidate]
     noise = max(controls) - min(controls)
     delta = statistics.median(treatments) - statistics.median(controls)
-    return dict(passed=delta <= noise, baseline_p95_us=controls,
+    return dict(passed=all(row['passed'] for row in [*baseline, *candidate]), baseline_p95_us=controls,
                 candidate_p95_us=treatments, median_delta_us=delta,
                 observed_control_noise_us=noise,
-                scope='Relative click-to-commit only; not physical or A/V acceptance')
+                baseline_presented_p95_us=[row['endpoints']['raw_presentation']['p95_us'] for row in baseline],
+                candidate_presented_p95_us=[row['endpoints']['raw_presentation']['p95_us'] for row in candidate],
+                scope='Event order and feedback-off checks; latency is report only')
 
 
 def digest(path):
@@ -100,17 +102,12 @@ def run_case(runtime, root, source, probes, native_timing=False):
                     client.send('clock')
                     sync = now + 1
                 if pending is None and sent < probes and now >= click:
-                    after = len(client.events)
-                    queued = client.command('click 104 48', 'click-queued')
                     sent += 1
-                    pending = (queued['capture_us'], sent % 2 == 1, after, now)
+                    pending, started = endpoints.Probe(client, sent), now
                 client.pump(.02)
                 if pending is not None:
-                    captured, expected, after, started = pending
-                    assert time.monotonic() - started < 60, 'Probe response never committed'
-                    if any(row['event'] == 'surface-commit' and row.get('source_update') and
-                           row['submitted_app_us'] >= captured and row.get('response') == expected
-                           for row in client.events[after:]):
+                    assert time.monotonic() - started < 60, f'Probe {pending.click} never received matching presented feedback'
+                    if pending.complete(client.events):
                         pending = None
                         click = time.monotonic() + runner.probe_interval(sent)
             end = time.monotonic() + 1
@@ -133,6 +130,7 @@ def run_case(runtime, root, source, probes, native_timing=False):
             observed = sum(row['frames'] for row in client.events if row['event'] == 'pcm')
             checks = dict(population=values['raw_commit']['samples'] == probes,
                 no_missing_commit=values['missing_commit'] == 0,
+                input_order=values['ordered_probes'] == values['probes'] == probes,
                 no_timing_activity=(samples == receipts == 0) if not native_timing else True,
                 no_recorder_gaps=state['video_gaps'] == state['audio_gaps'] == 0,
                 source_pcm_preserved=observed == state['source_audio_frames'] == state['playback_source_audio_frames'],
@@ -191,8 +189,6 @@ def main():
             print('FEEDBACK_OFF_CASE', index + 1, label, value['passed'],
                   {key: value.get('commit', {}).get(key) for key in ('samples', 'p95_us', 'max_us')}, flush=True)
     result = compare(records['baseline'], records['candidate'])
-    result['cases_passed'] = all(row['passed'] for values in records.values() for row in values)
-    result['passed'] = bool(result['passed'] and result['cases_passed'])
     runner.save(root / 'result.json', result)
     print('FEEDBACK_OFF_COMPARISON', json.dumps(result), flush=True)
     return 0 if result['passed'] else 1

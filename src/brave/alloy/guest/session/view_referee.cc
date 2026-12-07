@@ -1,0 +1,261 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "brave/alloy/guest/session/view_referee.h"
+
+#include <limits>
+#include <utility>
+
+namespace alloy::guest {
+ViewReferee::Ticket ViewReferee::AdmitLocked(Key key, Effect effect) {
+  if (closing_ || key.owner.view != view_ ||
+      next_ticket_ == std::numeric_limits<Ticket>::max()) return 0;
+  for (const auto& [ticket, entry] : pending_)
+    if (entry.key == key) return 0;
+  const Ticket ticket = next_ticket_++;
+  pending_.emplace(ticket, Entry{key, std::move(effect), {}, {}});
+  return ticket;
+}
+ViewReferee::Ticket ViewReferee::Admit(Key key, Effect effect) {
+  std::lock_guard lock(mutex_);
+  return AdmitLocked(key, std::move(effect));
+}
+std::pair<ViewReferee::Ticket, ViewReferee::Ticket> ViewReferee::AdmitPair(
+    Key first, Effect first_effect, Key second, Effect second_effect) {
+  std::lock_guard lock(mutex_);
+  const auto a = AdmitLocked(first, std::move(first_effect));
+  if (!a) return {};
+  const auto b = AdmitLocked(second, std::move(second_effect));
+  if (!b) { pending_.erase(a); return {}; }
+  return {a, b};
+}
+void ViewReferee::Deliver(Effects effects, std::function<void()> native_effect) {
+  ++delivery_depth_;
+  if (native_effect) native_effect();
+  for (auto& effect : effects) effect();
+  --delivery_depth_;
+  while (!delivery_depth_ && !boundaries_.empty()) {
+    auto boundary = std::move(boundaries_.front());
+    boundaries_.erase(boundaries_.begin());
+    ++delivery_depth_;
+    boundary();
+    --delivery_depth_;
+  }
+}
+void ViewReferee::Boundary(std::function<void()> effect) {
+  std::lock_guard delivery(delivery_);
+  boundaries_.push_back(std::move(effect));
+  Deliver({});
+}
+void ViewReferee::DrainLocked(Effects& effects) {
+  bool input_blocked = false;
+  for (auto it = pending_.begin(); it != pending_.end();) {
+    auto& entry = it->second;
+    const bool input = entry.key.kind == Kind::kInteraction;
+    if (input && !entry.outcome) input_blocked = true;
+    if (!entry.outcome || (input && input_blocked)) { ++it; continue; }
+    if (entry.action) interactions_.erase(entry.action->input.id);
+    if (entry.effect) effects.push_back(
+        [effect = std::move(entry.effect), outcome = *entry.outcome] { effect(outcome); });
+    it = pending_.erase(it);
+  }
+}
+bool ViewReferee::ResolveLocked(Ticket ticket, Outcome outcome, Effects& effects) {
+  auto found = pending_.find(ticket);
+  if (found == pending_.end() || found->second.outcome) return false;
+  found->second.outcome = outcome;
+  DrainLocked(effects);
+  return true;
+}
+bool ViewReferee::Resolve(Ticket ticket, Outcome outcome) {
+  std::lock_guard delivery(delivery_);
+  Effects effects;
+  bool resolved;
+  {
+    std::lock_guard lock(mutex_);
+    resolved = ResolveLocked(ticket, outcome, effects);
+  }
+  Deliver(std::move(effects));
+  return resolved;
+}
+bool ViewReferee::Pending(Ticket ticket) const {
+  std::lock_guard lock(mutex_);
+  const auto found = pending_.find(ticket);
+  return found != pending_.end() && !found->second.outcome;
+}
+bool ViewReferee::Commit(Ticket ticket, const DeliveryCheck& guard,
+                         std::function<void()> native_effect) {
+  std::lock_guard delivery(delivery_);
+  // Native callers run on CEF UI. Check immediately before claiming, with no
+  // asynchronous gap; resolve before entering a potentially reentrant effect.
+  const bool admitted = !guard || guard();
+  Effects effects;
+  {
+    std::lock_guard lock(mutex_);
+    if (!ResolveLocked(ticket, admitted ? Outcome::kDelivered : Outcome::kRetired, effects)) return false;
+  }
+  Deliver(std::move(effects), admitted ? std::move(native_effect) : std::function<void()>());
+  return admitted;
+}
+void ViewReferee::RetireLocked(std::optional<Key> replacement, bool drain_native,
+                               Outcome outcome, Effects& effects) {
+  if (cpu_ && (!replacement || cpu_->owner != replacement->owner ||
+      cpu_->generation != replacement->epoch)) cpu_.reset();
+  for (auto& [ticket, entry] : pending_) {
+    if (entry.outcome || (drain_native && entry.key.kind == Kind::kInteraction)) continue;
+    if (replacement && entry.key.owner == replacement->owner &&
+        (!entry.key.epoch || entry.key.epoch == replacement->epoch)) continue;
+    entry.outcome = outcome;
+  }
+  DrainLocked(effects);
+}
+void ViewReferee::Advance(Owner owner, uint64_t epoch, bool drain_native) {
+  std::lock_guard delivery(delivery_);
+  Effects effects;
+  {
+    std::lock_guard lock(mutex_);
+    RetireLocked(Key{owner, epoch}, drain_native, Outcome::kRetired, effects);
+  }
+  Deliver(std::move(effects));
+}
+void ViewReferee::BeginClose(bool drain_native) {
+  std::lock_guard delivery(delivery_);
+  Effects effects;
+  {
+    std::lock_guard lock(mutex_);
+    closing_ = true;
+    RetireLocked({}, drain_native, Outcome::kRetired, effects);
+  }
+  Deliver(std::move(effects));
+}
+void ViewReferee::EndDrain(bool peer_closed) {
+  std::lock_guard delivery(delivery_);
+  Effects effects;
+  {
+    std::lock_guard lock(mutex_);
+    closing_ = true;
+    RetireLocked({}, false, peer_closed ? Outcome::kRetired : Outcome::kCancelled, effects);
+  }
+  Deliver(std::move(effects));
+}
+void ViewReferee::ArmCpu(Owner owner, uint64_t generation, uint64_t epoch) {
+  std::lock_guard delivery(delivery_);
+  Effects effects;
+  {
+    std::lock_guard lock(mutex_);
+    if (!epoch || !generation || closing_ || owner.view != view_) return;
+    if (cpu_ && cpu_->owner == owner && cpu_->generation == generation && cpu_->epoch == epoch) return;
+    if (cpu_) ResolveLocked(cpu_->ticket, Outcome::kRetired, effects);
+    const auto ticket = AdmitLocked({owner, generation, Kind::kCpuObservation, epoch}, {});
+    if (ticket) cpu_ = CpuObservation{owner, generation, epoch, ticket, false, {}};
+    else cpu_.reset();
+  }
+  Deliver(std::move(effects));
+}
+bool ViewReferee::CpuPicture(Owner owner, uint64_t generation, uint64_t epoch, uint64_t token) {
+  std::lock_guard lock(mutex_);
+  return cpu_ && !cpu_->observed && token && cpu_->owner == owner &&
+      cpu_->generation == generation && cpu_->epoch == epoch && cpu_->pictures.insert(token).second;
+}
+void ViewReferee::ForgetCpu(Owner owner, uint64_t token) {
+  std::lock_guard lock(mutex_);
+  if (cpu_ && cpu_->owner == owner) cpu_->pictures.erase(token);
+}
+bool ViewReferee::ObserveCpu(Owner owner, uint64_t generation, uint64_t epoch, uint64_t token) {
+  std::lock_guard delivery(delivery_);
+  Effects effects;
+  bool observed = false;
+  {
+    std::lock_guard lock(mutex_);
+    if (!cpu_ || cpu_->observed || cpu_->owner != owner || cpu_->generation != generation ||
+        cpu_->epoch != epoch || !cpu_->pictures.contains(token)) return false;
+    observed = ResolveLocked(cpu_->ticket, Outcome::kDelivered, effects);
+    cpu_->observed = observed;
+    cpu_->pictures.clear();
+  }
+  Deliver(std::move(effects));
+  return observed;
+}
+bool ViewReferee::HasCpu(Owner owner, uint64_t generation, uint64_t epoch) const {
+  std::lock_guard lock(mutex_);
+  return cpu_ && cpu_->observed && cpu_->owner == owner &&
+      cpu_->generation == generation && cpu_->epoch == epoch;
+}
+std::optional<uint64_t> ViewReferee::NextInteraction() const {
+  std::lock_guard lock(mutex_);
+  if (closing_ || next_interaction_ == std::numeric_limits<uint64_t>::max()) return {};
+  return next_interaction_;
+}
+bool ViewReferee::AdmitInteraction(Feature feature, Owner owner,
+                                  stream::InteractionData input, ActionDelivery delivery) {
+  std::lock_guard lock(mutex_);
+  if (input.id != next_interaction_ || input.document != owner.document ||
+      next_interaction_ == std::numeric_limits<uint64_t>::max()) return false;
+  auto action = std::make_shared<Action>(Action{feature, owner, std::move(input)});
+  auto ticket = AdmitLocked({owner, action->input.generation, Kind::kInteraction, action->input.id},
+      [action, delivery = std::move(delivery)](Outcome outcome) mutable {
+        if (action->input.outcome.empty()) {
+          action->input.dispatch_us = 0;
+          action->input.outcome = outcome == Outcome::kRetired ? "retired" :
+              outcome == Outcome::kFailed ? "rejected:invalid" : "cancelled-unobserved";
+        }
+        delivery(std::move(*action));
+      });
+  if (!ticket) return false;
+  pending_.at(ticket).action = action;
+  interactions_.emplace(next_interaction_++, ticket);
+  return true;
+}
+ViewReferee::Receipt ViewReferee::ResolveInteraction(
+    Feature feature, Owner owner, const stream::InteractionData& value) {
+  std::lock_guard delivery(delivery_);
+  Effects effects;
+  Receipt result;
+  {
+    std::lock_guard lock(mutex_);
+    auto id = interactions_.find(value.id);
+    if (id == interactions_.end()) return Receipt::kMissing;
+    const auto ticket = id->second;
+    auto& entry = pending_.at(ticket);
+    if (entry.outcome) return Receipt::kMissing;
+    auto& expected = *entry.action;
+    if (value.outcome.empty() || expected.feature != feature || expected.owner != owner ||
+        expected.input.document != value.document || expected.input.generation != value.generation ||
+        expected.input.surface != value.surface || expected.input.capture_us != value.capture_us ||
+        expected.input.source != value.source || expected.input.kind != value.kind ||
+        expected.input.details != value.details) return Receipt::kInvalid;
+    expected.input = value;
+    ResolveLocked(ticket, Outcome::kDelivered, effects);
+    result = pending_.contains(ticket) ? Receipt::kPending : Receipt::kReady;
+  }
+  Deliver(std::move(effects));
+  return result;
+}
+bool ViewReferee::CompleteInteraction(uint64_t id, ProviderResult result, uint64_t time,
+                                      std::optional<Owner> current) {
+  std::lock_guard delivery(delivery_);
+  Effects effects;
+  {
+    std::lock_guard lock(mutex_);
+    // A successful reply is not evidence of dispatch. During native close,
+    // cancellation is likewise not a receipt: the drain resolves any gaps.
+    if (result == ProviderResult::kOk || (result == ProviderResult::kCancelled && closing_))
+      return false;
+    auto found = interactions_.find(id);
+    if (found == interactions_.end()) return false;
+    const auto ticket = found->second;
+    auto& entry = pending_.at(ticket);
+    if (entry.outcome) return false;
+    // A live provider can refuse a request against a superseded document
+    // without running the native action or emitting an interaction event.
+    if (result == ProviderResult::kCancelled && current != entry.key.owner)
+      result = ProviderResult::kRetired;
+    entry.action->input.outcome = result == ProviderResult::kUnavailable ? "unavailable" :
+        result == ProviderResult::kFailed ? "rejected:invalid" :
+        result == ProviderResult::kRetired ? "retired" : "cancelled-unobserved";
+    entry.action->input.dispatch_us = result == ProviderResult::kRetired ? 0 : time;
+    ResolveLocked(ticket, Outcome::kDelivered, effects);
+  }
+  Deliver(std::move(effects));
+  return true;
+}
+}  // namespace alloy::guest

@@ -585,6 +585,7 @@ test("alloy_native_grants_unittests") {
     "fixture_gesture_unittest.cc",
     "native_test_lifetime_unittest.cc",
     "../guest/integration/native_grants_unittest.cc",
+    "../guest/integration/native_requests_unittest.cc",
     "../guest/integration/clipboard_native_unittest.cc",
     "../guest/integration/native_files_unittest.cc",
     "local_state_ownership_unittest.cc",

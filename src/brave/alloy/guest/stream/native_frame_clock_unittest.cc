@@ -90,4 +90,31 @@ TEST(GuestNativeFrameClock, FeedbackDuringMappingLossCannotRetainPhase) {
   EXPECT_FALSE(fixture.applied);
   EXPECT_EQ(1u, fixture.clears);
 }
+
+TEST(GuestNativeFrameClock, RefereeRetirementDetachesPhaseAndSuppressesLateNativeSamples) {
+  constexpr Owner owner{1, 2, 3, 4};
+  for (bool close : {false, true}) {
+    auto referee = std::make_shared<ViewReferee>(owner.view);
+    auto origin = base::TimeTicks::Now() - base::Seconds(10);
+    unsigned reports = 0, applied = 0, cleared = 0;
+    NativeFrameClock clock(60, 16,
+        [origin](base::TimeTicks time) -> std::optional<uint64_t> { return (time - origin).InMicroseconds(); },
+        [&](uint64_t, bool, uint64_t, uint64_t, uint64_t) { ++reports; }, referee, owner, 5);
+    clock.Attach([&](auto phase) { if (phase) ++applied; else ++cleared; });
+    clock.BeginFrame(origin + base::Seconds(1), base::Microseconds(16667), false);
+    PresentationTiming sample{1, 1016667, 1005000, 1008000, 1008100, 1010000, 1023000, 16666667, 1000};
+    EXPECT_FALSE(clock.Update(sample, [] { return false; }));
+    EXPECT_EQ(0u, applied);
+    EXPECT_TRUE(clock.Update(sample, [] { return true; }));
+    EXPECT_EQ(1u, applied);
+    if (close) referee->BeginClose();
+    else referee->Advance(owner, 6);
+    EXPECT_FALSE(clock.attached());
+    EXPECT_EQ(1u, cleared);
+    clock.BeginFrame(origin + base::Seconds(2), base::Microseconds(16667), false);
+    EXPECT_EQ(1u, reports);
+    clock.Detach();
+    EXPECT_EQ(1u, cleared);
+  }
+}
 }  // namespace alloy::guest::stream

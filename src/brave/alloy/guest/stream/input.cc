@@ -110,15 +110,79 @@ bool MapSurfacePoint(const CefRect& view, bool visible, const CefRect& popup,
   *root_x = x; *root_y = y;
   return true;
 }
-void Input::RetirePointer(CefRefPtr<CefBrowser> browser) {
-  if (buttons_.empty()) return;
-  buttons_.clear();
-  if (browser) browser->GetHost()->SendCaptureLostEvent();
+void Input::DispatchTouch(Owner owner, uint64_t epoch, const CefTouchEvent& event, SendTouch send) {
+  if (event.type == CEF_TET_PRESSED) {
+    auto held = std::make_shared<HeldTouch>();
+    held->event = event;
+    held->ticket = referee_->Admit(
+        {owner, epoch, ViewReferee::Kind::kHeldTouch, static_cast<uint32_t>(event.id)},
+        [this, held, send](ViewReferee::Outcome outcome) {
+          touches_.erase(held->event.id);
+          if (outcome != ViewReferee::Outcome::kDelivered) {
+            auto cancelled = held->event;
+            cancelled.type = CEF_TET_CANCELLED;
+            send(cancelled);
+          }
+        });
+    if (!held->ticket) return;
+    touches_.emplace(event.id, std::move(held));
+  } else {
+    const auto found = touches_.find(event.id);
+    if (found == touches_.end()) return;
+    found->second->event = event;
+    if (event.type != CEF_TET_MOVED)
+      referee_->Resolve(found->second->ticket, ViewReferee::Outcome::kDelivered);
+  }
+  send(event);
+}
+void Input::DispatchButton(Owner owner, uint64_t epoch, int button, std::string identity,
+                           bool up, std::function<void()> lost) {
+  if (up) {
+    buttons_.erase(button);
+    if (buttons_.empty()) referee_->Resolve(capture_, ViewReferee::Outcome::kDelivered);
+    return;
+  }
+  if (!capture_) {
+    capture_ = referee_->Admit({owner, epoch, ViewReferee::Kind::kMouseCapture, 1},
+        [this, lost](ViewReferee::Outcome outcome) {
+          buttons_.clear();
+          capture_ = 0;
+          if (outcome != ViewReferee::Outcome::kDelivered) lost();
+        });
+    if (!capture_) return;
+  }
+  buttons_.insert_or_assign(button, std::move(identity));
+}
+void Input::CaptureLost(const std::string& identity, std::function<void()> lost) {
+  const bool removed = identity.empty() ||
+      std::erase_if(buttons_, [&](const auto& button) { return button.second == identity; });
+  if (!removed) return;
+  if (identity.empty()) buttons_.clear();
+  if (buttons_.empty()) referee_->Resolve(capture_, ViewReferee::Outcome::kDelivered);
+  lost();
 }
 void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
                       bool visible, const CefRect& popup, CefRefPtr<CefBrowser> browser,
-                      InteractionData input, std::function<uint64_t()> clock, Receipt receipt,
-                      DeliveryCheck check) {
+                       InteractionData input, std::function<uint64_t()> clock, Receipt receipt,
+                       DeliveryCheck check) {
+  auto result = std::make_shared<InteractionData>(input);
+  const auto ticket = referee_->Admit({owner, input.generation, ViewReferee::Kind::kInteraction, input.id},
+      [owner, result, receipt](ViewReferee::Outcome outcome) mutable {
+        if (result->outcome.empty() || outcome != ViewReferee::Outcome::kDelivered) {
+          result->dispatch_us = 0;
+          result->outcome = "retired";
+        }
+        receipt(owner, std::move(*result));
+      });
+  if (!ticket) {
+    input.dispatch_us = 0; input.outcome = "retired";
+    receipt(owner, std::move(input));
+    return;
+  }
+  receipt = [referee = referee_, ticket, result](Owner, InteractionData value) {
+    *result = std::move(value);
+    referee->Resolve(ticket, ViewReferee::Outcome::kDelivered);
+  };
   auto retire = [&] {
     input.dispatch_us = 0;
     input.outcome = "retired";
@@ -169,9 +233,8 @@ void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
       int button = 0, clicks = 0;
       if (!Integer(data, "button", &button) || button < MBT_LEFT || button > MBT_RIGHT ||
           !Integer(data, "clicks", &clicks) || clicks < 1) { reject("invalid"); return; }
-      dispatch = [this, host, event, button, clicks, identity, up = action == "up"] {
-        if (up) buttons_.erase(button);
-        else buttons_.insert_or_assign(button, identity);
+      dispatch = [this, host, owner, generation, event, button, clicks, identity, up = action == "up"] {
+        DispatchButton(owner, generation, button, identity, up, [host] { host->SendCaptureLostEvent(); });
         host->SendMouseClickEvent(event, static_cast<cef_mouse_button_type_t>(button), up, clicks);
       };
     }
@@ -209,10 +272,8 @@ void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
     event.x = root_x; event.y = root_y;
     event.radius_x = rx; event.radius_y = ry; event.rotation_angle = rotation; event.pressure = pressure;
     event.modifiers = static_cast<uint32_t>(modifiers);
-    dispatch = [this, host, event] {
-      if (event.type == CEF_TET_PRESSED) touches_.insert(event.id);
-      else if (event.type != CEF_TET_MOVED) touches_.erase(event.id);
-      host->SendTouchEvent(event);
+    dispatch = [this, host, owner, generation, event] {
+      DispatchTouch(owner, generation, event, [host](const CefTouchEvent& value) { host->SendTouchEvent(value); });
     };
   } else if (input.kind == "focus") {
     bool focused = false;
@@ -220,11 +281,7 @@ void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
     dispatch = [host, focused] { host->SetFocus(focused); };
   } else if (input.kind == "capture-lost") {
     dispatch = [this, host, identity = std::move(identity)] {
-      if (identity.empty()) {
-        buttons_.clear(); host->SendCaptureLostEvent();
-      } else if (std::erase_if(buttons_, [&](const auto& button) { return button.second == identity; })) {
-        host->SendCaptureLostEvent();
-      }
+      CaptureLost(identity, [host] { host->SendCaptureLostEvent(); });
     };
   } else if (input.kind == "ime-set" || input.kind == "ime-commit") {
     if (data->GetType("text") != VTYPE_STRING) { reject("invalid"); return; }
@@ -267,11 +324,10 @@ void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
     dispatch = [host] { host->ImeCancelComposition(); };
   }
   if (!dispatch) { reject("invalid"); return; }
-  if (check && !check()) { retire(); return; }
-  // Queue the receipt before the native call can synchronously change owners.
-  // The host cannot transmit the queue until this native dispatch returns.
   input.dispatch_us = clock(); input.outcome = "accepted";
-  receipt(owner, std::move(input));
-  dispatch();
+  *result = std::move(input);
+  // The claim precedes CEF reentry; a synchronous owner change cannot replace
+  // an actual native dispatch with retirement. Guard failure claims retirement.
+  referee_->Commit(ticket, check, std::move(dispatch));
 }
 }  // namespace alloy::guest::stream

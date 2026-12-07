@@ -12,7 +12,32 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from guest_test_support.media import visibility
+from guest_test_support.media import suppression, visibility
+
+
+def wait_for_recovery(probe, path, hidden, resumed, deadline):
+    """Close on confirmed post-show feedback, not on a fixed capture duration."""
+    rows = []
+    last_error = 'No post-show events observed'
+    with path.open() as trace:
+        while probe.poll() is None and time.monotonic() < deadline:
+            while True:
+                start = trace.tell()
+                line = trace.readline()
+                if not line.endswith('\n'):
+                    trace.seek(start)
+                    break
+                rows.append(json.loads(line))
+            if rows and rows[-1]['app_us'] > resumed:
+                try:
+                    proof = suppression.assert_classified(rows, hidden, resumed, confirmed=True)
+                except AssertionError as error:
+                    last_error = error
+                else:
+                    probe.stdin.close()
+                    return proof
+            time.sleep(.1)
+    raise AssertionError(('Native probe never confirmed recovery', probe.poll(), last_error))
 
 
 def main():
@@ -35,9 +60,11 @@ def main():
     configured_size = '--configured-size' in sys.argv[2:]
     source_updates = '--source-updates' in sys.argv[2:]
     outcomes = {}
+    config = run / 'weston.ini'
+    config.write_text('[core]\nrepaint-window=16\n')
     with (run / 'compositor.log').open('wb') as log:
         compositor = subprocess.Popen(['weston', '--backend=headless', '--renderer=pixman',
-            '--width=1280', '--height=720', '--idle-time=0', '--no-config', '--socket=w',
+            '--width=1280', '--height=720', '--idle-time=0', '--config=' + str(config), '--socket=w',
             '--shell=kiosk' if configured_size else '--shell=desktop'],
             env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -48,25 +75,34 @@ def main():
             for name in ('normal', 'stopped-callbacks', 'resumed-callbacks'):
                 stage = run / name
                 stage.mkdir()
+                hidden = resumed = None
+                supervised = name == 'resumed-callbacks'
                 with (stage / 'probe.log').open('wb') as output:
                     # 20 Hz source against 60 Hz output includes both source
                     # commits and callback-only repaints. Arrival during a
                     # repaint may publish, but a new source waits for its own
                     # latch acknowledgement before another source replaces it.
-                    probe = subprocess.Popen([str(root / 'probe'), str(stage), '6', *(['20'] if source_updates else [])], env=env,
-                        stdout=output, stderr=subprocess.STDOUT)
+                    probe = subprocess.Popen([str(root / 'probe'), str(stage),
+                        'until-stdin-closed' if supervised else '6', *(['20'] if source_updates else [])], env=env,
+                        stdin=subprocess.PIPE if supervised else None, stdout=output, stderr=subprocess.STDOUT)
                     try:
                         if name != 'normal':
                             time.sleep(2)
-                            compositor.send_signal(signal.SIGSTOP)
-                            if name == 'resumed-callbacks':
+                            hidden = suppression.hide(compositor)
+                            if supervised:
                                 time.sleep(1)
-                                compositor.send_signal(signal.SIGCONT)
-                        assert probe.wait(timeout=15) == 0, (name, (stage / 'probe.log').read_text())
+                                resumed = suppression.show(compositor)
+                        deadline = time.monotonic() + 15
+                        if supervised:
+                            confirmation = wait_for_recovery(probe, stage / 'display.jsonl', hidden, resumed, deadline)
+                        assert probe.wait(timeout=max(0, deadline - time.monotonic())) == 0, (name, (stage / 'probe.log').read_text())
+                        ended = suppression.app_us()
                     finally:
                         compositor.send_signal(signal.SIGCONT)
                         if probe.poll() is None:
                             probe.terminate(); probe.wait(timeout=10)
+                        if probe.stdin is not None:
+                            probe.stdin.close()
                 rows = [json.loads(line) for line in (stage / 'display.jsonl').read_text().splitlines()]
                 check = visibility.inspect(rows)
                 commits = {row['commit']: row for row in rows if row['event'] == 'surface-commit'}
@@ -102,9 +138,10 @@ def main():
                 assert geometries
                 if configured_size:
                     assert dict(width=1280, height=720) in geometries, geometries
-                if name != 'normal':
-                    assert not check['valid'] and check['invalid_intervals'], (name, check)
-                    assert any(i['end_app_us'] - i['start_app_us'] > 500000 for i in check['invalid_intervals'])
+                if hidden is not None:
+                    check['suppression'] = suppression.assert_classified(rows, hidden, resumed, end=ended)
+                    if supervised:
+                        check['suppression']['confirmed_resumed'] = confirmation['resumed']
                 # Synthetic compositor scheduling may have isolated delayed
                 # callbacks. Keep those as INVALID, never weaken the analyser.
                 outcomes[name] = dict(check, picture_ids_checked=True, configured_geometry=geometries,

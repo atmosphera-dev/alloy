@@ -638,6 +638,19 @@ def package_proof(out, evidence, fixtures):
             assert not policy.exists()
 
 
+def verify_render_grant(out, evidence):
+    """Run the selected-node test with both kernel fixture inodes required."""
+    log = evidence / 'render-grant.log'
+    with log.open('w') as output:
+        run(['bash', REPO / 'tools/run_guest_lock_unittests.sh',
+             out / 'alloy_guest_lock_unittests',
+             '--gtest_filter=LinuxLockTest.SelectedRenderGrantDoesNotAuthorizeOtherNodesOrDiskWrites',
+             '--test-launcher-retry-limit=0', '--test-launcher-jobs=1',
+             '--test-launcher-print-test-stdio=always'], stdout=output,
+            stderr=subprocess.STDOUT, timeout=240)
+    return dict(case='two-node-render-grant', status='passed', log=log.name)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
@@ -657,6 +670,8 @@ def main(argv=None):
     started = time.monotonic()
     result = dict(check=args.check, expected_hostname=args.expected_hostname, status='running', cases=[])
     try:
+        if args.check == 'all':
+            result['cases'].append(verify_render_grant(out, evidence))
         with Fixtures(REPO, tls_root=evidence / 'tls') as tls:
             if args.check != 'package':
                 result['cases'] += native_writers(out, evidence, tls)

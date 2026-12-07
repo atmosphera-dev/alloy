@@ -3,6 +3,7 @@
 """Lock-driver receipts must reject missing paths and weaker protection."""
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -10,10 +11,25 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from guest_lock_probe import bus_calls, inventory, inventory_equal, main, protected, role_of, wait_bus_output
+from guest_lock_probe import (bus_calls, inventory, inventory_equal, main, protected,
+                              role_of, verify_render_grant, wait_bus_output)
 
 
 class LockReceipts(unittest.TestCase):
+    def test_render_grant_requires_the_fixture_wrapper_and_named_test(self):
+        with tempfile.TemporaryDirectory() as directory, patch('guest_lock_probe.run') as runner:
+            root = Path(directory)
+            out = root / 'out'
+            self.assertEqual(verify_render_grant(out, root)['status'], 'passed')
+            command = runner.call_args.args[0]
+            self.assertEqual(command[0], 'bash')
+            self.assertEqual(command[1].name, 'run_guest_lock_unittests.sh')
+            self.assertEqual(command[2], out / 'alloy_guest_lock_unittests')
+            self.assertIn('--gtest_filter=LinuxLockTest.SelectedRenderGrantDoesNotAuthorizeOtherNodesOrDiskWrites', command)
+            runner.side_effect = subprocess.CalledProcessError(1, command)
+            with self.assertRaises(subprocess.CalledProcessError):
+                verify_render_grant(out, root)
+
     def test_expected_guest_accepts_the_supplied_validated_target(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

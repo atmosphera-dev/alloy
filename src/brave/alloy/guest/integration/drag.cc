@@ -83,7 +83,8 @@ void Actions::Reset() {
 }
 
 void Actions::Dispatch(Owner original, const stream::InteractionData& action,
-                           std::function<void(std::string)> completion) {
+                            std::function<void(std::string)> completion, DeliveryCheck admitted) {
+  if (!admitted()) { completion("retired"); return; }
   if (action.kind == "drag-enter-files") {
     if (!browser_ || original != owner_ || target_ || !live_(original, action.generation)) {
       completion("rejected:stale-generation"); return;
@@ -94,17 +95,18 @@ void Actions::Dispatch(Owner original, const stream::InteractionData& action,
     selection.details.Set("mode", "drop-files");
     content::AlloyGuestFileCapability::Select(frame, std::move(selection.details), base::BindOnce(
         [](base::WeakPtr<Actions> self, Owner original, stream::InteractionData action,
-            std::function<void(std::string)> completion,
+             std::function<void(std::string)> completion, DeliveryCheck admitted,
             std::optional<content::AlloyGuestFileCapability::Entries> entries) {
-          if (!self || !entries || entries->empty() || !self->browser_ || !self->live_(original, action.generation)) {
+          if (!admitted() || !self || !entries || entries->empty() || !self->browser_ || !self->live_(original, action.generation)) {
             completion("rejected:stale-generation"); return;
           }
           auto* contents = CefBrowserHostBase::FromBrowser(self->browser_)->GetWebContents();
           content::SnapshotAlloyGuestFiles(contents ? contents->GetPrimaryMainFrame() : nullptr,
               std::move(*entries), false, base::BindOnce(
               [](base::WeakPtr<Actions> self, Owner original, stream::InteractionData action,
-                  std::function<void(std::string)> completion, std::optional<content::AlloyGuestUploadFiles> files) {
-                if (!self || !files || !self->browser_ || self->target_ || !self->live_(original, action.generation)) {
+                   std::function<void(std::string)> completion, DeliveryCheck admitted,
+                   std::optional<content::AlloyGuestUploadFiles> files) {
+                 if (!admitted() || !self || !files || !self->browser_ || self->target_ || !self->live_(original, action.generation)) {
                   completion("rejected:stale-generation"); return;
                 }
                 auto data = stream::ParseDetails(action.details);
@@ -119,8 +121,8 @@ void Actions::Dispatch(Owner original, const stream::InteractionData& action,
                   event.modifiers = modifiers;
                  self->browser_->GetHost()->DragTargetDragEnter(drag, event, static_cast<cef_drag_operations_mask_t>(allowed));
                 self->target_ = true; completion("accepted");
-              }, self, original, std::move(action), std::move(completion)));
-        }, weak_.GetWeakPtr(), original, action, std::move(completion)));
+               }, self, original, std::move(action), std::move(completion), std::move(admitted)));
+         }, weak_.GetWeakPtr(), original, action, std::move(completion), std::move(admitted)));
     return;
   }
   if (action.kind != "edit") { completion(DispatchNow(original, action)); return; }
@@ -135,8 +137,8 @@ void Actions::Dispatch(Owner original, const stream::InteractionData& action,
   auto weak = weak_.GetWeakPtr();
   const auto live = live_;
   DispatchEditCaptured(browser_->GetFocusedFrame(), command,
-      [weak, live, original, generation = action.generation] {
-        return weak && live(original, generation);
+      [weak, live, original, generation = action.generation, admitted = std::move(admitted)] {
+        return admitted() && weak && live(original, generation);
       }, [completion = std::move(completion)](bool accepted) {
         completion(accepted ? "accepted" : "rejected:invalid");
       });

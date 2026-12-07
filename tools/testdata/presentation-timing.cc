@@ -49,10 +49,7 @@ int main() {
     assert(recovery.Update(timely,begin+30000));
   }
   assert(recovery.phase());assert(recovery.phase()->budget_us==5100);
-  TimingMailbox<uint64_t> mailbox;
-  assert(mailbox.Put(1)==1);
-  for (uint64_t i=2;i<=100000;++i) assert(!mailbox.Put(i));
-  assert(mailbox.Complete()==100000);assert(!mailbox.Complete());assert(mailbox.Put(100001)==100001);
-  mailbox.Reset();assert(!mailbox.Complete());
-  std::cout << "PRESENTATION_TIMING_MODEL_AND_MAILBOX_PASS\n";
+  // Latest-wins admission/completion/reset coverage moved with the production
+  // mailbox into GuestStreamClient.TimingCallsShareRefereeAndRetireLatestPendingWithoutRevival.
+  std::cout << "PRESENTATION_TIMING_MODEL_PASS\n";
 }

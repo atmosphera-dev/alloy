@@ -394,6 +394,10 @@ class Player::State {
   // samples have been submitted. Return the frame offset of the retained head.
   std::optional<size_t> ShedLiveAudio(const LiveAudioUnderflow::Event& event, uint64_t generation,
                                       std::vector<CefRefPtr<AlloyGuestAudioPacket>>& retired) {
+    if (!clock_ready_) return std::nullopt;
+    const uint64_t at = now_();
+    const auto delay = configured_audio_delay_us_ ? configured_audio_delay_us_ : picture_latency_.delay_us();
+    const auto due = PresentationReference(at, offset_, delay);
     LiveAudioRun run(generation);
     for (const auto& queued : play_audio_) {
       const auto& packet = queued.packet;
@@ -401,9 +405,9 @@ class Player::State {
       if (frames <= 0 || !run.Include(packet->GetGeneration(), packet->GetFirstSample(), packet->GetReferenceTimeUs(),
                                       frames, packet->GetGapTimeUs())) break;
     }
-    const size_t excess = run.excess();
+    const size_t excess = run.excess(due);
     if (!excess) return std::nullopt;
-    const uint64_t at = now_(), start = play_audio_.front().packet->GetReferenceTimeUs();
+    const uint64_t start = play_audio_.front().packet->GetReferenceTimeUs();
     uint64_t end = start;
     size_t remaining = excess;
     while (remaining) {

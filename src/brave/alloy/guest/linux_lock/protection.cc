@@ -11,6 +11,7 @@
 #include "base/files/file_util.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
+#include "base/process/alloy_guest_runtime.h"
 #include "base/strings/string_util.h"
 #include "base/values.h"
 
@@ -162,6 +163,16 @@ std::optional<std::array<std::string, 5>> LinuxProtectionFields(
   return std::array<std::string, 5>{developmental_unavailable ? "unavailable" : "data-writes-denied", std::move(*encoded_coverage),
       "verified-tmpfs", std::move(*encoded_native), std::move(*encoded_limits)};
 }
+std::optional<std::array<std::string, 5>> LinuxProtectionFieldsFromBootstrap(
+    int abi, const LinuxSandboxFacts& sandbox,
+    const alloy_guest_bootstrap_facts& validated_facts, bool gpu_ready,
+    bool gpu_node_usable, StartupCompositor startup_compositor) {
+  const std::string requested_node = validated_facts.gpu_adapter;
+  return LinuxProtectionFields(abi, sandbox, validated_facts.developmental_unavailable,
+      validated_facts.gpu_granted ? requested_node : std::string(), requested_node,
+      gpu_ready, gpu_node_usable, startup_compositor);
+}
+
 const char* GpuPictureModeName(GpuPictureMode mode) {
   switch (mode) {
     case GpuPictureMode::kGpu: return "gpu";

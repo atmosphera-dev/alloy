@@ -109,20 +109,21 @@ class NativeView final : public CefClient,
               bool pending_popup, std::string gpu_adapter, bool gpu_frames,
               std::function<void()> gpu_pictures_lost, std::function<void(bool)> picture_sent)
       : owner_(owner), emit_(std::move(emit)),
-         begin_document_(std::move(begin_document)), restart_(std::move(restart)),
+          begin_document_(std::move(begin_document)), restart_(std::move(restart)),
+          referee_(std::make_shared<ViewReferee>(owner.view)),
           stream_(owner, width, height, std::move(stream_event),
                   resource, clock,
                   [reference_clock](base::TimeTicks value) { return reference_clock->Map(value); },
                   std::move(gpu_adapter), gpu_frames, std::move(gpu_pictures_lost),
-                  std::move(picture_sent)),
+                  std::move(picture_sent), referee_),
           integration_(owner, std::move(integration_event), [this](Owner original) {
             return !closing_ && original == owner_ && DocumentReady();
            }, clock, [this] { return stream_.generation(); },
-           [this](Owner original, const stream::InteractionData& action,
-                       std::function<void(std::string)> completion) {
-              if (actions_) actions_->Dispatch(original, action, std::move(completion));
+            [this](Owner original, const stream::InteractionData& action,
+                        std::function<void(std::string)> completion, DeliveryCheck admitted) {
+               if (actions_) actions_->Dispatch(original, action, std::move(completion), std::move(admitted));
               else completion("rejected:invalid");
-            }),
+             }, referee_),
           clock_(std::move(clock)),
           media_(owner, reference_clock,
               [this](Owner original, std::string operation, std::string payload) {
@@ -188,6 +189,8 @@ class NativeView final : public CefClient,
     return !closing_ && !pending_popup_ && browser_ && stream_.started();
   }
   bool uses_gpu_pictures() const { return stream_.uses_gpu_pictures(); }
+  void ArmCpu(uint64_t epoch) { stream_.ArmCpu(epoch); }
+  bool HasCpu(uint64_t epoch) const { return stream_.HasCpu(epoch); }
   bool SetGpuPictures(bool enabled) {
     if (closing_ || stream_.uses_gpu_pictures() == enabled) return true;
     const auto previous = stream_.generation();
@@ -308,7 +311,9 @@ class NativeView final : public CefClient,
     media_.Retire();
     browser_ = nullptr;
     closed_ = true;
-    emit_({Message::kViewClosed, {}, 0, owner_, {}});
+    referee_->Boundary([emit = emit_, owner = owner_] {
+      emit({Message::kViewClosed, {}, 0, owner, {}});
+    });
   }
   bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int popup_id,
                       const CefString& url, const CefString& name, WindowOpenDisposition disposition,
@@ -582,6 +587,7 @@ class NativeView final : public CefClient,
   int status_ = 0;
   bool closing_ = false;
   bool closed_ = false;
+  const std::shared_ptr<ViewReferee> referee_;
   stream::View stream_;
   integration::NativeRequests integration_;
   CefRefPtr<integration::Menus> menus_;
@@ -830,7 +836,7 @@ int RunBrowser(const CefMainArgs& args) {
   bool gpu_crashed_before_prepared = false;
   std::optional<GpuRecovery> gpu_recovery;
   bool gpu_picture_failed = false;
-  bool cpu_progress = false;
+  uint64_t recovery_epoch = 0;
   bool gpu_capture_requested = false;
   GpuHost::AlloyGuestService last_gpu_service;
   auto gpu_epoch = std::make_unique<GpuEpoch>(base::BindRepeating(
@@ -849,8 +855,6 @@ int RunBrowser(const CefMainArgs& args) {
   auto picture_sent = [&](bool gpu) {
     if (gpu) {
       if (gpu_recovery && !gpu_picture_failed) gpu_recovery->GpuPicture();
-    } else {
-      cpu_progress = true;
     }
   };
   auto reported_gpu = GpuPictureMode::kGpu;
@@ -872,8 +876,12 @@ int RunBrowser(const CefMainArgs& args) {
     // have been observed (or no live stream needs a fallback frame).
     if (!gpu_recovery->wants_gpu() && gpu_capture_requested) {
       gpu_capture_requested = false;
-      cpu_progress = false;
-      for (auto& [id, view] : views) view->SetGpuPictures(false);
+      CHECK_NE(recovery_epoch, std::numeric_limits<uint64_t>::max());
+      ++recovery_epoch;
+      for (auto& [id, view] : views) {
+        view->ArmCpu(recovery_epoch);
+        view->SetGpuPictures(false);
+      }
     }
     using Recovery = GpuRecovery::State;
     const auto mode = gpu_recovery->state() == Recovery::kGpu ? GpuPictureMode::kGpu :
@@ -885,10 +893,10 @@ int RunBrowser(const CefMainArgs& args) {
     }
 
     if (gpu_recovery->state() != Recovery::kCpu) return;
-    const bool needs_cpu_picture = std::ranges::any_of(views, [](const auto& entry) {
-      return entry.second->producing_pictures();
+    const bool cpu_observed = std::ranges::all_of(views, [recovery_epoch](const auto& entry) {
+      return !entry.second->producing_pictures() || entry.second->HasCpu(recovery_epoch);
     });
-    if (!gpu_recovery->BeginRetry(Service(service), now, cpu_progress || !needs_cpu_picture)) return;
+    if (!gpu_recovery->BeginRetry(Service(service), now, cpu_observed)) return;
     gpu_capture_requested = true;
     for (auto& [id, view] : views) {
       if (!view->SetGpuPictures(true)) {
@@ -926,12 +934,14 @@ int RunBrowser(const CefMainArgs& args) {
                             std::move(payload)}, &packed))
          emit({Message::kExtensionEvent, {}, 0, original, std::move(packed)});
      };
-    return CefRefPtr<NativeView>(new NativeView(owner, width, height, emit, begin, restart,
+    auto view = CefRefPtr<NativeView>(new NativeView(owner, width, height, emit, begin, restart,
         std::move(event), [&resources](Envelope envelope, const std::vector<int>& handles) {
           return resources.Send(std::move(envelope), handles);
         }, std::move(integration_event), clock, reference_clock, create_popup, std::move(created),
         [&popups](uint64_t id) { popups->Abort(id); }, pending, settings.gpu_adapter,
-        gpu_capture_requested, gpu_pictures_lost, picture_sent));
+         gpu_capture_requested, gpu_pictures_lost, picture_sent));
+    if (recovery_epoch && !gpu_capture_requested) view->ArmCpu(recovery_epoch);
+    return view;
   };
   create_popup = [&](Owner opener, std::string url, std::string name, int disposition,
                       bool gesture, CefRect bounds) -> std::optional<PopupClient> {
@@ -998,8 +1008,7 @@ int RunBrowser(const CefMainArgs& args) {
     }
     if (!closing && preflight && preflight->done() && !prepared_queued) {
       settings.gpu_frames = preflight->gpu_ready() && !gpu_crashed_before_prepared;
-      auto protection = LinuxProtectionFields(abi, preflight->facts(), developmental,
-          facts.gpu_granted ? requested_node : std::string(), requested_node,
+      auto protection = LinuxProtectionFieldsFromBootstrap(abi, preflight->facts(), facts,
           settings.gpu_frames, node_usable, startup_compositor);
       if (settings.gpu_frames) features |= kGpuPicturesCapability;
       if (!protection || !PackFields({(*protection)[0], (*protection)[1], (*protection)[2],
@@ -1133,7 +1142,8 @@ int RunBrowser(const CefMainArgs& args) {
       DeliveryCheck check;
       if (IsViewWork(extension.feature, extension.operation)) {
         ExtensionRequest binding;
-        const size_t expected = extension.operation == kGuardedInputOperation ? 2 : 1;
+        const size_t expected = extension.operation == kGuardedInputOperation ||
+            extension.operation == kGuardedPublicationOperation ? 2 : 1;
         if (!resources.Receive(&guard) || guard.envelope.owner != request.owner ||
             guard.handles.size() != expected ||
             !UnpackExtension(guard.envelope.payload, &binding) ||
@@ -1160,6 +1170,7 @@ int RunBrowser(const CefMainArgs& args) {
           return ready == 0;  // EOF, data or descriptor error all fail closed.
         };
         if (extension.operation == kGuardedInputOperation) extension.operation = "input";
+        if (extension.operation == kGuardedPublicationOperation) extension.operation = "complete-ui";
       }
       // The one generic route. Providers validates the original native owner,
       // cancellation and exactly-once completion for every extension feature.

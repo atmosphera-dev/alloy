@@ -16,6 +16,7 @@
 #include "brave/alloy/guest/media/gpu_lease.h"
 #include "brave/alloy/guest/stream/input.h"
 #include "brave/alloy/guest/stream/presentation_timing.h"
+#include "brave/alloy/guest/session/view_referee.h"
 #include "cef/include/alloy/alloy_guest_session.h"
 #include <atomic>
 
@@ -112,14 +113,28 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
         std::to_string(sample.submitted), std::to_string(sample.latched), std::to_string(sample.presented),
         std::to_string(sample.refresh_ns), std::to_string(sample.uncertainty)}, &payload)) return false;
     std::optional<TimingCall> call;
-    uint64_t ticket = 0;
+    ViewReferee::Ticket superseded = 0;
     {
       std::lock_guard lock(mutex_);
       if (!started_ || document != owner_.document || !Current(owner_, generation)) return false;
-      call = timing_.Put(TimingCall{owner_, generation, std::move(payload)});
-      if (call) ticket = ++timing_ticket_;
+      const auto id = ++timing_ticket_;
+      std::weak_ptr<State> weak = shared_from_this();
+      const auto ticket = referee_->Admit({owner_, generation, ViewReferee::Kind::kTiming, id},
+          [weak, id](ViewReferee::Outcome outcome) {
+            if (auto self = weak.lock()) self->TimingComplete(id, outcome);
+          });
+      if (!ticket) return false;
+      TimingCall next{owner_, generation, std::move(payload), id, ticket};
+      if (active_timing_) {
+        if (pending_timing_) superseded = pending_timing_->ticket;
+        pending_timing_ = std::move(next);
+      } else {
+        active_timing_ = next;
+        call = std::move(next);
+      }
     }
-    return !call || SendTiming(std::move(*call), ticket);
+    if (superseded) referee_->Resolve(superseded, ViewReferee::Outcome::kRetired);
+    return !call || SendTiming(std::move(*call));
   }
   void Event(Owner owner, std::string operation, std::string payload) override {
     if (operation == "native-frame-clock") {
@@ -128,32 +143,31 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       for (unsigned i = 0; i < 6; ++i)
         if (!ParseUnsigned(fields[i], &values[i])) { Unavailable(); return; }
       if (values[2] > 1) { Unavailable(); return; }
-      std::lock_guard lock(mutex_);
-      if (!Current(owner, values[0])) return;
-      timing_receipt_ = TimingReceipt{owner, values[0], values[1], values[2] != 0,
-                                     values[3], values[4], values[5]};
-      if (!timing_dispatch_queued_) {
-        timing_dispatch_queued_ = true;
-        tasks_.push_back([this, ticket = timing_receipt_ticket_] {
-          std::optional<TimingReceipt> receipt;
-          {
-            std::lock_guard guard(mutex_);
-            if (ticket != timing_receipt_ticket_) return;
-            timing_dispatch_queued_ = false;
-            receipt = std::exchange(timing_receipt_, std::nullopt);
-            if (!receipt || !Current(receipt->owner, receipt->generation)) return;
-          }
-          handler_->OnPresentationTiming(receipt->epoch, receipt->phased, receipt->begin,
-                                         receipt->interval, receipt->budget);
-        });
+      ViewReferee::Ticket ticket = 0;
+      {
+        std::lock_guard lock(mutex_);
+        if (!Current(owner, values[0])) return;
+        TimingReceipt receipt{owner, values[0], values[1], values[2] != 0,
+                              values[3], values[4], values[5]};
+        if (timing_receipt_) {
+          *timing_receipt_ = receipt;
+          return;
+        }
+        timing_receipt_ = std::make_shared<TimingReceipt>(receipt);
+        std::weak_ptr<State> weak = shared_from_this();
+        ticket = referee_->Admit({owner, values[0], ViewReferee::Kind::kTiming, ++timing_ticket_},
+            [weak, receipt = timing_receipt_](ViewReferee::Outcome outcome) {
+              if (auto self = weak.lock()) self->QueueTimingReceipt(receipt, outcome);
+            });
       }
-      cv_.notify_one();
+      referee_->Resolve(ticket, ViewReferee::Outcome::kDelivered);
     } else if (operation == "configured") {
       std::vector<std::string> fields;
-      uint64_t generation = 0;
+      uint64_t generation = 0, cpu_epoch = 0;
       int width = 0, height = 0;
       double scale = 0;
-      const bool observe_cpu = UnpackFields(payload, 5, &fields) && fields[4] == "observe-cpu";
+      const bool observe_cpu = UnpackFields(payload, 6, &fields) && fields[4] == "observe-cpu" &&
+          ParseUnsigned(fields[5], &cpu_epoch) && cpu_epoch;
       if ((!observe_cpu && !UnpackFields(payload, 4, &fields)) ||
           !ParseUnsigned(fields[0], &generation) || !generation ||
           !base::StringToInt(fields[1], &width) || width <= 0 ||
@@ -162,21 +176,22 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
         Unavailable();
         return;
       }
-      std::vector<FrameInfo> stale;
       {
         std::lock_guard lock(mutex_);
         if (retired_ || owner != owner_ || generation <= generation_) return;
         generation_ = generation;
-        observe_cpu_picture_ = observe_cpu;
-        timing_.Reset(); ++timing_ticket_;
-        DropTimingReceipts();
-        TakeStaleFrames(stale);
+        observe_cpu_epoch_ = cpu_epoch;
+        DetachTimingReceipt();
+      }
+      referee_->Advance(owner, generation, true);
+      {
+        std::lock_guard lock(mutex_);
+        if (retired_) return;
         tasks_.push_back([this, generation, width, height, scale] {
           handler_->OnConfigured(generation, width, height, scale);
         });
         cv_.notify_one();
       }
-      for (auto info : stale) Released(info, true);
     } else if (operation == "window-open") {
       std::vector<std::string> outer, fields;
       uint64_t id = 0; int values[6] = {};
@@ -291,21 +306,23 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     Accept(resource.envelope.owner, request.payload, &resource);
   }
   void OwnerChanged(Owner owner) override {
-    std::vector<FrameInfo> release;
+    uint64_t generation = 0;
     {
       std::lock_guard lock(mutex_);
       if (Older(owner, owner_)) return;
-      if (owner != owner_) { timing_.Reset(); ++timing_ticket_; DropTimingReceipts(); }
+      if (!referee_) referee_ = endpoint_.referee ? endpoint_.referee() :
+          std::make_shared<ViewReferee>(owner.view);
+      if (owner != owner_) DetachTimingReceipt();
       owner_ = owner;
+      generation = generation_;
       for (auto found = windows_.begin(); found != windows_.end();) {
         if (found->second.owner != owner) {
           if (found->second.announced) QueueWindowRetired(found->first, "owner-retired");
           found = windows_.erase(found);
         } else { ++found; }
       }
-      TakeStaleFrames(release);
     }
-    for (auto info : release) Released(info, true);
+    referee_->Advance(owner, generation, true);
   }
   void ViewRetired(uint64_t view) override {
     std::lock_guard lock(mutex_);
@@ -315,30 +332,23 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     windows_.erase(found);
   }
   void Revoke() override {
-    std::vector<FrameInfo> stale;
     {
       std::lock_guard lock(mutex_);
       if (retired_ || revoked_) return;
       revoked_ = true;
-      timing_.Reset();
-      ++timing_ticket_;
-      DropTimingReceipts();
-      for (const auto& entry : pending_) stale.push_back(entry.second.info);
-      pending_.clear();
+      DetachTimingReceipt();
     }
-    for (auto info : stale) Released(info, true);
+    referee_->BeginClose(true);
   }
   void Retire() override {
-    std::map<uint64_t, Pending> pending;
     std::shared_ptr<media::GpuRetirements> gpu;
+    if (referee_) referee_->BeginClose(true);
     {
       std::lock_guard lock(mutex_);
       if (retired_) return;
       retired_ = true;
-      timing_.Reset(); ++timing_ticket_;
-      DropTimingReceipts();
+      DetachTimingReceipt();
       windows_.clear();
-      pending.swap(pending_);
       gpu = std::move(gpu_retirements_);
       cv_.notify_one();
     }
@@ -353,43 +363,82 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   bool Current(Owner owner, uint64_t generation) const {
     return !retired_ && !revoked_ && owner == owner_ && generation == generation_;
   }
-  struct TimingCall { Owner owner; uint64_t generation; std::string payload; };
+  struct TimingCall {
+    Owner owner;
+    uint64_t generation;
+    std::string payload;
+    uint64_t id;
+    ViewReferee::Ticket ticket;
+  };
   struct TimingReceipt {
     Owner owner;
     uint64_t generation, epoch;
     bool phased;
     uint64_t begin, interval, budget;
   };
-  void DropTimingReceipts() {
+  void DetachTimingReceipt() {
     timing_receipt_.reset();
-    timing_dispatch_queued_ = false;
-    ++timing_receipt_ticket_;
   }
-  bool SendTiming(TimingCall call, uint64_t ticket) {
+  void QueueTimingReceipt(std::shared_ptr<TimingReceipt> receipt, ViewReferee::Outcome outcome) {
+    std::lock_guard lock(mutex_);
+    if (outcome != ViewReferee::Outcome::kDelivered) {
+      if (timing_receipt_ == receipt) DetachTimingReceipt();
+      return;
+    }
+    tasks_.push_back([this, receipt] { DeliverTimingReceipt(receipt); });
+    tasks_.back().terminal = true;
+    cv_.notify_one();
+  }
+  void DeliverTimingReceipt(const std::shared_ptr<TimingReceipt>& slot) {
+    TimingReceipt receipt;
     {
       std::lock_guard lock(mutex_);
-      if (ticket != timing_ticket_ || !Current(call.owner, call.generation)) return false;
+      receipt = *slot;
+      if (timing_receipt_ == slot) DetachTimingReceipt();
+    }
+    handler_->OnPresentationTiming(receipt.epoch, receipt.phased, receipt.begin,
+                                   receipt.interval, receipt.budget);
+  }
+  bool SendTiming(TimingCall call) {
+    {
+      std::lock_guard lock(mutex_);
+      if (!active_timing_ || active_timing_->id != call.id ||
+          !Current(call.owner, call.generation)) return false;
     }
     std::weak_ptr<State> weak = shared_from_this();
     const bool queued = endpoint_.owned_call(Feature::kStream, call.owner, "presentation-timing", std::move(call.payload),
-        [weak, ticket](ProviderResult result, uint64_t, std::string) {
-          if (auto self = weak.lock()) self->TimingComplete(ticket, result);
+        [weak, ticket = call.ticket](ProviderResult result, uint64_t, std::string) {
+          if (auto self = weak.lock()) self->ResolveTiming(ticket, result);
         });
-    if (!queued) TimingComplete(ticket, ProviderResult::kFailed);
+    if (!queued) ResolveTiming(call.ticket, ProviderResult::kFailed);
     return queued;
   }
-  void TimingComplete(uint64_t ticket, ProviderResult result) {
+  void ResolveTiming(ViewReferee::Ticket ticket, ProviderResult result) {
+    const bool failed = result != ProviderResult::kOk && result != ProviderResult::kCancelled &&
+        result != ProviderResult::kRetired;
+    if (referee_->Resolve(ticket, failed ? ViewReferee::Outcome::kFailed :
+        result == ProviderResult::kOk ? ViewReferee::Outcome::kDelivered : ViewReferee::Outcome::kRetired) &&
+        failed) Unavailable();
+  }
+  void TimingComplete(uint64_t id, ViewReferee::Outcome outcome) {
     std::optional<TimingCall> next;
-    uint64_t next_ticket = 0;
+    ViewReferee::Ticket retired = 0;
     {
       std::lock_guard lock(mutex_);
-      if (retired_ || timing_ticket_ != ticket) return;
-      next = timing_.Complete();
-      if (next) next_ticket = ++timing_ticket_;
+      if (pending_timing_ && pending_timing_->id == id) pending_timing_.reset();
+      if (!active_timing_ || active_timing_->id != id) return;
+      active_timing_.reset();
+      next = std::exchange(pending_timing_, std::nullopt);
+      if (next && outcome != ViewReferee::Outcome::kRetired &&
+          outcome != ViewReferee::Outcome::kCancelled && Current(next->owner, next->generation)) {
+        active_timing_ = next;
+      } else if (next) {
+        retired = next->ticket;
+        next.reset();
+      }
     }
-    if (result != ProviderResult::kOk && result != ProviderResult::kCancelled &&
-        result != ProviderResult::kRetired) Unavailable();
-    if (next) SendTiming(std::move(*next), next_ticket);
+    if (retired) referee_->Resolve(retired, ViewReferee::Outcome::kRetired);
+    if (next) SendTiming(std::move(*next));
   }
   struct Window { Owner owner; bool announced; };
   bool DecideWindow(uint64_t id, bool allow, int width, int height, double scale,
@@ -415,26 +464,61 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     tasks_.push_back([this, id, reason = std::move(reason)] { handler_->OnWindowRetired(id, reason); });
     cv_.notify_one();
   }
+  struct FrameDelivery {
+    FrameInfo info;
+    ViewReferee::Ticket ticket = 0;
+    bool joined = false;
+    CefRefPtr<AlloyGuestFrame> frame;
+  };
   struct Pending {
     FrameInfo info;
     std::string description;
     bool announced = false;
     std::vector<base::ScopedFD> handles;
+    std::shared_ptr<FrameDelivery> delivery;
   };
   bool StaleFrame(const FrameInfo& info) const {
     return Older(info.owner, owner_) || (info.owner == owner_ && info.generation < generation_);
   }
-  void TakeStaleFrames(std::vector<FrameInfo>& stale) {
-    for (auto it = pending_.begin(); it != pending_.end();) {
-      if (!StaleFrame(it->second.info)) { ++it; continue; }
-      stale.push_back(it->second.info);
-      it = pending_.erase(it);
+  void FinishFrame(const std::shared_ptr<FrameDelivery>& delivery, ViewReferee::Outcome outcome) {
+    bool release = false;
+    {
+      std::lock_guard lock(mutex_);
+      pending_.erase(delivery->info.token);
+      if (outcome == ViewReferee::Outcome::kDelivered && delivery->frame) {
+        tasks_.push_back([this, info = delivery->info, frame = std::move(delivery->frame)] {
+          DeliverFrame(info, frame);
+        });
+        tasks_.back().terminal = true;
+        cv_.notify_one();
+      } else {
+        // Once import starts, its independent reference/fence path owns safe
+        // storage release. An epoch ending cannot return that credit early.
+        release = !delivery->joined;
+      }
+    }
+    if (release) Released(delivery->info, true);
+  }
+  void DeliverFrame(const FrameInfo& info, CefRefPtr<AlloyGuestFrame> frame) {
+    handler_->OnFrame(frame);
+    uint64_t observed_cpu = 0;
+    {
+      std::lock_guard lock(mutex_);
+      if (Current(info.owner, info.generation) && IsAdvancingCpuPicture(info))
+        observed_cpu = std::exchange(observe_cpu_epoch_, 0);
+    }
+    // Only a returned callback for the still-current CPU epoch can authorize
+    // retry. Draining an old ready frame cannot observe a replacement epoch.
+    if (observed_cpu) {
+      std::string payload;
+      PackFields({std::to_string(info.generation), std::to_string(observed_cpu), std::to_string(info.token)}, &payload);
+      Call("picture-observed", std::move(payload));
     }
   }
   void QueueInteraction(Owner owner, InteractionData input) {
     auto receipt = MakeInteraction(owner, std::move(input));
     tasks_.push_back([this, receipt] { handler_->OnInteraction(receipt); });
-    tasks_.back().interaction = true;
+    tasks_.back().terminal = true;
     cv_.notify_one();
   }
   void Unavailable() {
@@ -444,38 +528,64 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     cv_.notify_one();
   }
   void Released(FrameInfo info, bool retired = false) {
+    ViewReferee::Ticket ticket = 0;
     {
       std::lock_guard lock(mutex_);
       auto found = live_.find(info.token);
       if (found == live_.end()) return;
-      retired = retired || revoked_ || retired_frames_.erase(info.token);
-      bytes_ -= found->second;
-      live_.erase(found);
-      if (retired_) return;
+      found->second.safe = true;
+      found->second.retired |= retired || revoked_;
+      ticket = found->second.ticket;
     }
-    // Release is a session-owned lease operation, not a stale document action.
-    // The native pool separately checks the complete original owner and token.
-    endpoint_.release(Feature::kStream, info.owner,
-                      (retired ? "retired:" : "") + std::to_string(info.token));
+    referee_->Resolve(ticket, ViewReferee::Outcome::kDelivered);
+    SettleLease(info);
   }
   void FailedGpuLease(FrameInfo info) {
+    ViewReferee::Ticket ticket = 0;
     {
       std::lock_guard lock(mutex_);
       const auto found = live_.find(info.token);
-      if (retired_ || found == live_.end()) return;
-      bytes_ -= found->second;
-      live_.erase(found);
-      retired_frames_.erase(info.token);
+      if (found == live_.end()) return;
+      found->second.safe = found->second.failed = true;
+      ticket = found->second.ticket;
     }
-    // A late fence error belongs to its original GPU lease, even if newer
-    // CPU frames are already live. The producer settles the mode transition.
-    endpoint_.release(Feature::kStream, info.owner, "failed:" + std::to_string(info.token));
-    Unavailable();
+    referee_->Resolve(ticket, ViewReferee::Outcome::kFailed);
+    SettleLease(info);
+  }
+  void LeaseEnded(FrameInfo info, ViewReferee::Outcome outcome) {
+    {
+      std::lock_guard lock(mutex_);
+      const auto found = live_.find(info.token);
+      if (found == live_.end()) return;
+      found->second.ended = true;
+      found->second.retired |= outcome == ViewReferee::Outcome::kRetired ||
+          outcome == ViewReferee::Outcome::kCancelled;
+    }
+    SettleLease(info);
+  }
+  void SettleLease(FrameInfo info) {
+    bool retired = false, failed = false;
+    {
+      std::lock_guard lock(mutex_);
+      const auto found = live_.find(info.token);
+      if (found == live_.end() || !found->second.safe || !found->second.ended) return;
+      retired = found->second.retired;
+      failed = found->second.failed;
+      bytes_ -= found->second.bytes;
+      live_.erase(found);
+      if (retired_) return;
+    }
+    // Ending generation eligibility never overrides the independent storage
+    // and consumer-fence lifetime. Return the original credit exactly once.
+    endpoint_.release(Feature::kStream, info.owner,
+        (failed ? "failed:" : retired ? "retired:" : "") + std::to_string(info.token));
+    if (failed) Unavailable();
   }
   void Accept(Owner owner, const std::string& description, stream::Resource* resource) {
     FrameInfo info;
     if (!UnpackFrame(owner, description, &info)) { Unavailable(); return; }
     std::vector<base::ScopedFD> ready;
+    std::shared_ptr<FrameDelivery> delivery;
     std::shared_ptr<media::GpuRetirements> retirements;
     bool stale = false;
     {
@@ -491,10 +601,24 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
         const auto other = resource ? last_announcement_ : last_resource_;
         if (info.token <= other || live_.contains(info.token) || live_.size() >= slots_ ||
             info.bytes > budget_ - bytes_) return;
-        live_.emplace(info.token, info.bytes);
+        std::weak_ptr<State> weak = shared_from_this();
+        auto admitted = std::make_shared<FrameDelivery>();
+        admitted->info = info;
+        const auto tickets = referee_->AdmitPair(
+            {owner, info.generation, ViewReferee::Kind::kLease, info.token},
+            [weak, info](ViewReferee::Outcome outcome) {
+              if (auto self = weak.lock()) self->LeaseEnded(info, outcome);
+            }, {owner, info.generation, ViewReferee::Kind::kFrame, info.token},
+            [weak, admitted](ViewReferee::Outcome outcome) {
+              if (auto self = weak.lock()) self->FinishFrame(admitted, outcome);
+            });
+        if (!tickets.first) return;
+        admitted->ticket = tickets.second;
+        live_.emplace(info.token, LiveLease{info.bytes, tickets.first});
         bytes_ += info.bytes;
         Pending pending;
         pending.info = info; pending.description = description;
+        pending.delivery = std::move(admitted);
         found = pending_.emplace(info.token, std::move(pending)).first;
       }
       auto& pending = found->second;
@@ -508,6 +632,8 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       }
       stale = StaleFrame(info);
       if (!stale && (!pending.announced || pending.handles.empty())) return;
+      delivery = pending.delivery;
+      delivery->joined = !stale;
       ready = std::move(pending.handles);
       pending_.erase(found);
       if (!stale && !info.gpu.planes.empty()) {
@@ -515,7 +641,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
         retirements = gpu_retirements_;
       }
     }
-    if (stale) { Released(info, true); return; }
+    if (stale) { referee_->Resolve(delivery->ticket, ViewReferee::Outcome::kRetired); return; }
     std::weak_ptr<State> weak = shared_from_this();
     auto release = [weak, info] {
       if (auto self = weak.lock()) self->Released(info);
@@ -527,25 +653,15 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       frame = gpu_import_(info, std::move(ready), std::move(retirements), std::move(release),
           [weak, info] { if (auto self = weak.lock()) self->FailedGpuLease(info); }, membership_);
     }
-    if (!frame) { Unavailable(); return; }
-    std::lock_guard lock(mutex_);
-    if (retired_) return;
-    tasks_.push_back([this, info, frame] {
-      bool current;
-      bool observed_cpu = false;
-      {
-        std::lock_guard guard(mutex_);
-        current = Current(info.owner, info.generation);
-        if (!current && live_.contains(info.token)) retired_frames_.insert(info.token);
-        if (current && IsAdvancingCpuPicture(info))
-          observed_cpu = std::exchange(observe_cpu_picture_, false);
-      }
-      if (current) handler_->OnFrame(frame);
-      // A wire send isn't delivery: the next configuration could otherwise
-      // retire the only CPU picture while its callback is still queued.
-      if (observed_cpu) Call("picture-observed", std::to_string(info.generation));
-    });
-    cv_.notify_one();
+    if (!frame) {
+      referee_->Resolve(delivery->ticket, ViewReferee::Outcome::kFailed);
+      Unavailable(); return;
+    }
+    {
+      std::lock_guard lock(mutex_);
+      delivery->frame = frame;
+    }
+    referee_->Resolve(delivery->ticket, ViewReferee::Outcome::kDelivered);
   }
   void Run() {
     for (;;) {
@@ -558,14 +674,14 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
         if (retired_) {
           abandoned.swap(tasks_);
         } else {
-          skip = revoked_ && !tasks_.front().interaction;
+          skip = revoked_ && !tasks_.front().terminal;
           task = std::move(tasks_.front()); tasks_.pop_front();
         }
       }
       if (!task) {
-        // Do not deliver stale pictures/timing. Terminal interactions already
-        // taken from the registry must still reach the handler before close.
-        for (auto& pending : abandoned) if (pending.interaction) pending();
+        // Ready frame/timing payloads and claimed interaction outcomes own
+        // delivery even after ordinary callback admission has been revoked.
+        for (auto& pending : abandoned) if (pending.terminal) pending();
         break;
       }
       if (!skip) task();
@@ -588,22 +704,25 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   uint64_t budget_ = 0, bytes_ = 0, generation_ = 0;
   uint64_t last_resource_ = 0, last_announcement_ = 0;
   Owner owner_;
-  TimingMailbox<TimingCall> timing_;
-  std::optional<TimingReceipt> timing_receipt_;
-  bool timing_dispatch_queued_ = false;
+  std::shared_ptr<ViewReferee> referee_;
+  std::optional<TimingCall> active_timing_, pending_timing_;
+  std::shared_ptr<TimingReceipt> timing_receipt_;
   uint64_t timing_ticket_ = 0;
-  uint64_t timing_receipt_ticket_ = 0;
   CefRefPtr<AlloyGuestStreamHandler> handler_;
   struct Task : std::function<void()> {
     using std::function<void()>::function;
-    bool interaction = false;
+    bool terminal = false;
   };
   std::deque<Task> tasks_;
   bool revoked_ = false;
   std::map<uint64_t, Pending> pending_;
-  bool observe_cpu_picture_ = false;
-  std::set<uint64_t> retired_frames_;
-  std::map<uint64_t, size_t> live_;
+  uint64_t observe_cpu_epoch_ = 0;
+  struct LiveLease {
+    size_t bytes;
+    ViewReferee::Ticket ticket;
+    bool safe = false, ended = false, retired = false, failed = false;
+  };
+  std::map<uint64_t, LiveLease> live_;
   std::map<uint64_t, Window> windows_;
   std::shared_ptr<media::GpuRetirements> gpu_retirements_;
 };

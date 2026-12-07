@@ -6,7 +6,7 @@
 #include "brave/alloy/guest/session/session.h"
 #include "brave/alloy/guest/stream/interaction.h"
 #include "brave/alloy/guest/stream/popup.h"
-#include "brave/alloy/guest/session/interactions.h"
+#include "brave/alloy/guest/session/view_referee.h"
 
 #include <array>
 #include <cerrno>
@@ -320,37 +320,71 @@ TEST(GuestInteractions, ActualReceiptOperationFitsAtExactControlBoundary) {
   EXPECT_FALSE(FitsInteraction(input));
 }
 TEST(GuestInteractions, EveryFeatureSharesIdsAndOneExactlyOnceReceipt) {
-  Interactions tracker;
-  tracker.BeginView(kOwner.view);
+  ViewReferee tracker(kOwner.view);
+  std::vector<ViewReferee::Action> delivered;
   for (size_t index = 0; index < kFeatureNames.size(); ++index) {
-    auto id = tracker.Next(kOwner.view); ASSERT_TRUE(id); EXPECT_EQ(index + 1, *id);
+    auto id = tracker.NextInteraction(); ASSERT_TRUE(id); EXPECT_EQ(index + 1, *id);
     InteractionData input{*id, kOwner.document, 5, 0, 7, 0, "app", "fixture", {}, "{}"};
     auto feature = static_cast<Feature>(index);
-    ASSERT_TRUE(tracker.Track(feature, kOwner, input));
+    ASSERT_TRUE(tracker.AdmitInteraction(feature, kOwner, input,
+        [&](ViewReferee::Action action) { delivered.push_back(std::move(action)); }));
     auto wrong = input; wrong.capture_us++; wrong.outcome = "accepted";
-    EXPECT_EQ(Interactions::Receipt::kInvalid, tracker.Receive(feature, kOwner, wrong));
+    EXPECT_EQ(ViewReferee::Receipt::kInvalid, tracker.ResolveInteraction(feature, kOwner, wrong));
     input.outcome = "accepted"; input.dispatch_us = 123;
-    EXPECT_EQ(Interactions::Receipt::kReady, tracker.Receive(feature, kOwner, input));
-    EXPECT_EQ(Interactions::Receipt::kMissing, tracker.Receive(feature, kOwner, input));
-    EXPECT_FALSE(tracker.Complete(kOwner.view, input.id));
+    EXPECT_EQ(ViewReferee::Receipt::kReady, tracker.ResolveInteraction(feature, kOwner, input));
+    EXPECT_EQ(ViewReferee::Receipt::kMissing, tracker.ResolveInteraction(feature, kOwner, input));
+    EXPECT_FALSE(tracker.CompleteInteraction(input.id, ProviderResult::kUnavailable, 0, kOwner));
+    ASSERT_EQ(index + 1, delivered.size());
+    EXPECT_EQ(input.dispatch_us, delivered.back().input.dispatch_us);
   }
 }
 TEST(GuestInteractions, OldOwnersAndRetiredActionsCannotStealOrReviveReceipts) {
-  Interactions tracker;
-  tracker.BeginView(kOwner.view);
+  ViewReferee tracker(kOwner.view);
+  std::vector<ViewReferee::Action> delivered;
+  auto deliver = [&](ViewReferee::Action action) { delivered.push_back(std::move(action)); };
   InteractionData input{1, kOwner.document, 5, 0, 7, 0, "agent", "fixture", {}, "{}"};
-  ASSERT_TRUE(tracker.Track(Feature::kStream, kOwner, input));
+  ASSERT_TRUE(tracker.AdmitInteraction(Feature::kStream, kOwner, input, deliver));
   auto receipt = input; receipt.outcome = "accepted";
   auto wrong = kOwner; wrong.generation++;
-  EXPECT_EQ(Interactions::Receipt::kInvalid, tracker.Receive(Feature::kStream, wrong, receipt));
-  auto completed = tracker.Complete(kOwner.view, 1); ASSERT_TRUE(completed);
-  EXPECT_EQ(input.source, completed->input.source);
-  EXPECT_EQ(Interactions::Receipt::kMissing, tracker.Receive(Feature::kStream, kOwner, receipt));
-  input.id = 2; ASSERT_TRUE(tracker.Track(Feature::kAccessibility, kOwner, input));
-  tracker.RetireView(kOwner.view);
-  EXPECT_FALSE(tracker.Next(kOwner.view));
-  EXPECT_FALSE(tracker.Complete(kOwner.view, 2));
-  EXPECT_FALSE(tracker.Track(Feature::kStream, kOwner, input));
+  EXPECT_EQ(ViewReferee::Receipt::kInvalid, tracker.ResolveInteraction(Feature::kStream, wrong, receipt));
+  ASSERT_TRUE(tracker.CompleteInteraction(1, ProviderResult::kUnavailable, 0, kOwner));
+  ASSERT_EQ(1u, delivered.size());
+  EXPECT_EQ(input.source, delivered.front().input.source);
+  EXPECT_EQ(ViewReferee::Receipt::kMissing, tracker.ResolveInteraction(Feature::kStream, kOwner, receipt));
+  input.id = 2; ASSERT_TRUE(tracker.AdmitInteraction(Feature::kAccessibility, kOwner, input, deliver));
+  tracker.EndDrain(false);
+  EXPECT_FALSE(tracker.NextInteraction());
+  EXPECT_FALSE(tracker.CompleteInteraction(2, ProviderResult::kUnavailable, 0, kOwner));
+  EXPECT_FALSE(tracker.AdmitInteraction(Feature::kStream, kOwner, input, deliver));
+  ASSERT_EQ(2u, delivered.size());
+  EXPECT_EQ("cancelled-unobserved", delivered.back().input.outcome);
+}
+TEST(GuestInteractions, NativeResultsWaitForEarlierAdmissionsAcrossFeatures) {
+  ViewReferee tracker(kOwner.view);
+  std::vector<ViewReferee::Action> delivered;
+  auto deliver = [&](ViewReferee::Action action) { delivered.push_back(std::move(action)); };
+  InteractionData first{1, kOwner.document, 5, 0, 7, 0, "app", "fixture", {}, "{}"};
+  auto second = first;
+  second.id = 2;
+  ASSERT_TRUE(tracker.AdmitInteraction(Feature::kIntegration, kOwner, first, deliver));
+  ASSERT_TRUE(tracker.AdmitInteraction(Feature::kStream, kOwner, second, deliver));
+  second.outcome = "accepted";
+  second.dispatch_us = 42;
+  EXPECT_EQ(ViewReferee::Receipt::kPending, tracker.ResolveInteraction(Feature::kStream, kOwner, second));
+  EXPECT_TRUE(delivered.empty());
+  // Other work is never queued behind the input ACK lane.
+  bool picture = false;
+  auto frame = tracker.Admit({kOwner, 5, ViewReferee::Kind::kFrame, 1},
+      [&](ViewReferee::Outcome) { picture = true; });
+  EXPECT_TRUE(tracker.Resolve(frame, ViewReferee::Outcome::kDelivered));
+  EXPECT_TRUE(picture);
+  first.outcome = "offered"; first.dispatch_us = 43;
+  EXPECT_EQ(ViewReferee::Receipt::kReady, tracker.ResolveInteraction(Feature::kIntegration, kOwner, first));
+  ASSERT_EQ(2u, delivered.size());
+  EXPECT_EQ(1u, delivered[0].input.id);
+  EXPECT_EQ("offered", delivered[0].input.outcome);
+  EXPECT_EQ(2u, delivered[1].input.id);
+  EXPECT_EQ(42u, delivered[1].input.dispatch_us);
 }
 TEST(GuestWindows, NativeAndAppViewNamespacesCannotRace) {
   Session host, client;

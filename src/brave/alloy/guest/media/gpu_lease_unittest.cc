@@ -119,7 +119,18 @@ TEST(GuestGpuLease, BothConsumerFencesGateTheOriginalReleaseAfterFinalReference)
   frame = nullptr; display = nullptr;
   const uint64_t signal = 1; ASSERT_EQ(8, write(a.get(), &signal, 8));
   recorder = nullptr;
-  { std::unique_lock lock(mutex); EXPECT_FALSE(cv.wait_for(lock, std::chrono::milliseconds(30), [&] { return released; })); }
+  bool processed = false;
+  std::vector<base::ScopedFD> marker;
+  marker.emplace_back(eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK));
+  retirements->Retire({}, std::move(marker), [&](bool ok) {
+    EXPECT_TRUE(ok);
+    std::lock_guard lock(mutex); processed = true; cv.notify_one();
+  });
+  {
+    std::unique_lock lock(mutex);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return processed; }));
+    EXPECT_EQ(0, released);  // The original lease was processed before this marker.
+  }
   EXPECT_NE(-1, fcntl(owned, F_GETFD));
   ASSERT_EQ(8, write(b.get(), &signal, 8));
   { std::unique_lock lock(mutex); ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return released; })); EXPECT_EQ(1, released); }

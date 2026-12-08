@@ -83,8 +83,7 @@ void Actions::Reset() {
 }
 
 void Actions::Dispatch(Owner original, const stream::InteractionData& action,
-                            std::function<void(std::string)> completion, DeliveryCheck admitted) {
-  if (!admitted()) { completion("retired"); return; }
+                            std::function<void(std::string)> completion, DeliveryCheck claim) {
   if (action.kind == "drag-enter-files") {
     if (!browser_ || original != owner_ || target_ || !live_(original, action.generation)) {
       completion("rejected:stale-generation"); return;
@@ -95,18 +94,18 @@ void Actions::Dispatch(Owner original, const stream::InteractionData& action,
     selection.details.Set("mode", "drop-files");
     content::AlloyGuestFileCapability::Select(frame, std::move(selection.details), base::BindOnce(
         [](base::WeakPtr<Actions> self, Owner original, stream::InteractionData action,
-             std::function<void(std::string)> completion, DeliveryCheck admitted,
-            std::optional<content::AlloyGuestFileCapability::Entries> entries) {
-          if (!admitted() || !self || !entries || entries->empty() || !self->browser_ || !self->live_(original, action.generation)) {
+             std::function<void(std::string)> completion, DeliveryCheck claim,
+             std::optional<content::AlloyGuestFileCapability::Entries> entries) {
+          if (!self || !entries || entries->empty() || !self->browser_ || !self->live_(original, action.generation)) {
             completion("rejected:stale-generation"); return;
           }
           auto* contents = CefBrowserHostBase::FromBrowser(self->browser_)->GetWebContents();
           content::SnapshotAlloyGuestFiles(contents ? contents->GetPrimaryMainFrame() : nullptr,
               std::move(*entries), false, base::BindOnce(
               [](base::WeakPtr<Actions> self, Owner original, stream::InteractionData action,
-                   std::function<void(std::string)> completion, DeliveryCheck admitted,
+                   std::function<void(std::string)> completion, DeliveryCheck claim,
                    std::optional<content::AlloyGuestUploadFiles> files) {
-                 if (!admitted() || !self || !files || !self->browser_ || self->target_ || !self->live_(original, action.generation)) {
+                 if (!self || !files || !self->browser_ || self->target_ || !self->live_(original, action.generation)) {
                   completion("rejected:stale-generation"); return;
                 }
                 auto data = stream::ParseDetails(action.details);
@@ -118,14 +117,17 @@ void Actions::Dispatch(Owner original, const stream::InteractionData& action,
                  content::DropData drop;
                  drop.filenames = std::move(files->files);
                  CefRefPtr<CefDragData> drag = new CefDragDataImpl(drop);
-                  event.modifiers = modifiers;
-                 self->browser_->GetHost()->DragTargetDragEnter(drag, event, static_cast<cef_drag_operations_mask_t>(allowed));
-                self->target_ = true; completion("accepted");
-               }, self, original, std::move(action), std::move(completion), std::move(admitted)));
-         }, weak_.GetWeakPtr(), original, action, std::move(completion), std::move(admitted)));
+                 event.modifiers = modifiers;
+                 auto host = self->browser_->GetHost();
+                 if (!claim()) { completion("retired"); return; }
+                 self->target_ = true;
+                 host->DragTargetDragEnter(drag, event, static_cast<cef_drag_operations_mask_t>(allowed));
+                 completion("accepted");
+               }, self, original, std::move(action), std::move(completion), std::move(claim)));
+         }, weak_.GetWeakPtr(), original, action, std::move(completion), std::move(claim)));
     return;
   }
-  if (action.kind != "edit") { completion(DispatchNow(original, action)); return; }
+  if (action.kind != "edit") { completion(DispatchNow(original, action, claim)); return; }
   if (!browser_ || original != owner_ || !live_(original, action.generation)) {
     completion("rejected:stale-generation"); return;
   }
@@ -137,14 +139,15 @@ void Actions::Dispatch(Owner original, const stream::InteractionData& action,
   auto weak = weak_.GetWeakPtr();
   const auto live = live_;
   DispatchEditCaptured(browser_->GetFocusedFrame(), command,
-      [weak, live, original, generation = action.generation, admitted = std::move(admitted)] {
-        return admitted() && weak && live(original, generation);
+      [weak, live, original, generation = action.generation] {
+        return weak && live(original, generation);
       }, [completion = std::move(completion)](bool accepted) {
         completion(accepted ? "accepted" : "rejected:invalid");
-      });
+      }, std::nullopt, std::move(claim));
 }
 
-std::string Actions::DispatchNow(Owner original, const stream::InteractionData& action) {
+std::string Actions::DispatchNow(Owner original, const stream::InteractionData& action,
+                                 const DeliveryCheck& claim) {
   if (!browser_ || original != owner_ || !live_(original, action.generation))
     return "rejected:stale-generation";
   auto data = stream::ParseDetails(action.details);
@@ -152,18 +155,22 @@ std::string Actions::DispatchNow(Owner original, const stream::InteractionData& 
   auto host = browser_->GetHost();
   if (action.kind == "download-control") {
     auto* contents = CefBrowserHostBase::FromBrowser(browser_)->GetWebContents();
+    if (!claim()) return "retired";
     return content::ControlAlloyGuestDownload(contents, data->GetString("download-id"), data->GetString("operation"))
         ? "accepted" : "rejected:invalid";
   }
   if (action.kind == "exit-fullscreen") {
     auto* contents = CefBrowserHostBase::FromBrowser(browser_)->GetWebContents();
     if (!contents) return "rejected:invalid";
+    if (!claim()) return "retired";
     contents->ExitFullscreen(true);
     return "accepted";
   }
   if (action.kind == "drag-leave") {
     if (!target_) return "rejected:invalid";
-    host->DragTargetDragLeave(); target_ = false; return "accepted";
+    if (!claim()) return "retired";
+    target_ = false;
+    host->DragTargetDragLeave(); return "accepted";
   }
   int x = 0, y = 0, modifiers = 0, allowed = 0;
   if (!Integer(data, "x", &x) || !Integer(data, "y", &y) ||
@@ -189,14 +196,18 @@ std::string Actions::DispatchNow(Owner original, const stream::InteractionData& 
       // without a link must remain a fragment, not become an empty-URL drag.
       drag->SetLinkURL(link); drag->SetLinkTitle(data->GetString("title"));
     }
-    host->DragTargetDragEnter(drag, event, static_cast<cef_drag_operations_mask_t>(allowed));
+    if (!claim()) return "retired";
     target_ = true;
+    host->DragTargetDragEnter(drag, event, static_cast<cef_drag_operations_mask_t>(allowed));
   } else if (action.kind == "drag-over") {
     if (!target_) return "rejected:invalid";
+    if (!claim()) return "retired";
     host->DragTargetDragOver(event, static_cast<cef_drag_operations_mask_t>(allowed));
   } else if (action.kind == "drag-drop") {
     if (!target_) return "rejected:invalid";
-    host->DragTargetDrop(event); target_ = false;
+    if (!claim()) return "retired";
+    target_ = false;
+    host->DragTargetDrop(event);
   } else {
     return "rejected:invalid";
   }

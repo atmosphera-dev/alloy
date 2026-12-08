@@ -46,9 +46,9 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
  public:
   State(ExtensionEndpoint endpoint, ViewAdoption adopt, GpuFrameImport import, media::FenceProbe probe)
       : endpoint_(std::move(endpoint)), adopt_(std::move(adopt)), gpu_import_(import),
-        gpu_probe_(std::move(probe)) {}
+        gpu_probe_(std::move(probe)), referee_(endpoint_.referee ? endpoint_.referee() : nullptr) {}
   bool Start(CefRefPtr<AlloyGuestStreamHandler> handler, uint32_t slots, uint64_t budget) {
-    if (!handler || !slots || !budget || slots > budget / 4) return false;
+    if (!referee_ || !handler || !slots || !budget || slots > budget / 4) return false;
     {
       std::lock_guard lock(mutex_);
       if (started_ || retired_) return false;
@@ -162,36 +162,9 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       }
       referee_->Resolve(ticket, ViewReferee::Outcome::kDelivered);
     } else if (operation == "configured") {
-      std::vector<std::string> fields;
-      uint64_t generation = 0, cpu_epoch = 0;
-      int width = 0, height = 0;
-      double scale = 0;
-      const bool observe_cpu = UnpackFields(payload, 6, &fields) && fields[4] == "observe-cpu" &&
-          ParseUnsigned(fields[5], &cpu_epoch) && cpu_epoch;
-      if ((!observe_cpu && !UnpackFields(payload, 4, &fields)) ||
-          !ParseUnsigned(fields[0], &generation) || !generation ||
-          !base::StringToInt(fields[1], &width) || width <= 0 ||
-          !base::StringToInt(fields[2], &height) || height <= 0 ||
-          !base::StringToDouble(fields[3], &scale) || !std::isfinite(scale) || scale <= 0) {
-        Unavailable();
-        return;
-      }
-      {
-        std::lock_guard lock(mutex_);
-        if (retired_ || owner != owner_ || generation <= generation_) return;
-        generation_ = generation;
-        observe_cpu_epoch_ = cpu_epoch;
-        DetachTimingReceipt();
-      }
-      referee_->Advance(owner, generation, true);
-      {
-        std::lock_guard lock(mutex_);
-        if (retired_) return;
-        tasks_.push_back([this, generation, width, height, scale] {
-          handler_->OnConfigured(generation, width, height, scale);
-        });
-        cv_.notify_one();
-      }
+      HandleConfigured(owner, payload);
+    } else if (operation == kObserveCpuOperation) {
+      HandleCpuRearm(owner, payload);
     } else if (operation == "window-open") {
       std::vector<std::string> outer, fields;
       uint64_t id = 0; int values[6] = {};
@@ -309,10 +282,11 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     uint64_t generation = 0;
     {
       std::lock_guard lock(mutex_);
-      if (Older(owner, owner_)) return;
-      if (!referee_) referee_ = endpoint_.referee ? endpoint_.referee() :
-          std::make_shared<ViewReferee>(owner.view);
-      if (owner != owner_) DetachTimingReceipt();
+      if (retired_ || revoked_ || Older(owner, owner_)) return;
+      if (owner != owner_) {
+        DetachTimingReceipt();
+        cpu_observation_ = {};
+      }
       owner_ = owner;
       generation = generation_;
       for (auto found = windows_.begin(); found != windows_.end();) {
@@ -362,6 +336,56 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   // Read under |mutex_| at delivery, not just when a work item is queued.
   bool Current(Owner owner, uint64_t generation) const {
     return !retired_ && !revoked_ && owner == owner_ && generation == generation_;
+  }
+  void ArmCpuObservation(uint64_t epoch) {
+    if (epoch > cpu_observation_.epoch) cpu_observation_ = {epoch, false};
+  }
+  void HandleCpuRearm(Owner owner, const std::string& payload) {
+    std::vector<std::string> fields;
+    uint64_t generation = 0, epoch = 0;
+    if (!UnpackFields(payload, 2, &fields) || !ParseUnsigned(fields[0], &generation) || !generation ||
+        !ParseUnsigned(fields[1], &epoch) || !epoch) {
+      Unavailable();
+      return;
+    }
+    std::lock_guard lock(mutex_);
+    if (Current(owner, generation)) ArmCpuObservation(epoch);
+  }
+  void HandleConfigured(Owner owner, const std::string& payload) {
+    std::vector<std::string> fields;
+    uint64_t generation = 0, cpu_epoch = 0;
+    int width = 0, height = 0;
+    double scale = 0;
+    const bool observe_cpu = UnpackFields(payload, 6, &fields) && fields[4] == kObserveCpuOperation &&
+        ParseUnsigned(fields[5], &cpu_epoch) && cpu_epoch;
+    if ((!observe_cpu && !UnpackFields(payload, 4, &fields)) ||
+        !ParseUnsigned(fields[0], &generation) || !generation ||
+        !base::StringToInt(fields[1], &width) || width <= 0 ||
+        !base::StringToInt(fields[2], &height) || height <= 0 ||
+        !base::StringToDouble(fields[3], &scale) || !std::isfinite(scale) || scale <= 0) {
+      Unavailable();
+      return;
+    }
+    {
+      std::lock_guard lock(mutex_);
+      if (retired_ || revoked_ || owner != owner_ || generation < generation_) return;
+      if (generation == generation_) {
+        if (observe_cpu) ArmCpuObservation(cpu_epoch);
+        return;
+      }
+      generation_ = generation;
+      cpu_observation_ = {cpu_epoch, false};
+      DetachTimingReceipt();
+    }
+    referee_->Advance(owner, generation, true);
+    {
+      std::lock_guard lock(mutex_);
+      if (retired_) return;
+      tasks_.push_back([this, generation, width, height, scale] {
+        handler_->OnConfigured(generation, width, height, scale);
+      });
+      cv_.notify_one();
+    }
   }
   struct TimingCall {
     Owner owner;
@@ -467,6 +491,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   struct FrameDelivery {
     FrameInfo info;
     ViewReferee::Ticket ticket = 0;
+    uint64_t cpu_epoch = 0;
     bool joined = false;
     CefRefPtr<AlloyGuestFrame> frame;
   };
@@ -486,8 +511,9 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       std::lock_guard lock(mutex_);
       pending_.erase(delivery->info.token);
       if (outcome == ViewReferee::Outcome::kDelivered && delivery->frame) {
-        tasks_.push_back([this, info = delivery->info, frame = std::move(delivery->frame)] {
-          DeliverFrame(info, frame);
+        tasks_.push_back([this, info = delivery->info, cpu_epoch = delivery->cpu_epoch,
+                          frame = std::move(delivery->frame)] {
+          DeliverFrame(info, cpu_epoch, frame);
         });
         tasks_.back().terminal = true;
         cv_.notify_one();
@@ -499,21 +525,20 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     }
     if (release) Released(delivery->info, true);
   }
-  void DeliverFrame(const FrameInfo& info, CefRefPtr<AlloyGuestFrame> frame) {
+  void DeliverFrame(const FrameInfo& info, uint64_t cpu_epoch, CefRefPtr<AlloyGuestFrame> frame) {
     handler_->OnFrame(frame);
-    uint64_t observed_cpu = 0;
+    if (!cpu_epoch) return;
     {
       std::lock_guard lock(mutex_);
-      if (Current(info.owner, info.generation) && IsAdvancingCpuPicture(info))
-        observed_cpu = std::exchange(observe_cpu_epoch_, 0);
+      // A callback can re-arm even the same geometry. A frame admitted before
+      // that boundary must neither acknowledge nor consume the new epoch.
+      if (!Current(info.owner, info.generation) || cpu_observation_.epoch != cpu_epoch ||
+          cpu_observation_.acknowledged) return;
+      cpu_observation_.acknowledged = true;
     }
-    // Only a returned callback for the still-current CPU epoch can authorize
-    // retry. Draining an old ready frame cannot observe a replacement epoch.
-    if (observed_cpu) {
-      std::string payload;
-      PackFields({std::to_string(info.generation), std::to_string(observed_cpu), std::to_string(info.token)}, &payload);
-      Call("picture-observed", std::move(payload));
-    }
+    std::string payload;
+    PackFields({std::to_string(info.generation), std::to_string(cpu_epoch), std::to_string(info.token)}, &payload);
+    Call("picture-observed", std::move(payload));
   }
   void QueueInteraction(Owner owner, InteractionData input) {
     auto receipt = MakeInteraction(owner, std::move(input));
@@ -629,6 +654,10 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       } else {
         if (pending.announced) return;
         pending.announced = true;
+        // Only the control announcement is ordered with the CPU re-arm; the
+        // resource half may arrive on either side of that boundary.
+        if (Current(info.owner, info.generation) && IsAdvancingCpuPicture(info))
+          pending.delivery->cpu_epoch = cpu_observation_.epoch;
       }
       stale = StaleFrame(info);
       if (!stale && (!pending.announced || pending.handles.empty())) return;
@@ -704,7 +733,8 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   uint64_t budget_ = 0, bytes_ = 0, generation_ = 0;
   uint64_t last_resource_ = 0, last_announcement_ = 0;
   Owner owner_;
-  std::shared_ptr<ViewReferee> referee_;
+  // Bound before attach publishes this sink; owner notifications can lag close.
+  const std::shared_ptr<ViewReferee> referee_;
   std::optional<TimingCall> active_timing_, pending_timing_;
   std::shared_ptr<TimingReceipt> timing_receipt_;
   uint64_t timing_ticket_ = 0;
@@ -716,7 +746,10 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   std::deque<Task> tasks_;
   bool revoked_ = false;
   std::map<uint64_t, Pending> pending_;
-  uint64_t observe_cpu_epoch_ = 0;
+  struct CpuObservation {
+    uint64_t epoch = 0;
+    bool acknowledged = false;
+  } cpu_observation_;
   struct LiveLease {
     size_t bytes;
     ViewReferee::Ticket ticket;

@@ -29,7 +29,7 @@ class Input {
   void CaptureLost(const std::string& identity, std::function<void()> lost);
   void Dispatch(Owner owner, uint64_t generation, const CefRect& view,
                 bool popup_visible, const CefRect& popup,
-                CefRefPtr<CefBrowser> browser, InteractionData input,
+                CefRefPtr<CefBrowser> browser, bool document_ready, InteractionData input,
                 std::function<uint64_t()> clock, Receipt receipt, DeliveryCheck check = {});
  private:
   uint64_t last_id_ = 0;

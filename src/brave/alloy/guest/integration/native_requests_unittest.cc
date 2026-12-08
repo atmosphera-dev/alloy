@@ -39,8 +39,10 @@ TEST(GuestNativeRequests, AsyncActionEndsOnceAcrossCompletionSwitchAndClose) {
     ASSERT_TRUE(stream::PackInteraction(action, &packed));
     requests.Call(kOwner, "ui", packed, [&](ProviderResult, auto) { ++replies; });
     ASSERT_TRUE(finish);
-    EXPECT_TRUE(admitted());
-    if (finish_first) finish(native_outcome);
+    if (finish_first) {
+      if (native_outcome == "accepted") EXPECT_TRUE(admitted());
+      finish(native_outcome);
+    }
     if (close) requests.Close();
     else referee->Advance(kOwner, 6);
     EXPECT_FALSE(admitted());
@@ -49,6 +51,91 @@ TEST(GuestNativeRequests, AsyncActionEndsOnceAcrossCompletionSwitchAndClose) {
     EXPECT_EQ(finish_first ? native_outcome : "retired", receipts[0].outcome);
     EXPECT_EQ(finish_first && native_outcome != "retired" ? 42u : 0u, receipts[0].dispatch_us);
     EXPECT_EQ(1u, replies);
+  }
+}
+
+TEST(GuestNativeRequests, BufferedAsyncActionKeepsFirstTerminalResult) {
+  content::BrowserTaskEnvironment tasks;
+  auto referee = std::make_shared<ViewReferee>(kOwner.view);
+  std::vector<stream::InteractionData> receipts;
+  std::vector<std::function<void(std::string)>> finish;
+  uint64_t now = 42;
+  unsigned replies = 0;
+  NativeRequests requests(kOwner,
+      [&](Owner, std::string operation, std::string payload) {
+        EXPECT_EQ(stream::kInteractionOperation, operation);
+        stream::InteractionData action;
+        ASSERT_TRUE(stream::UnpackInteraction(payload, &action));
+        receipts.push_back(std::move(action));
+      }, [](Owner) { return true; }, [&] { return now; }, [] { return 5; },
+      [&](Owner, const stream::InteractionData&, auto complete, auto) {
+        finish.push_back(std::move(complete));
+      }, referee);
+  requests.Call(kOwner, "start", "", [](ProviderResult result, auto) { EXPECT_EQ(ProviderResult::kOk, result); });
+  for (uint64_t id : {1, 2}) {
+    stream::InteractionData action{id, kOwner.document, 5, 0, 7, 0, "app", "edit", {}, "{}"};
+    std::string packed;
+    ASSERT_TRUE(stream::PackInteraction(action, &packed));
+    requests.Call(kOwner, "ui", packed, [&](ProviderResult result, auto) {
+      EXPECT_EQ(ProviderResult::kOk, result);
+      ++replies;
+    });
+  }
+  ASSERT_EQ(2u, finish.size());
+  finish[1]("accepted");
+  EXPECT_TRUE(receipts.empty());
+  ++now;
+  finish[1]("rejected:invalid");
+  EXPECT_TRUE(receipts.empty());
+  finish[0]("accepted");
+  ASSERT_EQ(2u, receipts.size());
+  EXPECT_EQ(2u, replies);
+  EXPECT_EQ(2u, receipts[1].id);
+  EXPECT_EQ("accepted", receipts[1].outcome);
+  EXPECT_EQ(42u, receipts[1].dispatch_us);
+}
+
+TEST(GuestNativeRequests, UiActionRechecksViewGuardAcrossAsyncDispatch) {
+  content::BrowserTaskEnvironment tasks;
+  for (bool native_first : {false, true}) {
+    auto referee = std::make_shared<ViewReferee>(kOwner.view);
+    bool live = true;
+    bool dispatched = false;
+    std::vector<std::string> delivery;
+    std::function<void()> dispatch;
+    NativeRequests requests(kOwner,
+        [&](Owner, auto, std::string payload) {
+          stream::InteractionData receipt;
+          ASSERT_TRUE(stream::UnpackInteraction(payload, &receipt));
+          delivery.push_back(receipt.outcome);
+        }, [](Owner) { return true; }, [] { return 42; }, [] { return 5; },
+        [&](Owner, const stream::InteractionData&, auto complete, auto admitted) {
+          dispatch = [&, complete = std::move(complete), admitted = std::move(admitted)] {
+            dispatched = admitted();
+            if (dispatched) {
+              live = false;  // Revocation during the native effect cannot undo its claim.
+              requests.Close();
+              referee->BeginClose();
+              referee->Boundary([&] { delivery.push_back("closed"); });
+              EXPECT_TRUE(delivery.empty());
+            }
+            complete(dispatched ? "accepted" : "rejected:invalid");
+          };
+        }, referee);
+    requests.Call(kOwner, "start", "", [](ProviderResult result, auto) { EXPECT_EQ(ProviderResult::kOk, result); });
+    stream::InteractionData action{1, kOwner.document, 5, 0, 7, 0, "app", "edit", {}, "{}"};
+    std::string packed;
+    ASSERT_TRUE(stream::PackInteraction(action, &packed));
+    requests.Call(kOwner, "ui", packed, [&](ProviderResult, auto) { delivery.push_back("reply"); },
+                  [&] { return live; });
+    ASSERT_TRUE(dispatch);
+    if (native_first) dispatch();
+    live = false;
+    if (!native_first) dispatch();
+    requests.Close();
+    EXPECT_EQ(native_first, dispatched);
+    if (native_first) EXPECT_EQ((std::vector<std::string>{"accepted", "reply", "closed"}), delivery);
+    else EXPECT_EQ((std::vector<std::string>{"retired", "reply"}), delivery);
   }
 }
 
@@ -74,6 +161,75 @@ TEST(GuestNativeRequests, ViewCpuObservationFollowsItsSharedRefereeAndGeneration
   EXPECT_TRUE(view.HasCpu(10));
   view.Retire();
   EXPECT_FALSE(view.HasCpu(10));
+}
+
+// The document-not-ready path must not dispatch to a CEF host at all.
+class UnreadyBrowser final : public CefBrowser {
+ public:
+  bool IsValid() override { return true; }
+  CefRefPtr<CefBrowserHost> GetHost() override { ADD_FAILURE() << "Unexpected native dispatch"; return {}; }
+  bool CanGoBack() override { return false; }
+  void GoBack() override {}
+  bool CanGoForward() override { return false; }
+  void GoForward() override {}
+  bool IsLoading() override { return true; }
+  void Reload() override {}
+  void ReloadIgnoreCache() override {}
+  void StopLoad() override {}
+  int GetIdentifier() override { return 1; }
+  bool IsSame(CefRefPtr<CefBrowser> that) override { return that.get() == this; }
+  bool IsPopup() override { return false; }
+  bool HasDocument() override { return false; }
+  CefRefPtr<CefFrame> GetMainFrame() override { return {}; }
+  CefRefPtr<CefFrame> GetFocusedFrame() override { return {}; }
+  CefRefPtr<CefFrame> GetFrameByIdentifier(const CefString&) override { return {}; }
+  CefRefPtr<CefFrame> GetFrameByName(const CefString&) override { return {}; }
+  size_t GetFrameCount() override { return 0; }
+  void GetFrameIdentifiers(std::vector<CefString>&) override {}
+  void GetFrameNames(std::vector<CefString>&) override {}
+ private:
+  IMPLEMENT_REFCOUNTING(UnreadyBrowser);
+};
+
+TEST(GuestNativeRequests, NotReadyInputDrainsBehindEarlierActionBeforeClose) {
+  content::BrowserTaskEnvironment tasks;
+  auto referee = std::make_shared<ViewReferee>(kOwner.view);
+  std::vector<std::string> delivery;
+  auto event = [&](Owner owner, std::string operation, std::string payload) {
+    ASSERT_EQ(kOwner, owner);
+    ASSERT_EQ(stream::kInteractionOperation, operation);
+    stream::InteractionData receipt;
+    ASSERT_TRUE(stream::UnpackInteraction(payload, &receipt));
+    delivery.push_back(std::to_string(receipt.id) + ':' + receipt.outcome);
+  };
+  // Starting with an unavailable copier keeps the setup off the CEF host.
+  stream::View view(kOwner, 2, 2, event, [](Envelope, const auto&) { return true; },
+      [] { return 42; }, {}, "/dev/null", true, {}, {}, referee);
+  view.Bind(new UnreadyBrowser);
+  std::function<void(std::string)> finish;
+  NativeRequests requests(kOwner, event, [](Owner) { return true; }, [] { return 42; },
+      [&] { return view.generation(); },
+      [&](Owner, const stream::InteractionData&, auto complete, auto) { finish = std::move(complete); }, referee);
+  auto ok = [](ProviderResult result, auto) { EXPECT_EQ(ProviderResult::kOk, result); };
+  std::string packed;
+  ASSERT_TRUE(PackFields({"2", "65536"}, &packed));
+  view.Call(kOwner, "start", packed, false, ok);
+  requests.Call(kOwner, "start", "", ok);
+  stream::InteractionData action{1, kOwner.document, view.generation(), 0, 7, 0, "app", "edit", {}, "{}"};
+  ASSERT_TRUE(stream::PackInteraction(action, &packed));
+  requests.Call(kOwner, "ui", packed, [](ProviderResult, auto) {});
+  ASSERT_TRUE(finish);
+  stream::InteractionData input{2, kOwner.document, view.generation(), 0, 7, 0, "app", "key", {}, "{}"};
+  ASSERT_TRUE(stream::PackInteraction(input, &packed));
+  view.Call(kOwner, "input", packed, false, [&](ProviderResult result, auto payload) {
+    ok(result, payload);
+    delivery.push_back("2:reply");
+  });
+  EXPECT_TRUE(delivery.empty());
+  view.Retire();
+  referee->Boundary([&] { delivery.push_back("closed"); });
+  finish("accepted");
+  EXPECT_EQ((std::vector<std::string>{"1:retired", "2:rejected:document-not-ready", "2:reply", "closed"}), delivery);
 }
 
 class ClipboardHandler final : public AlloyGuestIntegrationHandler {

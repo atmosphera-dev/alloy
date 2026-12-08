@@ -102,7 +102,7 @@
 +  if (host_display_client_) {
 +    host_display_client_->SetActive(false);
 +  }
-+  if (is_showing_) {
++  if (is_showing_ && CanStartVideoCapture()) {
 +    video_consumer_ = std::make_unique<CefVideoConsumerOSR>(this, enabled);
 +    UpdateFrameRate();
 +    video_consumer_->RequestRefreshFrame(std::nullopt);

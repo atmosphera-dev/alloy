@@ -842,7 +842,7 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
         client.wait('title', lambda v: v['title'] == 'M4_MEDIA_PLAYING')
         picture = wait_for_picture(client, hardware, lambda v: v['numbered'], after=after)
         if isolation:
-            owned = isolation.check_guest(client.process.pid, (bundle / 'runtime').resolve())
+            owned = isolation.check_guest(client.process.pid, (bundle / 'runtime').resolve(), require_gpu=True)
         client.wait('pcm', lambda v: v['peak'] > .1)
         verify_audio_route(client.process.pid, hardware)
         start = sync = click = time.monotonic()

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Lock-driver receipts must reject missing paths and weaker protection."""
+import errno
 import json
 from pathlib import Path
 import subprocess
@@ -11,7 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from guest_lock_probe import (bus_calls, inventory, inventory_equal, main, protected,
+from guest_lock_probe import (bus_calls, correlate_render_grant, inventory, inventory_equal, main, protected,
                               role_of, verify_render_grant, wait_bus_output)
 
 
@@ -25,10 +26,26 @@ class LockReceipts(unittest.TestCase):
             self.assertEqual(command[0], 'bash')
             self.assertEqual(command[1].name, 'run_guest_lock_unittests.sh')
             self.assertEqual(command[2], out / 'alloy_guest_lock_unittests')
+            self.assertEqual(command[3], '--launch')
             self.assertIn('--gtest_filter=LinuxLockTest.SelectedRenderGrantDoesNotAuthorizeOtherNodesOrDiskWrites', command)
             runner.side_effect = subprocess.CalledProcessError(1, command)
             with self.assertRaises(subprocess.CalledProcessError):
                 verify_render_grant(out, root)
+
+    def test_report_must_match_real_opens_and_browser_identity(self):
+        node = '/dev/dri/renderD128'
+        limits = dict(requested_render_node=node, render_device_exception=node + ' WRITE_FILE;')
+        prepared = dict(protection='data-writes-denied', limits=json.dumps(limits))
+        opens = (17, errno.ENXIO, errno.EACCES)
+        correlate_render_grant(prepared, opens, 17)
+        for wrong in ((16, errno.ENXIO, errno.EACCES), (17, errno.EACCES, errno.EACCES),
+                      (17, errno.ENXIO, errno.ENXIO)):
+            with self.assertRaises(AssertionError):
+                correlate_render_grant(prepared, wrong, 17)
+        for wrong in ({**limits, 'requested_render_node': '/dev/dri/renderD129'},
+                      {**limits, 'render_device_exception': ''}):
+            with self.assertRaises(AssertionError):
+                correlate_render_grant(dict(prepared, limits=json.dumps(wrong)), opens, 17)
 
     def test_expected_guest_accepts_the_supplied_validated_target(self):
         with tempfile.TemporaryDirectory() as directory:

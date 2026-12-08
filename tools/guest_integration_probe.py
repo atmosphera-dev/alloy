@@ -21,6 +21,7 @@ from email.policy import default as mail_policy
 
 from guest_test_support.display import environment
 from guest_test_support.session import OwnedProcesses
+from guest_stream_probe import stopped_control, wait_for_buffered_command
 from workspace import validate_output, workspace_path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -102,6 +103,12 @@ class Fixture(http.server.SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self):
+        if self.path.startswith('/close-race/'):
+            self.server.close_race_effect = (self.path, self.rfile.read(int(self.headers['Content-Length'])))
+            self.server.close_race_native.set()
+            self.send_response(204)
+            self.end_headers()
+            return
         if self.path != '/file-upload':
             self.send_error(404)
             return
@@ -514,6 +521,66 @@ def popup_drag_retirement(client, base):
     assert client.title('drop', after)['dropText'] == 'new-popup-drag'
     return dict(popup_geometry_retires_drag=True, stale_drop_refused=True, fresh_drag_delivered=True,
                 popup_open_generation=opened['generation'], popup_closed_generation=closed['generation'])
+
+
+def close_racing_ui(client, base, server, operation, native_first):
+    token = f'{operation}-{int(native_first)}'
+    server.close_race_native = threading.Event()
+    server.close_race_effect = None
+    page = client.page(base, 'ui.html?close-race=' + token)
+    client.action(op='focus', focused=True)
+    if operation == 'edit':
+        client.click(page['rectangles']['edit'])
+        client.select_all()
+        command, expected = dict(op='edit', command='delete'), b''
+    else:
+        rect = page['rectangles']['drop']
+        point = dict(x=round(rect['x'] + 20), y=round(rect['y'] + 20), modifiers=0)
+        client.action(op='drag-enter', **point, allowed=1, text=token, html='')
+        after = len(client.events)
+        client.action(op='drag-over', **point, allowed=1)
+        client.drag_effect(1, after)
+        command, expected = dict(op='drag-drop', **point), token.encode()
+    document = next(v['document'] for v in reversed(client.events) if v['event'] == 'title')
+    assert client.command(op='hold-ready', hold=True)['ok']
+    try:
+        with stopped_control(client, client.out) as buffered:
+            before = buffered()
+            assert client.command(op='create-barrier-view')['ok']
+            wait_for_buffered_command(buffered, before)
+            before = buffered()
+            queued = client.command(**command, document=document)
+            assert queued['ok'] and int(queued['id']), queued
+            wait_for_buffered_command(buffered, before)
+            if not native_first:
+                assert client.command(op='close-view')['ok']
+        if native_first:
+            client.wait('barrier-view-ready')
+            assert server.close_race_native.wait(5), 'native effect did not reach the original page'
+            assert server.close_race_effect == (f'/close-race/{token}/{operation}', expected)
+            assert not any(v['event'] == 'interaction' and v['id'] == queued['id'] for v in client.events)
+            assert client.command(op='close-view')['ok']
+    finally:
+        assert client.command(op='hold-ready', hold=False)['ok']
+    receipt = client.wait('interaction', lambda v: v['id'] == queued['id'])
+    client.wait('stream-closed')
+    client.wait('view-closed')
+    assert receipt['document'] == document, receipt
+    assert receipt['outcome'] == ('accepted' if native_first else 'retired'), receipt
+    assert bool(int(receipt['dispatch_us'])) == native_first, receipt
+    assert server.close_race_native.is_set() == native_first, server.close_race_effect
+    assert [v for v in client.events if v['event'] == 'interaction' and v['id'] == queued['id']] == [receipt]
+    assert client.events.index(receipt) < next(i for i, v in enumerate(client.events) if v['event'] == 'stream-closed')
+    return dict(receipt=receipt, native_effect=server.close_race_native.is_set())
+
+
+def close_racing_ui_cases(out, evidence, base, server, cases, selected=None):
+    for operation in ('edit', 'drag-drop'):
+        for native_first in (True, False):
+            name = operation + ('-native-first' if native_first else '-close-first')
+            if selected is None or selected == name:
+                cases.append(case(out, evidence, name,
+                                  lambda client: close_racing_ui(client, base, server, operation, native_first)))
 
 
 def drags(client, base):
@@ -1119,10 +1186,14 @@ def document_after_abort(client, base):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--check', choices=('native-grants-unit', 'ui', 'file-handles', 'files',
+    parser.add_argument('--check', choices=('native-grants-unit', 'ui', 'file-handles', 'files', 'close-racing-ui',
                                            'document-after-abort', 'all'), required=True)
     parser.add_argument('--evidence', type=Path, required=True)
+    parser.add_argument('--race-case', choices=tuple(f'{op}-{order}' for op in ('edit', 'drag-drop')
+                                                    for order in ('native-first', 'close-first')))
     args = parser.parse_args(argv)
+    if args.race_case and args.check != 'close-racing-ui':
+        parser.error('--race-case requires --check close-racing-ui')
     out = args.out.resolve()
     validate_output(WORK, out, REPO)
     evidence = args.evidence.resolve()
@@ -1143,6 +1214,12 @@ def main(argv=None):
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             base = f'http://127.0.0.1:{server.server_port}'
+            if args.check in ('close-racing-ui', 'ui', 'all'):
+                close_racing_ui_cases(out, evidence, base, server, result['cases'], args.race_case)
+                if args.check == 'close-racing-ui':
+                    result.update(status='passed', seconds=time.monotonic() - started)
+                    print('GUEST_CLOSE_RACING_UI_PASS', flush=True)
+                    return
             if args.check in ('document-after-abort', 'all'):
                 result['cases'].append(case(out, evidence, 'document-after-abort',
                                             lambda client: document_after_abort(client, base)))

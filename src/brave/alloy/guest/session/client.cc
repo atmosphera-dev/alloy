@@ -424,7 +424,6 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
   bool ReceiveInteraction(Feature feature, Owner original, const std::string& payload) {
     stream::InteractionData value;
     if (!stream::UnpackInteraction(payload, &value) || value.outcome.empty()) return false;
-    std::lock_guard delivery(interaction_delivery);
     std::shared_ptr<ViewReferee> referee;
     {
       std::lock_guard guard(mutex);
@@ -446,7 +445,6 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
       sink->Event(action.owner, stream::kInteractionOperation, std::move(payload));
   }
   void FinishInteraction(uint64_t view, uint64_t id, ProviderResult result, uint64_t time) {
-    std::lock_guard delivery(interaction_delivery);
     std::shared_ptr<ViewReferee> referee;
     std::optional<Owner> current;
     {
@@ -484,28 +482,35 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     return found == sinks.end() ? nullptr : found->second;
   }
   void RetireExtensions(uint64_t view, bool draining = false, bool native_closed = false) {
-    std::lock_guard delivery(interaction_delivery);
     std::shared_ptr<ViewReferee> referee;
     {
       std::lock_guard guard(mutex);
       view_gates.erase(view);
+      if (!extension_owners.contains(view)) return;
+      if (!closing_views.insert(view).second && draining) return;
       auto found = referees.find(view);
       if (found != referees.end()) referee = found->second;
-      if (draining) {
-        if (!extension_owners.contains(view) || !closing_views.insert(view).second) return;
-      }
     }
-    // Ready results enqueue before the sink's close boundary. Native receipts
-    // remain admissible until kViewClosed, even after the app closes the view.
-    if (referee) {
-      if (draining) referee->BeginClose(true);
-      else referee->EndDrain(native_closed);
+    // Keep the original receiver published until all referee effects have
+    // enqueued their receipts, including when a receipt requests close.
+    auto retire = [self = shared_from_this(), view, draining] {
+      self->RetireExtensionSinks(view, draining);
+    };
+    if (!referee) { retire(); return; }
+    if (draining) {
+      referee->Boundary([referee, retire = std::move(retire)] {
+        referee->BeginClose(true);
+        retire();
+      });
+    } else {
+      referee->EndDrain(native_closed, std::move(retire));
     }
+  }
+  void RetireExtensionSinks(uint64_t view, bool draining) {
     std::vector<std::shared_ptr<ExtensionSink>> retire;
     std::shared_ptr<ExtensionSink> stream_sink;
     {
       std::lock_guard guard(mutex);
-      view_gates.erase(view); // Revoke before removing any local queued work.
       if (!draining) {
         closing_views.erase(view);
         extension_owners.erase(view);
@@ -538,9 +543,6 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
   };
   std::map<uint64_t, ViewGate> view_gates;
   std::set<uint64_t> closing_views;
-  // Serialize publishing the terminal interaction with retiring its sink.
-  // Never acquire this mutex with the command mutex already held.
-  std::mutex interaction_delivery;
   std::mutex mutex;
   std::string state = "STARTING";
   bool closing = false;

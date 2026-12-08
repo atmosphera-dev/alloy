@@ -162,36 +162,27 @@ void Input::CaptureLost(const std::string& identity, std::function<void()> lost)
   lost();
 }
 void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
-                      bool visible, const CefRect& popup, CefRefPtr<CefBrowser> browser,
+                      bool visible, const CefRect& popup, CefRefPtr<CefBrowser> browser, bool document_ready,
                        InteractionData input, std::function<uint64_t()> clock, Receipt receipt,
                        DeliveryCheck check) {
-  auto result = std::make_shared<InteractionData>(input);
-  const auto ticket = referee_->Admit({owner, input.generation, ViewReferee::Kind::kInteraction, input.id},
-      [owner, result, receipt](ViewReferee::Outcome outcome) mutable {
-        if (result->outcome.empty() || outcome != ViewReferee::Outcome::kDelivered) {
-          result->dispatch_us = 0;
-          result->outcome = "retired";
-        }
-        receipt(owner, std::move(*result));
+  const auto ticket = referee_->AdmitWithClaim({owner, input.generation, ViewReferee::Kind::kInteraction, input.id},
+      [owner, value = input, receipt](const ViewReferee::Claim& claim) mutable {
+        value.dispatch_us = claim.result ? claim.result->dispatch_us : 0;
+        value.outcome = claim.result ? claim.result->outcome : "retired";
+        receipt(owner, std::move(value));
       });
   if (!ticket) {
     input.dispatch_us = 0; input.outcome = "retired";
     receipt(owner, std::move(input));
     return;
   }
-  receipt = [referee = referee_, ticket, result](Owner, InteractionData value) {
-    *result = std::move(value);
-    referee->Resolve(ticket, ViewReferee::Outcome::kDelivered);
-  };
   auto retire = [&] {
-    input.dispatch_us = 0;
-    input.outcome = "retired";
-    receipt(owner, std::move(input));
+    referee_->Resolve(ticket, ViewReferee::Outcome::kRetired);
   };
   auto reject = [&](const char* reason) {
     if (check && !check()) { retire(); return; }
-    input.dispatch_us = clock(); input.outcome = std::string("rejected:") + reason;
-    receipt(owner, std::move(input));
+    referee_->ResolveWithClaim(ticket, {ViewReferee::Outcome::kDelivered,
+        ViewReferee::ActionResult{clock(), std::string("rejected:") + reason}});
   };
   if (input.id <= last_id_) { reject("event-order"); return; }
   last_id_ = input.id;
@@ -199,6 +190,7 @@ void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
     retire(); return;
   }
   if (!input.outcome.empty() || input.dispatch_us) { reject("invalid"); return; }
+  if (!document_ready) { reject("document-not-ready"); return; }
   auto data = ParseDetails(input.details);
   if (!data || !browser) { reject("invalid"); return; }
   std::string identity;
@@ -324,10 +316,10 @@ void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
     dispatch = [host] { host->ImeCancelComposition(); };
   }
   if (!dispatch) { reject("invalid"); return; }
-  input.dispatch_us = clock(); input.outcome = "accepted";
-  *result = std::move(input);
   // The claim precedes CEF reentry; a synchronous owner change cannot replace
   // an actual native dispatch with retirement. Guard failure claims retirement.
-  referee_->Commit(ticket, check, std::move(dispatch));
+  referee_->CommitWithClaim(ticket,
+      {ViewReferee::Outcome::kDelivered, ViewReferee::ActionResult{clock(), "accepted"}},
+      check, std::move(dispatch));
 }
 }  // namespace alloy::guest::stream

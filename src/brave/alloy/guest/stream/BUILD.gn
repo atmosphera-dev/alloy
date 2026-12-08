@@ -8,7 +8,7 @@ source_set("stream") {
 }
 source_set("resources") {
   sources = [ "resource_lane.h", "resource_lane.cc", "interaction.h", "frame_info.h",
-              "presentation_timing.h", "native_frame_clock.h",
+              "presentation_timing.h", "native_frame_clock.h", "capture_policy.h",
               "../media/gpu_types.h" ]
   public_deps = [ "../protocol", "//base" ]
 }

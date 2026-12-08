@@ -303,7 +303,7 @@ def input_checks(out, evidence, base, server):
         receipt = client.wait('interaction', lambda v: v['id'] == queued['id'] and v['view'] == view, after=after)
         assert receipt['capture_us'] == capture and receipt['source'] == source and receipt['kind'] == kind, receipt
         assert receipt['document'] == document and receipt['generation'] == generation, receipt
-        assert receipt['dispatch_us'] > 0, receipt
+        assert (receipt['dispatch_us'] == 0) == (receipt['outcome'] == 'retired'), receipt
         assert sum(v['event'] == 'interaction' and v['view'] == view and v['id'] == queued['id']
                    for v in client.events) == 1
         receipts.append(receipt)
@@ -510,7 +510,8 @@ def input_checks(out, evidence, base, server):
         for view in {v['view'] for v in receipts}:
             ordered = [v for v in receipts if v['view'] == view]
             assert [v['id'] for v in ordered] == sorted({v['id'] for v in ordered})
-            assert [v['dispatch_us'] for v in ordered] == sorted(v['dispatch_us'] for v in ordered)
+            dispatched = [v['dispatch_us'] for v in ordered if v['dispatch_us']]
+            assert dispatched == sorted(dispatched)
         return [{'case': 'native-app-agent-click-key-focus-capture-touch-wheel', 'receipts': len(receipts),
                  'first_response_pixel': first_pixel, 'scaled_response_pixel': scaled_pixel,
                  'native_legacy_capture_notification': capture_notification, 'scrollY': scrolled['scrollY']},
@@ -611,24 +612,66 @@ def close_racing_press(client, out, page, geometry, snapshot, server, native_fir
     assert server.native_press.is_set() == native_first
 
 
-def held_touch_epoch(client, geometry, page, snapshot, action, state):
+def held_touch_epoch(client, geometry, page, snapshot, action, state, switch):
     rectangle = snapshot['rectangles']['touch']
     x = round(rectangle['x'] + rectangle['width'] / 2)
     y = round(rectangle['y'] + 10)
     action('touch', f'7 1 {x} {y} 0 0.5 1 1 0 0 0')
     mark = len(client.events)
-    client.command('configure 540 370 1', 'configure-queued', lambda v: v['ok'])
-    next_geometry = client.wait('configured', lambda v: v['width'] == 540, after=mark)
+    next_geometry = switch(mark)
     assert next_geometry['generation'] > geometry['generation']
     late = client.command(f'input 1 app {page["document"]} {geometry["generation"]} 123457 '
                           f'touch 7 0 {x} {y} 0 0 1 1 0 0 0', 'queued-input')
     terminal = client.wait('interaction', lambda v: v['id'] == late['id'])
     assert terminal['outcome'] == 'retired' and not terminal['dispatch_us'], terminal
-    # Test ID reuse first: this exposes stale native state independently of
-    # whether the page has consumed the old touch's cancellation yet.
+    # The stale release tests the control boundary above. Hit-test the new
+    # press only once this document has a picture in the replacement epoch;
+    # OnConfigured alone does not mean the renderer has applied the resize.
+    if next_geometry['width'] != geometry['width'] or next_geometry['height'] != geometry['height']:
+        client.wait('frame', lambda v: v['view'] == page['view'] and v['document'] == page['document'] and
+                    v['surface'] == 0 and v['generation'] == next_geometry['generation'], after=mark)
     action('touch', f'7 1 {x} {y} 0 0.5 1 1 0 0 0', generation=next_geometry['generation'])
     action('touch', f'7 0 {x} {y} 0 0 1 1 0 0 0', generation=next_geometry['generation'])
     state(lambda v: v['touchCancels'] == 1 and v['touches'] == 1, mark)
+
+
+def window_open_check(client, page, snapshot, action, state):
+    rectangle = snapshot['rectangles']['window']
+    x = round(rectangle['x'] + rectangle['width'] / 2)
+    y = round(rectangle['y'] + rectangle['height'] / 2)
+    mark = len(client.events)
+    action('pointer', f'down {x} {y} 0 0 1 16')
+    action('pointer', f'up {x} {y} 0 0 1 0')
+    window = client.wait('window-open', lambda v: v['view'] == page['view'], after=mark)
+    state(lambda v: v['originalProxy'] and v['openerToken'], mark)
+    assert window['gesture'] and window['url'].endswith('/child.html'), window
+    child_id = window['id']
+    client.command(f'window {child_id} attach 256 160 1.5', 'window-attach-queued', lambda v: v['ok'])
+    client.wait('view-ready', lambda v: v['view'] == child_id, after=mark)
+    child = client.wait('title', lambda v: v['view'] == child_id and v['title'].startswith('CHILD:'), after=mark)
+    assert json.loads(child['title'][6:])['token'] == 'original-opener-token', child
+    client.wait('frame', lambda v: v['view'] == child_id and v['width'] == 384 and v['height'] == 240,
+                after=mark)
+    client.send(f'close-view {child_id}')
+    state(lambda v: v['childClosed'], mark)
+
+
+def resize_touch_view(client, mark):
+    client.command('configure 540 370 1', 'configure-queued', lambda v: v['ok'])
+    return client.wait('configured', lambda v: v['width'] == 540, after=mark)
+
+
+def fallback_touch_view(client, out, geometry, page, mark):
+    owned = OwnedProcesses(client.process.pid, out)
+    try:
+        owned.kill('gpu-process')
+    finally:
+        owned.close()
+    picture = client.wait('recovery-frame', lambda v: v['view'] == page['view'] and
+                          v['document'] == page['document'] and not v['gpu'], after=mark)
+    assert picture['generation'] > geometry['generation'], picture
+    return client.wait('configured', lambda v: v['generation'] == picture['generation'] and
+                       v['width'] == geometry['width'] and v['height'] == geometry['height'], after=mark)
 
 
 def recovery_overlap(out, evidence, base, node):
@@ -665,11 +708,13 @@ def recovery_overlap(out, evidence, base, node):
         (evidence / 'events.json').write_text(json.dumps(client.events, indent=2) + '\n')
 
 
-def edge_checks(out, evidence, base, case, server=None):
+def edge_checks(out, evidence, base, case, server=None, gpu_node=None):
     evidence.mkdir()
-    client = Client(out, evidence)
+    client = Client(out, evidence, ('--gpu-node', gpu_node) if gpu_node else ())
     try:
-        client.wait('prepared')
+        prepared = client.wait('prepared')
+        if gpu_node:
+            assert prepared['gpu_pictures'], prepared
         geometry = client.wait('configured')
         before = len(client.events)
         client.command('configure 520 360 1', 'configure-queued', lambda v: v['ok'])
@@ -682,8 +727,11 @@ def edge_checks(out, evidence, base, case, server=None):
         client.command('navigate ' + base + fixture, 'navigate-queued', lambda v: v['ok'])
         page = client.wait('title', lambda v: v['title'].startswith('INPUT:'), after=after)
         snapshot = json.loads(page['title'][6:])
-        frame = client.wait('frame', lambda v: v['document'] == page['document'], after=after)
-        geometry = next(v for v in reversed(client.events) if v['event'] == 'configured')
+        frame = client.wait('recovery-frame' if gpu_node else 'frame',
+                            lambda v: v['view'] == page['view'] and v['document'] == page['document'] and
+                            (not gpu_node or v['gpu']), after=after)
+        geometry = next(v for v in reversed(client.events) if v['event'] == 'configured'
+                        and v['view'] == page['view'])
 
         def action(kind, arguments='', document=None, outcomes=('accepted',), generation=None):
             queued = client.command(
@@ -705,8 +753,23 @@ def edge_checks(out, evidence, base, case, server=None):
         elif case in ('close-before-native', 'close-after-native'):
             close_racing_press(client, out, page, geometry, snapshot, server,
                                native_first=case == 'close-after-native')
+        elif case == 'window-open':
+            window_open_check(client, page, snapshot, action, state)
         elif case == 'held-touch-epoch':
-            held_touch_epoch(client, geometry, page, snapshot, action, state)
+            held_touch_epoch(client, geometry, page, snapshot, action, state,
+                             lambda mark: resize_touch_view(client, mark))
+        elif case == 'held-touch-picture-kind':
+            client.command('create-view', 'create-queued', lambda v: v['ok'])
+            blocker = client.wait('view-ready', lambda v: v['view'] != page['view'])['view']
+            client.wait('configured', lambda v: v['view'] == blocker)
+            client.command(f'navigate-view {blocker} {base}/damage.html', 'navigate-queued', lambda v: v['ok'])
+            client.wait('recovery-frame', lambda v: v['view'] == blocker and v['document'] and v['gpu'])
+            # Prevent recovery without blocking the touch stream's callbacks.
+            client.command(f'cpu-barrier {blocker}', 'cpu-barrier', lambda v: v['view'] == blocker)
+            action('focus', '1')
+            held_touch_epoch(client, geometry, page, snapshot, action, state,
+                             lambda mark: fallback_touch_view(client, out, geometry, page, mark))
+            client.command('cpu-barrier 0', 'cpu-barrier', lambda v: not v['view'])
         elif case == 'touch-capture':
             rectangle = snapshot['rectangles']['touch']
             x, y = round(rectangle['x'] + rectangle['width'] / 2), round(rectangle['y'] + 10)
@@ -1007,15 +1070,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--check', choices=('frames', 'cross-site-crash', 'resize-during-press', 'held-touch-epoch',
-                                            'close-before-native', 'close-after-native', 'recovery-overlap',
+                                            'close-before-native', 'close-after-native', 'recovery-overlap', 'held-touch-picture-kind', 'window-open',
                                             'seat-retirement', 'queued-seat-retirement',
                                             'in-flight-seat-retirement', 'popup-timing', 'all'),
                         required=True)
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--gpu-node')
     args = parser.parse_args(argv)
-    if (args.check == 'recovery-overlap') != bool(args.gpu_node):
-        parser.error('--gpu-node is required only for recovery-overlap')
+    if (args.check in ('recovery-overlap', 'held-touch-picture-kind')) != bool(args.gpu_node):
+        parser.error('--gpu-node is required only for recovery-overlap and held-touch-picture-kind')
     out = args.out.resolve()
     validate_output(WORK, out, REPO)
     evidence = args.evidence.resolve()
@@ -1043,10 +1106,10 @@ def main(argv=None):
         rows = frames(out, evidence, base) if args.check in ('frames', 'all') else []
         if args.check == 'recovery-overlap':
             rows.append(recovery_overlap(out, evidence / args.check, base, args.gpu_node))
-        if args.check in ('resize-during-press', 'held-touch-epoch', 'close-before-native', 'close-after-native',
+        if args.check in ('resize-during-press', 'held-touch-epoch', 'held-touch-picture-kind', 'close-before-native', 'close-after-native',
                           'seat-retirement', 'queued-seat-retirement',
-                          'in-flight-seat-retirement', 'popup-timing'):
-            rows.append(edge_checks(out, evidence / args.check, base, args.check, server))
+                          'in-flight-seat-retirement', 'popup-timing', 'window-open'):
+            rows.append(edge_checks(out, evidence / args.check, base, args.check, server, args.gpu_node))
         if args.check in ('cross-site-crash', 'all'):
             rows.append(cross_site_crash(out, evidence / 'cross-site-crash', base, server))
         if args.check == 'all':

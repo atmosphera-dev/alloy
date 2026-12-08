@@ -138,7 +138,7 @@ void View::Configured() {
   std::vector<std::string> fields{std::to_string(generation_), std::to_string(width_),
       std::to_string(height_), base::NumberToString(scale_)};
   if (cpu_epoch_ && !gpu_frames_) {
-    fields.push_back("observe-cpu");
+    fields.push_back(kObserveCpuOperation);
     fields.push_back(std::to_string(cpu_epoch_));
   }
   PackFields(fields, &payload);
@@ -155,9 +155,16 @@ bool View::UseCpuPictures() {
   return !retired_;
 }
 void View::ArmCpu(uint64_t epoch) {
-  if (retired_ || !epoch || cpu_epoch_ == epoch) return;
+  if (retired_ || epoch <= cpu_epoch_) return;
   cpu_epoch_ = epoch;
-  if (!gpu_frames_ && started_) Configured();
+  if (gpu_frames_ || !started_) return;
+  referee_->ArmCpu(owner_, generation_, epoch);
+  std::string payload;
+  PackFields({std::to_string(generation_), std::to_string(epoch)}, &payload);
+  referee_->Boundary([event = event_, owner = owner_, payload = std::move(payload)]() mutable {
+    event(owner, kObserveCpuOperation, std::move(payload));
+  });
+  if (browser_) browser_->GetHost()->Invalidate(PET_VIEW);
 }
 bool View::HasCpu(uint64_t epoch) const {
   return referee_->HasCpu(owner_, generation_, epoch);
@@ -193,6 +200,8 @@ void View::Paint(uint64_t surface, const void* pixels, int width, int height) {
   auto info = pictures_.CaptureCpu(owner_, generation_, surface, width, height, pixels, clock_(),
                                    reference, source ? source->source_us : 0);
   if (!info) { starved_[surface] = true; return; }
+  const uint64_t cpu_epoch = cpu_epoch_;
+  const bool advancing = IsAdvancingCpuPicture(*info);
   std::string description, packet;
   PackFrame(*info, &description);
   PackExtension({Feature::kStream, info->token, "frame", description}, &packet);
@@ -204,16 +213,16 @@ void View::Paint(uint64_t surface, const void* pixels, int width, int height) {
   }
   // A control announcement is the ordering barrier. A resource arriving first
   // cannot be presented until control admits this exact original owner/token.
-  if (!pictures_.Publish(owner_, info->token, [&] { event_(owner_, "frame", std::move(description)); })) {
+  if (!pictures_.Publish(info->owner, info->token, [&] {
+        if (cpu_epoch && advancing)
+          referee_->CpuPicture(info->owner, info->generation, cpu_epoch, info->token);
+        event_(info->owner, "frame", std::move(description));
+      })) {
     pictures_.Drop(info->owner, info->token); return;
   }
-  if (cpu_epoch_ && !HasCpu(cpu_epoch_) && !surface) {
-    const bool advancing = IsAdvancingCpuPicture(*info);
-    if (advancing) referee_->CpuPicture(owner_, generation_, cpu_epoch_, info->token);
-    // An idle view can lack compositor damage after the rebind frame.
-    if (!advancing && browser_)
-      browser_->GetHost()->Invalidate(PET_VIEW);
-  }
+  // An idle view can lack compositor damage after the rebind frame.
+  if (!advancing && !surface && cpu_epoch_ && !HasCpu(cpu_epoch_) && browser_)
+    browser_->GetHost()->Invalidate(PET_VIEW);
 }
 void View::AcceleratedPaint(uint64_t surface, const CefAcceleratedPaintInfo& native) {
   if (!started() || !gpu_frames_ || gpu_capture_failed_) return;
@@ -322,20 +331,14 @@ void View::Call(const Owner& owner, const std::string& operation,
     if (!started_ || !UnpackInteraction(payload, &input) || !FitsInteraction(input)) {
       reply(ProviderResult::kFailed, {}); return;
     }
-    auto receipt = [this](Owner original, InteractionData value) {
+    auto receipt = [event = event_, reply = std::move(reply)](Owner original, InteractionData value) {
       std::string packed;
-      if (PackInteraction(value, &packed)) event_(original, kInteractionOperation, std::move(packed));
+      if (PackInteraction(value, &packed)) event(original, kInteractionOperation, std::move(packed));
+      reply(ProviderResult::kOk, {});
     };
-    if (!document_ready) {
-      const bool retired = input.document != owner.document || input.generation != generation_ ||
-          (check && !check());
-      input.dispatch_us = retired ? 0 : clock_();
-      input.outcome = retired ? "retired" : "rejected:document-not-ready";
-      receipt(owner, std::move(input));
-    } else {
-      input_.Dispatch(owner, generation_, rect(), popup_visible_, popup_, browser_,
-                      std::move(input), clock_, std::move(receipt), std::move(check));
-    }
+    input_.Dispatch(owner, generation_, rect(), popup_visible_, popup_, browser_, document_ready,
+                    std::move(input), clock_, std::move(receipt), std::move(check));
+    return;
   } else if (operation == "presentation-timing") {
     uint64_t timing[10] = {};
     if (!started_ || !document_ready || !UnpackFields(payload, 10, &fields)) {

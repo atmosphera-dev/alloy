@@ -1158,15 +1158,14 @@ int RunBrowser(const CefMainArgs& args) {
           close();
           continue;
         }
-        // Received with CLOEXEC. Consume/close before the synchronous native
-        // dispatch; no renderer, zygote or other child receives the pipe.
-        check = [&ends = guard.handles] {
-          if (ends.empty()) return false;
+        // Received with CLOEXEC. Keep the readers with the native request even
+        // when final dispatch awaits the renderer or a file snapshot.
+        check = [ends = std::make_shared<decltype(guard.handles)>(std::move(guard.handles))] {
+          if (ends->empty()) return false;
           pollfd pipes[2] = {};
-          for (size_t i = 0; i < ends.size(); ++i) pipes[i] = {ends[i].get(), POLLIN, 0};
+          for (size_t i = 0; i < ends->size(); ++i) pipes[i] = {(*ends)[i].get(), POLLIN, 0};
           int ready;
-          do { ready = poll(pipes, ends.size(), 0); } while (ready < 0 && errno == EINTR);
-          ends.clear();
+          do { ready = poll(pipes, ends->size(), 0); } while (ready < 0 && errno == EINTR);
           return ready == 0;  // EOF, data or descriptor error all fail closed.
         };
         if (extension.operation == kGuardedInputOperation) extension.operation = "input";

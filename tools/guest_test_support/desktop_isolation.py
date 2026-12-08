@@ -58,7 +58,7 @@ class DesktopIsolation(ExitStack):
         connected = select.select(list(self.listeners), [], [], 0)[0]
         assert not connected, 'DESKTOP_SOCKET_CONNECTED: ' + ', '.join(self.listeners[s] for s in connected)
 
-    def check_guest(self, pid, runtime):
+    def check_guest(self, pid, runtime, *, require_gpu=False):
         owned = OwnedProcesses(pid, Path(runtime))
         try:
             # Renderers fork from a zygote and can retain its command-line
@@ -75,6 +75,8 @@ class DesktopIsolation(ExitStack):
                 assert not runtime_dir or runtime_dir.startswith('/dev/shm/'), (row, runtime_dir)
                 assert not self.handles.intersection(handles(pid)), row
             self.check_listeners()
+            if require_gpu:
+                assert 'gpu-process' in owned.live_roles(), f'No live gpu-process in inspected snapshot: {owned.members}'
         except BaseException:
             owned.close()
             raise

@@ -75,6 +75,7 @@ struct StreamFixture {
     endpoint.attach = [this](Feature feature, std::shared_ptr<ExtensionSink> attached) {
       EXPECT_EQ(Feature::kStream, feature);
       sink = std::move(attached);
+      if (publish) publish();
       sink->OwnerChanged(kOwner);
       return true;
     };
@@ -107,7 +108,31 @@ struct StreamFixture {
   ExtensionCall call;
   decltype(ExtensionEndpoint::owned_call) owned_call;
   std::shared_ptr<ViewReferee> referee = std::make_shared<ViewReferee>(kOwner.view);
+  std::function<void()> publish;
 };
+
+TEST(GuestStreamClient, SinkAlreadyOwnsRefereeAtAttachmentPublication) {
+  for (bool terminal : {false, true}) {
+    StreamFixture f;
+    const auto original = f.referee;
+    f.publish = [&] {
+      // The terminal path can remove the view entry before OwnerChanged.
+      // Only call the sink after verifying the test won't dereference null
+      // on the unfixed code.
+      EXPECT_GT(original.use_count(), 2);
+      if (original.use_count() <= 2) return;
+      if (terminal) {
+        f.referee.reset();
+        f.sink->Retire();
+      } else {
+        f.sink->Revoke();
+      }
+      EXPECT_FALSE(original->NextInteraction());
+    };
+    CefRefPtr<Handler> handler = new Handler;
+    f.stream->Start(handler, 2, 1024);
+  }
+}
 
 TEST(GuestNativeInput, HeldTouchesCancelOriginalLastEventOnceBeforeEpochReuse) {
   for (bool close : {false, true}) for (bool release_first : {false, true}) {
@@ -464,7 +489,9 @@ TEST(GuestStreamClient, ImportedCpuFrameBelongsOnlyToItsDeliveringStream) {
 }
 
 TEST(GuestStreamClient, CpuObservationCarriesExactEpochAndTokenOnlyAfterTheCurrentCallbackReturns) {
-  for (bool replace_in_callback : {false, true}) {
+  for (int change : {0, 1, 2}) {
+    const bool replace_in_callback = change == 1;
+    const bool rearm_same_generation = change == 2;
     StreamFixture f;
     CefRefPtr<Handler> handler = new Handler;
     std::promise<void> entered, leave;
@@ -477,7 +504,7 @@ TEST(GuestStreamClient, CpuObservationCarriesExactEpochAndTokenOnlyAfterTheCurre
       if (operation == "picture-observed") {
         std::vector<std::string> fields;
         EXPECT_TRUE(UnpackFields(payload, 3, &fields));
-        EXPECT_EQ((std::vector<std::string>{"4", "9", "1"}), fields);
+        EXPECT_EQ((std::vector<std::string>{"4", rearm_same_generation ? "10" : "9", "1"}), fields);
         ++observations;
         observed.set_value();
       }
@@ -491,6 +518,8 @@ TEST(GuestStreamClient, CpuObservationCarriesExactEpochAndTokenOnlyAfterTheCurre
     auto delivered = handler->picture.get_future();
     ASSERT_TRUE(f.stream->Start(handler, 2, 1024));
     f.Event("configured", {"4", "2", "2", "1", "observe-cpu", "9"});
+    if (rearm_same_generation)
+      f.Event("configured", {"4", "2", "2", "1", "observe-cpu", "10"});
     FrameInfo info;
     info.owner = kOwner; info.generation = 4; info.token = info.sequence = 1;
     info.width = info.height = 2; info.stride = 8; info.bytes = 16;
@@ -514,6 +543,8 @@ TEST(GuestStreamClient, CpuObservationCarriesExactEpochAndTokenOnlyAfterTheCurre
       ASSERT_EQ(std::future_status::ready, observed_future.wait_for(std::chrono::seconds(3)));
     f.sink->Retire(); f.sink->Wait();
     EXPECT_EQ(replace_in_callback ? 0u : 1u, observations.load());
+    if (rearm_same_generation)
+      EXPECT_EQ(1, std::count(handler->events.begin(), handler->events.end(), "configured:4"));
   }
 }
 

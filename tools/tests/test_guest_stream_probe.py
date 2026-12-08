@@ -11,6 +11,59 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import guest_stream_probe as probe
 
 
+class HeldTouchEpochTests(unittest.TestCase):
+    def test_reuses_id_after_the_resized_picture_for_the_same_view_and_document(self):
+        client, action, state, switch = Mock(events=[]), Mock(), Mock(), Mock()
+        sequence = Mock()
+        for name, mock in [('client', client), ('action', action), ('switch', switch), ('state', state)]:
+            sequence.attach_mock(mock, name)
+        client.command.return_value = {'id': 3}
+        client.wait.side_effect = [{'outcome': 'retired', 'dispatch_us': 0}, {}]
+        switch.return_value = dict(generation=5, width=540, height=370)
+        probe.held_touch_epoch(client, dict(generation=4, width=520, height=360),
+                              dict(view=1, document=9),
+                              {'rectangles': {'touch': dict(x=350, y=60, width=100)}},
+                              action, state, switch)
+
+        self.assertEqual(['action', 'switch', 'client.command', 'client.wait', 'client.wait',
+                          'action', 'action', 'state'], [call[0] for call in sequence.mock_calls])
+        self.assertIn('app 9 4', client.command.call_args.args[0])
+        frame_call = client.wait.call_args_list[1]
+        self.assertEqual('frame', frame_call.args[0])
+        self.assertEqual(dict(after=0), frame_call.kwargs)
+        predicate = frame_call.args[1]
+        frame = dict(view=1, document=9, surface=0, generation=5)
+        self.assertTrue(predicate(frame))
+        for key, value in [('view', 2), ('document', 8), ('surface', 1), ('generation', 4)]:
+            self.assertFalse(predicate(dict(frame, **{key: value})))
+        self.assertEqual([None, 5, 5], [call.kwargs.get('generation') for call in action.call_args_list])
+
+
+class WindowOpenTests(unittest.TestCase):
+    def test_opens_original_child_then_observes_its_frame_before_close(self):
+        client = Mock(events=[{'event': 'frame'}])
+        client.wait.side_effect = [
+            {'view': 1, 'id': 7, 'gesture': True, 'url': 'http://127.0.0.1/child.html'},
+            {'view': 7}, {'view': 7, 'title': 'CHILD:{"token":"original-opener-token"}'},
+            {'view': 7, 'width': 384, 'height': 240}]
+        action, state = Mock(), Mock()
+        probe.window_open_check(client, {'view': 1},
+                                {'rectangles': {'window': dict(x=300, y=100, width=80, height=40)}},
+                                action, state)
+        self.assertEqual([('pointer', 'down 340 120 0 0 1 16'),
+                          ('pointer', 'up 340 120 0 0 1 0')],
+                         [call.args for call in action.call_args_list])
+        self.assertEqual(['window-open', 'view-ready', 'title', 'frame'],
+                         [call.args[0] for call in client.wait.call_args_list])
+        client.command.assert_called_once()
+        self.assertEqual('window 7 attach 256 160 1.5', client.command.call_args.args[0])
+        client.send.assert_called_once_with('close-view 7')
+        opened, closed = state.call_args_list
+        self.assertTrue(opened.args[0]({'originalProxy': True, 'openerToken': True}))
+        self.assertFalse(opened.args[0]({'originalProxy': False, 'openerToken': True}))
+        self.assertTrue(closed.args[0]({'childClosed': True}))
+
+
 class WorkerRendererTests(unittest.TestCase):
     def processes(self):
         return Mock(members=[dict(pid=11, role='renderer'),

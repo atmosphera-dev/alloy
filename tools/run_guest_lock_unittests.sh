@@ -11,6 +11,12 @@ if (( $# < 1 )) || [[ -z ${TMPDIR:-} ]]; then
 fi
 binary=$(realpath -- "$1")
 shift
+launch=()
+if [[ ${1:-} == --launch ]]; then
+  shift
+  launch=("$1" "$2" "$3") # Driver, output, evidence.
+  shift 3
+fi
 fixture=$(mktemp -d -- "$TMPDIR/lock-render-nodes.XXXXXXXX")
 trap 'rm -f -- "$fixture/renderD128" "$fixture/renderD129"; rmdir -- "$fixture"' EXIT
 chmod 755 "$fixture"
@@ -24,8 +30,12 @@ sudo -n unshare --mount --propagation private bash -eu -c '
   export TMPDIR="$2"
   runner=$3
   shift 3
+  if [[ $1 == --launch ]]; then
+    runuser --preserve-environment -u "$runner" -- python3 "$2" --fixture-out "$3" --evidence "$4"
+    shift 4
+  fi
   exec runuser --preserve-environment -u "$runner" -- "$@"
-' bash "$fixture" "$TMPDIR" "$(id -un)" "$binary" "$@" > "$log" 2>&1 || status=$?
+' bash "$fixture" "$TMPDIR" "$(id -un)" ${launch:+--launch} "${launch[@]}" "$binary" "$@" > "$log" 2>&1 || status=$?
 cat "$log"
 (( status == 0 )) || exit "$status"
 grep -Eq '^\[ +OK +\] LinuxLockTest\.SelectedRenderGrantDoesNotAuthorizeOtherNodesOrDiskWrites \([0-9]+ ms\)$' "$log"

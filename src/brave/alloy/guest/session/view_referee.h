@@ -32,22 +32,40 @@ class ViewReferee {
   };
   using Ticket = uint64_t;
   using Effect = std::function<void(Outcome)>;
+  struct ActionResult {
+    uint64_t dispatch_us;
+    std::string outcome;
+    ProviderResult provider = ProviderResult::kOk;
+  };
+  struct Claim {
+    Outcome outcome;
+    std::optional<ActionResult> result = {};
+  };
+  using ClaimedEffect = std::function<void(const Claim&)>;
   struct Action { Feature feature; Owner owner; stream::InteractionData input; };
   using ActionDelivery = std::function<void(Action)>;
   enum class Receipt { kMissing, kInvalid, kPending, kReady };
 
   explicit ViewReferee(uint64_t view) : view_(view) {}
   Ticket Admit(Key key, Effect effect);
+  Ticket AdmitWithClaim(Key key, ClaimedEffect effect);
   std::pair<Ticket, Ticket> AdmitPair(Key first, Effect first_effect,
                                      Key second, Effect second_effect);
   bool Resolve(Ticket ticket, Outcome outcome);
+  bool ResolveWithClaim(Ticket ticket, Claim claim);
   bool Pending(Ticket ticket) const;
+  // For effects whose final admission and completion are separate callbacks
+  // on native UI. Claim immediately before the effect, then resolve on the
+  // same UI turn. Reentrant retirement cannot replace the claimed result.
+  bool ClaimNativeEffect(Ticket ticket, const DeliveryCheck& guard);
   bool Commit(Ticket ticket, const DeliveryCheck& guard,
                std::function<void()> native_effect);
+  bool CommitWithClaim(Ticket ticket, Claim claim, const DeliveryCheck& guard,
+                       std::function<void()> native_effect);
   void Boundary(std::function<void()> effect);
   void Advance(Owner owner, uint64_t epoch, bool drain_native = false);
   void BeginClose(bool drain_native = false);
-  void EndDrain(bool peer_closed);
+  void EndDrain(bool peer_closed, std::function<void()> boundary = {});
   void ArmCpu(Owner owner, uint64_t generation, uint64_t epoch);
   bool CpuPicture(Owner owner, uint64_t generation, uint64_t epoch, uint64_t token);
   void ForgetCpu(Owner owner, uint64_t token);
@@ -65,23 +83,27 @@ class ViewReferee {
  private:
   struct Entry {
     Key key;
-    Effect effect;
-    std::optional<Outcome> outcome;
+    ClaimedEffect effect;
+    std::optional<Claim> claim;
     std::shared_ptr<Action> action;
+    bool native_claimed = false;
   };
   using Effects = std::vector<std::function<void()>>;
-  Ticket AdmitLocked(Key key, Effect effect);
-  bool ResolveLocked(Ticket ticket, Outcome outcome, Effects& effects);
+  static ClaimedEffect WithoutResult(Effect effect);
+  Ticket AdmitLocked(Key key, ClaimedEffect effect);
+  bool ResolveLocked(Ticket ticket, Claim claim, Effects& effects);
   void DrainLocked(Effects& effects);
   void RetireLocked(std::optional<Key> replacement, bool drain_native,
                     Outcome outcome, Effects& effects);
   void Deliver(Effects effects, std::function<void()> native_effect = {});
+  void DrainTerminal(bool peer_closed);
 
   const uint64_t view_;
   // Serialize claiming an ending and enqueueing its effects across adapters.
   // Native effects may synchronously reenter the same view on CEF UI.
   std::recursive_mutex delivery_;
   unsigned delivery_depth_ = 0;
+  size_t native_claims_ = 0;
   std::vector<std::function<void()>> boundaries_;
   mutable std::mutex mutex_;
   bool closing_ = false;

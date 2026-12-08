@@ -106,6 +106,15 @@ class OwnedProcesses:
             self.members.append({'pid': pid, 'exe': str(exe), 'role': role})
             self.handles.append(handle)
 
+    def live_roles(self):
+        roles = set()
+        for entry, handle in zip(self.members, self.handles, strict=True):
+            poll = select.poll()
+            poll.register(handle, select.POLLIN)
+            if not poll.poll(0):
+                roles.add(entry['role'])
+        return roles
+
     def kill(self, role):
         candidates = [(entry, fd) for entry, fd in zip(self.members, self.handles)
                       if entry['role'] == role]

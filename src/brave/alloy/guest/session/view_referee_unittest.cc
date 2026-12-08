@@ -14,6 +14,26 @@ constexpr ViewReferee::Kind kKinds[] = {
     ViewReferee::Kind::kTiming, ViewReferee::Kind::kCpuObservation};
 using Outcome = ViewReferee::Outcome;
 
+TEST(GuestViewReferee, BufferedClaimOwnsAllTerminalData) {
+  ViewReferee referee(kOwner.view);
+  const auto a = referee.Admit({kOwner, 5, ViewReferee::Kind::kInteraction, 1}, {});
+  std::vector<ViewReferee::Claim> results;
+  const auto b = referee.AdmitWithClaim({kOwner, 5, ViewReferee::Kind::kInteraction, 2},
+      [&](const auto& claim) { results.push_back(claim); });
+  EXPECT_TRUE(referee.ResolveWithClaim(b, {Outcome::kDelivered,
+      ViewReferee::ActionResult{19, "offered", ProviderResult::kOk}}));
+  EXPECT_FALSE(referee.ResolveWithClaim(b, {Outcome::kFailed,
+      ViewReferee::ActionResult{42, "rejected:invalid", ProviderResult::kFailed}}));
+  EXPECT_TRUE(results.empty());
+  EXPECT_TRUE(referee.Resolve(a, Outcome::kRetired));
+  ASSERT_EQ(1u, results.size());
+  EXPECT_EQ(Outcome::kDelivered, results.front().outcome);
+  ASSERT_TRUE(results.front().result);
+  EXPECT_EQ(19u, results.front().result->dispatch_us);
+  EXPECT_EQ("offered", results.front().result->outcome);
+  EXPECT_EQ(ProviderResult::kOk, results.front().result->provider);
+}
+
 TEST(GuestViewReferee, EveryKindHasOneWinnerAcrossCloseAndSwitch) {
   for (auto kind : kKinds) for (bool close : {false, true})
       for (bool resolve_first : {false, true}) {
@@ -150,6 +170,38 @@ TEST(GuestViewReferee, TerminalDrainPreservesNativeResultsAndOrdersMissingReceip
     referee.EndDrain(peer_closed);
     EXPECT_EQ(2u, delivered.size());
   }
+}
+TEST(GuestViewReferee, ReentrantSdkTerminalDrainKeepsReceiverThroughOrderedReceipts) {
+  ViewReferee referee(kOwner.view);
+  std::vector<std::string> delivery;
+  bool receiver = true;
+  const auto receive = [&](ViewReferee::Action action) {
+    EXPECT_TRUE(receiver);
+    delivery.push_back(std::to_string(action.input.id) + ':' + action.input.outcome);
+    if (action.input.id == 1) {
+      referee.EndDrain(true, [&] {
+        receiver = false;
+        delivery.push_back("closed");
+      });
+      EXPECT_TRUE(receiver);
+    }
+  };
+  stream::InteractionData first{1, kOwner.document, 5, 0, 7, 0, "app", "key", {}, "{}"};
+  auto second = first;
+  second.id = 2;
+  auto third = first;
+  third.id = 3;
+  for (const auto& action : {first, second, third})
+    ASSERT_TRUE(referee.AdmitInteraction(Feature::kStream, kOwner, action, receive));
+  second.outcome = "accepted";
+  second.dispatch_us = 42;
+  EXPECT_EQ(ViewReferee::Receipt::kPending, referee.ResolveInteraction(Feature::kStream, kOwner, second));
+  EXPECT_FALSE(referee.CompleteInteraction(2, ProviderResult::kRetired, 99, kOwner));
+  first.outcome = "accepted";
+  first.dispatch_us = 41;
+  EXPECT_EQ(ViewReferee::Receipt::kReady, referee.ResolveInteraction(Feature::kStream, kOwner, first));
+  EXPECT_EQ((std::vector<std::string>{"1:accepted", "2:accepted", "3:retired", "closed"}), delivery);
+  EXPECT_FALSE(receiver);
 }
 TEST(GuestViewReferee, LiveTransportCancellationCannotStrandOrderedReceipts) {
   ViewReferee referee(kOwner.view);

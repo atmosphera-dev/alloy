@@ -60,6 +60,7 @@ int Edit(CefRefPtr<CefDictionaryValue> data, bool quick = false) {
   if (command == "cut") return MENU_ID_CUT;
   if (command == "paste") return MENU_ID_PASTE;
   if (command == "paste-match-style") return MENU_ID_PASTE_MATCH_STYLE;
+  if (command == "delete") return MENU_ID_DELETE;
   if (command == "select-all") return MENU_ID_SELECT_ALL;
   if (command == "undo") return MENU_ID_UNDO;
   if (command == "redo") return MENU_ID_REDO;
@@ -185,6 +186,14 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     if (state == "ACTIVE") session->CreateView(640, 480, this);
   }
   void OnReady(CefRefPtr<AlloyGuestView> view) override {
+    {
+      std::unique_lock lock(mutex_);
+      if (view_) {
+        Event("barrier-view-ready");
+        cv_.wait(lock, [this] { return !hold_ready_; });
+        return;
+      }
+    }
     auto stream = view->GetStream(); auto integration = view->GetIntegration();
     { std::lock_guard lock(mutex_); view_ = view; stream_ = stream; integration_ = integration; }
     CefRefPtr<Stream> observer = new Stream;
@@ -382,6 +391,12 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     uint64_t id = 0; bool queued = false;
     if (op == "navigate") id = view ? view->Navigate(Text(data, "url")) : 0;
     else if (op == "close") { if (session) session->Close(); queued = true; }
+    else if (op == "close-view") { if (view) view->Close(); queued = !!view; }
+    else if (op == "create-barrier-view") { queued = session && session->CreateView(320, 240, this); }
+    else if (op == "hold-ready") {
+      std::lock_guard lock(mutex_);
+      hold_ready_ = data->GetBool("hold"); cv_.notify_all(); queued = true;
+    }
     else if (op == "terminate") { if (session) session->Terminate(); queued = true; }
     else if (op == "stop-provider") { if (integration) integration->Stop(); queued = true; }
     else if (op == "configure") {
@@ -526,6 +541,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   bool closed_ = false, permissions_ = false, hold_reads_ = false, deny_reads_ = false;
   bool hold_writes_ = false, fail_writes_ = false;
   bool hold_write_data_ = false;
+  bool hold_ready_ = false;
   uint64_t document_ = 0, generation_ = 0, sequence_ = 1;
   SyntheticGuestFiles files_{[](const char* name, CefRefPtr<CefDictionaryValue> value) { Event(name, value); }};
   CefRefPtr<AlloyGuestSession> session_;

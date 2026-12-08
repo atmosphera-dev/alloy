@@ -11,6 +11,7 @@
 #include "brave/alloy/guest/media/gpu_types.h"
 #include "brave/alloy/guest/protocol/session.h"
 namespace alloy::guest::stream {
+inline constexpr char kObserveCpuOperation[] = "observe-cpu";
 // Transport identity and loss counters survive producer replacement.
 struct FrameProgress {
   uint64_t next_token = 1;

@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
+import errno
 from pathlib import Path
 import re
 import select
@@ -16,6 +17,8 @@ import signal
 import socket
 import stat
 import subprocess
+import sys
+import tempfile
 import time
 
 from workspace import validate_output, workspace_path
@@ -24,6 +27,7 @@ from guest_test_support.session import Client, process_role
 from guest_test_support.scratch import scratch_view, scratch_receipt, scratch_reclaimed
 from guest_test_support.native_consumer import native_consumer_executable
 from guest_test_support.certificate import stage_nss_certificate
+from guest_test_support.media.client import Client as MediaClient
 
 REPO = Path(__file__).resolve().parents[1]
 WORK = workspace_path(REPO)
@@ -638,23 +642,87 @@ def package_proof(out, evidence, fixtures):
             assert not policy.exists()
 
 
+def correlate_render_grant(prepared, receipt, browser_pid):
+    pid, selected, other = receipt
+    assert pid == browser_pid, (receipt, browser_pid)
+    # Synthetic device nodes have the right inodes but no live driver. The
+    # selected write-open must pass Landlock; the other must hit Landlock.
+    assert selected in (0, errno.ENODEV, errno.ENXIO) and other == errno.EACCES, receipt
+    assert prepared['protection'] == 'data-writes-denied', prepared
+    limits = json.loads(prepared['limits'])
+    node = '/dev/dri/renderD128'
+    assert limits.get('requested_render_node') == node, prepared
+    assert limits.get('render_device_exception', '').startswith(node + ' WRITE_FILE;'), prepared
+
+
+def stage_render_grant_runtime(out, stage):
+    for source in out.iterdir():
+        if source.name in ('locales', 'alloy_guest_host', 'alloy_guest_media_consumer') or \
+                source.suffix in ('.pak', '.bin', '.dat', '.json') or '.so' in source.name:
+            run(['cp', '-a', '--reflink=auto', source, stage])
+    run(['cp', out / 'alloy_guest_render_grant_fixture', stage / 'alloy_guest_engine'])
+
+
+def render_grant_launch(out, evidence):
+    # The assigned guest's browser AppArmor profile applies to SDK executables
+    # under src/out/<build>/. Keep the disposable runtime under that same
+    # profile instead of changing the guest's policy or weakening startup.
+    with tempfile.TemporaryDirectory(prefix='Render_Grant_', dir=out.parent) as stage:
+        stage = Path(stage)
+        stage_render_grant_runtime(out, stage)
+        observe_render_grant_launch(stage, evidence)
+
+
+def observe_render_grant_launch(stage, evidence):
+    client_dir = evidence / 'render-grant-launch'
+    client_dir.mkdir()
+    client = MediaClient(stage, client_dir, arguments=['--gpu-adapter', '/dev/dri/renderD128'])
+    try:
+        prepared = client.wait('prepared', timeout=20)
+        assert prepared['protection'] == 'data-writes-denied', prepared
+        browsers = [r for r in snapshot(client.process.pid) if role_of(r) == 'browser' and
+                    r['exe'] == str(stage / 'alloy_guest_engine')]
+        assert len(browsers) == 1, browsers
+        pid = browsers[0]['pid']
+        receipt = tuple(map(int, run(['sudo', '-n', 'cat', scratch_view(pid) / 'alloy-render-grant-fixture'],
+                                      capture_output=True).stdout.split()))
+        status = run(['sudo', '-n', 'cat', f'/proc/{pid}/status'], capture_output=True).stdout
+        inner_pid = int(next(line for line in status.splitlines() if line.startswith('NSpid:')).split()[-1])
+        (client_dir / 'receipt.json').write_text(json.dumps(dict(prepared=prepared, opens=receipt,
+                                                                pid=pid, inner_pid=inner_pid), indent=2) + '\n')
+        correlate_render_grant(prepared, receipt, inner_pid)
+        client.finish()
+    finally:
+        client.dispose()
+
+
 def verify_render_grant(out, evidence):
     """Run the selected-node test with both kernel fixture inodes required."""
     log = evidence / 'render-grant.log'
     with log.open('w') as output:
         run(['bash', REPO / 'tools/run_guest_lock_unittests.sh',
              out / 'alloy_guest_lock_unittests',
+             '--launch', Path(__file__).resolve(), out, evidence,
              '--gtest_filter=LinuxLockTest.SelectedRenderGrantDoesNotAuthorizeOtherNodesOrDiskWrites',
              '--test-launcher-retry-limit=0', '--test-launcher-jobs=1',
              '--test-launcher-print-test-stdio=always'], stdout=output,
             stderr=subprocess.STDOUT, timeout=240)
-    return dict(case='two-node-render-grant', status='passed', log=log.name)
+    return dict(case='two-node-render-grant-bootstrap-to-sdk', status='passed', log=log.name,
+                receipt='render-grant-launch/receipt.json')
 
 
 def main(argv=None):
+    if (argv is None and len(sys.argv) == 5 and sys.argv[1] == '--fixture-out' and
+            sys.argv[3] == '--evidence'):
+        assert os.getuid() != 0
+        out, evidence = Path(sys.argv[2]).resolve(), Path(sys.argv[4]).resolve()
+        validate_output(WORK, out)
+        assert evidence.is_relative_to(WORK), evidence
+        render_grant_launch(out, evidence)
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--check', choices=('baseline', 'all', 'package'), required=True)
+    parser.add_argument('--check', choices=('baseline', 'all', 'package', 'render-grant'), required=True)
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--expected-hostname', required=True,
                         help='Exact assigned test guest; workspace validation remains mandatory')
@@ -670,20 +738,21 @@ def main(argv=None):
     started = time.monotonic()
     result = dict(check=args.check, expected_hostname=args.expected_hostname, status='running', cases=[])
     try:
-        if args.check == 'all':
+        if args.check in ('all', 'render-grant'):
             result['cases'].append(verify_render_grant(out, evidence))
-        with Fixtures(REPO, tls_root=evidence / 'tls') as tls:
-            if args.check != 'package':
+        if args.check in ('baseline', 'all'):
+            with Fixtures(REPO, tls_root=evidence / 'tls') as tls:
                 result['cases'] += native_writers(out, evidence, tls)
                 result['cases'] += defaults(out, evidence, tls)
-        with Fixtures(REPO) as fixtures:
-            if args.check != 'package':
-                result['cases'] += lifecycle(out, evidence, fixtures)
-                result['cases'] += mode_and_app(out, evidence, fixtures)
-                result['cases'] += pressure(out, evidence, fixtures)
-                result['cases'] += pressure(out, evidence, fixtures, inodes=True)
-            if args.check in ('all', 'package'):
-                result['cases'] += package_proof(out, evidence, fixtures)
+        if args.check != 'render-grant':
+            with Fixtures(REPO) as fixtures:
+                if args.check != 'package':
+                    result['cases'] += lifecycle(out, evidence, fixtures)
+                    result['cases'] += mode_and_app(out, evidence, fixtures)
+                    result['cases'] += pressure(out, evidence, fixtures)
+                    result['cases'] += pressure(out, evidence, fixtures, inodes=True)
+                if args.check in ('all', 'package'):
+                    result['cases'] += package_proof(out, evidence, fixtures)
         result['status'] = 'passed'
         print('GUEST_LOCK_PASS', flush=True)
     except BaseException as error:

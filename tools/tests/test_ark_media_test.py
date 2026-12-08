@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ark_media_test as runner
 from guest_test_support.media import client as private_client
 from guest_test_support.media import visibility
+from guest_test_support import desktop_isolation
 
 
 class ArkRunnerTests(unittest.TestCase):
@@ -357,7 +358,8 @@ print('OWNED_DESCENDANTS_REAPED')
 
     def test_each_stage_exit_checks_scratch_and_cleans_only_owned_children(self):
         (self.root / 'tmp').mkdir()
-        for mode in ('normal', 'failure', 'interrupt', 'cleanup-failure', 'isolation', 'isolation-leak'):
+        for mode in ('normal', 'failure', 'interrupt', 'cleanup-failure', 'isolation', 'isolation-leak',
+                     'isolation-no-gpu', 'isolation-gpu-exited'):
             results = self.root / mode
             results.mkdir()
             clock = [0]
@@ -372,7 +374,17 @@ print('OWNED_DESCENDANTS_REAPED')
             hardware = dict(wayland_socket='/run/user/1000/desktop')
             poisoned_env, fds = {'WAYLAND_DISPLAY': 'poison'}, (42, 43)
             isolation = mock.Mock()
-            isolation.check_guest.return_value.members = [{'pid': 456, 'role': 'browser'}]
+            owned = mock.Mock()
+            roles = ('wait-owner', 'supervisor', 'browser', 'zygote')
+            if mode != 'isolation-no-gpu':
+                roles += ('gpu-process',)
+            owned.members = [dict(pid=pid, role=role) for pid, role in enumerate(roles, 1)]
+            owned.live_roles.return_value = set(roles) - ({'gpu-process'} if mode == 'isolation-gpu-exited' else set())
+            real_isolation = desktop_isolation.DesktopIsolation()
+            real_isolation.values = {}
+            real_isolation.handles = set()
+            real_isolation.listeners = {}
+            isolation.check_guest.side_effect = real_isolation.check_guest
             picture = dict(event='frame', gpu=isolated, numbered=True)
             if isolated:
                 node = '/dev/dri/renderD128'
@@ -392,6 +404,10 @@ print('OWNED_DESCENDANTS_REAPED')
                 return dict(WAYLAND_DISPLAY='desktop', XDG_RUNTIME_DIR='/run/user/1000')
 
             with mock.patch.object(runner, 'ScratchTracker', return_value=tracker), \
+                 real_isolation, \
+                 mock.patch.object(desktop_isolation, 'OwnedProcesses', return_value=owned), \
+                 mock.patch.object(desktop_isolation, 'entries', return_value={}), \
+                 mock.patch.object(desktop_isolation, 'handles', return_value=set()), \
                  mock.patch.object(runner, 'environment', side_effect=env), \
                  mock.patch.object(runner, 'MediaClient', return_value=fake_client) as launch, \
                  mock.patch.object(runner, 'desktop_isolation_inputs', return_value=(isolation, poisoned_env, fds)), \
@@ -423,13 +439,16 @@ print('OWNED_DESCENDANTS_REAPED')
                     self.assertEqual(launch.call_args.kwargs['pass_fds'], fds)
                     isolation.check_app.assert_called_once_with(123)
                     self.assertEqual(delivery.call_args.args[:2], (fake_client, hardware))
-                    isolation.check_guest.assert_called_once_with(123, self.root / 'runtime')
+                    self.assertEqual(isolation.check_guest.call_args.args, (123, self.root / 'runtime'))
+                    self.assertEqual(isolation.check_guest.call_args.kwargs, dict(require_gpu=True))
                     if mode == 'isolation':
-                        isolation.check_guest.return_value.exited.assert_called_once()
+                        owned.exited.assert_called_once()
                         self.assertEqual(isolation.check_listeners.call_count, 2)
                         self.assertEqual(result['desktop_isolation']['picture'], picture)
-                    else:
+                    elif mode == 'isolation-leak':
                         self.assertIn('guest inherited desktop descriptor', result['error'])
+                    else:
+                        self.assertIn('gpu-process', result['error'])
                 tracker.finish.assert_called_once()
                 cleanup.assert_called_once()
             persisted = json.loads((results / 'test/result.json').read_text())

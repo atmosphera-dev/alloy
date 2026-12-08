@@ -18,7 +18,7 @@ inline constexpr char kGuardedPublicationOperation[] = "complete-publication-ui"
 inline bool IsViewWork(Feature feature, std::string_view operation) {
   return (feature == Feature::kStream && (operation == "input" ||
       operation == kGuardedInputOperation || operation == "presentation-timing")) ||
-      (feature == Feature::kIntegration && (operation == "complete-ui" ||
+      (feature == Feature::kIntegration && (operation == "ui" || operation == "complete-ui" ||
           operation == kGuardedPublicationOperation));
 }
 // One internal route for all extension owners. Public typed adapters receive

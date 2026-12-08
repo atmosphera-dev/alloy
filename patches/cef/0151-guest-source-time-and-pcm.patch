@@ -154,10 +154,11 @@
    // Only needed in windowless mode.
 --- a/libcef/browser/osr/render_widget_host_view_osr.cc
 +++ b/libcef/browser/osr/render_widget_host_view_osr.cc
-@@ -17,6 +17,10 @@
+@@ -17,6 +17,11 @@
  #include "base/notimplemented.h"
  #include "base/strings/utf_string_conversions.h"
  #include "base/trace_event/trace_event.h"
++#include "brave/alloy/guest/stream/capture_policy.h"
 +#include "build/build_config.h"
 +#if BUILDFLAG(IS_LINUX)
 +#include "base/process/alloy_guest_runtime.h"
@@ -165,7 +166,7 @@
  #include "cc/base/switches.h"
  #include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
  #include "cef/libcef/browser/osr/osr_util.h"
-@@ -59,6 +63,14 @@
+@@ -59,6 +64,14 @@
  
  namespace {
  
@@ -180,17 +181,29 @@
  // The maximum number of damage rects to cache for outstanding frame requests
  // (for OnAcceleratedPaint).
  const size_t kMaxDamageRects = 10;
-@@ -430,7 +442,8 @@
+@@ -384,3 +397,12 @@
++bool CefRenderWidgetHostViewOSR::CanStartVideoCapture() const {
++  const bool has_browser =
++      browser_impl_ || (parent_host_view_ && parent_host_view_->browser_impl_);
++  return alloy::guest::stream::CanStartOsrCapture(
++      has_browser,
++      !content::GpuDataManagerImpl::GetInstance()->IsGpuCompositingDisabled(),
++      AlloyGuestCpuReferenceConsumer(use_shared_texture_));
++}
++
+ void CefRenderWidgetHostViewOSR::ShowWithVisibility(
+     content::PageVisibilityState) {
+   if (is_showing_) {
+@@ -430,7 +452,7 @@
                                      /*record_tab_switch_time_request=*/{});
    }
  
 -  if (!content::GpuDataManagerImpl::GetInstance()->IsGpuCompositingDisabled()) {
-+  if (!content::GpuDataManagerImpl::GetInstance()->IsGpuCompositingDisabled() ||
-+      AlloyGuestCpuReferenceConsumer(use_shared_texture_)) {
++  if (CanStartVideoCapture()) {
      // Start generating frames when we're visible and at the correct size.
      if (!video_consumer_) {
        video_consumer_ =
-@@ -1097,7 +1110,10 @@
+@@ -1097,7 +1119,10 @@
  CefRenderWidgetHostViewOSR::CreateHostDisplayClient() {
    host_display_client_ =
        new CefHostDisplayClientOSR(this, gfx::kNullAcceleratedWidget);
@@ -202,3 +215,12 @@
    return base::WrapUnique(host_display_client_.get());
  }
  
+--- a/libcef/browser/osr/render_widget_host_view_osr.h
++++ b/libcef/browser/osr/render_widget_host_view_osr.h
+@@ -340,5 +340,6 @@
+  private:
++  bool CanStartVideoCapture() const;
+   void SetFrameRate();
+   bool SetScreenInfo();
+   bool SetViewBounds();
+   bool SetRootLayerSize(bool force);

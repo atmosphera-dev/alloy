@@ -21,7 +21,7 @@ _implementation = [
   "//components/viz/host/host_frame_sink_manager.cc",
   "//components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc",
   "//cef/libcef/browser/osr/video_consumer_osr.h", "//cef/libcef/browser/osr/video_consumer_osr.cc",
-  "stream/presentation_timing.h", "stream/native_frame_clock.h",
+  "stream/presentation_timing.h", "stream/native_frame_clock.h", "stream/capture_policy.h",
   "session/view_adoption.h", "stream/input.h", "stream/input.cc",
   "stream/interaction.h", "stream/interaction.cc", "stream/popup.h", "stream/popup.cc",
   "protocol/session.cc", "protocol/session.h", "protocol/wire.h",
@@ -221,6 +221,15 @@ executable("alloy_guest_engine") {
   use_libcxx_modules = false
 }
 
+executable("alloy_guest_render_grant_fixture") {
+  testonly = true
+  sources = [ "bootstrap/engine_main.cc", "bootstrap/render_grant_fixture.cc" ]
+  deps = [ ":alloy_guest_host", "//cef:libcef", "//cef:libcef_dll_wrapper" ]
+  ldflags = [ "-Wl,--wrap=main" ]
+  configs += [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
+  use_libcxx_modules = false
+}
+
 executable("alloy_guest_sdk_consumer") {
   testonly = true
   sources = [ "session/sdk_consumer.cc" ]
@@ -301,7 +310,7 @@ test("alloy_guest_gpu_lease_unittests") {
 test("alloy_guest_stream_unittests") {
   sources = [ "stream/stream_unittest.cc", "stream/native_frame_clock_unittest.cc",
               "session/view_referee_unittest.cc",
-              "stream/gpu_recovery_unittest.cc" ]
+              "stream/gpu_recovery_unittest.cc", "stream/capture_policy_unittest.cc" ]
   deps = [ ":foundation", "stream", "stream:resources", "//base/test:run_all_unittests",
            "//base/test:test_support", "//testing/gtest" ]
 }

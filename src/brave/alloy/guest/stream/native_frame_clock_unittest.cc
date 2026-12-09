@@ -91,6 +91,37 @@ TEST(GuestNativeFrameClock, FeedbackDuringMappingLossCannotRetainPhase) {
   EXPECT_EQ(1u, fixture.clears);
 }
 
+TEST(GuestNativeFrameClock, SameEpochRefreshMismatchRejectsSampleAndClearsPhase) {
+  ClockFixture fixture;
+  fixture.Observe();
+  ASSERT_TRUE(fixture.clock.Update(fixture.Sample()));
+  ASSERT_TRUE(fixture.applied);
+
+  auto sample = fixture.Sample();
+  sample.refresh_ns = 8333333;
+  // Stale feedback must not disturb the current cadence.
+  EXPECT_FALSE(fixture.clock.Update(sample));
+  EXPECT_TRUE(fixture.applied);
+
+  ++sample.presented;
+  EXPECT_FALSE(fixture.clock.Update(sample));
+  EXPECT_FALSE(fixture.applied);
+  EXPECT_EQ(1u, fixture.clears);
+  EXPECT_EQ(1u, fixture.applications);
+
+  fixture.clock.BeginFrame(fixture.origin + base::Seconds(2), base::Microseconds(16667), false);
+  sample = fixture.Sample();
+  sample.epoch = 2;
+  sample.reference += 1000000;
+  sample.ready += 1000000;
+  sample.selected += 1000000;
+  sample.submitted += 1000000;
+  sample.latched += 1000000;
+  sample.presented += 1000000;
+  EXPECT_TRUE(fixture.clock.Update(sample));
+  EXPECT_TRUE(fixture.applied);
+}
+
 TEST(GuestNativeFrameClock, RefereeRetirementDetachesPhaseAndSuppressesLateNativeSamples) {
   constexpr Owner owner{1, 2, 3, 4};
   for (bool close : {false, true}) {

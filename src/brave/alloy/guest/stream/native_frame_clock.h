@@ -65,9 +65,10 @@ class NativeFrameClock {
    bool UpdateSample(const PresentationTiming& sample) {
      const auto now = map_(base::TimeTicks::Now());
      if (!now) { ResetPhase(); return false; }
-     if (!model_.Update(sample, *now)) return false;
-     epoch_ = sample.epoch;
-     ApplyPhase(); return true;
+     const bool accepted = model_.Update(sample, *now);
+     if (accepted) epoch_ = sample.epoch;
+     if (accepted || (applied_ && !model_.phase())) ApplyPhase();
+     return accepted;
    }
    void ResetPhase() {
      model_.Reset(); native_begin_ = {}; session_begin_ = 0; ApplyPhase();

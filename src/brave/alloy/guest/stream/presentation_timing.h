@@ -47,7 +47,12 @@ class PresentationTimingModel {
     if (sample.epoch > epoch_) {
       epoch_ = sample.epoch; refresh_ns_ = sample.refresh_ns;
       costs_.clear(); cost_us_ = 0; phase_.reset(); cleared_ = false;
-    } else if (sample.refresh_ns != refresh_ns_) return false;
+    } else if (sample.refresh_ns != refresh_ns_) {
+      // A refresh change needs a new epoch. Reject the sample, but no longer
+      // drive native cadence with a phase based on the previous refresh.
+      phase_.reset();
+      return false;
+    }
     last_presented_ = sample.presented;
     if (!fps_ || fps_ > 60) return false;
     // Match CEF's integer-microsecond frame_rate_threshold_us_. Ceil in

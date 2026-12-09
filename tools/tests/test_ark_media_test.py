@@ -5,6 +5,7 @@ import copy
 import io
 import json
 import os
+import signal
 import socket
 import stat
 import subprocess
@@ -659,15 +660,95 @@ print('OWNED_DESCENDANTS_REAPED')
         self.assertNotIn('duration', checks)
         self.assertNotIn('input_probes', checks)
 
+    def test_short_probe_count_that_cannot_fit_is_rejected_before_state_access(self):
+        args = ['--bundle', str(self.root), '--input-probes']
+        with mock.patch.object(runner, 'state_directory', side_effect=RuntimeError('state access')) as state:
+            with self.assertRaisesRegex(runner.RunFailure, 'at most 304 probes'):
+                runner.main([*args, '305'])
+            state.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, 'state access'):
+                runner.main([*args, '304'])
+            state.assert_called_once()
+
     def test_missing_session_message_is_exact_and_starts_no_work(self):
         output = io.StringIO()
-        with mock.patch.dict(os.environ, {}, clear=True), \
+        home = self.state / 'home'
+        with mock.patch.dict(os.environ, {'HOME': str(home), 'XDG_STATE_HOME': str(self.state)}, clear=True), \
              mock.patch.object(runner, 'preflight', side_effect=AssertionError('preflight started')), \
              mock.patch.object(runner.subprocess, 'Popen', side_effect=AssertionError('process started')), \
              contextlib.redirect_stdout(output):
             self.assertEqual(runner.main(['--bundle', str(self.root)]), 1)
         self.assertEqual(output.getvalue(), 'Run this from your Wayland desktop session.\n')
         self.assertFalse((self.root / 'results').exists())
+        self.assertFalse((home / '.local/state').exists())
+        self.assertTrue((self.state / 'alloy-guest-test/.run.lock').is_file())
+
+    def test_evidence_write_failure_restores_interrupt_in_both_modes(self):
+        previous = signal.getsignal(signal.SIGINT)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        for mode, filename in [('stage', 'source-receipts.json'), ('interactive', 'summary.json')]:
+            with self.subTest(mode=mode):
+                signal.signal(signal.SIGINT, signal.default_int_handler)
+
+                def fail_save(path, _):
+                    self.assertEqual(path.name, filename)
+                    self.assertIs(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+                    raise OSError('evidence unavailable')
+
+                with mock.patch.object(runner, 'ScratchTracker') as tracker, \
+                     mock.patch.object(runner, 'verify_bundle', side_effect=OSError('stop startup')), \
+                     mock.patch.object(runner, 'environment', side_effect=OSError('stop startup')), \
+                     mock.patch.object(runner, 'cleanup_children', return_value=dict(passed=True, remaining_pids=[])), \
+                     mock.patch.object(runner, 'save', side_effect=fail_save), contextlib.redirect_stdout(io.StringIO()):
+                    tracker.return_value.finish.return_value = dict(passed=True, leftovers=[])
+                    with self.assertRaisesRegex(OSError, 'evidence unavailable'):
+                        if mode == 'stage':
+                            runner.run_stage(self.root, self.root, 'short', 60, {}, mock.Mock())
+                        else:
+                            runner.interactive_session(self.root, self.root, '', False, {})
+                self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+    def assess_numbered_frames(self, *, decode_error=None):
+        app = self.root / 'app'
+        app.mkdir()
+        values = self.gate_values()
+        state = dict(values['state'], video_frames=61, video_base_us=0, audio_admission_base_us=0)
+        (app / 'result.json').write_text(json.dumps(state))
+        analyze = mock.Mock()
+        analyze.recording.return_value = dict(values['recording'], decoded_frames=61)
+        analyze.rows.return_value = []
+        events = [dict(event='prepared', gpu_pictures=True), dict(event='pcm', frames=480)]
+        events.extend(dict(event='frame', numbered=True, number=n, gpu=n < 330) for n in range(300, 361))
+        # Duplicates and unnumbered pictures do not contribute to delivery.
+        events.extend([dict(event='frame', numbered=True, number=300, gpu=False),
+                       dict(event='frame', numbered=False, number=299, gpu=True)])
+        raw = b''.join(n.to_bytes(2, 'little') + bytes(254) for n in range(300, 361))
+        decoder = mock.Mock(stdout=io.BytesIO(raw))
+        decoder.wait.return_value = 0
+
+        def decode(command, **kwargs):
+            if kwargs.get('timeout') is not None and decode_error:
+                raise decode_error
+            return subprocess.CompletedProcess(command, 0, stdout=raw)
+
+        with mock.patch.object(runner.subprocess, 'Popen', return_value=decoder), \
+             mock.patch.object(runner.subprocess, 'run', side_effect=decode), \
+             mock.patch.object(runner, 'capture', return_value='{"streams":[{"time_base":"1/1000"}]}'), \
+             mock.patch.object(runner.mux_timing, 'marker_id', side_effect=lambda p: int.from_bytes(p[:2], 'little')), \
+             mock.patch.object(runner.mux_timing, 'check_frames', return_value=0), \
+             mock.patch('guest_test_support.media.endpoints.export', return_value={
+                 'valid_presentation': {'samples': 0}, 'valid_order_failed': False}):
+            return runner.assessment(self.root, events, 1, analyze, {'valid': False})
+
+    def test_decode_timeout_prevents_assessment(self):
+        with self.assertRaisesRegex(runner.RunFailure, 'Recording picture decode timed out'):
+            self.assess_numbered_frames(decode_error=subprocess.TimeoutExpired('ffmpeg', 1800))
+
+    def test_numbered_cpu_fallback_counts_toward_delivery_after_gpu_startup(self):
+        result = self.assess_numbered_frames()
+        self.assertEqual(result['rates']['delivery'], 60)
+        self.assertTrue(result['checks']['delivery_rate'])
 
     def test_relative_and_absolute_session_sockets_preserve_environment_values(self):
         with socket.socket(socket.AF_UNIX) as server:

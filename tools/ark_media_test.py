@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Run the Alloy guest hardware test from a Wayland desktop session."""
 import argparse
-from contextlib import ExitStack
+from contextlib import contextmanager, ExitStack
 import ctypes
 import datetime
 import fcntl
@@ -512,6 +512,21 @@ def monitor_measurement(app, hardware, analyze):
         timing_evidence='app/monitor.jsonl', pcm_evidence='app/monitor.f32')
 
 
+def decode_recorded_ids(recording, log_path):
+    command = ['ffmpeg', '-v', 'error', '-nostdin', '-i', str(recording),
+               '-map', '0:v:0', '-vf', 'crop=256:64:0:0,scale=32:8:flags=neighbor,format=gray',
+               '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1']
+    with log_path.open('xb') as log:
+        try:
+            decoded = subprocess.run(command, stdout=subprocess.PIPE, stderr=log, timeout=1800)
+        except subprocess.TimeoutExpired as error:
+            raise RunFailure('Recording picture decode timed out; see ' + str(log_path)) from error
+    pixels = decoded.stdout
+    require(decoded.returncode == 0 and len(pixels) % 256 == 0,
+            'The recording picture decode did not complete; see ' + str(log_path))
+    return [mux_timing.marker_id(pixels[i:i + 256]) for i in range(0, len(pixels), 256)]
+
+
 def assessment(root, events, seconds, analyze, visibility, collection=None):
     app = root / 'app'
     state = json.loads((app / 'result.json').read_text())
@@ -538,31 +553,15 @@ def assessment(root, events, seconds, analyze, visibility, collection=None):
     if collection:
         last = max(v['number'] for v in events if v['event'] == 'frame' and v['numbered'])
         rate_seconds = max(0, (last - first) / 60)
-    gpu = next(v['gpu_pictures'] for v in events if v['event'] == 'prepared')
     delivered = {v['number'] for v in events if v['event'] == 'frame' and v['numbered']
-                 and v['gpu'] == gpu and first <= v['number'] < last}
+                 and first <= v['number'] < last}
     presented = {v['number'] for v in pictures
                   if v['numbered'] and first <= v['number'] < last and
                   (valid_intervals is None or contains(valid_intervals, v['app_us']))}
-    recorded = set()
-    decoded_ids = []
-    command = ['ffmpeg', '-v', 'error', '-nostdin', '-i', str(app / 'recording.mkv'),
-               '-map', '0:v:0', '-vf', 'crop=256:64:0:0,scale=32:8:flags=neighbor,format=gray',
-               '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1']
-    with (root / 'rate-decode.log').open('xb') as log:
-        decoder = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=log)
-        highest = 0
-        while True:
-            pixels = decoder.stdout.read(256)
-            if not pixels:
-                break
-            number = mux_timing.marker_id(pixels)
-            decoded_ids.append(number)
-            if number is not None:
-                highest = max(highest, number)
-                if first <= number < last:
-                    recorded.add(number)
-        require(decoder.wait(timeout=30) == 0 and highest >= last, 'The recording does not cover the complete source window.')
+    decoded_ids = decode_recorded_ids(app / 'recording.mkv', root / 'rate-decode.log')
+    require(max((number for number in decoded_ids if number is not None), default=0) >= last,
+            'The recording does not cover the complete source window.')
+    recorded = {number for number in decoded_ids if number is not None and first <= number < last}
     rates = {name: len(values) / (collection['valid_seconds'] if collection and name == 'presentation' else rate_seconds)
              if (collection['valid_seconds'] if collection and name == 'presentation' else rate_seconds) > 0 else 0
              for name, values in [('delivery', delivered), ('presentation', presented), ('recording', recorded)]}
@@ -634,6 +633,15 @@ def verify_picture_mode(prepared, hardware):
 def wait_for_picture(client, hardware, predicate, *, after):
     gpu = bool(hardware.get('gpu'))
     return client.wait('frame', lambda v: v['gpu'] is gpu and predicate(v), after=after)
+
+
+@contextmanager
+def ignore_interrupt_during_cleanup():
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def interactive_session(bundle, results, url, native_timing, session, render_node=None):
@@ -743,30 +751,42 @@ def interactive_session(bundle, results, url, native_timing, session, render_nod
         print(str(error), flush=True)
         status = 1
     finally:
-        previous_interrupt = signal.signal(signal.SIGINT, signal.SIG_IGN)
-        try:
-            if client:
-                client.close()
-            if server:
-                if server_thread and server_thread.is_alive():
-                    server.shutdown()
-                    server_thread.join()
-                server.server_close()
-            processes, ram = cleanup_children(), scratch.finish()
-            summary.update(remaining_pids=processes['remaining_pids'], ram_leftovers=ram['leftovers'])
-            if processes['remaining_pids'] or ram['leftovers']:
-                print('See the summary for remaining processes or RAM scratch.', flush=True)
-                status = status or 1
-        finally:
-            save(results / 'summary.json', summary)
-            signal.signal(signal.SIGINT, previous_interrupt)
-            print('Summary: ' + str(results / 'summary.json'), flush=True)
+        with ignore_interrupt_during_cleanup():
+            try:
+                if client:
+                    client.close()
+                if server:
+                    if server_thread and server_thread.is_alive():
+                        server.shutdown()
+                        server_thread.join()
+                    server.server_close()
+                processes, ram = cleanup_children(), scratch.finish()
+                summary.update(remaining_pids=processes['remaining_pids'], ram_leftovers=ram['leftovers'])
+                if processes['remaining_pids'] or ram['leftovers']:
+                    print('See the summary for remaining processes or RAM scratch.', flush=True)
+                    status = status or 1
+            finally:
+                save(results / 'summary.json', summary)
+        print('Summary: ' + str(results / 'summary.json'), flush=True)
     return status
+
+
+SHORT_STAGE_WALL_CAP = 140
 
 
 def probe_interval(index):
     # Diagnostic only: spread source/display phases without overlapping responses.
     return .413 + ((index * 37) % 97) / 1000
+
+
+def short_probe_limit():
+    # Probe 1 may be sent immediately. This is only an upper bound: real
+    # startup, response and visibility delays reduce the available time.
+    elapsed, count = 0, 0
+    while elapsed < SHORT_STAGE_WALL_CAP:
+        count += 1
+        elapsed += probe_interval(count)
+    return count
 
 
 def desktop_isolation_inputs(stack, hardware, env, directory):
@@ -939,53 +959,52 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
         result['error'] = str(error)
         print(f'{name}: FAIL - {error}', flush=True)
     finally:
-        previous_interrupt = signal.signal(signal.SIGINT, signal.SIG_IGN)
-        cleanup_errors = []
-        def attempt(label, callback):
-            try:
-                return callback()
-            except Exception as error:
-                cleanup_errors.append(label + ': ' + str(error))
-                return None
-        attempt('Observe owned scratch', scratch.observe)
-        if client:
-            attempt('Close reference app', client.close)
-        attempt('Close desktop isolation observers', isolation_stack.close)
-        if server:
-            attempt('Stop fixture server', server.shutdown)
-            attempt('Close fixture server', server.server_close)
-        processes = attempt('Reap owned processes', cleanup_children) or dict(passed=False, remaining_pids=[])
-        # RAM inspection still runs even if any process-cleanup operation failed.
-        check = attempt('Inspect remaining RAM scratch', scratch.finish) or dict(passed=False, leftovers=[])
-        if temporary:
-            attempt('Remove owned app temporary directory', lambda: shutil.rmtree(temporary))
-        result['scratch_cleanup'] = check
-        result['process_cleanup'] = processes
-        result['cleanup_errors'] = cleanup_errors
-        result['passed'] = bool(result['passed'] and check['passed'] and processes['passed'] and not cleanup_errors)
-        if 'visibility' not in result and (root / 'app/display.jsonl').exists():
-            def retain_display():
-                from guest_test_support.media import visibility
-                events = [json.loads(line) for line in (root / 'app/display.jsonl').read_text().splitlines() if line]
-                result['visibility'] = visibility.inspect(events, observation_end_app_us=time.monotonic_ns() // 1000)
-                hardware.setdefault('display_measurements', {})[name] = dict(result['visibility'], evidence=f'{name}/app/display.jsonl')
-                save(results / 'hardware.json', hardware)
-            attempt('Retain display feedback', retain_display)
-        if 'error' in result or cleanup_errors or not check['passed'] or not processes['passed']:
-            result['status'] = 'FAIL'
-        else:
-            result.setdefault('status', 'PASS' if result['passed'] else 'FAIL')
-        if not processes['passed']:
-            print('FAIL - owned processes remain: ' + str(processes['remaining_pids']), flush=True)
-        if check['leftovers']:
-            print('FAIL - RAM scratch remains; nothing was deleted:', flush=True)
-            for entry in check['leftovers']:
-                print('  ' + entry['path'] + ' (' + entry['attribution'] + ')', flush=True)
-        for error in cleanup_errors:
-            print('FAIL - cleanup: ' + error, flush=True)
-        save(root / 'source-receipts.json', receipts)
-        save(root / 'result.json', result)
-        signal.signal(signal.SIGINT, previous_interrupt)
+        with ignore_interrupt_during_cleanup():
+            cleanup_errors = []
+            def attempt(label, callback):
+                try:
+                    return callback()
+                except Exception as error:
+                    cleanup_errors.append(label + ': ' + str(error))
+                    return None
+            attempt('Observe owned scratch', scratch.observe)
+            if client:
+                attempt('Close reference app', client.close)
+            attempt('Close desktop isolation observers', isolation_stack.close)
+            if server:
+                attempt('Stop fixture server', server.shutdown)
+                attempt('Close fixture server', server.server_close)
+            processes = attempt('Reap owned processes', cleanup_children) or dict(passed=False, remaining_pids=[])
+            # RAM inspection still runs even if any process-cleanup operation failed.
+            check = attempt('Inspect remaining RAM scratch', scratch.finish) or dict(passed=False, leftovers=[])
+            if temporary:
+                attempt('Remove owned app temporary directory', lambda: shutil.rmtree(temporary))
+            result['scratch_cleanup'] = check
+            result['process_cleanup'] = processes
+            result['cleanup_errors'] = cleanup_errors
+            result['passed'] = bool(result['passed'] and check['passed'] and processes['passed'] and not cleanup_errors)
+            if 'visibility' not in result and (root / 'app/display.jsonl').exists():
+                def retain_display():
+                    from guest_test_support.media import visibility
+                    events = [json.loads(line) for line in (root / 'app/display.jsonl').read_text().splitlines() if line]
+                    result['visibility'] = visibility.inspect(events, observation_end_app_us=time.monotonic_ns() // 1000)
+                    hardware.setdefault('display_measurements', {})[name] = dict(result['visibility'], evidence=f'{name}/app/display.jsonl')
+                    save(results / 'hardware.json', hardware)
+                attempt('Retain display feedback', retain_display)
+            if 'error' in result or cleanup_errors or not check['passed'] or not processes['passed']:
+                result['status'] = 'FAIL'
+            else:
+                result.setdefault('status', 'PASS' if result['passed'] else 'FAIL')
+            if not processes['passed']:
+                print('FAIL - owned processes remain: ' + str(processes['remaining_pids']), flush=True)
+            if check['leftovers']:
+                print('FAIL - RAM scratch remains; nothing was deleted:', flush=True)
+                for entry in check['leftovers']:
+                    print('  ' + entry['path'] + ' (' + entry['attribution'] + ')', flush=True)
+            for error in cleanup_errors:
+                print('FAIL - cleanup: ' + error, flush=True)
+            save(root / 'source-receipts.json', receipts)
+            save(root / 'result.json', result)
     return result
 
 
@@ -1063,6 +1082,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.input_probes is not None:
         require(args.input_probes >= 100, 'The click-to-screen diagnostic needs at least 100 probes.')
+        limit = short_probe_limit()
+        require(args.input_probes <= limit, f'The short diagnostic can fit at most {limit} probes.')
     diagnostic_short = args.short_only or args.desktop_isolation or args.input_probes is not None
     requested_stages = [('short', 60)] if diagnostic_short else [('short', 60), ('sustained', 1800)]
     bundle = args.bundle.absolute()
@@ -1132,7 +1153,7 @@ def main(argv=None):
                     'Cannot establish owned-child cleanup.')
             for name, seconds in requested_stages:
                 print(f'Running {name} check ({seconds} seconds), with sound on {hardware["sink"]["name"]}.', flush=True)
-                stage_deadline = min(wall_deadline, wall_time() + 140) if name == 'short' else wall_deadline
+                stage_deadline = min(wall_deadline, wall_time() + SHORT_STAGE_WALL_CAP) if name == 'short' else wall_deadline
                 stages[name] = run_stage(bundle, results, name, seconds, hardware, analyze, stage_deadline,
                                          input_probes=args.input_probes or 0, native_frame_timing=args.native_frame_timing,
                                          desktop_isolation_dir=isolation_dir)

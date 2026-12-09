@@ -396,7 +396,7 @@ not for acceptance. The driver also verifies decoded picture identities and PTS.
 Virtual endpoints are reference consumers, not a laptop display/speaker latency
 or performance guarantee. No measurements are claimed by this document.
 
-All workloads run in the assigned `alloy-gm-m4` DigitalOcean CPU guest, workspace
+The CPU probes below run in the assigned `alloy-gm-m4` DigitalOcean guest, workspace
 `/home/builder/work/alloy`, disk TMPDIR `/home/builder/work/tmp`. The PCM bring-up
 and A/V commands are:
 

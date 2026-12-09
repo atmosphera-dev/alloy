@@ -4,7 +4,9 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -36,7 +38,7 @@ class BundleInteractiveHarnessTests(unittest.TestCase):
         fixture.release_publication(downstream)
         self.assertEqual(downstream.sendall.call_args_list, [mock.call(done), mock.call(delete_id)])
 
-    def run_harness(self, harness, *, check_gpu):
+    def run_harness(self, harness, *, check_gpu, cleanup_timeout=False):
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
             root = Path(temporary)
             bundle = root / 'bundle'
@@ -52,6 +54,16 @@ class BundleInteractiveHarnessTests(unittest.TestCase):
             runtime.mkdir()
             sock = runtime / 'wayland-0'
             process = mock.Mock(poll=lambda: 0)
+            cleanup = mock.Mock()
+            cleanup.audio.close.return_value = None
+            cleanup.http = mock.MagicMock(server_port=1234)
+            cleanup.http.__enter__.return_value = cleanup.http
+            cleanup.http.shutdown.return_value = cleanup.http.server_close.return_value = None
+            cleanup.pointer.close.return_value = None
+            cleanup.case.poll.return_value = None
+            cleanup.case.wait.side_effect = [subprocess.TimeoutExpired('bundled runner', 30), -signal.SIGKILL]
+            cleanup.compositor.poll.return_value = None
+            cleanup.compositor.wait.return_value = 0
             checkpoint = mock.Mock(side_effect=ReachedInput)
 
             def interactive(_bundle, result, *_args, **_kwargs):
@@ -61,7 +73,7 @@ class BundleInteractiveHarnessTests(unittest.TestCase):
 
             def launch(command, *, env, **kwargs):
                 if command[0] == 'sway':
-                    return process
+                    return cleanup.compositor if cleanup_timeout else process
                 self.assertEqual(env['PYTHONPATH'], str(bundle / 'support'))
                 self.assertEqual(env['XDG_STATE_HOME'], str(root / 'state'))
                 if check_gpu:
@@ -69,7 +81,7 @@ class BundleInteractiveHarnessTests(unittest.TestCase):
                     checkpoint()
                 with mock.patch.dict(os.environ, env, clear=True):
                     self.assertEqual(runner.main(command[4:]), 0)
-                return process
+                return cleanup.case if cleanup_timeout else process
 
             patch = lambda obj, name, **kw: stack.enter_context(mock.patch.object(obj, name, **kw))
             stack.enter_context(mock.patch.dict(os.environ, XDG_STATE_HOME=str(root / 'state'),
@@ -78,10 +90,11 @@ class BundleInteractiveHarnessTests(unittest.TestCase):
             patch(runner, 'wayland_session')
             patch(runner, 'interactive_session', side_effect=interactive)
             patch(harness.socket, 'gethostname', return_value='alloy-gm-m4')
-            patch(harness, 'AudioService', return_value=mock.Mock(server='unix:private'))
+            cleanup.audio.server = 'unix:private'
+            patch(harness, 'AudioService', return_value=cleanup.audio)
             patch(harness.subprocess, 'Popen', side_effect=launch)
             patch(harness.subprocess, 'check_output', return_value=b'[{"name":"alloy_app"}]')
-            patch(harness.http.server, 'ThreadingHTTPServer', return_value=mock.MagicMock(server_port=1234))
+            patch(harness.http.server, 'ThreadingHTTPServer', return_value=cleanup.http)
             patch(harness.threading, 'Thread')
             patch(sys, 'argv', new=[harness.__name__, '--bundle', str(bundle), '--evidence', str(evidence)])
             if harness is input_probe:
@@ -108,12 +121,23 @@ class BundleInteractiveHarnessTests(unittest.TestCase):
                 patch(Path, 'is_relative_to', new=lambda path, parent: (
                     is_relative_to(path, root) if parent == Path('/home/builder/work/alloy')
                     else is_relative_to(path, parent)))
-                patch(harness, 'keep_virtual_pointer')
+                patch(harness, 'keep_virtual_pointer', return_value=cleanup.pointer)
                 patch(harness.subprocess, 'run')
                 patch(harness, 'wait_for', side_effect=[sock, runtime / 'sway-ipc.sock', ReachedInput])
 
             with self.assertRaises(ReachedInput):
                 harness.main()
+            if harness is interactive_probe and not check_gpu:
+                result = json.loads((evidence / 'result.json').read_text())
+                self.assertFalse(result['passed'])
+                if cleanup_timeout:
+                    self.assertIn('TimeoutExpired', result['cleanup_errors']['bundled_runner'])
+                    self.assertEqual([call[0] for call in cleanup.mock_calls if call[0] != 'http.__bool__'], [
+                        'case.poll', 'case.send_signal', 'case.wait', 'case.kill', 'case.wait',
+                        'http.shutdown', 'http.server_close', 'pointer.close', 'compositor.poll',
+                        'compositor.terminate', 'compositor.wait', 'audio.close'])
+                else:
+                    self.assertNotIn('cleanup_errors', result)
             if not check_gpu:
                 self.assertEqual(sorted(p.name for p in bundle.iterdir()), ['support'])
 
@@ -126,3 +150,6 @@ class BundleInteractiveHarnessTests(unittest.TestCase):
         for harness in (input_probe, interactive_probe):
             with self.subTest(harness=harness.__name__):
                 self.run_harness(harness, check_gpu=True)
+
+    def test_interactive_runner_timeout_keeps_cleanup_and_receipt(self):
+        self.run_harness(interactive_probe, check_gpu=False, cleanup_timeout=True)

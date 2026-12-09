@@ -3,6 +3,22 @@
 """Outcome assertions shared by the regular and guest interactive input lanes."""
 
 
+def repeat_stops_on_blur(trusted, blur_sequence):
+    """Require repeat on the X press still held at blur, not an earlier press."""
+    held = repeated = False
+    for row in trusted:
+        kind = row['type']
+        if row['seq'] > blur_sequence:
+            if kind == 'keydown' and row['repeat']:
+                return False
+        elif kind in ('keydown', 'keyup') and row['code'] == 'KeyX':
+            if kind == 'keyup' or not row['repeat']:
+                held, repeated = kind == 'keydown', False
+            elif held:
+                repeated = True
+    return held and repeated
+
+
 def check_input(rows, layout):
     """Return named failures without short-circuiting the red run."""
     rows = sorted(rows, key=lambda row: row['seq'])
@@ -39,6 +55,5 @@ def check_input(rows, layout):
         'blur': bool(blurs) and any(r['seq'] > blurs[-1]['seq'] for r in refocus),
     }
     if blurs:
-        checks['repeat-stops-on-blur'] = not any(r['seq'] > blurs[-1]['seq'] and r['repeat']
-                                                 for r in key_down)
+        checks['repeat-stops-on-blur'] = repeat_stops_on_blur(trusted, blurs[-1]['seq'])
     return [name for name, passed in checks.items() if not passed]

@@ -7,7 +7,6 @@ import ctypes
 import json
 import os
 from pathlib import Path
-import signal
 import socket
 import struct
 import subprocess
@@ -16,6 +15,7 @@ import time
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import ark_media_test as runner
+from guest_test_support.cleanup import finalize_receipt, stop_process
 from guest_test_support.media.devices import AudioService
 from guest_test_support.media.coverage import PresentationCoverage
 from guest_test_support.media import suppression, visibility
@@ -36,6 +36,14 @@ def assert_live_writes(rows, hidden, shown):
                 current['reference_us'] == previous['source_end_us'] and
                 not current['device_started']), ('Interrupted live device writes across hide/show', previous, current)
     return dict(before_sequence=first['sequence'], hidden_writes=len(during), after_sequence=last['sequence'])
+
+
+def finish_run(root, outcomes):
+    result = dict(passed=all(row['passed'] for row in outcomes.values()), cases=outcomes)
+    runner.save(root / 'result.json', result)
+    if result['passed']:
+        print('REFERENCE_HIDDEN_RECOVERY_PASS', flush=True)
+    return 0 if result['passed'] else 1
 
 
 def main():
@@ -146,20 +154,14 @@ def main():
                     decoded_source_pcm_preserved=True,
                     scope='Synthetic CPU source, actual Player/Pulse/Wayland/encoder; not engine or hardware acceptance')
             finally:
-                if compositor:
-                    compositor.send_signal(signal.SIGCONT)
-                    compositor.terminate();compositor.wait(timeout=10)
-                if fixture and fixture.poll() is None:
-                    fixture.terminate();fixture.wait(timeout=10)
-                if audio:audio.close()
-                outcome['cleanup']=runner.cleanup_children()
-                outcome['passed']=bool(outcome['passed'] and outcome['cleanup']['passed'])
-                runner.save(case/'result.json',outcome)
+                finalize_receipt(case / 'result.json', outcome,
+                    compositor=lambda: stop_process(compositor, resume=True, timeout=10),
+                    fixture=lambda: stop_process(fixture, timeout=10),
+                    audio=lambda: audio.close() if audio else None,
+                    cleanup=runner.cleanup_children)
             outcomes[name]=outcome
             print('REFERENCE_HIDDEN_CASE',name,outcome['passed'],flush=True)
-    runner.save(root/'result.json',dict(passed=all(row['passed'] for row in outcomes.values()),cases=outcomes))
-    print('REFERENCE_HIDDEN_RECOVERY_PASS',flush=True)
-    return 0
+    return finish_run(root, outcomes)
 
 
 if __name__=='__main__':raise SystemExit(main())

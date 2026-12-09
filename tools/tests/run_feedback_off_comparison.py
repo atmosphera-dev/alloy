@@ -24,6 +24,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ark_media_test as runner
+from guest_test_support.cleanup import finalize_receipt, stop_process
 from guest_test_support.media import analyze, endpoints, visibility
 from guest_test_support.media.devices import AudioService
 from guest_test_support.media.generate import generate
@@ -58,7 +59,7 @@ def run_case(runtime, root, source, probes, native_timing=False):
         xdg_runtime_dir=str(wayland), wayland_display='w'))
     config = root / 'weston.ini'
     config.write_text('[core]\nrepaint-window=16\n')
-    compositor = audio = client = server = None
+    compositor = audio = client = server = server_thread = None
     scratch = runner.ScratchTracker(os.getpid())
     result = dict(passed=False, runtime=str(runtime), native_frame_timing=native_timing)
     with (root / 'compositor.log').open('wb') as output:
@@ -76,7 +77,8 @@ def run_case(runtime, root, source, probes, native_timing=False):
             server.video = source
             server.lock = threading.Lock()
             server.receipts = []
-            threading.Thread(target=server.serve_forever, daemon=True).start()
+            server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            server_thread.start()
             client = runner.MediaClient(runtime, root, env,
                 ['--wayland-window'] + (['--native-frame-timing'] if native_timing else []), scratch)
             prepared = client.wait('prepared')
@@ -142,20 +144,13 @@ def run_case(runtime, root, source, probes, native_timing=False):
                 wall_seconds=time.monotonic() - start,
                 scope='Protected CPU engine, private virtual Weston/Pulse output; no hardware performance claim')
         finally:
-            if client:
-                client.close()
-            if server:
-                server.shutdown()
-                server.server_close()
-            if compositor:
-                compositor.terminate()
-                compositor.wait(timeout=10)
-            if audio:
-                audio.close()
-            result['process_cleanup'] = runner.cleanup_children()
-            result['scratch_cleanup'] = scratch.finish()
-            result['passed'] = bool(result['passed'] and result['process_cleanup']['passed'] and result['scratch_cleanup']['passed'])
-            runner.save(root / 'result.json', result)
+            finalize_receipt(root / 'result.json', result,
+                client=lambda: client.close() if client else None,
+                http_shutdown=lambda: server.shutdown() if server_thread and server_thread.is_alive() else None,
+                http_close=lambda: server.server_close() if server else None,
+                compositor=lambda: stop_process(compositor, timeout=10),
+                audio=lambda: audio.close() if audio else None,
+                process_cleanup=runner.cleanup_children, scratch_cleanup=scratch.finish)
     return result
 
 

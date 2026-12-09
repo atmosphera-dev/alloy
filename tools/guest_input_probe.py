@@ -214,19 +214,28 @@ def perform(seat, ready, layout, env, fixture, path, process, clipboard):
     seat.key(107, 0)
     seat.key(45, 1)
     time.sleep(1)
+    # Anchor the release to this hold, then the repeat to the next press.
+    sequence = max(r['seq'] for r in fixture.events(path))
     seat.key(45, 0)
-    # Real compositor blur, not a page blur() call. Repeat must not survive it.
-    seat.key(45, 1)
-    time.sleep(.85)
-    sway_command(env, 'workspace alloy-input-blur')
-    time.sleep(.45)
-    seat.key(45, 0)
-    sway_command(env, 'workspace 1')
-    time.sleep(.45)
+    check_repeat_blur(seat, env, fixture, path, process, sequence)
     seat.point(*target('field', .85, .5))
     seat.button(1)
     seat.button(0)
     return check_clipboard(seat, clipboard, fixture, path, process)
+
+
+def check_repeat_blur(seat, env, fixture, path, process, sequence):
+    released = input_event(fixture, path, process, sequence, 'keyup', code='KeyX')
+    seat.key(45, 1)
+    pressed = input_event(fixture, path, process, released['seq'], 'keydown', code='KeyX', repeat=False)
+    repeat = input_event(fixture, path, process, pressed['seq'], 'keydown', code='KeyX', repeat=True)
+    # Real compositor blur, not a page blur() call. Repeat must not survive it.
+    sway_command(env, 'workspace alloy-input-blur')
+    input_event(fixture, path, process, repeat['seq'], 'window-blur')
+    time.sleep(.45)
+    seat.key(45, 0)
+    sway_command(env, 'workspace 1')
+    time.sleep(.45)
 
 
 def check_clipboard(seat, clipboard, fixture, path, process):

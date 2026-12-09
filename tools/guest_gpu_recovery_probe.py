@@ -49,10 +49,10 @@ def cpu_receipts(client, evidence, stop):
                 try:
                     comm, stat = (proc / 'stat').read_text().rsplit(')', 1)
                     ticks = stat.split()
-                    exe = (proc / 'exe').resolve(strict=True).name
+                    exe = (proc / 'exe').resolve(strict=True)
                     argv = (proc / 'cmdline').read_bytes().split(b'\0')
-                    role = process_role(argv, exe, lambda: process_threads(proc)) if exe in (
-                        'alloy_guest_host', 'alloy_guest_engine') else exe
+                    role = process_role(argv, exe, lambda: process_threads(proc)) if exe.name in (
+                        'alloy_guest_host', 'alloy_guest_engine') else exe.name
                     row['processes'].append(dict(pid=pid, start=int(ticks[19]), name=comm.split('(', 1)[1],
                         ticks=int(ticks[11]) + int(ticks[12]), role=role))
                 except (FileNotFoundError, ProcessLookupError, PermissionError):

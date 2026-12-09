@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import socket
 import subprocess
-import signal
 import sys
 import threading
 import time
@@ -21,6 +20,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ark_media_test as runner
 from guest_media_probe import Handler
+from guest_test_support.cleanup import finalize_receipt, stop_process
 from guest_test_support.media import analyze, suppression, visibility
 from guest_test_support.media.devices import AudioService
 
@@ -48,7 +48,7 @@ def main():
         wayland_display='w', xdg_runtime_dir=str(runtime)))
     assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0
     scratch = runner.ScratchTracker(os.getpid())
-    compositor = audio = client = server = None
+    compositor = audio = client = server = server_thread = None
     result = dict(passed=False, scope='Cloud protected CPU source, synthetic native window and null audio only; no ark hardware acceptance')
     config = root / 'weston.ini'
     config.write_text('[core]\nrepaint-window=16\n')
@@ -67,7 +67,8 @@ def main():
         server.video = args.source.resolve() if args.source else work / 'support/m4/ark-fixture/numbered-high-1820s.mp4'
         assert server.video.is_relative_to(work)
         server.lock, server.receipts = threading.Lock(), []
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
         client = runner.MediaClient(out, root, env, ['--wayland-window'], scratch)
         prepared = client.wait('prepared')
         assert prepared['protection'] == 'data-writes-denied' and prepared['media']
@@ -130,25 +131,21 @@ def main():
         result.update(passed=True, prepared=prepared, app=state, decoded=decoded,
             presentation_feedback=len(shown), picture_ids_checked=True, visibility=visibility.inspect(rows))
     finally:
-        if client:
-            client.close()
-        if server:
-            server.shutdown(); server.server_close()
-        if audio:
-            audio.close()
-        if compositor and compositor.poll() is None:
-            compositor.send_signal(signal.SIGCONT)
-            compositor.terminate(); compositor.wait(timeout=10)
-        result['process_cleanup'] = runner.cleanup_children()
-        result['scratch_cleanup'] = scratch.finish()
-        result['passed'] = bool(result['passed'] and result['process_cleanup']['passed'] and result['scratch_cleanup']['passed'])
-        runner.save(root / 'result.json', result)
-    assert result['passed'], result
+        finalize_receipt(root / 'result.json', result,
+            client=lambda: client.close() if client else None,
+            http_shutdown=lambda: server.shutdown() if server_thread and server_thread.is_alive() else None,
+            http_close=lambda: server.server_close() if server else None,
+            audio=lambda: audio.close() if audio else None,
+            compositor=lambda: stop_process(compositor, resume=True, timeout=10),
+            process_cleanup=runner.cleanup_children, scratch_cleanup=scratch.finish)
+    if not result['passed']:
+        return 1
     print('WAYLAND_MEDIA_INTEGRATION_PASS', json.dumps(dict(
         presentation_feedback=result['presentation_feedback'], decoded_frames=result['decoded']['decoded_frames'],
         source_audio_frames=result['app']['source_audio_frames'], visibility=result['visibility']['status'],
         scope=result['scope'])))
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

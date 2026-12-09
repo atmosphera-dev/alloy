@@ -18,6 +18,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bundle_interactive_harness import BundleInteractiveRun
+from guest_test_support.cleanup import finalize_receipt, stop_process
 from guest_test_support.media.devices import AudioService
 
 
@@ -31,6 +32,13 @@ def wait_for(observe, timeout=35, process=None):
             raise RuntimeError(f'Test process exited: {process.returncode}')
         time.sleep(.12)
     raise RuntimeError('Timed out waiting for the rendered or reported state')
+
+
+def measured_clicks(log, count):
+    """Match the complete ordered press/sample pairs in this run's log."""
+    events = (b'GUEST_MEDIA_EVENT {"event":"click-started"', b'GUEST_MEDIA_EVENT {"event":"click-timing"')
+    rows = log.read_bytes().split(b'\n')[:-1]  # A partially written row is not a receipt.
+    return [event for row in rows for event in events if row.startswith(event)] == list(events) * count
 
 
 def keep_virtual_pointer(path):
@@ -97,10 +105,9 @@ def main():
                WLR_HEADLESS_OUTPUTS='1', WLR_RENDERER='pixman', WLR_LIBINPUT_NO_DEVICES='1')
     env.pop('DISPLAY', None)
     env.pop('WAYLAND_DISPLAY', None)
-    audio = AudioService(root / 'pulse', env)
-    env['PULSE_SERVER'] = audio.server
-    compositor = server = pointer = None
+    audio = compositor = server = server_thread = pointer = None
     case = None
+    receipt = dict(passed=False)
     synthetic_site = root / 'web'
     synthetic_site.mkdir()
     (synthetic_site / 'index.html').write_text('''<!doctype html><style>
@@ -110,6 +117,8 @@ def main():
       document.onpointerdown = () => document.body.classList.toggle('pressed');
       </script>''')
     try:
+        audio = AudioService(root / 'pulse', env)
+        env['PULSE_SERVER'] = audio.server
         with (root / 'sway.log').open('wb') as log:
             compositor = subprocess.Popen(['sway', '--config', str(config)], env=env, stdout=log, stderr=subprocess.STDOUT)
         socket_file = wait_for(lambda: next((p for p in runtime.glob('wayland-*') if p.is_socket()), None),
@@ -162,20 +171,17 @@ def main():
             result = bundled_run.result()
 
             def measured(count):
-                # A stale HUD in a preceding screenshot cannot satisfy a new press.
-                rows = (result / 'consumer.log').read_bytes().splitlines()
-                return (sum(b'"event":"click-started"' in line for line in rows) == count and
-                        sum(b'"event":"click-timing"' in line for line in rows) == count)
+                return measured_clicks(result / 'consumer.log', count)
 
             label = 'alloy click feel' if mode == 'default' else 'alternate web page'
             wait_for(lambda: label in text(f'{mode}-initial'), process=case)
             if mode == 'default':
                 click(145, 173)
-                wait_for(lambda: '1 click' in text('default-count'), process=case)
+                wait_for(lambda: measured(1) and '1 click' in text('default-count'), process=case)
                 click(538, 173)
                 run('wtype', '-s', '500', 'Alloy typing')
                 point(925, 515)  # The rendered cursor must not obscure the input glyphs.
-                wait_for(lambda: 'alloy typing' in text('default-input'), process=case)
+                wait_for(lambda: measured(2) and 'alloy typing' in text('default-input'), process=case)
                 point(720, 310)
                 run('wlrctl', 'pointer', 'scroll', '760', '0')
                 wait_for(lambda: 'row 1 ' not in text('default-scroll') and 'row ' in text('default-scroll'), process=case)
@@ -199,21 +205,20 @@ def main():
             assert summary['timing'] == ('measured' if mode == 'default' else 'next-frame-estimate')
             (root / f'{mode}-summary.json').write_text(json.dumps(summary, indent=2) + '\n')
             (root / f'{mode}-consumer.log').write_bytes((result / 'consumer.log').read_bytes())
-        print('Interactive: default and supplied URL closed cleanly; native input reached the visible guest page.')
+        receipt['passed'] = True
     finally:
-        if case and case.poll() is None:
-            case.send_signal(signal.SIGINT)
-            case.wait(30)
-        if server:
-            server.shutdown()
-            server.server_close()
-        if pointer:
-            pointer.close()
-        if compositor and compositor.poll() is None:
-            compositor.terminate()
-            compositor.wait(15)
-        audio.close()
+        finalize_receipt(root / 'result.json', receipt,
+            bundled_runner=lambda: stop_process(case, sig=signal.SIGINT),
+            http_shutdown=lambda: server.shutdown() if server_thread and server_thread.is_alive() else None,
+            http_close=lambda: server.server_close() if server else None,
+            pointer=lambda: pointer.close() if pointer else None,
+            compositor=lambda: stop_process(compositor, timeout=15),
+            audio=lambda: audio.close() if audio else None)
+    if not receipt['passed']:
+        return 1
+    print('Interactive: default and supplied URL closed cleanly; native input reached the visible guest page.')
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

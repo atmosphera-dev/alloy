@@ -94,7 +94,8 @@ def main():
             all(key in row for key in ('before','after','arrival_us','dequeued_us','write_started_us','write_done_us'))
             for row in timing)
         result['timing_rows_preserved']=complete_timing
-        result['passed']=process.returncode==0 and injected and holes==0 and len(source)==32*480*2 and all(value==.25 for value in source) and \
+        result['passed']=process.returncode==0 and injected and holes==0 and len(active)==32*480 and \
+            len(source)==32*480*2 and all(value==.25 for value in source) and \
             complete_timing and \
             state['source_audio_frames']==state['playback_source_audio_frames']==state['audio_frames']==32*480 and \
             state['audio_gaps']==state['timestamp_gap_frames']==0

@@ -5,11 +5,17 @@
 #include <functional>
 #include <memory>
 #include <vector>
+#include <poll.h>
 #include "base/files/scoped_file.h"
+struct sync_file_info;
 namespace alloy::guest::media {
 enum class FenceState { kPending, kComplete, kError };
 bool IsSyncFile(int fd);
 FenceState ProbeSyncFile(int fd);
+namespace internal {
+FenceState ProbeSyncFileWith(int fd, decltype(&poll) poll_fence,
+                             bool (*info)(int, sync_file_info*));
+}
 using FenceProbe = std::function<FenceState(int)>;
 // One retirement worker per stream. Holds descriptors until all consumer
 // fences finish, a fence fails or the stream explicitly stops retirement.

@@ -19,8 +19,20 @@ bool Info(int fd, sync_file_info* info) {
 }
 bool IsSyncFile(int fd) { sync_file_info info = {}; return fd >= 0 && Info(fd, &info); }
 FenceState ProbeSyncFile(int fd) {
+  return internal::ProbeSyncFileWith(fd, poll, Info);
+}
+FenceState internal::ProbeSyncFileWith(int fd, decltype(&poll) poll_fence,
+                                      bool (*read_info)(int, sync_file_info*)) {
+  // Some dma_fence_array implementations update their status only after
+  // sync_file_poll enables signaling on their child fences. Poll without
+  // blocking, but use the ioctl to distinguish success from fence errors.
+  pollfd descriptor{fd, POLLIN, 0};
+  int result;
+  do { result = poll_fence(&descriptor, 1, 0); } while (result < 0 && errno == EINTR);
+  if (result < 0 || (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)))
+    return FenceState::kError;
   sync_file_info info = {};
-  if (!Info(fd, &info) || info.status < 0) return FenceState::kError;
+  if (!read_info(fd, &info) || info.status < 0) return FenceState::kError;
   return info.status ? FenceState::kComplete : FenceState::kPending;
 }
 struct GpuRetirements::State {

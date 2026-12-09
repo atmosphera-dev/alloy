@@ -26,13 +26,10 @@
 #include "linux-dmabuf-unstable-v1-client-protocol.h"
 #include "viewporter-client-protocol.h"
 namespace alloy::reference {
-WindowGpuPicture::~WindowGpuPicture() {
-  for (const auto& plane : planes) if (plane.fd >= 0) close(plane.fd);
-  if (acquire_fence >= 0) close(acquire_fence);
-}
 class WaylandWindow::State {
  public:
-  State() : wake_(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {}
+  explicit State(WindowGpuRetirements* failed_gpu)
+      : failed_gpu_(failed_gpu), wake_(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {}
   void Wake() const {
     const uint64_t value = 1;
     if (wake_ >= 0) { const auto ignored = write(wake_, &value, sizeof(value)); (void)ignored; }
@@ -87,7 +84,7 @@ class WaylandWindow::State {
     const uint64_t startup = clock_();
     while (!stop() && !failed_ && !closing_) {
       if (!Pump()) { failed_ = true; break; }
-      if (closing_) break;
+      if (failed_ || closing_) break;
       // Same stopped-output criterion as media/visibility.py, applied by the
       // native output owner. It clears phase only; source/audio/recording run on.
       const auto now = clock_();
@@ -165,6 +162,12 @@ class WaylandWindow::State {
       while (gpu_busy() && clock_() < deadline) if (!Pump()) { failed_ = true; break; }
       if (gpu_busy()) { Emit("display-error", ",\"reason\":\"GPU buffer release did not complete\""); failed_ = true; }
     }
+    // Retire the imports while the renderer still owns them. Failed leases
+    // survive even if this window is destroyed before the session closes.
+    for (auto& slot : buffers_) if (slot->gpu) Free(*slot);
+    prepared_picture_.reset();
+    submitted_picture_.reset();
+    submitted_gpu_.reset();
     // Do not turn unresolved feedback into a fictitious presentation at exit.
     for (auto& [proxy, pending] : feedback_)
       Emit("feedback-pending", Identity(*pending));
@@ -577,12 +580,12 @@ class WaylandWindow::State {
   }
   static void Released(void* data, wl_buffer*) {
     auto& buffer = *static_cast<Buffer*>(data);
+    buffer.busy = false;
     if (buffer.gpu) {
       if (!buffer.owner->CompleteGpu(buffer)) { buffer.owner->failed_ = true; return; }
       wl_buffer_destroy(buffer.proxy); buffer.proxy = nullptr;
       buffer.gpu.reset();
     }
-    buffer.busy = false;
   }
   bool CompleteGpu(Buffer& buffer) {
     bool ok = true;
@@ -683,7 +686,8 @@ class WaylandWindow::State {
     if (timing_reset_) timing_reset_();
   }
   void Free(Buffer& buffer) {
-    if (buffer.gpu) CompleteGpu(buffer);
+    if (buffer.gpu)
+      failed_gpu_->RetireImportedGpu(buffer.gpu, [&] { return !buffer.busy && CompleteGpu(buffer); });
     if (buffer.proxy) wl_buffer_destroy(buffer.proxy);
     if (buffer.data != MAP_FAILED) munmap(buffer.data, buffer.bytes);
     buffer = Buffer{};
@@ -722,7 +726,8 @@ class WaylandWindow::State {
       if (!free) for (auto& buffer : buffers_) if (!buffer->busy) { free = buffer.get(); break; }
       if (!free) { buffers_.push_back(std::make_unique<Buffer>()); free = buffers_.back().get(); }
       if (picture->gpu) {
-        if (!dmabuf_ || !viewporter_ || !formats_.contains({picture->gpu->format, picture->gpu->modifier})) {
+        if (!failed_gpu_ || !dmabuf_ || !viewporter_ ||
+            !formats_.contains({picture->gpu->format, picture->gpu->modifier})) {
           Emit("display-error", ",\"reason\":\"Native GPU format/modifier or viewport unavailable\""); return false;
         }
         Free(*free); free->owner = this; free->gpu = picture->gpu; free->reference = picture->reference_us;
@@ -872,6 +877,7 @@ class WaylandWindow::State {
   uint64_t acquired_ = 0, output_epoch_ = 1, last_feedback_ = 0;
   uint32_t feedback_output_ = 0, feedback_refresh_ = 0;
   bool timing_stopped_ = false;
+  WindowGpuRetirements* const failed_gpu_;
   const int wake_;
   uint64_t next_due_ = 0;
   PresentationClock phase_;
@@ -886,7 +892,7 @@ class WaylandWindow::State {
   std::map<uint32_t, std::unique_ptr<Output>> outputs_;
   std::map<struct wp_presentation_feedback*, std::unique_ptr<Pending>> feedback_;
 };
-WaylandWindow::WaylandWindow() : state_(std::make_unique<State>()) {}
+WaylandWindow::WaylandWindow(WindowGpuRetirements* failed_gpu) : state_(std::make_unique<State>(failed_gpu)) {}
 WaylandWindow::~WaylandWindow() = default;
 void WaylandWindow::Wake() { state_->Wake(); }
 bool WaylandWindow::Run(const std::string& root, Clock clock, Select select, Presented presented,

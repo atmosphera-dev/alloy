@@ -465,6 +465,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     bool ok;
     { std::unique_lock lock(mutex_); cv_.wait(lock, [this] { return closed_; }); ok = !failed_; }
     if (player_started_) ok = player_.Finish() && ok;
+    player_.OnSessionClosed();
     return ok;
   }
  private:

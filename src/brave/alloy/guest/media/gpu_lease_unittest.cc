@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/media/gpu_lease.h"
 #include "brave/alloy/guest/media/gpu_pool.h"
+#include "brave/alloy/guest/media/reference_wayland.h"
 #include "cef/include/alloy/alloy_guest_session.h"
 #include "cef/include/cef_api_hash.h"
 #include <array>
@@ -166,6 +167,70 @@ TEST(GuestGpuLease, ErrorSettlesFailedEvenWithAnotherPendingFence) {
   // Let the old implementation exit too, even when proving the regression.
   const uint64_t signal = 1;
   ASSERT_EQ(8, write(pending.get(), &signal, 8));
+}
+
+TEST(GuestGpuLease, WaylandRegistrationFailureRetiresCreditOnlyAtSessionClose) {
+  struct Copier final : GpuCopier {
+    bool Copy(const GpuSource&, GpuAllocation* result) override {
+      *result = FakeStorage();
+      return true;
+    }
+  };
+  GpuPool pool(std::make_unique<Copier>());
+  ASSERT_TRUE(pool.Configure(1, 16));
+  auto source = FakeStorage();
+  const GpuSource picture{2, 2, kGpuArgb8888, 0, {source.planes[0].get()}, {{8, 0, 16}}};
+  const auto info = pool.Capture({1, 2, 3, 4}, 1, 0, picture, 100, 90, 0);
+  ASSERT_TRUE(info);
+  auto producer_handles = pool.Handles(info->token);
+  ASSERT_EQ(2u, producer_handles.size());
+  GpuAllocation imported;
+  imported.layout = info->gpu;
+  imported.planes.emplace_back(fcntl(producer_handles[0], F_DUPFD_CLOEXEC, 0));
+  imported.acquire.reset(fcntl(producer_handles[1], F_DUPFD_CLOEXEC, 0));
+  ASSERT_TRUE(imported.planes[0].is_valid() && imported.acquire.is_valid());
+  auto retirements = std::make_shared<GpuRetirements>();
+  int gpu_completions = 0, failed_drops = 0;
+  auto frame = MakeValidatedGpuFrame(*info, std::move(imported), retirements, [&] {
+    ++gpu_completions;
+    EXPECT_TRUE(pool.Release(info->owner, info->token));
+  }, IsSyncFile, [&] {
+    ++failed_drops;
+    EXPECT_EQ(0u, pool.held_slots());
+    EXPECT_FALSE(pool.Release(info->owner, info->token));
+  });
+  auto native = std::make_shared<alloy::reference::WindowGpuPicture>();
+  native->release = [lease = frame->GetGpuBuffer()](int fd) { return lease->AddReleaseFence(fd); };
+  frame = nullptr;
+  std::shared_ptr<const alloy::reference::WindowGpuPicture> window_buffer = std::move(native);
+  const std::weak_ptr held(window_buffer);
+  base::ScopedFD rejected(eventfd(0, EFD_CLOEXEC));
+  ASSERT_TRUE(rejected.is_valid());
+  int attempts = 0;
+  const auto register_fences = [&] {
+    ++attempts;
+    return window_buffer->release(rejected.get());
+  };
+  EXPECT_FALSE(register_fences());  // wl_buffer.release
+  alloy::reference::WindowGpuRetirements window;
+  window.RetireImportedGpu(window_buffer, register_fences);  // buffer teardown
+  EXPECT_EQ(2, attempts);
+  EXPECT_FALSE(window_buffer);
+  EXPECT_FALSE(held.expired());
+  EXPECT_EQ(1u, pool.held_slots());
+  EXPECT_EQ(0, gpu_completions);
+
+  // Producer close retires the original credit; OnClosed follows the stop of
+  // SDK retirement. Dropping the import then cannot masquerade as completion.
+  pool.Retire();
+  retirements->Stop();
+  window.OnSessionClosed();
+  window.OnSessionClosed();
+  EXPECT_TRUE(held.expired());
+  EXPECT_EQ(0u, pool.held_slots());
+  EXPECT_EQ(1, failed_drops);
+  EXPECT_EQ(0, gpu_completions);
+  EXPECT_EQ(2, attempts);
 }
 
 TEST(GuestGpuLease, ClosingRetirementOwnerSettlesIndefinitelyPendingFence) {

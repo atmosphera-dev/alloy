@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/media/reference_player.h"
+#include "brave/alloy/guest/media/reference_player_failure.h"
 #include "brave/alloy/guest/media/reference_timeline.h"
 #include "brave/alloy/guest/media/reference_video_pipe.h"
 #include "brave/alloy/guest/media/reference_mux.h"
@@ -139,6 +140,7 @@ uint64_t ClickMarker(const Picture& picture) {
 }
 class Player::State {
  public:
+  explicit State(WindowGpuRetirements* failed_gpu) : window_(failed_gpu) {}
   bool Start(std::string root, std::function<uint64_t()> clock, Report report, uint64_t delay_us,
              bool wayland_window, Timing timing, std::shared_ptr<InteractiveWindow> interactive) {
     if (started_ || !std::filesystem::create_directories(root)) return false;
@@ -344,8 +346,8 @@ class Player::State {
   ~State() { if (started_) Finish(); }
  private:
   void Fail(const char* reason) {
-    if (!failed_.exchange(true)) report_("player-error", ",\"reason\":\"" + std::string(reason) + "\"");
-    cv_.notify_all();
+    if (PublishPlayerFailure(mutex_, cv_, failed_))
+      report_("player-error", ",\"reason\":\"" + std::string(reason) + "\"");
   }
   // Caller holds mutex_. A clear retires the old epoch; new observations always
   // use its successor. It contains copied identity only, never a picture lease.
@@ -742,25 +744,14 @@ class Player::State {
     auto select = [this, &front, &selected](uint64_t target_app_us) -> std::shared_ptr<const WindowPicture> {
       auto previous = front;
       const auto selection_started = now_();
-      uint64_t selection_reference = 0;
-      uint64_t next_due = 0;
-      {
-        std::lock_guard lock(mutex_);
-        if (!clock_ready_) return nullptr;
-        selection_reference = PresentationReference(target_app_us, offset_, uncertainty_);
-        SelectPicture(display_frames_, front, selection_reference);
-        if (!display_frames_.empty()) {
-          const auto now = now_();
-          const auto wait = AudioWriteWait(display_frames_.front()->GetReferenceTimeUs(), now, offset_, 0, 0);
-          next_due = now + std::max<int64_t>(0, wait);
-        }
-      }
-      if (!front) return nullptr;
+      const auto selection = SelectWindowFrame(mutex_, display_frames_, front, target_app_us,
+          [this] { return WindowClockSample{offset_, uncertainty_, clock_generation_}; }, now_);
+      if (!selection) return nullptr;
       if (previous == front && selected) {
         auto update = std::make_shared<WindowPicture>(*selected);
-        update->selected_app_us = selection_started;
-        update->selected_reference_us = selection_reference;
-        update->next_due_app_us = next_due;
+        // Repainting the current frame does not select a new source. Keep
+        // its original selection evidence, but refresh the next frame's wake.
+        update->next_due_app_us = selection->next_due_app;
         return update;
       }
       const bool direct_gpu = !front->pixels && front->frame->GetGpuBuffer();
@@ -786,14 +777,10 @@ class Player::State {
       picture->click_marker = front->click_marker;
       picture->document = front->GetDocumentId(); picture->generation = front->GetGeneration();
       picture->selected_app_us = selection_started;
-      picture->selected_reference_us = selection_reference;
-      picture->next_due_app_us = next_due;
-      {
-        std::lock_guard lock(mutex_);
-        picture->clock_generation = clock_generation_;
-        const auto reference_app = AudioWriteWait(picture->reference_us, 0, offset_, uncertainty_, 0);
-        picture->reference_app_us = std::max<int64_t>(0, reference_app);
-      }
+      picture->selected_reference_us = selection->target_reference;
+      picture->next_due_app_us = selection->next_due_app;
+      picture->clock_generation = selection->clock_generation;
+      picture->reference_app_us = selection->reference_app;
       picture->fields = ",\"reference_us\":" + std::to_string(picture->reference_us) +
           ",\"reference_app_us\":" + std::to_string(picture->reference_app_us) +
           ",\"ready_app_us\":" + std::to_string(picture->ready_app_us) +
@@ -1024,12 +1011,12 @@ class Player::State {
   std::ofstream presented_, recorded_, playback_, monitor_, monitor_pcm_, audio_;
   std::thread playback_thread_, monitor_thread_, audio_thread_, renderer_thread_, readback_thread_, recorder_thread_;
 };
-Player::Player() = default;
+Player::Player() : failed_gpu_(std::make_unique<WindowGpuRetirements>()) {}
 Player::~Player() = default;
 bool Player::Start(std::string root, std::function<uint64_t()> clock, Report report, uint64_t delay_us,
                    bool wayland_window, Timing timing, std::shared_ptr<InteractiveWindow> interactive) {
   if (GetState()) return false;
-  auto state = std::make_shared<State>();
+  auto state = std::make_shared<State>(failed_gpu_.get());
   if (!state->Start(std::move(root), std::move(clock), std::move(report), delay_us, wayland_window,
                     std::move(timing), std::move(interactive))) return false;
   {
@@ -1054,4 +1041,5 @@ void Player::Clock(int64_t offset, uint64_t uncertainty, uint64_t generation) {
 void Player::SourceState(const std::string& value) { if (auto state = GetState()) state->SourceState(value); }
 void Player::RecorderDelay(unsigned value) { if (auto state = GetState()) state->RecorderDelay(value); }
 bool Player::Finish() { auto state = GetState(); return state && state->Finish(); }
+void Player::OnSessionClosed() { failed_gpu_->OnSessionClosed(); }
 }  // namespace alloy::reference

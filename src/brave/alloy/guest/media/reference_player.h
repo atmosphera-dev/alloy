@@ -12,6 +12,7 @@
 #include "brave/alloy/guest/media/reference_picture.h"
 namespace alloy::reference {
 struct InteractiveWindow;
+class WindowGpuRetirements;
 struct PictureCode { bool valid; uint32_t number; bool flash; bool response; uint64_t content_hash; };
 PictureCode Inspect(int width, int height, size_t stride,
                      const std::function<size_t(void*, size_t, size_t)>& read);
@@ -42,9 +43,13 @@ class Player {
   void SourceState(const std::string& state);
   void RecorderDelay(unsigned milliseconds);
   bool Finish();
+  // The reference consumer calls this after OnClosed and Finish, also when
+  // Start failed and destroyed its renderer before the close barrier.
+  void OnSessionClosed();
  private:
   class State;
   std::shared_ptr<State> GetState();
+  std::unique_ptr<WindowGpuRetirements> failed_gpu_;
   std::mutex state_mutex_;
   std::shared_ptr<State> state_;
   // Clock mappings belong to the session/player, not to a later recording

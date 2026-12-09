@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/media/audio_output.h"
 #include "brave/alloy/guest/media/pcm_ring.h"
+#include "brave/alloy/guest/media/reference_player_failure.h"
 #include "brave/alloy/guest/media/reference_time_bridge.h"
 #include "brave/alloy/guest/media/session_clock.h"
 #include "brave/alloy/guest/media/reference_timeline.h"
@@ -26,6 +27,45 @@ const Owner kOwner{1, 2, 3, 4};
 constexpr std::array<float, 4> kLeft{0.25f, -0.25f, 0.5f, -0.5f};
 constexpr std::array<float, 4> kRight{-0.75f, 0.75f, -1.0f, 1.0f};
 const float* kPcm[] = {kLeft.data(), kRight.data()};
+TEST(GuestReferencePlayer, FailurePublicationSharesTheStartupWaitLock) {
+  std::atomic<bool> failed = false;
+  std::condition_variable cv;
+  // Observe the predicate on both sides of the notifier's critical section,
+  // without trying to win the scheduler-dependent wait/notify race.
+  struct StartupWaitLock {
+    std::atomic<bool>& failed;
+    bool acquired = false, published_under_lock = false;
+    void lock() { acquired = !failed; }
+    void unlock() { published_under_lock = acquired && failed; }
+  } lock{failed};
+  EXPECT_TRUE(alloy::reference::PublishPlayerFailure(lock, cv, failed));
+  EXPECT_TRUE(lock.published_under_lock);
+  EXPECT_FALSE(alloy::reference::PublishPlayerFailure(lock, cv, failed));
+}
+TEST(GuestReferencePlayer, WindowSelectionAndEvidenceUseOneClockSample) {
+  using alloy::reference::WindowClockSample;
+  struct Frame {
+    uint64_t reference;
+    uint64_t GetReferenceTimeUs() const { return reference; }
+  } ready{1080}, future{1100};
+  std::mutex mutex;
+  std::deque<Frame*> queue{&ready, &future};
+  Frame* front = nullptr;
+  int samples = 0;
+  const auto selection = alloy::reference::SelectWindowFrame(mutex, queue, front, 1000, [&] {
+    // If the mapper samples after selection, it sees a new epoch and would
+    // claim that the already-eligible frame cannot be presented at 1000 us.
+    return ++samples == 1 ? WindowClockSample{100, 10, 1} : WindowClockSample{-100, 20, 2};
+  }, [] { return 990; });
+  ASSERT_TRUE(selection);
+  EXPECT_EQ(&ready, front);
+  EXPECT_EQ(&future, queue.front());
+  EXPECT_EQ(1, samples);
+  EXPECT_EQ(1090u, selection->target_reference);
+  EXPECT_EQ(1000u, selection->next_due_app);
+  EXPECT_EQ(990u, selection->reference_app);
+  EXPECT_EQ(1u, selection->clock_generation);
+}
 bool Configure(PcmRing& ring, uint32_t slots = 2) {
   return ring.Configure(slots, slots * 32, 48000, ::media::CHANNEL_LAYOUT_STEREO, 2, 4);
 }

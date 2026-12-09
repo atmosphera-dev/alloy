@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <fcntl.h>
+#include <linux/sync_file.h>
 #include <mutex>
 #include <poll.h>
 #include <sys/eventfd.h>
@@ -331,6 +332,24 @@ FenceState FakeProbe(int fd) {
 TEST(GuestGpuSync, RefusesArbitraryFilesAsNativeSyncFiles) {
   auto fd = Memory(); EXPECT_FALSE(IsSyncFile(fd.get())); EXPECT_FALSE(IsSyncFile(-1));
   EXPECT_EQ(FenceState::kError, ProbeSyncFile(fd.get()));
+}
+TEST(GuestGpuSync, ArmsMergedFenceBeforeReadingStatus) {
+  // Model a callback-dependent fence array: all children have completed, but
+  // the array's status doesn't advance until poll enables signaling.
+  static bool armed;
+  armed = false;
+  const auto poll_fence = [](pollfd* descriptors, nfds_t count, int timeout) {
+    EXPECT_EQ(1u, count);
+    EXPECT_EQ(0, timeout);
+    EXPECT_EQ(POLLIN, descriptors[0].events);
+    armed = true;
+    return 0;
+  };
+  const auto info = [](int, sync_file_info* status) {
+    status->status = armed ? 1 : 0;
+    return true;
+  };
+  EXPECT_EQ(FenceState::kComplete, internal::ProbeSyncFileWith(17, poll_fence, info));
 }
 TEST(GuestGpuSync, EveryConsumerFenceRetainsResourcesWithoutBlockingFinalRelease) {
   base::ScopedFD a(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)), b(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));

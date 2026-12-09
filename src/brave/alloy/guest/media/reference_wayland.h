@@ -7,6 +7,8 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unistd.h>
+#include <utility>
 #include <vector>
 namespace alloy::reference {
 class ClipboardRequests;
@@ -19,7 +21,23 @@ struct WindowGpuPicture {
   // The callback owns a separate public lease and registers the actual
   // compositor-read completion fence before that reference is released.
   std::function<bool(int)> release;
-  ~WindowGpuPicture();
+  ~WindowGpuPicture() {
+    for (const auto& plane : planes) if (plane.fd >= 0) close(plane.fd);
+    if (acquire_fence >= 0) close(acquire_fence);
+  }
+};
+class WindowGpuRetirements {
+ public:
+  template <typename Register>
+  void RetireImportedGpu(std::shared_ptr<const WindowGpuPicture>& gpu, const Register& register_fences) {
+    if (register_fences()) gpu.reset();
+    else failed_.push_back(std::move(gpu));
+  }
+  // Called only after the SDK's OnClosed barrier and after the renderer joins.
+  // The producer already retired these credits; this is not GPU completion.
+  void OnSessionClosed() { failed_.clear(); }
+ private:
+  std::vector<std::shared_ptr<const WindowGpuPicture>> failed_;
 };
 // App-only native display consumer. No guest, audio or recorder ownership.
 struct WindowPicture {
@@ -80,7 +98,7 @@ class WaylandWindow {
   using Report = std::function<void(std::string, std::string)>;
   using Select = std::function<std::shared_ptr<const WindowPicture>(uint64_t presentation_target_app_us)>;
   using Presented = std::function<void(const WindowPicture&, const WindowPresentation&)>;
-  WaylandWindow();
+  explicit WaylandWindow(WindowGpuRetirements* failed_gpu = nullptr);
   ~WaylandWindow();
   void Wake();
   bool Run(const std::string& root, Clock clock, Select select, Presented presented,

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <vector>
 namespace alloy::reference {
@@ -260,6 +261,38 @@ void SelectPicture(std::deque<Picture>& queue, Picture& current, uint64_t target
   while (!queue.empty() && queue.front()->GetReferenceTimeUs() <= target) {
     current = queue.front(); queue.pop_front();
   }
+}
+struct WindowClockSample {
+  int64_t offset = 0;
+  uint64_t uncertainty = 0, generation = 0;
+};
+struct WindowFrameSelection {
+  uint64_t target_reference = 0, next_due_app = 0, reference_app = 0, clock_generation = 0;
+};
+template <typename Picture, typename ReadClock, typename Now>
+std::optional<WindowFrameSelection> SelectWindowFrame(
+    std::mutex& mutex, std::deque<Picture>& queue, Picture& front,
+    uint64_t target_app, const ReadClock& read_clock, const Now& now) {
+  WindowFrameSelection result;
+  WindowClockSample clock;
+  {
+    std::lock_guard lock(mutex);
+    clock = read_clock();
+    if (!clock.generation) return std::nullopt;
+    result.target_reference = PresentationReference(target_app, clock.offset, clock.uncertainty);
+    SelectPicture(queue, front, result.target_reference);
+    if (!queue.empty()) {
+      const auto at = now();
+      const auto wait = AudioWriteWait(queue.front()->GetReferenceTimeUs(), at, clock.offset, 0, 0);
+      result.next_due_app = at + std::max<int64_t>(0, wait);
+    }
+  }
+  if (!front) return std::nullopt;
+  // A clock exchange after selection cannot change the chosen frame's evidence.
+  result.clock_generation = clock.generation;
+  result.reference_app = std::max<int64_t>(0, AudioWriteWait(
+      front->GetReferenceTimeUs(), 0, clock.offset, clock.uncertainty, 0));
+  return result;
 }
 }  // namespace alloy::reference
 #endif

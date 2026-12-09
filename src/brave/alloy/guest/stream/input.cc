@@ -215,13 +215,14 @@ void Input::RetireTarget(const std::string& identity, std::function<void()> lost
 void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
                       bool visible, const CefRect& popup, CefRefPtr<CefBrowser> browser, bool document_ready,
                       InteractionData input, std::function<uint64_t()> clock, Receipt receipt,
-                      DeliveryCheck check, SendKey send_key) {
-  const auto ticket = referee_->AdmitWithClaim({owner, input.generation, ViewReferee::Kind::kInteraction, input.id},
+                      DeliveryCheck check, SendKey send_key, const ProviderReply& provider_reply) {
+  const auto ticket = referee_->AdmitNativeInteraction(
+      {owner, input.generation, ViewReferee::Kind::kInteraction, input.id},
       [owner, value = input, receipt](const ViewReferee::Claim& claim) mutable {
         value.dispatch_us = claim.result ? claim.result->dispatch_us : 0;
         value.outcome = claim.result ? claim.result->outcome : "retired";
         receipt(owner, std::move(value));
-      });
+      }, provider_reply);
   if (!ticket) {
     input.dispatch_us = 0; input.outcome = "retired";
     receipt(owner, std::move(input));

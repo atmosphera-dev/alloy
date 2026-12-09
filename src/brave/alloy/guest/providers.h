@@ -8,6 +8,8 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include "brave/alloy/guest/protocol/session.h"
 
 namespace alloy::guest {
@@ -20,7 +22,27 @@ inline constexpr uint64_t kKnownFeatures = (uint64_t{1} << kFeatureNames.size())
 // PREPARED-only capability; it does not own an extension provider.
 inline constexpr uint64_t kGpuPicturesCapability = uint64_t{1} << 63;
 enum class ProviderResult { kOk, kUnavailable, kCancelled, kFailed, kRetired };
-using ProviderReply = std::function<void(ProviderResult, std::string)>;
+class ProviderReply {
+ public:
+  ProviderReply() = default;
+  template <typename Callback>
+    requires (!std::is_same_v<std::remove_cvref_t<Callback>, ProviderReply> &&
+              std::is_invocable_r_v<void, Callback&, ProviderResult, std::string>)
+  ProviderReply(Callback&& callback) : callback_(std::forward<Callback>(callback)) {}
+  explicit operator bool() const { return !!callback_; }
+  void operator()(ProviderResult result, std::string value) const {
+    callback_(result, std::move(value));
+  }
+
+ private:
+  friend class Providers;
+  friend class ViewReferee;
+  void MarkReceiptAdmitted() const {
+    if (receipt_admitted_) receipt_admitted_();
+  }
+  std::function<void(ProviderResult, std::string)> callback_;
+  std::function<void()> receipt_admitted_;
+};
 using ProviderCall = std::function<void(const Owner&, const std::string&,
                                        const std::string&, ProviderReply)>;
 using DeliveryCheck = std::function<bool()>;

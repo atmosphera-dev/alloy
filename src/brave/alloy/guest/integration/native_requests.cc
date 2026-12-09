@@ -94,7 +94,7 @@ std::shared_ptr<NativeRequests::PendingAction> NativeRequests::AdmitAction(
   pending->clock = clock_;
   const auto key = ViewReferee::Key{owner, action.generation, ViewReferee::Kind::kInteraction, action.id};
   ViewReferee::ClaimedEffect finish =
-      [pending, value = std::move(action), event = event_, owner, reply = std::move(reply)](
+      [pending, value = std::move(action), event = event_, owner, reply](
           const ViewReferee::Claim& claim) mutable {
         value.dispatch_us = claim.result ? claim.result->dispatch_us : 0;
         value.outcome = claim.result ? claim.result->outcome : "retired";
@@ -102,7 +102,7 @@ std::shared_ptr<NativeRequests::PendingAction> NativeRequests::AdmitAction(
         if (stream::PackInteraction(value, &receipt)) event(owner, stream::kInteractionOperation, std::move(receipt));
         reply(claim.result ? claim.result->provider : ProviderResult::kRetired, {});
       };
-  pending->ticket = referee_->AdmitWithClaim(key, finish);
+  pending->ticket = referee_->AdmitNativeInteraction(key, finish, reply);
   if (!pending->ticket) finish({ViewReferee::Outcome::kRetired});
   std::erase_if(pending_actions_, [](const auto& action) { return action.expired(); });
   pending_actions_.push_back(pending);

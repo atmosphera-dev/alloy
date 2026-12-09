@@ -72,6 +72,14 @@ ViewReferee::Ticket ViewReferee::AdmitWithClaim(Key key, ClaimedEffect effect) {
   std::lock_guard lock(mutex_);
   return AdmitLocked(key, std::move(effect));
 }
+ViewReferee::Ticket ViewReferee::AdmitNativeInteraction(
+    Key key, ClaimedEffect effect, const ProviderReply& reply) {
+  if (key.kind != Kind::kInteraction || !effect) return 0;
+  std::lock_guard lock(mutex_);
+  const auto ticket = AdmitLocked(key, std::move(effect));
+  if (ticket) reply.MarkReceiptAdmitted();
+  return ticket;
+}
 ViewReferee::Ticket ViewReferee::AdmitNativeCleanup(Key key, Effect cleanup) {
   std::lock_guard lock(mutex_);
   return AdmitLocked(key, WithoutResult(std::move(cleanup)), true);

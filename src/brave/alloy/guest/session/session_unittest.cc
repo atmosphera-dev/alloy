@@ -487,6 +487,30 @@ TEST(GuestProviders, ReceiptBearingOperationsExcludeOrdinaryProviderCalls) {
   EXPECT_FALSE(HasInteractionReceipt(Feature::kAccessibility, "resync"));
   EXPECT_FALSE(HasInteractionReceipt(Feature::kMedia, "input"));
 }
+TEST(GuestProviders, ReceiptOperationWithoutNativeAdmissionIsCancelled) {
+  auto session = Active();
+  const auto owner = session.CreateView();
+  ASSERT_TRUE(owner);
+  std::deque<std::function<void()>> posted;
+  ProviderReply delayed;
+  Providers providers([&](const Owner& value) { return session.Owns(value); },
+                      [&](std::function<void()> task) { posted.push_back(std::move(task)); });
+  ASSERT_TRUE(providers.Install(Feature::kAccessibility, AccessibilityProvider(
+      [&](const Owner&, const std::string&, const std::string&, ProviderReply reply) {
+        delayed = std::move(reply);
+      })));
+  providers.Admit();
+  std::vector<ProviderResult> results;
+  providers.Invoke(Feature::kAccessibility, *owner, "action", {},
+      [&](ProviderResult result, std::string) { results.push_back(result); });
+  ASSERT_TRUE(delayed);
+  providers.Cancel(*owner);
+  EXPECT_EQ((std::vector{ProviderResult::kCancelled}), results);
+  delayed(ProviderResult::kOk, {});
+  ASSERT_EQ(1u, posted.size());
+  posted.front()();
+  EXPECT_EQ((std::vector{ProviderResult::kCancelled}), results);
+}
 TEST(GuestProviders, NavigationKeepsNativeWinnerBehindEarlierCrossFeatureAction) {
   auto session = Active();
   const auto view = session.CreateView();
@@ -506,13 +530,13 @@ TEST(GuestProviders, NavigationKeepsNativeWinnerBehindEarlierCrossFeatureAction)
   ASSERT_TRUE(sdk.AdmitInteraction(Feature::kStream, *owner, input, receive));
 
   auto admit = [&](Feature feature, stream::InteractionData action, ProviderReply reply) {
-    return native.AdmitWithClaim({*owner, 5, ViewReferee::Kind::kInteraction, action.id},
-        [&, feature, action, reply = std::move(reply)](const ViewReferee::Claim& claim) mutable {
+    return native.AdmitNativeInteraction({*owner, 5, ViewReferee::Kind::kInteraction, action.id},
+        [&, feature, action, reply](const ViewReferee::Claim& claim) mutable {
           action.outcome = claim.result ? claim.result->outcome : "retired";
           action.dispatch_us = claim.result ? claim.result->dispatch_us : 0;
           sdk.ResolveInteraction(feature, *owner, action);
           reply(ProviderResult::kOk, {});
-        });
+        }, reply);
   };
   bool dispatched = false;
   Providers providers([&](const Owner& value) { return session.Owns(value); },

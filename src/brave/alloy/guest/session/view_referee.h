@@ -61,6 +61,9 @@ class ViewReferee {
   bool AttachPopup();
   Ticket Admit(Key key, Effect effect);
   Ticket AdmitWithClaim(Key key, ClaimedEffect effect);
+  // Only a ticket owned by this view may defer provider cancellation to the
+  // ordered native receipt. Operation names alone do not imply admission.
+  Ticket AdmitNativeInteraction(Key key, ClaimedEffect effect, const ProviderReply& reply);
   // Native target cleanup is synchronous, even inside a receipt or native call.
   Ticket AdmitNativeCleanup(Key key, Effect cleanup);
   std::pair<Ticket, Ticket> AdmitPair(Key first, Effect first_effect,

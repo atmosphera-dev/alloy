@@ -35,7 +35,7 @@ class Input {
                 bool popup_visible, const CefRect& popup,
                 CefRefPtr<CefBrowser> browser, bool document_ready, InteractionData input,
                 std::function<uint64_t()> clock, Receipt receipt, DeliveryCheck check = {},
-                SendKey send_key = {});
+                SendKey send_key = {}, const ProviderReply& provider_reply = {});
  private:
   uint64_t last_id_ = 0;
   struct HeldTouch { CefTouchEvent event; ViewReferee::Ticket ticket = 0; };

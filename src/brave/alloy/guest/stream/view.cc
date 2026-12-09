@@ -332,14 +332,14 @@ void View::Call(const Owner& owner, const std::string& operation,
     if (!started_ || !UnpackInteraction(payload, &input) || !FitsInteraction(input)) {
       reply(ProviderResult::kFailed, {}); return;
     }
-    auto receipt = [event = event_, reply = std::move(reply)](Owner original, InteractionData value) {
+    auto receipt = [event = event_, reply](Owner original, InteractionData value) {
       std::string packed;
       if (PackInteraction(value, &packed)) event(original, kInteractionOperation, std::move(packed));
       reply(ProviderResult::kOk, {});
     };
     auto send_key = input.kind == "key" && browser_ ? BindNativeKey(browser_) : Input::SendKey{};
     input_.Dispatch(owner, generation_, rect(), popup_visible_, popup_, browser_, document_ready,
-                    std::move(input), clock_, std::move(receipt), std::move(check), std::move(send_key));
+                    std::move(input), clock_, std::move(receipt), std::move(check), std::move(send_key), reply);
     return;
   } else if (operation == "presentation-timing") {
     uint64_t timing[10] = {};

@@ -22,7 +22,7 @@ namespace alloy::guest {
 class ViewReferee {
  public:
   enum class Kind { kInteraction, kHeldTouch, kMouseCapture, kPublication,
-                    kFrame, kLease, kTiming, kCpuObservation };
+                    kFrame, kLease, kTiming, kCpuObservation, kHeldKey };
   enum class Outcome { kDelivered, kCancelled, kRetired, kFailed };
   struct Key {
     Owner owner;

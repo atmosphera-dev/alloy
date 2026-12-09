@@ -83,9 +83,12 @@ class VirtualSeat:
         self.send(5, 1, wire(self.now(), int(x * 100), int(y * 100), 96000, 54000))
         self.pointer_frame()
 
-    def button(self, pressed):
-        self.send(5, 2, wire(self.now(), 272, pressed))
-        self.pointer_frame()
+    def button(self, *states):
+        for state in states:
+            self.send(5, 2, wire(self.now(), 272, state))
+            self.send(5, 4)  # frame
+        self.sync()
+        time.sleep(.14)
 
     def axis(self, source, amount=None, detents=None):
         self.send(5, 5, wire(source))

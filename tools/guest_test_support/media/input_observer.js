@@ -17,7 +17,7 @@ function canvasAlpha(x, y) {
   return dots.getImageData(Math.floor(x - box.left - draw.clientLeft),
     Math.floor(y - box.top - draw.clientTop), 1, 1).data[3];
 }
-for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel',
+for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'click', 'dblclick',
   'wheel', 'scroll', 'keydown', 'keyup', 'beforeinput', 'input', 'copy', 'focus', 'blur',
   'gotpointercapture', 'lostpointercapture']) {
   document.addEventListener(type, event => {
@@ -26,7 +26,7 @@ for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel',
       ctrl: event.ctrlKey, shift: event.shiftKey, alt: event.altKey,
       altgr: event.getModifierState?.('AltGraph'), repeat: event.repeat,
       x: event.clientX, y: event.clientY, button: event.button, buttons: event.buttons,
-      dx: event.deltaX, dy: event.deltaY, mode: event.deltaMode,
+      dx: event.deltaX, dy: event.deltaY, mode: event.deltaMode, detail: event.detail,
       key: event.key, code: event.code, keyCode: event.keyCode,
       inputType: event.inputType, start: edit.selectionStart, end: edit.selectionEnd,
       onList: list.contains(event.target),

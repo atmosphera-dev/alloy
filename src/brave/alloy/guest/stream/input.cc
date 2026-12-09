@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/stream/input.h"
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -43,7 +44,10 @@ class Interaction final : public AlloyGuestInteraction {
   CefString GetOutcome() override { return data_.outcome; }
   CefRefPtr<CefDictionaryValue> GetDetails() override {
     auto details = ParseDetails(data_.details);
-    if (details) details->Remove("target-identity");
+    if (details) {
+      details->Remove("target-identity");
+      details->Remove("retire-target");
+    }
     return details;
   }
  private:
@@ -161,10 +165,57 @@ void Input::CaptureLost(const std::string& identity, std::function<void()> lost)
   if (buttons_.empty()) referee_->Resolve(capture_, ViewReferee::Outcome::kDelivered);
   lost();
 }
+void Input::DispatchKey(Owner owner, uint64_t epoch, const std::string& identity,
+                        const CefKeyEvent& event, SendKey send) {
+  // Low-level calls do not participate in the SDK seat's physical holds.
+  if (identity.empty() || event.type == KEYEVENT_CHAR || event.type == KEYEVENT_KEYDOWN) {
+    send(event);
+    return;
+  }
+  const auto key = std::make_pair(identity, event.native_key_code);
+  const auto found = keys_.find(key);
+  if (event.type == KEYEVENT_KEYUP) {
+    if (found == keys_.end() ||
+        !referee_->Resolve(found->second, ViewReferee::Outcome::kDelivered)) return;
+  } else if (event.modifiers & EVENTFLAG_IS_REPEAT) {
+    if (found == keys_.end()) return;
+  } else {
+    if (found != keys_.end() || next_key_ == std::numeric_limits<uint64_t>::max()) return;
+    auto release = event;
+    release.type = KEYEVENT_KEYUP;
+    release.modifiers &= ~(EVENTFLAG_IS_REPEAT | EVENTFLAG_SHIFT_DOWN |
+                           EVENTFLAG_CONTROL_DOWN | EVENTFLAG_ALT_DOWN |
+                           EVENTFLAG_COMMAND_DOWN | EVENTFLAG_ALTGR_DOWN);
+    release.is_system_key = false;
+    const auto ticket = referee_->AdmitNativeCleanup(
+        {owner, epoch, ViewReferee::Kind::kHeldKey, next_key_++},
+        [this, key, release, send](ViewReferee::Outcome outcome) {
+          keys_.erase(key);
+          if (outcome != ViewReferee::Outcome::kDelivered) send(release);
+        });
+    if (!ticket) return;
+    keys_.emplace(key, ticket);
+  }
+  send(event);
+}
+void Input::RetireTarget(const std::string& identity, std::function<void()> lost) {
+  if (identity.empty()) return;
+  std::vector<ViewReferee::Ticket> tickets;
+  for (const auto& [key, ticket] : keys_)
+    if (key.first == identity) tickets.push_back(ticket);
+  // The capture's own referee effect releases it and clears the button set.
+  if (capture_ && !buttons_.empty() && std::all_of(buttons_.begin(), buttons_.end(),
+      [&](const auto& button) { return button.second == identity; })) {
+    tickets.push_back(capture_);
+    lost = {};
+  }
+  referee_->RetireTickets(tickets);
+  if (lost) CaptureLost(identity, std::move(lost));
+}
 void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
                       bool visible, const CefRect& popup, CefRefPtr<CefBrowser> browser, bool document_ready,
-                       InteractionData input, std::function<uint64_t()> clock, Receipt receipt,
-                       DeliveryCheck check) {
+                      InteractionData input, std::function<uint64_t()> clock, Receipt receipt,
+                      DeliveryCheck check, SendKey send_key) {
   const auto ticket = referee_->AdmitWithClaim({owner, input.generation, ViewReferee::Kind::kInteraction, input.id},
       [owner, value = input, receipt](const ViewReferee::Claim& claim) mutable {
         value.dispatch_us = claim.result ? claim.result->dispatch_us : 0;
@@ -246,7 +297,10 @@ void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
     event.type = static_cast<cef_key_event_type_t>(type); event.modifiers = static_cast<uint32_t>(modifiers);
     event.character = character; event.unmodified_character = unmodified;
     event.is_system_key = system; event.focus_on_editable_field = editable;
-    dispatch = [host, event] { host->SendKeyEvent(event); };
+    dispatch = [this, host, owner, generation, identity, event, send_key] {
+      if (identity.empty()) host->SendKeyEvent(event);
+      else if (send_key) DispatchKey(owner, generation, identity, event, send_key);
+    };
   } else if (input.kind == "touch") {
     CefTouchEvent event;
     int type = 0, pointer = 0;
@@ -270,10 +324,15 @@ void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
   } else if (input.kind == "focus") {
     bool focused = false;
     if (!Boolean(data, "focused", &focused)) { reject("invalid"); return; }
-    dispatch = [host, focused] { host->SetFocus(focused); };
+    dispatch = [this, host, identity, focused] {
+      if (!focused) RetireTarget(identity, [host] { host->SendCaptureLostEvent(); });
+      host->SetFocus(focused);
+    };
   } else if (input.kind == "capture-lost") {
-    dispatch = [this, host, identity = std::move(identity)] {
-      CaptureLost(identity, [host] { host->SendCaptureLostEvent(); });
+    dispatch = [this, host, identity = std::move(identity), retire = data->GetBool("retire-target")] {
+      auto lost = [host] { host->SendCaptureLostEvent(); };
+      if (retire) RetireTarget(identity, lost);
+      else CaptureLost(identity, lost);
     };
   } else if (input.kind == "ime-set" || input.kind == "ime-commit") {
     if (data->GetType("text") != VTYPE_STRING) { reject("invalid"); return; }

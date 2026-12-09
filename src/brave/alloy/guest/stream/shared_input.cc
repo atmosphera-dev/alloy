@@ -18,10 +18,18 @@
 #include <vector>
 
 #include "base/functional/bind.h"
+#include "brave/alloy/guest/stream/click_sequence.h"
+#include "brave/alloy/guest/stream/native_key_dispatch.h"
 #include "brave/alloy/guest/stream/stream_client.h"
 #include "cef/libcef/browser/thread_util.h"
+#include "content/public/browser/web_contents_user_data.h"
 
 namespace {
+
+using alloy::guest::Owner;
+using alloy::guest::ViewReferee;
+using alloy::guest::stream::BindNativeKey;
+using alloy::guest::stream::Input;
 
 struct Axis {
   double delta = 0;
@@ -56,30 +64,78 @@ struct Native {
   CefMouseEvent mouse;
   CefKeyEvent key;
   cef_mouse_button_type_t button = MBT_LEFT;
+  int clicks = 1;
   int dx = 0, dy = 0;
   bool focus = false;
   bool captured = false;
 };
 
+struct RegularInput {
+  explicit RegularInput(uint64_t view) : owner{.view = view},
+      referee(std::make_shared<ViewReferee>(view)), input(referee) {}
+  const Owner owner;
+  const std::shared_ptr<ViewReferee> referee;
+  Input input;
+};
+
+// One native input owner for the CEF view, independent of the app's target
+// objects. Close it at the same CEF UI boundary used by other view observers.
+class RegularInputOwner final : public content::WebContentsUserData<RegularInputOwner>,
+                                public CefBrowserHostBase::Observer {
+ public:
+  static std::shared_ptr<RegularInput> Get(CefRefPtr<CefBrowser> browser) {
+    auto host = CefBrowserHostBase::FromBrowser(browser);
+    auto* contents = host->GetWebContents();
+    if (!contents) return {};
+    CreateForWebContents(contents, host.get());
+    return FromWebContents(contents)->input_;
+  }
+  ~RegularInputOwner() override {
+    if (host_) Close(host_);
+  }
+  void OnBrowserDestroyed(CefBrowserHostBase* host) override { Close(host); }
+
+ private:
+  friend class content::WebContentsUserData<RegularInputOwner>;
+  RegularInputOwner(content::WebContents* contents, CefBrowserHostBase* host)
+      : WebContentsUserData(*contents), host_(host), input_(std::make_shared<RegularInput>(
+            static_cast<uint64_t>(host->GetIdentifier()))) {
+    host->AddObserver(this);
+  }
+  void Close(CefBrowserHostBase* host) {
+    host_ = nullptr;
+    host->RemoveObserver(this);
+    auto input = std::move(input_);
+    input->referee->BeginClose();
+  }
+  raw_ptr<CefBrowserHostBase> host_;
+  std::shared_ptr<RegularInput> input_;
+  WEB_CONTENTS_USER_DATA_KEY_DECL();
+};
+WEB_CONTENTS_USER_DATA_KEY_IMPL(RegularInputOwner);
+
 class Target final : public AlloyInputTarget {
  public:
-  Target(CefRefPtr<CefBrowserHost> host, const CefRect& surface)
-      : host_(std::move(host)), surface_(surface) {}
+  Target(CefRefPtr<CefBrowserHost> host, const CefRect& surface,
+         const std::shared_ptr<RegularInput>& input, Input::SendKey key)
+      : host_(std::move(host)), surface_(surface), regular_(input), regular_key_(std::move(key)) {}
   Target(CefRefPtr<AlloyGuestStream> stream, uint64_t view, uint64_t doc, uint64_t gen,
          uint64_t surface, base::ScopedFD read_end, base::ScopedFD write_end)
       : stream_(std::move(stream)), view_(view), document_(doc), generation_(gen), guest_surface_(surface),
-        guest_identity_(std::to_string(++next_identity_)),
-        revocation_read_(std::make_shared<const base::ScopedFD>(std::move(read_end))),
+         revocation_read_(std::make_shared<const base::ScopedFD>(std::move(read_end))),
         revocation_write_(std::move(write_end)) {}
 
   void Retire() override {
     if (host_ && !CEF_CURRENTLY_ON_UIT()) return;
     if (retired_.exchange(true)) return;
     revocation_write_.reset();
-    if (host_ && std::exchange(ui_buttons_, 0u)) host_->SendCaptureLostEvent();
+    if (auto regular = regular_.lock()) {
+      regular->input.RetireTarget(identity_, [host = host_] { host->SendCaptureLostEvent(); });
+    }
     if (stream_ && alloy::guest::stream::IsInputEpochCurrent(stream_, view_, document_, generation_)) {
       auto details = CefDictionaryValue::Create();
-      details->SetString("target-identity", guest_identity_);
+      details->SetString("target-identity", identity_);
+      details->SetBool("retire-target", true);
       alloy::guest::stream::SendTargetInput(stream_, "input-target-retired", document_, generation_,
           0, 0, "capture-lost", std::move(details));
     }
@@ -88,6 +144,7 @@ class Target final : public AlloyInputTarget {
     return retired_.load() || (stream_ && !alloy::guest::stream::IsInputEpochCurrent(
         stream_, view_, document_, generation_));
   }
+  uint64_t identity() const { return id_; }
 
   bool Submit(Command command, const Native& value, const Raw& raw, uint64_t* id) {
     *id = 0;
@@ -98,7 +155,7 @@ class Target final : public AlloyInputTarget {
     }
     const auto& m = value.mouse;
     auto details = CefDictionaryValue::Create();
-    details->SetString("target-identity", guest_identity_);
+    details->SetString("target-identity", identity_);
     const char* kind = nullptr;
     uint64_t surface = 0;
     switch (command) {
@@ -108,7 +165,7 @@ class Target final : public AlloyInputTarget {
         details->SetInt("x", m.x); details->SetInt("y", m.y);
         details->SetString("action", command == Command::kMove ? "move" : command == Command::kLeave ? "leave" :
             command == Command::kDown ? "down" : "up");
-        details->SetInt("button", value.button); details->SetInt("clicks", 1);
+        details->SetInt("button", value.button); details->SetInt("clicks", value.clicks);
         details->SetDouble("modifiers", m.modifiers);
         break;
       case Command::kWheel:
@@ -145,7 +202,8 @@ class Target final : public AlloyInputTarget {
  private:
   void OnUI(Command command, Native value) {
     auto browser = host_->GetBrowser();
-    if (retired() || !browser || !browser->IsValid()) return;
+    auto regular = regular_.lock();
+    if (!regular || retired() || !browser || !browser->IsValid()) return;
     if (command == Command::kMove || command == Command::kLeave || command == Command::kDown ||
         command == Command::kUp || command == Command::kWheel) {
       if (!value.captured && command != Command::kLeave &&
@@ -162,29 +220,37 @@ class Target final : public AlloyInputTarget {
         host_->SendMouseMoveEvent(value.mouse, command == Command::kLeave);
         break;
       case Command::kDown: case Command::kUp:
-        if (command == Command::kDown) ui_buttons_ |= 1u << value.button;
-        else ui_buttons_ &= ~(1u << value.button);
-        host_->SendMouseClickEvent(value.mouse, value.button, command == Command::kUp, 1);
+        regular->input.DispatchButton(regular->owner, 0, value.button, identity_, command == Command::kUp,
+                                      [host = host_] { host->SendCaptureLostEvent(); });
+        host_->SendMouseClickEvent(value.mouse, value.button, command == Command::kUp, value.clicks);
         break;
       case Command::kWheel: host_->SendMouseWheelEvent(value.mouse, value.dx, value.dy); break;
-      case Command::kKey: host_->SendKeyEvent(value.key); break;
-      case Command::kFocus: host_->SetFocus(value.focus); break;
+      case Command::kKey:
+        regular->input.DispatchKey(regular->owner, 0, identity_, value.key, regular_key_);
+        break;
+      case Command::kFocus:
+        if (!value.focus)
+          regular->input.RetireTarget(identity_, [host = host_] { host->SendCaptureLostEvent(); });
+        host_->SetFocus(value.focus);
+        break;
       case Command::kCaptureLost:
-        if (std::exchange(ui_buttons_, 0u)) host_->SendCaptureLostEvent();
+        regular->input.CaptureLost(identity_, [host = host_] { host->SendCaptureLostEvent(); });
         break;
     }
   }
 
   const CefRefPtr<CefBrowserHost> host_;
   const CefRect surface_;
+  const std::weak_ptr<RegularInput> regular_;
+  const Input::SendKey regular_key_;
   const CefRefPtr<AlloyGuestStream> stream_;
   const uint64_t view_ = 0, document_ = 0, generation_ = 0, guest_surface_ = 0;
   inline static std::atomic<uint64_t> next_identity_{0};
-  const std::string guest_identity_;
+  const uint64_t id_ = ++next_identity_;
+  const std::string identity_ = std::to_string(id_);
   const std::shared_ptr<const base::ScopedFD> revocation_read_;
   base::ScopedFD revocation_write_;
   std::atomic<bool> retired_{false};
-  unsigned ui_buttons_ = 0;  // CEF UI only.
   IMPLEMENT_REFCOUNTING(Target);
 };
 
@@ -324,7 +390,11 @@ class Seat final : public AlloyInputSeat {
       if (raw.down == ((buttons_ & flag) != 0)) return result;
       const uint32_t next = raw.down ? (buttons_ | flag) : (buttons_ & ~flag);
       value.mouse.modifiers = Flags() | next;
+      auto clicks = clicks_;
+      value.clicks = clicks.Button(where->identity(), value.button, value.mouse.x,
+                                  value.mouse.y, raw.time, raw.down);
       if (result->Send(*where, raw.down ? Command::kDown : Command::kUp, value, raw)) {
+        clicks_ = clicks;
         buttons_ = next;
         capture_ = next ? where : nullptr;
       }
@@ -354,7 +424,7 @@ class Seat final : public AlloyInputSeat {
     return time > UINT64_MAX - interval ? UINT64_MAX : time + interval;
   }
   void CancelRepeat() { repeat_target_ = nullptr; deadline_ = 0; }
-  void ClearPointer() { buttons_ = 0; capture_ = nullptr; }
+  void ClearPointer() { buttons_ = 0; capture_ = nullptr; clicks_ = {}; }
   void LoseCapture(const Raw& raw, Result& result) {
     auto target = capture_;
     ClearPointer();
@@ -388,7 +458,10 @@ class Seat final : public AlloyInputSeat {
     if (!keys || !effective) { xkb_state_unref(keys); xkb_state_unref(effective); return false; }
     xkb_state_unref(keys_); keys_ = keys;
     xkb_state_unref(effective_); effective_ = effective;
-    held_.clear(); masks_ = {};
+    // Keep delivered key identities, but none of these downs was applied to
+    // the new XKB state. A later physical up must not update it as if it were.
+    for (auto& [code, press] : held_) press.in_keymap = false;
+    masks_ = {};
     return true;
   }
   void ApplyMasks() {
@@ -396,7 +469,8 @@ class Seat final : public AlloyInputSeat {
   }
   void ClearKeys() {
     if (keys_) {
-      for (const auto& [code, target] : held_) xkb_state_update_key(keys_, code, XKB_KEY_UP);
+      for (const auto& [code, press] : held_)
+        if (press.in_keymap) xkb_state_update_key(keys_, code, XKB_KEY_UP);
     }
     held_.clear(); masks_[0] = masks_[1] = 0; ApplyMasks();
   }
@@ -414,30 +488,41 @@ class Seat final : public AlloyInputSeat {
     if (Active("LevelThree")) flags |= EVENTFLAG_ALTGR_DOWN;
     return flags;
   }
+  void ApplyKeyTransition(uint32_t code, bool down) {
+    const uint32_t before = xkb_state_serialize_mods(keys_, XKB_STATE_MODS_DEPRESSED);
+    const uint32_t locks = xkb_state_serialize_mods(keys_, XKB_STATE_MODS_LOCKED);
+    xkb_state_update_key(keys_, code, down ? XKB_KEY_DOWN : XKB_KEY_UP);
+    const uint32_t after = xkb_state_serialize_mods(keys_, XKB_STATE_MODS_DEPRESSED);
+    masks_[0] = (masks_[0] & ~(before ^ after)) | (after & (before ^ after));
+    masks_[2] ^= locks ^ xkb_state_serialize_mods(keys_, XKB_STATE_MODS_LOCKED);
+    ApplyMasks();
+  }
+  bool ReleaseKey(Target* target, const Raw& raw, Result& result, uint32_t code) {
+    auto held = held_.extract(code);
+    if (held.empty()) return false;
+    auto& press = held.mapped();
+    if (press.in_keymap) ApplyKeyTransition(code, false);
+    if (raw.code == repeat_code_) CancelRepeat();
+    // Native retirement balances anything delivered to an old target. Never
+    // send the physical up (or repeat) through a replacement target.
+    if (!target || press.target.get() != target) return false;
+    Native value;
+    value.key = press.event;
+    value.key.type = KEYEVENT_KEYUP;
+    value.key.modifiers = Flags();
+    value.key.is_system_key = (value.key.modifiers & EVENTFLAG_ALT_DOWN) != 0;
+    return result.Send(*target, Command::kKey, value, raw);
+  }
   bool SendKey(Target* target, const Raw& raw, Result& result, bool repeated) {
     if (!effective_ || raw.code > KEY_MAX) return false;
     const uint32_t code = raw.code + 8;
+    if (!raw.down) return ReleaseKey(target, raw, result, code);
     auto* map = xkb_state_get_keymap(effective_);
     if (!xkb_keymap_key_get_name(map, code)) return false;
     if (!repeated) {
-      auto held = held_.find(code);
-      if (raw.down == (held != held_.end())) return false;
-      const uint32_t before = xkb_state_serialize_mods(keys_, XKB_STATE_MODS_DEPRESSED);
-      const uint32_t locks = xkb_state_serialize_mods(keys_, XKB_STATE_MODS_LOCKED);
-      xkb_state_update_key(keys_, code, raw.down ? XKB_KEY_DOWN : XKB_KEY_UP);
-      const uint32_t after = xkb_state_serialize_mods(keys_, XKB_STATE_MODS_DEPRESSED);
-      masks_[0] = (masks_[0] & ~(before ^ after)) | (after & (before ^ after));
-      masks_[2] ^= locks ^ xkb_state_serialize_mods(keys_, XKB_STATE_MODS_LOCKED);
-      ApplyMasks();
-      if (raw.down) held_.emplace(code, target);
-      else {
-        const bool same = held->second.get() == target;
-        held_.erase(held);
-        if (raw.code == repeat_code_) CancelRepeat();
-        if (!same) return false;
-      }
+      if (held_.contains(code)) return false;
+      ApplyKeyTransition(code, true);
     }
-    if (!target) return false;
     const auto layout = xkb_state_key_get_layout(effective_, code);
     const xkb_keysym_t* syms = nullptr;
     const auto symbol = xkb_keymap_key_get_syms_by_level(map, code, layout, 0, &syms) == 1 ?
@@ -445,19 +530,21 @@ class Seat final : public AlloyInputSeat {
     const auto text = xkb_state_key_get_utf32(effective_, code);
     const auto plain = xkb_keysym_to_utf32(symbol);
     Native value;
-    value.key.type = raw.down ? KEYEVENT_RAWKEYDOWN : KEYEVENT_KEYUP;
+    value.key.type = KEYEVENT_RAWKEYDOWN;
     value.key.native_key_code = code;
     value.key.windows_key_code = VirtualKey(symbol);
     value.key.modifiers = Flags() | (repeated ? EVENTFLAG_IS_REPEAT : 0);
     value.key.character = text <= 0xffff ? text : 0;
     value.key.unmodified_character = plain <= 0xffff ? plain : 0;
     value.key.is_system_key = (value.key.modifiers & EVENTFLAG_ALT_DOWN) != 0;
+    if (!repeated) held_.emplace(code, Press{target, value.key});
+    if (!target) return false;
     if (!result.Send(*target, Command::kKey, value, raw)) return false;
-    if (raw.down && !repeated && rate_ && xkb_keymap_key_repeats(map, code)) {
+    if (!repeated && rate_ && xkb_keymap_key_repeats(map, code)) {
       repeat_code_ = raw.code; repeat_source_ = raw.source; repeat_target_ = target;
       deadline_ = Schedule(raw.time, uint64_t(delay_) * 1000);
     }
-    if (raw.down && (text >= 32 || text == '\r') && text != 127 &&
+    if ((text >= 32 || text == '\r') && text != 127 &&
         !(value.key.modifiers & (EVENTFLAG_CONTROL_DOWN | EVENTFLAG_COMMAND_DOWN))) {
       value.key.type = KEYEVENT_CHAR;
       auto send = [&](uint16_t unit) {
@@ -474,8 +561,10 @@ class Seat final : public AlloyInputSeat {
   xkb_state* keys_ = nullptr;
   xkb_state* effective_ = nullptr;
   std::array<uint32_t, 4> masks_{};
-  std::map<uint32_t, CefRefPtr<Target>> held_;
+  struct Press { CefRefPtr<Target> target; CefKeyEvent event; bool in_keymap = true; };
+  std::map<uint32_t, Press> held_;
   CefRefPtr<Target> capture_, axis_target_, repeat_target_;
+  alloy::guest::stream::ClickSequence clicks_;
   uint32_t buttons_ = 0, repeat_code_ = 0;
   int axis_source_ = 4, rate_ = 0, delay_ = 0;
   std::array<double, 2> remainder_{};
@@ -491,7 +580,12 @@ CefRefPtr<AlloyInputTarget> AlloyCreateBrowserInputTarget(CefRefPtr<CefBrowserHo
                                                         const CefRect& surface) {
   if (!CEF_CURRENTLY_ON_UIT() || !host || !host->IsWindowRenderingDisabled() ||
       surface.width <= 0 || surface.height <= 0) return nullptr;
-  return new Target(std::move(host), surface);
+  auto browser = host->GetBrowser();
+  if (!browser || !browser->IsValid()) return nullptr;
+  auto input = RegularInputOwner::Get(browser);
+  auto key = BindNativeKey(browser);
+  if (!input || !key) return nullptr;
+  return new Target(std::move(host), surface, input, std::move(key));
 }
 CefRefPtr<AlloyInputTarget> AlloyCreateGuestInputTarget(CefRefPtr<AlloyGuestStream> stream,
                                                         CefRefPtr<AlloyGuestFrame> frame) {

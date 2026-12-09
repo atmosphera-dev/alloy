@@ -203,6 +203,69 @@ TEST(GuestNativeInput, MouseCaptureClearsBeforeNativeReentryAndHasOneEnding) {
   }
 }
 
+TEST(GuestNativeInput, HeldKeyEndsOnceOnItsOriginalTargetBeforeEpochReuse) {
+  for (bool release_first : {false, true}) {
+    SCOPED_TRACE(release_first);
+    auto referee = std::make_shared<ViewReferee>(kOwner.view);
+    Input input(referee);
+    std::vector<std::pair<std::string, cef_key_event_type_t>> delivered;
+    CefKeyEvent event;
+    event.type = KEYEVENT_RAWKEYDOWN;
+    event.native_key_code = 25;
+    event.windows_key_code = 'W';
+    auto send = [&](const char* target, const CefKeyEvent& key) {
+      delivered.emplace_back(target, key.type);
+      EXPECT_EQ(25, key.native_key_code);
+      EXPECT_EQ('W', key.windows_key_code);
+    };
+    auto original = [&](const CefKeyEvent& key) { send("original", key); };
+    auto replacement = [&](const CefKeyEvent& key) { send("replacement", key); };
+    input.DispatchKey(kOwner, 5, "original", event, original);
+    event.type = KEYEVENT_KEYUP;
+    if (release_first)
+      input.DispatchKey(kOwner, 5, "original", event, original);
+    referee->Advance(kOwner, 6);
+    input.DispatchKey(kOwner, 6, "replacement", event, replacement);
+    EXPECT_EQ((std::vector<std::pair<std::string, cef_key_event_type_t>>{
+                  {"original", KEYEVENT_RAWKEYDOWN}, {"original", KEYEVENT_KEYUP}}), delivered);
+    event.type = KEYEVENT_RAWKEYDOWN;
+    input.DispatchKey(kOwner, 6, "replacement", event, replacement);
+    referee->BeginClose();
+    ASSERT_EQ(4u, delivered.size());
+    EXPECT_EQ(std::make_pair(std::string("replacement"), KEYEVENT_KEYUP), delivered.back());
+  }
+}
+
+TEST(GuestNativeInput, RetiringTargetLeavesOtherTargetHoldsActive) {
+  auto referee = std::make_shared<ViewReferee>(kOwner.view);
+  Input input(referee);
+  std::vector<std::string> endings;
+  auto unexpected_loss = [] { ADD_FAILURE() << "unexpected capture loss"; };
+  auto original = [&](const CefKeyEvent& event) {
+    if (event.type == KEYEVENT_KEYUP) endings.push_back("original-key");
+  };
+  auto survivor = [&](const CefKeyEvent& event) {
+    if (event.type == KEYEVENT_KEYUP) endings.push_back("survivor-key");
+  };
+  auto lost = [&] {
+    endings.push_back("original-capture");
+    input.RetireTarget("original", unexpected_loss);
+  };
+  CefKeyEvent event;
+  event.native_key_code = 25;
+  event.type = KEYEVENT_RAWKEYDOWN;
+  input.DispatchKey(kOwner, 5, "original", event, original);
+  input.DispatchKey(kOwner, 5, "survivor", event, survivor);
+  input.DispatchButton(kOwner, 5, MBT_LEFT, "original", false, lost);
+  input.RetireTarget("original", unexpected_loss);
+  EXPECT_EQ((std::vector<std::string>{"original-key", "original-capture"}), endings);
+  event.type = KEYEVENT_KEYUP;
+  input.DispatchKey(kOwner, 5, "original", event, original);
+  input.DispatchKey(kOwner, 5, "survivor", event, survivor);
+  referee->BeginClose();
+  EXPECT_EQ((std::vector<std::string>{"original-key", "original-capture", "survivor-key"}), endings);
+}
+
 TEST(GuestStreamClient, ReadyTimingDrainsBeforeGeometryAndLateTimingCannotFollow) {
   StreamFixture f;
   CefRefPtr<Handler> handler = new Handler;

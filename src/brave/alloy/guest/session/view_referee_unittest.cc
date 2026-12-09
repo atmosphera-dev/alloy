@@ -11,7 +11,7 @@ constexpr ViewReferee::Kind kKinds[] = {
     ViewReferee::Kind::kInteraction, ViewReferee::Kind::kHeldTouch,
     ViewReferee::Kind::kMouseCapture, ViewReferee::Kind::kPublication,
     ViewReferee::Kind::kFrame, ViewReferee::Kind::kLease,
-    ViewReferee::Kind::kTiming, ViewReferee::Kind::kCpuObservation};
+    ViewReferee::Kind::kTiming, ViewReferee::Kind::kCpuObservation, ViewReferee::Kind::kHeldKey};
 using Outcome = ViewReferee::Outcome;
 
 TEST(GuestViewReferee, BufferedClaimOwnsAllTerminalData) {

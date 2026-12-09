@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include "brave/alloy/guest/stream/click_sequence.h"
 #include "brave/alloy/guest/stream/frame_pool.h"
 #include "brave/alloy/guest/stream/resource_lane.h"
 #include "brave/alloy/guest/session/extensions.h"
@@ -22,7 +23,34 @@ namespace alloy::guest::stream {
 namespace {
 constexpr Owner kOwner{1, 2, 3, 4};
 constexpr std::array<uint8_t, 16> kPixels = {1, 2, 3, 255, 4, 5, 6, 255,
-                                           7, 8, 9, 255, 10, 11, 12, 255};
+                                            7, 8, 9, 255, 10, 11, 12, 255};
+TEST(GuestSharedClick, CountsMatchOnDownAndUpAndSaturateAtThree) {
+  ClickSequence clicks;
+  constexpr uint64_t kStart = 1000000;
+  for (int press = 1; press <= 4; ++press) {
+    const uint64_t time = kStart + press * 100;
+    EXPECT_EQ(std::min(press, 3), clicks.Button(1, 0, 10, 10, time, true));
+    EXPECT_EQ(std::min(press, 3), clicks.Button(1, 0, 90, 90, time + 1, false));
+  }
+}
+
+TEST(GuestSharedClick, WrongTargetButtonPointOrTimeStartsAnotherSequence) {
+  ClickSequence clicks;
+  EXPECT_EQ(1, clicks.Button(1, 0, 10, 10, 1000000, true));
+  EXPECT_EQ(1, clicks.Button(1, 0, 10, 10, 1000001, false));
+  EXPECT_EQ(2, clicks.Button(1, 0, 12, 8, 1500000, true));
+  EXPECT_EQ(1, clicks.Button(1, 1, 12, 8, 1500001, true));
+  EXPECT_EQ(2, clicks.Button(1, 0, 12, 8, 1500002, false));
+  EXPECT_EQ(1, clicks.Button(1, 1, 12, 8, 1500003, false));
+  EXPECT_EQ(1, clicks.Button(2, 1, 12, 8, 1500004, true));
+  EXPECT_EQ(1, clicks.Button(2, 1, 12, 8, 1500005, false));
+  EXPECT_EQ(1, clicks.Button(2, 1, 12, 11, 1500006, true));
+  EXPECT_EQ(1, clicks.Button(2, 1, 12, 11, 1500007, false));
+  EXPECT_EQ(1, clicks.Button(2, 1, 12, 11, 2000007, true));
+  EXPECT_EQ(1, clicks.Button(2, 1, 12, 11, 2000008, false));
+  EXPECT_EQ(1, clicks.Button(2, 1, 12, 11, 2000006, true));
+}
+
 struct Pair {
   Pair() { EXPECT_EQ(0, socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds)); }
   ~Pair() { close(fds[0]); close(fds[1]); }

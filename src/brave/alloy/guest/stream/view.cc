@@ -3,6 +3,7 @@
 #include "brave/alloy/guest/stream/view.h"
 #include "brave/alloy/guest/media/reference_time_bridge.h"
 #include "brave/alloy/guest/stream/native_frame_clock.h"
+#include "brave/alloy/guest/stream/native_key_dispatch.h"
 #include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
 
 #include <cmath>
@@ -336,8 +337,9 @@ void View::Call(const Owner& owner, const std::string& operation,
       if (PackInteraction(value, &packed)) event(original, kInteractionOperation, std::move(packed));
       reply(ProviderResult::kOk, {});
     };
+    auto send_key = input.kind == "key" && browser_ ? BindNativeKey(browser_) : Input::SendKey{};
     input_.Dispatch(owner, generation_, rect(), popup_visible_, popup_, browser_, document_ready,
-                    std::move(input), clock_, std::move(receipt), std::move(check));
+                    std::move(input), clock_, std::move(receipt), std::move(check), std::move(send_key));
     return;
   } else if (operation == "presentation-timing") {
     uint64_t timing[10] = {};

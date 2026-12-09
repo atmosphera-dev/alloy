@@ -392,6 +392,54 @@ def sway_command(env, command):
     assert all(row['success'] for row in value), value
 
 
+def events_after(fixture, path, sequence):
+    return [row for row in fixture.events(path) if row['seq'] > sequence and row.get('trusted')]
+
+
+def input_event(fixture, path, case, sequence, kind, **fields):
+    return wait(lambda: next((row for row in events_after(fixture, path, sequence)
+                              if row['type'] == kind and all(row.get(key) == value
+                              for key, value in fields.items())), None), case)
+
+
+def await_input_target(seat, fixture, path, case, sequence, x, y):
+    def moved():
+        seat.point(x, y)
+        seat.point(x + 2, y)
+        return any(row['type'] == 'pointermove' for row in events_after(fixture, path, sequence))
+
+    wait(moved, case)
+
+
+def check_click_counts(seat, ready, fixture, path, case):
+    x, y, width, height = ready['field']
+    vw, vh = ready['size']
+    seat.point((x + width / 2) * 960 / vw, (y + height / 2) * 540 / vh)
+    sequence = max(r['seq'] for r in fixture.events(path))
+    seat.button(1, 0, 1, 0)
+    wait(lambda: sum(r['type'] == 'click' for r in events_after(fixture, path, sequence)) >= 2, case)
+    # A following trusted keyup is a renderer ordering barrier for the clicks.
+    seat.key(59, 1)
+    seat.key(59, 0)
+    input_event(fixture, path, case, sequence, 'keyup', code='F1')
+    rows = events_after(fixture, path, sequence)
+    return ([r['detail'] for r in rows if r['type'] == 'click'] == [1, 2] and
+            [r['detail'] for r in rows if r['type'] == 'dblclick'] == [2])
+
+
+def check_held_key(seat, fixture, path, case, change, *, code=17, physical='KeyW'):
+    sequence = max(r['seq'] for r in fixture.events(path))
+    seat.key(code, 1)
+    held = input_event(fixture, path, case, sequence, 'keydown', code=physical, repeat=False)
+    change(held)
+    seat.key(code, 0)
+    seat.key(59, 1)
+    seat.key(59, 0)
+    barrier = input_event(fixture, path, case, held['seq'], 'keyup', code='F1')
+    return [r['key'] for r in events_after(fixture, path, held['seq'])
+            if r['seq'] < barrier['seq'] and r['type'] == 'keyup' and r['code'] == physical] == [held['key']]
+
+
 def regular_retirement(seat, ready, env, fixture, path, case):
     # The regular adapter retires the presented target when the toplevel owner
     # asks for a different view size, even while Wayland still owns the grab.
@@ -404,9 +452,13 @@ def regular_retirement(seat, ready, env, fixture, path, case):
     seat.point(px + 2, py)
     held = wait(lambda: next((r for r in fixture.events(path) if r['type'] == 'gotpointercapture'
                              and r['target'] == 'letters' and r['seq'] > sequence), None), case)
-    sway_command(env, '[app_id="alloy-m4-reference"] floating enable, resize set 850 480')
-    wait(lambda: next((r for r in fixture.events(path) if r['type'] == 'resized' and
-                       r['seq'] > held['seq'] and r['size'] == [1700, 960]), None), case)
+    def resize(_):
+        sway_command(env, '[app_id="alloy-m4-reference"] floating enable, resize set 850 480')
+        resized = wait(lambda: next((r for r in fixture.events(path) if r['type'] == 'resized' and
+                                     r['seq'] > held['seq'] and r['size'] == [1700, 960]), None), case)
+        await_input_target(seat, fixture, path, case, resized['seq'], 500, 200)
+
+    balanced = check_held_key(seat, fixture, path, case, resize)
     time.sleep(.4)
     seat.point(px + 3, py)
     seat.button(0)
@@ -415,6 +467,7 @@ def regular_retirement(seat, ready, env, fixture, path, case):
     assert not any(r['type'] == 'pointerup' for r in rows), rows
     assert any(r['type'] == 'pointermove' and r['buttons'] == 0 for r in rows), rows
     assert sum(r['type'] == 'lostpointercapture' for r in rows) <= 1, rows
+    return balanced
 
 
 def run_layout(bundle, guest_out, regular, fixture_path, output, layout, fault_mode=None):
@@ -531,8 +584,28 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
                 clipboard_failures = action.result()
         else:
             clipboard_failures = perform(seat, ready, layout, env, fixture, path, case, clipboard)
+        parity_failures = check_input(fixture.events(path), layout) if not fault_mode else []
+        if not fault_mode and not check_click_counts(seat, ready, fixture, path, case):
+            parity_failures.append('click-counts')
         if regular:
-            regular_retirement(seat, ready, env, fixture, path, case)
+            # The physical key (Y) translates differently in the two maps.
+            if not check_held_key(seat, fixture, path, case,
+                                  lambda _: seat.keyboard('de' if layout == 'us' else 'us'),
+                                  code=21, physical='KeyY'):
+                parity_failures.append('keymap-held-key')
+            if not regular_retirement(seat, ready, env, fixture, path, case):
+                parity_failures.append('regular-retirement-held-key')
+        elif guest_out and not fault_mode:
+            def resize_guest(held):
+                after = len(client.events)
+                client.command('configure 1600 900', 'configure-queued', lambda r: r['ok'])
+                client.wait('configured', lambda r: r['width'] == 1600 and r['height'] == 900, after=after)
+                resized = wait(lambda: next((r for r in fixture.events(path) if r['seq'] > held['seq'] and
+                                      r['type'] == 'resized' and r['size'] == [1600, 900]), None), case)
+                await_input_target(seat, fixture, path, case, resized['seq'], 500, 200)
+
+            if not check_held_key(seat, fixture, path, case, resize_guest):
+                parity_failures.append('guest-resize-held-key')
         if fault_mode:
             fault.closing.set()
         subprocess.run(['swaymsg', '[app_id="alloy-m4-reference"]', 'kill'],
@@ -557,7 +630,7 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
         if bundle:
             for name in ('consumer.log', 'summary.json'):
                 (output / name).write_bytes((result / name).read_bytes())
-        return (check_input(fixture.events(path), layout) if not fault_mode else []) + clipboard_failures
+        return parity_failures + clipboard_failures
 
 
 def main():

@@ -11,6 +11,18 @@
 
 namespace alloy::reference {
 namespace {
+TEST(GuestReferenceWayland, PendingRepaintRequiresReleasedSlotForBothSourceKinds) {
+  WindowPicture picture;
+  for (bool native : {false, true}) {
+    picture.gpu = native ? std::make_shared<WindowGpuPicture>() : nullptr;
+    EXPECT_FALSE(CanSubmitWindowPicture(true, false, true, &picture, true, false));
+    EXPECT_TRUE(CanSubmitWindowPicture(true, false, true, &picture, true, true));
+    EXPECT_FALSE(CanSubmitWindowPicture(true, false, true, &picture, false, true));
+    EXPECT_FALSE(CanSubmitWindowPicture(true, true, true, &picture, true, true));
+    EXPECT_TRUE(CanSubmitWindowPicture(false, false, true, &picture, true, false));
+  }
+}
+
 TEST(GuestReferenceWayland, PendingAcquireFenceCannotHideConfigureTimeout) {
   // A connected but silent compositor keeps Run in startup. No real display
   // or GPU is needed to exercise the pending acquire path on the client.

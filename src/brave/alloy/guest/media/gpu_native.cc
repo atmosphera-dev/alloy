@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/media/gpu_types.h"
+#include "brave/alloy/guest/media/gpu_copy_drain.h"
 #include <array>
 #include <climits>
 #include <cstring>
@@ -157,7 +158,7 @@ class Native final : public GpuCopier {
     glFlush_();
     owned.acquire.reset(eglDupNativeFenceFDANDROID_(display_, sync));
     eglDestroySyncKHR_(display_, sync);
-    glFinish_();
+    current.Drain();
     if (!owned.acquire.is_valid() || glGetError_() != GL_NO_ERROR ||
         fcntl(owned.acquire.get(), F_SETFD, FD_CLOEXEC)) return false;
     *output = std::move(owned); return true;
@@ -168,15 +169,17 @@ class Native final : public GpuCopier {
         context(api.eglGetCurrentContext_()), draw(api.eglGetCurrentSurface_(EGL_DRAW)),
         read(api.eglGetCurrentSurface_(EGL_READ)), previous_api(api.eglQueryAPI_()),
         valid(api.eglBindAPI_(EGL_OPENGL_ES_API) && api.eglMakeCurrent_(api.display_, EGL_NO_SURFACE, EGL_NO_SURFACE, api.context_)) {}
+    void Drain() { drain.Drain(api.glFinish_); }
     ~Current() {
       if (valid) {
-        api.glFinish_();
+        Drain();
         api.eglMakeCurrent_(api.display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
       }
       api.eglBindAPI_(previous_api);
       if (display != EGL_NO_DISPLAY) api.eglMakeCurrent_(display, draw, read, context);
     }
     Native& api; EGLDisplay display; EGLContext context; EGLSurface draw, read; EGLenum previous_api; bool valid;
+    GpuCopyDrain drain;
   };
   struct Image {
     explicit Image(Native& value) : api(value) {}

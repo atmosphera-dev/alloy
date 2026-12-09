@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/media/gpu_types.h"
+#include "brave/alloy/guest/media/gpu_copy_drain.h"
 
 #include <cerrno>
 #include <cstdlib>
@@ -48,6 +49,20 @@ extern "C" void* __wrap_dlsym(void* handle, const char* symbol) {
 
 namespace alloy::guest::media {
 namespace {
+TEST(GuestGpuNativeFault, ExplicitAndCleanupDrainFinishOnlyOnce) {
+  GpuCopyDrain copy;
+  int finishes = 0;
+  const auto finish = [&] { ++finishes; };
+  copy.Drain(finish);
+  EXPECT_EQ(1, finishes);
+  copy.Drain(finish);
+  EXPECT_EQ(1, finishes);
+
+  GpuCopyDrain early_exit;
+  early_exit.Drain(finish);
+  EXPECT_EQ(2, finishes);
+}
+
 TEST(GuestGpuNativeFault, AllocatorReceivesExactOpenRenderDeviceBeforeFailure) {
   const char* path = std::getenv("ALLOY_TEST_RENDER_NODE");
   if (!path) GTEST_SKIP() << "Set ALLOY_TEST_RENDER_NODE to an accessible render device.";

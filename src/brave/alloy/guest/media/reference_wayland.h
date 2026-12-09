@@ -64,6 +64,12 @@ struct WindowPresentation {
   uint64_t output_epoch = 0;
   bool source_update = false, stable = false;
 };
+inline bool CanSubmitWindowPicture(bool pacing_pending, bool source_latch_pending,
+                                   bool configured, const WindowPicture* picture,
+                                   bool source_changed, bool released_buffer) {
+  return !source_latch_pending && configured && picture &&
+      (!pacing_pending || (source_changed && released_buffer));
+}
 // References are the displayed view, not the compositor's window geometry.
 struct WindowInput {
   enum Kind { kMove, kEnter, kLeave, kButton, kWheel, kFocus, kKeymap, kKey,

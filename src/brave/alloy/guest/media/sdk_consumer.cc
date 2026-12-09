@@ -6,6 +6,7 @@
 #include "include/cef_parser.h"
 #include "brave/alloy/guest/media/reference_player.h"
 #include "brave/alloy/guest/media/reference_clipboard.h"
+#include "brave/alloy/guest/media/reference_commands.h"
 #include "brave/alloy/guest/media/reference_input.h"
 #include <cairo/cairo.h>
 #include <linux/input-event-codes.h>
@@ -49,6 +50,7 @@ uint64_t Hash(const void* data, size_t bytes) {
   return hash;
 }
 using alloy::reference::InteractiveWindow;
+using alloy::reference::ReadNumericOperands;
 using alloy::reference::WindowInput;
 void DrawClickTiming(void* data, int width, int height, const std::string& text) {
   auto* surface = cairo_image_surface_create_for_data(static_cast<unsigned char*>(data), CAIRO_FORMAT_RGB24,
@@ -333,7 +335,6 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
           return id == last_dispatched_click_ ? last_dispatch_app_us_ : uint64_t{0};
         };
         window->draw = DrawClickTiming;
-        interactive_ = true;
       } else { input >> path >> delay_us; }
       alloy::reference::Player::Timing timing;
       if (native_timing_) timing = [this](alloy::reference::Player::PresentationTiming value) {
@@ -348,17 +349,21 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
             ",\"submitted_us\":" + std::to_string(value.submitted) + ",\"latched_us\":" + std::to_string(value.latched) +
             ",\"presented_us\":" + std::to_string(value.presented) + ",\"uncertainty_us\":" + std::to_string(value.uncertainty));
       };
-      bool ok = media && player_.Start(path, [media] { return media->GetAppTimeUs(); },
-          [](std::string name, std::string fields) { Event(name, fields); }, delay_us, wayland_window_,
-          std::move(timing), std::move(window));
+      const bool ok = alloy::reference::StartReportedPlayback(interactive_, interactive, [&] {
+        return media && player_.Start(path, [media] { return media->GetAppTimeUs(); },
+            [](std::string name, std::string fields) { Event(name, fields); }, delay_us, wayland_window_,
+            std::move(timing), std::move(window));
+      });
       if (ok) { player_started_ = true; media->SynchronizeClock(); }
       Event(interactive ? "interactive-ready" : "recording", ",\"ok\":" + std::string(ok ? "true" : "false"));
     } else if (command == "recorder-delay") {
-      unsigned value; input >> value;
+      unsigned value = 0;
+      if (!ReadNumericOperands(input, value)) { Event("invalid-command"); return true; }
       player_.RecorderDelay(value);
       Event("recorder-delay", ",\"milliseconds\":" + std::to_string(value));
     } else if (command == "configure") {
-      int width, height; input >> width >> height;
+      int width = 0, height = 0;
+      if (!ReadNumericOperands(input, width, height)) { Event("invalid-command"); return true; }
       Event("configure-queued", ",\"ok\":" + std::string(stream && stream->Configure(width, height, 1, 60) ? "true" : "false"));
     } else if (command == "retain-gpu") {
       std::string value; input >> value;
@@ -391,7 +396,8 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     } else if (command == "clock") {
       Event("clock-queued", ",\"ok\":" + std::string(media && media->SynchronizeClock() ? "true" : "false"));
     } else if (command == "click" || command == "right-click") {
-      int x, y; input >> x >> y;
+      int x = 0, y = 0;
+      if (!ReadNumericOperands(input, x, y)) { Event("invalid-command"); return true; }
       if (stream && media) {
         const auto capture = media->GetAppTimeUs();
         const int button = command == "right-click" ? 2 : 0;
@@ -401,7 +407,8 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
         Event("click-queued", ",\"id\":" + std::to_string(id) + ",\"capture_us\":" + std::to_string(capture));
       }
     } else if (command == "wheel") {
-      int x, y, dx, dy; input >> x >> y >> dx >> dy;
+      int x = 0, y = 0, dx = 0, dy = 0;
+      if (!ReadNumericOperands(input, x, y, dx, dy)) { Event("invalid-command"); return true; }
       if (stream && media) {
         const auto capture = media->GetAppTimeUs();
         const auto id = stream->SendWheel("app", document, geometry, 0, x, y, dx, dy, 0, capture);

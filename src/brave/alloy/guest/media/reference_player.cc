@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/media/reference_player.h"
+#include "brave/alloy/guest/media/reference_playback_queue.h"
 #include "brave/alloy/guest/media/reference_player_failure.h"
 #include "brave/alloy/guest/media/reference_player_io.h"
 #include "brave/alloy/guest/media/reference_timeline.h"
@@ -377,7 +378,14 @@ class Player::State {
     }
     previous = value;
     if (value.status == AudioDevice::Status::kOutputGone) {
-      if (!output_lost_.exchange(true))
+      std::deque<PlayPacket> retired;
+      bool first_loss;
+      {
+        std::lock_guard lock(mutex_);
+        first_loss = AbandonPlayback(output_lost_, play_audio_, retired);
+      }
+      retired.clear();
+      if (first_loss)
         report_("output-unavailable", ",\"app_us\":" + std::to_string(value.app_us) +
             ",\"operation\":\"" + value.operation + "\",\"error\":" + std::to_string(value.error));
       cv_.notify_all();
@@ -494,8 +502,9 @@ class Player::State {
       {
         std::unique_lock lock(mutex_);
         cv_.wait_for(lock, std::chrono::milliseconds(10), [this] {
-          return stopping_ || failed_ || !play_audio_.empty();
+          return stopping_ || failed_ || output_lost_ || !play_audio_.empty();
         });
+        if (output_lost_) break;
         if (!play_audio_.empty()) {
           auto* const head = play_audio_.front().packet.get();
           const bool same_lifetime = source_epoch == source_state_epoch_ && generation == head->GetGeneration() &&
@@ -507,6 +516,7 @@ class Player::State {
             const auto observation = device->Observe(now_, true);
             if (!AudioObservation(observation, false)) break;
             lock.lock();
+            if (output_lost_) break;  // The monitor may have retired the queue.
             if (observation.live_underflow && source_epoch == source_state_epoch_ && !source_stopped_ &&
                 !stopping_ && !failed_ && !output_lost_) {
               const auto& event = *observation.live_underflow;
@@ -556,11 +566,11 @@ class Player::State {
           // next sample on the device timeline, including underrun state. A
           // stopped stream's raw sink/read/write timing describes its queued
           // bytes; an interpolator frozen after underrun is not a running FIFO.
-           const uint64_t queued = before->QueuedUs();
+          const uint64_t queued = before->QueuedUs();
           std::unique_lock lock(mutex_);
-          if (failed_) break;
+          if (failed_ || output_lost_) break;
           if (!clock_ready_) {
-            cv_.wait(lock, [this] { return clock_ready_ || failed_ || stopping_; });
+            cv_.wait(lock, [this] { return clock_ready_ || failed_ || stopping_ || output_lost_; });
             if (!clock_ready_) break;
             continue;
           }
@@ -573,6 +583,7 @@ class Player::State {
         }
         if (failed_ || output_lost_) break;
       }
+      if (output_lost_) break;
       const auto write_started = now_();
       size_t submitted = 0;
       const bool written = device->Write(pcm, count * sizeof(float), live, &submitted);

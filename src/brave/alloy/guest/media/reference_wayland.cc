@@ -142,9 +142,10 @@ class WaylandWindow::State {
       // callback outstanding, but let the current source update that surface.
       const bool released_buffer = std::any_of(buffers_.begin(), buffers_.end(),
           [](const auto& buffer) { return !buffer->busy; });
-      if (!source_callback_ && configured_ && picture && (!callback_ ||
-          ((picture->gpu ? picture->gpu != submitted_gpu_ : picture->pixels != submitted_pixels_) &&
-           (picture->gpu || released_buffer)))) {
+      const bool source_changed = picture && (picture->gpu ? picture->gpu != submitted_gpu_ :
+                                                             picture->pixels != submitted_pixels_);
+      if (CanSubmitWindowPicture(callback_, source_callback_, configured_, picture.get(),
+                                 source_changed, released_buffer)) {
         if (!Submit(std::move(picture))) { failed_ = true; break; }
       }
     }

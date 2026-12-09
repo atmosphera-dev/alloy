@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/media/audio_output.h"
 #include "brave/alloy/guest/media/pcm_ring.h"
+#include "brave/alloy/guest/media/reference_commands.h"
+#include "brave/alloy/guest/media/reference_playback_queue.h"
 #include "brave/alloy/guest/media/reference_picture_admission.h"
 #include "brave/alloy/guest/media/reference_player_failure.h"
 #include "brave/alloy/guest/media/reference_player_io.h"
@@ -14,6 +16,7 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <future>
+#include <sstream>
 #include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
@@ -29,6 +32,48 @@
 #include "testing/gtest/include/gtest/gtest.h"
 namespace alloy::guest::media {
 namespace {
+TEST(GuestReferenceCommands, NumericCommandsRequireEveryOperand) {
+  unsigned delay = 0;
+  int x = 0, y = 0, dx = 0, dy = 0;
+  std::istringstream no_delay(""), no_height("640"), bad_click("10 x"),
+      short_wheel("10 20 -2"), valid_wheel("10 20 -2 3 ");
+  EXPECT_FALSE(reference::ReadNumericOperands(no_delay, delay));
+  EXPECT_FALSE(reference::ReadNumericOperands(no_height, x, y));
+  EXPECT_FALSE(reference::ReadNumericOperands(bad_click, x, y));
+  EXPECT_FALSE(reference::ReadNumericOperands(short_wheel, x, y, dx, dy));
+  EXPECT_TRUE(reference::ReadNumericOperands(valid_wheel, x, y, dx, dy));
+  EXPECT_EQ(-2, dx);
+  EXPECT_EQ(3, dy);
+}
+
+TEST(GuestReferenceCommands, FailedInteractiveStartDoesNotMuteSubsequentRecording) {
+  std::atomic<bool> interactive{false};
+  EXPECT_FALSE(reference::StartReportedPlayback(interactive, true, [] { return false; }));
+  EXPECT_TRUE(reference::StartReportedPlayback(interactive, false, [&] {
+    EXPECT_FALSE(interactive.load());
+    return true;
+  }));
+  EXPECT_FALSE(interactive.load());
+  EXPECT_TRUE(reference::StartReportedPlayback(interactive, true, [] { return true; }));
+  EXPECT_TRUE(interactive.load());
+}
+
+TEST(GuestReferenceAudio, OutputLossReleasesPlaybackOnlyCredits) {
+  auto recorder_packet = std::make_shared<int>(1);
+  auto playback_only_packet = std::make_shared<int>(2);
+  const std::weak_ptr<int> playback_credit = playback_only_packet;
+  std::deque playback{recorder_packet, std::move(playback_only_packet)};
+  std::deque<std::shared_ptr<int>> retired;
+  std::atomic<bool> output_lost{false};
+  EXPECT_TRUE(reference::AbandonPlayback(output_lost, playback, retired));
+  EXPECT_TRUE(output_lost.load());
+  EXPECT_TRUE(playback.empty());
+  retired.clear();
+  EXPECT_TRUE(playback_credit.expired());
+  EXPECT_EQ(1L, recorder_packet.use_count());
+  EXPECT_FALSE(reference::AbandonPlayback(output_lost, playback, retired));
+}
+
 TEST(GuestReferencePicture, RecorderOverflowStillAdmitsNativeIdentityReadback) {
   reference::PictureAdmission admission;
   for (size_t i = 0; i < admission.kRecorderCapacity; ++i)

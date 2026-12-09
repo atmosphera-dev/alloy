@@ -2,6 +2,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/session/view_referee.h"
 
+#include <cerrno>
+#include <fcntl.h>
+#include <poll.h>
+#include <unistd.h>
+
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace alloy::guest {
@@ -13,6 +18,57 @@ constexpr ViewReferee::Kind kKinds[] = {
     ViewReferee::Kind::kFrame, ViewReferee::Kind::kLease,
     ViewReferee::Kind::kTiming, ViewReferee::Kind::kCpuObservation, ViewReferee::Kind::kHeldKey};
 using Outcome = ViewReferee::Outcome;
+
+TEST(GuestViewReferee, FailedInputGateRefusesViewAdmission) {
+  ViewReferee referee(kOwner.view);
+  EXPECT_FALSE(referee.OpenInputGate([](int*, int) {
+    errno = EMFILE;
+    return -1;
+  }));
+  EXPECT_FALSE(referee.InputGuard());
+}
+
+TEST(GuestViewReferee, AttachedPopupWaitsForCurrentCpuReadback) {
+  ViewReferee referee(kOwner.view, /*pending_popup=*/true);
+  constexpr uint64_t generation = 5, epoch = 6, token = 7;
+  referee.ArmCpu(kOwner, generation, epoch);
+  EXPECT_TRUE(referee.AwaitingPopupAttachment());
+  EXPECT_TRUE(referee.CpuBarrierSatisfied(kOwner, generation, epoch, true));
+  ASSERT_TRUE(referee.AttachPopup());
+  EXPECT_FALSE(referee.AwaitingPopupAttachment());
+  EXPECT_FALSE(referee.AttachPopup());
+  EXPECT_TRUE(referee.CpuBarrierSatisfied(kOwner, generation, epoch, false));
+  EXPECT_FALSE(referee.CpuBarrierSatisfied(kOwner, generation, epoch, true));
+  ASSERT_TRUE(referee.CpuPicture(kOwner, generation, epoch, token));
+  EXPECT_FALSE(referee.CpuBarrierSatisfied(kOwner, generation, epoch, true));
+  EXPECT_FALSE(referee.ObserveCpu(kOwner, generation, epoch - 1, token));
+  ASSERT_TRUE(referee.ObserveCpu(kOwner, generation, epoch, token));
+  EXPECT_TRUE(referee.CpuBarrierSatisfied(kOwner, generation, epoch, true));
+  EXPECT_FALSE(referee.CpuBarrierSatisfied(kOwner, generation, epoch + 1, true));
+  referee.BeginClose();
+  EXPECT_TRUE(referee.CpuBarrierSatisfied(kOwner, generation, epoch + 1, true));
+}
+
+TEST(GuestViewReferee, RevocationSignalsReaderWhileAnotherWriterIsOpen) {
+  base::ScopedFD other_writer;
+  ViewReferee referee(kOwner.view);
+  ASSERT_TRUE(referee.OpenInputGate([&](int* ends, int flags) {
+    if (pipe2(ends, flags) != 0) return -1;
+    other_writer.reset(fcntl(ends[1], F_DUPFD_CLOEXEC, 0));
+    return 0;
+  }));
+  ASSERT_TRUE(other_writer.is_valid());
+  auto reader = referee.InputGuard();
+  ASSERT_TRUE(reader);
+  pollfd check{reader->get(), POLLIN, 0};
+  EXPECT_EQ(0, poll(&check, 1, 0));
+  referee.RevokeInputGate();
+  EXPECT_FALSE(referee.InputGuard());
+  EXPECT_FALSE(referee.OpenInputGate());
+  EXPECT_EQ(1, poll(&check, 1, 0));
+  EXPECT_TRUE(check.revents & POLLIN);
+  EXPECT_FALSE(check.revents & POLLHUP);
+}
 
 TEST(GuestViewReferee, BufferedClaimOwnsAllTerminalData) {
   ViewReferee referee(kOwner.view);

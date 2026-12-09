@@ -165,9 +165,9 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
          command.operation != "@release"))
       return false;
     if (IsViewWork(command.feature, command.operation)) {
-      auto gate = view_gates.find(command.view);
-      if (gate == view_gates.end()) return false;
-      command.view_guard = gate->second.read;
+      auto referee = referees.find(command.view);
+      if (referee == referees.end() || !(command.view_guard = referee->second->InputGuard()))
+        return false;
     }
     commands.push_back(std::move(command));
     WakeCallback()();
@@ -215,7 +215,7 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
       return;
     closing = true;
     state = "CLOSING";
-    view_gates.clear();
+    RevokeViewInputLocked();
     // No browser was admitted yet: cancellation must also reach a stopped init
     // or probe, rather than depending on either process servicing socket EOF.
     if (admission != Admission::kAdmitted) ForceCustodyLocked();
@@ -229,7 +229,7 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     terminated = true;
     closing = true;
     state = "CLOSING";
-    view_gates.clear();
+    RevokeViewInputLocked();
     // The custody owner disconnects and forces independently of callbacks.
     ForceCustodyLocked();
   }
@@ -239,6 +239,9 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
       ssize_t result;
       do { result = write(fd, &one, sizeof(one)); } while (result < 0 && errno == EINTR);
     };
+  }
+  void RevokeViewInputLocked() {
+    for (const auto& [id, referee] : referees) referee->RevokeInputGate();
   }
   void ForceCustodyLocked() {
     bool pending = admission != Admission::kAdmitted;
@@ -394,20 +397,20 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     std::lock_guard guard(mutex);
     auto referee = referees.find(view);
     auto next = referee == referees.end() ? std::nullopt : referee->second->NextInteraction();
-    auto gate = view_gates.find(view);
     if (closing || state != "ACTIVE" || original.view != view || closing_views.contains(view) ||
         !extension_owners.contains(view) || !next ||
-        (operation != kGuardedPublicationOperation && Revoked(revocation)) ||
-        (IsViewWork(feature, operation) && gate == view_gates.end())) return 0;
+        (operation != kGuardedPublicationOperation && Revoked(revocation))) return 0;
+    Command command;
+    if (IsViewWork(feature, operation) && !(command.view_guard = referee->second->InputGuard()))
+      return 0;
     input.id = *next;
     std::string payload, envelope;
     if (!stream::FitsInteraction(input) || !stream::PackInteraction(input, &payload) ||
         !PackExtension({feature, std::numeric_limits<uint64_t>::max(), operation, payload}, &envelope)) return 0;
-    Command command; command.kind = Message::kExtensionCall;
+    command.kind = Message::kExtensionCall;
     command.view = view; command.feature = feature; command.operation = std::move(operation);
     command.payload = std::move(payload); command.original_owner = original;
     command.revocation = std::move(revocation);
-    if (IsViewWork(feature, command.operation)) command.view_guard = gate->second.read;
     std::weak_ptr<ClientCore> weak = shared_from_this();
     command.completion = [weak, view, id = input.id](ProviderResult result, uint64_t time, std::string) {
       if (auto core = weak.lock()) core->FinishInteraction(view, id, result, time);
@@ -457,17 +460,20 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     }
     referee->CompleteInteraction(id, result, time, current);
   }
-  void ExtensionOwner(Owner owner, bool new_view = false) {
+  bool PublishExtensionOwner(Owner owner) {
+    std::lock_guard guard(mutex);
+    if (closing || referees.contains(owner.view)) return false;
+    auto referee = std::make_shared<ViewReferee>(owner.view);
+    if (!referee->OpenInputGate()) return false;
+    referees.emplace(owner.view, std::move(referee));
+    extension_owners.emplace(owner.view, owner);
+    return true;
+  }
+  void ExtensionOwner(Owner owner) {
     std::vector<std::shared_ptr<ExtensionSink>> notify;
     {
       std::lock_guard guard(mutex);
-      if (new_view) {
-        referees.try_emplace(owner.view, std::make_shared<ViewReferee>(owner.view));
-        int pipe[2];
-        if (pipe2(pipe, O_CLOEXEC | O_NONBLOCK) == 0)
-          view_gates.try_emplace(owner.view, ViewGate{
-              std::make_shared<const base::ScopedFD>(pipe[0]), base::ScopedFD(pipe[1])});
-      } else if (!extension_owners.contains(owner.view) || closing_views.contains(owner.view)) {
+      if (!extension_owners.contains(owner.view) || closing_views.contains(owner.view)) {
         return;  // A received generation never reopens an app-retired view.
       }
       extension_owners[owner.view] = owner;
@@ -485,11 +491,13 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     std::shared_ptr<ViewReferee> referee;
     {
       std::lock_guard guard(mutex);
-      view_gates.erase(view);
       if (!extension_owners.contains(view)) return;
       if (!closing_views.insert(view).second && draining) return;
       auto found = referees.find(view);
-      if (found != referees.end()) referee = found->second;
+      if (found != referees.end()) {
+        referee = found->second;
+        referee->RevokeInputGate();
+      }
     }
     // Keep the original receiver published until all referee effects have
     // enqueued their receipts, including when a receipt requests close.
@@ -537,11 +545,6 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     for (const auto& sink : retired) sink->Wait();
   }
   const int wake;
-  struct ViewGate {
-    std::shared_ptr<const base::ScopedFD> read;
-    base::ScopedFD write;
-  };
-  std::map<uint64_t, ViewGate> view_gates;
   std::set<uint64_t> closing_views;
   std::mutex mutex;
   std::string state = "STARTING";
@@ -749,11 +752,11 @@ class SessionImpl final : public AlloyGuestSession {
       for (size_t i = 0; i < 4; ++i) if (!ParseUnsigned(fields[i], &values[i])) return false;
       Owner opener{values[0], values[1], values[2], values[3]};
       if (!session->ObserveNativeView(envelope.owner)) return false;
-      ViewEntry entry{new ViewImpl(envelope.owner.view, core_), nullptr, false,
-                       std::make_pair(opener.view, offer.feature)};
+      ViewEntry entry{new ViewImpl(envelope.owner.view, core_), nullptr, false};
+      const bool admitted = core_->PublishExtensionOwner(envelope.owner);
+      if (admitted) entry.offer_parent = std::make_pair(opener.view, offer.feature);
       views_.emplace(envelope.owner.view, std::move(entry));
-      core_->ExtensionOwner(envelope.owner, true);
-      auto sink = session->Owns(opener) ? core_->Sink(opener.view, offer.feature) : nullptr;
+      auto sink = admitted && session->Owns(opener) ? core_->Sink(opener.view, offer.feature) : nullptr;
       if (sink) {
         std::string payload;
         PackFields({std::to_string(envelope.owner.view), std::move(fields[4])}, &payload);
@@ -1009,7 +1012,11 @@ class SessionImpl final : public AlloyGuestSession {
           envelope.owner = *owner;
           ViewEntry entry{new ViewImpl(owner->view, core_), command.handler, false};
           views_.emplace(owner->view, std::move(entry));
-          core_->ExtensionOwner(*owner, true);
+          if (!core_->PublishExtensionOwner(*owner)) {
+            session.RetireView(owner->view);
+            CancelView(owner->view, core_->IsClosing() ? "cancelled" : "failed");
+            continue;
+          }
         } else {
           auto owner = session.Find(command.view);
           if (!owner) {

@@ -2,10 +2,56 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/session/view_referee.h"
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <limits>
 #include <utility>
 
+#include "base/posix/eintr_wrapper.h"
+
 namespace alloy::guest {
+bool ViewReferee::OpenInputGate() {
+  return OpenInputGate(pipe2);
+}
+bool ViewReferee::OpenInputGate(const MakePipe& make_pipe) {
+  std::lock_guard lock(mutex_);
+  if (closing_ || input_gate_ || input_gate_revoked_) return false;
+  int ends[2];
+  if (make_pipe(ends, O_CLOEXEC | O_NONBLOCK) != 0) return false;
+  input_gate_.emplace(InputGate{std::make_shared<const base::ScopedFD>(ends[0]),
+                                base::ScopedFD(ends[1])});
+  return true;
+}
+std::shared_ptr<const base::ScopedFD> ViewReferee::InputGuard() const {
+  std::lock_guard lock(mutex_);
+  return input_gate_ ? input_gate_->read : nullptr;
+}
+void ViewReferee::RevokeInputGate() {
+  std::lock_guard lock(mutex_);
+  RevokeInputGateLocked();
+}
+void ViewReferee::RevokeInputGateLocked() {
+  input_gate_revoked_ = true;
+  if (!input_gate_) return;
+  // Readers poll but never consume the byte. Signal before dropping our
+  // writer so an inherited writer cannot keep queued native work live.
+  // Keep our reader open through the write to avoid SIGPIPE.
+  const char revoked = 1;
+  (void)HANDLE_EINTR(write(input_gate_->write.get(), &revoked, sizeof(revoked)));
+  input_gate_.reset();
+}
+bool ViewReferee::AwaitingPopupAttachment() const {
+  std::lock_guard lock(mutex_);
+  return awaiting_popup_attachment_;
+}
+bool ViewReferee::AttachPopup() {
+  std::lock_guard lock(mutex_);
+  if (closing_ || !awaiting_popup_attachment_) return false;
+  awaiting_popup_attachment_ = false;
+  return true;
+}
+
 ViewReferee::ClaimedEffect ViewReferee::WithoutResult(Effect effect) {
   if (!effect) return {};
   return [effect = std::move(effect)](const Claim& claim) { effect(claim.outcome); };
@@ -192,6 +238,7 @@ void ViewReferee::BeginClose(bool drain_native) {
   {
     std::lock_guard lock(mutex_);
     closing_ = true;
+    RevokeInputGateLocked();
     RetireLocked({}, drain_native, Outcome::kRetired, effects);
   }
   Deliver(std::move(effects));
@@ -207,6 +254,7 @@ void ViewReferee::DrainTerminal(bool peer_closed) {
   {
     std::lock_guard lock(mutex_);
     closing_ = true;
+    RevokeInputGateLocked();
     RetireLocked({}, false, peer_closed ? Outcome::kRetired : Outcome::kCancelled, effects);
   }
   Deliver(std::move(effects));
@@ -251,8 +299,17 @@ bool ViewReferee::ObserveCpu(Owner owner, uint64_t generation, uint64_t epoch, u
 }
 bool ViewReferee::HasCpu(Owner owner, uint64_t generation, uint64_t epoch) const {
   std::lock_guard lock(mutex_);
+  return HasCpuLocked(owner, generation, epoch);
+}
+bool ViewReferee::HasCpuLocked(Owner owner, uint64_t generation, uint64_t epoch) const {
   return cpu_ && cpu_->observed && cpu_->owner == owner &&
       cpu_->generation == generation && cpu_->epoch == epoch;
+}
+bool ViewReferee::CpuBarrierSatisfied(Owner owner, uint64_t generation, uint64_t epoch,
+                                     bool stream_active) const {
+  std::lock_guard lock(mutex_);
+  return closing_ || awaiting_popup_attachment_ || !stream_active ||
+         HasCpuLocked(owner, generation, epoch);
 }
 std::optional<uint64_t> ViewReferee::NextInteraction() const {
   std::lock_guard lock(mutex_);

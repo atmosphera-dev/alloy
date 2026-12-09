@@ -110,7 +110,7 @@ class NativeView final : public CefClient,
               std::function<void()> gpu_pictures_lost, std::function<void(bool)> picture_sent)
       : owner_(owner), emit_(std::move(emit)),
           begin_document_(std::move(begin_document)), restart_(std::move(restart)),
-          referee_(std::make_shared<ViewReferee>(owner.view)),
+          referee_(std::make_shared<ViewReferee>(owner.view, pending_popup)),
           stream_(owner, width, height, std::move(stream_event),
                   resource, clock,
                   [reference_clock](base::TimeTicks value) { return reference_clock->Map(value); },
@@ -136,7 +136,7 @@ class NativeView final : public CefClient,
                     host->RefreshAlloyGuestAudioCapture(reset);
               }),
          create_popup_(std::move(create_popup)), created_(std::move(created)),
-         abort_popup_(std::move(abort_popup)), pending_popup_(pending_popup) {
+         abort_popup_(std::move(abort_popup)) {
      auto weak = weak_.GetWeakPtr();
       menus_ = new integration::Menus([weak] { return weak ? weak->stream_.generation() : 0; });
      actions_ = std::make_unique<integration::Actions>(owner,
@@ -185,12 +185,12 @@ class NativeView final : public CefClient,
                            const RectList&, const CefAcceleratedPaintInfo& info) override {
     if (DocumentReady()) stream_.AcceleratedPaint(type == PET_POPUP ? 1 : 0, info);
   }
-  bool producing_pictures() const {
-    return !closing_ && !pending_popup_ && browser_ && stream_.started();
+  bool CpuBarrierSatisfied(uint64_t epoch) const {
+    return referee_->CpuBarrierSatisfied(owner_, stream_.generation(), epoch,
+                                         !closing_ && browser_ && stream_.started());
   }
   bool uses_gpu_pictures() const { return stream_.uses_gpu_pictures(); }
   void ArmCpu(uint64_t epoch) { stream_.ArmCpu(epoch); }
-  bool HasCpu(uint64_t epoch) const { return stream_.HasCpu(epoch); }
   bool SetGpuPictures(bool enabled) {
     if (closing_ || stream_.uses_gpu_pictures() == enabled) return true;
     const auto previous = stream_.generation();
@@ -282,14 +282,15 @@ class NativeView final : public CefClient,
       if (PackExtension({Feature::kAccessibility, 0, std::move(operation), std::move(payload)}, &packed))
         emit_({Message::kExtensionEvent, {}, 0, original, std::move(packed)});
     });
-    if (pending_popup_) browser_->GetHost()->WasHidden(true);
+    const bool pending_popup = referee_->AwaitingPopupAttachment();
+    if (pending_popup) browser_->GetHost()->WasHidden(true);
     if (closing_) { browser_->GetHost()->CloseBrowser(true); return; }
     created_(owner_);
     // Unlike a newly requested blank view, window.open's initial about:blank
     // is already a scriptable original document (including document.write).
     // Offer its view first, then admit that actual native document through the
     // existing session owner, before a requested popup URL can replace it.
-    if (pending_popup_ && !owner_.document) {
+    if (pending_popup && !owner_.document) {
       auto owner = begin_document_(0);
       if (!owner) { Close(true); return; }
       owner_ = *owner;
@@ -343,9 +344,8 @@ class NativeView final : public CefClient,
     std::erase_if(popup_requests_, [child](const auto& value) { return value.second == child; });
   }
   bool AttachWindow(int width, int height, double scale) {
-    if (!pending_popup_ || attached_ || closing_ || !browser_ ||
-        !stream_.InitialGeometry(width, height, scale)) return false;
-    attached_ = true;
+    if (closing_ || !browser_ || !referee_->AwaitingPopupAttachment() ||
+        !stream_.InitialGeometry(width, height, scale) || !referee_->AttachPopup()) return false;
     browser_->GetHost()->NotifyScreenInfoChanged(); browser_->GetHost()->WasResized();
     browser_->GetHost()->WasHidden(false);
     emit_({Message::kViewCreated, {}, 0, owner_, {}});
@@ -598,8 +598,6 @@ class NativeView final : public CefClient,
   const CreatePopup create_popup_;
   const Created created_;
   const std::function<void(uint64_t)> abort_popup_;
-  const bool pending_popup_;
-  bool attached_ = false;
    std::map<int, uint64_t> popup_requests_;
    base::WeakPtrFactory<NativeView> weak_{this};
   IMPLEMENT_REFCOUNTING(NativeView);
@@ -894,7 +892,7 @@ int RunBrowser(const CefMainArgs& args) {
 
     if (gpu_recovery->state() != Recovery::kCpu) return;
     const bool cpu_observed = std::ranges::all_of(views, [recovery_epoch](const auto& entry) {
-      return !entry.second->producing_pictures() || entry.second->HasCpu(recovery_epoch);
+      return entry.second->CpuBarrierSatisfied(recovery_epoch);
     });
     if (!gpu_recovery->BeginRetry(Service(service), now, cpu_observed)) return;
     gpu_capture_requested = true;

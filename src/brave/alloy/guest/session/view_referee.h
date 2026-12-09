@@ -12,12 +12,13 @@
 #include <set>
 #include <utility>
 #include <vector>
+#include "base/files/scoped_file.h"
 #include "brave/alloy/guest/providers.h"
 #include "brave/alloy/guest/stream/interaction.h"
 
 namespace alloy::guest {
-// One per native view, shared by its adapters. The referee owns endings, not
-// transport or resource storage. Effects enqueue on the adapter's existing
+// One per view, shared by its adapters. The referee owns admission and endings,
+// not transport or picture storage. Effects enqueue on the adapter's existing
 // delivery lane and always run after the referee has erased their authority.
 class ViewReferee {
  public:
@@ -47,7 +48,17 @@ class ViewReferee {
   using ActionDelivery = std::function<void(Action)>;
   enum class Receipt { kMissing, kInvalid, kPending, kReady };
 
-  explicit ViewReferee(uint64_t view) : view_(view) {}
+  explicit ViewReferee(uint64_t view, bool pending_popup = false)
+      : view_(view), awaiting_popup_attachment_(pending_popup) {}
+  using MakePipe = std::function<int(int*, int)>;
+  bool OpenInputGate();
+  bool OpenInputGate(const MakePipe& make_pipe);
+  std::shared_ptr<const base::ScopedFD> InputGuard() const;
+  // Synchronous and callback-free so admission can be stopped under the
+  // client session lock, before receipt draining reaches this view.
+  void RevokeInputGate();
+  bool AwaitingPopupAttachment() const;
+  bool AttachPopup();
   Ticket Admit(Key key, Effect effect);
   Ticket AdmitWithClaim(Key key, ClaimedEffect effect);
   // Native target cleanup is synchronous, even inside a receipt or native call.
@@ -75,6 +86,8 @@ class ViewReferee {
   void ForgetCpu(Owner owner, uint64_t token);
   bool ObserveCpu(Owner owner, uint64_t generation, uint64_t epoch, uint64_t token);
   bool HasCpu(Owner owner, uint64_t generation, uint64_t epoch) const;
+  bool CpuBarrierSatisfied(Owner owner, uint64_t generation, uint64_t epoch,
+                           bool stream_active) const;
 
   std::optional<uint64_t> NextInteraction() const;
   bool AdmitInteraction(Feature feature, Owner owner,
@@ -107,6 +120,8 @@ class ViewReferee {
   void DrainReceipts();
   void DrainBoundaries();
   void DrainTerminal(bool peer_closed);
+  void RevokeInputGateLocked();
+  bool HasCpuLocked(Owner owner, uint64_t generation, uint64_t epoch) const;
 
   const uint64_t view_;
   // Serialize claiming an ending and enqueueing its effects across adapters.
@@ -119,6 +134,13 @@ class ViewReferee {
   std::deque<std::function<void()>> boundaries_;
   mutable std::mutex mutex_;
   bool closing_ = false;
+  struct InputGate {
+    std::shared_ptr<const base::ScopedFD> read;
+    base::ScopedFD write;
+  };
+  std::optional<InputGate> input_gate_;
+  bool input_gate_revoked_ = false;
+  bool awaiting_popup_attachment_;
   Ticket next_ticket_ = 1;
   uint64_t next_interaction_ = 1;
   std::map<Ticket, Entry> pending_;

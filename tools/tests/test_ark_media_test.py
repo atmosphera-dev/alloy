@@ -257,6 +257,7 @@ class ArkRunnerTests(unittest.TestCase):
             client = private_client.Client(self.root / 'out', self.root, playback=True)
             self.addCleanup(client.log.close)
             self.assertEqual(spawn.call_args.kwargs['env']['PULSE_SINK'], 'alloy_app')
+            self.assertEqual(spawn.call_args.kwargs['env']['PULSE_SERVER'], 'unix:/private/pulse.socket')
 
     def test_desktop_isolation_inputs_keep_the_real_compositor_and_pass_poison_fds(self):
         with contextlib.ExitStack() as stack:
@@ -284,7 +285,6 @@ class ArkRunnerTests(unittest.TestCase):
                 isolation.check_listeners()
         with self.assertRaisesRegex(runner.RunFailure, 'requires a selected render node'):
             runner.desktop_isolation_inputs(None, {}, {}, self.root)
-            self.assertEqual(spawn.call_args.kwargs['env']['PULSE_SERVER'], 'unix:/private/pulse.socket')
 
     def test_preexisting_scratch_is_untouched(self):
         existing = self.root / 'alloy-guest-existing'

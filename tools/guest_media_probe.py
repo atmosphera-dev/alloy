@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Observe app-bound PCM and source timing through the translated guest SDK."""
 import argparse
+from contextlib import ExitStack
 import http.server
 import json
 import os
@@ -61,10 +62,18 @@ def pcm(out, evidence, seconds, playback=False, stress=False):
     server.video = source
     server.lock = threading.Lock()
     server.receipts = []
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    client = Client(out, evidence, playback)
-    try:
+    with ExitStack() as resources:
+        def save_receipts():
+            (evidence / 'source-receipts.json').write_text(json.dumps(server.receipts, indent=2) + '\n')
+
+        resources.callback(save_receipts)
+        resources.callback(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        resources.callback(thread.join, timeout=5)
+        resources.callback(server.shutdown)
+        client = Client(out, evidence, playback)
+        resources.callback(client.dispose)
         assert client.wait('prepared')['media'] is True
         client.wait('configured', lambda v: v['width'] == 1920 and v['generation'] >= 2)
         client.wait('audio-state', lambda v: v['state'] == 'configured')
@@ -175,12 +184,6 @@ def pcm(out, evidence, seconds, playback=False, stress=False):
                 assert abs(av['drift_change_us']) <= 20000, (consumer, av)
             result['input'] = analyze.input_latency(client.events, app)
         return result
-    finally:
-        client.dispose()
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
-        (evidence / 'source-receipts.json').write_text(json.dumps(server.receipts, indent=2) + '\n')
 
 
 def main():

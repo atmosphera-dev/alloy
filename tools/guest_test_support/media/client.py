@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """App media consumer control, shared by cloud and dedicated GPU fixtures."""
+from contextlib import ExitStack
 import json
 import os
 import select
@@ -14,15 +15,19 @@ class Client:
     def __init__(self, out, evidence, playback=False, arguments=(), *, launch_environment=None, pass_fds=()):
         env = environment(evidence / 'runtime', out)
         env.update(launch_environment or {})
-        self.audio = AudioService(evidence / 'audio-service', env) if playback else None
-        if self.audio:
-            env['PULSE_SERVER'] = self.audio.server
-            env['PULSE_SINK'] = 'alloy_app'
-        self.log = (evidence / 'consumer.log').open('xb')
-        self.process = subprocess.Popen([str(out / 'alloy_guest_media_consumer'), *arguments],
-            cwd=out, env=env, pass_fds=pass_fds, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        self.events = []
-        self.buffer = b''
+        with ExitStack() as resources:
+            self.audio = AudioService(evidence / 'audio-service', env) if playback else None
+            if self.audio:
+                resources.callback(self.audio.close)
+                env['PULSE_SERVER'] = self.audio.server
+                env['PULSE_SINK'] = 'alloy_app'
+            self.log = (evidence / 'consumer.log').open('xb')
+            resources.callback(self.log.close)
+            self.process = subprocess.Popen([str(out / 'alloy_guest_media_consumer'), *arguments],
+                cwd=out, env=env, pass_fds=pass_fds, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.events = []
+            self.buffer = b''
+            self._resources = resources.pop_all()
 
     def send(self, text):
         self.process.stdin.write((text + '\n').encode())
@@ -68,13 +73,13 @@ class Client:
         assert self.process.wait(timeout=30) == 0
 
     def dispose(self):
-        if self.process.poll() is None:
-            try:
-                self.send('quit')
-                self.process.wait(timeout=30)
-            except (OSError, subprocess.TimeoutExpired):
-                self.process.kill()
-                self.process.wait(timeout=30)
-        self.log.close()
-        if self.audio:
-            self.audio.close()
+        try:
+            if self.process.poll() is None:
+                try:
+                    self.send('quit')
+                    self.process.wait(timeout=30)
+                except (OSError, subprocess.TimeoutExpired):
+                    self.process.kill()
+                    self.process.wait(timeout=30)
+        finally:
+            self._resources.close()

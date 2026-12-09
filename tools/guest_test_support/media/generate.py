@@ -14,10 +14,13 @@ def generate(destination: Path, seconds: int, *, numbered_beeps=False):
     assert not numbered_beeps or seconds <= 2 * MAX_CUES
     video = destination / f'{prefix}-{seconds}s.mp4'
     receipt = video.with_suffix('.json')
-    if video.exists():
+    if video.exists() and receipt.exists():
         data = json.loads(receipt.read_text())
         assert data['seconds'] == seconds and data['source_frames'] == seconds * 60
         return video
+    # Without a validated receipt the previous attempt did not finish.
+    video.unlink(missing_ok=True)
+    receipt.unlink(missing_ok=True)
     filters = []
     for bit in range(32):
         if bit < 24:
@@ -43,7 +46,7 @@ def generate(destination: Path, seconds: int, *, numbered_beeps=False):
                '-crf', '18', '-profile:v', 'high', '-pix_fmt', 'yuv420p', '-g', '60', '-c:a', 'aac',
                '-b:a', '192k', '-ac', '2', '-movflags', '+faststart', str(video)]
     start = time.monotonic()
-    with video.with_suffix('.log').open('xb') as log:
+    with video.with_suffix('.log').open('wb') as log:
         subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True,
                        timeout=max(300, seconds * 2))
     raw = subprocess.check_output(['ffprobe', '-v', 'error', '-show_streams',
@@ -53,6 +56,8 @@ def generate(destination: Path, seconds: int, *, numbered_beeps=False):
     assert picture['width'] == 1920 and picture['height'] == 1080
     assert picture['profile'] == 'High' and picture['pix_fmt'] == 'yuv420p'
     assert picture['avg_frame_rate'] == '60/1' and int(picture['nb_frames']) == seconds * 60
-    receipt.write_text(json.dumps(dict(seconds=seconds, source_frames=seconds * 60,
+    pending_receipt = receipt.with_suffix('.json.tmp')
+    pending_receipt.write_text(json.dumps(dict(seconds=seconds, source_frames=seconds * 60,
         generator_seconds=time.monotonic() - start, command=command, streams=streams), indent=2) + '\n')
+    pending_receipt.replace(receipt)
     return video

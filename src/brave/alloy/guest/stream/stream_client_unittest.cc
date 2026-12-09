@@ -370,6 +370,72 @@ TEST(GuestStreamClient, TimingCallsShareRefereeAndRetireLatestPendingWithoutRevi
   EXPECT_EQ((std::vector<uint64_t>{1, 100000, 100002}), epochs);
 }
 
+TEST(GuestStreamClient, RetiredTimingPromotesLiveReplacementForNewGeometry) {
+  std::vector<std::string> generations;
+  StreamFixture f;
+  CefRefPtr<Handler> handler = new Handler;
+  f.owned_call = [&](Feature, Owner, std::string operation, std::string payload,
+                     ExtensionCompletion) {
+    EXPECT_EQ("presentation-timing", operation);
+    std::vector<std::string> fields;
+    if (UnpackFields(payload, 10, &fields)) generations.push_back(fields[0]);
+    return true;
+  };
+  ASSERT_TRUE(f.stream->Start(handler, 2, 1024));
+  f.Event("configured", {"4", "10", "10", "1"});
+  const auto report = [&](uint64_t generation, uint64_t epoch) {
+    return f.stream->ReportPresentationFeedback(kOwner.document, generation,
+                                                epoch, 0, 0, 0, 0, 0, 0, 0, 0);
+  };
+  // This earlier retirement runs after the adapter publishes generation 6,
+  // but before the old active call's retirement effect gets its turn.
+  ASSERT_NE(0u, f.referee->Admit({kOwner, 4, ViewReferee::Kind::kPublication, 1},
+      [&](ViewReferee::Outcome outcome) {
+        EXPECT_EQ(ViewReferee::Outcome::kRetired, outcome);
+        EXPECT_TRUE(f.stream->ReportPresentationFeedback(kOwner.document, 6,
+                                                          2, 0, 0, 0, 0, 0, 0, 0, 0));
+      }));
+  ASSERT_TRUE(report(4, 1));
+  f.Event("configured", {"6", "10", "10", "1"});
+  EXPECT_EQ((std::vector<std::string>{"4", "6"}), generations);
+}
+
+TEST(GuestStreamClient, EarlyResourceSurvivesOwnerAndGeometryAdvance) {
+  const Owner replacement{kOwner.view, kOwner.document + 1, 4, 5};
+  StreamFixture f;
+  CefRefPtr<Handler> handler = new Handler;
+  ASSERT_TRUE(f.stream->Start(handler, 2, 1024));
+  f.Event("configured", {"4", "2", "2", "1"});
+
+  FrameInfo info;
+  info.owner = replacement;
+  info.generation = 6;
+  info.token = info.sequence = 1;
+  info.width = info.height = 2;
+  info.stride = 8;
+  info.bytes = 16;
+  std::string description, packet, configuration;
+  ASSERT_TRUE(PackFrame(info, &description));
+  ASSERT_TRUE(PackExtension({Feature::kStream, info.token, "frame", description}, &packet));
+  ASSERT_TRUE(PackFields({"6", "2", "2", "1"}, &configuration));
+  Resource resource;
+  resource.envelope = {Message::kExtensionResource, {}, 0, replacement, std::move(packet)};
+  resource.handles.emplace_back(memfd_create("early-resource", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+  ASSERT_TRUE(resource.handles.front().is_valid());
+  ASSERT_EQ(0, ftruncate(resource.handles.front().get(), 16));
+  ASSERT_EQ(0, fcntl(resource.handles.front().get(), F_ADD_SEALS,
+      F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL));
+  f.sink->Resource(std::move(resource));
+  f.sink->OwnerChanged(replacement);
+  f.sink->Event(replacement, "configured", configuration);
+  f.sink->Event(replacement, "frame", description);
+  f.sink->Retire();
+  f.sink->Wait();
+  auto picture = handler->picture.get_future();
+  ASSERT_EQ(std::future_status::ready, picture.wait_for(std::chrono::seconds(0)));
+  EXPECT_EQ(1u, picture.get()->GetSequence());
+}
+
 TEST(GuestStreamClient, ImportedFrameDrainsBeforeSwitchOrClose) {
   for (bool close : {false, true}) {
     SCOPED_TRACE(close);

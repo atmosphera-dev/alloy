@@ -72,6 +72,9 @@ class ViewReferee {
   Ticket AdmitNativeCleanup(Key key, Effect cleanup);
   std::pair<Ticket, Ticket> AdmitPair(Key first, Effect first_effect,
                                      Key second, Effect second_effect);
+  // The resource lane can precede the matching control-lane configuration.
+  std::pair<Ticket, Ticket> AdmitFrameJoin(Owner owner, uint64_t epoch,
+      uint64_t token, Effect lease_effect, Effect frame_effect);
   bool Resolve(Ticket ticket, Outcome outcome);
   bool ResolveWithClaim(Ticket ticket, Claim claim);
   void RetireTickets(const std::vector<Ticket>& tickets);
@@ -113,6 +116,7 @@ class ViewReferee {
     bool native_claimed = false;
     bool native_cleanup = false;
     std::optional<Feature> native_feature = {};
+    bool allow_future_epoch = false;
   };
   struct Effects {
     std::vector<std::function<void()>> receipts;
@@ -120,6 +124,9 @@ class ViewReferee {
   };
   static ClaimedEffect WithoutResult(Effect effect);
   Ticket AdmitLocked(Key key, ClaimedEffect effect, bool native_cleanup = false);
+  std::pair<Ticket, Ticket> AdmitPairLocked(Key first, Effect first_effect,
+                                           Key second, Effect second_effect);
+  static bool SurvivesAdvance(const Entry& entry, const Key& replacement);
   bool ResolveLocked(Ticket ticket, Claim claim, Effects& effects);
   void DrainLocked(Effects& effects);
   void RetireLocked(std::optional<Key> replacement, bool drain_native,

@@ -120,8 +120,8 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       const auto id = ++timing_ticket_;
       std::weak_ptr<State> weak = shared_from_this();
       const auto ticket = referee_->Admit({owner_, generation, ViewReferee::Kind::kTiming, id},
-          [weak, id](ViewReferee::Outcome outcome) {
-            if (auto self = weak.lock()) self->TimingComplete(id, outcome);
+          [weak, id](ViewReferee::Outcome) {
+            if (auto self = weak.lock()) self->TimingComplete(id);
           });
       if (!ticket) return false;
       TimingCall next{owner_, generation, std::move(payload), id, ticket};
@@ -427,7 +427,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     {
       std::lock_guard lock(mutex_);
       if (!active_timing_ || active_timing_->id != call.id ||
-          !Current(call.owner, call.generation)) return false;
+          !TimingCallIsLive(call)) return false;
     }
     std::weak_ptr<State> weak = shared_from_this();
     const bool queued = endpoint_.owned_call(Feature::kStream, call.owner, "presentation-timing", std::move(call.payload),
@@ -444,7 +444,10 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
         result == ProviderResult::kOk ? ViewReferee::Outcome::kDelivered : ViewReferee::Outcome::kRetired) &&
         failed) Unavailable();
   }
-  void TimingComplete(uint64_t id, ViewReferee::Outcome outcome) {
+  bool TimingCallIsLive(const TimingCall& call) const {
+    return Current(call.owner, call.generation) && referee_->Pending(call.ticket);
+  }
+  void TimingComplete(uint64_t id) {
     std::optional<TimingCall> next;
     ViewReferee::Ticket retired = 0;
     {
@@ -453,8 +456,9 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       if (!active_timing_ || active_timing_->id != id) return;
       active_timing_.reset();
       next = std::exchange(pending_timing_, std::nullopt);
-      if (next && outcome != ViewReferee::Outcome::kRetired &&
-          outcome != ViewReferee::Outcome::kCancelled && Current(next->owner, next->generation)) {
+      // The replacement has its own authority. An old call's retirement
+      // cannot revoke a live call admitted for the new geometry.
+      if (next && TimingCallIsLive(*next)) {
         active_timing_ = next;
       } else if (next) {
         retired = next->ticket;
@@ -629,11 +633,10 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
         std::weak_ptr<State> weak = shared_from_this();
         auto admitted = std::make_shared<FrameDelivery>();
         admitted->info = info;
-        const auto tickets = referee_->AdmitPair(
-            {owner, info.generation, ViewReferee::Kind::kLease, info.token},
+        const auto tickets = referee_->AdmitFrameJoin(owner, info.generation, info.token,
             [weak, info](ViewReferee::Outcome outcome) {
               if (auto self = weak.lock()) self->LeaseEnded(info, outcome);
-            }, {owner, info.generation, ViewReferee::Kind::kFrame, info.token},
+            },
             [weak, admitted](ViewReferee::Outcome outcome) {
               if (auto self = weak.lock()) self->FinishFrame(admitted, outcome);
             });

@@ -90,6 +90,21 @@ ViewReferee::Ticket ViewReferee::AdmitNativeCleanup(Key key, Effect cleanup) {
 std::pair<ViewReferee::Ticket, ViewReferee::Ticket> ViewReferee::AdmitPair(
     Key first, Effect first_effect, Key second, Effect second_effect) {
   std::lock_guard lock(mutex_);
+  return AdmitPairLocked(first, std::move(first_effect), second, std::move(second_effect));
+}
+std::pair<ViewReferee::Ticket, ViewReferee::Ticket> ViewReferee::AdmitFrameJoin(
+    Owner owner, uint64_t epoch, uint64_t token, Effect lease_effect, Effect frame_effect) {
+  std::lock_guard lock(mutex_);
+  const auto pair = AdmitPairLocked({owner, epoch, Kind::kLease, token}, std::move(lease_effect),
+                                    {owner, epoch, Kind::kFrame, token}, std::move(frame_effect));
+  if (pair.first) {
+    pending_.at(pair.first).allow_future_epoch = true;
+    pending_.at(pair.second).allow_future_epoch = true;
+  }
+  return pair;
+}
+std::pair<ViewReferee::Ticket, ViewReferee::Ticket> ViewReferee::AdmitPairLocked(
+    Key first, Effect first_effect, Key second, Effect second_effect) {
   const auto a = AdmitLocked(first, WithoutResult(std::move(first_effect)));
   if (!a) return {};
   const auto b = AdmitLocked(second, WithoutResult(std::move(second_effect)));
@@ -235,14 +250,18 @@ bool ViewReferee::CommitWithClaim(Ticket ticket, Claim claim, const DeliveryChec
   Deliver(std::move(effects), admitted ? std::move(native_effect) : std::function<void()>());
   return admitted;
 }
+bool ViewReferee::SurvivesAdvance(const Entry& entry, const Key& replacement) {
+  return entry.key.owner == replacement.owner &&
+      (!entry.key.epoch || entry.key.epoch == replacement.epoch ||
+       (entry.allow_future_epoch && entry.key.epoch > replacement.epoch));
+}
 void ViewReferee::RetireLocked(std::optional<Key> replacement, bool drain_native,
                                Outcome outcome, Effects& effects) {
   if (cpu_ && (!replacement || cpu_->owner != replacement->owner ||
       cpu_->generation != replacement->epoch)) cpu_.reset();
   for (auto& [ticket, entry] : pending_) {
     if (entry.claim || entry.native_claimed || (drain_native && entry.key.kind == Kind::kInteraction)) continue;
-    if (replacement && entry.key.owner == replacement->owner &&
-        (!entry.key.epoch || entry.key.epoch == replacement->epoch)) continue;
+    if (replacement && SurvivesAdvance(entry, *replacement)) continue;
     entry.claim.emplace(Claim{outcome});
   }
   DrainLocked(effects);

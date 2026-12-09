@@ -398,26 +398,25 @@ class MediaClient:
         self.process.stdin.write((command + '\n').encode())
         self.process.stdin.flush()
 
-    def pump(self, timeout=.1):
+    def pump(self, timeout=.1, *, allow_output_loss=False):
         if time.monotonic() - self.last_observation >= .5:
             self.scratch.observe()
             self.last_observation = time.monotonic()
-        if not select.select([self.process.stdout], [], [], timeout)[0]:
-            if self.visibility_warning:
-                self.visibility_warning.check(time.monotonic_ns() // 1000)
-            return
-        data = os.read(self.process.stdout.fileno(), 262144)
-        require(bool(data), f'Reference app stopped (status {self.process.poll()}). Protected startup or playback failed; see consumer.log.')
-        self.log.write(data)
-        self.log.flush()
-        self.buffer += data
+        if b'\n' not in self.buffer and select.select([self.process.stdout], [], [], timeout)[0]:
+            data = os.read(self.process.stdout.fileno(), 262144)
+            require(bool(data), f'Reference app stopped (status {self.process.poll()}). Protected startup or playback failed; see consumer.log.')
+            self.log.write(data)
+            self.log.flush()
+            self.buffer += data
         while b'\n' in self.buffer:
             line, self.buffer = self.buffer.split(b'\n', 1)
             if line.startswith(b'GUEST_MEDIA_EVENT '):
                 event = json.loads(line.removeprefix(b'GUEST_MEDIA_EVENT '))
                 if event['event'] == 'output-unavailable':
                     self.events.append(event)
-                    raise OutputUnavailable(event['app_us'], detail=event)
+                    if not allow_output_loss:
+                        raise OutputUnavailable(event['app_us'], detail=event)
+                    continue
                 require(event['event'] not in ('unavailable', 'invalid-command', 'player-error', 'display-error'),
                         f'Reference app failure: {event}. No weaker mode will be tried.')
                 require(event['event'] != 'closed' or event.get('reason') == 'closed',
@@ -430,23 +429,23 @@ class MediaClient:
         if self.visibility_warning:
             self.visibility_warning.check(time.monotonic_ns() // 1000)
 
-    def wait(self, kind, predicate=lambda _: True, after=0, timeout=60):
+    def wait(self, kind, predicate=lambda _: True, after=0, timeout=60, *, allow_output_loss=False):
         deadline = time.monotonic() + timeout
         while True:
             for event in self.events[after:]:
                 if event['event'] == kind and predicate(event):
                     return event
             require(time.monotonic() < deadline, f'Timed out waiting for {kind}; see consumer.log.')
-            self.pump()
+            self.pump(allow_output_loss=allow_output_loss)
 
     def command(self, command, event, predicate=lambda _: True):
         after = len(self.events)
         self.send(command)
         return self.wait(event, predicate, after)
 
-    def finish(self):
+    def finish(self, *, allow_output_loss=False):
         self.send('quit')
-        self.wait('finished', timeout=240)
+        self.wait('finished', timeout=240, allow_output_loss=allow_output_loss)
         require(self.process.wait(timeout=30) == 0, 'Reference app failed during close.')
 
     def close(self):
@@ -482,10 +481,11 @@ def gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_ve
         preserved_picture_pts=pts_verified, encoded_and_muxed=state['encoded'] and state['muxed'] and not state['failed'])
     if seconds == 1800:
         checks.update(input_probes=inputs['samples'] >= 100 if visibility_valid and inputs else None,
-                      duration=(min(coverage_seconds, recording['av']['observed_span_seconds']) >= 1800
-                                if coverage_seconds is not None else
-                                min(live['av']['observed_span_seconds'], recording['av']['observed_span_seconds']) >= 1800)
-                          if visibility_valid and live and live['av'] and recording['av'] else None)
+                      duration=(coverage_seconds if coverage_seconds is not None else
+                                live['av']['observed_span_seconds']) >= 1800
+                          if visibility_valid and live and live['av'] else None,
+                      recorded_duration=recording['av']['observed_span_seconds'] >= 1800
+                          if recording['av'] else None)
     return checks
 
 
@@ -529,7 +529,8 @@ def assessment(root, events, seconds, analyze, visibility, collection=None):
     # Input never had an A/V/source-rate warmup exclusion.
     input_intervals = collection['input_valid_intervals'] if collection else (
         [(-float('inf'), float('inf'))] if valid else [])
-    endpoints = export(events, app, input_intervals)
+    endpoints = export(events, app, input_intervals,
+                       observation_end_app_us=collection['end_app_us'] if collection else None)
     inputs = endpoints['valid_presentation'] if endpoints['valid_presentation']['samples'] else None
     first, last = 5 * 60, (5 + seconds) * 60
     rate_seconds = seconds
@@ -706,10 +707,9 @@ def interactive_session(bundle, results, url, native_timing, session, render_nod
                 client.command(f'interactive {"local" if default_page else "url"} {Path(temporary).name}/app',
                                'interactive-ready', lambda v: v['ok'])
                 verify_audio_route(client.process.pid, hardware)
-                after = len(client.events)
                 client.command('navigate ' + url, 'navigate-queued', lambda v: v['ok'])
-                if hardware.get('gpu'):
-                    wait_for_picture(client, hardware, lambda v: v['document'] > 0, after=after)
+                # Interactive mode does not emit the recording probe's frame receipts.
+                client.wait('window-created')
                 print('Click, type or scroll in the Alloy window. Close it when you are done.', flush=True)
                 next_sync = time.monotonic() + 1
                 finished = False
@@ -902,7 +902,12 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
             result['coverage_message'] = 'insufficient valid coverage'
             print(f'insufficient valid coverage: {collection["valid_seconds"] / 60:.2f} valid minutes; '
                   'invalid intervals retained in result.json.', flush=True)
-        client.finish()
+        # A route check can detect loss before the native receipt arrives. Keep
+        # draining on quit so the recorder can close and the evidence is graded.
+        if output_unavailable is not None:
+            client.finish(allow_output_loss=True)
+        else:
+            client.finish()
         if isolation:
             owned.exited()
             isolation.check_listeners()

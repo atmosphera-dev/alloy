@@ -51,7 +51,7 @@ class Probe:
         return trace(events[self.after:], self.click, self.expected)[3] is not None
 
 
-def export(events, root, valid_intervals):
+def export(events, root, valid_intervals, *, observation_end_app_us=None):
     clicks = [i for i, row in enumerate(events) if row['event'] == 'click-queued'][1:]
     probes = []
     for i, index in enumerate(clicks):
@@ -59,6 +59,7 @@ def export(events, root, valid_intervals):
         start = click['capture_us']
         stop = clicks[i + 1] if i + 1 < len(clicks) else len(events)
         end = events[stop]['capture_us'] if stop < len(events) else float('inf')
+        observation_end = min(end, observation_end_app_us) if observation_end_app_us is not None else end
         # A fast receipt may reach stdout before click-queued. IDs and clocks,
         # not the order of independent stdout writers, join those events.
         begin = clicks[i - 1] + 1 if i else 0
@@ -75,6 +76,8 @@ def export(events, root, valid_intervals):
             input_to_physical_presentation_us=presented['presented_app_us'] - start if presented else None,
             ordered=presented is not None,
             started_valid=contains(valid_intervals, start),
+            observation_valid=start < observation_end < float('inf') and
+                contains(valid_intervals, start, observation_end - 1),
             missing_commit=committed is None, missing_presentation=presented is None,
             commit_valid=bool(committed and contains(valid_intervals, start, committed['submitted_app_us'])),
             presentation_valid=bool(presented and contains(valid_intervals, start, presented['presented_app_us'])))
@@ -87,7 +90,7 @@ def export(events, root, valid_intervals):
     result = dict(probes=len(probes), missing_commit=sum(row['missing_commit'] for row in probes),
         missing_presentation=sum(row['missing_presentation'] for row in probes),
         ordered_probes=sum(row['ordered'] for row in probes),
-        valid_order_failed=sum(row['started_valid'] and not row['ordered'] for row in probes),
+        valid_order_failed=sum(row['observation_valid'] and not row['ordered'] for row in probes),
         raw_commit=summary('input_to_commit_us'), raw_presentation=summary('input_to_physical_presentation_us'),
         valid_commit=summary('input_to_commit_us', 'commit_valid'),
         valid_presentation=summary('input_to_physical_presentation_us', 'presentation_valid'),

@@ -2,17 +2,29 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from array import array
 from fractions import Fraction
+import json
 import math
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from guest_test_support.media.analyze import (legacy_recording_metrics, monitor_beeps, numbered_metrics,
+from guest_test_support.media.analyze import (input_latency, legacy_recording_metrics, monitor_beeps, numbered_metrics,
     observed_flashes, pair, pulse_samples, presentation_references, read_av_metric)
 from guest_test_support.media import numbered_av
 
 
 class MediaAnalysisTests(unittest.TestCase):
+    def test_cpu_response_cannot_belong_to_a_probe_before_the_next_click(self):
+        events = [dict(event='click-queued', capture_us=at) for at in (1, 20, 40, 70)]
+        pictures = [dict(app_us=at, response=response) for at, response in
+                    ((10, False), (40, True), (50, True), (75, False))]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'presented.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in pictures))
+            self.assertEqual(input_latency(events, root)['values'], [0, 5])
+            self.assertEqual(input_latency(events, root, [(20, 39), (40, 60)])['values'], [0])
+
     def test_early_presentation_is_checked_against_source_and_clock_bound(self):
         pictures = [dict(app_us=1010, reference_app_us=1000, mapping_uncertainty_us=2),
                     dict(app_us=2012, reference_app_us=2000, mapping_uncertainty_us=3)]

@@ -246,7 +246,7 @@ def presentation(root, valid_intervals=None, *, numbered_cues=False):
 
 def input_latency(events, root, valid_intervals=None):
     pictures = rows(root / 'presented.jsonl')
-    clicks = [e for e in events if e['event'] == 'click-queued']
+    captures = sorted(e['capture_us'] for e in events if e['event'] == 'click-queued')
     transitions, previous = [], False
     for row in pictures:
         if row['response'] != previous:
@@ -254,11 +254,12 @@ def input_latency(events, root, valid_intervals=None):
         previous = row['response']
     latencies = []
     # The source-start click is not a response-toggle probe.
-    for click in clicks[1:]:
-        matches = [t for t in transitions if t >= click['capture_us']]
-        if matches:
-            if valid_intervals is None or contains(valid_intervals, click['capture_us'], matches[0]):
-                latencies.append(matches[0] - click['capture_us'])
+    transitions.sort()
+    for start, end in zip(captures[1:], captures[2:] + [float('inf')]):
+        first = bisect.bisect_left(transitions, start)
+        if first < len(transitions) and transitions[first] < end:
+            if valid_intervals is None or contains(valid_intervals, start, transitions[first]):
+                latencies.append(transitions[first] - start)
     if valid_intervals is not None and not latencies:
         return None
     assert latencies, 'no app-presented input responses'

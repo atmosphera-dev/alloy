@@ -210,6 +210,65 @@ class CoverageTests(unittest.TestCase):
                 runner.verify_audio_route(123,dict(audio_server='unix:/lost',sink=dict(index=1)))
         self.assertEqual(caught.exception.detail,'audio server disconnected')
 
+    def test_route_loss_still_finalizes_when_native_loss_precedes_finished(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'tmp').mkdir()
+            results = root / 'results'
+            results.mkdir()
+            client = runner.MediaClient.__new__(runner.MediaClient)
+            client.process = mock.Mock(pid=123)
+            client.process.wait.return_value = 0
+            client.log = io.BytesIO()
+            client.events, client.buffer = [], b''
+            client.last_observation = float('inf')
+            client.visibility_warning = None
+            client.send = mock.Mock()
+            client.command = mock.Mock(return_value=dict(id=1, capture_us=0))
+            real_wait = client.wait
+
+            def wait(kind, *args, **kwargs):
+                if kind == 'finished':
+                    return real_wait(kind, *args, **kwargs)
+                return dict(protection='data-writes-denied', media=True, gpu_pictures=False)
+
+            client.wait = wait
+            clock = [0]
+            loss = dict(event='output-unavailable', app_us=61_000_000)
+            finished = dict(event='finished', app_us=62_000_000)
+
+            def readable(*_):
+                if mock.call('quit') in client.send.call_args_list:
+                    return [client.process.stdout], [], []
+                clock[0] = 60
+                return [], [], []
+
+            tracker = mock.Mock()
+            tracker.finish.return_value = dict(passed=True, leftovers=[])
+            with mock.patch.object(runner, 'MediaClient', return_value=client), \
+                 mock.patch.object(runner, 'environment', return_value={}), \
+                 mock.patch.object(runner, 'FixtureServer', return_value=mock.Mock(server_port=12345)), \
+                 mock.patch.object(runner, 'ScratchTracker', return_value=tracker), \
+                 mock.patch.object(runner, 'wait_for_picture'), \
+                 mock.patch.object(runner, 'verify_audio_route', side_effect=[None,
+                     runner.OutputUnavailable(60_000_000, detail='route lost')]), \
+                 mock.patch.object(runner, 'monitor_measurement', return_value={}), \
+                 mock.patch.object(runner, 'assessment', return_value=dict(passed=True, status='PASS')) as assess, \
+                 mock.patch.object(runner, 'cleanup_children', return_value=dict(passed=True, remaining_pids=[])), \
+                 mock.patch.object(visibility, 'inspect', return_value={}), \
+                 mock.patch.object(runner.time, 'monotonic', side_effect=lambda: clock[0]), \
+                 mock.patch.object(runner.time, 'monotonic_ns', side_effect=lambda: clock[0] * 1_000_000_000), \
+                 mock.patch.object(runner, 'wall_time', side_effect=lambda: clock[0]), \
+                 mock.patch.object(runner.select, 'select', side_effect=readable), \
+                 mock.patch.object(runner.os, 'read', side_effect=[b''.join(
+                     b'GUEST_MEDIA_EVENT ' + json.dumps(event).encode() + b'\n' for event in (loss, finished))]):
+                result = runner.run_stage(root, results, 'test', 1, dict(), mock.Mock(), wall_deadline=120)
+            self.assertNotIn('error', result)
+            self.assertEqual(result['collection']['output_unavailable']['detail'], 'route lost')
+            self.assertEqual(assess.call_args.args[1], [loss, finished])
+            self.assertFalse(result['passed'])
+            self.assertEqual(result['status'], 'INVALID')
+
     def test_every_probe_and_both_endpoints_survive_invalid_and_missing_observations(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)/'app';root.mkdir()
@@ -238,6 +297,22 @@ class CoverageTests(unittest.TestCase):
             self.assertFalse(rows[0]['presentation_valid'])
             self.assertTrue(rows[1]['presentation_valid'])
             self.assertTrue(rows[2]['missing_presentation'])
+
+    def test_missing_probe_counts_failures_only_in_continuous_visible_windows(self):
+        events = [dict(event='click-queued', id=index, capture_us=at)
+                  for index, at in enumerate((1, 100, 200, 300, 400))]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'app'
+            root.mkdir()
+            result = endpoints.export(events, root, [(100, 150), (175, 350)])
+            self.assertEqual(result['missing_presentation'], 4)
+            self.assertEqual(result['valid_order_failed'], 1)  # Only [200, 300) is wholly observable.
+            intervals = [(100, 150), (175, 350), (400, 500), (600, 700)]
+            for observation_end, failures in ((500, 2), (650, 1)):
+                with self.subTest(observation_end=observation_end):
+                    result = endpoints.export(events, root, intervals, observation_end_app_us=observation_end)
+                    self.assertEqual(result['missing_presentation'], 4)
+                    self.assertEqual(result['valid_order_failed'], failures)
 
     def test_trace_rejects_stale_frames_rejected_dispatch_and_wrong_feedback(self):
         click = dict(event='click-queued', id=42, capture_us=100)

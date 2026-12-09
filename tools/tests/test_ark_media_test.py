@@ -521,6 +521,56 @@ print('OWNED_DESCENDANTS_REAPED')
             self.assertEqual(interactive.call_args.kwargs['render_node'], '/dev/dri/renderD128')
             self.assertEqual(interactive.call_args.args[1].parent, self.results)
 
+    def test_gpu_interactive_reaches_window_loop_without_frame_receipts(self):
+        fixtures = self.root / 'fixtures'
+        fixtures.mkdir()
+        (fixtures / 'interactive.html').touch()
+        (self.root / 'SHA256SUMS').write_text('hash  fixtures/interactive.html\n')
+        node = '/dev/dri/renderD128'
+        hardware = dict(gpu=dict(node=node))
+        prepared = dict(protection='data-writes-denied', media=True, gpu_pictures=True,
+                        limits=json.dumps(dict(requested_render_node=node,
+                                               render_device_exception=node + ' WRITE_FILE;')))
+        for mode, url in (('local', ''), ('url', 'https://example.com/')):
+            with self.subTest(mode=mode):
+                results = self.root / mode
+                results.mkdir()
+                client = mock.Mock(events=[])
+                def wait_for_receipt(kind, *args, **kwargs):
+                    if kind == 'prepared':
+                        return prepared
+                    if kind not in ('configured', 'audio-state', 'clock', 'window-created'):
+                        raise runner.RunFailure(f'No {kind} receipt in interactive mode')
+                    return {}
+
+                client.wait.side_effect = wait_for_receipt
+                client.pump.side_effect = lambda: client.events.extend([
+                    dict(event='click-started'), dict(event='click-timing', microseconds=2000),
+                    dict(event='window-closed')])
+                private = dict.fromkeys(('HOME', 'TMPDIR', 'XDG_CONFIG_HOME', 'PULSE_SERVER'), '/unused')
+                with mock.patch.object(runner, 'verify_bundle'), \
+                     mock.patch.object(runner, 'FixtureServer', return_value=mock.Mock(server_port=12345)), \
+                     mock.patch.object(runner, 'environment', return_value=private), \
+                     mock.patch.object(runner, 'preflight', return_value=hardware), \
+                     mock.patch.object(runner, 'verify_audio_route') as route, \
+                     mock.patch.object(runner, 'MediaClient', return_value=client) as launch, \
+                     mock.patch.object(runner, 'ctypes') as libc, \
+                     mock.patch.object(runner, 'cleanup_children', return_value=dict(remaining_pids=[])), \
+                     contextlib.redirect_stdout(io.StringIO()) as output:
+                    libc.CDLL.return_value.prctl.return_value = 0
+                    client.attach_mock(route, 'route')
+                    status = runner.interactive_session(self.root, results, url, False,
+                                                        dict(xdg_runtime_dir='/unused'))
+                self.assertEqual(status, 0, output.getvalue())
+                self.assertIn(node, launch.call_args.args[3])
+                self.assertEqual(client.mock_calls[-7:], [
+                    mock.call.command(mock.ANY, 'interactive-ready', mock.ANY),
+                    mock.call.route(client.process.pid, hardware),
+                    mock.call.command(mock.ANY, 'navigate-queued', mock.ANY),
+                    mock.call.wait('window-created'), mock.call.pump(), mock.call.finish(), mock.call.close()])
+                summary = json.loads((results / 'summary.json').read_text())
+                self.assertEqual((summary['ended'], summary['clicks'], summary['samples']), ('window closed', 1, 1))
+
     def test_checksum_failure_stops_before_execution(self):
         self.bundle()
         (self.root / 'runtime/libcef.so').write_text('different')
@@ -643,6 +693,20 @@ print('OWNED_DESCENDANTS_REAPED')
         self.assertTrue(checks['audio_preserved'])
         data['rates']['recording'] = 58
         self.assertFalse(runner.gate_checks(**data)['recording_rate'])
+
+    def test_recording_duration_remains_gradable_without_live_av(self):
+        data = self.gate_values()
+        for visibility_valid in (False, True):
+            with self.subTest(visibility_valid=visibility_valid):
+                data.update(live=None, inputs=None, visibility_valid=visibility_valid)
+                data['recording']['av']['observed_span_seconds'] = 1799
+                checks = runner.gate_checks(**data)
+                self.assertIs(checks.get('recorded_duration'), False)
+                self.assertEqual(runner.check_status(checks), 'FAIL')
+                data['recording']['av']['observed_span_seconds'] = 1800
+                checks = runner.gate_checks(**data)
+                self.assertIs(checks['recorded_duration'], True)
+                self.assertIsNone(checks['duration'])
 
     def test_invalid_stages_remain_invalid_in_summary_and_exit_nonzero(self):
         self.bundle()

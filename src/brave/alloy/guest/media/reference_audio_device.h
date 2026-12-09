@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #ifndef BRAVE_ALLOY_GUEST_MEDIA_REFERENCE_AUDIO_DEVICE_H_
 #define BRAVE_ALLOY_GUEST_MEDIA_REFERENCE_AUDIO_DEVICE_H_
+#include "reference_pulse_wait.h"
 #include "reference_timeline.h"
 #include <algorithm>
 #include <atomic>
@@ -60,6 +61,7 @@ class AudioDevice {
         route.monitor_source == PA_INVALID_INDEX) return false;
     return Connect(server, route.monitor_name.c_str(), &route);
   }
+  void BeginShutdown() { wait_.BeginShutdown(); }
  private:
   bool Connect(const char* server, const char* sink, const Route* monitor) {
     if (!server || !*server || !sink || !*sink || loop_) return false;
@@ -75,9 +77,10 @@ class AudioDevice {
     if (pa_threaded_mainloop_start(loop_) < 0) { pa_threaded_mainloop_unlock(loop_); return false; }
     running_ = true;
     bool ok = true;
+    PulseWait<>::Progress connect_progress;
     while (pa_context_get_state(context_) != PA_CONTEXT_READY) {
       if (!PA_CONTEXT_IS_GOOD(pa_context_get_state(context_))) { ok = false; break; }
-      pa_threaded_mainloop_wait(loop_);
+      if (!WaitForPulseProgress(connect_progress)) { ok = false; break; }
     }
     if (ok) {
       const pa_sample_spec spec{PA_SAMPLE_FLOAT32LE, 48000, 2};
@@ -103,9 +106,10 @@ class AudioDevice {
         ok = pa_stream_connect_playback(stream_, sink, &attributes, flags, nullptr, nullptr) >= 0;
       }
     }
+    PulseWait<>::Progress stream_progress;
     while (ok && pa_stream_get_state(stream_) != PA_STREAM_READY) {
       if (!Good()) { ok = false; break; }
-      pa_threaded_mainloop_wait(loop_);
+      ok = WaitForPulseProgress(stream_progress);
     }
     if (ok && recording_) {
       success_ = false;
@@ -182,13 +186,15 @@ class AudioDevice {
     if (!live) DisarmUnderflow();
     bool ok = DeviceReady();
     const auto* source = static_cast<const uint8_t*>(data);
+    PulseWait<>::Progress progress;
     while (ok && bytes) {
       const size_t writable = pa_stream_writable_size(stream_);
       if (writable == size_t(-1)) { ok = false; break; }
-      if (!writable) { pa_threaded_mainloop_wait(loop_); ok = DeviceReady(); continue; }
+      if (!writable) { ok = WaitForPulseProgress(progress) && DeviceReady(); continue; }
       const size_t count = std::min(bytes, writable);
       ok = pa_stream_write(stream_, source, count, nullptr, 0, PA_SEEK_RELATIVE) >= 0;
       if (!ok) break;
+      progress.Advanced();
       underflow_.Submitted(count, live);
       if (submitted) *submitted += count;
       source += count; bytes -= count;
@@ -200,7 +206,7 @@ class AudioDevice {
     pa_threaded_mainloop_lock(loop_);
     DisarmUnderflow();
     success_ = false;
-    const bool ok = Good() && Wait(pa_stream_drain(stream_, Completed, this));
+    const bool ok = Good() && Wait(pa_stream_drain(stream_, Completed, this), true);
     pa_threaded_mainloop_unlock(loop_); return ok;
   }
   void ResetLiveUnderflow() {
@@ -309,10 +315,19 @@ class AudioDevice {
     return context_ && PA_CONTEXT_IS_GOOD(pa_context_get_state(context_)) &&
         stream_ && PA_STREAM_IS_GOOD(pa_stream_get_state(stream_));
   }
-  bool Wait(pa_operation* operation) {
+  bool Wait(pa_operation* operation, bool draining = false) {
     if (!operation) return false;
-    while (pa_operation_get_state(operation) == PA_OPERATION_RUNNING && DeviceReady())
-      pa_threaded_mainloop_wait(loop_);
+    PulseWait<>::Progress progress;
+    while (pa_operation_get_state(operation) == PA_OPERATION_RUNNING && DeviceReady()) {
+      if (draining) {
+        // Only consumption of submitted PCM extends a shutdown drain. Timing
+        // callbacks alone (including advancement past underrun) do not.
+        const auto* info = pa_stream_get_timing_info(stream_);
+        if (info && !info->read_index_corrupt && !info->write_index_corrupt)
+          progress.ObserveReadIndex(std::min(info->read_index, info->write_index));
+      }
+      if (!WaitForPulseProgress(progress)) break;
+    }
     const bool ok = DeviceReady() && pa_operation_get_state(operation) == PA_OPERATION_DONE && success_;
     if (pa_operation_get_state(operation) == PA_OPERATION_RUNNING) pa_operation_cancel(operation);
     pa_operation_unref(operation); return ok;
@@ -355,7 +370,13 @@ class AudioDevice {
     if (end < 0) self->success_ = false;
     Signal(data);
   }
-  static void Signal(void* data) { pa_threaded_mainloop_signal(static_cast<AudioDevice*>(data)->loop_, 0); }
+  bool WaitForPulseProgress(const PulseWait<>::Progress& progress) {
+    return wait_.WaitForPulseProgress(progress.time(),
+        [this] { pa_threaded_mainloop_unlock(loop_); },
+        [this] { pa_threaded_mainloop_lock(loop_); });
+  }
+  static void Signal(void* data) { static_cast<AudioDevice*>(data)->wait_.Signal(); }
+  PulseWait<> wait_;
   pa_threaded_mainloop* loop_ = nullptr;
   pa_context* context_ = nullptr;
   pa_stream* stream_ = nullptr;

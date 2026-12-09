@@ -14,8 +14,8 @@
 #include <vector>
 #include "include/alloy/alloy_guest_stream.h"
 namespace alloy::reference {
-// Identity is decoded from the same immutable leased image on the recorder
-// path. Native GPU presentation need not wait for that CPU inspection.
+// Identity is decoded from the same immutable leased image, whether or not
+// the recorder accepts it. Native GPU presentation need not wait for decoding.
 class PictureIdentity {
  public:
   void Publish(std::string fields) { std::lock_guard lock(mutex_); fields_ = std::move(fields); }

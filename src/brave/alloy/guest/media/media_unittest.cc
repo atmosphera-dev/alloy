@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/media/audio_output.h"
 #include "brave/alloy/guest/media/pcm_ring.h"
+#include "brave/alloy/guest/media/reference_picture_admission.h"
 #include "brave/alloy/guest/media/reference_player_failure.h"
 #include "brave/alloy/guest/media/reference_player_io.h"
+#include "brave/alloy/guest/media/reference_pulse_wait.h"
 #include "brave/alloy/guest/media/reference_acquire_fence.h"
 #include "brave/alloy/guest/media/reference_time_bridge.h"
 #include "brave/alloy/guest/media/session_clock.h"
@@ -11,6 +13,7 @@
 #include <array>
 #include <cstdlib>
 #include <fcntl.h>
+#include <future>
 #include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
@@ -26,6 +29,81 @@
 #include "testing/gtest/include/gtest/gtest.h"
 namespace alloy::guest::media {
 namespace {
+TEST(GuestReferencePicture, RecorderOverflowStillAdmitsNativeIdentityReadback) {
+  reference::PictureAdmission admission;
+  for (size_t i = 0; i < admission.kRecorderCapacity; ++i)
+    ASSERT_TRUE(admission.AdmitPicture(false).record);
+  const auto overflow = admission.AdmitPicture(true);
+  EXPECT_TRUE(overflow.display);
+  EXPECT_TRUE(overflow.readback);
+  EXPECT_FALSE(overflow.record);
+}
+
+TEST(GuestReferencePicture, NativeReadbackLeaseBoundIncludesWorkInFlight) {
+  reference::PictureAdmission admission;
+  for (size_t i = 0; i < admission.kRecorderCapacity; ++i)
+    ASSERT_TRUE(admission.AdmitPicture(false).record);
+  for (size_t i = 0; i < admission.kReadbackCapacity; ++i) {
+    const auto queued = admission.AdmitPicture(true);
+    ASSERT_TRUE(queued.readback);
+    ASSERT_FALSE(queued.record);
+  }
+  // A free encoder slot does not make room for a native lease.
+  admission.RecorderDequeued();
+  const auto full = admission.AdmitPicture(true);
+  EXPECT_FALSE(full.display);
+  EXPECT_FALSE(full.readback);
+  EXPECT_FALSE(full.record);
+  admission.ReadbackFinished();
+  const auto recovered = admission.AdmitPicture(true);
+  EXPECT_TRUE(recovered.display);
+  EXPECT_TRUE(recovered.readback);
+  EXPECT_TRUE(recovered.record);
+}
+
+TEST(GuestReferencePulse, ShutdownWakesBlockedWriteWait) {
+  reference::PulseWait<> wait;
+  std::promise<void> waiting, returned;
+  auto done = returned.get_future();
+  std::thread writer([&] {
+    wait.WaitForPulseProgress(std::chrono::steady_clock::now(),
+                             [&] { waiting.set_value(); }, [] {});
+    returned.set_value();
+  });
+  waiting.get_future().wait();
+  wait.BeginShutdown();
+  const auto state = done.wait_for(std::chrono::seconds(2));
+  // Rescue the waiter if shutdown missed it; a failed test must still join.
+  wait.Signal();
+  writer.join();
+  EXPECT_EQ(std::future_status::ready, state);
+}
+
+struct PulseTestClock : std::chrono::steady_clock {
+  static time_point now() { return time; }
+  static inline time_point time{};
+};
+
+TEST(GuestReferencePulse, ShutdownOnlyEndsAStalledDrainWait) {
+  using Wait = reference::PulseWait<PulseTestClock>;
+  PulseTestClock::time = {};
+  Wait wait;
+  Wait::Progress drain;
+  wait.BeginShutdown();
+  drain.ObserveReadIndex(0);
+  // PCM consumption spans several idle intervals after shutdown. Make the
+  // fake clock reach each deadline as the condition wait releases the loop.
+  for (int64_t read = 8; read <= 24; read += 8) {
+    PulseTestClock::time += Wait::kShutdownIdleLimit / 2;
+    drain.ObserveReadIndex(read);
+    EXPECT_TRUE(wait.WaitForPulseProgress(drain.time(),
+        [] { PulseTestClock::time += Wait::kShutdownIdleLimit; }, [] {}));
+  }
+  drain.ObserveReadIndex(24);  // A timing callback without PCM progress.
+  EXPECT_FALSE(wait.WaitForPulseProgress(drain.time(),
+      [] { ADD_FAILURE() << "A stalled drain must not wait again"; }, [] {}));
+}
+
 TEST(GuestReferencePlayer, InvalidOutputDirectoryReturnsStartupFailure) {
   base::ScopedTempDir root;
   ASSERT_TRUE(root.CreateUniqueTempDir());

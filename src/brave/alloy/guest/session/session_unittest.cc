@@ -530,7 +530,7 @@ TEST(GuestProviders, NavigationKeepsNativeWinnerBehindEarlierCrossFeatureAction)
   ASSERT_TRUE(sdk.AdmitInteraction(Feature::kStream, *owner, input, receive));
 
   auto admit = [&](Feature feature, stream::InteractionData action, ProviderReply reply) {
-    return native.AdmitNativeInteraction({*owner, 5, ViewReferee::Kind::kInteraction, action.id},
+    return native.AdmitNativeInteraction(feature, {*owner, 5, ViewReferee::Kind::kInteraction, action.id},
         [&, feature, action, reply](const ViewReferee::Claim& claim) mutable {
           action.outcome = claim.result ? claim.result->outcome : "retired";
           action.dispatch_us = claim.result ? claim.result->dispatch_us : 0;

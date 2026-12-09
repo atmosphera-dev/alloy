@@ -337,9 +337,10 @@ void View::Call(const Owner& owner, const std::string& operation,
       if (PackInteraction(value, &packed)) event(original, kInteractionOperation, std::move(packed));
       reply(ProviderResult::kOk, {});
     };
-    auto send_key = input.kind == "key" && browser_ ? BindNativeKey(browser_) : Input::SendKey{};
+    // Capture the native key target only if Input commits a shared key effect.
+    auto bind_key = [browser = browser_] { return BindNativeKey(browser); };
     input_.Dispatch(owner, generation_, rect(), popup_visible_, popup_, browser_, document_ready,
-                    std::move(input), clock_, std::move(receipt), std::move(check), std::move(send_key), reply);
+                    std::move(input), clock_, std::move(receipt), std::move(check), std::move(bind_key), reply);
     return;
   } else if (operation == "presentation-timing") {
     uint64_t timing[10] = {};

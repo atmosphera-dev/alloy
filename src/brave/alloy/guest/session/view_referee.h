@@ -63,7 +63,11 @@ class ViewReferee {
   Ticket AdmitWithClaim(Key key, ClaimedEffect effect);
   // Only a ticket owned by this view may defer provider cancellation to the
   // ordered native receipt. Operation names alone do not imply admission.
-  Ticket AdmitNativeInteraction(Key key, ClaimedEffect effect, const ProviderReply& reply);
+  Ticket AdmitNativeInteraction(Feature feature, Key key, ClaimedEffect effect,
+                                const ProviderReply& reply);
+  // Revoke this feature's unclaimed native work as a batch before cleanup or
+  // receipts can reenter. Other features and native winners keep their tickets.
+  void RetireNativeInteractions(Feature feature, std::function<void()> cleanup);
   // Native target cleanup is synchronous, even inside a receipt or native call.
   Ticket AdmitNativeCleanup(Key key, Effect cleanup);
   std::pair<Ticket, Ticket> AdmitPair(Key first, Effect first_effect,
@@ -108,6 +112,7 @@ class ViewReferee {
     std::shared_ptr<Action> action;
     bool native_claimed = false;
     bool native_cleanup = false;
+    std::optional<Feature> native_feature = {};
   };
   struct Effects {
     std::vector<std::function<void()>> receipts;

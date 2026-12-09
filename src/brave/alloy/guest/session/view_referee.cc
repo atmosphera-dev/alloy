@@ -73,11 +73,14 @@ ViewReferee::Ticket ViewReferee::AdmitWithClaim(Key key, ClaimedEffect effect) {
   return AdmitLocked(key, std::move(effect));
 }
 ViewReferee::Ticket ViewReferee::AdmitNativeInteraction(
-    Key key, ClaimedEffect effect, const ProviderReply& reply) {
+    Feature feature, Key key, ClaimedEffect effect, const ProviderReply& reply) {
   if (key.kind != Kind::kInteraction || !effect) return 0;
   std::lock_guard lock(mutex_);
   const auto ticket = AdmitLocked(key, std::move(effect));
-  if (ticket) reply.MarkReceiptAdmitted();
+  if (ticket) {
+    pending_.at(ticket).native_feature = feature;
+    reply.MarkReceiptAdmitted();
+  }
   return ticket;
 }
 ViewReferee::Ticket ViewReferee::AdmitNativeCleanup(Key key, Effect cleanup) {
@@ -182,6 +185,19 @@ void ViewReferee::RetireTickets(const std::vector<Ticket>& tickets) {
     DrainLocked(effects);
   }
   Deliver(std::move(effects));
+}
+void ViewReferee::RetireNativeInteractions(Feature feature, std::function<void()> cleanup) {
+  std::lock_guard delivery(delivery_);
+  Effects effects;
+  {
+    std::lock_guard lock(mutex_);
+    for (auto& [ticket, entry] : pending_) {
+      if (entry.native_feature == feature && !entry.claim && !entry.native_claimed)
+        entry.claim.emplace(Claim{Outcome::kRetired});
+    }
+    DrainLocked(effects);
+  }
+  Deliver(std::move(effects), std::move(cleanup));
 }
 bool ViewReferee::Pending(Ticket ticket) const {
   std::lock_guard lock(mutex_);

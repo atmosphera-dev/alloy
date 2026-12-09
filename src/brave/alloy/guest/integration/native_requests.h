@@ -49,10 +49,12 @@ class NativeRequests : public content::WebContentsObserver {
   std::shared_ptr<PendingAction> AdmitAction(Owner owner, stream::InteractionData action,
                                             ProviderReply reply);
   static void FinishAction(std::shared_ptr<PendingAction> action, std::string outcome,
-                           ProviderResult result = ProviderResult::kOk);
+                           ProviderResult result = ProviderResult::kOk,
+                           std::optional<uint64_t> dispatch_us = std::nullopt);
   void DispatchUiAction(Owner owner, const stream::InteractionData& action,
                         std::shared_ptr<PendingAction> pending, DeliveryCheck guard);
-  std::vector<std::weak_ptr<PendingAction>> pending_actions_;
+  void CompleteUiAction(Owner owner, const stream::InteractionData& action,
+                        std::shared_ptr<PendingAction> pending, DeliveryCheck guard);
   Owner owner_;
   const Event event_;
   const Owns owns_;

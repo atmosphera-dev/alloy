@@ -30,6 +30,41 @@ namespace {
 class GuestNativeSettingsTest : public ChromeRenderViewHostTestHarness {};
 class GuestNativeDeadlineTest : public ChromeRenderViewHostTestHarness {};
 
+TEST_F(GuestNativeDeadlineTest, CompleteUiUsesTimeBeforeNativeReply) {
+  site_records::RequestContextPolicy::AttachMemory(*profile());
+  content::WebContentsTester::For(web_contents())->NavigateAndCommit(GURL("https://menu.test/"));
+  const Owner owner{1, 1, 1, 1};
+  uint64_t request_id = 0, now = 42;
+  std::vector<stream::InteractionData> receipts;
+  NativeRequests requests(owner, [&](Owner, std::string operation, std::string payload) {
+    if (operation == "request") {
+      std::vector<std::string> fields;
+      ASSERT_TRUE(UnpackFields(payload, 5, &fields));
+      ASSERT_TRUE(ParseUnsigned(fields[0], &request_id));
+    } else if (operation == stream::kInteractionOperation) {
+      stream::InteractionData receipt;
+      ASSERT_TRUE(stream::UnpackInteraction(payload, &receipt));
+      receipts.push_back(std::move(receipt));
+    }
+  }, [](Owner) { return true; }, [&] { return now; }, [] { return 5; }, {},
+      std::make_shared<ViewReferee>(owner.view));
+  requests.Bind(web_contents());
+  requests.Call(owner, "start", {}, [](ProviderResult result, auto) { EXPECT_EQ(ProviderResult::kOk, result); });
+  auto* frame = web_contents()->GetPrimaryMainFrame();
+  content::AlloyGuestIntegration::Get(frame)->Request(frame,
+      content::AlloyGuestIntegration::Operation::kMenu, {}, base::BindOnce(
+          [](uint64_t* clock, std::optional<content::AlloyGuestIntegrationData>) { *clock = 99; }, &now));
+  ASSERT_NE(0u, request_id);
+  stream::InteractionData action{1, owner.document, 5, 0, 7, 0, "app", "menu-decision", {},
+      "{\"request\":\"" + std::to_string(request_id) + "\",\"allow\":false,\"reply\":\"{}\"}"};
+  std::string packed;
+  ASSERT_TRUE(stream::PackInteraction(action, &packed));
+  requests.Call(owner, "complete-ui", packed, [](ProviderResult result, auto) { EXPECT_EQ(ProviderResult::kOk, result); });
+  ASSERT_EQ(99u, now);
+  ASSERT_EQ(1u, receipts.size());
+  EXPECT_EQ(42u, receipts.front().dispatch_us);
+}
+
 TEST_F(GuestNativeDeadlineTest, NativeClipboardDeadlineRetiresBeforeAnyLateProviderReply) {
   site_records::RequestContextPolicy::AttachMemory(*profile());
   content::WebContentsTester::For(web_contents())->NavigateAndCommit(GURL("https://deadline.test/"));

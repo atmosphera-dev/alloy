@@ -94,7 +94,7 @@ std::shared_ptr<NativeRequests::PendingAction> NativeRequests::AdmitAction(
   pending->clock = clock_;
   const auto key = ViewReferee::Key{owner, action.generation, ViewReferee::Kind::kInteraction, action.id};
   ViewReferee::ClaimedEffect finish =
-      [pending, value = std::move(action), event = event_, owner, reply](
+      [value = std::move(action), event = event_, owner, reply](
           const ViewReferee::Claim& claim) mutable {
         value.dispatch_us = claim.result ? claim.result->dispatch_us : 0;
         value.outcome = claim.result ? claim.result->outcome : "retired";
@@ -102,18 +102,43 @@ std::shared_ptr<NativeRequests::PendingAction> NativeRequests::AdmitAction(
         if (stream::PackInteraction(value, &receipt)) event(owner, stream::kInteractionOperation, std::move(receipt));
         reply(claim.result ? claim.result->provider : ProviderResult::kRetired, {});
       };
-  pending->ticket = referee_->AdmitNativeInteraction(key, finish, reply);
+  pending->ticket = referee_->AdmitNativeInteraction(Feature::kIntegration, key, finish, reply);
   if (!pending->ticket) finish({ViewReferee::Outcome::kRetired});
-  std::erase_if(pending_actions_, [](const auto& action) { return action.expired(); });
-  pending_actions_.push_back(pending);
   return pending;
 }
 
 void NativeRequests::FinishAction(std::shared_ptr<PendingAction> pending, std::string outcome,
-                                  ProviderResult result) {
-  const auto time = outcome == "retired" ? 0 : pending->clock();
+                                  ProviderResult result, std::optional<uint64_t> dispatch_us) {
+  const auto time = outcome == "retired" ? 0 : (dispatch_us ? *dispatch_us : pending->clock());
   pending->referee->ResolveWithClaim(pending->ticket,
       {ViewReferee::Outcome::kDelivered, ViewReferee::ActionResult{time, std::move(outcome), result}});
+}
+
+void NativeRequests::CompleteUiAction(Owner owner, const stream::InteractionData& action,
+                                      std::shared_ptr<PendingAction> pending, DeliveryCheck guard) {
+  auto details = stream::ParseDetails(action.details);
+  uint64_t request_id = 0;
+  const bool parsed = details && details->GetType("request") == VTYPE_STRING &&
+      ParseUnsigned(details->GetString("request").ToString(), &request_id) &&
+      details->GetType("allow") == VTYPE_BOOL && details->GetType("reply") == VTYPE_STRING;
+  auto found = parsed ? pending_.find(request_id) : pending_.end();
+  auto info = found == pending_.end() ? nullptr : found->second;
+  const bool valid = parsed && info && info->ui_reply;
+  const bool clipboard_write = action.kind == "clipboard-write-outcome";
+  if (info && info->generation && action.generation != info->generation) {
+    FinishAction(std::move(pending), "retired", ProviderResult::kFailed);
+    return;
+  }
+  if (!referee_->ClaimNativeEffect(pending->ticket, {})) return;
+  const auto current_generation = generation_();
+  const auto dispatch_us = pending->clock();
+  const bool finished = valid && requests_.Finish(owner, request_id,
+      details->GetBool("allow"), details->GetString("reply").ToString(), std::move(guard));
+  const char* outcome = clipboard_write && !finished && action.generation != current_generation
+      ? "retired" : !finished || !info->accepted ? "rejected:denied" :
+      info->operation == Operation::kClipboardWrite ? "offered" : "accepted";
+  FinishAction(std::move(pending), outcome, finished ? ProviderResult::kOk :
+      clipboard_write ? ProviderResult::kRetired : ProviderResult::kFailed, dispatch_us);
 }
 
 void NativeRequests::DispatchUiAction(Owner owner, const stream::InteractionData& action,
@@ -375,29 +400,7 @@ void NativeRequests::Call(Owner owner, const std::string& operation,
       DispatchUiAction(owner, action, std::move(pending_action), std::move(check));
       return;
     }
-    auto details = stream::ParseDetails(action.details);
-    uint64_t request_id = 0;
-    bool valid = details && details->GetType("request") == VTYPE_STRING &&
-        ParseUnsigned(details->GetString("request").ToString(), &request_id) &&
-        details->GetType("allow") == VTYPE_BOOL &&
-        details->GetType("reply") == VTYPE_STRING;
-    auto found = valid ? pending_.find(request_id) : pending_.end();
-    auto info = found == pending_.end() ? nullptr : found->second;
-    valid = valid && info && info->ui_reply;
-    const bool clipboard_write = action.kind == "clipboard-write-outcome";
-    if (info && info->generation && action.generation != info->generation) {
-      FinishAction(pending_action, "retired", ProviderResult::kFailed);
-      return;
-    }
-    if (!referee_->ClaimNativeEffect(pending_action->ticket, {})) return;
-    const auto current_generation = generation_();
-    const bool finished = valid && requests_.Finish(owner, request_id,
-        details->GetBool("allow"), details->GetString("reply").ToString(), std::move(check));
-    const char* outcome = clipboard_write && !finished && action.generation != current_generation
-        ? "retired" : !finished || !info->accepted ? "rejected:denied" :
-        info->operation == Operation::kClipboardWrite ? "offered" : "accepted";
-    FinishAction(pending_action, outcome, finished ? ProviderResult::kOk :
-        clipboard_write ? ProviderResult::kRetired : ProviderResult::kFailed);
+    CompleteUiAction(owner, action, std::move(pending_action), std::move(check));
     return;
   }
   if (operation == "clipboard-changed" && payload.empty()) {
@@ -474,10 +477,7 @@ void NativeRequests::Close() {
   attached_ = false;
   auto callbacks = TakeRetiredCaptures();
   const auto referee = referee_;
-  auto actions = std::move(pending_actions_);
-  requests_.Close();
-  for (const auto& weak : actions)
-    if (auto action = weak.lock()) referee->Resolve(action->ticket, ViewReferee::Outcome::kRetired);
+  referee->RetireNativeInteractions(Feature::kIntegration, [this] { requests_.Close(); });
   for (auto& callback : callbacks) std::move(callback).Run();
 }
 

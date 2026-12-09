@@ -55,10 +55,15 @@ struct Request : public std::enable_shared_from_this<Request> {
         std::move(operation), std::move(payload), std::move(reply));
   }
   void End();
+  void RevokePublicationLocked() {
+    publication_write.reset();
+    publication_read.reset();
+  }
   bool PreparePublication() {
     if (kind != "clipboard-write") return true;
     std::lock_guard lock(mutex);
-    if (publication_read) return publication_write.is_valid();
+    if (!active || publication_reply_queued) return false;
+    if (publication_read) return true;
     int ends[2];
     if (pipe2(ends, O_CLOEXEC | O_NONBLOCK) != 0) return false;
     publication_read = std::make_shared<const base::ScopedFD>(ends[0]);
@@ -104,7 +109,7 @@ struct Request : public std::enable_shared_from_this<Request> {
         std::shared_ptr<const base::ScopedFD> guard;
         {
           std::lock_guard lock(mutex);
-          if (publication_reply_queued) return false;
+          if (!active || publication_reply_queued) return false;
           publication_reply_queued = true;
           guard = publication_read;
         }
@@ -124,7 +129,7 @@ struct Request : public std::enable_shared_from_this<Request> {
       bool needs_reply;
       {
         std::lock_guard lock(mutex);
-        publication_write.reset();
+        RevokePublicationLocked();
         needs_reply = !std::exchange(publication_reply_queued, true);
       }
       replied = true;
@@ -206,9 +211,13 @@ struct Read : public std::enable_shared_from_this<Read> {
 };
 
 void Request::End() {
-  active = false;
   std::vector<std::weak_ptr<Read>> cancelled;
-  { std::lock_guard lock(mutex); publication_write.reset(); cancelled.swap(reads); }
+  {
+    std::lock_guard lock(mutex);
+    active = false;
+    RevokePublicationLocked();
+    cancelled.swap(reads);
+  }
   for (const auto& weak : cancelled)
     if (auto read = weak.lock()) read->Finish(false);
 }

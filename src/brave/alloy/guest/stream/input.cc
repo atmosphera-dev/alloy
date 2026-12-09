@@ -215,9 +215,10 @@ void Input::RetireTarget(const std::string& identity, std::function<void()> lost
 void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
                       bool visible, const CefRect& popup, CefRefPtr<CefBrowser> browser, bool document_ready,
                       InteractionData input, std::function<uint64_t()> clock, Receipt receipt,
-                      DeliveryCheck check, SendKey send_key, const ProviderReply& provider_reply) {
+                      DeliveryCheck check, std::function<SendKey()> bind_key,
+                      const ProviderReply& provider_reply) {
   const auto ticket = referee_->AdmitNativeInteraction(
-      {owner, input.generation, ViewReferee::Kind::kInteraction, input.id},
+      Feature::kStream, {owner, input.generation, ViewReferee::Kind::kInteraction, input.id},
       [owner, value = input, receipt](const ViewReferee::Claim& claim) mutable {
         value.dispatch_us = claim.result ? claim.result->dispatch_us : 0;
         value.outcome = claim.result ? claim.result->outcome : "retired";
@@ -298,9 +299,10 @@ void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
     event.type = static_cast<cef_key_event_type_t>(type); event.modifiers = static_cast<uint32_t>(modifiers);
     event.character = character; event.unmodified_character = unmodified;
     event.is_system_key = system; event.focus_on_editable_field = editable;
-    dispatch = [this, host, owner, generation, identity, event, send_key] {
+    dispatch = [this, host, owner, generation, identity, event, bind_key = std::move(bind_key)] {
       if (identity.empty()) host->SendKeyEvent(event);
-      else if (send_key) DispatchKey(owner, generation, identity, event, send_key);
+      else if (auto send_key = bind_key ? bind_key() : SendKey{})
+        DispatchKey(owner, generation, identity, event, std::move(send_key));
     };
   } else if (input.kind == "touch") {
     CefTouchEvent event;

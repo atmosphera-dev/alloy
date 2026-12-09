@@ -6,6 +6,8 @@
 
 #include <future>
 #include <poll.h>
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "content/public/test/browser_task_environment.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
@@ -232,6 +234,35 @@ TEST(GuestNativeRequests, NotReadyInputDrainsBehindEarlierActionBeforeClose) {
   EXPECT_EQ((std::vector<std::string>{"1:retired", "2:rejected:document-not-ready", "2:reply", "closed"}), delivery);
 }
 
+TEST(GuestNativeRequests, CloseRetiresActionsBeforeDeliveringFirstReceipt) {
+  content::BrowserTaskEnvironment tasks;
+  auto referee = std::make_shared<ViewReferee>(kOwner.view);
+  std::vector<DeliveryCheck> admit;
+  std::vector<std::function<void(std::string)>> finish;
+  std::vector<std::string> outcomes;
+  NativeRequests requests(kOwner,
+      [&](Owner, std::string operation, std::string payload) {
+        ASSERT_EQ(stream::kInteractionOperation, operation);
+        stream::InteractionData action;
+        ASSERT_TRUE(stream::UnpackInteraction(payload, &action));
+        outcomes.push_back(action.outcome);
+        if (action.id == 1 && admit[1]()) finish[1]("accepted");
+      }, [](Owner) { return true; }, [] { return 42; }, [] { return 5; },
+      [&](Owner, const stream::InteractionData&, auto complete, auto check) {
+        admit.push_back(std::move(check)); finish.push_back(std::move(complete));
+      }, referee);
+  requests.Call(kOwner, "start", {}, [](ProviderResult result, auto) { EXPECT_EQ(ProviderResult::kOk, result); });
+  for (uint64_t id : {1, 2}) {
+    stream::InteractionData action{id, kOwner.document, 5, 0, 7, 0, "app", "edit", {}, "{}"};
+    std::string packed;
+    ASSERT_TRUE(stream::PackInteraction(action, &packed));
+    requests.Call(kOwner, "ui", packed, [](ProviderResult, auto) {});
+  }
+  ASSERT_EQ(2u, admit.size());
+  requests.Close();
+  EXPECT_EQ((std::vector<std::string>{"retired", "retired"}), outcomes);
+}
+
 class ClipboardHandler final : public AlloyGuestIntegrationHandler {
  public:
   void OnClipboardRequest(CefRefPtr<AlloyGuestClipboardRequest> request) override { received.set_value(request); }
@@ -249,6 +280,59 @@ class ClipboardHandler final : public AlloyGuestIntegrationHandler {
  private:
   IMPLEMENT_REFCOUNTING(ClipboardHandler);
 };
+
+CefRefPtr<AlloyGuestClipboardRequest> WaitForClipboardRequest(
+    ClipboardHandler& handler, std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
+  auto received = handler.received.get_future();
+  if (received.wait_for(timeout) != std::future_status::ready) return nullptr;
+  return received.get();
+}
+
+void RetireClipboardWorker(const std::shared_ptr<ExtensionSink>& sink) {
+  if (!sink) return;
+  sink->Retire();
+  sink->Wait();
+}
+
+TEST(GuestNativeRequests, MissingClipboardRequestReturnsWithoutAValue) {
+  CefRefPtr<ClipboardHandler> handler = new ClipboardHandler;
+  EXPECT_FALSE(WaitForClipboardRequest(*handler, std::chrono::milliseconds(0)));
+}
+
+TEST(GuestNativeRequests, EndedClipboardRequestReleasesItsPublicationReader) {
+  ExtensionEndpoint endpoint;
+  std::shared_ptr<ExtensionSink> sink;
+  std::shared_ptr<const base::ScopedFD> transport_guard;
+  endpoint.attach = [&](Feature, auto attached) { sink = attached; sink->OwnerChanged(kOwner); return true; };
+  endpoint.call = [](Feature, auto, auto, auto) { return true; };
+  endpoint.owned_call = [](Feature, Owner, auto, auto, auto reply) {
+    reply(ProviderResult::kOk, 0, {});
+    return true;
+  };
+  endpoint.transient_interact = [&](Feature, Owner, auto, auto, auto revocation) {
+    transport_guard = std::move(revocation);
+    return 1;
+  };
+  auto client = MakeClient(std::move(endpoint));
+  CefRefPtr<ClipboardHandler> handler = new ClipboardHandler;
+  base::ScopedClosureRunner retire(base::BindOnce(&RetireClipboardWorker, std::cref(sink)));
+  ASSERT_TRUE(client->Start(handler));
+  std::string packed;
+  EXPECT_TRUE(PackFields({"1", "clipboard-write", R"({"generation":"5","formats":[]})", "0", ""}, &packed));
+  sink->Event(kOwner, "request", packed);
+  auto request = WaitForClipboardRequest(*handler);
+  if (request) EXPECT_TRUE(request->CompleteWrite("wayland-clipboard", 7));
+  retire.RunAndReset();
+  ASSERT_TRUE(request);
+  ASSERT_TRUE(transport_guard);
+  pollfd pipe{transport_guard->get(), POLLIN, 0};
+  EXPECT_EQ(1, poll(&pipe, 1, 0));
+  EXPECT_NE(0, pipe.revents & POLLHUP);
+  std::weak_ptr<const base::ScopedFD> reader = transport_guard;
+  transport_guard.reset();
+  EXPECT_TRUE(reader.expired());
+  EXPECT_FALSE(request->CompleteWrite("late", 8));
+}
 
 TEST(GuestNativeRequests, ClipboardCancellationRevokesQueuedPublicationWithoutAnotherReply) {
   for (bool complete_first : {false, true}) {
@@ -271,11 +355,12 @@ TEST(GuestNativeRequests, ClipboardCancellationRevokesQueuedPublicationWithoutAn
     };
     auto client = MakeClient(std::move(endpoint));
     CefRefPtr<ClipboardHandler> handler = new ClipboardHandler;
+    base::ScopedClosureRunner retire(base::BindOnce(&RetireClipboardWorker, std::cref(sink)));
     ASSERT_TRUE(client->Start(handler));
     std::string packed;
     ASSERT_TRUE(PackFields({"1", "clipboard-write", R"({"generation":"5","formats":[]})", "0", ""}, &packed));
     sink->Event(kOwner, "request", packed);
-    auto request = handler->received.get_future().get();
+    auto request = WaitForClipboardRequest(*handler);
     ASSERT_TRUE(request);
     if (complete_first) {
       EXPECT_TRUE(request->CompleteWrite("wayland-clipboard", 7));
@@ -292,8 +377,6 @@ TEST(GuestNativeRequests, ClipboardCancellationRevokesQueuedPublicationWithoutAn
     EXPECT_FALSE(request->CompleteWrite("late", 8));
     EXPECT_EQ(1u, interactions);
     EXPECT_EQ(1u, cancellations);
-    sink->Retire();
-    sink->Wait();
   }
 }
 }  // namespace

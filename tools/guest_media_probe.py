@@ -55,7 +55,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def pcm(out, evidence, seconds, playback=False, stress=False):
-    source = generate(WORK / 'support/m4/media', max(90 if stress else 20, seconds + 20))
+    source = generate(WORK / 'support/m4/media', max(90 if stress else 20, seconds + 20),
+                      numbered_beeps=playback)
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     server.video = source
     server.lock = threading.Lock()
@@ -158,17 +159,21 @@ def pcm(out, evidence, seconds, playback=False, stress=False):
             app = evidence / 'app'
             result['app'] = json.loads((app / 'result.json').read_text())
             assert result['app']['encoded'] and result['app']['muxed'] and not result['app']['failed']
-            result['presentation'] = analyze.presentation(app)
-            result['recording'] = analyze.recording(app)
-            result['input'] = analyze.input_latency(client.events, app)
+            result['presentation'] = analyze.presentation(app, numbered_cues=True)
+            result['recording'] = analyze.recording(app, numbered_cues=True)
+            assert result['recording']['audio_frames'] == sum(v['frames'] for v in client.events
+                if v['event'] == 'pcm') + result['app']['timestamp_gap_frames']
+            assert not result['app']['audio_gaps'] and not result['app']['video_gaps']
             result['scope'] = 'CPU/shared-memory virtual display/private audio, decoded app recording'
             result['steady_seconds_requested'] = seconds
             # Persist measured failures too, before asserting acceptance.
             (evidence / 'measured.json').write_text(json.dumps(result, indent=2) + '\n')
             for consumer in ('presentation', 'recording'):
                 av = result[consumer]['av']
+                assert av is not None, (consumer, result[consumer].get('error'))
                 assert av['max_abs_offset_us'] <= 40000, (consumer, av)
                 assert abs(av['drift_change_us']) <= 20000, (consumer, av)
+            result['input'] = analyze.input_latency(client.events, app)
         return result
     finally:
         client.dispose()

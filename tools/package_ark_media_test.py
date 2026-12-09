@@ -80,7 +80,7 @@ def main():
                   'guest_test_support/media/__init__.py',
                   'guest_test_support/media/analyze.py', 'guest_test_support/media/visibility.py',
                   'guest_test_support/media/coverage.py', 'guest_test_support/media/endpoints.py',
-                  'guest_test_support/media/mux_timing.py'):
+                  'guest_test_support/media/mux_timing.py', 'guest_test_support/media/numbered_av.py'):
         target = support / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(repo / 'tools' / name, target)

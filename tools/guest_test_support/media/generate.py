@@ -5,11 +5,14 @@ import json
 from pathlib import Path
 import subprocess
 import time
+from .numbered_av import ffmpeg_tags, FIRST_CUE_FRAME, MAX_CUES
 
 
-def generate(destination: Path, seconds: int):
+def generate(destination: Path, seconds: int, *, numbered_beeps=False):
     destination.mkdir(parents=True, exist_ok=True)
-    video = destination / f'numbered-high-{seconds}s.mp4'
+    prefix = 'numbered-av-preamble-high' if numbered_beeps else 'numbered-high'
+    assert not numbered_beeps or seconds <= 2 * MAX_CUES
+    video = destination / f'{prefix}-{seconds}s.mp4'
     receipt = video.with_suffix('.json')
     if video.exists():
         data = json.loads(receipt.read_text())
@@ -24,11 +27,16 @@ def generate(destination: Path, seconds: int):
         else:
             continue
         filters.append(f'drawbox=x={bit * 8}:y=0:w=8:h=16:color=white:t=fill{enable}')
-    filters.append("drawbox=x=0:y=32:w=64:h=32:color=white:t=fill:enable='lt(mod(n,120),2)'")
+    first = FIRST_CUE_FRAME if numbered_beeps else 0
+    flash = f'gte(n,{first})*lt(mod(n-{first},120),2)' if first else 'lt(mod(n,120),2)'
+    filters.append(f"drawbox=x=0:y=32:w=64:h=32:color=white:t=fill:enable='{flash}'")
     # The quiet continuous carrier prevents normal audible-state hysteresis from
     # intentionally ending capture between beeps. Both pulse trains have PTS 0.
-    audio = (f'aevalsrc=0.01*sin(2*PI*83*t)+'
-             f'if(lt(mod(t\\,2)\\,0.02)\\,0.75*sin(2*PI*1000*t)\\,0):s=48000:d={seconds}')
+    tag = ffmpeg_tags() + '+' if numbered_beeps else ''
+    shift = first / 60
+    beep = f'gte(t\\,{shift})*lt(mod(t-{shift}\\,2)\\,0.02)' if first else 'lt(mod(t\\,2)\\,0.02)'
+    audio = (f'aevalsrc=0.01*sin(2*PI*83*t)+{tag}'
+             f'if({beep}\\,0.75*sin(2*PI*1000*t)\\,0):s=48000:d={seconds}')
     command = ['ffmpeg', '-hide_banner', '-nostdin', '-n', '-f', 'lavfi', '-i',
                f'color=black:s=1920x1080:r=60:d={seconds}', '-f', 'lavfi', '-i', audio,
                '-vf', ','.join(filters), '-c:v', 'libx264', '-preset', 'veryfast',

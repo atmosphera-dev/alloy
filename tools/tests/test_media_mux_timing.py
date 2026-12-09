@@ -16,7 +16,8 @@ from guest_test_support.media import mux_timing
 class MuxTiming(unittest.TestCase):
     def setUp(self):
         self.ids = [None, 17, 17, 19]
-        self.supplied = [dict(index=i, reference_us=10500 + pts, pts_us=pts, numbered=number is not None,
+        self.supplied = [dict(index=i, ready_app_us=10500 + pts, reference_us=10500 + pts + i * 16667,
+                              pts_us=pts, numbered=number is not None,
                               number=number or 0)
                          for i, (number, pts) in enumerate(zip(self.ids, (0, 16500, 32800, 50000)))]
         self.timing = dict(streams=[dict(time_base='1/2000')], frames=[dict(pts=x) for x in (2, 36, 68, 102)])

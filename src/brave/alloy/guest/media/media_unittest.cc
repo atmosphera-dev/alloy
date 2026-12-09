@@ -248,6 +248,24 @@ TEST(GuestPresentation, StartupWaitsForFirstDuePictureAndDrainsOnlyDueOnes) {
   EXPECT_EQ(&b, current); ASSERT_EQ(1u, queue.size());
   EXPECT_EQ(&c, queue.front());
 }
+TEST(GuestPresentation, VirtualDisplayTakesLatestAdmissionWithoutAReferenceDeadline) {
+  TimedPicture older{1080000}, newer{1097000};
+  TimedPicture* current = nullptr;
+  std::deque<TimedPicture*> queue{&older, &newer};
+  alloy::reference::SelectLatestAdmission(queue, current);
+  EXPECT_EQ(&newer, current);
+  EXPECT_TRUE(queue.empty());
+  alloy::reference::SelectLatestAdmission(queue, current);
+  EXPECT_EQ(&newer, current);
+}
+TEST(GuestPresentation, VirtualDisplayLatencyUsesAppPublicationAndAdmission) {
+  alloy::reference::PictureLatency latency;
+  latency.ObserveAdmission(1000000, 1002100);
+  latency.ObserveAdmission(1050000, 1052500);
+  latency.ObserveAdmission(1100000, 1101100);
+  EXPECT_EQ(3u, latency.observations());
+  EXPECT_EQ(2100u, latency.delay_us());
+}
 TEST(GuestPresentation, AudioDelayDoesNotHoldBackPictures) {
   constexpr int64_t offset = -1000000000000LL;
   constexpr uint64_t picture = 2000000, path_latency = 1500;
@@ -288,14 +306,18 @@ TEST(GuestPresentation, RecordingKeepsPositiveReferenceGapsWithinOneSourceGenera
   // Both consumers must still honor the timestamp, without dropping samples.
   EXPECT_EQ(1440u, alloy::reference::RecordingSamplePosition(origin + 30000, origin, 48000));
 }
-TEST(GuestPresentation, RecorderVideoOwnsIncomingReferencesNotAnAudioPhase) {
-  alloy::reference::PictureTimeline timeline;
+TEST(GuestPresentation, RecorderUsesAdmissionIntervalsEvenWhenPictureReferencesStep) {
+  alloy::reference::PictureAdmissionTimeline timeline;
   uint64_t pts = 0;
-  EXPECT_TRUE(timeline.Accept(1000000, &pts)); EXPECT_EQ(0u, pts);
-  EXPECT_TRUE(timeline.Accept(1016610, &pts)); EXPECT_EQ(16610u, pts);
-  EXPECT_TRUE(timeline.Accept(1033560, &pts)); EXPECT_EQ(33560u, pts);
-  EXPECT_FALSE(timeline.Accept(1033000, &pts));
-  EXPECT_TRUE(timeline.Accept(1083512, &pts)); EXPECT_EQ(83512u, pts);
+  struct Admission { uint64_t ready_app_us, compositor_us; };
+  const Admission first{1000000, 2000000}, second{1016610, 2016667},
+      stepped{1033560, 2066667}, backwards{1033000, 2083333}, later{1083512, 2100000};
+  EXPECT_TRUE(timeline.Accept(first, &pts)); EXPECT_EQ(0u, pts);
+  EXPECT_TRUE(timeline.Accept(second, &pts)); EXPECT_EQ(16610u, pts);
+  EXPECT_FALSE(timeline.Accept(second, &pts));
+  EXPECT_TRUE(timeline.Accept(stepped, &pts)); EXPECT_EQ(33560u, pts);
+  EXPECT_FALSE(timeline.Accept(backwards, &pts));
+  EXPECT_TRUE(timeline.Accept(later, &pts)); EXPECT_EQ(83512u, pts);
   EXPECT_EQ(1000000u, timeline.origin_us());
 }
 TEST(GuestPresentation, NativeStoppedPositionWithQueuedAudioRequiresStart) {

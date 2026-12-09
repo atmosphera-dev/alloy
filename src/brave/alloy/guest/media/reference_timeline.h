@@ -192,15 +192,17 @@ class LiveAudioSplice {
   size_t frame_ = kFrames;
 };
 
-// Recorder video owns its incoming picture references. Audio's first packet
-// cannot select the sampling phase, duplicate pictures or move their events.
-class PictureTimeline {
+// Recorder timestamps are monotonic app admissions, not capture predictions
+// or encoder completion. A hidden or discarded picture still has an admission.
+class PictureAdmissionTimeline {
  public:
-  bool Accept(uint64_t reference_us, uint64_t* pts_us) {
-    if (ready_ && reference_us < last_) return false;
-    if (!ready_) { origin_ = reference_us; ready_ = true; }
-    last_ = reference_us;
-    *pts_us = reference_us - origin_;
+  template <typename Picture>
+  bool Accept(const Picture& picture, uint64_t* pts_us) {
+    const auto admission_us = picture.ready_app_us;
+    if (ready_ && admission_us <= last_) return false;
+    if (!ready_) { origin_ = admission_us; ready_ = true; }
+    last_ = admission_us;
+    *pts_us = admission_us - origin_;
     return true;
   }
   uint64_t origin_us() const { return origin_; }
@@ -223,20 +225,33 @@ class PictureLatency {
       return;
     }
     const uint64_t session_us = PresentationReference(app_us, offset_us, 0);
-    samples_.push_back(session_us > reference_us ? session_us - reference_us : 0);
+    AddSample(session_us > reference_us ? session_us - reference_us : 0);
+  }
+  void ObserveAdmission(uint64_t ready_app_us, uint64_t presented_app_us) {
+    ++observations_;
+    AddSample(presented_app_us - ready_app_us);
+  }
+  uint64_t delay_us() const { return delay_us_; }
+  uint64_t observations() const { return observations_; }
+  uint64_t late_arrivals() const { return late_arrivals_; }
+ private:
+  void AddSample(uint64_t elapsed_us) {
+    samples_.push_back(elapsed_us);
     if (samples_.size() > 120) samples_.pop_front();
     std::vector<uint64_t> sorted(samples_.begin(), samples_.end());
     auto middle = sorted.begin() + sorted.size() / 2;
     std::nth_element(sorted.begin(), middle, sorted.end());
     delay_us_ = *middle;
   }
-  uint64_t delay_us() const { return delay_us_; }
-  uint64_t observations() const { return observations_; }
-  uint64_t late_arrivals() const { return late_arrivals_; }
- private:
   std::deque<uint64_t> samples_;
   uint64_t delay_us_ = 0, observations_ = 0, late_arrivals_ = 0;
 };
+template <typename Picture>
+void SelectLatestAdmission(std::deque<Picture>& queue, Picture& current) {
+  if (queue.empty()) return;
+  current = std::move(queue.back());
+  queue.clear();
+}
 template <typename Picture>
 void SelectPicture(std::deque<Picture>& queue, Picture& current, uint64_t target) {
   // Source timestamps are presentation boundaries, not interpolation points.

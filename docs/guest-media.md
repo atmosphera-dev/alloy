@@ -124,7 +124,7 @@ device's presentation clock, with its own buffering/resampling and loss choices.
 ## Reference consumers and acceptance
 
 `alloy_guest_media_consumer` is a test app, not part of the guest library. Its
-clocked virtual display copies actual leased pixels into its own framebuffer.
+virtual display presents the newest admitted picture in its own framebuffer.
 Its playback and monitor require an explicit Pulse server. By default they use
 the private `alloy_app` sink and its monitor, never the default desktop. The
 user-run hardware acceptance driver reads the current default sink and requires
@@ -142,7 +142,7 @@ Recording uses independent
 references/queues, an app-owned FFmpeg encoder, audio file and final muxer.
 The recorded audio is source PCM, not the playback sink monitor. Only the live
 audio observation uses that monitor. Final muxing stream-copies both encoded
-video and float PCM with their source-relative offsets; it never re-encodes PCM
+video and float PCM with their app-admission offsets; it never re-encodes PCM
 through a filter path that can reset the first audio timestamp to zero.
 `monitor-route.json` identifies the playback sink-input, sink and monitor source.
 Every `monitor.jsonl` PCM chunk records Pulse's sound-card-domain stream time,
@@ -265,7 +265,8 @@ protected GPU acceptance. The deterministic source uses H.264 High/yuv420p,
 not lossless High 4:4:4 Predictive; its receipt verifies profile and frame count.
 That syntax check alone does not prove which decoder Chromium selected.
 
-The virtual consumer selects the last source-due picture. The native consumer
+The virtual consumer selects the newest admitted picture without waiting for a
+capture reference deadline. The native consumer
 selects the latest retained eligible source picture and gives it one latch
 opportunity before another source can replace it. At admission, a
 picture superseded by another already-due picture can retire; future pictures
@@ -273,20 +274,21 @@ remain queued. The result counts these app-side retirements separately.
 Eligibility uses the consumer's presentation target, not necessarily CPU submission time.
 A picture beyond that target stays queued even when closer than the current picture;
 missing pictures never advance a later visual event. An expected display
-reference can also be later than its capture callback. Recording consumes each
-incoming picture's own reference timestamp, anchored at the first picture,
-rather than re-sampling pictures on an audio-origin 60 Hz grid. The app sends
+reference can also be later than its capture callback. Recording timestamps
+each picture when the app admits it, including pictures never presented. It
+uses the same app clock that timestamps the first admitted PCM packet; PCM
+retains its sample positions rather than encoding packet delivery jitter. The app sends
 timestamped raw BGRA to its FFmpeg child, which preserves frame PTS instead of
 duplicating/skipping pictures to force a fixed frame rate. Muxing preserves the
 relative first-picture/first-audio offset and does not truncate audio. Analysis
 reads actual decoded picture timestamps and the audio track's starting timestamp.
 
-The reference command `record <directory> [audio-delay-us]` presents pictures
-as soon as their session reference is due, waking on arrival or that deadline
-without another fixed display tick. The default audio delay (argument 0) is the
-rolling median of actual reference-to-presented-pixels latency over the last 120
-pictures available before their deadline. Already-late arrivals are counted
-separately: their historical backlog must not seed an audio FIFO delay. Before
+The reference command `record <directory> [audio-delay-us]` wakes the virtual
+presenter on picture arrival without another fixed display tick. The default
+audio delay (argument 0) is the rolling median of virtual admission-to-published
+latency or, on the native path, reference-to-feedback latency over the last 120
+pictures available before their native deadline. On the native path already-late
+arrivals are counted separately; their backlog does not seed the delay. Before
 the first timely observation the estimate is zero. A nonzero argument selects an audio-only delay for
 measurement; it never delays pictures. The app observes the Pulse stream's
 playback position, write/read indices, sink latency and playing state before
@@ -366,8 +368,7 @@ result records zero picture holdback, measured/selected audio delay, picture
 latency observations, source audio frames and inserted gap frames.
 These scheduling semantics do not themselves establish latency acceptance.
 
-The deadline-wakeup description above is for the older virtual consumer. Native
-Wayland mode uses the feedback-owned next presentation opportunity, wakes on
+Native Wayland mode uses the feedback-owned next presentation opportunity, wakes on
 source arrival/deadlines independently of repaint callbacks, and measures picture
 latency only when the compositor reports presentation, not when a CPU framebuffer
 is published. The audio correction and unchanged buffer requests are shared.
@@ -385,9 +386,13 @@ exchange; it verifies every source sample drains without another clock sample.
 
 The numbered source has original 1920x1080, 60 fps video with a binary frame ID,
 timestamped flash/beep pulses and a quiet carrier to keep audible-state capture
-active. The driver compares source, delivered, presented and decoded-recording
-counts separately. A/V acceptance inspects final decoded pixels and PCM and the
-app's display/audio-monitor observations, not callback counts or timestamps alone.
+active. The CPU A/V fixture puts a quiet audio ID before each beep. The analyzer
+requires a decodable ID for every observed onset, including a beep cut short at
+shutdown. It joins cues by ID, grading live virtual framebuffer publication
+against monitored playback and saved-picture PTS against byte-exact recorded
+PCM. Both gates retain the 40 ms offset and 20 ms drift limits. The old matching
+and reconstructed compositor-based file measurements are kept for comparison,
+not for acceptance. The driver also verifies decoded picture identities and PTS.
 Virtual endpoints are reference consumers, not a laptop display/speaker latency
 or performance guarantee. No measurements are claimed by this document.
 

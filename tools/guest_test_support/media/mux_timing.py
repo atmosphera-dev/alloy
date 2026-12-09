@@ -27,7 +27,7 @@ def check_frames(ids, supplied, timing, encoder_base, video_base_us, audio_base_
     previous = -1
     max_error = Fraction(0)
     for index, (picture_id, row, frame) in enumerate(zip(ids, supplied, frames)):
-        relative = row['reference_us'] - video_base_us
+        relative = row['ready_app_us'] - video_base_us
         if (row['index'] != index or row['pts_us'] != relative or
                 relative <= previous or picture_id != (row['number'] if row['numbered'] else None)):
             raise ValueError(f'Recording source picture identity/order changed at frame {index}.')

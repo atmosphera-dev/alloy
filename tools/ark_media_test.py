@@ -572,7 +572,7 @@ def assessment(root, events, seconds, analyze, visibility, collection=None):
     require(len(decoded_ids) == recording['decoded_frames'] == state['video_frames'],
             'Recording picture count changed during encoding/muxing.')
     pts_error = mux_timing.check_frames(decoded_ids, supplied, timing, encoder['streams'][0]['time_base'],
-                                       state['video_base_us'], state['audio_base_us'])
+                                        state['video_base_us'], state['audio_admission_base_us'])
     observed = sum(v['frames'] for v in events if v['event'] == 'pcm')
     checks = gate_checks(seconds, state, live, recording, inputs, rates, observed, True, valid,
                          coverage_seconds=collection['valid_seconds'] if collection else None,

@@ -1,11 +1,15 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from array import array
+from fractions import Fraction
+import math
 from pathlib import Path
 import sys
 import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from guest_test_support.media.analyze import observed_flashes, pair, pulse_samples, presentation_references
+from guest_test_support.media.analyze import (legacy_recording_metrics, monitor_beeps, numbered_metrics,
+    observed_flashes, pair, pulse_samples, presentation_references, read_av_metric)
+from guest_test_support.media import numbered_av
 
 
 class MediaAnalysisTests(unittest.TestCase):
@@ -69,6 +73,73 @@ class MediaAnalysisTests(unittest.TestCase):
         flashes, excluded = observed_flashes([(0, True), (1, True), (2, False), (3, True)], 1, 4)
         self.assertEqual(flashes, [3])
         self.assertEqual(excluded, [0])
+
+    def test_audio_identity_is_in_the_waveform_not_its_arrival_time(self):
+        onset = 9000
+        samples = array('f', [0]) * onset
+        for i in range(onset - 6600, onset - 240):
+            t = 2 * math.pi * i / 48000
+            samples[i] = .026 * sum(math.sin(t * frequency)
+                                    for frequency in numbered_av.cue_frequencies(713))
+        # The saved file ends immediately after the first audible sample.
+        samples.append(.75)
+        self.assertEqual(numbered_av.beep_cues(samples, 1), [(713, onset)])
+
+    def test_uncodable_onset_is_never_omitted_even_at_eof(self):
+        with self.assertRaisesRegex(AssertionError, 'undecodable beep onset at sample 9000'):
+            numbered_av.beep_cues(array('f', [0]) * 9000 + array('f', [.75]), 1)
+
+    def test_monitor_beeps_uses_only_the_containing_valid_audio_observation(self):
+        timing = [dict(first_sample=0, first_app_us=1000000, frames=480),
+                  dict(first_sample=600, first_app_us=1012500, frames=480, timing_valid=False),
+                  dict(first_sample=1080, first_app_us=1022500, frames=480)]
+        self.assertEqual(list(monitor_beeps(timing, [(1, 48), (2, 479), (3, 480), (4, 600),
+                                                    (5, 1128), (6, 1560)])),
+                         [(1, 1.001), (2, (1000000 + 479 / .048) / 1000000), (5, 1.0235)])
+
+    def test_numbered_metrics_retains_observed_flash_when_onset_is_undecodable(self):
+        result = numbered_metrics([(30, True, .5)], array('f', [0]) * 18000, [9000],
+                                  lambda _: .5, (0, 1))
+        self.assertIsNone(result['av'])
+        self.assertIn('undecodable beep onset', result['error'])
+        self.assertEqual(result['flash_cues'], [(0, .5)])
+
+    def test_read_av_metric_reports_a_pairing_failure_without_losing_the_other_lane(self):
+        self.assertEqual(read_av_metric(pair, [], [])['av'], None)
+        result = read_av_metric(pair, list(range(0, 20, 2)), list(range(0, 20, 2)))
+        self.assertEqual(result['av']['max_abs_offset_us'], 0)
+
+    def test_legacy_recording_metrics_rebuilds_reference_pts_on_the_same_pixels(self):
+        supplied = [dict(reference_us=1_000_000, ready_app_us=10_000_000)]
+        decoded = [(None, 0, False)]
+        for cue in range(10):
+            ref = 1_002_000 + cue * 2_000_000 + (17_000 if cue >= 5 else 0)
+            supplied += [dict(reference_us=ref), dict(reference_us=ref + 16_667)]
+            decoded += [(cue, 99, True), (cue, 100, False)]
+        samples = [cue * 2 * 48_000 for cue in range(10)]
+        result = legacy_recording_metrics(supplied, decoded, samples, 20 * 48_000, 1_000_000,
+                                          Fraction(1, 1000), Fraction(1, 1000))
+        self.assertAlmostEqual(result['first_offset_us'], 2000)
+        self.assertAlmostEqual(result['drift_change_us'], 17000)
+
+    def test_exact_identity_exposes_real_phase_step_and_never_uses_nearest_beep(self):
+        flashes = [(n, 2 * n + .012 + (.033 if n >= 5 else 0)) for n in range(9)]
+        beeps = [(n, 2 * n) for n in range(9)]
+        result = numbered_av.pair_cues(flashes, beeps, (0, 18))
+        self.assertAlmostEqual(result['drift_change_us'], 33000)
+        self.assertAlmostEqual(result['max_abs_offset_us'], 45000)
+        wrong = [(77 if n == 6 else n, t) for n, t in beeps]
+        with self.assertRaisesRegex(AssertionError, 'unpaired flash ID'):
+            numbered_av.pair_cues(flashes, wrong, (0, 18))
+
+    def test_every_cue_between_graded_endpoints_must_be_observed(self):
+        cues = [(n, 2 * n) for n in (0, 1, 2, 3, 4, 6, 7, 8)]
+        with self.assertRaisesRegex(AssertionError, 'missing or out-of-order cue IDs'):
+            numbered_av.pair_cues(cues, cues, (0, 18))
+
+    def test_two_flash_frames_are_one_cue_but_missing_first_is_not_backdated(self):
+        self.assertEqual(numbered_av.flash_cues([(149, False, 1.9), (151, True, 2.02),
+            (151, True, 2.03), (270, True, 4.03), (271, True, 4.04)]), [(1, 2.02), (2, 4.03)])
 
 
 if __name__ == '__main__':

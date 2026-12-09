@@ -15,8 +15,9 @@ inline std::vector<std::string> RecordingMuxArguments(const std::string& root,
       std::to_string(1000000 + us % 1000000).substr(1); };
   // Both tracks are already encoded in their final formats. Stream-copy PCM
   // as well as video: an audio decode/filter/encode path can rebase its first
-  // frame to zero, losing -itsoffset despite -copyts. No device timing belongs
-  // here, and no samples may be padded, trimmed or resampled to align tracks.
+  // frame to zero, losing -itsoffset despite -copyts. Both origins are app
+  // admissions; the PCM thereafter runs at its exact sample rate without
+  // trimming, padding or resampling to align it to pictures.
   return {"ffmpeg", "-hide_banner", "-nostdin", "-n", "-copyts",
       "-itsoffset", seconds(video_base - origin), "-i", root + "/video.mkv",
       "-itsoffset", seconds(audio_base - origin), "-f", "f32le", "-ar", "48000", "-ac", "2",

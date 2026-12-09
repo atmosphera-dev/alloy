@@ -217,10 +217,11 @@ class Player::State {
       }
       display_frames_.push_back(ready);
       // Source-latch backpressure cannot pin every engine credit when a window
-      // is hidden. Retire only pictures superseded by another already-due
-      // picture; future references remain queued, with no fixed quota or hold.
+      // is hidden. Wayland retains pictures with future deadlines; the
+      // virtual framebuffer publishes the latest completed app admission.
       const auto due = clock_ready_ ? PresentationReference(now_(), offset_, 0) : 0;
-      while (display_frames_.size() > 1 && display_frames_[1]->GetReferenceTimeUs() <= due) {
+      while (display_frames_.size() > 1 &&
+             (!wayland_window_ || display_frames_[1]->GetReferenceTimeUs() <= due)) {
         display_frames_.pop_front(); ++display_retired_pictures_;
       }
       // These are the reference app's recorder credits, not an engine quota.
@@ -246,8 +247,12 @@ class Player::State {
     bool gap = false;
     {
       std::lock_guard lock(mutex_);
-      if (!audio_base_) audio_base_ = packet->GetReferenceTimeUs();
-      if (!output_lost_) play_audio_.push_back({packet, now_()});
+      const auto arrival_us = now_();
+      if (!audio_base_) {
+        audio_base_ = packet->GetReferenceTimeUs();
+        audio_admission_base_ = arrival_us;
+      }
+      if (!output_lost_) play_audio_.push_back({packet, arrival_us});
       if (interactive_) {
         // Interactive mode plays audio but makes no recording.
       } else if (record_audio_.size() < 32) record_audio_.push_back(packet);
@@ -312,7 +317,7 @@ class Player::State {
     audio_.close(); monitor_pcm_.close();
     bool muxed = false;
     if (encoded && audio_samples_ && video_frames_) {
-      muxed = Wait(Spawn(RecordingMuxArguments(root_, video_base_, audio_base_),
+      muxed = Wait(Spawn(RecordingMuxArguments(root_, video_base_, audio_admission_base_),
                          -1, root_ + "/muxer.log"));
     }
     std::ofstream result(root_ + "/result.json");
@@ -320,6 +325,7 @@ class Player::State {
            << ",\"audio_frames\":" << audio_samples_ << ",\"video_frames\":" << video_frames_
            << ",\"video_gaps\":" << video_gaps_ << ",\"audio_gaps\":" << audio_gaps_
            << ",\"audio_base_us\":" << audio_base_ << ",\"presentation_delay_us\":0"
+           << ",\"audio_admission_base_us\":" << audio_admission_base_
            << ",\"video_base_us\":" << video_base_
            << ",\"audio_delay_us\":" << (configured_audio_delay_us_ ? configured_audio_delay_us_ : picture_latency_.delay_us())
            << ",\"picture_latency_us\":" << picture_latency_.delay_us()
@@ -689,22 +695,13 @@ class Player::State {
     uint64_t tick = 0;
     std::shared_ptr<const alloy::reference::Picture> front;
     while (!stopping_ && !failed_) {
-      uint64_t wanted = 0;
       {
         std::unique_lock lock(mutex_);
         cv_.wait(lock, [this] {
-          return stopping_ || failed_ || (clock_ready_ && !display_frames_.empty());
+          return stopping_ || failed_ || !display_frames_.empty();
         });
         if (stopping_ || failed_) break;
-        const auto wait = AudioWriteWait(display_frames_.front()->GetReferenceTimeUs(), now_(), offset_, 0, 0);
-        if (wait > 0) {
-          // Arrival, a clock exchange or the earliest source deadline can wake
-          // us. There is no independent display sampling tick or audio delay.
-          cv_.wait_for(lock, std::chrono::microseconds(wait));
-          continue;
-        }
-        wanted = PresentationReference(now_(), offset_, 0);
-        SelectPicture(display_frames_, front, wanted);
+        SelectLatestAdmission(display_frames_, front);
       }
       if (front) {
         // GPU readback already produced an immutable app-owned BGRA snapshot.
@@ -720,13 +717,13 @@ class Player::State {
         uint64_t latency = 0, audio_delay = 0;
         {
           std::lock_guard lock(mutex_);
-          picture_latency_.Observe(front->GetReferenceTimeUs(), front->ready_app_us, at, offset_);
+          picture_latency_.ObserveAdmission(front->ready_app_us, at);
           latency = picture_latency_.delay_us();
           audio_delay = configured_audio_delay_us_ ? configured_audio_delay_us_ : latency;
         }
         cv_.notify_all();
         const auto code = Inspect(*front);
-        presented_ << "{\"tick\":" << tick << ",\"app_us\":" << at << ",\"target_ref_us\":" << wanted
+        presented_ << "{\"tick\":" << tick << ",\"app_us\":" << at
                     << ",\"reference_us\":" << front->GetReferenceTimeUs()
                     << ",\"ready_app_us\":" << front->ready_app_us
                     << ",\"picture_latency_us\":" << latency << ",\"audio_delay_us\":" << audio_delay
@@ -877,10 +874,6 @@ class Player::State {
       audio_samples_ += packet->GetFrames();
       source_audio_frames_ += packet->GetFrames();
       if (!audio_) { Fail("recorder-audio-write"); break; }
-      {
-        std::lock_guard lock(mutex_);
-        record_audio_end_ = audio_base_ + audio_samples_ * 1000000 / 48000;
-      }
       cv_.notify_all();
     }
     audio_done_ = true; cv_.notify_all();
@@ -916,7 +909,7 @@ class Player::State {
   void RecordVideo() {
     std::shared_ptr<const alloy::reference::Picture> current;
     std::vector<uint8_t> canvas(1920 * 1080 * 4, 0);
-    PictureTimeline timeline;
+    PictureAdmissionTimeline timeline;
     for (;;) {
       uint64_t wanted = 0;
       {
@@ -929,7 +922,7 @@ class Player::State {
         wanted = current->GetReferenceTimeUs();
       }
       uint64_t pts = 0;
-      if (!timeline.Accept(wanted, &pts)) { Fail("recorder-nonmonotonic-picture-reference"); break; }
+      if (!timeline.Accept(*current, &pts)) { Fail("recorder-nonmonotonic-picture-admission"); break; }
       video_base_ = timeline.origin_us();
       PictureCode code{};
       const std::vector<uint8_t>* encoded_pixels = &canvas;
@@ -1015,7 +1008,7 @@ class Player::State {
   std::deque<AudioDevice::Observation> playback_clock_, monitor_clock_;
   AudioDevice::Observation last_playback_clock_, last_monitor_clock_;
   int64_t offset_ = 0;
-  uint64_t uncertainty_ = 0, audio_base_ = 0, video_base_ = 0, record_audio_end_ = 0;
+  uint64_t uncertainty_ = 0, audio_base_ = 0, audio_admission_base_ = 0, video_base_ = 0;
    uint64_t configured_audio_delay_us_ = 0;
    PictureLatency picture_latency_;
   uint64_t audio_samples_ = 0, video_frames_ = 0, video_gaps_ = 0, audio_gaps_ = 0;

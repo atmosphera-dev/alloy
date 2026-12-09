@@ -44,8 +44,12 @@ def run(client, evidence, url, seconds):
     client.wait('prepared', lambda v: v['media'])
     client.wait('configured', lambda v: v['width'] == 1920 and v['generation'] >= 2)
     client.wait('audio-state', lambda v: v['state'] == 'configured')
-    client.send('navigate ' + url)
-    client.wait('load', timeout=120)
+    after = len(client.events)
+    navigation = client.command('navigate ' + url, 'navigate-queued', lambda v: v['ok'])
+    # The live document may paint a refusal while a subresource still holds up
+    # the terminal navigation receipt. Grade refusal from actual pixels, not
+    # from presence or absence of that receipt.
+    picture = client.wait('frame', lambda v: v['document'] > 0, after=after, timeout=120)
     client.run_for(15)
     image, text = snapshot(client, evidence, 'youtube-initial')
     result['initial_capture'] = str(image)
@@ -54,6 +58,8 @@ def run(client, evidence, url, seconds):
         "video isn't available" in lower or 'video is unavailable' in lower):
         result.update(reason='site-refused-playback', player_text=text)
         return result
+    client.wait('load', lambda v: v['request'] == navigation['request'] and
+                v['document'] == picture['document'], after=after, timeout=120)
     client.command('click 640 380', 'click-queued')
     client.run_for(10)
     client.command('right-click 640 380', 'click-queued')

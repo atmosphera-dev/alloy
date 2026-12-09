@@ -4,6 +4,9 @@
 #define BRAVE_ALLOY_GUEST_MEDIA_REFERENCE_PICTURE_ADMISSION_H_
 
 #include <cstddef>
+#include <deque>
+#include <memory>
+#include <utility>
 
 namespace alloy::reference {
 
@@ -33,6 +36,36 @@ class PictureAdmission {
  private:
   size_t readbacks_ = 0;
   size_t recorder_queued_ = 0;
+};
+
+// Accessed under the player lock, within PictureAdmission's recorder credits.
+template <typename Picture>
+class RecorderPictureQueue {
+ public:
+  using PicturePtr = std::shared_ptr<const Picture>;
+  using Slot = std::shared_ptr<PicturePtr>;
+
+  // Place a recorder credit in ingress order, not in readback finish order.
+  Slot Reserve() {
+    auto slot = std::make_shared<PicturePtr>();
+    pictures_.push_back(slot);
+    return slot;
+  }
+
+  void Complete(const Slot& slot, PicturePtr picture) {
+    *slot = std::move(picture);
+  }
+
+  bool HasReadyPicture() const { return !pictures_.empty() && *pictures_.front(); }
+
+  PicturePtr TakeReadyPicture() {
+    auto picture = std::move(*pictures_.front());
+    pictures_.pop_front();
+    return picture;
+  }
+
+ private:
+  std::deque<Slot> pictures_;
 };
 
 }  // namespace alloy::reference

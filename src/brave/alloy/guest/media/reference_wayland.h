@@ -88,13 +88,35 @@ struct WindowInput {
   uint32_t code = 0, state = 0, latched = 0, locked = 0, group = 0;
   int fd = -1;
 };
+struct ClickReceipt {
+  uint64_t ordinal = 0;
+  uint64_t dispatch_app_us = 0;
+};
+// Accessed under the SDK consumer's mutex. The HUD measures only the newest
+// click, and receipt delivery need not wait for the input call to return.
+class InteractiveClickReceipts {
+ public:
+  void Accepted(uint64_t id, uint64_t document, uint64_t dispatch_app_us) {
+    if (document_ != document) { document_ = document; ordinal_ = 0; }
+    ++ordinal_;
+    id_ = id;
+    dispatch_app_us_ = dispatch_app_us;
+  }
+  ClickReceipt Lookup(uint64_t id, uint64_t document) const {
+    if (id != id_ || document != document_) return {};
+    return {ordinal_, dispatch_app_us_};
+  }
+ private:
+  uint64_t document_ = 0, ordinal_ = 0;
+  uint64_t id_ = 0, dispatch_app_us_ = 0;
+};
 struct InteractiveWindow {
   bool local_page = false;
   std::shared_ptr<ClipboardRequests> clipboard;
   std::function<uint64_t(const WindowInput&)> input;
   std::function<uint64_t()> repeat_deadline;
   std::function<void(int, int)> resize;
-  std::function<uint64_t(uint64_t)> dispatch_time;
+  std::function<ClickReceipt(uint64_t, uint64_t)> click_receipt;
   std::function<void(void*, int, int, const std::string&)> draw;
   std::atomic<uint64_t> inspect_until{0};
 };

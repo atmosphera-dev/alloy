@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/media/reference_clipboard.h"
+#include "brave/alloy/guest/media/reference_clipboard_state.h"
 
 #include <fcntl.h>
 #include <sys/random.h>
@@ -58,7 +59,7 @@ struct Copy : std::enable_shared_from_this<Copy> {
   Formats formats;
   std::function<void(std::shared_ptr<Copy>)> ready;
   uint32_t serial = 0;
-  uint64_t focus_epoch = 0;
+  uint64_t focus_epoch = 0, order = 0;
   size_t index = 0;
   uint64_t offset = 0;
 
@@ -252,12 +253,12 @@ class WaylandClipboard::State {
     for (auto& [source, publication] : sources_) {
       if (!publication.request) continue;
       const auto status = publication.commit->load();
-      if (status == ClipboardRequests::WriteResult::kCompleted && !publication.sync) {
+      if (publication.Completed()) {
         publication.request = nullptr;
         publication.commit.reset();
         // Commit once. A later normal selection replacement may destroy the
         // source, but a paste already handed off keeps its copied bytes.
-        for (auto& out : writes_) if (out.source == source) out.source = nullptr;
+        DetachClipboardSourceTransfers(writes_, source);
       } else if (status == ClipboardRequests::WriteResult::kRetired ||
                  now_ >= publication.deadline || !Admit(publication.request) ||
                  wl_display_get_error(display_)) {
@@ -328,6 +329,9 @@ class WaylandClipboard::State {
     ClipboardRequests::Commit commit;
     wl_callback* sync = nullptr;
     uint64_t deadline = 0;
+    bool Completed() const {
+      return !sync && (!request || commit->load() == ClipboardRequests::WriteResult::kCompleted);
+    }
   };
   bool Admit(const Request& request) const {
     return device_ && focused_ && !sequence_.empty() && document_ &&
@@ -433,6 +437,7 @@ class WaylandClipboard::State {
     copy->request = request;
     copy->serial = key_serial_;
     copy->focus_epoch = focus_epoch_;
+    copy->order = copy_order_.BeginCopy();
     copy->ready = [weak = std::weak_ptr(requests_)](std::shared_ptr<Copy> value) {
       if (auto requests = weak.lock()) {
         auto request = value->request;
@@ -444,7 +449,8 @@ class WaylandClipboard::State {
   void Publish(Copy& copy) {
     auto commit = requests_->Track(copy.request);
     if (!device_ || !commit || wl_display_get_error(display_) ||
-        copy.focus_epoch != focus_epoch_ || key_document_ != document_) {
+        copy.focus_epoch != focus_epoch_ || key_document_ != document_ ||
+        !copy_order_.CanPublish(copy.order)) {
       copy.request->Deny(); return;
     }
     auto* source = wl_data_device_manager_create_data_source(manager_);
@@ -463,6 +469,7 @@ class WaylandClipboard::State {
       } else wl_data_source_offer(source, format.c_str());
     }
     wl_data_device_set_selection(device_, source, copy.serial);
+    copy_order_.Published(copy.order);
     auto* sync = wl_display_sync(display_);
     if (!sync) { Cancel(this, source); return; }
     stored.sync = sync;
@@ -495,10 +502,11 @@ class WaylandClipboard::State {
     auto& s = *static_cast<State*>(data);
     auto publication = s.sources_.extract(source);
     if (!publication) return;
-    std::erase_if(s.writes_, [source](const Outgoing& out) { return out.source == source; });
     auto& value = publication.mapped();
+    const bool completed = value.Completed();
+    CancelClipboardSourceTransfers(s.writes_, source, completed);
     if (value.sync) wl_callback_destroy(value.sync);
-    if (value.request) value.request->Deny();
+    if (value.request && !completed) value.request->Deny();
     wl_data_source_destroy(source);
   }
 
@@ -513,6 +521,7 @@ class WaylandClipboard::State {
   std::map<wl_data_source*, Publication> sources_;
   std::vector<Incoming> reads_;
   std::vector<Outgoing> writes_;
+  ClipboardCopyOrder copy_order_;
   std::string sequence_;
   uint64_t salt_ = 0, selection_ = 0, focus_epoch_ = 0, document_ = 0, now_ = 0;
   uint64_t key_document_ = 0;

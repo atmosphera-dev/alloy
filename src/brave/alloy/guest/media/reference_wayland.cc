@@ -387,8 +387,6 @@ class WaylandWindow::State {
     if (press && interactive_->local_page) interactive_->inspect_until = input.captured + 3000000;
     const auto id = interactive_->input(input);
     if (id && press && hud_) {
-      if (click_document_ != input.document) { click_document_ = input.document; click_ordinal_ = 0; }
-      ++click_ordinal_;
       click_ = input; click_id_ = id; click_frames_.clear();
       SetHud("waiting");
       Emit("click-started", "");
@@ -536,13 +534,15 @@ class WaylandWindow::State {
   void UpdateClick() {
     while (click_.captured && !click_frames_.empty()) {
       const auto& [marker, feedback, reference] = click_frames_.front();
+      const auto receipt = interactive_->click_receipt(click_id_, click_.document);
       if (interactive_->local_page) {
+        if (!receipt.ordinal) break;
         const uint64_t bits = marker ? marker->load() : 1;
         if (!bits) break;  // Readback joins by immutable frame, not arrival order.
-        const auto expected = (click_ordinal_ & 65535) | (uint64_t(click_.x) << 16) | (uint64_t(click_.y) << 32);
+        const auto expected = (receipt.ordinal & 65535) | (uint64_t(click_.x) << 16) | (uint64_t(click_.y) << 32);
         if (bits != ((1ULL << 48) | expected)) { click_frames_.pop_front(); continue; }
       } else {
-        const auto dispatch = interactive_->dispatch_time(click_id_);
+        const auto dispatch = receipt.dispatch_app_us;
         if (!dispatch) break;
         if (reference < dispatch) { click_frames_.pop_front(); continue; }
       }
@@ -847,7 +847,7 @@ class WaylandWindow::State {
   bool pointer_inside_ = false, keyboard_focus_ = false, closing_ = false;
   wl_fixed_t pointer_x_ = 0, pointer_y_ = 0;
   WindowInput wheel_{WindowInput::kWheel};
-  uint64_t focus_document_ = 0, focus_generation_ = 0, click_ordinal_ = 0, click_document_ = 0;
+  uint64_t focus_document_ = 0, focus_generation_ = 0;
   uint64_t click_id_ = 0;
   WindowInput click_{WindowInput::kButton};
   struct ClickFrame {

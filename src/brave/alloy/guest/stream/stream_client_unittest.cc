@@ -361,6 +361,46 @@ TEST(GuestStreamClient, ReadyTimingIsLatestWinsWithinButNotAcrossEpochs) {
             handler->events);
 }
 
+TEST(GuestStreamClient, DelayedSampleDoesNotReplaceQueuedEpochClear) {
+  StreamFixture f;
+  CefRefPtr<Handler> handler = new Handler;
+  auto entered = handler->entered.get_future();
+  handler->unblock.set_value();
+  ASSERT_TRUE(f.stream->Start(handler, 2, 1024));
+  f.Event("configured", {"5", "10", "10", "1"});
+  ASSERT_EQ(std::future_status::ready, entered.wait_for(std::chrono::seconds(3)));
+  std::vector<std::pair<uint64_t, uint64_t>> sent;
+  std::vector<ExtensionCompletion> completions;
+  f.owned_call = [&](Feature, Owner, std::string, std::string payload,
+                     ExtensionCompletion completion) {
+    std::vector<std::string> fields;
+    if (!UnpackFields(payload, 10, &fields)) return false;
+    uint64_t epoch = 0, reference = 0;
+    if (!ParseUnsigned(fields[1], &epoch) || !ParseUnsigned(fields[2], &reference)) return false;
+    sent.emplace_back(epoch, reference);
+    completions.push_back(std::move(completion));
+    return true;
+  };
+  const auto sample = [&](uint64_t epoch) {
+    return f.stream->ReportPresentationFeedback(kOwner.document, 5, epoch,
+        10, 11, 12, 13, 14, 15, 16666666, 1);
+  };
+  ASSERT_TRUE(sample(9));
+  ASSERT_TRUE(f.stream->ReportPresentationFeedback(kOwner.document, 5, 9,
+      0, 0, 0, 0, 0, 0, 0, 0));
+  sample(9);
+  ASSERT_EQ(1u, completions.size());
+  auto first = completions.front();
+  first(ProviderResult::kOk, 0, {});
+  EXPECT_EQ((decltype(sent){{9, 10}, {9, 0}}), sent);
+  ASSERT_EQ(2u, completions.size());
+  sample(9);
+  ASSERT_TRUE(sample(10));
+  auto clear = completions.back();
+  clear(ProviderResult::kOk, 0, {});
+  EXPECT_EQ((decltype(sent){{9, 10}, {9, 0}, {10, 10}}), sent);
+}
+
 TEST(GuestStreamClient, TimingCallsShareRefereeAndRetireLatestPendingWithoutRevival) {
   StreamFixture f;
   CefRefPtr<Handler> handler = new Handler;

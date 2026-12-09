@@ -20,6 +20,19 @@
 #include "testing/gtest/include/gtest/gtest.h"
 namespace alloy::guest::media {
 namespace {
+TEST(GuestGpuLease, RefusedClickDoesNotAdvanceMarkerOrdinal) {
+  alloy::reference::InteractiveClickReceipts receipts;
+  // Click 1 was queued, then refused: there is no accepted receipt.
+  EXPECT_EQ(0u, receipts.Lookup(1, 5).ordinal);
+  receipts.Accepted(2, 5, 123);  // Receipt before Feed returns.
+  EXPECT_EQ(1u, receipts.Lookup(2, 5).ordinal);
+  EXPECT_EQ(123u, receipts.Lookup(2, 5).dispatch_app_us);
+  EXPECT_EQ(0u, receipts.Lookup(2, 6).ordinal);
+  receipts.Accepted(3, 5, 0);  // No clock mapping, but still a local marker.
+  EXPECT_EQ(2u, receipts.Lookup(3, 5).ordinal);
+  receipts.Accepted(4, 6, 456);
+  EXPECT_EQ(1u, receipts.Lookup(4, 6).ordinal);
+}
 GpuAllocation FakeStorage() {
   GpuAllocation a;
   a.layout = {123, kGpuArgb8888, 0, {{8, 0, 16}}};

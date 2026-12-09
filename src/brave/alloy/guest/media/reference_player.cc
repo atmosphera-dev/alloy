@@ -222,7 +222,7 @@ class Player::State {
       if (interactive_ && interactive_->local_page && ready->ready_app_us <= interactive_->inspect_until) {
         if (ready->readback && readback_frames_.size() < 3) {
           ready->click_marker = std::make_shared<std::atomic<uint64_t>>(0);
-          readback_frames_.push_back({ready, false});
+          readback_frames_.push_back({ready, nullptr});
         } else if (!ready->readback) {
           ready->click_marker = std::make_shared<std::atomic<uint64_t>>(ClickMarker(*ready));
         }
@@ -238,8 +238,9 @@ class Player::State {
       }
       // These are the reference app's recorder credits, not an engine quota.
       // The remaining negotiated slots keep presentation independent of a slow encoder.
-      if (admission.readback) readback_frames_.push_back({std::move(ready), admission.record});
-      else if (admission.record) record_frames_.push_back(std::move(ready));
+      auto slot = admission.record ? record_frames_.Reserve() : nullptr;
+      if (admission.readback) readback_frames_.push_back({std::move(ready), std::move(slot)});
+      else if (slot) record_frames_.Complete(slot, std::move(ready));
     }
     if (gap) report_("recorder-gap", identity_gap ? ",\"kind\":\"video\",\"reason\":\"readback-capacity\"" :
         ",\"kind\":\"video\"");
@@ -900,7 +901,7 @@ class Player::State {
         window_.Wake();
         continue;
       }
-      if (!snapshot->pixels) { Fail(job.record ? "recorder-gpu-readback" : "identity-gpu-readback"); break; }
+      if (!snapshot->pixels) { Fail(job.recorder_slot ? "recorder-gpu-readback" : "identity-gpu-readback"); break; }
       if (snapshot->on_readback) snapshot->on_readback(*snapshot);
       // Encoder backlog retains only CPU bytes/metadata, not engine GPU slots.
       snapshot->ReleaseFrameAfterReadback();
@@ -908,7 +909,7 @@ class Player::State {
       {
         std::lock_guard lock(mutex_);
         picture_admission_.ReadbackFinished();
-        if (job.record) record_frames_.push_back(std::move(snapshot));
+        if (job.recorder_slot) record_frames_.Complete(job.recorder_slot, std::move(snapshot));
       }
       cv_.notify_all();
     }
@@ -923,10 +924,10 @@ class Player::State {
       uint64_t wanted = 0;
       {
         std::unique_lock lock(mutex_);
-        cv_.wait(lock, [this] { return failed_ || !record_frames_.empty() || (stopping_ && readback_done_); });
+        cv_.wait(lock, [this] { return failed_ || record_frames_.HasReadyPicture() || (stopping_ && readback_done_); });
         if (failed_) break;
-        if (record_frames_.empty()) { if (stopping_ && readback_done_) break; else continue; }
-        current = record_frames_.front(); record_frames_.pop_front();
+        if (!record_frames_.HasReadyPicture()) break;
+        current = record_frames_.TakeReadyPicture();
         picture_admission_.RecorderDequeued();
         wanted = current->GetReferenceTimeUs();
       }
@@ -1023,10 +1024,11 @@ class Player::State {
   uint64_t audio_samples_ = 0, video_frames_ = 0, video_gaps_ = 0, audio_gaps_ = 0;
     uint64_t source_audio_frames_ = 0, timestamp_gap_frames_ = 0, playback_source_audio_frames_ = 0;
   uint64_t playback_device_starts_ = 0;
-  std::deque<std::shared_ptr<const alloy::reference::Picture>> display_frames_, record_frames_;
+  std::deque<std::shared_ptr<const alloy::reference::Picture>> display_frames_;
+  RecorderPictureQueue<alloy::reference::Picture> record_frames_;
   struct ReadbackJob {
     std::shared_ptr<const alloy::reference::Picture> picture;
-    bool record = false;
+    RecorderPictureQueue<alloy::reference::Picture>::Slot recorder_slot;
   };
   std::deque<ReadbackJob> readback_frames_;
   PictureAdmission picture_admission_;

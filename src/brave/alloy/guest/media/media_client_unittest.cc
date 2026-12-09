@@ -5,6 +5,7 @@
 #include <chrono>
 #include <fcntl.h>
 #include <future>
+#include <optional>
 #include <utility>
 
 #include "brave/alloy/guest/media/pcm_ring.h"
@@ -20,12 +21,14 @@ class PacketHandler final : public AlloyGuestMediaHandler {
  public:
   void OnAudioPacket(CefRefPtr<AlloyGuestAudioPacket> packet) override {
     retained.set_value(std::move(packet));
+    if (finish_callback.valid()) finish_callback.wait();
   }
   void OnClockSample(int64_t, uint64_t, uint64_t) override {}
   void OnStreamState(const CefString&, uint64_t) override { state.set_value(); }
   void OnUnavailable() override { ++unavailable; }
   void OnClosed() override {}
   std::promise<CefRefPtr<AlloyGuestAudioPacket>> retained;
+  std::shared_future<void> finish_callback;
   std::promise<void> state;
   int unavailable = 0;
  private:
@@ -33,7 +36,26 @@ class PacketHandler final : public AlloyGuestMediaHandler {
 };
 
 struct ClientFixture {
-  ~ClientFixture() { if (sink) { sink->Retire(); sink->Wait(); } }
+  ~ClientFixture() {
+    ResumePacketCallback();
+    if (sink) { sink->Retire(); sink->Wait(); }
+  }
+
+  void PausePacketCallback(PacketHandler& handler) {
+    callback_gate.emplace();
+    handler.finish_callback = callback_gate->get_future().share();
+  }
+
+  void ResumePacketCallback() {
+    if (!callback_gate) return;
+    callback_gate->set_value();
+    callback_gate.reset();
+  }
+
+  bool WaitForCreditRelease() {
+    ResumePacketCallback();
+    return credit_released.get_future().wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+  }
 
   bool Start(CefRefPtr<PacketHandler> handler) {
     ExtensionEndpoint endpoint;
@@ -52,7 +74,9 @@ struct ClientFixture {
       EXPECT_EQ(Feature::kMedia, feature);
       EXPECT_EQ(kOwner, owner);
       uint64_t id = 0;
-      return ParseUnsigned(token, &id) && ring.Release(owner, id);
+      const bool released = ParseUnsigned(token, &id) && ring.Release(owner, id);
+      if (released && id == awaited_credit) credit_released.set_value();
+      return released;
     };
     client = MakeClient(std::move(endpoint));
     return client->Start(handler, 48000, kLayout, 2, 2, 16);
@@ -72,6 +96,9 @@ struct ClientFixture {
   std::shared_ptr<ExtensionSink> sink;
   CefRefPtr<AlloyGuestMedia> client;
   ExtensionCompletion start_completion;
+  std::optional<std::promise<void>> callback_gate;
+  uint64_t awaited_credit = 0;
+  std::promise<void> credit_released;
 };
 
 TEST(GuestPcmClient, CancelledStartNotifiesLiveClientButNotRetiredClient) {
@@ -110,6 +137,8 @@ TEST(GuestPcmClient, ReturnsUntrackedLateCreditButNotDuplicateOfRetainedPacket) 
   ASSERT_TRUE(PackPcm(*late, &late_description));
   ASSERT_TRUE(PackPcm(*retained, &retained_description));
   CefRefPtr<PacketHandler> handler = new PacketHandler;
+  f.PausePacketCallback(*handler);
+  f.awaited_credit = retained->token;
   auto result = handler->retained.get_future();
   ASSERT_TRUE(f.Start(handler));
   f.Resource(*retained, retained_description);
@@ -128,6 +157,7 @@ TEST(GuestPcmClient, ReturnsUntrackedLateCreditButNotDuplicateOfRetainedPacket) 
   EXPECT_GE(f.ring.Handle(retained->token), 0);
   EXPECT_TRUE(f.ring.Capture(kOwner, channels, 2, 3, 0, 0));
   packet = nullptr;
+  ASSERT_TRUE(f.WaitForCreditRelease());
   EXPECT_LT(f.ring.Handle(retained->token), 0);
   f.sink->Retire();
   f.sink->Wait();

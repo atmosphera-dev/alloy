@@ -84,6 +84,20 @@ TEST(GuestReferencePicture, RecorderOverflowStillAdmitsNativeIdentityReadback) {
   EXPECT_FALSE(overflow.record);
 }
 
+TEST(GuestReferencePicture, ReadyCpuPictureWaitsForEarlierGpuReadback) {
+  reference::RecorderPictureQueue<uint64_t> queue;
+  auto gpu = queue.Reserve();
+  auto cpu = queue.Reserve();
+  queue.Complete(cpu, std::make_shared<const uint64_t>(20));
+  EXPECT_FALSE(queue.HasReadyPicture());
+  queue.Complete(gpu, std::make_shared<const uint64_t>(10));
+  ASSERT_TRUE(queue.HasReadyPicture());
+  EXPECT_EQ(10u, *queue.TakeReadyPicture());
+  ASSERT_TRUE(queue.HasReadyPicture());
+  EXPECT_EQ(20u, *queue.TakeReadyPicture());
+  EXPECT_FALSE(queue.HasReadyPicture());
+}
+
 TEST(GuestReferencePicture, NativeReadbackLeaseBoundIncludesWorkInFlight) {
   reference::PictureAdmission admission;
   for (size_t i = 0; i < admission.kRecorderCapacity; ++i)

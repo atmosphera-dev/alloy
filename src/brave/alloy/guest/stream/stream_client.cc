@@ -117,6 +117,8 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     {
       std::lock_guard lock(mutex_);
       if (!started_ || document != owner_.document || !Current(owner_, generation)) return false;
+      if (!CanQueueTiming(active_timing_, generation, sample) ||
+          !CanQueueTiming(pending_timing_, generation, sample)) return false;
       const auto id = ++timing_ticket_;
       std::weak_ptr<State> weak = shared_from_this();
       const auto ticket = referee_->Admit({owner_, generation, ViewReferee::Kind::kTiming, id},
@@ -124,7 +126,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
             if (auto self = weak.lock()) self->TimingComplete(id);
           });
       if (!ticket) return false;
-      TimingCall next{owner_, generation, std::move(payload), id, ticket};
+      TimingCall next{owner_, generation, sample.epoch, sample.clear(), std::move(payload), id, ticket};
       if (active_timing_) {
         if (pending_timing_) superseded = pending_timing_->ticket;
         pending_timing_ = std::move(next);
@@ -389,11 +391,20 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   }
   struct TimingCall {
     Owner owner;
-    uint64_t generation;
+    uint64_t generation, epoch;
+    bool clear;
     std::string payload;
     uint64_t id;
     ViewReferee::Ticket ticket;
   };
+  // An epoch clear is terminal. An out-of-order observation must not evict
+  // it before the provider has a chance to enforce that same rule.
+  bool CanQueueTiming(const std::optional<TimingCall>& previous, uint64_t generation,
+                      const PresentationTiming& sample) const {
+    return !previous || previous->owner != owner_ || previous->generation != generation ||
+        sample.epoch > previous->epoch ||
+        (sample.epoch == previous->epoch && (!previous->clear || sample.clear()));
+  }
   struct TimingReceipt {
     Owner owner;
     uint64_t generation, epoch;

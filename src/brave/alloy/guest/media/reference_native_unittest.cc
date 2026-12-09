@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include "brave/alloy/guest/media/reference_clipboard_state.h"
 #include "brave/alloy/guest/media/reference_wayland.h"
 
 #include <sys/eventfd.h>
@@ -11,6 +12,28 @@
 
 namespace alloy::reference {
 namespace {
+TEST(GuestReferenceClipboard, OlderCopyCannotReplaceNewerPublication) {
+  ClipboardCopyOrder order;
+  const auto older = order.BeginCopy(), newer = order.BeginCopy();
+  EXPECT_TRUE(order.CanPublish(older));  // Starting a newer copy alone is not publication.
+  ASSERT_TRUE(order.CanPublish(newer));
+  order.Published(newer);
+  EXPECT_FALSE(order.CanPublish(older));
+  EXPECT_FALSE(order.CanPublish(newer));
+  EXPECT_TRUE(order.CanPublish(order.BeginCopy()));
+}
+
+TEST(GuestReferenceClipboard, CancelledSourceKeepsCompletedOutgoingTransfer) {
+  struct Transfer { int* source; int bytes; };
+  int completed, pending;
+  std::vector<Transfer> writes{{&completed, 7}, {&pending, 11}};
+  CancelClipboardSourceTransfers(writes, &completed, true);
+  CancelClipboardSourceTransfers(writes, &pending, false);
+  ASSERT_EQ(1u, writes.size());
+  EXPECT_EQ(nullptr, writes[0].source);
+  EXPECT_EQ(7, writes[0].bytes);
+}
+
 TEST(GuestReferenceWayland, PendingRepaintRequiresReleasedSlotForBothSourceKinds) {
   WindowPicture picture;
   for (bool native : {false, true}) {

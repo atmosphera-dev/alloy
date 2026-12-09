@@ -277,9 +277,8 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
           details->GetString("action") == "down" && details->GetInt("button") == 0) {
         std::lock_guard lock(mutex_);
         const int64_t app = static_cast<int64_t>(value->GetDispatchTimeUs()) - clock_offset_;
-        if (clock_valid_ && app > 0) {
-          last_dispatched_click_ = value->GetId(); last_dispatch_app_us_ = app;
-        }
+        click_receipts_.Accepted(value->GetId(), value->GetDocumentId(),
+                                 clock_valid_ && app > 0 ? app : 0);
       }
       return;
     }
@@ -330,9 +329,9 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
         if (!window->clipboard) Event("clipboard-unavailable");
         window->input = [this](const WindowInput& event) { return NativeInput(event); };
         window->repeat_deadline = [this] { return input_seat_ ? input_seat_->GetRepeatDeadlineUs() : 0; };
-        window->dispatch_time = [this](uint64_t id) {
+        window->click_receipt = [this](uint64_t id, uint64_t document) {
           std::lock_guard lock(mutex_);
-          return id == last_dispatched_click_ ? last_dispatch_app_us_ : uint64_t{0};
+          return click_receipts_.Lookup(id, document);
         };
         window->draw = DrawClickTiming;
       } else { input >> path >> delay_us; }
@@ -503,7 +502,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   CefRefPtr<AlloyInputSeat> input_seat_;  // Wayland sequence.
   CefRefPtr<AlloyInputTarget> input_target_;  // Under mutex_.
   int64_t clock_offset_ = 0;
-  uint64_t last_dispatched_click_ = 0, last_dispatch_app_us_ = 0;
+  alloy::reference::InteractiveClickReceipts click_receipts_;
   bool clock_valid_ = false;
   bool wayland_window_ = false;
   bool native_timing_ = false;

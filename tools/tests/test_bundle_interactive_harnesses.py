@@ -1,0 +1,112 @@
+# SPDX-FileCopyrightText: 2026 Alex Indigo
+# SPDX-License-Identifier: LGPL-3.0-or-later
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import ark_media_test as runner
+import guest_input_probe as input_probe
+import run_interactive_wayland as interactive_probe
+
+
+class ReachedInput(Exception):
+    pass
+
+
+class BundleInteractiveHarnessTests(unittest.TestCase):
+    def run_harness(self, harness, *, check_gpu):
+        with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
+            root = Path(temporary)
+            bundle = root / 'bundle'
+            (bundle / 'support').mkdir(parents=True)
+            # Let the legacy input harness reach Popen in the independent GPU test.
+            if check_gpu:
+                (bundle / 'results').mkdir()
+            state = root / 'state' / 'alloy-guest-test' / 'results'
+            state.mkdir(parents=True)
+            (state / 'stale-run').mkdir()
+            evidence = root / 'evidence'
+            runtime = root / 'runtime'
+            runtime.mkdir()
+            sock = runtime / 'wayland-0'
+            process = mock.Mock(poll=lambda: 0)
+            checkpoint = mock.Mock(side_effect=ReachedInput)
+
+            def interactive(_bundle, result, *_args, **_kwargs):
+                self.assertEqual(result.parent, state)
+                (result / 'consumer.log').write_bytes(b'{"event":"window-created"}\n')
+                return 0
+
+            def launch(command, *, env, **kwargs):
+                if command[0] == 'sway':
+                    return process
+                self.assertEqual(env['PYTHONPATH'], str(bundle / 'support'))
+                self.assertEqual(env['XDG_STATE_HOME'], str(root / 'state'))
+                if check_gpu:
+                    self.assertIsNone(json.loads(command[3])['gpu'])
+                    checkpoint()
+                with mock.patch.dict(os.environ, env, clear=True):
+                    self.assertEqual(runner.main(command[4:]), 0)
+                return process
+
+            patch = lambda obj, name, **kw: stack.enter_context(mock.patch.object(obj, name, **kw))
+            stack.enter_context(mock.patch.dict(os.environ, XDG_STATE_HOME=str(root / 'state'),
+                                                TMPDIR='/home/builder/work/tmp'))
+            patch(runner.os, 'umask')
+            patch(runner, 'wayland_session')
+            patch(runner, 'interactive_session', side_effect=interactive)
+            patch(harness.socket, 'gethostname', return_value='alloy-gm-m4')
+            patch(harness, 'AudioService', return_value=mock.Mock(server='unix:private'))
+            patch(harness.subprocess, 'Popen', side_effect=launch)
+            patch(harness.subprocess, 'check_output', return_value=b'[{"name":"alloy_app"}]')
+            patch(harness.http.server, 'ThreadingHTTPServer', return_value=mock.MagicMock(server_port=1234))
+            patch(harness.threading, 'Thread')
+            patch(sys, 'argv', new=[harness.__name__, '--bundle', str(bundle), '--evidence', str(evidence)])
+            if harness is input_probe:
+                def run_layout(bundle, guest_out, regular, fixture, output, layout, fault):
+                    return harness.run_layout_in(bundle, guest_out, regular, fixture, output, layout, runtime, fault)
+
+                patch(harness, 'run_layout', side_effect=run_layout)
+                patch(harness, 'Fixture')
+                patch(harness, 'NativeClipboard')
+                patch(harness, 'VirtualSeat', return_value=mock.MagicMock())
+                wait_values = iter([sock, runtime / 'sway-ipc.sock', {'type': 'ready'}])
+
+                def wait(observe, _process):
+                    try:
+                        return next(wait_values)
+                    except StopIteration:
+                        self.assertTrue(observe())
+
+                patch(harness, 'wait', side_effect=wait)
+                patch(harness.time, 'sleep')
+                patch(harness, 'perform', side_effect=checkpoint)
+            else:
+                is_relative_to = Path.is_relative_to
+                patch(Path, 'is_relative_to', new=lambda path, parent: (
+                    is_relative_to(path, root) if parent == Path('/home/builder/work/alloy')
+                    else is_relative_to(path, parent)))
+                patch(harness, 'keep_virtual_pointer')
+                patch(harness.subprocess, 'run')
+                patch(harness, 'wait_for', side_effect=[sock, runtime / 'sway-ipc.sock', ReachedInput])
+
+            with self.assertRaises(ReachedInput):
+                harness.main()
+            if not check_gpu:
+                self.assertEqual(sorted(p.name for p in bundle.iterdir()), ['support'])
+
+    def test_harnesses_use_the_runner_state_results(self):
+        for harness in (input_probe, interactive_probe):
+            with self.subTest(harness=harness.__name__):
+                self.run_harness(harness, check_gpu=False)
+
+    def test_harness_preflight_declares_cpu_picture_mode(self):
+        for harness in (input_probe, interactive_probe):
+            with self.subTest(harness=harness.__name__):
+                self.run_harness(harness, check_gpu=True)

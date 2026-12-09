@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import pwd
 import re
 import select
 import shutil
@@ -1023,9 +1024,13 @@ def print_table(stages, passed, status=None):
             print('  RAM scratch cleanup          FAIL')
 
 
-def state_directory(bundle):
-    home = Path.home()
-    state = Path(os.environ.get('XDG_STATE_HOME', ''))
+def state_directory(bundle, env=None):
+    if env is None:
+        env = os.environ
+        home = Path.home()
+    else:
+        home = Path(env['HOME'] if 'HOME' in env else pwd.getpwuid(os.getuid()).pw_dir)
+    state = Path(env.get('XDG_STATE_HOME', ''))
     if not state.is_absolute():
         state = home / '.local/state'
     root = state / 'alloy-guest-test'
@@ -1034,6 +1039,10 @@ def state_directory(bundle):
         require(not any(path.resolve().is_relative_to(parent) for parent in protected),
                 'Set XDG_STATE_HOME to a directory outside the bundle and ~/Builds.')
     return root
+
+
+def results_directory(state):
+    return (state / 'results').resolve()
 
 
 def main(argv=None):
@@ -1085,7 +1094,7 @@ def main(argv=None):
         except RunFailure as error:
             print(str(error), flush=True)
             return 1
-        results_root = (state / 'results').resolve()
+        results_root = results_directory(state)
         results_root.mkdir(exist_ok=True)
         stamp = datetime.datetime.now().astimezone().strftime('%Y-%m-%d_%H%M%S')
         label = 'interactive-' if args.interactive is not None else ''

@@ -17,6 +17,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bundle_interactive_harness import BundleInteractiveRun
 from guest_test_support.media.devices import AudioService
 
 
@@ -118,15 +119,8 @@ def main():
         env['SWAYSOCK'] = str(wait_for(lambda: next(runtime.glob('sway-ipc*.sock'), None), process=compositor))
         sink = next(v for v in json.loads(subprocess.check_output(['pactl', '--format=json', 'list', 'sinks'],
                    env=env, timeout=10)) if v['name'] == 'alloy_app')
-        hardware = dict(gpu_node=None, audio_server=audio.server, sink=sink, wayland_socket=str(socket_file),
+        hardware = dict(audio_server=audio.server, sink=sink, wayland_socket=str(socket_file),
                         wayland_display=socket_file.name, xdg_runtime_dir=str(runtime))
-        # The guest has no Ark GPU or physical ALSA sink. Substitute only device
-        # discovery in the test process, not the protected app, native input,
-        # playback path, presentation feedback, or runner lifecycle.
-        script = ('import json,sys; import ark_media_test as r; '
-                  'r.preflight=lambda *a,**k: json.loads(sys.argv[1]); '
-                  'raise SystemExit(r.main(sys.argv[2:]))')
-        env['PYTHONPATH'] = str(bundle / 'support')
 
         def run(*values, **kwargs):
             return subprocess.run(values, env=env, check=True, timeout=12, **kwargs)
@@ -159,13 +153,13 @@ def main():
         server_thread = threading.Thread(target=server.serve_forever, daemon=True)
         server_thread.start()
         for mode in ('default', 'custom'):
-            previous = set((bundle / 'results').glob('*'))
-            url = [] if mode == 'default' else [f'http://127.0.0.1:{server.server_port}/']
+            url = None if mode == 'default' else f'http://127.0.0.1:{server.server_port}/'
+            bundled_run = BundleInteractiveRun(bundle, env, hardware, url)
             with (root / f'{mode}.log').open('wb') as log:
-                case = subprocess.Popen([sys.executable, '-c', script, json.dumps(hardware), '--bundle',
-                    str(bundle), '--interactive', *url], env=env, stdout=log, stderr=subprocess.STDOUT)
+                case = subprocess.Popen(bundled_run.command, env=bundled_run.env,
+                                        stdout=log, stderr=subprocess.STDOUT)
             run('wlrctl', 'toplevel', 'waitfor', 'app_id:alloy-m4-reference')
-            result, = set((bundle / 'results').glob('*')) - previous
+            result = bundled_run.result()
 
             def measured(count):
                 # A stale HUD in a preceding screenshot cannot satisfy a new press.

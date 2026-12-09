@@ -22,6 +22,7 @@ import threading
 import time
 
 from ark_media_test import MediaClient, ScratchTracker, environment
+from bundle_interactive_harness import BundleInteractiveRun
 from guest_test_support.media.devices import AudioService
 from guest_test_support.media.input_checks import check_input
 from guest_test_support.media.input_wayland import VirtualSeat
@@ -522,16 +523,11 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
                 stack.callback(lambda: (output / 'selection-fault.json').write_text(json.dumps({
                     'events': fault.received, 'failure': repr(fault.failure),
                 }) + '\n'))
-            hw = dict(gpu_node=None, audio_server=audio.server, sink=sink, wayland_socket=str(display),
+            hw = dict(audio_server=audio.server, sink=sink, wayland_socket=str(display),
                       wayland_display=display.name, xdg_runtime_dir=str(runtime))
             if bundle:
-                wrapper = ('import json,sys; import ark_media_test as r; '
-                           'r.preflight=lambda *a,**k: json.loads(sys.argv[1]); '
-                           'raise SystemExit(r.main(sys.argv[2:]))')
-                previous = set((bundle / 'results').iterdir())
-                env['PYTHONPATH'] = str(bundle / 'support')
-                command = [sys.executable, '-c', wrapper, json.dumps(hw), '--bundle', str(bundle),
-                           '--interactive', target]
+                bundled_run = BundleInteractiveRun(bundle, env, hw, target)
+                command = bundled_run.command
             else:
                 app_private = output / 'app-private'
                 app_private.mkdir(mode=0o700)
@@ -557,15 +553,15 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
             target = local.as_uri()
             command = [str(regular), target, str(output), '--ozone-platform=x11', '--disable-gpu']
         if command:
-            case = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+            case = subprocess.Popen(command, env=bundled_run.env if bundle else env,
+                                    stdout=log, stderr=subprocess.STDOUT)
             stack.callback(stop, case, signal.SIGINT)
         else:
             case = client.process
             client.wait('window-created')
         ready = wait(lambda: next((r for r in fixture.events(path) if r['type'] == 'ready'), None), case)
         if bundle:
-            result, = set((bundle / 'results').iterdir()) - previous
-            app_log = result / 'consumer.log'
+            app_log = bundled_run.result() / 'consumer.log'
         elif regular:
             app_log = output / 'app.log'
         else:
@@ -651,8 +647,6 @@ def main():
     bundle = args.bundle.resolve() if args.bundle else None
     guest_out = args.guest_out.resolve() if args.guest_out else None
     regular = args.regular.resolve() if args.regular else None
-    if bundle:
-        (bundle / 'results').mkdir(exist_ok=True)
     args.evidence.mkdir()
     fixture = args.fixture or (bundle / 'fixtures/interactive.html' if bundle else
                                Path(__file__).parent / 'guest_test_support/media/interactive.html')

@@ -299,11 +299,16 @@ source_set("media_client_test_support") {
 }
 test("alloy_guest_gpu_lease_unittests") {
   sources = [ "media/gpu_lease_unittest.cc", "media/gpu_lease.cc", "media/gpu_native.cc",
-              "media/gpu_native_fault_unittest.cc" ]
+              "media/gpu_native_fault_unittest.cc", "media/reference_native_unittest.cc",
+              "media/reference_wayland.cc", "media/reference_clipboard.cc" ]
   ldflags = [ "-Wl,--wrap=dlsym" ]
   deps = [ ":foundation", ":stream_client_test_support", ":media_client_test_support",
            "media:gpu", "//cef:libcef", "//cef:libcef_dll_wrapper",
-           "//base/test:run_all_unittests", "//base/test:test_support", "//testing/gtest" ]
+           "//base/test:run_all_unittests", "//base/test:test_support", "//testing/gtest",
+           "//third_party/wayland:wayland_client", "//third_party/wayland-protocols:xdg_shell_protocol",
+           "//third_party/wayland-protocols:linux_dmabuf_protocol",
+           "//third_party/wayland-protocols:viewporter_protocol",
+           "//third_party/wayland-protocols:presentation_time_protocol" ]
   configs += [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
   use_libcxx_modules = false
 }

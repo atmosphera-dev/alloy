@@ -278,6 +278,15 @@ TEST(GuestPresentation, MissingPicturesCannotPromoteAFutureFlash) {
   alloy::reference::SelectPicture(queue, current, flash.time);
   EXPECT_EQ(&flash, current); EXPECT_TRUE(queue.empty());
 }
+TEST(GuestPresentation, TargetKeepsAnUnlatchedRefreshWithinPhaseUncertainty) {
+  alloy::reference::PresentationClock clock;
+  clock.Observe(10000, 10000000, 1, 1, 100, true);
+  EXPECT_EQ(19900u, clock.Target(19850));
+  EXPECT_EQ(20050u, clock.Target(20050));
+  EXPECT_EQ(29900u, clock.Target(20101));
+  clock.Latched(19950);
+  EXPECT_EQ(29900u, clock.Target(20050));
+}
 TEST(GuestPresentation, StartupWaitsForFirstDuePictureAndDrainsOnlyDueOnes) {
   TimedPicture a{100}, b{200}, c{300};
   TimedPicture* current = nullptr;

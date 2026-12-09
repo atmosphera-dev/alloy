@@ -81,8 +81,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     std::weak_ptr<State> weak = shared_from_this();
     if (!endpoint_.call(Feature::kMedia, "start", std::move(payload),
         [weak](ProviderResult result, uint64_t, std::string) {
-          if (result != ProviderResult::kOk && result != ProviderResult::kCancelled)
-            if (auto self = weak.lock()) self->Unavailable();
+          if (auto self = weak.lock()) self->CompleteStart(result);
         })) {
       Retire(); return false;
     }
@@ -185,6 +184,9 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     bool announced = false;
     base::ScopedFD handle;
   };
+  void CompleteStart(ProviderResult result) {
+    if (result != ProviderResult::kOk) Unavailable();
+  }
   void Unavailable() {
     std::lock_guard lock(mutex_);
     if (retired_) return;

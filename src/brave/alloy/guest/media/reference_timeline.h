@@ -35,25 +35,33 @@ class PresentationClock {
   }
   uint64_t Target(uint64_t now_us) const {
     if (!valid_) return now_us;
-    auto next_after = [this](uint64_t time_us) -> __int128 {
-      const __int128 elapsed = (static_cast<__int128>(time_us) - last_us_) * 1000;
-      const __int128 cycles = elapsed >= 0 ? elapsed / period_ : -((-elapsed + period_ - 1) / period_);
-      return static_cast<__int128>(last_us_) * 1000 + (cycles + 1) * period_;
-    };
-    __int128 next = next_after(now_us);
+    const __int128 now = static_cast<__int128>(now_us) * 1000;
+    const __int128 anchor = static_cast<__int128>(last_us_) * 1000;
+    __int128 cycle = CycleAfter(now_us);
     // Frame callbacks are emitted after the compositor has latched/rendered
     // that cycle (niri::redraw -> backend.render -> send_frame_callbacks).
     // A new commit cannot join that already-rendered scanout. Use the callback's
     // timestamp, not its possibly delayed delivery, to locate the next cycle.
-    if (latched_us_) next = std::max(next, next_after(latched_us_) + period_);
-    const uint64_t steps = next > static_cast<__int128>(last_us_) * 1000 ?
-        static_cast<uint64_t>((next - static_cast<__int128>(last_us_) * 1000) / period_) : 1;
-    next -= static_cast<__int128>(steps) * variation_ns_ + uncertainty_ns_;
-    return next > static_cast<__int128>(now_us) * 1000 ? static_cast<uint64_t>(next / 1000) : now_us;
+    const __int128 first_unlatched = latched_us_ ? CycleAfter(latched_us_) + 1 : 1;
+    // The last nominal boundary may still be ahead of us within its phase
+    // uncertainty. Until it is ruled out, select only already-due pictures.
+    const __int128 previous = cycle - 1;
+    if (previous >= first_unlatched && now <= anchor + previous * period_ + Uncertainty(previous))
+      return now_us;
+    cycle = std::max(cycle, first_unlatched);
+    const __int128 earliest = anchor + cycle * period_ - Uncertainty(cycle);
+    return earliest > now ? static_cast<uint64_t>(earliest / 1000) : now_us;
   }
   void Latched(uint64_t callback_app_us) { if (valid_) latched_us_ = std::max(latched_us_, callback_app_us); }
   void Reset() { valid_ = false; latched_us_ = 0; }
  private:
+  __int128 CycleAfter(uint64_t time_us) const {
+    const __int128 elapsed = (static_cast<__int128>(time_us) - last_us_) * 1000;
+    return 1 + (elapsed >= 0 ? elapsed / period_ : -((-elapsed + period_ - 1) / period_));
+  }
+  __int128 Uncertainty(__int128 cycle) const {
+    return std::max<__int128>(1, cycle) * variation_ns_ + uncertainty_ns_;
+  }
   bool valid_ = false;
   uint64_t last_us_ = 0, sequence_ = 0, uncertainty_ns_ = 0, variation_ns_ = 0;
   uint32_t period_ = 0, output_ = 0;

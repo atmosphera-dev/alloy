@@ -119,6 +119,7 @@ class WaylandWindow::State {
         wl_surface_commit(surface_);
         Emit("window-created", "");
       }
+      if (!CheckConfigureDeadline(startup)) break;
       if (hud_) UpdateClick();
       // Release superseded source references even while callbacks are stopped.
       // A source commit owns its output opportunity until the compositor has
@@ -145,10 +146,6 @@ class WaylandWindow::State {
           ((picture->gpu ? picture->gpu != submitted_gpu_ : picture->pixels != submitted_pixels_) &&
            (picture->gpu || released_buffer)))) {
         if (!Submit(std::move(picture))) { failed_ = true; break; }
-      }
-      if (!configured_ && clock_() - startup > 10000000) {
-        Emit("display-error", ",\"reason\":\"Wayland configure or required presentation protocol unavailable\"");
-        failed_ = true;
       }
     }
     // Detach before retiring imported leases. A round of server processing
@@ -794,6 +791,12 @@ class WaylandWindow::State {
     submitted_picture_ = picture;
     submitted_width_ = width_; submitted_height_ = height_;
     return true;
+  }
+  bool CheckConfigureDeadline(uint64_t startup) {
+    if (configured_ || clock_() - startup <= 10000000) return true;
+    Emit("display-error", ",\"reason\":\"Wayland configure or required presentation protocol unavailable\"");
+    failed_ = true;
+    return false;
   }
   bool Pump() {
     while (wl_display_prepare_read(display_) != 0)

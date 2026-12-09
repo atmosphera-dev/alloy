@@ -22,10 +22,12 @@ class PacketHandler final : public AlloyGuestMediaHandler {
     retained.set_value(std::move(packet));
   }
   void OnClockSample(int64_t, uint64_t, uint64_t) override {}
-  void OnStreamState(const CefString&, uint64_t) override {}
-  void OnUnavailable() override { ADD_FAILURE() << "Valid PCM fixture was rejected"; }
+  void OnStreamState(const CefString&, uint64_t) override { state.set_value(); }
+  void OnUnavailable() override { ++unavailable; }
   void OnClosed() override {}
   std::promise<CefRefPtr<AlloyGuestAudioPacket>> retained;
+  std::promise<void> state;
+  int unavailable = 0;
  private:
   IMPLEMENT_REFCOUNTING(PacketHandler);
 };
@@ -41,7 +43,11 @@ struct ClientFixture {
       sink->OwnerChanged(kOwner);
       return true;
     };
-    endpoint.call = [](Feature, std::string, std::string, ExtensionCompletion) { return true; };
+    endpoint.call = [this](Feature, std::string operation, std::string, ExtensionCompletion completion) {
+      EXPECT_EQ("start", operation);
+      start_completion = std::move(completion);
+      return true;
+    };
     endpoint.release = [this](Feature feature, Owner owner, std::string token) {
       EXPECT_EQ(Feature::kMedia, feature);
       EXPECT_EQ(kOwner, owner);
@@ -65,7 +71,31 @@ struct ClientFixture {
   PcmRing ring;
   std::shared_ptr<ExtensionSink> sink;
   CefRefPtr<AlloyGuestMedia> client;
+  ExtensionCompletion start_completion;
 };
+
+TEST(GuestPcmClient, CancelledStartNotifiesLiveClientButNotRetiredClient) {
+  ClientFixture f;
+  CefRefPtr<PacketHandler> handler = new PacketHandler;
+  ASSERT_TRUE(f.Start(handler));
+  auto state = handler->state.get_future();
+  f.start_completion(ProviderResult::kCancelled, 0, {});
+  std::string payload;
+  ASSERT_TRUE(PackFields({"stopped", "0"}, &payload));
+  f.sink->Event(kOwner, "state", std::move(payload));
+  ASSERT_EQ(std::future_status::ready, state.wait_for(std::chrono::seconds(3)));
+  f.sink->Retire();
+  f.sink->Wait();
+  EXPECT_EQ(1, handler->unavailable);
+
+  ClientFixture retired;
+  CefRefPtr<PacketHandler> retired_handler = new PacketHandler;
+  ASSERT_TRUE(retired.Start(retired_handler));
+  retired.sink->Retire();
+  retired.start_completion(ProviderResult::kCancelled, 0, {});
+  retired.sink->Wait();
+  EXPECT_EQ(0, retired_handler->unavailable);
+}
 
 TEST(GuestPcmClient, ReturnsUntrackedLateCreditButNotDuplicateOfRetainedPacket) {
   ClientFixture f;
@@ -99,6 +129,9 @@ TEST(GuestPcmClient, ReturnsUntrackedLateCreditButNotDuplicateOfRetainedPacket) 
   EXPECT_TRUE(f.ring.Capture(kOwner, channels, 2, 3, 0, 0));
   packet = nullptr;
   EXPECT_LT(f.ring.Handle(retained->token), 0);
+  f.sink->Retire();
+  f.sink->Wait();
+  EXPECT_EQ(0, handler->unavailable);
 }
 }  // namespace
 }  // namespace alloy::guest::media

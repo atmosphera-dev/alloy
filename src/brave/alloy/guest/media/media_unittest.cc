@@ -3,6 +3,8 @@
 #include "brave/alloy/guest/media/audio_output.h"
 #include "brave/alloy/guest/media/pcm_ring.h"
 #include "brave/alloy/guest/media/reference_player_failure.h"
+#include "brave/alloy/guest/media/reference_player_io.h"
+#include "brave/alloy/guest/media/reference_acquire_fence.h"
 #include "brave/alloy/guest/media/reference_time_bridge.h"
 #include "brave/alloy/guest/media/session_clock.h"
 #include "brave/alloy/guest/media/reference_timeline.h"
@@ -12,6 +14,7 @@
 #include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
+#include "base/files/scoped_temp_dir.h"
 #include "base/functional/callback_helpers.h"
 #include "base/test/task_environment.h"
 #include "brave/alloy/guest/session/extensions.h"
@@ -23,6 +26,35 @@
 #include "testing/gtest/include/gtest/gtest.h"
 namespace alloy::guest::media {
 namespace {
+TEST(GuestReferencePlayer, InvalidOutputDirectoryReturnsStartupFailure) {
+  base::ScopedTempDir root;
+  ASSERT_TRUE(root.CreateUniqueTempDir());
+  const auto file = root.GetPath().AppendASCII("file").value();
+  ASSERT_TRUE(std::ofstream(file).good());
+  EXPECT_FALSE(reference::CreateOutputDirectory(file + "/output"));
+  EXPECT_TRUE(reference::CreateOutputDirectory(root.GetPath().AppendASCII("fresh").value()));
+  EXPECT_FALSE(reference::CreateOutputDirectory(root.GetPath().AppendASCII("fresh").value()));
+}
+
+TEST(GuestReferencePlayer, PlaybackEvidenceReportsBufferedCloseFailure) {
+  std::ofstream evidence("/dev/full");
+  ASSERT_TRUE(evidence.good());
+  evidence << "playback observation\n";
+  ASSERT_TRUE(evidence.good());  // Buffered; the error is only visible on close.
+  EXPECT_FALSE(reference::ClosePlaybackEvidence(evidence));
+  EXPECT_FALSE(evidence.is_open());
+}
+
+TEST(GuestReferencePicture, FenceDuplicationFailureDoesNotPoll) {
+  const auto wait = +[](pollfd* descriptors, nfds_t, int) {
+    EXPECT_GE(descriptors[0].fd, 0);
+    descriptors[0].revents = POLLIN;
+    return 1;
+  };
+  EXPECT_FALSE(reference::WaitForReadbackAcquireFence(-1, wait));
+  EXPECT_TRUE(reference::WaitForReadbackAcquireFence(7, wait));
+}
+
 const Owner kOwner{1, 2, 3, 4};
 constexpr std::array<float, 4> kLeft{0.25f, -0.25f, 0.5f, -0.5f};
 constexpr std::array<float, 4> kRight{-0.75f, 0.75f, -1.0f, 1.0f};

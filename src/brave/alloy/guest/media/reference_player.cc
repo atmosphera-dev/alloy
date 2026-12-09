@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/media/reference_player.h"
 #include "brave/alloy/guest/media/reference_player_failure.h"
+#include "brave/alloy/guest/media/reference_player_io.h"
 #include "brave/alloy/guest/media/reference_timeline.h"
 #include "brave/alloy/guest/media/reference_video_pipe.h"
 #include "brave/alloy/guest/media/reference_mux.h"
@@ -143,7 +144,7 @@ class Player::State {
   explicit State(WindowGpuRetirements* failed_gpu) : window_(failed_gpu) {}
   bool Start(std::string root, std::function<uint64_t()> clock, Report report, uint64_t delay_us,
              bool wayland_window, Timing timing, std::shared_ptr<InteractiveWindow> interactive) {
-    if (started_ || !std::filesystem::create_directories(root)) return false;
+    if (started_ || !CreateOutputDirectory(root)) return false;
     root_ = std::move(root); now_ = std::move(clock); report_ = std::move(report);
     timing_ = std::move(timing);
     configured_audio_delay_us_ = delay_us;
@@ -315,7 +316,9 @@ class Player::State {
     native_presentations_.clear();
     close(video_pipe_); video_pipe_ = -1;
     const bool encoded = Wait(encoder_); encoder_ = -1;
-    presented_.close(); recorded_.close(); playback_.close(); monitor_.close();
+    presented_.close(); recorded_.close();
+    if (!ClosePlaybackEvidence(playback_)) Fail("playback-evidence-write");
+    monitor_.close();
     audio_.close(); monitor_pcm_.close();
     bool muxed = false;
     if (encoded && audio_samples_ && video_frames_) {
@@ -635,7 +638,6 @@ class Player::State {
       playback_ << "}\n";
     }
     playback_observations_.clear();
-    if (!playback_) Fail("playback-evidence-write");
   }
   void Monitor() {
     std::optional<AudioDevice::Route> route;

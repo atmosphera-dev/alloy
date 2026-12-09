@@ -1,12 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/media/reference_picture.h"
-#include <cerrno>
+#include "brave/alloy/guest/media/reference_acquire_fence.h"
 #include <climits>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mutex>
-#include <poll.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "third_party/khronos/EGL/egl.h"
@@ -93,10 +92,7 @@ class GpuReader::State {
       ~Handles() { for (int fd : fds) if (fd >= 0) close(fd); }
     } handles;
     const int acquire = buffer->CopyAcquireFence(); handles.fds.push_back(acquire);
-    pollfd fence{acquire, POLLIN, 0};
-    int observed;
-    do { observed = poll(&fence, 1, 1000); } while (observed < 0 && errno == EINTR);
-    if (acquire < 0 || observed != 1 || !(fence.revents & POLLIN)) return nullptr;
+    if (!WaitForReadbackAcquireFence(acquire)) return nullptr;
     static constexpr EGLint fds[] = {EGL_DMA_BUF_PLANE0_FD_EXT, EGL_DMA_BUF_PLANE1_FD_EXT, EGL_DMA_BUF_PLANE2_FD_EXT, EGL_DMA_BUF_PLANE3_FD_EXT};
     static constexpr EGLint strides[] = {EGL_DMA_BUF_PLANE0_PITCH_EXT, EGL_DMA_BUF_PLANE1_PITCH_EXT, EGL_DMA_BUF_PLANE2_PITCH_EXT, EGL_DMA_BUF_PLANE3_PITCH_EXT};
     static constexpr EGLint offsets[] = {EGL_DMA_BUF_PLANE0_OFFSET_EXT, EGL_DMA_BUF_PLANE1_OFFSET_EXT, EGL_DMA_BUF_PLANE2_OFFSET_EXT, EGL_DMA_BUF_PLANE3_OFFSET_EXT};

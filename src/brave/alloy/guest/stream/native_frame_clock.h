@@ -24,7 +24,7 @@ class NativeFrameClock {
   void Attach(Apply apply) {
     Detach();
     if (referee_) {
-      lifetime_ = referee_->Admit({owner_, generation_, ViewReferee::Kind::kTiming, 0},
+      lifetime_ = referee_->AdmitNativeCleanup({owner_, generation_, ViewReferee::Kind::kTiming, 0},
           [this](ViewReferee::Outcome) { ResetAttachment(); });
       if (!lifetime_) return;
     }

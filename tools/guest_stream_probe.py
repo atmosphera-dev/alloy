@@ -575,8 +575,10 @@ def retire_buffered_press(client, out, x, y):
     return press['id']
 
 
-def close_racing_press(client, out, page, geometry, snapshot, server, native_first):
+def close_racing_press(client, out, page, geometry, snapshot, server, native_first,
+                       session_close=False):
     target = page['view']
+    close = 'close' if session_close else f'close-view {target}'
     rect = snapshot['rectangles']['capture']
     x, y = round(rect['x'] + 10), round(rect['y'] + 10)
     server.native_press.clear()
@@ -591,7 +593,7 @@ def close_racing_press(client, out, page, geometry, snapshot, server, native_fir
         assert press['id']
         wait_for_buffered_command(buffered, before)
         if not native_first:
-            client.send(f'close-view {target}')
+            client.send(close)
             # FIFO on the fixture's stdin lane: close has already revoked the
             # original view before this acknowledgement.
             client.command('ready-barrier 0', 'ready-barrier', lambda v: not v['view'])
@@ -600,13 +602,17 @@ def close_racing_press(client, out, page, geometry, snapshot, server, native_fir
             client.wait('ready-blocked', lambda v: v['view'] == 2)
             assert server.native_press.wait(5), 'the press did not reach the original page'
             assert not any(v['event'] == 'interaction' and v['id'] == press['id'] for v in client.events)
-            client.send(f'close-view {target}')
+            client.send(close)
         finally:
             client.command('ready-barrier 0', 'ready-barrier', lambda v: not v['view'])
     result = client.wait('interaction', lambda v: v['id'] == press['id'])
     assert result['outcome'] == ('accepted' if native_first else 'retired'), result
     assert bool(result['dispatch_us']) == native_first, result
-    client.wait('stream-closed', lambda v: v['view'] == target)
+    stream_closed = client.wait('stream-closed', lambda v: v['view'] == target)
+    assert client.events.index(result) < client.events.index(stream_closed)
+    if session_close:
+        closed = client.wait('closed', lambda v: v['reason'] == 'closed')
+        assert client.events.index(stream_closed) < client.events.index(closed)
     assert [v for v in client.events if v['event'] == 'interaction' and v['view'] == target and
             v['id'] == press['id']] == [result]
     assert server.native_press.is_set() == native_first
@@ -723,7 +729,8 @@ def edge_checks(out, evidence, base, case, server=None, gpu_node=None):
             client.command('seat-track-frames', 'seat-tracking')
         after = len(client.events)
         fixture = '/input.html' + ('?timing' if case == 'popup-timing' else
-                                   '?close-race' if case.startswith('close-') else '')
+                                   '?close-race' if case.startswith('close-') or
+                                   case == 'session-close-after-native' else '')
         client.command('navigate ' + base + fixture, 'navigate-queued', lambda v: v['ok'])
         page = client.wait('title', lambda v: v['title'].startswith('INPUT:'), after=after)
         snapshot = json.loads(page['title'][6:])
@@ -750,9 +757,10 @@ def edge_checks(out, evidence, base, case, server=None, gpu_node=None):
         action('focus', '1')
         if case == 'empty-text':
             action('ime-empty')
-        elif case in ('close-before-native', 'close-after-native'):
+        elif case in ('close-before-native', 'close-after-native', 'session-close-after-native'):
             close_racing_press(client, out, page, geometry, snapshot, server,
-                               native_first=case == 'close-after-native')
+                               native_first=case != 'close-before-native',
+                               session_close=case == 'session-close-after-native')
         elif case == 'window-open':
             window_open_check(client, page, snapshot, action, state)
         elif case == 'held-touch-epoch':
@@ -937,8 +945,9 @@ def edge_checks(out, evidence, base, case, server=None, gpu_node=None):
             assert pixel['ok'] and pixel['generation'] == frame['generation'] and pixel['sequence'] >= frame['sequence'], (pixel, frame)
         else:
             raise AssertionError(case)
-        client.send('close')
-        client.wait('closed')
+        if case != 'session-close-after-native':
+            client.send('close')
+            client.wait('closed')
         client.finish()
         return {'case': case, 'status': 'passed'}
     finally:
@@ -1070,7 +1079,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--check', choices=('frames', 'cross-site-crash', 'resize-during-press', 'held-touch-epoch',
-                                            'close-before-native', 'close-after-native', 'recovery-overlap', 'held-touch-picture-kind', 'window-open',
+                                            'close-before-native', 'close-after-native', 'session-close-after-native',
+                                            'recovery-overlap', 'held-touch-picture-kind', 'window-open',
                                             'seat-retirement', 'queued-seat-retirement',
                                             'in-flight-seat-retirement', 'popup-timing', 'all'),
                         required=True)
@@ -1106,7 +1116,8 @@ def main(argv=None):
         rows = frames(out, evidence, base) if args.check in ('frames', 'all') else []
         if args.check == 'recovery-overlap':
             rows.append(recovery_overlap(out, evidence / args.check, base, args.gpu_node))
-        if args.check in ('resize-during-press', 'held-touch-epoch', 'held-touch-picture-kind', 'close-before-native', 'close-after-native',
+        if args.check in ('resize-during-press', 'held-touch-epoch', 'held-touch-picture-kind',
+                          'close-before-native', 'close-after-native', 'session-close-after-native',
                           'seat-retirement', 'queued-seat-retirement',
                           'in-flight-seat-retirement', 'popup-timing', 'window-open'):
             rows.append(edge_checks(out, evidence / args.check, base, args.check, server, args.gpu_node))
@@ -1116,7 +1127,7 @@ def main(argv=None):
             rows.extend(input_checks(out, evidence / 'input', f'http://127.0.0.1:{server.server_port}', server))
             for case in ('empty-text', 'touch-capture', 'pointer-capture', 'seat-retirement',
                          'queued-seat-retirement', 'in-flight-seat-retirement', 'popup-timing', 'resize-during-press',
-                         'held-touch-epoch', 'close-before-native', 'close-after-native',
+                         'held-touch-epoch', 'close-before-native', 'close-after-native', 'session-close-after-native',
                          'non-committing-navigation', 'full-budget-resize'):
                 rows.append(edge_checks(out, evidence / case, base, case, server))
             rows.append(startup_failure(out, evidence / 'startup-failure'))

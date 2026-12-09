@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/providers.h"
+#include "brave/alloy/guest/session/extensions.h"
 
 #include <utility>
 #include <limits>
@@ -9,6 +10,7 @@ namespace alloy::guest {
 struct Providers::Pending {
   Owner owner;
   ProviderReply reply;
+  bool has_interaction_receipt;
 };
 struct Providers::Lifetime {
   Providers* owner;
@@ -61,7 +63,8 @@ void Providers::Invoke(Feature feature, Owner owner, const std::string& operatio
     reply(ProviderResult::kFailed, {});
     return;
   }
-  auto pending = std::make_shared<Pending>(Pending{owner, std::move(reply)});
+  auto pending = std::make_shared<Pending>(
+      Pending{owner, std::move(reply), HasInteractionReceipt(feature, operation)});
   const uint64_t id = next_pending_++;
   pending_.emplace(id, pending);
   std::weak_ptr<Lifetime> lifetime = lifetime_;
@@ -93,7 +96,10 @@ void Providers::Invoke(Feature feature, Owner owner, const std::string& operatio
 void Providers::Cancel(const Owner& owner) {
   std::vector<std::shared_ptr<Pending>> cancelled;
   for (auto found = pending_.begin(); found != pending_.end();) {
-    if (found->second->owner == owner) {
+    // The native owner settles admitted actions at the epoch boundary. Do
+    // not put a cancellation on the wire ahead of an already claimed receipt
+    // that is still waiting behind an earlier action.
+    if (found->second->owner == owner && !found->second->has_interaction_receipt) {
       cancelled.push_back(std::move(found->second));
       found = pending_.erase(found);
     } else {

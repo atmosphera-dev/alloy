@@ -624,15 +624,19 @@ class ViewImpl final : public AlloyGuestView {
     return accessibility_;
   }
   void Close() override {
-    if (closed_.exchange(true))
-      return;
+    if (!BeginDrain()) return;
     if (auto client = client_.lock()) {
-      client->RetireExtensions(id_, /*draining=*/true);
       Command command;
       command.kind = Message::kCloseView;
       command.view = id_;
       client->Enqueue(std::move(command), "ACTIVE");
     }
+  }
+  bool BeginDrain() {
+    const bool first = !closed_.exchange(true);
+    if (auto client = client_.lock())
+      client->RetireExtensions(id_, /*draining=*/true);
+    return first;
   }
   bool closed() const { return closed_; }
   void Retire() { closed_ = true; }
@@ -931,6 +935,7 @@ class SessionImpl final : public AlloyGuestSession {
     uint64_t next_extension = 1;
     bool running = launched;
     bool closing_started = false;
+    bool native_closed = false;
     std::string close_reason;
     auto cancel_command = [this](Command& command, ProviderResult result = ProviderResult::kCancelled) {
       if (command.completion) command.completion(result, 0, {});
@@ -948,9 +953,9 @@ class SessionImpl final : public AlloyGuestSession {
         if (close_reason.empty()) close_reason = "closed";
         bool prepared = session.state() == State::kPrepared || session.state() == State::kActive;
         session.BeginClose();
+        for (const auto& [id, entry] : views_) entry.view->BeginDrain();
         StateChanged("CLOSING");
         for (auto& command : core_->TakeCommands()) cancel_command(command);
-        while (!views_.empty()) CancelView(views_.begin()->first, "cancelled");
         if (!prepared)
           break;  // Startup abort: no admitted browser/view needs native close.
         // Finish an already-started logical frame, but discard all unsent work.
@@ -1058,7 +1063,8 @@ class SessionImpl final : public AlloyGuestSession {
       const bool needs_guard = !outgoing.empty() && outgoing.front().view_guard && !outgoing.front().guard_sent;
       pollfd events[] = {{child.channel, static_cast<short>(POLLIN | (outgoing.empty() || needs_guard ? 0 : POLLOUT)), 0},
                          {core_->wake, POLLIN, 0}, {child.pidfd, POLLIN, 0},
-                         {child.resources, static_cast<short>(POLLIN | (needs_guard ? POLLOUT : 0)), 0}};
+                         {closing_started ? -1 : child.resources,
+                          static_cast<short>(POLLIN | (needs_guard ? POLLOUT : 0)), 0}};
       int observed;
       do { observed = poll(events, 4, -1); } while (observed < 0 && errno == EINTR);
       if (observed < 0)
@@ -1069,15 +1075,13 @@ class SessionImpl final : public AlloyGuestSession {
       }
       if (core_->IsClosing() && !closing_started)
         continue;
-      if (events[0].revents & POLLIN) {
+      const bool control_readable = events[0].revents & POLLIN;
+      if (control_readable) {
         Envelope envelope;
         if (peer.Receive(child.channel, &envelope)) {
-          if (closing_started) {
-            if (envelope.message == Message::kClosed || envelope.message == Message::kFailure)
-              break;
-          } else if (!Dispatch(std::move(envelope), &session, &reason)) {
-              break;
-          }
+          native_closed = envelope.message == Message::kClosed;
+          if (session.CanDispatchControl(envelope.message) &&
+              !Dispatch(std::move(envelope), &session, &reason)) break;
         } else if (errno != EAGAIN && errno != EWOULDBLOCK) {
           break;
         }
@@ -1118,8 +1122,11 @@ class SessionImpl final : public AlloyGuestSession {
           break;
         }
       }
-      if ((events[0].revents & (POLLERR | POLLHUP | POLLNVAL)) || events[2].revents ||
-          (events[3].revents & (POLLERR | POLLHUP | POLLNVAL)))
+      // A peer exit can be reported alongside buffered terminal control.
+      // During graceful close keep reading until the barrier or actual EOF.
+      if (!(closing_started && control_readable) &&
+          ((events[0].revents & (POLLERR | POLLHUP | POLLNVAL)) || events[2].revents ||
+           (events[3].revents & (POLLERR | POLLHUP | POLLNVAL))))
         break;
     }
     if (!close_reason.empty())
@@ -1134,7 +1141,8 @@ class SessionImpl final : public AlloyGuestSession {
       cancel_command(command);
     }
     while (!views_.empty())
-      CancelView(views_.begin()->first, reason == "failed" ? "failed" : "cancelled");
+      CancelView(views_.begin()->first, reason == "failed" ? "failed" : "cancelled",
+                 native_closed);
     pending_extensions_.Cancel();
     // EOF is a close request to the supervisor, which serializes it against
     // registration, terminates/reaps members, and only then exits.

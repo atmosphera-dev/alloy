@@ -114,7 +114,7 @@ void Input::DispatchTouch(Owner owner, uint64_t epoch, const CefTouchEvent& even
   if (event.type == CEF_TET_PRESSED) {
     auto held = std::make_shared<HeldTouch>();
     held->event = event;
-    held->ticket = referee_->Admit(
+    held->ticket = referee_->AdmitNativeCleanup(
         {owner, epoch, ViewReferee::Kind::kHeldTouch, static_cast<uint32_t>(event.id)},
         [this, held, send](ViewReferee::Outcome outcome) {
           touches_.erase(held->event.id);
@@ -143,7 +143,7 @@ void Input::DispatchButton(Owner owner, uint64_t epoch, int button, std::string 
     return;
   }
   if (!capture_) {
-    capture_ = referee_->Admit({owner, epoch, ViewReferee::Kind::kMouseCapture, 1},
+    capture_ = referee_->AdmitNativeCleanup({owner, epoch, ViewReferee::Kind::kMouseCapture, 1},
         [this, lost](ViewReferee::Outcome outcome) {
           buttons_.clear();
           capture_ = 0;

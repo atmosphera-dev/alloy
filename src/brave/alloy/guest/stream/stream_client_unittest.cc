@@ -37,8 +37,11 @@ class Handler final : public AlloyGuestStreamHandler {
   }
   void OnFrame(CefRefPtr<AlloyGuestFrame> frame) override {
     events.push_back("frame:" + std::to_string(frame->GetSequence()));
-    if (on_frame) on_frame();
-    picture.set_value(std::move(frame));
+    if (on_frame) on_frame(frame->GetSequence());
+    if (!first_picture_) {
+      first_picture_ = true;
+      picture.set_value(std::move(frame));
+    }
   }
   void OnPopup(bool, const CefRect&, uint64_t) override {}
   void OnWindowOpen(CefRefPtr<AlloyGuestPopup>, const CefString&, const CefString&,
@@ -61,9 +64,10 @@ class Handler final : public AlloyGuestStreamHandler {
   uint64_t last_epoch = 0;
   unsigned receipts = 0;
   std::vector<std::string> events;
-  std::function<void()> on_frame;
+  std::function<void(uint64_t)> on_frame;
 
  private:
+  bool first_picture_ = false;
   std::future<void> unblock_;
   IMPLEMENT_REFCOUNTING(Handler);
 };
@@ -510,7 +514,7 @@ TEST(GuestStreamClient, CpuObservationCarriesExactEpochAndTokenOnlyAfterTheCurre
       }
       return true;
     };
-    handler->on_frame = [&] {
+    handler->on_frame = [&](uint64_t) {
       entered.set_value();
       leave_future.wait();
       if (replace_in_callback) f.Event("configured", {"6", "2", "2", "1", "observe-cpu", "9"});
@@ -546,6 +550,67 @@ TEST(GuestStreamClient, CpuObservationCarriesExactEpochAndTokenOnlyAfterTheCurre
     if (rearm_same_generation)
       EXPECT_EQ(1, std::count(handler->events.begin(), handler->events.end(), "configured:4"));
   }
+}
+
+TEST(GuestStreamClient, PrivateCpuRearmDoesNotAcknowledgeOldSameGenerationFrames) {
+  std::promise<void> entered, leave, last_frame;
+  auto entered_future = entered.get_future();
+  auto leave_future = leave.get_future();
+  auto last_frame_future = last_frame.get_future();
+  std::vector<std::vector<std::string>> acknowledgements;
+  StreamFixture f;
+  CefRefPtr<Handler> handler = new Handler;
+  handler->on_frame = [&](uint64_t sequence) {
+    if (sequence == 1) {
+      entered.set_value();
+      leave_future.wait();
+    }
+    if (sequence == 4) last_frame.set_value();
+  };
+  f.call = [&](Feature feature, std::string operation, std::string payload, ExtensionCompletion) {
+    if (operation == "picture-observed") {
+      EXPECT_EQ(Feature::kStream, feature);
+      std::vector<std::string> fields;
+      EXPECT_TRUE(UnpackFields(payload, 3, &fields));
+      acknowledgements.push_back(std::move(fields));
+    }
+    return true;
+  };
+  ASSERT_TRUE(f.stream->Start(handler, 4, 1024));
+  f.Event("configured", {"4", "2", "2", "1", "observe-cpu", "9"});
+  auto frame = [&](uint64_t token) {
+    FrameInfo info;
+    info.owner = kOwner; info.generation = 4; info.token = info.sequence = token;
+    info.width = info.height = 2; info.stride = 8; info.bytes = 16;
+    info.has_reference = true; info.reference_time_us = 10 + token; info.source_time_us = token;
+    std::string description, packet;
+    EXPECT_TRUE(PackFrame(info, &description));
+    EXPECT_TRUE(PackExtension({Feature::kStream, token, "frame", description}, &packet));
+    Resource resource;
+    resource.envelope = {Message::kExtensionResource, {}, 0, kOwner, std::move(packet)};
+    resource.handles.emplace_back(memfd_create("cpu-rearm", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+    EXPECT_EQ(0, ftruncate(resource.handles[0].get(), 16));
+    EXPECT_EQ(0, fcntl(resource.handles[0].get(), F_ADD_SEALS,
+        F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL));
+    f.sink->Event(kOwner, "frame", std::move(description));
+    return resource;
+  };
+  f.sink->Resource(frame(1));
+  EXPECT_EQ(std::future_status::ready, entered_future.wait_for(std::chrono::seconds(3)));
+  // Token 1 is in the app callback. Token 2's control announcement is also
+  // old, even though its resource will arrive after the private re-arm.
+  auto late_resource = frame(2);
+  f.Event("observe-cpu", {"4", "10"});
+  f.sink->Resource(std::move(late_resource));
+  f.sink->Resource(frame(3));
+  f.sink->Resource(frame(4));
+  leave.set_value();
+  EXPECT_EQ(std::future_status::ready, last_frame_future.wait_for(std::chrono::seconds(3)));
+  f.sink->Retire();
+  f.sink->Wait();
+  EXPECT_EQ((std::vector<std::vector<std::string>>{{"4", "10", "3"}}), acknowledgements);
+  EXPECT_EQ((std::vector<std::string>{"configured:4", "frame:1", "frame:2", "frame:3", "frame:4", "closed"}),
+            handler->events);
 }
 
 TEST(GuestStreamClient, CpuGenerationRetiresIncompleteGpuJoinExactlyOnce) {

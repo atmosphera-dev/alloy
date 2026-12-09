@@ -642,17 +642,36 @@ def package_proof(out, evidence, fixtures):
             assert not policy.exists()
 
 
-def correlate_render_grant(prepared, receipt, browser_pid):
-    pid, selected, other = receipt
+RENDER_GRANT_CASES = (
+    ('selected', '/dev/dri/renderD128', '/dev/dri/renderD128'),
+    ('no-selection', None, None),
+    # This request passes SDK path validation but cannot grant a node. Paths
+    # such as /dev/null and /dev/dri/card0 fail before a session/report exists.
+    ('missing-node', '/dev/dri/renderD255', None),
+)
+
+
+def correlate_render_grant(prepared, receipt, browser_pid, requested, granted):
+    pid, d128, d129 = receipt
     assert pid == browser_pid, (receipt, browser_pid)
-    # Synthetic device nodes have the right inodes but no live driver. The
-    # selected write-open must pass Landlock; the other must hit Landlock.
-    assert selected in (0, errno.ENODEV, errno.ENXIO) and other == errno.EACCES, receipt
+    # Synthetic device nodes have the right inodes but no live driver. Only
+    # the granted write-open may get as far as device dispatch.
+    for node, error in (('/dev/dri/renderD128', d128), ('/dev/dri/renderD129', d129)):
+        expected = (0, errno.ENODEV, errno.ENXIO) if node == granted else (errno.EACCES,)
+        assert error in expected, (node, error, receipt)
     assert prepared['protection'] == 'data-writes-denied', prepared
     limits = json.loads(prepared['limits'])
-    node = '/dev/dri/renderD128'
-    assert limits.get('requested_render_node') == node, prepared
-    assert limits.get('render_device_exception', '').startswith(node + ' WRITE_FILE;'), prepared
+    if requested is None:
+        assert 'requested_render_node' not in limits, prepared
+        assert limits.get('gpu_pictures') == 'GPU pictures not requested', prepared
+    else:
+        assert limits.get('requested_render_node') == requested, prepared
+    if granted is None:
+        assert 'render_device_exception' not in limits, prepared
+        if requested is not None:
+            assert limits.get('gpu_pictures') == 'GPU pictures unavailable: selected render node unavailable', prepared
+    else:
+        assert limits.get('render_device_exception', '').startswith(granted + ' WRITE_FILE;'), prepared
 
 
 def stage_render_grant_runtime(out, stage):
@@ -670,13 +689,15 @@ def render_grant_launch(out, evidence):
     with tempfile.TemporaryDirectory(prefix='Render_Grant_', dir=out.parent) as stage:
         stage = Path(stage)
         stage_render_grant_runtime(out, stage)
-        observe_render_grant_launch(stage, evidence)
+        root = evidence / 'render-grant-launch'
+        root.mkdir()
+        for case, requested, granted in RENDER_GRANT_CASES:
+            observe_render_grant_launch(stage, root / case, requested, granted)
 
 
-def observe_render_grant_launch(stage, evidence):
-    client_dir = evidence / 'render-grant-launch'
+def observe_render_grant_launch(stage, client_dir, requested, granted):
     client_dir.mkdir()
-    client = MediaClient(stage, client_dir, arguments=['--gpu-adapter', '/dev/dri/renderD128'])
+    client = MediaClient(stage, client_dir, arguments=['--gpu-adapter', requested] if requested else [])
     try:
         prepared = client.wait('prepared', timeout=20)
         assert prepared['protection'] == 'data-writes-denied', prepared
@@ -690,7 +711,7 @@ def observe_render_grant_launch(stage, evidence):
         inner_pid = int(next(line for line in status.splitlines() if line.startswith('NSpid:')).split()[-1])
         (client_dir / 'receipt.json').write_text(json.dumps(dict(prepared=prepared, opens=receipt,
                                                                 pid=pid, inner_pid=inner_pid), indent=2) + '\n')
-        correlate_render_grant(prepared, receipt, inner_pid)
+        correlate_render_grant(prepared, receipt, inner_pid, requested, granted)
         client.finish()
     finally:
         client.dispose()
@@ -708,7 +729,8 @@ def verify_render_grant(out, evidence):
              '--test-launcher-print-test-stdio=always'], stdout=output,
             stderr=subprocess.STDOUT, timeout=240)
     return dict(case='two-node-render-grant-bootstrap-to-sdk', status='passed', log=log.name,
-                receipt='render-grant-launch/receipt.json')
+                receipts={case: f'render-grant-launch/{case}/receipt.json'
+                          for case, _, _ in RENDER_GRANT_CASES})
 
 
 def main(argv=None):

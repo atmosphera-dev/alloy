@@ -144,6 +144,69 @@ TEST(GuestViewReferee, ReentrantNativeCloseAndSwitchBoundariesFollowAllClaimedEf
   referee.Boundary([&] { events.push_back("immediate"); });
   EXPECT_EQ("immediate", events.back());
 }
+TEST(GuestViewReferee, ReentrantResolveCannotOvertakeAnEarlierReadyReceipt) {
+  ViewReferee referee(kOwner.view);
+  std::vector<int> delivery;
+  ViewReferee::Ticket c = 0;
+  const auto a = referee.Admit({kOwner, 5, ViewReferee::Kind::kInteraction, 1},
+      [&](Outcome) {
+        delivery.push_back(1);
+        EXPECT_TRUE(referee.Resolve(c, Outcome::kDelivered));
+      });
+  const auto b = referee.Admit({kOwner, 5, ViewReferee::Kind::kInteraction, 2},
+      [&](Outcome) { delivery.push_back(2); });
+  c = referee.Admit({kOwner, 5, ViewReferee::Kind::kInteraction, 3},
+      [&](Outcome) { delivery.push_back(3); });
+  EXPECT_TRUE(referee.Resolve(b, Outcome::kDelivered));
+  EXPECT_TRUE(delivery.empty());
+  EXPECT_TRUE(referee.Resolve(a, Outcome::kDelivered));
+  EXPECT_EQ((std::vector<int>{1, 2, 3}), delivery);
+}
+TEST(GuestViewReferee, AdvanceInsideNativeCommitCannotOvertakeClaimedReceipts) {
+  ViewReferee referee(kOwner.view);
+  std::vector<std::string> delivery;
+  const auto admit = [&](uint64_t id, Outcome expected) {
+    return referee.Admit({kOwner, 5, ViewReferee::Kind::kInteraction, id},
+        [&, id, expected](Outcome outcome) {
+          EXPECT_EQ(expected, outcome);
+          delivery.push_back(std::to_string(id));
+        });
+  };
+  const auto a = admit(1, Outcome::kDelivered);
+  const auto b = admit(2, Outcome::kDelivered);
+  const auto c = admit(3, Outcome::kRetired);
+  EXPECT_TRUE(referee.Resolve(b, Outcome::kDelivered));
+  EXPECT_TRUE(referee.Commit(a, {}, [&] {
+    delivery.push_back("native");
+    referee.Advance(kOwner, 6);
+    EXPECT_FALSE(referee.Pending(c));
+    referee.Boundary([&] { delivery.push_back("configured"); });
+    EXPECT_EQ((std::vector<std::string>{"native"}), delivery);
+  }));
+  EXPECT_EQ((std::vector<std::string>{"native", "1", "2", "3", "configured"}), delivery);
+}
+TEST(GuestViewReferee, NativeCleanupRemainsSynchronousInsideCommit) {
+  ViewReferee referee(kOwner.view);
+  std::vector<std::string> delivery;
+  const auto action = referee.Admit({kOwner, 5, ViewReferee::Kind::kInteraction, 1},
+      [&](Outcome outcome) {
+        EXPECT_EQ(Outcome::kDelivered, outcome);
+        delivery.push_back("receipt");
+      });
+  const auto held = referee.AdmitNativeCleanup({kOwner, 5, ViewReferee::Kind::kHeldTouch, 1},
+      [&](Outcome outcome) {
+        EXPECT_EQ(Outcome::kRetired, outcome);
+        delivery.push_back("cleanup");
+        referee.Boundary([&] { delivery.push_back("closed"); });
+      });
+  ASSERT_NE(0u, held);
+  EXPECT_TRUE(referee.Commit(action, {}, [&] {
+    referee.BeginClose();
+    EXPECT_EQ((std::vector<std::string>{"cleanup"}), delivery);
+  }));
+  EXPECT_EQ((std::vector<std::string>{"cleanup", "receipt", "closed"}), delivery);
+  EXPECT_FALSE(referee.Resolve(held, Outcome::kDelivered));
+}
 TEST(GuestViewReferee, TerminalDrainPreservesNativeResultsAndOrdersMissingReceipts) {
   for (bool peer_closed : {false, true}) {
     ViewReferee referee(kOwner.view);

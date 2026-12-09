@@ -10,13 +10,13 @@ ViewReferee::ClaimedEffect ViewReferee::WithoutResult(Effect effect) {
   if (!effect) return {};
   return [effect = std::move(effect)](const Claim& claim) { effect(claim.outcome); };
 }
-ViewReferee::Ticket ViewReferee::AdmitLocked(Key key, ClaimedEffect effect) {
+ViewReferee::Ticket ViewReferee::AdmitLocked(Key key, ClaimedEffect effect, bool native_cleanup) {
   if (closing_ || key.owner.view != view_ ||
       next_ticket_ == std::numeric_limits<Ticket>::max()) return 0;
   for (const auto& [ticket, entry] : pending_)
     if (entry.key == key) return 0;
   const Ticket ticket = next_ticket_++;
-  pending_.emplace(ticket, Entry{key, std::move(effect), {}, {}});
+  pending_.emplace(ticket, Entry{key, std::move(effect), {}, {}, false, native_cleanup});
   return ticket;
 }
 ViewReferee::Ticket ViewReferee::Admit(Key key, Effect effect) {
@@ -25,6 +25,10 @@ ViewReferee::Ticket ViewReferee::Admit(Key key, Effect effect) {
 ViewReferee::Ticket ViewReferee::AdmitWithClaim(Key key, ClaimedEffect effect) {
   std::lock_guard lock(mutex_);
   return AdmitLocked(key, std::move(effect));
+}
+ViewReferee::Ticket ViewReferee::AdmitNativeCleanup(Key key, Effect cleanup) {
+  std::lock_guard lock(mutex_);
+  return AdmitLocked(key, WithoutResult(std::move(cleanup)), true);
 }
 std::pair<ViewReferee::Ticket, ViewReferee::Ticket> ViewReferee::AdmitPair(
     Key first, Effect first_effect, Key second, Effect second_effect) {
@@ -36,17 +40,35 @@ std::pair<ViewReferee::Ticket, ViewReferee::Ticket> ViewReferee::AdmitPair(
   return {a, b};
 }
 void ViewReferee::Deliver(Effects effects, std::function<void()> native_effect) {
-  ++delivery_depth_;
+  // Publish this entire ready batch to the FIFO before any call can reenter.
+  for (auto& receipt : effects.receipts) receipts_.push_back(std::move(receipt));
+  const bool outermost = !std::exchange(delivering_, true);
+  // A commit's native effect still runs on this stack, before its receipt.
+  // Lifetime cleanup also stays on this stack, while its old target lives.
   if (native_effect) native_effect();
-  for (auto& effect : effects) effect();
-  --delivery_depth_;
-  while (!delivery_depth_ && !native_claims_ && !boundaries_.empty()) {
-    auto boundary = std::move(boundaries_.front());
-    boundaries_.erase(boundaries_.begin());
-    ++delivery_depth_;
-    boundary();
-    --delivery_depth_;
+  for (auto& cleanup : effects.cleanup) cleanup();
+  if (!outermost) return;
+  DrainReceipts();
+  delivering_ = false;
+  DrainBoundaries();
+}
+void ViewReferee::DrainReceipts() {
+  while (!receipts_.empty()) {
+    auto receipt = std::move(receipts_.front());
+    receipts_.pop_front();
+    receipt();
   }
+}
+void ViewReferee::DrainBoundaries() {
+  // A boundary may settle more receipts (e.g. EndDrain). Deliver those
+  // synchronously before its continuation, but don't enter another boundary.
+  if (std::exchange(delivering_boundaries_, true)) return;
+  while (!native_claims_ && !boundaries_.empty()) {
+    auto boundary = std::move(boundaries_.front());
+    boundaries_.pop_front();
+    boundary();
+  }
+  delivering_boundaries_ = false;
 }
 void ViewReferee::Boundary(std::function<void()> effect) {
   std::lock_guard delivery(delivery_);
@@ -61,8 +83,10 @@ void ViewReferee::DrainLocked(Effects& effects) {
     if (input && !entry.claim) input_blocked = true;
     if (!entry.claim || (input && input_blocked)) { ++it; continue; }
     if (entry.action) interactions_.erase(entry.action->input.id);
-    if (entry.effect) effects.push_back(
-        [effect = std::move(entry.effect), claim = std::move(*entry.claim)] { effect(claim); });
+    if (entry.effect) {
+      auto& lane = entry.native_cleanup ? effects.cleanup : effects.receipts;
+      lane.push_back([effect = std::move(entry.effect), claim = std::move(*entry.claim)] { effect(claim); });
+    }
     it = pending_.erase(it);
   }
 }
@@ -89,6 +113,21 @@ bool ViewReferee::ResolveWithClaim(Ticket ticket, Claim claim) {
   }
   Deliver(std::move(effects));
   return true;
+}
+void ViewReferee::RetireTickets(const std::vector<Ticket>& tickets) {
+  std::lock_guard delivery(delivery_);
+  Effects effects;
+  {
+    std::lock_guard lock(mutex_);
+    // Revoke the entire selection before letting the first ending reenter.
+    for (auto ticket : tickets) {
+      auto found = pending_.find(ticket);
+      if (found != pending_.end() && !found->second.claim && !found->second.native_claimed)
+        found->second.claim.emplace(Claim{Outcome::kRetired});
+    }
+    DrainLocked(effects);
+  }
+  Deliver(std::move(effects));
 }
 bool ViewReferee::Pending(Ticket ticket) const {
   std::lock_guard lock(mutex_);

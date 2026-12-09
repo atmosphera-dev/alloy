@@ -15,6 +15,15 @@ namespace alloy::guest {
 class ViewReferee;
 inline constexpr char kGuardedInputOperation[] = "target-input";
 inline constexpr char kGuardedPublicationOperation[] = "complete-publication-ui";
+// These calls publish an exact interaction receipt if they reach native
+// arbitration. Calls refused before admission still complete by reply alone.
+inline bool HasInteractionReceipt(Feature feature, std::string_view operation) {
+  return (feature == Feature::kStream && (operation == "input" ||
+      operation == kGuardedInputOperation)) ||
+      (feature == Feature::kIntegration && (operation == "ui" ||
+          operation == "complete-ui" || operation == kGuardedPublicationOperation)) ||
+      (feature == Feature::kAccessibility && operation == "action");
+}
 inline bool IsViewWork(Feature feature, std::string_view operation) {
   return (feature == Feature::kStream && (operation == "input" ||
       operation == kGuardedInputOperation || operation == "presentation-timing")) ||

@@ -51,6 +51,12 @@ bool Session::BeginClose() {
   return true;
 }
 
+bool Session::CanDispatchControl(Message message) const {
+  if (state_ != State::kClosing) return true;
+  return message == Message::kExtensionEvent || message == Message::kViewClosed ||
+         message == Message::kClosed || message == Message::kFailure;
+}
+
 void Session::Closed() {
   RetireAll();
   state_ = State::kClosed;

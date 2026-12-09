@@ -217,25 +217,27 @@ def perform(seat, ready, layout, env, fixture, path, process, clipboard):
     # Anchor the release to this hold, then the repeat to the next press.
     sequence = max(r['seq'] for r in fixture.events(path))
     seat.key(45, 0)
-    check_repeat_blur(seat, env, fixture, path, process, sequence)
+    blur_window = check_repeat_blur(seat, env, fixture, path, process, sequence)
     seat.point(*target('field', .85, .5))
     seat.button(1)
     seat.button(0)
-    return check_clipboard(seat, clipboard, fixture, path, process)
+    return check_clipboard(seat, clipboard, fixture, path, process), blur_window
 
 
 def check_repeat_blur(seat, env, fixture, path, process, sequence):
     released = input_event(fixture, path, process, sequence, 'keyup', code='KeyX')
     seat.key(45, 1)
     pressed = input_event(fixture, path, process, released['seq'], 'keydown', code='KeyX', repeat=False)
-    repeat = input_event(fixture, path, process, pressed['seq'], 'keydown', code='KeyX', repeat=True)
+    input_event(fixture, path, process, pressed['seq'], 'keydown', code='KeyX', repeat=True)
     # Real compositor blur, not a page blur() call. Repeat must not survive it.
+    before_request = max(r['seq'] for r in fixture.events(path))
     sway_command(env, 'workspace alloy-input-blur')
-    input_event(fixture, path, process, repeat['seq'], 'window-blur')
+    blur = input_event(fixture, path, process, before_request, 'window-blur')
     time.sleep(.45)
     seat.key(45, 0)
     sway_command(env, 'workspace 1')
     time.sleep(.45)
+    return before_request, blur['seq']
 
 
 def check_clipboard(seat, clipboard, fixture, path, process):
@@ -586,10 +588,10 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
                 while not action.done():
                     client.pump()
                     client.events.clear()
-                clipboard_failures = action.result()
+                clipboard_failures, blur_window = action.result()
         else:
-            clipboard_failures = perform(seat, ready, layout, env, fixture, path, case, clipboard)
-        parity_failures = check_input(fixture.events(path), layout) if not fault_mode else []
+            clipboard_failures, blur_window = perform(seat, ready, layout, env, fixture, path, case, clipboard)
+        parity_failures = check_input(fixture.events(path), layout, blur_window=blur_window) if not fault_mode else []
         if not fault_mode and not check_click_counts(seat, ready, fixture, path, case):
             parity_failures.append('click-counts')
         if regular:

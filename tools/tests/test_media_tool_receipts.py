@@ -123,29 +123,47 @@ class MediaToolReceiptTests(unittest.TestCase):
         second = [key(4, 'keydown')]
         focus = [dict(seq=7, type='window-blur', trusted=True), dict(seq=9, type='window-focus', trusted=True)]
         check = 'repeat-stops-on-blur'
-        self.assertIn(check, check_input(first + second + focus, 'us'))
-        self.assertIn(check, check_input(first + second + [key(5, 'keydown', True, False)] + focus, 'us'))
+        self.assertIn(check, check_input(first + second + focus, 'us', blur_window=(5, 7)))
+        self.assertIn(check, check_input(first + second + [key(5, 'keydown', True, False)] + focus,
+                                         'us', blur_window=(5, 7)))
         active = first + second + [key(5, 'keydown', repeat=True)]
-        self.assertIn(check, check_input(active + [key(6, 'keyup')] + focus, 'us'))
-        self.assertNotIn(check, check_input(active + focus, 'us'))
-        self.assertIn(check, check_input(active + focus + [key(8, 'keydown', repeat=True)], 'us'))
+        self.assertIn(check, check_input(active + [key(6, 'keyup')] + focus, 'us', blur_window=(6, 7)))
+        self.assertNotIn(check, check_input(active + focus, 'us', blur_window=(5, 7)))
+        self.assertIn(check, check_input(active + focus + [key(8, 'keydown', repeat=True)],
+                                         'us', blur_window=(5, 7)))
+        self.assertIn(check, check_input(active + focus, 'us', blur_window=(5, 8)))
+
+    def test_blur_allows_keyboard_retirement_before_dom_blur(self):
+        rows = [
+            dict(seq=1, type='keydown', code='KeyX', repeat=False),
+            dict(seq=2, type='keydown', code='KeyX', repeat=True),
+            dict(seq=3, type='keyup', code='KeyX', repeat=False),
+            dict(seq=4, type='window-blur'),
+            dict(seq=5, type='window-focus'),
+        ]
+        for row in rows:
+            row.update(trusted=True, target='letters', key='x', ctrl=False)
+        self.assertNotIn('repeat-stops-on-blur', check_input(rows, 'us', blur_window=(2, 4)))
 
     def test_repeat_probe_waits_for_the_current_hold_before_blurring(self):
         trace = mock.Mock()
         trace.event.side_effect = [dict(seq=3), dict(seq=4), dict(seq=5), dict(seq=7)]
-        env, fixture, path, process = [object() for _ in range(4)]
+        env, path, process = [object() for _ in range(3)]
+        trace.fixture.events.return_value = [dict(seq=5), dict(seq=6)]
+        fixture = trace.fixture
         event_context = fixture, path, process
         with mock.patch.object(input_probe, 'input_event', trace.event), \
              mock.patch.object(input_probe, 'sway_command', trace.sway), \
              mock.patch.object(input_probe.time, 'sleep'):
-            input_probe.check_repeat_blur(trace.seat, env, fixture, path, process, 2)
+            self.assertEqual((6, 7), input_probe.check_repeat_blur(trace.seat, env, fixture, path, process, 2))
         self.assertEqual(trace.mock_calls, [
             mock.call.event(*event_context, 2, 'keyup', code='KeyX'),
             mock.call.seat.key(45, 1),
             mock.call.event(*event_context, 3, 'keydown', code='KeyX', repeat=False),
             mock.call.event(*event_context, 4, 'keydown', code='KeyX', repeat=True),
+            mock.call.fixture.events(path),
             mock.call.sway(env, 'workspace alloy-input-blur'),
-            mock.call.event(*event_context, 5, 'window-blur'),
+            mock.call.event(*event_context, 6, 'window-blur'),
             mock.call.seat.key(45, 0),
             mock.call.sway(env, 'workspace 1'),
         ])

@@ -364,11 +364,12 @@ TEST(GuestStreamClient, ReadyTimingIsLatestWinsWithinButNotAcrossEpochs) {
 TEST(GuestStreamClient, DelayedSampleDoesNotReplaceQueuedEpochClear) {
   StreamFixture f;
   CefRefPtr<Handler> handler = new Handler;
+  auto release = handler->GateConfiguration();
   auto entered = handler->entered.get_future();
-  handler->unblock.set_value();
   ASSERT_TRUE(f.stream->Start(handler, 2, 1024));
   f.Event("configured", {"5", "10", "10", "1"});
   ASSERT_EQ(std::future_status::ready, entered.wait_for(std::chrono::seconds(3)));
+  release.Release();
   std::vector<std::pair<uint64_t, uint64_t>> sent;
   std::vector<ExtensionCompletion> completions;
   f.owned_call = [&](Feature, Owner, std::string, std::string payload,

@@ -80,6 +80,11 @@ inline bool AudioNeedsStart(bool playing, int64_t read_index, int64_t write_inde
   return !playing && write_index > read_index;
 }
 
+inline size_t NativePendingPcmFrames(int64_t read_index, int64_t write_index) {
+  if (read_index < 0 || write_index <= read_index) return 0;
+  return (write_index - read_index) / (2 * sizeof(float));
+}
+
 // Pulse reports an underflow byte index, not a source generation. This owner
 // appends relative to the stream's zero-based write index. Match notifications
 // to bytes submitted during the current live lifetime, not cached timing.
@@ -90,35 +95,45 @@ class LiveAudioUnderflow {
   void Submitted(size_t bytes, bool live) {
     written_ += static_cast<int64_t>(bytes);
     if (!live) Reset();
-    // The first rescue packet can be submitted before the producer finishes
-    // dispatching the same burst. Once a native queue's worth has been
-    // submitted, this underflow no longer authorizes a live cut.
-    constexpr int64_t kResumeQueueBytes = 2 * 480 * 2 * sizeof(float);
-    if (pending_ && written_ - notified_at_write_ >= kResumeQueueBytes) pending_.reset();
   }
   void Reset() { cutoff_ = written_; pending_.reset(); }
   template <typename Clock>
   bool Notify(int64_t index, const Clock& clock) {
     if (index <= cutoff_ || index > written_) return false;
     cutoff_ = index;
-    notified_at_write_ = written_;
     pending_ = Event{index, clock()};
     return true;
   }
   bool pending() const { return pending_.has_value(); }
-  std::optional<Event> Take() {
-    auto event = pending_;
+  std::optional<Event> ConfirmStopped(bool playing, int64_t read_index) {
+    if (!pending_) return std::nullopt;
+    // An old callback must not authorize trimming a stream whose cursor has
+    // since advanced. Positions before the stop have not observed it yet.
+    if (read_index > pending_->index) pending_.reset();
+    return pending_ && !playing && read_index == pending_->index ? pending_ : std::nullopt;
+  }
+  bool Complete(int64_t index) {
+    if (!pending_ || pending_->index != index) return false;
     pending_.reset();
-    return event;
+    return true;
   }
  private:
-  int64_t written_ = 0, cutoff_ = 0, notified_at_write_ = 0;
+  int64_t written_ = 0, cutoff_ = 0;
   std::optional<Event> pending_;
 };
 
 inline uint64_t AudioFrameReference(uint64_t reference_us, size_t frame) {
   return reference_us + uint64_t(frame) * 1000000 / 48000;
 }
+
+struct LiveAudioBoundary {
+  uint64_t sample, reference_us;
+
+  bool Continues(uint64_t first, uint64_t reference, uint64_t gap_us) const {
+    return first == sample && !gap_us &&
+        std::max(reference, reference_us) - std::min(reference, reference_us) <= 1;
+  }
+};
 
 inline uint64_t RecordingSamplePosition(uint64_t reference_us, uint64_t origin_us, uint32_t rate) {
   if (reference_us <= origin_us) return 0;
@@ -132,24 +147,27 @@ class LiveAudioRun {
   static constexpr size_t kTargetFrames = 480;
   explicit LiveAudioRun(uint64_t generation) : generation_(generation) {}
   bool Include(uint64_t generation, uint64_t first, uint64_t reference_us, size_t count, uint64_t gap_us) {
-    const auto reference_diff = std::max(reference_us, next_reference_) - std::min(reference_us, next_reference_);
     // Allow integer microsecond rounding, not a source-timeline gap.
-    if (generation != generation_ || !count ||
-        (frames_ && (first != next_ || gap_us || reference_diff > 1))) return false;
+    if (generation != generation_ || !count || (frames_ && !next_.Continues(first, reference_us, gap_us)))
+      return false;
     if (!frames_) start_reference_ = reference_us;
-    next_ = first + count;
-    next_reference_ = AudioFrameReference(reference_us, count);
+    next_ = {first + count, AudioFrameReference(reference_us, count)};
     frames_ += count;
     return true;
   }
   size_t frames() const { return frames_; }
-  size_t excess(uint64_t due_reference_us) const {
-    // Future PCM is preroll for the chosen A/V alignment, not a stall backlog.
-    const size_t due = std::min<uint64_t>(frames_, RecordingSamplePosition(due_reference_us, start_reference_, 48000));
-    return due - std::min(due, kTargetFrames);
+  size_t ExcessAt(uint64_t due_reference_us, size_t native_frames) const {
+    if (!frames_) return 0;
+    // Native PCM can cover the rescue reserve, but it cannot move the source
+    // deadline: future PCM is preroll, not a stall backlog.
+    const auto late = RecordingSamplePosition(due_reference_us, start_reference_, 48000);
+    const size_t due = std::min<uint64_t>(frames_, late);
+    const size_t reserve = kTargetFrames - std::min(native_frames, kTargetFrames);
+    return std::min(due - std::min(due, reserve), frames_ - 1);
   }
  private:
-  uint64_t generation_, next_ = 0, next_reference_ = 0, start_reference_ = 0;
+  uint64_t generation_, start_reference_ = 0;
+  LiveAudioBoundary next_{};
   size_t frames_ = 0;
 };
 

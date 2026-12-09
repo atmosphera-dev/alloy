@@ -29,6 +29,11 @@ class AudioDevice {
     int64_t read_index = 0, write_index = 0, since_underrun = 0;
     uint32_t tlength = 0, prebuf = 0, minreq = 0;
     bool playing = false;
+
+    uint64_t QueuedUs() const {
+      // A stopped interpolator is not a running FIFO.
+      return std::max<int64_t>(0, playing ? latency_us : raw_latency_us);
+    }
   };
   struct Route {
     uint32_t sink_input = PA_INVALID_INDEX, sink = PA_INVALID_INDEX, monitor_source = PA_INVALID_INDEX;
@@ -38,6 +43,7 @@ class AudioDevice {
   struct Observation {
     Status status = Status::kReady;
     std::optional<Timing> timing;
+    std::optional<LiveAudioUnderflow::Event> live_underflow;
     uint64_t app_us = 0;
     const char* operation = "none";
     int error = 0, context_state = 0, stream_state = 0, suspended = 0;
@@ -184,7 +190,6 @@ class AudioDevice {
       ok = pa_stream_write(stream_, source, count, nullptr, 0, PA_SEEK_RELATIVE) >= 0;
       if (!ok) break;
       underflow_.Submitted(count, live);
-      if (underflow_pending_ && !underflow_.pending()) underflow_pending_ = false;
       if (submitted) *submitted += count;
       source += count; bytes -= count;
     }
@@ -205,13 +210,10 @@ class AudioDevice {
   }
   // No new mainloop-lock wait in the ordinary, no-underflow packet path.
   bool HasLiveUnderflow() const { return underflow_pending_.load(); }
-  std::optional<LiveAudioUnderflow::Event> TakeLiveUnderflow() {
+  void CompleteLiveUnderflow(int64_t index) {
     pa_threaded_mainloop_lock(loop_);
-    if (!DeviceReady()) DisarmUnderflow();
-    auto event = underflow_.Take();
-    underflow_pending_ = false;
+    if (underflow_.Complete(index)) underflow_pending_ = false;
     pa_threaded_mainloop_unlock(loop_);
-    return event;
   }
   bool StartQueued() {
     pa_threaded_mainloop_lock(loop_);
@@ -225,7 +227,7 @@ class AudioDevice {
     pa_threaded_mainloop_unlock(loop_);
     return result;
   }
-  Observation Observe(const std::function<uint64_t()>& clock) {
+  Observation Observe(const std::function<uint64_t()>& clock, bool recovery = false) {
     pa_threaded_mainloop_lock(loop_);
     auto result = State(clock, "timing-info");
     // Use Pulse's asynchronously refreshed, interpolated clock. An explicit
@@ -255,7 +257,13 @@ class AudioDevice {
       const auto* attributes = pa_stream_get_buffer_attr(stream_);
       if (attributes) { value.tlength = attributes->tlength; value.prebuf = attributes->prebuf; value.minreq = attributes->minreq; }
     }
-    if (ok) { result.timing = value; result.app_us = value.app_us; }
+    if (ok) {
+      result.timing = value; result.app_us = value.app_us;
+      if (recovery) {
+        result.live_underflow = underflow_.ConfirmStopped(value.playing, value.read_index);
+        underflow_pending_ = underflow_.pending();
+      }
+    }
     else {
       const auto health = State(clock, result.operation);
       result.app_us = health.app_us; result.error = health.error;

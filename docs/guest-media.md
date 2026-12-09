@@ -329,14 +329,16 @@ CPU guest integration also checks guest frame/PCM delivery and recorded pictures
 during hidden time. These synthetic checks do not establish hardware acceptance.
 Device FIFO delay is not a separate video clock. Existing buffers are not
 resized, and generation transitions drain rather than flush submitted audio.
-Only a native Pulse underflow attributed to submitted live PCM permits one
-live catch-up decision, during the first native queue of resumed real PCM in
-that source lifetime. A lone rescue packet does not spend the confirmation. Priming,
-draining, source stop, output loss and unavailable clock observations do not
-permit a cut. The reference player removes only the oldest unsubmitted frames
-already due on the mapped playback clock, in excess of one 10 ms packet
-(480 frames of the contiguous source generation). PCM queued for future
-A/V alignment is not a stall backlog and is never shed.
+Only a native Pulse underflow attributed to submitted live PCM permits live
+catch-up. The player confirms the native stream stopped at the indexed
+underrun; an older callback cannot authorize a cut after the cursor advances.
+The player can cut once per confirmed stop, removing only the oldest
+unsubmitted frames due at the mapped underrun time. It keeps a 10 ms rescue
+reserve across native queued PCM and the contiguous due source run. Native
+coverage counts PCM bytes, not sink or transport latency, and allows a cut
+even when only one source packet is available. Priming,
+draining, source stop, source discontinuities, output loss and unavailable
+timing do not permit a cut. Future PCM is never shed.
 Pulse's existing native queue is untouched. A 5 ms stereo crossfade from the
 last submitted stereo value into the retained PCM smooths the splice without
 replaying the omitted frames or changing the retained source timestamps.

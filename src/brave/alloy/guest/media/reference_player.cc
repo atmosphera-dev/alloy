@@ -391,13 +391,16 @@ class Player::State {
     if (!log) Fail("audio-observation-write");
   }
   // Caller holds mutex_. Only play_audio_ is edited, before any of these
-  // samples have been submitted. Return the frame offset of the retained head.
-  std::optional<size_t> ShedLiveAudio(const LiveAudioUnderflow::Event& event, uint64_t generation,
+  // samples have been submitted. Return the frame offset of the retained head
+  // when the confirmed stop permits a cut.
+  std::optional<size_t> ShedLiveAudio(const LiveAudioUnderflow::Event& event,
+                                      const AudioDevice::Timing& timing, uint64_t generation,
                                       std::vector<CefRefPtr<AlloyGuestAudioPacket>>& retired) {
-    if (!clock_ready_) return std::nullopt;
     const uint64_t at = now_();
     const auto delay = configured_audio_delay_us_ ? configured_audio_delay_us_ : picture_latency_.delay_us();
-    const auto due = PresentationReference(at, offset_, delay);
+    // Attribute the backlog to this underrun, not to an ongoing producer delay.
+    // Later packets can supply the rescue reserve, not move the cut boundary.
+    const auto due = PresentationReference(event.app_us, offset_, delay);
     LiveAudioRun run(generation);
     for (const auto& queued : play_audio_) {
       const auto& packet = queued.packet;
@@ -405,7 +408,8 @@ class Player::State {
       if (frames <= 0 || !run.Include(packet->GetGeneration(), packet->GetFirstSample(), packet->GetReferenceTimeUs(),
                                       frames, packet->GetGapTimeUs())) break;
     }
-    const size_t excess = run.excess(due);
+    // Native sink/transport latency is not PCM that can cover the reserve.
+    const auto excess = run.ExcessAt(due, NativePendingPcmFrames(timing.read_index, timing.write_index));
     if (!excess) return std::nullopt;
     const uint64_t start = play_audio_.front().packet->GetReferenceTimeUs();
     uint64_t end = start;
@@ -462,6 +466,7 @@ class Player::State {
       }
     }
     uint64_t generation = 0, source_epoch = 0, end = 0;
+    LiveAudioBoundary next_source{};
     std::optional<std::array<float, 2>> submitted_tail;
     LiveAudioSplice splice;
     while (device && !failed_ && !output_lost_) {
@@ -469,6 +474,7 @@ class Player::State {
       std::vector<CefRefPtr<AlloyGuestAudioPacket>> retired;
       bool silence = false, live = false, reset = false;
       uint64_t arrival = 0, dequeued = 0;
+      std::optional<int64_t> corrected_underflow;
       size_t queued_packets = 0, skip_frames = 0;
       {
         std::unique_lock lock(mutex_);
@@ -476,22 +482,23 @@ class Player::State {
           return stopping_ || failed_ || !play_audio_.empty();
         });
         if (!play_audio_.empty()) {
-          const bool same_lifetime = source_epoch == source_state_epoch_ &&
-              generation == play_audio_.front().packet->GetGeneration();
-          // Don't spend the confirmation on a lone rescue packet. The
-          // native owner expires it after one native queue of resumed writes.
-          if (same_lifetime && submitted_tail && !source_stopped_ && !stopping_ &&
-              (play_audio_.size() > 1 || play_audio_.front().packet->GetFrames() > static_cast<int>(LiveAudioRun::kTargetFrames)) &&
+          auto* const head = play_audio_.front().packet.get();
+          const bool same_lifetime = source_epoch == source_state_epoch_ && generation == head->GetGeneration() &&
+              next_source.Continues(head->GetFirstSample(), head->GetReferenceTimeUs(), head->GetGapTimeUs());
+          if (same_lifetime && submitted_tail && clock_ready_ && !source_stopped_ && !stopping_ &&
               !failed_ && !output_lost_ && device->HasLiveUnderflow()) {
             // Never wait for Pulse while holding the ingress / picture lock.
             lock.unlock();
-            const auto event = device->TakeLiveUnderflow();
+            const auto observation = device->Observe(now_, true);
+            if (!AudioObservation(observation, false)) break;
             lock.lock();
-            if (event && source_epoch == source_state_epoch_ && !source_stopped_ &&
+            if (observation.live_underflow && source_epoch == source_state_epoch_ && !source_stopped_ &&
                 !stopping_ && !failed_ && !output_lost_) {
-              if (const auto skip = ShedLiveAudio(*event, generation, retired)) {
+              const auto& event = *observation.live_underflow;
+              if (const auto skip = ShedLiveAudio(event, *observation.timing, generation, retired)) {
                 skip_frames = *skip;
                 splice.Begin(*submitted_tail);
+                corrected_underflow = event.index;
               }
             }
           }
@@ -506,6 +513,7 @@ class Player::State {
         else continue;
       }
       retired.clear();  // Release shed live leases outside the shared lock.
+      if (corrected_underflow) device->CompleteLiveUnderflow(*corrected_underflow);
       if (reset || silence) { submitted_tail.reset(); splice.Reset(); }
       std::vector<float> samples = packet ? Interleaved(packet) : std::vector<float>(960, 0);
       if (samples.size() <= 2 * skip_frames) { Fail("audio-copy"); break; }
@@ -533,8 +541,7 @@ class Player::State {
           // next sample on the device timeline, including underrun state. A
           // stopped stream's raw sink/read/write timing describes its queued
           // bytes; an interpolator frozen after underrun is not a running FIFO.
-          const uint64_t queued = std::max<int64_t>(0,
-              before->playing ? before->latency_us : before->raw_latency_us);
+           const uint64_t queued = before->QueuedUs();
           std::unique_lock lock(mutex_);
           if (failed_) break;
           if (!clock_ready_) {
@@ -579,6 +586,7 @@ class Player::State {
       }
       const auto latency = after ? std::max<int64_t>(0, after->latency_us) : 0;
       end = packet ? AudioFrameReference(packet->GetReferenceTimeUs(), packet->GetFrames()) : end + 10000;
+      if (packet) next_source = {packet->GetFirstSample() + packet->GetFrames(), end};
       const auto at = now_();
       // Evidence must not perform formatting or filesystem I/O on the device
       // deadline. Keep values only, with no packet leases; serialize after the

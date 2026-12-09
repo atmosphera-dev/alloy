@@ -4,6 +4,7 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ark_media_test as runner
 import guest_input_probe as input_probe
 import run_interactive_wayland as interactive_probe
+from guest_test_support.media.selection_fixture import SelectionFixture
 
 
 class ReachedInput(Exception):
@@ -20,6 +22,20 @@ class ReachedInput(Exception):
 
 
 class BundleInteractiveHarnessTests(unittest.TestCase):
+    def test_selection_delete_cannot_pass_a_held_done_when_release_changes(self):
+        fixture = SelectionFixture(Path('/unused/wayland'), 'retire')
+        fixture.callback = 7
+        done = struct.pack('=III', 7, 12 << 16, 0)
+        delete_id = struct.pack('=III', 1, (12 << 16) | 1, 7)
+        downstream = mock.Mock()
+        self.assertEqual(fixture.filter(False, 7, 0, done, downstream), b'')
+        fixture.release.set()  # Release flips after the loop's pre-read flush.
+        forwarded = fixture.filter(False, 1, 1, delete_id, downstream)
+        if forwarded:
+            downstream.sendall(forwarded)
+        fixture.release_publication(downstream)
+        self.assertEqual(downstream.sendall.call_args_list, [mock.call(done), mock.call(delete_id)])
+
     def run_harness(self, harness, *, check_gpu):
         with tempfile.TemporaryDirectory() as temporary, ExitStack() as stack:
             root = Path(temporary)

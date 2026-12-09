@@ -450,13 +450,19 @@ class MediaClient:
         require(self.process.wait(timeout=30) == 0, 'Reference app failed during close.')
 
     def close(self):
-        if self.process.poll() is None:
-            try:
-                self.send('quit')
-                self.process.wait(timeout=15)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        self.log.close()
+        try:
+            if self.process.poll() is None:
+                try:
+                    self.send('quit')
+                except OSError:
+                    pass  # stdin may have closed before the process exited.
+                try:
+                    self.process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=10)
+        finally:
+            self.log.close()
 
 
 def check_status(checks):

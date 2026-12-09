@@ -160,7 +160,9 @@ class SelectionFixture:
                                 object_id == 1 and opcode == 1 and arg() == self.callback):
             if object_id == self.callback:
                 self.received.append('publish-sync-done')
-            if self.mode in ('retire', 'cancel-before-commit') and not self.release.is_set():
+            # Release may flip after the loop's flush. Once this callback has
+            # a backlog, its later events must go through the same FIFO.
+            if self.mode in ('retire', 'cancel-before-commit') and (self.held or not self.release.is_set()):
                 self.held.append(message)
                 return b''
         return message

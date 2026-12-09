@@ -23,6 +23,18 @@ from guest_test_support import desktop_isolation
 
 
 class ArkRunnerTests(unittest.TestCase):
+    def test_close_forces_and_reaps_an_unresponsive_consumer(self):
+        client = runner.MediaClient.__new__(runner.MediaClient)
+        calls = mock.Mock()
+        client.process, client.log, client.send = calls.process, calls.log, calls.send
+        client.process.poll.return_value = None
+        client.process.wait.side_effect = [subprocess.TimeoutExpired('consumer', 15), 0]
+
+        client.close()
+
+        self.assertEqual([call[0] for call in calls.mock_calls], [
+            'process.poll', 'send', 'process.wait', 'process.kill', 'process.wait', 'log.close'])
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

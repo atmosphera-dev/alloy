@@ -48,8 +48,16 @@ class ViewReferee {
   using ActionDelivery = std::function<void(Action)>;
   enum class Receipt { kMissing, kInvalid, kPending, kReady };
 
-  explicit ViewReferee(uint64_t view, bool pending_popup = false)
-      : view_(view), awaiting_popup_attachment_(pending_popup) {}
+  struct WorkForTesting {
+    size_t admission_comparisons = 0;
+    size_t drain_visits = 0;
+  };
+  // The optional work counters must outlive the referee. Read them only when
+  // no referee work is concurrent.
+  explicit ViewReferee(uint64_t view, bool pending_popup = false,
+                       WorkForTesting* work = nullptr)
+      : view_(view), work_(work), awaiting_popup_attachment_(pending_popup),
+        pending_keys_(KeyLess{work}) {}
   using MakePipe = std::function<int(int*, int)>;
   bool OpenInputGate();
   bool OpenInputGate(const MakePipe& make_pipe);
@@ -122,13 +130,24 @@ class ViewReferee {
     std::vector<std::function<void()>> receipts;
     std::vector<std::function<void()>> cleanup;
   };
+  struct KeyLess {
+    WorkForTesting* work;
+    bool operator()(const Key& left, const Key& right) const;
+  };
+  using PendingEntries = std::map<Ticket, Entry>;
+  using EntryIterator = PendingEntries::iterator;
+  using ReadyEntries = std::vector<EntryIterator>;
+
   static ClaimedEffect WithoutResult(Effect effect);
   Ticket AdmitLocked(Key key, ClaimedEffect effect, bool native_cleanup = false);
   std::pair<Ticket, Ticket> AdmitPairLocked(Key first, Effect first_effect,
                                            Key second, Effect second_effect);
   static bool SurvivesAdvance(const Entry& entry, const Key& replacement);
   bool ResolveLocked(Ticket ticket, Claim claim, Effects& effects);
-  void DrainLocked(Effects& effects);
+  void ErasePendingLocked(EntryIterator found);
+  void FinishLocked(EntryIterator found, Effects& effects);
+  void MarkBatchClaimLocked(EntryIterator found, Claim claim, ReadyEntries& ready);
+  void DrainReadyLocked(const ReadyEntries& ready, Effects& effects);
   void RetireLocked(std::optional<Key> replacement, bool drain_native,
                     Outcome outcome, Effects& effects);
   void Deliver(Effects effects, std::function<void()> native_effect = {});
@@ -139,6 +158,7 @@ class ViewReferee {
   bool HasCpuLocked(Owner owner, uint64_t generation, uint64_t epoch) const;
 
   const uint64_t view_;
+  WorkForTesting* const work_;
   // Serialize claiming an ending and enqueueing its effects across adapters.
   // Native effects may synchronously reenter the same view on CEF UI.
   std::recursive_mutex delivery_;
@@ -158,7 +178,11 @@ class ViewReferee {
   bool awaiting_popup_attachment_;
   Ticket next_ticket_ = 1;
   uint64_t next_interaction_ = 1;
-  std::map<Ticket, Entry> pending_;
+  PendingEntries pending_;
+  std::set<Key, KeyLess> pending_keys_;
+  // Includes native and portable interactions, in shared ticket order.
+  // The action-ID index below only covers portable interactions.
+  std::map<Ticket, EntryIterator> ordered_interactions_;
   std::map<uint64_t, Ticket> interactions_;
   struct CpuObservation {
     Owner owner;

@@ -18,6 +18,103 @@ constexpr ViewReferee::Kind kKinds[] = {
     ViewReferee::Kind::kFrame, ViewReferee::Kind::kLease,
     ViewReferee::Kind::kTiming, ViewReferee::Kind::kCpuObservation, ViewReferee::Kind::kHeldKey};
 using Outcome = ViewReferee::Outcome;
+using Kind = ViewReferee::Kind;
+
+TEST(GuestViewReferee, AdmissionIndexesFullKeysAndReleasesThemOnErase) {
+  ViewReferee::WorkForTesting work;
+  ViewReferee referee(kOwner.view, false, &work);
+  for (uint64_t id = 1; id <= 512; ++id)
+    ASSERT_NE(0u, referee.Admit({kOwner, 1, Kind::kFrame, id}, {}));
+
+  const ViewReferee::Key duplicate{kOwner, 1, Kind::kFrame, 512};
+  work.admission_comparisons = 0;
+  EXPECT_EQ(0u, referee.Admit(duplicate, {}));
+  EXPECT_LE(work.admission_comparisons, 32u);
+
+  const ViewReferee::Key fresh{kOwner, 1, Kind::kFrame, 513};
+  work.admission_comparisons = 0;
+  EXPECT_NE(0u, referee.Admit(fresh, {}));
+  EXPECT_LE(work.admission_comparisons, 32u);
+
+  for (const ViewReferee::Key key : {
+           ViewReferee::Key{{1, 9, 3, 4}, 1, Kind::kFrame, 512},
+           ViewReferee::Key{{1, 2, 9, 4}, 1, Kind::kFrame, 512},
+           ViewReferee::Key{{1, 2, 3, 9}, 1, Kind::kFrame, 512},
+           ViewReferee::Key{kOwner, 2, Kind::kFrame, 512},
+           ViewReferee::Key{kOwner, 1, Kind::kLease, 512}}) {
+    const auto ticket = referee.Admit(key, {});
+    ASSERT_NE(0u, ticket);
+    EXPECT_TRUE(referee.Resolve(ticket, Outcome::kDelivered));
+    EXPECT_NE(0u, referee.Admit(key, {}));
+  }
+
+  const ViewReferee::Key rolled_back{kOwner, 1, Kind::kLease, 513};
+  EXPECT_EQ(0u, referee.AdmitPair(rolled_back, {}, duplicate, {}).first);
+  EXPECT_NE(0u, referee.Admit(rolled_back, {}));
+  EXPECT_EQ(0u, referee.Admit(duplicate, {}));
+}
+
+TEST(GuestViewReferee, ResolutionVisitsOnlyReadyInteractionPrefix) {
+  ViewReferee::WorkForTesting work;
+  ViewReferee referee(kOwner.view, false, &work);
+  std::vector<uint64_t> delivered;
+  auto admit = [&](Kind kind, uint64_t id) {
+    return referee.Admit({kOwner, 1, kind, id},
+                         [&, id](Outcome) { delivered.push_back(id); });
+  };
+  const auto head = admit(Kind::kInteraction, 1);
+  const auto immediate = admit(Kind::kFrame, 2);
+  const auto next = admit(Kind::kInteraction, 3);
+  const auto gap = admit(Kind::kInteraction, 4);
+  std::vector<ViewReferee::Ticket> backlog;
+  for (uint64_t id = 5; id <= 516; ++id) {
+    const auto ticket = admit(Kind::kInteraction, id);
+    ASSERT_NE(0u, ticket);
+    backlog.push_back(ticket);
+  }
+
+  work.drain_visits = 0;
+  ASSERT_TRUE(referee.Resolve(next, Outcome::kDelivered));
+  for (auto ticket : backlog)
+    ASSERT_TRUE(referee.Resolve(ticket, Outcome::kDelivered));
+  EXPECT_LE(work.drain_visits, backlog.size() + 1);
+  EXPECT_TRUE(delivered.empty());
+  EXPECT_EQ(0u, admit(Kind::kInteraction, 3));
+
+  work.drain_visits = 0;
+  ASSERT_TRUE(referee.Resolve(immediate, Outcome::kDelivered));
+  ASSERT_TRUE(referee.Resolve(head, Outcome::kDelivered));
+  EXPECT_LE(work.drain_visits, 6u);
+  EXPECT_EQ((std::vector<uint64_t>{2, 1, 3}), delivered);
+
+  work.drain_visits = 0;
+  ASSERT_TRUE(referee.Resolve(gap, Outcome::kDelivered));
+  EXPECT_LE(work.drain_visits, backlog.size() + 1);
+  ASSERT_EQ(516u, delivered.size());
+  for (uint64_t id = 4; id <= delivered.size(); ++id)
+    EXPECT_EQ(id, delivered[id - 1]);
+}
+
+TEST(GuestViewReferee, BatchRetirementMergesReadyEffectsInTicketOrder) {
+  ViewReferee referee(kOwner.view);
+  std::vector<uint64_t> delivered;
+  auto admit = [&](Kind kind, uint64_t id) {
+    return referee.Admit({kOwner, 1, kind, id},
+                         [&, id](Outcome) { delivered.push_back(id); });
+  };
+  const auto first = admit(Kind::kFrame, 1);
+  const auto head = admit(Kind::kInteraction, 2);
+  const auto middle = admit(Kind::kTiming, 3);
+  const auto claimed = admit(Kind::kInteraction, 4);
+  const auto gap = admit(Kind::kInteraction, 5);
+  const auto final = admit(Kind::kFrame, 6);
+  ASSERT_TRUE(referee.Resolve(claimed, Outcome::kDelivered));
+  ASSERT_TRUE(delivered.empty());
+  referee.RetireTickets({final, middle, head, first, middle});
+  EXPECT_EQ((std::vector<uint64_t>{1, 2, 3, 4, 6}), delivered);
+  ASSERT_TRUE(referee.Resolve(gap, Outcome::kDelivered));
+  EXPECT_EQ((std::vector<uint64_t>{1, 2, 3, 4, 6, 5}), delivered);
+}
 
 TEST(GuestViewReferee, FailedInputGateRefusesViewAdmission) {
   ViewReferee referee(kOwner.view);

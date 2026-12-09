@@ -5,8 +5,11 @@
 #include <chrono>
 #include <atomic>
 #include <future>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
+#include <utility>
 #include <fcntl.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
@@ -23,13 +26,37 @@ namespace alloy::guest::stream {
 namespace {
 constexpr Owner kOwner{1, 2, 3, 4};
 
+class ScopedCallbackRelease {
+ public:
+  explicit ScopedCallbackRelease(std::promise<void>& gate) : gate_(&gate) {}
+  ~ScopedCallbackRelease() { Release(); }
+  ScopedCallbackRelease(const ScopedCallbackRelease&) = delete;
+  ScopedCallbackRelease& operator=(const ScopedCallbackRelease&) = delete;
+
+  void Release() {
+    if (auto* gate = std::exchange(gate_, nullptr)) gate->set_value();
+  }
+
+ private:
+  std::promise<void>* gate_;
+};
+
 class Handler final : public AlloyGuestStreamHandler {
  public:
-  Handler() : unblock_(unblock.get_future()) {}
+  // Install before Start, and keep the release guard inside the fixture's
+  // scope so an early return opens the gate before the fixture joins the lane.
+  [[nodiscard]] ScopedCallbackRelease GateConfiguration() {
+    unblock_ = release_configuration_.get_future();
+    return ScopedCallbackRelease(release_configuration_);
+  }
+
+  std::future<void> WatchNextPopup() {
+    return popup_.emplace().get_future();
+  }
 
   void OnConfigured(uint64_t generation, int, int, double) override {
     events.push_back("configured:" + std::to_string(generation));
-    if (generation == 5) {
+    if (generation == 5 && unblock_.valid()) {
       entered.set_value();
       unblock_.wait();
     }
@@ -43,7 +70,11 @@ class Handler final : public AlloyGuestStreamHandler {
       picture.set_value(std::move(frame));
     }
   }
-  void OnPopup(bool, const CefRect&, uint64_t) override {}
+  void OnPopup(bool, const CefRect&, uint64_t) override {
+    if (!popup_) return;
+    popup_->set_value();
+    popup_.reset();
+  }
   void OnWindowOpen(CefRefPtr<AlloyGuestPopup>, const CefString&, const CefString&,
                     int, bool, const CefRect&) override {}
   void OnWindowRetired(uint64_t, const CefString&) override {}
@@ -58,7 +89,7 @@ class Handler final : public AlloyGuestStreamHandler {
   void OnUnavailable() override { unavailable.set_value(); }
   void OnClosed() override { events.push_back("closed"); }
 
-  std::promise<void> entered, unblock, advanced;
+  std::promise<void> entered, advanced;
   std::promise<void> unavailable;
   std::promise<CefRefPtr<AlloyGuestFrame>> picture;
   uint64_t last_epoch = 0;
@@ -68,7 +99,9 @@ class Handler final : public AlloyGuestStreamHandler {
 
  private:
   bool first_picture_ = false;
+  std::promise<void> release_configuration_;
   std::future<void> unblock_;
+  std::optional<std::promise<void>> popup_;
   IMPLEMENT_REFCOUNTING(Handler);
 };
 
@@ -269,24 +302,31 @@ TEST(GuestNativeInput, RetiringTargetLeavesOtherTargetHoldsActive) {
 TEST(GuestStreamClient, ReadyTimingDrainsBeforeGeometryAndLateTimingCannotFollow) {
   StreamFixture f;
   CefRefPtr<Handler> handler = new Handler;
-  auto entered = handler->entered.get_future(), advanced = handler->advanced.get_future();
+  auto release = handler->GateConfiguration();
+  auto entered = handler->entered.get_future();
+  auto popup = handler->WatchNextPopup();
   ASSERT_TRUE(f.stream->Start(handler, 2, 1024));
   f.Event("configured", {"5", "10", "10", "1"});
   EXPECT_EQ(std::future_status::ready, entered.wait_for(std::chrono::seconds(3)));
   f.Event("native-frame-clock", {"5", "91", "1", "1", "2", "3"});
   f.Event("configured", {"6", "10", "10", "1"});
   f.Event("native-frame-clock", {"5", "92", "1", "1", "2", "3"});
+  // The popup is queued after the late receipt attempt on the same lane.
   f.Event("popup", {"6", "1", "0", "0", "3", "3", "DIP"});
-  handler->unblock.set_value();
-  ASSERT_EQ(std::future_status::ready, advanced.wait_for(std::chrono::seconds(3)));
+  release.Release();
+  ASSERT_EQ(std::future_status::ready, popup.wait_for(std::chrono::seconds(3)));
+  f.sink->Retire();
+  f.sink->Wait();
   EXPECT_EQ(1u, handler->receipts);
   EXPECT_EQ(91u, handler->last_epoch);
-  EXPECT_EQ((std::vector<std::string>{"configured:5", "timing:91", "configured:6"}), handler->events);
+  EXPECT_EQ((std::vector<std::string>{"configured:5", "timing:91", "configured:6", "closed"}),
+            handler->events);
 }
 
 TEST(GuestStreamClient, ReadyTimingDrainsBeforeCloseAndLateTimingCannotFollow) {
   StreamFixture f;
   CefRefPtr<Handler> handler = new Handler;
+  auto release = handler->GateConfiguration();
   auto entered = handler->entered.get_future();
   ASSERT_TRUE(f.stream->Start(handler, 2, 1024));
   f.Event("configured", {"5", "10", "10", "1"});
@@ -295,7 +335,7 @@ TEST(GuestStreamClient, ReadyTimingDrainsBeforeCloseAndLateTimingCannotFollow) {
   f.sink->Revoke();
   f.Event("native-frame-clock", {"5", "92", "1", "1", "2", "3"});
   f.sink->Retire();
-  handler->unblock.set_value();
+  release.Release();
   f.sink->Wait();
   EXPECT_EQ((std::vector<std::string>{"configured:5", "timing:91", "closed"}), handler->events);
 }
@@ -303,6 +343,7 @@ TEST(GuestStreamClient, ReadyTimingDrainsBeforeCloseAndLateTimingCannotFollow) {
 TEST(GuestStreamClient, ReadyTimingIsLatestWinsWithinButNotAcrossEpochs) {
   StreamFixture f;
   CefRefPtr<Handler> handler = new Handler;
+  auto release = handler->GateConfiguration();
   auto entered = handler->entered.get_future();
   ASSERT_TRUE(f.stream->Start(handler, 2, 1024));
   f.Event("configured", {"5", "10", "10", "1"});
@@ -313,7 +354,7 @@ TEST(GuestStreamClient, ReadyTimingIsLatestWinsWithinButNotAcrossEpochs) {
   f.Event("native-frame-clock", {"6", "92", "1", "1", "2", "3"});
   f.sink->Revoke();
   f.sink->Retire();
-  handler->unblock.set_value();
+  release.Release();
   f.sink->Wait();
   EXPECT_EQ(2u, handler->receipts);
   EXPECT_EQ((std::vector<std::string>{"configured:5", "timing:91", "timing:92", "closed"}),
@@ -323,6 +364,7 @@ TEST(GuestStreamClient, ReadyTimingIsLatestWinsWithinButNotAcrossEpochs) {
 TEST(GuestStreamClient, TimingCallsShareRefereeAndRetireLatestPendingWithoutRevival) {
   StreamFixture f;
   CefRefPtr<Handler> handler = new Handler;
+  auto release = handler->GateConfiguration();
   auto entered = handler->entered.get_future();
   ASSERT_TRUE(f.stream->Start(handler, 2, 1024));
   f.Event("configured", {"5", "10", "10", "1"});
@@ -365,9 +407,19 @@ TEST(GuestStreamClient, TimingCallsShareRefereeAndRetireLatestPendingWithoutRevi
   completions[2](ProviderResult::kOk, 0, {});
   f.sink->Revoke();
   f.sink->Retire();
-  handler->unblock.set_value();
+  release.Release();
   f.sink->Wait();
   EXPECT_EQ((std::vector<uint64_t>{1, 100000, 100002}), epochs);
+}
+
+TEST(GuestStreamClient, ConfigurationGateReleasesOnScopeExit) {
+  std::promise<void> gate;
+  auto waiter = gate.get_future();
+  {
+    ScopedCallbackRelease release(gate);
+    EXPECT_EQ(std::future_status::timeout, waiter.wait_for(std::chrono::seconds(0)));
+  }
+  EXPECT_EQ(std::future_status::ready, waiter.wait_for(std::chrono::seconds(0)));
 }
 
 TEST(GuestStreamClient, RetiredTimingPromotesLiveReplacementForNewGeometry) {
@@ -441,6 +493,7 @@ TEST(GuestStreamClient, ImportedFrameDrainsBeforeSwitchOrClose) {
     SCOPED_TRACE(close);
     StreamFixture f;
     CefRefPtr<Handler> handler = new Handler;
+    auto release = handler->GateConfiguration();
     auto entered = handler->entered.get_future(), advanced = handler->advanced.get_future();
     ASSERT_TRUE(f.stream->Start(handler, 2, 1024));
     f.Event("configured", {"5", "2", "2", "1"});
@@ -467,10 +520,10 @@ TEST(GuestStreamClient, ImportedFrameDrainsBeforeSwitchOrClose) {
     if (close) {
       f.sink->Revoke();
       f.sink->Retire();
-      handler->unblock.set_value();
+      release.Release();
     } else {
       f.Event("configured", {"6", "2", "2", "1"});
-      handler->unblock.set_value();
+      release.Release();
       EXPECT_EQ(std::future_status::ready, advanced.wait_for(std::chrono::seconds(3)));
       f.sink->Retire();
     }

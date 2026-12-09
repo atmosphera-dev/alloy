@@ -5,7 +5,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <limits>
+#include <tuple>
 #include <utility>
 
 #include "base/posix/eintr_wrapper.h"
@@ -56,13 +58,23 @@ ViewReferee::ClaimedEffect ViewReferee::WithoutResult(Effect effect) {
   if (!effect) return {};
   return [effect = std::move(effect)](const Claim& claim) { effect(claim.outcome); };
 }
+bool ViewReferee::KeyLess::operator()(const Key& left, const Key& right) const {
+  if (work) ++work->admission_comparisons;
+  const auto fields = [](const Key& key) {
+    return std::tie(key.owner.view, key.owner.document, key.owner.request,
+                    key.owner.generation, key.epoch, key.kind, key.id);
+  };
+  return fields(left) < fields(right);
+}
 ViewReferee::Ticket ViewReferee::AdmitLocked(Key key, ClaimedEffect effect, bool native_cleanup) {
   if (closing_ || key.owner.view != view_ ||
       next_ticket_ == std::numeric_limits<Ticket>::max()) return 0;
-  for (const auto& [ticket, entry] : pending_)
-    if (entry.key == key) return 0;
+  if (!pending_keys_.insert(key).second) return 0;
   const Ticket ticket = next_ticket_++;
-  pending_.emplace(ticket, Entry{key, std::move(effect), {}, {}, false, native_cleanup});
+  const auto found = pending_.emplace_hint(pending_.end(), ticket,
+      Entry{key, std::move(effect), {}, {}, false, native_cleanup});
+  if (key.kind == Kind::kInteraction)
+    ordered_interactions_.emplace_hint(ordered_interactions_.end(), ticket, found);
   return ticket;
 }
 ViewReferee::Ticket ViewReferee::Admit(Key key, Effect effect) {
@@ -108,7 +120,7 @@ std::pair<ViewReferee::Ticket, ViewReferee::Ticket> ViewReferee::AdmitPairLocked
   const auto a = AdmitLocked(first, WithoutResult(std::move(first_effect)));
   if (!a) return {};
   const auto b = AdmitLocked(second, WithoutResult(std::move(second_effect)));
-  if (!b) { pending_.erase(a); return {}; }
+  if (!b) { ErasePendingLocked(pending_.find(a)); return {}; }
   return {a, b};
 }
 void ViewReferee::Deliver(Effects effects, std::function<void()> native_effect) {
@@ -147,26 +159,49 @@ void ViewReferee::Boundary(std::function<void()> effect) {
   boundaries_.push_back(std::move(effect));
   Deliver({});
 }
-void ViewReferee::DrainLocked(Effects& effects) {
-  bool input_blocked = false;
-  for (auto it = pending_.begin(); it != pending_.end();) {
-    auto& entry = it->second;
-    const bool input = entry.key.kind == Kind::kInteraction;
-    if (input && !entry.claim) input_blocked = true;
-    if (!entry.claim || (input && input_blocked)) { ++it; continue; }
-    if (entry.action) interactions_.erase(entry.action->input.id);
-    if (entry.effect) {
-      auto& lane = entry.native_cleanup ? effects.cleanup : effects.receipts;
-      lane.push_back([effect = std::move(entry.effect), claim = std::move(*entry.claim)] { effect(claim); });
-    }
-    it = pending_.erase(it);
+void ViewReferee::ErasePendingLocked(EntryIterator found) {
+  const auto& entry = found->second;
+  pending_keys_.erase(entry.key);
+  if (entry.key.kind == Kind::kInteraction) ordered_interactions_.erase(found->first);
+  if (entry.action) interactions_.erase(entry.action->input.id);
+  pending_.erase(found);
+}
+void ViewReferee::FinishLocked(EntryIterator found, Effects& effects) {
+  auto& entry = found->second;
+  if (entry.effect) {
+    auto& lane = entry.native_cleanup ? effects.cleanup : effects.receipts;
+    lane.push_back([effect = std::move(entry.effect), claim = std::move(*entry.claim)] { effect(claim); });
   }
+  ErasePendingLocked(found);
+}
+void ViewReferee::MarkBatchClaimLocked(EntryIterator found, Claim claim, ReadyEntries& ready) {
+  auto& entry = found->second;
+  entry.claim.emplace(std::move(claim));
+  if (entry.key.kind != Kind::kInteraction) ready.push_back(found);
+}
+void ViewReferee::DrainReadyLocked(const ReadyEntries& ready, Effects& effects) {
+  // Merge the ticket-sorted batch with only the now-ready interaction prefix.
+  // Arrivals behind a gap stay indexed, with their keys reserved until delivery.
+  auto immediate = ready.begin();
+  while (!ordered_interactions_.empty()) {
+    const auto interaction = ordered_interactions_.begin()->second;
+    while (immediate != ready.end() && (*immediate)->first < interaction->first)
+      FinishLocked(*immediate++, effects);
+    if (work_) ++work_->drain_visits;
+    if (!interaction->second.claim) break;
+    FinishLocked(interaction, effects);
+  }
+  while (immediate != ready.end()) FinishLocked(*immediate++, effects);
 }
 bool ViewReferee::ResolveLocked(Ticket ticket, Claim claim, Effects& effects) {
   auto found = pending_.find(ticket);
   if (found == pending_.end() || found->second.claim) return false;
   found->second.claim.emplace(std::move(claim));
-  DrainLocked(effects);
+  if (found->second.key.kind != Kind::kInteraction) {
+    FinishLocked(found, effects);
+  } else if (ordered_interactions_.begin()->first == ticket) {
+    DrainReadyLocked({}, effects);
+  }
   return true;
 }
 bool ViewReferee::Resolve(Ticket ticket, Outcome outcome) {
@@ -192,12 +227,14 @@ void ViewReferee::RetireTickets(const std::vector<Ticket>& tickets) {
   {
     std::lock_guard lock(mutex_);
     // Revoke the entire selection before letting the first ending reenter.
+    ReadyEntries ready;
     for (auto ticket : tickets) {
       auto found = pending_.find(ticket);
       if (found != pending_.end() && !found->second.claim && !found->second.native_claimed)
-        found->second.claim.emplace(Claim{Outcome::kRetired});
+        MarkBatchClaimLocked(found, {Outcome::kRetired}, ready);
     }
-    DrainLocked(effects);
+    std::ranges::sort(ready, {}, [](EntryIterator found) { return found->first; });
+    DrainReadyLocked(ready, effects);
   }
   Deliver(std::move(effects));
 }
@@ -206,11 +243,13 @@ void ViewReferee::RetireNativeInteractions(Feature feature, std::function<void()
   Effects effects;
   {
     std::lock_guard lock(mutex_);
-    for (auto& [ticket, entry] : pending_) {
+    ReadyEntries ready;
+    for (auto found = pending_.begin(); found != pending_.end(); ++found) {
+      const auto& entry = found->second;
       if (entry.native_feature == feature && !entry.claim && !entry.native_claimed)
-        entry.claim.emplace(Claim{Outcome::kRetired});
+        MarkBatchClaimLocked(found, {Outcome::kRetired}, ready);
     }
-    DrainLocked(effects);
+    DrainReadyLocked(ready, effects);
   }
   Deliver(std::move(effects), std::move(cleanup));
 }
@@ -259,12 +298,14 @@ void ViewReferee::RetireLocked(std::optional<Key> replacement, bool drain_native
                                Outcome outcome, Effects& effects) {
   if (cpu_ && (!replacement || cpu_->owner != replacement->owner ||
       cpu_->generation != replacement->epoch)) cpu_.reset();
-  for (auto& [ticket, entry] : pending_) {
+  ReadyEntries ready;
+  for (auto found = pending_.begin(); found != pending_.end(); ++found) {
+    const auto& entry = found->second;
     if (entry.claim || entry.native_claimed || (drain_native && entry.key.kind == Kind::kInteraction)) continue;
     if (replacement && SurvivesAdvance(entry, *replacement)) continue;
-    entry.claim.emplace(Claim{outcome});
+    MarkBatchClaimLocked(found, {outcome}, ready);
   }
-  DrainLocked(effects);
+  DrainReadyLocked(ready, effects);
 }
 void ViewReferee::Advance(Owner owner, uint64_t epoch, bool drain_native) {
   std::lock_guard delivery(delivery_);

@@ -15,6 +15,14 @@ Run `./run-guest-test` for the full test: a short check, then 30 minutes of
 valid playback, plus time to finish the recording and analysis. Keep the
 test window visible and the screen on; the runner does not prevent sleep.
 
+The live A/V check compares when pictures reach the screen with when audio
+plays. The limits are 40 ms of offset and 20 ms of drift. The file's offset
+and drift are reported as `recorded_av` in `result.json` and do not affect the
+verdict: file timestamps say when media reached the app, not when you saw or
+heard it. The recording still has to pass its own checks, including picture
+count and order, PCM frame counts, no recorder gaps, successful encoding and
+muxing, preserved picture timestamps, and full-run duration.
+
 The runner requires protected DMA-BUF pictures when it selects a usable GPU
 render node. With no usable node, it requests protected shared-memory CPU
 pictures instead. Only the app presenter connects to your Wayland session.

@@ -249,6 +249,15 @@ resets IDs or timestamps. See `tools/guest_test_support/media/ark-instructions.m
 Expected fixture HTTP connection resets and broken pipes are silent; other
 request errors go to the stage's `fixture-errors.log`, not the terminal.
 
+The hardware bundle gates live A/V at 40 ms maximum absolute offset and
+20 ms absolute drift, comparing actual compositor presentation with actual
+audio playback. It saves the file's offset and drift as `recorded_av` in
+`result.json` for diagnosis only: the file timestamps reflect when media
+reaches the app, not when it reaches the screen and speakers. The recording's
+own checks still gate acceptance, including picture count and order, PCM frame
+counts, recorder gaps, encoding and muxing, preserved picture PTS, and full-run
+duration.
+
 With `--gpu-adapter <render-node>`, the test app
 imports the public dma-buf lease through system EGL/GBM, checks the adapter,
 waits its acquire sync_file and registers a real release sync_file. An explicit
@@ -390,9 +399,10 @@ active. The CPU A/V fixture puts a quiet audio ID before each beep. The analyzer
 requires a decodable ID for every observed onset, including a beep cut short at
 shutdown. It joins cues by ID, grading live virtual framebuffer publication
 against monitored playback and saved-picture PTS against byte-exact recorded
-PCM. Both gates retain the 40 ms offset and 20 ms drift limits. The old matching
-and reconstructed compositor-based file measurements are kept for comparison,
-not for acceptance. The driver also verifies decoded picture identities and PTS.
+PCM. Both gates in this separate CPU probe retain the 40 ms offset and 20 ms
+drift limits. The old matching and reconstructed compositor-based file
+measurements are kept for comparison, not for acceptance. The driver also
+verifies decoded picture identities and PTS.
 Virtual endpoints are reference consumers, not a laptop display/speaker latency
 or performance guarantee. No measurements are claimed by this document.
 

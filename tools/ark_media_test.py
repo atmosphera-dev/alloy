@@ -478,9 +478,7 @@ def gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_ve
             and recording['audio_frames'] == state['source_audio_frames'] + state['timestamp_gap_frames'],
         no_recorder_gaps=state['video_gaps'] == state['audio_gaps'] == 0,
         live_av=live['av']['max_abs_offset_us'] <= 40000 if visibility_valid and live and live['av'] else None,
-        recorded_av=recording['av']['max_abs_offset_us'] <= 40000 if recording['av'] else None,
         live_drift=abs(live['av']['drift_change_us']) <= 20000 if visibility_valid and live and live['av'] else None,
-        recorded_drift=abs(recording['av']['drift_change_us']) <= 20000 if recording['av'] else None,
         input_order=input_order if visibility_valid else None,
         rates=all(v >= 59 for v in rates.values()) if visibility_valid else None,
         delivery_rate=rates['delivery'] >= 59, recording_rate=rates['recording'] >= 59,
@@ -590,6 +588,7 @@ def assessment(root, events, seconds, analyze, visibility, collection=None):
     checks['recording_audio_preserved'] = observed == state['source_audio_frames'] and \
         recording['audio_frames'] == state['source_audio_frames'] + state['timestamp_gap_frames']
     checks['source_reference_not_early'] = references['passed']
+    # The recording stamps app admission, not when pictures and sound reach the user.
     return dict(seconds=seconds, checks=checks, passed=check_status(checks) == 'PASS', rates=rates,
                 app=state, live_av=live['av'] if live else None, recorded_av=recording['av'], input=inputs,
                 input_endpoints=endpoints, audio_invalid_intervals=audio_invalid,

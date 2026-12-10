@@ -645,14 +645,24 @@ print('OWNED_DESCENDANTS_REAPED')
     def test_exact_thresholds_pass(self):
         self.assertTrue(all(runner.gate_checks(**self.gate_values()).values()))
 
-    def test_live_recorded_drift_input_rate_and_probes_fail_independently(self):
+    def test_recorded_offset_and_drift_do_not_fail_passing_live_av(self):
+        for key, value in [('max_abs_offset_us', 43000), ('drift_change_us', -21000)]:
+            with self.subTest(key=key):
+                data = self.gate_values()
+                data['recording']['av'][key] = value
+                self.assertEqual(runner.check_status(runner.gate_checks(**data)), 'PASS')
+
+    def test_live_av_input_rate_and_probes_fail_independently(self):
         base = self.gate_values()
-        cases = [('live', 'av', 'max_abs_offset_us', 40001, 'live_av'),
-                 ('recording', 'av', 'drift_change_us', -20001, 'recorded_drift')]
-        for first, second, key, value, check in cases:
-            data = copy.deepcopy(base)
-            data[first][second][key] = value
-            self.assertFalse(runner.gate_checks(**data)[check])
+        cases = [('max_abs_offset_us', 40001, 'live_av'),
+                 ('drift_change_us', -20001, 'live_drift')]
+        for key, value, check in cases:
+            with self.subTest(check=check):
+                data = copy.deepcopy(base)
+                data['live']['av'][key] = value
+                checks = runner.gate_checks(**data)
+                self.assertIs(checks[check], False)
+                self.assertEqual(runner.check_status(checks), 'FAIL')
         data = copy.deepcopy(base)
         data['inputs']['p95_us'] = 50001
         self.assertTrue(runner.gate_checks(**data)['input_order'])
@@ -782,7 +792,7 @@ print('OWNED_DESCENDANTS_REAPED')
         checks = runner.gate_checks(**data)
         for key in ('live_av', 'live_drift', 'input_order', 'input_probes', 'presentation_rate', 'duration', 'rates'):
             self.assertIsNone(checks[key], key)
-        self.assertTrue(checks['recorded_av'])
+        self.assertTrue(checks['recorded_duration'])
         self.assertTrue(checks['audio_preserved'])
         data['rates']['recording'] = 58
         self.assertFalse(runner.gate_checks(**data)['recording_rate'])

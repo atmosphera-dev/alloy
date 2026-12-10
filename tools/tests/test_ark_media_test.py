@@ -797,6 +797,16 @@ print('OWNED_DESCENDANTS_REAPED')
         data['rates']['recording'] = 58
         self.assertFalse(runner.gate_checks(**data)['recording_rate'])
 
+    def test_audio_preserved_reconciles_only_declared_live_cuts(self):
+        data = self.gate_values()
+        data['state'].update(playback_source_audio_frames=420, playback_live_shed_frames=60)
+        self.assertTrue(runner.gate_checks(**data)['audio_preserved'])
+        data['state']['playback_live_shed_frames'] = 59
+        self.assertFalse(runner.gate_checks(**data)['audio_preserved'])
+        data['state']['playback_live_shed_frames'] = 60
+        data['recording']['audio_frames'] -= 1
+        self.assertFalse(runner.gate_checks(**data)['audio_preserved'])
+
     def test_recording_duration_remains_gradable_without_live_av(self):
         data = self.gate_values()
         for visibility_valid in (False, True):

@@ -471,10 +471,16 @@ def check_status(checks):
     return 'FAIL' if any(value is False for value in checks.values()) else 'INVALID'
 
 
+def live_audio_preserved(observed, state):
+    submitted = state['playback_source_audio_frames']
+    shed = state.get('playback_live_shed_frames', 0)
+    return submitted >= 0 and shed >= 0 and observed == state['source_audio_frames'] == submitted + shed
+
+
 def gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_verified, visibility_valid=True,
                 coverage_seconds=None, input_order=None):
     checks = dict(protected_pictures=True, zero_picture_holdback=state['presentation_delay_us'] == 0,
-        audio_preserved=observed == state['source_audio_frames'] == state['playback_source_audio_frames']
+        audio_preserved=live_audio_preserved(observed, state)
             and recording['audio_frames'] == state['source_audio_frames'] + state['timestamp_gap_frames'],
         no_recorder_gaps=state['video_gaps'] == state['audio_gaps'] == 0,
         live_av=live['av']['max_abs_offset_us'] <= 40000 if visibility_valid and live and live['av'] else None,

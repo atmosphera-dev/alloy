@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <functional>
@@ -41,8 +42,12 @@ std::string Quote(const std::string& text) {
 }
 void Event(const std::string& name, const std::string& fields = {}) {
   std::lock_guard lock(output_mutex);
-  std::cout << "GUEST_MEDIA_EVENT {\"event\":" << Quote(name) << ",\"thread\":"
-            << std::hash<std::thread::id>{}(std::this_thread::get_id()) << fields << "}" << std::endl;
+  const auto line = "GUEST_MEDIA_EVENT {\"event\":" + Quote(name) + ",\"thread\":" +
+      std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())) + fields + "}\n";
+  // Keep the entire frame under stdout's own lock, shared with private
+  // Verify diagnostics. Neither writer interleaves parts of a line.
+  std::fwrite(line.data(), 1, line.size(), stdout);
+  std::fflush(stdout);
 }
 uint64_t Hash(const void* data, size_t bytes) {
   uint64_t hash = 1469598103934665603ULL;

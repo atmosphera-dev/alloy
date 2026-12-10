@@ -250,7 +250,8 @@ class ArkRunnerTests(unittest.TestCase):
     def test_private_disk_paths_preserve_existing_wayland_and_audio_sockets(self):
         hardware = dict(audio_server='unix:/run/user/1000/pulse/native', sink=self.sink(),
                         wayland_display='desktop', xdg_runtime_dir='/run/user/1000')
-        with mock.patch.dict(os.environ, {'WAYLAND_DISPLAY': 'desktop', 'XDG_RUNTIME_DIR': '/run/user/1000', 'DISPLAY': ':0'}):
+        with mock.patch.dict(os.environ, {'WAYLAND_DISPLAY': 'desktop', 'XDG_RUNTIME_DIR': '/run/user/1000',
+                                         'DISPLAY': ':0', runner.DIAGNOSTIC_ENV: '1'}):
             env = runner.environment(self.root, self.root / 'runtime', hardware)
         for key in ('HOME', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME'):
             self.assertTrue(Path(env[key]).is_relative_to(self.root))
@@ -260,6 +261,39 @@ class ArkRunnerTests(unittest.TestCase):
         self.assertEqual(env['WAYLAND_DISPLAY'], 'desktop')
         self.assertEqual(env['XDG_RUNTIME_DIR'], '/run/user/1000')
         self.assertNotIn('DISPLAY', env)
+        self.assertNotIn(runner.DIAGNOSTIC_ENV, env)
+
+    def test_media_client_separates_diagnostic_frames_even_across_pipe_reads(self):
+        record = dict(event='status', render_process_id=77, player_id=12, time_ticks_us=9876,
+                      group='PipelineStatus', code=17)
+        encoded = runner.DIAGNOSTIC_PREFIX + json.dumps(record).encode() + b'\n'
+        env = {}
+        with mock.patch.object(runner.subprocess, 'Popen') as launch:
+            launch.return_value.poll.return_value = 0
+            client = runner.MediaClient(self.root, self.root, env, [], mock.Mock(), interactive=True,
+                                        media_diagnostics=True)
+            self.addCleanup(lambda: None if client.log.closed else client.close())
+            self.assertEqual(launch.call_args.kwargs['env'][runner.DIAGNOSTIC_ENV], '1')
+        self.assertNotIn(runner.DIAGNOSTIC_ENV, env)
+        ordinary = b'GUEST_MEDIA_EVENT {"event":"finished"}\n'
+        self.assertEqual(client.ingest_output(encoded[:10]), [])
+        self.assertEqual(client.ingest_output(encoded[10:] + ordinary), [dict(event='finished')])
+        client.close()
+        self.assertEqual((self.root / 'consumer.log').read_bytes(), ordinary)
+        self.assertEqual(json.loads((self.root / runner.DIAGNOSTIC_RESULTS).read_text()), record)
+        self.assertEqual(client.diagnostic_records, 1)
+
+    def test_media_client_default_does_not_create_diagnostic_file(self):
+        with mock.patch.object(runner.subprocess, 'Popen') as launch:
+            launch.return_value.poll.return_value = 0
+            client = runner.MediaClient(self.root, self.root, {}, [], mock.Mock())
+            try:
+                self.assertNotIn(runner.DIAGNOSTIC_ENV, launch.call_args.kwargs['env'])
+                with self.assertRaisesRegex(runner.RunFailure, 'without opt-in'):
+                    client.ingest_output(runner.DIAGNOSTIC_PREFIX + b'{}\n')
+            finally:
+                client.close()
+        self.assertFalse((self.root / runner.DIAGNOSTIC_RESULTS).exists())
 
     def test_existing_private_fixture_never_inherits_desktop_sink(self):
         env = dict(PULSE_SINK='alsa_output.desktop.analog-stereo')
@@ -489,6 +523,21 @@ print('OWNED_DESCENDANTS_REAPED')
              mock.patch.object(runner.subprocess, 'Popen', side_effect=AssertionError('program started')), \
              contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(runner.main(['--bundle', str(self.root), '--dry-run']), 0)
+
+    def test_release_rejects_diagnostic_option_before_starting(self):
+        self.bundle()
+        with mock.patch.object(runner, 'wayland_session') as wayland:
+            with self.assertRaisesRegex(runner.RunFailure, 'requires the Verify diagnostic bundle'):
+                runner.main(['--bundle', str(self.root), '--interactive', '--media-diagnostics'])
+            wayland.assert_not_called()
+
+    def test_only_the_named_verify_diagnostic_flavor_is_recognized(self):
+        for configuration, diagnostic_format, expected in (
+                ('Release_Alloy', runner.DIAGNOSTIC_BUNDLE, False),
+                ('Verify_Alloy', None, False),
+                ('Verify_Alloy', runner.DIAGNOSTIC_BUNDLE, True)):
+            self.assertIs(runner.is_diagnostic_bundle(dict(configuration=configuration,
+                                                           diagnostic_format=diagnostic_format)), expected)
 
     def test_short_only_never_launches_sustained_or_claims_full_acceptance(self):
         self.bundle()

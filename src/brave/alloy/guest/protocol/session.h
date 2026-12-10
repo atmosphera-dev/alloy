@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "base/alloy/buildflags.h"
 #include "brave/alloy/guest/protocol/wire.h"
 
 namespace alloy::guest {
@@ -48,6 +49,9 @@ enum class Message : uint16_t {
   kExtensionResource,
   kExtensionViewOffer,
   kGpuPictureMode,
+#if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
+  kMediaDiagnostic,
+#endif
 };
 static_assert(static_cast<int>(Message::kClose) == ALLOY_GUEST_CLOSE_MESSAGE);
 static_assert(static_cast<int>(Message::kClosed) == ALLOY_GUEST_CLOSED_MESSAGE);

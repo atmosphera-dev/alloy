@@ -53,6 +53,9 @@ bool Session::BeginClose() {
 
 bool Session::CanDispatchControl(Message message) const {
   if (state_ != State::kClosing) return true;
+#if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
+  if (message == Message::kMediaDiagnostic) return true;
+#endif
   return message == Message::kExtensionEvent || message == Message::kViewClosed ||
          message == Message::kClosed || message == Message::kFailure;
 }

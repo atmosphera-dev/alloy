@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import("//services/network/alloy.gni")
 import("//testing/test.gni")
 
 _implementation = [
@@ -172,6 +173,11 @@ _implementation = [
 action("build_identity") {
   script = "make_build_identity.py"
   inputs = _implementation
+  if (alloy_enable_diagnostic_logging) {
+    inputs += [ "media/diagnostics.cc", "media/diagnostics.h",
+                "//content/browser/media/media_internals.cc",
+                "//content/browser/media/media_internals.h" ]
+  }
   outputs = [ "$root_gen_dir/brave/alloy/guest/build_identity.h" ]
   args = [ "--out", rebase_path(outputs[0], root_build_dir) ] +
          rebase_path(inputs, root_build_dir)
@@ -280,6 +286,9 @@ executable("alloy_regular_input_probe") {
 
 test("alloy_guest_media_unittests") {
   sources = [ "media/media_unittest.cc", "media/reference_timeline.h", "media/gpu_unittest.cc" ]
+  if (alloy_enable_diagnostic_logging) {
+    sources += [ "media/diagnostics_unittest.cc" ]
+  }
   deps = [ ":foundation", "stream", "media", "media:reference_time", "//media", "//media:test_support",
            "//base/test:run_all_unittests", "//base/test:test_support", "//testing/gtest" ]
 }

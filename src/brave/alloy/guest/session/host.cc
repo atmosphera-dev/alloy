@@ -16,6 +16,12 @@
 #include "brave/alloy/guest/media/media_host.h"
 #include "brave/alloy/guest/media/session_clock.h"
 
+#include "base/alloy/buildflags.h"
+#if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
+#include "brave/alloy/guest/media/diagnostics.h"
+#include "content/browser/media/media_internals.h"
+#endif
+
 #include <algorithm>
 #include <cerrno>
 #include <cstdlib>
@@ -693,9 +699,18 @@ int RunBrowser(const CefMainArgs& args) {
   settings.data_directory = fields[6];
   settings.gpu_adapter = fields[8];
   settings.gpu_frames = fields[10] == "1";
+  const std::string& diagnostic_request = fields[9];
+#if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
+  const bool media_diagnostics = diagnostic_request == media::kDiagnosticToken;
+  if (!diagnostic_request.empty() && !media_diagnostics)
+    return 125;
+#else
+  if (!diagnostic_request.empty())
+    return 125;
+#endif
   uint64_t supported_features = 0;
   if ((fields[5] != "0" && fields[5] != "1") ||
-      !fields[9].empty() || (fields[10] != "0" && fields[10] != "1") ||
+      (fields[10] != "0" && fields[10] != "1") ||
       !ParseProtection(fields[4], &settings.required) || !ValidateSettings(settings) ||
       !base::StringToUint64(fields[7], &supported_features) ||
       (supported_features & ~kKnownFeatures))
@@ -975,6 +990,10 @@ int RunBrowser(const CefMainArgs& args) {
     if (closing)
       return;
     closing = true;
+#if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
+    if (media_diagnostics && session.state() == State::kActive)
+      content::MediaInternals::GetInstance()->SetAlloyGuestMediaObserver({});
+#endif
     providers.Close();
     popups->Close();
     session.BeginClose();
@@ -1075,6 +1094,16 @@ int RunBrowser(const CefMainArgs& args) {
       } else {
         providers.Admit();
         emit({Message::kActive, {}, 0, {}, {}});
+#if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
+        if (media_diagnostics) {
+          content::MediaInternals::GetInstance()->SetAlloyGuestMediaObserver(
+              base::BindRepeating([](Emit send, int render_process_id,
+                                     const ::media::MediaLogRecord& record) {
+                for (auto& payload : media::EncodeDiagnostics(render_process_id, record))
+                  send({Message::kMediaDiagnostic, {}, 0, {}, std::move(payload)});
+              }, Emit(emit)));
+        }
+#endif
       }
     } else if (request.message == Message::kClose) {
       close();

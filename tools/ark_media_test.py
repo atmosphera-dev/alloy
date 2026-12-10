@@ -31,6 +31,11 @@ from guest_test_support.media.visibility import LiveWarning
 from guest_test_support.media import mux_timing
 from guest_test_support.media.coverage import PresentationCoverage, complement, contains, merged
 
+DIAGNOSTIC_BUNDLE = 'ark-media-diagnostics-v1'
+DIAGNOSTIC_ENV = 'ALLOY_ARK_MEDIA_DIAGNOSTICS'
+DIAGNOSTIC_PREFIX = b'GUEST_MEDIA_DIAGNOSTIC '
+DIAGNOSTIC_RESULTS = 'media-diagnostics.jsonl'
+
 
 class RunFailure(RuntimeError):
     pass
@@ -89,8 +94,14 @@ def verify_bundle(root):
              'support/ark_media_test.py', 'run-guest-test', 'support/bundle.json'} <= names,
             'The bundle manifest does not contain all required run inputs.')
     metadata = json.loads((root / 'support/bundle.json').read_text())
-    require(metadata['configuration'] == 'Release_Alloy', 'This is not a Release bundle.')
+    require((metadata['configuration'] == 'Release_Alloy' and 'diagnostic_format' not in metadata)
+            or is_diagnostic_bundle(metadata), 'Unknown bundle configuration.')
     return metadata
+
+
+def is_diagnostic_bundle(metadata):
+    return (metadata.get('configuration') == 'Verify_Alloy'
+            and metadata.get('diagnostic_format') == DIAGNOSTIC_BUNDLE)
 
 
 def select_sink(sinks, default_name, cards):
@@ -361,7 +372,8 @@ def environment(root, runtime, audio):
     require(root.is_dir() and root == root.resolve(), 'Invalid private runtime directory.')
     env = dict(os.environ)
     for key in ('DISPLAY', 'WAYLAND_SOCKET', 'LD_PRELOAD', 'LD_AUDIT',
-                'ALLOY_GUEST_RUNTIME', 'ALLOY_GUEST_BOOTSTRAP', 'ALLOY_GUEST_DEVELOPMENTAL_UNAVAILABLE'):
+                'ALLOY_GUEST_RUNTIME', 'ALLOY_GUEST_BOOTSTRAP', 'ALLOY_GUEST_DEVELOPMENTAL_UNAVAILABLE',
+                DIAGNOSTIC_ENV):
         env.pop(key, None)
     for name, leaf in [('HOME', 'home'), ('TMPDIR', 'tmp'), ('XDG_CONFIG_HOME', 'config'),
                        ('XDG_CACHE_HOME', 'cache'), ('XDG_DATA_HOME', 'data'),
@@ -384,12 +396,24 @@ def environment(root, runtime, audio):
 
 
 class MediaClient:
-    def __init__(self, runtime, evidence, env, arguments, scratch, interactive=False, *, pass_fds=()):
+    def __init__(self, runtime, evidence, env, arguments, scratch, interactive=False, *, pass_fds=(),
+                 media_diagnostics=False):
         self.scratch = scratch
         self.log = (evidence / 'consumer.log').open('xb')
-        self.process = subprocess.Popen([str(runtime / 'alloy_guest_media_consumer'), *arguments],
-            cwd=evidence, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            start_new_session=True, pass_fds=pass_fds)
+        self.diagnostics = None
+        self.diagnostic_records = 0
+        try:
+            if media_diagnostics:
+                self.diagnostics = (evidence / DIAGNOSTIC_RESULTS).open('xt', encoding='utf-8', buffering=1)
+                env = dict(env, **{DIAGNOSTIC_ENV: '1'})
+            self.process = subprocess.Popen([str(runtime / 'alloy_guest_media_consumer'), *arguments],
+                cwd=evidence, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                start_new_session=True, pass_fds=pass_fds)
+        except BaseException:
+            if self.diagnostics:
+                self.diagnostics.close()
+            self.log.close()
+            raise
         self.events, self.buffer = [], b''
         self.last_observation = 0
         self.visibility_warning = None if interactive else LiveWarning(lambda text: print(text, flush=True))
@@ -399,20 +423,31 @@ class MediaClient:
         self.process.stdin.write((command + '\n').encode())
         self.process.stdin.flush()
 
+    def ingest_output(self, data):
+        lines = (self.buffer + data).split(b'\n')
+        self.buffer = lines.pop()
+        events = []
+        for line in lines:
+            if line.startswith(DIAGNOSTIC_PREFIX):
+                require(self.diagnostics is not None, 'Unexpected media diagnostic without opt-in.')
+                record = json.loads(line.removeprefix(DIAGNOSTIC_PREFIX))
+                self.diagnostics.write(json.dumps(record, separators=(',', ':')) + '\n')
+                self.diagnostic_records += 1
+            else:
+                self.log.write(line + b'\n')
+                if line.startswith(b'GUEST_MEDIA_EVENT '):
+                    events.append(json.loads(line.removeprefix(b'GUEST_MEDIA_EVENT ')))
+        self.log.flush()
+        return events
+
     def pump(self, timeout=.1, *, allow_output_loss=False):
         if time.monotonic() - self.last_observation >= .5:
             self.scratch.observe()
             self.last_observation = time.monotonic()
-        if b'\n' not in self.buffer and select.select([self.process.stdout], [], [], timeout)[0]:
+        if select.select([self.process.stdout], [], [], timeout)[0]:
             data = os.read(self.process.stdout.fileno(), 262144)
             require(bool(data), f'Reference app stopped (status {self.process.poll()}). Protected startup or playback failed; see consumer.log.')
-            self.log.write(data)
-            self.log.flush()
-            self.buffer += data
-        while b'\n' in self.buffer:
-            line, self.buffer = self.buffer.split(b'\n', 1)
-            if line.startswith(b'GUEST_MEDIA_EVENT '):
-                event = json.loads(line.removeprefix(b'GUEST_MEDIA_EVENT '))
+            for event in self.ingest_output(data):
                 if event['event'] == 'output-unavailable':
                     self.events.append(event)
                     if not allow_output_loss:
@@ -458,7 +493,19 @@ class MediaClient:
         self.wait('finished', timeout=240, allow_output_loss=allow_output_loss)
         require(self.process.wait(timeout=30) == 0, 'Reference app failed during close.')
 
+    def drain_diagnostics_on_close(self, deadline):
+        # Ctrl-C and failure also ask the app to quit. Keep reading while the
+        # client drains the control lane; waiting alone can fill its stdout.
+        while (remaining := deadline - time.monotonic()) > 0:
+            if not select.select([self.process.stdout], [], [], remaining)[0]:
+                break
+            data = os.read(self.process.stdout.fileno(), 262144)
+            if not data:
+                break
+            self.ingest_output(data)
+
     def close(self):
+        diagnostics = getattr(self, 'diagnostics', None)
         try:
             if self.process.poll() is None:
                 try:
@@ -466,12 +513,21 @@ class MediaClient:
                 except OSError:
                     pass  # stdin may have closed before the process exited.
                 try:
-                    self.process.wait(timeout=15)
+                    timeout = 15
+                    if diagnostics:
+                        deadline = time.monotonic() + timeout
+                        self.drain_diagnostics_on_close(deadline)
+                        timeout = max(0, deadline - time.monotonic())
+                    self.process.wait(timeout=timeout)
                 except subprocess.TimeoutExpired:
                     self.process.kill()
                     self.process.wait(timeout=10)
         finally:
+            if getattr(self, 'buffer', b'') and not self.buffer.startswith(DIAGNOSTIC_PREFIX):
+                self.log.write(self.buffer)
             self.log.close()
+            if diagnostics:
+                diagnostics.close()
 
 
 def check_status(checks):
@@ -664,7 +720,7 @@ def ignore_interrupt_during_cleanup():
         signal.signal(signal.SIGINT, previous)
 
 
-def interactive_session(bundle, results, url, native_timing, session, render_node=None):
+def interactive_session(bundle, results, url, native_timing, session, render_node=None, media_diagnostics=False):
     default_page = not url
     summary = dict(mode='interactive', timing='measured' if default_page else 'next-frame-estimate',
                    clicks=0, samples=0, last_click_ms=None, ended='startup')
@@ -673,6 +729,9 @@ def interactive_session(bundle, results, url, native_timing, session, render_nod
     status = 0
     try:
         metadata = verify_bundle(bundle)
+        if media_diagnostics:
+            require(is_diagnostic_bundle(metadata), '--media-diagnostics requires the Verify diagnostic bundle.')
+            summary['media_diagnostics'] = dict(path=DIAGNOSTIC_RESULTS, records=0)
         if default_page:
             require(any(line.split('  ', 1)[1] == 'fixtures/interactive.html'
                         for line in (bundle / 'SHA256SUMS').read_text().splitlines()),
@@ -726,7 +785,8 @@ def interactive_session(bundle, results, url, native_timing, session, render_nod
             arguments = ['--wayland-window'] + picture_arguments(hardware)
             if native_timing:
                 arguments += ['--native-frame-timing']
-            client = MediaClient(runtime, results, env, arguments, scratch, interactive=True)
+            client = MediaClient(runtime, results, env, arguments, scratch, interactive=True,
+                                 media_diagnostics=media_diagnostics)
             try:
                 prepared = client.wait('prepared')
                 verify_picture_mode(prepared, hardware)
@@ -761,8 +821,12 @@ def interactive_session(bundle, results, url, native_timing, session, render_nod
                 client.finish()
                 summary['ended'] = 'window closed'
             finally:
-                client.close()
-                client = None
+                try:
+                    client.close()
+                finally:
+                    if media_diagnostics:
+                        summary['media_diagnostics']['records'] = client.diagnostic_records
+                    client = None
     except KeyboardInterrupt:
         summary['ended'] = 'interrupted'
         status = 130
@@ -1090,6 +1154,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bundle', type=Path, required=True)
     parser.add_argument('--native-frame-timing', action='store_true', help='Opt in to copied native presentation timing feedback.')
+    parser.add_argument('--media-diagnostics', action='store_true',
+                        help='With the Verify bundle and --interactive, save selected guest media pipeline events.')
     parser.add_argument('--render-node', metavar='/dev/dri/renderDN', help='Require this render node instead of auto-selecting an available one.')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--dry-run', action='store_true', help='Verify files and show the plan; never probe hardware or launch programs.')
@@ -1102,6 +1168,8 @@ def main(argv=None):
     mode.add_argument('--input-probes', type=int, metavar='N',
                       help='Diagnostic short with N phase-spread input probes; not sustained acceptance.')
     args = parser.parse_args(argv)
+    if args.media_diagnostics and args.interactive is None:
+        parser.error('--media-diagnostics requires --interactive.')
     if args.input_probes is not None:
         require(args.input_probes >= 100, 'The click-to-screen diagnostic needs at least 100 probes.')
         limit = short_probe_limit()
@@ -1110,6 +1178,8 @@ def main(argv=None):
     requested_stages = [('short', 60)] if diagnostic_short else [('short', 60), ('sustained', 1800)]
     bundle = args.bundle.absolute()
     require(bundle == bundle.resolve(), 'The bundle path must not be a symlink.')
+    if args.media_diagnostics:
+        require(is_diagnostic_bundle(verify_bundle(bundle)), '--media-diagnostics requires the Verify diagnostic bundle.')
     if args.dry_run:
         verify_bundle(bundle)
         print('DRY RUN ONLY: checksum verification passed; no hardware probes or processes started.')
@@ -1144,7 +1214,7 @@ def main(argv=None):
         results = Path(tempfile.mkdtemp(prefix=stamp + '-' + label, dir=results_root))
         if args.interactive is not None:
             return interactive_session(bundle, results, args.interactive, args.native_frame_timing, session,
-                                       render_node=args.render_node)
+                                       render_node=args.render_node, media_diagnostics=args.media_diagnostics)
         sys.path.insert(0, str(bundle / 'support'))
         from guest_test_support.media import analyze
         stages = {}

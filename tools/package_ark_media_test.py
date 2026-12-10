@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Package the exact Release outputs and only the inputs used by the guest test."""
+"""Package the exact Release or explicitly requested Verify diagnostic outputs."""
 import argparse
 import hashlib
 import json
@@ -12,7 +12,7 @@ import socket
 import subprocess
 
 from guest_test_support.media.generate import generate
-from ark_media_test import environment
+from ark_media_test import DIAGNOSTIC_BUNDLE, environment
 
 
 def digest(path):
@@ -23,13 +23,24 @@ def digest(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--destination', type=Path, required=True)
+    parser.add_argument('--verify-media-diagnostics', type=Path, metavar='SOURCE_RECEIPT',
+                        help='Package the separate Verify diagnostic build, with its source receipt.')
     args = parser.parse_args()
     assert socket.gethostname() == 'alloy-gm-m4'
     assert os.environ['TMPDIR'] == '/home/builder/work/tmp'
     repo = Path(__file__).resolve().parents[1]
     work = repo.parent
-    out = work / 'src/out/Release_Alloy'
-    assert (out / 'args.gn').read_bytes() == (repo / 'tools/args/release.gn').read_bytes()
+    diagnostic = args.verify_media_diagnostics is not None
+    configuration = 'Verify_Alloy' if diagnostic else 'Release_Alloy'
+    out = work / 'src/out' / configuration
+    args_root = repo / 'tools/args'
+    assert (out / 'args.gn').read_bytes() == (args_root / ('verify.gn' if diagnostic else 'release.gn')).read_bytes()
+    source_receipt = work / 'evidence/ark-release-final-source-01.json'
+    if diagnostic:
+        for name in ('release.gn', 'brave_static_args.gni'):
+            assert (out / name).read_bytes() == (args_root / name).read_bytes(), name
+        source_receipt = args.verify_media_diagnostics.resolve(strict=True)
+        assert source_receipt.is_relative_to(work / 'evidence')
     destination = args.destination.absolute()
     assert destination.is_relative_to(work) and destination == destination.resolve()
     assert not destination.exists()
@@ -56,8 +67,9 @@ def main():
     linked = subprocess.run([str(runtime / 'alloy_guest_media_consumer'), '--ark-bundle-link-check'],
         cwd=runtime, env=link_env, capture_output=True, text=True, timeout=30)
     assert linked.returncode == 2, (linked.returncode, linked.stdout, linked.stderr)
-    (work / 'evidence/ark-release-link-check-01.json').write_text(json.dumps(dict(
-        returncode=linked.returncode, expected=2, scope='Release app/library ABI and loader check only; no guest session or hardware test'), indent=2) + '\n')
+    link_receipt = link_root / 'result.json' if diagnostic else work / 'evidence/ark-release-link-check-01.json'
+    link_receipt.write_text(json.dumps(dict(returncode=linked.returncode, expected=2,
+        scope=f'{configuration} app/library ABI and loader check only; no guest session or hardware test'), indent=2) + '\n')
     shutil.copy2(work / 'src/cef/LICENSE.txt', runtime / 'LICENSE.cef.txt')
     shutil.copy2(repo / 'LICENSE.md', runtime / 'LICENSE.alloy.md')
     for name in ('COPYING', 'COPYING.LESSER'):
@@ -94,13 +106,16 @@ def main():
         inputs[name] = digest(repo / 'src/brave/alloy/guest/media' / name)
     inputs['alloy_input.h'] = digest(repo / 'src/cef/include/alloy/alloy_input.h')
     inputs['shared_input.cc'] = digest(repo / 'src/brave/alloy/guest/stream/shared_input.cc')
-    metadata = dict(configuration='Release_Alloy', source_inputs=inputs,
-        source_delivery_sha256=digest(work / 'evidence/ark-release-final-source-01.json'),
+    metadata = dict(configuration=configuration, source_inputs=inputs,
+        source_delivery_sha256=digest(source_receipt),
         args_gn=(out / 'args.gn').read_text(),
         runtime_sha256={name: digest(runtime / name) for name in required},
         scope='User-run protected DMA-BUF when a render node is selected, otherwise protected shared memory; default ALSA audio',
         display_route='app-presenter-only existing Wayland session; headless guest',
         build_identity_sha256=digest(out / 'gen/brave/alloy/guest/build_identity.h'))
+    if diagnostic:
+        metadata['diagnostic_format'] = DIAGNOSTIC_BUNDLE
+        shutil.copy2(source_receipt, support / 'source-delivery.json')
     (support / 'bundle.json').write_text(json.dumps(metadata, indent=2) + '\n')
     manifest = ''.join(digest(path) + '  ' + str(path.relative_to(destination)) + '\n'
         for path in sorted(destination.rglob('*')) if path.is_file())

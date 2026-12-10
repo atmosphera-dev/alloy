@@ -3,6 +3,13 @@
 #include "brave/alloy/guest/session/client.h"
 #include "brave/alloy/guest/media/gpu_types.h"
 
+#include "base/alloy/buildflags.h"
+#if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
+#include "brave/alloy/guest/media/diagnostics.h"
+#include <cstdio>
+#include <string_view>
+#endif
+
 #include <atomic>
 #include <cerrno>
 #include <charconv>
@@ -83,6 +90,21 @@ std::string ApiIdentity() {
 }
 
 namespace {
+#if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
+bool MediaDiagnosticsRequested() {
+  const char* opt_in = std::getenv(media::kDiagnosticOptIn);
+  return opt_in && std::string_view(opt_in) == "1";
+}
+
+void WriteMediaDiagnostic(const std::string& json) {
+  const auto line = std::string(media::kDiagnosticLinePrefix) + json + '\n';
+  // Same stdio owner as the reference app's whole-line events. Chromium and
+  // the guest never get access to the app's output descriptor.
+  std::fputs(line.c_str(), stdout);
+  std::fflush(stdout);
+}
+#endif
+
 class SettingsImpl final : public AlloyGuestSettings {
  public:
   explicit SettingsImpl(Settings settings) : settings_(std::move(settings)) {}
@@ -731,6 +753,19 @@ class SessionImpl final : public AlloyGuestSession {
       entry.handler->OnNavigationComplete(entry.view, owner.request, owner.document, status);
   }
   bool Dispatch(Envelope envelope, Session* session, std::string* reason) {
+#if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
+    if (envelope.message == Message::kMediaDiagnostic) {
+      if (!media_diagnostics_ || !media_diagnostics_active_ ||
+          (session->state() != State::kActive && session->state() != State::kClosing) ||
+          envelope.owner != Owner{})
+        return false;
+      auto json = media::DiagnosticJson(envelope.payload);
+      if (!json)
+        return false;
+      WriteMediaDiagnostic(*json);
+      return true;
+    }
+#endif
     if (envelope.message == Message::kGpuPictureMode) {
       if (session->state() != State::kActive || envelope.owner != Owner{} ||
           !startup_gpu_pictures_ || active_gpu_mode_ == GpuPictureMode::kCpuOnly) return false;
@@ -809,6 +844,9 @@ class SessionImpl final : public AlloyGuestSession {
     if (envelope.message == Message::kActive) {
       if (!session->Activate())
         return false;
+#if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
+      media_diagnostics_active_ = media_diagnostics_;
+#endif
       StateChanged("ACTIVE");
       return true;
     }
@@ -926,11 +964,16 @@ class SessionImpl final : public AlloyGuestSession {
     if (launched) {
       Envelope hello;
       hello.message = Message::kHello;
+      std::string diagnostic_request;
+#if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
+      if (media_diagnostics_)
+        diagnostic_request = media::kDiagnosticToken;
+#endif
       launched = PackFields({BuildIdentity(), ApiIdentity(), settings_.mode,
                              settings_.network, ProtectionName(settings_.required),
                              settings_.developmental ? "1" : "0", settings_.data_directory,
                              std::to_string(kKnownFeatures), settings_.gpu_adapter,
-                             "", settings_.gpu_frames ? "1" : "0"},
+                             diagnostic_request, settings_.gpu_frames ? "1" : "0"},
                             &hello.payload);
       outgoing.push_back({std::move(hello), {}});
     }
@@ -1169,6 +1212,10 @@ class SessionImpl final : public AlloyGuestSession {
   CefRefPtr<AlloyGuestSessionHandler> handler_;
   const SessionId id_;
   const std::shared_ptr<ClientCore> core_;
+#if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
+  const bool media_diagnostics_ = MediaDiagnosticsRequested();
+  bool media_diagnostics_active_ = false;
+#endif
   std::map<uint64_t, ViewEntry> views_;
   bool startup_gpu_pictures_ = false;
   GpuPictureMode active_gpu_mode_ = GpuPictureMode::kGpu;

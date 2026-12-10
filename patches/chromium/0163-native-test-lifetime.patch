@@ -26,7 +26,15 @@
  
  #include <utility>
  
-@@ -134,6 +140,13 @@
+@@ -19,6 +25,7 @@
+ #include "content/browser/after_startup_task_utils.h"
+ #include "content/browser/browser_process_io_thread.h"
+ #include "content/browser/browser_thread_impl.h"
++#include "content/browser/network_service_instance_impl.h"
+ #include "content/browser/scheduler/browser_io_thread_delegate.h"
+ #include "content/browser/scheduler/browser_task_executor.h"
+ #include "content/browser/scheduler/browser_task_priority.h"
+@@ -134,6 +141,13 @@
    // it will blow up).
    RunUntilIdle();
  
@@ -40,3 +48,49 @@
    // Reset audio service state (NoDestructor remote + listener) so each test
    // starts clean. This replaces the old SequenceLocalStorageSlot auto-teardown.
    ResetAudioServiceForTesting();
+@@ -147,6 +161,14 @@
+     RunUntilIdle();
+   }
+
++  // Retire the UI remote after queued context teardown, while its task runner
++  // is still alive. The directly created service belongs to this environment,
++  // not to the gtest case (which can own several successive environments).
++  if (ResetDirectlyCreatedNetworkServiceForTesting()) {
++    // Closing the pipe can post Mojo disconnect notifications.
++    RunUntilIdle();
++  }
++
+   // The only way this check can fail after RunUntilIdle() is if a test is
+   // running its own base::Thread's. Such tests should make sure to coalesce
+   // independent threads before this point.
+--- a/content/browser/network_service_instance_impl.h
++++ b/content/browser/network_service_instance_impl.h
+@@ -63,6 +63,10 @@
+ // Resets the interface ptr to the network service.
+ CONTENT_EXPORT void ResetNetworkServiceForTesting();
+
++// Retires the cached remote for an environment-local unit test service.
++// Returns whether it closed a bound remote via the direct test path.
++CONTENT_EXPORT bool ResetDirectlyCreatedNetworkServiceForTesting();
++
+ using NetworkServiceProcessGoneHandler =
+     base::RepeatingCallback<void(bool crashed)>;
+
+--- a/content/browser/network_service_instance_impl.cc
++++ b/content/browser/network_service_instance_impl.cc
+@@ -871,6 +871,15 @@
+   g_observed_network_service = nullptr;
+ }
+
++bool ResetDirectlyCreatedNetworkServiceForTesting() {
++  if (!g_force_create_network_service_directly || !g_observed_network_service ||
++      !g_observed_network_service->remote().is_bound()) {
++    return false;
++  }
++  ShutDownNetworkService();
++  return true;
++}
++
+ void ShutDownNetworkService() {
+   // Reset the remote but preserve the ObservedServiceRemote (and its observer
+   // hub) so that observers registered via AddNetworkServiceProcessObserver()

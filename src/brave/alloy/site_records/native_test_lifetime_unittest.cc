@@ -3,6 +3,36 @@
 #include "build/build_config.h"
 #include "build/config/linux/dbus/buildflags.h"
 
+#include "base/test/test_future.h"
+#include "content/public/browser/network_service_instance.h"
+#include "content/public/test/browser_task_environment.h"
+#include "services/network/public/mojom/network_service.mojom.h"
+#include "services/network/public/mojom/parsed_headers.mojom.h"
+#include "testing/gtest/include/gtest/gtest.h"
+#include "url/gurl.h"
+
+namespace {
+
+void ExpectNetworkServiceReply(content::BrowserTaskEnvironment& environment) {
+  base::test::TestFuture<network::mojom::ParsedHeadersPtr> reply;
+  content::GetNetworkService()->ParseHeaders(GURL("https://example.test/"),
+                                             /*headers=*/nullptr,
+                                             reply.GetCallback());
+  environment.RunUntilIdle();
+  EXPECT_TRUE(reply.IsReady());
+}
+
+TEST(NativeTestLifetime, NetworkServiceRemoteIsRetiredBetweenEnvironments) {
+  // The gtest suite's end-of-test cleanup only runs after both environments.
+  for (int lifetime = 0; lifetime < 2; ++lifetime) {
+    SCOPED_TRACE(lifetime);
+    content::BrowserTaskEnvironment environment;
+    ExpectNetworkServiceReply(environment);
+  }
+}
+
+}  // namespace
+
 #if BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
 #include <memory>
 #include <utility>
@@ -13,9 +43,7 @@
 #include "base/task/single_thread_task_runner.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
 #include "components/dbus/thread_linux/dbus_thread_linux.h"
-#include "content/public/test/browser_task_environment.h"
 #include "dbus/bus.h"
-#include "testing/gtest/include/gtest/gtest.h"
 
 namespace {
 class LateBusData final : public base::SupportsUserData::Data {

@@ -8,6 +8,7 @@
 #include "brave/alloy/guest/media/reference_video_pipe.h"
 #include "brave/alloy/guest/media/reference_mux.h"
 #include "brave/alloy/guest/media/reference_audio_device.h"
+#include "brave/alloy/guest/media/reference_audio_rate.h"
 #include "brave/alloy/guest/media/reference_picture_admission.h"
 #include "brave/alloy/guest/media/reference_wayland.h"
 #include <algorithm>
@@ -132,9 +133,11 @@ bool Wait(pid_t pid) {
 // opaque pixels. Decode only the immutable frame, never a live DOM query.
 uint64_t ClickMarker(const Picture& picture) {
   uint8_t pixel[3][4]{};
-  if (picture.GetWidth() < 24 || picture.GetHeight() < 4) return 1;
+  const double scale = picture.geometry ? picture.geometry->scale : 1;
+  if (picture.GetWidth() < 24 * scale || picture.GetHeight() < 4 * scale) return 1;
   for (int i = 0; i < 3; ++i)
-    if (picture.ReadPixels(pixel[i], 4, 2 * picture.GetStride() + (i * 8 + 4) * 4) != 4) return 1;
+    if (picture.ReadPixels(pixel[i], 4,
+          size_t(2 * scale) * picture.GetStride() + size_t((i * 8 + 4) * scale) * 4) != 4) return 1;
   if (pixel[0][0] != 61 || pixel[0][1] != 117 || pixel[0][2] != 181) return 1;
   return (1ULL << 48) | (uint64_t(pixel[2][0]) << 40) | (uint64_t(pixel[2][1]) << 32) |
       (uint64_t(pixel[2][2]) << 24) | (uint64_t(pixel[1][0]) << 16) |
@@ -145,13 +148,15 @@ class Player::State {
  public:
   explicit State(WindowGpuRetirements* failed_gpu) : window_(failed_gpu) {}
   bool Start(std::string root, std::function<uint64_t()> clock, Report report, uint64_t delay_us,
-             bool wayland_window, Timing timing, std::shared_ptr<InteractiveWindow> interactive) {
+             bool wayland_window, Timing timing, std::shared_ptr<InteractiveWindow> interactive,
+             WaylandWindow::Resize resize) {
     if (started_ || !CreateOutputDirectory(root)) return false;
     root_ = std::move(root); now_ = std::move(clock); report_ = std::move(report);
     timing_ = std::move(timing);
     configured_audio_delay_us_ = delay_us;
     wayland_window_ = wayland_window;
     interactive_ = std::move(interactive);
+    resize_ = std::move(resize);
     if (interactive_) {
       started_ = true;
       playback_thread_ = std::thread([this] { Playback(); });
@@ -493,6 +498,7 @@ class Player::State {
     LiveAudioBoundary next_source{};
     std::optional<std::array<float, 2>> submitted_tail;
     LiveAudioSplice splice;
+    LiveAudioRate rate;
     while (device && !failed_ && !output_lost_) {
       CefRefPtr<AlloyGuestAudioPacket> packet;
       std::vector<CefRefPtr<AlloyGuestAudioPacket>> retired;
@@ -541,6 +547,7 @@ class Player::State {
       retired.clear();  // Release shed live leases outside the shared lock.
       if (corrected_underflow) device->CompleteLiveUnderflow(*corrected_underflow);
       if (reset || silence) { submitted_tail.reset(); splice.Reset(); }
+      if (reset || silence || corrected_underflow) rate.Reset();
       std::vector<float> samples = packet ? Interleaved(packet) : std::vector<float>(960, 0);
       if (samples.size() <= 2 * skip_frames) { Fail("audio-copy"); break; }
       if (packet && generation && generation != packet->GetGeneration()) {
@@ -551,8 +558,9 @@ class Player::State {
       if (packet) generation = packet->GetGeneration();
       const auto reference = packet ? AudioFrameReference(packet->GetReferenceTimeUs(), skip_frames) : 0;
       auto* pcm = samples.data() + 2 * skip_frames;
-      const size_t count = samples.size() - 2 * skip_frames;
-      if (live) splice.Apply(pcm, count / 2);
+      size_t count = samples.size() - 2 * skip_frames;
+      const size_t source_frames = count / 2;
+      double step = rate.step();
       std::optional<AudioDevice::Timing> before;
       const uint64_t wait_started = now_();
       if (packet) {
@@ -577,7 +585,25 @@ class Player::State {
           }
           const auto delay = configured_audio_delay_us_ ? configured_audio_delay_us_ : picture_latency_.delay_us();
           const int64_t wait = AudioWriteWait(reference, now_(), offset_, delay, queued);
-          if (wait <= 0) break;
+          if (wait <= 0) {
+            if (live && before->playing) {
+              LiveAudioRun run(generation);
+              run.Include(generation, packet->GetFirstSample() + skip_frames, reference,
+                          source_frames, packet->GetGapTimeUs());
+              for (const auto& entry : play_audio_) {
+                const auto& next = entry.packet;
+                if (!run.Include(next->GetGeneration(), next->GetFirstSample(), next->GetReferenceTimeUs(),
+                                 next->GetFrames(), next->GetGapTimeUs())) break;
+              }
+              // Match the already established playback delay, with space for
+              // the next packet to arrive before the device reaches the tail.
+              const double target = std::max({LiveAudioRate::kTargetFrames,
+                  delay * LiveAudioRate::kFramesPerUs, double(before->tlength + uint64_t(before->minreq)) / 8});
+              step = rate.MatchDepth(before->position_us * LiveAudioRate::kFramesPerUs,
+                  queued * LiveAudioRate::kFramesPerUs, run.frames() - source_frames, target);
+            }
+            break;
+          }
           // Re-evaluate after clock exchanges and device consumption. A close
           // drains queued source audio on the same timeline; it never discards it.
           cv_.wait_for(lock, std::chrono::microseconds(std::min<int64_t>(wait, 10000)));
@@ -585,10 +611,22 @@ class Player::State {
         if (failed_ || output_lost_) break;
       }
       if (output_lost_) break;
+      LiveAudioRate::Resampled converted;
+      if (live) {
+        converted = rate.Convert(std::span<const float>(pcm, count), step);
+        if (!converted.pcm.empty()) {
+          pcm = converted.pcm.data(); count = converted.pcm.size();
+        } else {
+          rate.Reset();  // Do not consume a one-frame packet without writing it.
+          converted.first_source_frame = 0;
+          converted.source_step = 1;
+        }
+        splice.Apply(pcm, count / 2);
+      }
       const auto write_started = now_();
       size_t submitted = 0;
       const bool written = device->Write(pcm, count * sizeof(float), live, &submitted);
-      if (packet) playback_source_audio_frames_ += submitted / (2 * sizeof(float));
+      if (packet) playback_source_audio_frames_ += source_frames * submitted / (count * sizeof(float));
       if (!written) {
         if (AudioObservation(device->Health(now_, "write"), false)) Fail("audio-write");
         break;
@@ -612,6 +650,14 @@ class Player::State {
         after = observation.timing;
       }
       const auto latency = after ? std::max<int64_t>(0, after->latency_us) : 0;
+      constexpr size_t kFrameBytes = 2 * sizeof(float);
+      if (live && before && after && !triggered &&
+          after->write_index - before->write_index == static_cast<int64_t>(submitted)) {
+        rate.Submitted(before->write_index / double(kFrameBytes), submitted / kFrameBytes,
+            reference * LiveAudioRate::kFramesPerUs + converted.first_source_frame, converted.source_step);
+      } else {
+        rate.InvalidatePlayhead();
+      }
       end = packet ? AudioFrameReference(packet->GetReferenceTimeUs(), packet->GetFrames()) : end + 10000;
       if (packet) next_source = {packet->GetFirstSample() + packet->GetFrames(), end};
       const auto at = now_();
@@ -783,6 +829,7 @@ class Player::State {
       }
       auto picture = std::make_shared<WindowPicture>();
       picture->pixels = front->pixels; picture->width = front->GetWidth(); picture->height = front->GetHeight();
+      picture->geometry = front->geometry;
       if (direct_gpu) {
         picture->gpu = NativeGpu(front->frame);
         if (!picture->gpu || !front->identity) { Fail("native-gpu-lease"); return nullptr; }
@@ -847,7 +894,8 @@ class Player::State {
       { std::lock_guard lock(mutex_); clear = ClearTiming(); }
       if (timing_ && clear.document) timing_(clear);
     };
-    if (!window_.Run(root_, now_, select, presented, report_, [this] { return stopping_ || failed_; }, reset, interactive_))
+    if (!window_.Run(root_, now_, select, presented, report_, [this] { return stopping_ || failed_; },
+                     reset, interactive_, resize_))
       Fail("native-wayland-presentation");
   }
   void RecordAudio() {
@@ -984,6 +1032,7 @@ class Player::State {
   Report report_;
   Timing timing_;
   std::shared_ptr<InteractiveWindow> interactive_;
+  WaylandWindow::Resize resize_;
   uint64_t timing_epoch_ = 1, timing_document_ = 0, timing_geometry_ = 0, clock_generation_ = 0;
   int video_pipe_ = -1;
   pid_t encoder_ = -1;
@@ -1042,11 +1091,12 @@ class Player::State {
 Player::Player() : failed_gpu_(std::make_unique<WindowGpuRetirements>()) {}
 Player::~Player() = default;
 bool Player::Start(std::string root, std::function<uint64_t()> clock, Report report, uint64_t delay_us,
-                   bool wayland_window, Timing timing, std::shared_ptr<InteractiveWindow> interactive) {
+                   bool wayland_window, Timing timing, std::shared_ptr<InteractiveWindow> interactive,
+                   WaylandWindow::Resize resize) {
   if (GetState()) return false;
   auto state = std::make_shared<State>(failed_gpu_.get());
   if (!state->Start(std::move(root), std::move(clock), std::move(report), delay_us, wayland_window,
-                    std::move(timing), std::move(interactive))) return false;
+                    std::move(timing), std::move(interactive), std::move(resize))) return false;
   {
     std::lock_guard lock(state_mutex_);
     // Samples can precede Start or arrive while native device setup blocks.

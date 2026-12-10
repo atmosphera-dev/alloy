@@ -230,6 +230,10 @@ class CoverageTests(unittest.TestCase):
             def wait(kind, *args, **kwargs):
                 if kind == 'finished':
                     return real_wait(kind, *args, **kwargs)
+                if kind in ('window-configure', 'configured'):
+                    geometry = dict(event=kind, width=960, height=540, scale=1)
+                    client.events.append(geometry)
+                    return geometry
                 return dict(protection='data-writes-denied', media=True, gpu_pictures=False)
 
             client.wait = wait
@@ -265,7 +269,8 @@ class CoverageTests(unittest.TestCase):
                 result = runner.run_stage(root, results, 'test', 1, dict(), mock.Mock(), wall_deadline=120)
             self.assertNotIn('error', result)
             self.assertEqual(result['collection']['output_unavailable']['detail'], 'route lost')
-            self.assertEqual(assess.call_args.args[1], [loss, finished])
+            self.assertIn(mock.call('click 480 270', 'click-queued'), client.command.call_args_list)
+            self.assertEqual(assess.call_args.args[1][-2:], [loss, finished])
             self.assertFalse(result['passed'])
             self.assertEqual(result['status'], 'INVALID')
 

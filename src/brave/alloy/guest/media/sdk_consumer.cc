@@ -155,6 +155,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
       std::lock_guard lock(mutex_);
       if (generation != geometry_) RetireInputLocked();
       geometry_ = generation;
+      configured_geometry_ = alloy::reference::WindowGeometry{width, height, scale};
     }
     Event("configured", ",\"generation\":" + std::to_string(generation) +
           ",\"width\":" + std::to_string(width) + ",\"height\":" + std::to_string(height) +
@@ -170,14 +171,15 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   void OnFrame(CefRefPtr<AlloyGuestFrame> frame) override {
     if (frame->GetSurface()) return;
     AdmitDocument(frame->GetDocumentId());
-    if (interactive_) {
+    alloy::reference::Picture picture{frame, nullptr};
+    {
       std::lock_guard lock(mutex_);
-      if (!input_target_ && stream_ && frame->GetGeneration() == geometry_ &&
+      if (frame->GetGeneration() == geometry_) picture.geometry = configured_geometry_;
+      if (interactive_ && !input_target_ && stream_ && picture.geometry &&
           frame->GetDocumentId() == document_) {
         input_target_ = AlloyCreateGuestInputTarget(stream_, frame);
       }
     }
-    alloy::reference::Picture picture{frame, nullptr};
     auto gpu = frame->GetGpuBuffer();
     if (gpu) {
       char forbidden;
@@ -351,7 +353,11 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
       const bool ok = alloy::reference::StartReportedPlayback(interactive_, interactive, [&] {
         return media && player_.Start(path, [media] { return media->GetAppTimeUs(); },
             [](std::string name, std::string fields) { Event(name, fields); }, delay_us, wayland_window_,
-            std::move(timing), std::move(window));
+            std::move(timing), std::move(window), [this](alloy::reference::WindowGeometry geometry) {
+              CefRefPtr<AlloyGuestStream> stream;
+              { std::lock_guard lock(mutex_); stream = stream_; }
+              return !stream || stream->Configure(geometry.width, geometry.height, geometry.scale, 60);
+            });
       });
       if (ok) { player_started_ = true; media->SynchronizeClock(); }
       Event(interactive ? "interactive-ready" : "recording", ",\"ok\":" + std::string(ok ? "true" : "false"));
@@ -513,6 +519,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   std::vector<HeldFrame> gpu_presentation_, gpu_recorder_;
   alloy::reference::Player player_;
   uint64_t document_ = 0, geometry_ = 0;
+  std::optional<alloy::reference::WindowGeometry> configured_geometry_;
   CefRefPtr<AlloyGuestSession> session_;
   CefRefPtr<AlloyGuestView> view_;
   CefRefPtr<AlloyGuestStream> stream_;

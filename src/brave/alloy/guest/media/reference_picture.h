@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include "brave/alloy/guest/media/reference_window_geometry.h"
 #include "include/alloy/alloy_guest_stream.h"
 namespace alloy::reference {
 // Identity is decoded from the same immutable leased image, whether or not
@@ -41,6 +42,7 @@ struct Picture {
   std::function<std::shared_ptr<const std::vector<uint8_t>>(CefRefPtr<AlloyGuestFrame>)> readback;
   std::function<void(const Picture&)> on_readback;
   std::shared_ptr<const Metadata> metadata;
+  std::optional<WindowGeometry> geometry;
   void ReleaseFrameAfterReadback() {
     metadata = std::make_shared<Metadata>(Metadata{GetReferenceTimeUs(), GetDocumentId(), GetGeneration(),
         HasReferenceTime(), GetWidth(), GetHeight()});

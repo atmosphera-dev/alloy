@@ -44,7 +44,7 @@ class Probe:
     """Allow only one outstanding toggle, until matching feedback has arrived."""
     def __init__(self, client, index):
         self.after = len(client.events)
-        self.click = client.command('click 104 48', 'click-queued')
+        self.click = client.command(client.fixture_click_command(104, 48), 'click-queued')
         self.expected = index % 2 == 1
 
     def complete(self, events):

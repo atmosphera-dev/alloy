@@ -10,6 +10,7 @@
 #include "include/alloy/alloy_guest_media.h"
 #include "include/alloy/alloy_guest_stream.h"
 #include "brave/alloy/guest/media/reference_picture.h"
+#include "brave/alloy/guest/media/reference_wayland.h"
 namespace alloy::reference {
 struct InteractiveWindow;
 class WindowGpuRetirements;
@@ -36,7 +37,7 @@ class Player {
   ~Player();
   bool Start(std::string root, std::function<uint64_t()> app_clock, Report report,
               uint64_t audio_delay_us = 0, bool wayland_window = false, Timing timing = {},
-              std::shared_ptr<InteractiveWindow> interactive = {});
+              std::shared_ptr<InteractiveWindow> interactive = {}, WaylandWindow::Resize resize = {});
   void Picture(const alloy::reference::Picture& picture);
   void Audio(CefRefPtr<AlloyGuestAudioPacket> packet);
   void Clock(int64_t offset, uint64_t uncertainty, uint64_t generation);

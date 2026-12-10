@@ -3,6 +3,7 @@
 #include "brave/alloy/guest/media/audio_output.h"
 #include "brave/alloy/guest/media/pcm_ring.h"
 #include "brave/alloy/guest/media/reference_commands.h"
+#include "brave/alloy/guest/media/reference_audio_rate.h"
 #include "brave/alloy/guest/media/reference_playback_queue.h"
 #include "brave/alloy/guest/media/reference_picture_admission.h"
 #include "brave/alloy/guest/media/reference_player_failure.h"
@@ -12,7 +13,9 @@
 #include "brave/alloy/guest/media/reference_time_bridge.h"
 #include "brave/alloy/guest/media/session_clock.h"
 #include "brave/alloy/guest/media/reference_timeline.h"
+#include "brave/alloy/guest/media/reference_window_geometry.h"
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <fcntl.h>
 #include <future>
@@ -32,6 +35,79 @@
 #include "testing/gtest/include/gtest/gtest.h"
 namespace alloy::guest::media {
 namespace {
+TEST(ReferenceWindowGeometry, RejectsOldScaleEvenWhenPixelExtentsCoincide) {
+  alloy::reference::WindowGeometry window;
+  window.SuggestSize(1280, 800);
+  window.SuggestSize(0, 0);  // Compositor deferred to the application.
+  EXPECT_EQ(window.width, 1280);
+  EXPECT_EQ(window.height, 800);
+  auto previous = window;
+  window.SuggestSize(640, 400);
+  window.scale = 2;
+  EXPECT_FALSE(window.MatchesBuffer(previous, 1280, 800));
+  EXPECT_FALSE(window.MatchesBuffer(std::nullopt, 1280, 800));
+  EXPECT_FALSE(window.MatchesBuffer(window, 640, 400));
+  EXPECT_TRUE(window.MatchesBuffer(window, 1280, 800));
+}
+
+TEST(ReferenceAudioRate, MapsThirtyMinutesOfDeviceDriftWithoutChangingSource) {
+  using alloy::reference::LiveAudioRate;
+  constexpr int kPacket = 480;
+  constexpr int kPackets = 180000;
+  constexpr int kTarget = LiveAudioRate::kTargetFrames;
+  std::array<float, 2 * kPacket> pcm{};
+  for (size_t i = 0; i < pcm.size(); ++i) pcm[i] = float(i) / pcm.size();
+  const auto original = pcm;
+  for (double ppm : {-50., 50.}) {
+    for (bool match : {false, true}) {
+      SCOPED_TRACE(ppm);
+      SCOPED_TRACE(match);
+      LiveAudioRate rate;
+      rate.Submitted(0, kTarget, -kTarget, 1);
+      int write = kTarget;
+      bool unity_failed = false;
+      for (int i = 0; i < kPackets; ++i) {
+        const double device = i * kPacket * (1 + ppm * 1e-6);
+        const auto source = rate.SourceAt(device);
+        const double ideal = i * kPacket - kTarget;
+        if (!match && (!source || std::abs(*source - ideal) > 96)) {
+          unity_failed = true;
+          break;
+        }
+        ASSERT_TRUE(source.has_value()) << i;
+        ASSERT_NEAR(*source, ideal, 96) << i;
+        ASSERT_NEAR(write - device, kTarget, 96) << i;
+        const auto step = match ? rate.MatchDepth(device, write - device, 0, kTarget) : 1;
+        const auto output = rate.Convert(pcm, step);
+        ASSERT_EQ(pcm, original);
+        const size_t frames = output.pcm.size() / 2;
+        rate.Submitted(write, frames, i * kPacket + output.first_source_frame, output.source_step);
+        write += frames;
+      }
+      EXPECT_EQ(unity_failed, !match);
+    }
+  }
+}
+
+TEST(ReferenceAudioRate, DoesNotBridgeSourceCutsOrRetainStaleTiming) {
+  alloy::reference::LiveAudioRate rate;
+  const std::array<float, 4> before{.25f, .5f, .75f, 1};
+  const std::array<float, 2> after{-.25f, -.5f};
+  EXPECT_EQ(rate.Convert(before, 1).pcm, (std::vector<float>{.25f, .5f, .75f, 1}));
+  rate.Submitted(0, 2, 0, 1);
+  rate.Reset();
+  EXPECT_FALSE(rate.SourceAt(1));
+  EXPECT_EQ(rate.Convert(after, 1).pcm, (std::vector<float>{-.25f, -.5f}));
+  for (int i = 0; i < 256; ++i) rate.Submitted(i, 1, i, 1);
+  EXPECT_FALSE(rate.SourceAt(0));
+  EXPECT_EQ(rate.QueuedSourceFrames(0, 55), 55);
+  EXPECT_EQ(rate.SourceAt(255), 255);
+  rate.InvalidatePlayhead();
+  EXPECT_FALSE(rate.SourceAt(255));
+  const double step = rate.MatchDepth(255, 3000, 0, 1500);
+  EXPECT_EQ(rate.MatchDepth(255, 1, 0, 1500), step);
+}
+
 TEST(GuestReferenceCommands, NumericCommandsRequireEveryOperand) {
   unsigned delay = 0;
   int x = 0, y = 0, dx = 0, dy = 0;
@@ -82,6 +158,30 @@ TEST(GuestReferencePicture, RecorderOverflowStillAdmitsNativeIdentityReadback) {
   EXPECT_TRUE(overflow.display);
   EXPECT_TRUE(overflow.readback);
   EXPECT_FALSE(overflow.record);
+}
+
+TEST(GuestReferencePicture, NinthNativePictureIsAdmittedBeforeAnyReadbackFinishes) {
+  reference::PictureAdmission admission;
+  reference::RecorderPictureQueue<int> queue;
+  std::vector<reference::RecorderPictureQueue<int>::Slot> slots;
+  for (int i = 0; i < 9; ++i) {
+    const auto decision = admission.AdmitPicture(true);
+    ASSERT_TRUE(decision.display) << i;
+    ASSERT_TRUE(decision.readback) << i;
+    ASSERT_TRUE(decision.record) << i;
+    slots.push_back(queue.Reserve());
+  }
+  for (int i = 8; i >= 0; --i) {
+    queue.Complete(slots[i], std::make_shared<const int>(i));
+    admission.ReadbackFinished();
+    EXPECT_EQ(i == 0, queue.HasReadyPicture());
+  }
+  for (int i = 0; i < 9; ++i) {
+    ASSERT_TRUE(queue.HasReadyPicture());
+    EXPECT_EQ(i, *queue.TakeReadyPicture());
+    admission.RecorderDequeued();
+  }
+  EXPECT_FALSE(queue.HasReadyPicture());
 }
 
 TEST(GuestReferencePicture, ReadyCpuPictureWaitsForEarlierGpuReadback) {

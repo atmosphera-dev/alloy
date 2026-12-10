@@ -15,10 +15,11 @@ namespace alloy::reference {
 class PictureAdmission {
  public:
   struct Decision { bool display, readback, record; };
-  static constexpr size_t kRecorderCapacity = 8;
-  // Keep the existing upper bound on native leases held by the readback
-  // lane, including its current job. Encoder backlog holds CPU data only.
-  static constexpr size_t kReadbackCapacity = 8;
+  // A burst of eight pictures may still be waiting when the next arrives.
+  // Both lanes need the headroom; either bound can independently drop it.
+  static constexpr size_t kRecorderCapacity = 9;
+  // Includes the current job. Encoder backlog holds CPU data only.
+  static constexpr size_t kReadbackCapacity = 9;
 
   Decision AdmitPicture(bool needs_readback) {
     // Never offer the presenter a native frame whose identity cannot be

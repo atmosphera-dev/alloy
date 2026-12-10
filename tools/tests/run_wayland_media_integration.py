@@ -25,12 +25,43 @@ from guest_test_support.media import analyze, suppression, visibility
 from guest_test_support.media.devices import AudioService
 
 
+def presented_geometry(client, width, height, scale, after):
+    keys = ('width', 'height', 'scale')
+    matches = lambda event: tuple(event[key] for key in keys) == (width, height, scale)
+    window = client.wait('window-configure', matches, after=after)
+    after = client.events.index(window) + 1
+    evidence = {}
+
+    def matches_feedback(feedback):
+        # A document change may retire the first matching configure before it
+        # paints, and the compositor can discard a commit before presentation.
+        configured = commit = None
+        for event in client.events[after:]:
+            if event is feedback:
+                break
+            if event['event'] == 'configured' and matches(event) and event['generation'] == feedback['generation']:
+                configured = event
+            if configured and event['event'] == 'surface-commit' and event['commit'] == feedback['commit']:
+                commit = event
+        if not commit or not commit['source_update']:
+            return False
+        evidence.update(configured=configured, commit=commit)
+        return True
+
+    shown = client.wait('presentation-feedback', matches_feedback, after=after)
+    commit = evidence['commit']
+    assert (commit['buffer_width'], commit['buffer_height'], commit['buffer_scale']) == (
+        width * scale, height * scale, scale), commit
+    return dict(window=window, feedback=shown, **evidence)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--runtime', type=Path)
     parser.add_argument('--source', type=Path)
     parser.add_argument('--hidden', action='store_true')
+    parser.add_argument('--resize', action='store_true', help='use a headless Sway output to change scale during playback')
     args = parser.parse_args()
     assert socket.gethostname() == 'alloy-gm-m4'
     assert os.environ['TMPDIR'] == '/home/builder/work/tmp'
@@ -50,15 +81,26 @@ def main():
     scratch = runner.ScratchTracker(os.getpid())
     compositor = audio = client = server = server_thread = None
     result = dict(passed=False, scope='Cloud protected CPU source, synthetic native window and null audio only; no ark hardware acceptance')
-    config = root / 'weston.ini'
-    config.write_text('[core]\nrepaint-window=16\n')
+    if args.resize:
+        config = root / 'sway.conf'
+        config.write_text('xwayland disable\noutput HEADLESS-1 mode 1280x800\ndefault_border none\n')
+        env.update(WLR_BACKENDS='headless', WLR_HEADLESS_OUTPUTS='1', WLR_RENDERER='pixman')
+        launch = ['sway', '--unsupported-gpu', '-c', str(config)]
+    else:
+        config = root / 'weston.ini'
+        config.write_text('[core]\nrepaint-window=16\n')
+        launch = ['weston', '--backend=headless', '--renderer=pixman', '--shell=kiosk-shell.so',
+            '--width=1280', '--height=800', '--idle-time=0', '--config=' + str(config), '--socket=w']
     try:
         with (root / 'compositor.log').open('xb') as log:
-            compositor = subprocess.Popen(['weston', '--backend=headless', '--renderer=pixman',
-                '--width=1280', '--height=720', '--idle-time=0', '--config=' + str(config), '--socket=w'],
-                env=env, stdout=log, stderr=subprocess.STDOUT)
+            compositor = subprocess.Popen(launch, env=env, stdout=log, stderr=subprocess.STDOUT)
         deadline = time.monotonic() + 20
-        while not (runtime / 'w').exists():
+        while True:
+            display = next((p for p in runtime.glob('wayland-*' if args.resize else 'w') if p.is_socket()), None)
+            ipc = next((p for p in runtime.glob('sway-ipc.*.sock') if p.is_socket()), None)
+            if display and (not args.resize or ipc):
+                env['WAYLAND_DISPLAY'] = display.name
+                break
             assert compositor.poll() is None and time.monotonic() < deadline
             time.sleep(.05)
         audio = AudioService(root / 'audio', env)
@@ -75,13 +117,28 @@ def main():
         client.wait('configured', lambda e: e['generation'] >= 2)
         client.wait('audio-state', lambda e: e['state'] == 'configured')
         client.wait('clock', lambda e: e['generation'] > 0)
+        after = len(client.events)
         client.command('record ' + str(root / 'app') + ' 0', 'recording', lambda e: e['ok'])
         client.send(f'navigate http://127.0.0.1:{server.server_port}/player.html')
         client.wait('load', lambda e: e['status'] == 200)
-        client.command('click 960 540', 'click-queued')
+        result['initial_geometry'] = presented_geometry(client, 1280, 800, 1, after)
+        client.command(client.fixture_click_command(960, 540), 'click-queued')
         client.wait('title', lambda e: e['title'] == 'M4_MEDIA_PLAYING')
         client.wait('frame', lambda e: e['numbered'])
         client.wait('pcm', lambda e: e['peak'] > .1)
+        if args.resize:
+            after = len(client.events)
+            subprocess.run(['swaymsg', '-s', str(ipc), 'output HEADLESS-1 scale 2'], env=env, check=True)
+            resized = presented_geometry(client, 640, 400, 2, after)
+            assert resized['configured']['generation'] > result['initial_geometry']['configured']['generation']
+            after = len(client.events)
+            response = client.command(client.fixture_click_command(104, 48), 'click-queued')
+            client.wait('interaction', lambda e: e['kind'] == 'pointer' and e['id'] == response['id'] and
+                e['outcome'] == 'accepted', after=after)
+            client.wait('presentation-feedback', lambda e: e['numbered'] and e['response'] and
+                e['generation'] == resized['configured']['generation'], after=after)
+            client.wait('pcm', lambda e: e['peak'] > .1, after=after)
+            result['resized_geometry'] = resized
         start = sync = click = time.monotonic()
         hidden = resumed = False
         hidden_window = None
@@ -103,7 +160,7 @@ def main():
             if now >= sync:
                 client.send('clock'); sync = now + 1
             if now >= click:
-                client.send('click 104 48'); click = now + 2
+                client.send(client.fixture_click_command(104, 48)); click = now + 2
             client.pump(.05)
         client.finish()
         rows = analyze.rows(root / 'app/display.jsonl')
@@ -116,7 +173,9 @@ def main():
         decoded = analyze.recording(root / 'app')
         assert state['encoded'] and state['muxed'] and not state['failed']
         assert state['presentation_delay_us'] == 0
-        assert state['source_audio_frames'] == state['playback_source_audio_frames']
+        shed = sum(e['shed_frames'] for e in client.events if e['event'] == 'live-audio-shed')
+        assert state['playback_live_shed_frames'] == shed
+        assert state['source_audio_frames'] == state['playback_source_audio_frames'] + shed
         assert decoded['audio_frames'] == state['source_audio_frames'] + state['timestamp_gap_frames']
         assert decoded['decoded_frames'] == state['video_frames'] > 100
         if args.hidden:

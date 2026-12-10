@@ -86,7 +86,8 @@ def main():
         shutil.copy2(repo / 'tools' / name, target)
     shutil.copy2(repo / 'tools/guest_test_support/media/guest-test-README.md', destination / 'README.md')
     inputs = {}
-    for name in ('sdk_consumer.cc', 'reference_player.cc', 'reference_audio_device.h', 'reference_timeline.h',
+    for name in ('sdk_consumer.cc', 'reference_player.cc', 'reference_audio_device.h', 'reference_audio_rate.h',
+                 'reference_timeline.h', 'reference_picture_admission.h', 'reference_window_geometry.h',
                  'reference_picture.cc', 'reference_picture.h', 'reference_video_pipe.h',
                  'reference_player.h', 'reference_wayland.h', 'reference_wayland.cc', 'reference_mux.h',
                  'reference_input.h', 'reference_clipboard.cc', 'reference_clipboard.h'):

@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <utility>
 #include <vector>
+#include "brave/alloy/guest/media/reference_window_geometry.h"
 namespace alloy::reference {
 class ClipboardRequests;
 struct WindowGpuPicture {
@@ -41,6 +42,7 @@ class WindowGpuRetirements {
 };
 // App-only native display consumer. No guest, audio or recorder ownership.
 struct WindowPicture {
+  std::optional<WindowGeometry> geometry;
   std::shared_ptr<const std::vector<uint8_t>> pixels;
   std::shared_ptr<const WindowGpuPicture> gpu;
   int width = 0, height = 0;
@@ -115,7 +117,6 @@ struct InteractiveWindow {
   std::shared_ptr<ClipboardRequests> clipboard;
   std::function<uint64_t(const WindowInput&)> input;
   std::function<uint64_t()> repeat_deadline;
-  std::function<void(int, int)> resize;
   std::function<ClickReceipt(uint64_t, uint64_t)> click_receipt;
   std::function<void(void*, int, int, const std::string&)> draw;
   std::atomic<uint64_t> inspect_until{0};
@@ -126,12 +127,13 @@ class WaylandWindow {
   using Report = std::function<void(std::string, std::string)>;
   using Select = std::function<std::shared_ptr<const WindowPicture>(uint64_t presentation_target_app_us)>;
   using Presented = std::function<void(const WindowPicture&, const WindowPresentation&)>;
+  using Resize = std::function<bool(WindowGeometry)>;
   explicit WaylandWindow(WindowGpuRetirements* failed_gpu = nullptr);
   ~WaylandWindow();
   void Wake();
   bool Run(const std::string& root, Clock clock, Select select, Presented presented,
            Report report, std::function<bool()> stop, std::function<void()> timing_reset = {},
-           std::shared_ptr<InteractiveWindow> interactive = {});
+           std::shared_ptr<InteractiveWindow> interactive = {}, Resize resize = {});
  private:
   class State;
   std::unique_ptr<State> state_;

@@ -444,6 +444,15 @@ class MediaClient:
         self.send(command)
         return self.wait(event, predicate, after)
 
+    def fixture_click_command(self, x, y):
+        geometry = next(event for event in reversed(self.events) if event['event'] == 'configured')
+        return f"click {x * geometry['width'] // 1920} {y * geometry['height'] // 1080}"
+
+    def wait_window_configured(self, after):
+        window = self.wait('window-configure', after=after)
+        return self.wait('configured', lambda item: all(item[key] == window[key]
+            for key in ('width', 'height', 'scale')), after=after)
+
     def finish(self, *, allow_output_loss=False):
         self.send('quit')
         self.wait('finished', timeout=240, allow_output_loss=allow_output_loss)
@@ -866,11 +875,13 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
         client.wait('audio-state', lambda v: v['state'] == 'configured')
         client.wait('clock', lambda v: v['generation'] > 0)
         # The native command reads a single path token; cwd is this stage's results directory.
+        window_after = len(client.events)
         client.command('record app 0', 'recording', lambda v: v['ok'])
+        client.wait_window_configured(window_after)
         after = len(client.events)
         client.send(f'navigate http://127.0.0.1:{server.server_port}/player.html')
         client.wait('load', lambda v: v['status'] == 200)
-        client.command('click 960 540', 'click-queued')
+        client.command(client.fixture_click_command(960, 540), 'click-queued')
         client.wait('title', lambda v: v['title'] == 'M4_MEDIA_PLAYING')
         picture = wait_for_picture(client, hardware, lambda v: v['numbered'], after=after)
         if isolation:

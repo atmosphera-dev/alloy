@@ -85,10 +85,12 @@ def run_case(runtime, root, source, probes, native_timing=False):
             assert prepared['protection'] == 'data-writes-denied' and prepared['media']
             client.wait('configured', lambda row: row['generation'] >= 2)
             client.wait('clock', lambda row: row['generation'] > 0)
+            after = len(client.events)
             client.command('record ' + str(root / 'app'), 'recording', lambda row: row['ok'])
+            client.wait_window_configured(after)
             client.send(f'navigate http://127.0.0.1:{server.server_port}/player.html')
             client.wait('load', lambda row: row['status'] == 200)
-            client.command('click 960 540', 'click-queued')
+            client.command(client.fixture_click_command(960, 540), 'click-queued')
             client.wait('title', lambda row: row['title'] == 'M4_MEDIA_PLAYING')
             client.wait('frame', lambda row: row['numbered'])
             client.wait('pcm', lambda row: row['peak'] > .1)

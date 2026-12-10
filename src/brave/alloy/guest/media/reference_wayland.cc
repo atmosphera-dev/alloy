@@ -66,10 +66,11 @@ class WaylandWindow::State {
   }
   bool Run(const std::string& root, Clock clock, Select select, Presented presented,
            Report report, std::function<bool()> stop, std::function<void()> timing_reset,
-           std::shared_ptr<InteractiveWindow> interactive) {
+           std::shared_ptr<InteractiveWindow> interactive, Resize resize) {
     clock_ = std::move(clock); report_ = std::move(report); presented_ = std::move(presented);
     timing_reset_ = std::move(timing_reset);
     interactive_ = std::move(interactive);
+    resize_ = std::move(resize);
     if (!interactive_) log_.open(root + "/display.jsonl");
     if ((!interactive_ && !log_) || wake_ < 0) return false;
     display_ = wl_display_connect(nullptr);
@@ -128,6 +129,12 @@ class WaylandWindow::State {
       auto picture = source_callback_ ? submitted_picture_ :
           (prepared_picture_ ? prepared_picture_ : select(phase_.Target(clock_())));
       next_due_ = picture && !source_callback_ ? picture->next_due_app_us : 0;
+      // Keep the last committed buffer until the replacement geometry arrives.
+      // Do not stretch old-size pictures or retire their leases before latch.
+      if (resize_ && picture && !geometry_.MatchesBuffer(picture->geometry, picture->width, picture->height)) {
+        prepared_picture_.reset();
+        picture.reset();
+      }
       if (picture && picture->gpu && !source_callback_) {
         pollfd fence{picture->gpu->acquire_fence, POLLIN, 0};
         const int ready = poll(&fence, 1, 0);
@@ -191,6 +198,7 @@ class WaylandWindow::State {
     uint32_t id;
     wl_output* proxy;
     int width = 0, height = 0, refresh = 0, scale = 1;
+    bool entered = false;
   };
   struct Pending {
     State* owner;
@@ -283,6 +291,7 @@ class WaylandWindow::State {
       s.ResetTiming();
       s.Emit("output-removed", ",\"output\":" + std::to_string(id));
       wl_output_destroy(found->second->proxy); s.outputs_.erase(found);
+      s.UpdateScale();
     }
   }
   static void Ping(void*, xdg_wm_base* shell, uint32_t serial) { xdg_wm_base_pong(shell, serial); }
@@ -309,26 +318,50 @@ class WaylandWindow::State {
     out.owner->Emit("output-mode", ",\"output\":" + std::to_string(out.id) +
         ",\"width\":" + std::to_string(out.width) + ",\"height\":" + std::to_string(out.height) +
         ",\"refresh_millihz\":" + std::to_string(out.refresh) + ",\"scale\":" + std::to_string(out.scale));
+    out.owner->UpdateScale();
   }
   static void Scale(void* data, wl_output*, int32_t scale) { static_cast<Output*>(data)->scale = scale; }
   static void Enter(void* data, wl_surface*, wl_output* output) { static_cast<State*>(data)->SurfaceOutput("surface-enter", output); }
   static void Leave(void* data, wl_surface*, wl_output* output) { static_cast<State*>(data)->SurfaceOutput("surface-leave", output); }
   void SurfaceOutput(const char* kind, wl_output* proxy) {
     ResetTiming();
-    for (auto& [id, output] : outputs_)
-      if (output->proxy == proxy) Emit(kind, ",\"output\":" + std::to_string(id));
+    for (auto& [id, output] : outputs_) if (output->proxy == proxy) {
+      output->entered = !strcmp(kind, "surface-enter");
+      Emit(kind, ",\"output\":" + std::to_string(id));
+    }
+    UpdateScale();
+  }
+  void UpdateScale() {
+    int scale = 0;
+    for (const auto& [id, output] : outputs_) if (output->entered)
+      scale = std::max(scale, output->scale);
+    // A hidden or moving surface can briefly have no output. Keep its scale
+    // until the destination output is known, rather than resizing twice.
+    if (scale && resize_ && scale != geometry_.scale) {
+      geometry_.scale = scale;
+      if (configured_) PublishGeometry();
+    }
+  }
+  void PublishGeometry() {
+    if (reported_geometry_ && *reported_geometry_ == geometry_) return;
+    reported_geometry_ = geometry_;
+    Emit("window-configure", ",\"width\":" + std::to_string(geometry_.width) +
+        ",\"height\":" + std::to_string(geometry_.height) + ",\"scale\":" + std::to_string(geometry_.scale));
+    if (resize_ && !resize_(geometry_)) {
+      Emit("display-error", ",\"reason\":\"Guest view resize could not be queued\"");
+      failed_ = true;
+    }
   }
   static void Configure(void* data, xdg_surface* surface, uint32_t serial) {
     auto& s = *static_cast<State*>(data);
     xdg_surface_ack_configure(surface, serial); s.configured_ = true;
-    s.Emit("window-configure", ",\"width\":" + std::to_string(s.width_) + ",\"height\":" + std::to_string(s.height_));
+    s.geometry_.SuggestSize(s.suggested_width_, s.suggested_height_);
+    s.PublishGeometry();
   }
   static void Size(void* data, xdg_toplevel*, int32_t width, int32_t height, wl_array*) {
     auto& s = *static_cast<State*>(data);
-    if (width > 0) s.width_ = width;
-    if (height > 0) s.height_ = height;
-    if (width > 0 && height > 0 && s.interactive_ && s.interactive_->resize)
-      s.interactive_->resize(width, height);
+    s.suggested_width_ = width;
+    s.suggested_height_ = height;
   }
   static void Closed(void* data, xdg_toplevel*) {
     auto& s = *static_cast<State*>(data);
@@ -376,8 +409,12 @@ class WaylandWindow::State {
     input.document = submitted_picture_->document;
     input.generation = submitted_picture_->generation;
     if (!input.captured) input.captured = clock_();
-    input.x = wl_fixed_to_double(pointer_x_) * submitted_picture_->width / submitted_width_;
-    input.y = wl_fixed_to_double(pointer_y_) * submitted_picture_->height / submitted_height_;
+    input.x = wl_fixed_to_double(pointer_x_);
+    input.y = wl_fixed_to_double(pointer_y_);
+    if (!resize_) {
+      input.x *= double(submitted_picture_->width) / submitted_width_;
+      input.y *= double(submitted_picture_->height) / submitted_height_;
+    }
     if (keyboard_focus_ && (input.document != focus_document_ || input.generation != focus_generation_) &&
         input.kind != WindowInput::kFocus) {
       auto focus = input; focus.kind = WindowInput::kFocus; focus.state = true;
@@ -708,6 +745,9 @@ class WaylandWindow::State {
     return true;
   }
   bool Submit(std::shared_ptr<const WindowPicture> picture) {
+    const int width_ = geometry_.width, height_ = geometry_.height;
+    const int buffer_width = resize_ ? picture->width : width_;
+    const int buffer_height = resize_ ? picture->height : height_;
     if ((!picture->pixels && !picture->gpu) || picture->width <= 0 || picture->height <= 0 ||
         (!picture->gpu && (picture->stride < size_t(picture->width) * 4 ||
          picture->pixels->size() < picture->stride * picture->height))) return false;
@@ -717,14 +757,15 @@ class WaylandWindow::State {
     // Repainting the unchanged image should not re-scale its pixels. Prefer
     // the released buffer already holding that immutable image.
     for (auto& buffer : buffers_)
-      if (!buffer->busy && buffer->source == picture->pixels && buffer->width == width_ && buffer->height == height_) {
+      if (!buffer->busy && buffer->source == picture->pixels &&
+          buffer->width == buffer_width && buffer->height == buffer_height) {
         free = buffer.get(); break;
       }
     if (!repaint) {
       if (!free) for (auto& buffer : buffers_) if (!buffer->busy) { free = buffer.get(); break; }
       if (!free) { buffers_.push_back(std::make_unique<Buffer>()); free = buffers_.back().get(); }
       if (picture->gpu) {
-        if (!failed_gpu_ || !dmabuf_ || !viewporter_ ||
+        if (!failed_gpu_ || !dmabuf_ || (!resize_ && !viewporter_) ||
             !formats_.contains({picture->gpu->format, picture->gpu->modifier})) {
           Emit("display-error", ",\"reason\":\"Native GPU format/modifier or viewport unavailable\""); return false;
         }
@@ -740,19 +781,22 @@ class WaylandWindow::State {
         zwp_linux_buffer_params_v1_destroy(params);
         static const wl_buffer_listener listener{Released};
         wl_buffer_add_listener(free->proxy, &listener, free);
-        if (!viewport_) viewport_ = wp_viewporter_get_viewport(viewporter_, surface_);
+        free->width = picture->width;
+        free->height = picture->height;
+        if (!resize_ && !viewport_) viewport_ = wp_viewporter_get_viewport(viewporter_, surface_);
       } else {
-      if ((!free->proxy || free->width != width_ || free->height != height_) && !Allocate(*free, width_, height_)) return false;
-      if (columns_.size() != size_t(width_) || source_width_ != picture->width) {
-        columns_.resize(width_); source_width_ = picture->width;
-        for (int x = 0; x < width_; ++x) columns_[x] = size_t(x * int64_t(picture->width) / width_) * 4;
+      if ((!free->data || free->width != buffer_width || free->height != buffer_height) &&
+          !Allocate(*free, buffer_width, buffer_height)) return false;
+      if (buffer_width != picture->width && (columns_.size() != size_t(buffer_width) || source_width_ != picture->width)) {
+        columns_.resize(buffer_width); source_width_ = picture->width;
+        for (int x = 0; x < buffer_width; ++x) columns_[x] = size_t(x * int64_t(picture->width) / buffer_width) * 4;
       }
       auto* dest = static_cast<uint8_t*>(free->data);
-      if (free->source != picture->pixels) for (int y = 0; y < height_; ++y) {
-        auto* row = picture->pixels->data() + size_t(y * int64_t(picture->height) / height_) * picture->stride;
-        if (width_ == picture->width) memcpy(dest + size_t(y) * width_ * 4, row, size_t(width_) * 4);
-        else for (int x = 0; x < width_; ++x)
-          memcpy(dest + (size_t(y) * width_ + x) * 4, row + columns_[x], 4);
+      if (free->source != picture->pixels) for (int y = 0; y < buffer_height; ++y) {
+        auto* row = picture->pixels->data() + size_t(y * int64_t(picture->height) / buffer_height) * picture->stride;
+        if (buffer_width == picture->width) memcpy(dest + size_t(y) * buffer_width * 4, row, size_t(buffer_width) * 4);
+        else for (int x = 0; x < buffer_width; ++x)
+          memcpy(dest + (size_t(y) * buffer_width + x) * 4, row + columns_[x], 4);
       }
       free->source = picture->pixels;
       }
@@ -768,7 +812,12 @@ class WaylandWindow::State {
     auto* feedback = wp_presentation_feedback(presentation_, surface_);
     static const wp_presentation_feedback_listener listener{SyncOutput, PresentedFeedback, Discarded};
     wp_presentation_feedback_add_listener(feedback, &listener, pending.get());
-    Emit("surface-commit", Identity(*pending)); feedback_[feedback] = std::move(pending);
+    const int scale = resize_ ? static_cast<int>(geometry_.scale) : 1;
+    Emit("surface-commit", Identity(*pending) +
+        ",\"buffer_width\":" + std::to_string(repaint ? submitted_buffer_width_ : free->width) +
+        ",\"buffer_height\":" + std::to_string(repaint ? submitted_buffer_height_ : free->height) +
+        ",\"buffer_scale\":" + std::to_string(scale));
+    feedback_[feedback] = std::move(pending);
     if (!callback_) {
       callback_ = wl_surface_frame(surface_); callback_commit_ = commit_;
       static const wl_callback_listener frame_listener{Frame};
@@ -782,10 +831,13 @@ class WaylandWindow::State {
     }
     if (!repaint) {
       free->busy = true;
+      submitted_buffer_width_ = free->width;
+      submitted_buffer_height_ = free->height;
       wl_surface_attach(surface_, free->proxy, 0, 0);
     }
     wl_surface_damage(surface_, 0, 0, width_, height_);
-    if (viewport_) wp_viewport_set_destination(viewport_, width_, height_);
+    if (resize_) wl_surface_set_buffer_scale(surface_, scale);
+    if (viewport_ && !resize_) wp_viewport_set_destination(viewport_, width_, height_);
     wl_surface_commit(surface_);
     submitted_pixels_ = picture->pixels;
     submitted_gpu_ = picture->gpu;
@@ -875,7 +927,11 @@ class WaylandWindow::State {
   wl_callback* source_callback_ = nullptr;
   bool configured_ = false, clock_ready_ = false, failed_ = false;
   clockid_t presentation_clock_ = CLOCK_MONOTONIC;
-  int width_ = 960, height_ = 540;
+  WindowGeometry geometry_;
+  int submitted_buffer_width_ = 0, submitted_buffer_height_ = 0;
+  int suggested_width_ = 0, suggested_height_ = 0;
+  std::optional<WindowGeometry> reported_geometry_;
+  Resize resize_;
   uint64_t commit_ = 0, callback_commit_ = 0, last_callback_ = 0;
   uint64_t source_commit_ = 0;
   uint64_t acquired_ = 0, output_epoch_ = 1, last_feedback_ = 0;
@@ -901,8 +957,8 @@ WaylandWindow::~WaylandWindow() = default;
 void WaylandWindow::Wake() { state_->Wake(); }
 bool WaylandWindow::Run(const std::string& root, Clock clock, Select select, Presented presented,
                         Report report, std::function<bool()> stop, std::function<void()> timing_reset,
-                        std::shared_ptr<InteractiveWindow> interactive) {
+                        std::shared_ptr<InteractiveWindow> interactive, Resize resize) {
   return state_->Run(root, std::move(clock), std::move(select), std::move(presented), std::move(report),
-                     std::move(stop), std::move(timing_reset), std::move(interactive));
+                     std::move(stop), std::move(timing_reset), std::move(interactive), std::move(resize));
 }
 }  // namespace alloy::reference

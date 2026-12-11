@@ -152,13 +152,14 @@ class Player::State {
   explicit State(WindowGpuRetirements* failed_gpu) : window_(failed_gpu) {}
   bool Start(std::string root, std::function<uint64_t()> clock, Report report, uint64_t delay_us,
              bool wayland_window, Timing timing, std::shared_ptr<InteractiveWindow> interactive,
-             WaylandWindow::Resize resize) {
-    if (started_ || !CreateOutputDirectory(root)) return false;
+             WaylandWindow::Resize resize, bool display_only) {
+    if (started_ || (display_only && (!wayland_window || interactive)) || !CreateOutputDirectory(root)) return false;
     root_ = std::move(root); now_ = std::move(clock); report_ = std::move(report);
     timing_ = std::move(timing);
     configured_audio_delay_us_ = delay_us;
     wayland_window_ = wayland_window;
     interactive_ = std::move(interactive);
+    display_only_ = display_only;
     resize_ = std::move(resize);
     if (interactive_) {
       started_ = true;
@@ -171,19 +172,23 @@ class Player::State {
     }
     report_("audio-delay", ",\"microseconds\":" + std::to_string(delay_us) +
         ",\"mode\":\"" + (delay_us ? "explicit-audio-only" : "measured-picture-path") + "\"");
-    presented_.open(root_ + "/presented.jsonl"); recorded_.open(root_ + "/recorded.jsonl");
+    presented_.open(root_ + "/presented.jsonl");
+    if (!display_only_) recorded_.open(root_ + "/recorded.jsonl");
     playback_.open(root_ + "/playback.jsonl"); monitor_.open(root_ + "/monitor.jsonl");
     monitor_pcm_.open(root_ + "/monitor.f32", std::ios::binary);
-    audio_.open(root_ + "/audio.f32", std::ios::binary);
-    if (!presented_ || !recorded_ || !playback_ || !monitor_ || !monitor_pcm_ || !audio_) return false;
+    if (!display_only_) audio_.open(root_ + "/audio.f32", std::ios::binary);
+    if (!presented_ || !playback_ || !monitor_ || !monitor_pcm_ ||
+        (!display_only_ && (!recorded_ || !audio_))) return false;
     started_ = true;
     playback_thread_ = std::thread([this] { Playback(); });
     monitor_thread_ = std::thread([this] { Monitor(); });
-    audio_thread_ = std::thread([this] { RecordAudio(); });
+    if (!display_only_) audio_thread_ = std::thread([this] { RecordAudio(); });
     renderer_thread_ = std::thread([this] { Render(); });
-    readback_submit_thread_ = std::thread([this] { SubmitReadbacks(); });
-    readback_thread_ = std::thread([this] { CompleteReadbacks(); });
-    recorder_thread_ = std::thread([this] { RecordVideo(); });
+    if (!display_only_) {
+      readback_submit_thread_ = std::thread([this] { SubmitReadbacks(); });
+      readback_thread_ = std::thread([this] { CompleteReadbacks(); });
+      recorder_thread_ = std::thread([this] { RecordVideo(); });
+    }
     // Player publishes this State only after Start returns. Do not admit PCM
     // while the native device is still starting: a blocking first device write
     // otherwise creates a permanent FIFO delay at equal producer/device rates.
@@ -200,7 +205,7 @@ class Player::State {
       if (stopping_) return;  // Readback may already have drained the queue.
       auto ready = std::make_shared<alloy::reference::Picture>(picture);
       PictureAdmission::Decision admission{true, false, false};
-      if (!interactive_) {
+      if (!interactive_ && !display_only_) {
         const bool needs_readback = !ready->pixels && ready->gpu_reader;
         admission = picture_admission_.AdmitPicture(needs_readback);
         if (!admission.record) { ++video_gaps_; gap = true; }
@@ -263,10 +268,10 @@ class Player::State {
         audio_admission_base_ = arrival_us;
       }
       if (!output_lost_) play_audio_.push_back({packet, arrival_us});
-      if (interactive_) {
-        // Interactive mode plays audio but makes no recording.
-      } else if (record_audio_.size() < 32) record_audio_.push_back(packet);
-      else { ++audio_gaps_; gap = true; }
+      if (!interactive_ && !display_only_) {
+        if (record_audio_.size() < 32) record_audio_.push_back(packet);
+        else { ++audio_gaps_; gap = true; }
+      }
     }
     if (gap) report_("recorder-gap", ",\"kind\":\"audio\"");
     cv_.notify_all();
@@ -305,9 +310,12 @@ class Player::State {
       started_ = false;
       return !failed_ && !output_lost_;
     }
-    playback_thread_.join(); monitor_thread_.join(); audio_thread_.join();
+    playback_thread_.join(); monitor_thread_.join();
+    if (!display_only_) audio_thread_.join();
     renderer_thread_.join();
-    readback_submit_thread_.join(); readback_thread_.join(); recorder_thread_.join();
+    if (!display_only_) {
+      readback_submit_thread_.join(); readback_thread_.join(); recorder_thread_.join();
+    }
     WritePlaybackObservations();
     WriteAudioObservations();
     WriteLiveAudioSheds();
@@ -323,11 +331,13 @@ class Player::State {
           << observation.picture.Fields() << "}\n";
     }
     native_presentations_.clear();
-    const bool encoded = FinishVideoEncoding();
-    presented_.close(); recorded_.close();
+    const bool encoded = !display_only_ && FinishVideoEncoding();
+    presented_.close();
+    if (!display_only_) recorded_.close();
     if (!ClosePlaybackEvidence(playback_)) Fail("playback-evidence-write");
     monitor_.close();
-    audio_.close(); monitor_pcm_.close();
+    if (!display_only_) audio_.close();
+    monitor_pcm_.close();
     bool muxed = false;
     if (encoded && audio_samples_ && video_frames_) {
       muxed = Wait(Spawn(RecordingMuxArguments(root_, video_base_, audio_admission_base_),
@@ -353,7 +363,7 @@ class Player::State {
             << ",\"output_lost\":" << (output_lost_ ? "true" : "false")
            << ",\"failed\":" << (failed_ ? "true" : "false") << "}\n";
     started_ = false;
-    return encoded && muxed && !failed_;
+    return (display_only_ ? !output_lost_ : encoded && muxed) && !failed_;
   }
   ~State() { if (started_) Finish(); }
  private:
@@ -830,9 +840,9 @@ class Player::State {
       picture->geometry = front->geometry;
       if (direct_gpu) {
         picture->gpu = NativeGpu(front->frame);
-        if (!picture->gpu || !front->identity) { Fail("native-gpu-lease"); return nullptr; }
+        if (!picture->gpu || (!front->identity && !display_only_)) { Fail("native-gpu-lease"); return nullptr; }
         auto identity = front->identity;
-        picture->identity_fields = [identity] { return identity->Fields(); };
+        if (identity) picture->identity_fields = [identity] { return identity->Fields(); };
       }
       picture->stride = front->GetStride(); picture->reference_us = front->GetReferenceTimeUs();
       picture->ready_app_us = front->ready_app_us;
@@ -850,7 +860,7 @@ class Player::State {
           ",\"document\":" + std::to_string(front->GetDocumentId()) +
           ",\"generation\":" + std::to_string(front->GetGeneration()) +
           ",\"picture_sequence\":" + std::to_string(front->frame->GetSequence());
-      if (!interactive_ && !direct_gpu) picture->fields += PictureCodeFields(Inspect(*front));
+      if (!interactive_ && !display_only_ && !direct_gpu) picture->fields += PictureCodeFields(Inspect(*front));
       selected = std::move(picture); return selected;
     };
     uint64_t previous_reference = 0;
@@ -1168,6 +1178,7 @@ class Player::State {
   Report report_;
   Timing timing_;
   std::shared_ptr<InteractiveWindow> interactive_;
+  bool display_only_ = false;
   WaylandWindow::Resize resize_;
   uint64_t timing_epoch_ = 1, timing_document_ = 0, timing_geometry_ = 0, clock_generation_ = 0;
   int video_pipe_ = -1;
@@ -1239,11 +1250,11 @@ Player::Player() : failed_gpu_(std::make_unique<WindowGpuRetirements>()) {}
 Player::~Player() = default;
 bool Player::Start(std::string root, std::function<uint64_t()> clock, Report report, uint64_t delay_us,
                    bool wayland_window, Timing timing, std::shared_ptr<InteractiveWindow> interactive,
-                   WaylandWindow::Resize resize) {
+                   WaylandWindow::Resize resize, bool display_only) {
   if (GetState()) return false;
   auto state = std::make_shared<State>(failed_gpu_.get());
   if (!state->Start(std::move(root), std::move(clock), std::move(report), delay_us, wayland_window,
-                    std::move(timing), std::move(interactive), std::move(resize))) return false;
+                    std::move(timing), std::move(interactive), std::move(resize), display_only)) return false;
   {
     std::lock_guard lock(state_mutex_);
     // Samples can precede Start or arrive while native device setup blocks.

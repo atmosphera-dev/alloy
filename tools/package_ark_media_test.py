@@ -7,17 +7,37 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import socket
 import subprocess
+import tempfile
 
 from guest_test_support.media.generate import generate
+from guest_test_support.media.desktop_impact import PROBE
 from ark_media_test import DIAGNOSTIC_BUNDLE, environment
 
 
 def digest(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def build_desktop_probe(source, destination):
+    protocols = Path(subprocess.check_output(['pkg-config', '--variable=pkgdatadir', 'wayland-protocols'],
+                                             text=True).strip())
+    flags = shlex.split(subprocess.check_output(['pkg-config', '--cflags', '--libs', 'wayland-client'], text=True))
+    with tempfile.TemporaryDirectory(prefix='desktop-protocols-') as scratch:
+        build = Path(scratch)
+        generated = []
+        for name in ('presentation-time', 'xdg-shell'):
+            xml = protocols / 'stable' / name / f'{name}.xml'
+            subprocess.run(['wayland-scanner', 'client-header', xml, build / f'{name}-client.h'], check=True)
+            code = build / f'{name}.c'
+            subprocess.run(['wayland-scanner', 'private-code', xml, code], check=True)
+            generated.append(code)
+        subprocess.run(['cc', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-I', build,
+                        '-o', destination, source, *generated, *flags], check=True)
 
 
 def main():
@@ -59,6 +79,8 @@ def main():
         target = runtime / path.relative_to(out)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
+    tool_source = repo / 'tools/guest_test_support/media/desktop_impact_probe.c'
+    build_desktop_probe(tool_source, runtime / PROBE)
     # Exercise the real app's CEF ABI/hash gate without starting a session.
     # sdk_consumer.cc returns 2 for an unknown argument, after its ABI check.
     link_root = destination.parent / (destination.name + '-link-check')
@@ -92,6 +114,7 @@ def main():
                   'guest_test_support/media/__init__.py',
                   'guest_test_support/media/analyze.py', 'guest_test_support/media/visibility.py',
                   'guest_test_support/media/coverage.py', 'guest_test_support/media/endpoints.py',
+                  'guest_test_support/media/desktop_impact.py',
                   'guest_test_support/media/mux_timing.py', 'guest_test_support/media/numbered_av.py'):
         target = support / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -101,15 +124,19 @@ def main():
     for name in ('sdk_consumer.cc', 'reference_player.cc', 'reference_audio_device.h', 'reference_audio_rate.h',
                  'reference_timeline.h', 'reference_picture_admission.h', 'reference_window_geometry.h',
                  'reference_picture.cc', 'reference_picture.h', 'reference_video_pipe.h',
+                 'reference_acquire_fence.h', 'reference_pixels.h', 'reference_readback_destination.h',
+                 'reference_readback_order.h', 'reference_video_geometry.h',
                  'reference_player.h', 'reference_wayland.h', 'reference_wayland.cc', 'reference_mux.h',
                  'reference_input.h', 'reference_clipboard.cc', 'reference_clipboard.h'):
         inputs[name] = digest(repo / 'src/brave/alloy/guest/media' / name)
     inputs['alloy_input.h'] = digest(repo / 'src/cef/include/alloy/alloy_input.h')
     inputs['shared_input.cc'] = digest(repo / 'src/brave/alloy/guest/stream/shared_input.cc')
+    inputs[tool_source.name] = digest(tool_source)
     metadata = dict(configuration=configuration, source_inputs=inputs,
         source_delivery_sha256=digest(source_receipt),
         args_gn=(out / 'args.gn').read_text(),
-        runtime_sha256={name: digest(runtime / name) for name in required},
+        runtime_sha256={name: digest(runtime / name) for name in [*required, PROBE]},
+        desktop_impact=True,
         scope='User-run protected DMA-BUF when a render node is selected, otherwise protected shared memory; default ALSA audio',
         display_route='app-presenter-only existing Wayland session; headless guest',
         build_identity_sha256=digest(out / 'gen/brave/alloy/guest/build_identity.h'))

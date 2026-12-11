@@ -75,7 +75,9 @@ void DrawClickTiming(void* data, int width, int height, const std::string& text)
 class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
                        public AlloyGuestStreamHandler, public AlloyGuestMediaHandler {
  public:
-  bool Start(bool developmental, const std::string& node, const std::string& display, bool window, bool native_timing) {
+  bool Start(bool developmental, const std::string& node, const std::string& display, bool window,
+             bool native_timing, bool display_only) {
+    display_only_ = display_only;
     wayland_window_ = window;
     native_timing_ = native_timing;
     const std::string protection = developmental ? "unavailable" : "data-writes-denied";
@@ -192,10 +194,12 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
         OnUnavailable(); return;
       }
     }
-    if (gpu && wayland_window_ && player_started_) {
-      picture.identity = std::make_shared<alloy::reference::PictureIdentity>();
-      picture.gpu_reader = gpu_reader_.get();
-      picture.on_readback = [this](const alloy::reference::Picture& value) { Observed(value); };
+    if ((gpu || display_only_) && wayland_window_ && player_started_) {
+      if (!display_only_) {
+        picture.identity = std::make_shared<alloy::reference::PictureIdentity>();
+        picture.gpu_reader = gpu_reader_.get();
+        picture.on_readback = [this](const alloy::reference::Picture& value) { Observed(value); };
+      }
       if (!interactive_) Event("frame-arrival", ",\"document\":" + std::to_string(frame->GetDocumentId()) +
           ",\"generation\":" + std::to_string(frame->GetGeneration()) +
           ",\"sequence\":" + std::to_string(frame->GetSequence()) +
@@ -205,6 +209,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
       player_.Picture(picture);
       return;
     }
+    if (display_only_) return;  // No startup identity readback before the window exists.
     if (gpu && !(picture.pixels = gpu_reader_->Read(frame))) { OnUnavailable(); return; }
     player_.Picture(picture);
     if (!interactive_) Observed(picture);
@@ -321,7 +326,8 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
       const auto request = view ? view->Navigate(url) : 0;
       Event("navigate-queued", ",\"ok\":" + std::string(request ? "true" : "false") +
             ",\"request\":" + std::to_string(request));
-    } else if (command == "record" || command == "interactive") {
+    } else if (command == "record" || command == "play-display" || command == "interactive") {
+      if ((command == "play-display") != display_only_) { Event("invalid-command"); return true; }
       const bool interactive = command == "interactive";
       std::string path;
       uint64_t delay_us = 0;
@@ -329,7 +335,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
       if (interactive) {
         std::string kind; input >> kind;
         std::getline(input >> std::ws, path);
-        if (!wayland_window_ || player_started_ || (kind != "local" && kind != "url")) { Event("invalid-command"); return true; }
+        if (!wayland_window_ || display_only_ || player_started_ || (kind != "local" && kind != "url")) { Event("invalid-command"); return true; }
         window = std::make_shared<InteractiveWindow>();
         window->local_page = kind == "local";
         if (view) window->clipboard = alloy::reference::StartReferenceClipboard(view->GetIntegration());
@@ -362,10 +368,11 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
               CefRefPtr<AlloyGuestStream> stream;
               { std::lock_guard lock(mutex_); stream = stream_; }
               return !stream || stream->Configure(geometry.width, geometry.height, geometry.scale, 60);
-            });
+            }, display_only_);
       });
       if (ok) { player_started_ = true; media->SynchronizeClock(); }
-      Event(interactive ? "interactive-ready" : "recording", ",\"ok\":" + std::string(ok ? "true" : "false"));
+      Event(interactive ? "interactive-ready" : display_only_ ? "display-ready" : "recording",
+            ",\"ok\":" + std::string(ok ? "true" : "false"));
     } else if (command == "recorder-delay") {
       unsigned value = 0;
       if (!ReadNumericOperands(input, value)) { Event("invalid-command"); return true; }
@@ -518,6 +525,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   bool clock_valid_ = false;
   bool wayland_window_ = false;
   bool native_timing_ = false;
+  bool display_only_ = false;
     bool gpu_mode_ = false, retain_gpu_ = false;
     uint64_t adapter_ = 0;
   std::string requested_adapter_;
@@ -542,19 +550,21 @@ int main(int argc, char** argv) {
   bool developmental = false;
   bool window = false;
   bool native_timing = false;
+  bool display_only = false;
   std::string node, display;
   for (int i = 1; i < argc; ++i) {
     const std::string argument = argv[i];
     if (argument == "--developmental-unavailable") developmental = true;
     else if (argument == "--wayland-window") window = true;
+    else if (argument == "--display-only") display_only = true;
     else if (argument == "--native-frame-timing") native_timing = true;
     else if (argument == "--gpu-adapter" && i + 1 < argc) node = argv[++i];
     else if (argument == "--gpu-display" && i + 1 < argc) display = argv[++i];
     else return 2;
   }
-  if (node.empty() && !display.empty()) return 2;
+  if ((node.empty() && !display.empty()) || (display_only && !window)) return 2;
   CefRefPtr<Consumer> consumer = new Consumer;
-  if (!consumer->Start(developmental, node, display, window, native_timing)) return 1;
+  if (!consumer->Start(developmental, node, display, window, native_timing, display_only)) return 1;
   std::string line;
   while (std::getline(std::cin, line) && consumer->Command(line)) {}
   if (!consumer->Finish()) return 1;

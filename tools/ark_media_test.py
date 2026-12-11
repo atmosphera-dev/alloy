@@ -28,7 +28,7 @@ import time
 import traceback
 
 from guest_test_support.media.visibility import LiveWarning
-from guest_test_support.media import mux_timing
+from guest_test_support.media import desktop_impact, mux_timing
 from guest_test_support.media.coverage import PresentationCoverage, complement, contains, merged
 
 DIAGNOSTIC_BUNDLE = 'ark-media-diagnostics-v1'
@@ -96,6 +96,9 @@ def verify_bundle(root):
     metadata = json.loads((root / 'support/bundle.json').read_text())
     require((metadata['configuration'] == 'Release_Alloy' and 'diagnostic_format' not in metadata)
             or is_diagnostic_bundle(metadata), 'Unknown bundle configuration.')
+    if metadata.get('desktop_impact'):
+        require({f'runtime/{desktop_impact.PROBE}', 'support/guest_test_support/media/desktop_impact.py'} <= names,
+                'The desktop-impact inputs are missing from the checked manifest.')
     return metadata
 
 
@@ -884,8 +887,92 @@ def desktop_isolation_inputs(stack, hardware, env, directory):
     return isolation, dict(env, **poison), fds
 
 
+def run_desktop_probe(bundle, root, env, seconds, client):
+    path = root / 'probe.jsonl'
+    with path.open('xb') as log, (root / 'probe-stderr.log').open('xb') as errors:
+        process = subprocess.Popen([str(bundle / 'runtime' / desktop_impact.PROBE), str(seconds)],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=errors, env=env, start_new_session=True)
+        try:
+            start = wall_time()
+            deadline = start + seconds + 15
+            sync, click = start, start + 5
+            while process.poll() is None:
+                now = wall_time()
+                require(now < deadline, 'Desktop probe timed out; see probe-stderr.log.')
+                if client is None:
+                    time.sleep(.05)
+                    continue
+                if now >= sync:
+                    client.send('clock')
+                    sync = now + 1
+                if now >= click:
+                    # Same fixture action and cadence in both load phases.
+                    # This diagnostic does not grade the click response.
+                    client.send(client.fixture_click_command(104, 48))
+                    click = now + 5
+                client.pump(.05)
+            require(process.returncode == 0, 'Desktop probe failed; see probe-stderr.log.')
+        finally:
+            with ignore_interrupt_during_cleanup():
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=10)
+    return desktop_impact.read_receipt(path)
+
+
+def load_geometry(events, probe):
+    def size(event):
+        return [event['width'], event['height'], event['scale']]
+
+    initial = None
+    sizes = []
+    for event in events:
+        if event['event'] != 'window-configure':
+            continue
+        at = event['app_us'] * 1000
+        if at < probe['start_mono_ns']:
+            initial = size(event)
+        elif at < probe['end_mono_ns']:
+            sizes.append(size(event))
+    return [list(value) for value in dict.fromkeys(tuple(value) for value in [initial, *sizes] if value)]
+
+
+def run_desktop_impact(bundle, results, seconds, hardware, analyze, stages):
+    require(os.access(bundle / 'runtime' / desktop_impact.PROBE, os.X_OK), 'Desktop probe is not executable.')
+    for name in desktop_impact.PHASES:
+        print(f'Desktop impact: {name}, {seconds} measured seconds.', flush=True)
+        stages[name] = run_stage(bundle, results, name, seconds, hardware, analyze, desktop_impact_mode=True)
+        if not stages[name]['passed']:
+            break
+
+
+def print_desktop_impact(stages, issues):
+    for name, result in stages.items():
+        if 'desktop_impact' not in result:
+            continue
+        probe = result['desktop_impact']
+        rate = probe['missed_refreshes_per_minute']
+        missed = 'unavailable' if rate is None else f'{rate:.2f}'
+        latency = probe['commit_to_present']
+        p95 = f"{latency['p95_ns'] / 1e6:.2f} ms" if latency['samples'] else 'unavailable'
+        print(f'{name}: {missed} missed refreshes/min ({probe["sequence_pairs"]} hardware pairs), '
+              f'commit-to-present p95 {p95} ({latency["samples"]} samples).', flush=True)
+    for issue in issues:
+        print('Not comparable: ' + issue, flush=True)
+    print('DESKTOP DIAGNOSTIC ONLY - sustained acceptance was not run.', flush=True)
+
+
+def wait_for_desktop_picture(client, title, after, *, presented):
+    # The SDK title and frame-arrival receipts carry no app clock. Use the
+    # ordered event stream so a picture from before playback cannot qualify.
+    playing = client.events.index(title, after) + 1
+    kind = 'presentation-feedback' if presented else 'frame-arrival'
+    return client.wait(kind, lambda event: event['document'] == title['document'] and
+                       (not presented or event.get('source_update')), after=playing)
+
+
 def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=None, input_probes=0,
-              native_frame_timing=False, *, desktop_isolation_dir=None):
+              native_frame_timing=False, *, desktop_isolation_dir=None, desktop_impact_mode=False):
     root = results / name
     root.mkdir()
     scratch = ScratchTracker(os.getpid())
@@ -902,6 +989,13 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
         fds = ()
         if desktop_isolation_dir is not None:
             isolation, env, fds = desktop_isolation_inputs(isolation_stack, hardware, env, desktop_isolation_dir)
+        if desktop_impact_mode:
+            result['scope'] = 'Desktop impact diagnostic, not media acceptance'
+            if name == 'idle':
+                result['desktop_impact'] = run_desktop_probe(bundle, root, env, seconds, None)
+                result['passed'] = True
+                return result
+        display_only = desktop_impact_mode and name == 'display-only'
 
         class Handler(http.server.SimpleHTTPRequestHandler):
             def log_message(self, *_):
@@ -926,6 +1020,7 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
         threading.Thread(target=server.serve_forever, daemon=True).start()
         client = MediaClient(bundle / 'runtime', root, env,
             ['--wayland-window'] + picture_arguments(hardware) +
+            (['--display-only'] if display_only else []) +
             (['--native-frame-timing'] if native_frame_timing else []), scratch, pass_fds=fds)
         if isolation:
             isolation.check_app(client.process.pid)
@@ -940,18 +1035,37 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
         client.wait('clock', lambda v: v['generation'] > 0)
         # The native command reads a single path token; cwd is this stage's results directory.
         window_after = len(client.events)
-        client.command('record app 0', 'recording', lambda v: v['ok'])
+        if display_only:
+            client.command('play-display app 0', 'display-ready', lambda v: v['ok'])
+        else:
+            client.command('record app 0', 'recording', lambda v: v['ok'])
         client.wait_window_configured(window_after)
         after = len(client.events)
         client.send(f'navigate http://127.0.0.1:{server.server_port}/player.html')
         client.wait('load', lambda v: v['status'] == 200)
         client.command(client.fixture_click_command(960, 540), 'click-queued')
-        client.wait('title', lambda v: v['title'] == 'M4_MEDIA_PLAYING')
-        picture = wait_for_picture(client, hardware, lambda v: v['numbered'], after=after)
+        title = client.wait('title', lambda v: v['title'] == 'M4_MEDIA_PLAYING',
+                            after=after if desktop_impact_mode else 0)
+        if display_only:
+            wait_for_desktop_picture(client, title, after, presented=False)
+        else:
+            picture = wait_for_picture(client, hardware, lambda v: v['numbered'], after=after)
         if isolation:
             owned = isolation.check_guest(client.process.pid, (bundle / 'runtime').resolve(), require_gpu=True)
         client.wait('pcm', lambda v: v['peak'] > .1)
         verify_audio_route(client.process.pid, hardware)
+        if desktop_impact_mode:
+            wait_for_desktop_picture(client, title, after, presented=True)
+            result['desktop_impact'] = run_desktop_probe(bundle, root, env, seconds, client)
+            probe = result['desktop_impact']
+            result['load_geometry'] = load_geometry(client.events, probe)
+            result['load_outputs'] = sorted({event['output'] for event in client.events
+                if event['event'] == 'presentation-feedback' and event.get('source_update') and
+                probe['start_mono_ns'] <= event['app_us'] * 1000 < probe['end_mono_ns']})
+            verify_audio_route(client.process.pid, hardware)
+            client.finish()
+            result['passed'] = True
+            return result
         start = sync = click = time.monotonic()
         from guest_test_support.media.endpoints import Probe
         probes_sent = 0
@@ -1163,6 +1277,8 @@ def main(argv=None):
     mode.add_argument('--short-only', action='store_true', help='Run only the 60-second short check; not full acceptance.')
     mode.add_argument('--desktop-isolation', action='store_true',
                       help='Developer short check: require DMA-BUF, a short disk-backed TMPDIR, and sudo -n for observation only.')
+    mode.add_argument('--desktop-impact', type=int, metavar='SECONDS',
+                      help='Measure desktop presentation for SECONDS each: idle, Alloy without recording, full test.')
     mode.add_argument('--interactive', nargs='?', const='', metavar='URL',
                       help='Try real input in a protected window; no automated checks or recording.')
     mode.add_argument('--input-probes', type=int, metavar='N',
@@ -1170,12 +1286,16 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.media_diagnostics and args.interactive is None:
         parser.error('--media-diagnostics requires --interactive.')
+    if args.desktop_impact is not None and (args.desktop_impact <= 0 or args.native_frame_timing):
+        parser.error('--desktop-impact requires positive seconds and the default native frame timing.')
     if args.input_probes is not None:
         require(args.input_probes >= 100, 'The click-to-screen diagnostic needs at least 100 probes.')
         limit = short_probe_limit()
         require(args.input_probes <= limit, f'The short diagnostic can fit at most {limit} probes.')
     diagnostic_short = args.short_only or args.desktop_isolation or args.input_probes is not None
-    requested_stages = [('short', 60)] if diagnostic_short else [('short', 60), ('sustained', 1800)]
+    impact = args.desktop_impact is not None
+    requested_stages = ([(name, args.desktop_impact) for name in desktop_impact.PHASES] if impact else
+                        [('short', 60)] if diagnostic_short else [('short', 60), ('sustained', 1800)])
     bundle = args.bundle.absolute()
     require(bundle == bundle.resolve(), 'The bundle path must not be a symlink.')
     if args.media_diagnostics:
@@ -1210,7 +1330,7 @@ def main(argv=None):
         results_root = results_directory(state)
         results_root.mkdir(exist_ok=True)
         stamp = datetime.datetime.now().astimezone().strftime('%Y-%m-%d_%H%M%S')
-        label = 'interactive-' if args.interactive is not None else ''
+        label = 'interactive-' if args.interactive is not None else 'desktop-impact-' if impact else ''
         results = Path(tempfile.mkdtemp(prefix=stamp + '-' + label, dir=results_root))
         if args.interactive is not None:
             return interactive_session(bundle, results, args.interactive, args.native_frame_timing, session,
@@ -1229,6 +1349,8 @@ def main(argv=None):
                 require(os.environ.get('TMPDIR'), 'Set TMPDIR to a short disk-backed directory for the isolation proof.')
                 isolation_dir = Path(os.environ['TMPDIR']).resolve(strict=True)
             metadata = verify_bundle(bundle)
+            if impact:
+                require(metadata.get('desktop_impact'), 'This bundle does not include the desktop-impact probe.')
             # Keep even pactl's client cookie/config/temp writes private.
             # Capture the existing user-session socket before replacing XDG paths.
             server = os.environ.get('PULSE_SERVER') or 'unix:' + os.environ.get('XDG_RUNTIME_DIR', '') + '/pulse/native'
@@ -1243,14 +1365,17 @@ def main(argv=None):
             # Reap adopted descendants from our own children, not desktop processes.
             require(ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0,
                     'Cannot establish owned-child cleanup.')
-            for name, seconds in requested_stages:
-                print(f'Running {name} check ({seconds} seconds), with sound on {hardware["sink"]["name"]}.', flush=True)
-                stage_deadline = min(wall_deadline, wall_time() + SHORT_STAGE_WALL_CAP) if name == 'short' else wall_deadline
-                stages[name] = run_stage(bundle, results, name, seconds, hardware, analyze, stage_deadline,
-                                         input_probes=args.input_probes or 0, native_frame_timing=args.native_frame_timing,
-                                         desktop_isolation_dir=isolation_dir)
-                if 'error' in stages[name] or stages[name].get('collection', {}).get('output_unavailable') or wall_time() >= wall_deadline:
-                    break
+            if impact:
+                run_desktop_impact(bundle, results, args.desktop_impact, hardware, analyze, stages)
+            else:
+                for name, seconds in requested_stages:
+                    print(f'Running {name} check ({seconds} seconds), with sound on {hardware["sink"]["name"]}.', flush=True)
+                    stage_deadline = min(wall_deadline, wall_time() + SHORT_STAGE_WALL_CAP) if name == 'short' else wall_deadline
+                    stages[name] = run_stage(bundle, results, name, seconds, hardware, analyze, stage_deadline,
+                                             input_probes=args.input_probes or 0, native_frame_timing=args.native_frame_timing,
+                                             desktop_isolation_dir=isolation_dir)
+                    if 'error' in stages[name] or stages[name].get('collection', {}).get('output_unavailable') or wall_time() >= wall_deadline:
+                        break
         except KeyboardInterrupt:
             save(results / 'interrupted.json', dict(error='Stopped with Ctrl-C.', passed=False))
             print('\nStopped. Failure and scratch cleanup details are in ' + str(results))
@@ -1285,16 +1410,25 @@ def main(argv=None):
             if not control_error and scratch_check['passed'] and len(stages) == len(requested_stages) and \
                     all(s.get('status') in ('PASS', 'INVALID') for s in stages.values()) and not passed:
                 status = 'INVALID'
+            impact_receipt = {}
+            if impact:
+                issues = desktop_impact.comparison_issues(stages)
+                impact_receipt = dict(comparable=bool(passed and not issues), comparison_issues=issues)
+                if passed and issues:
+                    status, passed = 'INVALID', False
             save(results / 'summary.json', dict(stages=stages, scratch_cleanup=scratch_check,
                   gpu=hardware.get('gpu') if hardware else None,
                  control_cleanup_error=control_error, passed=bool(passed), status=status,
-                  mode=('desktop-isolation' if args.desktop_isolation else 'input-diagnostic' if args.input_probes is not None
+                  mode=('desktop-impact' if impact else 'desktop-isolation' if args.desktop_isolation else 'input-diagnostic' if args.input_probes is not None
                         else 'short-only' if args.short_only else 'full'),
                   native_frame_timing=args.native_frame_timing,
-                 full_acceptance=bool(passed and not diagnostic_short)))
-            if diagnostic_short:
-                print('SHORT CHECK ONLY - sustained acceptance was not run.', flush=True)
-            print_table(stages, passed, status)
+                 full_acceptance=bool(passed and not diagnostic_short and not impact), **impact_receipt))
+            if impact:
+                print_desktop_impact(stages, issues)
+            else:
+                if diagnostic_short:
+                    print('SHORT CHECK ONLY - sustained acceptance was not run.', flush=True)
+                print_table(stages, passed, status)
             print('Results: ' + str(results), flush=True)
         return 0 if passed else 1
 

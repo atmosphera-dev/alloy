@@ -39,3 +39,26 @@ of letting the runner choose one.
 
 Results go to `$XDG_STATE_HOME/alloy-guest-test/results` (default:
 `~/.local/state/alloy-guest-test/results`).
+
+## Desktop impact on native Wayland
+
+From a normal niri session on the monitor to measure, run:
+
+```sh
+./run-guest-test --desktop-impact 60
+```
+
+This opens a fixed 96x64 probe window for three 60-second measurements: idle
+(probe alone), Alloy with video and sound but no recording, then Alloy with
+recording. Startup and drain are outside the measured intervals. Keep both
+windows visible on the same output, with the same workspace, monitor and
+refresh settings throughout; do not resize or switch workspaces during the
+run. Niri floats fixed-height windows by default; a rule forcing the probe into
+a tile can alter the Alloy window geometry.
+
+Keep `summary.json` and all three per-phase `probe.jsonl` logs. Missed refreshes
+are gaps in the probe's trustworthy hardware sequence, not proof of a whole
+desktop or cursor stall. No usable hardware sequence is reported as unavailable,
+not zero. Commit-to-present uses the compositor's reported presentation clock;
+the summary distinguishes hardware timestamp samples. This diagnostic is not
+sustained media acceptance and cannot grade desktop impact in a nested session.

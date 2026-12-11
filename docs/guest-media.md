@@ -158,6 +158,18 @@ The reference app selects eight queued video and 32 queued audio recorder
 credits, below its negotiated 16 picture/64 PCM slots. Recorder overload is
 reported and does not synchronously stall presentation or guest callbacks.
 
+The opt-in hardware bundle diagnostic `./run-guest-test --desktop-impact 60`
+compares three 60-second phases on the user's native Wayland output: a tiny
+frame-callback-driven SHM probe alone, the normal Alloy fixture and sound
+without recording, and the full load including recording. The no-recording
+phase does not open recorder files, queue recorder work, or read back pictures
+for frame identities. Each phase preserves `probe.jsonl` with raw commit and
+`wp_presentation` receipts; `summary.json` gives sequence gaps/minute and
+commit-to-present percentiles. Sequence gaps require VSYNC and hardware
+completion on the same output/clock. Nested compositor feedback can provide
+timestamps but not real KMS sequence counts. This does not change the normal
+acceptance gates or measure input-to-photon latency.
+
 The bundle runner supports `--short-only` for a 60-second smoke without
 launching sustained acceptance; its summary explicitly records that full
 acceptance was not run. The default command still runs both stages.

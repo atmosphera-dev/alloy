@@ -9,8 +9,9 @@ import sys
 import tempfile
 import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from guest_test_support.media.analyze import (input_latency, legacy_recording_metrics, monitor_beeps, numbered_metrics,
-    observed_flashes, pair, pulse_samples, presentation_references, read_av_metric)
+from guest_test_support.media.analyze import (input_latency, legacy_recording_metrics, live_numbered_metrics,
+    monitor_beeps, numbered_metrics, observed_flashes, pair, pair_live_cues, pulse_samples,
+    presentation_references, read_av_metric)
 from guest_test_support.media import numbered_av
 
 
@@ -143,6 +144,33 @@ class MediaAnalysisTests(unittest.TestCase):
         wrong = [(77 if n == 6 else n, t) for n, t in beeps]
         with self.assertRaisesRegex(AssertionError, 'unpaired flash ID'):
             numbered_av.pair_cues(flashes, wrong, (0, 18))
+
+    def test_live_identity_join_keeps_offsets_larger_than_cue_spacing(self):
+        flashes = [(0, .5), (1, 2.5), (2, 4.5), (3, 6.5), (4, 8.5)]
+        beeps = [(cue, at + 2.125) for cue, at in flashes]
+        result = pair_live_cues(flashes, beeps, (0, 13), [(0, 13_000_000)])
+        self.assertEqual(result['av']['cue_ids'], [3, 4])
+        self.assertEqual(result['av']['max_abs_offset_us'], 2_125_000)
+        self.assertEqual(result['av']['drift_change_us'], 0)
+        self.assertEqual(result['missing_flash_ids'], [])
+        self.assertEqual(result['missing_beep_ids'], [])
+
+    def test_live_join_only_reports_unpaired_ids_inside_valid_observation(self):
+        flashes = [(n, float(2*n)) for n in (0, 3, 4, 5, 6, 7, 9)]
+        beeps = [(0, 0.), (3, 6.2), (4, 10.1), (5, None), (6, 12.2), (8, 16.2)]
+        result = pair_live_cues(flashes, beeps, (0, 17), [(0, 9_000_000), (10_000_000, 20_000_000)])
+        self.assertEqual(result['av']['cue_ids'], [3, 6])
+        self.assertEqual(result['excluded_cue_ids'], [0, 4, 5, 9])
+        self.assertEqual(result['missing_beep_ids'], [7])
+        self.assertEqual(result['missing_flash_ids'], [8])
+
+    def test_live_tag_errors_outside_valid_audio_do_not_hide_good_observations(self):
+        samples = array('f', [0]) * 20000  # 10,000 stereo frames.
+        metrics = live_numbered_metrics([(30, True, .5)], samples, [9000, 9500],
+                                        {9000: 1., 9500: 7.}, (0, 8), [(6_000_000, 8_000_000)])
+        self.assertEqual(metrics['flash_cues'], [(0, .5)])
+        self.assertEqual(len(metrics['cue_errors']), 1)
+        self.assertIn('sample 9500', metrics['cue_errors'][0])
 
     def test_every_cue_between_graded_endpoints_must_be_observed(self):
         cues = [(n, 2 * n) for n in (0, 1, 2, 3, 4, 6, 7, 8)]

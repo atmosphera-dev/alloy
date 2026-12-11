@@ -52,6 +52,29 @@ class VisibilityCadenceTests(unittest.TestCase):
         sample = [e for e in events() if e['event'] != 'presentation-feedback' or not 40 <= e['commit'] < 55]
         self.assertFalse(visibility.inspect(sample)['valid'])
 
+    def test_late_receipt_cannot_hide_a_fifteen_second_presentation_gap(self):
+        sample = [e for e in events(count=960) if e['event'] != 'presentation-feedback'
+                  or not 21 <= e['commit'] < 920]
+        first, second = [e for e in sample if e['event'] == 'presentation-feedback'
+                         and e['commit'] in (20, 920)]
+        first['app_us'] = second['app_us'] - 33000
+        check = visibility.inspect(sample)
+        self.assertEqual(check['status'], 'INVALID')
+        self.assertEqual(check['feedback_timing']['max_us'], 15000300)
+        self.assertEqual(check['missed_frames']['long_feedback_gaps'], 1)
+        self.assertEqual(check['missed_frames']['presentation_refreshes_missed'], 0)
+        self.assertIn((first['presented_app_us'], second['presented_app_us']),
+                      [(i['start_app_us'], i['end_app_us']) for i in check['invalid_intervals']])
+
+    def test_reordered_receipts_do_not_create_physical_gaps_or_missed_refreshes(self):
+        sample = events()
+        feedback = [e for e in sample if e['event'] == 'presentation-feedback']
+        feedback[10]['app_us'] = feedback[50]['app_us'] - 1
+        receipt_order = sorted(feedback, key=lambda e: e['app_us'])
+        gaps = list(visibility.presentation_gaps(receipt_order, 1_000_000))
+        self.assertTrue(all(right - left == 16667 and skipped == 0 for left, right, skipped in gaps))
+        self.assertTrue(visibility.inspect(sample)['valid'])
+
     def test_sustained_half_rate_is_invalid_without_any_long_gap(self):
         sample = [e for e in events() if e['event'] != 'frame-callback' or e['commit'] % 2 == 0]
         check = visibility.inspect(sample)

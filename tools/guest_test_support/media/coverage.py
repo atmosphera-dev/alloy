@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Intervals, not elapsed distance across hidden time, own live coverage."""
+from bisect import bisect_left
 from .visibility import CallbackCadence, STOP_GAP_US, SUSTAINED_WINDOW_US, output_period
 
 
@@ -35,7 +36,7 @@ def contains(intervals, start, end=None):
 
 
 class PresentationCoverage:
-    """Streaming counterpart of visibility.inspect's unchanged classifiers.
+    """Streaming counterpart of visibility.inspect's cadence classifiers.
 
     Confirmation lags by the cadence window plus its largest valid anchor gap.
     A later low-rate observation can therefore never revoke credited time.
@@ -48,11 +49,27 @@ class PresentationCoverage:
         self.modes, self.output, self.period = {}, None, None
         self.cadence = CallbackCadence()
         self.invalid = []
+        self.presentations = []
+        self.presentation_stops = set()
         self.removed = None
         self.unknown = None
 
     def exclude(self, start, end):
         self.invalid = merged([*self.invalid, (start, end)])
+
+    def observe_presentation(self, at):
+        # A late receipt can split an apparent physical gap. Do not store
+        # provisional gaps in the permanent callback/output exclusion list.
+        index = bisect_left(self.presentations, at)
+        before = self.presentations[index - 1] if index else self.start
+        after = self.presentations[index] if index < len(self.presentations) else None
+        if at == after:
+            return
+        self.presentation_stops.discard((before, after))
+        for left, right in ((before, at), (at, after)):
+            if left is not None and right is not None and right - left > STOP_GAP_US:
+                self.presentation_stops.add((left, right))
+        self.presentations.insert(index, at)
 
     def observe(self, event):
         kind, at = event['event'], event.get('app_us')
@@ -75,8 +92,7 @@ class PresentationCoverage:
                 self.exclude(self.removed, at)
                 self.removed = None
             previous = self.feedback if self.feedback is not None else self.start
-            if previous is not None and at - previous > STOP_GAP_US:
-                self.exclude(previous, at)
+            self.observe_presentation(event['presented_app_us'])
             self.feedback = at
             self.output = event['output']
             self.period = output_period(event, self.modes)
@@ -93,12 +109,13 @@ class PresentationCoverage:
     def intervals(self, start, end, confirmed=False):
         if self.start is None or self.feedback is None or self.callback is None or not self.clock_ready:
             return []
-        invalid = list(self.invalid)
+        invalid = [*self.invalid, *self.presentation_stops]
         if self.removed is not None:
             invalid.append((self.removed, end))
         if self.unknown is not None:
             invalid.append((self.unknown, end))
-        for at in (self.callback, self.feedback):
+        presentation = self.presentations[-1]
+        for at in (self.callback, presentation):
             at = self.start if at is None else at
             if end - at > STOP_GAP_US:
                 invalid.append((at, end))
@@ -107,7 +124,7 @@ class PresentationCoverage:
         # Both callback and feedback must bracket credited time. In particular,
         # do not credit the tiny callback-to-feedback tail before a later stop
         # classifies that unconfirmed tail as unavailable.
-        end = min(end, self.feedback, self.callback)
+        end = min(end, presentation, self.callback)
         return complement(max(start, self.start), end, invalid) if end > start else []
 
     def seconds(self, start, end, confirmed=True):

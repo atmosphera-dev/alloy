@@ -545,14 +545,28 @@ def live_audio_preserved(observed, state):
     return submitted >= 0 and shed >= 0 and observed == state['source_audio_frames'] == submitted + shed
 
 
+def live_av_passed(live, visibility_valid):
+    if not visibility_valid or not live:
+        return None
+    if any(live.get(key) for key in ('missing_beep_ids', 'missing_flash_ids', 'repeated_beep_ids', 'cue_errors')):
+        return False
+    av = live['av']
+    if not av:
+        return None
+    if av['max_abs_offset_us'] > 40000:
+        return False
+    return True if av['pairs'] >= 3 else None
+
+
 def gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_verified, visibility_valid=True,
                 coverage_seconds=None, input_order=None):
     checks = dict(protected_pictures=True, zero_picture_holdback=state['presentation_delay_us'] == 0,
         audio_preserved=live_audio_preserved(observed, state)
             and recording['audio_frames'] == state['source_audio_frames'] + state['timestamp_gap_frames'],
         no_recorder_gaps=state['video_gaps'] == state['audio_gaps'] == 0,
-        live_av=live['av']['max_abs_offset_us'] <= 40000 if visibility_valid and live and live['av'] else None,
-        live_drift=abs(live['av']['drift_change_us']) <= 20000 if visibility_valid and live and live['av'] else None,
+        live_av=live_av_passed(live, visibility_valid),
+        live_drift=abs(live['av']['drift_change_us']) <= 20000
+            if visibility_valid and live and live['av'] and live['av']['pairs'] >= 3 else None,
         input_order=input_order if visibility_valid else None,
         rates=all(v >= 59 for v in rates.values()) if visibility_valid else None,
         delivery_rate=rates['delivery'] >= 59, recording_rate=rates['recording'] >= 59,
@@ -562,7 +576,7 @@ def gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_ve
         checks.update(input_probes=inputs['samples'] >= 100 if visibility_valid and inputs else None,
                       duration=(coverage_seconds if coverage_seconds is not None else
                                 live['av']['observed_span_seconds']) >= 1800
-                          if visibility_valid and live and live['av'] else None,
+                          if visibility_valid and live and live['av'] and live['av']['pairs'] >= 3 else None,
                       recorded_duration=recording['av']['observed_span_seconds'] >= 1800
                           if recording['av'] else None)
     return checks
@@ -617,8 +631,9 @@ def assessment(root, events, seconds, analyze, visibility, collection=None):
     # shorten their duration, while still checking independent recorder results.
     audio_invalid = analyze.audio_invalid_intervals(app, collection['end_app_us']) if collection else []
     av_intervals = [part for start, end in valid_intervals for part in complement(start, end, audio_invalid)] if collection else None
-    live = analyze.presentation(app, valid_intervals=av_intervals) if valid else None
-    recording = analyze.recording(app, allow_partial=True) if collection else analyze.recording(app)
+    live = analyze.presentation(app, valid_intervals=av_intervals,
+                                numbered_cues=True, allow_partial=True) if valid else None
+    recording = analyze.recording(app, numbered_cues=True, allow_partial=True)
     from guest_test_support.media.endpoints import export
     # Input never had an A/V/source-rate warmup exclusion.
     input_intervals = collection['input_valid_intervals'] if collection else (
@@ -664,7 +679,9 @@ def assessment(root, events, seconds, analyze, visibility, collection=None):
     checks['source_reference_not_early'] = references['passed']
     # The recording stamps app admission, not when pictures and sound reach the user.
     return dict(seconds=seconds, checks=checks, passed=check_status(checks) == 'PASS', rates=rates,
-                app=state, live_av=live['av'] if live else None, recorded_av=recording['av'], input=inputs,
+                app=state, live_av=live['av'] if live else None,
+                live_av_cues={key: value for key, value in live.items() if key != 'av'} if live else None,
+                recorded_av=recording['av'], recorded_av_legacy=recording.get('legacy'), input=inputs,
                 input_endpoints=endpoints, audio_invalid_intervals=audio_invalid,
                 status=check_status(checks),
                 max_picture_pts_error_us=pts_error, source_reference_presentation=references)

@@ -37,7 +37,12 @@ def build_desktop_probe(source, destination):
             subprocess.run(['wayland-scanner', 'private-code', xml, code], check=True)
             generated.append(code)
         subprocess.run(['cc', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-I', build,
-                        '-o', destination, source, *generated, *flags], check=True)
+                         '-o', destination, source, *generated, *flags], check=True)
+
+
+def ark_fixture(destination, seconds=3620):
+    # Use the tagged generator's separate cache key, not the old untagged media.
+    return generate(destination, seconds, numbered_beeps=True)
 
 
 def main():
@@ -99,7 +104,7 @@ def main():
     fixtures = destination / 'fixtures'
     fixtures.mkdir()
     # Preserve monotone unique source IDs through the complete wall-time cap.
-    source = generate(work / 'support/m4/ark-fixture', 3620)
+    source = ark_fixture(work / 'support/m4/ark-fixture')
     shutil.copy2(source, fixtures / 'source.mp4')
     shutil.copy2(source.with_suffix('.json'), fixtures / 'source.json')
     for name in ('player.html', 'interactive.html'):

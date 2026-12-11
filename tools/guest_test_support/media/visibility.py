@@ -51,6 +51,20 @@ def output_period(event, modes):
     return None
 
 
+def presentation_gaps(feedback, start):
+    """Classify physical gaps in timestamp order, not delivery order."""
+    previous = None
+    for event in sorted(feedback, key=lambda e: e['presented_app_us']):
+        left = previous['presented_app_us'] if previous else start
+        right = event['presented_app_us']
+        skipped = 0
+        if right - left <= STOP_GAP_US and previous and previous['output'] == event['output'] and \
+                previous.get('sequence', 0) > 0 and event.get('sequence', 0) > 0:
+            skipped = max(0, event['sequence'] - previous['sequence'] - 1)
+        yield left, right, skipped
+        previous = event
+
+
 class LiveWarning:
     """Warn during suppressed feedback, even if no further event arrives.
 
@@ -135,7 +149,16 @@ def inspect(events, observation_end_app_us=None):
                   presentation_gap_intervals=0, presentation_refreshes_missed=0,
                   long_callback_gaps=0, long_feedback_gaps=0,
                   scope='Short gaps <=250 ms only; callback missed refreshes are estimates, presentation counts use output sequence gaps.')
-    previous_feedback = None
+    latest_presentation = start
+    for left, right, skipped in presentation_gaps(feedback, start):
+        latest_presentation = right
+        gap = right - left
+        feedback_periods.append(gap)
+        if gap > STOP_GAP_US:
+            missed['long_feedback_gaps'] += 1
+            invalid(left, right, 'Presentation feedback stopped for more than 250 ms; visibility/timing unproven.')
+        missed['presentation_refreshes_missed'] += skipped
+        missed['presentation_gap_intervals'] += int(skipped > 0)
     removed_at = unknown_at = None
     for event in ordered:
         kind, at = event['event'], event['app_us']
@@ -156,19 +179,7 @@ def inspect(events, observation_end_app_us=None):
                 removed_at = None
             if event['presented_app_us'] < event['submitted_app_us'] - event['mapping_uncertainty_us']:
                 invalid(event['submitted_app_us'], at, 'Feedback precedes its surface commit.')
-            feedback_periods.append(at - last_feedback)
-            # Delayed feedback is not substituted with its receive timestamp.
-            gap = at - last_feedback
-            if gap > STOP_GAP_US:
-                missed['long_feedback_gaps'] += 1
-                invalid(last_feedback, at, 'Presentation feedback stopped for more than 250 ms; visibility/timing unproven.')
-            elif previous_feedback and previous_feedback['output'] == output and \
-                    previous_feedback.get('sequence', 0) > 0 and event.get('sequence', 0) > 0:
-                skipped = max(0, event.get('sequence', 0) - previous_feedback.get('sequence', 0) - 1)
-                missed['presentation_refreshes_missed'] += skipped
-                missed['presentation_gap_intervals'] += int(skipped > 0)
             last_feedback = at
-            previous_feedback = event
         elif kind == 'frame-callback':
             gap = at - last_callback
             callback_periods.append(gap)
@@ -196,8 +207,8 @@ def inspect(events, observation_end_app_us=None):
         invalid(unknown_at, end, 'Synchronized output refresh did not resume.')
     if end - last_callback > STOP_GAP_US:
         invalid(last_callback, end, 'Frame callbacks did not resume for more than 250 ms before window close.')
-    if end - last_feedback > STOP_GAP_US:
-        invalid(last_feedback, end, 'Presentation feedback did not resume for more than 250 ms before window close.')
+    if end - latest_presentation > STOP_GAP_US:
+        invalid(latest_presentation, end, 'Presentation feedback did not resume for more than 250 ms before window close.')
     for window in throttling:
         invalid(window['start_app_us'], window['end_app_us'],
                 'Frame callbacks sustained below 75% of output refresh over at least 2 seconds; visibility/timing unproven (throttled).')

@@ -106,6 +106,10 @@ def pair_cues(flashes, beeps, coverage, warmup=5):
     assert len(offsets) >= 3, offsets
     cue_ids = [cue for cue, _, _ in offsets]
     assert cue_ids == list(range(cue_ids[0], cue_ids[-1] + 1)), ('missing or out-of-order cue IDs', cue_ids)
+    return dict(cue_statistics(offsets), excluded_unobserved=excluded)
+
+
+def cue_statistics(offsets):
     width = min(10, max(1, len(offsets) // 4))
     first = statistics.median(value for _, _, value in offsets[:width])
     last = statistics.median(value for _, _, value in offsets[-width:])
@@ -113,4 +117,4 @@ def pair_cues(flashes, beeps, coverage, warmup=5):
                 first_offset_us=first, last_offset_us=last, drift_change_us=last - first,
                 observed_span_seconds=offsets[-1][1] - offsets[0][1],
                 offsets=[(at, value) for _, at, value in offsets],
-                cue_ids=cue_ids, excluded_unobserved=excluded)
+                 cue_ids=[cue for cue, _, _ in offsets])

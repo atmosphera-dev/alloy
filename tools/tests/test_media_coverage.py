@@ -49,7 +49,8 @@ class SuppressionTests(unittest.TestCase):
     def test_classification_requires_the_hidden_gap_and_qualified_resumed_feedback(self):
         rows = self.display(433334)
         proof = suppression.assert_classified(rows, 35000, 399999)
-        self.assertEqual(proof['resumed']['commit'], 416667)
+        # The actual presentation ends the gap, so the recovery picture itself counts.
+        self.assertEqual(proof['resumed']['commit'], 400000)
         self.assertIsNone(suppression.assert_classified(rows[:11], 35000, end=400000)['resumed'])
         with self.assertRaises(AssertionError):
             suppression.assert_classified(rows, 35000, 440000, end=450000)
@@ -74,7 +75,7 @@ class SuppressionTests(unittest.TestCase):
                 proof = wait_for_recovery(probe, path, 35000, 399999, time.monotonic()+3)
             wait.assert_called_once()
             probe.stdin.close.assert_called_once()
-            self.assertEqual(proof['resumed']['commit'], 416667)
+            self.assertEqual(proof['resumed']['commit'], 400000)
 
 
 class CoverageTests(unittest.TestCase):
@@ -116,6 +117,20 @@ class CoverageTests(unittest.TestCase):
                 coverage.observe(event)
         self.assertLessEqual(coverage.seconds(1000000, 60000000, False), 3)
 
+    def test_delayed_feedback_splits_physical_gaps_and_cannot_extend_coverage(self):
+        coverage = PresentationCoverage()
+        rows = [row for row in self.events() if row['app_us'] < 2_000_000]
+        delayed = [row for row in rows if row['event'] == 'presentation-feedback' and 12 <= row['commit'] <= 27]
+        for row in (row for row in rows if row not in delayed):
+            coverage.observe(row)
+        window = (1_000_000, 3_000_000)
+        self.assertFalse(contains(coverage.intervals(*window), 1_300_000))
+        for row in delayed:
+            coverage.observe(dict(row, app_us=2_900_000))
+        self.assertTrue(contains(coverage.intervals(*window), 1_300_000))
+        self.assertEqual(coverage.intervals(*window)[-1][1], max(row['presented_app_us'] for row in rows
+                         if row['event'] == 'presentation-feedback'))
+
     def test_output_loss_and_unknown_refresh_do_not_erase_prior_valid_time(self):
         coverage=PresentationCoverage()
         for row in self.events():
@@ -125,7 +140,8 @@ class CoverageTests(unittest.TestCase):
         coverage.observe(dict(event='output-removed',output=2,app_us=4000000))
         self.assertEqual(coverage.seconds(1000000,8000000,False),before)
         coverage.observe(dict(event='output-mode',app_us=8000000,output=3,width=1920,height=1080,refresh_millihz=0))
-        coverage.observe(dict(event='presentation-feedback',app_us=8000100,output=3,refresh_ns=0,submitted_app_us=8000000))
+        coverage.observe(dict(event='presentation-feedback',app_us=8000100,output=3,refresh_ns=0,
+                              submitted_app_us=8000000,presented_app_us=8000050))
         self.assertEqual(coverage.seconds(1000000,9000000,False),before)
 
     def test_interval_union_and_half_open_boundaries(self):

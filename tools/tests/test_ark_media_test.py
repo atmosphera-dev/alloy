@@ -4,12 +4,14 @@ import contextlib
 import copy
 import io
 import json
+import math
 import os
 import signal
 import socket
 import stat
 import subprocess
 from pathlib import Path
+from array import array
 import sys
 import tempfile
 import unittest
@@ -17,8 +19,9 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ark_media_test as runner
+from package_ark_media_test import ark_fixture
 from guest_test_support.media import client as private_client
-from guest_test_support.media import visibility
+from guest_test_support.media import analyze, numbered_av, visibility
 from guest_test_support import desktop_isolation
 
 
@@ -685,7 +688,7 @@ print('OWNED_DESCENDANTS_REAPED')
     def gate_values(self):
         state = dict(presentation_delay_us=0, source_audio_frames=480, playback_source_audio_frames=480,
                      timestamp_gap_frames=0, video_gaps=0, audio_gaps=0, encoded=True, muxed=True, failed=False)
-        av = dict(max_abs_offset_us=40000, drift_change_us=-20000, observed_span_seconds=1800)
+        av = dict(pairs=900, max_abs_offset_us=40000, drift_change_us=-20000, observed_span_seconds=1800)
         return dict(seconds=1800, state=state, live=dict(av=av.copy()),
                     recording=dict(audio_frames=480, av=av.copy()), inputs=dict(p95_us=50000, samples=100),
                      rates=dict(delivery=59, presentation=59, recording=59), observed=480, pts_verified=True,
@@ -700,6 +703,60 @@ print('OWNED_DESCENDANTS_REAPED')
                 data = self.gate_values()
                 data['recording']['av'][key] = value
                 self.assertEqual(runner.check_status(runner.gate_checks(**data)), 'PASS')
+
+    def test_assessment_grades_a_621ms_matching_cue_as_failure(self):
+        app = self.root / 'app'
+        app.mkdir()
+        state = dict(self.gate_values()['state'], audio_base_us=0, audio_frames=13*48000,
+                     video_frames=1, video_base_us=0, audio_admission_base_us=0)
+        (app / 'result.json').write_text(json.dumps(state))
+        pictures = []
+        pcm = array('f', [0]) * (13 * 48000 * 2)
+        for cue in range(6):
+            flash = 1_500_000 + cue * 2_000_000
+            picture = dict(app_us=flash, reference_app_us=flash - 10_000, reference_us=flash,
+                           numbered=True, number=30 + 120 * cue, flash=True, mapping_uncertainty_us=1)
+            pictures.extend([picture, dict(picture, app_us=flash + 20_000, flash=False)])
+            onset = (flash - 1_000_000 + (621_000 if cue == 4 else 0)) * 48000 // 1_000_000
+            tones = numbered_av.cue_frequencies(cue)
+            for i in range(-7000, -150):
+                pcm[(onset + i) * 2] = sum(.026 * math.sin(2 * math.pi * f * i / 48000) for f in tones)
+            pcm[onset * 2] = .3
+        (app / 'presented.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in pictures))
+        (app / 'monitor.jsonl').write_text(json.dumps(dict(first_app_us=1_000_000, first_sample=0, frames=13*48000)))
+        (app / 'recorded.jsonl').touch()
+        (app / 'monitor.f32').write_bytes(pcm.tobytes())
+        events = [dict(event='frame', numbered=True, number=750), dict(event='pcm', frames=480)]
+        collection = dict(valid_intervals=[(1_000_000, 14_000_000)], valid_seconds=13,
+                          input_valid_intervals=[], end_app_us=14_000_000)
+        recording = dict(decoded_frames=1, audio_frames=480, av=None)
+        with mock.patch.object(analyze, 'recording', return_value=recording), \
+             mock.patch.object(runner, 'decode_recorded_ids', return_value=[750]), \
+             mock.patch.object(runner, 'capture', return_value='{"streams": [{"time_base": "1/1000"}]}'), \
+             mock.patch.object(runner.mux_timing, 'check_frames', return_value=0), \
+             mock.patch('guest_test_support.media.endpoints.export',
+                        return_value=dict(valid_presentation=dict(samples=0), valid_order_failed=False)):
+            result = runner.assessment(self.root, events, 8, analyze, dict(valid=True), collection)
+        self.assertEqual(result['live_av']['cue_ids'], [3, 4, 5])
+        self.assertAlmostEqual(result['live_av']['max_abs_offset_us'], 621_000)
+        self.assertIs(result['checks']['live_av'], False)
+        self.assertEqual(result['status'], 'FAIL')
+        self.assertEqual([cue for cue, _ in result['live_av_cues']['flash_cues']], list(range(6)))
+        self.assertEqual([cue for cue, _ in result['live_av_cues']['beep_cues']], list(range(6)))
+
+    def test_packaged_fixture_decodes_numbered_picture_and_waveform_cues(self):
+        fixture = ark_fixture(self.root, seconds=3)
+        (self.root / 'recording.mkv').symlink_to(fixture)
+        result = analyze.recording(self.root, numbered_cues=True, allow_partial=True)
+        self.assertEqual([cue for cue, _ in result['flash_cues']], [0, 1])
+        self.assertEqual([cue for cue, _ in result['beep_cues']], [0, 1])
+
+    def test_missing_cue_or_a_large_offset_fails_even_without_three_pairs(self):
+        self.assertIsNone(runner.live_av_passed(dict(av=None), True))
+        for key in ('missing_beep_ids', 'missing_flash_ids'):
+            self.assertIs(runner.live_av_passed(dict(av=None, **{key: [7]}), True), False)
+        self.assertIs(runner.live_av_passed(dict(av=dict(pairs=1, max_abs_offset_us=2_125_000)), True), False)
+        self.assertIsNone(runner.live_av_passed(dict(av=dict(pairs=1, max_abs_offset_us=20000)), True))
 
     def test_live_av_input_rate_and_probes_fail_independently(self):
         base = self.gate_values()

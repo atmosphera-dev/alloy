@@ -22,9 +22,9 @@ class PictureAdmission {
   static constexpr size_t kReadbackCapacity = 9;
 
   Decision AdmitPicture(bool needs_readback) {
-    // Never offer the presenter a native frame whose identity cannot be
-    // resolved. Recorder saturation alone does not prevent that resolution.
-    if (needs_readback && readbacks_ == kReadbackCapacity) return {};
+    // Presentation owns an independent lease. An overflow loses recorder
+    // bytes and decoded evidence, not the ability to present the picture.
+    if (needs_readback && readbacks_ == kReadbackCapacity) return {true, false, false};
     if (needs_readback) ++readbacks_;
     const bool record = recorder_queued_ < kRecorderCapacity;
     if (record) ++recorder_queued_;

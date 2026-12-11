@@ -589,7 +589,7 @@ def monitor_measurement(app, hardware, analyze):
 
 def decode_recorded_ids(recording, log_path):
     command = ['ffmpeg', '-v', 'error', '-nostdin', '-i', str(recording),
-               '-map', '0:v:0', '-vf', 'crop=256:64:0:0,scale=32:8:flags=neighbor,format=gray',
+               '-map', '0:v:0', '-vf', mux_timing.MARKER_FILTER,
                '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1']
     with log_path.open('xb') as log:
         try:

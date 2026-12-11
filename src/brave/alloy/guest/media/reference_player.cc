@@ -6,10 +6,12 @@
 #include "brave/alloy/guest/media/reference_player_io.h"
 #include "brave/alloy/guest/media/reference_timeline.h"
 #include "brave/alloy/guest/media/reference_video_pipe.h"
+#include "brave/alloy/guest/media/reference_video_geometry.h"
 #include "brave/alloy/guest/media/reference_mux.h"
 #include "brave/alloy/guest/media/reference_audio_device.h"
 #include "brave/alloy/guest/media/reference_audio_rate.h"
 #include "brave/alloy/guest/media/reference_picture_admission.h"
+#include "brave/alloy/guest/media/reference_readback_order.h"
 #include "brave/alloy/guest/media/reference_wayland.h"
 #include <algorithm>
 #include <array>
@@ -27,6 +29,7 @@
 #include <pulse/error.h>
 #include <sstream>
 #include <spawn.h>
+#include <span>
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <thread>
@@ -161,7 +164,7 @@ class Player::State {
       started_ = true;
       playback_thread_ = std::thread([this] { Playback(); });
       renderer_thread_ = std::thread([this] { RenderWindow(); });
-      if (interactive_->local_page) readback_thread_ = std::thread([this] { Readback(); });
+      if (interactive_->local_page) readback_thread_ = std::thread([this] { InspectReadbacks(); });
       std::unique_lock lock(mutex_);
       cv_.wait(lock, [this] { return playback_prepared_ || failed_; });
       return playback_prepared_ && !failed_;
@@ -173,22 +176,13 @@ class Player::State {
     monitor_pcm_.open(root_ + "/monitor.f32", std::ios::binary);
     audio_.open(root_ + "/audio.f32", std::ios::binary);
     if (!presented_ || !recorded_ || !playback_ || !monitor_ || !monitor_pcm_ || !audio_) return false;
-    int pipe[2];
-    if (pipe2(pipe, O_CLOEXEC)) return false;
-    encoder_ = Spawn({"ffmpeg", "-hide_banner", "-nostdin", "-n", "-f", "matroska", "-i", "pipe:0",
-        "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "0", "-pix_fmt", "yuv420p",
-        "-fps_mode", "passthrough", "-enc_time_base", "1:1000000",
-        "-g", "60", "-threads", "8", root_ + "/video.mkv"}, pipe[0], root_ + "/encoder.log");
-    close(pipe[0]); video_pipe_ = pipe[1];
-    if (encoder_ < 0) { close(video_pipe_); video_pipe_ = -1; return false; }
-    const auto header = video_pipe::Header(1920, 1080);
-    if (!Write(video_pipe_, header.data(), header.size())) { close(video_pipe_); video_pipe_ = -1; Wait(encoder_); return false; }
     started_ = true;
     playback_thread_ = std::thread([this] { Playback(); });
     monitor_thread_ = std::thread([this] { Monitor(); });
     audio_thread_ = std::thread([this] { RecordAudio(); });
     renderer_thread_ = std::thread([this] { Render(); });
-    readback_thread_ = std::thread([this] { Readback(); });
+    readback_submit_thread_ = std::thread([this] { SubmitReadbacks(); });
+    readback_thread_ = std::thread([this] { CompleteReadbacks(); });
     recorder_thread_ = std::thread([this] { RecordVideo(); });
     // Player publishes this State only after Start returns. Do not admit PCM
     // while the native device is still starting: a blocking first device write
@@ -200,16 +194,19 @@ class Player::State {
   void Picture(const alloy::reference::Picture& picture) {
     if (!started_ || stopping_ || picture.frame->GetSurface()) return;
     if (!picture.HasReferenceTime()) { Fail("missing-frame-reference"); return; }
-    bool gap = false, identity_gap = false;
+    bool gap = false, readback_gap = false;
     {
       std::lock_guard lock(mutex_);
       if (stopping_) return;  // Readback may already have drained the queue.
       auto ready = std::make_shared<alloy::reference::Picture>(picture);
       PictureAdmission::Decision admission{true, false, false};
       if (!interactive_) {
-        admission = picture_admission_.AdmitPicture(!ready->pixels && ready->readback);
+        const bool needs_readback = !ready->pixels && ready->gpu_reader;
+        admission = picture_admission_.AdmitPicture(needs_readback);
         if (!admission.record) { ++video_gaps_; gap = true; }
-        identity_gap = !admission.display;
+        readback_gap = needs_readback && !admission.readback;
+        if (readback_gap && ready->identity)
+          ready->identity->Publish(",\"identity_missing\":true");
       }
       timing_document_ = picture.GetDocumentId(); timing_geometry_ = picture.GetGeneration();
       ready->ready_app_us = now_();
@@ -225,10 +222,10 @@ class Player::State {
         }
       }
       if (interactive_ && interactive_->local_page && ready->ready_app_us <= interactive_->inspect_until) {
-        if (ready->readback && readback_frames_.size() < 3) {
+        if (ready->gpu_reader && readback_frames_.size() < 3) {
           ready->click_marker = std::make_shared<std::atomic<uint64_t>>(0);
           readback_frames_.push_back({ready, nullptr});
-        } else if (!ready->readback) {
+        } else if (!ready->gpu_reader) {
           ready->click_marker = std::make_shared<std::atomic<uint64_t>>(ClickMarker(*ready));
         }
       }
@@ -247,7 +244,7 @@ class Player::State {
       if (admission.readback) readback_frames_.push_back({std::move(ready), std::move(slot)});
       else if (slot) record_frames_.Complete(slot, std::move(ready));
     }
-    if (gap) report_("recorder-gap", identity_gap ? ",\"kind\":\"video\",\"reason\":\"readback-capacity\"" :
+    if (gap) report_("recorder-gap", readback_gap ? ",\"kind\":\"video\",\"reason\":\"readback-capacity\"" :
         ",\"kind\":\"video\"");
     cv_.notify_all();
     window_.Wake();
@@ -309,7 +306,8 @@ class Player::State {
       return !failed_ && !output_lost_;
     }
     playback_thread_.join(); monitor_thread_.join(); audio_thread_.join();
-    renderer_thread_.join(); readback_thread_.join(); recorder_thread_.join();
+    renderer_thread_.join();
+    readback_submit_thread_.join(); readback_thread_.join(); recorder_thread_.join();
     WritePlaybackObservations();
     WriteAudioObservations();
     WriteLiveAudioSheds();
@@ -325,8 +323,7 @@ class Player::State {
           << observation.picture.Fields() << "}\n";
     }
     native_presentations_.clear();
-    close(video_pipe_); video_pipe_ = -1;
-    const bool encoded = Wait(encoder_); encoder_ = -1;
+    const bool encoded = FinishVideoEncoding();
     presented_.close(); recorded_.close();
     if (!ClosePlaybackEvidence(playback_)) Fail("playback-evidence-write");
     monitor_.close();
@@ -352,6 +349,7 @@ class Player::State {
              << ",\"playback_live_shed_frames\":" << playback_live_shed_frames_
              << ",\"playback_device_starts\":" << playback_device_starts_
               << ",\"display_retired_pictures\":" << display_retired_pictures_
+              << ",\"readback_peak_in_flight\":" << readback_peak_in_flight_
             << ",\"output_lost\":" << (output_lost_ ? "true" : "false")
            << ",\"failed\":" << (failed_ ? "true" : "false") << "}\n";
     started_ = false;
@@ -774,7 +772,7 @@ class Player::State {
         // Publishing this independently retained Picture is the virtual display
         // commit; copying that entire snapshot again adds no ownership or pixels.
         if (!front->pixels) {
-          auto pixels = std::make_shared<std::vector<uint8_t>>(front->GetByteSize());
+          auto pixels = std::make_shared<PixelStorage>(front->GetByteSize());
           if (front->ReadPixels(pixels->data(), pixels->size(), 0) != pixels->size()) { Fail("display-copy"); break; }
           auto owned = std::make_shared<alloy::reference::Picture>(*front);
           owned->pixels = std::move(pixels); front = std::move(owned);
@@ -820,7 +818,7 @@ class Player::State {
       }
       const bool direct_gpu = !front->pixels && front->frame->GetGpuBuffer();
       if (!front->pixels && !direct_gpu) {
-        auto pixels = std::make_shared<std::vector<uint8_t>>(front->GetByteSize());
+        auto pixels = std::make_shared<PixelStorage>(front->GetByteSize());
         if (front->ReadPixels(pixels->data(), pixels->size(), 0) != pixels->size()) {
           Fail("window-picture-copy"); return nullptr;
         }
@@ -931,25 +929,81 @@ class Player::State {
     }
     audio_done_ = true; cv_.notify_all();
   }
-  void Readback() {
+  void InspectReadbacks() {
     for (;;) {
       ReadbackJob job;
       {
         std::unique_lock lock(mutex_);
         cv_.wait(lock, [this] { return stopping_ || failed_ || !readback_frames_.empty(); });
         if (failed_ || (readback_frames_.empty() && stopping_)) break;
-        if (readback_frames_.empty()) continue;
         job = std::move(readback_frames_.front()); readback_frames_.pop_front();
       }
       auto snapshot = std::make_shared<alloy::reference::Picture>(*job.picture);
-      snapshot->pixels = snapshot->readback(snapshot->frame);
-      snapshot->readback_ready_app_us = now_();
-      if (interactive_) {
-        job.picture->click_marker->store(snapshot->pixels ? ClickMarker(*snapshot) : 1);
-        window_.Wake();
-        continue;
+      snapshot->pixels = snapshot->gpu_reader->Read(snapshot->frame);
+      job.picture->click_marker->store(snapshot->pixels ? ClickMarker(*snapshot) : 1);
+      window_.Wake();
+    }
+  }
+
+  void SubmitReadbacks() {
+    for (;;) {
+      ReadbackJob job;
+      size_t slot;
+      {
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock, [this] {
+          return failed_ || (stopping_ && readback_frames_.empty()) ||
+              (!readback_frames_.empty() && readback_slots_.CanReserve());
+        });
+        if (failed_ || (stopping_ && readback_frames_.empty())) break;
+        slot = *readback_slots_.Reserve();
+        job = std::move(readback_frames_.front()); readback_frames_.pop_front();
       }
-      if (!snapshot->pixels) { Fail(job.recorder_slot ? "recorder-gpu-readback" : "identity-gpu-readback"); break; }
+      auto pending = job.picture->gpu_reader->Submit(job.picture->frame, slot);
+      const bool submitted = bool(pending);
+      {
+        std::lock_guard lock(mutex_);
+        if (submitted)
+          readback_peak_in_flight_ = std::max(readback_peak_in_flight_, readback_slots_.InFlight());
+        submitted_readbacks_.push_back({std::move(job), std::move(pending)});
+      }
+      cv_.notify_all();
+      // Let the completion lane report the error in ingress order.
+      if (!submitted) break;
+    }
+    { std::lock_guard lock(mutex_); readback_submit_done_ = true; }
+    cv_.notify_all();
+  }
+
+  void CompleteReadbacks() {
+    for (;;) {
+      SubmittedReadback submitted;
+      {
+        std::unique_lock lock(mutex_);
+        cv_.wait(lock, [this] { return failed_ || readback_submit_done_ || !submitted_readbacks_.empty(); });
+        if (failed_ || submitted_readbacks_.empty()) break;
+        submitted = std::move(submitted_readbacks_.front()); submitted_readbacks_.pop_front();
+      }
+      auto& job = submitted.job;
+      auto snapshot = std::make_shared<alloy::reference::Picture>(*job.picture);
+      if (submitted.pending) {
+        auto completed = submitted.pending->Complete();
+        snapshot->pixels = std::move(completed.pixels);
+        snapshot->readback_timing = completed.timing;
+      }
+      snapshot->readback_ready_app_us = now_();
+      if (!snapshot->pixels) {
+        Fail(job.recorder_slot ? "recorder-gpu-readback" : "identity-gpu-readback");
+        break;
+      }
+      submitted.pending.reset();
+      {
+        // CPU END completed. Let GPU submit reuse the slot while this lane
+        // publishes identity; neither action releases a recorder credit.
+        std::lock_guard lock(mutex_);
+        readback_slots_.ReleaseOldest();
+      }
+      cv_.notify_all();
       if (snapshot->on_readback) snapshot->on_readback(*snapshot);
       // Encoder backlog retains only CPU bytes/metadata, not engine GPU slots.
       snapshot->ReleaseFrameAfterReadback();
@@ -964,9 +1018,24 @@ class Player::State {
     { std::lock_guard lock(mutex_); readback_done_ = true; }
     cv_.notify_all();
   }
+
+  static void WriteReadbackTiming(std::ostream& out, const std::optional<ReadbackTiming>& timing) {
+    if (!timing) return;
+    out << ",\"readback\":{\"staging\":\"" << (timing->cached_xe ? "xe-wb" : "gbm-linear")
+        << "\",\"staging_recreated\":" << (timing->staging_recreated ? "true" : "false")
+        << ",\"destination_reprovisioned\":" << (timing->destination_reprovisioned ? "true" : "false")
+        << ",\"setup_us\":" << timing->setup_us << ",\"staging_setup_us\":" << timing->staging_setup_us
+        << ",\"acquire_us\":" << timing->acquire_us
+        << ",\"blit_us\":" << timing->blit_us << ",\"register_us\":" << timing->register_us
+        << ",\"release_wait_us\":" << timing->release_wait_us << ",\"begin_cpu_us\":" << timing->begin_cpu_us
+        << ",\"destination_setup_us\":" << timing->destination_setup_us
+        << ",\"destination_us\":" << timing->destination_us << ",\"copy_us\":" << timing->copy_us
+        << ",\"end_cpu_us\":" << timing->end_cpu_us
+        << ",\"total_us\":" << timing->total_us << '}';
+  }
   void RecordVideo() {
     std::shared_ptr<const alloy::reference::Picture> current;
-    std::vector<uint8_t> canvas(1920 * 1080 * 4, 0);
+    std::vector<uint8_t> packed;
     PictureAdmissionTimeline timeline;
     for (;;) {
       uint64_t wanted = 0;
@@ -982,43 +1051,110 @@ class Player::State {
       uint64_t pts = 0;
       if (!timeline.Accept(*current, &pts)) { Fail("recorder-nonmonotonic-picture-admission"); break; }
       video_base_ = timeline.origin_us();
-      PictureCode code{};
-      const std::vector<uint8_t>* encoded_pixels = &canvas;
-      if (current) {
-        const int width = current->GetWidth(), height = current->GetHeight();
-        const size_t stride = current->GetStride();
-        if (width == 1920 && height == 1080 && stride == 1920 * 4) {
-          if (current->pixels && current->pixels->size() == canvas.size()) encoded_pixels = current->pixels.get();
-          else if (current->ReadPixels(canvas.data(), canvas.size(), 0) != canvas.size()) { Fail("recorder-video-copy"); break; }
-        } else {
-          std::vector<uint8_t> pixels(current->GetByteSize());
-          if (current->ReadPixels(pixels.data(), pixels.size(), 0) != pixels.size()) { Fail("recorder-video-copy"); break; }
-          for (int y = 0; y < 1080; ++y) for (int x = 0; x < 1920; ++x) {
-            const auto src = stride * (y * height / 1080) + (x * width / 1920) * 4;
-            memcpy(canvas.data() + (size_t(y) * 1920 + x) * 4, pixels.data() + src, 4);
-          }
-        }
-        code = Inspect(1920, 1080, 1920 * 4, [encoded_pixels](void* out, size_t bytes, size_t offset) {
-          if (offset + bytes > encoded_pixels->size()) return size_t{0};
-          memcpy(out, encoded_pixels->data() + offset, bytes); return bytes;
-        });
+      const size_t stride = current->GetStride();
+      const auto size = NativeRecordingSize(current->GetWidth(), current->GetHeight(), stride);
+      if (!size) { Fail("recorder-video-geometry"); break; }
+      const auto encoded_pixels = PackPicture(*current, *size, packed);
+      if (encoded_pixels.empty()) { Fail("recorder-video-copy"); break; }
+      const auto code = Inspect(*current);
+      if (video_geometry_.NeedsSegment(*size) && !StartVideoSegment(*size, pts)) {
+        Fail("encoder-start"); break;
       }
       auto delay = recorder_delay_.load();
       if (delay) std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-      const auto prefix = video_pipe::PicturePrefix(pts, encoded_pixels->size());
+      const auto prefix = video_pipe::PicturePrefix(video_geometry_.SegmentPts(pts), encoded_pixels.size());
       if (!Write(video_pipe_, prefix.data(), prefix.size()) ||
-          !Write(video_pipe_, encoded_pixels->data(), encoded_pixels->size())) { Fail("encoder-pipe"); break; }
+          !Write(video_pipe_, encoded_pixels.data(), encoded_pixels.size())) { Fail("encoder-pipe"); break; }
       recorded_ << "{\"index\":" << video_frames_ << ",\"target_ref_us\":" << wanted
-                  << ",\"reference_us\":" << (current ? current->GetReferenceTimeUs() : 0)
-                  << ",\"ready_app_us\":" << (current ? current->ready_app_us : 0)
-                  << ",\"readback_ready_app_us\":" << (current ? current->readback_ready_app_us : 0)
+                  << ",\"reference_us\":" << current->GetReferenceTimeUs()
+                  << ",\"ready_app_us\":" << current->ready_app_us
+                  << ",\"readback_ready_app_us\":" << current->readback_ready_app_us
                  << ",\"pts_us\":" << pts
-                << ",\"generation\":" << (current ? current->GetGeneration() : 0)
+                << ",\"generation\":" << current->GetGeneration()
+                << ",\"width\":" << size->width << ",\"height\":" << size->height
                 << ",\"numbered\":" << (code.valid ? "true" : "false") << ",\"number\":" << code.number
                 << ",\"content_hash\":" << code.content_hash
-                << ",\"flash\":" << (code.flash ? "true" : "false") << "}\n";
+                << ",\"flash\":" << (code.flash ? "true" : "false");
+      WriteReadbackTiming(recorded_, current->readback_timing);
+      recorded_ << "}\n";
       ++video_frames_;
     }
+  }
+
+  static std::span<const uint8_t> PackPicture(const alloy::reference::Picture& picture,
+                                             RecordingSize size, std::vector<uint8_t>& packed) {
+    if (picture.pixels) {
+      if (picture.pixels->size() != size.Bytes()) return {};
+      return {picture.pixels->data(), picture.pixels->size()};
+    }
+    packed.resize(size.Bytes());
+    if (picture.GetStride() == size.RowBytes()) {
+      if (picture.ReadPixels(packed.data(), packed.size(), 0) != packed.size()) return {};
+    } else {
+      for (int y = 0; y < size.height; ++y) {
+        if (picture.ReadPixels(packed.data() + y * size.RowBytes(), size.RowBytes(),
+                              y * picture.GetStride()) != size.RowBytes()) return {};
+      }
+    }
+    return packed;
+  }
+
+  void CloseVideoPipe() {
+    if (video_pipe_ >= 0) { close(video_pipe_); video_pipe_ = -1; }
+  }
+
+  bool StartVideoSegment(RecordingSize size, uint64_t pts_us) {
+    CloseVideoPipe();
+    // Let the previous encoder drain while the new one starts. Bound the
+    // number of live children on rapid successive changes; only this worker
+    // can wait, never playback or SDK dispatch.
+    if (encoders_.size() == 2) {
+      const bool ok = Wait(encoders_.front());
+      encoders_.pop_front();
+      if (!ok) return false;
+    }
+    int pipe[2];
+    if (pipe2(pipe, O_CLOEXEC)) return false;
+    const auto suffix = std::to_string(video_segments_.size());
+    const auto file = "video-part-" + suffix + ".mkv";
+    const auto log = video_segments_.empty() ? "encoder.log" : "encoder-" + suffix + ".log";
+    const auto encoder = Spawn({"ffmpeg", "-hide_banner", "-nostdin", "-n", "-copyts", "-f", "matroska", "-i", "pipe:0",
+        "-an", "-c:v", "libx264rgb", "-preset", "ultrafast", "-crf", "0", "-pix_fmt", "bgr0",
+        "-x264-params", "repeat-headers=1", "-fps_mode", "passthrough", "-enc_time_base", "1:1000000",
+        "-g", "60", "-threads", "8", root_ + "/" + file}, pipe[0], root_ + "/" + log);
+    close(pipe[0]); video_pipe_ = pipe[1];
+    if (encoder < 0) { CloseVideoPipe(); return false; }
+    encoders_.push_back(encoder);
+    video_geometry_.BeginSegment(size, pts_us);
+    video_segments_.push_back({file, video_geometry_.base_us()});
+    const auto header = video_pipe::Header(size.width, size.height);
+    return Write(video_pipe_, header.data(), header.size());
+  }
+
+  bool FinishVideoEncoding() {
+    CloseVideoPipe();
+    bool ok = !video_segments_.empty();
+    for (const auto encoder : encoders_) if (!Wait(encoder)) ok = false;
+    encoders_.clear();
+    if (!ok || failed_) return false;
+    if (video_segments_.size() == 1)
+      return rename((root_ + "/" + video_segments_[0].file).c_str(), (root_ + "/video.mkv").c_str()) == 0;
+    const std::string path = root_ + "/video-parts.ffconcat";
+    std::ofstream list(path);
+    list << "ffconcat version 1.0\n";
+    for (size_t i = 0; i < video_segments_.size(); ++i) {
+      const auto& part = video_segments_[i];
+      list << "file " << part.file << "\ninpoint 0\n";
+      if (i + 1 < video_segments_.size())
+        list << "duration " << video_segments_[i + 1].base_us - part.base_us << "us\n";
+    }
+    list.close();
+    if (!list) return false;
+    const bool joined = Wait(Spawn({"ffmpeg", "-hide_banner", "-nostdin", "-n", "-copyts",
+        "-f", "concat", "-safe", "1", "-i", path, "-c:v", "copy", root_ + "/video.mkv"},
+        -1, root_ + "/video-concat.log"));
+    if (joined) for (const auto& part : video_segments_) unlink((root_ + "/" + part.file).c_str());
+    return joined;
   }
   std::atomic<bool> started_{false};
   std::atomic<bool> stopping_{false}, failed_{false}, playback_done_{false}, audio_done_{false};
@@ -1035,7 +1171,10 @@ class Player::State {
   WaylandWindow::Resize resize_;
   uint64_t timing_epoch_ = 1, timing_document_ = 0, timing_geometry_ = 0, clock_generation_ = 0;
   int video_pipe_ = -1;
-  pid_t encoder_ = -1;
+  std::deque<pid_t> encoders_;
+  RecordingGeometry video_geometry_;
+  struct VideoSegment { std::string file; uint64_t base_us; };
+  std::vector<VideoSegment> video_segments_;
   bool clock_ready_ = false, source_stopped_ = false;
   uint64_t source_state_epoch_ = 0;
   bool playback_prepared_ = false, monitor_prepared_ = false;
@@ -1080,13 +1219,21 @@ class Player::State {
     RecorderPictureQueue<alloy::reference::Picture>::Slot recorder_slot;
   };
   std::deque<ReadbackJob> readback_frames_;
+  struct SubmittedReadback {
+    ReadbackJob job;
+    std::shared_ptr<GpuReader::PendingReadback> pending;
+  };
+  std::deque<SubmittedReadback> submitted_readbacks_;
+  ReadbackSlots readback_slots_;
+  size_t readback_peak_in_flight_ = 0;
   PictureAdmission picture_admission_;
-  bool readback_done_ = false;
+  bool readback_submit_done_ = false, readback_done_ = false;
   struct PlayPacket { CefRefPtr<AlloyGuestAudioPacket> packet; uint64_t arrival_us; };
   std::deque<PlayPacket> play_audio_;
   std::deque<CefRefPtr<AlloyGuestAudioPacket>> record_audio_;
   std::ofstream presented_, recorded_, playback_, monitor_, monitor_pcm_, audio_;
-  std::thread playback_thread_, monitor_thread_, audio_thread_, renderer_thread_, readback_thread_, recorder_thread_;
+  std::thread playback_thread_, monitor_thread_, audio_thread_, renderer_thread_;
+  std::thread readback_submit_thread_, readback_thread_, recorder_thread_;
 };
 Player::Player() : failed_gpu_(std::make_unique<WindowGpuRetirements>()) {}
 Player::~Player() = default;

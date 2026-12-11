@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <utility>
 #include <vector>
+#include "brave/alloy/guest/media/reference_pixels.h"
 #include "brave/alloy/guest/media/reference_window_geometry.h"
 namespace alloy::reference {
 class ClipboardRequests;
@@ -43,7 +44,7 @@ class WindowGpuRetirements {
 // App-only native display consumer. No guest, audio or recorder ownership.
 struct WindowPicture {
   std::optional<WindowGeometry> geometry;
-  std::shared_ptr<const std::vector<uint8_t>> pixels;
+  std::shared_ptr<const PixelStorage> pixels;
   std::shared_ptr<const WindowGpuPicture> gpu;
   int width = 0, height = 0;
   size_t stride = 0;

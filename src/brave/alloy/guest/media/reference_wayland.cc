@@ -189,7 +189,7 @@ class WaylandWindow::State {
     size_t bytes = 0;
     int width = 0, height = 0;
     bool busy = false;
-    std::shared_ptr<const std::vector<uint8_t>> source;
+    std::shared_ptr<const PixelStorage> source;
     std::shared_ptr<const WindowGpuPicture> gpu;
     uint64_t reference = 0;
   };
@@ -944,7 +944,7 @@ class WaylandWindow::State {
   int source_width_ = 0;
   int submitted_width_ = 0, submitted_height_ = 0;
   std::vector<size_t> columns_;
-  std::shared_ptr<const std::vector<uint8_t>> submitted_pixels_;
+  std::shared_ptr<const PixelStorage> submitted_pixels_;
   std::shared_ptr<const WindowGpuPicture> submitted_gpu_;
   std::shared_ptr<const WindowPicture> prepared_picture_;
   std::shared_ptr<const WindowPicture> submitted_picture_;

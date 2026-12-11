@@ -138,8 +138,11 @@ advice to reduce desktop load, not a test prerequisite.
 This does not change the server's default device,
 volume, profile or routing for other applications. `hardware.json` records its
 name, card, active profile, sample specification and reported latency.
-Recording uses independent
-references/queues, an app-owned FFmpeg encoder, audio file and final muxer.
+Recording uses independent references/queues, an app-owned FFmpeg encoder,
+audio file and final muxer. The lossless RGB encoder keeps every picture at
+native dimensions, including odd widths and heights. A geometry change starts
+a new video segment; its millisecond-aligned base preserves each picture's
+app-admission PTS when FFmpeg joins the segments without re-encoding.
 The recorded audio is source PCM, not the playback sink monitor. Only the live
 audio observation uses that monitor. Final muxing stream-copies both encoded
 video and float PCM with their app-admission offsets; it never re-encodes PCM
@@ -196,10 +199,16 @@ not a clamped or excluded observation. The latest picture is
 repainted even without a new source picture so source inactivity cannot conceal
 callback suppression. Independent recorder readback and encoding workers share
 the unchanged eight queued recorder credits plus the active encoder. Readback
-publishes decoded identity, then releases its engine frame; encoder backlog
-holds only CPU bytes and metadata. Final presentation rows resolve that identity
-after recorder drain, retaining the original actual feedback timestamp. Missing
-identity or recorder overload remains a failure.
+uses two reusable staging slots and copies packed BGRA into a bounded CPU
+destination pool allocated when the readback geometry changes. Each destination
+stays immutable until the last recorder or snapshot reader releases it. Copy
+and buffer setup are timed separately in `recorded.jsonl`. Readback publishes
+decoded identity, then releases its engine frame; encoder backlog holds only
+CPU bytes and metadata. Final presentation rows resolve that identity after
+recorder drain, retaining the actual feedback timestamp. When
+all readback slots are occupied, the recorder logs a gap and identifies the
+affected presentation as missing identity, without stalling native presentation.
+Recorder gaps still fail normal recording acceptance.
 
 wp_presentation feedback owns a unique surface-commit ID and immutable picture
 identity. Only actual presented feedback supplies native presented.jsonl times;
@@ -260,8 +269,14 @@ duration.
 
 With `--gpu-adapter <render-node>`, the test app
 imports the public dma-buf lease through system EGL/GBM, checks the adapter,
-waits its acquire sync_file and registers a real release sync_file. An explicit
-app-owned readback creates immutable BGRA snapshot bytes shared by the virtual
+waits its acquire sync_file, blits at native size into a reusable app-owned
+linear DMA-BUF and registers a real release sync_file. On supported Xe nodes
+the staging buffers use CPU-cached system memory with 64-byte-aligned rows;
+other nodes use ordinary linear GBM buffers. Two recorder slots let the next
+blit run while the FIFO completion worker waits for the earlier fence and
+copies its mapped rows within a DMA-BUF CPU read access interval. This needs
+no GPU-wide finish. Recorder rows include staging kind and per-stage timing.
+The immutable BGRA bytes are shared by the virtual
 display and encoder, which keep independent frame references. This reference
 consumer's readback cost is not a zero-copy presentation claim; the SDK's GPU
 ReadPixels still returns zero. Retained-GPU checks reimport and reread actual

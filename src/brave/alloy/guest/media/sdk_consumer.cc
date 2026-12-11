@@ -194,7 +194,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     }
     if (gpu && wayland_window_ && player_started_) {
       picture.identity = std::make_shared<alloy::reference::PictureIdentity>();
-      picture.readback = [this](CefRefPtr<AlloyGuestFrame> value) { return gpu_reader_->Read(value); };
+      picture.gpu_reader = gpu_reader_.get();
       picture.on_readback = [this](const alloy::reference::Picture& value) { Observed(value); };
       if (!interactive_) Event("frame-arrival", ",\"document\":" + std::to_string(frame->GetDocumentId()) +
           ",\"generation\":" + std::to_string(frame->GetGeneration()) +
@@ -483,6 +483,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     { std::unique_lock lock(mutex_); cv_.wait(lock, [this] { return closed_; }); ok = !failed_; }
     if (player_started_) ok = player_.Finish() && ok;
     player_.OnSessionClosed();
+    if (gpu_reader_) gpu_reader_->OnSessionClosed();
     return ok;
   }
  private:

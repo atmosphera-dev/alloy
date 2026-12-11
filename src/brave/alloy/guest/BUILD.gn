@@ -255,6 +255,8 @@ executable("alloy_guest_stream_consumer") {
 
 executable("alloy_guest_media_consumer") {
   testonly = true
+  # The pinned minigbm Xe UAPI includes drm.h by its basename.
+  include_dirs = [ "//third_party/libdrm/src/include/drm" ]
   sources = [ "media/sdk_consumer.cc", "media/reference_player.cc", "media/reference_player.h",
                "media/reference_timeline.h", "media/reference_picture.h", "media/reference_picture.cc",
                "media/reference_audio_device.h", "media/reference_video_pipe.h", "media/reference_mux.h",

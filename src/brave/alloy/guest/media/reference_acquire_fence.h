@@ -12,7 +12,7 @@ inline bool WaitForReadbackAcquireFence(int fd, decltype(&poll) wait = poll) {
   pollfd fence{fd, POLLIN, 0};
   int observed;
   do { observed = wait(&fence, 1, 1000); } while (observed < 0 && errno == EINTR);
-  return observed == 1 && (fence.revents & POLLIN);
+  return observed == 1 && (fence.revents & POLLIN) && !(fence.revents & (POLLERR | POLLNVAL));
 }
 }  // namespace alloy::reference
 

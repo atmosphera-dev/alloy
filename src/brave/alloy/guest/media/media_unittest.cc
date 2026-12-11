@@ -10,6 +10,9 @@
 #include "brave/alloy/guest/media/reference_player_io.h"
 #include "brave/alloy/guest/media/reference_pulse_wait.h"
 #include "brave/alloy/guest/media/reference_acquire_fence.h"
+#include "brave/alloy/guest/media/reference_readback_destination.h"
+#include "brave/alloy/guest/media/reference_readback_order.h"
+#include "brave/alloy/guest/media/reference_video_geometry.h"
 #include "brave/alloy/guest/media/reference_time_bridge.h"
 #include "brave/alloy/guest/media/session_clock.h"
 #include "brave/alloy/guest/media/reference_timeline.h"
@@ -210,7 +213,7 @@ TEST(GuestReferencePicture, NativeReadbackLeaseBoundIncludesWorkInFlight) {
   // A free encoder slot does not make room for a native lease.
   admission.RecorderDequeued();
   const auto full = admission.AdmitPicture(true);
-  EXPECT_FALSE(full.display);
+  EXPECT_TRUE(full.display);
   EXPECT_FALSE(full.readback);
   EXPECT_FALSE(full.record);
   admission.ReadbackFinished();
@@ -218,6 +221,169 @@ TEST(GuestReferencePicture, NativeReadbackLeaseBoundIncludesWorkInFlight) {
   EXPECT_TRUE(recovered.display);
   EXPECT_TRUE(recovered.readback);
   EXPECT_TRUE(recovered.record);
+}
+
+enum class ReadbackStep { kAcquire, kBlit, kRegister, kQuarantine, kWait, kBegin, kCopy, kEnd };
+struct TestReadback {
+  using Step = ReadbackStep;
+  std::vector<Step> calls;
+  std::optional<Step> fail;
+  bool Call(Step step) { calls.push_back(step); return step != fail; }
+  bool WaitAcquire() { return Call(Step::kAcquire); }
+  bool Blit() { return Call(Step::kBlit); }
+  bool ExportAndRegisterFence() { return Call(Step::kRegister); }
+  void QuarantineSource() { Call(Step::kQuarantine); }
+  bool WaitRelease() { return Call(Step::kWait); }
+  bool BeginCpuRead() { return Call(Step::kBegin); }
+  bool CopyRows() { return Call(Step::kCopy); }
+  bool EndCpuRead() { return Call(Step::kEnd); }
+};
+
+TEST(GuestReferencePicture, ReadbackOrdersGpuAndCpuOwnership) {
+  using S = ReadbackStep;
+  const std::vector<S> success{S::kAcquire, S::kBlit, S::kRegister, S::kWait, S::kBegin, S::kCopy, S::kEnd};
+  TestReadback readback;
+  const auto submitted = reference::SubmitReadbackInOrder(readback);
+  EXPECT_EQ(readback.calls, (std::vector<S>{S::kAcquire, S::kBlit, S::kRegister}));
+  TestReadback next;
+  const auto second = reference::SubmitReadbackInOrder(next);
+  EXPECT_EQ(next.calls, readback.calls);
+  EXPECT_TRUE(reference::CompleteReadbackInOrder(readback, submitted));
+  EXPECT_TRUE(reference::CompleteReadbackInOrder(next, second));
+  EXPECT_EQ(readback.calls, success);
+  auto check = [](S fail, std::vector<S> expected) {
+    TestReadback readback;
+    readback.fail = fail;
+    const auto submitted = reference::SubmitReadbackInOrder(readback);
+    EXPECT_FALSE(reference::CompleteReadbackInOrder(readback, submitted));
+    EXPECT_EQ(readback.calls, expected);
+  };
+  check(S::kAcquire, {S::kAcquire});
+  check(S::kBlit, {S::kAcquire, S::kBlit, S::kRegister, S::kWait});
+  check(S::kRegister, {S::kAcquire, S::kBlit, S::kRegister, S::kQuarantine});
+  check(S::kWait, {S::kAcquire, S::kBlit, S::kRegister, S::kWait});
+  check(S::kBegin, {S::kAcquire, S::kBlit, S::kRegister, S::kWait, S::kBegin});
+  check(S::kCopy, success);
+  check(S::kEnd, success);
+}
+
+TEST(GuestReferencePicture, ReadbackSlotsRemainReservedThroughFifoCompletion) {
+  reference::ReadbackSlots slots;
+  const auto first = slots.Reserve();
+  const auto second = slots.Reserve();
+  ASSERT_TRUE(first && second);
+  EXPECT_NE(first, second);
+  EXPECT_FALSE(slots.Reserve());
+  EXPECT_EQ(first, slots.ReleaseOldest());
+  EXPECT_EQ(first, slots.Reserve());
+  EXPECT_EQ(second, slots.ReleaseOldest());
+  EXPECT_EQ(first, slots.ReleaseOldest());
+  EXPECT_FALSE(slots.ReleaseOldest());
+}
+
+TEST(GuestReferencePicture, DestinationSlotWaitsForLastImmutableOwner) {
+  using Pool = reference::ReadbackDestinations<1>;
+  Pool pool;
+  ASSERT_TRUE(pool.SetGeometry(1, 2));
+  auto producer = std::make_shared<Pool::Lease>(pool.Take());
+  ASSERT_TRUE(*producer);
+  const uint8_t first[]{1, 2, 3, 4, 222, 5, 6, 7, 8, 222};
+  producer->CopyRows(first, 5);
+  auto encoder = std::shared_ptr<const reference::PixelStorage>(producer, &producer->pixels());
+  auto snapshot = encoder;
+  producer.reset();
+  encoder.reset();
+  EXPECT_FALSE(pool.Take());
+  EXPECT_EQ((std::vector<uint8_t>{1, 2, 3, 4, 5, 6, 7, 8}),
+            std::vector<uint8_t>(snapshot->data(), snapshot->data() + snapshot->size()));
+  const auto* address = snapshot->data();
+  snapshot.reset();
+  auto next = pool.Take();
+  ASSERT_TRUE(next);
+  EXPECT_EQ(address, next.pixels().data());
+}
+
+TEST(GuestReferencePicture, DestinationResizeDoesNotChangeLeasedPixels) {
+  using Pool = reference::ReadbackDestinations<2>;
+  auto pool = std::make_unique<Pool>();
+  ASSERT_TRUE(pool->SetGeometry(1, 1));
+  auto previous = pool->Take();
+  ASSERT_TRUE(previous);
+  const uint8_t first[]{1, 2, 3, 4};
+  previous.CopyRows(first, 4);
+  ASSERT_TRUE(pool->SetGeometry(3, 1));
+  auto resized = pool->Take();
+  ASSERT_TRUE(resized);
+  const uint8_t second[]{11, 12, 13, 14, 21, 22, 23, 24, 31, 32, 33, 34};
+  resized.CopyRows(second, 12);
+  auto another = pool->Take();
+  ASSERT_TRUE(another);
+  EXPECT_EQ(12u, another.pixels().size());
+  pool.reset();
+  EXPECT_EQ(std::vector<uint8_t>(std::begin(first), std::end(first)),
+            std::vector<uint8_t>(previous.pixels().data(), previous.pixels().data() + previous.pixels().size()));
+  EXPECT_EQ(std::vector<uint8_t>(std::begin(second), std::end(second)),
+            std::vector<uint8_t>(resized.pixels().data(), resized.pixels().data() + resized.pixels().size()));
+}
+
+struct CountingPixelStorage : reference::PixelStorage {
+  explicit CountingPixelStorage(size_t size) : PixelStorage(size) { ++allocations; }
+  inline static size_t allocations = 0;
+};
+
+TEST(GuestReferencePicture, DestinationCheckoutDoesNotAllocateAtStableGeometry) {
+  reference::ReadbackDestinations<3, CountingPixelStorage> pool;
+  CountingPixelStorage::allocations = 0;
+  EXPECT_FALSE(pool.Take());
+  ASSERT_TRUE(pool.SetGeometry(3, 2));
+  EXPECT_EQ(3u, CountingPixelStorage::allocations);
+  EXPECT_FALSE(pool.SetGeometry(3, 2));
+  auto first = pool.Take();
+  auto second = pool.Take();
+  auto third = pool.Take();
+  ASSERT_TRUE(first && second && third);
+  EXPECT_FALSE(pool.Take());
+  const auto* address = second.pixels().data();
+  second = {};
+  auto reused = pool.Take();
+  ASSERT_TRUE(reused);
+  EXPECT_EQ(address, reused.pixels().data());
+  EXPECT_EQ(3u, CountingPixelStorage::allocations);
+}
+
+TEST(GuestReferencePicture, CachedReadbackLayoutAlignsOddRowsAndAllocation) {
+  const auto odd = reference::CachedReadbackLayout(1689, 1387, 65536);
+  const auto even = reference::CachedReadbackLayout(1920, 1080, 4096);
+  ASSERT_TRUE(odd && even);
+  EXPECT_EQ(6784u, odd->pitch);
+  EXPECT_EQ(144u * 65536u, odd->extent);
+  EXPECT_EQ(7680u, even->pitch);
+  EXPECT_EQ(2025u * 4096u, even->extent);
+  EXPECT_FALSE(reference::CachedReadbackLayout(0, 1080, 4096));
+  EXPECT_FALSE(reference::CachedReadbackLayout(1920, 1080, 0));
+  EXPECT_FALSE(reference::CachedReadbackLayout(1920, 1080, 3));
+  EXPECT_FALSE(reference::CachedReadbackLayout(INT32_MAX, 1080, 4096));
+}
+
+TEST(GuestReferencePicture, RecordingSelectsNativeGeometryAndPreservesSegmentTick) {
+  const auto odd = reference::NativeRecordingSize(1689, 1387, 6784);
+  const auto resized = reference::NativeRecordingSize(1920, 1080, 7680);
+  ASSERT_TRUE(odd && resized);
+  EXPECT_EQ(odd->RowBytes(), 6756u);
+  EXPECT_EQ(odd->Bytes(), 1689u * 1387u * 4u);
+  EXPECT_FALSE(reference::NativeRecordingSize(1689, 1387, 6755));
+  EXPECT_FALSE(reference::NativeRecordingSize(0, 1387, 6756));
+  EXPECT_FALSE(reference::NativeRecordingSize(32768, 32768, 32768 * 4));
+  reference::RecordingGeometry geometry;
+  EXPECT_TRUE(geometry.NeedsSegment(*odd));
+  geometry.BeginSegment(*odd, 0);
+  EXPECT_FALSE(geometry.NeedsSegment(*odd));
+  EXPECT_TRUE(geometry.NeedsSegment(*resized));
+  geometry.BeginSegment(*resized, 166799);
+  EXPECT_EQ(geometry.base_us(), 166000u);
+  EXPECT_EQ(geometry.SegmentPts(166799), 799u);
+  EXPECT_EQ(geometry.SegmentPts(183567), 17567u);
+  EXPECT_TRUE(geometry.NeedsSegment(*odd));
 }
 
 TEST(GuestReferencePulse, ShutdownWakesBlockedWriteWait) {

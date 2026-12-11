@@ -157,7 +157,7 @@ def recording(root, allow_partial=False, *, require_numbered_flash=False, number
         '-of', 'json', str(root / 'recording.mkv')], timeout=30))
     audio_origin = float(audio_timing['streams'][0]['start_time'])
     raw = subprocess.check_output(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(root / 'recording.mkv'),
-        '-map', '0:v:0', '-vf', 'crop=256:64:0:0,scale=32:8:flags=neighbor,format=gray',
+        '-map', '0:v:0', '-vf', mux_timing.MARKER_FILTER,
         '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1'], timeout=1800)
     assert len(raw) % 256 == 0
     assert len(video_times) == len(raw) // 256, 'decoded pixels/PTS count differs'

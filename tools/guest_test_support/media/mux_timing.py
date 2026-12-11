@@ -3,6 +3,11 @@
 """Verify the reference recorder's encoder and stream-copy timestamp rescaling."""
 from fractions import Fraction
 
+# Decode only the fixture's top-left marker grid in source-relative
+# coordinates. The recorder keeps the entire native-size picture unchanged.
+MARKER_FILTER = ('crop=ceil(iw*256/1920):ceil(ih*64/1080):0:0:exact=1,'
+                 'scale=32:8:flags=neighbor,format=gray')
+
 
 def rescale(ticks, source, destination):
     """FFmpeg av_rescale_q: nearest tick, half ties away from zero."""

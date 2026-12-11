@@ -508,7 +508,8 @@ class Player::State {
       std::vector<CefRefPtr<AlloyGuestAudioPacket>> retired;
       bool silence = false, live = false, reset = false;
       uint64_t arrival = 0, dequeued = 0;
-      size_t queued_packets = 0, skip_frames = 0, ready_frames = 0;
+      size_t queued_packets = 0, skip_frames = 0;
+      std::optional<int64_t> session_offset;
       bool shed = false;
       {
         std::unique_lock lock(mutex_);
@@ -524,16 +525,16 @@ class Player::State {
           reset = !same_lifetime || !live;
           if (reset) backlog.Reset();
           if (live) {
-            ready_frames = LiveAudioDepth(head->GetGeneration());
+            const size_t ready_frames = LiveAudioDepth(head->GetGeneration());
             const size_t excess = backlog.Excess(ready_frames, last_written_frames);
             if (excess && submitted_tail) {
               skip_frames = ShedLiveAudio(ready_frames, excess, generation, retired);
-              ready_frames -= excess;
               splice.Begin(*submitted_tail);
               shed = true;
             }
           }
           source_epoch = source_state_epoch_;
+          if (clock_ready_) session_offset = offset_;
           packet = play_audio_.front().packet; arrival = play_audio_.front().arrival_us;
           play_audio_.pop_front(); queued_packets = play_audio_.size(); dequeued = now_();
         }
@@ -566,17 +567,20 @@ class Player::State {
         if (observation.live_underflow) {
           if (shed) live_audio_sheds_.back().underflow = observation.live_underflow;
           device->CompleteLiveUnderflow(observation.live_underflow->index);
+          rate.Relock();
         }
       }
       if (failed_ || output_lost_) break;
-      std::vector<float> converted;
+      LiveAudioRate::Resampled converted;
       if (live) {
-        const double step = rate.MatchDepth(ready_frames - std::min(ready_frames, source_frames));
+        const double step = session_offset && before && before->playing ?
+            rate.MatchPlayout(before->position_us * LiveAudioRate::kFramesPerUs, before->app_us, *session_offset) : 1;
         converted = rate.Convert(std::span<const float>(pcm, count), step);
-        if (!converted.empty()) {
-          pcm = converted.data(); count = converted.size();
+        if (!converted.pcm.empty()) {
+          pcm = converted.pcm.data(); count = converted.pcm.size();
         } else {
           rate.Reset();  // Do not consume a one-frame packet without writing it.
+          converted = {};  // The submitted fallback is the unchanged PCM.
         }
         splice.Apply(pcm, count / 2);
       }
@@ -594,6 +598,12 @@ class Player::State {
       auto observation = device->Observe(now_);
       if (!AudioObservation(observation, false)) break;
       auto after = observation.timing;
+      constexpr int64_t kFrameBytes = 2 * sizeof(float);
+      if (live && before && after && before->write_index % kFrameBytes == 0 &&
+          after->write_index - before->write_index == static_cast<int64_t>(submitted)) {
+        rate.Submitted(before->write_index / kFrameBytes, last_written_frames, reference,
+                       converted.first_source_frame, converted.source_step);
+      }
       const bool triggered = after && AudioNeedsStart(after->playing, after->read_index, after->write_index);
       if (triggered) {
         // Pulse's own state reports data waiting for prebuffer after a stop.
@@ -603,6 +613,7 @@ class Player::State {
           break;
         }
         ++playback_device_starts_;
+        rate.Relock();
         observation = device->Observe(now_);
         if (!AudioObservation(observation, false)) break;
         after = observation.timing;

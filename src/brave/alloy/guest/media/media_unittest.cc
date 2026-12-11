@@ -20,6 +20,7 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <deque>
 #include <fcntl.h>
 #include <future>
 #include <sstream>
@@ -57,34 +58,121 @@ TEST(ReferenceAudioRate, PreservesPhaseAcrossPacketsButNotAcrossSourceCuts) {
   alloy::reference::LiveAudioRate rate;
   const std::array<float, 4> before{0, 0, 1, 1}, original = before;
   const std::array<float, 2> after{0, 0};
-  EXPECT_EQ(rate.Convert(before, .75), (std::vector<float>{0, 0, .75f, .75f}));
-  EXPECT_EQ(rate.Convert(after, .75), (std::vector<float>{.5f, .5f}));
+  EXPECT_EQ(rate.Convert(before, .75).pcm, (std::vector<float>{0, 0, .75f, .75f}));
+  EXPECT_EQ(rate.Convert(after, .75).pcm, (std::vector<float>{.5f, .5f}));
   EXPECT_EQ(before, original);
   rate.Reset();
-  EXPECT_EQ(rate.Convert(after, 1), (std::vector<float>{0, 0}));
+  EXPECT_EQ(rate.Convert(after, 1).pcm, (std::vector<float>{0, 0}));
 }
 
-TEST(ReferenceAudioRate, ThirtyMinutesAtFiftyPpmKeepTheAppQueueNearTwoPackets) {
-  constexpr int kPacket = 480, kTarget = 2 * kPacket;
-  for (const double ppm : {-50., 50.}) {
-    SCOPED_TRACE(ppm);
-    alloy::reference::LiveAudioRate rate;
-    alloy::reference::LiveAudioBacklog backlog;
-    double consumed = 0;
-    for (int i = 0; i < 180000; ++i) {
-      const double source_packets = std::floor(i / (1 + ppm * 1e-6));
-      // Queue depth is counted in whole PCM frames, even when the device's
-      // resampling phase falls between two source frames.
-      const auto depth = kTarget + source_packets * kPacket - std::llround(consumed);
-      ASSERT_GE(depth, 0) << i;
-      ASSERT_LE(depth, kTarget + kPacket) << i;
-      ASSERT_EQ(backlog.Excess(depth + kPacket, kPacket), 0u) << i;
-      const double step = rate.MatchDepth(depth);
-      ASSERT_GE(step, 0.9995) << i;
-      ASSERT_LE(step, 1.0005) << i;
-      consumed += kPacket * step;
-    }
+// Model only Pulse, not the controller: every arrived packet is accepted,
+// and the device consumes converted PCM at its own independently set clock.
+// Stereo carries a split source-frame number so the played sample itself
+// identifies its source reference, independent of the matcher's mapping.
+class BufferedLiveAudio {
+ public:
+  static constexpr double kFramesPerUs = .048;
+  static constexpr uint64_t kOrigin = 1'000'000;
+  static constexpr size_t kPacket = 480;
+
+  double Match(uint64_t app_us, double playhead) {
+    return rate_.MatchPlayout(playhead, app_us, kSessionOffset);
   }
+  void Shed() { rate_.Reset(); }
+
+  void Submit(uint64_t source_frame, double step) {
+    std::array<float, kPacket * 2> pcm;
+    for (size_t i = 0; i < kPacket; ++i) {
+      pcm[2 * i] = (source_frame + i) % 4096;
+      pcm[2 * i + 1] = (source_frame + i) / 4096;
+    }
+    auto converted = rate_.Convert(pcm, step);
+    rate_.Submitted(written_, converted.pcm.size() / 2,
+                    kOrigin + kSessionOffset + source_frame * 1'000'000 / 48'000,
+                    converted.first_source_frame, converted.source_step);
+    writes_.push_back({written_, std::move(converted.pcm)});
+    written_ += writes_.back().pcm.size() / 2;
+  }
+
+  std::optional<double> PlayedSource(double playhead) {
+    const auto frame = static_cast<size_t>(playhead);
+    while (writes_.size() > 1 && frame >= writes_[1].start) writes_.pop_front();
+    const auto& write = writes_.front();
+    if (frame < write.start || frame >= written_) return std::nullopt;
+    const auto i = 2 * (frame - write.start);
+    return double(write.pcm[i]) + 4096. * write.pcm[i + 1] + playhead - frame;
+  }
+
+ private:
+  static constexpr int64_t kSessionOffset = -500'000;
+  struct Write { size_t start; std::vector<float> pcm; };
+  alloy::reference::LiveAudioRate rate_;
+  std::deque<Write> writes_;
+  size_t written_ = 0;
+};
+
+TEST(ReferenceAudioRate, PulseSlackDoesNotWindUpAnEmptyAppQueue) {
+  for (const double ppm : {0., -50., 50.}) {
+    SCOPED_TRACE(ppm);
+    BufferedLiveAudio audio;
+    constexpr auto kPacket = BufferedLiveAudio::kPacket;
+    constexpr double kFramesPerUs = BufferedLiveAudio::kFramesPerUs;
+    constexpr uint64_t kInitialLatencyUs = 30'000;
+    for (size_t frame = 0; frame < 3 * kPacket; frame += kPacket) audio.Submit(frame, 1);
+    double max_error = 0, max_change = 0;
+    for (int i = 0; i < 180'100; ++i) {
+      const auto elapsed_us = i * uint64_t{10'000};
+      const auto app_us = BufferedLiveAudio::kOrigin + kInitialLatencyUs + elapsed_us;
+      const double playhead = elapsed_us * kFramesPerUs * (1 + ppm * 1e-6);
+      const auto played = audio.PlayedSource(playhead);
+      ASSERT_TRUE(played) << i;
+      // The first-second median under nominal resampling differs from the
+      // initial latency by half a second of device drift.
+      const double setpoint = kInitialLatencyUs - .495 * ppm;
+      if (i >= 100) {
+        const double latency = kInitialLatencyUs + elapsed_us - *played / kFramesPerUs;
+        max_error = std::max(max_error, std::abs(latency - setpoint));
+      }
+      const double step = audio.Match(app_us, playhead);
+      max_change = std::max(max_change, std::abs(step - 1));
+      audio.Submit((i + 3) * kPacket, step);
+    }
+    EXPECT_LE(max_error, 2000);
+    EXPECT_LT(max_change, 1 - .9995);
+  }
+}
+
+TEST(ReferenceAudioRate, RelocksOnRetainedPcmAfterBacklogShed) {
+  BufferedLiveAudio audio;
+  constexpr auto kPacket = BufferedLiveAudio::kPacket;
+  constexpr auto kOrigin = BufferedLiveAudio::kOrigin;
+  // A deep native FIFO makes the references realistic on both sides of the
+  // cut: once the retained PCM plays, the latency is 600 ms lower.
+  constexpr uint64_t kInitialDelayUs = 1'850'000;
+  for (unsigned i = 0; i < 110; ++i) {
+    audio.Submit(i * kPacket, 1);
+    audio.Match(kOrigin + kInitialDelayUs + i * 10'000, i * kPacket);
+  }
+  for (unsigned i = 110; i < 220; ++i) audio.Submit(i * kPacket, 1);
+  audio.Shed();
+  // The old PCM is still in Pulse; it cannot seed the new lock.
+  double max_change = 0;
+  for (unsigned i = 110; i < 211; ++i) {
+    const auto step = audio.Match(kOrigin + kInitialDelayUs + i * 10'000, i * kPacket);
+    max_change = std::max(max_change, std::abs(step - 1));
+  }
+  EXPECT_EQ(max_change, 0);
+  max_change = 0;
+  for (unsigned i = 220; i <= 320; ++i) {
+    audio.Submit((i + 60) * kPacket, 1);
+    // A noisy beginning cannot displace the median of the new observations.
+    const auto step = audio.Match(kOrigin + kInitialDelayUs + i * 10'000 + (i < 250 ? 5'000 : 0), i * kPacket);
+    max_change = std::max(max_change, std::abs(step - 1));
+  }
+  EXPECT_EQ(max_change, 0);
+  audio.Submit(381 * kPacket, 1);
+  EXPECT_DOUBLE_EQ(audio.Match(kOrigin + kInitialDelayUs + 3'211'500, 321 * kPacket), 1.00005);
+  EXPECT_DOUBLE_EQ(audio.Match(kOrigin + kInitialDelayUs + 3'225'000, 321 * kPacket + 240), 1.0005);
 }
 
 TEST(GuestReferenceCommands, NumericCommandsRequireEveryOperand) {

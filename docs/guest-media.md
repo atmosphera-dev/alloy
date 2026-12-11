@@ -368,10 +368,13 @@ during hidden time. These synthetic checks do not establish hardware acceptance.
 Device FIFO delay is not a separate video clock. Existing buffers are not
 resized, and generation transitions drain rather than flush submitted audio.
 The playback writer does not wait for presentation or the session-clock
-mapping. PCM arrival and Pulse writable space pace it. The rate matcher uses
-the depth of the app-side live queue against a fixed two-packet (20 ms) target,
-excluding both Pulse and the picture path, and corrects slow drift by at most
-500 ppm in either direction. If the app queue stays above five packets (50 ms)
+mapping. PCM arrival and Pulse writable space pace it. The rate matcher maps
+Pulse's latency-adjusted playhead back to the source reference of the PCM now
+playing. It corrects drift around the median source-to-playout latency from the
+first second of live playback, re-locking after a shed or native restart. It
+uses a 1 ms deadband and 100 ppm per ms beyond it, capped at +/-500 ppm, with
+no integral term and no picture-based delay. When timing or clock mapping is
+unavailable it writes at nominal rate. If the app queue stays above five packets (50 ms)
 for 200 ms of playback, the writer sheds the oldest unsubmitted PCM to the
 two-packet target. A native underrun is neither necessary nor sufficient.
 The rule applies only within one contiguous live source run, not across source
@@ -413,7 +416,8 @@ of recording startup. It retains samples received before `record` and during
 native device preparation, then applies the latest sample atomically when
 publishing the new recording State. A navigation-cancelled exchange (generation
 zero) does not erase that earlier mapping. Picture selection still uses the
-mapping; the PCM writer does not depend on it.
+mapping. The PCM writer uses it when available to measure playout latency,
+but never waits for it.
 `tools/tests/run_reference_clock_startup.py` exercises the actual Player with
 64 PCM leases, samples before/during/after startup or no sample at all, and a
 cancelled exchange; it verifies every source sample drains.

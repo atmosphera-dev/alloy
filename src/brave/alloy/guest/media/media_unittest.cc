@@ -53,62 +53,38 @@ TEST(ReferenceWindowGeometry, RejectsOldScaleEvenWhenPixelExtentsCoincide) {
   EXPECT_TRUE(window.MatchesBuffer(window, 1280, 800));
 }
 
-TEST(ReferenceAudioRate, MapsThirtyMinutesOfDeviceDriftWithoutChangingSource) {
-  using alloy::reference::LiveAudioRate;
-  constexpr int kPacket = 480;
-  constexpr int kPackets = 180000;
-  constexpr int kTarget = LiveAudioRate::kTargetFrames;
-  std::array<float, 2 * kPacket> pcm{};
-  for (size_t i = 0; i < pcm.size(); ++i) pcm[i] = float(i) / pcm.size();
-  const auto original = pcm;
-  for (double ppm : {-50., 50.}) {
-    for (bool match : {false, true}) {
-      SCOPED_TRACE(ppm);
-      SCOPED_TRACE(match);
-      LiveAudioRate rate;
-      rate.Submitted(0, kTarget, -kTarget, 1);
-      int write = kTarget;
-      bool unity_failed = false;
-      for (int i = 0; i < kPackets; ++i) {
-        const double device = i * kPacket * (1 + ppm * 1e-6);
-        const auto source = rate.SourceAt(device);
-        const double ideal = i * kPacket - kTarget;
-        if (!match && (!source || std::abs(*source - ideal) > 96)) {
-          unity_failed = true;
-          break;
-        }
-        ASSERT_TRUE(source.has_value()) << i;
-        ASSERT_NEAR(*source, ideal, 96) << i;
-        ASSERT_NEAR(write - device, kTarget, 96) << i;
-        const auto step = match ? rate.MatchDepth(device, write - device, 0, kTarget) : 1;
-        const auto output = rate.Convert(pcm, step);
-        ASSERT_EQ(pcm, original);
-        const size_t frames = output.pcm.size() / 2;
-        rate.Submitted(write, frames, i * kPacket + output.first_source_frame, output.source_step);
-        write += frames;
-      }
-      EXPECT_EQ(unity_failed, !match);
-    }
-  }
+TEST(ReferenceAudioRate, PreservesPhaseAcrossPacketsButNotAcrossSourceCuts) {
+  alloy::reference::LiveAudioRate rate;
+  const std::array<float, 4> before{0, 0, 1, 1}, original = before;
+  const std::array<float, 2> after{0, 0};
+  EXPECT_EQ(rate.Convert(before, .75), (std::vector<float>{0, 0, .75f, .75f}));
+  EXPECT_EQ(rate.Convert(after, .75), (std::vector<float>{.5f, .5f}));
+  EXPECT_EQ(before, original);
+  rate.Reset();
+  EXPECT_EQ(rate.Convert(after, 1), (std::vector<float>{0, 0}));
 }
 
-TEST(ReferenceAudioRate, DoesNotBridgeSourceCutsOrRetainStaleTiming) {
-  alloy::reference::LiveAudioRate rate;
-  const std::array<float, 4> before{.25f, .5f, .75f, 1};
-  const std::array<float, 2> after{-.25f, -.5f};
-  EXPECT_EQ(rate.Convert(before, 1).pcm, (std::vector<float>{.25f, .5f, .75f, 1}));
-  rate.Submitted(0, 2, 0, 1);
-  rate.Reset();
-  EXPECT_FALSE(rate.SourceAt(1));
-  EXPECT_EQ(rate.Convert(after, 1).pcm, (std::vector<float>{-.25f, -.5f}));
-  for (int i = 0; i < 256; ++i) rate.Submitted(i, 1, i, 1);
-  EXPECT_FALSE(rate.SourceAt(0));
-  EXPECT_EQ(rate.QueuedSourceFrames(0, 55), 55);
-  EXPECT_EQ(rate.SourceAt(255), 255);
-  rate.InvalidatePlayhead();
-  EXPECT_FALSE(rate.SourceAt(255));
-  const double step = rate.MatchDepth(255, 3000, 0, 1500);
-  EXPECT_EQ(rate.MatchDepth(255, 1, 0, 1500), step);
+TEST(ReferenceAudioRate, ThirtyMinutesAtFiftyPpmKeepTheAppQueueNearTwoPackets) {
+  constexpr int kPacket = 480, kTarget = 2 * kPacket;
+  for (const double ppm : {-50., 50.}) {
+    SCOPED_TRACE(ppm);
+    alloy::reference::LiveAudioRate rate;
+    alloy::reference::LiveAudioBacklog backlog;
+    double consumed = 0;
+    for (int i = 0; i < 180000; ++i) {
+      const double source_packets = std::floor(i / (1 + ppm * 1e-6));
+      // Queue depth is counted in whole PCM frames, even when the device's
+      // resampling phase falls between two source frames.
+      const auto depth = kTarget + source_packets * kPacket - std::llround(consumed);
+      ASSERT_GE(depth, 0) << i;
+      ASSERT_LE(depth, kTarget + kPacket) << i;
+      ASSERT_EQ(backlog.Excess(depth + kPacket, kPacket), 0u) << i;
+      const double step = rate.MatchDepth(depth);
+      ASSERT_GE(step, 0.9995) << i;
+      ASSERT_LE(step, 1.0005) << i;
+      consumed += kPacket * step;
+    }
+  }
 }
 
 TEST(GuestReferenceCommands, NumericCommandsRequireEveryOperand) {
@@ -750,7 +726,7 @@ TEST(GuestPresentation, VirtualDisplayLatencyUsesAppPublicationAndAdmission) {
   EXPECT_EQ(3u, latency.observations());
   EXPECT_EQ(2100u, latency.delay_us());
 }
-TEST(GuestPresentation, AudioDelayDoesNotHoldBackPictures) {
+TEST(GuestPresentation, PictureLatencyMeasuresFeedbackWithoutHoldingPictures) {
   constexpr int64_t offset = -1000000000000LL;
   constexpr uint64_t picture = 2000000, path_latency = 1500;
   const uint64_t due_at = 1000000000000ULL + picture;
@@ -758,8 +734,7 @@ TEST(GuestPresentation, AudioDelayDoesNotHoldBackPictures) {
   alloy::reference::PictureLatency latency;
   latency.Observe(picture, due_at - 1000, due_at + path_latency, offset);
   EXPECT_EQ(path_latency, latency.delay_us());
-  EXPECT_EQ(0, alloy::reference::AudioWriteWait(picture, due_at + path_latency - 20000, offset, latency.delay_us(), 20000));
-  EXPECT_EQ(10000, alloy::reference::AudioWriteWait(picture, due_at + path_latency - 30000, offset, latency.delay_us(), 20000));
+  EXPECT_EQ(0, alloy::reference::PictureDeadlineWait(picture, due_at, offset, 0));
   EXPECT_EQ(0u, alloy::reference::PresentationReference(10, -20, 0));
 }
 TEST(GuestPresentation, PictureLatencyTracksRecentPresentationsNotHeldFrontAge) {
@@ -773,7 +748,7 @@ TEST(GuestPresentation, PictureLatencyTracksRecentPresentationsNotHeldFrontAge) 
   EXPECT_EQ(7u, latency.delay_us());
   EXPECT_EQ(123u, latency.observations());
 }
-TEST(GuestPresentation, OverdueStartupPicturesCannotSeedAudioDelay) {
+TEST(GuestPresentation, OverdueStartupPicturesAreCountedSeparatelyFromLatency) {
   alloy::reference::PictureLatency latency;
   latency.Observe(100, 78000, 78371, 0);
   latency.Observe(200, 49000, 50034, 0);
@@ -787,7 +762,7 @@ TEST(GuestPresentation, RecordingKeepsPositiveReferenceGapsWithinOneSourceGenera
   EXPECT_EQ(0u, alloy::reference::RecordingSamplePosition(origin, origin, 48000));
   EXPECT_EQ(480u, alloy::reference::RecordingSamplePosition(origin + 10000, origin, 48000));
   // A source sample counter can remain contiguous across a timestamp jump.
-  // Both consumers must still honor the timestamp, without dropping samples.
+  // The recorder must honor the timestamp without dropping samples.
   EXPECT_EQ(1440u, alloy::reference::RecordingSamplePosition(origin + 30000, origin, 48000));
 }
 TEST(GuestPresentation, RecorderUsesAdmissionIntervalsEvenWhenPictureReferencesStep) {
@@ -809,9 +784,6 @@ TEST(GuestPresentation, NativeStoppedPositionWithQueuedAudioRequiresStart) {
   EXPECT_FALSE(alloy::reference::AudioNeedsStart(false, 7680, 7680));
   EXPECT_FALSE(alloy::reference::AudioNeedsStart(false, 7680, 7600));
   EXPECT_TRUE(alloy::reference::AudioNeedsStart(false, 7680, 11520));
-  EXPECT_EQ(0u, alloy::reference::NativePendingPcmFrames(7680, 7680));
-  EXPECT_EQ(0u, alloy::reference::NativePendingPcmFrames(7680, 7600));
-  EXPECT_EQ(480u, alloy::reference::NativePendingPcmFrames(7680, 11520));
 }
 TEST(GuestPresentation, LiveUnderflowWaitsForCurrentNativeTimingAndExplicitCompletion) {
   alloy::reference::LiveAudioUnderflow underflow;
@@ -860,31 +832,28 @@ TEST(GuestPresentation, AnOlderUnderrunCannotAuthorizeAShedAfterPlaybackHasAdvan
   EXPECT_FALSE(underflow.pending());
   EXPECT_FALSE(underflow.ConfirmStopped(false, 15360));
 }
-TEST(GuestPresentation, LiveCatchUpKeepsReserveAndFuturePcmWithinOneContiguousGeneration) {
+TEST(GuestPresentation, LiveDepthCountsOnlyOneContiguousGeneration) {
   alloy::reference::LiveAudioRun run(4);
   EXPECT_TRUE(run.Include(4, 960, 1000000, 240, 0));
-  EXPECT_EQ(0u, run.ExcessAt(1015000, 0));
   EXPECT_TRUE(run.Include(4, 1200, 1005000, 480, 0));
-  EXPECT_EQ(240u, run.ExcessAt(1015000, 0));
   EXPECT_FALSE(run.Include(5, 1680, 1015000, 480, 0));
   EXPECT_FALSE(run.Include(4, 1681, 1015000, 480, 0));
   EXPECT_FALSE(run.Include(4, 1680, 1015000, 480, 1000));
   EXPECT_FALSE(run.Include(4, 1680, 1016000, 480, 0));
   EXPECT_TRUE(run.Include(4, 1680, 1015001, 360, 0));
   EXPECT_EQ(1080u, run.frames());
-  EXPECT_EQ(0u, run.ExcessAt(999999, 960));  // Native bytes cannot make future PCM due.
-  EXPECT_EQ(0u, run.ExcessAt(1010000, 0));  // Keep one due packet and all preroll.
-  EXPECT_EQ(120u, run.ExcessAt(1012500, 0));
-  EXPECT_EQ(600u, run.ExcessAt(1022500, 0));  // One full packet plus part of the next.
   EXPECT_EQ(1007500u, alloy::reference::AudioFrameReference(1000000, 360));
 }
-TEST(GuestPresentation, NativeRescuePcmLetsOnePacketReanchorWithoutCuttingFuturePcm) {
-  alloy::reference::LiveAudioRun run(4);
-  ASSERT_TRUE(run.Include(4, 960, 1000000, 480, 0));
-  EXPECT_EQ(0u, run.ExcessAt(1005000, 0));
-  EXPECT_EQ(120u, run.ExcessAt(1005000, 360));
-  EXPECT_EQ(240u, run.ExcessAt(1005000, 480));
-  EXPECT_EQ(479u, run.ExcessAt(1025000, 480));  // Keep a splice destination.
+TEST(ReferenceAudioBacklog, ShedsOnlyAfterContinuousPlaybackAboveFivePackets) {
+  alloy::reference::LiveAudioBacklog backlog;
+  EXPECT_EQ(0u, backlog.Excess(2400, 9600));
+  EXPECT_EQ(0u, backlog.Excess(3000, 9600));  // First observation, not a prior stall.
+  EXPECT_EQ(0u, backlog.Excess(3000, 9599));
+  EXPECT_EQ(0u, backlog.Excess(2400, 1));  // Just at the limit resets the timer.
+  EXPECT_EQ(0u, backlog.Excess(3000, 1));
+  EXPECT_EQ(0u, backlog.Excess(3000, 9599));
+  EXPECT_EQ(2040u, backlog.Excess(3000, 1));
+  EXPECT_EQ(0u, backlog.Excess(960, 480));
 }
 TEST(GuestPresentation, LiveCatchUpCrossfadePreservesStereoAndEndsAcrossPackets) {
   alloy::reference::LiveAudioSplice splice;

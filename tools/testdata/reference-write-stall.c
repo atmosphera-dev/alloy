@@ -20,6 +20,7 @@ static int64_t underrun_index;
 static pthread_mutex_t restart_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t restart_ready = PTHREAD_COND_INITIALIZER;
 static bool write_done;
+static bool long_stall;
 static bool jitter, jitter_seeded, jitter_replayed, jitter_window_finished;
 static _Thread_local bool jitter_replaying;
 static int64_t jitter_index;
@@ -64,6 +65,7 @@ void pa_stream_set_underflow_callback(pa_stream *stream, pa_stream_notify_cb_t c
       dlsym(RTLD_NEXT, "pa_stream_set_underflow_callback");
   playback_loop = owner_loop;
   jitter = getenv("ALLOY_TEST_JITTER") != NULL;
+  long_stall = getenv("ALLOY_TEST_LONG_STALL") != NULL;
   underflow = callback;
   underflow_data = data;
   real(stream, observe_underflow, NULL);
@@ -103,7 +105,8 @@ int pa_stream_write(pa_stream *stream, const void *pcm, size_t bytes,
     // Leave a definite source backlog after the observed underrun, regardless
     // of sink phase. No other thread writes this stream while we wait.
     pa_threaded_mainloop_unlock(playback_loop);
-    nanosleep(&(struct timespec){.tv_nsec = 10000000}, NULL);
+    nanosleep(&(struct timespec){.tv_nsec = long_stall ? 600000000 : 10000000}, NULL);
+    if (long_stall) fputs("PLAYBACK_600MS_STALL_OVER\n", stderr);
     pa_threaded_mainloop_lock(playback_loop);
   }
   int result = real(stream, pcm, bytes, free_cb, offset, seek);

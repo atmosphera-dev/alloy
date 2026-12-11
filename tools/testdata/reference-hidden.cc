@@ -79,7 +79,7 @@ int main(int argc,char** argv) {
   player.Clock(0,1,1);
   if (!player.Start(argv[1],Now,[](std::string event,std::string fields) {
         std::cout<<"FIXTURE_EVENT "<<event<<fields<<std::endl;
-      },0,true)) return 2;
+      },true)) return 2;
   const auto start=Now(),base=start+20000;
   std::cout<<"FIXTURE_RUNNING "<<start<<std::endl;
   for (unsigned i=0;i<1200;++i) {

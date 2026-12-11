@@ -347,7 +347,13 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
           return click_receipts_.Lookup(id, document);
         };
         window->draw = DrawClickTiming;
-      } else { input >> path >> delay_us; }
+      } else {
+        input >> path >> delay_us;
+        if (delay_us) {
+          Event("invalid-command", ",\"reason\":\"audio delay is no longer supported; live A/V is graded on actual presentation and playback\"");
+          return true;
+        }
+      }
       alloy::reference::Player::Timing timing;
       if (native_timing_) timing = [this](alloy::reference::Player::PresentationTiming value) {
         CefRefPtr<AlloyGuestStream> stream;
@@ -363,7 +369,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
       };
       const bool ok = alloy::reference::StartReportedPlayback(interactive_, interactive, [&] {
         return media && player_.Start(path, [media] { return media->GetAppTimeUs(); },
-            [](std::string name, std::string fields) { Event(name, fields); }, delay_us, wayland_window_,
+            [](std::string name, std::string fields) { Event(name, fields); }, wayland_window_,
             std::move(timing), std::move(window), [this](alloy::reference::WindowGeometry geometry) {
               CefRefPtr<AlloyGuestStream> stream;
               { std::lock_guard lock(mutex_); stream = stream_; }

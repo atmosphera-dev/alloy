@@ -320,13 +320,13 @@ relative first-picture/first-audio offset and does not truncate audio. Analysis
 reads actual decoded picture timestamps and the audio track's starting timestamp.
 
 The reference command `record <directory> [audio-delay-us]` wakes the virtual
-presenter on picture arrival without another fixed display tick. The default
-audio delay (argument 0) is the rolling median of virtual admission-to-published
-latency or, on the native path, reference-to-feedback latency over the last 120
-pictures available before their native deadline. On the native path already-late
-arrivals are counted separately; their backlog does not seed the delay. Before
-the first timely observation the estimate is zero. A nonzero argument selects an audio-only delay for
-measurement; it never delays pictures. The app observes the Pulse stream's
+presenter on picture arrival without another fixed display tick. The optional
+argument may be omitted or zero. A nonzero value is rejected: audio delay is
+no longer supported; live A/V is graded on actual presentation and playback.
+Picture latency remains a measurement: a rolling median of virtual
+admission-to-publication latency or native reference-to-feedback latency over
+the last 120 pictures available before their native deadline. Late native
+arrivals are counted separately. The app observes the Pulse stream's
 playback position, write/read indices, sink latency and playing state before
 submission instead of reconstructing device progress from a fixed FIFO delay.
 Fresh write-position minus playback-position timing locates queued samples;
@@ -334,8 +334,8 @@ stopped streams use their raw sink/read/write timing. If the native device is
 stopped with source bytes queued after underrun, the app explicitly starts
 those bytes without waiting for another source packet to satisfy prebuffer.
 That start changes neither buffer attributes nor sample positions/content.
-Playback logs separately record PCM arrival, app queue residence, scheduling
-waits, write duration and the before/after native device observations.
+Playback logs separately record PCM arrival, app dequeue, native write
+duration and the before/after native device observations.
 Playback retains copied timing values without packet leases and writes those
 rows only after the native stream has drained. Formatting and filesystem writes
 cannot stall its device deadline; timestamps still describe the original live
@@ -367,16 +367,15 @@ CPU guest integration also checks guest frame/PCM delivery and recorded pictures
 during hidden time. These synthetic checks do not establish hardware acceptance.
 Device FIFO delay is not a separate video clock. Existing buffers are not
 resized, and generation transitions drain rather than flush submitted audio.
-Only a native Pulse underflow attributed to submitted live PCM permits live
-catch-up. The player confirms the native stream stopped at the indexed
-underrun; an older callback cannot authorize a cut after the cursor advances.
-The player can cut once per confirmed stop, removing only the oldest
-unsubmitted frames due at the mapped underrun time. It keeps a 10 ms rescue
-reserve across native queued PCM and the contiguous due source run. Native
-coverage counts PCM bytes, not sink or transport latency, and allows a cut
-even when only one source packet is available. Priming,
-draining, source stop, source discontinuities, output loss and unavailable
-timing do not permit a cut. Future PCM is never shed.
+The playback writer does not wait for presentation or the session-clock
+mapping. PCM arrival and Pulse writable space pace it. The rate matcher uses
+the depth of the app-side live queue against a fixed two-packet (20 ms) target,
+excluding both Pulse and the picture path, and corrects slow drift by at most
+500 ppm in either direction. If the app queue stays above five packets (50 ms)
+for 200 ms of playback, the writer sheds the oldest unsubmitted PCM to the
+two-packet target. A native underrun is neither necessary nor sufficient.
+The rule applies only within one contiguous live source run, not across source
+gaps, source stops, generation changes or final draining.
 Pulse's existing native queue is untouched. A 5 ms stereo crossfade from the
 last submitted stereo value into the retained PCM smooths the splice without
 replaying the omitted frames or changing the retained source timestamps.
@@ -385,12 +384,12 @@ clock, picture pacing, protection and acceptance limits are unchanged.
 
 `live-audio-shed.jsonl` contains one `live-audio-shed` row per cut, and the
 same fields are emitted in the consumer report, including interactive mode.
-Both are deferred until Finish. Each row includes decision `app_us`, Pulse
-callback `underflow_app_us` and `underflow_index` (bytes), source `generation`,
+Both are deferred until Finish. Each row includes decision `app_us`, source `generation`,
 `shed_frames`, eligible app `queue_frames_before`/`queue_frames_after`, and the
 half-open source reference range `omitted_reference_start_us` to
 `omitted_reference_end_us`. `first_retained_reference_us` identifies where the
-splice resumes. `playback_source_audio_frames` and `playback_live_shed_frames`
+splice resumes. `underflow_app_us` and `underflow_index` (bytes) are present
+only if a Pulse stop was independently confirmed at the cut. `playback_source_audio_frames` and `playback_live_shed_frames`
 are cumulative at the decision. On a healthy, drained run the final totals in
 `result.json` sum to `source_audio_frames`; shed frames are never counted as
 submitted. Playback timing rows use the first actually submitted frame's
@@ -400,7 +399,7 @@ not an exemption from monitored A/V or recorded-source checks.
 Recording uses every packet's session reference, not its first timestamp plus
 sample counts. Positive timestamp gaps become reported silence; overlapping
 references fail explicitly instead of silently skipping source samples. The
-result records zero picture holdback, measured/selected audio delay, picture
+result records zero picture holdback and audio delay, measured picture
 latency observations, source audio frames and inserted gap frames.
 These scheduling semantics do not themselves establish latency acceptance.
 
@@ -413,12 +412,11 @@ The reference player owns its last successful session-clock mapping independentl
 of recording startup. It retains samples received before `record` and during
 native device preparation, then applies the latest sample atomically when
 publishing the new recording State. A navigation-cancelled exchange (generation
-zero) does not erase that earlier mapping. This prevents startup from retaining
-all PCM credits while waiting for a mapping that was already supplied; it adds
-no clock retry, picture delay, audio discard or change to cancellation semantics.
+zero) does not erase that earlier mapping. Picture selection still uses the
+mapping; the PCM writer does not depend on it.
 `tools/tests/run_reference_clock_startup.py` exercises the actual Player with
-64 PCM leases, samples before/during/after startup, and a subsequent cancelled
-exchange; it verifies every source sample drains without another clock sample.
+64 PCM leases, samples before/during/after startup or no sample at all, and a
+cancelled exchange; it verifies every source sample drains.
 
 The numbered source has original 1920x1080, 60 fps video with a binary frame ID,
 timestamped flash/beep pulses and a quiet carrier to keep audible-state capture

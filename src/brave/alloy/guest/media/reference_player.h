@@ -36,7 +36,7 @@ class Player {
   Player();
   ~Player();
   bool Start(std::string root, std::function<uint64_t()> app_clock, Report report,
-              uint64_t audio_delay_us = 0, bool wayland_window = false, Timing timing = {},
+              bool wayland_window = false, Timing timing = {},
               std::shared_ptr<InteractiveWindow> interactive = {}, WaylandWindow::Resize resize = {},
               bool display_only = false);
   void Picture(const alloy::reference::Picture& picture);

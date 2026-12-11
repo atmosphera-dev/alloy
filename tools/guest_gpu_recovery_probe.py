@@ -102,7 +102,7 @@ def playback_offsets(app, pictures, sheds, *, raw_capture=False):
             cut = next((row for row in sheds if row['omitted_reference_start_us'] <= ref <
                         row['omitted_reference_end_us']), None)
             sample['unavailable'] = 'live-shed' if cut else 'no-source-write'
-            if cut:
+            if cut and 'underflow_index' in cut:
                 sample['underflow_index'] = cut['underflow_index']
             continue
         row = playback[index]
@@ -228,7 +228,8 @@ def run(runtime, evidence, server, exhaust):
                          for r in client.events if r['event'] == 'live-audio-shed']
         assert sum(row['shed_frames'] for row in sheds) == shed
         for row in sheds:
-            assert row['app_us'] >= row['underflow_app_us']
+            if 'underflow_app_us' in row:
+                assert row['app_us'] >= row['underflow_app_us']
             assert row['queue_frames_before'] - row['queue_frames_after'] == row['shed_frames'] > 0
         assert state['playback_source_audio_frames'] + shed == state['source_audio_frames'], state
         pcm = [r for r in client.events if r['event'] == 'pcm']

@@ -53,15 +53,22 @@ class Packet final : public AlloyGuestAudioPacket {
 int main(int argc, char** argv) {
   if (argc != 3) return 2;
   const std::string mode = argv[2];
+  if (mode != "before-start" && mode != "during-start" && mode != "after-start" &&
+      mode != "without-clock") return 2;
   std::atomic<unsigned> released{0};
   alloy::reference::Player player;
   if (mode == "before-start") player.Clock(0, 1, 1);
+  bool saw_monitor = false;
   auto report = [&](std::string event, std::string) {
     // A sample arriving while native device setup is still in progress must
     // transfer atomically to the State when Start publishes it, too.
-    if (mode == "during-start" && event == "audio-delay") player.Clock(0, 1, 1);
+    if (mode == "during-start" && event == "audio-monitor") {
+      player.Clock(0, 1, 1);
+      saw_monitor = true;
+    }
   };
   if (!player.Start(argv[1], Now, report)) return 2;
+  if (mode == "during-start" && !saw_monitor) return 2;
   if (mode == "after-start") player.Clock(0, 1, 1);
   // An exchange cancelled by navigation retires only that exchange, not the
   // preceding successful mapping. Do not rescue this case with another sample.
@@ -76,8 +83,7 @@ int main(int argc, char** argv) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   if (released.load() != 64) {
     std::cerr << "CLOCK_STARTUP_STALLED mode=" << mode << " released=" << released.load() << "/64\n";
-    // The external subreaper owns cleanup of this deliberately stuck negative
-    // control. A stack destructor would re-enter the same clock wait.
+    // The external subreaper owns cleanup if a worker is stuck.
     std::quick_exit(3);
   }
   // This is deliberately audio-only: an empty video encoder need not succeed.

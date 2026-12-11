@@ -31,10 +31,6 @@ class AudioDevice {
     uint32_t tlength = 0, prebuf = 0, minreq = 0;
     bool playing = false;
 
-    uint64_t QueuedUs() const {
-      // A stopped interpolator is not a running FIFO.
-      return std::max<int64_t>(0, playing ? latency_us : raw_latency_us);
-    }
   };
   struct Route {
     uint32_t sink_input = PA_INVALID_INDEX, sink = PA_INVALID_INDEX, monitor_source = PA_INVALID_INDEX;

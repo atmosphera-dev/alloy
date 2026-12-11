@@ -67,18 +67,16 @@ class PresentationClock {
   uint32_t period_ = 0, output_ = 0;
   uint64_t latched_us_ = 0;
 };
-// Pictures use the session clock directly, with no added holdback. Only audio
-// accounts for the observed picture path and actual queued device latency.
+// Pictures use the session clock with no added holdback.
 inline uint64_t PresentationReference(uint64_t app_us, int64_t offset_us, uint64_t delay_us) {
   const __int128 reference = static_cast<__int128>(app_us) + offset_us - delay_us;
   if (reference <= 0) return 0;
   if (reference > std::numeric_limits<uint64_t>::max()) return std::numeric_limits<uint64_t>::max();
   return static_cast<uint64_t>(reference);
 }
-inline int64_t AudioWriteWait(uint64_t reference_us, uint64_t app_us, int64_t offset_us,
-                             uint64_t delay_us, uint64_t device_queued_us) {
-  const __int128 wait = static_cast<__int128>(reference_us) + delay_us -
-                       app_us - offset_us - device_queued_us;
+inline int64_t PictureDeadlineWait(uint64_t reference_us, uint64_t app_us, int64_t offset_us,
+                                   uint64_t margin_us) {
+  const __int128 wait = static_cast<__int128>(reference_us) + margin_us - app_us - offset_us;
   if (wait < std::numeric_limits<int64_t>::min()) return std::numeric_limits<int64_t>::min();
   if (wait > std::numeric_limits<int64_t>::max()) return std::numeric_limits<int64_t>::max();
   return static_cast<int64_t>(wait);
@@ -87,11 +85,6 @@ inline int64_t AudioWriteWait(uint64_t reference_us, uint64_t app_us, int64_t of
 // FIFO. Start those existing samples explicitly; never resize or flush it.
 inline bool AudioNeedsStart(bool playing, int64_t read_index, int64_t write_index) {
   return !playing && write_index > read_index;
-}
-
-inline size_t NativePendingPcmFrames(int64_t read_index, int64_t write_index) {
-  if (read_index < 0 || write_index <= read_index) return 0;
-  return (write_index - read_index) / (2 * sizeof(float));
 }
 
 // Pulse reports an underflow byte index, not a source generation. This owner
@@ -153,29 +146,18 @@ inline uint64_t RecordingSamplePosition(uint64_t reference_us, uint64_t origin_u
 
 class LiveAudioRun {
  public:
-  static constexpr size_t kTargetFrames = 480;
   explicit LiveAudioRun(uint64_t generation) : generation_(generation) {}
   bool Include(uint64_t generation, uint64_t first, uint64_t reference_us, size_t count, uint64_t gap_us) {
     // Allow integer microsecond rounding, not a source-timeline gap.
     if (generation != generation_ || !count || (frames_ && !next_.Continues(first, reference_us, gap_us)))
       return false;
-    if (!frames_) start_reference_ = reference_us;
     next_ = {first + count, AudioFrameReference(reference_us, count)};
     frames_ += count;
     return true;
   }
   size_t frames() const { return frames_; }
-  size_t ExcessAt(uint64_t due_reference_us, size_t native_frames) const {
-    if (!frames_) return 0;
-    // Native PCM can cover the rescue reserve, but it cannot move the source
-    // deadline: future PCM is preroll, not a stall backlog.
-    const auto late = RecordingSamplePosition(due_reference_us, start_reference_, 48000);
-    const size_t due = std::min<uint64_t>(frames_, late);
-    const size_t reserve = kTargetFrames - std::min(native_frames, kTargetFrames);
-    return std::min(due - std::min(due, reserve), frames_ - 1);
-  }
  private:
-  uint64_t generation_, start_reference_ = 0;
+  uint64_t generation_;
   LiveAudioBoundary next_{};
   size_t frames_ = 0;
 };
@@ -227,8 +209,7 @@ class PictureLatency {
   void Observe(uint64_t reference_us, uint64_t ready_app_us, uint64_t app_us, int64_t offset_us) {
     ++observations_;
     // An already-overdue arrival measures historical backlog, not the cost of
-    // presenting a picture available for its deadline. Feeding that backlog
-    // into audio can introduce a FIFO delay which cannot later be retracted.
+    // presenting a picture available for its deadline.
     if (PresentationReference(ready_app_us, offset_us, 0) > reference_us) {
       ++late_arrivals_;
       return;
@@ -291,15 +272,15 @@ std::optional<WindowFrameSelection> SelectWindowFrame(
     SelectPicture(queue, front, result.target_reference);
     if (!queue.empty()) {
       const auto at = now();
-      const auto wait = AudioWriteWait(queue.front()->GetReferenceTimeUs(), at, clock.offset, 0, 0);
+      const auto wait = PictureDeadlineWait(queue.front()->GetReferenceTimeUs(), at, clock.offset, 0);
       result.next_due_app = at + std::max<int64_t>(0, wait);
     }
   }
   if (!front) return std::nullopt;
   // A clock exchange after selection cannot change the chosen frame's evidence.
   result.clock_generation = clock.generation;
-  result.reference_app = std::max<int64_t>(0, AudioWriteWait(
-      front->GetReferenceTimeUs(), 0, clock.offset, clock.uncertainty, 0));
+  result.reference_app = std::max<int64_t>(0, PictureDeadlineWait(
+      front->GetReferenceTimeUs(), 0, clock.offset, clock.uncertainty));
   return result;
 }
 }  // namespace alloy::reference

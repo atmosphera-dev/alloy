@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstring>
 #include <dlfcn.h>
@@ -44,6 +45,41 @@ class Packet final : public AlloyGuestAudioPacket {
   std::array<float,960> samples_;
   IMPLEMENT_REFCOUNTING(Packet);
 };
+
+class FixturePicture final : public AlloyGuestFrame {
+ public:
+  FixturePicture(uint64_t reference, std::barrier<>* throttle = nullptr)
+      : reference_(reference), throttle_(throttle) {}
+  CefRefPtr<AlloyGuestGpuBuffer> GetGpuBuffer() override { return nullptr; }
+  uint64_t GetViewId() override { return 1; }
+  uint64_t GetDocumentId() override { return 1; }
+  uint64_t GetGeneration() override { return 1; }
+  uint64_t GetSurface() override { return 0; }
+  uint64_t GetSequence() override { return 1; }
+  uint64_t GetDroppedCount() override { return 0; }
+  uint64_t GetCaptureTimeUs() override { return reference_; }
+  bool HasReferenceTime() override { return true; }
+  uint64_t GetReferenceTimeUs() override { return reference_; }
+  int64_t GetSourceTimeUs() override { return reference_; }
+  int GetWidth() override { return 256; }
+  int GetHeight() override { return 16; }
+  size_t GetStride() override { return 256 * 4; }
+  size_t GetByteSize() override { return GetStride() * 16; }
+  size_t ReadPixels(void* out, size_t bytes, size_t offset) override {
+    // The virtual presenter reads the whole frame in a single call. Leave the
+    // encoder's per-row reads independent, as it is with a hidden window.
+    if (throttle_ && bytes == GetByteSize() && !entered_.exchange(true)) throttle_->arrive_and_wait();
+    if (!out || offset >= GetByteSize()) return 0;
+    bytes = std::min(bytes, GetByteSize() - offset);
+    memset(out, 0xff, bytes);
+    return bytes;
+  }
+ private:
+  uint64_t reference_;
+  std::barrier<>* throttle_;
+  std::atomic<bool> entered_{false};
+  IMPLEMENT_REFCOUNTING(FixturePicture);
+};
 }
 void SendAfterRestart(alloy::reference::Player& player, uint64_t reference,
                       unsigned count, void (*wait_for_stall)()) {
@@ -81,14 +117,33 @@ void SendWithJitter(alloy::reference::Player& player, uint64_t reference, void (
     send(i);
   }
 }
+
+void SendAtSourcePace(alloy::reference::Player& player, uint64_t reference,
+                      unsigned packets, std::barrier<>* throttle) {
+  for (unsigned i = 0; i < packets; ++i) {
+    const auto at = reference + i * 10000;
+    std::this_thread::sleep_until(std::chrono::steady_clock::time_point(std::chrono::microseconds(at)));
+    if ((throttle && i == 10) || (!throttle && (i == 124 || i == 134 || i == 144))) {
+      alloy::reference::Picture picture;
+      picture.frame = new FixturePicture(at, throttle);
+      player.Picture(picture);
+    }
+    if (throttle && i == 40) throttle->arrive_and_wait();
+    player.Audio(new Packet(i + 1, at, .125f + (i + 1) / 512.0f));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+}
 int main(int argc,char** argv) {
   const bool restart = argc == 3 && std::string_view(argv[2]) == "--restart";
   const bool jitter = argc == 3 && std::string_view(argv[2]) == "--jitter";
-  if (argc != 2 && !restart && !jitter) return 2;
+  const bool long_stall = argc == 3 && std::string_view(argv[2]) == "--long-stall";
+  const bool throttle = argc == 3 && std::string_view(argv[2]) == "--throttle";
+  if (argc != 2 && !restart && !jitter && !long_stall && !throttle) return 2;
   const auto wait = restart || jitter ? reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT,
       restart ? "alloy_wait_for_stalled_write" : "alloy_wait_for_jitter_seed")) : nullptr;
   if ((restart || jitter) && !wait) return 2;
   std::atomic<bool> failed{false};
+  std::barrier presentation_gate(2);
   alloy::reference::Player player;
   player.Clock(0,1,1);
   if (!player.Start(argv[1],Now,[&](std::string event,std::string) {
@@ -99,6 +154,9 @@ int main(int argc,char** argv) {
     SendAfterRestart(player, reference, 64, wait);
   } else if (jitter) {
     SendWithJitter(player, reference - 30000, wait);
+  } else if (long_stall || throttle) {
+    SendAtSourcePace(player, reference, long_stall ? 150 : 100,
+                     throttle ? &presentation_gate : nullptr);
   } else {
     // Within the unchanged recorder credits; all PCM is ready before a log stall.
     for (unsigned i=0;i<32;++i) player.Audio(new Packet(i+1,reference+i*10000));

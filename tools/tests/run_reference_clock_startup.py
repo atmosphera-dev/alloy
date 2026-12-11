@@ -29,7 +29,7 @@ def main():
     root.mkdir(parents=True, exist_ok=False)
     assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0
     cases = {}
-    for mode in ('after-start', 'before-start', 'during-start'):
+    for mode in ('after-start', 'before-start', 'during-start', 'without-clock'):
         case = root / mode
         case.mkdir()
         private = case / 'private'
@@ -37,7 +37,7 @@ def main():
         env = runner.environment(private, binary.parent,
                                  dict(audio_server='unix:/unused', sink=dict(name='alloy_app')))
         audio = None
-        outcome = dict(passed=False, scope='Real Player PCM startup and mapping ownership only; no video acceptance')
+        outcome = dict(passed=False, scope='Real Player PCM startup independent of clock mapping; no video acceptance')
         try:
             audio = AudioService(case / 'audio', env)
             env['PULSE_SERVER'] = audio.server

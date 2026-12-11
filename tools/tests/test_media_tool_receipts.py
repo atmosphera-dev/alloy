@@ -81,24 +81,31 @@ class MediaToolReceiptTests(unittest.TestCase):
             log.write_bytes(press + sample + b'unrelated diagnostic\n' + press + sample)
             self.assertTrue(interactive.measured_clicks(log, 2))
 
-    def test_stall_rejects_truncated_contiguous_monitor_pcm(self):
-        for frames in (32 * 480 - 1, 32 * 480):
-            with self.subTest(frames=frames), tempfile.TemporaryDirectory() as temporary:
+    def test_stall_rejects_interior_monitor_loss_but_accepts_capture_edges(self):
+        submitted = 32 * 480 - 1  # Actual post-resampler frames, not recorder frames.
+        for interior_loss in (False, True):
+            with self.subTest(interior_loss=interior_loss), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 evidence = root / 'evidence'
 
                 def prepare(*args, **kwargs):
                     app = evidence / 'app'
                     app.mkdir()
-                    (app / 'monitor.f32').write_bytes(array('f', [0, 0] + [.25, .25] * frames + [0, 0]).tobytes())
+                    pcm = array('f', [0, 0])
+                    for marker in range(12, submitted):
+                        if not (interior_loss and marker == 120):
+                            pcm.extend((.25, .25 + marker / 65536))
+                    (app / 'monitor.f32').write_bytes(pcm.tobytes())
+                    (app / 'monitor.jsonl').write_text(json.dumps(dict(first_sample=0, frames=len(pcm) // 2)))
                     (app / 'audio.f32').write_bytes(array('f', [.25, .25] * (32 * 480)).tobytes())
                     (app / 'result.json').write_text(json.dumps(dict(source_audio_frames=32 * 480,
                         playback_source_audio_frames=32 * 480, audio_frames=32 * 480, audio_gaps=0,
                         timestamp_gap_frames=0)))
-                    (app / 'playback.jsonl').write_text(''.join(json.dumps(dict(sequence=i, before={},
-                        after={}, arrival_us=0, dequeued_us=1, write_started_us=2, write_done_us=3)) + '\n'
+                    (app / 'playback.jsonl').write_text(''.join(json.dumps(dict(sequence=i,
+                        before=dict(write_index=(i - 1) * 480 * 8), after=dict(write_index=min(i * 480, submitted) * 8),
+                        arrival_us=0, dequeued_us=1, write_started_us=2, write_done_us=3)) + '\n'
                         for i in range(1, 33)))
-                    (evidence / 'run.log').write_text('PLAYBACK_EVIDENCE_STALL_150MS\n')
+                    (evidence / 'run.log').write_text(f'PLAYBACK_EVIDENCE_STALL_150MS\nPLAYBACK_NATIVE_PCM {submitted} 3840\n')
                     return mock.Mock(returncode=0)
 
                 within = Path.is_relative_to
@@ -111,8 +118,9 @@ class MediaToolReceiptTests(unittest.TestCase):
                      mock.patch.object(playback, 'AudioService'), mock.patch.object(playback.runner, 'environment', return_value={}), \
                      mock.patch.object(playback.runner, 'cleanup_children', return_value={'passed': True}), \
                      mock.patch.object(playback.subprocess, 'run', side_effect=prepare), redirect_stdout(io.StringIO()):
-                    self.assertEqual(playback.main(), int(frames != 32 * 480))
-                self.assertEqual(json.loads((evidence / 'result.json').read_text())['observed_active_frames'], frames)
+                    self.assertEqual(playback.main(), int(interior_loss))
+                result = json.loads((evidence / 'result.json').read_text())
+                self.assertEqual(result['observed_active_frames'], submitted - 12 - interior_loss)
 
     def test_blur_requires_trusted_repeat_on_the_hold_crossing_blur(self):
         def key(seq, kind, repeat=False, trusted=True):

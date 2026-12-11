@@ -150,13 +150,12 @@ uint64_t ClickMarker(const Picture& picture) {
 class Player::State {
  public:
   explicit State(WindowGpuRetirements* failed_gpu) : window_(failed_gpu) {}
-  bool Start(std::string root, std::function<uint64_t()> clock, Report report, uint64_t delay_us,
+  bool Start(std::string root, std::function<uint64_t()> clock, Report report,
              bool wayland_window, Timing timing, std::shared_ptr<InteractiveWindow> interactive,
              WaylandWindow::Resize resize, bool display_only) {
     if (started_ || (display_only && (!wayland_window || interactive)) || !CreateOutputDirectory(root)) return false;
     root_ = std::move(root); now_ = std::move(clock); report_ = std::move(report);
     timing_ = std::move(timing);
-    configured_audio_delay_us_ = delay_us;
     wayland_window_ = wayland_window;
     interactive_ = std::move(interactive);
     display_only_ = display_only;
@@ -170,8 +169,6 @@ class Player::State {
       cv_.wait(lock, [this] { return playback_prepared_ || failed_; });
       return playback_prepared_ && !failed_;
     }
-    report_("audio-delay", ",\"microseconds\":" + std::to_string(delay_us) +
-        ",\"mode\":\"" + (delay_us ? "explicit-audio-only" : "measured-picture-path") + "\"");
     presented_.open(root_ + "/presented.jsonl");
     if (!display_only_) recorded_.open(root_ + "/recorded.jsonl");
     playback_.open(root_ + "/playback.jsonl"); monitor_.open(root_ + "/monitor.jsonl");
@@ -327,7 +324,7 @@ class Player::State {
           << ",\"app_us\":" << feedback.app_us << ",\"presentation_raw_ns\":" << feedback.raw_ns
           << ",\"refresh_ns\":" << feedback.refresh_ns << ",\"presentation_flags\":" << feedback.flags
           << ",\"mapping_uncertainty_us\":" << feedback.mapping_uncertainty_us
-          << ",\"picture_latency_us\":" << observation.latency << ",\"audio_delay_us\":" << observation.audio_delay
+          << ",\"picture_latency_us\":" << observation.latency << ",\"audio_delay_us\":0"
           << observation.picture.Fields() << "}\n";
     }
     native_presentations_.clear();
@@ -350,7 +347,7 @@ class Player::State {
            << ",\"audio_base_us\":" << audio_base_ << ",\"presentation_delay_us\":0"
            << ",\"audio_admission_base_us\":" << audio_admission_base_
            << ",\"video_base_us\":" << video_base_
-           << ",\"audio_delay_us\":" << (configured_audio_delay_us_ ? configured_audio_delay_us_ : picture_latency_.delay_us())
+            << ",\"audio_delay_us\":0"
            << ",\"picture_latency_us\":" << picture_latency_.delay_us()
            << ",\"picture_latency_observations\":" << picture_latency_.observations()
            << ",\"late_picture_arrivals\":" << picture_latency_.late_arrivals()
@@ -427,17 +424,9 @@ class Player::State {
     log.close();
     if (!log) Fail("audio-observation-write");
   }
-  // Caller holds mutex_. Only play_audio_ is edited, before any of these
-  // samples have been submitted. Return the frame offset of the retained head
-  // when the confirmed stop permits a cut.
-  std::optional<size_t> ShedLiveAudio(const LiveAudioUnderflow::Event& event,
-                                      const AudioDevice::Timing& timing, uint64_t generation,
-                                      std::vector<CefRefPtr<AlloyGuestAudioPacket>>& retired) {
-    const uint64_t at = now_();
-    const auto delay = configured_audio_delay_us_ ? configured_audio_delay_us_ : picture_latency_.delay_us();
-    // Attribute the backlog to this underrun, not to an ongoing producer delay.
-    // Later packets can supply the rescue reserve, not move the cut boundary.
-    const auto due = PresentationReference(event.app_us, offset_, delay);
+  // Callers hold mutex_. Neither depth measurement nor cuts cross a source
+  // discontinuity or count any samples submitted to Pulse.
+  size_t LiveAudioDepth(uint64_t generation) const {
     LiveAudioRun run(generation);
     for (const auto& queued : play_audio_) {
       const auto& packet = queued.packet;
@@ -445,9 +434,12 @@ class Player::State {
       if (frames <= 0 || !run.Include(packet->GetGeneration(), packet->GetFirstSample(), packet->GetReferenceTimeUs(),
                                       frames, packet->GetGapTimeUs())) break;
     }
-    // Native sink/transport latency is not PCM that can cover the reserve.
-    const auto excess = run.ExcessAt(due, NativePendingPcmFrames(timing.read_index, timing.write_index));
-    if (!excess) return std::nullopt;
+    return run.frames();
+  }
+  // Only the live queue is edited. Return the frame offset of the retained head.
+  size_t ShedLiveAudio(size_t depth, size_t excess, uint64_t generation,
+                       std::vector<CefRefPtr<AlloyGuestAudioPacket>>& retired) {
+    const uint64_t at = now_();
     const uint64_t start = play_audio_.front().packet->GetReferenceTimeUs();
     uint64_t end = start;
     size_t remaining = excess;
@@ -461,7 +453,7 @@ class Player::State {
       play_audio_.pop_front();
     }
     playback_live_shed_frames_ += excess;
-    live_audio_sheds_.push_back({event, at, generation, excess, run.frames(), run.frames() - excess,
+    live_audio_sheds_.push_back({{}, at, generation, excess, depth, depth - excess,
         start, end, AudioFrameReference(play_audio_.front().packet->GetReferenceTimeUs(), remaining),
         playback_source_audio_frames_, playback_live_shed_frames_});
     return remaining;
@@ -472,8 +464,10 @@ class Player::State {
     std::ofstream log(root_ + "/live-audio-shed.jsonl");
     for (const auto& row : live_audio_sheds_) {
       std::ostringstream fields;
-      fields << ",\"app_us\":" << row.app_us << ",\"underflow_app_us\":" << row.underflow.app_us
-             << ",\"underflow_index\":" << row.underflow.index << ",\"generation\":" << row.generation
+      fields << ",\"app_us\":" << row.app_us;
+      if (row.underflow) fields << ",\"underflow_app_us\":" << row.underflow->app_us
+                               << ",\"underflow_index\":" << row.underflow->index;
+      fields << ",\"generation\":" << row.generation
              << ",\"shed_frames\":" << row.frames << ",\"queue_frames_before\":" << row.before
              << ",\"queue_frames_after\":" << row.after << ",\"omitted_reference_start_us\":" << row.start
              << ",\"omitted_reference_end_us\":" << row.end << ",\"first_retained_reference_us\":" << row.retained
@@ -507,13 +501,15 @@ class Player::State {
     std::optional<std::array<float, 2>> submitted_tail;
     LiveAudioSplice splice;
     LiveAudioRate rate;
+    LiveAudioBacklog backlog;
+    size_t last_written_frames = 0;
     while (device && !failed_ && !output_lost_) {
       CefRefPtr<AlloyGuestAudioPacket> packet;
       std::vector<CefRefPtr<AlloyGuestAudioPacket>> retired;
       bool silence = false, live = false, reset = false;
       uint64_t arrival = 0, dequeued = 0;
-      std::optional<int64_t> corrected_underflow;
-      size_t queued_packets = 0, skip_frames = 0;
+      size_t queued_packets = 0, skip_frames = 0, ready_frames = 0;
+      bool shed = false;
       {
         std::unique_lock lock(mutex_);
         cv_.wait_for(lock, std::chrono::milliseconds(10), [this] {
@@ -524,38 +520,30 @@ class Player::State {
           auto* const head = play_audio_.front().packet.get();
           const bool same_lifetime = source_epoch == source_state_epoch_ && generation == head->GetGeneration() &&
               next_source.Continues(head->GetFirstSample(), head->GetReferenceTimeUs(), head->GetGapTimeUs());
-          if (same_lifetime && submitted_tail && clock_ready_ && !source_stopped_ && !stopping_ &&
-              !failed_ && !output_lost_ && device->HasLiveUnderflow()) {
-            // Never wait for Pulse while holding the ingress / picture lock.
-            lock.unlock();
-            const auto observation = device->Observe(now_, true);
-            if (!AudioObservation(observation, false)) break;
-            lock.lock();
-            if (output_lost_) break;  // The monitor may have retired the queue.
-            if (observation.live_underflow && source_epoch == source_state_epoch_ && !source_stopped_ &&
-                !stopping_ && !failed_ && !output_lost_) {
-              const auto& event = *observation.live_underflow;
-              if (const auto skip = ShedLiveAudio(event, *observation.timing, generation, retired)) {
-                skip_frames = *skip;
-                splice.Begin(*submitted_tail);
-                corrected_underflow = event.index;
-              }
+          live = !source_stopped_ && !stopping_;
+          reset = !same_lifetime || !live;
+          if (reset) backlog.Reset();
+          if (live) {
+            ready_frames = LiveAudioDepth(head->GetGeneration());
+            const size_t excess = backlog.Excess(ready_frames, last_written_frames);
+            if (excess && submitted_tail) {
+              skip_frames = ShedLiveAudio(ready_frames, excess, generation, retired);
+              ready_frames -= excess;
+              splice.Begin(*submitted_tail);
+              shed = true;
             }
           }
-          live = !source_stopped_ && !stopping_;
-          reset = !same_lifetime || source_epoch != source_state_epoch_ || !live;
           source_epoch = source_state_epoch_;
           packet = play_audio_.front().packet; arrival = play_audio_.front().arrival_us;
           play_audio_.pop_front(); queued_packets = play_audio_.size(); dequeued = now_();
         }
         else if (stopping_ || failed_) break;
         else if (source_stopped_ && end) silence = true;
-        else continue;
+        else { backlog.Reset(); continue; }
       }
       retired.clear();  // Release shed live leases outside the shared lock.
-      if (corrected_underflow) device->CompleteLiveUnderflow(*corrected_underflow);
       if (reset || silence) { submitted_tail.reset(); splice.Reset(); }
-      if (reset || silence || corrected_underflow) rate.Reset();
+      if (reset || silence || shed) rate.Reset();
       std::vector<float> samples = packet ? Interleaved(packet) : std::vector<float>(960, 0);
       if (samples.size() <= 2 * skip_frames) { Fail("audio-copy"); break; }
       if (packet && generation && generation != packet->GetGeneration()) {
@@ -568,66 +556,27 @@ class Player::State {
       auto* pcm = samples.data() + 2 * skip_frames;
       size_t count = samples.size() - 2 * skip_frames;
       const size_t source_frames = count / 2;
-      double step = rate.step();
       std::optional<AudioDevice::Timing> before;
       const uint64_t wait_started = now_();
       if (packet) {
-        for (;;) {
-          const auto observation = device->Observe(now_);
-          if (!AudioObservation(observation, false)) break;
-          before = observation.timing;
-          // Timing availability is not transport health. Preserve PCM through
-          // the writable native FIFO; never invent latency or wait on an observer.
-          if (!before) break;
-          // Native write position minus reported playback position locates the
-          // next sample on the device timeline, including underrun state. A
-          // stopped stream's raw sink/read/write timing describes its queued
-          // bytes; an interpolator frozen after underrun is not a running FIFO.
-          const uint64_t queued = before->QueuedUs();
-          std::unique_lock lock(mutex_);
-          if (failed_ || output_lost_) break;
-          if (!clock_ready_) {
-            cv_.wait(lock, [this] { return clock_ready_ || failed_ || stopping_ || output_lost_; });
-            if (!clock_ready_) break;
-            continue;
-          }
-          const auto delay = configured_audio_delay_us_ ? configured_audio_delay_us_ : picture_latency_.delay_us();
-          const int64_t wait = AudioWriteWait(reference, now_(), offset_, delay, queued);
-          if (wait <= 0) {
-            if (live && before->playing) {
-              LiveAudioRun run(generation);
-              run.Include(generation, packet->GetFirstSample() + skip_frames, reference,
-                          source_frames, packet->GetGapTimeUs());
-              for (const auto& entry : play_audio_) {
-                const auto& next = entry.packet;
-                if (!run.Include(next->GetGeneration(), next->GetFirstSample(), next->GetReferenceTimeUs(),
-                                 next->GetFrames(), next->GetGapTimeUs())) break;
-              }
-              // Match the already established playback delay, with space for
-              // the next packet to arrive before the device reaches the tail.
-              const double target = std::max({LiveAudioRate::kTargetFrames,
-                  delay * LiveAudioRate::kFramesPerUs, double(before->tlength + uint64_t(before->minreq)) / 8});
-              step = rate.MatchDepth(before->position_us * LiveAudioRate::kFramesPerUs,
-                  queued * LiveAudioRate::kFramesPerUs, run.frames() - source_frames, target);
-            }
-            break;
-          }
-          // Re-evaluate after clock exchanges and device consumption. A close
-          // drains queued source audio on the same timeline; it never discards it.
-          cv_.wait_for(lock, std::chrono::microseconds(std::min<int64_t>(wait, 10000)));
+        const auto observation = device->Observe(now_, device->HasLiveUnderflow());
+        if (!AudioObservation(observation, false)) break;
+        before = observation.timing;
+        // Keep native stop evidence when available, not as permission to cut.
+        if (observation.live_underflow) {
+          if (shed) live_audio_sheds_.back().underflow = observation.live_underflow;
+          device->CompleteLiveUnderflow(observation.live_underflow->index);
         }
-        if (failed_ || output_lost_) break;
       }
-      if (output_lost_) break;
-      LiveAudioRate::Resampled converted;
+      if (failed_ || output_lost_) break;
+      std::vector<float> converted;
       if (live) {
+        const double step = rate.MatchDepth(ready_frames - std::min(ready_frames, source_frames));
         converted = rate.Convert(std::span<const float>(pcm, count), step);
-        if (!converted.pcm.empty()) {
-          pcm = converted.pcm.data(); count = converted.pcm.size();
+        if (!converted.empty()) {
+          pcm = converted.data(); count = converted.size();
         } else {
           rate.Reset();  // Do not consume a one-frame packet without writing it.
-          converted.first_source_frame = 0;
-          converted.source_step = 1;
         }
         splice.Apply(pcm, count / 2);
       }
@@ -640,6 +589,7 @@ class Player::State {
         break;
       }
       const auto write_done = now_();
+      last_written_frames = live ? submitted / (2 * sizeof(float)) : 0;
       if (live) submitted_tail = std::array<float, 2>{pcm[count - 2], pcm[count - 1]};
       auto observation = device->Observe(now_);
       if (!AudioObservation(observation, false)) break;
@@ -658,14 +608,6 @@ class Player::State {
         after = observation.timing;
       }
       const auto latency = after ? std::max<int64_t>(0, after->latency_us) : 0;
-      constexpr size_t kFrameBytes = 2 * sizeof(float);
-      if (live && before && after && !triggered &&
-          after->write_index - before->write_index == static_cast<int64_t>(submitted)) {
-        rate.Submitted(before->write_index / double(kFrameBytes), submitted / kFrameBytes,
-            reference * LiveAudioRate::kFramesPerUs + converted.first_source_frame, converted.source_step);
-      } else {
-        rate.InvalidatePlayhead();
-      }
       end = packet ? AudioFrameReference(packet->GetReferenceTimeUs(), packet->GetFrames()) : end + 10000;
       if (packet) next_source = {packet->GetFirstSample() + packet->GetFrames(), end};
       const auto at = now_();
@@ -788,19 +730,18 @@ class Player::State {
           owned->pixels = std::move(pixels); front = std::move(owned);
         }
         const auto at = now_();
-        uint64_t latency = 0, audio_delay = 0;
+        uint64_t latency = 0;
         {
           std::lock_guard lock(mutex_);
           picture_latency_.ObserveAdmission(front->ready_app_us, at);
           latency = picture_latency_.delay_us();
-          audio_delay = configured_audio_delay_us_ ? configured_audio_delay_us_ : latency;
         }
         cv_.notify_all();
         const auto code = Inspect(*front);
         presented_ << "{\"tick\":" << tick << ",\"app_us\":" << at
                     << ",\"reference_us\":" << front->GetReferenceTimeUs()
                     << ",\"ready_app_us\":" << front->ready_app_us
-                    << ",\"picture_latency_us\":" << latency << ",\"audio_delay_us\":" << audio_delay
+                    << ",\"picture_latency_us\":" << latency << ",\"audio_delay_us\":0"
                    << ",\"document\":" << front->GetDocumentId() << ",\"generation\":" << front->GetGeneration()
                    << ",\"numbered\":" << (code.valid ? "true" : "false") << ",\"number\":" << code.number
                    << ",\"content_hash\":" << code.content_hash
@@ -865,7 +806,7 @@ class Player::State {
     };
     uint64_t previous_reference = 0;
     auto presented = [this, &previous_reference](const WindowPicture& picture, const WindowPresentation& feedback) {
-      uint64_t latency, audio_delay;
+      uint64_t latency;
       PresentationTiming timing;
       {
         std::lock_guard lock(mutex_);
@@ -873,7 +814,6 @@ class Player::State {
           picture_latency_.Observe(picture.reference_us, picture.ready_app_us, feedback.app_us, offset_);
         previous_reference = picture.reference_us;
         latency = picture_latency_.delay_us();
-        audio_delay = configured_audio_delay_us_ ? configured_audio_delay_us_ : latency;
         if (timing_ && feedback.stable && feedback.source_update && feedback.latched_app_us &&
             picture.clock_generation == clock_generation_ && picture.document == timing_document_ &&
             picture.generation == timing_geometry_) {
@@ -895,7 +835,7 @@ class Player::State {
       cv_.notify_all();
       if (interactive_) return;
       auto metadata = picture; metadata.pixels.reset(); metadata.gpu.reset();
-      native_presentations_.push_back({std::move(metadata), feedback, latency, audio_delay});
+      native_presentations_.push_back({std::move(metadata), feedback, latency});
     };
     auto reset = [this] {
       PresentationTiming clear;
@@ -1194,7 +1134,7 @@ class Player::State {
   std::optional<AudioDevice::Route> playback_route_;
   bool wayland_window_ = false;
   WaylandWindow window_;
-  struct NativeObservation { WindowPicture picture; WindowPresentation feedback; uint64_t latency, audio_delay; };
+  struct NativeObservation { WindowPicture picture; WindowPresentation feedback; uint64_t latency; };
   std::vector<NativeObservation> native_presentations_;
   struct PlaybackObservation {
     uint64_t app_us, source_end_us, device_latency_us, arrival_us, dequeued_us;
@@ -1207,7 +1147,7 @@ class Player::State {
   };
   std::deque<PlaybackObservation> playback_observations_;
   struct LiveAudioShed {
-    LiveAudioUnderflow::Event underflow;
+    std::optional<LiveAudioUnderflow::Event> underflow;
     uint64_t app_us, generation;
     size_t frames, before, after;
     uint64_t start, end, retained, submitted, total;
@@ -1218,7 +1158,6 @@ class Player::State {
   AudioDevice::Observation last_playback_clock_, last_monitor_clock_;
   int64_t offset_ = 0;
   uint64_t uncertainty_ = 0, audio_base_ = 0, audio_admission_base_ = 0, video_base_ = 0;
-   uint64_t configured_audio_delay_us_ = 0;
    PictureLatency picture_latency_;
   uint64_t audio_samples_ = 0, video_frames_ = 0, video_gaps_ = 0, audio_gaps_ = 0;
     uint64_t source_audio_frames_ = 0, timestamp_gap_frames_ = 0, playback_source_audio_frames_ = 0;
@@ -1248,12 +1187,12 @@ class Player::State {
 };
 Player::Player() : failed_gpu_(std::make_unique<WindowGpuRetirements>()) {}
 Player::~Player() = default;
-bool Player::Start(std::string root, std::function<uint64_t()> clock, Report report, uint64_t delay_us,
+bool Player::Start(std::string root, std::function<uint64_t()> clock, Report report,
                    bool wayland_window, Timing timing, std::shared_ptr<InteractiveWindow> interactive,
                    WaylandWindow::Resize resize, bool display_only) {
   if (GetState()) return false;
   auto state = std::make_shared<State>(failed_gpu_.get());
-  if (!state->Start(std::move(root), std::move(clock), std::move(report), delay_us, wayland_window,
+  if (!state->Start(std::move(root), std::move(clock), std::move(report), wayland_window,
                     std::move(timing), std::move(interactive), std::move(resize), display_only)) return false;
   {
     std::lock_guard lock(state_mutex_);

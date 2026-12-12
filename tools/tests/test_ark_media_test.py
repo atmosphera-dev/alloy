@@ -952,6 +952,46 @@ print('OWNED_DESCENDANTS_REAPED')
                 self.assertIn(message, result['receipt_error'])
                 self.assertIsNone(result['checks']['audio_preserved'])
 
+    def test_bad_receipt_frame_counts_are_invalid_before_grading(self):
+        state = dict(self.gate_values()['state'], video_frames=0, event='player-result')
+        pcm = dict(event='pcm', frames=480)
+        submission = dict(event='pcm-submission', source_frames=480)
+        end = dict(event='finished', ok=True)
+        for rows, invalid_key in (
+            ([pcm, dict(event='pcm-submission')], 'source_frames'),
+            ([pcm, submission, dict(event='playback-shed', shed_frames='0')], 'shed_frames'),
+            ([dict(pcm, frames=True), submission], 'frames'),
+            ([dict(pcm, frames=-1), submission], 'frames'),
+        ):
+            with self.subTest(rows=rows):
+                write_receipts(self.root / receipts.NAME, [*rows, state, end])
+                result = runner.assessment(self.root, [], 1, analyze, {'valid': True})
+                self.assertEqual(result['status'], 'INVALID')
+                self.assertIn(invalid_key, result['receipt_error'])
+                self.assertIsNone(result['checks']['audio_preserved'])
+
+    def test_receipt_error_does_not_hide_stage_cleanup_failure(self):
+        for name, clean in [('short', True), ('sustained', False)]:
+            with self.subTest(clean=clean), \
+                 mock.patch.object(runner, 'ScratchTracker') as tracker, \
+                 mock.patch.object(runner, 'environment', side_effect=receipts.ReceiptError('missing receipts')), \
+                 mock.patch.object(runner, 'cleanup_children', return_value=dict(passed=clean, remaining_pids=[])), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                tracker.return_value.finish.return_value = dict(passed=True, leftovers=[])
+                result = runner.run_stage(self.root, self.root, name, 60, {}, mock.Mock())
+                self.assertEqual(result['status'], 'INVALID' if clean else 'FAIL')
+                self.assertEqual(result['receipt_error'], 'missing receipts')
+                self.assertFalse(result['passed'])
+
+    def test_receipt_disk_budget_includes_both_retained_load_phases(self):
+        seconds = 10_000
+        phase_bytes = receipts.HEADER.size + receipts.RECORD_SIZE * receipts.capacity(2 * (seconds + 10))
+        stages = [(name, seconds) for name in ('idle', 'display-only', 'full')]
+        self.assertEqual(runner.receipt_disk_budget(stages, desktop_impact_mode=True), 2 * phase_bytes)
+        short = receipts.HEADER.size + receipts.RECORD_SIZE * receipts.capacity(runner.SHORT_STAGE_WALL_CAP)
+        self.assertEqual(runner.receipt_disk_budget([('short', 60)]), short)
+        self.assertGreater(runner.receipt_disk_budget([('short', 60), ('sustained', 1800)]), short)
+
     def assess_numbered_frames(self, *, decode_error=None):
         app = self.root / 'app'
         app.mkdir()

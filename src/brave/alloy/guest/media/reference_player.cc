@@ -644,9 +644,10 @@ class Player::State {
       const auto write_started = now_();
       size_t submitted = 0;
       const bool written = device->Write(pcm, count * sizeof(float), live, &submitted);
+      const auto write_done = now_();
       const size_t submitted_source = packet ? source_frames * submitted / (count * sizeof(float)) : 0;
       playback_source_audio_frames_ += submitted_source;
-      if (receipt_ && submitted) receipt_("pcm-submission", ",\"app_us\":" + std::to_string(now_()) +
+      if (receipt_ && submitted) receipt_("pcm-submission", ",\"app_us\":" + std::to_string(write_done) +
           ",\"generation\":" + std::to_string(generation) + ",\"reference_us\":" + std::to_string(reference) +
           ",\"sequence\":" + std::to_string(packet ? packet->GetSequence() : 0) +
           ",\"source_frames\":" + std::to_string(submitted_source) +
@@ -655,7 +656,6 @@ class Player::State {
         if (AudioObservation(device->Health(now_, "write"), false)) Fail("audio-write");
         break;
       }
-      const auto write_done = now_();
       if (live) submitted_tail = std::array<float, 2>{pcm[count - 2], pcm[count - 1]};
       auto observation = device->Observe(now_);
       if (!AudioObservation(observation, false)) break;

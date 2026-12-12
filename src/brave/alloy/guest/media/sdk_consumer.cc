@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -89,6 +90,15 @@ uint64_t Hash(const void* data, size_t bytes) {
 using alloy::reference::InteractiveWindow;
 using alloy::reference::ReadNumericOperands;
 using alloy::reference::WindowInput;
+bool ParseReceiptCapacity(std::string_view operand, uint64_t& capacity) {
+  uint64_t value = 0;
+  const auto end = operand.data() + operand.size();
+  const auto [next, error] = std::from_chars(operand.data(), end, value);
+  if (error != std::errc{} || next != end || !value) return false;
+  capacity = value;
+  return true;
+}
+
 void DrawClickTiming(void* data, int width, int height, const std::string& text) {
   auto* surface = cairo_image_surface_create_for_data(static_cast<unsigned char*>(data), CAIRO_FORMAT_RGB24,
       width, height, width * 4);
@@ -607,8 +617,7 @@ int main(int argc, char** argv) {
     else if (argument == "--gpu-adapter" && i + 1 < argc) node = argv[++i];
     else if (argument == "--gpu-display" && i + 1 < argc) display = argv[++i];
     else if (argument == "--grading-receipts" && i + 1 < argc && !receipt_capacity) {
-      std::istringstream slots(argv[++i]);
-      if (!ReadNumericOperands(slots, receipt_capacity) || !receipt_capacity) return 2;
+      if (!ParseReceiptCapacity(argv[++i], receipt_capacity)) return 2;
     }
     else return 2;
   }

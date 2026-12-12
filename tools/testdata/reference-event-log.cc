@@ -54,6 +54,14 @@ bool Exhaustion(const std::filesystem::path& path) {
   return rejected && !tiny.Seal() &&
       std::string_view(ReferenceReceipts::Reason(tiny.failure())) == "receipt capacity exhausted";
 }
+
+bool ReceiptCapacityOperands() {
+  uint64_t capacity = 0;
+  for (auto operand : {"", "0", "-1", "3garbage", "3 4", "18446744073709551616"}) {
+    if (ParseReceiptCapacity(operand, capacity) || capacity != 0) return false;
+  }
+  return ParseReceiptCapacity("3", capacity) && capacity == 3;
+}
 }  // namespace
 
 extern "C" size_t __wrap_fwrite(const void* ptr, size_t size, size_t count, FILE*) {
@@ -66,6 +74,7 @@ extern "C" size_t __wrap_fwrite(const void* ptr, size_t size, size_t count, FILE
 }
 
 int main() {
+  if (!ReceiptCapacityOperands()) return Fail("FAIL: malformed receipt capacity accepted\n");
   const char* tmp = getenv("TMPDIR");
   if (!tmp) return Fail("FAIL: set disk-backed TMPDIR\n");
   auto prefix = (std::filesystem::path(tmp) / "test-receipts-XXXXXX").string();

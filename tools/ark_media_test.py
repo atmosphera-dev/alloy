@@ -217,7 +217,18 @@ def select_render_node(override=None, *, sysfs=Path('/sys/class/drm'), devfs=Pat
     return dict(node=str(node), driver=driver, name=name, pci_id=pci_id, pci_slot=pci_slot)
 
 
-def preflight(root, metadata, results, *, interactive=False, render_node=None):
+def stage_receipt_capacity(seconds, wall_budget=None):
+    return grading_receipts.capacity(2 * (seconds + 10) if wall_budget is None else wall_budget)
+
+
+def receipt_disk_budget(stages, *, desktop_impact_mode=False):
+    return sum(grading_receipts.HEADER.size + grading_receipts.RECORD_SIZE * stage_receipt_capacity(
+        seconds, None if desktop_impact_mode else SHORT_STAGE_WALL_CAP if name == 'short' else RUN_WALL_CAP)
+        for name, seconds in stages if not (desktop_impact_mode and name == 'idle'))
+
+
+def preflight(root, metadata, results, *, interactive=False, render_node=None,
+              stages=(), desktop_impact_mode=False):
     require(os.geteuid() != 0, 'Run this as your normal user, without sudo.')
     require(platform.machine() == 'x86_64', 'This bundle requires x86-64 Linux.')
     session = wayland_session()
@@ -243,7 +254,7 @@ def preflight(root, metadata, results, *, interactive=False, render_node=None):
     # Derived from PCM/monitor/mux copies, timing logs and the delivered fixture.
     seconds = 3600 + 2 * 20
     required = seconds * (48000 * 8 * 3 + 100 * 2048 + 60 * 2048) + 2 * (root / 'fixtures/source.mp4').stat().st_size
-    required += (grading_receipts.capacity(seconds) + grading_receipts.capacity(0)) * grading_receipts.RECORD_SIZE
+    required += receipt_disk_budget(stages, desktop_impact_mode=desktop_impact_mode)
     if interactive:
         required = 0  # No recording or long-run disk estimate.
     free = shutil.disk_usage(results).free
@@ -688,6 +699,16 @@ def invalid_receipts(seconds, error):
                 checks=dict(audio_preserved=None))
 
 
+def receipt_frame_total(rows, kind, key):
+    total = 0
+    for row in rows:
+        count = row.get(key)
+        if type(count) is not int or count < 0:
+            raise grading_receipts.ReceiptError(f'Invalid {key} in {kind} grading receipt.')
+        total += count
+    return total
+
+
 def assessment(root, events, seconds, analyze, visibility, collection=None, *, evidence=None):
     # events was formerly sourced from stdout. Only the complete file counts.
     try:
@@ -703,8 +724,9 @@ def assessment(root, events, seconds, analyze, visibility, collection=None, *, e
             raise grading_receipts.ReceiptError('Encoded-picture grading receipt count is incomplete.')
         for kind, key, total in (('pcm-submission', 'source_frames', 'playback_source_audio_frames'),
                                  ('playback-shed', 'shed_frames', 'playback_live_shed_frames')):
-            if sum(row[key] for row in evidence.tables[kind]) != state.get(total, 0):
+            if receipt_frame_total(evidence.tables[kind], kind, key) != state.get(total, 0):
                 raise grading_receipts.ReceiptError(f'{kind} grading receipts do not match the player total.')
+        observed = receipt_frame_total(pcm, 'pcm', 'frames')
     except grading_receipts.ReceiptError as error:
         return invalid_receipts(seconds, error)
     app = root / 'app'
@@ -754,7 +776,6 @@ def assessment(root, events, seconds, analyze, visibility, collection=None, *, e
             'Recording picture count changed during encoding/muxing.')
     pts_error = mux_timing.check_frames(decoded_ids, supplied, timing, encoder['streams'][0]['time_base'],
                                         state['video_base_us'], state['audio_admission_base_us'])
-    observed = sum(v['frames'] for v in pcm)
     checks = gate_checks(seconds, state, live, recording, inputs, rates, observed, True, valid,
                          coverage_seconds=collection['valid_seconds'] if collection else None,
                          input_order=False if endpoints['valid_order_failed'] else
@@ -965,6 +986,7 @@ def interactive_session(bundle, results, url, native_timing, session, render_nod
 
 
 SHORT_STAGE_WALL_CAP = 140
+RUN_WALL_CAP = 3600
 
 
 def probe_interval(index):
@@ -1102,7 +1124,7 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
                 result['passed'] = True
                 return result
         display_only = desktop_impact_mode and name == 'display-only'
-        wall_budget = (wall_deadline - wall_time()) if wall_deadline is not None else 2 * (seconds + 10)
+        wall_budget = (wall_deadline - wall_time()) if wall_deadline is not None else None
 
         class Handler(http.server.SimpleHTTPRequestHandler):
             def log_message(self, *_):
@@ -1129,7 +1151,7 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
             ['--wayland-window'] + picture_arguments(hardware) +
             (['--display-only'] if display_only else []) +
             (['--native-frame-timing'] if native_frame_timing else []), scratch, pass_fds=fds,
-            receipt_capacity=grading_receipts.capacity(wall_budget))
+            receipt_capacity=stage_receipt_capacity(seconds, wall_budget))
         if isolation:
             isolation.check_app(client.process.pid)
             isolation.check_listeners()
@@ -1290,7 +1312,6 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
             result['scratch_cleanup'] = check
             result['process_cleanup'] = processes
             result['cleanup_errors'] = cleanup_errors
-            result['passed'] = bool(result['passed'] and check['passed'] and processes['passed'] and not cleanup_errors)
             if 'visibility' not in result and (root / 'app/display.jsonl').exists():
                 def retain_display():
                     from guest_test_support.media import visibility
@@ -1299,10 +1320,12 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
                     hardware.setdefault('display_measurements', {})[name] = dict(result['visibility'], evidence=f'{name}/app/display.jsonl')
                     save(results / 'hardware.json', hardware)
                 attempt('Retain display feedback', retain_display)
-            if 'receipt_error' in result:
-                result['status'] = 'INVALID'
-            elif 'error' in result or cleanup_errors or not check['passed'] or not processes['passed']:
+            cleanup_ok = check['passed'] and processes['passed'] and not cleanup_errors
+            result['passed'] = bool(result['passed'] and cleanup_ok)
+            if 'error' in result or not cleanup_ok:
                 result['status'] = 'FAIL'
+            elif 'receipt_error' in result:
+                result['status'] = 'INVALID'
             else:
                 result.setdefault('status', 'PASS' if result['passed'] else 'FAIL')
             if not processes['passed']:
@@ -1452,7 +1475,7 @@ def main(argv=None):
         stages = {}
         whole_scratch = ScratchTracker(os.getpid())
         control = hardware = None
-        wall_deadline = wall_time() + 3600
+        wall_deadline = wall_time() + RUN_WALL_CAP
         try:
             # Unix-domain sockets need the short caller-supplied TMPDIR, not
             # the nested control or app scratch paths under results/.
@@ -1472,7 +1495,8 @@ def main(argv=None):
                          'XDG_STATE_HOME', 'PULSE_SERVER', 'DBUS_SESSION_BUS_ADDRESS',
                         'DBUS_SYSTEM_BUS_ADDRESS'):
                 os.environ[key] = private[key]
-            hardware = preflight(bundle, metadata, results, render_node=args.render_node)
+            hardware = preflight(bundle, metadata, results, render_node=args.render_node,
+                                 stages=requested_stages, desktop_impact_mode=impact)
             save(results / 'hardware.json', hardware)
             # Reap adopted descendants from our own children, not desktop processes.
             require(ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0,

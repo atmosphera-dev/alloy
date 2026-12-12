@@ -76,7 +76,10 @@ class ReferenceReceipts {
     std::memcpy(entry.payload, payload.data(), payload.size());
     entry.size = payload.size();
     entry.checksum = Checksum(payload);
-    Atomic(entry.published).store(slot + 1, std::memory_order_release);
+    // Publication and scans share one order. Without it, two producers can
+    // both miss the other's slot and leave a permanent hole in the live prefix
+    // until another producer arrives, even though both posts completed.
+    Atomic(entry.published).store(slot + 1, std::memory_order_seq_cst);
     Advance();
     return true;
   }
@@ -130,7 +133,7 @@ class ReferenceReceipts {
     auto next = committed.load(std::memory_order_acquire);
     // Acquire each slot before publishing it via the shared commit index.
     while (next < header_->capacity &&
-           Atomic(records_[next].published).load(std::memory_order_acquire) == next + 1) {
+           Atomic(records_[next].published).load(std::memory_order_seq_cst) == next + 1) {
       if (committed.compare_exchange_weak(next, next + 1, std::memory_order_acq_rel)) ++next;
     }
   }

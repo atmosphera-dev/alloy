@@ -9,7 +9,9 @@
 #include <unistd.h>
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
+#include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
+#include "base/process/alloy_guest_runtime.h"
 #include "base/strings/string_util.h"
 #include "base/values.h"
 
@@ -80,8 +82,11 @@ std::string LinuxUserNamespaceUnavailableReason() {
 }
 
 std::optional<std::array<std::string, 5>> LinuxProtectionFields(
-    int abi, const LinuxSandboxFacts& sandbox) {
-  if (abi < 3 || !sandbox.observed || !sandbox.browser_nnp ||
+    int abi, const LinuxSandboxFacts& sandbox, bool developmental_unavailable,
+    const std::string& render_node, const std::string& requested_render_node,
+    bool gpu_ready, bool gpu_node_usable, StartupCompositor startup_compositor) {
+  if ((developmental_unavailable ? abi != 0 : abi < 3) ||
+      !sandbox.observed || !sandbox.browser_nnp ||
       !sandbox.renderer_nnp || sandbox.renderer_seccomp != 2 ||
       sandbox.renderer_capabilities ||
       sandbox.route != "userns")
@@ -89,9 +94,9 @@ std::optional<std::array<std::string, 5>> LinuxProtectionFields(
 
   base::DictValue coverage;
   coverage.Set("before_engine", true);
-  coverage.Set("browser", "landlock");
-  coverage.Set("ordinary_fork_exec", "inherited-landlock");
-  coverage.Set("zygote_forks", "inherited-landlock");
+  coverage.Set("browser", developmental_unavailable ? "unavailable" : "landlock");
+  coverage.Set("ordinary_fork_exec", developmental_unavailable ? "no-filesystem-enforcement" : "inherited-landlock");
+  coverage.Set("zygote_forks", developmental_unavailable ? "no-filesystem-enforcement" : "inherited-landlock");
   coverage.Set("runtime_supervision", "registered-native-entries-and-pidfds");
   coverage.Set("process_enclosure", "clone3-CLONE_PIDFD-CLONE_NEWUSER-CLONE_NEWPID; init-death-kernel-kill-and-reap");
   coverage.Set("process_view", "private-PID-namespace-procfs; separate-POSIX-session");
@@ -119,15 +124,28 @@ std::optional<std::array<std::string, 5>> LinuxProtectionFields(
   native.Set("renderer", std::move(renderer));
   native.Set("other_roles", "upstream-role-specific; no blanket-seccomp-claim");
   native.Set("setuid_helper", "never-used-in-guest-mode");
-  native.Set("oom_adjustment", "native-truncating-writes-refused; renderer-scores-inherited");
+  native.Set("oom_adjustment", developmental_unavailable ? "upstream-native" : "native-truncating-writes-refused; renderer-scores-inherited");
 
   base::DictValue limits;
-  limits.Set("backend", "landlock");
+  limits.Set("backend", developmental_unavailable ? "unavailable" : "landlock");
   limits.Set("abi", abi);
-  limits.Set("handled", "write,truncate,create,remove,rename,link; device-node-creation-denied-even-in-RAM");
-  limits.Set("procfs_exception", "WRITE_FILE across private procfs, not per-PID; no truncate/create/remove grant");
+  limits.Set("handled", developmental_unavailable ? "none; filesystem-writes-not-denied; managed-writer-redirection-only" : "write,truncate,create,remove,rename,link; device-node-creation-denied-even-in-RAM");
+  limits.Set("procfs_exception", developmental_unavailable ? "not-restricted on private procfs" : "WRITE_FILE across private procfs, not per-PID; no truncate/create/remove grant");
   limits.Set("process_isolation", "not-isolated-from-other-same-user-processes-for-ambient-IPC; PID/procfs-view-and-POSIX-session-are-private; not-a-distinct-host-UID; non-process-procfs-controls-not-virtualized");
-  limits.Set("device_exceptions", "/dev/null,/dev/random,/dev/urandom WRITE_FILE");
+  limits.Set("device_exceptions", developmental_unavailable ? "not-restricted" : "/dev/null,/dev/random,/dev/urandom WRITE_FILE");
+  limits.Set("desktop_handoff", "no app display or session bus environment, endpoint or descriptor");
+  limits.Set("startup_compositor", startup_compositor == StartupCompositor::kGpu ? "gpu" : "software");
+  if (requested_render_node.empty()) {
+    limits.Set("gpu_pictures", "GPU pictures not requested");
+  } else {
+    limits.Set("requested_render_node", requested_render_node);
+    limits.Set("gpu_pictures", gpu_ready ? "GPU pictures available: display-less DMA-BUF"
+        : gpu_node_usable ? "GPU pictures unavailable: display-less allocator or capture failed"
+                          : "GPU pictures unavailable: selected render node unavailable");
+  }
+  if (!developmental_unavailable && !render_node.empty()) {
+    limits.Set("render_device_exception", render_node + " WRITE_FILE; app-selected DRM render inode only; no truncate/create/remove");
+  }
   limits.Set("metadata_and_atime", "not-refused-by-Landlock");
   limits.Set("preopened_capabilities", "Landlock-does-not-revoke; bootstrap-closes-ungranted-FDs-and-replaces-stdio; exec-discards-old-mappings");
   limits.Set("setup_directory_capabilities", "supervisor-only; dropped-before-engine");
@@ -142,7 +160,43 @@ std::optional<std::array<std::string, 5>> LinuxProtectionFields(
   auto encoded_native = base::WriteJson(native);
   auto encoded_limits = base::WriteJson(limits);
   if (!encoded_coverage || !encoded_native || !encoded_limits) return std::nullopt;
-  return std::array<std::string, 5>{"data-writes-denied", std::move(*encoded_coverage),
+  return std::array<std::string, 5>{developmental_unavailable ? "unavailable" : "data-writes-denied", std::move(*encoded_coverage),
       "verified-tmpfs", std::move(*encoded_native), std::move(*encoded_limits)};
+}
+std::optional<std::array<std::string, 5>> LinuxProtectionFieldsFromBootstrap(
+    int abi, const LinuxSandboxFacts& sandbox,
+    const alloy_guest_bootstrap_facts& validated_facts, bool gpu_ready,
+    bool gpu_node_usable, StartupCompositor startup_compositor) {
+  const std::string requested_node = validated_facts.gpu_adapter;
+  return LinuxProtectionFields(abi, sandbox, validated_facts.developmental_unavailable,
+      validated_facts.gpu_granted ? requested_node : std::string(), requested_node,
+      gpu_ready, gpu_node_usable, startup_compositor);
+}
+
+const char* GpuPictureModeName(GpuPictureMode mode) {
+  switch (mode) {
+    case GpuPictureMode::kGpu: return "gpu";
+    case GpuPictureMode::kCpu: return "cpu";
+    case GpuPictureMode::kCpuOnly: return "cpu-only";
+  }
+}
+bool LinuxRecordGpuPictureMode(std::string& limits_json, GpuPictureMode mode) {
+  auto limits = base::JSONReader::ReadDict(limits_json, base::JSON_PARSE_RFC);
+  if (!limits || !limits->FindString("requested_render_node")) return false;
+  switch (mode) {
+    case GpuPictureMode::kGpu:
+      limits->Set("gpu_pictures", "GPU pictures available: display-less DMA-BUF");
+      break;
+    case GpuPictureMode::kCpu:
+      limits->Set("gpu_pictures", "GPU pictures recovering; using shared memory");
+      break;
+    case GpuPictureMode::kCpuOnly:
+      limits->Set("gpu_pictures", "GPU pictures unavailable for this session; using shared memory");
+      break;
+  }
+  auto encoded = base::WriteJson(*limits);
+  if (!encoded) return false;
+  limits_json = std::move(*encoded);
+  return true;
 }
 }  // namespace alloy::guest

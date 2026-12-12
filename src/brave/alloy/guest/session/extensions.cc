@@ -68,7 +68,7 @@ bool UnpackExtensionReply(const std::string& payload, ExtensionResponse* respons
   if (!UnpackFields(payload, 5, &fields) ||
       !ParseUnsigned(fields[0], &feature) || feature >= kFeatureNames.size() ||
       !ParseUnsigned(fields[1], &id) || !id ||
-      !ParseUnsigned(fields[2], &result) || result > static_cast<uint64_t>(ProviderResult::kFailed) ||
+      !ParseUnsigned(fields[2], &result) || result > static_cast<uint64_t>(ProviderResult::kRetired) ||
       !ParseUnsigned(fields[3], &time)) return false;
   *response = {static_cast<Feature>(feature), id, static_cast<ProviderResult>(result),
                time, std::move(fields[4])};

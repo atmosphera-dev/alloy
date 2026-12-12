@@ -22,7 +22,7 @@ TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 import guest_session_probe as probe
 from guest_test_support.fixtures import Fixtures
-from guest_test_support.session import (Client, descendants, process_role, kill_renderers,
+from guest_test_support.session import (Client, OwnedProcesses, descendants, process_role, kill_renderers,
     navigate_after_crash, assert_navigation_outcomes, RENDERER_CRASH_ABORT)
 
 
@@ -102,9 +102,16 @@ class GuestProbeTests(unittest.TestCase):
                     context = ssl.create_default_context(cafile=fixtures.certificate)
                     self.assertIn(b'trackerExecuted=true', urlopen(
                         fixtures.base + '/gtag/js', context=context, timeout=3).read())
-                    started = time.monotonic()
-                    fixtures.server.shutdown()
-                    self.assertLess(time.monotonic() - started, 2)
+                    stopped = threading.Event()
+                    def shutdown_fixture():
+                        fixtures.server.shutdown()
+                        stopped.set()
+                    worker = threading.Thread(target=shutdown_fixture, daemon=True)
+                    worker.start()
+                    # Watchdog only: shutdown must finish while the idle peer
+                    # remains open, not within a performance ceiling.
+                    self.assertTrue(stopped.wait(timeout=3))
+                    worker.join()
                 finally:
                     idle.close()
 
@@ -177,6 +184,40 @@ class GuestProbeTests(unittest.TestCase):
             self.assertEqual(role, process_role([b'/engine --type=' + role.encode() + b' --flag', b'']))
         self.assertEqual('browser', process_role([b'/engine', b'']))
         self.assertEqual('supervisor', process_role([b'/host', b'--alloy-supervisor', b'']))
+
+    def test_inherited_zygote_title_requires_positive_native_thread_identity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            out = root / 'out with spaces'
+            out.mkdir()
+            engine = out / 'alloy_guest_engine'
+            engine.touch()
+            proc = root / 'proc'
+            for pid, comm, role in ((11, 'DedicatedWorker', 'zygote'),
+                                    (12, 'alloy_guest_eng', 'zygote'),
+                                    (13, None, 'zygote'),
+                                    (14, 'DedicatedWorker', 'utility'),
+                                    (15, 'Compositor', 'zygote'),
+                                    (16, 'VizCompositorTh', 'zygote'),
+                                    (17, 'Chrome_ChildIOT', 'zygote')):
+                row = proc / str(pid)
+                row.mkdir(parents=True)
+                (row / 'exe').symlink_to(engine)
+                (row / 'cmdline').write_bytes(os.fsencode(engine) + b' --type=' + role.encode() + b'\0')
+                if comm is not None:
+                    task = row / 'task' / str(pid + 100)
+                    task.mkdir(parents=True)
+                    (task / 'comm').write_text(comm + '\n')
+            with patch('guest_test_support.session.descendants', return_value=list(range(11, 18))), \
+                 patch('guest_test_support.session.Path', return_value=proc), \
+                 patch('guest_test_support.session.os.pidfd_open', side_effect=lambda _: os.open('/proc/self', os.O_RDONLY)):
+                owned = OwnedProcesses(10, out)
+                try:
+                    self.assertEqual(['renderer', 'zygote', 'zygote', 'utility',
+                                      'renderer', 'gpu-process', 'zygote'],
+                                     [p['role'] for p in owned.members])
+                finally:
+                    owned.close()
 
     def test_process_walk_includes_worker_thread_children(self):
         ready, release = threading.Event(), threading.Event()

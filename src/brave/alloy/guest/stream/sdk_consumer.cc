@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // Explicit synthetic acceptance consumer of the translated public SDK only.
 #include "include/alloy/alloy_guest_session.h"
+#include "include/alloy/alloy_input.h"
 #include "include/cef_api_hash.h"
 #include "include/cef_parser.h"
+
+#include <linux/input-event-codes.h>
 
 #include <atomic>
 #include <condition_variable>
@@ -121,6 +124,13 @@ class Observer final : public AlloyGuestStreamHandler {
   }
   void OnUnavailable() override { Event("unavailable", Field()); }
   void OnClosed() override { Event("stream-closed", Field()); }
+  void OnPresentationTiming(uint64_t epoch, bool phased, uint64_t begin,
+                            uint64_t interval, uint64_t budget) override {
+    Event("native-frame-clock", Field() + ",\"epoch\":" + std::to_string(epoch) +
+          ",\"phased\":" + (phased ? "true" : "false") +
+          ",\"begin\":" + std::to_string(begin) + ",\"interval\":" + std::to_string(interval) +
+          ",\"budget\":" + std::to_string(budget));
+  }
  private:
   std::string Field() const { return ",\"view\":" + std::to_string(view_); }
   const uint64_t view_;
@@ -131,8 +141,11 @@ class Observer final : public AlloyGuestStreamHandler {
 class Consumer final : public AlloyGuestSessionHandler,
                        public AlloyGuestViewHandler {
  public:
-  bool Start() {
-    auto settings = AlloyCreateGuestSettings("memory", "keep", "unavailable", true, "");
+  bool Start(const std::string& gpu_node) {
+    auto settings = gpu_node.empty()
+        ? AlloyCreateGuestSettings("memory", "keep", "unavailable", true, "")
+        : AlloyCreateGuestGpuSettings("memory", "keep", "unavailable", true, "", gpu_node, "", true);
+    recovery_probe_ = !gpu_node.empty();
     auto session = AlloyStartGuestSession(settings, this);
     if (!session) return false;
     std::lock_guard guard(mutex_);
@@ -143,7 +156,8 @@ class Consumer final : public AlloyGuestSessionHandler,
                     CefRefPtr<AlloyGuestProtection>,
                     CefRefPtr<AlloyGuestCapabilities> capabilities) override {
     { std::lock_guard guard(mutex_); session_ = session; }
-    Event("prepared", ",\"stream\":" + std::string(capabilities->IsAvailable("stream") ? "true" : "false"));
+    Event("prepared", ",\"stream\":" + std::string(capabilities->IsAvailable("stream") ? "true" : "false") +
+          ",\"gpu_pictures\":" + (capabilities->IsAvailable("gpu_pictures") ? "true" : "false"));
     session->Accept();
   }
   void OnStateChanged(CefRefPtr<AlloyGuestSession> session, const CefString& state) override {
@@ -165,9 +179,11 @@ class Consumer final : public AlloyGuestSessionHandler,
       if (auto found = geometry_.find(view->GetId()); found != geometry_.end()) geometry = found->second;
     }
     Event("view-ready", ",\"view\":" + std::to_string(view->GetId()));
+    WaitForReadyRelease(view->GetId());
     auto self = CefRefPtr<Consumer>(this);
-    CefRefPtr<Observer> observer = new Observer(view->GetId(), [self](CefRefPtr<AlloyGuestFrame> frame) {
-      self->Frame(frame);
+    CefRefPtr<Observer> observer = new Observer(view->GetId(), [self, id = view->GetId()](CefRefPtr<AlloyGuestFrame> frame) {
+      if (self->recovery_probe_) self->RecoveryFrame(id, frame);
+      else self->Frame(frame);
     }, [self](uint64_t parent, CefRefPtr<AlloyGuestPopup> popup, const CefString& url,
                const CefString& name, int disposition, bool gesture, const CefRect& bounds) {
       { std::lock_guard guard(self->mutex_); self->windows_[popup->GetId()] = popup; }
@@ -182,6 +198,11 @@ class Consumer final : public AlloyGuestSessionHandler,
   }
   void OnTitleChanged(CefRefPtr<AlloyGuestView> view, uint64_t document, const CefString& title) override {
     Event("title", ",\"view\":" + std::to_string(view->GetId()) + ",\"document\":" + std::to_string(document) + ",\"title\":" + Quote(title.ToString()));
+    if (title.ToString().starts_with("INPUT:{\"clicks\":1,")) {
+      std::function<void()> work;
+      { std::lock_guard guard(mutex_); work = std::exchange(retire_on_title_, {}); }
+      if (work) work();
+    }
   }
   void OnNavigationComplete(CefRefPtr<AlloyGuestView> view, uint64_t request,
                             uint64_t document, int status) override {
@@ -244,6 +265,10 @@ class Consumer final : public AlloyGuestSessionHandler,
           ",\"split_pattern\":" + std::string(split ? "true" : "false") +
           ",\"pattern\":" + std::string(pattern ? "true" : "false"));
     std::unique_lock lock(mutex_);
+    if ((input_frame_requested_ || keep_input_frame_) && frame->GetDocumentId() && !frame->GetSurface()) {
+      input_frame_ = frame;
+      if (std::exchange(input_frame_requested_, false)) ReportSeatFrame();
+    }
     if (retain_ && frame->GetDocumentId() && (pattern || split)) {
       presentation_.push_back({frame, checksum});
       recorder_.push_back({frame, checksum});
@@ -258,7 +283,50 @@ class Consumer final : public AlloyGuestSessionHandler,
     CefRefPtr<AlloyGuestStream> stream;
     CefRefPtr<AlloyGuestSession> session;
     { std::lock_guard guard(mutex_); view = view_; stream = stream_; session = session_; }
-    if (operation == "input") {
+    if (operation == "seat-hold-frame") {
+      std::lock_guard guard(mutex_);
+      if (input_frame_) ReportSeatFrame();
+      else input_frame_requested_ = true;
+    } else if (operation == "seat-track-frames") {
+      std::lock_guard guard(mutex_);
+      keep_input_frame_ = true;
+      Event("seat-tracking");
+    } else if (operation == "seat") {
+      std::string what; input >> what;
+      uint64_t id = 0;
+      if (what == "create") {
+        CefRefPtr<AlloyGuestFrame> frame;
+        { std::lock_guard guard(mutex_); frame = input_frame_; }
+        target_ = AlloyCreateGuestInputTarget(stream, frame);
+        if (!seat_) seat_ = AlloyCreateInputSeat();
+      } else if (what == "retire") {
+        if (target_) target_->Retire();
+      } else if (what == "press") {
+        double x = 0, y = 0; input >> x >> y;
+        id = PressSeat(seat_, target_, x, y);
+      } else if (what == "retire-on-title" && seat_ && target_) {
+        double x = 0, y = 0; input >> x >> y;
+        std::lock_guard guard(mutex_);
+        retire_on_title_ = [seat = seat_, target = target_, x, y] {
+          // OnTitleChanged runs on the session I/O thread. Neither command
+          // can be drained until this callback returns, so this is not a race.
+          const auto queued = PressSeat(seat, target, x, y);
+          target->Retire();
+          Event("seat-queued-and-retired", ",\"id\":" + std::to_string(queued));
+        };
+      }
+      Event("seat-command", ",\"id\":" + std::to_string(id) +
+            ",\"target\":" + (target_ ? "true" : "false"));
+    } else if (operation == "feedback") {
+      uint64_t doc = 0, gen = 0, epoch = 0, reference = 0, ready = 0, selected = 0;
+      uint64_t submitted = 0, latch = 0, presented = 0, uncertainty = 0;
+      uint32_t refresh = 0;
+      const bool queued = (input >> doc >> gen >> epoch >> reference >> ready >> selected >>
+          submitted >> latch >> presented >> refresh >> uncertainty) && stream &&
+          stream->ReportPresentationFeedback(doc, gen, epoch, reference, ready, selected,
+                                             submitted, latch, presented, refresh, uncertainty);
+      Event("feedback-queued", std::string(",\"ok\":") + (queued ? "true" : "false"));
+    } else if (operation == "input") {
       uint64_t target = 0, document = 0, generation = 0, capture = 0;
       std::string source, kind;
       input >> target >> source >> document >> generation >> capture >> kind;
@@ -348,6 +416,14 @@ class Consumer final : public AlloyGuestSessionHandler,
             ",\"capture_us\":" + std::to_string(frame ? frame->capture_us : 0) +
             ",\"b\":" + std::to_string(bytes[0]) + ",\"g\":" + std::to_string(bytes[1]) +
             ",\"r\":" + std::to_string(bytes[2]) + ",\"a\":" + std::to_string(bytes[3]));
+    } else if (operation == "ready-barrier") {
+      uint64_t target = 0; input >> target;
+      SetReadyBarrier(target);
+    } else if (operation == "cpu-barrier") {
+      uint64_t target = 0; input >> target;
+      SetCpuBarrier(target);
+    } else if (operation == "create-view") {
+      CreateView(session);
     } else if (operation == "close-view") {
       uint64_t target = 0; input >> target;
       { std::lock_guard guard(mutex_); if (auto found = views_.find(target); found != views_.end()) view = found->second; else view = nullptr; }
@@ -399,6 +475,7 @@ class Consumer final : public AlloyGuestSessionHandler,
       if (session) session->Terminate();
       std::unique_lock lock(mutex_);
       stall_ = false; stall_cv_.notify_all();
+      ready_barrier_ = cpu_barrier_ = 0; ready_cv_.notify_all();
       closed_cv_.wait(lock, [this] { return closed_; });
       lock.unlock();
       Command("release all");
@@ -410,6 +487,54 @@ class Consumer final : public AlloyGuestSessionHandler,
     return true;
   }
  private:
+  void SetCpuBarrier(uint64_t view) {
+    std::lock_guard lock(mutex_);
+    cpu_barrier_ = view;
+    ready_cv_.notify_all();
+    Event("cpu-barrier", ",\"view\":" + std::to_string(view));
+  }
+  void RecoveryFrame(uint64_t view, CefRefPtr<AlloyGuestFrame> frame) {
+    const bool gpu = frame->GetGpuBuffer() != nullptr;
+    Event("recovery-frame", ",\"view\":" + std::to_string(view) +
+          ",\"sequence\":" + std::to_string(frame->GetSequence()) +
+          ",\"generation\":" + std::to_string(frame->GetGeneration()) +
+          ",\"document\":" + std::to_string(frame->GetDocumentId()) +
+          ",\"surface\":" + std::to_string(frame->GetSurface()) +
+          ",\"reference\":" + std::to_string(frame->GetReferenceTimeUs()) +
+          ",\"source\":" + std::to_string(frame->GetSourceTimeUs()) +
+          ",\"gpu\":" + (gpu ? "true" : "false"));
+    if (!gpu) {
+      std::unique_lock lock(mutex_);
+      ready_cv_.wait(lock, [this, view] { return cpu_barrier_ != view; });
+    }
+  }
+  void CreateView(CefRefPtr<AlloyGuestSession> session) {
+    const bool queued = session && session->CreateView(128, 96, this);
+    Event("create-queued", queued ? ",\"ok\":true" : ",\"ok\":false");
+  }
+  void SetReadyBarrier(uint64_t view) {
+    std::lock_guard lock(mutex_);
+    ready_barrier_ = view;
+    ready_cv_.notify_all();
+    Event("ready-barrier", ",\"view\":" + std::to_string(view));
+  }
+  void WaitForReadyRelease(uint64_t view) {
+    std::unique_lock lock(mutex_);
+    if (ready_barrier_ != view) return;
+    Event("ready-blocked", ",\"view\":" + std::to_string(view));
+    ready_cv_.wait(lock, [this, view] { return ready_barrier_ != view; });
+  }
+  static uint64_t PressSeat(CefRefPtr<AlloyInputSeat> seat, CefRefPtr<AlloyInputTarget> target,
+                            double x, double y) {
+    if (!seat || !target) return 0;
+    seat->Feed(target, AlloyInputMotion("seat-fixture", 1, 0, x, y));
+    auto result = seat->Feed(target, AlloyInputButton("seat-fixture", 2, BTN_LEFT, true, x, y));
+    return result && result->GetInteractionCount() ? result->GetInteractionId(0) : 0;
+  }
+  void ReportSeatFrame() {
+    Event("seat-frame-held", ",\"generation\":" + std::to_string(input_frame_->GetGeneration()) +
+          ",\"document\":" + std::to_string(input_frame_->GetDocumentId()));
+  }
   struct Geometry { int width; int height; double scale; };
   struct Snapshot {
     uint64_t generation, sequence, capture_us;
@@ -419,7 +544,16 @@ class Consumer final : public AlloyGuestSessionHandler,
   };
   std::mutex mutex_;
   std::condition_variable closed_cv_, stall_cv_;
+  std::condition_variable ready_cv_;
+  uint64_t ready_barrier_ = 0, cpu_barrier_ = 0;
+  bool recovery_probe_ = false;
   bool closed_ = false, retain_ = false, stall_ = false;
+  bool input_frame_requested_ = false;
+  bool keep_input_frame_ = false;
+  CefRefPtr<AlloyGuestFrame> input_frame_;
+  CefRefPtr<AlloyInputSeat> seat_;
+  CefRefPtr<AlloyInputTarget> target_;
+  std::function<void()> retire_on_title_;
   CefRefPtr<AlloyGuestSession> session_;
   CefRefPtr<AlloyGuestView> view_;
   CefRefPtr<AlloyGuestStream> stream_;
@@ -432,12 +566,13 @@ class Consumer final : public AlloyGuestSessionHandler,
   IMPLEMENT_REFCOUNTING(Consumer);
 };
 }
-int main() {
+int main(int argc, char** argv) {
   // Select/verify the SDK version without CefInitialize or CefExecuteProcess.
   const char* hash = cef_api_hash(CEF_API_VERSION, 0);
   if (!hash || strcmp(hash, CEF_API_HASH_PLATFORM)) return 1;
   CefRefPtr<Consumer> consumer = new Consumer;
-  if (!consumer->Start()) return 1;
+  if (argc != 1 && (argc != 3 || std::string(argv[1]) != "--gpu-node")) return 1;
+  if (!consumer->Start(argc == 3 ? argv[2] : "")) return 1;
   std::string line;
   while (std::getline(std::cin, line)) if (!consumer->Command(line)) return 0;
   consumer->Command("quit");

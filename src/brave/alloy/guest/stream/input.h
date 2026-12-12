@@ -4,7 +4,10 @@
 #define BRAVE_ALLOY_GUEST_STREAM_INPUT_H_
 #include <set>
 #include <functional>
+#include <map>
+#include "brave/alloy/guest/providers.h"
 #include "brave/alloy/guest/stream/interaction.h"
+#include "brave/alloy/guest/session/view_referee.h"
 #include "cef/include/alloy/alloy_guest_stream.h"
 #include "cef/include/cef_browser.h"
 namespace alloy::guest::stream {
@@ -18,15 +21,30 @@ bool MapSurfacePoint(const CefRect& view, bool popup_visible,
 class Input {
  public:
   using Receipt = std::function<void(Owner, InteractionData)>;
-  void Reset() { touches_.clear(); buttons_.clear(); }
+  using SendTouch = std::function<void(const CefTouchEvent&)>;
+  using SendKey = std::function<void(const CefKeyEvent&)>;
+  explicit Input(std::shared_ptr<ViewReferee> referee) : referee_(std::move(referee)) {}
+  void DispatchTouch(Owner owner, uint64_t epoch, const CefTouchEvent& event, SendTouch send);
+  void DispatchButton(Owner owner, uint64_t epoch, int button, std::string identity,
+                      bool up, std::function<void()> lost);
+  void CaptureLost(const std::string& identity, std::function<void()> lost);
+  void DispatchKey(Owner owner, uint64_t epoch, const std::string& identity,
+                   const CefKeyEvent& event, SendKey send);
+  void RetireTarget(const std::string& identity, std::function<void()> lost);
   void Dispatch(Owner owner, uint64_t generation, const CefRect& view,
                 bool popup_visible, const CefRect& popup,
-                CefRefPtr<CefBrowser> browser, InteractionData input,
-                std::function<uint64_t()> clock, Receipt receipt);
+                CefRefPtr<CefBrowser> browser, bool document_ready, InteractionData input,
+                std::function<uint64_t()> clock, Receipt receipt, DeliveryCheck check = {},
+                std::function<SendKey()> bind_key = {}, const ProviderReply& provider_reply = {});
  private:
   uint64_t last_id_ = 0;
-  std::set<int> touches_;
-  std::set<int> buttons_;
+  struct HeldTouch { CefTouchEvent event; ViewReferee::Ticket ticket = 0; };
+  const std::shared_ptr<ViewReferee> referee_;
+  std::map<int, std::shared_ptr<HeldTouch>> touches_;
+  std::map<int, std::string> buttons_;
+  ViewReferee::Ticket capture_ = 0;
+  std::map<std::pair<std::string, int>, ViewReferee::Ticket> keys_;
+  uint64_t next_key_ = 1;
 };
 }  // namespace alloy::guest::stream
 #endif

@@ -5,6 +5,7 @@
 #pragma once
 #include "include/cef_base.h"
 #include "include/cef_values.h"
+#include "include/alloy/alloy_guest_media.h"
 #include <vector>
 #if CEF_API_ADDED(CEF_EXPERIMENTAL)
 class AlloyGuestViewHandler;
@@ -107,7 +108,8 @@ class AlloyGuestInteraction : public virtual CefBaseRefCounted {
   virtual CefRefPtr<CefDictionaryValue> GetDetails() = 0;
 };
 ///
-/// EXPERIMENTAL: One immutable full BGRA8, premultiplied-alpha, sRGB CPU picture.
+/// EXPERIMENTAL: One immutable full picture. CPU storage is BGRA8,
+/// premultiplied-alpha, sRGB; GPU storage is the negotiated dma-buf lease.
 /// Its upper-left origin, stride and dimensions are in physical pixels. Retain
 /// independent references for presentation and recording; the producer cannot
 /// reuse its shared-memory slot until the last reference is released. ReadPixels
@@ -116,6 +118,14 @@ class AlloyGuestInteraction : public virtual CefBaseRefCounted {
 /*--cef(source=library,added=experimental)--*/
 class AlloyGuestFrame : public virtual CefBaseRefCounted {
  public:
+  ///
+  /// Return the transport-owned GPU lease, or null for sealed CPU storage.
+  /// GPU pictures have no CPU stride; ReadPixels returns zero, never a hidden
+  /// readback or transport fallback. GetByteSize is the conservative plane-FD
+  /// extent credit (shared backing appearing in several planes is counted per plane).
+  ///
+  /*--cef()--*/
+  virtual CefRefPtr<AlloyGuestGpuBuffer> GetGpuBuffer() = 0;
   ///
   /// Return the session-local view ID.
   ///
@@ -148,11 +158,28 @@ class AlloyGuestFrame : public virtual CefBaseRefCounted {
   /*--cef()--*/
   virtual uint64_t GetDroppedCount() = 0;
   ///
-  /// Session-monotonic microseconds at callback capture. CPU paint has no source
-  /// video timestamp. This is not app/guest clock synchronization or A/V sync.
+  /// Session-monotonic microseconds at callback capture, distinct from the
+  /// original compositor reference. Do not synchronize using callback arrival.
   ///
   /*--cef()--*/
   virtual uint64_t GetCaptureTimeUs() = 0;
+  ///
+  /// True when the original Chromium frame reference time was available.
+  ///
+  /*--cef()--*/
+  virtual bool HasReferenceTime() = 0;
+  ///
+  /// Original frame reference on the session clock, in microseconds. Valid only
+  /// when HasReferenceTime is true. PCM and input use this same clock origin.
+  ///
+  /*--cef()--*/
+  virtual uint64_t GetReferenceTimeUs() = 0;
+  ///
+  /// Original Chromium capture-relative frame timestamp, in microseconds.
+  /// This is source metadata, not a Unix epoch or callback-arrival timestamp.
+  ///
+  /*--cef()--*/
+  virtual int64_t GetSourceTimeUs() = 0;
   ///
   /// Return physical pixel width.
   ///
@@ -197,6 +224,15 @@ class AlloyGuestStreamHandler : public virtual CefBaseRefCounted {
   /*--cef()--*/
   virtual void OnConfigured(uint64_t generation, int width, int height,
                             double scale) = 0;
+  ///
+  /// Optional native frame-clock receipt, only after presentation timing was
+  /// explicitly supplied. begin_time_us is an observed native BeginFrame on
+  /// the session clock, not a derived timestamp or proof of screen latency.
+  /// phased confirms native timing application; budget_us is measured work.
+  ///
+  /*--cef()--*/
+  virtual void OnPresentationTiming(uint64_t output_epoch, bool phased,
+      uint64_t begin_time_us, uint64_t interval_us, uint64_t budget_us) {}
   ///
   /// A full independently usable picture, including recovery after any gap.
   /// Retain the frame to use it after this callback; no history is retained.
@@ -284,6 +320,23 @@ class AlloyGuestStream : public virtual CefBaseRefCounted {
   /*--cef()--*/
   virtual bool Configure(int width, int height, double scale,
                          int frames_per_second) = 0;
+  ///
+  /// EXPERIMENTAL and optional: copied native output timing, on the immutable
+  /// session clock using the existing media clock mapping. The source reference
+  /// is unchanged. ready is source admission; selected/submitted bound actual
+  /// app submission work. latch and presented are actual native observations,
+  /// never callback arrival times. uncertainty includes clock mapping and latch
+  /// timestamp quantization. output_epoch increases on output/clock changes.
+  /// All-zero timing fields clear that epoch; later feedback needs a new epoch.
+  /// Original document/geometry must match. True means queued, not applied.
+  /// One outstanding call plus the latest copied sample bounds pending timing.
+  /// An app that never calls this method retains ordinary automatic cadence.
+  ///
+  /*--cef()--*/
+  virtual bool ReportPresentationFeedback(uint64_t document, uint64_t generation,
+      uint64_t output_epoch, uint64_t source_reference_us, uint64_t ready_us,
+      uint64_t selected_us, uint64_t submitted_us, uint64_t latch_us,
+      uint64_t presented_us, uint32_t refresh_ns, uint64_t uncertainty_us) { return false; }
   ///
   /// Queue a pointer action (move, leave, down or up). Coordinates are DIP local
   /// to the target surface. Document and geometry must still match. All Send*

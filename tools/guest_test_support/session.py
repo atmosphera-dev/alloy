@@ -41,7 +41,7 @@ def descendants(pid):
     return found
 
 
-def process_role(arguments, executable=None):
+def process_role(arguments, executable=None, threads=lambda: ()):
     # Chromium rewrites /proc/cmdline to one space-separated process title.
     # Before that rewrite, the same flags are distinct NUL-separated arguments.
     fields = [field for field in arguments if field]
@@ -57,8 +57,31 @@ def process_role(arguments, executable=None):
     for field in fields:
         match = re.fullmatch(rb'--type=([a-z0-9-]+)', field)
         if match:
-            return match[1].decode()
+            role = match[1].decode()
+            if role == 'zygote':
+                # Linux can retain the zygote title after the child enters
+                # its native main. Use positive, role-specific Chromium thread
+                # identities; common child threads and ancestry cannot prove
+                # that a renderer or GPU process was admitted.
+                names = set(threads())
+                if names & {'CrGpuMain', 'VizCompositorTh', 'GpuWatchdog'}:
+                    return 'gpu-process'
+                if names & {'CrRendererMain', 'Compositor', 'DedicatedWorker'}:
+                    return 'renderer'
+            return role
     return 'browser'
+
+
+def process_threads(proc):
+    try:
+        tasks = list((proc / 'task').iterdir())
+    except FileNotFoundError:
+        return
+    for task in tasks:
+        try:
+            yield (task / 'comm').read_text().rstrip('\n')
+        except FileNotFoundError:
+            continue
 
 
 class OwnedProcesses:
@@ -67,10 +90,11 @@ class OwnedProcesses:
         self.handles = []
         for pid in descendants(app_pid):
             handle = None
+            proc = Path('/proc') / str(pid)
             try:
                 handle = os.pidfd_open(pid)
-                exe = (Path('/proc') / str(pid) / 'exe').resolve(strict=True)
-                argv = (Path('/proc') / str(pid) / 'cmdline').read_bytes().split(b'\0')
+                exe = (proc / 'exe').resolve(strict=True)
+                argv = (proc / 'cmdline').read_bytes().split(b'\0')
             except (FileNotFoundError, ProcessLookupError):
                 if handle is not None:
                     os.close(handle)
@@ -78,9 +102,18 @@ class OwnedProcesses:
             if exe not in {out / 'alloy_guest_host', out / 'alloy_guest_engine'}:
                 os.close(handle)
                 continue
-            role = process_role(argv, str(exe))
+            role = process_role(argv, str(exe), lambda: process_threads(proc))
             self.members.append({'pid': pid, 'exe': str(exe), 'role': role})
             self.handles.append(handle)
+
+    def live_roles(self):
+        roles = set()
+        for entry, handle in zip(self.members, self.handles, strict=True):
+            poll = select.poll()
+            poll.register(handle, select.POLLIN)
+            if not poll.poll(0):
+                roles.add(entry['role'])
+        return roles
 
     def kill(self, role):
         candidates = [(entry, fd) for entry, fd in zip(self.members, self.handles)

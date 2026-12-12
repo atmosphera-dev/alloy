@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/linux_lock/protection.h"
+#include "brave/alloy/guest/bootstrap/facts.h"
 #include "brave/alloy/guest/linux_lock/child_launch.h"
 #include "brave/alloy/guest/linux_lock/test_private_scratch.h"
 
@@ -15,12 +16,15 @@
 #include <string>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
+#include "base/json/json_reader.h"
+#include "base/strings/string_number_conversions.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace alloy::guest {
@@ -76,6 +80,32 @@ TEST(LinuxProtectionReportTest, SeparatesBoundaryLimitsAndUsernsRequirement) {
   EXPECT_EQ((*fields)[4].find("named-RAM-may-remain"), std::string::npos);
 }
 
+TEST(LinuxProtectionReportTest, DevelopmentalUnavailableRequiresExplicitRouteAndNativeSandbox) {
+  const auto observed = ObservedSandbox();
+  EXPECT_FALSE(LinuxProtectionFields(0, observed));
+  EXPECT_FALSE(LinuxProtectionFields(1, observed, true));
+  EXPECT_FALSE(LinuxProtectionFields(2, observed, true));
+  EXPECT_FALSE(LinuxProtectionFields(4, observed, true));
+  auto fields = LinuxProtectionFields(0, observed, true);
+  ASSERT_TRUE(fields);
+  EXPECT_EQ((*fields)[0], "unavailable");
+  EXPECT_EQ((*fields)[2], "verified-tmpfs");
+  EXPECT_EQ((*fields)[1].find("landlock"), std::string::npos);
+  EXPECT_NE((*fields)[1].find("no-filesystem-enforcement"), std::string::npos);
+  EXPECT_NE((*fields)[4].find("filesystem-writes-not-denied"), std::string::npos);
+  auto missing = observed;
+  missing.observed = false;
+  EXPECT_FALSE(LinuxProtectionFields(0, missing, true));
+  missing = observed; missing.browser_nnp = false;
+  EXPECT_FALSE(LinuxProtectionFields(0, missing, true));
+  missing = observed; missing.renderer_seccomp = 0;
+  EXPECT_FALSE(LinuxProtectionFields(0, missing, true));
+  missing = observed; missing.renderer_capabilities = 1;
+  EXPECT_FALSE(LinuxProtectionFields(0, missing, true));
+  missing = observed; missing.route = "setuid";
+  EXPECT_FALSE(LinuxProtectionFields(0, missing, true));
+}
+
 TEST(LinuxLockLaunchTest, RemappingCannotClobberALaterSource) {
   int registration[2], remote[2];
   ASSERT_EQ(pipe2(registration, O_CLOEXEC), 0);
@@ -103,6 +133,63 @@ TEST(LinuxLockLaunchTest, RemappingCannotClobberALaterSource) {
   EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
+TEST(LinuxProtectionReportTest, DisclosesOnlyTheExplicitRenderNodeException) {
+  auto cpu = LinuxProtectionFields(4, ObservedSandbox());
+  ASSERT_TRUE(cpu);
+  EXPECT_EQ((*cpu)[4].find("renderD"), std::string::npos);
+  auto gpu = LinuxProtectionFields(4, ObservedSandbox(), false, "/dev/dri/renderD128");
+  ASSERT_TRUE(gpu);
+  EXPECT_NE((*gpu)[4].find("/dev/dri/renderD128 WRITE_FILE"), std::string::npos);
+  EXPECT_EQ((*gpu)[4].find("/dev/dri/card"), std::string::npos);
+  EXPECT_NE((*gpu)[4].find("no truncate/create/remove"), std::string::npos);
+}
+
+TEST(LinuxProtectionReportTest, DistinguishesStartupCompositorFromPictureAvailability) {
+  constexpr char node[] = "/dev/dri/renderD128";
+  struct Scenario {
+    const char* requested;
+    const char* granted;
+    bool usable;
+    bool ready;
+    StartupCompositor startup;
+    const char* compositor;
+    const char* availability;
+  };
+  for (const auto& scenario : {
+           Scenario{"", "", false, false, StartupCompositor::kSoftware,
+                    "software", "GPU pictures not requested"},
+           Scenario{node, "", false, false, StartupCompositor::kSoftware,
+                    "software", "GPU pictures unavailable: selected render node unavailable"},
+           Scenario{node, node, true, false, StartupCompositor::kSoftware,
+                    "software", "GPU pictures unavailable: display-less allocator or capture failed"},
+           Scenario{node, node, true, false, StartupCompositor::kGpu,
+                    "gpu", "GPU pictures unavailable: display-less allocator or capture failed"},
+           Scenario{node, node, true, true, StartupCompositor::kGpu,
+                    "gpu", "GPU pictures available: display-less DMA-BUF"},
+       }) {
+    auto report = LinuxProtectionFields(4, ObservedSandbox(), false,
+        scenario.granted, scenario.requested, scenario.ready, scenario.usable, scenario.startup);
+    ASSERT_TRUE(report);
+    auto limits = base::JSONReader::ReadDict((*report)[4], base::JSON_PARSE_RFC);
+    ASSERT_TRUE(limits);
+    ASSERT_NE(limits->FindString("startup_compositor"), nullptr);
+    EXPECT_EQ(*limits->FindString("startup_compositor"), scenario.compositor);
+    ASSERT_NE(limits->FindString("gpu_pictures"), nullptr);
+    EXPECT_EQ(*limits->FindString("gpu_pictures"), scenario.availability);
+    if (scenario.ready) {
+      const auto start = (*report)[4];
+      ASSERT_TRUE(LinuxRecordGpuPictureMode((*report)[4], GpuPictureMode::kCpu));
+      limits->Set("gpu_pictures", "GPU pictures recovering; using shared memory");
+      EXPECT_EQ(base::JSONReader::ReadDict((*report)[4], base::JSON_PARSE_RFC), limits);
+      ASSERT_TRUE(LinuxRecordGpuPictureMode((*report)[4], GpuPictureMode::kGpu));
+      EXPECT_EQ((*report)[4], start);
+      ASSERT_TRUE(LinuxRecordGpuPictureMode((*report)[4], GpuPictureMode::kCpuOnly));
+      limits->Set("gpu_pictures", "GPU pictures unavailable for this session; using shared memory");
+      EXPECT_EQ(base::JSONReader::ReadDict((*report)[4], base::JSON_PARSE_RFC), limits);
+    }
+  }
+}
+
 class LinuxLockTest : public testing::Test {
  protected:
   void SetUp() override {
@@ -114,7 +201,13 @@ class LinuxLockTest : public testing::Test {
   // Restrictions and the scratch mount belong only to a fixture subprocess.
   // No outside directory or mount handle is retained; kernel exit releases it.
   int Run(const std::function<bool()>& body,
-          const std::function<bool()>& prepare = [] { return true; }) {
+           const std::function<bool()>& prepare = [] { return true; },
+           const char* render_node = nullptr) {
+    return RunWithGrant([&body](int) { return body(); }, prepare, render_node);
+  }
+
+  int RunWithGrant(const std::function<bool(int)>& body,
+                   const std::function<bool()>& prepare, const char* render_node) {
     int pipe_fds[2];
     EXPECT_EQ(pipe(pipe_fds), 0);
     pid_t pid = fork();
@@ -127,8 +220,9 @@ class LinuxLockTest : public testing::Test {
       ssize_t count = readlink(alias, scratch, sizeof(scratch));
       if (count <= 0 || write(pipe_fds[1], scratch, count) != count) _exit(11);
       close(pipe_fds[1]);
-      if (!prepare() || !alloy_lock_enforce()) _exit(12);
-      _exit(body() ? 0 : 13);
+      int render_granted = 0;
+      if (!prepare() || !alloy_lock_enforce(render_node, &render_granted)) _exit(12);
+      _exit(body(render_granted) ? 0 : 13);
     }
     close(pipe_fds[1]);
     char scratch[PATH_MAX];
@@ -151,10 +245,8 @@ class LinuxLockTest : public testing::Test {
 
 TEST_F(LinuxLockTest, VerifiedRamWritesAndNativePaths) {
   EXPECT_EQ(Run([] {
-    for (const char* name : {"DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS"}) {
-      const char* value = getenv(name);
-      if (!value || std::string(value) != "disabled:") return false;
-    }
+    const char* system_bus = getenv("DBUS_SYSTEM_BUS_ADDRESS");
+    if (!system_bus || std::string(system_bus) != "disabled:") return false;
     for (const char* name : {"HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
          "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "TMPDIR", "ALLOY_GUEST_CEF_ROOT"}) {
       const char* value = getenv(name);
@@ -224,6 +316,89 @@ TEST_F(LinuxLockTest, DeniesDurableWritesAndBothTruncateForms) {
     fd = open(sentinel_.c_str(), O_RDONLY | O_TRUNC | O_CLOEXEC);
     return fd < 0 && errno == EACCES;
   }), 0);
+  EXPECT_TRUE(Unchanged());
+}
+
+TEST_F(LinuxLockTest, RenderGrantRejectsNonRenderPathsAndDeviceAliases) {
+  for (const char* path : {"/dev/null", "/dev/dri", "/dev/dri/card0",
+                           "/dev/dri/renderD128/../card0", "/dev/dri/renderD99999999"}) {
+    EXPECT_EQ(Run([this] {
+      int fd = open(sentinel_.c_str(), O_WRONLY | O_CLOEXEC);
+      return fd < 0 && errno == EACCES;
+    }, [] { return true; }, path), 0) << path;
+  }
+  EXPECT_TRUE(Unchanged());
+}
+
+bool VerifyRenderGrantReport(const char* requested, const char* selected, int grant) {
+  int abi = 0;
+  const char* lock_abi = getenv("ALLOY_GUEST_LOCK_ABI");
+  if (!lock_abi || !base::StringToInt(lock_abi, &abi)) return false;
+  const int fd = alloy_guest_seal_facts(requested, grant, 0, 0, 0);
+  if (fd < 0) return false;
+  struct alloy_guest_bootstrap_facts facts = {};
+  const int seals = fcntl(fd, F_GET_SEALS);
+  const ssize_t read = pread(fd, &facts, sizeof(facts), 0);
+  close(fd);
+  const std::string expected_request = requested ? requested : "";
+  if (seals != (F_SEAL_SEAL | F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) ||
+      read != sizeof(facts) || facts.magic != ALLOY_GUEST_FACTS_MAGIC ||
+      facts.process != getpid() || expected_request != facts.gpu_adapter ||
+      facts.gpu_granted != static_cast<unsigned>(selected != nullptr))
+    return false;
+  // The fixture tests the grant, not Chromium's distinct sandbox preflight.
+  // Use the production SDK report path with the sealed facts of this child.
+  const auto fields = LinuxProtectionFieldsFromBootstrap(abi, ObservedSandbox(),
+      facts, false, selected != nullptr, StartupCompositor::kSoftware);
+  if (!fields || (*fields)[0] != "data-writes-denied") return false;
+  const auto limits = base::JSONReader::ReadDict((*fields)[4], base::JSON_PARSE_RFC);
+  if (!limits) return false;
+  const auto* actual_request = limits->FindString("requested_render_node");
+  const auto* exception = limits->FindString("render_device_exception");
+  const auto* pictures = limits->FindString("gpu_pictures");
+  return (requested ? actual_request && *actual_request == requested : !actual_request) &&
+      (selected ? exception && *exception == std::string(selected) +
+          " WRITE_FILE; app-selected DRM render inode only; no truncate/create/remove" : !exception) &&
+      pictures && *pictures == (!requested ? "GPU pictures not requested" :
+          selected ? "GPU pictures unavailable: display-less allocator or capture failed" :
+                     "GPU pictures unavailable: selected render node unavailable");
+}
+
+TEST_F(LinuxLockTest, SelectedRenderGrantDoesNotAuthorizeOtherNodesOrDiskWrites) {
+  // CPU build guests may provide two disposable DRM character inodes without
+  // a driver. ENXIO proves access passed Landlock and reached device dispatch;
+  // EACCES proves denial. Reverse the selected inode to show both outcomes
+  // follow the kernel grant, not fixture permissions or formatted limits.
+  constexpr const char* nodes[] = {"/dev/dri/renderD128", "/dev/dri/renderD129"};
+  for (unsigned i = 0; i < 2; ++i) {
+    struct stat metadata;
+    ASSERT_EQ(lstat(nodes[i], &metadata), 0) << "Run tools/run_guest_lock_unittests.sh";
+    ASSERT_TRUE(S_ISCHR(metadata.st_mode));
+    ASSERT_EQ(metadata.st_rdev, makedev(226, 128 + i));
+  }
+  for (const char* requested : {static_cast<const char*>(nullptr), nodes[0], nodes[1],
+                                "/dev/dri/renderD255", "/dev/dri/card0", "/dev/null"}) {
+    SCOPED_TRACE(requested ? requested : "no GPU requested");
+    int selected = requested && std::string(requested) == nodes[0] ? 0 :
+                   requested && std::string(requested) == nodes[1] ? 1 : -1;
+    EXPECT_EQ(RunWithGrant([this, selected, requested](int grant) {
+      for (int i = 0; i < 2; ++i) {
+        int fd = open(nodes[i], O_RDWR | O_CLOEXEC);
+        const int error = fd < 0 ? errno : 0;
+        if (fd >= 0) close(fd);
+        if (i == selected) {
+          if (error && error != ENXIO && error != ENODEV) return false;
+        } else if (error != EACCES) {
+          return false;
+        }
+      }
+      int truncated = open(sentinel_.c_str(), O_RDONLY | O_TRUNC | O_CLOEXEC);
+      if (truncated >= 0 || errno != EACCES) return false;
+      int disk = open(sentinel_.c_str(), O_WRONLY | O_CLOEXEC);
+      return disk < 0 && errno == EACCES &&
+          VerifyRenderGrantReport(requested, selected < 0 ? nullptr : nodes[selected], grant);
+    }, [] { return true; }, requested), 0);
+  }
   EXPECT_TRUE(Unchanged());
 }
 

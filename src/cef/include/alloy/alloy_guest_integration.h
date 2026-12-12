@@ -178,8 +178,9 @@ class AlloyGuestClipboardRequest : public virtual CefBaseRefCounted {
                             uint32_t fragment_start,
                             uint32_t fragment_end) = 0;
   ///
-  /// Complete the atomic write only after the app sink has accepted all bytes.
-  /// A failed sink must be denied, not acknowledged as a successful write.
+  /// Report that all bytes were offered to the app's clipboard sink. This does
+  /// not acknowledge that the desktop accepted or stored the selection. Deny
+  /// a known failure instead. The return value reports queue admission only.
   ///
   /*--cef()--*/
   virtual bool CompleteWrite(const CefString& source,

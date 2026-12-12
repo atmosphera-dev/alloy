@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Lock-driver receipts must reject missing paths and weaker protection."""
+import errno
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -10,10 +12,74 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from guest_lock_probe import bus_calls, inventory, inventory_equal, main, protected, role_of, wait_bus_output
+from guest_lock_probe import (bus_calls, correlate_render_grant, inventory, inventory_equal, main, protected,
+                              render_grant_launch, role_of, verify_render_grant, wait_bus_output)
 
 
 class LockReceipts(unittest.TestCase):
+    def test_render_grant_requires_the_fixture_wrapper_and_named_test(self):
+        with tempfile.TemporaryDirectory() as directory, patch('guest_lock_probe.run') as runner:
+            root = Path(directory)
+            out = root / 'out'
+            self.assertEqual(verify_render_grant(out, root)['status'], 'passed')
+            command = runner.call_args.args[0]
+            self.assertEqual(command[0], 'bash')
+            self.assertEqual(command[1].name, 'run_guest_lock_unittests.sh')
+            self.assertEqual(command[2], out / 'alloy_guest_lock_unittests')
+            self.assertEqual(command[3], '--launch')
+            self.assertIn('--gtest_filter=LinuxLockTest.SelectedRenderGrantDoesNotAuthorizeOtherNodesOrDiskWrites', command)
+            runner.side_effect = subprocess.CalledProcessError(1, command)
+            with self.assertRaises(subprocess.CalledProcessError):
+                verify_render_grant(out, root)
+
+    def test_report_must_match_real_opens_and_browser_identity(self):
+        node = '/dev/dri/renderD128'
+        limits = dict(requested_render_node=node, render_device_exception=node + ' WRITE_FILE;')
+        prepared = dict(protection='data-writes-denied', limits=json.dumps(limits))
+        opens = (17, errno.ENXIO, errno.EACCES)
+        correlate_render_grant(prepared, opens, 17, node, node)
+        for wrong in ((16, errno.ENXIO, errno.EACCES), (17, errno.EACCES, errno.EACCES),
+                      (17, errno.ENXIO, errno.ENXIO)):
+            with self.assertRaises(AssertionError):
+                correlate_render_grant(prepared, wrong, 17, node, node)
+        for wrong in ({**limits, 'requested_render_node': '/dev/dri/renderD129'},
+                      {**limits, 'render_device_exception': ''}):
+            with self.assertRaises(AssertionError):
+                correlate_render_grant(dict(prepared, limits=json.dumps(wrong)), opens, 17, node, node)
+
+    def test_denied_reports_require_two_denied_opens_and_no_render_exception(self):
+        opens = (17, errno.EACCES, errno.EACCES)
+        for requested in (None, '/dev/dri/renderD255'):
+            with self.subTest(requested=requested):
+                limits = dict(gpu_pictures='GPU pictures not requested') if requested is None else dict(
+                    requested_render_node=requested,
+                    gpu_pictures='GPU pictures unavailable: selected render node unavailable')
+                prepared = dict(protection='data-writes-denied', limits=json.dumps(limits))
+                correlate_render_grant(prepared, opens, 17, requested, None)
+                for allowed in ((17, errno.ENXIO, errno.EACCES), (17, errno.EACCES, errno.ENXIO)):
+                    with self.assertRaises(AssertionError):
+                        correlate_render_grant(prepared, allowed, 17, requested, None)
+                bad_limits = (
+                    {**limits, 'render_device_exception': '/dev/dri/renderD128 WRITE_FILE;'},
+                    {**limits, 'requested_render_node': '/dev/dri/renderD128'},
+                    {**limits, 'gpu_pictures': 'GPU pictures available: display-less DMA-BUF'},
+                )
+                for wrong in bad_limits:
+                    with self.assertRaises(AssertionError):
+                        correlate_render_grant(dict(prepared, limits=json.dumps(wrong)), opens, 17, requested, None)
+
+    def test_real_launch_loop_keeps_distinct_selection_receipts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch('guest_lock_probe.stage_render_grant_runtime'), \
+                 patch('guest_lock_probe.observe_render_grant_launch') as observe:
+                render_grant_launch(root / 'out', root)
+                self.assertEqual([(args[1].name, *args[2:]) for args, _ in observe.call_args_list], [
+                    ('selected', '/dev/dri/renderD128', '/dev/dri/renderD128'),
+                    ('no-selection', None, None),
+                    ('missing-node', '/dev/dri/renderD255', None),
+                ])
+
     def test_expected_guest_accepts_the_supplied_validated_target(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

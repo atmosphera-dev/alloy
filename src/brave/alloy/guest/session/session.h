@@ -72,6 +72,8 @@ class Session {
   bool Accept(Protection required, bool allow_developmental_unavailable);
   bool Activate();
   bool BeginClose();
+  // The SDK still receives ordered terminal control after revoking admission.
+  bool CanDispatchControl(Message message) const;
   void Closed();
   void Fail();
   std::optional<Owner> CreateView(uint64_t request = 0);

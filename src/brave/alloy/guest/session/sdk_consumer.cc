@@ -119,6 +119,7 @@ class Guest final : public AlloyGuestSessionHandler,
           ",\"coverage\":" + Quote(protection->GetProcessCoverage().ToString()) +
             ",\"scratch\":" + Quote(protection->GetScratchBacking().ToString()) +
            ",\"stream_available\":" + (capabilities->IsAvailable("stream") ? "true" : "false") +
+           ",\"gpu_pictures\":" + (capabilities->IsAvailable("gpu_pictures") ? "true" : "false") +
            ",\"sandbox\":" + Quote(protection->GetSandbox().ToString()) +
            ",\"limits\":" + Quote(protection->GetLimits().ToString()) +
            ",\"extensions_unavailable\":" + (unavailable ? "true" : "false"));

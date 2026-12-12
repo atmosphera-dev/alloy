@@ -25,7 +25,11 @@ uint64_t Get(const std::vector<uint8_t>& bytes, size_t start, size_t width) {
 }
 
 bool Known(Message message) {
-  return message >= Message::kHello && message <= Message::kExtensionViewOffer;
+#if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
+  return message >= Message::kHello && message <= Message::kMediaDiagnostic;
+#else
+  return message >= Message::kHello && message <= Message::kGpuPictureMode;
+#endif
 }
 
 bool Valid(const Envelope& envelope) {

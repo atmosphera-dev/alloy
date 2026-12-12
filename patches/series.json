@@ -1084,6 +1084,16 @@
       "stage": "after-prune"
     },
     {
+      "patch": "chromium/0150-guest-virtual-audio.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0151-guest-headless-gbm.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
       "patch": "chromium/0160-guest-clipboard.patch",
       "root": ".",
       "stage": "after-prune"
@@ -1189,6 +1199,16 @@
       "stage": "after-prune"
     },
     {
+      "patch": "cef/0151-guest-source-time-and-pcm.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0152-guest-presentation-clock.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
       "patch": "chromium/0171-guest-navigation-request-ids.patch",
       "root": ".",
       "stage": "after-prune"
@@ -1196,6 +1216,31 @@
     {
       "patch": "cef/0171-guest-navigation-request-ids.patch",
       "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0172-shared-seat-input.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0173-guest-software-paint-fallback.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0174-guest-raster-render-pass.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0175-guest-gpu-service-recovery.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0176-guest-media-diagnostics.patch",
+      "root": ".",
       "stage": "after-prune"
     }
   ],

@@ -234,7 +234,8 @@ LaunchOutcome Unavailable(std::string* reason, const char* operation, int error)
   return LaunchOutcome::kUnavailable;
 }
 
-int SpawnBootstrap(const std::string& bootstrap, Supervisor* child, const char** operation) {
+int SpawnBootstrap(const std::string& bootstrap, Supervisor* child, const char** operation,
+                   bool developmental_unavailable, const std::string& gpu_adapter) {
   SupervisorForkLock guard;
   int pair[2] = {-1, -1}, resources[2] = {-1, -1}, status[2] = {-1, -1};
   int error = 0;
@@ -243,15 +244,15 @@ int SpawnBootstrap(const std::string& bootstrap, Supervisor* child, const char**
       socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, resources) ||
       socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, status)) error = errno;
   if (!error) {
+    // Build the environment here, without reading any app environment values.
+    // Bootstrap owns writer paths and service policy inside its RAM scratch.
     std::vector<std::string> environment = {
         "PATH=/usr/bin:/bin", "LANG=C.UTF-8", "ALLOY_GUEST_RUNTIME=1",
-        "ALLOY_GUEST_BOOTSTRAP=" + bootstrap, "GSETTINGS_BACKEND=memory", "GIO_USE_VFS=local",
-        "DBUS_SESSION_BUS_ADDRESS=disabled:", "NO_AT_BRIDGE=1",
-        "MESA_SHADER_CACHE_DISABLE=true", "__GL_SHADER_DISK_CACHE=0"};
-    for (const char* name : {"HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
-                            "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"}) {
-      if (const char* value = getenv(name)) environment.emplace_back(std::string(name) + "=" + value);
-    }
+        "ALLOY_GUEST_BOOTSTRAP=" + bootstrap};
+    // These launch facts come only from immutable settings, not getenv.
+    environment.emplace_back(std::string("ALLOY_GUEST_DEVELOPMENTAL_UNAVAILABLE=") +
+                             (developmental_unavailable ? "1" : "0"));
+    environment.emplace_back("ALLOY_GUEST_GPU_ADAPTER=" + gpu_adapter);
     std::vector<char*> env;
     for (auto& field : environment) env.push_back(field.data());
     env.push_back(nullptr);
@@ -315,7 +316,8 @@ void Supervisor::RequestForce(bool startup_cancelled, const std::function<void()
 }
 
 static LaunchOutcome StartOnOwner(Supervisor* child, std::string* unavailable,
-                                 const std::function<CustodyInstall(Supervisor*)>& install) {
+                                 const std::function<CustodyInstall(Supervisor*)>& install,
+                                 bool developmental_unavailable, const std::string& gpu_adapter) {
   unavailable->clear();
   if (child->cancelled) return LaunchOutcome::kCancelled;
   if (fork_error) return LaunchOutcome::kFailed;
@@ -338,7 +340,7 @@ static LaunchOutcome StartOnOwner(Supervisor* child, std::string* unavailable,
   std::string bootstrap = BundledBootstrap();
   if (bootstrap.empty() || access(bootstrap.c_str(), X_OK)) return LaunchOutcome::kFailed;
   const char* spawn_operation = nullptr;
-  int error = SpawnBootstrap(bootstrap, child, &spawn_operation);
+  int error = SpawnBootstrap(bootstrap, child, &spawn_operation, developmental_unavailable, gpu_adapter);
   if (child->pidfd >= 0) {
     CustodyInstall installed = install(child);
     if (installed != CustodyInstall::kInstalled) {
@@ -500,7 +502,8 @@ static int ReapOnOwner(Supervisor* child) {
 }
 
 LaunchOutcome StartSupervisor(Supervisor* child, std::string* unavailable,
-                              const std::function<CustodyInstall(Supervisor*)>& install) {
+                              const std::function<CustodyInstall(Supervisor*)>& install,
+                              bool developmental_unavailable, const std::string& gpu_adapter) {
   if (child->owner) return LaunchOutcome::kFailed;
   {
     SupervisorForkLock guard;
@@ -509,9 +512,9 @@ LaunchOutcome StartSupervisor(Supervisor* child, std::string* unavailable,
   if (child->request_channel < 0) return LaunchOutcome::kFailed;
   child->owner = std::make_unique<CustodyOwner>();
   auto& owner = *child->owner;
-  owner.thread = std::thread([child, install] {
+  owner.thread = std::thread([child, install, developmental_unavailable, gpu_adapter] {
     auto& context = *child->owner;
-    auto outcome = StartOnOwner(child, &context.unavailable, install);
+    auto outcome = StartOnOwner(child, &context.unavailable, install, developmental_unavailable, gpu_adapter);
     {
       std::lock_guard lock(context.mutex);
       context.outcome = outcome;

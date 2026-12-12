@@ -1,0 +1,56 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: 2026 Alex Indigo -->
+<!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
+<meta charset="utf-8">
+<title>M4_MEDIA_READY</title>
+<style>
+html,body{margin:0;width:100%;height:100%;overflow:hidden;background:black}
+video{width:100%;height:100%;object-fit:fill;display:block}
+#start{position:absolute;inset:0;border:0;background:#222;color:white;font:32px monospace}
+#response,#mute{position:absolute;top:2.963%;height:2.963%;width:1.667%;pointer-events:none}
+#response{left:4.583%;background:black}
+#mute{left:14.583%;background:#222}
+</style>
+<video id="video" preload="auto" playsinline></video>
+<button id="start">Start the numbered flash/beep source</button>
+<div id="response"></div><div id="mute"></div>
+<script>
+const video = document.getElementById('video');
+video.src = '/source.mp4';
+let started = false, response = false, callbacks = 0, last = {};
+function report(event) {
+  const quality = video.getVideoPlaybackQuality();
+  fetch('/source-report', {method:'POST', headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({event, callbacks, ...last, width:video.videoWidth,
+      height:video.videoHeight, current_time:video.currentTime, muted:video.muted,
+      decoded:quality.totalVideoFrames, dropped:quality.droppedVideoFrames})});
+}
+function frame(now, metadata) {
+  ++callbacks;
+  last = {presented:metadata.presentedFrames, media_time:metadata.mediaTime,
+    expected_display_ms:metadata.expectedDisplayTime, callback_ms:now};
+  if (callbacks % 60 === 0) report('frame');
+  video.requestVideoFrameCallback(frame);
+}
+video.requestVideoFrameCallback(frame);
+video.addEventListener('ended', () => report('ended'));
+video.addEventListener('waiting', () => report('waiting'));
+video.addEventListener('error', () => report('error'));
+document.getElementById('start').onclick = async () => {
+  await video.play(); started = true;
+  document.getElementById('start').remove();
+  document.title = 'M4_MEDIA_PLAYING'; report('playing');
+};
+document.addEventListener('pointerdown', event => {
+  if (!started) return;
+  if (event.clientX >= 280*innerWidth/1920 && event.clientX < 344*innerWidth/1920 &&
+      event.clientY >= 32*innerHeight/1080 && event.clientY < 64*innerHeight/1080) {
+    video.muted = !video.muted;
+    document.getElementById('mute').style.background = video.muted ? 'cyan' : '#222';
+  } else {
+    response = !response;
+    document.getElementById('response').style.background = response ? 'magenta' : 'black';
+  }
+  report('input');
+});
+</script>

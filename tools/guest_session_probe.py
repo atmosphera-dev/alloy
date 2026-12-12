@@ -279,7 +279,7 @@ def foundation(out, evidence, fixtures):
         close_and_observe(client, out)
         rows.append({'case': 'spawn-sources-alias-reserved-targets', 'ceiling': 193})
     with Client(out, evidence / 'gpu-pending-navigation') as client:
-        client.start()
+        report = client.start()
         client.active()
         page = client.page(fixtures.base + '/title/GPU_BEFORE_PENDING', 'GPU_BEFORE_PENDING')
         after = len(client.events)
@@ -287,20 +287,23 @@ def foundation(out, evidence, fixtures):
         assert fixtures.navigation_waiting.wait(30), 'Navigation did not reach server'
         processes = OwnedProcesses(client.process.pid, out)
         try:
-            processes.kill('gpu-process')
-            time.sleep(1)
+            has_gpu = any(p['role'] == 'gpu-process' for p in processes.members)
+            if report['gpu_pictures'] or has_gpu:
+                processes.kill('gpu-process')
+                time.sleep(1)
             fixtures.navigation_release.set()
             resumed = client.wait('guest', 'title', lambda v: v['title'] == 'GPU_PENDING_COMPLETED', after=after)
             client.wait('guest', 'load', lambda v: v['document'] == resumed['document'] and v['status'] == 200,
                         after=after)
             close_and_observe(client, out)
             processes.exited()
-            rows.append({'case': 'gpu-loss-preserves-pending-navigation', 'page': resumed})
+            rows.append({'case': 'gpu-loss-preserves-pending-navigation' if has_gpu else
+                          'cpu-preserves-pending-navigation-without-gpu-process', 'page': resumed})
         finally:
             fixtures.navigation_release.set()
             processes.close()
     with Client(out, evidence / 'lifecycle') as client:
-        report = client.start(policy='manual')
+        report = client.start(policy='manual', required='data-writes-denied')
         assert report['filesystem'] == 'data-writes-denied' and report['stream_available']
         assert not report['extensions_unavailable']
         client.send('create guest ' + fixtures.base + '/title/NOT_ADMITTED')
@@ -367,11 +370,12 @@ def foundation(out, evidence, fixtures):
             second_processes.close()
     for role in ('browser', 'supervisor', 'renderer', 'gpu-process', 'app'):
         with Client(out, evidence / ('death-' + role)) as client:
-            client.start()
+            report = client.start()
             client.active()
             page = client.page(fixtures.base + '/title/BEFORE_CRASH', 'BEFORE_CRASH')
             processes = OwnedProcesses(client.process.pid, out)
             try:
+                case = 'death-' + role
                 if role == 'app':
                     client.abort()
                     processes.exited()
@@ -383,7 +387,16 @@ def foundation(out, evidence, fixtures):
                     # Chromium keeps a spare renderer. End every captured
                     # renderer so the test cannot accidentally kill only the
                     # spare and claim that the page's renderer recovered.
-                    killed = processes.kill_all(role) if role == 'renderer' else [processes.kill(role)]
+                    if role == 'renderer':
+                        killed = processes.kill_all(role)
+                    elif report['gpu_pictures'] or any(p['role'] == role for p in processes.members):
+                        killed = [processes.kill(role)]
+                    else:
+                        # Software compositing can still launch a Viz GPU
+                        # process. Exercise its death whenever it exists, but
+                        # do not claim GPU-death coverage if no process ran.
+                        case = 'cpu-navigation-without-gpu-process'
+                        killed = []
                     killed_ids = {entry['pid'] for entry in killed}
                     # Observe completion from the original kernel identity,
                     # not an unrelated replacement PID or process-group count.
@@ -400,7 +413,7 @@ def foundation(out, evidence, fixtures):
                     assert resumed['document'] > page['document']
                     close_and_observe(client, out)
                     processes.exited()
-                rows.append({'case': 'death-' + role, 'owned_processes': processes.members})
+                rows.append({'case': case, 'owned_processes': processes.members})
             finally:
                 processes.close()
     with Client(out, evidence / 'flexible-app', flexible=True) as client:

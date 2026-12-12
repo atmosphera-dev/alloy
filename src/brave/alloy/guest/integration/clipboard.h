@@ -12,6 +12,7 @@ bool IsEditCommand(int command);
 // same native UI-interaction bookkeeping as Chromium's own editing commands.
 void DispatchEditCaptured(CefRefPtr<CefFrame> original, int command,
     std::function<bool()> admitted, std::function<void(bool)> completion,
-    std::optional<base::UnguessableToken> edit_context = std::nullopt);
+    std::optional<base::UnguessableToken> edit_context = std::nullopt,
+    std::function<bool()> claim = {});
 }  // namespace alloy::guest::integration
 #endif

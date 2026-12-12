@@ -45,7 +45,11 @@ edit.addEventListener('paste',event=>{
     html:event.clipboardData.getData('text/html'),custom:event.clipboardData.getData('application/x-alloy-note')};
   event.preventDefault();++state.pastes;edit.value=paste.text;report('paste',{paste});
 });
-edit.addEventListener('input',()=>report('input',{text:edit.value}));
+function reportRaceEffect(kind,value) {
+  const race=new URLSearchParams(location.search).get('close-race');
+  if(race)navigator.sendBeacon('/close-race/'+race+'/'+kind,value);
+}
+edit.addEventListener('input',()=>{report('input',{text:edit.value});reportRaceEffect('edit',edit.value);});
 edit.addEventListener('select',()=>report('selection'));
 document.querySelector('#write').onclick=async()=>{
   try {await navigator.clipboard.writeText('async-native-\u4e2d\ud83d\ude42');report('write-resolved');}
@@ -99,6 +103,7 @@ drop.ondragover=event=>{event.preventDefault();event.dataTransfer.dropEffect='co
 drop.ondrop=event=>{
   event.preventDefault();++state.drops;report('drop',{dropText:event.dataTransfer.getData('text/plain'),
     dropHtml:event.dataTransfer.getData('text/html'),dropTypes:[...event.dataTransfer.types]});
+  reportRaceEffect('drag-drop',state.dropText);
 };
 const peer=document.querySelector('#peer'),peerUrl=new URL('/frame.html',location.href);
 peerUrl.hostname=location.hostname==='localhost'?'127.0.0.1':'localhost';peer.src=peerUrl.href;

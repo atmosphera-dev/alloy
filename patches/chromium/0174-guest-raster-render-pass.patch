@@ -1,0 +1,50 @@
+--- a/components/viz/service/display/software_renderer.cc
++++ b/components/viz/service/display/software_renderer.cc
+@@ -14,7 +14,10 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/notreached.h"
+ #include "base/process/memory.h"
+ #include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
++#if BUILDFLAG(IS_LINUX)
++#include "base/process/alloy_guest_runtime.h"
++#endif
+ #include "cc/base/math_util.h"
+ #include "cc/paint/image_provider.h"
+@@ -587,7 +590,23 @@
+       // draw pixels.
+       return;
+     }
+-    shader = source_bitmap->makeShader(current_sampling_, content_mat);
++#if BUILDFLAG(IS_LINUX)
++    SkPixmap raster_destination;
++    if (alloy_guest_is_runtime() &&
++        quad->render_pass_id != current_frame()->current_render_pass->id &&
++        current_canvas_->peekPixels(&raster_destination) &&
++        raster_destination.addr() != source_bitmap->getPixels()) {
++      // Viz owns both pass backings. A synchronous raster draw can sample the
++      // already completed source directly instead of snapshotting its mutable
++      // bitmap. The local shader and paint must not escape this draw.
++      auto source = SkImages::RasterFromPixmap(source_bitmap->pixmap(),
++                                               nullptr, nullptr);
++      if (source)
++        shader = source->makeShader(current_sampling_, content_mat);
++    }
++#endif
++    if (!shader)
++      shader = source_bitmap->makeShader(current_sampling_, content_mat);
+   } else {
+     shader = filter_image->makeShader(current_sampling_, content_mat);
+   }
+@@ -618,8 +637,9 @@
+     paint.setMaskFilter(current_paint_.refMaskFilter());
+     current_canvas_->drawRect(dest_visible_rect, paint);
+   }
+-  current_paint_.setShader(std::move(shader));
+-  current_canvas_->drawRect(dest_visible_rect, current_paint_);
++  SkPaint paint(current_paint_);
++  paint.setShader(std::move(shader));
++  current_canvas_->drawRect(dest_visible_rect, paint);
+ }
+ 
+ void SoftwareRenderer::DrawUnsupportedQuad(const DrawQuad* quad) {

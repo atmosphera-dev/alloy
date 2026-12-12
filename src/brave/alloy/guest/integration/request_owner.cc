@@ -9,21 +9,32 @@ namespace alloy::guest::integration {
 RequestOwner::~RequestOwner() { Close(); }
 
 uint64_t RequestOwner::Begin(Owner owner, Admitted admitted, Complete complete,
-                              std::vector<std::string> outgoing) {
+                              std::vector<std::string> outgoing, uint64_t publication_epoch,
+                              Validate validate) {
   if (closed_ || !next_ || !owner.document || !admitted || !complete ||
       !admitted()) {
     if (complete) complete(false, {}, {});
     return 0;
   }
   const uint64_t id = next_++;
-  requests_.emplace(id, Request{owner, std::move(admitted), std::move(complete),
-                                std::move(outgoing), {}, {}, false});
+  auto [entry, inserted] = requests_->emplace(id, Request{owner, std::move(admitted), std::move(complete),
+                                std::move(outgoing), {}, {}, false, 0, std::move(validate)});
+  if (publication_epoch) {
+    const auto ticket = referee_ ? referee_->Admit(
+        {owner, publication_epoch, ViewReferee::Kind::kPublication, id},
+        [requests = requests_, id](ViewReferee::Outcome outcome) {
+          EndPublication(*requests, id, outcome);
+        }) : 0;
+    entry->second.publication = ticket;
+    if (!ticket) { Retire(id); return 0; }
+  }
   return id;
 }
 
 RequestOwner::Request* RequestOwner::Find(Owner owner, uint64_t id) {
-  auto found = requests_.find(id);
-  if (found == requests_.end() || found->second.owner != owner) return nullptr;
+  auto found = requests_->find(id);
+  if (closed_ || found == requests_->end() || found->second.owner != owner) return nullptr;
+  if (found->second.publication && !referee_->Pending(found->second.publication)) return nullptr;
   if (!found->second.admitted()) {
     Retire(id);
     return nullptr;
@@ -70,65 +81,99 @@ bool RequestOwner::Append(Owner owner, uint64_t id, uint64_t index,
 }
 
 bool RequestOwner::Finish(Owner owner, uint64_t id, bool allowed,
-                           std::string details) {
+                            std::string details, DeliveryCheck guard) {
   auto* request = Find(owner, id);
   if (!request) return false;
   if (allowed) {
     if (!request->responding) return false;
     for (size_t index = 0; index < request->incoming.size(); ++index)
       if (request->incoming[index].size() != request->expected[index]) return false;
+    if (request->validate && !request->validate(details, request->incoming)) allowed = false;
   }
+  if (request->publication) {
+    // Validation is preparation. The one referee claims the publication at the
+    // final guard check, immediately before entering the native completion.
+    const auto referee = referee_;
+    return referee->Commit(request->publication, guard,
+        [requests = requests_, id, allowed, details = std::move(details)]() mutable {
+          FinishReady(*requests, id, allowed, std::move(details));
+        });
+  }
+  if (guard && !guard()) { Retire(id); return false; }
+  FinishReady(*requests_, id, allowed, std::move(details));
+  return true;
+}
+
+void RequestOwner::FinishReady(Requests& requests, uint64_t id, bool allowed,
+                              std::string details) {
+  auto* request = &requests.at(id);
   auto complete = std::move(request->complete);
   auto incoming = allowed ? std::move(request->incoming)
                           : std::vector<std::string>();
   // Remove authority before calling native code: callbacks may reenter, retire
   // the view or start another request, but cannot complete this one twice.
-  requests_.erase(id);
+  requests.erase(id);
   complete(allowed, allowed ? std::move(details) : std::string(),
            std::move(incoming));
-  return true;
+}
+
+void RequestOwner::EndPublication(Requests& requests, uint64_t id,
+                                  ViewReferee::Outcome outcome) {
+  // Commit's synchronous native effect already took the payload on delivery.
+  if (outcome != ViewReferee::Outcome::kDelivered)
+    FinishReady(requests, id, false, {});
+}
+
+bool RequestOwner::CancelPublication(Owner owner, uint64_t id) {
+  auto found = requests_->find(id);
+  if (found == requests_->end() || found->second.owner != owner || !found->second.publication) return false;
+  const auto referee = referee_;
+  return referee->Resolve(found->second.publication, ViewReferee::Outcome::kCancelled);
 }
 
 void RequestOwner::Retire(uint64_t id) {
-  auto found = requests_.find(id);
-  if (found == requests_.end()) return;
-  auto complete = std::move(found->second.complete);
-  requests_.erase(found);
-  complete(false, {}, {});
+  auto found = requests_->find(id);
+  if (found == requests_->end()) return;
+  if (const auto ticket = found->second.publication) {
+    const auto referee = referee_;
+    referee->Resolve(ticket, ViewReferee::Outcome::kRetired);
+  } else {
+    FinishReady(*requests_, id, false, {});
+  }
 }
 
-void RequestOwner::Cancel(Owner owner) {
-  std::vector<Complete> completions;
-  for (auto found = requests_.begin(); found != requests_.end();) {
-    if (found->second.owner == owner) {
-      completions.push_back(std::move(found->second.complete));
-      found = requests_.erase(found);
-    } else {
+void RequestOwner::RetireRequests(const std::function<bool(const Request&)>& select) {
+  std::vector<Complete> unticketed;
+  std::vector<ViewReferee::Ticket> publications;
+  for (auto found = requests_->begin(); found != requests_->end();) {
+    auto& request = found->second;
+    if (!select(request)) {
       ++found;
+    } else if (request.publication) {
+      // Only the winning effect may take this payload, even if it is queued.
+      publications.push_back(request.publication);
+      ++found;
+    } else {
+      unticketed.push_back(std::move(request.complete));
+      found = requests_->erase(found);
     }
   }
   // No member access after native callbacks start: one may destroy this owner.
-  for (auto& complete : completions) complete(false, {}, {});
+  const auto referee = referee_;
+  if (!publications.empty()) referee->RetireTickets(publications);
+  for (auto& complete : unticketed) complete(false, {}, {});
 }
 
+void RequestOwner::Cancel(Owner owner) {
+  RetireRequests([owner](const Request& request) { return request.owner == owner; });
+}
 void RequestOwner::Sweep() {
-  std::vector<Complete> completions;
-  for (auto found = requests_.begin(); found != requests_.end();) {
-    if (!found->second.admitted()) {
-      completions.push_back(std::move(found->second.complete));
-      found = requests_.erase(found);
-    } else {
-      ++found;
-    }
-  }
-  for (auto& complete : completions) complete(false, {}, {});
+  RetireRequests([](const Request& request) { return !request.admitted(); });
 }
 
 void RequestOwner::Close() {
   closed_ = true;
-  auto requests = std::move(requests_);
-  requests_.clear();
-  for (auto& [id, request] : requests) request.complete(false, {}, {});
+  RetireRequests([](const Request&) { return true; });
 }
 
 }  // namespace alloy::guest::integration

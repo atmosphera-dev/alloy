@@ -6,26 +6,40 @@
 #include "brave/alloy/guest/session/control_queue.h"
 #include "brave/alloy/guest/session/extensions.h"
 #include "brave/alloy/guest/stream/view.h"
+#include "brave/alloy/guest/stream/gpu_recovery.h"
 #include "brave/alloy/guest/stream/popup.h"
 #include "brave/alloy/guest/integration/native_requests.h"
 #include "brave/alloy/guest/integration/menus.h"
 #include "brave/alloy/guest/integration/drag.h"
 #include "brave/alloy/guest/accessibility/ownership.h"
 #include "brave/alloy/guest/linux_lock/sandbox_preflight.h"
+#include "brave/alloy/guest/media/media_host.h"
+#include "brave/alloy/guest/media/session_clock.h"
 
+#include "base/alloy/buildflags.h"
+#if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
+#include "brave/alloy/guest/media/diagnostics.h"
+#include "content/browser/media/media_internals.h"
+#endif
+
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <fcntl.h>
 #include <functional>
 #include <limits.h>
 #include <map>
 #include <memory>
+#include <optional>
 #include <poll.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 
+#include "base/check.h"
 #include "base/files/file_path.h"
 #include "base/process/alloy_guest_runtime.h"
 #include "base/strings/string_number_conversions.h"
@@ -38,14 +52,14 @@
 #include "cef/include/cef_command_line.h"
 #include "cef/include/cef_render_handler.h"
 #include "cef/libcef/browser/browser_host_base.h"
+#include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
 #include "cef/libcef/common/api_version_util.h"
 #include "cef/libcef/common/net/url_util.h"
 #include "content/public/browser/alloy_document_identity.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/navigation_handle_user_data.h"
 #include "content/public/browser/page_navigator.h"
-#include "content/public/browser/gpu_data_manager.h"
-#include "content/public/browser/gpu_data_manager_observer.h"
+#include "content/browser/gpu/gpu_process_host.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
@@ -64,21 +78,28 @@ using CreatePopup = std::function<std::optional<PopupClient>(Owner, std::string,
                                                             int, bool, CefRect)>;
 using Created = std::function<void(Owner)>;
 
-class GpuEpoch final : public content::GpuDataManagerObserver {
+using GpuHost = content::GpuProcessHost;
+using GpuRecovery = stream::GpuRecovery;
+GpuRecovery::Service Service(const GpuHost::AlloyGuestService& service) {
+  return {service.id, static_cast<int>(service.mode), service.native_pictures};
+}
+GpuRecovery::Budget CrashBudget(const GpuHost::AlloyGuestService& service) {
+  return {service.crash_limit, service.forgiveness};
+}
+
+class GpuEpoch final {
  public:
-  explicit GpuEpoch(std::function<void()> lost) : lost_(std::move(lost)) {
-    content::GpuDataManager::GetInstance()->AddObserver(this);
+  explicit GpuEpoch(GpuHost::AlloyGuestCrashCallback crash) {
+    GpuHost::SetAlloyGuestCrashCallback(std::move(crash));
   }
-  ~GpuEpoch() override { content::GpuDataManager::GetInstance()->RemoveObserver(this); }
-  void OnGpuProcessCrashed() override { lost_(); }
- private:
-  const std::function<void()> lost_;
+  ~GpuEpoch() { GpuHost::SetAlloyGuestCrashCallback({}); }
 };
 
 // A view knows its native children and injected callbacks, never its session
 // consumer. Native navigation/document owners, not URL matching or CEF title
 // arrival, bind each callback to the original document.
 class NativeView final : public CefClient,
+                          public CefAudioHandler,
                           public CefRenderHandler,
                           public CefDisplayHandler,
                          public CefLifeSpanHandler,
@@ -86,26 +107,42 @@ class NativeView final : public CefClient,
  public:
   NativeView(Owner owner, int width, int height, Emit emit,
               BeginDocument begin_document, Restart restart,
-               stream::StreamEvent stream_event, stream::SendResource resource,
-               integration::NativeRequests::Event integration_event,
-              std::function<uint64_t()> clock, CreatePopup create_popup,
+              stream::StreamEvent stream_event, stream::SendResource resource,
+              integration::NativeRequests::Event integration_event,
+              std::function<uint64_t()> clock,
+              std::shared_ptr<const media::SessionClock> reference_clock, CreatePopup create_popup,
               Created created, std::function<void(uint64_t)> abort_popup,
-              bool pending_popup)
+              bool pending_popup, std::string gpu_adapter, bool gpu_frames,
+              std::function<void()> gpu_pictures_lost, std::function<void(bool)> picture_sent)
       : owner_(owner), emit_(std::move(emit)),
-         begin_document_(std::move(begin_document)), restart_(std::move(restart)),
+          begin_document_(std::move(begin_document)), restart_(std::move(restart)),
+          referee_(std::make_shared<ViewReferee>(owner.view, pending_popup)),
           stream_(owner, width, height, std::move(stream_event),
-                  std::move(resource), clock),
+                  resource, clock,
+                  [reference_clock](base::TimeTicks value) { return reference_clock->Map(value); },
+                  std::move(gpu_adapter), gpu_frames, std::move(gpu_pictures_lost),
+                  std::move(picture_sent), referee_),
           integration_(owner, std::move(integration_event), [this](Owner original) {
             return !closing_ && original == owner_ && DocumentReady();
            }, clock, [this] { return stream_.generation(); },
-           [this](Owner original, const stream::InteractionData& action,
-                       std::function<void(std::string)> completion) {
-              if (actions_) actions_->Dispatch(original, action, std::move(completion));
+            [this](Owner original, const stream::InteractionData& action,
+                        std::function<void(std::string)> completion, DeliveryCheck admitted) {
+               if (actions_) actions_->Dispatch(original, action, std::move(completion), std::move(admitted));
               else completion("rejected:invalid");
-            }),
+             }, referee_),
           clock_(std::move(clock)),
+          media_(owner, reference_clock,
+              [this](Owner original, std::string operation, std::string payload) {
+                std::string packed;
+                if (PackExtension({Feature::kMedia, 0, std::move(operation), std::move(payload)}, &packed))
+                  emit_({Message::kExtensionEvent, {}, 0, original, std::move(packed)});
+              }, std::move(resource), [this](bool reset) {
+                if (web_contents())
+                  if (auto host = AlloyBrowserHostImpl::GetBrowserForContents(web_contents()))
+                    host->RefreshAlloyGuestAudioCapture(reset);
+              }),
          create_popup_(std::move(create_popup)), created_(std::move(created)),
-         abort_popup_(std::move(abort_popup)), pending_popup_(pending_popup) {
+         abort_popup_(std::move(abort_popup)) {
      auto weak = weak_.GetWeakPtr();
       menus_ = new integration::Menus([weak] { return weak ? weak->stream_.generation() : 0; });
      actions_ = std::make_unique<integration::Actions>(owner,
@@ -122,6 +159,23 @@ class NativeView final : public CefClient,
          });
    }
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
+  CefRefPtr<CefAudioHandler> GetAudioHandler() override { return this; }
+  bool GetAudioParameters(CefRefPtr<CefBrowser>, CefAudioParameters& params) override {
+    return media_.Parameters(params);
+  }
+  void OnAudioStreamStarted(CefRefPtr<CefBrowser>, const CefAudioParameters& params,
+                            int channels) override { media_.Started(params, channels); }
+  void OnAudioStreamPacket(CefRefPtr<CefBrowser>, const float** data, int frames,
+                           int64_t) override { media_.Packet(data, frames); }
+  void OnAudioStreamStopped(CefRefPtr<CefBrowser>) override { media_.Stopped(); }
+  void OnAudioStreamError(CefRefPtr<CefBrowser>, const CefString&) override { media_.Error(); }
+  void MediaCall(const Owner& owner, const std::string& operation,
+                  const std::string& payload, ProviderReply reply) {
+    media_.Call(owner, operation, payload, std::move(reply));
+  }
+  void MediaRelease(const Owner& owner, const std::string& payload, ProviderReply reply) {
+    media_.Release(owner, payload, std::move(reply));
+  }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
    CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
     CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return menus_; }
@@ -133,6 +187,30 @@ class NativeView final : public CefClient,
     if (!DocumentReady()) return;
     stream_.Paint(type == PET_POPUP ? 1 : 0, pixels, width, height);
   }
+  void OnAcceleratedPaint(CefRefPtr<CefBrowser>, PaintElementType type,
+                           const RectList&, const CefAcceleratedPaintInfo& info) override {
+    if (DocumentReady()) stream_.AcceleratedPaint(type == PET_POPUP ? 1 : 0, info);
+  }
+  bool CpuBarrierSatisfied(uint64_t epoch) const {
+    return referee_->CpuBarrierSatisfied(owner_, stream_.generation(), epoch,
+                                         !closing_ && browser_ && stream_.started());
+  }
+  bool uses_gpu_pictures() const { return stream_.uses_gpu_pictures(); }
+  void ArmCpu(uint64_t epoch) { stream_.ArmCpu(epoch); }
+  bool SetGpuPictures(bool enabled) {
+    if (closing_ || stream_.uses_gpu_pictures() == enabled) return true;
+    const auto previous = stream_.generation();
+    const bool switched = enabled ? stream_.TryGpuPictures() : stream_.UseCpuPictures();
+    if (!switched) return !stream_.started();
+    GeometryChanged(previous);
+    SyncCapturePreference();
+    return true;
+  }
+  void SyncCapturePreference() {
+    if (closing_ || !browser_) return;
+    auto host = AlloyBrowserHostImpl::FromBaseChecked(CefBrowserHostBase::FromBrowser(browser_));
+    if (host) host->SetAlloyGuestSharedTexture(stream_.uses_gpu_pictures());
+  }
   bool GetScreenInfo(CefRefPtr<CefBrowser>, CefScreenInfo& info) override {
     return stream_.Screen(info);
   }
@@ -140,17 +218,17 @@ class NativeView final : public CefClient,
     return stream_.ScreenPoint(x, y, sx, sy);
   }
   void StreamCall(const Owner& owner, const std::string& operation,
-                  const std::string& payload, ProviderReply reply) {
+                  const std::string& payload, ProviderReply reply, DeliveryCheck check = {}) {
     const auto generation = stream_.generation();
-    stream_.Call(owner, operation, payload, DocumentReady(), std::move(reply));
+    stream_.Call(owner, operation, payload, DocumentReady(), std::move(reply), std::move(check));
     GeometryChanged(generation);
   }
    void StreamRelease(const Owner& owner, const std::string& payload, ProviderReply reply) {
      stream_.Release(owner, payload, std::move(reply));
    }
    void IntegrationCall(const Owner& owner, const std::string& operation,
-                          const std::string& payload, ProviderReply reply) {
-     integration_.Call(owner, operation, payload, std::move(reply));
+                          const std::string& payload, ProviderReply reply, DeliveryCheck check = {}) {
+     integration_.Call(owner, operation, payload, std::move(reply), std::move(check));
    }
    void SweepIntegration() { integration_.Sweep(); }
   void AccessibilityCall(const Owner& owner, const std::string& operation,
@@ -188,6 +266,12 @@ class NativeView final : public CefClient,
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     browser_ = browser;
     stream_.Bind(browser);
+    auto host = AlloyBrowserHostImpl::FromBaseChecked(CefBrowserHostBase::FromBrowser(browser_));
+    if (host) host->SetAlloyGuestGpuCaptureFailure(base::BindRepeating(
+        [](base::WeakPtr<NativeView> view) {
+          if (view && !view->closing_) view->stream_.GpuCaptureFailed();
+        }, weak_.GetWeakPtr()));
+    SyncCapturePreference();
     actions_->Bind(browser);
     Observe(CefBrowserHostBase::FromBrowser(browser)->GetWebContents());
     integration_.Bind(web_contents());
@@ -204,14 +288,15 @@ class NativeView final : public CefClient,
       if (PackExtension({Feature::kAccessibility, 0, std::move(operation), std::move(payload)}, &packed))
         emit_({Message::kExtensionEvent, {}, 0, original, std::move(packed)});
     });
-    if (pending_popup_) browser_->GetHost()->WasHidden(true);
+    const bool pending_popup = referee_->AwaitingPopupAttachment();
+    if (pending_popup) browser_->GetHost()->WasHidden(true);
     if (closing_) { browser_->GetHost()->CloseBrowser(true); return; }
     created_(owner_);
     // Unlike a newly requested blank view, window.open's initial about:blank
     // is already a scriptable original document (including document.write).
     // Offer its view first, then admit that actual native document through the
     // existing session owner, before a requested popup URL can replace it.
-    if (pending_popup_ && !owner_.document) {
+    if (pending_popup && !owner_.document) {
       auto owner = begin_document_(0);
       if (!owner) { Close(true); return; }
       owner_ = *owner;
@@ -221,6 +306,7 @@ class NativeView final : public CefClient,
       integration_.SetOwner(owner_);
       actions_->SetOwner(owner_);
       accessibility_->SetOwner(owner_);
+      media_.OwnerChanged(owner_, DocumentReady());
     }
   }
    void OnBeforeClose(CefRefPtr<CefBrowser>) override {
@@ -229,9 +315,12 @@ class NativeView final : public CefClient,
     Observe(nullptr);
     stream_.Retire();
     if (accessibility_) accessibility_->Retire();
+    media_.Retire();
     browser_ = nullptr;
     closed_ = true;
-    emit_({Message::kViewClosed, {}, 0, owner_, {}});
+    referee_->Boundary([emit = emit_, owner = owner_] {
+      emit({Message::kViewClosed, {}, 0, owner, {}});
+    });
   }
   bool OnBeforePopup(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int popup_id,
                       const CefString& url, const CefString& name, WindowOpenDisposition disposition,
@@ -247,6 +336,8 @@ class NativeView final : public CefClient,
     if (!child) return true;
     popup_requests_[popup_id] = child->view;
     window.SetAsWindowless(kNullWindowHandle);
+    window.shared_texture_enabled = stream_.uses_gpu_pictures();
+    window.external_begin_frame_enabled = false;
     client = child->client;
     return false;
   }
@@ -259,9 +350,8 @@ class NativeView final : public CefClient,
     std::erase_if(popup_requests_, [child](const auto& value) { return value.second == child; });
   }
   bool AttachWindow(int width, int height, double scale) {
-    if (!pending_popup_ || attached_ || closing_ || !browser_ ||
-        !stream_.InitialGeometry(width, height, scale)) return false;
-    attached_ = true;
+    if (closing_ || !browser_ || !referee_->AwaitingPopupAttachment() ||
+        !stream_.InitialGeometry(width, height, scale) || !referee_->AttachPopup()) return false;
     browser_->GetHost()->NotifyScreenInfoChanged(); browser_->GetHost()->WasResized();
     browser_->GetHost()->WasHidden(false);
     emit_({Message::kViewCreated, {}, 0, owner_, {}});
@@ -309,6 +399,7 @@ class NativeView final : public CefClient,
      actions_->Reset();
     stream_.Retire();
     if (accessibility_) accessibility_->Retire();
+    media_.Retire();
     pending_.clear();
     outcome_.Retire();
     current_token_ = {};
@@ -338,6 +429,7 @@ class NativeView final : public CefClient,
      emit_({Message::kGenerationChanged, {}, 0, owner_, {}});
     stream_.SetOwner(owner_);
     if (accessibility_) accessibility_->SetOwner(owner_);
+    media_.OwnerChanged(owner_, DocumentReady());
   }
   void PrimaryMainFrameRenderProcessGone(base::TerminationStatus) override {
     StreamLost(true);
@@ -378,6 +470,7 @@ class NativeView final : public CefClient,
     emit_({Message::kDocumentStarted, {}, 0, owner_, {}});
     stream_.SetOwner(owner_);
     if (accessibility_) accessibility_->SetOwner(owner_);
+    media_.OwnerChanged(owner_, DocumentReady());
   }
   void DidFinishNavigation(content::NavigationHandle* navigation) override {
     if (!closing_ && navigation->IsInPrimaryMainFrame() && navigation->IsSameDocument()) {
@@ -411,6 +504,7 @@ class NativeView final : public CefClient,
         current_token_ = content::AlloyDocumentNoiseIdentity(frame);
       if (DocumentReady()) browser_->GetHost()->Invalidate(PET_VIEW);
     }
+    media_.OwnerChanged(owner_, DocumentReady());
     if (!navigation->HasCommitted() || navigation->GetNetErrorCode() != net::OK) {
       CompleteNavigation(static_cast<int>(navigation->GetNetErrorCode()));
       return;
@@ -475,6 +569,7 @@ class NativeView final : public CefClient,
     if (stream_.generation() == previous) return;
     actions_->Reset();
     if (accessibility_) accessibility_->GeometryChanged();
+    integration_.Sweep();
   }
   bool DocumentReady() const {
     auto* frame = web_contents() ? web_contents()->GetPrimaryMainFrame() : nullptr;
@@ -498,17 +593,17 @@ class NativeView final : public CefClient,
   int status_ = 0;
   bool closing_ = false;
   bool closed_ = false;
+  const std::shared_ptr<ViewReferee> referee_;
   stream::View stream_;
   integration::NativeRequests integration_;
   CefRefPtr<integration::Menus> menus_;
   std::unique_ptr<integration::Actions> actions_;
   const std::function<uint64_t()> clock_;
   std::unique_ptr<accessibility::Connector> accessibility_;
+  media::Host media_;
   const CreatePopup create_popup_;
   const Created created_;
   const std::function<void(uint64_t)> abort_popup_;
-  const bool pending_popup_;
-  bool attached_ = false;
    std::map<int, uint64_t> popup_requests_;
    base::WeakPtrFactory<NativeView> weak_{this};
   IMPLEMENT_REFCOUNTING(NativeView);
@@ -526,17 +621,25 @@ class ContextReady final : public CefRequestContextHandler {
 
 class HostApp final : public CefApp, public CefBrowserProcessHandler {
  public:
-  HostApp(std::string data, std::shared_ptr<bool> ready)
-      : data_(std::move(data)), ready_(std::move(ready)) {}
+  HostApp(Settings settings, StartupCompositor startup_compositor, std::shared_ptr<bool> ready)
+      : settings_(std::move(settings)), startup_compositor_(startup_compositor), ready_(std::move(ready)) {}
   CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
   void OnContextInitialized() override { *ready_ = true; }
   void OnBeforeCommandLineProcessing(const CefString& process,
                                       CefRefPtr<CefCommandLine> command) override {
-    // Headless Ozone is the real off-screen path. Do not connect to DISPLAY or
-    // the user's session compositor, and retain Chromium's sandbox.
+    // No guest display service. The GPU child uses the same selected node.
     command->AppendSwitchWithValue("ozone-platform", "headless");
-    command->AppendSwitchWithValue("use-gl", "angle");
-    command->AppendSwitchWithValue("use-angle", "swiftshader");
+    if (startup_compositor_ == StartupCompositor::kGpu) {
+      command->AppendSwitchWithValue("use-gl", "egl");
+      command->AppendSwitchWithValue("alloy-headless-render-node", settings_.gpu_adapter);
+      command->AppendSwitch("enable-native-gpu-memory-buffers");
+      command->AppendSwitch("disable-accelerated-video-decode");
+      command->AppendSwitch("disable-accelerated-video-encode");
+    } else {
+      command->AppendSwitch("disable-gpu-compositing");
+      command->AppendSwitchWithValue("use-gl", "angle");
+      command->AppendSwitchWithValue("use-angle", "swiftshader");
+    }
     command->AppendSwitch("disable-breakpad");
     // Brave disables this native web API by default. The dedicated guest has
     // app-owned external-file adapters; ordinary in-process apps stay unchanged.
@@ -546,11 +649,12 @@ class HostApp final : public CefApp, public CefBrowserProcessHandler {
     // Chromium's pathname shared-memory fallback must use the verified RAM
     // TMPDIR, not the ambient /dev/shm hierarchy outside this session's root.
     command->AppendSwitch("disable-dev-shm-usage");
-    if (!data_.empty())
-      command->AppendSwitchWithValue("alloy-data-dir", data_);
+    if (!settings_.data_directory.empty())
+      command->AppendSwitchWithValue("alloy-data-dir", settings_.data_directory);
   }
  private:
-  const std::string data_;
+  const Settings settings_;
+  const StartupCompositor startup_compositor_;
   const std::shared_ptr<bool> ready_;
   IMPLEMENT_REFCOUNTING(HostApp);
 };
@@ -584,7 +688,7 @@ int RunBrowser(const CefMainArgs& args) {
   Peer peer(hello.session, 1);
   std::vector<std::string> fields;
   Settings settings;
-  if (!UnpackFields(hello.payload, 8, &fields) ||
+  if (!UnpackFields(hello.payload, 11, &fields) ||
       fields[0] != BuildIdentity() || fields[1] != ApiIdentity()) {
     peer.Send(ALLOY_GUEST_CONTROL_FD, {Message::kFailure, {}, 0, {}, "incompatible"});
     return 125;
@@ -593,26 +697,52 @@ int RunBrowser(const CefMainArgs& args) {
   settings.network = fields[3];
   settings.developmental = fields[5] == "1";
   settings.data_directory = fields[6];
+  settings.gpu_adapter = fields[8];
+  settings.gpu_frames = fields[10] == "1";
+  const std::string& diagnostic_request = fields[9];
+#if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
+  const bool media_diagnostics = diagnostic_request == media::kDiagnosticToken;
+  if (!diagnostic_request.empty() && !media_diagnostics)
+    return 125;
+#else
+  if (!diagnostic_request.empty())
+    return 125;
+#endif
   uint64_t supported_features = 0;
   if ((fields[5] != "0" && fields[5] != "1") ||
+      (fields[10] != "0" && fields[10] != "1") ||
       !ParseProtection(fields[4], &settings.required) || !ValidateSettings(settings) ||
       !base::StringToUint64(fields[7], &supported_features) ||
       (supported_features & ~kKnownFeatures))
     return 125;
   struct alloy_guest_bootstrap_facts facts = {};
+  const bool developmental = settings.developmental && settings.required == Protection::kUnavailable;
+  const std::string requested_node = settings.gpu_frames ? settings.gpu_adapter : std::string();
   if (pread(ALLOY_GUEST_FACTS_FD, &facts, sizeof(facts), 0) != sizeof(facts) ||
       facts.magic != ALLOY_GUEST_FACTS_MAGIC || facts.process != getpid() ||
       !facts.before_engine || !facts.handles_closed ||
+      facts.developmental_unavailable != static_cast<unsigned int>(developmental) ||
+      strnlen(facts.gpu_adapter, sizeof(facts.gpu_adapter)) == sizeof(facts.gpu_adapter) ||
+      requested_node != facts.gpu_adapter || facts.gpu_granted > 1 ||
+      (facts.gpu_granted && (developmental || requested_node.empty())) ||
       fcntl(ALLOY_GUEST_LIVENESS_FD, F_GETOWN) != getpid())
     return 125;
   const char* scratch = getenv("ALLOY_GUEST_CEF_ROOT");
   const char* lock_abi = getenv("ALLOY_GUEST_LOCK_ABI");
   int abi = 0;
-  if (!scratch || !lock_abi || !base::StringToInt(lock_abi, &abi) || abi < 3 ||
+  if (!scratch || !lock_abi || !base::StringToInt(lock_abi, &abi) ||
+      (developmental ? abi != 0 : abi < 3) ||
       prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1)
     return 125;
   const std::string unavailable = LinuxUserNamespaceUnavailableReason();
   if (!unavailable.empty()) return UnavailableBrowser(peer, unavailable);
+  const bool node_usable = !requested_node.empty() &&
+      (facts.gpu_granted || developmental) && !access(requested_node.c_str(), R_OK | W_OK);
+  settings.gpu_frames = node_usable && media::ProbeNativeGpuCopier(requested_node);
+  // Capture preflight and live loss can revoke GPU pictures, but they cannot
+  // change Chromium's launch-time display compositor.
+  const auto startup_compositor = settings.gpu_frames ? StartupCompositor::kGpu
+                                                      : StartupCompositor::kSoftware;
   CefSettings cef_settings;
   cef_settings.windowless_rendering_enabled = true;
   cef_settings.log_severity = LOGSEVERITY_DISABLE;
@@ -620,7 +750,7 @@ int RunBrowser(const CefMainArgs& args) {
   CefString(&cef_settings.browser_subprocess_path) = BundledBootstrap();
   auto global_ready = std::make_shared<bool>(false);
   auto context_ready = std::make_shared<bool>(false);
-  CefRefPtr<HostApp> app = new HostApp(settings.data_directory, global_ready);
+  CefRefPtr<HostApp> app = new HostApp(settings, startup_compositor, global_ready);
   if (!CefInitialize(args, cef_settings, app, nullptr))
     return 125;
   CefRefPtr<CefRequestContext> context;
@@ -630,10 +760,8 @@ int RunBrowser(const CefMainArgs& args) {
     return 125;
   }
   Session session;
-  const auto clock_origin = base::TimeTicks::Now();
-  auto clock = [clock_origin] {
-    return static_cast<uint64_t>((base::TimeTicks::Now() - clock_origin).InMicroseconds());
-  };
+  auto reference_clock = std::make_shared<const media::SessionClock>();
+  auto clock = [reference_clock] { return reference_clock->Now(); };
   stream::ResourceLane resources(ALLOY_GUEST_RESOURCE_FD, hello.session);
   std::map<uint64_t, CefRefPtr<NativeView>> views;
   std::unique_ptr<stream::Popups> popups;
@@ -651,6 +779,12 @@ int RunBrowser(const CefMainArgs& args) {
     if (found == views.end()) { reply(ProviderResult::kCancelled, {}); return; }
     found->second->StreamCall(owner, operation, payload, std::move(reply));
   });
+  stream_provider.guarded_call = [&views](const Owner& owner, const std::string& operation,
+          const std::string& payload, ProviderReply reply, DeliveryCheck check) {
+    auto found = views.find(owner.view);
+    if (found == views.end()) { reply(ProviderResult::kRetired, {}); return; }
+    found->second->StreamCall(owner, operation, payload, std::move(reply), std::move(check));
+  };
   stream_provider.release = [&views](const Owner& owner, const std::string&,
                                      const std::string& payload, ProviderReply reply) {
     auto found = views.find(owner.view);
@@ -658,13 +792,20 @@ int RunBrowser(const CefMainArgs& args) {
     found->second->StreamRelease(owner, payload, std::move(reply));
   };
   providers.Install(Feature::kStream, std::move(stream_provider));
-   providers.Install(Feature::kIntegration, IntegrationProvider(
+   auto integration_provider = IntegrationProvider(
        [&views](const Owner& owner, const std::string& operation,
                    const std::string& payload, ProviderReply reply) {
      auto found = views.find(owner.view);
      if (found == views.end()) { reply(ProviderResult::kCancelled, {}); return; }
      found->second->IntegrationCall(owner, operation, payload, std::move(reply));
-   }));
+   });
+   integration_provider.guarded_call = [&views](const Owner& owner, const std::string& operation,
+         const std::string& payload, ProviderReply reply, DeliveryCheck check) {
+     auto found = views.find(owner.view);
+     if (found == views.end()) { reply(ProviderResult::kRetired, {}); return; }
+     found->second->IntegrationCall(owner, operation, payload, std::move(reply), std::move(check));
+   };
+   providers.Install(Feature::kIntegration, std::move(integration_provider));
   providers.Install(Feature::kAccessibility, AccessibilityProvider(
       [&views](const Owner& owner, const std::string& operation,
                  const std::string& payload, ProviderReply reply) {
@@ -672,15 +813,30 @@ int RunBrowser(const CefMainArgs& args) {
     if (found == views.end()) { reply(ProviderResult::kCancelled, {}); return; }
     found->second->AccessibilityCall(owner, operation, payload, std::move(reply));
   }));
+  auto media_provider = MediaProvider(
+      [&views](Owner owner, const std::string& operation, const std::string& payload,
+                 ProviderReply reply) {
+        auto found = views.find(owner.view);
+        if (found == views.end()) { reply(ProviderResult::kCancelled, {}); return; }
+        found->second->MediaCall(owner, operation, payload, std::move(reply));
+      });
+  media_provider.release = [&views](Owner owner, const std::string&,
+                                    const std::string& payload, ProviderReply reply) {
+    auto found = views.find(owner.view);
+    if (found == views.end()) { reply(ProviderResult::kCancelled, {}); return; }
+    found->second->MediaRelease(owner, payload, std::move(reply));
+  };
+  providers.Install(Feature::kMedia, std::move(media_provider));
   ProtectionReport report;
   report.bootstrap_before_engine = true;
   report.inherited_handles_closed = true;
   report.runtime_supervision = true;
-  report.filesystem = Protection::kDataWritesDenied;
+  report.filesystem = developmental ? Protection::kUnavailable : Protection::kDataWritesDenied;
   report.ram_scratch = true;
   ControlQueue outgoing;
   Envelope prepared;
   prepared.message = Message::kPrepared;
+  std::string active_limits;
   uint64_t features = 0;
   for (size_t index = 0; index < kFeatureNames.size(); ++index)
     if (providers.Available(static_cast<Feature>(index)))
@@ -690,15 +846,77 @@ int RunBrowser(const CefMainArgs& args) {
   CefRefPtr<LinuxSandboxPreflight> preflight;
   bool prepared_queued = false;
   bool prepared_delivered = false;
-  auto gpu_epoch = std::make_unique<GpuEpoch>([&views] {
-    for (auto& [id, view] : views)
-      view->StreamLost(false);
-  });
+  bool gpu_crashed_before_prepared = false;
+  std::optional<GpuRecovery> gpu_recovery;
+  bool gpu_picture_failed = false;
+  uint64_t recovery_epoch = 0;
+  bool gpu_capture_requested = false;
+  GpuHost::AlloyGuestService last_gpu_service;
+  auto gpu_epoch = std::make_unique<GpuEpoch>(base::BindRepeating(
+      [](bool* early_crash, std::optional<GpuRecovery>* recovery,
+         GpuHost::AlloyGuestService failed, base::TimeTicks time) {
+        if (*recovery) (*recovery)->ProcessCrashed(Service(failed), CrashBudget(failed), time);
+        else *early_crash = true;
+      }, &gpu_crashed_before_prepared, &gpu_recovery));
   bool failed = false;
   bool closing = false;
   uint64_t last_extension = 0;
   auto emit = [&outgoing, &peer](Envelope envelope) {
     outgoing.Push(std::move(envelope), peer.HasPendingSend());
+  };
+  auto gpu_pictures_lost = [&] { gpu_picture_failed = true; };
+  auto picture_sent = [&](bool gpu) {
+    if (gpu) {
+      if (gpu_recovery && !gpu_picture_failed) gpu_recovery->GpuPicture();
+    }
+  };
+  auto reported_gpu = GpuPictureMode::kGpu;
+  auto update_gpu = [&] {
+    if (!settings.gpu_frames || !gpu_recovery || session.state() != State::kActive)
+      return;
+    const auto service = GpuHost::GetAlloyGuestService();
+    if (last_gpu_service.id && service.id != last_gpu_service.id)
+      gpu_recovery->ServiceLost(Service(last_gpu_service));
+    last_gpu_service = service;
+    const auto now = base::TimeTicks::Now();
+    if (std::exchange(gpu_picture_failed, false)) {
+      if (service.id) gpu_recovery->PictureFailed(Service(service), CrashBudget(service), now);
+      else gpu_recovery->ServiceLost({});
+    }
+
+    // Change CEF consumers off the paint/stop callback stack. The CPU path
+    // stays selected until a replacement service and actual readback progress
+    // have been observed (or no live stream needs a fallback frame).
+    if (!gpu_recovery->wants_gpu() && gpu_capture_requested) {
+      gpu_capture_requested = false;
+      CHECK_NE(recovery_epoch, std::numeric_limits<uint64_t>::max());
+      ++recovery_epoch;
+      for (auto& [id, view] : views) {
+        view->ArmCpu(recovery_epoch);
+        view->SetGpuPictures(false);
+      }
+    }
+    using Recovery = GpuRecovery::State;
+    const auto mode = gpu_recovery->state() == Recovery::kGpu ? GpuPictureMode::kGpu :
+        gpu_recovery->state() == Recovery::kCpuOnly ? GpuPictureMode::kCpuOnly : GpuPictureMode::kCpu;
+    if (mode != reported_gpu) {
+      CHECK(LinuxRecordGpuPictureMode(active_limits, mode));
+      reported_gpu = mode;
+      emit({Message::kGpuPictureMode, {}, 0, {}, GpuPictureModeName(mode)});
+    }
+
+    if (gpu_recovery->state() != Recovery::kCpu) return;
+    const bool cpu_observed = std::ranges::all_of(views, [recovery_epoch](const auto& entry) {
+      return entry.second->CpuBarrierSatisfied(recovery_epoch);
+    });
+    if (!gpu_recovery->BeginRetry(Service(service), now, cpu_observed)) return;
+    gpu_capture_requested = true;
+    for (auto& [id, view] : views) {
+      if (!view->SetGpuPictures(true)) {
+        gpu_picture_failed = true;
+        break;
+      }
+    }
   };
   popups = std::make_unique<stream::Popups>([emit](Owner opener, Owner child, std::string metadata) {
     std::string body, packed;
@@ -729,11 +947,14 @@ int RunBrowser(const CefMainArgs& args) {
                             std::move(payload)}, &packed))
          emit({Message::kExtensionEvent, {}, 0, original, std::move(packed)});
      };
-    return CefRefPtr<NativeView>(new NativeView(owner, width, height, emit, begin, restart,
+    auto view = CefRefPtr<NativeView>(new NativeView(owner, width, height, emit, begin, restart,
         std::move(event), [&resources](Envelope envelope, const std::vector<int>& handles) {
           return resources.Send(std::move(envelope), handles);
-         }, std::move(integration_event), clock, create_popup, std::move(created),
-         [&popups](uint64_t id) { popups->Abort(id); }, pending));
+        }, std::move(integration_event), clock, reference_clock, create_popup, std::move(created),
+        [&popups](uint64_t id) { popups->Abort(id); }, pending, settings.gpu_adapter,
+         gpu_capture_requested, gpu_pictures_lost, picture_sent));
+    if (recovery_epoch && !gpu_capture_requested) view->ArmCpu(recovery_epoch);
+    return view;
   };
   create_popup = [&](Owner opener, std::string url, std::string name, int disposition,
                       bool gesture, CefRect bounds) -> std::optional<PopupClient> {
@@ -769,6 +990,10 @@ int RunBrowser(const CefMainArgs& args) {
     if (closing)
       return;
     closing = true;
+#if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
+    if (media_diagnostics && session.state() == State::kActive)
+      content::MediaInternals::GetInstance()->SetAlloyGuestMediaObserver({});
+#endif
     providers.Close();
     popups->Close();
     session.BeginClose();
@@ -777,8 +1002,7 @@ int RunBrowser(const CefMainArgs& args) {
       view->Close();
   };
   while (true) {
-    // External pumping is scheduled by downstream progress, never by an
-    // unbounded producer queue. Control I/O stays live while native work yields.
+    if (outgoing.CanProduce() && !closing) update_gpu();
     outgoing.Pump(ALLOY_GUEST_CONTROL_FD, closing);
     if (preflight) preflight->Drain();
     if (!closing && *global_ready && !context) {
@@ -794,19 +1018,26 @@ int RunBrowser(const CefMainArgs& args) {
     }
     if (!closing && *context_ready && !preflight) {
       preflight = new LinuxSandboxPreflight;
-      if (!preflight->Start(context)) {
+      if (!preflight->Start(context, settings.gpu_frames ? requested_node : std::string())) {
         failed = true;
         close();
       }
     }
     if (!closing && preflight && preflight->done() && !prepared_queued) {
-      auto protection = LinuxProtectionFields(abi, preflight->facts());
+      settings.gpu_frames = preflight->gpu_ready() && !gpu_crashed_before_prepared;
+      auto protection = LinuxProtectionFieldsFromBootstrap(abi, preflight->facts(), facts,
+          settings.gpu_frames, node_usable, startup_compositor);
+      if (settings.gpu_frames) features |= kGpuPicturesCapability;
       if (!protection || !PackFields({(*protection)[0], (*protection)[1], (*protection)[2],
               (*protection)[3], (*protection)[4], "1", "1", "1", std::to_string(features)},
               &prepared.payload) || !session.Prepared(report)) {
         failed = true;
         close();
       } else {
+        active_limits = std::move((*protection)[4]);
+        gpu_recovery.emplace(settings.gpu_frames);
+        gpu_capture_requested = settings.gpu_frames;
+        last_gpu_service = GpuHost::GetAlloyGuestService();
         prepared_queued = true;
         outgoing.Push(std::move(prepared));
       }
@@ -863,6 +1094,16 @@ int RunBrowser(const CefMainArgs& args) {
       } else {
         providers.Admit();
         emit({Message::kActive, {}, 0, {}, {}});
+#if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
+        if (media_diagnostics) {
+          content::MediaInternals::GetInstance()->SetAlloyGuestMediaObserver(
+              base::BindRepeating([](Emit send, int render_process_id,
+                                     const ::media::MediaLogRecord& record) {
+                for (auto& payload : media::EncodeDiagnostics(render_process_id, record))
+                  send({Message::kMediaDiagnostic, {}, 0, {}, std::move(payload)});
+              }, Emit(emit)));
+        }
+#endif
       }
     } else if (request.message == Message::kClose) {
       close();
@@ -885,6 +1126,8 @@ int RunBrowser(const CefMainArgs& args) {
       views.emplace(owner->view, view);
       CefWindowInfo window;
       window.SetAsWindowless(kNullWindowHandle);
+      window.shared_texture_enabled = view->uses_gpu_pictures();
+      window.external_begin_frame_enabled = false;
       CefBrowserSettings browser_settings;
       if (!CefBrowserHost::CreateBrowserSync(window, view, "", browser_settings, nullptr, context)) {
         session.RetireView(owner->view);
@@ -922,6 +1165,39 @@ int RunBrowser(const CefMainArgs& args) {
         continue;
       }
       last_extension = extension.id;
+      stream::Resource guard;
+      DeliveryCheck check;
+      if (IsViewWork(extension.feature, extension.operation)) {
+        ExtensionRequest binding;
+        const size_t expected = extension.operation == kGuardedInputOperation ||
+            extension.operation == kGuardedPublicationOperation ? 2 : 1;
+        if (!resources.Receive(&guard) || guard.envelope.owner != request.owner ||
+            guard.handles.size() != expected ||
+            !UnpackExtension(guard.envelope.payload, &binding) ||
+            binding.feature != extension.feature || binding.id != extension.id ||
+            binding.operation != extension.operation || !binding.payload.empty() ||
+            !std::ranges::all_of(guard.handles, [](const auto& fd) {
+              struct stat info;
+              return fstat(fd.get(), &info) == 0 && S_ISFIFO(info.st_mode) &&
+                  (fcntl(fd.get(), F_GETFL) & O_ACCMODE) == O_RDONLY;
+            })) {
+          failed = true;
+          close();
+          continue;
+        }
+        // Received with CLOEXEC. Keep the readers with the native request even
+        // when final dispatch awaits the renderer or a file snapshot.
+        check = [ends = std::make_shared<decltype(guard.handles)>(std::move(guard.handles))] {
+          if (ends->empty()) return false;
+          pollfd pipes[2] = {};
+          for (size_t i = 0; i < ends->size(); ++i) pipes[i] = {(*ends)[i].get(), POLLIN, 0};
+          int ready;
+          do { ready = poll(pipes, ends->size(), 0); } while (ready < 0 && errno == EINTR);
+          return ready == 0;  // EOF, data or descriptor error all fail closed.
+        };
+        if (extension.operation == kGuardedInputOperation) extension.operation = "input";
+        if (extension.operation == kGuardedPublicationOperation) extension.operation = "complete-ui";
+      }
       // The one generic route. Providers validates the original native owner,
       // cancellation and exactly-once completion for every extension feature.
       auto reply = [emit, clock, owner = request.owner, feature = extension.feature, id = extension.id]
@@ -934,7 +1210,7 @@ int RunBrowser(const CefMainArgs& args) {
         reply(ProviderResult::kUnavailable, {});
       } else {
         providers.Invoke(extension.feature, request.owner, extension.operation, extension.payload,
-                           std::move(reply));
+                           std::move(reply), std::move(check));
       }
     } else if (request.message == Message::kCloseView) {
       auto found = views.find(request.owner.view);

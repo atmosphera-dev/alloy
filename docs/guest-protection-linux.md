@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
 # Linux guest protection
 
-Guest sessions require Landlock ABI 3 or newer, verified tmpfs scratch and
+Protected guest sessions require Landlock ABI 3 or newer, verified tmpfs scratch and
 Chromium's user-namespace sandbox. They never use `chrome-sandbox`, a setuid
 relay or `--no-sandbox`. Normal, non-guest Alloy retains its existing sandbox
 selection. The app inspects `OnPrepared` and explicitly accepts protection;
@@ -15,7 +15,37 @@ the domain; native runtime entries register kernel identities and liveness
 channels with the unprivileged supervisor. Writable app output handles are not
 part of this protocol. M3's one ordered extension route remains unchanged.
 
-## What the report means
+## Explicit developmental route
+
+Only settings with both `allow_developmental_unavailable=true` and required
+protection `"unavailable"` select the developmental route. The immutable
+settings determine the native launch choice; ambient app environment cannot
+opt in. Bootstrap skips Landlock on that route, but retains verified RAM writer
+paths, no_new_privs, ungranted-handle closure, the native userns sandbox and
+registered descendant supervision. Its sealed facts must match Hello settings
+before engine initialization. There is no automatic retry after enforcement
+failure, and no change to protected requests.
+
+PREPARED explicitly reports filesystem protection `"unavailable"`, ABI zero
+and no filesystem enforcement. The app must accept that report before any
+requested page is admitted. Managed writer redirection is not a write-denial
+boundary: arbitrary filesystem writes remain possible. Missing native sandbox
+support still refuses activation, including on this route.
+
+The route probe denies only Landlock ruleset creation in its test process
+lineage. It verifies explicit acceptance, an actual page response and owned
+teardown; missing opt-in, stronger requests and ambient-marker spoofing refuse.
+Run inside assigned DigitalOcean task `gm-m4` (`alloy-gm-m4`), workspace
+`/home/builder/work/alloy`, TMPDIR `/home/builder/work/tmp`:
+
+```sh
+python3 repo/tools/guest_developmental_probe.py --out src/out/Verify_Alloy --evidence evidence/guest-mode/m4/developmental-route-01
+```
+
+Require `GUEST_DEVELOPMENTAL_ROUTE_PASS`. This proves the developmental contract,
+not protected containment or GPU performance.
+
+## What the protected report means
 
 | # | Field | Meaning |
 |---|---|---|
@@ -28,7 +58,11 @@ part of this protocol. M3's one ordered extension route remains unchanged.
 Known writers use private RAM HOME, XDG config/cache/data/state/runtime, native
 temporary paths, an explicit CEF root, both NSS destinations and Fontconfig
 caches. GSettings is memory-backed, GIO local, ambient session-bus activation
-disabled and graphics disk caches disabled. Existing memory/stateless store
+inputs are absent, and graphics disk caches are disabled. The launch owner
+constructs an allowlisted environment rather than copying app values. The
+desktop Wayland/X and bus descriptors are not inherited; only the app presenter
+uses the desktop connection. This is not a general ambient IPC firewall.
+Existing memory/stateless store
 owners remain authoritative. Guest logs and crash files are suppressed.
 
 The lifetime enclosure has its own PID namespace, matching private procfs and
@@ -46,8 +80,14 @@ namespace-local CAP_SYS_ADMIN to create child PID namespaces. Renderers drop
 capabilities and use seccomp. This is not host-root privilege or a claim that
 every role has a renderer's seccomp/capability state.
 
-The only writable device exceptions are `/dev/null`, `/dev/random` and
-`/dev/urandom`; creating block/character devices is refused even in RAM.
+Device writes are granted to `/dev/null`, `/dev/random`, and `/dev/urandom`.
+For a GPU request, the bootstrap can additionally grant WRITE_FILE on the one
+app-selected DRM render inode, not its parent, a primary node, or any other
+render node. PREPARED distinguishes the requested path, any device exception
+actually installed, and whether GPU picture capture succeeded. If the grant
+cannot be made, the ordinary CPU Landlock rules still apply. The app can accept
+CPU shared-memory pictures without changing its requested protection. Creating
+block/character devices is refused even in RAM.
 Landlock does not refuse chmod, utime, xattrs or atime updates, revoke existing
 writable FDs/mappings, provide read secrecy or enforce an ambient IPC firewall.
 Admission closes inherited capabilities; it does not change those kernel

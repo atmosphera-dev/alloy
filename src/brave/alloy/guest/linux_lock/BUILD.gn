@@ -10,4 +10,5 @@ source_set("linux_lock") {
 test("alloy_guest_lock_unittests") {
   sources = [ "protection_unittest.cc", "protection.cc", "ram_scratch.c", "writer_paths.c", "landlock.c", "child_launch.c" ]
   deps = [ "//base", "//base/test:run_all_unittests", "//base/test:test_support", "//testing/gtest" ]
+  data_deps = [ "//brave/alloy/guest:alloy_guest_render_grant_fixture" ]
 }

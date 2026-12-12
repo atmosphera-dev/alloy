@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include "base/alloy/buildflags.h"
 #include "brave/alloy/guest/protocol/wire.h"
 
 namespace alloy::guest {
@@ -47,6 +48,10 @@ enum class Message : uint16_t {
   kExtensionEvent,
   kExtensionResource,
   kExtensionViewOffer,
+  kGpuPictureMode,
+#if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
+  kMediaDiagnostic,
+#endif
 };
 static_assert(static_cast<int>(Message::kClose) == ALLOY_GUEST_CLOSE_MESSAGE);
 static_assert(static_cast<int>(Message::kClosed) == ALLOY_GUEST_CLOSED_MESSAGE);
@@ -95,6 +100,11 @@ class Peer {
   bool Send(int channel, const Envelope& envelope);
   bool Receive(int channel, Envelope* envelope);
   bool HasPendingSend() const { return !outgoing_.empty(); }
+  bool DiscardBeforeSend() {
+    if (offset_) return false;
+    outgoing_.clear();
+    return true;
+  }
 
  private:
   SessionId session_;

@@ -150,5 +150,143 @@ TEST(GuestIntegrationRequests, ProviderLossRetiresAndRefusesNewRequests) {
   EXPECT_EQ(completed, 2);
 }
 
+TEST(GuestIntegrationRequests, PublicationCancelAndCommitShareOneNativeEnding) {
+  for (bool cancel_first : {false, true}) for (bool guard_live : {false, true}) {
+    auto referee = std::make_shared<ViewReferee>(kOriginal.view);
+    RequestOwner requests(referee);
+    unsigned calls = 0;
+    bool offered = false;
+    const auto id = requests.Begin(kOriginal, [] { return true; },
+        [&](bool allowed, std::string, std::vector<std::string>) {
+          ++calls; offered = allowed;
+          EXPECT_EQ(0u, requests.pending());
+          referee->BeginClose();
+        }, {}, 8, [](const std::string& details, const auto&) { return details == "valid"; });
+    ASSERT_NE(0u, id);
+    EXPECT_TRUE(requests.Respond(kOriginal, id, {}));
+    if (cancel_first) EXPECT_TRUE(requests.CancelPublication(kOriginal, id));
+    EXPECT_EQ(!cancel_first && guard_live,
+        requests.Finish(kOriginal, id, true, "valid", [=] { return guard_live; }));
+    EXPECT_FALSE(requests.CancelPublication(kOriginal, id));
+    EXPECT_FALSE(requests.Finish(kOriginal, id, true, "valid"));
+    EXPECT_EQ(1u, calls);
+    EXPECT_EQ(!cancel_first && guard_live, offered);
+  }
+}
+
+TEST(GuestIntegrationRequests, PublicationValidationPrecedesCommitAndRetirementDrains) {
+  for (int retirement = 0; retirement < 5; ++retirement) {
+    auto referee = std::make_shared<ViewReferee>(kOriginal.view);
+    RequestOwner requests(referee);
+    unsigned calls = 0;
+    bool live = true;
+    const auto id = requests.Begin(kOriginal, [&] { return live; },
+        [&](bool allowed, std::string, std::vector<std::string>) {
+          ++calls; EXPECT_FALSE(allowed);
+        }, {}, 8, [](const auto&, const auto&) { return false; });
+    if (retirement == 0) {
+      EXPECT_TRUE(requests.Respond(kOriginal, id, {}));
+      EXPECT_TRUE(requests.Finish(kOriginal, id, true, "invalid"));
+    } else if (retirement == 1) {
+      live = false; requests.Sweep();
+    } else if (retirement == 2) requests.Cancel(kOriginal);
+    else if (retirement == 3) requests.Close();
+    else referee->Advance(kOriginal, 9);
+    EXPECT_EQ(1u, calls);
+    EXPECT_EQ(0u, requests.pending());
+    EXPECT_FALSE(requests.CancelPublication(kReplacement, id));
+    referee->BeginClose();
+    EXPECT_EQ(1u, calls);
+  }
+}
+
+TEST(GuestIntegrationRequests, ReentrantCleanupLeavesPublicationDenialToItsWinningEffect) {
+  for (bool close : {false, true}) for (bool already_claimed : {false, true}) {
+    SCOPED_TRACE(close);
+    SCOPED_TRACE(already_claimed);
+    auto referee = std::make_shared<ViewReferee>(kOriginal.view);
+    std::vector<std::string> delivery;
+    bool live = true;
+    uint64_t publication = 0;
+    RequestOwner requests(referee);
+    const auto first = referee->Admit({kOriginal, 8, ViewReferee::Kind::kInteraction, 1},
+        [&](ViewReferee::Outcome) {
+          delivery.push_back("first");
+          live = false;
+          if (close) requests.Close();
+          else requests.Sweep();
+          EXPECT_FALSE(requests.Read(kOriginal, publication, 0, 0, 1));
+          EXPECT_FALSE(requests.Finish(kOriginal, publication, false, {}));
+          EXPECT_FALSE(requests.CancelPublication(kOriginal, publication));
+          delivery.push_back("cleanup returned");
+        });
+    publication = requests.Begin(kOriginal, [&] { return live; },
+        [&](bool allowed, std::string details, std::vector<std::string> bytes) {
+          EXPECT_FALSE(allowed);
+          EXPECT_TRUE(details.empty());
+          EXPECT_TRUE(bytes.empty());
+          EXPECT_EQ(0u, requests.pending());
+          delivery.push_back("denied");
+        }, {"original"}, 8);
+    ASSERT_NE(0u, publication);
+    EXPECT_TRUE(requests.Respond(kOriginal, publication, {10}));
+    EXPECT_TRUE(requests.Append(kOriginal, publication, 0, 0, "partial"));
+    if (already_claimed) referee->Advance(kOriginal, 9);
+    else EXPECT_TRUE(referee->Resolve(first, ViewReferee::Outcome::kDelivered));
+    referee->BeginClose();
+    requests.Close();
+    EXPECT_EQ((std::vector<std::string>{"first", "cleanup returned", "denied"}), delivery);
+  }
+}
+
+TEST(GuestIntegrationRequests, PublicationDenialsSurviveRegistryDestruction) {
+  auto referee = std::make_shared<ViewReferee>(kOriginal.view);
+  std::vector<int> delivery;
+  auto requests = std::make_unique<RequestOwner>(referee);
+  const auto first = referee->Admit({kOriginal, 8, ViewReferee::Kind::kInteraction, 1},
+      [&](ViewReferee::Outcome) {
+        delivery.push_back(1);
+        requests.reset();
+        delivery.push_back(2);
+      });
+  for (int id : {3, 4}) {
+    ASSERT_NE(0u, requests->Begin(kOriginal, [] { return true; },
+        [&, id](bool allowed, std::string, std::vector<std::string>) {
+          EXPECT_FALSE(allowed);
+          EXPECT_FALSE(requests);
+          delivery.push_back(id);
+        }, {}, 8));
+  }
+  EXPECT_TRUE(referee->Resolve(first, ViewReferee::Outcome::kDelivered));
+  referee->BeginClose();
+  EXPECT_EQ((std::vector<int>{1, 2, 3, 4}), delivery);
+}
+
+TEST(GuestIntegrationRequests, BulkCancelRevokesEveryPublicationBeforeNativeReentry) {
+  auto referee = std::make_shared<ViewReferee>(kOriginal.view);
+  std::vector<int> delivery;
+  RequestOwner requests(referee);
+  uint64_t second = 0;
+  const auto first = requests.Begin(kOriginal, [] { return true; },
+      [&](bool allowed, std::string, std::vector<std::string>) {
+        EXPECT_FALSE(allowed);
+        delivery.push_back(1);
+        EXPECT_FALSE(requests.Read(kOriginal, second, 0, 0, 1));
+        EXPECT_FALSE(requests.Finish(kOriginal, second, true, "late"));
+        EXPECT_FALSE(requests.CancelPublication(kOriginal, second));
+      }, {}, 8);
+  second = requests.Begin(kOriginal, [] { return true; },
+      [&](bool allowed, std::string, std::vector<std::string>) {
+        EXPECT_FALSE(allowed);
+        delivery.push_back(2);
+      }, {"original"}, 8);
+  ASSERT_NE(0u, first);
+  ASSERT_NE(0u, second);
+  EXPECT_TRUE(requests.Respond(kOriginal, second, {}));
+  requests.Cancel(kOriginal);
+  EXPECT_EQ((std::vector<int>{1, 2}), delivery);
+  EXPECT_EQ(0u, requests.pending());
+}
+
 }  // namespace
 }  // namespace alloy::guest::integration

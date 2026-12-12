@@ -1,19 +1,29 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import("//services/network/alloy.gni")
 import("//testing/test.gni")
 
 _implementation = [
-  "bootstrap/main.c", "bootstrap/supervisor.c", "bootstrap/engine_main.cc",
+  "bootstrap/main.c", "bootstrap/facts.h", "bootstrap/supervisor.c", "bootstrap/engine_main.cc",
   "bootstrap/wait_owner.c",
   "session/session.cc", "session/session.h", "session/client.cc", "session/client.h",
   "session/supervisor.cc", "session/supervisor.h", "session/host.cc",
   "session/control_queue.h",
   "session/extensions.h", "session/extensions.cc",
-  "session/interactions.h", "session/interactions.cc",
+  "session/view_referee.h", "session/view_referee.cc",
   "stream/resource_lane.h", "stream/resource_lane.cc",
   "stream/frame_pool.h", "stream/frame_pool.cc",
+  "stream/frame_info.h",
+  "stream/frame_membership.h",
   "stream/lease.h", "stream/lease.cc", "stream/stream_client.h", "stream/stream_client.cc",
-  "stream/view.h", "stream/view.cc",
+  "stream/view.h", "stream/view.cc", "stream/shared_input.cc",
+  "stream/click_sequence.h", "stream/native_key_dispatch.h",
+  "stream/gpu_recovery.h", "stream/picture_pools.h",
+  "//content/browser/gpu/gpu_process_host.h", "//content/browser/gpu/gpu_process_host.cc",
+  "//components/viz/host/host_frame_sink_manager.cc",
+  "//components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc",
+  "//cef/libcef/browser/osr/video_consumer_osr.h", "//cef/libcef/browser/osr/video_consumer_osr.cc",
+  "stream/presentation_timing.h", "stream/native_frame_clock.h", "stream/capture_policy.h",
   "session/view_adoption.h", "stream/input.h", "stream/input.cc",
   "stream/interaction.h", "stream/interaction.cc", "stream/popup.h", "stream/popup.cc",
   "protocol/session.cc", "protocol/session.h", "protocol/wire.h",
@@ -32,6 +42,12 @@ _implementation = [
   "accessibility/ownership.h", "accessibility/ownership.cc",
   "accessibility/accessibility_client.h", "accessibility/accessibility_client.cc",
   "//cef/include/alloy/alloy_guest_accessibility.h",
+  "media/audio_output.h", "media/audio_output.cc", "media/session_clock.h", "media/session_clock.cc",
+  "media/reference_time_bridge.h", "media/reference_time_bridge.cc",
+  "media/pcm_ring.h", "media/pcm_ring.cc", "media/media_host.h", "media/media_host.cc",
+  "media/media_client.h", "media/media_client.cc",
+  "media/gpu_types.h", "media/gpu_types.cc", "media/gpu_pool.h", "media/gpu_pool.cc",
+  "media/gpu_sync.h", "media/gpu_sync.cc", "media/gpu_native.cc", "media/gpu_lease.h", "media/gpu_lease.cc",
   "namespace_lock/provider.cc", "capture/provider.cc",
   "integration/request_owner.h", "integration/request_owner.cc",
   "integration/native_requests.h", "integration/native_requests.cc",
@@ -101,6 +117,9 @@ _implementation = [
   "//cef/libcef/browser/download_manager_delegate_impl.cc",
   "//cef/libcef/browser/osr/alloy_guest_drag_sequence.h",
   "//cef/libcef/browser/osr/browser_platform_delegate_osr.h",
+  "//cef/libcef/browser/browser_platform_delegate.h",
+  "//cef/libcef/browser/osr/render_widget_host_view_osr.h",
+  "//cef/libcef/browser/osr/render_widget_host_view_osr.cc",
   "//cef/libcef/browser/osr/browser_platform_delegate_osr.cc",
   "//content/browser/renderer_host/alloy_guest_clipboard.h",
   "//content/browser/renderer_host/alloy_guest_clipboard.cc",
@@ -148,24 +167,30 @@ _implementation = [
   "//cef/include/internal/alloy_guest_navigation_types.h",
   "//cef/include/alloy/alloy_guest_protection.h",
   "//cef/include/alloy/alloy_guest_stream.h",
+  "//cef/include/alloy/alloy_guest_media.h",
 ]
 
 action("build_identity") {
   script = "make_build_identity.py"
   inputs = _implementation
+  if (alloy_enable_diagnostic_logging) {
+    inputs += [ "media/diagnostics.cc", "media/diagnostics.h",
+                "//content/browser/media/media_internals.cc",
+                "//content/browser/media/media_internals.h" ]
+  }
   outputs = [ "$root_gen_dir/brave/alloy/guest/build_identity.h" ]
   args = [ "--out", rebase_path(outputs[0], root_build_dir) ] +
          rebase_path(inputs, root_build_dir)
 }
 
 source_set("provider_api") {
-  sources = [ "providers.h", "session/extensions.h", "session/extensions.cc" ]
+  sources = [ "providers.h", "session/extensions.h", "session/extensions.cc",
+              "session/view_referee.h", "session/view_referee.cc" ]
   public_deps = [ "protocol", "stream:resources" ]
 }
 
 source_set("foundation") {
-  sources = [ "session/session.cc", "session/session.h", "session/control_queue.h", "providers.cc",
-              "session/interactions.h", "session/interactions.cc" ]
+  sources = [ "session/session.cc", "session/session.h", "session/control_queue.h", "providers.cc" ]
   public_deps = [ "protocol", ":provider_api", "//base" ]
   deps = [ "linux_lock", "stream", "media", "integration", "accessibility",
            "namespace_lock", "capture" ]
@@ -180,7 +205,7 @@ group("session") {
 action("alloy_guest_host") {
   testonly = true
   script = "bootstrap/build_bootstrap.py"
-  inputs = [ "bootstrap/main.c", "bootstrap/supervisor.c", "bootstrap/wait_owner.c", "protocol/wire.h",
+  inputs = [ "bootstrap/main.c", "bootstrap/facts.h", "bootstrap/supervisor.c", "bootstrap/wait_owner.c", "protocol/wire.h",
              "linux_lock/protection.h", "linux_lock/ram_scratch.c",
              "linux_lock/writer_paths.c", "linux_lock/landlock.c",
               "linux_lock/child_launch.c", "linux_lock/child_launch.h",
@@ -191,13 +216,23 @@ action("alloy_guest_host") {
   args = [ "--root", rebase_path("//", root_build_dir),
            "--out", rebase_path(outputs[0], root_build_dir) ]
   deps = [ ":alloy_guest_engine", ":alloy_guest_sdk_consumer", ":alloy_guest_stream_consumer",
-           ":alloy_guest_integration_consumer", ":alloy_guest_accessibility_consumer" ]
+           ":alloy_guest_integration_consumer", ":alloy_guest_accessibility_consumer",
+           ":alloy_guest_media_consumer" ]
 }
 
 executable("alloy_guest_engine") {
   testonly = true  # CEF's libcef target is testonly.
   sources = [ "bootstrap/engine_main.cc" ]
   deps = [ "//cef:libcef", "//cef:libcef_dll_wrapper" ]
+  configs += [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
+  use_libcxx_modules = false
+}
+
+executable("alloy_guest_render_grant_fixture") {
+  testonly = true
+  sources = [ "bootstrap/engine_main.cc", "bootstrap/render_grant_fixture.cc" ]
+  deps = [ ":alloy_guest_host", "//cef:libcef", "//cef:libcef_dll_wrapper" ]
+  ldflags = [ "-Wl,--wrap=main" ]
   configs += [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
   use_libcxx_modules = false
 }
@@ -218,8 +253,81 @@ executable("alloy_guest_stream_consumer") {
   use_libcxx_modules = false
 }
 
+executable("alloy_guest_media_consumer") {
+  testonly = true
+  # The pinned minigbm Xe UAPI includes drm.h by its basename.
+  include_dirs = [ "//third_party/libdrm/src/include/drm" ]
+  sources = [ "media/sdk_consumer.cc", "media/reference_player.cc", "media/reference_player.h",
+               "media/reference_timeline.h", "media/reference_picture.h", "media/reference_picture.cc",
+               "media/reference_audio_device.h", "media/reference_video_pipe.h", "media/reference_mux.h",
+               "media/reference_wayland.h", "media/reference_wayland.cc", "media/reference_input.h",
+               "media/reference_clipboard.cc", "media/reference_clipboard.h" ]
+  deps = [ "//cef:libcef", "//cef:libcef_dll_wrapper", "//third_party/wayland:wayland_client",
+            "//third_party/wayland-protocols:xdg_shell_protocol",
+            "//third_party/wayland-protocols:linux_dmabuf_protocol",
+            "//third_party/wayland-protocols:viewporter_protocol",
+            "//third_party/wayland-protocols:presentation_time_protocol" ]
+  configs += [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
+  libs = [ "pulse-simple", "pulse", "cairo" ]
+  use_libcxx_modules = false
+}
+
+executable("alloy_regular_input_probe") {
+  testonly = true
+  sources = [ "media/regular_input_probe.cc", "media/reference_input.h",
+               "media/reference_wayland.cc", "media/reference_wayland.h",
+               "media/reference_clipboard.cc", "media/reference_clipboard.h" ]
+  deps = [ "//cef:libcef", "//cef:libcef_dll_wrapper", "//third_party/wayland:wayland_client",
+            "//third_party/wayland-protocols:xdg_shell_protocol",
+            "//third_party/wayland-protocols:linux_dmabuf_protocol",
+            "//third_party/wayland-protocols:viewporter_protocol",
+            "//third_party/wayland-protocols:presentation_time_protocol" ]
+  configs += [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
+  use_libcxx_modules = false
+}
+
+test("alloy_guest_media_unittests") {
+  sources = [ "media/media_unittest.cc", "media/reference_timeline.h", "media/gpu_unittest.cc" ]
+  if (alloy_enable_diagnostic_logging) {
+    sources += [ "media/diagnostics_unittest.cc" ]
+  }
+  deps = [ ":foundation", "stream", "media", "media:reference_time", "//media", "//media:test_support",
+           "//base/test:run_all_unittests", "//base/test:test_support", "//testing/gtest" ]
+}
+source_set("stream_client_test_support") {
+  testonly = true
+  sources = [ "stream/input.cc", "stream/lease.cc", "stream/stream_client.cc",
+              "stream/stream_client_unittest.cc" ]
+  deps = [ ":foundation", "media:gpu", "//cef:libcef", "//cef:cef_make_headers", "//testing/gtest" ]
+  configs += [ "//cef:libcef_autogen_config", "//cef:libcef_includes_config" ]
+}
+source_set("media_client_test_support") {
+  testonly = true
+  sources = [ "media/media_client.cc", "media/media_client_unittest.cc" ]
+  deps = [ ":foundation", "media", "//cef:libcef", "//cef:cef_make_headers", "//media",
+           "//testing/gtest" ]
+  configs += [ "//cef:libcef_autogen_config", "//cef:libcef_includes_config" ]
+}
+test("alloy_guest_gpu_lease_unittests") {
+  sources = [ "media/gpu_lease_unittest.cc", "media/gpu_lease.cc", "media/gpu_native.cc",
+              "media/gpu_native_fault_unittest.cc", "media/reference_native_unittest.cc",
+              "media/reference_wayland.cc", "media/reference_clipboard.cc" ]
+  ldflags = [ "-Wl,--wrap=dlsym" ]
+  deps = [ ":foundation", ":stream_client_test_support", ":media_client_test_support",
+           "media:gpu", "//cef:libcef", "//cef:libcef_dll_wrapper",
+           "//base/test:run_all_unittests", "//base/test:test_support", "//testing/gtest",
+           "//third_party/wayland:wayland_client", "//third_party/wayland-protocols:xdg_shell_protocol",
+           "//third_party/wayland-protocols:linux_dmabuf_protocol",
+           "//third_party/wayland-protocols:viewporter_protocol",
+           "//third_party/wayland-protocols:presentation_time_protocol" ]
+  configs += [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
+  use_libcxx_modules = false
+}
+
 test("alloy_guest_stream_unittests") {
-  sources = [ "stream/stream_unittest.cc" ]
+  sources = [ "stream/stream_unittest.cc", "stream/native_frame_clock_unittest.cc",
+              "session/view_referee_unittest.cc",
+              "stream/gpu_recovery_unittest.cc", "stream/capture_policy_unittest.cc" ]
   deps = [ ":foundation", "stream", "stream:resources", "//base/test:run_all_unittests",
            "//base/test:test_support", "//testing/gtest" ]
 }

@@ -73,9 +73,23 @@ explicit bound at the guest connector, not a claim about their read implementati
 
 Async Clipboard write promises keep Chromium's native fire-and-forget CommitWrite
 semantics. They do not acknowledge OS clipboard storage. CompleteWrite reports
-the app sink outcome through the shared live interaction feed; consumers that
-need storage proof observe the actual app clipboard. A failed sink does not
-retroactively rewrite the already-resolved native page promise.
+`offered` through the shared live interaction feed, not `accepted`. Consumers
+that need storage proof observe the actual app clipboard. A failed sink does
+not retroactively rewrite the already-resolved native page promise.
+
+The reference Wayland provider rechecks the original guest request after
+staging its bytes. It sends `wl_data_device.set_selection` for its source and
+waits for the following `wl_display.sync` callback without blocking either
+event loop. The offer can be visible before the original document and view
+generation complete the write natively. The provider holds every paste pipe
+without sending bytes until that native completion; retirement drops the source
+and closes its pending pipes without writing to them.
+`offered` means the compositor processed the requests through
+that sync without a known error. Wayland does not acknowledge acceptance and
+may silently ignore a selection request. A protocol error, a missing data
+device, or cancellation before the offer is reported denies the pending write.
+Cancellation after the reported offer is normal selection replacement. No
+private clipboard format is offered.
 
 ## Menus, editing, drag and fullscreen
 

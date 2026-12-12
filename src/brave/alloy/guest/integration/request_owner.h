@@ -5,11 +5,13 @@
 
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "brave/alloy/guest/protocol/session.h"
+#include "brave/alloy/guest/session/view_referee.h"
 
 namespace alloy::guest::integration {
 
@@ -21,6 +23,7 @@ class RequestOwner {
   using Admitted = std::function<bool()>;
   using Complete = std::function<void(bool, std::string,
                                      std::vector<std::string>)>;
+  using Validate = std::function<bool(const std::string&, const std::vector<std::string>&)>;
   struct Request {
     Owner owner;
     Admitted admitted;
@@ -29,28 +32,42 @@ class RequestOwner {
     std::vector<std::string> incoming;
     std::vector<uint64_t> expected;
     bool responding = false;
+    ViewReferee::Ticket publication = 0;
+    Validate validate;
   };
 
+  explicit RequestOwner(std::shared_ptr<ViewReferee> referee = {}) : referee_(std::move(referee)) {}
   ~RequestOwner();
+  RequestOwner(const RequestOwner&) = delete;
+  RequestOwner& operator=(const RequestOwner&) = delete;
   uint64_t Begin(Owner owner, Admitted admitted, Complete complete,
-                 std::vector<std::string> outgoing);
+                 std::vector<std::string> outgoing, uint64_t publication_epoch = 0,
+                 Validate validate = {});
   std::optional<std::string> Read(Owner owner, uint64_t id, uint64_t index,
                                   uint64_t offset, uint64_t length);
   bool Respond(Owner owner, uint64_t id, std::vector<uint64_t> sizes);
   bool Append(Owner owner, uint64_t id, uint64_t index, uint64_t offset,
                std::string bytes);
-  bool Finish(Owner owner, uint64_t id, bool allowed, std::string details);
+  bool Finish(Owner owner, uint64_t id, bool allowed, std::string details,
+              DeliveryCheck guard = {});
+  bool CancelPublication(Owner owner, uint64_t id);
   void Cancel(Owner owner);
   void Sweep();
   void Close();
-  size_t pending() const { return requests_.size(); }
+  size_t pending() const { return requests_->size(); }
 
  private:
+  using Requests = std::map<uint64_t, Request>;
   Request* Find(Owner owner, uint64_t id);
   void Retire(uint64_t id);
+  static void FinishReady(Requests& requests, uint64_t id, bool allowed, std::string details);
+  static void EndPublication(Requests& requests, uint64_t id, ViewReferee::Outcome outcome);
+  void RetireRequests(const std::function<bool(const Request&)>& select);
+  const std::shared_ptr<ViewReferee> referee_;
   uint64_t next_ = 1;
   bool closed_ = false;
-  std::map<uint64_t, Request> requests_;
+  // A queued publication ending owns its payload, not the registry object.
+  const std::shared_ptr<Requests> requests_ = std::make_shared<Requests>();
 };
 
 }  // namespace alloy::guest::integration

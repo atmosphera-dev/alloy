@@ -8,6 +8,8 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include "brave/alloy/guest/protocol/session.h"
 
 namespace alloy::guest {
@@ -17,10 +19,33 @@ inline constexpr std::array<std::string_view, 7> kFeatureNames = {
     "linux_lock", "stream", "media", "integration", "accessibility",
     "namespace_lock", "capture"};
 inline constexpr uint64_t kKnownFeatures = (uint64_t{1} << kFeatureNames.size()) - 1;
-enum class ProviderResult { kOk, kUnavailable, kCancelled, kFailed };
-using ProviderReply = std::function<void(ProviderResult, std::string)>;
+// PREPARED-only capability; it does not own an extension provider.
+inline constexpr uint64_t kGpuPicturesCapability = uint64_t{1} << 63;
+enum class ProviderResult { kOk, kUnavailable, kCancelled, kFailed, kRetired };
+class ProviderReply {
+ public:
+  ProviderReply() = default;
+  template <typename Callback>
+    requires (!std::is_same_v<std::remove_cvref_t<Callback>, ProviderReply> &&
+              std::is_invocable_r_v<void, Callback&, ProviderResult, std::string>)
+  ProviderReply(Callback&& callback) : callback_(std::forward<Callback>(callback)) {}
+  explicit operator bool() const { return !!callback_; }
+  void operator()(ProviderResult result, std::string value) const {
+    callback_(result, std::move(value));
+  }
+
+ private:
+  friend class Providers;
+  friend class ViewReferee;
+  void MarkReceiptAdmitted() const {
+    if (receipt_admitted_) receipt_admitted_();
+  }
+  std::function<void(ProviderResult, std::string)> callback_;
+  std::function<void()> receipt_admitted_;
+};
 using ProviderCall = std::function<void(const Owner&, const std::string&,
                                        const std::string&, ProviderReply)>;
+using DeliveryCheck = std::function<bool()>;
 
 // No default native implementation. Each leaf owner injects its own operations
 // without importing the session consumer. The control owner retains identity,
@@ -31,6 +56,10 @@ struct Provider {
   // owner/token. It cannot admit content work and does not require a still-live
   // document: leases may outlive navigation/resize. Every leaf validates tokens.
   ProviderCall release = {};
+  // A synchronous call must consume its delivery check on the owner sequence
+  // before acting. It must not retain the check or its borrowed resources.
+  std::function<void(const Owner&, const std::string&, const std::string&,
+                     ProviderReply, DeliveryCheck)> guarded_call = {};
   bool available() const { return !!call; }
 };
 Provider LinuxLockProvider(ProviderCall call = {});
@@ -56,7 +85,7 @@ class Providers {
   void Admit();
   bool Available(Feature feature) const;
   void Invoke(Feature feature, Owner owner, const std::string& operation,
-               const std::string& payload, ProviderReply reply);
+               const std::string& payload, ProviderReply reply, DeliveryCheck check = {});
   void Cancel(const Owner& owner);
   void Close();
  private:

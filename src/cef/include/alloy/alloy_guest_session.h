@@ -52,6 +52,23 @@ class AlloyGuestSettings : public virtual CefBaseRefCounted {
   ///
   /*--cef()--*/
   virtual CefString GetReadOnlyDataDirectory() = 0;
+  ///
+  /// Return the explicitly selected Linux render-node path, or empty for CPU.
+  ///
+  /*--cef()--*/
+  virtual CefString GetGpuAdapter() = 0;
+  ///
+  /// Reserved for compatibility; the factory returns empty. The guest never
+  /// accepts a display socket from the app.
+  ///
+  /*--cef()--*/
+  virtual CefString GetGpuDisplay() = 0;
+  ///
+  /// Return whether transport-owned dma-bufs were requested, not whether they
+  /// were granted. Check the gpu_pictures capability before accepting.
+  ///
+  /*--cef()--*/
+  virtual bool UsesGpuFrames() = 0;
 };
 
 ///
@@ -63,7 +80,10 @@ class AlloyGuestCapabilities : public virtual CefBaseRefCounted {
  public:
   ///
   /// Query an extension name: linux_lock, stream, media, integration,
-  /// accessibility, namespace_lock or capture. Foundation reports all false.
+  /// accessibility, namespace_lock, capture or gpu_pictures. For gpu_pictures,
+  /// this reports whether the prepared session negotiated DMA-BUF pictures,
+  /// not whether a particular view has delivered one. Foundation reports all
+  /// false.
   ///
   /*--cef()--*/
   virtual bool IsAvailable(const CefString& feature) = 0;
@@ -143,6 +163,12 @@ class AlloyGuestView : public virtual CefBaseRefCounted {
   ///
   /*--cef()--*/
   virtual CefRefPtr<AlloyGuestAccessibility> GetAccessibility() = 0;
+  ///
+  /// Return this view's app-only PCM and reference-clock endpoint, using the
+  /// same session authority and resource lane as its picture stream.
+  ///
+  /*--cef()--*/
+  virtual CefRefPtr<AlloyGuestMedia> GetMedia() = 0;
   ///
   /// Queue a URL while ACTIVE, using CEF's normal scheme validation and native
   /// admission. Return a nonzero, monotonically increasing ID local to this
@@ -256,6 +282,20 @@ CefRefPtr<AlloyGuestSettings> AlloyCreateGuestSettings(
     const CefString& storage_mode, const CefString& network_state,
     const CefString& required_protection, bool allow_developmental_unavailable,
     const CefString& read_only_data_directory);
+
+///
+/// EXPERIMENTAL: Request GPU pictures with an explicit Linux render node.
+/// |gpu_display| is ignored for compatibility; no display service is handed to
+/// the guest. OnPrepared reports whether display-less DMA-BUF allocation and
+/// capture are ready. If not, the app can accept shared-memory CPU pictures
+/// with its requested protection, or decline.
+///
+/*--cef(added=experimental,optional_param=read_only_data_directory,optional_param=gpu_display)--*/
+CefRefPtr<AlloyGuestSettings> AlloyCreateGuestGpuSettings(
+    const CefString& storage_mode, const CefString& network_state,
+    const CefString& required_protection, bool allow_developmental_unavailable,
+    const CefString& read_only_data_directory, const CefString& gpu_adapter,
+    const CefString& gpu_display, bool gpu_frames);
 
 ///
 /// EXPERIMENTAL: Start a separate bundled browser-host using the inherited

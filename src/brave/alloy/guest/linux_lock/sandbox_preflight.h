@@ -21,6 +21,7 @@
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/browser/zygote_host/zygote_host_linux.h"
 #include "sandbox/policy/linux/sandbox_linux.h"
+#include "brave/alloy/guest/media/gpu_types.h"
 
 namespace alloy::guest {
 // Header-only because this CEF-native client compiles in libcef_static, not in
@@ -33,9 +34,12 @@ class LinuxSandboxPreflight final : public CefClient,
                                     public CefLoadHandler,
                                     public content::WebContentsObserver {
  public:
-  bool Start(CefRefPtr<CefRequestContext> context) {
+  bool Start(CefRefPtr<CefRequestContext> context, const std::string& adapter = {}) {
     CefWindowInfo window;
     window.SetAsWindowless(kNullWindowHandle);
+    if (!adapter.empty()) copier_ = media::CreateNativeGpuCopier(adapter);
+    window.shared_texture_enabled = !!copier_;
+    if (copier_) gpu_deadline_ = base::TimeTicks::Now() + base::Seconds(5);
     bool created = !!CefBrowserHost::CreateBrowserSync(window, this, "about:blank",
         CefBrowserSettings(), nullptr, context);
     if (!created) done_ = true;
@@ -44,9 +48,32 @@ class LinuxSandboxPreflight final : public CefClient,
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
-  void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override { rect = CefRect(0, 0, 1, 1); }
+  void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override { rect = CefRect(0, 0, 32, 32); }
   void OnPaint(CefRefPtr<CefBrowser>, PaintElementType, const RectList&,
                const void*, int, int) override {}
+  void OnAcceleratedPaint(CefRefPtr<CefBrowser>, PaintElementType type,
+                           const RectList&, const CefAcceleratedPaintInfo& info) override {
+    if (cancelled_ || !copier_ || gpu_ready_ || type != PET_VIEW ||
+        info.plane_count <= 0 || info.plane_count > 4)
+      return;
+    media::GpuSource source;
+    const auto& rect = info.extra.visible_rect;
+    source.width = rect.width;
+    source.height = rect.height;
+    source.x = rect.x;
+    source.y = rect.y;
+    source.coded_width = info.extra.coded_size.width;
+    source.coded_height = info.extra.coded_size.height;
+    source.modifier = info.modifier;
+    if (info.format == CEF_COLOR_TYPE_BGRA_8888) source.format = media::kGpuArgb8888;
+    if (info.format == CEF_COLOR_TYPE_RGBA_8888) source.format = media::kGpuAbgr8888;
+    for (int i = 0; i < info.plane_count; ++i) {
+      source.handles.push_back(info.planes[i].fd);
+      source.planes.push_back({info.planes[i].stride, info.planes[i].offset, 0});
+    }
+    media::GpuAllocation allocation;
+    gpu_ready_ = copier_->Copy(source, &allocation) && media::ValidateGpuHandles(allocation);
+  }
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     browser_ = browser;
     Observe(CefBrowserHostBase::FromBrowser(browser)->GetWebContents());
@@ -68,7 +95,7 @@ class LinuxSandboxPreflight final : public CefClient,
     using Status = sandbox::policy::SandboxLinux;
     if (facts_.native_flags & Status::kUserNS) facts_.route = "userns";
     else if (facts_.native_flags & Status::kSUID) facts_.route = "setuid";
-    Cancel();
+    loaded_ = true;
   }
   void OnLoadError(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame,
                    ErrorCode, const CefString&, const CefString&) override {
@@ -80,12 +107,15 @@ class LinuxSandboxPreflight final : public CefClient,
   // synchronously destroy WebContents, which cannot happen inside OnLoadEnd or
   // WebContentsObserver callbacks.
   void Drain() {
+    if (loaded_ && (!copier_ || gpu_ready_ || base::TimeTicks::Now() >= gpu_deadline_))
+      Cancel();
     if (cancelled_ && browser_ && !close_requested_) {
       close_requested_ = true;
       browser_->GetHost()->CloseBrowser(true);
     }
   }
   bool done() const { return done_; }
+  bool gpu_ready() const { return gpu_ready_; }
   const LinuxSandboxFacts& facts() const { return facts_; }
  private:
   bool ReadRendererStatus(pid_t pid, uint64_t* capabilities) {
@@ -115,6 +145,10 @@ class LinuxSandboxPreflight final : public CefClient,
   }
   CefRefPtr<CefBrowser> browser_;
   LinuxSandboxFacts facts_;
+  std::unique_ptr<media::GpuCopier> copier_;
+  base::TimeTicks gpu_deadline_;
+  bool loaded_ = false;
+  bool gpu_ready_ = false;
   bool done_ = false;
   bool cancelled_ = false;
   bool close_requested_ = false;

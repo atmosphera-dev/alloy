@@ -53,7 +53,9 @@ class SupervisorForkLock {
 // install runs immediately after atomic creation, before any grant. It must
 // retain the original init capability before another thread can cancel startup.
 LaunchOutcome StartSupervisor(Supervisor* child, std::string* unavailable,
-                              const std::function<CustodyInstall(Supervisor*)>& install);
+                              const std::function<CustodyInstall(Supervisor*)>& install,
+                              bool developmental_unavailable = false,
+                              const std::string& gpu_adapter = {});
 bool AdmitSupervisor(int status_channel);
 // Standalone internal/test consumer. The SDK uses Start plus its locked Admit.
 bool LaunchSupervisor(Supervisor* child);

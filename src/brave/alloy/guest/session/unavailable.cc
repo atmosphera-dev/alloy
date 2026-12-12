@@ -15,6 +15,12 @@ CefRefPtr<AlloyGuestSession> AlloyStartGuestSession(
   CEF_API_REQUIRE_ADDED(CEF_EXPERIMENTAL);
   return nullptr;
 }
+CefRefPtr<AlloyGuestSettings> AlloyCreateGuestGpuSettings(
+    const CefString&, const CefString&, const CefString&, bool, const CefString&,
+    const CefString&, const CefString&, bool) {
+  CEF_API_REQUIRE_ADDED(CEF_EXPERIMENTAL);
+  return nullptr;
+}
 int AlloyRunGuestHost(const CefMainArgs&) {
   CEF_API_REQUIRE_ADDED(CEF_EXPERIMENTAL);
   return 125;

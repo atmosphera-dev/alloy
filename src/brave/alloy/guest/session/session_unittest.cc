@@ -3,6 +3,8 @@
 #include "brave/alloy/guest/session/session.h"
 #include "brave/alloy/guest/providers.h"
 #include "brave/alloy/guest/session/control_queue.h"
+#include "brave/alloy/guest/session/extensions.h"
+#include "brave/alloy/guest/session/view_referee.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -255,6 +257,18 @@ TEST(GuestSession, CloseFenceRefusesQueuedAdmissionAndCannotResurrectOwners) {
   EXPECT_FALSE(session.Prepared(Facts()));
   EXPECT_FALSE(session.Accept(Protection::kUnavailable, true));
 }
+TEST(GuestSession, ClosingControlAdmitsReceiptsAndBarriersButNotOrdinaryTraffic) {
+  auto session = Active();
+  EXPECT_TRUE(session.CanDispatchControl(Message::kViewCreated));
+  ASSERT_TRUE(session.BeginClose());
+  for (auto message : {Message::kExtensionEvent, Message::kViewClosed,
+                       Message::kClosed, Message::kFailure})
+    EXPECT_TRUE(session.CanDispatchControl(message));
+  for (auto message : {Message::kExtensionReply, Message::kExtensionResource,
+                       Message::kExtensionViewOffer, Message::kViewCreated,
+                       Message::kDocumentStarted, Message::kTitle})
+    EXPECT_FALSE(session.CanDispatchControl(message));
+}
 TEST(GuestSession, FailureRetiresEveryOutstandingOwner) {
   auto session = Active();
   auto first = session.CreateView();
@@ -460,6 +474,105 @@ TEST(GuestProviders, LateAndDuplicateRepliesStayWithOriginalOwner) {
     task();
   }
   EXPECT_EQ(1, replies);
+}
+TEST(GuestProviders, ReceiptBearingOperationsExcludeOrdinaryProviderCalls) {
+  EXPECT_TRUE(HasInteractionReceipt(Feature::kStream, "input"));
+  EXPECT_TRUE(HasInteractionReceipt(Feature::kStream, kGuardedInputOperation));
+  EXPECT_TRUE(HasInteractionReceipt(Feature::kIntegration, "ui"));
+  EXPECT_TRUE(HasInteractionReceipt(Feature::kIntegration, "complete-ui"));
+  EXPECT_TRUE(HasInteractionReceipt(Feature::kIntegration, kGuardedPublicationOperation));
+  EXPECT_TRUE(HasInteractionReceipt(Feature::kAccessibility, "action"));
+  EXPECT_FALSE(HasInteractionReceipt(Feature::kStream, "presentation-timing"));
+  EXPECT_FALSE(HasInteractionReceipt(Feature::kIntegration, "cancel-publication"));
+  EXPECT_FALSE(HasInteractionReceipt(Feature::kAccessibility, "resync"));
+  EXPECT_FALSE(HasInteractionReceipt(Feature::kMedia, "input"));
+}
+TEST(GuestProviders, ReceiptOperationWithoutNativeAdmissionIsCancelled) {
+  auto session = Active();
+  const auto owner = session.CreateView();
+  ASSERT_TRUE(owner);
+  std::deque<std::function<void()>> posted;
+  ProviderReply delayed;
+  Providers providers([&](const Owner& value) { return session.Owns(value); },
+                      [&](std::function<void()> task) { posted.push_back(std::move(task)); });
+  ASSERT_TRUE(providers.Install(Feature::kAccessibility, AccessibilityProvider(
+      [&](const Owner&, const std::string&, const std::string&, ProviderReply reply) {
+        delayed = std::move(reply);
+      })));
+  providers.Admit();
+  std::vector<ProviderResult> results;
+  providers.Invoke(Feature::kAccessibility, *owner, "action", {},
+      [&](ProviderResult result, std::string) { results.push_back(result); });
+  ASSERT_TRUE(delayed);
+  providers.Cancel(*owner);
+  EXPECT_EQ((std::vector{ProviderResult::kCancelled}), results);
+  delayed(ProviderResult::kOk, {});
+  ASSERT_EQ(1u, posted.size());
+  posted.front()();
+  EXPECT_EQ((std::vector{ProviderResult::kCancelled}), results);
+}
+TEST(GuestProviders, NavigationKeepsNativeWinnerBehindEarlierCrossFeatureAction) {
+  auto session = Active();
+  const auto view = session.CreateView();
+  ASSERT_TRUE(view);
+  const auto owner = session.Navigate(view->view);
+  ASSERT_TRUE(owner);
+  ViewReferee sdk(view->view), native(view->view);
+  std::vector<std::string> received;
+  uint64_t dispatch_us = 0;
+  const auto receive = [&](ViewReferee::Action action) {
+    received.push_back(action.input.outcome);
+    if (action.input.id == 2) dispatch_us = action.input.dispatch_us;
+  };
+  const stream::InteractionData edit{1, owner->document, 5, 0, 7, 0, "app", "edit", {}, "{}"};
+  const stream::InteractionData input{2, owner->document, 5, 0, 8, 0, "app", "key", {}, "{}"};
+  ASSERT_TRUE(sdk.AdmitInteraction(Feature::kIntegration, *owner, edit, receive));
+  ASSERT_TRUE(sdk.AdmitInteraction(Feature::kStream, *owner, input, receive));
+
+  auto admit = [&](Feature feature, stream::InteractionData action, ProviderReply reply) {
+    return native.AdmitNativeInteraction(feature, {*owner, 5, ViewReferee::Kind::kInteraction, action.id},
+        [&, feature, action, reply](const ViewReferee::Claim& claim) mutable {
+          action.outcome = claim.result ? claim.result->outcome : "retired";
+          action.dispatch_us = claim.result ? claim.result->dispatch_us : 0;
+          sdk.ResolveInteraction(feature, *owner, action);
+          reply(ProviderResult::kOk, {});
+        }, reply);
+  };
+  bool dispatched = false;
+  Providers providers([&](const Owner& value) { return session.Owns(value); },
+                      [](std::function<void()> task) { task(); });
+  ASSERT_TRUE(providers.Install(Feature::kIntegration, IntegrationProvider(
+      [&](const Owner&, const std::string&, const std::string&, ProviderReply reply) {
+        EXPECT_NE(0u, admit(Feature::kIntegration, edit, std::move(reply)));
+      })));
+  ASSERT_TRUE(providers.Install(Feature::kStream, StreamProvider(
+      [&](const Owner&, const std::string&, const std::string&, ProviderReply reply) {
+        const auto ticket = admit(Feature::kStream, input, std::move(reply));
+        EXPECT_TRUE(native.CommitWithClaim(ticket, {ViewReferee::Outcome::kDelivered,
+            ViewReferee::ActionResult{42, "accepted", ProviderResult::kOk}},
+            {}, [&] { dispatched = true; }));
+      })));
+  providers.Admit();
+  unsigned replies = 0;
+  auto complete = [&](uint64_t id) {
+    return [&, id](ProviderResult result, std::string) {
+      ++replies;
+      sdk.CompleteInteraction(id, result, 17, session.Find(view->view));
+    };
+  };
+  providers.Invoke(Feature::kIntegration, *owner, "ui", {}, complete(edit.id));
+  providers.Invoke(Feature::kStream, *owner, "input", {}, complete(input.id));
+  ASSERT_TRUE(dispatched);
+  ASSERT_TRUE(received.empty());
+
+  // Navigation cancels provider transport before advancing the native owner.
+  providers.Cancel(*owner);
+  const auto replacement = session.Navigate(owner->view);
+  ASSERT_TRUE(replacement);
+  native.Advance(*replacement, 6);
+  EXPECT_EQ((std::vector<std::string>{"retired", "accepted"}), received);
+  EXPECT_EQ(42u, dispatch_us);
+  EXPECT_EQ(2u, replies);
 }
 TEST(GuestProviders, CloseCancelsBeforeOwnerRetirementAndIsReentrant) {
   auto session = Active();

@@ -17,7 +17,7 @@ from urllib.parse import urlparse, parse_qs
 
 from guest_test_support.display import environment
 from guest_test_support.accessibility.display import PrivateDisplay
-from guest_test_support.accessibility.cleanup import cleanup_steps, stop_process
+from guest_test_support.cleanup import cleanup_steps, stop_process
 from workspace import validate_output, workspace_path
 
 REPO = Path(__file__).resolve().parents[1]

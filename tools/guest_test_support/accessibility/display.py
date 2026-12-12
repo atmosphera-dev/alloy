@@ -13,7 +13,7 @@ import secrets
 import select
 import socket
 import subprocess
-from .cleanup import cleanup_steps, stop_process
+from ..cleanup import cleanup_steps, stop_process
 
 
 class PrivateDisplay:

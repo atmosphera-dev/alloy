@@ -14,7 +14,7 @@ bool IsEditCommand(int command) {
 }
 void DispatchEditCaptured(CefRefPtr<CefFrame> frame, int command,
     std::function<bool()> admitted, std::function<void(bool)> completion,
-    std::optional<base::UnguessableToken> edit_context) {
+    std::optional<base::UnguessableToken> edit_context, std::function<bool()> claim) {
   if (!frame || !frame->IsValid() || !admitted()) { completion(false); return; }
   const char* name = nullptr;
   switch (command) {
@@ -29,7 +29,9 @@ void DispatchEditCaptured(CefRefPtr<CefFrame> frame, int command,
     default: completion(false); return;
   }
   static_cast<CefFrameHostImpl*>(frame.get())->SendGuestCommand(name,
-      base::BindRepeating([](std::function<bool()> check) { return check(); }, std::move(admitted)),
+      base::BindRepeating([](const std::function<bool()>& check, const std::function<bool()>& final_claim) {
+        return check() && (!final_claim || final_claim());
+      }, std::move(admitted), std::move(claim)),
       base::BindOnce([](std::function<void(bool)> done, bool accepted) { done(accepted); },
                        std::move(completion)), std::move(edit_context));
 }

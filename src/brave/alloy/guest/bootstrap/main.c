@@ -4,14 +4,13 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include "base/process/alloy_guest_runtime.h"
+#include "brave/alloy/guest/bootstrap/facts.h"
 #include "brave/alloy/guest/linux_lock/protection.h"
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <linux/memfd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,7 +18,6 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 int alloy_guest_supervise(const char* bootstrap);
@@ -99,9 +97,11 @@ static int sanitize_environment(void) {
   const char* names[] = {"PATH", "LANG", "HOME", "TMPDIR", "XDG_CONFIG_HOME",
       "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
       "ALLOY_GUEST_RUNTIME", "ALLOY_GUEST_BOOTSTRAP", "GSETTINGS_BACKEND",
-      "GIO_USE_VFS", "DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS", "NO_AT_BRIDGE",
+       "GIO_USE_VFS", "DBUS_SYSTEM_BUS_ADDRESS", "NO_AT_BRIDGE",
        "MESA_SHADER_CACHE_DISABLE", "__GL_SHADER_DISK_CACHE",
-      "ALLOY_GUEST_SCRATCH_FD", "ALLOY_GUEST_LOCK_ABI", "ALLOY_GUEST_CEF_ROOT",
+       "ALLOY_GUEST_SCRATCH_FD", "ALLOY_GUEST_LOCK_ABI", "ALLOY_GUEST_CEF_ROOT",
+        "ALLOY_GUEST_DEVELOPMENTAL_UNAVAILABLE",
+        "ALLOY_GUEST_GPU_ADAPTER",
       "FONTCONFIG_FILE", "ALLOY_GUEST_PRESERVE_FDS",
       // Chromium's namespace_sandbox.cc sets these on its child launch. They
       // preserve its native boot/sandbox handshake, not app-supplied authority.
@@ -193,16 +193,24 @@ int main(int argc, char** argv) {
   // Landlock itself pins its grant; keeping an open directory in the engine
   // would bypass Chromium's chroot and fail its mandatory open-directory check.
   int needs_setup = !getenv("ALLOY_GUEST_LOCK_ABI");
-  if ((needs_setup && (!alloy_lock_writer_paths() || !alloy_lock_enforce())) ||
-      !alloy_lock_drop_setup_capability())
-    return 125;
-  struct alloy_guest_bootstrap_facts facts = {
-      ALLOY_GUEST_FACTS_MAGIC, getpid(), 1, 1,
-      inherited_nnp, !child};
-  int facts_fd = (int)syscall(SYS_memfd_create, "alloy-bootstrap", MFD_ALLOW_SEALING);
-  if (facts_fd < 0 || write(facts_fd, &facts, sizeof(facts)) != sizeof(facts) ||
-      fcntl(facts_fd, F_ADD_SEALS,
-            F_SEAL_SEAL | F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK) ||
+  const char* selected = getenv("ALLOY_GUEST_DEVELOPMENTAL_UNAVAILABLE");
+  const char* gpu_adapter = getenv("ALLOY_GUEST_GPU_ADAPTER");
+  int developmental = selected && !strcmp(selected, "1");
+  int render_granted = 0;
+  if (needs_setup) {
+    if (!alloy_lock_writer_paths()) return 125;
+    if (developmental) {
+      // Explicit app-selected absence of enforcement, not a failed-lock retry.
+      // Retain Chromium's no_new_privs/userns route and all runtime supervision.
+      if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
+          setenv("ALLOY_GUEST_LOCK_ABI", "0", 1)) return 125;
+    } else if (!alloy_lock_enforce(gpu_adapter, &render_granted)) {
+      return 125;
+    }
+  }
+  if (!alloy_lock_drop_setup_capability()) return 125;
+  int facts_fd = alloy_guest_seal_facts(gpu_adapter, render_granted, inherited_nnp, child, developmental);
+  if (facts_fd < 0 ||
       (facts_fd != ALLOY_GUEST_FACTS_FD &&
        dup2(facts_fd, ALLOY_GUEST_FACTS_FD) < 0))
     return 125;

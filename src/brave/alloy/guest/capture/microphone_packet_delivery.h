@@ -4,13 +4,20 @@
 #define BRAVE_ALLOY_GUEST_CAPTURE_MICROPHONE_PACKET_DELIVERY_H_
 
 #include <algorithm>
+#include <cstdint>
 #include <limits>
+#include <optional>
 #include <utility>
 
 #include "base/functional/callback.h"
 #include "base/time/time.h"
 
 namespace alloy::capture {
+
+struct MicrophoneIngressAccounting {
+  uint64_t dropped_packets = 0;  // Does not include gaps attached by the app.
+  bool downstream_results_final = true;
+};
 
 struct MicrophonePacketGap {
   base::TimeDelta duration;
@@ -42,22 +49,31 @@ class MicrophonePacketDelivery {
     if (gap.IsValid()) {
       gap.Accumulate(std::exchange(pending_, {}));
     }
-    return sent_ = gap;
+    sent_ = gap;
+    return gap;
   }
 
   void Drop(MicrophonePacketGap gap) {
+    if (retired_) return;
+    ++dropped_packets_;
     pending_.Accumulate(gap);
     pending_.Accumulate({packet_duration_, 1});
   }
 
   void Finish(bool accepted) {
+    if (retired_ || !sent_) return;
     if (!accepted) {
-      Drop(sent_);
+      Drop(*sent_);
     }
-    sent_ = {};
+    sent_.reset();
+  }
+
+  MicrophoneIngressAccounting Accounting() const {
+    return {dropped_packets_, !sent_};
   }
 
   void End() {
+    retired_ = true;
     if (ended_) {
       auto ended = std::move(ended_);
       std::move(ended).Run();
@@ -68,7 +84,9 @@ class MicrophonePacketDelivery {
   base::TimeDelta packet_duration_;
   base::OnceClosure ended_;
   MicrophonePacketGap pending_;
-  MicrophonePacketGap sent_;
+  std::optional<MicrophonePacketGap> sent_;
+  uint64_t dropped_packets_ = 0;
+  bool retired_ = false;
 };
 
 }  // namespace alloy::capture

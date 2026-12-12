@@ -15,6 +15,10 @@ namespace alloy::guest {
 class ViewReferee;
 inline constexpr char kGuardedInputOperation[] = "target-input";
 inline constexpr char kGuardedPublicationOperation[] = "complete-publication-ui";
+inline constexpr char kMicrophoneRingOperation[] = "microphone-ring";
+inline bool IsMicrophoneRing(Feature feature, std::string_view operation) {
+  return feature == Feature::kCapture && operation == kMicrophoneRingOperation;
+}
 // These calls publish an exact interaction receipt if they reach native
 // arbitration. Calls refused before admission still complete by reply alone.
 inline bool HasInteractionReceipt(Feature feature, std::string_view operation) {
@@ -70,6 +74,7 @@ struct ExtensionEndpoint {
   std::function<uint64_t(Feature, Owner, std::string, stream::InteractionData,
       std::shared_ptr<const base::ScopedFD>)> transient_interact;
   std::function<std::shared_ptr<ViewReferee>()> referee;
+  std::function<bool(std::string, base::ScopedFD, ExtensionCompletion)> microphone_ring = {};
 };
 
 struct ExtensionRequest {
@@ -80,6 +85,10 @@ struct ExtensionRequest {
 };
 bool PackExtension(const ExtensionRequest& request, std::string* payload);
 bool UnpackExtension(const std::string& payload, ExtensionRequest* request);
+bool MatchesResourcePair(const stream::Resource& resource,
+                         Owner owner,
+                         const ExtensionRequest& call,
+                         size_t expected_handles);
 struct ExtensionResponse {
   Feature feature = Feature::kStream;
   uint64_t id = 0;

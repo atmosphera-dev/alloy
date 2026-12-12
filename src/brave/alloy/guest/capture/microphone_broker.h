@@ -15,6 +15,7 @@
 #include "base/sequence_checker.h"
 #include "base/time/time.h"
 #include "base/unguessable_token.h"
+#include "brave/alloy/guest/capture/microphone_packet_delivery.h"
 #include "brave/alloy/guest/session/view_referee.h"
 
 namespace alloy::capture {
@@ -51,6 +52,18 @@ class MicrophoneProvider {
                      std::string device,
                      MicrophoneSamples samples) = 0;
   virtual void Stop(guest::Owner owner) = 0;
+  virtual void StartWithFaultHandler(guest::Owner owner,
+                                     std::string device,
+                                     MicrophoneSamples samples,
+                                     base::OnceClosure fault) {
+    Start(owner, std::move(device), std::move(samples));
+  }
+  virtual void Retire(guest::Owner owner,
+                      bool started,
+                      bool accounting_incomplete,
+                      MicrophoneIngressAccounting ingress) {
+    if (started) Stop(owner);
+  }
 };
 
 // Browser-private utility transport. If revoked while Register is pending,
@@ -68,6 +81,9 @@ class MicrophoneTransport {
                         RecordingEvents events,
                         base::OnceCallback<void(bool)> reply) = 0;
   virtual bool Push(base::UnguessableToken endpoint, MicrophonePacket packet) = 0;
+  virtual MicrophoneIngressAccounting Accounting(base::UnguessableToken) const {
+    return {};
+  }
   virtual void Revoke(base::UnguessableToken endpoint) = 0;
 };
 
@@ -136,6 +152,7 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
   Session* FindLiveSession(Endpoint endpoint);
   void OnConsent(Endpoint endpoint, bool allowed);
   void OnRegistered(Endpoint endpoint, bool registered);
+  void OnProviderFault(Endpoint endpoint);
   bool OnSamples(Endpoint endpoint, MicrophonePacket packet);
   void End(Endpoint endpoint);
   void RetireSessions(const std::set<std::string>* removed, Document document);

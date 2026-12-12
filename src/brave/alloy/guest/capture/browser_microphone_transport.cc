@@ -106,6 +106,12 @@ class AudioServiceMicrophoneTransport final
     }
   }
 
+  MicrophoneIngressAccounting Accounting(Endpoint endpoint) const override {
+    const auto found = endpoints_.find(endpoint);
+    if (found == endpoints_.end()) return {};
+    return found->second.delivery.Accounting();
+  }
+
  private:
   void OnRecordingStarted() override {
     const auto found = endpoints_.find(observers_.current_context());
@@ -148,13 +154,14 @@ class AudioServiceMicrophoneTransport final
     if (found == endpoints_.end()) {
       return;
     }
+    auto& state = found->second;
+    state.stage = Stage::kReady;
     if (result == IngressResult::ENDED) {
+      state.delivery.Finish(true);  // The outstanding result was observed.
       End(endpoint);
       return;
     }
-    auto& state = found->second;
     state.delivery.Finish(result == IngressResult::ACCEPTED);
-    state.stage = Stage::kReady;
   }
 
   std::map<Endpoint, State> endpoints_;

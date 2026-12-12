@@ -194,14 +194,24 @@ void MicrophoneBroker::Start(Endpoint endpoint) {
   scoped_refptr<MicrophoneBroker> keep_alive(this);
   session->stage = Stage::kStarted;
   auto provider = session->provider;
-  provider->Start(
+  provider->StartWithFaultHandler(
       session->owner, session->device,
       base::BindRepeating(
           [](base::WeakPtr<MicrophoneBroker> broker, Endpoint endpoint,
              MicrophonePacket packet) {
             return broker && broker->OnSamples(endpoint, std::move(packet));
           },
-          weak_factory_.GetWeakPtr(), endpoint));
+          weak_factory_.GetWeakPtr(), endpoint),
+      base::BindOnce(&MicrophoneBroker::OnProviderFault,
+                     weak_factory_.GetWeakPtr(), endpoint));
+}
+
+void MicrophoneBroker::OnProviderFault(Endpoint endpoint) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (const auto* session = FindLiveSession(endpoint)) {
+    scoped_refptr<MicrophoneBroker> keep_alive(this);
+    referee_->Resolve(session->ticket, guest::ViewReferee::Outcome::kFailed);
+  }
 }
 
 void MicrophoneBroker::Stop(Endpoint endpoint) {
@@ -294,12 +304,12 @@ void MicrophoneBroker::End(Endpoint endpoint) {
   }
   scoped_refptr<MicrophoneBroker> keep_alive(this);
   auto& session = entry.mapped();
+  const auto ingress = transport_->Accounting(endpoint);
   if (session.stage != Stage::kConsent) {
     transport_->Revoke(endpoint);
   }
-  if (session.stage == Stage::kStarted) {
-    session.provider->Stop(session.owner);
-  }
+  session.provider->Retire(session.owner, session.stage == Stage::kStarted,
+                           closed_, ingress);
   if (session.ready) {
     std::move(session.ready).Run(session.rejection, {});
   }

@@ -199,7 +199,7 @@ source_set("foundation") {
 group("session") {
   # Library-side sources compile in libcef_static, like CEF's native adapters.
   # Their private native-header ownership does not create a circular GN edge.
-  public_deps = [ ":foundation", ":build_identity", "stream" ]
+  public_deps = [ ":foundation", ":build_identity", "capture", "stream" ]
 }
 
 action("alloy_guest_host") {

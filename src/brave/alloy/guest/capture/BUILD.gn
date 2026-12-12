@@ -5,6 +5,18 @@ import("//testing/test.gni")
 source_set("capture") {
   sources = [ "provider.cc" ]
   deps = [ "..:provider_api" ]
+  if (is_linux) {
+    sources += [
+      "guest_microphone_client.cc",
+      "guest_microphone_client.h",
+      "guest_microphone_control.h",
+      "guest_microphone_host.cc",
+      "guest_microphone_host.h",
+      "guest_microphone_ring.cc",
+      "guest_microphone_ring.h",
+    ]
+    public_deps = [ "../media", ":microphone_broker" ]
+  }
 }
 
 if (is_linux) {
@@ -20,13 +32,18 @@ if (is_linux) {
   test("alloy_capture_unittests") {
     sources = [
       "capture_referee_unittest.cc",
+      "guest_microphone_client_unittest.cc",
+      "guest_microphone_host_unittest.cc",
+      "guest_microphone_ring_unittest.cc",
       "microphone_broker_unittest.cc",
       "microphone_packet_delivery_unittest.cc",
       "native_audio_input_unittest.cc",
       "native_audio_sources_unittest.cc",
     ]
     deps = [
+      "../media",
       "..:provider_api",
+      ":capture",
       ":microphone_broker",
       "//base",
       "//base/test:run_all_unittests",

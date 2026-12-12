@@ -13,12 +13,21 @@
 #include "base/check_op.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
+#include "brave/alloy/guest/capture/guest_microphone_client.h"
 #include "brave/alloy/guest/capture/microphone_broker.h"
 #include "brave/alloy/guest/capture/native_audio_input.h"
 #include "cef/include/internal/cef_export.h"
 #include "cef/libcef/browser/browser_host_base.h"
+#include "cef/libcef_dll/cpptoc/alloy/alloy_guest_view_cpptoc.h"
 #include "content/browser/alloy_microphone_capture.h"
 #include "content/public/browser/browser_thread.h"
+
+// The generated wrapper defines this specialization in its .cc. The
+// Verify adapter also instantiates its inline Unwrap outside that file.
+template <>
+CefWrapperType CefCppToCRefCounted<AlloyGuestView_999999_CppToC,
+                                  AlloyGuestView,
+                                  alloy_guest_view_999999_t>::kWrapperType;
 
 namespace {
 
@@ -115,4 +124,21 @@ extern "C" CEF_EXPORT bool alloy_test_bind_numbered_microphone(int browser_id,
   const auto binding =
       broker->Bind(std::make_shared<NumberedToneProvider>(allow));
   return broker->SetCatalog(binding, {{kDevice, "Alloy numbered tones", 1}});
+}
+
+// As above, resolved by the Verify fixture on the app's CEF UI sequence.
+// The fixture passes a transit reference from AlloyGuestViewCToCpp_Unwrap.
+// Resolve the original native object, not an ID (which is session-local).
+extern "C" CEF_EXPORT bool alloy_test_bind_guest_numbered_microphone(
+    alloy_guest_view_999999_t* wrapped_view,
+    bool allow,
+    void (*ready)(void*, bool),
+    void* context) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  auto view = AlloyGuestViewCppToC_Unwrap(wrapped_view);
+  return ready && alloy::capture::BindGuestViewMicrophoneForTest(
+      view.get(), base::SequencedTaskRunner::GetCurrentDefault(),
+      std::make_shared<NumberedToneProvider>(allow),
+      {{kDevice, "Alloy numbered tones", 1}},
+      [ready, context](bool ok) { ready(context, ok); });
 }

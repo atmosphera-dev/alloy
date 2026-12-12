@@ -15,6 +15,8 @@
 #include "brave/alloy/guest/linux_lock/sandbox_preflight.h"
 #include "brave/alloy/guest/media/media_host.h"
 #include "brave/alloy/guest/media/session_clock.h"
+#include "brave/alloy/guest/capture/guest_microphone_control.h"
+#include "brave/alloy/guest/capture/guest_microphone_host.h"
 
 #include "base/alloy/buildflags.h"
 #if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
@@ -55,6 +57,7 @@
 #include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
 #include "cef/libcef/common/api_version_util.h"
 #include "cef/libcef/common/net/url_util.h"
+#include "content/browser/alloy_microphone_capture.h"
 #include "content/public/browser/alloy_document_identity.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/navigation_handle_user_data.h"
@@ -130,8 +133,9 @@ class NativeView final : public CefClient,
                if (actions_) actions_->Dispatch(original, action, std::move(completion), std::move(admitted));
               else completion("rejected:invalid");
              }, referee_),
-          clock_(std::move(clock)),
-          media_(owner, reference_clock,
+           clock_(std::move(clock)),
+           capture_clock_(reference_clock),
+           media_(owner, reference_clock,
               [this](Owner original, std::string operation, std::string payload) {
                 std::string packed;
                 if (PackExtension({Feature::kMedia, 0, std::move(operation), std::move(payload)}, &packed))
@@ -175,6 +179,44 @@ class NativeView final : public CefClient,
   }
   void MediaRelease(const Owner& owner, const std::string& payload, ProviderReply reply) {
     media_.Release(owner, payload, std::move(reply));
+  }
+  void CaptureCall(const std::string& operation, const std::string& payload,
+                   ProviderReply reply) {
+    bool ok = false;
+    std::string response;
+    if (operation == capture::kMicrophoneCatalog && capture_broker_ && !closing_) {
+      if (!capture_provider_) {
+        if (capture_broker_) {
+          capture_provider_ = std::make_shared<capture::GuestMicrophoneHost>(
+              capture_clock_, [weak = weak_.GetWeakPtr()](std::string op,
+                                                          std::string value) {
+                return weak && weak->CaptureEvent(std::move(op), std::move(value));
+              }, [referee = referee_](const ViewReferee::CaptureTerminal& record) {
+                referee->ReceiveCaptureTerminal(record);
+              });
+          capture_binding_ = capture_broker_->Bind(capture_provider_);
+        }
+      }
+      if (capture_provider_) {
+        ok = capture_provider_->SetCatalog(*capture_broker_, capture_binding_, payload);
+      }
+    } else if (operation == capture::kMicrophoneConsent && capture_provider_) {
+      ok = capture_provider_->Consent(payload);
+    } else if (operation == capture::kMicrophonePacket && capture_provider_ && !closing_) {
+      auto provider = capture_provider_;
+      ok = provider->Samples(payload, &response);
+    } else if (operation == capture::kMicrophoneUnbind && payload.empty()) {
+      UnbindCapture();
+      ok = true;
+    }
+    reply(ok ? ProviderResult::kOk : ProviderResult::kFailed, std::move(response));
+  }
+  void CaptureResource(const std::string& operation, const std::string& payload,
+                       ProviderReply reply, base::ScopedFD fd) {
+    const bool ok = !closing_ && capture_provider_ &&
+                    IsMicrophoneRing(Feature::kCapture, operation) &&
+                    capture_provider_->MapRing(payload, fd);
+    reply(ok ? ProviderResult::kOk : ProviderResult::kRetired, {});
   }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
    CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
@@ -274,6 +316,10 @@ class NativeView final : public CefClient,
     SyncCapturePreference();
     actions_->Bind(browser);
     Observe(CefBrowserHostBase::FromBrowser(browser)->GetWebContents());
+    if (!closing_ && web_contents()) {
+      capture_broker_ = content::InstallAlloyGuestMicrophoneBroker(
+          *web_contents(), owner_.view, referee_);
+    }
     integration_.Bind(web_contents());
     accessibility_ = std::make_unique<accessibility::Connector>(owner_, browser,
         [this] {
@@ -312,6 +358,7 @@ class NativeView final : public CefClient,
    void OnBeforeClose(CefRefPtr<CefBrowser>) override {
      integration_.Close();
      actions_->Bind(nullptr);
+    CloseCapture();
     Observe(nullptr);
     stream_.Retire();
     if (accessibility_) accessibility_->Retire();
@@ -395,6 +442,7 @@ class NativeView final : public CefClient,
     if (closing_)
       return;
      closing_ = true;
+     CloseCapture();
      integration_.Close();
      actions_->Reset();
     stream_.Retire();
@@ -526,6 +574,27 @@ class NativeView final : public CefClient,
     }
   }
  private:
+  bool CaptureEvent(std::string operation, std::string payload) {
+    std::string packed;
+    if (closing_ || !PackExtension({Feature::kCapture, 0, std::move(operation),
+                                    std::move(payload)}, &packed)) {
+      return false;
+    }
+    emit_({Message::kExtensionEvent, {}, 0, owner_, std::move(packed)});
+    return true;
+  }
+  void UnbindCapture() {
+    if (!capture_broker_) return;
+    capture_broker_->Unbind(capture_binding_);
+    capture_binding_ = {};
+    capture_provider_.reset();
+  }
+  void CloseCapture() {
+    if (capture_broker_) capture_broker_->Close();
+    capture_broker_.reset();
+    capture_provider_.reset();
+    capture_binding_ = {};
+  }
   // Dropping a deferred CEF closure or a handle before DidStartNavigation is
   // an outcome too. A started handle transfers that duty to NavigationOutcome.
   struct NavigationAttempt {
@@ -599,6 +668,10 @@ class NativeView final : public CefClient,
   CefRefPtr<integration::Menus> menus_;
   std::unique_ptr<integration::Actions> actions_;
   const std::function<uint64_t()> clock_;
+  const std::shared_ptr<const media::SessionClock> capture_clock_;
+  scoped_refptr<capture::MicrophoneBroker> capture_broker_;
+  capture::MicrophoneBroker::Binding capture_binding_;
+  std::shared_ptr<capture::GuestMicrophoneHost> capture_provider_;
   std::unique_ptr<accessibility::Connector> accessibility_;
   media::Host media_;
   const CreatePopup create_popup_;
@@ -827,6 +900,21 @@ int RunBrowser(const CefMainArgs& args) {
     found->second->MediaRelease(owner, payload, std::move(reply));
   };
   providers.Install(Feature::kMedia, std::move(media_provider));
+  auto capture_provider = CaptureProvider(
+      [&views](const Owner& owner, const std::string& operation,
+               const std::string& payload, ProviderReply reply) {
+        auto found = views.find(owner.view);
+        if (found == views.end()) { reply(ProviderResult::kCancelled, {}); return; }
+        found->second->CaptureCall(operation, payload, std::move(reply));
+      });
+  capture_provider.resource_call =
+      [&views](const Owner& owner, const std::string& operation,
+               const std::string& payload, ProviderReply reply, base::ScopedFD fd) {
+        auto found = views.find(owner.view);
+        if (found == views.end()) { reply(ProviderResult::kCancelled, {}); return; }
+        found->second->CaptureResource(operation, payload, std::move(reply), std::move(fd));
+      };
+  providers.Install(Feature::kCapture, std::move(capture_provider));
   ProtectionReport report;
   report.bootstrap_before_engine = true;
   report.inherited_handles_closed = true;
@@ -1167,15 +1255,21 @@ int RunBrowser(const CefMainArgs& args) {
       last_extension = extension.id;
       stream::Resource guard;
       DeliveryCheck check;
-      if (IsViewWork(extension.feature, extension.operation)) {
-        ExtensionRequest binding;
+      base::ScopedFD pcm;
+      if (IsMicrophoneRing(extension.feature, extension.operation)) {
+        stream::Resource resource;
+        if (!resources.Receive(&resource) ||
+            !MatchesResourcePair(resource, request.owner, extension, 1)) {
+          failed = true;
+          close();
+          continue;
+        }
+        pcm = std::move(resource.handles.front());
+      } else if (IsViewWork(extension.feature, extension.operation)) {
         const size_t expected = extension.operation == kGuardedInputOperation ||
             extension.operation == kGuardedPublicationOperation ? 2 : 1;
-        if (!resources.Receive(&guard) || guard.envelope.owner != request.owner ||
-            guard.handles.size() != expected ||
-            !UnpackExtension(guard.envelope.payload, &binding) ||
-            binding.feature != extension.feature || binding.id != extension.id ||
-            binding.operation != extension.operation || !binding.payload.empty() ||
+        if (!resources.Receive(&guard) ||
+            !MatchesResourcePair(guard, request.owner, extension, expected) ||
             !std::ranges::all_of(guard.handles, [](const auto& fd) {
               struct stat info;
               return fstat(fd.get(), &info) == 0 && S_ISFIFO(info.st_mode) &&
@@ -1210,7 +1304,7 @@ int RunBrowser(const CefMainArgs& args) {
         reply(ProviderResult::kUnavailable, {});
       } else {
         providers.Invoke(extension.feature, request.owner, extension.operation, extension.payload,
-                           std::move(reply), std::move(check));
+                           std::move(reply), std::move(check), std::move(pcm));
       }
     } else if (request.message == Message::kCloseView) {
       auto found = views.find(request.owner.view);

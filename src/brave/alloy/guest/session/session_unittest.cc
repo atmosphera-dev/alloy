@@ -600,5 +600,76 @@ TEST(GuestProviders, CloseCancelsBeforeOwnerRetirementAndIsReentrant) {
   delayed(ProviderResult::kOk, "too late");
   EXPECT_EQ(1, replies);
 }
+
+TEST(GuestProviders, MicrophoneResourcePairRequiresExactCall) {
+  const Owner owner{1, 2, 3, 4};
+  const ExtensionRequest call{Feature::kCapture, 5, kMicrophoneRingOperation,
+                              "lease metadata"};
+  stream::Resource resource;
+  resource.envelope.owner = owner;
+  resource.handles.emplace_back();
+  auto pair = [&](ExtensionRequest binding) {
+    return PackExtension(binding, &resource.envelope.payload);
+  };
+  ASSERT_TRUE(pair({call.feature, call.id, call.operation, {}}));
+  EXPECT_TRUE(IsMicrophoneRing(call.feature, call.operation));
+  EXPECT_FALSE(IsMicrophoneRing(Feature::kMedia, call.operation));
+  EXPECT_FALSE(IsMicrophoneRing(Feature::kCapture, "microphone-packet"));
+  EXPECT_TRUE(MatchesResourcePair(resource, owner, call, 1));
+  EXPECT_FALSE(MatchesResourcePair(resource, Owner{1, 2, 3, 9}, call, 1));
+  EXPECT_FALSE(MatchesResourcePair(resource, owner, call, 0));
+  ASSERT_TRUE(pair({call.feature, call.id + 1, call.operation, {}}));
+  EXPECT_FALSE(MatchesResourcePair(resource, owner, call, 1));
+  ASSERT_TRUE(pair({Feature::kMedia, call.id, call.operation, {}}));
+  EXPECT_FALSE(MatchesResourcePair(resource, owner, call, 1));
+  ASSERT_TRUE(pair({call.feature, call.id, "microphone-gap", {}}));
+  EXPECT_FALSE(MatchesResourcePair(resource, owner, call, 1));
+  ASSERT_TRUE(pair(call));
+  EXPECT_FALSE(MatchesResourcePair(resource, owner, call, 1));
+}
+
+TEST(GuestProviders, OnlyAdmittedOwnerCanDispatchMicrophoneResource) {
+  auto session = Active();
+  const auto owner = session.CreateView();
+  ASSERT_TRUE(owner);
+  Providers providers([&](const Owner& value) { return session.Owns(value); },
+                      [](std::function<void()> task) { task(); });
+  auto provider = CaptureProvider([](const Owner&, const std::string&,
+                                     const std::string&, ProviderReply reply) {
+    reply(ProviderResult::kFailed, {});
+  });
+  unsigned copied = 0;
+  provider.resource_call = [&](const Owner& actual, const std::string& op,
+                              const std::string& payload, ProviderReply reply,
+                              base::ScopedFD fd) {
+    EXPECT_EQ(actual, *owner);
+    EXPECT_EQ(op, kMicrophoneRingOperation);
+    EXPECT_EQ(payload, "lease");
+    char sample = 0;
+    EXPECT_EQ(1, read(fd.get(), &sample, 1));
+    EXPECT_EQ('p', sample);
+    ++copied;
+    reply(ProviderResult::kOk, {});
+  };
+  ASSERT_TRUE(providers.Install(Feature::kCapture, std::move(provider)));
+  providers.Admit();
+  auto send = [&](Owner target, ProviderResult expected, unsigned copies) {
+    int ends[2];
+    ASSERT_EQ(0, pipe2(ends, O_CLOEXEC));
+    base::ScopedFD reader(ends[0]), writer(ends[1]);
+    ASSERT_EQ(1, write(writer.get(), "p", 1));
+    bool replied = false;
+    providers.Invoke(Feature::kCapture, target, kMicrophoneRingOperation, "lease",
+        [&](ProviderResult actual, std::string) {
+          EXPECT_EQ(expected, actual);
+          EXPECT_EQ(copies, copied);
+          replied = true;
+        }, {}, std::move(reader));
+    EXPECT_TRUE(replied);
+  };
+  send(*owner, ProviderResult::kOk, 1);
+  ASSERT_TRUE(session.Navigate(owner->view));
+  send(*owner, ProviderResult::kCancelled, 1);
+}
 }  // namespace
 }  // namespace alloy::guest

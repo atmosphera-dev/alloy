@@ -10,6 +10,7 @@
 #include <tuple>
 #include <utility>
 
+#include "base/check_op.h"
 #include "base/posix/eintr_wrapper.h"
 
 namespace alloy::guest {
@@ -87,7 +88,12 @@ ViewReferee::Ticket ViewReferee::AdmitWithClaim(Key key, ClaimedEffect effect) {
 ViewReferee::Ticket ViewReferee::AdmitCapture(Owner owner, Effect effect) {
   if (!owner.document || !owner.request || !owner.generation || !effect)
     return 0;
-  return Admit({owner, 0, Kind::kCapture, 0}, std::move(effect));
+  // A capture snapshots its ring at retirement, not on a later receipt turn.
+  return AdmitNativeCleanup({owner, 0, Kind::kCapture, 0}, std::move(effect));
+}
+void ViewReferee::ReceiveCaptureTerminal(const CaptureTerminal& record) const {
+  DCHECK_EQ(view_, record.owner.view);
+  if (capture_terminal_) capture_terminal_(record);
 }
 ViewReferee::Ticket ViewReferee::AdmitNativeInteraction(
     Feature feature, Key key, ClaimedEffect effect, const ProviderReply& reply) {

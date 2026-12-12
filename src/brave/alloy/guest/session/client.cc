@@ -4,6 +4,10 @@
 #include "brave/alloy/guest/media/gpu_types.h"
 
 #include "base/alloy/buildflags.h"
+#include "cef/alloy_microphone_test_buildflags.h"
+#if BUILDFLAG(ALLOY_ENABLE_MICROPHONE_TEST_ADAPTER)
+#include "brave/alloy/guest/capture/guest_microphone_client.h"
+#endif
 #if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
 #include "brave/alloy/guest/media/diagnostics.h"
 #include <cstdio>
@@ -30,6 +34,7 @@
 #include <utility>
 
 #include "brave/alloy/guest/build_identity.h"
+#include "brave/alloy/guest/capture/guest_microphone_control.h"
 #include "brave/alloy/guest/linux_lock/protection.h"
 #include "brave/alloy/guest/providers.h"
 #include "brave/alloy/guest/session/supervisor.h"
@@ -166,6 +171,7 @@ struct Command {
   std::optional<Owner> original_owner;
   std::shared_ptr<const base::ScopedFD> revocation;
   std::shared_ptr<const base::ScopedFD> view_guard;
+  base::ScopedFD microphone_ring;
 };
 
 bool Revoked(const std::shared_ptr<const base::ScopedFD>& revocation) {
@@ -410,6 +416,20 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
         std::lock_guard guard(core->mutex);
         auto found = core->referees.find(view);
         return found == core->referees.end() ? nullptr : found->second;
+      },
+      [weak, view](std::string payload, base::ScopedFD ring,
+                   ExtensionCompletion completion) {
+        auto core = weak.lock();
+        if (!core || !ring.is_valid()) return false;
+        Command command;
+        command.kind = Message::kExtensionCall;
+        command.view = view;
+        command.feature = Feature::kCapture;
+        command.operation = kMicrophoneRingOperation;
+        command.payload = std::move(payload);
+        command.completion = std::move(completion);
+        command.microphone_ring = std::move(ring);
+        return core->Enqueue(std::move(command), "ACTIVE");
       }
     };
   }
@@ -589,6 +609,18 @@ class ViewImpl final : public AlloyGuestView {
   ViewImpl(uint64_t id, std::weak_ptr<ClientCore> client)
       : id_(id), client_(std::move(client)) {}
   uint64_t GetId() override { return id_; }
+#if BUILDFLAG(ALLOY_ENABLE_MICROPHONE_TEST_ADAPTER)
+  bool BindMicrophoneForTest(
+      scoped_refptr<base::SequencedTaskRunner> runner,
+      std::shared_ptr<capture::MicrophoneProvider> provider,
+      std::vector<capture::MicrophoneDevice> catalog,
+      std::function<void(bool)> ready) {
+    auto client = client_.lock();
+    return client && !closed_ && capture::BindGuestMicrophone(
+        client->Endpoint(id_), std::move(runner), std::move(provider),
+        std::move(catalog), std::move(ready));
+  }
+#endif
   CefRefPtr<AlloyGuestMedia> GetMedia() override {
     std::lock_guard guard(media_mutex_);
     if (!media_) {
@@ -907,7 +939,12 @@ class SessionImpl final : public AlloyGuestSession {
       if (!UnpackExtension(envelope.payload, &event) || event.id) return false;
       if (event.operation == stream::kInteractionOperation)
         return core_->ReceiveInteraction(event.feature, envelope.owner, event.payload);
-      if (view->closed() || !session->Owns(envelope.owner)) return true;
+      // A stop only removes the exact inner capture owner in the original
+      // view's sink. Navigation may already have replaced the outer owner.
+      const bool capture_stop = event.feature == Feature::kCapture &&
+                                event.operation == capture::kMicrophoneStop;
+      if (view->closed() || (!capture_stop && !session->Owns(envelope.owner)))
+        return true;
       if (auto sink = core_->Sink(envelope.owner.view, event.feature))
         sink->Event(envelope.owner, std::move(event.operation), std::move(event.payload));
       return true;
@@ -956,9 +993,14 @@ class SessionImpl final : public AlloyGuestSession {
       std::shared_ptr<const base::ScopedFD> revocation;
       uint64_t extension = 0;
       Feature feature = Feature::kStream;
-      bool guard_sent = false;
+      bool resource_sent = false;
       std::shared_ptr<const base::ScopedFD> view_guard = {};
       std::string operation = {};
+      base::ScopedFD microphone_ring = {};
+
+      bool NeedsResource() const {
+        return !resource_sent && (view_guard || microphone_ring.is_valid());
+      }
     };
     std::deque<Outgoing> outgoing;
     if (launched) {
@@ -1004,9 +1046,10 @@ class SessionImpl final : public AlloyGuestSession {
         for (auto& command : core_->TakeCommands()) cancel_command(command);
         if (!prepared)
           break;  // Startup abort: no admitted browser/view needs native close.
-        // Finish an already-started logical frame, but discard all unsent work.
-        // Never replace a partially sent frame with a different message.
-        if (peer.HasPendingSend() && !outgoing.empty()) {
+        // Finish an already-started logical frame or resource pair, but
+        // discard all unsent work.
+        if (!outgoing.empty() &&
+            (peer.HasPendingSend() || outgoing.front().resource_sent)) {
           auto pending = std::move(outgoing.front());
           outgoing.clear();
           outgoing.push_back(std::move(pending));
@@ -1100,7 +1143,7 @@ class SessionImpl final : public AlloyGuestSession {
         }
         outgoing.push_back({std::move(envelope), std::move(command.revocation), extension,
                             command.feature, false, std::move(command.view_guard),
-                            std::move(command.operation)});
+                            std::move(command.operation), std::move(command.microphone_ring)});
       }
       if (!running) {
         for (auto& command : commands) cancel_command(command);
@@ -1110,11 +1153,11 @@ class SessionImpl final : public AlloyGuestSession {
         for (auto& command : commands) cancel_command(command);
         continue;
       }
-      const bool needs_guard = !outgoing.empty() && outgoing.front().view_guard && !outgoing.front().guard_sent;
-      pollfd events[] = {{child.channel, static_cast<short>(POLLIN | (outgoing.empty() || needs_guard ? 0 : POLLOUT)), 0},
+      const bool needs_resource = !outgoing.empty() && outgoing.front().NeedsResource();
+      pollfd events[] = {{child.channel, static_cast<short>(POLLIN | (outgoing.empty() || needs_resource ? 0 : POLLOUT)), 0},
                          {core_->wake, POLLIN, 0}, {child.pidfd, POLLIN, 0},
                          {closing_started ? -1 : child.resources,
-                          static_cast<short>(POLLIN | (needs_guard ? POLLOUT : 0)), 0}};
+                          static_cast<short>(POLLIN | (needs_resource ? POLLOUT : 0)), 0}};
       int observed;
       do { observed = poll(events, 4, -1); } while (observed < 0 && errno == EINTR);
       if (observed < 0)
@@ -1138,7 +1181,7 @@ class SessionImpl final : public AlloyGuestSession {
       }
       if (((events[0].revents | events[3].revents) & POLLOUT) && !outgoing.empty()) {
         auto& next = outgoing.front();
-        if (!next.guard_sent && ((next.operation != kGuardedPublicationOperation && Revoked(next.revocation)) ||
+        if (!next.resource_sent && ((next.operation != kGuardedPublicationOperation && Revoked(next.revocation)) ||
             Revoked(next.view_guard)) &&
             peer.DiscardBeforeSend()) {
           ExtensionReplies::Pending cancelled;
@@ -1146,15 +1189,16 @@ class SessionImpl final : public AlloyGuestSession {
               ExtensionReplies::Match::kReady) break;
           if (cancelled.completion) cancelled.completion(ProviderResult::kRetired, 0, {});
           outgoing.pop_front();
-        } else if (needs_guard) {
-          // Pair one read-only duplicate with each command. Once the handle
-          // is sent, the control half must follow even if the pipe revokes.
-          Envelope guard;
-          guard.owner = next.envelope.owner;
-          if (!PackExtension({next.feature, next.extension, next.operation, {}}, &guard.payload)) break;
-          std::vector<int> handles{next.view_guard->get()};
+        } else if (needs_resource) {
+          // Once the resource half is sent, the control half must follow,
+          // even if the command is revoked or the client begins closing.
+          Envelope pair;
+          pair.owner = next.envelope.owner;
+          if (!PackExtension({next.feature, next.extension, next.operation, {}}, &pair.payload)) break;
+          std::vector<int> handles{next.view_guard ? next.view_guard->get()
+                                                    : next.microphone_ring.get()};
           if (next.revocation) handles.push_back(next.revocation->get());
-          if (resources->Send(std::move(guard), handles)) next.guard_sent = true;
+          if (resources->Send(std::move(pair), handles)) next.resource_sent = true;
           else if (errno != EAGAIN && errno != EWOULDBLOCK) break;
         } else if (peer.Send(child.channel, next.envelope))
           outgoing.pop_front();
@@ -1225,6 +1269,19 @@ class SessionImpl final : public AlloyGuestSession {
 };
 }  // namespace
 }  // namespace alloy::guest
+
+#if BUILDFLAG(ALLOY_ENABLE_MICROPHONE_TEST_ADAPTER)
+bool alloy::capture::BindGuestViewMicrophoneForTest(
+    AlloyGuestView* view,
+    scoped_refptr<base::SequencedTaskRunner> runner,
+    std::shared_ptr<MicrophoneProvider> provider,
+    std::vector<MicrophoneDevice> catalog,
+    std::function<void(bool)> ready) {
+  return view && static_cast<guest::ViewImpl*>(view)->BindMicrophoneForTest(
+      std::move(runner), std::move(provider), std::move(catalog),
+      std::move(ready));
+}
+#endif
 
 CefRefPtr<AlloyGuestSettings> AlloyCreateGuestSettings(
     const CefString& storage_mode, const CefString& network_state,

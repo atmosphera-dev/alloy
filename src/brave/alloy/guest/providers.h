@@ -10,6 +10,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include "base/files/scoped_file.h"
 #include "brave/alloy/guest/protocol/session.h"
 
 namespace alloy::guest {
@@ -60,6 +61,10 @@ struct Provider {
   // before acting. It must not retain the check or its borrowed resources.
   std::function<void(const Owner&, const std::string&, const std::string&,
                      ProviderReply, DeliveryCheck)> guarded_call = {};
+  // An FD received on the resource lane and paired by the session with this
+  // control call. The provider still validates the resource's own authority.
+  std::function<void(const Owner&, const std::string&, const std::string&,
+                     ProviderReply, base::ScopedFD)> resource_call = {};
   bool available() const { return !!call; }
 };
 Provider LinuxLockProvider(ProviderCall call = {});
@@ -85,7 +90,8 @@ class Providers {
   void Admit();
   bool Available(Feature feature) const;
   void Invoke(Feature feature, Owner owner, const std::string& operation,
-               const std::string& payload, ProviderReply reply, DeliveryCheck check = {});
+               const std::string& payload, ProviderReply reply,
+               DeliveryCheck check = {}, base::ScopedFD resource = {});
   void Cancel(const Owner& owner);
   void Close();
  private:

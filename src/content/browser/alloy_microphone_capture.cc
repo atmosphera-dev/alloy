@@ -71,14 +71,18 @@ class MicrophoneView final : public WebContentsObserver,
   friend class WebContentsUserData<MicrophoneView>;
 
   explicit MicrophoneView(WebContents* view)
+      : MicrophoneView(view, NextMicrophoneViewId(), nullptr) {}
+
+  MicrophoneView(WebContents* view,
+                 uint64_t view_id,
+                 std::shared_ptr<alloy::guest::ViewReferee> referee)
       : WebContentsObserver(view),
         WebContentsUserData<MicrophoneView>(*view),
-        view_id_(NextMicrophoneViewId()),
         broker_(base::MakeRefCounted<Broker>(
-            view_id_, std::make_shared<alloy::guest::ViewReferee>(view_id_),
+            view_id, referee ? std::move(referee)
+                             : std::make_shared<alloy::guest::ViewReferee>(view_id),
             alloy::capture::CreateBrowserMicrophoneTransport())) {}
 
-  const uint64_t view_id_;
   const scoped_refptr<Broker> broker_;
   WEB_CONTENTS_USER_DATA_KEY_DECL();
 };
@@ -114,6 +118,16 @@ scoped_refptr<Broker> GetOrCreateAlloyMicrophoneBroker(WebContents& view) {
     return nullptr;
   }
   return MicrophoneView::GetOrCreateForWebContents(&view)->broker();
+}
+
+scoped_refptr<Broker> InstallAlloyGuestMicrophoneBroker(
+    WebContents& view,
+    uint64_t view_id,
+    std::shared_ptr<alloy::guest::ViewReferee> referee) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  CHECK(!MicrophoneView::FromWebContents(&view));
+  MicrophoneView::CreateForWebContents(&view, view_id, std::move(referee));
+  return MicrophoneView::FromWebContents(&view)->broker();
 }
 
 AlloyMicrophoneAdmission::AlloyMicrophoneAdmission(RenderFrameHost& frame)

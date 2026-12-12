@@ -56,6 +56,17 @@ bool UnpackExtension(const std::string& payload, ExtensionRequest* request) {
               std::move(fields[3])};
   return true;
 }
+bool MatchesResourcePair(const stream::Resource& resource,
+                         Owner owner,
+                         const ExtensionRequest& call,
+                         size_t expected_handles) {
+  ExtensionRequest pairing;
+  return resource.envelope.owner == owner &&
+         resource.handles.size() == expected_handles &&
+         UnpackExtension(resource.envelope.payload, &pairing) &&
+         pairing.feature == call.feature && pairing.id == call.id &&
+         pairing.operation == call.operation && pairing.payload.empty();
+}
 bool PackExtensionReply(const ExtensionResponse& response, std::string* payload) {
   return PackFields({std::to_string(static_cast<int>(response.feature)),
                      std::to_string(response.id),

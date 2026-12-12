@@ -23,6 +23,12 @@ class WebContents;
 CONTENT_EXPORT scoped_refptr<alloy::capture::MicrophoneBroker>
 GetOrCreateAlloyMicrophoneBroker(WebContents& view);
 
+// The native guest view installs its shared referee before admitting a page.
+CONTENT_EXPORT scoped_refptr<alloy::capture::MicrophoneBroker>
+InstallAlloyGuestMicrophoneBroker(
+    WebContents& view, uint64_t view_id,
+    std::shared_ptr<alloy::guest::ViewReferee> referee);
+
 // Capture synchronously on UI at Mojo receiver binding. Copies can pass
 // through IO, but only UI may resolve them. A stale copy cannot reacquire
 // authority even if the same RFH is reused or restored.

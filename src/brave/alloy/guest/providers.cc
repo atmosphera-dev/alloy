@@ -43,7 +43,8 @@ bool Providers::Available(Feature feature) const {
   return !closed_ && found != providers_.end() && found->second.available();
 }
 void Providers::Invoke(Feature feature, Owner owner, const std::string& operation,
-                         const std::string& payload, ProviderReply reply, DeliveryCheck check) {
+                         const std::string& payload, ProviderReply reply,
+                         DeliveryCheck check, base::ScopedFD resource) {
   if (!reply)
     return;
   const bool release = operation == "@release";
@@ -54,7 +55,8 @@ void Providers::Invoke(Feature feature, Owner owner, const std::string& operatio
   auto found = providers_.find(feature);
   if (found == providers_.end() ||
       !(release ? !!found->second.release : found->second.available()) ||
-      (check && (release || !found->second.guarded_call))) {
+      (check && (release || !found->second.guarded_call)) ||
+      (resource.is_valid() && (release || check || !found->second.resource_call))) {
     reply(ProviderResult::kUnavailable, {});
     return;
   }
@@ -68,6 +70,7 @@ void Providers::Invoke(Feature feature, Owner owner, const std::string& operatio
   std::weak_ptr<Lifetime> lifetime = lifetime_;
   auto call = release ? found->second.release : found->second.call;
   auto guarded = found->second.guarded_call;
+  auto resource_call = found->second.resource_call;
   auto post = post_;
   ProviderReply complete = [lifetime, pending, post, id, release, scoped = !!check]
       (ProviderResult result, std::string value) {
@@ -87,7 +90,9 @@ void Providers::Invoke(Feature feature, Owner owner, const std::string& operatio
     });
   };
   complete.receipt_admitted_ = [pending] { pending->receipt_admitted = true; };
-  if (check)
+  if (resource.is_valid())
+    resource_call(owner, operation, payload, std::move(complete), std::move(resource));
+  else if (check)
     guarded(owner, operation, payload, std::move(complete), std::move(check));
   else
     call(owner, operation, payload, std::move(complete));

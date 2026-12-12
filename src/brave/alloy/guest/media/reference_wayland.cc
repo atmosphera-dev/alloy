@@ -71,8 +71,8 @@ class WaylandWindow::State {
     timing_reset_ = std::move(timing_reset);
     interactive_ = std::move(interactive);
     resize_ = std::move(resize);
-    if (!interactive_) log_.open(root + "/display.jsonl");
-    if ((!interactive_ && !log_) || wake_ < 0) return false;
+    if (!interactive_) log_path_ = root + "/display.jsonl";
+    if (wake_ < 0) return false;
     display_ = wl_display_connect(nullptr);
     if (!display_) return false;
     if (interactive_ && interactive_->clipboard)
@@ -181,6 +181,14 @@ class WaylandWindow::State {
     if (closing_ && !failed_) Emit("window-closed", "");
     return !failed_;
   }
+  bool WriteLog() {
+    if (log_path_.empty()) return true;
+    std::ofstream log(log_path_);
+    for (const auto& row : log_) log << row;
+    log.close();
+    log_.clear();
+    return static_cast<bool>(log);
+  }
  private:
   struct Buffer {
     State* owner = nullptr;
@@ -227,8 +235,7 @@ class WaylandWindow::State {
       if (event != "window-created" && event != "window-closed" && event != "display-error" &&
           event != "click-timing" && event != "click-started" && event != "raw-axis") return;
     } else {
-      log_ << "{\"event\":\"" << event << "\"" << stamped << "}\n";
-      log_.flush();
+      log_.push_back("{\"event\":\"" + event + "\"" + stamped + "}\n");
     }
     report_(event, stamped);
   }
@@ -884,7 +891,8 @@ class WaylandWindow::State {
   Report report_;
   Presented presented_;
   std::function<void()> timing_reset_;
-  std::ofstream log_;
+  std::string log_path_;
+  std::deque<std::string> log_;
   std::shared_ptr<InteractiveWindow> interactive_;
   std::unique_ptr<WaylandClipboard> clipboard_;
   wl_seat* seat_ = nullptr;
@@ -955,6 +963,7 @@ class WaylandWindow::State {
 WaylandWindow::WaylandWindow(WindowGpuRetirements* failed_gpu) : state_(std::make_unique<State>(failed_gpu)) {}
 WaylandWindow::~WaylandWindow() = default;
 void WaylandWindow::Wake() { state_->Wake(); }
+bool WaylandWindow::WriteLog() { return state_->WriteLog(); }
 bool WaylandWindow::Run(const std::string& root, Clock clock, Select select, Presented presented,
                         Report report, std::function<bool()> stop, std::function<void()> timing_reset,
                         std::shared_ptr<InteractiveWindow> interactive, Resize resize) {

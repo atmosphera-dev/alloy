@@ -295,6 +295,13 @@ class Player::State {
     cv_.notify_all();
   }
   void RecorderDelay(unsigned value) { recorder_delay_.store(value); }
+  bool StallLiveIntakeForTest(unsigned milliseconds) {
+    std::lock_guard lock(mutex_);
+    if (stopping_ || failed_ || output_lost_ || live_intake_stall_) return false;
+    live_intake_stall_ = milliseconds;
+    cv_.notify_all();
+    return true;
+  }
   bool Finish() {
     if (!started_) return false;
     { std::lock_guard lock(mutex_); stopping_ = true; }
@@ -310,6 +317,7 @@ class Player::State {
     playback_thread_.join(); monitor_thread_.join();
     if (!display_only_) audio_thread_.join();
     renderer_thread_.join();
+    if (!window_.WriteLog()) Fail("display-evidence-write");
     if (!display_only_) {
       readback_submit_thread_.join(); readback_thread_.join(); recorder_thread_.join();
     }
@@ -328,8 +336,10 @@ class Player::State {
           << observation.picture.Fields() << "}\n";
     }
     native_presentations_.clear();
+    WriteVirtualPresentations();
     const bool encoded = !display_only_ && FinishVideoEncoding();
     presented_.close();
+    if (!presented_) Fail("presented-evidence-write");
     if (!display_only_) recorded_.close();
     if (!ClosePlaybackEvidence(playback_)) Fail("playback-evidence-write");
     monitor_.close();
@@ -437,12 +447,12 @@ class Player::State {
     return run.frames();
   }
   // Only the live queue is edited. Return the frame offset of the retained head.
-  size_t ShedLiveAudio(size_t depth, size_t excess, uint64_t generation,
-                       std::vector<CefRefPtr<AlloyGuestAudioPacket>>& retired) {
-    const uint64_t at = now_();
+  size_t ShedLiveAudio(size_t depth, LiveAudioBacklog::Cut cut, uint64_t generation,
+                        const AudioDevice::Timing& timing, double setpoint, double projected,
+                        std::vector<CefRefPtr<AlloyGuestAudioPacket>>& retired) {
     const uint64_t start = play_audio_.front().packet->GetReferenceTimeUs();
     uint64_t end = start;
-    size_t remaining = excess;
+    size_t remaining = cut.frames;
     while (remaining) {
       auto& front = play_audio_.front().packet;
       const size_t frames = front->GetFrames();
@@ -452,10 +462,14 @@ class Player::State {
       retired.push_back(std::move(front));
       play_audio_.pop_front();
     }
-    playback_live_shed_frames_ += excess;
-    live_audio_sheds_.push_back({{}, at, generation, excess, depth, depth - excess,
-        start, end, AudioFrameReference(play_audio_.front().packet->GetReferenceTimeUs(), remaining),
-        playback_source_audio_frames_, playback_live_shed_frames_});
+    const auto retained = AudioFrameReference(play_audio_.front().packet->GetReferenceTimeUs(), remaining);
+    playback_live_shed_frames_ += cut.frames;
+    live_audio_sheds_.push_back({{}, timing.app_us, generation, cut.requested_frames, cut.frames,
+         depth, depth - cut.frames,
+         start, end, retained,
+          playback_source_audio_frames_, playback_live_shed_frames_, setpoint, setpoint,
+          projected, LiveAudioBacklog::ProjectedLatency(timing.app_us, offset_, timing.latency_us, retained),
+         std::max<int64_t>(0, timing.latency_us) * LiveAudioRate::kFramesPerUs, 1});
     return remaining;
   }
   void WriteLiveAudioSheds() {
@@ -468,10 +482,15 @@ class Player::State {
       if (row.underflow) fields << ",\"underflow_app_us\":" << row.underflow->app_us
                                << ",\"underflow_index\":" << row.underflow->index;
       fields << ",\"generation\":" << row.generation
-             << ",\"shed_frames\":" << row.frames << ",\"queue_frames_before\":" << row.before
+             << ",\"requested_shed_frames\":" << row.requested << ",\"shed_frames\":" << row.frames
+             << ",\"queue_frames_before\":" << row.before
              << ",\"queue_frames_after\":" << row.after << ",\"omitted_reference_start_us\":" << row.start
              << ",\"omitted_reference_end_us\":" << row.end << ",\"first_retained_reference_us\":" << row.retained
-             << ",\"playback_source_audio_frames\":" << row.submitted << ",\"playback_live_shed_frames\":" << row.total;
+              << ",\"playback_source_audio_frames\":" << row.submitted << ",\"playback_live_shed_frames\":" << row.total
+             << ",\"setpoint_us_before\":" << row.setpoint_before << ",\"setpoint_us_after\":" << row.setpoint_after
+              << ",\"projected_latency_us_before\":" << row.projected_before
+              << ",\"projected_latency_us_after\":" << row.projected_after
+              << ",\"sink_queue_frames\":" << row.sink_frames << ",\"resampler_ratio\":" << row.ratio;
       const auto suffix = fields.str();
       log << "{\"event\":\"live-audio-shed\"" << suffix << "}\n";
       report_("live-audio-shed", suffix);
@@ -480,6 +499,7 @@ class Player::State {
     if (!log) Fail("live-audio-shed-write");
   }
   void Playback() {
+    LiveAudioRate rate;
     const auto sink = PlaybackSink();
     const bool opened = output_.Open(getenv("PULSE_SERVER"), sink.c_str(), now_);
     auto* device = opened ? &output_ : nullptr;
@@ -492,7 +512,9 @@ class Player::State {
       if (!device->Write(silence.data(), sizeof(silence)) || !device->Drain()) {
         Fail("audio-device-prepare");
       } else {
-        { std::lock_guard lock(mutex_); playback_route_ = device->route(); playback_prepared_ = true; }
+        auto route = device->route();
+        rate.SetRoute({route->sink_name, 48000, 2, PA_SAMPLE_FLOAT32LE});
+        { std::lock_guard lock(mutex_); playback_route_ = std::move(route); playback_prepared_ = true; }
         cv_.notify_all();
       }
     }
@@ -500,9 +522,7 @@ class Player::State {
     LiveAudioBoundary next_source{};
     std::optional<std::array<float, 2>> submitted_tail;
     LiveAudioSplice splice;
-    LiveAudioRate rate;
     LiveAudioBacklog backlog;
-    size_t last_written_frames = 0;
     while (device && !failed_ && !output_lost_) {
       CefRefPtr<AlloyGuestAudioPacket> packet;
       std::vector<CefRefPtr<AlloyGuestAudioPacket>> retired;
@@ -510,45 +530,67 @@ class Player::State {
       uint64_t arrival = 0, dequeued = 0;
       size_t queued_packets = 0, skip_frames = 0;
       std::optional<int64_t> session_offset;
+      std::optional<AudioDevice::Timing> before;
+      std::optional<LiveAudioUnderflow::Event> underflow;
+      uint64_t wait_started = 0;
       bool shed = false;
       {
         std::unique_lock lock(mutex_);
         cv_.wait_for(lock, std::chrono::milliseconds(10), [this] {
-          return stopping_ || failed_ || output_lost_ || !play_audio_.empty();
+          return stopping_ || failed_ || output_lost_ || live_intake_stall_ || !play_audio_.empty();
         });
+        WaitForTestIntakeStall(lock);
         if (output_lost_) break;
+        if (!play_audio_.empty()) {
+          // Measure the actual next write boundary before choosing what PCM
+          // to retain. The Pulse lock must not serialize audio admission.
+          lock.unlock();
+          wait_started = now_();
+          const auto observation = device->Observe(now_, device->HasLiveUnderflow());
+          if (!AudioObservation(observation, false)) break;
+          before = observation.timing;
+          underflow = observation.live_underflow;
+          lock.lock();
+          if (failed_ || output_lost_) break;
+          if (live_intake_stall_ && !stopping_) continue;  // Pause before admitting the next live write.
+        }
         if (!play_audio_.empty()) {
           auto* const head = play_audio_.front().packet.get();
           const bool same_lifetime = source_epoch == source_state_epoch_ && generation == head->GetGeneration() &&
               next_source.Continues(head->GetFirstSample(), head->GetReferenceTimeUs(), head->GetGapTimeUs());
           live = !source_stopped_ && !stopping_;
           reset = !same_lifetime || !live;
-          if (reset) backlog.Reset();
-          if (live) {
-            const size_t ready_frames = LiveAudioDepth(head->GetGeneration());
-            const size_t excess = backlog.Excess(ready_frames, last_written_frames);
-            if (excess && submitted_tail) {
-              skip_frames = ShedLiveAudio(ready_frames, excess, generation, retired);
+          if (clock_ready_) session_offset = offset_;
+          if (!reset && session_offset && before && rate.setpoint_us() && submitted_tail) {
+            const auto projected = LiveAudioBacklog::ProjectedLatency(before->app_us, *session_offset,
+                before->latency_us, head->GetReferenceTimeUs());
+            // Walking the queue is only needed while it is old enough to cut.
+            const size_t ready_frames = projected > *rate.setpoint_us() + 50'000 ? LiveAudioDepth(generation) : 0;
+            if (const auto cut = backlog.Excess(before->app_us, rate.setpoint_us(), projected, ready_frames)) {
+              skip_frames = ShedLiveAudio(ready_frames, *cut, generation, *before,
+                                          *rate.setpoint_us(), projected, retired);
               splice.Begin(*submitted_tail);
               shed = true;
             }
-          }
+          } else backlog.Reset();
           source_epoch = source_state_epoch_;
-          if (clock_ready_) session_offset = offset_;
           packet = play_audio_.front().packet; arrival = play_audio_.front().arrival_us;
           play_audio_.pop_front(); queued_packets = play_audio_.size(); dequeued = now_();
         }
         else if (stopping_ || failed_) break;
-        else if (source_stopped_ && end) silence = true;
+        else if (source_stopped_ && end) { backlog.Reset(); silence = true; }
         else { backlog.Reset(); continue; }
       }
       retired.clear();  // Release shed live leases outside the shared lock.
       if (reset || silence) { submitted_tail.reset(); splice.Reset(); }
-      if (reset || silence || shed) rate.Reset();
+      if (reset || silence || shed) rate.ResetSource();
       std::vector<float> samples = packet ? Interleaved(packet) : std::vector<float>(960, 0);
       if (samples.size() <= 2 * skip_frames) { Fail("audio-copy"); break; }
       if (packet && generation && generation != packet->GetGeneration()) {
         if (!device->Drain()) { Fail("audio-generation-drain"); break; }
+        const auto observation = device->Observe(now_);
+        if (!AudioObservation(observation, false)) break;
+        before = observation.timing;
       } else if (reset && live) {
         device->ResetLiveUnderflow();
       }
@@ -557,18 +599,12 @@ class Player::State {
       auto* pcm = samples.data() + 2 * skip_frames;
       size_t count = samples.size() - 2 * skip_frames;
       const size_t source_frames = count / 2;
-      std::optional<AudioDevice::Timing> before;
-      const uint64_t wait_started = now_();
-      if (packet) {
-        const auto observation = device->Observe(now_, device->HasLiveUnderflow());
-        if (!AudioObservation(observation, false)) break;
-        before = observation.timing;
-        // Keep native stop evidence when available, not as permission to cut.
-        if (observation.live_underflow) {
-          if (shed) live_audio_sheds_.back().underflow = observation.live_underflow;
-          device->CompleteLiveUnderflow(observation.live_underflow->index);
-          rate.Relock();
-        }
+      if (!wait_started) wait_started = now_();
+      // Keep native stop evidence when available, not as permission to cut.
+      if (underflow) {
+        if (shed) live_audio_sheds_.back().underflow = underflow;
+        device->CompleteLiveUnderflow(underflow->index);
+        rate.ResetPlayhead();
       }
       if (failed_ || output_lost_) break;
       LiveAudioRate::Resampled converted;
@@ -579,10 +615,14 @@ class Player::State {
         if (!converted.pcm.empty()) {
           pcm = converted.pcm.data(); count = converted.pcm.size();
         } else {
-          rate.Reset();  // Do not consume a one-frame packet without writing it.
+          rate.ResetSource();  // Do not consume a one-frame packet without writing it.
           converted = {};  // The submitted fallback is the unchanged PCM.
         }
         splice.Apply(pcm, count / 2);
+      }
+      if (shed) {
+        live_audio_sheds_.back().setpoint_after = *rate.setpoint_us();
+        live_audio_sheds_.back().ratio = converted.source_step;
       }
       const auto write_started = now_();
       size_t submitted = 0;
@@ -593,7 +633,6 @@ class Player::State {
         break;
       }
       const auto write_done = now_();
-      last_written_frames = live ? submitted / (2 * sizeof(float)) : 0;
       if (live) submitted_tail = std::array<float, 2>{pcm[count - 2], pcm[count - 1]};
       auto observation = device->Observe(now_);
       if (!AudioObservation(observation, false)) break;
@@ -601,7 +640,7 @@ class Player::State {
       constexpr int64_t kFrameBytes = 2 * sizeof(float);
       if (live && before && after && before->write_index % kFrameBytes == 0 &&
           after->write_index - before->write_index == static_cast<int64_t>(submitted)) {
-        rate.Submitted(before->write_index / kFrameBytes, last_written_frames, reference,
+        rate.Submitted(before->write_index / kFrameBytes, submitted / kFrameBytes, reference,
                        converted.first_source_frame, converted.source_step);
       }
       const bool triggered = after && AudioNeedsStart(after->playing, after->read_index, after->write_index);
@@ -613,7 +652,7 @@ class Player::State {
           break;
         }
         ++playback_device_starts_;
-        rate.Relock();
+        rate.ResetPlayhead();
         observation = device->Observe(now_);
         if (!AudioObservation(observation, false)) break;
         after = observation.timing;
@@ -627,13 +666,31 @@ class Player::State {
       // native stream has drained, like deferred native presentation identity.
       if (!interactive_) playback_observations_.push_back({at, end, static_cast<uint64_t>(latency), arrival, dequeued,
           wait_started, write_started, write_done, queued_packets, silence, triggered,
-          packet ? packet->GetSequence() : 0, reference, before, after});
+           packet ? packet->GetSequence() : 0, reference, before, after, rate.setpoint_us()});
       cv_.notify_all();
     }
     if (device && !failed_ && !output_lost_ && !device->Drain()) {
       if (AudioObservation(device->Health(now_, "drain"), false)) Fail("audio-final-drain");
     }
     playback_done_ = true;
+  }
+  void WaitForTestIntakeStall(std::unique_lock<std::mutex>& lock) {
+    if (!live_intake_stall_ || stopping_ || failed_ || output_lost_) return;
+    const unsigned requested = live_intake_stall_;
+    const auto start = now_();
+    // Pause only the app's live admission boundary. The SDK continues to
+    // deliver PCM; the independent recorder receives it without the pause.
+    const bool interrupted = cv_.wait_for(lock, std::chrono::milliseconds(requested), [this] {
+      return stopping_ || failed_ || output_lost_;
+    });
+    const auto end = now_();
+    const size_t ready = play_audio_.size();
+    live_intake_stall_ = 0;
+    lock.unlock();
+    report_("test-live-intake-stall", ",\"start_app_us\":" + std::to_string(start) +
+        ",\"end_app_us\":" + std::to_string(end) + ",\"requested_ms\":" + std::to_string(requested) +
+        ",\"queued_packets\":" + std::to_string(ready) + ",\"interrupted\":" + (interrupted ? "true" : "false"));
+    lock.lock();
   }
   void WritePlaybackObservations() {
     for (const auto& row : playback_observations_) {
@@ -645,7 +702,8 @@ class Player::State {
                 << ",\"wait_started_us\":" << row.wait_started_us << ",\"write_started_us\":" << row.write_started_us
                 << ",\"write_done_us\":" << row.write_done_us << ",\"queued_packets\":" << row.queued_packets
                 << ",\"device_started\":" << (row.triggered ? "true" : "false")
-                << ",\"sequence\":" << row.sequence << ",\"reference_us\":" << row.reference_us;
+                 << ",\"sequence\":" << row.sequence << ",\"reference_us\":" << row.reference_us
+                 << ",\"setpoint_us\":" << (row.setpoint_us ? std::to_string(*row.setpoint_us) : "null");
       auto timing = [this](const char* name, const AudioDevice::Timing& t) {
         playback_ << ",\"" << name << "\":{\"app_us\":" << t.app_us
                   << ",\"position_us\":" << t.position_us << ",\"latency_us\":" << t.latency_us
@@ -748,19 +806,24 @@ class Player::State {
           latency = picture_latency_.delay_us();
         }
         cv_.notify_all();
-        const auto code = Inspect(*front);
-        presented_ << "{\"tick\":" << tick << ",\"app_us\":" << at
-                    << ",\"reference_us\":" << front->GetReferenceTimeUs()
-                    << ",\"ready_app_us\":" << front->ready_app_us
-                    << ",\"picture_latency_us\":" << latency << ",\"audio_delay_us\":0"
-                   << ",\"document\":" << front->GetDocumentId() << ",\"generation\":" << front->GetGeneration()
-                   << ",\"numbered\":" << (code.valid ? "true" : "false") << ",\"number\":" << code.number
-                   << ",\"content_hash\":" << code.content_hash
-                   << ",\"flash\":" << (code.flash ? "true" : "false")
-                   << ",\"response\":" << (code.response ? "true" : "false") << "}\n";
+        virtual_presentations_.push_back({tick, at, front->GetReferenceTimeUs(), front->ready_app_us,
+            latency, front->GetDocumentId(), front->GetGeneration(), Inspect(*front)});
       }
       ++tick;
     }
+  }
+  void WriteVirtualPresentations() {
+    for (const auto& row : virtual_presentations_) {
+      const auto& code = row.code;
+      presented_ << "{\"tick\":" << row.tick << ",\"app_us\":" << row.app_us
+                 << ",\"reference_us\":" << row.reference_us << ",\"ready_app_us\":" << row.ready_us
+                 << ",\"picture_latency_us\":" << row.latency << ",\"audio_delay_us\":0"
+                 << ",\"document\":" << row.document << ",\"generation\":" << row.generation
+                 << ",\"numbered\":" << (code.valid ? "true" : "false") << ",\"number\":" << code.number
+                 << ",\"content_hash\":" << code.content_hash << ",\"flash\":" << (code.flash ? "true" : "false")
+                 << ",\"response\":" << (code.response ? "true" : "false") << "}\n";
+    }
+    virtual_presentations_.clear();
   }
   void RenderWindow() {
     std::shared_ptr<const alloy::reference::Picture> front;
@@ -1140,6 +1203,7 @@ class Player::State {
   bool clock_ready_ = false, source_stopped_ = false;
   uint64_t source_state_epoch_ = 0;
   bool playback_prepared_ = false, monitor_prepared_ = false;
+  unsigned live_intake_stall_ = 0;
   // Both calling threads finish before the playback stream is destroyed.
   AudioDevice output_;
   std::optional<AudioDevice::Route> playback_route_;
@@ -1147,6 +1211,11 @@ class Player::State {
   WaylandWindow window_;
   struct NativeObservation { WindowPicture picture; WindowPresentation feedback; uint64_t latency; };
   std::vector<NativeObservation> native_presentations_;
+  struct VirtualObservation {
+    uint64_t tick, app_us, reference_us, ready_us, latency, document, generation;
+    PictureCode code;
+  };
+  std::deque<VirtualObservation> virtual_presentations_;
   struct PlaybackObservation {
     uint64_t app_us, source_end_us, device_latency_us, arrival_us, dequeued_us;
     uint64_t wait_started_us, write_started_us, write_done_us;
@@ -1155,13 +1224,15 @@ class Player::State {
     uint64_t sequence, reference_us;
     std::optional<AudioDevice::Timing> before;
     std::optional<AudioDevice::Timing> after;
+    std::optional<double> setpoint_us;
   };
   std::deque<PlaybackObservation> playback_observations_;
   struct LiveAudioShed {
     std::optional<LiveAudioUnderflow::Event> underflow;
     uint64_t app_us, generation;
-    size_t frames, before, after;
+    size_t requested, frames, before, after;
     uint64_t start, end, retained, submitted, total;
+    double setpoint_before, setpoint_after, projected_before, projected_after, sink_frames, ratio;
   };
   std::deque<LiveAudioShed> live_audio_sheds_;
   uint64_t playback_live_shed_frames_ = 0;
@@ -1226,6 +1297,10 @@ void Player::Clock(int64_t offset, uint64_t uncertainty, uint64_t generation) {
 }
 void Player::SourceState(const std::string& value) { if (auto state = GetState()) state->SourceState(value); }
 void Player::RecorderDelay(unsigned value) { if (auto state = GetState()) state->RecorderDelay(value); }
+bool Player::StallLiveIntakeForTest(unsigned value) {
+  auto state = GetState();
+  return state && state->StallLiveIntakeForTest(value);
+}
 bool Player::Finish() { auto state = GetState(); return state && state->Finish(); }
 void Player::OnSessionClosed() { failed_gpu_->OnSessionClosed(); }
 }  // namespace alloy::reference

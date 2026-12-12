@@ -78,7 +78,7 @@ def check_later_cues(timing, pictures, samples, monitor):
     reveals = {row['reference_us']: row['app_us'] for row in pictures}
     pairs = []
     for row in timing:
-        if row['sequence'] not in (125, 135, 145):
+        if row['sequence'] not in (245, 255, 265):
             continue
         marker = .125 + row['sequence'] / 512
         for chunk in monitor:
@@ -97,20 +97,25 @@ def check_later_cues(timing, pictures, samples, monitor):
 
 
 def check_long_stall(state, source, timing, cuts, log, pictures, samples, monitor):
-    stalled = next(row for row in timing if row['sequence'] == 12)
+    stalled = next(row for row in timing if row['sequence'] == 125)
     cut = cuts[0] if len(cuts) == 1 else {}
     retained = next((row for row in timing if row['reference_us'] == cut.get('first_retained_reference_us')), None)
-    later = [row for row in timing if 125 <= row['sequence'] <= 145]
-    expected = array('f', (0.125 + sequence / 512 for sequence in range(1, 151) for _ in range(960)))
+    later = [row for row in timing if 245 <= row['sequence'] <= 265]
+    expected = array('f', (0.125 + sequence / 512 for sequence in range(1, 271) for _ in range(960)))
     return dict(
         injected='PLAYBACK_600MS_STALL_OVER' in log and any(
-            row['queued_packets'] >= 55 for row in timing if 12 < row['sequence'] < 20),
+            row['queued_packets'] >= 55 for row in timing if 125 < row['sequence'] < 133),
         one_shed_to_target=bool(retained and stalled['write_done_us'] <= cut['app_us'] <= retained['write_started_us']
-            and cut['queue_frames_before'] - cut['shed_frames'] == cut['queue_frames_after'] == 960),
-        later_at_target=len(later) == 21 and all(row['queued_packets'] <= 2 for row in later),
+            and cut['queue_frames_before'] - cut['shed_frames'] == cut['queue_frames_after']
+            and cut['setpoint_us_before'] == cut['setpoint_us_after'] == stalled['setpoint_us']
+            and abs(cut['projected_latency_us_after'] - cut['setpoint_us_after']) <= 2_000),
+        largest_safe_cut=bool(cut and cut['requested_shed_frames'] > cut['queue_frames_before']
+            and cut['shed_frames'] == cut['queue_frames_before'] - 1 and cut['queue_frames_after'] == 1),
+        later_at_target=len(later) == 21 and all(row['queued_packets'] <= 2 and
+            row['setpoint_us'] == stalled['setpoint_us'] for row in later),
         later_cues_aligned=check_later_cues(timing, pictures, samples, monitor),
         recording_lossless=source == expected and state['audio_gaps'] == state['timestamp_gap_frames'] == 0 and
-            state['playback_source_audio_frames'] + state['playback_live_shed_frames'] == 150*480)
+            state['playback_source_audio_frames'] + state['playback_live_shed_frames'] == 270*480)
 
 
 def check_throttle(timing, pictures, cuts):

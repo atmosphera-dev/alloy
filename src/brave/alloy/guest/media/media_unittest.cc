@@ -61,7 +61,7 @@ TEST(ReferenceAudioRate, PreservesPhaseAcrossPacketsButNotAcrossSourceCuts) {
   EXPECT_EQ(rate.Convert(before, .75).pcm, (std::vector<float>{0, 0, .75f, .75f}));
   EXPECT_EQ(rate.Convert(after, .75).pcm, (std::vector<float>{.5f, .5f}));
   EXPECT_EQ(before, original);
-  rate.Reset();
+  rate.ResetSource();
   EXPECT_EQ(rate.Convert(after, 1).pcm, (std::vector<float>{0, 0}));
 }
 
@@ -78,11 +78,12 @@ class BufferedLiveAudio {
   double Match(uint64_t app_us, double playhead) {
     return rate_.MatchPlayout(playhead, app_us, kSessionOffset);
   }
-  void Shed() { rate_.Reset(); }
+  void SameRouteDiscontinuity() { rate_.ResetSource(); }
+  std::optional<double> Setpoint() const { return rate_.setpoint_us(); }
 
-  void Submit(uint64_t source_frame, double step) {
-    std::array<float, kPacket * 2> pcm;
-    for (size_t i = 0; i < kPacket; ++i) {
+  void Submit(uint64_t source_frame, double step, size_t frames = kPacket) {
+    std::vector<float> pcm(frames * 2);
+    for (size_t i = 0; i < frames; ++i) {
       pcm[2 * i] = (source_frame + i) % 4096;
       pcm[2 * i + 1] = (source_frame + i) / 4096;
     }
@@ -142,37 +143,71 @@ TEST(ReferenceAudioRate, PulseSlackDoesNotWindUpAnEmptyAppQueue) {
   }
 }
 
-TEST(ReferenceAudioRate, RelocksOnRetainedPcmAfterBacklogShed) {
+TEST(ReferenceAudioRate, SourceTimestampJumpKeepsOriginalSetpoint) {
   BufferedLiveAudio audio;
   constexpr auto kPacket = BufferedLiveAudio::kPacket;
   constexpr auto kOrigin = BufferedLiveAudio::kOrigin;
-  // A deep native FIFO makes the references realistic on both sides of the
-  // cut: once the retained PCM plays, the latency is 600 ms lower.
-  constexpr uint64_t kInitialDelayUs = 1'850'000;
-  for (unsigned i = 0; i < 110; ++i) {
+  constexpr uint64_t kTargetUs = 30'000;
+  for (unsigned i = 0; i <= 100; ++i) {
     audio.Submit(i * kPacket, 1);
-    audio.Match(kOrigin + kInitialDelayUs + i * 10'000, i * kPacket);
+    EXPECT_DOUBLE_EQ(1, audio.Match(kOrigin + kTargetUs + i * 10'000, i * kPacket));
   }
-  for (unsigned i = 110; i < 220; ++i) audio.Submit(i * kPacket, 1);
-  audio.Shed();
-  // The old PCM is still in Pulse; it cannot seed the new lock.
-  double max_change = 0;
-  for (unsigned i = 110; i < 211; ++i) {
-    const auto step = audio.Match(kOrigin + kInitialDelayUs + i * 10'000, i * kPacket);
-    max_change = std::max(max_change, std::abs(step - 1));
-  }
-  EXPECT_EQ(max_change, 0);
-  max_change = 0;
-  for (unsigned i = 220; i <= 320; ++i) {
-    audio.Submit((i + 60) * kPacket, 1);
-    // A noisy beginning cannot displace the median of the new observations.
-    const auto step = audio.Match(kOrigin + kInitialDelayUs + i * 10'000 + (i < 250 ? 5'000 : 0), i * kPacket);
-    max_change = std::max(max_change, std::abs(step - 1));
-  }
-  EXPECT_EQ(max_change, 0);
-  audio.Submit(381 * kPacket, 1);
-  EXPECT_DOUBLE_EQ(audio.Match(kOrigin + kInitialDelayUs + 3'211'500, 321 * kPacket), 1.00005);
-  EXPECT_DOUBLE_EQ(audio.Match(kOrigin + kInitialDelayUs + 3'225'000, 321 * kPacket + 240), 1.0005);
+  audio.SameRouteDiscontinuity();
+  // New mapping is 10 ms ahead of the old source timeline, at the same
+  // monotonically advancing device position. Correction must be immediate
+  // once the new PCM plays, not delayed by another startup measurement.
+  audio.Submit(102 * kPacket, 1);
+  EXPECT_DOUBLE_EQ(.9995, audio.Match(kOrigin + kTargetUs + 1'010'000, 101 * kPacket));
+}
+
+TEST(ReferenceAudioRate, RelocksExactlyOncePerChangedRouteOrFormat) {
+  using Rate = alloy::reference::LiveAudioRate;
+  Rate rate;
+  const Rate::Route initial{"sink-a", 48'000, 2, 1};
+  const Rate::Route changed_sink{"sink-b", 48'000, 2, 1};
+  const Rate::Route changed_format{"sink-b", 44'100, 2, 1};
+  EXPECT_TRUE(rate.SetRoute(initial));
+  size_t frame = 0;
+  auto observe = [&](uint64_t delay) {
+    const auto source = 1'000'000 + frame * 1'000'000 / 48'000;
+    rate.Submitted(frame, 480, source, 0, 1);
+    const auto step = rate.MatchPlayout(frame, source + delay, 0);
+    frame += 480;
+    return step;
+  };
+  auto lock = [&](uint64_t delay) {
+    EXPECT_FALSE(rate.setpoint_us());
+    for (int i = 0; i < 100; ++i) {
+      EXPECT_DOUBLE_EQ(1, observe(delay));
+      EXPECT_FALSE(rate.setpoint_us());
+    }
+    EXPECT_DOUBLE_EQ(1, observe(delay));
+    EXPECT_EQ(rate.setpoint_us(), delay);
+  };
+  lock(30'000);
+
+  rate.ResetSource();  // Shed: new PCM span, same device.
+  EXPECT_DOUBLE_EQ(1.0004, observe(35'000));
+  rate.ResetPlayhead();  // Underrun.
+  EXPECT_DOUBLE_EQ(1.0004, observe(35'000));
+  rate.ResetPlayhead();  // Restart on the same route.
+  EXPECT_DOUBLE_EQ(1.0004, observe(35'000));
+  rate.ResetSource();  // Source timestamp jump.
+  EXPECT_DOUBLE_EQ(1.0004, observe(35'000));
+  EXPECT_FALSE(rate.SetRoute(initial));
+  EXPECT_EQ(rate.setpoint_us(), 30'000);
+
+  EXPECT_TRUE(rate.SetRoute(changed_sink));
+  lock(50'000);
+  EXPECT_FALSE(rate.SetRoute(changed_sink));
+  EXPECT_DOUBLE_EQ(1.0004, observe(55'000));
+  EXPECT_EQ(rate.setpoint_us(), 50'000);
+
+  EXPECT_TRUE(rate.SetRoute(changed_format));
+  lock(70'000);
+  EXPECT_FALSE(rate.SetRoute(changed_format));
+  EXPECT_DOUBLE_EQ(1.0004, observe(75'000));
+  EXPECT_EQ(rate.setpoint_us(), 70'000);
 }
 
 TEST(GuestReferenceCommands, NumericCommandsRequireEveryOperand) {
@@ -932,16 +967,86 @@ TEST(GuestPresentation, LiveDepthCountsOnlyOneContiguousGeneration) {
   EXPECT_EQ(1080u, run.frames());
   EXPECT_EQ(1007500u, alloy::reference::AudioFrameReference(1000000, 360));
 }
-TEST(ReferenceAudioBacklog, ShedsOnlyAfterContinuousPlaybackAboveFivePackets) {
+TEST(ReferenceAudioBacklog, StallBurstShedsBackToOriginalDeadline) {
   alloy::reference::LiveAudioBacklog backlog;
-  EXPECT_EQ(0u, backlog.Excess(2400, 9600));
-  EXPECT_EQ(0u, backlog.Excess(3000, 9600));  // First observation, not a prior stall.
-  EXPECT_EQ(0u, backlog.Excess(3000, 9599));
-  EXPECT_EQ(0u, backlog.Excess(2400, 1));  // Just at the limit resets the timer.
-  EXPECT_EQ(0u, backlog.Excess(3000, 1));
-  EXPECT_EQ(0u, backlog.Excess(3000, 9599));
-  EXPECT_EQ(2040u, backlog.Excess(3000, 1));
-  EXPECT_EQ(0u, backlog.Excess(960, 480));
+  constexpr size_t kPacket = 480;
+  constexpr int64_t kTargetUs = 30'000, kStallUs = 375'000;
+  // The empty device has 20 ms of writable space. It can take two packets
+  // from the burst immediately, then app and Pulse progress at the same rate.
+  int64_t app_us = 2'000'000 + kTargetUs + kStallUs;
+  int64_t source_us = 2'000'000;
+  int64_t sink_us = 0;
+  size_t queued_frames = kStallUs * 48 / 1000 + kPacket;
+  BufferedLiveAudio audio;
+  auto source_frame = [](auto us) { return (us - BufferedLiveAudio::kOrigin) * 48 / 1000; };
+  for (unsigned i = 0; i <= 100; ++i) {
+    audio.Submit(i * kPacket, 1);
+    audio.Match(BufferedLiveAudio::kOrigin + kTargetUs + i * 10'000, i * kPacket);
+  }
+  ASSERT_EQ(audio.Setpoint(), kTargetUs);
+  // The last warmup packet is the first one already played as the burst starts.
+  source_us += 10'000;
+  app_us += 10'000;
+  const auto burst_at = app_us;
+  size_t sheds = 0, written = 101 * kPacket, playhead = written;
+  std::optional<size_t> retained;
+  bool played_retained = false;
+  for (int i = 0; i < 50; ++i) {
+    constexpr int64_t kOffset = -500'000;
+    const auto projected = backlog.ProjectedLatency(app_us, kOffset, sink_us, source_us + kOffset);
+    const auto cut = backlog.Excess(app_us, audio.Setpoint(), projected, queued_frames);
+    const size_t skip = cut ? cut->frames : 0;
+    if (cut) {
+      ++sheds;
+      source_us += skip * 1000 / 48;
+      queued_frames -= skip;
+      EXPECT_EQ(app_us, burst_at + 200'000);
+      EXPECT_NEAR(app_us + sink_us - source_us, kTargetUs, 2'000);
+      audio.SameRouteDiscontinuity();
+      retained = written;
+    }
+    // The 375 ms burst is not an integer number of packets. Its available
+    // tail may therefore be shorter than a packet after a partial trim.
+    const auto submitting = std::min(queued_frames, kPacket - skip % kPacket);
+    ASSERT_GT(submitting, 0u);
+    audio.Submit(source_frame(source_us), 1, submitting);
+    written += submitting;
+    source_us += submitting * 1000 / 48;
+    sink_us += submitting * 1000 / 48;
+    queued_frames -= submitting;
+    if (sink_us > 10'000) {
+      app_us += 10'000;
+      sink_us -= 10'000;
+      queued_frames += kPacket;
+      playhead += kPacket;
+      if (playhead == retained) {
+        const auto sample = audio.PlayedSource(playhead);
+        ASSERT_TRUE(sample);
+        EXPECT_NEAR(app_us - BufferedLiveAudio::kOrigin - *sample / BufferedLiveAudio::kFramesPerUs,
+                    kTargetUs, 2'000);
+        EXPECT_DOUBLE_EQ(audio.Match(app_us, playhead), 1);
+        played_retained = true;
+      }
+    }
+    EXPECT_EQ(audio.Setpoint(), kTargetUs);
+  }
+  EXPECT_EQ(1u, sheds);
+  EXPECT_TRUE(played_retained);
+}
+TEST(ReferenceAudioBacklog, UnreachableDeadlineShedsLargestSafeCut) {
+  using alloy::reference::LiveAudioBacklog;
+  LiveAudioBacklog backlog;
+  constexpr double kTargetUs = 10'286.5, kProjectedUs = 610'800;
+  constexpr size_t kAvailable = 28'800;
+  EXPECT_FALSE(backlog.Excess(1'000'000, kTargetUs, kProjectedUs, kAvailable));
+  EXPECT_FALSE(backlog.Excess(1'199'999, kTargetUs, kProjectedUs, kAvailable));
+  EXPECT_FALSE(backlog.Excess(1'200'000, kTargetUs, kProjectedUs, 1));
+  const auto cut = backlog.Excess(1'200'001, kTargetUs, kProjectedUs, kAvailable);
+  ASSERT_TRUE(cut);
+  EXPECT_EQ(28'825u, cut->requested_frames);
+  EXPECT_EQ(28'799u, cut->frames);
+  EXPECT_NEAR(kProjectedUs - alloy::reference::AudioFrameReference(0, cut->frames), kTargetUs, 2'000);
+  EXPECT_FALSE(backlog.Excess(1'200'002, kTargetUs, kProjectedUs, kAvailable));
 }
 TEST(GuestPresentation, LiveCatchUpCrossfadePreservesStereoAndEndsAcrossPackets) {
   alloy::reference::LiveAudioSplice splice;

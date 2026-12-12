@@ -367,16 +367,27 @@ CPU guest integration also checks guest frame/PCM delivery and recorded pictures
 during hidden time. These synthetic checks do not establish hardware acceptance.
 Device FIFO delay is not a separate video clock. Existing buffers are not
 resized, and generation transitions drain rather than flush submitted audio.
+The reference consumer queues its events in a bounded ring drained by the
+`alloy-event-log` thread. The runner tails `consumer-stream.log` from the run's
+results directory. Media threads do not wait for that file or its reader. A
+full ring drops new events; the final `log-receipt` reports `log_dropped`.
+Presentation evidence is serialized after the presentation worker joins.
+The opt-in Verify-only SDK diagnostics still flush on the SDK dispatch thread:
+diagnostic mode may perturb timing; not for A/V acceptance. Release excludes it.
+
 The playback writer does not wait for presentation or the session-clock
 mapping. PCM arrival and Pulse writable space pace it. The rate matcher maps
 Pulse's latency-adjusted playhead back to the source reference of the PCM now
 playing. It corrects drift around the median source-to-playout latency from the
-first second of live playback, re-locking after a shed or native restart. It
+first second of live playback. Only a different sink or format can acquire a
+new target; a shed, underrun, same-route restart or timestamp jump cannot.
+The reference consumer stops on sink loss and does not reroute live. It
 uses a 1 ms deadband and 100 ppm per ms beyond it, capped at +/-500 ppm, with
 no integral term and no picture-based delay. When timing or clock mapping is
-unavailable it writes at nominal rate. If the app queue stays above five packets (50 ms)
-for 200 ms of playback, the writer sheds the oldest unsubmitted PCM to the
-two-packet target. A native underrun is neither necessary nor sufficient.
+unavailable it writes at nominal rate. If the next source sample's projected
+playout age (including audio already in Pulse) stays more than 50 ms over the
+target for 200 ms, the writer sheds the oldest unsubmitted PCM back to the
+original deadline. A native underrun is neither necessary nor sufficient.
 The rule applies only within one contiguous live source run, not across source
 gaps, source stops, generation changes or final draining.
 Pulse's existing native queue is untouched. A 5 ms stereo crossfade from the
@@ -388,10 +399,13 @@ clock, picture pacing, protection and acceptance limits are unchanged.
 `live-audio-shed.jsonl` contains one `live-audio-shed` row per cut, and the
 same fields are emitted in the consumer report, including interactive mode.
 Both are deferred until Finish. Each row includes decision `app_us`, source `generation`,
-`shed_frames`, eligible app `queue_frames_before`/`queue_frames_after`, and the
+`requested_shed_frames`, actual `shed_frames`, eligible app
+`queue_frames_before`/`queue_frames_after`, and the
 half-open source reference range `omitted_reference_start_us` to
 `omitted_reference_end_us`. `first_retained_reference_us` identifies where the
-splice resumes. `underflow_app_us` and `underflow_index` (bytes) are present
+splice resumes. The row also reports the pre/post setpoint and projected
+latency, sink queue depth and resampler ratio. `playback.jsonl` retains the
+setpoint at every write. `underflow_app_us` and `underflow_index` (bytes) are present
 only if a Pulse stop was independently confirmed at the cut. `playback_source_audio_frames` and `playback_live_shed_frames`
 are cumulative at the decision. On a healthy, drained run the final totals in
 `result.json` sum to `source_audio_frames`; shed frames are never counted as

@@ -7,6 +7,7 @@
 #include "brave/alloy/guest/media/reference_player.h"
 #include "brave/alloy/guest/media/reference_clipboard.h"
 #include "brave/alloy/guest/media/reference_commands.h"
+#include "brave/alloy/guest/media/reference_event_log.h"
 #include "brave/alloy/guest/media/reference_input.h"
 #include <cairo/cairo.h>
 #include <linux/input-event-codes.h>
@@ -30,7 +31,8 @@
 #include <thread>
 #include <vector>
 namespace {
-std::mutex output_mutex;
+using alloy::reference::ReferenceEventLog;
+ReferenceEventLog* event_log = nullptr;  // Main owns it for the consumer's lifetime.
 std::string Quote(const std::string& text) {
   std::ostringstream out; out << '"';
   for (unsigned char c : text) {
@@ -40,14 +42,15 @@ std::string Quote(const std::string& text) {
   }
   out << '"'; return out.str();
 }
-void Event(const std::string& name, const std::string& fields = {}) {
-  std::lock_guard lock(output_mutex);
-  const auto line = "GUEST_MEDIA_EVENT {\"event\":" + Quote(name) + ",\"thread\":" +
+std::string EventLine(const std::string& name, const std::string& fields = {}) {
+  return "GUEST_MEDIA_EVENT {\"event\":" + Quote(name) + ",\"thread\":" +
       std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())) + fields + "}\n";
-  // Keep the entire frame under stdout's own lock, shared with private
-  // Verify diagnostics. Neither writer interleaves parts of a line.
-  std::fwrite(line.data(), 1, line.size(), stdout);
-  std::fflush(stdout);
+}
+std::string LogDropReceipt(size_t dropped) {
+  return EventLine("log-receipt", ",\"log_dropped\":" + std::to_string(dropped));
+}
+void Event(const std::string& name, const std::string& fields = {}) {
+  event_log->Post(EventLine(name, fields));
 }
 uint64_t Hash(const void* data, size_t bytes) {
   uint64_t hash = 1469598103934665603ULL;
@@ -441,6 +444,10 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
       std::string value; input >> value;
       std::lock_guard lock(mutex_); retain_ = value == "on";
       Event("retaining", ",\"on\":" + std::string(retain_ ? "true" : "false"));
+    } else if (command == "test-stall-live-intake") {
+      unsigned value = 0;
+      if (!ReadNumericOperands(input, value) || !value || !player_.StallLiveIntakeForTest(value))
+        Event("invalid-command");
     } else if (command == "stall-media") {
       std::string value; input >> value;
       { std::lock_guard lock(mutex_); stall_media_ = value == "on"; }
@@ -569,11 +576,13 @@ int main(int argc, char** argv) {
     else return 2;
   }
   if ((node.empty() && !display.empty()) || (display_only && !window)) return 2;
+  ReferenceEventLog log(stdout, 4096, LogDropReceipt);
+  event_log = &log;
   CefRefPtr<Consumer> consumer = new Consumer;
   if (!consumer->Start(developmental, node, display, window, native_timing, display_only)) return 1;
   std::string line;
   while (std::getline(std::cin, line) && consumer->Command(line)) {}
   if (!consumer->Finish()) return 1;
-  Event("finished");
-  return 0;
+  consumer = nullptr;
+  return log.Close(EventLine("finished")) ? 0 : 1;
 }

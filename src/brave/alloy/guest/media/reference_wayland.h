@@ -132,6 +132,8 @@ class WaylandWindow {
   explicit WaylandWindow(WindowGpuRetirements* failed_gpu = nullptr);
   ~WaylandWindow();
   void Wake();
+  // Only after Run has returned and its thread has joined.
+  bool WriteLog();
   bool Run(const std::string& root, Clock clock, Select select, Presented presented,
            Report report, std::function<bool()> stop, std::function<void()> timing_reset = {},
            std::shared_ptr<InteractiveWindow> interactive = {}, Resize resize = {});

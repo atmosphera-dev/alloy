@@ -245,8 +245,7 @@ class ArkRunnerTests(unittest.TestCase):
         client.last_observation = float('inf')
         client.visibility_warning = visibility.LiveWarning()
         event = b'GUEST_MEDIA_EVENT {"event":"closed","reason":"protection-unavailable"}\n'
-        with mock.patch.object(runner.select, 'select', return_value=([client.process.stdout], [], [])), \
-             mock.patch.object(runner.os, 'read', return_value=event):
+        with mock.patch.object(client, 'read_output', return_value=event):
             with self.assertRaisesRegex(runner.RunFailure, 'Protected guest refused startup'):
                 client.pump()
 
@@ -266,7 +265,7 @@ class ArkRunnerTests(unittest.TestCase):
         self.assertNotIn('DISPLAY', env)
         self.assertNotIn(runner.DIAGNOSTIC_ENV, env)
 
-    def test_media_client_separates_diagnostic_frames_even_across_pipe_reads(self):
+    def test_media_client_separates_diagnostic_frames_even_across_file_reads(self):
         record = dict(event='status', render_process_id=77, player_id=12, time_ticks_us=9876,
                       group='PipelineStatus', code=17)
         encoded = runner.DIAGNOSTIC_PREFIX + json.dumps(record).encode() + b'\n'
@@ -279,8 +278,12 @@ class ArkRunnerTests(unittest.TestCase):
             self.assertEqual(launch.call_args.kwargs['env'][runner.DIAGNOSTIC_ENV], '1')
         self.assertNotIn(runner.DIAGNOSTIC_ENV, env)
         ordinary = b'GUEST_MEDIA_EVENT {"event":"finished"}\n'
-        self.assertEqual(client.ingest_output(encoded[:10]), [])
-        self.assertEqual(client.ingest_output(encoded[10:] + ordinary), [dict(event='finished')])
+        path = self.root / 'consumer-stream.log'
+        with path.open('ab') as child:
+            child.write(encoded[:10]); child.flush()
+            self.assertEqual(client.ingest_output(client.read_output(0)), [])
+            child.write(encoded[10:] + ordinary); child.flush()
+        self.assertEqual(client.ingest_output(client.read_output(0)), [dict(event='finished')])
         client.close()
         self.assertEqual((self.root / 'consumer.log').read_bytes(), ordinary)
         self.assertEqual(json.loads((self.root / runner.DIAGNOSTIC_RESULTS).read_text()), record)
@@ -327,6 +330,7 @@ class ArkRunnerTests(unittest.TestCase):
             with mock.patch.object(runner.subprocess, 'Popen') as spawn:
                 client = runner.MediaClient(self.root, self.root, env, ['--wayland-window'], mock.Mock(), pass_fds=fds)
                 stack.callback(client.log.close)
+                stack.callback(client.output.close)
                 self.assertIs(spawn.call_args.kwargs['env'], env)
                 self.assertEqual(spawn.call_args.kwargs['pass_fds'], fds)
             poison = stack.enter_context(socket.socket(socket.AF_UNIX))

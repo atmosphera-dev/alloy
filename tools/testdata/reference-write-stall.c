@@ -83,9 +83,9 @@ int pa_stream_write(pa_stream *stream, const void *pcm, size_t bytes,
                     pa_free_cb_t free_cb, int64_t offset, pa_seek_mode_t seek) {
   int (*real)(pa_stream *, const void *, size_t, pa_free_cb_t, int64_t, pa_seek_mode_t) =
       dlsym(RTLD_NEXT, "pa_stream_write");
-  // Packet identity survives partial native writes. This float value is used
-  // exclusively by the fixture's twelfth source packet.
-  const bool inject = !stalled && contains_marker(pcm, bytes, 12);
+  // Packet identity survives partial native writes. The long stall must hit
+  // after the controller has acquired its initial one-second target.
+  const bool inject = !stalled && contains_marker(pcm, bytes, long_stall ? 125 : 12);
   if (jitter && !jitter_replayed && inject) {
     jitter_replayed = true;
     jitter_replaying = true;

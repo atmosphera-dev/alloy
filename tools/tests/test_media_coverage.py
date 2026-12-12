@@ -259,9 +259,10 @@ class CoverageTests(unittest.TestCase):
 
             def readable(*_):
                 if mock.call('quit') in client.send.call_args_list:
-                    return [client.process.stdout], [], []
+                    return b''.join(b'GUEST_MEDIA_EVENT ' + json.dumps(event).encode() + b'\n'
+                                    for event in (loss, finished))
                 clock[0] = 60
-                return [], [], []
+                return b''
 
             tracker = mock.Mock()
             tracker.finish.return_value = dict(passed=True, leftovers=[])
@@ -279,9 +280,7 @@ class CoverageTests(unittest.TestCase):
                  mock.patch.object(runner.time, 'monotonic', side_effect=lambda: clock[0]), \
                  mock.patch.object(runner.time, 'monotonic_ns', side_effect=lambda: clock[0] * 1_000_000_000), \
                  mock.patch.object(runner, 'wall_time', side_effect=lambda: clock[0]), \
-                 mock.patch.object(runner.select, 'select', side_effect=readable), \
-                 mock.patch.object(runner.os, 'read', side_effect=[b''.join(
-                     b'GUEST_MEDIA_EVENT ' + json.dumps(event).encode() + b'\n' for event in (loss, finished))]):
+                 mock.patch.object(client, 'read_output', side_effect=readable):
                 result = runner.run_stage(root, results, 'test', 1, dict(), mock.Mock(), wall_deadline=120)
             self.assertNotIn('error', result)
             self.assertEqual(result['collection']['output_unavailable']['detail'], 'route lost')

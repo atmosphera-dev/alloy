@@ -123,7 +123,7 @@ void SendAtSourcePace(alloy::reference::Player& player, uint64_t reference,
   for (unsigned i = 0; i < packets; ++i) {
     const auto at = reference + i * 10000;
     std::this_thread::sleep_until(std::chrono::steady_clock::time_point(std::chrono::microseconds(at)));
-    if ((throttle && i == 10) || (!throttle && (i == 124 || i == 134 || i == 144))) {
+    if ((throttle && i == 10) || (!throttle && (i == 244 || i == 254 || i == 264))) {
       alloy::reference::Picture picture;
       picture.frame = new FixturePicture(at, throttle);
       player.Picture(picture);
@@ -155,7 +155,7 @@ int main(int argc,char** argv) {
   } else if (jitter) {
     SendWithJitter(player, reference - 30000, wait);
   } else if (long_stall || throttle) {
-    SendAtSourcePace(player, reference, long_stall ? 150 : 100,
+    SendAtSourcePace(player, reference, long_stall ? 270 : 100,
                      throttle ? &presentation_gate : nullptr);
   } else {
     // Within the unchanged recorder credits; all PCM is ready before a log stall.

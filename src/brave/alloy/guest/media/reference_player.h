@@ -44,6 +44,7 @@ class Player {
   void Clock(int64_t offset, uint64_t uncertainty, uint64_t generation);
   void SourceState(const std::string& state);
   void RecorderDelay(unsigned milliseconds);
+  bool StallLiveIntakeForTest(unsigned milliseconds);
   bool Finish();
   // The reference consumer calls this after OnClosed and Finish, also when
   // Start failed and destroyed its renderer before the close barrier.

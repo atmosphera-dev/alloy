@@ -405,14 +405,20 @@ class MediaClient:
         self.log = (evidence / 'consumer.log').open('xb')
         self.diagnostics = None
         self.diagnostic_records = 0
+        self.output = None
         try:
             if media_diagnostics:
                 self.diagnostics = (evidence / DIAGNOSTIC_RESULTS).open('xt', encoding='utf-8', buffering=1)
                 env = dict(env, **{DIAGNOSTIC_ENV: '1'})
-            self.process = subprocess.Popen([str(runtime / 'alloy_guest_media_consumer'), *arguments],
-                cwd=evidence, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                start_new_session=True, pass_fds=pass_fds)
+            stream = evidence / 'consumer-stream.log'
+            with stream.open('xb') as sink:
+                self.output = stream.open('rb', buffering=0)
+                self.process = subprocess.Popen([str(runtime / 'alloy_guest_media_consumer'), *arguments],
+                    cwd=evidence, env=env, stdin=subprocess.PIPE, stdout=sink, stderr=subprocess.STDOUT,
+                    start_new_session=True, pass_fds=pass_fds)
         except BaseException:
+            if self.output is not None:
+                self.output.close()
             if self.diagnostics:
                 self.diagnostics.close()
             self.log.close()
@@ -447,9 +453,8 @@ class MediaClient:
         if time.monotonic() - self.last_observation >= .5:
             self.scratch.observe()
             self.last_observation = time.monotonic()
-        if select.select([self.process.stdout], [], [], timeout)[0]:
-            data = os.read(self.process.stdout.fileno(), 262144)
-            require(bool(data), f'Reference app stopped (status {self.process.poll()}). Protected startup or playback failed; see consumer.log.')
+        data = self.read_output(timeout)
+        if data:
             for event in self.ingest_output(data):
                 if event['event'] == 'output-unavailable':
                     self.events.append(event)
@@ -467,6 +472,21 @@ class MediaClient:
                     self.coverage.observe(event)
         if self.visibility_warning:
             self.visibility_warning.check(time.monotonic_ns() // 1000)
+
+    def read_output(self, timeout):
+        deadline = time.monotonic() + timeout
+        while not (data := self.output.read(262144)):
+            status = self.process.poll()
+            if status is not None:
+                # A child may have flushed its last frames between read and poll.
+                data = self.output.read(262144)
+                require(bool(data), f'Reference app stopped (status {status}). Protected startup or playback failed; see consumer.log.')
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(.01, remaining))
+        return data
 
     def wait(self, kind, predicate=lambda _: True, after=0, timeout=60, *, allow_output_loss=False):
         deadline = time.monotonic() + timeout
@@ -496,19 +516,9 @@ class MediaClient:
         self.wait('finished', timeout=240, allow_output_loss=allow_output_loss)
         require(self.process.wait(timeout=30) == 0, 'Reference app failed during close.')
 
-    def drain_diagnostics_on_close(self, deadline):
-        # Ctrl-C and failure also ask the app to quit. Keep reading while the
-        # client drains the control lane; waiting alone can fill its stdout.
-        while (remaining := deadline - time.monotonic()) > 0:
-            if not select.select([self.process.stdout], [], [], remaining)[0]:
-                break
-            data = os.read(self.process.stdout.fileno(), 262144)
-            if not data:
-                break
-            self.ingest_output(data)
-
     def close(self):
         diagnostics = getattr(self, 'diagnostics', None)
+        output = getattr(self, 'output', None)
         try:
             if self.process.poll() is None:
                 try:
@@ -516,16 +526,16 @@ class MediaClient:
                 except OSError:
                     pass  # stdin may have closed before the process exited.
                 try:
-                    timeout = 15
-                    if diagnostics:
-                        deadline = time.monotonic() + timeout
-                        self.drain_diagnostics_on_close(deadline)
-                        timeout = max(0, deadline - time.monotonic())
-                    self.process.wait(timeout=timeout)
+                    self.process.wait(timeout=15)
                 except subprocess.TimeoutExpired:
                     self.process.kill()
                     self.process.wait(timeout=10)
+            if output is not None:
+                while data := output.read(262144):
+                    self.ingest_output(data)
         finally:
+            if output is not None:
+                output.close()
             if getattr(self, 'buffer', b'') and not self.buffer.startswith(DIAGNOSTIC_PREFIX):
                 self.log.write(self.buffer)
             self.log.close()

@@ -11,48 +11,91 @@
 #include <deque>
 #include <optional>
 #include <span>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace alloy::reference {
 
-inline constexpr size_t kLiveAudioTargetFrames = 2 * 480;
+inline constexpr double kLiveAudioFramesPerUs = .048;
 
-// Only app-queued PCM counts. Time spent blocked without submitting PCM does
-// not count toward sustained backlog. Observe each write boundary, including
-// both ends of a blocked write, and restart at source discontinuities.
+// Use wall time between over-limit write observations, not the number of
+// frames accepted by the device (which can accept a burst without playing it).
 class LiveAudioBacklog {
  public:
-  void Reset() { *this = {}; }
+  struct Cut {
+    size_t requested_frames;
+    size_t frames;
+  };
 
-  size_t Excess(size_t ready_frames, size_t last_written_frames) {
-    if (ready_frames <= kLiveAudioTargetFrames + 3 * 480) {
+  void Reset() { over_since_.reset(); }
+
+  static double ProjectedLatency(uint64_t app_us, int64_t session_offset_us,
+                                 int64_t device_latency_us, uint64_t next_source_us) {
+    // The next write follows audio already in Pulse. Negative latency means
+    // the device has caught up: new audio cannot play before this observation.
+    return static_cast<double>(static_cast<__int128>(app_us) + session_offset_us +
+        std::max<int64_t>(0, device_latency_us) - next_source_us);
+  }
+
+  std::optional<Cut> Excess(uint64_t app_us, std::optional<double> setpoint_us,
+                           double projected_us, size_t contiguous_frames) {
+    if (!setpoint_us || projected_us <= *setpoint_us + 50'000) {
       Reset();
-      return 0;
+      return std::nullopt;
     }
-    if (over_limit_) over_limit_frames_ += last_written_frames;
-    over_limit_ = true;
-    if (over_limit_frames_ < 200 * 48) return 0;
+    if (!over_since_) over_since_ = app_us;
+    if (app_us - *over_since_ < 200'000 || contiguous_frames < 2) return std::nullopt;
+    const auto requested = static_cast<size_t>(
+        std::ceil((projected_us - *setpoint_us) * kLiveAudioFramesPerUs));
+    // Keep at least one sample for the splice. Never cut across a source
+    // boundary or wait for Pulse to drain when the exact deadline is out of reach.
     Reset();
-    return ready_frames - kLiveAudioTargetFrames;
+    return Cut{requested, std::min(requested, contiguous_frames - 1)};
   }
 
  private:
-  bool over_limit_ = false;
-  size_t over_limit_frames_ = 0;
+  std::optional<uint64_t> over_since_;
 };
 
 // Playback-worker state only. The adjusted native playhead identifies the
 // source PCM actually playing; queue depth and picture timing are not inputs.
 class LiveAudioRate {
  public:
-  static constexpr double kFramesPerUs = .048;
-  void Reset() { *this = {}; }
+  static constexpr double kFramesPerUs = kLiveAudioFramesPerUs;
+  struct Route {
+    std::string sink;
+    uint32_t sample_rate;
+    uint8_t channels;
+    int sample_format;
+    bool operator==(const Route&) const = default;
+  };
 
-  void Relock() {
-    started_at_.reset();
-    last_playhead_.reset();
+  bool SetRoute(Route route) {
+    if (route_ == route) return false;
+    route_ = std::move(route);
     setpoint_us_.reset();
-    startup_.clear();
+    ResetSource();
+    return true;
+  }
+
+  std::optional<double> setpoint_us() const { return setpoint_us_; }
+
+  void ResetSource() {
+    submitted_.clear();
+    phase_ = 0;
+    tail_ = {};
+    ResetPlayhead();
+  }
+
+  void ResetPlayhead() {
+    last_playhead_.reset();
+    // If the initial lock has not happened, no partial window can represent
+    // a full second of stable playback. An established target is immutable.
+    if (!setpoint_us_) {
+      started_at_.reset();
+      startup_.clear();
+    }
   }
 
   double MatchPlayout(double playhead, uint64_t app_us, int64_t session_offset_us) {
@@ -61,12 +104,12 @@ class LiveAudioRate {
     if (!source_us) return 1;
     last_playhead_ = playhead;
     const double latency_us = static_cast<double>(static_cast<__int128>(app_us) + session_offset_us) - *source_us;
-    if (!started_at_) started_at_ = app_us;
-    if (app_us - *started_at_ < 1'000'000) {
-      startup_.push_back(latency_us);
-      return 1;
-    }
     if (!setpoint_us_) {
+      if (!started_at_) started_at_ = app_us;
+      if (app_us - *started_at_ < 1'000'000) {
+        startup_.push_back(latency_us);
+        return 1;
+      }
       std::sort(startup_.begin(), startup_.end());
       const size_t middle = startup_.size() / 2;
       setpoint_us_ = (startup_[middle] + startup_[(startup_.size() - 1) / 2]) / 2;
@@ -117,7 +160,7 @@ class LiveAudioRate {
     if (!output_frames) return;
     if (!submitted_.empty() && output_start < submitted_.back().end) {
       submitted_.clear();
-      Relock();
+      ResetPlayhead();
     }
     // Bound history even if the native clock does not advance or timing is
     // unavailable. Missing write indices leave unmapped holes, not estimates.
@@ -137,6 +180,7 @@ class LiveAudioRate {
 
   struct Span { int64_t start, end; double source_us, step; };
   std::deque<Span> submitted_;
+  std::optional<Route> route_;
   std::vector<double> startup_;
   std::optional<uint64_t> started_at_;
   std::optional<double> last_playhead_, setpoint_us_;

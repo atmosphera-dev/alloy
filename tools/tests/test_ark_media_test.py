@@ -21,8 +21,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ark_media_test as runner
 from package_ark_media_test import ark_fixture
 from guest_test_support.media import client as private_client
-from guest_test_support.media import analyze, numbered_av, visibility
+from guest_test_support.media import analyze, numbered_av, receipts, visibility
 from guest_test_support import desktop_isolation
+from test_media_receipts import write_receipts
 
 
 class ArkRunnerTests(unittest.TestCase):
@@ -249,6 +250,53 @@ class ArkRunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(runner.RunFailure, 'Protected guest refused startup'):
                 client.pump()
 
+    def test_live_receipts_ignore_diagnostics_and_recheck_after_exit(self):
+        path = self.root / receipts.NAME
+        diagnostic = (b'GUEST_MEDIA_EVENT {broken}\n'
+                      b'GUEST_MEDIA_EVENT {"event":"output-unavailable","app_us":1}\n'
+                      b'GUEST_MEDIA_EVENT {"event":"finished"}\n' + runner.DIAGNOSTIC_PREFIX + b'not json\n')
+        pcm = dict(event='pcm', frames=480)
+        finished = dict(event='finished', ok=True)
+        with mock.patch.object(runner.subprocess, 'Popen') as launch:
+            launch.return_value.poll.return_value = None
+            client = runner.MediaClient(self.root, self.root, {}, [], mock.Mock(), receipt_capacity=2)
+        self.addCleanup(client.close)
+        launch.return_value.poll.return_value = 0
+        with (self.root / 'consumer-stream.log').open('ab') as sink:
+            sink.write(diagnostic)
+        launch.return_value.poll.return_value = None
+        client.pump(0)
+        self.assertEqual(client.events, [])
+        self.assertEqual((self.root / 'consumer.log').read_bytes(), diagnostic)
+        write_receipts(path, [pcm, finished])
+        client.pump(0)  # Stdout remains quiet while the mapping advances.
+        self.assertEqual(client.events, [pcm, finished])
+
+        def exit_and_damage(timeout):
+            with path.open('r+b') as output:
+                output.seek(80)
+                output.write(b'[')
+            return 0
+
+        launch.return_value.poll.return_value = None
+        launch.return_value.wait.side_effect = exit_and_damage
+        with self.assertRaisesRegex(receipts.ReceiptError, 'checksum'):
+            client.finish()
+        launch.return_value.poll.return_value = 0
+
+    def test_monitor_receipts_must_cover_captured_pcm(self):
+        route = dict(event='monitor-route', mode='sink-input-on-selected-sink', sink_name=self.sink()['name'],
+                     sink_input=5, sink_index=self.sink()['index'], monitor_source_index=9)
+        row = dict(route, event='monitor-sample', first_sample=0, frames=2, timing_valid=False)
+        (self.root / 'monitor.f32').write_bytes(bytes(24))
+        for timing in ([], [row], [dict(row, first_sample=1, frames=3)]):
+            with self.subTest(timing=timing):
+                path = self.root / receipts.NAME
+                write_receipts(path, [route, *timing, dict(event='finished')])
+                with self.assertRaisesRegex(receipts.ReceiptError, 'Monitor timing grading receipts'):
+                    runner.monitor_measurement(self.root, dict(sink=self.sink()), analyze,
+                                               evidence=receipts.validate(path))
+
     def test_private_disk_paths_preserve_existing_wayland_and_audio_sockets(self):
         hardware = dict(audio_server='unix:/run/user/1000/pulse/native', sink=self.sink(),
                         wayland_display='desktop', xdg_runtime_dir='/run/user/1000')
@@ -423,6 +471,9 @@ print('OWNED_DESCENDANTS_REAPED')
             fake_client.wait.return_value = dict(protection='data-writes-denied', media=True, gpu_pictures=False)
             fake_client.process.pid = 123
             fake_client.events = []
+            path = results / receipts.NAME
+            write_receipts(path, [dict(event='finished')])
+            fake_client.finish.return_value = receipts.validate(path)
             fake_client.pump.side_effect = lambda _: clock.__setitem__(0, clock[0] + 20)
             isolated = mode.startswith('isolation')
             hardware = dict(wayland_socket='/run/user/1000/desktop')
@@ -708,7 +759,7 @@ print('OWNED_DESCENDANTS_REAPED')
                 data['recording']['av'][key] = value
                 self.assertEqual(runner.check_status(runner.gate_checks(**data)), 'PASS')
 
-    def assess_live_cues(self, *, missing_time=None):
+    def assess_live_cues(self, *, missing_time=None, with_receipts=False):
         app = self.root / 'app'
         app.mkdir()
         state = dict(self.gate_values()['state'], audio_base_us=0, audio_frames=13*48000,
@@ -735,10 +786,13 @@ print('OWNED_DESCENDANTS_REAPED')
                                  identity_missing=True))
             pictures.sort(key=lambda row: row['app_us'])
         (app / 'presented.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in pictures))
-        (app / 'monitor.jsonl').write_text(json.dumps(dict(first_app_us=1_000_000, first_sample=0, frames=13*48000)))
+        monitor = dict(first_app_us=1_000_000, first_sample=0, frames=13*48000)
+        (app / 'monitor.jsonl').write_text(json.dumps(monitor))
         (app / 'recorded.jsonl').touch()
         (app / 'monitor.f32').write_bytes(pcm.tobytes())
         events = [dict(event='frame', numbered=True, number=750), dict(event='pcm', frames=480)]
+        if with_receipts:
+            self.write_assessment_receipts(state, events, [dict(number=750)], pictures, [monitor])
         collection = dict(valid_intervals=intervals, valid_seconds=12.5 if missing_time else 13,
                           input_valid_intervals=[], end_app_us=14_000_000)
         # Both recorded endpoints omit cue 4: the remaining matches do not
@@ -755,7 +809,7 @@ print('OWNED_DESCENDANTS_REAPED')
             return runner.assessment(self.root, events, 8, analyze, dict(valid=True), collection)
 
     def test_assessment_grades_a_621ms_matching_cue_as_failure(self):
-        result = self.assess_live_cues()
+        result = self.assess_live_cues(with_receipts=True)
         self.assertEqual(result['live_av']['cue_ids'], [3, 4, 5])
         self.assertAlmostEqual(result['live_av']['max_abs_offset_us'], 621_000)
         self.assertIs(result['checks']['live_av'], False)
@@ -763,9 +817,15 @@ print('OWNED_DESCENDANTS_REAPED')
         self.assertEqual([cue for cue, _ in result['live_av_cues']['flash_cues']], list(range(6)))
         self.assertEqual([cue for cue, _ in result['live_av_cues']['beep_cues']], list(range(6)))
 
+    def test_assessment_is_invalid_when_grading_receipts_are_missing(self):
+        result = self.assess_live_cues()
+        self.assertEqual(result['status'], 'INVALID')
+        self.assertIn('receipt', result['invalid_reason'])
+        self.assertIsNone(result['checks']['audio_preserved'])
+
     def test_assessment_reports_missing_identity_just_after_invalid_interval(self):
         missing_time = 6_750_001
-        result = self.assess_live_cues(missing_time=missing_time)
+        result = self.assess_live_cues(missing_time=missing_time, with_receipts=True)
         self.assertEqual(result['live_av']['cue_ids'], [3, 4, 5])
         self.assertIs(result['checks']['live_av'], False)
         self.assertEqual(result['identity_missing_count'], 1)
@@ -870,6 +930,28 @@ print('OWNED_DESCENDANTS_REAPED')
                             runner.interactive_session(self.root, self.root, '', False, {})
                 self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
 
+    def write_assessment_receipts(self, state, events, recordings, pictures=(), monitor=()):
+        write_receipts(self.root / receipts.NAME, [
+            *events, dict(state, event='player-result'),
+            dict(event='pcm-submission', source_frames=state['playback_source_audio_frames']),
+            *(dict(row, event='recorded-picture') for row in recordings),
+            *(dict(row, event='presented-picture') for row in pictures),
+            *(dict(row, event='monitor-sample') for row in monitor),
+            dict(event='finished', ok=True)])
+
+    def test_semantically_missing_receipts_are_invalid_before_grading(self):
+        state = dict(self.gate_values()['state'], video_frames=1)
+        pcm = dict(event='pcm', frames=480)
+        rows = [pcm, dict(event='recorded-picture', number=300), dict(event='pcm-submission', source_frames=480)]
+        for i, message in enumerate(('PCM grading receipts', 'Encoded-picture', 'pcm-submission')):
+            with self.subTest(message=message):
+                write_receipts(self.root / receipts.NAME, rows[:i] + rows[i+1:] + [
+                    dict(state, event='player-result'), dict(event='finished', ok=True)])
+                result = runner.assessment(self.root, rows, 1, analyze, {'valid': True})
+                self.assertEqual(result['status'], 'INVALID')
+                self.assertIn(message, result['receipt_error'])
+                self.assertIsNone(result['checks']['audio_preserved'])
+
     def assess_numbered_frames(self, *, decode_error=None):
         app = self.root / 'app'
         app.mkdir()
@@ -884,6 +966,7 @@ print('OWNED_DESCENDANTS_REAPED')
         # Duplicates and unnumbered pictures do not contribute to delivery.
         events.extend([dict(event='frame', numbered=True, number=300, gpu=False),
                        dict(event='frame', numbered=False, number=299, gpu=True)])
+        self.write_assessment_receipts(state, events, [dict(number=n) for n in range(300, 361)])
         raw = b''.join(n.to_bytes(2, 'little') + bytes(254) for n in range(300, 361))
         decoder = mock.Mock(stdout=io.BytesIO(raw))
         decoder.wait.return_value = 0

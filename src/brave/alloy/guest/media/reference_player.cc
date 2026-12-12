@@ -152,9 +152,10 @@ class Player::State {
   explicit State(WindowGpuRetirements* failed_gpu) : window_(failed_gpu) {}
   bool Start(std::string root, std::function<uint64_t()> clock, Report report,
              bool wayland_window, Timing timing, std::shared_ptr<InteractiveWindow> interactive,
-             WaylandWindow::Resize resize, bool display_only) {
+             WaylandWindow::Resize resize, bool display_only, Report receipt) {
     if (started_ || (display_only && (!wayland_window || interactive)) || !CreateOutputDirectory(root)) return false;
     root_ = std::move(root); now_ = std::move(clock); report_ = std::move(report);
+    receipt_ = std::move(receipt);
     timing_ = std::move(timing);
     wayland_window_ = wayland_window;
     interactive_ = std::move(interactive);
@@ -243,6 +244,11 @@ class Player::State {
       // These are the reference app's recorder credits, not an engine quota.
       // The remaining negotiated slots keep presentation independent of a slow encoder.
       auto slot = admission.record ? record_frames_.Reserve() : nullptr;
+      if (receipt_ && !display_only_ && !interactive_)
+        receipt_("recorder-admission", ",\"kind\":\"video\",\"sequence\":" +
+            std::to_string(picture.frame->GetSequence()) + ",\"reference_us\":" +
+            std::to_string(picture.GetReferenceTimeUs()) + ",\"app_us\":" +
+            std::to_string(ready->ready_app_us) + ",\"admitted\":" + (slot ? "true" : "false"));
       if (admission.readback) readback_frames_.push_back({std::move(ready), std::move(slot)});
       else if (slot) record_frames_.Complete(slot, std::move(ready));
     }
@@ -268,6 +274,10 @@ class Player::State {
       if (!interactive_ && !display_only_) {
         if (record_audio_.size() < 32) record_audio_.push_back(packet);
         else { ++audio_gaps_; gap = true; }
+        if (receipt_) receipt_("recorder-admission", ",\"kind\":\"audio\",\"sequence\":" +
+            std::to_string(packet->GetSequence()) + ",\"generation\":" +
+            std::to_string(packet->GetGeneration()) + ",\"app_us\":" + std::to_string(arrival_us) +
+            ",\"frames\":" + std::to_string(packet->GetFrames()) + ",\"admitted\":" + (gap ? "false" : "true"));
       }
     }
     if (gap) report_("recorder-gap", ",\"kind\":\"audio\"");
@@ -324,17 +334,9 @@ class Player::State {
     WritePlaybackObservations();
     WriteAudioObservations();
     WriteLiveAudioSheds();
-    for (const auto& observation : native_presentations_) {
-      if (observation.picture.identity_fields && observation.picture.identity_fields().empty())
-        Fail("missing-presented-picture-identity");
-      const auto& feedback = observation.feedback;
-      presented_ << "{\"tick\":" << feedback.commit << ",\"commit\":" << feedback.commit
-          << ",\"app_us\":" << feedback.app_us << ",\"presentation_raw_ns\":" << feedback.raw_ns
-          << ",\"refresh_ns\":" << feedback.refresh_ns << ",\"presentation_flags\":" << feedback.flags
-          << ",\"mapping_uncertainty_us\":" << feedback.mapping_uncertainty_us
-          << ",\"picture_latency_us\":" << observation.latency << ",\"audio_delay_us\":0"
-          << observation.picture.Fields() << "}\n";
-    }
+    PublishNativePresentations(true);
+    for (const auto& observation : native_presentations_)
+      presented_ << '{' << NativePresentationFields(observation, observation.picture.Fields()).substr(1) << "}\n";
     native_presentations_.clear();
     WriteVirtualPresentations();
     const bool encoded = !display_only_ && FinishVideoEncoding();
@@ -350,8 +352,8 @@ class Player::State {
       muxed = Wait(Spawn(RecordingMuxArguments(root_, video_base_, audio_admission_base_),
                          -1, root_ + "/muxer.log"));
     }
-    std::ofstream result(root_ + "/result.json");
-    result << "{\"encoded\":" << (encoded ? "true" : "false") << ",\"muxed\":" << (muxed ? "true" : "false")
+    std::ostringstream result;
+    result << ",\"encoded\":" << (encoded ? "true" : "false") << ",\"muxed\":" << (muxed ? "true" : "false")
            << ",\"audio_frames\":" << audio_samples_ << ",\"video_frames\":" << video_frames_
            << ",\"video_gaps\":" << video_gaps_ << ",\"audio_gaps\":" << audio_gaps_
            << ",\"audio_base_us\":" << audio_base_ << ",\"presentation_delay_us\":0"
@@ -368,7 +370,10 @@ class Player::State {
               << ",\"display_retired_pictures\":" << display_retired_pictures_
               << ",\"readback_peak_in_flight\":" << readback_peak_in_flight_
             << ",\"output_lost\":" << (output_lost_ ? "true" : "false")
-           << ",\"failed\":" << (failed_ ? "true" : "false") << "}\n";
+           << ",\"failed\":" << (failed_ ? "true" : "false");
+    const auto fields = result.str();
+    if (receipt_) receipt_("player-result", fields);
+    std::ofstream(root_ + "/result.json") << '{' << fields.substr(1) << "}\n";
     started_ = false;
     return (display_only_ ? !output_lost_ : encoded && muxed) && !failed_;
   }
@@ -390,12 +395,29 @@ class Player::State {
     const char* selected = getenv("PULSE_SINK");
     return selected && *selected ? selected : "alloy_app";
   }
+  static std::string AudioObservationFields(const AudioDevice::Observation& value, const char* channel) {
+    const char* status = value.status == AudioDevice::Status::kReady ? "ready" :
+        value.status == AudioDevice::Status::kTimingUnavailable ? "timing-unavailable" :
+        value.status == AudioDevice::Status::kOutputGone ? "output-gone" : "failure";
+    std::ostringstream fields;
+    fields << ",\"channel\":\"" << channel << "\",\"status\":\"" << status << "\",\"app_us\":" << value.app_us
+        << ",\"operation\":\"" << value.operation << "\",\"error\":" << value.error
+        << ",\"context_state\":" << value.context_state << ",\"stream_state\":" << value.stream_state
+        << ",\"device\":" << value.device << ",\"suspended\":" << value.suspended
+        << ",\"read_corrupt\":" << (value.read_corrupt ? "true" : "false")
+        << ",\"write_corrupt\":" << (value.write_corrupt ? "true" : "false");
+    return fields.str();
+  }
   bool AudioObservation(const AudioDevice::Observation& value, bool monitor) {
     auto& observations = monitor ? monitor_clock_ : playback_clock_;
     auto& previous = monitor ? last_monitor_clock_ : last_playback_clock_;
     if (!interactive_ && value.status != previous.status) {
-      if (previous.app_us && previous.status == AudioDevice::Status::kReady) observations.push_back(previous);
-      observations.push_back(value);
+      auto emit = [&](const AudioDevice::Observation& row) {
+        if (receipt_) receipt_("audio-observation", AudioObservationFields(row, monitor ? "monitor" : "playback"));
+        observations.push_back(row);
+      };
+      if (previous.app_us && previous.status == AudioDevice::Status::kReady) emit(previous);
+      emit(value);
     }
     previous = value;
     if (value.status == AudioDevice::Status::kOutputGone) {
@@ -418,17 +440,8 @@ class Player::State {
   void WriteAudioObservations() {
     std::ofstream log(root_ + "/audio-observations.jsonl");
     auto write = [&](const auto& observations, const char* channel) {
-      for (const auto& value : observations) {
-        const char* status = value.status == AudioDevice::Status::kReady ? "ready" :
-            value.status == AudioDevice::Status::kTimingUnavailable ? "timing-unavailable" :
-            value.status == AudioDevice::Status::kOutputGone ? "output-gone" : "failure";
-        log << "{\"channel\":\"" << channel << "\",\"status\":\"" << status << "\",\"app_us\":" << value.app_us
-            << ",\"operation\":\"" << value.operation << "\",\"error\":" << value.error
-            << ",\"context_state\":" << value.context_state << ",\"stream_state\":" << value.stream_state
-            << ",\"device\":" << value.device << ",\"suspended\":" << value.suspended
-            << ",\"read_corrupt\":" << (value.read_corrupt ? "true" : "false")
-            << ",\"write_corrupt\":" << (value.write_corrupt ? "true" : "false") << "}\n";
-      }
+      for (const auto& value : observations)
+        log << '{' << AudioObservationFields(value, channel).substr(1) << "}\n";
     };
     write(playback_clock_, "playback"); write(monitor_clock_, "monitor");
     log.close();
@@ -464,6 +477,10 @@ class Player::State {
     }
     const auto retained = AudioFrameReference(play_audio_.front().packet->GetReferenceTimeUs(), remaining);
     playback_live_shed_frames_ += cut.frames;
+    if (receipt_) receipt_("playback-shed", ",\"app_us\":" + std::to_string(timing.app_us) +
+        ",\"generation\":" + std::to_string(generation) + ",\"omitted_reference_start_us\":" +
+        std::to_string(start) + ",\"first_retained_reference_us\":" + std::to_string(retained) +
+        ",\"shed_frames\":" + std::to_string(cut.frames));
     live_audio_sheds_.push_back({{}, timing.app_us, generation, cut.requested_frames, cut.frames,
          depth, depth - cut.frames,
          start, end, retained,
@@ -627,7 +644,13 @@ class Player::State {
       const auto write_started = now_();
       size_t submitted = 0;
       const bool written = device->Write(pcm, count * sizeof(float), live, &submitted);
-      if (packet) playback_source_audio_frames_ += source_frames * submitted / (count * sizeof(float));
+      const size_t submitted_source = packet ? source_frames * submitted / (count * sizeof(float)) : 0;
+      playback_source_audio_frames_ += submitted_source;
+      if (receipt_ && submitted) receipt_("pcm-submission", ",\"app_us\":" + std::to_string(now_()) +
+          ",\"generation\":" + std::to_string(generation) + ",\"reference_us\":" + std::to_string(reference) +
+          ",\"sequence\":" + std::to_string(packet ? packet->GetSequence() : 0) +
+          ",\"source_frames\":" + std::to_string(submitted_source) +
+          ",\"device_frames\":" + std::to_string(submitted / (2 * sizeof(float))));
       if (!written) {
         if (AudioObservation(device->Health(now_, "write"), false)) Fail("audio-write");
         break;
@@ -732,12 +755,19 @@ class Player::State {
     if (!route || !device.OpenMonitor(getenv("PULSE_SERVER"), *route)) {
       Fail("sink-input-monitor-open"); return;
     }
-    const auto identity = ",\"sink_input\":" + std::to_string(route->sink_input) +
+    const auto indices = ",\"sink_input\":" + std::to_string(route->sink_input) +
         ",\"sink_index\":" + std::to_string(route->sink) +
-        ",\"monitor_source_index\":" + std::to_string(route->monitor_source) +
-        ",\"sink_name\":\"" + route->sink_name + "\",\"monitor_source_name\":\"" + route->monitor_name + "\"";
-    std::ofstream(root_ + "/monitor-route.json") << "{\"mode\":\"sink-input-on-selected-sink\"" << identity << "}\n";
+        ",\"monitor_source_index\":" + std::to_string(route->monitor_source);
+    const auto names = ",\"sink_name\":\"" + route->sink_name + "\",\"monitor_source_name\":\"" + route->monitor_name + "\"";
+    const auto identity = indices + names;
+    const std::string mode = ",\"mode\":\"sink-input-on-selected-sink\"";
+    if (receipt_) receipt_("monitor-route", mode + identity);
+    std::ofstream(root_ + "/monitor-route.json") << '{' << mode.substr(1) << identity << "}\n";
     report_("audio-monitor", identity);
+    auto emit = [&](const std::string& fields) {
+      if (receipt_) receipt_("monitor-sample", fields + indices);
+      monitor_ << '{' << fields.substr(1) << identity << "}\n";
+    };
     { std::lock_guard lock(mutex_); monitor_prepared_ = true; }
     cv_.notify_all();
     uint64_t position = 0;
@@ -749,9 +779,9 @@ class Player::State {
       }
       if (capture.observation.app_us && !AudioObservation(capture.observation, true)) break;
       if (capture.missing_frames) {
-        monitor_ << "{\"first_sample\":" << position << ",\"first_app_us\":null,\"timing_valid\":false,\"frames\":0"
-            << ",\"missing_frames\":" << capture.missing_frames << ",\"app_us\":" << capture.observation.app_us
-            << identity << "}\n";
+        emit(",\"first_sample\":" + std::to_string(position) + ",\"first_app_us\":null,\"timing_valid\":false,\"frames\":0"
+            ",\"missing_frames\":" + std::to_string(capture.missing_frames) + ",\"app_us\":" +
+            std::to_string(capture.observation.app_us));
         if (!monitor_) { Fail("monitor-evidence-write"); break; }
       }
       if (capture.samples.empty()) {
@@ -763,14 +793,16 @@ class Player::State {
       const auto t = capture.timing.value_or(AudioDevice::Timing{});
       auto measured = [&capture](auto value) { return capture.timing ? std::to_string(value) : "null"; };
       monitor_pcm_.write(reinterpret_cast<const char*>(capture.samples.data()), capture.samples.size() * sizeof(float));
-      monitor_ << "{\"first_sample\":" << position << ",\"first_app_us\":" << measured(capture.first_app_us)
+      std::ostringstream fields;
+      fields << ",\"first_sample\":" << position << ",\"first_app_us\":" << measured(capture.first_app_us)
           << ",\"timing_valid\":" << (capture.timing ? "true" : "false")
           << ",\"frames\":" << capture.samples.size() / 2 << ",\"app_us\":" << capture.observation.app_us
           << ",\"latency_us\":" << measured(t.reported_latency_us) << ",\"position_us\":" << measured(t.position_us)
           << ",\"raw_latency_us\":" << measured(t.raw_latency_us) << ",\"sink_us\":" << measured(t.sink_us)
           << ",\"source_us\":" << measured(t.source_us) << ",\"transport_us\":" << measured(t.transport_us)
           << ",\"read_index\":" << measured(t.read_index) << ",\"write_index\":" << measured(t.write_index)
-          << ",\"playing\":" << (capture.timing ? (t.playing ? "true" : "false") : "null") << identity << "}\n";
+          << ",\"playing\":" << (capture.timing ? (t.playing ? "true" : "false") : "null");
+      emit(fields.str());
       if (!monitor_pcm_ || !monitor_) { Fail("monitor-evidence-write"); break; }
       position += capture.samples.size() / 2;
     }
@@ -808,22 +840,56 @@ class Player::State {
         cv_.notify_all();
         virtual_presentations_.push_back({tick, at, front->GetReferenceTimeUs(), front->ready_app_us,
             latency, front->GetDocumentId(), front->GetGeneration(), Inspect(*front)});
+        if (receipt_) receipt_("presented-picture", VirtualPresentationFields(virtual_presentations_.back()));
       }
       ++tick;
     }
   }
-  void WriteVirtualPresentations() {
-    for (const auto& row : virtual_presentations_) {
+  struct VirtualObservation {
+    uint64_t tick, app_us, reference_us, ready_us, latency, document, generation;
+    PictureCode code;
+  };
+  static std::string VirtualPresentationFields(const VirtualObservation& row) {
       const auto& code = row.code;
-      presented_ << "{\"tick\":" << row.tick << ",\"app_us\":" << row.app_us
+      std::ostringstream fields;
+      fields << ",\"tick\":" << row.tick << ",\"app_us\":" << row.app_us
                  << ",\"reference_us\":" << row.reference_us << ",\"ready_app_us\":" << row.ready_us
                  << ",\"picture_latency_us\":" << row.latency << ",\"audio_delay_us\":0"
                  << ",\"document\":" << row.document << ",\"generation\":" << row.generation
                  << ",\"numbered\":" << (code.valid ? "true" : "false") << ",\"number\":" << code.number
                  << ",\"content_hash\":" << code.content_hash << ",\"flash\":" << (code.flash ? "true" : "false")
-                 << ",\"response\":" << (code.response ? "true" : "false") << "}\n";
-    }
+                 << ",\"response\":" << (code.response ? "true" : "false");
+      return fields.str();
+  }
+  void WriteVirtualPresentations() {
+    for (const auto& row : virtual_presentations_)
+      presented_ << '{' << VirtualPresentationFields(row).substr(1) << "}\n";
     virtual_presentations_.clear();
+  }
+  struct NativeObservation { WindowPicture picture; WindowPresentation feedback; uint64_t latency; };
+  static std::string NativePresentationFields(const NativeObservation& row, const std::string& fields) {
+    const auto& feedback = row.feedback;
+    std::ostringstream out;
+    out << ",\"tick\":" << feedback.commit << ",\"commit\":" << feedback.commit
+        << ",\"app_us\":" << feedback.app_us << ",\"presentation_raw_ns\":" << feedback.raw_ns
+        << ",\"refresh_ns\":" << feedback.refresh_ns << ",\"presentation_flags\":" << feedback.flags
+        << ",\"mapping_uncertainty_us\":" << feedback.mapping_uncertainty_us
+        << ",\"picture_latency_us\":" << row.latency << ",\"audio_delay_us\":0" << fields;
+    return out.str();
+  }
+  void PublishNativePresentations(bool final) {
+    // Keep feedback order without waiting for GPU identity readback. After
+    // both threads join, only the unresolved tail can remain to be flushed.
+    while (native_published_ < native_presentations_.size()) {
+      const auto& row = native_presentations_[native_published_];
+      const auto identity = row.picture.identity_fields ? row.picture.identity_fields() : std::string{};
+      if (row.picture.identity_fields && identity.empty()) {
+        if (!final) break;
+        Fail("missing-presented-picture-identity");
+      }
+      if (receipt_) receipt_("presented-picture", NativePresentationFields(row, row.picture.fields + identity));
+      ++native_published_;
+    }
   }
   void RenderWindow() {
     std::shared_ptr<const alloy::reference::Picture> front;
@@ -910,6 +976,7 @@ class Player::State {
       if (interactive_) return;
       auto metadata = picture; metadata.pixels.reset(); metadata.gpu.reset();
       native_presentations_.push_back({std::move(metadata), feedback, latency});
+      if (receipt_) PublishNativePresentations(false);
     };
     auto reset = [this] {
       PresentationTiming clear;
@@ -1089,7 +1156,8 @@ class Player::State {
       const auto prefix = video_pipe::PicturePrefix(video_geometry_.SegmentPts(pts), encoded_pixels.size());
       if (!Write(video_pipe_, prefix.data(), prefix.size()) ||
           !Write(video_pipe_, encoded_pixels.data(), encoded_pixels.size())) { Fail("encoder-pipe"); break; }
-      recorded_ << "{\"index\":" << video_frames_ << ",\"target_ref_us\":" << wanted
+      std::ostringstream fields;
+      fields << ",\"index\":" << video_frames_ << ",\"target_ref_us\":" << wanted
                   << ",\"reference_us\":" << current->GetReferenceTimeUs()
                   << ",\"ready_app_us\":" << current->ready_app_us
                   << ",\"readback_ready_app_us\":" << current->readback_ready_app_us
@@ -1099,6 +1167,9 @@ class Player::State {
                 << ",\"numbered\":" << (code.valid ? "true" : "false") << ",\"number\":" << code.number
                 << ",\"content_hash\":" << code.content_hash
                 << ",\"flash\":" << (code.flash ? "true" : "false");
+      const auto row = fields.str();
+      if (receipt_) receipt_("recorded-picture", row);
+      recorded_ << '{' << row.substr(1);
       WriteReadbackTiming(recorded_, current->readback_timing);
       recorded_ << "}\n";
       ++video_frames_;
@@ -1189,7 +1260,7 @@ class Player::State {
   std::condition_variable cv_;
   std::string root_;
   std::function<uint64_t()> now_;
-  Report report_;
+  Report report_, receipt_;
   Timing timing_;
   std::shared_ptr<InteractiveWindow> interactive_;
   bool display_only_ = false;
@@ -1209,12 +1280,8 @@ class Player::State {
   std::optional<AudioDevice::Route> playback_route_;
   bool wayland_window_ = false;
   WaylandWindow window_;
-  struct NativeObservation { WindowPicture picture; WindowPresentation feedback; uint64_t latency; };
   std::vector<NativeObservation> native_presentations_;
-  struct VirtualObservation {
-    uint64_t tick, app_us, reference_us, ready_us, latency, document, generation;
-    PictureCode code;
-  };
+  size_t native_published_ = 0;
   std::deque<VirtualObservation> virtual_presentations_;
   struct PlaybackObservation {
     uint64_t app_us, source_end_us, device_latency_us, arrival_us, dequeued_us;
@@ -1271,11 +1338,11 @@ Player::Player() : failed_gpu_(std::make_unique<WindowGpuRetirements>()) {}
 Player::~Player() = default;
 bool Player::Start(std::string root, std::function<uint64_t()> clock, Report report,
                    bool wayland_window, Timing timing, std::shared_ptr<InteractiveWindow> interactive,
-                   WaylandWindow::Resize resize, bool display_only) {
+                   WaylandWindow::Resize resize, bool display_only, Report receipt) {
   if (GetState()) return false;
   auto state = std::make_shared<State>(failed_gpu_.get());
   if (!state->Start(std::move(root), std::move(clock), std::move(report), wayland_window,
-                    std::move(timing), std::move(interactive), std::move(resize), display_only)) return false;
+                    std::move(timing), std::move(interactive), std::move(resize), display_only, std::move(receipt))) return false;
   {
     std::lock_guard lock(state_mutex_);
     // Samples can precede Start or arrive while native device setup blocks.

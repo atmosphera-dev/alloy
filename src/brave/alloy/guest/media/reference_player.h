@@ -38,7 +38,7 @@ class Player {
   bool Start(std::string root, std::function<uint64_t()> app_clock, Report report,
               bool wayland_window = false, Timing timing = {},
               std::shared_ptr<InteractiveWindow> interactive = {}, WaylandWindow::Resize resize = {},
-              bool display_only = false);
+              bool display_only = false, Report receipt = {});
   void Picture(const alloy::reference::Picture& picture);
   void Audio(CefRefPtr<AlloyGuestAudioPacket> packet);
   void Clock(int64_t offset, uint64_t uncertainty, uint64_t generation);

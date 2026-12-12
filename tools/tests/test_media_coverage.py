@@ -12,9 +12,10 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from guest_test_support.media.coverage import PresentationCoverage, complement, contains
-from guest_test_support.media import analyze, endpoints, suppression, visibility
+from guest_test_support.media import analyze, endpoints, receipts, suppression, visibility
 import test_ark_media_test
 import ark_media_test as runner
+from test_media_receipts import write_receipts
 from run_reference_hidden import assert_live_writes
 from run_reference_wayland_probe import wait_for_recovery
 
@@ -176,6 +177,8 @@ class CoverageTests(unittest.TestCase):
             root=Path(directory);(root/'tmp').mkdir();results=root/'results';results.mkdir()
             clock=[0.]
             client=mock.Mock(events=[])
+            write_receipts(root / receipts.NAME, [dict(event='finished')])
+            client.finish.return_value = receipts.validate(root / receipts.NAME)
             client.wait.return_value=dict(protection='data-writes-denied',media=True,gpu_pictures=False)
             client.command.return_value = dict(id=1, capture_us=0)
             client.process.pid=123
@@ -256,11 +259,15 @@ class CoverageTests(unittest.TestCase):
             clock = [0]
             loss = dict(event='output-unavailable', app_us=61_000_000)
             finished = dict(event='finished', app_us=62_000_000)
+            path = root / receipts.NAME
+            client.receipt_reader = receipts.ReceiptReader(path)
+            client.output = io.BytesIO()
 
             def readable(*_):
                 if mock.call('quit') in client.send.call_args_list:
-                    return b''.join(b'GUEST_MEDIA_EVENT ' + json.dumps(event).encode() + b'\n'
-                                    for event in (loss, finished))
+                    if not path.exists():
+                        write_receipts(path, [loss, finished])
+                    return b''
                 clock[0] = 60
                 return b''
 
@@ -280,8 +287,16 @@ class CoverageTests(unittest.TestCase):
                  mock.patch.object(runner.time, 'monotonic', side_effect=lambda: clock[0]), \
                  mock.patch.object(runner.time, 'monotonic_ns', side_effect=lambda: clock[0] * 1_000_000_000), \
                  mock.patch.object(runner, 'wall_time', side_effect=lambda: clock[0]), \
-                 mock.patch.object(client, 'read_output', side_effect=readable):
-                result = runner.run_stage(root, results, 'test', 1, dict(), mock.Mock(), wall_deadline=120)
+                 mock.patch.object(client, 'output', mock.Mock(read=readable)):
+                client.process.poll.return_value = None
+                # Advance the route-check clock on the first collection poll.
+                real_poll = client.receipt_reader.poll
+                def poll():
+                    if not path.exists() and mock.call('quit') not in client.send.call_args_list:
+                        return [dict(event='clock')]
+                    return real_poll()
+                with mock.patch.object(client.receipt_reader, 'poll', side_effect=poll):
+                    result = runner.run_stage(root, results, 'test', 1, dict(), mock.Mock(), wall_deadline=120)
             self.assertNotIn('error', result)
             self.assertEqual(result['collection']['output_unavailable']['detail'], 'route lost')
             self.assertIn(mock.call('click 480 270', 'click-queued'), client.command.call_args_list)

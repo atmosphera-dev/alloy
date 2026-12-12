@@ -33,7 +33,17 @@ The dry run checks the package, not GPU or audio hardware.
 
 Requires x86-64 Linux with Landlock ABI 3 or newer, a Wayland desktop,
 Python 3.11+, `pactl`, and a real default ALSA sound output
-on local PipeWire or PulseAudio. The full test also needs `ffmpeg` and `ffprobe`.
+on local PipeWire or PulseAudio. The full test also needs `ffmpeg`, `ffprobe`
+and `libatomic.so.1` (the `libatomic1` package on Debian/Ubuntu).
+
+Each measured stage preallocates `grading-receipts.bin` in its results directory.
+The runner uses its committed records live for coverage and input, then checks
+the complete file after shutdown before grading. Keep this file with the raw
+PCM and recordings. `consumer.log`, `consumer-stream.log` and the app JSON
+sidecars are diagnostic, not alternate grading inputs. Missing or damaged
+receipts invalidate grading; a full receipt file reports `receipt capacity
+exhausted`. Run `2026-12-11_232235-wsy11suu` cannot be regraded: the dropped
+PCM receipts from that run were never written.
 Use `--render-node /dev/dri/renderDN` to require a specific render node instead
 of letting the runner choose one.
 

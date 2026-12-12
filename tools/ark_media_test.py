@@ -28,7 +28,7 @@ import time
 import traceback
 
 from guest_test_support.media.visibility import LiveWarning
-from guest_test_support.media import desktop_impact, mux_timing
+from guest_test_support.media import desktop_impact, mux_timing, receipts as grading_receipts
 from guest_test_support.media.coverage import PresentationCoverage, complement, contains, merged
 
 DIAGNOSTIC_BUNDLE = 'ark-media-diagnostics-v1'
@@ -217,7 +217,18 @@ def select_render_node(override=None, *, sysfs=Path('/sys/class/drm'), devfs=Pat
     return dict(node=str(node), driver=driver, name=name, pci_id=pci_id, pci_slot=pci_slot)
 
 
-def preflight(root, metadata, results, *, interactive=False, render_node=None):
+def stage_receipt_capacity(seconds, wall_budget=None):
+    return grading_receipts.capacity(2 * (seconds + 10) if wall_budget is None else wall_budget)
+
+
+def receipt_disk_budget(stages, *, desktop_impact_mode=False):
+    return sum(grading_receipts.HEADER.size + grading_receipts.RECORD_SIZE * stage_receipt_capacity(
+        seconds, None if desktop_impact_mode else SHORT_STAGE_WALL_CAP if name == 'short' else RUN_WALL_CAP)
+        for name, seconds in stages if not (desktop_impact_mode and name == 'idle'))
+
+
+def preflight(root, metadata, results, *, interactive=False, render_node=None,
+              stages=(), desktop_impact_mode=False):
     require(os.geteuid() != 0, 'Run this as your normal user, without sudo.')
     require(platform.machine() == 'x86_64', 'This bundle requires x86-64 Linux.')
     session = wayland_session()
@@ -243,6 +254,7 @@ def preflight(root, metadata, results, *, interactive=False, render_node=None):
     # Derived from PCM/monitor/mux copies, timing logs and the delivered fixture.
     seconds = 3600 + 2 * 20
     required = seconds * (48000 * 8 * 3 + 100 * 2048 + 60 * 2048) + 2 * (root / 'fixtures/source.mp4').stat().st_size
+    required += receipt_disk_budget(stages, desktop_impact_mode=desktop_impact_mode)
     if interactive:
         required = 0  # No recording or long-run disk estimate.
     free = shutil.disk_usage(results).free
@@ -400,13 +412,18 @@ def environment(root, runtime, audio):
 
 class MediaClient:
     def __init__(self, runtime, evidence, env, arguments, scratch, interactive=False, *, pass_fds=(),
-                 media_diagnostics=False):
+                 media_diagnostics=False, receipt_capacity=None):
         self.scratch = scratch
         self.log = (evidence / 'consumer.log').open('xb')
         self.diagnostics = None
         self.diagnostic_records = 0
         self.output = None
+        self.receipt_reader = None
         try:
+            if receipt_capacity is not None:
+                grading_receipts.acquire_word()  # Fail before launching if the live reader cannot run.
+                self.receipt_reader = grading_receipts.ReceiptReader(evidence / grading_receipts.NAME)
+                arguments = [*arguments, '--grading-receipts', str(receipt_capacity)]
             if media_diagnostics:
                 self.diagnostics = (evidence / DIAGNOSTIC_RESULTS).open('xt', encoding='utf-8', buffering=1)
                 env = dict(env, **{DIAGNOSTIC_ENV: '1'})
@@ -433,6 +450,10 @@ class MediaClient:
         self.process.stdin.flush()
 
     def ingest_output(self, data):
+        if getattr(self, 'receipt_reader', None) is not None:
+            self.log.write(data)
+            self.log.flush()
+            return []
         lines = (self.buffer + data).split(b'\n')
         self.buffer = lines.pop()
         events = []
@@ -453,25 +474,46 @@ class MediaClient:
         if time.monotonic() - self.last_observation >= .5:
             self.scratch.observe()
             self.last_observation = time.monotonic()
-        data = self.read_output(timeout)
-        if data:
-            for event in self.ingest_output(data):
-                if event['event'] == 'output-unavailable':
-                    self.events.append(event)
-                    if not allow_output_loss:
-                        raise OutputUnavailable(event['app_us'], detail=event)
-                    continue
-                require(event['event'] not in ('unavailable', 'invalid-command', 'player-error', 'display-error'),
-                        f'Reference app failure: {event}. No weaker mode will be tried.')
-                require(event['event'] != 'closed' or event.get('reason') == 'closed',
-                        f'Protected guest refused startup or closed unexpectedly: {event}. No weaker mode will be tried.')
+        if getattr(self, 'receipt_reader', None) is not None:
+            events = self.read_receipts(timeout)
+        else:
+            events = self.ingest_output(data) if (data := self.read_output(timeout)) else []
+        for event in events:
+            if event['event'] == 'output-unavailable':
                 self.events.append(event)
-                if self.visibility_warning:
-                    self.visibility_warning.observe(event)
-                if getattr(self, 'coverage', None) is not None:
-                    self.coverage.observe(event)
+                if not allow_output_loss:
+                    raise OutputUnavailable(event['app_us'], detail=event)
+                continue
+            require(event['event'] not in ('unavailable', 'invalid-command', 'player-error', 'display-error'),
+                    f'Reference app failure: {event}. No weaker mode will be tried.')
+            require(event['event'] != 'closed' or event.get('reason') == 'closed',
+                    f'Protected guest refused startup or closed unexpectedly: {event}. No weaker mode will be tried.')
+            self.events.append(event)
+            if self.visibility_warning:
+                self.visibility_warning.observe(event)
+            if getattr(self, 'coverage', None) is not None:
+                self.coverage.observe(event)
         if self.visibility_warning:
             self.visibility_warning.check(time.monotonic_ns() // 1000)
+
+    def read_receipts(self, timeout):
+        deadline = time.monotonic() + timeout
+        while True:
+            # Keep raw diagnostics, but even malformed or contradictory stdout
+            # event lines are never inputs to coverage, endpoints or shutdown.
+            if data := self.output.read(262144):
+                self.ingest_output(data)
+            if events := self.receipt_reader.poll():
+                return events
+            if (status := self.process.poll()) is not None:
+                if events := self.receipt_reader.poll():
+                    return events
+                grading_receipts.validate(self.receipt_reader.path)
+                raise RunFailure(f'Reference app stopped (status {status}); see consumer.log.')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return []
+            time.sleep(min(.01, remaining))
 
     def read_output(self, timeout):
         deadline = time.monotonic() + timeout
@@ -512,9 +554,20 @@ class MediaClient:
             for key in ('width', 'height', 'scale')), after=after)
 
     def finish(self, *, allow_output_loss=False):
-        self.send('quit')
-        self.wait('finished', timeout=240, allow_output_loss=allow_output_loss)
-        require(self.process.wait(timeout=30) == 0, 'Reference app failed during close.')
+        try:
+            self.send('quit')
+            self.wait('finished', timeout=240, allow_output_loss=allow_output_loss)
+        except BrokenPipeError:
+            if getattr(self, 'receipt_reader', None) is None:
+                raise
+            # The process may have already exited, including on exhaustion.
+            # Read its final evidence before classifying the close failure.
+        status = self.process.wait(timeout=30)
+        evidence = None
+        if getattr(self, 'receipt_reader', None) is not None:
+            evidence = grading_receipts.validate(self.receipt_reader.path)
+        require(status == 0, 'Reference app failed during close.')
+        return evidence
 
     def close(self):
         diagnostics = getattr(self, 'diagnostics', None)
@@ -536,6 +589,8 @@ class MediaClient:
         finally:
             if output is not None:
                 output.close()
+            if getattr(self, 'receipt_reader', None) is not None:
+                self.receipt_reader.close()
             if getattr(self, 'buffer', b'') and not self.buffer.startswith(DIAGNOSTIC_PREFIX):
                 self.log.write(self.buffer)
             self.log.close()
@@ -592,13 +647,22 @@ def gate_checks(seconds, state, live, recording, inputs, rates, observed, pts_ve
     return checks
 
 
-def monitor_measurement(app, hardware, analyze):
-    route = json.loads((app / 'monitor-route.json').read_text())
+def monitor_measurement(app, hardware, analyze, *, evidence=None):
+    route = (json.loads((app / 'monitor-route.json').read_text()) if evidence is None
+             else evidence.one('monitor-route'))
     require(route['mode'] == 'sink-input-on-selected-sink' and
             route['sink_name'] == hardware['sink']['name'] and
             route['sink_index'] == hardware['sink']['index'],
             'Live monitor is not isolated on the selected hardware sink.')
-    timing = analyze.rows(app / 'monitor.jsonl')
+    timing = analyze.rows(app / 'monitor.jsonl') if evidence is None else evidence.tables['monitor-sample']
+    if evidence is not None:
+        sample = 0
+        for row in timing:
+            if row.get('first_sample') != sample or type(row.get('frames')) is not int or row['frames'] < 0:
+                raise grading_receipts.ReceiptError('Monitor timing grading receipts have an incomplete sample range.')
+            sample += row['frames']
+        if not timing or sample * 8 != (app / 'monitor.f32').stat().st_size:
+            raise grading_receipts.ReceiptError('Monitor timing grading receipts do not account for the captured PCM.')
     require(bool(timing), 'No hardware-clock monitor timing was captured.')
     require(all(all(row[key] == route[key] for key in ('sink_input', 'sink_index', 'monitor_source_index'))
                 for row in timing), 'Live monitor route changed during observation.')
@@ -611,7 +675,8 @@ def monitor_measurement(app, hardware, analyze):
         sink_latency_us=dict(min=min((row['sink_us'] for row in usable), default=None),
                              max=max((row['sink_us'] for row in usable), default=None)),
         chunks=len(timing), frames=sum(row['frames'] for row in timing),
-        timing_evidence='app/monitor.jsonl', pcm_evidence='app/monitor.f32')
+        timing_evidence='app/monitor.jsonl' if evidence is None else grading_receipts.NAME,
+        pcm_evidence='app/monitor.f32')
 
 
 def decode_recorded_ids(recording, log_path):
@@ -629,21 +694,55 @@ def decode_recorded_ids(recording, log_path):
     return [mux_timing.marker_id(pixels[i:i + 256]) for i in range(0, len(pixels), 256)]
 
 
-def assessment(root, events, seconds, analyze, visibility, collection=None):
+def invalid_receipts(seconds, error):
+    return dict(seconds=seconds, status='INVALID', passed=False, receipt_error=str(error), invalid_reason=str(error),
+                checks=dict(audio_preserved=None))
+
+
+def receipt_frame_total(rows, kind, key):
+    total = 0
+    for row in rows:
+        count = row.get(key)
+        if type(count) is not int or count < 0:
+            raise grading_receipts.ReceiptError(f'Invalid {key} in {kind} grading receipt.')
+        total += count
+    return total
+
+
+def assessment(root, events, seconds, analyze, visibility, collection=None, *, evidence=None):
+    # events was formerly sourced from stdout. Only the complete file counts.
+    try:
+        if evidence is None:
+            evidence = grading_receipts.validate(root / grading_receipts.NAME)
+        state = evidence.one('player-result')
+        events = evidence.events
+        supplied = evidence.tables['recorded-picture']
+        pcm = [v for v in events if v['event'] == 'pcm']
+        if not pcm:
+            raise grading_receipts.ReceiptError('PCM grading receipts are missing.')
+        if len(supplied) != state['video_frames']:
+            raise grading_receipts.ReceiptError('Encoded-picture grading receipt count is incomplete.')
+        for kind, key, total in (('pcm-submission', 'source_frames', 'playback_source_audio_frames'),
+                                 ('playback-shed', 'shed_frames', 'playback_live_shed_frames')):
+            if receipt_frame_total(evidence.tables[kind], kind, key) != state.get(total, 0):
+                raise grading_receipts.ReceiptError(f'{kind} grading receipts do not match the player total.')
+        observed = receipt_frame_total(pcm, 'pcm', 'frames')
+    except grading_receipts.ReceiptError as error:
+        return invalid_receipts(seconds, error)
     app = root / 'app'
-    state = json.loads((app / 'result.json').read_text())
     valid_intervals = collection['valid_intervals'] if collection else None
     valid = bool(valid_intervals) if collection else visibility['valid']
-    pictures = analyze.rows(app / 'presented.jsonl')
+    pictures = evidence.tables['presented-picture']
     identity_missing_app_us = [row['app_us'] for row in pictures if not analyze.has_picture_identity(row)]
     references = analyze.presentation_references(pictures) if pictures else dict(passed=None, presentations=0,
         early_presentations=None, scope='No actual presentation feedback; reference gate unavailable, not passed.')
     # Preserve all raw data. Never grade visibility-invalid live observations or
     # shorten their duration, while still checking independent recorder results.
-    audio_invalid = analyze.audio_invalid_intervals(app, collection['end_app_us']) if collection else []
+    audio_invalid = analyze.audio_invalid_intervals(app, collection['end_app_us'],
+        observations=evidence.tables['audio-observation']) if collection else []
     av_intervals = [part for start, end in valid_intervals for part in complement(start, end, audio_invalid)] if collection else None
     live = analyze.presentation(app, valid_intervals=av_intervals,
-                                numbered_cues=True, allow_partial=True) if valid else None
+                                numbered_cues=True, allow_partial=True, evidence=evidence) if valid else None
     recording = analyze.recording(app, numbered_cues=True, allow_partial=True)
     from guest_test_support.media.endpoints import export
     # Input never had an A/V/source-rate warmup exclusion.
@@ -673,12 +772,10 @@ def assessment(root, events, seconds, analyze, visibility, collection=None):
         '-show_entries', 'stream=time_base:frame=pts', '-of', 'json', str(app / 'recording.mkv')], timeout=1800))
     encoder = json.loads(capture(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
         '-show_entries', 'stream=time_base', '-of', 'json', str(app / 'video.mkv')]))
-    supplied = analyze.rows(app / 'recorded.jsonl')
     require(len(decoded_ids) == recording['decoded_frames'] == state['video_frames'],
             'Recording picture count changed during encoding/muxing.')
     pts_error = mux_timing.check_frames(decoded_ids, supplied, timing, encoder['streams'][0]['time_base'],
                                         state['video_base_us'], state['audio_admission_base_us'])
-    observed = sum(v['frames'] for v in events if v['event'] == 'pcm')
     checks = gate_checks(seconds, state, live, recording, inputs, rates, observed, True, valid,
                          coverage_seconds=collection['valid_seconds'] if collection else None,
                          input_order=False if endpoints['valid_order_failed'] else
@@ -889,6 +986,7 @@ def interactive_session(bundle, results, url, native_timing, session, render_nod
 
 
 SHORT_STAGE_WALL_CAP = 140
+RUN_WALL_CAP = 3600
 
 
 def probe_interval(index):
@@ -1026,6 +1124,7 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
                 result['passed'] = True
                 return result
         display_only = desktop_impact_mode and name == 'display-only'
+        wall_budget = (wall_deadline - wall_time()) if wall_deadline is not None else None
 
         class Handler(http.server.SimpleHTTPRequestHandler):
             def log_message(self, *_):
@@ -1051,7 +1150,8 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
         client = MediaClient(bundle / 'runtime', root, env,
             ['--wayland-window'] + picture_arguments(hardware) +
             (['--display-only'] if display_only else []) +
-            (['--native-frame-timing'] if native_frame_timing else []), scratch, pass_fds=fds)
+            (['--native-frame-timing'] if native_frame_timing else []), scratch, pass_fds=fds,
+            receipt_capacity=stage_receipt_capacity(seconds, wall_budget))
         if isolation:
             isolation.check_app(client.process.pid)
             isolation.check_listeners()
@@ -1155,25 +1255,22 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
                   'invalid intervals retained in result.json.', flush=True)
         # A route check can detect loss before the native receipt arrives. Keep
         # draining on quit so the recorder can close and the evidence is graded.
-        if output_unavailable is not None:
-            client.finish(allow_output_loss=True)
-        else:
-            client.finish()
+        evidence = client.finish(allow_output_loss=True) if output_unavailable is not None else client.finish()
         if isolation:
             owned.exited()
             isolation.check_listeners()
             result['desktop_isolation'] = dict(app_pid=client.process.pid, roles=owned.members, picture=picture)
         scratch.observe()
         from guest_test_support.media import visibility
-        display = visibility.inspect(analyze.rows(root / 'app/display.jsonl'))
+        display = visibility.inspect([event for event in evidence.events if event['event'] in grading_receipts.DISPLAY])
         result['visibility'] = display
-        audio_measurement = monitor_measurement(root / 'app', hardware, analyze)
+        audio_measurement = monitor_measurement(root / 'app', hardware, analyze, evidence=evidence)
         result['live_audio_monitor'] = audio_measurement
         hardware.setdefault('audio_measurements', {})[name] = audio_measurement
-        hardware.setdefault('display_measurements', {})[name] = dict(display, evidence=f'{name}/app/display.jsonl')
+        hardware.setdefault('display_measurements', {})[name] = dict(display, evidence=f'{name}/{grading_receipts.NAME}')
         save(results / 'hardware.json', hardware)
-        result.update(assessment(root, client.events, seconds, analyze, display, collection))
-        if input_probes:
+        result.update(assessment(root, evidence.events, seconds, analyze, display, collection, evidence=evidence))
+        if input_probes and 'receipt_error' not in result:
             result['checks']['diagnostic_input_population'] = bool(
                 result['input_endpoints']['valid_presentation']['samples'] >= input_probes)
             result['status'] = check_status(result['checks'])
@@ -1185,6 +1282,9 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
     except KeyboardInterrupt:
         result['error'] = 'Stopped with Ctrl-C.'
         raise
+    except grading_receipts.ReceiptError as error:
+        result.update(invalid_receipts(seconds, error))
+        print(f'{name}: INVALID - {error}', flush=True)
     except Exception as error:
         result['error'] = str(error)
         print(f'{name}: FAIL - {error}', flush=True)
@@ -1212,7 +1312,6 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
             result['scratch_cleanup'] = check
             result['process_cleanup'] = processes
             result['cleanup_errors'] = cleanup_errors
-            result['passed'] = bool(result['passed'] and check['passed'] and processes['passed'] and not cleanup_errors)
             if 'visibility' not in result and (root / 'app/display.jsonl').exists():
                 def retain_display():
                     from guest_test_support.media import visibility
@@ -1221,8 +1320,12 @@ def run_stage(bundle, results, name, seconds, hardware, analyze, wall_deadline=N
                     hardware.setdefault('display_measurements', {})[name] = dict(result['visibility'], evidence=f'{name}/app/display.jsonl')
                     save(results / 'hardware.json', hardware)
                 attempt('Retain display feedback', retain_display)
-            if 'error' in result or cleanup_errors or not check['passed'] or not processes['passed']:
+            cleanup_ok = check['passed'] and processes['passed'] and not cleanup_errors
+            result['passed'] = bool(result['passed'] and cleanup_ok)
+            if 'error' in result or not cleanup_ok:
                 result['status'] = 'FAIL'
+            elif 'receipt_error' in result:
+                result['status'] = 'INVALID'
             else:
                 result.setdefault('status', 'PASS' if result['passed'] else 'FAIL')
             if not processes['passed']:
@@ -1259,6 +1362,8 @@ def print_table(stages, passed, status=None):
         for check, passed in result.get('checks', {}).items():
             if not passed:
                 print(f'  {check:26}  {"INVALID" if passed is None else "FAIL"}')
+        if result.get('receipt_error'):
+            print('  ' + result['receipt_error'])
         if result.get('visibility', {}).get('status') == 'INVALID':
             print('  Window visibility/timing      INVALID intervals excluded; valid intervals graded')
             intervals = result['visibility']['invalid_intervals']
@@ -1370,7 +1475,7 @@ def main(argv=None):
         stages = {}
         whole_scratch = ScratchTracker(os.getpid())
         control = hardware = None
-        wall_deadline = wall_time() + 3600
+        wall_deadline = wall_time() + RUN_WALL_CAP
         try:
             # Unix-domain sockets need the short caller-supplied TMPDIR, not
             # the nested control or app scratch paths under results/.
@@ -1390,7 +1495,8 @@ def main(argv=None):
                          'XDG_STATE_HOME', 'PULSE_SERVER', 'DBUS_SESSION_BUS_ADDRESS',
                         'DBUS_SYSTEM_BUS_ADDRESS'):
                 os.environ[key] = private[key]
-            hardware = preflight(bundle, metadata, results, render_node=args.render_node)
+            hardware = preflight(bundle, metadata, results, render_node=args.render_node,
+                                 stages=requested_stages, desktop_impact_mode=impact)
             save(results / 'hardware.json', hardware)
             # Reap adopted descendants from our own children, not desktop processes.
             require(ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) == 0,
@@ -1404,7 +1510,8 @@ def main(argv=None):
                     stages[name] = run_stage(bundle, results, name, seconds, hardware, analyze, stage_deadline,
                                              input_probes=args.input_probes or 0, native_frame_timing=args.native_frame_timing,
                                              desktop_isolation_dir=isolation_dir)
-                    if 'error' in stages[name] or stages[name].get('collection', {}).get('output_unavailable') or wall_time() >= wall_deadline:
+                    if ('error' in stages[name] or 'receipt_error' in stages[name] or
+                        stages[name].get('collection', {}).get('output_unavailable') or wall_time() >= wall_deadline):
                         break
         except KeyboardInterrupt:
             save(results / 'interrupted.json', dict(error='Stopped with Ctrl-C.', passed=False))
@@ -1437,8 +1544,9 @@ def main(argv=None):
                     print('FAIL - private control-directory cleanup: ' + control_error)
             passed = not control_error and scratch_check['passed'] and len(stages) == len(requested_stages) and all(v['passed'] for v in stages.values())
             status = 'PASS' if passed else 'FAIL'
-            if not control_error and scratch_check['passed'] and len(stages) == len(requested_stages) and \
-                    all(s.get('status') in ('PASS', 'INVALID') for s in stages.values()) and not passed:
+            if (not control_error and scratch_check['passed'] and not passed and
+                (len(stages) == len(requested_stages) or any('receipt_error' in s for s in stages.values())) and
+                all(s.get('status') in ('PASS', 'INVALID') for s in stages.values())):
                 status = 'INVALID'
             impact_receipt = {}
             if impact:

@@ -12,12 +12,13 @@ from .coverage import contains, complement, merged
 from . import mux_timing, numbered_av
 
 
-def audio_invalid_intervals(root, end_app_us):
-    path = root / 'audio-observations.jsonl'
-    if not path.exists():
-        return []
+def audio_invalid_intervals(root, end_app_us, *, observations=None):
+    if observations is None:
+        path = root / 'audio-observations.jsonl'
+        if not path.exists():
+            return []
+        observations = rows(path)
     invalid = []
-    observations = rows(path)
     for channel in ('playback', 'monitor'):
         previous, start = None, None
         for row in (row for row in observations if row['channel'] == channel):
@@ -280,10 +281,11 @@ def monitor_beeps(timing, onsets):
             yield cue, (row['first_app_us'] + (sample - row['first_sample']) * 1000000 / 48000) / 1000000
 
 
-def presentation(root, valid_intervals=None, *, numbered_cues=False, allow_partial=False):
-    pictures = rows(root / 'presented.jsonl')
+def presentation(root, valid_intervals=None, *, numbered_cues=False, allow_partial=False, evidence=None):
+    pictures = rows(root / 'presented.jsonl') if evidence is None else evidence.tables['presented-picture']
     identified = list(filter(has_picture_identity, pictures))
-    state = json.loads((root / 'result.json').read_text())
+    state = (json.loads((root / 'result.json').read_text()) if evidence is None
+             else evidence.one('player-result'))
     source_start = state['audio_base_us']
     source_end = source_start + state['audio_frames'] * 1000000 / 48000
     references, excluded = observed_flashes(
@@ -291,7 +293,7 @@ def presentation(root, valid_intervals=None, *, numbered_cues=False, allow_parti
     selected = set(references)
     flashes = [v['app_us'] / 1000000 for i, v in enumerate(identified)
         if v['flash'] and (i == 0 or not identified[i-1]['flash']) and v['reference_us'] in selected]
-    timing = rows(root / 'monitor.jsonl')
+    timing = rows(root / 'monitor.jsonl') if evidence is None else evidence.tables['monitor-sample']
     samples = array('f'); samples.frombytes((root / 'monitor.f32').read_bytes())
     onsets = pulse_samples(samples, channels=2)
     monitor_times = dict(monitor_beeps(timing, ((sample, sample) for sample in onsets)))

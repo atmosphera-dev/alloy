@@ -119,6 +119,7 @@ def main():
                   'guest_test_support/media/__init__.py',
                   'guest_test_support/media/analyze.py', 'guest_test_support/media/visibility.py',
                   'guest_test_support/media/coverage.py', 'guest_test_support/media/endpoints.py',
+                  'guest_test_support/media/receipts.py',
                   'guest_test_support/media/desktop_impact.py',
                   'guest_test_support/media/mux_timing.py', 'guest_test_support/media/numbered_av.py'):
         target = support / name
@@ -132,6 +133,7 @@ def main():
                  'reference_acquire_fence.h', 'reference_pixels.h', 'reference_readback_destination.h',
                  'reference_readback_order.h', 'reference_video_geometry.h',
                  'reference_player.h', 'reference_wayland.h', 'reference_wayland.cc', 'reference_mux.h',
+                 'reference_receipts.h', 'reference_event_log.h',
                  'reference_input.h', 'reference_clipboard.cc', 'reference_clipboard.h'):
         inputs[name] = digest(repo / 'src/brave/alloy/guest/media' / name)
     inputs['alloy_input.h'] = digest(repo / 'src/cef/include/alloy/alloy_input.h')

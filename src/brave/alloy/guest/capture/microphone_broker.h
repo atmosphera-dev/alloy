@@ -1,0 +1,161 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#ifndef BRAVE_ALLOY_GUEST_CAPTURE_MICROPHONE_BROKER_H_
+#define BRAVE_ALLOY_GUEST_CAPTURE_MICROPHONE_BROKER_H_
+
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "base/functional/callback.h"
+#include "base/memory/ref_counted.h"
+#include "base/memory/weak_ptr.h"
+#include "base/sequence_checker.h"
+#include "base/time/time.h"
+#include "base/unguessable_token.h"
+#include "brave/alloy/guest/session/view_referee.h"
+
+namespace alloy::capture {
+
+struct MicrophoneDevice {
+  // Provider-local identity, never exposed to the page.
+  std::string id;
+  std::string label;
+  int channels = 1;
+};
+
+struct MicrophonePacket {
+  std::vector<float> planar_pcm;
+  // In the browser TimeTicks domain. The transport maps source time once, if
+  // necessary; the broker never substitutes arrival time.
+  base::TimeTicks first_sample;
+  base::TimeDelta gap_duration;
+  unsigned int gap_count = 0;
+};
+
+// Internal, sequence-affine sink. A regular provider calls it on browser UI;
+// a remote adapter delivers on the same sequence. A packet owns its samples
+// whether it is accepted or rejected. No producer can address a successor.
+using MicrophoneSamples = base::RepeatingCallback<bool(MicrophonePacket)>;
+
+class MicrophoneProvider {
+ public:
+  virtual ~MicrophoneProvider() = default;
+  virtual void RequestConsent(guest::Owner owner,
+                              std::string origin,
+                              std::string device,
+                              base::OnceCallback<void(bool)> reply) = 0;
+  virtual void Start(guest::Owner owner,
+                     std::string device,
+                     MicrophoneSamples samples) = 0;
+  virtual void Stop(guest::Owner owner) = 0;
+};
+
+// Browser-private utility transport. If revoked while Register is pending,
+// the transport must serialize that revoke after registration on the same lane.
+class MicrophoneTransport {
+ public:
+  struct RecordingEvents {
+    base::OnceClosure started;
+    base::OnceClosure ended;
+  };
+
+  virtual ~MicrophoneTransport() = default;
+  virtual void Register(base::UnguessableToken endpoint,
+                        int channels,
+                        RecordingEvents events,
+                        base::OnceCallback<void(bool)> reply) = 0;
+  virtual bool Push(base::UnguessableToken endpoint, MicrophonePacket packet) = 0;
+  virtual void Revoke(base::UnguessableToken endpoint) = 0;
+};
+
+// One per view. Only the view's native adapter may mint or retire documents.
+// Document retirement must be driven by exact browser-document lifetime, not
+// main-frame state or picture generations.
+class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
+ public:
+  using Document = uint64_t;
+  using Binding = base::UnguessableToken;
+  using Endpoint = base::UnguessableToken;
+
+  struct Entry {
+    // Catalog identity passed to Chromium's normal device-ID translation.
+    std::string id;
+    std::string label;
+    int channels;
+  };
+  enum class Result { kAllowed, kUnavailable, kDenied, kRetired };
+  using Ready = base::OnceCallback<void(Result, Endpoint)>;
+
+  MicrophoneBroker(uint64_t view,
+                   std::shared_ptr<guest::ViewReferee> referee,
+                   std::unique_ptr<MicrophoneTransport> transport);
+  Binding Bind(std::shared_ptr<MicrophoneProvider> provider);
+  void Unbind(Binding binding);
+  bool SetCatalog(Binding binding, std::vector<MicrophoneDevice> devices);
+  std::vector<Entry> Catalog() const;
+
+  Document OpenDocument();
+  void RetireDocument(Document document);
+  bool HasConsent(Document document, const std::string& catalog_id) const;
+  void Revoke(Binding binding, Document document, const std::string& device);
+  void Request(Document document,
+               std::string origin,
+               const std::string& catalog_id,
+               Ready ready);
+
+  // Utility readiness and end signals, forwarded by the browser adapter.
+  void Start(Endpoint endpoint);
+  void Stop(Endpoint endpoint);
+  void Close();
+
+ private:
+  friend class base::RefCounted<MicrophoneBroker>;
+  ~MicrophoneBroker();
+
+  struct Device {
+    MicrophoneDevice provider_device;
+    std::string catalog_id;
+  };
+  enum class Stage { kConsent, kRegistering, kRegistered, kStarted };
+  struct Session {
+    guest::Owner owner;
+    guest::ViewReferee::Ticket ticket;
+    std::shared_ptr<MicrophoneProvider> provider;
+    std::string device;
+    std::string catalog_id;
+    int channels;
+    Ready ready;
+    Stage stage = Stage::kConsent;
+    Result rejection = Result::kRetired;
+  };
+
+  const Device* FindDevice(const std::string& catalog_id) const;
+  Session* FindLiveSession(Endpoint endpoint);
+  void OnConsent(Endpoint endpoint, bool allowed);
+  void OnRegistered(Endpoint endpoint, bool registered);
+  bool OnSamples(Endpoint endpoint, MicrophonePacket packet);
+  void End(Endpoint endpoint);
+  void RetireSessions(const std::set<std::string>* removed, Document document);
+  void RemoveGrants(const std::set<std::string>& removed);
+
+  const uint64_t view_;
+  const std::shared_ptr<guest::ViewReferee> referee_;
+  const std::unique_ptr<MicrophoneTransport> transport_;
+  Binding binding_;
+  std::shared_ptr<MicrophoneProvider> provider_;
+  std::vector<Device> catalog_;
+  std::map<Document, std::set<std::string>> documents_;
+  std::map<Endpoint, Session> sessions_;
+  Document next_document_ = 0;
+  uint64_t next_request_ = 0;
+  bool closed_ = false;
+  SEQUENCE_CHECKER(sequence_checker_);
+  base::WeakPtrFactory<MicrophoneBroker> weak_factory_{this};
+};
+
+}  // namespace alloy::capture
+
+#endif  // BRAVE_ALLOY_GUEST_CAPTURE_MICROPHONE_BROKER_H_

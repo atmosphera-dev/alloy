@@ -1,6 +1,38 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import("//testing/test.gni")
+
 source_set("capture") {
   sources = [ "provider.cc" ]
   deps = [ "..:provider_api" ]
+}
+
+if (is_linux) {
+  source_set("microphone_broker") {
+    sources = [
+      "microphone_broker.cc",
+      "microphone_broker.h",
+      "microphone_packet_delivery.h",
+    ]
+    public_deps = [ "..:provider_api", "//base" ]
+  }
+
+  test("alloy_capture_unittests") {
+    sources = [
+      "capture_referee_unittest.cc",
+      "microphone_broker_unittest.cc",
+      "microphone_packet_delivery_unittest.cc",
+      "native_audio_input_unittest.cc",
+      "native_audio_sources_unittest.cc",
+    ]
+    deps = [
+      "..:provider_api",
+      ":microphone_broker",
+      "//base",
+      "//base/test:run_all_unittests",
+      "//base/test:test_support",
+      "//media",
+      "//testing/gtest",
+    ]
+  }
 }

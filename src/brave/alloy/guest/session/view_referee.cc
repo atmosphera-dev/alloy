@@ -84,6 +84,11 @@ ViewReferee::Ticket ViewReferee::AdmitWithClaim(Key key, ClaimedEffect effect) {
   std::lock_guard lock(mutex_);
   return AdmitLocked(key, std::move(effect));
 }
+ViewReferee::Ticket ViewReferee::AdmitCapture(Owner owner, Effect effect) {
+  if (!owner.document || !owner.request || !owner.generation || !effect)
+    return 0;
+  return Admit({owner, 0, Kind::kCapture, 0}, std::move(effect));
+}
 ViewReferee::Ticket ViewReferee::AdmitNativeInteraction(
     Feature feature, Key key, ClaimedEffect effect, const ProviderReply& reply) {
   if (key.kind != Kind::kInteraction || !effect) return 0;
@@ -238,6 +243,24 @@ void ViewReferee::RetireTickets(const std::vector<Ticket>& tickets) {
   }
   Deliver(std::move(effects));
 }
+void ViewReferee::RetireCaptureDocument(uint64_t document) {
+  std::lock_guard delivery(delivery_);
+  Effects effects;
+  {
+    std::lock_guard lock(mutex_);
+    ReadyEntries ready;
+    for (auto found = pending_.begin(); found != pending_.end(); ++found) {
+      const auto& entry = found->second;
+      if (entry.key.kind == Kind::kCapture &&
+          entry.key.owner.document == document && !entry.claim &&
+          !entry.native_claimed) {
+        MarkBatchClaimLocked(found, {Outcome::kRetired}, ready);
+      }
+    }
+    DrainReadyLocked(ready, effects);
+  }
+  Deliver(std::move(effects));
+}
 void ViewReferee::RetireNativeInteractions(Feature feature, std::function<void()> cleanup) {
   std::lock_guard delivery(delivery_);
   Effects effects;
@@ -290,6 +313,7 @@ bool ViewReferee::CommitWithClaim(Ticket ticket, Claim claim, const DeliveryChec
   return admitted;
 }
 bool ViewReferee::SurvivesAdvance(const Entry& entry, const Key& replacement) {
+  if (entry.key.kind == Kind::kCapture) return true;
   return entry.key.owner == replacement.owner &&
       (!entry.key.epoch || entry.key.epoch == replacement.epoch ||
        (entry.allow_future_epoch && entry.key.epoch > replacement.epoch));

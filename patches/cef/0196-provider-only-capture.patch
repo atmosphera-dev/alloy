@@ -1,0 +1,18 @@
+--- a/libcef/browser/media_access_query.cc
++++ b/libcef/browser/media_access_query.cc
+@@ -367,6 +367,15 @@
+ 
+   CefMediaAccessQuery query(browser, request, std::move(callback));
+ 
++  // An Alloy capture provider is the only consent authority. Authorized
++  // microphone requests are handled by the browser's document broker before
++  // reaching this delegate. Do not grant capture via CEF or its command line.
++  if (blink::IsAudioInputMediaType(request.audio_type) ||
++      blink::IsVideoInputMediaType(request.video_type)) {
++    query.ExecuteCallback(CEF_MEDIA_PERMISSION_NONE);
++    return base::NullCallback();
++  }
++
+   if (CheckCommandLinePermission()) {
+     // Allow all requested permissions.
+     query.ExecuteCallback(query.requested_permissions());

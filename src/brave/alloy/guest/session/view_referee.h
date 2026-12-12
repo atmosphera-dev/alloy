@@ -23,7 +23,8 @@ namespace alloy::guest {
 class ViewReferee {
  public:
   enum class Kind { kInteraction, kHeldTouch, kMouseCapture, kPublication,
-                    kFrame, kLease, kTiming, kCpuObservation, kHeldKey };
+                    kFrame, kLease, kTiming, kCpuObservation, kHeldKey,
+                    kCapture };
   enum class Outcome { kDelivered, kCancelled, kRetired, kFailed };
   struct Key {
     Owner owner;
@@ -69,6 +70,10 @@ class ViewReferee {
   bool AttachPopup();
   Ticket Admit(Key key, Effect effect);
   Ticket AdmitWithClaim(Key key, ClaimedEffect effect);
+  // Capture owners use the requesting document, request, and capture
+  // generation, independently of the picture producer's owner/epoch.
+  Ticket AdmitCapture(Owner owner, Effect effect);
+  void RetireCaptureDocument(uint64_t document);
   // Only a ticket owned by this view may defer provider cancellation to the
   // ordered native receipt. Operation names alone do not imply admission.
   Ticket AdmitNativeInteraction(Feature feature, Key key, ClaimedEffect effect,

@@ -1,0 +1,229 @@
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -2867,8 +2867,13 @@
+   if (is_linux) {
+     sources += [
++      "//brave/alloy/guest/capture/browser_microphone_transport.cc",
++      "//brave/alloy/guest/capture/browser_microphone_transport.h",
++      "alloy_microphone_capture.cc",
++      "alloy_microphone_capture.h",
+       "accessibility/browser_accessibility_state_impl_auralinux.cc",
+       "accessibility/browser_accessibility_state_impl_auralinux.h",
+     ]
++    deps += [ "//brave/alloy/guest/capture:microphone_broker" ]
+   }
+ 
+   if (is_chromeos) {
+--- a/content/browser/browser_interface_binders.cc
++++ b/content/browser/browser_interface_binders.cc
+@@ -7,3 +7,4 @@
+ 
+ #include <concepts>
++#include <memory>
+ 
+@@ -23,3 +24,7 @@
+ #include "components/vrp_flags/buildflags.h"
++#if BUILDFLAG(IS_LINUX)
++#include "content/browser/alloy_microphone_capture.h"
++#endif
++
+ #include "content/browser/background_fetch/background_fetch_service_impl.h"
+ #include "content/browser/bad_message.h"
+@@ -1230,3 +1235,39 @@
+         BrowserMainLoop::GetInstance()->media_stream_manager();
+ 
++#if BUILDFLAG(IS_LINUX)
++    // This must run at receiver binding, not when the interface map is
++    // populated and not after the receiver has moved to the IO thread.
++    map->Add<blink::mojom::MediaDevicesDispatcherHost>(base::BindRepeating(
++        [](MediaStreamManager* manager, RenderFrameHost* host,
++           mojo::PendingReceiver<blink::mojom::MediaDevicesDispatcherHost>
++               receiver) {
++          auto* frame = RenderFrameHostImpl::From(host);
++          GetIOThreadTaskRunner({})->PostTask(
++              FROM_HERE,
++              base::BindOnce(
++                  &MediaDevicesDispatcherHost::Create,
++                  frame->GetMainFrame()->GetGlobalFrameToken(),
++                  frame->GetGlobalId(), base::Unretained(manager),
++                  /*is_outermost_main_frame=*/
++                  frame->GetParentOrOuterDocument() == nullptr,
++                  std::make_shared<const AlloyMicrophoneAdmission>(*frame),
++                  std::move(receiver)));
++        },
++        base::Unretained(media_stream_manager)));
++
++    map->Add<blink::mojom::MediaStreamDispatcherHost>(base::BindRepeating(
++        [](MediaStreamManager* manager, RenderFrameHost* host,
++           mojo::PendingReceiver<blink::mojom::MediaStreamDispatcherHost>
++               receiver) {
++          auto* frame = RenderFrameHostImpl::From(host);
++          GetIOThreadTaskRunner({})->PostTask(
++              FROM_HERE,
++              base::BindOnce(
++                  &MediaStreamDispatcherHost::Create, frame->GetGlobalId(),
++                  base::Unretained(manager),
++                  std::make_shared<const AlloyMicrophoneAdmission>(*frame),
++                  std::move(receiver)));
++        },
++        base::Unretained(media_stream_manager)));
++#else
+     map->Add<blink::mojom::MediaDevicesDispatcherHost>(
+@@ -1237,11 +1278,12 @@
+             /*is_outermost_main_frame=*/host->GetParentOrOuterDocument() ==
+-                nullptr),
++                nullptr, /*microphone_admission=*/nullptr),
+         GetIOThreadTaskRunner({}));
+ 
+     map->Add<blink::mojom::MediaStreamDispatcherHost>(
+         base::BindRepeating(&MediaStreamDispatcherHost::Create,
+                             host->GetGlobalId(),
+-                            base::Unretained(media_stream_manager)),
++                            base::Unretained(media_stream_manager), nullptr),
+         GetIOThreadTaskRunner({}));
++#endif
+ 
+     map->Add<media::mojom::VideoCaptureHost>(
+--- a/content/browser/renderer_host/media/media_devices_dispatcher_host.h
++++ b/content/browser/renderer_host/media/media_devices_dispatcher_host.h
+@@ -29,6 +29,7 @@
+ 
+ namespace content {
+ 
++class AlloyMicrophoneAdmission;
+ class AudioOutputAuthorizationHandler;
+ class MediaStreamManager;
+ 
+@@ -39,7 +40,9 @@ class CONTENT_EXPORT MediaDevicesDispatcherHost
+       const GlobalRenderFrameHostToken& main_frame_host_token,
+       GlobalRenderFrameHostId render_frame_host_id,
+       MediaStreamManager* media_stream_manager,
+-      bool is_outermost_main_frame);
++      bool is_outermost_main_frame,
++      std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission =
++          nullptr);
+ 
+   MediaDevicesDispatcherHost(const MediaDevicesDispatcherHost&) = delete;
+   MediaDevicesDispatcherHost& operator=(const MediaDevicesDispatcherHost&) =
+@@ -52,6 +55,7 @@ class CONTENT_EXPORT MediaDevicesDispatcherHost
+       GlobalRenderFrameHostId render_frame_host_id,
+       MediaStreamManager* media_stream_manager,
+       bool is_outermost_main_frame,
++      std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission,
+       mojo::PendingReceiver<blink::mojom::MediaDevicesDispatcherHost> receiver);
+ 
+   // blink::mojom::MediaDevicesDispatcherHost implementation.
+@@ -211,6 +215,7 @@ class CONTENT_EXPORT MediaDevicesDispatcherHost
+ 
+   // The following fields can only be accessed on the IO thread.
+   const raw_ptr<MediaStreamManager> media_stream_manager_;
++  const std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission_;
+ 
+   SelectAudioOutputCallback select_audio_output_callback_;
+ 
+--- a/content/browser/renderer_host/media/media_devices_dispatcher_host.cc
++++ b/content/browser/renderer_host/media/media_devices_dispatcher_host.cc
+@@ -89,12 +89,13 @@ void MediaDevicesDispatcherHost::Create(
+     GlobalRenderFrameHostId render_frame_host_id,
+     MediaStreamManager* media_stream_manager,
+     bool is_outermost_main_frame,
++    std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission,
+     mojo::PendingReceiver<blink::mojom::MediaDevicesDispatcherHost> receiver) {
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M152);
+   media_stream_manager->media_devices_manager()->RegisterDispatcherHost(
+       std::make_unique<MediaDevicesDispatcherHost>(
+           main_frame_host_token, render_frame_host_id, media_stream_manager,
+-          is_outermost_main_frame),
++          is_outermost_main_frame, std::move(microphone_admission)),
+       std::move(receiver));
+ }
+ 
+@@ -102,11 +103,13 @@ MediaDevicesDispatcherHost::MediaDevicesDispatcherHost(
+     const GlobalRenderFrameHostToken& main_frame_host_token,
+     GlobalRenderFrameHostId render_frame_host_id,
+     MediaStreamManager* media_stream_manager,
+-    bool is_outermost_main_frame)
++    bool is_outermost_main_frame,
++    std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission)
+     : main_frame_host_token_(main_frame_host_token),
+       render_frame_host_id_(render_frame_host_id),
+       is_outermost_main_frame_(is_outermost_main_frame),
+       media_stream_manager_(media_stream_manager),
++      microphone_admission_(std::move(microphone_admission)),
+       num_pending_audio_input_parameters_(0),
+       authorization_handler_factory_callback_(base::BindRepeating(
+           &MediaDevicesDispatcherHost::CreateAuthorizationHandler,
+--- a/content/browser/renderer_host/media/media_stream_dispatcher_host.h
++++ b/content/browser/renderer_host/media/media_stream_dispatcher_host.h
+@@ -5,6 +5,7 @@
+ #ifndef CONTENT_BROWSER_RENDERER_HOST_MEDIA_MEDIA_STREAM_DISPATCHER_HOST_H_
+ #define CONTENT_BROWSER_RENDERER_HOST_MEDIA_MEDIA_STREAM_DISPATCHER_HOST_H_
+ 
++#include <memory>
+ #include <string>
+ #include <utility>
+ 
+@@ -31,6 +32,7 @@
+ 
+ namespace content {
+ 
++class AlloyMicrophoneAdmission;
+ class MediaStreamManager;
+ 
+ // MediaStreamDispatcherHost is a delegate for Media Stream API messages used by
+@@ -39,8 +41,10 @@ class MediaStreamManager;
+ class CONTENT_EXPORT MediaStreamDispatcherHost
+     : public blink::mojom::MediaStreamDispatcherHost {
+  public:
+-  MediaStreamDispatcherHost(GlobalRenderFrameHostId render_frame_host_id,
+-                            MediaStreamManager* media_stream_manager);
++  MediaStreamDispatcherHost(
++      GlobalRenderFrameHostId render_frame_host_id,
++      MediaStreamManager* media_stream_manager,
++      std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission = nullptr);
+ 
+   MediaStreamDispatcherHost(const MediaStreamDispatcherHost&) = delete;
+   MediaStreamDispatcherHost& operator=(const MediaStreamDispatcherHost&) =
+@@ -50,6 +54,7 @@ class CONTENT_EXPORT MediaStreamDispatcherHost
+   static void Create(
+       GlobalRenderFrameHostId render_frame_host_id,
+       MediaStreamManager* media_stream_manager,
++      std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission,
+       mojo::PendingReceiver<blink::mojom::MediaStreamDispatcherHost> receiver);
+ 
+   void OnWebContentsFocused();
+@@ -227,6 +232,7 @@ class CONTENT_EXPORT MediaStreamDispatcherHost
+   const GlobalRenderFrameHostId render_frame_host_id_;
+   const int requester_id_;
+   raw_ptr<MediaStreamManager> media_stream_manager_;
++  const std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission_;
+   mojo::Remote<blink::mojom::MediaStreamDeviceObserver>
+       media_stream_device_observer_;
+   GetMediaDeviceSaltAndOriginCallback get_salt_and_origin_cb_;
+--- a/content/browser/renderer_host/media/media_stream_dispatcher_host.cc
++++ b/content/browser/renderer_host/media/media_stream_dispatcher_host.cc
+@@ -214,8 +214,10 @@
+ MediaStreamDispatcherHost::MediaStreamDispatcherHost(
+     GlobalRenderFrameHostId render_frame_host_id,
+-    MediaStreamManager* media_stream_manager)
++    MediaStreamManager* media_stream_manager,
++    std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission)
+     : render_frame_host_id_(render_frame_host_id),
+       requester_id_(next_requester_id_++),
+       media_stream_manager_(media_stream_manager),
++      microphone_admission_(std::move(microphone_admission)),
+       get_salt_and_origin_cb_(
+           base::BindRepeating(&GetMediaDeviceSaltAndOrigin)) {
+@@ -244,9 +246,10 @@
+     GlobalRenderFrameHostId render_frame_host_id,
+     MediaStreamManager* media_stream_manager,
++    std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission,
+     mojo::PendingReceiver<blink::mojom::MediaStreamDispatcherHost> receiver) {
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M152);
+ 
+   media_stream_manager->RegisterDispatcherHost(
+-      std::make_unique<MediaStreamDispatcherHost>(render_frame_host_id,
+-                                                  media_stream_manager),
++      std::make_unique<MediaStreamDispatcherHost>(
++          render_frame_host_id, media_stream_manager, std::move(microphone_admission)),
+       std::move(receiver));

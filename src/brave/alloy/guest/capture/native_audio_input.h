@@ -1,0 +1,93 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#ifndef BRAVE_ALLOY_GUEST_CAPTURE_NATIVE_AUDIO_INPUT_H_
+#define BRAVE_ALLOY_GUEST_CAPTURE_NATIVE_AUDIO_INPUT_H_
+
+#include <array>
+#include <memory>
+#include <string>
+
+#include "base/containers/span.h"
+#include "base/functional/callback.h"
+#include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
+#include "base/sequence_checker.h"
+#include "base/time/time.h"
+#include "media/audio/audio_io.h"
+#include "media/base/audio_glitch_info.h"
+
+namespace media {
+class AudioBus;
+}  // namespace media
+
+namespace alloy::capture {
+
+inline constexpr int kMicrophonePacketFrames = 480;
+inline constexpr int kMicrophoneSampleRate = 48000;
+
+enum class MicrophoneIngressResult { kAccepted, kRejectedInvalid, kFull, kEnded };
+
+// Audio utility process endpoint. Construct and use it on the audio manager's
+// sequence, only for a capture source authorized by the browser. The manager
+// owns the stream via its ordinary input-stream lifetime.
+class NativeAudioInput final : public media::AudioInputStream {
+ public:
+  using Release = base::OnceCallback<void(media::AudioInputStream*)>;
+
+  struct RecordingEvents {
+    base::OnceClosure started;
+    base::OnceClosure ended;
+  };
+
+  NativeAudioInput(int channels, Release release, RecordingEvents events = {});
+  ~NativeAudioInput() override;
+
+  NativeAudioInput(const NativeAudioInput&) = delete;
+  NativeAudioInput& operator=(const NativeAudioInput&) = delete;
+
+  OpenOutcome Open() override;
+  void Start(AudioInputCallback* callback) override;
+  void Stop() override;
+  void Close() override;
+  double GetMaxVolume() override;
+  void SetVolume(double volume) override;
+  double GetVolume() override;
+  bool SetAutomaticGainControl(bool enabled) override;
+  bool GetAutomaticGainControl() override;
+  bool IsMuted() override;
+  void SetOutputDeviceForAec(const std::string& device_id) override;
+
+  MicrophoneIngressResult PushPacket(base::span<const float> planar_pcm,
+                                    base::TimeTicks first_sample_time,
+                                    const media::AudioGlitchInfo& glitch);
+  void Revoke();
+
+ private:
+  static constexpr size_t kIngressCapacity = 8;
+  struct Packet {
+    std::array<float, 2 * kMicrophonePacketFrames> pcm;
+    base::TimeTicks time;
+    media::AudioGlitchInfo glitch;
+  };
+
+  void ScheduleDrain();
+  void DrainOne();
+  void NotifyEnded();
+
+  SEQUENCE_CHECKER(sequence_checker_);
+  Release release_;
+  RecordingEvents events_;
+  const std::unique_ptr<media::AudioBus> bus_;
+  raw_ptr<AudioInputCallback> callback_ = nullptr;
+  std::array<Packet, kIngressCapacity> ingress_;
+  size_t head_ = 0;
+  size_t queued_ = 0;
+  base::TimeTicks last_capture_;
+  bool open_ = false;
+  bool revoked_ = false;
+  base::WeakPtrFactory<NativeAudioInput> weak_factory_{this};
+};
+
+}  // namespace alloy::capture
+
+#endif  // BRAVE_ALLOY_GUEST_CAPTURE_NATIVE_AUDIO_INPUT_H_

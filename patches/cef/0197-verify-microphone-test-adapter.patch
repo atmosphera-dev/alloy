@@ -1,0 +1,30 @@
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -115,6 +115,12 @@
+ import("//tools/v8_context_snapshot/v8_context_snapshot.gni")
+ import("//ui/gl/features.gni")
+ import("//v8/gni/v8.gni")
++
++declare_args() {
++  # Phase 2A integration fixture; replaced by public binders in phase 2B.
++  alloy_enable_microphone_test_adapter = false
++}
++
+ if (is_clang) {
+   import("//build/config/clang/clang.gni")
+ }
+@@ -522,6 +528,14 @@
+     "//ui/views:test_support",
+   ]
+ 
++  if (is_linux && alloy_enable_microphone_test_adapter) {
++    sources += [ "libcef/browser/test/alloy_microphone_test_adapter.cc" ]
++    deps += [
++      "//brave/alloy/guest/capture:microphone_broker",
++      "//content/public/browser",
++    ]
++  }
++
+   configs += [
+     ":libcef_includes_config",
+   ]

@@ -1,0 +1,70 @@
+--- a/services/audio/public/mojom/audio_service.mojom
++++ b/services/audio/public/mojom/audio_service.mojom
+@@ -26,6 +26,13 @@
+   OnRecordingEnded();
+ };
+ 
++enum AlloyInputIngressResult {
++  ACCEPTED,
++  REJECTED_INVALID,
++  FULL,
++  ENDED,
++};
++
+ [ServiceSandbox=sandbox.mojom.Sandbox.kAudio,
+  RequireContext=sandbox.mojom.Context.kBrowser]
+ interface AudioService {
+@@ -44,7 +51,7 @@
+                  array<float> pcm,
+                  mojo_base.mojom.TimeTicks first_sample_time,
+                  mojo_base.mojom.TimeDelta gap_duration,
+-                 uint32 gap_count) => (bool delivered);
++                 uint32 gap_count) => (AlloyInputIngressResult result);
+ 
+   [EnableIf=alloy_capture, AllowedContext=sandbox.mojom.Context.kBrowser]
+   RevokeAlloyInput(mojo_base.mojom.UnguessableToken endpoint);
+--- a/services/audio/service.cc
++++ b/services/audio/service.cc
+@@ -142,11 +142,24 @@
+       audio_manager_accessor_->GetAudioManager()->GetAlloyCaptureSources();
+-  const bool gap_valid = !gap_duration.is_negative() && !gap_duration.is_max() &&
+-                         (gap_duration.is_zero() == (gap_count == 0));
+-  const bool delivered =
+-      sources && gap_valid &&
+-      sources->Push(endpoint.ToString(), pcm, first_sample_time,
+-                    {gap_duration, gap_count});
+-  std::move(callback).Run(delivered);
++  using NativeResult = alloy::capture::MicrophoneIngressResult;
++  using Result = mojom::AlloyInputIngressResult;
++  const NativeResult result =
++      sources ? sources->Push(endpoint.ToString(), pcm, first_sample_time,
++                              {gap_duration, gap_count})
++              : NativeResult::kEnded;
++  switch (result) {
++    case NativeResult::kAccepted:
++      std::move(callback).Run(Result::ACCEPTED);
++      break;
++    case NativeResult::kRejectedInvalid:
++      std::move(callback).Run(Result::REJECTED_INVALID);
++      break;
++    case NativeResult::kFull:
++      std::move(callback).Run(Result::FULL);
++      break;
++    case NativeResult::kEnded:
++      std::move(callback).Run(Result::ENDED);
++      break;
++  }
+ }
+ 
+ void Service::RevokeAlloyInput(const base::UnguessableToken& endpoint) {
+--- a/services/audio/test/fake_audio_service.h
++++ b/services/audio/test/fake_audio_service.h
+@@ -39,7 +39,7 @@
+                       base::TimeDelta gap_duration,
+                       uint32_t gap_count,
+                       PushAlloyInputCallback callback) override {
+-    std::move(callback).Run(false);
++    std::move(callback).Run(mojom::AlloyInputIngressResult::ENDED);
+   }
+   void RevokeAlloyInput(const base::UnguessableToken& endpoint) override {}
+ #endif

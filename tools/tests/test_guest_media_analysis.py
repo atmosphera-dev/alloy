@@ -9,17 +9,24 @@ import sys
 import tempfile
 import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from guest_test_support.media.analyze import (input_latency, legacy_recording_metrics, live_numbered_metrics,
-    monitor_beeps, numbered_metrics, observed_flashes, pair, pair_live_cues, pulse_samples,
+from guest_test_support.media.analyze import (has_picture_identity, input_latency, legacy_recording_metrics,
+    live_numbered_metrics, monitor_beeps, numbered_metrics, observed_flashes, pair, pair_live_cues, pulse_samples,
     presentation_references, read_av_metric)
 from guest_test_support.media import numbered_av
 
 
 class MediaAnalysisTests(unittest.TestCase):
+    def test_picture_identity_selection_keeps_valid_unnumbered_rows(self):
+        unnumbered = dict(numbered=False, flash=False)
+        numbered = dict(numbered=True, number=30, flash=True)
+        pictures = [unnumbered, dict(identity_missing=True), numbered]
+        self.assertEqual(list(filter(has_picture_identity, pictures)), [unnumbered, numbered])
+
     def test_cpu_response_cannot_belong_to_a_probe_before_the_next_click(self):
         events = [dict(event='click-queued', capture_us=at) for at in (1, 20, 40, 70)]
         pictures = [dict(app_us=at, response=response) for at, response in
                     ((10, False), (40, True), (50, True), (75, False))]
+        pictures.insert(2, dict(app_us=45, identity_missing=True))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'presented.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in pictures))

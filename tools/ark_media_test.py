@@ -625,6 +625,7 @@ def assessment(root, events, seconds, analyze, visibility, collection=None):
     valid_intervals = collection['valid_intervals'] if collection else None
     valid = bool(valid_intervals) if collection else visibility['valid']
     pictures = analyze.rows(app / 'presented.jsonl')
+    identity_missing_app_us = [row['app_us'] for row in pictures if not analyze.has_picture_identity(row)]
     references = analyze.presentation_references(pictures) if pictures else dict(passed=None, presentations=0,
         early_presentations=None, scope='No actual presentation feedback; reference gate unavailable, not passed.')
     # Preserve all raw data. Never grade visibility-invalid live observations or
@@ -648,7 +649,7 @@ def assessment(root, events, seconds, analyze, visibility, collection=None):
         rate_seconds = max(0, (last - first) / 60)
     delivered = {v['number'] for v in events if v['event'] == 'frame' and v['numbered']
                  and first <= v['number'] < last}
-    presented = {v['number'] for v in pictures
+    presented = {v['number'] for v in filter(analyze.has_picture_identity, pictures)
                   if v['numbered'] and first <= v['number'] < last and
                   (valid_intervals is None or contains(valid_intervals, v['app_us']))}
     decoded_ids = decode_recorded_ids(app / 'recording.mkv', root / 'rate-decode.log')
@@ -679,10 +680,12 @@ def assessment(root, events, seconds, analyze, visibility, collection=None):
     checks['source_reference_not_early'] = references['passed']
     # The recording stamps app admission, not when pictures and sound reach the user.
     return dict(seconds=seconds, checks=checks, passed=check_status(checks) == 'PASS', rates=rates,
-                app=state, live_av=live['av'] if live else None,
-                live_av_cues={key: value for key, value in live.items() if key != 'av'} if live else None,
-                recorded_av=recording['av'], recorded_av_legacy=recording.get('legacy'), input=inputs,
-                input_endpoints=endpoints, audio_invalid_intervals=audio_invalid,
+                 app=state, live_av=live['av'] if live else None,
+                 live_av_cues={key: value for key, value in live.items() if key != 'av'} if live else None,
+                 recorded_av=recording['av'], recorded_av_error=recording.get('error'),
+                 recorded_av_legacy=recording.get('legacy'), input=inputs,
+                 input_endpoints=endpoints, audio_invalid_intervals=audio_invalid,
+                 identity_missing_count=len(identity_missing_app_us), identity_missing_app_us=identity_missing_app_us,
                 status=check_status(checks),
                 max_picture_pts_error_us=pts_error, source_reference_presentation=references)
 

@@ -37,6 +37,11 @@ def rows(path):
         return [json.loads(line) for line in source if line.strip()]
 
 
+def has_picture_identity(row):
+    """Select rows with decoded content, including valid unnumbered pictures."""
+    return not row.get('identity_missing', False)
+
+
 def presentation_references(pictures):
     """Check actual feedback against source references, including clock bounds."""
     assert pictures, 'no actual presentation feedback'
@@ -277,20 +282,21 @@ def monitor_beeps(timing, onsets):
 
 def presentation(root, valid_intervals=None, *, numbered_cues=False, allow_partial=False):
     pictures = rows(root / 'presented.jsonl')
+    identified = list(filter(has_picture_identity, pictures))
     state = json.loads((root / 'result.json').read_text())
     source_start = state['audio_base_us']
     source_end = source_start + state['audio_frames'] * 1000000 / 48000
     references, excluded = observed_flashes(
-        [(v['reference_us'], v['flash']) for v in pictures], source_start, source_end)
+        [(v['reference_us'], v['flash']) for v in identified], source_start, source_end)
     selected = set(references)
-    flashes = [v['app_us'] / 1000000 for i, v in enumerate(pictures)
-        if v['flash'] and (i == 0 or not pictures[i-1]['flash']) and v['reference_us'] in selected]
+    flashes = [v['app_us'] / 1000000 for i, v in enumerate(identified)
+        if v['flash'] and (i == 0 or not identified[i-1]['flash']) and v['reference_us'] in selected]
     timing = rows(root / 'monitor.jsonl')
     samples = array('f'); samples.frombytes((root / 'monitor.f32').read_bytes())
     onsets = pulse_samples(samples, channels=2)
     monitor_times = dict(monitor_beeps(timing, ((sample, sample) for sample in onsets)))
     beeps = list(monitor_times.values())
-    receipt = dict(unique_frames=len({row['number'] for row in pictures if row['numbered']}),
+    receipt = dict(unique_frames=len({row['number'] for row in identified if row['numbered']}),
         ticks=len(pictures), source_audio_observation_us=[source_start, source_end],
         excluded_unobserved_flash_references_us=excluded)
     if not numbered_cues:
@@ -299,7 +305,7 @@ def presentation(root, valid_intervals=None, *, numbered_cues=False, allow_parti
     coverage = (valid[0]['first_app_us'] / 1000000,
                 valid[-1]['first_app_us'] / 1000000 + valid[-1]['frames'] / 48000) if valid else (0, 0)
     numbered_pictures = ((row['number'] if row['numbered'] else None, row['flash'], row['app_us'] / 1000000)
-                         for row in pictures)
+                         for row in identified)
     if allow_partial:
         return dict(receipt, monitor_observation_seconds=coverage,
                     **live_numbered_metrics(numbered_pictures, samples, onsets, monitor_times,
@@ -315,7 +321,7 @@ def input_latency(events, root, valid_intervals=None):
     pictures = rows(root / 'presented.jsonl')
     captures = sorted(e['capture_us'] for e in events if e['event'] == 'click-queued')
     transitions, previous = [], False
-    for row in pictures:
+    for row in filter(has_picture_identity, pictures):
         if row['response'] != previous:
             transitions.append(row['app_us'])
         previous = row['response']

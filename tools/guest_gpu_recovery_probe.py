@@ -242,7 +242,8 @@ def run(runtime, evidence, server, exhaust):
                                 same_generation=a['generation'] == b['generation'])
                            for a, b in zip(delivered, delivered[1:]) if
                            b['sequence'] != a['sequence'] + 1 or b['dropped'] != a['dropped']]
-        pictures = [p for p in analyze.rows(app / 'presented.jsonl') if p['numbered']]
+        pictures = [p for p in filter(analyze.has_picture_identity, analyze.rows(app / 'presented.jsonl'))
+                    if p['numbered']]
         source_references(app, state, pictures)
         live_samples = playback_offsets(app, pictures, sheds)
         raw_capture = playback_offsets(app, pictures, sheds, raw_capture=True)

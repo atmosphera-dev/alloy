@@ -96,8 +96,8 @@ def run(client, evidence, url, seconds):
     end = stats(text)
     assert end['selected_mode'] == (1920, 1080, 60), end
     client.finish()
-    from .analyze import rows
-    presented = rows(evidence / 'app/presented.jsonl')
+    from .analyze import has_picture_identity, rows
+    presented = filter(has_picture_identity, rows(evidence / 'app/presented.jsonl'))
     recorded = rows(evidence / 'app/recorded.jsonl')
     delivery = [v for v in client.events[after:] if v['event'] == 'frame']
     audio = [v for v in client.events[after:] if v['event'] == 'pcm']

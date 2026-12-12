@@ -704,7 +704,7 @@ print('OWNED_DESCENDANTS_REAPED')
                 data['recording']['av'][key] = value
                 self.assertEqual(runner.check_status(runner.gate_checks(**data)), 'PASS')
 
-    def test_assessment_grades_a_621ms_matching_cue_as_failure(self):
+    def assess_live_cues(self, *, missing_time=None):
         app = self.root / 'app'
         app.mkdir()
         state = dict(self.gate_values()['state'], audio_base_us=0, audio_frames=13*48000,
@@ -722,27 +722,56 @@ print('OWNED_DESCENDANTS_REAPED')
             for i in range(-7000, -150):
                 pcm[(onset + i) * 2] = sum(.026 * math.sin(2 * math.pi * f * i / 48000) for f in tones)
             pcm[onset * 2] = .3
+        intervals = [(1_000_000, 14_000_000)]
+        if missing_time is not None:
+            # The readback failure lands one microsecond after INVALID ends.
+            intervals = [(1_000_000, missing_time - 500_001), (missing_time - 1, 14_000_000)]
+            pictures.append(dict(app_us=missing_time, reference_app_us=missing_time - 8,
+                                 reference_us=missing_time - 8, mapping_uncertainty_us=1,
+                                 identity_missing=True))
+            pictures.sort(key=lambda row: row['app_us'])
         (app / 'presented.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in pictures))
         (app / 'monitor.jsonl').write_text(json.dumps(dict(first_app_us=1_000_000, first_sample=0, frames=13*48000)))
         (app / 'recorded.jsonl').touch()
         (app / 'monitor.f32').write_bytes(pcm.tobytes())
         events = [dict(event='frame', numbered=True, number=750), dict(event='pcm', frames=480)]
-        collection = dict(valid_intervals=[(1_000_000, 14_000_000)], valid_seconds=13,
+        collection = dict(valid_intervals=intervals, valid_seconds=12.5 if missing_time else 13,
                           input_valid_intervals=[], end_app_us=14_000_000)
-        recording = dict(decoded_frames=1, audio_frames=480, av=None)
+        # Both recorded endpoints omit cue 4: the remaining matches do not
+        # make it a continuous recording.
+        recorded_cues = [(cue, 2 * cue) for cue in (0, 1, 2, 3, 5, 6)]
+        recording = dict(decoded_frames=1, audio_frames=480, **analyze.read_av_metric(
+            numbered_av.pair_cues, recorded_cues, recorded_cues, (0, 14)))
         with mock.patch.object(analyze, 'recording', return_value=recording), \
              mock.patch.object(runner, 'decode_recorded_ids', return_value=[750]), \
              mock.patch.object(runner, 'capture', return_value='{"streams": [{"time_base": "1/1000"}]}'), \
              mock.patch.object(runner.mux_timing, 'check_frames', return_value=0), \
              mock.patch('guest_test_support.media.endpoints.export',
                         return_value=dict(valid_presentation=dict(samples=0), valid_order_failed=False)):
-            result = runner.assessment(self.root, events, 8, analyze, dict(valid=True), collection)
+            return runner.assessment(self.root, events, 8, analyze, dict(valid=True), collection)
+
+    def test_assessment_grades_a_621ms_matching_cue_as_failure(self):
+        result = self.assess_live_cues()
         self.assertEqual(result['live_av']['cue_ids'], [3, 4, 5])
         self.assertAlmostEqual(result['live_av']['max_abs_offset_us'], 621_000)
         self.assertIs(result['checks']['live_av'], False)
         self.assertEqual(result['status'], 'FAIL')
         self.assertEqual([cue for cue, _ in result['live_av_cues']['flash_cues']], list(range(6)))
         self.assertEqual([cue for cue, _ in result['live_av_cues']['beep_cues']], list(range(6)))
+
+    def test_assessment_reports_missing_identity_just_after_invalid_interval(self):
+        missing_time = 6_750_001
+        result = self.assess_live_cues(missing_time=missing_time)
+        self.assertEqual(result['live_av']['cue_ids'], [3, 4, 5])
+        self.assertIs(result['checks']['live_av'], False)
+        self.assertEqual(result['identity_missing_count'], 1)
+        self.assertEqual(result['identity_missing_app_us'], [missing_time])
+        self.assertEqual(result['live_av_cues']['ticks'], 13)
+        self.assertEqual(result['source_reference_presentation']['presentations'], 13)
+        self.assertEqual(result['source_reference_presentation']['min_reference_margin_us'], 7)
+        self.assertAlmostEqual(result['rates']['presentation'], 3 / 12.5)
+        self.assertIsNone(result['recorded_av'])
+        self.assertIn('missing or out-of-order cue IDs', result['recorded_av_error'])
 
     def test_packaged_fixture_decodes_numbered_picture_and_waveform_cues(self):
         fixture = ark_fixture(self.root, seconds=3)

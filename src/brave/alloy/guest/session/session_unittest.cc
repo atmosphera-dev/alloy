@@ -614,6 +614,7 @@ TEST(GuestProviders, MicrophoneResourcePairRequiresExactCall) {
   ASSERT_TRUE(pair({call.feature, call.id, call.operation, {}}));
   EXPECT_TRUE(IsCaptureResource(call.feature, call.operation));
   EXPECT_TRUE(IsCaptureResource(Feature::kCapture, kCameraFrameOperation));
+  EXPECT_TRUE(IsCaptureResource(Feature::kCapture, kDisplayFrameOperation));
   EXPECT_FALSE(IsCaptureResource(Feature::kMedia, call.operation));
   EXPECT_FALSE(IsCaptureResource(Feature::kMedia, kCameraFrameOperation));
   EXPECT_FALSE(IsCaptureResource(Feature::kCapture, "microphone-packet"));

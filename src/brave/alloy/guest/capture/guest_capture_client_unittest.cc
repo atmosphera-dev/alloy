@@ -7,6 +7,7 @@
 #include "base/test/bind.h"
 #include "base/test/task_environment.h"
 #include "brave/alloy/guest/capture/guest_camera_control.h"
+#include "brave/alloy/guest/capture/guest_display_control.h"
 #include "brave/alloy/guest/capture/guest_camera_host.h"
 #include "brave/alloy/guest/capture/guest_microphone_control.h"
 #include "brave/alloy/guest/capture/guest_microphone_ring.h"
@@ -70,7 +71,9 @@ class GuestMicrophoneClientTest : public testing::Test {
     endpoint.capture_resource = [this](std::string operation, std::string payload,
                                        base::ScopedFD fd,
                                        guest::ExtensionCompletion completion) {
-      if (operation == guest::kCameraFrameOperation) {
+      if (operation == guest::kCameraFrameOperation ||
+          operation == guest::kDisplayFrameOperation) {
+        frame_operations.push_back(operation);
         frames.push_back({std::move(payload), std::move(fd), std::move(completion)});
         return true;
       }
@@ -88,7 +91,7 @@ class GuestMicrophoneClientTest : public testing::Test {
   void Bind() {
     ASSERT_TRUE(BindGuestCapture(MakeEndpoint(), tasks.GetMainThreadTaskRunner(),
                                  {provider, {{"tone", "Tone", 1}}, nullptr, {}},
-                                 [this](bool ok, std::shared_ptr<GuestCameraFeed> f) {
+                                 [this](bool ok, std::shared_ptr<GuestCaptureFeed> f) {
                                    ready = ok;
                                    EXPECT_FALSE(f);
                                  }));
@@ -131,6 +134,7 @@ class GuestMicrophoneClientTest : public testing::Test {
     guest::ExtensionCompletion completion;
   };
   std::vector<FrameCall> frames;
+  std::vector<std::string> frame_operations;
   int mapped = 0;
   bool ready = false;
 };
@@ -234,7 +238,7 @@ class GuestCameraClientTest : public GuestMicrophoneClientTest {
     ASSERT_TRUE(BindGuestCapture(
         MakeEndpoint(), tasks.GetMainThreadTaskRunner(),
         {nullptr, {}, camera, {{"cam", "Camera", "", {kCameraFormat}}}},
-        [this](bool ok, std::shared_ptr<GuestCameraFeed> f) {
+        [this](bool ok, std::shared_ptr<GuestCaptureFeed> f) {
           ready = ok;
           feed = std::move(f);
         }));
@@ -272,7 +276,7 @@ class GuestCameraClientTest : public GuestMicrophoneClientTest {
   bool Write(uint8_t value) {
     const auto layout = VideoFrameLayout::ForFormat(kCameraFormat.frame);
     std::vector<std::vector<uint8_t>> data;
-    std::vector<GuestCameraPlane> planes;
+    std::vector<GuestVideoPlane> planes;
     for (size_t i = 0; i < layout->plane_count; ++i) {
       data.emplace_back(layout->planes[i].stride * layout->planes[i].rows, value);
     }
@@ -285,7 +289,7 @@ class GuestCameraClientTest : public GuestMicrophoneClientTest {
 
   std::shared_ptr<CameraProviderFake> camera =
       std::make_shared<CameraProviderFake>();
-  std::shared_ptr<GuestCameraFeed> feed;
+  std::shared_ptr<GuestCaptureFeed> feed;
 };
 
 TEST_F(GuestCameraClientTest, ConsentAnswerNamesTheExactRequest) {
@@ -378,6 +382,173 @@ TEST_F(GuestCameraClientTest, DisconnectEndsRequestsAndStreamsThenUnbinds) {
                                       "unbound"}),
             camera->events);
   EXPECT_FALSE(camera->consent->Allow("cam"));  // Cancelled, never answered.
+}
+
+class DisplayProviderFake final : public DisplayProvider {
+ public:
+  void OnCaptureRequest(const DisplayRequestInfo& info,
+                        std::shared_ptr<DisplayConsent> value) override {
+    events.push_back("request");
+    consent = std::move(value);
+  }
+  void OnCaptureRequestEnded(uint64_t id, CaptureRequestOutcome outcome,
+                             CaptureEndReason reason) override {
+    events.push_back("request-ended");
+    request_ends.push_back(reason);
+  }
+  void OnVideoStreamStart(const DisplayStreamInfo& info,
+                          scoped_refptr<VideoStreamStart> reply) override {
+    events.push_back("start");
+    source = info.source;
+    start = std::move(reply);
+  }
+  void OnRefreshRequested(uint64_t id) override { refreshes.push_back(id); }
+  void OnStreamEnded(uint64_t id, CaptureEndReason reason) override {
+    events.push_back("end");
+    endings.push_back(reason);
+  }
+  void OnUnbound() override { events.push_back("unbound"); }
+
+  std::shared_ptr<DisplayConsent> consent;
+  scoped_refptr<VideoStreamStart> start;
+  DisplaySource source;
+  std::vector<uint64_t> refreshes;
+  std::vector<std::string> events;
+  std::vector<CaptureEndReason> request_ends;
+  std::vector<CaptureEndReason> endings;
+};
+
+const DisplaySource kScreen{"node-2", "Screen", DisplaySurface::kMonitor};
+const VideoStreamFormat kDisplayInitial{{16, 8, VideoPixelFormat::kArgb8888}, 10};
+
+class GuestDisplayClientTest : public GuestMicrophoneClientTest {
+ protected:
+  void BindDisplay() {
+    GuestCaptureProviders providers;
+    providers.display = display;
+    ASSERT_TRUE(BindGuestCapture(
+        MakeEndpoint(), tasks.GetMainThreadTaskRunner(), std::move(providers),
+        [this](bool ok, std::shared_ptr<GuestCaptureFeed> f) {
+          ready = ok;
+          feed = std::move(f);
+        }));
+    calls.front().completion(ProviderResult::kOk, 1000, "1000");
+    tasks.RunUntilIdle();
+    ASSERT_EQ(2u, calls.size());
+    EXPECT_EQ(kDisplayBind, calls.back().operation);
+    EXPECT_TRUE(calls.back().payload.empty());
+    calls.back().completion(ProviderResult::kOk, 0, {});
+    tasks.RunUntilIdle();
+    ASSERT_TRUE(ready && feed);
+  }
+
+  void Send(const char* op, std::string payload) {
+    sink->Event(kOuter, op, std::move(payload));
+    tasks.RunUntilIdle();
+  }
+
+  void StartDisplay() {
+    std::string payload;
+    ASSERT_TRUE(PackDisplayStart({kOwner, kScreen, 3}, &payload));
+    Send(kDisplayStart, payload);
+    ASSERT_TRUE(display->start);
+    EXPECT_EQ(kScreen, display->source);
+    ASSERT_TRUE(display->start->Started(kDisplayInitial, 2));
+    tasks.RunUntilIdle();
+    EXPECT_EQ(kDisplayStarted, calls.back().operation);
+  }
+
+  bool Write(VideoFrameFormat format, uint8_t value) {
+    const auto layout = VideoFrameLayout::ForFormat(format);
+    std::vector<std::vector<uint8_t>> data;
+    std::vector<GuestVideoPlane> planes;
+    for (size_t i = 0; i < layout->plane_count; ++i) {
+      data.emplace_back(layout->planes[i].stride * layout->planes[i].rows, value);
+    }
+    for (size_t i = 0; i < layout->plane_count; ++i) {
+      planes.push_back({data[i], layout->planes[i].stride});
+    }
+    return feed->WriteFrame(kOwner.generation, format, planes,
+                            base::TimeTicks::Now());
+  }
+
+  std::shared_ptr<DisplayProviderFake> display =
+      std::make_shared<DisplayProviderFake>();
+  std::shared_ptr<GuestCaptureFeed> feed;
+};
+
+TEST_F(GuestDisplayClientTest, SelectionAnswersTheExactRequestWithoutAudio) {
+  BindDisplay();
+  DisplayRequestInfo info;
+  info.owner = kOwner;
+  info.audio_requested = true;
+  std::string payload;
+  ASSERT_TRUE(PackDisplayRequest(info, &payload));
+  Send(kDisplayRequest, payload);
+  ASSERT_TRUE(display->consent);
+  EXPECT_FALSE(display->consent->Allow({kScreen, true}));
+  ASSERT_TRUE(display->consent->Allow({kScreen, false}));
+  tasks.RunUntilIdle();
+  EXPECT_EQ(kDisplayConsent, calls.back().operation);
+  const auto answer = UnpackDisplayConsent(calls.back().payload);
+  ASSERT_TRUE(answer && answer->second);
+  EXPECT_EQ(kOwner, answer->first);
+  EXPECT_EQ(kScreen, answer->second->source);
+}
+
+TEST_F(GuestDisplayClientTest, FramesOfAnySizeUseDisplaySlotsAndRefreshArrives) {
+  BindDisplay();
+  StartDisplay();
+  ASSERT_TRUE(Write({16, 8, VideoPixelFormat::kArgb8888}, 1));
+  ASSERT_TRUE(Write({64, 32, VideoPixelFormat::kNv12}, 2));
+  ASSERT_EQ(2u, frames.size());
+  EXPECT_EQ((std::vector<std::string>{guest::kDisplayFrameOperation,
+                                      guest::kDisplayFrameOperation}),
+            frame_operations);
+  EXPECT_EQ((VideoFrameFormat{64, 32, VideoPixelFormat::kNv12}),
+            UnpackCameraFrame(frames[1].payload)->format);
+  std::string payload;
+  ASSERT_TRUE(PackDisplayOwner(kOwner, &payload));
+  Send(kDisplayRefresh, payload);
+  EXPECT_EQ(std::vector<uint64_t>{kOwner.generation}, display->refreshes);
+  ASSERT_TRUE(feed->SetMuted(kOwner.generation, true));
+  EXPECT_EQ(kDisplayMute, calls.back().operation);
+}
+
+TEST_F(GuestDisplayClientTest, AppEndAndLateFailNameTheStartedStream) {
+  BindDisplay();
+  EXPECT_FALSE(feed->EndStream(kOwner.generation));
+  StartDisplay();
+  ASSERT_TRUE(feed->EndStream(kOwner.generation));
+  EXPECT_EQ(kDisplayStop, calls.back().operation);
+  EXPECT_EQ(kOwner, UnpackDisplayOwner(calls.back().payload));
+  ASSERT_TRUE(feed->FailStream(kOwner.generation));
+  EXPECT_EQ(kDisplayDeviceError, calls.back().operation);
+  std::string payload;
+  ASSERT_TRUE(PackCameraEnd({kOwner, CaptureEndReason::kRevoked}, &payload));
+  Send(kDisplayEnd, payload);
+  Send(kDisplayEnd, payload);
+  EXPECT_EQ(std::vector{CaptureEndReason::kRevoked}, display->endings);
+  EXPECT_FALSE(feed->EndStream(kOwner.generation));
+  EXPECT_FALSE(Write({16, 8, VideoPixelFormat::kArgb8888}, 1));
+}
+
+TEST_F(GuestDisplayClientTest, DisconnectEndsRequestsAndStreamsThenUnbinds) {
+  BindDisplay();
+  StartDisplay();
+  DisplayRequestInfo info;
+  info.owner = {2, 3, 9, 9};
+  std::string payload;
+  ASSERT_TRUE(PackDisplayRequest(info, &payload));
+  Send(kDisplayRequest, payload);
+  sink->Retire();
+  tasks.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureEndReason::kDisconnected}, display->request_ends);
+  EXPECT_EQ(std::vector{CaptureEndReason::kDisconnected}, display->endings);
+  EXPECT_EQ((std::vector<std::string>{"start", "request", "request-ended", "end",
+                                      "unbound"}),
+            display->events);
+  EXPECT_FALSE(display->consent->Allow({kScreen, false}));
 }
 
 }  // namespace

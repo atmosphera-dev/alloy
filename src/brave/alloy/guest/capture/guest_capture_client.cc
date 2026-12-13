@@ -8,6 +8,7 @@
 
 #include "base/functional/bind.h"
 #include "brave/alloy/guest/capture/guest_camera_control.h"
+#include "brave/alloy/guest/capture/guest_display_control.h"
 #include "brave/alloy/guest/capture/guest_microphone_control.h"
 #include "brave/alloy/guest/capture/guest_microphone_ring.h"
 
@@ -18,17 +19,18 @@ using guest::Owner;
 using guest::ProviderResult;
 
 class Client final : public guest::ExtensionSink,
-                     public GuestCameraFeed,
+                     public GuestCaptureFeed,
                      public std::enable_shared_from_this<Client> {
  public:
   Client(guest::ExtensionEndpoint endpoint,
          scoped_refptr<base::SequencedTaskRunner> runner,
          std::shared_ptr<MicrophoneProvider> provider,
          std::shared_ptr<CameraProvider> camera,
+         std::shared_ptr<DisplayProvider> display,
          GuestCaptureReady ready)
       : endpoint_(std::move(endpoint)), runner_(std::move(runner)),
         provider_(std::move(provider)), camera_(std::move(camera)),
-        ready_(std::move(ready)) {}
+        display_(std::move(display)), ready_(std::move(ready)) {}
 
   // Each catalog is sent only for a bound provider: microphone, then camera.
   bool Bind(std::vector<std::pair<std::string, std::string>> catalogs) {
@@ -73,6 +75,11 @@ class Client final : public guest::ExtensionSink,
   };
   struct CameraStream {
     CameraStreamInfo info;
+    scoped_refptr<VideoStreamStart> start;
+    std::unique_ptr<VideoFramePool> pool;  // Set once the app started it.
+  };
+  struct DisplayStream {
+    DisplayStreamInfo info;
     scoped_refptr<VideoStreamStart> start;
     std::unique_ptr<VideoFramePool> pool;  // Set once the app started it.
   };
@@ -126,8 +133,9 @@ class Client final : public guest::ExtensionSink,
   void Ready(bool ok) {
     auto ready = std::move(ready_);
     if (ready) {
-      ready(ok && !retired_, ok && !retired_ && camera_ ? shared_from_this()
-                                                        : nullptr);
+      ready(ok && !retired_,
+            ok && !retired_ && (camera_ || display_) ? shared_from_this()
+                                                     : nullptr);
     }
   }
 
@@ -137,6 +145,10 @@ class Client final : public guest::ExtensionSink,
     }
     if (camera_ && operation.starts_with("camera-")) {
       OnCameraEvent(operation, payload);
+      return;
+    }
+    if (display_ && operation.starts_with("display-")) {
+      OnDisplayEvent(operation, payload);
       return;
     }
     if (!provider_) {
@@ -404,12 +416,170 @@ class Client final : public guest::ExtensionSink,
     camera_->OnUnbound();
   }
 
-  // GuestCameraFeed, on the provider sequence.
+  // ---- Display part. Provider callbacks run on this sequence only.
+  void OnDisplayEvent(const std::string& operation, const std::string& payload) {
+    if (operation == kDisplayRequest) {
+      if (auto info = UnpackDisplayRequest(payload)) DisplayRequest(std::move(*info));
+    } else if (operation == kDisplayRequestEnded) {
+      if (const auto end = UnpackCameraRequestEnd(payload)) DisplayRequestEnded(*end);
+    } else if (operation == kDisplayStart) {
+      if (auto info = UnpackDisplayStart(payload)) DisplayStart(std::move(*info));
+    } else if (operation == kDisplayRefresh) {
+      const auto owner = UnpackDisplayOwner(payload);
+      auto* stream = owner ? FindDisplay(*owner) : nullptr;
+      if (stream && stream->pool) display_->OnRefreshRequested(owner->generation);
+    } else if (operation == kDisplayEnd) {
+      if (const auto end = UnpackCameraEnd(payload)) DisplayEnded(end->owner, end->reason);
+    } else if (operation == kDisplayUnbound && payload.empty()) {
+      DisplayUnbound();
+    }
+  }
+
+  void DisplayRequest(DisplayRequestInfo info) {
+    const auto owner = info.owner;
+    if (display_requests_.contains(owner.request)) {
+      return;
+    }
+    // Display audio isn't routed for guest views yet: never offered.
+    auto consent = std::make_shared<DisplayConsent>(
+        /*audio_allowed=*/false,
+        base::BindOnce([](std::weak_ptr<Client> weak, Owner original,
+                          std::optional<DisplaySelection> selection) {
+          if (auto self = weak.lock()) {
+            self->Post(&Client::SendDisplayConsent, original, std::move(selection));
+          }
+        }, weak_from_this(), owner));
+    display_requests_.emplace(owner.request, std::make_pair(owner, consent));
+    display_->OnCaptureRequest(info, std::move(consent));
+  }
+
+  void SendDisplayConsent(Owner owner, std::optional<DisplaySelection> selection) {
+    const auto found = display_requests_.find(owner.request);
+    if (retired_ || found == display_requests_.end() || found->second.first != owner) {
+      return;
+    }
+    display_requests_.erase(found);
+    std::string payload;
+    if (PackDisplayConsent(owner, selection, &payload)) {
+      endpoint_.call(Feature::kCapture, kDisplayConsent, std::move(payload), {});
+    }
+  }
+
+  void DisplayRequestEnded(const CameraRequestEnd& end) {
+    if (const auto found = display_requests_.find(end.owner.request);
+        found != display_requests_.end() && found->second.first == end.owner) {
+      if (auto consent = found->second.second.lock()) consent->Cancel();
+      display_requests_.erase(found);
+    }
+    display_->OnCaptureRequestEnded(end.owner.request, end.outcome, end.reason);
+  }
+
+  void DisplayStart(DisplayStreamInfo info) {
+    const auto id = info.owner.generation;
+    if (display_streams_.contains(id)) {
+      return;
+    }
+    auto start = base::MakeRefCounted<VideoStreamStart>(
+        std::nullopt, runner_,
+        base::BindOnce(&Client::OnDisplayStartAnswer, weak_from_this(), info.owner));
+    display_streams_.emplace(id, DisplayStream{info, start, nullptr});
+    display_->OnVideoStreamStart(info, std::move(start));
+  }
+
+  static void OnDisplayStartAnswer(std::weak_ptr<Client> weak, Owner owner,
+                                   VideoStreamStart::Result result) {
+    if (auto self = weak.lock()) self->DisplayStartAnswer(owner, std::move(result));
+  }
+
+  void DisplayStartAnswer(Owner owner, VideoStreamStart::Result result) {
+    auto* stream = FindDisplay(owner);
+    if (retired_ || !stream || stream->pool) {
+      return;
+    }
+    stream->start = nullptr;
+    std::string payload;
+    if (result.has_value()) {
+      stream->pool = VideoFramePool::CreateForDisplay(owner, result->capacity);
+      if (stream->pool && PackCameraStarted(owner, *result, &payload)) {
+        endpoint_.call(Feature::kCapture, kDisplayStarted, std::move(payload), {});
+        return;
+      }
+      result = base::unexpected(CaptureStartFailure::kError);
+    }
+    if (PackCameraFail(owner, result.error(), &payload)) {
+      endpoint_.call(Feature::kCapture, kDisplayFail, std::move(payload), {});
+    }
+  }
+
+  DisplayStream* FindDisplay(Owner owner) {
+    const auto found = display_streams_.find(owner.generation);
+    return found != display_streams_.end() && found->second.info.owner == owner
+               ? &found->second : nullptr;
+  }
+
+  void DisplayEnded(Owner owner, CaptureEndReason reason) {
+    if (!FindDisplay(owner)) {
+      return;
+    }
+    EndDisplay(std::move(display_streams_.extract(owner.generation).mapped()),
+               reason);
+  }
+
+  // The app sees each stream end once, from the guest or from disconnection.
+  void EndDisplay(DisplayStream stream, CaptureEndReason reason) {
+    if (stream.start) stream.start->Cancel();
+    if (stream.pool) stream.pool->Retire();
+    display_->OnStreamEnded(stream.info.owner.generation, reason);
+  }
+
+  void DisplayUnbound() {
+    if (display_unbound_) {
+      return;
+    }
+    display_unbound_ = true;
+    for (auto& [id, request] : display_requests_) {
+      if (auto consent = request.second.lock()) consent->Cancel();
+    }
+    display_requests_.clear();
+    while (!display_streams_.empty()) {
+      EndDisplay(std::move(display_streams_.extract(display_streams_.begin()).mapped()),
+                 CaptureEndReason::kUnbound);
+    }
+    display_->OnUnbound();
+  }
+
+  // The app's pool for a started camera or display stream; IDs don't collide.
+  VideoFramePool* FindPool(uint64_t stream_id) {
+    if (const auto camera = camera_streams_.find(stream_id);
+        camera != camera_streams_.end()) {
+      return camera->second.pool.get();
+    }
+    const auto display = display_streams_.find(stream_id);
+    return display != display_streams_.end() ? display->second.pool.get() : nullptr;
+  }
+
+  // Sends an owner-only display control for a started display stream.
+  bool DisplayControl(uint64_t stream_id, const char* operation) {
+    const auto found = display_streams_.find(stream_id);
+    std::string payload;
+    return !retired_ && found != display_streams_.end() && found->second.pool &&
+           PackDisplayOwner(found->second.info.owner, &payload) &&
+           endpoint_.call(Feature::kCapture, operation, std::move(payload), {});
+  }
+
+  bool EndStream(uint64_t stream_id) override {
+    return DisplayControl(stream_id, kDisplayStop);
+  }
+  bool FailStream(uint64_t stream_id) override {
+    return DisplayControl(stream_id, kDisplayDeviceError);
+  }
+
+  // GuestCaptureFeed, on the provider sequence.
   bool WriteFrame(uint64_t stream_id, VideoFrameFormat format,
-                  base::span<const GuestCameraPlane> planes,
+                  base::span<const GuestVideoPlane> planes,
                   base::TimeTicks captured) override {
-    const auto found = camera_streams_.find(stream_id);
-    auto* pool = found != camera_streams_.end() ? found->second.pool.get() : nullptr;
+    auto* pool = FindPool(stream_id);
+    const bool display = display_streams_.contains(stream_id);
     const auto layout = VideoFrameLayout::ForFormat(format);
     const auto app_us = captured.since_origin().InMicroseconds();
     const auto session_us = app_us > 0 && clock_
@@ -441,7 +611,8 @@ class Client final : public guest::ExtensionSink,
     std::string payload;
     const auto credit = slot->credit;
     if (!PackCameraFrame({credit, format, *session_us}, &payload) ||
-        !endpoint_.capture_resource(guest::kCameraFrameOperation,
+        !endpoint_.capture_resource(display ? guest::kDisplayFrameOperation
+                                            : guest::kCameraFrameOperation,
             std::move(payload), std::move(fd),
             [weak = weak_from_this(), credit](ProviderResult result, uint64_t,
                                               std::string receipt) {
@@ -460,21 +631,26 @@ class Client final : public guest::ExtensionSink,
   // A refusal or cancellation also means the slot isn't read.
   void OnFrameReceipt(VideoFrameCredit credit, ProviderResult result,
                       std::string receipt) {
-    const auto found = camera_streams_.find(credit.owner.generation);
-    if (found == camera_streams_.end() || !found->second.pool ||
+    auto* pool = FindPool(credit.owner.generation);
+    if (!pool ||
         (result == ProviderResult::kOk && UnpackCameraCredit(receipt) != credit)) {
       return;
     }
-    found->second.pool->Release(credit);
+    pool->Release(credit);
   }
 
   bool SetMuted(uint64_t stream_id, bool muted) override {
-    const auto found = camera_streams_.find(stream_id);
-    auto* pool = found != camera_streams_.end() ? found->second.pool.get() : nullptr;
+    auto* pool = FindPool(stream_id);
+    const auto camera = camera_streams_.find(stream_id);
+    const bool is_camera = camera != camera_streams_.end();
+    const auto owner = is_camera ? camera->second.info.owner
+                       : pool    ? display_streams_.at(stream_id).info.owner
+                                 : Owner();
     std::string payload;
     return !retired_ && pool && pool->SetMuted(muted) &&
-           PackCameraMute(found->second.info.owner, muted, &payload) &&
-           endpoint_.call(Feature::kCapture, kCameraMute, std::move(payload), {});
+           PackCameraMute(owner, muted, &payload) &&
+           endpoint_.call(Feature::kCapture, is_camera ? kCameraMute : kDisplayMute,
+                          std::move(payload), {});
   }
 
   void OnRetired() {
@@ -496,6 +672,19 @@ class Client final : public guest::ExtensionSink,
       }
       if (!std::exchange(camera_unbound_, true)) camera_->OnUnbound();
     }
+    if (display_) {
+      for (auto& [id, request] : display_requests_) {
+        if (auto consent = request.second.lock()) consent->Cancel();
+        display_->OnCaptureRequestEnded(id, CaptureRequestOutcome::kCancelled,
+                                        CaptureEndReason::kDisconnected);
+      }
+      display_requests_.clear();
+      while (!display_streams_.empty()) {
+        EndDisplay(std::move(display_streams_.extract(display_streams_.begin()).mapped()),
+                   CaptureEndReason::kDisconnected);
+      }
+      if (!std::exchange(display_unbound_, true)) display_->OnUnbound();
+    }
     Ready(false);
   }
 
@@ -503,6 +692,7 @@ class Client final : public guest::ExtensionSink,
   const scoped_refptr<base::SequencedTaskRunner> runner_;
   const std::shared_ptr<MicrophoneProvider> provider_;
   const std::shared_ptr<CameraProvider> camera_;
+  const std::shared_ptr<DisplayProvider> display_;
   GuestCaptureReady ready_;
   std::atomic<bool> retired_{false};
   guest::media::ClockMapping mapping_;
@@ -512,6 +702,9 @@ class Client final : public guest::ExtensionSink,
   std::map<uint64_t, std::pair<Owner, std::weak_ptr<CameraConsent>>> camera_requests_;
   std::map<uint64_t, CameraStream> camera_streams_;
   bool camera_unbound_ = false;
+  std::map<uint64_t, std::pair<Owner, std::weak_ptr<DisplayConsent>>> display_requests_;
+  std::map<uint64_t, DisplayStream> display_streams_;
+  bool display_unbound_ = false;
 };
 
 }  // namespace
@@ -520,7 +713,7 @@ bool BindGuestCapture(guest::ExtensionEndpoint endpoint,
                       scoped_refptr<base::SequencedTaskRunner> runner,
                       GuestCaptureProviders providers,
                       GuestCaptureReady ready) {
-  if (!runner || (!providers.microphone && !providers.camera) ||
+  if (!runner || (!providers.microphone && !providers.camera && !providers.display) ||
       !endpoint.attach || !endpoint.call || !endpoint.capture_resource) {
     return false;
   }
@@ -549,9 +742,14 @@ bool BindGuestCapture(guest::ExtensionEndpoint endpoint,
     }
     catalogs.emplace_back(kCameraCatalog, std::move(payload));
   }
+  if (providers.display) {
+    // Display has no catalog: the app chooses a source per request.
+    catalogs.emplace_back(kDisplayBind, std::string());
+  }
   return std::make_shared<Client>(std::move(endpoint), std::move(runner),
                                   std::move(providers.microphone),
-                                  std::move(providers.camera), std::move(ready))
+                                  std::move(providers.camera),
+                                  std::move(providers.display), std::move(ready))
       ->Bind(std::move(catalogs));
 }
 

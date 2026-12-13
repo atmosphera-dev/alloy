@@ -11,6 +11,7 @@
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
 #include "brave/alloy/guest/capture/camera_broker.h"
+#include "brave/alloy/guest/capture/display_broker.h"
 #include "brave/alloy/guest/capture/camera_catalog.h"
 #include "brave/alloy/guest/capture/microphone_broker.h"
 #include "brave/alloy/guest/session/extensions.h"
@@ -26,26 +27,32 @@ struct GuestCaptureProviders {
   std::vector<MicrophoneDevice> microphones;
   std::shared_ptr<CameraProvider> camera;
   std::vector<CameraCatalogEntry> cameras;
+  std::shared_ptr<DisplayProvider> display;
 };
 
-struct GuestCameraPlane {
+struct GuestVideoPlane {
   base::span<const uint8_t> bytes;
   size_t stride;
 };
 
-// App-side camera ingress for one binding, used on the binding's runner.
-// Only stream IDs issued to this binding's camera provider address a feed.
-class GuestCameraFeed {
+// App-side video ingress for one binding, used on the binding's runner.
+// Only stream IDs issued to this binding's camera or display provider
+// address a feed; stream IDs never collide across kinds.
+class GuestCaptureFeed {
  public:
-  virtual ~GuestCameraFeed() = default;
+  virtual ~GuestCaptureFeed() = default;
   virtual bool WriteFrame(uint64_t stream_id, VideoFrameFormat format,
-                          base::span<const GuestCameraPlane> planes,
+                          base::span<const GuestVideoPlane> planes,
                           base::TimeTicks captured) = 0;
   virtual bool SetMuted(uint64_t stream_id, bool muted) = 0;
+  // Display streams: the app ends a live stream (REVOKED), or reports a late
+  // device failure (DEVICE_ERROR).
+  virtual bool EndStream(uint64_t stream_id) = 0;
+  virtual bool FailStream(uint64_t stream_id) = 0;
 };
 
 using GuestCaptureReady =
-    std::function<void(bool, std::shared_ptr<GuestCameraFeed>)>;
+    std::function<void(bool, std::shared_ptr<GuestCaptureFeed>)>;
 
 // Internal bridge to the providers on the named app sequence. Only the exact
 // ViewImpl's endpoint can attach the bridge. |ready| runs on |runner|.

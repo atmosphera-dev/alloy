@@ -263,6 +263,30 @@ class DisplayEndpoint {
     return true;
   }
 
+  // Guest views: |bytes| is a mapped app slot, readable until |release|.
+  // A frame submitted while muted is dropped (Clarification 3).
+  bool DeliverFrame(VideoFrameFormat format,
+                    base::span<const uint8_t> bytes,
+                    base::TimeTicks captured,
+                    const gfx::ColorSpace& color_space,
+                    base::OnceClosure release) {
+    const auto layout = VideoFrameLayout::ForFormat(format);
+    if (pool_ || !layout || bytes.size() < layout->bytes ||
+        !IsNextCapture(captured)) {
+      std::move(release).Run();
+      return false;
+    }
+    last_capture_ = captured;
+    if (muted_) {
+      ++muted_drops_;
+      std::move(release).Run();
+      return true;
+    }
+    Deliver(format, bytes.first(layout->bytes), captured, color_space,
+            std::move(release), nullptr);
+    return true;
+  }
+
   bool SetMuted(bool muted) {
     if (pool_ ? !pool_->SetMuted(muted) : muted_ == muted) {
       return false;
@@ -313,6 +337,7 @@ class DisplayEndpoint {
   const std::shared_ptr<VideoFramePool> pool_;
   const scoped_refptr<DisplayFeed> feed_;
   bool muted_ = false;
+  uint64_t muted_drops_ = 0;
   base::TimeTicks first_capture_;
   base::TimeTicks last_capture_;
   base::WeakPtrFactory<DisplayEndpoint> weak_factory_{this};
@@ -485,6 +510,31 @@ bool BindAlloyDisplay(WebContents& view,
   return !view.IsBeingDestroyed() &&
          DisplayView::GetOrCreateForWebContents(&view)->Bind(
              std::move(provider), /*app_pools=*/true);
+}
+
+bool BindAlloyGuestDisplay(WebContents& view,
+                           std::shared_ptr<DisplayProvider> provider) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  return !view.IsBeingDestroyed() &&
+         DisplayView::GetOrCreateForWebContents(&view)->Bind(
+             std::move(provider), /*app_pools=*/false);
+}
+
+bool DeliverAlloyDisplayFrame(WebContents& view,
+                              uint64_t stream_id,
+                              VideoFrameFormat format,
+                              base::span<const uint8_t> bytes,
+                              base::TimeTicks captured,
+                              const gfx::ColorSpace& color_space,
+                              base::OnceClosure release) {
+  auto* state = FindDisplayView(view);
+  auto* stream = state ? state->FindStream(stream_id) : nullptr;
+  if (!stream) {
+    std::move(release).Run();
+    return false;
+  }
+  return stream->DeliverFrame(format, bytes, captured, color_space,
+                              std::move(release));
 }
 
 bool WriteAlloyDisplayFrame(WebContents& view,

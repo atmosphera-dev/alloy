@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -10,6 +11,8 @@
 #include <vector>
 
 #include "base/check.h"
+#include "base/no_destructor.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/functional/bind.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
@@ -17,11 +20,19 @@
 #include "brave/alloy/guest/capture/guest_capture_client.h"
 #include "cef/include/internal/cef_export.h"
 #include "cef/libcef/browser/browser_host_base.h"
+#include "cef/libcef_dll/cpptoc/alloy/alloy_guest_view_cpptoc.h"
 #include "content/browser/alloy_display_capture.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_user_data.h"
 #include "ui/gfx/color_space.h"
+
+// The generated wrapper defines this specialization in its .cc. The
+// Verify adapter also instantiates its inline Unwrap outside that file.
+template <>
+CefWrapperType CefCppToCRefCounted<AlloyGuestView_999999_CppToC,
+                                  AlloyGuestView,
+                                  alloy_guest_view_999999_t>::kWrapperType;
 
 namespace {
 
@@ -32,7 +43,7 @@ using namespace alloy::capture;
 // by stream ID only.
 struct DisplayIngress {
   std::function<bool(uint64_t, VideoFrameFormat,
-                     base::span<const GuestCameraPlane>, base::TimeTicks)>
+                     base::span<const GuestVideoPlane>, base::TimeTicks)>
       write;
   std::function<bool(uint64_t, bool)> mute;
   std::function<bool(uint64_t)> end;
@@ -191,8 +202,11 @@ class NumberedDisplay final : public DisplayProvider {
     const bool admitted = requests_ == 1 && gestures_ == 1 && starts_ == 1 &&
                           outcomes_ == std::vector{Outcome::kAdmitted};
     if (mode_ == "capture") {
+      // A guest page's stop may still be on its way; the runner checks the
+      // printed ending receipt once the session is closed.
       return admitted && refreshes_ >= 1 &&
-             endings_ == std::vector{CaptureEndReason::kTrackStopped};
+             (endings_.empty() ||
+              endings_ == std::vector{CaptureEndReason::kTrackStopped});
     }
     if (mode_ == "app-end") {
       return admitted && endings_ == std::vector{CaptureEndReason::kRevoked};
@@ -205,13 +219,13 @@ class NumberedDisplay final : public DisplayProvider {
     last_sent_ = std::max(base::TimeTicks::Now(), last_sent_);
     if (format.pixel_format == VideoPixelFormat::kArgb8888) {
       const auto argb = NumberedArgb(number, format.width, format.height);
-      const GuestCameraPlane planes[] = {
+      const GuestVideoPlane planes[] = {
           {argb, static_cast<size_t>(format.width) * 4}};
       return ingress_.write(stream_, format, planes, last_sent_);
     }
     const auto y = NumberedLuma(number, format.width, format.height);
     const std::vector<uint8_t> uv(format.width * format.height / 2, 128);
-    const GuestCameraPlane planes[] = {
+    const GuestVideoPlane planes[] = {
         {y, static_cast<size_t>(format.width)},
         {uv, static_cast<size_t>(format.width)}};
     return ingress_.write(stream_, format, planes, last_sent_);
@@ -220,6 +234,10 @@ class NumberedDisplay final : public DisplayProvider {
   void NextFrame() {
     if (Send(next_) && ++next_ == 7) {
       timer_.Stop();
+      // The source is static from now on. The next refresh request gets the
+      // current picture, as frame 7. Guest pages can't be called back, so
+      // arming doesn't wait for a page command.
+      awaiting_refresh_ = true;
     }
   }
 
@@ -272,7 +290,7 @@ extern "C" CEF_EXPORT bool alloy_test_bind_numbered_display(int browser_id,
   auto weak = view->GetWeakPtr();
   provider->SetIngress(
       {[weak](uint64_t stream, VideoFrameFormat format,
-              base::span<const GuestCameraPlane> planes,
+              base::span<const GuestVideoPlane> planes,
               base::TimeTicks captured) {
          std::vector<content::AlloyCameraPlane> content_planes;
          for (const auto& plane : planes) {
@@ -307,4 +325,62 @@ extern "C" CEF_EXPORT bool alloy_test_control_numbered_display(
   auto* view = FindView(browser_id);
   auto* fixture = view ? DisplayFixture::FromWebContents(view) : nullptr;
   return fixture && action && fixture->provider->Control(action);
+}
+
+namespace {
+// Guest fixtures, keyed by the native view unwrapped from the app's handle.
+std::map<AlloyGuestView*, std::shared_ptr<NumberedDisplay>>& GuestDisplays() {
+  static base::NoDestructor<
+      std::map<AlloyGuestView*, std::shared_ptr<NumberedDisplay>>>
+      displays;
+  return *displays;
+}
+}  // namespace
+
+// Verify only, on the app's CEF UI sequence: bind the numbered display to the
+// exact guest view through the internal guest capture binding.
+extern "C" CEF_EXPORT bool alloy_test_bind_guest_numbered_display(
+    alloy_guest_view_999999_t* wrapped_view,
+    const char* mode,
+    void (*ready)(void*, bool),
+    void* context) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  auto view = AlloyGuestViewCppToC_Unwrap(wrapped_view);
+  if (!view || !mode || !ready || GuestDisplays().contains(view.get())) {
+    return false;
+  }
+  auto provider = std::make_shared<NumberedDisplay>(mode);
+  GuestDisplays()[view.get()] = provider;
+  GuestCaptureProviders providers;
+  providers.display = provider;
+  return BindGuestViewCaptureForTest(
+      view.get(), base::SequencedTaskRunner::GetCurrentDefault(),
+      std::move(providers),
+      [provider, ready, context](bool ok, std::shared_ptr<GuestCaptureFeed> feed) {
+        if (ok && feed) {
+          provider->SetIngress(
+              {[feed](uint64_t stream, VideoFrameFormat format,
+                      base::span<const GuestVideoPlane> planes,
+                      base::TimeTicks captured) {
+                 return feed->WriteFrame(stream, format, planes, captured);
+               },
+               [feed](uint64_t stream, bool muted) {
+                 return feed->SetMuted(stream, muted);
+               },
+               [feed](uint64_t stream) { return feed->EndStream(stream); },
+               [feed](uint64_t stream) { return feed->FailStream(stream); }});
+        }
+        ready(context, ok && feed);
+      });
+}
+
+extern "C" CEF_EXPORT bool alloy_test_control_guest_numbered_display(
+    alloy_guest_view_999999_t* wrapped_view,
+    const char* action) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  auto view = AlloyGuestViewCppToC_Unwrap(wrapped_view);
+  const auto found =
+      view ? GuestDisplays().find(view.get()) : GuestDisplays().end();
+  return found != GuestDisplays().end() && action &&
+         found->second->Control(action);
 }

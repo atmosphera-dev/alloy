@@ -43,7 +43,7 @@ using namespace alloy::capture;
 // guest binding's app-side feed. Both address streams by stream ID only.
 struct CameraIngress {
   std::function<bool(uint64_t, VideoFrameFormat,
-                     base::span<const GuestCameraPlane>, base::TimeTicks)>
+                     base::span<const GuestVideoPlane>, base::TimeTicks)>
       write;
   std::function<bool(uint64_t, bool)> mute;
 };
@@ -179,7 +179,7 @@ class NumberedCamera final : public CameraProvider {
     const auto y = NumberedLuma(number);
     std::array<uint8_t, kWidth * kHeight / 2> uv;
     uv.fill(128);
-    const GuestCameraPlane planes[] = {{y, kWidth}, {uv, kWidth}};
+    const GuestVideoPlane planes[] = {{y, kWidth}, {uv, kWidth}};
     last_sent_ = base::TimeTicks::Now();
     return ingress_.write &&
            ingress_.write(stream_, kFormat.frame, planes, last_sent_);
@@ -235,7 +235,7 @@ extern "C" CEF_EXPORT bool alloy_test_bind_numbered_camera(int browser_id,
   auto provider = std::make_shared<NumberedCamera>(mode);
   provider->SetIngress(
       {[view = view->GetWeakPtr()](uint64_t stream, VideoFrameFormat format,
-                                   base::span<const GuestCameraPlane> planes,
+                                   base::span<const GuestVideoPlane> planes,
                                    base::TimeTicks captured) {
          std::vector<content::AlloyCameraPlane> content_planes;
          for (const auto& plane : planes) {
@@ -291,11 +291,11 @@ extern "C" CEF_EXPORT bool alloy_test_bind_guest_numbered_camera(
       view.get(), base::SequencedTaskRunner::GetCurrentDefault(),
       {nullptr, {}, provider,
        {{kDevice, "Alloy numbered camera", "", {kFormat}}}},
-      [provider, ready, context](bool ok, std::shared_ptr<GuestCameraFeed> feed) {
+      [provider, ready, context](bool ok, std::shared_ptr<GuestCaptureFeed> feed) {
         if (ok && feed) {
           provider->SetIngress(
               {[feed](uint64_t stream, VideoFrameFormat format,
-                      base::span<const GuestCameraPlane> planes,
+                      base::span<const GuestVideoPlane> planes,
                       base::TimeTicks captured) {
                  return feed->WriteFrame(stream, format, planes, captured);
                },

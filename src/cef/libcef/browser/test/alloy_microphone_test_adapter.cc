@@ -183,7 +183,7 @@ extern "C" CEF_EXPORT bool alloy_test_bind_guest_numbered_microphone(
       view.get(), base::SequencedTaskRunner::GetCurrentDefault(),
       {std::make_shared<NumberedToneProvider>(allow),
        {{kDevice, "Alloy numbered tones", 1}}, nullptr, {}},
-      [ready, context](bool ok, std::shared_ptr<alloy::capture::GuestCameraFeed>) {
+      [ready, context](bool ok, std::shared_ptr<alloy::capture::GuestCaptureFeed>) {
         ready(context, ok);
       });
 }

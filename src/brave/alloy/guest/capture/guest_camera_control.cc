@@ -5,6 +5,7 @@
 #include <cmath>
 #include <utility>
 
+#include "brave/alloy/guest/capture/guest_display_control.h"
 #include "brave/alloy/guest/capture/guest_microphone_control.h"
 
 namespace alloy::capture {
@@ -114,7 +115,9 @@ std::optional<bool> ParseFlag(const std::string& field) {
 
 bool IsCaptureEndEvent(std::string_view operation) {
   return operation == kMicrophoneStop || operation == kCameraEnd ||
-         operation == kCameraRequestEnded || operation == kCameraUnbound;
+         operation == kCameraRequestEnded || operation == kCameraUnbound ||
+         operation == kDisplayEnd || operation == kDisplayRequestEnded ||
+         operation == kDisplayUnbound;
 }
 
 bool PackCameraCatalog(const std::vector<CameraCatalogEntry>& catalog,

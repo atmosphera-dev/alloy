@@ -1,0 +1,173 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: 2026 Alex Indigo -->
+<!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
+<meta charset="utf-8">
+<title>Guest-view display proof</title>
+<div><button type="button" style="width:100px;height:60px">Share</button></div>
+<video muted playsinline></video>
+<video muted playsinline></video>
+<canvas></canvas>
+<script type="module">
+// Guest pages report through the title; the app drives the fixture from it.
+const media = navigator.mediaDevices;
+const mode = new URLSearchParams(location.search).get('mode');
+const command = text => { document.title = `ALLOY_DISPLAY_${text}`; };
+const check = (valid, detail) => { if (!valid) throw new Error(detail); };
+const button = document.querySelector('button');
+const [video, second] = document.querySelectorAll('video');
+const canvas = document.querySelector('canvas');
+const ctx = canvas.getContext('2d', {willReadFrequently: true});
+const nextEvent = (target, type) => new Promise(resolve => {
+  target.addEventListener(type, resolve, {once: true});
+});
+
+// The number (four vertical bars, white = 1) and size of the next frame.
+function nextFrame() {
+  return new Promise(resolve => video.requestVideoFrameCallback((now, meta) => {
+    canvas.width = meta.width;
+    canvas.height = meta.height;
+    ctx.drawImage(video, 0, 0);
+    let number = 0;
+    for (let bit = 0; bit < 4; ++bit) {
+      const x = Math.floor((2 * bit + 1) * meta.width / 8);
+      const [r, g, b] = ctx.getImageData(x, meta.height >> 1, 1, 1).data;
+      if ((r + g + b) / 3 > 128) number += 1 << bit;
+    }
+    resolve({number, width: meta.width, height: meta.height});
+  }));
+}
+
+const request = () => media.getDisplayMedia({video: true, audio: true});
+
+async function requireActivation() {
+  check(!navigator.userActivation.isActive, 'Unexpected transient activation');
+  try {
+    const stream = await request();
+    stream.getTracks().forEach(track => track.stop());
+  } catch (error) {
+    check(error.name === 'InvalidStateError' &&
+          /requires transient activation/.test(error.message),
+          `Expected the activation error, got ${error}`);
+    return error.name;
+  }
+  throw new Error('Display capture succeeded without activation');
+}
+
+// The runner clicks the button through the guest stream's input path.
+function activated() {
+  return new Promise((resolve, reject) => {
+    button.addEventListener('click', event => {
+      check(event.isTrusted && navigator.userActivation.isActive,
+            'No trusted activation');
+      request().then(resolve, reject);
+    }, {once: true});
+    requestAnimationFrame(() => requestAnimationFrame(() => command('READY')));
+  });
+}
+
+async function rejected(expected) {
+  try {
+    const stream = await activated();
+    stream.getTracks().forEach(track => track.stop());
+  } catch (error) {
+    check(error.name === expected, `Expected ${expected}, got ${error.name}`);
+    return error.name;
+  }
+  throw new Error('Display capture unexpectedly succeeded');
+}
+
+async function numberedFrames(track) {
+  video.srcObject = new MediaStream([track]);
+  const playing = video.play();
+  let pending = nextFrame();
+  command('START_FRAMES');
+  await playing;
+  const frames = [];
+  while (frames.at(-1)?.number !== 6) {
+    const frame = await pending;
+    if (frame.number !== 6) pending = nextFrame();
+    if (frame.number === 0 && !frames.length) continue;
+    if (frame.number === frames.at(-1)?.number) continue;
+    check(frame.number === frames.length + 1,
+          `Out-of-order frame ${frame.number} after ${frames.map(f => f.number)}`);
+    const [width, height] = frame.number <= 3 ? [320, 180] : [480, 272];
+    check(frame.width === width && frame.height === height,
+          `Frame ${frame.number} is ${frame.width}x${frame.height}`);
+    frames.push(frame);
+  }
+  return frames;
+}
+
+async function capture() {
+  const stream = await activated();
+  check(stream.getAudioTracks().length === 0, 'Audio granted without a source');
+  const [track] = stream.getVideoTracks();
+  check(track.label === 'Alloy numbered screen' &&
+        track.getSettings().displaySurface === 'monitor',
+        `Unexpected track ${track.label} ${JSON.stringify(track.getSettings())}`);
+  const frames = await numberedFrames(track);
+  if (mode === 'close' || mode === 'disconnect') {
+    window.activeStream = stream;
+    return {frames: frames.length, track: track.readyState};
+  }
+  if (mode === 'app-end') {
+    const ended = nextEvent(track, 'ended');
+    command('APP_END');
+    await ended;
+    return {frames: frames.length, ended: track.readyState};
+  }
+  // A new sink asks the static source for a frame: the current picture (7).
+  const refreshed = nextFrame();
+  second.srcObject = new MediaStream([track]);
+  await second.play();
+  const seven = await refreshed;
+  check(seven.number === 7 && seven.width === 480,
+        `Expected refreshed frame 7, got ${JSON.stringify(seven)}`);
+  const events = [];
+  track.addEventListener('mute', () => events.push('mute'));
+  track.addEventListener('unmute', () => events.push('unmute'));
+  const muted = nextEvent(track, 'mute');
+  command('MUTE');
+  await muted;
+  check(track.muted, 'Track not muted');
+  // The fixture submits frame 15 while muted (dropped), then unmutes.
+  const afterMute = nextFrame();
+  const unmuted = nextEvent(track, 'unmute');
+  command('SUBMIT_MUTED_UNMUTE');
+  await unmuted;
+  command('RESUME_FRAMES');
+  const eight = await afterMute;
+  check(eight.number === 8, `Unexpected first frame after mute: ${eight.number}`);
+  check(events.join(',') === 'mute,unmute', `Unexpected events: ${events}`);
+  track.stop();
+  check(track.readyState === 'ended', 'Track still live after stop');
+  return {frames: frames.length + 2, events};
+}
+
+async function run() {
+  check(isSecureContext || location.hostname === '127.0.0.1', 'No mediaDevices');
+  const inactive = await requireActivation();
+  switch (mode) {
+    case 'unbound':
+    case 'consent-denied':
+      return {inactive, rejection: await rejected('NotAllowedError')};
+    case 'start-busy':
+      return {inactive, rejection: await rejected('NotReadableError')};
+    case 'capture':
+    case 'app-end':
+    case 'close':
+    case 'disconnect':
+      return {inactive, ...await capture()};
+    default:
+      throw new Error(`Unknown fixture mode ${mode}`);
+  }
+}
+
+addEventListener('load', async () => {
+  try {
+    command('RESULT PASS ' + JSON.stringify({mode, ...await run()}));
+  } catch (error) {
+    command('RESULT FAIL ' + JSON.stringify({mode, error: String(error)}));
+  }
+}, {once: true});
+</script>

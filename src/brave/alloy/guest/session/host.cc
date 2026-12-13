@@ -17,6 +17,8 @@
 #include "brave/alloy/guest/media/session_clock.h"
 #include "brave/alloy/guest/capture/guest_camera_control.h"
 #include "brave/alloy/guest/capture/guest_camera_host.h"
+#include "brave/alloy/guest/capture/guest_display_control.h"
+#include "brave/alloy/guest/capture/guest_display_host.h"
 #include "brave/alloy/guest/capture/guest_microphone_control.h"
 #include "brave/alloy/guest/capture/guest_microphone_host.h"
 
@@ -60,6 +62,7 @@
 #include "cef/libcef/common/api_version_util.h"
 #include "cef/libcef/common/net/url_util.h"
 #include "content/browser/alloy_camera_capture.h"
+#include "content/browser/alloy_display_capture.h"
 #include "content/browser/alloy_microphone_capture.h"
 #include "ui/gfx/color_space.h"
 #include "content/public/browser/alloy_document_identity.h"
@@ -222,11 +225,34 @@ class NativeView final : public CefClient,
       ok = camera_->Fail(payload);
     } else if (operation == capture::kCameraMute && camera_ && !closing_) {
       ok = camera_->Mute(payload);
+    } else if (operation == capture::kDisplayBind && payload.empty()) {
+      ok = BindDisplay();
+    } else if (operation == capture::kDisplayConsent && display_) {
+      ok = display_->Consent(payload);
+    } else if (operation == capture::kDisplayStarted && display_ && !closing_) {
+      ok = display_->Started(payload);
+    } else if (operation == capture::kDisplayFail && display_) {
+      ok = display_->Fail(payload);
+    } else if (operation == capture::kDisplayMute && display_ && !closing_) {
+      ok = display_->Mute(payload);
+    } else if (operation == capture::kDisplayStop && display_ && !closing_) {
+      ok = display_->Stop(payload);
+    } else if (operation == capture::kDisplayDeviceError && display_ && !closing_) {
+      ok = display_->DeviceError(payload);
     }
     reply(ok ? ProviderResult::kOk : ProviderResult::kFailed, std::move(response));
   }
   void CaptureResource(const std::string& operation, const std::string& payload,
                        ProviderReply reply, base::ScopedFD fd) {
+    if (operation == kDisplayFrameOperation && display_ && !closing_) {
+      // The receipt returns the slot only after its bytes were copied.
+      display_->Frame(payload, std::move(fd), base::BindOnce(
+          [](ProviderReply reply, bool ok, std::string credit) {
+            reply(ok ? ProviderResult::kOk : ProviderResult::kFailed,
+                  std::move(credit));
+          }, std::move(reply)));
+      return;
+    }
     if (operation == kCameraFrameOperation && camera_ && !closing_) {
       // The receipt returns the slot only after its bytes were copied.
       camera_->Frame(payload, std::move(fd), base::BindOnce(
@@ -639,6 +665,53 @@ class NativeView final : public CefClient,
     camera_ = std::move(host);
     return true;
   }
+  // One app display binding per view, on the same capture owner and referee.
+  // Display has no catalog; every request asks the app for a source.
+  bool BindDisplay() {
+    if (display_ || closing_ || !capture_broker_ || !web_contents()) {
+      return false;
+    }
+    auto weak = weak_.GetWeakPtr();
+    auto view = [weak]() -> content::WebContents* {
+      return weak && !weak->closing_ ? weak->web_contents() : nullptr;
+    };
+    auto host = std::make_shared<capture::GuestDisplayHost>(
+        capture_clock_,
+        [weak](std::string op, std::string value) {
+          return weak && weak->CaptureEvent(std::move(op), std::move(value));
+        },
+        [view](capture::GuestCameraHost::DeliveredFrame frame) {
+          auto* contents = view();
+          if (!contents) {
+            std::move(frame.release).Run();
+            return;
+          }
+          content::DeliverAlloyDisplayFrame(
+              *contents, frame.stream_id, frame.format, frame.bytes,
+              frame.captured,
+              frame.format.pixel_format == capture::VideoPixelFormat::kArgb8888
+                  ? gfx::ColorSpace::CreateSRGB()
+                  : gfx::ColorSpace::CreateREC709(),
+              std::move(frame.release));
+        },
+        [view](uint64_t stream, bool muted) {
+          auto* contents = view();
+          return contents && content::SetAlloyDisplayMuted(*contents, stream, muted);
+        },
+        [view](uint64_t stream) {
+          auto* contents = view();
+          return contents && content::EndAlloyDisplayStream(*contents, stream);
+        },
+        [view](uint64_t stream) {
+          auto* contents = view();
+          return contents && content::FailAlloyDisplayStream(*contents, stream);
+        });
+    if (!content::BindAlloyGuestDisplay(*web_contents(), host)) {
+      return false;
+    }
+    display_ = std::move(host);
+    return true;
+  }
   void UnbindCapture() {
     if (!capture_broker_) return;
     capture_broker_->Unbind(capture_binding_);
@@ -651,6 +724,7 @@ class NativeView final : public CefClient,
     capture_provider_.reset();
     capture_binding_ = {};
     camera_.reset();
+    display_.reset();
   }
   // Dropping a deferred CEF closure or a handle before DidStartNavigation is
   // an outcome too. A started handle transfers that duty to NavigationOutcome.
@@ -730,6 +804,7 @@ class NativeView final : public CefClient,
   capture::MicrophoneBroker::Binding capture_binding_;
   std::shared_ptr<capture::GuestMicrophoneHost> capture_provider_;
   std::shared_ptr<capture::GuestCameraHost> camera_;
+  std::shared_ptr<capture::GuestDisplayHost> display_;
   std::unique_ptr<accessibility::Connector> accessibility_;
   media::Host media_;
   const CreatePopup create_popup_;

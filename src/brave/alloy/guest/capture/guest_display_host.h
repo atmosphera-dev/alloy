@@ -1,0 +1,86 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#ifndef BRAVE_ALLOY_GUEST_CAPTURE_GUEST_DISPLAY_HOST_H_
+#define BRAVE_ALLOY_GUEST_CAPTURE_GUEST_DISPLAY_HOST_H_
+
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+
+#include "base/files/scoped_file.h"
+#include "brave/alloy/guest/capture/display_broker.h"
+#include "brave/alloy/guest/capture/guest_camera_host.h"
+#include "brave/alloy/guest/media/session_clock.h"
+
+namespace alloy::capture {
+
+// The guest browser's display provider for one view. It forwards requests,
+// starts and refresh requests to the app, and feeds the app's submitted
+// sealed slots, of any size and format per frame, to the view's display
+// endpoints. A slot's credit returns only after the copy is done.
+class GuestDisplayHost final : public DisplayProvider {
+ public:
+  using Event = GuestCameraHost::Event;
+  using FrameSink = GuestCameraHost::FrameSink;
+  using MuteSink = GuestCameraHost::MuteSink;
+  using Receipt = GuestCameraHost::Receipt;
+  // Ends one stream by stream ID: the app's End() or a late device failure.
+  using StreamControl = std::function<bool(uint64_t)>;
+
+  GuestDisplayHost(std::shared_ptr<const guest::media::SessionClock> clock,
+                   Event event,
+                   FrameSink frames,
+                   MuteSink mute,
+                   StreamControl stop,
+                   StreamControl device_error);
+  ~GuestDisplayHost() override;
+
+  bool Consent(const std::string& payload);
+  bool Started(const std::string& payload);
+  bool Fail(const std::string& payload);
+  bool Mute(const std::string& payload);
+  bool Stop(const std::string& payload);
+  bool DeviceError(const std::string& payload);
+  // |receipt| runs exactly once: with the credit when the slot is free again,
+  // or with false for a malformed or unknown frame.
+  void Frame(const std::string& payload, base::ScopedFD fd, Receipt receipt);
+
+  void OnCaptureRequest(const DisplayRequestInfo& info,
+                        std::shared_ptr<DisplayConsent> consent) override;
+  void OnCaptureRequestEnded(uint64_t request_id,
+                             CaptureRequestOutcome outcome,
+                             CaptureEndReason reason) override;
+  void OnVideoStreamStart(const DisplayStreamInfo& info,
+                          scoped_refptr<VideoStreamStart> reply) override;
+  void OnRefreshRequested(uint64_t stream_id) override;
+  void OnStreamEnded(uint64_t stream_id, CaptureEndReason reason) override;
+  void OnUnbound() override;
+
+ private:
+  struct Request {
+    guest::Owner owner;
+    std::shared_ptr<DisplayConsent> consent;
+  };
+  struct Stream {
+    DisplayStreamInfo info;
+    scoped_refptr<VideoStreamStart> reply;
+    size_t capacity = 0;  // Zero until the app has started the stream.
+    uint64_t last_token = 0;
+    base::TimeTicks last_capture;
+  };
+  Stream* Find(const guest::Owner& owner);
+  Stream* FindLive(const std::string& payload);
+
+  const std::shared_ptr<const guest::media::SessionClock> clock_;
+  const Event event_;
+  const FrameSink frames_;
+  const MuteSink mute_;
+  const StreamControl stop_;
+  const StreamControl device_error_;
+  std::map<uint64_t, Request> requests_;
+  std::map<uint64_t, Stream> streams_;
+};
+
+}  // namespace alloy::capture
+#endif  // BRAVE_ALLOY_GUEST_CAPTURE_GUEST_DISPLAY_HOST_H_

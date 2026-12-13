@@ -61,6 +61,20 @@ CONTENT_EXPORT bool WriteAlloyDisplayFrame(
     base::span<const AlloyCameraPlane> planes,
     base::TimeTicks captured,
     const gfx::ColorSpace& color_space);
+// Guest views: the display provider is the guest-side host. Frames arrive
+// as mapped app slots; there is no browser copy pool. |release| runs exactly
+// once, when |bytes| are no longer read.
+CONTENT_EXPORT bool BindAlloyGuestDisplay(
+    WebContents& view,
+    std::shared_ptr<alloy::capture::DisplayProvider> provider);
+CONTENT_EXPORT bool DeliverAlloyDisplayFrame(
+    WebContents& view,
+    uint64_t stream_id,
+    alloy::capture::VideoFrameFormat format,
+    base::span<const uint8_t> bytes,
+    base::TimeTicks captured,
+    const gfx::ColorSpace& color_space,
+    base::OnceClosure release);
 CONTENT_EXPORT bool SetAlloyDisplayMuted(WebContents& view,
                                          uint64_t stream_id,
                                          bool muted);

@@ -113,18 +113,22 @@ void MicrophoneBroker::RetireAll(CaptureEndReason reason) {
                         std::move(provider_)));
 }
 
-bool MicrophoneBroker::SetCatalog(Binding binding,
-                                  std::vector<MicrophoneDevice> devices) {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (!provider_ || binding_ != binding) {
-    return false;
-  }
+bool IsValidMicrophoneCatalog(base::span<const MicrophoneDevice> devices) {
   std::set<std::string> ids;
   for (const auto& device : devices) {
     if (device.id.empty() || !ids.insert(device.id).second ||
         (device.channels != 1 && device.channels != 2)) {
       return false;
     }
+  }
+  return true;
+}
+
+bool MicrophoneBroker::SetCatalog(Binding binding,
+                                  std::vector<MicrophoneDevice> devices) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (!provider_ || binding_ != binding || !IsValidMicrophoneCatalog(devices)) {
+    return false;
   }
   std::set<std::string> removed;
   for (const auto& existing : catalog_) {

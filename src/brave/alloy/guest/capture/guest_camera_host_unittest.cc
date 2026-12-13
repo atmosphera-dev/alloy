@@ -13,6 +13,7 @@
 #include "base/test/bind.h"
 #include "base/test/task_environment.h"
 #include "brave/alloy/guest/capture/guest_camera_control.h"
+#include "brave/alloy/guest/capture/guest_display_control.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace alloy::capture {
@@ -36,6 +37,14 @@ class GuestCameraHostTest : public testing::Test {
               },
               [this](uint64_t stream, bool muted) {
                 mutes_.emplace_back(stream, muted);
+                return true;
+              },
+              [this](uint64_t stream) {
+                controls_.emplace_back("stop", stream);
+                return true;
+              },
+              [this](uint64_t stream) {
+                controls_.emplace_back("device-error", stream);
                 return true;
               },
               std::make_shared<GuestDeviceRequests>(
@@ -62,7 +71,8 @@ class GuestCameraHostTest : public testing::Test {
   // A real sealed app slot carrying |value| in every byte.
   std::pair<std::string, base::ScopedFD> SubmitFrame(
       uint8_t value, std::optional<uint64_t> session_us = std::nullopt,
-      VideoFrameFormat format = kFormat.frame) {
+      VideoFrameFormat format = kFormat.frame,
+      VideoColorSpace color_space = VideoColorSpace::kBt709Limited) {
     const auto slot = pool_->Acquire(kFormat.frame);
     EXPECT_TRUE(slot);
     const auto layout = VideoFrameLayout::ForFormat(kFormat.frame);
@@ -77,7 +87,8 @@ class GuestCameraHostTest : public testing::Test {
     EXPECT_EQ(VideoFramePool::SubmitResult::kAccepted, pool_->Submit(slot->credit));
     std::string payload;
     EXPECT_TRUE(PackCameraFrame(
-        {slot->credit, format, session_us.value_or(clock_->Now())}, &payload));
+        {slot->credit, format, session_us.value_or(clock_->Now()), color_space},
+        &payload));
     return {payload, pool_->DuplicateHandle(slot->credit)};
   }
 
@@ -92,6 +103,7 @@ class GuestCameraHostTest : public testing::Test {
   std::vector<std::pair<std::string, std::string>> events_;
   std::vector<GuestCameraHost::DeliveredFrame> frames_;
   std::vector<std::pair<uint64_t, bool>> mutes_;
+  std::vector<std::pair<std::string, uint64_t>> controls_;
   std::vector<std::pair<bool, std::string>> receipts_;
   std::optional<VideoStreamStart::Result> start_;
   std::unique_ptr<VideoFramePool> pool_;
@@ -115,6 +127,35 @@ TEST_F(GuestCameraHostTest, DeliversSealedSlotAndReturnsCreditAfterRelease) {
   const auto credit = UnpackCameraCredit(receipts_[0].second);
   ASSERT_TRUE(credit);
   EXPECT_TRUE(pool_->Release(*credit));
+}
+
+// The app's colour space reaches the delivered frame.
+TEST_F(GuestCameraHostTest, DeliveredFramesCarryTheAppsColorSpace) {
+  StartStream();
+  auto [payload, fd] = SubmitFrame(7, std::nullopt, kFormat.frame,
+                                   VideoColorSpace::kBt601Limited);
+  host_.Frame(payload, std::move(fd), Receipt());
+  ASSERT_EQ(1u, frames_.size());
+  EXPECT_EQ(VideoColorSpace::kBt601Limited, frames_[0].color_space);
+  std::move(frames_[0].release).Run();
+}
+
+// v3 section 4, rows 2 and 6: the app's End() and a later Fail name only a
+// started stream of this host.
+TEST_F(GuestCameraHostTest, AppEndAndLateFailNameTheStartedStream) {
+  std::string payload;
+  ASSERT_TRUE(PackDisplayOwner(kOwner, &payload));
+  EXPECT_FALSE(host_.Stop(payload));  // Unknown stream.
+  StartStream();
+  ASSERT_TRUE(host_.Stop(payload));
+  ASSERT_TRUE(host_.DeviceError(payload));
+  std::string other;
+  ASSERT_TRUE(PackDisplayOwner({2, 3, 9, 9}, &other));
+  EXPECT_FALSE(host_.Stop(other));
+  EXPECT_FALSE(host_.DeviceError("garbage"));
+  EXPECT_EQ((std::vector<std::pair<std::string, uint64_t>>{
+                {"stop", kOwner.generation}, {"device-error", kOwner.generation}}),
+            controls_);
 }
 
 TEST_F(GuestCameraHostTest, RefusesReplayForeignFormatUnsealedAndEarlyFrames) {

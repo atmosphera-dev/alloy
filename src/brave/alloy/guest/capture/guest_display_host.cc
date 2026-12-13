@@ -178,7 +178,8 @@ void GuestDisplayHost::Frame(const std::string& payload,
                   std::string credit) {
                  std::move(receipt).Run(true, std::move(credit));
                },
-               std::move(mapping), std::move(receipt), std::move(credit))});
+               std::move(mapping), std::move(receipt), std::move(credit)),
+           notice->color_space});
 }
 
 void GuestDisplayHost::OnAudioStreamStart(const DisplayStreamInfo& info,

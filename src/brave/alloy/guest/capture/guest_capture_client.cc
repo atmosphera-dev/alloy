@@ -29,10 +29,12 @@ class Client final : public guest::ExtensionSink,
          std::shared_ptr<MicrophoneProvider> provider,
          std::shared_ptr<CameraProvider> camera,
          std::shared_ptr<DisplayProvider> display,
+         std::function<void(CaptureEndReason)> ended,
          GuestCaptureReady ready)
       : endpoint_(std::move(endpoint)), runner_(std::move(runner)),
         provider_(std::move(provider)), camera_(std::move(camera)),
-        display_(std::move(display)), ready_(std::move(ready)) {}
+        display_(std::move(display)), ended_(std::move(ended)),
+        ready_(std::move(ready)) {}
 
   // Each catalog is sent only for a bound provider: microphone, then camera.
   bool Bind(std::vector<std::pair<std::string, std::string>> catalogs) {
@@ -723,14 +725,30 @@ class Client final : public guest::ExtensionSink,
            endpoint_.call(Feature::kCapture, operation, std::move(payload), {});
   }
 
+  // Sends an owner-only camera control for a started camera stream.
+  bool CameraControl(uint64_t stream_id, const char* operation) {
+    const auto found = camera_streams_.find(stream_id);
+    std::string payload;
+    return Sending() && found != camera_streams_.end() &&
+           found->second.started &&
+           PackDisplayOwner(found->second.info.owner, &payload) &&
+           endpoint_.call(Feature::kCapture, operation, std::move(payload), {});
+  }
+
   bool EndStream(uint64_t stream_id) override {
-    return microphone_streams_.contains(stream_id)
-               ? MicrophoneControl(stream_id, kMicrophoneStop)
+    if (microphone_streams_.contains(stream_id)) {
+      return MicrophoneControl(stream_id, kMicrophoneStop);
+    }
+    return camera_streams_.contains(stream_id)
+               ? CameraControl(stream_id, kCameraStop)
                : DisplayControl(stream_id, kDisplayStop);
   }
   bool FailStream(uint64_t stream_id) override {
-    return microphone_streams_.contains(stream_id)
-               ? MicrophoneControl(stream_id, kMicrophoneDeviceError)
+    if (microphone_streams_.contains(stream_id)) {
+      return MicrophoneControl(stream_id, kMicrophoneDeviceError);
+    }
+    return camera_streams_.contains(stream_id)
+               ? CameraControl(stream_id, kCameraDeviceError)
                : DisplayControl(stream_id, kDisplayDeviceError);
   }
   // The feed's write by stream ID, on this sequence; the stream's front
@@ -862,7 +880,9 @@ class Client final : public guest::ExtensionSink,
     std::string payload;
     if (!Sending() || FindVideoFront(id) != front.get() || !session_us ||
         !fd.is_valid() ||
-        !PackCameraFrame({credit, frame.slot.format, *session_us}, &payload) ||
+        !PackCameraFrame(
+            {credit, frame.slot.format, *session_us, frame.color_space},
+            &payload) ||
         !endpoint_.capture_resource(display ? guest::kDisplayFrameOperation
                                             : guest::kCameraFrameOperation,
             std::move(payload), std::move(fd),
@@ -902,6 +922,17 @@ class Client final : public guest::ExtensionSink,
     }
     front->SetMuted(muted);
     return endpoint_.call(Feature::kCapture, operation, std::move(payload), {});
+  }
+
+  bool SetMicrophoneCatalog(std::vector<MicrophoneDevice> devices) override {
+    std::string payload;
+    if (!Sending() || !provider_ || !IsValidMicrophoneCatalog(devices) ||
+        !PackMicrophoneCatalog(devices, &payload)) {
+      return false;
+    }
+    // The guest host validates again and replaces its catalog in call order.
+    return endpoint_.call(Feature::kCapture, kMicrophoneCatalog,
+                          std::move(payload), {});
   }
 
   bool SetCameraCatalog(std::vector<CameraCatalogEntry> catalog) override {
@@ -977,6 +1008,8 @@ class Client final : public guest::ExtensionSink,
   }
 
   void OnRetired(CaptureEndReason reason) {
+    // The binding learns the cause before any kind's ending or OnUnbound.
+    if (ended_) ended_(reason);
     // 2A (o): without the guest, the app side ends from its own state, with
     // the session's cause (the Note of 2026-12-12). Requests end first.
     while (!device_requests_.empty()) {
@@ -1022,6 +1055,7 @@ class Client final : public guest::ExtensionSink,
   const std::shared_ptr<MicrophoneProvider> provider_;
   const std::shared_ptr<CameraProvider> camera_;
   const std::shared_ptr<DisplayProvider> display_;
+  const std::function<void(CaptureEndReason)> ended_;
   GuestCaptureReady ready_;
   std::atomic<bool> retired_{false};
   // The app's Unbind() was sent: the binding sends nothing more.
@@ -1056,17 +1090,8 @@ bool BindGuestCapture(guest::ExtensionEndpoint endpoint,
   }
   std::vector<std::pair<std::string, std::string>> catalogs;
   if (providers.microphone) {
-    std::vector<std::string> fields;
-    for (auto& device : providers.microphones) {
-      fields.push_back(std::move(device.id));
-      fields.push_back(std::move(device.label));
-      fields.push_back(std::to_string(device.channels));
-    }
-    std::string list;
     std::string payload;
-    if (!guest::PackFields(fields, &list) ||
-        !guest::PackFields({std::to_string(providers.microphones.size()),
-                            std::move(list)}, &payload)) {
+    if (!PackMicrophoneCatalog(providers.microphones, &payload)) {
       return false;
     }
     catalogs.emplace_back(kMicrophoneCatalog, std::move(payload));
@@ -1086,7 +1111,8 @@ bool BindGuestCapture(guest::ExtensionEndpoint endpoint,
   return std::make_shared<Client>(std::move(endpoint), std::move(runner),
                                   std::move(providers.microphone),
                                   std::move(providers.camera),
-                                  std::move(providers.display), std::move(ready))
+                                  std::move(providers.display),
+                                  std::move(providers.ended), std::move(ready))
       ->Bind(std::move(catalogs));
 }
 

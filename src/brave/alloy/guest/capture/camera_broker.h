@@ -112,6 +112,13 @@ class CameraBroker {
            CaptureStartFailure failure = CaptureStartFailure::kError);
   void Unbind(CaptureEndReason reason = CaptureEndReason::kUnbound);
   void DeviceError(Endpoint endpoint);
+  // The app's End() (v3 section 4, row 6): the stream ends REVOKED and the
+  // document's grant for its device is revoked. False for an unknown or
+  // ended stream.
+  bool EndStream(uint64_t stream_id);
+  // A later Fail from the app: the live stream ends DEVICE_ERROR, and the
+  // grant stays (v3 section 4, row 2). False unless the stream is live.
+  bool DeviceError(uint64_t stream_id);
   // Runs as the provider unbinds or the view closes, before OnUnbound.
   base::CallbackListSubscription ObserveUnbind(
       base::RepeatingCallback<void(CaptureEndReason)> callback);
@@ -121,6 +128,8 @@ class CameraBroker {
 
  private:
   enum class Stage { kPending, kRegistering, kLive };
+  // The endpoint of the unended stream |stream_id|, if any.
+  std::optional<Endpoint> FindStream(uint64_t stream_id) const;
   struct Stream {
     CameraStreamInfo info;
     scoped_refptr<VideoStreamStart> reply;

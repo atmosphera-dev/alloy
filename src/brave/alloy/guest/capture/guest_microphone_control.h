@@ -5,6 +5,7 @@
 
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "brave/alloy/guest/capture/guest_capture_control.h"
 #include "brave/alloy/guest/capture/microphone_broker.h"
@@ -29,6 +30,12 @@ inline constexpr char kMicrophoneStart[] = "microphone-start";
 inline constexpr char kMicrophoneEnd[] = "microphone-end";
 inline constexpr char kMicrophoneUnbound[] = "microphone-unbound";
 
+
+// kMicrophoneCatalog: the binding's whole microphone list, in order.
+bool PackMicrophoneCatalog(const std::vector<MicrophoneDevice>& devices,
+                           std::string* payload);
+std::optional<std::vector<MicrophoneDevice>> UnpackMicrophoneCatalog(
+    const std::string& payload);
 
 bool PackMicrophoneStart(const MicrophoneStreamInfo& info, std::string* payload);
 std::optional<MicrophoneStreamInfo> UnpackMicrophoneStart(

@@ -123,8 +123,17 @@ TEST(GuestCameraControlTest, FrameNoticeAndCreditRoundTrip) {
   EXPECT_EQ(frame.credit, parsed->credit);
   EXPECT_EQ(frame.format, parsed->format);
   EXPECT_EQ(frame.session_us, parsed->session_us);
+  EXPECT_EQ(VideoColorSpace::kBt709Limited, parsed->color_space);
   ASSERT_TRUE(PackCameraFrame({{kOwner, 0, 1}, kNv12.frame, 1}, &payload));
   EXPECT_FALSE(UnpackCameraFrame(payload));  // Token zero is never issued.
+  // The app's colour space travels with the frame; unknown ones are refused.
+  ASSERT_TRUE(PackCameraFrame(
+      {{kOwner, 7, 1}, kNv12.frame, 1, VideoColorSpace::kBt601Full}, &payload));
+  ASSERT_TRUE(UnpackCameraFrame(payload));
+  EXPECT_EQ(VideoColorSpace::kBt601Full, UnpackCameraFrame(payload)->color_space);
+  ASSERT_TRUE(PackCaptureControl(kOwner, {"7", "1", "16", "8", "1", "1", "4"},
+                                 &payload));
+  EXPECT_FALSE(UnpackCameraFrame(payload));
 
   ASSERT_TRUE(PackCameraCredit(frame.credit, &payload));
   EXPECT_EQ(frame.credit, UnpackCameraCredit(payload));
@@ -155,6 +164,19 @@ TEST(GuestCaptureControlTest, RevokeRoundTripsOnlyAValidDocumentAndKinds) {
   EXPECT_FALSE(UnpackCaptureRevoke(payload));
   ASSERT_TRUE(guest::PackFields({"0", "1"}, &payload));
   EXPECT_FALSE(UnpackCaptureRevoke(payload));
+}
+
+TEST(GuestMicrophoneControlTest, CatalogRoundTripsAndRejectsDamage) {
+  std::string payload;
+  const std::vector<MicrophoneDevice> devices{{"mic", "Microphone", 1},
+                                              {"stereo", "", 2}};
+  ASSERT_TRUE(PackMicrophoneCatalog(devices, &payload));
+  EXPECT_EQ(devices, UnpackMicrophoneCatalog(payload));
+  ASSERT_TRUE(PackMicrophoneCatalog({}, &payload));
+  EXPECT_EQ(std::vector<MicrophoneDevice>(), UnpackMicrophoneCatalog(payload));
+  EXPECT_FALSE(UnpackMicrophoneCatalog("garbage"));
+  ASSERT_TRUE(PackMicrophoneCatalog(devices, &payload));
+  EXPECT_FALSE(UnpackMicrophoneCatalog(payload + "x"));
 }
 
 TEST(GuestMicrophoneControlTest, StartRoundTrip) {

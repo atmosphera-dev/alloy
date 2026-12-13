@@ -30,6 +30,9 @@ struct GuestCaptureProviders {
   std::shared_ptr<CameraProvider> camera;
   std::vector<CameraCatalogEntry> cameras;
   std::shared_ptr<DisplayProvider> display;
+  // On the binding's runner once the view ends (VIEW_CLOSED or
+  // DISCONNECTED), before the endings and OnUnbound calls that ending causes.
+  std::function<void(CaptureEndReason)> ended;
 };
 
 using GuestVideoPlane = VideoPlaneCopy;
@@ -48,8 +51,11 @@ class GuestCaptureFeed {
   // order with the binding's other calls. False, with nothing sent, for an
   // invalid catalog or a binding without a camera provider.
   virtual bool SetCameraCatalog(std::vector<CameraCatalogEntry> catalog) = 0;
-  // Display streams: the app ends a live stream (REVOKED), or reports a late
-  // device failure (DEVICE_ERROR).
+  // The same for the bound microphone binding (IsValidMicrophoneCatalog).
+  virtual bool SetMicrophoneCatalog(std::vector<MicrophoneDevice> devices) = 0;
+  // Every started stream: the app ends it (REVOKED; a microphone's or
+  // camera's grant is revoked), or reports a late device failure
+  // (DEVICE_ERROR).
   virtual bool EndStream(uint64_t stream_id) = 0;
   virtual bool FailStream(uint64_t stream_id) = 0;
   // Display audio: the app's interleaved float32 PCM at 48 kHz, stamped

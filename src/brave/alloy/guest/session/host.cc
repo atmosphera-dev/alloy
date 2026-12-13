@@ -231,6 +231,10 @@ class NativeView final : public CefClient,
       ok = camera_->Fail(payload);
     } else if (operation == capture::kCameraMute && camera_ && !closing_) {
       ok = camera_->Mute(payload);
+    } else if (operation == capture::kCameraStop && camera_ && !closing_) {
+      ok = camera_->Stop(payload);
+    } else if (operation == capture::kCameraDeviceError && camera_ && !closing_) {
+      ok = camera_->DeviceError(payload);
     } else if (operation == capture::kDisplayBind && payload.empty()) {
       ok = BindDisplay();
     } else if (operation == capture::kDisplayConsent && display_) {
@@ -717,12 +721,22 @@ class NativeView final : public CefClient,
           }
           content::DeliverAlloyCameraFrame(
               *weak->web_contents(), frame.stream_id, frame.format, frame.bytes,
-              frame.captured, gfx::ColorSpace::CreateREC709(),
+              frame.captured,
+              capture::ToChromiumColorSpace(frame.format.pixel_format,
+                                            frame.color_space),
               std::move(frame.release));
         },
         [weak](uint64_t stream, bool muted) {
           return weak && weak->web_contents() &&
                  content::SetAlloyCameraMuted(*weak->web_contents(), stream, muted);
+        },
+        [weak](uint64_t stream) {
+          return weak && !weak->closing_ && weak->web_contents() &&
+                 content::EndAlloyCameraStream(*weak->web_contents(), stream);
+        },
+        [weak](uint64_t stream) {
+          return weak && !weak->closing_ && weak->web_contents() &&
+                 content::FailAlloyCameraStream(*weak->web_contents(), stream);
         },
         DeviceRequestForwarder());
     if (!content::BindAlloyGuestCamera(*web_contents(), host, std::move(*catalog))) {
@@ -750,9 +764,8 @@ class NativeView final : public CefClient,
       }
       content::DeliverAlloyDisplayFrame(
           *contents, frame.stream_id, frame.format, frame.bytes, frame.captured,
-          frame.format.pixel_format == capture::VideoPixelFormat::kArgb8888
-              ? gfx::ColorSpace::CreateSRGB()
-              : gfx::ColorSpace::CreateREC709(),
+          capture::ToChromiumColorSpace(frame.format.pixel_format,
+                                        frame.color_space),
           std::move(frame.release));
     };
     sinks.mute = [view](uint64_t stream, bool muted) {

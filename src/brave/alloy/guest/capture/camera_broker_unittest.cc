@@ -550,6 +550,40 @@ TEST_F(CameraBrokerTest, DeviceErrorIsNotASecondStartReply) {
   EXPECT_EQ(1, ready_count_);
 }
 
+// v3 section 4, rows 2 and 6: the app's End() ends the stream REVOKED and
+// revokes the document's grant for the device; a later Fail ends a live
+// stream DEVICE_ERROR and keeps the grant. Each names the stream by ID.
+TEST_F(CameraBrokerTest, AppEndRevokesTheGrantButDeviceErrorKeepsIt) {
+  EXPECT_TRUE(broker_->Grant(document_, "test-camera"));
+  Start();
+  const auto first = provider_->last_generation;
+  EXPECT_FALSE(broker_->DeviceError(first));  // Not live yet.
+  ASSERT_TRUE(provider_->reply->Started(kFormat, 2));
+  task_environment_.RunUntilIdle();
+  std::move(transport_->registered).Run(true);
+  EXPECT_FALSE(broker_->EndStream(first + 100));
+  ASSERT_TRUE(broker_->DeviceError(first));
+  EXPECT_FALSE(broker_->DeviceError(first));
+  task_environment_.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureEndReason::kDeviceError}, provider_->endings);
+  EXPECT_TRUE(broker_->HasGrant(document_, "test-camera"));
+
+  ready_.reset();
+  ready_count_ = 0;
+  Start();
+  const auto second = provider_->last_generation;
+  ASSERT_TRUE(provider_->reply->Started(kFormat, 2));
+  task_environment_.RunUntilIdle();
+  std::move(transport_->registered).Run(true);
+  ASSERT_TRUE(broker_->EndStream(second));
+  EXPECT_FALSE(broker_->EndStream(second));
+  task_environment_.RunUntilIdle();
+  EXPECT_EQ((std::vector{CaptureEndReason::kDeviceError,
+                         CaptureEndReason::kRevoked}),
+            provider_->endings);
+  EXPECT_FALSE(broker_->HasGrant(document_, "test-camera"));
+}
+
 // v3 section 4, row 9: an applyConstraints restart in another device format
 // ends the stream RECONFIGURE and starts a new one on the same endpoint; the
 // page's track (its release and its observer) carries on.

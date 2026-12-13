@@ -370,13 +370,14 @@ bool PackCameraFrame(const CameraFrameNotice& frame, std::string* payload) {
       credit.owner,
       {std::to_string(credit.token), std::to_string(credit.slot),
        std::to_string(frame.format.width), std::to_string(frame.format.height),
-       EnumField(frame.format.pixel_format), std::to_string(frame.session_us)},
+       EnumField(frame.format.pixel_format), std::to_string(frame.session_us),
+       EnumField(frame.color_space)},
       payload);
 }
 
 std::optional<CameraFrameNotice> UnpackCameraFrame(const std::string& payload) {
   std::vector<std::string> fields;
-  const auto owner = UnpackCaptureControl(payload, 6, &fields);
+  const auto owner = UnpackCaptureControl(payload, 7, &fields);
   CameraFrameNotice frame{};
   if (!owner || !base::StringToUint64(fields[4], &frame.credit.token) ||
       !frame.credit.token || !base::StringToSizeT(fields[5], &frame.credit.slot) ||
@@ -386,11 +387,13 @@ std::optional<CameraFrameNotice> UnpackCameraFrame(const std::string& payload) {
     return std::nullopt;
   }
   const auto pixel = ParseEnum(fields[8], VideoPixelFormat::kYuy2);
-  if (!pixel) {
+  const auto color_space = ParseEnum(fields[10], VideoColorSpace::kBt601Full);
+  if (!pixel || !color_space) {
     return std::nullopt;
   }
   frame.credit.owner = *owner;
   frame.format.pixel_format = *pixel;
+  frame.color_space = *color_space;
   return frame;
 }
 

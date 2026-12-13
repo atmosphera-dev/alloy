@@ -451,6 +451,60 @@ TEST_F(GuestCameraClientTest, ALaterCatalogIsSentInOrderAndValidatedFirst) {
   ASSERT_TRUE(emptied && emptied->empty());
 }
 
+// v3 section 2, row 4: a later microphone catalog goes to the guest in call
+// order, validated first.
+TEST_F(GuestMicrophoneClientTest, ALaterMicrophoneCatalogIsSentValidatedFirst) {
+  Bind();
+  const size_t sent = calls.size();
+  EXPECT_FALSE(feed->SetMicrophoneCatalog({{"tone", "A", 1}, {"tone", "B", 1}}));
+  EXPECT_FALSE(feed->SetMicrophoneCatalog({{"tone", "A", 3}}));
+  EXPECT_EQ(sent, calls.size());
+  ASSERT_TRUE(feed->SetMicrophoneCatalog({{"other", "Other", 2}}));
+  ASSERT_EQ(sent + 1, calls.size());
+  EXPECT_EQ(kMicrophoneCatalog, calls.back().operation);
+  EXPECT_EQ((std::vector<MicrophoneDevice>{{"other", "Other", 2}}),
+            UnpackMicrophoneCatalog(calls.back().payload));
+}
+
+// v3 section 4, rows 2 and 6: the app's End() and a later Fail of a started
+// camera stream go to the guest, naming the stream.
+TEST_F(GuestCameraClientTest, AppEndAndLateFailNameTheStartedStream) {
+  BindCamera();
+  EXPECT_FALSE(feed->EndStream(kOwner.generation));
+  StartCamera();
+  ASSERT_TRUE(feed->EndStream(kOwner.generation));
+  EXPECT_EQ(kCameraStop, calls.back().operation);
+  EXPECT_EQ(kOwner, UnpackDisplayOwner(calls.back().payload));
+  ASSERT_TRUE(feed->FailStream(kOwner.generation));
+  EXPECT_EQ(kCameraDeviceError, calls.back().operation);
+  EXPECT_EQ(kOwner, UnpackDisplayOwner(calls.back().payload));
+}
+
+// The frame's colour space (the app's SetColorSpace) reaches the guest.
+TEST_F(GuestCameraClientTest, FramesCarryTheirColorSpace) {
+  BindCamera();
+  StartCamera();
+  const auto front = camera->start->front();
+  ASSERT_TRUE(front);
+  const auto layout = VideoFrameLayout::ForFormat(kCameraFormat.frame);
+  std::vector<std::vector<uint8_t>> data;
+  std::vector<VideoPlaneCopy> planes;
+  for (size_t i = 0; i < layout->plane_count; ++i) {
+    data.emplace_back(layout->planes[i].stride * layout->planes[i].rows, 1);
+  }
+  for (size_t i = 0; i < layout->plane_count; ++i) {
+    planes.push_back({data[i], layout->planes[i].stride});
+  }
+  ASSERT_TRUE(WriteVideoFrame(*front, kCameraFormat.frame, planes,
+                              base::TimeTicks::Now(),
+                              VideoColorSpace::kBt601Full));
+  tasks.RunUntilIdle();
+  ASSERT_EQ(1u, frames.size());
+  const auto notice = UnpackCameraFrame(frames[0].payload);
+  ASSERT_TRUE(notice);
+  EXPECT_EQ(VideoColorSpace::kBt601Full, notice->color_space);
+}
+
 TEST_F(GuestMicrophoneClientTest, NoCameraCatalogWithoutACameraProvider) {
   Bind();
   ASSERT_TRUE(feed);
@@ -649,6 +703,10 @@ class GuestDisplayClientTest : public GuestMicrophoneClientTest {
   void BindDisplay() {
     GuestCaptureProviders providers;
     providers.display = display;
+    providers.ended = [this](CaptureEndReason reason) {
+      display->events.push_back("ended");
+      ended.push_back(reason);
+    };
     ASSERT_TRUE(BindGuestCapture(
         MakeEndpoint(), tasks.GetMainThreadTaskRunner(), std::move(providers),
         [this](bool ok, std::shared_ptr<GuestCaptureFeed> f) {
@@ -698,6 +756,7 @@ class GuestDisplayClientTest : public GuestMicrophoneClientTest {
   std::shared_ptr<DisplayProviderFake> display =
       std::make_shared<DisplayProviderFake>();
   std::shared_ptr<GuestCaptureFeed> feed;
+  std::vector<CaptureEndReason> ended;
 };
 
 TEST_F(GuestDisplayClientTest, SelectionSharesAudioOnlyWhenThePageAskedForIt) {
@@ -879,8 +938,10 @@ TEST_F(GuestDisplayClientTest, DisconnectEndsRequestsAndStreamsThenUnbinds) {
   tasks.RunUntilIdle();
   EXPECT_EQ(std::vector{CaptureEndReason::kDisconnected}, display->request_ends);
   EXPECT_EQ(std::vector{CaptureEndReason::kDisconnected}, display->endings);
-  EXPECT_EQ((std::vector<std::string>{"start", "request", "request-ended", "end",
-                                      "unbound"}),
+  // The binding learns the cause first, once.
+  EXPECT_EQ(std::vector{CaptureEndReason::kDisconnected}, ended);
+  EXPECT_EQ((std::vector<std::string>{"start", "request", "ended",
+                                      "request-ended", "end", "unbound"}),
             display->events);
   EXPECT_FALSE(display->consent->Allow({kScreen, false}));
 }
@@ -901,8 +962,9 @@ TEST_F(GuestDisplayClientTest, ViewCloseEndsRequestsAndStreamsAsViewClosed) {
   tasks.RunUntilIdle();
   EXPECT_EQ(std::vector{CaptureEndReason::kViewClosed}, display->request_ends);
   EXPECT_EQ(std::vector{CaptureEndReason::kViewClosed}, display->endings);
-  EXPECT_EQ((std::vector<std::string>{"start", "request", "request-ended", "end",
-                                      "unbound"}),
+  EXPECT_EQ(std::vector{CaptureEndReason::kViewClosed}, ended);
+  EXPECT_EQ((std::vector<std::string>{"start", "request", "ended",
+                                      "request-ended", "end", "unbound"}),
             display->events);
 }
 

@@ -585,6 +585,20 @@ bool SetAlloyCameraCatalog(WebContents& view,
   return state && state->SetCatalog(std::move(catalog));
 }
 
+bool EndAlloyCameraStream(WebContents& view, uint64_t stream_id) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  auto* state = CameraView::FromWebContents(&view);
+  auto* broker = state ? state->broker() : nullptr;
+  return broker && broker->EndStream(stream_id);
+}
+
+bool FailAlloyCameraStream(WebContents& view, uint64_t stream_id) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  auto* state = CameraView::FromWebContents(&view);
+  auto* broker = state ? state->broker() : nullptr;
+  return broker && broker->DeviceError(stream_id);
+}
+
 bool SetAlloyCameraMuted(WebContents& view, uint64_t stream_id, bool muted) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   auto* state = CameraView::FromWebContents(&view);

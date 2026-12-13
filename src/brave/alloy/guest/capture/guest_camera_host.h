@@ -45,21 +45,29 @@ class GuestCameraHost final : public CameraProvider {
     base::TimeTicks captured;
     // Runs once the bytes are no longer read, also when delivery is refused.
     base::OnceClosure release;
+    // The app's frame colour space (camera and display).
+    VideoColorSpace color_space = VideoColorSpace::kBt709Limited;
   };
   using FrameSink = std::function<void(DeliveredFrame)>;
   using MuteSink = std::function<bool(uint64_t, bool)>;
+  // The app's End() or later Fail of a started stream, by stream ID.
+  using StreamSink = std::function<bool(uint64_t)>;
   using Receipt = base::OnceCallback<void(bool, std::string)>;
 
   // |requests| is the view's request forwarder, shared with its microphone
   // host.
   GuestCameraHost(std::shared_ptr<const guest::media::SessionClock> clock,
                   Event event, FrameSink frames, MuteSink mute,
+                  StreamSink stop, StreamSink device_error,
                   std::shared_ptr<GuestDeviceRequests> requests);
   ~GuestCameraHost() override;
 
   bool Started(const std::string& payload);
   bool Fail(const std::string& payload);
   bool Mute(const std::string& payload);
+  // kCameraStop / kCameraDeviceError for a started stream.
+  bool Stop(const std::string& payload);
+  bool DeviceError(const std::string& payload);
   // |receipt| runs exactly once: with the credit when the slot is free again,
   // or with false for a malformed or unknown frame.
   void Frame(const std::string& payload, base::ScopedFD fd, Receipt receipt);
@@ -87,6 +95,8 @@ class GuestCameraHost final : public CameraProvider {
   const Event event_;
   const FrameSink frames_;
   const MuteSink mute_;
+  const StreamSink stop_;
+  const StreamSink device_error_;
   const std::shared_ptr<GuestDeviceRequests> requests_;
   std::map<uint64_t, Stream> streams_;
 };

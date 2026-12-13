@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "base/containers/span.h"
 #include "base/functional/callback.h"
 #include "base/functional/function_ref.h"
 #include "base/memory/ref_counted.h"
@@ -35,7 +36,11 @@ struct MicrophoneDevice {
   std::string id;
   std::string label;
   int channels = 1;
+  bool operator==(const MicrophoneDevice&) const = default;
 };
+
+// v3 section 2, rows 3-4: unique, non-empty IDs; 1 or 2 channels at 48 kHz.
+bool IsValidMicrophoneCatalog(base::span<const MicrophoneDevice> devices);
 
 // Decision (e): a stream that closed without a page reason ends its document;
 // only a lost AudioService pipe is a device error.

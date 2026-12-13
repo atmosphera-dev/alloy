@@ -87,6 +87,12 @@ CONTENT_EXPORT bool SetAlloyCameraCatalog(
 CONTENT_EXPORT bool SetAlloyCameraMuted(WebContents& view,
                                        uint64_t stream_id,
                                        bool muted);
+// The app's End() of a camera stream (REVOKED, its grant revoked) and a
+// later Fail of a live one (DEVICE_ERROR, the grant stays); v3 section 4,
+// rows 2 and 6. False for an unknown or ended stream.
+CONTENT_EXPORT bool EndAlloyCameraStream(WebContents& view, uint64_t stream_id);
+CONTENT_EXPORT bool FailAlloyCameraStream(WebContents& view,
+                                         uint64_t stream_id);
 
 // Construct on UI as the renderer's receiver binds, and resolve only on UI.
 class CONTENT_EXPORT AlloyCameraAdmission {

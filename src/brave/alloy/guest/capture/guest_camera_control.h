@@ -19,6 +19,10 @@ inline constexpr char kCameraCatalog[] = "camera-catalog";
 inline constexpr char kCameraStarted[] = "camera-started";
 inline constexpr char kCameraFail[] = "camera-fail";
 inline constexpr char kCameraMute[] = "camera-mute";
+// The app's End() and a later Fail of a started stream (owner-only payload,
+// PackDisplayOwner), as the microphone's and the display's.
+inline constexpr char kCameraStop[] = "camera-stop";
+inline constexpr char kCameraDeviceError[] = "camera-device-error";
 // Frames use guest::kCameraFrameOperation, paired with one sealed slot FD.
 // Guest -> app events.
 inline constexpr char kCameraStart[] = "camera-start";
@@ -89,6 +93,8 @@ struct CameraFrameNotice {
   VideoFrameCredit credit;
   VideoFrameFormat format;
   uint64_t session_us;
+  // The app's SetColorSpace (v3 section 2, formats); camera and display.
+  VideoColorSpace color_space = VideoColorSpace::kBt709Limited;
 };
 bool PackCameraFrame(const CameraFrameNotice& frame, std::string* payload);
 std::optional<CameraFrameNotice> UnpackCameraFrame(const std::string& payload);

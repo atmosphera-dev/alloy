@@ -234,6 +234,45 @@ void CameraBroker::DeviceError(Endpoint endpoint) {
   }
 }
 
+std::optional<CameraBroker::Endpoint> CameraBroker::FindStream(
+    uint64_t stream_id) const {
+  for (const auto& [endpoint, stream] : streams_) {
+    if (stream.info.owner.generation == stream_id &&
+        owner_->referee().Pending(stream.ticket)) {
+      return endpoint;
+    }
+  }
+  return std::nullopt;
+}
+
+bool CameraBroker::EndStream(uint64_t stream_id) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  const auto endpoint = FindStream(stream_id);
+  if (!endpoint) {
+    return false;
+  }
+  const auto& info = streams_.at(*endpoint).info;
+  // A page can't silently capture again after the app's stop.
+  if (auto grants = grants_.find(info.owner.document); grants != grants_.end()) {
+    grants->second.erase(info.device);
+    if (grants->second.empty()) {
+      grants_.erase(grants);
+    }
+  }
+  End(*endpoint, CaptureEndReason::kRevoked);
+  return true;
+}
+
+bool CameraBroker::DeviceError(uint64_t stream_id) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  const auto endpoint = FindStream(stream_id);
+  if (!endpoint || streams_.at(*endpoint).stage != Stage::kLive) {
+    return false;
+  }
+  End(*endpoint, CaptureEndReason::kDeviceError);
+  return true;
+}
+
 CameraBroker::Stream CameraBroker::MakeStream(
     Endpoint endpoint,
     const CameraStreamInfo& info,

@@ -26,23 +26,8 @@ GuestMicrophoneHost::~GuestMicrophoneHost() = default;
 bool GuestMicrophoneHost::SetCatalog(MicrophoneBroker& broker,
                                      MicrophoneBroker::Binding binding,
                                      const std::string& payload) {
-  std::vector<std::string> fields;
-  unsigned count = 0;
-  if (!guest::UnpackFields(payload, 2, &fields) ||
-      !base::StringToUint(fields[0], &count) ||
-      count > fields[1].size() / 12 ||
-      !guest::UnpackFields(std::string(fields[1]), 3u * count, &fields)) {
-    return false;
-  }
-  std::vector<MicrophoneDevice> devices;
-  for (unsigned i = 0; i < count; ++i) {
-    int channels = 0;
-    if (!base::StringToInt(fields[i * 3 + 2], &channels)) {
-      return false;
-    }
-    devices.push_back({fields[i * 3], fields[i * 3 + 1], channels});
-  }
-  return broker.SetCatalog(binding, std::move(devices));
+  auto devices = UnpackMicrophoneCatalog(payload);
+  return devices && broker.SetCatalog(binding, std::move(*devices));
 }
 
 GuestMicrophoneHost::Stream* GuestMicrophoneHost::Find(

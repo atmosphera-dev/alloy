@@ -13,6 +13,7 @@
 #include "base/memory/ptr_util.h"
 #include "base/functional/bind.h"
 #include "brave/alloy/guest/capture/guest_camera_control.h"
+#include "brave/alloy/guest/capture/guest_display_control.h"
 
 namespace alloy::capture {
 namespace {
@@ -50,10 +51,11 @@ base::span<const uint8_t> SealedFrameMapping::bytes() const {
 
 GuestCameraHost::GuestCameraHost(
     std::shared_ptr<const guest::media::SessionClock> clock, Event event,
-    FrameSink frames, MuteSink mute,
+    FrameSink frames, MuteSink mute, StreamSink stop, StreamSink device_error,
     std::shared_ptr<GuestDeviceRequests> requests)
     : clock_(std::move(clock)), event_(std::move(event)),
       frames_(std::move(frames)), mute_(std::move(mute)),
+      stop_(std::move(stop)), device_error_(std::move(device_error)),
       requests_(std::move(requests)) {}
 
 GuestCameraHost::~GuestCameraHost() = default;
@@ -120,6 +122,19 @@ bool GuestCameraHost::Mute(const std::string& payload) {
          mute_(stream->info.owner.generation, mute->second);
 }
 
+bool GuestCameraHost::Stop(const std::string& payload) {
+  const auto owner = UnpackDisplayOwner(payload);
+  auto* stream = owner ? Find(*owner) : nullptr;
+  return stream && stream->capacity && stop_(stream->info.owner.generation);
+}
+
+bool GuestCameraHost::DeviceError(const std::string& payload) {
+  const auto owner = UnpackDisplayOwner(payload);
+  auto* stream = owner ? Find(*owner) : nullptr;
+  return stream && stream->capacity &&
+         device_error_(stream->info.owner.generation);
+}
+
 void GuestCameraHost::Frame(const std::string& payload, base::ScopedFD fd,
                             Receipt receipt) {
   const auto notice = UnpackCameraFrame(payload);
@@ -154,7 +169,8 @@ void GuestCameraHost::Frame(const std::string& payload, base::ScopedFD fd,
                   std::string credit) {
                  std::move(receipt).Run(true, std::move(credit));
                },
-               std::move(mapping), std::move(receipt), std::move(credit))});
+               std::move(mapping), std::move(receipt), std::move(credit)),
+           notice->color_space});
 }
 
 void GuestCameraHost::OnStreamEnded(uint64_t stream_id, CaptureEndReason reason) {

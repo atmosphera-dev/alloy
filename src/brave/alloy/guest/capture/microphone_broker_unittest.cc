@@ -494,6 +494,18 @@ TEST_F(MicrophoneBrokerTest, StaleDocumentConsentCannotCrossNavigation) {
   EXPECT_FALSE(broker->HasConsent(document, catalog_id));
 }
 
+// v3 section 2, rows 3-4: unique, non-empty IDs with 1 or 2 channels.
+TEST(MicrophoneCatalogTest, ValidOnlyWithUniqueIdsAndOneOrTwoChannels) {
+  EXPECT_TRUE(IsValidMicrophoneCatalog({}));
+  EXPECT_TRUE(IsValidMicrophoneCatalog(
+      std::vector<MicrophoneDevice>{{"a", "A", 1}, {"b", "", 2}}));
+  EXPECT_FALSE(IsValidMicrophoneCatalog(
+      std::vector<MicrophoneDevice>{{"a", "A", 1}, {"a", "B", 1}}));
+  EXPECT_FALSE(IsValidMicrophoneCatalog(std::vector<MicrophoneDevice>{{"", "A", 1}}));
+  EXPECT_FALSE(IsValidMicrophoneCatalog(std::vector<MicrophoneDevice>{{"a", "A", 0}}));
+  EXPECT_FALSE(IsValidMicrophoneCatalog(std::vector<MicrophoneDevice>{{"a", "A", 3}}));
+}
+
 // Decision (f): every accepted catalog advances the view's generation; a
 // rejected one doesn't.
 TEST_F(MicrophoneBrokerTest, AcceptedCatalogsAdvanceTheGeneration) {

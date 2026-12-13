@@ -16,8 +16,13 @@ class ViewReferee;
 inline constexpr char kGuardedInputOperation[] = "target-input";
 inline constexpr char kGuardedPublicationOperation[] = "complete-publication-ui";
 inline constexpr char kMicrophoneRingOperation[] = "microphone-ring";
-inline bool IsMicrophoneRing(Feature feature, std::string_view operation) {
-  return feature == Feature::kCapture && operation == kMicrophoneRingOperation;
+inline constexpr char kCameraFrameOperation[] = "camera-frame";
+// Capture calls paired with exactly one app FD on the resource lane: the
+// microphone's sealed ring, or one sealed camera slot per submitted frame.
+inline bool IsCaptureResource(Feature feature, std::string_view operation) {
+  return feature == Feature::kCapture &&
+         (operation == kMicrophoneRingOperation ||
+          operation == kCameraFrameOperation);
 }
 // These calls publish an exact interaction receipt if they reach native
 // arbitration. Calls refused before admission still complete by reply alone.
@@ -74,7 +79,9 @@ struct ExtensionEndpoint {
   std::function<uint64_t(Feature, Owner, std::string, stream::InteractionData,
       std::shared_ptr<const base::ScopedFD>)> transient_interact;
   std::function<std::shared_ptr<ViewReferee>()> referee;
-  std::function<bool(std::string, base::ScopedFD, ExtensionCompletion)> microphone_ring = {};
+  // One capture call paired with one FD; |operation| must be a capture resource.
+  std::function<bool(std::string, std::string, base::ScopedFD,
+                     ExtensionCompletion)> capture_resource = {};
 };
 
 struct ExtensionRequest {

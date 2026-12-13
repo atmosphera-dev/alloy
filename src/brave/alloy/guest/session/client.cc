@@ -6,7 +6,7 @@
 #include "base/alloy/buildflags.h"
 #include "cef/alloy_microphone_test_buildflags.h"
 #if BUILDFLAG(ALLOY_ENABLE_MICROPHONE_TEST_ADAPTER)
-#include "brave/alloy/guest/capture/guest_microphone_client.h"
+#include "brave/alloy/guest/capture/guest_capture_client.h"
 #endif
 #if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
 #include "brave/alloy/guest/media/diagnostics.h"
@@ -171,7 +171,7 @@ struct Command {
   std::optional<Owner> original_owner;
   std::shared_ptr<const base::ScopedFD> revocation;
   std::shared_ptr<const base::ScopedFD> view_guard;
-  base::ScopedFD microphone_ring;
+  base::ScopedFD capture_resource;
 };
 
 bool Revoked(const std::shared_ptr<const base::ScopedFD>& revocation) {
@@ -417,18 +417,19 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
         auto found = core->referees.find(view);
         return found == core->referees.end() ? nullptr : found->second;
       },
-      [weak, view](std::string payload, base::ScopedFD ring,
-                   ExtensionCompletion completion) {
+      [weak, view](std::string operation, std::string payload,
+                   base::ScopedFD resource, ExtensionCompletion completion) {
         auto core = weak.lock();
-        if (!core || !ring.is_valid()) return false;
+        if (!core || !resource.is_valid() ||
+            !IsCaptureResource(Feature::kCapture, operation)) return false;
         Command command;
         command.kind = Message::kExtensionCall;
         command.view = view;
         command.feature = Feature::kCapture;
-        command.operation = kMicrophoneRingOperation;
+        command.operation = std::move(operation);
         command.payload = std::move(payload);
         command.completion = std::move(completion);
-        command.microphone_ring = std::move(ring);
+        command.capture_resource = std::move(resource);
         return core->Enqueue(std::move(command), "ACTIVE");
       }
     };
@@ -610,15 +611,13 @@ class ViewImpl final : public AlloyGuestView {
       : id_(id), client_(std::move(client)) {}
   uint64_t GetId() override { return id_; }
 #if BUILDFLAG(ALLOY_ENABLE_MICROPHONE_TEST_ADAPTER)
-  bool BindMicrophoneForTest(
-      scoped_refptr<base::SequencedTaskRunner> runner,
-      std::shared_ptr<capture::MicrophoneProvider> provider,
-      std::vector<capture::MicrophoneDevice> catalog,
-      std::function<void(bool)> ready) {
+  bool BindCaptureForTest(scoped_refptr<base::SequencedTaskRunner> runner,
+                          capture::GuestCaptureProviders providers,
+                          capture::GuestCaptureReady ready) {
     auto client = client_.lock();
-    return client && !closed_ && capture::BindGuestMicrophone(
-        client->Endpoint(id_), std::move(runner), std::move(provider),
-        std::move(catalog), std::move(ready));
+    return client && !closed_ && capture::BindGuestCapture(
+        client->Endpoint(id_), std::move(runner), std::move(providers),
+        std::move(ready));
   }
 #endif
   CefRefPtr<AlloyGuestMedia> GetMedia() override {
@@ -942,7 +941,7 @@ class SessionImpl final : public AlloyGuestSession {
       // A stop only removes the exact inner capture owner in the original
       // view's sink. Navigation may already have replaced the outer owner.
       const bool capture_stop = event.feature == Feature::kCapture &&
-                                event.operation == capture::kMicrophoneStop;
+                                capture::IsCaptureEndEvent(event.operation);
       if (view->closed() || (!capture_stop && !session->Owns(envelope.owner)))
         return true;
       if (auto sink = core_->Sink(envelope.owner.view, event.feature))
@@ -996,10 +995,10 @@ class SessionImpl final : public AlloyGuestSession {
       bool resource_sent = false;
       std::shared_ptr<const base::ScopedFD> view_guard = {};
       std::string operation = {};
-      base::ScopedFD microphone_ring = {};
+      base::ScopedFD capture_resource = {};
 
       bool NeedsResource() const {
-        return !resource_sent && (view_guard || microphone_ring.is_valid());
+        return !resource_sent && (view_guard || capture_resource.is_valid());
       }
     };
     std::deque<Outgoing> outgoing;
@@ -1143,7 +1142,7 @@ class SessionImpl final : public AlloyGuestSession {
         }
         outgoing.push_back({std::move(envelope), std::move(command.revocation), extension,
                             command.feature, false, std::move(command.view_guard),
-                            std::move(command.operation), std::move(command.microphone_ring)});
+                            std::move(command.operation), std::move(command.capture_resource)});
       }
       if (!running) {
         for (auto& command : commands) cancel_command(command);
@@ -1196,7 +1195,7 @@ class SessionImpl final : public AlloyGuestSession {
           pair.owner = next.envelope.owner;
           if (!PackExtension({next.feature, next.extension, next.operation, {}}, &pair.payload)) break;
           std::vector<int> handles{next.view_guard ? next.view_guard->get()
-                                                    : next.microphone_ring.get()};
+                                                    : next.capture_resource.get()};
           if (next.revocation) handles.push_back(next.revocation->get());
           if (resources->Send(std::move(pair), handles)) next.resource_sent = true;
           else if (errno != EAGAIN && errno != EWOULDBLOCK) break;
@@ -1271,15 +1270,13 @@ class SessionImpl final : public AlloyGuestSession {
 }  // namespace alloy::guest
 
 #if BUILDFLAG(ALLOY_ENABLE_MICROPHONE_TEST_ADAPTER)
-bool alloy::capture::BindGuestViewMicrophoneForTest(
+bool alloy::capture::BindGuestViewCaptureForTest(
     AlloyGuestView* view,
     scoped_refptr<base::SequencedTaskRunner> runner,
-    std::shared_ptr<MicrophoneProvider> provider,
-    std::vector<MicrophoneDevice> catalog,
-    std::function<void(bool)> ready) {
-  return view && static_cast<guest::ViewImpl*>(view)->BindMicrophoneForTest(
-      std::move(runner), std::move(provider), std::move(catalog),
-      std::move(ready));
+    GuestCaptureProviders providers,
+    GuestCaptureReady ready) {
+  return view && static_cast<guest::ViewImpl*>(view)->BindCaptureForTest(
+      std::move(runner), std::move(providers), std::move(ready));
 }
 #endif
 

@@ -16,7 +16,7 @@
 #include "base/no_destructor.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
-#include "brave/alloy/guest/capture/guest_microphone_client.h"
+#include "brave/alloy/guest/capture/guest_capture_client.h"
 #include "brave/alloy/guest/capture/microphone_broker.h"
 #include "brave/alloy/guest/capture/native_audio_input.h"
 #include "cef/include/internal/cef_export.h"
@@ -179,9 +179,11 @@ extern "C" CEF_EXPORT bool alloy_test_bind_guest_numbered_microphone(
     void* context) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
   auto view = AlloyGuestViewCppToC_Unwrap(wrapped_view);
-  return ready && alloy::capture::BindGuestViewMicrophoneForTest(
+  return ready && alloy::capture::BindGuestViewCaptureForTest(
       view.get(), base::SequencedTaskRunner::GetCurrentDefault(),
-      std::make_shared<NumberedToneProvider>(allow),
-      {{kDevice, "Alloy numbered tones", 1}},
-      [ready, context](bool ok) { ready(context, ok); });
+      {std::make_shared<NumberedToneProvider>(allow),
+       {{kDevice, "Alloy numbered tones", 1}}, nullptr, {}},
+      [ready, context](bool ok, std::shared_ptr<alloy::capture::GuestCameraFeed>) {
+        ready(context, ok);
+      });
 }

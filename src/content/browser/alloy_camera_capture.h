@@ -5,6 +5,7 @@
 
 #include <vector>
 
+#include "base/functional/callback.h"
 #include "base/memory/weak_ptr.h"
 #include "base/time/time.h"
 #include "brave/alloy/guest/capture/camera_broker.h"
@@ -45,6 +46,21 @@ CONTENT_EXPORT bool WriteAlloyCameraFrame(
     base::span<const AlloyCameraPlane> planes,
     base::TimeTicks captured,
     const gfx::ColorSpace& color_space);
+// Guest views: the camera provider is the guest-side host. Frames arrive as
+// mapped app slots via DeliverAlloyCameraFrame; there is no browser copy pool.
+CONTENT_EXPORT bool BindAlloyGuestCamera(
+    WebContents& view,
+    std::shared_ptr<alloy::capture::CameraProvider> provider,
+    std::vector<alloy::capture::CameraCatalogEntry> catalog);
+// |release| runs exactly once, when |bytes| are no longer read.
+CONTENT_EXPORT bool DeliverAlloyCameraFrame(
+    WebContents& view,
+    uint64_t stream_id,
+    alloy::capture::VideoFrameFormat format,
+    base::span<const uint8_t> bytes,
+    base::TimeTicks captured,
+    const gfx::ColorSpace& color_space,
+    base::OnceClosure release);
 CONTENT_EXPORT bool SetAlloyCameraMuted(WebContents& view,
                                        uint64_t stream_id,
                                        bool muted);

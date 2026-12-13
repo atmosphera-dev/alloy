@@ -10,6 +10,7 @@
 #include <variant>
 
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/unsafe_shared_memory_region.h"
 #include "base/supports_user_data.h"
@@ -46,20 +47,26 @@ using alloy::capture::CameraStartFailure;
 using alloy::capture::CameraStartSettings;
 using alloy::capture::CameraStreamInfo;
 using alloy::capture::CameraTransport;
+using alloy::capture::VideoFrameCredit;
 using alloy::capture::VideoFrameFormat;
 using alloy::capture::VideoFrameLayout;
 using alloy::capture::VideoFramePool;
-using alloy::capture::VideoFrameSlot;
 
 // One browser-private ingress pipe per admitted stream. QueryVersion on the
 // device pipe can only return once the service has bound the receiver; a
 // round trip on the source-provider pipe would not prove device registration.
 class CameraEndpoint final : public video_capture::mojom::Producer {
  public:
+  // Regular views copy app planes into this endpoint's own |pool|. Guest views
+  // pass no pool: the app's sealed slots arrive already mapped.
   CameraEndpoint(uint64_t stream_id,
                  float frame_rate,
+                 std::vector<VideoFrameFormat> formats,
                  std::unique_ptr<VideoFramePool> pool)
-      : stream_id_(stream_id), frame_rate_(frame_rate), pool_(std::move(pool)) {}
+      : stream_id_(stream_id),
+        frame_rate_(frame_rate),
+        formats_(std::move(formats)),
+        pool_(std::move(pool)) {}
   ~CameraEndpoint() override = default;
 
   uint64_t stream_id() const { return stream_id_; }
@@ -69,8 +76,8 @@ class CameraEndpoint final : public video_capture::mojom::Producer {
                   base::TimeTicks captured,
                   const gfx::ColorSpace& color_space) {
     const auto layout = VideoFrameLayout::ForFormat(format);
-    if (!layout || layout->plane_count != planes.size() || captured.is_null() ||
-        (!last_capture_.is_null() && captured < last_capture_)) {
+    if (!pool_ || !layout || layout->plane_count != planes.size() ||
+        !IsNextCapture(captured)) {
       return false;
     }
     const auto slot = pool_->Acquire(format);
@@ -89,20 +96,40 @@ class CameraEndpoint final : public video_capture::mojom::Producer {
       return false;
     }
     last_capture_ = captured;
-    if (!pool_->Read(slot->credit).empty()) {
-      if (first_capture_.is_null()) {
-        first_capture_ = captured;
-      }
-      pending_.emplace_back(Frame{*slot, captured, color_space});
-      Drain();
+    if (const auto bytes = pool_->Read(slot->credit); !bytes.empty()) {
+      Queue(Frame{format, bytes, captured, color_space,
+                  base::ScopedClosureRunner(base::BindOnce(
+                      [](VideoFramePool* pool, VideoFrameCredit credit) {
+                        pool->Release(credit);
+                      },
+                      base::Unretained(pool_.get()), slot->credit))});
     }
     return true;
   }
 
-  bool SetMuted(bool muted) {
-    if (!pool_->SetMuted(muted)) {
+  // Guest views: |bytes| stays readable until |release| runs.
+  bool DeliverFrame(VideoFrameFormat format,
+                    base::span<const uint8_t> bytes,
+                    base::TimeTicks captured,
+                    const gfx::ColorSpace& color_space,
+                    base::OnceClosure release) {
+    base::ScopedClosureRunner done(std::move(release));
+    const auto layout = VideoFrameLayout::ForFormat(format);
+    if (pool_ || !layout || bytes.size() < layout->bytes ||
+        !std::ranges::contains(formats_, format) || !IsNextCapture(captured)) {
       return false;
     }
+    last_capture_ = captured;
+    Queue(Frame{format, bytes.first(layout->bytes), captured, color_space,
+                std::move(done)});
+    return true;
+  }
+
+  bool SetMuted(bool muted) {
+    if (pool_ ? !pool_->SetMuted(muted) : muted_ == muted) {
+      return false;
+    }
+    muted_ = muted;
     pending_.emplace_back(muted);
     Drain();
     return true;
@@ -148,10 +175,26 @@ class CameraEndpoint final : public video_capture::mojom::Producer {
 
  private:
   struct Frame {
-    VideoFrameSlot slot;
+    VideoFrameFormat format;
+    base::span<const uint8_t> bytes;
     base::TimeTicks captured;
     gfx::ColorSpace color_space;
+    // Returns the slot (regular pool or guest app slot) once read.
+    base::ScopedClosureRunner release;
   };
+
+  bool IsNextCapture(base::TimeTicks captured) const {
+    return !captured.is_null() &&
+           (last_capture_.is_null() || captured >= last_capture_);
+  }
+
+  void Queue(Frame frame) {
+    if (first_capture_.is_null()) {
+      first_capture_ = frame.captured;
+    }
+    pending_.emplace_back(std::move(frame));
+    Drain();
+  }
 
   void Drain() {
     // Keep the slot, not a borrowed view of it, across the asynchronous
@@ -165,7 +208,7 @@ class CameraEndpoint final : public video_capture::mojom::Producer {
       }
       auto frame = std::get<Frame>(std::move(item));
       const auto format = alloy::capture::ToChromiumCameraFormat(
-          {frame.slot.format, frame_rate_});
+          {frame.format, frame_rate_});
       CHECK(format);
       waiting_for_buffer_ = true;
       device_->RequestFrameBuffer(
@@ -176,7 +219,7 @@ class CameraEndpoint final : public video_capture::mojom::Producer {
   }
 
   void OnFrameBuffer(Frame frame, media::VideoCaptureFormat format, int32_t id) {
-    const auto src = pool_->Read(frame.slot.credit);
+    const auto src = frame.bytes;
     if (id != video_capture::mojom::kInvalidBufferId) {
       const auto mapping = mappings_.find(id);
       if (mapping == mappings_.end() || src.empty() ||
@@ -198,7 +241,7 @@ class CameraEndpoint final : public video_capture::mojom::Producer {
       info->color_space = frame.color_space;
       device_->OnFrameReadyInBuffer(id, std::move(info));
     }
-    pool_->Release(frame.slot.credit);
+    frame.release.RunAndReset();
     waiting_for_buffer_ = false;
     Drain();
   }
@@ -225,7 +268,9 @@ class CameraEndpoint final : public video_capture::mojom::Producer {
 
   const uint64_t stream_id_;
   const float frame_rate_;
+  const std::vector<VideoFrameFormat> formats_;
   const std::unique_ptr<VideoFramePool> pool_;
+  bool muted_ = false;
   std::deque<std::variant<Frame, bool>> pending_;
   base::TimeTicks first_capture_;
   base::TimeTicks last_capture_;
@@ -243,8 +288,9 @@ class BrowserCameraTransport final : public CameraTransport {
  public:
   using Disconnect = base::RepeatingCallback<void(Endpoint)>;
 
-  explicit BrowserCameraTransport(Disconnect disconnected)
-      : disconnected_(std::move(disconnected)) {}
+  // |app_pools|: regular views own a copy pool per stream; guest views don't.
+  BrowserCameraTransport(Disconnect disconnected, bool app_pools)
+      : disconnected_(std::move(disconnected)), app_pools_(app_pools) {}
   ~BrowserCameraTransport() override = default;
 
   void Register(Endpoint endpoint,
@@ -261,13 +307,16 @@ class BrowserCameraTransport final : public CameraTransport {
     for (const auto& advertised : info.formats) {
       frames.push_back(advertised.frame);
     }
-    auto pool = VideoFramePool::Create(info.owner, settings.capacity, frames);
-    if (!pool) {
+    auto pool = app_pools_ ? VideoFramePool::Create(info.owner,
+                                                    settings.capacity, frames)
+                           : nullptr;
+    if (app_pools_ && !pool) {
       std::move(ready).Run(false);
       return;
     }
     auto device = std::make_unique<CameraEndpoint>(
-        info.owner.generation, settings.actual_format.frame_rate, std::move(pool));
+        info.owner.generation, settings.actual_format.frame_rate,
+        std::move(frames), std::move(pool));
     auto* ingress = device.get();
     endpoints_.emplace(endpoint, std::move(device));
     ingress->Register(media::AlloyCameraEndpointId(endpoint), *format,
@@ -288,6 +337,7 @@ class BrowserCameraTransport final : public CameraTransport {
 
  private:
   const Disconnect disconnected_;
+  const bool app_pools_;
   std::map<Endpoint, std::unique_ptr<CameraEndpoint>> endpoints_;
 };
 
@@ -304,12 +354,14 @@ class CameraView final : public WebContentsObserver,
   }
 
   bool Bind(std::shared_ptr<CameraProvider> provider,
-            std::vector<CameraCatalogEntry> catalog) {
+            std::vector<CameraCatalogEntry> catalog,
+            bool app_pools) {
     if (!provider || broker_ || !alloy::capture::IsValidCameraCatalog(catalog)) {
       return false;
     }
-    auto transport = std::make_unique<BrowserCameraTransport>(base::BindRepeating(
-        &CameraView::OnDisconnected, base::Unretained(this)));
+    auto transport = std::make_unique<BrowserCameraTransport>(
+        base::BindRepeating(&CameraView::OnDisconnected, base::Unretained(this)),
+        app_pools);
     transport_ = transport.get();
     broker_ = std::make_unique<CameraBroker>(
         std::move(provider), std::move(transport),
@@ -351,7 +403,34 @@ bool BindAlloyCamera(WebContents& view,
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   return !view.IsBeingDestroyed() &&
          CameraView::GetOrCreateForWebContents(&view)->Bind(
-             std::move(provider), std::move(catalog));
+             std::move(provider), std::move(catalog), /*app_pools=*/true);
+}
+
+bool BindAlloyGuestCamera(WebContents& view,
+                          std::shared_ptr<CameraProvider> provider,
+                          std::vector<CameraCatalogEntry> catalog) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  return !view.IsBeingDestroyed() &&
+         CameraView::GetOrCreateForWebContents(&view)->Bind(
+             std::move(provider), std::move(catalog), /*app_pools=*/false);
+}
+
+bool DeliverAlloyCameraFrame(WebContents& view,
+                             uint64_t stream_id,
+                             VideoFrameFormat format,
+                             base::span<const uint8_t> bytes,
+                             base::TimeTicks captured,
+                             const gfx::ColorSpace& color_space,
+                             base::OnceClosure release) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  auto* state = CameraView::FromWebContents(&view);
+  auto* stream = state ? state->FindStream(stream_id) : nullptr;
+  if (!stream) {
+    std::move(release).Run();
+    return false;
+  }
+  return stream->DeliverFrame(format, bytes, captured, color_space,
+                              std::move(release));
 }
 
 bool WriteAlloyCameraFrame(WebContents& view,

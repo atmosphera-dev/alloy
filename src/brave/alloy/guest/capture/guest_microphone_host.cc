@@ -49,7 +49,7 @@ void GuestMicrophoneHost::RequestConsent(guest::Owner owner,
                                           std::string device,
                                           base::OnceCallback<void(bool)> reply) {
   std::string payload;
-  if (!PackMicrophoneControl(owner, {origin, device}, &payload) ||
+  if (!PackCaptureControl(owner, {origin, device}, &payload) ||
       !event_(kMicrophoneConsent, std::move(payload))) {
     std::move(reply).Run(false);
     return;
@@ -59,7 +59,7 @@ void GuestMicrophoneHost::RequestConsent(guest::Owner owner,
 
 bool GuestMicrophoneHost::Consent(const std::string& payload) {
   std::vector<std::string> fields;
-  const auto owner = UnpackMicrophoneControl(payload, 1, &fields);
+  const auto owner = UnpackCaptureControl(payload, 1, &fields);
   if (!owner || (fields[4] != "0" && fields[4] != "1")) {
     return false;
   }
@@ -84,7 +84,7 @@ void GuestMicrophoneHost::StartWithFaultHandler(guest::Owner owner,
   const auto channels = channels_.find(device);
   std::string payload;
   if (channels == channels_.end() ||
-      !PackMicrophoneControl(owner, {device, std::to_string(channels->second)},
+      !PackCaptureControl(owner, {device, std::to_string(channels->second)},
                              &payload) ||
       !event_(kMicrophoneStart, std::move(payload))) {
     if (fault) std::move(fault).Run();
@@ -99,7 +99,7 @@ void GuestMicrophoneHost::StartWithFaultHandler(guest::Owner owner,
 bool GuestMicrophoneHost::MapRing(const std::string& payload,
                                   const base::ScopedFD& fd) {
   std::vector<std::string> fields;
-  auto owner = UnpackMicrophoneControl(payload, 0, &fields);
+  auto owner = UnpackCaptureControl(payload, 0, &fields);
   if (!owner) {
     return false;
   }
@@ -188,7 +188,7 @@ void GuestMicrophoneHost::Retire(guest::Owner owner, bool started,
   }
   if (!notify) return;
   std::string payload;
-  if (PackMicrophoneControl(owner, {}, &payload)) {
+  if (PackCaptureControl(owner, {}, &payload)) {
     event_(kMicrophoneStop, std::move(payload));
   }
 }

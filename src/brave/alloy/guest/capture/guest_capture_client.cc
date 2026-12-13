@@ -1,0 +1,558 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "brave/alloy/guest/capture/guest_capture_client.h"
+
+#include <atomic>
+#include <map>
+#include <utility>
+
+#include "base/functional/bind.h"
+#include "brave/alloy/guest/capture/guest_camera_control.h"
+#include "brave/alloy/guest/capture/guest_microphone_control.h"
+#include "brave/alloy/guest/capture/guest_microphone_ring.h"
+
+namespace alloy::capture {
+namespace {
+using guest::Feature;
+using guest::Owner;
+using guest::ProviderResult;
+
+class Client final : public guest::ExtensionSink,
+                     public GuestCameraFeed,
+                     public std::enable_shared_from_this<Client> {
+ public:
+  Client(guest::ExtensionEndpoint endpoint,
+         scoped_refptr<base::SequencedTaskRunner> runner,
+         std::shared_ptr<MicrophoneProvider> provider,
+         std::shared_ptr<CameraProvider> camera,
+         GuestCaptureReady ready)
+      : endpoint_(std::move(endpoint)), runner_(std::move(runner)),
+        provider_(std::move(provider)), camera_(std::move(camera)),
+        ready_(std::move(ready)) {}
+
+  // Each catalog is sent only for a bound provider: microphone, then camera.
+  bool Bind(std::vector<std::pair<std::string, std::string>> catalogs) {
+    if (!endpoint_.attach(Feature::kCapture, shared_from_this())) {
+      return false;
+    }
+    const uint64_t sent = guest::media::AppTimeUs();
+    if (!endpoint_.call(Feature::kMedia, "clock", {},
+        [weak = weak_from_this(), sent, catalogs = std::move(catalogs)](
+            ProviderResult result, uint64_t guest_send, std::string text) mutable {
+          const uint64_t received = guest::media::AppTimeUs();
+          if (auto self = weak.lock()) {
+            self->Post(&Client::OnClock, result, sent, guest_send, received,
+                       std::move(text), std::move(catalogs));
+          }
+        })) {
+      Retire();
+      return false;
+    }
+    return true;
+  }
+
+  void Event(Owner, std::string operation, std::string payload) override {
+    Post(&Client::OnEvent, std::move(operation), std::move(payload));
+  }
+  void Resource(guest::stream::Resource) override {}
+  void OwnerChanged(Owner) override {}  // Picture generations don't own capture.
+  void ViewRetired(uint64_t) override { Retire(); }
+  void Retire() override {
+    if (!retired_.exchange(true)) {
+      Post(&Client::OnRetired);
+    }
+  }
+  void Wait() override {}  // The app sequence may be closing this view itself.
+
+ private:
+  struct Stream {
+    Owner owner;
+    std::string device;
+    std::unique_ptr<GuestMicrophoneRing> ring;
+    bool started = false;
+  };
+  struct CameraStream {
+    CameraStreamInfo info;
+    scoped_refptr<CameraStreamStart> start;
+    std::unique_ptr<VideoFramePool> pool;  // Set once the app started it.
+  };
+
+  template <typename Method, typename... Args>
+  void Post(Method method, Args&&... args) {
+    runner_->PostTask(FROM_HERE, base::BindOnce(
+        [](std::shared_ptr<Client> self, Method invoke, std::decay_t<Args>... stored) {
+          ((*self).*invoke)(std::move(stored)...);
+        }, shared_from_this(), method, std::forward<Args>(args)...));
+  }
+
+  void OnClock(ProviderResult result, uint64_t sent, uint64_t guest_send,
+               uint64_t received, std::string text,
+               std::vector<std::pair<std::string, std::string>> catalogs) {
+    if (retired_) {
+      return;
+    }
+    uint64_t guest_receive;
+    if (result == ProviderResult::kOk && guest::ParseUnsigned(text, &guest_receive)) {
+      clock_ = mapping_.Observe(sent, guest_receive, guest_send, received);
+    }
+    if (!clock_) {
+      Ready(false);
+      return;
+    }
+    SendCatalogs(std::move(catalogs), true);
+  }
+
+  // Ordered on the call lane; ready reports whether every catalog was taken.
+  void SendCatalogs(std::vector<std::pair<std::string, std::string>> catalogs,
+                    bool ok) {
+    if (!ok || catalogs.empty() || retired_) {
+      Ready(ok);
+      return;
+    }
+    auto [operation, payload] = std::move(catalogs.front());
+    catalogs.erase(catalogs.begin());
+    if (!endpoint_.call(Feature::kCapture, std::move(operation), std::move(payload),
+        [weak = weak_from_this(), rest = std::move(catalogs)](
+            ProviderResult status, uint64_t, std::string) mutable {
+          if (auto self = weak.lock()) {
+            self->Post(&Client::SendCatalogs, std::move(rest),
+                       status == ProviderResult::kOk);
+          }
+        })) {
+      Ready(false);
+    }
+  }
+
+  void Ready(bool ok) {
+    auto ready = std::move(ready_);
+    if (ready) {
+      ready(ok && !retired_, ok && !retired_ && camera_ ? shared_from_this()
+                                                        : nullptr);
+    }
+  }
+
+  void OnEvent(std::string operation, std::string payload) {
+    if (retired_ || !clock_) {
+      return;
+    }
+    if (camera_ && operation.starts_with("camera-")) {
+      OnCameraEvent(operation, payload);
+      return;
+    }
+    if (!provider_) {
+      return;
+    }
+    const bool consent = operation == kMicrophoneConsent;
+    const bool start = operation == kMicrophoneStart;
+    if (!consent && !start && operation != kMicrophoneStop) {
+      return;
+    }
+    std::vector<std::string> fields;
+    const auto owner = UnpackCaptureControl(payload, consent || start ? 2 : 0,
+                                              &fields);
+    if (!owner) {
+      return;
+    }
+    if (consent) {
+      RequestConsent(*owner, std::move(fields[4]), std::move(fields[5]));
+    } else if (start) {
+      int channels;
+      if (base::StringToInt(fields[5], &channels)) {
+        Setup(*owner, std::move(fields[4]), channels);
+      }
+    } else {
+      Stop(*owner);
+    }
+  }
+
+  void RequestConsent(Owner owner, std::string origin, std::string device) {
+    if (!consents_.try_emplace(owner.request, owner).second) {
+      return;
+    }
+    provider_->RequestConsent(owner, std::move(origin), std::move(device),
+        base::BindOnce([](std::weak_ptr<Client> weak, Owner original, bool allowed) {
+          if (auto self = weak.lock()) {
+            self->SendConsent(original, allowed);
+          }
+        }, weak_from_this(), owner));
+  }
+
+  void SendConsent(Owner owner, bool allowed) {
+    const auto found = consents_.find(owner.request);
+    if (retired_ || found == consents_.end() || found->second != owner) {
+      return;
+    }
+    consents_.erase(found);
+    std::string payload;
+    if (PackCaptureControl(owner, {allowed ? "1" : "0"}, &payload)) {
+      endpoint_.call(Feature::kCapture, kMicrophoneConsent, std::move(payload), {});
+    }
+  }
+
+  void Setup(Owner owner, std::string device, int channels) {
+    if (streams_.contains(owner.request)) {
+      return;
+    }
+    std::string payload;
+    auto ring = std::make_unique<GuestMicrophoneRing>(owner, *clock_);
+    if (!PackCaptureControl(owner, {}, &payload) || !ring->Configure(channels)) {
+      return;
+    }
+    auto fd = ring->DuplicateRing();
+    streams_.emplace(owner.request, Stream{owner, std::move(device), std::move(ring)});
+    if (!endpoint_.capture_resource(guest::kMicrophoneRingOperation,
+        std::move(payload), std::move(fd),
+        [weak = weak_from_this(), owner](ProviderResult status, uint64_t, std::string) {
+          if (auto self = weak.lock()) {
+            self->Post(&Client::OnMapped, owner, status == ProviderResult::kOk);
+          }
+        })) {
+      Stop(owner);
+    }
+  }
+
+  void OnMapped(Owner owner, bool ok) {
+    auto* stream = Find(owner);
+    if (retired_ || !stream || stream->started) {
+      return;
+    }
+    if (!ok) {
+      Stop(owner);
+      return;
+    }
+    stream->started = true;
+    provider_->Start(owner, stream->device,
+        base::BindRepeating([](std::weak_ptr<Client> weak, Owner original,
+                               MicrophonePacket packet) {
+          auto self = weak.lock();
+          return self && self->SendSamples(original, std::move(packet));
+        }, weak_from_this(), owner));
+  }
+
+  bool SendSamples(Owner owner, MicrophonePacket packet) {
+    auto* stream = Find(owner);
+    if (retired_ || !stream || !stream->started) {
+      return false;
+    }
+    auto credit = stream->ring->Write(std::move(packet));
+    std::string payload;
+    return credit && PackGuestMicrophoneCredit(*credit, &payload) &&
+        endpoint_.call(Feature::kCapture, kMicrophonePacket, std::move(payload),
+          [weak = weak_from_this(), expected = *credit](ProviderResult result,
+                                                         uint64_t, std::string response) {
+            if (auto self = weak.lock()) {
+              self->Post(&Client::Release, expected, result, std::move(response));
+            }
+          });
+  }
+
+  void Release(GuestMicrophoneCredit expected, ProviderResult result,
+               std::string response) {
+    auto* stream = Find(expected.owner);
+    const auto returned = UnpackGuestMicrophoneCredit(response);
+    if (stream && result == ProviderResult::kOk && returned &&
+        returned->owner == expected.owner && returned->index == expected.index) {
+      stream->ring->Release(*returned);
+    }
+  }
+
+  Stream* Find(Owner owner) {
+    const auto found = streams_.find(owner.request);
+    return found != streams_.end() && found->second.owner == owner
+               ? &found->second : nullptr;
+  }
+
+  void Stop(Owner owner) {
+    if (const auto consent = consents_.find(owner.request);
+        consent != consents_.end() && consent->second == owner) {
+      consents_.erase(consent);
+    }
+    if (auto* stream = Find(owner)) {
+      const bool started = stream->started;
+      streams_.erase(owner.request);
+      if (started) {
+        provider_->Stop(owner);
+      }
+    }
+  }
+
+  // ---- Camera part. Provider callbacks run on this sequence only.
+  void OnCameraEvent(const std::string& operation, const std::string& payload) {
+    if (operation == kCameraRequest) {
+      if (auto info = UnpackCameraRequest(payload)) CameraRequest(std::move(*info));
+    } else if (operation == kCameraRequestEnded) {
+      if (const auto end = UnpackCameraRequestEnd(payload)) CameraRequestEnded(*end);
+    } else if (operation == kCameraStart) {
+      if (auto info = UnpackCameraStart(payload)) CameraStart(std::move(*info));
+    } else if (operation == kCameraEnd) {
+      if (const auto end = UnpackCameraEnd(payload)) CameraEnded(end->owner, end->reason);
+    } else if (operation == kCameraUnbound && payload.empty()) {
+      CameraUnbound();
+    }
+  }
+
+  void CameraRequest(CameraRequestInfo info) {
+    const auto owner = info.owner;
+    if (camera_requests_.contains(owner.request)) {
+      return;
+    }
+    auto consent = std::make_shared<CameraConsent>(
+        info.candidates,
+        base::BindOnce([](std::weak_ptr<Client> weak, Owner original,
+                          std::optional<std::string> id) {
+          if (auto self = weak.lock()) {
+            self->Post(&Client::SendCameraConsent, original, id.value_or(""));
+          }
+        }, weak_from_this(), owner));
+    camera_requests_.emplace(owner.request, std::make_pair(owner, consent));
+    camera_->OnCaptureRequest(info, std::move(consent));
+  }
+
+  void SendCameraConsent(Owner owner, std::string device) {
+    const auto found = camera_requests_.find(owner.request);
+    if (retired_ || found == camera_requests_.end() || found->second.first != owner) {
+      return;
+    }
+    camera_requests_.erase(found);
+    std::string payload;
+    if (PackCameraConsent(owner, device, &payload)) {
+      endpoint_.call(Feature::kCapture, kCameraConsent, std::move(payload), {});
+    }
+  }
+
+  void CameraRequestEnded(const CameraRequestEnd& end) {
+    if (const auto found = camera_requests_.find(end.owner.request);
+        found != camera_requests_.end() && found->second.first == end.owner) {
+      if (auto consent = found->second.second.lock()) consent->Cancel();
+      camera_requests_.erase(found);
+    }
+    camera_->OnCaptureRequestEnded(end.owner.request, end.outcome, end.reason);
+  }
+
+  void CameraStart(CameraStreamInfo info) {
+    const auto id = info.owner.generation;
+    if (camera_streams_.contains(id)) {
+      return;
+    }
+    auto start = base::MakeRefCounted<CameraStreamStart>(
+        info.requested_format, runner_,
+        base::BindOnce(&Client::OnCameraStartAnswer, weak_from_this(), info.owner));
+    camera_streams_.emplace(id, CameraStream{info, start, nullptr});
+    camera_->OnStreamStart(info, std::move(start));
+  }
+
+  static void OnCameraStartAnswer(std::weak_ptr<Client> weak, Owner owner,
+                                  CameraStreamStart::Result result) {
+    if (auto self = weak.lock()) self->CameraStartAnswer(owner, std::move(result));
+  }
+
+  void CameraStartAnswer(Owner owner, CameraStreamStart::Result result) {
+    auto* stream = FindCamera(owner);
+    if (retired_ || !stream || stream->pool) {
+      return;
+    }
+    stream->start = nullptr;
+    std::string payload;
+    if (result.has_value()) {
+      std::vector<VideoFrameFormat> frames;
+      for (const auto& format : stream->info.formats) frames.push_back(format.frame);
+      stream->pool = VideoFramePool::Create(owner, result->capacity, frames);
+      if (stream->pool && PackCameraStarted(owner, *result, &payload)) {
+        endpoint_.call(Feature::kCapture, kCameraStarted, std::move(payload), {});
+        return;
+      }
+      result = base::unexpected(CameraStartFailure::kError);
+    }
+    if (PackCameraFail(owner, result.error(), &payload)) {
+      endpoint_.call(Feature::kCapture, kCameraFail, std::move(payload), {});
+    }
+  }
+
+  CameraStream* FindCamera(Owner owner) {
+    const auto found = camera_streams_.find(owner.generation);
+    return found != camera_streams_.end() && found->second.info.owner == owner
+               ? &found->second : nullptr;
+  }
+
+  void CameraEnded(Owner owner, CameraEndReason reason) {
+    if (!FindCamera(owner)) {
+      return;
+    }
+    EndCamera(std::move(camera_streams_.extract(owner.generation).mapped()), reason);
+  }
+
+  // The app sees each stream end once, from the guest or from disconnection.
+  void EndCamera(CameraStream stream, CameraEndReason reason) {
+    if (stream.start) stream.start->Cancel();
+    if (stream.pool) stream.pool->Retire();
+    camera_->OnStreamEnded(stream.info.owner.generation, reason);
+  }
+
+  void CameraUnbound() {
+    if (camera_unbound_) {
+      return;
+    }
+    camera_unbound_ = true;
+    for (auto& [id, request] : camera_requests_) {
+      if (auto consent = request.second.lock()) consent->Cancel();
+    }
+    camera_requests_.clear();
+    while (!camera_streams_.empty()) {
+      EndCamera(std::move(camera_streams_.extract(camera_streams_.begin()).mapped()),
+                CameraEndReason::kUnbound);
+    }
+    camera_->OnUnbound();
+  }
+
+  // GuestCameraFeed, on the provider sequence.
+  bool WriteFrame(uint64_t stream_id, VideoFrameFormat format,
+                  base::span<const GuestCameraPlane> planes,
+                  base::TimeTicks captured) override {
+    const auto found = camera_streams_.find(stream_id);
+    auto* pool = found != camera_streams_.end() ? found->second.pool.get() : nullptr;
+    const auto layout = VideoFrameLayout::ForFormat(format);
+    const auto app_us = captured.since_origin().InMicroseconds();
+    const auto session_us = app_us > 0 && clock_
+                                ? guest::media::MapAppTime(*clock_, app_us)
+                                : std::nullopt;
+    if (retired_ || !pool || !layout || !session_us ||
+        layout->plane_count != planes.size()) {
+      return false;
+    }
+    const auto slot = pool->Acquire(format);
+    if (!slot) {
+      return false;
+    }
+    for (size_t i = 0; i < layout->plane_count; ++i) {
+      const auto& plane = layout->planes[i];
+      if (!pool->WritePlane(slot->credit, i, planes[i].bytes, planes[i].stride,
+                            plane.stride, plane.rows)) {
+        pool->Abandon(slot->credit);
+        return false;
+      }
+    }
+    if (pool->Submit(slot->credit) != VideoFramePool::SubmitResult::kAccepted) {
+      return false;
+    }
+    auto fd = pool->DuplicateHandle(slot->credit);
+    if (!fd.is_valid()) {
+      return true;  // Muted: accepted, counted as dropped, never sent.
+    }
+    std::string payload;
+    const auto credit = slot->credit;
+    if (!PackCameraFrame({credit, format, *session_us}, &payload) ||
+        !endpoint_.capture_resource(guest::kCameraFrameOperation,
+            std::move(payload), std::move(fd),
+            [weak = weak_from_this(), credit](ProviderResult result, uint64_t,
+                                              std::string receipt) {
+              if (auto self = weak.lock()) {
+                self->Post(&Client::OnFrameReceipt, credit, result,
+                           std::move(receipt));
+              }
+            })) {
+      pool->Release(credit);
+      return false;
+    }
+    return true;
+  }
+
+  // The guest returns the exact credit once it no longer reads the slot.
+  // A refusal or cancellation also means the slot isn't read.
+  void OnFrameReceipt(VideoFrameCredit credit, ProviderResult result,
+                      std::string receipt) {
+    const auto found = camera_streams_.find(credit.owner.generation);
+    if (found == camera_streams_.end() || !found->second.pool ||
+        (result == ProviderResult::kOk && UnpackCameraCredit(receipt) != credit)) {
+      return;
+    }
+    found->second.pool->Release(credit);
+  }
+
+  bool SetMuted(uint64_t stream_id, bool muted) override {
+    const auto found = camera_streams_.find(stream_id);
+    auto* pool = found != camera_streams_.end() ? found->second.pool.get() : nullptr;
+    std::string payload;
+    return !retired_ && pool && pool->SetMuted(muted) &&
+           PackCameraMute(found->second.info.owner, muted, &payload) &&
+           endpoint_.call(Feature::kCapture, kCameraMute, std::move(payload), {});
+  }
+
+  void OnRetired() {
+    consents_.clear();
+    while (!streams_.empty()) {
+      Stop(streams_.begin()->second.owner);
+    }
+    if (camera_) {
+      // 2A (o): without the guest, the app side ends from its own state.
+      for (auto& [id, request] : camera_requests_) {
+        if (auto consent = request.second.lock()) consent->Cancel();
+        camera_->OnCaptureRequestEnded(id, CameraRequestOutcome::kCancelled,
+                                       CameraEndReason::kDisconnected);
+      }
+      camera_requests_.clear();
+      while (!camera_streams_.empty()) {
+        EndCamera(std::move(camera_streams_.extract(camera_streams_.begin()).mapped()),
+                  CameraEndReason::kDisconnected);
+      }
+      if (!std::exchange(camera_unbound_, true)) camera_->OnUnbound();
+    }
+    Ready(false);
+  }
+
+  const guest::ExtensionEndpoint endpoint_;
+  const scoped_refptr<base::SequencedTaskRunner> runner_;
+  const std::shared_ptr<MicrophoneProvider> provider_;
+  const std::shared_ptr<CameraProvider> camera_;
+  GuestCaptureReady ready_;
+  std::atomic<bool> retired_{false};
+  guest::media::ClockMapping mapping_;
+  std::optional<guest::media::ClockSample> clock_;
+  std::map<uint64_t, Owner> consents_;
+  std::map<uint64_t, Stream> streams_;
+  std::map<uint64_t, std::pair<Owner, std::weak_ptr<CameraConsent>>> camera_requests_;
+  std::map<uint64_t, CameraStream> camera_streams_;
+  bool camera_unbound_ = false;
+};
+
+}  // namespace
+
+bool BindGuestCapture(guest::ExtensionEndpoint endpoint,
+                      scoped_refptr<base::SequencedTaskRunner> runner,
+                      GuestCaptureProviders providers,
+                      GuestCaptureReady ready) {
+  if (!runner || (!providers.microphone && !providers.camera) ||
+      !endpoint.attach || !endpoint.call || !endpoint.capture_resource) {
+    return false;
+  }
+  std::vector<std::pair<std::string, std::string>> catalogs;
+  if (providers.microphone) {
+    std::vector<std::string> fields;
+    for (auto& device : providers.microphones) {
+      fields.push_back(std::move(device.id));
+      fields.push_back(std::move(device.label));
+      fields.push_back(std::to_string(device.channels));
+    }
+    std::string list;
+    std::string payload;
+    if (!guest::PackFields(fields, &list) ||
+        !guest::PackFields({std::to_string(providers.microphones.size()),
+                            std::move(list)}, &payload)) {
+      return false;
+    }
+    catalogs.emplace_back(kMicrophoneCatalog, std::move(payload));
+  }
+  if (providers.camera) {
+    std::string payload;
+    if (!IsValidCameraCatalog(providers.cameras) ||
+        !PackCameraCatalog(providers.cameras, &payload)) {
+      return false;
+    }
+    catalogs.emplace_back(kCameraCatalog, std::move(payload));
+  }
+  return std::make_shared<Client>(std::move(endpoint), std::move(runner),
+                                  std::move(providers.microphone),
+                                  std::move(providers.camera), std::move(ready))
+      ->Bind(std::move(catalogs));
+}
+
+}  // namespace alloy::capture

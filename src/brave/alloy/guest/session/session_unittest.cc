@@ -612,9 +612,12 @@ TEST(GuestProviders, MicrophoneResourcePairRequiresExactCall) {
     return PackExtension(binding, &resource.envelope.payload);
   };
   ASSERT_TRUE(pair({call.feature, call.id, call.operation, {}}));
-  EXPECT_TRUE(IsMicrophoneRing(call.feature, call.operation));
-  EXPECT_FALSE(IsMicrophoneRing(Feature::kMedia, call.operation));
-  EXPECT_FALSE(IsMicrophoneRing(Feature::kCapture, "microphone-packet"));
+  EXPECT_TRUE(IsCaptureResource(call.feature, call.operation));
+  EXPECT_TRUE(IsCaptureResource(Feature::kCapture, kCameraFrameOperation));
+  EXPECT_FALSE(IsCaptureResource(Feature::kMedia, call.operation));
+  EXPECT_FALSE(IsCaptureResource(Feature::kMedia, kCameraFrameOperation));
+  EXPECT_FALSE(IsCaptureResource(Feature::kCapture, "microphone-packet"));
+  EXPECT_FALSE(IsCaptureResource(Feature::kCapture, "camera-started"));
   EXPECT_TRUE(MatchesResourcePair(resource, owner, call, 1));
   EXPECT_FALSE(MatchesResourcePair(resource, Owner{1, 2, 3, 9}, call, 1));
   EXPECT_FALSE(MatchesResourcePair(resource, owner, call, 0));

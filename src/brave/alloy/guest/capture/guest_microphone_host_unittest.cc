@@ -66,7 +66,7 @@ class GuestMicrophoneHostTest : public testing::Test {
         [this](std::string op, std::string payload) {
           if (op == kMicrophoneConsent) {
             std::vector<std::string> fields;
-            const auto request = UnpackMicrophoneControl(payload, 2, &fields);
+            const auto request = UnpackCaptureControl(payload, 2, &fields);
             if (!request) return false;
             owner = *request;
           } else if (op == kMicrophoneStop) {
@@ -103,7 +103,7 @@ class GuestMicrophoneHostTest : public testing::Test {
 
   bool Consent() {
     std::string consent;
-    return PackMicrophoneControl(owner, {"1"}, &consent) &&
+    return PackCaptureControl(owner, {"1"}, &consent) &&
            host->Consent(consent);
   }
 
@@ -120,7 +120,7 @@ class GuestMicrophoneHostTest : public testing::Test {
 
   bool Map(const base::ScopedFD& fd) {
     std::string payload;
-    return PackMicrophoneControl(owner, {}, &payload) &&
+    return PackCaptureControl(owner, {}, &payload) &&
            host->MapRing(payload, fd);
   }
 
@@ -210,7 +210,7 @@ TEST_F(GuestMicrophoneHostTest, PendingConsentRetiresExactRequest) {
   Request();
   ASSERT_NE(stale, owner);
   std::string old_consent;
-  ASSERT_TRUE(PackMicrophoneControl(stale, {"1"}, &old_consent));
+  ASSERT_TRUE(PackCaptureControl(stale, {"1"}, &old_consent));
   EXPECT_FALSE(host->Consent(old_consent));
   EXPECT_FALSE(ready);
   EXPECT_TRUE(Consent());

@@ -1,0 +1,47 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#ifndef BRAVE_ALLOY_GUEST_CAPTURE_GUEST_CAPTURE_CONTROL_H_
+#define BRAVE_ALLOY_GUEST_CAPTURE_GUEST_CAPTURE_CONTROL_H_
+
+#include <initializer_list>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "base/strings/string_number_conversions.h"
+#include "brave/alloy/guest/protocol/session.h"
+
+namespace alloy::capture {
+
+// Every capture control message starts with the exact inner capture owner.
+inline bool PackCaptureControl(guest::Owner owner,
+                               std::initializer_list<std::string> rest,
+                               std::string* payload) {
+  std::vector<std::string> fields = {
+      std::to_string(owner.view), std::to_string(owner.document),
+      std::to_string(owner.request), std::to_string(owner.generation)};
+  fields.insert(fields.end(), rest.begin(), rest.end());
+  return guest::PackFields(fields, payload);
+}
+
+inline std::optional<guest::Owner> UnpackCaptureControl(
+    const std::string& payload, size_t arguments,
+    std::vector<std::string>* fields) {
+  guest::Owner owner;
+  if (!guest::UnpackFields(payload, 4 + arguments, fields) ||
+      !base::StringToUint64((*fields)[0], &owner.view) || !owner.view ||
+      !base::StringToUint64((*fields)[1], &owner.document) || !owner.document ||
+      !base::StringToUint64((*fields)[2], &owner.request) || !owner.request ||
+      !base::StringToUint64((*fields)[3], &owner.generation) || !owner.generation) {
+    return std::nullopt;
+  }
+  return owner;
+}
+
+// Endings name an inner capture owner the page may already have replaced;
+// the app side delivers them even after the outer view owner changed.
+bool IsCaptureEndEvent(std::string_view operation);
+
+}  // namespace alloy::capture
+#endif  // BRAVE_ALLOY_GUEST_CAPTURE_GUEST_CAPTURE_CONTROL_H_

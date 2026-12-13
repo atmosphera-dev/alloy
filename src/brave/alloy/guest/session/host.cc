@@ -15,6 +15,8 @@
 #include "brave/alloy/guest/linux_lock/sandbox_preflight.h"
 #include "brave/alloy/guest/media/media_host.h"
 #include "brave/alloy/guest/media/session_clock.h"
+#include "brave/alloy/guest/capture/guest_camera_control.h"
+#include "brave/alloy/guest/capture/guest_camera_host.h"
 #include "brave/alloy/guest/capture/guest_microphone_control.h"
 #include "brave/alloy/guest/capture/guest_microphone_host.h"
 
@@ -57,7 +59,9 @@
 #include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
 #include "cef/libcef/common/api_version_util.h"
 #include "cef/libcef/common/net/url_util.h"
+#include "content/browser/alloy_camera_capture.h"
 #include "content/browser/alloy_microphone_capture.h"
+#include "ui/gfx/color_space.h"
 #include "content/public/browser/alloy_document_identity.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/navigation_handle_user_data.h"
@@ -208,13 +212,32 @@ class NativeView final : public CefClient,
     } else if (operation == capture::kMicrophoneUnbind && payload.empty()) {
       UnbindCapture();
       ok = true;
+    } else if (operation == capture::kCameraCatalog) {
+      ok = BindCamera(payload);
+    } else if (operation == capture::kCameraConsent && camera_) {
+      ok = camera_->Consent(payload);
+    } else if (operation == capture::kCameraStarted && camera_ && !closing_) {
+      ok = camera_->Started(payload);
+    } else if (operation == capture::kCameraFail && camera_) {
+      ok = camera_->Fail(payload);
+    } else if (operation == capture::kCameraMute && camera_ && !closing_) {
+      ok = camera_->Mute(payload);
     }
     reply(ok ? ProviderResult::kOk : ProviderResult::kFailed, std::move(response));
   }
   void CaptureResource(const std::string& operation, const std::string& payload,
                        ProviderReply reply, base::ScopedFD fd) {
+    if (operation == kCameraFrameOperation && camera_ && !closing_) {
+      // The receipt returns the slot only after its bytes were copied.
+      camera_->Frame(payload, std::move(fd), base::BindOnce(
+          [](ProviderReply reply, bool ok, std::string credit) {
+            reply(ok ? ProviderResult::kOk : ProviderResult::kFailed,
+                  std::move(credit));
+          }, std::move(reply)));
+      return;
+    }
     const bool ok = !closing_ && capture_provider_ &&
-                    IsMicrophoneRing(Feature::kCapture, operation) &&
+                    operation == kMicrophoneRingOperation &&
                     capture_provider_->MapRing(payload, fd);
     reply(ok ? ProviderResult::kOk : ProviderResult::kRetired, {});
   }
@@ -583,6 +606,39 @@ class NativeView final : public CefClient,
     emit_({Message::kExtensionEvent, {}, 0, owner_, std::move(packed)});
     return true;
   }
+  // One app camera binding per view, on the same capture owner and referee
+  // as the microphone. The broker holds the host until it is unbound.
+  bool BindCamera(const std::string& payload) {
+    auto catalog = capture::UnpackCameraCatalog(payload);
+    if (camera_ || closing_ || !capture_broker_ || !web_contents() || !catalog) {
+      return false;
+    }
+    auto weak = weak_.GetWeakPtr();
+    auto host = std::make_shared<capture::GuestCameraHost>(
+        capture_clock_,
+        [weak](std::string op, std::string value) {
+          return weak && weak->CaptureEvent(std::move(op), std::move(value));
+        },
+        [weak](capture::GuestCameraHost::DeliveredFrame frame) {
+          if (!weak || weak->closing_ || !weak->web_contents()) {
+            std::move(frame.release).Run();
+            return;
+          }
+          content::DeliverAlloyCameraFrame(
+              *weak->web_contents(), frame.stream_id, frame.format, frame.bytes,
+              frame.captured, gfx::ColorSpace::CreateREC709(),
+              std::move(frame.release));
+        },
+        [weak](uint64_t stream, bool muted) {
+          return weak && weak->web_contents() &&
+                 content::SetAlloyCameraMuted(*weak->web_contents(), stream, muted);
+        });
+    if (!content::BindAlloyGuestCamera(*web_contents(), host, std::move(*catalog))) {
+      return false;
+    }
+    camera_ = std::move(host);
+    return true;
+  }
   void UnbindCapture() {
     if (!capture_broker_) return;
     capture_broker_->Unbind(capture_binding_);
@@ -594,6 +650,7 @@ class NativeView final : public CefClient,
     capture_broker_.reset();
     capture_provider_.reset();
     capture_binding_ = {};
+    camera_.reset();
   }
   // Dropping a deferred CEF closure or a handle before DidStartNavigation is
   // an outcome too. A started handle transfers that duty to NavigationOutcome.
@@ -672,6 +729,7 @@ class NativeView final : public CefClient,
   scoped_refptr<capture::MicrophoneBroker> capture_broker_;
   capture::MicrophoneBroker::Binding capture_binding_;
   std::shared_ptr<capture::GuestMicrophoneHost> capture_provider_;
+  std::shared_ptr<capture::GuestCameraHost> camera_;
   std::unique_ptr<accessibility::Connector> accessibility_;
   media::Host media_;
   const CreatePopup create_popup_;
@@ -1256,7 +1314,7 @@ int RunBrowser(const CefMainArgs& args) {
       stream::Resource guard;
       DeliveryCheck check;
       base::ScopedFD pcm;
-      if (IsMicrophoneRing(extension.feature, extension.operation)) {
+      if (IsCaptureResource(extension.feature, extension.operation)) {
         stream::Resource resource;
         if (!resources.Receive(&resource) ||
             !MatchesResourcePair(resource, request.owner, extension, 1)) {

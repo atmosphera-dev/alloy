@@ -63,13 +63,13 @@ struct GuestMicrophoneStorage {
 bool PackGuestMicrophoneCredit(GuestMicrophoneCredit credit, std::string* out) {
   return credit.index && credit.owner.view && credit.owner.document &&
          credit.owner.request && credit.owner.generation &&
-         PackMicrophoneControl(credit.owner, {std::to_string(credit.index)}, out);
+         PackCaptureControl(credit.owner, {std::to_string(credit.index)}, out);
 }
 
 std::optional<GuestMicrophoneCredit> UnpackGuestMicrophoneCredit(
     const std::string& payload) {
   std::vector<std::string> fields;
-  auto owner = UnpackMicrophoneControl(payload, 1, &fields);
+  auto owner = UnpackCaptureControl(payload, 1, &fields);
   unsigned index;
   if (!owner || !base::StringToUint(fields[4], &index) || !index) {
     return std::nullopt;

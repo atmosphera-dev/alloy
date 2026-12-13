@@ -22,6 +22,7 @@ class MEDIA_EXPORT NativeAudioSources {
 
   bool Register(const std::string& endpoint,
                 int channels,
+                size_t capacity,
                 NativeAudioInput::RecordingEvents events = {});
   bool HasSources() const;
   media::AudioParameters Parameters(const std::string& endpoint) const;
@@ -37,6 +38,7 @@ class MEDIA_EXPORT NativeAudioSources {
  private:
   struct Source {
     media::AudioParameters params;
+    size_t capacity;
     NativeAudioInput::RecordingEvents events;
     raw_ptr<NativeAudioInput> stream = nullptr;
   };

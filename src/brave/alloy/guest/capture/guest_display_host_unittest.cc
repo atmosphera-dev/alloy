@@ -77,7 +77,7 @@ class GuestDisplayHostTest : public testing::Test {
   bool SendRing(AudioStartSettings settings) {
     ring_ = std::make_unique<GuestMicrophoneRing>(
         kAudio, guest::media::ClockSample{0, 0, 1});
-    EXPECT_TRUE(ring_->Configure(settings.channels));
+    EXPECT_TRUE(ring_->Configure(settings.channels, settings.capacity));
     std::string payload;
     EXPECT_TRUE(PackDisplayAudioRing(kAudio, settings, &payload));
     return host_.AudioRing(payload, ring_->DuplicateRing());
@@ -321,7 +321,7 @@ TEST_F(GuestDisplayHostTest, AnInvalidRingWatermarkIsAProtocolFault) {
   // A sealed ring of the right size whose watermark the test controls.
   ring_ = std::make_unique<GuestMicrophoneRing>(
       kAudio, guest::media::ClockSample{0, 0, 1});
-  ASSERT_TRUE(ring_->Configure(2));
+  ASSERT_TRUE(ring_->Configure(2, 8));
   struct stat info;
   ASSERT_EQ(0, fstat(ring_->DuplicateRing().get(), &info));
   const base::ScopedFD fd(

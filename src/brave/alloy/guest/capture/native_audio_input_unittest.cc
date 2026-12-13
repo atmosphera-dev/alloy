@@ -52,7 +52,7 @@ class NativeAudioInputTest : public testing::Test {
 };
 
 TEST_F(NativeAudioInputTest, DeliveredPlanesTimeAndGapsAreFromTheApp) {
-  NativeAudioInput stream(2, base::DoNothing());
+  NativeAudioInput stream(2, kMinAudioCapacity, base::DoNothing());
   ASSERT_EQ(stream.Open(), OpenOutcome::kSuccess);
   stream.Start(&receiver_);
 
@@ -77,7 +77,7 @@ TEST_F(NativeAudioInputTest, DeliveredPlanesTimeAndGapsAreFromTheApp) {
 }
 
 TEST_F(NativeAudioInputTest, InvalidAndOutOfOrderPacketsDoNotAdvanceTime) {
-  NativeAudioInput stream(1, base::DoNothing());
+  NativeAudioInput stream(1, kMinAudioCapacity, base::DoNothing());
   ASSERT_EQ(stream.Open(), OpenOutcome::kSuccess);
   stream.Start(&receiver_);
 
@@ -105,7 +105,7 @@ TEST_F(NativeAudioInputTest, InvalidAndOutOfOrderPacketsDoNotAdvanceTime) {
 
 TEST_F(NativeAudioInputTest, EightIngressPacketsThenFullAndDrainReopensSlot) {
   using enum MicrophoneIngressResult;
-  NativeAudioInput stream(1, base::DoNothing());
+  NativeAudioInput stream(1, kMinAudioCapacity, base::DoNothing());
   ASSERT_EQ(stream.Open(), OpenOutcome::kSuccess);
   stream.Start(&receiver_);
   const std::array<float, kMicrophonePacketFrames> pcm{};
@@ -136,10 +136,30 @@ TEST_F(NativeAudioInputTest, EightIngressPacketsThenFullAndDrainReopensSlot) {
   stream.Stop();
 }
 
+TEST_F(NativeAudioInputTest, CapacityChosenAtStartBoundsIngress) {
+  using enum MicrophoneIngressResult;
+  const std::array<float, kMicrophonePacketFrames> pcm{};
+  const auto first = base::TimeTicks() + base::Seconds(1);
+  for (size_t capacity : {size_t{16}, kMaxAudioCapacity}) {
+    NativeAudioInput stream(1, capacity, base::DoNothing());
+    ASSERT_EQ(stream.Open(), OpenOutcome::kSuccess);
+    stream.Start(&receiver_);
+    for (size_t i = 0; i < capacity; ++i) {
+      EXPECT_EQ(stream.PushPacket(pcm, first + i * base::Milliseconds(10), {}),
+                kAccepted)
+          << capacity << " " << i;
+    }
+    EXPECT_EQ(stream.PushPacket(pcm, first + capacity * base::Milliseconds(10),
+                                {}),
+              kFull);
+    stream.Stop();
+  }
+}
+
 TEST_F(NativeAudioInputTest, RevokeDisconnectsOriginalReceiverOnce) {
   int ended = 0;
   NativeAudioInput stream(
-      1, base::DoNothing(),
+      1, kMinAudioCapacity, base::DoNothing(),
       {.ended = base::BindOnce([](int* ended) { ++*ended; }, &ended)});
   ASSERT_EQ(stream.Open(), OpenOutcome::kSuccess);
   stream.Start(&receiver_);
@@ -161,7 +181,7 @@ TEST_F(NativeAudioInputTest, CloseStopsBeforeReturningOriginalStream) {
   const std::array<float, kMicrophonePacketFrames> pcm{};
   media::AudioInputStream* released = nullptr;
   NativeAudioInput stream(
-      1, base::BindOnce([](media::AudioInputStream** released,
+      1, kMinAudioCapacity, base::BindOnce([](media::AudioInputStream** released,
                           media::AudioInputStream* stream) {
         *released = stream;
         EXPECT_EQ(static_cast<NativeAudioInput*>(stream)->PushPacket(

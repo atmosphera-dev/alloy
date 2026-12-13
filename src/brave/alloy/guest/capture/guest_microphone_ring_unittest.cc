@@ -26,8 +26,8 @@ MicrophonePacket Packet(int number) {
 
 TEST(GuestMicrophoneRingTest, CreditsAreExactAndReuseDoesNotChangeHeldPcm) {
   GuestMicrophoneRing ring(kOwner, kMapping);
-  GuestMicrophoneReader reader(kOwner, 1);
-  ASSERT_TRUE(ring.Configure(1));
+  GuestMicrophoneReader reader(kOwner, 1, kDefaultAudioCapacity);
+  ASSERT_TRUE(ring.Configure(1, kDefaultAudioCapacity));
   ASSERT_TRUE(reader.Map(ring.DuplicateRing()));
   for (int i = 1; i <= 8; ++i) {
     auto credit = ring.Write(Packet(i));
@@ -63,8 +63,8 @@ TEST(GuestMicrophoneRingTest, CreditsAreExactAndReuseDoesNotChangeHeldPcm) {
 
 TEST(GuestMicrophoneRingTest, MapOnceThenReadOriginalTimeAndGap) {
   GuestMicrophoneRing ring(kOwner, kMapping);
-  GuestMicrophoneReader reader(kOwner, 1);
-  ASSERT_TRUE(ring.Configure(1));
+  GuestMicrophoneReader reader(kOwner, 1, kDefaultAudioCapacity);
+  ASSERT_TRUE(ring.Configure(1, kDefaultAudioCapacity));
   auto fd = ring.DuplicateRing();
   ASSERT_TRUE(reader.Map(fd));
   EXPECT_FALSE(reader.Map(fd));
@@ -93,8 +93,8 @@ TEST(GuestMicrophoneRingTest, MapOnceThenReadOriginalTimeAndGap) {
 
 TEST(GuestMicrophoneRingTest, InvalidInputCommitsGapWithoutCredit) {
   GuestMicrophoneRing ring(kOwner, kMapping);
-  GuestMicrophoneReader reader(kOwner, 1);
-  ASSERT_TRUE(ring.Configure(1));
+  GuestMicrophoneReader reader(kOwner, 1, kDefaultAudioCapacity);
+  ASSERT_TRUE(ring.Configure(1, kDefaultAudioCapacity));
   ASSERT_TRUE(reader.Map(ring.DuplicateRing()));
   auto invalid = Packet(1);
   invalid.first_sample = {};
@@ -110,9 +110,36 @@ TEST(GuestMicrophoneRingTest, InvalidInputCommitsGapWithoutCredit) {
   EXPECT_EQ((GuestMicrophoneWatermark{1, 3}), reader.Snapshot());
 }
 
+TEST(GuestMicrophoneRingTest, TheStartedCapacitySizesTheRing) {
+  EXPECT_FALSE(GuestMicrophoneRing(kOwner, kMapping).Configure(1, 7));
+  EXPECT_FALSE(GuestMicrophoneRing(kOwner, kMapping).Configure(1, 65));
+  GuestMicrophoneRing ring(kOwner, kMapping);
+  ASSERT_TRUE(ring.Configure(1, 40));
+  // The guest maps only a ring of the Started capacity.
+  GuestMicrophoneReader smaller(kOwner, 1, kDefaultAudioCapacity);
+  EXPECT_FALSE(smaller.Map(ring.DuplicateRing()));
+  GuestMicrophoneReader reader(kOwner, 1, 40);
+  ASSERT_TRUE(reader.Map(ring.DuplicateRing()));
+  for (int i = 1; i <= 40; ++i) {
+    ASSERT_TRUE(ring.Write(Packet(i))) << i;
+  }
+  EXPECT_FALSE(ring.Write(Packet(41)));  // Full: a gap, no credit.
+  const auto limit = reader.Snapshot();
+  ASSERT_TRUE(limit);
+  EXPECT_EQ((GuestMicrophoneWatermark{40, 1}), *limit);
+  const guest::media::SessionClock clock(kOrigin);
+  for (uint32_t i = 1; i <= 40; ++i) {
+    auto packet = reader.Read({kOwner, i}, clock, *limit);
+    ASSERT_TRUE(packet) << i;
+    EXPECT_EQ(Packet(i).planar_pcm, packet->planar_pcm);
+  }
+  EXPECT_TRUE(ring.Release({kOwner, 1}));
+  EXPECT_TRUE(ring.Write(Packet(42)));
+}
+
 TEST(GuestMicrophoneRingTest, RejectsInvalidSharedWatermark) {
   GuestMicrophoneRing ring(kOwner, kMapping);
-  ASSERT_TRUE(ring.Configure(1));
+  ASSERT_TRUE(ring.Configure(1, kDefaultAudioCapacity));
   struct stat stat;
   ASSERT_EQ(0, fstat(ring.DuplicateRing().get(), &stat));
   const base::ScopedFD fd(memfd_create("test-header", MFD_CLOEXEC | MFD_ALLOW_SEALING));
@@ -121,8 +148,8 @@ TEST(GuestMicrophoneRingTest, RejectsInvalidSharedWatermark) {
   void* map = mmap(nullptr, stat.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
   ASSERT_NE(MAP_FAILED, map);
   auto* header = new (map) std::atomic<uint64_t>{0};
-  GuestMicrophoneReader backwards(kOwner, 1);
-  GuestMicrophoneReader overflow(kOwner, 1);
+  GuestMicrophoneReader backwards(kOwner, 1, kDefaultAudioCapacity);
+  GuestMicrophoneReader overflow(kOwner, 1, kDefaultAudioCapacity);
   EXPECT_FALSE(backwards.Map(fd));
   ASSERT_EQ(0, fcntl(fd.get(), F_ADD_SEALS,
                      F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL));

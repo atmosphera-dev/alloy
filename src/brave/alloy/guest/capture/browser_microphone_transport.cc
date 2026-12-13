@@ -8,6 +8,7 @@
 #include "base/check.h"
 #include "base/functional/bind.h"
 #include "base/memory/weak_ptr.h"
+#include "brave/alloy/guest/capture/audio_packet_queue.h"
 #include "brave/alloy/guest/capture/microphone_broker.h"
 #include "brave/alloy/guest/capture/microphone_packet_delivery.h"
 #include "brave/alloy/guest/capture/native_audio_input.h"
@@ -32,6 +33,7 @@ class AudioServiceMicrophoneTransport final
     mojo::ReceiverId observer;
     base::OnceClosure started;
     MicrophonePacketDelivery delivery;
+    AudioPacketQueue queue;
   };
 
  public:
@@ -46,6 +48,7 @@ class AudioServiceMicrophoneTransport final
 
   void Register(Endpoint endpoint,
                 int channels,
+                size_t capacity,
                 RecordingEvents events,
                 base::OnceCallback<void(bool)> reply) override {
     DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
@@ -62,9 +65,11 @@ class AudioServiceMicrophoneTransport final
               MicrophonePacketDelivery(base::Seconds(1) *
                                            kMicrophonePacketFrames /
                                            kMicrophoneSampleRate,
-                                       std::move(events.ended))});
+                                       std::move(events.ended)),
+              AudioPacketQueue(capacity)});
     content::GetAudioService().RegisterAlloyInput(
-        endpoint, channels, std::move(observer),
+        endpoint, channels, static_cast<uint32_t>(capacity),
+        std::move(observer),
         mojo::WrapCallbackWithDefaultInvokeIfNotRun(
             base::BindOnce(&AudioServiceMicrophoneTransport::OnRegistered,
                            weak_factory_.GetWeakPtr(), endpoint,
@@ -79,21 +84,17 @@ class AudioServiceMicrophoneTransport final
       return false;
     }
     auto& state = found->second;
-    MicrophonePacketGap gap{packet.gap_duration, packet.gap_count};
-    if (state.stage != Stage::kReady) {
+    const MicrophonePacketGap gap{packet.gap_duration, packet.gap_count};
+    if (state.stage == Stage::kRegistering) {
       state.delivery.Drop(gap);
       return false;
     }
-    state.stage = Stage::kSending;
-    gap = state.delivery.Begin(gap);
-    content::GetAudioService().PushAlloyInput(
-        endpoint, std::move(packet.planar_pcm), packet.first_sample,
-        gap.duration, gap.count,
-        mojo::WrapCallbackWithDropHandler(
-            base::BindOnce(&AudioServiceMicrophoneTransport::OnPushed,
-                           weak_factory_.GetWeakPtr(), endpoint),
-            base::BindOnce(&AudioServiceMicrophoneTransport::OnPushDropped,
-                           weak_factory_.GetWeakPtr(), endpoint)));
+    if (!state.queue.Add(std::move(packet))) {
+      // FULL: the stream's capacity is taken (v3 4.3); a gap, not an end.
+      state.delivery.Drop(gap);
+      return false;
+    }
+    SendNext(endpoint, state);
     // Accepted for sending, not a synchronous delivery acknowledgement.
     return true;
   }
@@ -132,10 +133,37 @@ class AudioServiceMicrophoneTransport final
     End(observers_.current_context(), MicrophoneRecordingEnd::kServiceLost);
   }
 
+  // One packet in flight per endpoint; the reply sends the next.
+  void SendNext(Endpoint endpoint, State& state) {
+    if (state.stage != Stage::kReady) {
+      return;
+    }
+    auto packet = state.queue.Send();
+    if (!packet) {
+      return;
+    }
+    state.stage = Stage::kSending;
+    const auto gap =
+        state.delivery.Begin({packet->gap_duration, packet->gap_count});
+    content::GetAudioService().PushAlloyInput(
+        endpoint, std::move(packet->planar_pcm), packet->first_sample,
+        gap.duration, gap.count,
+        mojo::WrapCallbackWithDropHandler(
+            base::BindOnce(&AudioServiceMicrophoneTransport::OnPushed,
+                           weak_factory_.GetWeakPtr(), endpoint),
+            base::BindOnce(&AudioServiceMicrophoneTransport::OnPushDropped,
+                           weak_factory_.GetWeakPtr(), endpoint)));
+  }
+
   void End(Endpoint endpoint, MicrophoneRecordingEnd end) {
     const auto found = endpoints_.find(endpoint);
     if (found != endpoints_.end()) {
-      found->second.delivery.End(end);
+      auto& state = found->second;
+      // Packets that never reached the utility are lost, and counted.
+      for (const auto& packet : state.queue.TakeWaiting()) {
+        state.delivery.Drop({packet.gap_duration, packet.gap_count});
+      }
+      state.delivery.End(end);
     }
   }
 
@@ -163,6 +191,7 @@ class AudioServiceMicrophoneTransport final
     }
     auto& state = found->second;
     state.stage = Stage::kReady;
+    state.queue.Sent();
     if (result == IngressResult::ENDED) {
       // The live utility no longer has this endpoint: its stream closed.
       state.delivery.Finish(true);  // The outstanding result was observed.
@@ -170,6 +199,7 @@ class AudioServiceMicrophoneTransport final
       return;
     }
     state.delivery.Finish(result == IngressResult::ACCEPTED);
+    SendNext(endpoint, state);
   }
 
   // The AudioService pipe closed with this push outstanding.
@@ -177,6 +207,7 @@ class AudioServiceMicrophoneTransport final
     const auto found = endpoints_.find(endpoint);
     if (found != endpoints_.end()) {
       found->second.stage = Stage::kReady;
+      found->second.queue.Sent();
       found->second.delivery.Finish(true);
       End(endpoint, MicrophoneRecordingEnd::kServiceLost);
     }

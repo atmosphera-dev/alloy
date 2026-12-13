@@ -59,6 +59,8 @@ if (is_linux) {
 
   source_set("microphone_broker") {
     sources = [
+      "audio_packet_queue.cc",
+      "audio_packet_queue.h",
       "microphone_broker.cc",
       "microphone_broker.h",
       "microphone_packet_delivery.h",
@@ -68,6 +70,7 @@ if (is_linux) {
 
   test("alloy_capture_unittests") {
     sources = [
+      "audio_packet_queue_unittest.cc",
       "audio_stream_start_unittest.cc",
       "camera_broker_unittest.cc",
       "camera_catalog_unittest.cc",

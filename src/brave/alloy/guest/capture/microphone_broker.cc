@@ -287,7 +287,7 @@ void MicrophoneBroker::OnConsent(Endpoint endpoint, bool allowed) {
   grants_[session->owner.document].insert(session->catalog_id);
   session->stage = Stage::kRegistering;
   transport_->Register(
-      endpoint, session->channels,
+      endpoint, session->channels, kDefaultAudioCapacity,
       {base::BindOnce(&MicrophoneBroker::Start, weak_factory_.GetWeakPtr(),
                       endpoint),
        base::BindOnce(&MicrophoneBroker::OnRecordingEnded,

@@ -18,10 +18,11 @@ NativeAudioSources::~NativeAudioSources() = default;
 
 bool NativeAudioSources::Register(const std::string& endpoint,
                                   int channels,
+                                  size_t capacity,
                                   NativeAudioInput::RecordingEvents events) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   if (!base::UnguessableToken::DeserializeFromString(endpoint) ||
-      (channels != 1 && channels != 2)) {
+      (channels != 1 && channels != 2) || !IsValidAudioCapacity(capacity)) {
     return false;
   }
   return sources_
@@ -31,7 +32,7 @@ bool NativeAudioSources::Register(const std::string& endpoint,
                        channels == 1 ? media::ChannelLayoutConfig::Mono()
                                      : media::ChannelLayoutConfig::Stereo(),
                          kMicrophoneSampleRate, kMicrophonePacketFrames),
-                         std::move(events)})
+                         capacity, std::move(events)})
       .second;
 }
 
@@ -67,7 +68,7 @@ media::AudioInputStream* NativeAudioSources::OpenStream(
   // The native AudioManager owns both the registry and its streams and closes
   // all streams before destruction.
   it->second.stream = new NativeAudioInput(
-      expected.channels(),
+      expected.channels(), it->second.capacity,
       base::BindOnce(&NativeAudioSources::ReleaseStream, base::Unretained(this),
                       endpoint, std::move(release)),
       std::move(it->second.events));

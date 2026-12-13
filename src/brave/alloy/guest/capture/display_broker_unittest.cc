@@ -104,10 +104,12 @@ class AudioTransport final : public MicrophoneTransport {
  public:
   void Register(base::UnguessableToken endpoint,
                 int channels,
+                size_t capacity,
                 RecordingEvents recording,
                 base::OnceCallback<void(bool)> reply) override {
     EXPECT_EQ(2, channels);
     registrations.push_back(endpoint);
+    capacities.push_back(capacity);
     events = std::move(recording);
     registered = std::move(reply);
   }
@@ -120,6 +122,7 @@ class AudioTransport final : public MicrophoneTransport {
   }
 
   std::vector<base::UnguessableToken> registrations;
+  std::vector<size_t> capacities;
   std::vector<base::UnguessableToken> pushed;
   std::vector<base::UnguessableToken> revocations;
   RecordingEvents events;
@@ -387,6 +390,16 @@ class DisplayAudioBrokerTest : public DisplayBrokerTest {
     return release;
   }
 };
+
+TEST_F(DisplayAudioBrokerTest, TheStartedCapacityReachesTheTransport) {
+  auto release = Request(/*audio=*/true);
+  ASSERT_TRUE(provider_->consent->Allow({kScreen, true}));
+  task_environment_.RunUntilIdle();
+  EXPECT_TRUE(provider_->reply->Started(kInitial, 3));
+  EXPECT_TRUE(provider_->audio_reply->Started(2, 40));
+  task_environment_.RunUntilIdle();
+  EXPECT_EQ(std::vector<size_t>{40}, audio_->capacities);
+}
 
 TEST_F(DisplayAudioBrokerTest, AudioIsOfferedOnlyWhenRequested) {
   auto release = Request(/*audio=*/false);

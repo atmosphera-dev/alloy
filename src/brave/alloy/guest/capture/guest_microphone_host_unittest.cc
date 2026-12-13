@@ -23,7 +23,7 @@ using Terminal = guest::ViewReferee::CaptureTerminal;
 
 class Utility final : public MicrophoneTransport {
  public:
-  void Register(Endpoint, int, RecordingEvents events,
+  void Register(Endpoint, int, size_t, RecordingEvents events,
                 base::OnceCallback<void(bool)> reply) override {
     recording = std::move(events);
     std::move(reply).Run(true);
@@ -115,7 +115,7 @@ class GuestMicrophoneHostTest : public testing::Test {
     std::move(utility->recording.started).Run();
     ring = std::make_unique<GuestMicrophoneRing>(
         owner, guest::media::ClockSample{-1000, 2, 1});
-    ASSERT_TRUE(ring->Configure(1));
+    ASSERT_TRUE(ring->Configure(1, kDefaultAudioCapacity));
   }
 
   bool Map(const base::ScopedFD& fd) {

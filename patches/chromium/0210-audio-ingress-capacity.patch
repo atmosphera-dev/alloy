@@ -1,0 +1,60 @@
+diff --git a/services/audio/public/mojom/audio_service.mojom b/services/audio/public/mojom/audio_service.mojom
+index 609d325..e12fda0 100644
+--- a/services/audio/public/mojom/audio_service.mojom
++++ b/services/audio/public/mojom/audio_service.mojom
+@@ -39,8 +39,10 @@ interface AudioService {
+   // The browser has validated consent and the original capture generation
+   // before registration. The endpoint is not a Web-exposed device ID.
++  // |capacity| is the stream's ingress ring size in 10 ms packets (8-64).
+   [EnableIf=alloy_capture, AllowedContext=sandbox.mojom.Context.kBrowser]
+   RegisterAlloyInput(mojo_base.mojom.UnguessableToken endpoint,
+                      int32 channels,
++                     uint32 capacity,
+                      pending_remote<AlloyInputRecordingObserver> observer)
+       => (bool registered);
+ 
+diff --git a/services/audio/service.cc b/services/audio/service.cc
+index fa4ceb8..e3b3fd4 100644
+--- a/services/audio/service.cc
++++ b/services/audio/service.cc
+@@ -116,6 +116,7 @@ void Service::SetTestingApiBinderForTesting(TestingApiBinder binder) {
+ void Service::RegisterAlloyInput(
+     const base::UnguessableToken& endpoint,
+     int32_t channels,
++    uint32_t capacity,
+     mojo::PendingRemote<mojom::AlloyInputRecordingObserver> observer,
+     RegisterAlloyInputCallback callback) {
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+@@ -124,7 +125,7 @@ void Service::RegisterAlloyInput(
+   using Observer = mojo::Remote<mojom::AlloyInputRecordingObserver>;
+   auto recording = std::make_shared<Observer>(std::move(observer));
+   std::move(callback).Run(sources && sources->Register(
+-      endpoint.ToString(), channels,
++      endpoint.ToString(), channels, capacity,
+       {base::BindOnce([](std::shared_ptr<Observer> r) { (*r)->OnRecordingStarted(); },
+                       recording),
+        base::BindOnce([](std::shared_ptr<Observer> r) { (*r)->OnRecordingEnded(); },
+diff --git a/services/audio/service.h b/services/audio/service.h
+index b4b08c1..4646ae9 100644
+--- a/services/audio/service.h
++++ b/services/audio/service.h
+@@ -97,6 +97,7 @@ class Service final : public mojom::AudioService {
+   void RegisterAlloyInput(
+       const base::UnguessableToken& endpoint,
+       int32_t channels,
++      uint32_t capacity,
+       mojo::PendingRemote<mojom::AlloyInputRecordingObserver> observer,
+       RegisterAlloyInputCallback callback) override;
+   void PushAlloyInput(const base::UnguessableToken& endpoint,
+diff --git a/services/audio/test/fake_audio_service.h b/services/audio/test/fake_audio_service.h
+index 55f5a1b..2193eac 100644
+--- a/services/audio/test/fake_audio_service.h
++++ b/services/audio/test/fake_audio_service.h
+@@ -29,6 +29,7 @@ class FakeAudioService : public mojom::AudioService {
+   void RegisterAlloyInput(
+       const base::UnguessableToken& endpoint,
+       int32_t channels,
++      uint32_t capacity,
+       mojo::PendingRemote<mojom::AlloyInputRecordingObserver> observer,
+       RegisterAlloyInputCallback callback) override {
+     std::move(callback).Run(false);

@@ -202,8 +202,8 @@ bool GuestDisplayHost::AudioRing(const std::string& payload,
     return false;
   }
   auto reply = std::move(stream->audio_reply);
-  auto reader = std::make_unique<GuestMicrophoneReader>(stream->info.owner,
-                                                        ring->second.channels);
+  auto reader = std::make_unique<GuestMicrophoneReader>(
+      stream->info.owner, ring->second.channels, ring->second.capacity);
   // The app's Started was valid when it sent the ring; a ring the guest
   // can't map, or a refused Started, still answers the start exactly once.
   if (!reader->Map(fd) ||

@@ -92,7 +92,9 @@ void GuestMicrophoneHost::StartWithFaultHandler(guest::Owner owner,
   }
   streams_.emplace(owner.request,
                    Stream{owner, std::make_unique<GuestMicrophoneReader>(
-                                     owner, channels->second), std::move(samples),
+                                     owner, channels->second,
+                                     kDefaultAudioCapacity),
+                                 std::move(samples),
                                  std::move(fault)});
 }
 

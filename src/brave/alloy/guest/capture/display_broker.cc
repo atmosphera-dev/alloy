@@ -237,7 +237,7 @@ void DisplayBroker::OnAudioStartAnswer(Endpoint endpoint,
   }
   stream->stage = Stage::kRegistering;
   audio_transport_->Register(
-      endpoint, result->channels,
+      endpoint, result->channels, result->capacity,
       {base::BindOnce(&DisplayBroker::OnRecordingStarted,
                       weak_factory_.GetWeakPtr(), endpoint),
        base::BindOnce(&DisplayBroker::OnRecordingEnded,

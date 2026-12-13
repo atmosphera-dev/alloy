@@ -14,12 +14,15 @@
 namespace alloy::capture {
 
 NativeAudioInput::NativeAudioInput(int channels,
+                                   size_t capacity,
                                    Release release,
                                    RecordingEvents events)
     : release_(std::move(release)),
       events_(std::move(events)),
-      bus_(media::AudioBus::Create(channels, kMicrophonePacketFrames)) {
+      bus_(media::AudioBus::Create(channels, kMicrophonePacketFrames)),
+      ingress_(capacity) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  CHECK(IsValidAudioCapacity(capacity));
 }
 
 NativeAudioInput::~NativeAudioInput() = default;

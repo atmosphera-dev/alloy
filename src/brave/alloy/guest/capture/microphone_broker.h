@@ -28,6 +28,9 @@ struct MicrophoneDevice {
   int channels = 1;
 };
 
+// The audio capacity when the app names none, in 10 ms packets (v3 4.2).
+inline constexpr size_t kDefaultAudioCapacity = 8;
+
 struct MicrophonePacket {
   std::vector<float> planar_pcm;
   // In the browser TimeTicks domain. The transport maps source time once, if
@@ -82,8 +85,11 @@ class MicrophoneTransport {
   };
 
   virtual ~MicrophoneTransport() = default;
+  // |capacity| bounds the stream's packets held between the app and the
+  // utility, including the one in flight (v3 section 4, row 2).
   virtual void Register(base::UnguessableToken endpoint,
                         int channels,
+                        size_t capacity,
                         RecordingEvents events,
                         base::OnceCallback<void(bool)> reply) = 0;
   virtual bool Push(base::UnguessableToken endpoint, MicrophonePacket packet) = 0;

@@ -8,12 +8,13 @@
 #include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/task/sequenced_task_runner.h"
+#include "brave/alloy/guest/capture/native_audio_input.h"
 
 namespace alloy::capture {
 
 bool IsValidAudioStartSettings(const AudioStartSettings& settings) {
   return (settings.channels == 1 || settings.channels == 2) &&
-         settings.capacity >= 8 && settings.capacity <= 64;
+         IsValidAudioCapacity(settings.capacity);
 }
 
 AudioStreamStart::AudioStreamStart(

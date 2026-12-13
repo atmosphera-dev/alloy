@@ -215,7 +215,7 @@ class Client final : public guest::ExtensionSink,
     }
     std::string payload;
     auto ring = std::make_unique<GuestMicrophoneRing>(owner, *clock_);
-    if (!PackCaptureControl(owner, {}, &payload) || !ring->Configure(channels)) {
+    if (!PackCaptureControl(owner, {}, &payload) || !ring->Configure(channels, kDefaultAudioCapacity)) {
       return;
     }
     auto fd = ring->DuplicateRing();
@@ -553,7 +553,7 @@ class Client final : public guest::ExtensionSink,
     std::string payload;
     if (result.has_value()) {
       auto ring = std::make_unique<GuestMicrophoneRing>(owner, *clock_);
-      if (ring->Configure(result->channels) &&
+      if (ring->Configure(result->channels, result->capacity) &&
           PackDisplayAudioRing(owner, *result, &payload)) {
         auto fd = ring->DuplicateRing();
         stream->ring = std::move(ring);

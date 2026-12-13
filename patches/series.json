@@ -1342,6 +1342,11 @@
       "patch": "chromium/0209-alloy-display-audio.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0210-audio-ingress-capacity.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

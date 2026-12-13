@@ -26,8 +26,8 @@ bool ValidChannels(int channels) {
   return channels == 1 || channels == 2;
 }
 
-size_t Slot(uint32_t index) {
-  return (index - 1) % kGuestMicrophoneSlots;
+size_t Slot(uint32_t index, size_t capacity) {
+  return (index - 1) % capacity;
 }
 
 uint64_t EncodeWatermark(GuestMicrophoneWatermark value) {
@@ -40,13 +40,15 @@ GuestMicrophoneWatermark DecodeWatermark(uint64_t value) {
 
 bool ValidWatermark(GuestMicrophoneWatermark value,
                     GuestMicrophoneWatermark observed,
-                    GuestMicrophoneWatermark received) {
+                    GuestMicrophoneWatermark received,
+                    size_t capacity) {
   return value.packets >= observed.packets && value.gaps >= observed.gaps &&
-         value.packets - received.packets <= kGuestMicrophoneSlots &&
+         value.packets - received.packets <= capacity &&
          value.packets != kInvalidCount && value.gaps != kInvalidCount;
 }
 }  // namespace
 
+// The shared header; |capacity| slot records follow it in the same mapping.
 struct GuestMicrophoneStorage {
   static_assert(std::atomic<uint64_t>::is_always_lock_free);
   std::atomic<uint64_t> commit{0};
@@ -57,8 +59,19 @@ struct GuestMicrophoneStorage {
     int64_t gap_us = 0;
     std::array<float, 2 * kMicrophonePacketFrames> pcm{};
   };
-  std::array<SlotRecord, kGuestMicrophoneSlots> slots;
+
+  SlotRecord& slot(size_t i) { return reinterpret_cast<SlotRecord*>(this + 1)[i]; }
+  const SlotRecord& slot(size_t i) const {
+    return reinterpret_cast<const SlotRecord*>(this + 1)[i];
+  }
 };
+static_assert(sizeof(GuestMicrophoneStorage) %
+                  alignof(GuestMicrophoneStorage::SlotRecord) == 0);
+
+size_t GuestMicrophoneRingBytes(size_t capacity) {
+  return sizeof(GuestMicrophoneStorage) +
+         capacity * sizeof(GuestMicrophoneStorage::SlotRecord);
+}
 
 bool PackGuestMicrophoneCredit(GuestMicrophoneCredit credit, std::string* out) {
   return credit.index && credit.owner.view && credit.owner.document &&
@@ -83,30 +96,33 @@ GuestMicrophoneRing::GuestMicrophoneRing(guest::Owner owner,
 
 GuestMicrophoneRing::~GuestMicrophoneRing() {
   if (storage_) {
-    munmap(storage_, sizeof(*storage_));
+    munmap(storage_, GuestMicrophoneRingBytes(held_.size()));
   }
 }
 
-bool GuestMicrophoneRing::Configure(int channels) {
-  if (storage_ || retired_ || !ValidChannels(channels) || !clock_.generation) {
+bool GuestMicrophoneRing::Configure(int channels, size_t capacity) {
+  if (storage_ || retired_ || !ValidChannels(channels) ||
+      !IsValidAudioCapacity(capacity) || !clock_.generation) {
     return false;
   }
+  const size_t bytes = GuestMicrophoneRingBytes(capacity);
   base::ScopedFD fd(memfd_create("alloy-microphone", MFD_CLOEXEC | MFD_ALLOW_SEALING));
-  if (!fd.is_valid() || ftruncate(fd.get(), sizeof(GuestMicrophoneStorage))) {
+  if (!fd.is_valid() || ftruncate(fd.get(), bytes)) {
     return false;
   }
-  void* map = mmap(nullptr, sizeof(GuestMicrophoneStorage), PROT_READ | PROT_WRITE,
-                   MAP_SHARED, fd.get(), 0);
+  void* map = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
   if (map == MAP_FAILED) {
     return false;
   }
   if (fcntl(fd.get(), F_ADD_SEALS, kSeals)) {
-    munmap(map, sizeof(GuestMicrophoneStorage));
+    munmap(map, bytes);
     return false;
   }
+  // The fresh memfd is zero-filled, which is the slots' initial state.
   storage_ = new (map) GuestMicrophoneStorage();
   fd_ = std::move(fd);
   channels_ = channels;
+  held_.assign(capacity, 0);
   return true;
 }
 
@@ -144,20 +160,20 @@ std::optional<GuestMicrophoneCredit> GuestMicrophoneRing::Write(
   const uint32_t next = committed_.packets + 1;
   MicrophonePacketGap gap{packet.gap_duration, packet.gap_count};
   if (!session_us || *session_us <= last_time_ || !gap.IsValid() ||
-      packet.planar_pcm.size() != samples || held_[Slot(next)]) {
+      packet.planar_pcm.size() != samples || held_[Slot(next, held_.size())]) {
     Drop(gap);
     return std::nullopt;
   }
 
   const uint64_t total = static_cast<uint64_t>(committed_.gaps) + gap.count;
   gap.Accumulate(std::exchange(pending_gap_, {}));
-  auto& slot = storage_->slots[Slot(next)];
+  auto& slot = storage_->slot(Slot(next, held_.size()));
   slot.index = next;
   slot.session_us = *session_us;
   slot.gap_us = gap.duration.InMicroseconds();
   slot.gaps = gap.count;
   std::ranges::copy(packet.planar_pcm, slot.pcm.begin());
-  held_[Slot(next)] = next;
+  held_[Slot(next, held_.size())] = next;
   last_time_ = *session_us;
   if (!Publish({next, static_cast<uint32_t>(std::min<uint64_t>(total, kInvalidCount))})) {
     return std::nullopt;
@@ -166,11 +182,11 @@ std::optional<GuestMicrophoneCredit> GuestMicrophoneRing::Write(
 }
 
 bool GuestMicrophoneRing::Release(GuestMicrophoneCredit credit) {
-  if (credit.owner != owner_ || !credit.index ||
-      held_[Slot(credit.index)] != credit.index) {
+  if (credit.owner != owner_ || !credit.index || held_.empty() ||
+      held_[Slot(credit.index, held_.size())] != credit.index) {
     return false;
   }
-  held_[Slot(credit.index)] = 0;
+  held_[Slot(credit.index, held_.size())] = 0;
   return true;
 }
 
@@ -178,27 +194,31 @@ void GuestMicrophoneRing::Retire() {
   retired_ = true;
 }
 
-GuestMicrophoneReader::GuestMicrophoneReader(guest::Owner owner, int channels)
-    : owner_(owner), channels_(channels) {}
+GuestMicrophoneReader::GuestMicrophoneReader(guest::Owner owner,
+                                             int channels,
+                                             size_t capacity)
+    : owner_(owner), channels_(channels), capacity_(capacity) {}
 
 GuestMicrophoneReader::~GuestMicrophoneReader() {
   if (storage_) {
-    munmap(const_cast<GuestMicrophoneStorage*>(storage_), sizeof(*storage_));
+    munmap(const_cast<GuestMicrophoneStorage*>(storage_),
+           GuestMicrophoneRingBytes(capacity_));
   }
 }
 
 bool GuestMicrophoneReader::Map(const base::ScopedFD& fd) {
-  if (storage_ || !ValidChannels(channels_) || !fd.is_valid()) {
+  if (storage_ || !ValidChannels(channels_) ||
+      !IsValidAudioCapacity(capacity_) || !fd.is_valid()) {
     return false;
   }
+  const size_t bytes = GuestMicrophoneRingBytes(capacity_);
   struct stat info;
   const int seals = fcntl(fd.get(), F_GET_SEALS);
   if (seals < 0 || (seals & kSeals) != kSeals || fstat(fd.get(), &info) ||
-      !S_ISREG(info.st_mode) || info.st_size != sizeof(GuestMicrophoneStorage)) {
+      !S_ISREG(info.st_mode) || static_cast<size_t>(info.st_size) != bytes) {
     return false;
   }
-  const void* map = mmap(nullptr, sizeof(GuestMicrophoneStorage), PROT_READ,
-                         MAP_SHARED, fd.get(), 0);
+  const void* map = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd.get(), 0);
   if (map == MAP_FAILED) {
     return false;
   }
@@ -215,7 +235,7 @@ std::optional<GuestMicrophoneWatermark> GuestMicrophoneReader::Snapshot() {
     return std::nullopt;
   }
   const auto next = DecodeWatermark(storage_->commit.load(std::memory_order_acquire));
-  if (!ValidWatermark(next, observed_, received_)) {
+  if (!ValidWatermark(next, observed_, received_, capacity_)) {
     invalid_ = true;
     return std::nullopt;
   }
@@ -232,7 +252,7 @@ std::optional<MicrophonePacket> GuestMicrophoneReader::Read(
       limit.packets > observed_.packets || limit.gaps > observed_.gaps) {
     return std::nullopt;
   }
-  const auto& slot = storage_->slots[Slot(credit.index)];
+  const auto& slot = storage_->slot(Slot(credit.index, capacity_));
   const uint64_t session_us = slot.session_us;
   const auto time = clock.ToTimeTicks(session_us);
   const MicrophonePacketGap gap{base::Microseconds(slot.gap_us), slot.gaps};

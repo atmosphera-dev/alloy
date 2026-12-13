@@ -4,8 +4,10 @@
 #define BRAVE_ALLOY_GUEST_CAPTURE_NATIVE_AUDIO_INPUT_H_
 
 #include <array>
+#include <cstddef>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "base/containers/span.h"
 #include "base/functional/callback.h"
@@ -24,6 +26,12 @@ namespace alloy::capture {
 
 inline constexpr int kMicrophonePacketFrames = 480;
 inline constexpr int kMicrophoneSampleRate = 48000;
+// Per-stream audio capacity in 10 ms packets (v3 section 4, row 2).
+inline constexpr size_t kMinAudioCapacity = 8;
+inline constexpr size_t kMaxAudioCapacity = 64;
+constexpr bool IsValidAudioCapacity(size_t capacity) {
+  return capacity >= kMinAudioCapacity && capacity <= kMaxAudioCapacity;
+}
 
 enum class MicrophoneIngressResult { kAccepted, kRejectedInvalid, kFull, kEnded };
 
@@ -39,7 +47,11 @@ class NativeAudioInput final : public media::AudioInputStream {
     base::OnceClosure ended;
   };
 
-  NativeAudioInput(int channels, Release release, RecordingEvents events = {});
+  // |capacity| must satisfy IsValidAudioCapacity.
+  NativeAudioInput(int channels,
+                   size_t capacity,
+                   Release release,
+                   RecordingEvents events = {});
   ~NativeAudioInput() override;
 
   NativeAudioInput(const NativeAudioInput&) = delete;
@@ -63,7 +75,6 @@ class NativeAudioInput final : public media::AudioInputStream {
   void Revoke();
 
  private:
-  static constexpr size_t kIngressCapacity = 8;
   struct Packet {
     std::array<float, 2 * kMicrophonePacketFrames> pcm;
     base::TimeTicks time;
@@ -79,7 +90,7 @@ class NativeAudioInput final : public media::AudioInputStream {
   RecordingEvents events_;
   const std::unique_ptr<media::AudioBus> bus_;
   raw_ptr<AudioInputCallback> callback_ = nullptr;
-  std::array<Packet, kIngressCapacity> ingress_;
+  std::vector<Packet> ingress_;
   size_t head_ = 0;
   size_t queued_ = 0;
   base::TimeTicks last_capture_;

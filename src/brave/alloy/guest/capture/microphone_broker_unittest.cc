@@ -61,9 +61,11 @@ class Transport final : public MicrophoneTransport {
  public:
   void Register(Endpoint endpoint,
                 int channels,
+                size_t capacity,
                 RecordingEvents events,
                 base::OnceCallback<void(bool)> reply) override {
     EXPECT_EQ(channels, 1);
+    EXPECT_EQ(capacity, kDefaultAudioCapacity);
     registered.push_back(endpoint);
     recording.insert_or_assign(endpoint, std::move(events));
     if (delay_registration) {

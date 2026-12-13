@@ -5,7 +5,9 @@
 
 #include <array>
 #include <cstdint>
+#include <cstddef>
 #include <optional>
+#include <vector>
 
 #include "base/files/scoped_file.h"
 #include "brave/alloy/guest/capture/microphone_broker.h"
@@ -14,7 +16,8 @@
 
 namespace alloy::capture {
 
-inline constexpr size_t kGuestMicrophoneSlots = 8;
+// The memfd size of a ring with |capacity| packet slots (v3 4.2: 8-64).
+size_t GuestMicrophoneRingBytes(size_t capacity);
 
 struct GuestMicrophoneWatermark {
   uint32_t packets = 0;
@@ -44,7 +47,8 @@ class GuestMicrophoneRing {
   GuestMicrophoneRing(const GuestMicrophoneRing&) = delete;
   GuestMicrophoneRing& operator=(const GuestMicrophoneRing&) = delete;
 
-  bool Configure(int channels);
+  // |capacity| is the stream's Started capacity (IsValidAudioCapacity).
+  bool Configure(int channels, size_t capacity);
   base::ScopedFD DuplicateRing() const;
   std::optional<GuestMicrophoneCredit> Write(MicrophonePacket packet);
   bool Release(GuestMicrophoneCredit credit);
@@ -60,7 +64,7 @@ class GuestMicrophoneRing {
   GuestMicrophoneStorage* storage_ = nullptr;
   GuestMicrophoneWatermark committed_;
   MicrophonePacketGap pending_gap_;
-  std::array<uint32_t, kGuestMicrophoneSlots> held_{};
+  std::vector<uint32_t> held_;
   uint64_t last_time_ = 0;
   int channels_ = 0;
   bool retired_ = false;
@@ -70,7 +74,7 @@ class GuestMicrophoneRing {
 // session clock; receipt time never replaces the app's capture timestamp.
 class GuestMicrophoneReader {
  public:
-  GuestMicrophoneReader(guest::Owner owner, int channels);
+  GuestMicrophoneReader(guest::Owner owner, int channels, size_t capacity);
   ~GuestMicrophoneReader();
   GuestMicrophoneReader(const GuestMicrophoneReader&) = delete;
   GuestMicrophoneReader& operator=(const GuestMicrophoneReader&) = delete;
@@ -87,6 +91,7 @@ class GuestMicrophoneReader {
  private:
   const guest::Owner owner_;
   const int channels_;
+  const size_t capacity_;
   const GuestMicrophoneStorage* storage_ = nullptr;
   GuestMicrophoneWatermark observed_;
   GuestMicrophoneWatermark received_;

@@ -131,7 +131,7 @@ class GuestMicrophoneClientTest : public testing::Test {
   std::shared_ptr<Provider> provider = std::make_shared<Provider>();
   std::shared_ptr<guest::ExtensionSink> sink;
   std::vector<Call> calls;
-  GuestMicrophoneReader reader{kOwner, 1};
+  GuestMicrophoneReader reader{kOwner, 1, kDefaultAudioCapacity};
   guest::ExtensionCompletion mapped_reply;
   struct FrameCall {
     std::string payload;
@@ -538,7 +538,10 @@ TEST_F(GuestDisplayClientTest, AudioStartedSendsOneRingThenCreditedPackets) {
   ASSERT_TRUE(ring);
   EXPECT_EQ(kOwner, ring->first);
   EXPECT_EQ((AudioStartSettings{2, 16}), ring->second);
-  GuestMicrophoneReader guest_ring(kOwner, 2);
+  // A ring of the Started capacity maps; any other size doesn't.
+  GuestMicrophoneReader wrong_size(kOwner, 2, kDefaultAudioCapacity);
+  EXPECT_FALSE(wrong_size.Map(audio_rings[0].fd));
+  GuestMicrophoneReader guest_ring(kOwner, 2, 16);
   ASSERT_TRUE(guest_ring.Map(audio_rings[0].fd));
   MicrophonePacket packet{std::vector<float>(2 * kMicrophonePacketFrames, 0.5f),
                           base::TimeTicks::Now(), {}, 0};

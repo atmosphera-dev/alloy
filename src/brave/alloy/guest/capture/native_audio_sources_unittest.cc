@@ -36,10 +36,10 @@ TEST(NativeAudioSourcesTest, OnlyRegisteredEndpointsUseNativeStreams) {
   NativeAudioSources sources;
   const auto endpoint = base::UnguessableToken::Create().ToString();
   EXPECT_FALSE(sources.HasSources());
-  EXPECT_FALSE(sources.Register("default", 1));
-  EXPECT_FALSE(sources.Register(endpoint, 3));
-  ASSERT_TRUE(sources.Register(endpoint, 2));
-  EXPECT_FALSE(sources.Register(endpoint, 1));
+  EXPECT_FALSE(sources.Register("default", 1, kMinAudioCapacity));
+  EXPECT_FALSE(sources.Register(endpoint, 3, kMinAudioCapacity));
+  ASSERT_TRUE(sources.Register(endpoint, 2, kMinAudioCapacity));
+  EXPECT_FALSE(sources.Register(endpoint, 1, kMinAudioCapacity));
   EXPECT_TRUE(sources.HasSources());
   EXPECT_FALSE(sources.Parameters("default").IsValid());
   auto params = sources.Parameters(endpoint);
@@ -60,13 +60,38 @@ TEST(NativeAudioSourcesTest, OnlyRegisteredEndpointsUseNativeStreams) {
   stream->Close();
 }
 
+TEST(NativeAudioSourcesTest, RegisterAppliesTheStartedCapacity) {
+  base::test::SingleThreadTaskEnvironment tasks;
+  NativeAudioSources sources;
+  const auto endpoint = base::UnguessableToken::Create().ToString();
+  EXPECT_FALSE(sources.Register(endpoint, 1, kMinAudioCapacity - 1));
+  EXPECT_FALSE(sources.Register(endpoint, 1, kMaxAudioCapacity + 1));
+  ASSERT_TRUE(sources.Register(endpoint, 1, 24));
+  auto* stream = sources.OpenStream(endpoint, sources.Parameters(endpoint),
+                                    base::BindOnce(&DeleteStream));
+  ASSERT_NE(stream, nullptr);
+  ASSERT_EQ(stream->Open(), media::AudioInputStream::OpenOutcome::kSuccess);
+  Receiver receiver;
+  stream->Start(&receiver);
+  const std::array<float, kMicrophonePacketFrames> pcm{};
+  const auto first = base::TimeTicks() + base::Seconds(1);
+  for (int i = 0; i < 24; ++i) {
+    EXPECT_EQ(sources.Push(endpoint, pcm, first + i * base::Milliseconds(10), {}),
+              MicrophoneIngressResult::kAccepted);
+  }
+  EXPECT_EQ(sources.Push(endpoint, pcm, first + base::Milliseconds(240), {}),
+            MicrophoneIngressResult::kFull);
+  stream->Stop();
+  stream->Close();
+}
+
 TEST(NativeAudioSourcesTest, RevokingOneGenerationDoesNotAffectAnother) {
   base::test::SingleThreadTaskEnvironment tasks;
   NativeAudioSources sources;
   const auto first = base::UnguessableToken::Create().ToString();
   const auto next = base::UnguessableToken::Create().ToString();
-  ASSERT_TRUE(sources.Register(first, 1));
-  ASSERT_TRUE(sources.Register(next, 1));
+  ASSERT_TRUE(sources.Register(first, 1, kMinAudioCapacity));
+  ASSERT_TRUE(sources.Register(next, 1, kMinAudioCapacity));
   auto* first_stream = sources.OpenStream(first, sources.Parameters(first),
                                           base::BindOnce(&DeleteStream));
   auto* next_stream = sources.OpenStream(next, sources.Parameters(next),
@@ -112,7 +137,7 @@ TEST(NativeAudioSourcesTest, SignalsRecordingNotOpeningAndEndsOnce) {
   for (bool start : {false, true}) {
     events.clear();
     const auto endpoint = base::UnguessableToken::Create().ToString();
-    ASSERT_TRUE(sources.Register(endpoint, 1,
+    ASSERT_TRUE(sources.Register(endpoint, 1, kMinAudioCapacity,
                                  {base::BindOnce(mark, &events, 'S'),
                                   base::BindOnce(mark, &events, 'E')}));
     auto* stream = sources.OpenStream(endpoint, sources.Parameters(endpoint),

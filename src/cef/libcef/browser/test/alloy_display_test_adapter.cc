@@ -128,7 +128,8 @@ class NumberedDisplay final : public DisplayProvider {
               << std::endl;
     audio_stream_ = info.owner.generation;
     ++audio_starts_;
-    CHECK(start->Started(2, 8));
+    // Not the default capacity: the guest maps the ring at this size.
+    CHECK(start->Started(2, 16));
   }
 
   void OnRefreshRequested(uint64_t id) override {

@@ -13,6 +13,7 @@
 #include "brave/alloy/guest/capture/guest_camera_host.h"
 #include "brave/alloy/guest/capture/guest_microphone_control.h"
 #include "brave/alloy/guest/capture/guest_microphone_ring.h"
+#include "brave/alloy/guest/capture/guest_playout_reference.h"
 #include "brave/alloy/guest/capture/native_audio_input.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
@@ -92,6 +93,11 @@ class GuestMicrophoneClientTest : public testing::Test {
                                std::move(completion)});
         return true;
       }
+      if (operation == guest::kPlayoutReferenceRingOperation) {
+        reference_rings.push_back({std::move(payload), std::move(fd),
+                                   std::move(completion)});
+        return true;
+      }
       if (operation == guest::kCameraFrameOperation ||
           operation == guest::kDisplayFrameOperation) {
         frame_operations.push_back(operation);
@@ -153,6 +159,25 @@ class GuestMicrophoneClientTest : public testing::Test {
     ASSERT_TRUE(provider->start);
   }
 
+  // The playout reference calls sent so far, by operation.
+  std::vector<std::string> ReferenceCalls() const {
+    std::vector<std::string> sent;
+    for (const auto& call : calls) {
+      if (call.operation.starts_with("playout-reference-")) {
+        sent.push_back(call.operation);
+      }
+    }
+    return sent;
+  }
+
+  static AudioWriteResult WriteReference(PlayoutReferenceFront& front,
+                                         int sequence) {
+    const std::vector<float> pcm(kMicrophonePacketFrames, sequence);
+    return front.Write(pcm.data(), pcm.size(),
+                       base::TimeTicks::Now() + base::Milliseconds(10 * sequence),
+                       0);
+  }
+
   AudioWriteResult Write(int sequence) {
     const std::vector<float> pcm(kMicrophonePacketFrames, sequence);
     return feed->WriteAudio(kOwner.generation, pcm.data(), pcm.size(),
@@ -188,6 +213,7 @@ class GuestMicrophoneClientTest : public testing::Test {
   };
   std::vector<FrameCall> frames;
   std::vector<FrameCall> audio_rings;
+  std::vector<FrameCall> reference_rings;
   std::vector<std::string> frame_operations;
   int mapped = 0;
   bool ready = false;
@@ -262,6 +288,114 @@ TEST_F(GuestMicrophoneClientTest, ClockCatalogAndRingPrecedeSamples) {
   EXPECT_EQ((std::vector<std::string>{"request", "request-ended", "start", "end",
                                       "unbound"}),
             provider->events);
+}
+
+// Phase 2C: a guest binding's playout reference travels over one sealed ring
+// of its own, sent once with the reference's channels; once the guest mapped
+// it each packet names one ring credit, marks come before the packets they
+// precede, and the receipt frees the slot.
+TEST_F(GuestMicrophoneClientTest, PlayoutReferenceSendsOneRingThenCreditedPackets) {
+  Bind();
+  auto front = PlayoutReferenceFront::Create(48000, 1);
+  ASSERT_TRUE(feed->SetPlayoutReference(front));
+  ASSERT_TRUE(feed->SetPlayoutReference(front));  // The same: nothing more.
+  ASSERT_EQ(1u, reference_rings.size());
+  const auto ring = UnpackDisplayAudioRing(reference_rings[0].payload);
+  ASSERT_TRUE(ring);
+  EXPECT_EQ(PlayoutReferenceOwner(1), ring->first);
+  EXPECT_EQ((AudioStartSettings{1, kPlayoutReferenceRingCapacity}), ring->second);
+  GuestMicrophoneReader guest_ring(PlayoutReferenceOwner(1), 1,
+                                   kPlayoutReferenceRingCapacity);
+  ASSERT_TRUE(guest_ring.Map(reference_rings[0].fd));
+  // Not mapped yet: the binding misses the write; the writer doesn't wait.
+  EXPECT_EQ(AudioWriteResult::kAccepted, WriteReference(*front, 1));
+  tasks.RunUntilIdle();
+  EXPECT_TRUE(ReferenceCalls().empty());
+  reference_rings[0].completion(ProviderResult::kOk, 0, {});
+  tasks.RunUntilIdle();
+  EXPECT_EQ(AudioWriteResult::kAccepted, WriteReference(*front, 2));
+  front->Reset();
+  EXPECT_EQ(AudioWriteResult::kAccepted, WriteReference(*front, 3));
+  tasks.RunUntilIdle();
+  EXPECT_EQ((std::vector<std::string>{kPlayoutReferenceMark, kPlayoutReferencePacket,
+                                      kPlayoutReferenceMark, kPlayoutReferencePacket}),
+            ReferenceCalls());
+  EXPECT_EQ(std::pair(uint64_t{1}, false),
+            UnpackPlayoutReferenceMark(calls[calls.size() - 4].payload));
+  EXPECT_EQ(std::pair(uint64_t{1}, true),
+            UnpackPlayoutReferenceMark(calls[calls.size() - 2].payload));
+  const auto credit = UnpackGuestMicrophoneCredit(calls[calls.size() - 3].payload);
+  ASSERT_TRUE(credit);
+  EXPECT_EQ(PlayoutReferenceOwner(1), credit->owner);
+  const auto limit = guest_ring.Snapshot();
+  ASSERT_TRUE(limit);
+  const guest::media::SessionClock clock(base::TimeTicks::Now());
+  const auto packet = guest_ring.Read(*credit, clock, *limit);
+  ASSERT_TRUE(packet);
+  EXPECT_EQ(2.0f, packet->planar_pcm[0]);
+  std::string receipt;
+  ASSERT_TRUE(PackGuestMicrophoneCredit(*credit, &receipt));
+  calls[calls.size() - 3].completion(ProviderResult::kOk, 0, receipt);
+  tasks.RunUntilIdle();
+}
+
+// Each attachment ends once: clearing it (the guest is told), the app's
+// release of the reference (told), Unbind() (the guest's unbind ends it) and
+// the view's end. No write reaches a retired attachment.
+TEST_F(GuestMicrophoneClientTest, PlayoutReferenceDetachesOnce) {
+  Bind();
+  auto first = PlayoutReferenceFront::Create(48000, 1);
+  ASSERT_TRUE(feed->SetPlayoutReference(first));
+  reference_rings[0].completion(ProviderResult::kOk, 0, {});
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(feed->SetPlayoutReference(nullptr));
+  ASSERT_TRUE(feed->SetPlayoutReference(nullptr));
+  EXPECT_EQ(AudioWriteResult::kFull, WriteReference(*first, 1));
+  tasks.RunUntilIdle();
+  EXPECT_EQ(std::vector<std::string>{kPlayoutReferenceDetach}, ReferenceCalls());
+  EXPECT_EQ(uint64_t{1}, UnpackPlayoutReferenceDetach(calls.back().payload));
+
+  auto second = PlayoutReferenceFront::Create(48000, 2);
+  ASSERT_TRUE(feed->SetPlayoutReference(second));
+  ASSERT_EQ(2u, reference_rings.size());
+  second->End();  // The app released it.
+  tasks.RunUntilIdle();
+  EXPECT_EQ((std::vector<std::string>{kPlayoutReferenceDetach,
+                                      kPlayoutReferenceDetach}),
+            ReferenceCalls());
+  EXPECT_EQ(uint64_t{2}, UnpackPlayoutReferenceDetach(calls.back().payload));
+
+  // A ring the guest refuses (no microphone binding there) detaches here.
+  auto refused = PlayoutReferenceFront::Create(48000, 1);
+  ASSERT_TRUE(feed->SetPlayoutReference(refused));
+  reference_rings.back().completion(ProviderResult::kFailed, 0, {});
+  tasks.RunUntilIdle();
+  EXPECT_EQ(AudioWriteResult::kFull, WriteReference(*refused, 1));
+
+  auto third = PlayoutReferenceFront::Create(48000, 1);
+  ASSERT_TRUE(feed->SetPlayoutReference(third));
+  reference_rings.back().completion(ProviderResult::kOk, 0, {});
+  tasks.RunUntilIdle();
+  feed->Unbind();
+  EXPECT_EQ(AudioWriteResult::kFull, WriteReference(*third, 1));
+  EXPECT_FALSE(feed->SetPlayoutReference(third));
+  tasks.RunUntilIdle();
+  EXPECT_EQ((std::vector<std::string>{kPlayoutReferenceDetach,
+                                      kPlayoutReferenceDetach}),
+            ReferenceCalls());
+}
+
+TEST_F(GuestMicrophoneClientTest, PlayoutReferenceEndsWithTheView) {
+  Bind();
+  auto front = PlayoutReferenceFront::Create(48000, 1);
+  ASSERT_TRUE(feed->SetPlayoutReference(front));
+  reference_rings[0].completion(ProviderResult::kOk, 0, {});
+  tasks.RunUntilIdle();
+  sink->ViewEnded(guest::ViewEnd::kClosed);
+  tasks.RunUntilIdle();
+  EXPECT_EQ(AudioWriteResult::kFull, WriteReference(*front, 1));
+  tasks.RunUntilIdle();
+  EXPECT_TRUE(ReferenceCalls().empty());
 }
 
 // v3 section 3, row 4: an answered request still ends exactly once, also

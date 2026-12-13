@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <vector>
 
@@ -21,15 +22,18 @@ namespace alloy::capture {
 
 // The app-facing half of a playout reference (v3 section 5): Write and Reset
 // are callable from any thread and never wait. A write is cut into 10 ms
-// packets under a lock (WritePlayoutPackets) against a mirror of the
-// consumer's free slots, and its packets are posted, in write order, to the
-// consumer's sequence. Until a consumer attaches there are no free slots, so
-// whole-packet writes are FULL (a guest view's reference is only stored until
-// phase 2C).
+// packets under a lock (WritePlayoutPackets) and fanned out, in write order,
+// to every attached consumer on its own sequence: the regular views' sink
+// and one ring per guest binding. Each consumer has its own free-slot
+// mirror; one that can't take a write misses it (a gap) and gets a
+// discontinuity before its next packets, so a slow consumer never holds up
+// the writer or the others. The write's result is the front's own: FULL
+// only while no consumer is attached.
 class PlayoutReferenceFront
     : public base::RefCountedThreadSafe<PlayoutReferenceFront> {
  public:
   using Deliver = base::RepeatingCallback<void(PlayoutDelivery)>;
+  using ConsumerId = uint64_t;
 
   // Null unless |sample_rate| is 48000 and |channels| 1 or 2.
   static scoped_refptr<PlayoutReferenceFront> Create(int sample_rate,
@@ -45,29 +49,44 @@ class PlayoutReferenceFront
                          base::TimeTicks audible,
                          uint32_t flags);
   // Any thread: frames short of a packet are dropped; a new timeline starts
-  // and the consumer gets a restart, in order with the packets.
+  // and every consumer gets a restart, in order with the packets.
   void Reset();
-  // Once: |deliver| runs on |sequence| with each accepted write's packets.
-  // False when a consumer is already attached or the front ended.
-  bool Attach(scoped_refptr<base::SequencedTaskRunner> sequence,
-              Deliver deliver);
+  // A consumer: |deliver| runs on |sequence| with what it takes of each
+  // write; |ended| runs there once if the front ends while it is attached.
+  // It starts with no free slots. 0 when the front ended or an argument is
+  // missing.
+  ConsumerId Attach(scoped_refptr<base::SequencedTaskRunner> sequence,
+                    Deliver deliver,
+                    base::OnceClosure ended = {});
+  // Nothing more is posted to |consumer|; idempotent.
+  void Detach(ConsumerId consumer);
   // The consumer's sequence: slots it can take again.
-  void AddFreeSlots(size_t slots);
-  // Later writes are ENDED; nothing more is delivered.
+  void AddFreeSlots(ConsumerId consumer, size_t slots);
+  // Later writes are ENDED; nothing more is delivered, and each attached
+  // consumer's |ended| runs.
   void End();
   bool ended() const;
+  // Writes |consumer| missed (tests and receipts).
+  uint64_t missed(ConsumerId consumer) const;
 
  private:
   friend class base::RefCountedThreadSafe<PlayoutReferenceFront>;
+  struct Consumer {
+    scoped_refptr<base::SequencedTaskRunner> sequence;
+    Deliver deliver;
+    base::OnceClosure ended;
+    size_t free = 0;
+    bool gap = false;
+    uint64_t missed = 0;
+  };
   explicit PlayoutReferenceFront(int channels);
   ~PlayoutReferenceFront();
 
   const int channels_;
   mutable base::Lock lock_;
   std::optional<AudioPacketizer> packetizer_ GUARDED_BY(lock_);
-  scoped_refptr<base::SequencedTaskRunner> sequence_ GUARDED_BY(lock_);
-  Deliver deliver_ GUARDED_BY(lock_);
-  size_t free_ GUARDED_BY(lock_) = 0;
+  std::map<ConsumerId, Consumer> consumers_ GUARDED_BY(lock_);
+  ConsumerId next_consumer_ GUARDED_BY(lock_) = 0;
   bool ended_ GUARDED_BY(lock_) = false;
 };
 

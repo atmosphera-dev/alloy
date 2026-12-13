@@ -31,56 +31,99 @@ AudioWriteResult PlayoutReferenceFront::Write(const float* interleaved,
   if (ended_) {
     return AudioWriteResult::kEnded;
   }
+  // The front itself holds nothing back: any whole write fits once a
+  // consumer is attached.
+  const size_t room =
+      consumers_.empty() ? 0 : kMaxAudioWriteFrames / kAudioPacketFrames + 1;
   PlayoutDelivery delivery;
   const auto result = WritePlayoutPackets(packetizer_, channels_, interleaved,
-                                          frames, audible, flags, free_,
+                                          frames, audible, flags, room,
                                           &delivery);
-  free_ -= delivery.packets.size();
-  if (!delivery.packets.empty()) {
+  if (delivery.packets.empty()) {
+    return result;
+  }
+  for (auto& [id, consumer] : consumers_) {
+    if (consumer.free < delivery.packets.size()) {
+      // This consumer misses the write; the others don't wait for it.
+      consumer.gap = true;
+      ++consumer.missed;
+      continue;
+    }
+    consumer.free -= delivery.packets.size();
+    PlayoutDelivery copy{false,
+                         delivery.discontinuity || std::exchange(consumer.gap,
+                                                                 false),
+                         delivery.packets};
     // Posted under the lock, so concurrent writers' packets keep their order.
-    sequence_->PostTask(FROM_HERE,
-                        base::BindOnce(deliver_, std::move(delivery)));
+    consumer.sequence->PostTask(
+        FROM_HERE, base::BindOnce(consumer.deliver, std::move(copy)));
   }
   return result;
 }
 
 void PlayoutReferenceFront::Reset() {
   base::AutoLock lock(lock_);
-  if (!ended_) {
-    packetizer_.emplace(channels_);
-    if (sequence_) {
-      sequence_->PostTask(FROM_HERE, base::BindOnce(deliver_, PlayoutDelivery{
-                                                                  .restart = true}));
-    }
+  if (ended_) {
+    return;
+  }
+  packetizer_.emplace(channels_);
+  for (auto& [id, consumer] : consumers_) {
+    consumer.sequence->PostTask(
+        FROM_HERE,
+        base::BindOnce(consumer.deliver, PlayoutDelivery{.restart = true}));
   }
 }
 
-bool PlayoutReferenceFront::Attach(
+PlayoutReferenceFront::ConsumerId PlayoutReferenceFront::Attach(
     scoped_refptr<base::SequencedTaskRunner> sequence,
-    Deliver deliver) {
+    Deliver deliver,
+    base::OnceClosure ended) {
   base::AutoLock lock(lock_);
-  if (ended_ || sequence_ || !sequence || !deliver) {
-    return false;
+  if (ended_ || !sequence || !deliver) {
+    return 0;
   }
-  sequence_ = std::move(sequence);
-  deliver_ = std::move(deliver);
-  return true;
+  const ConsumerId id = ++next_consumer_;
+  consumers_.emplace(id, Consumer{std::move(sequence), std::move(deliver),
+                                  std::move(ended)});
+  return id;
 }
 
-void PlayoutReferenceFront::AddFreeSlots(size_t slots) {
+void PlayoutReferenceFront::Detach(ConsumerId consumer) {
   base::AutoLock lock(lock_);
-  DCHECK(sequence_ && sequence_->RunsTasksInCurrentSequence());
-  free_ += slots;
+  consumers_.erase(consumer);
+}
+
+void PlayoutReferenceFront::AddFreeSlots(ConsumerId consumer, size_t slots) {
+  base::AutoLock lock(lock_);
+  const auto found = consumers_.find(consumer);
+  if (found != consumers_.end()) {
+    DCHECK(found->second.sequence->RunsTasksInCurrentSequence());
+    found->second.free += slots;
+  }
 }
 
 void PlayoutReferenceFront::End() {
   base::AutoLock lock(lock_);
-  ended_ = true;
+  if (std::exchange(ended_, true)) {
+    return;
+  }
+  for (auto& [id, consumer] : consumers_) {
+    if (consumer.ended) {
+      consumer.sequence->PostTask(FROM_HERE, std::move(consumer.ended));
+    }
+  }
+  consumers_.clear();
 }
 
 bool PlayoutReferenceFront::ended() const {
   base::AutoLock lock(lock_);
   return ended_;
+}
+
+uint64_t PlayoutReferenceFront::missed(ConsumerId consumer) const {
+  base::AutoLock lock(lock_);
+  const auto found = consumers_.find(consumer);
+  return found == consumers_.end() ? 0 : found->second.missed;
 }
 
 }  // namespace alloy::capture

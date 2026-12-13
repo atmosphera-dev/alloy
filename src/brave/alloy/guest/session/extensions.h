@@ -19,21 +19,31 @@ inline constexpr char kMicrophoneRingOperation[] = "microphone-ring";
 inline constexpr char kCameraFrameOperation[] = "camera-frame";
 inline constexpr char kDisplayFrameOperation[] = "display-frame";
 inline constexpr char kDisplayAudioRingOperation[] = "display-audio-ring";
+// A binding's playout reference (v3 section 5): its sealed ring, its
+// packets, its marks and its detach.
+inline constexpr char kPlayoutReferenceRingOperation[] = "playout-reference-ring";
+inline constexpr char kPlayoutReferencePacketOperation[] =
+    "playout-reference-packet";
+inline constexpr char kPlayoutReferenceMarkOperation[] = "playout-reference-mark";
+inline constexpr char kPlayoutReferenceDetachOperation[] =
+    "playout-reference-detach";
 // Capture calls paired with exactly one app FD on the resource lane: the
-// microphone's or a display audio stream's sealed ring, or one sealed camera
-// or display slot per submitted frame.
+// microphone's, a display audio stream's or a playout reference's sealed
+// ring, or one sealed camera or display slot per submitted frame.
 inline bool IsCaptureResource(Feature feature, std::string_view operation) {
   return feature == Feature::kCapture &&
          (operation == kMicrophoneRingOperation ||
           operation == kCameraFrameOperation ||
           operation == kDisplayFrameOperation ||
-          operation == kDisplayAudioRingOperation);
+          operation == kDisplayAudioRingOperation ||
+          operation == kPlayoutReferenceRingOperation);
 }
 // These calls publish an exact interaction receipt if they reach native
 // arbitration. Calls refused before admission still complete by reply alone.
 // The capture binding's calls (Note (6)): the bind's clock, the catalogs, the
-// display bind, unbind and revoke. They belong to the view's binding, not to
-// a document.
+// display bind, unbind, revoke and the playout reference's calls (its ring
+// is the only view-scoped resource). They belong to the view's binding, not
+// to a document.
 inline constexpr char kCaptureClockOperation[] = "capture-clock";
 inline constexpr char kMicrophoneCatalogOperation[] = "microphone-catalog";
 inline constexpr char kCameraCatalogOperation[] = "camera-catalog";
@@ -50,7 +60,11 @@ inline bool IsViewScopedCall(Feature feature, std::string_view operation) {
           operation == kCameraCatalogOperation ||
           operation == kDisplayBindOperation ||
           operation == kCaptureUnbindOperation ||
-          operation == kCaptureRevokeOperation);
+          operation == kCaptureRevokeOperation ||
+          operation == kPlayoutReferenceRingOperation ||
+          operation == kPlayoutReferencePacketOperation ||
+          operation == kPlayoutReferenceMarkOperation ||
+          operation == kPlayoutReferenceDetachOperation);
 }
 inline bool HasInteractionReceipt(Feature feature, std::string_view operation) {
   return (feature == Feature::kStream && (operation == "input" ||

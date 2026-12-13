@@ -12,6 +12,7 @@
 #include "brave/alloy/guest/capture/guest_display_control.h"
 #include "brave/alloy/guest/capture/guest_microphone_control.h"
 #include "brave/alloy/guest/capture/guest_microphone_ring.h"
+#include "brave/alloy/guest/capture/guest_playout_reference.h"
 #include "brave/alloy/guest/capture/video_stream_front.h"
 
 namespace alloy::capture {
@@ -82,6 +83,15 @@ class Client final : public guest::ExtensionSink,
   void Wait() override {}  // The app sequence may be closing this view itself.
 
  private:
+  struct ReferenceAttachment {
+    uint64_t serial;
+    scoped_refptr<PlayoutReferenceFront> front;
+    PlayoutReferenceFront::ConsumerId consumer;
+    std::unique_ptr<GuestMicrophoneRing> ring;
+    bool mapped = false;
+    // A packet couldn't be committed: a discontinuity before the next one.
+    bool discontinuity = false;
+  };
   struct MicrophoneStream {
     MicrophoneStreamInfo info;
     scoped_refptr<AudioStreamStart> start;
@@ -183,6 +193,7 @@ class Client final : public guest::ExtensionSink,
     if (retired_.exchange(true)) {
       return;
     }
+    DetachReference(/*tell_guest=*/false);
     const bool sent = SendUnbind();
     OnRetired(CaptureEndReason::kDisconnected);
     if (!sent) {
@@ -1063,9 +1074,167 @@ class Client final : public guest::ExtensionSink,
 
   void Unbind() override {
     if (!retired_ && !unbinding_.exchange(true)) {
+      // The guest's unbind ends its side of the reference.
+      DetachReference(/*tell_guest=*/false);
       // Unsent only while the session closes: the view's ending follows.
       SendUnbind();
       EndFronts();
+    }
+  }
+
+  // ---- The binding's playout reference (v3 section 5, phase 2C). One
+  // sealed ring per attachment, sent once; the front fans its writes out to
+  // this binding's consumer on this sequence.
+  bool SetPlayoutReference(scoped_refptr<PlayoutReferenceFront> front) override {
+    if (!Sending() || !clock_) {
+      return false;
+    }
+    if (reference_ && reference_->front == front) {
+      return true;
+    }
+    DetachReference(/*tell_guest=*/true);
+    if (!front) {
+      return true;
+    }
+    const uint64_t serial = ++reference_serial_;
+    auto ring =
+        std::make_unique<GuestMicrophoneRing>(PlayoutReferenceOwner(serial), *clock_);
+    std::string payload;
+    if (!ring->Configure(front->channels(), kPlayoutReferenceRingCapacity) ||
+        !PackDisplayAudioRing(PlayoutReferenceOwner(serial),
+                              {front->channels(), kPlayoutReferenceRingCapacity},
+                              &payload)) {
+      return false;
+    }
+    const auto consumer = front->Attach(
+        runner_,
+        base::BindRepeating(&Client::OnReferenceDelivery, weak_from_this(), serial),
+        base::BindOnce(&Client::OnReferenceEnded, weak_from_this(), serial));
+    if (!consumer) {
+      return false;  // The app already released the reference.
+    }
+    auto fd = ring->DuplicateRing();
+    reference_.emplace(ReferenceAttachment{serial, front, consumer, std::move(ring)});
+    if (!endpoint_.capture_resource(guest::kPlayoutReferenceRingOperation,
+            std::move(payload), std::move(fd),
+            [weak = weak_from_this(), serial](ProviderResult status, uint64_t,
+                                              std::string) {
+              if (auto self = weak.lock()) {
+                self->Post(&Client::OnReferenceRing, serial,
+                           status == ProviderResult::kOk);
+              }
+            })) {
+      DetachReference(/*tell_guest=*/false);
+      return false;
+    }
+    return true;
+  }
+
+  static void OnReferenceDelivery(std::weak_ptr<Client> weak, uint64_t serial,
+                                  PlayoutDelivery delivery) {
+    if (auto self = weak.lock()) self->DeliverReference(serial, std::move(delivery));
+  }
+  static void OnReferenceEnded(std::weak_ptr<Client> weak, uint64_t serial) {
+    if (auto self = weak.lock()) self->ReferenceEnded(serial);
+  }
+
+  ReferenceAttachment* FindReference(uint64_t serial) {
+    return reference_ && reference_->serial == serial ? &*reference_ : nullptr;
+  }
+
+  // The guest mapped the ring: the consumer can take its slots. A refused
+  // ring (no microphone binding in the guest) detaches here only.
+  void OnReferenceRing(uint64_t serial, bool mapped) {
+    auto* reference = FindReference(serial);
+    if (!reference) {
+      return;
+    }
+    if (!mapped) {
+      DetachReference(/*tell_guest=*/false);
+      return;
+    }
+    reference->mapped = true;
+    reference->front->AddFreeSlots(reference->consumer, reference->ring->FreeSlots());
+  }
+
+  // Marks go first, then each packet names its ring credit. Deliveries for a
+  // detached attachment are dropped: no write reaches a retired binding.
+  void DeliverReference(uint64_t serial, PlayoutDelivery delivery) {
+    auto* reference = FindReference(serial);
+    if (!Sending() || !reference) {
+      return;
+    }
+    if (delivery.restart) {
+      SendReferenceMark(serial, /*restart=*/true);
+    }
+    if (delivery.packets.empty()) {
+      return;
+    }
+    if (std::exchange(reference->discontinuity, false) || delivery.discontinuity) {
+      SendReferenceMark(serial, /*restart=*/false);
+    }
+    for (auto& packet : delivery.packets) {
+      const auto credit = reference->ring->Write(std::move(packet));
+      std::string payload;
+      if (!credit || !PackGuestMicrophoneCredit(*credit, &payload)) {
+        reference->discontinuity = true;  // Missed: a gap before the next.
+        continue;
+      }
+      endpoint_.call(Feature::kCapture, kPlayoutReferencePacket, std::move(payload),
+          [weak = weak_from_this(), serial, expected = *credit](
+              ProviderResult result, uint64_t, std::string response) {
+            if (auto self = weak.lock()) {
+              self->Post(&Client::ReleaseReference, serial, expected, result,
+                         std::move(response));
+            }
+          });
+    }
+  }
+
+  void SendReferenceMark(uint64_t serial, bool restart) {
+    std::string payload;
+    if (PackPlayoutReferenceMark(serial, restart, &payload)) {
+      endpoint_.call(Feature::kCapture, kPlayoutReferenceMark, std::move(payload), {});
+    }
+  }
+
+  void ReleaseReference(uint64_t serial, GuestMicrophoneCredit expected,
+                        ProviderResult result, std::string response) {
+    auto* reference = FindReference(serial);
+    const auto returned = UnpackGuestMicrophoneCredit(response);
+    if (reference && result == ProviderResult::kOk && returned &&
+        returned->owner == expected.owner && returned->index == expected.index) {
+      const size_t before = reference->ring->FreeSlots();
+      reference->ring->Release(*returned);
+      if (reference->ring->FreeSlots() > before) {
+        reference->front->AddFreeSlots(reference->consumer,
+                                       reference->ring->FreeSlots() - before);
+      }
+    }
+  }
+
+  // The app released the reference: the guest goes back to none.
+  void ReferenceEnded(uint64_t serial) {
+    if (FindReference(serial)) {
+      DetachReference(/*tell_guest=*/true);
+    }
+  }
+
+  // Each attachment ends once: SetPlayoutReference(null or another), the
+  // reference's release, Unbind() or the view's end.
+  void DetachReference(bool tell_guest) {
+    if (!reference_) {
+      return;
+    }
+    auto reference = std::move(*reference_);
+    reference_.reset();
+    reference.front->Detach(reference.consumer);
+    reference.ring->Retire();
+    std::string payload;
+    if (tell_guest && Sending() &&
+        PackPlayoutReferenceDetach(reference.serial, &payload)) {
+      endpoint_.call(Feature::kCapture, kPlayoutReferenceDetach, std::move(payload),
+                     {});
     }
   }
 
@@ -1094,6 +1263,7 @@ class Client final : public guest::ExtensionSink,
 
   // The view retired: the session already dropped its sink.
   void OnViewGone(CaptureEndReason reason) {
+    DetachReference(/*tell_guest=*/false);
     Released();
     OnRetired(reason);
   }
@@ -1171,6 +1341,8 @@ class Client final : public guest::ExtensionSink,
   std::map<uint64_t, std::pair<Owner, std::weak_ptr<DisplayConsent>>> display_requests_;
   std::map<uint64_t, DisplayStream> display_streams_;
   bool display_unbound_ = false;
+  std::optional<ReferenceAttachment> reference_;
+  uint64_t reference_serial_ = 0;
 };
 
 }  // namespace

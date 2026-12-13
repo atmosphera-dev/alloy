@@ -233,9 +233,10 @@ class RequestImpl final : public AlloyCaptureRequest {
 
 // ---------------------------------------------------------------------------
 // The playout reference (v3 section 5). Its front takes the app's writes
-// from any thread. In regular views, a UI-side sink owns the internal
-// reference that feeds the AudioService, created the first time a regular
-// binding sets the reference; guest views only store it until phase 2C.
+// from any thread and fans them out to its consumers: in regular views, a
+// UI-side sink that owns the internal reference feeding the AudioService,
+// created the first time a regular binding sets the reference; in guest
+// views, each binding's ring (GuestCaptureFeed::SetPlayoutReference).
 
 struct RegularPlayoutSink {
   scoped_refptr<capture::PlayoutReference> reference;
@@ -291,6 +292,10 @@ class PlayoutReferenceImpl final : public AlloyPlayoutReference {
   }
   void Reset() override { front_->Reset(); }
 
+  const scoped_refptr<capture::PlayoutReferenceFront>& front() const {
+    return front_;
+  }
+
   // UI: the internal reference of regular views, created at first use.
   scoped_refptr<capture::PlayoutReference> RegularReference() {
     CEF_REQUIRE_UIT();
@@ -300,14 +305,17 @@ class PlayoutReferenceImpl final : public AlloyPlayoutReference {
     }
     auto reference = capture::PlayoutReference::Create(
         front_->channels(), capture::CreateBrowserPlayoutReferenceTransport());
-    if (!reference ||
-        !front_->Attach(content::GetUIThreadTaskRunner({}),
-                        base::BindRepeating(&DeliverToRegularSink, serial_))) {
+    const auto consumer =
+        reference ? front_->Attach(content::GetUIThreadTaskRunner({}),
+                                   base::BindRepeating(&DeliverToRegularSink,
+                                                       serial_))
+                  : 0;
+    if (!consumer) {
       return nullptr;
     }
     reference->ObserveFreed(base::BindRepeating(
-        &capture::PlayoutReferenceFront::AddFreeSlots, front_, 1u));
-    front_->AddFreeSlots(reference->FreeSlots());
+        &capture::PlayoutReferenceFront::AddFreeSlots, front_, consumer, 1u));
+    front_->AddFreeSlots(consumer, reference->FreeSlots());
     sinks.emplace(serial_, RegularPlayoutSink{reference});
     sink_created_ = true;
     return reference;
@@ -1087,14 +1095,15 @@ class GuestBackend final : public Backend {
         document, kinds));
   }
   void SetPlayoutReference(CefRefPtr<PlayoutReferenceImpl> reference) override {
-    // Guest views store the reference until phase 2C (v3 section 5).
-    runner_->PostTask(
-        FROM_HERE, base::BindOnce(
-                       [](scoped_refptr<GuestBackend> self,
-                          CefRefPtr<PlayoutReferenceImpl> reference) {
-                         self->reference_ = std::move(reference);
-                       },
-                       base::WrapRefCounted(this), std::move(reference)));
+    // The binding holds the front only: the app's release of the reference
+    // ends it, and its ring detaches (v3 section 5).
+    Run(base::BindOnce(
+        [](scoped_refptr<capture::PlayoutReferenceFront> front,
+           capture::GuestCaptureFeed& feed) {
+          feed.SetPlayoutReference(std::move(front));
+        },
+        reference ? reference->front()
+                  : scoped_refptr<capture::PlayoutReferenceFront>()));
   }
 
  private:
@@ -1114,7 +1123,6 @@ class GuestBackend final : public Backend {
   const scoped_refptr<capture::CaptureBindingRunner> runner_;
   // The runner only.
   capture::GuestFeedQueue queue_;
-  CefRefPtr<PlayoutReferenceImpl> reference_;
 };
 
 // ---------------------------------------------------------------------------

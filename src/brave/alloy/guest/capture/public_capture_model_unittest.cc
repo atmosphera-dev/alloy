@@ -168,6 +168,9 @@ class RecordingFeed final : public GuestCaptureFeed {
   }
   void Unbind() override {}
   bool RevokeGrants(uint64_t, uint32_t) override { return false; }
+  bool SetPlayoutReference(scoped_refptr<PlayoutReferenceFront>) override {
+    return false;
+  }
 
  private:
   raw_ptr<std::vector<uint64_t>> log_;

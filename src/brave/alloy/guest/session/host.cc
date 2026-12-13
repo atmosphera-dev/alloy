@@ -21,6 +21,9 @@
 #include "brave/alloy/guest/capture/guest_display_host.h"
 #include "brave/alloy/guest/capture/guest_microphone_control.h"
 #include "brave/alloy/guest/capture/guest_microphone_host.h"
+#include "brave/alloy/guest/capture/guest_playout_reference.h"
+#include "brave/alloy/guest/capture/browser_microphone_transport.h"
+#include "brave/alloy/guest/capture/playout_reference.h"
 
 #include "base/alloy/buildflags.h"
 #if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
@@ -256,6 +259,15 @@ class NativeView final : public CefClient,
       ok = display_->Stop(payload);
     } else if (operation == capture::kDisplayDeviceError && display_ && !closing_) {
       ok = display_->DeviceError(payload);
+    } else if (operation == capture::kPlayoutReferencePacket && reference_host_ &&
+               !closing_) {
+      // The receipt is the credit: the ring slot was copied.
+      ok = reference_host_->Packet(payload, &response);
+    } else if (operation == capture::kPlayoutReferenceMark && reference_host_ &&
+               !closing_) {
+      ok = reference_host_->Mark(payload);
+    } else if (operation == capture::kPlayoutReferenceDetach && reference_host_) {
+      ok = reference_host_->Detach(payload);
     } else if (operation == capture::kDisplayAudioPacket && display_ && !closing_) {
       // The receipt is the credit: the ring slot was copied.
       auto display = display_;
@@ -278,6 +290,12 @@ class NativeView final : public CefClient,
       // The app's Started answer for a display audio stream, with its ring.
       auto display = display_;
       const bool ok = display->AudioRing(payload, fd);
+      reply(ok ? ProviderResult::kOk : ProviderResult::kFailed, {});
+      return;
+    }
+    if (operation == kPlayoutReferenceRingOperation && !closing_) {
+      // The binding's playout reference (v3 section 5), with its ring.
+      const bool ok = ReferenceHost().Attach(payload, fd);
       reply(ok ? ProviderResult::kOk : ProviderResult::kFailed, {});
       return;
     }
@@ -707,6 +725,27 @@ class NativeView final : public CefClient,
         std::move(sinks), DeviceRequestForwarder());
     capture_binding_ = capture_broker_->Bind(capture_provider_);
   }
+  // The binding's playout reference feeds the view's AudioService; the
+  // view's microphone binding listens to it (v3 section 5).
+  capture::GuestPlayoutReferenceHost& ReferenceHost() {
+    if (!reference_host_) {
+      auto weak = weak_.GetWeakPtr();
+      reference_host_ = std::make_unique<capture::GuestPlayoutReferenceHost>(
+          capture_clock_,
+          capture::GuestPlayoutReferenceHost::Hooks{
+              [](int channels) {
+                return capture::PlayoutReference::Create(
+                    channels, capture::CreateBrowserPlayoutReferenceTransport());
+              },
+              [weak](scoped_refptr<capture::PlayoutReference> reference) {
+                return weak && weak->capture_broker_ && weak->capture_provider_ &&
+                       !weak->capture_binding_.is_empty() &&
+                       weak->capture_broker_->SetPlayoutReference(
+                           weak->capture_binding_, std::move(reference));
+              }});
+    }
+    return *reference_host_;
+  }
   // One app camera binding per view, on the same capture owner and referee
   // as the microphone. The broker holds the host until it is unbound. Once
   // bound, a catalog replaces the whole camera list (v3 section 2, row 4).
@@ -819,6 +858,7 @@ class NativeView final : public CefClient,
   // A later catalog or display bind starts a new binding. |answer| runs once
   // every kind bound here sent its "-unbound" event.
   void UnbindCapture(base::OnceClosure answer) {
+    if (reference_host_) reference_host_->Retire();
     if (!capture_broker_ || closing_ || !web_contents()) {
       std::move(answer).Run();
       return;
@@ -837,6 +877,7 @@ class NativeView final : public CefClient,
     display_.reset();
   }
   void CloseCapture() {
+    if (reference_host_) reference_host_->Retire();
     unbind_answers_.Flush();
     if (capture_broker_) capture_broker_->Close();
     capture_broker_.reset();
@@ -925,6 +966,7 @@ class NativeView final : public CefClient,
   std::shared_ptr<capture::GuestCameraHost> camera_;
   std::shared_ptr<capture::GuestDeviceRequests> device_requests_;
   std::shared_ptr<capture::GuestDisplayHost> display_;
+  std::unique_ptr<capture::GuestPlayoutReferenceHost> reference_host_;
   // The app's unbinds, answered after their kinds' "-unbound" events.
   capture::CaptureUnbindAnswers unbind_answers_;
   std::unique_ptr<accessibility::Connector> accessibility_;

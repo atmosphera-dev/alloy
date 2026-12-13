@@ -51,10 +51,12 @@ void Providers::Invoke(Feature feature, Owner owner, const std::string& operatio
   if (!reply)
     return;
   const bool release = operation == "@release";
-  // A binding-level call belongs to the view, not to a document. It is a
-  // plain call; it never pairs with a delivery check or a resource.
-  const bool view_scoped = !check && !resource.is_valid() &&
-                           IsViewScopedCall(feature, operation);
+  // A binding-level call belongs to the view, not to a document. It never
+  // pairs with a delivery check; only a view-scoped capture resource (the
+  // playout reference's ring) pairs with a resource.
+  const bool view_scoped =
+      !check && IsViewScopedCall(feature, operation) &&
+      (!resource.is_valid() || IsCaptureResource(feature, operation));
   const bool admitted_owner = release || (view_scoped ? lives_(owner.view) : owns_(owner));
   if (closed_ || !admitted_ || !owner.request || !admitted_owner) {
     reply(check && admitted_ && !closed_ ? ProviderResult::kRetired : ProviderResult::kCancelled, {});

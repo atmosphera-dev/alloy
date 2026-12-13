@@ -17,23 +17,33 @@ namespace alloy::capture {
 namespace {
 using enum AudioWriteResult;
 
+// One consumer's deliveries, as "restart", "discontinuity" and packets.
+struct ConsumerLog {
+  PlayoutReferenceFront::Deliver Deliver() {
+    return base::BindLambdaForTesting([this](PlayoutDelivery delivery) {
+      if (delivery.restart) {
+        events.push_back("restart");
+      }
+      if (delivery.discontinuity) {
+        events.push_back("discontinuity");
+      }
+      for (auto& packet : delivery.packets) {
+        events.push_back("packet");
+        packets.push_back(std::move(packet));
+      }
+    });
+  }
+  std::vector<MicrophonePacket> packets;
+  std::vector<std::string> events;
+  int ended = 0;
+};
+
 class PlayoutReferenceFrontTest : public testing::Test {
  protected:
-  bool Attach(PlayoutReferenceFront& front) {
-    return front.Attach(
-        tasks_.GetMainThreadTaskRunner(),
-        base::BindLambdaForTesting([this](PlayoutDelivery delivery) {
-          if (delivery.restart) {
-            events_.push_back("restart");
-          }
-          if (delivery.discontinuity) {
-            events_.push_back("discontinuity");
-          }
-          for (auto& packet : delivery.packets) {
-            delivered_.push_back(std::move(packet));
-            events_.push_back("packet");
-          }
-        }));
+  PlayoutReferenceFront::ConsumerId Attach(PlayoutReferenceFront& front,
+                                           ConsumerLog& log) {
+    return front.Attach(tasks_.GetMainThreadTaskRunner(), log.Deliver(),
+                        base::BindLambdaForTesting([&log] { ++log.ended; }));
   }
 
   // Mono frames numbered from |first|, heard |first| frames after kStart.
@@ -52,8 +62,6 @@ class PlayoutReferenceFrontTest : public testing::Test {
 
   static constexpr base::TimeTicks kStart = base::TimeTicks() + base::Seconds(2);
   base::test::TaskEnvironment tasks_;
-  std::vector<MicrophonePacket> delivered_;
-  std::vector<std::string> events_;
 };
 
 // v3 section 5: only 48 kHz with 1 or 2 channels makes a reference.
@@ -65,35 +73,81 @@ TEST_F(PlayoutReferenceFrontTest, CreateTakes48kHzMonoOrStereo) {
   EXPECT_EQ(2, PlayoutReferenceFront::Create(48000, 2)->channels());
 }
 
-// Without a consumer whole packets have no room (FULL); once attached the
-// consumer's free slots bound the writes, and packets reach its sequence in
-// a later task, in write order, timed by when they're heard.
+// Without a consumer whole packets have no room (FULL). Once one is
+// attached the write's result is the front's own (ACCEPTED); the consumer
+// takes what fits its free slots, in a later task, in write order, timed by
+// when it's heard, and a write it missed puts a discontinuity before its
+// next packets.
 TEST_F(PlayoutReferenceFrontTest, WritesNeedAConsumerAndItsFreeSlots) {
   auto front = PlayoutReferenceFront::Create(48000, 1);
+  ConsumerLog log;
   EXPECT_EQ(kFull, Write(*front, 0, 480));
-  ASSERT_TRUE(Attach(*front));
-  EXPECT_FALSE(Attach(*front));
-  EXPECT_EQ(kFull, Write(*front, 480, 480));
-  front->AddFreeSlots(2);
+  const auto consumer = Attach(*front, log);
+  ASSERT_NE(0u, consumer);
+  EXPECT_EQ(kAccepted, Write(*front, 480, 480));
+  EXPECT_EQ(1u, front->missed(consumer));
+  front->AddFreeSlots(consumer, 2);
   EXPECT_EQ(kAccepted, Write(*front, 960, 720));
   EXPECT_EQ(kAccepted, Write(*front, 1680, 240));
-  EXPECT_EQ(kFull, Write(*front, 1920, 480));
-  EXPECT_TRUE(delivered_.empty());
+  EXPECT_EQ(kAccepted, Write(*front, 1920, 480));
+  EXPECT_TRUE(log.packets.empty());
   tasks_.RunUntilIdle();
-  ASSERT_EQ(2u, delivered_.size());
-  EXPECT_EQ(960.0f, delivered_[0].planar_pcm[0]);
-  EXPECT_EQ(1440.0f, delivered_[1].planar_pcm[0]);
-  EXPECT_EQ(kStart + base::Milliseconds(20), delivered_[0].first_sample);
-  front->AddFreeSlots(1);
+  ASSERT_EQ(2u, log.packets.size());
+  EXPECT_EQ(960.0f, log.packets[0].planar_pcm[0]);
+  EXPECT_EQ(1440.0f, log.packets[1].planar_pcm[0]);
+  EXPECT_EQ(kStart + base::Milliseconds(20), log.packets[0].first_sample);
+  front->AddFreeSlots(consumer, 1);
   EXPECT_EQ(kAccepted, Write(*front, 2400, 480));
+  tasks_.RunUntilIdle();
+  EXPECT_EQ((std::vector<std::string>{"discontinuity", "packet", "packet",
+                                      "discontinuity", "packet"}),
+            log.events);
+  EXPECT_EQ(2u, front->missed(consumer));
+}
+
+// Phase 2C fan-out: every consumer gets each write it has room for; a full
+// one misses it without holding up the writer or the others, and a detached
+// one gets nothing more.
+TEST_F(PlayoutReferenceFrontTest, FansOutToEveryConsumer) {
+  auto front = PlayoutReferenceFront::Create(48000, 1);
+  ConsumerLog fast, slow;
+  const auto a = Attach(*front, fast);
+  const auto b = Attach(*front, slow);
+  ASSERT_NE(a, b);
+  front->AddFreeSlots(a, 8);
+  front->AddFreeSlots(b, 1);
+  EXPECT_EQ(kAccepted, Write(*front, 0, 480));
+  EXPECT_EQ(kAccepted, Write(*front, 480, 480));
+  front->AddFreeSlots(b, 1);
+  EXPECT_EQ(kAccepted, Write(*front, 960, 480));
+  tasks_.RunUntilIdle();
+  EXPECT_EQ((std::vector<std::string>{"packet", "packet", "packet"}),
+            fast.events);
+  EXPECT_EQ((std::vector<std::string>{"packet", "discontinuity", "packet"}),
+            slow.events);
+  EXPECT_EQ(960.0f, slow.packets[1].planar_pcm[0]);
+  front->Detach(b);
+  front->Detach(b);
+  front->AddFreeSlots(b, 4);
+  EXPECT_EQ(kAccepted, Write(*front, 1440, 480));
+  front->Reset();
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(2u, slow.packets.size());
+  EXPECT_EQ((std::vector<std::string>{"packet", "packet", "packet", "packet",
+                                      "restart"}),
+            fast.events);
+  front->Detach(a);
+  EXPECT_EQ(kFull, Write(*front, 1920, 480));
 }
 
 // The playout rules are the reference's: unknown flags and time going
-// backwards are INVALID; a discontinuity or Reset starts a new timeline.
+// backwards are INVALID; a discontinuity or Reset starts a new timeline, and
+// the marks reach the consumer in their place.
 TEST_F(PlayoutReferenceFrontTest, FlagsAndResetFollowTheReferenceRules) {
   auto front = PlayoutReferenceFront::Create(48000, 1);
-  ASSERT_TRUE(Attach(*front));
-  front->AddFreeSlots(8);
+  ConsumerLog log;
+  const auto consumer = Attach(*front, log);
+  front->AddFreeSlots(consumer, 8);
   EXPECT_EQ(kInvalid, Write(*front, 0, 480, 1u << 5));
   EXPECT_EQ(kInvalid, Write(*front, 0, 0));
   ASSERT_EQ(kAccepted, Write(*front, 4800, 480));
@@ -102,33 +156,37 @@ TEST_F(PlayoutReferenceFrontTest, FlagsAndResetFollowTheReferenceRules) {
   front->Reset();
   EXPECT_EQ(kAccepted, Write(*front, 0, 480));
   tasks_.RunUntilIdle();
-  EXPECT_EQ(3u, delivered_.size());
-  // Phase 2C: the marks reach the consumer in their place.
+  EXPECT_EQ(3u, log.packets.size());
   EXPECT_EQ((std::vector<std::string>{"packet", "discontinuity", "packet",
                                       "restart", "packet"}),
-            events_);
+            log.events);
 }
 
-// After End writes are ENDED and nothing more is delivered.
+// After End writes are ENDED, nothing more is delivered, each attached
+// consumer hears of it once, and no consumer attaches.
 TEST_F(PlayoutReferenceFrontTest, EndedFrontTakesNothing) {
   auto front = PlayoutReferenceFront::Create(48000, 2);
-  ASSERT_TRUE(Attach(*front));
-  front->AddFreeSlots(8);
+  ConsumerLog log;
+  const auto consumer = Attach(*front, log);
+  front->AddFreeSlots(consumer, 8);
   EXPECT_FALSE(front->ended());
+  front->End();
   front->End();
   EXPECT_TRUE(front->ended());
   EXPECT_EQ(kEnded, Write(*front, 0, 480));
-  EXPECT_FALSE(Attach(*front));
+  EXPECT_EQ(0u, Attach(*front, log));
   tasks_.RunUntilIdle();
-  EXPECT_TRUE(delivered_.empty());
+  EXPECT_TRUE(log.packets.empty());
+  EXPECT_EQ(1, log.ended);
 }
 
 // v3 section 1, row 6: a producer thread writes without the consumer's
 // sequence, which still gets the packets.
 TEST_F(PlayoutReferenceFrontTest, WritesFromAnyThread) {
   auto front = PlayoutReferenceFront::Create(48000, 1);
-  ASSERT_TRUE(Attach(*front));
-  front->AddFreeSlots(4);
+  ConsumerLog log;
+  const auto consumer = Attach(*front, log);
+  front->AddFreeSlots(consumer, 4);
   base::Thread producer("producer");
   ASSERT_TRUE(producer.Start());
   AudioWriteResult result = kEnded;
@@ -141,7 +199,7 @@ TEST_F(PlayoutReferenceFrontTest, WritesFromAnyThread) {
   written.Wait();
   EXPECT_EQ(kAccepted, result);
   tasks_.RunUntilIdle();
-  EXPECT_EQ(2u, delivered_.size());
+  EXPECT_EQ(2u, log.packets.size());
 }
 
 }  // namespace

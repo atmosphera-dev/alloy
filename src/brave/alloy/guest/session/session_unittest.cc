@@ -546,6 +546,56 @@ TEST(GuestProviders, BindingCallsSurviveNavigationAndRestart) {
   invoke("bound-gone", kBinding);
   EXPECT_EQ((std::vector{ProviderResult::kCancelled}), results["bound-gone"]);
 }
+// Phase 2C: a binding's playout reference belongs to the view. Its ring is
+// the only view-scoped resource: sent with the owner the app saw before a
+// navigation it is still admitted, while a stream's ring with that stale
+// owner is refused. Its packets, marks and detach are view-scoped too.
+TEST(GuestProviders, PlayoutReferenceRingIsAViewScopedResource) {
+  for (const char* operation :
+       {kPlayoutReferenceRingOperation, kPlayoutReferencePacketOperation,
+        kPlayoutReferenceMarkOperation, kPlayoutReferenceDetachOperation}) {
+    EXPECT_TRUE(IsViewScopedCall(Feature::kCapture, operation)) << operation;
+  }
+  EXPECT_TRUE(IsCaptureResource(Feature::kCapture, kPlayoutReferenceRingOperation));
+  EXPECT_FALSE(IsViewScopedCall(Feature::kCapture, kMicrophoneRingOperation));
+  auto session = Active();
+  const auto view = session.CreateView();
+  ASSERT_TRUE(view);
+  const Owner stale = *view;
+  ASSERT_TRUE(session.Navigate(view->view));
+  Providers providers([&](const Owner& value) { return session.Owns(value); },
+                      [&](uint64_t id) { return session.Find(id).has_value(); },
+                      [](std::function<void()> task) { task(); });
+  auto capture = CaptureProvider(
+      [](const Owner&, const std::string&, const std::string&, ProviderReply reply) {
+        reply(ProviderResult::kOk, {});
+      });
+  std::vector<std::string> received;
+  capture.resource_call = [&](const Owner&, const std::string& operation,
+                              const std::string&, ProviderReply reply,
+                              base::ScopedFD fd) {
+    received.push_back(operation);
+    reply(fd.is_valid() ? ProviderResult::kOk : ProviderResult::kFailed, {});
+  };
+  ASSERT_TRUE(providers.Install(Feature::kCapture, std::move(capture)));
+  providers.Admit();
+  std::map<std::string, std::vector<ProviderResult>> results;
+  for (const char* operation :
+       {kPlayoutReferenceRingOperation, kMicrophoneRingOperation}) {
+    int pipe_ends[2];
+    ASSERT_EQ(0, pipe(pipe_ends));
+    close(pipe_ends[1]);
+    providers.Invoke(Feature::kCapture, stale, operation, {},
+        [&results, operation](ProviderResult result, std::string) {
+          results[operation].push_back(result);
+        }, {}, base::ScopedFD(pipe_ends[0]));
+  }
+  EXPECT_EQ((std::vector<std::string>{kPlayoutReferenceRingOperation}), received);
+  EXPECT_EQ((std::vector{ProviderResult::kOk}),
+            results[kPlayoutReferenceRingOperation]);
+  EXPECT_EQ((std::vector{ProviderResult::kCancelled}),
+            results[kMicrophoneRingOperation]);
+}
 // A binding call admitted across a navigation, whose view then retired
 // without CancelView, ends at completion; and only plain calls are
 // binding-scoped: a guarded one keeps its owner.

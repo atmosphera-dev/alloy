@@ -15,6 +15,7 @@
 #include "brave/alloy/guest/capture/display_broker.h"
 #include "brave/alloy/guest/capture/camera_catalog.h"
 #include "brave/alloy/guest/capture/microphone_broker.h"
+#include "brave/alloy/guest/capture/playout_reference_front.h"
 #include "brave/alloy/guest/capture/video_stream_front.h"
 #include "brave/alloy/guest/session/extensions.h"
 
@@ -76,6 +77,13 @@ class GuestCaptureFeed {
   // False, with nothing sent, for an invalid document or mask, or after
   // Unbind().
   virtual bool RevokeGrants(uint64_t document, uint32_t kinds) = 0;
+  // v3 section 5: the binding's playout reference, or null for none. Its
+  // writes reach the guest's echo cancellation over one sealed ring for this
+  // binding, sent once. Replacing or clearing it, the reference's release,
+  // Unbind() and the view's end each detach that ring once; the guest then
+  // has no reference. False, with nothing attached, after Unbind().
+  virtual bool SetPlayoutReference(
+      scoped_refptr<PlayoutReferenceFront> front) = 0;
 };
 
 using GuestCaptureReady =

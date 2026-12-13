@@ -1372,6 +1372,11 @@
       "patch": "chromium/0215-app-echo-reference.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0216-display-constraints-adapt.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

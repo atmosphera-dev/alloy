@@ -247,7 +247,7 @@ class NumberedDisplay final : public DisplayProvider {
     }
     const bool admitted = requests_ == 1 && gestures_ == 1 && starts_ == 1 &&
                           outcomes_ == std::vector{Outcome::kAdmitted};
-    if (mode_ == "capture") {
+    if (mode_ == "capture" || mode_ == "constraints") {
       // A guest page's stop may still be on its way; the runner checks the
       // printed ending receipt once the session is closed.
       return admitted && refreshes_ >= 1 &&

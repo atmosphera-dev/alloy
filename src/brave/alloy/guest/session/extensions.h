@@ -52,6 +52,11 @@ inline bool IsViewWork(Feature feature, std::string_view operation) {
 using ExtensionCompletion = std::function<void(ProviderResult, uint64_t, std::string)>;
 using ExtensionCall = std::function<bool(Feature, std::string, std::string,
                                         ExtensionCompletion)>;
+// Why a view's extension sinks retire: the view closed (the app or the page
+// closed it, or its session closed), or the guest connection was lost.
+enum class ViewEnd { kClosed, kDisconnected };
+// The session's view-cancel reason ("closed", "cancelled", "failed").
+ViewEnd ViewEndForCancelReason(std::string_view reason);
 class ExtensionSink {
  public:
   virtual ~ExtensionSink() = default;
@@ -62,6 +67,9 @@ class ExtensionSink {
   // Stop admitting content callbacks while terminal native receipts drain.
   virtual void Revoke() { Retire(); }
   virtual void Retire() = 0;
+  // The view's retirement with its cause; sinks that report endings to the
+  // app take the cause from here.
+  virtual void ViewEnded(ViewEnd end) { Retire(); }
   virtual void Wait() = 0;
 };
 // App-side feature state can be shared by views in this one session without

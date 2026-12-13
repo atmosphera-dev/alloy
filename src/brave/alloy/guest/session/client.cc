@@ -530,7 +530,8 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     auto found = sinks.find({view, feature});
     return found == sinks.end() ? nullptr : found->second;
   }
-  void RetireExtensions(uint64_t view, bool draining = false, bool native_closed = false) {
+  void RetireExtensions(uint64_t view, bool draining = false, bool native_closed = false,
+                        ViewEnd end = ViewEnd::kClosed) {
     std::shared_ptr<ViewReferee> referee;
     {
       std::lock_guard guard(mutex);
@@ -544,8 +545,8 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     }
     // Keep the original receiver published until all referee effects have
     // enqueued their receipts, including when a receipt requests close.
-    auto retire = [self = shared_from_this(), view, draining] {
-      self->RetireExtensionSinks(view, draining);
+    auto retire = [self = shared_from_this(), view, draining, end] {
+      self->RetireExtensionSinks(view, draining, end);
     };
     if (!referee) { retire(); return; }
     if (draining) {
@@ -557,7 +558,7 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
       referee->EndDrain(native_closed, std::move(retire));
     }
   }
-  void RetireExtensionSinks(uint64_t view, bool draining) {
+  void RetireExtensionSinks(uint64_t view, bool draining, ViewEnd end) {
     std::vector<std::shared_ptr<ExtensionSink>> retire;
     std::shared_ptr<ExtensionSink> stream_sink;
     {
@@ -580,7 +581,7 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
       }
     }
     if (stream_sink && draining) stream_sink->Revoke();
-    for (const auto& sink : retire) sink->Retire();
+    for (const auto& sink : retire) sink->ViewEnded(end);
   }
   void WaitExtensions() {
     std::vector<std::shared_ptr<ExtensionSink>> retired;
@@ -768,7 +769,8 @@ class SessionImpl final : public AlloyGuestSession {
     ViewEntry entry = std::move(found->second);
     entry.view->Retire();
     auto pending = core_->RetireNavigations(id);
-    core_->RetireExtensions(id, /*draining=*/false, native_closed);
+    core_->RetireExtensions(id, /*draining=*/false, native_closed,
+                            ViewEndForCancelReason(reason));
     views_.erase(found);
     if (entry.offer_parent)
       if (auto sink = core_->Sink(entry.offer_parent->first, entry.offer_parent->second)) sink->ViewRetired(id);

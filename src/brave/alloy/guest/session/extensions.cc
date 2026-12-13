@@ -40,6 +40,12 @@ bool ParseSigned(const std::string& text, int64_t* value) {
   auto parsed = std::from_chars(text.data(), text.data() + text.size(), *value);
   return parsed.ec == std::errc() && parsed.ptr == text.data() + text.size();
 }
+ViewEnd ViewEndForCancelReason(std::string_view reason) {
+  // Only a lost guest connection is a disconnect; every other cancel is the
+  // view (or its session) closing.
+  return reason == "failed" ? ViewEnd::kDisconnected : ViewEnd::kClosed;
+}
+
 bool PackExtension(const ExtensionRequest& request, std::string* payload) {
   return PackFields({std::to_string(static_cast<int>(request.feature)),
                      std::to_string(request.id), request.operation,

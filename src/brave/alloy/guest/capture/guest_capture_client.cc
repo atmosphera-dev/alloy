@@ -59,9 +59,12 @@ class Client final : public guest::ExtensionSink,
   void Resource(guest::stream::Resource) override {}
   void OwnerChanged(Owner) override {}  // Picture generations don't own capture.
   void ViewRetired(uint64_t) override { Retire(); }
-  void Retire() override {
+  void Retire() override { ViewEnded(guest::ViewEnd::kDisconnected); }
+  // The session's cause decides the app-side ending: a closed view ends
+  // everything VIEW_CLOSED, a lost connection DISCONNECTED. The first wins.
+  void ViewEnded(guest::ViewEnd end) override {
     if (!retired_.exchange(true)) {
-      Post(&Client::OnRetired);
+      Post(&Client::OnRetired, ViewEndReason(end));
     }
   }
   void Wait() override {}  // The app sequence may be closing this view itself.
@@ -760,22 +763,28 @@ class Client final : public guest::ExtensionSink,
                           std::move(payload), {});
   }
 
-  void OnRetired() {
+  static CaptureEndReason ViewEndReason(guest::ViewEnd end) {
+    return end == guest::ViewEnd::kClosed ? CaptureEndReason::kViewClosed
+                                          : CaptureEndReason::kDisconnected;
+  }
+
+  void OnRetired(CaptureEndReason reason) {
     consents_.clear();
     while (!streams_.empty()) {
       Stop(streams_.begin()->second.owner);
     }
     if (camera_) {
-      // 2A (o): without the guest, the app side ends from its own state.
+      // 2A (o): without the guest, the app side ends from its own state, with
+      // the session's cause (the Note of 2026-12-12).
       for (auto& [id, request] : camera_requests_) {
         if (auto consent = request.second.lock()) consent->Cancel();
         camera_->OnCaptureRequestEnded(id, CaptureRequestOutcome::kCancelled,
-                                       CaptureEndReason::kDisconnected);
+                                       reason);
       }
       camera_requests_.clear();
       while (!camera_streams_.empty()) {
         EndCamera(std::move(camera_streams_.extract(camera_streams_.begin()).mapped()),
-                  CaptureEndReason::kDisconnected);
+                  reason);
       }
       if (!std::exchange(camera_unbound_, true)) camera_->OnUnbound();
     }
@@ -783,12 +792,12 @@ class Client final : public guest::ExtensionSink,
       for (auto& [id, request] : display_requests_) {
         if (auto consent = request.second.lock()) consent->Cancel();
         display_->OnCaptureRequestEnded(id, CaptureRequestOutcome::kCancelled,
-                                        CaptureEndReason::kDisconnected);
+                                        reason);
       }
       display_requests_.clear();
       while (!display_streams_.empty()) {
         EndDisplay(std::move(display_streams_.extract(display_streams_.begin()).mapped()),
-                   CaptureEndReason::kDisconnected);
+                   reason);
       }
       if (!std::exchange(display_unbound_, true)) display_->OnUnbound();
     }

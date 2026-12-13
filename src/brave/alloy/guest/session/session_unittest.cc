@@ -601,6 +601,12 @@ TEST(GuestProviders, CloseCancelsBeforeOwnerRetirementAndIsReentrant) {
   EXPECT_EQ(1, replies);
 }
 
+TEST(GuestProviders, OnlyALostConnectionEndsSinksAsDisconnected) {
+  EXPECT_EQ(ViewEnd::kDisconnected, ViewEndForCancelReason("failed"));
+  EXPECT_EQ(ViewEnd::kClosed, ViewEndForCancelReason("closed"));
+  EXPECT_EQ(ViewEnd::kClosed, ViewEndForCancelReason("cancelled"));
+}
+
 TEST(GuestProviders, MicrophoneResourcePairRequiresExactCall) {
   const Owner owner{1, 2, 3, 4};
   const ExtensionRequest call{Feature::kCapture, 5, kMicrophoneRingOperation,

@@ -639,5 +639,26 @@ TEST_F(GuestDisplayClientTest, DisconnectEndsRequestsAndStreamsThenUnbinds) {
   EXPECT_FALSE(display->consent->Allow({kScreen, false}));
 }
 
+// The Note of 2026-12-12: a closed view reaches the app as VIEW_CLOSED; a
+// lost connection stays DISCONNECTED (above). The first cause wins.
+TEST_F(GuestDisplayClientTest, ViewCloseEndsRequestsAndStreamsAsViewClosed) {
+  BindDisplay();
+  StartDisplay();
+  DisplayRequestInfo info;
+  info.owner = {2, 3, 9, 9};
+  std::string payload;
+  ASSERT_TRUE(PackDisplayRequest(info, &payload));
+  Send(kDisplayRequest, payload);
+  sink->ViewEnded(guest::ViewEnd::kClosed);
+  sink->ViewEnded(guest::ViewEnd::kDisconnected);
+  sink->Retire();
+  tasks.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureEndReason::kViewClosed}, display->request_ends);
+  EXPECT_EQ(std::vector{CaptureEndReason::kViewClosed}, display->endings);
+  EXPECT_EQ((std::vector<std::string>{"start", "request", "request-ended", "end",
+                                      "unbound"}),
+            display->events);
+}
+
 }  // namespace
 }  // namespace alloy::capture

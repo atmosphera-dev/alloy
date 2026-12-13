@@ -230,7 +230,7 @@ class AlloyCaptureAudioStream : public virtual CefBaseRefCounted {
   /// Write up to 8192 interleaved frames, all or nothing, stamped with the
   /// acoustic capture time of the first frame. Never blocks.
   ///
-  /*--cef(default_retval=ALLOY_CAPTURE_WRITE_ENDED)--*/
+  /*--cef(default_retval=ALLOY_CAPTURE_WRITE_ENDED,optional_param=interleaved)--*/
   virtual alloy_capture_write_result_t Write(const void* interleaved,
                                              size_t frames,
                                              uint64_t first_sample_time_us,
@@ -404,7 +404,7 @@ class AlloyPlayoutReference : public virtual CefBaseRefCounted {
   /// Write what will be heard: interleaved float32 frames with the time the
   /// first is heard. |flags| is a mask of alloy_playout_flags_t.
   ///
-  /*--cef(default_retval=ALLOY_CAPTURE_WRITE_ENDED)--*/
+  /*--cef(default_retval=ALLOY_CAPTURE_WRITE_ENDED,optional_param=interleaved)--*/
   virtual alloy_capture_write_result_t Write(const void* interleaved,
                                              size_t frames,
                                              uint64_t audible_time_us,

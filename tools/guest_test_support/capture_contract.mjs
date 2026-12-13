@@ -166,13 +166,32 @@ const startFailure = (kind, reason) => async context => {
   return {rejection: name};
 };
 
-// The app's refused Started calls (Clarifications 1 and 4) left the start
-// pending; its valid Started then delivers.
-const startedRetry = kind => async context => {
+// The page captures once and stops: after the app's refused Started calls
+// (Clarifications 1 and 4) or its refused writes (v3 section 4, rows 3-5),
+// the stream still delivers.
+const captureOnce = kind => async context => {
   const {track, frames} = await kind.first(context);
   track.stop();
   await context.settled?.();
   return {frames};
+};
+
+// The app's device goes away (v3 section 2, row 4): the track ends
+// (DEVICE_REMOVED) and the device is gone; once the app publishes it again
+// the grant is gone too, so the page's getUserMedia asks again.
+const removal = kind => async context => {
+  const {track, frames} = await kind.first(context);
+  const ended = nextEvent(track, 'ended');
+  context.command('REMOVE');
+  await ended;
+  const gone = await rejection(() => context.media.getUserMedia(kind.constraints));
+  check(gone === 'NotFoundError', `Expected NotFoundError, got ${gone}`);
+  context.command('RESTORE');
+  const [next] = kind.tracks(await captureWhenBound(context.media, kind.constraints));
+  check(next.readyState === 'live', 'No live track after the device came back');
+  next.stop();
+  await context.settled?.();
+  return {frames, removed: gone};
 };
 
 // The microphone and the numbered camera in one request.
@@ -237,8 +256,12 @@ export const contractCases = {
   'mic-unbind': unbind(kinds.microphone),
   'mic-app-end': appEnd(kinds.microphone),
   'mic-revoke': revoke(kinds.microphone),
-  'started-retry': startedRetry(kinds.camera),
-  'mic-started-retry': startedRetry(kinds.microphone),
+  'started-retry': captureOnce(kinds.camera),
+  'mic-started-retry': captureOnce(kinds.microphone),
+  'writes': captureOnce(kinds.camera),
+  'mic-writes': captureOnce(kinds.microphone),
+  'removal': removal(kinds.camera),
+  'mic-removal': removal(kinds.microphone),
   'combined': combined,
   'combined-reuse': combinedReuse,
   'combined-exact': combinedExact,

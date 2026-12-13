@@ -174,9 +174,13 @@ inline std::optional<alloy_capture_start_failure_t> StartFailure(
   return std::nullopt;
 }
 
+// The cases about one kind's stream: start answers, the producer's write
+// results (v3 section 4, rows 3-5) and device removal (section 2, row 4).
 inline bool IsStartCase(const std::string& mode) {
-  return StartFailure(mode) || mode == "started-retry" ||
-         mode == "mic-started-retry";
+  const std::string_view rest =
+      std::string_view(mode).substr(mode.starts_with("mic-") ? 4 : 0);
+  return StartFailure(mode) || rest == "started-retry" || rest == "writes" ||
+         rest == "removal";
 }
 
 // The fixture options for a camera probe mode: the microphone and combined
@@ -219,6 +223,18 @@ class NumberedCapture final : public AlloyCaptureProvider {
     binding_ = binding;
     bool ok = !!binding;
     if (ok && options_.microphone_allow) {
+      ok = Publish(ALLOY_CAPTURE_KIND_MICROPHONE);
+    }
+    if (ok && options_.camera_mode) {
+      ok = Publish(ALLOY_CAPTURE_KIND_CAMERA);
+    }
+    return ok;
+  }
+
+  // Publishes the probe's catalog of |kind| on the binding.
+  bool Publish(alloy_capture_kind_t kind) {
+    bool ok = !!binding_;
+    if (ok && kind == ALLOY_CAPTURE_KIND_MICROPHONE) {
       auto mic = AlloyCreateCaptureDevice(ALLOY_CAPTURE_KIND_MICROPHONE, kMicrophone,
                                           "Alloy numbered tones", "");
       std::vector<CefRefPtr<AlloyCaptureDevice>> mics{mic};
@@ -231,15 +247,15 @@ class NumberedCapture final : public AlloyCaptureProvider {
       ok = std::ranges::all_of(mics, [](const auto& device) {
              return device && device->AddAudioFormat(48000, 1);
            }) &&
-           binding->SetDevices(ALLOY_CAPTURE_KIND_MICROPHONE, mics);
+           binding_->SetDevices(ALLOY_CAPTURE_KIND_MICROPHONE, mics);
     }
-    if (ok && options_.camera_mode) {
+    if (ok && kind == ALLOY_CAPTURE_KIND_CAMERA) {
       auto camera = AlloyCreateCaptureDevice(ALLOY_CAPTURE_KIND_CAMERA, kCamera,
                                              "Alloy numbered camera", "");
       ok = camera &&
            camera->AddVideoFormat(kCameraWidth, kCameraHeight, kCameraRate,
                                   ALLOY_CAPTURE_PIXEL_FORMAT_NV12) &&
-           binding->SetDevices(ALLOY_CAPTURE_KIND_CAMERA, {camera});
+           binding_->SetDevices(ALLOY_CAPTURE_KIND_CAMERA, {camera});
     }
     return ok;
   }
@@ -408,7 +424,35 @@ class NumberedCapture final : public AlloyCaptureProvider {
       stream->Fail(ALLOY_CAPTURE_START_ERROR);
       return;
     }
+    if (mode == "mic-writes") {
+      writes_ok_ = CheckAudioWrites(*stream);
+    }
     tones_.push_back({stream, 0, 0});
+  }
+
+  // v3 section 4, row 3, before the pacer's first write: malformed writes
+  // are INVALID, a write larger than the ring is FULL (and still advances
+  // the time), and the stream continues.
+  static bool CheckAudioWrites(AlloyCaptureAudioStream& stream) {
+    const uint64_t at = NowUs() - 50000;  // Before the pacer's first write.
+    const auto packet = NumberedTonePacket(0);
+    std::vector<float> large(8193, 0.25f);
+    std::vector<float> broken(kPacketFrames, std::nanf(""));
+    const std::vector results{
+        stream.Write(nullptr, kPacketFrames, at, 0),
+        stream.Write(packet.data(), 0, at, 0),
+        stream.Write(large.data(), 8193, at, 0),
+        stream.Write(broken.data(), kPacketFrames, at, 0),
+        stream.Write(large.data(), 8192, at, 0),
+        stream.Write(packet.data(), kPacketFrames, at, 0)};
+    std::string receipt = "ALLOY_MIC_WRITES";
+    for (const auto result : results) {
+      receipt += ' ' + std::to_string(static_cast<int>(result));
+    }
+    Receipt(receipt);
+    return results == std::vector{ALLOY_CAPTURE_WRITE_INVALID, ALLOY_CAPTURE_WRITE_INVALID,
+                                  ALLOY_CAPTURE_WRITE_INVALID, ALLOY_CAPTURE_WRITE_INVALID,
+                                  ALLOY_CAPTURE_WRITE_FULL, ALLOY_CAPTURE_WRITE_INVALID};
   }
 
   void OnVideoStreamStart(CefRefPtr<AlloyCaptureVideoStream> stream) override {
@@ -648,6 +692,13 @@ class NumberedCapture final : public AlloyCaptureProvider {
              : IsCombined(mode) ? VerifyCombined()
                                 : VerifyCamera();
     }
+    if (action == "REMOVE" && binding_) {
+      // The app's device goes away: its streams end DEVICE_REMOVED.
+      return binding_->SetDevices(RemovalKind(), {});
+    }
+    if (action == "RESTORE") {
+      return Publish(RemovalKind());
+    }
     if (action == "REVOKE_ALL" && binding_ && camera_) {
       binding_->RevokeGrants(camera_->GetDocumentId(),
                              ALLOY_CAPTURE_KIND_MICROPHONE | ALLOY_CAPTURE_KIND_CAMERA);
@@ -672,6 +723,9 @@ class NumberedCapture final : public AlloyCaptureProvider {
       return true;
     }
     if (action == "START_FRAMES" && camera_next_ == 1 && !camera_frames_) {
+      if (mode == "writes") {
+        writes_ok_ = CheckVideoWrites(*camera_);
+      }
       camera_frames_ = true;
       camera_due_us_ = NowUs() + 100000;
       wake_.notify_all();
@@ -844,6 +898,42 @@ class NumberedCapture final : public AlloyCaptureProvider {
     return false;
   }
 
+  alloy_capture_kind_t RemovalKind() const {
+    return options_.camera_mode->starts_with("mic-") ? ALLOY_CAPTURE_KIND_MICROPHONE
+                                                     : ALLOY_CAPTURE_KIND_CAMERA;
+  }
+
+  // v3 section 4, rows 4-5: with every slot held AcquireFrame returns null
+  // on a live stream; a camera frame must be the device's format; a frame
+  // is submitted once. The submitted frame is the page's frame 1.
+  static bool CheckVideoWrites(AlloyCaptureVideoStream& stream) {
+    const auto acquire = [&](int width, int height) {
+      return stream.AcquireFrame(width, height, ALLOY_CAPTURE_PIXEL_FORMAT_NV12);
+    };
+    std::vector<CefRefPtr<AlloyCaptureFrame>> held;
+    while (held.size() < 8) {
+      auto frame = acquire(kCameraWidth, kCameraHeight);
+      if (!frame) {
+        break;
+      }
+      held.push_back(frame);
+    }
+    const bool busy = held.size() == 3 && !stream.IsEnded();
+    held.clear();
+    const bool format = !acquire(320, 180);
+    auto frame = acquire(kCameraWidth, kCameraHeight);
+    if (!frame) {
+      return false;
+    }
+    const auto y = NumberedLuma(1, kCameraWidth, kCameraHeight);
+    const std::vector<uint8_t> uv(kCameraWidth * kCameraHeight / 2, 128);
+    frame->WritePlane(0, y.data(), kCameraWidth, kCameraWidth, kCameraHeight);
+    frame->WritePlane(1, uv.data(), kCameraWidth, kCameraWidth, kCameraHeight / 2);
+    frame->SetCaptureTimeUs(NowUs());
+    return busy && format && frame->Submit() == ALLOY_CAPTURE_WRITE_ACCEPTED &&
+           frame->Submit() == ALLOY_CAPTURE_WRITE_INVALID;
+  }
+
   // The start cases, at the page's result (v3 section 4, row 2;
   // Clarifications 1 and 4). The page's own stop may still be on its way.
   bool VerifyStart() const {
@@ -854,16 +944,26 @@ class NumberedCapture final : public AlloyCaptureProvider {
     if (faulted_ || (microphone ? camera_requests_ : microphone_requests_) != 0) {
       return false;
     }
-    if (microphone) {
-      return microphone_requests_ == 1 && microphone_starts_ == 1 &&
-             microphone_outcomes_ == admitted &&
-             (StartFailure(mode) ? microphone_endings_ == failed
-                                 : retry_refusals_ == 2);
+    const auto& requests = microphone ? microphone_requests_ : camera_requests_;
+    const auto& starts = microphone ? microphone_starts_ : camera_starts_;
+    const auto& outcomes = microphone ? microphone_outcomes_ : camera_outcomes_;
+    const auto& endings = microphone ? microphone_endings_ : camera_endings_;
+    if (mode.ends_with("removal")) {
+      // The removal dropped the grant: the republished device asked again.
+      return requests == 2 && starts == 2 &&
+             outcomes == std::vector(2, ALLOY_CAPTURE_REQUEST_ADMITTED) &&
+             !endings.empty() && endings[0] == ALLOY_CAPTURE_END_DEVICE_REMOVED;
     }
-    return camera_requests_ == 1 && camera_starts_ == 1 &&
-           camera_outcomes_ == admitted &&
-           (StartFailure(mode) ? camera_endings_ == failed
-                               : retry_refusals_ == 2 && camera_accepted_ >= 5);
+    if (requests != 1 || starts != 1 || outcomes != admitted) {
+      return false;
+    }
+    if (StartFailure(mode)) {
+      return endings == failed;
+    }
+    if (mode.ends_with("writes")) {
+      return writes_ok_;
+    }
+    return retry_refusals_ == 2 && (microphone || camera_accepted_ >= 5);
   }
 
   // The combined cases, at the page's result (Note (4), Clarifications 6-7).
@@ -1138,6 +1238,7 @@ class NumberedCapture final : public AlloyCaptureProvider {
   std::vector<DeviceRequest> device_requests_;
   bool exact_swap_refused_ = false;
   int retry_refusals_ = 0;
+  bool writes_ok_ = false;
   // Camera.
   CefRefPtr<AlloyCaptureVideoStream> camera_;
   std::map<uint64_t, CefRefPtr<AlloyCaptureVideoStream>> cameras_;  // Live.

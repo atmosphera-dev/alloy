@@ -266,7 +266,8 @@ async function run() {
       return {rejection: await rejectCapture({video: true}, ['NotAllowedError'])};
     default:
       if (Object.hasOwn(contractCases, mode)) {
-        return contractCases[mode]({media, video, nextFrame, command});
+        return contractCases[mode]({media, video, nextFrame, command,
+                                    settled: () => probeSignal('await-end')});
       }
       throw new Error(`Unknown fixture mode ${mode}`);
   }

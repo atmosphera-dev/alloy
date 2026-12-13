@@ -48,13 +48,13 @@ class Client final : public CefClient,
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     if (mode_ != "unbound" && mode_ != "display-unbound") {
-      alloy_fixture::Options options{.camera_mode = mode_};
+      auto options = alloy_fixture::CameraProbeOptions(mode_);
       // Lifetime modes also capture a microphone, through the same binding.
       if (mode_.starts_with("lifetime-") && mode_ != "lifetime-close") {
         options.microphone_allow = true;
         options.microphone_receipts = true;
       }
-      if (mode_ == "unbind") {
+      if (!alloy_fixture::ReboundMode(mode_).empty()) {
         // After the binding's OnUnbound, bind the view again on the UI thread.
         CefRefPtr<Client> self(this);
         options.after_unbound = [self, browser] {
@@ -147,10 +147,11 @@ class Client final : public CefClient,
     CefPostDelayedTask(TID_UI, new AwaitTask(this, browser, attempts - 1), 50);
   }
 
-  // The "unbind" case: a new fixture binds the view once the first binding
+  // The unbind cases: a new fixture binds the view once the first binding
   // ended (Clarification 8); the page then captures from it.
   void Rebind(CefRefPtr<CefBrowser> browser) {
-    fixture_ = new alloy_fixture::NumberedCapture({.camera_mode = "rebound"});
+    fixture_ = new alloy_fixture::NumberedCapture(
+        alloy_fixture::CameraProbeOptions(alloy_fixture::ReboundMode(mode_)));
     if (!fixture_->Attach(AlloyCaptureBindBrowser(browser, fixture_))) {
       std::cerr << "Camera rebind failed\n";
       browser->GetHost()->CloseBrowser(true);

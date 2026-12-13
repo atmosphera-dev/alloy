@@ -152,12 +152,12 @@ class Probe final : public AlloyGuestSessionHandler,
     } else if (op == "bind") {
       std::string mode;
       input >> mode;
-      alloy_fixture::Options options{.camera_mode = mode};
-      if (mode == "unbind") {
+      auto options = alloy_fixture::CameraProbeOptions(mode);
+      if (auto rebound = alloy_fixture::ReboundMode(mode); !rebound.empty()) {
         // After the binding's OnUnbound, bind the view again
         // (Clarification 8); the page then captures from the new binding.
         CefRefPtr<Probe> self(this);
-        options.after_unbound = [self] { self->Command("bind rebound"); };
+        options.after_unbound = [self, rebound] { self->Command("bind " + rebound); };
       }
       auto fixture = CefRefPtr<alloy_fixture::NumberedCapture>(
           new alloy_fixture::NumberedCapture(std::move(options)));

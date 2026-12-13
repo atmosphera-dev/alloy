@@ -149,6 +149,32 @@ inline bool IsCameraContract(const std::string& mode) {
          mode == "revoke";
 }
 
+// The same contract cases for the microphone, run by the camera probes.
+inline bool IsMicrophoneContract(const std::string& mode) {
+  return mode == "mic-unbind" || mode == "mic-rebound" ||
+         mode == "mic-app-end" || mode == "mic-revoke";
+}
+
+// The fixture options for a camera probe mode: the microphone cases also
+// publish and allow the microphone, with its receipts.
+inline Options CameraProbeOptions(const std::string& mode) {
+  Options options{.camera_mode = mode};
+  if (IsMicrophoneContract(mode)) {
+    options.microphone_allow = true;
+    options.microphone_receipts = true;
+  }
+  return options;
+}
+
+// The mode of the binding a probe makes once the first one is unbound
+// (Clarification 8), or empty when the mode doesn't bind again.
+inline std::string ReboundMode(const std::string& mode) {
+  if (mode == "unbind") {
+    return "rebound";
+  }
+  return mode == "mic-unbind" ? "mic-rebound" : "";
+}
+
 class NumberedCapture final : public AlloyCaptureProvider {
  public:
   explicit NumberedCapture(Options options)
@@ -221,6 +247,7 @@ class NumberedCapture final : public AlloyCaptureProvider {
       return;
     }
     camera_requests_ += !!(kinds & ALLOY_CAPTURE_KIND_CAMERA);
+    microphone_requests_ += !!(kinds & ALLOY_CAPTURE_KIND_MICROPHONE);
     if (hold_answers_) {
       held_.push_back(request);  // Answered by HoldAnswers(false).
       return;
@@ -236,6 +263,9 @@ class NumberedCapture final : public AlloyCaptureProvider {
     const uint32_t kinds = request_kinds_[request_id];
     if (kinds & ALLOY_CAPTURE_KIND_CAMERA) {
       camera_outcomes_.push_back(outcome);
+    }
+    if (kinds & ALLOY_CAPTURE_KIND_MICROPHONE) {
+      microphone_outcomes_.push_back(outcome);
     }
     if (kinds & ALLOY_CAPTURE_KIND_DISPLAY_VIDEO) {
       display_outcomes_.push_back(outcome);
@@ -314,6 +344,7 @@ class NumberedCapture final : public AlloyCaptureProvider {
       stream->Fail(ALLOY_CAPTURE_START_ERROR);
       return;
     }
+    ++microphone_starts_;
     tones_.push_back({stream, 0, 0});
     if (options_.microphone_receipts) {
       Receipt("ALLOY_LIFETIME_MIC_START " + std::to_string(stream->GetId()));
@@ -378,9 +409,20 @@ class NumberedCapture final : public AlloyCaptureProvider {
     std::lock_guard lock(mutex_);
     const std::string ending =
         std::to_string(stream_id) + ' ' + std::to_string(static_cast<int>(reason));
-    if (std::erase_if(tones_, [&](const Tone& tone) {
+    if (auto tone = std::ranges::find_if(tones_, [&](const Tone& tone) {
           return tone.stream->GetId() == stream_id;
-        })) {
+        });
+        tone != tones_.end()) {
+      // The producer sees ENDED by the time the provider learns the ending.
+      const auto pcm = NumberedTonePacket(0);
+      microphone_refused_after_end_ =
+          tone->stream->Write(pcm.data(), pcm.size(), NowUs(), 0) ==
+          ALLOY_CAPTURE_WRITE_ENDED;
+      tones_.erase(tone);
+      microphone_endings_.push_back(reason);
+      if (IsMicrophoneContract(options_.camera_mode.value_or(""))) {
+        ending_order_.push_back("end");
+      }
       if (options_.microphone_receipts) {
         ++microphone_ends_;
         Receipt("ALLOY_LIFETIME_MIC_END " + ending);
@@ -395,7 +437,7 @@ class NumberedCapture final : public AlloyCaptureProvider {
           ended->second->IsEnded() &&
           !ended->second->AcquireFrame(kCameraWidth, kCameraHeight,
                                        ALLOY_CAPTURE_PIXEL_FORMAT_NV12);
-      camera_order_.push_back("end");
+      ending_order_.push_back("end");
       if (camera_ == ended->second) {
         camera_ = nullptr;
         camera_frames_ = false;
@@ -425,7 +467,7 @@ class NumberedCapture final : public AlloyCaptureProvider {
     unbound_reason_ = reason;
     if (options_.camera_mode) {
       Receipt("ALLOY_LIFETIME_CAMERA_UNBOUND");
-      camera_order_.push_back("unbound");
+      ending_order_.push_back("unbound");
       if (IsLiveCameraEnding()) {
         Receipt(std::string("ALLOY_CAMERA_ENDING_VERIFY ") +
                 (VerifyCameraEnding(reason) ? "ok" : "failed"));
@@ -433,6 +475,10 @@ class NumberedCapture final : public AlloyCaptureProvider {
       if (options_.camera_mode == "unbind") {
         Receipt(std::string("ALLOY_CAPTURE_UNBIND_VERIFY ") +
                 (VerifyUnbind(reason) ? "ok" : "failed"));
+      }
+      if (options_.camera_mode == "mic-unbind") {
+        Receipt(std::string("ALLOY_CAPTURE_UNBIND_VERIFY ") +
+                (VerifyMicrophoneUnbind(reason) ? "ok" : "failed"));
       }
     }
     if (options_.display_mode) {
@@ -487,6 +533,9 @@ class NumberedCapture final : public AlloyCaptureProvider {
   }
 
   bool CameraControl(std::string_view action) {
+    if (IsMicrophoneContract(*options_.camera_mode)) {
+      return MicrophoneControl(action);
+    }
     if (action == "VERIFY") {
       return VerifyCamera();
     }
@@ -605,7 +654,7 @@ class NumberedCapture final : public AlloyCaptureProvider {
            camera_outcomes_ ==
                std::vector{ALLOY_CAPTURE_REQUEST_ADMITTED} &&
            camera_endings_ == std::vector{expected} && unbound == expected &&
-           camera_order_ == std::vector<std::string>{"end", "unbound"} &&
+           ending_order_ == std::vector<std::string>{"end", "unbound"} &&
            camera_refused_after_end_ && camera_accepted_ >= 5 &&
            camera_accepted_after_end_ == 0;
   }
@@ -617,9 +666,79 @@ class NumberedCapture final : public AlloyCaptureProvider {
            camera_outcomes_ == std::vector{ALLOY_CAPTURE_REQUEST_ADMITTED} &&
            camera_endings_ == std::vector{ALLOY_CAPTURE_END_UNBOUND} &&
            unbound == ALLOY_CAPTURE_END_UNBOUND &&
-           camera_order_ == std::vector<std::string>{"end", "unbound"} &&
+           ending_order_ == std::vector<std::string>{"end", "unbound"} &&
            camera_refused_after_end_ && camera_accepted_ >= 5 &&
            camera_accepted_after_end_ == 0;
+  }
+
+  // The microphone contract cases' controls: the latest microphone stream.
+  bool MicrophoneControl(std::string_view action) {
+    if (action == "VERIFY") {
+      return VerifyMicrophone();
+    }
+    if (action == "UNBIND" && binding_) {
+      binding_->Unbind();
+      return true;
+    }
+    if (tones_.empty()) {
+      return false;
+    }
+    const auto& stream = tones_.back().stream;
+    if (action == "END" && !stream->IsEnded()) {
+      stream->End();
+      return true;
+    }
+    if (action == "REVOKE" && binding_) {
+      binding_->RevokeGrants(stream->GetDocumentId(),
+                             ALLOY_CAPTURE_KIND_MICROPHONE);
+      return true;
+    }
+    return false;
+  }
+
+  // The microphone contract cases, at the page's result; the endings of the
+  // page's last stream may still be on their way (the runner checks them).
+  bool VerifyMicrophone() const {
+    const std::string& mode = *options_.camera_mode;
+    const auto admitted = std::vector{ALLOY_CAPTURE_REQUEST_ADMITTED};
+    if (faulted_ || camera_requests_ != 0 || camera_starts_ != 0) {
+      return false;
+    }
+    if (mode == "mic-rebound") {
+      // The binding made after the first one's OnUnbound captured.
+      return microphone_requests_ == 1 && microphone_starts_ == 1 &&
+             microphone_outcomes_ == admitted;
+    }
+    if (mode == "mic-app-end") {
+      // End() ended the first stream REVOKED and dropped the grant: the
+      // page's next getUserMedia asked again.
+      return microphone_requests_ == 2 && microphone_starts_ == 2 &&
+             microphone_outcomes_ == std::vector(2, ALLOY_CAPTURE_REQUEST_ADMITTED) &&
+             !microphone_endings_.empty() &&
+             microphone_endings_[0] == ALLOY_CAPTURE_END_REVOKED &&
+             microphone_refused_after_end_;
+    }
+    if (mode == "mic-revoke") {
+      // The second stream reused the grant (no request); RevokeGrants ended
+      // both REVOKED; the third asked again.
+      return microphone_requests_ == 2 && microphone_starts_ == 3 &&
+             microphone_outcomes_ == std::vector(2, ALLOY_CAPTURE_REQUEST_ADMITTED) &&
+             microphone_endings_.size() >= 2 &&
+             microphone_endings_[0] == ALLOY_CAPTURE_END_REVOKED &&
+             microphone_endings_[1] == ALLOY_CAPTURE_END_REVOKED;
+    }
+    return false;
+  }
+
+  // Microphone unbind mid-capture: the live stream ended once UNBOUND,
+  // before OnUnbound(UNBOUND), and refuses writes.
+  bool VerifyMicrophoneUnbind(alloy_capture_end_reason_t unbound) const {
+    return !faulted_ && microphone_requests_ == 1 && microphone_starts_ == 1 &&
+           microphone_outcomes_ == std::vector{ALLOY_CAPTURE_REQUEST_ADMITTED} &&
+           microphone_endings_ == std::vector{ALLOY_CAPTURE_END_UNBOUND} &&
+           unbound == ALLOY_CAPTURE_END_UNBOUND &&
+           ending_order_ == std::vector<std::string>{"end", "unbound"} &&
+           microphone_refused_after_end_;
   }
 
   bool DisplayControl(std::string_view action) {
@@ -824,6 +943,11 @@ class NumberedCapture final : public AlloyCaptureProvider {
   // Microphone.
   std::vector<Tone> tones_;
   int microphone_ends_ = 0;
+  unsigned microphone_requests_ = 0;
+  unsigned microphone_starts_ = 0;
+  std::vector<alloy_capture_request_outcome_t> microphone_outcomes_;
+  std::vector<alloy_capture_end_reason_t> microphone_endings_;
+  bool microphone_refused_after_end_ = false;
   // Camera.
   CefRefPtr<AlloyCaptureVideoStream> camera_;
   std::map<uint64_t, CefRefPtr<AlloyCaptureVideoStream>> cameras_;  // Live.
@@ -840,7 +964,8 @@ class NumberedCapture final : public AlloyCaptureProvider {
   unsigned camera_accepted_ = 0;
   unsigned camera_accepted_after_end_ = 0;
   bool camera_refused_after_end_ = false;
-  std::vector<std::string> camera_order_;
+  // Stream endings and OnUnbound, in order (camera and microphone).
+  std::vector<std::string> ending_order_;
   // Display.
   CefRefPtr<AlloyCaptureVideoStream> display_;
   CefRefPtr<AlloyCaptureAudioStream> display_audio_;

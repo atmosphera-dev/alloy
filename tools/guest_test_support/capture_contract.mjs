@@ -3,9 +3,11 @@
 //
 // v3 contract cases shared by the regular and guest camera pages. The page
 // passes its context: `command(text)` drives the app's fixture (a console
-// message in regular views, the title in guest views), and `nextFrame()`
-// reads the number of the video element's next frame. The fixture checks
-// its own side (requests, starts, endings, OnUnbound) on VERIFY.
+// message in regular views, the title in guest views), `nextFrame()` reads
+// the number of the video element's next frame, and the optional
+// `settled()` waits until the app has seen every stream of the case end
+// (regular views, which close at the page's result). The fixture checks its
+// own side (requests, starts, endings, OnUnbound) on VERIFY.
 import {startCameraPlayback} from './regular_camera_playback.mjs';
 
 export const exactCamera = {video: {
@@ -38,67 +40,113 @@ export async function firstFrames({media, video, nextFrame, command}, stream) {
   return {stream, track, frames};
 }
 
-// getUserMedia once the app's new binding has published its camera: until
-// then the view has no camera (NotFoundError, or NotAllowedError). A waiting
+// The microphone without processing, so the page reads the fixture's tones.
+export const microphone = {audio: {
+  echoCancellation: false, noiseSuppression: false, autoGainControl: false,
+}};
+
+// Opens the microphone and reads its audio: ten chunks that carry the
+// fixture's tone (peak 0.25). A clone feeds the reader, so the page's own
+// track stays live.
+export async function firstAudio({media}, stream) {
+  stream ??= await media.getUserMedia(microphone);
+  const [track] = stream.getAudioTracks();
+  const clone = track.clone();
+  const reader = new MediaStreamTrackProcessor({track: clone}).readable.getReader();
+  let chunks = 0;
+  while (chunks < 10) {
+    const {value, done} = await reader.read();
+    check(!done, 'The microphone track ended while it was read');
+    const pcm = new Float32Array(value.numberOfFrames);
+    value.copyTo(pcm, {planeIndex: 0, format: 'f32-planar'});
+    value.close();
+    if (pcm.some(sample => Math.abs(sample) > 0.1)) ++chunks;
+  }
+  await reader.cancel();
+  clone.stop();
+  check(track.readyState === 'live', 'The microphone track ended after reading');
+  return {stream, track, frames: chunks};
+}
+
+// What a contract case captures: the camera (frames 1-5) or the microphone
+// (tone chunks).
+const kinds = {
+  camera: {constraints: exactCamera, first: firstFrames, tracks: s => s.getVideoTracks()},
+  microphone: {constraints: microphone, first: firstAudio, tracks: s => s.getAudioTracks()},
+};
+
+// getUserMedia once the app's new binding has published its device: until
+// then the view has none (NotFoundError, or NotAllowedError). A waiting
 // bound, not a speed check.
-async function captureWhenBound(media) {
+async function captureWhenBound(media, constraints) {
   for (let attempt = 0; attempt < 200; ++attempt) {
     try {
-      return await media.getUserMedia(exactCamera);
+      return await media.getUserMedia(constraints);
     } catch (error) {
       check(['NotFoundError', 'NotAllowedError'].includes(error.name),
             `Unexpected rejection while rebinding: ${error.name}`);
       await new Promise(resolve => setTimeout(resolve, 50));
     }
   }
-  throw new Error('The rebound camera never became available');
+  throw new Error('The rebound device never became available');
+}
+
+// The page's next getUserMedia after the grant went: the app is asked again
+// (the fixture counts the requests) and the new track is live.
+async function askAgain(kind, context) {
+  const [next] = kind.tracks(await context.media.getUserMedia(kind.constraints));
+  check(next.readyState === 'live', 'No live track after asking again');
+  next.stop();
+  await context.settled?.();
 }
 
 // Unbind mid-capture: the track ends (UNBOUND, then OnUnbound(UNBOUND), as
 // the fixture checks); after its OnUnbound the app binds the view again
 // (Clarification 8), and the page captures again.
-async function unbind(context) {
-  const {track, frames} = await firstFrames(context);
+const unbind = kind => async context => {
+  const {track, frames} = await kind.first(context);
   const ended = nextEvent(track, 'ended');
   context.command('UNBIND');
   await ended;
   check(track.readyState === 'ended', 'Track live after Unbind');
-  const again = await firstFrames(context, await captureWhenBound(context.media));
+  const again = await kind.first(
+      context, await captureWhenBound(context.media, kind.constraints));
   again.track.stop();
+  await context.settled?.();
   return {frames, rebound: again.frames};
-}
+};
 
 // stream->End(): the track ends (REVOKED) and the grant is gone, so the next
 // getUserMedia asks the app again.
-async function appEnd(context) {
-  const {track, frames} = await firstFrames(context);
+const appEnd = kind => async context => {
+  const {track, frames} = await kind.first(context);
   const ended = nextEvent(track, 'ended');
   context.command('END');
   await ended;
-  const again = await context.media.getUserMedia(exactCamera);
-  const [next] = again.getVideoTracks();
-  check(next.readyState === 'live', 'No live track after asking again');
-  next.stop();
+  await askAgain(kind, context);
   return {frames, asked_again: true};
-}
+};
 
 // Grant reuse, then RevokeGrants: a second getUserMedia reuses the grant
 // (no request; a second stream on the same device); revoking ends both
 // tracks (REVOKED) and the next getUserMedia asks again.
-async function revoke(context) {
-  const {track, frames} = await firstFrames(context);
-  const reused = await context.media.getUserMedia(exactCamera);
-  const [second] = reused.getVideoTracks();
+const revoke = kind => async context => {
+  const {track, frames} = await kind.first(context);
+  const [second] = kind.tracks(await context.media.getUserMedia(kind.constraints));
   check(second.readyState === 'live' && track.readyState === 'live',
         'Grant reuse did not give a second live track');
   const ended = Promise.all([nextEvent(track, 'ended'), nextEvent(second, 'ended')]);
   context.command('REVOKE');
   await ended;
-  const again = await context.media.getUserMedia(exactCamera);
-  const [next] = again.getVideoTracks();
-  check(next.readyState === 'live', 'No live track after asking again');
-  next.stop();
+  await askAgain(kind, context);
   return {frames, reused: true, asked_again: true};
-}
+};
 
-export const contractCases = {'unbind': unbind, 'app-end': appEnd, 'revoke': revoke};
+export const contractCases = {
+  'unbind': unbind(kinds.camera),
+  'app-end': appEnd(kinds.camera),
+  'revoke': revoke(kinds.camera),
+  'mic-unbind': unbind(kinds.microphone),
+  'mic-app-end': appEnd(kinds.microphone),
+  'mic-revoke': revoke(kinds.microphone),
+};

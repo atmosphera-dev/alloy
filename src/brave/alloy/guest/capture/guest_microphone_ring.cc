@@ -246,7 +246,10 @@ bool GuestMicrophoneReader::Map(const base::ScopedFD& fd) {
     return false;
   }
   storage_ = static_cast<const GuestMicrophoneStorage*>(map);
-  if (storage_->commit.load(std::memory_order_acquire) != 0) {
+  // No packet can precede the mapping (the app gets slots only after it),
+  // but loss the app saw before it can (Note (2), decision k): the next
+  // Snapshot reads it like any later gap.
+  if (DecodeWatermark(storage_->commit.load(std::memory_order_acquire)).packets) {
     invalid_ = true;
     return false;
   }

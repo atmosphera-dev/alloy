@@ -97,7 +97,11 @@ class GuestMicrophoneClientTest : public testing::Test {
       const auto ring = UnpackDisplayAudioRing(payload);
       EXPECT_TRUE(ring && ring->first == kOwner &&
                   ring->second == (AudioStartSettings{1, kDefaultAudioCapacity}));
-      EXPECT_TRUE(reader.Map(fd));
+      if (defer_map) {
+        deferred_ring = std::move(fd);  // The guest maps it later.
+      } else {
+        EXPECT_TRUE(reader.Map(fd));
+      }
       ++mapped;
       mapped_reply = std::move(completion);
       return true;
@@ -164,6 +168,8 @@ class GuestMicrophoneClientTest : public testing::Test {
   std::vector<Call> calls;
   GuestMicrophoneReader reader{kOwner, 1, kDefaultAudioCapacity};
   guest::ExtensionCompletion mapped_reply;
+  bool defer_map = false;
+  base::ScopedFD deferred_ring;
   struct FrameCall {
     std::string payload;
     base::ScopedFD fd;
@@ -261,6 +267,27 @@ TEST_F(GuestMicrophoneClientTest, AnsweredRequestEndsOnceOnDisconnect) {
   tasks.RunUntilIdle();
   EXPECT_EQ((std::vector<std::string>{"request", "request-ended", "unbound"}),
             provider->events);
+}
+
+// Note (2): audio the app writes before the guest mapped the ring is FULL and
+// one gap, on the watermark at once (decision k). The guest still maps that
+// ring when the loss reached the client before the guest mapped it.
+TEST_F(GuestMicrophoneClientTest, LossBeforeTheGuestMapsTheRingKeepsItMappable) {
+  defer_map = true;
+  Bind();
+  ASSERT_NO_FATAL_FAILURE(StartMicrophone());
+  ASSERT_TRUE(provider->start->Started(1, kDefaultAudioCapacity));
+  // Before the answer runs: the loss is delivered right behind it.
+  EXPECT_EQ(AudioWriteResult::kFull, Write(1));
+  tasks.RunUntilIdle();
+  ASSERT_EQ(1, mapped);
+  ASSERT_TRUE(reader.Map(deferred_ring));
+  EXPECT_EQ((GuestMicrophoneWatermark{0, 1}), reader.Snapshot());
+  mapped_reply(ProviderResult::kOk, 0, {});
+  tasks.RunUntilIdle();
+  EXPECT_EQ(AudioWriteResult::kAccepted, Write(2));
+  tasks.RunUntilIdle();
+  EXPECT_EQ((GuestMicrophoneWatermark{1, 1}), reader.Snapshot());
 }
 
 TEST_F(GuestMicrophoneClientTest, OnlyExactCreditAndOwnCompletionReopenRing) {

@@ -208,6 +208,34 @@ TEST(GuestMicrophoneRingTest, AudioStreamTerminalDrainsOnlyOnACleanEnd) {
   }
 }
 
+// Loss the app saw before the guest mapped the ring is already on the
+// watermark (decision k); the guest maps that ring and the next packet
+// carries the gap (Note (2)). A ring with a committed packet isn't mapped.
+TEST(GuestMicrophoneRingTest, LossBeforeTheReaderMappedIsOnTheWatermark) {
+  GuestMicrophoneRing ring(kOwner, kMapping);
+  GuestMicrophoneReader reader(kOwner, 1, kDefaultAudioCapacity);
+  ASSERT_TRUE(ring.Configure(1, kDefaultAudioCapacity));
+  ring.CommitGap({base::Milliseconds(10), 1});
+  ASSERT_TRUE(reader.Map(ring.DuplicateRing()));
+  EXPECT_EQ((GuestMicrophoneWatermark{0, 1}), reader.Snapshot());
+  ASSERT_TRUE(ring.Write(Packet(1)));
+  const auto limit = reader.Snapshot();
+  ASSERT_TRUE(limit);
+  EXPECT_EQ((GuestMicrophoneWatermark{1, 1}), *limit);
+  const auto packet =
+      reader.Read({kOwner, 1}, guest::media::SessionClock(kOrigin), *limit);
+  ASSERT_TRUE(packet);
+  EXPECT_EQ(1u, packet->gap_count);
+  EXPECT_EQ(base::Milliseconds(10), packet->gap_duration);
+
+  GuestMicrophoneRing written(kOwner, kMapping);
+  ASSERT_TRUE(written.Configure(1, kDefaultAudioCapacity));
+  ASSERT_TRUE(written.Write(Packet(1)));
+  GuestMicrophoneReader late(kOwner, 1, kDefaultAudioCapacity);
+  EXPECT_FALSE(late.Map(written.DuplicateRing()));
+  EXPECT_TRUE(late.invalid());
+}
+
 TEST(GuestMicrophoneRingTest, RejectsInvalidSharedWatermark) {
   GuestMicrophoneRing ring(kOwner, kMapping);
   ASSERT_TRUE(ring.Configure(1, kDefaultAudioCapacity));

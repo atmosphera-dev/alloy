@@ -1,0 +1,74 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#ifndef CONTENT_BROWSER_ALLOY_CAMERA_CAPTURE_H_
+#define CONTENT_BROWSER_ALLOY_CAMERA_CAPTURE_H_
+
+#include <vector>
+
+#include "base/memory/weak_ptr.h"
+#include "base/time/time.h"
+#include "brave/alloy/guest/capture/camera_broker.h"
+#include "brave/alloy/guest/capture/camera_catalog.h"
+#include "content/common/content_export.h"
+#include "content/public/browser/weak_document_ptr.h"
+#include "third_party/blink/public/common/mediastream/media_devices.h"
+
+namespace base {
+class SupportsUserData;
+}
+namespace gfx {
+class ColorSpace;
+}
+
+namespace content {
+class RenderFrameHost;
+class WebContents;
+struct MediaStreamRequest;
+
+// Internal binding for this exact view, never an outer view or its context.
+CONTENT_EXPORT bool BindAlloyCamera(
+    WebContents& view,
+    std::shared_ptr<alloy::capture::CameraProvider> provider,
+    std::vector<alloy::capture::CameraCatalogEntry> catalog);
+
+// Regular-view ingress on UI. Only the stream ID issued by this view's
+// binding can address a feed; neither catalog nor Chromium endpoint IDs can.
+struct AlloyCameraPlane {
+  base::span<const uint8_t> bytes;
+  size_t stride;
+};
+
+CONTENT_EXPORT bool WriteAlloyCameraFrame(
+    WebContents& view,
+    uint64_t stream_id,
+    alloy::capture::VideoFrameFormat format,
+    base::span<const AlloyCameraPlane> planes,
+    base::TimeTicks captured,
+    const gfx::ColorSpace& color_space);
+CONTENT_EXPORT bool SetAlloyCameraMuted(WebContents& view,
+                                       uint64_t stream_id,
+                                       bool muted);
+
+// Construct on UI as the renderer's receiver binds, and resolve only on UI.
+class CONTENT_EXPORT AlloyCameraAdmission {
+ public:
+  explicit AlloyCameraAdmission(RenderFrameHost& frame);
+  ~AlloyCameraAdmission();
+
+  RenderFrameHost* GetLiveFrame() const;
+  std::vector<alloy::capture::CameraCatalogEntry> Catalog() const;
+  blink::WebMediaDeviceInfoArray Enumerate() const;
+  alloy::capture::CaptureRelease Request(
+      const MediaStreamRequest& request,
+      base::span<const alloy::capture::CameraCandidate> selection,
+      alloy::capture::CameraBroker::RequestReady ready) const;
+
+ private:
+  const WeakDocumentPtr document_;
+  const base::WeakPtr<base::SupportsUserData> owner_;
+  const uint64_t document_id_;
+};
+
+}  // namespace content
+
+#endif  // CONTENT_BROWSER_ALLOY_CAMERA_CAPTURE_H_

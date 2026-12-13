@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iostream>
 #include <list>
 #include <memory>
 #include <numbers>
@@ -32,6 +33,8 @@ CefWrapperType CefCppToCRefCounted<AlloyGuestView_999999_CppToC,
 namespace {
 
 using alloy::capture::MicrophonePacket;
+using alloy::capture::CaptureStopReason;
+using alloy::capture::MicrophoneIngressAccounting;
 using alloy::capture::MicrophoneSamples;
 using alloy::capture::kMicrophonePacketFrames;
 using alloy::capture::kMicrophoneSampleRate;
@@ -81,7 +84,8 @@ class ToneStream {
 
 class NumberedToneProvider final : public alloy::capture::MicrophoneProvider {
  public:
-  explicit NumberedToneProvider(bool allow) : allow_(allow) {}
+  explicit NumberedToneProvider(bool allow, bool regular = false)
+      : allow_(allow), regular_(regular) {}
 
   void RequestConsent(Owner owner,
                       std::string origin,
@@ -93,6 +97,9 @@ class NumberedToneProvider final : public alloy::capture::MicrophoneProvider {
   void Start(Owner owner, std::string device, MicrophoneSamples samples) override {
     CHECK_EQ(device, kDevice);
     streams_.emplace_back(owner, std::move(samples));
+    if (regular_) {
+      std::cout << "ALLOY_LIFETIME_MIC_START " << owner.generation << std::endl;
+    }
   }
 
   void Stop(Owner owner) override {
@@ -101,8 +108,21 @@ class NumberedToneProvider final : public alloy::capture::MicrophoneProvider {
     });
   }
 
+  void Retire(Owner owner, bool started, bool,
+              MicrophoneIngressAccounting, CaptureStopReason reason) override {
+    if (!started) {
+      return;
+    }
+    Stop(owner);
+    if (regular_) {
+      std::cout << "ALLOY_LIFETIME_MIC_END " << owner.generation << ' '
+                << static_cast<int>(reason) << std::endl;
+    }
+  }
+
  private:
   const bool allow_;
+  const bool regular_;
   std::list<ToneStream> streams_;
 };
 
@@ -122,7 +142,7 @@ extern "C" CEF_EXPORT bool alloy_test_bind_numbered_microphone(int browser_id,
     return false;
   }
   const auto binding =
-      broker->Bind(std::make_shared<NumberedToneProvider>(allow));
+      broker->Bind(std::make_shared<NumberedToneProvider>(allow, true));
   return broker->SetCatalog(binding, {{kDevice, "Alloy numbered tones", 1}});
 }
 

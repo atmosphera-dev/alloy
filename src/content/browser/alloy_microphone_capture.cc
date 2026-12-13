@@ -8,6 +8,7 @@
 #include "base/check.h"
 #include "base/supports_user_data.h"
 #include "brave/alloy/guest/capture/browser_microphone_transport.h"
+#include "content/public/browser/alloy_capture_view.h"
 #include "content/public/browser/alloy_document_state.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/render_frame_host.h"
@@ -18,95 +19,116 @@
 
 namespace content {
 using Broker = alloy::capture::MicrophoneBroker;
+using CaptureOwner = alloy::capture::CaptureViewOwner;
 
-class AlloyMicrophoneDocument final : public base::SupportsUserData::Data {
+class AlloyCaptureDocument final : public base::SupportsUserData::Data {
  public:
-  explicit AlloyMicrophoneDocument(scoped_refptr<Broker> broker)
-      : broker_(std::move(broker)), id_(broker_->OpenDocument()) {}
-  ~AlloyMicrophoneDocument() override {
+  AlloyCaptureDocument(base::WeakPtr<WebContents> view,
+                       std::shared_ptr<CaptureOwner> owner,
+                       scoped_refptr<Broker> broker)
+      : view_(std::move(view)),
+        owner_(std::move(owner)),
+        broker_(std::move(broker)),
+        id_(owner_->OpenDocument()) {}
+  ~AlloyCaptureDocument() override {
     weak_factory_.InvalidateWeakPtrs();
-    broker_->RetireDocument(id_);
+    // WebContents shuts its frame trees down before WebContentsDestroyed().
+    // Close the view first so its captures end as closed, not as documents.
+    if (view_ && view_->IsBeingDestroyed()) {
+      owner_->CloseView();
+    }
+    owner_->RetireDocument(id_);
   }
 
   scoped_refptr<Broker> broker() const { return broker_; }
   Broker::Document id() const { return id_; }
-  base::WeakPtr<AlloyMicrophoneDocument> GetWeakPtr() {
+  base::WeakPtr<AlloyCaptureDocument> GetWeakPtr() {
     return weak_factory_.GetWeakPtr();
   }
 
  private:
+  const base::WeakPtr<WebContents> view_;
+  const std::shared_ptr<CaptureOwner> owner_;
   const scoped_refptr<Broker> broker_;
   const Broker::Document id_;
-  base::WeakPtrFactory<AlloyMicrophoneDocument> weak_factory_{this};
+  base::WeakPtrFactory<AlloyCaptureDocument> weak_factory_{this};
 };
 
 namespace {
-const int kMicrophoneDocumentKey = 0;
+const int kCaptureDocumentKey = 0;
 
-uint64_t NextMicrophoneViewId() {
+uint64_t NextCaptureViewId() {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   static uint64_t next_id = 0;
   CHECK(++next_id);
   return next_id;
 }
 
-class MicrophoneView final : public WebContentsObserver,
-                             public WebContentsUserData<MicrophoneView> {
+class CaptureView final : public WebContentsObserver,
+                          public WebContentsUserData<CaptureView> {
  public:
-  ~MicrophoneView() override { broker_->Close(); }
+  ~CaptureView() override { broker_->Close(); }
 
   const scoped_refptr<Broker>& broker() const { return broker_; }
+  const std::shared_ptr<CaptureOwner>& owner() const { return owner_; }
 
   void RenderFrameDeleted(RenderFrameHost* frame) override {
     // A renderer can die without destroying its RFH. Retire the canonical
     // capture document here as well as via normal document user-data teardown.
     if (auto owner = AlloyDocumentStateOwner(frame)) {
-      owner->RemoveUserData(&kMicrophoneDocumentKey);
+      owner->RemoveUserData(&kCaptureDocumentKey);
     }
   }
 
-  void WebContentsDestroyed() override { broker_->Close(); }
+  void WebContentsDestroyed() override {
+    owner_->CloseView();
+    broker_->Close();
+  }
 
  private:
-  friend class WebContentsUserData<MicrophoneView>;
+  friend class WebContentsUserData<CaptureView>;
 
-  explicit MicrophoneView(WebContents* view)
-      : MicrophoneView(view, NextMicrophoneViewId(), nullptr) {}
+  explicit CaptureView(WebContents* view)
+      : CaptureView(view, NextCaptureViewId(), nullptr) {}
 
-  MicrophoneView(WebContents* view,
-                 uint64_t view_id,
-                 std::shared_ptr<alloy::guest::ViewReferee> referee)
+  CaptureView(WebContents* view,
+              uint64_t view_id,
+              std::shared_ptr<alloy::guest::ViewReferee> referee)
       : WebContentsObserver(view),
-        WebContentsUserData<MicrophoneView>(*view),
-        broker_(base::MakeRefCounted<Broker>(
+        WebContentsUserData<CaptureView>(*view),
+        owner_(std::make_shared<CaptureOwner>(
             view_id, referee ? std::move(referee)
-                             : std::make_shared<alloy::guest::ViewReferee>(view_id),
-            alloy::capture::CreateBrowserMicrophoneTransport())) {}
+                             : std::make_shared<alloy::guest::ViewReferee>(view_id))),
+        broker_(base::MakeRefCounted<Broker>(
+            owner_, alloy::capture::CreateBrowserMicrophoneTransport())) {}
 
+  const std::shared_ptr<CaptureOwner> owner_;
   const scoped_refptr<Broker> broker_;
   WEB_CONTENTS_USER_DATA_KEY_DECL();
 };
 
-WEB_CONTENTS_USER_DATA_KEY_IMPL(MicrophoneView);
+WEB_CONTENTS_USER_DATA_KEY_IMPL(CaptureView);
 
-base::WeakPtr<AlloyMicrophoneDocument> AdmitMicrophoneDocument(
+AlloyCaptureDocument* FindCaptureDocument(base::SupportsUserData& owner) {
+  return static_cast<AlloyCaptureDocument*>(
+      owner.GetUserData(&kCaptureDocumentKey));
+}
+
+base::WeakPtr<AlloyCaptureDocument> AdmitCaptureDocument(
     RenderFrameHost& frame) {
   auto owner = AlloyDocumentStateOwner(&frame);
   auto* view = WebContents::FromRenderFrameHost(&frame);
-  if (!owner || !view || !frame.IsRenderFrameLive()) {
+  if (!owner || !view || view->IsBeingDestroyed() || !frame.IsRenderFrameLive()) {
     return {};
   }
-  if (auto* document = static_cast<AlloyMicrophoneDocument*>(
-          owner->GetUserData(&kMicrophoneDocumentKey))) {
+  if (auto* document = FindCaptureDocument(*owner)) {
     return document->GetWeakPtr();
   }
-  auto broker = GetOrCreateAlloyMicrophoneBroker(*view);
-  if (!broker) {
-    return {};
-  }
-  auto entry = std::make_unique<AlloyMicrophoneDocument>(std::move(broker));
+  auto* capture = CaptureView::GetOrCreateForWebContents(view);
+  auto entry = std::make_unique<AlloyCaptureDocument>(
+      view->GetWeakPtr(), capture->owner(), capture->broker());
   auto weak = entry->GetWeakPtr();
-  owner->SetUserData(&kMicrophoneDocumentKey, std::move(entry));
+  owner->SetUserData(&kCaptureDocumentKey, std::move(entry));
   return weak;
 }
 
@@ -117,7 +139,34 @@ scoped_refptr<Broker> GetOrCreateAlloyMicrophoneBroker(WebContents& view) {
   if (view.IsBeingDestroyed()) {
     return nullptr;
   }
-  return MicrophoneView::GetOrCreateForWebContents(&view)->broker();
+  return CaptureView::GetOrCreateForWebContents(&view)->broker();
+}
+
+std::shared_ptr<CaptureOwner> GetOrCreateAlloyCaptureViewOwner(WebContents& view) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  return view.IsBeingDestroyed()
+             ? nullptr
+             : CaptureView::GetOrCreateForWebContents(&view)->owner();
+}
+
+CaptureOwner::Document GetOrCreateAlloyCaptureDocumentID(RenderFrameHost& frame) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  auto admission = AdmitCaptureDocument(frame);
+  return admission ? admission->id() : 0;
+}
+
+CaptureOwner::Document GetAlloyCaptureDocumentID(RenderFrameHost& frame) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  auto owner = AlloyDocumentStateOwner(&frame);
+  auto* document = owner ? FindCaptureDocument(*owner) : nullptr;
+  return document ? document->id() : 0;
+}
+
+void CloseAlloyCaptureView(WebContents& view) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  if (auto* capture = CaptureView::FromWebContents(&view)) {
+    capture->owner()->CloseView();
+  }
 }
 
 scoped_refptr<Broker> InstallAlloyGuestMicrophoneBroker(
@@ -125,14 +174,14 @@ scoped_refptr<Broker> InstallAlloyGuestMicrophoneBroker(
     uint64_t view_id,
     std::shared_ptr<alloy::guest::ViewReferee> referee) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
-  CHECK(!MicrophoneView::FromWebContents(&view));
-  MicrophoneView::CreateForWebContents(&view, view_id, std::move(referee));
-  return MicrophoneView::FromWebContents(&view)->broker();
+  CHECK(!CaptureView::FromWebContents(&view));
+  CaptureView::CreateForWebContents(&view, view_id, std::move(referee));
+  return CaptureView::FromWebContents(&view)->broker();
 }
 
 AlloyMicrophoneAdmission::AlloyMicrophoneAdmission(RenderFrameHost& frame)
     : document_(frame.GetWeakDocumentPtr()),
-      admission_(AdmitMicrophoneDocument(frame)) {
+      admission_(AdmitCaptureDocument(frame)) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
 }
 
@@ -182,10 +231,18 @@ void AlloyMicrophoneAdmission::Request(const std::string& id,
                   base::BindOnce(
                       [](scoped_refptr<Broker> broker, Ready ready,
                          Broker::Result result, Broker::Endpoint endpoint) {
-                        base::ScopedClosureRunner release;
-                        if (result == Broker::Result::kAllowed) {
-                          release.ReplaceClosure(base::BindOnce(
-                              &Broker::Stop, std::move(broker), endpoint));
+                         alloy::capture::CaptureRelease release;
+                         if (result == Broker::Result::kAllowed) {
+                           release = alloy::capture::CaptureRelease(base::BindOnce(
+                               [](scoped_refptr<Broker> broker,
+                                  Broker::Endpoint endpoint,
+                                  alloy::capture::CaptureStopReason reason) {
+                                 if (reason == alloy::capture::CaptureStopReason::kUnspecified) {
+                                   broker->Stop(endpoint);
+                                 } else {
+                                   broker->RecordStop(endpoint, reason);
+                                 }
+                               }, std::move(broker), endpoint));
                         }
                         std::move(ready).Run(result, endpoint,
                                              std::move(release));

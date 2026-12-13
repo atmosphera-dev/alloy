@@ -1,0 +1,467 @@
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -2868,12 +2868,14 @@
+     sources += [
+       "//brave/alloy/guest/capture/browser_microphone_transport.cc",
+       "//brave/alloy/guest/capture/browser_microphone_transport.h",
++      "alloy_camera_capture.cc",
++      "alloy_camera_capture.h",
+       "alloy_microphone_capture.cc",
+       "alloy_microphone_capture.h",
+       "accessibility/browser_accessibility_state_impl_auralinux.cc",
+       "accessibility/browser_accessibility_state_impl_auralinux.h",
+     ]
+-    deps += [ "//brave/alloy/guest/capture:microphone_broker" ]
++    deps += [ "//brave/alloy/guest/capture" ]
+   }
+ 
+   if (is_chromeos) {
+--- a/content/browser/browser_interface_binders.cc
++++ b/content/browser/browser_interface_binders.cc
+@@ -25,6 +25,7 @@
+ #include "components/viz/host/gpu_client.h"
+ #include "components/vrp_flags/buildflags.h"
+ #if BUILDFLAG(IS_LINUX)
++#include "content/browser/alloy_camera_capture.h"
+ #include "content/browser/alloy_microphone_capture.h"
+ #endif
+ 
+@@ -1251,6 +1252,7 @@
+                   /*is_outermost_main_frame=*/
+                   frame->GetParentOrOuterDocument() == nullptr,
+                   std::make_shared<const AlloyMicrophoneAdmission>(*frame),
++                  std::make_shared<const AlloyCameraAdmission>(*frame),
+                   std::move(receiver)));
+         },
+         base::Unretained(media_stream_manager)));
+@@ -1266,6 +1268,7 @@
+                   &MediaStreamDispatcherHost::Create, frame->GetGlobalId(),
+                   base::Unretained(manager),
+                   std::make_shared<const AlloyMicrophoneAdmission>(*frame),
++                  std::make_shared<const AlloyCameraAdmission>(*frame),
+                   std::move(receiver)));
+         },
+         base::Unretained(media_stream_manager)));
+@@ -1276,13 +1279,13 @@
+             host->GetMainFrame()->GetGlobalFrameToken(), host->GetGlobalId(),
+             base::Unretained(media_stream_manager),
+             /*is_outermost_main_frame=*/host->GetParentOrOuterDocument() ==
+-                nullptr, /*microphone_admission=*/nullptr),
++                nullptr, /*microphone_admission=*/nullptr, /*camera_admission=*/nullptr),
+         GetIOThreadTaskRunner({}));
+ 
+     map->Add<blink::mojom::MediaStreamDispatcherHost>(
+         base::BindRepeating(&MediaStreamDispatcherHost::Create,
+                             host->GetGlobalId(),
+-                            base::Unretained(media_stream_manager), nullptr),
++                            base::Unretained(media_stream_manager), nullptr, nullptr),
+         GetIOThreadTaskRunner({}));
+ #endif
+ 
+--- a/content/browser/renderer_host/media/media_devices_dispatcher_host.h
++++ b/content/browser/renderer_host/media/media_devices_dispatcher_host.h
+@@ -29,6 +29,7 @@
+ 
+ namespace content {
+ 
++class AlloyCameraAdmission;
+ class AlloyMicrophoneAdmission;
+ class AudioOutputAuthorizationHandler;
+ class MediaStreamManager;
+@@ -42,6 +43,8 @@
+       MediaStreamManager* media_stream_manager,
+       bool is_outermost_main_frame,
+       std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission =
++          nullptr,
++      std::shared_ptr<const AlloyCameraAdmission> camera_admission =
+           nullptr);
+ 
+   MediaDevicesDispatcherHost(const MediaDevicesDispatcherHost&) = delete;
+@@ -56,6 +59,7 @@
+       MediaStreamManager* media_stream_manager,
+       bool is_outermost_main_frame,
+       std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission,
++      std::shared_ptr<const AlloyCameraAdmission> camera_admission,
+       mojo::PendingReceiver<blink::mojom::MediaDevicesDispatcherHost> receiver);
+ 
+   // blink::mojom::MediaDevicesDispatcherHost implementation.
+@@ -216,6 +220,7 @@
+   // The following fields can only be accessed on the IO thread.
+   const raw_ptr<MediaStreamManager> media_stream_manager_;
+   const std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission_;
++  const std::shared_ptr<const AlloyCameraAdmission> camera_admission_;
+ 
+   SelectAudioOutputCallback select_audio_output_callback_;
+ 
+--- a/content/browser/renderer_host/media/media_devices_dispatcher_host.cc
++++ b/content/browser/renderer_host/media/media_devices_dispatcher_host.cc
+@@ -24,6 +24,7 @@
+ #include "content/browser/bad_message.h"
+ #if BUILDFLAG(IS_LINUX)
+ #include "brave/alloy/guest/capture/native_audio_input.h"
++#include "content/browser/alloy_camera_capture.h"
+ #include "content/browser/alloy_microphone_capture.h"
+ #endif
+ #include "content/browser/media/media_devices_permission_checker.h"
+@@ -94,12 +95,14 @@
+     MediaStreamManager* media_stream_manager,
+     bool is_outermost_main_frame,
+     std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission,
++    std::shared_ptr<const AlloyCameraAdmission> camera_admission,
+     mojo::PendingReceiver<blink::mojom::MediaDevicesDispatcherHost> receiver) {
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M152);
+   media_stream_manager->media_devices_manager()->RegisterDispatcherHost(
+       std::make_unique<MediaDevicesDispatcherHost>(
+           main_frame_host_token, render_frame_host_id, media_stream_manager,
+-          is_outermost_main_frame, std::move(microphone_admission)),
++          is_outermost_main_frame, std::move(microphone_admission),
++          std::move(camera_admission)),
+       std::move(receiver));
+ }
+ 
+@@ -108,12 +111,14 @@
+     GlobalRenderFrameHostId render_frame_host_id,
+     MediaStreamManager* media_stream_manager,
+     bool is_outermost_main_frame,
+-    std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission)
++    std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission,
++    std::shared_ptr<const AlloyCameraAdmission> camera_admission)
+     : main_frame_host_token_(main_frame_host_token),
+       render_frame_host_id_(render_frame_host_id),
+       is_outermost_main_frame_(is_outermost_main_frame),
+       media_stream_manager_(media_stream_manager),
+       microphone_admission_(std::move(microphone_admission)),
++      camera_admission_(std::move(camera_admission)),
+       num_pending_audio_input_parameters_(0),
+       authorization_handler_factory_callback_(base::BindRepeating(
+           &MediaDevicesDispatcherHost::CreateAuthorizationHandler,
+@@ -401,6 +406,34 @@
+     GetVideoInputCapabilitiesCallback client_callback,
+     const MediaDeviceSaltAndOrigin& salt_and_origin) {
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M152);
++#if BUILDFLAG(IS_LINUX)
++  if (camera_admission_) {
++    GetUIThreadTaskRunner({})->PostTaskAndReplyWithResult(
++        FROM_HERE,
++        base::BindOnce(
++            [](std::shared_ptr<const AlloyCameraAdmission> admission,
++               const MediaDeviceSaltAndOrigin& salt_and_origin) {
++              std::vector<blink::mojom::VideoInputDeviceCapabilitiesPtr> devices;
++              for (const auto& entry : admission->Catalog()) {
++                auto capabilities = blink::mojom::VideoInputDeviceCapabilities::New();
++                capabilities->device_id =
++                    GetHMACForRawMediaDeviceID(salt_and_origin, entry.id);
++                capabilities->group_id = GetHMACForRawMediaDeviceID(
++                    salt_and_origin, entry.group_id, /*use_group_salt=*/true);
++                capabilities->require_native_format = true;
++                for (const auto& format : entry.formats) {
++                  capabilities->formats.push_back(
++                      *alloy::capture::ToChromiumCameraFormat(format));
++                }
++                devices.push_back(std::move(capabilities));
++              }
++              return devices;
++            },
++            camera_admission_, salt_and_origin),
++        std::move(client_callback));
++    return;
++  }
++#endif
+   MediaDevicesManager::BoolDeviceTypes requested_types;
+   // Also request audio devices to make sure the heuristic to determine
+   // the video group ID works.
+--- a/content/browser/renderer_host/media/media_stream_dispatcher_host.h
++++ b/content/browser/renderer_host/media/media_stream_dispatcher_host.h
+@@ -32,6 +32,7 @@
+ 
+ namespace content {
+ 
++class AlloyCameraAdmission;
+ class AlloyMicrophoneAdmission;
+ class MediaStreamManager;
+ 
+@@ -44,7 +45,9 @@
+   MediaStreamDispatcherHost(
+       GlobalRenderFrameHostId render_frame_host_id,
+       MediaStreamManager* media_stream_manager,
+-      std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission = nullptr);
++      std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission = nullptr,
++      std::shared_ptr<const AlloyCameraAdmission> camera_admission =
++          nullptr);
+ 
+   MediaStreamDispatcherHost(const MediaStreamDispatcherHost&) = delete;
+   MediaStreamDispatcherHost& operator=(const MediaStreamDispatcherHost&) =
+@@ -55,6 +58,7 @@
+       GlobalRenderFrameHostId render_frame_host_id,
+       MediaStreamManager* media_stream_manager,
+       std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission,
++      std::shared_ptr<const AlloyCameraAdmission> camera_admission,
+       mojo::PendingReceiver<blink::mojom::MediaStreamDispatcherHost> receiver);
+ 
+   void OnWebContentsFocused();
+@@ -233,6 +237,7 @@
+   const int requester_id_;
+   raw_ptr<MediaStreamManager> media_stream_manager_;
+   const std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission_;
++  const std::shared_ptr<const AlloyCameraAdmission> camera_admission_;
+   mojo::Remote<blink::mojom::MediaStreamDeviceObserver>
+       media_stream_device_observer_;
+   GetMediaDeviceSaltAndOriginCallback get_salt_and_origin_cb_;
+--- a/content/browser/renderer_host/media/media_stream_dispatcher_host.cc
++++ b/content/browser/renderer_host/media/media_stream_dispatcher_host.cc
+@@ -214,11 +214,13 @@
+ MediaStreamDispatcherHost::MediaStreamDispatcherHost(
+     GlobalRenderFrameHostId render_frame_host_id,
+     MediaStreamManager* media_stream_manager,
+-    std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission)
++    std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission,
++    std::shared_ptr<const AlloyCameraAdmission> camera_admission)
+     : render_frame_host_id_(render_frame_host_id),
+       requester_id_(next_requester_id_++),
+       media_stream_manager_(media_stream_manager),
+       microphone_admission_(std::move(microphone_admission)),
++      camera_admission_(std::move(camera_admission)),
+       get_salt_and_origin_cb_(
+           base::BindRepeating(&GetMediaDeviceSaltAndOrigin)) {
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M152);
+@@ -246,12 +248,14 @@
+     GlobalRenderFrameHostId render_frame_host_id,
+     MediaStreamManager* media_stream_manager,
+     std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission,
++    std::shared_ptr<const AlloyCameraAdmission> camera_admission,
+     mojo::PendingReceiver<blink::mojom::MediaStreamDispatcherHost> receiver) {
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M152);
+ 
+   media_stream_manager->RegisterDispatcherHost(
+       std::make_unique<MediaStreamDispatcherHost>(
+-          render_frame_host_id, media_stream_manager, std::move(microphone_admission)),
++          render_frame_host_id, media_stream_manager, std::move(microphone_admission),
++          std::move(camera_admission)),
+       std::move(receiver));
+ }
+ 
+@@ -350,7 +354,7 @@
+             weak_factory_.GetWeakPtr()),
+         base::BindRepeating(&MediaStreamDispatcherHost::OnZoomLevelChange,
+                             weak_factory_.GetWeakPtr()),
+-        microphone_admission_);
++        microphone_admission_, camera_admission_);
+     pending_requests_.pop_front();
+   }
+ }
+@@ -563,7 +567,7 @@
+           weak_factory_.GetWeakPtr()),
+       base::BindRepeating(&MediaStreamDispatcherHost::OnZoomLevelChange,
+                           weak_factory_.GetWeakPtr()),
+-      microphone_admission_);
++      microphone_admission_, camera_admission_);
+ }
+ 
+ void MediaStreamDispatcherHost::CancelRequest(int page_request_id) {
+--- a/content/browser/renderer_host/media/media_stream_manager.h
++++ b/content/browser/renderer_host/media/media_stream_manager.h
+@@ -242,7 +242,9 @@
+       DeviceCaptureHandleChangeCallback device_capture_handle_change_callback,
+       ZoomLevelChangeCallback zoom_level_change_callback,
+       std::shared_ptr<const class AlloyMicrophoneAdmission>
+-          microphone_admission = nullptr);
++          microphone_admission = nullptr,
++      std::shared_ptr<const class AlloyCameraAdmission>
++          camera_admission = nullptr);
+ 
+   // Accesses an existing open device, identified by |device_session_id|,
+   // and associates it with a new DeviceRequest. This device is then returned by
+--- a/content/browser/renderer_host/media/media_stream_manager.cc
++++ b/content/browser/renderer_host/media/media_stream_manager.cc
+@@ -39,6 +39,7 @@
+ #include "content/browser/renderer_host/media/in_process_video_capture_provider.h"
+ #include "content/browser/renderer_host/media/media_capture_devices_impl.h"
+ #if BUILDFLAG(IS_LINUX)
++#include "content/browser/alloy_camera_capture.h"
+ #include "content/browser/alloy_microphone_capture.h"
+ #endif
+ #include "content/browser/renderer_host/media/media_devices_manager.h"
+@@ -932,6 +933,7 @@
+ 
+   std::unique_ptr<MediaStreamUIProxy> ui_proxy;
+   std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission;
++  std::shared_ptr<const AlloyCameraAdmission> camera_admission;
+ 
+   std::string tab_capture_device_id;
+ 
+@@ -1767,7 +1769,8 @@
+         device_capture_configuration_change_callback,
+     DeviceCaptureHandleChangeCallback device_capture_handle_change_callback,
+     ZoomLevelChangeCallback zoom_level_change_callback,
+-    std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission) {
++    std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission,
++    std::shared_ptr<const AlloyCameraAdmission> camera_admission) {
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M158);
+   SendLogMessage(GetGenerateStreamsLogString(render_frame_host_id, requester_id,
+                                              page_request_id));
+@@ -1783,6 +1786,7 @@
+           std::move(zoom_level_change_callback),
+           std::move(generate_streams_callback));
+   request->microphone_admission = std::move(microphone_admission);
++  request->camera_admission = std::move(camera_admission);
+   DeviceRequests::const_iterator request_it = AddRequest(std::move(request));
+   const std::string& label = request_it->first;
+ 
+@@ -2268,6 +2272,16 @@
+                                   request->stream_controls().audio, devices,
+                                   device_ids);
+   } else if (type == MediaStreamType::DEVICE_VIDEO_CAPTURE) {
++    const auto& controls = request->stream_controls().video;
++    if (request->camera_admission) {
++      // Unlike an ordinary device list, silently dropping an unknown HMAC
++      // would detach each following selected format from its device.
++      return !controls.alloy_camera_formats.empty() &&
++             controls.alloy_camera_formats.size() == controls.device_ids.size() &&
++             RemoveInvalidDeviceIds(request->salt_and_origin, controls, devices,
++                                    device_ids) &&
++             device_ids->size() == controls.device_ids.size();
++    }
+     return RemoveInvalidDeviceIds(request->salt_and_origin,
+                                   request->stream_controls().video, devices,
+                                   device_ids);
+@@ -2687,6 +2701,18 @@
+   }
+ 
+ #if BUILDFLAG(IS_LINUX)
++  if (request->camera_admission &&
++      video_type == MediaStreamType::DEVICE_VIDEO_CAPTURE &&
++      audio_type == MediaStreamType::NO_SERVICE) {
++    request->ui_proxy = MediaStreamUIProxy::Create();
++    request->ui_proxy->RequestAlloyCameraAccess(
++        request->DetachUIRequest(), request->camera_admission,
++        request->stream_controls().video.alloy_camera_formats,
++        base::BindOnce(&MediaStreamManager::HandleAccessRequestResponse,
++                       base::Unretained(this), label,
++                       media::AudioParameters::UnavailableDeviceParams()));
++    return;
++  }
+   if (request->microphone_admission) {
+     request->ui_proxy = MediaStreamUIProxy::Create();
+     request->ui_proxy->RequestAlloyMicrophoneAccess(
+@@ -2730,6 +2756,27 @@
+   request->SetVideoType(request->stream_controls().video.stream_type);
+ 
+ #if BUILDFLAG(IS_LINUX)
++  if (request->camera_admission &&
++      request->video_type() == MediaStreamType::DEVICE_VIDEO_CAPTURE &&
++      request->audio_type() == MediaStreamType::NO_SERVICE) {
++    GetUIThreadTaskRunner({})->PostTaskAndReplyWithResult(
++        FROM_HERE,
++        base::BindOnce(
++            [](std::shared_ptr<const AlloyCameraAdmission> admission) {
++              return admission->Enumerate();
++            },
++            request->camera_admission),
++        base::BindOnce(
++            [](MediaStreamManager* manager, const std::string& label,
++               blink::WebMediaDeviceInfoArray devices) {
++              MediaDeviceEnumeration enumeration;
++              enumeration[static_cast<size_t>(MediaDeviceType::kMediaVideoInput)] =
++                  std::move(devices);
++              manager->DevicesEnumerated(false, true, label, enumeration);
++            },
++            base::Unretained(this), label));
++    return;
++  }
+   if (request->microphone_admission) {
+     // Until another kind has a provider, never enumerate or fall back to a
+     // native, CEF or fake media UI for that kind, even in a mixed request.
+--- a/content/browser/renderer_host/media/media_stream_ui_proxy.h
++++ b/content/browser/renderer_host/media/media_stream_ui_proxy.h
+@@ -17,6 +17,7 @@
+ #include "content/public/browser/desktop_media_id.h"
+ #include "content/public/browser/media_stream_request.h"
+ #include "content/public/browser/select_audio_output_request.h"
++#include "media/capture/video_capture_types.h"
+ #include "third_party/blink/public/common/mediastream/media_stream_request.h"
+ #include "third_party/blink/public/mojom/mediastream/media_stream.mojom-shared.h"
+ #include "ui/gfx/geometry/rect.h"
+@@ -57,6 +58,11 @@
+                              ResponseCallback response_callback);
+ 
+ #if BUILDFLAG(IS_LINUX)
++  void RequestAlloyCameraAccess(
++      std::unique_ptr<MediaStreamRequest> request,
++      std::shared_ptr<const class AlloyCameraAdmission> admission,
++      std::vector<media::VideoCaptureFormat> selected_formats,
++      ResponseCallback response_callback);
+   void RequestAlloyMicrophoneAccess(
+       std::unique_ptr<MediaStreamRequest> request,
+       std::shared_ptr<const class AlloyMicrophoneAdmission> admission,
+--- a/content/browser/renderer_host/media/media_stream_ui_proxy.cc
++++ b/content/browser/renderer_host/media/media_stream_ui_proxy.cc
+@@ -13,6 +13,7 @@
+ #include "base/memory/raw_ptr.h"
+ #include "build/build_config.h"
+ #if BUILDFLAG(IS_LINUX)
++#include "content/browser/alloy_camera_capture.h"
+ #include "content/browser/alloy_microphone_capture.h"
+ #endif
+ #include "content/browser/renderer_host/render_frame_host_delegate.h"
+@@ -59,6 +60,10 @@
+   void RequestAccess(std::unique_ptr<MediaStreamRequest> request);
+ 
+ #if BUILDFLAG(IS_LINUX)
++  void RequestAlloyCameraAccess(
++      std::unique_ptr<MediaStreamRequest> request,
++      std::shared_ptr<const AlloyCameraAdmission> admission,
++      std::vector<media::VideoCaptureFormat> selected_formats);
+   void RequestAlloyMicrophoneAccess(
+       std::unique_ptr<MediaStreamRequest> request,
+       std::shared_ptr<const AlloyMicrophoneAdmission> admission);
+@@ -207,6 +212,30 @@
+ }
+ 
+ #if BUILDFLAG(IS_LINUX)
++void MediaStreamUIProxy::Core::RequestAlloyCameraAccess(
++    std::unique_ptr<MediaStreamRequest> request,
++    std::shared_ptr<const AlloyCameraAdmission> admission,
++    std::vector<media::VideoCaptureFormat> selected_formats) {
++  using Result = blink::mojom::MediaStreamRequestResult;
++  CHECK_CURRENTLY_ON(BrowserThread::UI);
++  auto* frame = admission->GetLiveFrame();
++  Result status = Result::PERMISSION_DENIED;
++  if (frame && frame->GetLastCommittedOrigin() == request->url_origin &&
++      IsFeatureEnabled(frame, false,
++                       network::mojom::PermissionsPolicyFeature::kCamera)) {
++    auto candidates = alloy::capture::ResolveCameraCandidates(
++        admission->Catalog(), request->requested_video_device_ids,
++        selected_formats);
++    // A valid selection still requires the per-view provider's consent.
++    if (!candidates) {
++      status = Result::NO_HARDWARE;
++    }
++  }
++  ProcessAccessRequestResponse(request->render_process_id,
++      request->render_frame_id, request->url_origin,
++      blink::mojom::StreamDevicesSet(), status, nullptr);
++}
++
+ void MediaStreamUIProxy::Core::RequestAlloyMicrophoneAccess(
+     std::unique_ptr<MediaStreamRequest> request,
+     std::shared_ptr<const AlloyMicrophoneAdmission> admission) {
+@@ -535,6 +564,19 @@
+ }
+ 
+ #if BUILDFLAG(IS_LINUX)
++void MediaStreamUIProxy::RequestAlloyCameraAccess(
++    std::unique_ptr<MediaStreamRequest> request,
++    std::shared_ptr<const AlloyCameraAdmission> admission,
++    std::vector<media::VideoCaptureFormat> selected_formats,
++    ResponseCallback response_callback) {
++  CHECK_CURRENTLY_ON(BrowserThread::IO);
++  response_callback_ = std::move(response_callback);
++  GetUIThreadTaskRunner({})->PostTask(
++      FROM_HERE, base::BindOnce(&Core::RequestAlloyCameraAccess,
++                               core_->GetWeakPtr(), std::move(request),
++                               std::move(admission), std::move(selected_formats)));
++}
++
+ void MediaStreamUIProxy::RequestAlloyMicrophoneAccess(
+     std::unique_ptr<MediaStreamRequest> request,
+     std::shared_ptr<const AlloyMicrophoneAdmission> admission,

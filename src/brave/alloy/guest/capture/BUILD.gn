@@ -6,7 +6,14 @@ source_set("capture") {
   sources = [ "provider.cc" ]
   deps = [ "..:provider_api" ]
   if (is_linux) {
+    deps += [ "//media" ]
     sources += [
+      "camera_broker.cc",
+      "camera_broker.h",
+      "camera_catalog.cc",
+      "camera_catalog.h",
+      "camera_stream_start.cc",
+      "camera_stream_start.h",
       "guest_microphone_client.cc",
       "guest_microphone_client.h",
       "guest_microphone_control.h",
@@ -14,24 +21,43 @@ source_set("capture") {
       "guest_microphone_host.h",
       "guest_microphone_ring.cc",
       "guest_microphone_ring.h",
+      "video_frame_pool.cc",
+      "video_frame_pool.h",
     ]
-    public_deps = [ "../media", ":microphone_broker" ]
+    public_deps = [
+      "../media",
+      ":capture_view_owner",
+      ":microphone_broker",
+      "//media/capture:capture_base",
+    ]
   }
 }
 
 if (is_linux) {
+  source_set("capture_view_owner") {
+    sources = [
+      "capture_view_owner.cc",
+      "capture_view_owner.h",
+    ]
+    public_deps = [ "..:provider_api", "//base" ]
+  }
+
   source_set("microphone_broker") {
     sources = [
       "microphone_broker.cc",
       "microphone_broker.h",
       "microphone_packet_delivery.h",
     ]
-    public_deps = [ "..:provider_api", "//base" ]
+    public_deps = [ ":capture_view_owner", "..:provider_api", "//base" ]
   }
 
   test("alloy_capture_unittests") {
     sources = [
+      "camera_broker_unittest.cc",
+      "camera_catalog_unittest.cc",
+      "camera_stream_start_unittest.cc",
       "capture_referee_unittest.cc",
+      "capture_view_owner_unittest.cc",
       "guest_microphone_client_unittest.cc",
       "guest_microphone_host_unittest.cc",
       "guest_microphone_ring_unittest.cc",
@@ -39,6 +65,7 @@ if (is_linux) {
       "microphone_packet_delivery_unittest.cc",
       "native_audio_input_unittest.cc",
       "native_audio_sources_unittest.cc",
+      "video_frame_pool_unittest.cc",
     ]
     deps = [
       "../media",

@@ -1,0 +1,200 @@
+--- a/third_party/blink/public/mojom/mediastream/media_devices.mojom
++++ b/third_party/blink/public/mojom/mediastream/media_devices.mojom
+@@ -45,6 +45,8 @@
+   array<media.mojom.VideoCaptureFormat> formats;
+   FacingMode facing_mode;
+   media.mojom.CameraAvailability? availability;
++  // Alloy catalog formats must satisfy required constraints natively.
++  bool require_native_format;
+ };
+ 
+ enum AudioOutputStatus {
+--- a/third_party/blink/public/mojom/mediastream/media_stream.mojom
++++ b/third_party/blink/public/mojom/mediastream/media_stream.mojom
+@@ -186,6 +186,7 @@
+ struct TrackControls {
+   MediaStreamType stream_type;
+   array<string> device_ids;
++  array<media.mojom.VideoCaptureFormat> alloy_camera_formats;
+ };
+ 
+ // See common/mediastream/media_stream_controls.h.
+--- a/third_party/blink/public/common/mediastream/media_stream_controls.h
++++ b/third_party/blink/public/common/mediastream/media_stream_controls.h
+@@ -6,6 +6,9 @@
+ #define THIRD_PARTY_BLINK_PUBLIC_COMMON_MEDIASTREAM_MEDIA_STREAM_CONTROLS_H_
+ 
+ #include <string>
++#include <vector>
++
++#include "media/capture/video_capture_types.h"
+ 
+ #include "third_party/blink/public/common/common_export.h"
+ #include "third_party/blink/public/common/mediastream/media_stream_request.h"
+@@ -37,6 +40,10 @@
+   // An empty string represents the default device.
+   // A nonempty string represents a specific device.
+   std::vector<std::string> device_ids;
++
++  // One Blink-selected native format per eligible device ID for Alloy
++  // camera capture. The browser validates these against the view catalog.
++  std::vector<media::VideoCaptureFormat> alloy_camera_formats;
+ };
+ 
+ // StreamControls describes what is sent to the browser process
+--- a/third_party/blink/public/common/mediastream/media_stream_mojom_traits.h
++++ b/third_party/blink/public/common/mediastream/media_stream_mojom_traits.h
+@@ -81,6 +81,11 @@
+     return controls.device_ids;
+   }
+ 
++  static const std::vector<media::VideoCaptureFormat>& alloy_camera_formats(
++      const blink::TrackControls& controls) {
++    return controls.alloy_camera_formats;
++  }
++
+   static bool Read(blink::mojom::TrackControlsDataView input,
+                    blink::TrackControls* out);
+ };
+--- a/third_party/blink/common/mediastream/media_stream_mojom_traits.cc
++++ b/third_party/blink/common/mediastream/media_stream_mojom_traits.cc
+@@ -72,6 +72,17 @@
+   if (out->device_ids.size() > kMaxDeviceIdCount) {
+     return false;
+   }
++  mojo::ArrayDataView<media::mojom::VideoCaptureFormatDataView> format_data;
++  input.GetAlloyCameraFormatsDataView(&format_data);
++  if (format_data.size() > kMaxDeviceIdCount ||
++      !input.ReadAlloyCameraFormats(&out->alloy_camera_formats)) {
++    return false;
++  }
++  if (!out->alloy_camera_formats.empty() &&
++      (out->stream_type != blink::mojom::MediaStreamType::DEVICE_VIDEO_CAPTURE ||
++       out->alloy_camera_formats.size() != out->device_ids.size())) {
++    return false;
++  }
+   for (const auto& device_id : out->device_ids) {
+     if (out->stream_type ==
+             blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE ||
+--- a/third_party/blink/renderer/modules/mediastream/media_stream_constraints_util_video_device.h
++++ b/third_party/blink/renderer/modules/mediastream/media_stream_constraints_util_video_device.h
+@@ -42,6 +42,7 @@
+   media::VideoCaptureControlSupport control_support;
+   Vector<media::VideoCaptureFormat> formats;
+   mojom::blink::FacingMode facing_mode;
++  bool require_native_format = false;
+ };
+ 
+ struct MODULES_EXPORT VideoDeviceCaptureCapabilities {
+--- a/third_party/blink/renderer/modules/mediastream/media_stream_constraints_util_video_device.cc
++++ b/third_party/blink/renderer/modules/mediastream/media_stream_constraints_util_video_device.cc
+@@ -203,8 +203,10 @@
+     ResolutionSet resolution_intersection_;
+   };
+ 
+-  explicit CandidateFormat(const media::VideoCaptureFormat& format)
++  CandidateFormat(const media::VideoCaptureFormat& format,
++                  bool require_native_format)
+       : format_(format),
++        require_native_format_(require_native_format),
+         resolution_set_(1,
+                         format.frame_size.height(),
+                         1,
+@@ -287,8 +289,9 @@
+ 
+     result->resolution_intersection_ = resolution_set_.Intersection(
+         ResolutionSet::FromConstraintSet(constraint_set));
+-    if (!result->rescale_intersection_.Contains(true)) {
+-      // If rescaling is not allowed, only the native resolution is allowed.
++    if (require_native_format_ || !result->rescale_intersection_.Contains(true)) {
++      // Only the native resolution is eligible for Alloy camera formats.
++      // Otherwise only intersect it when the page disallows rescaling.
+       result->resolution_intersection_ =
+           result->resolution_intersection_.Intersection(
+               ResolutionSet::FromExactResolution(NativeWidth(),
+@@ -308,7 +311,9 @@
+       return std::nullopt;
+     }
+ 
+-    if (!SatisfiesFrameRateConstraint(constraint_set.frame_rate)) {
++    if (!SatisfiesFrameRateConstraint(constraint_set.frame_rate) ||
++        (require_native_format_ &&
++         !constraint_set.frame_rate.Matches(NativeFrameRate()))) {
+       UpdateFailedConstraintName(constraint_set.frame_rate,
+                                  failed_constraint_name);
+       return std::nullopt;
+@@ -466,6 +471,7 @@
+ 
+   // Native format for this candidate.
+   media::VideoCaptureFormat format_;
++  const bool require_native_format_;
+ 
+   // Contains the set of allowed resolutions allowed by |format_| and subject
+   // to applied constraints.
+@@ -1156,7 +1162,7 @@
+     }
+ 
+     for (auto& format : device.formats) {
+-      CandidateFormat candidate_format(format);
++      CandidateFormat candidate_format(format, device.require_native_format);
+       if (auto candidate_format_result =
+               candidate_format.TryToApplyConstraintSet(
+                   constraints.Basic(), &failed_constraint_name)) {
+@@ -1259,6 +1265,8 @@
+     device_capabilities.device_capabilities.emplace_back(
+         device.device_id, device.group_id, device.control_support,
+         device.formats, device.facing_mode);
++    device_capabilities.device_capabilities.front().require_native_format =
++        device.require_native_format;
+     device_capabilities.noise_reduction_capabilities =
+         capabilities.noise_reduction_capabilities;
+     const auto device_settings = SelectSettingsVideoDeviceCapture(
+--- a/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
++++ b/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
+@@ -274,6 +274,8 @@
+     capabilities.emplace_back(capability->device_id, capability->group_id,
+                               capability->control_support, capability->formats,
+                               capability->facing_mode);
++    capabilities.back().require_native_format =
++        capability->require_native_format;
+   }
+ 
+   return capabilities;
+@@ -1119,6 +1121,10 @@
+   }
+ 
+   // Do constraints processing.
++  const bool is_alloy_camera = std::ranges::any_of(
++      capabilities.device_capabilities,
++      &blink::VideoInputDeviceCapabilities::require_native_format);
++  auto& video_controls = current_request_info_->stream_controls()->video;
+   if (ShouldDeferDeviceSettingsSelection(
+           user_media_request->MediaRequestType(),
+           user_media_request->VideoMediaStreamType())) {
+@@ -1141,8 +1147,11 @@
+     eligible_ids.reserve(eligible_settings->size());
+     for (const auto& settings : eligible_settings.value()) {
+       eligible_ids.push_back(settings.device_id());
+-    }
+-    current_request_info_->stream_controls()->video.device_ids = eligible_ids;
++      if (is_alloy_camera) {
++        video_controls.alloy_camera_formats.push_back(settings.Format());
++      }
++    }
++    video_controls.device_ids = std::move(eligible_ids);
+     current_request_info_->SetEligibleVideoCaptureSettings(
+         std::move(eligible_settings.value()));
+   } else {
+@@ -1160,8 +1169,10 @@
+       GetUserMediaRequestFailed(result, failed_constraint_name);
+       return;
+     }
+-    current_request_info_->stream_controls()->video.device_ids = {
+-        settings.device_id()};
++    video_controls.device_ids = {settings.device_id()};
++    if (is_alloy_camera) {
++      video_controls.alloy_camera_formats = {settings.Format()};
++    }
+     current_request_info_->SetVideoCaptureSettings(
+         settings, false /* is_content_capture */);
+   }

@@ -7,16 +7,22 @@
 #include <vector>
 
 #include "base/memory/weak_ptr.h"
-#include "base/functional/callback_helpers.h"
 #include "brave/alloy/guest/capture/microphone_broker.h"
 #include "content/common/content_export.h"
 #include "content/public/browser/weak_document_ptr.h"
 #include "third_party/blink/public/common/mediastream/media_devices.h"
 
 namespace content {
-class AlloyMicrophoneDocument;
+class AlloyCaptureDocument;
 class RenderFrameHost;
 class WebContents;
+
+CONTENT_EXPORT std::shared_ptr<alloy::capture::CaptureViewOwner>
+GetOrCreateAlloyCaptureViewOwner(WebContents& view);
+CONTENT_EXPORT alloy::capture::CaptureViewOwner::Document
+GetOrCreateAlloyCaptureDocumentID(RenderFrameHost& frame);
+CONTENT_EXPORT alloy::capture::CaptureViewOwner::Document
+GetAlloyCaptureDocumentID(RenderFrameHost& frame);
 
 // Internal to the browser process. The embedder adapter installs the binding
 // in the exact WebContents, never in its context, process, or outer view.
@@ -46,12 +52,12 @@ class CONTENT_EXPORT AlloyMicrophoneAdmission {
   using Ready = base::OnceCallback<void(
       alloy::capture::MicrophoneBroker::Result,
       alloy::capture::MicrophoneBroker::Endpoint,
-      base::ScopedClosureRunner)>;
+      alloy::capture::CaptureRelease)>;
   void Request(const std::string& id, Ready ready) const;
 
  private:
   WeakDocumentPtr document_;
-  base::WeakPtr<AlloyMicrophoneDocument> admission_;
+  base::WeakPtr<AlloyCaptureDocument> admission_;
 };
 
 }  // namespace content

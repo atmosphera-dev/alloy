@@ -1,0 +1,25 @@
+diff --git a/libcef/browser/alloy/alloy_browser_host_impl.cc b/libcef/browser/alloy/alloy_browser_host_impl.cc
+index dbdef7b..838cc7c 100644
+--- a/libcef/browser/alloy/alloy_browser_host_impl.cc
++++ b/libcef/browser/alloy/alloy_browser_host_impl.cc
+@@ -6,6 +6,7 @@
+ #include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
+ #include "base/process/alloy_guest_runtime.h"
+ #include "content/public/browser/alloy_guest_integration.h"
++#include "content/public/browser/alloy_capture_view.h"
+ #include "cef/libcef/browser/alloy/profile_settings.h"
+ 
+ #include <memory>
+@@ -920,6 +921,12 @@ void AlloyBrowserHostImpl::CloseContents(content::WebContents* source) {
+       destruction_state_ = DESTRUCTION_STATE_ACCEPTED;
+     }
+ 
++    if (source) {
++      // End capture as view-closed before fast shutdown kills the renderer
++      // and its documents retire.
++      content::CloseAlloyCaptureView(*source);
++    }
++
+     if (!IsWindowless() && !window_destroyed_) {
+       // A window exists so try to close it using the platform method. Will
+       // result in a call to WindowDestroyed() if/when the window is destroyed

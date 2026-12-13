@@ -8,3 +8,4 @@ alloy_enable_guard_log=true
 alloy_enable_class_marking=true
 alloy_enable_diagnostic_logging=true
 alloy_enable_microphone_test_adapter=true
+alloy_enable_camera_test_adapter=true

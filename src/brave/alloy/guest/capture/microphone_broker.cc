@@ -11,11 +11,22 @@
 namespace alloy::capture {
 
 MicrophoneBroker::MicrophoneBroker(
-    uint64_t view,
-    std::shared_ptr<guest::ViewReferee> referee,
+    std::shared_ptr<CaptureViewOwner> owner,
     std::unique_ptr<MicrophoneTransport> transport)
-    : view_(view), referee_(std::move(referee)), transport_(std::move(transport)) {
-  CHECK(view_ && referee_ && transport_);
+    : owner_(std::move(owner)), transport_(std::move(transport)) {
+  CHECK(owner_ && transport_);
+  document_retirement_ = owner_->ObserveDocumentRetirement(base::BindRepeating(
+      &MicrophoneBroker::RemoveDocumentGrants, weak_factory_.GetWeakPtr()));
+  view_closed_ = owner_->ObserveViewClosed(base::BindRepeating(
+      &MicrophoneBroker::OnViewClosed, weak_factory_.GetWeakPtr()));
+}
+
+void MicrophoneBroker::OnViewClosed() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  for (const auto& [endpoint, session] : sessions_) {
+    RecordStop(endpoint, CaptureStopReason::kViewClosed);
+  }
+  Close();
 }
 
 MicrophoneBroker::~MicrophoneBroker() {
@@ -35,9 +46,7 @@ MicrophoneBroker::Binding MicrophoneBroker::Bind(
   binding_ = binding;
   auto previous = std::exchange(provider_, std::move(provider));
   catalog_.clear();
-  for (auto& [document, grants] : documents_) {
-    grants.clear();
-  }
+  grants_.clear();
   RetireSessions(nullptr, 0);
   return binding_ == binding ? binding : Binding();
 }
@@ -51,9 +60,7 @@ void MicrophoneBroker::Unbind(Binding binding) {
   auto previous = std::move(provider_);
   binding_ = {};
   catalog_.clear();
-  for (auto& [document, grants] : documents_) {
-    grants.clear();
-  }
+  grants_.clear();
   RetireSessions(nullptr, 0);
 }
 
@@ -101,36 +108,24 @@ std::vector<MicrophoneBroker::Entry> MicrophoneBroker::Catalog() const {
   return entries;
 }
 
-MicrophoneBroker::Document MicrophoneBroker::OpenDocument() {
+void MicrophoneBroker::RemoveDocumentGrants(Document document) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (closed_) {
-    return 0;
-  }
-  CHECK(++next_document_);
-  documents_.try_emplace(next_document_);
-  return next_document_;
-}
-
-void MicrophoneBroker::RetireDocument(Document document) {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (documents_.erase(document)) {
-    scoped_refptr<MicrophoneBroker> keep_alive(this);
-    referee_->RetireCaptureDocument(document);
-  }
+  grants_.erase(document);
 }
 
 bool MicrophoneBroker::HasConsent(Document document,
                                   const std::string& catalog_id) const {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  const auto found = documents_.find(document);
-  return found != documents_.end() && found->second.contains(catalog_id);
+  const auto found = grants_.find(document);
+  return owner_->IsLive(document) && found != grants_.end() &&
+         found->second.contains(catalog_id);
 }
 
 void MicrophoneBroker::Revoke(Binding binding,
                               Document document,
                               const std::string& device) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (!provider_ || binding_ != binding || !documents_.contains(document)) {
+  if (!provider_ || binding_ != binding || !owner_->IsLive(document)) {
     return;
   }
   const auto found = std::ranges::find_if(catalog_, [&device](const Device& d) {
@@ -138,7 +133,9 @@ void MicrophoneBroker::Revoke(Binding binding,
   });
   if (found != catalog_.end()) {
     const std::set<std::string> revoked{found->catalog_id};
-    documents_.at(document).erase(found->catalog_id);
+    if (auto grants = grants_.find(document); grants != grants_.end()) {
+      grants->second.erase(found->catalog_id);
+    }
     RetireSessions(&revoked, document);
   }
 }
@@ -148,7 +145,7 @@ void MicrophoneBroker::Request(Document document,
                                const std::string& catalog_id,
                                Ready ready) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (!documents_.contains(document)) {
+  if (closed_ || !owner_->IsLive(document)) {
     std::move(ready).Run(Result::kRetired, {});
     return;
   }
@@ -159,18 +156,17 @@ void MicrophoneBroker::Request(Document document,
   }
   scoped_refptr<MicrophoneBroker> keep_alive(this);
   const auto endpoint = Endpoint::Create();
-  CHECK(++next_request_);
-  guest::Owner owner{view_, document, next_request_, next_request_};
-  const auto ticket = referee_->AdmitCapture(
-      owner, [weak = weak_factory_.GetWeakPtr(), endpoint](auto) {
+  const auto admitted = owner_->Admit(
+      document, [weak = weak_factory_.GetWeakPtr(), endpoint](auto) {
         if (weak) {
           weak->End(endpoint);
         }
       });
-  if (!ticket) {
+  if (!admitted) {
     std::move(ready).Run(Result::kRetired, {});
     return;
   }
+  const auto [owner, ticket] = *admitted;
   auto provider = provider_;
   sessions_.emplace(endpoint, Session{owner, ticket, provider,
                                       device->provider_device.id, catalog_id,
@@ -210,7 +206,8 @@ void MicrophoneBroker::OnProviderFault(Endpoint endpoint) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   if (const auto* session = FindLiveSession(endpoint)) {
     scoped_refptr<MicrophoneBroker> keep_alive(this);
-    referee_->Resolve(session->ticket, guest::ViewReferee::Outcome::kFailed);
+    owner_->referee().Resolve(session->ticket,
+                              guest::ViewReferee::Outcome::kFailed);
   }
 }
 
@@ -218,8 +215,22 @@ void MicrophoneBroker::Stop(Endpoint endpoint) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   if (const auto* session = FindLiveSession(endpoint)) {
     scoped_refptr<MicrophoneBroker> keep_alive(this);
-    referee_->Resolve(session->ticket, guest::ViewReferee::Outcome::kCancelled);
+    owner_->referee().Resolve(session->ticket,
+                              guest::ViewReferee::Outcome::kCancelled);
   }
+}
+
+void MicrophoneBroker::RecordStop(Endpoint endpoint, CaptureStopReason reason) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (auto* session = FindLiveSession(endpoint);
+      session && session->stop_reason == CaptureStopReason::kUnspecified) {
+    session->stop_reason = reason;
+  }
+}
+
+void MicrophoneBroker::OnRecordingEnded(Endpoint endpoint) {
+  RecordStop(endpoint, CaptureStopReason::kDeviceError);
+  Stop(endpoint);
 }
 
 void MicrophoneBroker::Close() {
@@ -227,7 +238,6 @@ void MicrophoneBroker::Close() {
   if (!closed_) {
     scoped_refptr<MicrophoneBroker> keep_alive(this);
     closed_ = true;
-    documents_.clear();
     Unbind(binding_);
   }
 }
@@ -240,7 +250,8 @@ const MicrophoneBroker::Device* MicrophoneBroker::FindDevice(
 
 MicrophoneBroker::Session* MicrophoneBroker::FindLiveSession(Endpoint endpoint) {
   const auto found = sessions_.find(endpoint);
-  return found == sessions_.end() || !referee_->Pending(found->second.ticket)
+  return found == sessions_.end() ||
+                 !owner_->referee().Pending(found->second.ticket)
              ? nullptr
              : &found->second;
 }
@@ -257,14 +268,14 @@ void MicrophoneBroker::OnConsent(Endpoint endpoint, bool allowed) {
     Stop(endpoint);
     return;
   }
-  documents_.at(session->owner.document).insert(session->catalog_id);
+  grants_[session->owner.document].insert(session->catalog_id);
   session->stage = Stage::kRegistering;
   transport_->Register(
       endpoint, session->channels,
       {base::BindOnce(&MicrophoneBroker::Start, weak_factory_.GetWeakPtr(),
                       endpoint),
-       base::BindOnce(&MicrophoneBroker::Stop, weak_factory_.GetWeakPtr(),
-                      endpoint)},
+       base::BindOnce(&MicrophoneBroker::OnRecordingEnded,
+                      weak_factory_.GetWeakPtr(), endpoint)},
       base::BindOnce(&MicrophoneBroker::OnRegistered,
                      weak_factory_.GetWeakPtr(), endpoint));
 }
@@ -309,7 +320,10 @@ void MicrophoneBroker::End(Endpoint endpoint) {
     transport_->Revoke(endpoint);
   }
   session.provider->Retire(session.owner, session.stage == Stage::kStarted,
-                           closed_, ingress);
+                           closed_, ingress,
+                           owner_->IsLive(session.owner.document)
+                               ? session.stop_reason
+                               : CaptureStopReason::kDocumentEnded);
   if (session.ready) {
     std::move(session.ready).Run(session.rejection, {});
   }
@@ -325,11 +339,11 @@ void MicrophoneBroker::RetireSessions(const std::set<std::string>* removed,
       tickets.push_back(session.ticket);
     }
   }
-  referee_->RetireTickets(tickets);
+  owner_->referee().RetireTickets(tickets);
 }
 
 void MicrophoneBroker::RemoveGrants(const std::set<std::string>& removed) {
-  for (auto& [document, grants] : documents_) {
+  for (auto& [document, grants] : grants_) {
     std::erase_if(grants, [&removed](const std::string& id) {
       return removed.contains(id);
     });

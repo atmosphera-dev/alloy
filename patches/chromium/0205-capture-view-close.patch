@@ -1,0 +1,12 @@
+diff --git a/content/public/browser/BUILD.gn b/content/public/browser/BUILD.gn
+index da7b2930bc48bff98354f6c50e238694b4ceffa5..30265f4fe9e9a3751a2ba6f1f75b2b73fe83fd98 100644
+--- a/content/public/browser/BUILD.gn
++++ b/content/public/browser/BUILD.gn
+@@ -35,6 +35,7 @@ source_set("browser_sources") {
+     "alloy_document_state.h",
+     "alloy_site_retirement.h",
+     "alloy_document_identity.h",
++    "alloy_capture_view.h",
+     "anchor_element_preconnect_delegate.h",
+     "attribution_data_model.cc",
+     "attribution_data_model.h",

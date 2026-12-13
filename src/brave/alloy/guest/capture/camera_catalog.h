@@ -1,0 +1,49 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#ifndef BRAVE_ALLOY_GUEST_CAPTURE_CAMERA_CATALOG_H_
+#define BRAVE_ALLOY_GUEST_CAPTURE_CAMERA_CATALOG_H_
+
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "base/containers/span.h"
+#include "brave/alloy/guest/capture/camera_stream_start.h"
+#include "media/capture/video_capture_types.h"
+
+namespace alloy::capture {
+
+struct CameraCatalogEntry {
+  std::string id;
+  std::string label;
+  std::string group_id;
+  std::vector<CameraFormat> formats;
+};
+
+std::optional<media::VideoCaptureFormat> ToChromiumCameraFormat(
+    const CameraFormat& format);
+
+bool IsValidCameraCatalog(base::span<const CameraCatalogEntry> catalog);
+
+// The candidate ID is already unsalted. Return a catalog-owned value rather
+// than using any field in the renderer's format as authority.
+std::optional<CameraFormat> ResolveCameraFormat(
+    base::span<const CameraCatalogEntry> catalog,
+    const std::string& id,
+    const media::VideoCaptureFormat& selected_format);
+
+struct CameraCandidate {
+  std::string id;
+  CameraFormat format;
+};
+
+// Validate the entire aligned selection against the live catalog. A stale
+// candidate must never cause the following format to shift to a different ID.
+std::optional<std::vector<CameraCandidate>> ResolveCameraCandidates(
+    base::span<const CameraCatalogEntry> catalog,
+    base::span<const std::string> ids,
+    base::span<const media::VideoCaptureFormat> selected_formats);
+
+}  // namespace alloy::capture
+
+#endif  // BRAVE_ALLOY_GUEST_CAPTURE_CAMERA_CATALOG_H_

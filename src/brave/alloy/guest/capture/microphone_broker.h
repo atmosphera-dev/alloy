@@ -15,8 +15,9 @@
 #include "base/sequence_checker.h"
 #include "base/time/time.h"
 #include "base/unguessable_token.h"
+#include "brave/alloy/guest/capture/capture_release.h"
+#include "brave/alloy/guest/capture/capture_view_owner.h"
 #include "brave/alloy/guest/capture/microphone_packet_delivery.h"
-#include "brave/alloy/guest/session/view_referee.h"
 
 namespace alloy::capture {
 
@@ -61,7 +62,8 @@ class MicrophoneProvider {
   virtual void Retire(guest::Owner owner,
                       bool started,
                       bool accounting_incomplete,
-                      MicrophoneIngressAccounting ingress) {
+                      MicrophoneIngressAccounting ingress,
+                      CaptureStopReason reason) {
     if (started) Stop(owner);
   }
 };
@@ -92,7 +94,7 @@ class MicrophoneTransport {
 // main-frame state or picture generations.
 class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
  public:
-  using Document = uint64_t;
+  using Document = CaptureViewOwner::Document;
   using Binding = base::UnguessableToken;
   using Endpoint = base::UnguessableToken;
 
@@ -105,16 +107,13 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
   enum class Result { kAllowed, kUnavailable, kDenied, kRetired };
   using Ready = base::OnceCallback<void(Result, Endpoint)>;
 
-  MicrophoneBroker(uint64_t view,
-                   std::shared_ptr<guest::ViewReferee> referee,
+  MicrophoneBroker(std::shared_ptr<CaptureViewOwner> owner,
                    std::unique_ptr<MicrophoneTransport> transport);
   Binding Bind(std::shared_ptr<MicrophoneProvider> provider);
   void Unbind(Binding binding);
   bool SetCatalog(Binding binding, std::vector<MicrophoneDevice> devices);
   std::vector<Entry> Catalog() const;
 
-  Document OpenDocument();
-  void RetireDocument(Document document);
   bool HasConsent(Document document, const std::string& catalog_id) const;
   void Revoke(Binding binding, Document document, const std::string& device);
   void Request(Document document,
@@ -125,6 +124,9 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
   // Utility readiness and end signals, forwarded by the browser adapter.
   void Start(Endpoint endpoint);
   void Stop(Endpoint endpoint);
+  // Prepare only this endpoint. An intentional stop must not consume its
+  // ticket until the recording ends (or another retirement wins).
+  void RecordStop(Endpoint endpoint, CaptureStopReason reason);
   void Close();
 
  private:
@@ -146,30 +148,33 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
     Ready ready;
     Stage stage = Stage::kConsent;
     Result rejection = Result::kRetired;
+    CaptureStopReason stop_reason = CaptureStopReason::kUnspecified;
   };
 
   const Device* FindDevice(const std::string& catalog_id) const;
   Session* FindLiveSession(Endpoint endpoint);
   void OnConsent(Endpoint endpoint, bool allowed);
   void OnRegistered(Endpoint endpoint, bool registered);
+  void OnRecordingEnded(Endpoint endpoint);
   void OnProviderFault(Endpoint endpoint);
   bool OnSamples(Endpoint endpoint, MicrophonePacket packet);
   void End(Endpoint endpoint);
   void RetireSessions(const std::set<std::string>* removed, Document document);
   void RemoveGrants(const std::set<std::string>& removed);
+  void RemoveDocumentGrants(Document document);
+  void OnViewClosed();
 
-  const uint64_t view_;
-  const std::shared_ptr<guest::ViewReferee> referee_;
+  const std::shared_ptr<CaptureViewOwner> owner_;
   const std::unique_ptr<MicrophoneTransport> transport_;
   Binding binding_;
   std::shared_ptr<MicrophoneProvider> provider_;
   std::vector<Device> catalog_;
-  std::map<Document, std::set<std::string>> documents_;
+  std::map<Document, std::set<std::string>> grants_;
   std::map<Endpoint, Session> sessions_;
-  Document next_document_ = 0;
-  uint64_t next_request_ = 0;
   bool closed_ = false;
   SEQUENCE_CHECKER(sequence_checker_);
+  base::CallbackListSubscription document_retirement_;
+  base::CallbackListSubscription view_closed_;
   base::WeakPtrFactory<MicrophoneBroker> weak_factory_{this};
 };
 

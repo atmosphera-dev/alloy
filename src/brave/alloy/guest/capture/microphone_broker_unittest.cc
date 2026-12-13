@@ -38,11 +38,23 @@ class Provider final : public MicrophoneProvider {
 
   void Stop(guest::Owner owner) override { stopped.push_back(owner); }
 
+  void Retire(guest::Owner owner,
+              bool was_started,
+              bool,
+              MicrophoneIngressAccounting,
+              CaptureStopReason reason) override {
+    if (was_started) {
+      Stop(owner);
+      end_reasons.push_back(reason);
+    }
+  }
+
   base::OnceCallback<void(bool)> consent;
   MicrophoneSamples sink;
   std::vector<guest::Owner> requests;
   std::vector<guest::Owner> started;
   std::vector<guest::Owner> stopped;
+  std::vector<CaptureStopReason> end_reasons;
 };
 
 class Transport final : public MicrophoneTransport {
@@ -99,8 +111,8 @@ class MicrophoneBrokerTest : public testing::Test {
     auto utility = std::make_unique<Transport>();
     transport = utility.get();
     broker = base::MakeRefCounted<MicrophoneBroker>(
-        1, std::make_shared<guest::ViewReferee>(1), std::move(utility));
-    document = broker->OpenDocument();
+        view_owner, std::move(utility));
+    document = view_owner->OpenDocument();
   }
 
   void TearDown() override { broker->Close(); }
@@ -123,12 +135,117 @@ class MicrophoneBrokerTest : public testing::Test {
   }
 
   scoped_refptr<MicrophoneBroker> broker;
+  const std::shared_ptr<guest::ViewReferee> referee =
+      std::make_shared<guest::ViewReferee>(1);
+  const std::shared_ptr<CaptureViewOwner> view_owner =
+      std::make_shared<CaptureViewOwner>(1, referee);
   std::shared_ptr<Provider> provider = std::make_shared<Provider>();
   raw_ptr<Transport> transport;
   Document document = 0;
   MicrophoneBroker::Binding binding;
   std::string catalog_id;
 };
+
+TEST_F(MicrophoneBrokerTest, RecordingEndUsesFirstReasonOrDeviceError) {
+  Bind();
+  const std::vector reasons = {CaptureStopReason::kTrackStopped,
+                               CaptureStopReason::kDocumentEnded,
+                               CaptureStopReason::kDeviceError};
+  for (auto reason : reasons) {
+    Receipt receipt;
+    Request(document, &receipt);
+    if (provider->consent) {
+      std::move(provider->consent).Run(true);
+    }
+    ASSERT_TRUE(receipt);
+    ASSERT_EQ(Result::kAllowed, receipt->first);
+    const auto endpoint = receipt->second;
+    transport->StartRecording(endpoint);
+    const auto previous_ends = provider->end_reasons.size();
+    if (reason != CaptureStopReason::kDeviceError) {
+      broker->RecordStop(endpoint, reason);
+      broker->RecordStop(endpoint, CaptureStopReason::kDeviceError);
+      EXPECT_EQ(previous_ends, provider->end_reasons.size());
+    }
+    transport->EndRecording(endpoint);
+    broker->Stop(endpoint);
+    ASSERT_EQ(previous_ends + 1, provider->end_reasons.size());
+    EXPECT_EQ(reason, provider->end_reasons.back());
+  }
+  EXPECT_EQ(reasons, provider->end_reasons);
+}
+
+TEST_F(MicrophoneBrokerTest, ViewCloseEndsLiveSessionOnceWithViewClosed) {
+  Bind();
+  Receipt receipt;
+  Request(document, &receipt);
+  std::move(provider->consent).Run(true);
+  ASSERT_TRUE(receipt);
+  ASSERT_EQ(Result::kAllowed, receipt->first);
+  transport->StartRecording(receipt->second);
+
+  view_owner->CloseView();
+  view_owner->RetireDocument(document);
+  broker->RecordStop(receipt->second, CaptureStopReason::kDocumentEnded);
+  broker->Stop(receipt->second);
+
+  EXPECT_EQ(std::vector{receipt->second}, transport->revoked);
+  EXPECT_EQ(std::vector{CaptureStopReason::kViewClosed}, provider->end_reasons);
+}
+
+TEST_F(MicrophoneBrokerTest, CaptureKindsShareDocumentWithoutTicketCollision) {
+  Bind();
+  Receipt mic;
+  Request(document, &mic);
+  ASSERT_TRUE(provider->consent);
+  std::move(provider->consent).Run(true);
+  ASSERT_TRUE(mic);
+  ASSERT_EQ(Result::kAllowed, mic->first);
+  transport->StartRecording(mic->second);
+
+  const auto other = view_owner->OpenDocument();
+  int unrelated_ends = 0;
+  const auto unrelated =
+      view_owner->Admit(other, [&](auto) { ++unrelated_ends; });
+  ASSERT_TRUE(unrelated);
+
+  int video_ends = 0;
+  const auto video = view_owner->Admit(document, [&](auto) {
+    EXPECT_FALSE(broker->HasConsent(document, catalog_id));
+    ++video_ends;
+  });
+  ASSERT_TRUE(video);
+  int display_ends = 0;
+  const auto display_video =
+      view_owner->Admit(document, [&](auto) { ++display_ends; });
+  const auto display_audio =
+      view_owner->Admit(document, [&](auto) { ++display_ends; });
+  ASSERT_TRUE(display_video);
+  ASSERT_TRUE(display_audio);
+  const std::set<uint64_t> generations{provider->started.front().generation,
+                                       video->owner.generation,
+                                       display_video->owner.generation,
+                                       display_audio->owner.generation};
+  EXPECT_EQ(4u, generations.size());
+  EXPECT_EQ(provider->started.front().document, video->owner.document);
+  EXPECT_EQ(video->owner.document, display_video->owner.document);
+  EXPECT_EQ(video->owner.document, display_audio->owner.document);
+
+  view_owner->RetireDocument(document);
+  view_owner->RetireDocument(document);
+  EXPECT_EQ(1, video_ends);
+  EXPECT_EQ(2, display_ends);
+  EXPECT_EQ(provider->started, provider->stopped);
+  EXPECT_EQ(1u, provider->stopped.size());
+  EXPECT_FALSE(referee->Pending(video->ticket));
+  EXPECT_FALSE(referee->Pending(display_video->ticket));
+  EXPECT_FALSE(referee->Pending(display_audio->ticket));
+  EXPECT_FALSE(view_owner->Admit(document, [](auto) {}));
+  EXPECT_TRUE(referee->Pending(unrelated->ticket));
+  EXPECT_EQ(0, unrelated_ends);
+  view_owner->RetireDocument(other);
+  EXPECT_EQ(1, unrelated_ends);
+}
 
 TEST_F(MicrophoneBrokerTest, NoProviderAndExplicitDenialNeverRegister) {
   Receipt no_provider;
@@ -189,20 +306,20 @@ TEST_F(MicrophoneBrokerTest, StaleDocumentConsentCannotCrossNavigation) {
   Bind();
   Receipt stale;
   Request(document, &stale);
-  broker->RetireDocument(document);
+  view_owner->RetireDocument(document);
   ASSERT_TRUE(stale);
   EXPECT_EQ(stale->first, Result::kRetired);
   std::move(provider->consent).Run(true);
   EXPECT_TRUE(transport->registered.empty());
 
-  const auto replacement = broker->OpenDocument();
+  const auto replacement = view_owner->OpenDocument();
   Receipt live;
   Request(replacement, &live);
   ASSERT_TRUE(provider->consent);
   std::move(provider->consent).Run(true);
   ASSERT_TRUE(live);
   EXPECT_EQ(live->first, Result::kAllowed);
-  broker->RetireDocument(replacement);
+  view_owner->RetireDocument(replacement);
   EXPECT_EQ(transport->revoked, std::vector{live->second});
   EXPECT_FALSE(broker->HasConsent(replacement, catalog_id));
 }

@@ -54,8 +54,9 @@ class GuestMicrophoneHostTest : public testing::Test {
         });
     auto transport = std::make_unique<Utility>();
     utility = transport.get();
-    broker = base::MakeRefCounted<MicrophoneBroker>(1, referee,
-                                                   std::move(transport));
+    view_owner = std::make_shared<CaptureViewOwner>(1, referee);
+    broker = base::MakeRefCounted<MicrophoneBroker>(view_owner,
+                                                  std::move(transport));
     host = std::make_shared<GuestMicrophoneHost>(
         std::make_shared<guest::media::SessionClock>(
             base::TimeTicks() + base::Microseconds(2000)),
@@ -75,7 +76,7 @@ class GuestMicrophoneHostTest : public testing::Test {
           referee->ReceiveCaptureTerminal(record);
         });
     binding = broker->Bind(host);
-    document = broker->OpenDocument();
+    document = view_owner->OpenDocument();
     std::string devices, catalog;
     ASSERT_TRUE(guest::PackFields({"mic", "Microphone", "1"}, &devices));
     ASSERT_TRUE(guest::PackFields({"1", devices}, &catalog));
@@ -132,6 +133,7 @@ class GuestMicrophoneHostTest : public testing::Test {
   }
 
   std::shared_ptr<guest::ViewReferee> referee;
+  std::shared_ptr<CaptureViewOwner> view_owner;
   raw_ptr<Utility> utility;
   std::shared_ptr<GuestMicrophoneHost> host;
   scoped_refptr<MicrophoneBroker> broker;
@@ -195,12 +197,12 @@ TEST_F(GuestMicrophoneHostTest, StopSnapshotsInsideReentrantRefereeDelivery) {
 TEST_F(GuestMicrophoneHostTest, PendingConsentRetiresExactRequest) {
   Request();
   const auto stale = owner;
-  broker->RetireDocument(document);
+  view_owner->RetireDocument(document);
   EXPECT_EQ(Result::kRetired, ready);
   EXPECT_EQ(1, attempted_stops);
   EXPECT_FALSE(Consent());
   EXPECT_TRUE(terminals.empty());  // No stream was started.
-  document = broker->OpenDocument();
+  document = view_owner->OpenDocument();
   ready.reset();
   Request();
   ASSERT_NE(stale, owner);
@@ -230,7 +232,7 @@ TEST_P(GuestMicrophoneEndingTest, DeliversBeforeAdapterIsDroppedEvenWithoutIpc) 
   after_terminal = [&](const Terminal&) { EXPECT_FALSE(Notify(*committed)); };
 
   switch (GetParam()) {
-    case Ending::kNavigate: broker->RetireDocument(document); break;
+    case Ending::kNavigate: view_owner->RetireDocument(document); break;
     case Ending::kRevoke: broker->Revoke(binding, document, "mic"); break;
     case Ending::kUnbind: broker->Unbind(binding); break;
     case Ending::kDisconnect: control_connected = false; [[fallthrough]];

@@ -40,7 +40,8 @@ class GuestMicrophoneHost final : public MicrophoneProvider {
                              MicrophoneSamples samples,
                              base::OnceClosure fault) override;
   void Retire(guest::Owner owner, bool started, bool accounting_incomplete,
-              MicrophoneIngressAccounting ingress) override;
+              MicrophoneIngressAccounting ingress,
+              CaptureStopReason reason) override;
 
  private:
   struct ConsentRequest {

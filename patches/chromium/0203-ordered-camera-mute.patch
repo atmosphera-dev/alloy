@@ -1,0 +1,602 @@
+diff --git a/components/capture_mode/camera_video_frame_handler.cc b/components/capture_mode/camera_video_frame_handler.cc
+--- a/components/capture_mode/camera_video_frame_handler.cc
++++ b/components/capture_mode/camera_video_frame_handler.cc
+@@ -719,6 +719,9 @@ void CameraVideoFrameHandler::OnStartedUsingGpuDecode() {}
+ 
+ void CameraVideoFrameHandler::OnStopped() {}
+ 
++// This system camera preview does not consume Alloy document capture state.
++void CameraVideoFrameHandler::OnAlloyCameraMuted(bool muted) {}
++
+ // static
+ void CameraVideoFrameHandler::SetForceUseGpuMemoryBufferForTest(bool value) {
+   g_force_use_gpu_memory_buffer_for_test = value;
+diff --git a/components/capture_mode/camera_video_frame_handler.h b/components/capture_mode/camera_video_frame_handler.h
+--- a/components/capture_mode/camera_video_frame_handler.h
++++ b/components/capture_mode/camera_video_frame_handler.h
+@@ -145,6 +145,7 @@ class CameraVideoFrameHandler
+   void OnStarted() override;
+   void OnStartedUsingGpuDecode() override;
+   void OnStopped() override;
++  void OnAlloyCameraMuted(bool muted) override;
+ 
+   // The `kGpuMemoryBuffer` type is requested only when running on an actual
+   // device. This allows force-requesting them even when running on
+diff --git a/content/browser/renderer_host/media/video_capture_controller.cc b/content/browser/renderer_host/media/video_capture_controller.cc
+--- a/content/browser/renderer_host/media/video_capture_controller.cc
++++ b/content/browser/renderer_host/media/video_capture_controller.cc
+@@ -271,6 +271,9 @@
+   if (state_ == State::kStarted) {
+     event_handler->OnStarted(id);
+   }
++  if (alloy_camera_muted_) {
++    event_handler->OnAlloyCameraMuted(id, *alloy_camera_muted_);
++  }
+ 
+   std::unique_ptr<ControllerClient> client =
+       std::make_unique<ControllerClient>(id, event_handler, session_id, params);
+@@ -581,6 +584,16 @@
+   PerformForClientsWithOpenSession(base::BindRepeating(&CallOnError, error));
+ }
+ 
++void VideoCaptureController::OnAlloyCameraMuted(bool muted) {
++  CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M152);
++  alloy_camera_muted_ = muted;
++  for (const auto& client : controller_clients_) {
++    if (!client->session_closed) {
++      client->event_handler->OnAlloyCameraMuted(client->controller_id, muted);
++    }
++  }
++}
++
+ void VideoCaptureController::OnFrameDropped(
+     media::VideoCaptureFrameDropReason reason) {
+   // This method implements media::VideoFrameReceiver, which implements signals
+@@ -640,6 +653,7 @@
+ 
+ void VideoCaptureController::OnStopped() {
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M152);
++  alloy_camera_muted_.reset();
+   EmitLogMessage(__func__, 3);
+   // Clients of VideoCaptureController are currently not interested in
+   // OnStopped events, so we simply swallow the event here. Note that, if we
+diff --git a/content/browser/renderer_host/media/video_capture_controller.h b/content/browser/renderer_host/media/video_capture_controller.h
+--- a/content/browser/renderer_host/media/video_capture_controller.h
++++ b/content/browser/renderer_host/media/video_capture_controller.h
+@@ -119,6 +119,7 @@
+   void OnFrameReadyInBuffer(media::ReadyFrameInBuffer frame) override;
+   void OnBufferRetired(int buffer_id) override;
+   void OnError(media::VideoCaptureError error) override;
++  void OnAlloyCameraMuted(bool muted) override;
+   void OnFrameDropped(media::VideoCaptureFrameDropReason reason) override;
+   void OnNewCaptureVersion(media::CaptureVersion capture_version) override;
+   void OnFrameWithEmptyRegionCapture() override;
+@@ -282,6 +283,7 @@
+   bool has_received_frames_;
+   base::TimeTicks time_of_start_request_;
+ 
++  std::optional<bool> alloy_camera_muted_;
+   std::optional<media::VideoCaptureFormat> video_capture_format_;
+ 
+   std::optional<url::Origin> first_client_origin_;
+diff --git a/content/browser/renderer_host/media/video_capture_controller_event_handler.h b/content/browser/renderer_host/media/video_capture_controller_event_handler.h
+--- a/content/browser/renderer_host/media/video_capture_controller_event_handler.h
++++ b/content/browser/renderer_host/media/video_capture_controller_event_handler.h
+@@ -63,6 +63,8 @@
+ 
+   // A frame was dropped - OnBufferReady() was never called for this frame. In
+   // other words the frame was dropped before it reached the renderer process.
++  virtual void OnAlloyCameraMuted(const VideoCaptureControllerID& id,
++                                  bool muted) {}
+   virtual void OnFrameDropped(const VideoCaptureControllerID& id,
+                               media::VideoCaptureFrameDropReason reason) = 0;
+ 
+diff --git a/content/browser/renderer_host/media/video_capture_host.cc b/content/browser/renderer_host/media/video_capture_host.cc
+--- a/content/browser/renderer_host/media/video_capture_host.cc
++++ b/content/browser/renderer_host/media/video_capture_host.cc
+@@ -212,6 +212,20 @@
+   it->second->OnBufferReady(std::move(mojom_buffer));
+ }
+ 
++void VideoCaptureHost::OnAlloyCameraMuted(
++    const VideoCaptureControllerID& controller_id,
++    bool muted) {
++  CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M158);
++  if (!controllers_.contains(controller_id)) {
++    return;
++  }
++  auto it = device_id_to_observer_map_.find(controller_id);
++  if (it != device_id_to_observer_map_.end()) {
++    it->second->OnStateChanged(
++        media::mojom::VideoCaptureResult::NewAlloyCameraMuted(muted));
++  }
++}
++
+ void VideoCaptureHost::OnFrameDropped(
+     const VideoCaptureControllerID& controller_id,
+     media::VideoCaptureFrameDropReason reason) {
+diff --git a/content/browser/renderer_host/media/video_capture_host.h b/content/browser/renderer_host/media/video_capture_host.h
+--- a/content/browser/renderer_host/media/video_capture_host.h
++++ b/content/browser/renderer_host/media/video_capture_host.h
+@@ -76,6 +76,8 @@
+                          int buffer_id) override;
+   void OnBufferReady(const VideoCaptureControllerID& controller_id,
+                      const ReadyBuffer& buffer) override;
++  void OnAlloyCameraMuted(const VideoCaptureControllerID& controller_id,
++                          bool muted) override;
+   void OnFrameDropped(const VideoCaptureControllerID& controller_id,
+                       media::VideoCaptureFrameDropReason reason) override;
+   void OnFrameWithEmptyRegionCapture(
+diff --git a/media/capture/mojom/video_capture.mojom b/media/capture/mojom/video_capture.mojom
+--- a/media/capture/mojom/video_capture.mojom
++++ b/media/capture/mojom/video_capture.mojom
+@@ -61,6 +61,8 @@
+ union VideoCaptureResult {
+   VideoCaptureState state;
+   media.mojom.VideoCaptureError error_code;
++  // App state, separate from the capture lifecycle state above.
++  bool alloy_camera_muted;
+ };
+ 
+ // Interface for notifications from Browser/Host back to Renderer/Client. This
+diff --git a/media/capture/video/video_frame_receiver.h b/media/capture/video/video_frame_receiver.h
+--- a/media/capture/video/video_frame_receiver.h
++++ b/media/capture/video/video_frame_receiver.h
+@@ -73,6 +73,9 @@
+   virtual void OnCaptureConfigurationChanged() = 0;
+ 
+   virtual void OnError(VideoCaptureError error) = 0;
++  // Opt-in producer state; ordinary capture devices do not send it.
++  virtual void OnAlloyCameraMuted(bool muted) {}
++
+   virtual void OnFrameDropped(VideoCaptureFrameDropReason reason) = 0;
+   virtual void OnNewCaptureVersion(media::CaptureVersion capture_version) = 0;
+   virtual void OnFrameWithEmptyRegionCapture() = 0;
+diff --git a/media/capture/video/video_frame_receiver_on_task_runner.cc b/media/capture/video/video_frame_receiver_on_task_runner.cc
+--- a/media/capture/video/video_frame_receiver_on_task_runner.cc
++++ b/media/capture/video/video_frame_receiver_on_task_runner.cc
+@@ -51,6 +51,12 @@
+                                                    receiver_, error));
+ }
+ 
++void VideoFrameReceiverOnTaskRunner::OnAlloyCameraMuted(bool muted) {
++  task_runner_->PostTask(
++      FROM_HERE, base::BindOnce(&VideoFrameReceiver::OnAlloyCameraMuted,
++                                receiver_, muted));
++}
++
+ void VideoFrameReceiverOnTaskRunner::OnFrameDropped(
+     VideoCaptureFrameDropReason reason) {
+   task_runner_->PostTask(
+diff --git a/media/capture/video/video_frame_receiver_on_task_runner.h b/media/capture/video/video_frame_receiver_on_task_runner.h
+--- a/media/capture/video/video_frame_receiver_on_task_runner.h
++++ b/media/capture/video/video_frame_receiver_on_task_runner.h
+@@ -29,6 +29,7 @@
+   void OnFrameReadyInBuffer(ReadyFrameInBuffer frame) override;
+   void OnBufferRetired(int buffer_id) override;
+   void OnError(VideoCaptureError error) override;
++  void OnAlloyCameraMuted(bool muted) override;
+   void OnFrameDropped(VideoCaptureFrameDropReason reason) override;
+   void OnNewCaptureVersion(media::CaptureVersion capture_version) override;
+   void OnFrameWithEmptyRegionCapture() override;
+diff --git a/services/video_capture/broadcasting_receiver.cc b/services/video_capture/broadcasting_receiver.cc
+--- a/services/video_capture/broadcasting_receiver.cc
++++ b/services/video_capture/broadcasting_receiver.cc
+@@ -208,6 +208,9 @@
+     added_client_context.OnStarted();
+     added_client_context.OnStartedUsingGpuDecode();
+   }
++  if (alloy_camera_muted_) {
++    added_client_context.client()->OnAlloyCameraMuted(*alloy_camera_muted_);
++  }
+ 
+   for (auto& buffer_context : buffer_contexts_) {
+     if (buffer_context.is_retired())
+@@ -335,6 +338,15 @@
+   error_ = error;
+ }
+ 
++void BroadcastingReceiver::OnAlloyCameraMuted(bool muted) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  alloy_camera_muted_ = muted;
++  for (auto& [id, context] : clients_) {
++    // Unlike frames, the logical state also applies to suspended clients.
++    context.client()->OnAlloyCameraMuted(muted);
++  }
++}
++
+ void BroadcastingReceiver::OnFrameDropped(
+     media::VideoCaptureFrameDropReason reason) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+@@ -385,6 +397,7 @@
+ 
+ void BroadcastingReceiver::OnStopped() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  alloy_camera_muted_.reset();
+   if (status_ == Status::kDeviceIsRestarting) {
+     status_ = Status::kOnStartedHasNotYetBeenCalled;
+     std::move(on_stopped_handler_).Run();
+diff --git a/services/video_capture/broadcasting_receiver.h b/services/video_capture/broadcasting_receiver.h
+--- a/services/video_capture/broadcasting_receiver.h
++++ b/services/video_capture/broadcasting_receiver.h
+@@ -6,6 +6,7 @@
+ #define SERVICES_VIDEO_CAPTURE_BROADCASTING_RECEIVER_H_
+ 
+ #include <map>
++#include <optional>
+ 
+ #include "base/memory/weak_ptr.h"
+ #include "base/sequence_checker.h"
+@@ -81,6 +82,7 @@
+   void OnFrameReadyInBuffer(media::ReadyFrameInBuffer frame) override;
+   void OnBufferRetired(int32_t buffer_id) override;
+   void OnError(media::VideoCaptureError error) override;
++  void OnAlloyCameraMuted(bool muted) override;
+   void OnFrameDropped(media::VideoCaptureFrameDropReason reason) override;
+   void OnNewCaptureVersion(media::CaptureVersion capture_version) override;
+   void OnFrameWithEmptyRegionCapture() override;
+@@ -154,6 +156,7 @@
+   // This is used for relaying the error event to clients that connect after the
+   // OnError() call has been received.
+   media::VideoCaptureError error_;
++  std::optional<bool> alloy_camera_muted_;
+ 
+   std::map<
+       int32_t,
+diff --git a/services/video_capture/public/cpp/mock_video_frame_handler.h b/services/video_capture/public/cpp/mock_video_frame_handler.h
+--- a/services/video_capture/public/cpp/mock_video_frame_handler.h
++++ b/services/video_capture/public/cpp/mock_video_frame_handler.h
+@@ -44,6 +44,7 @@
+                     media::mojom::VideoFrameInfoPtr*));
+   MOCK_METHOD1(DoOnBufferRetired, void(int32_t));
+   MOCK_METHOD1(OnError, void(media::VideoCaptureError));
++  MOCK_METHOD(void, OnAlloyCameraMuted, (bool muted), (override));
+   MOCK_METHOD1(OnFrameDropped, void(media::VideoCaptureFrameDropReason));
+   MOCK_METHOD1(OnNewCaptureVersion, void(const media::CaptureVersion&));
+   MOCK_METHOD0(OnFrameWithEmptyRegionCapture, void());
+diff --git a/services/video_capture/public/cpp/receiver_media_to_mojo_adapter.cc b/services/video_capture/public/cpp/receiver_media_to_mojo_adapter.cc
+--- a/services/video_capture/public/cpp/receiver_media_to_mojo_adapter.cc
++++ b/services/video_capture/public/cpp/receiver_media_to_mojo_adapter.cc
+@@ -66,6 +66,10 @@
+   receiver_->OnError(error);
+ }
+ 
++void ReceiverMediaToMojoAdapter::OnAlloyCameraMuted(bool muted) {
++  receiver_->OnAlloyCameraMuted(muted);
++}
++
+ void ReceiverMediaToMojoAdapter::OnFrameDropped(
+     media::VideoCaptureFrameDropReason reason) {
+   receiver_->OnFrameDropped(reason);
+diff --git a/services/video_capture/public/cpp/receiver_media_to_mojo_adapter.h b/services/video_capture/public/cpp/receiver_media_to_mojo_adapter.h
+--- a/services/video_capture/public/cpp/receiver_media_to_mojo_adapter.h
++++ b/services/video_capture/public/cpp/receiver_media_to_mojo_adapter.h
+@@ -30,6 +30,7 @@
+   void OnFrameReadyInBuffer(mojom::ReadyFrameInBufferPtr buffer) override;
+   void OnBufferRetired(int32_t buffer_id) override;
+   void OnError(media::VideoCaptureError error) override;
++  void OnAlloyCameraMuted(bool muted) override;
+   void OnFrameDropped(media::VideoCaptureFrameDropReason reason) override;
+   void OnNewCaptureVersion(
+       const media::CaptureVersion& capture_version) override;
+diff --git a/services/video_capture/public/cpp/receiver_mojo_to_media_adapter.cc b/services/video_capture/public/cpp/receiver_mojo_to_media_adapter.cc
+--- a/services/video_capture/public/cpp/receiver_mojo_to_media_adapter.cc
++++ b/services/video_capture/public/cpp/receiver_mojo_to_media_adapter.cc
+@@ -52,6 +52,10 @@
+   video_frame_handler_->OnError(error);
+ }
+ 
++void ReceiverMojoToMediaAdapter::OnAlloyCameraMuted(bool muted) {
++  video_frame_handler_->OnAlloyCameraMuted(muted);
++}
++
+ void ReceiverMojoToMediaAdapter::OnFrameDropped(
+     media::VideoCaptureFrameDropReason reason) {
+   video_frame_handler_->OnFrameDropped(reason);
+diff --git a/services/video_capture/public/cpp/receiver_mojo_to_media_adapter.h b/services/video_capture/public/cpp/receiver_mojo_to_media_adapter.h
+--- a/services/video_capture/public/cpp/receiver_mojo_to_media_adapter.h
++++ b/services/video_capture/public/cpp/receiver_mojo_to_media_adapter.h
+@@ -30,6 +30,7 @@
+   void OnFrameReadyInBuffer(media::ReadyFrameInBuffer frame) override;
+   void OnBufferRetired(int buffer_id) override;
+   void OnError(media::VideoCaptureError error) override;
++  void OnAlloyCameraMuted(bool muted) override;
+   void OnFrameDropped(media::VideoCaptureFrameDropReason reason) override;
+   void OnNewCaptureVersion(media::CaptureVersion capture_version) override;
+   void OnFrameWithEmptyRegionCapture() override;
+diff --git a/services/video_capture/public/mojom/video_frame_handler.mojom b/services/video_capture/public/mojom/video_frame_handler.mojom
+--- a/services/video_capture/public/mojom/video_frame_handler.mojom
++++ b/services/video_capture/public/mojom/video_frame_handler.mojom
+@@ -103,4 +103,7 @@
+   // Indicates that the producer side has stopped and is not going to make any
+   // further calls to this VideoFrameHandler.
+   OnStopped();
++
++  // Authoritative producer state, not a capture pause or restart.
++  OnAlloyCameraMuted(bool muted);
+ };
+diff --git a/services/video_capture/public/mojom/virtual_device.mojom b/services/video_capture/public/mojom/virtual_device.mojom
+--- a/services/video_capture/public/mojom/virtual_device.mojom
++++ b/services/video_capture/public/mojom/virtual_device.mojom
+@@ -45,6 +45,9 @@
+   // |buffer_id|.
+   OnFrameReadyInBuffer(int32 buffer_id,
+                        media.mojom.VideoFrameInfo frame_info);
++
++  // App-owned camera mute, ordered with OnFrameReadyInBuffer on this pipe.
++  SetAlloyCameraMuted(bool muted);
+ };
+ 
+ // Similar to SharedMemoryVirtualDevice but uses SharedImages instead of
+diff --git a/services/video_capture/shared_memory_virtual_device_mojo_adapter.cc b/services/video_capture/shared_memory_virtual_device_mojo_adapter.cc
+--- a/services/video_capture/shared_memory_virtual_device_mojo_adapter.cc
++++ b/services/video_capture/shared_memory_virtual_device_mojo_adapter.cc
+@@ -218,6 +218,19 @@
+   buffer_pool_->RelinquishProducerReservation(buffer_id);
+ }
+ 
++void SharedMemoryVirtualDeviceMojoAdapter::SetAlloyCameraMuted(bool muted) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (alloy_camera_muted_ == muted) {
++    return;
++  }
++  alloy_camera_muted_ = muted;
++  if (video_frame_handler_.is_bound()) {
++    video_frame_handler_->OnAlloyCameraMuted(muted);
++  } else if (video_frame_handler_in_process_) {
++    video_frame_handler_in_process_->OnAlloyCameraMuted(muted);
++  }
++}
++
+ void SharedMemoryVirtualDeviceMojoAdapter::Start(
+     const media::VideoCaptureParams& requested_settings,
+     mojo::PendingRemote<mojom::VideoFrameHandler> handler) {
+@@ -227,6 +240,9 @@
+       &SharedMemoryVirtualDeviceMojoAdapter::OnReceiverConnectionErrorOrClose,
+       base::Unretained(this)));
+   video_frame_handler_->OnStarted();
++  if (alloy_camera_muted_) {
++    video_frame_handler_->OnAlloyCameraMuted(*alloy_camera_muted_);
++  }
+ 
+   // Notify receiver of known buffers */
+   for (auto buffer_id : known_buffer_ids_) {
+@@ -243,6 +259,9 @@
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   video_frame_handler_in_process_ = std::move(frame_handler);
+   video_frame_handler_in_process_->OnStarted();
++  if (alloy_camera_muted_) {
++    video_frame_handler_in_process_->OnAlloyCameraMuted(*alloy_camera_muted_);
++  }
+ 
+   // Notify receiver of known buffers */
+   for (auto buffer_id : known_buffer_ids_) {
+diff --git a/services/video_capture/shared_memory_virtual_device_mojo_adapter.h b/services/video_capture/shared_memory_virtual_device_mojo_adapter.h
+--- a/services/video_capture/shared_memory_virtual_device_mojo_adapter.h
++++ b/services/video_capture/shared_memory_virtual_device_mojo_adapter.h
+@@ -4,6 +4,8 @@
+ 
+ #ifndef SERVICES_VIDEO_CAPTURE_SHARED_MEMORY_VIRTUAL_DEVICE_MOJO_ADAPTER_H_
+ #define SERVICES_VIDEO_CAPTURE_SHARED_MEMORY_VIRTUAL_DEVICE_MOJO_ADAPTER_H_
++
++#include <optional>
+ 
+ #include "base/sequence_checker.h"
+ #include "media/capture/video/video_capture_buffer_pool.h"
+@@ -41,6 +43,8 @@
+       int32_t buffer_id,
+       ::media::mojom::VideoFrameInfoPtr frame_info) override;
+ 
++  void SetAlloyCameraMuted(bool muted) override;
++
+   // Device implementation.
+   void Start(const media::VideoCaptureParams& requested_settings,
+              mojo::PendingRemote<mojom::VideoFrameHandler> receiver) override;
+@@ -71,6 +75,7 @@
+   base::WeakPtr<media::VideoFrameReceiver> video_frame_handler_in_process_;
+   mojo::Remote<mojom::Producer> producer_;
+   scoped_refptr<media::VideoCaptureBufferPool> buffer_pool_;
++  std::optional<bool> alloy_camera_muted_;
+   std::vector<int> known_buffer_ids_;
+   scoped_refptr<ScopedAccessPermissionMap> scoped_access_permission_map_;
+   SEQUENCE_CHECKER(sequence_checker_);
+diff --git a/third_party/blink/public/platform/media/video_capture.h b/third_party/blink/public/platform/media/video_capture.h
+--- a/third_party/blink/public/platform/media/video_capture.h
++++ b/third_party/blink/public/platform/media/video_capture.h
+@@ -68,7 +68,9 @@
+   VIDEO_CAPTURE_STATE_ERROR_CAMERA_BUSY,
+   VIDEO_CAPTURE_STATE_ENDED,
+   VIDEO_CAPTURE_STATE_ERROR_START_TIMEOUT,
+-  VIDEO_CAPTURE_STATE_LAST = VIDEO_CAPTURE_STATE_ERROR_START_TIMEOUT
++  VIDEO_CAPTURE_STATE_ALLOY_CAMERA_MUTED,
++  VIDEO_CAPTURE_STATE_ALLOY_CAMERA_UNMUTED,
++  VIDEO_CAPTURE_STATE_LAST = VIDEO_CAPTURE_STATE_ALLOY_CAMERA_UNMUTED
+ };
+ 
+ using VideoCaptureStateUpdateCB =
+diff --git a/third_party/blink/public/web/modules/mediastream/media_stream_video_source.h b/third_party/blink/public/web/modules/mediastream/media_stream_video_source.h
+--- a/third_party/blink/public/web/modules/mediastream/media_stream_video_source.h
++++ b/third_party/blink/public/web/modules/mediastream/media_stream_video_source.h
+@@ -275,6 +275,7 @@
+ 
+   // Sets muted state and notifies it to all registered tracks.
+   virtual void SetMutedState(bool state);
++  void SetAlloyCameraMuted(bool muted);
+ 
+   // An implementation must start capturing frames after this method is called.
+   // When the source has started or failed to start OnStartDone must be called.
+@@ -411,6 +412,8 @@
+   void FinalizeAddPendingTracks(mojom::MediaStreamRequestResult result);
+ 
+   void StartFrameMonitoring();
++  void OnFrameWatchdogMuted(bool muted);
++  bool alloy_camera_controls_mute_ = false;
+   void UpdateTrackSettings(MediaStreamVideoTrack* track,
+                            const VideoTrackAdapterSettings& adapter_settings);
+   void DidStopSource(RestartResult result);
+diff --git a/third_party/blink/renderer/modules/mediastream/local_video_capturer_source.cc b/third_party/blink/renderer/modules/mediastream/local_video_capturer_source.cc
+--- a/third_party/blink/renderer/modules/mediastream/local_video_capturer_source.cc
++++ b/third_party/blink/renderer/modules/mediastream/local_video_capturer_source.cc
+@@ -150,6 +150,13 @@
+       running_callback_.Run(run_state);
+       break;
+ 
++    case VIDEO_CAPTURE_STATE_ALLOY_CAMERA_MUTED:
++      running_callback_.Run(VideoCaptureRunState::kAlloyCameraMuted);
++      break;
++    case VIDEO_CAPTURE_STATE_ALLOY_CAMERA_UNMUTED:
++      running_callback_.Run(VideoCaptureRunState::kAlloyCameraUnmuted);
++      break;
++
+     case VIDEO_CAPTURE_STATE_STARTING:
+     case VIDEO_CAPTURE_STATE_PAUSED:
+     case VIDEO_CAPTURE_STATE_RESUMED:
+diff --git a/third_party/blink/renderer/modules/mediastream/media_stream_video_capturer_source.cc b/third_party/blink/renderer/modules/mediastream/media_stream_video_capturer_source.cc
+--- a/third_party/blink/renderer/modules/mediastream/media_stream_video_capturer_source.cc
++++ b/third_party/blink/renderer/modules/mediastream/media_stream_video_capturer_source.cc
+@@ -420,6 +420,13 @@
+     const media::VideoCaptureParams& new_capture_params,
+     VideoCaptureRunState run_state) {
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
++  if (run_state == VideoCaptureRunState::kAlloyCameraMuted ||
++      run_state == VideoCaptureRunState::kAlloyCameraUnmuted) {
++    if (state_ == kStarting || state_ == kStarted) {
++      SetAlloyCameraMuted(run_state == VideoCaptureRunState::kAlloyCameraMuted);
++    }
++    return;
++  }
+   bool is_running = (run_state == VideoCaptureRunState::kRunning);
+   switch (state_) {
+     case kStarting:
+@@ -444,6 +451,8 @@
+           case VideoCaptureRunState::kStopped:
+             result = MediaStreamRequestResult::TRACK_START_FAILURE_VIDEO;
+             break;
++          case VideoCaptureRunState::kAlloyCameraMuted:
++          case VideoCaptureRunState::kAlloyCameraUnmuted:
+           case VideoCaptureRunState::kRunning:
+             NOTREACHED();
+         }
+diff --git a/third_party/blink/renderer/modules/mediastream/media_stream_video_source.cc b/third_party/blink/renderer/modules/mediastream/media_stream_video_source.cc
+--- a/third_party/blink/renderer/modules/mediastream/media_stream_video_source.cc
++++ b/third_party/blink/renderer/modules/mediastream/media_stream_video_source.cc
+@@ -499,9 +499,12 @@
+   if (current_format && enable_device_rotation_detection_) {
+     GetTrackAdapter()->SetSourceFrameSize(current_format->frame_size);
+   }
+-  GetTrackAdapter()->StartFrameMonitoring(
+-      frame_rate, blink::BindRepeating(&MediaStreamVideoSource::SetMutedState,
+-                                       GetWeakPtr()));
++  if (!alloy_camera_controls_mute_) {
++    GetTrackAdapter()->StartFrameMonitoring(
++        frame_rate, blink::BindRepeating(
++                        &MediaStreamVideoSource::OnFrameWatchdogMuted,
++                        GetWeakPtr()));
++  }
+ }
+ 
+ void MediaStreamVideoSource::SetReadyState(
+@@ -513,6 +516,22 @@
+     Owner().SetReadyState(state);
+   for (auto* track : tracks_)
+     track->OnReadyStateChanged(state);
++}
++
++void MediaStreamVideoSource::SetAlloyCameraMuted(bool muted) {
++  DCHECK(GetTaskRunner()->BelongsToCurrentThread());
++  if (!alloy_camera_controls_mute_) {
++    alloy_camera_controls_mute_ = true;
++    GetTrackAdapter()->StopFrameMonitoring();
++  }
++  SetMutedState(muted);
++}
++
++void MediaStreamVideoSource::OnFrameWatchdogMuted(bool muted) {
++  // A watchdog update can already be queued when StopFrameMonitoring posts.
++  if (!alloy_camera_controls_mute_) {
++    SetMutedState(muted);
++  }
+ }
+ 
+ void MediaStreamVideoSource::SetMutedState(bool muted_state) {
+diff --git a/third_party/blink/renderer/platform/video_capture/video_capture_impl.cc b/third_party/blink/renderer/platform/video_capture/video_capture_impl.cc
+--- a/third_party/blink/renderer/platform/video_capture/video_capture_impl.cc
++++ b/third_party/blink/renderer/platform/video_capture/video_capture_impl.cc
+@@ -738,6 +738,9 @@
+     case VIDEO_CAPTURE_STATE_STARTING:
+     case VIDEO_CAPTURE_STATE_STARTED:
+       clients_[client_id] = client_info;
++      if (alloy_camera_mute_state_) {
++        client_info.state_update_cb.Run(*alloy_camera_mute_state_);
++      }
+       OnLog("VideoCaptureImpl capture is already started or starting.");
+       // TODO(sheu): Allowing resolution change will require that all
+       // outstanding clients of a capture session support resolution change.
+@@ -783,8 +786,9 @@
+       return;
+     case VIDEO_CAPTURE_STATE_PAUSED:
+     case VIDEO_CAPTURE_STATE_RESUMED:
+-      // The internal |state_| is never set to PAUSED/RESUMED since
+-      // VideoCaptureImpl is not modified by those.
++    case VIDEO_CAPTURE_STATE_ALLOY_CAMERA_MUTED:
++    case VIDEO_CAPTURE_STATE_ALLOY_CAMERA_UNMUTED:
++      // Notifications do not change the capture lifecycle state.
+       NOTREACHED();
+   }
+ }
+@@ -836,6 +840,16 @@
+ void VideoCaptureImpl::OnStateChanged(
+     media::mojom::blink::VideoCaptureResultPtr result) {
+   DCHECK_CALLED_ON_VALID_THREAD(io_thread_checker_);
++
++  if (result->is_alloy_camera_muted()) {
++    alloy_camera_mute_state_ = result->get_alloy_camera_muted()
++                                  ? VIDEO_CAPTURE_STATE_ALLOY_CAMERA_MUTED
++                                  : VIDEO_CAPTURE_STATE_ALLOY_CAMERA_UNMUTED;
++    for (const auto& client : clients_) {
++      client.second.state_update_cb.Run(*alloy_camera_mute_state_);
++    }
++    return;
++  }
+ 
+   // Stop the startup deadline timer as something has happened.
+   startup_timeout_.Stop();
+@@ -1135,6 +1149,7 @@
+ }
+ 
+ void VideoCaptureImpl::StartCaptureInternal() {
++  alloy_camera_mute_state_.reset();
+   DCHECK_CALLED_ON_VALID_THREAD(io_thread_checker_);
+   state_ = VIDEO_CAPTURE_STATE_STARTING;
+   OnLog("VideoCaptureImpl changing state to VIDEO_CAPTURE_STATE_STARTING");
+diff --git a/third_party/blink/renderer/platform/video_capture/video_capture_impl.h b/third_party/blink/renderer/platform/video_capture/video_capture_impl.h
+--- a/third_party/blink/renderer/platform/video_capture/video_capture_impl.h
++++ b/third_party/blink/renderer/platform/video_capture/video_capture_impl.h
+@@ -8,6 +8,7 @@
+ #include <stdint.h>
+ 
+ #include <map>
++#include <optional>
+ 
+ #include "base/functional/callback.h"
+ #include "base/memory/raw_ptr.h"
+@@ -240,6 +241,7 @@
+   base::TimeTicks first_frame_ref_time_;
+ 
+   VideoCaptureState state_;
++  std::optional<VideoCaptureState> alloy_camera_mute_state_;
+   bool start_outcome_reported_ = false;
+ 
+   int num_first_frame_logs_ = 0;
+diff --git a/third_party/blink/renderer/platform/video_capture/video_capturer_source.h b/third_party/blink/renderer/platform/video_capture/video_capturer_source.h
+--- a/third_party/blink/renderer/platform/video_capture/video_capturer_source.h
++++ b/third_party/blink/renderer/platform/video_capture/video_capturer_source.h
+@@ -27,6 +27,8 @@
+   kSystemPermissionsError,
+   kCameraBusyError,
+   kStartTimeoutError,
++  kAlloyCameraMuted,
++  kAlloyCameraUnmuted,
+ };
+ 
+ // VideoCapturerSource is an interface representing the source for captured

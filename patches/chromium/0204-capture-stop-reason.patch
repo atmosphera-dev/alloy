@@ -1,0 +1,685 @@
+diff --git a/content/browser/renderer_host/media/media_stream_dispatcher_host.cc b/content/browser/renderer_host/media/media_stream_dispatcher_host.cc
+index db30d4914732aea64db653899d723890726ce45f..0fa2d61e04020bd88ee1f0d299346049fdbfae9c 100644
+--- a/content/browser/renderer_host/media/media_stream_dispatcher_host.cc
++++ b/content/browser/renderer_host/media/media_stream_dispatcher_host.cc
+@@ -587,6 +587,17 @@ void MediaStreamDispatcherHost::StopStreamDevice(
+       session_id.value_or(base::UnguessableToken()));
+ }
+ 
++void MediaStreamDispatcherHost::StopAlloyCapture(
++    const std::string& device_id,
++    const base::UnguessableToken& session_id,
++    blink::mojom::AlloyCaptureStopReason reason,
++    mojo::PendingRemote<blink::mojom::AlloyCaptureStopAck> ack) {
++  CHECK_CURRENTLY_ON(BrowserThread::IO);
++  media_stream_manager_->StopStreamDevice(render_frame_host_id_, requester_id_,
++                                         device_id, session_id, reason,
++                                         std::move(ack));
++}
++
+ void MediaStreamDispatcherHost::OpenDevice(int32_t page_request_id,
+                                            const std::string& device_id,
+                                            blink::mojom::MediaStreamType type,
+diff --git a/content/browser/renderer_host/media/media_stream_dispatcher_host.h b/content/browser/renderer_host/media/media_stream_dispatcher_host.h
+index d6c547a86e69564bb4094ac5da3bf2107c097420..75285f15b5c0064479f2192a029c27cf16e7573f 100644
+--- a/content/browser/renderer_host/media/media_stream_dispatcher_host.h
++++ b/content/browser/renderer_host/media/media_stream_dispatcher_host.h
+@@ -133,6 +133,11 @@ class CONTENT_EXPORT MediaStreamDispatcherHost
+   void StopStreamDevice(
+       const std::string& device_id,
+       const std::optional<base::UnguessableToken>& session_id) override;
++  void StopAlloyCapture(
++      const std::string& device_id,
++      const base::UnguessableToken& session_id,
++      blink::mojom::AlloyCaptureStopReason reason,
++      mojo::PendingRemote<blink::mojom::AlloyCaptureStopAck> ack) override;
+   void OpenDevice(int32_t request_id,
+                   const std::string& device_id,
+                   blink::mojom::MediaStreamType type,
+diff --git a/content/browser/renderer_host/media/media_stream_manager.cc b/content/browser/renderer_host/media/media_stream_manager.cc
+index 10b75c04573aac2516a4c0356e942e45d3fd7f1d..1649255d3c4bf758f9a2cc1f4592d3f987bafb6c 100644
+--- a/content/browser/renderer_host/media/media_stream_manager.cc
++++ b/content/browser/renderer_host/media/media_stream_manager.cc
+@@ -1933,7 +1933,9 @@ void MediaStreamManager::StopStreamDevice(
+     GlobalRenderFrameHostId render_frame_host_id,
+     int requester_id,
+     const std::string& device_id,
+-    const base::UnguessableToken& session_id) {
++    const base::UnguessableToken& session_id,
++    std::optional<blink::mojom::AlloyCaptureStopReason> reason,
++    mojo::PendingRemote<blink::mojom::AlloyCaptureStopAck> ack) {
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M158);
+   SendLogMessage(GetStopStreamDeviceLogString(
+       render_frame_host_id, requester_id, device_id, session_id));
+@@ -1963,6 +1965,23 @@ void MediaStreamManager::StopStreamDevice(
+             continue;
+           }
+ 
++#if BUILDFLAG(IS_LINUX)
++          if (reason && request->ui_proxy &&
++              ((device->type == MediaStreamType::DEVICE_AUDIO_CAPTURE &&
++                !request->ui_proxy->alloy_microphone_endpoint().is_empty()) ||
++               (device->type == MediaStreamType::DEVICE_VIDEO_CAPTURE &&
++                !request->ui_proxy->alloy_camera_endpoint().is_empty()))) {
++            // Post the reason for this exact session before stopping the
++            // device or releasing its UI request. StopDevice may close video
++            // transport, so run it only after Core has handled the reason.
++            request->ui_proxy->RecordAlloyStop(
++                device->type, *reason, std::move(ack),
++                base::BindOnce(&MediaStreamManager::StopDevice,
++                               weak_ptr_factory_.GetWeakPtr(), device->type,
++                               session_id));
++            return;
++          }
++#endif
+           if (request->IsTransferMapEmpty(device->type)) {
+             // There are no ongoing transfers for this device.
+             StopDevice(device->type, device->session_id());
+diff --git a/content/browser/renderer_host/media/media_stream_manager.h b/content/browser/renderer_host/media/media_stream_manager.h
+index 33b27b6575c30b3e1e148e98dc1dcd5009c1798f..e604d997a5cefcfda89c909f9a4fffd9fd0053eb 100644
+--- a/content/browser/renderer_host/media/media_stream_manager.h
++++ b/content/browser/renderer_host/media/media_stream_manager.h
+@@ -289,7 +289,11 @@ class CONTENT_EXPORT MediaStreamManager
+   void StopStreamDevice(GlobalRenderFrameHostId render_frame_host_id,
+                         int requester_id,
+                         const std::string& device_id,
+-                        const base::UnguessableToken& session_id);
++                        const base::UnguessableToken& session_id,
++                        std::optional<blink::mojom::AlloyCaptureStopReason>
++                            reason = std::nullopt,
++                        mojo::PendingRemote<blink::mojom::AlloyCaptureStopAck>
++                            ack = {});
+ 
+   // Open a device identified by |device_id|. |type| must be either
+   // MEDIA_DEVICE_AUDIO_CAPTURE or MEDIA_DEVICE_VIDEO_CAPTURE.
+diff --git a/content/browser/renderer_host/media/media_stream_ui_proxy.cc b/content/browser/renderer_host/media/media_stream_ui_proxy.cc
+index 2c90429b7b0aa844c61899c988fb5d8b7b84f4de..5b8195c23025e0d78b2c6477da5250a466abd632 100644
+--- a/content/browser/renderer_host/media/media_stream_ui_proxy.cc
++++ b/content/browser/renderer_host/media/media_stream_ui_proxy.cc
+@@ -81,7 +81,11 @@ class MediaStreamUIProxy::Core {
+       std::string label,
+       alloy::capture::MicrophoneBroker::Result result,
+       base::UnguessableToken endpoint,
+-      base::ScopedClosureRunner release);
++      alloy::capture::CaptureRelease release);
++  void RecordAlloyStop(
++      blink::mojom::MediaStreamType type,
++      blink::mojom::AlloyCaptureStopReason reason,
++      mojo::PendingRemote<blink::mojom::AlloyCaptureStopAck> ack);
+ #endif
+ 
+   void RequestSelectAudioOutput(
+@@ -149,8 +153,8 @@ class MediaStreamUIProxy::Core {
+ #if BUILDFLAG(IS_LINUX)
+   // This Core lives on UI. Canceling the request destroys the Core and releases
+   // its ticket, including a ticket granted before the input stream was opened.
+-  base::ScopedClosureRunner release_alloy_microphone_;
+-  base::ScopedClosureRunner release_alloy_camera_;
++  alloy::capture::CaptureRelease release_alloy_microphone_;
++  alloy::capture::CaptureRelease release_alloy_camera_;
+ #endif
+   friend class FakeMediaStreamUIProxy;
+   void ProcessStopRequestFromUI();
+@@ -221,6 +225,33 @@ void MediaStreamUIProxy::Core::RequestAccess(
+ }
+ 
+ #if BUILDFLAG(IS_LINUX)
++void MediaStreamUIProxy::Core::RecordAlloyStop(
++    blink::mojom::MediaStreamType type,
++    blink::mojom::AlloyCaptureStopReason reason,
++    mojo::PendingRemote<blink::mojom::AlloyCaptureStopAck> ack) {
++  CHECK_CURRENTLY_ON(BrowserThread::UI);
++  using Reason = alloy::capture::CaptureStopReason;
++  auto capture_reason = [&] {
++    switch (reason) {
++      case blink::mojom::AlloyCaptureStopReason::kTrackStopped:
++        return Reason::kTrackStopped;
++      case blink::mojom::AlloyCaptureStopReason::kDocumentEnded:
++        return Reason::kDocumentEnded;
++      case blink::mojom::AlloyCaptureStopReason::kDeviceError:
++        return Reason::kDeviceError;
++    }
++    NOTREACHED();
++  }();
++  auto& release = type == blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE
++                      ? release_alloy_microphone_
++                      : release_alloy_camera_;
++  release.RunAndReset(capture_reason);
++  if (ack) {
++    mojo::Remote<blink::mojom::AlloyCaptureStopAck> remote(std::move(ack));
++    remote->Recorded();
++  }
++}
++
+ void MediaStreamUIProxy::Core::RequestAlloyCameraAccess(
+     std::unique_ptr<MediaStreamRequest> request,
+     std::shared_ptr<const AlloyCameraAdmission> admission,
+@@ -350,7 +381,7 @@ void MediaStreamUIProxy::Core::ProcessAlloyMicrophoneResponse(
+     std::string label,
+     alloy::capture::MicrophoneBroker::Result result,
+     base::UnguessableToken endpoint,
+-    base::ScopedClosureRunner release) {
++    alloy::capture::CaptureRelease release) {
+   using Result = blink::mojom::MediaStreamRequestResult;
+   using Broker = alloy::capture::MicrophoneBroker;
+   CHECK_CURRENTLY_ON(BrowserThread::UI);
+@@ -634,6 +665,18 @@ void MediaStreamUIProxy::RequestAccess(
+ }
+ 
+ #if BUILDFLAG(IS_LINUX)
++void MediaStreamUIProxy::RecordAlloyStop(
++    blink::mojom::MediaStreamType type,
++    blink::mojom::AlloyCaptureStopReason reason,
++    mojo::PendingRemote<blink::mojom::AlloyCaptureStopAck> ack,
++    base::OnceClosure stop_device) {
++  CHECK_CURRENTLY_ON(BrowserThread::IO);
++  GetUIThreadTaskRunner({})->PostTaskAndReply(
++      FROM_HERE, base::BindOnce(&Core::RecordAlloyStop, core_->GetWeakPtr(),
++                               type, reason, std::move(ack)),
++      std::move(stop_device));
++}
++
+ void MediaStreamUIProxy::RequestAlloyCameraAccess(
+     std::unique_ptr<MediaStreamRequest> request,
+     std::shared_ptr<const AlloyCameraAdmission> admission,
+diff --git a/content/browser/renderer_host/media/media_stream_ui_proxy.h b/content/browser/renderer_host/media/media_stream_ui_proxy.h
+index 141cd94553ffa2cf2d6e8d3756033c88094281b4..f1d9558c6c9228de9b418658aed988608b52cd4b 100644
+--- a/content/browser/renderer_host/media/media_stream_ui_proxy.h
++++ b/content/browser/renderer_host/media/media_stream_ui_proxy.h
+@@ -19,6 +19,7 @@
+ #include "content/public/browser/select_audio_output_request.h"
+ #include "media/capture/video_capture_types.h"
+ #include "third_party/blink/public/common/mediastream/media_stream_request.h"
++#include "third_party/blink/public/mojom/mediastream/media_stream.mojom-forward.h"
+ #include "third_party/blink/public/mojom/mediastream/media_stream.mojom-shared.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/native_ui_types.h"
+@@ -67,6 +68,11 @@ class CONTENT_EXPORT MediaStreamUIProxy {
+       std::unique_ptr<MediaStreamRequest> request,
+       std::shared_ptr<const class AlloyMicrophoneAdmission> admission,
+       ResponseCallback response_callback);
++  void RecordAlloyStop(
++      blink::mojom::MediaStreamType type,
++      blink::mojom::AlloyCaptureStopReason reason,
++      mojo::PendingRemote<blink::mojom::AlloyCaptureStopAck> ack,
++      base::OnceClosure stop_device);
+ #endif
+ 
+   // IO thread only. Never copied into the renderer-facing device response.
+diff --git a/media/audio/audio_input_device.cc b/media/audio/audio_input_device.cc
+index 8b237e8f55436ca67c4365a519a7954edb798d54..f53bf6d361392badbcf5bbb5ee3c292aa876901f 100644
+--- a/media/audio/audio_input_device.cc
++++ b/media/audio/audio_input_device.cc
+@@ -154,6 +154,10 @@ void AudioInputDevice::Start() {
+ }
+ 
+ void AudioInputDevice::Stop() {
++  StopWithCloseBarrier({});
++}
++
++void AudioInputDevice::StopWithCloseBarrier(AudioInputCloseBarrier barrier) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   TRACE_EVENT0("audio", "AudioInputDevice::Stop");
+ 
+@@ -170,7 +174,7 @@ void AudioInputDevice::Stop() {
+ 
+   // Close the stream, if we haven't already.
+   if (state_ >= CREATING_STREAM) {
+-    ipc_->CloseStream();
++    ipc_->CloseStreamWithBarrier(std::move(barrier));
+     state_ = IDLE;
+     agc_is_enabled_ = false;
+   }
+diff --git a/media/audio/audio_input_device.h b/media/audio/audio_input_device.h
+index 2c9ddca41ea6b9f18f8d6be83b7e30ab9f783b2e..eb92786cab10665f54d548e5b6b1c161a7d322a9 100644
+--- a/media/audio/audio_input_device.h
++++ b/media/audio/audio_input_device.h
+@@ -84,6 +84,7 @@ class MEDIA_EXPORT AudioInputDevice : public AudioCapturerSource,
+                   CaptureCallback* callback) override;
+   void Start() override;
+   void Stop() override;
++  void StopWithCloseBarrier(AudioInputCloseBarrier barrier) override;
+   void SetVolume(double volume) override;
+   void SetAutomaticGainControl(bool enabled) override;
+   void SetOutputDeviceForAec(const std::string& output_device_id) override;
+diff --git a/media/audio/audio_input_ipc.h b/media/audio/audio_input_ipc.h
+index 8dc19b6702b722a9f3a5e4c1c750ba33c9ca7ccb..16dc2eb30e2c8d345601d5e525f9f667c422e4ff 100644
+--- a/media/audio/audio_input_ipc.h
++++ b/media/audio/audio_input_ipc.h
+@@ -82,6 +82,9 @@ class MEDIA_EXPORT AudioInputIPC {
+   // Closes the audio stream, which should shut down the corresponding
+   // AudioInputController in the peer process.
+   virtual void CloseStream() = 0;
++  virtual void CloseStreamWithBarrier(AudioInputCloseBarrier) {
++    CloseStream();
++  }
+ };
+ 
+ }  // namespace media
+diff --git a/media/base/audio_capturer_source.h b/media/base/audio_capturer_source.h
+index 2809ec2b20878ef045e993b93b805d8ef98d8866..49c2d6210c2dcb894064570218d4f5bea016a5c1 100644
+--- a/media/base/audio_capturer_source.h
++++ b/media/base/audio_capturer_source.h
+@@ -6,14 +6,20 @@
+ #define MEDIA_BASE_AUDIO_CAPTURER_SOURCE_H_
+ 
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
++#include "base/functional/callback.h"
+ #include "base/memory/ref_counted.h"
+ #include "media/base/audio_parameters.h"
+ #include "media/base/media_export.h"
+ 
+ namespace media {
+ 
++// Stops audio callbacks synchronously but allows the transport to retain its
++// detached input endpoints until the caller acknowledges the stop.
++using AudioInputCloseBarrier = base::OnceCallback<void(base::OnceClosure)>;
++
+ class AudioBus;
+ class AudioProcessorControls;
+ struct AudioGlitchInfo;
+@@ -81,6 +87,7 @@ class AudioCapturerSource
+   // Stops the audio recording. This API is synchronous, and no more data
+   // callback will be passed to the client after it is being called.
+   virtual void Stop() = 0;
++  virtual void StopWithCloseBarrier(AudioInputCloseBarrier) { Stop(); }
+ 
+   // Sets the capture volume, with range [0.0, 1.0] inclusive.
+   virtual void SetVolume(double volume) = 0;
+diff --git a/third_party/blink/public/mojom/mediastream/media_stream.mojom b/third_party/blink/public/mojom/mediastream/media_stream.mojom
+index 4ecaef29708a30d4404bfce2b341f6f770ce1982..121cc14341dec7d7fbbd640e9db57b22d1f6498a 100644
+--- a/third_party/blink/public/mojom/mediastream/media_stream.mojom
++++ b/third_party/blink/public/mojom/mediastream/media_stream.mojom
+@@ -302,6 +302,17 @@ struct StreamDevicesSet {
+   array<StreamDevices> stream_devices;
+ };
+ 
++enum AlloyCaptureStopReason {
++  kTrackStopped,
++  kDocumentEnded,
++  kDeviceError,
++};
++
++interface AlloyCaptureStopAck {
++  // The browser has recorded the intent on its matched capture session.
++  Recorded();
++};
++
+ // Per-frame browser-side interface that is used by the renderer process to
+ // make media stream requests.
+ interface MediaStreamDispatcherHost {
+@@ -354,6 +365,12 @@ interface MediaStreamDispatcherHost {
+   StopStreamDevice(
+       string device_id, mojo_base.mojom.UnguessableToken? session_id);
+ 
++  // Stops a matched Alloy capture session. The optional acknowledgment has
++  // its own pipe so it can outlive the document's dispatcher connection.
++  StopAlloyCapture(string device_id, mojo_base.mojom.UnguessableToken session_id,
++                   AlloyCaptureStopReason reason,
++                   pending_remote<AlloyCaptureStopAck>? ack);
++
+   // Opens a device identified by `device_id`.
+   OpenDevice(int32 request_id, string device_id, MediaStreamType type)
+       => (bool success, string label, MediaStreamDevice device);
+diff --git a/third_party/blink/renderer/modules/media/audio/mojo_audio_input_ipc.cc b/third_party/blink/renderer/modules/media/audio/mojo_audio_input_ipc.cc
+index bfbf73fbdc0cb613d25b7723a23b58ac46ba1a6f..34f088ce2745af35956fe4e620a25b5b3ba3a056 100644
+--- a/third_party/blink/renderer/modules/media/audio/mojo_audio_input_ipc.cc
++++ b/third_party/blink/renderer/modules/media/audio/mojo_audio_input_ipc.cc
+@@ -16,6 +16,22 @@
+ #include "third_party/blink/renderer/platform/wtf/functional.h"
+ 
+ namespace blink {
++namespace {
++
++template <typename Binding>
++auto DetachAudioEndpoint(Binding& binding) {
++  return binding.is_bound() ? binding.Unbind() : decltype(binding.Unbind())();
++}
++
++void CloseAudioEndpoints(mojo::PendingReceiver<
++                             mojom::blink::RendererAudioInputStreamFactoryClient>,
++                         mojo::PendingReceiver<
++                             media::mojom::blink::AudioInputStreamClient>,
++                         mojo::PendingRemote<media::mojom::blink::AudioInputStream>,
++                         mojo::PendingRemote<
++                             media::mojom::blink::AudioProcessorControls>) {}
++
++}  // namespace
+ 
+ MojoAudioInputIPC::MojoAudioInputIPC(
+     const media::AudioSourceParameters& source_params,
+@@ -93,6 +109,23 @@ void MojoAudioInputIPC::CloseStream() {
+   processor_controls_.reset();
+ }
+ 
++void MojoAudioInputIPC::CloseStreamWithBarrier(
++    media::AudioInputCloseBarrier barrier) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (!barrier) {
++    CloseStream();
++    return;
++  }
++
++  // Keep only the pipes alive. No audio callback may use this IPC or its
++  // delegate after the synchronous Stop() returns, even during context teardown.
++  delegate_ = nullptr;
++  std::move(barrier).Run(base::BindOnce(
++      &CloseAudioEndpoints, DetachAudioEndpoint(factory_client_receiver_),
++      DetachAudioEndpoint(stream_client_receiver_), DetachAudioEndpoint(stream_),
++      DetachAudioEndpoint(processor_controls_)));
++}
++
+ void MojoAudioInputIPC::GetStats(GetStatsCB callback) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   if (processor_controls_)
+diff --git a/third_party/blink/renderer/modules/media/audio/mojo_audio_input_ipc.h b/third_party/blink/renderer/modules/media/audio/mojo_audio_input_ipc.h
+index ba8fdb76ada6e6fec428d3aa24e3af52ff67daff..5c0d02ce202bc4403a6bb2f1758dc0b90b237bf0 100644
+--- a/third_party/blink/renderer/modules/media/audio/mojo_audio_input_ipc.h
++++ b/third_party/blink/renderer/modules/media/audio/mojo_audio_input_ipc.h
+@@ -71,6 +71,7 @@ class MODULES_EXPORT MojoAudioInputIPC
+   void SetOutputDeviceForAec(const std::string& output_device_id) override;
+   media::AudioProcessorControls* GetProcessorControls() override;
+   void CloseStream() override;
++  void CloseStreamWithBarrier(media::AudioInputCloseBarrier barrier) override;
+ 
+   // AudioProcessorControls implementation
+   void GetStats(GetStatsCB callback) override;
+diff --git a/third_party/blink/renderer/modules/mediastream/local_media_stream_audio_source.cc b/third_party/blink/renderer/modules/mediastream/local_media_stream_audio_source.cc
+index cde6bff2e7eed7894f37d0dbefc4dd1f92e654fa..2c48dc0c998886f8d3cfb4e02f26559dc9c0574e 100644
+--- a/third_party/blink/renderer/modules/mediastream/local_media_stream_audio_source.cc
++++ b/third_party/blink/renderer/modules/mediastream/local_media_stream_audio_source.cc
+@@ -109,7 +109,7 @@ void LocalMediaStreamAudioSource::EnsureSourceIsStopped() {
+   if (!source_)
+     return;
+ 
+-  source_->Stop();
++  StopAudioCapturer(*source_);
+   source_ = nullptr;
+ 
+   VLOG(1) << "Stopped local audio input device (session_id="
+diff --git a/third_party/blink/renderer/modules/mediastream/mock_mojo_media_stream_dispatcher_host.h b/third_party/blink/renderer/modules/mediastream/mock_mojo_media_stream_dispatcher_host.h
+index 5cf7e3d5e96f02d8c8b7144fbb041365ff2498ae..d342228a739e1ae7cfd15e66c9b865485083c7dc 100644
+--- a/third_party/blink/renderer/modules/mediastream/mock_mojo_media_stream_dispatcher_host.h
++++ b/third_party/blink/renderer/modules/mediastream/mock_mojo_media_stream_dispatcher_host.h
+@@ -41,6 +41,13 @@ class MockMojoMediaStreamDispatcherHost
+   void StopStreamDevice(
+       const String& device_id,
+       const std::optional<base::UnguessableToken>& session_id) override;
++  void StopAlloyCapture(
++      const String& device_id,
++      const base::UnguessableToken& session_id,
++      mojom::blink::AlloyCaptureStopReason,
++      mojo::PendingRemote<mojom::blink::AlloyCaptureStopAck>) override {
++    StopStreamDevice(device_id, session_id);
++  }
+   void OpenDevice(int32_t request_id,
+                   const String& device_id,
+                   mojom::blink::MediaStreamType type,
+diff --git a/third_party/blink/renderer/modules/mediastream/processed_local_audio_source.cc b/third_party/blink/renderer/modules/mediastream/processed_local_audio_source.cc
+index 05ffaae1ca0b51dbd2f436122c0ce5c05d1f9a99..cf0c5230d2b22571c7c8b06747fc84ca4d59b05b 100644
+--- a/third_party/blink/renderer/modules/mediastream/processed_local_audio_source.cc
++++ b/third_party/blink/renderer/modules/mediastream/processed_local_audio_source.cc
+@@ -328,7 +328,7 @@ void ProcessedLocalAudioSource::EnsureSourceIsStopped() {
+     dependency_factory_->GetWebRtcAudioDevice()->RemoveAudioCapturer(this);
+   }
+ 
+-  source_to_stop->Stop();
++  StopAudioCapturer(*source_to_stop);
+ 
+   if (media_stream_audio_processor_) {
+     // Stop the audio processor to avoid feeding render data into the processor.
+diff --git a/third_party/blink/renderer/modules/mediastream/user_media_processor.cc b/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
+index 518144923f2c7b2f17faca85f9649260d98a21f1..40e74ccfa0db143fc0abf5f79abb5b9ec90caa12 100644
+--- a/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
++++ b/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
+@@ -19,6 +19,7 @@
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/types/optional_util.h"
+ #include "build/build_config.h"
++#include "mojo/public/cpp/bindings/self_owned_receiver.h"
+ #include "media/base/audio_parameters.h"
+ #include "media/base/media_switches.h"
+ #include "media/capture/video_capture_types.h"
+@@ -76,6 +77,26 @@ using blink::mojom::MediaStreamType;
+ using AudioSourceErrorCode = media::AudioCapturerSource::ErrorCode;
+ 
+ namespace {
++
++class AlloyAudioStopAck final : public mojom::blink::AlloyCaptureStopAck {
++ public:
++  explicit AlloyAudioStopAck(base::OnceClosure close)
++      : close_(std::move(close)) {}
++
++  void Recorded() override { close_.RunAndReset(); }
++
++ private:
++  // If the matched session is already gone or the dispatcher disconnects,
++  // destroying this receiver releases the endpoints without keeping audio alive.
++  base::ScopedClosureRunner close_;
++};
++
++void BindAlloyAudioStopAck(
++    mojo::PendingReceiver<mojom::blink::AlloyCaptureStopAck> receiver,
++    base::OnceClosure close) {
++  mojo::MakeSelfOwnedReceiver(
++      std::make_unique<AlloyAudioStopAck>(std::move(close)), std::move(receiver));
++}
+ void LogCameraCaptureCapability(CameraCaptureCapability capability) {
+   base::UmaHistogramEnumeration(
+       "Media.MediaDevices.GetUserMedia.CameraCaptureCapability", capability);
+@@ -1845,6 +1866,13 @@ MediaStreamSource* UserMediaProcessor::InitializeAudioSourceObject(
+ 
+   std::unique_ptr<blink::MediaStreamAudioSource> audio_source =
+       CreateAudioSource(device, std::move(source_ready));
++#if BUILDFLAG(IS_LINUX)
++  if (device.type == mojom::blink::MediaStreamType::DEVICE_AUDIO_CAPTURE) {
++    audio_source->SetIntentionalStopCallback(
++        blink::BindOnce(&UserMediaProcessor::ReportIntentionalMicrophoneStop,
++                        WrapWeakPersistent(this), device));
++  }
++#endif
+   audio_source->SetStopCallback(BindOnce(
+       &UserMediaProcessor::OnLocalSourceStopped, WrapWeakPersistent(this)));
+ 
+@@ -2479,6 +2507,29 @@ void UserMediaProcessor::StopAllProcessing() {
+     StopLocalSource(*it, true);
+     it = local_sources_.erase(it);
+   }
++#if BUILDFLAG(IS_LINUX)
++  // Only context teardown and the pre-finalizer get here. Close the
++  // dispatcher pipe after the reasoned stops above, so the browser matches
++  // them to this document's requests before it cancels them.
++  dispatcher_host_.reset();
++#endif
++}
++
++void UserMediaProcessor::ReportIntentionalMicrophoneStop(
++    const MediaStreamDevice& device,
++    bool document_ended,
++    media::AudioInputCloseBarrier& barrier) {
++  if (!frame_->Client()) {
++    return;
++  }
++  using Reason = mojom::blink::AlloyCaptureStopReason;
++  mojo::PendingRemote<mojom::blink::AlloyCaptureStopAck> ack;
++  auto receiver = ack.InitWithNewPipeAndPassReceiver();
++  GetMediaStreamDispatcherHost()->StopAlloyCapture(
++      String(device.id.data()), device.session_id(),
++      document_ended ? Reason::kDocumentEnded : Reason::kTrackStopped,
++      std::move(ack));
++  barrier = base::BindOnce(&BindAlloyAudioStopAck, std::move(receiver));
+ }
+ 
+ void UserMediaProcessor::OnLocalSourceStopped(
+@@ -2504,6 +2555,23 @@ void UserMediaProcessor::OnLocalSourceStopped(
+   }
+ 
+   String device_id(source_impl->device().id.data());
++#if BUILDFLAG(IS_LINUX)
++  const auto& device = source_impl->device();
++  using Reason = mojom::blink::AlloyCaptureStopReason;
++  if (device.type == mojom::blink::MediaStreamType::DEVICE_AUDIO_CAPTURE) {
++    if (!static_cast<MediaStreamAudioSource*>(source_impl)
++             ->reported_intentional_stop()) {
++      GetMediaStreamDispatcherHost()->StopAlloyCapture(
++          device_id, device.session_id(), Reason::kDeviceError, {});
++    }
++    return;
++  }
++  if (device.type == mojom::blink::MediaStreamType::DEVICE_VIDEO_CAPTURE) {
++    GetMediaStreamDispatcherHost()->StopAlloyCapture(
++        device_id, device.session_id(), Reason::kTrackStopped, {});
++    return;
++  }
++#endif
+   GetMediaStreamDispatcherHost()->StopStreamDevice(
+       device_id, source_impl->device().serializable_session_id());
+ }
+@@ -2523,9 +2591,23 @@ void UserMediaProcessor::StopLocalSource(MediaStreamSource* source,
+       media_stream_device_observer->RemoveStreamDevice(source_impl->device());
+     }
+ 
+-    String device_id(source_impl->device().id.data());
+-    GetMediaStreamDispatcherHost()->StopStreamDevice(
+-        device_id, source_impl->device().serializable_session_id());
++    const auto& device = source_impl->device();
++    String device_id(device.id.data());
++#if BUILDFLAG(IS_LINUX)
++    if (device.type == mojom::blink::MediaStreamType::DEVICE_AUDIO_CAPTURE) {
++      MediaStreamAudioSource::From(source)->PrepareIntentionalStop(
++          /*document_ended=*/true);
++    } else if (device.type ==
++               mojom::blink::MediaStreamType::DEVICE_VIDEO_CAPTURE) {
++      GetMediaStreamDispatcherHost()->StopAlloyCapture(
++          device_id, device.session_id(),
++          mojom::blink::AlloyCaptureStopReason::kDocumentEnded, {});
++    } else
++#endif
++    {
++      GetMediaStreamDispatcherHost()->StopStreamDevice(
++          device_id, device.serializable_session_id());
++    }
+   }
+ 
+   source_impl->ResetSourceStoppedCallback();
+diff --git a/third_party/blink/renderer/modules/mediastream/user_media_processor.h b/third_party/blink/renderer/modules/mediastream/user_media_processor.h
+index eb6d21bf21cdd631d34034b000e785a9a5dd34d1..977b05aba96fa11f42e5cb00b7021f000175510f 100644
+--- a/third_party/blink/renderer/modules/mediastream/user_media_processor.h
++++ b/third_party/blink/renderer/modules/mediastream/user_media_processor.h
+@@ -9,6 +9,7 @@
+ #include <utility>
+ 
+ #include "base/functional/callback_forward.h"
++#include "media/base/audio_capturer_source.h"
+ #include "base/gtest_prod_util.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/scoped_refptr.h"
+@@ -209,6 +210,10 @@ class MODULES_EXPORT UserMediaProcessor
+ 
+   // Called when |source| has been stopped from JavaScript.
+   void OnLocalSourceStopped(const blink::WebMediaStreamSource& source);
++  void ReportIntentionalMicrophoneStop(
++      const MediaStreamDevice& device,
++      bool document_ended,
++      media::AudioInputCloseBarrier& barrier);
+ 
+   // Creates a WebKit representation of a stream source based on
+   // |device| from the MediaStreamDispatcherHost.
+@@ -334,8 +339,16 @@ class MODULES_EXPORT UserMediaProcessor
+   LocalStreamSources local_sources_;
+   LocalStreamSources pending_local_sources_;
+ 
++#if BUILDFLAG(IS_LINUX)
++  // StopAllProcessing() resets this after sending the Alloy stop reasons. A
++  // context observer could close the pipe first and drop those reasons.
++  HeapMojoRemote<blink::mojom::blink::MediaStreamDispatcherHost,
++                 HeapMojoWrapperMode::kForceWithoutContextObserver>
++      dispatcher_host_;
++#else
+   HeapMojoRemote<blink::mojom::blink::MediaStreamDispatcherHost>
+       dispatcher_host_;
++#endif
+ 
+   // UserMedia requests are processed sequentially. |current_request_info_|
+   // contains the request currently being processed.
+diff --git a/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.cc b/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.cc
+index addd76335b12ec3e2b1a69d9c0deda44575c6541..0f811d9be76037f36457bcb6dba60adfa730ba71 100644
+--- a/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.cc
++++ b/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.cc
+@@ -228,6 +228,29 @@ void MediaStreamAudioSource::DoStopSource() {
+   is_stopped_ = true;
+ }
+ 
++void MediaStreamAudioSource::SetIntentionalStopCallback(
++    IntentionalStopCallback callback) {
++  DCHECK(GetTaskRunner()->BelongsToCurrentThread());
++  intentional_stop_callback_ = std::move(callback);
++}
++
++void MediaStreamAudioSource::PrepareIntentionalStop(bool document_ended) {
++  DCHECK(GetTaskRunner()->BelongsToCurrentThread());
++  if (!is_stopped_ && intentional_stop_callback_) {
++    std::move(intentional_stop_callback_).Run(document_ended, close_barrier_);
++    reported_intentional_stop_ = !!close_barrier_;
++  }
++}
++
++void MediaStreamAudioSource::StopAudioCapturer(
++    media::AudioCapturerSource& source) {
++  if (close_barrier_) {
++    source.StopWithCloseBarrier(std::move(close_barrier_));
++  } else {
++    source.Stop();
++  }
++}
++
+ void MediaStreamAudioSource::StopAudioDeliveryTo(MediaStreamAudioTrack* track) {
+   DCHECK(GetTaskRunner()->BelongsToCurrentThread());
+   const bool did_remove_last_track = deliverer_.RemoveConsumer(track);
+@@ -241,6 +264,7 @@ void MediaStreamAudioSource::StopAudioDeliveryTo(MediaStreamAudioTrack* track) {
+   if (!is_stopped_ && did_remove_last_track) {
+     LogMessage(base::StringPrintf("%s => (last track removed, stopping source)",
+                                   __func__));
++    PrepareIntentionalStop(/*document_ended=*/false);
+     WebPlatformMediaStreamSource::StopSource();
+   }
+ }
+diff --git a/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.h b/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.h
+index ed4904cbf96bf28b2283ddd9fd2a53ee934bb392..039c8561a10920dedcb47c0e1485732a3f90d0e6 100644
+--- a/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.h
++++ b/third_party/blink/renderer/platform/mediastream/media_stream_audio_source.h
+@@ -147,6 +147,13 @@ class PLATFORM_EXPORT MediaStreamAudioSource
+ 
+   std::optional<media::AudioCapturerSource::ErrorCode> ErrorCode();
+ 
++  using IntentionalStopCallback =
++      base::OnceCallback<void(bool document_ended,
++                              media::AudioInputCloseBarrier&)>;
++  void SetIntentionalStopCallback(IntentionalStopCallback callback);
++  void PrepareIntentionalStop(bool document_ended);
++  bool reported_intentional_stop() const { return reported_intentional_stop_; }
++
+   // Returns a new MediaStreamAudioTrack. |id| is the blink track's ID in UTF-8.
+   // Subclasses may override this to provide an extended implementation.
+   virtual std::unique_ptr<MediaStreamAudioTrack> CreateMediaStreamAudioTrack(
+@@ -173,6 +180,7 @@ class PLATFORM_EXPORT MediaStreamAudioSource
+   // A default no-op implementation is provided in this base class. Subclasses
+   // should override this method.
+   virtual void EnsureSourceIsStopped();
++  void StopAudioCapturer(media::AudioCapturerSource& source);
+ 
+   // Stops the source and start the |new_device|.
+   // A default no-op implementation is provided in this base class. Subclasses
+@@ -231,6 +239,9 @@ class PLATFORM_EXPORT MediaStreamAudioSource
+ 
+   // Set to true once this source has been permanently stopped.
+   bool is_stopped_;
++  bool reported_intentional_stop_ = false;
++  IntentionalStopCallback intentional_stop_callback_;
++  media::AudioInputCloseBarrier close_barrier_;
+ 
+   // Manages tracks connected to this source and the audio format and data flow.
+   MediaStreamAudioDeliverer<MediaStreamAudioTrack> deliverer_;

@@ -1,0 +1,84 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "brave/alloy/guest/capture/camera_catalog.h"
+
+#include <algorithm>
+#include <cmath>
+
+#include "base/containers/flat_set.h"
+
+namespace alloy::capture {
+
+std::optional<media::VideoCaptureFormat> ToChromiumCameraFormat(
+    const CameraFormat& format) {
+  if (!VideoFrameLayout::ForFormat(format.frame) ||
+      !std::isfinite(format.frame_rate) || format.frame_rate <= 0) {
+    return std::nullopt;
+  }
+  auto pixel_format = media::PIXEL_FORMAT_UNKNOWN;
+  switch (format.frame.pixel_format) {
+    case VideoPixelFormat::kArgb8888:
+      pixel_format = media::PIXEL_FORMAT_ARGB;
+      break;
+    case VideoPixelFormat::kNv12:
+      pixel_format = media::PIXEL_FORMAT_NV12;
+      break;
+    case VideoPixelFormat::kYuy2:
+      pixel_format = media::PIXEL_FORMAT_YUY2;
+      break;
+  }
+  media::VideoCaptureFormat native(
+      gfx::Size(format.frame.width, format.frame.height), format.frame_rate,
+      pixel_format);
+  return native.IsValid() ? std::optional(native) : std::nullopt;
+}
+
+bool IsValidCameraCatalog(base::span<const CameraCatalogEntry> catalog) {
+  base::flat_set<std::string> ids;
+  for (const auto& entry : catalog) {
+    if (entry.id.empty() || !ids.insert(entry.id).second ||
+        !std::ranges::all_of(entry.formats, [](const auto& format) {
+          return ToChromiumCameraFormat(format).has_value();
+        })) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::optional<CameraFormat> ResolveCameraFormat(
+    base::span<const CameraCatalogEntry> catalog,
+    const std::string& id,
+    const media::VideoCaptureFormat& selected_format) {
+  auto device = std::ranges::find(catalog, id, &CameraCatalogEntry::id);
+  if (device == catalog.end()) {
+    return std::nullopt;
+  }
+  for (const auto& format : device->formats) {
+    if (ToChromiumCameraFormat(format) == selected_format) {
+      return format;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<std::vector<CameraCandidate>> ResolveCameraCandidates(
+    base::span<const CameraCatalogEntry> catalog,
+    base::span<const std::string> ids,
+    base::span<const media::VideoCaptureFormat> selected_formats) {
+  if (ids.empty() || ids.size() != selected_formats.size()) {
+    return std::nullopt;
+  }
+  std::vector<CameraCandidate> candidates;
+  candidates.reserve(ids.size());
+  for (size_t i = 0; i < ids.size(); ++i) {
+    auto format = ResolveCameraFormat(catalog, ids[i], selected_formats[i]);
+    if (!format) {
+      return std::nullopt;
+    }
+    candidates.push_back({ids[i], *format});
+  }
+  return candidates;
+}
+
+}  // namespace alloy::capture

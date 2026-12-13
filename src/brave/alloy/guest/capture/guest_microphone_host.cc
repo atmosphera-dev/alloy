@@ -135,7 +135,7 @@ bool GuestMicrophoneHost::Samples(const std::string& payload,
 }
 
 void GuestMicrophoneHost::Stop(guest::Owner owner) {
-  Retire(owner, true, false, {});
+  Retire(owner, true, false, {}, CaptureStopReason::kUnspecified);
 }
 
 void GuestMicrophoneHost::Fault(guest::Owner owner) {
@@ -166,8 +166,9 @@ GuestMicrophoneWatermark GuestMicrophoneHost::DrainAccounting(
 }
 
 void GuestMicrophoneHost::Retire(guest::Owner owner, bool started,
-                                  bool accounting_incomplete,
-                                  MicrophoneIngressAccounting ingress) {
+                                 bool accounting_incomplete,
+                                 MicrophoneIngressAccounting ingress,
+                                 CaptureStopReason reason) {
   bool notify = false;
   if (auto found = streams_.find(owner.request);
       found != streams_.end() && found->second.owner == owner) {

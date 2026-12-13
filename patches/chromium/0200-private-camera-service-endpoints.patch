@@ -1,0 +1,106 @@
+--- a/services/video_capture/virtual_device_enabled_device_factory.cc
++++ b/services/video_capture/virtual_device_enabled_device_factory.cc
+@@ -10,6 +10,7 @@
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
+ #include "base/strings/string_util.h"
++#include "media/capture/video/alloy_camera_endpoint.h"
+ #include "media/capture/video/video_capture_device_info.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+@@ -170,7 +171,7 @@
+ void VirtualDeviceEnabledDeviceFactory::CreateDevice(
+     const std::string& device_id,
+     CreateDeviceCallback callback) {
+-  if (!device_factory_) {
++  if (!device_factory_ || media::IsAlloyCameraEndpoint(device_id)) {
+     DeviceInfo info{
+         nullptr, media::VideoCaptureError::kVideoCaptureSystemDeviceIdNotFound};
+     OnDeviceFactoryDeviceCreated(device_id, std::move(callback),
+@@ -220,7 +221,7 @@
+     virtual_device_iter->second.StopDevice();
+     return;
+   }
+-  if (device_factory_) {
++  if (device_factory_ && !media::IsAlloyCameraEndpoint(device_id)) {
+     device_factory_->StopDevice(device_id);
+   }
+ }
+@@ -230,7 +231,10 @@
+     mojo::PendingRemote<mojom::Producer> producer_pending_remote,
+     mojo::PendingReceiver<mojom::SharedMemoryVirtualDevice>
+         virtual_device_receiver) {
+-  if (!IsValidVirtualDevice(device_info)) {
++  if (!IsValidVirtualDevice(device_info) ||
++      (media::IsAlloyCameraEndpoint(device_info.descriptor.device_id) &&
++       (device_factory_ || virtual_devices_by_id_.contains(
++                               device_info.descriptor.device_id)))) {
+     return;
+   }
+   if (!device_factory_) {
+@@ -304,7 +308,8 @@
+     mojo::PendingReceiver<mojom::TextureVirtualDevice>
+         virtual_device_receiver) {
+   auto device_id = device_info.descriptor.device_id;
+-  if (!PrepareVirtualDeviceId(device_id)) {
++  if (media::IsAlloyCameraEndpoint(device_id) ||
++      !PrepareVirtualDeviceId(device_id)) {
+     return;
+   }
+ 
+@@ -347,7 +352,8 @@
+     mojo::PendingReceiver<mojom::GpuMemoryBufferVirtualDevice>
+         virtual_device_receiver) {
+   auto device_id = device_info.descriptor.device_id;
+-  if (!PrepareVirtualDeviceId(device_id)) {
++  if (media::IsAlloyCameraEndpoint(device_id) ||
++      !PrepareVirtualDeviceId(device_id)) {
+     return;
+   }
+ 
+@@ -372,8 +378,10 @@
+   observer.set_disconnect_handler(base::BindOnce(
+       &VirtualDeviceEnabledDeviceFactory::OnDevicesChangedObserverDisconnected,
+       weak_factory_.GetWeakPtr(), observer.get()));
+-  if (!virtual_devices_by_id_.empty() &&
+-      raise_event_if_virtual_devices_already_present) {
++  if (raise_event_if_virtual_devices_already_present &&
++      std::ranges::any_of(virtual_devices_by_id_, [](const auto& entry) {
++        return !media::IsAlloyCameraEndpoint(entry.first);
++      })) {
+     observer->OnDevicesChanged();
+   }
+   devices_changed_observers_.push_back(std::move(observer));
+@@ -409,7 +417,9 @@
+     VirtualDeviceEntry device_entry) {
+   virtual_devices_by_id_.insert(
+       std::make_pair(device_id, std::move(device_entry)));
+-  EmitDevicesChangedEvent();
++  if (!media::IsAlloyCameraEndpoint(device_id)) {
++    EmitDevicesChangedEvent();
++  }
+ }
+ 
+ void VirtualDeviceEnabledDeviceFactory::OnGetDeviceInfos(
+@@ -419,7 +429,9 @@
+   all_device_infos.insert(std::end(all_device_infos), std::begin(device_infos),
+                           std::end(device_infos));
+   for (const auto& device_entry : virtual_devices_by_id_) {
+-    all_device_infos.push_back(device_entry.second.device_info());
++    if (!media::IsAlloyCameraEndpoint(device_entry.first)) {
++      all_device_infos.push_back(device_entry.second.device_info());
++    }
+   }
+   std::move(callback).Run(all_device_infos);
+ }
+@@ -429,7 +441,9 @@
+         const std::string& device_id) {
+   virtual_devices_by_id_.at(device_id).StopDevice();
+   virtual_devices_by_id_.erase(device_id);
+-  EmitDevicesChangedEvent();
++  if (!media::IsAlloyCameraEndpoint(device_id)) {
++    EmitDevicesChangedEvent();
++  }
+ }
+ 
+ void VirtualDeviceEnabledDeviceFactory::

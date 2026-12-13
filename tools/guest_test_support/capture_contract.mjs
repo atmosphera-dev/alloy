@@ -27,7 +27,8 @@ export async function firstFrames({media, video, nextFrame, command}, stream) {
   const {deviceId, width, height, frameRate} = track.getSettings();
   check(deviceId && width === 160 && height === 96 && frameRate === 10,
         `Unexpected settings: ${JSON.stringify(track.getSettings())}`);
-  video.srcObject = stream;
+  // Only the video: a combined stream's microphone isn't played out.
+  video.srcObject = new MediaStream([track]);
   const frames = [];
   let pending = startCameraPlayback(video, nextFrame, () => command('START_FRAMES'));
   while (frames.at(-1) !== 5) {
@@ -142,6 +143,93 @@ const revoke = kind => async context => {
   return {frames, reused: true, asked_again: true};
 };
 
+// The page's rejection name for a capture that must fail.
+async function rejection(operation) {
+  try {
+    (await operation()).getTracks().forEach(track => track.stop());
+  } catch (error) {
+    return error.name;
+  }
+  throw new Error('Capture unexpectedly succeeded');
+}
+
+// A Fail(reason) in the app's start reaches the page as its error (v3
+// section 4, row 2).
+const startErrors = {
+  'start-busy': 'NotReadableError', 'start-not-found': 'NotFoundError',
+  'start-not-allowed': 'NotAllowedError', 'start-error': 'AbortError',
+};
+const startFailure = (kind, reason) => async context => {
+  const name = await rejection(() => context.media.getUserMedia(kind.constraints));
+  check(name === startErrors[reason], `Expected ${startErrors[reason]}, got ${name}`);
+  await context.settled?.();
+  return {rejection: name};
+};
+
+// The app's refused Started calls (Clarifications 1 and 4) left the start
+// pending; its valid Started then delivers.
+const startedRetry = kind => async context => {
+  const {track, frames} = await kind.first(context);
+  track.stop();
+  await context.settled?.();
+  return {frames};
+};
+
+// The microphone and the numbered camera in one request.
+const both = {...microphone, video: exactCamera.video};
+
+// One request for both kinds: the app is asked once and both tracks carry
+// the fixture's media (Note (4)).
+async function combined(context) {
+  const stream = await context.media.getUserMedia(both);
+  const {frames} = await firstFrames(context, stream);
+  const {frames: chunks} = await firstAudio(context, stream);
+  stream.getTracks().forEach(track => track.stop());
+  await context.settled?.();
+  return {frames, chunks};
+}
+
+// The document holds the camera's grant (it outlives the stopped stream):
+// the combined request asks the app about the microphone only (Note (4)).
+async function combinedReuse(context) {
+  const first = await firstFrames(context);
+  first.track.stop();
+  const stream = await context.media.getUserMedia(both);
+  const {frames: chunks} = await firstAudio(context, stream);
+  check(stream.getVideoTracks()[0].readyState === 'live', 'No live camera track');
+  stream.getTracks().forEach(track => track.stop());
+  await context.settled?.();
+  return {frames: first.frames, chunks};
+}
+
+// Clarification 7: with the grants revoked, an exact microphone and an open
+// camera in one request; the app gets the exact microphone.
+async function combinedExact(context) {
+  const stream = await context.media.getUserMedia(both);
+  const [mic] = stream.getAudioTracks();
+  const [camera] = stream.getVideoTracks();
+  const {deviceId} = mic.getSettings();
+  const ended = Promise.all([nextEvent(mic, 'ended'), nextEvent(camera, 'ended')]);
+  context.command('REVOKE_ALL');
+  await ended;
+  const again = await context.media.getUserMedia(
+      {audio: {...microphone.audio, deviceId: {exact: deviceId}}, video: exactCamera.video});
+  const exact = again.getAudioTracks()[0].getSettings().deviceId === deviceId;
+  again.getTracks().forEach(track => track.stop());
+  check(exact, 'The exact microphone was not the one granted');
+  await context.settled?.();
+  return {exact};
+}
+
+// Clarification 6: the camera's start fails, so the whole request fails
+// with its error.
+async function combinedStartFail(context) {
+  const name = await rejection(() => context.media.getUserMedia(both));
+  check(name === 'NotReadableError', `Expected NotReadableError, got ${name}`);
+  await context.settled?.();
+  return {rejection: name};
+}
+
 export const contractCases = {
   'unbind': unbind(kinds.camera),
   'app-end': appEnd(kinds.camera),
@@ -149,4 +237,14 @@ export const contractCases = {
   'mic-unbind': unbind(kinds.microphone),
   'mic-app-end': appEnd(kinds.microphone),
   'mic-revoke': revoke(kinds.microphone),
+  'started-retry': startedRetry(kinds.camera),
+  'mic-started-retry': startedRetry(kinds.microphone),
+  'combined': combined,
+  'combined-reuse': combinedReuse,
+  'combined-exact': combinedExact,
+  'combined-start-fail': combinedStartFail,
 };
+for (const reason of Object.keys(startErrors)) {
+  contractCases[reason] = startFailure(kinds.camera, reason);
+  contractCases['mic-' + reason] = startFailure(kinds.microphone, reason);
+}

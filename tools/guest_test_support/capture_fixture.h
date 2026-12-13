@@ -312,12 +312,12 @@ class NumberedCapture final : public AlloyCaptureProvider {
         request->Deny();
         return;
       }
-      // Only the audio mode shares the source's audio; the others share
+      // Only the audio modes share the source's audio; the others share
       // video alone, which getDisplayMedia allows.
       auto selection = AlloyCreateCaptureSelection();
       if (!selection->SelectDisplay(kScreen, "Alloy numbered screen",
                                     ALLOY_CAPTURE_DISPLAY_SURFACE_MONITOR,
-                                    mode == "audio") ||
+                                    mode == "audio" || mode == "audio-start-busy") ||
           !request->Allow(selection)) {
         Fault("display Allow");
         request->Deny();
@@ -425,6 +425,14 @@ class NumberedCapture final : public AlloyCaptureProvider {
       Receipt("ALLOY_DISPLAY_AUDIO_START " + std::to_string(stream->GetId()));
       ++display_audio_starts_;
       display_audio_ = stream;
+      if (display_mode() == "audio-start-busy") {
+        // Clarification 5: the audio start fails before the page has its
+        // streams.
+        if (!stream->Fail(ALLOY_CAPTURE_START_BUSY)) {
+          Fault("display audio Fail");
+        }
+        return;
+      }
       // Not the default capacity: the guest maps the ring at this size.
       if (stream->GetSourceId().ToString() != kScreen || !stream->Started(2, 16)) {
         Fault("display audio start");
@@ -1178,6 +1186,11 @@ class NumberedCapture final : public AlloyCaptureProvider {
     if (mode == "app-end") {
       return admitted &&
              display_endings_ == std::vector{ALLOY_CAPTURE_END_REVOKED};
+    }
+    if (mode == "audio-start-busy") {
+      // Clarification 5: both streams of the request end START_FAILED.
+      return admitted && display_audio_starts_ == 1 &&
+             display_endings_ == std::vector(2, ALLOY_CAPTURE_END_START_FAILED);
     }
     return false;
   }

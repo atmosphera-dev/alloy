@@ -232,6 +232,7 @@ async function run() {
     case 'consent-denied':
       return {inactive, rejection: await rejected('NotAllowedError')};
     case 'start-busy':
+    case 'audio-start-busy':
       return {inactive, rejection: await rejected('NotReadableError')};
     case 'capture':
     case 'app-end':

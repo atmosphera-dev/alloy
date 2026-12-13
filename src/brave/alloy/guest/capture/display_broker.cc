@@ -236,6 +236,7 @@ void DisplayBroker::OnAudioStartAnswer(Endpoint endpoint,
     return;
   }
   stream->stage = Stage::kRegistering;
+  stream->packetizer = std::make_unique<AudioPacketizer>(result->channels);
   audio_transport_->Register(
       endpoint, result->channels, result->capacity,
       {base::BindOnce(&DisplayBroker::OnRecordingStarted,
@@ -275,6 +276,31 @@ bool DisplayBroker::PushAudio(uint64_t stream_id, MicrophonePacket packet) {
   return stream && stream->info.kind == DisplayStreamKind::kAudio &&
          stream->recording &&
          audio_transport_->Push(endpoint, std::move(packet));
+}
+
+AudioWriteResult DisplayBroker::WriteAudio(uint64_t stream_id,
+                                           const float* interleaved,
+                                           size_t frames,
+                                           base::TimeTicks first_sample,
+                                           uint32_t frames_lost_before) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  const auto endpoint = FindStream(stream_id);
+  auto* stream = endpoint.is_empty() ? nullptr : FindLive(endpoint);
+  if (!stream) {
+    return AudioWriteResult::kEnded;
+  }
+  if (stream->info.kind != DisplayStreamKind::kAudio || !stream->packetizer) {
+    return AudioWriteResult::kInvalid;  // Video, or audio before Started.
+  }
+  const size_t free =
+      stream->recording ? audio_transport_->FreeSlots(endpoint) : 0;
+  std::vector<MicrophonePacket> packets;
+  const auto result = stream->packetizer->Write(
+      interleaved, frames, first_sample, frames_lost_before, free, &packets);
+  for (auto& packet : packets) {
+    audio_transport_->Push(endpoint, std::move(packet));
+  }
+  return result;
 }
 
 DisplayBroker::Stream* DisplayBroker::FindLive(Endpoint endpoint) {

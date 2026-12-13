@@ -137,6 +137,30 @@ TEST(GuestMicrophoneRingTest, TheStartedCapacitySizesTheRing) {
   EXPECT_TRUE(ring.Write(Packet(42)));
 }
 
+// Free slots are the ones the next writes reach in order: a slot the guest
+// still holds stops the count even when later slots are free.
+TEST(GuestMicrophoneRingTest, FreeSlotsCountInOrderUpToAHeldSlot) {
+  GuestMicrophoneRing ring(kOwner, kMapping);
+  EXPECT_EQ(0u, ring.FreeSlots());  // Not configured.
+  ASSERT_TRUE(ring.Configure(1, kDefaultAudioCapacity));
+  EXPECT_EQ(kDefaultAudioCapacity, ring.FreeSlots());
+  for (int i = 1; i <= 3; ++i) {
+    ASSERT_TRUE(ring.Write(Packet(i)));
+  }
+  EXPECT_EQ(kDefaultAudioCapacity - 3, ring.FreeSlots());
+  for (int i = 4; i <= 8; ++i) {
+    ASSERT_TRUE(ring.Write(Packet(i)));
+  }
+  EXPECT_EQ(0u, ring.FreeSlots());
+  // Slot 2 comes back before slot 1: the next write still needs slot 1.
+  ASSERT_TRUE(ring.Release({kOwner, 2}));
+  EXPECT_EQ(0u, ring.FreeSlots());
+  ASSERT_TRUE(ring.Release({kOwner, 1}));
+  EXPECT_EQ(2u, ring.FreeSlots());
+  ring.Retire();
+  EXPECT_EQ(0u, ring.FreeSlots());
+}
+
 TEST(GuestMicrophoneRingTest, RejectsInvalidSharedWatermark) {
   GuestMicrophoneRing ring(kOwner, kMapping);
   ASSERT_TRUE(ring.Configure(1, kDefaultAudioCapacity));

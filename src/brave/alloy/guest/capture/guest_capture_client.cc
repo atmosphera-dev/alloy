@@ -89,6 +89,7 @@ class Client final : public guest::ExtensionSink,
     // written once the guest has mapped it.
     scoped_refptr<AudioStreamStart> audio_start;
     std::unique_ptr<GuestMicrophoneRing> ring;
+    std::unique_ptr<AudioPacketizer> packetizer;
     bool ring_mapped = false;
   };
 
@@ -557,6 +558,7 @@ class Client final : public guest::ExtensionSink,
           PackDisplayAudioRing(owner, *result, &payload)) {
         auto fd = ring->DuplicateRing();
         stream->ring = std::move(ring);
+        stream->packetizer = std::make_unique<AudioPacketizer>(result->channels);
         if (endpoint_.capture_resource(guest::kDisplayAudioRingOperation,
                 std::move(payload), std::move(fd),
                 [weak = weak_from_this(), owner](ProviderResult status, uint64_t,
@@ -666,15 +668,35 @@ class Client final : public guest::ExtensionSink,
   bool FailStream(uint64_t stream_id) override {
     return DisplayControl(stream_id, kDisplayDeviceError);
   }
-  bool WriteAudio(uint64_t stream_id, MicrophonePacket packet) override {
+  AudioWriteResult WriteAudio(uint64_t stream_id,
+                              const float* interleaved,
+                              size_t frames,
+                              base::TimeTicks first_sample,
+                              uint32_t frames_lost_before) override {
     const auto found = display_streams_.find(stream_id);
-    if (retired_ || found == display_streams_.end() || !found->second.ring_mapped) {
-      return false;
+    if (retired_ || found == display_streams_.end()) {
+      return AudioWriteResult::kEnded;
     }
-    auto credit = found->second.ring->Write(std::move(packet));
+    auto& stream = found->second;
+    if (!stream.packetizer) {
+      return AudioWriteResult::kInvalid;  // Video, or audio before Started.
+    }
+    std::vector<MicrophonePacket> packets;
+    const auto result = stream.packetizer->Write(
+        interleaved, frames, first_sample, frames_lost_before,
+        stream.ring_mapped ? stream.ring->FreeSlots() : 0, &packets);
+    for (auto& packet : packets) {
+      SendDisplayAudio(stream, std::move(packet));
+    }
+    return result;
+  }
+
+  // The ring counts a packet it can't commit as a gap on its watermark.
+  void SendDisplayAudio(DisplayStream& stream, MicrophonePacket packet) {
+    const auto credit = stream.ring->Write(std::move(packet));
     std::string payload;
-    return credit && PackGuestMicrophoneCredit(*credit, &payload) &&
-        endpoint_.call(Feature::kCapture, kDisplayAudioPacket, std::move(payload),
+    if (credit && PackGuestMicrophoneCredit(*credit, &payload)) {
+      endpoint_.call(Feature::kCapture, kDisplayAudioPacket, std::move(payload),
           [weak = weak_from_this(), expected = *credit](ProviderResult result,
                                                          uint64_t, std::string response) {
             if (auto self = weak.lock()) {
@@ -682,6 +704,7 @@ class Client final : public guest::ExtensionSink,
                          std::move(response));
             }
           });
+    }
   }
 
   // GuestCaptureFeed, on the provider sequence.

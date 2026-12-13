@@ -76,12 +76,20 @@ CONTENT_EXPORT bool DeliverAlloyDisplayFrame(
     base::TimeTicks captured,
     const gfx::ColorSpace& color_space,
     base::OnceClosure release);
-// App PCM for a display audio stream: regular views write it directly, guest
-// views after reading it from the app's ring. False while the page isn't
-// recording it or for any other stream.
-CONTENT_EXPORT bool WriteAlloyDisplayAudio(WebContents& view,
-                                           uint64_t stream_id,
-                                           alloy::capture::MicrophonePacket packet);
+// A guest view's display audio packet, read from the app's ring. False
+// while the page isn't recording it or for any other stream.
+CONTENT_EXPORT bool PushAlloyDisplayAudio(WebContents& view,
+                                          uint64_t stream_id,
+                                          alloy::capture::MicrophonePacket packet);
+// A regular view's app PCM for a display audio stream: interleaved float32
+// at 48 kHz, up to 8192 frames (v3 section 4, row 3).
+CONTENT_EXPORT alloy::capture::AudioWriteResult WriteAlloyDisplayAudio(
+    WebContents& view,
+    uint64_t stream_id,
+    const float* interleaved,
+    size_t frames,
+    base::TimeTicks first_sample,
+    uint32_t frames_lost_before);
 CONTENT_EXPORT bool SetAlloyDisplayMuted(WebContents& view,
                                          uint64_t stream_id,
                                          bool muted);

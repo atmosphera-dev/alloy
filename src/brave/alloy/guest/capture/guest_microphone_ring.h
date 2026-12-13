@@ -51,6 +51,9 @@ class GuestMicrophoneRing {
   bool Configure(int channels, size_t capacity);
   base::ScopedFD DuplicateRing() const;
   std::optional<GuestMicrophoneCredit> Write(MicrophonePacket packet);
+  // How many packets the next writes can commit in order before reaching a
+  // slot the guest still holds; zero before Configure and after Retire.
+  size_t FreeSlots() const;
   bool Release(GuestMicrophoneCredit credit);
   void Retire();
 

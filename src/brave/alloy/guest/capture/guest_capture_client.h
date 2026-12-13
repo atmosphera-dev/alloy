@@ -10,6 +10,7 @@
 #include "base/containers/span.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/time/time.h"
+#include "brave/alloy/guest/capture/audio_packetizer.h"
 #include "brave/alloy/guest/capture/camera_broker.h"
 #include "brave/alloy/guest/capture/display_broker.h"
 #include "brave/alloy/guest/capture/camera_catalog.h"
@@ -49,10 +50,14 @@ class GuestCaptureFeed {
   // device failure (DEVICE_ERROR).
   virtual bool EndStream(uint64_t stream_id) = 0;
   virtual bool FailStream(uint64_t stream_id) = 0;
-  // Display audio: one 10 ms planar packet at 48 kHz, stamped with the app's
-  // capture time, into the stream's ring. False before the guest has the
-  // ring, when the ring is full or after the stream ended.
-  virtual bool WriteAudio(uint64_t stream_id, MicrophonePacket packet) = 0;
+  // Display audio: the app's interleaved float32 PCM at 48 kHz, stamped
+  // with its capture time, re-chunked into the stream's ring (v3 section 4,
+  // row 3). Until the guest has mapped the ring, writes find no free slots.
+  virtual AudioWriteResult WriteAudio(uint64_t stream_id,
+                                      const float* interleaved,
+                                      size_t frames,
+                                      base::TimeTicks first_sample,
+                                      uint32_t frames_lost_before) = 0;
 };
 
 using GuestCaptureReady =

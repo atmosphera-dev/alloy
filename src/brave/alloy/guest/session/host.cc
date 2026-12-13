@@ -715,7 +715,7 @@ class NativeView final : public CefClient,
     sinks.audio = [view](uint64_t stream, capture::MicrophonePacket packet) {
       auto* contents = view();
       return contents &&
-             content::WriteAlloyDisplayAudio(*contents, stream, std::move(packet));
+             content::PushAlloyDisplayAudio(*contents, stream, std::move(packet));
     };
     sinks.protocol_fault = [view](uint64_t stream) {
       auto* contents = view();

@@ -33,6 +33,7 @@ class Utility final : public MicrophoneTransport {
     gaps.push_back(gap);
     return true;
   }
+  size_t FreeSlots(Endpoint) const override { return kDefaultAudioCapacity; }
   void Revoke(Endpoint) override {
     ++revokes;
     delivery.End(MicrophoneRecordingEnd::kStreamClosed);

@@ -110,6 +110,14 @@ class AudioServiceMicrophoneTransport final
     }
   }
 
+  size_t FreeSlots(Endpoint endpoint) const override {
+    const auto found = endpoints_.find(endpoint);
+    return found == endpoints_.end() ||
+                   found->second.stage == Stage::kRegistering
+               ? 0
+               : found->second.queue.free();
+  }
+
   MicrophoneIngressAccounting Accounting(Endpoint endpoint) const override {
     const auto found = endpoints_.find(endpoint);
     if (found == endpoints_.end()) return {};

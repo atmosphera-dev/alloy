@@ -543,19 +543,32 @@ TEST_F(GuestDisplayClientTest, AudioStartedSendsOneRingThenCreditedPackets) {
   EXPECT_FALSE(wrong_size.Map(audio_rings[0].fd));
   GuestMicrophoneReader guest_ring(kOwner, 2, 16);
   ASSERT_TRUE(guest_ring.Map(audio_rings[0].fd));
-  MicrophonePacket packet{std::vector<float>(2 * kMicrophonePacketFrames, 0.5f),
-                          base::TimeTicks::Now(), {}, 0};
-  // Nothing is sent before the guest has mapped the ring.
-  EXPECT_FALSE(feed->WriteAudio(kOwner.generation, packet));
+  // 1000 interleaved stereo frames: two whole packets, 40 frames wait.
+  const std::vector<float> pcm(2 * 1000, 0.5f);
+  auto time = base::TimeTicks::Now();
+  // Nothing is sent before the guest has mapped the ring: a gap.
+  EXPECT_EQ(AudioWriteResult::kFull,
+            feed->WriteAudio(kOwner.generation, pcm.data(), 1000, time, 0));
   EXPECT_FALSE(feed->EndStream(kOwner.generation));
   audio_rings[0].completion(ProviderResult::kOk, 0, {});
   tasks.RunUntilIdle();
-  ASSERT_TRUE(feed->WriteAudio(kOwner.generation, packet));
-  EXPECT_EQ(kDisplayAudioPacket, calls.back().operation);
-  const auto credit = UnpackGuestMicrophoneCredit(calls.back().payload);
-  ASSERT_TRUE(credit);
-  EXPECT_EQ(kOwner, credit->owner);
-  EXPECT_EQ(1u, credit->index);
+  const auto sent_before = calls.size();
+  time += base::Milliseconds(30);
+  ASSERT_EQ(AudioWriteResult::kAccepted,
+            feed->WriteAudio(kOwner.generation, pcm.data(), 1000, time, 0));
+  ASSERT_EQ(sent_before + 2, calls.size());
+  for (uint32_t index : {1u, 2u}) {
+    const auto& call = calls[sent_before + index - 1];
+    EXPECT_EQ(kDisplayAudioPacket, call.operation);
+    const auto credit = UnpackGuestMicrophoneCredit(call.payload);
+    ASSERT_TRUE(credit);
+    EXPECT_EQ(kOwner, credit->owner);
+    EXPECT_EQ(index, credit->index);
+  }
+  // The first packet carries the write dropped before the mapping.
+  EXPECT_EQ((GuestMicrophoneWatermark{2, 1}), guest_ring.Snapshot());
+  EXPECT_EQ(AudioWriteResult::kInvalid,
+            feed->WriteAudio(kOwner.generation, nullptr, 480, time, 0));
   // Video calls don't address the audio stream.
   EXPECT_FALSE(feed->SetMuted(kOwner.generation, true));
   ASSERT_TRUE(feed->EndStream(kOwner.generation));
@@ -563,8 +576,9 @@ TEST_F(GuestDisplayClientTest, AudioStartedSendsOneRingThenCreditedPackets) {
   ASSERT_TRUE(PackCameraEnd({kOwner, CaptureEndReason::kRevoked}, &payload));
   Send(kDisplayEnd, payload);
   EXPECT_EQ(std::vector{CaptureEndReason::kRevoked}, display->endings);
-  packet.first_sample += base::Milliseconds(10);
-  EXPECT_FALSE(feed->WriteAudio(kOwner.generation, packet));
+  time += base::Milliseconds(30);
+  EXPECT_EQ(AudioWriteResult::kEnded,
+            feed->WriteAudio(kOwner.generation, pcm.data(), 1000, time, 0));
 }
 
 TEST_F(GuestDisplayClientTest, AudioStartFailureIsSentAsAFail) {

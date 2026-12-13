@@ -49,7 +49,9 @@ struct DisplayIngress {
   std::function<bool(uint64_t, bool)> mute;
   std::function<bool(uint64_t)> end;
   std::function<bool(uint64_t)> fail;
-  std::function<bool(uint64_t, MicrophonePacket)> audio;
+  std::function<AudioWriteResult(uint64_t, const float*, size_t,
+                                 base::TimeTicks, uint32_t)>
+      audio;
 };
 
 const DisplaySource kSource{"fixture-screen-1", "Alloy numbered screen",
@@ -58,6 +60,11 @@ const DisplaySource kSource{"fixture-screen-1", "Alloy numbered screen",
 constexpr VideoFrameFormat kSmall{320, 180, VideoPixelFormat::kArgb8888};
 constexpr VideoFrameFormat kLarge{480, 272, VideoPixelFormat::kNv12};
 constexpr auto kFramePeriod = base::Milliseconds(100);
+// Display audio: interleaved stereo bursts longer than one 10 ms packet, so
+// Alloy re-chunks them; levels 1-10 change every 2400 frames (five packets).
+constexpr size_t kAudioBurstFrames = 1200;
+constexpr size_t kAudioLevelFrames = 2400;
+constexpr size_t kAudioFrames = 10 * kAudioLevelFrames;
 
 // Four vertical bars encode the number in binary (white = 1).
 std::vector<uint8_t> NumberedArgb(unsigned number, int width, int height) {
@@ -198,8 +205,9 @@ class NumberedDisplay final : public DisplayProvider {
       return ingress_.end(stream_);
     }
     if (action == "START_AUDIO" && audio_stream_ && !audio_timer_.IsRunning()) {
-      audio_timer_.Start(FROM_HERE, base::Milliseconds(10), this,
-                         &NumberedDisplay::NextAudioPacket);
+      audio_timer_.Start(FROM_HERE,
+                         base::Seconds(1) * kAudioBurstFrames / 48000, this,
+                         &NumberedDisplay::NextAudioBurst);
       return true;
     }
     return false;
@@ -230,8 +238,9 @@ class NumberedDisplay final : public DisplayProvider {
               endings_ == std::vector{CaptureEndReason::kTrackStopped});
     }
     if (mode_ == "audio") {
-      // The page stops at the first level-10 packet, the 46th accepted.
-      return admitted && audio_starts_ == 1 && audio_packets_ >= 46;
+      // The page stops at the first level-10 packet, the 46th written.
+      return admitted && audio_starts_ == 1 &&
+             audio_frames_ >= 46 * kAudioPacketFrames;
     }
     if (mode_ == "app-end") {
       return admitted && endings_ == std::vector{CaptureEndReason::kRevoked};
@@ -256,15 +265,21 @@ class NumberedDisplay final : public DisplayProvider {
     return ingress_.write(stream_, format, planes, last_sent_);
   }
 
-  // Numbers 1-10, five 10 ms packets each, as a constant level of 0.05 per
-  // number on both channels.
-  void NextAudioPacket() {
-    MicrophonePacket packet;
-    packet.first_sample = base::TimeTicks::Now();
-    packet.planar_pcm.assign(2 * kMicrophonePacketFrames,
-                             0.05f * (audio_packets_ / 5 + 1));
-    if (ingress_.audio && ingress_.audio(audio_stream_, std::move(packet)) &&
-        ++audio_packets_ == 50) {
+  // Numbers 1-10, 2400 frames each, as a constant level of 0.05 per number
+  // on both channels, written as interleaved bursts. A burst that doesn't
+  // fit is written again on the next tick.
+  void NextAudioBurst() {
+    std::vector<float> pcm;
+    for (size_t frame = audio_frames_;
+         frame < audio_frames_ + kAudioBurstFrames; ++frame) {
+      const float level =
+          0.05f * static_cast<float>(frame / kAudioLevelFrames + 1);
+      pcm.insert(pcm.end(), {level, level});
+    }
+    if (ingress_.audio &&
+        ingress_.audio(audio_stream_, pcm.data(), kAudioBurstFrames,
+                       base::TimeTicks::Now(), 0) == AudioWriteResult::kAccepted &&
+        (audio_frames_ += kAudioBurstFrames) == kAudioFrames) {
       audio_timer_.Stop();
     }
   }
@@ -289,7 +304,7 @@ class NumberedDisplay final : public DisplayProvider {
   bool awaiting_refresh_ = false;
   uint64_t stream_ = 0;
   uint64_t audio_stream_ = 0;
-  unsigned audio_packets_ = 0;
+  size_t audio_frames_ = 0;
   unsigned audio_starts_ = 0;
   base::RepeatingTimer audio_timer_;
   std::vector<CaptureRequestOutcome> outcomes_;
@@ -353,9 +368,11 @@ extern "C" CEF_EXPORT bool alloy_test_bind_numbered_display(int browser_id,
        [weak](uint64_t stream) {
          return weak && content::FailAlloyDisplayStream(*weak, stream);
        },
-       [weak](uint64_t stream, MicrophonePacket packet) {
-         return weak &&
-                content::WriteAlloyDisplayAudio(*weak, stream, std::move(packet));
+       [weak](uint64_t stream, const float* pcm, size_t frames,
+              base::TimeTicks time, uint32_t lost) {
+         return weak ? content::WriteAlloyDisplayAudio(*weak, stream, pcm,
+                                                       frames, time, lost)
+                     : AudioWriteResult::kEnded;
        }});
   if (!content::BindAlloyDisplay(*view, provider)) {
     return false;
@@ -415,8 +432,9 @@ extern "C" CEF_EXPORT bool alloy_test_bind_guest_numbered_display(
                },
                [feed](uint64_t stream) { return feed->EndStream(stream); },
                [feed](uint64_t stream) { return feed->FailStream(stream); },
-               [feed](uint64_t stream, MicrophonePacket packet) {
-                 return feed->WriteAudio(stream, std::move(packet));
+               [feed](uint64_t stream, const float* pcm, size_t frames,
+                      base::TimeTicks time, uint32_t lost) {
+                 return feed->WriteAudio(stream, pcm, frames, time, lost);
                }});
         }
         ready(context, ok && feed);

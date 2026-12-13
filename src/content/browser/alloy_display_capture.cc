@@ -551,12 +551,26 @@ bool WriteAlloyDisplayFrame(WebContents& view,
   return stream && stream->WriteFrame(format, planes, captured, color_space);
 }
 
-bool WriteAlloyDisplayAudio(WebContents& view,
-                            uint64_t stream_id,
-                            alloy::capture::MicrophonePacket packet) {
+bool PushAlloyDisplayAudio(WebContents& view,
+                           uint64_t stream_id,
+                           alloy::capture::MicrophonePacket packet) {
   auto* state = FindDisplayView(view);
   return state && state->broker() &&
          state->broker()->PushAudio(stream_id, std::move(packet));
+}
+
+alloy::capture::AudioWriteResult WriteAlloyDisplayAudio(
+    WebContents& view,
+    uint64_t stream_id,
+    const float* interleaved,
+    size_t frames,
+    base::TimeTicks first_sample,
+    uint32_t frames_lost_before) {
+  auto* state = FindDisplayView(view);
+  return state && state->broker()
+             ? state->broker()->WriteAudio(stream_id, interleaved, frames,
+                                           first_sample, frames_lost_before)
+             : alloy::capture::AudioWriteResult::kEnded;
 }
 
 bool SetAlloyDisplayMuted(WebContents& view, uint64_t stream_id, bool muted) {

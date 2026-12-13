@@ -15,6 +15,7 @@
 #include "base/sequence_checker.h"
 #include "base/types/expected.h"
 #include "base/unguessable_token.h"
+#include "brave/alloy/guest/capture/audio_packetizer.h"
 #include "brave/alloy/guest/capture/audio_stream_start.h"
 #include "brave/alloy/guest/capture/capture_outcomes.h"
 #include "brave/alloy/guest/capture/capture_release.h"
@@ -145,8 +146,16 @@ class DisplayBroker {
   CaptureRelease ReleaseFor(Endpoint endpoint);
   void PageStop(Endpoint endpoint,
                 CaptureStopReason reason = CaptureStopReason::kUnspecified);
-  // App PCM for a recording display audio stream; false otherwise.
+  // Planar 10 ms packets for a recording display audio stream, already
+  // packetized by the app side (guest views); false otherwise.
   bool PushAudio(uint64_t stream_id, MicrophonePacket packet);
+  // The app's interleaved PCM for a started display audio stream (v3
+  // section 4, row 3). Until the page records, writes find no free slots.
+  AudioWriteResult WriteAudio(uint64_t stream_id,
+                             const float* interleaved,
+                             size_t frames,
+                             base::TimeTicks first_sample,
+                             uint32_t frames_lost_before);
   void Retire(Endpoint endpoint, CaptureEndReason reason);
   // The app's End() or a revocation of the document's display capture.
   bool EndStream(uint64_t stream_id);
@@ -184,6 +193,7 @@ class DisplayBroker {
     // Audio streams.
     scoped_refptr<AudioStreamStart> audio_reply;
     bool recording = false;
+    std::unique_ptr<AudioPacketizer> packetizer;  // Once Started.
     CaptureStopReason stop_reason = CaptureStopReason::kUnspecified;
   };
 

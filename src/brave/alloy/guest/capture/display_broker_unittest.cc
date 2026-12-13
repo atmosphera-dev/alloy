@@ -115,8 +115,10 @@ class AudioTransport final : public MicrophoneTransport {
   }
   bool Push(base::UnguessableToken endpoint, MicrophonePacket packet) override {
     pushed.push_back(endpoint);
+    packets.push_back(std::move(packet));
     return true;
   }
+  size_t FreeSlots(base::UnguessableToken) const override { return free_slots; }
   void Revoke(base::UnguessableToken endpoint) override {
     revocations.push_back(endpoint);
   }
@@ -124,7 +126,9 @@ class AudioTransport final : public MicrophoneTransport {
   std::vector<base::UnguessableToken> registrations;
   std::vector<size_t> capacities;
   std::vector<base::UnguessableToken> pushed;
+  std::vector<MicrophonePacket> packets;
   std::vector<base::UnguessableToken> revocations;
+  size_t free_slots = 8;
   RecordingEvents events;
   base::OnceCallback<void(bool)> registered;
 };
@@ -389,6 +393,16 @@ class DisplayAudioBrokerTest : public DisplayBrokerTest {
     std::move(transport_->registered).Run(true);
     return release;
   }
+
+  // One interleaved write, its capture time following the previous write's.
+  AudioWriteResult Write(uint64_t stream_id,
+                         const std::vector<float>& pcm,
+                         size_t frames) {
+    write_time_ += base::Milliseconds(100);
+    return broker_->WriteAudio(stream_id, pcm.data(), frames, write_time_, 0);
+  }
+
+  base::TimeTicks write_time_ = base::TimeTicks() + base::Seconds(1);
 };
 
 TEST_F(DisplayAudioBrokerTest, TheStartedCapacityReachesTheTransport) {
@@ -507,6 +521,9 @@ TEST_F(DisplayAudioBrokerTest, AudioEndsIndependentlyWithThePagesReason) {
   std::move(audio_->events.started).Run();
   EXPECT_TRUE(broker_->PushAudio(provider_->audio_id, {}));
   EXPECT_FALSE(broker_->PushAudio(provider_->stream_id, {}));  // Video.
+  const std::vector<float> pcm(2 * kAudioPacketFrames, 0.5f);
+  EXPECT_EQ(AudioWriteResult::kAccepted,
+            Write(provider_->audio_id, pcm, kAudioPacketFrames));
   // A page stop is recorded; the input pipe's close then retires it.
   audio_release.RunAndReset(CaptureStopReason::kTrackStopped);
   task_environment_.RunUntilIdle();
@@ -517,6 +534,36 @@ TEST_F(DisplayAudioBrokerTest, AudioEndsIndependentlyWithThePagesReason) {
   EXPECT_EQ(std::vector{provider_->audio_id}, provider_->ended_ids);
   EXPECT_EQ(std::vector{audio}, audio_->revocations);
   EXPECT_FALSE(broker_->PushAudio(provider_->audio_id, {}));
+  EXPECT_EQ(AudioWriteResult::kEnded,
+            Write(provider_->audio_id, pcm, kAudioPacketFrames));
+}
+
+// v3 section 4, row 3: interleaved writes of up to 8192 frames become 10 ms
+// planar packets, all or nothing against the stream's free slots.
+TEST_F(DisplayAudioBrokerTest, InterleavedWritesArePacketizedAgainstFreeSlots) {
+  auto release = StartPair();
+  std::move(audio_->registered).Run(true);
+  std::vector<float> pcm;
+  for (size_t frame = 0; frame < 1000; ++frame) {
+    pcm.push_back(frame);
+    pcm.push_back(-static_cast<float>(frame));
+  }
+  // Until the page records, there are no free slots: a gap, not an end.
+  EXPECT_EQ(AudioWriteResult::kFull, Write(provider_->audio_id, pcm, 1000));
+  std::move(audio_->events.started).Run();
+  EXPECT_EQ(AudioWriteResult::kAccepted, Write(provider_->audio_id, pcm, 1000));
+  ASSERT_EQ(2u, audio_->packets.size());  // 40 frames wait.
+  EXPECT_EQ(1u, audio_->packets[0].gap_count);  // The write before recording.
+  EXPECT_EQ(480.0f, audio_->packets[1].planar_pcm[0]);
+  EXPECT_EQ(-480.0f, audio_->packets[1].planar_pcm[kAudioPacketFrames]);
+  audio_->free_slots = 1;
+  EXPECT_EQ(AudioWriteResult::kFull, Write(provider_->audio_id, pcm, 1000));
+  EXPECT_EQ(2u, audio_->packets.size());
+  EXPECT_EQ(AudioWriteResult::kInvalid, Write(provider_->audio_id, pcm, 0));
+  EXPECT_EQ(AudioWriteResult::kInvalid, Write(provider_->stream_id, pcm, 1000));
+  EXPECT_EQ(AudioWriteResult::kEnded,
+            Write(provider_->audio_id + 100, pcm, 1000));
+  EXPECT_TRUE(provider_->endings.empty());
 }
 
 TEST_F(DisplayAudioBrokerTest, PipeEndingsWithoutAPageReason) {

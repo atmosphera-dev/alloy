@@ -93,6 +93,9 @@ class MicrophoneTransport {
                         RecordingEvents events,
                         base::OnceCallback<void(bool)> reply) = 0;
   virtual bool Push(base::UnguessableToken endpoint, MicrophonePacket packet) = 0;
+  // How many packets Push takes now: the stream's capacity less the packets
+  // it still holds. Zero for an endpoint that can't take packets yet.
+  virtual size_t FreeSlots(base::UnguessableToken endpoint) const = 0;
   virtual MicrophoneIngressAccounting Accounting(base::UnguessableToken) const {
     return {};
   }

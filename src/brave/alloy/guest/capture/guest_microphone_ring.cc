@@ -181,6 +181,19 @@ std::optional<GuestMicrophoneCredit> GuestMicrophoneRing::Write(
   return GuestMicrophoneCredit{owner_, next};
 }
 
+size_t GuestMicrophoneRing::FreeSlots() const {
+  if (retired_ || !storage_) {
+    return 0;
+  }
+  size_t free = 0;
+  while (free < held_.size() &&
+         !held_[Slot(committed_.packets + 1 + static_cast<uint32_t>(free),
+                     held_.size())]) {
+    ++free;
+  }
+  return free;
+}
+
 bool GuestMicrophoneRing::Release(GuestMicrophoneCredit credit) {
   if (credit.owner != owner_ || !credit.index || held_.empty() ||
       held_[Slot(credit.index, held_.size())] != credit.index) {

@@ -81,6 +81,7 @@ class Transport final : public MicrophoneTransport {
     packets.push_back({endpoint, packet.first_sample});
     return true;
   }
+  size_t FreeSlots(Endpoint) const override { return kDefaultAudioCapacity; }
 
   void Revoke(Endpoint endpoint) override {
     recording.erase(endpoint);

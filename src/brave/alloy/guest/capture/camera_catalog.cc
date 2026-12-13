@@ -10,7 +10,7 @@
 namespace alloy::capture {
 
 std::optional<media::VideoCaptureFormat> ToChromiumCameraFormat(
-    const CameraFormat& format) {
+    const VideoStreamFormat& format) {
   if (!VideoFrameLayout::ForFormat(format.frame) ||
       !std::isfinite(format.frame_rate) || format.frame_rate <= 0) {
     return std::nullopt;
@@ -46,7 +46,7 @@ bool IsValidCameraCatalog(base::span<const CameraCatalogEntry> catalog) {
   return true;
 }
 
-std::optional<CameraFormat> ResolveCameraFormat(
+std::optional<VideoStreamFormat> ResolveCameraFormat(
     base::span<const CameraCatalogEntry> catalog,
     const std::string& id,
     const media::VideoCaptureFormat& selected_format) {

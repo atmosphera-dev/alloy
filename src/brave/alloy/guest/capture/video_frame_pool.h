@@ -50,7 +50,7 @@ struct VideoFrameSlot {
   VideoFrameFormat format;
 };
 
-// One pool per camera stream. The supplying adapter owns its sequence. Frames
+// One pool per video stream. The supplying adapter owns its sequence. Frames
 // can use any size/pixel format in the stream's catalog snapshot. Slots are
 // preallocated for that snapshot, and the consumer only receives sealed FDs.
 class VideoFramePool {
@@ -61,6 +61,10 @@ class VideoFramePool {
       guest::Owner owner,
       size_t capacity,
       base::span<const VideoFrameFormat> formats);
+  // Display streams: every frame may have its own size and pixel format.
+  // A free slot grows (as a fresh sealed slot) when a frame needs more room.
+  static std::unique_ptr<VideoFramePool> CreateForDisplay(guest::Owner owner,
+                                                          size_t capacity);
   ~VideoFramePool();
   VideoFramePool(const VideoFramePool&) = delete;
   VideoFramePool& operator=(const VideoFramePool&) = delete;
@@ -91,12 +95,14 @@ class VideoFramePool {
 
  private:
   struct Slot;
-  VideoFramePool(guest::Owner owner, std::vector<VideoFrameFormat> formats);
+  VideoFramePool(guest::Owner owner, std::vector<VideoFrameFormat> formats,
+                 bool any_format);
   const Slot* Find(VideoFrameCredit credit) const;
   Slot* Find(VideoFrameCredit credit);
 
   const guest::Owner owner_;
   const std::vector<VideoFrameFormat> formats_;
+  const bool any_format_;
   std::vector<std::unique_ptr<Slot>> slots_;
   uint64_t next_token_ = 1;
   uint64_t dropped_ = 0;

@@ -1,0 +1,310 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include <algorithm>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "base/check.h"
+#include "base/functional/bind.h"
+#include "base/time/time.h"
+#include "base/timer/timer.h"
+#include "brave/alloy/guest/capture/display_broker.h"
+#include "brave/alloy/guest/capture/guest_capture_client.h"
+#include "cef/include/internal/cef_export.h"
+#include "cef/libcef/browser/browser_host_base.h"
+#include "content/browser/alloy_display_capture.h"
+#include "content/public/browser/browser_thread.h"
+#include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_user_data.h"
+#include "ui/gfx/color_space.h"
+
+namespace {
+
+using namespace alloy::capture;
+
+// Where the fixture's frames and stream controls go: the regular view's
+// content ingress or a guest binding's app-side feed. Both address streams
+// by stream ID only.
+struct DisplayIngress {
+  std::function<bool(uint64_t, VideoFrameFormat,
+                     base::span<const GuestCameraPlane>, base::TimeTicks)>
+      write;
+  std::function<bool(uint64_t, bool)> mute;
+  std::function<bool(uint64_t)> end;
+  std::function<bool(uint64_t)> fail;
+};
+
+const DisplaySource kSource{"fixture-screen-1", "Alloy numbered screen",
+                            DisplaySurface::kMonitor};
+// Frames 1-3 are ARGB at the initial size; later frames are NV12 and larger.
+constexpr VideoFrameFormat kSmall{320, 180, VideoPixelFormat::kArgb8888};
+constexpr VideoFrameFormat kLarge{480, 272, VideoPixelFormat::kNv12};
+constexpr auto kFramePeriod = base::Milliseconds(100);
+
+// Four vertical bars encode the number in binary (white = 1).
+std::vector<uint8_t> NumberedArgb(unsigned number, int width, int height) {
+  std::vector<uint8_t> bytes(width * height * 4);
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      const uint8_t value = (number & (1u << (x / (width / 4)))) ? 255 : 0;
+      const size_t at = (y * width + x) * 4;
+      bytes[at] = bytes[at + 1] = bytes[at + 2] = value;
+      bytes[at + 3] = 255;
+    }
+  }
+  return bytes;
+}
+
+std::vector<uint8_t> NumberedLuma(unsigned number, int width, int height) {
+  std::vector<uint8_t> bytes(width * height);
+  for (int i = 0; i < width * height; ++i) {
+    bytes[i] = (number & (1u << ((i % width) / (width / 4)))) ? 235 : 16;
+  }
+  return bytes;
+}
+
+class NumberedDisplay final : public DisplayProvider {
+ public:
+  explicit NumberedDisplay(std::string_view mode) : mode_(mode) {}
+
+  void SetIngress(DisplayIngress ingress) { ingress_ = std::move(ingress); }
+
+  void OnCaptureRequest(const DisplayRequestInfo& info,
+                        std::shared_ptr<DisplayConsent> consent) override {
+    ++requests_;
+    gestures_ += info.user_gesture;
+    std::cout << "ALLOY_DISPLAY_REQUEST " << info.owner.request << std::endl;
+    if (mode_ == "consent-denied") {
+      consent->Deny();
+      return;
+    }
+    // Audio isn't offered by this binding: the selection is refused and the
+    // request stays unanswered until a valid answer.
+    CHECK(!consent->Allow({kSource, true}));
+    CHECK(consent->Allow({kSource, false}));
+  }
+
+  void OnCaptureRequestEnded(uint64_t id,
+                             CaptureRequestOutcome outcome,
+                             CaptureEndReason reason) override {
+    outcomes_.push_back(outcome);
+  }
+
+  void OnVideoStreamStart(const DisplayStreamInfo& info,
+                          scoped_refptr<VideoStreamStart> start) override {
+    ++starts_;
+    CHECK(!stream_);
+    CHECK(info.source == kSource);
+    std::cout << "ALLOY_DISPLAY_START " << info.owner.generation << std::endl;
+    if (mode_ == "start-busy") {
+      CHECK(start->Fail(CaptureStartFailure::kBusy));
+      return;
+    }
+    stream_ = info.owner.generation;
+    CHECK(start->Started({kSmall, 10}, 3));
+  }
+
+  void OnRefreshRequested(uint64_t id) override {
+    CHECK(id == stream_);
+    ++refreshes_;
+    std::cout << "ALLOY_DISPLAY_REFRESH " << id << std::endl;
+    // A static source: resubmit the current picture, under the number the
+    // page is waiting for after it asked for a refresh.
+    if (awaiting_refresh_) {
+      awaiting_refresh_ = false;
+      Send(7);
+    }
+  }
+
+  void OnStreamEnded(uint64_t id, CaptureEndReason reason) override {
+    std::cout << "ALLOY_DISPLAY_END " << id << ' ' << static_cast<int>(reason)
+              << std::endl;
+    timer_.Stop();
+    if (id == stream_) {
+      stream_ = 0;
+    }
+    endings_.push_back(reason);
+  }
+
+  void OnUnbound() override {
+    CHECK(!stream_ && !timer_.IsRunning());
+    std::cout << "ALLOY_DISPLAY_UNBOUND" << std::endl;
+    ingress_ = {};
+  }
+
+  bool Control(std::string_view action) {
+    if (action == "VERIFY") {
+      return Verify();
+    }
+    if (!stream_ || !ingress_.write) {
+      return false;
+    }
+    if (action == "START_FRAMES" && next_ == 1 && !timer_.IsRunning()) {
+      timer_.Start(FROM_HERE, kFramePeriod, this, &NumberedDisplay::NextFrame);
+      return true;
+    }
+    if (action == "AWAIT_REFRESH") {
+      awaiting_refresh_ = true;
+      return true;
+    }
+    if (action == "MUTE") {
+      return ingress_.mute(stream_, true);
+    }
+    if (action == "SUBMIT_MUTED") {
+      return Send(15);
+    }
+    if (action == "UNMUTE") {
+      return ingress_.mute(stream_, false);
+    }
+    if (action == "SUBMIT_MUTED_UNMUTE") {
+      return Send(15) && ingress_.mute(stream_, false);
+    }
+    if (action == "RESUME_FRAMES") {
+      return Send(8);
+    }
+    if (action == "APP_END") {
+      return ingress_.end(stream_);
+    }
+    return false;
+  }
+
+ private:
+  bool Verify() const {
+    using Outcome = CaptureRequestOutcome;
+    if (mode_ == "no-activation") {
+      return requests_ == 0 && starts_ == 0;
+    }
+    if (mode_ == "consent-denied") {
+      return requests_ == 1 && starts_ == 0 &&
+             outcomes_ == std::vector{Outcome::kDenied};
+    }
+    if (mode_ == "start-busy") {
+      return requests_ == 1 && starts_ == 1 &&
+             outcomes_ == std::vector{Outcome::kAdmitted} &&
+             endings_ == std::vector{CaptureEndReason::kStartFailed};
+    }
+    const bool admitted = requests_ == 1 && gestures_ == 1 && starts_ == 1 &&
+                          outcomes_ == std::vector{Outcome::kAdmitted};
+    if (mode_ == "capture") {
+      return admitted && refreshes_ >= 1 &&
+             endings_ == std::vector{CaptureEndReason::kTrackStopped};
+    }
+    if (mode_ == "app-end") {
+      return admitted && endings_ == std::vector{CaptureEndReason::kRevoked};
+    }
+    return false;
+  }
+
+  bool Send(unsigned number) {
+    const auto format = number <= 3 ? kSmall : kLarge;
+    last_sent_ = std::max(base::TimeTicks::Now(), last_sent_);
+    if (format.pixel_format == VideoPixelFormat::kArgb8888) {
+      const auto argb = NumberedArgb(number, format.width, format.height);
+      const GuestCameraPlane planes[] = {
+          {argb, static_cast<size_t>(format.width) * 4}};
+      return ingress_.write(stream_, format, planes, last_sent_);
+    }
+    const auto y = NumberedLuma(number, format.width, format.height);
+    const std::vector<uint8_t> uv(format.width * format.height / 2, 128);
+    const GuestCameraPlane planes[] = {
+        {y, static_cast<size_t>(format.width)},
+        {uv, static_cast<size_t>(format.width)}};
+    return ingress_.write(stream_, format, planes, last_sent_);
+  }
+
+  void NextFrame() {
+    if (Send(next_) && ++next_ == 7) {
+      timer_.Stop();
+    }
+  }
+
+  DisplayIngress ingress_;
+  const std::string mode_;
+  unsigned requests_ = 0;
+  unsigned gestures_ = 0;
+  unsigned starts_ = 0;
+  unsigned refreshes_ = 0;
+  unsigned next_ = 1;
+  bool awaiting_refresh_ = false;
+  uint64_t stream_ = 0;
+  std::vector<CaptureRequestOutcome> outcomes_;
+  std::vector<CaptureEndReason> endings_;
+  base::RepeatingTimer timer_;
+  base::TimeTicks last_sent_;
+};
+
+class DisplayFixture final
+    : public content::WebContentsUserData<DisplayFixture> {
+ public:
+  const std::shared_ptr<NumberedDisplay> provider;
+
+ private:
+  friend class content::WebContentsUserData<DisplayFixture>;
+  DisplayFixture(content::WebContents* view,
+                 std::shared_ptr<NumberedDisplay> display)
+      : WebContentsUserData(*view), provider(std::move(display)) {}
+  WEB_CONTENTS_USER_DATA_KEY_DECL();
+};
+
+WEB_CONTENTS_USER_DATA_KEY_IMPL(DisplayFixture);
+
+content::WebContents* FindView(int id) {
+  auto browser = CefBrowserHostBase::GetBrowserForBrowserId(id);
+  return browser ? browser->GetWebContents() : nullptr;
+}
+
+}  // namespace
+
+// Verify only: bind the numbered display to this exact regular view.
+extern "C" CEF_EXPORT bool alloy_test_bind_numbered_display(int browser_id,
+                                                          const char* mode) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  auto* view = FindView(browser_id);
+  if (!view || !mode || DisplayFixture::FromWebContents(view)) {
+    return false;
+  }
+  auto provider = std::make_shared<NumberedDisplay>(mode);
+  auto weak = view->GetWeakPtr();
+  provider->SetIngress(
+      {[weak](uint64_t stream, VideoFrameFormat format,
+              base::span<const GuestCameraPlane> planes,
+              base::TimeTicks captured) {
+         std::vector<content::AlloyCameraPlane> content_planes;
+         for (const auto& plane : planes) {
+           content_planes.push_back({plane.bytes, plane.stride});
+         }
+         return weak && content::WriteAlloyDisplayFrame(
+                            *weak, stream, format, content_planes, captured,
+                            format.pixel_format == VideoPixelFormat::kNv12
+                                ? gfx::ColorSpace::CreateREC709()
+                                : gfx::ColorSpace::CreateSRGB());
+       },
+       [weak](uint64_t stream, bool muted) {
+         return weak && content::SetAlloyDisplayMuted(*weak, stream, muted);
+       },
+       [weak](uint64_t stream) {
+         return weak && content::EndAlloyDisplayStream(*weak, stream);
+       },
+       [weak](uint64_t stream) {
+         return weak && content::FailAlloyDisplayStream(*weak, stream);
+       }});
+  if (!content::BindAlloyDisplay(*view, provider)) {
+    return false;
+  }
+  DisplayFixture::CreateForWebContents(view, std::move(provider));
+  return true;
+}
+
+extern "C" CEF_EXPORT bool alloy_test_control_numbered_display(
+    int browser_id,
+    const char* action) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  auto* view = FindView(browser_id);
+  auto* fixture = view ? DisplayFixture::FromWebContents(view) : nullptr;
+  return fixture && action && fixture->provider->Control(action);
+}

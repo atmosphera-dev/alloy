@@ -9,9 +9,9 @@
 namespace alloy::capture {
 namespace {
 
-constexpr CameraFormat kArgb{{160, 96, VideoPixelFormat::kArgb8888}, 10};
-constexpr CameraFormat kNv12{{160, 96, VideoPixelFormat::kNv12}, 10};
-constexpr CameraFormat kYuy2{{160, 96, VideoPixelFormat::kYuy2}, 10};
+constexpr VideoStreamFormat kArgb{{160, 96, VideoPixelFormat::kArgb8888}, 10};
+constexpr VideoStreamFormat kNv12{{160, 96, VideoPixelFormat::kNv12}, 10};
+constexpr VideoStreamFormat kYuy2{{160, 96, VideoPixelFormat::kYuy2}, 10};
 
 TEST(CameraCatalog, ConvertsNativeFormatsWithoutChangingGeometryOrRate) {
   for (const auto& [format, pixel_format] :

@@ -1327,6 +1327,16 @@
       "patch": "cef/0206-capture-view-close-hook.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0207-alloy-display-capture.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0208-verify-display-test-adapter.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

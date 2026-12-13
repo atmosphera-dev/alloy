@@ -20,8 +20,8 @@ namespace {
 
 constexpr guest::Owner kOwner{2, 3, 4, 4};
 constexpr guest::Owner kOther{2, 3, 5, 5};
-const CameraFormat kFormat{{16, 8, VideoPixelFormat::kNv12}, 10.0f};
-const CameraFormat kOtherFormat{{32, 16, VideoPixelFormat::kNv12}, 10.0f};
+const VideoStreamFormat kFormat{{16, 8, VideoPixelFormat::kNv12}, 10.0f};
+const VideoStreamFormat kOtherFormat{{32, 16, VideoPixelFormat::kNv12}, 10.0f};
 
 class GuestCameraHostTest : public testing::Test {
  protected:
@@ -41,9 +41,9 @@ class GuestCameraHostTest : public testing::Test {
               }) {}
 
   void StartStream() {
-    auto reply = base::MakeRefCounted<CameraStreamStart>(
+    auto reply = base::MakeRefCounted<VideoStreamStart>(
         kFormat, tasks_.GetMainThreadTaskRunner(),
-        base::BindLambdaForTesting([this](CameraStreamStart::Result result) {
+        base::BindLambdaForTesting([this](VideoStreamStart::Result result) {
           start_ = std::move(result);
         }));
     host_.OnStreamStart({kOwner, "cam", kFormat, {kFormat}, 4}, reply);
@@ -92,7 +92,7 @@ class GuestCameraHostTest : public testing::Test {
   std::vector<GuestCameraHost::DeliveredFrame> frames_;
   std::vector<std::pair<uint64_t, bool>> mutes_;
   std::vector<std::pair<bool, std::string>> receipts_;
-  std::optional<CameraStreamStart::Result> start_;
+  std::optional<VideoStreamStart::Result> start_;
   std::unique_ptr<VideoFramePool> pool_;
   GuestCameraHost host_;
 };
@@ -122,13 +122,13 @@ TEST_F(GuestCameraHostTest, ForwardsRequestAndExactOwnerConsent) {
   EXPECT_EQ("cam", *answer);
   EXPECT_FALSE(host_.Consent(payload));
   // An answered request still ends exactly once, with its outcome.
-  host_.OnCaptureRequestEnded(kOwner.request, CameraRequestOutcome::kAdmitted,
-                              CameraEndReason::kDocumentEnded);
-  host_.OnCaptureRequestEnded(kOwner.request, CameraRequestOutcome::kAdmitted,
-                              CameraEndReason::kDocumentEnded);
+  host_.OnCaptureRequestEnded(kOwner.request, CaptureRequestOutcome::kAdmitted,
+                              CaptureEndReason::kDocumentEnded);
+  host_.OnCaptureRequestEnded(kOwner.request, CaptureRequestOutcome::kAdmitted,
+                              CaptureEndReason::kDocumentEnded);
   ASSERT_EQ(2u, events_.size());
   EXPECT_EQ(kCameraRequestEnded, events_[1].first);
-  EXPECT_EQ(CameraRequestOutcome::kAdmitted,
+  EXPECT_EQ(CaptureRequestOutcome::kAdmitted,
             UnpackCameraRequestEnd(events_[1].second)->outcome);
 }
 
@@ -140,13 +140,13 @@ TEST_F(GuestCameraHostTest, UnansweredRequestEndsWithItsReason) {
           std::vector<std::string>{"cam"},
           base::BindLambdaForTesting(
               [&](std::optional<std::string> id) { answer = std::move(id); })));
-  host_.OnCaptureRequestEnded(kOwner.request, CameraRequestOutcome::kCancelled,
-                              CameraEndReason::kDocumentEnded);
+  host_.OnCaptureRequestEnded(kOwner.request, CaptureRequestOutcome::kCancelled,
+                              CaptureEndReason::kDocumentEnded);
   ASSERT_EQ(2u, events_.size());
   const auto ended = UnpackCameraRequestEnd(events_[1].second);
   ASSERT_TRUE(ended);
-  EXPECT_EQ(CameraRequestOutcome::kCancelled, ended->outcome);
-  EXPECT_EQ(CameraEndReason::kDocumentEnded, ended->reason);
+  EXPECT_EQ(CaptureRequestOutcome::kCancelled, ended->outcome);
+  EXPECT_EQ(CaptureEndReason::kDocumentEnded, ended->reason);
   EXPECT_FALSE(answer);  // The cancelled consent never answers.
   std::string payload;
   ASSERT_TRUE(PackCameraConsent(kOwner, "cam", &payload));
@@ -216,9 +216,9 @@ TEST_F(GuestCameraHostTest, EndingStopsAdmissionButInFlightFramesStillRelease) {
   EXPECT_TRUE(host_.Mute(mute));
   EXPECT_EQ((std::vector<std::pair<uint64_t, bool>>{{kOwner.generation, true}}),
             mutes_);
-  host_.OnStreamEnded(kOwner.generation, CameraEndReason::kTrackStopped);
+  host_.OnStreamEnded(kOwner.generation, CaptureEndReason::kTrackStopped);
   ASSERT_EQ(kCameraEnd, events_.back().first);
-  EXPECT_EQ(CameraEndReason::kTrackStopped,
+  EXPECT_EQ(CaptureEndReason::kTrackStopped,
             UnpackCameraEnd(events_.back().second)->reason);
   EXPECT_FALSE(host_.Mute(mute));
   auto [late, late_fd] = SubmitFrame(10);

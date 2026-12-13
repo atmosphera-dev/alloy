@@ -70,8 +70,9 @@ struct VideoFramePool::Slot {
 };
 
 VideoFramePool::VideoFramePool(guest::Owner owner,
-                               std::vector<VideoFrameFormat> formats)
-    : owner_(owner), formats_(std::move(formats)) {}
+                               std::vector<VideoFrameFormat> formats,
+                               bool any_format)
+    : owner_(owner), formats_(std::move(formats)), any_format_(any_format) {}
 VideoFramePool::~VideoFramePool() = default;
 
 std::optional<VideoFrameLayout> VideoFrameLayout::ForFormat(
@@ -116,7 +117,8 @@ std::unique_ptr<VideoFramePool> VideoFramePool::Create(
     extent = std::max(extent, layout->bytes);
   }
   auto pool = std::unique_ptr<VideoFramePool>(new VideoFramePool(
-      owner, std::vector<VideoFrameFormat>(formats.begin(), formats.end())));
+      owner, std::vector<VideoFrameFormat>(formats.begin(), formats.end()),
+      /*any_format=*/false));
   for (size_t i = 0; i < capacity; ++i) {
     auto slot = std::make_unique<Slot>(extent);
     if (!slot->Allocate()) {
@@ -127,19 +129,45 @@ std::unique_ptr<VideoFramePool> VideoFramePool::Create(
   return pool;
 }
 
+std::unique_ptr<VideoFramePool> VideoFramePool::CreateForDisplay(
+    guest::Owner owner,
+    size_t capacity) {
+  if (capacity < 2 || capacity > 8 || !owner.view || !owner.document ||
+      !owner.request || !owner.generation) {
+    return nullptr;
+  }
+  auto pool = std::unique_ptr<VideoFramePool>(
+      new VideoFramePool(owner, {}, /*any_format=*/true));
+  for (size_t i = 0; i < capacity; ++i) {
+    // Sized by the first frame that uses the slot.
+    pool->slots_.push_back(std::make_unique<Slot>(0));
+  }
+  return pool;
+}
+
 std::optional<VideoFrameSlot> VideoFramePool::Acquire(VideoFrameFormat format) {
   if (ended_ || !next_token_) {
     return std::nullopt;
   }
-  if (!std::ranges::contains(formats_, format)) {
+  const auto layout = VideoFrameLayout::ForFormat(format);
+  if (!layout || (!any_format_ && !std::ranges::contains(formats_, format))) {
     return std::nullopt;
   }
-  const auto layout = VideoFrameLayout::ForFormat(format);
   for (size_t i = 0; i < slots_.size(); ++i) {
-    auto& slot = *slots_[i];
-    if (slot.state != Slot::State::kFree) {
+    if (slots_[i]->state != Slot::State::kFree) {
       continue;
     }
+    if (slots_[i]->size < layout->bytes) {
+      // A sealed slot can't grow; a consumer never holds a free slot, so a
+      // fresh one replaces it.
+      auto grown = std::make_unique<Slot>(layout->bytes);
+      if (!grown->Allocate()) {
+        ++dropped_;
+        return std::nullopt;
+      }
+      slots_[i] = std::move(grown);
+    }
+    auto& slot = *slots_[i];
     slot.layout = *layout;
     slot.written_planes = 0;
     slot.token = next_token_++;

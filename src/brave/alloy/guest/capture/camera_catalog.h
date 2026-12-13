@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "base/containers/span.h"
-#include "brave/alloy/guest/capture/camera_stream_start.h"
+#include "brave/alloy/guest/capture/video_stream_start.h"
 #include "media/capture/video_capture_types.h"
 
 namespace alloy::capture {
@@ -17,24 +17,24 @@ struct CameraCatalogEntry {
   std::string id;
   std::string label;
   std::string group_id;
-  std::vector<CameraFormat> formats;
+  std::vector<VideoStreamFormat> formats;
 };
 
 std::optional<media::VideoCaptureFormat> ToChromiumCameraFormat(
-    const CameraFormat& format);
+    const VideoStreamFormat& format);
 
 bool IsValidCameraCatalog(base::span<const CameraCatalogEntry> catalog);
 
 // The candidate ID is already unsalted. Return a catalog-owned value rather
 // than using any field in the renderer's format as authority.
-std::optional<CameraFormat> ResolveCameraFormat(
+std::optional<VideoStreamFormat> ResolveCameraFormat(
     base::span<const CameraCatalogEntry> catalog,
     const std::string& id,
     const media::VideoCaptureFormat& selected_format);
 
 struct CameraCandidate {
   std::string id;
-  CameraFormat format;
+  VideoStreamFormat format;
 };
 
 // Validate the entire aligned selection against the live catalog. A stale

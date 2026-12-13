@@ -44,8 +44,8 @@ std::optional<std::pair<guest::Owner, std::string>> UnpackCameraConsent(
 
 struct CameraRequestEnd {
   guest::Owner owner;
-  CameraRequestOutcome outcome;
-  CameraEndReason reason;
+  CaptureRequestOutcome outcome;
+  CaptureEndReason reason;
 };
 bool PackCameraRequestEnd(const CameraRequestEnd& end, std::string* payload);
 std::optional<CameraRequestEnd> UnpackCameraRequestEnd(const std::string& payload);
@@ -53,14 +53,14 @@ std::optional<CameraRequestEnd> UnpackCameraRequestEnd(const std::string& payloa
 bool PackCameraStart(const CameraStreamInfo& info, std::string* payload);
 std::optional<CameraStreamInfo> UnpackCameraStart(const std::string& payload);
 
-bool PackCameraStarted(guest::Owner owner, const CameraStartSettings& settings,
+bool PackCameraStarted(guest::Owner owner, const VideoStartSettings& settings,
                        std::string* payload);
-std::optional<std::pair<guest::Owner, CameraStartSettings>> UnpackCameraStarted(
+std::optional<std::pair<guest::Owner, VideoStartSettings>> UnpackCameraStarted(
     const std::string& payload);
 
-bool PackCameraFail(guest::Owner owner, CameraStartFailure failure,
+bool PackCameraFail(guest::Owner owner, CaptureStartFailure failure,
                     std::string* payload);
-std::optional<std::pair<guest::Owner, CameraStartFailure>> UnpackCameraFail(
+std::optional<std::pair<guest::Owner, CaptureStartFailure>> UnpackCameraFail(
     const std::string& payload);
 
 bool PackCameraMute(guest::Owner owner, bool muted, std::string* payload);
@@ -69,7 +69,7 @@ std::optional<std::pair<guest::Owner, bool>> UnpackCameraMute(
 
 struct CameraEnd {
   guest::Owner owner;
-  CameraEndReason reason;
+  CaptureEndReason reason;
 };
 bool PackCameraEnd(const CameraEnd& end, std::string* payload);
 std::optional<CameraEnd> UnpackCameraEnd(const std::string& payload);

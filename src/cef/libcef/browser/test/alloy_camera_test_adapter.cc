@@ -51,7 +51,7 @@ struct CameraIngress {
 constexpr char kDevice[] = "numbered-camera";
 constexpr int kWidth = 160;
 constexpr int kHeight = 96;
-constexpr CameraFormat kFormat{{kWidth, kHeight, VideoPixelFormat::kNv12}, 10};
+constexpr VideoStreamFormat kFormat{{kWidth, kHeight, VideoPixelFormat::kNv12}, 10};
 constexpr auto kFramePeriod = base::Milliseconds(100);
 
 // Neutral chroma and four vertical luma bars encode the number in binary.
@@ -80,13 +80,13 @@ class NumberedCamera final : public CameraProvider {
   }
 
   void OnCaptureRequestEnded(uint64_t id,
-                             CameraRequestOutcome outcome,
-                             CameraEndReason reason) override {
+                             CaptureRequestOutcome outcome,
+                             CaptureEndReason reason) override {
     outcomes_.push_back(outcome);
   }
 
   void OnStreamStart(const CameraStreamInfo& info,
-                     scoped_refptr<CameraStreamStart> start) override {
+                     scoped_refptr<VideoStreamStart> start) override {
     ++starts_;
     CHECK(!stream_);
     CHECK(info.device == kDevice && info.requested_format == kFormat);
@@ -97,7 +97,7 @@ class NumberedCamera final : public CameraProvider {
     start->Started(kFormat, 3);
   }
 
-  void OnStreamEnded(uint64_t id, CameraEndReason reason) override {
+  void OnStreamEnded(uint64_t id, CaptureEndReason reason) override {
     CHECK(id == stream_);
     std::cout << "ALLOY_LIFETIME_CAMERA_END " << id << ' '
               << static_cast<int>(reason) << std::endl;
@@ -157,7 +157,7 @@ class NumberedCamera final : public CameraProvider {
 
  private:
   bool Verify() const {
-    using Outcome = CameraRequestOutcome;
+    using Outcome = CaptureRequestOutcome;
     if (mode_ == "unsupported-format" || mode_ == "mixed") {
       return requests_ == 0 && starts_ == 0 && outcomes_.empty();
     }
@@ -168,7 +168,7 @@ class NumberedCamera final : public CameraProvider {
     if (mode_ == "stale") {
       return requests_ == 2 && starts_ == 1 && !stream_ &&
              outcomes_ == std::vector{Outcome::kAdmitted, Outcome::kDenied} &&
-             endings_ == std::vector{CameraEndReason::kDocumentEnded};
+             endings_ == std::vector{CaptureEndReason::kDocumentEnded};
     }
     return (mode_ == "capture" || mode_.starts_with("lifetime-")) &&
            requests_ == 1 && starts_ == 1 &&
@@ -197,8 +197,8 @@ class NumberedCamera final : public CameraProvider {
   unsigned starts_ = 0;
   unsigned next_ = 1;
   uint64_t stream_ = 0;
-  std::vector<CameraRequestOutcome> outcomes_;
-  std::vector<CameraEndReason> endings_;
+  std::vector<CaptureRequestOutcome> outcomes_;
+  std::vector<CaptureEndReason> endings_;
   base::RepeatingTimer timer_;
   base::OneShotTimer resume_;
   base::TimeTicks last_sent_;

@@ -19,43 +19,13 @@ CameraBroker::Ready BindDevice(CameraBroker::RequestReady ready,
                                std::string id) {
   return base::BindOnce(
       [](CameraBroker::RequestReady ready, std::string id,
-         base::expected<CameraBroker::Endpoint, CameraStartFailure> result) {
+         base::expected<CameraBroker::Endpoint, CaptureStartFailure> result) {
         std::move(ready).Run(std::move(result), std::move(id));
       },
       std::move(ready), std::move(id));
 }
 
 }  // namespace
-
-CameraEndReason CameraEndForPageStop(CaptureStopReason reason, bool live) {
-  switch (ResolvePageStopReason(reason)) {
-    case CaptureStopReason::kTrackStopped:
-      return live ? CameraEndReason::kTrackStopped
-                  : CameraEndReason::kPageAborted;
-    case CaptureStopReason::kDeviceError:
-      return CameraEndReason::kDeviceError;
-    case CaptureStopReason::kViewClosed:
-      return CameraEndReason::kViewClosed;
-    case CaptureStopReason::kUnspecified:
-    case CaptureStopReason::kDocumentEnded:
-      return CameraEndReason::kDocumentEnded;
-  }
-  NOTREACHED();
-}
-
-CameraEndReason CameraRequestCancelForPageStop(CaptureStopReason reason) {
-  switch (ResolvePageStopReason(reason)) {
-    case CaptureStopReason::kUnspecified:
-    case CaptureStopReason::kDocumentEnded:
-      return CameraEndReason::kDocumentEnded;
-    case CaptureStopReason::kViewClosed:
-      return CameraEndReason::kViewClosed;
-    case CaptureStopReason::kTrackStopped:
-    case CaptureStopReason::kDeviceError:
-      return CameraEndReason::kPageAborted;
-  }
-  NOTREACHED();
-}
 
 CameraConsent::CameraConsent(std::vector<std::string> candidates, Answer answer)
     : candidates_(std::move(candidates)), answer_(std::move(answer)) {}
@@ -90,7 +60,7 @@ CameraBroker::CameraBroker(std::shared_ptr<CameraProvider> provider,
       &CameraBroker::ForgetDocument, base::Unretained(this)));
   view_closed_ = owner_->ObserveViewClosed(
       base::BindRepeating(&CameraBroker::Unbind, base::Unretained(this),
-                          CameraEndReason::kViewClosed));
+                          CaptureEndReason::kViewClosed));
 }
 
 CameraBroker::~CameraBroker() {
@@ -124,7 +94,7 @@ void CameraBroker::RevokeGrants(CaptureViewOwner::Document document) {
       [document](const CameraStreamInfo& info) {
         return info.owner.document == document;
       },
-      CameraEndReason::kRevoked);
+      CaptureEndReason::kRevoked);
 }
 
 void CameraBroker::RemoveDevice(const std::string& device) {
@@ -140,7 +110,7 @@ void CameraBroker::RemoveDevice(const std::string& device) {
   std::erase_if(grants_, [](const auto& entry) { return entry.second.empty(); });
   RetireMatchingStreams(
       [&device](const CameraStreamInfo& info) { return info.device == device; },
-      CameraEndReason::kDeviceRemoved);
+      CaptureEndReason::kDeviceRemoved);
 }
 
 void CameraBroker::ForgetDocument(CaptureViewOwner::Document document) {
@@ -150,7 +120,7 @@ void CameraBroker::ForgetDocument(CaptureViewOwner::Document document) {
 
 void CameraBroker::RetireMatchingStreams(
     base::FunctionRef<bool(const CameraStreamInfo&)> matches,
-    CameraEndReason reason) {
+    CaptureEndReason reason) {
   std::vector<guest::ViewReferee::Ticket> tickets;
   for (auto& [endpoint, stream] : streams_) {
     if (matches(stream.info) && owner_->referee().Pending(stream.ticket)) {
@@ -168,7 +138,7 @@ CaptureRelease CameraBroker::Request(
     RequestReady ready) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   if (!provider_ || candidates.empty() || !owner_->IsLive(document)) {
-    std::move(ready).Run(base::unexpected(CameraStartFailure::kNotAllowed), {});
+    std::move(ready).Run(base::unexpected(CaptureStartFailure::kNotAllowed), {});
     return {};
   }
   const auto endpoint = Endpoint::Create();
@@ -191,7 +161,7 @@ CaptureRelease CameraBroker::Request(
         }
       });
   if (!admission) {
-    std::move(ready).Run(base::unexpected(CameraStartFailure::kNotAllowed), {});
+    std::move(ready).Run(base::unexpected(CaptureStartFailure::kNotAllowed), {});
     return {};
   }
   info.owner = admission->owner;
@@ -225,8 +195,8 @@ void CameraBroker::OnConsent(Endpoint endpoint, std::optional<std::string> id) {
                       : request.candidates.end();
   if (candidate == request.candidates.end() ||
       !Grant(request.owner.document, candidate->device)) {
-    request.outcome = id ? CameraRequestOutcome::kFailed
-                         : CameraRequestOutcome::kDenied;
+    request.outcome = id ? CaptureRequestOutcome::kFailed
+                         : CaptureRequestOutcome::kDenied;
     owner_->referee().Resolve(request.ticket,
                               guest::ViewReferee::Outcome::kFailed);
     return;
@@ -235,7 +205,7 @@ void CameraBroker::OnConsent(Endpoint endpoint, std::optional<std::string> id) {
   auto ready = std::move(request.ready);
   auto document = request.owner.document;
   info.request_id = request.owner.request;
-  request.outcome = CameraRequestOutcome::kAdmitted;
+  request.outcome = CaptureRequestOutcome::kAdmitted;
   owner_->referee().Resolve(request.ticket,
                             guest::ViewReferee::Outcome::kDelivered);
   StartEndpoint(endpoint, document, std::move(info),
@@ -251,13 +221,13 @@ void CameraBroker::OnRequestEnded(Endpoint endpoint) {
   }
   runner_->PostTask(FROM_HERE, base::BindOnce(
       [](std::shared_ptr<CameraProvider> provider, uint64_t id,
-         CameraRequestOutcome outcome, CameraEndReason cancel_reason) {
+         CaptureRequestOutcome outcome, CaptureEndReason cancel_reason) {
         provider->OnCaptureRequestEnded(id, outcome, cancel_reason);
       }, provider_, request.owner.request, request.outcome, request.cancel_reason));
   if (request.ready) {
-    const auto failure = request.outcome == CameraRequestOutcome::kFailed
-                             ? CameraStartFailure::kNotFound
-                             : CameraStartFailure::kNotAllowed;
+    const auto failure = request.outcome == CaptureRequestOutcome::kFailed
+                             ? CaptureStartFailure::kNotFound
+                             : CaptureStartFailure::kNotAllowed;
     runner_->PostTask(FROM_HERE, base::BindOnce(std::move(request.ready),
                                               base::unexpected(failure),
                                               std::string()));
@@ -268,7 +238,7 @@ CameraBroker::Endpoint CameraBroker::Start(CaptureViewOwner::Document document,
                                           CameraStreamInfo info, Ready ready) {
   const auto endpoint = Endpoint::Create();
   if (!provider_ || !owner_->IsLive(document)) {
-    std::move(ready).Run(base::unexpected(CameraStartFailure::kNotAllowed));
+    std::move(ready).Run(base::unexpected(CaptureStartFailure::kNotAllowed));
     return {};
   }
   StartEndpoint(endpoint, document, std::move(info), std::move(ready));
@@ -280,7 +250,7 @@ void CameraBroker::StartEndpoint(Endpoint endpoint,
                                  CameraStreamInfo info, Ready ready) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   if (!provider_) {
-    std::move(ready).Run(base::unexpected(CameraStartFailure::kNotAllowed));
+    std::move(ready).Run(base::unexpected(CaptureStartFailure::kNotAllowed));
     return;
   }
   const auto admission = owner_->Admit(
@@ -290,11 +260,11 @@ void CameraBroker::StartEndpoint(Endpoint endpoint,
         }
       });
   if (!admission) {
-    std::move(ready).Run(base::unexpected(CameraStartFailure::kNotAllowed));
+    std::move(ready).Run(base::unexpected(CaptureStartFailure::kNotAllowed));
     return;
   }
   info.owner = admission->owner;
-  auto reply = base::MakeRefCounted<CameraStreamStart>(
+  auto reply = base::MakeRefCounted<VideoStreamStart>(
       info.requested_format, runner_,
       base::BindOnce(&CameraBroker::OnStartAnswer, weak_factory_.GetWeakPtr(),
                      endpoint));
@@ -306,7 +276,7 @@ void CameraBroker::StartEndpoint(Endpoint endpoint,
                     base::BindOnce(
                         [](std::shared_ptr<CameraProvider> provider,
                            CameraStreamInfo info,
-                           scoped_refptr<CameraStreamStart> reply) {
+                           scoped_refptr<VideoStreamStart> reply) {
                           provider->OnStreamStart(info, std::move(reply));
                         },
                         provider_, std::move(info), std::move(reply)));
@@ -316,7 +286,7 @@ void CameraBroker::PageStop(Endpoint endpoint, CaptureStopReason reason) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   auto request = requests_.find(endpoint);
   if (request != requests_.end() && owner_->referee().Pending(request->second.ticket)) {
-    request->second.cancel_reason = CameraRequestCancelForPageStop(reason);
+    request->second.cancel_reason = RequestCancelForPageStop(reason);
     owner_->referee().Resolve(request->second.ticket,
                               guest::ViewReferee::Outcome::kCancelled);
     return;
@@ -324,15 +294,15 @@ void CameraBroker::PageStop(Endpoint endpoint, CaptureStopReason reason) {
   const auto it = streams_.find(endpoint);
   if (it != streams_.end()) {
     End(endpoint,
-        CameraEndForPageStop(reason, it->second.stage == Stage::kLive));
+        StreamEndForPageStop(reason, it->second.stage == Stage::kLive));
   }
 }
 
-void CameraBroker::Retire(Endpoint endpoint, CameraEndReason reason) {
+void CameraBroker::Retire(Endpoint endpoint, CaptureEndReason reason) {
   End(endpoint, reason);
 }
 
-void CameraBroker::Unbind(CameraEndReason reason) {
+void CameraBroker::Unbind(CaptureEndReason reason) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   if (!provider_) {
     return;
@@ -358,19 +328,19 @@ void CameraBroker::DeviceError(Endpoint endpoint) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   const auto it = streams_.find(endpoint);
   if (it != streams_.end() && it->second.stage == Stage::kLive) {
-    End(endpoint, CameraEndReason::kDeviceError);
+    End(endpoint, CaptureEndReason::kDeviceError);
   }
 }
 
 void CameraBroker::OnStartAnswer(Endpoint endpoint,
-                                 CameraStreamStart::Result result) {
+                                 VideoStreamStart::Result result) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   const auto it = streams_.find(endpoint);
   if (it == streams_.end() || it->second.stage != Stage::kPending) {
     return;
   }
   if (!result.has_value()) {
-    End(endpoint, CameraEndReason::kStartFailed, result.error());
+    End(endpoint, CaptureEndReason::kStartFailed, result.error());
     return;
   }
   auto& stream = it->second;
@@ -387,7 +357,7 @@ void CameraBroker::OnRegistered(Endpoint endpoint, bool registered) {
     return;
   }
   if (!registered) {
-    End(endpoint, CameraEndReason::kStartFailed);
+    End(endpoint, CaptureEndReason::kStartFailed);
     return;
   }
   auto& stream = it->second;
@@ -396,8 +366,8 @@ void CameraBroker::OnRegistered(Endpoint endpoint, bool registered) {
 }
 
 void CameraBroker::End(Endpoint endpoint,
-                       CameraEndReason reason,
-                       CameraStartFailure failure) {
+                       CaptureEndReason reason,
+                       CaptureStartFailure failure) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   auto it = streams_.find(endpoint);
   if (it == streams_.end() || !owner_->referee().Pending(it->second.ticket)) {
@@ -426,7 +396,7 @@ void CameraBroker::OnTicketEnded(Endpoint endpoint) {
   runner_->PostTask(
       FROM_HERE, base::BindOnce(
                      [](std::shared_ptr<CameraProvider> provider, uint64_t id,
-                        CameraEndReason reason) {
+                        CaptureEndReason reason) {
                        provider->OnStreamEnded(id, reason);
                      },
                      provider_, stream.info.owner.generation, stream.end_reason));

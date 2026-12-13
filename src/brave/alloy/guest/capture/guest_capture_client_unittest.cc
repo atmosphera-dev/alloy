@@ -203,30 +203,30 @@ class CameraProviderFake final : public CameraProvider {
     events.push_back("request");
     consent = std::move(value);
   }
-  void OnCaptureRequestEnded(uint64_t id, CameraRequestOutcome outcome,
-                             CameraEndReason reason) override {
+  void OnCaptureRequestEnded(uint64_t id, CaptureRequestOutcome outcome,
+                             CaptureEndReason reason) override {
     events.push_back("request-ended");
     request_ends.push_back(reason);
   }
   void OnStreamStart(const CameraStreamInfo& info,
-                     scoped_refptr<CameraStreamStart> reply) override {
+                     scoped_refptr<VideoStreamStart> reply) override {
     events.push_back("start");
     start = std::move(reply);
   }
-  void OnStreamEnded(uint64_t id, CameraEndReason reason) override {
+  void OnStreamEnded(uint64_t id, CaptureEndReason reason) override {
     events.push_back("end");
     endings.push_back(reason);
   }
   void OnUnbound() override { events.push_back("unbound"); }
 
   std::shared_ptr<CameraConsent> consent;
-  scoped_refptr<CameraStreamStart> start;
+  scoped_refptr<VideoStreamStart> start;
   std::vector<std::string> events;
-  std::vector<CameraEndReason> request_ends;
-  std::vector<CameraEndReason> endings;
+  std::vector<CaptureEndReason> request_ends;
+  std::vector<CaptureEndReason> endings;
 };
 
-const CameraFormat kCameraFormat{{16, 8, VideoPixelFormat::kNv12}, 10.0f};
+const VideoStreamFormat kCameraFormat{{16, 8, VideoPixelFormat::kNv12}, 10.0f};
 
 class GuestCameraClientTest : public GuestMicrophoneClientTest {
  protected:
@@ -266,7 +266,7 @@ class GuestCameraClientTest : public GuestMicrophoneClientTest {
     EXPECT_EQ(kCameraStarted, calls.back().operation);
     const auto started = UnpackCameraStarted(calls.back().payload);
     ASSERT_TRUE(started);
-    EXPECT_EQ((CameraStartSettings{kCameraFormat, 2}), started->second);
+    EXPECT_EQ((VideoStartSettings{kCameraFormat, 2}), started->second);
   }
 
   bool Write(uint8_t value) {
@@ -349,13 +349,13 @@ TEST_F(GuestCameraClientTest, GuestEndingIsDeliveredOnceAndStopsFeed) {
   BindCamera();
   StartCamera();
   std::string payload;
-  ASSERT_TRUE(PackCameraEnd({kWrong, CameraEndReason::kTrackStopped}, &payload));
+  ASSERT_TRUE(PackCameraEnd({kWrong, CaptureEndReason::kTrackStopped}, &payload));
   CameraEvent(kCameraEnd, payload);
   EXPECT_TRUE(camera->endings.empty());
-  ASSERT_TRUE(PackCameraEnd({kOwner, CameraEndReason::kTrackStopped}, &payload));
+  ASSERT_TRUE(PackCameraEnd({kOwner, CaptureEndReason::kTrackStopped}, &payload));
   CameraEvent(kCameraEnd, payload);
   CameraEvent(kCameraEnd, payload);
-  EXPECT_EQ(std::vector{CameraEndReason::kTrackStopped}, camera->endings);
+  EXPECT_EQ(std::vector{CaptureEndReason::kTrackStopped}, camera->endings);
   EXPECT_FALSE(Write(1));
   CameraEvent(kCameraUnbound, {});
   sink->Retire();
@@ -372,8 +372,8 @@ TEST_F(GuestCameraClientTest, DisconnectEndsRequestsAndStreamsThenUnbinds) {
   CameraEvent(kCameraRequest, payload);
   sink->Retire();
   tasks.RunUntilIdle();
-  EXPECT_EQ(std::vector{CameraEndReason::kDisconnected}, camera->request_ends);
-  EXPECT_EQ(std::vector{CameraEndReason::kDisconnected}, camera->endings);
+  EXPECT_EQ(std::vector{CaptureEndReason::kDisconnected}, camera->request_ends);
+  EXPECT_EQ(std::vector{CaptureEndReason::kDisconnected}, camera->endings);
   EXPECT_EQ((std::vector<std::string>{"start", "request", "request-ended", "end",
                                       "unbound"}),
             camera->events);

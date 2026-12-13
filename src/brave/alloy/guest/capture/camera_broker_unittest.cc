@@ -13,7 +13,7 @@
 namespace alloy::capture {
 namespace {
 
-const CameraFormat kFormat{{640, 480, VideoPixelFormat::kNv12}, 30.0f};
+const VideoStreamFormat kFormat{{640, 480, VideoPixelFormat::kNv12}, 30.0f};
 constexpr guest::Owner kOwner{1, 1, 1, 1};
 
 class TestProvider final : public CameraProvider {
@@ -27,18 +27,18 @@ class TestProvider final : public CameraProvider {
     consent = std::move(value);
   }
 
-  void OnCaptureRequestEnded(uint64_t id, CameraRequestOutcome outcome,
-                             CameraEndReason reason) override {
+  void OnCaptureRequestEnded(uint64_t id, CaptureRequestOutcome outcome,
+                             CaptureEndReason reason) override {
     EXPECT_EQ(request_id, id);
     events.push_back("request-ended");
     request_outcomes.push_back(outcome);
-    if (outcome == CameraRequestOutcome::kCancelled) {
+    if (outcome == CaptureRequestOutcome::kCancelled) {
       cancelled.push_back(reason);
     }
   }
 
   void OnStreamStart(const CameraStreamInfo& info,
-                     scoped_refptr<CameraStreamStart> start_reply) override {
+                     scoped_refptr<VideoStreamStart> start_reply) override {
     EXPECT_EQ(kOwner.view, info.owner.view);
     EXPECT_EQ(kOwner.document, info.owner.document);
     EXPECT_EQ(info.owner.request, info.owner.generation);
@@ -50,7 +50,7 @@ class TestProvider final : public CameraProvider {
     reply = std::move(start_reply);
   }
 
-  void OnStreamEnded(uint64_t id, CameraEndReason reason) override {
+  void OnStreamEnded(uint64_t id, CaptureEndReason reason) override {
     EXPECT_EQ(last_generation, id);
     events.push_back("end");
     endings.push_back(reason);
@@ -58,21 +58,21 @@ class TestProvider final : public CameraProvider {
 
   void OnUnbound() override { events.push_back("unbind"); }
 
-  scoped_refptr<CameraStreamStart> reply;
+  scoped_refptr<VideoStreamStart> reply;
   std::shared_ptr<CameraConsent> consent;
   uint64_t request_id = 0;
   uint64_t last_generation = 0;
-  std::vector<CameraEndReason> endings;
+  std::vector<CaptureEndReason> endings;
   std::vector<std::string> events;
-  std::vector<CameraRequestOutcome> request_outcomes;
-  std::vector<CameraEndReason> cancelled;
+  std::vector<CaptureRequestOutcome> request_outcomes;
+  std::vector<CaptureEndReason> cancelled;
 };
 
 class TestTransport final : public CameraTransport {
  public:
   void Register(Endpoint endpoint,
                 const CameraStreamInfo& info,
-                CameraStartSettings settings,
+                VideoStartSettings settings,
                 base::OnceCallback<void(bool)> ready) override {
     EXPECT_EQ(kOwner.view, info.owner.view);
     EXPECT_EQ(kOwner.document, info.owner.document);
@@ -91,7 +91,7 @@ class TestTransport final : public CameraTransport {
 
 class CameraBrokerTest : public testing::Test {
  protected:
-  using ReadyResult = base::expected<CameraBroker::Endpoint, CameraStartFailure>;
+  using ReadyResult = base::expected<CameraBroker::Endpoint, CaptureStartFailure>;
 
   CameraBrokerTest() {
     auto transport = std::make_unique<TestTransport>();
@@ -126,14 +126,14 @@ class CameraBrokerTest : public testing::Test {
         }));
   }
 
-  void VerifyCancelled(CameraEndReason reason) {
+  void VerifyCancelled(CaptureEndReason reason) {
     task_environment_.RunUntilIdle();
     EXPECT_EQ(std::vector{reason}, provider_->endings);
     ASSERT_TRUE(ready_);
     EXPECT_FALSE(ready_->has_value());
     EXPECT_EQ(1, ready_count_);
     EXPECT_FALSE(provider_->reply->Started(kFormat, 2));
-    EXPECT_FALSE(provider_->reply->Fail(CameraStartFailure::kError));
+    EXPECT_FALSE(provider_->reply->Fail(CaptureStartFailure::kError));
     EXPECT_TRUE(transport_->registrations.empty());
   }
 
@@ -176,7 +176,7 @@ TEST_F(CameraBrokerTest, ConsentReuseOpensAFreshPrivateEndpoint) {
   release.RunAndReset();
   auto stop_second = Request();
   task_environment_.RunUntilIdle();
-  EXPECT_EQ(std::vector{CameraRequestOutcome::kAdmitted},
+  EXPECT_EQ(std::vector{CaptureRequestOutcome::kAdmitted},
             provider_->request_outcomes);
   ASSERT_TRUE(provider_->reply->Started(kFormat, 2));
   task_environment_.RunUntilIdle();
@@ -193,9 +193,9 @@ TEST_F(CameraBrokerTest, PageAbortCancelsUnansweredConsent) {
   release.RunAndReset(CaptureStopReason::kTrackStopped);
   EXPECT_FALSE(provider_->consent->Allow("test-camera"));
   task_environment_.RunUntilIdle();
-  EXPECT_EQ(std::vector{CameraRequestOutcome::kCancelled},
+  EXPECT_EQ(std::vector{CaptureRequestOutcome::kCancelled},
             provider_->request_outcomes);
-  EXPECT_EQ(std::vector{CameraEndReason::kPageAborted}, provider_->cancelled);
+  EXPECT_EQ(std::vector{CaptureEndReason::kPageAborted}, provider_->cancelled);
   EXPECT_FALSE(broker_->HasGrant(document_, "test-camera"));
   EXPECT_FALSE(provider_->reply);
   EXPECT_EQ(1, ready_count_);
@@ -211,9 +211,9 @@ TEST_F(CameraBrokerTest, TeardownWithoutPageReasonCancelsConsentAsDocumentEnd) {
   }
   EXPECT_FALSE(provider_->consent->Allow("test-camera"));
   task_environment_.RunUntilIdle();
-  EXPECT_EQ(std::vector{CameraRequestOutcome::kCancelled},
+  EXPECT_EQ(std::vector{CaptureRequestOutcome::kCancelled},
             provider_->request_outcomes);
-  EXPECT_EQ(std::vector{CameraEndReason::kDocumentEnded}, provider_->cancelled);
+  EXPECT_EQ(std::vector{CaptureEndReason::kDocumentEnded}, provider_->cancelled);
   EXPECT_FALSE(broker_->HasGrant(document_, "test-camera"));
   EXPECT_FALSE(provider_->reply);
   EXPECT_EQ(1, ready_count_);
@@ -225,11 +225,11 @@ TEST_F(CameraBrokerTest, DroppingConsentDeniesWithoutStarting) {
   ASSERT_TRUE(provider_->consent);
   provider_->consent.reset();
   task_environment_.RunUntilIdle();
-  EXPECT_EQ(std::vector{CameraRequestOutcome::kDenied},
+  EXPECT_EQ(std::vector{CaptureRequestOutcome::kDenied},
             provider_->request_outcomes);
   EXPECT_FALSE(provider_->reply);
   ASSERT_TRUE(ready_);
-  EXPECT_EQ(CameraStartFailure::kNotAllowed, ready_->error());
+  EXPECT_EQ(CaptureStartFailure::kNotAllowed, ready_->error());
 }
 
 TEST_F(CameraBrokerTest, GrantsBelongToExactLiveDocumentAndDevice) {
@@ -261,7 +261,7 @@ TEST_F(CameraBrokerTest, DeviceRemovalInvalidatesConsentAndPendingStart) {
   broker_->RemoveDevice("test-camera");
   EXPECT_FALSE(broker_->HasGrant(document_, "test-camera"));
   EXPECT_TRUE(broker_->HasGrant(document_, "other-camera"));
-  VerifyCancelled(CameraEndReason::kDeviceRemoved);
+  VerifyCancelled(CaptureEndReason::kDeviceRemoved);
 }
 
 TEST_F(CameraBrokerTest, RevocationClearsIdleGrantsOnlyForTargetDocument) {
@@ -281,7 +281,7 @@ TEST_F(CameraBrokerTest, PageAbortCancelsQueuedStartWithoutPublishing) {
   broker_->PageStop(endpoint_, CaptureStopReason::kTrackStopped);
   broker_->PageStop(endpoint_, CaptureStopReason::kTrackStopped);
   owner_->RetireDocument(document_);
-  VerifyCancelled(CameraEndReason::kPageAborted);
+  VerifyCancelled(CaptureEndReason::kPageAborted);
 }
 
 TEST_F(CameraBrokerTest, TeardownWithoutPageReasonEndsPendingStartOnce) {
@@ -290,7 +290,7 @@ TEST_F(CameraBrokerTest, TeardownWithoutPageReasonEndsPendingStartOnce) {
   broker_->PageStop(endpoint_);
   broker_->PageStop(endpoint_, CaptureStopReason::kTrackStopped);
   owner_->RetireDocument(document_);
-  VerifyCancelled(CameraEndReason::kDocumentEnded);
+  VerifyCancelled(CaptureEndReason::kDocumentEnded);
 }
 
 TEST_F(CameraBrokerTest, ExactDocumentEndingCancelsPendingStart) {
@@ -302,7 +302,7 @@ TEST_F(CameraBrokerTest, ExactDocumentEndingCancelsPendingStart) {
   owner_->RetireDocument(document_);
   owner_->RetireDocument(document_);
   broker_->PageStop(endpoint_);
-  VerifyCancelled(CameraEndReason::kDocumentEnded);
+  VerifyCancelled(CaptureEndReason::kDocumentEnded);
 }
 
 TEST_F(CameraBrokerTest, RefereeRetiresPendingStartExactlyOnce) {
@@ -311,24 +311,24 @@ TEST_F(CameraBrokerTest, RefereeRetiresPendingStartExactlyOnce) {
   referee_->RetireCaptureDocument(kOwner.document);
   // The retirement, not this later stop, must own the ending.
   broker_->PageStop(endpoint_);
-  VerifyCancelled(CameraEndReason::kDocumentEnded);
+  VerifyCancelled(CaptureEndReason::kDocumentEnded);
 }
 
 TEST_F(CameraBrokerTest, UnbindCancelsPendingStartBeforeNotifyingUnbound) {
   Start();
-  ASSERT_TRUE(provider_->reply->Fail(CameraStartFailure::kBusy));
+  ASSERT_TRUE(provider_->reply->Fail(CaptureStartFailure::kBusy));
   broker_->Unbind();
   broker_->Unbind();
   broker_->PageStop(endpoint_);
-  VerifyCancelled(CameraEndReason::kUnbound);
+  VerifyCancelled(CaptureEndReason::kUnbound);
   EXPECT_EQ((std::vector<std::string>{"start", "end", "unbind"}),
             provider_->events);
 }
 
 TEST_F(CameraBrokerTest, ForwardsAllStartFailuresExactlyOnce) {
-  for (auto failure : {CameraStartFailure::kBusy, CameraStartFailure::kNotFound,
-                       CameraStartFailure::kNotAllowed,
-                       CameraStartFailure::kError}) {
+  for (auto failure : {CaptureStartFailure::kBusy, CaptureStartFailure::kNotFound,
+                       CaptureStartFailure::kNotAllowed,
+                       CaptureStartFailure::kError}) {
     Start();
     ASSERT_TRUE(provider_->reply->Fail(failure));
     task_environment_.RunUntilIdle();
@@ -336,7 +336,7 @@ TEST_F(CameraBrokerTest, ForwardsAllStartFailuresExactlyOnce) {
     ASSERT_FALSE(ready_->has_value());
     EXPECT_EQ(failure, ready_->error());
     EXPECT_EQ(1, ready_count_);
-    EXPECT_EQ(std::vector{CameraEndReason::kStartFailed}, provider_->endings);
+    EXPECT_EQ(std::vector{CaptureEndReason::kStartFailed}, provider_->endings);
     EXPECT_TRUE(transport_->registrations.empty());
     EXPECT_FALSE(provider_->reply->Fail(failure));
     ready_.reset();
@@ -355,7 +355,7 @@ TEST_F(CameraBrokerTest, LateRegistrationDoesNotPublishAfterPageAbort) {
   std::move(transport_->registered).Run(true);
   task_environment_.RunUntilIdle();
   EXPECT_EQ(std::vector{endpoint_}, transport_->revocations);
-  EXPECT_EQ(std::vector{CameraEndReason::kPageAborted}, provider_->endings);
+  EXPECT_EQ(std::vector{CaptureEndReason::kPageAborted}, provider_->endings);
   ASSERT_TRUE(ready_);
   EXPECT_FALSE(ready_->has_value());
   EXPECT_EQ(1, ready_count_);
@@ -374,7 +374,7 @@ TEST_F(CameraBrokerTest, TrackStopOnlyAfterLive) {
   broker_->PageStop(endpoint_, CaptureStopReason::kTrackStopped);
   task_environment_.RunUntilIdle();
   EXPECT_EQ(std::vector{endpoint_}, transport_->revocations);
-  EXPECT_EQ(std::vector{CameraEndReason::kTrackStopped}, provider_->endings);
+  EXPECT_EQ(std::vector{CaptureEndReason::kTrackStopped}, provider_->endings);
   EXPECT_EQ(1, ready_count_);
 }
 
@@ -395,25 +395,8 @@ TEST_F(CameraBrokerTest, TeardownWithoutPageReasonEndsLiveStreamOnce) {
   owner_->RetireDocument(document_);
   task_environment_.RunUntilIdle();
   EXPECT_EQ(std::vector{ready_->value()}, transport_->revocations);
-  EXPECT_EQ(std::vector{CameraEndReason::kDocumentEnded}, provider_->endings);
+  EXPECT_EQ(std::vector{CaptureEndReason::kDocumentEnded}, provider_->endings);
   EXPECT_EQ(1, ready_count_);
-}
-
-TEST(CameraPageStopReasonTest, MapsEveryRendererReason) {
-  using Stop = CaptureStopReason;
-  using End = CameraEndReason;
-  EXPECT_EQ(End::kDocumentEnded, CameraEndForPageStop(Stop::kUnspecified, true));
-  EXPECT_EQ(End::kDocumentEnded, CameraEndForPageStop(Stop::kUnspecified, false));
-  EXPECT_EQ(End::kTrackStopped, CameraEndForPageStop(Stop::kTrackStopped, true));
-  EXPECT_EQ(End::kPageAborted, CameraEndForPageStop(Stop::kTrackStopped, false));
-  EXPECT_EQ(End::kDocumentEnded, CameraEndForPageStop(Stop::kDocumentEnded, true));
-  EXPECT_EQ(End::kDeviceError, CameraEndForPageStop(Stop::kDeviceError, true));
-  EXPECT_EQ(End::kViewClosed, CameraEndForPageStop(Stop::kViewClosed, true));
-  EXPECT_EQ(End::kDocumentEnded, CameraRequestCancelForPageStop(Stop::kUnspecified));
-  EXPECT_EQ(End::kDocumentEnded, CameraRequestCancelForPageStop(Stop::kDocumentEnded));
-  EXPECT_EQ(End::kViewClosed, CameraRequestCancelForPageStop(Stop::kViewClosed));
-  EXPECT_EQ(End::kPageAborted, CameraRequestCancelForPageStop(Stop::kTrackStopped));
-  EXPECT_EQ(End::kPageAborted, CameraRequestCancelForPageStop(Stop::kDeviceError));
 }
 
 TEST_F(CameraBrokerTest, RendererTeardownBeforeDocumentRetirement) {
@@ -436,7 +419,7 @@ TEST_F(CameraBrokerTest, RendererTeardownBeforeDocumentRetirement) {
   task_environment_.RunUntilIdle();
 
   EXPECT_EQ(std::vector{endpoint}, transport_->revocations);
-  EXPECT_EQ(std::vector{CameraEndReason::kDocumentEnded}, provider_->endings);
+  EXPECT_EQ(std::vector{CaptureEndReason::kDocumentEnded}, provider_->endings);
   EXPECT_EQ(1, ready_count_);
 }
 
@@ -453,7 +436,7 @@ TEST_F(CameraBrokerTest, DocumentRetirementBeforeRendererStop) {
   task_environment_.RunUntilIdle();
 
   EXPECT_EQ(std::vector{endpoint_}, transport_->revocations);
-  EXPECT_EQ(std::vector{CameraEndReason::kDocumentEnded}, provider_->endings);
+  EXPECT_EQ(std::vector{CaptureEndReason::kDocumentEnded}, provider_->endings);
   EXPECT_EQ(1, ready_count_);
 }
 
@@ -471,7 +454,7 @@ TEST_F(CameraBrokerTest, ViewCloseWinsOverLaterDocumentEnd) {
   task_environment_.RunUntilIdle();
 
   EXPECT_EQ(std::vector{endpoint_}, transport_->revocations);
-  EXPECT_EQ(std::vector{CameraEndReason::kViewClosed}, provider_->endings);
+  EXPECT_EQ(std::vector{CaptureEndReason::kViewClosed}, provider_->endings);
   EXPECT_EQ((std::vector<std::string>{"start", "end", "unbind"}),
             provider_->events);
 }
@@ -483,12 +466,12 @@ TEST_F(CameraBrokerTest, DeviceErrorIsNotASecondStartReply) {
   ASSERT_TRUE(transport_->registered);
   std::move(transport_->registered).Run(true);
   ASSERT_TRUE(ready_ && ready_->has_value());
-  EXPECT_FALSE(provider_->reply->Fail(CameraStartFailure::kBusy));
+  EXPECT_FALSE(provider_->reply->Fail(CaptureStartFailure::kBusy));
   broker_->DeviceError(endpoint_);
   broker_->PageStop(endpoint_);
   task_environment_.RunUntilIdle();
   EXPECT_EQ(std::vector{endpoint_}, transport_->revocations);
-  EXPECT_EQ(std::vector{CameraEndReason::kDeviceError}, provider_->endings);
+  EXPECT_EQ(std::vector{CaptureEndReason::kDeviceError}, provider_->endings);
   EXPECT_EQ(1, ready_count_);
 }
 

@@ -49,7 +49,7 @@ std::string EnumField(auto value) {
   return std::to_string(static_cast<unsigned>(value));
 }
 
-bool PackFormat(const CameraFormat& format, std::string* out) {
+bool PackFormat(const VideoStreamFormat& format, std::string* out) {
   return guest::PackFields(
       {std::to_string(format.frame.width), std::to_string(format.frame.height),
        EnumField(format.frame.pixel_format),
@@ -57,9 +57,9 @@ bool PackFormat(const CameraFormat& format, std::string* out) {
       out);
 }
 
-std::optional<CameraFormat> UnpackFormat(const std::string& field) {
+std::optional<VideoStreamFormat> UnpackFormat(const std::string& field) {
   std::vector<std::string> fields;
-  CameraFormat format{};
+  VideoStreamFormat format{};
   double rate = 0;
   if (!guest::UnpackFields(field, 4, &fields) ||
       !base::StringToInt(fields[0], &format.frame.width) ||
@@ -77,7 +77,7 @@ std::optional<CameraFormat> UnpackFormat(const std::string& field) {
   return format;
 }
 
-bool PackFormats(const std::vector<CameraFormat>& formats, std::string* out) {
+bool PackFormats(const std::vector<VideoStreamFormat>& formats, std::string* out) {
   std::vector<std::string> items;
   for (const auto& format : formats) {
     if (!PackFormat(format, &items.emplace_back())) {
@@ -87,12 +87,12 @@ bool PackFormats(const std::vector<CameraFormat>& formats, std::string* out) {
   return PackList(items, out);
 }
 
-std::optional<std::vector<CameraFormat>> UnpackFormats(const std::string& field) {
+std::optional<std::vector<VideoStreamFormat>> UnpackFormats(const std::string& field) {
   const auto items = UnpackList(field);
   if (!items) {
     return std::nullopt;
   }
-  std::vector<CameraFormat> formats;
+  std::vector<VideoStreamFormat> formats;
   for (const auto& item : *items) {
     auto format = UnpackFormat(item);
     if (!format) {
@@ -204,9 +204,9 @@ std::optional<CameraRequestEnd> UnpackCameraRequestEnd(
   std::vector<std::string> fields;
   const auto owner = UnpackCaptureControl(payload, 2, &fields);
   const auto outcome =
-      owner ? ParseEnum(fields[4], CameraRequestOutcome::kFailed) : std::nullopt;
+      owner ? ParseEnum(fields[4], CaptureRequestOutcome::kFailed) : std::nullopt;
   const auto reason =
-      owner ? ParseEnum(fields[5], CameraEndReason::kProtocolFault) : std::nullopt;
+      owner ? ParseEnum(fields[5], CaptureEndReason::kProtocolFault) : std::nullopt;
   if (!outcome || !reason) {
     return std::nullopt;
   }
@@ -241,7 +241,7 @@ std::optional<CameraStreamInfo> UnpackCameraStart(const std::string& payload) {
                           std::move(*formats), request_id};
 }
 
-bool PackCameraStarted(guest::Owner owner, const CameraStartSettings& settings,
+bool PackCameraStarted(guest::Owner owner, const VideoStartSettings& settings,
                        std::string* payload) {
   std::string format;
   return PackFormat(settings.actual_format, &format) &&
@@ -249,7 +249,7 @@ bool PackCameraStarted(guest::Owner owner, const CameraStartSettings& settings,
                             payload);
 }
 
-std::optional<std::pair<guest::Owner, CameraStartSettings>> UnpackCameraStarted(
+std::optional<std::pair<guest::Owner, VideoStartSettings>> UnpackCameraStarted(
     const std::string& payload) {
   std::vector<std::string> fields;
   const auto owner = UnpackCaptureControl(payload, 2, &fields);
@@ -258,20 +258,20 @@ std::optional<std::pair<guest::Owner, CameraStartSettings>> UnpackCameraStarted(
   if (!format || !base::StringToSizeT(fields[5], &capacity)) {
     return std::nullopt;
   }
-  return std::make_pair(*owner, CameraStartSettings{*format, capacity});
+  return std::make_pair(*owner, VideoStartSettings{*format, capacity});
 }
 
-bool PackCameraFail(guest::Owner owner, CameraStartFailure failure,
+bool PackCameraFail(guest::Owner owner, CaptureStartFailure failure,
                     std::string* payload) {
   return PackCaptureControl(owner, {EnumField(failure)}, payload);
 }
 
-std::optional<std::pair<guest::Owner, CameraStartFailure>> UnpackCameraFail(
+std::optional<std::pair<guest::Owner, CaptureStartFailure>> UnpackCameraFail(
     const std::string& payload) {
   std::vector<std::string> fields;
   const auto owner = UnpackCaptureControl(payload, 1, &fields);
   const auto failure =
-      owner ? ParseEnum(fields[4], CameraStartFailure::kError) : std::nullopt;
+      owner ? ParseEnum(fields[4], CaptureStartFailure::kError) : std::nullopt;
   if (!failure) {
     return std::nullopt;
   }
@@ -301,7 +301,7 @@ std::optional<CameraEnd> UnpackCameraEnd(const std::string& payload) {
   std::vector<std::string> fields;
   const auto owner = UnpackCaptureControl(payload, 1, &fields);
   const auto reason =
-      owner ? ParseEnum(fields[4], CameraEndReason::kProtocolFault) : std::nullopt;
+      owner ? ParseEnum(fields[4], CaptureEndReason::kProtocolFault) : std::nullopt;
   if (!reason) {
     return std::nullopt;
   }

@@ -63,11 +63,11 @@ class GuestCameraHost final : public CameraProvider {
 
   void OnCaptureRequest(const CameraRequestInfo& info,
                         std::shared_ptr<CameraConsent> consent) override;
-  void OnCaptureRequestEnded(uint64_t request_id, CameraRequestOutcome outcome,
-                             CameraEndReason reason) override;
+  void OnCaptureRequestEnded(uint64_t request_id, CaptureRequestOutcome outcome,
+                             CaptureEndReason reason) override;
   void OnStreamStart(const CameraStreamInfo& info,
-                     scoped_refptr<CameraStreamStart> reply) override;
-  void OnStreamEnded(uint64_t stream_id, CameraEndReason reason) override;
+                     scoped_refptr<VideoStreamStart> reply) override;
+  void OnStreamEnded(uint64_t stream_id, CaptureEndReason reason) override;
   void OnUnbound() override;
 
  private:
@@ -77,7 +77,7 @@ class GuestCameraHost final : public CameraProvider {
   };
   struct Stream {
     CameraStreamInfo info;
-    scoped_refptr<CameraStreamStart> reply;
+    scoped_refptr<VideoStreamStart> reply;
     size_t capacity = 0;  // Zero until the app has started the stream.
     uint64_t last_token = 0;
     base::TimeTicks last_capture;

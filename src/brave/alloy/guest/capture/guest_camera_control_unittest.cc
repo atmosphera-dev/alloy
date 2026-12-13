@@ -9,8 +9,8 @@ namespace alloy::capture {
 namespace {
 
 constexpr guest::Owner kOwner{2, 3, 4, 5};
-const CameraFormat kNv12{{160, 96, VideoPixelFormat::kNv12}, 10.0f};
-const CameraFormat kYuy2{{640, 480, VideoPixelFormat::kYuy2}, 29.97f};
+const VideoStreamFormat kNv12{{160, 96, VideoPixelFormat::kNv12}, 10.0f};
+const VideoStreamFormat kYuy2{{640, 480, VideoPixelFormat::kYuy2}, 29.97f};
 
 TEST(GuestCameraControlTest, CatalogRoundTripsAndRejectsDamage) {
   const std::vector<CameraCatalogEntry> catalog = {
@@ -55,18 +55,18 @@ TEST(GuestCameraControlTest, RequestConsentAndEndsRoundTrip) {
   EXPECT_TRUE(deny->second.empty());
 
   ASSERT_TRUE(PackCameraRequestEnd(
-      {kOwner, CameraRequestOutcome::kCancelled, CameraEndReason::kViewClosed},
+      {kOwner, CaptureRequestOutcome::kCancelled, CaptureEndReason::kViewClosed},
       &payload));
   const auto ended = UnpackCameraRequestEnd(payload);
   ASSERT_TRUE(ended);
-  EXPECT_EQ(CameraRequestOutcome::kCancelled, ended->outcome);
-  EXPECT_EQ(CameraEndReason::kViewClosed, ended->reason);
+  EXPECT_EQ(CaptureRequestOutcome::kCancelled, ended->outcome);
+  EXPECT_EQ(CaptureEndReason::kViewClosed, ended->reason);
   ASSERT_TRUE(PackCaptureControl(kOwner, {"4", "0"}, &payload));
   EXPECT_FALSE(UnpackCameraRequestEnd(payload));  // Unknown outcome.
 
-  ASSERT_TRUE(PackCameraEnd({kOwner, CameraEndReason::kProtocolFault}, &payload));
+  ASSERT_TRUE(PackCameraEnd({kOwner, CaptureEndReason::kProtocolFault}, &payload));
   ASSERT_TRUE(UnpackCameraEnd(payload));
-  EXPECT_EQ(CameraEndReason::kProtocolFault, UnpackCameraEnd(payload)->reason);
+  EXPECT_EQ(CaptureEndReason::kProtocolFault, UnpackCameraEnd(payload)->reason);
   ASSERT_TRUE(PackCaptureControl(kOwner, {"12"}, &payload));
   EXPECT_FALSE(UnpackCameraEnd(payload));  // Unknown reason.
 }
@@ -88,11 +88,11 @@ TEST(GuestCameraControlTest, StartAnswersAndMuteRoundTrip) {
   ASSERT_TRUE(PackCameraStarted(kOwner, {kYuy2, 4}, &payload));
   const auto started = UnpackCameraStarted(payload);
   ASSERT_TRUE(started);
-  EXPECT_EQ((CameraStartSettings{kYuy2, 4}), started->second);
+  EXPECT_EQ((VideoStartSettings{kYuy2, 4}), started->second);
 
-  ASSERT_TRUE(PackCameraFail(kOwner, CameraStartFailure::kNotFound, &payload));
+  ASSERT_TRUE(PackCameraFail(kOwner, CaptureStartFailure::kNotFound, &payload));
   ASSERT_TRUE(UnpackCameraFail(payload));
-  EXPECT_EQ(CameraStartFailure::kNotFound, UnpackCameraFail(payload)->second);
+  EXPECT_EQ(CaptureStartFailure::kNotFound, UnpackCameraFail(payload)->second);
 
   ASSERT_TRUE(PackCameraMute(kOwner, true, &payload));
   ASSERT_TRUE(UnpackCameraMute(payload));

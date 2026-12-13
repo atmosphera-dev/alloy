@@ -6,6 +6,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <vector>
+
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace alloy::capture {
@@ -145,6 +147,44 @@ TEST(VideoFramePoolTest, DropsAndCountsMutedSubmissionsWithoutHoldingCredit) {
 
   pool->Retire();
   EXPECT_FALSE(pool->SetMuted(true));
+}
+
+TEST(VideoFramePoolTest, DisplayFramesChangeSizeAndFormatPerFrame) {
+  EXPECT_FALSE(VideoFramePool::CreateForDisplay(kOwner, 1));
+  auto pool = VideoFramePool::CreateForDisplay(kOwner, 2);
+  ASSERT_TRUE(pool);
+  EXPECT_FALSE(pool->Acquire({0, 2, VideoPixelFormat::kArgb8888}));
+  const std::vector<uint8_t> small(4 * 2 * 4, 7);
+  auto first = pool->Acquire(kArgb);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(pool->WritePlane(first->credit, 0, small, 16, 16, 2));
+  ASSERT_EQ(VideoFramePool::SubmitResult::kAccepted, pool->Submit(first->credit));
+  EXPECT_EQ(small, std::vector<uint8_t>(pool->Read(first->credit).begin(),
+                                        pool->Read(first->credit).end()));
+  // A larger frame in another format while the first is still held.
+  constexpr VideoFrameFormat kLarge{64, 48, VideoPixelFormat::kNv12};
+  auto second = pool->Acquire(kLarge);
+  ASSERT_TRUE(second);
+  const std::vector<uint8_t> luma(64 * 48, 9), chroma(64 * 24, 5);
+  ASSERT_TRUE(pool->WritePlane(second->credit, 0, luma, 64, 64, 48));
+  ASSERT_TRUE(pool->WritePlane(second->credit, 1, chroma, 64, 64, 24));
+  ASSERT_EQ(VideoFramePool::SubmitResult::kAccepted,
+            pool->Submit(second->credit));
+  EXPECT_EQ(64u * 48 * 3 / 2, pool->Read(second->credit).size());
+  // Both slots are held: the next frame is dropped and counted.
+  EXPECT_FALSE(pool->Acquire(kArgb));
+  EXPECT_EQ(1u, pool->dropped());
+  // The first slot grows when reused for the larger frame; its old lease
+  // stays invalid.
+  ASSERT_TRUE(pool->Release(first->credit));
+  auto grown = pool->Acquire(kLarge);
+  ASSERT_TRUE(grown);
+  EXPECT_EQ(first->credit.slot, grown->credit.slot);
+  EXPECT_FALSE(pool->Release(first->credit));
+  ASSERT_TRUE(pool->WritePlane(grown->credit, 0, luma, 64, 64, 48));
+  ASSERT_TRUE(pool->WritePlane(grown->credit, 1, chroma, 64, 64, 24));
+  ASSERT_EQ(VideoFramePool::SubmitResult::kAccepted, pool->Submit(grown->credit));
+  EXPECT_TRUE(pool->DuplicateHandle(grown->credit).is_valid());
 }
 
 }  // namespace

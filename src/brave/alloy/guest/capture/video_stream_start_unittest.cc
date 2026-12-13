@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#include "brave/alloy/guest/capture/camera_stream_start.h"
+#include "brave/alloy/guest/capture/video_stream_start.h"
 
 #include <utility>
 #include <vector>
@@ -13,27 +13,28 @@
 namespace alloy::capture {
 namespace {
 
-constexpr CameraFormat kFirst{{640, 480, VideoPixelFormat::kArgb8888}, 30};
-constexpr CameraFormat kSecond{{320, 240, VideoPixelFormat::kNv12}, 15};
+constexpr VideoStreamFormat kFirst{{640, 480, VideoPixelFormat::kArgb8888}, 30};
+constexpr VideoStreamFormat kSecond{{320, 240, VideoPixelFormat::kNv12}, 15};
 
-class CameraStreamStartTest : public testing::Test {
+class VideoStreamStartTest : public testing::Test {
  protected:
-  scoped_refptr<CameraStreamStart> MakeStart() {
-    return base::MakeRefCounted<CameraStreamStart>(
-        kFirst,
+  scoped_refptr<VideoStreamStart> MakeStart(
+      std::optional<VideoStreamFormat> requested = kFirst) {
+    return base::MakeRefCounted<VideoStreamStart>(
+        requested,
         base::SequencedTaskRunner::GetCurrentDefault(),
-        base::BindOnce(&CameraStreamStartTest::Record, base::Unretained(this)));
+        base::BindOnce(&VideoStreamStartTest::Record, base::Unretained(this)));
   }
 
-  void Record(CameraStreamStart::Result result) {
+  void Record(VideoStreamStart::Result result) {
     results_.push_back(std::move(result));
   }
 
   base::test::SingleThreadTaskEnvironment tasks_;
-  std::vector<CameraStreamStart::Result> results_;
+  std::vector<VideoStreamStart::Result> results_;
 };
 
-TEST_F(CameraStreamStartTest, InvalidStartedDoesNotConsumeStart) {
+TEST_F(VideoStreamStartTest, InvalidStartedDoesNotConsumeStart) {
   auto stream = MakeStart();
   auto wrong_rate = kFirst;
   wrong_rate.frame_rate = 15;
@@ -47,18 +48,32 @@ TEST_F(CameraStreamStartTest, InvalidStartedDoesNotConsumeStart) {
 
   ASSERT_TRUE(stream->Started(kFirst, 8));
   EXPECT_FALSE(stream->Started(kFirst, 2));
-  EXPECT_FALSE(stream->Fail(CameraStartFailure::kBusy));
+  EXPECT_FALSE(stream->Fail(CaptureStartFailure::kBusy));
   EXPECT_TRUE(results_.empty());
   tasks_.RunUntilIdle();
   ASSERT_EQ(results_.size(), 1u);
   ASSERT_TRUE(results_[0].has_value());
-  EXPECT_EQ(results_[0].value(), (CameraStartSettings{kFirst, 8}));
+  EXPECT_EQ(results_[0].value(), (VideoStartSettings{kFirst, 8}));
 }
 
-TEST_F(CameraStreamStartTest, FailConsumesPendingStartAndPreservesReason) {
-  for (auto reason : {CameraStartFailure::kBusy, CameraStartFailure::kNotFound,
-                      CameraStartFailure::kNotAllowed,
-                      CameraStartFailure::kError}) {
+TEST_F(VideoStreamStartTest, DisplayStartAcceptsAnyValidFormatOnce) {
+  auto stream = MakeStart(std::nullopt);
+  EXPECT_FALSE(stream->Started({{0, 480, VideoPixelFormat::kArgb8888}, 30}, 2));
+  EXPECT_FALSE(stream->Started({{640, 480, VideoPixelFormat::kArgb8888}, 0}, 2));
+  EXPECT_FALSE(stream->Started(kSecond, 9));
+  tasks_.RunUntilIdle();
+  EXPECT_TRUE(results_.empty());
+  ASSERT_TRUE(stream->Started(kSecond, 4));
+  EXPECT_FALSE(stream->Started(kFirst, 4));
+  tasks_.RunUntilIdle();
+  ASSERT_EQ(1u, results_.size());
+  EXPECT_EQ((VideoStartSettings{kSecond, 4}), results_[0].value());
+}
+
+TEST_F(VideoStreamStartTest, FailConsumesPendingStartAndPreservesReason) {
+  for (auto reason : {CaptureStartFailure::kBusy, CaptureStartFailure::kNotFound,
+                      CaptureStartFailure::kNotAllowed,
+                      CaptureStartFailure::kError}) {
     auto stream = MakeStart();
     EXPECT_FALSE(stream->Started(kFirst, 0));
     ASSERT_TRUE(stream->Fail(reason));
@@ -73,12 +88,12 @@ TEST_F(CameraStreamStartTest, FailConsumesPendingStartAndPreservesReason) {
   }
 }
 
-TEST_F(CameraStreamStartTest, CancelRefusesLateAndQueuedAnswers) {
+TEST_F(VideoStreamStartTest, CancelRefusesLateAndQueuedAnswers) {
   auto pending = MakeStart();
   pending->Cancel();
   pending->Cancel();
   EXPECT_FALSE(pending->Started(kFirst, 2));
-  EXPECT_FALSE(pending->Fail(CameraStartFailure::kError));
+  EXPECT_FALSE(pending->Fail(CaptureStartFailure::kError));
 
   auto queued = MakeStart();
   ASSERT_TRUE(queued->Started(kFirst, 2));

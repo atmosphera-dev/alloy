@@ -41,10 +41,10 @@ namespace content {
 namespace {
 using alloy::capture::CameraBroker;
 using alloy::capture::CameraCatalogEntry;
-using alloy::capture::CameraEndReason;
+using alloy::capture::CaptureEndReason;
 using alloy::capture::CameraProvider;
-using alloy::capture::CameraStartFailure;
-using alloy::capture::CameraStartSettings;
+using alloy::capture::CaptureStartFailure;
+using alloy::capture::VideoStartSettings;
 using alloy::capture::CameraStreamInfo;
 using alloy::capture::CameraTransport;
 using alloy::capture::VideoFrameCredit;
@@ -295,7 +295,7 @@ class BrowserCameraTransport final : public CameraTransport {
 
   void Register(Endpoint endpoint,
                 const CameraStreamInfo& info,
-                CameraStartSettings settings,
+                VideoStartSettings settings,
                 base::OnceCallback<void(bool)> ready) override {
     const auto format =
         alloy::capture::ToChromiumCameraFormat(settings.actual_format);
@@ -376,13 +376,13 @@ class CameraView final : public WebContentsObserver,
       : WebContentsObserver(view), WebContentsUserData(*view) {}
 
   void OnDisconnected(CameraBroker::Endpoint endpoint) {
-    broker_->Retire(endpoint, CameraEndReason::kDisconnected);
+    broker_->Retire(endpoint, CaptureEndReason::kDisconnected);
   }
 
   void Close() {
     if (broker_) {
       transport_ = nullptr;
-      broker_->Unbind(CameraEndReason::kViewClosed);
+      broker_->Unbind(CaptureEndReason::kViewClosed);
       broker_.reset();
     }
     catalog_.clear();
@@ -501,15 +501,15 @@ alloy::capture::CaptureRelease AlloyCameraAdmission::Request(
                     ? CameraView::FromWebContents(view)
                     : nullptr;
   if (!state || !state->broker()) {
-    std::move(ready).Run(base::unexpected(CameraStartFailure::kNotAllowed), {});
+    std::move(ready).Run(base::unexpected(CaptureStartFailure::kNotAllowed), {});
     return {};
   }
   CameraBroker::RequestReady checked = base::BindOnce(
       [](WeakDocumentPtr document, CameraBroker::RequestReady ready,
-         base::expected<CameraBroker::Endpoint, CameraStartFailure> result,
+         base::expected<CameraBroker::Endpoint, CaptureStartFailure> result,
          std::string id) {
         if (!document.AsRenderFrameHostIfValid()) {
-          result = base::unexpected(CameraStartFailure::kNotAllowed);
+          result = base::unexpected(CaptureStartFailure::kNotAllowed);
         }
         std::move(ready).Run(std::move(result), std::move(id));
       },

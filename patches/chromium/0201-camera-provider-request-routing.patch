@@ -52,7 +52,7 @@ index e8fd984..2c90429 100644
 +      std::unique_ptr<MediaStreamRequest> request,
 +      std::shared_ptr<const AlloyCameraAdmission> admission,
 +      std::vector<alloy::capture::CameraCatalogEntry> catalog,
-+      base::expected<base::UnguessableToken, alloy::capture::CameraStartFailure>
++      base::expected<base::UnguessableToken, alloy::capture::CaptureStartFailure>
 +          endpoint,
 +      std::string device_id);
    void RequestAlloyMicrophoneAccess(
@@ -109,11 +109,11 @@ index e8fd984..2c90429 100644
 +    std::unique_ptr<MediaStreamRequest> request,
 +    std::shared_ptr<const AlloyCameraAdmission> admission,
 +    std::vector<alloy::capture::CameraCatalogEntry> catalog,
-+    base::expected<base::UnguessableToken, alloy::capture::CameraStartFailure>
++    base::expected<base::UnguessableToken, alloy::capture::CaptureStartFailure>
 +        endpoint,
 +    std::string device_id) {
 +  using Result = blink::mojom::MediaStreamRequestResult;
-+  using Failure = alloy::capture::CameraStartFailure;
++  using Failure = alloy::capture::CaptureStartFailure;
 +  CHECK_CURRENTLY_ON(BrowserThread::UI);
 +  auto* frame = admission->GetLiveFrame();
 +  blink::mojom::StreamDevicesSet devices;

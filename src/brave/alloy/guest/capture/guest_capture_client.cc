@@ -73,7 +73,7 @@ class Client final : public guest::ExtensionSink,
   };
   struct CameraStream {
     CameraStreamInfo info;
-    scoped_refptr<CameraStreamStart> start;
+    scoped_refptr<VideoStreamStart> start;
     std::unique_ptr<VideoFramePool> pool;  // Set once the app started it.
   };
 
@@ -334,7 +334,7 @@ class Client final : public guest::ExtensionSink,
     if (camera_streams_.contains(id)) {
       return;
     }
-    auto start = base::MakeRefCounted<CameraStreamStart>(
+    auto start = base::MakeRefCounted<VideoStreamStart>(
         info.requested_format, runner_,
         base::BindOnce(&Client::OnCameraStartAnswer, weak_from_this(), info.owner));
     camera_streams_.emplace(id, CameraStream{info, start, nullptr});
@@ -342,11 +342,11 @@ class Client final : public guest::ExtensionSink,
   }
 
   static void OnCameraStartAnswer(std::weak_ptr<Client> weak, Owner owner,
-                                  CameraStreamStart::Result result) {
+                                  VideoStreamStart::Result result) {
     if (auto self = weak.lock()) self->CameraStartAnswer(owner, std::move(result));
   }
 
-  void CameraStartAnswer(Owner owner, CameraStreamStart::Result result) {
+  void CameraStartAnswer(Owner owner, VideoStreamStart::Result result) {
     auto* stream = FindCamera(owner);
     if (retired_ || !stream || stream->pool) {
       return;
@@ -361,7 +361,7 @@ class Client final : public guest::ExtensionSink,
         endpoint_.call(Feature::kCapture, kCameraStarted, std::move(payload), {});
         return;
       }
-      result = base::unexpected(CameraStartFailure::kError);
+      result = base::unexpected(CaptureStartFailure::kError);
     }
     if (PackCameraFail(owner, result.error(), &payload)) {
       endpoint_.call(Feature::kCapture, kCameraFail, std::move(payload), {});
@@ -374,7 +374,7 @@ class Client final : public guest::ExtensionSink,
                ? &found->second : nullptr;
   }
 
-  void CameraEnded(Owner owner, CameraEndReason reason) {
+  void CameraEnded(Owner owner, CaptureEndReason reason) {
     if (!FindCamera(owner)) {
       return;
     }
@@ -382,7 +382,7 @@ class Client final : public guest::ExtensionSink,
   }
 
   // The app sees each stream end once, from the guest or from disconnection.
-  void EndCamera(CameraStream stream, CameraEndReason reason) {
+  void EndCamera(CameraStream stream, CaptureEndReason reason) {
     if (stream.start) stream.start->Cancel();
     if (stream.pool) stream.pool->Retire();
     camera_->OnStreamEnded(stream.info.owner.generation, reason);
@@ -399,7 +399,7 @@ class Client final : public guest::ExtensionSink,
     camera_requests_.clear();
     while (!camera_streams_.empty()) {
       EndCamera(std::move(camera_streams_.extract(camera_streams_.begin()).mapped()),
-                CameraEndReason::kUnbound);
+                CaptureEndReason::kUnbound);
     }
     camera_->OnUnbound();
   }
@@ -486,13 +486,13 @@ class Client final : public guest::ExtensionSink,
       // 2A (o): without the guest, the app side ends from its own state.
       for (auto& [id, request] : camera_requests_) {
         if (auto consent = request.second.lock()) consent->Cancel();
-        camera_->OnCaptureRequestEnded(id, CameraRequestOutcome::kCancelled,
-                                       CameraEndReason::kDisconnected);
+        camera_->OnCaptureRequestEnded(id, CaptureRequestOutcome::kCancelled,
+                                       CaptureEndReason::kDisconnected);
       }
       camera_requests_.clear();
       while (!camera_streams_.empty()) {
         EndCamera(std::move(camera_streams_.extract(camera_streams_.begin()).mapped()),
-                  CameraEndReason::kDisconnected);
+                  CaptureEndReason::kDisconnected);
       }
       if (!std::exchange(camera_unbound_, true)) camera_->OnUnbound();
     }

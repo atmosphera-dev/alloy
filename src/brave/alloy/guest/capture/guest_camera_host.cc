@@ -93,8 +93,8 @@ bool GuestCameraHost::Consent(const std::string& payload) {
 }
 
 void GuestCameraHost::OnCaptureRequestEnded(uint64_t request_id,
-                                            CameraRequestOutcome outcome,
-                                            CameraEndReason reason) {
+                                            CaptureRequestOutcome outcome,
+                                            CaptureEndReason reason) {
   const auto found = requests_.find(request_id);
   if (found == requests_.end()) {
     return;
@@ -111,11 +111,11 @@ void GuestCameraHost::OnCaptureRequestEnded(uint64_t request_id,
 }
 
 void GuestCameraHost::OnStreamStart(const CameraStreamInfo& info,
-                                    scoped_refptr<CameraStreamStart> reply) {
+                                    scoped_refptr<VideoStreamStart> reply) {
   std::string payload;
   if (!PackCameraStart(info, &payload) ||
       !event_(kCameraStart, std::move(payload))) {
-    reply->Fail(CameraStartFailure::kError);
+    reply->Fail(CaptureStartFailure::kError);
     return;
   }
   streams_.insert_or_assign(info.owner.generation, Stream{info, std::move(reply)});
@@ -130,7 +130,7 @@ bool GuestCameraHost::Started(const std::string& payload) {
   auto reply = std::move(stream->reply);
   if (!reply->Started(started->second.actual_format, started->second.capacity)) {
     // The app's own start already validated this; keep the start exactly once.
-    reply->Fail(CameraStartFailure::kError);
+    reply->Fail(CaptureStartFailure::kError);
     return false;
   }
   stream->capacity = started->second.capacity;
@@ -168,7 +168,7 @@ void GuestCameraHost::Frame(const std::string& payload, base::ScopedFD fd,
       notice->credit.token <= stream->last_token ||
       *captured < stream->last_capture ||
       !std::ranges::contains(stream->info.formats, notice->format,
-                             &CameraFormat::frame) ||
+                             &VideoStreamFormat::frame) ||
       !PackCameraCredit(notice->credit, &credit)) {
     std::move(receipt).Run(false, {});
     return;
@@ -191,7 +191,7 @@ void GuestCameraHost::Frame(const std::string& payload, base::ScopedFD fd,
                std::move(mapping), std::move(receipt), std::move(credit))});
 }
 
-void GuestCameraHost::OnStreamEnded(uint64_t stream_id, CameraEndReason reason) {
+void GuestCameraHost::OnStreamEnded(uint64_t stream_id, CaptureEndReason reason) {
   const auto found = streams_.find(stream_id);
   if (found == streams_.end()) {
     return;

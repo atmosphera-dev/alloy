@@ -15,42 +15,19 @@
 #include "base/memory/weak_ptr.h"
 #include "base/sequence_checker.h"
 #include "base/unguessable_token.h"
-#include "brave/alloy/guest/capture/camera_stream_start.h"
+#include "brave/alloy/guest/capture/video_stream_start.h"
+#include "brave/alloy/guest/capture/capture_outcomes.h"
 #include "brave/alloy/guest/capture/capture_release.h"
 #include "brave/alloy/guest/capture/capture_view_owner.h"
 
 namespace alloy::capture {
 
-enum class CameraEndReason {
-  kPageAborted,
-  kTrackStopped,
-  kDocumentEnded,
-  kRevoked,
-  kDeviceRemoved,
-  kUnbound,
-  kViewClosed,
-  kDisconnected,
-  kStartFailed,
-  kDeviceError,
-  kReconfigure,
-  kProtocolFault,
-};
-
-enum class CameraRequestOutcome { kAdmitted, kDenied, kCancelled, kFailed };
-
-// How a renderer-side stop ends a camera stream. Without a page reason the
-// renderer side went away (crash, kill, lost pipe), so its document ended.
-// A page stop before the stream is live abandons the pending start.
-CameraEndReason CameraEndForPageStop(CaptureStopReason reason, bool live);
-// The same for a request that is still waiting for consent.
-CameraEndReason CameraRequestCancelForPageStop(CaptureStopReason reason);
-
 struct CameraStreamInfo {
   guest::Owner owner;
   std::string device;
-  CameraFormat requested_format;
+  VideoStreamFormat requested_format;
   // Frozen on admission; catalog updates don't alter an admitted stream.
-  std::vector<CameraFormat> formats;
+  std::vector<VideoStreamFormat> formats;
   uint64_t request_id = 0;
 };
 
@@ -85,11 +62,11 @@ class CameraProvider {
   virtual void OnCaptureRequest(const CameraRequestInfo& info,
                                 std::shared_ptr<CameraConsent> consent) = 0;
   virtual void OnCaptureRequestEnded(uint64_t request_id,
-                                     CameraRequestOutcome outcome,
-                                     CameraEndReason cancel_reason) = 0;
+                                     CaptureRequestOutcome outcome,
+                                     CaptureEndReason cancel_reason) = 0;
   virtual void OnStreamStart(const CameraStreamInfo& info,
-                             scoped_refptr<CameraStreamStart> reply) = 0;
-  virtual void OnStreamEnded(uint64_t stream_id, CameraEndReason reason) = 0;
+                             scoped_refptr<VideoStreamStart> reply) = 0;
+  virtual void OnStreamEnded(uint64_t stream_id, CaptureEndReason reason) = 0;
   virtual void OnUnbound() = 0;
 };
 
@@ -101,7 +78,7 @@ class CameraTransport {
   virtual ~CameraTransport() = default;
   virtual void Register(Endpoint endpoint,
                         const CameraStreamInfo& info,
-                        CameraStartSettings settings,
+                        VideoStartSettings settings,
                         base::OnceCallback<void(bool)> ready) = 0;
   virtual void Revoke(Endpoint endpoint) = 0;
 };
@@ -113,9 +90,9 @@ class CameraBroker {
  public:
   using Endpoint = CameraTransport::Endpoint;
   using Ready = base::OnceCallback<
-      void(base::expected<Endpoint, CameraStartFailure>)>;
+      void(base::expected<Endpoint, CaptureStartFailure>)>;
   using RequestReady = base::OnceCallback<void(
-      base::expected<Endpoint, CameraStartFailure>, std::string)>;
+      base::expected<Endpoint, CaptureStartFailure>, std::string)>;
 
   CameraBroker(std::shared_ptr<CameraProvider> provider,
                std::unique_ptr<CameraTransport> transport,
@@ -137,8 +114,8 @@ class CameraBroker {
                  CameraStreamInfo info, Ready ready);
   void PageStop(Endpoint endpoint,
                 CaptureStopReason reason = CaptureStopReason::kUnspecified);
-  void Retire(Endpoint endpoint, CameraEndReason reason);
-  void Unbind(CameraEndReason reason = CameraEndReason::kUnbound);
+  void Retire(Endpoint endpoint, CaptureEndReason reason);
+  void Unbind(CaptureEndReason reason = CaptureEndReason::kUnbound);
   void DeviceError(Endpoint endpoint);
 
  private:
@@ -148,21 +125,21 @@ class CameraBroker {
     std::weak_ptr<CameraConsent> consent;
     std::vector<CameraStreamInfo> candidates;
     RequestReady ready;
-    CameraRequestOutcome outcome = CameraRequestOutcome::kCancelled;
-    CameraEndReason cancel_reason = CameraEndReason::kDocumentEnded;
+    CaptureRequestOutcome outcome = CaptureRequestOutcome::kCancelled;
+    CaptureEndReason cancel_reason = CaptureEndReason::kDocumentEnded;
   };
   enum class Stage { kPending, kRegistering, kLive };
   struct Stream {
     CameraStreamInfo info;
-    scoped_refptr<CameraStreamStart> reply;
+    scoped_refptr<VideoStreamStart> reply;
     Ready ready;
     guest::ViewReferee::Ticket ticket;
     Stage stage = Stage::kPending;
-    CameraEndReason end_reason = CameraEndReason::kDocumentEnded;
-    CameraStartFailure failure = CameraStartFailure::kError;
+    CaptureEndReason end_reason = CaptureEndReason::kDocumentEnded;
+    CaptureStartFailure failure = CaptureStartFailure::kError;
   };
 
-  void OnStartAnswer(Endpoint endpoint, CameraStreamStart::Result result);
+  void OnStartAnswer(Endpoint endpoint, VideoStreamStart::Result result);
   void OnConsent(Endpoint endpoint, std::optional<std::string> id);
   void OnRequestEnded(Endpoint endpoint);
   void StartEndpoint(Endpoint endpoint,
@@ -170,13 +147,13 @@ class CameraBroker {
                      CameraStreamInfo info, Ready ready);
   void OnRegistered(Endpoint endpoint, bool registered);
   void End(Endpoint endpoint,
-           CameraEndReason reason,
-           CameraStartFailure failure = CameraStartFailure::kError);
+           CaptureEndReason reason,
+           CaptureStartFailure failure = CaptureStartFailure::kError);
   void OnTicketEnded(Endpoint endpoint);
   void ForgetDocument(CaptureViewOwner::Document document);
   void RetireMatchingStreams(
       base::FunctionRef<bool(const CameraStreamInfo&)> matches,
-      CameraEndReason reason);
+      CaptureEndReason reason);
 
   const scoped_refptr<base::SequencedTaskRunner> runner_;
   std::shared_ptr<CameraProvider> provider_;

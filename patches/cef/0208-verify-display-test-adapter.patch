@@ -1,0 +1,25 @@
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -121,6 +121,7 @@
+   # Phase 2A integration fixture; replaced by public binders in phase 2B.
+   alloy_enable_microphone_test_adapter = false
+   alloy_enable_camera_test_adapter = false
++  alloy_enable_display_test_adapter = false
+ }
+ 
+ buildflag_header("alloy_microphone_test_buildflags") {
+@@ -548,6 +549,14 @@
+     deps += [
+       "//brave/alloy/guest/capture",
+       "//content/public/browser",
++      "//ui/gfx",
++    ]
++  }
++  if (is_linux && alloy_enable_display_test_adapter) {
++    sources += [ "libcef/browser/test/alloy_display_test_adapter.cc" ]
++    deps += [
++      "//brave/alloy/guest/capture",
++      "//content/public/browser",
+       "//ui/gfx",
+     ]
+   }

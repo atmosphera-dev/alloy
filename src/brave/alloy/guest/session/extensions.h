@@ -116,7 +116,18 @@ struct ExtensionEndpoint {
   // One capture call paired with one FD; |operation| must be a capture resource.
   std::function<bool(std::string, std::string, base::ScopedFD,
                      ExtensionCompletion)> capture_resource = {};
+  // A sink that has finished frees its view's slot for |feature|, so the
+  // view can be attached again (DetachExtensionSink).
+  std::function<void(Feature, const ExtensionSink*)> detach = {};
 };
+
+// The session's attached sinks, by view and feature.
+using ExtensionSinks =
+    std::map<std::pair<uint64_t, Feature>, std::shared_ptr<ExtensionSink>>;
+// Frees |view|'s slot for |feature| only when |sink| is the attached one, so
+// a finished binding can't detach a later one. True when it detached.
+bool DetachExtensionSink(ExtensionSinks& sinks, uint64_t view, Feature feature,
+                         const ExtensionSink* sink);
 
 struct ExtensionRequest {
   Feature feature = Feature::kStream;

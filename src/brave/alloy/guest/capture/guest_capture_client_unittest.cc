@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/capture/guest_capture_client.h"
 
+#include <algorithm>
+#include <functional>
 #include <utility>
 
 #include "base/test/bind.h"
@@ -75,6 +77,9 @@ class GuestMicrophoneClientTest : public testing::Test {
     };
     endpoint.call = [this](Feature feature, std::string operation, std::string payload,
                           guest::ExtensionCompletion completion) {
+      if (session_closing) {
+        return false;
+      }
       calls.push_back({feature, std::move(operation), std::move(payload),
                        std::move(completion)});
       return true;
@@ -105,6 +110,12 @@ class GuestMicrophoneClientTest : public testing::Test {
       ++mapped;
       mapped_reply = std::move(completion);
       return true;
+    };
+    endpoint.detach = [this](Feature feature, const guest::ExtensionSink* view) {
+      EXPECT_EQ(Feature::kCapture, feature);
+      EXPECT_EQ(sink.get(), view);
+      ++detached;
+      on_detach();
     };
     return endpoint;
   }
@@ -180,6 +191,10 @@ class GuestMicrophoneClientTest : public testing::Test {
   std::vector<std::string> frame_operations;
   int mapped = 0;
   bool ready = false;
+  // The endpoint refuses every call (the session is closing).
+  bool session_closing = false;
+  int detached = 0;
+  std::function<void()> on_detach = [] {};
 };
 
 TEST_F(GuestMicrophoneClientTest, ClockCatalogAndRingPrecedeSamples) {
@@ -994,6 +1009,213 @@ TEST_F(GuestDisplayClientTest, ViewCloseEndsRequestsAndStreamsAsViewClosed) {
   EXPECT_EQ((std::vector<std::string>{"start", "request", "ended",
                                       "request-ended", "end", "unbound"}),
             display->events);
+}
+
+
+// Clarification 8: a guest bind refused after the binder returned ends the
+// binding DISCONNECTED at once, exactly once; the guest drops what it had
+// bound, and the view's slot is freed (before the kinds' OnUnbound) once it
+// answered. One case per refusal cause the session can produce.
+class GuestRefusedBindTest : public GuestMicrophoneClientTest {
+ protected:
+  // Binds microphone, camera and display; the guest answers the clock.
+  void StartBind(ProviderResult clock_result, std::string clock) {
+    GuestCaptureProviders providers;
+    providers.microphone = provider;
+    providers.microphones = {{"tone", "Tone", 1}};
+    providers.camera = camera;
+    providers.cameras = {{"cam", "Camera", "", {kCameraFormat}}};
+    providers.display = display;
+    providers.ended = [this](CaptureEndReason reason) { ended.push_back(reason); };
+    on_detach = [this] { unbounds_at_detach = Unbounds(); };
+    ASSERT_TRUE(BindGuestCapture(
+        MakeEndpoint(), tasks.GetMainThreadTaskRunner(), std::move(providers),
+        [this](bool ok, std::shared_ptr<GuestCaptureFeed> f) {
+          answers.push_back(ok);
+          feed = std::move(f);
+        }));
+    ASSERT_EQ(1u, calls.size());
+    session_closing = close_after_clock;
+    calls.front().completion(clock_result, 1000, std::move(clock));
+    tasks.RunUntilIdle();
+  }
+  // The guest answers the latest binding call, which must be |operation|.
+  void AnswerLast(std::string_view operation, ProviderResult result) {
+    ASSERT_EQ(operation, calls.back().operation);
+    auto completion = std::move(calls.back().completion);
+    completion(result, 0, {});
+    tasks.RunUntilIdle();
+  }
+  int Unbounds() const {
+    int count = 0;
+    for (const auto* events : {&provider->events, &camera->events, &display->events}) {
+      count += std::count(events->begin(), events->end(), "unbound");
+    }
+    return count;
+  }
+  // The refusal: the bind is answered false at once, the binding learns
+  // DISCONNECTED, the guest is asked to drop what it bound; the kinds'
+  // OnUnbound wait for its answer, and the slot is freed before them.
+  void ExpectRefusedThenReleased() {
+    EXPECT_EQ(std::vector<bool>{false}, answers);
+    EXPECT_FALSE(feed);
+    EXPECT_EQ(std::vector{CaptureEndReason::kDisconnected}, ended);
+    EXPECT_EQ(0, Unbounds());
+    EXPECT_EQ(0, detached);
+    AnswerLast(kCaptureUnbind, ProviderResult::kOk);
+    EXPECT_EQ(1, detached);
+    EXPECT_EQ(0, unbounds_at_detach);
+    EXPECT_EQ(3, Unbounds());
+    ExpectNothingMore();
+  }
+  // Exactly once: later events, endings and answers change nothing.
+  void ExpectNothingMore() {
+    const size_t sent = calls.size();
+    std::string request;
+    ASSERT_TRUE(PackDeviceRequest(MicrophoneRequest(), &request));
+    sink->Event(kOuter, kDeviceRequest, std::move(request));
+    sink->ViewEnded(guest::ViewEnd::kClosed);
+    sink->Retire();
+    tasks.RunUntilIdle();
+    EXPECT_EQ(std::vector{CaptureEndReason::kDisconnected}, ended);
+    EXPECT_EQ(3, Unbounds());
+    EXPECT_EQ(1, detached);
+    EXPECT_EQ(sent, calls.size());
+    EXPECT_EQ(1u, answers.size());
+  }
+  static DeviceRequestInfo MicrophoneRequest() {
+    DeviceRequestInfo info;
+    info.owner = kOwner;
+    info.origin = "https://example.test";
+    info.main_frame = info.user_gesture = true;
+    info.microphones = {"tone"};
+    return info;
+  }
+
+  std::shared_ptr<CameraProviderFake> camera =
+      std::make_shared<CameraProviderFake>();
+  std::shared_ptr<DisplayProviderFake> display =
+      std::make_shared<DisplayProviderFake>();
+  std::vector<CaptureEndReason> ended;
+  std::vector<bool> answers;
+  int unbounds_at_detach = -1;
+  // The session starts closing once the clock went out.
+  bool close_after_clock = false;
+};
+
+TEST_F(GuestRefusedBindTest, MalformedClockAnswer) {
+  StartBind(ProviderResult::kOk, "garbage");
+  ASSERT_EQ(2u, calls.size());
+  ExpectRefusedThenReleased();
+}
+
+TEST_F(GuestRefusedBindTest, RefusedClock) {
+  StartBind(ProviderResult::kFailed, "");
+  ASSERT_EQ(2u, calls.size());
+  ExpectRefusedThenReleased();
+}
+
+TEST_F(GuestRefusedBindTest, RefusedMicrophoneCatalog) {
+  StartBind(ProviderResult::kOk, "1000");
+  AnswerLast(kMicrophoneCatalog, ProviderResult::kFailed);
+  ExpectRefusedThenReleased();
+}
+
+// A request that arrived while the bind was still in progress ends first.
+TEST_F(GuestRefusedBindTest, RefusedCameraCatalogEndsAnEarlyRequest) {
+  StartBind(ProviderResult::kOk, "1000");
+  AnswerLast(kMicrophoneCatalog, ProviderResult::kOk);
+  std::string request;
+  ASSERT_TRUE(PackDeviceRequest(MicrophoneRequest(), &request));
+  sink->Event(kOuter, kDeviceRequest, std::move(request));
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(provider->consent);
+  AnswerLast(kCameraCatalog, ProviderResult::kFailed);
+  EXPECT_EQ((std::vector<std::string>{"request", "request-ended"}), provider->events);
+  EXPECT_FALSE(provider->consent->Allow({"tone", ""}));
+  ExpectRefusedThenReleased();
+  EXPECT_EQ((std::vector<std::string>{"request", "request-ended", "unbound"}),
+            provider->events);
+}
+
+TEST_F(GuestRefusedBindTest, RefusedDisplayBind) {
+  StartBind(ProviderResult::kOk, "1000");
+  AnswerLast(kMicrophoneCatalog, ProviderResult::kOk);
+  AnswerLast(kCameraCatalog, ProviderResult::kOk);
+  AnswerLast(kDisplayBind, ProviderResult::kFailed);
+  ExpectRefusedThenReleased();
+}
+
+// The session closes mid-bind: no call can be sent, so nothing more can
+// come from the guest, and the binding ends and frees the slot at once.
+TEST_F(GuestRefusedBindTest, SessionClosingMidBind) {
+  close_after_clock = true;
+  StartBind(ProviderResult::kOk, "1000");
+  EXPECT_EQ(1u, calls.size());  // Only the clock went out.
+  EXPECT_EQ(std::vector<bool>{false}, answers);
+  EXPECT_EQ(std::vector{CaptureEndReason::kDisconnected}, ended);
+  EXPECT_EQ(1, detached);
+  EXPECT_EQ(0, unbounds_at_detach);
+  EXPECT_EQ(3, Unbounds());
+  ExpectNothingMore();
+}
+
+// The clock can't be sent: the binder returns null, nothing reaches the
+// providers, and the view's slot is freed at once (the binder-null case,
+// not a refusal).
+TEST_F(GuestRefusedBindTest, UnsentClockReturnsNullAndFreesTheSlot) {
+  session_closing = true;
+  on_detach = [this] { unbounds_at_detach = Unbounds(); };
+  EXPECT_FALSE(BindGuestCapture(
+      MakeEndpoint(), tasks.GetMainThreadTaskRunner(),
+      {provider, {{"tone", "Tone", 1}}, camera, {}, display,
+       [this](CaptureEndReason reason) { ended.push_back(reason); }},
+      [this](bool ok, std::shared_ptr<GuestCaptureFeed>) { answers.push_back(ok); }));
+  sink->ViewEnded(guest::ViewEnd::kClosed);
+  tasks.RunUntilIdle();
+  EXPECT_EQ(1, detached);
+  EXPECT_EQ(0, Unbounds());
+  EXPECT_TRUE(ended.empty());
+  EXPECT_TRUE(answers.empty());
+}
+
+// The view goes away before the guest answered the refusal's unbind.
+TEST_F(GuestRefusedBindTest, ViewEndingBeforeTheAnswerReleases) {
+  StartBind(ProviderResult::kOk, "1000");
+  AnswerLast(kMicrophoneCatalog, ProviderResult::kFailed);
+  EXPECT_EQ(0, Unbounds());
+  auto answer = std::move(calls.back().completion);
+  sink->ViewEnded(guest::ViewEnd::kClosed);
+  tasks.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureEndReason::kDisconnected}, ended);
+  EXPECT_EQ(1, detached);
+  EXPECT_EQ(3, Unbounds());
+  answer(ProviderResult::kCancelled, 0, {});
+  tasks.RunUntilIdle();
+  ExpectNothingMore();
+}
+
+// The app's Unbind(): the guest's "-unbound" events end the kinds, but their
+// OnUnbound waits for the guest's answer, after the slot was freed; a kind
+// whose "-unbound" didn't come ends with the answer.
+TEST_F(GuestRefusedBindTest, AppUnbindFreesTheSlotBeforeOnUnbound) {
+  StartBind(ProviderResult::kOk, "1000");
+  AnswerLast(kMicrophoneCatalog, ProviderResult::kOk);
+  AnswerLast(kCameraCatalog, ProviderResult::kOk);
+  AnswerLast(kDisplayBind, ProviderResult::kOk);
+  ASSERT_EQ(std::vector<bool>{true}, answers);
+  feed->Unbind();
+  ASSERT_EQ(kCaptureUnbind, calls.back().operation);
+  sink->Event(kOuter, kMicrophoneUnbound, {});
+  sink->Event(kOuter, kCameraUnbound, {});
+  tasks.RunUntilIdle();
+  EXPECT_EQ(0, Unbounds());
+  EXPECT_EQ(0, detached);
+  AnswerLast(kCaptureUnbind, ProviderResult::kOk);
+  EXPECT_EQ(1, detached);
+  EXPECT_EQ(0, unbounds_at_detach);
+  EXPECT_EQ(3, Unbounds());
+  EXPECT_TRUE(ended.empty());
 }
 
 }  // namespace

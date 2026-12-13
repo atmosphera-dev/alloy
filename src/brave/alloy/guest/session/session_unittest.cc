@@ -608,6 +608,36 @@ TEST(GuestExtensions, SettledReplyFollowsTheCallsScope) {
   EXPECT_EQ(ProviderResult::kOk,
             SettleExtensionReply(document, ProviderResult::kOk, true, true));
 }
+// Clarification 8: a finished capture binding frees its view's slot, and
+// only its own; another view's or feature's sink stays.
+TEST(GuestExtensions, OnlyTheAttachedSinkDetachesItsSlot) {
+  class Sink final : public ExtensionSink {
+   public:
+    void Event(Owner, std::string, std::string) override {}
+    void Resource(stream::Resource) override {}
+    void OwnerChanged(Owner) override {}
+    void ViewRetired(uint64_t) override {}
+    void Retire() override {}
+    void Wait() override {}
+  };
+  auto old_binding = std::make_shared<Sink>();
+  auto binding = std::make_shared<Sink>();
+  auto other_view = std::make_shared<Sink>();
+  auto media = std::make_shared<Sink>();
+  ExtensionSinks sinks;
+  sinks[{1, Feature::kCapture}] = binding;
+  sinks[{2, Feature::kCapture}] = other_view;
+  sinks[{1, Feature::kMedia}] = media;
+  EXPECT_FALSE(DetachExtensionSink(sinks, 1, Feature::kCapture, old_binding.get()));
+  EXPECT_FALSE(DetachExtensionSink(sinks, 1, Feature::kCapture, nullptr));
+  EXPECT_FALSE(DetachExtensionSink(sinks, 3, Feature::kCapture, binding.get()));
+  EXPECT_EQ(3u, sinks.size());
+  EXPECT_TRUE(DetachExtensionSink(sinks, 1, Feature::kCapture, binding.get()));
+  EXPECT_FALSE(sinks.contains({1, Feature::kCapture}));
+  EXPECT_EQ(other_view, (sinks[{2, Feature::kCapture}]));
+  EXPECT_EQ(media, (sinks[{1, Feature::kMedia}]));
+  EXPECT_FALSE(DetachExtensionSink(sinks, 1, Feature::kCapture, binding.get()));
+}
 TEST(GuestProviders, ReceiptBearingOperationsExcludeOrdinaryProviderCalls) {
   EXPECT_TRUE(HasInteractionReceipt(Feature::kStream, "input"));
   EXPECT_TRUE(HasInteractionReceipt(Feature::kStream, kGuardedInputOperation));

@@ -640,6 +640,9 @@ class BindingCore : public base::RefCountedThreadSafe<BindingCore> {
         released_(std::move(released)) {}
 
   Backend& backend() const { return *backend_; }
+  // Any thread: the final OnUnbound ran (or is running); the binding's
+  // later calls do nothing (Clarification 8).
+  bool ended() const { return ended_.load(); }
 
   void DeviceRequest(const capture::DeviceRequestInfo& info,
                      std::shared_ptr<capture::DeviceConsent> consent) {
@@ -714,6 +717,7 @@ class BindingCore : public base::RefCountedThreadSafe<BindingCore> {
   void MaybeUnbound() {
     if (const auto reason = gate_.Take()) {
       // Last (v3 section 1, row 4); then Alloy releases the provider.
+      ended_.store(true);
       auto provider = std::move(provider_);
       provider->OnUnbound(capture::ToPublicEndReason(*reason));
       if (released_) {
@@ -726,6 +730,7 @@ class BindingCore : public base::RefCountedThreadSafe<BindingCore> {
   const scoped_refptr<Backend> backend_;
   base::OnceClosure released_;
   capture::UnboundGate gate_{kBoundKinds};
+  std::atomic<bool> ended_{false};
 };
 
 // The internal providers of one binding, one per kind (each kind reports its
@@ -1123,14 +1128,14 @@ class BindingImpl final : public AlloyCaptureBinding {
       : core_(std::move(core)) {}
 
   void Unbind() override {
-    if (!unbound_.exchange(true)) {
+    if (!unbound_.exchange(true) && !core_->ended()) {
       core_->backend().Unbind(base::BindOnce(&BindingCore::AppUnbound, core_));
     }
   }
   bool SetDevices(
       alloy_capture_kind_t kind,
       const std::vector<CefRefPtr<AlloyCaptureDevice>>& devices) override {
-    if (unbound_.load()) {
+    if (!Live()) {
       return false;
     }
     std::vector<capture::PublicDevice> frozen;
@@ -1160,12 +1165,12 @@ class BindingImpl final : public AlloyCaptureBinding {
     return false;
   }
   void RevokeGrants(uint64_t document_id, uint32_t kinds_mask) override {
-    if (!unbound_.load() && capture::IsValidCaptureKinds(kinds_mask)) {
+    if (Live() && capture::IsValidCaptureKinds(kinds_mask)) {
       core_->backend().RevokeGrants(document_id, kinds_mask);
     }
   }
   void SetPlayoutReference(CefRefPtr<AlloyPlayoutReference> reference) override {
-    if (!unbound_.load()) {
+    if (Live()) {
       // The only AlloyPlayoutReference is the library's (source=library).
       core_->backend().SetPlayoutReference(
           static_cast<PlayoutReferenceImpl*>(reference.get()));
@@ -1173,6 +1178,9 @@ class BindingImpl final : public AlloyCaptureBinding {
   }
 
  private:
+  // Neither the app's Unbind() nor the binding's final OnUnbound yet.
+  bool Live() const { return !unbound_.load() && !core_->ended(); }
+
   const scoped_refptr<BindingCore> core_;
   std::atomic<bool> unbound_{false};
   IMPLEMENT_REFCOUNTING(BindingImpl);

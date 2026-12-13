@@ -428,6 +428,12 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
         command.completion = std::move(completion);
         command.capture_resource = std::move(resource);
         return core->Enqueue(std::move(command), "ACTIVE");
+      },
+      [weak, view](Feature feature, const ExtensionSink* sink) {
+        auto core = weak.lock();
+        if (!core) return;
+        std::lock_guard guard(core->mutex);
+        DetachExtensionSink(core->sinks, view, feature, sink);
       }
     };
   }
@@ -599,7 +605,7 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
   std::deque<Command> commands;
   std::map<uint64_t, NavigationRequests> navigations;
   std::map<uint64_t, Owner> extension_owners;
-  std::map<std::pair<uint64_t, Feature>, std::shared_ptr<ExtensionSink>> sinks;
+  ExtensionSinks sinks;
   std::vector<std::shared_ptr<ExtensionSink>> retired_sinks;
   std::map<Feature, std::shared_ptr<ExtensionClientState>> client_states;
   std::map<uint64_t, std::shared_ptr<ViewReferee>> referees;

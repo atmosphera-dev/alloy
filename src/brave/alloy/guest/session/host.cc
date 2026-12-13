@@ -225,8 +225,11 @@ class NativeView final : public CefClient,
                          *web_contents(), capture_binding_, revoke->document,
                          revoke->kinds);
     } else if (operation == capture::kCaptureUnbind && payload.empty()) {
-      UnbindCapture();
-      ok = true;
+      // Answered after every bound kind's "-unbound" event (Clarification 8).
+      UnbindCapture(base::BindOnce(
+          [](ProviderReply reply) { reply(ProviderResult::kOk, {}); },
+          std::move(reply)));
+      return;
     } else if (operation == capture::kCameraCatalog) {
       ok = BindCamera(payload);
     } else if (operation == capture::kCameraStarted && camera_ && !closing_) {
@@ -652,12 +655,15 @@ class NativeView final : public CefClient,
  private:
   bool CaptureEvent(std::string operation, std::string payload) {
     std::string packed;
-    if (closing_ || !PackExtension({Feature::kCapture, 0, std::move(operation),
-                                    std::move(payload)}, &packed)) {
-      return false;
+    const bool sent =
+        !closing_ && PackExtension({Feature::kCapture, 0, operation,
+                                    std::move(payload)}, &packed);
+    if (sent) {
+      emit_({Message::kExtensionEvent, {}, 0, owner_, std::move(packed)});
     }
-    emit_({Message::kExtensionEvent, {}, 0, owner_, std::move(packed)});
-    return true;
+    // A kind's "-unbound" comes before the answer to the unbind it ends.
+    unbind_answers_.Unbound(operation);
+    return sent;
   }
   // The microphone and camera hosts share one request forwarder: a request
   // that combines kinds is asked of the app once.
@@ -810,9 +816,20 @@ class NativeView final : public CefClient,
   }
   // The app's Unbind() (v3 section 2, row 2): every kind unbinds, and each
   // kind's host sends its own "-unbound" event once its endings were sent.
-  // A later catalog or display bind starts a new binding.
-  void UnbindCapture() {
-    if (!capture_broker_ || closing_ || !web_contents()) return;
+  // A later catalog or display bind starts a new binding. |answer| runs once
+  // every kind bound here sent its "-unbound" event.
+  void UnbindCapture(base::OnceClosure answer) {
+    if (!capture_broker_ || closing_ || !web_contents()) {
+      std::move(answer).Run();
+      return;
+    }
+    std::set<std::string, std::less<>> unbound;
+    if (capture_provider_ && !capture_binding_.is_empty()) {
+      unbound.insert(capture::kMicrophoneUnbound);
+    }
+    if (camera_) unbound.insert(capture::kCameraUnbound);
+    if (display_) unbound.insert(capture::kDisplayUnbound);
+    unbind_answers_.Add(std::move(unbound), std::move(answer));
     content::UnbindAlloyCapture(*web_contents(), capture_binding_);
     capture_binding_ = {};
     capture_provider_.reset();
@@ -820,6 +837,7 @@ class NativeView final : public CefClient,
     display_.reset();
   }
   void CloseCapture() {
+    unbind_answers_.Flush();
     if (capture_broker_) capture_broker_->Close();
     capture_broker_.reset();
     capture_provider_.reset();
@@ -907,6 +925,8 @@ class NativeView final : public CefClient,
   std::shared_ptr<capture::GuestCameraHost> camera_;
   std::shared_ptr<capture::GuestDeviceRequests> device_requests_;
   std::shared_ptr<capture::GuestDisplayHost> display_;
+  // The app's unbinds, answered after their kinds' "-unbound" events.
+  capture::CaptureUnbindAnswers unbind_answers_;
   std::unique_ptr<accessibility::Connector> accessibility_;
   media::Host media_;
   const CreatePopup create_popup_;

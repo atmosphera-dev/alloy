@@ -51,7 +51,11 @@ class Client final : public guest::ExtensionSink,
                        std::move(text), std::move(catalogs));
           }
         })) {
-      Retire();
+      // The binder returns null: nothing reaches the providers, and the
+      // view's slot is free again.
+      retired_ = true;
+      released_ = true;
+      Detach();
       return false;
     }
     return true;
@@ -68,7 +72,11 @@ class Client final : public guest::ExtensionSink,
   // everything VIEW_CLOSED, a lost connection DISCONNECTED. The first wins.
   void ViewEnded(guest::ViewEnd end) override {
     if (!retired_.exchange(true)) {
-      Post(&Client::OnRetired, ViewEndReason(end));
+      Post(&Client::OnViewGone, ViewEndReason(end));
+    } else {
+      // A refused binding was waiting for the guest's answer; the view is
+      // gone, so no event of the binding can follow.
+      Post(&Client::Released);
     }
   }
   void Wait() override {}  // The app sequence may be closing this view itself.
@@ -123,7 +131,7 @@ class Client final : public guest::ExtensionSink,
       clock_ = mapping_.Observe(sent, guest_receive, guest_send, received);
     }
     if (!clock_) {
-      Ready(false);
+      Refused();
       return;
     }
     SendCatalogs(std::move(catalogs), true);
@@ -132,8 +140,15 @@ class Client final : public guest::ExtensionSink,
   // Ordered on the call lane; ready reports whether every catalog was taken.
   void SendCatalogs(std::vector<std::pair<std::string, std::string>> catalogs,
                     bool ok) {
-    if (!ok || catalogs.empty() || retired_) {
-      Ready(ok);
+    if (retired_) {
+      return;  // The view's ending already answered the bind.
+    }
+    if (!ok) {
+      Refused();
+      return;
+    }
+    if (catalogs.empty()) {
+      Ready(true);
       return;
     }
     auto [operation, payload] = std::move(catalogs.front());
@@ -146,7 +161,7 @@ class Client final : public guest::ExtensionSink,
                        status == ProviderResult::kOk);
           }
         })) {
-      Ready(false);
+      Refused();
     }
   }
 
@@ -156,6 +171,75 @@ class Client final : public guest::ExtensionSink,
       ready(ok && !retired_,
             ok && !retired_ ? shared_from_this()
                                                      : nullptr);
+    }
+  }
+
+  // Clarification 8: the guest refused the bind after the binder returned
+  // (a refused catalog or display bind, a malformed clock answer, or a
+  // session that closes mid-bind). The binding ends DISCONNECTED at once,
+  // exactly once; the guest drops whatever it had bound, and the view's
+  // slot is free once it answered.
+  void Refused() {
+    if (retired_.exchange(true)) {
+      return;
+    }
+    const bool sent = SendUnbind();
+    OnRetired(CaptureEndReason::kDisconnected);
+    if (!sent) {
+      Released();  // The session is closing; nothing more comes.
+    }
+  }
+
+  // The unbind goes in order with the binding's calls; its answer comes
+  // after every bound kind's "-unbound" event.
+  bool SendUnbind() {
+    return endpoint_.call(
+        Feature::kCapture, kCaptureUnbind, {},
+        [weak = weak_from_this()](ProviderResult, uint64_t, std::string) {
+          if (auto self = weak.lock()) {
+            self->Post(&Client::UnbindAnswered);
+          }
+        });
+  }
+
+  // The guest is done with the binding: a kind that didn't report its
+  // "-unbound" ends here, then the view's slot is freed.
+  void UnbindAnswered() {
+    if (provider_) MicrophoneUnbound();
+    if (camera_) CameraUnbound();
+    if (display_) DisplayUnbound();
+    Released();
+  }
+
+  // No event of this binding can follow: the guest answered its unbind or
+  // the view is gone. The view's capture slot is freed first, then each
+  // kind's OnUnbound runs, so the binding's final OnUnbound lets the app
+  // bind the view again.
+  void Released() {
+    if (std::exchange(released_, true)) {
+      return;
+    }
+    Detach();
+    auto unbounds = std::move(deferred_unbounds_);
+    deferred_unbounds_.clear();
+    for (auto& unbound : unbounds) {
+      unbound();
+    }
+  }
+
+  void Detach() {
+    if (endpoint_.detach) {
+      endpoint_.detach(Feature::kCapture, this);
+    }
+  }
+
+  // A kind's OnUnbound waits for Released.
+  template <typename KindProvider>
+  void KindUnbound(const std::shared_ptr<KindProvider>& provider) {
+    if (released_) {
+      provider->OnUnbound();
+    } else {
+      deferred_unbounds_.push_back([provider] { provider->OnUnbound(); });
     }
   }
 
@@ -361,7 +445,7 @@ class Client final : public guest::ExtensionSink,
           std::move(microphone_streams_.extract(microphone_streams_.begin()).mapped()),
           CaptureEndReason::kUnbound);
     }
-    provider_->OnUnbound();
+    KindUnbound(provider_);
   }
 
   // ---- Camera part. Provider callbacks run on this sequence only.
@@ -447,7 +531,7 @@ class Client final : public guest::ExtensionSink,
       EndCamera(std::move(camera_streams_.extract(camera_streams_.begin()).mapped()),
                 CaptureEndReason::kUnbound);
     }
-    camera_->OnUnbound();
+    KindUnbound(camera_);
   }
 
   // ---- Display part. Provider callbacks run on this sequence only.
@@ -691,7 +775,7 @@ class Client final : public guest::ExtensionSink,
       EndDisplay(std::move(display_streams_.extract(display_streams_.begin()).mapped()),
                  CaptureEndReason::kUnbound);
     }
-    display_->OnUnbound();
+    KindUnbound(display_);
   }
 
   // The front of a camera or display video stream; IDs don't collide.
@@ -979,7 +1063,8 @@ class Client final : public guest::ExtensionSink,
 
   void Unbind() override {
     if (!retired_ && !unbinding_.exchange(true)) {
-      endpoint_.call(Feature::kCapture, kCaptureUnbind, {}, {});
+      // Unsent only while the session closes: the view's ending follows.
+      SendUnbind();
       EndFronts();
     }
   }
@@ -1007,6 +1092,12 @@ class Client final : public guest::ExtensionSink,
                                           : CaptureEndReason::kDisconnected;
   }
 
+  // The view retired: the session already dropped its sink.
+  void OnViewGone(CaptureEndReason reason) {
+    Released();
+    OnRetired(reason);
+  }
+
   void OnRetired(CaptureEndReason reason) {
     // The binding learns the cause before any kind's ending or OnUnbound.
     if (ended_) ended_(reason);
@@ -1025,14 +1116,14 @@ class Client final : public guest::ExtensionSink,
             std::move(microphone_streams_.extract(microphone_streams_.begin()).mapped()),
             reason);
       }
-      if (!std::exchange(microphone_unbound_, true)) provider_->OnUnbound();
+      if (!std::exchange(microphone_unbound_, true)) KindUnbound(provider_);
     }
     if (camera_) {
       while (!camera_streams_.empty()) {
         EndCamera(std::move(camera_streams_.extract(camera_streams_.begin()).mapped()),
                   reason);
       }
-      if (!std::exchange(camera_unbound_, true)) camera_->OnUnbound();
+      if (!std::exchange(camera_unbound_, true)) KindUnbound(camera_);
     }
     if (display_) {
       for (auto& [id, request] : display_requests_) {
@@ -1045,7 +1136,7 @@ class Client final : public guest::ExtensionSink,
         EndDisplay(std::move(display_streams_.extract(display_streams_.begin()).mapped()),
                    reason);
       }
-      if (!std::exchange(display_unbound_, true)) display_->OnUnbound();
+      if (!std::exchange(display_unbound_, true)) KindUnbound(display_);
     }
     Ready(false);
   }
@@ -1060,6 +1151,10 @@ class Client final : public guest::ExtensionSink,
   std::atomic<bool> retired_{false};
   // The app's Unbind() was sent: the binding sends nothing more.
   std::atomic<bool> unbinding_{false};
+  // The view's slot was freed (Released); the kinds' OnUnbound calls wait
+  // for it.
+  bool released_ = false;
+  std::vector<std::function<void()>> deferred_unbounds_;
   guest::media::ClockMapping mapping_;
   std::optional<guest::media::ClockSample> clock_;
   struct DeviceRequestState {

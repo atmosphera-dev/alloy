@@ -121,6 +121,49 @@ bool IsCaptureEndEvent(std::string_view operation) {
          operation == kDisplayUnbound;
 }
 
+struct CaptureUnbindAnswers::Pending {
+  std::set<std::string, std::less<>> unbound;
+  base::OnceClosure answer;
+};
+
+CaptureUnbindAnswers::CaptureUnbindAnswers() = default;
+CaptureUnbindAnswers::~CaptureUnbindAnswers() = default;
+
+void CaptureUnbindAnswers::Add(std::set<std::string, std::less<>> unbound,
+                               base::OnceClosure answer) {
+  pending_.push_back({std::move(unbound), std::move(answer)});
+  AnswerReady();
+}
+
+void CaptureUnbindAnswers::Unbound(std::string_view operation) {
+  for (auto& pending : pending_) {
+    if (const auto found = pending.unbound.find(operation);
+        found != pending.unbound.end()) {
+      pending.unbound.erase(found);
+      break;
+    }
+  }
+  AnswerReady();
+}
+
+void CaptureUnbindAnswers::Flush() {
+  for (auto& pending : pending_) {
+    pending.unbound.clear();
+  }
+  AnswerReady();
+}
+
+void CaptureUnbindAnswers::AnswerReady() {
+  // An answer may add another unbind; take each from the front first.
+  while (!pending_.empty() && pending_.front().unbound.empty()) {
+    auto answer = std::move(pending_.front().answer);
+    pending_.pop_front();
+    if (answer) {
+      std::move(answer).Run();
+    }
+  }
+}
+
 bool PackCaptureRevoke(const CaptureRevoke& revoke, std::string* payload) {
   return revoke.document && IsValidCaptureKinds(revoke.kinds) &&
          guest::PackFields({std::to_string(revoke.document),

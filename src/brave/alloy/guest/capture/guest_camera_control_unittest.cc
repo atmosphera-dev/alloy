@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/capture/guest_camera_control.h"
 
+#include "base/functional/bind.h"
 #include "brave/alloy/guest/capture/guest_display_control.h"
 #include "brave/alloy/guest/capture/guest_microphone_control.h"
 #include "brave/alloy/guest/session/extensions.h"
@@ -169,6 +170,40 @@ TEST(GuestCaptureControlTest, BindingCallsAreTheViewScopedOnes) {
         guest::kCameraFrameOperation, guest::kMicrophoneRingOperation}) {
     EXPECT_FALSE(guest::IsViewScopedCall(Feature::kCapture, operation)) << operation;
   }
+}
+
+// Clarification 8: the guest answers an unbind only after the "-unbound"
+// event of every kind it had bound, and keeps the unbinds' order.
+TEST(GuestCaptureControlTest, UnbindIsAnsweredAfterItsKindsUnbound) {
+  CaptureUnbindAnswers answers;
+  std::vector<std::string> log;
+  auto answer = [&log](std::string name) {
+    return base::BindOnce([](std::vector<std::string>* log,
+                             std::string name) { log->push_back(name); },
+                          &log, std::move(name));
+  };
+  // Nothing bound: answered at once.
+  answers.Add({}, answer("empty"));
+  EXPECT_EQ(std::vector<std::string>{"empty"}, log);
+  answers.Add({kMicrophoneUnbound, kCameraUnbound}, answer("first"));
+  answers.Add({kMicrophoneUnbound}, answer("second"));
+  answers.Add({}, answer("third"));  // Waits for the earlier ones.
+  answers.Unbound(kDisplayUnbound);  // Not awaited: ignored.
+  answers.Unbound(kDeviceRequestEnded);
+  answers.Unbound(kMicrophoneUnbound);  // Counts for "first".
+  EXPECT_EQ(std::vector<std::string>{"empty"}, log);
+  answers.Unbound(kCameraUnbound);
+  EXPECT_EQ((std::vector<std::string>{"empty", "first"}), log);
+  answers.Unbound(kMicrophoneUnbound);
+  EXPECT_EQ((std::vector<std::string>{"empty", "first", "second", "third"}), log);
+  // The view closes: pending unbinds are answered, in order.
+  answers.Add({kDisplayUnbound}, answer("fourth"));
+  answers.Add({}, answer("fifth"));
+  EXPECT_EQ(4u, log.size());
+  answers.Flush();
+  EXPECT_EQ((std::vector<std::string>{"empty", "first", "second", "third",
+                                      "fourth", "fifth"}),
+            log);
 }
 
 TEST(GuestCaptureControlTest, RevokeRoundTripsOnlyAValidDocumentAndKinds) {

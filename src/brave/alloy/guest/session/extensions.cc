@@ -47,6 +47,13 @@ bool ParseSigned(const std::string& text, int64_t* value) {
   auto parsed = std::from_chars(text.data(), text.data() + text.size(), *value);
   return parsed.ec == std::errc() && parsed.ptr == text.data() + text.size();
 }
+bool DetachExtensionSink(ExtensionSinks& sinks, uint64_t view, Feature feature,
+                         const ExtensionSink* sink) {
+  const auto found = sinks.find({view, feature});
+  if (!sink || found == sinks.end() || found->second.get() != sink) return false;
+  sinks.erase(found);
+  return true;
+}
 ViewEnd ViewEndForCancelReason(std::string_view reason) {
   // Only a lost guest connection is a disconnect; every other cancel is the
   // view (or its session) closing.

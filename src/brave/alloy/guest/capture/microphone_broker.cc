@@ -28,6 +28,14 @@ CaptureEndReason AudioRecordingEndReason(CaptureStopReason recorded,
                               live);
 }
 
+AudioStreamAccounting TakeAudioStreamAccounting(
+    const MicrophoneTransport& transport,
+    base::UnguessableToken endpoint,
+    const AudioPacketizer* packetizer) {
+  return {transport.Accounting(endpoint),
+          packetizer ? packetizer->pending_gap() : MicrophonePacketGap()};
+}
+
 MicrophoneBroker::MicrophoneBroker(
     std::shared_ptr<CaptureViewOwner> owner,
     std::unique_ptr<MicrophoneTransport> transport)
@@ -479,11 +487,11 @@ void MicrophoneBroker::OnTicketEnded(Endpoint endpoint) {
                                                 stream.failure));
   }
   const auto id = stream.info.owner.generation;
-  // Read before the transport forgets the endpoint.
-  stream.provider->OnAudioStreamAccounting(
-      id, stream.end_reason, transport_->Accounting(endpoint),
-      stream.packetizer ? stream.packetizer->pending_gap()
-                        : MicrophonePacketGap());
+  const auto accounting = TakeAudioStreamAccounting(*transport_, endpoint,
+                                                    stream.packetizer.get());
+  stream.provider->OnAudioStreamAccounting(id, stream.end_reason,
+                                           accounting.ingress,
+                                           accounting.app_pending);
   runner_->PostTask(
       FROM_HERE,
       base::BindOnce(

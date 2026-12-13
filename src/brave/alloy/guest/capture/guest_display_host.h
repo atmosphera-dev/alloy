@@ -79,6 +79,7 @@ class GuestDisplayHost final : public DisplayProvider {
                           scoped_refptr<AudioStreamStart> reply) override;
   void OnRefreshRequested(uint64_t stream_id) override;
   void OnAudioStreamAccounting(uint64_t stream_id,
+                               CaptureEndReason reason,
                                MicrophoneIngressAccounting ingress,
                                MicrophonePacketGap app_pending) override;
   void OnStreamEnded(uint64_t stream_id, CaptureEndReason reason) override;
@@ -98,9 +99,7 @@ class GuestDisplayHost final : public DisplayProvider {
     // Audio streams.
     scoped_refptr<AudioStreamStart> audio_reply;
     std::unique_ptr<GuestMicrophoneReader> ring;
-    MicrophoneIngressAccounting ingress;
   };
-  void SendTerminal(Stream& stream, CaptureEndReason reason);
   Stream* Find(const guest::Owner& owner);
   Stream* FindLive(const std::string& payload);
 

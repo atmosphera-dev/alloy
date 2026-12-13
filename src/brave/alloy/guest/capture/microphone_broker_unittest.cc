@@ -207,6 +207,32 @@ class MicrophoneBrokerTest : public testing::Test {
   std::string catalog_id;
 };
 
+// Note 3: one accounting rule for every audio kind.
+TEST(AudioStreamAccountingTest, TakesIngressAndThePacketizersPendingLoss) {
+  class Accounted final : public MicrophoneTransport {
+   public:
+    void Register(base::UnguessableToken, int, size_t, RecordingEvents,
+                  base::OnceCallback<void(bool)>) override {}
+    bool Push(base::UnguessableToken, MicrophonePacket) override { return false; }
+    size_t FreeSlots(base::UnguessableToken) const override { return 0; }
+    MicrophoneIngressAccounting Accounting(base::UnguessableToken) const override {
+      return {4, true};
+    }
+    void Revoke(base::UnguessableToken) override {}
+  } transport;
+  AudioPacketizer packetizer(1);
+  const float pcm[960] = {};
+  std::vector<MicrophonePacket> packets;
+  ASSERT_EQ(AudioWriteResult::kFull,
+            packetizer.Write(pcm, 960, base::TimeTicks::Now(), 0, 0, &packets));
+  const auto endpoint = base::UnguessableToken::Create();
+  auto accounting = TakeAudioStreamAccounting(transport, endpoint, &packetizer);
+  EXPECT_EQ(4u, accounting.ingress.dropped_packets);
+  EXPECT_EQ(1u, accounting.app_pending.count);
+  accounting = TakeAudioStreamAccounting(transport, endpoint, nullptr);
+  EXPECT_EQ(0u, accounting.app_pending.count);
+}
+
 TEST(MicrophoneRecordingEndTest, OnlyALostServiceIsADeviceError) {
   EXPECT_EQ(CaptureStopReason::kDeviceError,
             MicrophoneRecordingEndReason(MicrophoneRecordingEnd::kServiceLost));

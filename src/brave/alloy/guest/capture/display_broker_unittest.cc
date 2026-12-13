@@ -69,6 +69,7 @@ class TestProvider final : public DisplayProvider {
   }
   void OnUnbound() override { events.push_back("unbound"); }
   void OnAudioStreamAccounting(uint64_t id,
+                               CaptureEndReason reason,
                                MicrophoneIngressAccounting ingress,
                                MicrophonePacketGap app_pending) override {
     events.push_back("audio-accounting");
@@ -606,9 +607,10 @@ TEST_F(DisplayAudioBrokerTest, AppLossWithoutAFollowingPacketIsAccountedAtTheEnd
   const std::vector<float> pcm(2 * 960, 0.5f);
   ASSERT_EQ(AudioWriteResult::kFull, Write(provider_->audio_id, pcm, 960));
   ASSERT_TRUE(broker_->EndStream(provider_->audio_id));
+  // Note 3: taken as the stream retires, like the microphone's.
+  ASSERT_FALSE(provider_->events.empty());
+  EXPECT_EQ("audio-accounting", provider_->events.back());
   task_environment_.RunUntilIdle();
-  ASSERT_GE(provider_->events.size(), 2u);
-  EXPECT_EQ("audio-accounting", provider_->events[provider_->events.size() - 2]);
   EXPECT_EQ("end", provider_->events.back());
   ASSERT_EQ(1u, provider_->accounted_pending.size());
   EXPECT_EQ(1u, provider_->accounted_pending[0].count);

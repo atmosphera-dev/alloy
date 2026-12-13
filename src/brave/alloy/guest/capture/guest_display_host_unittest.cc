@@ -339,8 +339,11 @@ TEST_F(GuestDisplayHostTest, AudioEndHandsOverOneTerminalRecord) {
     // Committed, never read: a packet and a gap with no packet after it.
     ASSERT_TRUE(ring_->Write(Pcm(0.2f, 20)));
     ring_->CommitGap({base::Milliseconds(5), 1});
-    host_.OnAudioStreamAccounting(kAudio.generation, {3, false}, {});
-    EXPECT_TRUE(terminals_.empty());
+    // Note 3: the record is taken as the stream retires; loss the app
+    // commits afterwards doesn't count.
+    host_.OnAudioStreamAccounting(kAudio.generation, reason, {3, false}, {});
+    ASSERT_EQ(1u, terminals_.size());
+    ring_->CommitGap({base::Milliseconds(5), 1});
     host_.OnStreamEnded(kAudio.generation, reason);
     ASSERT_EQ(1u, terminals_.size());
     const auto& record = terminals_[0];

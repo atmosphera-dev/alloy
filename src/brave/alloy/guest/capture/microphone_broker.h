@@ -106,6 +106,19 @@ class MicrophoneTransport {
   virtual void SetMuted(base::UnguessableToken endpoint, bool muted) {}
 };
 
+// An audio stream's end accounting (2A (j), (n), (o)): the ingress results
+// the browser observed and the app's loss that no packet carried. Every
+// audio kind takes it synchronously as the stream retires, before its
+// transport forgets the endpoint and before the posted OnStreamEnded.
+struct AudioStreamAccounting {
+  MicrophoneIngressAccounting ingress;
+  MicrophonePacketGap app_pending;
+};
+AudioStreamAccounting TakeAudioStreamAccounting(
+    const MicrophoneTransport& transport,
+    base::UnguessableToken endpoint,
+    const AudioPacketizer* packetizer);
+
 // One per view. Only the view's native adapter may mint or retire documents.
 // Document retirement must be driven by exact browser-document lifetime, not
 // main-frame state or picture generations. Requests are the view's

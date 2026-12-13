@@ -97,10 +97,12 @@ class DisplayProvider {
   virtual void OnAudioStreamStart(const DisplayStreamInfo& info,
                                   scoped_refptr<AudioStreamStart> reply) = 0;
   virtual void OnRefreshRequested(uint64_t stream_id) = 0;
-  // Internal end accounting of a display audio stream (2A (j), (n)), just
-  // before its OnStreamEnded: the ingress results the browser observed, and
-  // the app's loss that no packet carried. Not app-facing.
+  // Internal end accounting of a display audio stream (2A (j), (n), (o)),
+  // as the microphone's: synchronously as the stream retires, before the
+  // posted OnStreamEnded. Not app-facing; it must not call back into the
+  // broker.
   virtual void OnAudioStreamAccounting(uint64_t stream_id,
+                                       CaptureEndReason reason,
                                        MicrophoneIngressAccounting ingress,
                                        MicrophonePacketGap app_pending) {}
   virtual void OnStreamEnded(uint64_t stream_id, CaptureEndReason reason) = 0;

@@ -248,25 +248,25 @@ void GuestDisplayHost::OnRefreshRequested(uint64_t stream_id) {
   }
 }
 
+// 2A (k), (o): the terminal record is taken as the stream retires. A clean
+// stop drains what the app committed by now; a closed or disconnected view
+// counts only what was received. The app commits its own loss to the ring's
+// watermark (decision k), so only the ingress results matter here.
 void GuestDisplayHost::OnAudioStreamAccounting(
     uint64_t stream_id,
+    CaptureEndReason reason,
     MicrophoneIngressAccounting ingress,
     MicrophonePacketGap app_pending) {
-  // The app commits its own loss to the ring's watermark (decision k), so
-  // only the ingress results matter here.
-  if (const auto found = streams_.find(stream_id); found != streams_.end()) {
-    found->second.ingress = ingress;
-  }
-}
-
-// 2A (k): a clean stop drains what the app committed by now; a closed or
-// disconnected view counts only what was received.
-void GuestDisplayHost::SendTerminal(Stream& stream, CaptureEndReason reason) {
-  if (!stream.ring || !sinks_.terminal) {
+  const auto found = streams_.find(stream_id);
+  if (found == streams_.end() || !found->second.ring) {
     return;
   }
-  sinks_.terminal(AudioStreamTerminal(stream.info.owner, *stream.ring,
-                                      stream.ingress, reason, *clock_));
+  // Late packets of a retired stream only release their own credit.
+  const auto ring = std::move(found->second.ring);
+  if (sinks_.terminal) {
+    sinks_.terminal(AudioStreamTerminal(found->second.info.owner, *ring,
+                                        ingress, reason, *clock_));
+  }
 }
 
 void GuestDisplayHost::OnStreamEnded(uint64_t stream_id,
@@ -276,7 +276,6 @@ void GuestDisplayHost::OnStreamEnded(uint64_t stream_id,
     return;
   }
   const auto owner = found->second.info.owner;
-  SendTerminal(found->second, reason);
   streams_.erase(found);
   std::string payload;
   if (PackCameraEnd({owner, reason}, &payload)) {

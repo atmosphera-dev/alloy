@@ -441,8 +441,8 @@ class CameraView final : public WebContentsObserver,
     auto* requests = GetOrCreateAlloyDeviceRequests(*web_contents());
     for (const auto& device : removed) {
       requests->RemoveCamera(device);
-      broker_->RemoveDevice(device);
     }
+    broker_->CatalogReplaced(removed);
     return true;
   }
 
@@ -473,6 +473,8 @@ class CameraView final : public WebContentsObserver,
     GetOrCreateAlloyDeviceRequests(*web_contents())
         ->SetCamera(broker_->GetWeakPtr());
     catalog_ = std::move(catalog);
+    // The binding's first catalog is accepted too (decision (f)).
+    broker_->CatalogReplaced({});
     return true;
   }
 

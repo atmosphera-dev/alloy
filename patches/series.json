@@ -1377,6 +1377,11 @@
       "patch": "chromium/0216-display-constraints-adapt.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0218-alloy-request-fields.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

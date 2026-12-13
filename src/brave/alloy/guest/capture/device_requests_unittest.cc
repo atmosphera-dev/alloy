@@ -145,9 +145,11 @@ class DeviceRequestsTest : public testing::Test {
     return {{microphone_id_}, {{{}, "cam", kFormat, {kFormat}}}};
   }
 
-  DeviceRequests::Releases Request(DeviceRequests::Candidates candidates) {
+  DeviceRequests::Releases Request(DeviceRequests::Candidates candidates,
+                                   RequestedDevices requested = {}) {
     DeviceRequestInfo info;
     info.origin = "https://example.test";
+    info.requested = std::move(requested);
     auto releases = requests_.Request(
         document_, std::move(info), std::move(candidates),
         base::BindLambdaForTesting([this](Result result) {
@@ -206,6 +208,33 @@ TEST(DeviceSelectionTest, GrantsEveryRequestedKindOrNone) {
   EXPECT_TRUE(IsValidDeviceSelection(mics, {}, {"mic", ""}));
   EXPECT_FALSE(IsValidDeviceSelection(mics, {}, {"mic", "cam"}));
   EXPECT_FALSE(IsValidDeviceSelection({}, {}, {"", ""}));
+}
+
+// Decision (f): every eligible catalog microphone, in Blink's order; the
+// whole catalog when Blink lists none.
+TEST(MicrophoneCandidatesTest, EligibleCatalogDevicesElseTheWholeCatalog) {
+  const std::vector<std::string> catalog{"a", "b", "c"};
+  EXPECT_EQ((std::vector<std::string>{"c", "a"}),
+            MicrophoneCandidates(catalog, std::vector<std::string>{"c", "x", "a"}));
+  EXPECT_EQ(catalog, MicrophoneCandidates(catalog, {}));
+  EXPECT_TRUE(MicrophoneCandidates({}, {}).empty());
+  EXPECT_TRUE(
+      MicrophoneCandidates(catalog, std::vector<std::string>{"x"}).empty());
+}
+
+// Decision (f): only the asked kinds report requested devices, microphones
+// as the app's IDs.
+TEST(ScopeRequestedDevicesTest, OnlyAskedKindsWithTheAppsIds) {
+  const RequestedDevices requested{{"m1", "gone"}, true, {"c"}, true};
+  const auto app_id = [](const std::string& id) {
+    return id == "m1" ? std::string("app-mic") : std::string();
+  };
+  EXPECT_EQ((RequestedDevices{{"app-mic"}, true, {}, false}),
+            ScopeRequestedDevices(requested, true, false, app_id));
+  EXPECT_EQ((RequestedDevices{{}, false, {"c"}, true}),
+            ScopeRequestedDevices(requested, false, true, app_id));
+  EXPECT_EQ((RequestedDevices{{"app-mic"}, true, {"c"}, true}),
+            ScopeRequestedDevices(requested, true, true, app_id));
 }
 
 TEST(DeviceRequestFailureTest, OnlyAFailedAnswerIsNotFound) {
@@ -393,6 +422,67 @@ TEST_F(DeviceRequestsTest, ARemovedCameraFailsTheAnswer) {
   ASSERT_TRUE(ready_);
   EXPECT_EQ(CaptureStartFailure::kNotFound, ready_->error());
   EXPECT_FALSE(provider_->microphone_reply);
+}
+
+// Decision (f): the request reports the page's requested devices (the app's
+// IDs) with their exactness, and the catalog generation, which advances with
+// each accepted catalog.
+TEST_F(DeviceRequestsTest, RequestReportsRequestedDevicesAndGeneration) {
+  auto first = Request(Both(), {{microphone_id_}, true, {"cam"}, false});
+  ASSERT_EQ(1u, provider_->requests.size());
+  EXPECT_EQ((RequestedDevices{{"mic"}, true, {"cam"}, false}),
+            provider_->requests[0].requested);
+  EXPECT_EQ(1u, provider_->requests[0].catalog_generation);
+  std::exchange(provider_->consent, nullptr)->Deny();
+  tasks_.RunUntilIdle();
+
+  ASSERT_TRUE(microphone_->SetCatalog(binding_, {{"mic", "Microphone", 1}}));
+  auto second = Request(Both());
+  ASSERT_EQ(2u, provider_->requests.size());
+  EXPECT_EQ(RequestedDevices(), provider_->requests[1].requested);
+  EXPECT_EQ(2u, provider_->requests[1].catalog_generation);
+}
+
+// Decision (f): unless the request is exact, the app may pick any catalog
+// device that meets the page's constraints, not only the default.
+TEST_F(DeviceRequestsTest, ANonExactRequestStartsANonDefaultDevice) {
+  ASSERT_TRUE(microphone_->SetCatalog(
+      binding_, {{"mic", "Microphone", 1}, {"mic2", "Second", 1}}));
+  std::vector<std::string> catalog;
+  for (const auto& entry : microphone_->Catalog()) {
+    catalog.push_back(entry.id);
+  }
+  auto releases = Request({MicrophoneCandidates(catalog, {}), {}});
+  ASSERT_EQ(1u, provider_->requests.size());
+  EXPECT_EQ((std::vector<std::string>{"mic", "mic2"}),
+            provider_->requests[0].microphones);
+  ASSERT_TRUE(std::exchange(provider_->consent, nullptr)->Allow({"mic2", ""}));
+  tasks_.RunUntilIdle();
+  EXPECT_EQ("mic2", provider_->microphone.device);
+  StartMicrophone();
+  ASSERT_TRUE(ready_ && ready_->has_value());
+  EXPECT_EQ(catalog[1], (*ready_)->microphone_id);
+}
+
+// Decision (f): an exact request offers only the requested devices (Blink's
+// list); any other pick is refused and leaves the request pending.
+TEST_F(DeviceRequestsTest, AnExactRequestRefusesAnyOtherDevice) {
+  ASSERT_TRUE(microphone_->SetCatalog(
+      binding_, {{"mic", "Microphone", 1}, {"mic2", "Second", 1}}));
+  const auto exact = microphone_->Catalog()[1].id;
+  std::vector<std::string> catalog;
+  for (const auto& entry : microphone_->Catalog()) {
+    catalog.push_back(entry.id);
+  }
+  auto releases = Request({MicrophoneCandidates(catalog, std::vector{exact}), {}},
+                          {{exact}, true, {}, false});
+  ASSERT_EQ(1u, provider_->requests.size());
+  EXPECT_EQ((RequestedDevices{{"mic2"}, true, {}, false}),
+            provider_->requests[0].requested);
+  EXPECT_FALSE(provider_->consent->Allow({"mic", ""}));
+  ASSERT_TRUE(std::exchange(provider_->consent, nullptr)->Allow({"mic2", ""}));
+  tasks_.RunUntilIdle();
+  EXPECT_EQ("mic2", provider_->microphone.device);
 }
 
 }  // namespace

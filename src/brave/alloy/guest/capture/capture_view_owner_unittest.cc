@@ -29,5 +29,15 @@ TEST(CaptureViewOwner, CloseViewNotifiesOnceBeforeDocumentRetirement) {
   EXPECT_EQ((std::vector<std::string>{"closed", "retired"}), events);
 }
 
+// Decision (f): one counter per view, advanced by every accepted catalog.
+TEST(CaptureViewOwner, CatalogGenerationAdvancesOncePerCatalog) {
+  CaptureViewOwner owner(1, std::make_shared<guest::ViewReferee>(1));
+  EXPECT_EQ(0u, owner.catalog_generation());
+  owner.AdvanceCatalogGeneration();
+  EXPECT_EQ(1u, owner.catalog_generation());
+  owner.AdvanceCatalogGeneration();
+  EXPECT_EQ(2u, owner.catalog_generation());
+}
+
 }  // namespace
 }  // namespace alloy::capture

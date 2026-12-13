@@ -494,6 +494,19 @@ TEST_F(MicrophoneBrokerTest, StaleDocumentConsentCannotCrossNavigation) {
   EXPECT_FALSE(broker->HasConsent(document, catalog_id));
 }
 
+// Decision (f): every accepted catalog advances the view's generation; a
+// rejected one doesn't.
+TEST_F(MicrophoneBrokerTest, AcceptedCatalogsAdvanceTheGeneration) {
+  Bind();
+  const auto first = view_owner->catalog_generation();
+  EXPECT_EQ(1u, first);
+  EXPECT_TRUE(broker->SetCatalog(binding, {{"mic", "Microphone", 1}}));
+  EXPECT_EQ(first + 1, view_owner->catalog_generation());
+  EXPECT_FALSE(broker->SetCatalog(binding, {{"mic", "A", 1}, {"mic", "B", 1}}));
+  EXPECT_FALSE(broker->SetCatalog(binding, {{"mic", "A", 3}}));
+  EXPECT_EQ(first + 1, view_owner->catalog_generation());
+}
+
 TEST_F(MicrophoneBrokerTest, CatalogRemovalAndBindingReplacementRetireGrants) {
   Bind();
   const auto initial_id = catalog_id;

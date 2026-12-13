@@ -142,6 +142,7 @@ bool MicrophoneBroker::SetCatalog(Binding binding,
     replacement.push_back({std::move(device), std::move(catalog_id)});
   }
   catalog_ = std::move(replacement);
+  owner_->AdvanceCatalogGeneration();
   scoped_refptr<MicrophoneBroker> keep_alive(this);
   RemoveGrants(removed);
   RetireMatchingStreams(

@@ -151,6 +151,8 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
   // Pending requests end CANCELLED/UNBOUND, streams UNBOUND, grants are
   // dropped, then the provider gets OnUnbound.
   void Unbind(Binding binding);
+  // An accepted catalog advances the view's catalog generation (decision
+  // (f)); a rejected one changes nothing.
   bool SetCatalog(Binding binding, std::vector<MicrophoneDevice> devices);
   std::vector<Entry> Catalog() const;
 

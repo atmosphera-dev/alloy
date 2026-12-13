@@ -13,6 +13,42 @@
 
 namespace alloy::capture {
 
+std::vector<std::string> MicrophoneCandidates(
+    base::span<const std::string> catalog,
+    base::span<const std::string> eligible) {
+  if (eligible.empty()) {
+    return {catalog.begin(), catalog.end()};
+  }
+  std::vector<std::string> candidates;
+  for (const auto& id : eligible) {
+    if (std::ranges::contains(catalog, id)) {
+      candidates.push_back(id);
+    }
+  }
+  return candidates;
+}
+
+RequestedDevices ScopeRequestedDevices(
+    RequestedDevices requested,
+    bool microphone,
+    bool camera,
+    base::FunctionRef<std::string(const std::string&)> microphone_id) {
+  RequestedDevices scoped;
+  if (microphone) {
+    for (const auto& id : requested.microphones) {
+      if (auto app_id = microphone_id(id); !app_id.empty()) {
+        scoped.microphones.push_back(std::move(app_id));
+      }
+    }
+    scoped.microphone_exact = requested.microphone_exact;
+  }
+  if (camera) {
+    scoped.cameras = std::move(requested.cameras);
+    scoped.camera_exact = requested.camera_exact;
+  }
+  return scoped;
+}
+
 CaptureStartFailure RequestFailure(CaptureRequestOutcome outcome) {
   return outcome == CaptureRequestOutcome::kFailed
              ? CaptureStartFailure::kNotFound
@@ -139,6 +175,10 @@ DeviceRequests::Releases DeviceRequests::Request(Document document,
       info.cameras.push_back(camera.device);
     }
   }
+  info.requested = ScopeRequestedDevices(
+      std::move(info.requested), ask_microphone, ask_camera,
+      [this](const std::string& id) { return microphone_->ProviderId(id); });
+  info.catalog_generation = owner_->catalog_generation();
   auto consent = std::make_shared<DeviceConsent>(
       info.microphones, info.cameras,
       base::BindPostTask(runner_,

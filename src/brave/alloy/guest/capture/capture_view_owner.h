@@ -38,6 +38,11 @@ class CaptureViewOwner {
   void CloseView();
   base::CallbackListSubscription ObserveViewClosed(
       base::RepeatingClosure callback);
+  // Decision (f): the view's catalog generation, advanced by every accepted
+  // catalog of any kind (the app's SetDevices). A request reports the
+  // generation its candidates were resolved against.
+  uint64_t catalog_generation() const;
+  void AdvanceCatalogGeneration();
 
   guest::ViewReferee& referee() const { return *referee_; }
 
@@ -47,6 +52,7 @@ class CaptureViewOwner {
   std::set<Document> documents_;
   Document next_document_ = 0;
   uint64_t next_capture_ = 0;
+  uint64_t catalog_generation_ = 0;
   base::RepeatingCallbackList<void(Document)> document_retired_;
   base::RepeatingClosureList view_closed_;
   bool closed_ = false;

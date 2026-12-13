@@ -322,6 +322,23 @@ TEST_F(CameraBrokerTest, DeviceRemovalInvalidatesConsentAndPendingStart) {
   VerifyCancelled(CaptureEndReason::kDeviceRemoved);
 }
 
+// v3 section 2, row 4 and decision (f): a replaced catalog removes exactly
+// the devices it dropped and advances the view's generation.
+TEST_F(CameraBrokerTest, ReplacedCatalogRemovesDevicesAndAdvancesGeneration) {
+  EXPECT_TRUE(broker_->Grant(document_, "test-camera"));
+  EXPECT_TRUE(broker_->Grant(document_, "other-camera"));
+  const auto before = owner_->catalog_generation();
+  Start();
+  broker_->CatalogReplaced({"test-camera"});
+  EXPECT_EQ(before + 1, owner_->catalog_generation());
+  EXPECT_FALSE(broker_->HasGrant(document_, "test-camera"));
+  EXPECT_TRUE(broker_->HasGrant(document_, "other-camera"));
+  VerifyCancelled(CaptureEndReason::kDeviceRemoved);
+  broker_->CatalogReplaced({});
+  EXPECT_EQ(before + 2, owner_->catalog_generation());
+  EXPECT_TRUE(broker_->HasGrant(document_, "other-camera"));
+}
+
 TEST_F(CameraBrokerTest, RevocationClearsIdleGrantsOnlyForTargetDocument) {
   const auto other_document = owner_->OpenDocument();
   EXPECT_TRUE(broker_->Grant(document_, "test-camera"));

@@ -180,20 +180,27 @@ std::optional<std::vector<CameraCatalogEntry>> UnpackCameraCatalog(
 bool PackDeviceRequest(const DeviceRequestInfo& info, std::string* payload) {
   std::string microphones;
   std::string cameras;
+  std::string requested_microphones;
+  std::string requested_cameras;
   return (!info.microphones.empty() || !info.cameras.empty()) &&
          PackList(info.microphones, &microphones) &&
          PackList(info.cameras, &cameras) &&
-         PackCaptureControl(info.owner,
-                            {info.origin, info.embedding_origin,
-                             info.main_frame ? "1" : "0",
-                             info.user_gesture ? "1" : "0", microphones,
-                             cameras},
-                            payload);
+         PackList(info.requested.microphones, &requested_microphones) &&
+         PackList(info.requested.cameras, &requested_cameras) &&
+         PackCaptureControl(
+             info.owner,
+             {info.origin, info.embedding_origin, info.main_frame ? "1" : "0",
+              info.user_gesture ? "1" : "0", microphones, cameras,
+              requested_microphones,
+              info.requested.microphone_exact ? "1" : "0", requested_cameras,
+              info.requested.camera_exact ? "1" : "0",
+              base::NumberToString(info.catalog_generation)},
+             payload);
 }
 
 std::optional<DeviceRequestInfo> UnpackDeviceRequest(const std::string& payload) {
   std::vector<std::string> fields;
-  const auto owner = UnpackCaptureControl(payload, 6, &fields);
+  const auto owner = UnpackCaptureControl(payload, 11, &fields);
   if (!owner) {
     return std::nullopt;
   }
@@ -201,8 +208,15 @@ std::optional<DeviceRequestInfo> UnpackDeviceRequest(const std::string& payload)
   const auto gesture = ParseFlag(fields[7]);
   auto microphones = UnpackList(fields[8]);
   auto cameras = UnpackList(fields[9]);
+  auto requested_microphones = UnpackList(fields[10]);
+  const auto microphone_exact = ParseFlag(fields[11]);
+  auto requested_cameras = UnpackList(fields[12]);
+  const auto camera_exact = ParseFlag(fields[13]);
+  uint64_t generation = 0;
   if (!main_frame || !gesture || !microphones || !cameras ||
-      (microphones->empty() && cameras->empty())) {
+      (microphones->empty() && cameras->empty()) || !requested_microphones ||
+      !microphone_exact || !requested_cameras || !camera_exact ||
+      !base::StringToUint64(fields[14], &generation)) {
     return std::nullopt;
   }
   DeviceRequestInfo info;
@@ -213,6 +227,9 @@ std::optional<DeviceRequestInfo> UnpackDeviceRequest(const std::string& payload)
   info.user_gesture = *gesture;
   info.microphones = std::move(*microphones);
   info.cameras = std::move(*cameras);
+  info.requested = {std::move(*requested_microphones), *microphone_exact,
+                    std::move(*requested_cameras), *camera_exact};
+  info.catalog_generation = generation;
   return info;
 }
 

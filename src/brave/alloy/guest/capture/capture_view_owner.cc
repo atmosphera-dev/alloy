@@ -74,4 +74,14 @@ base::CallbackListSubscription CaptureViewOwner::ObserveDocumentRetirement(
   return document_retired_.Add(std::move(callback));
 }
 
+uint64_t CaptureViewOwner::catalog_generation() const {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  return catalog_generation_;
+}
+
+void CaptureViewOwner::AdvanceCatalogGeneration() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  CHECK(++catalog_generation_);
+}
+
 }  // namespace alloy::capture

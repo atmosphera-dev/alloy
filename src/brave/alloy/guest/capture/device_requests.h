@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "base/callback_list.h"
+#include "base/containers/span.h"
+#include "base/functional/function_ref.h"
 #include "base/functional/callback.h"
 #include "base/memory/weak_ptr.h"
 #include "base/sequence_checker.h"
@@ -30,6 +32,24 @@ enum class DeviceKind { kMicrophone, kCamera };
 
 // The page-facing failure of a request the provider didn't admit.
 CaptureStartFailure RequestFailure(CaptureRequestOutcome outcome);
+
+// Decision (f): the microphones a request may get, as catalog IDs. Blink
+// lists every catalog device that meets the page's constraints (only the
+// requested ones when the request is exact), best first; that list, kept to
+// the live catalog, in Blink's order. Every catalog device when Blink lists
+// none.
+std::vector<std::string> MicrophoneCandidates(
+    base::span<const std::string> catalog,
+    base::span<const std::string> eligible);
+
+// The requested devices of the kinds a request asks the app for, the
+// microphones as the app's IDs (|microphone_id|; unknown ones dropped). A
+// kind not asked reports nothing, not even exactness.
+RequestedDevices ScopeRequestedDevices(
+    RequestedDevices requested,
+    bool microphone,
+    bool camera,
+    base::FunctionRef<std::string(const std::string&)> microphone_id);
 
 // The request phase of the microphone and the camera for one view (v3
 // section 3). One request asks the provider once, for every kind the page
@@ -70,8 +90,9 @@ class DeviceRequests {
   void SetMicrophone(base::WeakPtr<MicrophoneBroker> broker);
   void SetCamera(base::WeakPtr<CameraBroker> broker);
 
-  // |info| carries the request's origins and gesture; the candidate lists
-  // are filled in here.
+  // |info| carries the request's origins, gesture and requested devices (as
+  // catalog IDs); the candidate lists, the scoped requested devices and the
+  // catalog generation are filled in here.
   Releases Request(Document document,
                    DeviceRequestInfo info,
                    Candidates candidates,

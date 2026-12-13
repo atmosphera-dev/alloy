@@ -72,6 +72,14 @@ void CameraBroker::RemoveDevice(const std::string& device) {
       CaptureEndReason::kDeviceRemoved);
 }
 
+void CameraBroker::CatalogReplaced(const std::vector<std::string>& removed) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  for (const auto& device : removed) {
+    RemoveDevice(device);
+  }
+  owner_->AdvanceCatalogGeneration();
+}
+
 void CameraBroker::ForgetDocument(CaptureViewOwner::Document document) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   grants_.erase(document);

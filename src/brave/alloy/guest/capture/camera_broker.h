@@ -87,6 +87,10 @@ class CameraBroker {
                 const std::string& device) const;
   void RevokeGrants(CaptureViewOwner::Document document);
   void RemoveDevice(const std::string& device);
+  // The view accepted a new camera catalog (v3 section 2, row 4): every
+  // device of |removed| is removed (RemoveDevice) and the view's catalog
+  // generation advances (decision (f)).
+  void CatalogReplaced(const std::vector<std::string>& removed);
 
   // The bound provider, or null once unbound.
   std::shared_ptr<DeviceRequestProvider> request_provider() const;

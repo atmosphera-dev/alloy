@@ -15,10 +15,22 @@
 
 namespace alloy::capture {
 
+// The devices the page's deviceId constraint names, per kind, as the app's
+// catalog IDs (decision (f)): the exact values if the page gave any (then
+// |*_exact|), else its ideal values; empty if unconstrained.
+struct RequestedDevices {
+  std::vector<std::string> microphones;
+  bool microphone_exact = false;
+  std::vector<std::string> cameras;
+  bool camera_exact = false;
+  bool operator==(const RequestedDevices&) const = default;
+};
+
 // One microphone and/or camera request (v3 section 3, row 1). Each list holds
 // the app's device IDs the page may get for that kind, the page's choice
-// first; a kind the page didn't ask for (or already holds a grant for) has an
-// empty list.
+// first: every catalog device that meets the page's constraints, so only the
+// requested ones when the request is exact. A kind the page didn't ask for
+// (or already holds a grant for) has an empty list.
 struct DeviceRequestInfo {
   guest::Owner owner;
   std::string origin;
@@ -27,6 +39,10 @@ struct DeviceRequestInfo {
   bool user_gesture = false;
   std::vector<std::string> microphones;
   std::vector<std::string> cameras;
+  // Only the kinds this request asks for.
+  RequestedDevices requested;
+  // The view's catalog generation the candidates were resolved against.
+  uint64_t catalog_generation = 0;
 };
 
 // The app's choice: one device for every kind the request asks for, none

@@ -266,6 +266,7 @@ alloy::capture::DeviceRequests::Releases RequestAlloyDevices(
     RenderFrameHost& frame,
     const MediaStreamRequest& request,
     alloy::capture::DeviceRequests::Candidates candidates,
+    alloy::capture::RequestedDevices requested,
     alloy::capture::DeviceRequests::Ready ready) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   using Result = base::expected<alloy::capture::DeviceRequests::Granted,
@@ -296,6 +297,7 @@ alloy::capture::DeviceRequests::Releases RequestAlloyDevices(
       frame.GetMainFrame()->GetLastCommittedOrigin().Serialize();
   info.main_frame = !frame.GetParent();
   info.user_gesture = request.user_gesture;
+  info.requested = std::move(requested);
   return requests->Request(document, std::move(info), std::move(candidates),
                            std::move(checked));
 }

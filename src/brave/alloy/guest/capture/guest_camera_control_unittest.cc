@@ -40,6 +40,8 @@ TEST(GuestCameraControlTest, RequestConsentAndEndsRoundTrip) {
   info.embedding_origin = "https://b.test";
   info.user_gesture = true;
   info.cameras = {"front", "rear"};
+  info.requested = {{}, false, {"rear"}, true};
+  info.catalog_generation = 7;
   ASSERT_TRUE(PackDeviceRequest(info, &payload));
   const auto request = UnpackDeviceRequest(payload);
   ASSERT_TRUE(request);
@@ -50,8 +52,13 @@ TEST(GuestCameraControlTest, RequestConsentAndEndsRoundTrip) {
   EXPECT_TRUE(request->user_gesture);
   EXPECT_TRUE(request->microphones.empty());
   EXPECT_EQ((std::vector<std::string>{"front", "rear"}), request->cameras);
+  // Decision (f): the requested devices, their exactness and the catalog
+  // generation reach the app.
+  EXPECT_EQ(info.requested, request->requested);
+  EXPECT_EQ(7u, request->catalog_generation);
   // No candidate to grant.
-  ASSERT_TRUE(PackCaptureControl(kOwner, {"o", "e", "1", "1", "", ""}, &payload));
+  ASSERT_TRUE(PackCaptureControl(
+      kOwner, {"o", "e", "1", "1", "", "", "", "0", "", "0", "1"}, &payload));
   EXPECT_FALSE(UnpackDeviceRequest(payload));
 
   ASSERT_TRUE(PackDeviceConsent(kOwner, {}, &payload));

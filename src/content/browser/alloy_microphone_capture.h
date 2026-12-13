@@ -36,11 +36,14 @@ CONTENT_EXPORT alloy::capture::DeviceRequests* GetOrCreateAlloyDeviceRequests(
     WebContents& view);
 
 // The page's microphone and/or camera request from |frame|'s live document
-// (v3 section 3). |ready| reports the published streams or the page's error.
+// (v3 section 3). |requested| holds the page's deviceId constraint as catalog
+// IDs (decision (f)). |ready| reports the published streams or the page's
+// error.
 CONTENT_EXPORT alloy::capture::DeviceRequests::Releases RequestAlloyDevices(
     RenderFrameHost& frame,
     const MediaStreamRequest& request,
     alloy::capture::DeviceRequests::Candidates candidates,
+    alloy::capture::RequestedDevices requested,
     alloy::capture::DeviceRequests::Ready ready);
 
 // v3 section 2, row 2: the app's Unbind() of the view's capture binding,

@@ -1,0 +1,91 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "brave/alloy/guest/capture/playout_reference.h"
+
+#include <utility>
+#include <vector>
+
+#include "base/memory/raw_ptr.h"
+#include "testing/gtest/include/gtest/gtest.h"
+
+namespace alloy::capture {
+namespace {
+
+class Transport final : public PlayoutReferenceTransport {
+ public:
+  struct Log {
+    std::vector<int> registered;
+    std::vector<MicrophonePacket> packets;
+    int revoked = 0;
+    size_t free = 8;
+  };
+  explicit Transport(Log* log) : log_(log) {}
+  void Register(base::UnguessableToken, int channels) override {
+    log_->registered.push_back(channels);
+  }
+  void Push(base::UnguessableToken, MicrophonePacket packet) override {
+    log_->packets.push_back(std::move(packet));
+  }
+  size_t FreeSlots(base::UnguessableToken) const override { return log_->free; }
+  void Revoke(base::UnguessableToken) override { ++log_->revoked; }
+
+ private:
+  raw_ptr<Log> log_;
+};
+
+// v3 section 5: interleaved writes become 10 ms planar packets stamped with
+// the time they are heard; the reference registers once and is revoked once.
+TEST(PlayoutReferenceTest, WritesBecomeTimedPacketsUntilEnded) {
+  Transport::Log log;
+  EXPECT_FALSE(PlayoutReference::Create(3, std::make_unique<Transport>(&log)));
+  auto reference = PlayoutReference::Create(2, std::make_unique<Transport>(&log));
+  ASSERT_TRUE(reference);
+  EXPECT_EQ(std::vector{2}, log.registered);
+  std::vector<float> pcm(2 * 720);
+  pcm[0] = 0.5f;  // Left, first frame.
+  pcm[1] = -0.5f;  // Right, first frame.
+  const auto heard = base::TimeTicks() + base::Seconds(1);
+  EXPECT_EQ(AudioWriteResult::kAccepted,
+            reference->Write(pcm.data(), 720, heard, 0));
+  ASSERT_EQ(1u, log.packets.size());  // 240 frames wait for the next write.
+  EXPECT_EQ(heard, log.packets[0].first_sample);
+  EXPECT_EQ(960u, log.packets[0].planar_pcm.size());
+  EXPECT_EQ(0.5f, log.packets[0].planar_pcm[0]);
+  EXPECT_EQ(-0.5f, log.packets[0].planar_pcm[480]);
+  EXPECT_EQ(AudioWriteResult::kInvalid, reference->Write(pcm.data(), 0, heard, 0));
+  EXPECT_EQ(AudioWriteResult::kInvalid,
+            reference->Write(pcm.data(), 240, heard + base::Milliseconds(15), 4));
+  log.free = 0;
+  EXPECT_EQ(AudioWriteResult::kFull,
+            reference->Write(pcm.data(), 480, heard + base::Milliseconds(15), 0));
+  reference->End();
+  EXPECT_EQ(AudioWriteResult::kEnded,
+            reference->Write(pcm.data(), 480, heard + base::Milliseconds(30), 0));
+  reference = nullptr;
+  EXPECT_EQ(1, log.revoked);
+}
+
+// A discontinuity or a reset starts a new timeline: earlier times are valid
+// again and the frames short of a packet are dropped.
+TEST(PlayoutReferenceTest, DiscontinuityAndResetStartANewTimeline) {
+  Transport::Log log;
+  auto reference = PlayoutReference::Create(1, std::make_unique<Transport>(&log));
+  ASSERT_TRUE(reference);
+  std::vector<float> pcm(720, 0.1f);
+  const auto heard = base::TimeTicks() + base::Seconds(5);
+  ASSERT_EQ(AudioWriteResult::kAccepted, reference->Write(pcm.data(), 720, heard, 0));
+  const auto earlier = heard - base::Seconds(1);
+  EXPECT_EQ(AudioWriteResult::kInvalid, reference->Write(pcm.data(), 480, earlier, 0));
+  EXPECT_EQ(AudioWriteResult::kAccepted,
+            reference->Write(pcm.data(), 480, earlier,
+                             PlayoutReference::kDiscontinuity));
+  ASSERT_EQ(2u, log.packets.size());
+  EXPECT_EQ(earlier, log.packets[1].first_sample);  // Not the dropped 240.
+  reference->Reset();
+  EXPECT_EQ(AudioWriteResult::kAccepted,
+            reference->Write(pcm.data(), 480, earlier - base::Seconds(1), 0));
+  EXPECT_EQ(3u, log.packets.size());
+}
+
+}  // namespace
+}  // namespace alloy::capture

@@ -6,8 +6,11 @@
 #include <vector>
 
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
+#include "base/test/bind.h"
 #include "base/test/task_environment.h"
 #include "base/unguessable_token.h"
+#include "media/base/audio_bus.h"
 #include "media/base/audio_glitch_info.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
@@ -184,6 +187,103 @@ TEST(NativeAudioSourcesTest, MuteIsPushedAndKeptForALaterStream) {
   EXPECT_FALSE(stream->IsMuted());
   subscription.reset();
   stream->Close();
+}
+
+// v3 section 5: the app's playout reference reaches the inputs set to it,
+// with the delay until it is heard.
+TEST(NativeAudioSourcesTest, PlayoutReferenceReachesItsListeners) {
+  base::test::SingleThreadTaskEnvironment tasks{
+      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
+  NativeAudioSources sources;
+  const auto reference = base::UnguessableToken::Create().ToString();
+  EXPECT_FALSE(sources.RegisterReference("speaker", 1));
+  EXPECT_FALSE(sources.RegisterReference(reference, 3));
+  ASSERT_TRUE(sources.RegisterReference(reference, 2));
+  int heard = 0;
+  base::TimeDelta delay;
+  float right = 0;
+  auto listener = sources.ListenToReference(
+      reference, base::BindLambdaForTesting(
+                     [&](const media::AudioBus& bus, int rate, base::TimeDelta d) {
+                       ++heard;
+                       EXPECT_EQ(48000, rate);
+                       EXPECT_EQ(2, bus.channels());
+                       EXPECT_EQ(480, bus.frames());
+                       right = bus.channel(1)[0];
+                       delay = d;
+                     }));
+  std::vector<float> pcm(960, 0.25f);
+  pcm[480] = 0.5f;
+  EXPECT_FALSE(sources.PushReference(reference, base::span(pcm).first(480u),
+                                     base::TimeTicks::Now()));
+  ASSERT_TRUE(sources.PushReference(
+      reference, pcm, base::TimeTicks::Now() + base::Milliseconds(30)));
+  EXPECT_EQ(1, heard);
+  EXPECT_EQ(base::Milliseconds(30), delay);
+  EXPECT_EQ(0.5f, right);
+  sources.RevokeReference(reference);
+  EXPECT_FALSE(sources.PushReference(reference, pcm, base::TimeTicks::Now()));
+}
+
+// The echo reference switch: native until the app sets a reference, then
+// the app's, and back when it is cleared or revoked, also while listening.
+TEST(NativeAudioSourcesTest, EchoReferenceSwitchesWhileListening) {
+  NativeAudioSources sources;
+  const auto endpoint = base::UnguessableToken::Create().ToString();
+  const auto reference = base::UnguessableToken::Create().ToString();
+  ASSERT_TRUE(sources.Register(endpoint, 1, kMinAudioCapacity));
+  ASSERT_TRUE(sources.RegisterReference(reference, 1));
+  EXPECT_FALSE(sources.SetInputReference(endpoint, "missing"));
+  int native_starts = 0;
+  int native_stops = 0;
+  EchoReferenceSwitch echo(
+      sources.GetWeakPtr(), endpoint,
+      {base::BindLambdaForTesting([&] { return ++native_starts > 0; }),
+       base::BindLambdaForTesting([&] { ++native_stops; })});
+  int heard = 0;
+  ASSERT_TRUE(echo.Start(base::BindLambdaForTesting(
+      [&](const media::AudioBus&, int, base::TimeDelta) { ++heard; })));
+  EXPECT_EQ(1, native_starts);
+  EXPECT_TRUE(echo.app_reference().empty());
+  const std::vector<float> pcm(480, 0.1f);
+  ASSERT_TRUE(sources.PushReference(reference, pcm, base::TimeTicks::Now()));
+  EXPECT_EQ(0, heard);
+
+  ASSERT_TRUE(sources.SetInputReference(endpoint, reference));
+  EXPECT_EQ(1, native_stops);
+  EXPECT_EQ(reference, echo.app_reference());
+  ASSERT_TRUE(sources.PushReference(reference, pcm, base::TimeTicks::Now()));
+  EXPECT_EQ(1, heard);
+
+  ASSERT_TRUE(sources.SetInputReference(endpoint, ""));
+  EXPECT_EQ(2, native_starts);
+  EXPECT_TRUE(echo.app_reference().empty());
+  ASSERT_TRUE(sources.PushReference(reference, pcm, base::TimeTicks::Now()));
+  EXPECT_EQ(1, heard);
+
+  ASSERT_TRUE(sources.SetInputReference(endpoint, reference));
+  sources.RevokeReference(reference);
+  EXPECT_EQ(3, native_starts);
+  echo.Stop();
+  EXPECT_EQ(3, native_stops);
+}
+
+// A reference set before the stream listens is the one it starts with.
+TEST(NativeAudioSourcesTest, EchoReferenceSetBeforeListeningIsUsed) {
+  NativeAudioSources sources;
+  const auto endpoint = base::UnguessableToken::Create().ToString();
+  const auto reference = base::UnguessableToken::Create().ToString();
+  ASSERT_TRUE(sources.Register(endpoint, 1, kMinAudioCapacity));
+  ASSERT_TRUE(sources.RegisterReference(reference, 1));
+  ASSERT_TRUE(sources.SetInputReference(endpoint, reference));
+  int native_starts = 0;
+  EchoReferenceSwitch echo(
+      sources.GetWeakPtr(), endpoint,
+      {base::BindLambdaForTesting([&] { return ++native_starts > 0; }),
+       base::DoNothing()});
+  ASSERT_TRUE(echo.Start(base::DoNothing()));
+  EXPECT_EQ(0, native_starts);
+  EXPECT_EQ(reference, echo.app_reference());
 }
 
 }  // namespace

@@ -45,6 +45,8 @@ source_set("capture") {
       "guest_microphone_ring.h",
       "microphone_broker.cc",
       "microphone_broker.h",
+      "playout_reference.cc",
+      "playout_reference.h",
       "video_frame_pool.cc",
       "video_frame_pool.h",
     ]
@@ -103,6 +105,7 @@ if (is_linux) {
       "microphone_packet_delivery_unittest.cc",
       "native_audio_input_unittest.cc",
       "native_audio_sources_unittest.cc",
+      "playout_reference_unittest.cc",
       "video_frame_pool_unittest.cc",
     ]
     deps = [

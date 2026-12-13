@@ -100,6 +100,7 @@ void MicrophoneBroker::RetireAll(CaptureEndReason reason) {
   binding_ = {};
   catalog_.clear();
   grants_.clear();
+  reference_ = nullptr;
   // Pending requests end before the streams, and all before OnUnbound.
   unbinding_.Notify(reason);
   RetireMatchingStreams([](const Stream&) { return true; }, reason);
@@ -186,6 +187,23 @@ void MicrophoneBroker::RevokeGrants(Binding binding, Document document) {
         return stream.info.owner.document == document;
       },
       CaptureEndReason::kRevoked);
+}
+
+bool MicrophoneBroker::SetPlayoutReference(
+    Binding binding,
+    scoped_refptr<PlayoutReference> reference) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (!provider_ || binding_ != binding) {
+    return false;
+  }
+  reference_ = std::move(reference);
+  const auto id = reference_ ? reference_->id() : base::UnguessableToken();
+  for (const auto& [endpoint, stream] : streams_) {
+    if (stream.stage != Stage::kPending) {
+      transport_->SetReference(endpoint, id);
+    }
+  }
+  return true;
 }
 
 std::shared_ptr<DeviceRequestProvider> MicrophoneBroker::request_provider()
@@ -285,6 +303,9 @@ void MicrophoneBroker::OnStartAnswer(Endpoint endpoint,
                      weak_factory_.GetWeakPtr(), endpoint));
   if (stream->muted) {
     transport_->SetMuted(endpoint, true);
+  }
+  if (reference_) {
+    transport_->SetReference(endpoint, reference_->id());
   }
 }
 

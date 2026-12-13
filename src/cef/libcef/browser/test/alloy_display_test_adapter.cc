@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include <unistd.h>
+
 #include <algorithm>
 #include <functional>
 #include <iostream>
@@ -12,6 +14,8 @@
 
 #include "base/check.h"
 #include "base/no_destructor.h"
+#include "base/strings/strcat.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/functional/bind.h"
 #include "base/time/time.h"
@@ -38,6 +42,15 @@ CefWrapperType CefCppToCRefCounted<AlloyGuestView_999999_CppToC,
 namespace {
 
 using namespace alloy::capture;
+
+// One receipt per write(2): provider callbacks and the probe's own output run
+// on different threads, and a line written in pieces can interleave.
+void Receipt(const std::string& line) {
+  const std::string text = line + '\n';
+  std::cout.flush();
+  [[maybe_unused]] const auto written =
+      ::write(STDOUT_FILENO, text.data(), text.size());
+}
 
 // Where the fixture's frames and stream controls go: the regular view's
 // content ingress or a guest binding's app-side feed. Both address streams
@@ -98,7 +111,7 @@ class NumberedDisplay final : public DisplayProvider {
                         std::shared_ptr<DisplayConsent> consent) override {
     ++requests_;
     gestures_ += info.user_gesture;
-    std::cout << "ALLOY_DISPLAY_REQUEST " << info.owner.request << std::endl;
+    Receipt("ALLOY_DISPLAY_REQUEST " + base::NumberToString(info.owner.request));
     if (mode_ == "consent-denied") {
       consent->Deny();
       return;
@@ -119,7 +132,7 @@ class NumberedDisplay final : public DisplayProvider {
     ++starts_;
     CHECK(!stream_);
     CHECK(info.source == kSource);
-    std::cout << "ALLOY_DISPLAY_START " << info.owner.generation << std::endl;
+    Receipt("ALLOY_DISPLAY_START " + base::NumberToString(info.owner.generation));
     if (mode_ == "start-busy") {
       CHECK(start->Fail(CaptureStartFailure::kBusy));
       return;
@@ -131,8 +144,8 @@ class NumberedDisplay final : public DisplayProvider {
   void OnAudioStreamStart(const DisplayStreamInfo& info,
                           scoped_refptr<AudioStreamStart> start) override {
     CHECK(info.source == kSource);
-    std::cout << "ALLOY_DISPLAY_AUDIO_START " << info.owner.generation
-              << std::endl;
+    Receipt("ALLOY_DISPLAY_AUDIO_START " +
+            base::NumberToString(info.owner.generation));
     audio_stream_ = info.owner.generation;
     ++audio_starts_;
     // Not the default capacity: the guest maps the ring at this size.
@@ -142,7 +155,7 @@ class NumberedDisplay final : public DisplayProvider {
   void OnRefreshRequested(uint64_t id) override {
     CHECK(id == stream_);
     ++refreshes_;
-    std::cout << "ALLOY_DISPLAY_REFRESH " << id << std::endl;
+    Receipt("ALLOY_DISPLAY_REFRESH " + base::NumberToString(id));
     // A static source: resubmit the current picture, under the number the
     // page is waiting for after it asked for a refresh.
     if (awaiting_refresh_) {
@@ -152,8 +165,8 @@ class NumberedDisplay final : public DisplayProvider {
   }
 
   void OnStreamEnded(uint64_t id, CaptureEndReason reason) override {
-    std::cout << "ALLOY_DISPLAY_END " << id << ' ' << static_cast<int>(reason)
-              << std::endl;
+    Receipt(base::StrCat({"ALLOY_DISPLAY_END ", base::NumberToString(id), " ",
+                          base::NumberToString(static_cast<int>(reason))}));
     timer_.Stop();
     if (id == stream_) {
       stream_ = 0;
@@ -167,7 +180,7 @@ class NumberedDisplay final : public DisplayProvider {
 
   void OnUnbound() override {
     CHECK(!stream_ && !timer_.IsRunning() && !audio_stream_);
-    std::cout << "ALLOY_DISPLAY_UNBOUND" << std::endl;
+    Receipt("ALLOY_DISPLAY_UNBOUND");
     ingress_ = {};
   }
 

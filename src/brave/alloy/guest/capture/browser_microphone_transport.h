@@ -8,9 +8,13 @@
 namespace alloy::capture {
 
 class MicrophoneTransport;
+class PlayoutReferenceTransport;
 
 // A UI-sequence transport through the browser's AudioService connection.
 std::unique_ptr<MicrophoneTransport> CreateBrowserMicrophoneTransport();
+// The same, for a playout reference (v3 section 5).
+std::unique_ptr<PlayoutReferenceTransport>
+CreateBrowserPlayoutReferenceTransport();
 
 }  // namespace alloy::capture
 

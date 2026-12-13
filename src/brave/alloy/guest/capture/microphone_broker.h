@@ -25,6 +25,7 @@
 #include "brave/alloy/guest/capture/device_consent.h"
 #include "brave/alloy/guest/capture/microphone_packet.h"
 #include "brave/alloy/guest/capture/microphone_packet_delivery.h"
+#include "brave/alloy/guest/capture/playout_reference.h"
 
 namespace alloy::capture {
 
@@ -104,6 +105,10 @@ class MicrophoneTransport {
   // The app's mute of a registered endpoint, pushed to the page at once
   // (clarification 3).
   virtual void SetMuted(base::UnguessableToken endpoint, bool muted) {}
+  // A registered endpoint's echo reference: the app's playout |reference|,
+  // or Chromium's native render reference when empty (v3 section 5).
+  virtual void SetReference(base::UnguessableToken endpoint,
+                            base::UnguessableToken reference) {}
 };
 
 // An audio stream's end accounting (2A (j), (n), (o)): the ingress results
@@ -149,6 +154,11 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
   bool HasConsent(Document document, const std::string& catalog_id) const;
   // Revokes the document's microphone grants; its streams end REVOKED.
   void RevokeGrants(Binding binding, Document document);
+  // v3 section 5: the binding's echo reference for its microphone streams,
+  // live ones included; null returns them to Chromium's native reference.
+  // The binding keeps |reference| while it is set.
+  bool SetPlayoutReference(Binding binding,
+                           scoped_refptr<PlayoutReference> reference);
 
   // The request phase's half (DeviceRequests). The bound provider, or null.
   std::shared_ptr<DeviceRequestProvider> request_provider() const;
@@ -246,6 +256,7 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
   std::vector<Device> catalog_;
   std::map<Document, std::set<std::string>> grants_;
   std::map<Endpoint, Stream> streams_;
+  scoped_refptr<PlayoutReference> reference_;
   base::RepeatingCallbackList<void(CaptureEndReason)> unbinding_;
   bool closed_ = false;
   SEQUENCE_CHECKER(sequence_checker_);

@@ -3,6 +3,7 @@
 #include "brave/alloy/guest/capture/browser_microphone_transport.h"
 
 #include <map>
+#include <optional>
 #include <utility>
 
 #include "base/check.h"
@@ -115,6 +116,19 @@ class AudioServiceMicrophoneTransport final
     if (endpoints_.contains(endpoint)) {
       // Ordered after Register on the same AudioService pipe.
       content::GetAudioService().SetAlloyInputMuted(endpoint, muted);
+    }
+  }
+
+  void SetReference(Endpoint endpoint,
+                    base::UnguessableToken reference) override {
+    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+    if (endpoints_.contains(endpoint)) {
+      // Ordered after Register on the same AudioService pipe, as is the
+      // reference's own registration.
+      content::GetAudioService().SetAlloyInputReference(
+          endpoint, reference.is_empty()
+                        ? std::nullopt
+                        : std::optional<base::UnguessableToken>(reference));
     }
   }
 
@@ -235,10 +249,55 @@ class AudioServiceMicrophoneTransport final
   base::WeakPtrFactory<AudioServiceMicrophoneTransport> weak_factory_{this};
 };
 
+// A playout reference's packets to the AudioService, at most
+// kDefaultAudioCapacity of them awaiting the service's reply.
+class AudioServicePlayoutReferenceTransport final
+    : public PlayoutReferenceTransport {
+ public:
+  void Register(base::UnguessableToken reference, int channels) override {
+    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+    content::GetAudioService().RegisterAlloyPlayoutReference(reference,
+                                                             channels);
+  }
+
+  void Push(base::UnguessableToken reference, MicrophonePacket packet) override {
+    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+    ++in_flight_;
+    content::GetAudioService().PushAlloyPlayoutReference(
+        reference, std::move(packet.planar_pcm), packet.first_sample,
+        mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+            base::BindOnce(&AudioServicePlayoutReferenceTransport::OnPushed,
+                           weak_factory_.GetWeakPtr()),
+            false));
+  }
+
+  size_t FreeSlots(base::UnguessableToken) const override {
+    return in_flight_ < kDefaultAudioCapacity ? kDefaultAudioCapacity - in_flight_
+                                              : 0;
+  }
+
+  void Revoke(base::UnguessableToken reference) override {
+    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+    content::GetAudioService().RevokeAlloyPlayoutReference(reference);
+  }
+
+ private:
+  void OnPushed(bool) { --in_flight_; }
+
+  size_t in_flight_ = 0;
+  base::WeakPtrFactory<AudioServicePlayoutReferenceTransport> weak_factory_{
+      this};
+};
+
 }  // namespace
 
 std::unique_ptr<MicrophoneTransport> CreateBrowserMicrophoneTransport() {
   return std::make_unique<AudioServiceMicrophoneTransport>();
+}
+
+std::unique_ptr<PlayoutReferenceTransport>
+CreateBrowserPlayoutReferenceTransport() {
+  return std::make_unique<AudioServicePlayoutReferenceTransport>();
 }
 
 }  // namespace alloy::capture

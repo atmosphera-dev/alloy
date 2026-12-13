@@ -1367,6 +1367,11 @@
       "patch": "chromium/0214-camera-reconfigure.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0215-app-echo-reference.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

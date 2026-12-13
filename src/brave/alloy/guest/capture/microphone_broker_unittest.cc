@@ -105,6 +105,9 @@ class Transport final : public MicrophoneTransport {
   void SetMuted(Endpoint endpoint, bool muted) override {
     mutes.push_back({endpoint, muted});
   }
+  void SetReference(Endpoint endpoint, base::UnguessableToken reference) override {
+    references.push_back({endpoint, reference});
+  }
   void StartRecording(Endpoint endpoint) {
     auto event = std::move(recording.at(endpoint).started);
     std::move(event).Run();
@@ -126,6 +129,15 @@ class Transport final : public MicrophoneTransport {
   std::map<Endpoint, RecordingEvents> recording;
   std::vector<std::pair<Endpoint, base::TimeTicks>> packets;
   std::vector<std::pair<Endpoint, bool>> mutes;
+  std::vector<std::pair<Endpoint, base::UnguessableToken>> references;
+};
+
+class NoReferenceTransport final : public PlayoutReferenceTransport {
+ public:
+  void Register(base::UnguessableToken, int) override {}
+  void Push(base::UnguessableToken, MicrophonePacket) override {}
+  size_t FreeSlots(base::UnguessableToken) const override { return 8; }
+  void Revoke(base::UnguessableToken) override {}
 };
 
 class MicrophoneBrokerTest : public testing::Test {
@@ -715,6 +727,31 @@ TEST_F(MicrophoneBrokerTest, SetMutedIsPushedAndMutedWritesAreDropped) {
   release.RunAndReset();
   tasks.RunUntilIdle();
   EXPECT_FALSE(broker->SetMuted(id, true));
+}
+
+// v3 section 5: the binding's playout reference becomes the echo reference
+// of its microphone streams, set before or during capture; null returns
+// them to the native reference.
+TEST_F(MicrophoneBrokerTest, PlayoutReferenceReachesTheBindingsStreams) {
+  Bind();
+  auto reference =
+      PlayoutReference::Create(2, std::make_unique<NoReferenceTransport>());
+  ASSERT_TRUE(reference);
+  EXPECT_FALSE(broker->SetPlayoutReference(MicrophoneBroker::Binding::Create(),
+                                           reference));
+  ASSERT_TRUE(broker->SetPlayoutReference(binding, reference));
+  CaptureRelease release;
+  const auto endpoint = Live(&release);
+  ASSERT_EQ(1u, transport->references.size());
+  EXPECT_EQ(std::pair(endpoint, reference->id()), transport->references[0]);
+  ASSERT_TRUE(broker->SetPlayoutReference(binding, nullptr));
+  ASSERT_EQ(2u, transport->references.size());
+  EXPECT_EQ(std::pair(endpoint, base::UnguessableToken()),
+            transport->references[1]);
+  broker->Unbind(binding);
+  tasks.RunUntilIdle();
+  EXPECT_FALSE(broker->SetPlayoutReference(binding, reference));
+  EXPECT_EQ(2u, transport->references.size());
 }
 
 }  // namespace

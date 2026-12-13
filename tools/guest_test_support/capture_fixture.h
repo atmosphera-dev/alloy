@@ -20,6 +20,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -136,7 +137,17 @@ struct Options {
   bool microphone_receipts = false;
   std::optional<std::string> camera_mode;
   std::optional<std::string> display_mode;
+  // Runs once OnUnbound has returned, off the fixture's lock: the probe binds
+  // the view again there (the "unbind" camera mode, Clarification 8).
+  std::function<void()> after_unbound;
 };
+
+// Camera modes for the v3 contract cases (capture_contract.mjs), which may
+// hold several camera streams at once.
+inline bool IsCameraContract(const std::string& mode) {
+  return mode == "unbind" || mode == "rebound" || mode == "app-end" ||
+         mode == "revoke";
+}
 
 class NumberedCapture final : public AlloyCaptureProvider {
  public:
@@ -313,13 +324,15 @@ class NumberedCapture final : public AlloyCaptureProvider {
     std::lock_guard lock(mutex_);
     if (stream->GetKind() == ALLOY_CAPTURE_KIND_CAMERA) {
       ++camera_starts_;
-      if (camera_ || stream->GetSourceId().ToString() != kCamera ||
+      if ((camera_ && !IsCameraContract(*options_.camera_mode)) ||
+          stream->GetSourceId().ToString() != kCamera ||
           stream->GetWidth() != kCameraWidth ||
           stream->GetHeight() != kCameraHeight ||
           stream->GetPixelFormat() != ALLOY_CAPTURE_PIXEL_FORMAT_NV12) {
         Fault("camera start");
       }
-      camera_ = stream;
+      camera_ = stream;  // The latest camera stream gets the frames.
+      cameras_[stream->GetId()] = stream;
       Receipt("ALLOY_LIFETIME_CAMERA_START " + std::to_string(stream->GetId()));
       // The page asks for frames only after it opened the track.
       if (!stream->Started(kCameraWidth, kCameraHeight, kCameraRate,
@@ -374,18 +387,21 @@ class NumberedCapture final : public AlloyCaptureProvider {
       }
       return;
     }
-    if (camera_ && camera_->GetId() == stream_id) {
+    if (auto ended = cameras_.find(stream_id); ended != cameras_.end()) {
       Receipt("ALLOY_LIFETIME_CAMERA_END " + ending);
       // v3 section 1, row 6: the producer sees ENDED by the time the
       // provider learns the ending.
       camera_refused_after_end_ =
-          camera_->IsEnded() &&
-          !camera_->AcquireFrame(kCameraWidth, kCameraHeight,
-                                 ALLOY_CAPTURE_PIXEL_FORMAT_NV12);
+          ended->second->IsEnded() &&
+          !ended->second->AcquireFrame(kCameraWidth, kCameraHeight,
+                                       ALLOY_CAPTURE_PIXEL_FORMAT_NV12);
       camera_order_.push_back("end");
-      camera_ = nullptr;
-      camera_frames_ = false;
-      camera_resume_ = false;
+      if (camera_ == ended->second) {
+        camera_ = nullptr;
+        camera_frames_ = false;
+        camera_resume_ = false;
+      }
+      cameras_.erase(ended);
       camera_endings_.push_back(reason);
       return;
     }
@@ -402,8 +418,8 @@ class NumberedCapture final : public AlloyCaptureProvider {
   }
 
   void OnUnbound(alloy_capture_end_reason_t reason) override {
-    std::lock_guard lock(mutex_);
-    if (!tones_.empty() || camera_ || display_ || display_audio_) {
+    std::unique_lock lock(mutex_);
+    if (!tones_.empty() || !cameras_.empty() || display_ || display_audio_) {
       Fault("unbound with a live stream");
     }
     unbound_reason_ = reason;
@@ -414,11 +430,19 @@ class NumberedCapture final : public AlloyCaptureProvider {
         Receipt(std::string("ALLOY_CAMERA_ENDING_VERIFY ") +
                 (VerifyCameraEnding(reason) ? "ok" : "failed"));
       }
+      if (options_.camera_mode == "unbind") {
+        Receipt(std::string("ALLOY_CAPTURE_UNBIND_VERIFY ") +
+                (VerifyUnbind(reason) ? "ok" : "failed"));
+      }
     }
     if (options_.display_mode) {
       Receipt("ALLOY_DISPLAY_UNBOUND");
     }
     binding_ = nullptr;
+    lock.unlock();
+    if (options_.after_unbound) {
+      options_.after_unbound();
+    }
   }
 
   // The probe's controls, from any thread. False when the action doesn't
@@ -469,8 +493,20 @@ class NumberedCapture final : public AlloyCaptureProvider {
     if (action == "ENDED") {
       return camera_endings_.size() == 1;
     }
+    if (action == "UNBIND" && binding_) {
+      binding_->Unbind();
+      return true;
+    }
     if (!camera_) {
       return false;
+    }
+    if (action == "END" && !camera_->IsEnded()) {
+      camera_->End();
+      return true;
+    }
+    if (action == "REVOKE" && binding_) {
+      binding_->RevokeGrants(camera_->GetDocumentId(), ALLOY_CAPTURE_KIND_CAMERA);
+      return true;
     }
     if (action == "START_FRAMES" && camera_next_ == 1 && !camera_frames_) {
       camera_frames_ = true;
@@ -523,13 +559,30 @@ class NumberedCapture final : public AlloyCaptureProvider {
                                              ALLOY_CAPTURE_REQUEST_DENIED} &&
              camera_endings_ == std::vector{ALLOY_CAPTURE_END_DOCUMENT_ENDED};
     }
+    if (mode == "app-end") {
+      // End() ended the first stream REVOKED and dropped the grant: the
+      // page's next getUserMedia asked again.
+      return camera_requests_ == 2 && camera_starts_ == 2 &&
+             camera_outcomes_ == std::vector(2, ALLOY_CAPTURE_REQUEST_ADMITTED) &&
+             !camera_endings_.empty() &&
+             camera_endings_[0] == ALLOY_CAPTURE_END_REVOKED;
+    }
+    if (mode == "revoke") {
+      // The second stream reused the grant (no request); RevokeGrants ended
+      // both REVOKED; the third asked again.
+      return camera_requests_ == 2 && camera_starts_ == 3 &&
+             camera_outcomes_ == std::vector(2, ALLOY_CAPTURE_REQUEST_ADMITTED) &&
+             camera_endings_.size() >= 2 &&
+             camera_endings_[0] == ALLOY_CAPTURE_END_REVOKED &&
+             camera_endings_[1] == ALLOY_CAPTURE_END_REVOKED;
+    }
     if (IsLiveCameraEnding()) {
       // The page has frames 1-5 and keeps the track; the view goes next.
       return camera_requests_ == 1 && camera_starts_ == 1 &&
              camera_outcomes_ == admitted && camera_ && !camera_->IsEnded() &&
              camera_accepted_ >= 5 && camera_endings_.empty();
     }
-    return (mode == "capture" || mode.starts_with("lifetime-")) &&
+    return (mode == "capture" || mode == "rebound" || mode.starts_with("lifetime-")) &&
            camera_requests_ == 1 && camera_starts_ == 1 &&
            camera_outcomes_ == admitted;
   }
@@ -552,6 +605,18 @@ class NumberedCapture final : public AlloyCaptureProvider {
            camera_outcomes_ ==
                std::vector{ALLOY_CAPTURE_REQUEST_ADMITTED} &&
            camera_endings_ == std::vector{expected} && unbound == expected &&
+           camera_order_ == std::vector<std::string>{"end", "unbound"} &&
+           camera_refused_after_end_ && camera_accepted_ >= 5 &&
+           camera_accepted_after_end_ == 0;
+  }
+
+  // Unbind mid-capture: the live stream ended once UNBOUND, before
+  // OnUnbound(UNBOUND), and refuses frames.
+  bool VerifyUnbind(alloy_capture_end_reason_t unbound) const {
+    return !faulted_ && camera_requests_ == 1 && camera_starts_ == 1 &&
+           camera_outcomes_ == std::vector{ALLOY_CAPTURE_REQUEST_ADMITTED} &&
+           camera_endings_ == std::vector{ALLOY_CAPTURE_END_UNBOUND} &&
+           unbound == ALLOY_CAPTURE_END_UNBOUND &&
            camera_order_ == std::vector<std::string>{"end", "unbound"} &&
            camera_refused_after_end_ && camera_accepted_ >= 5 &&
            camera_accepted_after_end_ == 0;
@@ -761,6 +826,7 @@ class NumberedCapture final : public AlloyCaptureProvider {
   int microphone_ends_ = 0;
   // Camera.
   CefRefPtr<AlloyCaptureVideoStream> camera_;
+  std::map<uint64_t, CefRefPtr<AlloyCaptureVideoStream>> cameras_;  // Live.
   unsigned camera_requests_ = 0;
   unsigned camera_starts_ = 0;
   unsigned camera_next_ = 1;

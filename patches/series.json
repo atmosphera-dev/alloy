@@ -1377,6 +1377,11 @@
       "patch": "cef/0219-capture-api.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0220-camera-endpoint-ending.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

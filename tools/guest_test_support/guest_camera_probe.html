@@ -7,6 +7,7 @@
 <canvas width="160" height="96"></canvas>
 <script type="module">
 import {startCameraPlayback} from './regular_camera_playback.mjs';
+import {contractCases} from './capture_contract.mjs';
 
 // Guest pages report through the title; the app drives the fixture from it.
 const media = navigator.mediaDevices;
@@ -106,6 +107,9 @@ async function run() {
       return {rejection: await rejectCapture({video: {width: {exact: 1280}, height: {exact: 720}}},
                                              ['OverconstrainedError'])};
     default:
+      if (Object.hasOwn(contractCases, mode)) {
+        return contractCases[mode]({media, video, nextFrame, command});
+      }
       throw new Error(`Unknown fixture mode ${mode}`);
   }
 }

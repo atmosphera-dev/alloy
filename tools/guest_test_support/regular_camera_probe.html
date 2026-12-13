@@ -8,6 +8,7 @@
 <canvas width="160" height="96"></canvas>
 <script type="module">
 import {startCameraPlayback} from './regular_camera_playback.mjs';
+import {contractCases} from './capture_contract.mjs';
 
 const media = navigator.mediaDevices;
 const mode = new URLSearchParams(location.search).get('mode');
@@ -264,6 +265,9 @@ async function run() {
     case 'after-navigation':
       return {rejection: await rejectCapture({video: true}, ['NotAllowedError'])};
     default:
+      if (Object.hasOwn(contractCases, mode)) {
+        return contractCases[mode]({media, video, nextFrame, command});
+      }
       throw new Error(`Unknown fixture mode ${mode}`);
   }
 }

@@ -1,0 +1,92 @@
+diff --git a/services/video_capture/BUILD.gn b/services/video_capture/BUILD.gn
+index c52de28..1bd563c 100644
+--- a/services/video_capture/BUILD.gn
++++ b/services/video_capture/BUILD.gn
+@@ -100,3 +100,18 @@ source_set("tests") {
+   # enable the diagnostic by removing this line.
+   configs += [ "//build/config/compiler:no_exit_time_destructors" ]
+ }
++
++# Alloy: how an app-ended camera endpoint ends its consumer, in its own small
++# target.
++test("alloy_video_capture_endpoint_unittests") {
++  sources = [ "alloy_camera_endpoint_ending_unittest.cc" ]
++  deps = [
++    ":lib",
++    "//base/test:test_support",
++    "//media/capture:test_support",
++    "//mojo/core/test:run_all_unittests",
++    "//services/video_capture/public/cpp:mocks",
++    "//testing/gmock",
++    "//testing/gtest",
++  ]
++}
+diff --git a/services/video_capture/shared_memory_virtual_device_mojo_adapter.cc b/services/video_capture/shared_memory_virtual_device_mojo_adapter.cc
+index be10ead..0257f3b 100644
+--- a/services/video_capture/shared_memory_virtual_device_mojo_adapter.cc
++++ b/services/video_capture/shared_memory_virtual_device_mojo_adapter.cc
+@@ -330,6 +330,17 @@ void SharedMemoryVirtualDeviceMojoAdapter::Stop() {
+   }
+ }
+ 
++void SharedMemoryVirtualDeviceMojoAdapter::StopWithError(
++    media::VideoCaptureError error) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (video_frame_handler_.is_bound()) {
++    video_frame_handler_->OnError(error);
++  } else if (video_frame_handler_in_process_) {
++    video_frame_handler_in_process_->OnError(error);
++  }
++  Stop();
++}
++
+ void SharedMemoryVirtualDeviceMojoAdapter::OnReceiverConnectionErrorOrClose() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   Stop();
+diff --git a/services/video_capture/shared_memory_virtual_device_mojo_adapter.h b/services/video_capture/shared_memory_virtual_device_mojo_adapter.h
+index f076fa1..5197194 100644
+--- a/services/video_capture/shared_memory_virtual_device_mojo_adapter.h
++++ b/services/video_capture/shared_memory_virtual_device_mojo_adapter.h
+@@ -62,6 +62,8 @@ class SharedMemoryVirtualDeviceMojoAdapter
+   void InvalidateBuffers() override;
+ 
+   void Stop();
++  // Alloy: tells the consumer `error`, then stops, so the page's track ends.
++  void StopWithError(media::VideoCaptureError error);
+ 
+   // Returns the fixed maximum number of buffers passed to the constructor
+   // of VideoCaptureBufferPoolImpl.
+diff --git a/services/video_capture/virtual_device_enabled_device_factory.cc b/services/video_capture/virtual_device_enabled_device_factory.cc
+index e17ddbe..72faf89 100644
+--- a/services/video_capture/virtual_device_enabled_device_factory.cc
++++ b/services/video_capture/virtual_device_enabled_device_factory.cc
+@@ -123,6 +123,13 @@ class VirtualDeviceEnabledDeviceFactory::VirtualDeviceEntry {
+       gmb_device_->Stop();
+   }
+ 
++  // Alloy camera endpoints are shared memory only: the texture and GPU
++  // memory buffer additions refuse them.
++  void StopDeviceWithError(media::VideoCaptureError error) {
++    CHECK(shared_memory_device_);
++    shared_memory_device_->StopWithError(error);
++  }
++
+   media::VideoCaptureDeviceInfo device_info() const { return device_info_; }
+ 
+  private:
+@@ -439,7 +446,14 @@ void VirtualDeviceEnabledDeviceFactory::OnGetDeviceInfos(
+ void VirtualDeviceEnabledDeviceFactory::
+     OnVirtualDeviceProducerConnectionErrorOrClose(
+         const std::string& device_id) {
+-  virtual_devices_by_id_.at(device_id).StopDevice();
++  if (media::IsAlloyCameraEndpoint(device_id)) {
++    // The app ended the camera stream: the consumer's track ends, as for a
++    // lost device, rather than stopping without a reason.
++    virtual_devices_by_id_.at(device_id).StopDeviceWithError(
++        media::VideoCaptureError::kVideoCaptureManagerDeviceConnectionLost);
++  } else {
++    virtual_devices_by_id_.at(device_id).StopDevice();
++  }
+   virtual_devices_by_id_.erase(device_id);
+   if (!media::IsAlloyCameraEndpoint(device_id)) {
+     EmitDevicesChangedEvent();

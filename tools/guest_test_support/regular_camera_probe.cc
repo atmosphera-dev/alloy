@@ -54,6 +54,13 @@ class Client final : public CefClient,
         options.microphone_allow = true;
         options.microphone_receipts = true;
       }
+      if (mode_ == "unbind") {
+        // After the binding's OnUnbound, bind the view again on the UI thread.
+        CefRefPtr<Client> self(this);
+        options.after_unbound = [self, browser] {
+          CefPostTask(TID_UI, new RebindTask(self, browser));
+        };
+      }
       fixture_ = new alloy_fixture::NumberedCapture(std::move(options));
       if (!fixture_->Attach(AlloyCaptureBindBrowser(browser, fixture_))) {
         std::cerr << "Camera binding failed\n";
@@ -140,6 +147,16 @@ class Client final : public CefClient,
     CefPostDelayedTask(TID_UI, new AwaitTask(this, browser, attempts - 1), 50);
   }
 
+  // The "unbind" case: a new fixture binds the view once the first binding
+  // ended (Clarification 8); the page then captures from it.
+  void Rebind(CefRefPtr<CefBrowser> browser) {
+    fixture_ = new alloy_fixture::NumberedCapture({.camera_mode = "rebound"});
+    if (!fixture_->Attach(AlloyCaptureBindBrowser(browser, fixture_))) {
+      std::cerr << "Camera rebind failed\n";
+      browser->GetHost()->CloseBrowser(true);
+    }
+  }
+
  private:
   const std::string url_;
   const std::string mode_;
@@ -149,6 +166,18 @@ class Client final : public CefClient,
   bool passed_ = false;
   bool renderer_killed_ = false;
   IMPLEMENT_REFCOUNTING(Client);
+
+  class RebindTask final : public CefTask {
+   public:
+    RebindTask(CefRefPtr<Client> client, CefRefPtr<CefBrowser> browser)
+        : client_(client), browser_(browser) {}
+    void Execute() override { client_->Rebind(browser_); }
+
+   private:
+    const CefRefPtr<Client> client_;
+    const CefRefPtr<CefBrowser> browser_;
+    IMPLEMENT_REFCOUNTING(RebindTask);
+  };
 
   class AwaitTask final : public CefTask {
    public:

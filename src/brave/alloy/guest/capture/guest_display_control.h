@@ -22,10 +22,16 @@ inline constexpr char kDisplayMute[] = "display-mute";
 // The app ends the stream (REVOKED), or reports a late device failure.
 inline constexpr char kDisplayStop[] = "display-stop";
 inline constexpr char kDisplayDeviceError[] = "display-device-error";
+// Display audio: the app's Started answer travels with its sealed PCM ring
+// (guest::kDisplayAudioRingOperation); a Fail uses kDisplayFail. Packets
+// name one ring credit each, as the microphone's do.
+inline constexpr char kDisplayAudioPacket[] = "display-audio-packet";
 // Guest -> app events. Request and stream endings reuse the camera payloads.
 inline constexpr char kDisplayRequest[] = "display-request";
 inline constexpr char kDisplayRequestEnded[] = "display-request-ended";
 inline constexpr char kDisplayStart[] = "display-start";
+// The display audio stream of the same source; payload as kDisplayStart.
+inline constexpr char kDisplayAudioStart[] = "display-audio-start";
 inline constexpr char kDisplayRefresh[] = "display-refresh";
 inline constexpr char kDisplayEnd[] = "display-end";
 inline constexpr char kDisplayUnbound[] = "display-unbound";
@@ -42,6 +48,14 @@ UnpackDisplayConsent(const std::string& payload);
 
 bool PackDisplayStart(const DisplayStreamInfo& info, std::string* payload);
 std::optional<DisplayStreamInfo> UnpackDisplayStart(const std::string& payload);
+
+// The metadata of the app's display audio ring: its stream and the app's
+// valid Started settings (channels, capacity).
+bool PackDisplayAudioRing(guest::Owner owner,
+                          const AudioStartSettings& settings,
+                          std::string* payload);
+std::optional<std::pair<guest::Owner, AudioStartSettings>>
+UnpackDisplayAudioRing(const std::string& payload);
 
 // Refresh, stop and device error name only the stream's exact owner.
 bool PackDisplayOwner(guest::Owner owner, std::string* payload);

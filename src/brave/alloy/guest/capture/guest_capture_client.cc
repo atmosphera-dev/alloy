@@ -82,6 +82,11 @@ class Client final : public guest::ExtensionSink,
     DisplayStreamInfo info;
     scoped_refptr<VideoStreamStart> start;
     std::unique_ptr<VideoFramePool> pool;  // Set once the app started it.
+    // Audio streams: the ring is sent with the app's Started answer and
+    // written once the guest has mapped it.
+    scoped_refptr<AudioStreamStart> audio_start;
+    std::unique_ptr<GuestMicrophoneRing> ring;
+    bool ring_mapped = false;
   };
 
   template <typename Method, typename... Args>
@@ -424,6 +429,8 @@ class Client final : public guest::ExtensionSink,
       if (const auto end = UnpackCameraRequestEnd(payload)) DisplayRequestEnded(*end);
     } else if (operation == kDisplayStart) {
       if (auto info = UnpackDisplayStart(payload)) DisplayStart(std::move(*info));
+    } else if (operation == kDisplayAudioStart) {
+      if (auto info = UnpackDisplayStart(payload)) DisplayAudioStart(std::move(*info));
     } else if (operation == kDisplayRefresh) {
       const auto owner = UnpackDisplayOwner(payload);
       auto* stream = owner ? FindDisplay(*owner) : nullptr;
@@ -440,9 +447,9 @@ class Client final : public guest::ExtensionSink,
     if (display_requests_.contains(owner.request)) {
       return;
     }
-    // Display audio isn't routed for guest views yet: never offered.
+    // Audio of the chosen source only where the page asked for it.
     auto consent = std::make_shared<DisplayConsent>(
-        /*audio_allowed=*/false,
+        info.audio_requested,
         base::BindOnce([](std::weak_ptr<Client> weak, Owner original,
                           std::optional<DisplaySelection> selection) {
           if (auto self = weak.lock()) {
@@ -511,6 +518,86 @@ class Client final : public guest::ExtensionSink,
     }
   }
 
+  void DisplayAudioStart(DisplayStreamInfo info) {
+    const auto id = info.owner.generation;
+    if (display_streams_.contains(id)) {
+      return;
+    }
+    info.kind = DisplayStreamKind::kAudio;
+    auto start = base::MakeRefCounted<AudioStreamStart>(
+        runner_,
+        base::BindOnce(&Client::OnDisplayAudioStartAnswer, weak_from_this(), info.owner));
+    DisplayStream stream{info};
+    stream.audio_start = start;
+    display_streams_.emplace(id, std::move(stream));
+    display_->OnAudioStreamStart(info, std::move(start));
+  }
+
+  static void OnDisplayAudioStartAnswer(std::weak_ptr<Client> weak, Owner owner,
+                                        AudioStreamStart::Result result) {
+    if (auto self = weak.lock()) self->DisplayAudioStartAnswer(owner, std::move(result));
+  }
+
+  // A valid Started sends the ring once, carrying the settings; the guest
+  // starts the stream when it maps the ring, or fails it.
+  void DisplayAudioStartAnswer(Owner owner, AudioStreamStart::Result result) {
+    auto* stream = FindDisplay(owner);
+    if (retired_ || !stream || stream->ring ||
+        stream->info.kind != DisplayStreamKind::kAudio) {
+      return;
+    }
+    stream->audio_start = nullptr;
+    std::string payload;
+    if (result.has_value()) {
+      auto ring = std::make_unique<GuestMicrophoneRing>(owner, *clock_);
+      if (ring->Configure(result->channels) &&
+          PackDisplayAudioRing(owner, *result, &payload)) {
+        auto fd = ring->DuplicateRing();
+        stream->ring = std::move(ring);
+        if (endpoint_.capture_resource(guest::kDisplayAudioRingOperation,
+                std::move(payload), std::move(fd),
+                [weak = weak_from_this(), owner](ProviderResult status, uint64_t,
+                                                 std::string) {
+                  if (auto self = weak.lock()) {
+                    self->Post(&Client::OnDisplayAudioRing, owner,
+                               status == ProviderResult::kOk);
+                  }
+                })) {
+          return;
+        }
+      }
+      result = base::unexpected(CaptureStartFailure::kError);
+    }
+    if (PackCameraFail(owner, result.error(), &payload)) {
+      endpoint_.call(Feature::kCapture, kDisplayFail, std::move(payload), {});
+    }
+  }
+
+  // A refused ring has already failed the start in the guest; its ending
+  // follows from there.
+  void OnDisplayAudioRing(Owner owner, bool mapped) {
+    auto* stream = FindDisplay(owner);
+    if (!retired_ && stream && stream->ring && mapped) {
+      stream->ring_mapped = true;
+    }
+  }
+
+  void ReleaseDisplayAudio(GuestMicrophoneCredit expected, ProviderResult result,
+                           std::string response) {
+    auto* stream = FindDisplay(expected.owner);
+    const auto returned = UnpackGuestMicrophoneCredit(response);
+    if (stream && stream->ring && result == ProviderResult::kOk && returned &&
+        returned->owner == expected.owner && returned->index == expected.index) {
+      stream->ring->Release(*returned);
+    }
+  }
+
+  // Whether the app may address a display stream: a started video pool or a
+  // mapped audio ring.
+  static bool IsDisplayStarted(const DisplayStream& stream) {
+    return stream.pool || stream.ring_mapped;
+  }
+
   DisplayStream* FindDisplay(Owner owner) {
     const auto found = display_streams_.find(owner.generation);
     return found != display_streams_.end() && found->second.info.owner == owner
@@ -528,7 +615,9 @@ class Client final : public guest::ExtensionSink,
   // The app sees each stream end once, from the guest or from disconnection.
   void EndDisplay(DisplayStream stream, CaptureEndReason reason) {
     if (stream.start) stream.start->Cancel();
+    if (stream.audio_start) stream.audio_start->Cancel();
     if (stream.pool) stream.pool->Retire();
+    if (stream.ring) stream.ring->Retire();
     display_->OnStreamEnded(stream.info.owner.generation, reason);
   }
 
@@ -562,7 +651,8 @@ class Client final : public guest::ExtensionSink,
   bool DisplayControl(uint64_t stream_id, const char* operation) {
     const auto found = display_streams_.find(stream_id);
     std::string payload;
-    return !retired_ && found != display_streams_.end() && found->second.pool &&
+    return !retired_ && found != display_streams_.end() &&
+           IsDisplayStarted(found->second) &&
            PackDisplayOwner(found->second.info.owner, &payload) &&
            endpoint_.call(Feature::kCapture, operation, std::move(payload), {});
   }
@@ -572,6 +662,23 @@ class Client final : public guest::ExtensionSink,
   }
   bool FailStream(uint64_t stream_id) override {
     return DisplayControl(stream_id, kDisplayDeviceError);
+  }
+  bool WriteAudio(uint64_t stream_id, MicrophonePacket packet) override {
+    const auto found = display_streams_.find(stream_id);
+    if (retired_ || found == display_streams_.end() || !found->second.ring_mapped) {
+      return false;
+    }
+    auto credit = found->second.ring->Write(std::move(packet));
+    std::string payload;
+    return credit && PackGuestMicrophoneCredit(*credit, &payload) &&
+        endpoint_.call(Feature::kCapture, kDisplayAudioPacket, std::move(payload),
+          [weak = weak_from_this(), expected = *credit](ProviderResult result,
+                                                         uint64_t, std::string response) {
+            if (auto self = weak.lock()) {
+              self->Post(&Client::ReleaseDisplayAudio, expected, result,
+                         std::move(response));
+            }
+          });
   }
 
   // GuestCaptureFeed, on the provider sequence.

@@ -71,6 +71,11 @@ class GuestMicrophoneClientTest : public testing::Test {
     endpoint.capture_resource = [this](std::string operation, std::string payload,
                                        base::ScopedFD fd,
                                        guest::ExtensionCompletion completion) {
+      if (operation == guest::kDisplayAudioRingOperation) {
+        audio_rings.push_back({std::move(payload), std::move(fd),
+                               std::move(completion)});
+        return true;
+      }
       if (operation == guest::kCameraFrameOperation ||
           operation == guest::kDisplayFrameOperation) {
         frame_operations.push_back(operation);
@@ -134,6 +139,7 @@ class GuestMicrophoneClientTest : public testing::Test {
     guest::ExtensionCompletion completion;
   };
   std::vector<FrameCall> frames;
+  std::vector<FrameCall> audio_rings;
   std::vector<std::string> frame_operations;
   int mapped = 0;
   bool ready = false;
@@ -405,6 +411,9 @@ class DisplayProviderFake final : public DisplayProvider {
   void OnAudioStreamStart(const DisplayStreamInfo& info,
                           scoped_refptr<AudioStreamStart> reply) override {
     events.push_back("audio-start");
+    EXPECT_EQ(DisplayStreamKind::kAudio, info.kind);
+    source = info.source;
+    audio_start = std::move(reply);
   }
   void OnRefreshRequested(uint64_t id) override { refreshes.push_back(id); }
   void OnStreamEnded(uint64_t id, CaptureEndReason reason) override {
@@ -415,6 +424,7 @@ class DisplayProviderFake final : public DisplayProvider {
 
   std::shared_ptr<DisplayConsent> consent;
   scoped_refptr<VideoStreamStart> start;
+  scoped_refptr<AudioStreamStart> audio_start;
   DisplaySource source;
   std::vector<uint64_t> refreshes;
   std::vector<std::string> events;
@@ -481,11 +491,10 @@ class GuestDisplayClientTest : public GuestMicrophoneClientTest {
   std::shared_ptr<GuestCaptureFeed> feed;
 };
 
-TEST_F(GuestDisplayClientTest, SelectionAnswersTheExactRequestWithoutAudio) {
+TEST_F(GuestDisplayClientTest, SelectionSharesAudioOnlyWhenThePageAskedForIt) {
   BindDisplay();
   DisplayRequestInfo info;
   info.owner = kOwner;
-  info.audio_requested = true;
   std::string payload;
   ASSERT_TRUE(PackDisplayRequest(info, &payload));
   Send(kDisplayRequest, payload);
@@ -494,10 +503,85 @@ TEST_F(GuestDisplayClientTest, SelectionAnswersTheExactRequestWithoutAudio) {
   ASSERT_TRUE(display->consent->Allow({kScreen, false}));
   tasks.RunUntilIdle();
   EXPECT_EQ(kDisplayConsent, calls.back().operation);
-  const auto answer = UnpackDisplayConsent(calls.back().payload);
+  auto answer = UnpackDisplayConsent(calls.back().payload);
   ASSERT_TRUE(answer && answer->second);
   EXPECT_EQ(kOwner, answer->first);
   EXPECT_EQ(kScreen, answer->second->source);
+  EXPECT_FALSE(answer->second->with_audio);
+  info.owner = {2, 3, 7, 7};
+  info.audio_requested = true;
+  ASSERT_TRUE(PackDisplayRequest(info, &payload));
+  Send(kDisplayRequest, payload);
+  ASSERT_TRUE(display->consent->Allow({kScreen, true}));
+  tasks.RunUntilIdle();
+  answer = UnpackDisplayConsent(calls.back().payload);
+  ASSERT_TRUE(answer && answer->second);
+  EXPECT_EQ(info.owner, answer->first);
+  EXPECT_TRUE(answer->second->with_audio);
+}
+
+TEST_F(GuestDisplayClientTest, AudioStartedSendsOneRingThenCreditedPackets) {
+  BindDisplay();
+  std::string payload;
+  ASSERT_TRUE(PackDisplayStart({kOwner, kScreen, 3}, &payload));
+  Send(kDisplayAudioStart, payload);
+  ASSERT_TRUE(display->audio_start);
+  EXPECT_FALSE(display->start);
+  EXPECT_EQ(kScreen, display->source);
+  const auto calls_before = calls.size();
+  EXPECT_FALSE(display->audio_start->Started(3, 8));
+  ASSERT_TRUE(display->audio_start->Started(2, 16));
+  tasks.RunUntilIdle();
+  ASSERT_EQ(1u, audio_rings.size());
+  EXPECT_EQ(calls_before, calls.size());  // The ring is the Started answer.
+  const auto ring = UnpackDisplayAudioRing(audio_rings[0].payload);
+  ASSERT_TRUE(ring);
+  EXPECT_EQ(kOwner, ring->first);
+  EXPECT_EQ((AudioStartSettings{2, 16}), ring->second);
+  GuestMicrophoneReader guest_ring(kOwner, 2);
+  ASSERT_TRUE(guest_ring.Map(audio_rings[0].fd));
+  MicrophonePacket packet{std::vector<float>(2 * kMicrophonePacketFrames, 0.5f),
+                          base::TimeTicks::Now(), {}, 0};
+  // Nothing is sent before the guest has mapped the ring.
+  EXPECT_FALSE(feed->WriteAudio(kOwner.generation, packet));
+  EXPECT_FALSE(feed->EndStream(kOwner.generation));
+  audio_rings[0].completion(ProviderResult::kOk, 0, {});
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(feed->WriteAudio(kOwner.generation, packet));
+  EXPECT_EQ(kDisplayAudioPacket, calls.back().operation);
+  const auto credit = UnpackGuestMicrophoneCredit(calls.back().payload);
+  ASSERT_TRUE(credit);
+  EXPECT_EQ(kOwner, credit->owner);
+  EXPECT_EQ(1u, credit->index);
+  // Video calls don't address the audio stream.
+  EXPECT_FALSE(feed->SetMuted(kOwner.generation, true));
+  ASSERT_TRUE(feed->EndStream(kOwner.generation));
+  EXPECT_EQ(kDisplayStop, calls.back().operation);
+  ASSERT_TRUE(PackCameraEnd({kOwner, CaptureEndReason::kRevoked}, &payload));
+  Send(kDisplayEnd, payload);
+  EXPECT_EQ(std::vector{CaptureEndReason::kRevoked}, display->endings);
+  packet.first_sample += base::Milliseconds(10);
+  EXPECT_FALSE(feed->WriteAudio(kOwner.generation, packet));
+}
+
+TEST_F(GuestDisplayClientTest, AudioStartFailureIsSentAsAFail) {
+  BindDisplay();
+  std::string payload;
+  ASSERT_TRUE(PackDisplayStart({kOwner, kScreen, 3}, &payload));
+  Send(kDisplayAudioStart, payload);
+  ASSERT_TRUE(display->audio_start);
+  ASSERT_TRUE(display->audio_start->Fail(CaptureStartFailure::kNotFound));
+  tasks.RunUntilIdle();
+  EXPECT_TRUE(audio_rings.empty());
+  EXPECT_EQ(kDisplayFail, calls.back().operation);
+  const auto failed = UnpackCameraFail(calls.back().payload);
+  ASSERT_TRUE(failed);
+  EXPECT_EQ(kOwner, failed->first);
+  EXPECT_EQ(CaptureStartFailure::kNotFound, failed->second);
+  // A disconnect still ends the pending stream once.
+  sink->Retire();
+  tasks.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureEndReason::kDisconnected}, display->endings);
 }
 
 TEST_F(GuestDisplayClientTest, FramesOfAnySizeUseDisplaySlotsAndRefreshArrives) {

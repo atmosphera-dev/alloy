@@ -13,16 +13,10 @@ namespace alloy::capture {
 GuestDisplayHost::GuestDisplayHost(
     std::shared_ptr<const guest::media::SessionClock> clock,
     Event event,
-    FrameSink frames,
-    MuteSink mute,
-    StreamControl stop,
-    StreamControl device_error)
+    Sinks sinks)
     : clock_(std::move(clock)),
       event_(std::move(event)),
-      frames_(std::move(frames)),
-      mute_(std::move(mute)),
-      stop_(std::move(stop)),
-      device_error_(std::move(device_error)) {}
+      sinks_(std::move(sinks)) {}
 
 GuestDisplayHost::~GuestDisplayHost() = default;
 
@@ -122,27 +116,31 @@ bool GuestDisplayHost::Started(const std::string& payload) {
 bool GuestDisplayHost::Fail(const std::string& payload) {
   const auto failed = UnpackCameraFail(payload);
   auto* stream = failed ? Find(failed->first) : nullptr;
-  if (!stream || !stream->reply) {
-    return false;
+  if (stream && stream->reply) {
+    return std::move(stream->reply)->Fail(failed->second);
   }
-  return std::move(stream->reply)->Fail(failed->second);
+  if (stream && stream->audio_reply) {
+    return std::move(stream->audio_reply)->Fail(failed->second);
+  }
+  return false;
 }
 
 bool GuestDisplayHost::Mute(const std::string& payload) {
   const auto mute = UnpackCameraMute(payload);
   auto* stream = mute ? Find(mute->first) : nullptr;
-  return stream && stream->capacity &&
-         mute_(stream->info.owner.generation, mute->second);
+  return stream && stream->info.kind == DisplayStreamKind::kVideo &&
+         stream->capacity &&
+         sinks_.mute(stream->info.owner.generation, mute->second);
 }
 
 bool GuestDisplayHost::Stop(const std::string& payload) {
   auto* stream = FindLive(payload);
-  return stream && stop_(stream->info.owner.generation);
+  return stream && sinks_.stop(stream->info.owner.generation);
 }
 
 bool GuestDisplayHost::DeviceError(const std::string& payload) {
   auto* stream = FindLive(payload);
-  return stream && device_error_(stream->info.owner.generation);
+  return stream && sinks_.device_error(stream->info.owner.generation);
 }
 
 void GuestDisplayHost::Frame(const std::string& payload,
@@ -156,7 +154,8 @@ void GuestDisplayHost::Frame(const std::string& payload,
                                : std::nullopt;
   std::string credit;
   // Any valid size and pixel format, per frame.
-  if (!stream || !stream->capacity || !layout || !captured ||
+  if (!stream || stream->info.kind != DisplayStreamKind::kVideo ||
+      !stream->capacity || !layout || !captured ||
       notice->credit.slot >= stream->capacity ||
       notice->credit.token <= stream->last_token ||
       *captured < stream->last_capture ||
@@ -173,7 +172,7 @@ void GuestDisplayHost::Frame(const std::string& payload,
   stream->last_token = notice->credit.token;
   stream->last_capture = *captured;
   const auto bytes = mapping->bytes();
-  frames_({stream->info.owner.generation, notice->format, bytes, *captured,
+  sinks_.frames({stream->info.owner.generation, notice->format, bytes, *captured,
            base::BindOnce(
                [](std::unique_ptr<SealedFrameMapping>, Receipt receipt,
                   std::string credit) {
@@ -184,7 +183,60 @@ void GuestDisplayHost::Frame(const std::string& payload,
 
 void GuestDisplayHost::OnAudioStreamStart(const DisplayStreamInfo& info,
                                           scoped_refptr<AudioStreamStart> reply) {
-  reply->Fail(CaptureStartFailure::kError);
+  std::string payload;
+  if (!PackDisplayStart(info, &payload) ||
+      !event_(kDisplayAudioStart, std::move(payload))) {
+    reply->Fail(CaptureStartFailure::kError);
+    return;
+  }
+  Stream stream{info};
+  stream.audio_reply = std::move(reply);
+  streams_.insert_or_assign(info.owner.generation, std::move(stream));
+}
+
+bool GuestDisplayHost::AudioRing(const std::string& payload,
+                                 const base::ScopedFD& fd) {
+  const auto ring = UnpackDisplayAudioRing(payload);
+  auto* stream = ring ? Find(ring->first) : nullptr;
+  if (!stream || !stream->audio_reply || stream->ring) {
+    return false;
+  }
+  auto reply = std::move(stream->audio_reply);
+  auto reader = std::make_unique<GuestMicrophoneReader>(stream->info.owner,
+                                                        ring->second.channels);
+  // The app's Started was valid when it sent the ring; a ring the guest
+  // can't map, or a refused Started, still answers the start exactly once.
+  if (!reader->Map(fd) ||
+      !reply->Started(ring->second.channels, ring->second.capacity)) {
+    reply->Fail(CaptureStartFailure::kError);
+    return false;
+  }
+  stream->ring = std::move(reader);
+  stream->capacity = ring->second.capacity;
+  return true;
+}
+
+bool GuestDisplayHost::AudioPacket(const std::string& payload,
+                                   std::string* receipt) {
+  const auto credit = UnpackGuestMicrophoneCredit(payload);
+  auto* stream = credit ? Find(credit->owner) : nullptr;
+  if (!stream || !stream->ring || !stream->ring->mapped()) {
+    return false;
+  }
+  auto& ring = *stream->ring;
+  const auto limit = ring.Snapshot();
+  auto packet = limit ? ring.Read(*credit, *clock_, *limit) : std::nullopt;
+  if (ring.invalid()) {
+    // 2A (l): a watermark that isn't monotonic or within capacity.
+    sinks_.protocol_fault(stream->info.owner.generation);
+    return false;
+  }
+  if (!packet || !PackGuestMicrophoneCredit(*credit, receipt)) {
+    return false;
+  }
+  // The credit describes completion of the copy, not ingress success.
+  sinks_.audio(stream->info.owner.generation, std::move(*packet));
+  return true;
 }
 
 void GuestDisplayHost::OnRefreshRequested(uint64_t stream_id) {

@@ -419,13 +419,12 @@ class DisplayView final : public WebContentsObserver,
                             weak_factory_.GetWeakPtr()),
         app_pools);
     transport_ = transport.get();
-    // Regular views route display audio through the AudioService ingress the
-    // microphone uses. Guest views don't offer display audio yet.
+    // Display audio goes through the AudioService ingress the microphone
+    // uses, in every view type; guest views feed it from the app's ring.
     broker_ = std::make_unique<DisplayBroker>(
         std::move(provider), std::move(transport),
         GetOrCreateAlloyCaptureViewOwner(*web_contents()),
-        app_pools ? alloy::capture::CreateBrowserMicrophoneTransport()
-                  : nullptr);
+        alloy::capture::CreateBrowserMicrophoneTransport());
     return true;
   }
 
@@ -574,6 +573,11 @@ bool EndAlloyDisplayStream(WebContents& view, uint64_t stream_id) {
 bool FailAlloyDisplayStream(WebContents& view, uint64_t stream_id) {
   auto* state = FindDisplayView(view);
   return state && state->broker() && state->broker()->DeviceError(stream_id);
+}
+
+bool AlloyDisplayProtocolFault(WebContents& view, uint64_t stream_id) {
+  auto* state = FindDisplayView(view);
+  return state && state->broker() && state->broker()->ProtocolFault(stream_id);
 }
 
 std::unique_ptr<media::VideoCaptureDevice> TakeAlloyDisplayDevice(

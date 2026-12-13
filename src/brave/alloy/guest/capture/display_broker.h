@@ -153,6 +153,9 @@ class DisplayBroker {
   void RevokeDocument(CaptureViewOwner::Document document);
   // A later Fail from the app: the live stream ends as a device error.
   bool DeviceError(uint64_t stream_id);
+  // The app's transport broke its contract (an invalid ring watermark, 2A
+  // (l)): the stream ends PROTOCOL_FAULT.
+  bool ProtocolFault(uint64_t stream_id);
   // Chromium asks for a frame (a static source); live streams only.
   void RequestRefresh(Endpoint endpoint);
   void Unbind(CaptureEndReason reason = CaptureEndReason::kUnbound);

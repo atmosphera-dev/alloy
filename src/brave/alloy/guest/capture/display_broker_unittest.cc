@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/capture/display_broker.h"
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <utility>
@@ -423,6 +424,65 @@ TEST_F(DisplayAudioBrokerTest, AStartFailureBeforePublicationEndsBoth) {
                          CaptureEndReason::kStartFailed}),
             provider_->endings);
   EXPECT_EQ(1, ready_count_);
+}
+
+// Clarification 5: whichever start fails first, the page gets that start's
+// error and each stream ends START_FAILED exactly once; never video-only.
+TEST_F(DisplayAudioBrokerTest, EitherStartFailureFailsBothStreamsOnceEach) {
+  for (const bool audio_fails : {true, false}) {
+    provider_->consent.reset();
+    ready_.reset();
+    ready_count_ = 0;
+    provider_->endings.clear();
+    provider_->ended_ids.clear();
+    auto release = Request(/*audio=*/true);
+    ASSERT_TRUE(provider_->consent->Allow({kScreen, true}));
+    task_environment_.RunUntilIdle();
+    if (audio_fails) {
+      // Video is live and registered; audio fails before publication.
+      ASSERT_TRUE(provider_->reply->Started(kInitial, 3));
+      task_environment_.RunUntilIdle();
+      std::move(transport_->registered).Run(true);
+      ASSERT_TRUE(provider_->audio_reply->Fail(CaptureStartFailure::kNotFound));
+    } else {
+      // Audio is registered; video fails.
+      ASSERT_TRUE(provider_->audio_reply->Started(2, 8));
+      task_environment_.RunUntilIdle();
+      std::move(audio_->registered).Run(true);
+      ASSERT_TRUE(provider_->reply->Fail(CaptureStartFailure::kBusy));
+    }
+    task_environment_.RunUntilIdle();
+    ASSERT_TRUE(ready_);
+    EXPECT_EQ(audio_fails ? CaptureStartFailure::kNotFound
+                          : CaptureStartFailure::kBusy,
+              ready_->error());
+    EXPECT_EQ(1, ready_count_);
+    EXPECT_EQ((std::vector{CaptureEndReason::kStartFailed,
+                           CaptureEndReason::kStartFailed}),
+              provider_->endings);
+    auto ids = provider_->ended_ids;
+    std::sort(ids.begin(), ids.end());
+    auto expected = std::vector{provider_->stream_id, provider_->audio_id};
+    std::sort(expected.begin(), expected.end());
+    EXPECT_EQ(expected, ids);
+    // A later page stop or document end changes nothing.
+    release.RunAndReset(CaptureStopReason::kTrackStopped);
+    task_environment_.RunUntilIdle();
+    EXPECT_EQ(2u, provider_->endings.size());
+  }
+}
+
+TEST_F(DisplayAudioBrokerTest, AProtocolFaultEndsOnlyThatStream) {
+  auto release = StartPair();
+  std::move(audio_->registered).Run(true);
+  ASSERT_TRUE(ready_ && ready_->has_value());
+  EXPECT_FALSE(broker_->ProtocolFault(provider_->audio_id + 100));
+  EXPECT_TRUE(broker_->ProtocolFault(provider_->audio_id));
+  EXPECT_FALSE(broker_->ProtocolFault(provider_->audio_id));
+  task_environment_.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureEndReason::kProtocolFault}, provider_->endings);
+  EXPECT_EQ(std::vector{provider_->audio_id}, provider_->ended_ids);
+  EXPECT_EQ(std::vector{ready_->value().audio}, audio_->revocations);
 }
 
 TEST_F(DisplayAudioBrokerTest, AudioEndsIndependentlyWithThePagesReason) {

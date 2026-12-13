@@ -49,6 +49,10 @@ class GuestCaptureFeed {
   // device failure (DEVICE_ERROR).
   virtual bool EndStream(uint64_t stream_id) = 0;
   virtual bool FailStream(uint64_t stream_id) = 0;
+  // Display audio: one 10 ms planar packet at 48 kHz, stamped with the app's
+  // capture time, into the stream's ring. False before the guest has the
+  // ring, when the ring is full or after the stream ended.
+  virtual bool WriteAudio(uint64_t stream_id, MicrophonePacket packet) = 0;
 };
 
 using GuestCaptureReady =

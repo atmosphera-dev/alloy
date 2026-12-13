@@ -18,14 +18,16 @@ inline constexpr char kGuardedPublicationOperation[] = "complete-publication-ui"
 inline constexpr char kMicrophoneRingOperation[] = "microphone-ring";
 inline constexpr char kCameraFrameOperation[] = "camera-frame";
 inline constexpr char kDisplayFrameOperation[] = "display-frame";
+inline constexpr char kDisplayAudioRingOperation[] = "display-audio-ring";
 // Capture calls paired with exactly one app FD on the resource lane: the
-// microphone's sealed ring, or one sealed camera or display slot per
-// submitted frame.
+// microphone's or a display audio stream's sealed ring, or one sealed camera
+// or display slot per submitted frame.
 inline bool IsCaptureResource(Feature feature, std::string_view operation) {
   return feature == Feature::kCapture &&
          (operation == kMicrophoneRingOperation ||
           operation == kCameraFrameOperation ||
-          operation == kDisplayFrameOperation);
+          operation == kDisplayFrameOperation ||
+          operation == kDisplayAudioRingOperation);
 }
 // These calls publish an exact interaction receipt if they reach native
 // arbitration. Calls refused before admission still complete by reply alone.

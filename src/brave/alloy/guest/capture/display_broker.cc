@@ -411,6 +411,16 @@ bool DisplayBroker::DeviceError(uint64_t stream_id) {
   return true;
 }
 
+bool DisplayBroker::ProtocolFault(uint64_t stream_id) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  const auto endpoint = FindStream(stream_id);
+  if (endpoint.is_empty() || !FindLive(endpoint)) {
+    return false;
+  }
+  End(endpoint, CaptureEndReason::kProtocolFault);
+  return true;
+}
+
 void DisplayBroker::RequestRefresh(Endpoint endpoint) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   const auto it = streams_.find(endpoint);

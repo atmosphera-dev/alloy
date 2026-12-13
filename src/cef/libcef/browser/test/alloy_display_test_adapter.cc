@@ -413,7 +413,10 @@ extern "C" CEF_EXPORT bool alloy_test_bind_guest_numbered_display(
                  return feed->SetMuted(stream, muted);
                },
                [feed](uint64_t stream) { return feed->EndStream(stream); },
-               [feed](uint64_t stream) { return feed->FailStream(stream); }});
+               [feed](uint64_t stream) { return feed->FailStream(stream); },
+               [feed](uint64_t stream, MicrophonePacket packet) {
+                 return feed->WriteAudio(stream, std::move(packet));
+               }});
         }
         ready(context, ok && feed);
       });

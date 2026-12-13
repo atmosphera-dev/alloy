@@ -239,6 +239,10 @@ class NativeView final : public CefClient,
       ok = display_->Stop(payload);
     } else if (operation == capture::kDisplayDeviceError && display_ && !closing_) {
       ok = display_->DeviceError(payload);
+    } else if (operation == capture::kDisplayAudioPacket && display_ && !closing_) {
+      // The receipt is the credit: the ring slot was copied.
+      auto display = display_;
+      ok = display->AudioPacket(payload, &response);
     }
     reply(ok ? ProviderResult::kOk : ProviderResult::kFailed, std::move(response));
   }
@@ -251,6 +255,13 @@ class NativeView final : public CefClient,
             reply(ok ? ProviderResult::kOk : ProviderResult::kFailed,
                   std::move(credit));
           }, std::move(reply)));
+      return;
+    }
+    if (operation == kDisplayAudioRingOperation && display_ && !closing_) {
+      // The app's Started answer for a display audio stream, with its ring.
+      auto display = display_;
+      const bool ok = display->AudioRing(payload, fd);
+      reply(ok ? ProviderResult::kOk : ProviderResult::kFailed, {});
       return;
     }
     if (operation == kCameraFrameOperation && camera_ && !closing_) {
@@ -675,37 +686,47 @@ class NativeView final : public CefClient,
     auto view = [weak]() -> content::WebContents* {
       return weak && !weak->closing_ ? weak->web_contents() : nullptr;
     };
+    capture::GuestDisplayHost::Sinks sinks;
+    sinks.frames = [view](capture::GuestCameraHost::DeliveredFrame frame) {
+      auto* contents = view();
+      if (!contents) {
+        std::move(frame.release).Run();
+        return;
+      }
+      content::DeliverAlloyDisplayFrame(
+          *contents, frame.stream_id, frame.format, frame.bytes, frame.captured,
+          frame.format.pixel_format == capture::VideoPixelFormat::kArgb8888
+              ? gfx::ColorSpace::CreateSRGB()
+              : gfx::ColorSpace::CreateREC709(),
+          std::move(frame.release));
+    };
+    sinks.mute = [view](uint64_t stream, bool muted) {
+      auto* contents = view();
+      return contents && content::SetAlloyDisplayMuted(*contents, stream, muted);
+    };
+    sinks.stop = [view](uint64_t stream) {
+      auto* contents = view();
+      return contents && content::EndAlloyDisplayStream(*contents, stream);
+    };
+    sinks.device_error = [view](uint64_t stream) {
+      auto* contents = view();
+      return contents && content::FailAlloyDisplayStream(*contents, stream);
+    };
+    sinks.audio = [view](uint64_t stream, capture::MicrophonePacket packet) {
+      auto* contents = view();
+      return contents &&
+             content::WriteAlloyDisplayAudio(*contents, stream, std::move(packet));
+    };
+    sinks.protocol_fault = [view](uint64_t stream) {
+      auto* contents = view();
+      return contents && content::AlloyDisplayProtocolFault(*contents, stream);
+    };
     auto host = std::make_shared<capture::GuestDisplayHost>(
         capture_clock_,
         [weak](std::string op, std::string value) {
           return weak && weak->CaptureEvent(std::move(op), std::move(value));
         },
-        [view](capture::GuestCameraHost::DeliveredFrame frame) {
-          auto* contents = view();
-          if (!contents) {
-            std::move(frame.release).Run();
-            return;
-          }
-          content::DeliverAlloyDisplayFrame(
-              *contents, frame.stream_id, frame.format, frame.bytes,
-              frame.captured,
-              frame.format.pixel_format == capture::VideoPixelFormat::kArgb8888
-                  ? gfx::ColorSpace::CreateSRGB()
-                  : gfx::ColorSpace::CreateREC709(),
-              std::move(frame.release));
-        },
-        [view](uint64_t stream, bool muted) {
-          auto* contents = view();
-          return contents && content::SetAlloyDisplayMuted(*contents, stream, muted);
-        },
-        [view](uint64_t stream) {
-          auto* contents = view();
-          return contents && content::EndAlloyDisplayStream(*contents, stream);
-        },
-        [view](uint64_t stream) {
-          auto* contents = view();
-          return contents && content::FailAlloyDisplayStream(*contents, stream);
-        });
+        std::move(sinks));
     if (!content::BindAlloyGuestDisplay(*web_contents(), host)) {
       return false;
     }

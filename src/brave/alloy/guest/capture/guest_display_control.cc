@@ -123,6 +123,33 @@ std::optional<DisplayStreamInfo> UnpackDisplayStart(const std::string& payload) 
       *owner, {std::move(fields[4]), std::move(fields[5]), *surface}, request};
 }
 
+bool PackDisplayAudioRing(guest::Owner owner,
+                          const AudioStartSettings& settings,
+                          std::string* payload) {
+  return IsValidAudioStartSettings(settings) &&
+         PackCaptureControl(owner,
+                            {std::to_string(settings.channels),
+                             std::to_string(settings.capacity)},
+                            payload);
+}
+
+std::optional<std::pair<guest::Owner, AudioStartSettings>>
+UnpackDisplayAudioRing(const std::string& payload) {
+  std::vector<std::string> fields;
+  const auto owner = UnpackCaptureControl(payload, 2, &fields);
+  int channels = 0;
+  size_t capacity = 0;
+  if (!owner || !base::StringToInt(fields[4], &channels) ||
+      !base::StringToSizeT(fields[5], &capacity)) {
+    return std::nullopt;
+  }
+  const AudioStartSettings settings{channels, capacity};
+  if (!IsValidAudioStartSettings(settings)) {
+    return std::nullopt;
+  }
+  return std::make_pair(*owner, settings);
+}
+
 bool PackDisplayOwner(guest::Owner owner, std::string* payload) {
   return PackCaptureControl(owner, {}, payload);
 }

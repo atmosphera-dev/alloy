@@ -76,8 +76,9 @@ CONTENT_EXPORT bool DeliverAlloyDisplayFrame(
     base::TimeTicks captured,
     const gfx::ColorSpace& color_space,
     base::OnceClosure release);
-// App PCM for a display audio stream (regular views); false while the page
-// isn't recording it or for any other stream.
+// App PCM for a display audio stream: regular views write it directly, guest
+// views after reading it from the app's ring. False while the page isn't
+// recording it or for any other stream.
 CONTENT_EXPORT bool WriteAlloyDisplayAudio(WebContents& view,
                                            uint64_t stream_id,
                                            alloy::capture::MicrophonePacket packet);
@@ -89,6 +90,9 @@ CONTENT_EXPORT bool EndAlloyDisplayStream(WebContents& view,
                                           uint64_t stream_id);
 CONTENT_EXPORT bool FailAlloyDisplayStream(WebContents& view,
                                            uint64_t stream_id);
+// Guest views: the app's ring broke its contract (PROTOCOL_FAULT).
+CONTENT_EXPORT bool AlloyDisplayProtocolFault(WebContents& view,
+                                              uint64_t stream_id);
 
 // IO thread, in-process launcher only. Consumes the endpoint's single launch;
 // returns null for an unknown, ended or already launched endpoint.

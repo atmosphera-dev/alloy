@@ -71,5 +71,23 @@ TEST(GuestDisplayControlTest, StartAndOwnerMessagesRejectMalformedInput) {
   EXPECT_FALSE(UnpackDisplayOwner(payload));
 }
 
+TEST(GuestDisplayControlTest, AudioRingCarriesOnlyValidStartedSettings) {
+  std::string payload;
+  ASSERT_TRUE(PackDisplayAudioRing(kOwner, {2, 16}, &payload));
+  const auto ring = UnpackDisplayAudioRing(payload);
+  ASSERT_TRUE(ring);
+  EXPECT_EQ(kOwner, ring->first);
+  EXPECT_EQ((AudioStartSettings{2, 16}), ring->second);
+  EXPECT_FALSE(PackDisplayAudioRing(kOwner, {3, 16}, &payload));
+  EXPECT_FALSE(PackDisplayAudioRing(kOwner, {1, 7}, &payload));
+  ASSERT_TRUE(PackCaptureControl(kOwner, {"2", "65"}, &payload));
+  EXPECT_FALSE(UnpackDisplayAudioRing(payload));
+  ASSERT_TRUE(PackCaptureControl(kOwner, {"0", "8"}, &payload));
+  EXPECT_FALSE(UnpackDisplayAudioRing(payload));
+  ASSERT_TRUE(PackCaptureControl(kOwner, {"x", "8"}, &payload));
+  EXPECT_FALSE(UnpackDisplayAudioRing(payload));
+  EXPECT_FALSE(UnpackDisplayAudioRing("garbage"));
+}
+
 }  // namespace
 }  // namespace alloy::capture

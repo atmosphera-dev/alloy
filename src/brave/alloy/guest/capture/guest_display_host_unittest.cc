@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/capture/guest_display_host.h"
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+
+#include <atomic>
+#include <new>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -10,12 +16,14 @@
 #include "base/test/task_environment.h"
 #include "brave/alloy/guest/capture/guest_camera_control.h"
 #include "brave/alloy/guest/capture/guest_display_control.h"
+#include "brave/alloy/guest/capture/native_audio_input.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace alloy::capture {
 namespace {
 
 constexpr guest::Owner kOwner{2, 3, 6, 6};
+constexpr guest::Owner kAudio{2, 3, 6, 7};
 const DisplaySource kScreen{"node-1", "Screen", DisplaySurface::kMonitor};
 const VideoStreamFormat kInitial{{16, 8, VideoPixelFormat::kArgb8888}, 10.0f};
 constexpr VideoFrameFormat kSmall{16, 8, VideoPixelFormat::kArgb8888};
@@ -25,27 +33,62 @@ class GuestDisplayHostTest : public testing::Test {
  protected:
   GuestDisplayHostTest()
       : clock_(std::make_shared<guest::media::SessionClock>()),
-        host_(
-            clock_,
-            [this](std::string op, std::string payload) {
-              events_.emplace_back(std::move(op), std::move(payload));
-              return true;
-            },
-            [this](GuestCameraHost::DeliveredFrame frame) {
-              frames_.push_back(std::move(frame));
-            },
-            [this](uint64_t stream, bool muted) {
-              mutes_.emplace_back(stream, muted);
-              return true;
-            },
-            [this](uint64_t stream) {
-              stops_.push_back(stream);
-              return true;
-            },
-            [this](uint64_t stream) {
-              errors_.push_back(stream);
-              return true;
-            }) {}
+        host_(clock_,
+              [this](std::string op, std::string payload) {
+                events_.emplace_back(std::move(op), std::move(payload));
+                return true;
+              },
+              {[this](GuestCameraHost::DeliveredFrame frame) {
+                 frames_.push_back(std::move(frame));
+               },
+               [this](uint64_t stream, bool muted) {
+                 mutes_.emplace_back(stream, muted);
+                 return true;
+               },
+               [this](uint64_t stream) {
+                 stops_.push_back(stream);
+                 return true;
+               },
+               [this](uint64_t stream) {
+                 errors_.push_back(stream);
+                 return true;
+               },
+               [this](uint64_t stream, MicrophonePacket packet) {
+                 audio_.emplace_back(stream, std::move(packet));
+                 return true;
+               },
+               [this](uint64_t stream) {
+                 faults_.push_back(stream);
+                 return true;
+               }}) {}
+
+  // A pending display audio start of kAudio, answered by the test.
+  void StartAudio() {
+    audio_reply_ = base::MakeRefCounted<AudioStreamStart>(
+        tasks_.GetMainThreadTaskRunner(),
+        base::BindLambdaForTesting([this](AudioStreamStart::Result result) {
+          audio_start_ = std::move(result);
+        }));
+    host_.OnAudioStreamStart(
+        {kAudio, kScreen, 5, DisplayStreamKind::kAudio}, audio_reply_);
+  }
+
+  // The app's ring, mapped by the guest with its Started settings.
+  bool SendRing(AudioStartSettings settings) {
+    ring_ = std::make_unique<GuestMicrophoneRing>(
+        kAudio, guest::media::ClockSample{0, 0, 1});
+    EXPECT_TRUE(ring_->Configure(settings.channels));
+    std::string payload;
+    EXPECT_TRUE(PackDisplayAudioRing(kAudio, settings, &payload));
+    return host_.AudioRing(payload, ring_->DuplicateRing());
+  }
+
+  MicrophonePacket Pcm(float level, int at_ms) {
+    MicrophonePacket packet;
+    packet.planar_pcm.assign(2 * kMicrophonePacketFrames, level);
+    packet.first_sample = base::TimeTicks() + base::Milliseconds(1000 + at_ms);
+    return packet;
+  }
 
   void StartStream() {
     auto reply = base::MakeRefCounted<VideoStreamStart>(
@@ -102,8 +145,13 @@ class GuestDisplayHostTest : public testing::Test {
   std::vector<uint64_t> stops_;
   std::vector<uint64_t> errors_;
   std::vector<std::pair<bool, std::string>> receipts_;
+  std::vector<std::pair<uint64_t, MicrophonePacket>> audio_;
+  std::vector<uint64_t> faults_;
   std::optional<VideoStreamStart::Result> start_;
   std::unique_ptr<VideoFramePool> pool_;
+  scoped_refptr<AudioStreamStart> audio_reply_;
+  std::optional<AudioStreamStart::Result> audio_start_;
+  std::unique_ptr<GuestMicrophoneRing> ring_;
   GuestDisplayHost host_;
 };
 
@@ -179,6 +227,126 @@ TEST_F(GuestDisplayHostTest, RefreshStopAndDeviceErrorNameTheExactStream) {
   EXPECT_EQ(kDisplayEnd, events_.back().first);
   host_.OnUnbound();
   EXPECT_EQ(kDisplayUnbound, events_.back().first);
+}
+
+TEST_F(GuestDisplayHostTest, AudioStartIsAnsweredOnceByTheAppsRing) {
+  StartAudio();
+  ASSERT_FALSE(events_.empty());
+  ASSERT_EQ(kDisplayAudioStart, events_.back().first);
+  const auto start = UnpackDisplayStart(events_.back().second);
+  ASSERT_TRUE(start);
+  EXPECT_EQ(kAudio, start->owner);
+  EXPECT_EQ(kScreen, start->source);
+  std::string payload;
+  ASSERT_TRUE(PackDisplayOwner(kAudio, &payload));
+  EXPECT_FALSE(host_.Stop(payload));  // Not started yet.
+  // The video Started payload doesn't answer an audio start.
+  ASSERT_TRUE(PackCameraStarted(kAudio, {kInitial, 2}, &payload));
+  EXPECT_FALSE(host_.Started(payload));
+  EXPECT_TRUE(SendRing({2, 16}));
+  EXPECT_FALSE(SendRing({2, 16}));  // Once.
+  tasks_.RunUntilIdle();
+  ASSERT_TRUE(audio_start_ && audio_start_->has_value());
+  EXPECT_EQ((AudioStartSettings{2, 16}), audio_start_->value());
+  ASSERT_TRUE(PackDisplayOwner(kAudio, &payload));
+  EXPECT_TRUE(host_.Stop(payload));
+  EXPECT_TRUE(host_.DeviceError(payload));
+  EXPECT_EQ(std::vector<uint64_t>{kAudio.generation}, stops_);
+  EXPECT_EQ(std::vector<uint64_t>{kAudio.generation}, errors_);
+  // Audio isn't muted through the video mute.
+  ASSERT_TRUE(PackCameraMute(kAudio, true, &payload));
+  EXPECT_FALSE(host_.Mute(payload));
+}
+
+TEST_F(GuestDisplayHostTest, AnUnmappableRingFailsTheAudioStart) {
+  StartAudio();
+  std::string payload;
+  ASSERT_TRUE(PackDisplayAudioRing(kAudio, {2, 8}, &payload));
+  EXPECT_FALSE(host_.AudioRing(payload, base::ScopedFD()));
+  tasks_.RunUntilIdle();
+  ASSERT_TRUE(audio_start_);
+  EXPECT_EQ(CaptureStartFailure::kError, audio_start_->error());
+}
+
+TEST_F(GuestDisplayHostTest, AppFailAnswersAPendingAudioStart) {
+  StartAudio();
+  std::string payload;
+  ASSERT_TRUE(PackCameraFail(kAudio, CaptureStartFailure::kNotFound, &payload));
+  EXPECT_TRUE(host_.Fail(payload));
+  EXPECT_FALSE(host_.Fail(payload));
+  tasks_.RunUntilIdle();
+  ASSERT_TRUE(audio_start_);
+  EXPECT_EQ(CaptureStartFailure::kNotFound, audio_start_->error());
+  EXPECT_FALSE(SendRing({2, 8}));
+}
+
+TEST_F(GuestDisplayHostTest, AudioPacketsArriveInOrderAndReturnTheirCredit) {
+  StartAudio();
+  ASSERT_TRUE(SendRing({2, 8}));
+  for (int i = 1; i <= 3; ++i) {
+    const auto credit = ring_->Write(Pcm(0.1f * i, 10 * i));
+    ASSERT_TRUE(credit);
+    std::string payload, receipt;
+    ASSERT_TRUE(PackGuestMicrophoneCredit(*credit, &payload));
+    ASSERT_TRUE(host_.AudioPacket(payload, &receipt));
+    EXPECT_EQ(payload, receipt);
+    EXPECT_FALSE(host_.AudioPacket(payload, &receipt));  // Replay.
+  }
+  ASSERT_EQ(3u, audio_.size());
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_EQ(kAudio.generation, audio_[i].first);
+    EXPECT_FLOAT_EQ(0.1f * (i + 1), audio_[i].second.planar_pcm.front());
+    EXPECT_EQ(2u * kMicrophonePacketFrames, audio_[i].second.planar_pcm.size());
+  }
+  EXPECT_LT(audio_[0].second.first_sample, audio_[1].second.first_sample);
+  // A packet for another stream is refused.
+  std::string other;
+  ASSERT_TRUE(PackGuestMicrophoneCredit({kOwner, 4}, &other));
+  std::string receipt;
+  EXPECT_FALSE(host_.AudioPacket(other, &receipt));
+  EXPECT_TRUE(faults_.empty());
+  // After the end, nothing more is read.
+  host_.OnStreamEnded(kAudio.generation, CaptureEndReason::kTrackStopped);
+  EXPECT_EQ(kDisplayEnd, events_.back().first);
+  const auto credit = ring_->Write(Pcm(0.4f, 40));
+  ASSERT_TRUE(credit);
+  std::string payload;
+  ASSERT_TRUE(PackGuestMicrophoneCredit(*credit, &payload));
+  EXPECT_FALSE(host_.AudioPacket(payload, &receipt));
+  EXPECT_EQ(3u, audio_.size());
+}
+
+TEST_F(GuestDisplayHostTest, AnInvalidRingWatermarkIsAProtocolFault) {
+  StartAudio();
+  // A sealed ring of the right size whose watermark the test controls.
+  ring_ = std::make_unique<GuestMicrophoneRing>(
+      kAudio, guest::media::ClockSample{0, 0, 1});
+  ASSERT_TRUE(ring_->Configure(2));
+  struct stat info;
+  ASSERT_EQ(0, fstat(ring_->DuplicateRing().get(), &info));
+  const base::ScopedFD fd(
+      memfd_create("test-ring", MFD_CLOEXEC | MFD_ALLOW_SEALING));
+  ASSERT_TRUE(fd.is_valid());
+  ASSERT_EQ(0, ftruncate(fd.get(), info.st_size));
+  void* map = mmap(nullptr, info.st_size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                   fd.get(), 0);
+  ASSERT_NE(MAP_FAILED, map);
+  auto* header = new (map) std::atomic<uint64_t>{0};
+  ASSERT_EQ(0, fcntl(fd.get(), F_ADD_SEALS,
+                     F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE |
+                         F_SEAL_SEAL));
+  std::string payload, receipt;
+  ASSERT_TRUE(PackDisplayAudioRing(kAudio, {2, 8}, &payload));
+  ASSERT_TRUE(host_.AudioRing(payload, fd));
+  ASSERT_TRUE(PackGuestMicrophoneCredit({kAudio, 1}, &payload));
+  header->store(2, std::memory_order_release);
+  EXPECT_FALSE(host_.AudioPacket(payload, &receipt));  // Observes 0 packets.
+  EXPECT_TRUE(faults_.empty());
+  header->store(1, std::memory_order_release);  // The gap count went back.
+  EXPECT_FALSE(host_.AudioPacket(payload, &receipt));
+  EXPECT_EQ(std::vector<uint64_t>{kAudio.generation}, faults_);
+  EXPECT_TRUE(audio_.empty());
+  EXPECT_EQ(0, munmap(map, info.st_size));
 }
 
 }  // namespace

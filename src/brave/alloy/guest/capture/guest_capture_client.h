@@ -67,6 +67,11 @@ class GuestCaptureFeed {
   // UNBOUND, grants drop, then each kind's provider gets OnUnbound. Nothing
   // more is sent for this binding afterwards.
   virtual void Unbind() = 0;
+  // v3 section 2, row 5: revokes |document|'s grants for |kinds| (a mask of
+  // kCaptureKind* bits), even while idle; affected streams end REVOKED.
+  // False, with nothing sent, for an invalid document or mask, or after
+  // Unbind().
+  virtual bool RevokeGrants(uint64_t document, uint32_t kinds) = 0;
 };
 
 using GuestCaptureReady =

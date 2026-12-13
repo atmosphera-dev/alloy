@@ -135,6 +135,21 @@ TEST(GuestCameraControlTest, OnlyEndingsBypassOuterOwnerChecks) {
   EXPECT_FALSE(IsCaptureEndEvent(kCameraStart));
 }
 
+TEST(GuestCaptureControlTest, RevokeRoundTripsOnlyAValidDocumentAndKinds) {
+  std::string payload;
+  ASSERT_TRUE(PackCaptureRevoke({7, kCaptureKindCamera | kCaptureKindDisplayAudio},
+                                &payload));
+  EXPECT_EQ((CaptureRevoke{7, kCaptureKindCamera | kCaptureKindDisplayAudio}),
+            UnpackCaptureRevoke(payload));
+  EXPECT_FALSE(PackCaptureRevoke({0, kCaptureKindCamera}, &payload));
+  EXPECT_FALSE(PackCaptureRevoke({7, 0}, &payload));
+  EXPECT_FALSE(PackCaptureRevoke({7, 1u << 4}, &payload));
+  ASSERT_TRUE(guest::PackFields({"7", "16"}, &payload));
+  EXPECT_FALSE(UnpackCaptureRevoke(payload));
+  ASSERT_TRUE(guest::PackFields({"0", "1"}, &payload));
+  EXPECT_FALSE(UnpackCaptureRevoke(payload));
+}
+
 TEST(GuestMicrophoneControlTest, StartRoundTrip) {
   const guest::Owner owner{1, 2, 3, 4};
   std::string payload;

@@ -38,6 +38,10 @@ CONTENT_EXPORT bool BindAlloyCamera(
 // camera requests end CANCELLED/UNBOUND, streams UNBOUND, grants drop, then
 // the provider's OnUnbound. The view can be bound again. Idempotent.
 CONTENT_EXPORT void UnbindAlloyCamera(WebContents& view);
+// The camera half of RevokeGrants (v3 section 2, row 5): |document|'s camera
+// grants drop, even while idle, and its camera streams end REVOKED.
+CONTENT_EXPORT void RevokeAlloyCameraGrants(WebContents& view,
+                                            uint64_t document);
 
 // Regular-view ingress on UI. Only the stream ID issued by this view's
 // binding can address a feed; neither catalog nor Chromium endpoint IDs can.

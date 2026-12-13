@@ -7,6 +7,15 @@
 namespace alloy::capture {
 namespace {
 
+TEST(CaptureKindsTest, OnlyNonEmptyMasksOfKnownKindsAreValid) {
+  EXPECT_FALSE(IsValidCaptureKinds(0));
+  EXPECT_TRUE(IsValidCaptureKinds(kCaptureKindMicrophone));
+  EXPECT_TRUE(IsValidCaptureKinds(kCaptureKindDisplayAudio));
+  EXPECT_TRUE(IsValidCaptureKinds(kAllCaptureKinds));
+  EXPECT_FALSE(IsValidCaptureKinds(kAllCaptureKinds + 1));
+  EXPECT_FALSE(IsValidCaptureKinds(kCaptureKindCamera | (1u << 31)));
+}
+
 TEST(CapturePageStopReasonTest, MapsEveryRendererReason) {
   using Stop = CaptureStopReason;
   using End = CaptureEndReason;

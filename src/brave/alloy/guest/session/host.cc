@@ -214,6 +214,12 @@ class NativeView final : public CefClient,
     } else if (operation == capture::kMicrophoneMute && capture_provider_ &&
                !closing_) {
       ok = capture_provider_->Mute(payload);
+    } else if (operation == capture::kCaptureRevoke && capture_broker_ &&
+               !closing_ && web_contents()) {
+      const auto revoke = capture::UnpackCaptureRevoke(payload);
+      ok = revoke && content::RevokeAlloyCaptureGrants(
+                         *web_contents(), capture_binding_, revoke->document,
+                         revoke->kinds);
     } else if (operation == capture::kCaptureUnbind && payload.empty()) {
       UnbindCapture();
       ok = true;

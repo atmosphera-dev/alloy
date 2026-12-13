@@ -53,6 +53,8 @@ struct DisplayRequestInfo {
 
 // Display video and display audio are separate streams on one source.
 enum class DisplayStreamKind { kVideo, kAudio };
+// The kind mask bit of a display stream.
+uint32_t DisplayCaptureKind(DisplayStreamKind kind);
 
 struct DisplayStreamInfo {
   guest::Owner owner;
@@ -165,9 +167,12 @@ class DisplayBroker {
                              base::TimeTicks first_sample,
                              uint32_t frames_lost_before);
   void Retire(Endpoint endpoint, CaptureEndReason reason);
-  // The app's End() or a revocation of the document's display capture.
+  // The app's End() (REVOKED).
   bool EndStream(uint64_t stream_id);
-  void RevokeDocument(CaptureViewOwner::Document document);
+  // v3 section 2, row 5 for display: display consent is never reused, so
+  // revoking ends the document's streams of the |kinds| mask's display kinds
+  // REVOKED.
+  void RevokeDocument(CaptureViewOwner::Document document, uint32_t kinds);
   // A later Fail from the app: the live stream ends as a device error.
   bool DeviceError(uint64_t stream_id);
   // Clarification 3 for a display audio stream: the page's track mutes at

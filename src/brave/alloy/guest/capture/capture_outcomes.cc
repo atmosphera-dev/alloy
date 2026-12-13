@@ -6,6 +6,10 @@
 
 namespace alloy::capture {
 
+bool IsValidCaptureKinds(uint32_t kinds) {
+  return kinds != 0 && (kinds & ~kAllCaptureKinds) == 0;
+}
+
 CaptureEndReason StreamEndForPageStop(CaptureStopReason reason, bool live) {
   switch (ResolvePageStopReason(reason)) {
     case CaptureStopReason::kTrackStopped:

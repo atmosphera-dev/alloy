@@ -52,6 +52,15 @@ CONTENT_EXPORT void UnbindAlloyCapture(
     WebContents& view,
     alloy::capture::MicrophoneBroker::Binding binding);
 
+// v3 section 2, row 5: revokes |document|'s grants for each kind in |kinds|
+// (kCaptureKind* bits), even while idle; affected streams end REVOKED.
+// False, with nothing changed, for an invalid mask.
+CONTENT_EXPORT bool RevokeAlloyCaptureGrants(
+    WebContents& view,
+    alloy::capture::MicrophoneBroker::Binding binding,
+    uint64_t document,
+    uint32_t kinds);
+
 // The native guest view installs its shared referee before admitting a page.
 CONTENT_EXPORT scoped_refptr<alloy::capture::MicrophoneBroker>
 InstallAlloyGuestMicrophoneBroker(

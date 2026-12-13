@@ -345,10 +345,13 @@ TEST_F(DisplayBrokerTest, LateFailIsADeviceError) {
 TEST_F(DisplayBrokerTest, RevocationAndDocumentEndRetireExactlyThatDocument) {
   auto release = Live();
   const auto other = owner_->OpenDocument();
-  broker_->RevokeDocument(other);
+  broker_->RevokeDocument(other, kAllCaptureKinds);
   task_environment_.RunUntilIdle();
   EXPECT_TRUE(provider_->endings.empty());
-  broker_->RevokeDocument(document_);
+  broker_->RevokeDocument(document_, kCaptureKindMicrophone | kCaptureKindCamera);
+  task_environment_.RunUntilIdle();
+  EXPECT_TRUE(provider_->endings.empty());
+  broker_->RevokeDocument(document_, kCaptureKindDisplayVideo);
   owner_->RetireDocument(document_);
   task_environment_.RunUntilIdle();
   EXPECT_EQ(std::vector{CaptureEndReason::kRevoked}, provider_->endings);
@@ -522,6 +525,22 @@ TEST_F(DisplayAudioBrokerTest, AProtocolFaultEndsOnlyThatStream) {
   EXPECT_EQ(std::vector{CaptureEndReason::kProtocolFault}, provider_->endings);
   EXPECT_EQ(std::vector{provider_->audio_id}, provider_->ended_ids);
   EXPECT_EQ(std::vector{ready_->value().audio}, audio_->revocations);
+}
+
+// v3 section 2, row 5: revoking one display kind ends only that kind's
+// stream; the other keeps running.
+TEST_F(DisplayAudioBrokerTest, RevokingOneDisplayKindEndsOnlyItsStream) {
+  auto release = StartPair();
+  std::move(audio_->registered).Run(true);
+  ASSERT_TRUE(ready_ && ready_->has_value());
+  broker_->RevokeDocument(document_, kCaptureKindDisplayAudio);
+  task_environment_.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureEndReason::kRevoked}, provider_->endings);
+  EXPECT_EQ(std::vector{provider_->audio_id}, provider_->ended_ids);
+  broker_->RevokeDocument(document_, kCaptureKindDisplayVideo);
+  task_environment_.RunUntilIdle();
+  EXPECT_EQ((std::vector{provider_->audio_id, provider_->stream_id}),
+            provider_->ended_ids);
 }
 
 TEST_F(DisplayAudioBrokerTest, AudioEndsIndependentlyWithThePagesReason) {

@@ -526,6 +526,16 @@ void UnbindAlloyDisplay(WebContents& view) {
   }
 }
 
+void RevokeAlloyDisplayCapture(WebContents& view,
+                               uint64_t document,
+                               uint32_t kinds) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  auto* state = DisplayView::FromWebContents(&view);
+  if (state && state->broker()) {
+    state->broker()->RevokeDocument(document, kinds);
+  }
+}
+
 bool BindAlloyGuestDisplay(WebContents& view,
                            std::shared_ptr<DisplayProvider> provider) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);

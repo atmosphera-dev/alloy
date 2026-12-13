@@ -554,6 +554,27 @@ TEST_F(GuestCameraClientTest, UnbindIsSentOnceAndTheGuestEndsTheBinding) {
   EXPECT_EQ((std::vector<std::string>{"start", "end", "unbound"}), camera->events);
 }
 
+// v3 section 2, row 5: a revocation goes to the guest in order with the
+// binding's calls; an invalid one, or one after Unbind(), isn't sent.
+TEST_F(GuestCameraClientTest, RevokeGrantsSendsTheDocumentAndKinds) {
+  BindCamera();
+  const size_t sent = calls.size();
+  EXPECT_FALSE(feed->RevokeGrants(0, kCaptureKindCamera));
+  EXPECT_FALSE(feed->RevokeGrants(kOwner.document, 0));
+  EXPECT_FALSE(feed->RevokeGrants(kOwner.document, 1u << 4));
+  EXPECT_EQ(sent, calls.size());
+  ASSERT_TRUE(feed->RevokeGrants(kOwner.document,
+                                 kCaptureKindCamera | kCaptureKindMicrophone));
+  ASSERT_EQ(sent + 1, calls.size());
+  EXPECT_EQ(kCaptureRevoke, calls.back().operation);
+  EXPECT_EQ((CaptureRevoke{kOwner.document,
+                           kCaptureKindCamera | kCaptureKindMicrophone}),
+            UnpackCaptureRevoke(calls.back().payload));
+  feed->Unbind();
+  EXPECT_FALSE(feed->RevokeGrants(kOwner.document, kCaptureKindCamera));
+  EXPECT_EQ(sent + 2, calls.size());
+}
+
 TEST_F(GuestCameraClientTest, DisconnectEndsRequestsAndStreamsThenUnbinds) {
   BindCamera();
   StartCamera();

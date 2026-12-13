@@ -179,6 +179,25 @@ void UnbindAlloyCapture(WebContents& view, Broker::Binding binding) {
   UnbindAlloyDisplay(view);
 }
 
+bool RevokeAlloyCaptureGrants(WebContents& view,
+                              Broker::Binding binding,
+                              uint64_t document,
+                              uint32_t kinds) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  if (!alloy::capture::IsValidCaptureKinds(kinds)) {
+    return false;
+  }
+  auto* capture = CaptureView::FromWebContents(&view);
+  if (capture && (kinds & alloy::capture::kCaptureKindMicrophone)) {
+    capture->broker()->RevokeGrants(binding, document);
+  }
+  if (kinds & alloy::capture::kCaptureKindCamera) {
+    RevokeAlloyCameraGrants(view, document);
+  }
+  RevokeAlloyDisplayCapture(view, document, kinds);
+  return true;
+}
+
 void CloseAlloyCaptureView(WebContents& view) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   if (auto* capture = CaptureView::FromWebContents(&view)) {

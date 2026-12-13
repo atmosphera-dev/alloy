@@ -48,6 +48,9 @@ inline constexpr char kDeviceConsent[] = "device-consent";
 // section 2, row 2). Every bound kind unbinds; each answers with its own
 // "-unbound" event.
 inline constexpr char kCaptureUnbind[] = "capture-unbind";
+// App -> guest: the app's RevokeGrants(document, kinds) (v3 section 2,
+// row 5); the payload is PackCaptureRevoke's.
+inline constexpr char kCaptureRevoke[] = "capture-revoke";
 
 // Endings name an inner capture owner the page may already have replaced;
 // the app side delivers them even after the outer view owner changed.

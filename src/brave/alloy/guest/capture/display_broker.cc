@@ -421,11 +421,18 @@ bool DisplayBroker::EndStream(uint64_t stream_id) {
   return true;
 }
 
-void DisplayBroker::RevokeDocument(CaptureViewOwner::Document document) {
+uint32_t DisplayCaptureKind(DisplayStreamKind kind) {
+  return kind == DisplayStreamKind::kVideo ? kCaptureKindDisplayVideo
+                                           : kCaptureKindDisplayAudio;
+}
+
+void DisplayBroker::RevokeDocument(CaptureViewOwner::Document document,
+                                   uint32_t kinds) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   RetireMatchingStreams(
-      [document](const DisplayStreamInfo& info) {
-        return info.owner.document == document;
+      [document, kinds](const DisplayStreamInfo& info) {
+        return info.owner.document == document &&
+               (kinds & DisplayCaptureKind(info.kind));
       },
       CaptureEndReason::kRevoked);
 }

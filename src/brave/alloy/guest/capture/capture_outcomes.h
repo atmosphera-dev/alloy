@@ -3,6 +3,8 @@
 #ifndef BRAVE_ALLOY_GUEST_CAPTURE_CAPTURE_OUTCOMES_H_
 #define BRAVE_ALLOY_GUEST_CAPTURE_CAPTURE_OUTCOMES_H_
 
+#include <cstdint>
+
 #include "base/functional/callback.h"
 #include "base/unguessable_token.h"
 #include "brave/alloy/guest/capture/capture_release.h"
@@ -24,6 +26,19 @@ enum class CaptureEndReason {
   kReconfigure,
   kProtocolFault,
 };
+
+// The capture kinds as mask bits, the public alloy_capture_kind_t values
+// (v3 section 3, row 1; section 2, row 5).
+inline constexpr uint32_t kCaptureKindMicrophone = 1u << 0;
+inline constexpr uint32_t kCaptureKindCamera = 1u << 1;
+inline constexpr uint32_t kCaptureKindDisplayVideo = 1u << 2;
+inline constexpr uint32_t kCaptureKindDisplayAudio = 1u << 3;
+inline constexpr uint32_t kAllCaptureKinds =
+    kCaptureKindMicrophone | kCaptureKindCamera | kCaptureKindDisplayVideo |
+    kCaptureKindDisplayAudio;
+// A non-empty mask of known kinds; unknown bits are rejected (v3 section 1,
+// row 7).
+bool IsValidCaptureKinds(uint32_t kinds);
 
 enum class CaptureRequestOutcome { kAdmitted, kDenied, kCancelled, kFailed };
 

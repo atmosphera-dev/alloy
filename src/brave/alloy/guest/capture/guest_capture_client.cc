@@ -892,6 +892,13 @@ class Client final : public guest::ExtensionSink,
     }
   }
 
+  bool RevokeGrants(uint64_t document, uint32_t kinds) override {
+    std::string payload;
+    return Sending() && PackCaptureRevoke({document, kinds}, &payload) &&
+           endpoint_.call(Feature::kCapture, kCaptureRevoke, std::move(payload),
+                          {});
+  }
+
   static CaptureEndReason ViewEndReason(guest::ViewEnd end) {
     return end == guest::ViewEnd::kClosed ? CaptureEndReason::kViewClosed
                                           : CaptureEndReason::kDisconnected;

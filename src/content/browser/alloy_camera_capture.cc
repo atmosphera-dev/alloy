@@ -505,6 +505,14 @@ void UnbindAlloyCamera(WebContents& view) {
   }
 }
 
+void RevokeAlloyCameraGrants(WebContents& view, uint64_t document) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  auto* state = CameraView::FromWebContents(&view);
+  if (state && state->broker()) {
+    state->broker()->RevokeGrants(document);
+  }
+}
+
 bool BindAlloyGuestCamera(WebContents& view,
                           std::shared_ptr<CameraProvider> provider,
                           std::vector<CameraCatalogEntry> catalog) {

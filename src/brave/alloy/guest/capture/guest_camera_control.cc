@@ -121,6 +121,26 @@ bool IsCaptureEndEvent(std::string_view operation) {
          operation == kDisplayUnbound;
 }
 
+bool PackCaptureRevoke(const CaptureRevoke& revoke, std::string* payload) {
+  return revoke.document && IsValidCaptureKinds(revoke.kinds) &&
+         guest::PackFields({std::to_string(revoke.document),
+                            std::to_string(revoke.kinds)},
+                           payload);
+}
+
+std::optional<CaptureRevoke> UnpackCaptureRevoke(const std::string& payload) {
+  std::vector<std::string> fields;
+  CaptureRevoke revoke;
+  unsigned kinds = 0;
+  if (!guest::UnpackFields(payload, 2, &fields) ||
+      !base::StringToUint64(fields[0], &revoke.document) || !revoke.document ||
+      !base::StringToUint(fields[1], &kinds) || !IsValidCaptureKinds(kinds)) {
+    return std::nullopt;
+  }
+  revoke.kinds = kinds;
+  return revoke;
+}
+
 bool PackCameraCatalog(const std::vector<CameraCatalogEntry>& catalog,
                        std::string* payload) {
   std::vector<std::string> entries;

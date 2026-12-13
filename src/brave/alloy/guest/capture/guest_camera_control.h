@@ -25,6 +25,15 @@ inline constexpr char kCameraStart[] = "camera-start";
 inline constexpr char kCameraEnd[] = "camera-end";
 inline constexpr char kCameraUnbound[] = "camera-unbound";
 
+// kCaptureRevoke: a document ID and a valid kinds mask (IsValidCaptureKinds).
+struct CaptureRevoke {
+  uint64_t document = 0;
+  uint32_t kinds = 0;
+  friend bool operator==(const CaptureRevoke&, const CaptureRevoke&) = default;
+};
+bool PackCaptureRevoke(const CaptureRevoke& revoke, std::string* payload);
+std::optional<CaptureRevoke> UnpackCaptureRevoke(const std::string& payload);
+
 bool PackCameraCatalog(const std::vector<CameraCatalogEntry>& catalog,
                        std::string* payload);
 std::optional<std::vector<CameraCatalogEntry>> UnpackCameraCatalog(

@@ -57,6 +57,11 @@ CONTENT_EXPORT bool BindAlloyDisplay(
 // requests end CANCELLED/UNBOUND, streams UNBOUND, then the provider's
 // OnUnbound. The view can be bound again. Idempotent.
 CONTENT_EXPORT void UnbindAlloyDisplay(WebContents& view);
+// The display half of RevokeGrants (v3 section 2, row 5): |document|'s
+// display streams of the |kinds| mask's display kinds end REVOKED.
+CONTENT_EXPORT void RevokeAlloyDisplayCapture(WebContents& view,
+                                              uint64_t document,
+                                              uint32_t kinds);
 
 // Regular-view ingress on UI, addressed only by this binding's stream IDs.
 // Every frame may have its own size and pixel format.

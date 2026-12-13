@@ -183,6 +183,31 @@ TEST(GuestMicrophoneRingTest, CommittedGapIsPublishedAtOnceAndCarriedOnce) {
   EXPECT_EQ(base::Milliseconds(25), packet->gap_duration);
 }
 
+// 2A (k), (o): a clean end drains to the watermark; a closed or
+// disconnected view counts only what was received and is incomplete.
+TEST(GuestMicrophoneRingTest, AudioStreamTerminalDrainsOnlyOnACleanEnd) {
+  for (auto reason : {CaptureEndReason::kTrackStopped,
+                      CaptureEndReason::kViewClosed,
+                      CaptureEndReason::kDisconnected}) {
+    GuestMicrophoneRing ring(kOwner, kMapping);
+    GuestMicrophoneReader reader(kOwner, 1, kDefaultAudioCapacity);
+    ASSERT_TRUE(ring.Configure(1, kDefaultAudioCapacity));
+    ASSERT_TRUE(reader.Map(ring.DuplicateRing()));
+    ring.CommitGap({base::Milliseconds(10), 1});
+    ASSERT_TRUE(ring.Write(Packet(1)));
+    const auto record = AudioStreamTerminal(
+        kOwner, reader, {3, false}, reason, guest::media::SessionClock(kOrigin));
+    const bool clean = reason == CaptureEndReason::kTrackStopped;
+    EXPECT_EQ(kOwner, record.owner);
+    EXPECT_EQ(clean ? 1u : 0u, record.app_packets);
+    EXPECT_EQ(clean ? 1u : 0u, record.app_gaps);
+    EXPECT_EQ(3u, record.ingress_dropped_packets);
+    EXPECT_FALSE(record.downstream_results_final);
+    EXPECT_EQ(!clean, record.accounting_incomplete);
+    EXPECT_FALSE(record.accounting_invalid);
+  }
+}
+
 TEST(GuestMicrophoneRingTest, RejectsInvalidSharedWatermark) {
   GuestMicrophoneRing ring(kOwner, kMapping);
   ASSERT_TRUE(ring.Configure(1, kDefaultAudioCapacity));

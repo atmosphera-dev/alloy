@@ -265,16 +265,8 @@ void GuestDisplayHost::SendTerminal(Stream& stream, CaptureEndReason reason) {
   if (!stream.ring || !sinks_.terminal) {
     return;
   }
-  const bool incomplete = reason == CaptureEndReason::kViewClosed ||
-                          reason == CaptureEndReason::kDisconnected;
-  auto& ring = *stream.ring;
-  const auto app = incomplete ? ring.received()
-                              : DrainGuestMicrophoneRing(stream.info.owner,
-                                                         ring, *clock_);
-  sinks_.terminal({stream.info.owner, app.packets, app.gaps,
-                   stream.ingress.dropped_packets,
-                   stream.ingress.downstream_results_final, incomplete,
-                   ring.invalid()});
+  sinks_.terminal(AudioStreamTerminal(stream.info.owner, *stream.ring,
+                                      stream.ingress, reason, *clock_));
 }
 
 void GuestDisplayHost::OnStreamEnded(uint64_t stream_id,

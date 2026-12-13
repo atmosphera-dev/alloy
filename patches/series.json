@@ -1347,6 +1347,11 @@
       "patch": "chromium/0210-audio-ingress-capacity.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0211-microphone-provider-start.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

@@ -2,71 +2,87 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/capture/microphone_broker.h"
 
+#include <map>
 #include <optional>
+#include <string>
 #include <utility>
+#include <vector>
 
-#include "base/functional/bind.h"
+#include "base/memory/raw_ptr.h"
+#include "base/test/bind.h"
+#include "base/test/task_environment.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace alloy::capture {
 namespace {
 
 using Endpoint = MicrophoneBroker::Endpoint;
-using Result = MicrophoneBroker::Result;
 using Document = MicrophoneBroker::Document;
+using ReadyResult = base::expected<Endpoint, CaptureStartFailure>;
 
 class Provider final : public MicrophoneProvider {
  public:
-  void RequestConsent(guest::Owner owner,
-                      std::string origin,
-                      std::string device,
-                      base::OnceCallback<void(bool)> reply) override {
-    EXPECT_FALSE(consent);
-    EXPECT_EQ(origin, "https://example.test");
-    EXPECT_EQ(device, "mic");
-    consent = std::move(reply);
-    requests.push_back(owner);
+  void OnCaptureRequest(const MicrophoneRequestInfo& info,
+                        std::shared_ptr<DeviceConsent> value) override {
+    EXPECT_EQ(info.origin, "https://example.test");
+    EXPECT_EQ(info.candidates, std::vector<std::string>{"mic"});
+    events.push_back("request");
+    requests.push_back(info.owner);
+    consent = std::move(value);
   }
-
-  void Start(guest::Owner owner,
-             std::string device,
-             MicrophoneSamples samples) override {
-    EXPECT_EQ(device, "mic");
-    started.push_back(owner);
-    sink = std::move(samples);
-  }
-
-  void Stop(guest::Owner owner) override { stopped.push_back(owner); }
-
-  void Retire(guest::Owner owner,
-              bool was_started,
-              bool,
-              MicrophoneIngressAccounting,
-              CaptureStopReason reason) override {
-    if (was_started) {
-      Stop(owner);
-      end_reasons.push_back(reason);
+  void OnCaptureRequestEnded(uint64_t id,
+                             CaptureRequestOutcome outcome,
+                             CaptureEndReason reason) override {
+    EXPECT_EQ(requests.back().request, id);
+    events.push_back("request-ended");
+    outcomes.push_back(outcome);
+    if (outcome == CaptureRequestOutcome::kCancelled) {
+      cancelled.push_back(reason);
     }
   }
+  void OnAudioStreamStart(const MicrophoneStreamInfo& info,
+                          scoped_refptr<AudioStreamStart> start) override {
+    EXPECT_EQ(info.device, "mic");
+    events.push_back("start");
+    started.push_back(info);
+    reply = std::move(start);
+  }
+  void OnAudioStreamAccounting(uint64_t,
+                               CaptureEndReason,
+                               MicrophoneIngressAccounting,
+                               MicrophonePacketGap pending) override {
+    events.push_back("accounting");
+    accounted.push_back(pending);
+  }
+  void OnStreamEnded(uint64_t id, CaptureEndReason reason) override {
+    events.push_back("end");
+    ended.push_back(id);
+    endings.push_back(reason);
+  }
+  void OnUnbound() override { events.push_back("unbound"); }
 
-  base::OnceCallback<void(bool)> consent;
-  MicrophoneSamples sink;
+  std::shared_ptr<DeviceConsent> consent;
+  scoped_refptr<AudioStreamStart> reply;
   std::vector<guest::Owner> requests;
-  std::vector<guest::Owner> started;
-  std::vector<guest::Owner> stopped;
-  std::vector<CaptureStopReason> end_reasons;
+  std::vector<MicrophoneStreamInfo> started;
+  std::vector<std::string> events;
+  std::vector<CaptureRequestOutcome> outcomes;
+  std::vector<CaptureEndReason> cancelled;
+  std::vector<uint64_t> ended;
+  std::vector<CaptureEndReason> endings;
+  std::vector<MicrophonePacketGap> accounted;
 };
 
 class Transport final : public MicrophoneTransport {
  public:
   void Register(Endpoint endpoint,
-                int channels,
+                int channels_value,
                 size_t capacity,
                 RecordingEvents events,
                 base::OnceCallback<void(bool)> reply) override {
-    EXPECT_EQ(channels, 1);
-    EXPECT_EQ(capacity, kDefaultAudioCapacity);
     registered.push_back(endpoint);
+    channels.push_back(channels_value);
+    capacities.push_back(capacity);
     recording.insert_or_assign(endpoint, std::move(events));
     if (delay_registration) {
       registered_callback = std::move(reply);
@@ -74,25 +90,19 @@ class Transport final : public MicrophoneTransport {
       std::move(reply).Run(true);
     }
   }
-
-  // The broker owns authority, not audio formatting; the native adapter tests
-  // cover actual packet shape and time validation.
   bool Push(Endpoint endpoint, MicrophonePacket packet) override {
     packets.push_back({endpoint, packet.first_sample});
     return true;
   }
-  size_t FreeSlots(Endpoint) const override { return kDefaultAudioCapacity; }
-
+  size_t FreeSlots(Endpoint) const override { return free_slots; }
   void Revoke(Endpoint endpoint) override {
     recording.erase(endpoint);
     revoked.push_back(endpoint);
   }
-
   void StartRecording(Endpoint endpoint) {
     auto event = std::move(recording.at(endpoint).started);
     std::move(event).Run();
   }
-
   void EndRecording(Endpoint endpoint,
                     MicrophoneRecordingEnd end =
                         MicrophoneRecordingEnd::kServiceLost) {
@@ -101,8 +111,11 @@ class Transport final : public MicrophoneTransport {
   }
 
   bool delay_registration = false;
+  size_t free_slots = kDefaultAudioCapacity;
   base::OnceCallback<void(bool)> registered_callback;
   std::vector<Endpoint> registered;
+  std::vector<int> channels;
+  std::vector<size_t> capacities;
   std::vector<Endpoint> revoked;
   std::map<Endpoint, RecordingEvents> recording;
   std::vector<std::pair<Endpoint, base::TimeTicks>> packets;
@@ -110,35 +123,61 @@ class Transport final : public MicrophoneTransport {
 
 class MicrophoneBrokerTest : public testing::Test {
  protected:
-  using Receipt = std::optional<std::pair<Result, Endpoint>>;
-
   void SetUp() override {
     auto utility = std::make_unique<Transport>();
     transport = utility.get();
-    broker = base::MakeRefCounted<MicrophoneBroker>(
-        view_owner, std::move(utility));
+    broker = base::MakeRefCounted<MicrophoneBroker>(view_owner,
+                                                    std::move(utility));
     document = view_owner->OpenDocument();
   }
 
-  void TearDown() override { broker->Close(); }
+  void TearDown() override {
+    broker->Close();
+    tasks.RunUntilIdle();
+    transport = nullptr;
+  }
 
-  void Bind() {
+  void Bind(int channels = 1) {
     binding = broker->Bind(provider);
-    ASSERT_TRUE(broker->SetCatalog(binding, {{"mic", "Microphone", 1}}));
+    ASSERT_TRUE(broker->SetCatalog(binding, {{"mic", "Microphone", channels}}));
     catalog_id = broker->Catalog().front().id;
     EXPECT_NE(catalog_id, "mic");
   }
 
-  void Request(Document doc, Receipt* receipt) {
-    broker->Request(doc, "https://example.test", catalog_id,
-                    base::BindOnce(
-                        [](Receipt* receipt, Result result, Endpoint endpoint) {
-                          EXPECT_FALSE(*receipt);
-                          receipt->emplace(result, endpoint);
-                        },
-                        receipt));
+  CaptureRelease Request(Document doc, std::optional<ReadyResult>* ready) {
+    MicrophoneRequestInfo info;
+    info.origin = "https://example.test";
+    info.candidates = {catalog_id};
+    auto release = broker->Request(
+        doc, std::move(info),
+        base::BindLambdaForTesting([this, ready](ReadyResult result,
+                                                 std::string device) {
+          EXPECT_FALSE(*ready);
+          EXPECT_EQ(result.has_value() ? catalog_id : std::string(), device);
+          ready->emplace(result);
+        }));
+    tasks.RunUntilIdle();
+    return release;
   }
 
+  // Answers the pending request (if any), starts and registers the stream.
+  Endpoint Live(CaptureRelease* release, size_t capacity = 8) {
+    std::optional<ReadyResult> ready;
+    *release = Request(document, &ready);
+    if (provider->consent) {
+      EXPECT_TRUE(std::exchange(provider->consent, nullptr)->Allow("mic"));
+      tasks.RunUntilIdle();
+    }
+    EXPECT_TRUE(provider->reply &&
+                std::exchange(provider->reply, nullptr)->Started(1, capacity));
+    tasks.RunUntilIdle();
+    EXPECT_TRUE(ready && ready->has_value());
+    return ready && ready->has_value() ? ready->value() : Endpoint();
+  }
+
+  uint64_t StreamId() const { return provider->started.back().owner.generation; }
+
+  base::test::TaskEnvironment tasks;
   scoped_refptr<MicrophoneBroker> broker;
   const std::shared_ptr<guest::ViewReferee> referee =
       std::make_shared<guest::ViewReferee>(1);
@@ -150,35 +189,6 @@ class MicrophoneBrokerTest : public testing::Test {
   MicrophoneBroker::Binding binding;
   std::string catalog_id;
 };
-
-TEST_F(MicrophoneBrokerTest, RecordingEndUsesFirstReasonOrDeviceError) {
-  Bind();
-  const std::vector reasons = {CaptureStopReason::kTrackStopped,
-                               CaptureStopReason::kDocumentEnded,
-                               CaptureStopReason::kDeviceError};
-  for (auto reason : reasons) {
-    Receipt receipt;
-    Request(document, &receipt);
-    if (provider->consent) {
-      std::move(provider->consent).Run(true);
-    }
-    ASSERT_TRUE(receipt);
-    ASSERT_EQ(Result::kAllowed, receipt->first);
-    const auto endpoint = receipt->second;
-    transport->StartRecording(endpoint);
-    const auto previous_ends = provider->end_reasons.size();
-    if (reason != CaptureStopReason::kDeviceError) {
-      broker->RecordStop(endpoint, reason);
-      broker->RecordStop(endpoint, CaptureStopReason::kDeviceError);
-      EXPECT_EQ(previous_ends, provider->end_reasons.size());
-    }
-    transport->EndRecording(endpoint);
-    broker->Stop(endpoint);
-    ASSERT_EQ(previous_ends + 1, provider->end_reasons.size());
-    EXPECT_EQ(reason, provider->end_reasons.back());
-  }
-  EXPECT_EQ(reasons, provider->end_reasons);
-}
 
 TEST(MicrophoneRecordingEndTest, OnlyALostServiceIsADeviceError) {
   EXPECT_EQ(CaptureStopReason::kDeviceError,
@@ -195,82 +205,109 @@ TEST(MicrophoneRecordingEndTest, OnlyALostServiceIsADeviceError) {
   }
 }
 
+// Decision (d): a recorded page reason wins over the recording end's cause.
+TEST(MicrophoneRecordingEndTest, RecordedPageReasonWins) {
+  EXPECT_EQ(CaptureEndReason::kTrackStopped,
+            AudioRecordingEndReason(CaptureStopReason::kTrackStopped,
+                                    MicrophoneRecordingEnd::kServiceLost, true));
+  EXPECT_EQ(CaptureEndReason::kDeviceError,
+            AudioRecordingEndReason(CaptureStopReason::kUnspecified,
+                                    MicrophoneRecordingEnd::kServiceLost, true));
+  EXPECT_EQ(CaptureEndReason::kDocumentEnded,
+            AudioRecordingEndReason(CaptureStopReason::kUnspecified,
+                                    MicrophoneRecordingEnd::kStreamClosed, true));
+}
+
+TEST_F(MicrophoneBrokerTest, RecordingEndUsesFirstReasonOrDeviceError) {
+  Bind();
+  const std::vector reasons = {CaptureStopReason::kTrackStopped,
+                               CaptureStopReason::kDocumentEnded,
+                               CaptureStopReason::kDeviceError};
+  for (auto reason : reasons) {
+    CaptureRelease release;
+    const auto endpoint = Live(&release);
+    transport->StartRecording(endpoint);
+    const auto previous_ends = provider->endings.size();
+    if (reason != CaptureStopReason::kDeviceError) {
+      release.RunAndReset(reason);
+      tasks.RunUntilIdle();
+      EXPECT_EQ(previous_ends, provider->endings.size());
+    }
+    transport->EndRecording(endpoint);
+    tasks.RunUntilIdle();
+    ASSERT_EQ(previous_ends + 1, provider->endings.size());
+  }
+  EXPECT_EQ((std::vector{CaptureEndReason::kTrackStopped,
+                         CaptureEndReason::kDocumentEnded,
+                         CaptureEndReason::kDeviceError}),
+            provider->endings);
+}
+
 // Decision (e): the renderer's input stream closed without a page reason, so
 // the renderer side went away. That is a document end, not a device error.
 TEST_F(MicrophoneBrokerTest, StreamClosedWithoutPageReasonEndsDocument) {
   Bind();
-  Receipt receipt;
-  Request(document, &receipt);
-  std::move(provider->consent).Run(true);
-  ASSERT_TRUE(receipt && receipt->first == Result::kAllowed);
-  transport->StartRecording(receipt->second);
-  transport->EndRecording(receipt->second, MicrophoneRecordingEnd::kStreamClosed);
-  broker->ReleaseEndpoint(receipt->second, CaptureStopReason::kTrackStopped);
-  EXPECT_EQ(std::vector{CaptureStopReason::kDocumentEnded},
-            provider->end_reasons);
+  CaptureRelease release;
+  const auto endpoint = Live(&release);
+  transport->StartRecording(endpoint);
+  transport->EndRecording(endpoint, MicrophoneRecordingEnd::kStreamClosed);
+  release.RunAndReset(CaptureStopReason::kTrackStopped);
+  tasks.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureEndReason::kDocumentEnded}, provider->endings);
 }
 
 // Decision (e): the UI request was torn down without a page reason (a killed
-// renderer). The session ends at once as a document end; a later stream or
+// renderer). The stream ends at once as a document end; a later stream or
 // service end doesn't add a second ending.
 TEST_F(MicrophoneBrokerTest, ReleaseWithoutPageReasonEndsDocumentAtOnce) {
   Bind();
-  Receipt receipt;
-  Request(document, &receipt);
-  std::move(provider->consent).Run(true);
-  ASSERT_TRUE(receipt && receipt->first == Result::kAllowed);
-  transport->StartRecording(receipt->second);
-  auto ended = std::move(transport->recording.at(receipt->second).ended);
-  broker->ReleaseEndpoint(receipt->second, CaptureStopReason::kUnspecified);
-  EXPECT_EQ(std::vector{receipt->second}, transport->revoked);
+  CaptureRelease release;
+  const auto endpoint = Live(&release);
+  transport->StartRecording(endpoint);
+  auto ended = std::move(transport->recording.at(endpoint).ended);
+  release.RunAndReset();
+  EXPECT_EQ(std::vector{endpoint}, transport->revoked);
   std::move(ended).Run(MicrophoneRecordingEnd::kServiceLost);
-  EXPECT_EQ(std::vector{CaptureStopReason::kDocumentEnded},
-            provider->end_reasons);
+  tasks.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureEndReason::kDocumentEnded}, provider->endings);
 }
 
-// A page reason is recorded first; the ticket retires when the stream ends.
+// A page reason is recorded first; the stream ends when the recording ends.
 TEST_F(MicrophoneBrokerTest, ReleaseWithPageReasonWaitsForStreamEnd) {
   Bind();
-  Receipt receipt;
-  Request(document, &receipt);
-  std::move(provider->consent).Run(true);
-  ASSERT_TRUE(receipt && receipt->first == Result::kAllowed);
-  transport->StartRecording(receipt->second);
-  broker->ReleaseEndpoint(receipt->second, CaptureStopReason::kTrackStopped);
-  EXPECT_TRUE(provider->end_reasons.empty());
+  CaptureRelease release;
+  const auto endpoint = Live(&release);
+  transport->StartRecording(endpoint);
+  release.RunAndReset(CaptureStopReason::kTrackStopped);
+  tasks.RunUntilIdle();
+  EXPECT_TRUE(provider->endings.empty());
   EXPECT_TRUE(transport->revoked.empty());
-  transport->EndRecording(receipt->second, MicrophoneRecordingEnd::kServiceLost);
-  EXPECT_EQ(std::vector{CaptureStopReason::kTrackStopped},
-            provider->end_reasons);
+  transport->EndRecording(endpoint, MicrophoneRecordingEnd::kServiceLost);
+  tasks.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureEndReason::kTrackStopped}, provider->endings);
 }
 
 TEST_F(MicrophoneBrokerTest, ViewCloseEndsLiveSessionOnceWithViewClosed) {
   Bind();
-  Receipt receipt;
-  Request(document, &receipt);
-  std::move(provider->consent).Run(true);
-  ASSERT_TRUE(receipt);
-  ASSERT_EQ(Result::kAllowed, receipt->first);
-  transport->StartRecording(receipt->second);
+  CaptureRelease release;
+  const auto endpoint = Live(&release);
+  transport->StartRecording(endpoint);
 
   view_owner->CloseView();
   view_owner->RetireDocument(document);
-  broker->RecordStop(receipt->second, CaptureStopReason::kDocumentEnded);
-  broker->Stop(receipt->second);
+  release.RunAndReset(CaptureStopReason::kDocumentEnded);
+  tasks.RunUntilIdle();
 
-  EXPECT_EQ(std::vector{receipt->second}, transport->revoked);
-  EXPECT_EQ(std::vector{CaptureStopReason::kViewClosed}, provider->end_reasons);
+  EXPECT_EQ(std::vector{endpoint}, transport->revoked);
+  EXPECT_EQ(std::vector{CaptureEndReason::kViewClosed}, provider->endings);
+  EXPECT_EQ("unbound", provider->events.back());
 }
 
 TEST_F(MicrophoneBrokerTest, CaptureKindsShareDocumentWithoutTicketCollision) {
   Bind();
-  Receipt mic;
-  Request(document, &mic);
-  ASSERT_TRUE(provider->consent);
-  std::move(provider->consent).Run(true);
-  ASSERT_TRUE(mic);
-  ASSERT_EQ(Result::kAllowed, mic->first);
-  transport->StartRecording(mic->second);
+  CaptureRelease release;
+  const auto endpoint = Live(&release);
+  transport->StartRecording(endpoint);
 
   const auto other = view_owner->OpenDocument();
   int unrelated_ends = 0;
@@ -291,21 +328,22 @@ TEST_F(MicrophoneBrokerTest, CaptureKindsShareDocumentWithoutTicketCollision) {
       view_owner->Admit(document, [&](auto) { ++display_ends; });
   ASSERT_TRUE(display_video);
   ASSERT_TRUE(display_audio);
-  const std::set<uint64_t> generations{provider->started.front().generation,
-                                       video->owner.generation,
+  const auto mic = provider->started.front().owner;
+  const std::set<uint64_t> generations{mic.generation, video->owner.generation,
                                        display_video->owner.generation,
                                        display_audio->owner.generation};
   EXPECT_EQ(4u, generations.size());
-  EXPECT_EQ(provider->started.front().document, video->owner.document);
+  EXPECT_EQ(mic.document, video->owner.document);
   EXPECT_EQ(video->owner.document, display_video->owner.document);
   EXPECT_EQ(video->owner.document, display_audio->owner.document);
 
   view_owner->RetireDocument(document);
   view_owner->RetireDocument(document);
+  tasks.RunUntilIdle();
   EXPECT_EQ(1, video_ends);
   EXPECT_EQ(2, display_ends);
-  EXPECT_EQ(provider->started, provider->stopped);
-  EXPECT_EQ(1u, provider->stopped.size());
+  EXPECT_EQ(std::vector{mic.generation}, provider->ended);
+  EXPECT_EQ(std::vector{CaptureEndReason::kDocumentEnded}, provider->endings);
   EXPECT_FALSE(referee->Pending(video->ticket));
   EXPECT_FALSE(referee->Pending(display_video->ticket));
   EXPECT_FALSE(referee->Pending(display_audio->ticket));
@@ -317,132 +355,286 @@ TEST_F(MicrophoneBrokerTest, CaptureKindsShareDocumentWithoutTicketCollision) {
 }
 
 TEST_F(MicrophoneBrokerTest, NoProviderAndExplicitDenialNeverRegister) {
-  Receipt no_provider;
+  std::optional<ReadyResult> no_provider;
   Request(document, &no_provider);
   ASSERT_TRUE(no_provider);
-  EXPECT_EQ(no_provider->first, Result::kUnavailable);
+  EXPECT_EQ(CaptureStartFailure::kNotAllowed, no_provider->error());
   EXPECT_TRUE(broker->Catalog().empty());
 
   Bind();
-  Receipt denied;
-  Request(document, &denied);
+  std::optional<ReadyResult> denied;
+  auto release = Request(document, &denied);
   EXPECT_FALSE(denied);
-  std::move(provider->consent).Run(false);
+  std::move(provider->consent)->Deny();
+  tasks.RunUntilIdle();
   ASSERT_TRUE(denied);
-  EXPECT_EQ(denied->first, Result::kDenied);
+  EXPECT_EQ(CaptureStartFailure::kNotAllowed, denied->error());
+  EXPECT_EQ(std::vector{CaptureRequestOutcome::kDenied}, provider->outcomes);
   EXPECT_TRUE(transport->registered.empty());
   EXPECT_FALSE(broker->HasConsent(document, catalog_id));
 }
 
-TEST_F(MicrophoneBrokerTest, StopRetainsConsentButNotTicketOrSampleAuthority) {
+// Decision 21: the grant outlives the stream. A later request from the same
+// document skips the provider's request and gets a fresh stream ID; the old
+// stream's ID no longer addresses anything.
+TEST_F(MicrophoneBrokerTest, GrantOutlivesStreamAndSkipsTheRequest) {
   Bind();
-  Receipt first;
-  Request(document, &first);
-  std::move(provider->consent).Run(true);
-  ASSERT_TRUE(first);
-  ASSERT_EQ(first->first, Result::kAllowed);
-  EXPECT_TRUE(provider->started.empty());
-  transport->StartRecording(first->second);
-  auto first_sink = provider->sink;
+  CaptureRelease first_release;
+  const auto first = Live(&first_release);
+  const auto first_id = StreamId();
+  transport->StartRecording(first);
+  const float pcm[kAudioPacketFrames] = {};
   const auto time = base::TimeTicks::Now();
-  EXPECT_TRUE(first_sink.Run({{}, time, {}, 0}));
-  transport->EndRecording(first->second);
-  broker->Stop(first->second);
-  EXPECT_FALSE(first_sink.Run({{}, time, {}, 0}));
+  EXPECT_EQ(AudioWriteResult::kAccepted,
+            broker->WriteAudio(first_id, pcm, kAudioPacketFrames, time, 0));
+  transport->EndRecording(first);
+  tasks.RunUntilIdle();
+  EXPECT_EQ(AudioWriteResult::kEnded,
+            broker->WriteAudio(first_id, pcm, kAudioPacketFrames,
+                               time + base::Milliseconds(10), 0));
 
-  Receipt second;
-  Request(document, &second);
-  ASSERT_TRUE(second);
-  EXPECT_EQ(second->first, Result::kAllowed);
-  EXPECT_EQ(provider->requests.size(), 1u);
-  EXPECT_NE(first->second, second->second);
-  transport->StartRecording(second->second);
-  ASSERT_EQ(provider->started.size(), 2u);
-  EXPECT_NE(provider->started[0].request, provider->started[1].request);
-  EXPECT_NE(provider->started[0].generation, provider->started[1].generation);
-  EXPECT_EQ(provider->stopped, std::vector{provider->started[0]});
-  const auto next = time + base::Milliseconds(10);
-  EXPECT_TRUE(provider->sink.Run({{}, next, {}, 0}));
+  CaptureRelease second_release;
+  const auto second = Live(&second_release);
+  EXPECT_EQ(1u, provider->requests.size());
+  EXPECT_NE(first, second);
+  ASSERT_EQ(2u, provider->started.size());
+  EXPECT_NE(first_id, StreamId());
+  EXPECT_EQ(0u, provider->started.back().request_id);
+  transport->StartRecording(second);
+  const auto next = time + base::Milliseconds(20);
+  EXPECT_EQ(AudioWriteResult::kAccepted,
+            broker->WriteAudio(StreamId(), pcm, kAudioPacketFrames, next, 0));
   EXPECT_EQ(transport->packets,
-            (std::vector{std::pair{first->second, time},
-                         std::pair{second->second, next}}));
+            (std::vector{std::pair{first, time}, std::pair{second, next}}));
   broker->Close();
-  EXPECT_EQ(provider->stopped, provider->started);
+  tasks.RunUntilIdle();
   EXPECT_EQ(transport->revoked, transport->registered);
 }
 
 TEST_F(MicrophoneBrokerTest, StaleDocumentConsentCannotCrossNavigation) {
   Bind();
-  Receipt stale;
-  Request(document, &stale);
+  std::optional<ReadyResult> stale;
+  auto stale_release = Request(document, &stale);
   view_owner->RetireDocument(document);
+  tasks.RunUntilIdle();
   ASSERT_TRUE(stale);
-  EXPECT_EQ(stale->first, Result::kRetired);
-  std::move(provider->consent).Run(true);
+  EXPECT_FALSE(stale->has_value());
+  EXPECT_EQ(std::vector{CaptureEndReason::kDocumentEnded}, provider->cancelled);
+  EXPECT_FALSE(std::move(provider->consent)->Allow("mic"));
+  tasks.RunUntilIdle();
   EXPECT_TRUE(transport->registered.empty());
 
-  const auto replacement = view_owner->OpenDocument();
-  Receipt live;
-  Request(replacement, &live);
-  ASSERT_TRUE(provider->consent);
-  std::move(provider->consent).Run(true);
-  ASSERT_TRUE(live);
-  EXPECT_EQ(live->first, Result::kAllowed);
-  view_owner->RetireDocument(replacement);
-  EXPECT_EQ(transport->revoked, std::vector{live->second});
-  EXPECT_FALSE(broker->HasConsent(replacement, catalog_id));
+  document = view_owner->OpenDocument();
+  CaptureRelease release;
+  const auto live = Live(&release);
+  view_owner->RetireDocument(document);
+  tasks.RunUntilIdle();
+  EXPECT_EQ(transport->revoked, std::vector{live});
+  EXPECT_FALSE(broker->HasConsent(document, catalog_id));
 }
 
 TEST_F(MicrophoneBrokerTest, CatalogRemovalAndBindingReplacementRetireGrants) {
   Bind();
   const auto initial_id = catalog_id;
-  Receipt first;
-  Request(document, &first);
-  std::move(provider->consent).Run(true);
-  ASSERT_TRUE(first);
+  CaptureRelease first_release;
+  const auto first = Live(&first_release);
   EXPECT_TRUE(broker->HasConsent(document, initial_id));
-  broker->Start(first->second);
   EXPECT_TRUE(broker->SetCatalog(binding, {{"mic", "New label", 1}}));
   EXPECT_EQ(broker->Catalog().front().id, initial_id);
   EXPECT_TRUE(broker->SetCatalog(binding, {}));
+  tasks.RunUntilIdle();
   EXPECT_FALSE(broker->HasConsent(document, initial_id));
-  EXPECT_EQ(provider->stopped.size(), 1u);
+  EXPECT_EQ(std::vector{CaptureEndReason::kDeviceRemoved}, provider->endings);
   EXPECT_TRUE(broker->SetCatalog(binding, {{"mic", "New label", 1}}));
   catalog_id = broker->Catalog().front().id;
   EXPECT_NE(catalog_id, initial_id);
 
-  Receipt second;
-  Request(document, &second);
-  ASSERT_TRUE(provider->consent);
-  std::move(provider->consent).Run(true);
-  ASSERT_TRUE(second);
+  CaptureRelease second_release;
+  const auto second = Live(&second_release);
+  EXPECT_EQ(2u, provider->requests.size());
   EXPECT_TRUE(broker->HasConsent(document, catalog_id));
   const auto retired_binding = binding;
   const auto retired_id = catalog_id;
+  const auto previous = provider;
+  provider = std::make_shared<Provider>();
   Bind();
+  tasks.RunUntilIdle();
   EXPECT_NE(catalog_id, retired_id);
   EXPECT_FALSE(broker->HasConsent(document, retired_id));
   EXPECT_FALSE(broker->SetCatalog(retired_binding, {}));
+  EXPECT_EQ((std::vector{CaptureEndReason::kDeviceRemoved,
+                         CaptureEndReason::kUnbound}),
+            previous->endings);
+  EXPECT_EQ("unbound", previous->events.back());
   broker->Unbind(binding);
+  tasks.RunUntilIdle();
   EXPECT_TRUE(broker->Catalog().empty());
-  EXPECT_EQ(transport->revoked, (std::vector{first->second, second->second}));
+  EXPECT_EQ(transport->revoked, (std::vector{first, second}));
 }
 
 TEST_F(MicrophoneBrokerTest, RevokeWhileRegisteringDoesNotResurrectEndpoint) {
   Bind();
   transport->delay_registration = true;
-  Receipt revoked;
-  Request(document, &revoked);
-  std::move(provider->consent).Run(true);
-  EXPECT_FALSE(revoked);
-  broker->Revoke(binding, document, "mic");
-  ASSERT_TRUE(revoked);
-  EXPECT_EQ(revoked->first, Result::kRetired);
+  std::optional<ReadyResult> ready;
+  auto release = Request(document, &ready);
+  EXPECT_TRUE(std::move(provider->consent)->Allow("mic"));
+  tasks.RunUntilIdle();
+  EXPECT_TRUE(provider->reply->Started(1, 8));
+  tasks.RunUntilIdle();
+  EXPECT_FALSE(ready);
+  broker->RevokeGrants(binding, document);
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(ready);
+  EXPECT_FALSE(ready->has_value());
+  EXPECT_EQ(std::vector{CaptureEndReason::kRevoked}, provider->endings);
   EXPECT_FALSE(broker->HasConsent(document, catalog_id));
   EXPECT_EQ(transport->revoked, transport->registered);
   std::move(transport->registered_callback).Run(true);
-  broker->Start(transport->registered.front());
-  EXPECT_TRUE(provider->started.empty());
+  tasks.RunUntilIdle();
+  EXPECT_EQ(1u, provider->endings.size());
+}
+
+// v3 sections 3-4: the request ends ADMITTED before its stream starts, and
+// an unbind ends the stream before OnUnbound.
+TEST_F(MicrophoneBrokerTest, RequestStreamAndUnbindOutcomesInOrder) {
+  Bind();
+  CaptureRelease release;
+  Live(&release);
+  ASSERT_EQ(1u, provider->started.size());
+  EXPECT_EQ(provider->requests.front().request,
+            provider->started.front().request_id);
+  EXPECT_NE(provider->started.front().request_id, StreamId());
+  broker->Unbind(binding);
+  tasks.RunUntilIdle();
+  EXPECT_EQ((std::vector<std::string>{"request", "request-ended", "start",
+                                      "accounting", "end", "unbound"}),
+            provider->events);
+  EXPECT_EQ(std::vector{CaptureRequestOutcome::kAdmitted}, provider->outcomes);
+  EXPECT_EQ(std::vector{CaptureEndReason::kUnbound}, provider->endings);
+}
+
+TEST_F(MicrophoneBrokerTest, UnbindCancelsPendingRequestBeforeUnbound) {
+  Bind();
+  std::optional<ReadyResult> ready;
+  auto release = Request(document, &ready);
+  broker->Unbind(binding);
+  tasks.RunUntilIdle();
+  EXPECT_EQ((std::vector<std::string>{"request", "request-ended", "unbound"}),
+            provider->events);
+  EXPECT_EQ(std::vector{CaptureEndReason::kUnbound}, provider->cancelled);
+  ASSERT_TRUE(ready);
+  EXPECT_FALSE(ready->has_value());
+  EXPECT_FALSE(std::move(provider->consent)->Allow("mic"));
+}
+
+// Clarification 2: a page abort during a pending request or start.
+TEST_F(MicrophoneBrokerTest, PageAbortEndsRequestOrPendingStart) {
+  Bind();
+  std::optional<ReadyResult> request;
+  auto release = Request(document, &request);
+  release.RunAndReset(CaptureStopReason::kTrackStopped);
+  tasks.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureEndReason::kPageAborted}, provider->cancelled);
+
+  std::optional<ReadyResult> start;
+  release = Request(document, &start);
+  EXPECT_TRUE(std::move(provider->consent)->Allow("mic"));
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(provider->reply);
+  release.RunAndReset(CaptureStopReason::kTrackStopped);
+  tasks.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureEndReason::kPageAborted}, provider->endings);
+  EXPECT_FALSE(provider->reply->Started(1, 8));
+  EXPECT_TRUE(transport->registered.empty());
+}
+
+// v3 section 4, row 2 and clarifications 1 and 4.
+TEST_F(MicrophoneBrokerTest, StartedKeepsChannelsAndAppliesCapacity) {
+  Bind(2);
+  std::optional<ReadyResult> ready;
+  auto release = Request(document, &ready);
+  EXPECT_TRUE(std::move(provider->consent)->Allow("mic"));
+  tasks.RunUntilIdle();
+  EXPECT_EQ(2, provider->started.front().channels);
+  EXPECT_FALSE(provider->reply->Started(1, 16));
+  EXPECT_FALSE(provider->reply->Started(2, 65));
+  tasks.RunUntilIdle();
+  EXPECT_FALSE(ready);
+  EXPECT_TRUE(provider->reply->Started(2, 16));
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(ready && ready->has_value());
+  EXPECT_EQ(std::vector{2}, transport->channels);
+  EXPECT_EQ(std::vector<size_t>{16}, transport->capacities);
+}
+
+TEST_F(MicrophoneBrokerTest, StartFailureReachesThePageAndEndsStartFailed) {
+  Bind();
+  for (auto failure : {CaptureStartFailure::kBusy,
+                       CaptureStartFailure::kNotFound,
+                       CaptureStartFailure::kNotAllowed,
+                       CaptureStartFailure::kError}) {
+    std::optional<ReadyResult> ready;
+    auto release = Request(document, &ready);
+    if (provider->consent) {
+      EXPECT_TRUE(std::exchange(provider->consent, nullptr)->Allow("mic"));
+      tasks.RunUntilIdle();
+    }
+    EXPECT_TRUE(std::exchange(provider->reply, nullptr)->Fail(failure));
+    tasks.RunUntilIdle();
+    ASSERT_TRUE(ready);
+    EXPECT_EQ(failure, ready->error());
+    EXPECT_EQ(CaptureEndReason::kStartFailed, provider->endings.back());
+  }
+  EXPECT_EQ(4u, provider->endings.size());
+  EXPECT_TRUE(transport->registered.empty());
+  // A start failure doesn't revoke the grant.
+  EXPECT_TRUE(broker->HasConsent(document, catalog_id));
+}
+
+// Note 2 of 2026-12-12: audio written before the page records is FULL, and
+// the frames count as a gap on the next packet.
+TEST_F(MicrophoneBrokerTest, WritesBeforeRecordingAreFullAndCountAsAGap) {
+  Bind();
+  CaptureRelease release;
+  const auto endpoint = Live(&release);
+  const float pcm[kAudioPacketFrames] = {};
+  const auto time = base::TimeTicks::Now();
+  EXPECT_EQ(AudioWriteResult::kFull,
+            broker->WriteAudio(StreamId(), pcm, kAudioPacketFrames, time, 0));
+  EXPECT_EQ(AudioWriteResult::kInvalid,
+            broker->WriteAudio(StreamId(), nullptr, kAudioPacketFrames, time, 0));
+  transport->StartRecording(endpoint);
+  EXPECT_EQ(AudioWriteResult::kAccepted,
+            broker->WriteAudio(StreamId(), pcm, kAudioPacketFrames,
+                               time + base::Milliseconds(10), 0));
+  ASSERT_EQ(1u, transport->packets.size());
+  release.RunAndReset();
+  tasks.RunUntilIdle();
+  EXPECT_EQ(AudioWriteResult::kEnded,
+            broker->WriteAudio(StreamId(), pcm, kAudioPacketFrames,
+                               time + base::Milliseconds(20), 0));
+}
+
+// v3 section 4, row 6: End() revokes the document's grant for the device;
+// a device error keeps it.
+TEST_F(MicrophoneBrokerTest, EndRevokesTheGrantButDeviceErrorKeepsIt) {
+  Bind();
+  CaptureRelease release;
+  Live(&release);
+  EXPECT_TRUE(broker->DeviceError(StreamId()));
+  tasks.RunUntilIdle();
+  EXPECT_TRUE(broker->HasConsent(document, catalog_id));
+  Live(&release);
+  EXPECT_EQ(1u, provider->requests.size());
+  EXPECT_TRUE(broker->EndStream(StreamId()));
+  EXPECT_FALSE(broker->EndStream(StreamId()));
+  tasks.RunUntilIdle();
+  EXPECT_EQ((std::vector{CaptureEndReason::kDeviceError,
+                         CaptureEndReason::kRevoked}),
+            provider->endings);
+  EXPECT_FALSE(broker->HasConsent(document, catalog_id));
+  Live(&release);
+  EXPECT_EQ(2u, provider->requests.size());
 }
 
 }  // namespace

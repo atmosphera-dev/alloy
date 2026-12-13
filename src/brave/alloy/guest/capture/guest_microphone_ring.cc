@@ -310,4 +310,18 @@ GuestMicrophoneWatermark DrainGuestMicrophoneRing(
   return ring.received();
 }
 
+guest::ViewReferee::CaptureTerminal AudioStreamTerminal(
+    guest::Owner owner,
+    GuestMicrophoneReader& ring,
+    const MicrophoneIngressAccounting& ingress,
+    CaptureEndReason reason,
+    const guest::media::SessionClock& clock) {
+  const bool incomplete = reason == CaptureEndReason::kViewClosed ||
+                          reason == CaptureEndReason::kDisconnected;
+  const auto app = incomplete ? ring.received()
+                              : DrainGuestMicrophoneRing(owner, ring, clock);
+  return {owner, app.packets, app.gaps, ingress.dropped_packets,
+          ingress.downstream_results_final, incomplete, ring.invalid()};
+}
+
 }  // namespace alloy::capture

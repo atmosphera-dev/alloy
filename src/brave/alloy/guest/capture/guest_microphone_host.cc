@@ -3,16 +3,21 @@
 #include "brave/alloy/guest/capture/guest_microphone_host.h"
 
 #include <utility>
+#include <vector>
 
+#include "brave/alloy/guest/capture/guest_camera_control.h"
+#include "brave/alloy/guest/capture/guest_display_control.h"
 #include "brave/alloy/guest/capture/guest_microphone_control.h"
 
 namespace alloy::capture {
 
 GuestMicrophoneHost::GuestMicrophoneHost(
-    std::shared_ptr<const guest::media::SessionClock> clock, Event event,
-    guest::ViewReferee::CaptureTerminalSink terminal)
-    : clock_(std::move(clock)), event_(std::move(event)),
-      terminal_(std::move(terminal)) {}
+    std::shared_ptr<const guest::media::SessionClock> clock,
+    Event event,
+    Sinks sinks)
+    : clock_(std::move(clock)),
+      event_(std::move(event)),
+      sinks_(std::move(sinks)) {}
 
 GuestMicrophoneHost::~GuestMicrophoneHost() = default;
 
@@ -28,157 +33,202 @@ bool GuestMicrophoneHost::SetCatalog(MicrophoneBroker& broker,
     return false;
   }
   std::vector<MicrophoneDevice> devices;
-  std::map<std::string, int> channels;
   for (unsigned i = 0; i < count; ++i) {
-    int n = 0;
-    if (!base::StringToInt(fields[i * 3 + 2], &n) ||
-        !channels.emplace(fields[i * 3], n).second) {
+    int channels = 0;
+    if (!base::StringToInt(fields[i * 3 + 2], &channels)) {
       return false;
     }
-    devices.push_back({fields[i * 3], fields[i * 3 + 1], n});
+    devices.push_back({fields[i * 3], fields[i * 3 + 1], channels});
   }
-  if (!broker.SetCatalog(binding, std::move(devices))) {
-    return false;
-  }
-  channels_ = std::move(channels);
-  return true;
+  return broker.SetCatalog(binding, std::move(devices));
 }
 
-void GuestMicrophoneHost::RequestConsent(guest::Owner owner,
-                                          std::string origin,
-                                          std::string device,
-                                          base::OnceCallback<void(bool)> reply) {
+GuestMicrophoneHost::Stream* GuestMicrophoneHost::Find(
+    const guest::Owner& owner) {
+  const auto found = streams_.find(owner.generation);
+  return found != streams_.end() && found->second.info.owner == owner
+             ? &found->second
+             : nullptr;
+}
+
+GuestMicrophoneHost::Stream* GuestMicrophoneHost::FindLive(
+    const std::string& payload) {
+  const auto owner = UnpackDisplayOwner(payload);
+  auto* stream = owner ? Find(*owner) : nullptr;
+  return stream && stream->ring ? stream : nullptr;
+}
+
+void GuestMicrophoneHost::OnCaptureRequest(
+    const MicrophoneRequestInfo& info,
+    std::shared_ptr<DeviceConsent> consent) {
   std::string payload;
-  if (!PackCaptureControl(owner, {origin, device}, &payload) ||
-      !event_(kMicrophoneConsent, std::move(payload))) {
-    std::move(reply).Run(false);
+  if (!PackMicrophoneRequest(info, &payload) ||
+      !event_(kMicrophoneRequest, std::move(payload))) {
+    consent->Deny();
     return;
   }
-  consents_.emplace(owner.request, ConsentRequest{owner, std::move(reply)});
+  requests_.insert_or_assign(info.owner.request,
+                             Request{info.owner, std::move(consent)});
 }
 
 bool GuestMicrophoneHost::Consent(const std::string& payload) {
-  std::vector<std::string> fields;
-  const auto owner = UnpackCaptureControl(payload, 1, &fields);
-  if (!owner || (fields[4] != "0" && fields[4] != "1")) {
+  const auto answer = UnpackCameraConsent(payload);
+  const auto found = answer ? requests_.find(answer->first.request)
+                            : requests_.end();
+  if (found == requests_.end() || found->second.owner != answer->first ||
+      !found->second.consent) {
     return false;
   }
-  auto found = consents_.find(owner->request);
-  if (found == consents_.end() || found->second.owner != *owner) {
+  if (answer->second.empty()) {
+    // Keep the owner: the request still ends exactly once, after its answer.
+    std::move(found->second.consent)->Deny();
+    return true;
+  }
+  // A device that isn't a candidate leaves the request pending, as for the
+  // app's own Allow; the app may answer again.
+  if (!found->second.consent->Allow(answer->second)) {
     return false;
   }
-  auto reply = std::move(consents_.extract(found).mapped().reply);
-  std::move(reply).Run(fields[4] == "1");
+  found->second.consent.reset();
   return true;
 }
 
-void GuestMicrophoneHost::Start(guest::Owner owner, std::string device,
-                                 MicrophoneSamples samples) {
-  StartWithFaultHandler(owner, std::move(device), std::move(samples), {});
-}
-
-void GuestMicrophoneHost::StartWithFaultHandler(guest::Owner owner,
-                                                std::string device,
-                                                MicrophoneSamples samples,
-                                                base::OnceClosure fault) {
-  const auto channels = channels_.find(device);
-  std::string payload;
-  if (channels == channels_.end() ||
-      !PackCaptureControl(owner, {device, std::to_string(channels->second)},
-                             &payload) ||
-      !event_(kMicrophoneStart, std::move(payload))) {
-    if (fault) std::move(fault).Run();
+void GuestMicrophoneHost::OnCaptureRequestEnded(uint64_t request_id,
+                                                CaptureRequestOutcome outcome,
+                                                CaptureEndReason reason) {
+  const auto found = requests_.find(request_id);
+  if (found == requests_.end()) {
     return;
   }
-  streams_.emplace(owner.request,
-                   Stream{owner, std::make_unique<GuestMicrophoneReader>(
-                                     owner, channels->second,
-                                     kDefaultAudioCapacity),
-                                 std::move(samples),
-                                 std::move(fault)});
+  const auto owner = found->second.owner;
+  if (found->second.consent) {
+    found->second.consent->Cancel();
+  }
+  requests_.erase(found);
+  std::string payload;
+  if (PackCameraRequestEnd({owner, outcome, reason}, &payload)) {
+    event_(kMicrophoneRequestEnded, std::move(payload));
+  }
+}
+
+void GuestMicrophoneHost::OnAudioStreamStart(
+    const MicrophoneStreamInfo& info,
+    scoped_refptr<AudioStreamStart> reply) {
+  std::string payload;
+  if (!PackMicrophoneStart(info, &payload) ||
+      !event_(kMicrophoneStart, std::move(payload))) {
+    reply->Fail(CaptureStartFailure::kError);
+    return;
+  }
+  streams_.insert_or_assign(info.owner.generation,
+                            Stream{info, std::move(reply)});
 }
 
 bool GuestMicrophoneHost::MapRing(const std::string& payload,
                                   const base::ScopedFD& fd) {
-  std::vector<std::string> fields;
-  auto owner = UnpackCaptureControl(payload, 0, &fields);
-  if (!owner) {
+  const auto ring = UnpackDisplayAudioRing(payload);
+  auto* stream = ring ? Find(ring->first) : nullptr;
+  if (!stream || !stream->reply || stream->ring) {
     return false;
   }
-  const auto found = streams_.find(owner->request);
-  return found != streams_.end() && found->second.owner == *owner &&
-         found->second.ring->Map(fd);
+  auto reply = std::move(stream->reply);
+  auto reader = std::make_unique<GuestMicrophoneReader>(
+      stream->info.owner, ring->second.channels, ring->second.capacity);
+  // The app's Started was valid when it sent the ring; a ring the guest
+  // can't map, or a refused Started, still answers the start exactly once.
+  if (!reader->Map(fd) ||
+      !reply->Started(ring->second.channels, ring->second.capacity)) {
+    reply->Fail(CaptureStartFailure::kError);
+    return false;
+  }
+  stream->ring = std::move(reader);
+  return true;
+}
+
+bool GuestMicrophoneHost::Fail(const std::string& payload) {
+  const auto failed = UnpackCameraFail(payload);
+  auto* stream = failed ? Find(failed->first) : nullptr;
+  return stream && stream->reply &&
+         std::move(stream->reply)->Fail(failed->second);
 }
 
 bool GuestMicrophoneHost::Samples(const std::string& payload,
                                   std::string* receipt) {
-  auto credit = UnpackGuestMicrophoneCredit(payload);
-  if (!credit) {
+  const auto credit = UnpackGuestMicrophoneCredit(payload);
+  auto* stream = credit ? Find(credit->owner) : nullptr;
+  if (!stream || !stream->ring || !stream->ring->mapped()) {
     return false;
   }
-  const auto found = streams_.find(credit->owner.request);
-  if (found == streams_.end() || found->second.owner != credit->owner ||
-      !found->second.ring->mapped()) {
-    return false;
-  }
-  auto& ring = *found->second.ring;
+  auto& ring = *stream->ring;
   const auto limit = ring.Snapshot();
   auto packet = limit ? ring.Read(*credit, *clock_, *limit) : std::nullopt;
   if (ring.invalid()) {
-    Fault(credit->owner);
+    // 2A (l): a watermark that isn't monotonic or within capacity.
+    sinks_.protocol_fault(stream->info.owner.generation);
     return false;
   }
   if (!packet || !PackGuestMicrophoneCredit(*credit, receipt)) {
     return false;
   }
-  auto samples = found->second.samples;
-  samples.Run(std::move(*packet));
-  return true;  // Credit describes completion of the copy, not ingress success.
+  // The credit describes completion of the copy, not ingress success.
+  sinks_.audio(stream->info.owner.generation, std::move(*packet));
+  return true;
 }
 
-void GuestMicrophoneHost::Stop(guest::Owner owner) {
-  Retire(owner, true, false, {}, CaptureStopReason::kUnspecified);
+bool GuestMicrophoneHost::Stop(const std::string& payload) {
+  auto* stream = FindLive(payload);
+  return stream && sinks_.stop(stream->info.owner.generation);
 }
 
-void GuestMicrophoneHost::Fault(guest::Owner owner) {
-  auto found = streams_.find(owner.request);
-  if (found != streams_.end() && found->second.owner == owner) {
-    auto fault = std::move(found->second.fault);
-    if (fault) {
-      std::move(fault).Run();
-    } else {
-      Stop(owner);
+bool GuestMicrophoneHost::DeviceError(const std::string& payload) {
+  auto* stream = FindLive(payload);
+  return stream && sinks_.device_error(stream->info.owner.generation);
+}
+
+// 2A (o): the terminal record is handed over once, synchronously, as the
+// stream retires; the ring is snapshotted at that moment (2A (k)).
+void GuestMicrophoneHost::OnAudioStreamAccounting(
+    uint64_t stream_id,
+    CaptureEndReason reason,
+    MicrophoneIngressAccounting ingress,
+    MicrophonePacketGap app_pending) {
+  // The app commits its own loss to the ring's watermark (decision k), so
+  // only the ingress results matter here.
+  const auto found = streams_.find(stream_id);
+  if (found == streams_.end() || !found->second.ring) {
+    return;
+  }
+  // Late packets of a retired stream only release their own credit.
+  const auto ring = std::move(found->second.ring);
+  if (sinks_.terminal) {
+    sinks_.terminal(AudioStreamTerminal(found->second.info.owner, *ring,
+                                        ingress, reason, *clock_));
+  }
+}
+
+void GuestMicrophoneHost::OnStreamEnded(uint64_t stream_id,
+                                        CaptureEndReason reason) {
+  const auto found = streams_.find(stream_id);
+  if (found == streams_.end()) {
+    return;
+  }
+  const auto owner = found->second.info.owner;
+  streams_.erase(found);
+  std::string payload;
+  if (PackCameraEnd({owner, reason}, &payload)) {
+    event_(kMicrophoneEnd, std::move(payload));
+  }
+}
+
+void GuestMicrophoneHost::OnUnbound() {
+  for (auto& [id, request] : requests_) {
+    if (request.consent) {
+      request.consent->Cancel();
     }
   }
-}
-
-void GuestMicrophoneHost::Retire(guest::Owner owner, bool started,
-                                 bool accounting_incomplete,
-                                 MicrophoneIngressAccounting ingress,
-                                 CaptureStopReason reason) {
-  bool notify = false;
-  if (auto found = streams_.find(owner.request);
-      found != streams_.end() && found->second.owner == owner) {
-    auto stream = streams_.extract(found);
-    auto& ring = *stream.mapped().ring;
-    const auto app = accounting_incomplete
-                         ? ring.received()
-                         : DrainGuestMicrophoneRing(owner, ring, *clock_);
-    terminal_({owner, app.packets, app.gaps, ingress.dropped_packets,
-               ingress.downstream_results_final, accounting_incomplete,
-               ring.invalid()});
-    notify = true;
-  }
-  if (auto found = consents_.find(owner.request);
-      found != consents_.end() && found->second.owner == owner) {
-    consents_.erase(found);
-    notify = true;
-  }
-  if (!notify) return;
-  std::string payload;
-  if (PackCaptureControl(owner, {}, &payload)) {
-    event_(kMicrophoneStop, std::move(payload));
-  }
+  requests_.clear();
+  streams_.clear();
+  event_(kMicrophoneUnbound, {});
 }
 
 }  // namespace alloy::capture

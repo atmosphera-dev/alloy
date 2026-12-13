@@ -70,11 +70,13 @@ class Client final : public guest::ExtensionSink,
   void Wait() override {}  // The app sequence may be closing this view itself.
 
  private:
-  struct Stream {
-    Owner owner;
-    std::string device;
+  struct MicrophoneStream {
+    MicrophoneStreamInfo info;
+    scoped_refptr<AudioStreamStart> start;
+    // Sent with the app's Started answer, written once the guest mapped it.
     std::unique_ptr<GuestMicrophoneRing> ring;
-    bool started = false;
+    std::unique_ptr<AudioPacketizer> packetizer;
+    bool ring_mapped = false;
   };
   struct CameraStream {
     CameraStreamInfo info;
@@ -143,7 +145,7 @@ class Client final : public guest::ExtensionSink,
     auto ready = std::move(ready_);
     if (ready) {
       ready(ok && !retired_,
-            ok && !retired_ && (camera_ || display_) ? shared_from_this()
+            ok && !retired_ ? shared_from_this()
                                                      : nullptr);
     }
   }
@@ -160,141 +162,164 @@ class Client final : public guest::ExtensionSink,
       OnDisplayEvent(operation, payload);
       return;
     }
-    if (!provider_) {
-      return;
-    }
-    const bool consent = operation == kMicrophoneConsent;
-    const bool start = operation == kMicrophoneStart;
-    if (!consent && !start && operation != kMicrophoneStop) {
-      return;
-    }
-    std::vector<std::string> fields;
-    const auto owner = UnpackCaptureControl(payload, consent || start ? 2 : 0,
-                                              &fields);
-    if (!owner) {
-      return;
-    }
-    if (consent) {
-      RequestConsent(*owner, std::move(fields[4]), std::move(fields[5]));
-    } else if (start) {
-      int channels;
-      if (base::StringToInt(fields[5], &channels)) {
-        Setup(*owner, std::move(fields[4]), channels);
-      }
-    } else {
-      Stop(*owner);
+    if (provider_ && operation.starts_with("microphone-")) {
+      OnMicrophoneEvent(operation, payload);
     }
   }
 
-  void RequestConsent(Owner owner, std::string origin, std::string device) {
-    if (!consents_.try_emplace(owner.request, owner).second) {
+  // ---- Microphone part. Provider callbacks run on this sequence only.
+  void OnMicrophoneEvent(const std::string& operation, const std::string& payload) {
+    if (operation == kMicrophoneRequest) {
+      if (auto info = UnpackMicrophoneRequest(payload)) MicrophoneRequest(std::move(*info));
+    } else if (operation == kMicrophoneRequestEnded) {
+      if (const auto end = UnpackCameraRequestEnd(payload)) MicrophoneRequestEnded(*end);
+    } else if (operation == kMicrophoneStart) {
+      if (auto info = UnpackMicrophoneStart(payload)) MicrophoneStart(std::move(*info));
+    } else if (operation == kMicrophoneEnd) {
+      if (const auto end = UnpackCameraEnd(payload)) MicrophoneEnded(end->owner, end->reason);
+    } else if (operation == kMicrophoneUnbound && payload.empty()) {
+      MicrophoneUnbound();
+    }
+  }
+
+  void MicrophoneRequest(MicrophoneRequestInfo info) {
+    const auto owner = info.owner;
+    if (microphone_requests_.contains(owner.request)) {
       return;
     }
-    provider_->RequestConsent(owner, std::move(origin), std::move(device),
-        base::BindOnce([](std::weak_ptr<Client> weak, Owner original, bool allowed) {
+    auto consent = std::make_shared<DeviceConsent>(
+        info.candidates,
+        base::BindOnce([](std::weak_ptr<Client> weak, Owner original,
+                          std::optional<std::string> id) {
           if (auto self = weak.lock()) {
-            self->SendConsent(original, allowed);
+            self->Post(&Client::SendMicrophoneConsent, original, id.value_or(""));
           }
         }, weak_from_this(), owner));
+    microphone_requests_.emplace(owner.request, std::make_pair(owner, consent));
+    provider_->OnCaptureRequest(info, std::move(consent));
   }
 
-  void SendConsent(Owner owner, bool allowed) {
-    const auto found = consents_.find(owner.request);
-    if (retired_ || found == consents_.end() || found->second != owner) {
+  void SendMicrophoneConsent(Owner owner, std::string device) {
+    const auto found = microphone_requests_.find(owner.request);
+    if (retired_ || found == microphone_requests_.end() ||
+        found->second.first != owner) {
       return;
     }
-    consents_.erase(found);
+    microphone_requests_.erase(found);
     std::string payload;
-    if (PackCaptureControl(owner, {allowed ? "1" : "0"}, &payload)) {
+    if (PackCameraConsent(owner, device, &payload)) {
       endpoint_.call(Feature::kCapture, kMicrophoneConsent, std::move(payload), {});
     }
   }
 
-  void Setup(Owner owner, std::string device, int channels) {
-    if (streams_.contains(owner.request)) {
+  void MicrophoneRequestEnded(const CameraRequestEnd& end) {
+    if (const auto found = microphone_requests_.find(end.owner.request);
+        found != microphone_requests_.end() && found->second.first == end.owner) {
+      if (auto consent = found->second.second.lock()) consent->Cancel();
+      microphone_requests_.erase(found);
+    }
+    provider_->OnCaptureRequestEnded(end.owner.request, end.outcome, end.reason);
+  }
+
+  void MicrophoneStart(MicrophoneStreamInfo info) {
+    const auto id = info.owner.generation;
+    if (microphone_streams_.contains(id)) {
       return;
     }
+    // Clarification 4: Started must keep the device's channel count.
+    auto start = base::MakeRefCounted<AudioStreamStart>(
+        info.channels, runner_,
+        base::BindOnce(&Client::OnMicrophoneStartAnswer, weak_from_this(),
+                       info.owner));
+    microphone_streams_.emplace(id, MicrophoneStream{info, start});
+    provider_->OnAudioStreamStart(info, std::move(start));
+  }
+
+  static void OnMicrophoneStartAnswer(std::weak_ptr<Client> weak, Owner owner,
+                                      AudioStreamStart::Result result) {
+    if (auto self = weak.lock()) self->MicrophoneStartAnswer(owner, std::move(result));
+  }
+
+  // A valid Started sends the ring once, carrying the settings; the guest
+  // starts the stream when it maps the ring, or fails it.
+  void MicrophoneStartAnswer(Owner owner, AudioStreamStart::Result result) {
+    auto* stream = FindMicrophone(owner);
+    if (retired_ || !stream || stream->ring) {
+      return;
+    }
+    stream->start = nullptr;
     std::string payload;
-    auto ring = std::make_unique<GuestMicrophoneRing>(owner, *clock_);
-    if (!PackCaptureControl(owner, {}, &payload) || !ring->Configure(channels, kDefaultAudioCapacity)) {
-      return;
+    if (result.has_value()) {
+      auto ring = std::make_unique<GuestMicrophoneRing>(owner, *clock_);
+      if (ring->Configure(result->channels, result->capacity) &&
+          PackDisplayAudioRing(owner, *result, &payload)) {
+        auto fd = ring->DuplicateRing();
+        stream->ring = std::move(ring);
+        stream->packetizer = std::make_unique<AudioPacketizer>(result->channels);
+        if (endpoint_.capture_resource(guest::kMicrophoneRingOperation,
+                std::move(payload), std::move(fd),
+                [weak = weak_from_this(), owner](ProviderResult status, uint64_t,
+                                                 std::string) {
+                  if (auto self = weak.lock()) {
+                    self->Post(&Client::OnMicrophoneRing, owner,
+                               status == ProviderResult::kOk);
+                  }
+                })) {
+          return;
+        }
+      }
+      result = base::unexpected(CaptureStartFailure::kError);
     }
-    auto fd = ring->DuplicateRing();
-    streams_.emplace(owner.request, Stream{owner, std::move(device), std::move(ring)});
-    if (!endpoint_.capture_resource(guest::kMicrophoneRingOperation,
-        std::move(payload), std::move(fd),
-        [weak = weak_from_this(), owner](ProviderResult status, uint64_t, std::string) {
-          if (auto self = weak.lock()) {
-            self->Post(&Client::OnMapped, owner, status == ProviderResult::kOk);
-          }
-        })) {
-      Stop(owner);
-    }
-  }
-
-  void OnMapped(Owner owner, bool ok) {
-    auto* stream = Find(owner);
-    if (retired_ || !stream || stream->started) {
-      return;
-    }
-    if (!ok) {
-      Stop(owner);
-      return;
-    }
-    stream->started = true;
-    provider_->Start(owner, stream->device,
-        base::BindRepeating([](std::weak_ptr<Client> weak, Owner original,
-                               MicrophonePacket packet) {
-          auto self = weak.lock();
-          return self && self->SendSamples(original, std::move(packet));
-        }, weak_from_this(), owner));
-  }
-
-  bool SendSamples(Owner owner, MicrophonePacket packet) {
-    auto* stream = Find(owner);
-    if (retired_ || !stream || !stream->started) {
-      return false;
-    }
-    auto credit = stream->ring->Write(std::move(packet));
-    std::string payload;
-    return credit && PackGuestMicrophoneCredit(*credit, &payload) &&
-        endpoint_.call(Feature::kCapture, kMicrophonePacket, std::move(payload),
-          [weak = weak_from_this(), expected = *credit](ProviderResult result,
-                                                         uint64_t, std::string response) {
-            if (auto self = weak.lock()) {
-              self->Post(&Client::Release, expected, result, std::move(response));
-            }
-          });
-  }
-
-  void Release(GuestMicrophoneCredit expected, ProviderResult result,
-               std::string response) {
-    auto* stream = Find(expected.owner);
-    const auto returned = UnpackGuestMicrophoneCredit(response);
-    if (stream && result == ProviderResult::kOk && returned &&
-        returned->owner == expected.owner && returned->index == expected.index) {
-      stream->ring->Release(*returned);
+    if (PackCameraFail(owner, result.error(), &payload)) {
+      endpoint_.call(Feature::kCapture, kMicrophoneFail, std::move(payload), {});
     }
   }
 
-  Stream* Find(Owner owner) {
-    const auto found = streams_.find(owner.request);
-    return found != streams_.end() && found->second.owner == owner
+  // A refused ring has already failed the start in the guest; its ending
+  // follows from there.
+  void OnMicrophoneRing(Owner owner, bool mapped) {
+    auto* stream = FindMicrophone(owner);
+    if (!retired_ && stream && stream->ring && mapped) {
+      stream->ring_mapped = true;
+    }
+  }
+
+  MicrophoneStream* FindMicrophone(Owner owner) {
+    const auto found = microphone_streams_.find(owner.generation);
+    return found != microphone_streams_.end() && found->second.info.owner == owner
                ? &found->second : nullptr;
   }
 
-  void Stop(Owner owner) {
-    if (const auto consent = consents_.find(owner.request);
-        consent != consents_.end() && consent->second == owner) {
-      consents_.erase(consent);
+  void MicrophoneEnded(Owner owner, CaptureEndReason reason) {
+    if (!FindMicrophone(owner)) {
+      return;
     }
-    if (auto* stream = Find(owner)) {
-      const bool started = stream->started;
-      streams_.erase(owner.request);
-      if (started) {
-        provider_->Stop(owner);
-      }
+    EndMicrophone(std::move(microphone_streams_.extract(owner.generation).mapped()),
+                  reason);
+  }
+
+  // The app sees each stream end once, from the guest or from disconnection.
+  void EndMicrophone(MicrophoneStream stream, CaptureEndReason reason) {
+    if (stream.start) stream.start->Cancel();
+    if (stream.ring) stream.ring->Retire();
+    provider_->OnStreamEnded(stream.info.owner.generation, reason);
+  }
+
+  void MicrophoneUnbound() {
+    if (microphone_unbound_) {
+      return;
     }
+    microphone_unbound_ = true;
+    for (auto& [id, request] : microphone_requests_) {
+      if (auto consent = request.second.lock()) consent->Cancel();
+    }
+    microphone_requests_.clear();
+    while (!microphone_streams_.empty()) {
+      EndMicrophone(
+          std::move(microphone_streams_.extract(microphone_streams_.begin()).mapped()),
+          CaptureEndReason::kUnbound);
+    }
+    provider_->OnUnbound();
   }
 
   // ---- Camera part. Provider callbacks run on this sequence only.
@@ -587,13 +612,22 @@ class Client final : public guest::ExtensionSink,
     }
   }
 
-  void ReleaseDisplayAudio(GuestMicrophoneCredit expected, ProviderResult result,
-                           std::string response) {
-    auto* stream = FindDisplay(expected.owner);
+  // The app ring of a microphone or display audio stream, by owner.
+  GuestMicrophoneRing* FindAudioRing(Owner owner) {
+    if (auto* microphone = FindMicrophone(owner)) {
+      return microphone->ring.get();
+    }
+    auto* display = FindDisplay(owner);
+    return display ? display->ring.get() : nullptr;
+  }
+
+  void ReleaseAudio(GuestMicrophoneCredit expected, ProviderResult result,
+                    std::string response) {
+    auto* ring = FindAudioRing(expected.owner);
     const auto returned = UnpackGuestMicrophoneCredit(response);
-    if (stream && stream->ring && result == ProviderResult::kOk && returned &&
+    if (ring && result == ProviderResult::kOk && returned &&
         returned->owner == expected.owner && returned->index == expected.index) {
-      stream->ring->Release(*returned);
+      ring->Release(*returned);
     }
   }
 
@@ -662,48 +696,88 @@ class Client final : public guest::ExtensionSink,
            endpoint_.call(Feature::kCapture, operation, std::move(payload), {});
   }
 
+  // Sends an owner-only microphone control for a started microphone stream.
+  bool MicrophoneControl(uint64_t stream_id, const char* operation) {
+    const auto found = microphone_streams_.find(stream_id);
+    std::string payload;
+    return !retired_ && found != microphone_streams_.end() &&
+           found->second.ring_mapped &&
+           PackDisplayOwner(found->second.info.owner, &payload) &&
+           endpoint_.call(Feature::kCapture, operation, std::move(payload), {});
+  }
+
   bool EndStream(uint64_t stream_id) override {
-    return DisplayControl(stream_id, kDisplayStop);
+    return microphone_streams_.contains(stream_id)
+               ? MicrophoneControl(stream_id, kMicrophoneStop)
+               : DisplayControl(stream_id, kDisplayStop);
   }
   bool FailStream(uint64_t stream_id) override {
-    return DisplayControl(stream_id, kDisplayDeviceError);
+    return microphone_streams_.contains(stream_id)
+               ? MicrophoneControl(stream_id, kMicrophoneDeviceError)
+               : DisplayControl(stream_id, kDisplayDeviceError);
   }
   AudioWriteResult WriteAudio(uint64_t stream_id,
                               const float* interleaved,
                               size_t frames,
                               base::TimeTicks first_sample,
                               uint32_t frames_lost_before) override {
+    if (retired_) {
+      return AudioWriteResult::kEnded;
+    }
+    if (const auto found = microphone_streams_.find(stream_id);
+        found != microphone_streams_.end()) {
+      auto& stream = found->second;
+      return WriteRing(stream.ring.get(), stream.packetizer.get(),
+                       stream.ring_mapped, kMicrophonePacket, interleaved,
+                       frames, first_sample, frames_lost_before);
+    }
     const auto found = display_streams_.find(stream_id);
-    if (retired_ || found == display_streams_.end()) {
+    if (found == display_streams_.end()) {
       return AudioWriteResult::kEnded;
     }
     auto& stream = found->second;
-    if (!stream.packetizer) {
+    return WriteRing(stream.ring.get(), stream.packetizer.get(),
+                     stream.ring_mapped, kDisplayAudioPacket, interleaved,
+                     frames, first_sample, frames_lost_before);
+  }
+
+  // Re-chunks one app write into the stream's ring (v3 section 4, row 3).
+  // Until the guest has mapped the ring, writes find no free slots.
+  AudioWriteResult WriteRing(GuestMicrophoneRing* ring,
+                             AudioPacketizer* packetizer,
+                             bool mapped,
+                             const char* operation,
+                             const float* interleaved,
+                             size_t frames,
+                             base::TimeTicks first_sample,
+                             uint32_t frames_lost_before) {
+    if (!packetizer) {
       return AudioWriteResult::kInvalid;  // Video, or audio before Started.
     }
     std::vector<MicrophonePacket> packets;
-    const auto result = stream.packetizer->Write(
+    const auto result = packetizer->Write(
         interleaved, frames, first_sample, frames_lost_before,
-        stream.ring_mapped ? stream.ring->FreeSlots() : 0, &packets);
+        mapped ? ring->FreeSlots() : 0, &packets);
     // Loss is published on the ring's watermark when it happens, so a stop
     // right after it still counts it (2A (k)).
-    stream.ring->CommitGap(stream.packetizer->TakePendingGap());
+    ring->CommitGap(packetizer->TakePendingGap());
     for (auto& packet : packets) {
-      SendDisplayAudio(stream, std::move(packet));
+      SendAudio(*ring, operation, std::move(packet));
     }
     return result;
   }
 
   // The ring counts a packet it can't commit as a gap on its watermark.
-  void SendDisplayAudio(DisplayStream& stream, MicrophonePacket packet) {
-    const auto credit = stream.ring->Write(std::move(packet));
+  void SendAudio(GuestMicrophoneRing& ring, const char* operation,
+                 MicrophonePacket packet) {
+    const auto credit = ring.Write(std::move(packet));
     std::string payload;
     if (credit && PackGuestMicrophoneCredit(*credit, &payload)) {
-      endpoint_.call(Feature::kCapture, kDisplayAudioPacket, std::move(payload),
+      endpoint_.call(Feature::kCapture, operation, std::move(payload),
           [weak = weak_from_this(), expected = *credit](ProviderResult result,
                                                          uint64_t, std::string response) {
             if (auto self = weak.lock()) {
-              self->Post(&Client::ReleaseDisplayAudio, expected, result,
+              self->Post(&Client::ReleaseAudio, expected, result,
                          std::move(response));
             }
           });
@@ -795,9 +869,21 @@ class Client final : public guest::ExtensionSink,
   }
 
   void OnRetired(CaptureEndReason reason) {
-    consents_.clear();
-    while (!streams_.empty()) {
-      Stop(streams_.begin()->second.owner);
+    if (provider_) {
+      // 2A (o): without the guest, the app side ends from its own state, with
+      // the session's cause (the Note of 2026-12-12).
+      for (auto& [id, request] : microphone_requests_) {
+        if (auto consent = request.second.lock()) consent->Cancel();
+        provider_->OnCaptureRequestEnded(id, CaptureRequestOutcome::kCancelled,
+                                         reason);
+      }
+      microphone_requests_.clear();
+      while (!microphone_streams_.empty()) {
+        EndMicrophone(
+            std::move(microphone_streams_.extract(microphone_streams_.begin()).mapped()),
+            reason);
+      }
+      if (!std::exchange(microphone_unbound_, true)) provider_->OnUnbound();
     }
     if (camera_) {
       // 2A (o): without the guest, the app side ends from its own state, with
@@ -839,8 +925,10 @@ class Client final : public guest::ExtensionSink,
   std::atomic<bool> retired_{false};
   guest::media::ClockMapping mapping_;
   std::optional<guest::media::ClockSample> clock_;
-  std::map<uint64_t, Owner> consents_;
-  std::map<uint64_t, Stream> streams_;
+  std::map<uint64_t, std::pair<Owner, std::weak_ptr<DeviceConsent>>>
+      microphone_requests_;
+  std::map<uint64_t, MicrophoneStream> microphone_streams_;
+  bool microphone_unbound_ = false;
   std::map<uint64_t, std::pair<Owner, std::weak_ptr<DeviceConsent>>> camera_requests_;
   std::map<uint64_t, CameraStream> camera_streams_;
   bool camera_unbound_ = false;

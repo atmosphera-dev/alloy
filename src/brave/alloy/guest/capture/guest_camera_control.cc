@@ -114,7 +114,8 @@ std::optional<bool> ParseFlag(const std::string& field) {
 }  // namespace
 
 bool IsCaptureEndEvent(std::string_view operation) {
-  return operation == kMicrophoneStop || operation == kCameraEnd ||
+  return operation == kMicrophoneEnd || operation == kMicrophoneRequestEnded ||
+         operation == kMicrophoneUnbound || operation == kCameraEnd ||
          operation == kCameraRequestEnded || operation == kCameraUnbound ||
          operation == kDisplayEnd || operation == kDisplayRequestEnded ||
          operation == kDisplayUnbound;

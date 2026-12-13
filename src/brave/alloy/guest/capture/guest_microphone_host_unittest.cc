@@ -10,6 +10,10 @@
 #include <new>
 
 #include "base/functional/bind.h"
+#include "base/test/bind.h"
+#include "base/test/task_environment.h"
+#include "brave/alloy/guest/capture/guest_camera_control.h"
+#include "brave/alloy/guest/capture/guest_display_control.h"
 #include "brave/alloy/guest/capture/guest_microphone_control.h"
 #include "brave/alloy/guest/capture/native_audio_input.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -18,7 +22,6 @@ namespace alloy::capture {
 namespace {
 
 using Endpoint = MicrophoneBroker::Endpoint;
-using Result = MicrophoneBroker::Result;
 using Terminal = guest::ViewReferee::CaptureTerminal;
 
 class Utility final : public MicrophoneTransport {
@@ -61,24 +64,40 @@ class GuestMicrophoneHostTest : public testing::Test {
     view_owner = std::make_shared<CaptureViewOwner>(1, referee);
     broker = base::MakeRefCounted<MicrophoneBroker>(view_owner,
                                                   std::move(transport));
+    GuestMicrophoneHost::Sinks sinks;
+    sinks.audio = [this](uint64_t id, MicrophonePacket packet) {
+      return broker->PushAudio(id, std::move(packet));
+    };
+    sinks.stop = [this](uint64_t id) { return broker->EndStream(id); };
+    sinks.device_error = [this](uint64_t id) { return broker->DeviceError(id); };
+    sinks.protocol_fault = [this](uint64_t id) {
+      return broker->ProtocolFault(id);
+    };
+    sinks.terminal = [referee = referee](const Terminal& record) {
+      referee->ReceiveCaptureTerminal(record);
+    };
     host = std::make_shared<GuestMicrophoneHost>(
         std::make_shared<guest::media::SessionClock>(
             base::TimeTicks() + base::Microseconds(2000)),
         [this](std::string op, std::string payload) {
-          if (op == kMicrophoneConsent) {
-            std::vector<std::string> fields;
-            const auto request = UnpackCaptureControl(payload, 2, &fields);
-            if (!request) return false;
-            owner = *request;
-          } else if (op == kMicrophoneStop) {
-            ++attempted_stops;
+          if (op == kMicrophoneRequest) {
+            const auto info = UnpackMicrophoneRequest(payload);
+            if (!info) return false;
+            EXPECT_EQ(std::vector<std::string>{"mic"}, info->candidates);
+            request = info->owner;
+          } else if (op == kMicrophoneStart) {
+            const auto info = UnpackMicrophoneStart(payload);
+            if (!info) return false;
+            EXPECT_EQ("mic", info->device);
+            EXPECT_EQ(1, info->channels);
+            owner = info->owner;
+          } else if (op == kMicrophoneEnd || op == kMicrophoneRequestEnded) {
+            ++attempted_ends;
             if (!control_connected) return false;
           }
           return true;
         },
-        [referee = referee](const Terminal& record) {
-          referee->ReceiveCaptureTerminal(record);
-        });
+        std::move(sinks));
     binding = broker->Bind(host);
     document = view_owner->OpenDocument();
     std::string devices, catalog;
@@ -88,41 +107,53 @@ class GuestMicrophoneHostTest : public testing::Test {
     catalog_id = broker->Catalog().front().id;
   }
 
-  void TearDown() override { broker->Close(); }
+  void TearDown() override {
+    broker->Close();
+    tasks.RunUntilIdle();
+  }
 
   void Request() {
-    broker->Request(document, "https://example.test", catalog_id,
-                    base::BindOnce(&GuestMicrophoneHostTest::OnReady,
-                                   base::Unretained(this)));
+    MicrophoneRequestInfo info;
+    info.origin = "https://example.test";
+    info.candidates = {catalog_id};
+    release = broker->Request(
+        document, std::move(info),
+        base::BindLambdaForTesting(
+            [this](base::expected<Endpoint, CaptureStartFailure> result,
+                   std::string) {
+              EXPECT_FALSE(ready);
+              ready = result;
+            }));
+    tasks.RunUntilIdle();
   }
 
-  void OnReady(Result result, Endpoint ep) {
-    EXPECT_FALSE(ready);
-    ready = result;
-    endpoint = ep;
-  }
-
-  bool Consent() {
+  bool Consent(guest::Owner answered, std::string device = "mic") {
     std::string consent;
-    return PackCaptureControl(owner, {"1"}, &consent) &&
-           host->Consent(consent);
+    const bool ok = PackCameraConsent(answered, device, &consent) &&
+                    host->Consent(consent);
+    tasks.RunUntilIdle();
+    return ok;
+  }
+
+  // The app's Started answer, with its ring.
+  bool Map(const base::ScopedFD& fd, size_t capacity = kDefaultAudioCapacity) {
+    std::string payload;
+    const bool ok = PackDisplayAudioRing(owner, {1, capacity}, &payload) &&
+                    host->MapRing(payload, fd);
+    tasks.RunUntilIdle();
+    return ok;
   }
 
   void Start() {
     Request();
-    ASSERT_TRUE(Consent());
-    ASSERT_EQ(Result::kAllowed, ready);
-    ASSERT_TRUE(utility->recording.started);
-    std::move(utility->recording.started).Run();
+    ASSERT_TRUE(Consent(request));
     ring = std::make_unique<GuestMicrophoneRing>(
         owner, guest::media::ClockSample{-1000, 2, 1});
     ASSERT_TRUE(ring->Configure(1, kDefaultAudioCapacity));
-  }
-
-  bool Map(const base::ScopedFD& fd) {
-    std::string payload;
-    return PackCaptureControl(owner, {}, &payload) &&
-           host->MapRing(payload, fd);
+    ASSERT_TRUE(Map(ring->DuplicateRing()));
+    ASSERT_TRUE(ready && ready->has_value());
+    ASSERT_TRUE(utility->recording.started);
+    std::move(utility->recording.started).Run();
   }
 
   bool Notify(GuestMicrophoneCredit credit) {
@@ -136,6 +167,7 @@ class GuestMicrophoneHostTest : public testing::Test {
             base::TimeTicks() + base::Microseconds(1100 + index), {}, 0};
   }
 
+  base::test::TaskEnvironment tasks;
   std::shared_ptr<guest::ViewReferee> referee;
   std::shared_ptr<CaptureViewOwner> view_owner;
   raw_ptr<Utility> utility;
@@ -144,19 +176,19 @@ class GuestMicrophoneHostTest : public testing::Test {
   MicrophoneBroker::Binding binding;
   MicrophoneBroker::Document document;
   std::string catalog_id;
+  guest::Owner request{};
   guest::Owner owner{};
-  std::optional<Result> ready;
-  Endpoint endpoint;
+  CaptureRelease release;
+  std::optional<base::expected<Endpoint, CaptureStartFailure>> ready;
   std::unique_ptr<GuestMicrophoneRing> ring;
   std::vector<Terminal> terminals;
   guest::ViewReferee::CaptureTerminalSink after_terminal;
-  int attempted_stops = 0;
+  int attempted_ends = 0;
   bool control_connected = true;
 };
 
 TEST_F(GuestMicrophoneHostTest, StopSnapshotsInsideReentrantRefereeDelivery) {
   ASSERT_NO_FATAL_FAILURE(Start());
-  ASSERT_TRUE(Map(ring->DuplicateRing()));
   EXPECT_FALSE(ring->Write(Packet(1, false)));
   auto first = ring->Write(Packet(2));
   ASSERT_TRUE(first);
@@ -175,14 +207,15 @@ TEST_F(GuestMicrophoneHostTest, StopSnapshotsInsideReentrantRefereeDelivery) {
 
   const auto outer = referee->Admit(
       {owner, 0, guest::ViewReferee::Kind::kTiming, 1}, [&](auto) {
-        broker->Stop(endpoint);
+        release.RunAndReset();
         EXPECT_EQ(1u, terminals.size());
         EXPECT_FALSE(ring->Write(Packet(7, false)));  // Too late to count.
         utility->delivery.Finish(false);  // Late AudioService result.
       });
   ASSERT_NE(0u, outer);
   ASSERT_TRUE(referee->Resolve(outer, guest::ViewReferee::Outcome::kDelivered));
-  broker->Stop(endpoint);
+  release.RunAndReset();
+  tasks.RunUntilIdle();
   ASSERT_EQ(1u, terminals.size());
   const auto& record = terminals.front();
   EXPECT_EQ(owner, record.owner);
@@ -195,27 +228,52 @@ TEST_F(GuestMicrophoneHostTest, StopSnapshotsInsideReentrantRefereeDelivery) {
   EXPECT_EQ(1u, utility->delivery.Accounting().dropped_packets);
   EXPECT_EQ(2u, utility->gaps.size());  // Cleanup never delivers PCM.
   EXPECT_EQ(1, utility->revokes);
-  EXPECT_EQ(1, attempted_stops);
+  EXPECT_EQ(2, attempted_ends);  // The request's admission, then the stream.
 }
 
 TEST_F(GuestMicrophoneHostTest, PendingConsentRetiresExactRequest) {
   Request();
-  const auto stale = owner;
+  const auto stale = request;
   view_owner->RetireDocument(document);
-  EXPECT_EQ(Result::kRetired, ready);
-  EXPECT_EQ(1, attempted_stops);
-  EXPECT_FALSE(Consent());
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(ready);
+  EXPECT_FALSE(ready->has_value());
+  EXPECT_EQ(1, attempted_ends);
+  EXPECT_FALSE(Consent(stale));
   EXPECT_TRUE(terminals.empty());  // No stream was started.
   document = view_owner->OpenDocument();
   ready.reset();
   Request();
-  ASSERT_NE(stale, owner);
-  std::string old_consent;
-  ASSERT_TRUE(PackCaptureControl(stale, {"1"}, &old_consent));
-  EXPECT_FALSE(host->Consent(old_consent));
+  ASSERT_NE(stale, request);
+  EXPECT_FALSE(Consent(stale));
   EXPECT_FALSE(ready);
-  EXPECT_TRUE(Consent());
-  EXPECT_EQ(Result::kAllowed, ready);
+  EXPECT_FALSE(Consent(request, "other"));  // Not a candidate: still pending.
+  EXPECT_TRUE(Consent(request));
+  ring = std::make_unique<GuestMicrophoneRing>(
+      owner, guest::media::ClockSample{-1000, 2, 1});
+  ASSERT_TRUE(ring->Configure(1, kDefaultAudioCapacity));
+  EXPECT_TRUE(Map(ring->DuplicateRing()));
+  ASSERT_TRUE(ready);
+  EXPECT_TRUE(ready->has_value());
+}
+
+// The app's Started answer arrives with its ring; a Fail answers the start
+// instead, and either one consumes it.
+TEST_F(GuestMicrophoneHostTest, RingCarriesStartedAndFailAnswersOnce) {
+  Request();
+  ASSERT_TRUE(Consent(request));
+  std::string fail;
+  ASSERT_TRUE(PackCameraFail(owner, CaptureStartFailure::kBusy, &fail));
+  EXPECT_TRUE(host->Fail(fail));
+  EXPECT_FALSE(host->Fail(fail));
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(ready);
+  EXPECT_EQ(CaptureStartFailure::kBusy, ready->error());
+  auto unused = std::make_unique<GuestMicrophoneRing>(
+      owner, guest::media::ClockSample{-1000, 2, 1});
+  ASSERT_TRUE(unused->Configure(1, kDefaultAudioCapacity));
+  EXPECT_FALSE(Map(unused->DuplicateRing()));
+  EXPECT_TRUE(terminals.empty());  // A failed start has no ring to account.
 }
 
 enum class Ending { kNavigate, kRevoke, kUnbind, kClose, kDisconnect };
@@ -224,7 +282,6 @@ class GuestMicrophoneEndingTest : public GuestMicrophoneHostTest,
 
 TEST_P(GuestMicrophoneEndingTest, DeliversBeforeAdapterIsDroppedEvenWithoutIpc) {
   ASSERT_NO_FATAL_FAILURE(Start());
-  ASSERT_TRUE(Map(ring->DuplicateRing()));
   EXPECT_FALSE(ring->Write(Packet(1, false)));
   auto received = ring->Write(Packet(2));
   ASSERT_TRUE(received);
@@ -237,15 +294,18 @@ TEST_P(GuestMicrophoneEndingTest, DeliversBeforeAdapterIsDroppedEvenWithoutIpc) 
 
   switch (GetParam()) {
     case Ending::kNavigate: view_owner->RetireDocument(document); break;
-    case Ending::kRevoke: broker->Revoke(binding, document, "mic"); break;
+    case Ending::kRevoke: broker->RevokeGrants(binding, document); break;
     case Ending::kUnbind: broker->Unbind(binding); break;
     case Ending::kDisconnect: control_connected = false; [[fallthrough]];
     case Ending::kClose: broker->Close(); break;
   }
   const bool incomplete = GetParam() == Ending::kClose ||
                           GetParam() == Ending::kDisconnect;
+  // The terminal record was handed over synchronously, during teardown.
+  ASSERT_EQ(1u, terminals.size());
   host.reset();
-  broker->Stop(endpoint);
+  release.RunAndReset();
+  tasks.RunUntilIdle();
   ASSERT_EQ(1u, terminals.size());
   EXPECT_EQ(owner, terminals.front().owner);
   EXPECT_EQ(incomplete ? 1u : 2u, terminals.front().app_packets);
@@ -256,15 +316,32 @@ TEST_P(GuestMicrophoneEndingTest, DeliversBeforeAdapterIsDroppedEvenWithoutIpc) 
   EXPECT_EQ(0u, terminals.front().ingress_dropped_packets);
   EXPECT_EQ(1u, utility->gaps.size());
   EXPECT_EQ(1, utility->revokes);
-  EXPECT_EQ(1, attempted_stops);
+  EXPECT_EQ(2, attempted_ends);
 }
 
 INSTANTIATE_TEST_SUITE_P(EveryEnding, GuestMicrophoneEndingTest,
     testing::Values(Ending::kNavigate, Ending::kRevoke, Ending::kUnbind,
                     Ending::kClose, Ending::kDisconnect));
 
-TEST_F(GuestMicrophoneHostTest, NonMonotonicWatermarkRetiresAndMarksInvalid) {
+// The app's End() and a late device failure reach the broker by stream.
+TEST_F(GuestMicrophoneHostTest, AppStopAndDeviceErrorEndTheStream) {
   ASSERT_NO_FATAL_FAILURE(Start());
+  std::string payload;
+  ASSERT_TRUE(PackDisplayOwner(owner, &payload));
+  EXPECT_TRUE(host->Stop(payload));
+  EXPECT_FALSE(host->Stop(payload));
+  EXPECT_FALSE(host->DeviceError(payload));
+  tasks.RunUntilIdle();
+  EXPECT_EQ(1u, terminals.size());
+  EXPECT_FALSE(broker->HasConsent(document, catalog_id));
+}
+
+TEST_F(GuestMicrophoneHostTest, NonMonotonicWatermarkRetiresAndMarksInvalid) {
+  Request();
+  ASSERT_TRUE(Consent(request));
+  ring = std::make_unique<GuestMicrophoneRing>(
+      owner, guest::media::ClockSample{-1000, 2, 1});
+  ASSERT_TRUE(ring->Configure(1, kDefaultAudioCapacity));
   struct stat stat;
   ASSERT_EQ(0, fstat(ring->DuplicateRing().get(), &stat));
   const base::ScopedFD fd(memfd_create("test-header", MFD_CLOEXEC | MFD_ALLOW_SEALING));
@@ -276,17 +353,19 @@ TEST_F(GuestMicrophoneHostTest, NonMonotonicWatermarkRetiresAndMarksInvalid) {
   EXPECT_EQ(0, fcntl(fd.get(), F_ADD_SEALS,
                     F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_FUTURE_WRITE | F_SEAL_SEAL));
   EXPECT_TRUE(Map(fd));
+  std::move(utility->recording.started).Run();
   header->store(2, std::memory_order_release);
   EXPECT_FALSE(Notify({owner, 1}));  // No packet, but observes the watermark.
   header->store(1, std::memory_order_release);
   EXPECT_FALSE(Notify({owner, 1}));
   EXPECT_EQ(0, munmap(map, stat.st_size));
+  tasks.RunUntilIdle();
   ASSERT_EQ(1u, terminals.size());
   EXPECT_TRUE(terminals.front().accounting_invalid);
   EXPECT_FALSE(terminals.front().accounting_incomplete);
   EXPECT_EQ(0u, terminals.front().app_gaps);
   EXPECT_EQ(1, utility->revokes);
-  EXPECT_EQ(1, attempted_stops);
+  EXPECT_EQ(2, attempted_ends);
 }
 
 }  // namespace

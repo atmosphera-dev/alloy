@@ -16,6 +16,7 @@ namespace content {
 class AlloyCaptureDocument;
 class RenderFrameHost;
 class WebContents;
+struct MediaStreamRequest;
 
 CONTENT_EXPORT std::shared_ptr<alloy::capture::CaptureViewOwner>
 GetOrCreateAlloyCaptureViewOwner(WebContents& view);
@@ -35,6 +36,21 @@ InstallAlloyGuestMicrophoneBroker(
     WebContents& view, uint64_t view_id,
     std::shared_ptr<alloy::guest::ViewReferee> referee);
 
+// Regular-view ingress on UI, addressed only by this view's stream IDs: the
+// app's interleaved float32 PCM at 48 kHz, up to 8192 frames (v3 section 4,
+// row 3), the app's End() (REVOKED) and a late device failure.
+CONTENT_EXPORT alloy::capture::AudioWriteResult WriteAlloyMicrophoneAudio(
+    WebContents& view,
+    uint64_t stream_id,
+    const float* interleaved,
+    size_t frames,
+    base::TimeTicks first_sample,
+    uint32_t frames_lost_before);
+CONTENT_EXPORT bool EndAlloyMicrophoneStream(WebContents& view,
+                                             uint64_t stream_id);
+CONTENT_EXPORT bool FailAlloyMicrophoneStream(WebContents& view,
+                                              uint64_t stream_id);
+
 // Capture synchronously on UI at Mojo receiver binding. Copies can pass
 // through IO, but only UI may resolve them. A stale copy cannot reacquire
 // authority even if the same RFH is reused or restored.
@@ -49,11 +65,12 @@ class CONTENT_EXPORT AlloyMicrophoneAdmission {
   std::vector<alloy::capture::MicrophoneBroker::Entry> Catalog() const;
   blink::WebMediaDeviceInfoArray Enumerate() const;
   bool HasConsent(const std::string& id) const;
-  using Ready = base::OnceCallback<void(
-      alloy::capture::MicrophoneBroker::Result,
-      alloy::capture::MicrophoneBroker::Endpoint,
-      alloy::capture::CaptureRelease)>;
-  void Request(const std::string& id, Ready ready) const;
+  // |candidates| are catalog IDs, the page's choice first. The release
+  // covers the pending request and then the admitted stream.
+  alloy::capture::CaptureRelease Request(
+      const MediaStreamRequest& request,
+      std::vector<std::string> candidates,
+      alloy::capture::MicrophoneBroker::Ready ready) const;
 
  private:
   WeakDocumentPtr document_;

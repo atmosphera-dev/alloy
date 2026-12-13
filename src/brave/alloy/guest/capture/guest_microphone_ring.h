@@ -10,9 +10,12 @@
 #include <vector>
 
 #include "base/files/scoped_file.h"
-#include "brave/alloy/guest/capture/microphone_broker.h"
+#include "brave/alloy/guest/capture/capture_outcomes.h"
+#include "brave/alloy/guest/capture/microphone_packet.h"
 #include "brave/alloy/guest/capture/microphone_packet_delivery.h"
 #include "brave/alloy/guest/media/session_clock.h"
+#include "brave/alloy/guest/protocol/session.h"
+#include "brave/alloy/guest/session/view_referee.h"
 
 namespace alloy::capture {
 
@@ -110,6 +113,16 @@ class GuestMicrophoneReader {
 GuestMicrophoneWatermark DrainGuestMicrophoneRing(
     guest::Owner owner,
     GuestMicrophoneReader& ring,
+    const guest::media::SessionClock& clock);
+
+// One audio stream's terminal record (2A (k), (o)). A clean end drains what
+// the app committed by now; a closed or disconnected view counts only what
+// was received and marks the record incomplete.
+guest::ViewReferee::CaptureTerminal AudioStreamTerminal(
+    guest::Owner owner,
+    GuestMicrophoneReader& ring,
+    const MicrophoneIngressAccounting& ingress,
+    CaptureEndReason reason,
     const guest::media::SessionClock& clock);
 
 }  // namespace alloy::capture

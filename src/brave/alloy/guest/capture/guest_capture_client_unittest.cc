@@ -25,25 +25,36 @@ constexpr Owner kWrong{2, 3, 4, 6};
 
 class Provider final : public MicrophoneProvider {
  public:
-  void RequestConsent(Owner owner, std::string origin, std::string device,
-                      base::OnceCallback<void(bool)> reply) override {
-    EXPECT_EQ(kOwner, owner);
-    EXPECT_EQ("https://example.test", origin);
-    EXPECT_EQ("tone", device);
-    consent = std::move(reply);
+  void OnCaptureRequest(const MicrophoneRequestInfo& info,
+                        std::shared_ptr<DeviceConsent> value) override {
+    EXPECT_EQ(kOwner, info.owner);
+    EXPECT_EQ("https://example.test", info.origin);
+    EXPECT_EQ(std::vector<std::string>{"tone"}, info.candidates);
+    events.push_back("request");
+    consent = std::move(value);
   }
-  void Start(Owner owner, std::string device, MicrophoneSamples send) override {
-    EXPECT_EQ(kOwner, owner);
-    EXPECT_EQ("tone", device);
-    samples = std::move(send);
+  void OnCaptureRequestEnded(uint64_t, CaptureRequestOutcome outcome,
+                             CaptureEndReason) override {
+    events.push_back("request-ended");
   }
-  void Stop(Owner owner) override {
-    EXPECT_EQ(kOwner, owner);
-    ++stops;
+  void OnAudioStreamStart(const MicrophoneStreamInfo& info,
+                          scoped_refptr<AudioStreamStart> reply) override {
+    EXPECT_EQ(kOwner, info.owner);
+    EXPECT_EQ("tone", info.device);
+    events.push_back("start");
+    start = std::move(reply);
   }
-  base::OnceCallback<void(bool)> consent;
-  MicrophoneSamples samples;
-  int stops = 0;
+  void OnStreamEnded(uint64_t id, CaptureEndReason reason) override {
+    EXPECT_EQ(kOwner.generation, id);
+    events.push_back("end");
+    endings.push_back(reason);
+  }
+  void OnUnbound() override { events.push_back("unbound"); }
+
+  std::shared_ptr<DeviceConsent> consent;
+  scoped_refptr<AudioStreamStart> start;
+  std::vector<std::string> events;
+  std::vector<CaptureEndReason> endings;
 };
 
 class GuestMicrophoneClientTest : public testing::Test {
@@ -83,8 +94,9 @@ class GuestMicrophoneClientTest : public testing::Test {
         return true;
       }
       EXPECT_EQ(guest::kMicrophoneRingOperation, operation);
-      std::vector<std::string> fields;
-      EXPECT_EQ(kOwner, UnpackCaptureControl(payload, 0, &fields));
+      const auto ring = UnpackDisplayAudioRing(payload);
+      EXPECT_TRUE(ring && ring->first == kOwner &&
+                  ring->second == (AudioStartSettings{1, kDefaultAudioCapacity}));
       EXPECT_TRUE(reader.Map(fd));
       ++mapped;
       mapped_reply = std::move(completion);
@@ -98,7 +110,7 @@ class GuestMicrophoneClientTest : public testing::Test {
                                  {provider, {{"tone", "Tone", 1}}, nullptr, {}},
                                  [this](bool ok, std::shared_ptr<GuestCaptureFeed> f) {
                                    ready = ok;
-                                   EXPECT_FALSE(f);
+                                   feed = std::move(f);
                                  }));
     ASSERT_EQ(1u, calls.size());
     EXPECT_EQ(Feature::kMedia, calls.front().feature);
@@ -113,6 +125,23 @@ class GuestMicrophoneClientTest : public testing::Test {
     calls.back().completion(ProviderResult::kOk, 0, {});
     tasks.RunUntilIdle();
     EXPECT_TRUE(ready);
+    EXPECT_TRUE(feed);
+  }
+
+  // The guest starts a microphone stream for kOwner; the app answers.
+  void StartMicrophone() {
+    std::string payload;
+    ASSERT_TRUE(PackMicrophoneStart({kOwner, "tone", 1, kOwner.request}, &payload));
+    sink->Event(kOuter, kMicrophoneStart, std::move(payload));
+    tasks.RunUntilIdle();
+    ASSERT_TRUE(provider->start);
+  }
+
+  AudioWriteResult Write(int sequence) {
+    const std::vector<float> pcm(kMicrophonePacketFrames, sequence);
+    return feed->WriteAudio(kOwner.generation, pcm.data(), pcm.size(),
+                            base::TimeTicks::Now() + base::Milliseconds(sequence),
+                            0);
   }
 
   void Event(const char* op, Owner owner, std::initializer_list<std::string> rest) {
@@ -130,6 +159,7 @@ class GuestMicrophoneClientTest : public testing::Test {
   base::test::TaskEnvironment tasks;
   std::shared_ptr<Provider> provider = std::make_shared<Provider>();
   std::shared_ptr<guest::ExtensionSink> sink;
+  std::shared_ptr<GuestCaptureFeed> feed;
   std::vector<Call> calls;
   GuestMicrophoneReader reader{kOwner, 1, kDefaultAudioCapacity};
   guest::ExtensionCompletion mapped_reply;
@@ -147,63 +177,98 @@ class GuestMicrophoneClientTest : public testing::Test {
 
 TEST_F(GuestMicrophoneClientTest, ClockCatalogAndRingPrecedeSamples) {
   Bind();
-  Event(kMicrophoneConsent, kOwner, {"https://example.test", "tone"});
+  std::string request;
+  ASSERT_TRUE(PackMicrophoneRequest(
+      {kOwner, "https://example.test", "", true, true, {"tone"}}, &request));
+  sink->Event(kOuter, kMicrophoneRequest, std::move(request));
+  tasks.RunUntilIdle();
   ASSERT_TRUE(provider->consent);
-  std::move(provider->consent).Run(true);
+  EXPECT_FALSE(provider->consent->Allow("other"));
+  EXPECT_TRUE(std::exchange(provider->consent, nullptr)->Allow("tone"));
+  tasks.RunUntilIdle();
   ASSERT_EQ(3u, calls.size());
   EXPECT_EQ(kMicrophoneConsent, calls.back().operation);
-  std::vector<std::string> fields;
-  EXPECT_EQ(kOwner, UnpackCaptureControl(calls.back().payload, 1, &fields));
-  ASSERT_EQ(5u, fields.size());
-  EXPECT_EQ("1", fields[4]);
-  Event(kMicrophoneStart, kOwner, {"tone", "1"});
+  const auto consent = UnpackCameraConsent(calls.back().payload);
+  ASSERT_TRUE(consent);
+  EXPECT_EQ(kOwner, consent->first);
+  EXPECT_EQ("tone", consent->second);
+  ASSERT_NO_FATAL_FAILURE(StartMicrophone());
+  EXPECT_EQ(AudioWriteResult::kInvalid, Write(1));  // Before Started.
+  // Clarification 4: the device's channel count.
+  EXPECT_FALSE(provider->start->Started(2, kDefaultAudioCapacity));
+  EXPECT_TRUE(provider->start->Started(1, kDefaultAudioCapacity));
+  tasks.RunUntilIdle();
   ASSERT_EQ(1, mapped);
-  EXPECT_FALSE(provider->samples);
+  EXPECT_EQ(AudioWriteResult::kFull, Write(2));  // The guest hasn't mapped it.
   mapped_reply(ProviderResult::kOk, 0, {});
   tasks.RunUntilIdle();
-  ASSERT_TRUE(provider->samples);
-  EXPECT_TRUE(provider->samples.Run(Packet(1)));
-  EXPECT_EQ(1, mapped);
+  EXPECT_EQ(AudioWriteResult::kAccepted, Write(3));
   EXPECT_EQ(kMicrophonePacket, calls.back().operation);
   const auto credit = UnpackGuestMicrophoneCredit(calls.back().payload);
   ASSERT_TRUE(credit);
   EXPECT_EQ(kOwner, credit->owner);
   EXPECT_EQ(1u, credit->index);
-  Event(kMicrophoneStop, kWrong, {});
-  EXPECT_EQ(0, provider->stops);
-  Event(kMicrophoneStop, kOwner, {});
-  EXPECT_EQ(1, provider->stops);
-  EXPECT_FALSE(provider->samples.Run(Packet(2)));
+  EXPECT_FALSE(feed->EndStream(kWrong.generation));
+  EXPECT_TRUE(feed->EndStream(kOwner.generation));
+  EXPECT_EQ(kMicrophoneStop, calls.back().operation);
+  EXPECT_EQ(kOwner, UnpackDisplayOwner(calls.back().payload));
+  std::string end;
+  ASSERT_TRUE(PackCameraEnd({kWrong, CaptureEndReason::kRevoked}, &end));
+  sink->Event(kOuter, kMicrophoneEnd, end);
+  tasks.RunUntilIdle();
+  EXPECT_TRUE(provider->endings.empty());
+  ASSERT_TRUE(PackCameraEnd({kOwner, CaptureEndReason::kRevoked}, &end));
+  sink->Event(kOuter, kMicrophoneEnd, end);
+  tasks.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureEndReason::kRevoked}, provider->endings);
+  EXPECT_EQ(AudioWriteResult::kEnded, Write(4));
   sink->Retire();
   tasks.RunUntilIdle();
-  EXPECT_EQ(1, provider->stops);
+  EXPECT_EQ((std::vector<std::string>{"request", "start", "end", "unbound"}),
+            provider->events);
 }
 
 TEST_F(GuestMicrophoneClientTest, OnlyExactCreditAndOwnCompletionReopenRing) {
   Bind();
-  Event(kMicrophoneStart, kOwner, {"tone", "1"});
+  ASSERT_NO_FATAL_FAILURE(StartMicrophone());
+  ASSERT_TRUE(provider->start->Started(1, kDefaultAudioCapacity));
+  tasks.RunUntilIdle();
   mapped_reply(ProviderResult::kOk, 0, {});
   tasks.RunUntilIdle();
-  ASSERT_TRUE(provider->samples);
   for (int i = 1; i <= 8; ++i) {
-    ASSERT_TRUE(provider->samples.Run(Packet(i)));
+    ASSERT_EQ(AudioWriteResult::kAccepted, Write(i));
   }
-  EXPECT_FALSE(provider->samples.Run(Packet(9)));
+  EXPECT_EQ(AudioWriteResult::kFull, Write(9));
   std::string wrong;
   ASSERT_TRUE(PackGuestMicrophoneCredit({kWrong, 1}, &wrong));
   calls[2].completion(ProviderResult::kOk, 0, wrong);
   calls[3].completion(ProviderResult::kOk, 0, calls[2].payload);
   tasks.RunUntilIdle();
-  EXPECT_FALSE(provider->samples.Run(Packet(10)));
+  EXPECT_EQ(AudioWriteResult::kFull, Write(10));
   const auto limit = reader.Snapshot();
   ASSERT_TRUE(limit);
   ASSERT_TRUE(reader.Read({kOwner, 1}, guest::media::SessionClock(base::TimeTicks::Now()), *limit));
   calls[2].completion(ProviderResult::kOk, 0, calls[2].payload);
   tasks.RunUntilIdle();
-  EXPECT_TRUE(provider->samples.Run(Packet(11)));
+  EXPECT_EQ(AudioWriteResult::kAccepted, Write(11));
   EXPECT_EQ(1, mapped);
   sink->Retire();
   tasks.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureEndReason::kDisconnected}, provider->endings);
+}
+
+// A Fail from the app is sent as the microphone's fail, not a ring.
+TEST_F(GuestMicrophoneClientTest, StartFailureIsSentAsAFail) {
+  Bind();
+  ASSERT_NO_FATAL_FAILURE(StartMicrophone());
+  ASSERT_TRUE(provider->start->Fail(CaptureStartFailure::kBusy));
+  tasks.RunUntilIdle();
+  EXPECT_EQ(0, mapped);
+  EXPECT_EQ(kMicrophoneFail, calls.back().operation);
+  const auto failed = UnpackCameraFail(calls.back().payload);
+  ASSERT_TRUE(failed);
+  EXPECT_EQ(kOwner, failed->first);
+  EXPECT_EQ(CaptureStartFailure::kBusy, failed->second);
 }
 
 class CameraProviderFake final : public CameraProvider {

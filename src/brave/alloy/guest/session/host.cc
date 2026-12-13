@@ -193,25 +193,24 @@ class NativeView final : public CefClient,
     std::string response;
     if (operation == capture::kMicrophoneCatalog && capture_broker_ && !closing_) {
       if (!capture_provider_) {
-        if (capture_broker_) {
-          capture_provider_ = std::make_shared<capture::GuestMicrophoneHost>(
-              capture_clock_, [weak = weak_.GetWeakPtr()](std::string op,
-                                                          std::string value) {
-                return weak && weak->CaptureEvent(std::move(op), std::move(value));
-              }, [referee = referee_](const ViewReferee::CaptureTerminal& record) {
-                referee->ReceiveCaptureTerminal(record);
-              });
-          capture_binding_ = capture_broker_->Bind(capture_provider_);
-        }
+        BindMicrophone();
       }
       if (capture_provider_) {
         ok = capture_provider_->SetCatalog(*capture_broker_, capture_binding_, payload);
       }
     } else if (operation == capture::kMicrophoneConsent && capture_provider_) {
       ok = capture_provider_->Consent(payload);
+    } else if (operation == capture::kMicrophoneFail && capture_provider_) {
+      ok = capture_provider_->Fail(payload);
     } else if (operation == capture::kMicrophonePacket && capture_provider_ && !closing_) {
+      // The receipt is the credit: the ring slot was copied.
       auto provider = capture_provider_;
       ok = provider->Samples(payload, &response);
+    } else if (operation == capture::kMicrophoneStop && capture_provider_ && !closing_) {
+      ok = capture_provider_->Stop(payload);
+    } else if (operation == capture::kMicrophoneDeviceError && capture_provider_ &&
+               !closing_) {
+      ok = capture_provider_->DeviceError(payload);
     } else if (operation == capture::kMicrophoneUnbind && payload.empty()) {
       UnbindCapture();
       ok = true;
@@ -273,9 +272,11 @@ class NativeView final : public CefClient,
           }, std::move(reply)));
       return;
     }
-    const bool ok = !closing_ && capture_provider_ &&
+    // The app's Started answer for a microphone stream, with its ring.
+    auto provider = capture_provider_;
+    const bool ok = !closing_ && provider &&
                     operation == kMicrophoneRingOperation &&
-                    capture_provider_->MapRing(payload, fd);
+                    provider->MapRing(payload, fd);
     reply(ok ? ProviderResult::kOk : ProviderResult::kRetired, {});
   }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
@@ -642,6 +643,33 @@ class NativeView final : public CefClient,
     }
     emit_({Message::kExtensionEvent, {}, 0, owner_, std::move(packed)});
     return true;
+  }
+  // One app microphone binding per view. Packets, the app's End() and late
+  // failures reach the view's broker by stream ID.
+  void BindMicrophone() {
+    auto weak = weak_.GetWeakPtr();
+    auto broker = capture_broker_;
+    capture::GuestMicrophoneHost::Sinks sinks;
+    sinks.audio = [broker](uint64_t stream, capture::MicrophonePacket packet) {
+      return broker->PushAudio(stream, std::move(packet));
+    };
+    sinks.stop = [broker](uint64_t stream) { return broker->EndStream(stream); };
+    sinks.device_error = [broker](uint64_t stream) {
+      return broker->DeviceError(stream);
+    };
+    sinks.protocol_fault = [broker](uint64_t stream) {
+      return broker->ProtocolFault(stream);
+    };
+    sinks.terminal = [referee = referee_](const ViewReferee::CaptureTerminal& record) {
+      referee->ReceiveCaptureTerminal(record);
+    };
+    capture_provider_ = std::make_shared<capture::GuestMicrophoneHost>(
+        capture_clock_,
+        [weak](std::string op, std::string value) {
+          return weak && weak->CaptureEvent(std::move(op), std::move(value));
+        },
+        std::move(sinks));
+    capture_binding_ = capture_broker_->Bind(capture_provider_);
   }
   // One app camera binding per view, on the same capture owner and referee
   // as the microphone. The broker holds the host until it is unbound.

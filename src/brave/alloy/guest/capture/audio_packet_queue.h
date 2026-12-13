@@ -7,7 +7,8 @@
 #include <deque>
 #include <optional>
 
-#include "brave/alloy/guest/capture/microphone_broker.h"
+#include "brave/alloy/guest/capture/microphone_packet.h"
+#include "brave/alloy/guest/capture/microphone_packet_delivery.h"
 
 namespace alloy::capture {
 

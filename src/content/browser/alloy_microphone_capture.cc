@@ -11,6 +11,7 @@
 #include "content/public/browser/alloy_capture_view.h"
 #include "content/public/browser/alloy_document_state.h"
 #include "content/public/browser/browser_thread.h"
+#include "content/public/browser/media_stream_request.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
@@ -218,29 +219,59 @@ bool AlloyMicrophoneAdmission::HasConsent(const std::string& id) const {
          admission_->broker()->HasConsent(admission_->id(), id);
 }
 
-void AlloyMicrophoneAdmission::Request(const std::string& id,
-                                       Ready ready) const {
+alloy::capture::CaptureRelease AlloyMicrophoneAdmission::Request(
+    const MediaStreamRequest& request,
+    std::vector<std::string> candidates,
+    Broker::Ready ready) const {
   auto* frame = GetLiveFrame();
   if (!frame) {
-    std::move(ready).Run(Broker::Result::kRetired, {}, {});
-    return;
+    std::move(ready).Run(
+        base::unexpected(alloy::capture::CaptureStartFailure::kNotAllowed), {});
+    return {};
   }
-  auto broker = admission_->broker();
-  broker->Request(admission_->id(), frame->GetLastCommittedOrigin().Serialize(),
-                  id,
-                  base::BindOnce(
-                      [](scoped_refptr<Broker> broker, Ready ready,
-                         Broker::Result result, Broker::Endpoint endpoint) {
-                         alloy::capture::CaptureRelease release;
-                         if (result == Broker::Result::kAllowed) {
-                           release = alloy::capture::CaptureRelease(
-                               base::BindOnce(&Broker::ReleaseEndpoint,
-                                              std::move(broker), endpoint));
-                        }
-                        std::move(ready).Run(result, endpoint,
-                                             std::move(release));
-                      },
-                      broker, std::move(ready)));
+  alloy::capture::MicrophoneRequestInfo info;
+  info.origin = request.url_origin.Serialize();
+  info.embedding_origin =
+      frame->GetMainFrame()->GetLastCommittedOrigin().Serialize();
+  info.main_frame = !frame->GetParent();
+  info.user_gesture = request.user_gesture;
+  info.candidates = std::move(candidates);
+  return admission_->broker()->Request(admission_->id(), std::move(info),
+                                       std::move(ready));
+}
+
+namespace {
+Broker* FindMicrophoneBroker(WebContents& view) {
+  auto* capture = CaptureView::FromWebContents(&view);
+  return capture && !view.IsBeingDestroyed() ? capture->broker().get()
+                                             : nullptr;
+}
+}  // namespace
+
+alloy::capture::AudioWriteResult WriteAlloyMicrophoneAudio(
+    WebContents& view,
+    uint64_t stream_id,
+    const float* interleaved,
+    size_t frames,
+    base::TimeTicks first_sample,
+    uint32_t frames_lost_before) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  auto* broker = FindMicrophoneBroker(view);
+  return broker ? broker->WriteAudio(stream_id, interleaved, frames,
+                                     first_sample, frames_lost_before)
+                : alloy::capture::AudioWriteResult::kEnded;
+}
+
+bool EndAlloyMicrophoneStream(WebContents& view, uint64_t stream_id) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  auto* broker = FindMicrophoneBroker(view);
+  return broker && broker->EndStream(stream_id);
+}
+
+bool FailAlloyMicrophoneStream(WebContents& view, uint64_t stream_id) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  auto* broker = FindMicrophoneBroker(view);
+  return broker && broker->DeviceError(stream_id);
 }
 
 }  // namespace content

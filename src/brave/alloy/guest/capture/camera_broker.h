@@ -19,6 +19,7 @@
 #include "brave/alloy/guest/capture/capture_outcomes.h"
 #include "brave/alloy/guest/capture/capture_release.h"
 #include "brave/alloy/guest/capture/capture_view_owner.h"
+#include "brave/alloy/guest/capture/device_consent.h"
 
 namespace alloy::capture {
 
@@ -40,27 +41,11 @@ struct CameraRequestInfo {
   std::vector<std::string> candidates;
 };
 
-// The internal adapter keeps this handle on the binding sequence. Dropping an
-// unanswered handle denies the request; the answer is always delivered later.
-class CameraConsent {
- public:
-  using Answer = base::OnceCallback<void(std::optional<std::string>)>;
-  CameraConsent(std::vector<std::string> candidates, Answer answer);
-  ~CameraConsent();
-  bool Allow(const std::string& id);
-  void Deny();
-  void Cancel();
-
- private:
-  const std::vector<std::string> candidates_;
-  Answer answer_;
-};
-
 class CameraProvider {
  public:
   virtual ~CameraProvider() = default;
   virtual void OnCaptureRequest(const CameraRequestInfo& info,
-                                std::shared_ptr<CameraConsent> consent) = 0;
+                                std::shared_ptr<DeviceConsent> consent) = 0;
   virtual void OnCaptureRequestEnded(uint64_t request_id,
                                      CaptureRequestOutcome outcome,
                                      CaptureEndReason cancel_reason) = 0;
@@ -122,7 +107,7 @@ class CameraBroker {
   struct RequestState {
     guest::Owner owner;
     guest::ViewReferee::Ticket ticket;
-    std::weak_ptr<CameraConsent> consent;
+    std::weak_ptr<DeviceConsent> consent;
     std::vector<CameraStreamInfo> candidates;
     RequestReady ready;
     CaptureRequestOutcome outcome = CaptureRequestOutcome::kCancelled;

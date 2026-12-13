@@ -99,7 +99,7 @@ class GuestCameraHostTest : public testing::Test {
 
 TEST_F(GuestCameraHostTest, ForwardsRequestAndExactOwnerConsent) {
   std::optional<std::optional<std::string>> answer;
-  auto consent = std::make_shared<CameraConsent>(
+  auto consent = std::make_shared<DeviceConsent>(
       std::vector<std::string>{"cam"},
       base::BindLambdaForTesting(
           [&](std::optional<std::string> id) { answer = std::move(id); }));
@@ -136,7 +136,7 @@ TEST_F(GuestCameraHostTest, UnansweredRequestEndsWithItsReason) {
   std::optional<std::optional<std::string>> answer;
   host_.OnCaptureRequest(
       {kOwner, "o", "e", true, false, {"cam"}},
-      std::make_shared<CameraConsent>(
+      std::make_shared<DeviceConsent>(
           std::vector<std::string>{"cam"},
           base::BindLambdaForTesting(
               [&](std::optional<std::string> id) { answer = std::move(id); })));

@@ -50,5 +50,23 @@ TEST(AudioStreamStartTest, FailConsumesAndCancelRefusesLateAnswers) {
   EXPECT_EQ(CaptureStartFailure::kNotFound, results[0].error());
 }
 
+// Clarification 4: a microphone start must keep the device's channel count.
+// A mismatch leaves the start pending, as any invalid Started does.
+TEST(AudioStreamStartTest, RequiredChannelsMustMatch) {
+  base::test::SingleThreadTaskEnvironment tasks;
+  std::vector<AudioStreamStart::Result> results;
+  auto start = base::MakeRefCounted<AudioStreamStart>(
+      2, base::SequencedTaskRunner::GetCurrentDefault(),
+      base::BindLambdaForTesting(
+          [&](AudioStreamStart::Result result) { results.push_back(result); }));
+  EXPECT_FALSE(start->Started(1, 8));
+  tasks.RunUntilIdle();
+  EXPECT_TRUE(results.empty());
+  ASSERT_TRUE(start->Started(2, 16));
+  tasks.RunUntilIdle();
+  ASSERT_EQ(1u, results.size());
+  EXPECT_EQ((AudioStartSettings{2, 16}), results[0].value());
+}
+
 }  // namespace
 }  // namespace alloy::capture

@@ -19,7 +19,7 @@ constexpr guest::Owner kOwner{1, 1, 1, 1};
 class TestProvider final : public CameraProvider {
  public:
   void OnCaptureRequest(const CameraRequestInfo& info,
-                        std::shared_ptr<CameraConsent> value) override {
+                        std::shared_ptr<DeviceConsent> value) override {
     EXPECT_EQ(kOwner.document, info.owner.document);
     EXPECT_EQ(std::vector<std::string>{"test-camera"}, info.candidates);
     request_id = info.owner.request;
@@ -59,7 +59,7 @@ class TestProvider final : public CameraProvider {
   void OnUnbound() override { events.push_back("unbind"); }
 
   scoped_refptr<VideoStreamStart> reply;
-  std::shared_ptr<CameraConsent> consent;
+  std::shared_ptr<DeviceConsent> consent;
   uint64_t request_id = 0;
   uint64_t last_generation = 0;
   std::vector<CaptureEndReason> endings;

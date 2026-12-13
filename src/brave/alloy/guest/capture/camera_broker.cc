@@ -27,27 +27,6 @@ CameraBroker::Ready BindDevice(CameraBroker::RequestReady ready,
 
 }  // namespace
 
-CameraConsent::CameraConsent(std::vector<std::string> candidates, Answer answer)
-    : candidates_(std::move(candidates)), answer_(std::move(answer)) {}
-
-CameraConsent::~CameraConsent() { Deny(); }
-
-bool CameraConsent::Allow(const std::string& id) {
-  if (!answer_ || !std::ranges::contains(candidates_, id)) {
-    return false;
-  }
-  std::move(answer_).Run(id);
-  return true;
-}
-
-void CameraConsent::Deny() {
-  if (answer_) {
-    std::move(answer_).Run(std::nullopt);
-  }
-}
-
-void CameraConsent::Cancel() { answer_.Reset(); }
-
 CameraBroker::CameraBroker(std::shared_ptr<CameraProvider> provider,
                            std::unique_ptr<CameraTransport> transport,
                             std::shared_ptr<CaptureViewOwner> owner)
@@ -165,7 +144,7 @@ CaptureRelease CameraBroker::Request(
     return {};
   }
   info.owner = admission->owner;
-  auto consent = std::make_shared<CameraConsent>(
+  auto consent = std::make_shared<DeviceConsent>(
       info.candidates, base::BindPostTask(
                            runner_, base::BindOnce(&CameraBroker::OnConsent,
                                                    weak_factory_.GetWeakPtr(),
@@ -176,7 +155,7 @@ CaptureRelease CameraBroker::Request(
       FROM_HERE, base::BindOnce(
                      [](std::shared_ptr<CameraProvider> provider,
                         CameraRequestInfo info,
-                        std::shared_ptr<CameraConsent> consent) {
+                        std::shared_ptr<DeviceConsent> consent) {
                        provider->OnCaptureRequest(info, std::move(consent));
                      },
                      provider_, std::move(info), std::move(consent)));

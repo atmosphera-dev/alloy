@@ -70,7 +70,7 @@ class NumberedCamera final : public CameraProvider {
   void SetIngress(CameraIngress ingress) { ingress_ = std::move(ingress); }
 
   void OnCaptureRequest(const CameraRequestInfo& info,
-                        std::shared_ptr<CameraConsent> consent) override {
+                        std::shared_ptr<DeviceConsent> consent) override {
     ++requests_;
     if (mode_ == "consent-denied" || (mode_ == "stale" && requests_ > 1)) {
       consent->Deny();

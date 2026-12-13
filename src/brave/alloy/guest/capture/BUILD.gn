@@ -16,6 +16,8 @@ source_set("capture") {
       "camera_catalog.h",
       "capture_outcomes.cc",
       "capture_outcomes.h",
+      "device_consent.cc",
+      "device_consent.h",
       "display_broker.cc",
       "display_broker.h",
       "video_stream_start.cc",

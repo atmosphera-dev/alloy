@@ -62,7 +62,7 @@ class GuestCameraHost final : public CameraProvider {
   void Frame(const std::string& payload, base::ScopedFD fd, Receipt receipt);
 
   void OnCaptureRequest(const CameraRequestInfo& info,
-                        std::shared_ptr<CameraConsent> consent) override;
+                        std::shared_ptr<DeviceConsent> consent) override;
   void OnCaptureRequestEnded(uint64_t request_id, CaptureRequestOutcome outcome,
                              CaptureEndReason reason) override;
   void OnStreamStart(const CameraStreamInfo& info,
@@ -73,7 +73,7 @@ class GuestCameraHost final : public CameraProvider {
  private:
   struct Request {
     guest::Owner owner;
-    std::shared_ptr<CameraConsent> consent;
+    std::shared_ptr<DeviceConsent> consent;
   };
   struct Stream {
     CameraStreamInfo info;

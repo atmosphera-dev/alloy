@@ -317,7 +317,7 @@ class Client final : public guest::ExtensionSink,
     if (camera_requests_.contains(owner.request)) {
       return;
     }
-    auto consent = std::make_shared<CameraConsent>(
+    auto consent = std::make_shared<DeviceConsent>(
         info.candidates,
         base::BindOnce([](std::weak_ptr<Client> weak, Owner original,
                           std::optional<std::string> id) {
@@ -841,7 +841,7 @@ class Client final : public guest::ExtensionSink,
   std::optional<guest::media::ClockSample> clock_;
   std::map<uint64_t, Owner> consents_;
   std::map<uint64_t, Stream> streams_;
-  std::map<uint64_t, std::pair<Owner, std::weak_ptr<CameraConsent>>> camera_requests_;
+  std::map<uint64_t, std::pair<Owner, std::weak_ptr<DeviceConsent>>> camera_requests_;
   std::map<uint64_t, CameraStream> camera_streams_;
   bool camera_unbound_ = false;
   std::map<uint64_t, std::pair<Owner, std::weak_ptr<DisplayConsent>>> display_requests_;

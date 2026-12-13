@@ -4,6 +4,7 @@
 #define BRAVE_ALLOY_GUEST_CAPTURE_AUDIO_STREAM_START_H_
 
 #include <cstddef>
+#include <optional>
 
 #include "base/functional/callback.h"
 #include "base/memory/ref_counted.h"
@@ -36,6 +37,11 @@ class AudioStreamStart : public base::RefCountedThreadSafe<AudioStreamStart> {
 
   AudioStreamStart(scoped_refptr<base::SequencedTaskRunner> broker_runner,
                    Reply reply);
+  // A microphone start: Started must keep the device's channel count
+  // (clarification 4). Display audio starts take either count.
+  AudioStreamStart(std::optional<int> required_channels,
+                   scoped_refptr<base::SequencedTaskRunner> broker_runner,
+                   Reply reply);
 
   bool Started(int channels, size_t capacity);
   bool Fail(CaptureStartFailure reason);
@@ -48,6 +54,7 @@ class AudioStreamStart : public base::RefCountedThreadSafe<AudioStreamStart> {
   bool Reserve(Result result);
   void Deliver(Result result);
 
+  const std::optional<int> required_channels_;
   const scoped_refptr<base::SequencedTaskRunner> broker_runner_;
   base::Lock lock_;
   Reply reply_ GUARDED_BY(lock_);

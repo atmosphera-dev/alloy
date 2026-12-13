@@ -20,13 +20,24 @@ bool IsValidAudioStartSettings(const AudioStartSettings& settings) {
 AudioStreamStart::AudioStreamStart(
     scoped_refptr<base::SequencedTaskRunner> broker_runner,
     Reply reply)
-    : broker_runner_(std::move(broker_runner)), reply_(std::move(reply)) {}
+    : AudioStreamStart(std::nullopt, std::move(broker_runner),
+                       std::move(reply)) {}
+
+AudioStreamStart::AudioStreamStart(
+    std::optional<int> required_channels,
+    scoped_refptr<base::SequencedTaskRunner> broker_runner,
+    Reply reply)
+    : required_channels_(required_channels),
+      broker_runner_(std::move(broker_runner)),
+      reply_(std::move(reply)) {}
 
 AudioStreamStart::~AudioStreamStart() = default;
 
 bool AudioStreamStart::Started(int channels, size_t capacity) {
   const AudioStartSettings settings{channels, capacity};
-  return IsValidAudioStartSettings(settings) && Reserve(settings);
+  return IsValidAudioStartSettings(settings) &&
+         (!required_channels_ || *required_channels_ == channels) &&
+         Reserve(settings);
 }
 
 bool AudioStreamStart::Fail(CaptureStartFailure reason) {

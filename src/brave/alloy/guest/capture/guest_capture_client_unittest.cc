@@ -209,7 +209,7 @@ TEST_F(GuestMicrophoneClientTest, OnlyExactCreditAndOwnCompletionReopenRing) {
 class CameraProviderFake final : public CameraProvider {
  public:
   void OnCaptureRequest(const CameraRequestInfo& info,
-                        std::shared_ptr<CameraConsent> value) override {
+                        std::shared_ptr<DeviceConsent> value) override {
     events.push_back("request");
     consent = std::move(value);
   }
@@ -229,7 +229,7 @@ class CameraProviderFake final : public CameraProvider {
   }
   void OnUnbound() override { events.push_back("unbound"); }
 
-  std::shared_ptr<CameraConsent> consent;
+  std::shared_ptr<DeviceConsent> consent;
   scoped_refptr<VideoStreamStart> start;
   std::vector<std::string> events;
   std::vector<CaptureEndReason> request_ends;

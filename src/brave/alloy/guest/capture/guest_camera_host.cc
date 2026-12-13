@@ -64,7 +64,7 @@ GuestCameraHost::Stream* GuestCameraHost::Find(const guest::Owner& owner) {
 }
 
 void GuestCameraHost::OnCaptureRequest(const CameraRequestInfo& info,
-                                       std::shared_ptr<CameraConsent> consent) {
+                                       std::shared_ptr<DeviceConsent> consent) {
   std::string payload;
   if (!PackCameraRequest(info, &payload) ||
       !event_(kCameraRequest, std::move(payload))) {

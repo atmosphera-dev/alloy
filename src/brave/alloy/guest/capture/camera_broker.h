@@ -16,6 +16,7 @@
 #include "base/sequence_checker.h"
 #include "base/unguessable_token.h"
 #include "brave/alloy/guest/capture/video_stream_start.h"
+#include "brave/alloy/guest/capture/camera_catalog.h"
 #include "brave/alloy/guest/capture/capture_outcomes.h"
 #include "brave/alloy/guest/capture/capture_release.h"
 #include "brave/alloy/guest/capture/capture_view_owner.h"
@@ -52,6 +53,12 @@ class CameraTransport {
                         const CameraStreamInfo& info,
                         VideoStartSettings settings,
                         base::OnceCallback<void(bool)> ready) = 0;
+  // A registered endpoint takes a new stream (RECONFIGURE): the page's
+  // device stays; frames of the old stream are refused from now on.
+  virtual void Reconfigure(Endpoint endpoint,
+                           const CameraStreamInfo& info,
+                           VideoStartSettings settings,
+                           base::OnceCallback<void(bool)> ready) = 0;
   virtual void Revoke(Endpoint endpoint) = 0;
 };
 
@@ -82,6 +89,11 @@ class CameraBroker {
   void PageStop(Endpoint endpoint,
                 CaptureStopReason reason = CaptureStopReason::kUnspecified);
   void Retire(Endpoint endpoint, CaptureEndReason reason);
+  // Chromium restarts the page's device in another of its formats
+  // (applyConstraints): the stream ends RECONFIGURE and a new stream starts
+  // in |requested| on the same endpoint. False when the stream isn't live,
+  // keeps its format or |requested| isn't one of the device's formats.
+  bool Reconfigure(Endpoint endpoint, const media::VideoCaptureFormat& requested);
   // Ends a stream with |reason|; a pending start fails with |failure|.
   void End(Endpoint endpoint,
            CaptureEndReason reason,
@@ -105,6 +117,10 @@ class CameraBroker {
     Stage stage = Stage::kPending;
     CaptureEndReason end_reason = CaptureEndReason::kDocumentEnded;
     CaptureStartFailure failure = CaptureStartFailure::kError;
+    // A stream started by Reconfigure, on an endpoint already registered.
+    bool reconfigured = false;
+    // Set as a stream ends for Reconfigure: its endpoint carries on.
+    bool keep_endpoint = false;
   };
 
   void OnStartAnswer(Endpoint endpoint, VideoStreamStart::Result result);

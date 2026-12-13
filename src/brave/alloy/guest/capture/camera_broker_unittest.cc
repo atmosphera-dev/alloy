@@ -16,6 +16,7 @@ namespace alloy::capture {
 namespace {
 
 const VideoStreamFormat kFormat{{640, 480, VideoPixelFormat::kNv12}, 30.0f};
+const VideoStreamFormat kOtherFormat{{1280, 720, VideoPixelFormat::kNv12}, 30.0f};
 constexpr guest::Owner kOwner{1, 1, 1, 1};
 
 class TestProvider final : public CameraProvider {
@@ -48,7 +49,7 @@ class TestProvider final : public CameraProvider {
     EXPECT_GT(info.owner.generation, last_generation);
     last_generation = info.owner.generation;
     EXPECT_EQ("test-camera", info.device);
-    EXPECT_EQ(kFormat, info.requested_format);
+    started_formats.push_back(info.requested_format);
     events.push_back("start");
     reply = std::move(start_reply);
   }
@@ -63,6 +64,7 @@ class TestProvider final : public CameraProvider {
 
   scoped_refptr<VideoStreamStart> reply;
   std::shared_ptr<DeviceConsent> consent;
+  std::vector<VideoStreamFormat> started_formats;
   uint64_t request_id = 0;
   uint64_t last_generation = 0;
   std::vector<CaptureEndReason> endings;
@@ -85,8 +87,18 @@ class TestTransport final : public CameraTransport {
     registered = std::move(ready);
   }
 
+  void Reconfigure(Endpoint endpoint,
+                   const CameraStreamInfo& info,
+                   VideoStartSettings settings,
+                   base::OnceCallback<void(bool)> ready) override {
+    EXPECT_EQ(info.requested_format, settings.actual_format);
+    reconfigurations.push_back(endpoint);
+    registered = std::move(ready);
+  }
+
   void Revoke(Endpoint endpoint) override { revocations.push_back(endpoint); }
 
+  std::vector<Endpoint> reconfigurations;
   std::vector<Endpoint> registrations;
   std::vector<Endpoint> revocations;
   base::OnceCallback<void(bool)> registered;
@@ -108,7 +120,7 @@ class CameraBrokerTest : public testing::Test {
   // ready_ records its live endpoint or, if it never went live, its failure.
   void Start() {
     endpoint_ = broker_->StartRequested(
-        document_, {{}, "test-camera", kFormat, {kFormat}},
+        document_, {{}, "test-camera", kFormat, {kFormat, kOtherFormat}},
         {base::BindLambdaForTesting([this](CameraBroker::Endpoint endpoint) {
            ++ready_count_;
            ready_ = endpoint;
@@ -496,6 +508,62 @@ TEST_F(CameraBrokerTest, DeviceErrorIsNotASecondStartReply) {
   EXPECT_EQ(std::vector{endpoint_}, transport_->revocations);
   EXPECT_EQ(std::vector{CaptureEndReason::kDeviceError}, provider_->endings);
   EXPECT_EQ(1, ready_count_);
+}
+
+// v3 section 4, row 9: an applyConstraints restart in another device format
+// ends the stream RECONFIGURE and starts a new one on the same endpoint; the
+// page's track (its release and its observer) carries on.
+TEST_F(CameraBrokerTest, ReconfigureStartsANewStreamOnTheSameEndpoint) {
+  Start();
+  ASSERT_TRUE(provider_->reply->Started(kFormat, 2));
+  task_environment_.RunUntilIdle();
+  std::move(transport_->registered).Run(true);
+  ASSERT_TRUE(ready_ && ready_->has_value());
+  const auto first = provider_->last_generation;
+  const auto requested = *ToChromiumCameraFormat(kOtherFormat);
+  EXPECT_FALSE(broker_->Reconfigure(endpoint_, *ToChromiumCameraFormat(kFormat)));
+  EXPECT_FALSE(broker_->Reconfigure(
+      endpoint_, *ToChromiumCameraFormat(
+                     {{320, 240, VideoPixelFormat::kNv12}, 30.0f})));
+  EXPECT_TRUE(provider_->endings.empty());
+  ASSERT_TRUE(broker_->Reconfigure(endpoint_, requested));
+  task_environment_.RunUntilIdle();
+  EXPECT_EQ((std::vector<std::string>{"start", "end", "start"}),
+            provider_->events);
+  EXPECT_EQ(std::vector{CaptureEndReason::kReconfigure}, provider_->endings);
+  EXPECT_NE(first, provider_->last_generation);
+  EXPECT_EQ(kOtherFormat, provider_->started_formats.back());
+  EXPECT_TRUE(transport_->revocations.empty());
+  EXPECT_FALSE(provider_->reply->Started(kFormat, 2));  // Exactly the new one.
+  ASSERT_TRUE(provider_->reply->Started(kOtherFormat, 2));
+  task_environment_.RunUntilIdle();
+  EXPECT_EQ(std::vector{endpoint_}, transport_->reconfigurations);
+  std::move(transport_->registered).Run(true);
+  EXPECT_EQ(1, ready_count_);  // The page already has the track.
+  broker_->PageStop(endpoint_, CaptureStopReason::kTrackStopped);
+  task_environment_.RunUntilIdle();
+  EXPECT_EQ((std::vector{CaptureEndReason::kReconfigure,
+                         CaptureEndReason::kTrackStopped}),
+            provider_->endings);
+  EXPECT_EQ(std::vector{endpoint_}, transport_->revocations);
+}
+
+// A failed restart ends the new stream START_FAILED and takes the page's
+// device with it.
+TEST_F(CameraBrokerTest, AFailedReconfigureEndsTheDevice) {
+  Start();
+  ASSERT_TRUE(provider_->reply->Started(kFormat, 2));
+  task_environment_.RunUntilIdle();
+  std::move(transport_->registered).Run(true);
+  ASSERT_TRUE(broker_->Reconfigure(endpoint_, *ToChromiumCameraFormat(kOtherFormat)));
+  task_environment_.RunUntilIdle();
+  ASSERT_TRUE(provider_->reply->Fail(CaptureStartFailure::kBusy));
+  task_environment_.RunUntilIdle();
+  EXPECT_EQ((std::vector{CaptureEndReason::kReconfigure,
+                         CaptureEndReason::kStartFailed}),
+            provider_->endings);
+  EXPECT_EQ(std::vector{endpoint_}, transport_->revocations);
+  EXPECT_TRUE(transport_->reconfigurations.empty());
 }
 
 }  // namespace

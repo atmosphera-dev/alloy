@@ -98,6 +98,12 @@ class VideoTransport final : public CameraTransport {
     registered.push_back(endpoint);
     pending = std::move(ready);
   }
+  void Reconfigure(Endpoint,
+                   const CameraStreamInfo&,
+                   VideoStartSettings,
+                   base::OnceCallback<void(bool)> ready) override {
+    std::move(ready).Run(false);
+  }
   void Revoke(Endpoint endpoint) override { revoked.push_back(endpoint); }
 
   std::vector<Endpoint> registered;

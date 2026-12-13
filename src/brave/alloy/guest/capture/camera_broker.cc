@@ -151,6 +151,61 @@ void CameraBroker::Retire(Endpoint endpoint, CaptureEndReason reason) {
   End(endpoint, reason);
 }
 
+bool CameraBroker::Reconfigure(Endpoint endpoint,
+                               const media::VideoCaptureFormat& requested) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  const auto it = streams_.find(endpoint);
+  if (it == streams_.end() || !owner_->referee().Pending(it->second.ticket) ||
+      it->second.stage != Stage::kLive || !provider_) {
+    return false;
+  }
+  const auto format = FindCameraFormat(it->second.info.formats, requested);
+  if (!format || *format == it->second.info.requested_format) {
+    return false;
+  }
+  auto info = it->second.info;
+  info.requested_format = *format;
+  // The page's track carries on: its observer moves to the new stream.
+  auto observer = std::move(it->second.observer);
+  it->second.keep_endpoint = true;
+  End(endpoint, CaptureEndReason::kReconfigure);
+  CHECK(!streams_.contains(endpoint));  // The referee retired it at once.
+  const auto admission = owner_->Admit(
+      info.owner.document, [weak = weak_factory_.GetWeakPtr(), endpoint](auto) {
+        if (weak) {
+          weak->OnTicketEnded(endpoint);
+        }
+      });
+  if (!admission) {
+    transport_->Revoke(endpoint);
+    if (observer.ended) {
+      runner_->PostTask(FROM_HERE,
+                        base::BindOnce(std::move(observer.ended),
+                                       CaptureEndReason::kDocumentEnded,
+                                       CaptureStartFailure::kError));
+    }
+    return true;
+  }
+  info.owner = admission->owner;
+  auto reply = base::MakeRefCounted<VideoStreamStart>(
+      info.requested_format, runner_,
+      base::BindOnce(&CameraBroker::OnStartAnswer, weak_factory_.GetWeakPtr(),
+                     endpoint));
+  Stream stream{info, reply, std::move(observer), admission->ticket};
+  stream.reconfigured = true;
+  streams_.emplace(endpoint, std::move(stream));
+  // After the old stream's posted end.
+  runner_->PostTask(FROM_HERE,
+                    base::BindOnce(
+                        [](std::shared_ptr<CameraProvider> provider,
+                           CameraStreamInfo info,
+                           scoped_refptr<VideoStreamStart> reply) {
+                          provider->OnStreamStart(info, std::move(reply));
+                        },
+                        provider_, std::move(info), std::move(reply)));
+  return true;
+}
+
 void CameraBroker::Unbind(CaptureEndReason reason) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   if (!provider_) {
@@ -188,9 +243,15 @@ void CameraBroker::OnStartAnswer(Endpoint endpoint,
   }
   auto& stream = it->second;
   stream.stage = Stage::kRegistering;
-  transport_->Register(endpoint, stream.info, result.value(),
-                       base::BindOnce(&CameraBroker::OnRegistered,
-                                      weak_factory_.GetWeakPtr(), endpoint));
+  auto registered = base::BindOnce(&CameraBroker::OnRegistered,
+                                   weak_factory_.GetWeakPtr(), endpoint);
+  if (stream.reconfigured) {
+    transport_->Reconfigure(endpoint, stream.info, result.value(),
+                            std::move(registered));
+  } else {
+    transport_->Register(endpoint, stream.info, result.value(),
+                         std::move(registered));
+  }
 }
 
 void CameraBroker::OnRegistered(Endpoint endpoint, bool registered) {
@@ -205,7 +266,9 @@ void CameraBroker::OnRegistered(Endpoint endpoint, bool registered) {
   }
   auto& stream = it->second;
   stream.stage = Stage::kLive;
-  std::move(stream.observer.live).Run(endpoint);
+  if (stream.observer.live) {
+    std::move(stream.observer.live).Run(endpoint);
+  }
 }
 
 void CameraBroker::End(Endpoint endpoint,
@@ -243,7 +306,9 @@ void CameraBroker::OnTicketEnded(Endpoint endpoint) {
                        provider->OnStreamEnded(id, reason);
                      },
                      provider_, stream.info.owner.generation, stream.end_reason));
-  if (stream.stage != Stage::kPending) {
+  // A reconfigured stream's endpoint was registered before it started.
+  if ((stream.stage != Stage::kPending || stream.reconfigured) &&
+      !stream.keep_endpoint) {
     transport_->Revoke(endpoint);
   }
 }

@@ -23,6 +23,13 @@ TEST(CameraCatalog, ConvertsNativeFormatsWithoutChangingGeometryOrRate) {
   }
 }
 
+TEST(CameraCatalog, FindsTheFormatChromiumRequests) {
+  const VideoStreamFormat formats[] = {kArgb, kNv12};
+  EXPECT_EQ(kNv12, FindCameraFormat(formats, *ToChromiumCameraFormat(kNv12)));
+  EXPECT_FALSE(FindCameraFormat(formats, *ToChromiumCameraFormat(kYuy2)));
+  EXPECT_FALSE(FindCameraFormat({}, *ToChromiumCameraFormat(kArgb)));
+}
+
 TEST(CameraCatalog, ResolvesExactFormatForTheSelectedDevice) {
   const CameraCatalogEntry catalog[] = {
       {"first", "First", "group", {kArgb}},

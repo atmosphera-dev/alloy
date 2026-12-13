@@ -125,6 +125,30 @@ class CameraEndpoint final : public video_capture::mojom::Producer {
     return true;
   }
 
+  // RECONFIGURE: the same Chromium device carries the app's new stream. The
+  // old stream's queued frames are dropped; its stream ID no longer
+  // addresses this endpoint.
+  void Reconfigure(uint64_t stream_id,
+                   float frame_rate,
+                   std::vector<VideoFrameFormat> formats,
+                   std::unique_ptr<VideoFramePool> pool) {
+    std::erase_if(pending_, [](const auto& item) {
+      return std::holds_alternative<Frame>(item);
+    });
+    stream_id_ = stream_id;
+    frame_rate_ = frame_rate;
+    formats_ = std::move(formats);
+    // A frame still waiting for its buffer keeps the old pool's slot until
+    // OnFrameBuffer releases it.
+    if (pool_) {
+      retired_pools_.push_back(std::move(pool_));
+    }
+    pool_ = std::move(pool);
+    if (pool_ && muted_) {
+      pool_->SetMuted(true);
+    }
+  }
+
   bool SetMuted(bool muted) {
     if (pool_ ? !pool_->SetMuted(muted) : muted_ == muted) {
       return false;
@@ -266,10 +290,11 @@ class CameraEndpoint final : public video_capture::mojom::Producer {
     }
   }
 
-  const uint64_t stream_id_;
-  const float frame_rate_;
-  const std::vector<VideoFrameFormat> formats_;
-  const std::unique_ptr<VideoFramePool> pool_;
+  uint64_t stream_id_;
+  float frame_rate_;
+  std::vector<VideoFrameFormat> formats_;
+  std::unique_ptr<VideoFramePool> pool_;
+  std::vector<std::unique_ptr<VideoFramePool>> retired_pools_;
   bool muted_ = false;
   std::deque<std::variant<Frame, bool>> pending_;
   base::TimeTicks first_capture_;
@@ -324,7 +349,44 @@ class BrowserCameraTransport final : public CameraTransport {
                       base::BindOnce(disconnected_, endpoint));
   }
 
+  void Reconfigure(Endpoint endpoint,
+                   const CameraStreamInfo& info,
+                   VideoStartSettings settings,
+                   base::OnceCallback<void(bool)> ready) override {
+    const auto found = endpoints_.find(endpoint);
+    if (found == endpoints_.end() ||
+        !alloy::capture::ToChromiumCameraFormat(settings.actual_format)) {
+      std::move(ready).Run(false);
+      return;
+    }
+    std::vector<VideoFrameFormat> frames;
+    for (const auto& advertised : info.formats) {
+      frames.push_back(advertised.frame);
+    }
+    auto pool = app_pools_ ? VideoFramePool::Create(info.owner,
+                                                    settings.capacity, frames)
+                           : nullptr;
+    if (app_pools_ && !pool) {
+      std::move(ready).Run(false);
+      return;
+    }
+    found->second->Reconfigure(info.owner.generation,
+                               settings.actual_format.frame_rate,
+                               std::move(frames), std::move(pool));
+    std::move(ready).Run(true);
+  }
+
   void Revoke(Endpoint endpoint) override { endpoints_.erase(endpoint); }
+
+  // The endpoint behind Chromium's device ID, if this view issued it.
+  std::optional<Endpoint> FindDevice(const std::string& device_id) const {
+    for (const auto& [endpoint, ingress] : endpoints_) {
+      if (media::AlloyCameraEndpointId(endpoint) == device_id) {
+        return endpoint;
+      }
+    }
+    return std::nullopt;
+  }
 
   CameraEndpoint* FindStream(uint64_t stream_id) const {
     for (const auto& [endpoint, ingress] : endpoints_) {
@@ -351,6 +413,16 @@ class CameraView final : public WebContentsObserver,
   CameraBroker* broker() { return broker_.get(); }
   CameraEndpoint* FindStream(uint64_t stream_id) const {
     return transport_ ? transport_->FindStream(stream_id) : nullptr;
+  }
+
+  // Chromium (re)starts the page's device in |requested|.
+  void OnDeviceStarting(const std::string& device_id,
+                        const media::VideoCaptureFormat& requested) {
+    const auto endpoint = transport_ ? transport_->FindDevice(device_id)
+                                     : std::nullopt;
+    if (endpoint) {
+      broker_->Reconfigure(*endpoint, requested);
+    }
   }
 
   bool Bind(std::shared_ptr<CameraProvider> provider,
@@ -445,6 +517,20 @@ bool WriteAlloyCameraFrame(WebContents& view,
   auto* state = CameraView::FromWebContents(&view);
   auto* stream = state ? state->FindStream(stream_id) : nullptr;
   return stream && stream->WriteFrame(format, planes, captured, color_space);
+}
+
+void OnAlloyCameraDeviceStarting(GlobalRenderFrameHostId frame,
+                                 const std::string& device_id,
+                                 const media::VideoCaptureFormat& requested) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  auto* host = RenderFrameHost::FromID(frame);
+  auto* view = host ? WebContents::FromRenderFrameHost(host) : nullptr;
+  auto* state = view && !view->IsBeingDestroyed()
+                    ? CameraView::FromWebContents(view)
+                    : nullptr;
+  if (state) {
+    state->OnDeviceStarting(device_id, requested);
+  }
 }
 
 bool SetAlloyCameraMuted(WebContents& view, uint64_t stream_id, bool muted) {

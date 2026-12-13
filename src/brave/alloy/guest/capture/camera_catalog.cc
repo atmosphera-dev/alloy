@@ -46,20 +46,25 @@ bool IsValidCameraCatalog(base::span<const CameraCatalogEntry> catalog) {
   return true;
 }
 
+std::optional<VideoStreamFormat> FindCameraFormat(
+    base::span<const VideoStreamFormat> formats,
+    const media::VideoCaptureFormat& requested) {
+  for (const auto& format : formats) {
+    if (ToChromiumCameraFormat(format) == requested) {
+      return format;
+    }
+  }
+  return std::nullopt;
+}
+
 std::optional<VideoStreamFormat> ResolveCameraFormat(
     base::span<const CameraCatalogEntry> catalog,
     const std::string& id,
     const media::VideoCaptureFormat& selected_format) {
   auto device = std::ranges::find(catalog, id, &CameraCatalogEntry::id);
-  if (device == catalog.end()) {
-    return std::nullopt;
-  }
-  for (const auto& format : device->formats) {
-    if (ToChromiumCameraFormat(format) == selected_format) {
-      return format;
-    }
-  }
-  return std::nullopt;
+  return device == catalog.end()
+             ? std::nullopt
+             : FindCameraFormat(device->formats, selected_format);
 }
 
 std::optional<std::vector<CameraCandidate>> ResolveCameraCandidates(

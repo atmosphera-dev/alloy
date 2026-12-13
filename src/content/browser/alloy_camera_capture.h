@@ -11,6 +11,8 @@
 #include "brave/alloy/guest/capture/camera_broker.h"
 #include "brave/alloy/guest/capture/camera_catalog.h"
 #include "content/common/content_export.h"
+#include "content/public/browser/global_routing_id.h"
+#include "media/capture/video_capture_types.h"
 #include "content/public/browser/weak_document_ptr.h"
 #include "third_party/blink/public/common/mediastream/media_devices.h"
 
@@ -61,6 +63,13 @@ CONTENT_EXPORT bool DeliverAlloyCameraFrame(
     base::TimeTicks captured,
     const gfx::ColorSpace& color_space,
     base::OnceClosure release);
+// Chromium starts or restarts the page's Alloy camera device in
+// |requested| (on applyConstraints): a different device format ends the
+// stream RECONFIGURE and starts a new one on the same device.
+CONTENT_EXPORT void OnAlloyCameraDeviceStarting(
+    GlobalRenderFrameHostId frame,
+    const std::string& device_id,
+    const media::VideoCaptureFormat& requested);
 CONTENT_EXPORT bool SetAlloyCameraMuted(WebContents& view,
                                        uint64_t stream_id,
                                        bool muted);

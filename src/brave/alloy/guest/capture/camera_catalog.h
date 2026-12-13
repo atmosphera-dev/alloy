@@ -25,6 +25,11 @@ std::optional<media::VideoCaptureFormat> ToChromiumCameraFormat(
 
 bool IsValidCameraCatalog(base::span<const CameraCatalogEntry> catalog);
 
+// The device format Chromium's |requested| format names, if any.
+std::optional<VideoStreamFormat> FindCameraFormat(
+    base::span<const VideoStreamFormat> formats,
+    const media::VideoCaptureFormat& requested);
+
 // The candidate ID is already unsalted. Return a catalog-owned value rather
 // than using any field in the renderer's format as authority.
 std::optional<VideoStreamFormat> ResolveCameraFormat(

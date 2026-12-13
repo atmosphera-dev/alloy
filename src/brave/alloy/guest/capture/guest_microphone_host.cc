@@ -152,21 +152,6 @@ void GuestMicrophoneHost::Fault(guest::Owner owner) {
   }
 }
 
-GuestMicrophoneWatermark GuestMicrophoneHost::DrainAccounting(
-    guest::Owner owner, GuestMicrophoneReader& ring) {
-  if (ring.mapped() && !ring.invalid()) {
-    if (const auto limit = ring.Snapshot()) {
-      while (ring.received().packets < limit->packets) {
-        if (!ring.Read({owner, ring.received().packets + 1}, *clock_, *limit)) {
-          return ring.received();
-        }
-      }
-      return *limit;  // Includes committed gaps with no following packet.
-    }
-  }
-  return ring.received();
-}
-
 void GuestMicrophoneHost::Retire(guest::Owner owner, bool started,
                                  bool accounting_incomplete,
                                  MicrophoneIngressAccounting ingress,
@@ -176,8 +161,9 @@ void GuestMicrophoneHost::Retire(guest::Owner owner, bool started,
       found != streams_.end() && found->second.owner == owner) {
     auto stream = streams_.extract(found);
     auto& ring = *stream.mapped().ring;
-    const auto app = accounting_incomplete ? ring.received()
-                                           : DrainAccounting(owner, ring);
+    const auto app = accounting_incomplete
+                         ? ring.received()
+                         : DrainGuestMicrophoneRing(owner, ring, *clock_);
     terminal_({owner, app.packets, app.gaps, ingress.dropped_packets,
                ingress.downstream_results_final, accounting_incomplete,
                ring.invalid()});

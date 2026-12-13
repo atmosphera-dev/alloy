@@ -685,6 +685,9 @@ class Client final : public guest::ExtensionSink,
     const auto result = stream.packetizer->Write(
         interleaved, frames, first_sample, frames_lost_before,
         stream.ring_mapped ? stream.ring->FreeSlots() : 0, &packets);
+    // Loss is published on the ring's watermark when it happens, so a stop
+    // right after it still counts it (2A (k)).
+    stream.ring->CommitGap(stream.packetizer->TakePendingGap());
     for (auto& packet : packets) {
       SendDisplayAudio(stream, std::move(packet));
     }

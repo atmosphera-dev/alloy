@@ -536,6 +536,21 @@ void DisplayBroker::OnTicketEnded(Endpoint endpoint) {
                       base::BindOnce(std::move(stream.ready),
                                      base::unexpected(stream.failure)));
   }
+  if (stream.info.kind == DisplayStreamKind::kAudio) {
+    // Read before the transport forgets the endpoint.
+    runner_->PostTask(
+        FROM_HERE,
+        base::BindOnce(
+            [](std::shared_ptr<DisplayProvider> provider, uint64_t id,
+               MicrophoneIngressAccounting ingress,
+               MicrophonePacketGap app_pending) {
+              provider->OnAudioStreamAccounting(id, ingress, app_pending);
+            },
+            provider_, stream.info.owner.generation,
+            audio_transport_->Accounting(endpoint),
+            stream.packetizer ? stream.packetizer->pending_gap()
+                              : MicrophonePacketGap()));
+  }
   runner_->PostTask(
       FROM_HERE,
       base::BindOnce(

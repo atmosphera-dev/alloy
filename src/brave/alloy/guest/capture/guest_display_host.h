@@ -41,6 +41,8 @@ class GuestDisplayHost final : public DisplayProvider {
     StreamControl device_error;
     AudioSink audio;
     StreamControl protocol_fault;
+    // Each display audio stream's terminal record, once, at its end (2A (o)).
+    guest::ViewReferee::CaptureTerminalSink terminal;
   };
 
   GuestDisplayHost(std::shared_ptr<const guest::media::SessionClock> clock,
@@ -76,6 +78,9 @@ class GuestDisplayHost final : public DisplayProvider {
   void OnAudioStreamStart(const DisplayStreamInfo& info,
                           scoped_refptr<AudioStreamStart> reply) override;
   void OnRefreshRequested(uint64_t stream_id) override;
+  void OnAudioStreamAccounting(uint64_t stream_id,
+                               MicrophoneIngressAccounting ingress,
+                               MicrophonePacketGap app_pending) override;
   void OnStreamEnded(uint64_t stream_id, CaptureEndReason reason) override;
   void OnUnbound() override;
 
@@ -93,7 +98,9 @@ class GuestDisplayHost final : public DisplayProvider {
     // Audio streams.
     scoped_refptr<AudioStreamStart> audio_reply;
     std::unique_ptr<GuestMicrophoneReader> ring;
+    MicrophoneIngressAccounting ingress;
   };
+  void SendTerminal(Stream& stream, CaptureEndReason reason);
   Stream* Find(const guest::Owner& owner);
   Stream* FindLive(const std::string& payload);
 

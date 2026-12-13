@@ -549,6 +549,8 @@ TEST_F(GuestDisplayClientTest, AudioStartedSendsOneRingThenCreditedPackets) {
   // Nothing is sent before the guest has mapped the ring: a gap.
   EXPECT_EQ(AudioWriteResult::kFull,
             feed->WriteAudio(kOwner.generation, pcm.data(), 1000, time, 0));
+  // The loss is on the watermark at once (2A (k)).
+  EXPECT_EQ((GuestMicrophoneWatermark{0, 1}), guest_ring.Snapshot());
   EXPECT_FALSE(feed->EndStream(kOwner.generation));
   audio_rings[0].completion(ProviderResult::kOk, 0, {});
   tasks.RunUntilIdle();

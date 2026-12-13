@@ -51,6 +51,9 @@ class GuestMicrophoneRing {
   bool Configure(int channels, size_t capacity);
   base::ScopedFD DuplicateRing() const;
   std::optional<GuestMicrophoneCredit> Write(MicrophonePacket packet);
+  // Loss the app detected before any packet carries it: published on the
+  // watermark now (decision k), attached to the next packet's record.
+  void CommitGap(MicrophonePacketGap gap);
   // How many packets the next writes can commit in order before reaching a
   // slot the guest still holds; zero before Configure and after Retire.
   size_t FreeSlots() const;
@@ -101,6 +104,13 @@ class GuestMicrophoneReader {
   uint64_t last_time_ = 0;
   bool invalid_ = false;
 };
+
+// Drains |ring| up to its current watermark on a clean stop (2A (k), (l)):
+// the app's committed packets and gaps, read with |clock|.
+GuestMicrophoneWatermark DrainGuestMicrophoneRing(
+    guest::Owner owner,
+    GuestMicrophoneReader& ring,
+    const guest::media::SessionClock& clock);
 
 }  // namespace alloy::capture
 #endif  // BRAVE_ALLOY_GUEST_CAPTURE_GUEST_MICROPHONE_RING_H_

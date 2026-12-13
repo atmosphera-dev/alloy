@@ -60,6 +60,9 @@ class GuestDisplayHostTest : public testing::Test {
                [this](uint64_t stream) {
                  faults_.push_back(stream);
                  return true;
+               },
+               [this](const guest::ViewReferee::CaptureTerminal& record) {
+                 terminals_.push_back(record);
                }}) {}
 
   // A pending display audio start of kAudio, answered by the test.
@@ -147,6 +150,7 @@ class GuestDisplayHostTest : public testing::Test {
   std::vector<std::pair<bool, std::string>> receipts_;
   std::vector<std::pair<uint64_t, MicrophonePacket>> audio_;
   std::vector<uint64_t> faults_;
+  std::vector<guest::ViewReferee::CaptureTerminal> terminals_;
   std::optional<VideoStreamStart::Result> start_;
   std::unique_ptr<VideoFramePool> pool_;
   scoped_refptr<AudioStreamStart> audio_reply_;
@@ -314,6 +318,45 @@ TEST_F(GuestDisplayHostTest, AudioPacketsArriveInOrderAndReturnTheirCredit) {
   ASSERT_TRUE(PackGuestMicrophoneCredit(*credit, &payload));
   EXPECT_FALSE(host_.AudioPacket(payload, &receipt));
   EXPECT_EQ(3u, audio_.size());
+}
+
+// 2A (k), (n), (o) for display audio: one terminal record at the end. A
+// clean stop counts what the app committed by then, read or not, and the
+// ingress results; a closed view counts only what was received.
+TEST_F(GuestDisplayHostTest, AudioEndHandsOverOneTerminalRecord) {
+  for (const auto reason :
+       {CaptureEndReason::kTrackStopped, CaptureEndReason::kViewClosed}) {
+    terminals_.clear();
+    StartAudio();
+    ASSERT_TRUE(SendRing({2, 8}));
+    const auto credit = ring_->Write(Pcm(0.1f, 10));
+    ASSERT_TRUE(credit);
+    std::string payload, receipt;
+    ASSERT_TRUE(PackGuestMicrophoneCredit(*credit, &payload));
+    ASSERT_TRUE(host_.AudioPacket(payload, &receipt));
+    // Committed, never read: a packet and a gap with no packet after it.
+    ASSERT_TRUE(ring_->Write(Pcm(0.2f, 20)));
+    ring_->CommitGap({base::Milliseconds(5), 1});
+    host_.OnAudioStreamAccounting(kAudio.generation, {3, false}, {});
+    EXPECT_TRUE(terminals_.empty());
+    host_.OnStreamEnded(kAudio.generation, reason);
+    ASSERT_EQ(1u, terminals_.size());
+    const auto& record = terminals_[0];
+    EXPECT_EQ(kAudio, record.owner);
+    const bool clean = reason == CaptureEndReason::kTrackStopped;
+    EXPECT_EQ(clean ? 2u : 1u, record.app_packets);
+    EXPECT_EQ(clean ? 1u : 0u, record.app_gaps);
+    EXPECT_EQ(3u, record.ingress_dropped_packets);
+    EXPECT_FALSE(record.downstream_results_final);
+    EXPECT_EQ(!clean, record.accounting_incomplete);
+    EXPECT_FALSE(record.accounting_invalid);
+    host_.OnStreamEnded(kAudio.generation, reason);
+    EXPECT_EQ(1u, terminals_.size());
+  }
+  // Video streams have no record.
+  StartStream();
+  host_.OnStreamEnded(kOwner.generation, CaptureEndReason::kTrackStopped);
+  EXPECT_EQ(1u, terminals_.size());
 }
 
 TEST_F(GuestDisplayHostTest, AnInvalidRingWatermarkIsAProtocolFault) {

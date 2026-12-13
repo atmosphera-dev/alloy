@@ -248,6 +248,35 @@ void GuestDisplayHost::OnRefreshRequested(uint64_t stream_id) {
   }
 }
 
+void GuestDisplayHost::OnAudioStreamAccounting(
+    uint64_t stream_id,
+    MicrophoneIngressAccounting ingress,
+    MicrophonePacketGap app_pending) {
+  // The app commits its own loss to the ring's watermark (decision k), so
+  // only the ingress results matter here.
+  if (const auto found = streams_.find(stream_id); found != streams_.end()) {
+    found->second.ingress = ingress;
+  }
+}
+
+// 2A (k): a clean stop drains what the app committed by now; a closed or
+// disconnected view counts only what was received.
+void GuestDisplayHost::SendTerminal(Stream& stream, CaptureEndReason reason) {
+  if (!stream.ring || !sinks_.terminal) {
+    return;
+  }
+  const bool incomplete = reason == CaptureEndReason::kViewClosed ||
+                          reason == CaptureEndReason::kDisconnected;
+  auto& ring = *stream.ring;
+  const auto app = incomplete ? ring.received()
+                              : DrainGuestMicrophoneRing(stream.info.owner,
+                                                         ring, *clock_);
+  sinks_.terminal({stream.info.owner, app.packets, app.gaps,
+                   stream.ingress.dropped_packets,
+                   stream.ingress.downstream_results_final, incomplete,
+                   ring.invalid()});
+}
+
 void GuestDisplayHost::OnStreamEnded(uint64_t stream_id,
                                      CaptureEndReason reason) {
   const auto found = streams_.find(stream_id);
@@ -255,6 +284,7 @@ void GuestDisplayHost::OnStreamEnded(uint64_t stream_id,
     return;
   }
   const auto owner = found->second.info.owner;
+  SendTerminal(found->second, reason);
   streams_.erase(found);
   std::string payload;
   if (PackCameraEnd({owner, reason}, &payload)) {

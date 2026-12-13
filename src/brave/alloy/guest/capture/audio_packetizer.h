@@ -39,6 +39,9 @@ class AudioPacketizer {
 
   // Loss not yet attached to a packet, for the stream's end record.
   MicrophonePacketGap pending_gap() const;
+  // Hands that loss to a transport that records it at once (a ring's
+  // watermark); the next packet no longer carries it.
+  MicrophonePacketGap TakePendingGap();
   uint64_t invalid_writes() const { return invalid_writes_; }
 
  private:

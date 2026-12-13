@@ -161,6 +161,28 @@ TEST(GuestMicrophoneRingTest, FreeSlotsCountInOrderUpToAHeldSlot) {
   EXPECT_EQ(0u, ring.FreeSlots());
 }
 
+// Decision (k): loss the app detected is on the watermark at once, so a stop
+// before the next packet counts it; the next packet still carries it.
+TEST(GuestMicrophoneRingTest, CommittedGapIsPublishedAtOnceAndCarriedOnce) {
+  GuestMicrophoneRing ring(kOwner, kMapping);
+  GuestMicrophoneReader reader(kOwner, 1, kDefaultAudioCapacity);
+  ASSERT_TRUE(ring.Configure(1, kDefaultAudioCapacity));
+  ASSERT_TRUE(reader.Map(ring.DuplicateRing()));
+  ring.CommitGap({});  // Nothing lost: nothing published.
+  EXPECT_EQ((GuestMicrophoneWatermark{0, 0}), reader.Snapshot());
+  ring.CommitGap({base::Milliseconds(25), 2});
+  EXPECT_EQ((GuestMicrophoneWatermark{0, 2}), reader.Snapshot());
+  ASSERT_TRUE(ring.Write(Packet(1)));
+  const auto limit = reader.Snapshot();
+  ASSERT_TRUE(limit);
+  EXPECT_EQ((GuestMicrophoneWatermark{1, 2}), *limit);
+  const auto packet = reader.Read({kOwner, 1}, guest::media::SessionClock(kOrigin),
+                                  *limit);
+  ASSERT_TRUE(packet);
+  EXPECT_EQ(2u, packet->gap_count);
+  EXPECT_EQ(base::Milliseconds(25), packet->gap_duration);
+}
+
 TEST(GuestMicrophoneRingTest, RejectsInvalidSharedWatermark) {
   GuestMicrophoneRing ring(kOwner, kMapping);
   ASSERT_TRUE(ring.Configure(1, kDefaultAudioCapacity));

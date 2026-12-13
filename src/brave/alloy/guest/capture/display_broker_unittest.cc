@@ -68,6 +68,13 @@ class TestProvider final : public DisplayProvider {
     endings.push_back(reason);
   }
   void OnUnbound() override { events.push_back("unbound"); }
+  void OnAudioStreamAccounting(uint64_t id,
+                               MicrophoneIngressAccounting ingress,
+                               MicrophonePacketGap app_pending) override {
+    events.push_back("audio-accounting");
+    accounted_pending.push_back(app_pending);
+  }
+  std::vector<MicrophonePacketGap> accounted_pending;
 
   std::shared_ptr<DisplayConsent> consent;
   scoped_refptr<VideoStreamStart> reply;
@@ -564,6 +571,25 @@ TEST_F(DisplayAudioBrokerTest, InterleavedWritesArePacketizedAgainstFreeSlots) {
   EXPECT_EQ(AudioWriteResult::kEnded,
             Write(provider_->audio_id + 100, pcm, 1000));
   EXPECT_TRUE(provider_->endings.empty());
+}
+
+// 2A (j): app loss that no packet carried reaches the end accounting, just
+// before the stream's end.
+TEST_F(DisplayAudioBrokerTest, AppLossWithoutAFollowingPacketIsAccountedAtTheEnd) {
+  auto release = StartPair();
+  std::move(audio_->registered).Run(true);
+  std::move(audio_->events.started).Run();
+  audio_->free_slots = 0;
+  const std::vector<float> pcm(2 * 960, 0.5f);
+  ASSERT_EQ(AudioWriteResult::kFull, Write(provider_->audio_id, pcm, 960));
+  ASSERT_TRUE(broker_->EndStream(provider_->audio_id));
+  task_environment_.RunUntilIdle();
+  ASSERT_GE(provider_->events.size(), 2u);
+  EXPECT_EQ("audio-accounting", provider_->events[provider_->events.size() - 2]);
+  EXPECT_EQ("end", provider_->events.back());
+  ASSERT_EQ(1u, provider_->accounted_pending.size());
+  EXPECT_EQ(1u, provider_->accounted_pending[0].count);
+  EXPECT_EQ(base::Milliseconds(20), provider_->accounted_pending[0].duration);
 }
 
 TEST_F(DisplayAudioBrokerTest, PipeEndingsWithoutAPageReason) {

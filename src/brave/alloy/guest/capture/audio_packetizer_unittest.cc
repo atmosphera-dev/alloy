@@ -108,6 +108,22 @@ TEST(AudioPacketizerTest, FramesLostBeforeAWriteDiscardTheWaitingFrames) {
   EXPECT_EQ(1u, packets[0].gap_count);
 }
 
+// A transport that records loss at once takes it; it isn't carried twice.
+TEST(AudioPacketizerTest, TakenLossIsNotCarriedByTheNextPacket) {
+  AudioPacketizer packetizer(1);
+  std::vector<MicrophonePacket> packets;
+  std::vector<float> pcm(960, 0.5f);
+  ASSERT_EQ(kFull, packetizer.Write(pcm.data(), 960, kStart, 0, 1, &packets));
+  const auto taken = packetizer.TakePendingGap();
+  EXPECT_EQ(Frames(960), taken.duration);
+  EXPECT_EQ(1u, taken.count);
+  EXPECT_EQ(0u, packetizer.pending_gap().count);
+  ASSERT_EQ(kAccepted, packetizer.Write(pcm.data(), 480, kStart + Frames(960),
+                                        0, 1, &packets));
+  ASSERT_EQ(1u, packets.size());
+  EXPECT_EQ(0u, packets[0].gap_count);
+}
+
 TEST(AudioPacketizerTest, InvalidWritesAreCountedAndTheStreamContinues) {
   AudioPacketizer packetizer(1);
   std::vector<MicrophonePacket> packets;

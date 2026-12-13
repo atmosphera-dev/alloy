@@ -181,6 +181,16 @@ std::optional<GuestMicrophoneCredit> GuestMicrophoneRing::Write(
   return GuestMicrophoneCredit{owner_, next};
 }
 
+void GuestMicrophoneRing::CommitGap(MicrophonePacketGap gap) {
+  if (retired_ || !storage_ || !gap.count || !gap.IsValid()) {
+    return;
+  }
+  pending_gap_.Accumulate(gap);
+  const uint64_t total = static_cast<uint64_t>(committed_.gaps) + gap.count;
+  Publish({committed_.packets,
+           static_cast<uint32_t>(std::min<uint64_t>(total, kInvalidCount))});
+}
+
 size_t GuestMicrophoneRing::FreeSlots() const {
   if (retired_ || !storage_) {
     return 0;
@@ -281,6 +291,23 @@ std::optional<MicrophonePacket> GuestMicrophoneReader::Read(
   received_ = {credit.index, received_.gaps + gap.count};
   last_time_ = session_us;
   return packet;
+}
+
+GuestMicrophoneWatermark DrainGuestMicrophoneRing(
+    guest::Owner owner,
+    GuestMicrophoneReader& ring,
+    const guest::media::SessionClock& clock) {
+  if (ring.mapped() && !ring.invalid()) {
+    if (const auto limit = ring.Snapshot()) {
+      while (ring.received().packets < limit->packets) {
+        if (!ring.Read({owner, ring.received().packets + 1}, clock, *limit)) {
+          return ring.received();
+        }
+      }
+      return *limit;  // Includes committed gaps with no following packet.
+    }
+  }
+  return ring.received();
 }
 
 }  // namespace alloy::capture

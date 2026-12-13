@@ -97,6 +97,13 @@ MicrophonePacketGap AudioPacketizer::pending_gap() const {
   return {FramesDuration(lost_frames_), lost_events_};
 }
 
+MicrophonePacketGap AudioPacketizer::TakePendingGap() {
+  const auto gap = pending_gap();
+  lost_frames_ = 0;
+  lost_events_ = 0;
+  return gap;
+}
+
 void AudioPacketizer::Lose(uint64_t frames) {
   if (!frames) {
     return;

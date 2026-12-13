@@ -54,8 +54,6 @@ class GuestMicrophoneHost final : public MicrophoneProvider {
     MicrophoneSamples samples;
     base::OnceClosure fault;
   };
-  GuestMicrophoneWatermark DrainAccounting(guest::Owner owner,
-                                          GuestMicrophoneReader& ring);
   void Fault(guest::Owner owner);
   const std::shared_ptr<const guest::media::SessionClock> clock_;
   const Event event_;

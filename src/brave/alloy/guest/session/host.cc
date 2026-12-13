@@ -721,6 +721,9 @@ class NativeView final : public CefClient,
       auto* contents = view();
       return contents && content::AlloyDisplayProtocolFault(*contents, stream);
     };
+    sinks.terminal = [referee = referee_](const ViewReferee::CaptureTerminal& record) {
+      referee->ReceiveCaptureTerminal(record);
+    };
     auto host = std::make_shared<capture::GuestDisplayHost>(
         capture_clock_,
         [weak](std::string op, std::string value) {

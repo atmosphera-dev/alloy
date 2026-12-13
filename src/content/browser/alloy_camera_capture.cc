@@ -439,6 +439,17 @@ class CameraView final : public WebContentsObserver,
     return true;
   }
 
+  // Requests end, streams end with |reason|, grants drop, then the
+  // provider's OnUnbound; the view can be bound again.
+  void Unbind(CaptureEndReason reason) {
+    if (broker_) {
+      transport_ = nullptr;
+      broker_->Unbind(reason);
+      broker_.reset();
+    }
+    catalog_.clear();
+  }
+
   bool Bind(std::shared_ptr<CameraProvider> provider,
             std::vector<CameraCatalogEntry> catalog,
             bool app_pools) {
@@ -467,14 +478,7 @@ class CameraView final : public WebContentsObserver,
     broker_->Retire(endpoint, CaptureEndReason::kDisconnected);
   }
 
-  void Close() {
-    if (broker_) {
-      transport_ = nullptr;
-      broker_->Unbind(CaptureEndReason::kViewClosed);
-      broker_.reset();
-    }
-    catalog_.clear();
-  }
+  void Close() { Unbind(CaptureEndReason::kViewClosed); }
 
   std::unique_ptr<CameraBroker> broker_;
   raw_ptr<BrowserCameraTransport> transport_ = nullptr;
@@ -492,6 +496,13 @@ bool BindAlloyCamera(WebContents& view,
   return !view.IsBeingDestroyed() &&
          CameraView::GetOrCreateForWebContents(&view)->Bind(
              std::move(provider), std::move(catalog), /*app_pools=*/true);
+}
+
+void UnbindAlloyCamera(WebContents& view) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  if (auto* state = CameraView::FromWebContents(&view)) {
+    state->Unbind(CaptureEndReason::kUnbound);
+  }
 }
 
 bool BindAlloyGuestCamera(WebContents& view,

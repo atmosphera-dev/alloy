@@ -24,7 +24,6 @@ inline constexpr char kMicrophoneStop[] = "microphone-stop";
 inline constexpr char kMicrophoneDeviceError[] = "microphone-device-error";
 // The app's mute of a started stream; the camera's mute payload.
 inline constexpr char kMicrophoneMute[] = "microphone-mute";
-inline constexpr char kMicrophoneUnbind[] = "microphone-unbind";
 // Guest -> app events. Stream endings reuse the camera payloads.
 inline constexpr char kMicrophoneStart[] = "microphone-start";
 inline constexpr char kMicrophoneEnd[] = "microphone-end";

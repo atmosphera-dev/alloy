@@ -44,6 +44,10 @@ inline std::optional<guest::Owner> UnpackCaptureControl(
 inline constexpr char kDeviceRequest[] = "device-request";
 inline constexpr char kDeviceRequestEnded[] = "device-request-ended";
 inline constexpr char kDeviceConsent[] = "device-consent";
+// App -> guest: the app's Unbind() of the view's capture binding (v3
+// section 2, row 2). Every bound kind unbinds; each answers with its own
+// "-unbound" event.
+inline constexpr char kCaptureUnbind[] = "capture-unbind";
 
 // Endings name an inner capture owner the page may already have replaced;
 // the app side delivers them even after the outer view owner changed.

@@ -53,6 +53,11 @@ CONTENT_EXPORT bool BindAlloyDisplay(
     WebContents& view,
     std::shared_ptr<alloy::capture::DisplayProvider> provider);
 
+// The display half of the app's Unbind() (v3 section 2, row 2): pending
+// requests end CANCELLED/UNBOUND, streams UNBOUND, then the provider's
+// OnUnbound. The view can be bound again. Idempotent.
+CONTENT_EXPORT void UnbindAlloyDisplay(WebContents& view);
+
 // Regular-view ingress on UI, addressed only by this binding's stream IDs.
 // Every frame may have its own size and pixel format.
 CONTENT_EXPORT bool WriteAlloyDisplayFrame(

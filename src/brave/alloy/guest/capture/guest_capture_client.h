@@ -62,6 +62,11 @@ class GuestCaptureFeed {
                                       size_t frames,
                                       base::TimeTicks first_sample,
                                       uint32_t frames_lost_before) = 0;
+  // v3 section 2, row 2: the app's explicit, idempotent Unbind(). Every bound
+  // kind unbinds in the guest: requests end CANCELLED/UNBOUND, streams
+  // UNBOUND, grants drop, then each kind's provider gets OnUnbound. Nothing
+  // more is sent for this binding afterwards.
+  virtual void Unbind() = 0;
 };
 
 using GuestCaptureReady =

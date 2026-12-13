@@ -528,6 +528,32 @@ TEST_F(GuestCameraClientTest, GuestEndingIsDeliveredOnceAndStopsFeed) {
   EXPECT_EQ((std::vector<std::string>{"start", "end", "unbound"}), camera->events);
 }
 
+// v3 section 2, row 2: the app's Unbind() goes to the guest once, in order
+// with the binding's calls; the endings come back from the guest, and
+// nothing more is sent for the binding.
+TEST_F(GuestCameraClientTest, UnbindIsSentOnceAndTheGuestEndsTheBinding) {
+  BindCamera();
+  StartCamera();
+  const size_t sent = calls.size();
+  feed->Unbind();
+  feed->Unbind();
+  ASSERT_EQ(sent + 1, calls.size());
+  EXPECT_EQ(Feature::kCapture, calls.back().feature);
+  EXPECT_EQ(kCaptureUnbind, calls.back().operation);
+  EXPECT_TRUE(calls.back().payload.empty());
+  EXPECT_FALSE(feed->SetCameraCatalog({{"other", "Other", "", {kCameraFormat}}}));
+  EXPECT_FALSE(feed->SetMuted(kOwner.generation, true));
+  EXPECT_EQ(sent + 1, calls.size());
+  std::string payload;
+  ASSERT_TRUE(PackCameraEnd({kOwner, CaptureEndReason::kUnbound}, &payload));
+  CameraEvent(kCameraEnd, payload);
+  CameraEvent(kCameraUnbound, {});
+  sink->Retire();
+  tasks.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureEndReason::kUnbound}, camera->endings);
+  EXPECT_EQ((std::vector<std::string>{"start", "end", "unbound"}), camera->events);
+}
+
 TEST_F(GuestCameraClientTest, DisconnectEndsRequestsAndStreamsThenUnbinds) {
   BindCamera();
   StartCamera();

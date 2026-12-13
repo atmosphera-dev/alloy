@@ -34,6 +34,11 @@ CONTENT_EXPORT bool BindAlloyCamera(
     std::shared_ptr<alloy::capture::CameraProvider> provider,
     std::vector<alloy::capture::CameraCatalogEntry> catalog);
 
+// The camera half of the app's Unbind() (v3 section 2, row 2): pending
+// camera requests end CANCELLED/UNBOUND, streams UNBOUND, grants drop, then
+// the provider's OnUnbound. The view can be bound again. Idempotent.
+CONTENT_EXPORT void UnbindAlloyCamera(WebContents& view);
+
 // Regular-view ingress on UI. Only the stream ID issued by this view's
 // binding can address a feed; neither catalog nor Chromium endpoint IDs can.
 struct AlloyCameraPlane {

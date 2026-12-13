@@ -674,7 +674,7 @@ class Client final : public guest::ExtensionSink,
   bool DisplayControl(uint64_t stream_id, const char* operation) {
     const auto found = display_streams_.find(stream_id);
     std::string payload;
-    return !retired_ && found != display_streams_.end() &&
+    return Sending() && found != display_streams_.end() &&
            IsDisplayStarted(found->second) &&
            PackDisplayOwner(found->second.info.owner, &payload) &&
            endpoint_.call(Feature::kCapture, operation, std::move(payload), {});
@@ -684,7 +684,7 @@ class Client final : public guest::ExtensionSink,
   bool MicrophoneControl(uint64_t stream_id, const char* operation) {
     const auto found = microphone_streams_.find(stream_id);
     std::string payload;
-    return !retired_ && found != microphone_streams_.end() &&
+    return Sending() && found != microphone_streams_.end() &&
            found->second.ring_mapped &&
            PackDisplayOwner(found->second.info.owner, &payload) &&
            endpoint_.call(Feature::kCapture, operation, std::move(payload), {});
@@ -705,7 +705,7 @@ class Client final : public guest::ExtensionSink,
                               size_t frames,
                               base::TimeTicks first_sample,
                               uint32_t frames_lost_before) override {
-    if (retired_) {
+    if (!Sending()) {
       return AudioWriteResult::kEnded;
     }
     if (const auto found = microphone_streams_.find(stream_id);
@@ -768,6 +768,8 @@ class Client final : public guest::ExtensionSink,
     }
   }
 
+  bool Sending() const { return !retired_ && !unbinding_; }
+
   // GuestCaptureFeed, on the provider sequence.
   bool WriteFrame(uint64_t stream_id, VideoFrameFormat format,
                   base::span<const GuestVideoPlane> planes,
@@ -779,7 +781,7 @@ class Client final : public guest::ExtensionSink,
     const auto session_us = app_us > 0 && clock_
                                 ? guest::media::MapAppTime(*clock_, app_us)
                                 : std::nullopt;
-    if (retired_ || !pool || !layout || !session_us ||
+    if (!Sending() || !pool || !layout || !session_us ||
         layout->plane_count != planes.size()) {
       return false;
     }
@@ -838,7 +840,7 @@ class Client final : public guest::ExtensionSink,
   bool SetAudioMuted(Owner owner, AudioPacketizer* packetizer, bool mapped,
                      const char* operation, bool muted) {
     std::string payload;
-    if (retired_ || !packetizer || !mapped ||
+    if (!Sending() || !packetizer || !mapped ||
         !PackCameraMute(owner, muted, &payload)) {
       return false;
     }
@@ -848,7 +850,7 @@ class Client final : public guest::ExtensionSink,
 
   bool SetCameraCatalog(std::vector<CameraCatalogEntry> catalog) override {
     std::string payload;
-    if (retired_ || !camera_ || !IsValidCameraCatalog(catalog) ||
+    if (!Sending() || !camera_ || !IsValidCameraCatalog(catalog) ||
         !PackCameraCatalog(catalog, &payload)) {
       return false;
     }
@@ -878,10 +880,16 @@ class Client final : public guest::ExtensionSink,
                        : pool    ? display_streams_.at(stream_id).info.owner
                                  : Owner();
     std::string payload;
-    return !retired_ && pool && pool->SetMuted(muted) &&
+    return Sending() && pool && pool->SetMuted(muted) &&
            PackCameraMute(owner, muted, &payload) &&
            endpoint_.call(Feature::kCapture, is_camera ? kCameraMute : kDisplayMute,
                           std::move(payload), {});
+  }
+
+  void Unbind() override {
+    if (!retired_ && !unbinding_.exchange(true)) {
+      endpoint_.call(Feature::kCapture, kCaptureUnbind, {}, {});
+    }
   }
 
   static CaptureEndReason ViewEndReason(guest::ViewEnd end) {
@@ -937,6 +945,8 @@ class Client final : public guest::ExtensionSink,
   const std::shared_ptr<DisplayProvider> display_;
   GuestCaptureReady ready_;
   std::atomic<bool> retired_{false};
+  // The app's Unbind() was sent: the binding sends nothing more.
+  std::atomic<bool> unbinding_{false};
   guest::media::ClockMapping mapping_;
   std::optional<guest::media::ClockSample> clock_;
   struct DeviceRequestState {

@@ -8,6 +8,8 @@
 #include "base/check.h"
 #include "base/supports_user_data.h"
 #include "brave/alloy/guest/capture/browser_microphone_transport.h"
+#include "content/browser/alloy_camera_capture.h"
+#include "content/browser/alloy_display_capture.h"
 #include "content/public/browser/alloy_capture_view.h"
 #include "content/public/browser/alloy_document_state.h"
 #include "content/public/browser/browser_thread.h"
@@ -166,6 +168,15 @@ CaptureOwner::Document GetAlloyCaptureDocumentID(RenderFrameHost& frame) {
   auto owner = AlloyDocumentStateOwner(&frame);
   auto* document = owner ? FindCaptureDocument(*owner) : nullptr;
   return document ? document->id() : 0;
+}
+
+void UnbindAlloyCapture(WebContents& view, Broker::Binding binding) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  if (auto* capture = CaptureView::FromWebContents(&view)) {
+    capture->broker()->Unbind(binding);
+  }
+  UnbindAlloyCamera(view);
+  UnbindAlloyDisplay(view);
 }
 
 void CloseAlloyCaptureView(WebContents& view) {

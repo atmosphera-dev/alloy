@@ -43,6 +43,15 @@ CONTENT_EXPORT alloy::capture::DeviceRequests::Releases RequestAlloyDevices(
     alloy::capture::DeviceRequests::Candidates candidates,
     alloy::capture::DeviceRequests::Ready ready);
 
+// v3 section 2, row 2: the app's Unbind() of the view's capture binding,
+// every kind in turn (microphone |binding|, camera, display). Each kind ends
+// its pending requests CANCELLED/UNBOUND and its streams UNBOUND, drops its
+// grants and then calls its provider's OnUnbound. Idempotent; the view can
+// be bound again.
+CONTENT_EXPORT void UnbindAlloyCapture(
+    WebContents& view,
+    alloy::capture::MicrophoneBroker::Binding binding);
+
 // The native guest view installs its shared referee before admitting a page.
 CONTENT_EXPORT scoped_refptr<alloy::capture::MicrophoneBroker>
 InstallAlloyGuestMicrophoneBroker(

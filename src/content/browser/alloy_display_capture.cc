@@ -410,6 +410,16 @@ class DisplayView final : public WebContentsObserver,
     return transport_ ? transport_->FindStream(stream_id) : nullptr;
   }
 
+  // Requests end, streams end with |reason|, then the provider's OnUnbound;
+  // the view can be bound again.
+  void Unbind(CaptureEndReason reason) {
+    if (broker_) {
+      transport_ = nullptr;
+      broker_->Unbind(reason);
+      broker_.reset();
+    }
+  }
+
   bool Bind(std::shared_ptr<DisplayProvider> provider, bool app_pools) {
     if (!provider || broker_) {
       return false;
@@ -439,13 +449,7 @@ class DisplayView final : public WebContentsObserver,
     }
   }
 
-  void Close() {
-    if (broker_) {
-      transport_ = nullptr;
-      broker_->Unbind(CaptureEndReason::kViewClosed);
-      broker_.reset();
-    }
-  }
+  void Close() { Unbind(CaptureEndReason::kViewClosed); }
 
   std::unique_ptr<DisplayBroker> broker_;
   raw_ptr<BrowserDisplayTransport> transport_ = nullptr;
@@ -513,6 +517,13 @@ bool BindAlloyDisplay(WebContents& view,
   return !view.IsBeingDestroyed() &&
          DisplayView::GetOrCreateForWebContents(&view)->Bind(
              std::move(provider), /*app_pools=*/true);
+}
+
+void UnbindAlloyDisplay(WebContents& view) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  if (auto* state = DisplayView::FromWebContents(&view)) {
+    state->Unbind(CaptureEndReason::kUnbound);
+  }
 }
 
 bool BindAlloyGuestDisplay(WebContents& view,

@@ -214,7 +214,7 @@ class NativeView final : public CefClient,
     } else if (operation == capture::kMicrophoneMute && capture_provider_ &&
                !closing_) {
       ok = capture_provider_->Mute(payload);
-    } else if (operation == capture::kMicrophoneUnbind && payload.empty()) {
+    } else if (operation == capture::kCaptureUnbind && payload.empty()) {
       UnbindCapture();
       ok = true;
     } else if (operation == capture::kCameraCatalog) {
@@ -785,11 +785,16 @@ class NativeView final : public CefClient,
     display_ = std::move(host);
     return true;
   }
+  // The app's Unbind() (v3 section 2, row 2): every kind unbinds, and each
+  // kind's host sends its own "-unbound" event once its endings were sent.
+  // A later catalog or display bind starts a new binding.
   void UnbindCapture() {
-    if (!capture_broker_) return;
-    capture_broker_->Unbind(capture_binding_);
+    if (!capture_broker_ || closing_ || !web_contents()) return;
+    content::UnbindAlloyCapture(*web_contents(), capture_binding_);
     capture_binding_ = {};
     capture_provider_.reset();
+    camera_.reset();
+    display_.reset();
   }
   void CloseCapture() {
     if (capture_broker_) capture_broker_->Close();

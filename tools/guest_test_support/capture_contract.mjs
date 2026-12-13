@@ -194,6 +194,40 @@ const removal = kind => async context => {
   return {frames, removed: gone};
 };
 
+// Clarification 3 for the microphone: the app's mute and unmute reach the
+// page at once, in order, and the same stream delivers again afterwards
+// (no restart). Decision (f): the microphone reports its one channel.
+async function microphoneMute(context) {
+  const {stream, track} = await firstAudio(context);
+  check(track.getSettings().channelCount === 1,
+        `Unexpected channels: ${JSON.stringify(track.getSettings())}`);
+  const events = [];
+  track.addEventListener('mute', () => events.push('mute'));
+  track.addEventListener('unmute', () => events.push('unmute'));
+  const muted = nextEvent(track, 'mute');
+  context.command('MUTE');
+  await muted;
+  check(track.muted, 'Track not muted');
+  const unmuted = nextEvent(track, 'unmute');
+  context.command('UNMUTE');
+  await unmuted;
+  check(!track.muted && events.join() === 'mute,unmute', `Events: ${events}`);
+  const again = await firstAudio(context, stream);
+  track.stop();
+  await context.settled?.();
+  return {events, frames: again.frames};
+}
+
+// Decision (f): in a request that isn't exact the app may pick another
+// catalog camera; the page's track is that camera and delivers.
+async function pickOther(context) {
+  const {track, frames} = await firstFrames(context);
+  check(track.label === 'Alloy numbered camera 2', `Unexpected camera: ${track.label}`);
+  track.stop();
+  await context.settled?.();
+  return {frames, label: track.label};
+}
+
 // The microphone and the numbered camera in one request.
 const both = {...microphone, video: exactCamera.video};
 
@@ -261,6 +295,8 @@ export const contractCases = {
   'writes': captureOnce(kinds.camera),
   'mic-writes': captureOnce(kinds.microphone),
   'removal': removal(kinds.camera),
+  'mic-mute': microphoneMute,
+  'pick-other': pickOther,
   'mic-removal': removal(kinds.microphone),
   'combined': combined,
   'combined-reuse': combinedReuse,

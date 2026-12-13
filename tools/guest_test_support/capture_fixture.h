@@ -61,6 +61,7 @@ inline uint64_t NowUs() {
 inline constexpr char kMicrophone[] = "numbered-tone";
 inline constexpr char kSecondMicrophone[] = "numbered-tone-2";
 inline constexpr char kCamera[] = "numbered-camera";
+inline constexpr char kSecondCamera[] = "numbered-camera-2";
 inline constexpr char kScreen[] = "fixture-screen-1";
 inline constexpr int kCameraWidth = 160;
 inline constexpr int kCameraHeight = 96;
@@ -180,7 +181,7 @@ inline bool IsStartCase(const std::string& mode) {
   const std::string_view rest =
       std::string_view(mode).substr(mode.starts_with("mic-") ? 4 : 0);
   return StartFailure(mode) || rest == "started-retry" || rest == "writes" ||
-         rest == "removal";
+         rest == "removal" || mode == "mic-mute" || mode == "pick-other";
 }
 
 // The fixture options for a camera probe mode: the microphone and combined
@@ -231,6 +232,20 @@ class NumberedCapture final : public AlloyCaptureProvider {
     return ok;
   }
 
+  // The camera catalog: |first| is the default; "pick-other" adds a second
+  // camera with the same format, which the app picks instead (decision (f)).
+  std::vector<CefRefPtr<AlloyCaptureDevice>> CameraCatalog(
+      CefRefPtr<AlloyCaptureDevice> first) const {
+    if (options_.camera_mode != "pick-other") {
+      return {first};
+    }
+    auto second = AlloyCreateCaptureDevice(ALLOY_CAPTURE_KIND_CAMERA, kSecondCamera,
+                                           "Alloy numbered camera 2", "");
+    second->AddVideoFormat(kCameraWidth, kCameraHeight, kCameraRate,
+                           ALLOY_CAPTURE_PIXEL_FORMAT_NV12);
+    return {first, second};
+  }
+
   // Publishes the probe's catalog of |kind| on the binding.
   bool Publish(alloy_capture_kind_t kind) {
     bool ok = !!binding_;
@@ -255,7 +270,7 @@ class NumberedCapture final : public AlloyCaptureProvider {
       ok = camera &&
            camera->AddVideoFormat(kCameraWidth, kCameraHeight, kCameraRate,
                                   ALLOY_CAPTURE_PIXEL_FORMAT_NV12) &&
-           binding_->SetDevices(ALLOY_CAPTURE_KIND_CAMERA, {camera});
+           binding_->SetDevices(ALLOY_CAPTURE_KIND_CAMERA, CameraCatalog(camera));
     }
     return ok;
   }
@@ -297,6 +312,7 @@ class NumberedCapture final : public AlloyCaptureProvider {
     }
     camera_requests_ += !!(kinds & ALLOY_CAPTURE_KIND_CAMERA);
     microphone_requests_ += !!(kinds & ALLOY_CAPTURE_KIND_MICROPHONE);
+    generations_.push_back(request->GetCatalogGeneration());
     device_requests_.push_back(
         {kinds, request->IsExact(), RequestedIds(*request, ALLOY_CAPTURE_KIND_MICROPHONE)});
     if (hold_answers_) {
@@ -369,7 +385,9 @@ class NumberedCapture final : public AlloyCaptureProvider {
     const bool selected =
         (!microphone ||
          selection->SelectDevice(ALLOY_CAPTURE_KIND_MICROPHONE, kMicrophone)) &&
-        (!camera || selection->SelectDevice(ALLOY_CAPTURE_KIND_CAMERA, kCamera));
+        (!camera || selection->SelectDevice(
+                        ALLOY_CAPTURE_KIND_CAMERA,
+                        options_.camera_mode == "pick-other" ? kSecondCamera : kCamera));
     const bool allowed = selected && request->Allow(selection);
     if (late) {
       Receipt(std::string("ALLOY_LATE_ANSWER ") + std::to_string(request->GetId()) +
@@ -461,7 +479,8 @@ class NumberedCapture final : public AlloyCaptureProvider {
       ++camera_starts_;
       if ((camera_ && !IsCameraContract(*options_.camera_mode) &&
            !IsCombined(*options_.camera_mode)) ||
-          stream->GetSourceId().ToString() != kCamera ||
+          stream->GetSourceId().ToString() !=
+              (*options_.camera_mode == "pick-other" ? kSecondCamera : kCamera) ||
           stream->GetWidth() != kCameraWidth ||
           stream->GetHeight() != kCameraHeight ||
           stream->GetPixelFormat() != ALLOY_CAPTURE_PIXEL_FORMAT_NV12) {
@@ -698,6 +717,12 @@ class NumberedCapture final : public AlloyCaptureProvider {
     }
     if (action == "RESTORE") {
       return Publish(RemovalKind());
+    }
+    if (mode == "mic-mute" && !tones_.empty() &&
+        (action == "MUTE" || action == "UNMUTE")) {
+      // Clarification 3 for the microphone: the page's onmute and onunmute
+      // follow at once, without a restart.
+      return Mute(*tones_.back().stream, action == "MUTE");
     }
     if (action == "REVOKE_ALL" && binding_ && camera_) {
       binding_->RevokeGrants(camera_->GetDocumentId(),
@@ -949,8 +974,10 @@ class NumberedCapture final : public AlloyCaptureProvider {
     const auto& outcomes = microphone ? microphone_outcomes_ : camera_outcomes_;
     const auto& endings = microphone ? microphone_endings_ : camera_endings_;
     if (mode.ends_with("removal")) {
-      // The removal dropped the grant: the republished device asked again.
-      return requests == 2 && starts == 2 &&
+      // The removal dropped the grant: the republished device asked again,
+      // and the page saw the two catalog changes (decision (f)).
+      return requests == 2 && starts == 2 && generations_.size() == 2 &&
+             generations_[1] == generations_[0] + 2 &&
              outcomes == std::vector(2, ALLOY_CAPTURE_REQUEST_ADMITTED) &&
              !endings.empty() && endings[0] == ALLOY_CAPTURE_END_DEVICE_REMOVED;
     }
@@ -962,6 +989,12 @@ class NumberedCapture final : public AlloyCaptureProvider {
     }
     if (mode.ends_with("writes")) {
       return writes_ok_;
+    }
+    if (mode == "mic-mute") {
+      return mute_toggles_ == 2;  // One stream: the unmute didn't restart.
+    }
+    if (mode == "pick-other") {
+      return camera_accepted_ >= 5;  // The picked camera delivered.
     }
     return retry_refusals_ == 2 && (microphone || camera_accepted_ >= 5);
   }
@@ -1119,11 +1152,12 @@ class NumberedCapture final : public AlloyCaptureProvider {
   }
 
   // The app's mute: true when the stream takes it.
-  static bool Mute(auto& stream, bool muted) {
+  bool Mute(auto& stream, bool muted) {
     if (stream.IsEnded()) {
       return false;
     }
     stream.SetMuted(muted);
+    ++mute_toggles_;
     return true;
   }
 
@@ -1239,6 +1273,8 @@ class NumberedCapture final : public AlloyCaptureProvider {
   bool exact_swap_refused_ = false;
   int retry_refusals_ = 0;
   bool writes_ok_ = false;
+  int mute_toggles_ = 0;
+  std::vector<uint64_t> generations_;  // GetCatalogGeneration per request.
   // Camera.
   CefRefPtr<AlloyCaptureVideoStream> camera_;
   std::map<uint64_t, CefRefPtr<AlloyCaptureVideoStream>> cameras_;  // Live.

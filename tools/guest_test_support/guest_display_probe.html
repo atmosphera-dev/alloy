@@ -145,6 +145,7 @@ async function capture() {
     window.activeStream = stream;
     return {frames: frames.length, track: track.readyState};
   }
+  if (mode === 'constraints') return {frames: frames.length, ...await constrained(track)};
   if (mode === 'app-end') {
     const ended = nextEvent(track, 'ended');
     command('APP_END');
@@ -179,6 +180,25 @@ async function capture() {
   return {frames: frames.length + 2, events};
 }
 
+// applyConstraints on a display track: the same stream keeps running and
+// the track scales its frames; the endpoint never restarts (Note 4). The
+// refreshed frame 7 arrives scaled to the new width.
+async function constrained(track) {
+  const ended = nextEvent(track, 'ended').then(() => {
+    throw new Error('The track ended after applyConstraints');
+  });
+  const refreshed = nextFrame();
+  await Promise.race([track.applyConstraints({width: {max: 240}}), ended]);
+  check(track.readyState === 'live', 'The track ended after applyConstraints');
+  second.srcObject = new MediaStream([track]);
+  await Promise.race([second.play(), ended]);
+  const seven = await Promise.race([refreshed, ended]);
+  check(seven.number === 7 && seven.width === 240,
+        `Expected frame 7 at width 240, got ${JSON.stringify(seven)}`);
+  track.stop();
+  return {constrained: seven.width};
+}
+
 async function run() {
   check(isSecureContext || location.hostname === '127.0.0.1', 'No mediaDevices');
   const inactive = await requireActivation();
@@ -191,6 +211,7 @@ async function run() {
     case 'audio':
       return {inactive, ...await displayAudio()};
     case 'capture':
+    case 'constraints':
     case 'app-end':
     case 'close':
     case 'disconnect':

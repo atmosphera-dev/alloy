@@ -137,6 +137,7 @@ class NoReferenceTransport final : public PlayoutReferenceTransport {
  public:
   void Register(base::UnguessableToken, int) override {}
   void Push(base::UnguessableToken, MicrophonePacket) override {}
+  void Mark(base::UnguessableToken, bool) override {}
   size_t FreeSlots(base::UnguessableToken) const override { return 8; }
   void Revoke(base::UnguessableToken) override {}
 };

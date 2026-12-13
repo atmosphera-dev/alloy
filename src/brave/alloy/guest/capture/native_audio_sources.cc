@@ -3,7 +3,9 @@
 #include "brave/alloy/guest/capture/native_audio_sources.h"
 
 #include <algorithm>
+#include <iterator>
 #include <utility>
+#include <vector>
 
 #include "base/functional/bind.h"
 #include "base/unguessable_token.h"
@@ -75,6 +77,9 @@ media::AudioInputStream* NativeAudioSources::OpenStream(
                       endpoint, std::move(release)),
       std::move(it->second.events));
   it->second.stream->SetMuted(it->second.muted);
+  it->second.stream->SetBeforeCapture(
+      base::BindRepeating(&NativeAudioSources::BeforeCapture,
+                          weak_factory_.GetWeakPtr(), endpoint));
   return it->second.stream;
 }
 
@@ -107,7 +112,8 @@ MicrophoneIngressResult NativeAudioSources::Push(
 void NativeAudioSources::Revoke(const std::string& endpoint) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   if (const auto choice = choices_.find(endpoint);
-      choice != choices_.end() && choice->second.watchers->empty()) {
+      choice != choices_.end() && choice->second.watchers->empty() &&
+      choice->second.captures->empty()) {
     choices_.erase(choice);
   }
   const auto entry = sources_.extract(endpoint);
@@ -129,8 +135,7 @@ bool NativeAudioSources::RegisterReference(const std::string& reference,
       .try_emplace(reference,
                    Reference{channels,
                              std::make_unique<base::RepeatingCallbackList<
-                                 void(const media::AudioBus&, int,
-                                      base::TimeDelta)>>()})
+                                 void(const ReferenceEvent&)>>()})
       .second;
 }
 
@@ -148,10 +153,18 @@ bool NativeAudioSources::PushReference(const std::string& reference,
   for (int channel = 0; channel < it->second.channels; ++channel) {
     bus->channel(channel).copy_from(pcm.subspan(channel * frames, frames));
   }
-  // The echo canceller's delay: until the first sample is heard.
-  it->second.listeners->Notify(*bus, kMicrophoneSampleRate,
-                               std::max(audible - base::TimeTicks::Now(),
-                                        base::TimeDelta()));
+  it->second.listeners->Notify(ReferenceEvent{bus.get(), audible});
+  return true;
+}
+
+bool NativeAudioSources::MarkReference(const std::string& reference,
+                                       bool restart) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  const auto it = references_.find(reference);
+  if (it == references_.end()) {
+    return false;
+  }
+  it->second.listeners->Notify(ReferenceEvent{nullptr, {}, restart});
   return true;
 }
 
@@ -174,6 +187,8 @@ NativeAudioSources::InputChoice& NativeAudioSources::Choice(
   if (inserted) {
     it->second.watchers = std::make_unique<
         base::RepeatingCallbackList<void(const std::string&)>>();
+    it->second.captures = std::make_unique<
+        base::RepeatingCallbackList<void(base::TimeTicks)>>();
   }
   return it->second;
 }
@@ -209,11 +224,36 @@ base::CallbackListSubscription NativeAudioSources::WatchInputReference(
 
 base::CallbackListSubscription NativeAudioSources::ListenToReference(
     const std::string& reference,
-    PlayoutData data) {
+    ReferenceListener listener) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   const auto it = references_.find(reference);
-  return it == references_.end() ? base::CallbackListSubscription()
-                                 : it->second.listeners->Add(std::move(data));
+  if (it == references_.end()) {
+    return base::CallbackListSubscription();
+  }
+  return it->second.listeners->Add(base::BindRepeating(
+      [](const ReferenceListener& listener, const ReferenceEvent& event) {
+        if (event.bus) {
+          listener.packet.Run(*event.bus, event.audible);
+        } else {
+          listener.mark.Run(event.restart);
+        }
+      },
+      std::move(listener)));
+}
+
+base::CallbackListSubscription NativeAudioSources::WatchCapture(
+    const std::string& endpoint,
+    base::RepeatingCallback<void(base::TimeTicks)> before) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  return Choice(endpoint).captures->Add(std::move(before));
+}
+
+void NativeAudioSources::BeforeCapture(const std::string& endpoint,
+                                       base::TimeTicks capture) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (const auto it = choices_.find(endpoint); it != choices_.end()) {
+    it->second.captures->Notify(capture);
+  }
 }
 
 void NativeAudioSources::ReleaseStream(const std::string& endpoint,
@@ -227,13 +267,79 @@ void NativeAudioSources::ReleaseStream(const std::string& endpoint,
   std::move(release).Run(stream);
 }
 
+base::TimeDelta EchoReferenceDelay(base::TimeTicks capture,
+                                   base::TimeTicks audible) {
+  return capture - audible;
+}
+
+EchoReferenceAligner::EchoReferenceAligner(size_t capacity)
+    : capacity_(std::max<size_t>(capacity, 1)) {}
+EchoReferenceAligner::~EchoReferenceAligner() = default;
+EchoReferenceAligner::EchoReferenceAligner(EchoReferenceAligner&&) = default;
+EchoReferenceAligner& EchoReferenceAligner::operator=(EchoReferenceAligner&&) =
+    default;
+
+bool EchoReferenceAligner::Add(std::unique_ptr<media::AudioBus> bus,
+                               base::TimeTicks audible) {
+  if (!last_capture_.is_null() && audible <= last_capture_) {
+    // Its capture block already went: never paired with a later one.
+    ++late_;
+    return false;
+  }
+  if (std::exchange(discontinuity_, false)) {
+    // A new timeline: what was waiting for the same or a later time is
+    // superseded by it.
+    superseded_ += std::erase_if(
+        queue_, [audible](const Packet& p) { return p.audible >= audible; });
+    queue_.push_back({std::move(bus), audible, true});
+  } else {
+    queue_.push_back({std::move(bus), audible, false});
+  }
+  if (queue_.size() > capacity_) {
+    // Nothing is capturing: the oldest packet goes, and the next one waiting
+    // follows a discontinuity.
+    queue_.erase(queue_.begin());
+    queue_.front().discontinuity = true;
+    ++overflowed_;
+  }
+  return true;
+}
+
+void EchoReferenceAligner::Discontinuity() {
+  discontinuity_ = true;
+}
+
+void EchoReferenceAligner::Restart() {
+  cleared_ += queue_.size();
+  queue_.clear();
+  discontinuity_ = false;
+  restart_ = true;
+}
+
+EchoReferenceAligner::Released EchoReferenceAligner::Release(
+    base::TimeTicks capture) {
+  Released released;
+  released.restart = std::exchange(restart_, false);
+  last_capture_ = capture;
+  size_t due = 0;
+  while (due < queue_.size() && queue_[due].audible <= capture) {
+    queue_[due].delay = EchoReferenceDelay(capture, queue_[due].audible);
+    ++due;
+  }
+  released.packets.assign(std::make_move_iterator(queue_.begin()),
+                          std::make_move_iterator(queue_.begin() + due));
+  queue_.erase(queue_.begin(), queue_.begin() + due);
+  return released;
+}
+
 EchoReferenceSwitch::EchoReferenceSwitch(
     base::WeakPtr<NativeAudioSources> sources,
     std::string endpoint,
     Native native)
     : sources_(std::move(sources)),
       endpoint_(std::move(endpoint)),
-      native_(std::move(native)) {
+      native_(std::move(native)),
+      aligner_(kMaxAudioCapacity) {
   if (sources_) {
     watch_ = sources_->WatchInputReference(
         endpoint_, base::BindRepeating(&EchoReferenceSwitch::OnChanged,
@@ -245,9 +351,9 @@ EchoReferenceSwitch::~EchoReferenceSwitch() {
   Stop();
 }
 
-bool EchoReferenceSwitch::Start(NativeAudioSources::PlayoutData data) {
+bool EchoReferenceSwitch::Start(AppSink sink) {
   Stop();
-  data_ = std::move(data);
+  sink_ = std::move(sink);
   listening_ = true;
   Listen();
   return !app_reference_.empty() || native_started_;
@@ -264,7 +370,18 @@ void EchoReferenceSwitch::Listen() {
   const auto reference =
       sources_ ? sources_->InputReference(endpoint_) : std::string();
   if (!reference.empty()) {
-    app_listener_ = sources_->ListenToReference(reference, data_);
+    // A new pairing: the canceller's render stream changes source here.
+    aligner_ = EchoReferenceAligner(kMaxAudioCapacity);
+    aligner_.Discontinuity();
+    app_listener_ = sources_->ListenToReference(
+        reference,
+        {base::BindRepeating(&EchoReferenceSwitch::OnPacket,
+                             base::Unretained(this)),
+         base::BindRepeating(&EchoReferenceSwitch::OnMark,
+                             base::Unretained(this))});
+    captures_ = sources_->WatchCapture(
+        endpoint_, base::BindRepeating(&EchoReferenceSwitch::OnCapture,
+                                       base::Unretained(this)));
     app_reference_ = reference;
     return;
   }
@@ -274,6 +391,7 @@ void EchoReferenceSwitch::Listen() {
 void EchoReferenceSwitch::Unlisten() {
   if (!app_reference_.empty()) {
     app_listener_ = {};
+    captures_ = {};
     app_reference_.clear();
   }
   if (native_started_) {
@@ -286,6 +404,36 @@ void EchoReferenceSwitch::OnChanged(const std::string& reference) {
   if (listening_ && reference != app_reference_) {
     Unlisten();
     Listen();
+  }
+}
+
+void EchoReferenceSwitch::OnPacket(const media::AudioBus& bus,
+                                   base::TimeTicks audible) {
+  auto copy = media::AudioBus::Create(bus.channels(), bus.frames());
+  bus.CopyTo(copy.get());
+  aligner_.Add(std::move(copy), audible);
+}
+
+void EchoReferenceSwitch::OnMark(bool restart) {
+  if (restart) {
+    aligner_.Restart();
+  } else {
+    aligner_.Discontinuity();
+  }
+}
+
+void EchoReferenceSwitch::OnCapture(base::TimeTicks capture) {
+  auto released = aligner_.Release(capture);
+  if (released.restart && sink_.discontinuity) {
+    sink_.discontinuity.Run(true);
+  }
+  for (const auto& packet : released.packets) {
+    if (packet.discontinuity && sink_.discontinuity) {
+      sink_.discontinuity.Run(false);
+    }
+    if (sink_.data) {
+      sink_.data.Run(*packet.bus, kMicrophoneSampleRate, packet.delay);
+    }
   }
 }
 

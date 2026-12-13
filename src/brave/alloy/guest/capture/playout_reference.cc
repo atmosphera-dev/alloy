@@ -16,15 +16,22 @@ AudioWriteResult WritePlayoutPackets(std::optional<AudioPacketizer>& packetizer,
                                      base::TimeTicks audible,
                                      uint32_t flags,
                                      size_t free_slots,
-                                     std::vector<MicrophonePacket>* packets) {
+                                     PlayoutDelivery* delivery) {
   if (flags & ~PlayoutReference::kDiscontinuity) {
     return AudioWriteResult::kInvalid;
   }
-  if ((flags & PlayoutReference::kDiscontinuity) || !packetizer) {
+  const bool new_timeline = flags & PlayoutReference::kDiscontinuity;
+  if (new_timeline || !packetizer) {
     packetizer.emplace(channels);
   }
-  return packetizer->Write(interleaved, frames, audible, 0, free_slots,
-                           packets);
+  const size_t before = delivery->packets.size();
+  const auto result = packetizer->Write(interleaved, frames, audible, 0,
+                                        free_slots, &delivery->packets);
+  if (delivery->packets.size() > before &&
+      (new_timeline || delivery->packets[before].gap_count > 0)) {
+    delivery->discontinuity = true;
+  }
+  return result;
 }
 
 scoped_refptr<PlayoutReference> PlayoutReference::Create(
@@ -58,20 +65,26 @@ AudioWriteResult PlayoutReference::Write(const float* interleaved,
   if (!transport_) {
     return AudioWriteResult::kEnded;
   }
-  std::vector<MicrophonePacket> packets;
+  PlayoutDelivery delivery;
   const auto result =
       WritePlayoutPackets(packetizer_, channels_, interleaved, frames, audible,
-                          flags, transport_->FreeSlots(id_), &packets);
-  Deliver(std::move(packets));
+                          flags, transport_->FreeSlots(id_), &delivery);
+  Deliver(std::move(delivery));
   return result;
 }
 
-void PlayoutReference::Deliver(std::vector<MicrophonePacket> packets) {
+void PlayoutReference::Deliver(PlayoutDelivery delivery) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   if (!transport_) {
     return;
   }
-  for (auto& packet : packets) {
+  if (delivery.restart) {
+    transport_->Mark(id_, /*restart=*/true);
+  }
+  if (delivery.discontinuity && !delivery.packets.empty()) {
+    transport_->Mark(id_, /*restart=*/false);
+  }
+  for (auto& packet : delivery.packets) {
     transport_->Push(id_, std::move(packet));
   }
 }
@@ -92,6 +105,7 @@ void PlayoutReference::Reset() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   if (transport_) {
     packetizer_.emplace(channels_);
+    Deliver({.restart = true});
   }
 }
 

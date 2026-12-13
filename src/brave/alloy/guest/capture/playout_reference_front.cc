@@ -31,14 +31,15 @@ AudioWriteResult PlayoutReferenceFront::Write(const float* interleaved,
   if (ended_) {
     return AudioWriteResult::kEnded;
   }
-  std::vector<MicrophonePacket> packets;
+  PlayoutDelivery delivery;
   const auto result = WritePlayoutPackets(packetizer_, channels_, interleaved,
                                           frames, audible, flags, free_,
-                                          &packets);
-  free_ -= packets.size();
-  if (!packets.empty()) {
+                                          &delivery);
+  free_ -= delivery.packets.size();
+  if (!delivery.packets.empty()) {
     // Posted under the lock, so concurrent writers' packets keep their order.
-    sequence_->PostTask(FROM_HERE, base::BindOnce(deliver_, std::move(packets)));
+    sequence_->PostTask(FROM_HERE,
+                        base::BindOnce(deliver_, std::move(delivery)));
   }
   return result;
 }
@@ -47,6 +48,10 @@ void PlayoutReferenceFront::Reset() {
   base::AutoLock lock(lock_);
   if (!ended_) {
     packetizer_.emplace(channels_);
+    if (sequence_) {
+      sequence_->PostTask(FROM_HERE, base::BindOnce(deliver_, PlayoutDelivery{
+                                                                  .restart = true}));
+    }
   }
 }
 

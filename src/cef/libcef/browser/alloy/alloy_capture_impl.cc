@@ -247,12 +247,11 @@ std::map<uint64_t, RegularPlayoutSink>& RegularPlayoutSinks() {
   return *sinks;
 }
 
-void DeliverToRegularSink(uint64_t serial,
-                          std::vector<capture::MicrophonePacket> packets) {
+void DeliverToRegularSink(uint64_t serial, capture::PlayoutDelivery delivery) {
   CEF_REQUIRE_UIT();
   const auto found = RegularPlayoutSinks().find(serial);
   if (found != RegularPlayoutSinks().end()) {
-    found->second.reference->Deliver(std::move(packets));
+    found->second.reference->Deliver(std::move(delivery));
   }
 }
 

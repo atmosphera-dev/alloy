@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/capture/playout_reference.h"
 
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -17,6 +18,8 @@ class Transport final : public PlayoutReferenceTransport {
   struct Log {
     std::vector<int> registered;
     std::vector<MicrophonePacket> packets;
+    // "packet", "discontinuity" and "restart", in arrival order.
+    std::vector<std::string> events;
     int revoked = 0;
     size_t free = 8;
     base::RepeatingClosure freed;
@@ -27,6 +30,10 @@ class Transport final : public PlayoutReferenceTransport {
   }
   void Push(base::UnguessableToken, MicrophonePacket packet) override {
     log_->packets.push_back(std::move(packet));
+    log_->events.push_back("packet");
+  }
+  void Mark(base::UnguessableToken, bool restart) override {
+    log_->events.push_back(restart ? "restart" : "discontinuity");
   }
   size_t FreeSlots(base::UnguessableToken) const override { return log_->free; }
   void Revoke(base::UnguessableToken) override { ++log_->revoked; }
@@ -105,16 +112,53 @@ TEST(PlayoutReferenceTest, DeliversAFrontsPacketsUntilEnded) {
   ASSERT_TRUE(log.freed);
   log.freed.Run();
   EXPECT_EQ(1, freed);
-  std::vector<MicrophonePacket> packets(2);
-  packets[0].planar_pcm.assign(480, 0.25f);
-  packets[1].planar_pcm.assign(480, 0.5f);
-  reference->Deliver(std::move(packets));
+  PlayoutDelivery delivery;
+  delivery.packets.resize(2);
+  delivery.packets[0].planar_pcm.assign(480, 0.25f);
+  delivery.packets[1].planar_pcm.assign(480, 0.5f);
+  reference->Deliver(std::move(delivery));
   ASSERT_EQ(2u, log.packets.size());
   EXPECT_EQ(0.5f, log.packets[1].planar_pcm[0]);
+  reference->Deliver({.restart = true});
+  PlayoutDelivery after_gap;
+  after_gap.discontinuity = true;
+  after_gap.packets.resize(1);
+  reference->Deliver(std::move(after_gap));
+  EXPECT_EQ((std::vector<std::string>{"packet", "packet", "restart",
+                                      "discontinuity", "packet"}),
+            log.events);
   reference->End();
   EXPECT_EQ(0u, reference->FreeSlots());
-  reference->Deliver(std::vector<MicrophonePacket>(1));
-  EXPECT_EQ(2u, log.packets.size());
+  reference->Deliver({.packets = std::vector<MicrophonePacket>(1)});
+  EXPECT_EQ(3u, log.packets.size());
+}
+
+// v3 section 5, phase 2C: the DISCONTINUITY flag, a write after a dropped
+// one, and Reset() reach the transport as marks, each in its place among
+// the packets.
+TEST(PlayoutReferenceTest, MarksKeepTheirPlaceAmongThePackets) {
+  Transport::Log log;
+  auto reference = PlayoutReference::Create(1, std::make_unique<Transport>(&log));
+  ASSERT_TRUE(reference);
+  std::vector<float> pcm(480, 0.1f);
+  const auto heard = base::TimeTicks() + base::Seconds(5);
+  ASSERT_EQ(AudioWriteResult::kAccepted, reference->Write(pcm.data(), 480, heard, 0));
+  ASSERT_EQ(AudioWriteResult::kAccepted,
+            reference->Write(pcm.data(), 480, heard + base::Milliseconds(50),
+                             PlayoutReference::kDiscontinuity));
+  log.free = 0;
+  ASSERT_EQ(AudioWriteResult::kFull,
+            reference->Write(pcm.data(), 480, heard + base::Milliseconds(60), 0));
+  log.free = 8;
+  ASSERT_EQ(AudioWriteResult::kAccepted,
+            reference->Write(pcm.data(), 480, heard + base::Milliseconds(70), 0));
+  reference->Reset();
+  ASSERT_EQ(AudioWriteResult::kAccepted,
+            reference->Write(pcm.data(), 480, heard, 0));
+  EXPECT_EQ((std::vector<std::string>{"packet", "discontinuity", "packet",
+                                      "discontinuity", "packet", "restart",
+                                      "packet"}),
+            log.events);
 }
 
 }  // namespace

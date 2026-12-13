@@ -102,6 +102,12 @@ void NativeAudioInput::SetMuted(bool muted) {
 }
 void NativeAudioInput::SetOutputDeviceForAec(const std::string& device_id) {}
 
+void NativeAudioInput::SetBeforeCapture(
+    base::RepeatingCallback<void(base::TimeTicks)> before) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  before_capture_ = std::move(before);
+}
+
 MicrophoneIngressResult NativeAudioInput::PushPacket(
     base::span<const float> planar_pcm,
     base::TimeTicks first_sample_time,
@@ -156,6 +162,9 @@ void NativeAudioInput::DrainOne() {
   head_ = (head_ + 1) % ingress_.size();
   if (--queued_ != 0) {
     ScheduleDrain();
+  }
+  if (before_capture_) {
+    before_capture_.Run(time);
   }
   callback_->OnData(bus_.get(), time, 1.0, glitch);
 }

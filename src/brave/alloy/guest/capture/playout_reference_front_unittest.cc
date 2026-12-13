@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/capture/playout_reference_front.h"
 
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -21,9 +22,16 @@ class PlayoutReferenceFrontTest : public testing::Test {
   bool Attach(PlayoutReferenceFront& front) {
     return front.Attach(
         tasks_.GetMainThreadTaskRunner(),
-        base::BindLambdaForTesting([this](std::vector<MicrophonePacket> packets) {
-          for (auto& packet : packets) {
+        base::BindLambdaForTesting([this](PlayoutDelivery delivery) {
+          if (delivery.restart) {
+            events_.push_back("restart");
+          }
+          if (delivery.discontinuity) {
+            events_.push_back("discontinuity");
+          }
+          for (auto& packet : delivery.packets) {
             delivered_.push_back(std::move(packet));
+            events_.push_back("packet");
           }
         }));
   }
@@ -45,6 +53,7 @@ class PlayoutReferenceFrontTest : public testing::Test {
   static constexpr base::TimeTicks kStart = base::TimeTicks() + base::Seconds(2);
   base::test::TaskEnvironment tasks_;
   std::vector<MicrophonePacket> delivered_;
+  std::vector<std::string> events_;
 };
 
 // v3 section 5: only 48 kHz with 1 or 2 channels makes a reference.
@@ -94,6 +103,10 @@ TEST_F(PlayoutReferenceFrontTest, FlagsAndResetFollowTheReferenceRules) {
   EXPECT_EQ(kAccepted, Write(*front, 0, 480));
   tasks_.RunUntilIdle();
   EXPECT_EQ(3u, delivered_.size());
+  // Phase 2C: the marks reach the consumer in their place.
+  EXPECT_EQ((std::vector<std::string>{"packet", "discontinuity", "packet",
+                                      "restart", "packet"}),
+            events_);
 }
 
 // After End writes are ENDED and nothing more is delivered.

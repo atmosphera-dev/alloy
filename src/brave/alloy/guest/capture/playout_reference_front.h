@@ -15,6 +15,7 @@
 #include "base/thread_annotations.h"
 #include "base/time/time.h"
 #include "brave/alloy/guest/capture/audio_packetizer.h"
+#include "brave/alloy/guest/capture/playout_reference.h"
 
 namespace alloy::capture {
 
@@ -28,7 +29,7 @@ namespace alloy::capture {
 class PlayoutReferenceFront
     : public base::RefCountedThreadSafe<PlayoutReferenceFront> {
  public:
-  using Deliver = base::RepeatingCallback<void(std::vector<MicrophonePacket>)>;
+  using Deliver = base::RepeatingCallback<void(PlayoutDelivery)>;
 
   // Null unless |sample_rate| is 48000 and |channels| 1 or 2.
   static scoped_refptr<PlayoutReferenceFront> Create(int sample_rate,
@@ -43,7 +44,8 @@ class PlayoutReferenceFront
                          size_t frames,
                          base::TimeTicks audible,
                          uint32_t flags);
-  // Any thread: frames short of a packet are dropped; a new timeline starts.
+  // Any thread: frames short of a packet are dropped; a new timeline starts
+  // and the consumer gets a restart, in order with the packets.
   void Reset();
   // Once: |deliver| runs on |sequence| with each accepted write's packets.
   // False when a consumer is already attached or the front ended.

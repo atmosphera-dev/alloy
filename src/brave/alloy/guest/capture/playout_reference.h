@@ -28,6 +28,9 @@ class PlayoutReferenceTransport {
   virtual void Register(base::UnguessableToken reference, int channels) = 0;
   virtual void Push(base::UnguessableToken reference,
                     MicrophonePacket packet) = 0;
+  // In order with the packets: a discontinuity before the next packet, or
+  // with |restart| the app's Reset().
+  virtual void Mark(base::UnguessableToken reference, bool restart) = 0;
   // Packets Push takes now.
   virtual size_t FreeSlots(base::UnguessableToken reference) const = 0;
   virtual void Revoke(base::UnguessableToken reference) = 0;
@@ -36,10 +39,19 @@ class PlayoutReferenceTransport {
   virtual void ObserveFreed(base::RepeatingClosure freed) {}
 };
 
+// What reaches a playout reference's consumer, in write order: the app's
+// Reset() (|restart|), a discontinuity before |packets|, then the packets.
+struct PlayoutDelivery {
+  bool restart = false;
+  bool discontinuity = false;
+  std::vector<MicrophonePacket> packets;
+};
+
 // One playout write (v3 section 5): unknown |flags| are INVALID; with
 // kDiscontinuity the timeline starts again (|packetizer| is replaced). The
-// write's whole packets go to |packets| when it fits |free_slots|. Shared by
-// the sequence-bound reference and its any-thread front.
+// write's whole packets go to |delivery| when it fits |free_slots|, after a
+// discontinuity when the write had the flag or follows a dropped write.
+// Shared by the sequence-bound reference and its any-thread front.
 AudioWriteResult WritePlayoutPackets(std::optional<AudioPacketizer>& packetizer,
                                      int channels,
                                      const float* interleaved,
@@ -47,7 +59,7 @@ AudioWriteResult WritePlayoutPackets(std::optional<AudioPacketizer>& packetizer,
                                      base::TimeTicks audible,
                                      uint32_t flags,
                                      size_t free_slots,
-                                     std::vector<MicrophonePacket>* packets);
+                                     PlayoutDelivery* delivery);
 
 // The app's playout reference (v3 section 5): one per output device, shared
 // by any number of bindings. Writes are the app's interleaved float32 PCM
@@ -72,12 +84,13 @@ class PlayoutReference : public base::RefCounted<PlayoutReference> {
                          size_t frames,
                          base::TimeTicks audible,
                          uint32_t flags);
-  // The output device changed: frames short of a packet are dropped and the
-  // next write starts a new timeline.
+  // The output device changed: frames short of a packet are dropped, the
+  // next write starts a new timeline and the inputs' echo cancellers
+  // restart (a restart mark).
   void Reset();
-  // Packets an any-thread front (PlayoutReferenceFront) already cut from
-  // the app's writes; dropped once ended.
-  void Deliver(std::vector<MicrophonePacket> packets);
+  // What an any-thread front (PlayoutReferenceFront) already cut from the
+  // app's writes and resets; dropped once ended.
+  void Deliver(PlayoutDelivery delivery);
   // Packets the transport takes now (0 once ended), and the transport's
   // freed slots (PlayoutReferenceTransport::ObserveFreed).
   size_t FreeSlots() const;

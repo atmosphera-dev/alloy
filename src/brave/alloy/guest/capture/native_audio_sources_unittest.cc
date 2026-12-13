@@ -2,11 +2,17 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/capture/native_audio_sources.h"
 
+#include <algorithm>
 #include <array>
+#include <memory>
+#include <string>
 #include <vector>
 
+#include "base/check.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
+#include "base/memory/raw_ptr.h"
+#include "base/memory/raw_ref.h"
 #include "base/test/bind.h"
 #include "base/test/task_environment.h"
 #include "base/unguessable_token.h"
@@ -190,43 +196,201 @@ TEST(NativeAudioSourcesTest, MuteIsPushedAndKeptForALaterStream) {
 }
 
 // v3 section 5: the app's playout reference reaches the inputs set to it,
-// with the delay until it is heard.
+// each packet with the time it is heard, and its marks in their place.
 TEST(NativeAudioSourcesTest, PlayoutReferenceReachesItsListeners) {
-  base::test::SingleThreadTaskEnvironment tasks{
-      base::test::TaskEnvironment::TimeSource::MOCK_TIME};
   NativeAudioSources sources;
   const auto reference = base::UnguessableToken::Create().ToString();
   EXPECT_FALSE(sources.RegisterReference("speaker", 1));
   EXPECT_FALSE(sources.RegisterReference(reference, 3));
   ASSERT_TRUE(sources.RegisterReference(reference, 2));
-  int heard = 0;
-  base::TimeDelta delay;
+  std::vector<std::string> events;
+  base::TimeTicks audible;
   float right = 0;
   auto listener = sources.ListenToReference(
-      reference, base::BindLambdaForTesting(
-                     [&](const media::AudioBus& bus, int rate, base::TimeDelta d) {
-                       ++heard;
-                       EXPECT_EQ(48000, rate);
-                       EXPECT_EQ(2, bus.channels());
-                       EXPECT_EQ(480, bus.frames());
-                       right = bus.channel(1)[0];
-                       delay = d;
-                     }));
+      reference,
+      {base::BindLambdaForTesting(
+           [&](const media::AudioBus& bus, base::TimeTicks heard) {
+             events.push_back("packet");
+             EXPECT_EQ(2, bus.channels());
+             EXPECT_EQ(480, bus.frames());
+             right = bus.channel(1)[0];
+             audible = heard;
+           }),
+       base::BindLambdaForTesting([&](bool restart) {
+         events.push_back(restart ? "restart" : "discontinuity");
+       })});
   std::vector<float> pcm(960, 0.25f);
   pcm[480] = 0.5f;
+  const auto heard = base::TimeTicks() + base::Seconds(3);
   EXPECT_FALSE(sources.PushReference(reference, base::span(pcm).first(480u),
-                                     base::TimeTicks::Now()));
-  ASSERT_TRUE(sources.PushReference(
-      reference, pcm, base::TimeTicks::Now() + base::Milliseconds(30)));
-  EXPECT_EQ(1, heard);
-  EXPECT_EQ(base::Milliseconds(30), delay);
+                                     heard));
+  ASSERT_TRUE(sources.MarkReference(reference, false));
+  ASSERT_TRUE(sources.PushReference(reference, pcm, heard));
+  ASSERT_TRUE(sources.MarkReference(reference, true));
+  EXPECT_EQ((std::vector<std::string>{"discontinuity", "packet", "restart"}),
+            events);
+  EXPECT_EQ(heard, audible);
   EXPECT_EQ(0.5f, right);
   sources.RevokeReference(reference);
-  EXPECT_FALSE(sources.PushReference(reference, pcm, base::TimeTicks::Now()));
+  EXPECT_FALSE(sources.PushReference(reference, pcm, heard));
+  EXPECT_FALSE(sources.MarkReference(reference, false));
 }
+
+// v3 section 5, rule 5: the delay comes from the two timestamps alone.
+TEST(NativeAudioSourcesTest, EchoReferenceDelayIsCaptureMinusAudible) {
+  const auto audible = base::TimeTicks() + base::Seconds(7);
+  EXPECT_EQ(base::Milliseconds(40),
+            EchoReferenceDelay(audible + base::Milliseconds(40), audible));
+  EXPECT_EQ(base::TimeDelta(), EchoReferenceDelay(audible, audible));
+  EXPECT_EQ(base::Milliseconds(-3),
+            EchoReferenceDelay(audible - base::Milliseconds(3), audible));
+}
+
+std::unique_ptr<media::AudioBus> MonoPacket(float value) {
+  auto bus = media::AudioBus::Create(1, 480);
+  std::ranges::fill(bus->channel(0), value);
+  return bus;
+}
+
+// Phase 2C: each packet is released just before the first capture block at
+// or after its audible time, with that block's delay, in order.
+TEST(NativeAudioSourcesTest, AlignerPairsPacketsWithTheirCaptureBlock) {
+  EchoReferenceAligner aligner(8);
+  const auto t0 = base::TimeTicks() + base::Seconds(1);
+  const auto ms = [](int n) { return base::Milliseconds(n); };
+  ASSERT_TRUE(aligner.Add(MonoPacket(1), t0));
+  ASSERT_TRUE(aligner.Add(MonoPacket(2), t0 + ms(10)));
+  ASSERT_TRUE(aligner.Add(MonoPacket(3), t0 + ms(20)));
+  EXPECT_TRUE(aligner.Release(t0 - ms(5)).packets.empty());
+  auto first = aligner.Release(t0 + ms(12));
+  ASSERT_EQ(2u, first.packets.size());
+  EXPECT_FALSE(first.restart);
+  EXPECT_EQ(1.0f, first.packets[0].bus->channel(0)[0]);
+  EXPECT_EQ(ms(12), first.packets[0].delay);
+  EXPECT_EQ(ms(2), first.packets[1].delay);
+  auto second = aligner.Release(t0 + ms(22));
+  ASSERT_EQ(1u, second.packets.size());
+  EXPECT_EQ(3.0f, second.packets[0].bus->channel(0)[0]);
+  EXPECT_EQ(ms(2), second.packets[0].delay);
+  EXPECT_EQ(0u, aligner.waiting());
+}
+
+// A packet whose capture block already went is late: dropped, counted and
+// never paired with a later block.
+TEST(NativeAudioSourcesTest, AlignerDropsLatePackets) {
+  EchoReferenceAligner aligner(8);
+  const auto t0 = base::TimeTicks() + base::Seconds(1);
+  const auto ms = [](int n) { return base::Milliseconds(n); };
+  EXPECT_TRUE(aligner.Release(t0 + ms(30)).packets.empty());
+  EXPECT_FALSE(aligner.Add(MonoPacket(1), t0 + ms(20)));
+  EXPECT_FALSE(aligner.Add(MonoPacket(2), t0 + ms(30)));
+  EXPECT_TRUE(aligner.Add(MonoPacket(3), t0 + ms(31)));
+  EXPECT_EQ(2u, aligner.late());
+  auto next = aligner.Release(t0 + ms(40));
+  ASSERT_EQ(1u, next.packets.size());
+  EXPECT_EQ(3.0f, next.packets[0].bus->channel(0)[0]);
+}
+
+// A discontinuity marks the next packet; waiting packets of the old timeline
+// at or after the new one's time are superseded. Reset() drops what waits
+// and restarts the canceller before anything else is released.
+TEST(NativeAudioSourcesTest, AlignerKeepsDiscontinuityAndRestartInOrder) {
+  EchoReferenceAligner aligner(8);
+  const auto t0 = base::TimeTicks() + base::Seconds(1);
+  const auto ms = [](int n) { return base::Milliseconds(n); };
+  ASSERT_TRUE(aligner.Add(MonoPacket(1), t0));
+  ASSERT_TRUE(aligner.Add(MonoPacket(2), t0 + ms(10)));
+  ASSERT_TRUE(aligner.Add(MonoPacket(3), t0 + ms(20)));
+  aligner.Discontinuity();
+  ASSERT_TRUE(aligner.Add(MonoPacket(4), t0 + ms(10)));
+  EXPECT_EQ(2u, aligner.superseded());
+  auto released = aligner.Release(t0 + ms(15));
+  ASSERT_EQ(2u, released.packets.size());
+  EXPECT_FALSE(released.packets[0].discontinuity);
+  EXPECT_TRUE(released.packets[1].discontinuity);
+  EXPECT_EQ(4.0f, released.packets[1].bus->channel(0)[0]);
+
+  ASSERT_TRUE(aligner.Add(MonoPacket(5), t0 + ms(25)));
+  aligner.Restart();
+  EXPECT_EQ(1u, aligner.cleared());
+  ASSERT_TRUE(aligner.Add(MonoPacket(6), t0 + ms(30)));
+  auto restarted = aligner.Release(t0 + ms(35));
+  EXPECT_TRUE(restarted.restart);
+  ASSERT_EQ(1u, restarted.packets.size());
+  EXPECT_EQ(6.0f, restarted.packets[0].bus->channel(0)[0]);
+  EXPECT_FALSE(aligner.Release(t0 + ms(45)).restart);
+}
+
+// Without capture the queue is bounded: the oldest packet goes, counted, and
+// the next one follows a discontinuity.
+TEST(NativeAudioSourcesTest, AlignerQueueIsBounded) {
+  EchoReferenceAligner aligner(2);
+  const auto t0 = base::TimeTicks() + base::Seconds(1);
+  const auto ms = [](int n) { return base::Milliseconds(n); };
+  ASSERT_TRUE(aligner.Add(MonoPacket(1), t0));
+  ASSERT_TRUE(aligner.Add(MonoPacket(2), t0 + ms(10)));
+  ASSERT_TRUE(aligner.Add(MonoPacket(3), t0 + ms(20)));
+  EXPECT_EQ(1u, aligner.overflowed());
+  auto released = aligner.Release(t0 + ms(20));
+  ASSERT_EQ(2u, released.packets.size());
+  EXPECT_TRUE(released.packets[0].discontinuity);
+  EXPECT_EQ(2.0f, released.packets[0].bus->channel(0)[0]);
+}
+
+// Drives one registered endpoint's open stream, so the switch sees capture.
+class CapturedEndpoint {
+ public:
+  CapturedEndpoint(NativeAudioSources& sources, const std::string& endpoint)
+      : sources_(sources), endpoint_(endpoint) {
+    stream_ = sources.OpenStream(endpoint, sources.Parameters(endpoint),
+                                 base::BindOnce(&DeleteStream));
+    CHECK(stream_);
+    CHECK(stream_->Open() == media::AudioInputStream::OpenOutcome::kSuccess);
+    stream_->Start(&receiver_);
+  }
+  ~CapturedEndpoint() {
+    stream_->Stop();
+    stream_->Close();
+  }
+  void Capture(base::TimeTicks time) {
+    const std::array<float, 480> pcm{};
+    CHECK(sources_->Push(endpoint_, pcm, time, {}) ==
+          MicrophoneIngressResult::kAccepted);
+    tasks_.RunUntilIdle();
+  }
+  base::TimeTicks last_time() const { return receiver_.last_time; }
+
+ private:
+  base::test::SingleThreadTaskEnvironment tasks_;
+  raw_ref<NativeAudioSources> sources_;
+  std::string endpoint_;
+  Receiver receiver_;
+  raw_ptr<media::AudioInputStream> stream_;
+};
+
+// What the switch hands the echo canceller, in order.
+struct SinkLog {
+  EchoReferenceSwitch::AppSink Sink() {
+    return {base::BindLambdaForTesting(
+                [this](const media::AudioBus& bus, int rate,
+                       base::TimeDelta delay) {
+                  EXPECT_EQ(48000, rate);
+                  events.push_back("data");
+                  delays.push_back(delay);
+                  values.push_back(bus.channel(0)[0]);
+                }),
+            base::BindLambdaForTesting([this](bool restart) {
+              events.push_back(restart ? "restart" : "discontinuity");
+            })};
+  }
+  std::vector<std::string> events;
+  std::vector<base::TimeDelta> delays;
+  std::vector<float> values;
+};
 
 // The echo reference switch: native until the app sets a reference, then
 // the app's, and back when it is cleared or revoked, also while listening.
+// The app's packets reach the canceller paired with capture blocks.
 TEST(NativeAudioSourcesTest, EchoReferenceSwitchesWhileListening) {
   NativeAudioSources sources;
   const auto endpoint = base::UnguessableToken::Create().ToString();
@@ -234,38 +398,89 @@ TEST(NativeAudioSourcesTest, EchoReferenceSwitchesWhileListening) {
   ASSERT_TRUE(sources.Register(endpoint, 1, kMinAudioCapacity));
   ASSERT_TRUE(sources.RegisterReference(reference, 1));
   EXPECT_FALSE(sources.SetInputReference(endpoint, "missing"));
+  CapturedEndpoint capture(sources, endpoint);
   int native_starts = 0;
   int native_stops = 0;
   EchoReferenceSwitch echo(
       sources.GetWeakPtr(), endpoint,
       {base::BindLambdaForTesting([&] { return ++native_starts > 0; }),
        base::BindLambdaForTesting([&] { ++native_stops; })});
-  int heard = 0;
-  ASSERT_TRUE(echo.Start(base::BindLambdaForTesting(
-      [&](const media::AudioBus&, int, base::TimeDelta) { ++heard; })));
+  SinkLog log;
+  ASSERT_TRUE(echo.Start(log.Sink()));
   EXPECT_EQ(1, native_starts);
   EXPECT_TRUE(echo.app_reference().empty());
   const std::vector<float> pcm(480, 0.1f);
-  ASSERT_TRUE(sources.PushReference(reference, pcm, base::TimeTicks::Now()));
-  EXPECT_EQ(0, heard);
+  const auto t0 = base::TimeTicks() + base::Seconds(1);
+  const auto ms = [](int n) { return base::Milliseconds(n); };
+  ASSERT_TRUE(sources.PushReference(reference, pcm, t0));
+  capture.Capture(t0 + ms(5));
+  EXPECT_TRUE(log.events.empty());
 
   ASSERT_TRUE(sources.SetInputReference(endpoint, reference));
   EXPECT_EQ(1, native_stops);
   EXPECT_EQ(reference, echo.app_reference());
-  ASSERT_TRUE(sources.PushReference(reference, pcm, base::TimeTicks::Now()));
-  EXPECT_EQ(1, heard);
+  ASSERT_TRUE(sources.PushReference(reference, pcm, t0 + ms(10)));
+  EXPECT_TRUE(log.events.empty());  // Not before its capture block.
+  capture.Capture(t0 + ms(15));
+  EXPECT_EQ((std::vector<std::string>{"discontinuity", "data"}), log.events);
+  EXPECT_EQ(std::vector{ms(5)}, log.delays);
+  EXPECT_EQ(t0 + ms(15), capture.last_time());
 
   ASSERT_TRUE(sources.SetInputReference(endpoint, ""));
   EXPECT_EQ(2, native_starts);
   EXPECT_TRUE(echo.app_reference().empty());
-  ASSERT_TRUE(sources.PushReference(reference, pcm, base::TimeTicks::Now()));
-  EXPECT_EQ(1, heard);
+  ASSERT_TRUE(sources.PushReference(reference, pcm, t0 + ms(20)));
+  capture.Capture(t0 + ms(25));
+  EXPECT_EQ(2u, log.events.size());
 
   ASSERT_TRUE(sources.SetInputReference(endpoint, reference));
   sources.RevokeReference(reference);
   EXPECT_EQ(3, native_starts);
   echo.Stop();
   EXPECT_EQ(3, native_stops);
+}
+
+// Phase 2C: the canceller gets the app's packets paired with each capture
+// block (delay = capture - audible), a late packet never, and Reset() and
+// DISCONTINUITY in their place.
+TEST(NativeAudioSourcesTest, EchoReferencePairsWithCaptureBlocks) {
+  NativeAudioSources sources;
+  const auto endpoint = base::UnguessableToken::Create().ToString();
+  const auto reference = base::UnguessableToken::Create().ToString();
+  ASSERT_TRUE(sources.Register(endpoint, 1, kMinAudioCapacity));
+  ASSERT_TRUE(sources.RegisterReference(reference, 1));
+  ASSERT_TRUE(sources.SetInputReference(endpoint, reference));
+  CapturedEndpoint capture(sources, endpoint);
+  EchoReferenceSwitch echo(sources.GetWeakPtr(), endpoint,
+                           {base::BindRepeating([] { return true; }),
+                            base::DoNothing()});
+  SinkLog log;
+  ASSERT_TRUE(echo.Start(log.Sink()));
+  const auto t0 = base::TimeTicks() + base::Seconds(1);
+  const auto ms = [](int n) { return base::Milliseconds(n); };
+  const auto push = [&](float value, base::TimeTicks audible) {
+    const std::vector<float> pcm(480, value);
+    ASSERT_TRUE(sources.PushReference(reference, pcm, audible));
+  };
+  push(1, t0);
+  push(2, t0 + ms(10));
+  capture.Capture(t0 + ms(10));
+  push(3, t0 + ms(5));  // Its block (t0 + 10 ms) went: late.
+  push(4, t0 + ms(20));
+  ASSERT_TRUE(sources.MarkReference(reference, false));
+  push(5, t0 + ms(30));
+  capture.Capture(t0 + ms(30));
+  ASSERT_TRUE(sources.MarkReference(reference, true));
+  push(6, t0 + ms(40));
+  capture.Capture(t0 + ms(45));
+  EXPECT_EQ((std::vector<std::string>{"discontinuity", "data", "data", "data",
+                                      "discontinuity", "data", "restart",
+                                      "data"}),
+            log.events);
+  EXPECT_EQ((std::vector<float>{1, 2, 4, 5, 6}), log.values);
+  EXPECT_EQ((std::vector{ms(10), ms(0), ms(10), ms(0), ms(5)}), log.delays);
+  ASSERT_TRUE(echo.aligner());
+  EXPECT_EQ(1u, echo.aligner()->late());
 }
 
 // A reference set before the stream listens is the one it starts with.
@@ -281,7 +496,7 @@ TEST(NativeAudioSourcesTest, EchoReferenceSetBeforeListeningIsUsed) {
       sources.GetWeakPtr(), endpoint,
       {base::BindLambdaForTesting([&] { return ++native_starts > 0; }),
        base::DoNothing()});
-  ASSERT_TRUE(echo.Start(base::DoNothing()));
+  ASSERT_TRUE(echo.Start({}));
   EXPECT_EQ(0, native_starts);
   EXPECT_EQ(reference, echo.app_reference());
 }

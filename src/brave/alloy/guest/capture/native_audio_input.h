@@ -75,6 +75,10 @@ class NativeAudioInput final : public media::AudioInputStream {
       base::RepeatingCallback<void(bool)> callback) override;
   void SetOutputDeviceForAec(const std::string& device_id) override;
   void SetMuted(bool muted);
+  // Runs with each packet's capture time just before the packet goes to the
+  // stream's callback, so its echo reference can be paired with it first
+  // (v3 section 5).
+  void SetBeforeCapture(base::RepeatingCallback<void(base::TimeTicks)> before);
 
   MicrophoneIngressResult PushPacket(base::span<const float> planar_pcm,
                                     base::TimeTicks first_sample_time,
@@ -105,6 +109,7 @@ class NativeAudioInput final : public media::AudioInputStream {
   bool revoked_ = false;
   bool muted_ = false;
   base::RepeatingCallbackList<void(bool)> mute_callbacks_;
+  base::RepeatingCallback<void(base::TimeTicks)> before_capture_;
   base::WeakPtrFactory<NativeAudioInput> weak_factory_{this};
 };
 

@@ -276,6 +276,12 @@ class AudioServicePlayoutReferenceTransport final
             false));
   }
 
+  void Mark(base::UnguessableToken reference, bool restart) override {
+    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+    // Ordered with the packets on the same AudioService pipe.
+    content::GetAudioService().MarkAlloyPlayoutReference(reference, restart);
+  }
+
   size_t FreeSlots(base::UnguessableToken) const override {
     return in_flight_ < kDefaultAudioCapacity ? kDefaultAudioCapacity - in_flight_
                                               : 0;

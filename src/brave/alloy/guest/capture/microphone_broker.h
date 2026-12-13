@@ -37,6 +37,10 @@ struct MicrophonePacket {
   unsigned int gap_count = 0;
 };
 
+// Decision (e): a stream that closed without a page reason ends its document;
+// only a lost AudioService pipe is a device error.
+CaptureStopReason MicrophoneRecordingEndReason(MicrophoneRecordingEnd end);
+
 // Internal, sequence-affine sink. A regular provider calls it on browser UI;
 // a remote adapter delivers on the same sequence. A packet owns its samples
 // whether it is accepted or rejected. No producer can address a successor.
@@ -74,7 +78,7 @@ class MicrophoneTransport {
  public:
   struct RecordingEvents {
     base::OnceClosure started;
-    base::OnceClosure ended;
+    base::OnceCallback<void(MicrophoneRecordingEnd)> ended;
   };
 
   virtual ~MicrophoneTransport() = default;
@@ -127,6 +131,10 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
   // Prepare only this endpoint. An intentional stop must not consume its
   // ticket until the recording ends (or another retirement wins).
   void RecordStop(Endpoint endpoint, CaptureStopReason reason);
+  // The UI request for this endpoint was released. A page reason is recorded
+  // and the stream end retires the ticket. Without one, the renderer side is
+  // gone: retire now as a document end (decision e).
+  void ReleaseEndpoint(Endpoint endpoint, CaptureStopReason reason);
   void Close();
 
  private:
@@ -155,7 +163,7 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
   Session* FindLiveSession(Endpoint endpoint);
   void OnConsent(Endpoint endpoint, bool allowed);
   void OnRegistered(Endpoint endpoint, bool registered);
-  void OnRecordingEnded(Endpoint endpoint);
+  void OnRecordingEnded(Endpoint endpoint, MicrophoneRecordingEnd end);
   void OnProviderFault(Endpoint endpoint);
   bool OnSamples(Endpoint endpoint, MicrophonePacket packet);
   void End(Endpoint endpoint);

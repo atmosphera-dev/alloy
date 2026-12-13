@@ -33,7 +33,10 @@ class Utility final : public MicrophoneTransport {
     gaps.push_back(gap);
     return true;
   }
-  void Revoke(Endpoint) override { ++revokes; delivery.End(); }
+  void Revoke(Endpoint) override {
+    ++revokes;
+    delivery.End(MicrophoneRecordingEnd::kStreamClosed);
+  }
   MicrophoneIngressAccounting Accounting(Endpoint) const override {
     return delivery.Accounting();
   }

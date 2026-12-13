@@ -36,8 +36,10 @@ class AudioServiceMicrophoneTransport final
 
  public:
   AudioServiceMicrophoneTransport() {
+    // The utility drops this observer only after reporting the end, so a
+    // disconnect without that report means the AudioService was lost.
     observers_.set_disconnect_handler(base::BindRepeating(
-        &AudioServiceMicrophoneTransport::OnRecordingEnded,
+        &AudioServiceMicrophoneTransport::OnServiceLost,
         base::Unretained(this)));
   }
   ~AudioServiceMicrophoneTransport() override { DCHECK(endpoints_.empty()); }
@@ -87,10 +89,11 @@ class AudioServiceMicrophoneTransport final
     content::GetAudioService().PushAlloyInput(
         endpoint, std::move(packet.planar_pcm), packet.first_sample,
         gap.duration, gap.count,
-        mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+        mojo::WrapCallbackWithDropHandler(
             base::BindOnce(&AudioServiceMicrophoneTransport::OnPushed,
                            weak_factory_.GetWeakPtr(), endpoint),
-            IngressResult::ENDED));
+            base::BindOnce(&AudioServiceMicrophoneTransport::OnPushDropped,
+                           weak_factory_.GetWeakPtr(), endpoint)));
     // Accepted for sending, not a synchronous delivery acknowledgement.
     return true;
   }
@@ -122,13 +125,17 @@ class AudioServiceMicrophoneTransport final
   }
 
   void OnRecordingEnded() override {
-    End(observers_.current_context());
+    End(observers_.current_context(), MicrophoneRecordingEnd::kStreamClosed);
   }
 
-  void End(Endpoint endpoint) {
+  void OnServiceLost() {
+    End(observers_.current_context(), MicrophoneRecordingEnd::kServiceLost);
+  }
+
+  void End(Endpoint endpoint, MicrophoneRecordingEnd end) {
     const auto found = endpoints_.find(endpoint);
     if (found != endpoints_.end()) {
-      found->second.delivery.End();
+      found->second.delivery.End(end);
     }
   }
 
@@ -157,11 +164,22 @@ class AudioServiceMicrophoneTransport final
     auto& state = found->second;
     state.stage = Stage::kReady;
     if (result == IngressResult::ENDED) {
+      // The live utility no longer has this endpoint: its stream closed.
       state.delivery.Finish(true);  // The outstanding result was observed.
-      End(endpoint);
+      End(endpoint, MicrophoneRecordingEnd::kStreamClosed);
       return;
     }
     state.delivery.Finish(result == IngressResult::ACCEPTED);
+  }
+
+  // The AudioService pipe closed with this push outstanding.
+  void OnPushDropped(Endpoint endpoint) {
+    const auto found = endpoints_.find(endpoint);
+    if (found != endpoints_.end()) {
+      found->second.stage = Stage::kReady;
+      found->second.delivery.Finish(true);
+      End(endpoint, MicrophoneRecordingEnd::kServiceLost);
+    }
   }
 
   std::map<Endpoint, State> endpoints_;

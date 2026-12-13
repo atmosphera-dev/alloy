@@ -38,6 +38,13 @@ enum class CameraEndReason {
 
 enum class CameraRequestOutcome { kAdmitted, kDenied, kCancelled, kFailed };
 
+// How a renderer-side stop ends a camera stream. Without a page reason the
+// renderer side went away (crash, kill, lost pipe), so its document ended.
+// A page stop before the stream is live abandons the pending start.
+CameraEndReason CameraEndForPageStop(CaptureStopReason reason, bool live);
+// The same for a request that is still waiting for consent.
+CameraEndReason CameraRequestCancelForPageStop(CaptureStopReason reason);
+
 struct CameraStreamInfo {
   guest::Owner owner;
   std::string device;

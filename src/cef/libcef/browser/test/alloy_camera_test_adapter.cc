@@ -90,6 +90,9 @@ class NumberedCamera final : public CameraProvider {
     if (action == "VERIFY") {
       return Verify();
     }
+    if (action == "ENDED") {
+      return endings_.size() == 1;
+    }
     if (!stream_ || !view_) {
       return false;
     }

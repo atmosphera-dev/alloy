@@ -10,18 +10,22 @@
 #include "include/cef_app.h"
 #include "include/cef_client.h"
 #include "include/cef_load_handler.h"
+#include "include/cef_request_handler.h"
+#include "include/cef_task.h"
 
 namespace {
 
 using Bind = bool (*)(int, const char*);
 using BindMic = bool (*)(int, bool);
 using Control = bool (*)(int, const char*);
+using Ended = int (*)(int);
 
 class Client final : public CefClient,
                      public CefLifeSpanHandler,
                      public CefDisplayHandler,
                      public CefLoadHandler,
                      public CefRenderHandler,
+                     public CefRequestHandler,
                      public CefPermissionHandler {
  public:
   Client(std::string url, std::string mode)
@@ -32,6 +36,20 @@ class Client final : public CefClient,
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
   CefRefPtr<CefPermissionHandler> GetPermissionHandler() override { return this; }
+  CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+
+  // The runner killed the renderer during capture. Wait (bounded) until both
+  // providers have ended their streams, then verify and close.
+  void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser,
+                                 TerminationStatus, int,
+                                 const CefString&) override {
+    if (mode_ != "lifetime-renderer-kill" || renderer_killed_) {
+      return;
+    }
+    renderer_killed_ = true;
+    std::cout << "ALLOY_CAMERA_RENDERER_TERMINATED" << std::endl;
+    AwaitEnds(browser, 200);
+  }
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     if (mode_ != "unbound" && mode_ != "display-unbound") {
@@ -123,13 +141,43 @@ class Client final : public CefClient,
   void OnBeforeClose(CefRefPtr<CefBrowser>) override { CefQuitMessageLoop(); }
   bool passed() const { return passed_; }
 
+  void AwaitEnds(CefRefPtr<CefBrowser> browser, int attempts) {
+    const auto mic_ended = reinterpret_cast<Ended>(
+        dlsym(RTLD_DEFAULT, "alloy_test_numbered_microphone_ends"));
+    const bool ended = control_ && mic_ended &&
+                       control_(browser->GetIdentifier(), "ENDED") &&
+                       mic_ended(browser->GetIdentifier()) == 1;
+    if (ended || attempts == 0) {
+      passed_ = ended && !cef_called_ &&
+                control_(browser->GetIdentifier(), "VERIFY");
+      browser->GetHost()->CloseBrowser(true);
+      return;
+    }
+    CefPostDelayedTask(TID_UI, new AwaitTask(this, browser, attempts - 1), 50);
+  }
+
  private:
   const std::string url_;
   const std::string mode_;
   Control control_ = nullptr;
   bool cef_called_ = false;
   bool passed_ = false;
+  bool renderer_killed_ = false;
   IMPLEMENT_REFCOUNTING(Client);
+
+  class AwaitTask final : public CefTask {
+   public:
+    AwaitTask(CefRefPtr<Client> client, CefRefPtr<CefBrowser> browser,
+              int attempts)
+        : client_(client), browser_(browser), attempts_(attempts) {}
+    void Execute() override { client_->AwaitEnds(browser_, attempts_); }
+
+   private:
+    const CefRefPtr<Client> client_;
+    const CefRefPtr<CefBrowser> browser_;
+    const int attempts_;
+    IMPLEMENT_REFCOUNTING(AwaitTask);
+  };
 };
 
 }  // namespace

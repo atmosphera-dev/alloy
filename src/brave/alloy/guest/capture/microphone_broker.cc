@@ -10,6 +10,12 @@
 
 namespace alloy::capture {
 
+CaptureStopReason MicrophoneRecordingEndReason(MicrophoneRecordingEnd end) {
+  return end == MicrophoneRecordingEnd::kServiceLost
+             ? CaptureStopReason::kDeviceError
+             : CaptureStopReason::kDocumentEnded;
+}
+
 MicrophoneBroker::MicrophoneBroker(
     std::shared_ptr<CaptureViewOwner> owner,
     std::unique_ptr<MicrophoneTransport> transport)
@@ -228,8 +234,18 @@ void MicrophoneBroker::RecordStop(Endpoint endpoint, CaptureStopReason reason) {
   }
 }
 
-void MicrophoneBroker::OnRecordingEnded(Endpoint endpoint) {
-  RecordStop(endpoint, CaptureStopReason::kDeviceError);
+void MicrophoneBroker::ReleaseEndpoint(Endpoint endpoint,
+                                       CaptureStopReason reason) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  RecordStop(endpoint, ResolvePageStopReason(reason));
+  if (reason == CaptureStopReason::kUnspecified) {
+    Stop(endpoint);
+  }
+}
+
+void MicrophoneBroker::OnRecordingEnded(Endpoint endpoint,
+                                        MicrophoneRecordingEnd end) {
+  RecordStop(endpoint, MicrophoneRecordingEndReason(end));
   Stop(endpoint);
 }
 

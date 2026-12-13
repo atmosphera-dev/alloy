@@ -90,9 +90,11 @@ class Transport final : public MicrophoneTransport {
     std::move(event).Run();
   }
 
-  void EndRecording(Endpoint endpoint) {
+  void EndRecording(Endpoint endpoint,
+                    MicrophoneRecordingEnd end =
+                        MicrophoneRecordingEnd::kServiceLost) {
     auto event = std::move(recording.at(endpoint).ended);
-    std::move(event).Run();
+    std::move(event).Run(end);
   }
 
   bool delay_registration = false;
@@ -173,6 +175,70 @@ TEST_F(MicrophoneBrokerTest, RecordingEndUsesFirstReasonOrDeviceError) {
     EXPECT_EQ(reason, provider->end_reasons.back());
   }
   EXPECT_EQ(reasons, provider->end_reasons);
+}
+
+TEST(MicrophoneRecordingEndTest, OnlyALostServiceIsADeviceError) {
+  EXPECT_EQ(CaptureStopReason::kDeviceError,
+            MicrophoneRecordingEndReason(MicrophoneRecordingEnd::kServiceLost));
+  EXPECT_EQ(CaptureStopReason::kDocumentEnded,
+            MicrophoneRecordingEndReason(MicrophoneRecordingEnd::kStreamClosed));
+  EXPECT_EQ(CaptureStopReason::kDocumentEnded,
+            ResolvePageStopReason(CaptureStopReason::kUnspecified));
+  for (auto reason : {CaptureStopReason::kTrackStopped,
+                      CaptureStopReason::kDocumentEnded,
+                      CaptureStopReason::kDeviceError,
+                      CaptureStopReason::kViewClosed}) {
+    EXPECT_EQ(reason, ResolvePageStopReason(reason));
+  }
+}
+
+// Decision (e): the renderer's input stream closed without a page reason, so
+// the renderer side went away. That is a document end, not a device error.
+TEST_F(MicrophoneBrokerTest, StreamClosedWithoutPageReasonEndsDocument) {
+  Bind();
+  Receipt receipt;
+  Request(document, &receipt);
+  std::move(provider->consent).Run(true);
+  ASSERT_TRUE(receipt && receipt->first == Result::kAllowed);
+  transport->StartRecording(receipt->second);
+  transport->EndRecording(receipt->second, MicrophoneRecordingEnd::kStreamClosed);
+  broker->ReleaseEndpoint(receipt->second, CaptureStopReason::kTrackStopped);
+  EXPECT_EQ(std::vector{CaptureStopReason::kDocumentEnded},
+            provider->end_reasons);
+}
+
+// Decision (e): the UI request was torn down without a page reason (a killed
+// renderer). The session ends at once as a document end; a later stream or
+// service end doesn't add a second ending.
+TEST_F(MicrophoneBrokerTest, ReleaseWithoutPageReasonEndsDocumentAtOnce) {
+  Bind();
+  Receipt receipt;
+  Request(document, &receipt);
+  std::move(provider->consent).Run(true);
+  ASSERT_TRUE(receipt && receipt->first == Result::kAllowed);
+  transport->StartRecording(receipt->second);
+  auto ended = std::move(transport->recording.at(receipt->second).ended);
+  broker->ReleaseEndpoint(receipt->second, CaptureStopReason::kUnspecified);
+  EXPECT_EQ(std::vector{receipt->second}, transport->revoked);
+  std::move(ended).Run(MicrophoneRecordingEnd::kServiceLost);
+  EXPECT_EQ(std::vector{CaptureStopReason::kDocumentEnded},
+            provider->end_reasons);
+}
+
+// A page reason is recorded first; the ticket retires when the stream ends.
+TEST_F(MicrophoneBrokerTest, ReleaseWithPageReasonWaitsForStreamEnd) {
+  Bind();
+  Receipt receipt;
+  Request(document, &receipt);
+  std::move(provider->consent).Run(true);
+  ASSERT_TRUE(receipt && receipt->first == Result::kAllowed);
+  transport->StartRecording(receipt->second);
+  broker->ReleaseEndpoint(receipt->second, CaptureStopReason::kTrackStopped);
+  EXPECT_TRUE(provider->end_reasons.empty());
+  EXPECT_TRUE(transport->revoked.empty());
+  transport->EndRecording(receipt->second, MicrophoneRecordingEnd::kServiceLost);
+  EXPECT_EQ(std::vector{CaptureStopReason::kTrackStopped},
+            provider->end_reasons);
 }
 
 TEST_F(MicrophoneBrokerTest, ViewCloseEndsLiveSessionOnceWithViewClosed) {

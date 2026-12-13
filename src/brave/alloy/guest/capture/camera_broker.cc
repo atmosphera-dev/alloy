@@ -8,6 +8,7 @@
 #include "base/check.h"
 #include "base/functional/bind.h"
 #include "base/location.h"
+#include "base/notreached.h"
 #include "base/task/bind_post_task.h"
 #include "base/task/sequenced_task_runner.h"
 
@@ -25,6 +26,36 @@ CameraBroker::Ready BindDevice(CameraBroker::RequestReady ready,
 }
 
 }  // namespace
+
+CameraEndReason CameraEndForPageStop(CaptureStopReason reason, bool live) {
+  switch (ResolvePageStopReason(reason)) {
+    case CaptureStopReason::kTrackStopped:
+      return live ? CameraEndReason::kTrackStopped
+                  : CameraEndReason::kPageAborted;
+    case CaptureStopReason::kDeviceError:
+      return CameraEndReason::kDeviceError;
+    case CaptureStopReason::kViewClosed:
+      return CameraEndReason::kViewClosed;
+    case CaptureStopReason::kUnspecified:
+    case CaptureStopReason::kDocumentEnded:
+      return CameraEndReason::kDocumentEnded;
+  }
+  NOTREACHED();
+}
+
+CameraEndReason CameraRequestCancelForPageStop(CaptureStopReason reason) {
+  switch (ResolvePageStopReason(reason)) {
+    case CaptureStopReason::kUnspecified:
+    case CaptureStopReason::kDocumentEnded:
+      return CameraEndReason::kDocumentEnded;
+    case CaptureStopReason::kViewClosed:
+      return CameraEndReason::kViewClosed;
+    case CaptureStopReason::kTrackStopped:
+    case CaptureStopReason::kDeviceError:
+      return CameraEndReason::kPageAborted;
+  }
+  NOTREACHED();
+}
 
 CameraConsent::CameraConsent(std::vector<std::string> candidates, Answer answer)
     : candidates_(std::move(candidates)), answer_(std::move(answer)) {}
@@ -283,22 +314,17 @@ void CameraBroker::StartEndpoint(Endpoint endpoint,
 
 void CameraBroker::PageStop(Endpoint endpoint, CaptureStopReason reason) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  const bool document_ended = reason == CaptureStopReason::kDocumentEnded;
   auto request = requests_.find(endpoint);
   if (request != requests_.end() && owner_->referee().Pending(request->second.ticket)) {
-    request->second.cancel_reason = document_ended
-                                        ? CameraEndReason::kDocumentEnded
-                                        : CameraEndReason::kPageAborted;
+    request->second.cancel_reason = CameraRequestCancelForPageStop(reason);
     owner_->referee().Resolve(request->second.ticket,
                               guest::ViewReferee::Outcome::kCancelled);
     return;
   }
   const auto it = streams_.find(endpoint);
   if (it != streams_.end()) {
-    End(endpoint, document_ended ? CameraEndReason::kDocumentEnded
-                      : it->second.stage == Stage::kLive
-                          ? CameraEndReason::kTrackStopped
-                          : CameraEndReason::kPageAborted);
+    End(endpoint,
+        CameraEndForPageStop(reason, it->second.stage == Stage::kLive));
   }
 }
 

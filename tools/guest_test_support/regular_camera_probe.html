@@ -83,6 +83,11 @@ async function lifetime(camera, frames) {
   }});
   const [mic] = audio.getAudioTracks();
   await proveAudio(audio);
+  if (mode === 'lifetime-renderer-kill') {
+    // The runner kills this renderer; the browser checks the endings.
+    await probeSignal('kill-renderer');
+    return new Promise(() => {});
+  }
   if (mode === 'lifetime-navigate') {
     command('LIFETIME_NAVIGATE');
     return new Promise(() => {});
@@ -227,6 +232,7 @@ async function run() {
     case 'lifetime-utility':
     case 'lifetime-stop-then-navigate':
     case 'lifetime-close':
+    case 'lifetime-renderer-kill':
       return capture();
     case 'lifetime-after':
       return {replaced: true};

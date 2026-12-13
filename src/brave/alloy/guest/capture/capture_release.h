@@ -9,6 +9,8 @@
 
 namespace alloy::capture {
 
+// Why the renderer side stopped one capture endpoint. kUnspecified means no
+// page reason was recorded: the renderer side went away.
 enum class CaptureStopReason {
   kUnspecified,
   kTrackStopped,
@@ -16,6 +18,15 @@ enum class CaptureStopReason {
   kDeviceError,
   kViewClosed,
 };
+
+// Decision (e): a teardown without a page reason (no track stop and no
+// document-teardown stop) ends the capture as DOCUMENT_ENDED. No app-facing
+// ending is ever "unspecified".
+constexpr CaptureStopReason ResolvePageStopReason(CaptureStopReason reason) {
+  return reason == CaptureStopReason::kUnspecified
+             ? CaptureStopReason::kDocumentEnded
+             : reason;
+}
 
 // The UI request holds the release for exactly one admitted capture endpoint.
 // A renderer stop can consume it with a reason; other request cleanup still

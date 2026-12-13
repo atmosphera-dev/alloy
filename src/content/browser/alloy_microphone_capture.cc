@@ -233,16 +233,9 @@ void AlloyMicrophoneAdmission::Request(const std::string& id,
                          Broker::Result result, Broker::Endpoint endpoint) {
                          alloy::capture::CaptureRelease release;
                          if (result == Broker::Result::kAllowed) {
-                           release = alloy::capture::CaptureRelease(base::BindOnce(
-                               [](scoped_refptr<Broker> broker,
-                                  Broker::Endpoint endpoint,
-                                  alloy::capture::CaptureStopReason reason) {
-                                 if (reason == alloy::capture::CaptureStopReason::kUnspecified) {
-                                   broker->Stop(endpoint);
-                                 } else {
-                                   broker->RecordStop(endpoint, reason);
-                                 }
-                               }, std::move(broker), endpoint));
+                           release = alloy::capture::CaptureRelease(
+                               base::BindOnce(&Broker::ReleaseEndpoint,
+                                              std::move(broker), endpoint));
                         }
                         std::move(ready).Run(result, endpoint,
                                              std::move(release));

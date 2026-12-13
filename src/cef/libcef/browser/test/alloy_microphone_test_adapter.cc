@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <iostream>
 #include <list>
+#include <map>
 #include <memory>
 #include <numbers>
 #include <string>
@@ -12,6 +13,7 @@
 
 #include "base/check.h"
 #include "base/check_op.h"
+#include "base/no_destructor.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
 #include "brave/alloy/guest/capture/guest_microphone_client.h"
@@ -115,16 +117,27 @@ class NumberedToneProvider final : public alloy::capture::MicrophoneProvider {
     }
     Stop(owner);
     if (regular_) {
+      ++ends_;
       std::cout << "ALLOY_LIFETIME_MIC_END " << owner.generation << ' '
                 << static_cast<int>(reason) << std::endl;
     }
   }
 
+  int ends() const { return ends_; }
+
  private:
   const bool allow_;
   const bool regular_;
+  int ends_ = 0;
   std::list<ToneStream> streams_;
 };
+
+// The regular-view provider of each bound browser, for end receipts.
+std::map<int, std::weak_ptr<NumberedToneProvider>>& RegularProviders() {
+  static base::NoDestructor<std::map<int, std::weak_ptr<NumberedToneProvider>>>
+      providers;
+  return *providers;
+}
 
 }  // namespace
 
@@ -141,9 +154,19 @@ extern "C" CEF_EXPORT bool alloy_test_bind_numbered_microphone(int browser_id,
   if (!broker) {
     return false;
   }
-  const auto binding =
-      broker->Bind(std::make_shared<NumberedToneProvider>(allow, true));
+  auto provider = std::make_shared<NumberedToneProvider>(allow, true);
+  RegularProviders()[browser_id] = provider;
+  const auto binding = broker->Bind(std::move(provider));
   return broker->SetCatalog(binding, {{kDevice, "Alloy numbered tones", 1}});
+}
+
+// Started streams the regular-view provider has ended, or -1 if unbound.
+extern "C" CEF_EXPORT int alloy_test_numbered_microphone_ends(int browser_id) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  const auto found = RegularProviders().find(browser_id);
+  const auto provider =
+      found == RegularProviders().end() ? nullptr : found->second.lock();
+  return provider ? provider->ends() : -1;
 }
 
 // As above, resolved by the Verify fixture on the app's CEF UI sequence.

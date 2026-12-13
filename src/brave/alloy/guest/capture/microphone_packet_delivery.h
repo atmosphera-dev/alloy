@@ -14,6 +14,10 @@
 
 namespace alloy::capture {
 
+// Why the utility's recording ended. A closed stream means its renderer client
+// closed it or went away; only a lost AudioService pipe is a device error.
+enum class MicrophoneRecordingEnd { kStreamClosed, kServiceLost };
+
 struct MicrophoneIngressAccounting {
   uint64_t dropped_packets = 0;  // Does not include gaps attached by the app.
   bool downstream_results_final = true;
@@ -41,8 +45,9 @@ struct MicrophonePacketGap {
 // admission, Chromium accounts for any downstream loss.
 class MicrophonePacketDelivery {
  public:
-  MicrophonePacketDelivery(base::TimeDelta packet_duration,
-                           base::OnceClosure ended)
+  using Ended = base::OnceCallback<void(MicrophoneRecordingEnd)>;
+
+  MicrophonePacketDelivery(base::TimeDelta packet_duration, Ended ended)
       : packet_duration_(packet_duration), ended_(std::move(ended)) {}
 
   MicrophonePacketGap Begin(MicrophonePacketGap gap) {
@@ -72,17 +77,18 @@ class MicrophonePacketDelivery {
     return {dropped_packets_, !sent_};
   }
 
-  void End() {
+  // The first end names the cause; later ends are ignored.
+  void End(MicrophoneRecordingEnd end) {
     retired_ = true;
     if (ended_) {
       auto ended = std::move(ended_);
-      std::move(ended).Run();
+      std::move(ended).Run(end);
     }
   }
 
  private:
   base::TimeDelta packet_duration_;
-  base::OnceClosure ended_;
+  Ended ended_;
   MicrophonePacketGap pending_;
   std::optional<MicrophonePacketGap> sent_;
   uint64_t dropped_packets_ = 0;

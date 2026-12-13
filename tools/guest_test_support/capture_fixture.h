@@ -376,6 +376,13 @@ class NumberedCapture final : public AlloyCaptureProvider {
     }
     if (camera_ && camera_->GetId() == stream_id) {
       Receipt("ALLOY_LIFETIME_CAMERA_END " + ending);
+      // v3 section 1, row 6: the producer sees ENDED by the time the
+      // provider learns the ending.
+      camera_refused_after_end_ =
+          camera_->IsEnded() &&
+          !camera_->AcquireFrame(kCameraWidth, kCameraHeight,
+                                 ALLOY_CAPTURE_PIXEL_FORMAT_NV12);
+      camera_order_.push_back("end");
       camera_ = nullptr;
       camera_frames_ = false;
       camera_resume_ = false;
@@ -402,6 +409,11 @@ class NumberedCapture final : public AlloyCaptureProvider {
     unbound_reason_ = reason;
     if (options_.camera_mode) {
       Receipt("ALLOY_LIFETIME_CAMERA_UNBOUND");
+      camera_order_.push_back("unbound");
+      if (IsLiveCameraEnding()) {
+        Receipt(std::string("ALLOY_CAMERA_ENDING_VERIFY ") +
+                (VerifyCameraEnding(reason) ? "ok" : "failed"));
+      }
     }
     if (options_.display_mode) {
       Receipt("ALLOY_DISPLAY_UNBOUND");
@@ -511,9 +523,38 @@ class NumberedCapture final : public AlloyCaptureProvider {
                                              ALLOY_CAPTURE_REQUEST_DENIED} &&
              camera_endings_ == std::vector{ALLOY_CAPTURE_END_DOCUMENT_ENDED};
     }
+    if (IsLiveCameraEnding()) {
+      // The page has frames 1-5 and keeps the track; the view goes next.
+      return camera_requests_ == 1 && camera_starts_ == 1 &&
+             camera_outcomes_ == admitted && camera_ && !camera_->IsEnded() &&
+             camera_accepted_ >= 5 && camera_endings_.empty();
+    }
     return (mode == "capture" || mode.starts_with("lifetime-")) &&
            camera_requests_ == 1 && camera_starts_ == 1 &&
            camera_outcomes_ == admitted;
+  }
+
+  // The view of a live camera closes ("close") or its guest is lost
+  // ("disconnect"), Note (7).
+  bool IsLiveCameraEnding() const {
+    return options_.camera_mode == "close" ||
+           options_.camera_mode == "disconnect";
+  }
+
+  // Note (7): the stream ends once with the view's reason, before the
+  // binding's OnUnbound with the same reason; the ended stream refuses
+  // frames, and no frame is accepted after the end.
+  bool VerifyCameraEnding(alloy_capture_end_reason_t unbound) const {
+    const auto expected = options_.camera_mode == "close"
+                              ? ALLOY_CAPTURE_END_VIEW_CLOSED
+                              : ALLOY_CAPTURE_END_DISCONNECTED;
+    return !faulted_ && camera_requests_ == 1 && camera_starts_ == 1 &&
+           camera_outcomes_ ==
+               std::vector{ALLOY_CAPTURE_REQUEST_ADMITTED} &&
+           camera_endings_ == std::vector{expected} && unbound == expected &&
+           camera_order_ == std::vector<std::string>{"end", "unbound"} &&
+           camera_refused_after_end_ && camera_accepted_ >= 5 &&
+           camera_accepted_after_end_ == 0;
   }
 
   bool DisplayControl(std::string_view action) {
@@ -618,9 +659,13 @@ class NumberedCapture final : public AlloyCaptureProvider {
 
   bool SendCamera(unsigned number) {
     camera_last_us_ = NowUs();
-    return camera_ &&
-           SubmitNumbered(*camera_, number, kCameraWidth, kCameraHeight,
-                          ALLOY_CAPTURE_PIXEL_FORMAT_NV12, camera_last_us_);
+    const bool accepted =
+        camera_ && SubmitNumbered(*camera_, number, kCameraWidth,
+                                  kCameraHeight, ALLOY_CAPTURE_PIXEL_FORMAT_NV12,
+                                  camera_last_us_);
+    camera_accepted_ += accepted;
+    camera_accepted_after_end_ += accepted && !camera_endings_.empty();
+    return accepted;
   }
 
   // Frames 1-3 are ARGB at the initial size; later frames NV12 and larger.
@@ -672,7 +717,9 @@ class NumberedCapture final : public AlloyCaptureProvider {
       }
       if (camera_frames_ && now >= camera_due_us_) {
         camera_due_us_ = now + 100000;
-        if (SendCamera(camera_next_) && ++camera_next_ == 6) {
+        // A live camera then repeats its last picture until it ends.
+        if (SendCamera(std::min(camera_next_, 5u)) && ++camera_next_ == 6 &&
+            !IsLiveCameraEnding()) {
           camera_frames_ = false;
         }
       }
@@ -724,6 +771,10 @@ class NumberedCapture final : public AlloyCaptureProvider {
   uint64_t camera_last_us_ = 0;
   std::vector<alloy_capture_request_outcome_t> camera_outcomes_;
   std::vector<alloy_capture_end_reason_t> camera_endings_;
+  unsigned camera_accepted_ = 0;
+  unsigned camera_accepted_after_end_ = 0;
+  bool camera_refused_after_end_ = false;
+  std::vector<std::string> camera_order_;
   // Display.
   CefRefPtr<AlloyCaptureVideoStream> display_;
   CefRefPtr<AlloyCaptureAudioStream> display_audio_;

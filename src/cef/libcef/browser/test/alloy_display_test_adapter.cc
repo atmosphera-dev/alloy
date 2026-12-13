@@ -18,6 +18,7 @@
 #include "base/timer/timer.h"
 #include "brave/alloy/guest/capture/display_broker.h"
 #include "brave/alloy/guest/capture/guest_capture_client.h"
+#include "brave/alloy/guest/capture/native_audio_input.h"
 #include "cef/include/internal/cef_export.h"
 #include "cef/libcef/browser/browser_host_base.h"
 #include "cef/libcef_dll/cpptoc/alloy/alloy_guest_view_cpptoc.h"
@@ -48,6 +49,7 @@ struct DisplayIngress {
   std::function<bool(uint64_t, bool)> mute;
   std::function<bool(uint64_t)> end;
   std::function<bool(uint64_t)> fail;
+  std::function<bool(uint64_t, MicrophonePacket)> audio;
 };
 
 const DisplaySource kSource{"fixture-screen-1", "Alloy numbered screen",
@@ -94,10 +96,9 @@ class NumberedDisplay final : public DisplayProvider {
       consent->Deny();
       return;
     }
-    // Audio isn't offered by this binding: the selection is refused and the
-    // request stays unanswered until a valid answer.
-    CHECK(!consent->Allow({kSource, true}));
-    CHECK(consent->Allow({kSource, false}));
+    // Only the audio mode shares the source's audio; the others share
+    // video alone, which getDisplayMedia allows.
+    CHECK(consent->Allow({kSource, mode_ == "audio"}));
   }
 
   void OnCaptureRequestEnded(uint64_t id,
@@ -120,6 +121,16 @@ class NumberedDisplay final : public DisplayProvider {
     CHECK(start->Started({kSmall, 10}, 3));
   }
 
+  void OnAudioStreamStart(const DisplayStreamInfo& info,
+                          scoped_refptr<AudioStreamStart> start) override {
+    CHECK(info.source == kSource);
+    std::cout << "ALLOY_DISPLAY_AUDIO_START " << info.owner.generation
+              << std::endl;
+    audio_stream_ = info.owner.generation;
+    ++audio_starts_;
+    CHECK(start->Started(2, 8));
+  }
+
   void OnRefreshRequested(uint64_t id) override {
     CHECK(id == stream_);
     ++refreshes_;
@@ -139,11 +150,15 @@ class NumberedDisplay final : public DisplayProvider {
     if (id == stream_) {
       stream_ = 0;
     }
+    if (id == audio_stream_) {
+      audio_timer_.Stop();
+      audio_stream_ = 0;
+    }
     endings_.push_back(reason);
   }
 
   void OnUnbound() override {
-    CHECK(!stream_ && !timer_.IsRunning());
+    CHECK(!stream_ && !timer_.IsRunning() && !audio_stream_);
     std::cout << "ALLOY_DISPLAY_UNBOUND" << std::endl;
     ingress_ = {};
   }
@@ -181,6 +196,11 @@ class NumberedDisplay final : public DisplayProvider {
     if (action == "APP_END") {
       return ingress_.end(stream_);
     }
+    if (action == "START_AUDIO" && audio_stream_ && !audio_timer_.IsRunning()) {
+      audio_timer_.Start(FROM_HERE, base::Milliseconds(10), this,
+                         &NumberedDisplay::NextAudioPacket);
+      return true;
+    }
     return false;
   }
 
@@ -208,6 +228,10 @@ class NumberedDisplay final : public DisplayProvider {
              (endings_.empty() ||
               endings_ == std::vector{CaptureEndReason::kTrackStopped});
     }
+    if (mode_ == "audio") {
+      // The page stops at the first level-10 packet, the 46th accepted.
+      return admitted && audio_starts_ == 1 && audio_packets_ >= 46;
+    }
     if (mode_ == "app-end") {
       return admitted && endings_ == std::vector{CaptureEndReason::kRevoked};
     }
@@ -231,6 +255,19 @@ class NumberedDisplay final : public DisplayProvider {
     return ingress_.write(stream_, format, planes, last_sent_);
   }
 
+  // Numbers 1-10, five 10 ms packets each, as a constant level of 0.05 per
+  // number on both channels.
+  void NextAudioPacket() {
+    MicrophonePacket packet;
+    packet.first_sample = base::TimeTicks::Now();
+    packet.planar_pcm.assign(2 * kMicrophonePacketFrames,
+                             0.05f * (audio_packets_ / 5 + 1));
+    if (ingress_.audio && ingress_.audio(audio_stream_, std::move(packet)) &&
+        ++audio_packets_ == 50) {
+      audio_timer_.Stop();
+    }
+  }
+
   void NextFrame() {
     if (Send(next_) && ++next_ == 7) {
       timer_.Stop();
@@ -250,6 +287,10 @@ class NumberedDisplay final : public DisplayProvider {
   unsigned next_ = 1;
   bool awaiting_refresh_ = false;
   uint64_t stream_ = 0;
+  uint64_t audio_stream_ = 0;
+  unsigned audio_packets_ = 0;
+  unsigned audio_starts_ = 0;
+  base::RepeatingTimer audio_timer_;
   std::vector<CaptureRequestOutcome> outcomes_;
   std::vector<CaptureEndReason> endings_;
   base::RepeatingTimer timer_;
@@ -310,6 +351,10 @@ extern "C" CEF_EXPORT bool alloy_test_bind_numbered_display(int browser_id,
        },
        [weak](uint64_t stream) {
          return weak && content::FailAlloyDisplayStream(*weak, stream);
+       },
+       [weak](uint64_t stream, MicrophonePacket packet) {
+         return weak &&
+                content::WriteAlloyDisplayAudio(*weak, stream, std::move(packet));
        }});
   if (!content::BindAlloyDisplay(*view, provider)) {
     return false;

@@ -38,7 +38,10 @@ function nextFrame() {
   }));
 }
 
-const request = () => media.getDisplayMedia({video: true, audio: true});
+// Raw display audio: no processing, so the app's levels arrive unchanged.
+const request = () => media.getDisplayMedia({video: true, audio: {
+  echoCancellation: false, noiseSuppression: false, autoGainControl: false,
+}});
 
 // Every run first proves the transient-activation requirement.
 async function requireActivation() {
@@ -99,6 +102,38 @@ async function numberedFrames(track) {
     frames.push(frame);
   }
   return frames;
+}
+
+// Display audio of the same source: numbers 1-10 as constant levels of 0.05
+// per number, read from the track's raw AudioData.
+async function displayAudio() {
+  const stream = await activated();
+  const [video] = stream.getVideoTracks();
+  const [audio] = stream.getAudioTracks();
+  check(video && audio && audio.label === 'Alloy numbered screen',
+        `Unexpected tracks ${stream.getTracks().map(t => t.kind + ':' + t.label)}`);
+  const reader = new MediaStreamTrackProcessor({track: audio}).readable.getReader();
+  command('START_AUDIO');
+  const numbers = [];
+  let rate = 0;
+  while (numbers.at(-1) !== 10) {
+    const {value: data, done} = await reader.read();
+    check(!done, 'Audio ended early');
+    rate = data.sampleRate;
+    const samples = new Float32Array(data.numberOfFrames);
+    data.copyTo(samples, {planeIndex: 0, format: 'f32-planar'});
+    data.close();
+    const number = Math.round(samples[samples.length >> 1] / 0.05);
+    if (number === 0 || number === numbers.at(-1)) continue;
+    check(number === numbers.length + 1, `Out-of-order level ${number} after ${numbers}`);
+    numbers.push(number);
+  }
+  reader.releaseLock();
+  const ended = [audio, video].map(track => track.readyState);
+  audio.stop();
+  check(video.readyState === 'live', 'Stopping audio stopped video');
+  video.stop();
+  return {numbers, rate, before: ended};
 }
 
 async function capture() {
@@ -183,6 +218,8 @@ async function run() {
     case 'close':
     case 'navigate':
       return {inactive, ...await capture()};
+    case 'audio':
+      return {inactive, ...await displayAudio()};
     default:
       throw new Error(`Unknown fixture mode ${mode}`);
   }

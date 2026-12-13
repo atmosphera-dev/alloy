@@ -25,6 +25,9 @@ enum class CaptureEndReason {
 
 enum class CaptureRequestOutcome { kAdmitted, kDenied, kCancelled, kFailed };
 
+// Why a provider refused a start (v3 section 4, row 2).
+enum class CaptureStartFailure { kBusy, kNotFound, kNotAllowed, kError };
+
 // How a renderer-side stop ends a capture stream. Without a page reason the
 // renderer side went away (crash, kill, lost pipe), so its document ended.
 // A page stop before the stream is live abandons the pending start.

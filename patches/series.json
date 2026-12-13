@@ -1337,6 +1337,11 @@
       "patch": "cef/0208-verify-display-test-adapter.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0209-alloy-display-audio.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

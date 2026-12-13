@@ -182,6 +182,11 @@ void GuestDisplayHost::Frame(const std::string& payload,
                std::move(mapping), std::move(receipt), std::move(credit))});
 }
 
+void GuestDisplayHost::OnAudioStreamStart(const DisplayStreamInfo& info,
+                                          scoped_refptr<AudioStreamStart> reply) {
+  reply->Fail(CaptureStartFailure::kError);
+}
+
 void GuestDisplayHost::OnRefreshRequested(uint64_t stream_id) {
   const auto found = streams_.find(stream_id);
   std::string payload;

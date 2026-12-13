@@ -14,6 +14,7 @@
 #include "base/synchronization/lock.h"
 #include "base/task/bind_post_task.h"
 #include "base/task/sequenced_task_runner.h"
+#include "brave/alloy/guest/capture/browser_microphone_transport.h"
 #include "brave/alloy/guest/capture/camera_catalog.h"
 #include "brave/alloy/guest/capture/video_frame_pool.h"
 #include "content/browser/alloy_microphone_capture.h"
@@ -418,10 +419,13 @@ class DisplayView final : public WebContentsObserver,
                             weak_factory_.GetWeakPtr()),
         app_pools);
     transport_ = transport.get();
+    // Regular views route display audio through the AudioService ingress the
+    // microphone uses. Guest views don't offer display audio yet.
     broker_ = std::make_unique<DisplayBroker>(
         std::move(provider), std::move(transport),
         GetOrCreateAlloyCaptureViewOwner(*web_contents()),
-        /*audio_supported=*/false);
+        app_pools ? alloy::capture::CreateBrowserMicrophoneTransport()
+                  : nullptr);
     return true;
   }
 
@@ -548,6 +552,14 @@ bool WriteAlloyDisplayFrame(WebContents& view,
   return stream && stream->WriteFrame(format, planes, captured, color_space);
 }
 
+bool WriteAlloyDisplayAudio(WebContents& view,
+                            uint64_t stream_id,
+                            alloy::capture::MicrophonePacket packet) {
+  auto* state = FindDisplayView(view);
+  return state && state->broker() &&
+         state->broker()->PushAudio(stream_id, std::move(packet));
+}
+
 bool SetAlloyDisplayMuted(WebContents& view, uint64_t stream_id, bool muted) {
   auto* state = FindDisplayView(view);
   auto* stream = state ? state->FindStream(stream_id) : nullptr;
@@ -591,6 +603,15 @@ RenderFrameHost* AlloyDisplayAdmission::GetLiveFrame() const {
                  document_id_ && GetAlloyCaptureDocumentID(*frame) == document_id_
              ? frame
              : nullptr;
+}
+
+alloy::capture::CaptureRelease AlloyDisplayAdmission::ReleaseFor(
+    DisplayBroker::Endpoint endpoint) const {
+  auto* frame = GetLiveFrame();
+  auto* view = frame ? WebContents::FromRenderFrameHost(frame) : nullptr;
+  auto* state = view ? FindDisplayView(*view) : nullptr;
+  return state && state->broker() ? state->broker()->ReleaseFor(endpoint)
+                                  : alloy::capture::CaptureRelease();
 }
 
 alloy::capture::CaptureRelease AlloyDisplayAdmission::Request(

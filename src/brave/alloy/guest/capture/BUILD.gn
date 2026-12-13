@@ -8,6 +8,8 @@ source_set("capture") {
   if (is_linux) {
     deps += [ "//media" ]
     sources += [
+      "audio_stream_start.cc",
+      "audio_stream_start.h",
       "camera_broker.cc",
       "camera_broker.h",
       "camera_catalog.cc",
@@ -66,6 +68,7 @@ if (is_linux) {
 
   test("alloy_capture_unittests") {
     sources = [
+      "audio_stream_start_unittest.cc",
       "camera_broker_unittest.cc",
       "camera_catalog_unittest.cc",
       "video_stream_start_unittest.cc",

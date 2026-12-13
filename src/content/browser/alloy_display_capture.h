@@ -35,6 +35,7 @@ struct MediaStreamRequest;
 // The renderer-visible device ID of every Alloy display track. It names no
 // source; the session ID identifies the track.
 inline constexpr char kAlloyDisplayDeviceId[] = "alloy-display";
+inline constexpr char kAlloyDisplayAudioDeviceId[] = "alloy-display-audio";
 
 // The browser-private, one-shot launch ID. It is never a desktop media ID.
 inline constexpr char kAlloyDisplayEndpointPrefix[] = "alloy-display-endpoint-";
@@ -75,6 +76,11 @@ CONTENT_EXPORT bool DeliverAlloyDisplayFrame(
     base::TimeTicks captured,
     const gfx::ColorSpace& color_space,
     base::OnceClosure release);
+// App PCM for a display audio stream (regular views); false while the page
+// isn't recording it or for any other stream.
+CONTENT_EXPORT bool WriteAlloyDisplayAudio(WebContents& view,
+                                           uint64_t stream_id,
+                                           alloy::capture::MicrophonePacket packet);
 CONTENT_EXPORT bool SetAlloyDisplayMuted(WebContents& view,
                                          uint64_t stream_id,
                                          bool muted);
@@ -99,6 +105,9 @@ class CONTENT_EXPORT AlloyDisplayAdmission {
   alloy::capture::CaptureRelease Request(
       const MediaStreamRequest& request,
       alloy::capture::DisplayBroker::RequestReady ready) const;
+  // The page release of an admitted display audio stream of this view.
+  alloy::capture::CaptureRelease ReleaseFor(
+      alloy::capture::DisplayBroker::Endpoint endpoint) const;
 
  private:
   const WeakDocumentPtr document_;

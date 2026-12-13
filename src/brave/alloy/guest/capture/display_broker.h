@@ -15,9 +15,11 @@
 #include "base/sequence_checker.h"
 #include "base/types/expected.h"
 #include "base/unguessable_token.h"
+#include "brave/alloy/guest/capture/audio_stream_start.h"
 #include "brave/alloy/guest/capture/capture_outcomes.h"
 #include "brave/alloy/guest/capture/capture_release.h"
 #include "brave/alloy/guest/capture/capture_view_owner.h"
+#include "brave/alloy/guest/capture/microphone_broker.h"
 #include "brave/alloy/guest/capture/video_stream_start.h"
 
 namespace alloy::capture {
@@ -48,10 +50,14 @@ struct DisplayRequestInfo {
   std::optional<DisplaySurface> preferred_surface;
 };
 
+// Display video and display audio are separate streams on one source.
+enum class DisplayStreamKind { kVideo, kAudio };
+
 struct DisplayStreamInfo {
   guest::Owner owner;
   DisplaySource source;
   uint64_t request_id = 0;
+  DisplayStreamKind kind = DisplayStreamKind::kVideo;
 };
 
 // Whether |selection| is a valid answer to a request: a source ID, a known
@@ -85,6 +91,10 @@ class DisplayProvider {
                                      CaptureEndReason cancel_reason) = 0;
   virtual void OnVideoStreamStart(const DisplayStreamInfo& info,
                                   scoped_refptr<VideoStreamStart> reply) = 0;
+  // Display audio of the same source, with its own consent (the selection's
+  // audio flag) and the microphone's PCM path.
+  virtual void OnAudioStreamStart(const DisplayStreamInfo& info,
+                                  scoped_refptr<AudioStreamStart> reply) = 0;
   virtual void OnRefreshRequested(uint64_t stream_id) = 0;
   virtual void OnStreamEnded(uint64_t stream_id, CaptureEndReason reason) = 0;
   virtual void OnUnbound() = 0;
@@ -104,13 +114,17 @@ class DisplayTransport {
 };
 
 // The display half of one view's capture binding. Every request asks the
-// provider; an allowed request starts a video stream on the app's chosen
-// source. Only the Ready callback can publish the endpoint to Chromium.
+// provider; an allowed request starts a video stream, and optionally an
+// audio stream, on the app's chosen source. Only the Ready callback can
+// publish endpoints to Chromium, once every stream of the request is live.
+// Until then the streams of one request end together, with the first
+// ending's reason; afterwards each ends on its own (v3 section 4, row 10).
 class DisplayBroker {
  public:
   using Endpoint = DisplayTransport::Endpoint;
   struct Granted {
     Endpoint video;
+    Endpoint audio;  // Empty when audio wasn't granted.
     DisplaySource source;
   };
   using RequestReady =
@@ -119,7 +133,7 @@ class DisplayBroker {
   DisplayBroker(std::shared_ptr<DisplayProvider> provider,
                 std::unique_ptr<DisplayTransport> transport,
                 std::shared_ptr<CaptureViewOwner> owner,
-                bool audio_supported);
+                std::unique_ptr<MicrophoneTransport> audio_transport);
   ~DisplayBroker();
 
   // The release covers the pending request and then the admitted video
@@ -127,8 +141,12 @@ class DisplayBroker {
   CaptureRelease Request(CaptureViewOwner::Document document,
                          DisplayRequestInfo info,
                          RequestReady ready);
+  // The audio stream's page release; the video's is Request's release.
+  CaptureRelease ReleaseFor(Endpoint endpoint);
   void PageStop(Endpoint endpoint,
                 CaptureStopReason reason = CaptureStopReason::kUnspecified);
+  // App PCM for a recording display audio stream; false otherwise.
+  bool PushAudio(uint64_t stream_id, MicrophonePacket packet);
   void Retire(Endpoint endpoint, CaptureEndReason reason);
   // The app's End() or a revocation of the document's display capture.
   bool EndStream(uint64_t stream_id);
@@ -152,26 +170,42 @@ class DisplayBroker {
   struct Stream {
     DisplayStreamInfo info;
     scoped_refptr<VideoStreamStart> reply;
-    RequestReady ready;
+    RequestReady ready;  // Video streams, until published.
     guest::ViewReferee::Ticket ticket;
     Stage stage = Stage::kPending;
     CaptureEndReason end_reason = CaptureEndReason::kDocumentEnded;
     CaptureStartFailure failure = CaptureStartFailure::kError;
+    // The other stream of the same request, if any.
+    Endpoint sibling;
+    bool published = false;
+    // Audio streams.
+    scoped_refptr<AudioStreamStart> audio_reply;
+    bool recording = false;
+    CaptureStopReason stop_reason = CaptureStopReason::kUnspecified;
   };
 
   void OnConsent(Endpoint endpoint, std::optional<DisplaySelection> selection);
   void OnRequestEnded(Endpoint endpoint);
-  void StartVideo(Endpoint endpoint,
+  bool StartVideo(Endpoint endpoint,
                   CaptureViewOwner::Document document,
                   DisplayStreamInfo info,
                   RequestReady ready);
+  void StartAudio(Endpoint endpoint,
+                  CaptureViewOwner::Document document,
+                  DisplayStreamInfo info,
+                  Endpoint video);
   void OnStartAnswer(Endpoint endpoint, VideoStreamStart::Result result);
+  void OnAudioStartAnswer(Endpoint endpoint, AudioStreamStart::Result result);
+  void OnRecordingStarted(Endpoint endpoint);
+  void OnRecordingEnded(Endpoint endpoint, MicrophoneRecordingEnd end);
+  void Publish(Endpoint video);
   void OnRegistered(Endpoint endpoint, bool registered);
   void End(Endpoint endpoint,
            CaptureEndReason reason,
            CaptureStartFailure failure = CaptureStartFailure::kError);
   void OnTicketEnded(Endpoint endpoint);
   Endpoint FindStream(uint64_t stream_id) const;
+  Stream* FindLive(Endpoint endpoint);
   void RetireMatchingStreams(
       base::FunctionRef<bool(const DisplayStreamInfo&)> matches,
       CaptureEndReason reason);
@@ -180,7 +214,7 @@ class DisplayBroker {
   std::shared_ptr<DisplayProvider> provider_;
   const std::unique_ptr<DisplayTransport> transport_;
   const std::shared_ptr<CaptureViewOwner> owner_;
-  const bool audio_supported_;
+  const std::unique_ptr<MicrophoneTransport> audio_transport_;
   std::map<Endpoint, RequestState> requests_;
   std::map<Endpoint, Stream> streams_;
   SEQUENCE_CHECKER(sequence_checker_);

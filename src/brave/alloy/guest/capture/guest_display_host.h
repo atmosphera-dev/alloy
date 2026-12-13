@@ -53,6 +53,10 @@ class GuestDisplayHost final : public DisplayProvider {
                              CaptureEndReason reason) override;
   void OnVideoStreamStart(const DisplayStreamInfo& info,
                           scoped_refptr<VideoStreamStart> reply) override;
+  // Display audio isn't routed for guest views yet; the guest broker never
+  // offers it, so this only refuses defensively.
+  void OnAudioStreamStart(const DisplayStreamInfo& info,
+                          scoped_refptr<AudioStreamStart> reply) override;
   void OnRefreshRequested(uint64_t stream_id) override;
   void OnStreamEnded(uint64_t stream_id, CaptureEndReason reason) override;
   void OnUnbound() override;

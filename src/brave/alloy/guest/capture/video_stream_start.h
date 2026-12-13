@@ -10,6 +10,7 @@
 #include "base/memory/ref_counted.h"
 #include "base/synchronization/lock.h"
 #include "base/types/expected.h"
+#include "brave/alloy/guest/capture/capture_outcomes.h"
 #include "brave/alloy/guest/capture/video_frame_pool.h"
 
 namespace base {
@@ -29,8 +30,6 @@ struct VideoStartSettings {
   size_t capacity;
   bool operator==(const VideoStartSettings&) const = default;
 };
-
-enum class CaptureStartFailure { kBusy, kNotFound, kNotAllowed, kError };
 
 // Whether |format| can describe a video stream: a valid frame layout and a
 // positive frame rate within Chromium's limits.

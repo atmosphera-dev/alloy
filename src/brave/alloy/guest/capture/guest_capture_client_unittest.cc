@@ -402,6 +402,10 @@ class DisplayProviderFake final : public DisplayProvider {
     source = info.source;
     start = std::move(reply);
   }
+  void OnAudioStreamStart(const DisplayStreamInfo& info,
+                          scoped_refptr<AudioStreamStart> reply) override {
+    events.push_back("audio-start");
+  }
   void OnRefreshRequested(uint64_t id) override { refreshes.push_back(id); }
   void OnStreamEnded(uint64_t id, CaptureEndReason reason) override {
     events.push_back("end");

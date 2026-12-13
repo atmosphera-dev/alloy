@@ -47,12 +47,12 @@ void DisplayConsent::Cancel() { answer_.Reset(); }
 DisplayBroker::DisplayBroker(std::shared_ptr<DisplayProvider> provider,
                              std::unique_ptr<DisplayTransport> transport,
                              std::shared_ptr<CaptureViewOwner> owner,
-                             bool audio_supported)
+                             std::unique_ptr<MicrophoneTransport> audio_transport)
     : runner_(base::SequencedTaskRunner::GetCurrentDefault()),
       provider_(std::move(provider)),
       transport_(std::move(transport)),
       owner_(std::move(owner)),
-      audio_supported_(audio_supported) {
+      audio_transport_(std::move(audio_transport)) {
   CHECK(provider_ && transport_ && owner_);
   view_closed_ = owner_->ObserveViewClosed(
       base::BindRepeating(&DisplayBroker::Unbind, base::Unretained(this),
@@ -86,7 +86,7 @@ CaptureRelease DisplayBroker::Request(CaptureViewOwner::Document document,
   }
   info.owner = admission->owner;
   auto consent = std::make_shared<DisplayConsent>(
-      info.audio_requested && audio_supported_,
+      info.audio_requested && audio_transport_ != nullptr,
       base::BindPostTask(runner_,
                          base::BindOnce(&DisplayBroker::OnConsent,
                                         weak_factory_.GetWeakPtr(), endpoint)));
@@ -124,7 +124,12 @@ void DisplayBroker::OnConsent(Endpoint endpoint,
   request.outcome = CaptureRequestOutcome::kAdmitted;
   owner_->referee().Resolve(request.ticket,
                             guest::ViewReferee::Outcome::kDelivered);
-  StartVideo(endpoint, document, std::move(info), std::move(ready));
+  auto audio = info;
+  audio.kind = DisplayStreamKind::kAudio;
+  if (StartVideo(endpoint, document, std::move(info), std::move(ready)) &&
+      selection->with_audio) {
+    StartAudio(Endpoint::Create(), document, std::move(audio), endpoint);
+  }
 }
 
 void DisplayBroker::OnRequestEnded(Endpoint endpoint) {
@@ -151,7 +156,7 @@ void DisplayBroker::OnRequestEnded(Endpoint endpoint) {
   }
 }
 
-void DisplayBroker::StartVideo(Endpoint endpoint,
+bool DisplayBroker::StartVideo(Endpoint endpoint,
                                CaptureViewOwner::Document document,
                                DisplayStreamInfo info,
                                RequestReady ready) {
@@ -164,7 +169,7 @@ void DisplayBroker::StartVideo(Endpoint endpoint,
       });
   if (!provider_ || !admission) {
     std::move(ready).Run(base::unexpected(CaptureStartFailure::kNotAllowed));
-    return;
+    return false;
   }
   info.owner = admission->owner;
   auto reply = base::MakeRefCounted<VideoStreamStart>(
@@ -182,6 +187,107 @@ void DisplayBroker::StartVideo(Endpoint endpoint,
                           provider->OnVideoStreamStart(info, std::move(reply));
                         },
                         provider_, std::move(info), std::move(reply)));
+  return true;
+}
+
+void DisplayBroker::StartAudio(Endpoint endpoint,
+                               CaptureViewOwner::Document document,
+                               DisplayStreamInfo info,
+                               Endpoint video) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  const auto admission = owner_->Admit(
+      document, [weak = weak_factory_.GetWeakPtr(), endpoint](auto) {
+        if (weak) {
+          weak->OnTicketEnded(endpoint);
+        }
+      });
+  if (!admission) {
+    End(video, CaptureEndReason::kStartFailed);
+    return;
+  }
+  info.owner = admission->owner;
+  auto reply = base::MakeRefCounted<AudioStreamStart>(
+      runner_, base::BindOnce(&DisplayBroker::OnAudioStartAnswer,
+                              weak_factory_.GetWeakPtr(), endpoint));
+  Stream stream{info, nullptr, {}, admission->ticket};
+  stream.sibling = video;
+  stream.audio_reply = reply;
+  streams_.emplace(endpoint, std::move(stream));
+  streams_.at(video).sibling = endpoint;
+  runner_->PostTask(FROM_HERE,
+                    base::BindOnce(
+                        [](std::shared_ptr<DisplayProvider> provider,
+                           DisplayStreamInfo info,
+                           scoped_refptr<AudioStreamStart> reply) {
+                          provider->OnAudioStreamStart(info, std::move(reply));
+                        },
+                        provider_, std::move(info), std::move(reply)));
+}
+
+void DisplayBroker::OnAudioStartAnswer(Endpoint endpoint,
+                                       AudioStreamStart::Result result) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  auto* stream = FindLive(endpoint);
+  if (!stream || stream->stage != Stage::kPending) {
+    return;
+  }
+  if (!result.has_value()) {
+    End(endpoint, CaptureEndReason::kStartFailed, result.error());
+    return;
+  }
+  stream->stage = Stage::kRegistering;
+  audio_transport_->Register(
+      endpoint, result->channels,
+      {base::BindOnce(&DisplayBroker::OnRecordingStarted,
+                      weak_factory_.GetWeakPtr(), endpoint),
+       base::BindOnce(&DisplayBroker::OnRecordingEnded,
+                      weak_factory_.GetWeakPtr(), endpoint)},
+      base::BindOnce(&DisplayBroker::OnRegistered, weak_factory_.GetWeakPtr(),
+                     endpoint));
+}
+
+void DisplayBroker::OnRecordingStarted(Endpoint endpoint) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (auto* stream = FindLive(endpoint); stream && stream->published) {
+    stream->recording = true;
+  }
+}
+
+void DisplayBroker::OnRecordingEnded(Endpoint endpoint,
+                                     MicrophoneRecordingEnd end) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  auto* stream = FindLive(endpoint);
+  if (!stream) {
+    return;
+  }
+  // The page's recorded reason wins; otherwise a closed stream means the
+  // renderer went away and a lost AudioService is a device error.
+  const auto reason = stream->stop_reason != CaptureStopReason::kUnspecified
+                          ? stream->stop_reason
+                          : MicrophoneRecordingEndReason(end);
+  End(endpoint, StreamEndForPageStop(reason, stream->stage == Stage::kLive));
+}
+
+bool DisplayBroker::PushAudio(uint64_t stream_id, MicrophonePacket packet) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  const auto endpoint = FindStream(stream_id);
+  auto* stream = endpoint.is_empty() ? nullptr : FindLive(endpoint);
+  return stream && stream->info.kind == DisplayStreamKind::kAudio &&
+         stream->recording &&
+         audio_transport_->Push(endpoint, std::move(packet));
+}
+
+DisplayBroker::Stream* DisplayBroker::FindLive(Endpoint endpoint) {
+  const auto found = streams_.find(endpoint);
+  return found != streams_.end() &&
+                 owner_->referee().Pending(found->second.ticket)
+             ? &found->second
+             : nullptr;
+}
+
+CaptureRelease DisplayBroker::ReleaseFor(Endpoint endpoint) {
+  return CaptureRelease(base::BindOnce(&DisplayBroker::PageStop,
+                                       weak_factory_.GetWeakPtr(), endpoint));
 }
 
 void DisplayBroker::OnStartAnswer(Endpoint endpoint,
@@ -212,9 +318,27 @@ void DisplayBroker::OnRegistered(Endpoint endpoint, bool registered) {
     End(endpoint, CaptureEndReason::kStartFailed);
     return;
   }
-  auto& stream = it->second;
-  stream.stage = Stage::kLive;
-  std::move(stream.ready).Run(Granted{endpoint, stream.info.source});
+  it->second.stage = Stage::kLive;
+  Publish(it->second.info.kind == DisplayStreamKind::kVideo ? endpoint
+                                                            : it->second.sibling);
+}
+
+void DisplayBroker::Publish(Endpoint video) {
+  auto* stream = FindLive(video);
+  auto* audio = stream && !stream->sibling.is_empty() ? FindLive(stream->sibling)
+                                                      : nullptr;
+  // Every stream of the request must be live before the page gets any.
+  if (!stream || stream->stage != Stage::kLive || !stream->ready ||
+      (!stream->sibling.is_empty() && (!audio || audio->stage != Stage::kLive))) {
+    return;
+  }
+  stream->published = true;
+  if (audio) {
+    audio->published = true;
+  }
+  std::move(stream->ready)
+      .Run(Granted{video, audio ? stream->sibling : Endpoint(),
+                   stream->info.source});
 }
 
 void DisplayBroker::PageStop(Endpoint endpoint, CaptureStopReason reason) {
@@ -227,10 +351,20 @@ void DisplayBroker::PageStop(Endpoint endpoint, CaptureStopReason reason) {
                               guest::ViewReferee::Outcome::kCancelled);
     return;
   }
-  const auto it = streams_.find(endpoint);
-  if (it != streams_.end()) {
-    End(endpoint, StreamEndForPageStop(reason, it->second.stage == Stage::kLive));
+  auto* stream = FindLive(endpoint);
+  if (!stream) {
+    return;
   }
+  if (stream->info.kind == DisplayStreamKind::kAudio &&
+      reason != CaptureStopReason::kUnspecified && stream->recording) {
+    // The page's reason comes before the input pipe closes; the recording
+    // end then retires the stream with it.
+    if (stream->stop_reason == CaptureStopReason::kUnspecified) {
+      stream->stop_reason = reason;
+    }
+    return;
+  }
+  End(endpoint, StreamEndForPageStop(reason, stream->stage == Stage::kLive));
 }
 
 void DisplayBroker::Retire(Endpoint endpoint, CaptureEndReason reason) {
@@ -348,7 +482,19 @@ void DisplayBroker::OnTicketEnded(Endpoint endpoint) {
     return;
   }
   auto& stream = retired.mapped();
-  stream.reply->Cancel();
+  if (stream.reply) {
+    stream.reply->Cancel();
+  }
+  if (stream.audio_reply) {
+    stream.audio_reply->Cancel();
+  }
+  if (!stream.published && !stream.sibling.is_empty()) {
+    // Before publication the request's streams end together.
+    runner_->PostTask(
+        FROM_HERE, base::BindOnce(&DisplayBroker::End, weak_factory_.GetWeakPtr(),
+                                  stream.sibling, stream.end_reason,
+                                  stream.failure));
+  }
   if (stream.ready) {
     runner_->PostTask(FROM_HERE,
                       base::BindOnce(std::move(stream.ready),
@@ -361,7 +507,11 @@ void DisplayBroker::OnTicketEnded(Endpoint endpoint) {
              CaptureEndReason reason) { provider->OnStreamEnded(id, reason); },
           provider_, stream.info.owner.generation, stream.end_reason));
   if (stream.stage != Stage::kPending) {
-    transport_->Revoke(endpoint);
+    if (stream.info.kind == DisplayStreamKind::kAudio) {
+      audio_transport_->Revoke(endpoint);
+    } else {
+      transport_->Revoke(endpoint);
+    }
   }
 }
 

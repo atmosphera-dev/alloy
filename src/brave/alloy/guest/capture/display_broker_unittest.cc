@@ -42,11 +42,20 @@ class TestProvider final : public DisplayProvider {
   void OnVideoStreamStart(const DisplayStreamInfo& info,
                           scoped_refptr<VideoStreamStart> start) override {
     EXPECT_EQ(kScreen, info.source);
+    EXPECT_EQ(DisplayStreamKind::kVideo, info.kind);
     EXPECT_EQ(request_ids.back(), info.request_id);
     EXPECT_NE(info.request_id, info.owner.generation);
     stream_id = info.owner.generation;
     events.push_back("start");
     reply = std::move(start);
+  }
+  void OnAudioStreamStart(const DisplayStreamInfo& info,
+                          scoped_refptr<AudioStreamStart> start) override {
+    EXPECT_EQ(kScreen, info.source);
+    EXPECT_EQ(DisplayStreamKind::kAudio, info.kind);
+    audio_id = info.owner.generation;
+    events.push_back("audio-start");
+    audio_reply = std::move(start);
   }
   void OnRefreshRequested(uint64_t id) override {
     EXPECT_EQ(stream_id, id);
@@ -61,6 +70,8 @@ class TestProvider final : public DisplayProvider {
 
   std::shared_ptr<DisplayConsent> consent;
   scoped_refptr<VideoStreamStart> reply;
+  scoped_refptr<AudioStreamStart> audio_reply;
+  uint64_t audio_id = 0;
   std::vector<uint64_t> request_ids;
   uint64_t stream_id = 0;
   std::vector<uint64_t> ended_ids;
@@ -88,17 +99,48 @@ class TestTransport final : public DisplayTransport {
   base::OnceCallback<void(bool)> registered;
 };
 
+class AudioTransport final : public MicrophoneTransport {
+ public:
+  void Register(base::UnguessableToken endpoint,
+                int channels,
+                RecordingEvents recording,
+                base::OnceCallback<void(bool)> reply) override {
+    EXPECT_EQ(2, channels);
+    registrations.push_back(endpoint);
+    events = std::move(recording);
+    registered = std::move(reply);
+  }
+  bool Push(base::UnguessableToken endpoint, MicrophonePacket packet) override {
+    pushed.push_back(endpoint);
+    return true;
+  }
+  void Revoke(base::UnguessableToken endpoint) override {
+    revocations.push_back(endpoint);
+  }
+
+  std::vector<base::UnguessableToken> registrations;
+  std::vector<base::UnguessableToken> pushed;
+  std::vector<base::UnguessableToken> revocations;
+  RecordingEvents events;
+  base::OnceCallback<void(bool)> registered;
+};
+
 class DisplayBrokerTest : public testing::Test {
  protected:
   using ReadyResult =
       base::expected<DisplayBroker::Granted, CaptureStartFailure>;
 
-  DisplayBrokerTest() {
+  DisplayBrokerTest() : DisplayBrokerTest(/*with_audio=*/false) {}
+  explicit DisplayBrokerTest(bool with_audio) {
     auto transport = std::make_unique<TestTransport>();
     transport_ = transport.get();
+    std::unique_ptr<AudioTransport> audio;
+    if (with_audio) {
+      audio = std::make_unique<AudioTransport>();
+      audio_ = audio.get();
+    }
     broker_ = std::make_unique<DisplayBroker>(provider_, std::move(transport),
-                                              owner_,
-                                              /*audio_supported=*/false);
+                                              owner_, std::move(audio));
   }
 
   CaptureRelease Request(bool audio = false) {
@@ -134,6 +176,7 @@ class DisplayBrokerTest : public testing::Test {
     broker_->Unbind();
     task_environment_.RunUntilIdle();
     transport_ = nullptr;
+    audio_ = nullptr;
     broker_.reset();
   }
 
@@ -145,6 +188,7 @@ class DisplayBrokerTest : public testing::Test {
   const CaptureViewOwner::Document document_ = owner_->OpenDocument();
   std::shared_ptr<TestProvider> provider_ = std::make_shared<TestProvider>();
   raw_ptr<TestTransport> transport_;
+  raw_ptr<AudioTransport> audio_;
   std::unique_ptr<DisplayBroker> broker_;
   std::optional<ReadyResult> ready_;
   int ready_count_ = 0;
@@ -324,6 +368,98 @@ TEST_F(DisplayBrokerTest, RegistrationFailureIsAStartFailure) {
   EXPECT_EQ(CaptureStartFailure::kError, ready_->error());
   EXPECT_EQ(std::vector{CaptureEndReason::kStartFailed}, provider_->endings);
   EXPECT_EQ(transport_->registrations, transport_->revocations);
+}
+
+class DisplayAudioBrokerTest : public DisplayBrokerTest {
+ protected:
+  DisplayAudioBrokerTest() : DisplayBrokerTest(/*with_audio=*/true) {}
+
+  // Consent with audio, both starts answered, video registered.
+  CaptureRelease StartPair() {
+    auto release = Request(/*audio=*/true);
+    EXPECT_TRUE(provider_->consent->Allow({kScreen, true}));
+    task_environment_.RunUntilIdle();
+    EXPECT_TRUE(provider_->reply->Started(kInitial, 3));
+    EXPECT_TRUE(provider_->audio_reply->Started(2, 8));
+    task_environment_.RunUntilIdle();
+    std::move(transport_->registered).Run(true);
+    return release;
+  }
+};
+
+TEST_F(DisplayAudioBrokerTest, AudioIsOfferedOnlyWhenRequested) {
+  auto release = Request(/*audio=*/false);
+  EXPECT_FALSE(provider_->consent->Allow({kScreen, true}));
+  EXPECT_TRUE(provider_->consent->Allow({kScreen, false}));
+  task_environment_.RunUntilIdle();
+  EXPECT_FALSE(provider_->audio_reply);
+}
+
+TEST_F(DisplayAudioBrokerTest, BothStreamsPublishTogetherOnOneSource) {
+  auto release = StartPair();
+  // Video is live, audio isn't registered yet: nothing is published.
+  EXPECT_FALSE(ready_);
+  ASSERT_EQ(1u, audio_->registrations.size());
+  std::move(audio_->registered).Run(true);
+  ASSERT_TRUE(ready_ && ready_->has_value());
+  EXPECT_EQ(audio_->registrations[0], ready_->value().audio);
+  EXPECT_NE(ready_->value().video, ready_->value().audio);
+  EXPECT_NE(provider_->stream_id, provider_->audio_id);
+  EXPECT_EQ((std::vector<std::string>{"request", "request-ended", "start",
+                                      "audio-start"}),
+            provider_->events);
+}
+
+TEST_F(DisplayAudioBrokerTest, AStartFailureBeforePublicationEndsBoth) {
+  auto release = Request(/*audio=*/true);
+  ASSERT_TRUE(provider_->consent->Allow({kScreen, true}));
+  task_environment_.RunUntilIdle();
+  ASSERT_TRUE(provider_->reply->Started(kInitial, 3));
+  ASSERT_TRUE(provider_->audio_reply->Fail(CaptureStartFailure::kNotFound));
+  task_environment_.RunUntilIdle();
+  ASSERT_TRUE(ready_);
+  EXPECT_EQ(CaptureStartFailure::kNotFound, ready_->error());
+  EXPECT_EQ((std::vector{CaptureEndReason::kStartFailed,
+                         CaptureEndReason::kStartFailed}),
+            provider_->endings);
+  EXPECT_EQ(1, ready_count_);
+}
+
+TEST_F(DisplayAudioBrokerTest, AudioEndsIndependentlyWithThePagesReason) {
+  auto release = StartPair();
+  std::move(audio_->registered).Run(true);
+  const auto audio = ready_->value().audio;
+  auto audio_release = broker_->ReleaseFor(audio);
+  EXPECT_FALSE(broker_->PushAudio(provider_->audio_id, {}));  // Not recording.
+  std::move(audio_->events.started).Run();
+  EXPECT_TRUE(broker_->PushAudio(provider_->audio_id, {}));
+  EXPECT_FALSE(broker_->PushAudio(provider_->stream_id, {}));  // Video.
+  // A page stop is recorded; the input pipe's close then retires it.
+  audio_release.RunAndReset(CaptureStopReason::kTrackStopped);
+  task_environment_.RunUntilIdle();
+  EXPECT_TRUE(provider_->endings.empty());
+  std::move(audio_->events.ended).Run(MicrophoneRecordingEnd::kStreamClosed);
+  task_environment_.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureEndReason::kTrackStopped}, provider_->endings);
+  EXPECT_EQ(std::vector{provider_->audio_id}, provider_->ended_ids);
+  EXPECT_EQ(std::vector{audio}, audio_->revocations);
+  EXPECT_FALSE(broker_->PushAudio(provider_->audio_id, {}));
+}
+
+TEST_F(DisplayAudioBrokerTest, PipeEndingsWithoutAPageReason) {
+  auto release = StartPair();
+  std::move(audio_->registered).Run(true);
+  std::move(audio_->events.started).Run();
+  // A lost AudioService is a device error; the video stream is unaffected.
+  std::move(audio_->events.ended).Run(MicrophoneRecordingEnd::kServiceLost);
+  task_environment_.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureEndReason::kDeviceError}, provider_->endings);
+  // A release without a page reason ends at once as a document end.
+  release.RunAndReset();
+  task_environment_.RunUntilIdle();
+  EXPECT_EQ((std::vector{CaptureEndReason::kDeviceError,
+                         CaptureEndReason::kDocumentEnded}),
+            provider_->endings);
 }
 
 }  // namespace

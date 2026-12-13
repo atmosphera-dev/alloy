@@ -211,6 +211,9 @@ class NativeView final : public CefClient,
     } else if (operation == capture::kMicrophoneDeviceError && capture_provider_ &&
                !closing_) {
       ok = capture_provider_->DeviceError(payload);
+    } else if (operation == capture::kMicrophoneMute && capture_provider_ &&
+               !closing_) {
+      ok = capture_provider_->Mute(payload);
     } else if (operation == capture::kMicrophoneUnbind && payload.empty()) {
       UnbindCapture();
       ok = true;
@@ -652,6 +655,9 @@ class NativeView final : public CefClient,
     capture::GuestMicrophoneHost::Sinks sinks;
     sinks.audio = [broker](uint64_t stream, capture::MicrophonePacket packet) {
       return broker->PushAudio(stream, std::move(packet));
+    };
+    sinks.mute = [broker](uint64_t stream, bool muted) {
+      return broker->SetMuted(stream, muted);
     };
     sinks.stop = [broker](uint64_t stream) { return broker->EndStream(stream); };
     sinks.device_error = [broker](uint64_t stream) {

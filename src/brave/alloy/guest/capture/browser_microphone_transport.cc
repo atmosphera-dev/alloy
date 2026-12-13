@@ -110,6 +110,14 @@ class AudioServiceMicrophoneTransport final
     }
   }
 
+  void SetMuted(Endpoint endpoint, bool muted) override {
+    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+    if (endpoints_.contains(endpoint)) {
+      // Ordered after Register on the same AudioService pipe.
+      content::GetAudioService().SetAlloyInputMuted(endpoint, muted);
+    }
+  }
+
   size_t FreeSlots(Endpoint endpoint) const override {
     const auto found = endpoints_.find(endpoint);
     return found == endpoints_.end() ||

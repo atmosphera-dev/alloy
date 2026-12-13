@@ -257,6 +257,29 @@ TEST_F(GuestMicrophoneClientTest, OnlyExactCreditAndOwnCompletionReopenRing) {
   EXPECT_EQ(std::vector{CaptureEndReason::kDisconnected}, provider->endings);
 }
 
+// Clarification 3: a mute is sent at once and muted writes aren't sent.
+TEST_F(GuestMicrophoneClientTest, MuteIsSentAndMutedWritesAreDropped) {
+  Bind();
+  ASSERT_NO_FATAL_FAILURE(StartMicrophone());
+  EXPECT_FALSE(feed->SetMuted(kOwner.generation, true));  // Not started.
+  ASSERT_TRUE(provider->start->Started(1, kDefaultAudioCapacity));
+  tasks.RunUntilIdle();
+  mapped_reply(ProviderResult::kOk, 0, {});
+  tasks.RunUntilIdle();
+  EXPECT_TRUE(feed->SetMuted(kOwner.generation, true));
+  EXPECT_EQ(kMicrophoneMute, calls.back().operation);
+  const auto mute = UnpackCameraMute(calls.back().payload);
+  ASSERT_TRUE(mute);
+  EXPECT_EQ(kOwner, mute->first);
+  EXPECT_TRUE(mute->second);
+  const auto sent = calls.size();
+  EXPECT_EQ(AudioWriteResult::kAccepted, Write(1));
+  EXPECT_EQ(sent, calls.size());
+  EXPECT_TRUE(feed->SetMuted(kOwner.generation, false));
+  EXPECT_EQ(AudioWriteResult::kAccepted, Write(2));
+  EXPECT_EQ(kMicrophonePacket, calls.back().operation);
+}
+
 // A Fail from the app is sent as the microphone's fail, not a ring.
 TEST_F(GuestMicrophoneClientTest, StartFailureIsSentAsAFail) {
   Bind();
@@ -636,8 +659,17 @@ TEST_F(GuestDisplayClientTest, AudioStartedSendsOneRingThenCreditedPackets) {
   EXPECT_EQ((GuestMicrophoneWatermark{2, 1}), guest_ring.Snapshot());
   EXPECT_EQ(AudioWriteResult::kInvalid,
             feed->WriteAudio(kOwner.generation, nullptr, 480, time, 0));
-  // Video calls don't address the audio stream.
-  EXPECT_FALSE(feed->SetMuted(kOwner.generation, true));
+  // Clarification 3: the audio stream's mute is sent at once, and muted
+  // writes aren't sent.
+  ASSERT_TRUE(feed->SetMuted(kOwner.generation, true));
+  EXPECT_EQ(kDisplayMute, calls.back().operation);
+  EXPECT_EQ(std::make_pair(kOwner, true), *UnpackCameraMute(calls.back().payload));
+  const auto muted_calls = calls.size();
+  time += base::Milliseconds(30);
+  EXPECT_EQ(AudioWriteResult::kAccepted,
+            feed->WriteAudio(kOwner.generation, pcm.data(), 1000, time, 0));
+  EXPECT_EQ(muted_calls, calls.size());
+  ASSERT_TRUE(feed->SetMuted(kOwner.generation, false));
   ASSERT_TRUE(feed->EndStream(kOwner.generation));
   EXPECT_EQ(kDisplayStop, calls.back().operation);
   ASSERT_TRUE(PackCameraEnd({kOwner, CaptureEndReason::kRevoked}, &payload));

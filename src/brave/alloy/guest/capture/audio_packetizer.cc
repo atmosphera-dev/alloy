@@ -43,6 +43,12 @@ AudioWriteResult AudioPacketizer::Write(const float* interleaved,
   }
   last_time_ = time;
 
+  if (muted_) {
+    muted_frames_ += frames;
+    Lose(waiting_.size() / channels_ + frames_lost_before + frames);
+    waiting_.clear();
+    return AudioWriteResult::kAccepted;
+  }
   if (frames_lost_before) {
     // A gap before this write: the waiting frames can't be continued.
     Lose(waiting_.size() / channels_ + frames_lost_before);
@@ -91,6 +97,10 @@ AudioWriteResult AudioPacketizer::Write(const float* interleaved,
     waiting_.erase(waiting_.begin(), waiting_.begin() + used * channels_);
   }
   return AudioWriteResult::kAccepted;
+}
+
+void AudioPacketizer::SetMuted(bool muted) {
+  muted_ = muted;
 }
 
 MicrophonePacketGap AudioPacketizer::pending_gap() const {

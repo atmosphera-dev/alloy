@@ -576,7 +576,12 @@ alloy::capture::AudioWriteResult WriteAlloyDisplayAudio(
 bool SetAlloyDisplayMuted(WebContents& view, uint64_t stream_id, bool muted) {
   auto* state = FindDisplayView(view);
   auto* stream = state ? state->FindStream(stream_id) : nullptr;
-  return stream && stream->SetMuted(muted);
+  if (stream) {
+    return stream->SetMuted(muted);
+  }
+  // A display audio stream (clarification 3).
+  return state && state->broker() &&
+         state->broker()->SetAudioMuted(stream_id, muted);
 }
 
 bool EndAlloyDisplayStream(WebContents& view, uint64_t stream_id) {

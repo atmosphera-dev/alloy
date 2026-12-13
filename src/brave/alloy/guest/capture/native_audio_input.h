@@ -6,9 +6,11 @@
 #include <array>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "base/callback_list.h"
 #include "base/containers/span.h"
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
@@ -67,7 +69,12 @@ class NativeAudioInput final : public media::AudioInputStream {
   bool SetAutomaticGainControl(bool enabled) override;
   bool GetAutomaticGainControl() override;
   bool IsMuted() override;
+  // The app's mute (clarification 3), pushed to subscribers as it changes
+  // rather than polled.
+  std::optional<base::CallbackListSubscription> AddMuteStateChangeCallback(
+      base::RepeatingCallback<void(bool)> callback) override;
   void SetOutputDeviceForAec(const std::string& device_id) override;
+  void SetMuted(bool muted);
 
   MicrophoneIngressResult PushPacket(base::span<const float> planar_pcm,
                                     base::TimeTicks first_sample_time,
@@ -96,6 +103,8 @@ class NativeAudioInput final : public media::AudioInputStream {
   base::TimeTicks last_capture_;
   bool open_ = false;
   bool revoked_ = false;
+  bool muted_ = false;
+  base::RepeatingCallbackList<void(bool)> mute_callbacks_;
   base::WeakPtrFactory<NativeAudioInput> weak_factory_{this};
 };
 

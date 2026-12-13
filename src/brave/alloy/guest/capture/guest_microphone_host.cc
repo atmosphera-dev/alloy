@@ -185,6 +185,13 @@ bool GuestMicrophoneHost::DeviceError(const std::string& payload) {
   return stream && sinks_.device_error(stream->info.owner.generation);
 }
 
+bool GuestMicrophoneHost::Mute(const std::string& payload) {
+  const auto mute = UnpackCameraMute(payload);
+  auto* stream = mute ? Find(mute->first) : nullptr;
+  return stream && stream->ring && sinks_.mute &&
+         sinks_.mute(stream->info.owner.generation, mute->second);
+}
+
 // 2A (o): the terminal record is handed over once, synchronously, as the
 // stream retires; the ring is snapshotted at that moment (2A (k)).
 void GuestMicrophoneHost::OnAudioStreamAccounting(

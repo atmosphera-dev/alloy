@@ -116,6 +116,9 @@ class MicrophoneTransport {
     return {};
   }
   virtual void Revoke(base::UnguessableToken endpoint) = 0;
+  // The app's mute of a registered endpoint, pushed to the page at once
+  // (clarification 3).
+  virtual void SetMuted(base::UnguessableToken endpoint, bool muted) {}
 };
 
 // One per view. Only the view's native adapter may mint or retire documents.
@@ -177,6 +180,9 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
   bool DeviceError(uint64_t stream_id);
   // The app's transport broke its contract (2A (l)): PROTOCOL_FAULT.
   bool ProtocolFault(uint64_t stream_id);
+  // Clarification 3: the page's track mutes or unmutes at once; writes while
+  // muted are accepted, dropped and counted. False for an ended stream.
+  bool SetMuted(uint64_t stream_id, bool muted);
   void Close();
 
  private:
@@ -206,6 +212,7 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
     guest::ViewReferee::Ticket ticket;
     Stage stage = Stage::kPending;
     bool recording = false;
+    bool muted = false;
     std::unique_ptr<AudioPacketizer> packetizer;  // Once Started.
     CaptureStopReason stop_reason = CaptureStopReason::kUnspecified;
     CaptureEndReason end_reason = CaptureEndReason::kDocumentEnded;

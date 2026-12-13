@@ -50,6 +50,10 @@ CONTENT_EXPORT bool EndAlloyMicrophoneStream(WebContents& view,
                                              uint64_t stream_id);
 CONTENT_EXPORT bool FailAlloyMicrophoneStream(WebContents& view,
                                               uint64_t stream_id);
+// The app's mute (clarification 3): the page's track mutes at once.
+CONTENT_EXPORT bool SetAlloyMicrophoneMuted(WebContents& view,
+                                            uint64_t stream_id,
+                                            bool muted);
 
 // Capture synchronously on UI at Mojo receiver binding. Copies can pass
 // through IO, but only UI may resolve them. A stale copy cannot reacquire

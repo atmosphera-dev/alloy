@@ -257,9 +257,11 @@ TEST_F(GuestDisplayHostTest, AudioStartIsAnsweredOnceByTheAppsRing) {
   EXPECT_TRUE(host_.DeviceError(payload));
   EXPECT_EQ(std::vector<uint64_t>{kAudio.generation}, stops_);
   EXPECT_EQ(std::vector<uint64_t>{kAudio.generation}, errors_);
-  // Audio isn't muted through the video mute.
+  // Clarification 3: a started audio stream takes the app's mute too.
   ASSERT_TRUE(PackCameraMute(kAudio, true, &payload));
-  EXPECT_FALSE(host_.Mute(payload));
+  EXPECT_TRUE(host_.Mute(payload));
+  EXPECT_EQ((std::vector<std::pair<uint64_t, bool>>{{kAudio.generation, true}}),
+            mutes_);
 }
 
 TEST_F(GuestDisplayHostTest, AnUnmappableRingFailsTheAudioStart) {

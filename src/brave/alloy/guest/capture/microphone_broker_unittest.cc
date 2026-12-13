@@ -99,6 +99,9 @@ class Transport final : public MicrophoneTransport {
     recording.erase(endpoint);
     revoked.push_back(endpoint);
   }
+  void SetMuted(Endpoint endpoint, bool muted) override {
+    mutes.push_back({endpoint, muted});
+  }
   void StartRecording(Endpoint endpoint) {
     auto event = std::move(recording.at(endpoint).started);
     std::move(event).Run();
@@ -119,6 +122,7 @@ class Transport final : public MicrophoneTransport {
   std::vector<Endpoint> revoked;
   std::map<Endpoint, RecordingEvents> recording;
   std::vector<std::pair<Endpoint, base::TimeTicks>> packets;
+  std::vector<std::pair<Endpoint, bool>> mutes;
 };
 
 class MicrophoneBrokerTest : public testing::Test {
@@ -635,6 +639,43 @@ TEST_F(MicrophoneBrokerTest, EndRevokesTheGrantButDeviceErrorKeepsIt) {
   EXPECT_FALSE(broker->HasConsent(document, catalog_id));
   Live(&release);
   EXPECT_EQ(2u, provider->requests.size());
+}
+
+// Clarification 3: SetMuted reaches the utility at once (after Register,
+// for a mute set before it), and writes while muted are dropped, not sent.
+TEST_F(MicrophoneBrokerTest, SetMutedIsPushedAndMutedWritesAreDropped) {
+  Bind();
+  transport->delay_registration = true;
+  std::optional<ReadyResult> ready;
+  auto release = Request(document, &ready);
+  EXPECT_TRUE(std::move(provider->consent)->Allow("mic"));
+  tasks.RunUntilIdle();
+  const auto id = StreamId();
+  EXPECT_TRUE(broker->SetMuted(id, true));
+  EXPECT_TRUE(transport->mutes.empty());  // Not registered yet.
+  EXPECT_TRUE(provider->reply->Started(1, 8));
+  tasks.RunUntilIdle();
+  ASSERT_EQ(1u, transport->registered.size());
+  const auto endpoint = transport->registered.front();
+  EXPECT_EQ((std::vector{std::pair{endpoint, true}}), transport->mutes);
+  std::move(transport->registered_callback).Run(true);
+  tasks.RunUntilIdle();
+  transport->StartRecording(endpoint);
+  const float pcm[kAudioPacketFrames] = {};
+  const auto time = base::TimeTicks::Now();
+  EXPECT_EQ(AudioWriteResult::kAccepted,
+            broker->WriteAudio(id, pcm, kAudioPacketFrames, time, 0));
+  EXPECT_TRUE(transport->packets.empty());
+  EXPECT_TRUE(broker->SetMuted(id, false));
+  EXPECT_EQ((std::vector{std::pair{endpoint, true}, std::pair{endpoint, false}}),
+            transport->mutes);
+  EXPECT_EQ(AudioWriteResult::kAccepted,
+            broker->WriteAudio(id, pcm, kAudioPacketFrames,
+                               time + base::Milliseconds(10), 0));
+  EXPECT_EQ(1u, transport->packets.size());
+  release.RunAndReset();
+  tasks.RunUntilIdle();
+  EXPECT_FALSE(broker->SetMuted(id, true));
 }
 
 }  // namespace

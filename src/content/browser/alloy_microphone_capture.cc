@@ -268,6 +268,14 @@ bool EndAlloyMicrophoneStream(WebContents& view, uint64_t stream_id) {
   return broker && broker->EndStream(stream_id);
 }
 
+bool SetAlloyMicrophoneMuted(WebContents& view,
+                             uint64_t stream_id,
+                             bool muted) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  auto* broker = FindMicrophoneBroker(view);
+  return broker && broker->SetMuted(stream_id, muted);
+}
+
 bool FailAlloyMicrophoneStream(WebContents& view, uint64_t stream_id) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   auto* broker = FindMicrophoneBroker(view);

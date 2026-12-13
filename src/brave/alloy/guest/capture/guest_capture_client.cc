@@ -849,7 +849,33 @@ class Client final : public guest::ExtensionSink,
     pool->Release(credit);
   }
 
+  // Clarification 3 for an audio stream: muted writes are dropped and
+  // counted here, and the guest mutes the page's track at once.
+  bool SetAudioMuted(Owner owner, AudioPacketizer* packetizer, bool mapped,
+                     const char* operation, bool muted) {
+    std::string payload;
+    if (retired_ || !packetizer || !mapped ||
+        !PackCameraMute(owner, muted, &payload)) {
+      return false;
+    }
+    packetizer->SetMuted(muted);
+    return endpoint_.call(Feature::kCapture, operation, std::move(payload), {});
+  }
+
   bool SetMuted(uint64_t stream_id, bool muted) override {
+    if (const auto microphone = microphone_streams_.find(stream_id);
+        microphone != microphone_streams_.end()) {
+      auto& stream = microphone->second;
+      return SetAudioMuted(stream.info.owner, stream.packetizer.get(),
+                           stream.ring_mapped, kMicrophoneMute, muted);
+    }
+    if (const auto display = display_streams_.find(stream_id);
+        display != display_streams_.end() &&
+        display->second.info.kind == DisplayStreamKind::kAudio) {
+      auto& stream = display->second;
+      return SetAudioMuted(stream.info.owner, stream.packetizer.get(),
+                           stream.ring_mapped, kDisplayMute, muted);
+    }
     auto* pool = FindPool(stream_id);
     const auto camera = camera_streams_.find(stream_id);
     const bool is_camera = camera != camera_streams_.end();

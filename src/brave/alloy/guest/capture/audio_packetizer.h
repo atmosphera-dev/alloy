@@ -45,6 +45,12 @@ class AudioPacketizer {
   MicrophonePacketGap TakePendingGap();
   uint64_t invalid_writes() const { return invalid_writes_; }
 
+  // Clarification 3: while muted, valid writes are accepted but dropped,
+  // with the waiting frames: counted, and carried as a gap by the next
+  // packet. Invalid writes stay INVALID.
+  void SetMuted(bool muted);
+  uint64_t muted_frames() const { return muted_frames_; }
+
  private:
   void Lose(uint64_t frames);
 
@@ -56,6 +62,8 @@ class AudioPacketizer {
   uint64_t lost_frames_ = 0;
   unsigned int lost_events_ = 0;
   uint64_t invalid_writes_ = 0;
+  bool muted_ = false;
+  uint64_t muted_frames_ = 0;
 };
 
 }  // namespace alloy::capture

@@ -34,6 +34,8 @@ class MEDIA_EXPORT NativeAudioSources {
                               base::TimeTicks time,
                               const media::AudioGlitchInfo& gap);
   void Revoke(const std::string& endpoint);
+  // The app's mute for a registered endpoint, kept for a stream opened later.
+  bool SetMuted(const std::string& endpoint, bool muted);
 
  private:
   struct Source {
@@ -41,6 +43,7 @@ class MEDIA_EXPORT NativeAudioSources {
     size_t capacity;
     NativeAudioInput::RecordingEvents events;
     raw_ptr<NativeAudioInput> stream = nullptr;
+    bool muted = false;
   };
 
   void ReleaseStream(const std::string& endpoint,

@@ -129,6 +129,10 @@ class AudioTransport final : public MicrophoneTransport {
   void Revoke(base::UnguessableToken endpoint) override {
     revocations.push_back(endpoint);
   }
+  void SetMuted(base::UnguessableToken endpoint, bool muted) override {
+    mutes.push_back({endpoint, muted});
+  }
+  std::vector<std::pair<base::UnguessableToken, bool>> mutes;
 
   std::vector<base::UnguessableToken> registrations;
   std::vector<size_t> capacities;
@@ -543,6 +547,25 @@ TEST_F(DisplayAudioBrokerTest, AudioEndsIndependentlyWithThePagesReason) {
   EXPECT_FALSE(broker_->PushAudio(provider_->audio_id, {}));
   EXPECT_EQ(AudioWriteResult::kEnded,
             Write(provider_->audio_id, pcm, kAudioPacketFrames));
+}
+
+// Clarification 3 for display audio: the mute reaches the utility at once,
+// muted writes are dropped, and video streams take no audio mute.
+TEST_F(DisplayAudioBrokerTest, AudioMuteIsPushedAndMutedWritesAreDropped) {
+  auto release = StartPair();
+  std::move(audio_->registered).Run(true);
+  const auto audio = ready_->value().audio;
+  std::move(audio_->events.started).Run();
+  EXPECT_FALSE(broker_->SetAudioMuted(provider_->stream_id, true));
+  EXPECT_TRUE(broker_->SetAudioMuted(provider_->audio_id, true));
+  EXPECT_EQ((std::vector{std::pair{audio, true}}), audio_->mutes);
+  const std::vector<float> pcm(2 * kAudioPacketFrames, 0.5f);
+  EXPECT_EQ(AudioWriteResult::kAccepted,
+            Write(provider_->audio_id, pcm, kAudioPacketFrames));
+  EXPECT_TRUE(audio_->packets.empty());
+  EXPECT_TRUE(broker_->SetAudioMuted(provider_->audio_id, false));
+  EXPECT_EQ((std::vector{std::pair{audio, true}, std::pair{audio, false}}),
+            audio_->mutes);
 }
 
 // v3 section 4, row 3: interleaved writes of up to 8192 frames become 10 ms

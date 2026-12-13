@@ -68,6 +68,9 @@ class GuestMicrophoneHostTest : public testing::Test {
     sinks.audio = [this](uint64_t id, MicrophonePacket packet) {
       return broker->PushAudio(id, std::move(packet));
     };
+    sinks.mute = [this](uint64_t id, bool muted) {
+      return broker->SetMuted(id, muted);
+    };
     sinks.stop = [this](uint64_t id) { return broker->EndStream(id); };
     sinks.device_error = [this](uint64_t id) { return broker->DeviceError(id); };
     sinks.protocol_fault = [this](uint64_t id) {
@@ -324,6 +327,23 @@ INSTANTIATE_TEST_SUITE_P(EveryEnding, GuestMicrophoneEndingTest,
                     Ending::kClose, Ending::kDisconnect));
 
 // The app's End() and a late device failure reach the broker by stream.
+// The app's mute of a started stream reaches the broker; unknown or
+// unstarted streams are refused.
+TEST_F(GuestMicrophoneHostTest, MuteOfAStartedStreamReachesTheBroker) {
+  Request();
+  ASSERT_TRUE(Consent(request));
+  std::string payload;
+  ASSERT_TRUE(PackCameraMute(owner, true, &payload));
+  EXPECT_FALSE(host->Mute(payload));  // No ring yet.
+  ring = std::make_unique<GuestMicrophoneRing>(
+      owner, guest::media::ClockSample{-1000, 2, 1});
+  ASSERT_TRUE(ring->Configure(1, kDefaultAudioCapacity));
+  ASSERT_TRUE(Map(ring->DuplicateRing()));
+  EXPECT_TRUE(host->Mute(payload));
+  ASSERT_TRUE(PackCameraMute(request, true, &payload));
+  EXPECT_FALSE(host->Mute(payload));
+}
+
 TEST_F(GuestMicrophoneHostTest, AppStopAndDeviceErrorEndTheStream) {
   ASSERT_NO_FATAL_FAILURE(Start());
   std::string payload;

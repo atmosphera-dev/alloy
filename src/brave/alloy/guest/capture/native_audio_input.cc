@@ -81,7 +81,25 @@ void NativeAudioInput::SetVolume(double volume) {}
 double NativeAudioInput::GetVolume() { return 0.0; }
 bool NativeAudioInput::SetAutomaticGainControl(bool enabled) { return false; }
 bool NativeAudioInput::GetAutomaticGainControl() { return false; }
-bool NativeAudioInput::IsMuted() { return false; }
+bool NativeAudioInput::IsMuted() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  return muted_;
+}
+
+std::optional<base::CallbackListSubscription>
+NativeAudioInput::AddMuteStateChangeCallback(
+    base::RepeatingCallback<void(bool)> callback) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  return mute_callbacks_.Add(std::move(callback));
+}
+
+void NativeAudioInput::SetMuted(bool muted) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (muted_ != muted) {
+    muted_ = muted;
+    mute_callbacks_.Notify(muted);
+  }
+}
 void NativeAudioInput::SetOutputDeviceForAec(const std::string& device_id) {}
 
 MicrophoneIngressResult NativeAudioInput::PushPacket(

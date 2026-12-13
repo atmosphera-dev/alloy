@@ -168,6 +168,9 @@ class DisplayBroker {
   void RevokeDocument(CaptureViewOwner::Document document);
   // A later Fail from the app: the live stream ends as a device error.
   bool DeviceError(uint64_t stream_id);
+  // Clarification 3 for a display audio stream: the page's track mutes at
+  // once; writes while muted are accepted, dropped and counted.
+  bool SetAudioMuted(uint64_t stream_id, bool muted);
   // The app's transport broke its contract (an invalid ring watermark, 2A
   // (l)): the stream ends PROTOCOL_FAULT.
   bool ProtocolFault(uint64_t stream_id);
@@ -199,6 +202,7 @@ class DisplayBroker {
     // Audio streams.
     scoped_refptr<AudioStreamStart> audio_reply;
     bool recording = false;
+    bool muted = false;
     std::unique_ptr<AudioPacketizer> packetizer;  // Once Started.
     CaptureStopReason stop_reason = CaptureStopReason::kUnspecified;
   };

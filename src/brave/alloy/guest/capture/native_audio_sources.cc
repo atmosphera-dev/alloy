@@ -72,7 +72,21 @@ media::AudioInputStream* NativeAudioSources::OpenStream(
       base::BindOnce(&NativeAudioSources::ReleaseStream, base::Unretained(this),
                       endpoint, std::move(release)),
       std::move(it->second.events));
+  it->second.stream->SetMuted(it->second.muted);
   return it->second.stream;
+}
+
+bool NativeAudioSources::SetMuted(const std::string& endpoint, bool muted) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  const auto it = sources_.find(endpoint);
+  if (it == sources_.end()) {
+    return false;
+  }
+  it->second.muted = muted;
+  if (it->second.stream) {
+    it->second.stream->SetMuted(muted);
+  }
+  return true;
 }
 
 MicrophoneIngressResult NativeAudioSources::Push(

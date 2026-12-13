@@ -29,8 +29,12 @@ class GuestMicrophoneHost final : public MicrophoneProvider {
   // One packet read from the app's ring, by stream ID.
   using AudioSink = std::function<bool(uint64_t, MicrophonePacket)>;
 
+  // The app's mute of a started stream, by stream ID.
+  using MuteSink = std::function<bool(uint64_t, bool)>;
+
   struct Sinks {
     AudioSink audio;
+    MuteSink mute;
     StreamControl stop;
     StreamControl device_error;
     StreamControl protocol_fault;
@@ -56,6 +60,7 @@ class GuestMicrophoneHost final : public MicrophoneProvider {
   bool Samples(const std::string& payload, std::string* receipt);
   bool Stop(const std::string& payload);
   bool DeviceError(const std::string& payload);
+  bool Mute(const std::string& payload);
 
   void OnCaptureRequest(const MicrophoneRequestInfo& info,
                         std::shared_ptr<DeviceConsent> consent) override;

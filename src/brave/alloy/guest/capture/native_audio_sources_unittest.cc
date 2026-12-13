@@ -159,5 +159,32 @@ TEST(NativeAudioSourcesTest, SignalsRecordingNotOpeningAndEndsOnce) {
   }
 }
 
+// Clarification 3: the app's mute is pushed to the stream's subscribers at
+// once, and a mute set before the stream opens applies when it does.
+TEST(NativeAudioSourcesTest, MuteIsPushedAndKeptForALaterStream) {
+  base::test::SingleThreadTaskEnvironment tasks;
+  NativeAudioSources sources;
+  const auto endpoint = base::UnguessableToken::Create().ToString();
+  EXPECT_FALSE(sources.SetMuted(endpoint, true));
+  ASSERT_TRUE(sources.Register(endpoint, 1, kMinAudioCapacity));
+  EXPECT_TRUE(sources.SetMuted(endpoint, true));
+  auto* stream = sources.OpenStream(endpoint, sources.Parameters(endpoint),
+                                    base::BindOnce(&DeleteStream));
+  ASSERT_TRUE(stream);
+  EXPECT_TRUE(stream->IsMuted());
+  std::vector<bool> pushed;
+  auto subscription = stream->AddMuteStateChangeCallback(
+      base::BindRepeating([](std::vector<bool>* out, bool muted) {
+        out->push_back(muted);
+      }, &pushed));
+  ASSERT_TRUE(subscription);
+  EXPECT_TRUE(sources.SetMuted(endpoint, false));
+  EXPECT_TRUE(sources.SetMuted(endpoint, false));
+  EXPECT_EQ(std::vector<bool>{false}, pushed);
+  EXPECT_FALSE(stream->IsMuted());
+  subscription.reset();
+  stream->Close();
+}
+
 }  // namespace
 }  // namespace alloy::capture

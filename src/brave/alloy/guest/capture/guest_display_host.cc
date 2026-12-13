@@ -128,8 +128,8 @@ bool GuestDisplayHost::Fail(const std::string& payload) {
 bool GuestDisplayHost::Mute(const std::string& payload) {
   const auto mute = UnpackCameraMute(payload);
   auto* stream = mute ? Find(mute->first) : nullptr;
-  return stream && stream->info.kind == DisplayStreamKind::kVideo &&
-         stream->capacity &&
+  // A started video stream, or a display audio stream with its ring.
+  return stream && stream->capacity &&
          sinks_.mute(stream->info.owner.generation, mute->second);
 }
 

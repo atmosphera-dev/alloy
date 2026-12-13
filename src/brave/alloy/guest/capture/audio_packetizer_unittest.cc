@@ -148,5 +148,31 @@ TEST(AudioPacketizerTest, InvalidWritesAreCountedAndTheStreamContinues) {
   EXPECT_EQ(0u, packets[1].gap_count);  // An invalid write isn't a gap.
 }
 
+// Clarification 3: muted writes are accepted, dropped and counted; the next
+// packet after unmuting carries them as one gap.
+TEST(AudioPacketizerTest, MutedWritesAreDroppedCountedAndCarriedAsAGap) {
+  AudioPacketizer packetizer(1);
+  std::vector<float> pcm(kAudioPacketFrames, 0.5f);
+  std::vector<MicrophonePacket> packets;
+  const auto start = base::TimeTicks() + base::Seconds(1);
+  packetizer.SetMuted(true);
+  EXPECT_EQ(AudioWriteResult::kAccepted,
+            packetizer.Write(pcm.data(), pcm.size(), start, 0, 8, &packets));
+  EXPECT_EQ(AudioWriteResult::kInvalid,
+            packetizer.Write(nullptr, pcm.size(), start + base::Milliseconds(10),
+                             0, 8, &packets));
+  EXPECT_TRUE(packets.empty());
+  EXPECT_EQ(kAudioPacketFrames, packetizer.muted_frames());
+  EXPECT_EQ(1u, packetizer.pending_gap().count);
+  packetizer.SetMuted(false);
+  EXPECT_EQ(AudioWriteResult::kAccepted,
+            packetizer.Write(pcm.data(), pcm.size(),
+                             start + base::Milliseconds(20), 0, 8, &packets));
+  ASSERT_EQ(1u, packets.size());
+  EXPECT_EQ(1u, packets[0].gap_count);
+  EXPECT_EQ(base::Milliseconds(10), packets[0].gap_duration);
+  EXPECT_EQ(kAudioPacketFrames, packetizer.muted_frames());
+}
+
 }  // namespace
 }  // namespace alloy::capture

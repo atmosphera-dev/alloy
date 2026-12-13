@@ -349,6 +349,7 @@ void MicrophoneBroker::OnStartAnswer(Endpoint endpoint,
   }
   stream->stage = Stage::kRegistering;
   stream->packetizer = std::make_unique<AudioPacketizer>(result->channels);
+  stream->packetizer->SetMuted(stream->muted);
   transport_->Register(
       endpoint, result->channels, result->capacity,
       {base::BindOnce(&MicrophoneBroker::OnRecordingStarted,
@@ -357,6 +358,9 @@ void MicrophoneBroker::OnStartAnswer(Endpoint endpoint,
                       weak_factory_.GetWeakPtr(), endpoint)},
       base::BindOnce(&MicrophoneBroker::OnRegistered,
                      weak_factory_.GetWeakPtr(), endpoint));
+  if (stream->muted) {
+    transport_->SetMuted(endpoint, true);
+  }
 }
 
 void MicrophoneBroker::OnRegistered(Endpoint endpoint, bool registered) {
@@ -487,6 +491,23 @@ bool MicrophoneBroker::ProtocolFault(uint64_t stream_id) {
   }
   scoped_refptr<MicrophoneBroker> keep_alive(this);
   End(endpoint, CaptureEndReason::kProtocolFault);
+  return true;
+}
+
+bool MicrophoneBroker::SetMuted(uint64_t stream_id, bool muted) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  const auto endpoint = FindStream(stream_id);
+  auto* stream = endpoint.is_empty() ? nullptr : FindLive(endpoint);
+  if (!stream) {
+    return false;
+  }
+  stream->muted = muted;
+  if (stream->packetizer) {
+    stream->packetizer->SetMuted(muted);
+  }
+  if (stream->stage != Stage::kPending) {
+    transport_->SetMuted(endpoint, muted);
+  }
   return true;
 }
 

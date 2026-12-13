@@ -237,6 +237,7 @@ void DisplayBroker::OnAudioStartAnswer(Endpoint endpoint,
   }
   stream->stage = Stage::kRegistering;
   stream->packetizer = std::make_unique<AudioPacketizer>(result->channels);
+  stream->packetizer->SetMuted(stream->muted);
   audio_transport_->Register(
       endpoint, result->channels, result->capacity,
       {base::BindOnce(&DisplayBroker::OnRecordingStarted,
@@ -245,6 +246,9 @@ void DisplayBroker::OnAudioStartAnswer(Endpoint endpoint,
                       weak_factory_.GetWeakPtr(), endpoint)},
       base::BindOnce(&DisplayBroker::OnRegistered, weak_factory_.GetWeakPtr(),
                      endpoint));
+  if (stream->muted) {
+    audio_transport_->SetMuted(endpoint, true);
+  }
 }
 
 void DisplayBroker::OnRecordingStarted(Endpoint endpoint) {
@@ -434,6 +438,23 @@ bool DisplayBroker::DeviceError(uint64_t stream_id) {
     return false;
   }
   End(endpoint, CaptureEndReason::kDeviceError);
+  return true;
+}
+
+bool DisplayBroker::SetAudioMuted(uint64_t stream_id, bool muted) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  const auto endpoint = FindStream(stream_id);
+  auto* stream = endpoint.is_empty() ? nullptr : FindLive(endpoint);
+  if (!stream || stream->info.kind != DisplayStreamKind::kAudio) {
+    return false;
+  }
+  stream->muted = muted;
+  if (stream->packetizer) {
+    stream->packetizer->SetMuted(muted);
+  }
+  if (stream->stage != Stage::kPending) {
+    audio_transport_->SetMuted(endpoint, muted);
+  }
   return true;
 }
 

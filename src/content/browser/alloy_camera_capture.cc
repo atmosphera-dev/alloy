@@ -425,6 +425,20 @@ class CameraView final : public WebContentsObserver,
     }
   }
 
+  bool SetCatalog(std::vector<CameraCatalogEntry> catalog) {
+    if (!broker_ || !alloy::capture::IsValidCameraCatalog(catalog)) {
+      return false;
+    }
+    const auto removed = alloy::capture::RemovedCameraIds(catalog_, catalog);
+    catalog_ = std::move(catalog);
+    auto* requests = GetOrCreateAlloyDeviceRequests(*web_contents());
+    for (const auto& device : removed) {
+      requests->RemoveCamera(device);
+      broker_->RemoveDevice(device);
+    }
+    return true;
+  }
+
   bool Bind(std::shared_ptr<CameraProvider> provider,
             std::vector<CameraCatalogEntry> catalog,
             bool app_pools) {
@@ -531,6 +545,14 @@ void OnAlloyCameraDeviceStarting(GlobalRenderFrameHostId frame,
   if (state) {
     state->OnDeviceStarting(device_id, requested);
   }
+}
+
+bool SetAlloyCameraCatalog(WebContents& view,
+                           std::vector<CameraCatalogEntry> catalog) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  auto* state = view.IsBeingDestroyed() ? nullptr
+                                        : CameraView::FromWebContents(&view);
+  return state && state->SetCatalog(std::move(catalog));
 }
 
 bool SetAlloyCameraMuted(WebContents& view, uint64_t stream_id, bool muted) {

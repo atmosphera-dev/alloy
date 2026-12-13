@@ -46,6 +46,10 @@ class GuestCaptureFeed {
                           base::span<const GuestVideoPlane> planes,
                           base::TimeTicks captured) = 0;
   virtual bool SetMuted(uint64_t stream_id, bool muted) = 0;
+  // v3 section 2, row 4: the bound camera binding's whole catalog, sent in
+  // order with the binding's other calls. False, with nothing sent, for an
+  // invalid catalog or a binding without a camera provider.
+  virtual bool SetCameraCatalog(std::vector<CameraCatalogEntry> catalog) = 0;
   // Display streams: the app ends a live stream (REVOKED), or reports a late
   // device failure (DEVICE_ERROR).
   virtual bool EndStream(uint64_t stream_id) = 0;

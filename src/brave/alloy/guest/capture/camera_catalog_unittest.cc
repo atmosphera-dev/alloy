@@ -64,6 +64,25 @@ TEST(CameraCatalog, RejectsInvalidCatalogBeforeItCanReplaceTheOldOne) {
   EXPECT_FALSE(IsValidCameraCatalog(catalog));
 }
 
+TEST(CameraCatalog, ListsTheDevicesANewCatalogRemoves) {
+  const CameraCatalogEntry before[] = {
+      {"first", "First", "group", {kArgb}},
+      {"second", "Second", "group", {kNv12}},
+      {"third", "Third", "group", {kYuy2}},
+  };
+  // "second" changes its formats and stays; "first" and "third" leave.
+  const CameraCatalogEntry after[] = {
+      {"second", "Second", "group", {kArgb, kYuy2}},
+      {"fourth", "Fourth", "group", {kNv12}},
+  };
+  EXPECT_EQ(RemovedCameraIds(before, after),
+            (std::vector<std::string>{"first", "third"}));
+  EXPECT_EQ(RemovedCameraIds(before, {}),
+            (std::vector<std::string>{"first", "second", "third"}));
+  EXPECT_TRUE(RemovedCameraIds({}, after).empty());
+  EXPECT_TRUE(RemovedCameraIds(after, after).empty());
+}
+
 TEST(CameraCatalog, ResolvesOnlyAlignedLiveCandidatesInRendererOrder) {
   const CameraCatalogEntry catalog[] = {
       {"first", "First", "group", {kArgb}},

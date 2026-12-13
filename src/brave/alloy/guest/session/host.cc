@@ -688,11 +688,15 @@ class NativeView final : public CefClient,
     capture_binding_ = capture_broker_->Bind(capture_provider_);
   }
   // One app camera binding per view, on the same capture owner and referee
-  // as the microphone. The broker holds the host until it is unbound.
+  // as the microphone. The broker holds the host until it is unbound. Once
+  // bound, a catalog replaces the whole camera list (v3 section 2, row 4).
   bool BindCamera(const std::string& payload) {
     auto catalog = capture::UnpackCameraCatalog(payload);
-    if (camera_ || closing_ || !capture_broker_ || !web_contents() || !catalog) {
+    if (closing_ || !capture_broker_ || !web_contents() || !catalog) {
       return false;
+    }
+    if (camera_) {
+      return content::SetAlloyCameraCatalog(*web_contents(), std::move(*catalog));
     }
     auto weak = weak_.GetWeakPtr();
     auto host = std::make_shared<capture::GuestCameraHost>(

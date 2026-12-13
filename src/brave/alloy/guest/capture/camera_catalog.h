@@ -25,6 +25,13 @@ std::optional<media::VideoCaptureFormat> ToChromiumCameraFormat(
 
 bool IsValidCameraCatalog(base::span<const CameraCatalogEntry> catalog);
 
+// v3 section 2, row 4: the IDs of |before| that |after| no longer lists, in
+// |before|'s order. Their streams end DEVICE_REMOVED and their grants drop; a
+// device that stays keeps streaming even if its formats changed.
+std::vector<std::string> RemovedCameraIds(
+    base::span<const CameraCatalogEntry> before,
+    base::span<const CameraCatalogEntry> after);
+
 // The device format Chromium's |requested| format names, if any.
 std::optional<VideoStreamFormat> FindCameraFormat(
     base::span<const VideoStreamFormat> formats,

@@ -429,6 +429,30 @@ class GuestCameraClientTest : public GuestMicrophoneClientTest {
   std::shared_ptr<GuestCaptureFeed> feed;
 };
 
+TEST_F(GuestCameraClientTest, ALaterCatalogIsSentInOrderAndValidatedFirst) {
+  BindCamera();
+  const size_t sent = calls.size();
+  EXPECT_FALSE(feed->SetCameraCatalog({{"cam", "Camera", "", {kCameraFormat}},
+                                       {"cam", "Again", "", {kCameraFormat}}}));
+  EXPECT_FALSE(feed->SetCameraCatalog({{"", "No ID", "", {kCameraFormat}}}));
+  EXPECT_EQ(sent, calls.size());
+  ASSERT_TRUE(feed->SetCameraCatalog({{"other", "Other", "", {kCameraFormat}}}));
+  ASSERT_TRUE(feed->SetCameraCatalog({}));
+  ASSERT_EQ(sent + 2, calls.size());
+  EXPECT_EQ(kCameraCatalog, calls[sent].operation);
+  const auto replaced = UnpackCameraCatalog(calls[sent].payload);
+  ASSERT_TRUE(replaced && replaced->size() == 1u);
+  EXPECT_EQ("other", replaced->front().id);
+  const auto emptied = UnpackCameraCatalog(calls[sent + 1].payload);
+  ASSERT_TRUE(emptied && emptied->empty());
+}
+
+TEST_F(GuestMicrophoneClientTest, NoCameraCatalogWithoutACameraProvider) {
+  Bind();
+  ASSERT_TRUE(feed);
+  EXPECT_FALSE(feed->SetCameraCatalog({{"cam", "Camera", "", {kCameraFormat}}}));
+}
+
 TEST_F(GuestCameraClientTest, ConsentAnswerNamesTheExactRequest) {
   BindCamera();
   std::string payload;

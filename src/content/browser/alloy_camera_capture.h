@@ -70,6 +70,13 @@ CONTENT_EXPORT void OnAlloyCameraDeviceStarting(
     GlobalRenderFrameHostId frame,
     const std::string& device_id,
     const media::VideoCaptureFormat& requested);
+// v3 section 2, row 4: the bound camera binding's whole catalog. False, with
+// nothing changed, for an invalid catalog or an unbound view. Devices that
+// leave are withdrawn from pending requests; their streams end
+// DEVICE_REMOVED and their grants drop.
+CONTENT_EXPORT bool SetAlloyCameraCatalog(
+    WebContents& view,
+    std::vector<alloy::capture::CameraCatalogEntry> catalog);
 CONTENT_EXPORT bool SetAlloyCameraMuted(WebContents& view,
                                        uint64_t stream_id,
                                        bool muted);

@@ -846,6 +846,17 @@ class Client final : public guest::ExtensionSink,
     return endpoint_.call(Feature::kCapture, operation, std::move(payload), {});
   }
 
+  bool SetCameraCatalog(std::vector<CameraCatalogEntry> catalog) override {
+    std::string payload;
+    if (retired_ || !camera_ || !IsValidCameraCatalog(catalog) ||
+        !PackCameraCatalog(catalog, &payload)) {
+      return false;
+    }
+    // The guest host validates again and replaces its catalog in call order.
+    return endpoint_.call(Feature::kCapture, kCameraCatalog, std::move(payload),
+                          {});
+  }
+
   bool SetMuted(uint64_t stream_id, bool muted) override {
     if (const auto microphone = microphone_streams_.find(stream_id);
         microphone != microphone_streams_.end()) {

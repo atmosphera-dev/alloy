@@ -46,6 +46,19 @@ bool IsValidCameraCatalog(base::span<const CameraCatalogEntry> catalog) {
   return true;
 }
 
+std::vector<std::string> RemovedCameraIds(
+    base::span<const CameraCatalogEntry> before,
+    base::span<const CameraCatalogEntry> after) {
+  std::vector<std::string> removed;
+  for (const auto& entry : before) {
+    if (std::ranges::find(after, entry.id, &CameraCatalogEntry::id) ==
+        after.end()) {
+      removed.push_back(entry.id);
+    }
+  }
+  return removed;
+}
+
 std::optional<VideoStreamFormat> FindCameraFormat(
     base::span<const VideoStreamFormat> formats,
     const media::VideoCaptureFormat& requested) {

@@ -35,6 +35,7 @@ DeviceConsent::DeviceConsent(std::vector<std::string> microphones,
 DeviceConsent::~DeviceConsent() { Deny(); }
 
 bool DeviceConsent::Allow(const DeviceSelection& selection) {
+  base::AutoLock lock(lock_);
   if (!answer_ || !IsValidDeviceSelection(microphones_, cameras_, selection)) {
     return false;
   }
@@ -43,11 +44,15 @@ bool DeviceConsent::Allow(const DeviceSelection& selection) {
 }
 
 void DeviceConsent::Deny() {
+  base::AutoLock lock(lock_);
   if (answer_) {
     std::move(answer_).Run(std::nullopt);
   }
 }
 
-void DeviceConsent::Cancel() { answer_.Reset(); }
+void DeviceConsent::Cancel() {
+  base::AutoLock lock(lock_);
+  answer_.Reset();
+}
 
 }  // namespace alloy::capture

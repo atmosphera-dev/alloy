@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "base/functional/callback.h"
+#include "base/synchronization/lock.h"
+#include "base/thread_annotations.h"
 #include "brave/alloy/guest/capture/capture_outcomes.h"
 #include "brave/alloy/guest/protocol/session.h"
 
@@ -58,10 +60,11 @@ bool IsValidDeviceSelection(const std::vector<std::string>& microphones,
                             const std::vector<std::string>& cameras,
                             const DeviceSelection& selection);
 
-// The app's one-shot answer to a device request. The internal adapter keeps
-// this handle on the binding sequence. An invalid selection returns false
-// and doesn't consume the answer. Dropping an unanswered handle denies the
-// request; the answer is always delivered later.
+// The app's one-shot answer to a device request. An invalid selection
+// returns false and doesn't consume the answer. Dropping an unanswered handle
+// denies the request; the answer is always delivered later. Allow, Deny and
+// the broker's Cancel may come from different threads (the app answers from
+// any thread, v3 section 1, row 6): exactly one of them takes the answer.
 class DeviceConsent {
  public:
   using Answer = base::OnceCallback<void(std::optional<DeviceSelection>)>;
@@ -76,7 +79,8 @@ class DeviceConsent {
  private:
   const std::vector<std::string> microphones_;
   const std::vector<std::string> cameras_;
-  Answer answer_;
+  base::Lock lock_;
+  Answer answer_ GUARDED_BY(lock_);
 };
 
 // The request half of the microphone and camera providers. A request that

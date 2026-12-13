@@ -6,6 +6,9 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <vector>
+
+#include "base/functional/callback.h"
 
 #include "base/memory/ref_counted.h"
 #include "base/sequence_checker.h"
@@ -28,7 +31,23 @@ class PlayoutReferenceTransport {
   // Packets Push takes now.
   virtual size_t FreeSlots(base::UnguessableToken reference) const = 0;
   virtual void Revoke(base::UnguessableToken reference) = 0;
+  // |freed| runs on the sequence each time a pushed packet left the
+  // transport (FreeSlots grew by one).
+  virtual void ObserveFreed(base::RepeatingClosure freed) {}
 };
+
+// One playout write (v3 section 5): unknown |flags| are INVALID; with
+// kDiscontinuity the timeline starts again (|packetizer| is replaced). The
+// write's whole packets go to |packets| when it fits |free_slots|. Shared by
+// the sequence-bound reference and its any-thread front.
+AudioWriteResult WritePlayoutPackets(std::optional<AudioPacketizer>& packetizer,
+                                     int channels,
+                                     const float* interleaved,
+                                     size_t frames,
+                                     base::TimeTicks audible,
+                                     uint32_t flags,
+                                     size_t free_slots,
+                                     std::vector<MicrophonePacket>* packets);
 
 // The app's playout reference (v3 section 5): one per output device, shared
 // by any number of bindings. Writes are the app's interleaved float32 PCM
@@ -56,6 +75,13 @@ class PlayoutReference : public base::RefCounted<PlayoutReference> {
   // The output device changed: frames short of a packet are dropped and the
   // next write starts a new timeline.
   void Reset();
+  // Packets an any-thread front (PlayoutReferenceFront) already cut from
+  // the app's writes; dropped once ended.
+  void Deliver(std::vector<MicrophonePacket> packets);
+  // Packets the transport takes now (0 once ended), and the transport's
+  // freed slots (PlayoutReferenceTransport::ObserveFreed).
+  size_t FreeSlots() const;
+  void ObserveFreed(base::RepeatingClosure freed);
   // No more writes; the inputs set to it fall back to the native reference.
   void End();
 

@@ -16,6 +16,8 @@ source_set("capture") {
       "camera_catalog.h",
       "capture_outcomes.cc",
       "capture_outcomes.h",
+      "capture_binding_runner.cc",
+      "capture_binding_runner.h",
       "device_consent.cc",
       "device_consent.h",
       "device_requests.cc",
@@ -47,6 +49,8 @@ source_set("capture") {
       "microphone_broker.h",
       "playout_reference.cc",
       "playout_reference.h",
+      "playout_reference_front.cc",
+      "playout_reference_front.h",
       "video_frame_pool.cc",
       "video_frame_pool.h",
       "video_stream_front.cc",
@@ -84,6 +88,18 @@ if (is_linux) {
     public_deps = [ ":capture_view_owner", "..:provider_api", "//base" ]
   }
 
+  # The public capture API's enums (CEF patch 0217) and the internal types.
+  source_set("public_capture_types") {
+    sources = [
+      "public_capture_model.cc",
+      "public_capture_model.h",
+      "public_capture_types.cc",
+      "public_capture_types.h",
+    ]
+    public_deps = [ ":capture", "//cef:cef_make_headers" ]
+    public_configs = [ "//cef:libcef_includes_config" ]
+  }
+
   test("alloy_capture_unittests") {
     sources = [
       "audio_packet_queue_unittest.cc",
@@ -92,6 +108,8 @@ if (is_linux) {
       "audio_stream_start_unittest.cc",
       "camera_broker_unittest.cc",
       "camera_catalog_unittest.cc",
+      "capture_binding_runner_unittest.cc",
+      "capture_consent_unittest.cc",
       "video_stream_start_unittest.cc",
       "capture_outcomes_unittest.cc",
       "capture_referee_unittest.cc",
@@ -110,7 +128,10 @@ if (is_linux) {
       "microphone_packet_delivery_unittest.cc",
       "native_audio_input_unittest.cc",
       "native_audio_sources_unittest.cc",
+      "playout_reference_front_unittest.cc",
       "playout_reference_unittest.cc",
+      "public_capture_model_unittest.cc",
+      "public_capture_types_unittest.cc",
       "video_frame_pool_unittest.cc",
       "video_stream_front_unittest.cc",
     ]
@@ -119,6 +140,7 @@ if (is_linux) {
       "..:provider_api",
       ":capture",
       ":microphone_broker",
+      ":public_capture_types",
       "//base",
       "//base/test:run_all_unittests",
       "//base/test:test_support",

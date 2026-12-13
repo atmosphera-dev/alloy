@@ -9,6 +9,24 @@
 
 namespace alloy::capture {
 
+AudioWriteResult WritePlayoutPackets(std::optional<AudioPacketizer>& packetizer,
+                                     int channels,
+                                     const float* interleaved,
+                                     size_t frames,
+                                     base::TimeTicks audible,
+                                     uint32_t flags,
+                                     size_t free_slots,
+                                     std::vector<MicrophonePacket>* packets) {
+  if (flags & ~PlayoutReference::kDiscontinuity) {
+    return AudioWriteResult::kInvalid;
+  }
+  if ((flags & PlayoutReference::kDiscontinuity) || !packetizer) {
+    packetizer.emplace(channels);
+  }
+  return packetizer->Write(interleaved, frames, audible, 0, free_slots,
+                           packets);
+}
+
 scoped_refptr<PlayoutReference> PlayoutReference::Create(
     int channels,
     std::unique_ptr<PlayoutReferenceTransport> transport) {
@@ -40,19 +58,34 @@ AudioWriteResult PlayoutReference::Write(const float* interleaved,
   if (!transport_) {
     return AudioWriteResult::kEnded;
   }
-  if (flags & ~kDiscontinuity) {
-    return AudioWriteResult::kInvalid;
-  }
-  if (flags & kDiscontinuity) {
-    Reset();
-  }
   std::vector<MicrophonePacket> packets;
-  const auto result = packetizer_->Write(interleaved, frames, audible, 0,
-                                         transport_->FreeSlots(id_), &packets);
+  const auto result =
+      WritePlayoutPackets(packetizer_, channels_, interleaved, frames, audible,
+                          flags, transport_->FreeSlots(id_), &packets);
+  Deliver(std::move(packets));
+  return result;
+}
+
+void PlayoutReference::Deliver(std::vector<MicrophonePacket> packets) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (!transport_) {
+    return;
+  }
   for (auto& packet : packets) {
     transport_->Push(id_, std::move(packet));
   }
-  return result;
+}
+
+size_t PlayoutReference::FreeSlots() const {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  return transport_ ? transport_->FreeSlots(id_) : 0;
+}
+
+void PlayoutReference::ObserveFreed(base::RepeatingClosure freed) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (transport_) {
+    transport_->ObserveFreed(std::move(freed));
+  }
 }
 
 void PlayoutReference::Reset() {

@@ -88,6 +88,14 @@ bool BindGuestCapture(guest::ExtensionEndpoint endpoint,
                       GuestCaptureProviders providers,
                       GuestCaptureReady ready);
 
+// The public guest binder's entry (AlloyCaptureBindGuestView): |view| is the
+// library's native view. False for a closed view, a session without the
+// "capture" capability, or a view whose capture is already bound.
+bool BindGuestViewCapture(AlloyGuestView* view,
+                          scoped_refptr<base::SequencedTaskRunner> runner,
+                          GuestCaptureProviders providers,
+                          GuestCaptureReady ready);
+
 // Defined only in Verify; |view| is the native object unwrapped from OnReady.
 bool BindGuestViewCaptureForTest(AlloyGuestView* view,
                                  scoped_refptr<base::SequencedTaskRunner> runner,

@@ -286,10 +286,20 @@ class AudioServicePlayoutReferenceTransport final
     content::GetAudioService().RevokeAlloyPlayoutReference(reference);
   }
 
+  void ObserveFreed(base::RepeatingClosure freed) override {
+    freed_ = std::move(freed);
+  }
+
  private:
-  void OnPushed(bool) { --in_flight_; }
+  void OnPushed(bool) {
+    --in_flight_;
+    if (freed_) {
+      freed_.Run();
+    }
+  }
 
   size_t in_flight_ = 0;
+  base::RepeatingClosure freed_;
   base::WeakPtrFactory<AudioServicePlayoutReferenceTransport> weak_factory_{
       this};
 };

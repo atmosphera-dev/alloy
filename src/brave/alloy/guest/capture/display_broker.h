@@ -13,6 +13,8 @@
 #include "base/functional/function_ref.h"
 #include "base/memory/weak_ptr.h"
 #include "base/sequence_checker.h"
+#include "base/synchronization/lock.h"
+#include "base/thread_annotations.h"
 #include "base/types/expected.h"
 #include "base/unguessable_token.h"
 #include "brave/alloy/guest/capture/audio_packetizer.h"
@@ -70,7 +72,8 @@ bool IsValidDisplaySelection(const DisplaySelection& selection,
                              bool audio_allowed);
 
 // The app's one-shot answer to one display request. Dropping an unanswered
-// handle denies it. Display consent is never reused (decision 21).
+// handle denies it. Display consent is never reused (decision 21). As
+// DeviceConsent, it may be answered and cancelled from different threads.
 class DisplayConsent {
  public:
   using Answer = base::OnceCallback<void(std::optional<DisplaySelection>)>;
@@ -82,7 +85,8 @@ class DisplayConsent {
 
  private:
   const bool audio_allowed_;
-  Answer answer_;
+  base::Lock lock_;
+  Answer answer_ GUARDED_BY(lock_);
 };
 
 class DisplayProvider {

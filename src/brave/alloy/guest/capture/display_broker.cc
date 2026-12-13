@@ -29,6 +29,7 @@ DisplayConsent::DisplayConsent(bool audio_allowed, Answer answer)
 DisplayConsent::~DisplayConsent() { Deny(); }
 
 bool DisplayConsent::Allow(DisplaySelection selection) {
+  base::AutoLock lock(lock_);
   if (!answer_ || !IsValidDisplaySelection(selection, audio_allowed_)) {
     return false;
   }
@@ -37,12 +38,16 @@ bool DisplayConsent::Allow(DisplaySelection selection) {
 }
 
 void DisplayConsent::Deny() {
+  base::AutoLock lock(lock_);
   if (answer_) {
     std::move(answer_).Run(std::nullopt);
   }
 }
 
-void DisplayConsent::Cancel() { answer_.Reset(); }
+void DisplayConsent::Cancel() {
+  base::AutoLock lock(lock_);
+  answer_.Reset();
+}
 
 DisplayBroker::DisplayBroker(std::shared_ptr<DisplayProvider> provider,
                              std::unique_ptr<DisplayTransport> transport,

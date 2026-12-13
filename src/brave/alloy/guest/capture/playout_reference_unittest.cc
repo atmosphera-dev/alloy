@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "base/memory/raw_ptr.h"
+#include "base/test/bind.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace alloy::capture {
@@ -18,6 +19,7 @@ class Transport final : public PlayoutReferenceTransport {
     std::vector<MicrophonePacket> packets;
     int revoked = 0;
     size_t free = 8;
+    base::RepeatingClosure freed;
   };
   explicit Transport(Log* log) : log_(log) {}
   void Register(base::UnguessableToken, int channels) override {
@@ -28,6 +30,9 @@ class Transport final : public PlayoutReferenceTransport {
   }
   size_t FreeSlots(base::UnguessableToken) const override { return log_->free; }
   void Revoke(base::UnguessableToken) override { ++log_->revoked; }
+  void ObserveFreed(base::RepeatingClosure freed) override {
+    log_->freed = std::move(freed);
+  }
 
  private:
   raw_ptr<Log> log_;
@@ -85,6 +90,31 @@ TEST(PlayoutReferenceTest, DiscontinuityAndResetStartANewTimeline) {
   EXPECT_EQ(AudioWriteResult::kAccepted,
             reference->Write(pcm.data(), 480, earlier - base::Seconds(1), 0));
   EXPECT_EQ(3u, log.packets.size());
+}
+
+// A front's packets go to the transport as they are; the transport's free
+// slots and freed events reach the front's consumer; nothing after End.
+TEST(PlayoutReferenceTest, DeliversAFrontsPacketsUntilEnded) {
+  Transport::Log log;
+  log.free = 3;
+  auto reference = PlayoutReference::Create(1, std::make_unique<Transport>(&log));
+  ASSERT_TRUE(reference);
+  EXPECT_EQ(3u, reference->FreeSlots());
+  int freed = 0;
+  reference->ObserveFreed(base::BindLambdaForTesting([&] { ++freed; }));
+  ASSERT_TRUE(log.freed);
+  log.freed.Run();
+  EXPECT_EQ(1, freed);
+  std::vector<MicrophonePacket> packets(2);
+  packets[0].planar_pcm.assign(480, 0.25f);
+  packets[1].planar_pcm.assign(480, 0.5f);
+  reference->Deliver(std::move(packets));
+  ASSERT_EQ(2u, log.packets.size());
+  EXPECT_EQ(0.5f, log.packets[1].planar_pcm[0]);
+  reference->End();
+  EXPECT_EQ(0u, reference->FreeSlots());
+  reference->Deliver(std::vector<MicrophonePacket>(1));
+  EXPECT_EQ(2u, log.packets.size());
 }
 
 }  // namespace

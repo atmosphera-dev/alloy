@@ -5,9 +5,7 @@
 
 #include "base/alloy/buildflags.h"
 #include "cef/alloy_microphone_test_buildflags.h"
-#if BUILDFLAG(ALLOY_ENABLE_MICROPHONE_TEST_ADAPTER)
 #include "brave/alloy/guest/capture/guest_capture_client.h"
-#endif
 #if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
 #include "brave/alloy/guest/media/diagnostics.h"
 #include <cstdio>
@@ -589,6 +587,8 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     for (const auto& sink : retired) sink->Wait();
   }
   const int wake;
+  // The PREPARED capabilities (kFeatureNames bits), for the capture binder.
+  std::atomic<uint64_t> features{0};
   std::set<uint64_t> closing_views;
   std::mutex mutex;
   std::string state = "STARTING";
@@ -611,6 +611,17 @@ class ViewImpl final : public AlloyGuestView {
   ViewImpl(uint64_t id, std::weak_ptr<ClientCore> client)
       : id_(id), client_(std::move(client)) {}
   uint64_t GetId() override { return id_; }
+  // v3 section 2, row 1: only a session that reported "capture" binds.
+  bool BindCapture(scoped_refptr<base::SequencedTaskRunner> runner,
+                   capture::GuestCaptureProviders providers,
+                   capture::GuestCaptureReady ready) {
+    auto client = client_.lock();
+    const uint64_t capture =
+        uint64_t{1} << static_cast<size_t>(Feature::kCapture);
+    return client && !closed_ && (client->features.load() & capture) &&
+           capture::BindGuestCapture(client->Endpoint(id_), std::move(runner),
+                                     std::move(providers), std::move(ready));
+  }
 #if BUILDFLAG(ALLOY_ENABLE_MICROPHONE_TEST_ADAPTER)
   bool BindCaptureForTest(scoped_refptr<base::SequencedTaskRunner> runner,
                           capture::GuestCaptureProviders providers,
@@ -867,6 +878,7 @@ class SessionImpl final : public AlloyGuestSession {
       if (!session->Prepared(report))
         return false;
       startup_gpu_pictures_ = features & kGpuPicturesCapability;
+      core_->features = features;
       active_limits_ = fields[4];
       StateChanged("PREPARED");
       if (!core_->IsClosing())
@@ -1270,6 +1282,15 @@ class SessionImpl final : public AlloyGuestSession {
 };
 }  // namespace
 }  // namespace alloy::guest
+
+bool alloy::capture::BindGuestViewCapture(
+    AlloyGuestView* view,
+    scoped_refptr<base::SequencedTaskRunner> runner,
+    GuestCaptureProviders providers,
+    GuestCaptureReady ready) {
+  return view && static_cast<guest::ViewImpl*>(view)->BindCapture(
+      std::move(runner), std::move(providers), std::move(ready));
+}
 
 #if BUILDFLAG(ALLOY_ENABLE_MICROPHONE_TEST_ADAPTER)
 bool alloy::capture::BindGuestViewCaptureForTest(

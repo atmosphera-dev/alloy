@@ -108,7 +108,8 @@ async function run() {
                                              ['OverconstrainedError'])};
     default:
       if (Object.hasOwn(contractCases, mode)) {
-        return contractCases[mode]({media, video, nextFrame, command});
+        return contractCases[mode]({media, video, nextFrame, command,
+                                    restarted: () => fetch('/m8/await-restart')});
       }
       throw new Error(`Unknown fixture mode ${mode}`);
   }

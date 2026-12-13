@@ -6,8 +6,9 @@
 // message in regular views, the title in guest views), `nextFrame()` reads
 // the number of the video element's next frame, and the optional
 // `settled()` waits until the app has seen every stream of the case end
-// (regular views, which close at the page's result). The fixture checks its
-// own side (requests, starts, endings, OnUnbound) on VERIFY.
+// (regular views, which close at the page's result), and `restarted()`
+// until the app has a camera's restarted stream. The fixture checks its own
+// side (requests, starts, endings, OnUnbound) on VERIFY.
 import {startCameraPlayback} from './regular_camera_playback.mjs';
 
 export const exactCamera = {video: {
@@ -228,6 +229,42 @@ async function pickOther(context) {
   return {frames, label: track.label};
 }
 
+// The camera's other format (the fixture's second).
+const largeCamera = {width: {exact: 320}, height: {exact: 192}, frameRate: {exact: 10}};
+
+// v3 section 4, row 9: applyConstraints needs the camera's other format, so
+// the stream ends RECONFIGURE and a new one starts without asking; the
+// track keeps going at the new size.
+async function reconfigure(context) {
+  const {track, frames} = await firstFrames(context);
+  await track.applyConstraints(largeCamera);
+  const {width, height} = track.getSettings();
+  check(width === 320 && height === 192, `Unexpected size: ${width}x${height}`);
+  // The new stream's first frame is the fixture's frame 6.
+  let number = 0;
+  const pending = context.nextFrame();
+  context.command('RESUME_FRAMES');
+  for (let attempt = 0; attempt < 20 && number !== 6; ++attempt) {
+    number = await (attempt ? context.nextFrame() : pending);
+  }
+  check(number === 6, `No frame 6 from the new stream (${number})`);
+  track.stop();
+  await context.settled?.();
+  return {frames, after: number, width, height};
+}
+
+// Clarification 2: the page stops the track while the restarted stream's
+// start is still pending: that stream ends PAGE_ABORTED.
+async function reconfigureAbort(context) {
+  const {track, frames} = await firstFrames(context);
+  // Its outcome doesn't matter: the track is stopped before it settles.
+  track.applyConstraints(largeCamera).catch(() => {});
+  await context.restarted();
+  track.stop();
+  await context.settled?.();
+  return {frames};
+}
+
 // The microphone and the numbered camera in one request.
 const both = {...microphone, video: exactCamera.video};
 
@@ -297,6 +334,8 @@ export const contractCases = {
   'removal': removal(kinds.camera),
   'mic-mute': microphoneMute,
   'pick-other': pickOther,
+  'reconfigure': reconfigure,
+  'reconfigure-abort': reconfigureAbort,
   'mic-removal': removal(kinds.microphone),
   'combined': combined,
   'combined-reuse': combinedReuse,

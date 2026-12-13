@@ -65,6 +65,9 @@ inline constexpr char kSecondCamera[] = "numbered-camera-2";
 inline constexpr char kScreen[] = "fixture-screen-1";
 inline constexpr int kCameraWidth = 160;
 inline constexpr int kCameraHeight = 96;
+// The second camera format of the RECONFIGURE cases.
+inline constexpr int kLargeCameraWidth = 320;
+inline constexpr int kLargeCameraHeight = 192;
 inline constexpr float kCameraRate = 10;
 inline constexpr int kPacketFrames = 480;  // 10 ms at 48 kHz.
 
@@ -175,13 +178,21 @@ inline std::optional<alloy_capture_start_failure_t> StartFailure(
   return std::nullopt;
 }
 
+// applyConstraints to the camera's other format (v3 section 4, row 9): the
+// stream ends RECONFIGURE and a new one starts; "reconfigure-abort" holds
+// the new start, which the page then abandons (Clarification 2).
+inline bool IsReconfigure(std::string_view mode) {
+  return mode == "reconfigure" || mode == "reconfigure-abort";
+}
+
 // The cases about one kind's stream: start answers, the producer's write
 // results (v3 section 4, rows 3-5) and device removal (section 2, row 4).
 inline bool IsStartCase(const std::string& mode) {
   const std::string_view rest =
       std::string_view(mode).substr(mode.starts_with("mic-") ? 4 : 0);
   return StartFailure(mode) || rest == "started-retry" || rest == "writes" ||
-         rest == "removal" || mode == "mic-mute" || mode == "pick-other";
+         rest == "removal" || mode == "mic-mute" || mode == "pick-other" ||
+         IsReconfigure(mode);
 }
 
 // The fixture options for a camera probe mode: the microphone and combined
@@ -270,6 +281,9 @@ class NumberedCapture final : public AlloyCaptureProvider {
       ok = camera &&
            camera->AddVideoFormat(kCameraWidth, kCameraHeight, kCameraRate,
                                   ALLOY_CAPTURE_PIXEL_FORMAT_NV12) &&
+           (!IsReconfigure(*options_.camera_mode) ||
+            camera->AddVideoFormat(kLargeCameraWidth, kLargeCameraHeight, kCameraRate,
+                                   ALLOY_CAPTURE_PIXEL_FORMAT_NV12)) &&
            binding_->SetDevices(ALLOY_CAPTURE_KIND_CAMERA, CameraCatalog(camera));
     }
     return ok;
@@ -477,12 +491,16 @@ class NumberedCapture final : public AlloyCaptureProvider {
     std::lock_guard lock(mutex_);
     if (stream->GetKind() == ALLOY_CAPTURE_KIND_CAMERA) {
       ++camera_starts_;
+      const bool large = IsReconfigure(*options_.camera_mode) &&
+                         stream->GetWidth() == kLargeCameraWidth &&
+                         stream->GetHeight() == kLargeCameraHeight;
       if ((camera_ && !IsCameraContract(*options_.camera_mode) &&
-           !IsCombined(*options_.camera_mode)) ||
+           !IsCombined(*options_.camera_mode) &&
+           !IsReconfigure(*options_.camera_mode)) ||
           stream->GetSourceId().ToString() !=
               (*options_.camera_mode == "pick-other" ? kSecondCamera : kCamera) ||
-          stream->GetWidth() != kCameraWidth ||
-          stream->GetHeight() != kCameraHeight ||
+          (!large && (stream->GetWidth() != kCameraWidth ||
+                      stream->GetHeight() != kCameraHeight)) ||
           stream->GetPixelFormat() != ALLOY_CAPTURE_PIXEL_FORMAT_NV12) {
         Fault("camera start");
       }
@@ -508,9 +526,14 @@ class NumberedCapture final : public AlloyCaptureProvider {
             !stream->Started(kCameraWidth, kCameraHeight, kCameraRate,
                              ALLOY_CAPTURE_PIXEL_FORMAT_YUY2, 3);
       }
+      if (large && mode == "reconfigure-abort") {
+        return;  // Held: the page abandons it (Clarification 2).
+      }
       camera_ = stream;  // The latest camera stream gets the frames.
+      camera_width_ = stream->GetWidth();
+      camera_height_ = stream->GetHeight();
       // The page asks for frames only after it opened the track.
-      if (!stream->Started(kCameraWidth, kCameraHeight, kCameraRate,
+      if (!stream->Started(camera_width_, camera_height_, kCameraRate,
                            ALLOY_CAPTURE_PIXEL_FORMAT_NV12, 3)) {
         Fault("camera Started");
       }
@@ -981,6 +1004,14 @@ class NumberedCapture final : public AlloyCaptureProvider {
              outcomes == std::vector(2, ALLOY_CAPTURE_REQUEST_ADMITTED) &&
              !endings.empty() && endings[0] == ALLOY_CAPTURE_END_DEVICE_REMOVED;
     }
+    if (IsReconfigure(mode)) {
+      // The grant covered the new format: no new request, a second start,
+      // and the first stream ended RECONFIGURE; "reconfigure" delivered a
+      // frame at the new size.
+      return requests == 1 && outcomes == admitted && starts == 2 &&
+             !endings.empty() && endings[0] == ALLOY_CAPTURE_END_RECONFIGURE &&
+             (mode == "reconfigure-abort" || camera_accepted_ >= 6);
+    }
     if (requests != 1 || starts != 1 || outcomes != admitted) {
       return false;
     }
@@ -1164,8 +1195,8 @@ class NumberedCapture final : public AlloyCaptureProvider {
   bool SendCamera(unsigned number) {
     camera_last_us_ = NowUs();
     const bool accepted =
-        camera_ && SubmitNumbered(*camera_, number, kCameraWidth,
-                                  kCameraHeight, ALLOY_CAPTURE_PIXEL_FORMAT_NV12,
+        camera_ && SubmitNumbered(*camera_, number, camera_width_,
+                                  camera_height_, ALLOY_CAPTURE_PIXEL_FORMAT_NV12,
                                   camera_last_us_);
     camera_accepted_ += accepted;
     camera_accepted_after_end_ += accepted && !camera_endings_.empty();
@@ -1274,6 +1305,8 @@ class NumberedCapture final : public AlloyCaptureProvider {
   int retry_refusals_ = 0;
   bool writes_ok_ = false;
   int mute_toggles_ = 0;
+  int camera_width_ = kCameraWidth;  // The current camera stream's format.
+  int camera_height_ = kCameraHeight;
   std::vector<uint64_t> generations_;  // GetCatalogGeneration per request.
   // Camera.
   CefRefPtr<AlloyCaptureVideoStream> camera_;

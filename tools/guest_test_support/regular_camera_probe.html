@@ -267,7 +267,8 @@ async function run() {
     default:
       if (Object.hasOwn(contractCases, mode)) {
         return contractCases[mode]({media, video, nextFrame, command,
-                                    settled: () => probeSignal('await-end')});
+                                    settled: () => probeSignal('await-end'),
+                                    restarted: () => probeSignal('await-restart')});
       }
       throw new Error(`Unknown fixture mode ${mode}`);
   }

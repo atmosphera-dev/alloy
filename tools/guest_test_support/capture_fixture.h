@@ -1,0 +1,752 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//
+// The integration probes' reference capture provider (a test fixture, not a
+// shipped helper). It uses only the public capture API
+// (include/alloy/alloy_capture.h), the same way in regular and guest views:
+// numbered microphone tones, numbered camera frames, numbered display frames
+// that change size and format, and numbered display audio. Its frames and
+// packets are paced on its own thread; provider callbacks arrive on the
+// binding's sequence and the probe's controls on the probe's thread.
+#ifndef ALLOY_TOOLS_GUEST_TEST_SUPPORT_CAPTURE_FIXTURE_H_
+#define ALLOY_TOOLS_GUEST_TEST_SUPPORT_CAPTURE_FIXTURE_H_
+
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <iostream>
+#include <map>
+#include <mutex>
+#include <numbers>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "include/alloy/alloy_capture.h"
+
+namespace alloy_fixture {
+
+// The probes' one stdout path. Provider callbacks run on the binding's
+// thread and the probe's own events on others; every line is written whole,
+// in one write(2), under one process-wide lock, so lines never interleave.
+inline void WriteLine(const std::string& line) {
+  static std::mutex output;
+  const std::string text = line + '\n';
+  std::lock_guard lock(output);
+  [[maybe_unused]] const auto written =
+      ::write(STDOUT_FILENO, text.data(), text.size());
+}
+
+inline void Receipt(const std::string& line) {
+  WriteLine(line);
+}
+
+// CLOCK_MONOTONIC microseconds, the capture API's clock.
+inline uint64_t NowUs() {
+  timespec now{};
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return static_cast<uint64_t>(now.tv_sec) * 1000000 + now.tv_nsec / 1000;
+}
+
+inline constexpr char kMicrophone[] = "numbered-tone";
+inline constexpr char kCamera[] = "numbered-camera";
+inline constexpr char kScreen[] = "fixture-screen-1";
+inline constexpr int kCameraWidth = 160;
+inline constexpr int kCameraHeight = 96;
+inline constexpr float kCameraRate = 10;
+inline constexpr int kPacketFrames = 480;  // 10 ms at 48 kHz.
+
+// Tone 1 is 500 Hz, ..., tone 8 is 1200 Hz, 24 packets each; every packet
+// holds whole periods, so no phase is carried.
+inline std::vector<float> NumberedTonePacket(uint64_t number) {
+  const int frequency = 500 + 100 * ((number / 24) % 8);
+  std::vector<float> pcm(kPacketFrames);
+  for (size_t i = 0; i < pcm.size(); ++i) {
+    pcm[i] = 0.25f * std::sin(2 * std::numbers::pi * frequency * i / 48000);
+  }
+  return pcm;
+}
+
+// Four vertical bars encode a number in binary: luma 235 is 1, 16 is 0.
+inline std::vector<uint8_t> NumberedLuma(unsigned number, int width, int height) {
+  std::vector<uint8_t> bytes(width * height);
+  for (int i = 0; i < width * height; ++i) {
+    bytes[i] = (number & (1u << ((i % width) / (width / 4)))) ? 235 : 16;
+  }
+  return bytes;
+}
+
+// The same bars in ARGB8888 (B, G, R, A in memory): white is 1.
+inline std::vector<uint8_t> NumberedArgb(unsigned number, int width, int height) {
+  std::vector<uint8_t> bytes(width * height * 4);
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      const uint8_t value = (number & (1u << (x / (width / 4)))) ? 255 : 0;
+      const size_t at = (y * width + x) * 4;
+      bytes[at] = bytes[at + 1] = bytes[at + 2] = value;
+      bytes[at + 3] = 255;
+    }
+  }
+  return bytes;
+}
+
+// Copies one numbered frame into a slot of |stream| and submits it.
+inline bool SubmitNumbered(AlloyCaptureVideoStream& stream,
+                           unsigned number,
+                           int width,
+                           int height,
+                           alloy_capture_pixel_format_t format,
+                           uint64_t capture_time_us) {
+  auto frame = stream.AcquireFrame(width, height, format);
+  if (!frame) {
+    return false;
+  }
+  if (format == ALLOY_CAPTURE_PIXEL_FORMAT_ARGB8888) {
+    const auto argb = NumberedArgb(number, width, height);
+    if (!frame->WritePlane(0, argb.data(), width * 4, width * 4, height)) {
+      return false;
+    }
+  } else {
+    const auto y = NumberedLuma(number, width, height);
+    const std::vector<uint8_t> uv(width * height / 2, 128);
+    if (!frame->WritePlane(0, y.data(), width, width, height) ||
+        !frame->WritePlane(1, uv.data(), width, width, height / 2)) {
+      return false;
+    }
+  }
+  frame->SetCaptureTimeUs(capture_time_us);
+  return frame->Submit() == ALLOY_CAPTURE_WRITE_ACCEPTED;
+}
+
+// What one probe exercises. A kind left unset isn't in the catalog and isn't
+// expected to be asked for.
+struct Options {
+  // The microphone: allowed or denied; |microphone_receipts| prints the
+  // regular views' lifetime receipts.
+  std::optional<bool> microphone_allow;
+  bool microphone_receipts = false;
+  std::optional<std::string> camera_mode;
+  std::optional<std::string> display_mode;
+};
+
+class NumberedCapture final : public AlloyCaptureProvider {
+ public:
+  explicit NumberedCapture(Options options)
+      : options_(std::move(options)), pacer_([this] { Pace(); }) {}
+
+  ~NumberedCapture() override {
+    {
+      std::lock_guard lock(mutex_);
+      stopping_ = true;
+    }
+    wake_.notify_all();
+    pacer_.join();
+  }
+
+  // Publishes the catalogs of the probe's kinds on |binding|.
+  bool Attach(CefRefPtr<AlloyCaptureBinding> binding) {
+    std::lock_guard lock(mutex_);
+    binding_ = binding;
+    bool ok = !!binding;
+    if (ok && options_.microphone_allow) {
+      auto mic = AlloyCreateCaptureDevice(ALLOY_CAPTURE_KIND_MICROPHONE, kMicrophone,
+                                          "Alloy numbered tones", "");
+      ok = mic && mic->AddAudioFormat(48000, 1) &&
+           binding->SetDevices(ALLOY_CAPTURE_KIND_MICROPHONE, {mic});
+    }
+    if (ok && options_.camera_mode) {
+      auto camera = AlloyCreateCaptureDevice(ALLOY_CAPTURE_KIND_CAMERA, kCamera,
+                                             "Alloy numbered camera", "");
+      ok = camera &&
+           camera->AddVideoFormat(kCameraWidth, kCameraHeight, kCameraRate,
+                                  ALLOY_CAPTURE_PIXEL_FORMAT_NV12) &&
+           binding->SetDevices(ALLOY_CAPTURE_KIND_CAMERA, {camera});
+    }
+    return ok;
+  }
+
+  CefRefPtr<AlloyCaptureBinding> binding() {
+    std::lock_guard lock(mutex_);
+    return binding_;
+  }
+
+  // AlloyCaptureProvider, on the binding's sequence.
+  void OnCaptureRequest(CefRefPtr<AlloyCaptureRequest> request) override {
+    std::lock_guard lock(mutex_);
+    const uint32_t kinds = request->GetKindsMask();
+    request_kinds_[request->GetId()] = kinds;
+    if (kinds & ALLOY_CAPTURE_KIND_DISPLAY_VIDEO) {
+      if (!options_.display_mode) {
+        request->Deny();  // This probe doesn't share a screen.
+        return;
+      }
+      ++display_requests_;
+      display_gestures_ += request->HasUserGesture();
+      Receipt("ALLOY_DISPLAY_REQUEST " + std::to_string(request->GetId()));
+      const std::string& mode = display_mode();
+      if (mode == "consent-denied") {
+        request->Deny();
+        return;
+      }
+      // Only the audio mode shares the source's audio; the others share
+      // video alone, which getDisplayMedia allows.
+      auto selection = AlloyCreateCaptureSelection();
+      if (!selection->SelectDisplay(kScreen, "Alloy numbered screen",
+                                    ALLOY_CAPTURE_DISPLAY_SURFACE_MONITOR,
+                                    mode == "audio") ||
+          !request->Allow(selection)) {
+        Fault("display Allow");
+        request->Deny();
+      }
+      return;
+    }
+    camera_requests_ += !!(kinds & ALLOY_CAPTURE_KIND_CAMERA);
+    if (hold_answers_) {
+      held_.push_back(request);  // Answered by HoldAnswers(false).
+      return;
+    }
+    AnswerDeviceRequest(request, /*late=*/false);
+  }
+
+  void OnCaptureRequestEnded(uint64_t request_id,
+                             alloy_capture_request_outcome_t outcome,
+                             alloy_capture_end_reason_t) override {
+    std::lock_guard lock(mutex_);
+    ended_requests_.push_back(request_id);
+    const uint32_t kinds = request_kinds_[request_id];
+    if (kinds & ALLOY_CAPTURE_KIND_CAMERA) {
+      camera_outcomes_.push_back(outcome);
+    }
+    if (kinds & ALLOY_CAPTURE_KIND_DISPLAY_VIDEO) {
+      display_outcomes_.push_back(outcome);
+    }
+  }
+
+  // While held, microphone and camera requests wait for the app's answer
+  // (a prompt the user hasn't answered); releasing answers them now. A
+  // request that ended meanwhile must refuse the late answer.
+  void HoldAnswers(bool hold) {
+    std::lock_guard lock(mutex_);
+    hold_answers_ = hold;
+    if (hold) {
+      return;
+    }
+    for (auto& request : std::exchange(held_, {})) {
+      const bool ended = std::ranges::find(ended_requests_, request->GetId()) !=
+                         ended_requests_.end();
+      AnswerDeviceRequest(request, ended);
+    }
+  }
+
+ private:
+  // The probe's rule for a microphone and/or camera request. A late answer
+  // (the request already ended) must be refused by Alloy.
+  void AnswerDeviceRequest(CefRefPtr<AlloyCaptureRequest> request, bool late) {
+    const uint32_t kinds = request->GetKindsMask();
+    const bool microphone = kinds & ALLOY_CAPTURE_KIND_MICROPHONE;
+    const bool camera = kinds & ALLOY_CAPTURE_KIND_CAMERA;
+    const std::string camera_mode = options_.camera_mode.value_or("");
+    const bool deny =
+        (microphone && !options_.microphone_allow.value_or(false)) ||
+        (camera && (!options_.camera_mode || camera_mode == "consent-denied" ||
+                    (camera_mode == "stale" && camera_requests_ > 1)));
+    if (deny) {
+      request->Deny();
+      return;
+    }
+    auto selection = AlloyCreateCaptureSelection();
+    const bool selected =
+        (!microphone ||
+         selection->SelectDevice(ALLOY_CAPTURE_KIND_MICROPHONE, kMicrophone)) &&
+        (!camera || selection->SelectDevice(ALLOY_CAPTURE_KIND_CAMERA, kCamera));
+    const bool allowed = selected && request->Allow(selection);
+    if (late) {
+      Receipt(std::string("ALLOY_LATE_ANSWER ") + std::to_string(request->GetId()) +
+              (allowed ? " allowed" : " refused"));
+      if (allowed) {
+        Fault("late Allow accepted");
+      }
+      return;
+    }
+    if (!allowed) {
+      Fault("device Allow");
+      request->Deny();
+    }
+  }
+
+ public:
+
+  void OnAudioStreamStart(CefRefPtr<AlloyCaptureAudioStream> stream) override {
+    std::lock_guard lock(mutex_);
+    if (stream->GetKind() == ALLOY_CAPTURE_KIND_DISPLAY_AUDIO) {
+      Receipt("ALLOY_DISPLAY_AUDIO_START " + std::to_string(stream->GetId()));
+      ++display_audio_starts_;
+      display_audio_ = stream;
+      // Not the default capacity: the guest maps the ring at this size.
+      if (stream->GetSourceId().ToString() != kScreen || !stream->Started(2, 16)) {
+        Fault("display audio start");
+      }
+      return;
+    }
+    if (stream->GetSourceId().ToString() != kMicrophone ||
+        !stream->Started(stream->GetChannels(), 8)) {
+      Fault("microphone start");
+      stream->Fail(ALLOY_CAPTURE_START_ERROR);
+      return;
+    }
+    tones_.push_back({stream, 0, 0});
+    if (options_.microphone_receipts) {
+      Receipt("ALLOY_LIFETIME_MIC_START " + std::to_string(stream->GetId()));
+    }
+  }
+
+  void OnVideoStreamStart(CefRefPtr<AlloyCaptureVideoStream> stream) override {
+    std::lock_guard lock(mutex_);
+    if (stream->GetKind() == ALLOY_CAPTURE_KIND_CAMERA) {
+      ++camera_starts_;
+      if (camera_ || stream->GetSourceId().ToString() != kCamera ||
+          stream->GetWidth() != kCameraWidth ||
+          stream->GetHeight() != kCameraHeight ||
+          stream->GetPixelFormat() != ALLOY_CAPTURE_PIXEL_FORMAT_NV12) {
+        Fault("camera start");
+      }
+      camera_ = stream;
+      Receipt("ALLOY_LIFETIME_CAMERA_START " + std::to_string(stream->GetId()));
+      // The page asks for frames only after it opened the track.
+      if (!stream->Started(kCameraWidth, kCameraHeight, kCameraRate,
+                           ALLOY_CAPTURE_PIXEL_FORMAT_NV12, 3)) {
+        Fault("camera Started");
+      }
+      return;
+    }
+    ++display_starts_;
+    if (display_ || stream->GetSourceId().ToString() != kScreen) {
+      Fault("display start");
+    }
+    Receipt("ALLOY_DISPLAY_START " + std::to_string(stream->GetId()));
+    if (display_mode() == "start-busy") {
+      if (!stream->Fail(ALLOY_CAPTURE_START_BUSY)) {
+        Fault("display Fail");
+      }
+      return;
+    }
+    display_ = stream;
+    if (!stream->Started(320, 180, 10, ALLOY_CAPTURE_PIXEL_FORMAT_ARGB8888, 3)) {
+      Fault("display Started");
+    }
+  }
+
+  void OnRefreshRequested(uint64_t stream_id) override {
+    std::lock_guard lock(mutex_);
+    if (!display_ || display_->GetId() != stream_id) {
+      Fault("refresh");
+      return;
+    }
+    ++refreshes_;
+    Receipt("ALLOY_DISPLAY_REFRESH " + std::to_string(stream_id));
+    // A static source resubmits its current picture, under the number the
+    // page waits for after it asked for a refresh.
+    if (std::exchange(awaiting_refresh_, false)) {
+      SendDisplay(7);
+    }
+  }
+
+  void OnStreamEnded(uint64_t stream_id,
+                     alloy_capture_end_reason_t reason) override {
+    std::lock_guard lock(mutex_);
+    const std::string ending =
+        std::to_string(stream_id) + ' ' + std::to_string(static_cast<int>(reason));
+    if (std::erase_if(tones_, [&](const Tone& tone) {
+          return tone.stream->GetId() == stream_id;
+        })) {
+      if (options_.microphone_receipts) {
+        ++microphone_ends_;
+        Receipt("ALLOY_LIFETIME_MIC_END " + ending);
+      }
+      return;
+    }
+    if (camera_ && camera_->GetId() == stream_id) {
+      Receipt("ALLOY_LIFETIME_CAMERA_END " + ending);
+      camera_ = nullptr;
+      camera_frames_ = false;
+      camera_resume_ = false;
+      camera_endings_.push_back(reason);
+      return;
+    }
+    Receipt("ALLOY_DISPLAY_END " + ending);
+    display_frames_ = false;
+    if (display_ && display_->GetId() == stream_id) {
+      display_ = nullptr;
+    }
+    if (display_audio_ && display_audio_->GetId() == stream_id) {
+      display_audio_ = nullptr;
+      display_audio_running_ = false;
+    }
+    display_endings_.push_back(reason);
+  }
+
+  void OnUnbound(alloy_capture_end_reason_t reason) override {
+    std::lock_guard lock(mutex_);
+    if (!tones_.empty() || camera_ || display_ || display_audio_) {
+      Fault("unbound with a live stream");
+    }
+    unbound_reason_ = reason;
+    if (options_.camera_mode) {
+      Receipt("ALLOY_LIFETIME_CAMERA_UNBOUND");
+    }
+    if (options_.display_mode) {
+      Receipt("ALLOY_DISPLAY_UNBOUND");
+    }
+    binding_ = nullptr;
+  }
+
+  // The probe's controls, from any thread. False when the action doesn't
+  // apply now.
+  bool Control(std::string_view action) {
+    std::lock_guard lock(mutex_);
+    if (options_.display_mode) {
+      return DisplayControl(action);
+    }
+    return CameraControl(action);
+  }
+
+  // Microphone streams this provider started and saw end (regular views).
+  int microphone_ends() {
+    std::lock_guard lock(mutex_);
+    return microphone_ends_;
+  }
+  std::optional<alloy_capture_end_reason_t> unbound_reason() {
+    std::lock_guard lock(mutex_);
+    return unbound_reason_;
+  }
+  bool faulted() {
+    std::lock_guard lock(mutex_);
+    return faulted_;
+  }
+
+ private:
+  struct Tone {
+    CefRefPtr<AlloyCaptureAudioStream> stream;
+    uint64_t next;
+    uint64_t due_us;
+  };
+
+  const std::string& display_mode() const {
+    static const std::string none;
+    return options_.display_mode ? *options_.display_mode : none;
+  }
+
+  void Fault(const std::string& what) {
+    faulted_ = true;
+    Receipt("ALLOY_CAPTURE_FIXTURE_FAULT " + what);
+  }
+
+  bool CameraControl(std::string_view action) {
+    if (action == "VERIFY") {
+      return VerifyCamera();
+    }
+    if (action == "ENDED") {
+      return camera_endings_.size() == 1;
+    }
+    if (!camera_) {
+      return false;
+    }
+    if (action == "START_FRAMES" && camera_next_ == 1 && !camera_frames_) {
+      camera_frames_ = true;
+      camera_due_us_ = NowUs() + 100000;
+      wake_.notify_all();
+      return true;
+    }
+    if (action == "MUTE" && camera_next_ == 6) {
+      return Mute(*camera_, true);
+    }
+    if (action == "SUBMIT_MUTED") {
+      return SendCamera(15);
+    }
+    if (action == "UNMUTE") {
+      return Mute(*camera_, false);
+    }
+    // Guest pages can't be called back: submit while muted (dropped), then
+    // unmute, in this order.
+    if (action == "SUBMIT_MUTED_UNMUTE") {
+      return SendCamera(15) && Mute(*camera_, false);
+    }
+    if (action == "RESUME_FRAMES" && !camera_resume_) {
+      // Pace like a real camera: Chromium drops frames that arrive faster
+      // than the stream's frame rate.
+      camera_resume_ = true;
+      camera_resume_us_ = camera_last_us_ + 100000;
+      wake_.notify_all();
+      return true;
+    }
+    return false;
+  }
+
+  bool VerifyCamera() const {
+    const std::string& mode = *options_.camera_mode;
+    const auto admitted = std::vector{ALLOY_CAPTURE_REQUEST_ADMITTED};
+    if (faulted_) {
+      return false;
+    }
+    if (mode == "unsupported-format" || mode == "mixed") {
+      return camera_requests_ == 0 && camera_starts_ == 0 &&
+             camera_outcomes_.empty();
+    }
+    if (mode == "consent-denied") {
+      return camera_requests_ == 1 && camera_starts_ == 0 &&
+             camera_outcomes_ == std::vector{ALLOY_CAPTURE_REQUEST_DENIED};
+    }
+    if (mode == "stale") {
+      return camera_requests_ == 2 && camera_starts_ == 1 && !camera_ &&
+             camera_outcomes_ == std::vector{ALLOY_CAPTURE_REQUEST_ADMITTED,
+                                             ALLOY_CAPTURE_REQUEST_DENIED} &&
+             camera_endings_ == std::vector{ALLOY_CAPTURE_END_DOCUMENT_ENDED};
+    }
+    return (mode == "capture" || mode.starts_with("lifetime-")) &&
+           camera_requests_ == 1 && camera_starts_ == 1 &&
+           camera_outcomes_ == admitted;
+  }
+
+  bool DisplayControl(std::string_view action) {
+    if (action == "VERIFY") {
+      return VerifyDisplay();
+    }
+    if (action == "SETTLED") {
+      return !display_ && !display_audio_;  // Every stream has ended.
+    }
+    if (!display_) {
+      return false;
+    }
+    if (action == "START_FRAMES" && display_next_ == 1 && !display_frames_) {
+      display_frames_ = true;
+      display_due_us_ = NowUs() + 100000;
+      wake_.notify_all();
+      return true;
+    }
+    if (action == "AWAIT_REFRESH") {
+      awaiting_refresh_ = true;
+      return true;
+    }
+    if (action == "MUTE") {
+      return Mute(*display_, true);
+    }
+    if (action == "SUBMIT_MUTED") {
+      return SendDisplay(15);
+    }
+    if (action == "UNMUTE") {
+      return Mute(*display_, false);
+    }
+    if (action == "SUBMIT_MUTED_UNMUTE") {
+      return SendDisplay(15) && Mute(*display_, false);
+    }
+    if (action == "RESUME_FRAMES") {
+      return SendDisplay(8);
+    }
+    if (action == "APP_END") {
+      if (display_->IsEnded()) {
+        return false;
+      }
+      display_->End();
+      return true;
+    }
+    if (action == "START_AUDIO" && display_audio_ && !display_audio_running_) {
+      display_audio_running_ = true;
+      display_audio_due_us_ = NowUs();
+      wake_.notify_all();
+      return true;
+    }
+    return false;
+  }
+
+  bool VerifyDisplay() const {
+    const std::string& mode = *options_.display_mode;
+    if (faulted_) {
+      return false;
+    }
+    if (mode == "no-activation") {
+      return display_requests_ == 0 && display_starts_ == 0;
+    }
+    if (mode == "consent-denied") {
+      return display_requests_ == 1 && display_starts_ == 0 &&
+             display_outcomes_ == std::vector{ALLOY_CAPTURE_REQUEST_DENIED};
+    }
+    if (mode == "start-busy") {
+      return display_requests_ == 1 && display_starts_ == 1 &&
+             display_outcomes_ == std::vector{ALLOY_CAPTURE_REQUEST_ADMITTED} &&
+             display_endings_ == std::vector{ALLOY_CAPTURE_END_START_FAILED};
+    }
+    const bool admitted =
+        display_requests_ == 1 && display_gestures_ == 1 &&
+        display_starts_ == 1 &&
+        display_outcomes_ == std::vector{ALLOY_CAPTURE_REQUEST_ADMITTED};
+    if (mode == "capture" || mode == "constraints") {
+      // A guest page's stop may still be on its way; the runner checks the
+      // printed ending receipt once the session is closed.
+      return admitted && refreshes_ >= 1 &&
+             (display_endings_.empty() ||
+              display_endings_ == std::vector{ALLOY_CAPTURE_END_TRACK_STOPPED});
+    }
+    if (mode == "audio") {
+      // The page stops at the first level-10 packet, the 46th written.
+      return admitted && display_audio_starts_ == 1 &&
+             display_audio_frames_ >= 46 * kPacketFrames;
+    }
+    if (mode == "app-end") {
+      return admitted &&
+             display_endings_ == std::vector{ALLOY_CAPTURE_END_REVOKED};
+    }
+    return false;
+  }
+
+  // The app's mute: true when the stream takes it.
+  static bool Mute(auto& stream, bool muted) {
+    if (stream.IsEnded()) {
+      return false;
+    }
+    stream.SetMuted(muted);
+    return true;
+  }
+
+  bool SendCamera(unsigned number) {
+    camera_last_us_ = NowUs();
+    return camera_ &&
+           SubmitNumbered(*camera_, number, kCameraWidth, kCameraHeight,
+                          ALLOY_CAPTURE_PIXEL_FORMAT_NV12, camera_last_us_);
+  }
+
+  // Frames 1-3 are ARGB at the initial size; later frames NV12 and larger.
+  bool SendDisplay(unsigned number) {
+    display_last_us_ = std::max(NowUs(), display_last_us_);
+    return display_ &&
+           (number <= 3
+                ? SubmitNumbered(*display_, number, 320, 180,
+                                 ALLOY_CAPTURE_PIXEL_FORMAT_ARGB8888,
+                                 display_last_us_)
+                : SubmitNumbered(*display_, number, 480, 272,
+                                 ALLOY_CAPTURE_PIXEL_FORMAT_NV12,
+                                 display_last_us_));
+  }
+
+  // Display audio: levels 1-10 of 2400 frames each (0.05 per level, both
+  // channels), written as 1200-frame interleaved bursts, longer than a 10 ms
+  // packet so Alloy re-chunks them. A burst that doesn't fit is retried.
+  void SendDisplayAudio() {
+    constexpr size_t kBurst = 1200;
+    std::vector<float> pcm;
+    for (size_t frame = display_audio_frames_;
+         frame < display_audio_frames_ + kBurst; ++frame) {
+      const float level = 0.05f * static_cast<float>(frame / 2400 + 1);
+      pcm.insert(pcm.end(), {level, level});
+    }
+    if (display_audio_->Write(pcm.data(), kBurst, NowUs(), 0) ==
+            ALLOY_CAPTURE_WRITE_ACCEPTED &&
+        (display_audio_frames_ += kBurst) == 10 * 2400) {
+      display_audio_running_ = false;
+    }
+  }
+
+  // The pacing thread: tones every 10 ms, camera and display frames every
+  // 100 ms, display audio every 25 ms.
+  void Pace() {
+    std::unique_lock lock(mutex_);
+    while (!stopping_) {
+      const uint64_t now = NowUs();
+      for (auto& tone : tones_) {
+        if (now >= tone.due_us) {
+          tone.due_us = now + 10000;
+          const auto pcm = NumberedTonePacket(tone.next);
+          if (tone.stream->Write(pcm.data(), pcm.size(), now - 10000, 0) ==
+              ALLOY_CAPTURE_WRITE_ACCEPTED) {
+            ++tone.next;  // A write the page can't take yet is retried.
+          }
+        }
+      }
+      if (camera_frames_ && now >= camera_due_us_) {
+        camera_due_us_ = now + 100000;
+        if (SendCamera(camera_next_) && ++camera_next_ == 6) {
+          camera_frames_ = false;
+        }
+      }
+      if (camera_resume_ && now >= camera_resume_us_) {
+        camera_resume_ = false;
+        SendCamera(6);
+      }
+      if (display_frames_ && now >= display_due_us_) {
+        display_due_us_ = now + 100000;
+        if (SendDisplay(display_next_) && ++display_next_ == 7) {
+          display_frames_ = false;
+          // The source is static from now on: the next refresh request gets
+          // the current picture, as frame 7.
+          awaiting_refresh_ = true;
+        }
+      }
+      if (display_audio_running_ && display_audio_ &&
+          now >= display_audio_due_us_) {
+        display_audio_due_us_ = now + 25000;
+        SendDisplayAudio();
+      }
+      wake_.wait_for(lock, std::chrono::milliseconds(2));
+    }
+  }
+
+  const Options options_;
+  std::mutex mutex_;
+  std::condition_variable wake_;
+  bool stopping_ = false;
+  bool faulted_ = false;
+  CefRefPtr<AlloyCaptureBinding> binding_;
+  std::optional<alloy_capture_end_reason_t> unbound_reason_;
+  std::map<uint64_t, uint32_t> request_kinds_;
+  bool hold_answers_ = false;
+  std::vector<CefRefPtr<AlloyCaptureRequest>> held_;
+  std::vector<uint64_t> ended_requests_;
+  // Microphone.
+  std::vector<Tone> tones_;
+  int microphone_ends_ = 0;
+  // Camera.
+  CefRefPtr<AlloyCaptureVideoStream> camera_;
+  unsigned camera_requests_ = 0;
+  unsigned camera_starts_ = 0;
+  unsigned camera_next_ = 1;
+  bool camera_frames_ = false;
+  bool camera_resume_ = false;
+  uint64_t camera_due_us_ = 0;
+  uint64_t camera_resume_us_ = 0;
+  uint64_t camera_last_us_ = 0;
+  std::vector<alloy_capture_request_outcome_t> camera_outcomes_;
+  std::vector<alloy_capture_end_reason_t> camera_endings_;
+  // Display.
+  CefRefPtr<AlloyCaptureVideoStream> display_;
+  CefRefPtr<AlloyCaptureAudioStream> display_audio_;
+  unsigned display_requests_ = 0;
+  unsigned display_gestures_ = 0;
+  unsigned display_starts_ = 0;
+  unsigned display_audio_starts_ = 0;
+  unsigned refreshes_ = 0;
+  unsigned display_next_ = 1;
+  bool display_frames_ = false;
+  bool awaiting_refresh_ = false;
+  bool display_audio_running_ = false;
+  uint64_t display_due_us_ = 0;
+  uint64_t display_audio_due_us_ = 0;
+  uint64_t display_last_us_ = 0;
+  size_t display_audio_frames_ = 0;
+  std::vector<alloy_capture_request_outcome_t> display_outcomes_;
+  std::vector<alloy_capture_end_reason_t> display_endings_;
+  // Last: the pacing thread starts once every member above exists.
+  std::thread pacer_;
+  IMPLEMENT_REFCOUNTING(NumberedCapture);
+};
+
+}  // namespace alloy_fixture
+
+#endif  // ALLOY_TOOLS_GUEST_TEST_SUPPORT_CAPTURE_FIXTURE_H_

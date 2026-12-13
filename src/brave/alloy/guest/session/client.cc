@@ -4,7 +4,6 @@
 #include "brave/alloy/guest/media/gpu_types.h"
 
 #include "base/alloy/buildflags.h"
-#include "cef/alloy_microphone_test_buildflags.h"
 #include "brave/alloy/guest/capture/guest_capture_client.h"
 #if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
 #include "brave/alloy/guest/media/diagnostics.h"
@@ -622,16 +621,6 @@ class ViewImpl final : public AlloyGuestView {
            capture::BindGuestCapture(client->Endpoint(id_), std::move(runner),
                                      std::move(providers), std::move(ready));
   }
-#if BUILDFLAG(ALLOY_ENABLE_MICROPHONE_TEST_ADAPTER)
-  bool BindCaptureForTest(scoped_refptr<base::SequencedTaskRunner> runner,
-                          capture::GuestCaptureProviders providers,
-                          capture::GuestCaptureReady ready) {
-    auto client = client_.lock();
-    return client && !closed_ && capture::BindGuestCapture(
-        client->Endpoint(id_), std::move(runner), std::move(providers),
-        std::move(ready));
-  }
-#endif
   CefRefPtr<AlloyGuestMedia> GetMedia() override {
     std::lock_guard guard(media_mutex_);
     if (!media_) {
@@ -1292,17 +1281,6 @@ bool alloy::capture::BindGuestViewCapture(
   return view && static_cast<guest::ViewImpl*>(view)->BindCapture(
       std::move(runner), std::move(providers), std::move(ready));
 }
-
-#if BUILDFLAG(ALLOY_ENABLE_MICROPHONE_TEST_ADAPTER)
-bool alloy::capture::BindGuestViewCaptureForTest(
-    AlloyGuestView* view,
-    scoped_refptr<base::SequencedTaskRunner> runner,
-    GuestCaptureProviders providers,
-    GuestCaptureReady ready) {
-  return view && static_cast<guest::ViewImpl*>(view)->BindCaptureForTest(
-      std::move(runner), std::move(providers), std::move(ready));
-}
-#endif
 
 CefRefPtr<AlloyGuestSettings> AlloyCreateGuestSettings(
     const CefString& storage_mode, const CefString& network_state,

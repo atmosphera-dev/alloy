@@ -1279,11 +1279,6 @@
       "stage": "after-prune"
     },
     {
-      "patch": "cef/0197-verify-microphone-test-adapter.patch",
-      "root": "cef",
-      "stage": "after-prune"
-    },
-    {
       "patch": "chromium/0198-camera-format-selection.patch",
       "root": ".",
       "stage": "after-prune"
@@ -1301,11 +1296,6 @@
     {
       "patch": "chromium/0201-camera-provider-request-routing.patch",
       "root": ".",
-      "stage": "after-prune"
-    },
-    {
-      "patch": "cef/0202-verify-camera-test-adapter.patch",
-      "root": "cef",
       "stage": "after-prune"
     },
     {
@@ -1331,11 +1321,6 @@
     {
       "patch": "chromium/0207-alloy-display-capture.patch",
       "root": ".",
-      "stage": "after-prune"
-    },
-    {
-      "patch": "cef/0208-verify-display-test-adapter.patch",
-      "root": "cef",
       "stage": "after-prune"
     },
     {

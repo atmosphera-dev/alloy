@@ -1,16 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#include <dlfcn.h>
-
 #include <iostream>
 #include <string>
 
 #include "include/cef_app.h"
+#include "capture_fixture.h"
 #include "include/cef_client.h"
 
 namespace {
-
-using Bind = bool (*)(int, bool);
 
 class Client final : public CefClient,
                      public CefLifeSpanHandler,
@@ -28,10 +25,11 @@ class Client final : public CefClient,
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     if (mode_ == "capture" || mode_ == "consent-denied" || mode_ == "mixed") {
-      auto bind = reinterpret_cast<Bind>(
-          dlsym(RTLD_DEFAULT, "alloy_test_bind_numbered_microphone"));
-      if (!bind || !bind(browser->GetIdentifier(), mode_ != "consent-denied")) {
-        std::cerr << "Verify microphone binding failed\n";
+      fixture_ = new alloy_fixture::NumberedCapture(
+          {.microphone_allow = mode_ != "consent-denied",
+           .microphone_receipts = true});
+      if (!fixture_->Attach(AlloyCaptureBindBrowser(browser, fixture_))) {
+        std::cerr << "Microphone binding failed\n";
         browser->GetHost()->CloseBrowser(true);
         return;
       }
@@ -51,6 +49,7 @@ class Client final : public CefClient,
   bool OnConsoleMessage(CefRefPtr<CefBrowser> browser, cef_log_severity_t,
                         const CefString& message, const CefString&, int) override {
     auto text = message.ToString();
+    std::cerr << "console: " << text << '\n';  // The page's own report.
     if (text == "ALLOY_MIC_READY") {
       CefMouseEvent click;
       click.x = 24;
@@ -58,7 +57,7 @@ class Client final : public CefClient,
       browser->GetHost()->SendMouseClickEvent(click, MBT_LEFT, false, 1);
       browser->GetHost()->SendMouseClickEvent(click, MBT_LEFT, true, 1);
     } else if (text.starts_with("ALLOY_MIC_RESULT ")) {
-      std::cout << text << std::endl;
+      alloy_fixture::WriteLine(text);
       passed_ = !cef_called_ && text.starts_with("ALLOY_MIC_RESULT PASS ");
       browser->GetHost()->CloseBrowser(true);
     } else {
@@ -78,6 +77,7 @@ class Client final : public CefClient,
  private:
   const std::string url_;
   const std::string mode_;
+  CefRefPtr<alloy_fixture::NumberedCapture> fixture_;
   bool cef_called_ = false;
   bool passed_ = false;
   IMPLEMENT_REFCOUNTING(Client);

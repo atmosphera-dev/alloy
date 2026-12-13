@@ -140,5 +140,7 @@ document.querySelector('button').addEventListener('click', async () => {
     console.log('ALLOY_MIC_RESULT FAIL ' + JSON.stringify({mode, error: String(error)}));
   }
 }, {once: true});
-addEventListener('load', () => console.log('ALLOY_MIC_READY'), {once: true});
+// Ready once the page has produced frames, so the probe's click hits the button.
+addEventListener('load', () => requestAnimationFrame(() => requestAnimationFrame(
+    () => console.log('ALLOY_MIC_READY'))), {once: true});
 </script>

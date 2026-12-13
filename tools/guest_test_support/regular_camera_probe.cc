@@ -1,13 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
-#include <dlfcn.h>
-
 #include <iostream>
 #include <string>
 #include <string_view>
 #include <utility>
 
 #include "include/cef_app.h"
+#include "capture_fixture.h"
 #include "include/cef_client.h"
 #include "include/cef_load_handler.h"
 #include "include/cef_request_handler.h"
@@ -15,10 +14,6 @@
 
 namespace {
 
-using Bind = bool (*)(int, const char*);
-using BindMic = bool (*)(int, bool);
-using Control = bool (*)(int, const char*);
-using Ended = int (*)(int);
 
 class Client final : public CefClient,
                      public CefLifeSpanHandler,
@@ -47,27 +42,21 @@ class Client final : public CefClient,
       return;
     }
     renderer_killed_ = true;
-    std::cout << "ALLOY_CAMERA_RENDERER_TERMINATED" << std::endl;
+    alloy_fixture::WriteLine("ALLOY_CAMERA_RENDERER_TERMINATED");
     AwaitEnds(browser, 200);
   }
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     if (mode_ != "unbound" && mode_ != "display-unbound") {
-      auto bind = reinterpret_cast<Bind>(
-          dlsym(RTLD_DEFAULT, "alloy_test_bind_numbered_camera"));
-      control_ = reinterpret_cast<Control>(
-          dlsym(RTLD_DEFAULT, "alloy_test_control_numbered_camera"));
-      if (!bind || !control_ || !bind(browser->GetIdentifier(), mode_.c_str())) {
-        std::cerr << "Verify camera binding failed\n";
-        browser->GetHost()->CloseBrowser(true);
-        return;
+      alloy_fixture::Options options{.camera_mode = mode_};
+      // Lifetime modes also capture a microphone, through the same binding.
+      if (mode_.starts_with("lifetime-") && mode_ != "lifetime-close") {
+        options.microphone_allow = true;
+        options.microphone_receipts = true;
       }
-    }
-    if (mode_.starts_with("lifetime-") && mode_ != "lifetime-close") {
-      const auto bind_mic = reinterpret_cast<BindMic>(
-          dlsym(RTLD_DEFAULT, "alloy_test_bind_numbered_microphone"));
-      if (!bind_mic || !bind_mic(browser->GetIdentifier(), true)) {
-        std::cerr << "Verify microphone binding failed\n";
+      fixture_ = new alloy_fixture::NumberedCapture(std::move(options));
+      if (!fixture_->Attach(AlloyCaptureBindBrowser(browser, fixture_))) {
+        std::cerr << "Camera binding failed\n";
         browser->GetHost()->CloseBrowser(true);
         return;
       }
@@ -100,7 +89,7 @@ class Client final : public CefClient,
     if (!command.starts_with("ALLOY_CAMERA_"))
       return false;
     command.remove_prefix(sizeof("ALLOY_CAMERA_") - 1);
-    std::cout << text << std::endl;
+    alloy_fixture::WriteLine(text);
     if (command == "DISPLAY_READY") {
       CefMouseEvent click;
       click.x = 24;
@@ -120,10 +109,9 @@ class Client final : public CefClient,
       browser->StopLoad();
     } else if (command.starts_with("RESULT ")) {
       passed_ = !cef_called_ && command.starts_with("RESULT PASS ") &&
-                (!control_ || control_(browser->GetIdentifier(), "VERIFY"));
+                (!fixture_ || Control("VERIFY"));
       browser->GetHost()->CloseBrowser(true);
-    } else if (!control_ || !control_(browser->GetIdentifier(),
-                                      std::string(command).c_str())) {
+    } else if (!fixture_ || !Control(std::string(command).c_str())) {
       std::cerr << "Camera control failed: " << command << '\n';
       browser->GetHost()->CloseBrowser(true);
     } else if (command == "SUBMIT_MUTED") {
@@ -142,14 +130,10 @@ class Client final : public CefClient,
   bool passed() const { return passed_; }
 
   void AwaitEnds(CefRefPtr<CefBrowser> browser, int attempts) {
-    const auto mic_ended = reinterpret_cast<Ended>(
-        dlsym(RTLD_DEFAULT, "alloy_test_numbered_microphone_ends"));
-    const bool ended = control_ && mic_ended &&
-                       control_(browser->GetIdentifier(), "ENDED") &&
-                       mic_ended(browser->GetIdentifier()) == 1;
+    const bool ended = Control("ENDED") && fixture_->microphone_ends() == 1;
     if (ended || attempts == 0) {
       passed_ = ended && !cef_called_ &&
-                control_(browser->GetIdentifier(), "VERIFY");
+                Control("VERIFY");
       browser->GetHost()->CloseBrowser(true);
       return;
     }
@@ -159,7 +143,8 @@ class Client final : public CefClient,
  private:
   const std::string url_;
   const std::string mode_;
-  Control control_ = nullptr;
+  CefRefPtr<alloy_fixture::NumberedCapture> fixture_;
+  bool Control(const char* action) { return fixture_ && fixture_->Control(action); }
   bool cef_called_ = false;
   bool passed_ = false;
   bool renderer_killed_ = false;

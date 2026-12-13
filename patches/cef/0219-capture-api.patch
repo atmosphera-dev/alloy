@@ -1,9 +1,9 @@
 diff --git a/BUILD.gn b/BUILD.gn
-index 616fab9..3d847ec 100644
+index 70a52f9..3a0d74d 100644
 --- a/BUILD.gn
 +++ b/BUILD.gn
-@@ -1223,6 +1223,9 @@ source_set("libcef_static") {
-     deps += [ ":alloy_microphone_test_buildflags" ]
+@@ -1183,6 +1183,9 @@ source_set("libcef_static") {
+   if (is_linux) {
      deps += [ "//brave/alloy/guest:session", "//brave/alloy/guest/media",
                "//brave/alloy/guest/media:reference_time" ]
 +    # The public capture API (include/alloy/alloy_capture.h).

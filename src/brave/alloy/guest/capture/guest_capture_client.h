@@ -96,11 +96,5 @@ bool BindGuestViewCapture(AlloyGuestView* view,
                           GuestCaptureProviders providers,
                           GuestCaptureReady ready);
 
-// Defined only in Verify; |view| is the native object unwrapped from OnReady.
-bool BindGuestViewCaptureForTest(AlloyGuestView* view,
-                                 scoped_refptr<base::SequencedTaskRunner> runner,
-                                 GuestCaptureProviders providers,
-                                 GuestCaptureReady ready);
-
 }  // namespace alloy::capture
 #endif  // BRAVE_ALLOY_GUEST_CAPTURE_GUEST_CAPTURE_CLIENT_H_

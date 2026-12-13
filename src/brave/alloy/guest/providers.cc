@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/providers.h"
+#include "brave/alloy/guest/session/extensions.h"
 #include <atomic>
 #include <limits>
 #include <utility>
@@ -9,14 +10,16 @@ namespace alloy::guest {
 struct Providers::Pending {
   Owner owner;
   ProviderReply reply;
+  bool view_scoped = false;
   std::atomic<bool> receipt_admitted{false};
 };
 struct Providers::Lifetime {
   Providers* owner;
 };
 
-Providers::Providers(Owns owns, Post post)
+Providers::Providers(Owns owns, Lives lives, Post post)
     : owns_(std::move(owns)),
+      lives_(std::move(lives)),
       post_(std::move(post)),
       lifetime_(std::make_shared<Lifetime>(Lifetime{this})) {
   providers_.emplace(Feature::kLinuxLock, LinuxLockProvider());
@@ -48,7 +51,12 @@ void Providers::Invoke(Feature feature, Owner owner, const std::string& operatio
   if (!reply)
     return;
   const bool release = operation == "@release";
-  if (closed_ || !admitted_ || !owner.request || (!release && !owns_(owner))) {
+  // A binding-level call belongs to the view, not to a document. It is a
+  // plain call; it never pairs with a delivery check or a resource.
+  const bool view_scoped = !check && !resource.is_valid() &&
+                           IsViewScopedCall(feature, operation);
+  const bool admitted_owner = release || (view_scoped ? lives_(owner.view) : owns_(owner));
+  if (closed_ || !admitted_ || !owner.request || !admitted_owner) {
     reply(check && admitted_ && !closed_ ? ProviderResult::kRetired : ProviderResult::kCancelled, {});
     return;
   }
@@ -64,7 +72,7 @@ void Providers::Invoke(Feature feature, Owner owner, const std::string& operatio
     reply(ProviderResult::kFailed, {});
     return;
   }
-  auto pending = std::make_shared<Pending>(owner, std::move(reply));
+  auto pending = std::make_shared<Pending>(owner, std::move(reply), view_scoped);
   const uint64_t id = next_pending_++;
   pending_.emplace(id, pending);
   std::weak_ptr<Lifetime> lifetime = lifetime_;
@@ -81,7 +89,9 @@ void Providers::Invoke(Feature feature, Owner owner, const std::string& operatio
       auto* registry = live->owner;
       auto reply = std::exchange(pending->reply, {});
       registry->pending_.erase(id);
-      if (registry->closed_ || (!release && !registry->owns_(pending->owner))) {
+      const bool current = release || (pending->view_scoped
+          ? registry->lives_(pending->owner.view) : registry->owns_(pending->owner));
+      if (registry->closed_ || !current) {
         result = scoped && !registry->closed_ ? ProviderResult::kRetired : ProviderResult::kCancelled;
         value.clear();
       }
@@ -98,12 +108,20 @@ void Providers::Invoke(Feature feature, Owner owner, const std::string& operatio
     call(owner, operation, payload, std::move(complete));
 }
 void Providers::Cancel(const Owner& owner) {
+  CancelMatching([&owner](const Pending& pending) {
+    return !pending.view_scoped && pending.owner == owner;
+  });
+}
+void Providers::CancelView(uint64_t view) {
+  CancelMatching([view](const Pending& pending) { return pending.owner.view == view; });
+}
+void Providers::CancelMatching(const std::function<bool(const Pending&)>& matches) {
   std::vector<std::shared_ptr<Pending>> cancelled;
   for (auto found = pending_.begin(); found != pending_.end();) {
     // The native owner settles admitted actions at the epoch boundary. Do
     // not put a cancellation on the wire ahead of an already claimed receipt
     // that is still waiting behind an earlier action.
-    if (found->second->owner == owner && !found->second->receipt_admitted) {
+    if (matches(*found->second) && !found->second->receipt_admitted) {
       cancelled.push_back(std::move(found->second));
       found = pending_.erase(found);
     } else {

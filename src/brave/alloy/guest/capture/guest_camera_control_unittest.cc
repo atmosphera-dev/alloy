@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/capture/guest_camera_control.h"
 
+#include "brave/alloy/guest/capture/guest_display_control.h"
 #include "brave/alloy/guest/capture/guest_microphone_control.h"
+#include "brave/alloy/guest/session/extensions.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace alloy::capture {
@@ -149,6 +151,24 @@ TEST(GuestCameraControlTest, OnlyEndingsBypassOuterOwnerChecks) {
   EXPECT_TRUE(IsCaptureEndEvent(kCameraEnd));
   EXPECT_TRUE(IsCaptureEndEvent(kCameraUnbound));
   EXPECT_FALSE(IsCaptureEndEvent(kCameraStart));
+}
+
+// Note (6): the capture binding's calls, and only those, are view-scoped.
+TEST(GuestCaptureControlTest, BindingCallsAreTheViewScopedOnes) {
+  using guest::Feature;
+  for (const char* operation : {guest::kCaptureClockOperation, kMicrophoneCatalog,
+                                kCameraCatalog, kDisplayBind, kCaptureUnbind,
+                                kCaptureRevoke}) {
+    EXPECT_TRUE(guest::IsViewScopedCall(Feature::kCapture, operation)) << operation;
+    EXPECT_FALSE(guest::IsViewScopedCall(Feature::kMedia, operation)) << operation;
+  }
+  for (const char* operation :
+       {kDeviceConsent, kMicrophoneFail, kMicrophonePacket, kMicrophoneStop,
+        kMicrophoneMute, kCameraStarted, kCameraFail, kCameraStop, kDisplayConsent,
+        kDisplayStarted, kDisplayStop, kDisplayAudioPacket, kMicrophoneUnbound,
+        guest::kCameraFrameOperation, guest::kMicrophoneRingOperation}) {
+    EXPECT_FALSE(guest::IsViewScopedCall(Feature::kCapture, operation)) << operation;
+  }
 }
 
 TEST(GuestCaptureControlTest, RevokeRoundTripsOnlyAValidDocumentAndKinds) {

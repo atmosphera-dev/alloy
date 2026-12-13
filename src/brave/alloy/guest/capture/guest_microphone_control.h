@@ -17,7 +17,7 @@ namespace alloy::capture {
 // app's Started answer travels with its sealed PCM ring
 // (guest::kMicrophoneRingOperation, the display audio ring payload); packets
 // name one ring credit each.
-inline constexpr char kMicrophoneCatalog[] = "microphone-catalog";
+inline constexpr auto& kMicrophoneCatalog = guest::kMicrophoneCatalogOperation;
 inline constexpr char kMicrophoneFail[] = "microphone-fail";
 inline constexpr char kMicrophonePacket[] = "microphone-packet";
 // The app ends the stream (REVOKED), or reports a late device failure.

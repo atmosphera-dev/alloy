@@ -14,7 +14,7 @@ namespace alloy::capture {
 
 // App -> guest calls. Started, fail, mute and frames reuse the camera's
 // kind-neutral payloads (owner plus settings, failure, flag or frame notice).
-inline constexpr char kDisplayBind[] = "display-bind";
+inline constexpr auto& kDisplayBind = guest::kDisplayBindOperation;
 inline constexpr char kDisplayConsent[] = "display-consent";
 inline constexpr char kDisplayStarted[] = "display-started";
 inline constexpr char kDisplayFail[] = "display-fail";

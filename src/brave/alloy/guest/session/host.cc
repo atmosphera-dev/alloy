@@ -191,7 +191,11 @@ class NativeView final : public CefClient,
                    ProviderReply reply) {
     bool ok = false;
     std::string response;
-    if (operation == capture::kMicrophoneCatalog && capture_broker_ && !closing_) {
+    if (operation == kCaptureClockOperation && payload.empty()) {
+      // The bind's clock reading: the session clock every capture time uses.
+      response = std::to_string(capture_clock_->Now());
+      ok = true;
+    } else if (operation == capture::kMicrophoneCatalog && capture_broker_ && !closing_) {
       if (!capture_provider_) {
         BindMicrophone();
       }
@@ -1071,6 +1075,7 @@ int RunBrowser(const CefMainArgs& args) {
   std::unique_ptr<stream::Popups> popups;
   auto runner = base::SingleThreadTaskRunner::GetCurrentDefault();
   Providers providers([&session](const Owner& owner) { return session.Owns(owner); },
+      [&session](uint64_t view) { return session.Find(view).has_value(); },
       [runner](std::function<void()> task) {
     runner->PostTask(FROM_HERE, base::BindOnce(
         [](std::function<void()> callback) { callback(); }, std::move(task)));
@@ -1300,7 +1305,7 @@ int RunBrowser(const CefMainArgs& args) {
     popups->Add(opener, *owner, std::move(metadata),
         [child](int width, int height, double scale) { return child->AttachWindow(width, height, scale); },
         [&session, &providers, child, id = owner->view] {
-          if (auto original = session.Find(id)) providers.Cancel(*original);
+          if (session.Find(id)) providers.CancelView(id);
           session.RetireView(id); child->Close(true);
         });
     return PopupClient{owner->view, child};
@@ -1365,7 +1370,7 @@ int RunBrowser(const CefMainArgs& args) {
        found->second->SweepIntegration();
       if (found->second->closed()) {
         if (auto original = session.Find(found->first)) {
-          providers.Cancel(*original); popups->Cancel(*original); session.RetireView(found->first);
+          providers.CancelView(found->first); popups->Cancel(*original); session.RetireView(found->first);
         }
         popups->Abort(found->first);
         found = views.erase(found);

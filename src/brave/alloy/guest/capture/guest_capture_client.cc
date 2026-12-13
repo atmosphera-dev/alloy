@@ -42,7 +42,7 @@ class Client final : public guest::ExtensionSink,
       return false;
     }
     const uint64_t sent = guest::media::AppTimeUs();
-    if (!endpoint_.call(Feature::kMedia, "clock", {},
+    if (!endpoint_.call(Feature::kCapture, guest::kCaptureClockOperation, {},
         [weak = weak_from_this(), sent, catalogs = std::move(catalogs)](
             ProviderResult result, uint64_t guest_send, std::string text) mutable {
           const uint64_t received = guest::media::AppTimeUs();

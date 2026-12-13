@@ -24,6 +24,13 @@ ExtensionReplies::Match ExtensionReplies::Take(uint64_t id, Owner owner,
   pending_.erase(found);
   return Match::kReady;
 }
+ProviderResult SettleExtensionReply(const ExtensionReplies::Pending& pending,
+                                    ProviderResult result, bool owner_current,
+                                    bool view_live) {
+  const bool current = pending.view_scoped ? view_live : owner_current;
+  return current || result == ProviderResult::kRetired ? result
+                                                       : ProviderResult::kCancelled;
+}
 void ExtensionReplies::Cancel() {
   auto pending = std::move(pending_);
   pending_.clear();

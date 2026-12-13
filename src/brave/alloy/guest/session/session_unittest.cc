@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <deque>
+#include <map>
 #include <memory>
 #include <cstring>
 #include <utility>
@@ -429,6 +430,7 @@ TEST(GuestProviders, UnsupportedNeverInvokesNativeFallback) {
   auto session = Active();
   auto owner = session.CreateView();
   Providers providers([&](const Owner& value) { return session.Owns(value); },
+                      [&](uint64_t view) { return session.Find(view).has_value(); },
                        [](std::function<void()> task) { task(); });
   providers.Admit();
   for (auto feature : {Feature::kLinuxLock, Feature::kStream, Feature::kMedia,
@@ -451,6 +453,7 @@ TEST(GuestProviders, LateAndDuplicateRepliesStayWithOriginalOwner) {
   ProviderReply delayed;
   std::deque<std::function<void()>> posted;
   Providers providers([&](const Owner& value) { return session.Owns(value); },
+                      [&](uint64_t view) { return session.Find(view).has_value(); },
                        [&](std::function<void()> task) { posted.push_back(std::move(task)); });
   ASSERT_TRUE(providers.Install(Feature::kStream, StreamProvider(
       [&](const Owner&, const std::string&, const std::string&, ProviderReply reply) {
@@ -475,6 +478,136 @@ TEST(GuestProviders, LateAndDuplicateRepliesStayWithOriginalOwner) {
   }
   EXPECT_EQ(1, replies);
 }
+// Note (6): binding-level calls belong to the view. A navigation or stream
+// restart neither refuses nor cancels them, even when they carry the owner
+// the app saw before the navigation; document-scoped calls still end.
+constexpr char kBinding[] = "microphone-catalog";   // IsViewScopedCall
+constexpr char kDocument[] = "device-consent";      // document-scoped
+TEST(GuestProviders, BindingCallsSurviveNavigationAndRestart) {
+  ASSERT_TRUE(IsViewScopedCall(Feature::kCapture, kBinding));
+  ASSERT_FALSE(IsViewScopedCall(Feature::kCapture, kDocument));
+  auto session = Active();
+  const auto blank = session.CreateView();
+  ASSERT_TRUE(blank);
+  std::deque<std::function<void()>> posted;
+  std::vector<std::pair<std::string, ProviderReply>> held;
+  Providers providers([&](const Owner& value) { return session.Owns(value); },
+                      [&](uint64_t view) { return session.Find(view).has_value(); },
+                      [&](std::function<void()> task) { posted.push_back(std::move(task)); });
+  ASSERT_TRUE(providers.Install(Feature::kCapture, CaptureProvider(
+      [&](const Owner&, const std::string& operation, const std::string&,
+          ProviderReply reply) { held.emplace_back(operation, std::move(reply)); })));
+  providers.Admit();
+  std::map<std::string, std::vector<ProviderResult>> results;
+  const auto invoke = [&](const std::string& name, const std::string& operation) {
+    providers.Invoke(Feature::kCapture, *blank, operation, {},
+        [&results, name](ProviderResult result, std::string) {
+          results[name].push_back(result);
+        });
+  };
+  const auto navigate = [&] {  // As the host does at DidStartNavigation.
+    providers.Cancel(*session.Find(blank->view));
+    ASSERT_TRUE(session.Navigate(blank->view));
+  };
+  const auto drain = [&] {
+    while (!posted.empty()) {
+      auto task = std::move(posted.front());
+      posted.pop_front();
+      task();
+    }
+  };
+  invoke("bound-before", kBinding);
+  invoke("document-before", kDocument);
+  navigate();
+  // Sent before the app observed the navigation: still the blank owner.
+  invoke("bound-after", kBinding);
+  invoke("document-after", kDocument);
+  providers.Cancel(*session.Find(blank->view));
+  ASSERT_TRUE(session.RestartStream(blank->view));
+  EXPECT_EQ((std::vector{ProviderResult::kCancelled}), results["document-before"]);
+  EXPECT_EQ((std::vector{ProviderResult::kCancelled}), results["document-after"]);
+  EXPECT_FALSE(results.contains("bound-before"));
+  EXPECT_FALSE(results.contains("bound-after"));
+  for (auto& [operation, reply] : held) {
+    if (operation == kBinding) reply(ProviderResult::kOk, {});
+  }
+  drain();
+  EXPECT_EQ((std::vector{ProviderResult::kOk}), results["bound-before"]);
+  EXPECT_EQ((std::vector{ProviderResult::kOk}), results["bound-after"]);
+  // The view's retirement ends its binding calls once.
+  held.clear();
+  invoke("bound-retired", kBinding);
+  ASSERT_EQ(1u, held.size());
+  providers.CancelView(blank->view);
+  ASSERT_TRUE(session.RetireView(blank->view));
+  held.front().second(ProviderResult::kOk, {});
+  drain();
+  EXPECT_EQ((std::vector{ProviderResult::kCancelled}), results["bound-retired"]);
+  invoke("bound-gone", kBinding);
+  EXPECT_EQ((std::vector{ProviderResult::kCancelled}), results["bound-gone"]);
+}
+// A binding call admitted across a navigation, whose view then retired
+// without CancelView, ends at completion; and only plain calls are
+// binding-scoped: a guarded one keeps its owner.
+TEST(GuestProviders, BindingCallsEndWithTheViewAndStayPlain) {
+  auto session = Active();
+  const auto view = session.CreateView();
+  ASSERT_TRUE(view);
+  ASSERT_TRUE(session.Navigate(view->view));
+  std::deque<std::function<void()>> posted;
+  ProviderReply delayed;
+  Providers providers([&](const Owner& value) { return session.Owns(value); },
+                      [&](uint64_t id) { return session.Find(id).has_value(); },
+                      [&](std::function<void()> task) { posted.push_back(std::move(task)); });
+  auto capture = CaptureProvider(
+      [&](const Owner&, const std::string&, const std::string&, ProviderReply reply) {
+        delayed = std::move(reply);
+      });
+  capture.guarded_call = [](const Owner&, const std::string&, const std::string&,
+                            ProviderReply reply, DeliveryCheck) {
+    reply(ProviderResult::kOk, {});
+  };
+  ASSERT_TRUE(providers.Install(Feature::kCapture, std::move(capture)));
+  providers.Admit();
+  std::vector<ProviderResult> results;
+  providers.Invoke(Feature::kCapture, *view, kBinding, {},
+      [&](ProviderResult result, std::string) { results.push_back(result); });
+  ASSERT_TRUE(delayed);
+  ASSERT_TRUE(session.RetireView(view->view));
+  delayed(ProviderResult::kOk, "late");
+  ASSERT_EQ(1u, posted.size());
+  posted.front()();
+  EXPECT_EQ((std::vector{ProviderResult::kCancelled}), results);
+  const auto other = session.CreateView();
+  ASSERT_TRUE(other);
+  const Owner stale = *other;
+  ASSERT_TRUE(session.Navigate(other->view));
+  providers.Invoke(Feature::kCapture, stale, kBinding, {},
+      [&](ProviderResult result, std::string) { results.push_back(result); },
+      [] { return true; });
+  EXPECT_EQ((std::vector{ProviderResult::kCancelled, ProviderResult::kRetired}), results);
+}
+// The app side of Note (6): a matched reply to a view-scoped call reaches
+// its caller while the view lives, whatever the current document.
+TEST(GuestExtensions, SettledReplyFollowsTheCallsScope) {
+  ExtensionReplies::Pending document{{1, 1, 1, 1}, Feature::kCapture, {}, false};
+  ExtensionReplies::Pending binding{{1, 1, 1, 1}, Feature::kCapture, {}, true};
+  // The owner moved (a navigation), the view lives.
+  EXPECT_EQ(ProviderResult::kCancelled,
+            SettleExtensionReply(document, ProviderResult::kOk, false, true));
+  EXPECT_EQ(ProviderResult::kRetired,
+            SettleExtensionReply(document, ProviderResult::kRetired, false, true));
+  EXPECT_EQ(ProviderResult::kOk,
+            SettleExtensionReply(binding, ProviderResult::kOk, false, true));
+  EXPECT_EQ(ProviderResult::kFailed,
+            SettleExtensionReply(binding, ProviderResult::kFailed, false, true));
+  // The view is gone.
+  EXPECT_EQ(ProviderResult::kCancelled,
+            SettleExtensionReply(binding, ProviderResult::kOk, false, false));
+  // The owner is current.
+  EXPECT_EQ(ProviderResult::kOk,
+            SettleExtensionReply(document, ProviderResult::kOk, true, true));
+}
 TEST(GuestProviders, ReceiptBearingOperationsExcludeOrdinaryProviderCalls) {
   EXPECT_TRUE(HasInteractionReceipt(Feature::kStream, "input"));
   EXPECT_TRUE(HasInteractionReceipt(Feature::kStream, kGuardedInputOperation));
@@ -494,6 +627,7 @@ TEST(GuestProviders, ReceiptOperationWithoutNativeAdmissionIsCancelled) {
   std::deque<std::function<void()>> posted;
   ProviderReply delayed;
   Providers providers([&](const Owner& value) { return session.Owns(value); },
+                      [&](uint64_t view) { return session.Find(view).has_value(); },
                       [&](std::function<void()> task) { posted.push_back(std::move(task)); });
   ASSERT_TRUE(providers.Install(Feature::kAccessibility, AccessibilityProvider(
       [&](const Owner&, const std::string&, const std::string&, ProviderReply reply) {
@@ -540,6 +674,7 @@ TEST(GuestProviders, NavigationKeepsNativeWinnerBehindEarlierCrossFeatureAction)
   };
   bool dispatched = false;
   Providers providers([&](const Owner& value) { return session.Owns(value); },
+                      [&](uint64_t view) { return session.Find(view).has_value(); },
                       [](std::function<void()> task) { task(); });
   ASSERT_TRUE(providers.Install(Feature::kIntegration, IntegrationProvider(
       [&](const Owner&, const std::string&, const std::string&, ProviderReply reply) {
@@ -580,6 +715,7 @@ TEST(GuestProviders, CloseCancelsBeforeOwnerRetirementAndIsReentrant) {
   ProviderReply delayed;
   auto providers = std::make_unique<Providers>(
       [&](const Owner& value) { return session.Owns(value); },
+      [&](uint64_t view) { return session.Find(view).has_value(); },
       [](std::function<void()> task) { task(); });
   ASSERT_TRUE(providers->Install(Feature::kCapture, CaptureProvider(
       [&](const Owner&, const std::string&, const std::string&, ProviderReply reply) {
@@ -646,6 +782,7 @@ TEST(GuestProviders, OnlyAdmittedOwnerCanDispatchMicrophoneResource) {
   const auto owner = session.CreateView();
   ASSERT_TRUE(owner);
   Providers providers([&](const Owner& value) { return session.Owns(value); },
+                      [&](uint64_t view) { return session.Find(view).has_value(); },
                       [](std::function<void()> task) { task(); });
   auto provider = CaptureProvider([](const Owner&, const std::string&,
                                      const std::string&, ProviderReply reply) {

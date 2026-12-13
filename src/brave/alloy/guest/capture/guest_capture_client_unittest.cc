@@ -113,8 +113,9 @@ class GuestMicrophoneClientTest : public testing::Test {
                                    feed = std::move(f);
                                  }));
     ASSERT_EQ(1u, calls.size());
-    EXPECT_EQ(Feature::kMedia, calls.front().feature);
-    EXPECT_EQ("clock", calls.front().operation);
+    // The bind's clock is a binding call on the capture route (Note (6)).
+    EXPECT_EQ(Feature::kCapture, calls.front().feature);
+    EXPECT_EQ(guest::kCaptureClockOperation, calls.front().operation);
     auto clock = std::move(calls.front().completion);
     clock(ProviderResult::kOk, 1000, "1000");
     tasks.RunUntilIdle();

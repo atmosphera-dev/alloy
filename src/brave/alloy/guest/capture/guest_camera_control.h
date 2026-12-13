@@ -15,7 +15,7 @@
 namespace alloy::capture {
 
 // App -> guest calls.
-inline constexpr char kCameraCatalog[] = "camera-catalog";
+inline constexpr auto& kCameraCatalog = guest::kCameraCatalogOperation;
 inline constexpr char kCameraStarted[] = "camera-started";
 inline constexpr char kCameraFail[] = "camera-fail";
 inline constexpr char kCameraMute[] = "camera-mute";

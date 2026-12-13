@@ -31,6 +31,27 @@ inline bool IsCaptureResource(Feature feature, std::string_view operation) {
 }
 // These calls publish an exact interaction receipt if they reach native
 // arbitration. Calls refused before admission still complete by reply alone.
+// The capture binding's calls (Note (6)): the bind's clock, the catalogs, the
+// display bind, unbind and revoke. They belong to the view's binding, not to
+// a document.
+inline constexpr char kCaptureClockOperation[] = "capture-clock";
+inline constexpr char kMicrophoneCatalogOperation[] = "microphone-catalog";
+inline constexpr char kCameraCatalogOperation[] = "camera-catalog";
+inline constexpr char kDisplayBindOperation[] = "display-bind";
+inline constexpr char kCaptureUnbindOperation[] = "capture-unbind";
+inline constexpr char kCaptureRevokeOperation[] = "capture-revoke";
+// View-scoped calls: both session ends admit and complete them for any live
+// view, whatever its current document, so a navigation or stream restart
+// never refuses or cancels them. Only the view's retirement ends them.
+inline bool IsViewScopedCall(Feature feature, std::string_view operation) {
+  return feature == Feature::kCapture &&
+         (operation == kCaptureClockOperation ||
+          operation == kMicrophoneCatalogOperation ||
+          operation == kCameraCatalogOperation ||
+          operation == kDisplayBindOperation ||
+          operation == kCaptureUnbindOperation ||
+          operation == kCaptureRevokeOperation);
+}
 inline bool HasInteractionReceipt(Feature feature, std::string_view operation) {
   return (feature == Feature::kStream && (operation == "input" ||
       operation == kGuardedInputOperation)) ||
@@ -130,6 +151,7 @@ class ExtensionReplies {
     Owner owner;
     Feature feature = Feature::kStream;
     ExtensionCompletion completion;
+    bool view_scoped = false;  // IsViewScopedCall
   };
   enum class Match { kUnknown, kInvalid, kReady };
   bool Add(uint64_t id, Pending pending);
@@ -138,5 +160,12 @@ class ExtensionReplies {
  private:
   std::map<uint64_t, Pending> pending_;
 };
+// The result the app-side caller receives for a matched reply. A
+// document-scoped call needs its exact owner still current (else kCancelled,
+// unless the native side already retired it); a view-scoped call only needs
+// its view still live.
+ProviderResult SettleExtensionReply(const ExtensionReplies::Pending& pending,
+                                    ProviderResult result, bool owner_current,
+                                    bool view_live);
 }  // namespace alloy::guest
 #endif

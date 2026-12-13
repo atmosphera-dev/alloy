@@ -11,6 +11,7 @@
 
 #include "base/strings/string_number_conversions.h"
 #include "brave/alloy/guest/protocol/session.h"
+#include "brave/alloy/guest/session/extensions.h"
 
 namespace alloy::capture {
 
@@ -47,10 +48,10 @@ inline constexpr char kDeviceConsent[] = "device-consent";
 // App -> guest: the app's Unbind() of the view's capture binding (v3
 // section 2, row 2). Every bound kind unbinds; each answers with its own
 // "-unbound" event.
-inline constexpr char kCaptureUnbind[] = "capture-unbind";
+inline constexpr auto& kCaptureUnbind = guest::kCaptureUnbindOperation;
 // App -> guest: the app's RevokeGrants(document, kinds) (v3 section 2,
 // row 5); the payload is PackCaptureRevoke's.
-inline constexpr char kCaptureRevoke[] = "capture-revoke";
+inline constexpr auto& kCaptureRevoke = guest::kCaptureRevokeOperation;
 
 // Endings name an inner capture owner the page may already have replaced;
 // the app side delivers them even after the outer view owner changed.

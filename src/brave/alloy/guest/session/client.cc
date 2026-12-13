@@ -853,8 +853,8 @@ class SessionImpl final : public AlloyGuestSession {
       auto match = pending_extensions_.Take(reply.id, envelope.owner, reply.feature, &pending);
       if (match == ExtensionReplies::Match::kUnknown) return true;
       if (match == ExtensionReplies::Match::kInvalid) return false;
-      if (!session->Owns(pending.owner) && reply.result != ProviderResult::kRetired)
-        reply.result = ProviderResult::kCancelled;
+      reply.result = SettleExtensionReply(pending, reply.result, session->Owns(pending.owner),
+                                          session->Find(pending.owner.view).has_value());
       if (pending.completion) pending.completion(reply.result, reply.completed_us, std::move(reply.payload));
       return true;
     }
@@ -1148,7 +1148,8 @@ class SessionImpl final : public AlloyGuestSession {
             }
             extension = next_extension++;
             if (!pending_extensions_.Add(extension, {
-                envelope.owner, command.feature, std::move(command.completion)})) {
+                envelope.owner, command.feature, std::move(command.completion),
+                IsViewScopedCall(command.feature, command.operation)})) {
               running = false;
               break;
             }

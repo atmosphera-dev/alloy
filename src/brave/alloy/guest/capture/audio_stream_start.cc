@@ -35,9 +35,16 @@ AudioStreamStart::~AudioStreamStart() = default;
 
 bool AudioStreamStart::Started(int channels, size_t capacity) {
   const AudioStartSettings settings{channels, capacity};
-  return IsValidAudioStartSettings(settings) &&
-         (!required_channels_ || *required_channels_ == channels) &&
-         Reserve(settings);
+  if (!IsValidAudioStartSettings(settings) ||
+      (required_channels_ && *required_channels_ != channels) ||
+      !Reserve(settings)) {
+    return false;
+  }
+  // The app may write as soon as Started returns, from any thread.
+  if (auto front = this->front()) {
+    front->Start(channels);
+  }
+  return true;
 }
 
 bool AudioStreamStart::Fail(CaptureStartFailure reason) {
@@ -74,6 +81,16 @@ void AudioStreamStart::Deliver(Result result) {
   if (reply) {
     std::move(reply).Run(std::move(result));
   }
+}
+
+void AudioStreamStart::AttachFront(scoped_refptr<AudioStreamFront> front) {
+  base::AutoLock lock(lock_);
+  front_ = std::move(front);
+}
+
+scoped_refptr<AudioStreamFront> AudioStreamStart::front() const {
+  base::AutoLock lock(lock_);
+  return front_;
 }
 
 }  // namespace alloy::capture

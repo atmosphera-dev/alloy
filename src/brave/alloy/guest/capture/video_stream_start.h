@@ -12,6 +12,7 @@
 #include "base/types/expected.h"
 #include "brave/alloy/guest/capture/capture_outcomes.h"
 #include "brave/alloy/guest/capture/video_frame_pool.h"
+#include "brave/alloy/guest/capture/video_stream_front.h"
 
 namespace base {
 class SequencedTaskRunner;
@@ -40,7 +41,9 @@ bool IsValidVideoStreamFormat(const VideoStreamFormat& format);
 // its own sequence. A camera start must match the browser-selected format
 // exactly; a display start (no requested format) accepts any valid format as
 // its initial size, since display frames may change size and format per
-// frame. Invalid arguments leave the reply available.
+// frame. Invalid arguments leave the reply available. With a front attached,
+// a valid Started creates the front's pool before the answer is posted; a
+// pool that can't be created answers ERROR.
 class VideoStreamStart : public base::RefCountedThreadSafe<VideoStreamStart> {
  public:
   using Result = base::expected<VideoStartSettings, CaptureStartFailure>;
@@ -55,6 +58,11 @@ class VideoStreamStart : public base::RefCountedThreadSafe<VideoStreamStart> {
   // On the broker sequence, before notifying the provider of retirement.
   void Cancel();
 
+  // The stream's any-thread frame slots (v3 section 4, rows 4-5), attached
+  // by the broker before the provider gets the start; null when none was.
+  void AttachFront(scoped_refptr<VideoStreamFront> front);
+  scoped_refptr<VideoStreamFront> front() const;
+
  private:
   friend class base::RefCountedThreadSafe<VideoStreamStart>;
   ~VideoStreamStart();
@@ -63,9 +71,10 @@ class VideoStreamStart : public base::RefCountedThreadSafe<VideoStreamStart> {
 
   const std::optional<VideoStreamFormat> requested_format_;
   const scoped_refptr<base::SequencedTaskRunner> broker_runner_;
-  base::Lock lock_;
+  mutable base::Lock lock_;
   Reply reply_ GUARDED_BY(lock_);
   bool reserved_ GUARDED_BY(lock_) = false;
+  scoped_refptr<VideoStreamFront> front_ GUARDED_BY(lock_);
 };
 
 }  // namespace alloy::capture

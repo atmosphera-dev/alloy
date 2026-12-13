@@ -15,6 +15,7 @@
 #include "brave/alloy/guest/capture/display_broker.h"
 #include "brave/alloy/guest/capture/camera_catalog.h"
 #include "brave/alloy/guest/capture/microphone_broker.h"
+#include "brave/alloy/guest/capture/video_stream_front.h"
 #include "brave/alloy/guest/session/extensions.h"
 
 class AlloyGuestView;
@@ -31,10 +32,7 @@ struct GuestCaptureProviders {
   std::shared_ptr<DisplayProvider> display;
 };
 
-struct GuestVideoPlane {
-  base::span<const uint8_t> bytes;
-  size_t stride;
-};
+using GuestVideoPlane = VideoPlaneCopy;
 
 // App-side video ingress for one binding, used on the binding's runner.
 // Only stream IDs issued to this binding's camera or display provider

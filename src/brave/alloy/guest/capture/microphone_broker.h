@@ -18,6 +18,7 @@
 #include "base/types/expected.h"
 #include "base/unguessable_token.h"
 #include "brave/alloy/guest/capture/audio_packetizer.h"
+#include "brave/alloy/guest/capture/audio_stream_front.h"
 #include "brave/alloy/guest/capture/audio_stream_start.h"
 #include "brave/alloy/guest/capture/capture_outcomes.h"
 #include "brave/alloy/guest/capture/capture_release.h"
@@ -84,6 +85,8 @@ class MicrophoneTransport {
   struct RecordingEvents {
     base::OnceClosure started;
     base::OnceCallback<void(MicrophoneRecordingEnd)> ended;
+    // A packet left the transport: one more slot is free (FreeSlots + 1).
+    base::RepeatingClosure freed;
   };
 
   virtual ~MicrophoneTransport() = default;
@@ -122,7 +125,7 @@ struct AudioStreamAccounting {
 AudioStreamAccounting TakeAudioStreamAccounting(
     const MicrophoneTransport& transport,
     base::UnguessableToken endpoint,
-    const AudioPacketizer* packetizer);
+    const AudioStreamFront* front);
 
 // One per view. Only the view's native adapter may mint or retire documents.
 // Document retirement must be driven by exact browser-document lifetime, not
@@ -226,7 +229,8 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
     Stage stage = Stage::kPending;
     bool recording = false;
     bool muted = false;
-    std::unique_ptr<AudioPacketizer> packetizer;  // Once Started.
+    // The app's any-thread writer (gap 5); re-chunks once Started.
+    scoped_refptr<AudioStreamFront> front;
     CaptureStopReason stop_reason = CaptureStopReason::kUnspecified;
     CaptureEndReason end_reason = CaptureEndReason::kDocumentEnded;
     CaptureStartFailure failure = CaptureStartFailure::kError;
@@ -239,6 +243,11 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
   void OnStartAnswer(Endpoint endpoint, AudioStreamStart::Result result);
   void OnRegistered(Endpoint endpoint, bool registered);
   void OnRecordingStarted(Endpoint endpoint);
+  // The front's packets of one write, and a transport slot freed again.
+  void OnFrontPackets(Endpoint endpoint,
+                      std::vector<MicrophonePacket> packets,
+                      MicrophonePacketGap gap);
+  void OnSlotFreed(Endpoint endpoint);
   void OnRecordingEnded(Endpoint endpoint, MicrophoneRecordingEnd end);
   void OnTicketEnded(Endpoint endpoint);
   void RetireAll(CaptureEndReason reason);

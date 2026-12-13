@@ -30,7 +30,6 @@
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_user_data.h"
-#include "ui/gfx/color_space.h"
 
 // The generated wrapper defines this specialization in its .cc. The
 // Verify adapter also instantiates its inline Unwrap outside that file.
@@ -366,15 +365,10 @@ extern "C" CEF_EXPORT bool alloy_test_bind_numbered_display(int browser_id,
       {[weak](uint64_t stream, VideoFrameFormat format,
               base::span<const GuestVideoPlane> planes,
               base::TimeTicks captured) {
-         std::vector<content::AlloyCameraPlane> content_planes;
-         for (const auto& plane : planes) {
-           content_planes.push_back({plane.bytes, plane.stride});
-         }
+         // ARGB frames are sRGB whatever the colour space says.
          return weak && content::WriteAlloyDisplayFrame(
-                            *weak, stream, format, content_planes, captured,
-                            format.pixel_format == VideoPixelFormat::kNv12
-                                ? gfx::ColorSpace::CreateREC709()
-                                : gfx::ColorSpace::CreateSRGB());
+                            *weak, stream, format, planes, captured,
+                            alloy::capture::VideoColorSpace::kBt709Limited);
        },
        [weak](uint64_t stream, bool muted) {
          return weak && content::SetAlloyDisplayMuted(*weak, stream, muted);

@@ -26,7 +26,6 @@
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_user_data.h"
-#include "ui/gfx/color_space.h"
 
 // The generated wrapper defines this specialization in its .cc. The
 // Verify adapter also instantiates its inline Unwrap outside that file.
@@ -237,13 +236,9 @@ extern "C" CEF_EXPORT bool alloy_test_bind_numbered_camera(int browser_id,
       {[view = view->GetWeakPtr()](uint64_t stream, VideoFrameFormat format,
                                    base::span<const GuestVideoPlane> planes,
                                    base::TimeTicks captured) {
-         std::vector<content::AlloyCameraPlane> content_planes;
-         for (const auto& plane : planes) {
-           content_planes.push_back({plane.bytes, plane.stride});
-         }
          return view && content::WriteAlloyCameraFrame(
-                            *view, stream, format, content_planes, captured,
-                            gfx::ColorSpace::CreateREC709());
+                            *view, stream, format, planes, captured,
+                            alloy::capture::VideoColorSpace::kBt709Limited);
        },
        [view = view->GetWeakPtr()](uint64_t stream, bool muted) {
          return view && content::SetAlloyCameraMuted(*view, stream, muted);

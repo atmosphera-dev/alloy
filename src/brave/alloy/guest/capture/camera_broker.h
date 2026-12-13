@@ -49,15 +49,23 @@ class CameraTransport {
  public:
   using Endpoint = base::UnguessableToken;
   virtual ~CameraTransport() = default;
+  // The new stream's any-thread frame slots (gap 5), attached to its start
+  // and handed back with its registration; null where the app's frames
+  // don't come through this transport (the guest view's host side).
+  virtual scoped_refptr<VideoStreamFront> MakeFront(
+      Endpoint endpoint,
+      const CameraStreamInfo& info) = 0;
   virtual void Register(Endpoint endpoint,
                         const CameraStreamInfo& info,
                         VideoStartSettings settings,
+                        scoped_refptr<VideoStreamFront> front,
                         base::OnceCallback<void(bool)> ready) = 0;
   // A registered endpoint takes a new stream (RECONFIGURE): the page's
   // device stays; frames of the old stream are refused from now on.
   virtual void Reconfigure(Endpoint endpoint,
                            const CameraStreamInfo& info,
                            VideoStartSettings settings,
+                           scoped_refptr<VideoStreamFront> front,
                            base::OnceCallback<void(bool)> ready) = 0;
   virtual void Revoke(Endpoint endpoint) = 0;
 };
@@ -114,6 +122,8 @@ class CameraBroker {
     scoped_refptr<VideoStreamStart> reply;
     CaptureStreamObserver observer;
     guest::ViewReferee::Ticket ticket;
+    // The transport's front for the app's frames, if any; ends with it.
+    scoped_refptr<VideoStreamFront> front;
     Stage stage = Stage::kPending;
     CaptureEndReason end_reason = CaptureEndReason::kDocumentEnded;
     CaptureStartFailure failure = CaptureStartFailure::kError;
@@ -123,6 +133,11 @@ class CameraBroker {
     bool keep_endpoint = false;
   };
 
+  // A stream's pending start, with the transport's front attached.
+  Stream MakeStream(Endpoint endpoint,
+                    const CameraStreamInfo& info,
+                    CaptureStreamObserver observer,
+                    guest::ViewReferee::Ticket ticket);
   void OnStartAnswer(Endpoint endpoint, VideoStreamStart::Result result);
   void OnRegistered(Endpoint endpoint, bool registered);
   void OnTicketEnded(Endpoint endpoint);

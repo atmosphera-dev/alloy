@@ -12,6 +12,8 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/memory/unsafe_shared_memory_region.h"
 #include "base/supports_user_data.h"
 #include "brave/alloy/guest/capture/camera_broker.h"
@@ -50,61 +52,48 @@ using alloy::capture::CameraTransport;
 using alloy::capture::VideoFrameCredit;
 using alloy::capture::VideoFrameFormat;
 using alloy::capture::VideoFrameLayout;
-using alloy::capture::VideoFramePool;
+using alloy::capture::SubmittedVideoFrame;
+using alloy::capture::VideoStreamFront;
 
 // One browser-private ingress pipe per admitted stream. QueryVersion on the
 // device pipe can only return once the service has bound the receiver; a
 // round trip on the source-provider pipe would not prove device registration.
 class CameraEndpoint final : public video_capture::mojom::Producer {
  public:
-  // Regular views copy app planes into this endpoint's own |pool|. Guest views
-  // pass no pool: the app's sealed slots arrive already mapped.
+  // Regular views take the app's frames through this stream's |front|
+  // (gap 5). Guest views pass no front: the app's sealed slots arrive
+  // already mapped.
   CameraEndpoint(uint64_t stream_id,
                  float frame_rate,
                  std::vector<VideoFrameFormat> formats,
-                 std::unique_ptr<VideoFramePool> pool)
+                 scoped_refptr<VideoStreamFront> front)
       : stream_id_(stream_id),
         frame_rate_(frame_rate),
         formats_(std::move(formats)),
-        pool_(std::move(pool)) {}
+        front_(std::move(front)) {}
   ~CameraEndpoint() override = default;
 
   uint64_t stream_id() const { return stream_id_; }
+  VideoStreamFront* front() const { return front_.get(); }
 
-  bool WriteFrame(VideoFrameFormat format,
-                  base::span<const AlloyCameraPlane> planes,
-                  base::TimeTicks captured,
-                  const gfx::ColorSpace& color_space) {
-    const auto layout = VideoFrameLayout::ForFormat(format);
-    if (!pool_ || !layout || layout->plane_count != planes.size() ||
-        !IsNextCapture(captured)) {
-      return false;
+  // Regular views: a frame the app submitted through a front. The slot goes
+  // back to that front once read; a frame of an earlier stream of this
+  // device (RECONFIGURE) is dropped.
+  void QueueFrontFrame(scoped_refptr<VideoStreamFront> front,
+                       SubmittedVideoFrame frame) {
+    const auto bytes = front->Read(frame.slot.credit);
+    base::ScopedClosureRunner release(base::BindOnce(
+        [](scoped_refptr<VideoStreamFront> front, VideoFrameCredit credit) {
+          front->ReleaseSlot(credit);
+        },
+        front, frame.slot.credit));
+    if (front != front_ || bytes.empty()) {
+      return;
     }
-    const auto slot = pool_->Acquire(format);
-    if (!slot) {
-      return false;
-    }
-    for (size_t i = 0; i < layout->plane_count; ++i) {
-      const auto& plane = layout->planes[i];
-      if (!pool_->WritePlane(slot->credit, i, planes[i].bytes, planes[i].stride,
-                             plane.stride, plane.rows)) {
-        pool_->Abandon(slot->credit);
-        return false;
-      }
-    }
-    if (pool_->Submit(slot->credit) != VideoFramePool::SubmitResult::kAccepted) {
-      return false;
-    }
-    last_capture_ = captured;
-    if (const auto bytes = pool_->Read(slot->credit); !bytes.empty()) {
-      Queue(Frame{format, bytes, captured, color_space,
-                  base::ScopedClosureRunner(base::BindOnce(
-                      [](VideoFramePool* pool, VideoFrameCredit credit) {
-                        pool->Release(credit);
-                      },
-                      base::Unretained(pool_.get()), slot->credit))});
-    }
-    return true;
+    Queue(Frame{frame.slot.format, bytes, frame.captured,
+                alloy::capture::ToChromiumColorSpace(
+                    frame.slot.format.pixel_format, frame.color_space),
+                std::move(release)});
   }
 
   // Guest views: |bytes| stays readable until |release| runs.
@@ -115,7 +104,7 @@ class CameraEndpoint final : public video_capture::mojom::Producer {
                     base::OnceClosure release) {
     base::ScopedClosureRunner done(std::move(release));
     const auto layout = VideoFrameLayout::ForFormat(format);
-    if (pool_ || !layout || bytes.size() < layout->bytes ||
+    if (front_ || !layout || bytes.size() < layout->bytes ||
         !std::ranges::contains(formats_, format) || !IsNextCapture(captured)) {
       return false;
     }
@@ -131,26 +120,23 @@ class CameraEndpoint final : public video_capture::mojom::Producer {
   void Reconfigure(uint64_t stream_id,
                    float frame_rate,
                    std::vector<VideoFrameFormat> formats,
-                   std::unique_ptr<VideoFramePool> pool) {
+                   scoped_refptr<VideoStreamFront> front) {
     std::erase_if(pending_, [](const auto& item) {
       return std::holds_alternative<Frame>(item);
     });
     stream_id_ = stream_id;
     frame_rate_ = frame_rate;
     formats_ = std::move(formats);
-    // A frame still waiting for its buffer keeps the old pool's slot until
-    // OnFrameBuffer releases it.
-    if (pool_) {
-      retired_pools_.push_back(std::move(pool_));
-    }
-    pool_ = std::move(pool);
-    if (pool_ && muted_) {
-      pool_->SetMuted(true);
+    // A frame still waiting for its buffer holds its own front until
+    // OnFrameBuffer releases the slot.
+    front_ = std::move(front);
+    if (front_ && muted_) {
+      front_->SetMuted(true);
     }
   }
 
   bool SetMuted(bool muted) {
-    if (pool_ ? !pool_->SetMuted(muted) : muted_ == muted) {
+    if (front_ ? !front_->SetMuted(muted) : muted_ == muted) {
       return false;
     }
     muted_ = muted;
@@ -203,7 +189,7 @@ class CameraEndpoint final : public video_capture::mojom::Producer {
     base::span<const uint8_t> bytes;
     base::TimeTicks captured;
     gfx::ColorSpace color_space;
-    // Returns the slot (regular pool or guest app slot) once read.
+    // Returns the slot (regular front or guest app slot) once read.
     base::ScopedClosureRunner release;
   };
 
@@ -293,8 +279,7 @@ class CameraEndpoint final : public video_capture::mojom::Producer {
   uint64_t stream_id_;
   float frame_rate_;
   std::vector<VideoFrameFormat> formats_;
-  std::unique_ptr<VideoFramePool> pool_;
-  std::vector<std::unique_ptr<VideoFramePool>> retired_pools_;
+  scoped_refptr<VideoStreamFront> front_;
   bool muted_ = false;
   std::deque<std::variant<Frame, bool>> pending_;
   base::TimeTicks first_capture_;
@@ -313,35 +298,39 @@ class BrowserCameraTransport final : public CameraTransport {
  public:
   using Disconnect = base::RepeatingCallback<void(Endpoint)>;
 
-  // |app_pools|: regular views own a copy pool per stream; guest views don't.
+  // |app_pools|: regular views take app frames through a front per stream;
+  // guest views don't.
   BrowserCameraTransport(Disconnect disconnected, bool app_pools)
       : disconnected_(std::move(disconnected)), app_pools_(app_pools) {}
   ~BrowserCameraTransport() override = default;
 
+  scoped_refptr<VideoStreamFront> MakeFront(
+      Endpoint endpoint,
+      const CameraStreamInfo& info) override {
+    if (!app_pools_) {
+      return nullptr;
+    }
+    return base::MakeRefCounted<VideoStreamFront>(
+        base::SequencedTaskRunner::GetCurrentDefault(), info.owner,
+        FrameFormats(info),
+        base::BindRepeating(&BrowserCameraTransport::OnFrontFrame,
+                            weak_factory_.GetWeakPtr(), endpoint));
+  }
+
   void Register(Endpoint endpoint,
                 const CameraStreamInfo& info,
                 VideoStartSettings settings,
+                scoped_refptr<VideoStreamFront> front,
                 base::OnceCallback<void(bool)> ready) override {
     const auto format =
         alloy::capture::ToChromiumCameraFormat(settings.actual_format);
-    if (!format || endpoints_.contains(endpoint)) {
-      std::move(ready).Run(false);
-      return;
-    }
-    std::vector<VideoFrameFormat> frames;
-    for (const auto& advertised : info.formats) {
-      frames.push_back(advertised.frame);
-    }
-    auto pool = app_pools_ ? VideoFramePool::Create(info.owner,
-                                                    settings.capacity, frames)
-                           : nullptr;
-    if (app_pools_ && !pool) {
+    if (!format || endpoints_.contains(endpoint) || !IsUsable(front.get())) {
       std::move(ready).Run(false);
       return;
     }
     auto device = std::make_unique<CameraEndpoint>(
         info.owner.generation, settings.actual_format.frame_rate,
-        std::move(frames), std::move(pool));
+        FrameFormats(info), std::move(front));
     auto* ingress = device.get();
     endpoints_.emplace(endpoint, std::move(device));
     ingress->Register(media::AlloyCameraEndpointId(endpoint), *format,
@@ -352,27 +341,18 @@ class BrowserCameraTransport final : public CameraTransport {
   void Reconfigure(Endpoint endpoint,
                    const CameraStreamInfo& info,
                    VideoStartSettings settings,
+                   scoped_refptr<VideoStreamFront> front,
                    base::OnceCallback<void(bool)> ready) override {
     const auto found = endpoints_.find(endpoint);
     if (found == endpoints_.end() ||
-        !alloy::capture::ToChromiumCameraFormat(settings.actual_format)) {
-      std::move(ready).Run(false);
-      return;
-    }
-    std::vector<VideoFrameFormat> frames;
-    for (const auto& advertised : info.formats) {
-      frames.push_back(advertised.frame);
-    }
-    auto pool = app_pools_ ? VideoFramePool::Create(info.owner,
-                                                    settings.capacity, frames)
-                           : nullptr;
-    if (app_pools_ && !pool) {
+        !alloy::capture::ToChromiumCameraFormat(settings.actual_format) ||
+        !IsUsable(front.get())) {
       std::move(ready).Run(false);
       return;
     }
     found->second->Reconfigure(info.owner.generation,
                                settings.actual_format.frame_rate,
-                               std::move(frames), std::move(pool));
+                               FrameFormats(info), std::move(front));
     std::move(ready).Run(true);
   }
 
@@ -398,9 +378,36 @@ class BrowserCameraTransport final : public CameraTransport {
   }
 
  private:
+  static std::vector<VideoFrameFormat> FrameFormats(
+      const CameraStreamInfo& info) {
+    std::vector<VideoFrameFormat> frames;
+    for (const auto& advertised : info.formats) {
+      frames.push_back(advertised.frame);
+    }
+    return frames;
+  }
+
+  // Regular views need the stream's started front; guest views have none.
+  bool IsUsable(const VideoStreamFront* front) const {
+    return app_pools_ ? front && front->configured() : !front;
+  }
+
+  // A frame the app submitted; a slot no endpoint takes goes back at once.
+  void OnFrontFrame(Endpoint endpoint,
+                    scoped_refptr<VideoStreamFront> front,
+                    SubmittedVideoFrame frame) {
+    const auto found = endpoints_.find(endpoint);
+    if (found == endpoints_.end()) {
+      front->ReleaseSlot(frame.slot.credit);
+      return;
+    }
+    found->second->QueueFrontFrame(std::move(front), frame);
+  }
+
   const Disconnect disconnected_;
   const bool app_pools_;
   std::map<Endpoint, std::unique_ptr<CameraEndpoint>> endpoints_;
+  base::WeakPtrFactory<BrowserCameraTransport> weak_factory_{this};
 };
 
 class CameraView final : public WebContentsObserver,
@@ -545,11 +552,13 @@ bool WriteAlloyCameraFrame(WebContents& view,
                            VideoFrameFormat format,
                            base::span<const AlloyCameraPlane> planes,
                            base::TimeTicks captured,
-                           const gfx::ColorSpace& color_space) {
+                           alloy::capture::VideoColorSpace color_space) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   auto* state = CameraView::FromWebContents(&view);
   auto* stream = state ? state->FindStream(stream_id) : nullptr;
-  return stream && stream->WriteFrame(format, planes, captured, color_space);
+  auto* front = stream ? stream->front() : nullptr;
+  return front && alloy::capture::WriteVideoFrame(*front, format, planes,
+                                                  captured, color_space);
 }
 
 void OnAlloyCameraDeviceStarting(GlobalRenderFrameHostId frame,

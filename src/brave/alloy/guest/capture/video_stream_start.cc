@@ -55,6 +55,10 @@ bool VideoStreamStart::Reserve(Result result) {
   if (reserved_ || !reply_) {
     return false;
   }
+  // The app may acquire as soon as Started returns, from any thread.
+  if (result.has_value() && front_ && !front_->Configure(result->capacity)) {
+    result = base::unexpected(CaptureStartFailure::kError);
+  }
   reserved_ = broker_runner_->PostTask(
       FROM_HERE, base::BindOnce(&VideoStreamStart::Deliver,
                                 base::WrapRefCounted(this), std::move(result)));
@@ -71,6 +75,16 @@ void VideoStreamStart::Deliver(Result result) {
   if (reply) {
     std::move(reply).Run(std::move(result));
   }
+}
+
+void VideoStreamStart::AttachFront(scoped_refptr<VideoStreamFront> front) {
+  base::AutoLock lock(lock_);
+  front_ = std::move(front);
+}
+
+scoped_refptr<VideoStreamFront> VideoStreamStart::front() const {
+  base::AutoLock lock(lock_);
+  return front_;
 }
 
 }  // namespace alloy::capture

@@ -31,9 +31,9 @@ CaptureEndReason AudioRecordingEndReason(CaptureStopReason recorded,
 AudioStreamAccounting TakeAudioStreamAccounting(
     const MicrophoneTransport& transport,
     base::UnguessableToken endpoint,
-    const AudioPacketizer* packetizer) {
+    const AudioStreamFront* front) {
   return {transport.Accounting(endpoint),
-          packetizer ? packetizer->pending_gap() : MicrophonePacketGap()};
+          front ? front->pending_gap() : MicrophonePacketGap()};
 }
 
 MicrophoneBroker::MicrophoneBroker(
@@ -265,6 +265,12 @@ MicrophoneBroker::Endpoint MicrophoneBroker::StartRequested(
                      weak_factory_.GetWeakPtr(), endpoint));
   Stream stream{info, device->catalog_id, provider_, reply, std::move(observer),
                 admission->ticket};
+  stream.front = base::MakeRefCounted<AudioStreamFront>(
+      runner_,
+      base::BindRepeating(&MicrophoneBroker::OnFrontPackets,
+                          weak_factory_.GetWeakPtr(), endpoint),
+      /*publish_gaps=*/false);
+  reply->AttachFront(stream.front);
   streams_.emplace(endpoint, std::move(stream));
   // Keep start before end even if the stream retires before either runs.
   runner_->PostTask(FROM_HERE,
@@ -291,14 +297,15 @@ void MicrophoneBroker::OnStartAnswer(Endpoint endpoint,
     return;
   }
   stream->stage = Stage::kRegistering;
-  stream->packetizer = std::make_unique<AudioPacketizer>(result->channels);
-  stream->packetizer->SetMuted(stream->muted);
+  stream->front->Start(result->channels);
   transport_->Register(
       endpoint, result->channels, result->capacity,
       {base::BindOnce(&MicrophoneBroker::OnRecordingStarted,
                       weak_factory_.GetWeakPtr(), endpoint),
        base::BindOnce(&MicrophoneBroker::OnRecordingEnded,
-                      weak_factory_.GetWeakPtr(), endpoint)},
+                      weak_factory_.GetWeakPtr(), endpoint),
+       base::BindRepeating(&MicrophoneBroker::OnSlotFreed,
+                           weak_factory_.GetWeakPtr(), endpoint)},
       base::BindOnce(&MicrophoneBroker::OnRegistered,
                      weak_factory_.GetWeakPtr(), endpoint));
   if (stream->muted) {
@@ -327,8 +334,32 @@ void MicrophoneBroker::OnRegistered(Endpoint endpoint, bool registered) {
 void MicrophoneBroker::OnRecordingStarted(Endpoint endpoint) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   if (auto* stream = FindLive(endpoint);
-      stream && stream->stage == Stage::kLive) {
+      stream && stream->stage == Stage::kLive && !stream->recording) {
     stream->recording = true;
+    stream->front->AddFreeSlots(transport_->FreeSlots(endpoint));
+  }
+}
+
+void MicrophoneBroker::OnFrontPackets(Endpoint endpoint,
+                                      std::vector<MicrophonePacket> packets,
+                                      MicrophonePacketGap gap) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  auto* stream = FindLive(endpoint);
+  if (!stream || !stream->recording) {
+    return;  // Ended: 2A (k), nothing more is delivered.
+  }
+  for (auto& packet : packets) {
+    // A packet the transport refuses frees its slot again.
+    if (!transport_->Push(endpoint, std::move(packet))) {
+      stream->front->AddFreeSlots(1);
+    }
+  }
+}
+
+void MicrophoneBroker::OnSlotFreed(Endpoint endpoint) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (auto* stream = FindLive(endpoint); stream && stream->recording) {
+    stream->front->AddFreeSlots(1);
   }
 }
 
@@ -371,17 +402,8 @@ AudioWriteResult MicrophoneBroker::WriteAudio(uint64_t stream_id,
   if (!stream) {
     return AudioWriteResult::kEnded;
   }
-  if (!stream->packetizer) {
-    return AudioWriteResult::kInvalid;  // Before Started.
-  }
-  const size_t free = stream->recording ? transport_->FreeSlots(endpoint) : 0;
-  std::vector<MicrophonePacket> packets;
-  const auto result = stream->packetizer->Write(
-      interleaved, frames, first_sample, frames_lost_before, free, &packets);
-  for (auto& packet : packets) {
-    transport_->Push(endpoint, std::move(packet));
-  }
-  return result;
+  return stream->front->Write(interleaved, frames, first_sample,
+                              frames_lost_before);
 }
 
 bool MicrophoneBroker::PushAudio(uint64_t stream_id, MicrophonePacket packet) {
@@ -440,9 +462,7 @@ bool MicrophoneBroker::SetMuted(uint64_t stream_id, bool muted) {
     return false;
   }
   stream->muted = muted;
-  if (stream->packetizer) {
-    stream->packetizer->SetMuted(muted);
-  }
+  stream->front->SetMuted(muted);
   if (stream->stage != Stage::kPending) {
     transport_->SetMuted(endpoint, muted);
   }
@@ -502,6 +522,7 @@ void MicrophoneBroker::OnTicketEnded(Endpoint endpoint) {
   }
   auto& stream = retired.mapped();
   stream.reply->Cancel();
+  stream.front->End();
   if (stream.observer.ended) {
     runner_->PostTask(FROM_HERE, base::BindOnce(std::move(stream.observer.ended),
                                                 stream.end_reason,
@@ -509,7 +530,7 @@ void MicrophoneBroker::OnTicketEnded(Endpoint endpoint) {
   }
   const auto id = stream.info.owner.generation;
   const auto accounting = TakeAudioStreamAccounting(*transport_, endpoint,
-                                                    stream.packetizer.get());
+                                                    stream.front.get());
   stream.provider->OnAudioStreamAccounting(id, stream.end_reason,
                                            accounting.ingress,
                                            accounting.app_pending);

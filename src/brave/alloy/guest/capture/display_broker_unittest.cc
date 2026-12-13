@@ -8,7 +8,9 @@
 #include <utility>
 #include <vector>
 
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/test/bind.h"
 #include "base/test/task_environment.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -92,15 +94,28 @@ class TestProvider final : public DisplayProvider {
 
 class TestTransport final : public DisplayTransport {
  public:
+  scoped_refptr<VideoStreamFront> MakeFront(
+      Endpoint endpoint,
+      const DisplayStreamInfo& info) override {
+    fronts.push_back(base::MakeRefCounted<VideoStreamFront>(
+        base::SequencedTaskRunner::GetCurrentDefault(), info.owner,
+        std::nullopt,
+        base::DoNothingAs<void(scoped_refptr<VideoStreamFront>,
+                               SubmittedVideoFrame)>()));
+    return fronts.back();
+  }
   void Register(Endpoint endpoint,
                 const DisplayStreamInfo& info,
                 VideoStartSettings settings,
+                scoped_refptr<VideoStreamFront> front,
                 base::OnceCallback<void(bool)> ready) override {
     EXPECT_EQ(kScreen, info.source);
     EXPECT_EQ(kInitial, settings.actual_format);
+    EXPECT_EQ(fronts.back(), front);
     registrations.push_back(endpoint);
     registered = std::move(ready);
   }
+  std::vector<scoped_refptr<VideoStreamFront>> fronts;
   void Revoke(Endpoint endpoint) override { revocations.push_back(endpoint); }
 
   std::vector<Endpoint> registrations;
@@ -333,6 +348,25 @@ TEST_F(DisplayBrokerTest, AppEndRevokesAndLaterStopsAreNoOps) {
   task_environment_.RunUntilIdle();
   EXPECT_EQ(std::vector{CaptureEndReason::kRevoked}, provider_->endings);
   EXPECT_EQ(std::vector{provider_->stream_id}, provider_->ended_ids);
+}
+
+// Gap 5: the video start carries the transport's front, whose pool Started
+// creates at once (any display format); it ends with the stream.
+TEST_F(DisplayBrokerTest, TheVideoStreamCarriesTheTransportsFront) {
+  auto release = Request();
+  ASSERT_TRUE(provider_->consent->Allow({kScreen, false}));
+  task_environment_.RunUntilIdle();
+  ASSERT_EQ(1u, transport_->fronts.size());
+  const auto front = transport_->fronts[0];
+  EXPECT_EQ(front, provider_->reply->front());
+  ASSERT_TRUE(provider_->reply->Started(kInitial, 3));
+  EXPECT_TRUE(front->Acquire({64, 32, VideoPixelFormat::kNv12}));
+  task_environment_.RunUntilIdle();
+  std::move(transport_->registered).Run(true);
+  EXPECT_FALSE(front->ended());
+  release.RunAndReset(CaptureStopReason::kTrackStopped);
+  task_environment_.RunUntilIdle();
+  EXPECT_TRUE(front->ended());
 }
 
 TEST_F(DisplayBrokerTest, LateFailIsADeviceError) {
@@ -600,14 +634,18 @@ TEST_F(DisplayAudioBrokerTest, InterleavedWritesArePacketizedAgainstFreeSlots) {
   }
   // Until the page records, there are no free slots: a gap, not an end.
   EXPECT_EQ(AudioWriteResult::kFull, Write(provider_->audio_id, pcm, 1000));
+  // The transport takes three packets when the page starts recording.
+  audio_->free_slots = 3;
   std::move(audio_->events.started).Run();
   EXPECT_EQ(AudioWriteResult::kAccepted, Write(provider_->audio_id, pcm, 1000));
+  task_environment_.RunUntilIdle();  // The front delivers on the sequence.
   ASSERT_EQ(2u, audio_->packets.size());  // 40 frames wait.
   EXPECT_EQ(1u, audio_->packets[0].gap_count);  // The write before recording.
   EXPECT_EQ(480.0f, audio_->packets[1].planar_pcm[0]);
   EXPECT_EQ(-480.0f, audio_->packets[1].planar_pcm[kAudioPacketFrames]);
-  audio_->free_slots = 1;
+  // One slot is left; the next write's two packets don't fit.
   EXPECT_EQ(AudioWriteResult::kFull, Write(provider_->audio_id, pcm, 1000));
+  task_environment_.RunUntilIdle();
   EXPECT_EQ(2u, audio_->packets.size());
   EXPECT_EQ(AudioWriteResult::kInvalid, Write(provider_->audio_id, pcm, 0));
   EXPECT_EQ(AudioWriteResult::kInvalid, Write(provider_->stream_id, pcm, 1000));
@@ -621,8 +659,8 @@ TEST_F(DisplayAudioBrokerTest, InterleavedWritesArePacketizedAgainstFreeSlots) {
 TEST_F(DisplayAudioBrokerTest, AppLossWithoutAFollowingPacketIsAccountedAtTheEnd) {
   auto release = StartPair();
   std::move(audio_->registered).Run(true);
-  std::move(audio_->events.started).Run();
   audio_->free_slots = 0;
+  std::move(audio_->events.started).Run();
   const std::vector<float> pcm(2 * 960, 0.5f);
   ASSERT_EQ(AudioWriteResult::kFull, Write(provider_->audio_id, pcm, 960));
   ASSERT_TRUE(broker_->EndStream(provider_->audio_id));

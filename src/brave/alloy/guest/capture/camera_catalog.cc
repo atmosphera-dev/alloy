@@ -6,6 +6,7 @@
 #include <cmath>
 
 #include "base/containers/flat_set.h"
+#include "base/notreached.h"
 
 namespace alloy::capture {
 
@@ -31,6 +32,27 @@ std::optional<media::VideoCaptureFormat> ToChromiumCameraFormat(
       gfx::Size(format.frame.width, format.frame.height), format.frame_rate,
       pixel_format);
   return native.IsValid() ? std::optional(native) : std::nullopt;
+}
+
+gfx::ColorSpace ToChromiumColorSpace(VideoPixelFormat format,
+                                     VideoColorSpace space) {
+  using Matrix = gfx::ColorSpace::MatrixID;
+  using Range = gfx::ColorSpace::RangeID;
+  if (format == VideoPixelFormat::kArgb8888) {
+    return gfx::ColorSpace::CreateSRGB();
+  }
+  switch (space) {
+    case VideoColorSpace::kBt709Limited:
+      return gfx::ColorSpace::CreateREC709();
+    case VideoColorSpace::kBt709Full:
+      return gfx::ColorSpace::CreateREC709().GetWithMatrixAndRange(
+          Matrix::BT709, Range::FULL);
+    case VideoColorSpace::kBt601Limited:
+      return gfx::ColorSpace::CreateREC601();
+    case VideoColorSpace::kBt601Full:
+      return gfx::ColorSpace::CreateJpeg();
+  }
+  NOTREACHED();
 }
 
 bool IsValidCameraCatalog(base::span<const CameraCatalogEntry> catalog) {

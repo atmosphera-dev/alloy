@@ -215,6 +215,7 @@ TEST_F(GuestMicrophoneClientTest, ClockCatalogAndRingPrecedeSamples) {
   mapped_reply(ProviderResult::kOk, 0, {});
   tasks.RunUntilIdle();
   EXPECT_EQ(AudioWriteResult::kAccepted, Write(3));
+  tasks.RunUntilIdle();
   EXPECT_EQ(kMicrophonePacket, calls.back().operation);
   const auto credit = UnpackGuestMicrophoneCredit(calls.back().payload);
   ASSERT_TRUE(credit);
@@ -272,6 +273,7 @@ TEST_F(GuestMicrophoneClientTest, OnlyExactCreditAndOwnCompletionReopenRing) {
     ASSERT_EQ(AudioWriteResult::kAccepted, Write(i));
   }
   EXPECT_EQ(AudioWriteResult::kFull, Write(9));
+  tasks.RunUntilIdle();
   std::string wrong;
   ASSERT_TRUE(PackGuestMicrophoneCredit({kWrong, 1}, &wrong));
   calls[2].completion(ProviderResult::kOk, 0, wrong);
@@ -307,9 +309,11 @@ TEST_F(GuestMicrophoneClientTest, MuteIsSentAndMutedWritesAreDropped) {
   EXPECT_TRUE(mute->second);
   const auto sent = calls.size();
   EXPECT_EQ(AudioWriteResult::kAccepted, Write(1));
+  tasks.RunUntilIdle();
   EXPECT_EQ(sent, calls.size());
   EXPECT_TRUE(feed->SetMuted(kOwner.generation, false));
   EXPECT_EQ(AudioWriteResult::kAccepted, Write(2));
+  tasks.RunUntilIdle();
   EXPECT_EQ(kMicrophonePacket, calls.back().operation);
 }
 
@@ -474,7 +478,9 @@ TEST_F(GuestCameraClientTest, FramesCarrySealedSlotsAndExactCreditsReturn) {
   StartCamera();
   ASSERT_TRUE(Write(1));
   ASSERT_TRUE(Write(2));
-  EXPECT_FALSE(Write(3));  // Both slots are held by the guest.
+  EXPECT_FALSE(Write(3));  // Both slots are taken.
+  EXPECT_TRUE(frames.empty());  // Sent in order on the binding sequence.
+  tasks.RunUntilIdle();
   ASSERT_EQ(2u, frames.size());
   const auto notice = UnpackCameraFrame(frames[0].payload);
   ASSERT_TRUE(notice);
@@ -504,9 +510,11 @@ TEST_F(GuestCameraClientTest, MuteIsOrderedAndMutedFramesAreNotSent) {
   EXPECT_TRUE(UnpackCameraMute(calls.back().payload)->second);
   EXPECT_FALSE(feed->SetMuted(kOwner.generation, true));
   EXPECT_TRUE(Write(1));
+  tasks.RunUntilIdle();
   EXPECT_TRUE(frames.empty());
   ASSERT_TRUE(feed->SetMuted(kOwner.generation, false));
   EXPECT_TRUE(Write(2));
+  tasks.RunUntilIdle();
   EXPECT_EQ(1u, frames.size());
 }
 
@@ -750,7 +758,9 @@ TEST_F(GuestDisplayClientTest, AudioStartedSendsOneRingThenCreditedPackets) {
   // Nothing is sent before the guest has mapped the ring: a gap.
   EXPECT_EQ(AudioWriteResult::kFull,
             feed->WriteAudio(kOwner.generation, pcm.data(), 1000, time, 0));
-  // The loss is on the watermark at once (2A (k)).
+  // The loss reaches the watermark with the write's delivery, before
+  // anything later on the sequence (2A (k)).
+  tasks.RunUntilIdle();
   EXPECT_EQ((GuestMicrophoneWatermark{0, 1}), guest_ring.Snapshot());
   EXPECT_FALSE(feed->EndStream(kOwner.generation));
   audio_rings[0].completion(ProviderResult::kOk, 0, {});
@@ -759,6 +769,8 @@ TEST_F(GuestDisplayClientTest, AudioStartedSendsOneRingThenCreditedPackets) {
   time += base::Milliseconds(30);
   ASSERT_EQ(AudioWriteResult::kAccepted,
             feed->WriteAudio(kOwner.generation, pcm.data(), 1000, time, 0));
+  EXPECT_EQ(sent_before, calls.size());  // Sent in order on the sequence.
+  tasks.RunUntilIdle();
   ASSERT_EQ(sent_before + 2, calls.size());
   for (uint32_t index : {1u, 2u}) {
     const auto& call = calls[sent_before + index - 1];
@@ -779,8 +791,12 @@ TEST_F(GuestDisplayClientTest, AudioStartedSendsOneRingThenCreditedPackets) {
   EXPECT_EQ(std::make_pair(kOwner, true), *UnpackCameraMute(calls.back().payload));
   const auto muted_calls = calls.size();
   time += base::Milliseconds(30);
+  // The started stream's front takes the same writes as the feed.
+  const auto front = display->audio_start->front();
+  ASSERT_TRUE(front);
   EXPECT_EQ(AudioWriteResult::kAccepted,
-            feed->WriteAudio(kOwner.generation, pcm.data(), 1000, time, 0));
+            front->Write(pcm.data(), 1000, time, 0));
+  tasks.RunUntilIdle();
   EXPECT_EQ(muted_calls, calls.size());
   ASSERT_TRUE(feed->SetMuted(kOwner.generation, false));
   ASSERT_TRUE(feed->EndStream(kOwner.generation));
@@ -818,6 +834,7 @@ TEST_F(GuestDisplayClientTest, FramesOfAnySizeUseDisplaySlotsAndRefreshArrives) 
   StartDisplay();
   ASSERT_TRUE(Write({16, 8, VideoPixelFormat::kArgb8888}, 1));
   ASSERT_TRUE(Write({64, 32, VideoPixelFormat::kNv12}, 2));
+  tasks.RunUntilIdle();
   ASSERT_EQ(2u, frames.size());
   EXPECT_EQ((std::vector<std::string>{guest::kDisplayFrameOperation,
                                       guest::kDisplayFrameOperation}),

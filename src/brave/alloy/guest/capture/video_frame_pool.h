@@ -17,6 +17,9 @@
 namespace alloy::capture {
 
 enum class VideoPixelFormat { kArgb8888, kNv12, kYuy2 };
+// A YUV frame's colour space (v3 section 2; BT.709 limited by default).
+// ARGB frames are always sRGB.
+enum class VideoColorSpace { kBt709Limited, kBt709Full, kBt601Limited, kBt601Full };
 
 struct VideoFrameFormat {
   int width;
@@ -86,6 +89,8 @@ class VideoFramePool {
   // Regular and guest transport read only submitted leases. A lease may be
   // retained across retirement, but consumer delivery must stop immediately.
   base::span<const uint8_t> Read(VideoFrameCredit credit) const;
+  // The format an acquired or submitted slot was acquired for.
+  std::optional<VideoFrameFormat> FormatOf(VideoFrameCredit credit) const;
   base::ScopedFD DuplicateHandle(VideoFrameCredit credit) const;
   bool Abandon(VideoFrameCredit credit);
   bool Release(VideoFrameCredit credit);

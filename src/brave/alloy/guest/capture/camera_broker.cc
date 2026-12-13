@@ -119,12 +119,10 @@ CameraBroker::Endpoint CameraBroker::StartRequested(
     return {};
   }
   info.owner = admission->owner;
-  auto reply = base::MakeRefCounted<VideoStreamStart>(
-      info.requested_format, runner_,
-      base::BindOnce(&CameraBroker::OnStartAnswer, weak_factory_.GetWeakPtr(),
-                     endpoint));
-  streams_.emplace(endpoint,
-                   Stream{info, reply, std::move(observer), admission->ticket});
+  auto stream = MakeStream(endpoint, info, std::move(observer),
+                           admission->ticket);
+  auto reply = stream.reply;
+  streams_.emplace(endpoint, std::move(stream));
   // Keep start before end even if the adapter retires this stream before
   // either callback runs. Its answer will already be cancelled in that case.
   runner_->PostTask(FROM_HERE,
@@ -187,11 +185,9 @@ bool CameraBroker::Reconfigure(Endpoint endpoint,
     return true;
   }
   info.owner = admission->owner;
-  auto reply = base::MakeRefCounted<VideoStreamStart>(
-      info.requested_format, runner_,
-      base::BindOnce(&CameraBroker::OnStartAnswer, weak_factory_.GetWeakPtr(),
-                     endpoint));
-  Stream stream{info, reply, std::move(observer), admission->ticket};
+  auto stream = MakeStream(endpoint, info, std::move(observer),
+                           admission->ticket);
+  auto reply = stream.reply;
   stream.reconfigured = true;
   streams_.emplace(endpoint, std::move(stream));
   // After the old stream's posted end.
@@ -230,6 +226,23 @@ void CameraBroker::DeviceError(Endpoint endpoint) {
   }
 }
 
+CameraBroker::Stream CameraBroker::MakeStream(
+    Endpoint endpoint,
+    const CameraStreamInfo& info,
+    CaptureStreamObserver observer,
+    guest::ViewReferee::Ticket ticket) {
+  auto reply = base::MakeRefCounted<VideoStreamStart>(
+      info.requested_format, runner_,
+      base::BindOnce(&CameraBroker::OnStartAnswer, weak_factory_.GetWeakPtr(),
+                     endpoint));
+  Stream stream{info, reply, std::move(observer), ticket};
+  stream.front = transport_->MakeFront(endpoint, info);
+  if (stream.front) {
+    reply->AttachFront(stream.front);
+  }
+  return stream;
+}
+
 void CameraBroker::OnStartAnswer(Endpoint endpoint,
                                  VideoStreamStart::Result result) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -247,9 +260,9 @@ void CameraBroker::OnStartAnswer(Endpoint endpoint,
                                    weak_factory_.GetWeakPtr(), endpoint);
   if (stream.reconfigured) {
     transport_->Reconfigure(endpoint, stream.info, result.value(),
-                            std::move(registered));
+                            stream.front, std::move(registered));
   } else {
-    transport_->Register(endpoint, stream.info, result.value(),
+    transport_->Register(endpoint, stream.info, result.value(), stream.front,
                          std::move(registered));
   }
 }
@@ -294,6 +307,10 @@ void CameraBroker::OnTicketEnded(Endpoint endpoint) {
   }
   auto& stream = retired.mapped();
   stream.reply->Cancel();
+  // Producers see ENDED from now on (v3 section 1, row 6).
+  if (stream.front) {
+    stream.front->End();
+  }
   if (stream.observer.ended) {
     runner_->PostTask(FROM_HERE, base::BindOnce(std::move(stream.observer.ended),
                                                 stream.end_reason,

@@ -12,6 +12,7 @@
 #include "brave/alloy/guest/capture/guest_display_control.h"
 #include "brave/alloy/guest/capture/guest_microphone_control.h"
 #include "brave/alloy/guest/capture/guest_microphone_ring.h"
+#include "brave/alloy/guest/capture/video_stream_front.h"
 
 namespace alloy::capture {
 namespace {
@@ -76,23 +77,28 @@ class Client final : public guest::ExtensionSink,
     scoped_refptr<AudioStreamStart> start;
     // Sent with the app's Started answer, written once the guest mapped it.
     std::unique_ptr<GuestMicrophoneRing> ring;
-    std::unique_ptr<AudioPacketizer> packetizer;
+    // The app's any-thread writer (gap 5); re-chunks once Started.
+    scoped_refptr<AudioStreamFront> front;
     bool ring_mapped = false;
   };
   struct CameraStream {
     CameraStreamInfo info;
     scoped_refptr<VideoStreamStart> start;
-    std::unique_ptr<VideoFramePool> pool;  // Set once the app started it.
+    // The app's any-thread frame slots (gap 5); a pool once Started.
+    scoped_refptr<VideoStreamFront> front;
+    bool started = false;  // The guest was told the app started it.
   };
   struct DisplayStream {
     DisplayStreamInfo info;
     scoped_refptr<VideoStreamStart> start;
-    std::unique_ptr<VideoFramePool> pool;  // Set once the app started it.
+    // Video streams: the app's any-thread frame slots (gap 5).
+    scoped_refptr<VideoStreamFront> front;
+    bool started = false;  // The guest was told the app started it.
     // Audio streams: the ring is sent with the app's Started answer and
     // written once the guest has mapped it.
     scoped_refptr<AudioStreamStart> audio_start;
     std::unique_ptr<GuestMicrophoneRing> ring;
-    std::unique_ptr<AudioPacketizer> packetizer;
+    scoped_refptr<AudioStreamFront> audio_front;
     bool ring_mapped = false;
   };
 
@@ -263,7 +269,10 @@ class Client final : public guest::ExtensionSink,
         info.channels, runner_,
         base::BindOnce(&Client::OnMicrophoneStartAnswer, weak_from_this(),
                        info.owner));
-    microphone_streams_.emplace(id, MicrophoneStream{info, start});
+    MicrophoneStream stream{info, start};
+    stream.front = MakeAudioFront(info.owner, kMicrophonePacket);
+    start->AttachFront(stream.front);
+    microphone_streams_.emplace(id, std::move(stream));
     provider_->OnAudioStreamStart(info, std::move(start));
   }
 
@@ -287,7 +296,7 @@ class Client final : public guest::ExtensionSink,
           PackDisplayAudioRing(owner, *result, &payload)) {
         auto fd = ring->DuplicateRing();
         stream->ring = std::move(ring);
-        stream->packetizer = std::make_unique<AudioPacketizer>(result->channels);
+        stream->front->Start(result->channels);
         if (endpoint_.capture_resource(guest::kMicrophoneRingOperation,
                 std::move(payload), std::move(fd),
                 [weak = weak_from_this(), owner](ProviderResult status, uint64_t,
@@ -313,6 +322,7 @@ class Client final : public guest::ExtensionSink,
     auto* stream = FindMicrophone(owner);
     if (!retired_ && stream && stream->ring && mapped) {
       stream->ring_mapped = true;
+      stream->front->AddFreeSlots(stream->ring->FreeSlots());
     }
   }
 
@@ -333,6 +343,7 @@ class Client final : public guest::ExtensionSink,
   // The app sees each stream end once, from the guest or from disconnection.
   void EndMicrophone(MicrophoneStream stream, CaptureEndReason reason) {
     if (stream.start) stream.start->Cancel();
+    stream.front->End();
     if (stream.ring) stream.ring->Retire();
     provider_->OnStreamEnded(stream.info.owner.generation, reason);
   }
@@ -370,7 +381,11 @@ class Client final : public guest::ExtensionSink,
     auto start = base::MakeRefCounted<VideoStreamStart>(
         info.requested_format, runner_,
         base::BindOnce(&Client::OnCameraStartAnswer, weak_from_this(), info.owner));
-    camera_streams_.emplace(id, CameraStream{info, start, nullptr});
+    std::vector<VideoFrameFormat> frames;
+    for (const auto& format : info.formats) frames.push_back(format.frame);
+    auto front = MakeVideoFront(info.owner, std::move(frames));
+    start->AttachFront(front);
+    camera_streams_.emplace(id, CameraStream{info, start, std::move(front)});
     camera_->OnStreamStart(info, std::move(start));
   }
 
@@ -381,16 +396,15 @@ class Client final : public guest::ExtensionSink,
 
   void CameraStartAnswer(Owner owner, VideoStreamStart::Result result) {
     auto* stream = FindCamera(owner);
-    if (retired_ || !stream || stream->pool) {
+    if (retired_ || !stream || stream->started) {
       return;
     }
     stream->start = nullptr;
     std::string payload;
     if (result.has_value()) {
-      std::vector<VideoFrameFormat> frames;
-      for (const auto& format : stream->info.formats) frames.push_back(format.frame);
-      stream->pool = VideoFramePool::Create(owner, result->capacity, frames);
-      if (stream->pool && PackCameraStarted(owner, *result, &payload)) {
+      // Started created the front's pool; a pool failure answered ERROR.
+      if (PackCameraStarted(owner, *result, &payload)) {
+        stream->started = true;
         endpoint_.call(Feature::kCapture, kCameraStarted, std::move(payload), {});
         return;
       }
@@ -417,7 +431,7 @@ class Client final : public guest::ExtensionSink,
   // The app sees each stream end once, from the guest or from disconnection.
   void EndCamera(CameraStream stream, CaptureEndReason reason) {
     if (stream.start) stream.start->Cancel();
-    if (stream.pool) stream.pool->Retire();
+    stream.front->End();
     camera_->OnStreamEnded(stream.info.owner.generation, reason);
   }
 
@@ -447,7 +461,7 @@ class Client final : public guest::ExtensionSink,
     } else if (operation == kDisplayRefresh) {
       const auto owner = UnpackDisplayOwner(payload);
       auto* stream = owner ? FindDisplay(*owner) : nullptr;
-      if (stream && stream->pool) display_->OnRefreshRequested(owner->generation);
+      if (stream && stream->started) display_->OnRefreshRequested(owner->generation);
     } else if (operation == kDisplayEnd) {
       if (const auto end = UnpackCameraEnd(payload)) DisplayEnded(end->owner, end->reason);
     } else if (operation == kDisplayUnbound && payload.empty()) {
@@ -502,7 +516,9 @@ class Client final : public guest::ExtensionSink,
     auto start = base::MakeRefCounted<VideoStreamStart>(
         std::nullopt, runner_,
         base::BindOnce(&Client::OnDisplayStartAnswer, weak_from_this(), info.owner));
-    display_streams_.emplace(id, DisplayStream{info, start, nullptr});
+    auto front = MakeVideoFront(info.owner, std::nullopt);
+    start->AttachFront(front);
+    display_streams_.emplace(id, DisplayStream{info, start, std::move(front)});
     display_->OnVideoStreamStart(info, std::move(start));
   }
 
@@ -513,14 +529,15 @@ class Client final : public guest::ExtensionSink,
 
   void DisplayStartAnswer(Owner owner, VideoStreamStart::Result result) {
     auto* stream = FindDisplay(owner);
-    if (retired_ || !stream || stream->pool) {
+    if (retired_ || !stream || stream->started) {
       return;
     }
     stream->start = nullptr;
     std::string payload;
     if (result.has_value()) {
-      stream->pool = VideoFramePool::CreateForDisplay(owner, result->capacity);
-      if (stream->pool && PackCameraStarted(owner, *result, &payload)) {
+      // Started created the front's pool; a pool failure answered ERROR.
+      if (PackCameraStarted(owner, *result, &payload)) {
+        stream->started = true;
         endpoint_.call(Feature::kCapture, kDisplayStarted, std::move(payload), {});
         return;
       }
@@ -542,6 +559,8 @@ class Client final : public guest::ExtensionSink,
         base::BindOnce(&Client::OnDisplayAudioStartAnswer, weak_from_this(), info.owner));
     DisplayStream stream{info};
     stream.audio_start = start;
+    stream.audio_front = MakeAudioFront(info.owner, kDisplayAudioPacket);
+    start->AttachFront(stream.audio_front);
     display_streams_.emplace(id, std::move(stream));
     display_->OnAudioStreamStart(info, std::move(start));
   }
@@ -567,7 +586,7 @@ class Client final : public guest::ExtensionSink,
           PackDisplayAudioRing(owner, *result, &payload)) {
         auto fd = ring->DuplicateRing();
         stream->ring = std::move(ring);
-        stream->packetizer = std::make_unique<AudioPacketizer>(result->channels);
+        stream->audio_front->Start(result->channels);
         if (endpoint_.capture_resource(guest::kDisplayAudioRingOperation,
                 std::move(payload), std::move(fd),
                 [weak = weak_from_this(), owner](ProviderResult status, uint64_t,
@@ -593,32 +612,44 @@ class Client final : public guest::ExtensionSink,
     auto* stream = FindDisplay(owner);
     if (!retired_ && stream && stream->ring && mapped) {
       stream->ring_mapped = true;
+      stream->audio_front->AddFreeSlots(stream->ring->FreeSlots());
     }
   }
 
-  // The app ring of a microphone or display audio stream, by owner.
-  GuestMicrophoneRing* FindAudioRing(Owner owner) {
+  // The app ring and front of a microphone or display audio stream.
+  struct AudioRing {
+    GuestMicrophoneRing* ring = nullptr;
+    AudioStreamFront* front = nullptr;
+  };
+  AudioRing FindAudioRing(Owner owner) {
     if (auto* microphone = FindMicrophone(owner)) {
-      return microphone->ring.get();
+      return {microphone->ring.get(), microphone->front.get()};
     }
     auto* display = FindDisplay(owner);
-    return display ? display->ring.get() : nullptr;
+    return display ? AudioRing{display->ring.get(), display->audio_front.get()}
+                   : AudioRing{};
   }
 
+  // A returned slot frees what the ring can now commit in order; the front
+  // mirrors that count.
   void ReleaseAudio(GuestMicrophoneCredit expected, ProviderResult result,
                     std::string response) {
-    auto* ring = FindAudioRing(expected.owner);
+    const auto [ring, front] = FindAudioRing(expected.owner);
     const auto returned = UnpackGuestMicrophoneCredit(response);
     if (ring && result == ProviderResult::kOk && returned &&
         returned->owner == expected.owner && returned->index == expected.index) {
+      const size_t before = ring->FreeSlots();
       ring->Release(*returned);
+      if (ring->FreeSlots() > before) {
+        front->AddFreeSlots(ring->FreeSlots() - before);
+      }
     }
   }
 
   // Whether the app may address a display stream: a started video pool or a
   // mapped audio ring.
   static bool IsDisplayStarted(const DisplayStream& stream) {
-    return stream.pool || stream.ring_mapped;
+    return stream.started || stream.ring_mapped;
   }
 
   DisplayStream* FindDisplay(Owner owner) {
@@ -639,7 +670,8 @@ class Client final : public guest::ExtensionSink,
   void EndDisplay(DisplayStream stream, CaptureEndReason reason) {
     if (stream.start) stream.start->Cancel();
     if (stream.audio_start) stream.audio_start->Cancel();
-    if (stream.pool) stream.pool->Retire();
+    if (stream.front) stream.front->End();
+    if (stream.audio_front) stream.audio_front->End();
     if (stream.ring) stream.ring->Retire();
     display_->OnStreamEnded(stream.info.owner.generation, reason);
   }
@@ -660,14 +692,15 @@ class Client final : public guest::ExtensionSink,
     display_->OnUnbound();
   }
 
-  // The app's pool for a started camera or display stream; IDs don't collide.
-  VideoFramePool* FindPool(uint64_t stream_id) {
+  // The front of a camera or display video stream; IDs don't collide.
+  VideoStreamFront* FindVideoFront(uint64_t stream_id) {
     if (const auto camera = camera_streams_.find(stream_id);
         camera != camera_streams_.end()) {
-      return camera->second.pool.get();
+      return camera->second.front.get();
     }
     const auto display = display_streams_.find(stream_id);
-    return display != display_streams_.end() ? display->second.pool.get() : nullptr;
+    return display != display_streams_.end() ? display->second.front.get()
+                                              : nullptr;
   }
 
   // Sends an owner-only display control for a started display stream.
@@ -700,6 +733,8 @@ class Client final : public guest::ExtensionSink,
                ? MicrophoneControl(stream_id, kMicrophoneDeviceError)
                : DisplayControl(stream_id, kDisplayDeviceError);
   }
+  // The feed's write by stream ID, on this sequence; the stream's front
+  // takes the same write from any thread.
   AudioWriteResult WriteAudio(uint64_t stream_id,
                               const float* interleaved,
                               size_t frames,
@@ -708,47 +743,56 @@ class Client final : public guest::ExtensionSink,
     if (!Sending()) {
       return AudioWriteResult::kEnded;
     }
+    AudioStreamFront* front = nullptr;
     if (const auto found = microphone_streams_.find(stream_id);
         found != microphone_streams_.end()) {
-      auto& stream = found->second;
-      return WriteRing(stream.ring.get(), stream.packetizer.get(),
-                       stream.ring_mapped, kMicrophonePacket, interleaved,
-                       frames, first_sample, frames_lost_before);
-    }
-    const auto found = display_streams_.find(stream_id);
-    if (found == display_streams_.end()) {
+      front = found->second.front.get();
+    } else if (const auto display = display_streams_.find(stream_id);
+               display != display_streams_.end()) {
+      front = display->second.audio_front.get();
+      if (!front) {
+        return AudioWriteResult::kInvalid;  // A video stream.
+      }
+    } else {
       return AudioWriteResult::kEnded;
     }
-    auto& stream = found->second;
-    return WriteRing(stream.ring.get(), stream.packetizer.get(),
-                     stream.ring_mapped, kDisplayAudioPacket, interleaved,
-                     frames, first_sample, frames_lost_before);
+    return front->Write(interleaved, frames, first_sample, frames_lost_before);
   }
 
-  // Re-chunks one app write into the stream's ring (v3 section 4, row 3).
-  // Until the guest has mapped the ring, writes find no free slots.
-  AudioWriteResult WriteRing(GuestMicrophoneRing* ring,
-                             AudioPacketizer* packetizer,
-                             bool mapped,
-                             const char* operation,
-                             const float* interleaved,
-                             size_t frames,
-                             base::TimeTicks first_sample,
-                             uint32_t frames_lost_before) {
-    if (!packetizer) {
-      return AudioWriteResult::kInvalid;  // Video, or audio before Started.
+  // An audio stream's any-thread writer. Its re-chunked packets arrive here
+  // in write order; until the guest has mapped the ring, writes find no free
+  // slots (v3 section 4, row 3).
+  scoped_refptr<AudioStreamFront> MakeAudioFront(Owner owner,
+                                                 const char* operation) {
+    return base::MakeRefCounted<AudioStreamFront>(
+        runner_,
+        base::BindRepeating(&Client::OnAudioFront, weak_from_this(), owner,
+                            operation),
+        /*publish_gaps=*/true);
+  }
+
+  static void OnAudioFront(std::weak_ptr<Client> weak, Owner owner,
+                           const char* operation,
+                           std::vector<MicrophonePacket> packets,
+                           MicrophonePacketGap gap) {
+    if (auto self = weak.lock()) {
+      self->DeliverAudio(owner, operation, std::move(packets), gap);
     }
-    std::vector<MicrophonePacket> packets;
-    const auto result = packetizer->Write(
-        interleaved, frames, first_sample, frames_lost_before,
-        mapped ? ring->FreeSlots() : 0, &packets);
-    // Loss is published on the ring's watermark when it happens, so a stop
-    // right after it still counts it (2A (k)).
-    ring->CommitGap(packetizer->TakePendingGap());
+  }
+
+  // Loss is published on the ring's watermark when it happens, so a stop
+  // right after it still counts it (2A (k)); then each packet is written.
+  void DeliverAudio(Owner owner, const char* operation,
+                    std::vector<MicrophonePacket> packets,
+                    MicrophonePacketGap gap) {
+    auto* ring = FindAudioRing(owner).ring;
+    if (!Sending() || !ring) {
+      return;  // Ended: nothing more is delivered.
+    }
+    ring->CommitGap(gap);
     for (auto& packet : packets) {
       SendAudio(*ring, operation, std::move(packet));
     }
-    return result;
   }
 
   // The ring counts a packet it can't commit as a gap on its watermark.
@@ -770,81 +814,93 @@ class Client final : public guest::ExtensionSink,
 
   bool Sending() const { return !retired_ && !unbinding_; }
 
+  // A video stream's any-thread frame slots; its submitted frames arrive
+  // here in submit order. Camera streams take their device's formats,
+  // display streams (no formats) any format per frame.
+  scoped_refptr<VideoStreamFront> MakeVideoFront(
+      Owner owner, std::optional<std::vector<VideoFrameFormat>> formats) {
+    return base::MakeRefCounted<VideoStreamFront>(
+        runner_, owner, std::move(formats),
+        base::BindRepeating(&Client::OnVideoFront, weak_from_this()));
+  }
+
+  static void OnVideoFront(std::weak_ptr<Client> weak,
+                           scoped_refptr<VideoStreamFront> front,
+                           SubmittedVideoFrame frame) {
+    if (auto self = weak.lock()) {
+      self->SendFrame(std::move(front), frame);
+    } else {
+      front->ReleaseSlot(frame.slot.credit);
+    }
+  }
+
   // GuestCaptureFeed, on the provider sequence.
   bool WriteFrame(uint64_t stream_id, VideoFrameFormat format,
                   base::span<const GuestVideoPlane> planes,
                   base::TimeTicks captured) override {
-    auto* pool = FindPool(stream_id);
-    const bool display = display_streams_.contains(stream_id);
-    const auto layout = VideoFrameLayout::ForFormat(format);
+    auto* front = FindVideoFront(stream_id);
+    return Sending() && front && SessionTimeUs(captured) &&
+           WriteVideoFrame(*front, format, planes, captured,
+                           VideoColorSpace::kBt709Limited);
+  }
+
+  std::optional<uint64_t> SessionTimeUs(base::TimeTicks captured) const {
     const auto app_us = captured.since_origin().InMicroseconds();
-    const auto session_us = app_us > 0 && clock_
-                                ? guest::media::MapAppTime(*clock_, app_us)
+    return app_us > 0 && clock_ ? guest::media::MapAppTime(*clock_, app_us)
                                 : std::nullopt;
-    if (!Sending() || !pool || !layout || !session_us ||
-        layout->plane_count != planes.size()) {
-      return false;
-    }
-    const auto slot = pool->Acquire(format);
-    if (!slot) {
-      return false;
-    }
-    for (size_t i = 0; i < layout->plane_count; ++i) {
-      const auto& plane = layout->planes[i];
-      if (!pool->WritePlane(slot->credit, i, planes[i].bytes, planes[i].stride,
-                            plane.stride, plane.rows)) {
-        pool->Abandon(slot->credit);
-        return false;
-      }
-    }
-    if (pool->Submit(slot->credit) != VideoFramePool::SubmitResult::kAccepted) {
-      return false;
-    }
-    auto fd = pool->DuplicateHandle(slot->credit);
-    if (!fd.is_valid()) {
-      return true;  // Muted: accepted, counted as dropped, never sent.
-    }
+  }
+
+  // Sends one submitted slot to the guest. A slot that can't be sent (the
+  // stream ended, or no session time) is released at once.
+  void SendFrame(scoped_refptr<VideoStreamFront> front,
+                 SubmittedVideoFrame frame) {
+    const auto credit = frame.slot.credit;
+    const auto id = credit.owner.generation;
+    const bool display = display_streams_.contains(id);
+    const auto session_us = SessionTimeUs(frame.captured);
+    auto fd = front->DuplicateHandle(credit);
     std::string payload;
-    const auto credit = slot->credit;
-    if (!PackCameraFrame({credit, format, *session_us}, &payload) ||
+    if (!Sending() || FindVideoFront(id) != front.get() || !session_us ||
+        !fd.is_valid() ||
+        !PackCameraFrame({credit, frame.slot.format, *session_us}, &payload) ||
         !endpoint_.capture_resource(display ? guest::kDisplayFrameOperation
                                             : guest::kCameraFrameOperation,
             std::move(payload), std::move(fd),
-            [weak = weak_from_this(), credit](ProviderResult result, uint64_t,
-                                              std::string receipt) {
+            [weak = weak_from_this(), front, credit](ProviderResult result,
+                                                     uint64_t, std::string receipt) {
               if (auto self = weak.lock()) {
-                self->Post(&Client::OnFrameReceipt, credit, result,
+                self->Post(&Client::OnFrameReceipt, front, credit, result,
                            std::move(receipt));
+              } else {
+                front->ReleaseSlot(credit);
               }
             })) {
-      pool->Release(credit);
-      return false;
+      front->ReleaseSlot(credit);
     }
-    return true;
   }
 
   // The guest returns the exact credit once it no longer reads the slot.
-  // A refusal or cancellation also means the slot isn't read.
-  void OnFrameReceipt(VideoFrameCredit credit, ProviderResult result,
+  // A refusal or cancellation also means the slot isn't read. A frame held
+  // past the stream's end is still released into its own front.
+  void OnFrameReceipt(scoped_refptr<VideoStreamFront> front,
+                      VideoFrameCredit credit, ProviderResult result,
                       std::string receipt) {
-    auto* pool = FindPool(credit.owner.generation);
-    if (!pool ||
-        (result == ProviderResult::kOk && UnpackCameraCredit(receipt) != credit)) {
+    if (result == ProviderResult::kOk && UnpackCameraCredit(receipt) != credit) {
       return;
     }
-    pool->Release(credit);
+    front->ReleaseSlot(credit);
   }
 
   // Clarification 3 for an audio stream: muted writes are dropped and
   // counted here, and the guest mutes the page's track at once.
-  bool SetAudioMuted(Owner owner, AudioPacketizer* packetizer, bool mapped,
+  bool SetAudioMuted(Owner owner, AudioStreamFront* front, bool mapped,
                      const char* operation, bool muted) {
     std::string payload;
-    if (!Sending() || !packetizer || !mapped ||
+    if (!Sending() || !front || !mapped ||
         !PackCameraMute(owner, muted, &payload)) {
       return false;
     }
-    packetizer->SetMuted(muted);
+    front->SetMuted(muted);
     return endpoint_.call(Feature::kCapture, operation, std::move(payload), {});
   }
 
@@ -863,24 +919,28 @@ class Client final : public guest::ExtensionSink,
     if (const auto microphone = microphone_streams_.find(stream_id);
         microphone != microphone_streams_.end()) {
       auto& stream = microphone->second;
-      return SetAudioMuted(stream.info.owner, stream.packetizer.get(),
+      return SetAudioMuted(stream.info.owner, stream.front.get(),
                            stream.ring_mapped, kMicrophoneMute, muted);
     }
     if (const auto display = display_streams_.find(stream_id);
         display != display_streams_.end() &&
         display->second.info.kind == DisplayStreamKind::kAudio) {
       auto& stream = display->second;
-      return SetAudioMuted(stream.info.owner, stream.packetizer.get(),
+      return SetAudioMuted(stream.info.owner, stream.audio_front.get(),
                            stream.ring_mapped, kDisplayMute, muted);
     }
-    auto* pool = FindPool(stream_id);
     const auto camera = camera_streams_.find(stream_id);
+    const auto display = display_streams_.find(stream_id);
     const bool is_camera = camera != camera_streams_.end();
-    const auto owner = is_camera ? camera->second.info.owner
-                       : pool    ? display_streams_.at(stream_id).info.owner
-                                 : Owner();
+    const bool started = is_camera ? camera->second.started
+                         : display != display_streams_.end() &&
+                               display->second.started;
+    const auto owner = !started   ? Owner()
+                       : is_camera ? camera->second.info.owner
+                                   : display->second.info.owner;
+    auto* front = FindVideoFront(stream_id);
     std::string payload;
-    return Sending() && pool && pool->SetMuted(muted) &&
+    return Sending() && started && front->SetMuted(muted) &&
            PackCameraMute(owner, muted, &payload) &&
            endpoint_.call(Feature::kCapture, is_camera ? kCameraMute : kDisplayMute,
                           std::move(payload), {});
@@ -889,6 +949,18 @@ class Client final : public guest::ExtensionSink,
   void Unbind() override {
     if (!retired_ && !unbinding_.exchange(true)) {
       endpoint_.call(Feature::kCapture, kCaptureUnbind, {}, {});
+      EndFronts();
+    }
+  }
+
+  // Producers see ENDED from the app's Unbind() on, before the guest's
+  // endings reach the provider (v3 section 1, row 6).
+  void EndFronts() {
+    for (auto& [id, stream] : microphone_streams_) stream.front->End();
+    for (auto& [id, stream] : camera_streams_) stream.front->End();
+    for (auto& [id, stream] : display_streams_) {
+      if (stream.front) stream.front->End();
+      if (stream.audio_front) stream.audio_front->End();
     }
   }
 

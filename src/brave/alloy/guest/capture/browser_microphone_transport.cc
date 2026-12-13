@@ -35,6 +35,8 @@ class AudioServiceMicrophoneTransport final
     base::OnceClosure started;
     MicrophonePacketDelivery delivery;
     AudioPacketQueue queue;
+    // Tells the broker's front each slot the utility's reply frees.
+    base::RepeatingClosure freed;
   };
 
  public:
@@ -67,7 +69,7 @@ class AudioServiceMicrophoneTransport final
                                            kMicrophonePacketFrames /
                                            kMicrophoneSampleRate,
                                        std::move(events.ended)),
-              AudioPacketQueue(capacity)});
+              AudioPacketQueue(capacity), std::move(events.freed)});
     content::GetAudioService().RegisterAlloyInput(
         endpoint, channels, static_cast<uint32_t>(capacity),
         std::move(observer),
@@ -222,6 +224,9 @@ class AudioServiceMicrophoneTransport final
     auto& state = found->second;
     state.stage = Stage::kReady;
     state.queue.Sent();
+    if (state.freed) {
+      state.freed.Run();
+    }
     if (result == IngressResult::ENDED) {
       // The live utility no longer has this endpoint: its stream closed.
       state.delivery.Finish(true);  // The outstanding result was observed.

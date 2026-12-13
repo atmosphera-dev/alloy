@@ -176,8 +176,12 @@ bool DisplayBroker::StartVideo(Endpoint endpoint,
       std::nullopt, runner_,
       base::BindOnce(&DisplayBroker::OnStartAnswer, weak_factory_.GetWeakPtr(),
                      endpoint));
-  streams_.emplace(endpoint,
-                   Stream{info, reply, std::move(ready), admission->ticket});
+  Stream stream{info, reply, std::move(ready), admission->ticket};
+  stream.video_front = transport_->MakeFront(endpoint, info);
+  if (stream.video_front) {
+    reply->AttachFront(stream.video_front);
+  }
+  streams_.emplace(endpoint, std::move(stream));
   // Keep start before end even if the stream retires before either runs.
   runner_->PostTask(FROM_HERE,
                     base::BindOnce(
@@ -212,6 +216,12 @@ void DisplayBroker::StartAudio(Endpoint endpoint,
   Stream stream{info, nullptr, {}, admission->ticket};
   stream.sibling = video;
   stream.audio_reply = reply;
+  stream.front = base::MakeRefCounted<AudioStreamFront>(
+      runner_,
+      base::BindRepeating(&DisplayBroker::OnFrontPackets,
+                          weak_factory_.GetWeakPtr(), endpoint),
+      /*publish_gaps=*/false);
+  reply->AttachFront(stream.front);
   streams_.emplace(endpoint, std::move(stream));
   streams_.at(video).sibling = endpoint;
   runner_->PostTask(FROM_HERE,
@@ -236,14 +246,15 @@ void DisplayBroker::OnAudioStartAnswer(Endpoint endpoint,
     return;
   }
   stream->stage = Stage::kRegistering;
-  stream->packetizer = std::make_unique<AudioPacketizer>(result->channels);
-  stream->packetizer->SetMuted(stream->muted);
+  stream->front->Start(result->channels);
   audio_transport_->Register(
       endpoint, result->channels, result->capacity,
       {base::BindOnce(&DisplayBroker::OnRecordingStarted,
                       weak_factory_.GetWeakPtr(), endpoint),
        base::BindOnce(&DisplayBroker::OnRecordingEnded,
-                      weak_factory_.GetWeakPtr(), endpoint)},
+                      weak_factory_.GetWeakPtr(), endpoint),
+       base::BindRepeating(&DisplayBroker::OnSlotFreed,
+                           weak_factory_.GetWeakPtr(), endpoint)},
       base::BindOnce(&DisplayBroker::OnRegistered, weak_factory_.GetWeakPtr(),
                      endpoint));
   if (stream->muted) {
@@ -253,8 +264,33 @@ void DisplayBroker::OnAudioStartAnswer(Endpoint endpoint,
 
 void DisplayBroker::OnRecordingStarted(Endpoint endpoint) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (auto* stream = FindLive(endpoint); stream && stream->published) {
+  if (auto* stream = FindLive(endpoint);
+      stream && stream->published && !stream->recording) {
     stream->recording = true;
+    stream->front->AddFreeSlots(audio_transport_->FreeSlots(endpoint));
+  }
+}
+
+void DisplayBroker::OnFrontPackets(Endpoint endpoint,
+                                   std::vector<MicrophonePacket> packets,
+                                   MicrophonePacketGap gap) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  auto* stream = FindLive(endpoint);
+  if (!stream || !stream->recording) {
+    return;  // Ended: 2A (k), nothing more is delivered.
+  }
+  for (auto& packet : packets) {
+    // A packet the transport refuses frees its slot again.
+    if (!audio_transport_->Push(endpoint, std::move(packet))) {
+      stream->front->AddFreeSlots(1);
+    }
+  }
+}
+
+void DisplayBroker::OnSlotFreed(Endpoint endpoint) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (auto* stream = FindLive(endpoint); stream && stream->recording) {
+    stream->front->AddFreeSlots(1);
   }
 }
 
@@ -293,18 +329,11 @@ AudioWriteResult DisplayBroker::WriteAudio(uint64_t stream_id,
   if (!stream) {
     return AudioWriteResult::kEnded;
   }
-  if (stream->info.kind != DisplayStreamKind::kAudio || !stream->packetizer) {
-    return AudioWriteResult::kInvalid;  // Video, or audio before Started.
+  if (stream->info.kind != DisplayStreamKind::kAudio) {
+    return AudioWriteResult::kInvalid;  // Video.
   }
-  const size_t free =
-      stream->recording ? audio_transport_->FreeSlots(endpoint) : 0;
-  std::vector<MicrophonePacket> packets;
-  const auto result = stream->packetizer->Write(
-      interleaved, frames, first_sample, frames_lost_before, free, &packets);
-  for (auto& packet : packets) {
-    audio_transport_->Push(endpoint, std::move(packet));
-  }
-  return result;
+  return stream->front->Write(interleaved, frames, first_sample,
+                              frames_lost_before);
 }
 
 DisplayBroker::Stream* DisplayBroker::FindLive(Endpoint endpoint) {
@@ -334,6 +363,7 @@ void DisplayBroker::OnStartAnswer(Endpoint endpoint,
   auto& stream = it->second;
   stream.stage = Stage::kRegistering;
   transport_->Register(endpoint, stream.info, result.value(),
+                       stream.video_front,
                        base::BindOnce(&DisplayBroker::OnRegistered,
                                       weak_factory_.GetWeakPtr(), endpoint));
 }
@@ -456,9 +486,7 @@ bool DisplayBroker::SetAudioMuted(uint64_t stream_id, bool muted) {
     return false;
   }
   stream->muted = muted;
-  if (stream->packetizer) {
-    stream->packetizer->SetMuted(muted);
-  }
+  stream->front->SetMuted(muted);
   if (stream->stage != Stage::kPending) {
     audio_transport_->SetMuted(endpoint, muted);
   }
@@ -549,6 +577,13 @@ void DisplayBroker::OnTicketEnded(Endpoint endpoint) {
   if (stream.reply) {
     stream.reply->Cancel();
   }
+  if (stream.front) {
+    stream.front->End();
+  }
+  // Producers see ENDED from now on (v3 section 1, row 6).
+  if (stream.video_front) {
+    stream.video_front->End();
+  }
   if (stream.audio_reply) {
     stream.audio_reply->Cancel();
   }
@@ -566,7 +601,7 @@ void DisplayBroker::OnTicketEnded(Endpoint endpoint) {
   }
   if (stream.info.kind == DisplayStreamKind::kAudio) {
     const auto accounting = TakeAudioStreamAccounting(
-        *audio_transport_, endpoint, stream.packetizer.get());
+        *audio_transport_, endpoint, stream.front.get());
     provider_->OnAudioStreamAccounting(stream.info.owner.generation,
                                        stream.end_reason, accounting.ingress,
                                        accounting.app_pending);

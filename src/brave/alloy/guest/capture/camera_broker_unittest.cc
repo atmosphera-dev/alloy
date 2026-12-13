@@ -8,6 +8,8 @@
 #include <utility>
 
 #include "base/memory/raw_ptr.h"
+#include "base/functional/callback_helpers.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/test/bind.h"
 #include "base/test/task_environment.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -75,14 +77,31 @@ class TestProvider final : public CameraProvider {
 
 class TestTransport final : public CameraTransport {
  public:
+  scoped_refptr<VideoStreamFront> MakeFront(
+      Endpoint endpoint,
+      const CameraStreamInfo& info) override {
+    std::vector<VideoFrameFormat> frames;
+    for (const auto& format : info.formats) {
+      frames.push_back(format.frame);
+    }
+    fronts.push_back(base::MakeRefCounted<VideoStreamFront>(
+        base::SequencedTaskRunner::GetCurrentDefault(), info.owner,
+        std::move(frames),
+        base::DoNothingAs<void(scoped_refptr<VideoStreamFront>,
+                               SubmittedVideoFrame)>()));
+    return fronts.back();
+  }
+
   void Register(Endpoint endpoint,
                 const CameraStreamInfo& info,
                 VideoStartSettings settings,
+                scoped_refptr<VideoStreamFront> front,
                 base::OnceCallback<void(bool)> ready) override {
     EXPECT_EQ(kOwner.view, info.owner.view);
     EXPECT_EQ(kOwner.document, info.owner.document);
     EXPECT_EQ(kFormat, settings.actual_format);
     EXPECT_EQ(2u, settings.capacity);
+    EXPECT_EQ(fronts.back(), front);
     registrations.push_back(endpoint);
     registered = std::move(ready);
   }
@@ -90,11 +109,15 @@ class TestTransport final : public CameraTransport {
   void Reconfigure(Endpoint endpoint,
                    const CameraStreamInfo& info,
                    VideoStartSettings settings,
+                   scoped_refptr<VideoStreamFront> front,
                    base::OnceCallback<void(bool)> ready) override {
     EXPECT_EQ(info.requested_format, settings.actual_format);
+    EXPECT_EQ(fronts.back(), front);
     reconfigurations.push_back(endpoint);
     registered = std::move(ready);
   }
+
+  std::vector<scoped_refptr<VideoStreamFront>> fronts;
 
   void Revoke(Endpoint endpoint) override { revocations.push_back(endpoint); }
 
@@ -546,6 +569,32 @@ TEST_F(CameraBrokerTest, ReconfigureStartsANewStreamOnTheSameEndpoint) {
                          CaptureEndReason::kTrackStopped}),
             provider_->endings);
   EXPECT_EQ(std::vector{endpoint_}, transport_->revocations);
+}
+
+// Gap 5: each stream's start carries the transport's front, whose pool
+// Started creates at once; the front reaches the registration and ends
+// with its stream, also across RECONFIGURE.
+TEST_F(CameraBrokerTest, EachStreamCarriesTheTransportsFront) {
+  Start();
+  ASSERT_EQ(1u, transport_->fronts.size());
+  const auto first = transport_->fronts[0];
+  EXPECT_EQ(first, provider_->reply->front());
+  ASSERT_TRUE(provider_->reply->Started(kFormat, 2));
+  EXPECT_TRUE(first->Acquire(kFormat.frame));
+  task_environment_.RunUntilIdle();
+  std::move(transport_->registered).Run(true);
+  ASSERT_TRUE(broker_->Reconfigure(endpoint_, *ToChromiumCameraFormat(kOtherFormat)));
+  EXPECT_TRUE(first->ended());
+  ASSERT_EQ(2u, transport_->fronts.size());
+  const auto second = transport_->fronts[1];
+  task_environment_.RunUntilIdle();
+  EXPECT_EQ(second, provider_->reply->front());
+  ASSERT_TRUE(provider_->reply->Started(kOtherFormat, 2));
+  task_environment_.RunUntilIdle();
+  std::move(transport_->registered).Run(true);
+  EXPECT_FALSE(second->ended());
+  broker_->PageStop(endpoint_, CaptureStopReason::kTrackStopped);
+  EXPECT_TRUE(second->ended());
 }
 
 // A failed restart ends the new stream START_FAILED and takes the page's

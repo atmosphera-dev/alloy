@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/test/task_environment.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -100,6 +101,44 @@ TEST_F(VideoStreamStartTest, CancelRefusesLateAndQueuedAnswers) {
   queued->Cancel();
   tasks_.RunUntilIdle();
   EXPECT_TRUE(results_.empty());
+}
+
+// Gap 5: a valid Started creates the attached front's pool before the answer
+// is posted, so the app can acquire at once; invalid arguments don't. A pool
+// that can't be created answers ERROR.
+TEST_F(VideoStreamStartTest, StartedConfiguresTheFrontBeforeTheAnswer) {
+  const auto front_for = [](std::optional<VideoStreamFormat> format) {
+    std::optional<std::vector<VideoFrameFormat>> formats;
+    if (format) {
+      formats.emplace({format->frame});
+    }
+    return base::MakeRefCounted<VideoStreamFront>(
+        base::SequencedTaskRunner::GetCurrentDefault(),
+        guest::Owner{1, 2, 3, 4}, std::move(formats),
+        base::DoNothingAs<void(scoped_refptr<VideoStreamFront>,
+                               SubmittedVideoFrame)>());
+  };
+  auto stream = MakeStart();
+  auto front = front_for(kFirst);
+  stream->AttachFront(front);
+  EXPECT_EQ(front, stream->front());
+  EXPECT_FALSE(stream->Started(kFirst, 9));
+  EXPECT_FALSE(front->configured());
+  ASSERT_TRUE(stream->Started(kFirst, 2));
+  EXPECT_TRUE(front->configured());
+  EXPECT_TRUE(front->Acquire(kFirst.frame));
+  EXPECT_TRUE(results_.empty());
+
+  auto refused = MakeStart(std::nullopt);
+  auto ended = front_for(std::nullopt);
+  ended->End();
+  refused->AttachFront(ended);
+  ASSERT_TRUE(refused->Started(kSecond, 2));
+  tasks_.RunUntilIdle();
+  ASSERT_EQ(2u, results_.size());
+  EXPECT_TRUE(results_[0].has_value());
+  ASSERT_FALSE(results_[1].has_value());
+  EXPECT_EQ(CaptureStartFailure::kError, results_[1].error());
 }
 
 }  // namespace

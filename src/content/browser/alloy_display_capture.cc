@@ -44,7 +44,8 @@ using alloy::capture::DisplayTransport;
 using alloy::capture::VideoFrameCredit;
 using alloy::capture::VideoFrameFormat;
 using alloy::capture::VideoFrameLayout;
-using alloy::capture::VideoFramePool;
+using alloy::capture::SubmittedVideoFrame;
+using alloy::capture::VideoStreamFront;
 using alloy::capture::VideoStartSettings;
 
 class AlloyDisplayDevice;
@@ -208,60 +209,39 @@ DisplayDeviceRegistry& Registry() {
 // The UI half of one display stream.
 class DisplayEndpoint {
  public:
-  // The device copies a frame on its own sequence, so an in-flight frame
-  // keeps |pool| (and the slot's mapping) alive even if this stream retires.
+  // Regular views take the app's frames through this stream's |front|
+  // (gap 5); guest views pass none. The device copies a frame on its own
+  // sequence; the frame's release holds its front, so the slot's mapping
+  // stays alive even if this stream retires.
   DisplayEndpoint(uint64_t stream_id,
                   float frame_rate,
-                  std::shared_ptr<VideoFramePool> pool,
+                  scoped_refptr<VideoStreamFront> front,
                   scoped_refptr<DisplayFeed> feed)
       : stream_id_(stream_id),
         frame_rate_(frame_rate),
-        pool_(std::move(pool)),
+        front_(std::move(front)),
         feed_(std::move(feed)) {}
   ~DisplayEndpoint() { feed_->End(); }
 
   uint64_t stream_id() const { return stream_id_; }
+  VideoStreamFront* front() const { return front_.get(); }
 
-  // Regular views: copy the app's planes into this stream's own pool.
-  bool WriteFrame(VideoFrameFormat format,
-                  base::span<const AlloyCameraPlane> planes,
-                  base::TimeTicks captured,
-                  const gfx::ColorSpace& color_space) {
-    const auto layout = VideoFrameLayout::ForFormat(format);
-    if (!pool_ || !layout || layout->plane_count != planes.size() ||
-        !IsNextCapture(captured)) {
-      return false;
+  // Regular views: a frame the app submitted through this stream's front.
+  void QueueFrontFrame(SubmittedVideoFrame frame) {
+    auto release = base::BindOnce(
+        [](scoped_refptr<VideoStreamFront> front, VideoFrameCredit credit) {
+          front->ReleaseSlot(credit);
+        },
+        front_, frame.slot.credit);
+    const auto bytes = front_->Read(frame.slot.credit);
+    if (bytes.empty()) {
+      std::move(release).Run();  // Retired: nothing more is delivered.
+      return;
     }
-    const auto slot = pool_->Acquire(format);
-    if (!slot) {
-      return false;
-    }
-    for (size_t i = 0; i < layout->plane_count; ++i) {
-      const auto& plane = layout->planes[i];
-      if (!pool_->WritePlane(slot->credit, i, planes[i].bytes, planes[i].stride,
-                             plane.stride, plane.rows)) {
-        pool_->Abandon(slot->credit);
-        return false;
-      }
-    }
-    if (pool_->Submit(slot->credit) != VideoFramePool::SubmitResult::kAccepted) {
-      return false;
-    }
-    last_capture_ = captured;
-    // Empty while muted: the pool has dropped and counted the frame.
-    if (const auto bytes = pool_->Read(slot->credit); !bytes.empty()) {
-      Deliver(format, bytes, captured, color_space,
-              base::BindOnce(
-                  [](base::WeakPtr<DisplayEndpoint> endpoint,
-                     VideoFrameCredit credit) {
-                    if (endpoint) {
-                      endpoint->pool_->Release(credit);
-                    }
-                  },
-                  weak_factory_.GetWeakPtr(), slot->credit),
-              pool_);
-    }
-    return true;
+    Deliver(frame.slot.format, bytes, frame.captured,
+            alloy::capture::ToChromiumColorSpace(frame.slot.format.pixel_format,
+                                                 frame.color_space),
+            std::move(release));
   }
 
   // Guest views: |bytes| is a mapped app slot, readable until |release|.
@@ -272,7 +252,7 @@ class DisplayEndpoint {
                     const gfx::ColorSpace& color_space,
                     base::OnceClosure release) {
     const auto layout = VideoFrameLayout::ForFormat(format);
-    if (pool_ || !layout || bytes.size() < layout->bytes ||
+    if (front_ || !layout || bytes.size() < layout->bytes ||
         !IsNextCapture(captured)) {
       std::move(release).Run();
       return false;
@@ -284,12 +264,12 @@ class DisplayEndpoint {
       return true;
     }
     Deliver(format, bytes.first(layout->bytes), captured, color_space,
-            std::move(release), nullptr);
+            std::move(release));
     return true;
   }
 
   bool SetMuted(bool muted) {
-    if (pool_ ? !pool_->SetMuted(muted) : muted_ == muted) {
+    if (front_ ? !front_->SetMuted(muted) : muted_ == muted) {
       return false;
     }
     muted_ = muted;
@@ -311,8 +291,7 @@ class DisplayEndpoint {
                base::span<const uint8_t> bytes,
                base::TimeTicks captured,
                const gfx::ColorSpace& color_space,
-               base::OnceClosure release,
-               std::shared_ptr<VideoFramePool> keep_alive) {
+               base::OnceClosure release) {
     const auto chromium =
         alloy::capture::ToChromiumCameraFormat({format, frame_rate_});
     CHECK(chromium);
@@ -323,32 +302,30 @@ class DisplayEndpoint {
         [](base::span<const uint8_t> bytes, media::VideoCaptureFormat format,
            gfx::ColorSpace color_space, base::TimeTicks captured,
            base::TimeDelta timestamp, base::ScopedClosureRunner done,
-           std::shared_ptr<VideoFramePool> keep_alive,
            AlloyDisplayDevice& device) {
           device.Frame(bytes, format, color_space, captured, timestamp);
         },
         bytes, *chromium, color_space, captured, captured - first_capture_,
         base::ScopedClosureRunner(base::BindPostTask(
-            GetUIThreadTaskRunner({}), std::move(release))),
-        std::move(keep_alive)));
+            GetUIThreadTaskRunner({}), std::move(release)))));
   }
 
   const uint64_t stream_id_;
   const float frame_rate_;
-  const std::shared_ptr<VideoFramePool> pool_;
+  const scoped_refptr<VideoStreamFront> front_;
   const scoped_refptr<DisplayFeed> feed_;
   bool muted_ = false;
   uint64_t muted_drops_ = 0;
   base::TimeTicks first_capture_;
   base::TimeTicks last_capture_;
-  base::WeakPtrFactory<DisplayEndpoint> weak_factory_{this};
 };
 
 class BrowserDisplayTransport final : public DisplayTransport {
  public:
   using Refresh = base::RepeatingCallback<void(Endpoint)>;
 
-  // |app_pools|: regular views own a copy pool per stream; guest views don't.
+  // |app_pools|: regular views take app frames through a front per stream;
+  // guest views don't.
   BrowserDisplayTransport(Refresh refresh, bool app_pools)
       : refresh_(std::move(refresh)), app_pools_(app_pools) {}
   ~BrowserDisplayTransport() override {
@@ -357,15 +334,27 @@ class BrowserDisplayTransport final : public DisplayTransport {
     }
   }
 
+  scoped_refptr<VideoStreamFront> MakeFront(
+      Endpoint endpoint,
+      const DisplayStreamInfo& info) override {
+    if (!app_pools_) {
+      return nullptr;
+    }
+    return base::MakeRefCounted<VideoStreamFront>(
+        base::SequencedTaskRunner::GetCurrentDefault(), info.owner,
+        std::nullopt,
+        base::BindRepeating(&BrowserDisplayTransport::OnFrontFrame,
+                            weak_factory_.GetWeakPtr(), endpoint));
+  }
+
   void Register(Endpoint endpoint,
                 const DisplayStreamInfo& info,
                 VideoStartSettings settings,
+                scoped_refptr<VideoStreamFront> front,
                 base::OnceCallback<void(bool)> ready) override {
-    std::shared_ptr<VideoFramePool> pool =
-        app_pools_
-            ? VideoFramePool::CreateForDisplay(info.owner, settings.capacity)
-            : nullptr;
-    if ((app_pools_ && !pool) || endpoints_.contains(endpoint)) {
+    // Regular views need the stream's started front; guest views have none.
+    const bool usable = app_pools_ ? front && front->configured() : !front;
+    if (!usable || endpoints_.contains(endpoint)) {
       std::move(ready).Run(false);
       return;
     }
@@ -375,7 +364,7 @@ class BrowserDisplayTransport final : public DisplayTransport {
     endpoints_.emplace(endpoint, std::make_unique<DisplayEndpoint>(
                                      info.owner.generation,
                                      settings.actual_format.frame_rate,
-                                     std::move(pool), std::move(feed)));
+                                     std::move(front), std::move(feed)));
     std::move(ready).Run(true);
   }
 
@@ -394,9 +383,23 @@ class BrowserDisplayTransport final : public DisplayTransport {
   }
 
  private:
+  // A frame the app submitted; a slot no endpoint of that front takes goes
+  // back at once.
+  void OnFrontFrame(Endpoint endpoint,
+                    scoped_refptr<VideoStreamFront> front,
+                    SubmittedVideoFrame frame) {
+    const auto found = endpoints_.find(endpoint);
+    if (found == endpoints_.end() || found->second->front() != front.get()) {
+      front->ReleaseSlot(frame.slot.credit);
+      return;
+    }
+    found->second->QueueFrontFrame(frame);
+  }
+
   const Refresh refresh_;
   const bool app_pools_;
   std::map<Endpoint, std::unique_ptr<DisplayEndpoint>> endpoints_;
+  base::WeakPtrFactory<BrowserDisplayTransport> weak_factory_{this};
 };
 
 class DisplayView final : public WebContentsObserver,
@@ -566,10 +569,12 @@ bool WriteAlloyDisplayFrame(WebContents& view,
                             VideoFrameFormat format,
                             base::span<const AlloyCameraPlane> planes,
                             base::TimeTicks captured,
-                            const gfx::ColorSpace& color_space) {
+                            alloy::capture::VideoColorSpace color_space) {
   auto* state = FindDisplayView(view);
   auto* stream = state ? state->FindStream(stream_id) : nullptr;
-  return stream && stream->WriteFrame(format, planes, captured, color_space);
+  auto* front = stream ? stream->front() : nullptr;
+  return front && alloy::capture::WriteVideoFrame(*front, format, planes,
+                                                  captured, color_space);
 }
 
 bool PushAlloyDisplayAudio(WebContents& view,

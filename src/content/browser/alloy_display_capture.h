@@ -71,7 +71,7 @@ CONTENT_EXPORT bool WriteAlloyDisplayFrame(
     alloy::capture::VideoFrameFormat format,
     base::span<const AlloyCameraPlane> planes,
     base::TimeTicks captured,
-    const gfx::ColorSpace& color_space);
+    alloy::capture::VideoColorSpace color_space);
 // Guest views: the display provider is the guest-side host. Frames arrive
 // as mapped app slots; there is no browser copy pool. |release| runs exactly
 // once, when |bytes| are no longer read.

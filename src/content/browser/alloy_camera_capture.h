@@ -45,10 +45,8 @@ CONTENT_EXPORT void RevokeAlloyCameraGrants(WebContents& view,
 
 // Regular-view ingress on UI. Only the stream ID issued by this view's
 // binding can address a feed; neither catalog nor Chromium endpoint IDs can.
-struct AlloyCameraPlane {
-  base::span<const uint8_t> bytes;
-  size_t stride;
-};
+// The stream's front takes the same frames from any thread (gap 5).
+using AlloyCameraPlane = alloy::capture::VideoPlaneCopy;
 
 CONTENT_EXPORT bool WriteAlloyCameraFrame(
     WebContents& view,
@@ -56,7 +54,7 @@ CONTENT_EXPORT bool WriteAlloyCameraFrame(
     alloy::capture::VideoFrameFormat format,
     base::span<const AlloyCameraPlane> planes,
     base::TimeTicks captured,
-    const gfx::ColorSpace& color_space);
+    alloy::capture::VideoColorSpace color_space);
 // Guest views: the camera provider is the guest-side host. Frames arrive as
 // mapped app slots via DeliverAlloyCameraFrame; there is no browser copy pool.
 CONTENT_EXPORT bool BindAlloyGuestCamera(

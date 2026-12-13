@@ -91,9 +91,14 @@ class AudioTransport final : public MicrophoneTransport {
 
 class VideoTransport final : public CameraTransport {
  public:
+  scoped_refptr<VideoStreamFront> MakeFront(Endpoint,
+                                            const CameraStreamInfo&) override {
+    return nullptr;
+  }
   void Register(Endpoint endpoint,
                 const CameraStreamInfo&,
                 VideoStartSettings,
+                scoped_refptr<VideoStreamFront>,
                 base::OnceCallback<void(bool)> ready) override {
     registered.push_back(endpoint);
     pending = std::move(ready);
@@ -101,6 +106,7 @@ class VideoTransport final : public CameraTransport {
   void Reconfigure(Endpoint,
                    const CameraStreamInfo&,
                    VideoStartSettings,
+                   scoped_refptr<VideoStreamFront>,
                    base::OnceCallback<void(bool)> ready) override {
     std::move(ready).Run(false);
   }

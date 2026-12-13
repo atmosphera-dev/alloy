@@ -10,6 +10,7 @@
 #include "base/memory/ref_counted.h"
 #include "base/synchronization/lock.h"
 #include "base/types/expected.h"
+#include "brave/alloy/guest/capture/audio_stream_front.h"
 #include "brave/alloy/guest/capture/capture_outcomes.h"
 
 namespace base {
@@ -48,6 +49,11 @@ class AudioStreamStart : public base::RefCountedThreadSafe<AudioStreamStart> {
   // On the broker sequence, before notifying the provider of retirement.
   void Cancel();
 
+  // The stream's any-thread writer (v3 section 4, row 3), attached by the
+  // broker before the provider gets the start; null when none was attached.
+  void AttachFront(scoped_refptr<AudioStreamFront> front);
+  scoped_refptr<AudioStreamFront> front() const;
+
  private:
   friend class base::RefCountedThreadSafe<AudioStreamStart>;
   ~AudioStreamStart();
@@ -56,9 +62,10 @@ class AudioStreamStart : public base::RefCountedThreadSafe<AudioStreamStart> {
 
   const std::optional<int> required_channels_;
   const scoped_refptr<base::SequencedTaskRunner> broker_runner_;
-  base::Lock lock_;
+  mutable base::Lock lock_;
   Reply reply_ GUARDED_BY(lock_);
   bool reserved_ GUARDED_BY(lock_) = false;
+  scoped_refptr<AudioStreamFront> front_ GUARDED_BY(lock_);
 };
 
 }  // namespace alloy::capture

@@ -16,6 +16,7 @@
 #include "base/types/expected.h"
 #include "base/unguessable_token.h"
 #include "brave/alloy/guest/capture/audio_packetizer.h"
+#include "brave/alloy/guest/capture/audio_stream_front.h"
 #include "brave/alloy/guest/capture/audio_stream_start.h"
 #include "brave/alloy/guest/capture/capture_outcomes.h"
 #include "brave/alloy/guest/capture/capture_release.h"
@@ -117,9 +118,16 @@ class DisplayTransport {
  public:
   using Endpoint = base::UnguessableToken;
   virtual ~DisplayTransport() = default;
+  // A video stream's any-thread frame slots (gap 5), attached to its start
+  // and handed back with its registration; null where the app's frames
+  // don't come through this transport (the guest view's host side).
+  virtual scoped_refptr<VideoStreamFront> MakeFront(
+      Endpoint endpoint,
+      const DisplayStreamInfo& info) = 0;
   virtual void Register(Endpoint endpoint,
                         const DisplayStreamInfo& info,
                         VideoStartSettings settings,
+                        scoped_refptr<VideoStreamFront> front,
                         base::OnceCallback<void(bool)> ready) = 0;
   virtual void Revoke(Endpoint endpoint) = 0;
 };
@@ -210,7 +218,10 @@ class DisplayBroker {
     scoped_refptr<AudioStreamStart> audio_reply;
     bool recording = false;
     bool muted = false;
-    std::unique_ptr<AudioPacketizer> packetizer;  // Once Started.
+    // Audio streams: the app's any-thread writer (gap 5).
+    scoped_refptr<AudioStreamFront> front;
+    // Video streams: the transport's front for the app's frames, if any.
+    scoped_refptr<VideoStreamFront> video_front;
     CaptureStopReason stop_reason = CaptureStopReason::kUnspecified;
   };
 
@@ -227,6 +238,10 @@ class DisplayBroker {
   void OnStartAnswer(Endpoint endpoint, VideoStreamStart::Result result);
   void OnAudioStartAnswer(Endpoint endpoint, AudioStreamStart::Result result);
   void OnRecordingStarted(Endpoint endpoint);
+  void OnFrontPackets(Endpoint endpoint,
+                      std::vector<MicrophonePacket> packets,
+                      MicrophonePacketGap gap);
+  void OnSlotFreed(Endpoint endpoint);
   void OnRecordingEnded(Endpoint endpoint, MicrophoneRecordingEnd end);
   void Publish(Endpoint video);
   void OnRegistered(Endpoint endpoint, bool registered);

@@ -12,6 +12,7 @@
 
 #include "base/memory/raw_ptr.h"
 #include "base/test/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/test/task_environment.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
@@ -220,7 +221,8 @@ class MicrophoneBrokerTest : public testing::Test {
 };
 
 // Note 3: one accounting rule for every audio kind.
-TEST(AudioStreamAccountingTest, TakesIngressAndThePacketizersPendingLoss) {
+TEST(AudioStreamAccountingTest, TakesIngressAndTheFrontsPendingLoss) {
+  base::test::TaskEnvironment tasks;
   class Accounted final : public MicrophoneTransport {
    public:
     void Register(base::UnguessableToken, int, size_t, RecordingEvents,
@@ -232,13 +234,15 @@ TEST(AudioStreamAccountingTest, TakesIngressAndThePacketizersPendingLoss) {
     }
     void Revoke(base::UnguessableToken) override {}
   } transport;
-  AudioPacketizer packetizer(1);
+  auto front = base::MakeRefCounted<AudioStreamFront>(
+      tasks.GetMainThreadTaskRunner(), base::DoNothing(),
+      /*publish_gaps=*/false);
+  front->Start(1);
   const float pcm[960] = {};
-  std::vector<MicrophonePacket> packets;
   ASSERT_EQ(AudioWriteResult::kFull,
-            packetizer.Write(pcm, 960, base::TimeTicks::Now(), 0, 0, &packets));
+            front->Write(pcm, 960, base::TimeTicks::Now(), 0));
   const auto endpoint = base::UnguessableToken::Create();
-  auto accounting = TakeAudioStreamAccounting(transport, endpoint, &packetizer);
+  auto accounting = TakeAudioStreamAccounting(transport, endpoint, front.get());
   EXPECT_EQ(4u, accounting.ingress.dropped_packets);
   EXPECT_EQ(1u, accounting.app_pending.count);
   accounting = TakeAudioStreamAccounting(transport, endpoint, nullptr);
@@ -442,6 +446,7 @@ TEST_F(MicrophoneBrokerTest, GrantOutlivesStreamAndSkipsTheRequest) {
   const auto time = base::TimeTicks::Now();
   EXPECT_EQ(AudioWriteResult::kAccepted,
             broker->WriteAudio(first_id, pcm, kAudioPacketFrames, time, 0));
+  tasks.RunUntilIdle();  // The front delivers on the broker sequence.
   transport->EndRecording(first);
   tasks.RunUntilIdle();
   EXPECT_EQ(AudioWriteResult::kEnded,
@@ -459,6 +464,7 @@ TEST_F(MicrophoneBrokerTest, GrantOutlivesStreamAndSkipsTheRequest) {
   const auto next = time + base::Milliseconds(20);
   EXPECT_EQ(AudioWriteResult::kAccepted,
             broker->WriteAudio(StreamId(), pcm, kAudioPacketFrames, next, 0));
+  tasks.RunUntilIdle();
   EXPECT_EQ(transport->packets,
             (std::vector{std::pair{first, time}, std::pair{second, next}}));
   broker->Close();
@@ -662,6 +668,7 @@ TEST_F(MicrophoneBrokerTest, WritesBeforeRecordingAreFullAndCountAsAGap) {
   EXPECT_EQ(AudioWriteResult::kAccepted,
             broker->WriteAudio(StreamId(), pcm, kAudioPacketFrames,
                                time + base::Milliseconds(10), 0));
+  tasks.RunUntilIdle();
   ASSERT_EQ(1u, transport->packets.size());
   release.RunAndReset();
   tasks.RunUntilIdle();
@@ -716,6 +723,7 @@ TEST_F(MicrophoneBrokerTest, SetMutedIsPushedAndMutedWritesAreDropped) {
   const auto time = base::TimeTicks::Now();
   EXPECT_EQ(AudioWriteResult::kAccepted,
             broker->WriteAudio(id, pcm, kAudioPacketFrames, time, 0));
+  tasks.RunUntilIdle();
   EXPECT_TRUE(transport->packets.empty());
   EXPECT_TRUE(broker->SetMuted(id, false));
   EXPECT_EQ((std::vector{std::pair{endpoint, true}, std::pair{endpoint, false}}),
@@ -723,6 +731,7 @@ TEST_F(MicrophoneBrokerTest, SetMutedIsPushedAndMutedWritesAreDropped) {
   EXPECT_EQ(AudioWriteResult::kAccepted,
             broker->WriteAudio(id, pcm, kAudioPacketFrames,
                                time + base::Milliseconds(10), 0));
+  tasks.RunUntilIdle();
   EXPECT_EQ(1u, transport->packets.size());
   release.RunAndReset();
   tasks.RunUntilIdle();

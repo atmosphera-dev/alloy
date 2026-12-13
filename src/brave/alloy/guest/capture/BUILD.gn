@@ -6,7 +6,7 @@ source_set("capture") {
   sources = [ "provider.cc" ]
   deps = [ "..:provider_api" ]
   if (is_linux) {
-    deps += [ "//media" ]
+    deps += [ "//media", "//ui/gfx:color_space" ]
     sources += [
       "audio_stream_start.cc",
       "audio_stream_start.h",
@@ -49,6 +49,8 @@ source_set("capture") {
       "playout_reference.h",
       "video_frame_pool.cc",
       "video_frame_pool.h",
+      "video_stream_front.cc",
+      "video_stream_front.h",
     ]
     public_deps = [
       "../media",
@@ -74,6 +76,8 @@ if (is_linux) {
       "audio_packet_queue.h",
       "audio_packetizer.cc",
       "audio_packetizer.h",
+      "audio_stream_front.cc",
+      "audio_stream_front.h",
       "microphone_packet.h",
       "microphone_packet_delivery.h",
     ]
@@ -84,6 +88,7 @@ if (is_linux) {
     sources = [
       "audio_packet_queue_unittest.cc",
       "audio_packetizer_unittest.cc",
+      "audio_stream_front_unittest.cc",
       "audio_stream_start_unittest.cc",
       "camera_broker_unittest.cc",
       "camera_catalog_unittest.cc",
@@ -107,6 +112,7 @@ if (is_linux) {
       "native_audio_sources_unittest.cc",
       "playout_reference_unittest.cc",
       "video_frame_pool_unittest.cc",
+      "video_stream_front_unittest.cc",
     ]
     deps = [
       "../media",

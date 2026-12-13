@@ -65,6 +65,7 @@ struct VideoFramePool::Slot {
   void* mapping = MAP_FAILED;
   State state = State::kFree;
   VideoFrameLayout layout;
+  VideoFrameFormat format{};
   uint64_t token = 0;
   unsigned written_planes = 0;
 };
@@ -169,6 +170,7 @@ std::optional<VideoFrameSlot> VideoFramePool::Acquire(VideoFrameFormat format) {
     }
     auto& slot = *slots_[i];
     slot.layout = *layout;
+    slot.format = format;
     slot.written_planes = 0;
     slot.token = next_token_++;
     slot.state = Slot::State::kAcquired;
@@ -247,6 +249,12 @@ bool VideoFramePool::SetMuted(bool muted) {
   }
   muted_ = muted;
   return true;
+}
+
+std::optional<VideoFrameFormat> VideoFramePool::FormatOf(
+    VideoFrameCredit credit) const {
+  const auto* slot = Find(credit);
+  return slot ? std::optional(slot->format) : std::nullopt;
 }
 
 base::span<const uint8_t> VideoFramePool::Read(VideoFrameCredit credit) const {

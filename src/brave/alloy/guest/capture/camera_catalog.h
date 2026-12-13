@@ -10,6 +10,7 @@
 #include "base/containers/span.h"
 #include "brave/alloy/guest/capture/video_stream_start.h"
 #include "media/capture/video_capture_types.h"
+#include "ui/gfx/color_space.h"
 
 namespace alloy::capture {
 
@@ -22,6 +23,10 @@ struct CameraCatalogEntry {
 
 std::optional<media::VideoCaptureFormat> ToChromiumCameraFormat(
     const VideoStreamFormat& format);
+
+// The Chromium colour space of an app frame: sRGB for ARGB, else |space|.
+gfx::ColorSpace ToChromiumColorSpace(VideoPixelFormat format,
+                                     VideoColorSpace space);
 
 bool IsValidCameraCatalog(base::span<const CameraCatalogEntry> catalog);
 

@@ -6,17 +6,39 @@
 #include <utility>
 
 namespace alloy::capture {
+namespace {
 
-DeviceConsent::DeviceConsent(std::vector<std::string> candidates, Answer answer)
-    : candidates_(std::move(candidates)), answer_(std::move(answer)) {}
+// A requested kind needs one of its candidates; an unrequested kind none.
+bool IsValidKindChoice(const std::vector<std::string>& candidates,
+                       const std::string& choice) {
+  return candidates.empty() ? choice.empty()
+                            : std::ranges::contains(candidates, choice);
+}
+
+}  // namespace
+
+bool IsValidDeviceSelection(const std::vector<std::string>& microphones,
+                            const std::vector<std::string>& cameras,
+                            const DeviceSelection& selection) {
+  return (!microphones.empty() || !cameras.empty()) &&
+         IsValidKindChoice(microphones, selection.microphone) &&
+         IsValidKindChoice(cameras, selection.camera);
+}
+
+DeviceConsent::DeviceConsent(std::vector<std::string> microphones,
+                             std::vector<std::string> cameras,
+                             Answer answer)
+    : microphones_(std::move(microphones)),
+      cameras_(std::move(cameras)),
+      answer_(std::move(answer)) {}
 
 DeviceConsent::~DeviceConsent() { Deny(); }
 
-bool DeviceConsent::Allow(const std::string& id) {
-  if (!answer_ || !std::ranges::contains(candidates_, id)) {
+bool DeviceConsent::Allow(const DeviceSelection& selection) {
+  if (!answer_ || !IsValidDeviceSelection(microphones_, cameras_, selection)) {
     return false;
   }
-  std::move(answer_).Run(id);
+  std::move(answer_).Run(selection);
   return true;
 }
 

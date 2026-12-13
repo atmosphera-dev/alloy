@@ -34,25 +34,31 @@ TEST(GuestCameraControlTest, CatalogRoundTripsAndRejectsDamage) {
 
 TEST(GuestCameraControlTest, RequestConsentAndEndsRoundTrip) {
   std::string payload;
-  ASSERT_TRUE(PackCameraRequest({kOwner, "https://a.test", "https://b.test",
-                                 false, true, {"front", "rear"}},
-                                &payload));
-  const auto request = UnpackCameraRequest(payload);
+  DeviceRequestInfo info;
+  info.owner = kOwner;
+  info.origin = "https://a.test";
+  info.embedding_origin = "https://b.test";
+  info.user_gesture = true;
+  info.cameras = {"front", "rear"};
+  ASSERT_TRUE(PackDeviceRequest(info, &payload));
+  const auto request = UnpackDeviceRequest(payload);
   ASSERT_TRUE(request);
   EXPECT_EQ(kOwner, request->owner);
   EXPECT_EQ("https://a.test", request->origin);
   EXPECT_EQ("https://b.test", request->embedding_origin);
   EXPECT_FALSE(request->main_frame);
   EXPECT_TRUE(request->user_gesture);
-  EXPECT_EQ((std::vector<std::string>{"front", "rear"}), request->candidates);
-  ASSERT_TRUE(PackCameraRequest({kOwner, "o", "e", true, true, {}}, &payload));
-  EXPECT_FALSE(UnpackCameraRequest(payload));  // No candidate to grant.
+  EXPECT_TRUE(request->microphones.empty());
+  EXPECT_EQ((std::vector<std::string>{"front", "rear"}), request->cameras);
+  // No candidate to grant.
+  ASSERT_TRUE(PackCaptureControl(kOwner, {"o", "e", "1", "1", "", ""}, &payload));
+  EXPECT_FALSE(UnpackDeviceRequest(payload));
 
-  ASSERT_TRUE(PackCameraConsent(kOwner, "", &payload));
-  const auto deny = UnpackCameraConsent(payload);
+  ASSERT_TRUE(PackDeviceConsent(kOwner, {}, &payload));
+  const auto deny = UnpackDeviceConsent(payload);
   ASSERT_TRUE(deny);
   EXPECT_EQ(kOwner, deny->first);
-  EXPECT_TRUE(deny->second.empty());
+  EXPECT_EQ(DeviceSelection(), deny->second);
 
   ASSERT_TRUE(PackCameraRequestEnd(
       {kOwner, CaptureRequestOutcome::kCancelled, CaptureEndReason::kViewClosed},
@@ -118,33 +124,20 @@ TEST(GuestCameraControlTest, FrameNoticeAndCreditRoundTrip) {
 }
 
 TEST(GuestCameraControlTest, OnlyEndingsBypassOuterOwnerChecks) {
+  EXPECT_TRUE(IsCaptureEndEvent(kDeviceRequestEnded));
+  EXPECT_FALSE(IsCaptureEndEvent(kDeviceRequest));
+  EXPECT_FALSE(IsCaptureEndEvent(kDeviceConsent));
   EXPECT_TRUE(IsCaptureEndEvent(kMicrophoneEnd));
-  EXPECT_TRUE(IsCaptureEndEvent(kMicrophoneRequestEnded));
   EXPECT_TRUE(IsCaptureEndEvent(kMicrophoneUnbound));
   EXPECT_FALSE(IsCaptureEndEvent(kMicrophoneStop));
   EXPECT_TRUE(IsCaptureEndEvent(kCameraEnd));
-  EXPECT_TRUE(IsCaptureEndEvent(kCameraRequestEnded));
   EXPECT_TRUE(IsCaptureEndEvent(kCameraUnbound));
-  EXPECT_FALSE(IsCaptureEndEvent(kCameraRequest));
   EXPECT_FALSE(IsCaptureEndEvent(kCameraStart));
-  EXPECT_FALSE(IsCaptureEndEvent(kMicrophoneConsent));
 }
 
-TEST(GuestMicrophoneControlTest, RequestAndStartRoundTrip) {
+TEST(GuestMicrophoneControlTest, StartRoundTrip) {
   const guest::Owner owner{1, 2, 3, 4};
   std::string payload;
-  ASSERT_TRUE(PackMicrophoneRequest(
-      {owner, "https://a.test", "https://b.test", false, true, {"m1", "m2"}},
-      &payload));
-  const auto request = UnpackMicrophoneRequest(payload);
-  ASSERT_TRUE(request);
-  EXPECT_EQ(owner, request->owner);
-  EXPECT_EQ("https://a.test", request->origin);
-  EXPECT_EQ("https://b.test", request->embedding_origin);
-  EXPECT_FALSE(request->main_frame);
-  EXPECT_TRUE(request->user_gesture);
-  EXPECT_EQ((std::vector<std::string>{"m1", "m2"}), request->candidates);
-
   ASSERT_TRUE(PackMicrophoneStart({owner, "m2", 2, 7}, &payload));
   const auto start = UnpackMicrophoneStart(payload);
   ASSERT_TRUE(start);

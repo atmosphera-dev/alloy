@@ -72,6 +72,7 @@ class CaptureView final : public WebContentsObserver,
 
   const scoped_refptr<Broker>& broker() const { return broker_; }
   const std::shared_ptr<CaptureOwner>& owner() const { return owner_; }
+  alloy::capture::DeviceRequests& requests() { return requests_; }
 
   void RenderFrameDeleted(RenderFrameHost* frame) override {
     // A renderer can die without destroying its RFH. Retire the canonical
@@ -101,10 +102,14 @@ class CaptureView final : public WebContentsObserver,
             view_id, referee ? std::move(referee)
                              : std::make_shared<alloy::guest::ViewReferee>(view_id))),
         broker_(base::MakeRefCounted<Broker>(
-            owner_, alloy::capture::CreateBrowserMicrophoneTransport())) {}
+            owner_, alloy::capture::CreateBrowserMicrophoneTransport())),
+        requests_(owner_) {
+    requests_.SetMicrophone(broker_->GetWeakPtr());
+  }
 
   const std::shared_ptr<CaptureOwner> owner_;
   const scoped_refptr<Broker> broker_;
+  alloy::capture::DeviceRequests requests_;
   WEB_CONTENTS_USER_DATA_KEY_DECL();
 };
 
@@ -219,25 +224,50 @@ bool AlloyMicrophoneAdmission::HasConsent(const std::string& id) const {
          admission_->broker()->HasConsent(admission_->id(), id);
 }
 
-alloy::capture::CaptureRelease AlloyMicrophoneAdmission::Request(
+alloy::capture::DeviceRequests* GetOrCreateAlloyDeviceRequests(
+    WebContents& view) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  return view.IsBeingDestroyed()
+             ? nullptr
+             : &CaptureView::GetOrCreateForWebContents(&view)->requests();
+}
+
+alloy::capture::DeviceRequests::Releases RequestAlloyDevices(
+    RenderFrameHost& frame,
     const MediaStreamRequest& request,
-    std::vector<std::string> candidates,
-    Broker::Ready ready) const {
-  auto* frame = GetLiveFrame();
-  if (!frame) {
+    alloy::capture::DeviceRequests::Candidates candidates,
+    alloy::capture::DeviceRequests::Ready ready) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  using Result = base::expected<alloy::capture::DeviceRequests::Granted,
+                                alloy::capture::CaptureStartFailure>;
+  auto* view = WebContents::FromRenderFrameHost(&frame);
+  auto* requests = view ? GetOrCreateAlloyDeviceRequests(*view) : nullptr;
+  const auto document = GetAlloyCaptureDocumentID(frame);
+  if (!requests || !document) {
     std::move(ready).Run(
-        base::unexpected(alloy::capture::CaptureStartFailure::kNotAllowed), {});
+        base::unexpected(alloy::capture::CaptureStartFailure::kNotAllowed));
     return {};
   }
-  alloy::capture::MicrophoneRequestInfo info;
+  // The streams reach the page only while its document is still the one
+  // that asked.
+  auto checked = base::BindOnce(
+      [](WeakDocumentPtr document,
+         alloy::capture::DeviceRequests::Ready ready, Result result) {
+        if (!document.AsRenderFrameHostIfValid()) {
+          result = base::unexpected(
+              alloy::capture::CaptureStartFailure::kNotAllowed);
+        }
+        std::move(ready).Run(std::move(result));
+      },
+      frame.GetWeakDocumentPtr(), std::move(ready));
+  alloy::capture::DeviceRequestInfo info;
   info.origin = request.url_origin.Serialize();
   info.embedding_origin =
-      frame->GetMainFrame()->GetLastCommittedOrigin().Serialize();
-  info.main_frame = !frame->GetParent();
+      frame.GetMainFrame()->GetLastCommittedOrigin().Serialize();
+  info.main_frame = !frame.GetParent();
   info.user_gesture = request.user_gesture;
-  info.candidates = std::move(candidates);
-  return admission_->broker()->Request(admission_->id(), std::move(info),
-                                       std::move(ready));
+  return requests->Request(document, std::move(info), std::move(candidates),
+                           std::move(checked));
 }
 
 namespace {

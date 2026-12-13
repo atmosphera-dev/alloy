@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/capture/camera_broker.h"
 
+#include "brave/alloy/guest/capture/device_requests.h"
+
 #include <optional>
 #include <utility>
 
@@ -18,10 +20,11 @@ constexpr guest::Owner kOwner{1, 1, 1, 1};
 
 class TestProvider final : public CameraProvider {
  public:
-  void OnCaptureRequest(const CameraRequestInfo& info,
+  void OnCaptureRequest(const DeviceRequestInfo& info,
                         std::shared_ptr<DeviceConsent> value) override {
     EXPECT_EQ(kOwner.document, info.owner.document);
-    EXPECT_EQ(std::vector<std::string>{"test-camera"}, info.candidates);
+    EXPECT_EQ(std::vector<std::string>{"test-camera"}, info.cameras);
+    EXPECT_TRUE(info.microphones.empty());
     request_id = info.owner.request;
     events.push_back("request");
     consent = std::move(value);
@@ -98,32 +101,51 @@ class CameraBrokerTest : public testing::Test {
     transport_ = transport.get();
     broker_ = std::make_unique<CameraBroker>(provider_, std::move(transport),
                                              owner_);
+    requests_.SetCamera(broker_->GetWeakPtr());
   }
 
+  // A stream started on a granted device, as the request phase starts it:
+  // ready_ records its live endpoint or, if it never went live, its failure.
   void Start() {
-    endpoint_ = broker_->Start(
+    endpoint_ = broker_->StartRequested(
         document_, {{}, "test-camera", kFormat, {kFormat}},
-        base::BindLambdaForTesting([this](ReadyResult result) {
-          ++ready_count_;
-          ready_ = std::move(result);
-        }));
+        {base::BindLambdaForTesting([this](CameraBroker::Endpoint endpoint) {
+           ++ready_count_;
+           ready_ = endpoint;
+         }),
+         base::BindLambdaForTesting(
+             [this](CaptureEndReason, CaptureStartFailure failure) {
+               if (!ready_) {
+                 ++ready_count_;
+                 ready_ = base::unexpected(failure);
+               }
+             })});
     task_environment_.RunUntilIdle();
     ASSERT_TRUE(provider_->reply);
     ASSERT_FALSE(ready_);
   }
 
   CaptureRelease Request() {
-    return broker_->Request(
-        document_, {{}, "https://example.test", "https://example.test", true,
-                    false, {"test-camera"}},
-        {{{}, "test-camera", kFormat, {kFormat}}},
-        base::BindLambdaForTesting([this](ReadyResult result, std::string id) {
-          if (result.has_value()) {
-            EXPECT_EQ("test-camera", id);
-          }
-          ++ready_count_;
-          ready_ = std::move(result);
-        }));
+    DeviceRequestInfo info;
+    info.origin = info.embedding_origin = "https://example.test";
+    info.main_frame = true;
+    return std::move(
+        requests_
+            .Request(document_, std::move(info),
+                     {{}, {{{}, "test-camera", kFormat, {kFormat}}}},
+                     base::BindLambdaForTesting(
+                         [this](base::expected<DeviceRequests::Granted,
+                                               CaptureStartFailure> result) {
+                           ++ready_count_;
+                           if (!result.has_value()) {
+                             ready_ = base::unexpected(result.error());
+                             return;
+                           }
+                           EXPECT_EQ("test-camera", result->camera_id);
+                           EXPECT_TRUE(result->microphone.is_empty());
+                           ready_ = result->camera;
+                         }))
+            .camera);
   }
 
   void VerifyCancelled(CaptureEndReason reason) {
@@ -151,6 +173,7 @@ class CameraBrokerTest : public testing::Test {
       std::make_shared<CaptureViewOwner>(kOwner.view, referee_);
   const CaptureViewOwner::Document document_ = owner_->OpenDocument();
   std::shared_ptr<TestProvider> provider_ = std::make_shared<TestProvider>();
+  DeviceRequests requests_{owner_};
   raw_ptr<TestTransport> transport_;
   std::unique_ptr<CameraBroker> broker_;
   CameraBroker::Endpoint endpoint_;
@@ -162,9 +185,9 @@ TEST_F(CameraBrokerTest, ConsentReuseOpensAFreshPrivateEndpoint) {
   auto release = Request();
   task_environment_.RunUntilIdle();
   ASSERT_TRUE(provider_->consent);
-  EXPECT_FALSE(provider_->consent->Allow("outside-selection"));
-  ASSERT_TRUE(provider_->consent->Allow("test-camera"));
-  EXPECT_FALSE(provider_->consent->Allow("test-camera"));
+  EXPECT_FALSE(provider_->consent->Allow({"", "outside-selection"}));
+  ASSERT_TRUE(provider_->consent->Allow({"", "test-camera"}));
+  EXPECT_FALSE(provider_->consent->Allow({"", "test-camera"}));
   task_environment_.RunUntilIdle();
   EXPECT_EQ((std::vector<std::string>{"request", "request-ended", "start"}),
             provider_->events);
@@ -191,7 +214,7 @@ TEST_F(CameraBrokerTest, PageAbortCancelsUnansweredConsent) {
   task_environment_.RunUntilIdle();
   ASSERT_TRUE(provider_->consent);
   release.RunAndReset(CaptureStopReason::kTrackStopped);
-  EXPECT_FALSE(provider_->consent->Allow("test-camera"));
+  EXPECT_FALSE(provider_->consent->Allow({"", "test-camera"}));
   task_environment_.RunUntilIdle();
   EXPECT_EQ(std::vector{CaptureRequestOutcome::kCancelled},
             provider_->request_outcomes);
@@ -209,7 +232,7 @@ TEST_F(CameraBrokerTest, TeardownWithoutPageReasonCancelsConsentAsDocumentEnd) {
     task_environment_.RunUntilIdle();
     ASSERT_TRUE(provider_->consent);
   }
-  EXPECT_FALSE(provider_->consent->Allow("test-camera"));
+  EXPECT_FALSE(provider_->consent->Allow({"", "test-camera"}));
   task_environment_.RunUntilIdle();
   EXPECT_EQ(std::vector{CaptureRequestOutcome::kCancelled},
             provider_->request_outcomes);
@@ -383,7 +406,7 @@ TEST_F(CameraBrokerTest, TeardownWithoutPageReasonEndsLiveStreamOnce) {
   {
     auto release = Request();
     task_environment_.RunUntilIdle();
-    ASSERT_TRUE(provider_->consent && provider_->consent->Allow("test-camera"));
+    ASSERT_TRUE(provider_->consent && provider_->consent->Allow({"", "test-camera"}));
     task_environment_.RunUntilIdle();
     ASSERT_TRUE(provider_->reply && provider_->reply->Started(kFormat, 2));
     task_environment_.RunUntilIdle();
@@ -402,7 +425,7 @@ TEST_F(CameraBrokerTest, TeardownWithoutPageReasonEndsLiveStreamOnce) {
 TEST_F(CameraBrokerTest, RendererTeardownBeforeDocumentRetirement) {
   auto release = Request();
   task_environment_.RunUntilIdle();
-  ASSERT_TRUE(provider_->consent && provider_->consent->Allow("test-camera"));
+  ASSERT_TRUE(provider_->consent && provider_->consent->Allow({"", "test-camera"}));
   task_environment_.RunUntilIdle();
   ASSERT_TRUE(provider_->reply && provider_->reply->Started(kFormat, 2));
   task_environment_.RunUntilIdle();

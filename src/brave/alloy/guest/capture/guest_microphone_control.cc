@@ -10,26 +10,6 @@
 namespace alloy::capture {
 
 // A microphone request carries the camera request's fields.
-bool PackMicrophoneRequest(const MicrophoneRequestInfo& info,
-                           std::string* payload) {
-  return PackCameraRequest({info.owner, info.origin, info.embedding_origin,
-                            info.main_frame, info.user_gesture,
-                            info.candidates},
-                           payload);
-}
-
-std::optional<MicrophoneRequestInfo> UnpackMicrophoneRequest(
-    const std::string& payload) {
-  auto request = UnpackCameraRequest(payload);
-  if (!request) {
-    return std::nullopt;
-  }
-  return MicrophoneRequestInfo{request->owner, std::move(request->origin),
-                               std::move(request->embedding_origin),
-                               request->main_frame, request->user_gesture,
-                               std::move(request->candidates)};
-}
-
 bool PackMicrophoneStart(const MicrophoneStreamInfo& info,
                          std::string* payload) {
   return !info.device.empty() &&

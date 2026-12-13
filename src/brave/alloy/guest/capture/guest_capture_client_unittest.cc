@@ -25,11 +25,11 @@ constexpr Owner kWrong{2, 3, 4, 6};
 
 class Provider final : public MicrophoneProvider {
  public:
-  void OnCaptureRequest(const MicrophoneRequestInfo& info,
+  void OnCaptureRequest(const DeviceRequestInfo& info,
                         std::shared_ptr<DeviceConsent> value) override {
     EXPECT_EQ(kOwner, info.owner);
     EXPECT_EQ("https://example.test", info.origin);
-    EXPECT_EQ(std::vector<std::string>{"tone"}, info.candidates);
+    EXPECT_EQ(std::vector<std::string>{"tone"}, info.microphones);
     events.push_back("request");
     consent = std::move(value);
   }
@@ -178,20 +178,32 @@ class GuestMicrophoneClientTest : public testing::Test {
 TEST_F(GuestMicrophoneClientTest, ClockCatalogAndRingPrecedeSamples) {
   Bind();
   std::string request;
-  ASSERT_TRUE(PackMicrophoneRequest(
-      {kOwner, "https://example.test", "", true, true, {"tone"}}, &request));
-  sink->Event(kOuter, kMicrophoneRequest, std::move(request));
+  DeviceRequestInfo info;
+  info.owner = kOwner;
+  info.origin = "https://example.test";
+  info.main_frame = info.user_gesture = true;
+  info.microphones = {"tone"};
+  ASSERT_TRUE(PackDeviceRequest(info, &request));
+  sink->Event(kOuter, kDeviceRequest, std::move(request));
   tasks.RunUntilIdle();
   ASSERT_TRUE(provider->consent);
-  EXPECT_FALSE(provider->consent->Allow("other"));
-  EXPECT_TRUE(std::exchange(provider->consent, nullptr)->Allow("tone"));
+  EXPECT_FALSE(provider->consent->Allow({"other", ""}));
+  EXPECT_TRUE(std::exchange(provider->consent, nullptr)->Allow({"tone", ""}));
   tasks.RunUntilIdle();
   ASSERT_EQ(3u, calls.size());
-  EXPECT_EQ(kMicrophoneConsent, calls.back().operation);
-  const auto consent = UnpackCameraConsent(calls.back().payload);
+  EXPECT_EQ(kDeviceConsent, calls.back().operation);
+  const auto consent = UnpackDeviceConsent(calls.back().payload);
   ASSERT_TRUE(consent);
   EXPECT_EQ(kOwner, consent->first);
-  EXPECT_EQ("tone", consent->second);
+  EXPECT_EQ((DeviceSelection{"tone", ""}), consent->second);
+  // The guest ends the admitted request once, before the stream starts.
+  std::string ended;
+  ASSERT_TRUE(PackCameraRequestEnd(
+      {kOwner, CaptureRequestOutcome::kAdmitted, CaptureEndReason::kDocumentEnded},
+      &ended));
+  sink->Event(kOuter, kDeviceRequestEnded, ended);
+  sink->Event(kOuter, kDeviceRequestEnded, ended);
+  tasks.RunUntilIdle();
   ASSERT_NO_FATAL_FAILURE(StartMicrophone());
   EXPECT_EQ(AudioWriteResult::kInvalid, Write(1));  // Before Started.
   // Clarification 4: the device's channel count.
@@ -224,7 +236,28 @@ TEST_F(GuestMicrophoneClientTest, ClockCatalogAndRingPrecedeSamples) {
   EXPECT_EQ(AudioWriteResult::kEnded, Write(4));
   sink->Retire();
   tasks.RunUntilIdle();
-  EXPECT_EQ((std::vector<std::string>{"request", "start", "end", "unbound"}),
+  EXPECT_EQ((std::vector<std::string>{"request", "request-ended", "start", "end",
+                                      "unbound"}),
+            provider->events);
+}
+
+// v3 section 3, row 4: an answered request still ends exactly once, also
+// when the guest goes away before ending it.
+TEST_F(GuestMicrophoneClientTest, AnsweredRequestEndsOnceOnDisconnect) {
+  Bind();
+  DeviceRequestInfo info;
+  info.owner = kOwner;
+  info.origin = "https://example.test";
+  info.microphones = {"tone"};
+  std::string request;
+  ASSERT_TRUE(PackDeviceRequest(info, &request));
+  sink->Event(kOuter, kDeviceRequest, std::move(request));
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(std::exchange(provider->consent, nullptr)->Allow({"tone", ""}));
+  tasks.RunUntilIdle();
+  sink->Retire();
+  tasks.RunUntilIdle();
+  EXPECT_EQ((std::vector<std::string>{"request", "request-ended", "unbound"}),
             provider->events);
 }
 
@@ -296,7 +329,7 @@ TEST_F(GuestMicrophoneClientTest, StartFailureIsSentAsAFail) {
 
 class CameraProviderFake final : public CameraProvider {
  public:
-  void OnCaptureRequest(const CameraRequestInfo& info,
+  void OnCaptureRequest(const DeviceRequestInfo& info,
                         std::shared_ptr<DeviceConsent> value) override {
     events.push_back("request");
     consent = std::move(value);
@@ -325,6 +358,16 @@ class CameraProviderFake final : public CameraProvider {
 };
 
 const VideoStreamFormat kCameraFormat{{16, 8, VideoPixelFormat::kNv12}, 10.0f};
+
+DeviceRequestInfo CameraRequest(Owner owner) {
+  DeviceRequestInfo info;
+  info.owner = owner;
+  info.origin = "o";
+  info.embedding_origin = "e";
+  info.main_frame = info.user_gesture = true;
+  info.cameras = {"cam"};
+  return info;
+}
 
 class GuestCameraClientTest : public GuestMicrophoneClientTest {
  protected:
@@ -389,17 +432,17 @@ class GuestCameraClientTest : public GuestMicrophoneClientTest {
 TEST_F(GuestCameraClientTest, ConsentAnswerNamesTheExactRequest) {
   BindCamera();
   std::string payload;
-  ASSERT_TRUE(PackCameraRequest({kOwner, "o", "e", true, true, {"cam"}}, &payload));
-  CameraEvent(kCameraRequest, payload);
+  ASSERT_TRUE(PackDeviceRequest(CameraRequest(kOwner), &payload));
+  CameraEvent(kDeviceRequest, payload);
   ASSERT_TRUE(camera->consent);
-  EXPECT_FALSE(camera->consent->Allow("other"));
-  ASSERT_TRUE(camera->consent->Allow("cam"));
+  EXPECT_FALSE(camera->consent->Allow({"", "other"}));
+  ASSERT_TRUE(camera->consent->Allow({"", "cam"}));
   tasks.RunUntilIdle();
-  EXPECT_EQ(kCameraConsent, calls.back().operation);
-  const auto answer = UnpackCameraConsent(calls.back().payload);
+  EXPECT_EQ(kDeviceConsent, calls.back().operation);
+  const auto answer = UnpackDeviceConsent(calls.back().payload);
   ASSERT_TRUE(answer);
   EXPECT_EQ(kOwner, answer->first);
-  EXPECT_EQ("cam", answer->second);
+  EXPECT_EQ((DeviceSelection{"", "cam"}), answer->second);
 }
 
 TEST_F(GuestCameraClientTest, FramesCarrySealedSlotsAndExactCreditsReturn) {
@@ -465,9 +508,8 @@ TEST_F(GuestCameraClientTest, DisconnectEndsRequestsAndStreamsThenUnbinds) {
   BindCamera();
   StartCamera();
   std::string payload;
-  ASSERT_TRUE(PackCameraRequest({{2, 3, 9, 9}, "o", "e", true, true, {"cam"}},
-                                &payload));
-  CameraEvent(kCameraRequest, payload);
+  ASSERT_TRUE(PackDeviceRequest(CameraRequest({2, 3, 9, 9}), &payload));
+  CameraEvent(kDeviceRequest, payload);
   sink->Retire();
   tasks.RunUntilIdle();
   EXPECT_EQ(std::vector{CaptureEndReason::kDisconnected}, camera->request_ends);
@@ -475,7 +517,7 @@ TEST_F(GuestCameraClientTest, DisconnectEndsRequestsAndStreamsThenUnbinds) {
   EXPECT_EQ((std::vector<std::string>{"start", "request", "request-ended", "end",
                                       "unbound"}),
             camera->events);
-  EXPECT_FALSE(camera->consent->Allow("cam"));  // Cancelled, never answered.
+  EXPECT_FALSE(camera->consent->Allow({"", "cam"}));  // Cancelled, never answered.
 }
 
 class DisplayProviderFake final : public DisplayProvider {

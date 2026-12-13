@@ -198,8 +198,8 @@ class NativeView final : public CefClient,
       if (capture_provider_) {
         ok = capture_provider_->SetCatalog(*capture_broker_, capture_binding_, payload);
       }
-    } else if (operation == capture::kMicrophoneConsent && capture_provider_) {
-      ok = capture_provider_->Consent(payload);
+    } else if (operation == capture::kDeviceConsent && device_requests_) {
+      ok = device_requests_->Consent(payload);
     } else if (operation == capture::kMicrophoneFail && capture_provider_) {
       ok = capture_provider_->Fail(payload);
     } else if (operation == capture::kMicrophonePacket && capture_provider_ && !closing_) {
@@ -219,8 +219,6 @@ class NativeView final : public CefClient,
       ok = true;
     } else if (operation == capture::kCameraCatalog) {
       ok = BindCamera(payload);
-    } else if (operation == capture::kCameraConsent && camera_) {
-      ok = camera_->Consent(payload);
     } else if (operation == capture::kCameraStarted && camera_ && !closing_) {
       ok = camera_->Started(payload);
     } else if (operation == capture::kCameraFail && camera_) {
@@ -647,6 +645,18 @@ class NativeView final : public CefClient,
     emit_({Message::kExtensionEvent, {}, 0, owner_, std::move(packed)});
     return true;
   }
+  // The microphone and camera hosts share one request forwarder: a request
+  // that combines kinds is asked of the app once.
+  std::shared_ptr<capture::GuestDeviceRequests> DeviceRequestForwarder() {
+    if (!device_requests_) {
+      auto weak = weak_.GetWeakPtr();
+      device_requests_ = std::make_shared<capture::GuestDeviceRequests>(
+          [weak](std::string op, std::string value) {
+            return weak && weak->CaptureEvent(std::move(op), std::move(value));
+          });
+    }
+    return device_requests_;
+  }
   // One app microphone binding per view. Packets, the app's End() and late
   // failures reach the view's broker by stream ID.
   void BindMicrophone() {
@@ -674,7 +684,7 @@ class NativeView final : public CefClient,
         [weak](std::string op, std::string value) {
           return weak && weak->CaptureEvent(std::move(op), std::move(value));
         },
-        std::move(sinks));
+        std::move(sinks), DeviceRequestForwarder());
     capture_binding_ = capture_broker_->Bind(capture_provider_);
   }
   // One app camera binding per view, on the same capture owner and referee
@@ -703,7 +713,8 @@ class NativeView final : public CefClient,
         [weak](uint64_t stream, bool muted) {
           return weak && weak->web_contents() &&
                  content::SetAlloyCameraMuted(*weak->web_contents(), stream, muted);
-        });
+        },
+        DeviceRequestForwarder());
     if (!content::BindAlloyGuestCamera(*web_contents(), host, std::move(*catalog))) {
       return false;
     }
@@ -862,6 +873,7 @@ class NativeView final : public CefClient,
   capture::MicrophoneBroker::Binding capture_binding_;
   std::shared_ptr<capture::GuestMicrophoneHost> capture_provider_;
   std::shared_ptr<capture::GuestCameraHost> camera_;
+  std::shared_ptr<capture::GuestDeviceRequests> device_requests_;
   std::shared_ptr<capture::GuestDisplayHost> display_;
   std::unique_ptr<accessibility::Connector> accessibility_;
   media::Host media_;

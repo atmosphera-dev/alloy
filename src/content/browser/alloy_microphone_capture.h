@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "base/memory/weak_ptr.h"
+#include "brave/alloy/guest/capture/device_requests.h"
 #include "brave/alloy/guest/capture/microphone_broker.h"
 #include "content/common/content_export.h"
 #include "content/public/browser/weak_document_ptr.h"
@@ -29,6 +30,18 @@ GetAlloyCaptureDocumentID(RenderFrameHost& frame);
 // in the exact WebContents, never in its context, process, or outer view.
 CONTENT_EXPORT scoped_refptr<alloy::capture::MicrophoneBroker>
 GetOrCreateAlloyMicrophoneBroker(WebContents& view);
+
+// The view's microphone and camera request phase.
+CONTENT_EXPORT alloy::capture::DeviceRequests* GetOrCreateAlloyDeviceRequests(
+    WebContents& view);
+
+// The page's microphone and/or camera request from |frame|'s live document
+// (v3 section 3). |ready| reports the published streams or the page's error.
+CONTENT_EXPORT alloy::capture::DeviceRequests::Releases RequestAlloyDevices(
+    RenderFrameHost& frame,
+    const MediaStreamRequest& request,
+    alloy::capture::DeviceRequests::Candidates candidates,
+    alloy::capture::DeviceRequests::Ready ready);
 
 // The native guest view installs its shared referee before admitting a page.
 CONTENT_EXPORT scoped_refptr<alloy::capture::MicrophoneBroker>
@@ -69,12 +82,6 @@ class CONTENT_EXPORT AlloyMicrophoneAdmission {
   std::vector<alloy::capture::MicrophoneBroker::Entry> Catalog() const;
   blink::WebMediaDeviceInfoArray Enumerate() const;
   bool HasConsent(const std::string& id) const;
-  // |candidates| are catalog IDs, the page's choice first. The release
-  // covers the pending request and then the admitted stream.
-  alloy::capture::CaptureRelease Request(
-      const MediaStreamRequest& request,
-      std::vector<std::string> candidates,
-      alloy::capture::MicrophoneBroker::Ready ready) const;
 
  private:
   WeakDocumentPtr document_;

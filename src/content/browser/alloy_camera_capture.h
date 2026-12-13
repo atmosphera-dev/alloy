@@ -74,10 +74,10 @@ class CONTENT_EXPORT AlloyCameraAdmission {
   RenderFrameHost* GetLiveFrame() const;
   std::vector<alloy::capture::CameraCatalogEntry> Catalog() const;
   blink::WebMediaDeviceInfoArray Enumerate() const;
-  alloy::capture::CaptureRelease Request(
-      const MediaStreamRequest& request,
-      base::span<const alloy::capture::CameraCandidate> selection,
-      alloy::capture::CameraBroker::RequestReady ready) const;
+  // The request phase's camera candidates for Chromium's resolved selection:
+  // each with its selected format and the device's advertised formats.
+  std::vector<alloy::capture::CameraStreamInfo> StreamCandidates(
+      base::span<const alloy::capture::CameraCandidate> selection) const;
 
  private:
   const WeakDocumentPtr document_;

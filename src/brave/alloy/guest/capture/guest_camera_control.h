@@ -16,14 +16,11 @@ namespace alloy::capture {
 
 // App -> guest calls.
 inline constexpr char kCameraCatalog[] = "camera-catalog";
-inline constexpr char kCameraConsent[] = "camera-consent";
 inline constexpr char kCameraStarted[] = "camera-started";
 inline constexpr char kCameraFail[] = "camera-fail";
 inline constexpr char kCameraMute[] = "camera-mute";
 // Frames use guest::kCameraFrameOperation, paired with one sealed slot FD.
 // Guest -> app events.
-inline constexpr char kCameraRequest[] = "camera-request";
-inline constexpr char kCameraRequestEnded[] = "camera-request-ended";
 inline constexpr char kCameraStart[] = "camera-start";
 inline constexpr char kCameraEnd[] = "camera-end";
 inline constexpr char kCameraUnbound[] = "camera-unbound";
@@ -33,13 +30,17 @@ bool PackCameraCatalog(const std::vector<CameraCatalogEntry>& catalog,
 std::optional<std::vector<CameraCatalogEntry>> UnpackCameraCatalog(
     const std::string& payload);
 
-bool PackCameraRequest(const CameraRequestInfo& info, std::string* payload);
-std::optional<CameraRequestInfo> UnpackCameraRequest(const std::string& payload);
+// The device request phase (microphone and/or camera; DeviceRequests): the
+// request, the app's consent and the request's end use kDeviceRequest,
+// kDeviceConsent and kDeviceRequestEnded.
+bool PackDeviceRequest(const DeviceRequestInfo& info, std::string* payload);
+std::optional<DeviceRequestInfo> UnpackDeviceRequest(const std::string& payload);
 
 // An empty device denies.
-bool PackCameraConsent(guest::Owner owner, const std::string& device,
+// The app's answer: one device per requested kind, or none (a denial).
+bool PackDeviceConsent(guest::Owner owner, const DeviceSelection& selection,
                        std::string* payload);
-std::optional<std::pair<guest::Owner, std::string>> UnpackCameraConsent(
+std::optional<std::pair<guest::Owner, DeviceSelection>> UnpackDeviceConsent(
     const std::string& payload);
 
 struct CameraRequestEnd {

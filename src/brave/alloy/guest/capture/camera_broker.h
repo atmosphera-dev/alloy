@@ -32,23 +32,10 @@ struct CameraStreamInfo {
   uint64_t request_id = 0;
 };
 
-struct CameraRequestInfo {
-  guest::Owner owner;
-  std::string origin;
-  std::string embedding_origin;
-  bool main_frame;
-  bool user_gesture;
-  std::vector<std::string> candidates;
-};
-
-class CameraProvider {
+// Requests go through the view's DeviceRequests.
+class CameraProvider : public virtual DeviceRequestProvider {
  public:
-  virtual ~CameraProvider() = default;
-  virtual void OnCaptureRequest(const CameraRequestInfo& info,
-                                std::shared_ptr<DeviceConsent> consent) = 0;
-  virtual void OnCaptureRequestEnded(uint64_t request_id,
-                                     CaptureRequestOutcome outcome,
-                                     CaptureEndReason cancel_reason) = 0;
+  ~CameraProvider() override = default;
   virtual void OnStreamStart(const CameraStreamInfo& info,
                              scoped_refptr<VideoStreamStart> reply) = 0;
   virtual void OnStreamEnded(uint64_t stream_id, CaptureEndReason reason) = 0;
@@ -68,16 +55,12 @@ class CameraTransport {
   virtual void Revoke(Endpoint endpoint) = 0;
 };
 
-// The stream half of one camera binding. The view admits a request before
-// handing its exact owner to Start. Only the Ready callback can publish the
-// endpoint to Chromium; Start's return value is for browser-side retirement.
+// The grant and stream half of one camera binding. Requests are the view's
+// DeviceRequests; a stream is reported live once the provider started it and
+// the transport registered it.
 class CameraBroker {
  public:
   using Endpoint = CameraTransport::Endpoint;
-  using Ready = base::OnceCallback<
-      void(base::expected<Endpoint, CaptureStartFailure>)>;
-  using RequestReady = base::OnceCallback<void(
-      base::expected<Endpoint, CaptureStartFailure>, std::string)>;
 
   CameraBroker(std::shared_ptr<CameraProvider> provider,
                std::unique_ptr<CameraTransport> transport,
@@ -90,34 +73,34 @@ class CameraBroker {
   void RevokeGrants(CaptureViewOwner::Document document);
   void RemoveDevice(const std::string& device);
 
-  CaptureRelease Request(CaptureViewOwner::Document document,
-                                    CameraRequestInfo info,
-                                    std::vector<CameraStreamInfo> candidates,
-                                    RequestReady ready);
-
-  Endpoint Start(CaptureViewOwner::Document document,
-                 CameraStreamInfo info, Ready ready);
+  // The bound provider, or null once unbound.
+  std::shared_ptr<DeviceRequestProvider> request_provider() const;
+  // Starts one stream on a granted device; an empty endpoint when refused.
+  Endpoint StartRequested(CaptureViewOwner::Document document,
+                          CameraStreamInfo info,
+                          CaptureStreamObserver observer);
   void PageStop(Endpoint endpoint,
                 CaptureStopReason reason = CaptureStopReason::kUnspecified);
   void Retire(Endpoint endpoint, CaptureEndReason reason);
+  // Ends a stream with |reason|; a pending start fails with |failure|.
+  void End(Endpoint endpoint,
+           CaptureEndReason reason,
+           CaptureStartFailure failure = CaptureStartFailure::kError);
   void Unbind(CaptureEndReason reason = CaptureEndReason::kUnbound);
   void DeviceError(Endpoint endpoint);
+  // Runs as the provider unbinds or the view closes, before OnUnbound.
+  base::CallbackListSubscription ObserveUnbind(
+      base::RepeatingCallback<void(CaptureEndReason)> callback);
+  base::WeakPtr<CameraBroker> GetWeakPtr() {
+    return weak_factory_.GetWeakPtr();
+  }
 
  private:
-  struct RequestState {
-    guest::Owner owner;
-    guest::ViewReferee::Ticket ticket;
-    std::weak_ptr<DeviceConsent> consent;
-    std::vector<CameraStreamInfo> candidates;
-    RequestReady ready;
-    CaptureRequestOutcome outcome = CaptureRequestOutcome::kCancelled;
-    CaptureEndReason cancel_reason = CaptureEndReason::kDocumentEnded;
-  };
   enum class Stage { kPending, kRegistering, kLive };
   struct Stream {
     CameraStreamInfo info;
     scoped_refptr<VideoStreamStart> reply;
-    Ready ready;
+    CaptureStreamObserver observer;
     guest::ViewReferee::Ticket ticket;
     Stage stage = Stage::kPending;
     CaptureEndReason end_reason = CaptureEndReason::kDocumentEnded;
@@ -125,15 +108,7 @@ class CameraBroker {
   };
 
   void OnStartAnswer(Endpoint endpoint, VideoStreamStart::Result result);
-  void OnConsent(Endpoint endpoint, std::optional<std::string> id);
-  void OnRequestEnded(Endpoint endpoint);
-  void StartEndpoint(Endpoint endpoint,
-                     CaptureViewOwner::Document document,
-                     CameraStreamInfo info, Ready ready);
   void OnRegistered(Endpoint endpoint, bool registered);
-  void End(Endpoint endpoint,
-           CaptureEndReason reason,
-           CaptureStartFailure failure = CaptureStartFailure::kError);
   void OnTicketEnded(Endpoint endpoint);
   void ForgetDocument(CaptureViewOwner::Document document);
   void RetireMatchingStreams(
@@ -145,8 +120,8 @@ class CameraBroker {
   const std::unique_ptr<CameraTransport> transport_;
   const std::shared_ptr<CaptureViewOwner> owner_;
   std::map<CaptureViewOwner::Document, std::set<std::string>> grants_;
-  std::map<Endpoint, RequestState> requests_;
   std::map<Endpoint, Stream> streams_;
+  base::RepeatingCallbackList<void(CaptureEndReason)> unbinding_;
   SEQUENCE_CHECKER(sequence_checker_);
   base::CallbackListSubscription document_retirement_;
   base::CallbackListSubscription view_closed_;

@@ -39,6 +39,12 @@ inline std::optional<guest::Owner> UnpackCaptureControl(
   return owner;
 }
 
+// The microphone and camera request phase (DeviceRequests), guest -> app:
+// the request and its end; app -> guest: the app's consent.
+inline constexpr char kDeviceRequest[] = "device-request";
+inline constexpr char kDeviceRequestEnded[] = "device-request-ended";
+inline constexpr char kDeviceConsent[] = "device-consent";
+
 // Endings name an inner capture owner the page may already have replaced;
 // the app side delivers them even after the outer view owner changed.
 bool IsCaptureEndEvent(std::string_view operation);

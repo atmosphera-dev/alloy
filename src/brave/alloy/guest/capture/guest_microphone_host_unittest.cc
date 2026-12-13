@@ -12,6 +12,7 @@
 #include "base/functional/bind.h"
 #include "base/test/bind.h"
 #include "base/test/task_environment.h"
+#include "brave/alloy/guest/capture/device_requests.h"
 #include "brave/alloy/guest/capture/guest_camera_control.h"
 #include "brave/alloy/guest/capture/guest_display_control.h"
 #include "brave/alloy/guest/capture/guest_microphone_control.h"
@@ -79,14 +80,12 @@ class GuestMicrophoneHostTest : public testing::Test {
     sinks.terminal = [referee = referee](const Terminal& record) {
       referee->ReceiveCaptureTerminal(record);
     };
-    host = std::make_shared<GuestMicrophoneHost>(
-        std::make_shared<guest::media::SessionClock>(
-            base::TimeTicks() + base::Microseconds(2000)),
-        [this](std::string op, std::string payload) {
-          if (op == kMicrophoneRequest) {
-            const auto info = UnpackMicrophoneRequest(payload);
+    const GuestMicrophoneHost::Event event = [this](std::string op,
+                                                    std::string payload) {
+          if (op == kDeviceRequest) {
+            const auto info = UnpackDeviceRequest(payload);
             if (!info) return false;
-            EXPECT_EQ(std::vector<std::string>{"mic"}, info->candidates);
+            EXPECT_EQ(std::vector<std::string>{"mic"}, info->microphones);
             request = info->owner;
           } else if (op == kMicrophoneStart) {
             const auto info = UnpackMicrophoneStart(payload);
@@ -94,13 +93,19 @@ class GuestMicrophoneHostTest : public testing::Test {
             EXPECT_EQ("mic", info->device);
             EXPECT_EQ(1, info->channels);
             owner = info->owner;
-          } else if (op == kMicrophoneEnd || op == kMicrophoneRequestEnded) {
+          } else if (op == kMicrophoneEnd || op == kDeviceRequestEnded) {
             ++attempted_ends;
             if (!control_connected) return false;
           }
           return true;
-        },
-        std::move(sinks));
+        };
+    forwarder = std::make_shared<GuestDeviceRequests>(event);
+    host = std::make_shared<GuestMicrophoneHost>(
+        std::make_shared<guest::media::SessionClock>(
+            base::TimeTicks() + base::Microseconds(2000)),
+        event, std::move(sinks), forwarder);
+    requests = std::make_unique<DeviceRequests>(view_owner);
+    requests->SetMicrophone(broker->GetWeakPtr());
     binding = broker->Bind(host);
     document = view_owner->OpenDocument();
     std::string devices, catalog;
@@ -116,24 +121,29 @@ class GuestMicrophoneHostTest : public testing::Test {
   }
 
   void Request() {
-    MicrophoneRequestInfo info;
+    DeviceRequestInfo info;
     info.origin = "https://example.test";
-    info.candidates = {catalog_id};
-    release = broker->Request(
-        document, std::move(info),
-        base::BindLambdaForTesting(
-            [this](base::expected<Endpoint, CaptureStartFailure> result,
-                   std::string) {
-              EXPECT_FALSE(ready);
-              ready = result;
-            }));
+    release = std::move(
+        requests
+            ->Request(document, std::move(info), {{catalog_id}, {}},
+                     base::BindLambdaForTesting(
+                         [this](base::expected<DeviceRequests::Granted,
+                                               CaptureStartFailure> result) {
+                           EXPECT_FALSE(ready);
+                           if (result.has_value()) {
+                             ready = result->microphone;
+                           } else {
+                             ready = base::unexpected(result.error());
+                           }
+                         }))
+            .microphone);
     tasks.RunUntilIdle();
   }
 
   bool Consent(guest::Owner answered, std::string device = "mic") {
     std::string consent;
-    const bool ok = PackCameraConsent(answered, device, &consent) &&
-                    host->Consent(consent);
+    const bool ok = PackDeviceConsent(answered, {device, ""}, &consent) &&
+                    forwarder->Consent(consent);
     tasks.RunUntilIdle();
     return ok;
   }
@@ -176,6 +186,8 @@ class GuestMicrophoneHostTest : public testing::Test {
   raw_ptr<Utility> utility;
   std::shared_ptr<GuestMicrophoneHost> host;
   scoped_refptr<MicrophoneBroker> broker;
+  std::shared_ptr<GuestDeviceRequests> forwarder;
+  std::unique_ptr<DeviceRequests> requests;
   MicrophoneBroker::Binding binding;
   MicrophoneBroker::Document document;
   std::string catalog_id;

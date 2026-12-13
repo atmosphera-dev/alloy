@@ -3,6 +3,8 @@
 #ifndef BRAVE_ALLOY_GUEST_CAPTURE_CAPTURE_OUTCOMES_H_
 #define BRAVE_ALLOY_GUEST_CAPTURE_CAPTURE_OUTCOMES_H_
 
+#include "base/functional/callback.h"
+#include "base/unguessable_token.h"
 #include "brave/alloy/guest/capture/capture_release.h"
 
 namespace alloy::capture {
@@ -27,6 +29,14 @@ enum class CaptureRequestOutcome { kAdmitted, kDenied, kCancelled, kFailed };
 
 // Why a provider refused a start (v3 section 4, row 2).
 enum class CaptureStartFailure { kBusy, kNotFound, kNotAllowed, kError };
+
+// How a kind broker reports one stream of a request to the request phase:
+// |live| once the page may get the stream, then |ended| exactly once, in a
+// later task, when it retires (whether or not it was live).
+struct CaptureStreamObserver {
+  base::OnceCallback<void(base::UnguessableToken)> live;
+  base::OnceCallback<void(CaptureEndReason, CaptureStartFailure)> ended;
+};
 
 // How a renderer-side stop ends a capture stream. Without a page reason the
 // renderer side went away (crash, kill, lost pipe), so its document ended.

@@ -42,7 +42,7 @@ using alloy::capture::AudioWriteResult;
 using alloy::capture::CaptureEndReason;
 using alloy::capture::CaptureRequestOutcome;
 using alloy::capture::DeviceConsent;
-using alloy::capture::MicrophoneRequestInfo;
+using alloy::capture::DeviceRequestInfo;
 using alloy::capture::MicrophoneStreamInfo;
 using alloy::capture::kMicrophonePacketFrames;
 using alloy::capture::kMicrophoneSampleRate;
@@ -102,10 +102,12 @@ class NumberedToneProvider final : public alloy::capture::MicrophoneProvider {
 
   void SetWriter(Writer writer) { writer_ = std::move(writer); }
 
-  void OnCaptureRequest(const MicrophoneRequestInfo& info,
+  void OnCaptureRequest(const DeviceRequestInfo& info,
                         std::shared_ptr<DeviceConsent> consent) override {
     if (allow_) {
-      CHECK(consent->Allow(kDevice));
+      // A request that also asks for a camera gets the first one offered.
+      CHECK(consent->Allow(
+          {kDevice, info.cameras.empty() ? std::string() : info.cameras.front()}));
     } else {
       consent->Deny();
     }

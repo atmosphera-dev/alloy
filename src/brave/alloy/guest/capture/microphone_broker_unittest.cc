@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/capture/microphone_broker.h"
 
+#include "brave/alloy/guest/capture/device_requests.h"
+
 #include <map>
 #include <optional>
 #include <string>
@@ -22,10 +24,11 @@ using ReadyResult = base::expected<Endpoint, CaptureStartFailure>;
 
 class Provider final : public MicrophoneProvider {
  public:
-  void OnCaptureRequest(const MicrophoneRequestInfo& info,
+  void OnCaptureRequest(const DeviceRequestInfo& info,
                         std::shared_ptr<DeviceConsent> value) override {
     EXPECT_EQ(info.origin, "https://example.test");
-    EXPECT_EQ(info.candidates, std::vector<std::string>{"mic"});
+    EXPECT_EQ(info.microphones, std::vector<std::string>{"mic"});
+    EXPECT_TRUE(info.cameras.empty());
     events.push_back("request");
     requests.push_back(info.owner);
     consent = std::move(value);
@@ -132,6 +135,7 @@ class MicrophoneBrokerTest : public testing::Test {
     transport = utility.get();
     broker = base::MakeRefCounted<MicrophoneBroker>(view_owner,
                                                     std::move(utility));
+    requests.SetMicrophone(broker->GetWeakPtr());
     document = view_owner->OpenDocument();
   }
 
@@ -149,17 +153,25 @@ class MicrophoneBrokerTest : public testing::Test {
   }
 
   CaptureRelease Request(Document doc, std::optional<ReadyResult>* ready) {
-    MicrophoneRequestInfo info;
+    DeviceRequestInfo info;
     info.origin = "https://example.test";
-    info.candidates = {catalog_id};
-    auto release = broker->Request(
-        doc, std::move(info),
-        base::BindLambdaForTesting([this, ready](ReadyResult result,
-                                                 std::string device) {
-          EXPECT_FALSE(*ready);
-          EXPECT_EQ(result.has_value() ? catalog_id : std::string(), device);
-          ready->emplace(result);
-        }));
+    auto release =
+        std::move(requests
+                      .Request(doc, std::move(info), {{catalog_id}, {}},
+                               base::BindLambdaForTesting(
+                                   [this, ready](base::expected<DeviceRequests::Granted,
+                                                                CaptureStartFailure>
+                                                     result) {
+                                     EXPECT_FALSE(*ready);
+                                     if (!result.has_value()) {
+                                       ready->emplace(base::unexpected(result.error()));
+                                       return;
+                                     }
+                                     EXPECT_EQ(catalog_id, result->microphone_id);
+                                     EXPECT_TRUE(result->camera.is_empty());
+                                     ready->emplace(result->microphone);
+                                   }))
+                      .microphone);
     tasks.RunUntilIdle();
     return release;
   }
@@ -169,7 +181,7 @@ class MicrophoneBrokerTest : public testing::Test {
     std::optional<ReadyResult> ready;
     *release = Request(document, &ready);
     if (provider->consent) {
-      EXPECT_TRUE(std::exchange(provider->consent, nullptr)->Allow("mic"));
+      EXPECT_TRUE(std::exchange(provider->consent, nullptr)->Allow({"mic", ""}));
       tasks.RunUntilIdle();
     }
     EXPECT_TRUE(provider->reply &&
@@ -188,6 +200,7 @@ class MicrophoneBrokerTest : public testing::Test {
   const std::shared_ptr<CaptureViewOwner> view_owner =
       std::make_shared<CaptureViewOwner>(1, referee);
   std::shared_ptr<Provider> provider = std::make_shared<Provider>();
+  DeviceRequests requests{view_owner};
   raw_ptr<Transport> transport;
   Document document = 0;
   MicrophoneBroker::Binding binding;
@@ -424,7 +437,7 @@ TEST_F(MicrophoneBrokerTest, StaleDocumentConsentCannotCrossNavigation) {
   ASSERT_TRUE(stale);
   EXPECT_FALSE(stale->has_value());
   EXPECT_EQ(std::vector{CaptureEndReason::kDocumentEnded}, provider->cancelled);
-  EXPECT_FALSE(std::move(provider->consent)->Allow("mic"));
+  EXPECT_FALSE(std::move(provider->consent)->Allow({"mic", ""}));
   tasks.RunUntilIdle();
   EXPECT_TRUE(transport->registered.empty());
 
@@ -481,7 +494,7 @@ TEST_F(MicrophoneBrokerTest, RevokeWhileRegisteringDoesNotResurrectEndpoint) {
   transport->delay_registration = true;
   std::optional<ReadyResult> ready;
   auto release = Request(document, &ready);
-  EXPECT_TRUE(std::move(provider->consent)->Allow("mic"));
+  EXPECT_TRUE(std::move(provider->consent)->Allow({"mic", ""}));
   tasks.RunUntilIdle();
   EXPECT_TRUE(provider->reply->Started(1, 8));
   tasks.RunUntilIdle();
@@ -528,7 +541,7 @@ TEST_F(MicrophoneBrokerTest, UnbindCancelsPendingRequestBeforeUnbound) {
   EXPECT_EQ(std::vector{CaptureEndReason::kUnbound}, provider->cancelled);
   ASSERT_TRUE(ready);
   EXPECT_FALSE(ready->has_value());
-  EXPECT_FALSE(std::move(provider->consent)->Allow("mic"));
+  EXPECT_FALSE(std::move(provider->consent)->Allow({"mic", ""}));
 }
 
 // Clarification 2: a page abort during a pending request or start.
@@ -542,7 +555,7 @@ TEST_F(MicrophoneBrokerTest, PageAbortEndsRequestOrPendingStart) {
 
   std::optional<ReadyResult> start;
   release = Request(document, &start);
-  EXPECT_TRUE(std::move(provider->consent)->Allow("mic"));
+  EXPECT_TRUE(std::move(provider->consent)->Allow({"mic", ""}));
   tasks.RunUntilIdle();
   ASSERT_TRUE(provider->reply);
   release.RunAndReset(CaptureStopReason::kTrackStopped);
@@ -557,7 +570,7 @@ TEST_F(MicrophoneBrokerTest, StartedKeepsChannelsAndAppliesCapacity) {
   Bind(2);
   std::optional<ReadyResult> ready;
   auto release = Request(document, &ready);
-  EXPECT_TRUE(std::move(provider->consent)->Allow("mic"));
+  EXPECT_TRUE(std::move(provider->consent)->Allow({"mic", ""}));
   tasks.RunUntilIdle();
   EXPECT_EQ(2, provider->started.front().channels);
   EXPECT_FALSE(provider->reply->Started(1, 16));
@@ -580,7 +593,7 @@ TEST_F(MicrophoneBrokerTest, StartFailureReachesThePageAndEndsStartFailed) {
     std::optional<ReadyResult> ready;
     auto release = Request(document, &ready);
     if (provider->consent) {
-      EXPECT_TRUE(std::exchange(provider->consent, nullptr)->Allow("mic"));
+      EXPECT_TRUE(std::exchange(provider->consent, nullptr)->Allow({"mic", ""}));
       tasks.RunUntilIdle();
     }
     EXPECT_TRUE(std::exchange(provider->reply, nullptr)->Fail(failure));
@@ -648,7 +661,7 @@ TEST_F(MicrophoneBrokerTest, SetMutedIsPushedAndMutedWritesAreDropped) {
   transport->delay_registration = true;
   std::optional<ReadyResult> ready;
   auto release = Request(document, &ready);
-  EXPECT_TRUE(std::move(provider->consent)->Allow("mic"));
+  EXPECT_TRUE(std::move(provider->consent)->Allow({"mic", ""}));
   tasks.RunUntilIdle();
   const auto id = StreamId();
   EXPECT_TRUE(broker->SetMuted(id, true));

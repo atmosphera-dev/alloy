@@ -19,7 +19,6 @@ namespace alloy::capture {
 namespace {
 
 constexpr guest::Owner kOwner{2, 3, 4, 4};
-constexpr guest::Owner kOther{2, 3, 5, 5};
 const VideoStreamFormat kFormat{{16, 8, VideoPixelFormat::kNv12}, 10.0f};
 const VideoStreamFormat kOtherFormat{{32, 16, VideoPixelFormat::kNv12}, 10.0f};
 
@@ -38,7 +37,9 @@ class GuestCameraHostTest : public testing::Test {
               [this](uint64_t stream, bool muted) {
                 mutes_.emplace_back(stream, muted);
                 return true;
-              }) {}
+              },
+              std::make_shared<GuestDeviceRequests>(
+                  [](std::string, std::string) { return true; })) {}
 
   void StartStream() {
     auto reply = base::MakeRefCounted<VideoStreamStart>(
@@ -96,62 +97,6 @@ class GuestCameraHostTest : public testing::Test {
   std::unique_ptr<VideoFramePool> pool_;
   GuestCameraHost host_;
 };
-
-TEST_F(GuestCameraHostTest, ForwardsRequestAndExactOwnerConsent) {
-  std::optional<std::optional<std::string>> answer;
-  auto consent = std::make_shared<DeviceConsent>(
-      std::vector<std::string>{"cam"},
-      base::BindLambdaForTesting(
-          [&](std::optional<std::string> id) { answer = std::move(id); }));
-  host_.OnCaptureRequest({kOwner, "https://a.test", "https://a.test", true,
-                          false, {"cam"}},
-                         consent);
-  consent.reset();
-  ASSERT_EQ(1u, events_.size());
-  EXPECT_EQ(kCameraRequest, events_[0].first);
-  const auto request = UnpackCameraRequest(events_[0].second);
-  ASSERT_TRUE(request);
-  EXPECT_EQ(kOwner, request->owner);
-  std::string payload;
-  ASSERT_TRUE(PackCameraConsent(kOther, "cam", &payload));
-  EXPECT_FALSE(host_.Consent(payload));
-  EXPECT_FALSE(answer);
-  ASSERT_TRUE(PackCameraConsent(kOwner, "cam", &payload));
-  EXPECT_TRUE(host_.Consent(payload));
-  ASSERT_TRUE(answer);
-  EXPECT_EQ("cam", *answer);
-  EXPECT_FALSE(host_.Consent(payload));
-  // An answered request still ends exactly once, with its outcome.
-  host_.OnCaptureRequestEnded(kOwner.request, CaptureRequestOutcome::kAdmitted,
-                              CaptureEndReason::kDocumentEnded);
-  host_.OnCaptureRequestEnded(kOwner.request, CaptureRequestOutcome::kAdmitted,
-                              CaptureEndReason::kDocumentEnded);
-  ASSERT_EQ(2u, events_.size());
-  EXPECT_EQ(kCameraRequestEnded, events_[1].first);
-  EXPECT_EQ(CaptureRequestOutcome::kAdmitted,
-            UnpackCameraRequestEnd(events_[1].second)->outcome);
-}
-
-TEST_F(GuestCameraHostTest, UnansweredRequestEndsWithItsReason) {
-  std::optional<std::optional<std::string>> answer;
-  host_.OnCaptureRequest(
-      {kOwner, "o", "e", true, false, {"cam"}},
-      std::make_shared<DeviceConsent>(
-          std::vector<std::string>{"cam"},
-          base::BindLambdaForTesting(
-              [&](std::optional<std::string> id) { answer = std::move(id); })));
-  host_.OnCaptureRequestEnded(kOwner.request, CaptureRequestOutcome::kCancelled,
-                              CaptureEndReason::kDocumentEnded);
-  ASSERT_EQ(2u, events_.size());
-  const auto ended = UnpackCameraRequestEnd(events_[1].second);
-  ASSERT_TRUE(ended);
-  EXPECT_EQ(CaptureRequestOutcome::kCancelled, ended->outcome);
-  EXPECT_EQ(CaptureEndReason::kDocumentEnded, ended->reason);
-  EXPECT_FALSE(answer);  // The cancelled consent never answers.
-  std::string payload;
-  ASSERT_TRUE(PackCameraConsent(kOwner, "cam", &payload));
-  EXPECT_FALSE(host_.Consent(payload));
-}
 
 TEST_F(GuestCameraHostTest, DeliversSealedSlotAndReturnsCreditAfterRelease) {
   StartStream();

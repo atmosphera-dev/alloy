@@ -366,6 +366,8 @@ class CameraView final : public WebContentsObserver,
     broker_ = std::make_unique<CameraBroker>(
         std::move(provider), std::move(transport),
         GetOrCreateAlloyCaptureViewOwner(*web_contents()));
+    GetOrCreateAlloyDeviceRequests(*web_contents())
+        ->SetCamera(broker_->GetWeakPtr());
     catalog_ = std::move(catalog);
     return true;
   }
@@ -491,43 +493,18 @@ blink::WebMediaDeviceInfoArray AlloyCameraAdmission::Enumerate() const {
   return devices;
 }
 
-alloy::capture::CaptureRelease AlloyCameraAdmission::Request(
-    const MediaStreamRequest& request,
-    base::span<const alloy::capture::CameraCandidate> selection,
-    CameraBroker::RequestReady ready) const {
-  auto* frame = GetLiveFrame();
-  auto* view = frame ? WebContents::FromRenderFrameHost(frame) : nullptr;
-  auto* state = view && !view->IsBeingDestroyed()
-                    ? CameraView::FromWebContents(view)
-                    : nullptr;
-  if (!state || !state->broker()) {
-    std::move(ready).Run(base::unexpected(CaptureStartFailure::kNotAllowed), {});
-    return {};
-  }
-  CameraBroker::RequestReady checked = base::BindOnce(
-      [](WeakDocumentPtr document, CameraBroker::RequestReady ready,
-         base::expected<CameraBroker::Endpoint, CaptureStartFailure> result,
-         std::string id) {
-        if (!document.AsRenderFrameHostIfValid()) {
-          result = base::unexpected(CaptureStartFailure::kNotAllowed);
-        }
-        std::move(ready).Run(std::move(result), std::move(id));
-      },
-      document_, std::move(ready));
-  alloy::capture::CameraRequestInfo info{
-      {}, request.url_origin.Serialize(),
-      frame->GetMainFrame()->GetLastCommittedOrigin().Serialize(),
-      !frame->GetParent(), request.user_gesture, {}};
+std::vector<CameraStreamInfo> AlloyCameraAdmission::StreamCandidates(
+    base::span<const alloy::capture::CameraCandidate> selection) const {
+  const auto catalog = Catalog();
   std::vector<CameraStreamInfo> candidates;
   for (const auto& candidate : selection) {
-    const auto entry = std::ranges::find(state->catalog(), candidate.id,
-                                         &CameraCatalogEntry::id);
-    CHECK(entry != state->catalog().end());
-    candidates.push_back({{}, entry->id, candidate.format, entry->formats});
-    info.candidates.push_back(entry->id);
+    const auto entry =
+        std::ranges::find(catalog, candidate.id, &CameraCatalogEntry::id);
+    if (entry != catalog.end()) {
+      candidates.push_back({{}, entry->id, candidate.format, entry->formats});
+    }
   }
-  return state->broker()->Request(document_id_, std::move(info),
-                                 std::move(candidates), std::move(checked));
+  return candidates;
 }
 
 }  // namespace content

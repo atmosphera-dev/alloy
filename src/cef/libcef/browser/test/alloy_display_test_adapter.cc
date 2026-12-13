@@ -175,6 +175,10 @@ class NumberedDisplay final : public DisplayProvider {
     if (action == "VERIFY") {
       return Verify();
     }
+    if (action == "SETTLED") {
+      // Every stream has had its ending.
+      return !stream_ && !audio_stream_;
+    }
     if (!stream_ || !ingress_.write) {
       return false;
     }

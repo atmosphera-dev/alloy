@@ -11,6 +11,7 @@
 #include "base/containers/span.h"
 #include "base/files/scoped_file.h"
 #include "base/functional/callback.h"
+#include "brave/alloy/guest/capture/guest_device_requests.h"
 #include "brave/alloy/guest/capture/camera_broker.h"
 #include "brave/alloy/guest/media/session_clock.h"
 
@@ -49,11 +50,13 @@ class GuestCameraHost final : public CameraProvider {
   using MuteSink = std::function<bool(uint64_t, bool)>;
   using Receipt = base::OnceCallback<void(bool, std::string)>;
 
+  // |requests| is the view's request forwarder, shared with its microphone
+  // host.
   GuestCameraHost(std::shared_ptr<const guest::media::SessionClock> clock,
-                  Event event, FrameSink frames, MuteSink mute);
+                  Event event, FrameSink frames, MuteSink mute,
+                  std::shared_ptr<GuestDeviceRequests> requests);
   ~GuestCameraHost() override;
 
-  bool Consent(const std::string& payload);
   bool Started(const std::string& payload);
   bool Fail(const std::string& payload);
   bool Mute(const std::string& payload);
@@ -61,7 +64,7 @@ class GuestCameraHost final : public CameraProvider {
   // or with false for a malformed or unknown frame.
   void Frame(const std::string& payload, base::ScopedFD fd, Receipt receipt);
 
-  void OnCaptureRequest(const CameraRequestInfo& info,
+  void OnCaptureRequest(const DeviceRequestInfo& info,
                         std::shared_ptr<DeviceConsent> consent) override;
   void OnCaptureRequestEnded(uint64_t request_id, CaptureRequestOutcome outcome,
                              CaptureEndReason reason) override;
@@ -71,10 +74,6 @@ class GuestCameraHost final : public CameraProvider {
   void OnUnbound() override;
 
  private:
-  struct Request {
-    guest::Owner owner;
-    std::shared_ptr<DeviceConsent> consent;
-  };
   struct Stream {
     CameraStreamInfo info;
     scoped_refptr<VideoStreamStart> reply;
@@ -88,7 +87,7 @@ class GuestCameraHost final : public CameraProvider {
   const Event event_;
   const FrameSink frames_;
   const MuteSink mute_;
-  std::map<uint64_t, Request> requests_;
+  const std::shared_ptr<GuestDeviceRequests> requests_;
   std::map<uint64_t, Stream> streams_;
 };
 

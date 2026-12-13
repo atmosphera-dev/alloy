@@ -50,9 +50,11 @@ base::span<const uint8_t> SealedFrameMapping::bytes() const {
 
 GuestCameraHost::GuestCameraHost(
     std::shared_ptr<const guest::media::SessionClock> clock, Event event,
-    FrameSink frames, MuteSink mute)
+    FrameSink frames, MuteSink mute,
+    std::shared_ptr<GuestDeviceRequests> requests)
     : clock_(std::move(clock)), event_(std::move(event)),
-      frames_(std::move(frames)), mute_(std::move(mute)) {}
+      frames_(std::move(frames)), mute_(std::move(mute)),
+      requests_(std::move(requests)) {}
 
 GuestCameraHost::~GuestCameraHost() = default;
 
@@ -63,51 +65,15 @@ GuestCameraHost::Stream* GuestCameraHost::Find(const guest::Owner& owner) {
              : nullptr;
 }
 
-void GuestCameraHost::OnCaptureRequest(const CameraRequestInfo& info,
+void GuestCameraHost::OnCaptureRequest(const DeviceRequestInfo& info,
                                        std::shared_ptr<DeviceConsent> consent) {
-  std::string payload;
-  if (!PackCameraRequest(info, &payload) ||
-      !event_(kCameraRequest, std::move(payload))) {
-    consent->Deny();
-    return;
-  }
-  requests_.insert_or_assign(info.owner.request,
-                             Request{info.owner, std::move(consent)});
-}
-
-bool GuestCameraHost::Consent(const std::string& payload) {
-  const auto answer = UnpackCameraConsent(payload);
-  const auto found = answer ? requests_.find(answer->first.request)
-                            : requests_.end();
-  if (found == requests_.end() || found->second.owner != answer->first ||
-      !found->second.consent) {
-    return false;
-  }
-  // Keep the owner: the request still ends exactly once, after its answer.
-  auto consent = std::move(found->second.consent);
-  if (answer->second.empty()) {
-    consent->Deny();
-    return true;
-  }
-  return consent->Allow(answer->second);
+  requests_->Forward(info, std::move(consent));
 }
 
 void GuestCameraHost::OnCaptureRequestEnded(uint64_t request_id,
                                             CaptureRequestOutcome outcome,
                                             CaptureEndReason reason) {
-  const auto found = requests_.find(request_id);
-  if (found == requests_.end()) {
-    return;
-  }
-  const auto owner = found->second.owner;
-  if (found->second.consent) {
-    found->second.consent->Cancel();
-  }
-  requests_.erase(found);
-  std::string payload;
-  if (PackCameraRequestEnd({owner, outcome, reason}, &payload)) {
-    event_(kCameraRequestEnded, std::move(payload));
-  }
+  requests_->Ended(request_id, outcome, reason);
 }
 
 void GuestCameraHost::OnStreamStart(const CameraStreamInfo& info,
@@ -205,12 +171,7 @@ void GuestCameraHost::OnStreamEnded(uint64_t stream_id, CaptureEndReason reason)
 }
 
 void GuestCameraHost::OnUnbound() {
-  for (auto& [id, request] : requests_) {
-    if (request.consent) {
-      request.consent->Cancel();
-    }
-  }
-  requests_.clear();
+  // The view's DeviceRequests ended this kind's requests before this.
   streams_.clear();
   event_(kCameraUnbound, {});
 }

@@ -1357,6 +1357,11 @@
       "patch": "chromium/0212-app-audio-mute.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0213-alloy-device-requests.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

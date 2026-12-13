@@ -114,9 +114,9 @@ std::optional<bool> ParseFlag(const std::string& field) {
 }  // namespace
 
 bool IsCaptureEndEvent(std::string_view operation) {
-  return operation == kMicrophoneEnd || operation == kMicrophoneRequestEnded ||
+  return operation == kDeviceRequestEnded || operation == kMicrophoneEnd ||
          operation == kMicrophoneUnbound || operation == kCameraEnd ||
-         operation == kCameraRequestEnded || operation == kCameraUnbound ||
+         operation == kCameraUnbound ||
          operation == kDisplayEnd || operation == kDisplayRequestEnded ||
          operation == kDisplayUnbound;
 }
@@ -157,45 +157,60 @@ std::optional<std::vector<CameraCatalogEntry>> UnpackCameraCatalog(
   return catalog;
 }
 
-bool PackCameraRequest(const CameraRequestInfo& info, std::string* payload) {
-  std::string candidates;
-  return PackList(info.candidates, &candidates) &&
+bool PackDeviceRequest(const DeviceRequestInfo& info, std::string* payload) {
+  std::string microphones;
+  std::string cameras;
+  return (!info.microphones.empty() || !info.cameras.empty()) &&
+         PackList(info.microphones, &microphones) &&
+         PackList(info.cameras, &cameras) &&
          PackCaptureControl(info.owner,
                             {info.origin, info.embedding_origin,
                              info.main_frame ? "1" : "0",
-                             info.user_gesture ? "1" : "0", candidates},
+                             info.user_gesture ? "1" : "0", microphones,
+                             cameras},
                             payload);
 }
 
-std::optional<CameraRequestInfo> UnpackCameraRequest(const std::string& payload) {
+std::optional<DeviceRequestInfo> UnpackDeviceRequest(const std::string& payload) {
   std::vector<std::string> fields;
-  const auto owner = UnpackCaptureControl(payload, 5, &fields);
+  const auto owner = UnpackCaptureControl(payload, 6, &fields);
   if (!owner) {
     return std::nullopt;
   }
   const auto main_frame = ParseFlag(fields[6]);
   const auto gesture = ParseFlag(fields[7]);
-  auto candidates = UnpackList(fields[8]);
-  if (!main_frame || !gesture || !candidates || candidates->empty()) {
+  auto microphones = UnpackList(fields[8]);
+  auto cameras = UnpackList(fields[9]);
+  if (!main_frame || !gesture || !microphones || !cameras ||
+      (microphones->empty() && cameras->empty())) {
     return std::nullopt;
   }
-  return CameraRequestInfo{*owner, std::move(fields[4]), std::move(fields[5]),
-                           *main_frame, *gesture, std::move(*candidates)};
+  DeviceRequestInfo info;
+  info.owner = *owner;
+  info.origin = std::move(fields[4]);
+  info.embedding_origin = std::move(fields[5]);
+  info.main_frame = *main_frame;
+  info.user_gesture = *gesture;
+  info.microphones = std::move(*microphones);
+  info.cameras = std::move(*cameras);
+  return info;
 }
 
-bool PackCameraConsent(guest::Owner owner, const std::string& device,
+bool PackDeviceConsent(guest::Owner owner, const DeviceSelection& selection,
                        std::string* payload) {
-  return PackCaptureControl(owner, {device}, payload);
+  return PackCaptureControl(owner, {selection.microphone, selection.camera},
+                            payload);
 }
 
-std::optional<std::pair<guest::Owner, std::string>> UnpackCameraConsent(
+std::optional<std::pair<guest::Owner, DeviceSelection>> UnpackDeviceConsent(
     const std::string& payload) {
   std::vector<std::string> fields;
-  const auto owner = UnpackCaptureControl(payload, 1, &fields);
+  const auto owner = UnpackCaptureControl(payload, 2, &fields);
   if (!owner) {
     return std::nullopt;
   }
-  return std::make_pair(*owner, std::move(fields[4]));
+  return std::make_pair(*owner,
+                        DeviceSelection{std::move(fields[4]), std::move(fields[5])});
 }
 
 bool PackCameraRequestEnd(const CameraRequestEnd& end, std::string* payload) {

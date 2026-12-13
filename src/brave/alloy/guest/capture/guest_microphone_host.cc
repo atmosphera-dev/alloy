@@ -14,10 +14,12 @@ namespace alloy::capture {
 GuestMicrophoneHost::GuestMicrophoneHost(
     std::shared_ptr<const guest::media::SessionClock> clock,
     Event event,
-    Sinks sinks)
+    Sinks sinks,
+    std::shared_ptr<GuestDeviceRequests> requests)
     : clock_(std::move(clock)),
       event_(std::move(event)),
-      sinks_(std::move(sinks)) {}
+      sinks_(std::move(sinks)),
+      requests_(std::move(requests)) {}
 
 GuestMicrophoneHost::~GuestMicrophoneHost() = default;
 
@@ -59,56 +61,15 @@ GuestMicrophoneHost::Stream* GuestMicrophoneHost::FindLive(
 }
 
 void GuestMicrophoneHost::OnCaptureRequest(
-    const MicrophoneRequestInfo& info,
+    const DeviceRequestInfo& info,
     std::shared_ptr<DeviceConsent> consent) {
-  std::string payload;
-  if (!PackMicrophoneRequest(info, &payload) ||
-      !event_(kMicrophoneRequest, std::move(payload))) {
-    consent->Deny();
-    return;
-  }
-  requests_.insert_or_assign(info.owner.request,
-                             Request{info.owner, std::move(consent)});
-}
-
-bool GuestMicrophoneHost::Consent(const std::string& payload) {
-  const auto answer = UnpackCameraConsent(payload);
-  const auto found = answer ? requests_.find(answer->first.request)
-                            : requests_.end();
-  if (found == requests_.end() || found->second.owner != answer->first ||
-      !found->second.consent) {
-    return false;
-  }
-  if (answer->second.empty()) {
-    // Keep the owner: the request still ends exactly once, after its answer.
-    std::move(found->second.consent)->Deny();
-    return true;
-  }
-  // A device that isn't a candidate leaves the request pending, as for the
-  // app's own Allow; the app may answer again.
-  if (!found->second.consent->Allow(answer->second)) {
-    return false;
-  }
-  found->second.consent.reset();
-  return true;
+  requests_->Forward(info, std::move(consent));
 }
 
 void GuestMicrophoneHost::OnCaptureRequestEnded(uint64_t request_id,
                                                 CaptureRequestOutcome outcome,
                                                 CaptureEndReason reason) {
-  const auto found = requests_.find(request_id);
-  if (found == requests_.end()) {
-    return;
-  }
-  const auto owner = found->second.owner;
-  if (found->second.consent) {
-    found->second.consent->Cancel();
-  }
-  requests_.erase(found);
-  std::string payload;
-  if (PackCameraRequestEnd({owner, outcome, reason}, &payload)) {
-    event_(kMicrophoneRequestEnded, std::move(payload));
-  }
+  requests_->Ended(request_id, outcome, reason);
 }
 
 void GuestMicrophoneHost::OnAudioStreamStart(
@@ -228,12 +189,7 @@ void GuestMicrophoneHost::OnStreamEnded(uint64_t stream_id,
 }
 
 void GuestMicrophoneHost::OnUnbound() {
-  for (auto& [id, request] : requests_) {
-    if (request.consent) {
-      request.consent->Cancel();
-    }
-  }
-  requests_.clear();
+  // The view's DeviceRequests ended this kind's requests before this.
   streams_.clear();
   event_(kMicrophoneUnbound, {});
 }

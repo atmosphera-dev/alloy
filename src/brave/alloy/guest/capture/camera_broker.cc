@@ -13,20 +13,6 @@
 #include "base/task/sequenced_task_runner.h"
 
 namespace alloy::capture {
-namespace {
-
-CameraBroker::Ready BindDevice(CameraBroker::RequestReady ready,
-                               std::string id) {
-  return base::BindOnce(
-      [](CameraBroker::RequestReady ready, std::string id,
-         base::expected<CameraBroker::Endpoint, CaptureStartFailure> result) {
-        std::move(ready).Run(std::move(result), std::move(id));
-      },
-      std::move(ready), std::move(id));
-}
-
-}  // namespace
-
 CameraBroker::CameraBroker(std::shared_ptr<CameraProvider> provider,
                            std::unique_ptr<CameraTransport> transport,
                             std::shared_ptr<CaptureViewOwner> owner)
@@ -44,7 +30,6 @@ CameraBroker::CameraBroker(std::shared_ptr<CameraProvider> provider,
 
 CameraBroker::~CameraBroker() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  CHECK(requests_.empty());
   CHECK(streams_.empty());
 }
 
@@ -78,11 +63,6 @@ void CameraBroker::RevokeGrants(CaptureViewOwner::Document document) {
 
 void CameraBroker::RemoveDevice(const std::string& device) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  for (auto& [endpoint, request] : requests_) {
-    std::erase_if(request.candidates, [&](const auto& candidate) {
-      return candidate.device == device;
-    });
-  }
   for (auto& entry : grants_) {
     entry.second.erase(device);
   }
@@ -110,137 +90,33 @@ void CameraBroker::RetireMatchingStreams(
   owner_->referee().RetireTickets(tickets);
 }
 
-CaptureRelease CameraBroker::Request(
+std::shared_ptr<DeviceRequestProvider> CameraBroker::request_provider() const {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  return provider_;
+}
+
+base::CallbackListSubscription CameraBroker::ObserveUnbind(
+    base::RepeatingCallback<void(CaptureEndReason)> callback) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  return unbinding_.Add(std::move(callback));
+}
+
+CameraBroker::Endpoint CameraBroker::StartRequested(
     CaptureViewOwner::Document document,
-    CameraRequestInfo info,
-    std::vector<CameraStreamInfo> candidates,
-    RequestReady ready) {
+    CameraStreamInfo info,
+    CaptureStreamObserver observer) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (!provider_ || candidates.empty() || !owner_->IsLive(document)) {
-    std::move(ready).Run(base::unexpected(CaptureStartFailure::kNotAllowed), {});
-    return {};
-  }
   const auto endpoint = Endpoint::Create();
-  auto release = CaptureRelease(base::BindOnce(
-      &CameraBroker::PageStop, weak_factory_.GetWeakPtr(), endpoint));
-  auto granted = std::ranges::find_if(candidates, [&](const auto& candidate) {
-    return HasGrant(document, candidate.device);
-  });
-  if (granted != candidates.end()) {
-    auto id = granted->device;
-    StartEndpoint(endpoint, document, std::move(*granted),
-                  BindDevice(std::move(ready), std::move(id)));
-    return release;
-  }
-
-  auto admission = owner_->Admit(
-      document, [weak = weak_factory_.GetWeakPtr(), endpoint](auto) {
-        if (weak) {
-          weak->OnRequestEnded(endpoint);
-        }
-      });
+  const auto admission =
+      provider_ ? owner_->Admit(document,
+                                [weak = weak_factory_.GetWeakPtr(), endpoint](auto) {
+                                  if (weak) {
+                                    weak->OnTicketEnded(endpoint);
+                                  }
+                                })
+                : std::nullopt;
   if (!admission) {
-    std::move(ready).Run(base::unexpected(CaptureStartFailure::kNotAllowed), {});
     return {};
-  }
-  info.owner = admission->owner;
-  auto consent = std::make_shared<DeviceConsent>(
-      info.candidates, base::BindPostTask(
-                           runner_, base::BindOnce(&CameraBroker::OnConsent,
-                                                   weak_factory_.GetWeakPtr(),
-                                                   endpoint)));
-  requests_.emplace(endpoint, RequestState{info.owner, admission->ticket, consent,
-                                           std::move(candidates), std::move(ready)});
-  runner_->PostTask(
-      FROM_HERE, base::BindOnce(
-                     [](std::shared_ptr<CameraProvider> provider,
-                        CameraRequestInfo info,
-                        std::shared_ptr<DeviceConsent> consent) {
-                       provider->OnCaptureRequest(info, std::move(consent));
-                     },
-                     provider_, std::move(info), std::move(consent)));
-  return release;
-}
-
-void CameraBroker::OnConsent(Endpoint endpoint, std::optional<std::string> id) {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  auto it = requests_.find(endpoint);
-  if (it == requests_.end() || !owner_->referee().Pending(it->second.ticket)) {
-    return;
-  }
-  auto& request = it->second;
-  auto candidate = id ? std::ranges::find(request.candidates, *id,
-                                          &CameraStreamInfo::device)
-                      : request.candidates.end();
-  if (candidate == request.candidates.end() ||
-      !Grant(request.owner.document, candidate->device)) {
-    request.outcome = id ? CaptureRequestOutcome::kFailed
-                         : CaptureRequestOutcome::kDenied;
-    owner_->referee().Resolve(request.ticket,
-                              guest::ViewReferee::Outcome::kFailed);
-    return;
-  }
-  auto info = std::move(*candidate);
-  auto ready = std::move(request.ready);
-  auto document = request.owner.document;
-  info.request_id = request.owner.request;
-  request.outcome = CaptureRequestOutcome::kAdmitted;
-  owner_->referee().Resolve(request.ticket,
-                            guest::ViewReferee::Outcome::kDelivered);
-  StartEndpoint(endpoint, document, std::move(info),
-                BindDevice(std::move(ready), std::move(*id)));
-}
-
-void CameraBroker::OnRequestEnded(Endpoint endpoint) {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  auto retired = requests_.extract(endpoint);
-  auto& request = retired.mapped();
-  if (auto consent = request.consent.lock()) {
-    consent->Cancel();
-  }
-  runner_->PostTask(FROM_HERE, base::BindOnce(
-      [](std::shared_ptr<CameraProvider> provider, uint64_t id,
-         CaptureRequestOutcome outcome, CaptureEndReason cancel_reason) {
-        provider->OnCaptureRequestEnded(id, outcome, cancel_reason);
-      }, provider_, request.owner.request, request.outcome, request.cancel_reason));
-  if (request.ready) {
-    const auto failure = request.outcome == CaptureRequestOutcome::kFailed
-                             ? CaptureStartFailure::kNotFound
-                             : CaptureStartFailure::kNotAllowed;
-    runner_->PostTask(FROM_HERE, base::BindOnce(std::move(request.ready),
-                                              base::unexpected(failure),
-                                              std::string()));
-  }
-}
-
-CameraBroker::Endpoint CameraBroker::Start(CaptureViewOwner::Document document,
-                                          CameraStreamInfo info, Ready ready) {
-  const auto endpoint = Endpoint::Create();
-  if (!provider_ || !owner_->IsLive(document)) {
-    std::move(ready).Run(base::unexpected(CaptureStartFailure::kNotAllowed));
-    return {};
-  }
-  StartEndpoint(endpoint, document, std::move(info), std::move(ready));
-  return endpoint;
-}
-
-void CameraBroker::StartEndpoint(Endpoint endpoint,
-                                 CaptureViewOwner::Document document,
-                                 CameraStreamInfo info, Ready ready) {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (!provider_) {
-    std::move(ready).Run(base::unexpected(CaptureStartFailure::kNotAllowed));
-    return;
-  }
-  const auto admission = owner_->Admit(
-      document, [weak = weak_factory_.GetWeakPtr(), endpoint](auto) {
-        if (weak) {
-          weak->OnTicketEnded(endpoint);
-        }
-      });
-  if (!admission) {
-    std::move(ready).Run(base::unexpected(CaptureStartFailure::kNotAllowed));
-    return;
   }
   info.owner = admission->owner;
   auto reply = base::MakeRefCounted<VideoStreamStart>(
@@ -248,7 +124,7 @@ void CameraBroker::StartEndpoint(Endpoint endpoint,
       base::BindOnce(&CameraBroker::OnStartAnswer, weak_factory_.GetWeakPtr(),
                      endpoint));
   streams_.emplace(endpoint,
-                   Stream{info, reply, std::move(ready), admission->ticket});
+                   Stream{info, reply, std::move(observer), admission->ticket});
   // Keep start before end even if the adapter retires this stream before
   // either callback runs. Its answer will already be cancelled in that case.
   runner_->PostTask(FROM_HERE,
@@ -259,17 +135,11 @@ void CameraBroker::StartEndpoint(Endpoint endpoint,
                           provider->OnStreamStart(info, std::move(reply));
                         },
                         provider_, std::move(info), std::move(reply)));
+  return endpoint;
 }
 
 void CameraBroker::PageStop(Endpoint endpoint, CaptureStopReason reason) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  auto request = requests_.find(endpoint);
-  if (request != requests_.end() && owner_->referee().Pending(request->second.ticket)) {
-    request->second.cancel_reason = RequestCancelForPageStop(reason);
-    owner_->referee().Resolve(request->second.ticket,
-                              guest::ViewReferee::Outcome::kCancelled);
-    return;
-  }
   const auto it = streams_.find(endpoint);
   if (it != streams_.end()) {
     End(endpoint,
@@ -287,14 +157,8 @@ void CameraBroker::Unbind(CaptureEndReason reason) {
     return;
   }
   grants_.clear();
-  std::vector<guest::ViewReferee::Ticket> tickets;
-  for (auto& [endpoint, request] : requests_) {
-    if (owner_->referee().Pending(request.ticket)) {
-      request.cancel_reason = reason;
-      tickets.push_back(request.ticket);
-    }
-  }
-  owner_->referee().RetireTickets(tickets);
+  // Pending requests end before the streams, and all before OnUnbound.
+  unbinding_.Notify(reason);
   RetireMatchingStreams([](const CameraStreamInfo&) { return true; }, reason);
   runner_->PostTask(FROM_HERE, base::BindOnce(
                                   [](std::shared_ptr<CameraProvider> provider) {
@@ -341,7 +205,7 @@ void CameraBroker::OnRegistered(Endpoint endpoint, bool registered) {
   }
   auto& stream = it->second;
   stream.stage = Stage::kLive;
-  std::move(stream.ready).Run(endpoint);
+  std::move(stream.observer.live).Run(endpoint);
 }
 
 void CameraBroker::End(Endpoint endpoint,
@@ -367,10 +231,10 @@ void CameraBroker::OnTicketEnded(Endpoint endpoint) {
   }
   auto& stream = retired.mapped();
   stream.reply->Cancel();
-  if (stream.ready) {
-    runner_->PostTask(FROM_HERE,
-                      base::BindOnce(std::move(stream.ready),
-                                     base::unexpected(stream.failure)));
+  if (stream.observer.ended) {
+    runner_->PostTask(FROM_HERE, base::BindOnce(std::move(stream.observer.ended),
+                                                stream.end_reason,
+                                                stream.failure));
   }
   runner_->PostTask(
       FROM_HERE, base::BindOnce(

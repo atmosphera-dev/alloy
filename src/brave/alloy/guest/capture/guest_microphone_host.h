@@ -9,6 +9,7 @@
 #include <string>
 
 #include "base/files/scoped_file.h"
+#include "brave/alloy/guest/capture/guest_device_requests.h"
 #include "brave/alloy/guest/capture/guest_microphone_ring.h"
 #include "brave/alloy/guest/capture/microphone_broker.h"
 #include "brave/alloy/guest/media/session_clock.h"
@@ -42,14 +43,15 @@ class GuestMicrophoneHost final : public MicrophoneProvider {
     guest::ViewReferee::CaptureTerminalSink terminal;
   };
 
+  // |requests| is the view's request forwarder, shared with its camera host.
   GuestMicrophoneHost(std::shared_ptr<const guest::media::SessionClock> clock,
                       Event event,
-                      Sinks sinks);
+                      Sinks sinks,
+                      std::shared_ptr<GuestDeviceRequests> requests);
   ~GuestMicrophoneHost() override;
 
   bool SetCatalog(MicrophoneBroker& broker, MicrophoneBroker::Binding binding,
                   const std::string& payload);
-  bool Consent(const std::string& payload);
   // The app's Started answer for a pending start, with its sealed ring. A
   // ring that can't be mapped fails the start.
   bool MapRing(const std::string& payload, const base::ScopedFD& fd);
@@ -62,7 +64,7 @@ class GuestMicrophoneHost final : public MicrophoneProvider {
   bool DeviceError(const std::string& payload);
   bool Mute(const std::string& payload);
 
-  void OnCaptureRequest(const MicrophoneRequestInfo& info,
+  void OnCaptureRequest(const DeviceRequestInfo& info,
                         std::shared_ptr<DeviceConsent> consent) override;
   void OnCaptureRequestEnded(uint64_t request_id,
                              CaptureRequestOutcome outcome,
@@ -77,10 +79,6 @@ class GuestMicrophoneHost final : public MicrophoneProvider {
   void OnUnbound() override;
 
  private:
-  struct Request {
-    guest::Owner owner;
-    std::shared_ptr<DeviceConsent> consent;
-  };
   struct Stream {
     MicrophoneStreamInfo info;
     scoped_refptr<AudioStreamStart> reply;
@@ -93,7 +91,7 @@ class GuestMicrophoneHost final : public MicrophoneProvider {
   const std::shared_ptr<const guest::media::SessionClock> clock_;
   const Event event_;
   const Sinks sinks_;
-  std::map<uint64_t, Request> requests_;
+  const std::shared_ptr<GuestDeviceRequests> requests_;
   std::map<uint64_t, Stream> streams_;
 };
 

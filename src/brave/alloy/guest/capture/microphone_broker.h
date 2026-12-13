@@ -45,17 +45,6 @@ CaptureEndReason AudioRecordingEndReason(CaptureStopReason recorded,
                                          MicrophoneRecordingEnd end,
                                          bool live);
 
-// One microphone request (v3 section 3, row 1). |candidates| are the app's
-// device IDs the page may get, the page's choice first.
-struct MicrophoneRequestInfo {
-  guest::Owner owner;
-  std::string origin;
-  std::string embedding_origin;
-  bool main_frame = false;
-  bool user_gesture = false;
-  std::vector<std::string> candidates;
-};
-
 // One microphone stream (v3 section 4, row 1). |channels| is the device's;
 // Started must keep it (clarification 4).
 struct MicrophoneStreamInfo {
@@ -65,17 +54,13 @@ struct MicrophoneStreamInfo {
   uint64_t request_id = 0;
 };
 
-// The app's microphone provider, called on the binding sequence. Request,
-// stream and unbind outcomes follow v3: one request end per request, one
-// stream end per stream, then OnUnbound last.
-class MicrophoneProvider {
+// The app's microphone provider, called on the binding sequence. Requests go
+// through the view's DeviceRequests. Request, stream and unbind outcomes
+// follow v3: one request end per request, one stream end per stream, then
+// OnUnbound last.
+class MicrophoneProvider : public virtual DeviceRequestProvider {
  public:
-  virtual ~MicrophoneProvider() = default;
-  virtual void OnCaptureRequest(const MicrophoneRequestInfo& info,
-                                std::shared_ptr<DeviceConsent> consent) = 0;
-  virtual void OnCaptureRequestEnded(uint64_t request_id,
-                                     CaptureRequestOutcome outcome,
-                                     CaptureEndReason cancel_reason) = 0;
+  ~MicrophoneProvider() override = default;
   virtual void OnAudioStreamStart(const MicrophoneStreamInfo& info,
                                   scoped_refptr<AudioStreamStart> reply) = 0;
   // Internal end accounting (2A (j), (n), (o)), not app-facing: the ingress
@@ -123,10 +108,9 @@ class MicrophoneTransport {
 
 // One per view. Only the view's native adapter may mint or retire documents.
 // Document retirement must be driven by exact browser-document lifetime, not
-// main-frame state or picture generations. A request asks the bound provider
-// unless the document already holds a grant for the device; an allowed
-// request starts one stream, and only Ready publishes its endpoint, once the
-// provider started it and the utility registered it.
+// main-frame state or picture generations. Requests are the view's
+// DeviceRequests; this broker keeps the grants and the streams, and reports
+// a stream live once the provider started it and the utility registered it.
 class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
  public:
   using Document = CaptureViewOwner::Document;
@@ -139,10 +123,6 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
     std::string label;
     int channels;
   };
-  // On success, also the granted device's catalog ID.
-  using Ready = base::OnceCallback<
-      void(base::expected<Endpoint, CaptureStartFailure>, std::string)>;
-
   MicrophoneBroker(std::shared_ptr<CaptureViewOwner> owner,
                    std::unique_ptr<MicrophoneTransport> transport);
   // Binding again replaces the provider: the old binding is unbound first.
@@ -156,11 +136,30 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
   bool HasConsent(Document document, const std::string& catalog_id) const;
   // Revokes the document's microphone grants; its streams end REVOKED.
   void RevokeGrants(Binding binding, Document document);
-  // |info.candidates| are catalog IDs. The release covers the pending
-  // request and then the admitted stream.
-  CaptureRelease Request(Document document,
-                         MicrophoneRequestInfo info,
-                         Ready ready);
+
+  // The request phase's half (DeviceRequests). The bound provider, or null.
+  std::shared_ptr<DeviceRequestProvider> request_provider() const;
+  // Catalog and provider IDs of one device; empty when it isn't listed.
+  std::string ProviderId(const std::string& catalog_id) const;
+  std::string CatalogId(const std::string& provider_id) const;
+  bool Grant(Document document, const std::string& catalog_id);
+  // Starts one stream on a granted device; an empty endpoint when refused.
+  Endpoint StartRequested(Document document,
+                          const std::string& catalog_id,
+                          uint64_t request_id,
+                          CaptureStreamObserver observer);
+  // The page's release of a stream, with its recorded reason (decision d).
+  void PageStop(Endpoint endpoint, CaptureStopReason reason);
+  // Ends a stream with |reason|; a pending start fails with |failure|.
+  void End(Endpoint endpoint,
+           CaptureEndReason reason,
+           CaptureStartFailure failure = CaptureStartFailure::kError);
+  // Runs as the provider unbinds or the view closes, before OnUnbound.
+  base::CallbackListSubscription ObserveUnbind(
+      base::RepeatingCallback<void(CaptureEndReason)> callback);
+  base::WeakPtr<MicrophoneBroker> GetWeakPtr() {
+    return weak_factory_.GetWeakPtr();
+  }
 
   // Regular views: the app's interleaved PCM for a started stream (v3
   // section 4, row 3). Until the page records, writes find no free slots.
@@ -193,22 +192,13 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
     MicrophoneDevice provider_device;
     std::string catalog_id;
   };
-  struct RequestState {
-    guest::Owner owner;
-    guest::ViewReferee::Ticket ticket;
-    std::shared_ptr<MicrophoneProvider> provider;
-    std::weak_ptr<DeviceConsent> consent;
-    Ready ready;
-    CaptureRequestOutcome outcome = CaptureRequestOutcome::kCancelled;
-    CaptureEndReason cancel_reason = CaptureEndReason::kDocumentEnded;
-  };
   enum class Stage { kPending, kRegistering, kLive };
   struct Stream {
     MicrophoneStreamInfo info;
     std::string catalog_id;
     std::shared_ptr<MicrophoneProvider> provider;
     scoped_refptr<AudioStreamStart> reply;
-    Ready ready;
+    CaptureStreamObserver observer;
     guest::ViewReferee::Ticket ticket;
     Stage stage = Stage::kPending;
     bool recording = false;
@@ -223,21 +213,10 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
   const Device* FindProviderDevice(const std::string& id) const;
   Stream* FindLive(Endpoint endpoint);
   Endpoint FindStream(uint64_t stream_id) const;
-  void PageStop(Endpoint endpoint, CaptureStopReason reason);
-  void OnConsent(Endpoint endpoint, std::optional<std::string> device);
-  void OnRequestEnded(Endpoint endpoint);
-  void StartStream(Endpoint endpoint,
-                   Document document,
-                   const Device& device,
-                   uint64_t request_id,
-                   Ready ready);
   void OnStartAnswer(Endpoint endpoint, AudioStreamStart::Result result);
   void OnRegistered(Endpoint endpoint, bool registered);
   void OnRecordingStarted(Endpoint endpoint);
   void OnRecordingEnded(Endpoint endpoint, MicrophoneRecordingEnd end);
-  void End(Endpoint endpoint,
-           CaptureEndReason reason,
-           CaptureStartFailure failure = CaptureStartFailure::kError);
   void OnTicketEnded(Endpoint endpoint);
   void RetireAll(CaptureEndReason reason);
   void RetireMatchingStreams(base::FunctionRef<bool(const Stream&)> matches,
@@ -253,8 +232,8 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
   std::shared_ptr<MicrophoneProvider> provider_;
   std::vector<Device> catalog_;
   std::map<Document, std::set<std::string>> grants_;
-  std::map<Endpoint, RequestState> requests_;
   std::map<Endpoint, Stream> streams_;
+  base::RepeatingCallbackList<void(CaptureEndReason)> unbinding_;
   bool closed_ = false;
   SEQUENCE_CHECKER(sequence_checker_);
   base::CallbackListSubscription document_retirement_;

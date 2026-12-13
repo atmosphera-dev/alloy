@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "base/functional/bind.h"
+#include "base/memory/raw_ptr.h"
 #include "brave/alloy/guest/capture/guest_camera_control.h"
 #include "brave/alloy/guest/capture/guest_display_control.h"
 #include "brave/alloy/guest/capture/guest_microphone_control.h"
@@ -154,6 +155,14 @@ class Client final : public guest::ExtensionSink,
     if (retired_ || !clock_) {
       return;
     }
+    if (operation == kDeviceRequest) {
+      if (auto info = UnpackDeviceRequest(payload)) DeviceRequest(std::move(*info));
+      return;
+    }
+    if (operation == kDeviceRequestEnded) {
+      if (const auto end = UnpackCameraRequestEnd(payload)) DeviceRequestEnded(*end);
+      return;
+    }
     if (camera_ && operation.starts_with("camera-")) {
       OnCameraEvent(operation, payload);
       return;
@@ -167,58 +176,81 @@ class Client final : public guest::ExtensionSink,
     }
   }
 
+  // ---- Device requests (microphone and/or camera). One request that
+  // combines kinds is asked of the microphone's provider; the public binder
+  // makes that one provider for every kind.
+  DeviceRequestProvider* RequestProviderFor(const DeviceRequestInfo& info) const {
+    if (!info.microphones.empty()) {
+      return provider_.get();
+    }
+    return camera_.get();
+  }
+
+  void DeviceRequest(DeviceRequestInfo info) {
+    const auto owner = info.owner;
+    auto* provider = RequestProviderFor(info);
+    if (!provider || device_requests_.contains(owner.request)) {
+      return;
+    }
+    auto consent = std::make_shared<DeviceConsent>(
+        info.microphones, info.cameras,
+        base::BindOnce([](std::weak_ptr<Client> weak, Owner original,
+                          std::optional<DeviceSelection> selection) {
+          if (auto self = weak.lock()) {
+            self->Post(&Client::SendDeviceConsent, original,
+                       selection.value_or(DeviceSelection()));
+          }
+        }, weak_from_this(), owner));
+    device_requests_.emplace(owner.request, DeviceRequestState{owner, consent, provider});
+    provider->OnCaptureRequest(info, std::move(consent));
+  }
+
+  void SendDeviceConsent(Owner owner, DeviceSelection selection) {
+    const auto found = device_requests_.find(owner.request);
+    if (retired_ || found == device_requests_.end() ||
+        found->second.owner != owner) {
+      return;
+    }
+    // Keep the request: it still ends once, from the guest.
+    found->second.consent.reset();
+    std::string payload;
+    if (PackDeviceConsent(owner, selection, &payload)) {
+      endpoint_.call(Feature::kCapture, kDeviceConsent, std::move(payload), {});
+    }
+  }
+
+  void DeviceRequestEnded(const CameraRequestEnd& end) {
+    const auto found = device_requests_.find(end.owner.request);
+    if (found == device_requests_.end() || found->second.owner != end.owner) {
+      return;
+    }
+    auto request = std::move(found->second);
+    device_requests_.erase(found);
+    if (auto consent = request.consent.lock()) consent->Cancel();
+    request.provider->OnCaptureRequestEnded(end.owner.request, end.outcome,
+                                            end.reason);
+  }
+
+  // A kind's unbinding: the guest ended its requests first.
+  void ForgetDeviceRequests(const DeviceRequestProvider* provider) {
+    std::erase_if(device_requests_, [provider](auto& entry) {
+      if (entry.second.provider.get() != provider) {
+        return false;
+      }
+      if (auto consent = entry.second.consent.lock()) consent->Cancel();
+      return true;
+    });
+  }
+
   // ---- Microphone part. Provider callbacks run on this sequence only.
   void OnMicrophoneEvent(const std::string& operation, const std::string& payload) {
-    if (operation == kMicrophoneRequest) {
-      if (auto info = UnpackMicrophoneRequest(payload)) MicrophoneRequest(std::move(*info));
-    } else if (operation == kMicrophoneRequestEnded) {
-      if (const auto end = UnpackCameraRequestEnd(payload)) MicrophoneRequestEnded(*end);
-    } else if (operation == kMicrophoneStart) {
+    if (operation == kMicrophoneStart) {
       if (auto info = UnpackMicrophoneStart(payload)) MicrophoneStart(std::move(*info));
     } else if (operation == kMicrophoneEnd) {
       if (const auto end = UnpackCameraEnd(payload)) MicrophoneEnded(end->owner, end->reason);
     } else if (operation == kMicrophoneUnbound && payload.empty()) {
       MicrophoneUnbound();
     }
-  }
-
-  void MicrophoneRequest(MicrophoneRequestInfo info) {
-    const auto owner = info.owner;
-    if (microphone_requests_.contains(owner.request)) {
-      return;
-    }
-    auto consent = std::make_shared<DeviceConsent>(
-        info.candidates,
-        base::BindOnce([](std::weak_ptr<Client> weak, Owner original,
-                          std::optional<std::string> id) {
-          if (auto self = weak.lock()) {
-            self->Post(&Client::SendMicrophoneConsent, original, id.value_or(""));
-          }
-        }, weak_from_this(), owner));
-    microphone_requests_.emplace(owner.request, std::make_pair(owner, consent));
-    provider_->OnCaptureRequest(info, std::move(consent));
-  }
-
-  void SendMicrophoneConsent(Owner owner, std::string device) {
-    const auto found = microphone_requests_.find(owner.request);
-    if (retired_ || found == microphone_requests_.end() ||
-        found->second.first != owner) {
-      return;
-    }
-    microphone_requests_.erase(found);
-    std::string payload;
-    if (PackCameraConsent(owner, device, &payload)) {
-      endpoint_.call(Feature::kCapture, kMicrophoneConsent, std::move(payload), {});
-    }
-  }
-
-  void MicrophoneRequestEnded(const CameraRequestEnd& end) {
-    if (const auto found = microphone_requests_.find(end.owner.request);
-        found != microphone_requests_.end() && found->second.first == end.owner) {
-      if (auto consent = found->second.second.lock()) consent->Cancel();
-      microphone_requests_.erase(found);
-    }
-    provider_->OnCaptureRequestEnded(end.owner.request, end.outcome, end.reason);
   }
 
   void MicrophoneStart(MicrophoneStreamInfo info) {
@@ -310,10 +342,7 @@ class Client final : public guest::ExtensionSink,
       return;
     }
     microphone_unbound_ = true;
-    for (auto& [id, request] : microphone_requests_) {
-      if (auto consent = request.second.lock()) consent->Cancel();
-    }
-    microphone_requests_.clear();
+    ForgetDeviceRequests(provider_.get());
     while (!microphone_streams_.empty()) {
       EndMicrophone(
           std::move(microphone_streams_.extract(microphone_streams_.begin()).mapped()),
@@ -324,55 +353,13 @@ class Client final : public guest::ExtensionSink,
 
   // ---- Camera part. Provider callbacks run on this sequence only.
   void OnCameraEvent(const std::string& operation, const std::string& payload) {
-    if (operation == kCameraRequest) {
-      if (auto info = UnpackCameraRequest(payload)) CameraRequest(std::move(*info));
-    } else if (operation == kCameraRequestEnded) {
-      if (const auto end = UnpackCameraRequestEnd(payload)) CameraRequestEnded(*end);
-    } else if (operation == kCameraStart) {
+    if (operation == kCameraStart) {
       if (auto info = UnpackCameraStart(payload)) CameraStart(std::move(*info));
     } else if (operation == kCameraEnd) {
       if (const auto end = UnpackCameraEnd(payload)) CameraEnded(end->owner, end->reason);
     } else if (operation == kCameraUnbound && payload.empty()) {
       CameraUnbound();
     }
-  }
-
-  void CameraRequest(CameraRequestInfo info) {
-    const auto owner = info.owner;
-    if (camera_requests_.contains(owner.request)) {
-      return;
-    }
-    auto consent = std::make_shared<DeviceConsent>(
-        info.candidates,
-        base::BindOnce([](std::weak_ptr<Client> weak, Owner original,
-                          std::optional<std::string> id) {
-          if (auto self = weak.lock()) {
-            self->Post(&Client::SendCameraConsent, original, id.value_or(""));
-          }
-        }, weak_from_this(), owner));
-    camera_requests_.emplace(owner.request, std::make_pair(owner, consent));
-    camera_->OnCaptureRequest(info, std::move(consent));
-  }
-
-  void SendCameraConsent(Owner owner, std::string device) {
-    const auto found = camera_requests_.find(owner.request);
-    if (retired_ || found == camera_requests_.end() || found->second.first != owner) {
-      return;
-    }
-    camera_requests_.erase(found);
-    std::string payload;
-    if (PackCameraConsent(owner, device, &payload)) {
-      endpoint_.call(Feature::kCapture, kCameraConsent, std::move(payload), {});
-    }
-  }
-
-  void CameraRequestEnded(const CameraRequestEnd& end) {
-    if (const auto found = camera_requests_.find(end.owner.request);
-        found != camera_requests_.end() && found->second.first == end.owner) {
-      if (auto consent = found->second.second.lock()) consent->Cancel();
-      camera_requests_.erase(found);
-    }
-    camera_->OnCaptureRequestEnded(end.owner.request, end.outcome, end.reason);
   }
 
   void CameraStart(CameraStreamInfo info) {
@@ -439,10 +426,7 @@ class Client final : public guest::ExtensionSink,
       return;
     }
     camera_unbound_ = true;
-    for (auto& [id, request] : camera_requests_) {
-      if (auto consent = request.second.lock()) consent->Cancel();
-    }
-    camera_requests_.clear();
+    ForgetDeviceRequests(camera_.get());
     while (!camera_streams_.empty()) {
       EndCamera(std::move(camera_streams_.extract(camera_streams_.begin()).mapped()),
                 CaptureEndReason::kUnbound);
@@ -895,15 +879,16 @@ class Client final : public guest::ExtensionSink,
   }
 
   void OnRetired(CaptureEndReason reason) {
+    // 2A (o): without the guest, the app side ends from its own state, with
+    // the session's cause (the Note of 2026-12-12). Requests end first.
+    while (!device_requests_.empty()) {
+      auto request = std::move(device_requests_.begin()->second);
+      device_requests_.erase(device_requests_.begin());
+      if (auto consent = request.consent.lock()) consent->Cancel();
+      request.provider->OnCaptureRequestEnded(
+          request.owner.request, CaptureRequestOutcome::kCancelled, reason);
+    }
     if (provider_) {
-      // 2A (o): without the guest, the app side ends from its own state, with
-      // the session's cause (the Note of 2026-12-12).
-      for (auto& [id, request] : microphone_requests_) {
-        if (auto consent = request.second.lock()) consent->Cancel();
-        provider_->OnCaptureRequestEnded(id, CaptureRequestOutcome::kCancelled,
-                                         reason);
-      }
-      microphone_requests_.clear();
       while (!microphone_streams_.empty()) {
         EndMicrophone(
             std::move(microphone_streams_.extract(microphone_streams_.begin()).mapped()),
@@ -912,14 +897,6 @@ class Client final : public guest::ExtensionSink,
       if (!std::exchange(microphone_unbound_, true)) provider_->OnUnbound();
     }
     if (camera_) {
-      // 2A (o): without the guest, the app side ends from its own state, with
-      // the session's cause (the Note of 2026-12-12).
-      for (auto& [id, request] : camera_requests_) {
-        if (auto consent = request.second.lock()) consent->Cancel();
-        camera_->OnCaptureRequestEnded(id, CaptureRequestOutcome::kCancelled,
-                                       reason);
-      }
-      camera_requests_.clear();
       while (!camera_streams_.empty()) {
         EndCamera(std::move(camera_streams_.extract(camera_streams_.begin()).mapped()),
                   reason);
@@ -951,11 +928,15 @@ class Client final : public guest::ExtensionSink,
   std::atomic<bool> retired_{false};
   guest::media::ClockMapping mapping_;
   std::optional<guest::media::ClockSample> clock_;
-  std::map<uint64_t, std::pair<Owner, std::weak_ptr<DeviceConsent>>>
-      microphone_requests_;
+  struct DeviceRequestState {
+    Owner owner;
+    std::weak_ptr<DeviceConsent> consent;
+    // The provider asked; it gets the request's end.
+    raw_ptr<DeviceRequestProvider> provider;
+  };
+  std::map<uint64_t, DeviceRequestState> device_requests_;
   std::map<uint64_t, MicrophoneStream> microphone_streams_;
   bool microphone_unbound_ = false;
-  std::map<uint64_t, std::pair<Owner, std::weak_ptr<DeviceConsent>>> camera_requests_;
   std::map<uint64_t, CameraStream> camera_streams_;
   bool camera_unbound_ = false;
   std::map<uint64_t, std::pair<Owner, std::weak_ptr<DisplayConsent>>> display_requests_;

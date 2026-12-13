@@ -93,7 +93,9 @@ class Client final : public CefClient,
       passed_ = !cef_called_ && command.starts_with("RESULT PASS ") &&
                 (!control_ || mode_ == "navigate" ||
                  control_(browser->GetIdentifier(), "VERIFY"));
-      browser->GetHost()->CloseBrowser(true);
+      // A stopped audio track ends once its input pipe closes; close the
+      // view only after the provider has every ending.
+      AwaitSettled(browser, 100);
     } else if (!control_ ||
                !control_(browser->GetIdentifier(), std::string(command).c_str())) {
       std::cerr << "Display control failed: " << command << '\n';
@@ -116,7 +118,30 @@ class Client final : public CefClient,
   void OnBeforeClose(CefRefPtr<CefBrowser>) override { CefQuitMessageLoop(); }
   bool passed() const { return passed_; }
 
+  void AwaitSettled(CefRefPtr<CefBrowser> browser, int attempts) {
+    if (!control_ || attempts == 0 ||
+        control_(browser->GetIdentifier(), "SETTLED")) {
+      browser->GetHost()->CloseBrowser(true);
+      return;
+    }
+    CefPostDelayedTask(TID_UI, new AwaitTask(this, browser, attempts - 1), 50);
+  }
+
  private:
+  class AwaitTask final : public CefTask {
+   public:
+    AwaitTask(CefRefPtr<Client> client, CefRefPtr<CefBrowser> browser,
+              int attempts)
+        : client_(client), browser_(browser), attempts_(attempts) {}
+    void Execute() override { client_->AwaitSettled(browser_, attempts_); }
+
+   private:
+    const CefRefPtr<Client> client_;
+    const CefRefPtr<CefBrowser> browser_;
+    const int attempts_;
+    IMPLEMENT_REFCOUNTING(AwaitTask);
+  };
+
   const std::string url_;
   const std::string mode_;
   Control control_ = nullptr;

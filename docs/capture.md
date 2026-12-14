@@ -28,9 +28,25 @@ devices: `getUserMedia` fails with `NotFoundError` or `NotAllowedError`.
 | 1 | `AlloyCaptureBindBrowser(browser, provider)`, `AlloyCaptureBindGuestView(view, provider)` | Return the binding, or null when the view is invalid, already bound, or capture is unavailable (`AlloyGuestCapabilities::IsAvailable("capture")` for guest views). Popups and child browsers don't inherit a binding. The guest binder needs no `CefInitialize` |
 | 2 | `binding->Unbind()` | Explicit and idempotent. Only `Unbind()` or the view closing unbinds; dropping references doesn't. A guest view may also refuse a bind after the binder returned: the binding then ends with `OnUnbound(DISCONNECTED)` and the view can be bound again |
 | 3 | `AlloyCreateCaptureDevice(kind, id, label, group_id)`, `AddAudioFormat(48000, channels)`, `AddVideoFormat(width, height, fps, pixel_format)` | A device is immutable once passed to `SetDevices`. `id` is the app's stable ID and is never shown to the page: Chromium salts the page's `deviceId` and `groupId` |
-| 4 | `binding->SetDevices(kind, devices)` | The whole list for that kind; the first is the default. False, with no change, for duplicate or empty IDs or unknown formats. Each call advances the catalog generation (`request->GetCatalogGeneration()`). A device that disappears ends its streams `DEVICE_REMOVED` and drops its grants |
+| 4 | `binding->SetDevices(kind, devices)` | The whole list for that kind; the first is the default. False, with no change, for duplicate or empty IDs or unknown formats. Each call advances the catalog generation (`request->GetCatalogGeneration()`) and notifies the view's `devicechange` observers when the page-visible list changes. A device that disappears ends its streams `DEVICE_REMOVED` and drops its grants |
 | 5 | `binding->RevokeGrants(document_id, kinds_mask)` | Revokes grants, even while idle. Affected streams end `REVOKED` |
 | 6 | `AlloyCreatePlayoutReference(48000, channels)`, `binding->SetPlayoutReference(ref)` | Echo cancellation reference; see below |
+
+**Enumeration and `devicechange`.** `navigator.mediaDevices.enumerateDevices()`
+lists the bound view's microphone and camera catalogs (Chromium-salted
+`deviceId` and `groupId`, first entry default) in both regular and guest views:
+
+- while a document holds a live Alloy grant for that kind, it sees salted IDs
+  and real labels;
+- otherwise it sees one blank placeholder entry (`deviceId`, `label` and
+  `groupId` empty) for each kind with devices, and zero entries when unbound or
+  when that kind's catalog is empty;
+- `SetDevices` fires `devicechange` on granted documents in that view when the
+  page-visible list changes (device added, removed, reordered, or label/group
+  changed), and does not fire on identical lists, camera format-only updates,
+  or ungranted documents (including after `RevokeGrants` or navigation).
+- Audio output enumeration is unchanged (regular views keep output-only
+  discovery; guest views report the app output).
 
 ## Requests and grants
 

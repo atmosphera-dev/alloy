@@ -7,13 +7,29 @@
 #include <functional>
 #include <iostream>
 #include <string>
+#include <string_view>
 
 #include "include/cef_app.h"
 #include "include/cef_client.h"
+#include "include/cef_parser.h"
 #include "include/cef_task.h"
 #include "peer_fixture.h"
 
 namespace {
+
+bool IsPassingPeerResult(const std::string& text) {
+  constexpr std::string_view kPrefix = "ALLOY_PEER_RESULT ";
+  if (!text.starts_with(kPrefix)) {
+    return false;
+  }
+  const auto json = CefParseJSON(std::string(text.substr(kPrefix.size())),
+                                 JSON_PARSER_RFC);
+  if (!json || json->GetType() != VTYPE_DICTIONARY) {
+    return false;
+  }
+  auto dict = json->GetDictionary();
+  return dict && !dict->HasKey("error");
+}
 
 class Task final : public CefTask {
  public:
@@ -91,7 +107,7 @@ class Client final : public CefClient,
       return false;
     }
     alloy_fixture::WriteLine(text);
-    result_ = !cef_called_;
+    result_ = !cef_called_ && IsPassingPeerResult(text);
     AwaitSettled(browser, 100);
     return true;
   }

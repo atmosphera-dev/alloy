@@ -62,9 +62,13 @@ async function requireActivation() {
 function activated() {
   return new Promise((resolve, reject) => {
     button.addEventListener('click', event => {
-      check(event.isTrusted && navigator.userActivation.isActive,
-            'No trusted activation');
-      request().then(resolve, reject);
+      try {
+        check(event.isTrusted && navigator.userActivation.isActive,
+              'No trusted activation');
+        request().then(resolve, reject);
+      } catch (error) {
+        reject(error);
+      }
     }, {once: true});
     requestAnimationFrame(() => requestAnimationFrame(() => command('READY')));
   });

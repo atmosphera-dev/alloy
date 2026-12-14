@@ -135,6 +135,17 @@ function detectTones(pcm, chunks, rate) {
   return onsets;
 }
 
+// Reject |promise| with a stage-specific error if it does not settle within |ms|.
+function withDeadline(promise, ms, stage) {
+  let timer;
+  return Promise.race([
+    promise.finally(() => clearTimeout(timer)),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${stage} timeout after ${ms} ms`)), ms);
+    }),
+  ]);
+}
+
 async function connectLoopback(localStream) {
   const pc1 = new RTCPeerConnection({iceServers: []});
   const pc2 = new RTCPeerConnection({iceServers: []});
@@ -160,15 +171,26 @@ async function connectLoopback(localStream) {
   await pc2.setLocalDescription(answer);
   await pc1.setRemoteDescription(answer);
 
-  await tracksReady;
+  await withDeadline(tracksReady, 10000, 'remote track delivery');
   await new Promise((resolve, reject) => {
+    let timer;
+    const cleanup = () => {
+      clearTimeout(timer);
+      pc2.removeEventListener('iceconnectionstatechange', check);
+    };
     const check = () => {
       if (pc2.iceConnectionState === 'connected' || pc2.iceConnectionState === 'completed') {
+        cleanup();
         resolve();
       } else if (pc2.iceConnectionState === 'failed') {
+        cleanup();
         reject(new Error('ICE failed'));
       }
     };
+    timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`ICE connection timeout: ${pc2.iceConnectionState}`));
+    }, 10000);
     pc2.addEventListener('iceconnectionstatechange', check);
     check();
   });
@@ -181,15 +203,22 @@ async function readVideo(track, stopAtNumber, maxMs, stopSignal) {
   let ctx = canvas.getContext('2d', {willReadFrequently: true});
   const frames = [];
   const deadline = performance.now() + maxMs;
+  let pendingRead = null;
   while (performance.now() < deadline && !(stopSignal && stopSignal.stop)) {
+    if (!pendingRead) pendingRead = reader.read();
+    let timer;
     const result = await Promise.race([
-      reader.read(),
-      new Promise(resolve => setTimeout(() => resolve({done: true, timeout: true}),
-                                        Math.max(10, Math.min(200, deadline - performance.now())))),
+      pendingRead.then(value => ({timeout: false, value})),
+      new Promise(resolve => {
+        timer = setTimeout(() => resolve({timeout: true}),
+                           Math.max(10, Math.min(200, deadline - performance.now())));
+      }),
     ]);
+    clearTimeout(timer);
     if (result.timeout) continue;
-    if (result.done || !result.value) break;
-    const frame = result.value;
+    pendingRead = null;
+    if (result.value.done || !result.value.value) break;
+    const frame = result.value.value;
     const recv_us = Math.round(performance.now() * 1000);
     const w = frame.displayWidth, h = frame.displayHeight;
     if (canvas.width !== w || canvas.height !== h) {
@@ -205,7 +234,10 @@ async function readVideo(track, stopAtNumber, maxMs, stopSignal) {
     frames.push({n, recv_us, ts_us, w, h});
     if (n >= stopAtNumber) break;
   }
-  try { reader.cancel(); } catch {}
+  if (pendingRead) {
+    pendingRead.then(r => { if (r && !r.done && r.value) r.value.close(); }).catch(() => {});
+  }
+  try { await reader.cancel(); } catch {}
   return frames;
 }
 
@@ -214,15 +246,22 @@ async function readAudio(track, maxMs, stopSignal) {
   const chunks = [];
   let total = 0, rate = 48000;
   const deadline = performance.now() + maxMs;
+  let pendingRead = null;
   while (performance.now() < deadline && !stopSignal.stop) {
+    if (!pendingRead) pendingRead = reader.read();
+    let timer;
     const result = await Promise.race([
-      reader.read(),
-      new Promise(resolve => setTimeout(() => resolve({done: true, timeout: true}),
-                                        Math.max(10, Math.min(200, deadline - performance.now())))),
+      pendingRead.then(value => ({timeout: false, value})),
+      new Promise(resolve => {
+        timer = setTimeout(() => resolve({timeout: true}),
+                           Math.max(10, Math.min(200, deadline - performance.now())));
+      }),
     ]);
+    clearTimeout(timer);
     if (result.timeout) continue;
-    if (result.done || !result.value) break;
-    const data = result.value;
+    pendingRead = null;
+    if (result.value.done || !result.value.value) break;
+    const data = result.value.value;
     const recv_us = Math.round(performance.now() * 1000);
     rate = data.sampleRate;
     const buf = new Float32Array(data.numberOfFrames);
@@ -231,7 +270,10 @@ async function readAudio(track, maxMs, stopSignal) {
     chunks.push({start: total, len: buf.length, recv_us, buf});
     total += buf.length;
   }
-  try { reader.cancel(); } catch {}
+  if (pendingRead) {
+    pendingRead.then(r => { if (r && !r.done && r.value) r.value.close(); }).catch(() => {});
+  }
+  try { await reader.cancel(); } catch {}
   const pcm = new Float32Array(total);
   for (const c of chunks) pcm.set(c.buf, c.start);
   const meta = chunks.map(({start, len, recv_us}) => ({start, len, recv_us}));
@@ -424,7 +466,7 @@ async function runRevoke() {
     else t.addEventListener('ended', resolve, {once: true});
   })));
   report('ALLOY_PEER_REVOKE');
-  await ended;
+  await withDeadline(ended, 10000, 'track revocation');
   const after_revoke = await queryPerms();
   const ice_after_revoke = await gatherIce();
   const stream2 = await navigator.mediaDevices.getUserMedia({audio: true, video: true});

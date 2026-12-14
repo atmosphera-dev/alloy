@@ -53,7 +53,11 @@ generation, and the display options.
   binding and the device. They outlive streams and end with the document,
   `RevokeGrants`, `stream->End()`, `Unbind` or device removal. While the
   document holds a grant for one kind, a request for both asks only about
-  the other. Display capture never reuses consent.
+  the other. Display capture never reuses consent. An active document grant
+  (microphone for `AUDIO_CAPTURE`; camera or an active display video stream
+  for `VIDEO_CAPTURE`) also satisfies `MediaPermission` for that exact
+  document without writing to `ContentSettings`, so WebRTC ICE can gather
+  local candidates while granted and returns to denied once revoked or ended.
 - **Ending.** `OnCaptureRequestEnded(request_id, outcome, reason)` runs
   exactly once, also after `Allow` or `Deny`: `ADMITTED`, `DENIED`,
   `CANCELLED` (`DOCUMENT_ENDED`, `VIEW_CLOSED`, `UNBOUND` or `PAGE_ABORTED`)
@@ -177,15 +181,42 @@ independently. When the user stops sharing, end both.
 ## Playout reference
 
 The playout reference is for microphone echo cancellation, never for
-display audio. Create one per output device and share it between bindings
-with `SetPlayoutReference`. `ref->Write(interleaved, frames,
-audible_time_us, flags)` takes what will be heard, stamped with the time
-its first frame is heard (the write time plus the measured output delay);
-`DISCONTINUITY` marks a gap. Call `Reset()` when the output device changes.
+display audio. Create one per output device (`AlloyCreatePlayoutReference`)
+and share it across any number of regular and guest bindings with
+`SetPlayoutReference`. `Write` and `Reset` are callable from any thread and
+never block.
 
+- **Format and writes.** `ref->Write(interleaved, frames, audible_time_us,
+  flags)` takes 48000 Hz interleaved float32 (1 or 2 channels, up to 8192
+  frames) and re-chunks it into 10 ms packets. Each write fans out to every
+  attached binding (in guest views, over a sealed per-binding ring mapped
+  read-only). A slow or full binding misses the write, records a gap, and
+  gets a discontinuity before its next packets without blocking the writer or
+  other bindings. The write result reflects only the reference's own front
+  (`ACCEPTED`, `FULL` when no binding is attached, `INVALID` or `ENDED`).
+- **Timing and pairing.** `audible_time_us` is the future `CLOCK_MONOTONIC`
+  time the first frame will be heard (write time plus measured output delay),
+  on the same clock as the microphone's `first_sample_time_us`. Alloy queues
+  reference packets and releases each to the echo canceller just before the
+  first capture block whose capture time is at or after `audible_time_us`,
+  passing `delay = capture_time - audible_time` with no fixed delay constant.
+  Write reference packets ahead of when they are heard; reference audio that
+  arrives after its capture block has already passed is dropped and counted,
+  never paired with a later block.
+- **Discontinuities and reset.** `ALLOY_PLAYOUT_FLAG_DISCONTINUITY` (and
+  fan-out gaps) travel in order with the packets and clear the echo
+  canceller's playout FIFO; queued reference packets heard at or after the
+  new timeline are superseded. Call `ref->Reset()` when the output device
+  changes: it drops partial and queued packets, starts a new timeline, and
+  re-initializes APM so no stale delay estimate carries over.
+- **Lifetime.** `SetPlayoutReference(null)`, replacing the reference,
+  releasing the reference, `Unbind`, view close and guest disconnect each
+  detach that binding's reference exactly once, with no reference writes
+  reaching a retired binding.
 - **Regular views.** Page audio that plays natively keeps Chromium's own
   echo reference while no app reference is set. Setting one switches echo
-  cancellation to it, for apps that play page audio themselves.
+  cancellation to it, for apps that play page audio themselves; clearing it
+  switches back.
 - **Guest views.** Page audio always goes through the app, so echo
-  cancellation needs the app's reference. Without it there is no echo
-  reference.
+  cancellation needs the app's reference. Without it (or after detaching),
+  there is no echo reference.

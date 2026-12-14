@@ -5,7 +5,7 @@ index 6c25074..4e54f84 100644
 @@ -1986,7 +1986,9 @@ void MediaStreamManager::StopStreamDevice(
                 (device->type == MediaStreamType::DEVICE_VIDEO_CAPTURE &&
                  !request->ui_proxy->alloy_camera_endpoint().is_empty()) ||
-                (device->type == MediaStreamType::DISPLAY_VIDEO_CAPTURE &&
+                (IsAlloyDisplayVideoType(device->type) &&
 -                !request->ui_proxy->alloy_display_endpoint().is_empty()))) {
 +                !request->ui_proxy->alloy_display_endpoint().is_empty()) ||
 +               (device->type == MediaStreamType::DISPLAY_AUDIO_CAPTURE &&
@@ -14,7 +14,7 @@ index 6c25074..4e54f84 100644
              // device or releasing its UI request. StopDevice may close video
              // transport, so run it only after Core has handled the reason.
 @@ -3941,12 +3943,17 @@ void MediaStreamManager::HandleAccessRequestResponse(
-           request->ui_proxy && device.type == MediaStreamType::DISPLAY_VIDEO_CAPTURE
+           request->ui_proxy && IsAlloyDisplayVideoType(device.type)
                ? request->ui_proxy->alloy_display_endpoint()
                : base::UnguessableToken();
 +      const base::UnguessableToken display_audio_endpoint =
@@ -69,7 +69,7 @@ index a8a2a35..1b4dbcf 100644
    void ProcessStopRequestFromUI();
 @@ -258,6 +260,8 @@ void MediaStreamUIProxy::Core::RecordAlloyStop(
            ? release_alloy_microphone_
-           : type == blink::mojom::MediaStreamType::DISPLAY_VIDEO_CAPTURE
+           : IsAlloyDisplayVideoType(type)
                  ? release_alloy_display_
 +          : type == blink::mojom::MediaStreamType::DISPLAY_AUDIO_CAPTURE
 +                ? release_alloy_display_audio_
@@ -85,7 +85,7 @@ index a8a2a35..1b4dbcf 100644
      if (granted.has_value()) {
        auto stream = blink::mojom::StreamDevices::New();
 @@ -376,6 +381,14 @@ void MediaStreamUIProxy::Core::ProcessAlloyDisplayResponse(
-           blink::mojom::MediaStreamType::DISPLAY_VIDEO_CAPTURE,
+           request->video_type,
            kAlloyDisplayDeviceId, granted->source.label);
        video.display_media_info = AlloyDisplayMediaInformation(granted->source);
 +      if (!granted->audio.is_empty()) {

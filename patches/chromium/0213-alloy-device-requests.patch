@@ -131,7 +131,7 @@ index 4e54f84..789cf27 100644
 +              ? request->ui_proxy->alloy_camera_endpoint()
 +              : base::UnguessableToken();
        const base::UnguessableToken display_endpoint =
-           request->ui_proxy && device.type == MediaStreamType::DISPLAY_VIDEO_CAPTURE
+           request->ui_proxy && IsAlloyDisplayVideoType(device.type)
                ? request->ui_proxy->alloy_display_endpoint()
 diff --git a/content/browser/renderer_host/media/media_stream_ui_proxy.cc b/content/browser/renderer_host/media/media_stream_ui_proxy.cc
 index 8333397..4a370af 100644

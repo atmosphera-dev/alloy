@@ -65,7 +65,7 @@ index 2b7decc..dc0e807 100644
 +              }
 +              std::move(started).Run(std::move(device));
 +            },
-+            stream_type == blink::mojom::MediaStreamType::DISPLAY_VIDEO_CAPTURE
++            IsAlloyDisplayVideoType(stream_type)
 +                ? TakeAlloyDisplayDevice(device_id)
 +                : nullptr,
 +            params,
@@ -195,7 +195,7 @@ index 1649255..6c25074 100644
 +  bool IsAlloyDisplayRequest() const {
 +    return display_admission &&
 +           request_type() == blink::MEDIA_GENERATE_STREAM &&
-+           video_type() == MediaStreamType::DISPLAY_VIDEO_CAPTURE &&
++           IsAlloyDisplayVideoType(video_type()) &&
 +           (audio_type() == MediaStreamType::NO_SERVICE ||
 +            audio_type() == MediaStreamType::DISPLAY_AUDIO_CAPTURE);
 +  }
@@ -226,7 +226,7 @@ index 1649255..6c25074 100644
                 (device->type == MediaStreamType::DEVICE_VIDEO_CAPTURE &&
 -                !request->ui_proxy->alloy_camera_endpoint().is_empty()))) {
 +                !request->ui_proxy->alloy_camera_endpoint().is_empty()) ||
-+               (device->type == MediaStreamType::DISPLAY_VIDEO_CAPTURE &&
++               (IsAlloyDisplayVideoType(device->type) &&
 +                !request->ui_proxy->alloy_display_endpoint().is_empty()))) {
              // Post the reason for this exact session before stopping the
              // device or releasing its UI request. StopDevice may close video
@@ -272,7 +272,7 @@ index 1649255..6c25074 100644
            ? request->ui_proxy->alloy_camera_endpoint()
            : base::UnguessableToken();
 +      const base::UnguessableToken display_endpoint =
-+          request->ui_proxy && device.type == MediaStreamType::DISPLAY_VIDEO_CAPTURE
++          request->ui_proxy && IsAlloyDisplayVideoType(device.type)
 +              ? request->ui_proxy->alloy_display_endpoint()
 +              : base::UnguessableToken();
  #else
@@ -367,7 +367,7 @@ index 9fe23e1..a8a2a35 100644
 +  auto& release =
 +      type == blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE
 +          ? release_alloy_microphone_
-+          : type == blink::mojom::MediaStreamType::DISPLAY_VIDEO_CAPTURE
++          : IsAlloyDisplayVideoType(type)
 +                ? release_alloy_display_
 +                : release_alloy_camera_;
    release.RunAndReset(capture_reason);
@@ -445,7 +445,7 @@ index 9fe23e1..a8a2a35 100644
 +      auto stream = blink::mojom::StreamDevices::New();
 +      // The renderer sees neither the endpoint nor the app's source ID.
 +      auto& video = stream->video_device.emplace(
-+          blink::mojom::MediaStreamType::DISPLAY_VIDEO_CAPTURE,
++          request->video_type,
 +          kAlloyDisplayDeviceId, granted->source.label);
 +      video.display_media_info = AlloyDisplayMediaInformation(granted->source);
 +      devices.stream_devices.push_back(std::move(stream));
@@ -611,24 +611,33 @@ diff --git a/third_party/blink/renderer/modules/mediastream/user_media_processor
 index 40e74cc..7635133 100644
 --- a/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
 +++ b/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
-@@ -2566,7 +2566,8 @@ void UserMediaProcessor::OnLocalSourceStopped(
+@@ -54,6 +54,9 @@
+ #include "third_party/blink/renderer/modules/mediastream/processed_local_audio_source.h"
+ #include "third_party/blink/renderer/modules/mediastream/scoped_media_stream_tracer.h"
+ #include "third_party/blink/renderer/modules/mediastream/user_media_client.h"
++#if BUILDFLAG(IS_LINUX)
++#include "third_party/blink/renderer/modules/mediastream/alloy_video_constraints.h"
++#endif
+ #include "third_party/blink/renderer/platform/mediastream/media_stream_audio_processor_options.h"
+ #include "third_party/blink/renderer/platform/mediastream/media_stream_audio_source.h"
+ #include "third_party/blink/renderer/platform/mediastream/media_stream_audio_track.h"
+@@ -2566,7 +2569,8 @@ void UserMediaProcessor::OnLocalSourceStopped(
      }
      return;
    }
 -  if (device.type == mojom::blink::MediaStreamType::DEVICE_VIDEO_CAPTURE) {
 +  if (device.type == mojom::blink::MediaStreamType::DEVICE_VIDEO_CAPTURE ||
-+      device.type == mojom::blink::MediaStreamType::DISPLAY_VIDEO_CAPTURE) {
++      IsAlloyDisplayVideoType(device.type)) {
      GetMediaStreamDispatcherHost()->StopAlloyCapture(
          device_id, device.session_id(), Reason::kTrackStopped, {});
      return;
-@@ -2598,7 +2599,9 @@ void UserMediaProcessor::StopLocalSource(MediaStreamSource* source,
+@@ -2598,7 +2602,8 @@ void UserMediaProcessor::StopLocalSource(MediaStreamSource* source,
        MediaStreamAudioSource::From(source)->PrepareIntentionalStop(
            /*document_ended=*/true);
      } else if (device.type ==
 -               mojom::blink::MediaStreamType::DEVICE_VIDEO_CAPTURE) {
 +                   mojom::blink::MediaStreamType::DEVICE_VIDEO_CAPTURE ||
-+               device.type ==
-+                   mojom::blink::MediaStreamType::DISPLAY_VIDEO_CAPTURE) {
++               IsAlloyDisplayVideoType(device.type)) {
        GetMediaStreamDispatcherHost()->StopAlloyCapture(
            device_id, device.session_id(),
            mojom::blink::AlloyCaptureStopReason::kDocumentEnded, {});

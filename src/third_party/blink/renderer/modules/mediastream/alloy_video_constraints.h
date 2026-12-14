@@ -22,6 +22,10 @@ enum class AlloyVideoConstraintsPath {
 AlloyVideoConstraintsPath AlloyVideoConstraintsPathFor(
     mojom::MediaStreamType type);
 
+// Whether |type| is a getDisplayMedia video stream routed through Alloy's
+// display provider (including preferCurrentTab: true).
+bool IsAlloyDisplayVideoType(mojom::MediaStreamType type);
+
 }  // namespace blink
 
 #endif  // THIRD_PARTY_BLINK_RENDERER_MODULES_MEDIASTREAM_ALLOY_VIDEO_CONSTRAINTS_H_

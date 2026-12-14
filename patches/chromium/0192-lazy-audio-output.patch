@@ -230,8 +230,8 @@
 +    DCHECK(GetTaskRunner()->BelongsToCurrentThread());
 +#if defined(USE_PULSEAUDIO)
 +    if (!output_backend_chosen_) {
-+      output_backend_chosen_ = true;
-+      pulse::InitPulseOutput(&output_mainloop_, &output_context_);
++      output_backend_chosen_ =
++          pulse::InitPulseOutput(&output_mainloop_, &output_context_);
 +    }
 +    return output_context_ != nullptr;
 +#else

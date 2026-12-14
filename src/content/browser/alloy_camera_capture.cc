@@ -240,6 +240,9 @@ class CameraEndpoint final : public video_capture::mojom::Producer {
           mapping->second.size() < src.size()) {
         // A returned ID must already have a valid mapping. Resetting the
         // endpoint releases the service's outstanding buffer reservation.
+        // Release the slot before OnDisconnected() can synchronously revoke
+        // and destroy this endpoint.
+        frame.release.RunAndReset();
         OnDisconnected();
         return;
       }
@@ -250,7 +253,7 @@ class CameraEndpoint final : public video_capture::mojom::Producer {
       info->coded_size = format.frame_size;
       info->visible_rect = gfx::Rect(format.frame_size);
       info->natural_size = format.frame_size;
-      info->metadata.frame_rate = frame_rate_;
+      info->metadata.frame_rate = format.frame_rate;
       info->metadata.reference_time = frame.captured;
       info->color_space = frame.color_space;
       device_->OnFrameReadyInBuffer(id, std::move(info));

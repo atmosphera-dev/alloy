@@ -16,6 +16,7 @@
 #include "base/task/sequenced_task_runner.h"
 #include "brave/alloy/guest/capture/browser_microphone_transport.h"
 #include "brave/alloy/guest/capture/camera_catalog.h"
+#include "brave/alloy/guest/capture/display_device_feed.h"
 #include "brave/alloy/guest/capture/video_frame_pool.h"
 #include "content/browser/alloy_microphone_capture.h"
 #include "content/public/browser/alloy_document_state.h"
@@ -47,54 +48,12 @@ using alloy::capture::VideoFrameLayout;
 using alloy::capture::SubmittedVideoFrame;
 using alloy::capture::VideoStreamFront;
 using alloy::capture::VideoStartSettings;
-
-class AlloyDisplayDevice;
-
-// Shared by one stream's UI endpoint and its launched device. Device work is
-// posted to the device's own sequence, in submission order, so frames and
-// mute changes reach Chromium's receiver in the order the app produced them.
-class DisplayFeed : public base::RefCountedThreadSafe<DisplayFeed> {
- public:
-  using DeviceTask = base::OnceCallback<void(AlloyDisplayDevice&)>;
-
-  explicit DisplayFeed(base::RepeatingClosure refresh_on_ui)
-      : ui_(GetUIThreadTaskRunner({})),
-        refresh_on_ui_(std::move(refresh_on_ui)) {}
-
-  // Device sequence.
-  void Attach(base::WeakPtr<AlloyDisplayDevice> device) {
-    base::AutoLock lock(lock_);
-    device_runner_ = base::SequencedTaskRunner::GetCurrentDefault();
-    device_ = std::move(device);
-  }
-  void Detach() {
-    base::AutoLock lock(lock_);
-    device_runner_.reset();
-    device_.reset();
-  }
-  void RequestRefresh() { ui_->PostTask(FROM_HERE, refresh_on_ui_); }
-
-  // UI. False, and |task| is dropped, before launch or after the end.
-  bool Post(DeviceTask task);
-  // UI. The stream ended: the launched device reports the source as gone,
-  // so the page's track ends, and nothing else is delivered.
-  void End();
-
- private:
-  friend class base::RefCountedThreadSafe<DisplayFeed>;
-  ~DisplayFeed() = default;
-
-  const scoped_refptr<base::SequencedTaskRunner> ui_;
-  const base::RepeatingClosure refresh_on_ui_;
-  base::Lock lock_;
-  scoped_refptr<base::SequencedTaskRunner> device_runner_ GUARDED_BY(lock_);
-  base::WeakPtr<AlloyDisplayDevice> device_ GUARDED_BY(lock_);
-  bool ended_ GUARDED_BY(lock_) = false;
-};
+using DisplayFeed = alloy::capture::DisplayDeviceFeed;
 
 // The app-backed media::VideoCaptureDevice behind one admitted display
 // stream. It never touches a screen, a portal or a desktop capturer.
-class AlloyDisplayDevice final : public media::VideoCaptureDevice {
+class AlloyDisplayDevice final : public media::VideoCaptureDevice,
+                                 public DisplayFeed::Device {
  public:
   explicit AlloyDisplayDevice(scoped_refptr<DisplayFeed> feed)
       : feed_(std::move(feed)) {}
@@ -103,8 +62,15 @@ class AlloyDisplayDevice final : public media::VideoCaptureDevice {
   void AllocateAndStart(const media::VideoCaptureParams& params,
                         std::unique_ptr<Client> client) override {
     client_ = std::move(client);
+    bool initial_muted = false;
+    if (!feed_->Attach(weak_factory_.GetWeakPtr(), &initial_muted)) {
+      OnEnded();
+      return;
+    }
     client_->OnStarted();
-    feed_->Attach(weak_factory_.GetWeakPtr());
+    if (initial_muted) {
+      OnMuted(true);
+    }
   }
 
   void StopAndDeAllocate() override {
@@ -134,13 +100,13 @@ class AlloyDisplayDevice final : public media::VideoCaptureDevice {
     }
   }
 
-  void Muted(bool muted) {
+  void OnMuted(bool muted) override {
     if (client_) {
       client_->OnAlloyCaptureMuted(muted);
     }
   }
 
-  void Ended() {
+  void OnEnded() override {
     if (client_) {
       client_->OnError(
           media::VideoCaptureError::kVideoCaptureManagerDeviceConnectionLost,
@@ -153,34 +119,6 @@ class AlloyDisplayDevice final : public media::VideoCaptureDevice {
   std::unique_ptr<Client> client_;
   base::WeakPtrFactory<AlloyDisplayDevice> weak_factory_{this};
 };
-
-bool DisplayFeed::Post(DeviceTask task) {
-  base::AutoLock lock(lock_);
-  if (ended_ || !device_runner_) {
-    return false;
-  }
-  return device_runner_->PostTask(
-      FROM_HERE,
-      base::BindOnce(
-          [](base::WeakPtr<AlloyDisplayDevice> device, DeviceTask task) {
-            if (device) {
-              std::move(task).Run(*device);
-            }
-          },
-          device_, std::move(task)));
-}
-
-void DisplayFeed::End() {
-  {
-    base::AutoLock lock(lock_);
-    if (ended_) {
-      return;
-    }
-  }
-  Post(base::BindOnce([](AlloyDisplayDevice& device) { device.Ended(); }));
-  base::AutoLock lock(lock_);
-  ended_ = true;
-}
 
 // Endpoint ID -> feed, until the in-process launcher takes it (once) or the
 // stream retires.
@@ -273,9 +211,7 @@ class DisplayEndpoint {
       return false;
     }
     muted_ = muted;
-    feed_->Post(base::BindOnce(
-        [](bool muted, AlloyDisplayDevice& device) { device.Muted(muted); },
-        muted));
+    feed_->SetMuted(muted);
     return true;
   }
 
@@ -302,8 +238,9 @@ class DisplayEndpoint {
         [](base::span<const uint8_t> bytes, media::VideoCaptureFormat format,
            gfx::ColorSpace color_space, base::TimeTicks captured,
            base::TimeDelta timestamp, base::ScopedClosureRunner done,
-           AlloyDisplayDevice& device) {
-          device.Frame(bytes, format, color_space, captured, timestamp);
+           DisplayFeed::Device& device) {
+          static_cast<AlloyDisplayDevice&>(device).Frame(
+              bytes, format, color_space, captured, timestamp);
         },
         bytes, *chromium, color_space, captured, captured - first_capture_,
         base::ScopedClosureRunner(base::BindPostTask(
@@ -359,7 +296,7 @@ class BrowserDisplayTransport final : public DisplayTransport {
       return;
     }
     auto feed = base::MakeRefCounted<DisplayFeed>(
-        base::BindRepeating(refresh_, endpoint));
+        GetUIThreadTaskRunner({}), base::BindRepeating(refresh_, endpoint));
     Registry().Add(AlloyDisplayEndpointId(endpoint), feed);
     endpoints_.emplace(endpoint, std::make_unique<DisplayEndpoint>(
                                      info.owner.generation,
@@ -475,6 +412,11 @@ bool IsAlloyDisplayEndpoint(std::string_view id) {
 
 std::string AlloyDisplayEndpointId(base::UnguessableToken endpoint) {
   return kAlloyDisplayEndpointPrefix + endpoint.ToString();
+}
+
+bool IsAlloyDisplayVideoType(blink::mojom::MediaStreamType type) {
+  return type == blink::mojom::MediaStreamType::DISPLAY_VIDEO_CAPTURE ||
+         type == blink::mojom::MediaStreamType::DISPLAY_VIDEO_CAPTURE_THIS_TAB;
 }
 
 blink::mojom::MediaStreamRequestResult AlloyStartFailureResult(

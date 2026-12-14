@@ -35,5 +35,17 @@ TEST(AlloyVideoConstraintsTest, NoOtherSourceRestarts) {
   }
 }
 
+TEST(AlloyVideoConstraintsTest, DisplayVideoTypesIncludePreferCurrentTab) {
+  EXPECT_TRUE(IsAlloyDisplayVideoType(Type::DISPLAY_VIDEO_CAPTURE));
+  EXPECT_TRUE(IsAlloyDisplayVideoType(Type::DISPLAY_VIDEO_CAPTURE_THIS_TAB));
+  for (Type type : {Type::NO_SERVICE, Type::DEVICE_AUDIO_CAPTURE,
+                    Type::DEVICE_VIDEO_CAPTURE, Type::DISPLAY_AUDIO_CAPTURE,
+                    Type::DISPLAY_VIDEO_CAPTURE_SET,
+                    Type::GUM_DESKTOP_VIDEO_CAPTURE,
+                    Type::GUM_TAB_VIDEO_CAPTURE}) {
+    EXPECT_FALSE(IsAlloyDisplayVideoType(type)) << type;
+  }
+}
+
 }  // namespace
 }  // namespace blink

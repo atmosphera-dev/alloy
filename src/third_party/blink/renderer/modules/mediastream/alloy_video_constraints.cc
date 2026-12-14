@@ -11,4 +11,9 @@ AlloyVideoConstraintsPath AlloyVideoConstraintsPathFor(
              : AlloyVideoConstraintsPath::kAdaptFrames;
 }
 
+bool IsAlloyDisplayVideoType(mojom::MediaStreamType type) {
+  return type == mojom::MediaStreamType::DISPLAY_VIDEO_CAPTURE ||
+         type == mojom::MediaStreamType::DISPLAY_VIDEO_CAPTURE_THIS_TAB;
+}
+
 }  // namespace blink

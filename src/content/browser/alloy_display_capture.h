@@ -41,6 +41,9 @@ inline constexpr char kAlloyDisplayAudioDeviceId[] = "alloy-display-audio";
 inline constexpr char kAlloyDisplayEndpointPrefix[] = "alloy-display-endpoint-";
 bool IsAlloyDisplayEndpoint(std::string_view id);
 std::string AlloyDisplayEndpointId(base::UnguessableToken endpoint);
+// Whether |type| is a getDisplayMedia video stream routed through Alloy's
+// display provider (including preferCurrentTab: true).
+bool IsAlloyDisplayVideoType(blink::mojom::MediaStreamType type);
 
 // The page error for a failed start (v3 section 4, row 2).
 blink::mojom::MediaStreamRequestResult AlloyStartFailureResult(

@@ -195,6 +195,8 @@ class DisplayBroker {
   bool ProtocolFault(uint64_t stream_id);
   // Chromium asks for a frame (a static source); live streams only.
   void RequestRefresh(Endpoint endpoint);
+  // True while |document| has an active live display video capture stream.
+  bool HasActiveVideoStream(CaptureViewOwner::Document document) const;
   void Unbind(CaptureEndReason reason = CaptureEndReason::kUnbound);
 
  private:

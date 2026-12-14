@@ -789,5 +789,39 @@ TEST_F(MicrophoneBrokerTest, PlayoutReferenceReachesTheBindingsStreams) {
   EXPECT_EQ(2u, transport->references.size());
 }
 
+// Decision 2026-12-13 (g): HasAnyGrant reflects only active grants for that
+// exact document, returning false after revoke, stream End(), Unbind or
+// document retirement.
+TEST_F(MicrophoneBrokerTest, HasAnyGrantReflectsActiveDocumentGrantsOnly) {
+  Bind();
+  const auto other = view_owner->OpenDocument();
+  EXPECT_FALSE(broker->HasAnyGrant(document));
+  EXPECT_FALSE(broker->HasAnyGrant(other));
+  ASSERT_TRUE(broker->Grant(document, catalog_id));
+  EXPECT_TRUE(broker->HasAnyGrant(document));
+  EXPECT_FALSE(broker->HasAnyGrant(other));
+
+  broker->RevokeGrants(binding, document);
+  EXPECT_FALSE(broker->HasAnyGrant(document));
+
+  CaptureRelease release;
+  Live(&release);
+  ASSERT_TRUE(broker->HasAnyGrant(document));
+  ASSERT_TRUE(broker->EndStream(StreamId()));
+  tasks.RunUntilIdle();
+  EXPECT_FALSE(broker->HasAnyGrant(document));
+
+  ASSERT_TRUE(broker->Grant(document, catalog_id));
+  EXPECT_TRUE(broker->HasAnyGrant(document));
+  view_owner->RetireDocument(document);
+  EXPECT_FALSE(broker->HasAnyGrant(document));
+
+  ASSERT_TRUE(broker->Grant(other, catalog_id));
+  EXPECT_TRUE(broker->HasAnyGrant(other));
+  broker->Unbind(binding);
+  tasks.RunUntilIdle();
+  EXPECT_FALSE(broker->HasAnyGrant(other));
+}
+
 }  // namespace
 }  // namespace alloy::capture

@@ -539,6 +539,14 @@ void RevokeAlloyDisplayCapture(WebContents& view,
   }
 }
 
+bool HasAlloyDisplayVideoStreamForDocument(WebContents& view,
+                                           uint64_t document) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  auto* state = DisplayView::FromWebContents(&view);
+  return state && state->broker() &&
+         state->broker()->HasActiveVideoStream(document);
+}
+
 bool BindAlloyGuestDisplay(WebContents& view,
                            std::shared_ptr<DisplayProvider> provider) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);

@@ -180,6 +180,13 @@ bool MicrophoneBroker::HasConsent(Document document,
          found->second.contains(catalog_id);
 }
 
+bool MicrophoneBroker::HasAnyGrant(Document document) const {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  const auto found = grants_.find(document);
+  return owner_->IsLive(document) && found != grants_.end() &&
+         !found->second.empty();
+}
+
 void MicrophoneBroker::RevokeGrants(Binding binding, Document document) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   if (!provider_ || binding_ != binding) {

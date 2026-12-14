@@ -522,6 +522,12 @@ void RevokeAlloyCameraGrants(WebContents& view, uint64_t document) {
   }
 }
 
+bool HasAlloyCameraGrantForDocument(WebContents& view, uint64_t document) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  auto* state = CameraView::FromWebContents(&view);
+  return state && state->broker() && state->broker()->HasAnyGrant(document);
+}
+
 bool BindAlloyGuestCamera(WebContents& view,
                           std::shared_ptr<CameraProvider> provider,
                           std::vector<CameraCatalogEntry> catalog) {

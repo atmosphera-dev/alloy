@@ -162,6 +162,8 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
   std::vector<Entry> Catalog() const;
 
   bool HasConsent(Document document, const std::string& catalog_id) const;
+  // True when |document| currently holds any active microphone grant.
+  bool HasAnyGrant(Document document) const;
   // Revokes the document's microphone grants; its streams end REVOKED.
   void RevokeGrants(Binding binding, Document document);
   // v3 section 5: the binding's echo reference for its microphone streams,

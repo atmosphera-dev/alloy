@@ -42,6 +42,8 @@ CONTENT_EXPORT void UnbindAlloyCamera(WebContents& view);
 // grants drop, even while idle, and its camera streams end REVOKED.
 CONTENT_EXPORT void RevokeAlloyCameraGrants(WebContents& view,
                                             uint64_t document);
+CONTENT_EXPORT bool HasAlloyCameraGrantForDocument(WebContents& view,
+                                                   uint64_t document);
 
 // Regular-view ingress on UI. Only the stream ID issued by this view's
 // binding can address a feed; neither catalog nor Chromium endpoint IDs can.

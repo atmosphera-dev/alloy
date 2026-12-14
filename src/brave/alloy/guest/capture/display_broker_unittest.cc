@@ -690,5 +690,51 @@ TEST_F(DisplayAudioBrokerTest, PipeEndingsWithoutAPageReason) {
             provider_->endings);
 }
 
+// Decision 2026-12-13 (g): HasActiveVideoStream is true only while that exact
+// document has a live display video stream.
+TEST_F(DisplayBrokerTest, HasActiveVideoStreamReflectsLiveDocumentVideoOnly) {
+  const auto other = owner_->OpenDocument();
+  EXPECT_FALSE(broker_->HasActiveVideoStream(document_));
+  EXPECT_FALSE(broker_->HasActiveVideoStream(other));
+
+  auto release = Request();
+  ASSERT_TRUE(provider_->consent->Allow({kScreen, false}));
+  task_environment_.RunUntilIdle();
+  // Pending start is not live yet.
+  EXPECT_FALSE(broker_->HasActiveVideoStream(document_));
+  ASSERT_TRUE(provider_->reply->Started(kInitial, 3));
+  task_environment_.RunUntilIdle();
+  EXPECT_FALSE(broker_->HasActiveVideoStream(document_));
+  std::move(transport_->registered).Run(true);
+  EXPECT_TRUE(broker_->HasActiveVideoStream(document_));
+  EXPECT_FALSE(broker_->HasActiveVideoStream(other));
+
+  release.RunAndReset(CaptureStopReason::kTrackStopped);
+  task_environment_.RunUntilIdle();
+  EXPECT_FALSE(broker_->HasActiveVideoStream(document_));
+
+  // RevokeDocument and Unbind also clear it immediately.
+  auto release2 = Request();
+  ASSERT_TRUE(provider_->consent->Allow({kScreen, false}));
+  task_environment_.RunUntilIdle();
+  ASSERT_TRUE(provider_->reply->Started(kInitial, 3));
+  task_environment_.RunUntilIdle();
+  std::move(transport_->registered).Run(true);
+  EXPECT_TRUE(broker_->HasActiveVideoStream(document_));
+  broker_->RevokeDocument(document_, kCaptureKindDisplayVideo);
+  task_environment_.RunUntilIdle();
+  EXPECT_FALSE(broker_->HasActiveVideoStream(document_));
+
+  auto release3 = Request();
+  ASSERT_TRUE(provider_->consent->Allow({kScreen, false}));
+  task_environment_.RunUntilIdle();
+  ASSERT_TRUE(provider_->reply->Started(kInitial, 3));
+  task_environment_.RunUntilIdle();
+  std::move(transport_->registered).Run(true);
+  EXPECT_TRUE(broker_->HasActiveVideoStream(document_));
+  owner_->RetireDocument(document_);
+  EXPECT_FALSE(broker_->HasActiveVideoStream(document_));
+}
+
 }  // namespace
 }  // namespace alloy::capture

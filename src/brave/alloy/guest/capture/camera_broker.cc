@@ -51,6 +51,13 @@ bool CameraBroker::HasGrant(CaptureViewOwner::Document document,
          it->second.contains(device);
 }
 
+bool CameraBroker::HasAnyGrant(CaptureViewOwner::Document document) const {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  auto it = grants_.find(document);
+  return owner_->IsLive(document) && it != grants_.end() &&
+         !it->second.empty();
+}
+
 void CameraBroker::RevokeGrants(CaptureViewOwner::Document document) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   ForgetDocument(document);

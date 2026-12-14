@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/capture/display_broker.h"
 
+#include <algorithm>
 #include <utility>
 #include <vector>
 
@@ -520,6 +521,20 @@ void DisplayBroker::RequestRefresh(Endpoint endpoint) {
                         [](std::shared_ptr<DisplayProvider> provider,
                            uint64_t id) { provider->OnRefreshRequested(id); },
                         provider_, it->second.info.owner.generation));
+}
+
+bool DisplayBroker::HasActiveVideoStream(
+    CaptureViewOwner::Document document) const {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (!owner_->IsLive(document)) {
+    return false;
+  }
+  return std::ranges::any_of(streams_, [document](const auto& entry) {
+    const Stream& stream = entry.second;
+    return stream.info.owner.document == document &&
+           stream.info.kind == DisplayStreamKind::kVideo &&
+           stream.stage == Stage::kLive;
+  });
 }
 
 void DisplayBroker::Unbind(CaptureEndReason reason) {

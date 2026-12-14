@@ -62,6 +62,8 @@ CONTENT_EXPORT void UnbindAlloyDisplay(WebContents& view);
 CONTENT_EXPORT void RevokeAlloyDisplayCapture(WebContents& view,
                                               uint64_t document,
                                               uint32_t kinds);
+CONTENT_EXPORT bool HasAlloyDisplayVideoStreamForDocument(WebContents& view,
+                                                          uint64_t document);
 
 // Regular-view ingress on UI, addressed only by this binding's stream IDs.
 // Every frame may have its own size and pixel format.

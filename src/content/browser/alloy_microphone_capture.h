@@ -12,6 +12,7 @@
 #include "content/common/content_export.h"
 #include "content/public/browser/weak_document_ptr.h"
 #include "third_party/blink/public/common/mediastream/media_devices.h"
+#include "third_party/blink/public/common/permissions/permission_utils.h"
 
 namespace content {
 class AlloyCaptureDocument;
@@ -25,6 +26,14 @@ CONTENT_EXPORT alloy::capture::CaptureViewOwner::Document
 GetOrCreateAlloyCaptureDocumentID(RenderFrameHost& frame);
 CONTENT_EXPORT alloy::capture::CaptureViewOwner::Document
 GetAlloyCaptureDocumentID(RenderFrameHost& frame);
+
+// Decision 2026-12-13 (g): true when |frame|'s exact document holds an active
+// Alloy capture grant satisfying |permission| (microphone for AUDIO_CAPTURE;
+// camera or an active live display video stream for VIDEO_CAPTURE). Never
+// creates a document ID or writes ContentSettings.
+CONTENT_EXPORT bool HasAlloyCaptureGrantForDocument(
+    RenderFrameHost& frame,
+    blink::PermissionType permission);
 
 // Internal to the browser process. The embedder adapter installs the binding
 // in the exact WebContents, never in its context, process, or outer view.

@@ -666,5 +666,41 @@ TEST_F(CameraBrokerTest, AFailedReconfigureEndsTheDevice) {
   EXPECT_TRUE(transport_->reconfigurations.empty());
 }
 
+// Decision 2026-12-13 (g): HasAnyGrant reflects only active grants for that
+// exact document, returning false after revoke, stream End(), Unbind or
+// document retirement.
+TEST_F(CameraBrokerTest, HasAnyGrantReflectsActiveDocumentGrantsOnly) {
+  const auto other = owner_->OpenDocument();
+  EXPECT_FALSE(broker_->HasAnyGrant(document_));
+  EXPECT_FALSE(broker_->HasAnyGrant(other));
+  ASSERT_TRUE(broker_->Grant(document_, "test-camera"));
+  EXPECT_TRUE(broker_->HasAnyGrant(document_));
+  EXPECT_FALSE(broker_->HasAnyGrant(other));
+
+  broker_->RevokeGrants(document_);
+  EXPECT_FALSE(broker_->HasAnyGrant(document_));
+
+  ASSERT_TRUE(broker_->Grant(document_, "test-camera"));
+  Start();
+  const auto id = provider_->last_generation;
+  ASSERT_TRUE(provider_->reply->Started(kFormat, 2));
+  task_environment_.RunUntilIdle();
+  std::move(transport_->registered).Run(true);
+  EXPECT_TRUE(broker_->HasAnyGrant(document_));
+  ASSERT_TRUE(broker_->EndStream(id));
+  task_environment_.RunUntilIdle();
+  EXPECT_FALSE(broker_->HasAnyGrant(document_));
+
+  ASSERT_TRUE(broker_->Grant(document_, "test-camera"));
+  owner_->RetireDocument(document_);
+  EXPECT_FALSE(broker_->HasAnyGrant(document_));
+
+  ASSERT_TRUE(broker_->Grant(other, "test-camera"));
+  EXPECT_TRUE(broker_->HasAnyGrant(other));
+  broker_->Unbind();
+  task_environment_.RunUntilIdle();
+  EXPECT_FALSE(broker_->HasAnyGrant(other));
+}
+
 }  // namespace
 }  // namespace alloy::capture

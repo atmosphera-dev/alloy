@@ -85,6 +85,8 @@ class CameraBroker {
   bool Grant(CaptureViewOwner::Document document, const std::string& device);
   bool HasGrant(CaptureViewOwner::Document document,
                 const std::string& device) const;
+  // True when |document| currently holds any active camera grant.
+  bool HasAnyGrant(CaptureViewOwner::Document document) const;
   void RevokeGrants(CaptureViewOwner::Document document);
   void RemoveDevice(const std::string& device);
   // The view accepted a new camera catalog (v3 section 2, row 4): every

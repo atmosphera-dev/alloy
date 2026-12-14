@@ -170,6 +170,31 @@ CaptureOwner::Document GetAlloyCaptureDocumentID(RenderFrameHost& frame) {
   return document ? document->id() : 0;
 }
 
+bool HasAlloyCaptureGrantForDocument(RenderFrameHost& frame,
+                                     blink::PermissionType permission) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  if (!frame.IsRenderFrameLive()) {
+    return false;
+  }
+  auto* view = WebContents::FromRenderFrameHost(&frame);
+  if (!view || view->IsBeingDestroyed()) {
+    return false;
+  }
+  const uint64_t document = GetAlloyCaptureDocumentID(frame);
+  if (!document) {
+    return false;
+  }
+  if (permission == blink::PermissionType::AUDIO_CAPTURE) {
+    auto* capture = CaptureView::FromWebContents(view);
+    return capture && capture->broker()->HasAnyGrant(document);
+  }
+  if (permission == blink::PermissionType::VIDEO_CAPTURE) {
+    return HasAlloyCameraGrantForDocument(*view, document) ||
+           HasAlloyDisplayVideoStreamForDocument(*view, document);
+  }
+  return false;
+}
+
 void UnbindAlloyCapture(WebContents& view, Broker::Binding binding) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   if (auto* capture = CaptureView::FromWebContents(&view)) {

@@ -1,0 +1,141 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: 2026 Alex Indigo -->
+<!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
+<meta charset="utf-8">
+<title>echo probe</title>
+<script>
+// Phase 2C echo proof. The app (echo_fixture.h) plays a known far end into
+// the playout reference and writes the microphone as that far end D later,
+// 6 dB down, plus a 1 kHz near-end tone. This page records the microphone
+// as processed (echoCancellation per ?ec=, no noise suppression or gain
+// control) and reports per-segment levels: the far-end component by
+// projection on the known far end, the near end by a narrow-band filter.
+// The signals and the timeline mirror echo_fixture.h.
+const params = new URLSearchParams(location.search);
+const ec = params.get('ec') === '1';
+const delay = 48 * Number(params.get('d') || 40);
+const resetDelay = 48 * Number(params.get('d2') || 150);
+const mode = params.get('mode') || 'segments';
+const RATE = 48000;
+const SYNC_START = 24000, SYNC_END = 28800, FAR_START = 48000;
+const NEAR_START = 240000, BOTH_START = 336000, END = 432000;
+const RECORD = 10.5 * RATE;
+const report = text => { console.log(text); document.title = text; };
+
+function farEnd(samples) {
+  const out = new Float64Array(samples);
+  let state = 0x1234567;
+  const low = 1 - Math.exp(-2 * Math.PI * 4000 / RATE);
+  const high = Math.exp(-2 * Math.PI * 200 / RATE);
+  let lp = 0, hp = 0, previous = 0;
+  for (let n = 0; n < samples; ++n) {
+    state ^= state << 13; state >>>= 0;
+    state ^= state >>> 17;
+    state ^= state << 5; state >>>= 0;
+    const white = state / 4294967296 * 2 - 1;
+    lp += low * (white - lp);
+    hp = high * (hp + lp - previous);
+    previous = lp;
+    out[n] = 0.45 * hp;
+  }
+  return out;
+}
+const segmentsMode = mode === 'segments';
+const far = farEnd(END);
+const farOn = n => n >= FAR_START && n < END &&
+    (!segmentsMode || n < NEAR_START || n >= BOTH_START);
+const playedFar = far.map((value, n) => farOn(n) ? value : 0);
+const played = n => n >= 0 && n < END ? playedFar[n] : 0;
+
+// Goertzel power of |hz| over pcm[from, to), as dB of the tone's mean power.
+function tone(pcm, from, to, hz) {
+  const w = 2 * Math.PI * hz / RATE, c = 2 * Math.cos(w);
+  let s1 = 0, s2 = 0;
+  for (let i = from; i < to; ++i) { const s = pcm[i] + c * s1 - s2; s2 = s1; s1 = s; }
+  const power = s1 * s1 + s2 * s2 - c * s1 * s2;
+  const amplitude = 2 * Math.sqrt(power) / (to - from);
+  return 10 * Math.log10(amplitude * amplitude / 2 + 1e-20);
+}
+
+// The recorded index of the sync burst's first sample: a coarse 3 kHz
+// energy onset, refined by correlation with the burst itself.
+function onset(pcm) {
+  const hop = 240, energies = [];
+  for (let i = 0; i + hop <= Math.min(pcm.length, 4 * RATE); i += hop)
+    energies.push(tone(pcm, i, i + hop, 3000));
+  const peak = Math.max(...energies);
+  const coarse = energies.findIndex(e => e > peak - 6) * hop;
+  let best = -Infinity, at = coarse;
+  for (let start = Math.max(0, coarse - 480); start <= coarse + 480; ++start) {
+    let sum = 0;
+    for (let k = 0; k < SYNC_END - SYNC_START && start + k < pcm.length; ++k)
+      sum += pcm[start + k] * Math.sin(2 * Math.PI * 3000 * k / RATE);
+    if (sum > best) { best = sum; at = start; }
+  }
+  return at;
+}
+
+// The far-end component of the timeline window [from, to) (samples from
+// T0): the best least-squares projection on the played far end over lags
+// |lag| +-10 ms, as dB of mean power.
+function farLevel(pcm, base, from, to, lag) {
+  let best = 0;
+  for (let l = lag - 480; l <= lag + 480; ++l) {
+    let xy = 0, xx = 0;
+    for (let n = from; n < to; ++n) {
+      const x = played(n - l);
+      xy += pcm[base + n - SYNC_START] * x;
+      xx += x * x;
+    }
+    if (xx > 0) best = Math.max(best, xy * xy / xx / (to - from));
+  }
+  return 10 * Math.log10(best + 1e-20);
+}
+
+async function run() {
+  const stream = await navigator.mediaDevices.getUserMedia({audio: {
+    echoCancellation: ec, noiseSuppression: false, autoGainControl: false}});
+  const track = stream.getAudioTracks()[0];
+  const settings = track.getSettings();
+  const reader = new MediaStreamTrackProcessor({track}).readable.getReader();
+  const pcm = new Float32Array(RECORD);
+  let got = 0, ended = false, rate = 0;
+  while (got < RECORD) {
+    const {value, done} = await reader.read();
+    if (done) { ended = true; break; }
+    rate = value.sampleRate;
+    const frames = new Float32Array(value.numberOfFrames);
+    value.copyTo(frames, {planeIndex: 0, format: 'f32-planar'});
+    value.close();
+    const take = Math.min(frames.length, RECORD - got);
+    pcm.set(frames.subarray(0, take), got);
+    got += take;
+  }
+  track.stop();
+  const base = onset(pcm);
+  const have = n => base + n - SYNC_START <= got;
+  const result = {ec, mode, delay: delay / 48, rate, got, ended, base,
+                  echoCancellation: settings.echoCancellation};
+  const level = (from, to, lag) => have(to) ? farLevel(pcm, base, from, to, lag) : null;
+  // Segment 1's second half; the event cases' second half after the event.
+  result.seg1_far = level(144000, NEAR_START, delay);
+  // What the microphone got there: the far end 6 dB down.
+  let injected = 0;
+  for (let n = 144000; n < NEAR_START; ++n) injected += 0.25 * played(n - delay) ** 2;
+  result.injected_far = 10 * Math.log10(injected / (NEAR_START - 144000));
+  if (segmentsMode) {
+    result.seg2_near = have(BOTH_START) ?
+        tone(pcm, base + NEAR_START + 12000 - SYNC_START, base + BOTH_START - SYNC_START, 1000) : null;
+    result.seg3_far = level(BOTH_START + 12000, END, delay);
+    result.seg3_near = have(END) ?
+        tone(pcm, base + BOTH_START + 12000 - SYNC_START, base + END - SYNC_START, 1000) : null;
+  } else {
+    result.after_far = level(BOTH_START, END, mode === 'reset' ? resetDelay : delay);
+  }
+  for (const key of Object.keys(result))
+    if (typeof result[key] === 'number') result[key] = Math.round(result[key] * 100) / 100;
+  report('ALLOY_ECHO_RESULT ' + JSON.stringify(result));
+}
+addEventListener('load', () => run().catch(
+    error => report('ALLOY_ECHO_RESULT ' + JSON.stringify({error: String(error)}))), {once: true});
+</script>

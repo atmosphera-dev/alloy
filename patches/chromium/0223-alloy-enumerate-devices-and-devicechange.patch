@@ -1,0 +1,518 @@
+diff --git a/content/browser/renderer_host/media/media_devices_dispatcher_host.cc b/content/browser/renderer_host/media/media_devices_dispatcher_host.cc
+--- a/content/browser/renderer_host/media/media_devices_dispatcher_host.cc
++++ b/content/browser/renderer_host/media/media_devices_dispatcher_host.cc
+@@ -168,7 +168,11 @@ void MediaDevicesDispatcherHost::EnumerateDevices(
+   media_stream_manager_->media_devices_manager()->HandleEnumerateDevicesRequest(
+       render_frame_host_id_, devices_to_enumerate,
+       request_video_input_capabilities, request_audio_input_capabilities,
+-      std::move(client_callback));
++      std::move(client_callback)
++#if BUILDFLAG(IS_LINUX)
++      , microphone_admission_, camera_admission_
++#endif
++  );
+ }
+ 
+ void MediaDevicesDispatcherHost::GetVideoInputCapabilities(
+@@ -261,7 +265,11 @@ void MediaDevicesDispatcherHost::AddMediaDevicesListener(
+   uint32_t subscription_id =
+       media_stream_manager_->media_devices_manager()
+           ->SubscribeDeviceChangeNotifications(
+-              render_frame_host_id_, devices_to_subscribe, std::move(listener));
++              render_frame_host_id_, devices_to_subscribe, std::move(listener)
++#if BUILDFLAG(IS_LINUX)
++              , microphone_admission_, camera_admission_
++#endif
++          );
+   subscription_ids_.push_back(subscription_id);
+ }
+ 
+diff --git a/content/browser/renderer_host/media/media_devices_manager.h b/content/browser/renderer_host/media/media_devices_manager.h
+--- a/content/browser/renderer_host/media/media_devices_manager.h
++++ b/content/browser/renderer_host/media/media_devices_manager.h
+@@ -47,6 +47,10 @@ class AudioSystem;
+ 
+ namespace content {
+ 
++#if BUILDFLAG(IS_LINUX)
++class AlloyCameraAdmission;
++class AlloyMicrophoneAdmission;
++#endif
+ class MediaDevicesPermissionChecker;
+ class VideoCaptureManager;
+ 
+@@ -188,7 +192,14 @@ class CONTENT_EXPORT MediaDevicesManager
+       const BoolDeviceTypes& requested_types,
+       bool request_video_input_capabilities,
+       bool request_audio_input_capabilities,
+-      EnumerateDevicesCallback callback);
++      EnumerateDevicesCallback callback
++#if BUILDFLAG(IS_LINUX)
++      ,
++      std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission =
++          nullptr,
++      std::shared_ptr<const AlloyCameraAdmission> camera_admission = nullptr
++#endif
++  );
+ 
+   void AddAudioDeviceToOriginMap(GlobalRenderFrameHostId render_frame_host_id,
+                                  const blink::WebMediaDeviceInfo& device_info);
+@@ -204,8 +214,22 @@ class CONTENT_EXPORT MediaDevicesManager
+   uint32_t SubscribeDeviceChangeNotifications(
+       GlobalRenderFrameHostId render_frame_host_id,
+       const BoolDeviceTypes& subscribe_types,
+-      mojo::PendingRemote<blink::mojom::MediaDevicesListener> listener);
++      mojo::PendingRemote<blink::mojom::MediaDevicesListener> listener
++#if BUILDFLAG(IS_LINUX)
++      ,
++      std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission =
++          nullptr,
++      std::shared_ptr<const AlloyCameraAdmission> camera_admission = nullptr
++#endif
++  );
+   void UnsubscribeDeviceChangeNotifications(uint32_t subscription_id);
++#if BUILDFLAG(IS_LINUX)
++  // Clarification 9: notifies this view's active MediaDevicesListener
++  // subscriptions when the app updates its microphone or camera catalog.
++  void NotifyAlloyDevicesChanged(uint64_t view_id,
++                                 MediaDeviceType type,
++                                 blink::WebMediaDeviceInfoArray device_infos);
++#endif
+ 
+   // Tries to start device monitoring. If successful, enables caching of
+   // enumeration results for the device types supported by the monitor.
+@@ -343,6 +367,11 @@ class CONTENT_EXPORT MediaDevicesManager
+     // to tell if a new salt has been generated, meaning the subscription should
+     // be notified that device IDs have changed.
+     std::optional<std::string> last_seen_device_id_salt_;
++#if BUILDFLAG(IS_LINUX)
++    std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission;
++    std::shared_ptr<const AlloyCameraAdmission> camera_admission;
++    uint64_t alloy_view_id = 0;
++#endif
+   };
+ 
+   // Class containing the state of each spawned enumeration. This state is
+@@ -479,6 +508,47 @@ class CONTENT_EXPORT MediaDevicesManager
+                           const MediaDeviceSaltAndOrigin& salt_and_origin,
+                           bool has_permission,
+                           const MediaDeviceEnumeration& enumeration);
++#if BUILDFLAG(IS_LINUX)
++  struct AlloyEnumerationSnapshot;
++  void HandleAlloyEnumerateDevicesWithSalt(
++      uint64_t request_id,
++      GlobalRenderFrameHostId render_frame_host_id,
++      const BoolDeviceTypes& requested_types,
++      bool request_video_input_capabilities,
++      bool request_audio_input_capabilities,
++      EnumerateDevicesCallback callback,
++      std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission,
++      std::shared_ptr<const AlloyCameraAdmission> camera_admission,
++      const MediaDeviceSaltAndOrigin& salt_and_origin);
++  void OnAlloyInputsEnumerated(
++      uint64_t request_id,
++      GlobalRenderFrameHostId render_frame_host_id,
++      bool request_audio_output,
++      EnumerateDevicesCallback callback,
++      const MediaDeviceSaltAndOrigin& salt_and_origin,
++      AlloyEnumerationSnapshot snapshot);
++  void OnAlloyAudioOutputPermissionChecked(
++      uint64_t request_id,
++      GlobalRenderFrameHostId render_frame_host_id,
++      EnumerateDevicesCallback callback,
++      const MediaDeviceSaltAndOrigin& salt_and_origin,
++      AlloyEnumerationSnapshot snapshot,
++      bool has_output_permission);
++  void OnAlloyAudioOutputEnumerated(
++      GlobalRenderFrameHostId render_frame_host_id,
++      EnumerateDevicesCallback callback,
++      const MediaDeviceSaltAndOrigin& salt_and_origin,
++      bool has_output_permission,
++      AlloyEnumerationSnapshot snapshot,
++      const MediaDeviceEnumeration& enumeration);
++  void OnAlloyDeviceChangeReady(
++      uint32_t subscription_id,
++      MediaDeviceType type,
++      const blink::WebMediaDeviceInfoArray& device_infos,
++      const MediaDeviceSaltAndOrigin& salt_and_origin,
++      bool has_permission,
++      bool skip_notification);
++#endif
+ 
+ #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+   void RegisterVideoCaptureDevicesChangedObserver();
+diff --git a/content/browser/renderer_host/media/media_devices_manager.cc b/content/browser/renderer_host/media/media_devices_manager.cc
+--- a/content/browser/renderer_host/media/media_devices_manager.cc
++++ b/content/browser/renderer_host/media/media_devices_manager.cc
+@@ -28,6 +28,10 @@
+ #include "base/threading/thread_checker.h"
+ #include "base/time/time.h"
+ #include "build/build_config.h"
++#if BUILDFLAG(IS_LINUX)
++#include "content/browser/alloy_camera_capture.h"
++#include "content/browser/alloy_microphone_capture.h"
++#endif
+ #include "content/browser/media/media_devices_permission_checker.h"
+ #include "content/browser/renderer_host/media/media_stream_manager.h"
+ #include "content/browser/renderer_host/media/video_capture_manager.h"
+@@ -681,7 +685,13 @@ void MediaDevicesManager::HandleEnumerateDevicesRequest(
+     const BoolDeviceTypes& requested_types,
+     bool request_video_input_capabilities,
+     bool request_audio_input_capabilities,
+-    EnumerateDevicesCallback callback) {
++    EnumerateDevicesCallback callback
++#if BUILDFLAG(IS_LINUX)
++    ,
++    std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission,
++    std::shared_ptr<const AlloyCameraAdmission> camera_admission
++#endif
++) {
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M155);
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   CHECK(request_video_input_capabilities &&
+@@ -715,6 +724,23 @@ void MediaDevicesManager::HandleEnumerateDevicesRequest(
+       base::ToString(request_audio_input_capabilities).c_str(),
+       base::ToString(request_video_input_capabilities).c_str()));
+ 
++#if BUILDFLAG(IS_LINUX)
++  if (microphone_admission || camera_admission) {
++    GetUIThreadTaskRunner({})->PostTask(
++        FROM_HERE,
++        base::BindOnce(
++            get_salt_and_origin_cb_, render_frame_host_id,
++            base::BindPostTaskToCurrentDefault(base::BindOnce(
++                &MediaDevicesManager::HandleAlloyEnumerateDevicesWithSalt,
++                weak_factory_.GetWeakPtr(), request_id, render_frame_host_id,
++                requested_types, request_video_input_capabilities,
++                request_audio_input_capabilities, std::move(callback),
++                std::move(microphone_admission),
++                std::move(camera_admission)))));
++    return;
++  }
++#endif
++
+   GetUIThreadTaskRunner({})->PostTask(
+       FROM_HERE,
+       base::BindOnce(
+@@ -758,13 +784,32 @@ void MediaDevicesManager::GetSpeakerSelectionAndMicrophonePermissionState(
+ uint32_t MediaDevicesManager::SubscribeDeviceChangeNotifications(
+     GlobalRenderFrameHostId render_frame_host_id,
+     const BoolDeviceTypes& subscribe_types,
+-    mojo::PendingRemote<blink::mojom::MediaDevicesListener> listener) {
++    mojo::PendingRemote<blink::mojom::MediaDevicesListener> listener
++#if BUILDFLAG(IS_LINUX)
++    ,
++    std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission,
++    std::shared_ptr<const AlloyCameraAdmission> camera_admission
++#endif
++) {
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M155);
++#if BUILDFLAG(IS_LINUX)
++  const bool alloy_inputs =
++      microphone_admission != nullptr || camera_admission != nullptr;
++  bool start_audio_monitoring =
++      alloy_inputs
++          ? subscribe_types[static_cast<size_t>(MediaDeviceType::kMediaAudioOutput)]
++          : (subscribe_types[static_cast<size_t>(MediaDeviceType::kMediaAudioInput)] ||
++             subscribe_types[static_cast<size_t>(MediaDeviceType::kMediaAudioOutput)]);
++  bool start_video_monitoring =
++      alloy_inputs ? false
++                   : subscribe_types[static_cast<size_t>(MediaDeviceType::kMediaVideoInput)];
++#else
+   bool start_audio_monitoring =
+       subscribe_types[static_cast<size_t>(MediaDeviceType::kMediaAudioInput)] ||
+       subscribe_types[static_cast<size_t>(MediaDeviceType::kMediaAudioOutput)];
+   bool start_video_monitoring =
+       subscribe_types[static_cast<size_t>(MediaDeviceType::kMediaVideoInput)];
++#endif
+   DeviceStartMonitoringMode start_mode = DeviceStartMonitoringMode::kNone;
+   if (start_audio_monitoring && start_video_monitoring) {
+     start_mode = DeviceStartMonitoringMode::kStartAudioAndVideo;
+@@ -783,10 +825,16 @@ uint32_t MediaDevicesManager::SubscribeDeviceChangeNotifications(
+   media_devices_listener.set_disconnect_handler(
+       base::BindOnce(&MediaDevicesManager::UnsubscribeDeviceChangeNotifications,
+                      weak_factory_.GetWeakPtr(), subscription_id));
+-  subscriptions_.emplace(
+-      subscription_id,
+-      SubscriptionRequest(render_frame_host_id, subscribe_types,
+-                          std::move(media_devices_listener)));
++  SubscriptionRequest subscription(render_frame_host_id, subscribe_types,
++                                   std::move(media_devices_listener));
++#if BUILDFLAG(IS_LINUX)
++  subscription.alloy_view_id =
++      microphone_admission ? microphone_admission->view_id()
++                           : (camera_admission ? camera_admission->view_id() : 0);
++  subscription.microphone_admission = std::move(microphone_admission);
++  subscription.camera_admission = std::move(camera_admission);
++#endif
++  subscriptions_.emplace(subscription_id, std::move(subscription));
+ #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+   if (base::FeatureList::IsEnabled(kReleaseVideoSourceProviderIfNotInUse)) {
+     MaybeScheduleDisconnectVideoSourceProviderTimer();
+@@ -1638,6 +1686,13 @@ void MediaDevicesManager::UpdateSnapshot(
+   // as we may need to notify them anyway.
+   for (const auto& subscription : subscriptions_) {
+     const SubscriptionRequest& request = subscription.second;
++#if BUILDFLAG(IS_LINUX)
++    if ((request.microphone_admission || request.camera_admission) &&
++        (type == MediaDeviceType::kMediaAudioInput ||
++         type == MediaDeviceType::kMediaVideoInput)) {
++      continue;
++    }
++#endif
+     if (request.subscribe_types[static_cast<size_t>(type)]) {
+       GetUIThreadTaskRunner({})->PostTask(
+           FROM_HERE,
+@@ -1946,6 +2001,252 @@ void MediaDevicesManager::UpdateVideoCaptureHostsEmptyState(bool empty) {
+ }
+ #endif
+ 
++#if BUILDFLAG(IS_LINUX)
++struct MediaDevicesManager::AlloyEnumerationSnapshot {
++  AlloyEnumerationSnapshot()
++      : translated(static_cast<size_t>(MediaDeviceType::kNumMediaDeviceTypes)) {}
++  AlloyEnumerationSnapshot(AlloyEnumerationSnapshot&&) = default;
++  AlloyEnumerationSnapshot& operator=(AlloyEnumerationSnapshot&&) = default;
++  ~AlloyEnumerationSnapshot() = default;
++
++  std::vector<blink::WebMediaDeviceInfoArray> translated;
++  std::vector<VideoInputDeviceCapabilitiesPtr> video_capabilities;
++  std::vector<AudioInputDeviceCapabilitiesPtr> audio_capabilities;
++};
++
++void MediaDevicesManager::HandleAlloyEnumerateDevicesWithSalt(
++    uint64_t request_id,
++    GlobalRenderFrameHostId render_frame_host_id,
++    const BoolDeviceTypes& requested_types,
++    bool request_video_input_capabilities,
++    bool request_audio_input_capabilities,
++    EnumerateDevicesCallback callback,
++    std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission,
++    std::shared_ptr<const AlloyCameraAdmission> camera_admission,
++    const MediaDeviceSaltAndOrigin& salt_and_origin) {
++  CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M155);
++  const bool request_audio_output =
++      requested_types[static_cast<size_t>(MediaDeviceType::kMediaAudioOutput)];
++  GetUIThreadTaskRunner({})->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(
++          [](std::shared_ptr<const AlloyMicrophoneAdmission> microphone,
++             std::shared_ptr<const AlloyCameraAdmission> camera,
++             BoolDeviceTypes requested_types,
++             bool request_video_input_capabilities,
++             bool request_audio_input_capabilities,
++             const MediaDeviceSaltAndOrigin& salt_and_origin) {
++            AlloyEnumerationSnapshot snapshot;
++            if (requested_types[static_cast<size_t>(
++                    MediaDeviceType::kMediaAudioInput)] &&
++                microphone) {
++              const auto catalog = microphone->Catalog();
++              const bool has_grant = microphone->HasAnyGrant();
++              blink::WebMediaDeviceInfoArray raw;
++              raw.reserve(catalog.size());
++              for (const auto& entry : catalog) {
++                raw.emplace_back(entry.id, entry.label, entry.id);
++              }
++              snapshot.translated[static_cast<size_t>(
++                  MediaDeviceType::kMediaAudioInput)] =
++                  TranslateMediaDeviceInfoArray(has_grant, salt_and_origin, raw);
++              if (has_grant && request_audio_input_capabilities &&
++                  salt_and_origin.HasStorageAdmission()) {
++                snapshot.audio_capabilities = BuildAlloyAudioInputCapabilities(
++                    catalog, salt_and_origin);
++              }
++            }
++            if (requested_types[static_cast<size_t>(
++                    MediaDeviceType::kMediaVideoInput)] &&
++                camera) {
++              const auto catalog = camera->Catalog();
++              const bool has_grant = camera->HasAnyGrant();
++              blink::WebMediaDeviceInfoArray raw;
++              raw.reserve(catalog.size());
++              for (const auto& entry : catalog) {
++                raw.emplace_back(entry.id, entry.label, entry.group_id);
++              }
++              snapshot.translated[static_cast<size_t>(
++                  MediaDeviceType::kMediaVideoInput)] =
++                  TranslateMediaDeviceInfoArray(has_grant, salt_and_origin, raw);
++              if (has_grant && request_video_input_capabilities &&
++                  salt_and_origin.HasStorageAdmission()) {
++                snapshot.video_capabilities = BuildAlloyVideoInputCapabilities(
++                    catalog, salt_and_origin);
++              }
++            }
++            return snapshot;
++          },
++          std::move(microphone_admission), std::move(camera_admission),
++          requested_types, request_video_input_capabilities,
++          request_audio_input_capabilities, salt_and_origin),
++      base::BindOnce(&MediaDevicesManager::OnAlloyInputsEnumerated,
++                     weak_factory_.GetWeakPtr(), request_id,
++                     render_frame_host_id, request_audio_output,
++                     std::move(callback), salt_and_origin));
++}
++
++void MediaDevicesManager::OnAlloyInputsEnumerated(
++    uint64_t request_id,
++    GlobalRenderFrameHostId render_frame_host_id,
++    bool request_audio_output,
++    EnumerateDevicesCallback callback,
++    const MediaDeviceSaltAndOrigin& salt_and_origin,
++    AlloyEnumerationSnapshot snapshot) {
++  CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M155);
++  if (!request_audio_output) {
++    std::move(callback).Run(snapshot.translated,
++                            std::move(snapshot.video_capabilities),
++                            std::move(snapshot.audio_capabilities));
++    return;
++  }
++  permission_checker_->CheckPermission(
++      MediaDeviceType::kMediaAudioOutput, render_frame_host_id,
++      base::BindOnce(&MediaDevicesManager::OnAlloyAudioOutputPermissionChecked,
++                     weak_factory_.GetWeakPtr(), request_id,
++                     render_frame_host_id, std::move(callback), salt_and_origin,
++                     std::move(snapshot)));
++}
++
++void MediaDevicesManager::OnAlloyAudioOutputPermissionChecked(
++    uint64_t request_id,
++    GlobalRenderFrameHostId render_frame_host_id,
++    EnumerateDevicesCallback callback,
++    const MediaDeviceSaltAndOrigin& salt_and_origin,
++    AlloyEnumerationSnapshot snapshot,
++    bool has_output_permission) {
++  CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M155);
++  BoolDeviceTypes output_only;
++  output_only[static_cast<size_t>(MediaDeviceType::kMediaAudioOutput)] = true;
++  EnumerateDevices(
++      output_only,
++      base::BindOnce(&MediaDevicesManager::OnAlloyAudioOutputEnumerated,
++                     weak_factory_.GetWeakPtr(), render_frame_host_id,
++                     std::move(callback), salt_and_origin,
++                     has_output_permission, std::move(snapshot)),
++      request_id);
++}
++
++void MediaDevicesManager::OnAlloyAudioOutputEnumerated(
++    GlobalRenderFrameHostId render_frame_host_id,
++    EnumerateDevicesCallback callback,
++    const MediaDeviceSaltAndOrigin& salt_and_origin,
++    bool has_output_permission,
++    AlloyEnumerationSnapshot snapshot,
++    const MediaDeviceEnumeration& enumeration) {
++  CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M155);
++  constexpr size_t kOutput =
++      static_cast<size_t>(MediaDeviceType::kMediaAudioOutput);
++  snapshot.translated[kOutput] = TranslateMediaDeviceInfoArray(
++      has_output_permission, salt_and_origin, enumeration[kOutput]);
++  if (!audio_device_origin_map_.empty() && !has_output_permission &&
++      snapshot.translated[kOutput].size() == 1 &&
++      snapshot.translated[kOutput][0].device_id.empty()) {
++    snapshot.translated[kOutput].clear();
++    auto authorized_devices =
++        audio_device_origin_map_.find(render_frame_host_id);
++    if (authorized_devices != audio_device_origin_map_.end()) {
++      for (const auto& enum_device : enumeration[kOutput]) {
++        if (authorized_devices->second.contains(enum_device)) {
++          snapshot.translated[kOutput].push_back(TranslateMediaDeviceInfo(
++              /*has_permission=*/true, salt_and_origin, enum_device));
++        }
++      }
++    }
++  }
++  std::move(callback).Run(snapshot.translated,
++                          std::move(snapshot.video_capabilities),
++                          std::move(snapshot.audio_capabilities));
++}
++
++void MediaDevicesManager::NotifyAlloyDevicesChanged(
++    uint64_t view_id,
++    MediaDeviceType type,
++    blink::WebMediaDeviceInfoArray device_infos) {
++  CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M155);
++  if (!view_id || (type != MediaDeviceType::kMediaAudioInput &&
++                   type != MediaDeviceType::kMediaVideoInput)) {
++    return;
++  }
++  auto io_runner = base::SequencedTaskRunner::GetCurrentDefault();
++  for (const auto& [subscription_id, request] : subscriptions_) {
++    if (request.alloy_view_id != view_id ||
++        !request.subscribe_types[static_cast<size_t>(type)]) {
++      continue;
++    }
++    GetUIThreadTaskRunner({})->PostTask(
++        FROM_HERE,
++        base::BindOnce(
++            [](GetMediaDeviceSaltAndOriginCallback get_salt_cb,
++               GlobalRenderFrameHostId rfh_id,
++               std::shared_ptr<const AlloyMicrophoneAdmission> mic,
++               std::shared_ptr<const AlloyCameraAdmission> cam,
++               MediaDeviceType type,
++               blink::WebMediaDeviceInfoArray device_infos,
++               scoped_refptr<base::SequencedTaskRunner> io_runner,
++               base::WeakPtr<MediaDevicesManager> mdm,
++               uint32_t subscription_id) {
++              get_salt_cb.Run(
++                  rfh_id,
++                  base::BindOnce(
++                      [](std::shared_ptr<const AlloyMicrophoneAdmission> mic,
++                         std::shared_ptr<const AlloyCameraAdmission> cam,
++                         MediaDeviceType type,
++                         blink::WebMediaDeviceInfoArray device_infos,
++                         scoped_refptr<base::SequencedTaskRunner> io_runner,
++                         base::WeakPtr<MediaDevicesManager> mdm,
++                         uint32_t subscription_id,
++                         const MediaDeviceSaltAndOrigin& salt_and_origin) {
++                        const bool has_permission =
++                            type == MediaDeviceType::kMediaAudioInput
++                                ? (mic && mic->HasAnyGrant())
++                                : (cam && cam->HasAnyGrant());
++                        const bool skip_notification =
++                            !has_permission &&
++                            type == MediaDeviceType::kMediaVideoInput &&
++                            cam && cam->HasDisplayVideoStream();
++                        io_runner->PostTask(
++                            FROM_HERE,
++                            base::BindOnce(
++                                &MediaDevicesManager::OnAlloyDeviceChangeReady,
++                                mdm, subscription_id, type,
++                                std::move(device_infos), salt_and_origin,
++                                has_permission, skip_notification));
++                      },
++                      std::move(mic), std::move(cam), type,
++                      std::move(device_infos), std::move(io_runner),
++                      std::move(mdm), subscription_id));
++            },
++            get_salt_and_origin_cb_, request.render_frame_host_id,
++            request.microphone_admission, request.camera_admission, type,
++            device_infos, io_runner, weak_factory_.GetWeakPtr(),
++            subscription_id));
++  }
++}
++
++void MediaDevicesManager::OnAlloyDeviceChangeReady(
++    uint32_t subscription_id,
++    MediaDeviceType type,
++    const blink::WebMediaDeviceInfoArray& device_infos,
++    const MediaDeviceSaltAndOrigin& salt_and_origin,
++    bool has_permission,
++    bool skip_notification) {
++  CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M155);
++  auto it = subscriptions_.find(subscription_id);
++  if (it == subscriptions_.end()) {
++    return;
++  }
++  SubscriptionRequest& request = it->second;
++  request.last_seen_device_id_salt_ = salt_and_origin.device_id_salt();
++  if (skip_notification) {
++    return;
++  }
++  request.listener_->OnDevicesChanged(
++      type, TranslateMediaDeviceInfoArray(has_permission, salt_and_origin,
++                                          device_infos));
++}
++#endif
++
+ MediaDevicesManager::EnumerationState::EnumerationState() = default;
+ MediaDevicesManager::EnumerationState::EnumerationState(
+     EnumerationState&& other) = default;

@@ -81,6 +81,15 @@ std::vector<std::string> RemovedCameraIds(
   return removed;
 }
 
+bool HasVisibleCameraCatalogChanged(
+    base::span<const CameraCatalogEntry> before,
+    base::span<const CameraCatalogEntry> after) {
+  return !std::ranges::equal(
+      before, after, [](const CameraCatalogEntry& a, const CameraCatalogEntry& b) {
+        return a.id == b.id && a.label == b.label && a.group_id == b.group_id;
+      });
+}
+
 std::optional<VideoStreamFormat> FindCameraFormat(
     base::span<const VideoStreamFormat> formats,
     const media::VideoCaptureFormat& requested) {

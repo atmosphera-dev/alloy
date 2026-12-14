@@ -823,5 +823,110 @@ TEST_F(MicrophoneBrokerTest, HasAnyGrantReflectsActiveDocumentGrantsOnly) {
   EXPECT_FALSE(broker->HasAnyGrant(other));
 }
 
+TEST(MicrophoneCatalogVisibility, DetectsAddRemoveRenameAndReorder) {
+  const MicrophoneBroker::Entry base[] = {
+      {"cat-1", "USB Mic", 1},
+      {"cat-2", "Desk Mic", 2},
+  };
+  const MicrophoneBroker::Entry renamed[] = {
+      {"cat-1", "USB Mic Pro", 1},
+      {"cat-2", "Desk Mic", 2},
+  };
+  const MicrophoneBroker::Entry reordered[] = {
+      {"cat-2", "Desk Mic", 2},
+      {"cat-1", "USB Mic", 1},
+  };
+  const MicrophoneBroker::Entry added[] = {
+      {"cat-1", "USB Mic", 1},
+      {"cat-2", "Desk Mic", 2},
+      {"cat-3", "Boom Mic", 1},
+  };
+  EXPECT_FALSE(HasVisibleMicrophoneCatalogChanged({}, {}));
+  EXPECT_FALSE(HasVisibleMicrophoneCatalogChanged(base, base));
+  EXPECT_TRUE(HasVisibleMicrophoneCatalogChanged({}, base));
+  EXPECT_TRUE(HasVisibleMicrophoneCatalogChanged(base, {}));
+  EXPECT_TRUE(HasVisibleMicrophoneCatalogChanged(base, renamed));
+  EXPECT_TRUE(HasVisibleMicrophoneCatalogChanged(base, reordered));
+  EXPECT_TRUE(HasVisibleMicrophoneCatalogChanged(base, added));
+  EXPECT_TRUE(HasVisibleMicrophoneCatalogChanged(added, base));
+}
+
+// Clarification 9: catalog observers fire on visible changes (add, remove,
+// rename, reorder) and Unbind, after grants are updated, never on identical
+// or rejected catalogs.
+TEST_F(MicrophoneBrokerTest, ObserveCatalogChangedFiresOnlyOnVisibleChanges) {
+  std::vector<std::vector<std::string>> observed_labels;
+  std::vector<bool> observed_grant_state;
+  auto sub = broker->ObserveCatalogChanged(base::BindRepeating(
+      [](std::vector<std::vector<std::string>>* observed_labels,
+         std::vector<bool>* observed_grant_state,
+         MicrophoneBroker* broker_ptr,
+         CaptureViewOwner::Document doc,
+         const std::vector<MicrophoneBroker::Entry>& entries) {
+        std::vector<std::string> labels;
+        for (const auto& e : entries) {
+          labels.push_back(e.label);
+        }
+        observed_labels->push_back(std::move(labels));
+        observed_grant_state->push_back(broker_ptr->HasAnyGrant(doc));
+      },
+      base::Unretained(&observed_labels),
+      base::Unretained(&observed_grant_state),
+      base::Unretained(broker.get()), document));
+
+  Bind();
+  ASSERT_EQ(1u, observed_labels.size());
+  EXPECT_EQ((std::vector<std::string>{"Microphone"}), observed_labels.back());
+
+  // Identical list: no notification.
+  EXPECT_TRUE(broker->SetCatalog(binding, {{"mic", "Microphone", 1}}));
+  EXPECT_EQ(1u, observed_labels.size());
+
+  // Rejected catalog: no notification.
+  EXPECT_FALSE(
+      broker->SetCatalog(binding, {{"mic", "A", 1}, {"mic", "B", 1}}));
+  EXPECT_EQ(1u, observed_labels.size());
+
+  // Grant "mic", then add "mic2" -> fires while grant remains live.
+  ASSERT_TRUE(broker->Grant(document, catalog_id));
+  EXPECT_TRUE(
+      broker->SetCatalog(binding, {{"mic", "Microphone", 1}, {"mic2", "Second", 2}}));
+  ASSERT_EQ(2u, observed_labels.size());
+  EXPECT_EQ((std::vector<std::string>{"Microphone", "Second"}),
+            observed_labels.back());
+  EXPECT_TRUE(observed_grant_state.back());
+
+  // Rename "mic2" label -> fires, keeping its catalog ID.
+  const std::string mic2_id = broker->CatalogId("mic2");
+  EXPECT_TRUE(broker->SetCatalog(
+      binding, {{"mic", "Microphone", 1}, {"mic2", "Second Renamed", 2}}));
+  ASSERT_EQ(3u, observed_labels.size());
+  EXPECT_EQ((std::vector<std::string>{"Microphone", "Second Renamed"}),
+            observed_labels.back());
+  EXPECT_EQ(mic2_id, broker->CatalogId("mic2"));
+
+  // Reorder -> fires.
+  EXPECT_TRUE(broker->SetCatalog(
+      binding, {{"mic2", "Second Renamed", 2}, {"mic", "Microphone", 1}}));
+  ASSERT_EQ(4u, observed_labels.size());
+  EXPECT_EQ((std::vector<std::string>{"Second Renamed", "Microphone"}),
+            observed_labels.back());
+
+  // Removing granted "mic" drops its grant BEFORE notifying.
+  EXPECT_TRUE(broker->SetCatalog(binding, {{"mic2", "Second Renamed", 2}}));
+  ASSERT_EQ(5u, observed_labels.size());
+  EXPECT_EQ((std::vector<std::string>{"Second Renamed"}),
+            observed_labels.back());
+  EXPECT_FALSE(observed_grant_state.back());
+
+  // Grant "mic2", then Unbind -> fires empty list after grants are cleared.
+  ASSERT_TRUE(broker->Grant(document, broker->CatalogId("mic2")));
+  broker->Unbind(binding);
+  tasks.RunUntilIdle();
+  ASSERT_EQ(6u, observed_labels.size());
+  EXPECT_TRUE(observed_labels.back().empty());
+  EXPECT_FALSE(observed_grant_state.back());
+}
+
 }  // namespace
 }  // namespace alloy::capture

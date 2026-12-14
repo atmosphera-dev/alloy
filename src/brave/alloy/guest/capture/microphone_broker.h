@@ -192,6 +192,11 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
   // Runs as the provider unbinds or the view closes, before OnUnbound.
   base::CallbackListSubscription ObserveUnbind(
       base::RepeatingCallback<void(CaptureEndReason)> callback);
+  // Clarification 9: runs when SetCatalog or Unbind changes the page-visible
+  // microphone list (add, remove, label change, reorder), after grants and
+  // streams reflect the new catalog.
+  base::CallbackListSubscription ObserveCatalogChanged(
+      base::RepeatingCallback<void(const std::vector<Entry>&)> callback);
   base::WeakPtr<MicrophoneBroker> GetWeakPtr() {
     return weak_factory_.GetWeakPtr();
   }
@@ -276,12 +281,19 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
   std::map<Endpoint, Stream> streams_;
   scoped_refptr<PlayoutReference> reference_;
   base::RepeatingCallbackList<void(CaptureEndReason)> unbinding_;
+  base::RepeatingCallbackList<void(const std::vector<Entry>&)> catalog_changed_;
   bool closed_ = false;
   SEQUENCE_CHECKER(sequence_checker_);
   base::CallbackListSubscription document_retirement_;
   base::CallbackListSubscription view_closed_;
   base::WeakPtrFactory<MicrophoneBroker> weak_factory_{this};
 };
+
+// Clarification 9: true when the page-visible microphone list changed (device
+// added, removed, reordered, ID or label changed).
+bool HasVisibleMicrophoneCatalogChanged(
+    base::span<const MicrophoneBroker::Entry> before,
+    base::span<const MicrophoneBroker::Entry> after);
 
 }  // namespace alloy::capture
 

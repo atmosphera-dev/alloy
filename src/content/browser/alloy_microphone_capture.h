@@ -13,9 +13,11 @@
 #include "content/public/browser/weak_document_ptr.h"
 #include "third_party/blink/public/common/mediastream/media_devices.h"
 #include "third_party/blink/public/common/permissions/permission_utils.h"
+#include "third_party/blink/public/mojom/mediastream/media_devices.mojom-forward.h"
 
 namespace content {
 class AlloyCaptureDocument;
+class MediaDeviceSaltAndOrigin;
 class RenderFrameHost;
 class WebContents;
 struct MediaStreamRequest;
@@ -34,6 +36,18 @@ GetAlloyCaptureDocumentID(RenderFrameHost& frame);
 CONTENT_EXPORT bool HasAlloyCaptureGrantForDocument(
     RenderFrameHost& frame,
     blink::PermissionType permission);
+
+// Clarification 9: notifies MediaDevicesManager on IO when a view's
+// microphone or camera catalog visibly changes.
+CONTENT_EXPORT void NotifyAlloyMediaDevicesChanged(
+    uint64_t view_id,
+    blink::mojom::MediaDeviceType type,
+    blink::WebMediaDeviceInfoArray devices);
+
+CONTENT_EXPORT std::vector<blink::mojom::AudioInputDeviceCapabilitiesPtr>
+BuildAlloyAudioInputCapabilities(
+    const std::vector<alloy::capture::MicrophoneBroker::Entry>& catalog,
+    const MediaDeviceSaltAndOrigin& salt_and_origin);
 
 // Internal to the browser process. The embedder adapter installs the binding
 // in the exact WebContents, never in its context, process, or outer view.
@@ -109,13 +123,16 @@ class CONTENT_EXPORT AlloyMicrophoneAdmission {
   ~AlloyMicrophoneAdmission();
 
   RenderFrameHost* GetLiveFrame() const;
+  uint64_t view_id() const { return view_id_; }
   std::vector<alloy::capture::MicrophoneBroker::Entry> Catalog() const;
   blink::WebMediaDeviceInfoArray Enumerate() const;
   bool HasConsent(const std::string& id) const;
+  bool HasAnyGrant() const;
 
  private:
   WeakDocumentPtr document_;
   base::WeakPtr<AlloyCaptureDocument> admission_;
+  uint64_t view_id_ = 0;
 };
 
 }  // namespace content

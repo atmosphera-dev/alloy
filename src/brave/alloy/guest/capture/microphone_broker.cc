@@ -97,6 +97,7 @@ void MicrophoneBroker::RetireAll(CaptureEndReason reason) {
   if (!provider_) {
     return;
   }
+  const bool had_devices = !catalog_.empty();
   binding_ = {};
   catalog_.clear();
   grants_.clear();
@@ -104,6 +105,9 @@ void MicrophoneBroker::RetireAll(CaptureEndReason reason) {
   // Pending requests end before the streams, and all before OnUnbound.
   unbinding_.Notify(reason);
   RetireMatchingStreams([](const Stream&) { return true; }, reason);
+  if (had_devices) {
+    catalog_changed_.Notify(std::vector<Entry>{});
+  }
   // Every ending above was posted first, so OnUnbound comes last.
   runner_->PostTask(FROM_HERE,
                     base::BindOnce(
@@ -111,6 +115,16 @@ void MicrophoneBroker::RetireAll(CaptureEndReason reason) {
                           provider->OnUnbound();
                         },
                         std::move(provider_)));
+}
+
+bool HasVisibleMicrophoneCatalogChanged(
+    base::span<const MicrophoneBroker::Entry> before,
+    base::span<const MicrophoneBroker::Entry> after) {
+  return !std::ranges::equal(
+      before, after,
+      [](const MicrophoneBroker::Entry& a, const MicrophoneBroker::Entry& b) {
+        return a.id == b.id && a.label == b.label;
+      });
 }
 
 bool IsValidMicrophoneCatalog(base::span<const MicrophoneDevice> devices) {
@@ -130,6 +144,7 @@ bool MicrophoneBroker::SetCatalog(Binding binding,
   if (!provider_ || binding_ != binding || !IsValidMicrophoneCatalog(devices)) {
     return false;
   }
+  const auto before = Catalog();
   std::set<std::string> removed;
   for (const auto& existing : catalog_) {
     removed.insert(existing.catalog_id);
@@ -154,6 +169,10 @@ bool MicrophoneBroker::SetCatalog(Binding binding,
         return removed.contains(stream.catalog_id);
       },
       CaptureEndReason::kDeviceRemoved);
+  const auto after = Catalog();
+  if (HasVisibleMicrophoneCatalogChanged(before, after)) {
+    catalog_changed_.Notify(after);
+  }
   return true;
 }
 
@@ -247,6 +266,12 @@ base::CallbackListSubscription MicrophoneBroker::ObserveUnbind(
     base::RepeatingCallback<void(CaptureEndReason)> callback) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   return unbinding_.Add(std::move(callback));
+}
+
+base::CallbackListSubscription MicrophoneBroker::ObserveCatalogChanged(
+    base::RepeatingCallback<void(const std::vector<Entry>&)> callback) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  return catalog_changed_.Add(std::move(callback));
 }
 
 MicrophoneBroker::Endpoint MicrophoneBroker::StartRequested(

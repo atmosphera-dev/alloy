@@ -8,16 +8,24 @@
 #include "base/check.h"
 #include "base/supports_user_data.h"
 #include "brave/alloy/guest/capture/browser_microphone_transport.h"
+#include "brave/alloy/guest/capture/native_audio_input.h"
 #include "content/browser/alloy_camera_capture.h"
 #include "content/browser/alloy_display_capture.h"
+#include "content/browser/media/media_devices_util.h"
+#include "content/browser/renderer_host/media/media_devices_manager.h"
+#include "content/browser/renderer_host/media/media_stream_manager.h"
 #include "content/public/browser/alloy_capture_view.h"
 #include "content/public/browser/alloy_document_state.h"
+#include "content/public/browser/browser_task_traits.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/media_stream_request.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/browser/web_contents_user_data.h"
+#include "media/base/audio_parameters.h"
+#include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom.h"
+#include "third_party/blink/public/mojom/mediastream/media_devices.mojom.h"
 #include "url/origin.h"
 
 namespace content {
@@ -45,6 +53,7 @@ class AlloyCaptureDocument final : public base::SupportsUserData::Data {
 
   scoped_refptr<Broker> broker() const { return broker_; }
   Broker::Document id() const { return id_; }
+  uint64_t view_id() const { return owner_->view_id(); }
   base::WeakPtr<AlloyCaptureDocument> GetWeakPtr() {
     return weak_factory_.GetWeakPtr();
   }
@@ -107,11 +116,24 @@ class CaptureView final : public WebContentsObserver,
             owner_, alloy::capture::CreateBrowserMicrophoneTransport())),
         requests_(owner_) {
     requests_.SetMicrophone(broker_->GetWeakPtr());
+    catalog_changed_ = broker_->ObserveCatalogChanged(base::BindRepeating(
+        [](uint64_t view_id, const std::vector<Broker::Entry>& entries) {
+          blink::WebMediaDeviceInfoArray devices;
+          devices.reserve(entries.size());
+          for (const auto& entry : entries) {
+            devices.emplace_back(entry.id, entry.label, entry.id);
+          }
+          NotifyAlloyMediaDevicesChanged(
+              view_id, blink::mojom::MediaDeviceType::kMediaAudioInput,
+              std::move(devices));
+        },
+        owner_->view_id()));
   }
 
   const std::shared_ptr<CaptureOwner> owner_;
   const scoped_refptr<Broker> broker_;
   alloy::capture::DeviceRequests requests_;
+  base::CallbackListSubscription catalog_changed_;
   WEB_CONTENTS_USER_DATA_KEY_DECL();
 };
 
@@ -195,6 +217,55 @@ bool HasAlloyCaptureGrantForDocument(RenderFrameHost& frame,
   return false;
 }
 
+void NotifyAlloyMediaDevicesChanged(uint64_t view_id,
+                                    blink::mojom::MediaDeviceType type,
+                                    blink::WebMediaDeviceInfoArray devices) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  if (!view_id || !BrowserThread::IsThreadInitialized(BrowserThread::IO)) {
+    return;
+  }
+  GetIOThreadTaskRunner({})->PostTask(
+      FROM_HERE,
+      base::BindOnce(
+          [](uint64_t view_id, blink::mojom::MediaDeviceType type,
+             blink::WebMediaDeviceInfoArray devices) {
+            auto* msm = MediaStreamManager::GetInstance();
+            auto* mdm = msm ? msm->media_devices_manager() : nullptr;
+            if (mdm) {
+              mdm->NotifyAlloyDevicesChanged(view_id, type, std::move(devices));
+            }
+          },
+          view_id, type, std::move(devices)));
+}
+
+std::vector<blink::mojom::AudioInputDeviceCapabilitiesPtr>
+BuildAlloyAudioInputCapabilities(
+    const std::vector<Broker::Entry>& catalog,
+    const MediaDeviceSaltAndOrigin& salt_and_origin) {
+  std::vector<blink::mojom::AudioInputDeviceCapabilitiesPtr> result;
+  result.reserve(catalog.size());
+  for (const auto& entry : catalog) {
+    const media::AudioParameters params(
+        media::AudioParameters::AUDIO_PCM_LOW_LATENCY,
+        entry.channels == 1 ? media::ChannelLayoutConfig::Mono()
+                            : media::ChannelLayoutConfig::Stereo(),
+        alloy::capture::kMicrophoneSampleRate,
+        alloy::capture::kMicrophonePacketFrames);
+    auto capabilities = blink::mojom::AudioInputDeviceCapabilities::New();
+    capabilities->device_id =
+        GetHMACForRawMediaDeviceID(salt_and_origin, entry.id);
+    capabilities->group_id = GetHMACForRawMediaDeviceID(
+        salt_and_origin, entry.id, /*use_group_salt=*/true);
+    capabilities->parameters = params;
+    capabilities->is_valid = params.IsValid();
+    capabilities->channels = params.channels();
+    capabilities->sample_rate = params.sample_rate();
+    capabilities->latency = params.GetBufferDuration();
+    result.push_back(std::move(capabilities));
+  }
+  return result;
+}
+
 void UnbindAlloyCapture(WebContents& view, Broker::Binding binding) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   if (auto* capture = CaptureView::FromWebContents(&view)) {
@@ -242,7 +313,8 @@ scoped_refptr<Broker> InstallAlloyGuestMicrophoneBroker(
 
 AlloyMicrophoneAdmission::AlloyMicrophoneAdmission(RenderFrameHost& frame)
     : document_(frame.GetWeakDocumentPtr()),
-      admission_(AdmitCaptureDocument(frame)) {
+      admission_(AdmitCaptureDocument(frame)),
+      view_id_(admission_ ? admission_->view_id() : 0) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
 }
 
@@ -277,6 +349,14 @@ blink::WebMediaDeviceInfoArray AlloyMicrophoneAdmission::Enumerate() const {
 bool AlloyMicrophoneAdmission::HasConsent(const std::string& id) const {
   return GetLiveFrame() &&
          admission_->broker()->HasConsent(admission_->id(), id);
+}
+
+bool AlloyMicrophoneAdmission::HasAnyGrant() const {
+  auto* frame = GetLiveFrame();
+  return frame &&
+         frame->IsFeatureEnabled(
+             network::mojom::PermissionsPolicyFeature::kMicrophone) &&
+         admission_->broker()->HasAnyGrant(admission_->id());
 }
 
 alloy::capture::DeviceRequests* GetOrCreateAlloyDeviceRequests(

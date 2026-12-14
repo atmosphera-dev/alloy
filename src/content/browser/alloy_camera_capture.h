@@ -15,6 +15,7 @@
 #include "media/capture/video_capture_types.h"
 #include "content/public/browser/weak_document_ptr.h"
 #include "third_party/blink/public/common/mediastream/media_devices.h"
+#include "third_party/blink/public/mojom/mediastream/media_devices.mojom-forward.h"
 
 namespace base {
 class SupportsUserData;
@@ -24,6 +25,7 @@ class ColorSpace;
 }
 
 namespace content {
+class MediaDeviceSaltAndOrigin;
 class RenderFrameHost;
 class WebContents;
 struct MediaStreamRequest;
@@ -44,6 +46,11 @@ CONTENT_EXPORT void RevokeAlloyCameraGrants(WebContents& view,
                                             uint64_t document);
 CONTENT_EXPORT bool HasAlloyCameraGrantForDocument(WebContents& view,
                                                    uint64_t document);
+
+CONTENT_EXPORT std::vector<blink::mojom::VideoInputDeviceCapabilitiesPtr>
+BuildAlloyVideoInputCapabilities(
+    const std::vector<alloy::capture::CameraCatalogEntry>& catalog,
+    const MediaDeviceSaltAndOrigin& salt_and_origin);
 
 // Regular-view ingress on UI. Only the stream ID issued by this view's
 // binding can address a feed; neither catalog nor Chromium endpoint IDs can.
@@ -103,8 +110,11 @@ class CONTENT_EXPORT AlloyCameraAdmission {
   ~AlloyCameraAdmission();
 
   RenderFrameHost* GetLiveFrame() const;
+  uint64_t view_id() const { return view_id_; }
   std::vector<alloy::capture::CameraCatalogEntry> Catalog() const;
   blink::WebMediaDeviceInfoArray Enumerate() const;
+  bool HasAnyGrant() const;
+  bool HasDisplayVideoStream() const;
   // The request phase's camera candidates for Chromium's resolved selection:
   // each with its selected format and the device's advertised formats.
   std::vector<alloy::capture::CameraStreamInfo> StreamCandidates(
@@ -114,6 +124,7 @@ class CONTENT_EXPORT AlloyCameraAdmission {
   const WeakDocumentPtr document_;
   const base::WeakPtr<base::SupportsUserData> owner_;
   const uint64_t document_id_;
+  const uint64_t view_id_;
 };
 
 }  // namespace content

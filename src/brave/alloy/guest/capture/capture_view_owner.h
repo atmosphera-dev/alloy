@@ -26,6 +26,7 @@ class CaptureViewOwner {
   CaptureViewOwner(uint64_t view, std::shared_ptr<guest::ViewReferee> referee);
   ~CaptureViewOwner();
 
+  uint64_t view_id() const { return view_; }
   Document OpenDocument();
   bool IsLive(Document document) const;
   std::optional<Admission> Admit(Document document,

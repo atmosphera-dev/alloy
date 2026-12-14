@@ -37,6 +37,13 @@ std::vector<std::string> RemovedCameraIds(
     base::span<const CameraCatalogEntry> before,
     base::span<const CameraCatalogEntry> after);
 
+// Clarification 9: true when the page-visible camera list changed (device
+// added, removed, reordered, label or group ID changed). Format-only changes
+// return false so they don't trigger spurious devicechange events.
+bool HasVisibleCameraCatalogChanged(
+    base::span<const CameraCatalogEntry> before,
+    base::span<const CameraCatalogEntry> after);
+
 // The device format Chromium's |requested| format names, if any.
 std::optional<VideoStreamFormat> FindCameraFormat(
     base::span<const VideoStreamFormat> formats,

@@ -17,7 +17,9 @@
 #include "base/memory/unsafe_shared_memory_region.h"
 #include "base/supports_user_data.h"
 #include "brave/alloy/guest/capture/camera_broker.h"
+#include "content/browser/alloy_display_capture.h"
 #include "content/browser/alloy_microphone_capture.h"
+#include "content/browser/media/media_devices_util.h"
 #include "content/public/browser/alloy_document_state.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/media_stream_request.h"
@@ -31,11 +33,13 @@
 #include "media/capture/video/video_capture_device_info.h"
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/bindings/remote.h"
+#include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom.h"
 #include "services/video_capture/public/mojom/constants.mojom.h"
 #include "services/video_capture/public/mojom/producer.mojom.h"
 #include "services/video_capture/public/mojom/video_capture_service.mojom.h"
 #include "services/video_capture/public/mojom/video_source_provider.mojom.h"
 #include "services/video_capture/public/mojom/virtual_device.mojom.h"
+#include "third_party/blink/public/mojom/mediastream/media_devices.mojom.h"
 #include "ui/gfx/color_space.h"
 #include "url/origin.h"
 
@@ -436,6 +440,7 @@ class CameraView final : public WebContentsObserver,
     if (!broker_ || !alloy::capture::IsValidCameraCatalog(catalog)) {
       return false;
     }
+    const auto before = catalog_;
     const auto removed = alloy::capture::RemovedCameraIds(catalog_, catalog);
     catalog_ = std::move(catalog);
     auto* requests = GetOrCreateAlloyDeviceRequests(*web_contents());
@@ -443,18 +448,25 @@ class CameraView final : public WebContentsObserver,
       requests->RemoveCamera(device);
     }
     broker_->CatalogReplaced(removed);
+    if (alloy::capture::HasVisibleCameraCatalogChanged(before, catalog_)) {
+      NotifyCatalogChanged();
+    }
     return true;
   }
 
   // Requests end, streams end with |reason|, grants drop, then the
   // provider's OnUnbound; the view can be bound again.
   void Unbind(CaptureEndReason reason) {
+    const bool had_devices = !catalog_.empty();
     if (broker_) {
       transport_ = nullptr;
       broker_->Unbind(reason);
       broker_.reset();
     }
     catalog_.clear();
+    if (had_devices) {
+      NotifyCatalogChanged();
+    }
   }
 
   bool Bind(std::shared_ptr<CameraProvider> provider,
@@ -463,18 +475,25 @@ class CameraView final : public WebContentsObserver,
     if (!provider || broker_ || !alloy::capture::IsValidCameraCatalog(catalog)) {
       return false;
     }
+    auto owner = GetOrCreateAlloyCaptureViewOwner(*web_contents());
+    if (!owner) {
+      return false;
+    }
+    view_id_ = owner->view_id();
     auto transport = std::make_unique<BrowserCameraTransport>(
         base::BindRepeating(&CameraView::OnDisconnected, base::Unretained(this)),
         app_pools);
     transport_ = transport.get();
     broker_ = std::make_unique<CameraBroker>(
-        std::move(provider), std::move(transport),
-        GetOrCreateAlloyCaptureViewOwner(*web_contents()));
+        std::move(provider), std::move(transport), std::move(owner));
     GetOrCreateAlloyDeviceRequests(*web_contents())
         ->SetCamera(broker_->GetWeakPtr());
     catalog_ = std::move(catalog);
     // The binding's first catalog is accepted too (decision (f)).
     broker_->CatalogReplaced({});
+    if (!catalog_.empty()) {
+      NotifyCatalogChanged();
+    }
     return true;
   }
 
@@ -483,12 +502,27 @@ class CameraView final : public WebContentsObserver,
   explicit CameraView(WebContents* view)
       : WebContentsObserver(view), WebContentsUserData(*view) {}
 
+  void NotifyCatalogChanged() const {
+    if (!view_id_) {
+      return;
+    }
+    blink::WebMediaDeviceInfoArray devices;
+    devices.reserve(catalog_.size());
+    for (const auto& entry : catalog_) {
+      devices.emplace_back(entry.id, entry.label, entry.group_id);
+    }
+    NotifyAlloyMediaDevicesChanged(
+        view_id_, blink::mojom::MediaDeviceType::kMediaVideoInput,
+        std::move(devices));
+  }
+
   void OnDisconnected(CameraBroker::Endpoint endpoint) {
     broker_->Retire(endpoint, CaptureEndReason::kDisconnected);
   }
 
   void Close() { Unbind(CaptureEndReason::kViewClosed); }
 
+  uint64_t view_id_ = 0;
   std::unique_ptr<CameraBroker> broker_;
   raw_ptr<BrowserCameraTransport> transport_ = nullptr;
   std::vector<CameraCatalogEntry> catalog_;
@@ -526,6 +560,30 @@ bool HasAlloyCameraGrantForDocument(WebContents& view, uint64_t document) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   auto* state = CameraView::FromWebContents(&view);
   return state && state->broker() && state->broker()->HasAnyGrant(document);
+}
+
+std::vector<blink::mojom::VideoInputDeviceCapabilitiesPtr>
+BuildAlloyVideoInputCapabilities(
+    const std::vector<CameraCatalogEntry>& catalog,
+    const MediaDeviceSaltAndOrigin& salt_and_origin) {
+  std::vector<blink::mojom::VideoInputDeviceCapabilitiesPtr> devices;
+  devices.reserve(catalog.size());
+  for (const auto& entry : catalog) {
+    auto capabilities = blink::mojom::VideoInputDeviceCapabilities::New();
+    capabilities->device_id =
+        GetHMACForRawMediaDeviceID(salt_and_origin, entry.id);
+    capabilities->group_id = entry.group_id.empty()
+        ? std::string()
+        : GetHMACForRawMediaDeviceID(salt_and_origin, entry.group_id,
+                                     /*use_group_salt=*/true);
+    capabilities->require_native_format = true;
+    for (const auto& format : entry.formats) {
+      capabilities->formats.push_back(
+          *alloy::capture::ToChromiumCameraFormat(format));
+    }
+    devices.push_back(std::move(capabilities));
+  }
+  return devices;
 }
 
 bool BindAlloyGuestCamera(WebContents& view,
@@ -612,10 +670,21 @@ bool SetAlloyCameraMuted(WebContents& view, uint64_t stream_id, bool muted) {
   return stream && stream->SetMuted(muted);
 }
 
+namespace {
+uint64_t CaptureViewIdForFrame(RenderFrameHost& frame) {
+  auto* view = WebContents::FromRenderFrameHost(&frame);
+  auto owner = view && !view->IsBeingDestroyed()
+                   ? GetOrCreateAlloyCaptureViewOwner(*view)
+                   : nullptr;
+  return owner ? owner->view_id() : 0;
+}
+}  // namespace
+
 AlloyCameraAdmission::AlloyCameraAdmission(RenderFrameHost& frame)
     : document_(frame.GetWeakDocumentPtr()),
       owner_(AlloyDocumentStateOwner(&frame)),
-      document_id_(GetOrCreateAlloyCaptureDocumentID(frame)) {
+      document_id_(GetOrCreateAlloyCaptureDocumentID(frame)),
+      view_id_(CaptureViewIdForFrame(frame)) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
 }
 
@@ -649,6 +718,28 @@ blink::WebMediaDeviceInfoArray AlloyCameraAdmission::Enumerate() const {
     devices.emplace_back(entry.id, entry.label, entry.group_id);
   }
   return devices;
+}
+
+bool AlloyCameraAdmission::HasAnyGrant() const {
+  auto* frame = GetLiveFrame();
+  if (!frame ||
+      !frame->IsFeatureEnabled(
+          network::mojom::PermissionsPolicyFeature::kCamera)) {
+    return false;
+  }
+  auto* view = WebContents::FromRenderFrameHost(frame);
+  return view && !view->IsBeingDestroyed() &&
+         HasAlloyCameraGrantForDocument(*view, document_id_);
+}
+
+bool AlloyCameraAdmission::HasDisplayVideoStream() const {
+  auto* frame = GetLiveFrame();
+  if (!frame) {
+    return false;
+  }
+  auto* view = WebContents::FromRenderFrameHost(frame);
+  return view && !view->IsBeingDestroyed() &&
+         HasAlloyDisplayVideoStreamForDocument(*view, document_id_);
 }
 
 std::vector<CameraStreamInfo> AlloyCameraAdmission::StreamCandidates(

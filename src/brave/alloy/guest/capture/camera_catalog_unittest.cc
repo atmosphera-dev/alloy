@@ -107,5 +107,43 @@ TEST(CameraCatalog, ResolvesOnlyAlignedLiveCandidatesInRendererOrder) {
                                        reversed, aligned));
 }
 
+TEST(CameraCatalog, VisibleCatalogChangeIgnoresFormatsAndDetectsVisibleEdits) {
+  const CameraCatalogEntry base[] = {
+      {"first", "Front", "grp-a", {kArgb}},
+      {"second", "Back", "grp-b", {kNv12}},
+  };
+  const CameraCatalogEntry same_formats_changed[] = {
+      {"first", "Front", "grp-a", {kNv12, kYuy2}},
+      {"second", "Back", "grp-b", {kArgb}},
+  };
+  const CameraCatalogEntry renamed[] = {
+      {"first", "Front HD", "grp-a", {kArgb}},
+      {"second", "Back", "grp-b", {kNv12}},
+  };
+  const CameraCatalogEntry group_changed[] = {
+      {"first", "Front", "grp-c", {kArgb}},
+      {"second", "Back", "grp-b", {kNv12}},
+  };
+  const CameraCatalogEntry reordered[] = {
+      {"second", "Back", "grp-b", {kNv12}},
+      {"first", "Front", "grp-a", {kArgb}},
+  };
+  const CameraCatalogEntry added[] = {
+      {"first", "Front", "grp-a", {kArgb}},
+      {"second", "Back", "grp-b", {kNv12}},
+      {"third", "Desk", "grp-c", {kYuy2}},
+  };
+  EXPECT_FALSE(HasVisibleCameraCatalogChanged({}, {}));
+  EXPECT_FALSE(HasVisibleCameraCatalogChanged(base, base));
+  EXPECT_FALSE(HasVisibleCameraCatalogChanged(base, same_formats_changed));
+  EXPECT_TRUE(HasVisibleCameraCatalogChanged({}, base));
+  EXPECT_TRUE(HasVisibleCameraCatalogChanged(base, {}));
+  EXPECT_TRUE(HasVisibleCameraCatalogChanged(base, renamed));
+  EXPECT_TRUE(HasVisibleCameraCatalogChanged(base, group_changed));
+  EXPECT_TRUE(HasVisibleCameraCatalogChanged(base, reordered));
+  EXPECT_TRUE(HasVisibleCameraCatalogChanged(base, added));
+  EXPECT_TRUE(HasVisibleCameraCatalogChanged(added, base));
+}
+
 }  // namespace
 }  // namespace alloy::capture

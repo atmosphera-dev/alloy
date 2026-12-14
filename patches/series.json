@@ -1392,6 +1392,11 @@
       "patch": "chromium/0222-webrtc-capture-grants-and-mdns.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0223-alloy-enumerate-devices-and-devicechange.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

@@ -154,22 +154,28 @@ TEST(GuestCameraControlTest, OnlyEndingsBypassOuterOwnerChecks) {
   EXPECT_FALSE(IsCaptureEndEvent(kCameraStart));
 }
 
-// Note (6): the capture binding's calls, and only those, are view-scoped.
+// PR #37 #6/#8: every Feature::kCapture operation is view-scoped (capture
+// hosts/brokers enforce exact inner stream/document ticket ownership), so
+// cancelled or HTTP 204 navigations changing outer owner_ never cancel
+// in-flight capture packet replies or release mapped frame slots early.
 TEST(GuestCaptureControlTest, BindingCallsAreTheViewScopedOnes) {
   using guest::Feature;
   for (const char* operation : {guest::kCaptureClockOperation, kMicrophoneCatalog,
                                 kCameraCatalog, kDisplayBind, kCaptureUnbind,
-                                kCaptureRevoke}) {
+                                kCaptureRevoke, kDeviceConsent, kMicrophoneFail,
+                                kMicrophonePacket, kMicrophoneStop,
+                                kMicrophoneMute, kCameraStarted, kCameraFail,
+                                kCameraStop, kDisplayConsent, kDisplayStarted,
+                                kDisplayStop, kDisplayAudioPacket,
+                                guest::kCameraFrameOperation,
+                                guest::kDisplayFrameOperation,
+                                guest::kMicrophoneRingOperation,
+                                guest::kDisplayAudioRingOperation}) {
     EXPECT_TRUE(guest::IsViewScopedCall(Feature::kCapture, operation)) << operation;
     EXPECT_FALSE(guest::IsViewScopedCall(Feature::kMedia, operation)) << operation;
+    EXPECT_FALSE(guest::IsViewScopedCall(Feature::kStream, operation)) << operation;
   }
-  for (const char* operation :
-       {kDeviceConsent, kMicrophoneFail, kMicrophonePacket, kMicrophoneStop,
-        kMicrophoneMute, kCameraStarted, kCameraFail, kCameraStop, kDisplayConsent,
-        kDisplayStarted, kDisplayStop, kDisplayAudioPacket, kMicrophoneUnbound,
-        guest::kCameraFrameOperation, guest::kMicrophoneRingOperation}) {
-    EXPECT_FALSE(guest::IsViewScopedCall(Feature::kCapture, operation)) << operation;
-  }
+  EXPECT_FALSE(guest::IsViewScopedCall(Feature::kCapture, ""));
 }
 
 // Clarification 8: the guest answers an unbind only after the "-unbound"

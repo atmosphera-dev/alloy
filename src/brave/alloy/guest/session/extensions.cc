@@ -3,6 +3,7 @@
 #include "brave/alloy/guest/session/extensions.h"
 
 #include <charconv>
+#include <limits>
 #include <utility>
 
 namespace alloy::guest {
@@ -64,6 +65,15 @@ bool PackExtension(const ExtensionRequest& request, std::string* payload) {
   return PackFields({std::to_string(static_cast<int>(request.feature)),
                      std::to_string(request.id), request.operation,
                      request.payload}, payload);
+}
+bool FitsExtensionEnvelope(Feature feature,
+                           std::string_view operation,
+                           const std::string& payload) {
+  std::string framed;
+  return PackExtension(
+      {feature, std::numeric_limits<uint64_t>::max(), std::string(operation),
+       payload},
+      &framed);
 }
 bool UnpackExtension(const std::string& payload, ExtensionRequest* request) {
   std::vector<std::string> fields;

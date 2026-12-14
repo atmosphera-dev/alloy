@@ -175,5 +175,38 @@ TEST_F(GuestPlayoutReferenceHostTest, RefusedWithoutAMicrophoneBinding) {
   EXPECT_FALSE(host.Attach(bad, ring->DuplicateRing()));  // Not a reference.
 }
 
+TEST_F(GuestPlayoutReferenceHostTest,
+       MarkResetsReaderTimelineForEarlierFutureAudibleTime) {
+  GuestPlayoutReferenceHost host(clock, Hooks());
+  std::string payload;
+  auto ring = AppRing(1, &payload);
+  ASSERT_TRUE(host.Attach(payload, ring->DuplicateRing()));
+
+  // First packet at +1000ms.
+  auto c1 = ring->Write({std::vector<float>(480, 1.0f),
+                         base::TimeTicks() + base::Seconds(11), {}, 0});
+  ASSERT_TRUE(c1);
+  std::string credit1, receipt;
+  ASSERT_TRUE(PackGuestMicrophoneCredit(*c1, &credit1));
+  ASSERT_TRUE(host.Packet(credit1, &receipt));
+
+  // Ordered restart mark resets both ends' timeline; earlier future packet (+100ms) succeeds.
+  std::string mark;
+  ASSERT_TRUE(PackPlayoutReferenceMark(1, true, &mark));
+  ASSERT_TRUE(host.Mark(mark));
+  ring->ResetTimeline();
+  auto c2 = ring->Write({std::vector<float>(480, 2.0f),
+                         base::TimeTicks() + base::Seconds(10) +
+                             base::Milliseconds(100),
+                         {},
+                         0});
+  ASSERT_TRUE(c2);
+  std::string credit2;
+  ASSERT_TRUE(PackGuestMicrophoneCredit(*c2, &credit2));
+  ASSERT_TRUE(host.Packet(credit2, &receipt));
+  EXPECT_EQ(credit2, receipt);
+  EXPECT_EQ((std::vector<std::string>{"packet 1", "restart", "packet 2"}), log);
+}
+
 }  // namespace
 }  // namespace alloy::capture

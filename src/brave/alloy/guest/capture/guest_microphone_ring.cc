@@ -191,6 +191,10 @@ void GuestMicrophoneRing::CommitGap(MicrophonePacketGap gap) {
            static_cast<uint32_t>(std::min<uint64_t>(total, kInvalidCount))});
 }
 
+void GuestMicrophoneRing::ResetTimeline() {
+  last_time_ = 0;
+}
+
 size_t GuestMicrophoneRing::FreeSlots() const {
   if (retired_ || !storage_) {
     return 0;
@@ -294,6 +298,10 @@ std::optional<MicrophonePacket> GuestMicrophoneReader::Read(
   received_ = {credit.index, received_.gaps + gap.count};
   last_time_ = session_us;
   return packet;
+}
+
+void GuestMicrophoneReader::ResetTimeline() {
+  last_time_ = 0;
 }
 
 GuestMicrophoneWatermark DrainGuestMicrophoneRing(

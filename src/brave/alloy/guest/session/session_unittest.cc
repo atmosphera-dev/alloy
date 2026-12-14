@@ -478,14 +478,15 @@ TEST(GuestProviders, LateAndDuplicateRepliesStayWithOriginalOwner) {
   }
   EXPECT_EQ(1, replies);
 }
-// Note (6): binding-level calls belong to the view. A navigation or stream
-// restart neither refuses nor cancels them, even when they carry the owner
-// the app saw before the navigation; document-scoped calls still end.
-constexpr char kBinding[] = "microphone-catalog";   // IsViewScopedCall
-constexpr char kDocument[] = "device-consent";      // document-scoped
+// Capture calls belong to the view (their hosts/brokers enforce exact inner
+// stream/document ownership), so an outer-owner navigation or stream restart
+// neither refuses nor cancels them; document-scoped calls on other features
+// still end.
+constexpr char kBinding[] = "microphone-packet";    // IsViewScopedCall
+constexpr char kDocument[] = "input";               // document-scoped (kStream)
 TEST(GuestProviders, BindingCallsSurviveNavigationAndRestart) {
   ASSERT_TRUE(IsViewScopedCall(Feature::kCapture, kBinding));
-  ASSERT_FALSE(IsViewScopedCall(Feature::kCapture, kDocument));
+  ASSERT_FALSE(IsViewScopedCall(Feature::kStream, kDocument));
   auto session = Active();
   const auto blank = session.CreateView();
   ASSERT_TRUE(blank);
@@ -497,10 +498,14 @@ TEST(GuestProviders, BindingCallsSurviveNavigationAndRestart) {
   ASSERT_TRUE(providers.Install(Feature::kCapture, CaptureProvider(
       [&](const Owner&, const std::string& operation, const std::string&,
           ProviderReply reply) { held.emplace_back(operation, std::move(reply)); })));
+  ASSERT_TRUE(providers.Install(Feature::kStream, StreamProvider(
+      [&](const Owner&, const std::string& operation, const std::string&,
+          ProviderReply reply) { held.emplace_back(operation, std::move(reply)); })));
   providers.Admit();
   std::map<std::string, std::vector<ProviderResult>> results;
-  const auto invoke = [&](const std::string& name, const std::string& operation) {
-    providers.Invoke(Feature::kCapture, *blank, operation, {},
+  const auto invoke = [&](const std::string& name, Feature feature,
+                          const std::string& operation) {
+    providers.Invoke(feature, *blank, operation, {},
         [&results, name](ProviderResult result, std::string) {
           results[name].push_back(result);
         });
@@ -516,12 +521,12 @@ TEST(GuestProviders, BindingCallsSurviveNavigationAndRestart) {
       task();
     }
   };
-  invoke("bound-before", kBinding);
-  invoke("document-before", kDocument);
+  invoke("bound-before", Feature::kCapture, kBinding);
+  invoke("document-before", Feature::kStream, kDocument);
   navigate();
   // Sent before the app observed the navigation: still the blank owner.
-  invoke("bound-after", kBinding);
-  invoke("document-after", kDocument);
+  invoke("bound-after", Feature::kCapture, kBinding);
+  invoke("document-after", Feature::kStream, kDocument);
   providers.Cancel(*session.Find(blank->view));
   ASSERT_TRUE(session.RestartStream(blank->view));
   EXPECT_EQ((std::vector{ProviderResult::kCancelled}), results["document-before"]);
@@ -536,28 +541,30 @@ TEST(GuestProviders, BindingCallsSurviveNavigationAndRestart) {
   EXPECT_EQ((std::vector{ProviderResult::kOk}), results["bound-after"]);
   // The view's retirement ends its binding calls once.
   held.clear();
-  invoke("bound-retired", kBinding);
+  invoke("bound-retired", Feature::kCapture, kBinding);
   ASSERT_EQ(1u, held.size());
   providers.CancelView(blank->view);
   ASSERT_TRUE(session.RetireView(blank->view));
   held.front().second(ProviderResult::kOk, {});
   drain();
   EXPECT_EQ((std::vector{ProviderResult::kCancelled}), results["bound-retired"]);
-  invoke("bound-gone", kBinding);
+  invoke("bound-gone", Feature::kCapture, kBinding);
   EXPECT_EQ((std::vector{ProviderResult::kCancelled}), results["bound-gone"]);
 }
-// Phase 2C: a binding's playout reference belongs to the view. Its ring is
-// the only view-scoped resource: sent with the owner the app saw before a
-// navigation it is still admitted, while a stream's ring with that stale
-// owner is refused. Its packets, marks and detach are view-scoped too.
+// Capture resources (rings and frames) are view-scoped so outer-owner
+// navigation does not cancel in-flight replies or release frames early, while
+// non-resource capture operations with an FD are still refused.
 TEST(GuestProviders, PlayoutReferenceRingIsAViewScopedResource) {
   for (const char* operation :
        {kPlayoutReferenceRingOperation, kPlayoutReferencePacketOperation,
-        kPlayoutReferenceMarkOperation, kPlayoutReferenceDetachOperation}) {
+        kPlayoutReferenceMarkOperation, kPlayoutReferenceDetachOperation,
+        kMicrophoneRingOperation, kCameraFrameOperation, kDisplayFrameOperation,
+        kDisplayAudioRingOperation}) {
     EXPECT_TRUE(IsViewScopedCall(Feature::kCapture, operation)) << operation;
   }
   EXPECT_TRUE(IsCaptureResource(Feature::kCapture, kPlayoutReferenceRingOperation));
-  EXPECT_FALSE(IsViewScopedCall(Feature::kCapture, kMicrophoneRingOperation));
+  EXPECT_TRUE(IsCaptureResource(Feature::kCapture, kMicrophoneRingOperation));
+  EXPECT_FALSE(IsCaptureResource(Feature::kCapture, kMicrophoneCatalogOperation));
   auto session = Active();
   const auto view = session.CreateView();
   ASSERT_TRUE(view);
@@ -581,7 +588,8 @@ TEST(GuestProviders, PlayoutReferenceRingIsAViewScopedResource) {
   providers.Admit();
   std::map<std::string, std::vector<ProviderResult>> results;
   for (const char* operation :
-       {kPlayoutReferenceRingOperation, kMicrophoneRingOperation}) {
+       {kPlayoutReferenceRingOperation, kMicrophoneRingOperation,
+        kMicrophoneCatalogOperation}) {
     int pipe_ends[2];
     ASSERT_EQ(0, pipe(pipe_ends));
     close(pipe_ends[1]);
@@ -590,11 +598,15 @@ TEST(GuestProviders, PlayoutReferenceRingIsAViewScopedResource) {
           results[operation].push_back(result);
         }, {}, base::ScopedFD(pipe_ends[0]));
   }
-  EXPECT_EQ((std::vector<std::string>{kPlayoutReferenceRingOperation}), received);
+  EXPECT_EQ((std::vector<std::string>{kPlayoutReferenceRingOperation,
+                                      kMicrophoneRingOperation}),
+            received);
   EXPECT_EQ((std::vector{ProviderResult::kOk}),
             results[kPlayoutReferenceRingOperation]);
-  EXPECT_EQ((std::vector{ProviderResult::kCancelled}),
+  EXPECT_EQ((std::vector{ProviderResult::kOk}),
             results[kMicrophoneRingOperation]);
+  EXPECT_EQ((std::vector{ProviderResult::kCancelled}),
+            results[kMicrophoneCatalogOperation]);
 }
 // A binding call admitted across a navigation, whose view then retired
 // without CancelView, ends at completion; and only plain calls are
@@ -898,8 +910,13 @@ TEST(GuestProviders, OnlyAdmittedOwnerCanDispatchMicrophoneResource) {
     EXPECT_TRUE(replied);
   };
   send(*owner, ProviderResult::kOk, 1);
+  // Capture resources are view-scoped (PR #37 #6/#8): an outer-owner
+  // navigation still admits them while the view lives; retiring the view
+  // cancels them.
   ASSERT_TRUE(session.Navigate(owner->view));
-  send(*owner, ProviderResult::kCancelled, 1);
+  send(*owner, ProviderResult::kOk, 2);
+  ASSERT_TRUE(session.RetireView(owner->view));
+  send(*owner, ProviderResult::kCancelled, 2);
 }
 }  // namespace
 }  // namespace alloy::guest

@@ -119,6 +119,7 @@ bool GuestPlayoutReferenceHost::Mark(const std::string& payload) {
   if (!attachment_ || !mark || mark->first != attachment_->serial) {
     return false;
   }
+  attachment_->ring->ResetTimeline();
   if (mark->second) {
     attachment_->discontinuity = false;
     attachment_->reference->Deliver({.restart = true});

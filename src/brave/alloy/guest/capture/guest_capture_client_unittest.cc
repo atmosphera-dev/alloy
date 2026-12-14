@@ -998,7 +998,6 @@ TEST_F(GuestDisplayClientTest, AudioStartedSendsOneRingThenCreditedPackets) {
   // anything later on the sequence (2A (k)).
   tasks.RunUntilIdle();
   EXPECT_EQ((GuestMicrophoneWatermark{0, 1}), guest_ring.Snapshot());
-  EXPECT_FALSE(feed->EndStream(kOwner.generation));
   audio_rings[0].completion(ProviderResult::kOk, 0, {});
   tasks.RunUntilIdle();
   const auto sent_before = calls.size();
@@ -1350,6 +1349,245 @@ TEST_F(GuestRefusedBindTest, AppUnbindFreesTheSlotBeforeOnUnbound) {
   EXPECT_EQ(0, unbounds_at_detach);
   EXPECT_EQ(3, Unbounds());
   EXPECT_TRUE(ended.empty());
+}
+
+TEST_F(GuestMicrophoneClientTest,
+       OversizedCatalogEnvelopeIsRejectedBeforeQueuing) {
+  // Fits PackMicrophoneCatalog alone, but overflows PackExtension with max ID.
+  const std::string huge_label(guest::kMaxControlPayload - 30, 'a');
+  std::string packed;
+  ASSERT_TRUE(PackMicrophoneCatalog(std::vector<MicrophoneDevice>{{"mic", huge_label, 1}},
+                                    &packed));
+  EXPECT_FALSE(guest::FitsExtensionEnvelope(guest::Feature::kCapture,
+                                            kMicrophoneCatalog, packed));
+  EXPECT_FALSE(BindGuestCapture(
+      MakeEndpoint(), tasks.GetMainThreadTaskRunner(),
+      {provider, {{"mic", huge_label, 1}}},
+      [](bool, std::shared_ptr<GuestCaptureFeed>) {}));
+  Bind();
+  const size_t sent = calls.size();
+  EXPECT_FALSE(feed->SetMicrophoneCatalog({{"mic", huge_label, 1}}));
+  EXPECT_EQ(sent, calls.size());
+  // Just below the envelope limit still succeeds.
+  const std::string ok_label(guest::kMaxControlPayload - 120, 'b');
+  EXPECT_TRUE(feed->SetMicrophoneCatalog({{"mic", ok_label, 1}}));
+  EXPECT_EQ(sent + 1, calls.size());
+}
+
+TEST_F(GuestCameraClientTest, OversizedCameraCatalogEnvelopeIsRejected) {
+  const std::string huge_label(guest::kMaxControlPayload - 80, 'c');
+  std::string packed;
+  ASSERT_TRUE(PackCameraCatalog(
+      std::vector<CameraCatalogEntry>{{"cam", huge_label, "", {kCameraFormat}}},
+      &packed));
+  EXPECT_FALSE(guest::FitsExtensionEnvelope(guest::Feature::kCapture,
+                                            kCameraCatalog, packed));
+  EXPECT_FALSE(BindGuestCapture(
+      MakeEndpoint(), tasks.GetMainThreadTaskRunner(),
+      {nullptr, {}, camera, {{"cam", huge_label, "", {kCameraFormat}}}},
+      [](bool, std::shared_ptr<GuestCaptureFeed>) {}));
+  BindCamera();
+  const size_t sent = calls.size();
+  EXPECT_FALSE(
+      feed->SetCameraCatalog({{"cam", huge_label, "", {kCameraFormat}}}));
+  EXPECT_EQ(sent, calls.size());
+}
+
+TEST_F(GuestDisplayClientTest,
+       AnsweredDisplayRequestStillEndsOnViewCloseBeforeGuestEvent) {
+  BindDisplay();
+  DisplayRequestInfo info;
+  info.owner = kOwner;
+  std::string payload;
+  ASSERT_TRUE(PackDisplayRequest(info, &payload));
+  Send(kDisplayRequest, payload);
+  ASSERT_TRUE(display->consent);
+  ASSERT_TRUE(display->consent->Allow({kScreen, false}));
+  tasks.RunUntilIdle();
+  EXPECT_EQ(kDisplayConsent, calls.back().operation);
+  sink->ViewEnded(guest::ViewEnd::kClosed);
+  tasks.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureEndReason::kViewClosed}, display->request_ends);
+}
+
+TEST_F(GuestMicrophoneClientTest,
+       PendingEndDuringRingMappingIsAppliedOnceMapped) {
+  Bind();
+  defer_map = true;
+  std::string payload;
+  ASSERT_TRUE(PackMicrophoneStart({kOwner, "tone", 1, kOwner.request}, &payload));
+  sink->Event(kOuter, kMicrophoneStart, payload);
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(provider->start->Started(1, kDefaultAudioCapacity));
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(mapped_reply);
+  // Ring mapping is still in flight; EndStream must be retained and sent once mapped.
+  EXPECT_TRUE(feed->EndStream(kOwner.generation));
+  EXPECT_FALSE(feed->FailStream(kOwner.generation));  // First terminal wins.
+  EXPECT_NE(kMicrophoneStop, calls.back().operation);
+  std::exchange(mapped_reply, {})(ProviderResult::kOk, 0, {});
+  tasks.RunUntilIdle();
+  EXPECT_EQ(kMicrophoneStop, calls.back().operation);
+}
+
+TEST_F(GuestMicrophoneClientTest,
+       PendingFailDuringRingMappingIsAppliedOnceMapped) {
+  Bind();
+  defer_map = true;
+  std::string payload;
+  ASSERT_TRUE(PackMicrophoneStart({kOwner, "tone", 1, kOwner.request}, &payload));
+  sink->Event(kOuter, kMicrophoneStart, payload);
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(provider->start->Started(1, kDefaultAudioCapacity));
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(mapped_reply);
+  EXPECT_TRUE(feed->FailStream(kOwner.generation));
+  EXPECT_NE(kMicrophoneDeviceError, calls.back().operation);
+  std::exchange(mapped_reply, {})(ProviderResult::kOk, 0, {});
+  tasks.RunUntilIdle();
+  EXPECT_EQ(kMicrophoneDeviceError, calls.back().operation);
+}
+
+TEST_F(GuestDisplayClientTest,
+       PendingEndAndFailDuringDisplayAudioRingMappingAreAppliedOnceMapped) {
+  BindDisplay();
+  std::string payload;
+  ASSERT_TRUE(PackDisplayStart({kOwner, kScreen, 3, DisplayStreamKind::kAudio},
+                               &payload));
+  Send(kDisplayAudioStart, payload);
+  ASSERT_TRUE(display->audio_start);
+  ASSERT_TRUE(display->audio_start->Started(2, kDefaultAudioCapacity));
+  tasks.RunUntilIdle();
+  ASSERT_EQ(1u, audio_rings.size());
+  EXPECT_TRUE(feed->EndStream(kOwner.generation));
+  audio_rings[0].completion(ProviderResult::kOk, 0, {});
+  tasks.RunUntilIdle();
+  EXPECT_EQ(kDisplayStop, calls.back().operation);
+
+  const Owner second{kOwner.view, kOwner.document, kOwner.request + 1,
+                     kOwner.generation + 1};
+  ASSERT_TRUE(PackDisplayStart({second, kScreen, 4, DisplayStreamKind::kAudio},
+                               &payload));
+  Send(kDisplayAudioStart, payload);
+  ASSERT_TRUE(display->audio_start->Started(2, kDefaultAudioCapacity));
+  tasks.RunUntilIdle();
+  ASSERT_EQ(2u, audio_rings.size());
+  EXPECT_TRUE(feed->FailStream(second.generation));
+  audio_rings[1].completion(ProviderResult::kOk, 0, {});
+  tasks.RunUntilIdle();
+  EXPECT_EQ(kDisplayDeviceError, calls.back().operation);
+}
+
+TEST_F(GuestMicrophoneClientTest, RejectedMicrophoneRingWriteReturnsFrontCredit) {
+  Bind();
+  std::string payload;
+  ASSERT_TRUE(PackMicrophoneStart({kOwner, "tone", 1, kOwner.request}, &payload));
+  sink->Event(kOuter, kMicrophoneStart, payload);
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(provider->start->Started(1, kDefaultAudioCapacity));
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(mapped_reply);
+  std::exchange(mapped_reply, {})(ProviderResult::kOk, 0, {});
+  tasks.RunUntilIdle();
+
+  // Write 960 frames at T (packets at T and T+10ms), then 480 frames at T+1ms
+  // (packet at T+1ms <= T+10ms is rejected by ring.Write()).
+  const auto t0 = base::TimeTicks::Now();
+  const std::vector<float> two_packets(960, 0.25f);
+  const std::vector<float> one_packet(480, 0.5f);
+  ASSERT_EQ(AudioWriteResult::kAccepted,
+            feed->WriteAudio(kOwner.generation, two_packets.data(),
+                             two_packets.size(), t0, 0));
+  ASSERT_EQ(AudioWriteResult::kAccepted,
+            feed->WriteAudio(kOwner.generation, one_packet.data(),
+                             one_packet.size(), t0 + base::Milliseconds(1), 0));
+  tasks.RunUntilIdle();
+  // Release the 2 committed packets.
+  size_t packet_calls = 0;
+  for (auto& call : calls) {
+    if (call.operation == kMicrophonePacket && call.completion) {
+      ++packet_calls;
+      std::move(call.completion)(ProviderResult::kOk, 0, call.payload);
+    }
+  }
+  EXPECT_EQ(2u, packet_calls);
+  tasks.RunUntilIdle();
+  // All kDefaultAudioCapacity (8) credits must be available again (none leaked).
+  for (size_t i = 0; i < kDefaultAudioCapacity; ++i) {
+    EXPECT_EQ(AudioWriteResult::kAccepted,
+              feed->WriteAudio(kOwner.generation, one_packet.data(),
+                               one_packet.size(),
+                               t0 + base::Milliseconds(20 + 10 * i), 0))
+        << i;
+  }
+}
+
+TEST_F(GuestMicrophoneClientTest,
+       PlayoutReferenceResetAllowsEarlierFutureTimelineAndReturnsRejectedCredits) {
+  Bind();
+  auto front = PlayoutReferenceFront::Create(48000, 1);
+  ASSERT_TRUE(feed->SetPlayoutReference(front));
+  ASSERT_EQ(1u, reference_rings.size());
+  GuestMicrophoneReader guest_ring(PlayoutReferenceOwner(1), 1,
+                                   kPlayoutReferenceRingCapacity);
+  ASSERT_TRUE(guest_ring.Map(reference_rings[0].fd));
+  reference_rings[0].completion(ProviderResult::kOk, 0, {});
+  tasks.RunUntilIdle();
+
+  // Write a packet audible at now+1s, acknowledge it, then Reset() and write
+  // 32 packets starting at now+100ms (earlier future time after output switch).
+  const auto now = base::TimeTicks::Now();
+  const std::vector<float> pcm(480, 1.0f);
+  ASSERT_EQ(AudioWriteResult::kAccepted,
+            front->Write(pcm.data(), pcm.size(), now + base::Seconds(1), 0));
+  tasks.RunUntilIdle();
+  ASSERT_EQ(kPlayoutReferencePacket, calls.back().operation);
+  std::move(calls.back().completion)(ProviderResult::kOk, 0, calls.back().payload);
+  tasks.RunUntilIdle();
+
+  front->Reset();
+  const size_t before_reset_calls = calls.size();
+  for (int i = 0; i < 32; ++i) {
+    ASSERT_EQ(AudioWriteResult::kAccepted,
+              front->Write(pcm.data(), pcm.size(),
+                           now + base::Milliseconds(100 + 10 * i), 0))
+        << i;
+  }
+  tasks.RunUntilIdle();
+  size_t sent_after_reset = 0;
+  for (size_t i = before_reset_calls; i < calls.size(); ++i) {
+    if (calls[i].operation == kPlayoutReferencePacket) {
+      ++sent_after_reset;
+      std::move(calls[i].completion)(ProviderResult::kOk, 0, calls[i].payload);
+    }
+  }
+  EXPECT_EQ(32u, sent_after_reset);
+  tasks.RunUntilIdle();
+  // Even if a packet's timestamp is rejected by ring.Write() (two-packet write
+  // followed by overlapping T+1ms write), its reserved slot must be returned.
+  const std::vector<float> two_packets(960, 0.5f);
+  ASSERT_EQ(AudioWriteResult::kAccepted,
+            front->Write(two_packets.data(), two_packets.size(),
+                         now + base::Seconds(2), 0));
+  ASSERT_EQ(AudioWriteResult::kAccepted,
+            front->Write(pcm.data(), pcm.size(),
+                         now + base::Seconds(2) + base::Milliseconds(1), 0));
+  tasks.RunUntilIdle();
+  for (auto& call : calls) {
+    if (call.operation == kPlayoutReferencePacket && call.completion) {
+      std::move(call.completion)(ProviderResult::kOk, 0, call.payload);
+    }
+  }
+  tasks.RunUntilIdle();
+  // Full ring capacity (32) must still be available without missing any write.
+  const uint64_t missed_before = front->missed(1);
+  for (size_t i = 0; i < kPlayoutReferenceRingCapacity; ++i) {
+    ASSERT_EQ(AudioWriteResult::kAccepted,
+              front->Write(pcm.data(), pcm.size(),
+                           now + base::Seconds(3) + base::Milliseconds(10 * i),
+                           0));
+  }
+  EXPECT_EQ(missed_before, front->missed(1));
 }
 
 }  // namespace

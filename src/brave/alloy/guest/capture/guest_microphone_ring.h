@@ -57,6 +57,9 @@ class GuestMicrophoneRing {
   // Loss the app detected before any packet carries it: published on the
   // watermark now (decision k), attached to the next packet's record.
   void CommitGap(MicrophonePacketGap gap);
+  // Playout reference only: starts a new timeline (e.g. after Reset or
+  // discontinuity) so an earlier future audible timestamp is accepted.
+  void ResetTimeline();
   // How many packets the next writes can commit in order before reaching a
   // slot the guest still holds; zero before Configure and after Retire.
   size_t FreeSlots() const;
@@ -93,6 +96,9 @@ class GuestMicrophoneReader {
   std::optional<MicrophonePacket> Read(GuestMicrophoneCredit credit,
                                        const guest::media::SessionClock& clock,
                                        GuestMicrophoneWatermark limit);
+  // Playout reference only: ordered with the app's mark so a new timeline
+  // after Reset or discontinuity accepts an earlier future audible timestamp.
+  void ResetTimeline();
   bool mapped() const { return storage_ != nullptr; }
   bool invalid() const { return invalid_; }
   GuestMicrophoneWatermark received() const { return received_; }

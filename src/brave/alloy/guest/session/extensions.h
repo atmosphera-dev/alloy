@@ -50,21 +50,14 @@ inline constexpr char kCameraCatalogOperation[] = "camera-catalog";
 inline constexpr char kDisplayBindOperation[] = "display-bind";
 inline constexpr char kCaptureUnbindOperation[] = "capture-unbind";
 inline constexpr char kCaptureRevokeOperation[] = "capture-revoke";
-// View-scoped calls: both session ends admit and complete them for any live
-// view, whatever its current document, so a navigation or stream restart
-// never refuses or cancels them. Only the view's retirement ends them.
+// View-scoped calls: both session ends admit and complete every capture call
+// for any live view, whatever its current outer document, so cancelled or
+// HTTP 204 navigations changing outer owner_ never cancel in-flight audio
+// packet replies or release mapped camera/display frame slots early. Capture
+// brokers and hosts enforce exact inner stream/document ticket ownership.
+// Only the view's retirement ends them.
 inline bool IsViewScopedCall(Feature feature, std::string_view operation) {
-  return feature == Feature::kCapture &&
-         (operation == kCaptureClockOperation ||
-          operation == kMicrophoneCatalogOperation ||
-          operation == kCameraCatalogOperation ||
-          operation == kDisplayBindOperation ||
-          operation == kCaptureUnbindOperation ||
-          operation == kCaptureRevokeOperation ||
-          operation == kPlayoutReferenceRingOperation ||
-          operation == kPlayoutReferencePacketOperation ||
-          operation == kPlayoutReferenceMarkOperation ||
-          operation == kPlayoutReferenceDetachOperation);
+  return feature == Feature::kCapture && !operation.empty();
 }
 inline bool HasInteractionReceipt(Feature feature, std::string_view operation) {
   return (feature == Feature::kStream && (operation == "input" ||
@@ -151,6 +144,11 @@ struct ExtensionRequest {
 };
 bool PackExtension(const ExtensionRequest& request, std::string* payload);
 bool UnpackExtension(const std::string& payload, ExtensionRequest* request);
+// Whether |payload| fits inside a framed PackExtension envelope even with the
+// largest possible 64-bit request ID.
+bool FitsExtensionEnvelope(Feature feature,
+                           std::string_view operation,
+                           const std::string& payload);
 bool MatchesResourcePair(const stream::Resource& resource,
                          Owner owner,
                          const ExtensionRequest& call,

@@ -265,5 +265,37 @@ TEST(GuestMicrophoneRingTest, RejectsInvalidSharedWatermark) {
   EXPECT_EQ(0, munmap(map, stat.st_size));
 }
 
+TEST(GuestMicrophoneRingTest,
+     ResetTimelineAllowsEarlierTimestampWhileDefaultStaysStrict) {
+  const guest::media::SessionClock clock(kOrigin);
+  GuestMicrophoneRing ring(kOwner, kMapping);
+  ASSERT_TRUE(ring.Configure(1, kDefaultAudioCapacity));
+  GuestMicrophoneReader reader(kOwner, 1, kDefaultAudioCapacity);
+  ASSERT_TRUE(reader.Map(ring.DuplicateRing()));
+
+  const auto t_late = base::TimeTicks() + base::Seconds(5);
+  const auto t_early = base::TimeTicks() + base::Seconds(2);
+  auto c1 = ring.Write({std::vector<float>(480, 1.0f), t_late, {}, 0});
+  ASSERT_TRUE(c1);
+  auto l1 = reader.Snapshot();
+  ASSERT_TRUE(l1);
+  ASSERT_TRUE(reader.Read(*c1, clock, *l1));
+  ASSERT_TRUE(ring.Release(*c1));
+
+  // Without ResetTimeline, an earlier timestamp is rejected by the ring.
+  EXPECT_FALSE(ring.Write({std::vector<float>(480, 2.0f), t_early, {}, 0}));
+
+  // With ResetTimeline on both ends, the earlier timestamp is accepted.
+  ring.ResetTimeline();
+  reader.ResetTimeline();
+  auto c2 = ring.Write({std::vector<float>(480, 3.0f), t_early, {}, 0});
+  ASSERT_TRUE(c2);
+  auto l2 = reader.Snapshot();
+  ASSERT_TRUE(l2);
+  auto p2 = reader.Read(*c2, clock, *l2);
+  ASSERT_TRUE(p2);
+  EXPECT_EQ(3.0f, p2->planar_pcm[0]);
+}
+
 }  // namespace
 }  // namespace alloy::capture

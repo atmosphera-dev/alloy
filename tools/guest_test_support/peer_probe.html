@@ -1,0 +1,472 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: 2026 Alex Indigo -->
+<!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
+<meta charset="utf-8">
+<title>peer probe</title>
+<button type="button" style="width:100px;height:60px">Start</button>
+<script>
+// Phase 2C WebRTC loopback peer proof (plan 3.4).
+// Connects two local RTCPeerConnections (iceServers: [], loopback only) and
+// sends the app's microphone + camera ("av") or display video ("display")
+// across. The far side decodes the tracks and reports:
+// - numbered video frames (8 vertical bars) with receive timestamps and sizes;
+// - numbered audio tones (1..8, 500..1200 Hz) with onset receive timestamps;
+// - WebRTC inbound-rtp stats and ICE state.
+const params = new URLSearchParams(location.search);
+const mode = params.get('mode') || 'av';
+const report = text => { console.log(text); document.title = text; };
+
+// Decode 10 vertical bars (LSB left, white > 128) from a VideoFrame drawn to
+// an OffscreenCanvas. Averages a 5x5 patch at each bar's center so lossy
+// compression never flips a bit.
+function decodeFrame10(ctx, width, height) {
+  const y0 = Math.max(0, (height >> 1) - 2);
+  const rows = Math.min(5, height - y0);
+  const data = ctx.getImageData(0, y0, width, rows).data;
+  let number = 0;
+  for (let bit = 0; bit < 10; ++bit) {
+    const cx = Math.min(width - 1, Math.floor((2 * bit + 1) * width / 20));
+    const x0 = Math.max(0, cx - 2);
+    const x1 = Math.min(width, cx + 3);
+    let sum = 0, count = 0;
+    for (let y = 0; y < rows; ++y) {
+      for (let x = x0; x < x1; ++x) {
+        const at = (y * width + x) * 4;
+        sum += (data[at] + data[at + 1] + data[at + 2]) / 3;
+        ++count;
+      }
+    }
+    if (count > 0 && sum / count > 128) number |= (1 << bit);
+  }
+  return number;
+}
+
+// Losslessly pack consecutive ascending runs [a, a+1, ..., b] as [a, b] so
+// 600+ frame sequences fit comfortably inside Chromium's 4096-char title cap
+// without losing any drop or reordering.
+function packRanges(nums) {
+  const ranges = [];
+  for (const n of nums) {
+    const last = ranges[ranges.length - 1];
+    if (last && n === last[1] + 1) last[1] = n;
+    else ranges.push([n, n]);
+  }
+  return ranges;
+}
+
+// Goertzel normalized amplitude squared at |hz| over pcm[from, from + len).
+function goertzel(pcm, from, len, hz, rate) {
+  const w = 2 * Math.PI * hz / rate;
+  const c = 2 * Math.cos(w);
+  let s1 = 0, s2 = 0;
+  for (let i = 0; i < len; ++i) {
+    const s = pcm[from + i] + c * s1 - s2;
+    s2 = s1;
+    s1 = s;
+  }
+  const p = s1 * s1 + s2 * s2 - c * s1 * s2;
+  return 4 * p / (len * len);
+}
+
+// Map a sample index to its far-side arrival time (us) using recorded chunk
+// timestamps (each chunk's end arrived at chunk.recv_us).
+function sampleRecvUs(sampleIndex, chunks, rate) {
+  for (let i = 0; i < chunks.length; ++i) {
+    const c = chunks[i];
+    if (sampleIndex < c.start + c.len) {
+      const offsetFromEnd = (c.start + c.len) - sampleIndex;
+      return Math.round(c.recv_us - offsetFromEnd * 1e6 / rate);
+    }
+  }
+  const last = chunks[chunks.length - 1];
+  return last ? last.recv_us : 0;
+}
+
+// Detect numbered tones (1..8, 500..1200 Hz) and their onset times from the
+// decoded far-side PCM. Each slot has 40 ms silence followed by 360 ms tone.
+function detectTones(pcm, chunks, rate) {
+  const win = Math.round(rate * 0.010);  // 10 ms RMS window.
+  const hop = Math.round(rate * 0.002);  // 2 ms resolution.
+  const env = [];
+  for (let s = 0; s + win <= pcm.length; s += hop) {
+    let sum = 0;
+    for (let i = 0; i < win; ++i) sum += pcm[s + i] * pcm[s + i];
+    env.push({s, rms: Math.sqrt(sum / win)});
+  }
+  const onsets = [];
+  const lowThresh = 0.03;
+  const highThresh = 0.08;
+  let silentFrames = 0;
+  let inTone = false;
+  for (let i = 0; i < env.length; ++i) {
+    if (!inTone) {
+      if (env[i].rms < lowThresh) {
+        ++silentFrames;
+      } else if (env[i].rms >= highThresh && silentFrames >= 6) {
+        // Refine onset: walk back to where instantaneous amplitude rises.
+        let onsetSample = env[i].s;
+        for (let s = Math.max(0, env[i].s - hop); s < Math.min(pcm.length, env[i].s + win); ++s) {
+          if (Math.abs(pcm[s]) >= 0.04) { onsetSample = s; break; }
+        }
+        // Identify tone from steady middle [onset + 60 ms, onset + 220 ms).
+        const midStart = onsetSample + Math.round(rate * 0.060);
+        const midLen = Math.round(rate * 0.160);
+        if (midStart + midLen <= pcm.length) {
+          const powers = Array.from({length: 8}, (_, k) =>
+              goertzel(pcm, midStart, midLen, 500 + 100 * k, rate));
+          const best = Math.max(...powers);
+          const others = powers.reduce((a, b) => a + b, 0) - best;
+          if (best > 0.002 && best > 5 * others) {
+            onsets.push({
+              tone: powers.indexOf(best) + 1,
+              sample: onsetSample,
+              recv_us: sampleRecvUs(onsetSample, chunks, rate),
+            });
+          }
+        }
+        inTone = true;
+        silentFrames = 0;
+      }
+    } else if (env[i].rms < lowThresh) {
+      inTone = false;
+      silentFrames = 1;
+    }
+  }
+  return onsets;
+}
+
+async function connectLoopback(localStream) {
+  const pc1 = new RTCPeerConnection({iceServers: []});
+  const pc2 = new RTCPeerConnection({iceServers: []});
+  const remoteTracks = [];
+  let onTrackResolve;
+  const wantTracks = localStream.getTracks().length;
+  const tracksReady = new Promise(resolve => { onTrackResolve = resolve; });
+
+  pc2.ontrack = event => {
+    remoteTracks.push(event.track);
+    if (remoteTracks.length >= wantTracks) onTrackResolve(remoteTracks);
+  };
+  pc1.onicecandidate = e => { if (e.candidate) pc2.addIceCandidate(e.candidate); };
+  pc2.onicecandidate = e => { if (e.candidate) pc1.addIceCandidate(e.candidate); };
+
+  for (const track of localStream.getTracks()) {
+    pc1.addTrack(track, localStream);
+  }
+  const offer = await pc1.createOffer();
+  await pc1.setLocalDescription(offer);
+  await pc2.setRemoteDescription(offer);
+  const answer = await pc2.createAnswer();
+  await pc2.setLocalDescription(answer);
+  await pc1.setRemoteDescription(answer);
+
+  await tracksReady;
+  await new Promise((resolve, reject) => {
+    const check = () => {
+      if (pc2.iceConnectionState === 'connected' || pc2.iceConnectionState === 'completed') {
+        resolve();
+      } else if (pc2.iceConnectionState === 'failed') {
+        reject(new Error('ICE failed'));
+      }
+    };
+    pc2.addEventListener('iceconnectionstatechange', check);
+    check();
+  });
+  return {pc1, pc2, remoteTracks};
+}
+
+async function readVideo(track, stopAtNumber, maxMs, stopSignal) {
+  const reader = new MediaStreamTrackProcessor({track}).readable.getReader();
+  const canvas = new OffscreenCanvas(320, 180);
+  let ctx = canvas.getContext('2d', {willReadFrequently: true});
+  const frames = [];
+  const deadline = performance.now() + maxMs;
+  while (performance.now() < deadline && !(stopSignal && stopSignal.stop)) {
+    const result = await Promise.race([
+      reader.read(),
+      new Promise(resolve => setTimeout(() => resolve({done: true, timeout: true}),
+                                        Math.max(10, Math.min(200, deadline - performance.now())))),
+    ]);
+    if (result.timeout) continue;
+    if (result.done || !result.value) break;
+    const frame = result.value;
+    const recv_us = Math.round(performance.now() * 1000);
+    const w = frame.displayWidth, h = frame.displayHeight;
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+      ctx = canvas.getContext('2d', {willReadFrequently: true});
+    }
+    ctx.drawImage(frame, 0, 0, w, h);
+    const n = decodeFrame10(ctx, w, h);
+    const ts_us = frame.timestamp;
+    frame.close();
+    if (n === 0) continue;
+    frames.push({n, recv_us, ts_us, w, h});
+    if (n >= stopAtNumber) break;
+  }
+  try { reader.cancel(); } catch {}
+  return frames;
+}
+
+async function readAudio(track, maxMs, stopSignal) {
+  const reader = new MediaStreamTrackProcessor({track}).readable.getReader();
+  const chunks = [];
+  let total = 0, rate = 48000;
+  const deadline = performance.now() + maxMs;
+  while (performance.now() < deadline && !stopSignal.stop) {
+    const result = await Promise.race([
+      reader.read(),
+      new Promise(resolve => setTimeout(() => resolve({done: true, timeout: true}),
+                                        Math.max(10, Math.min(200, deadline - performance.now())))),
+    ]);
+    if (result.timeout) continue;
+    if (result.done || !result.value) break;
+    const data = result.value;
+    const recv_us = Math.round(performance.now() * 1000);
+    rate = data.sampleRate;
+    const buf = new Float32Array(data.numberOfFrames);
+    data.copyTo(buf, {planeIndex: 0, format: 'f32-planar'});
+    data.close();
+    chunks.push({start: total, len: buf.length, recv_us, buf});
+    total += buf.length;
+  }
+  try { reader.cancel(); } catch {}
+  const pcm = new Float32Array(total);
+  for (const c of chunks) pcm.set(c.buf, c.start);
+  const meta = chunks.map(({start, len, recv_us}) => ({start, len, recv_us}));
+  return {rate, samples: total, chunks: meta.length, onsets: detectTones(pcm, meta, rate)};
+}
+
+async function collectStats(pc) {
+  const out = {ice: pc.iceConnectionState};
+  const report = await pc.getStats();
+  report.forEach(s => {
+    if (s.type === 'inbound-rtp' && s.kind === 'video') {
+      out.video = {bytesReceived: s.bytesReceived || 0,
+                   packetsReceived: s.packetsReceived || 0,
+                   framesDecoded: s.framesDecoded || 0};
+    }
+    if (s.type === 'inbound-rtp' && s.kind === 'audio') {
+      out.audio = {bytesReceived: s.bytesReceived || 0,
+                   packetsReceived: s.packetsReceived || 0,
+                   totalSamplesReceived: s.totalSamplesReceived || 0};
+    }
+  });
+  return out;
+}
+
+function compactVideoAnchors(videoFrames, onsets) {
+  // Include the nearest decoded video frame to each audio onset (by recv_us)
+  // so peer_rules.py can verify A/V sync well under Chromium's 4096-char
+  // document.title limit.
+  const picked = new Map();
+  for (const onset of onsets) {
+    let bestIdx = -1, bestDist = Infinity;
+    for (let i = 0; i < videoFrames.length; ++i) {
+      const d = Math.abs(videoFrames[i].recv_us - onset.recv_us);
+      if (d < bestDist) { bestDist = d; bestIdx = i; }
+    }
+    if (bestIdx >= 0) {
+      picked.set(bestIdx, [videoFrames[bestIdx].n, videoFrames[bestIdx].recv_us]);
+    }
+  }
+  return Array.from(picked.entries()).sort((a, b) => a[0] - b[0]).map(e => e[1]);
+}
+
+function uniqueSizes(videoFrames) {
+  const sizes = [];
+  for (const f of videoFrames) {
+    const tag = `${f.w}x${f.h}`;
+    if (sizes[sizes.length - 1] !== tag) sizes.push(tag);
+  }
+  return sizes;
+}
+
+// Wait until WebRTC has received RTCP Sender Reports on both audio and video
+// (estimatedPlayoutTimestamp present on both inbound-rtp streams), plus the
+// StreamSynchronization filter settling window, then signal steady-state end.
+async function waitForRtcpSync(pc2, stopSignal, maxWaitMs) {
+  const deadline = performance.now() + maxWaitMs;
+  let srReadyAt = null;
+  while (performance.now() < deadline && !stopSignal.stop) {
+    const report = await pc2.getStats();
+    let hasAudio = false, hasVideo = false;
+    report.forEach(s => {
+      if (s.type === 'inbound-rtp' && s.estimatedPlayoutTimestamp) {
+        if (s.kind === 'audio') hasAudio = true;
+        if (s.kind === 'video') hasVideo = true;
+      }
+    });
+    if (hasAudio && hasVideo) {
+      srReadyAt = Math.round(performance.now() * 1000);
+      break;
+    }
+    await new Promise(r => setTimeout(r, 250));
+  }
+  if (srReadyAt === null) {
+    stopSignal.stop = true;
+    return null;
+  }
+  // Allow StreamSynchronization (kFilterLength=4 at 1 s ticks + 2 steps) to
+  // settle after both RTCP SR streams are active, then record 5.6 s of cues.
+  const syncReadyUs = srReadyAt + 9000000;
+  const targetEndMs = performance.now() + 14600;
+  while (performance.now() < targetEndMs && !stopSignal.stop) {
+    await new Promise(r => setTimeout(r, 200));
+  }
+  stopSignal.stop = true;
+  return syncReadyUs;
+}
+
+async function runAv() {
+  const localStream = await navigator.mediaDevices.getUserMedia({
+    audio: {echoCancellation: false, noiseSuppression: false, autoGainControl: false},
+    video: {width: 320, height: 180, frameRate: 25},
+  });
+  const {pc1, pc2, remoteTracks} = await connectLoopback(localStream);
+  const remoteVideo = remoteTracks.find(t => t.kind === 'video');
+  const remoteAudio = remoteTracks.find(t => t.kind === 'audio');
+  // Chromium's WebRtcAudioRenderer pulls decoded audio from NetEq only while
+  // a media element plays the remote audio track (muted avoids speaker audio).
+  const sink = document.createElement('audio');
+  sink.muted = true;
+  sink.playsInline = true;
+  sink.srcObject = new MediaStream([remoteAudio]);
+  await sink.play();
+  const stopSignal = {stop: false};
+  const videoPromise = readVideo(remoteVideo, 880, 35500, stopSignal).then(v => {
+    stopSignal.stop = true;
+    return v;
+  });
+  const audioPromise = readAudio(remoteAudio, 35500, stopSignal);
+  const syncPromise = waitForRtcpSync(pc2, stopSignal, 20000);
+  const [videoFrames, audio, syncReadyUs] = await Promise.all([videoPromise, audioPromise, syncPromise]);
+  const stats = await collectStats(pc2);
+  sink.pause();
+  sink.srcObject = null;
+  localStream.getTracks().forEach(t => t.stop());
+  pc1.close();
+  pc2.close();
+  const baseUs = videoFrames.length ? videoFrames[0].recv_us : 0;
+  const relAnchors = compactVideoAnchors(videoFrames, audio.onsets).map(([n, t]) => [n, t - baseUs]);
+  const relOnsets = audio.onsets.map(o => [o.tone, o.recv_us - baseUs]);
+  return {
+    mode: 'av',
+    stats,
+    sync_ready_us: syncReadyUs === null ? null : syncReadyUs - baseUs,
+    video_ranges: packRanges(videoFrames.map(f => f.n)),
+    video_sizes: uniqueSizes(videoFrames),
+    video_anchors: relAnchors,
+    audio_rate: audio.rate,
+    audio_samples: audio.samples,
+    audio_chunks: audio.chunks,
+    onsets: relOnsets,
+  };
+}
+
+async function runDisplay(localStream) {
+  const {pc1, pc2, remoteTracks} = await connectLoopback(localStream);
+  const remoteVideo = remoteTracks.find(t => t.kind === 'video');
+  const videoFrames = await readVideo(remoteVideo, 105, 8000);
+  const stats = await collectStats(pc2);
+  localStream.getTracks().forEach(t => t.stop());
+  pc1.close();
+  pc2.close();
+  return {
+    mode: 'display',
+    stats,
+    video_ranges: packRanges(videoFrames.map(f => f.n)),
+    video_sizes: uniqueSizes(videoFrames),
+  };
+}
+
+async function queryPerms() {
+  const mic = (await navigator.permissions.query({name: 'microphone'})).state;
+  const cam = (await navigator.permissions.query({name: 'camera'})).state;
+  return {mic, cam};
+}
+
+async function gatherIce() {
+  const pc = new RTCPeerConnection({iceServers: []});
+  pc.createDataChannel('probe');
+  const candidates = [];
+  const done = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('ICE gathering timeout: ' + pc.iceGatheringState)), 10000);
+    pc.onicecandidate = e => {
+      if (e.candidate) candidates.push(e.candidate.candidate);
+      else { clearTimeout(timer); resolve(); }
+    };
+    pc.onicegatheringstatechange = () => {
+      if (pc.iceGatheringState === 'complete') { clearTimeout(timer); resolve(); }
+    };
+  });
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  await done;
+  const state = pc.iceGatheringState;
+  pc.close();
+  return {state, candidates};
+}
+
+async function runUngranted() {
+  const perms = await queryPerms();
+  const ice = await gatherIce();
+  return {mode: 'ungranted', perms, ice};
+}
+
+async function runRevoke() {
+  const before = await queryPerms();
+  const stream = await navigator.mediaDevices.getUserMedia({audio: true, video: true});
+  const granted = await queryPerms();
+  const ended = Promise.all(stream.getTracks().map(t => new Promise(resolve => {
+    if (t.readyState === 'ended') resolve();
+    else t.addEventListener('ended', resolve, {once: true});
+  })));
+  report('ALLOY_PEER_REVOKE');
+  await ended;
+  const after_revoke = await queryPerms();
+  const ice_after_revoke = await gatherIce();
+  const stream2 = await navigator.mediaDevices.getUserMedia({audio: true, video: true});
+  const regranted = await queryPerms();
+  stream2.getTracks().forEach(t => t.stop());
+  const prev = {before, granted, after_revoke, ice_after_revoke, regranted};
+  const next = new URL(location.href);
+  next.searchParams.set('mode', 'revoke-nav');
+  next.searchParams.set('prev', JSON.stringify(prev));
+  location.assign(next.toString());
+  return null;
+}
+
+async function runRevokeNav() {
+  const prev = JSON.parse(params.get('prev') || '{}');
+  const after_nav = await queryPerms();
+  const ice_after_nav = await gatherIce();
+  return {mode: 'revoke', ...prev, after_nav, ice_after_nav};
+}
+
+if (mode === 'display') {
+  document.querySelector('button').addEventListener('click', async event => {
+    try {
+      if (!event.isTrusted || !navigator.userActivation.isActive) {
+        throw new Error('No trusted user activation');
+      }
+      const stream = await navigator.mediaDevices.getDisplayMedia({video: true, audio: false});
+      report('ALLOY_PEER_RESULT ' + JSON.stringify(await runDisplay(stream)));
+    } catch (error) {
+      report('ALLOY_PEER_RESULT ' + JSON.stringify({mode, error: String(error)}));
+    }
+  }, {once: true});
+  addEventListener('load', () => requestAnimationFrame(() => requestAnimationFrame(
+      () => report('ALLOY_PEER_READY'))), {once: true});
+} else {
+  const runner = mode === 'ungranted' ? runUngranted
+               : mode === 'revoke' ? runRevoke
+               : mode === 'revoke-nav' ? runRevokeNav
+               : runAv;
+  addEventListener('load', () => runner().then(
+      res => { if (res !== null) report('ALLOY_PEER_RESULT ' + JSON.stringify(res)); },
+      error => report('ALLOY_PEER_RESULT ' + JSON.stringify({mode, error: String(error)}))),
+      {once: true});
+}
+</script>

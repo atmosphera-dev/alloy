@@ -13,6 +13,8 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <utility>
 
 #include "enumerate_fixture.h"
 #include "include/alloy/alloy_guest_session.h"
@@ -20,6 +22,33 @@
 #include "include/cef_parser.h"
 
 namespace {
+
+CefRefPtr<alloy_fixture::EnumerateCapture> SelectBoundFixture(
+    CefRefPtr<alloy_fixture::EnumerateCapture> current,
+    CefRefPtr<alloy_fixture::EnumerateCapture> candidate,
+    bool bound) {
+  return bound ? std::move(candidate) : std::move(current);
+}
+
+bool RunSelfTests() {
+  CefRefPtr<alloy_fixture::EnumerateCapture> current =
+      new alloy_fixture::EnumerateCapture("granted");
+  CefRefPtr<alloy_fixture::EnumerateCapture> candidate =
+      new alloy_fixture::EnumerateCapture("granted");
+  if (SelectBoundFixture(current, candidate, false) != current) {
+    std::cerr << "FAIL: failed bind must preserve current fixture\n";
+    return false;
+  }
+  if (SelectBoundFixture(current, candidate, true) != candidate) {
+    std::cerr << "FAIL: successful bind must adopt candidate fixture\n";
+    return false;
+  }
+  if (SelectBoundFixture(nullptr, candidate, false) != nullptr) {
+    std::cerr << "FAIL: failed initial bind must leave fixture null\n";
+    return false;
+  }
+  return true;
+}
 
 void Print(const char* event, uint64_t document = 0, const CefString& value = {}) {
   auto result = CefDictionaryValue::Create();
@@ -112,7 +141,7 @@ class Probe final : public AlloyGuestSessionHandler,
       const bool ok = next->Attach(AlloyCaptureBindGuestView(view, next));
       {
         std::lock_guard lock(mutex_);
-        fixture_ = next;
+        fixture_ = SelectBoundFixture(std::move(fixture_), std::move(next), ok);
       }
       Print("bound", 0, ok ? "ok" : "failed");
     } else if (op == "action") {
@@ -137,6 +166,9 @@ class Probe final : public AlloyGuestSessionHandler,
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--self-test") {
+    return RunSelfTests() ? 0 : 1;
+  }
   CefMainArgs args(argc, argv);
   if (int result = CefExecuteProcess(args, nullptr, nullptr); result >= 0) return result;
   CefSettings settings;

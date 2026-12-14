@@ -16,14 +16,140 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 
 #include "enumerate_fixture.h"
+#include "include/cef_api_hash.h"
 #include "include/cef_app.h"
 #include "include/cef_client.h"
+#include "include/cef_parser.h"
 #include "include/cef_task.h"
 
 namespace {
+
+enum class StdinCommandKind { kIgnore, kAction, kClose };
+
+struct StdinCommand {
+  StdinCommandKind kind = StdinCommandKind::kIgnore;
+  std::string arg;
+};
+
+enum class TeardownStep { kCloseOk, kCloseTimedOut, kRetry };
+
+bool IsPassingEnumerateResult(std::string_view text) {
+  constexpr std::string_view kPrefix = "ALLOY_ENUM_RESULT ";
+  if (!text.starts_with(kPrefix)) {
+    return false;
+  }
+  const auto json = CefParseJSON(std::string(text.substr(kPrefix.size())),
+                                 JSON_PARSER_RFC);
+  if (!json || json->GetType() != VTYPE_DICTIONARY) {
+    return false;
+  }
+  auto dict = json->GetDictionary();
+  return dict && dict->GetType("ok") == VTYPE_BOOL && dict->GetBool("ok");
+}
+
+StdinCommand ParseStdinCommand(const std::string& line) {
+  std::istringstream input(line);
+  std::string op;
+  input >> op;
+  if (op == "action") {
+    std::string name;
+    input >> name;
+    return {StdinCommandKind::kAction, std::move(name)};
+  }
+  if (op == "close") {
+    return {StdinCommandKind::kClose, {}};
+  }
+  return {};
+}
+
+TeardownStep DecideTeardownStep(bool has_fixture, bool settled, int attempts) {
+  if (!has_fixture || settled) {
+    return TeardownStep::kCloseOk;
+  }
+  return attempts <= 0 ? TeardownStep::kCloseTimedOut : TeardownStep::kRetry;
+}
+
+bool EvaluateProbePass(bool cef_called,
+                       bool result,
+                       bool fixture_faulted,
+                       bool teardown_timed_out) {
+  return !cef_called && result && !fixture_faulted && !teardown_timed_out;
+}
+
+bool RunSelfTests() {
+  cef_api_hash(CEF_API_VERSION, 0);
+  if (!IsPassingEnumerateResult(
+          R"(ALLOY_ENUM_RESULT {"mode":"granted","ok":true})")) {
+    std::cerr << "FAIL: ok:true payload must pass\n";
+    return false;
+  }
+  if (IsPassingEnumerateResult(
+          R"(ALLOY_ENUM_RESULT {"mode":"granted","ok":false,"error":"denied"})")) {
+    std::cerr << "FAIL: ok:false payload must fail\n";
+    return false;
+  }
+  if (IsPassingEnumerateResult(R"(ALLOY_ENUM_RESULT {"mode":"granted"})")) {
+    std::cerr << "FAIL: missing ok key must fail\n";
+    return false;
+  }
+  if (IsPassingEnumerateResult(R"(ALLOY_ENUM_RESULT {"ok":1})") ||
+      IsPassingEnumerateResult(R"(ALLOY_ENUM_RESULT {"ok":"true"})")) {
+    std::cerr << "FAIL: non-boolean ok must fail\n";
+    return false;
+  }
+  if (IsPassingEnumerateResult("ALLOY_ENUM_RESULT {malformed") ||
+      IsPassingEnumerateResult("ALLOY_ENUM_RESULT []") ||
+      IsPassingEnumerateResult(R"(OTHER {"ok":true})")) {
+    std::cerr << "FAIL: malformed or non-object payload must fail\n";
+    return false;
+  }
+  if (const auto cmd = ParseStdinCommand("action restore_base");
+      cmd.kind != StdinCommandKind::kAction || cmd.arg != "restore_base") {
+    std::cerr << "FAIL: action command parsing\n";
+    return false;
+  }
+  if (ParseStdinCommand("close").kind != StdinCommandKind::kClose ||
+      ParseStdinCommand("  close \r").kind != StdinCommandKind::kClose) {
+    std::cerr << "FAIL: close command parsing\n";
+    return false;
+  }
+  if (ParseStdinCommand("noop").kind != StdinCommandKind::kIgnore ||
+      ParseStdinCommand("").kind != StdinCommandKind::kIgnore) {
+    std::cerr << "FAIL: unknown command must be ignored\n";
+    return false;
+  }
+  if (DecideTeardownStep(false, false, 0) != TeardownStep::kCloseOk ||
+      DecideTeardownStep(true, true, 0) != TeardownStep::kCloseOk ||
+      DecideTeardownStep(true, true, 5) != TeardownStep::kCloseOk) {
+    std::cerr << "FAIL: settled or unbound teardown must close ok\n";
+    return false;
+  }
+  if (DecideTeardownStep(true, false, 1) != TeardownStep::kRetry) {
+    std::cerr << "FAIL: unsettled teardown with retries left must retry\n";
+    return false;
+  }
+  if (DecideTeardownStep(true, false, 0) != TeardownStep::kCloseTimedOut) {
+    std::cerr << "FAIL: exhausted teardown retries must record timeout\n";
+    return false;
+  }
+  if (!EvaluateProbePass(false, true, false, false)) {
+    std::cerr << "FAIL: clean probe must pass\n";
+    return false;
+  }
+  if (EvaluateProbePass(true, true, false, false) ||
+      EvaluateProbePass(false, false, false, false) ||
+      EvaluateProbePass(false, true, true, false) ||
+      EvaluateProbePass(false, true, false, true)) {
+    std::cerr << "FAIL: any failure condition must fail probe\n";
+    return false;
+  }
+  return true;
+}
 
 class Task final : public CefTask {
  public:
@@ -51,6 +177,10 @@ class Client final : public CefClient,
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     browser_ = browser;
+    if (close_requested_) {
+      browser->GetHost()->CloseBrowser(true);
+      return;
+    }
     if (mode_ != "unbound") {
       auto fixture = CefRefPtr<alloy_fixture::EnumerateCapture>(
           new alloy_fixture::EnumerateCapture(mode_));
@@ -70,6 +200,7 @@ class Client final : public CefClient,
       CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, const CefString&, uint32_t,
       CefRefPtr<CefMediaAccessCallback>) override {
     std::cerr << "Unexpected CEF media permission handler invocation\n";
+    std::lock_guard lock(mutex_);
     cef_called_ = true;
     return false;
   }
@@ -78,6 +209,7 @@ class Client final : public CefClient,
                               const CefString&, uint32_t,
                               CefRefPtr<CefPermissionPromptCallback>) override {
     std::cerr << "Unexpected CEF permission prompt\n";
+    std::lock_guard lock(mutex_);
     cef_called_ = true;
     return false;
   }
@@ -94,10 +226,11 @@ class Client final : public CefClient,
       return false;
     }
     alloy_fixture::WriteLine(text);
-    result_ = !cef_called_;
+    const bool passing = IsPassingEnumerateResult(text);
     CefRefPtr<alloy_fixture::EnumerateCapture> fixture;
     {
       std::lock_guard lock(mutex_);
+      result_ = !cef_called_ && passing;
       fixture = fixture_;
     }
     if (fixture) {
@@ -108,20 +241,19 @@ class Client final : public CefClient,
   }
 
   void RunStdinCommand(const std::string& line) {
-    std::istringstream input(line);
-    std::string op;
-    input >> op;
-    if (op == "action") {
-      std::string name;
-      input >> name;
+    const auto cmd = ParseStdinCommand(line);
+    if (cmd.kind == StdinCommandKind::kAction) {
       CefRefPtr<alloy_fixture::EnumerateCapture> fixture;
       {
         std::lock_guard lock(mutex_);
         fixture = fixture_;
       }
-      const bool ok = fixture && fixture->RunAction(name);
-      alloy_fixture::WriteLine(std::string("ALLOY_ENUM_ACK ") + name + " " +
+      const bool ok = fixture && fixture->RunAction(cmd.arg);
+      alloy_fixture::WriteLine(std::string("ALLOY_ENUM_ACK ") + cmd.arg + " " +
                                (ok ? "ok" : "fail"));
+    } else if (cmd.kind == StdinCommandKind::kClose) {
+      CefRefPtr<Client> self(this);
+      CefPostTask(TID_UI, new Task([self] { self->CloseOnUI(); }));
     }
   }
 
@@ -137,18 +269,50 @@ class Client final : public CefClient,
   }
   bool passed() const {
     std::lock_guard lock(mutex_);
-    return !cef_called_ && result_ && (!fixture_ || !fixture_->faulted());
+    return EvaluateProbePass(cef_called_, result_,
+                             fixture_ && fixture_->faulted(),
+                             teardown_timed_out_);
   }
   bool closing() const { return closing_; }
 
  private:
-  void AwaitSettled(CefRefPtr<CefBrowser> browser, int attempts) {
+  void CloseOnUI() {
+    close_requested_ = true;
+    if (closing_ || !browser_) {
+      return;
+    }
     CefRefPtr<alloy_fixture::EnumerateCapture> fixture;
     {
       std::lock_guard lock(mutex_);
       fixture = fixture_;
     }
-    if (!fixture || attempts == 0 || fixture->settled()) {
+    if (fixture) {
+      fixture->Unbind();
+    }
+    browser_->GetHost()->CloseBrowser(true);
+  }
+
+  void AwaitSettled(CefRefPtr<CefBrowser> browser, int attempts) {
+    if (closing_) {
+      return;
+    }
+    CefRefPtr<alloy_fixture::EnumerateCapture> fixture;
+    {
+      std::lock_guard lock(mutex_);
+      fixture = fixture_;
+    }
+    const auto step = DecideTeardownStep(
+        fixture != nullptr, fixture ? fixture->settled() : true, attempts);
+    if (step == TeardownStep::kCloseOk) {
+      browser->GetHost()->CloseBrowser(true);
+      return;
+    }
+    if (step == TeardownStep::kCloseTimedOut) {
+      std::cerr << "Enumerate teardown timed out waiting for OnUnbound\n";
+      {
+        std::lock_guard lock(mutex_);
+        teardown_timed_out_ = true;
+      }
       browser->GetHost()->CloseBrowser(true);
       return;
     }
@@ -167,14 +331,19 @@ class Client final : public CefClient,
   CefRefPtr<CefBrowser> browser_;
   CefRefPtr<alloy_fixture::EnumerateCapture> fixture_;
   std::atomic<bool> closing_{false};
+  bool close_requested_ = false;
   bool cef_called_ = false;
   bool result_ = false;
+  bool teardown_timed_out_ = false;
   IMPLEMENT_REFCOUNTING(Client);
 };
 
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--self-test") {
+    return RunSelfTests() ? 0 : 1;
+  }
   const std::string url = argc > 3 ? argv[1] : "";
   const std::string mode = argc > 3 ? argv[2] : "";
   const std::string scratch = argc > 3 ? argv[3] : "";

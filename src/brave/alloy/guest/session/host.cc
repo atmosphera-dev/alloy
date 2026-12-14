@@ -15,6 +15,15 @@
 #include "brave/alloy/guest/linux_lock/sandbox_preflight.h"
 #include "brave/alloy/guest/media/media_host.h"
 #include "brave/alloy/guest/media/session_clock.h"
+#include "brave/alloy/guest/capture/guest_camera_control.h"
+#include "brave/alloy/guest/capture/guest_camera_host.h"
+#include "brave/alloy/guest/capture/guest_display_control.h"
+#include "brave/alloy/guest/capture/guest_display_host.h"
+#include "brave/alloy/guest/capture/guest_microphone_control.h"
+#include "brave/alloy/guest/capture/guest_microphone_host.h"
+#include "brave/alloy/guest/capture/guest_playout_reference.h"
+#include "brave/alloy/guest/capture/browser_microphone_transport.h"
+#include "brave/alloy/guest/capture/playout_reference.h"
 
 #include "base/alloy/buildflags.h"
 #if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
@@ -55,6 +64,10 @@
 #include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
 #include "cef/libcef/common/api_version_util.h"
 #include "cef/libcef/common/net/url_util.h"
+#include "content/browser/alloy_camera_capture.h"
+#include "content/browser/alloy_display_capture.h"
+#include "content/browser/alloy_microphone_capture.h"
+#include "ui/gfx/color_space.h"
 #include "content/public/browser/alloy_document_identity.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/navigation_handle_user_data.h"
@@ -130,8 +143,9 @@ class NativeView final : public CefClient,
                if (actions_) actions_->Dispatch(original, action, std::move(completion), std::move(admitted));
               else completion("rejected:invalid");
              }, referee_),
-          clock_(std::move(clock)),
-          media_(owner, reference_clock,
+           clock_(std::move(clock)),
+           capture_clock_(reference_clock),
+           media_(owner, reference_clock,
               [this](Owner original, std::string operation, std::string payload) {
                 std::string packed;
                 if (PackExtension({Feature::kMedia, 0, std::move(operation), std::move(payload)}, &packed))
@@ -175,6 +189,131 @@ class NativeView final : public CefClient,
   }
   void MediaRelease(const Owner& owner, const std::string& payload, ProviderReply reply) {
     media_.Release(owner, payload, std::move(reply));
+  }
+  void CaptureCall(const std::string& operation, const std::string& payload,
+                   ProviderReply reply) {
+    bool ok = false;
+    std::string response;
+    if (operation == kCaptureClockOperation && payload.empty()) {
+      // The bind's clock reading: the session clock every capture time uses.
+      response = std::to_string(capture_clock_->Now());
+      ok = true;
+    } else if (operation == capture::kMicrophoneCatalog && capture_broker_ && !closing_) {
+      if (!capture_provider_) {
+        BindMicrophone();
+      }
+      if (capture_provider_) {
+        ok = capture_provider_->SetCatalog(*capture_broker_, capture_binding_, payload);
+      }
+    } else if (operation == capture::kDeviceConsent && device_requests_) {
+      ok = device_requests_->Consent(payload);
+    } else if (operation == capture::kMicrophoneFail && capture_provider_) {
+      ok = capture_provider_->Fail(payload);
+    } else if (operation == capture::kMicrophonePacket && capture_provider_ && !closing_) {
+      // The receipt is the credit: the ring slot was copied.
+      auto provider = capture_provider_;
+      ok = provider->Samples(payload, &response);
+    } else if (operation == capture::kMicrophoneStop && capture_provider_ && !closing_) {
+      ok = capture_provider_->Stop(payload);
+    } else if (operation == capture::kMicrophoneDeviceError && capture_provider_ &&
+               !closing_) {
+      ok = capture_provider_->DeviceError(payload);
+    } else if (operation == capture::kMicrophoneMute && capture_provider_ &&
+               !closing_) {
+      ok = capture_provider_->Mute(payload);
+    } else if (operation == capture::kCaptureRevoke && capture_broker_ &&
+               !closing_ && web_contents()) {
+      const auto revoke = capture::UnpackCaptureRevoke(payload);
+      ok = revoke && content::RevokeAlloyCaptureGrants(
+                         *web_contents(), capture_binding_, revoke->document,
+                         revoke->kinds);
+    } else if (operation == capture::kCaptureUnbind && payload.empty()) {
+      // Answered after every bound kind's "-unbound" event (Clarification 8).
+      UnbindCapture(base::BindOnce(
+          [](ProviderReply reply) { reply(ProviderResult::kOk, {}); },
+          std::move(reply)));
+      return;
+    } else if (operation == capture::kCameraCatalog) {
+      ok = BindCamera(payload);
+    } else if (operation == capture::kCameraStarted && camera_ && !closing_) {
+      ok = camera_->Started(payload);
+    } else if (operation == capture::kCameraFail && camera_) {
+      ok = camera_->Fail(payload);
+    } else if (operation == capture::kCameraMute && camera_ && !closing_) {
+      ok = camera_->Mute(payload);
+    } else if (operation == capture::kCameraStop && camera_ && !closing_) {
+      ok = camera_->Stop(payload);
+    } else if (operation == capture::kCameraDeviceError && camera_ && !closing_) {
+      ok = camera_->DeviceError(payload);
+    } else if (operation == capture::kDisplayBind && payload.empty()) {
+      ok = BindDisplay();
+    } else if (operation == capture::kDisplayConsent && display_) {
+      ok = display_->Consent(payload);
+    } else if (operation == capture::kDisplayStarted && display_ && !closing_) {
+      ok = display_->Started(payload);
+    } else if (operation == capture::kDisplayFail && display_) {
+      ok = display_->Fail(payload);
+    } else if (operation == capture::kDisplayMute && display_ && !closing_) {
+      ok = display_->Mute(payload);
+    } else if (operation == capture::kDisplayStop && display_ && !closing_) {
+      ok = display_->Stop(payload);
+    } else if (operation == capture::kDisplayDeviceError && display_ && !closing_) {
+      ok = display_->DeviceError(payload);
+    } else if (operation == capture::kPlayoutReferencePacket && reference_host_ &&
+               !closing_) {
+      // The receipt is the credit: the ring slot was copied.
+      ok = reference_host_->Packet(payload, &response);
+    } else if (operation == capture::kPlayoutReferenceMark && reference_host_ &&
+               !closing_) {
+      ok = reference_host_->Mark(payload);
+    } else if (operation == capture::kPlayoutReferenceDetach && reference_host_) {
+      ok = reference_host_->Detach(payload);
+    } else if (operation == capture::kDisplayAudioPacket && display_ && !closing_) {
+      // The receipt is the credit: the ring slot was copied.
+      auto display = display_;
+      ok = display->AudioPacket(payload, &response);
+    }
+    reply(ok ? ProviderResult::kOk : ProviderResult::kFailed, std::move(response));
+  }
+  void CaptureResource(const std::string& operation, const std::string& payload,
+                       ProviderReply reply, base::ScopedFD fd) {
+    if (operation == kDisplayFrameOperation && display_ && !closing_) {
+      // The receipt returns the slot only after its bytes were copied.
+      display_->Frame(payload, std::move(fd), base::BindOnce(
+          [](ProviderReply reply, bool ok, std::string credit) {
+            reply(ok ? ProviderResult::kOk : ProviderResult::kFailed,
+                  std::move(credit));
+          }, std::move(reply)));
+      return;
+    }
+    if (operation == kDisplayAudioRingOperation && display_ && !closing_) {
+      // The app's Started answer for a display audio stream, with its ring.
+      auto display = display_;
+      const bool ok = display->AudioRing(payload, fd);
+      reply(ok ? ProviderResult::kOk : ProviderResult::kFailed, {});
+      return;
+    }
+    if (operation == kPlayoutReferenceRingOperation && !closing_) {
+      // The binding's playout reference (v3 section 5), with its ring.
+      const bool ok = ReferenceHost().Attach(payload, fd);
+      reply(ok ? ProviderResult::kOk : ProviderResult::kFailed, {});
+      return;
+    }
+    if (operation == kCameraFrameOperation && camera_ && !closing_) {
+      // The receipt returns the slot only after its bytes were copied.
+      camera_->Frame(payload, std::move(fd), base::BindOnce(
+          [](ProviderReply reply, bool ok, std::string credit) {
+            reply(ok ? ProviderResult::kOk : ProviderResult::kFailed,
+                  std::move(credit));
+          }, std::move(reply)));
+      return;
+    }
+    // The app's Started answer for a microphone stream, with its ring.
+    auto provider = capture_provider_;
+    const bool ok = !closing_ && provider &&
+                    operation == kMicrophoneRingOperation &&
+                    provider->MapRing(payload, fd);
+    reply(ok ? ProviderResult::kOk : ProviderResult::kRetired, {});
   }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
    CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
@@ -274,6 +413,10 @@ class NativeView final : public CefClient,
     SyncCapturePreference();
     actions_->Bind(browser);
     Observe(CefBrowserHostBase::FromBrowser(browser)->GetWebContents());
+    if (!closing_ && web_contents()) {
+      capture_broker_ = content::InstallAlloyGuestMicrophoneBroker(
+          *web_contents(), owner_.view, referee_);
+    }
     integration_.Bind(web_contents());
     accessibility_ = std::make_unique<accessibility::Connector>(owner_, browser,
         [this] {
@@ -312,6 +455,7 @@ class NativeView final : public CefClient,
    void OnBeforeClose(CefRefPtr<CefBrowser>) override {
      integration_.Close();
      actions_->Bind(nullptr);
+    CloseCapture();
     Observe(nullptr);
     stream_.Retire();
     if (accessibility_) accessibility_->Retire();
@@ -395,6 +539,7 @@ class NativeView final : public CefClient,
     if (closing_)
       return;
      closing_ = true;
+     CloseCapture();
      integration_.Close();
      actions_->Reset();
     stream_.Retire();
@@ -526,6 +671,221 @@ class NativeView final : public CefClient,
     }
   }
  private:
+  bool CaptureEvent(std::string operation, std::string payload) {
+    std::string packed;
+    const bool sent =
+        !closing_ && PackExtension({Feature::kCapture, 0, operation,
+                                    std::move(payload)}, &packed);
+    if (sent) {
+      emit_({Message::kExtensionEvent, {}, 0, owner_, std::move(packed)});
+    }
+    // A kind's "-unbound" comes before the answer to the unbind it ends.
+    unbind_answers_.Unbound(operation);
+    return sent;
+  }
+  // The microphone and camera hosts share one request forwarder: a request
+  // that combines kinds is asked of the app once.
+  std::shared_ptr<capture::GuestDeviceRequests> DeviceRequestForwarder() {
+    if (!device_requests_) {
+      auto weak = weak_.GetWeakPtr();
+      device_requests_ = std::make_shared<capture::GuestDeviceRequests>(
+          [weak](std::string op, std::string value) {
+            return weak && weak->CaptureEvent(std::move(op), std::move(value));
+          });
+    }
+    return device_requests_;
+  }
+  // One app microphone binding per view. Packets, the app's End() and late
+  // failures reach the view's broker by stream ID.
+  void BindMicrophone() {
+    auto weak = weak_.GetWeakPtr();
+    auto broker = capture_broker_;
+    capture::GuestMicrophoneHost::Sinks sinks;
+    sinks.audio = [broker](uint64_t stream, capture::MicrophonePacket packet) {
+      return broker->PushAudio(stream, std::move(packet));
+    };
+    sinks.mute = [broker](uint64_t stream, bool muted) {
+      return broker->SetMuted(stream, muted);
+    };
+    sinks.stop = [broker](uint64_t stream) { return broker->EndStream(stream); };
+    sinks.device_error = [broker](uint64_t stream) {
+      return broker->DeviceError(stream);
+    };
+    sinks.protocol_fault = [broker](uint64_t stream) {
+      return broker->ProtocolFault(stream);
+    };
+    sinks.terminal = [referee = referee_](const ViewReferee::CaptureTerminal& record) {
+      referee->ReceiveCaptureTerminal(record);
+    };
+    capture_provider_ = std::make_shared<capture::GuestMicrophoneHost>(
+        capture_clock_,
+        [weak](std::string op, std::string value) {
+          return weak && weak->CaptureEvent(std::move(op), std::move(value));
+        },
+        std::move(sinks), DeviceRequestForwarder());
+    capture_binding_ = capture_broker_->Bind(capture_provider_);
+  }
+  // The binding's playout reference feeds the view's AudioService; the
+  // view's microphone binding listens to it (v3 section 5).
+  capture::GuestPlayoutReferenceHost& ReferenceHost() {
+    if (!reference_host_) {
+      auto weak = weak_.GetWeakPtr();
+      reference_host_ = std::make_unique<capture::GuestPlayoutReferenceHost>(
+          capture_clock_,
+          capture::GuestPlayoutReferenceHost::Hooks{
+              [](int channels) {
+                return capture::PlayoutReference::Create(
+                    channels, capture::CreateBrowserPlayoutReferenceTransport());
+              },
+              [weak](scoped_refptr<capture::PlayoutReference> reference) {
+                return weak && weak->capture_broker_ && weak->capture_provider_ &&
+                       !weak->capture_binding_.is_empty() &&
+                       weak->capture_broker_->SetPlayoutReference(
+                           weak->capture_binding_, std::move(reference));
+              }});
+    }
+    return *reference_host_;
+  }
+  // One app camera binding per view, on the same capture owner and referee
+  // as the microphone. The broker holds the host until it is unbound. Once
+  // bound, a catalog replaces the whole camera list (v3 section 2, row 4).
+  bool BindCamera(const std::string& payload) {
+    auto catalog = capture::UnpackCameraCatalog(payload);
+    if (closing_ || !capture_broker_ || !web_contents() || !catalog) {
+      return false;
+    }
+    if (camera_) {
+      return content::SetAlloyCameraCatalog(*web_contents(), std::move(*catalog));
+    }
+    auto weak = weak_.GetWeakPtr();
+    auto host = std::make_shared<capture::GuestCameraHost>(
+        capture_clock_,
+        [weak](std::string op, std::string value) {
+          return weak && weak->CaptureEvent(std::move(op), std::move(value));
+        },
+        [weak](capture::GuestCameraHost::DeliveredFrame frame) {
+          if (!weak || weak->closing_ || !weak->web_contents()) {
+            std::move(frame.release).Run();
+            return;
+          }
+          content::DeliverAlloyCameraFrame(
+              *weak->web_contents(), frame.stream_id, frame.format, frame.bytes,
+              frame.captured,
+              capture::ToChromiumColorSpace(frame.format.pixel_format,
+                                            frame.color_space),
+              std::move(frame.release));
+        },
+        [weak](uint64_t stream, bool muted) {
+          return weak && weak->web_contents() &&
+                 content::SetAlloyCameraMuted(*weak->web_contents(), stream, muted);
+        },
+        [weak](uint64_t stream) {
+          return weak && !weak->closing_ && weak->web_contents() &&
+                 content::EndAlloyCameraStream(*weak->web_contents(), stream);
+        },
+        [weak](uint64_t stream) {
+          return weak && !weak->closing_ && weak->web_contents() &&
+                 content::FailAlloyCameraStream(*weak->web_contents(), stream);
+        },
+        DeviceRequestForwarder());
+    if (!content::BindAlloyGuestCamera(*web_contents(), host, std::move(*catalog))) {
+      return false;
+    }
+    camera_ = std::move(host);
+    return true;
+  }
+  // One app display binding per view, on the same capture owner and referee.
+  // Display has no catalog; every request asks the app for a source.
+  bool BindDisplay() {
+    if (display_ || closing_ || !capture_broker_ || !web_contents()) {
+      return false;
+    }
+    auto weak = weak_.GetWeakPtr();
+    auto view = [weak]() -> content::WebContents* {
+      return weak && !weak->closing_ ? weak->web_contents() : nullptr;
+    };
+    capture::GuestDisplayHost::Sinks sinks;
+    sinks.frames = [view](capture::GuestCameraHost::DeliveredFrame frame) {
+      auto* contents = view();
+      if (!contents) {
+        std::move(frame.release).Run();
+        return;
+      }
+      content::DeliverAlloyDisplayFrame(
+          *contents, frame.stream_id, frame.format, frame.bytes, frame.captured,
+          capture::ToChromiumColorSpace(frame.format.pixel_format,
+                                        frame.color_space),
+          std::move(frame.release));
+    };
+    sinks.mute = [view](uint64_t stream, bool muted) {
+      auto* contents = view();
+      return contents && content::SetAlloyDisplayMuted(*contents, stream, muted);
+    };
+    sinks.stop = [view](uint64_t stream) {
+      auto* contents = view();
+      return contents && content::EndAlloyDisplayStream(*contents, stream);
+    };
+    sinks.device_error = [view](uint64_t stream) {
+      auto* contents = view();
+      return contents && content::FailAlloyDisplayStream(*contents, stream);
+    };
+    sinks.audio = [view](uint64_t stream, capture::MicrophonePacket packet) {
+      auto* contents = view();
+      return contents &&
+             content::PushAlloyDisplayAudio(*contents, stream, std::move(packet));
+    };
+    sinks.protocol_fault = [view](uint64_t stream) {
+      auto* contents = view();
+      return contents && content::AlloyDisplayProtocolFault(*contents, stream);
+    };
+    sinks.terminal = [referee = referee_](const ViewReferee::CaptureTerminal& record) {
+      referee->ReceiveCaptureTerminal(record);
+    };
+    auto host = std::make_shared<capture::GuestDisplayHost>(
+        capture_clock_,
+        [weak](std::string op, std::string value) {
+          return weak && weak->CaptureEvent(std::move(op), std::move(value));
+        },
+        std::move(sinks));
+    if (!content::BindAlloyGuestDisplay(*web_contents(), host)) {
+      return false;
+    }
+    display_ = std::move(host);
+    return true;
+  }
+  // The app's Unbind() (v3 section 2, row 2): every kind unbinds, and each
+  // kind's host sends its own "-unbound" event once its endings were sent.
+  // A later catalog or display bind starts a new binding. |answer| runs once
+  // every kind bound here sent its "-unbound" event.
+  void UnbindCapture(base::OnceClosure answer) {
+    if (reference_host_) reference_host_->Retire();
+    if (!capture_broker_ || closing_ || !web_contents()) {
+      std::move(answer).Run();
+      return;
+    }
+    std::set<std::string, std::less<>> unbound;
+    if (capture_provider_ && !capture_binding_.is_empty()) {
+      unbound.insert(capture::kMicrophoneUnbound);
+    }
+    if (camera_) unbound.insert(capture::kCameraUnbound);
+    if (display_) unbound.insert(capture::kDisplayUnbound);
+    unbind_answers_.Add(std::move(unbound), std::move(answer));
+    content::UnbindAlloyCapture(*web_contents(), capture_binding_);
+    capture_binding_ = {};
+    capture_provider_.reset();
+    camera_.reset();
+    display_.reset();
+  }
+  void CloseCapture() {
+    if (reference_host_) reference_host_->Retire();
+    unbind_answers_.Flush();
+    if (capture_broker_) capture_broker_->Close();
+    capture_broker_.reset();
+    capture_provider_.reset();
+    capture_binding_ = {};
+    camera_.reset();
+    display_.reset();
+  }
   // Dropping a deferred CEF closure or a handle before DidStartNavigation is
   // an outcome too. A started handle transfers that duty to NavigationOutcome.
   struct NavigationAttempt {
@@ -599,6 +959,16 @@ class NativeView final : public CefClient,
   CefRefPtr<integration::Menus> menus_;
   std::unique_ptr<integration::Actions> actions_;
   const std::function<uint64_t()> clock_;
+  const std::shared_ptr<const media::SessionClock> capture_clock_;
+  scoped_refptr<capture::MicrophoneBroker> capture_broker_;
+  capture::MicrophoneBroker::Binding capture_binding_;
+  std::shared_ptr<capture::GuestMicrophoneHost> capture_provider_;
+  std::shared_ptr<capture::GuestCameraHost> camera_;
+  std::shared_ptr<capture::GuestDeviceRequests> device_requests_;
+  std::shared_ptr<capture::GuestDisplayHost> display_;
+  std::unique_ptr<capture::GuestPlayoutReferenceHost> reference_host_;
+  // The app's unbinds, answered after their kinds' "-unbound" events.
+  capture::CaptureUnbindAnswers unbind_answers_;
   std::unique_ptr<accessibility::Connector> accessibility_;
   media::Host media_;
   const CreatePopup create_popup_;
@@ -767,6 +1137,7 @@ int RunBrowser(const CefMainArgs& args) {
   std::unique_ptr<stream::Popups> popups;
   auto runner = base::SingleThreadTaskRunner::GetCurrentDefault();
   Providers providers([&session](const Owner& owner) { return session.Owns(owner); },
+      [&session](uint64_t view) { return session.Find(view).has_value(); },
       [runner](std::function<void()> task) {
     runner->PostTask(FROM_HERE, base::BindOnce(
         [](std::function<void()> callback) { callback(); }, std::move(task)));
@@ -827,6 +1198,21 @@ int RunBrowser(const CefMainArgs& args) {
     found->second->MediaRelease(owner, payload, std::move(reply));
   };
   providers.Install(Feature::kMedia, std::move(media_provider));
+  auto capture_provider = CaptureProvider(
+      [&views](const Owner& owner, const std::string& operation,
+               const std::string& payload, ProviderReply reply) {
+        auto found = views.find(owner.view);
+        if (found == views.end()) { reply(ProviderResult::kCancelled, {}); return; }
+        found->second->CaptureCall(operation, payload, std::move(reply));
+      });
+  capture_provider.resource_call =
+      [&views](const Owner& owner, const std::string& operation,
+               const std::string& payload, ProviderReply reply, base::ScopedFD fd) {
+        auto found = views.find(owner.view);
+        if (found == views.end()) { reply(ProviderResult::kCancelled, {}); return; }
+        found->second->CaptureResource(operation, payload, std::move(reply), std::move(fd));
+      };
+  providers.Install(Feature::kCapture, std::move(capture_provider));
   ProtectionReport report;
   report.bootstrap_before_engine = true;
   report.inherited_handles_closed = true;
@@ -981,7 +1367,7 @@ int RunBrowser(const CefMainArgs& args) {
     popups->Add(opener, *owner, std::move(metadata),
         [child](int width, int height, double scale) { return child->AttachWindow(width, height, scale); },
         [&session, &providers, child, id = owner->view] {
-          if (auto original = session.Find(id)) providers.Cancel(*original);
+          if (session.Find(id)) providers.CancelView(id);
           session.RetireView(id); child->Close(true);
         });
     return PopupClient{owner->view, child};
@@ -1046,7 +1432,7 @@ int RunBrowser(const CefMainArgs& args) {
        found->second->SweepIntegration();
       if (found->second->closed()) {
         if (auto original = session.Find(found->first)) {
-          providers.Cancel(*original); popups->Cancel(*original); session.RetireView(found->first);
+          providers.CancelView(found->first); popups->Cancel(*original); session.RetireView(found->first);
         }
         popups->Abort(found->first);
         found = views.erase(found);
@@ -1167,15 +1553,21 @@ int RunBrowser(const CefMainArgs& args) {
       last_extension = extension.id;
       stream::Resource guard;
       DeliveryCheck check;
-      if (IsViewWork(extension.feature, extension.operation)) {
-        ExtensionRequest binding;
+      base::ScopedFD pcm;
+      if (IsCaptureResource(extension.feature, extension.operation)) {
+        stream::Resource resource;
+        if (!resources.Receive(&resource) ||
+            !MatchesResourcePair(resource, request.owner, extension, 1)) {
+          failed = true;
+          close();
+          continue;
+        }
+        pcm = std::move(resource.handles.front());
+      } else if (IsViewWork(extension.feature, extension.operation)) {
         const size_t expected = extension.operation == kGuardedInputOperation ||
             extension.operation == kGuardedPublicationOperation ? 2 : 1;
-        if (!resources.Receive(&guard) || guard.envelope.owner != request.owner ||
-            guard.handles.size() != expected ||
-            !UnpackExtension(guard.envelope.payload, &binding) ||
-            binding.feature != extension.feature || binding.id != extension.id ||
-            binding.operation != extension.operation || !binding.payload.empty() ||
+        if (!resources.Receive(&guard) ||
+            !MatchesResourcePair(guard, request.owner, extension, expected) ||
             !std::ranges::all_of(guard.handles, [](const auto& fd) {
               struct stat info;
               return fstat(fd.get(), &info) == 0 && S_ISFIFO(info.st_mode) &&
@@ -1210,7 +1602,7 @@ int RunBrowser(const CefMainArgs& args) {
         reply(ProviderResult::kUnavailable, {});
       } else {
         providers.Invoke(extension.feature, request.owner, extension.operation, extension.payload,
-                           std::move(reply), std::move(check));
+                           std::move(reply), std::move(check), std::move(pcm));
       }
     } else if (request.message == Message::kCloseView) {
       auto found = views.find(request.owner.view);

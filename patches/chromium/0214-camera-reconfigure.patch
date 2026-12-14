@@ -1,0 +1,71 @@
+diff --git a/content/browser/renderer_host/media/media_devices_dispatcher_host.cc b/content/browser/renderer_host/media/media_devices_dispatcher_host.cc
+index 05f6482..209a7d0 100644
+--- a/content/browser/renderer_host/media/media_devices_dispatcher_host.cc
++++ b/content/browser/renderer_host/media/media_devices_dispatcher_host.cc
+@@ -515,6 +515,34 @@ void MediaDevicesDispatcherHost::GetVideoInputDeviceFormats(
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M152);
+   if (scoped_trace)
+     scoped_trace->AddStep(__func__);
++#if BUILDFLAG(IS_LINUX)
++  if (camera_admission_) {
++    // The Alloy camera's catalog formats, for applyConstraints. There is no
++    // native device to ask.
++    GetUIThreadTaskRunner({})->PostTaskAndReplyWithResult(
++        FROM_HERE,
++        base::BindOnce(
++            [](std::shared_ptr<const AlloyCameraAdmission> admission,
++               const MediaDeviceSaltAndOrigin& salt_and_origin,
++               const std::string& hashed_device_id) {
++              media::VideoCaptureFormats formats;
++              for (const auto& entry : admission->Catalog()) {
++                if (GetHMACForRawMediaDeviceID(salt_and_origin, entry.id) !=
++                    hashed_device_id) {
++                  continue;
++                }
++                for (const auto& format : entry.formats) {
++                  formats.push_back(
++                      *alloy::capture::ToChromiumCameraFormat(format));
++                }
++              }
++              return formats;
++            },
++            camera_admission_, salt_and_origin, hashed_device_id),
++        std::move(client_callback));
++    return;
++  }
++#endif
+   MediaStreamManager::SendMessageToNativeLog(base::StringPrintf(
+       "MDDH::GetVideoInputDeviceFormats({hashed_device_id=%s}, "
+       "{try_in_use_first=%s})",
+diff --git a/content/browser/renderer_host/media/video_capture_manager.cc b/content/browser/renderer_host/media/video_capture_manager.cc
+index 77e3dd5..b827a75 100644
+--- a/content/browser/renderer_host/media/video_capture_manager.cc
++++ b/content/browser/renderer_host/media/video_capture_manager.cc
+@@ -37,6 +37,9 @@
+ #include "media/base/media_switches.h"
+ #include "media/base/video_facing.h"
+ #include "media/capture/mojom/video_capture_types.mojom.h"
++#if BUILDFLAG(IS_LINUX)
++#include "content/browser/alloy_camera_capture.h"
++#endif
+ #include "media/capture/video/alloy_camera_endpoint.h"
+ #include "media/capture/video/video_capture_device.h"
+ #include "third_party/blink/public/common/mediastream/media_stream_request.h"
+@@ -532,6 +535,17 @@ void VideoCaptureManager::ConnectClient(
+                               same_origin);
+   }
+ 
++#if BUILDFLAG(IS_LINUX)
++  // An Alloy camera device that (re)starts in another of its formats
++  // (applyConstraints) ends the app's stream RECONFIGURE; a new one starts.
++  if (!client_exist && media::IsAlloyCameraEndpoint(controller->device_id())) {
++    GetUIThreadTaskRunner({})->PostTask(
++        FROM_HERE,
++        base::BindOnce(&OnAlloyCameraDeviceStarting, render_frame_host_id,
++                       controller->device_id(), params.requested_format));
++  }
++#endif
++
+   // First client starts the device.
+   if (!client_exist) {
+     std::ostringstream string_stream;

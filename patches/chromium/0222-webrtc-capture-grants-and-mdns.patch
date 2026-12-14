@@ -1,0 +1,115 @@
+diff --git a/content/browser/permissions/permission_controller_impl.cc b/content/browser/permissions/permission_controller_impl.cc
+--- a/content/browser/permissions/permission_controller_impl.cc
++++ b/content/browser/permissions/permission_controller_impl.cc
+@@ -15,6 +15,7 @@
+ #include "base/types/optional_ref.h"
+ #include "components/content_settings/core/common/content_settings.h"
+ #include "components/content_settings/core/common/content_settings_types.h"
++#include "content/browser/alloy_microphone_capture.h"
+ #include "content/browser/permissions/permission_service_context.h"
+ #include "content/browser/permissions/permission_util.h"
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
+@@ -671,18 +672,22 @@
+     return permission_result.value();
+   }
+ 
+-  PermissionControllerDelegate* delegate =
+-      browser_context_->GetPermissionControllerDelegate();
+-  if (!delegate) {
+-    return PermissionResult(PermissionStatus::DENIED);
+-  }
+-
+   PermissionResult result =
+       VerifyContextOfCurrentDocument(permission_type, render_frame_host);
+   if (result.status == PermissionStatus::DENIED) {
+     return result;
+   }
+ 
++  if (HasAlloyCaptureGrantForDocument(*render_frame_host, permission_type)) {
++    return PermissionResult(PermissionStatus::GRANTED);
++  }
++
++  PermissionControllerDelegate* delegate =
++      browser_context_->GetPermissionControllerDelegate();
++  if (!delegate) {
++    return PermissionResult(PermissionStatus::DENIED);
++  }
++
+   return delegate->GetPermissionResultForCurrentDocument(
+       permission_descriptor, render_frame_host, should_include_device_status);
+ }
+diff --git a/third_party/blink/renderer/platform/p2p/mdns_responder_adapter.cc b/third_party/blink/renderer/platform/p2p/mdns_responder_adapter.cc
+--- a/third_party/blink/renderer/platform/p2p/mdns_responder_adapter.cc
++++ b/third_party/blink/renderer/platform/p2p/mdns_responder_adapter.cc
+@@ -7,6 +7,7 @@
+ #include <string>
+ 
+ #include "components/webrtc/net_address_utils.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+ #include "net/base/ip_address.h"
+ #include "net/base/ip_endpoint.h"
+@@ -56,14 +57,16 @@
+                                                 NameCreatedCallback callback) {
+   shared_remote_client_->CreateNameForAddress(
+       webrtc::RtcIPAddressToNetIPAddress(addr),
+-      BindOnce(&OnNameCreatedForAddress, callback, addr));
++      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++          BindOnce(&OnNameCreatedForAddress, callback, addr), String(), false));
+ }
+ 
+ void MdnsResponderAdapter::RemoveNameForAddress(const webrtc::IPAddress& addr,
+                                                 NameRemovedCallback callback) {
+   shared_remote_client_->RemoveNameForAddress(
+       webrtc::RtcIPAddressToNetIPAddress(addr),
+-      BindOnce(&OnNameRemovedForAddress, callback));
++      mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++          BindOnce(&OnNameRemovedForAddress, callback), false, false));
+ }
+ 
+ }  // namespace blink
+diff --git a/third_party/webrtc/p2p/base/port.cc b/third_party/webrtc/p2p/base/port.cc
+--- a/third_party/webrtc/p2p/base/port.cc
++++ b/third_party/webrtc/p2p/base/port.cc
+@@ -259,12 +259,25 @@
+   if (!c.is_local()) {
+     return false;
+   }
++  if (IPIsLoopback(c.address().ipaddr())) {
++    return false;
++  }
+ 
+   auto copy = c;
+   auto weak_ptr = weak_factory_.GetWeakPtr();
+   auto callback = [weak_ptr, copy, is_final](const IPAddress& addr,
+                                              absl::string_view name) mutable {
+     RTC_DCHECK(copy.address().ipaddr() == addr);
++    if (weak_ptr == nullptr) {
++      return;
++    }
++    RTC_DCHECK_RUN_ON(weak_ptr->thread_);
++    if (name.empty()) {
++      weak_ptr->set_mdns_name_registration_status(
++          MdnsNameRegistrationStatus::kCompleted);
++      weak_ptr->PostAddAddress(is_final);
++      return;
++    }
+     SocketAddress hostname_address(name, copy.address().port());
+     // In Port and Connection, we need the IP address information to
+     // correctly handle the update of candidate type to prflx. The removal
+@@ -273,12 +286,9 @@
+     hostname_address.SetResolvedIP(addr);
+     copy.set_address(hostname_address);
+     copy.set_related_address(SocketAddress());
+-    if (weak_ptr != nullptr) {
+-      RTC_DCHECK_RUN_ON(weak_ptr->thread_);
+-      weak_ptr->set_mdns_name_registration_status(
+-          MdnsNameRegistrationStatus::kCompleted);
+-      weak_ptr->FinishAddingAddress(copy, is_final);
+-    }
++    weak_ptr->set_mdns_name_registration_status(
++        MdnsNameRegistrationStatus::kCompleted);
++    weak_ptr->FinishAddingAddress(copy, is_final);
+   };
+   set_mdns_name_registration_status(MdnsNameRegistrationStatus::kInProgress);
+   network_->GetMdnsResponder()->CreateNameForAddress(copy.address().ipaddr(),

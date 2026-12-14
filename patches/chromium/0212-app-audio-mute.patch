@@ -1,0 +1,111 @@
+diff --git a/media/audio/audio_io.h b/media/audio/audio_io.h
+index e1b3977..795a706 100644
+--- a/media/audio/audio_io.h
++++ b/media/audio/audio_io.h
+@@ -7,6 +7,10 @@
+ 
+ #include <stdint.h>
+ 
++#include <optional>
++
++#include "base/callback_list.h"
++
+ #include "base/time/time.h"
+ #include "media/base/audio_glitch_info.h"
+ #include "media/base/media_export.h"
+@@ -233,6 +237,14 @@ class MEDIA_EXPORT AudioInputStream {
+   // Returns the current muting state for the microphone.
+   virtual bool IsMuted() = 0;
+ 
++  // Alloy app capture: a stream whose mute is set by the app pushes each
++  // change to the subscriber at once. Other streams return nullopt and are
++  // polled through IsMuted().
++  virtual std::optional<base::CallbackListSubscription>
++  AddMuteStateChangeCallback(base::RepeatingCallback<void(bool)> callback) {
++    return std::nullopt;
++  }
++
+   // Sets the output device from which to cancel echo, if echo cancellation is
+   // supported by this stream. E.g. called by WebRTC when it changes playback
+   // devices.
+diff --git a/services/audio/input_controller.cc b/services/audio/input_controller.cc
+index 0b71cd1..cdfc0bc 100644
+--- a/services/audio/input_controller.cc
++++ b/services/audio/input_controller.cc
+@@ -822,8 +822,13 @@ void InputController::DoCreate(
+                                                  base::Unretained(this)));
+ 
+   // Send initial muted state along with OnCreated, to avoid races.
+-  mute_state_subscription_ = audio_manager->AddInputMuteStateChangeCallback(
++  // An app-muted Alloy stream pushes its own changes (no 1 s polling).
++  mute_state_subscription_ = stream_->AddMuteStateChangeCallback(
+       base::BindRepeating(&InputController::OnMuteStateChanged, weak_this_));
++  if (!mute_state_subscription_) {
++    mute_state_subscription_ = audio_manager->AddInputMuteStateChangeCallback(
++        base::BindRepeating(&InputController::OnMuteStateChanged, weak_this_));
++  }
+   is_muted_ = stream_->IsMuted();
+   event_handler_->OnCreated(is_muted_);
+   // Fall back to polling when the platform does not support mute state change
+diff --git a/services/audio/public/mojom/audio_service.mojom b/services/audio/public/mojom/audio_service.mojom
+index 53b45ee..9725aa9 100644
+--- a/services/audio/public/mojom/audio_service.mojom
++++ b/services/audio/public/mojom/audio_service.mojom
+@@ -58,6 +58,10 @@ interface AudioService {
+   [EnableIf=alloy_capture, AllowedContext=sandbox.mojom.Context.kBrowser]
+   RevokeAlloyInput(mojo_base.mojom.UnguessableToken endpoint);
+ 
++  // The app's mute of a registered input (pushed to the stream at once).
++  [EnableIf=alloy_capture, AllowedContext=sandbox.mojom.Context.kBrowser]
++  SetAlloyInputMuted(mojo_base.mojom.UnguessableToken endpoint, bool muted);
++
+   // Binds a SystemInfo interface receiver.
+   [AllowedContext=sandbox.mojom.Context.kBrowser]
+   BindSystemInfo(pending_receiver<SystemInfo> receiver);
+diff --git a/services/audio/service.cc b/services/audio/service.cc
+index e3b3fd4..a07af7f 100644
+--- a/services/audio/service.cc
++++ b/services/audio/service.cc
+@@ -171,6 +171,16 @@ void Service::RevokeAlloyInput(const base::UnguessableToken& endpoint) {
+     sources->Revoke(endpoint.ToString());
+   }
+ }
++
++void Service::SetAlloyInputMuted(const base::UnguessableToken& endpoint,
++                                 bool muted) {
++  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
++  auto* sources =
++      audio_manager_accessor_->GetAudioManager()->GetAlloyCaptureSources();
++  if (sources) {
++    sources->SetMuted(endpoint.ToString(), muted);
++  }
++}
+ #endif
+ 
+ void Service::BindSystemInfo(
+diff --git a/services/audio/service.h b/services/audio/service.h
+index 4646ae9..e4ea57e 100644
+--- a/services/audio/service.h
++++ b/services/audio/service.h
+@@ -107,6 +107,8 @@ class Service final : public mojom::AudioService {
+                       uint32_t gap_count,
+                       PushAlloyInputCallback callback) override;
+   void RevokeAlloyInput(const base::UnguessableToken& endpoint) override;
++  void SetAlloyInputMuted(const base::UnguessableToken& endpoint,
++                          bool muted) override;
+ #endif
+   void BindSystemInfo(
+       mojo::PendingReceiver<mojom::SystemInfo> receiver) override;
+diff --git a/services/audio/test/fake_audio_service.h b/services/audio/test/fake_audio_service.h
+index 2193eac..5d398ee 100644
+--- a/services/audio/test/fake_audio_service.h
++++ b/services/audio/test/fake_audio_service.h
+@@ -43,6 +43,8 @@ class FakeAudioService : public mojom::AudioService {
+     std::move(callback).Run(mojom::AlloyInputIngressResult::ENDED);
+   }
+   void RevokeAlloyInput(const base::UnguessableToken& endpoint) override {}
++  void SetAlloyInputMuted(const base::UnguessableToken& endpoint,
++                          bool muted) override {}
+ #endif
+   void BindSystemInfo(
+       mojo::PendingReceiver<mojom::SystemInfo> receiver) override {}

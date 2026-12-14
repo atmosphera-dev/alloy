@@ -1,0 +1,360 @@
+--- a/content/browser/renderer_host/media/media_devices_manager.cc
++++ b/content/browser/renderer_host/media/media_devices_manager.cc
+@@ -633,7 +633,9 @@
+   } else if (start_video_monitoring) {
+     start_mode = DeviceStartMonitoringMode::kStartVideo;
+   }
+-  StartMonitoringAndPopulateCache(request_id, start_mode);
++  StartMonitoringAndPopulateCache(
++      request_id, start_mode,
++      requested_types[static_cast<size_t>(MediaDeviceType::kMediaAudioOutput)]);
+ 
+   client_requests_.emplace_back(requested_types, std::move(callback));
+   bool all_results_cached = true;
+@@ -771,7 +773,9 @@
+   } else if (start_video_monitoring) {
+     start_mode = DeviceStartMonitoringMode::kStartVideo;
+   }
+-  StartMonitoringAndPopulateCache(0, start_mode);
++  StartMonitoringAndPopulateCache(
++      0, start_mode,
++      subscribe_types[static_cast<size_t>(MediaDeviceType::kMediaAudioOutput)]);
+ 
+   uint32_t subscription_id = ++last_subscription_id_;
+   mojo::Remote<blink::mojom::MediaDevicesListener> media_devices_listener;
+@@ -852,7 +856,15 @@
+ 
+ void MediaDevicesManager::StartMonitoringAndPopulateCache(
+     uint64_t request_id,
+-    DeviceStartMonitoringMode start_monitoring_mode) {
++    DeviceStartMonitoringMode start_monitoring_mode,
++    bool output_requested) {
++#if BUILDFLAG(IS_LINUX)
++  // Linux output enumeration can start Pulse. Input-only requests and generic
++  // monitoring must not prefetch or refresh that part of the catalog.
++  const bool start_output_discovery =
++      output_requested && !output_discovery_requested_;
++  output_discovery_requested_ |= output_requested;
++#endif
+   bool start_audio_device_monitoring =
+       (start_monitoring_mode == DeviceStartMonitoringMode::kStartAudio) ||
+       (start_monitoring_mode == DeviceStartMonitoringMode::kStartAudioAndVideo);
+@@ -919,9 +931,17 @@
+     if (start_audio_device_monitoring && !monitoring_started_for_audio_) {
+       SetCachePolicy(MediaDeviceType::kMediaAudioInput,
+                      CachePolicy::SYSTEM_MONITOR, request_id);
++#if !BUILDFLAG(IS_LINUX)
++      SetCachePolicy(MediaDeviceType::kMediaAudioOutput,
++                     CachePolicy::SYSTEM_MONITOR, request_id);
++#endif
++    }
++#if BUILDFLAG(IS_LINUX)
++    if (start_output_discovery) {
+       SetCachePolicy(MediaDeviceType::kMediaAudioOutput,
+                      CachePolicy::SYSTEM_MONITOR, request_id);
+     }
++#endif
+   }
+ 
+   if (start_video_device_monitoring_mode && !monitoring_started_for_video_) {
+@@ -968,6 +988,9 @@
+   if (stop_audio_device_monitoring && monitoring_started_for_audio_) {
+     audio_service_device_listener_.reset();
+     monitoring_started_for_audio_ = false;
++#if BUILDFLAG(IS_LINUX)
++    output_discovery_requested_ = false;
++#endif
+     SetCachePolicy(MediaDeviceType::kMediaAudioInput, CachePolicy::NO_CACHE);
+     SetCachePolicy(MediaDeviceType::kMediaAudioOutput, CachePolicy::NO_CACHE);
+   }
+@@ -999,6 +1022,11 @@
+   switch (device_type) {
+     case base::SystemMonitor::DEVTYPE_AUDIO:
+       HandleDevicesChanged(MediaDeviceType::kMediaAudioInput);
++#if BUILDFLAG(IS_LINUX)
++      if (!output_discovery_requested_) {
++        break;
++      }
++#endif
+       HandleDevicesChanged(MediaDeviceType::kMediaAudioOutput);
+       break;
+     case base::SystemMonitor::DEVTYPE_VIDEO_CAPTURE:
+--- a/content/browser/renderer_host/media/media_devices_manager.h
++++ b/content/browser/renderer_host/media/media_devices_manager.h
+@@ -216,7 +216,8 @@
+   // the monitor.
+   void StartMonitoringAndPopulateCache(
+       uint64_t request_id,
+-      DeviceStartMonitoringMode start_monitoring_mode);
++      DeviceStartMonitoringMode start_monitoring_mode,
++      bool output_requested = false);
+ 
+   // Stops device monitoring and disables caching for all device types.
+   void StopMonitoring();
+@@ -510,6 +511,9 @@
+   std::vector<EnumerationRequest> client_requests_;
+   MediaDeviceEnumeration current_snapshot_;
+   bool monitoring_started_for_audio_ = false;
++#if BUILDFLAG(IS_LINUX)
++  bool output_discovery_requested_ = false;
++#endif
+   bool monitoring_started_for_video_ = false;
+ 
+   bool added_device_changed_observer_ = false;
+--- a/media/audio/linux/audio_manager_linux.cc
++++ b/media/audio/linux/audio_manager_linux.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include <memory>
++#include <utility>
+ 
+ #include "base/command_line.h"
+ #include "base/logging.h"
+@@ -11,6 +12,7 @@
+ #if BUILDFLAG(IS_LINUX)
+ #include "base/process/alloy_guest_runtime.h"
+ #include "brave/alloy/guest/media/audio_output.h"
++#include "media/audio/audio_device_description.h"
+ #endif
+ #include "media/base/media_switches.h"
+ #include "media/media_buildflags.h"
+@@ -25,6 +27,7 @@
+ 
+ #if defined(USE_PULSEAUDIO)
+ #include "media/audio/pulse/audio_manager_pulse.h"
++#include "media/audio/pulse/pulse_output.h"
+ #include "media/audio/pulse/pulse_util.h"
+ #endif
+ 
+@@ -32,6 +35,137 @@
+ 
+ namespace {
+ 
++#if BUILDFLAG(IS_LINUX)
++#if defined(USE_ALSA)
++using OutputFallback = AudioManagerAlsa;
++#else
++using OutputFallback = FakeAudioManager;
++#endif
++
++// A single AudioManager owns stream accounting and the existing ALSA output
++// fallback. Only output discovery and output stream creation can choose
++// a backend. Stream parameter queries do not start output discovery.
++class AlloyRegularAudioManager final : public OutputFallback {
++ public:
++  using OutputFallback::OutputFallback;
++
++  bool HasAudioOutputDevices() override { return true; }
++
++  bool HasAudioInputDevices() override { return false; }
++
++  bool GetAudioInputDeviceNames(AudioDeviceNames*) override { return true; }
++
++  AudioParameters GetInputStreamParameters(const std::string&) override {
++    return {};
++  }
++
++  AudioInputStream* MakeLinearInputStream(const AudioParameters&,
++                                          const std::string&,
++                                          const LogCallback&) override {
++    return nullptr;
++  }
++
++  AudioInputStream* MakeLowLatencyInputStream(const AudioParameters&,
++                                              const std::string&,
++                                              const LogCallback&) override {
++    return nullptr;
++  }
++
++  bool GetAudioOutputDeviceNames(AudioDeviceNames* names) override {
++#if defined(USE_PULSEAUDIO)
++    if (ConnectForOutput()) {
++      SinkList list{output_mainloop_, names};
++      pulse::AutoPulseLock lock(output_mainloop_);
++      auto* operation = pa_context_get_sink_info_list(
++          output_context_, CollectSink, &list);
++      const bool success = pulse::WaitForOperationCompletion(
++          output_mainloop_, operation, output_context_);
++      if (!names->empty()) {
++        names->push_front(AudioDeviceName::CreateDefault());
++      }
++      return success;
++    }
++#endif
++    return OutputFallback::GetAudioOutputDeviceNames(names);
++  }
++
++  AudioOutputStream* MakeLinearOutputStream(
++      const AudioParameters& params,
++      const LogCallback& log_callback) override {
++#if defined(USE_PULSEAUDIO)
++    if (ConnectForOutput()) {
++      return new PulseAudioOutputStream(params,
++          AudioDeviceDescription::kDefaultDeviceId, this, log_callback);
++    }
++#endif
++    return OutputFallback::MakeLinearOutputStream(params, log_callback);
++  }
++
++  AudioOutputStream* MakeLowLatencyOutputStream(
++      const AudioParameters& params,
++      const std::string& device_id,
++      const LogCallback& log_callback) override {
++#if defined(USE_PULSEAUDIO)
++    if (ConnectForOutput()) {
++      return new PulseAudioOutputStream(
++          params, AudioDeviceDescription::IsDefaultDevice(device_id)
++                      ? AudioDeviceDescription::kDefaultDeviceId
++                      : device_id,
++          this, log_callback);
++    }
++#endif
++    return OutputFallback::MakeLowLatencyOutputStream(params, device_id,
++                                                       log_callback);
++  }
++
++ protected:
++  void ShutdownOnAudioThread() override {
++    OutputFallback::ShutdownOnAudioThread();
++#if defined(USE_PULSEAUDIO)
++    if (output_context_) {
++      pulse::DestroyPulse(std::exchange(output_mainloop_, nullptr),
++                          std::exchange(output_context_, nullptr));
++    }
++#endif
++  }
++
++ private:
++  bool ConnectForOutput() {
++    DCHECK(GetTaskRunner()->BelongsToCurrentThread());
++#if defined(USE_PULSEAUDIO)
++    if (!output_backend_chosen_) {
++      output_backend_chosen_ =
++          pulse::InitPulseOutput(&output_mainloop_, &output_context_);
++    }
++    return output_context_ != nullptr;
++#else
++    return false;
++#endif
++  }
++
++#if defined(USE_PULSEAUDIO)
++  struct SinkList {
++    raw_ptr<pa_threaded_mainloop> mainloop;
++    raw_ptr<AudioDeviceNames> names;
++  };
++
++  static void CollectSink(pa_context*, const pa_sink_info* info, int eol,
++                          void* user_data) {
++    auto& list = *static_cast<SinkList*>(user_data);
++    if (eol) {
++      pa_threaded_mainloop_signal(list.mainloop, 0);
++      return;
++    }
++    list.names->emplace_back(info->description, info->name);
++  }
++
++  bool output_backend_chosen_ = false;
++  pa_threaded_mainloop* output_mainloop_ = nullptr;
++  pa_context* output_context_ = nullptr;
++#endif
++};
++#endif  // BUILDFLAG(IS_LINUX)
++
+ std::unique_ptr<AudioManager> CreatePlatformAudioManager(
+     std::unique_ptr<AudioThread> audio_thread,
+     AudioLogFactory* audio_log_factory) {
+@@ -56,6 +190,10 @@
+   }
+ #endif  // BUILDFLAG(USE_CRAS)
+ 
++#if BUILDFLAG(IS_LINUX)
++  return std::make_unique<AlloyRegularAudioManager>(std::move(audio_thread),
++                                                    audio_log_factory);
++#else
+ #if defined(USE_PULSEAUDIO)
+   pa_threaded_mainloop* pa_mainloop = nullptr;
+   pa_context* pa_context = nullptr;
+@@ -74,6 +212,7 @@
+   return std::make_unique<FakeAudioManager>(std::move(audio_thread),
+                                             audio_log_factory);
+ #endif
++#endif  // BUILDFLAG(IS_LINUX)
+ }
+ 
+ }  // namespace
+--- a/media/audio/pulse/pulse_util.cc
++++ b/media/audio/pulse/pulse_util.cc
+@@ -227,7 +227,9 @@
+ 
+ }  // namespace
+ 
+-bool InitPulse(pa_threaded_mainloop** mainloop, pa_context** context) {
++static bool InitPulseContext(const char* context_name,
++                             pa_threaded_mainloop** mainloop,
++                             pa_context** context) {
+ #if defined(DLOPEN_PULSEAUDIO)
+   StubPathMap paths;
+ 
+@@ -249,8 +251,7 @@
+     return false;
+ 
+   pa_mainloop_api* pa_mainloop_api = pa_threaded_mainloop_get_api(pa_mainloop);
+-  pa_context* pa_context =
+-      pa_context_new(pa_mainloop_api, PRODUCT_STRING " input");
++  pa_context* pa_context = pa_context_new(pa_mainloop_api, context_name);
+   if (!pa_context) {
+     pa_threaded_mainloop_free(pa_mainloop);
+     return false;
+@@ -327,6 +328,14 @@
+   return true;
+ }
+ 
++bool InitPulse(pa_threaded_mainloop** mainloop, pa_context** context) {
++  return InitPulseContext(PRODUCT_STRING " input", mainloop, context);
++}
++
++bool InitPulseOutput(pa_threaded_mainloop** mainloop, pa_context** context) {
++  return InitPulseContext(PRODUCT_STRING " output", mainloop, context);
++}
++
+ void DestroyPulse(pa_threaded_mainloop* mainloop, pa_context* context) {
+   DCHECK(mainloop);
+   DCHECK(context);
+--- a/media/audio/pulse/pulse_util.h
++++ b/media/audio/pulse/pulse_util.h
+@@ -44,6 +44,8 @@
+ 
+ bool MEDIA_EXPORT InitPulse(pa_threaded_mainloop** mainloop,
+                             pa_context** context);
++// Metadata connection for an explicit output operation; never used for input.
++bool InitPulseOutput(pa_threaded_mainloop** mainloop, pa_context** context);
+ void DestroyPulse(pa_threaded_mainloop* mainloop, pa_context* context);
+ 
+ // Triggers pa_threaded_mainloop_signal() to avoid deadlocks.
+--- a/services/audio/audio_manager_power_user.h
++++ b/services/audio/audio_manager_power_user.h
+@@ -9,6 +9,10 @@
+ #include "media/audio/audio_manager.h"
+ #include "media/base/audio_parameters.h"
+ 
++#if BUILDFLAG(IS_LINUX)
++#include "brave/alloy/guest/capture/native_audio_sources.h"
++#endif
++
+ namespace media {
+ class AudioManager;
+ }  // namespace media
+@@ -43,6 +47,11 @@
+ 
+   media::AudioParameters GetInputStreamParameters(
+       const std::string& device_id) {
++#if BUILDFLAG(IS_LINUX)
++    if (auto* sources = audio_manager_->GetAlloyCaptureSources()) {
++      return sources->Parameters(device_id);
++    }
++#endif
+     return audio_manager_->GetInputStreamParameters(device_id);
+   }
+ 

@@ -10,6 +10,7 @@
 #include <string>
 #include <type_traits>
 #include <utility>
+#include "base/files/scoped_file.h"
 #include "brave/alloy/guest/protocol/session.h"
 
 namespace alloy::guest {
@@ -60,6 +61,10 @@ struct Provider {
   // before acting. It must not retain the check or its borrowed resources.
   std::function<void(const Owner&, const std::string&, const std::string&,
                      ProviderReply, DeliveryCheck)> guarded_call = {};
+  // An FD received on the resource lane and paired by the session with this
+  // control call. The provider still validates the resource's own authority.
+  std::function<void(const Owner&, const std::string&, const std::string&,
+                     ProviderReply, base::ScopedFD)> resource_call = {};
   bool available() const { return !!call; }
 };
 Provider LinuxLockProvider(ProviderCall call = {});
@@ -73,9 +78,11 @@ Provider CaptureProvider(ProviderCall call = {});
 class Providers {
  public:
   using Owns = std::function<bool(const Owner&)>;
+  // Whether the view still exists, whatever its current document.
+  using Lives = std::function<bool(uint64_t view)>;
   // Post must schedule onto the owning session sequence from any thread.
   using Post = std::function<void(std::function<void()>)>;
-  Providers(Owns owns, Post post);
+  Providers(Owns owns, Lives lives, Post post);
   ~Providers();
   Providers(const Providers&) = delete;
   Providers& operator=(const Providers&) = delete;
@@ -85,13 +92,20 @@ class Providers {
   void Admit();
   bool Available(Feature feature) const;
   void Invoke(Feature feature, Owner owner, const std::string& operation,
-               const std::string& payload, ProviderReply reply, DeliveryCheck check = {});
+               const std::string& payload, ProviderReply reply,
+               DeliveryCheck check = {}, base::ScopedFD resource = {});
+  // A navigation or stream restart replaced |owner|: its document-scoped
+  // calls end. The view's binding-level calls (IsViewScopedCall) continue.
   void Cancel(const Owner& owner);
+  // The view retires: every call of |view| ends, binding-level ones included.
+  void CancelView(uint64_t view);
   void Close();
  private:
   struct Pending;
   struct Lifetime;
+  void CancelMatching(const std::function<bool(const Pending&)>& matches);
   Owns owns_;
+  Lives lives_;
   Post post_;
   bool admitted_ = false;
   bool closed_ = false;

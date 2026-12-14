@@ -1,0 +1,73 @@
+diff --git a/third_party/blink/renderer/modules/mediastream/BUILD.gn b/third_party/blink/renderer/modules/mediastream/BUILD.gn
+index baae392..c1fb32c 100644
+--- a/third_party/blink/renderer/modules/mediastream/BUILD.gn
++++ b/third_party/blink/renderer/modules/mediastream/BUILD.gn
+@@ -6,6 +6,8 @@ import("//third_party/blink/renderer/modules/modules.gni")
+ 
+ blink_modules_sources("mediastream") {
+   sources = [
++    "alloy_video_constraints.cc",
++    "alloy_video_constraints.h",
+     "apply_constraints_processor.cc",
+     "apply_constraints_processor.h",
+     "apply_constraints_request.cc",
+@@ -199,3 +201,20 @@ source_set("test_support") {
+   # enable the diagnostic by removing this line.
+   configs += [ "//build/config/compiler:no_exit_time_destructors" ]
+ }
++
++import("//testing/test.gni")
++
++# Alloy's applyConstraints source rule, tested on its own: blink_unittests
++# doesn't build on Brave (M8 decision (a)).
++test("alloy_video_constraints_unittests") {
++  sources = [
++    "alloy_video_constraints.cc",
++    "alloy_video_constraints.h",
++    "alloy_video_constraints_unittest.cc",
++  ]
++  deps = [
++    "//base/test:run_all_unittests",
++    "//testing/gtest",
++    "//third_party/blink/public/mojom:mojom_platform_shared",
++  ]
++}
+diff --git a/third_party/blink/renderer/modules/mediastream/apply_constraints_processor.cc b/third_party/blink/renderer/modules/mediastream/apply_constraints_processor.cc
+index 3392b52..72e3477 100644
+--- a/third_party/blink/renderer/modules/mediastream/apply_constraints_processor.cc
++++ b/third_party/blink/renderer/modules/mediastream/apply_constraints_processor.cc
+@@ -14,6 +14,9 @@
+ #include "third_party/blink/public/platform/modules/mediastream/web_media_stream_track.h"
+ #include "third_party/blink/public/platform/web_string.h"
+ #include "third_party/blink/public/web/modules/mediastream/media_stream_video_source.h"
++#if BUILDFLAG(IS_LINUX)
++#include "third_party/blink/renderer/modules/mediastream/alloy_video_constraints.h"
++#endif
+ #include "third_party/blink/renderer/modules/mediastream/media_stream_constraints_util_audio.h"
+ #include "third_party/blink/renderer/modules/mediastream/media_stream_constraints_util_video_content.h"
+ #include "third_party/blink/renderer/modules/mediastream/media_stream_constraints_util_video_device.h"
+@@ -139,6 +142,16 @@ void ApplyConstraintsProcessor::ProcessVideoRequest() {
+   // of this we don't try to restart the source if cropTo() has ever been
+   // called.
+   const blink::MediaStreamDevice& device_info = video_source_->device();
++#if BUILDFLAG(IS_LINUX)
++  // Alloy: a camera may restart in another catalog format (RECONFIGURE). A
++  // display endpoint is one-shot: its track only adapts frames.
++  if (AlloyVideoConstraintsPathFor(device_info.type) ==
++      AlloyVideoConstraintsPath::kDeviceFormats) {
++    ProcessVideoDeviceRequest();
++  } else {
++    FinalizeVideoRequest();
++  }
++#else
+   if (device_info.type == blink::mojom::MediaStreamType::DEVICE_VIDEO_CAPTURE) {
+     ProcessVideoDeviceRequest();
+   } else if (video_source_->GetCaptureVersion().sub_capture == 0 &&
+@@ -158,6 +171,7 @@ void ApplyConstraintsProcessor::ProcessVideoRequest() {
+   } else {
+     FinalizeVideoRequest();
+   }
++#endif  // BUILDFLAG(IS_LINUX)
+ }
+ 
+ void ApplyConstraintsProcessor::ProcessVideoDeviceRequest() {

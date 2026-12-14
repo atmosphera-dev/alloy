@@ -15,8 +15,50 @@ namespace alloy::guest {
 class ViewReferee;
 inline constexpr char kGuardedInputOperation[] = "target-input";
 inline constexpr char kGuardedPublicationOperation[] = "complete-publication-ui";
+inline constexpr char kMicrophoneRingOperation[] = "microphone-ring";
+inline constexpr char kCameraFrameOperation[] = "camera-frame";
+inline constexpr char kDisplayFrameOperation[] = "display-frame";
+inline constexpr char kDisplayAudioRingOperation[] = "display-audio-ring";
+// A binding's playout reference (v3 section 5): its sealed ring, its
+// packets, its marks and its detach.
+inline constexpr char kPlayoutReferenceRingOperation[] = "playout-reference-ring";
+inline constexpr char kPlayoutReferencePacketOperation[] =
+    "playout-reference-packet";
+inline constexpr char kPlayoutReferenceMarkOperation[] = "playout-reference-mark";
+inline constexpr char kPlayoutReferenceDetachOperation[] =
+    "playout-reference-detach";
+// Capture calls paired with exactly one app FD on the resource lane: the
+// microphone's, a display audio stream's or a playout reference's sealed
+// ring, or one sealed camera or display slot per submitted frame.
+inline bool IsCaptureResource(Feature feature, std::string_view operation) {
+  return feature == Feature::kCapture &&
+         (operation == kMicrophoneRingOperation ||
+          operation == kCameraFrameOperation ||
+          operation == kDisplayFrameOperation ||
+          operation == kDisplayAudioRingOperation ||
+          operation == kPlayoutReferenceRingOperation);
+}
 // These calls publish an exact interaction receipt if they reach native
 // arbitration. Calls refused before admission still complete by reply alone.
+// The capture binding's calls (Note (6)): the bind's clock, the catalogs, the
+// display bind, unbind, revoke and the playout reference's calls (its ring
+// is the only view-scoped resource). They belong to the view's binding, not
+// to a document.
+inline constexpr char kCaptureClockOperation[] = "capture-clock";
+inline constexpr char kMicrophoneCatalogOperation[] = "microphone-catalog";
+inline constexpr char kCameraCatalogOperation[] = "camera-catalog";
+inline constexpr char kDisplayBindOperation[] = "display-bind";
+inline constexpr char kCaptureUnbindOperation[] = "capture-unbind";
+inline constexpr char kCaptureRevokeOperation[] = "capture-revoke";
+// View-scoped calls: both session ends admit and complete every capture call
+// for any live view, whatever its current outer document, so cancelled or
+// HTTP 204 navigations changing outer owner_ never cancel in-flight audio
+// packet replies or release mapped camera/display frame slots early. Capture
+// brokers and hosts enforce exact inner stream/document ticket ownership.
+// Only the view's retirement ends them.
+inline bool IsViewScopedCall(Feature feature, std::string_view operation) {
+  return feature == Feature::kCapture && !operation.empty();
+}
 inline bool HasInteractionReceipt(Feature feature, std::string_view operation) {
   return (feature == Feature::kStream && (operation == "input" ||
       operation == kGuardedInputOperation)) ||
@@ -38,6 +80,11 @@ inline bool IsViewWork(Feature feature, std::string_view operation) {
 using ExtensionCompletion = std::function<void(ProviderResult, uint64_t, std::string)>;
 using ExtensionCall = std::function<bool(Feature, std::string, std::string,
                                         ExtensionCompletion)>;
+// Why a view's extension sinks retire: the view closed (the app or the page
+// closed it, or its session closed), or the guest connection was lost.
+enum class ViewEnd { kClosed, kDisconnected };
+// The session's view-cancel reason ("closed", "cancelled", "failed").
+ViewEnd ViewEndForCancelReason(std::string_view reason);
 class ExtensionSink {
  public:
   virtual ~ExtensionSink() = default;
@@ -48,6 +95,9 @@ class ExtensionSink {
   // Stop admitting content callbacks while terminal native receipts drain.
   virtual void Revoke() { Retire(); }
   virtual void Retire() = 0;
+  // The view's retirement with its cause; sinks that report endings to the
+  // app take the cause from here.
+  virtual void ViewEnded(ViewEnd end) { Retire(); }
   virtual void Wait() = 0;
 };
 // App-side feature state can be shared by views in this one session without
@@ -70,7 +120,21 @@ struct ExtensionEndpoint {
   std::function<uint64_t(Feature, Owner, std::string, stream::InteractionData,
       std::shared_ptr<const base::ScopedFD>)> transient_interact;
   std::function<std::shared_ptr<ViewReferee>()> referee;
+  // One capture call paired with one FD; |operation| must be a capture resource.
+  std::function<bool(std::string, std::string, base::ScopedFD,
+                     ExtensionCompletion)> capture_resource = {};
+  // A sink that has finished frees its view's slot for |feature|, so the
+  // view can be attached again (DetachExtensionSink).
+  std::function<void(Feature, const ExtensionSink*)> detach = {};
 };
+
+// The session's attached sinks, by view and feature.
+using ExtensionSinks =
+    std::map<std::pair<uint64_t, Feature>, std::shared_ptr<ExtensionSink>>;
+// Frees |view|'s slot for |feature| only when |sink| is the attached one, so
+// a finished binding can't detach a later one. True when it detached.
+bool DetachExtensionSink(ExtensionSinks& sinks, uint64_t view, Feature feature,
+                         const ExtensionSink* sink);
 
 struct ExtensionRequest {
   Feature feature = Feature::kStream;
@@ -80,6 +144,15 @@ struct ExtensionRequest {
 };
 bool PackExtension(const ExtensionRequest& request, std::string* payload);
 bool UnpackExtension(const std::string& payload, ExtensionRequest* request);
+// Whether |payload| fits inside a framed PackExtension envelope even with the
+// largest possible 64-bit request ID.
+bool FitsExtensionEnvelope(Feature feature,
+                           std::string_view operation,
+                           const std::string& payload);
+bool MatchesResourcePair(const stream::Resource& resource,
+                         Owner owner,
+                         const ExtensionRequest& call,
+                         size_t expected_handles);
 struct ExtensionResponse {
   Feature feature = Feature::kStream;
   uint64_t id = 0;
@@ -101,6 +174,7 @@ class ExtensionReplies {
     Owner owner;
     Feature feature = Feature::kStream;
     ExtensionCompletion completion;
+    bool view_scoped = false;  // IsViewScopedCall
   };
   enum class Match { kUnknown, kInvalid, kReady };
   bool Add(uint64_t id, Pending pending);
@@ -109,5 +183,12 @@ class ExtensionReplies {
  private:
   std::map<uint64_t, Pending> pending_;
 };
+// The result the app-side caller receives for a matched reply. A
+// document-scoped call needs its exact owner still current (else kCancelled,
+// unless the native side already retired it); a view-scoped call only needs
+// its view still live.
+ProviderResult SettleExtensionReply(const ExtensionReplies::Pending& pending,
+                                    ProviderResult result, bool owner_current,
+                                    bool view_live);
 }  // namespace alloy::guest
 #endif

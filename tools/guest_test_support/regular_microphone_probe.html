@@ -1,0 +1,146 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: 2026 Alex Indigo -->
+<!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
+<meta charset="utf-8">
+<title>Regular-view microphone proof</title>
+<button type="button" style="width:100px;height:60px">Run probe</button>
+<script>
+const media = navigator.mediaDevices;
+const mode = new URLSearchParams(location.search).get('mode');
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const check = (valid, detail) => { if (!valid) throw new Error(detail); };
+
+function readTones(buffer) {
+  const pcm = buffer.getChannelData(0);
+  const step = Math.round(buffer.sampleRate * 0.020);
+  const result = [];
+  for (let start = 0; start + step <= pcm.length; start += step) {
+    const powers = Array.from({length: 8}, (_, index) => {
+      const omega = 2 * Math.PI * (500 + 100 * index) / buffer.sampleRate;
+      let re = 0, im = 0;
+      for (let i = 0; i < step; ++i) {
+        re += pcm[start + i] * Math.cos(omega * i);
+        im += pcm[start + i] * Math.sin(omega * i);
+      }
+      return (re * re + im * im) / (step * step);
+    });
+    const peak = Math.max(...powers);
+    if (peak < 0.0005 || peak < 3 * (powers.reduce((a, b) => a + b) - peak)) continue;
+    const tone = powers.indexOf(peak) + 1;
+    if (result.at(-1) !== tone) result.push(tone);
+  }
+  return result;
+}
+
+async function record(stream) {
+  const recorder = new MediaRecorder(stream, {mimeType: 'audio/webm;codecs=opus'});
+  const data = [];
+  recorder.ondataavailable = event => data.push(event.data);
+  const done = new Promise((resolve, reject) => {
+    recorder.onstop = resolve;
+    recorder.onerror = reject;
+  });
+  recorder.start();
+  await pause(2500);
+  recorder.stop();
+  await done;
+  // Offline decoding does not create an output stream.
+  const offline = new OfflineAudioContext(1, 1, 48000);
+  return offline.decodeAudioData(await new Blob(data).arrayBuffer());
+}
+
+async function denied(operation, expected) {
+  try {
+    const stream = await operation();
+    stream?.getTracks?.().forEach(track => track.stop());
+  } catch (error) {
+    check(expected.includes(error.name), `Expected ${expected}, got ${error.name}: ${error.message}`);
+    return error.name;
+  }
+  throw new Error('Capture unexpectedly succeeded');
+}
+
+async function capture() {
+  const first = await media.getUserMedia({audio: {
+    echoCancellation: false, noiseSuppression: false, autoGainControl: false,
+  }});
+  const id = first.getAudioTracks()[0].getSettings().deviceId;
+  const tones = readTones(await record(first));
+  first.getTracks().forEach(track => track.stop());
+  check(tones.includes(1) && tones.includes(8) &&
+        tones.every((tone, i) => !i || tone === (tones[i - 1] % 8) + 1),
+        `Missing or out-of-order tones: ${tones}`);
+  check(id, 'No catalog device ID');
+  const again = await media.getUserMedia({audio: {deviceId: {exact: id}}});
+  const stableId = again.getAudioTracks()[0].getSettings().deviceId === id;
+  again.getTracks().forEach(track => track.stop());
+  check(stableId, 'Catalog device ID changed on the second request');
+  const selector = await denied(() => media.getUserMedia({audio: {
+    deviceId: {exact: '0123456789ABCDEF0123456789ABCDEF'},
+  }}), ['OverconstrainedError', 'NotFoundError']);
+  return {tones, stableId, selector};
+}
+
+async function playback() {
+  const context = new AudioContext();
+  await context.resume();
+  const oscillator = context.createOscillator();
+  oscillator.frequency.value = 750;
+  oscillator.connect(context.destination);
+  const done = new Promise(resolve => { oscillator.onended = resolve; });
+  oscillator.start();
+  oscillator.stop(context.currentTime + 1.5);
+  await done;
+  await context.close();
+  return {frequency: 750};
+}
+
+async function run() {
+  check(isSecureContext && media, 'No secure-context mediaDevices');
+  switch (mode) {
+    case 'capture': return capture();
+    case 'playback': return playback();
+    case 'enumeration': {
+      const outputs = (await media.enumerateDevices()).filter(d => d.kind === 'audiooutput');
+      check(outputs.length > 0, 'No audio outputs');
+      return {outputs: outputs.length};
+    }
+    case 'speaker-chooser': {
+      // Blink maps the browser's kNotSupported status to InvalidStateError.
+      check(navigator.userActivation.isActive, 'No activation for speaker selection');
+      const rejection = await denied(async () => {
+        try {
+          return await media.selectAudioOutput();
+        } catch (error) {
+          check(error.message === 'Audio output is not supported.', error.message);
+          throw error;
+        }
+      }, ['InvalidStateError']);
+      return {rejection};
+    }
+    case 'unbound':
+      return {rejection: await denied(() => media.getUserMedia({audio: true}), ['NotFoundError', 'NotAllowedError'])};
+    case 'consent-denied':
+      return {rejection: await denied(() => media.getUserMedia({audio: true}), ['NotAllowedError'])};
+    case 'camera':
+      return {rejection: await denied(() => media.getUserMedia({video: true}), ['NotFoundError', 'NotAllowedError'])};
+    case 'mixed':
+      return {rejection: await denied(() => media.getUserMedia({audio: true, video: true}), ['NotFoundError', 'NotAllowedError'])};
+    case 'display':
+      check(navigator.userActivation.isActive, 'No activation for display capture');
+      return {rejection: await denied(() => media.getDisplayMedia({video: true}), ['NotAllowedError'])};
+    default: throw new Error(`Unknown fixture mode ${mode}`);
+  }
+}
+
+document.querySelector('button').addEventListener('click', async () => {
+  try {
+    console.log('ALLOY_MIC_RESULT PASS ' + JSON.stringify({mode, ...await run()}));
+  } catch (error) {
+    console.log('ALLOY_MIC_RESULT FAIL ' + JSON.stringify({mode, error: String(error)}));
+  }
+}, {once: true});
+// Ready once the page has produced frames, so the probe's click hits the button.
+addEventListener('load', () => requestAnimationFrame(() => requestAnimationFrame(
+    () => console.log('ALLOY_MIC_READY'))), {once: true});
+</script>

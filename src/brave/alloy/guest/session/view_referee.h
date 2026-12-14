@@ -23,7 +23,8 @@ namespace alloy::guest {
 class ViewReferee {
  public:
   enum class Kind { kInteraction, kHeldTouch, kMouseCapture, kPublication,
-                    kFrame, kLease, kTiming, kCpuObservation, kHeldKey };
+                    kFrame, kLease, kTiming, kCpuObservation, kHeldKey,
+                    kCapture };
   enum class Outcome { kDelivered, kCancelled, kRetired, kFailed };
   struct Key {
     Owner owner;
@@ -52,11 +53,23 @@ class ViewReferee {
     size_t admission_comparisons = 0;
     size_t drain_visits = 0;
   };
+  struct CaptureTerminal {
+    Owner owner;
+    uint32_t app_packets;
+    uint32_t app_gaps;
+    uint64_t ingress_dropped_packets;
+    bool downstream_results_final;
+    bool accounting_incomplete;
+    bool accounting_invalid;
+  };
+  using CaptureTerminalSink = std::function<void(const CaptureTerminal&)>;
   // The optional work counters must outlive the referee. Read them only when
   // no referee work is concurrent.
   explicit ViewReferee(uint64_t view, bool pending_popup = false,
-                       WorkForTesting* work = nullptr)
-      : view_(view), work_(work), awaiting_popup_attachment_(pending_popup),
+                       WorkForTesting* work = nullptr,
+                       CaptureTerminalSink capture_terminal = {})
+      : view_(view), work_(work), capture_terminal_(std::move(capture_terminal)),
+        awaiting_popup_attachment_(pending_popup),
         pending_keys_(KeyLess{work}) {}
   using MakePipe = std::function<int(int*, int)>;
   bool OpenInputGate();
@@ -69,6 +82,13 @@ class ViewReferee {
   bool AttachPopup();
   Ticket Admit(Key key, Effect effect);
   Ticket AdmitWithClaim(Key key, ClaimedEffect effect);
+  // Capture owners use the requesting document, request, and capture
+  // generation, independently of the picture producer's owner/epoch.
+  Ticket AdmitCapture(Owner owner, Effect effect);
+  void RetireCaptureDocument(uint64_t document);
+  // Called by the exact capture's synchronous retirement effect; no IPC and
+  // no record is kept after the native observer returns.
+  void ReceiveCaptureTerminal(const CaptureTerminal& record) const;
   // Only a ticket owned by this view may defer provider cancellation to the
   // ordered native receipt. Operation names alone do not imply admission.
   Ticket AdmitNativeInteraction(Feature feature, Key key, ClaimedEffect effect,
@@ -159,6 +179,7 @@ class ViewReferee {
 
   const uint64_t view_;
   WorkForTesting* const work_;
+  const CaptureTerminalSink capture_terminal_;
   // Serialize claiming an ending and enqueueing its effects across adapters.
   // Native effects may synchronously reenter the same view on CEF UI.
   std::recursive_mutex delivery_;

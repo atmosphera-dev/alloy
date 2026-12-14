@@ -23,6 +23,7 @@ Alloy output; never substitute a stock CEF SDK.
 | 7 | [Embedded exceptions](embed-list-settings.md) | Explicit directional lists, owned by the outer site's record |
 | 8 | [Guest sessions](guest-sessions.md) | Separate developmental browser sessions, explicit report acceptance and asynchronous closure |
 | 9 | [Linux OSR input](shared-input.md) | One app-side XKB and pointer seat for regular OSR and remote guest streams |
+| 10 | [Capture](capture.md) | App-supplied microphone, camera and display capture for regular and guest views; replaces CEF's media permission hooks |
 
 ## Threads and completion
 

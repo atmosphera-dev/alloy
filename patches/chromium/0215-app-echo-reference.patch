@@ -1,0 +1,225 @@
+diff --git a/services/audio/public/mojom/audio_service.mojom b/services/audio/public/mojom/audio_service.mojom
+index 9725aa9..2fbae80 100644
+--- a/services/audio/public/mojom/audio_service.mojom
++++ b/services/audio/public/mojom/audio_service.mojom
+@@ -62,6 +62,28 @@ interface AudioService {
+   [EnableIf=alloy_capture, AllowedContext=sandbox.mojom.Context.kBrowser]
+   SetAlloyInputMuted(mojo_base.mojom.UnguessableToken endpoint, bool muted);
+ 
++  // The app's playout reference (what it is about to play), as the echo
++  // reference of the inputs set to it.
++  [EnableIf=alloy_capture, AllowedContext=sandbox.mojom.Context.kBrowser]
++  RegisterAlloyPlayoutReference(mojo_base.mojom.UnguessableToken reference,
++                                int32 channels);
++
++  // One planar 10 ms packet, with the time its first sample is heard.
++  [EnableIf=alloy_capture, AllowedContext=sandbox.mojom.Context.kBrowser]
++  PushAlloyPlayoutReference(mojo_base.mojom.UnguessableToken reference,
++                            array<float> pcm,
++                            mojo_base.mojom.TimeTicks audible)
++      => (bool accepted);
++
++  [EnableIf=alloy_capture, AllowedContext=sandbox.mojom.Context.kBrowser]
++  RevokeAlloyPlayoutReference(mojo_base.mojom.UnguessableToken reference);
++
++  // A registered input's echo reference: the app's, or Chromium's native
++  // render reference when null.
++  [EnableIf=alloy_capture, AllowedContext=sandbox.mojom.Context.kBrowser]
++  SetAlloyInputReference(mojo_base.mojom.UnguessableToken endpoint,
++                         mojo_base.mojom.UnguessableToken? reference);
++
+   // Binds a SystemInfo interface receiver.
+   [AllowedContext=sandbox.mojom.Context.kBrowser]
+   BindSystemInfo(pending_receiver<SystemInfo> receiver);
+diff --git a/services/audio/service.cc b/services/audio/service.cc
+index a07af7f..1cd942a 100644
+--- a/services/audio/service.cc
++++ b/services/audio/service.cc
+@@ -181,6 +181,49 @@ void Service::SetAlloyInputMuted(const base::UnguessableToken& endpoint,
+     sources->SetMuted(endpoint.ToString(), muted);
+   }
+ }
++
++void Service::RegisterAlloyPlayoutReference(
++    const base::UnguessableToken& reference,
++    int32_t channels) {
++  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
++  if (auto* sources =
++          audio_manager_accessor_->GetAudioManager()->GetAlloyCaptureSources()) {
++    sources->RegisterReference(reference.ToString(), channels);
++  }
++}
++
++void Service::PushAlloyPlayoutReference(
++    const base::UnguessableToken& reference,
++    const std::vector<float>& pcm,
++    base::TimeTicks audible,
++    PushAlloyPlayoutReferenceCallback callback) {
++  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
++  auto* sources =
++      audio_manager_accessor_->GetAudioManager()->GetAlloyCaptureSources();
++  std::move(callback).Run(sources &&
++                          sources->PushReference(reference.ToString(), pcm,
++                                                 audible));
++}
++
++void Service::RevokeAlloyPlayoutReference(
++    const base::UnguessableToken& reference) {
++  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
++  if (auto* sources =
++          audio_manager_accessor_->GetAudioManager()->GetAlloyCaptureSources()) {
++    sources->RevokeReference(reference.ToString());
++  }
++}
++
++void Service::SetAlloyInputReference(
++    const base::UnguessableToken& endpoint,
++    const std::optional<base::UnguessableToken>& reference) {
++  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
++  if (auto* sources =
++          audio_manager_accessor_->GetAudioManager()->GetAlloyCaptureSources()) {
++    sources->SetInputReference(endpoint.ToString(),
++                               reference ? reference->ToString() : std::string());
++  }
++}
+ #endif
+ 
+ void Service::BindSystemInfo(
+diff --git a/services/audio/service.h b/services/audio/service.h
+index e4ea57e..38fc032 100644
+--- a/services/audio/service.h
++++ b/services/audio/service.h
+@@ -109,6 +109,18 @@ class Service final : public mojom::AudioService {
+   void RevokeAlloyInput(const base::UnguessableToken& endpoint) override;
+   void SetAlloyInputMuted(const base::UnguessableToken& endpoint,
+                           bool muted) override;
++  void RegisterAlloyPlayoutReference(const base::UnguessableToken& reference,
++                                     int32_t channels) override;
++  void PushAlloyPlayoutReference(
++      const base::UnguessableToken& reference,
++      const std::vector<float>& pcm,
++      base::TimeTicks audible,
++      PushAlloyPlayoutReferenceCallback callback) override;
++  void RevokeAlloyPlayoutReference(
++      const base::UnguessableToken& reference) override;
++  void SetAlloyInputReference(
++      const base::UnguessableToken& endpoint,
++      const std::optional<base::UnguessableToken>& reference) override;
+ #endif
+   void BindSystemInfo(
+       mojo::PendingReceiver<mojom::SystemInfo> receiver) override;
+diff --git a/services/audio/stream_factory.cc b/services/audio/stream_factory.cc
+index 8754d85..847828b 100644
+--- a/services/audio/stream_factory.cc
++++ b/services/audio/stream_factory.cc
+@@ -29,10 +29,68 @@
+ #include "services/audio/loopback_reference_manager.h"
+ #include "services/audio/output_device_mixer.h"
+ #endif
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(CHROME_WIDE_ECHO_CANCELLATION)
++#include "brave/alloy/guest/capture/native_audio_sources.h"
++#include "media/audio/audio_manager.h"
++#endif
+ 
+ namespace audio {
+ 
+ namespace {
++#if BUILDFLAG(IS_LINUX) && BUILDFLAG(CHROME_WIDE_ECHO_CANCELLATION)
++// v3 section 5: an Alloy input's echo canceller listens to Chromium's own
++// render reference until the app sets a playout reference for the input,
++// then to the app's, switching while it listens.
++class AlloyReferenceSignalProvider final : public ReferenceSignalProvider {
++ public:
++  AlloyReferenceSignalProvider(
++      std::unique_ptr<ReferenceSignalProvider> native,
++      base::WeakPtr<alloy::capture::NativeAudioSources> sources,
++      std::string endpoint)
++      : native_(std::move(native)),
++        echo_(std::move(sources),
++              std::move(endpoint),
++              {base::BindRepeating(&AlloyReferenceSignalProvider::StartNative,
++                                   base::Unretained(this)),
++               base::BindRepeating(&AlloyReferenceSignalProvider::StopNative,
++                                   base::Unretained(this))}) {}
++  ~AlloyReferenceSignalProvider() override { echo_.Stop(); }
++
++  Type GetType() const override { return native_->GetType(); }
++
++  ReferenceOpenOutcome StartListening(ReferenceOutput::Listener* listener,
++                                      const std::string& device_id) override {
++    listener_ = listener;
++    device_id_ = device_id;
++    outcome_ = ReferenceOpenOutcome::SUCCESS;
++    const bool started = echo_.Start(base::BindRepeating(
++        [](ReferenceOutput::Listener* listener, const media::AudioBus& bus,
++           int sample_rate, base::TimeDelta delay) {
++          listener->OnPlayoutData(bus, sample_rate, delay);
++        },
++        base::Unretained(listener)));
++    return started ? ReferenceOpenOutcome::SUCCESS : outcome_;
++  }
++
++  void StopListening(ReferenceOutput::Listener* listener) override {
++    echo_.Stop();
++    listener_ = nullptr;
++  }
++
++ private:
++  bool StartNative() {
++    outcome_ = native_->StartListening(listener_, device_id_);
++    return outcome_ == ReferenceOpenOutcome::SUCCESS;
++  }
++  void StopNative() { native_->StopListening(listener_); }
++
++  const std::unique_ptr<ReferenceSignalProvider> native_;
++  alloy::capture::EchoReferenceSwitch echo_;
++  raw_ptr<ReferenceOutput::Listener> listener_ = nullptr;
++  std::string device_id_;
++  ReferenceOpenOutcome outcome_ = ReferenceOpenOutcome::SUCCESS;
++};
++#endif
+ #if BUILDFLAG(CHROME_WIDE_ECHO_CANCELLATION)
+ std::unique_ptr<OutputDeviceMixerManager> MaybeCreateOutputDeviceMixerManager(
+     media::AudioManager* audio_manager) {
+@@ -130,6 +188,16 @@ void StreamFactory::CreateInputStream(
+ #if BUILDFLAG(CHROME_WIDE_ECHO_CANCELLATION)
+   auto reference_provider =
+       GetNewReferenceSignalProvider(processing_config, shared_log);
++#if BUILDFLAG(IS_LINUX)
++  // An app input's echo reference can be handed over to the app's playout
++  // reference (v3 section 5).
++  if (auto* sources = audio_manager_->GetAlloyCaptureSources();
++      sources && reference_provider &&
++      sources->Parameters(device_id).IsValid()) {
++    reference_provider = std::make_unique<AlloyReferenceSignalProvider>(
++        std::move(reference_provider), sources->GetWeakPtr(), device_id);
++  }
++#endif
+ #endif
+ 
+   input_streams_.insert(std::make_unique<InputStream>(
+diff --git a/services/audio/test/fake_audio_service.h b/services/audio/test/fake_audio_service.h
+index 5d398ee..60bb72b 100644
+--- a/services/audio/test/fake_audio_service.h
++++ b/services/audio/test/fake_audio_service.h
+@@ -45,6 +45,20 @@ class FakeAudioService : public mojom::AudioService {
+   void RevokeAlloyInput(const base::UnguessableToken& endpoint) override {}
+   void SetAlloyInputMuted(const base::UnguessableToken& endpoint,
+                           bool muted) override {}
++  void RegisterAlloyPlayoutReference(const base::UnguessableToken& reference,
++                                     int32_t channels) override {}
++  void PushAlloyPlayoutReference(
++      const base::UnguessableToken& reference,
++      const std::vector<float>& pcm,
++      base::TimeTicks audible,
++      PushAlloyPlayoutReferenceCallback callback) override {
++    std::move(callback).Run(false);
++  }
++  void RevokeAlloyPlayoutReference(
++      const base::UnguessableToken& reference) override {}
++  void SetAlloyInputReference(
++      const base::UnguessableToken& endpoint,
++      const std::optional<base::UnguessableToken>& reference) override {}
+ #endif
+   void BindSystemInfo(
+       mojo::PendingReceiver<mojom::SystemInfo> receiver) override {}

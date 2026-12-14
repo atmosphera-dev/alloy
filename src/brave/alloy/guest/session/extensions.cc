@@ -3,6 +3,7 @@
 #include "brave/alloy/guest/session/extensions.h"
 
 #include <charconv>
+#include <limits>
 #include <utility>
 
 namespace alloy::guest {
@@ -24,6 +25,13 @@ ExtensionReplies::Match ExtensionReplies::Take(uint64_t id, Owner owner,
   pending_.erase(found);
   return Match::kReady;
 }
+ProviderResult SettleExtensionReply(const ExtensionReplies::Pending& pending,
+                                    ProviderResult result, bool owner_current,
+                                    bool view_live) {
+  const bool current = pending.view_scoped ? view_live : owner_current;
+  return current || result == ProviderResult::kRetired ? result
+                                                       : ProviderResult::kCancelled;
+}
 void ExtensionReplies::Cancel() {
   auto pending = std::move(pending_);
   pending_.clear();
@@ -40,10 +48,32 @@ bool ParseSigned(const std::string& text, int64_t* value) {
   auto parsed = std::from_chars(text.data(), text.data() + text.size(), *value);
   return parsed.ec == std::errc() && parsed.ptr == text.data() + text.size();
 }
+bool DetachExtensionSink(ExtensionSinks& sinks, uint64_t view, Feature feature,
+                         const ExtensionSink* sink) {
+  const auto found = sinks.find({view, feature});
+  if (!sink || found == sinks.end() || found->second.get() != sink) return false;
+  sinks.erase(found);
+  return true;
+}
+ViewEnd ViewEndForCancelReason(std::string_view reason) {
+  // Only a lost guest connection is a disconnect; every other cancel is the
+  // view (or its session) closing.
+  return reason == "failed" ? ViewEnd::kDisconnected : ViewEnd::kClosed;
+}
+
 bool PackExtension(const ExtensionRequest& request, std::string* payload) {
   return PackFields({std::to_string(static_cast<int>(request.feature)),
                      std::to_string(request.id), request.operation,
                      request.payload}, payload);
+}
+bool FitsExtensionEnvelope(Feature feature,
+                           std::string_view operation,
+                           const std::string& payload) {
+  std::string framed;
+  return PackExtension(
+      {feature, std::numeric_limits<uint64_t>::max(), std::string(operation),
+       payload},
+      &framed);
 }
 bool UnpackExtension(const std::string& payload, ExtensionRequest* request) {
   std::vector<std::string> fields;
@@ -55,6 +85,17 @@ bool UnpackExtension(const std::string& payload, ExtensionRequest* request) {
   *request = {static_cast<Feature>(feature), id, std::move(fields[2]),
               std::move(fields[3])};
   return true;
+}
+bool MatchesResourcePair(const stream::Resource& resource,
+                         Owner owner,
+                         const ExtensionRequest& call,
+                         size_t expected_handles) {
+  ExtensionRequest pairing;
+  return resource.envelope.owner == owner &&
+         resource.handles.size() == expected_handles &&
+         UnpackExtension(resource.envelope.payload, &pairing) &&
+         pairing.feature == call.feature && pairing.id == call.id &&
+         pairing.operation == call.operation && pairing.payload.empty();
 }
 bool PackExtensionReply(const ExtensionResponse& response, std::string* payload) {
   return PackFields({std::to_string(static_cast<int>(response.feature)),

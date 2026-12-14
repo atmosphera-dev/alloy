@@ -1,6 +1,157 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import("//testing/test.gni")
+
 source_set("capture") {
   sources = [ "provider.cc" ]
   deps = [ "..:provider_api" ]
+  if (is_linux) {
+    deps += [ "//media", "//ui/gfx:color_space" ]
+    sources += [
+      "audio_stream_start.cc",
+      "audio_stream_start.h",
+      "camera_broker.cc",
+      "camera_broker.h",
+      "camera_catalog.cc",
+      "camera_catalog.h",
+      "capture_outcomes.cc",
+      "capture_outcomes.h",
+      "capture_binding_runner.cc",
+      "capture_binding_runner.h",
+      "device_consent.cc",
+      "device_consent.h",
+      "device_requests.cc",
+      "device_requests.h",
+      "display_broker.cc",
+      "display_broker.h",
+      "display_device_feed.cc",
+      "display_device_feed.h",
+      "video_stream_start.cc",
+      "video_stream_start.h",
+      "guest_camera_control.cc",
+      "guest_camera_control.h",
+      "guest_camera_host.cc",
+      "guest_camera_host.h",
+      "guest_capture_client.cc",
+      "guest_capture_client.h",
+      "guest_capture_control.h",
+      "guest_device_requests.cc",
+      "guest_device_requests.h",
+      "guest_display_control.cc",
+      "guest_display_control.h",
+      "guest_display_host.cc",
+      "guest_display_host.h",
+      "guest_microphone_control.cc",
+      "guest_microphone_control.h",
+      "guest_microphone_host.cc",
+      "guest_microphone_host.h",
+      "guest_microphone_ring.cc",
+      "guest_microphone_ring.h",
+      "guest_playout_reference.cc",
+      "guest_playout_reference.h",
+      "microphone_broker.cc",
+      "microphone_broker.h",
+      "playout_reference.cc",
+      "playout_reference.h",
+      "playout_reference_front.cc",
+      "playout_reference_front.h",
+      "video_frame_pool.cc",
+      "video_frame_pool.h",
+      "video_stream_front.cc",
+      "video_stream_front.h",
+    ]
+    public_deps = [
+      "../media",
+      ":capture_view_owner",
+      ":microphone_broker",
+      "//media/capture:capture_base",
+    ]
+  }
+}
+
+if (is_linux) {
+  source_set("capture_view_owner") {
+    sources = [
+      "capture_view_owner.cc",
+      "capture_view_owner.h",
+    ]
+    public_deps = [ "..:provider_api", "//base" ]
+  }
+
+  source_set("microphone_broker") {
+    sources = [
+      "audio_packet_queue.cc",
+      "audio_packet_queue.h",
+      "audio_packetizer.cc",
+      "audio_packetizer.h",
+      "audio_stream_front.cc",
+      "audio_stream_front.h",
+      "microphone_packet.h",
+      "microphone_packet_delivery.h",
+    ]
+    public_deps = [ ":capture_view_owner", "..:provider_api", "//base" ]
+  }
+
+  # The public capture API's enums (CEF patch 0217) and the internal types.
+  source_set("public_capture_types") {
+    sources = [
+      "public_capture_model.cc",
+      "public_capture_model.h",
+      "public_capture_types.cc",
+      "public_capture_types.h",
+    ]
+    public_deps = [ ":capture", "//cef:cef_make_headers" ]
+    public_configs = [ "//cef:libcef_includes_config" ]
+  }
+
+  test("alloy_capture_unittests") {
+    sources = [
+      "audio_packet_queue_unittest.cc",
+      "audio_packetizer_unittest.cc",
+      "audio_stream_front_unittest.cc",
+      "audio_stream_start_unittest.cc",
+      "camera_broker_unittest.cc",
+      "camera_catalog_unittest.cc",
+      "capture_binding_runner_unittest.cc",
+      "capture_consent_unittest.cc",
+      "video_stream_start_unittest.cc",
+      "capture_outcomes_unittest.cc",
+      "capture_referee_unittest.cc",
+      "capture_view_owner_unittest.cc",
+      "device_requests_unittest.cc",
+      "display_broker_unittest.cc",
+      "display_device_feed_unittest.cc",
+      "guest_camera_control_unittest.cc",
+      "guest_camera_host_unittest.cc",
+      "guest_capture_client_unittest.cc",
+      "guest_device_requests_unittest.cc",
+      "guest_display_control_unittest.cc",
+      "guest_display_host_unittest.cc",
+      "guest_microphone_host_unittest.cc",
+      "guest_microphone_ring_unittest.cc",
+      "guest_playout_reference_unittest.cc",
+      "microphone_broker_unittest.cc",
+      "microphone_packet_delivery_unittest.cc",
+      "native_audio_input_unittest.cc",
+      "native_audio_sources_unittest.cc",
+      "playout_reference_front_unittest.cc",
+      "playout_reference_unittest.cc",
+      "public_capture_model_unittest.cc",
+      "public_capture_types_unittest.cc",
+      "video_frame_pool_unittest.cc",
+      "video_stream_front_unittest.cc",
+    ]
+    deps = [
+      "../media",
+      "..:provider_api",
+      ":capture",
+      ":microphone_broker",
+      ":public_capture_types",
+      "//base",
+      "//base/test:run_all_unittests",
+      "//base/test:test_support",
+      "//media",
+      "//testing/gtest",
+    ]
+  }
 }

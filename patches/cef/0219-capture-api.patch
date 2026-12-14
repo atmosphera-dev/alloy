@@ -1,0 +1,14 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index 70a52f9..3a0d74d 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -1183,6 +1183,9 @@ source_set("libcef_static") {
+   if (is_linux) {
+     deps += [ "//brave/alloy/guest:session", "//brave/alloy/guest/media",
+               "//brave/alloy/guest/media:reference_time" ]
++    # The public capture API (include/alloy/alloy_capture.h).
++    sources += [ "libcef/browser/alloy/alloy_capture_impl.cc" ]
++    deps += [ "//brave/alloy/guest/capture:public_capture_types" ]
+     sources += [
+       "//brave/alloy/guest/session/client.cc",
+       "//brave/alloy/guest/session/supervisor.cc",

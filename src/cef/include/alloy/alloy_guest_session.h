@@ -13,7 +13,6 @@
 #include "include/alloy/alloy_guest_integration.h"
 #include "include/alloy/alloy_guest_accessibility.h"
 #include "include/alloy/alloy_guest_namespace_lock.h"
-#include "include/alloy/alloy_guest_capture.h"
 
 #if CEF_API_ADDED(CEF_EXPERIMENTAL)
 class AlloyGuestSession;

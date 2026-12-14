@@ -1,0 +1,318 @@
+diff --git a/content/browser/renderer_host/media/media_stream_manager.cc b/content/browser/renderer_host/media/media_stream_manager.cc
+index 789cf27..dd439f6 100644
+--- a/content/browser/renderer_host/media/media_stream_manager.cc
++++ b/content/browser/renderer_host/media/media_stream_manager.cc
+@@ -937,6 +937,8 @@ class MediaStreamManager::DeviceRequest {
+   std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission;
+   std::shared_ptr<const AlloyCameraAdmission> camera_admission;
+   std::shared_ptr<const AlloyDisplayAdmission> display_admission;
++  // The page's deviceId constraint as catalog IDs (decision (f)).
++  alloy::capture::RequestedDevices alloy_requested;
+ 
+   // getDisplayMedia (video, optionally with audio) in a view whose display
+   // capture belongs to the Alloy display provider.
+@@ -2758,6 +2760,7 @@ void MediaStreamManager::PostRequestToUI(
+         request->DetachUIRequest(), request->microphone_admission,
+         request->camera_admission,
+         request->stream_controls().video.alloy_camera_formats,
++        request->alloy_requested,
+         base::BindOnce(&MediaStreamManager::HandleAccessRequestResponse,
+                        base::Unretained(this), label,
+                        media::AudioParameters::UnavailableDeviceParams()));
+@@ -2985,6 +2988,34 @@ bool MediaStreamManager::SetUpDeviceCaptureRequest(
+           &video_device_ids)) {
+     return false;
+   }
++#if BUILDFLAG(IS_LINUX)
++  if (request->microphone_admission) {
++    // Decision (f): the devices the page named, translated like the eligible
++    // ones; IDs outside the catalog drop out.
++    const auto catalog_ids = [&](const TrackControls& controls,
++                                 MediaDeviceType type) {
++      TrackControls named = controls;
++      named.device_ids = controls.alloy_requested_device_ids;
++      std::vector<std::string> ids;
++      RemoveInvalidDeviceIds(request->salt_and_origin, named,
++                             enumeration[static_cast<size_t>(type)], &ids);
++      return ids;
++    };
++    const auto& controls = request->stream_controls();
++    if (request->audio_type() == MediaStreamType::DEVICE_AUDIO_CAPTURE) {
++      request->alloy_requested.microphones =
++          catalog_ids(controls.audio, MediaDeviceType::kMediaAudioInput);
++      request->alloy_requested.microphone_exact =
++          controls.audio.alloy_exact_device_ids;
++    }
++    if (request->video_type() == MediaStreamType::DEVICE_VIDEO_CAPTURE) {
++      request->alloy_requested.cameras =
++          catalog_ids(controls.video, MediaDeviceType::kMediaVideoInput);
++      request->alloy_requested.camera_exact =
++          controls.video.alloy_exact_device_ids;
++    }
++  }
++#endif
+   request->CreateUIRequest(audio_device_ids, video_device_ids);
+   DVLOG(3) << "Audio requested " << request->stream_controls().audio.requested()
+            << " device id = " << audio_device_ids.size() << "Video requested "
+diff --git a/content/browser/renderer_host/media/media_stream_ui_proxy.cc b/content/browser/renderer_host/media/media_stream_ui_proxy.cc
+index 4a370af..fa7e2e1 100644
+--- a/content/browser/renderer_host/media/media_stream_ui_proxy.cc
++++ b/content/browser/renderer_host/media/media_stream_ui_proxy.cc
+@@ -65,7 +65,8 @@ class MediaStreamUIProxy::Core {
+       std::unique_ptr<MediaStreamRequest> request,
+       std::shared_ptr<const AlloyMicrophoneAdmission> microphone,
+       std::shared_ptr<const AlloyCameraAdmission> camera,
+-      std::vector<media::VideoCaptureFormat> selected_formats);
++      std::vector<media::VideoCaptureFormat> selected_formats,
++      alloy::capture::RequestedDevices requested);
+   void ProcessAlloyDeviceResponse(
+       std::unique_ptr<MediaStreamRequest> request,
+       std::shared_ptr<const AlloyMicrophoneAdmission> microphone,
+@@ -264,7 +265,8 @@ void MediaStreamUIProxy::Core::RequestAlloyDeviceAccess(
+     std::unique_ptr<MediaStreamRequest> request,
+     std::shared_ptr<const AlloyMicrophoneAdmission> microphone,
+     std::shared_ptr<const AlloyCameraAdmission> camera,
+-    std::vector<media::VideoCaptureFormat> selected_formats) {
++    std::vector<media::VideoCaptureFormat> selected_formats,
++    alloy::capture::RequestedDevices requested) {
+   using Result = blink::mojom::MediaStreamRequestResult;
+   using Type = blink::mojom::MediaStreamType;
+   using Feature = network::mojom::PermissionsPolicyFeature;
+@@ -290,17 +292,14 @@ void MediaStreamUIProxy::Core::RequestAlloyDeviceAccess(
+   auto microphones = microphone->Catalog();
+   auto cameras = camera->Catalog();
+   if (wants_microphone) {
+-    // The page's devices that are in the catalog, in its order; otherwise
+-    // the default (the first entry).
+-    for (const auto& id : request->requested_audio_device_ids) {
+-      if (std::ranges::contains(microphones, id,
+-                                &alloy::capture::MicrophoneBroker::Entry::id)) {
+-        candidates.microphones.push_back(id);
+-      }
+-    }
+-    if (request->requested_audio_device_ids.empty() && !microphones.empty()) {
+-      candidates.microphones.push_back(microphones.front().id);
++    // Every catalog microphone Blink found eligible for the page's
++    // constraints, in its order (decision (f)).
++    std::vector<std::string> catalog;
++    for (const auto& entry : microphones) {
++      catalog.push_back(entry.id);
+     }
++    candidates.microphones = alloy::capture::MicrophoneCandidates(
++        catalog, request->requested_audio_device_ids);
+   }
+   if (wants_camera) {
+     if (auto selection = alloy::capture::ResolveCameraCandidates(
+@@ -320,7 +319,7 @@ void MediaStreamUIProxy::Core::RequestAlloyDeviceAccess(
+   // live endpoints. They're owned by this UI Core even when IO cancels.
+   const auto& request_ref = *request;
+   auto releases = RequestAlloyDevices(
+-      *frame, request_ref, std::move(candidates),
++      *frame, request_ref, std::move(candidates), std::move(requested),
+       base::BindOnce(&Core::ProcessAlloyDeviceResponse, weak_this_,
+                      std::move(request), microphone, std::move(microphones),
+                      std::move(cameras)));
+@@ -735,6 +734,7 @@ void MediaStreamUIProxy::RequestAlloyDeviceAccess(
+     std::shared_ptr<const AlloyMicrophoneAdmission> microphone,
+     std::shared_ptr<const AlloyCameraAdmission> camera,
+     std::vector<media::VideoCaptureFormat> selected_formats,
++    alloy::capture::RequestedDevices requested,
+     ResponseCallback response_callback) {
+   CHECK_CURRENTLY_ON(BrowserThread::IO);
+   response_callback_ = std::move(response_callback);
+@@ -742,7 +742,8 @@ void MediaStreamUIProxy::RequestAlloyDeviceAccess(
+       FROM_HERE, base::BindOnce(&Core::RequestAlloyDeviceAccess,
+                                core_->GetWeakPtr(), std::move(request),
+                                std::move(microphone), std::move(camera),
+-                               std::move(selected_formats)));
++                               std::move(selected_formats),
++                               std::move(requested)));
+ }
+ 
+ void MediaStreamUIProxy::RequestAlloyDisplayAccess(
+diff --git a/content/browser/renderer_host/media/media_stream_ui_proxy.h b/content/browser/renderer_host/media/media_stream_ui_proxy.h
+index 33a6723..7fd47b2 100644
+--- a/content/browser/renderer_host/media/media_stream_ui_proxy.h
++++ b/content/browser/renderer_host/media/media_stream_ui_proxy.h
+@@ -12,6 +12,9 @@
+ #include "base/types/expected.h"
+ #include "build/build_config.h"
+ #include "base/unguessable_token.h"
++#if BUILDFLAG(IS_LINUX)
++#include "brave/alloy/guest/capture/device_consent.h"
++#endif
+ #include "content/common/content_export.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/desktop_media_id.h"
+@@ -66,6 +69,7 @@ class CONTENT_EXPORT MediaStreamUIProxy {
+       std::shared_ptr<const class AlloyMicrophoneAdmission> microphone,
+       std::shared_ptr<const class AlloyCameraAdmission> camera,
+       std::vector<media::VideoCaptureFormat> selected_formats,
++      alloy::capture::RequestedDevices requested,
+       ResponseCallback response_callback);
+   void RequestAlloyDisplayAccess(
+       std::unique_ptr<MediaStreamRequest> request,
+diff --git a/third_party/blink/common/mediastream/media_stream_mojom_traits.cc b/third_party/blink/common/mediastream/media_stream_mojom_traits.cc
+index d631926..b6ac9f1 100644
+--- a/third_party/blink/common/mediastream/media_stream_mojom_traits.cc
++++ b/third_party/blink/common/mediastream/media_stream_mojom_traits.cc
+@@ -83,6 +83,24 @@ bool StructTraits<blink::mojom::TrackControlsDataView, blink::TrackControls>::
+        out->alloy_camera_formats.size() != out->device_ids.size())) {
+     return false;
+   }
++  // Only device capture names requested devices, and only valid IDs.
++  if (!input.ReadAlloyRequestedDeviceIds(&out->alloy_requested_device_ids) ||
++      out->alloy_requested_device_ids.size() > kMaxDeviceIdCount) {
++    return false;
++  }
++  out->alloy_exact_device_ids = input.alloy_exact_device_ids();
++  const bool device_capture =
++      out->stream_type == blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE ||
++      out->stream_type == blink::mojom::MediaStreamType::DEVICE_VIDEO_CAPTURE;
++  if (!device_capture && (!out->alloy_requested_device_ids.empty() ||
++                          out->alloy_exact_device_ids)) {
++    return false;
++  }
++  for (const auto& device_id : out->alloy_requested_device_ids) {
++    if (!blink::IsValidMediaDeviceId(device_id)) {
++      return false;
++    }
++  }
+   for (const auto& device_id : out->device_ids) {
+     if (out->stream_type ==
+             blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE ||
+diff --git a/third_party/blink/public/common/mediastream/media_stream_controls.h b/third_party/blink/public/common/mediastream/media_stream_controls.h
+index ee2947e..9c03bc2 100644
+--- a/third_party/blink/public/common/mediastream/media_stream_controls.h
++++ b/third_party/blink/public/common/mediastream/media_stream_controls.h
+@@ -44,6 +44,11 @@ struct BLINK_COMMON_EXPORT TrackControls {
+   // One Blink-selected native format per eligible device ID for Alloy
+   // camera capture. The browser validates these against the view catalog.
+   std::vector<media::VideoCaptureFormat> alloy_camera_formats;
++
++  // The device IDs the page's deviceId constraint names, for the app's
++  // request (Alloy capture): its exact values if any, else its ideal ones.
++  std::vector<std::string> alloy_requested_device_ids;
++  bool alloy_exact_device_ids = false;
+ };
+ 
+ // StreamControls describes what is sent to the browser process
+diff --git a/third_party/blink/public/common/mediastream/media_stream_mojom_traits.h b/third_party/blink/public/common/mediastream/media_stream_mojom_traits.h
+index bc4676e..7955171 100644
+--- a/third_party/blink/public/common/mediastream/media_stream_mojom_traits.h
++++ b/third_party/blink/public/common/mediastream/media_stream_mojom_traits.h
+@@ -86,6 +86,15 @@ struct BLINK_COMMON_EXPORT
+     return controls.alloy_camera_formats;
+   }
+ 
++  static const std::vector<std::string>& alloy_requested_device_ids(
++      const blink::TrackControls& controls) {
++    return controls.alloy_requested_device_ids;
++  }
++
++  static bool alloy_exact_device_ids(const blink::TrackControls& controls) {
++    return controls.alloy_exact_device_ids;
++  }
++
+   static bool Read(blink::mojom::TrackControlsDataView input,
+                    blink::TrackControls* out);
+ };
+diff --git a/third_party/blink/public/mojom/mediastream/media_stream.mojom b/third_party/blink/public/mojom/mediastream/media_stream.mojom
+index 121cc14..2e5d11f 100644
+--- a/third_party/blink/public/mojom/mediastream/media_stream.mojom
++++ b/third_party/blink/public/mojom/mediastream/media_stream.mojom
+@@ -187,6 +187,10 @@ struct TrackControls {
+   MediaStreamType stream_type;
+   array<string> device_ids;
+   array<media.mojom.VideoCaptureFormat> alloy_camera_formats;
++  // Alloy: the devices the page's deviceId constraint names (its exact
++  // values if any, else its ideal ones) and whether they are exact.
++  array<string> alloy_requested_device_ids;
++  bool alloy_exact_device_ids;
+ };
+ 
+ // See common/mediastream/media_stream_controls.h.
+diff --git a/third_party/blink/renderer/modules/mediastream/BUILD.gn b/third_party/blink/renderer/modules/mediastream/BUILD.gn
+index c1fb32c..de9e319 100644
+--- a/third_party/blink/renderer/modules/mediastream/BUILD.gn
++++ b/third_party/blink/renderer/modules/mediastream/BUILD.gn
+@@ -6,6 +6,8 @@ import("//third_party/blink/renderer/modules/modules.gni")
+ 
+ blink_modules_sources("mediastream") {
+   sources = [
++    "alloy_requested_devices.cc",
++    "alloy_requested_devices.h",
+     "alloy_video_constraints.cc",
+     "alloy_video_constraints.h",
+     "apply_constraints_processor.cc",
+@@ -208,6 +210,9 @@ import("//testing/test.gni")
+ # doesn't build on Brave (M8 decision (a)).
+ test("alloy_video_constraints_unittests") {
+   sources = [
++    "alloy_requested_devices.cc",
++    "alloy_requested_devices.h",
++    "alloy_requested_devices_unittest.cc",
+     "alloy_video_constraints.cc",
+     "alloy_video_constraints.h",
+     "alloy_video_constraints_unittest.cc",
+@@ -215,6 +220,7 @@ test("alloy_video_constraints_unittests") {
+   deps = [
+     "//base/test:run_all_unittests",
+     "//testing/gtest",
++    "//third_party/blink/public/common",
+     "//third_party/blink/public/mojom:mojom_platform_shared",
+   ]
+ }
+diff --git a/third_party/blink/renderer/modules/mediastream/user_media_processor.cc b/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
+index 74584d6..58f5afd 100644
+--- a/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
++++ b/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
+@@ -40,6 +40,7 @@
+ #include "third_party/blink/renderer/core/frame/dom_window.h"
+ #include "third_party/blink/renderer/core/frame/local_dom_window.h"
+ #include "third_party/blink/renderer/core/frame/local_frame.h"
++#include "third_party/blink/renderer/modules/mediastream/alloy_requested_devices.h"
+ #include "third_party/blink/renderer/modules/mediastream/local_media_stream_audio_source.h"
+ #include "third_party/blink/renderer/modules/mediastream/local_video_capturer_source.h"
+ #include "third_party/blink/renderer/modules/mediastream/media_constraints.h"
+@@ -78,6 +79,24 @@ using AudioSourceErrorCode = media::AudioCapturerSource::ErrorCode;
+ 
+ namespace {
+ 
++// Alloy (M8 decision (f)): the page's deviceId constraint goes to the browser
++// with the eligible devices, so the app sees what the page asked for and
++// whether it is exact.
++void SetAlloyRequestedDevices(const MediaConstraints& constraints,
++                              TrackControls& controls) {
++  std::vector<std::string> exact;
++  std::vector<std::string> ideal;
++  for (const String& id : constraints.Basic().device_id.Exact()) {
++    exact.push_back(id.Utf8());
++  }
++  for (const String& id : constraints.Basic().device_id.Ideal()) {
++    ideal.push_back(id.Utf8());
++  }
++  auto requested = AlloyRequestedDevicesFor(exact, ideal);
++  controls.alloy_requested_device_ids = std::move(requested.ids);
++  controls.alloy_exact_device_ids = requested.exact;
++}
++
+ class AlloyAudioStopAck final : public mojom::blink::AlloyCaptureStopAck {
+  public:
+   explicit AlloyAudioStopAck(base::OnceClosure close)
+@@ -815,6 +834,7 @@ void UserMediaProcessor::SetupAudioInput() {
+   }
+ 
+   if (blink::IsDeviceMediaType(audio_controls.stream_type)) {
++    SetAlloyRequestedDevices(request->AudioConstraints(), audio_controls);
+     SendLogMessage(
+         base::StringPrintf("SetupAudioInput({request_id=%d}) => "
+                            "(Requesting device capabilities)",
+@@ -1049,6 +1069,7 @@ void UserMediaProcessor::SetupVideoInput() {
+       request->exclude_monitor_type_surfaces();
+ 
+   if (blink::IsDeviceMediaType(video_controls.stream_type)) {
++    SetAlloyRequestedDevices(request->VideoConstraints(), video_controls);
+     current_request_info_->StartTrace("GetVideoInputCapabilities");
+     GetMediaDevicesDispatcher()->GetVideoInputCapabilities(
+         BindOnce(&UserMediaProcessor::SelectVideoDeviceSettings,

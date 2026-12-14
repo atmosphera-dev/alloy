@@ -1,0 +1,462 @@
+--- a/content/browser/renderer_host/media/media_devices_dispatcher_host.cc
++++ b/content/browser/renderer_host/media/media_devices_dispatcher_host.cc
+@@ -22,6 +22,10 @@
+ #include "content/browser/back_forward_cache/back_forward_cache_disable.h"
+ #include "content/browser/back_forward_cache/back_forward_cache_impl.h"
+ #include "content/browser/bad_message.h"
++#if BUILDFLAG(IS_LINUX)
++#include "brave/alloy/guest/capture/native_audio_input.h"
++#include "content/browser/alloy_microphone_capture.h"
++#endif
+ #include "content/browser/media/media_devices_permission_checker.h"
+ #include "content/browser/renderer_host/media/audio_output_authorization_handler.h"
+ #include "content/browser/renderer_host/media/media_stream_manager.h"
+@@ -518,6 +522,33 @@
+     GetAudioInputCapabilitiesCallback client_callback,
+     const MediaDeviceSaltAndOrigin& salt_and_origin) {
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M152);
++#if BUILDFLAG(IS_LINUX)
++  if (microphone_admission_) {
++    GetUIThreadTaskRunner({})->PostTaskAndReplyWithResult(
++        FROM_HERE,
++        base::BindOnce(
++            [](std::shared_ptr<const AlloyMicrophoneAdmission> admission,
++               const MediaDeviceSaltAndOrigin& salt_and_origin) {
++              std::vector<blink::mojom::AudioInputDeviceCapabilities> devices;
++              for (const auto& entry : admission->Catalog()) {
++                const media::AudioParameters params(
++                    media::AudioParameters::AUDIO_PCM_LOW_LATENCY,
++                    entry.channels == 1 ? media::ChannelLayoutConfig::Mono()
++                                        : media::ChannelLayoutConfig::Stereo(),
++                    alloy::capture::kMicrophoneSampleRate,
++                    alloy::capture::kMicrophonePacketFrames);
++                devices.emplace_back(entry.id, entry.id, params, true,
++                                     params.channels(), params.sample_rate(),
++                                     params.GetBufferDuration());
++              }
++              return ToVectorAudioInputDeviceCapabilitiesPtr(devices,
++                                                              salt_and_origin);
++            },
++            microphone_admission_, salt_and_origin),
++        std::move(client_callback));
++    return;
++  }
++#endif
+   pending_audio_input_capabilities_requests_.push_back(
+       AudioInputCapabilitiesRequest{salt_and_origin,
+                                     std::move(client_callback)});
+--- a/content/browser/renderer_host/media/media_stream_dispatcher_host.cc
++++ b/content/browser/renderer_host/media/media_stream_dispatcher_host.cc
+@@ -349,7 +349,8 @@
+             &MediaStreamDispatcherHost::OnDeviceCaptureHandleChange,
+             weak_factory_.GetWeakPtr()),
+         base::BindRepeating(&MediaStreamDispatcherHost::OnZoomLevelChange,
+-                            weak_factory_.GetWeakPtr()));
++                            weak_factory_.GetWeakPtr()),
++        microphone_admission_);
+     pending_requests_.pop_front();
+   }
+ }
+@@ -561,7 +562,8 @@
+           &MediaStreamDispatcherHost::OnDeviceCaptureHandleChange,
+           weak_factory_.GetWeakPtr()),
+       base::BindRepeating(&MediaStreamDispatcherHost::OnZoomLevelChange,
+-                          weak_factory_.GetWeakPtr()));
++                          weak_factory_.GetWeakPtr()),
++      microphone_admission_);
+ }
+ 
+ void MediaStreamDispatcherHost::CancelRequest(int page_request_id) {
+--- a/content/browser/renderer_host/media/media_stream_manager.cc
++++ b/content/browser/renderer_host/media/media_stream_manager.cc
+@@ -38,6 +38,9 @@
+ #include "content/browser/renderer_host/media/audio_input_device_manager.h"
+ #include "content/browser/renderer_host/media/in_process_video_capture_provider.h"
+ #include "content/browser/renderer_host/media/media_capture_devices_impl.h"
++#if BUILDFLAG(IS_LINUX)
++#include "content/browser/alloy_microphone_capture.h"
++#endif
+ #include "content/browser/renderer_host/media/media_devices_manager.h"
+ #include "content/browser/renderer_host/media/media_stream_metrics.h"
+ #include "content/browser/renderer_host/media/media_stream_ui_proxy.h"
+@@ -928,6 +931,7 @@
+   DeviceStoppedCallback device_stopped_callback;
+ 
+   std::unique_ptr<MediaStreamUIProxy> ui_proxy;
++  std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission;
+ 
+   std::string tab_capture_device_id;
+ 
+@@ -1762,7 +1766,8 @@
+     DeviceCaptureConfigurationChangeCallback
+         device_capture_configuration_change_callback,
+     DeviceCaptureHandleChangeCallback device_capture_handle_change_callback,
+-    ZoomLevelChangeCallback zoom_level_change_callback) {
++    ZoomLevelChangeCallback zoom_level_change_callback,
++    std::shared_ptr<const AlloyMicrophoneAdmission> microphone_admission) {
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M158);
+   SendLogMessage(GetGenerateStreamsLogString(render_frame_host_id, requester_id,
+                                              page_request_id));
+@@ -1777,6 +1782,7 @@
+           std::move(device_capture_handle_change_callback),
+           std::move(zoom_level_change_callback),
+           std::move(generate_streams_callback));
++  request->microphone_admission = std::move(microphone_admission);
+   DeviceRequests::const_iterator request_it = AddRequest(std::move(request));
+   const std::string& label = request_it->first;
+ 
+@@ -2680,6 +2686,18 @@
+     request->SetState(video_type, MEDIA_REQUEST_STATE_PENDING_APPROVAL);
+   }
+ 
++#if BUILDFLAG(IS_LINUX)
++  if (request->microphone_admission) {
++    request->ui_proxy = MediaStreamUIProxy::Create();
++    request->ui_proxy->RequestAlloyMicrophoneAccess(
++        request->DetachUIRequest(), request->microphone_admission,
++        base::BindOnce(&MediaStreamManager::HandleAccessRequestResponse,
++                       base::Unretained(this), label,
++                       media::AudioParameters::UnavailableDeviceParams()));
++    return;
++  }
++#endif
++
+   if (ShouldUseFakeUIProxy(*request)) {
+     request->ui_proxy = MakeFakeUIProxy(label, enumeration, request);
+   } else if (!request->ui_proxy) {
+@@ -2711,6 +2729,35 @@
+   request->SetAudioType(request->stream_controls().audio.stream_type);
+   request->SetVideoType(request->stream_controls().video.stream_type);
+ 
++#if BUILDFLAG(IS_LINUX)
++  if (request->microphone_admission) {
++    // Until another kind has a provider, never enumerate or fall back to a
++    // native, CEF or fake media UI for that kind, even in a mixed request.
++    if (request->audio_type() != MediaStreamType::DEVICE_AUDIO_CAPTURE ||
++        request->video_type() != MediaStreamType::NO_SERVICE) {
++      FinalizeRequestFailed(request_it, MediaStreamRequestResult::PERMISSION_DENIED);
++      return;
++    }
++    GetUIThreadTaskRunner({})->PostTaskAndReplyWithResult(
++        FROM_HERE,
++        base::BindOnce(
++            [](std::shared_ptr<const AlloyMicrophoneAdmission> admission) {
++              return admission->Enumerate();
++            },
++            request->microphone_admission),
++        base::BindOnce(
++            [](MediaStreamManager* manager, const std::string& label,
++               blink::WebMediaDeviceInfoArray devices) {
++              MediaDeviceEnumeration enumeration;
++              enumeration[static_cast<size_t>(MediaDeviceType::kMediaAudioInput)] =
++                  std::move(devices);
++              manager->DevicesEnumerated(true, false, label, enumeration);
++            },
++            base::Unretained(this), label));
++    return;
++  }
++#endif
++
+   const bool is_display_capture =
+       request->video_type() == MediaStreamType::DISPLAY_VIDEO_CAPTURE ||
+       request->video_type() ==
+@@ -3778,7 +3825,11 @@
+       // per render frame. This is so that the permission to use a device can be
+       // revoked by a single call to StopStreamDevice regardless of how many
+       // MediaStreams it is being used in.
+-      if (request->request_type() == blink::MEDIA_GENERATE_STREAM) {
++      const base::UnguessableToken endpoint = request->ui_proxy
++          ? request->ui_proxy->alloy_microphone_endpoint()
++          : base::UnguessableToken();
++      if (endpoint.is_empty() &&
++          request->request_type() == blink::MEDIA_GENERATE_STREAM) {
+         MediaRequestState state;
+         if (FindExistingRequestedDevice(*request, device, &device, &state)) {
+           SetRequestDevice(
+@@ -3793,7 +3844,14 @@
+           continue;
+         }
+       }
+-      device.set_session_id(GetDeviceManager(device.type)->Open(device));
++      if (!endpoint.is_empty()) {
++        CHECK_EQ(device.type, MediaStreamType::DEVICE_AUDIO_CAPTURE);
++        auto opened_device = device;
++        opened_device.id = endpoint.ToString();
++        device.set_session_id(audio_input_device_manager_->Open(opened_device));
++      } else {
++        device.set_session_id(GetDeviceManager(device.type)->Open(device));
++      }
+       if (device.type == request->audio_type()) {
+         request->SetAudioRawId(device.id);
+       } else if (device.type == request->video_type()) {
+--- a/content/browser/renderer_host/media/media_stream_manager.h
++++ b/content/browser/renderer_host/media/media_stream_manager.h
+@@ -240,7 +240,9 @@
+       DeviceCaptureConfigurationChangeCallback
+           device_capture_configuration_change_callback,
+       DeviceCaptureHandleChangeCallback device_capture_handle_change_callback,
+-      ZoomLevelChangeCallback zoom_level_change_callback);
++      ZoomLevelChangeCallback zoom_level_change_callback,
++      std::shared_ptr<const class AlloyMicrophoneAdmission>
++          microphone_admission = nullptr);
+ 
+   // Accesses an existing open device, identified by |device_session_id|,
+   // and associates it with a new DeviceRequest. This device is then returned by
+--- a/content/browser/renderer_host/media/media_stream_ui_proxy.cc
++++ b/content/browser/renderer_host/media/media_stream_ui_proxy.cc
+@@ -4,12 +4,17 @@
+ 
+ #include "content/browser/renderer_host/media/media_stream_ui_proxy.h"
+ 
++#include <algorithm>
++
+ #include <utility>
+ 
+ #include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/memory/raw_ptr.h"
+ #include "build/build_config.h"
++#if BUILDFLAG(IS_LINUX)
++#include "content/browser/alloy_microphone_capture.h"
++#endif
+ #include "content/browser/renderer_host/render_frame_host_delegate.h"
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
+ #include "content/public/browser/browser_task_traits.h"
+@@ -53,6 +58,20 @@
+ 
+   void RequestAccess(std::unique_ptr<MediaStreamRequest> request);
+ 
++#if BUILDFLAG(IS_LINUX)
++  void RequestAlloyMicrophoneAccess(
++      std::unique_ptr<MediaStreamRequest> request,
++      std::shared_ptr<const AlloyMicrophoneAdmission> admission);
++  void ProcessAlloyMicrophoneResponse(
++      std::unique_ptr<MediaStreamRequest> request,
++      std::shared_ptr<const AlloyMicrophoneAdmission> admission,
++      std::string device_id,
++      std::string label,
++      alloy::capture::MicrophoneBroker::Result result,
++      base::UnguessableToken endpoint,
++      base::ScopedClosureRunner release);
++#endif
++
+   void RequestSelectAudioOutput(
+       std::unique_ptr<SelectAudioOutputRequest> request,
+       SelectAudioOutputCallback callback);
+@@ -94,6 +113,15 @@
+       blink::mojom::MediaStreamRequestResult result,
+       std::unique_ptr<MediaStreamUI> stream_ui);
+ 
++  void ProcessAccessRequestResponseWithEndpoint(
++      int render_process_id,
++      int render_frame_id,
++      const url::Origin& request_origin,
++      const blink::mojom::StreamDevicesSet& stream_devices_set,
++      blink::mojom::MediaStreamRequestResult result,
++      std::unique_ptr<MediaStreamUI> stream_ui,
++      base::UnguessableToken alloy_microphone_endpoint);
++
+   base::WeakPtr<Core> GetWeakPtr() {
+     CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M155);
+     // This weak pointer is created in the ctor, which runs on the IO thread.
+@@ -105,6 +133,11 @@
+   }
+ 
+  private:
++#if BUILDFLAG(IS_LINUX)
++  // This Core lives on UI. Canceling the request destroys the Core and releases
++  // its ticket, including a ticket granted before the input stream was opened.
++  base::ScopedClosureRunner release_alloy_microphone_;
++#endif
+   friend class FakeMediaStreamUIProxy;
+   void ProcessStopRequestFromUI();
+   void ProcessChangeSourceRequestFromUI(const DesktopMediaID& media_id,
+@@ -173,6 +206,75 @@
+                      request->url_origin));
+ }
+ 
++#if BUILDFLAG(IS_LINUX)
++void MediaStreamUIProxy::Core::RequestAlloyMicrophoneAccess(
++    std::unique_ptr<MediaStreamRequest> request,
++    std::shared_ptr<const AlloyMicrophoneAdmission> admission) {
++  using Result = blink::mojom::MediaStreamRequestResult;
++  CHECK_CURRENTLY_ON(BrowserThread::UI);
++  auto* frame = admission->GetLiveFrame();
++  if (!frame || frame->GetLastCommittedOrigin() != request->url_origin ||
++      !IsFeatureEnabled(frame, false,
++                        network::mojom::PermissionsPolicyFeature::kMicrophone)) {
++    ProcessAccessRequestResponse(request->render_process_id,
++        request->render_frame_id, request->url_origin,
++        blink::mojom::StreamDevicesSet(), Result::PERMISSION_DENIED, nullptr);
++    return;
++  }
++
++  auto catalog = admission->Catalog();
++  auto entry = catalog.begin();
++  if (!request->requested_audio_device_ids.empty()) {
++    entry = catalog.end();
++    for (const auto& id : request->requested_audio_device_ids) {
++      entry = std::ranges::find(catalog, id,
++                                &alloy::capture::MicrophoneBroker::Entry::id);
++      if (entry != catalog.end()) {
++        break;
++      }
++    }
++  }
++  if (entry == catalog.end()) {
++    ProcessAccessRequestResponse(request->render_process_id,
++        request->render_frame_id, request->url_origin,
++        blink::mojom::StreamDevicesSet(), Result::NO_HARDWARE, nullptr);
++    return;
++  }
++
++  admission->Request(entry->id, base::BindOnce(
++      &Core::ProcessAlloyMicrophoneResponse, weak_this_, std::move(request),
++      admission, entry->id, entry->label));
++}
++
++void MediaStreamUIProxy::Core::ProcessAlloyMicrophoneResponse(
++    std::unique_ptr<MediaStreamRequest> request,
++    std::shared_ptr<const AlloyMicrophoneAdmission> admission,
++    std::string device_id,
++    std::string label,
++    alloy::capture::MicrophoneBroker::Result result,
++    base::UnguessableToken endpoint,
++    base::ScopedClosureRunner release) {
++  using Result = blink::mojom::MediaStreamRequestResult;
++  using Broker = alloy::capture::MicrophoneBroker;
++  CHECK_CURRENTLY_ON(BrowserThread::UI);
++  blink::mojom::StreamDevicesSet devices;
++  Result status = Result::PERMISSION_DENIED;
++  if (result == Broker::Result::kAllowed && admission->GetLiveFrame()) {
++    auto stream = blink::mojom::StreamDevices::New();
++    stream->audio_device.emplace(blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE,
++                                 device_id, label);
++    devices.stream_devices.push_back(std::move(stream));
++    release_alloy_microphone_ = std::move(release);
++    status = Result::OK;
++  } else {
++    endpoint = {};
++  }
++  ProcessAccessRequestResponseWithEndpoint(
++      request->render_process_id, request->render_frame_id, request->url_origin,
++      devices, status, nullptr, endpoint);
++}
++#endif
++
+ void MediaStreamUIProxy::Core::RequestSelectAudioOutput(
+     std::unique_ptr<SelectAudioOutputRequest> request,
+     SelectAudioOutputCallback callback) {
+@@ -275,6 +377,18 @@
+     const blink::mojom::StreamDevicesSet& stream_devices_set,
+     blink::mojom::MediaStreamRequestResult result,
+     std::unique_ptr<MediaStreamUI> stream_ui) {
++  ProcessAccessRequestResponseWithEndpoint(render_process_id, render_frame_id,
++      request_origin, stream_devices_set, result, std::move(stream_ui), {});
++}
++
++void MediaStreamUIProxy::Core::ProcessAccessRequestResponseWithEndpoint(
++    int render_process_id,
++    int render_frame_id,
++    const url::Origin& request_origin,
++    const blink::mojom::StreamDevicesSet& stream_devices_set,
++    blink::mojom::MediaStreamRequestResult result,
++    std::unique_ptr<MediaStreamUI> stream_ui,
++    base::UnguessableToken alloy_microphone_endpoint) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M155);
+   CHECK((result != blink::mojom::MediaStreamRequestResult::OK &&
+          stream_devices_set.stream_devices.empty()) ||
+@@ -345,7 +459,7 @@
+       FROM_HERE,
+       base::BindOnce(&MediaStreamUIProxy::ProcessAccessRequestResponse, proxy_,
+                      std::move(filtered_devices_set), result,
+-                     is_allowed_while_screen_locked));
++                     is_allowed_while_screen_locked, alloy_microphone_endpoint));
+ }
+ 
+ void MediaStreamUIProxy::Core::ProcessStopRequestFromUI() {
+@@ -420,6 +534,20 @@
+                                 std::move(request)));
+ }
+ 
++#if BUILDFLAG(IS_LINUX)
++void MediaStreamUIProxy::RequestAlloyMicrophoneAccess(
++    std::unique_ptr<MediaStreamRequest> request,
++    std::shared_ptr<const AlloyMicrophoneAdmission> admission,
++    ResponseCallback response_callback) {
++  CHECK_CURRENTLY_ON(BrowserThread::IO);
++  response_callback_ = std::move(response_callback);
++  GetUIThreadTaskRunner({})->PostTask(
++      FROM_HERE,
++      base::BindOnce(&Core::RequestAlloyMicrophoneAccess, core_->GetWeakPtr(),
++                     std::move(request), std::move(admission)));
++}
++#endif
++
+ void MediaStreamUIProxy::RequestSelectAudioOutput(
+     std::unique_ptr<SelectAudioOutputRequest> request,
+     SelectAudioOutputCallback callback) {
+@@ -501,10 +629,15 @@
+ void MediaStreamUIProxy::ProcessAccessRequestResponse(
+     blink::mojom::StreamDevicesSetPtr stream_devices_set,
+     blink::mojom::MediaStreamRequestResult result,
+-    bool is_allowed_while_screen_locked) {
++    bool is_allowed_while_screen_locked,
++    base::UnguessableToken alloy_microphone_endpoint) {
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M155);
+ 
+   if (response_callback_) {
++    alloy_microphone_endpoint_ =
++        result == blink::mojom::MediaStreamRequestResult::OK
++            ? alloy_microphone_endpoint
++            : base::UnguessableToken();
+     std::move(response_callback_)
+         .Run(*stream_devices_set, result, is_allowed_while_screen_locked);
+   }
+--- a/content/browser/renderer_host/media/media_stream_ui_proxy.h
++++ b/content/browser/renderer_host/media/media_stream_ui_proxy.h
+@@ -11,6 +11,7 @@
+ #include "base/memory/weak_ptr.h"
+ #include "base/types/expected.h"
+ #include "build/build_config.h"
++#include "base/unguessable_token.h"
+ #include "content/common/content_export.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/desktop_media_id.h"
+@@ -55,6 +56,18 @@
+   virtual void RequestAccess(std::unique_ptr<MediaStreamRequest> request,
+                              ResponseCallback response_callback);
+ 
++#if BUILDFLAG(IS_LINUX)
++  void RequestAlloyMicrophoneAccess(
++      std::unique_ptr<MediaStreamRequest> request,
++      std::shared_ptr<const class AlloyMicrophoneAdmission> admission,
++      ResponseCallback response_callback);
++#endif
++
++  // IO thread only. Never copied into the renderer-facing device response.
++  base::UnguessableToken alloy_microphone_endpoint() const {
++    return alloy_microphone_endpoint_;
++  }
++
+   // Forwards the request to select an audio output device to the
+   // RenderFrameHostDelegate associated with the given render frame.
+   virtual void RequestSelectAudioOutput(
+@@ -127,7 +140,8 @@
+   void ProcessAccessRequestResponse(
+       blink::mojom::StreamDevicesSetPtr stream_devices_set,
+       blink::mojom::MediaStreamRequestResult result,
+-      bool is_allowed_while_screen_locked);
++      bool is_allowed_while_screen_locked,
++      base::UnguessableToken alloy_microphone_endpoint = {});
+   void ProcessStopRequestFromUI();
+   void ProcessChangeSourceRequestFromUI(const DesktopMediaID& media_id,
+                                         bool captured_surface_control_active);
+@@ -138,6 +152,7 @@
+ 
+   std::unique_ptr<Core, content::BrowserThread::DeleteOnUIThread> core_;
+   ResponseCallback response_callback_;
++  base::UnguessableToken alloy_microphone_endpoint_;
+   base::OnceClosure stop_callback_;
+   MediaStreamUI::SourceCallback source_callback_;
+   MediaStreamUI::StateChangeCallback state_change_callback_;

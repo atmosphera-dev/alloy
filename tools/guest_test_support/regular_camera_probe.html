@@ -1,0 +1,284 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: 2026 Alex Indigo -->
+<!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
+<meta charset="utf-8">
+<title>Regular-view camera proof</title>
+<div><button type="button" style="width:100px;height:60px" hidden>Run display probe</button></div>
+<video muted playsinline></video>
+<canvas width="160" height="96"></canvas>
+<script type="module">
+import {startCameraPlayback} from './regular_camera_playback.mjs';
+import {contractCases} from './capture_contract.mjs';
+
+const media = navigator.mediaDevices;
+const mode = new URLSearchParams(location.search).get('mode');
+const command = text => console.log(`ALLOY_CAMERA_${text}`);
+const check = (valid, detail) => { if (!valid) throw new Error(detail); };
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+const canvas = document.querySelector('canvas');
+const displayButton = document.querySelector('button');
+displayButton.hidden = mode !== 'display-unbound';
+const video = document.querySelector('video');
+const ctx = canvas.getContext('2d', {willReadFrequently: true});
+
+async function rejectCapture(constraints, expected, expectedConstraint) {
+  try {
+    const stream = await media.getUserMedia(constraints);
+    stream.getTracks().forEach(track => track.stop());
+  } catch (error) {
+    check(expected.includes(error.name), `Expected ${expected}, got ${error.name}`);
+    if (expectedConstraint) {
+      check(expectedConstraint.includes(error.constraint),
+            `Expected ${expectedConstraint}, got constraint ${error.constraint}`);
+    }
+    return error.name;
+  }
+  throw new Error('Unexpected capture success');
+}
+
+function nextFrame() {
+  return new Promise(resolve => video.requestVideoFrameCallback(() => {
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    let number = 0;
+    for (let bit = 0; bit < 4; ++bit) {
+      const [r, g, b] = ctx.getImageData(20 + bit * 40, 48, 1, 1).data;
+      if ((r + g + b) / 3 > 128) number += 1 << bit;
+    }
+    resolve(number);
+  }));
+}
+
+const nextEvent = (track, type) => new Promise(resolve => {
+  track.addEventListener(type, resolve, {once: true});
+});
+
+async function proveAudio(stream) {
+  const recorder = new MediaRecorder(stream, {mimeType: 'audio/webm;codecs=opus'});
+  const chunks = [];
+  const done = new Promise((resolve, reject) => {
+    recorder.onerror = reject;
+    recorder.ondataavailable = event => {
+      if (!event.data.size) return;
+      chunks.push(event.data);
+      if (recorder.state === 'recording') recorder.stop();
+    };
+    recorder.onstop = resolve;
+  });
+  recorder.start(300);
+  await done;
+  const offline = new OfflineAudioContext(1, 1, 48000);
+  const pcm = await offline.decodeAudioData(await new Blob(chunks).arrayBuffer());
+  check(pcm.getChannelData(0).some(sample => Math.abs(sample) > 0.1),
+        'No numbered-tone PCM reached the page');
+}
+
+async function probeSignal(signal) {
+  const response = await fetch('/m8/' + signal, {cache: 'no-store'});
+  check(response.ok, `Probe signal failed: ${signal} (${response.status})`);
+}
+
+async function lifetime(camera, frames) {
+  if (mode === 'lifetime-close') return {frames, live: camera.readyState === 'live'};
+  const audio = await media.getUserMedia({audio: {
+    echoCancellation: false, noiseSuppression: false, autoGainControl: false,
+  }});
+  const [mic] = audio.getAudioTracks();
+  await proveAudio(audio);
+  if (mode === 'lifetime-renderer-kill') {
+    // The runner kills this renderer; the browser checks the endings.
+    await probeSignal('kill-renderer');
+    return new Promise(() => {});
+  }
+  if (mode === 'lifetime-navigate') {
+    command('LIFETIME_NAVIGATE');
+    return new Promise(() => {});
+  }
+  if (mode === 'lifetime-cancel') {
+    const cancelled = new Promise(resolve => { window.navigationCancelled = resolve; });
+    command('PENDING_NAVIGATE');
+    await probeSignal('await-navigation');
+    command('CANCEL_NAVIGATE');
+    await cancelled;
+    check(mic.readyState === 'live', 'Mic stopped on cancelled navigation');
+    await proveAudio(audio);
+  } else if (mode === 'lifetime-utility') {
+    const ended = nextEvent(mic, 'ended');
+    await probeSignal('kill-audio');
+    await ended;
+    check(mic.readyState === 'ended', 'Mic did not end on utility loss');
+  }
+  if (mode === 'lifetime-cancel' || mode === 'lifetime-utility') {
+    check(camera.readyState === 'live', 'Camera track stopped unexpectedly');
+    const next = nextFrame();
+    command('RESUME_FRAMES');
+    const number = await next;
+    check(number === 6, `Expected fresh camera frame 6, got ${number}`);
+    frames.push(number);
+  }
+  camera.stop();
+  mic.stop();
+  check(camera.readyState === 'ended' && mic.readyState === 'ended', 'Track still live after stop');
+  await probeSignal('await-end');
+  if (mode === 'lifetime-stop-then-navigate') {
+    command('LIFETIME_NAVIGATE');
+    return new Promise(() => {});
+  }
+  return {frames, mic: mic.readyState, camera: camera.readyState};
+}
+
+async function capture() {
+  const stream = await media.getUserMedia({video: {
+    width: {exact: 160}, height: {exact: 96}, frameRate: {exact: 10},
+  }});
+  const [track] = stream.getVideoTracks();
+  const {deviceId, width, height, frameRate} = track.getSettings();
+  check(deviceId && width === 160 && height === 96 && frameRate === 10,
+        `Unexpected settings: ${JSON.stringify(track.getSettings())}`);
+  video.srcObject = stream;
+  const frames = [];
+  let pendingFrame = startCameraPlayback(video, nextFrame,
+                                         () => command('START_FRAMES'));
+  while (frames.at(-1) !== 5) {
+    const number = await pendingFrame;
+    if (number !== 5) pendingFrame = nextFrame();
+    if (number === frames.at(-1)) continue;
+    check(number === frames.length + 1, `Out-of-order frame ${number} after ${frames}`);
+    frames.push(number);
+  }
+  if (mode === 'stale') {
+    command('NAVIGATE');
+    return new Promise(() => {});
+  }
+  if (mode.startsWith('lifetime-')) return lifetime(track, frames);
+
+  const events = [];
+  track.addEventListener('mute', () => events.push('mute'));
+  track.addEventListener('unmute', () => events.push('unmute'));
+  const mute = nextEvent(track, 'mute');
+  command('MUTE');
+  await mute;
+  check(track.muted, 'Track not muted');
+  // Release the request to unmute only once the fixture has submitted a
+  // numbered frame while muted. Fail if that marker reaches the canvas.
+  const afterMute = nextFrame();
+  await new Promise(resolve => {
+    window.cameraMutedFrameSubmitted = resolve;
+    command('SUBMIT_MUTED');
+  });
+  // Leave a frame-free interval for Chromium's no-frame watchdog to run.
+  await pause(3000);
+  check(track.muted && events.join(',') === 'mute', `Mute did not hold: ${events}`);
+  const unmute = nextEvent(track, 'unmute');
+  command('UNMUTE');
+  await unmute;
+  check(!track.muted, 'Track not unmuted');
+  // At 10 fps the watchdog first samples after 10 s, then after 2.5 s.
+  await pause(13500);
+  check(!track.muted && events.join(',') === 'mute,unmute',
+        `Watchdog overrode the app's unmute: ${events}`);
+  // No new frame was offered to make onunmute fire. Now request the next.
+  command('RESUME_FRAMES');
+  const number = await afterMute;
+  check(number === 6, `Unexpected first frame after mute: ${number}`);
+  frames.push(number);
+  check(events.join(',') === 'mute,unmute', `Unexpected events: ${events}`);
+  track.stop();
+  check(track.readyState === 'ended', 'Track still live after stop');
+  return {frames, events};
+}
+
+async function denyDisplay() {
+  const request = () => media.getDisplayMedia({video: true, audio: false});
+  check(!navigator.userActivation.isActive, 'Unexpected transient activation');
+  let inactive;
+  try {
+    const stream = await request();
+    stream.getTracks().forEach(track => track.stop());
+    throw new Error('Display capture unexpectedly succeeded without activation');
+  } catch (error) {
+    // This step proves the unbound gate. The display implementation owns
+    // enforcing the activation check before that gate.
+    check(error.name === 'NotAllowedError' ||
+          (error.name === 'InvalidStateError' && /requires transient activation/.test(error.message)),
+          `Expected unbound or activation denial, got ${error}`);
+    inactive = error.name;
+  }
+  const activated = await new Promise((resolve, reject) => {
+    displayButton.addEventListener('click', async event => {
+      try {
+        check(event.isTrusted && navigator.userActivation.isActive, 'No trusted activation');
+        const stream = await request();
+        stream.getTracks().forEach(track => track.stop());
+        reject(new Error('Display capture unexpectedly succeeded with activation'));
+      } catch (error) {
+        if (error.name === 'NotAllowedError') resolve(error.name);
+        else reject(error);
+      }
+    }, {once: true});
+    // Wait for the already visible button to reach the compositor before
+    // sending input through the same path as the microphone proof.
+    requestAnimationFrame(() => requestAnimationFrame(() => command('DISPLAY_READY')));
+  });
+  return {inactive, activated, trusted: true};
+}
+
+async function run() {
+  check(isSecureContext && media, 'No secure-context mediaDevices');
+  switch (mode) {
+    case 'capture':
+    case 'stale':
+    case 'lifetime-stop':
+    case 'lifetime-navigate':
+    case 'lifetime-cancel':
+    case 'lifetime-utility':
+    case 'lifetime-stop-then-navigate':
+    case 'lifetime-close':
+    case 'lifetime-renderer-kill':
+      return capture();
+    case 'lifetime-after':
+      return {replaced: true};
+    case 'unbound': {
+      const devices = (await media.enumerateDevices()).filter(d => d.kind === 'videoinput');
+      check(devices.length === 0, `Unbound view enumerated ${devices.length} cameras`);
+      return {rejection: await rejectCapture({video: true}, ['NotFoundError', 'NotAllowedError'])};
+    }
+    case 'consent-denied':
+      return {rejection: await rejectCapture({video: true}, ['NotAllowedError'])};
+    case 'display-unbound':
+      return denyDisplay();
+    case 'unsupported-format': {
+      const unavailable = await rejectCapture({video: {
+        width: {exact: 1280}, height: {exact: 720},
+      }}, ['OverconstrainedError'], ['width', 'height']);
+      // A normal Chromium camera can satisfy these by resizing or dropping
+      // frames, but neither is a native format in this app's catalog.
+      const scaled = await rejectCapture({video: {
+        width: {exact: 80}, height: {exact: 48},
+      }}, ['OverconstrainedError'], ['width', 'height']);
+      const throttled = await rejectCapture({video: {
+        frameRate: {exact: 5},
+      }}, ['OverconstrainedError'], ['frameRate']);
+      return {unavailable, scaled, throttled};
+    }
+    case 'mixed':
+      return {rejection: await rejectCapture({video: true, audio: true}, ['NotFoundError', 'NotAllowedError'])};
+    case 'after-navigation':
+      return {rejection: await rejectCapture({video: true}, ['NotAllowedError'])};
+    default:
+      if (Object.hasOwn(contractCases, mode)) {
+        return contractCases[mode]({media, video, nextFrame, command,
+                                    settled: () => probeSignal('await-end'),
+                                    restarted: () => probeSignal('await-restart')});
+      }
+      throw new Error(`Unknown fixture mode ${mode}`);
+  }
+}
+
+addEventListener('load', async () => {
+  try {
+    command('RESULT PASS ' + JSON.stringify({mode, ...await run()}));
+  } catch (error) {
+    command('RESULT FAIL ' + JSON.stringify({mode, error: String(error)}));
+  }
+}, {once: true});
+</script>

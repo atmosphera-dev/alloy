@@ -1,0 +1,183 @@
+diff --git a/media/webrtc/audio_processor.cc b/media/webrtc/audio_processor.cc
+index bb04d93..23ac128 100644
+--- a/media/webrtc/audio_processor.cc
++++ b/media/webrtc/audio_processor.cc
+@@ -445,6 +445,22 @@ void AudioProcessor::OnPlayoutData(const AudioBus& audio_bus,
+   playout_fifo_.Push(audio_bus);
+ }
+ 
++void AudioProcessor::OnPlayoutDiscontinuity(bool restart) {
++  TRACE_EVENT1("audio", "AudioProcessor::OnPlayoutDiscontinuity", "restart",
++               restart);
++  if (!webrtc_audio_processing_) {
++    return;
++  }
++  unbuffered_playout_delay_ = base::TimeDelta();
++  if (playout_sample_rate_hz_) {
++    playout_fifo_.Reset(
++        webrtc::AudioProcessing::GetFrameSize(*playout_sample_rate_hz_));
++  }
++  if (restart) {
++    webrtc_audio_processing_->Initialize();
++  }
++}
++
+ void AudioProcessor::AnalyzePlayoutData(const AudioBus& audio_bus,
+                                         int frame_delay) {
+   DCHECK(webrtc_audio_processing_);
+diff --git a/media/webrtc/audio_processor.h b/media/webrtc/audio_processor.h
+index 3b84532..85fc4a9 100644
+--- a/media/webrtc/audio_processor.h
++++ b/media/webrtc/audio_processor.h
+@@ -129,6 +129,12 @@ class COMPONENT_EXPORT(MEDIA_WEBRTC) AudioProcessor {
+                      int sample_rate,
+                      base::TimeDelta audio_delay);
+ 
++  // Alloy: the playout audio has a gap or a new timeline; frames short of a
++  // processing frame are dropped. With |restart| (an output device change)
++  // the audio processing module also starts again, so the echo canceller's
++  // delay estimate and filter don't carry over. On the playout thread.
++  void OnPlayoutDiscontinuity(bool restart);
++
+   // Accessor to check if WebRTC audio processing is enabled or not.
+   bool has_webrtc_audio_processing() const {
+     DCHECK_CALLED_ON_VALID_SEQUENCE(owning_sequence_);
+diff --git a/services/audio/audio_processor_handler.cc b/services/audio/audio_processor_handler.cc
+index f1ccc0b..a2d5e54 100644
+--- a/services/audio/audio_processor_handler.cc
++++ b/services/audio/audio_processor_handler.cc
+@@ -180,6 +180,12 @@ void AudioProcessorHandler::OnPlayoutData(const media::AudioBus& audio_bus,
+   audio_processor_->OnPlayoutData(audio_bus, sample_rate, delay);
+ }
+ 
++void AudioProcessorHandler::OnPlayoutDiscontinuity(bool restart) {
++  TRACE_EVENT2("audio", "AudioProcessorHandler::OnPlayoutDiscontinuity",
++               " this ", static_cast<void*>(this), "restart", restart);
++  audio_processor_->OnPlayoutDiscontinuity(restart);
++}
++
+ void AudioProcessorHandler::OnReferenceStreamError() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(owning_sequence_);
+   reference_stream_error_callback_.Run();
+diff --git a/services/audio/audio_processor_handler.h b/services/audio/audio_processor_handler.h
+index 067fbd2..a36156a 100644
+--- a/services/audio/audio_processor_handler.h
++++ b/services/audio/audio_processor_handler.h
+@@ -180,6 +180,8 @@ class AudioProcessorHandler final : public ReferenceOutput::Listener,
+                      base::TimeDelta delay) final;
+   // Called on `owning_sequence_`.
+   void OnReferenceStreamError() final;
++  // Called on the playout thread.
++  void OnPlayoutDiscontinuity(bool restart) final;
+ 
+   // mojom::AudioProcessorControls implementation.
+   void GetStats(GetStatsCallback callback) final;
+diff --git a/services/audio/public/mojom/audio_service.mojom b/services/audio/public/mojom/audio_service.mojom
+index 2fbae80..10880c3 100644
+--- a/services/audio/public/mojom/audio_service.mojom
++++ b/services/audio/public/mojom/audio_service.mojom
+@@ -78,6 +78,12 @@ interface AudioService {
+   [EnableIf=alloy_capture, AllowedContext=sandbox.mojom.Context.kBrowser]
+   RevokeAlloyPlayoutReference(mojo_base.mojom.UnguessableToken reference);
+ 
++  // In order with the packets: a discontinuity before the next packet, or
++  // with |restart| the app's Reset() (an output device change).
++  [EnableIf=alloy_capture, AllowedContext=sandbox.mojom.Context.kBrowser]
++  MarkAlloyPlayoutReference(mojo_base.mojom.UnguessableToken reference,
++                            bool restart);
++
+   // A registered input's echo reference: the app's, or Chromium's native
+   // render reference when null.
+   [EnableIf=alloy_capture, AllowedContext=sandbox.mojom.Context.kBrowser]
+diff --git a/services/audio/reference_output.h b/services/audio/reference_output.h
+index 92ffaef..4312603 100644
+--- a/services/audio/reference_output.h
++++ b/services/audio/reference_output.h
+@@ -27,6 +27,11 @@ class ReferenceOutput {
+     // sequence as StartListening.
+     virtual void OnReferenceStreamError() = 0;
+ 
++    // Alloy: the reference has a gap or starts a new timeline before the
++    // next OnPlayoutData; with |restart| the output device changed and the
++    // echo canceller starts again. Called like OnPlayoutData.
++    virtual void OnPlayoutDiscontinuity(bool restart) {}
++
+    protected:
+     virtual ~Listener() = default;
+   };
+diff --git a/services/audio/service.cc b/services/audio/service.cc
+index 1cd942a..93786fe 100644
+--- a/services/audio/service.cc
++++ b/services/audio/service.cc
+@@ -214,6 +214,16 @@ void Service::RevokeAlloyPlayoutReference(
+   }
+ }
+ 
++void Service::MarkAlloyPlayoutReference(
++    const base::UnguessableToken& reference,
++    bool restart) {
++  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
++  if (auto* sources =
++          audio_manager_accessor_->GetAudioManager()->GetAlloyCaptureSources()) {
++    sources->MarkReference(reference.ToString(), restart);
++  }
++}
++
+ void Service::SetAlloyInputReference(
+     const base::UnguessableToken& endpoint,
+     const std::optional<base::UnguessableToken>& reference) {
+diff --git a/services/audio/service.h b/services/audio/service.h
+index 38fc032..e71bc29 100644
+--- a/services/audio/service.h
++++ b/services/audio/service.h
+@@ -118,6 +118,8 @@ class Service final : public mojom::AudioService {
+       PushAlloyPlayoutReferenceCallback callback) override;
+   void RevokeAlloyPlayoutReference(
+       const base::UnguessableToken& reference) override;
++  void MarkAlloyPlayoutReference(const base::UnguessableToken& reference,
++                                 bool restart) override;
+   void SetAlloyInputReference(
+       const base::UnguessableToken& endpoint,
+       const std::optional<base::UnguessableToken>& reference) override;
+diff --git a/services/audio/stream_factory.cc b/services/audio/stream_factory.cc
+index 847828b..8a16655 100644
+--- a/services/audio/stream_factory.cc
++++ b/services/audio/stream_factory.cc
+@@ -63,12 +63,18 @@ class AlloyReferenceSignalProvider final : public ReferenceSignalProvider {
+     listener_ = listener;
+     device_id_ = device_id;
+     outcome_ = ReferenceOpenOutcome::SUCCESS;
+-    const bool started = echo_.Start(base::BindRepeating(
+-        [](ReferenceOutput::Listener* listener, const media::AudioBus& bus,
+-           int sample_rate, base::TimeDelta delay) {
+-          listener->OnPlayoutData(bus, sample_rate, delay);
+-        },
+-        base::Unretained(listener)));
++    const bool started = echo_.Start(
++        {base::BindRepeating(
++             [](ReferenceOutput::Listener* listener, const media::AudioBus& bus,
++                int sample_rate, base::TimeDelta delay) {
++               listener->OnPlayoutData(bus, sample_rate, delay);
++             },
++             base::Unretained(listener)),
++         base::BindRepeating(
++             [](ReferenceOutput::Listener* listener, bool restart) {
++               listener->OnPlayoutDiscontinuity(restart);
++             },
++             base::Unretained(listener))});
+     return started ? ReferenceOpenOutcome::SUCCESS : outcome_;
+   }
+ 
+diff --git a/services/audio/test/fake_audio_service.h b/services/audio/test/fake_audio_service.h
+index 60bb72b..7670058 100644
+--- a/services/audio/test/fake_audio_service.h
++++ b/services/audio/test/fake_audio_service.h
+@@ -56,6 +56,8 @@ class FakeAudioService : public mojom::AudioService {
+   }
+   void RevokeAlloyPlayoutReference(
+       const base::UnguessableToken& reference) override {}
++  void MarkAlloyPlayoutReference(const base::UnguessableToken& reference,
++                                 bool restart) override {}
+   void SetAlloyInputReference(
+       const base::UnguessableToken& endpoint,
+       const std::optional<base::UnguessableToken>& reference) override {}

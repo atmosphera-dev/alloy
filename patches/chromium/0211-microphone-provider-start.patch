@@ -1,0 +1,117 @@
+diff --git a/content/browser/renderer_host/media/media_stream_ui_proxy.cc b/content/browser/renderer_host/media/media_stream_ui_proxy.cc
+index 1b4dbcf..8333397 100644
+--- a/content/browser/renderer_host/media/media_stream_ui_proxy.cc
++++ b/content/browser/renderer_host/media/media_stream_ui_proxy.cc
+@@ -86,11 +86,10 @@ class MediaStreamUIProxy::Core {
+   void ProcessAlloyMicrophoneResponse(
+       std::unique_ptr<MediaStreamRequest> request,
+       std::shared_ptr<const AlloyMicrophoneAdmission> admission,
+-      std::string device_id,
+-      std::string label,
+-      alloy::capture::MicrophoneBroker::Result result,
+-      base::UnguessableToken endpoint,
+-      alloy::capture::CaptureRelease release);
++      std::vector<alloy::capture::MicrophoneBroker::Entry> catalog,
++      base::expected<base::UnguessableToken, alloy::capture::CaptureStartFailure>
++          endpoint,
++      std::string device_id);
+   void RecordAlloyStop(
+       blink::mojom::MediaStreamType type,
+       blink::mojom::AlloyCaptureStopReason reason,
+@@ -417,56 +416,67 @@ void MediaStreamUIProxy::Core::RequestAlloyMicrophoneAccess(
+     return;
+   }
+ 
++  // The page's devices that are in the catalog, in its order; otherwise the
++  // default (the first entry).
+   auto catalog = admission->Catalog();
+-  auto entry = catalog.begin();
+-  if (!request->requested_audio_device_ids.empty()) {
+-    entry = catalog.end();
+-    for (const auto& id : request->requested_audio_device_ids) {
+-      entry = std::ranges::find(catalog, id,
+-                                &alloy::capture::MicrophoneBroker::Entry::id);
+-      if (entry != catalog.end()) {
+-        break;
+-      }
++  std::vector<std::string> candidates;
++  for (const auto& id : request->requested_audio_device_ids) {
++    if (std::ranges::contains(catalog, id,
++                              &alloy::capture::MicrophoneBroker::Entry::id)) {
++      candidates.push_back(id);
+     }
+   }
+-  if (entry == catalog.end()) {
++  if (request->requested_audio_device_ids.empty() && !catalog.empty()) {
++    candidates.push_back(catalog.front().id);
++  }
++  if (candidates.empty()) {
+     ProcessAccessRequestResponse(request->render_process_id,
+         request->render_frame_id, request->url_origin,
+         blink::mojom::StreamDevicesSet(), Result::NO_HARDWARE, nullptr);
+     return;
+   }
+ 
+-  admission->Request(entry->id, base::BindOnce(
+-      &Core::ProcessAlloyMicrophoneResponse, weak_this_, std::move(request),
+-      admission, entry->id, entry->label));
++  // The scoped release covers the pending request and start as well as a
++  // live endpoint. It's owned by this UI Core even when IO cancels.
++  const auto& request_ref = *request;
++  release_alloy_microphone_ = admission->Request(
++      request_ref, std::move(candidates),
++      base::BindOnce(&Core::ProcessAlloyMicrophoneResponse, weak_this_,
++                     std::move(request), admission, std::move(catalog)));
+ }
+ 
+ void MediaStreamUIProxy::Core::ProcessAlloyMicrophoneResponse(
+     std::unique_ptr<MediaStreamRequest> request,
+     std::shared_ptr<const AlloyMicrophoneAdmission> admission,
+-    std::string device_id,
+-    std::string label,
+-    alloy::capture::MicrophoneBroker::Result result,
+-    base::UnguessableToken endpoint,
+-    alloy::capture::CaptureRelease release) {
++    std::vector<alloy::capture::MicrophoneBroker::Entry> catalog,
++    base::expected<base::UnguessableToken, alloy::capture::CaptureStartFailure>
++        endpoint,
++    std::string device_id) {
+   using Result = blink::mojom::MediaStreamRequestResult;
+-  using Broker = alloy::capture::MicrophoneBroker;
+   CHECK_CURRENTLY_ON(BrowserThread::UI);
++  auto* frame = admission->GetLiveFrame();
+   blink::mojom::StreamDevicesSet devices;
+   Result status = Result::PERMISSION_DENIED;
+-  if (result == Broker::Result::kAllowed && admission->GetLiveFrame()) {
+-    auto stream = blink::mojom::StreamDevices::New();
+-    stream->audio_device.emplace(blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE,
+-                                 device_id, label);
+-    devices.stream_devices.push_back(std::move(stream));
+-    release_alloy_microphone_ = std::move(release);
+-    status = Result::OK;
+-  } else {
+-    endpoint = {};
++  base::UnguessableToken microphone_endpoint;
++  if (frame && frame->GetLastCommittedOrigin() == request->url_origin) {
++    const auto entry = std::ranges::find(
++        catalog, device_id, &alloy::capture::MicrophoneBroker::Entry::id);
++    if (endpoint.has_value() && entry != catalog.end()) {
++      auto stream = blink::mojom::StreamDevices::New();
++      stream->audio_device.emplace(
++          blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE, entry->id,
++          entry->label);
++      devices.stream_devices.push_back(std::move(stream));
++      microphone_endpoint = *endpoint;
++      status = Result::OK;
++    } else if (!endpoint.has_value()) {
++      // The app's start failure, as the page's error (v3 section 4, row 2).
++      status = AlloyStartFailureResult(endpoint.error());
++    }
+   }
+   ProcessAccessRequestResponseWithEndpoint(
+       request->render_process_id, request->render_frame_id, request->url_origin,
+-      devices, status, nullptr, endpoint);
++      devices, status, nullptr, microphone_endpoint);
+ }
+ #endif
+ 

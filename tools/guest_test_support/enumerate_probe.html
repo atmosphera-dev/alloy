@@ -1,0 +1,343 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>alloy-enum-probe</title>
+<body>
+<script>
+const params = new URLSearchParams(location.search);
+const mode = params.get('mode') || 'granted';
+const phase = params.get('phase') || 'initial';
+
+async function report(result) {
+  const payload = JSON.stringify(result);
+  try {
+    await fetch('/result', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload,
+    });
+  } catch (_) {}
+  console.log('ALLOY_ENUM_RESULT ' + payload);
+  document.title = 'ALLOY_ENUM_DONE';
+}
+
+async function listInputs() {
+  const all = await navigator.mediaDevices.enumerateDevices();
+  const mapDev = (d) => ({
+    kind: d.kind,
+    deviceId: d.deviceId,
+    label: d.label,
+    groupId: d.groupId,
+  });
+  return {
+    audio: all.filter((d) => d.kind === 'audioinput').map(mapDev),
+    video: all.filter((d) => d.kind === 'videoinput').map(mapDev),
+    outputCount: all.filter((d) => d.kind === 'audiooutput').length,
+  };
+}
+
+// Compact snapshot for mutation steps so document.title stays well under 4096 chars
+// while preserving full salt/distinctness checks.
+function compact(snap) {
+  const slim = (arr) => arr.map((d) => ({
+    label: d.label,
+    deviceId: d.deviceId.slice(0, 16),
+    groupId: d.groupId.slice(0, 16),
+  }));
+  return { audio: slim(snap.audio), video: slim(snap.video) };
+}
+
+function byLabel(arr, label) {
+  return arr.find((d) => d.label === label) || null;
+}
+
+let eventCount = 0;
+let waiters = [];
+navigator.mediaDevices.addEventListener('devicechange', () => {
+  eventCount += 1;
+  const current = waiters;
+  waiters = [];
+  for (const resolve of current) resolve(eventCount);
+});
+
+function waitForEvent(targetCount, timeoutMs = 15000) {
+  if (eventCount >= targetCount) return Promise.resolve(eventCount);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`devicechange timeout waiting for ${targetCount}, got ${eventCount}`));
+    }, timeoutMs);
+    const check = () => {
+      if (eventCount >= targetCount) {
+        clearTimeout(timer);
+        resolve(eventCount);
+      } else {
+        waiters.push(check);
+      }
+    };
+    waiters.push(check);
+  });
+}
+
+async function action(name) {
+  const res = await fetch(`/action?name=${encodeURIComponent(name)}`, { cache: 'no-store' });
+  if (!res.ok) throw new Error(`action ${name} failed: ${res.status}`);
+  return res.text();
+}
+
+async function saveStash(obj) {
+  const res = await fetch('/stash', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(obj),
+  });
+  if (!res.ok) throw new Error(`stash save failed: ${res.status}`);
+}
+
+async function loadStash() {
+  const res = await fetch('/stash', { cache: 'no-store' });
+  if (!res.ok) throw new Error(`stash load failed: ${res.status}`);
+  return res.json();
+}
+
+async function waitUntil(pred, desc, maxAttempts = 200) {
+  for (let i = 0; i < maxAttempts; ++i) {
+    const snap = await listInputs();
+    if (pred(snap)) return snap;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`waitUntil timeout: ${desc}`);
+}
+
+async function settleRoundTrips() {
+  await listInputs();
+  await listInputs();
+}
+
+async function runUnbound() {
+  const snap = await listInputs();
+  report({ mode, ok: true, snap, eventCount });
+}
+
+async function runUngranted() {
+  const before = await waitUntil(
+    (s) => s.audio.length === 1 && s.video.length === 1,
+    'initial ungranted blanks',
+  );
+  await settleRoundTrips();
+  await action('ungranted_mutate_and_clear');
+  const cleared = await waitUntil((s) => s.audio.length === 0, 'ungranted audio cleared');
+  await settleRoundTrips();
+  const eventsAfterClear = eventCount;
+  await action('restore_base');
+  const restored = await waitUntil(
+    (s) => s.audio.length === 1 && s.video.length === 1,
+    'ungranted restored blanks',
+  );
+  await settleRoundTrips();
+  report({
+    mode,
+    ok: true,
+    before,
+    cleared,
+    eventsAfterClear,
+    restored,
+    eventCount,
+  });
+}
+
+async function runGranted() {
+  console.log('ALLOY_ENUM_START granted');
+  const beforeGrant = await waitUntil(
+    (s) => s.audio.length === 1 && s.video.length === 1,
+    'pre-grant blanks',
+  );
+  await settleRoundTrips();
+
+  // Unconstrained getUserMedia must select the first catalog entry (default) for each kind.
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+  const defaultLabels = {
+    audio: stream.getAudioTracks()[0].label,
+    video: stream.getVideoTracks()[0].label,
+  };
+  for (const t of stream.getTracks()) t.stop();
+
+  const afterGrant = await waitUntil(
+    (s) => s.audio.length === 2 && s.video.length === 2,
+    'post-grant full catalog',
+  );
+
+  // Verify salted deviceId round-trips back through exact getUserMedia.
+  const mic1 = byLabel(afterGrant.audio, 'Alloy Mic One');
+  const cam1 = byLabel(afterGrant.video, 'Alloy Cam One');
+  const exactStream = await navigator.mediaDevices.getUserMedia({
+    audio: { deviceId: { exact: mic1.deviceId } },
+    video: { deviceId: { exact: cam1.deviceId } },
+  });
+  const exactLabels = {
+    audio: exactStream.getAudioTracks()[0].label,
+    video: exactStream.getVideoTracks()[0].label,
+  };
+  for (const t of exactStream.getTracks()) t.stop();
+
+  // Step 1: identical mic + format-only cam + add mic-3 -> must yield exactly 1 event.
+  let p = waitForEvent(1);
+  await action('noop_then_add_mic');
+  await p;
+  const afterAddMicFull = await listInputs();
+  const eventsAfterAddMic = eventCount;
+
+  // Step 2: rename mic-2 -> event 2, full 64-char deviceId must stay identical.
+  p = waitForEvent(2);
+  await action('rename_mic');
+  await p;
+  const afterRenameMicFull = await listInputs();
+  const eventsAfterRenameMic = eventCount;
+  const mic2Old = byLabel(afterAddMicFull.audio, 'Alloy Mic Two');
+  const mic2New = byLabel(afterRenameMicFull.audio, 'Alloy Mic Two Renamed');
+  const mic2FullIdStable = !!(mic2Old && mic2New && mic2Old.deviceId === mic2New.deviceId);
+
+  // Step 3: remove mic-3 -> event 3.
+  p = waitForEvent(3);
+  await action('remove_mic');
+  await p;
+  const afterRemoveMicFull = await listInputs();
+  const eventsAfterRemoveMic = eventCount;
+
+  // Step 4: add cam-3 -> event 4.
+  p = waitForEvent(4);
+  await action('add_cam');
+  await p;
+  const afterAddCamFull = await listInputs();
+  const eventsAfterAddCam = eventCount;
+
+  // Step 5: rename cam-2 -> event 5, full 64-char deviceId must stay identical.
+  p = waitForEvent(5);
+  await action('rename_cam');
+  await p;
+  const afterRenameCamFull = await listInputs();
+  const eventsAfterRenameCam = eventCount;
+  const cam2Old = byLabel(afterAddCamFull.video, 'Alloy Cam Two');
+  const cam2New = byLabel(afterRenameCamFull.video, 'Alloy Cam Two Renamed');
+  const cam2FullIdStable = !!(cam2Old && cam2New && cam2Old.deviceId === cam2New.deviceId);
+
+  // Step 6: remove cam-3 -> event 6.
+  p = waitForEvent(6);
+  await action('remove_cam');
+  await p;
+  const afterRemoveCamFull = await listInputs();
+  const eventsAfterRemoveCam = eventCount;
+
+  // Step 7: identical mic + format-only cam -> zero additional events.
+  await action('noop_after');
+  await settleRoundTrips();
+  const afterNoopFull = await listInputs();
+  const eventsAfterNoop = eventCount;
+
+  report({
+    mode,
+    ok: true,
+    beforeGrant,
+    defaultLabels,
+    afterGrant,
+    exactLabels,
+    mic2FullIdStable,
+    cam2FullIdStable,
+    afterAddMic: compact(afterAddMicFull),
+    eventsAfterAddMic,
+    afterRenameMic: compact(afterRenameMicFull),
+    eventsAfterRenameMic,
+    afterRemoveMic: compact(afterRemoveMicFull),
+    eventsAfterRemoveMic,
+    afterAddCam: compact(afterAddCamFull),
+    eventsAfterAddCam,
+    afterRenameCam: compact(afterRenameCamFull),
+    eventsAfterRenameCam,
+    afterRemoveCam: compact(afterRemoveCamFull),
+    eventsAfterRemoveCam,
+    afterNoop: compact(afterNoopFull),
+    eventsAfterNoop,
+    eventCount,
+  });
+}
+
+async function runRevoke() {
+  if (phase === 'initial') {
+    const beforeGrant = await waitUntil(
+      (s) => s.audio.length === 1 && s.video.length === 1,
+      'revoke pre-grant blanks',
+    );
+    await settleRoundTrips();
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+    for (const t of stream.getTracks()) t.stop();
+    const whileGranted = await waitUntil(
+      (s) => s.audio.length === 2 && s.video.length === 2,
+      'revoke granted catalog',
+    );
+    await action('revoke_grants');
+    const afterRevoke = await waitUntil(
+      (s) => s.audio.length === 1 && s.audio[0].deviceId === '' &&
+             s.video.length === 1 && s.video[0].deviceId === '',
+      'after revoke blanks',
+    );
+    await settleRoundTrips();
+    const eventsBeforePostRevokeMutate = eventCount;
+    await action('post_revoke_mutate_and_clear');
+    const clearedAfterRevoke = await waitUntil(
+      (s) => s.audio.length === 0,
+      'post-revoke audio cleared',
+    );
+    await settleRoundTrips();
+    const eventsAfterRevokeMutate = eventCount;
+    await action('restore_base');
+    const restoredBeforeNav = await waitUntil(
+      (s) => s.audio.length === 1 && s.video.length === 1,
+      'restored before nav',
+    );
+    await saveStash({
+      beforeGrant,
+      whileGranted: compact(whileGranted),
+      afterRevoke,
+      eventsBeforePostRevokeMutate,
+      clearedAfterRevoke,
+      eventsAfterRevokeMutate,
+      restoredBeforeNav,
+    });
+    location.href = `${location.pathname}?mode=revoke&phase=after_nav`;
+    return;
+  }
+
+  // phase === 'after_nav'
+  const pre = await loadStash();
+  const afterNav = await waitUntil(
+    (s) => s.audio.length === 1 && s.video.length === 1,
+    'after nav blanks',
+  );
+  await settleRoundTrips();
+  await action('post_nav_mutate_and_clear');
+  const clearedAfterNav = await waitUntil(
+    (s) => s.audio.length === 0,
+    'after nav audio cleared',
+  );
+  await settleRoundTrips();
+  report({
+    mode,
+    ok: true,
+    pre,
+    afterNav,
+    clearedAfterNav,
+    eventsAfterNav: eventCount,
+  });
+}
+
+(async () => {
+  try {
+    if (mode === 'unbound') await runUnbound();
+    else if (mode === 'ungranted') await runUngranted();
+    else if (mode === 'granted') await runGranted();
+    else if (mode === 'revoke') await runRevoke();
+    else throw new Error(`unknown mode: ${mode}`);
+  } catch (err) {
+    report({ mode, phase, ok: false, error: String(err && err.stack || err) });
+  }
+})();
+</script>
+</body>

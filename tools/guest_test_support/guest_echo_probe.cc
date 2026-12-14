@@ -1,0 +1,204 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+//
+// The phase 2C echo proof in a guest view: binds EchoCapture with
+// AlloyCaptureBindGuestView ("bind <delay_ms>,<reference>,<event>") and
+// navigates to echo_probe.html, which reports in the title.
+#include <poll.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <iostream>
+#include <mutex>
+#include <sstream>
+#include <string>
+
+#include "include/alloy/alloy_guest_session.h"
+#include "include/alloy/alloy_guest_stream.h"
+#include "include/cef_app.h"
+#include "include/cef_parser.h"
+#include "echo_fixture.h"
+
+namespace {
+void Print(const char* event, uint64_t document = 0, const CefString& value = {}) {
+  auto result = CefDictionaryValue::Create();
+  result->SetString("event", event);
+  result->SetString("document", std::to_string(document));
+  result->SetString("value", value);
+  auto json = CefValue::Create();
+  json->SetDictionary(result);
+  alloy_fixture::WriteLine("MIC_EVENT " +
+                           CefWriteJSON(json, JSON_WRITER_DEFAULT).ToString());
+}
+
+class Probe final : public AlloyGuestSessionHandler,
+                    public AlloyGuestViewHandler,
+                    public AlloyGuestStreamHandler {
+ public:
+  bool Start() {
+    auto settings = AlloyCreateGuestSettings("memory", "keep", "unavailable", true, "");
+    session_ = AlloyStartGuestSession(settings, this);
+    return !!session_;
+  }
+
+  void OnPrepared(CefRefPtr<AlloyGuestSession> session,
+                  CefRefPtr<AlloyGuestProtection> protection,
+                  CefRefPtr<AlloyGuestCapabilities>) override {
+    Print("filesystem", 0, protection->GetFilesystem());
+    Print("sandbox", 0, protection->GetSandbox());
+    Print("scratch", 0, protection->GetScratchBacking());
+    if (protection->GetFilesystem() != "unavailable" || !session->Accept()) {
+      Print("error", 0, "PREPARED admission");
+      session->Close();
+    }
+  }
+  void OnStateChanged(CefRefPtr<AlloyGuestSession> session,
+                      const CefString& state) override {
+    Print("state", 0, state);
+    if (state == "ACTIVE" && !session->CreateView(640, 480, this)) {
+      Print("error", 0, "CreateView");
+    }
+  }
+  void OnClosed(CefRefPtr<AlloyGuestSession>, const CefString& reason) override {
+    Print("closed", 0, reason);
+    closed_ = true;
+  }
+  void OnReady(CefRefPtr<AlloyGuestView> view) override {
+    {
+      std::lock_guard lock(mutex_);
+      view_ = std::move(view);
+    }
+    Print("ready");
+  }
+  void OnTitleChanged(CefRefPtr<AlloyGuestView>, uint64_t document,
+                      const CefString& title) override {
+    Print("title", document, title);
+  }
+  void OnNavigationComplete(CefRefPtr<AlloyGuestView>, uint64_t,
+                            uint64_t document, int status) override {
+    Print("load", document, std::to_string(status));
+  }
+  void OnClosed(CefRefPtr<AlloyGuestView>, const CefString& reason) override {
+    Print("view-closed", 0, reason);
+  }
+
+  void OnConfigured(uint64_t generation, int, int, double) override {
+    Print("configured", 0, std::to_string(generation));
+  }
+  void OnFrame(CefRefPtr<AlloyGuestFrame> frame) override {
+    if (frame->GetSurface() == 0 && frame->GetDocumentId() != frame_document_) {
+      frame_document_ = frame->GetDocumentId();
+      Print("frame", frame_document_, std::to_string(frame->GetGeneration()));
+    }
+  }
+  void OnInteraction(CefRefPtr<AlloyGuestInteraction> receipt) override {
+    Print("interaction", receipt->GetDocumentId(), receipt->GetOutcome());
+  }
+  void OnPopup(bool, const CefRect&, uint64_t) override {}
+  void OnWindowOpen(CefRefPtr<AlloyGuestPopup> popup, const CefString&,
+                    const CefString&, int, bool, const CefRect&) override { popup->Deny(); }
+  void OnWindowRetired(uint64_t, const CefString&) override {}
+  void OnCursor(int, CefRefPtr<CefBinaryValue>, int, int, int, int, double, uint64_t) override {}
+  void OnImeBounds(const CefRange&, const std::vector<CefRect>&, uint64_t) override {}
+  void OnUnavailable() override { Print("error", 0, "stream unavailable"); }
+  void OnClosed() override { Print("stream-closed"); }
+
+  void Command(const std::string& line) {
+    std::istringstream input(line);
+    std::string op;
+    input >> op;
+    CefRefPtr<AlloyGuestView> view;
+    {
+      std::lock_guard lock(mutex_);
+      view = view_;
+    }
+    if (op == "close") {
+      session_->Close();
+    } else if (!view) {
+      Print("error", 0, "view unavailable");
+    } else if (op == "close-view") {
+      view->Close();
+    } else if (op == "navigate") {
+      std::string url;
+      input >> url;
+      if (!view->Navigate(url)) Print("error", 0, "Navigate");
+    } else if (op == "bind") {
+      std::string spec;
+      input >> spec;
+      std::istringstream fields(spec);
+      std::string delay, reference, event;
+      std::getline(fields, delay, ',');
+      std::getline(fields, reference, ',');
+      std::getline(fields, event, ',');
+      alloy_fixture::EchoOptions options{.delay_ms = std::stoi(delay),
+                                         .reference = reference,
+                                         .event = event};
+      // The view-close case: the app closes the view mid-capture, from the
+      // probe's thread (the runner answers with "close-view").
+      options.close_view = [] { Print("close-request"); };
+      auto fixture = CefRefPtr<alloy_fixture::EchoCapture>(
+          new alloy_fixture::EchoCapture(std::move(options)));
+      const bool ok = fixture->Attach(AlloyCaptureBindGuestView(view, fixture));
+      {
+        std::lock_guard lock(mutex_);
+        fixture_ = fixture;
+      }
+      Print("bound", 0, ok ? "ok" : "failed");
+    }
+  }
+
+  bool closed() const { return closed_; }
+  CefRefPtr<alloy_fixture::EchoCapture> fixture() {
+    std::lock_guard lock(mutex_);
+    return fixture_;
+  }
+
+ private:
+  std::mutex mutex_;
+  CefRefPtr<AlloyGuestSession> session_;
+  CefRefPtr<AlloyGuestView> view_;
+  CefRefPtr<alloy_fixture::EchoCapture> fixture_;
+  std::atomic<bool> closed_{false};
+  uint64_t frame_document_ = 0;  // Stream callback sequence only.
+  IMPLEMENT_REFCOUNTING(Probe);
+};
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  CefMainArgs args(argc, argv);
+  if (int result = CefExecuteProcess(args, nullptr, nullptr); result >= 0) return result;
+  CefSettings settings;
+  settings.windowless_rendering_enabled = true;
+  if (!CefInitialize(args, settings, nullptr, nullptr)) return 1;
+  CefRefPtr<Probe> probe = new Probe;
+  if (!probe->Start()) return 2;
+  std::string input;
+  bool eof = false;
+  while (!probe->closed()) {
+    CefDoMessageLoopWork();
+    pollfd fd{STDIN_FILENO, POLLIN, 0};
+    if (!eof && poll(&fd, 1, 2) > 0) {
+      char buffer[4096];
+      ssize_t size = read(STDIN_FILENO, buffer, sizeof(buffer));
+      if (size <= 0) {
+        eof = true;
+        probe->Command("close");
+      } else {
+        input.append(buffer, size);
+        for (auto newline = input.find('\n'); newline != std::string::npos;
+             newline = input.find('\n')) {
+          const auto command = input.substr(0, newline);
+          probe->Command(command);
+          input.erase(0, newline + 1);
+        }
+      }
+    } else if (eof) {
+      poll(nullptr, 0, 2);
+    }
+  }
+  CefDoMessageLoopWork();
+  probe = nullptr;
+  CefShutdown();
+  return 0;
+}

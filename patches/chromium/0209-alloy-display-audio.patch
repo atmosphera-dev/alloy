@@ -1,0 +1,218 @@
+diff --git a/content/browser/renderer_host/media/media_stream_manager.cc b/content/browser/renderer_host/media/media_stream_manager.cc
+index 6c25074..4e54f84 100644
+--- a/content/browser/renderer_host/media/media_stream_manager.cc
++++ b/content/browser/renderer_host/media/media_stream_manager.cc
+@@ -1986,7 +1986,9 @@ void MediaStreamManager::StopStreamDevice(
+                (device->type == MediaStreamType::DEVICE_VIDEO_CAPTURE &&
+                 !request->ui_proxy->alloy_camera_endpoint().is_empty()) ||
+                (IsAlloyDisplayVideoType(device->type) &&
+-                !request->ui_proxy->alloy_display_endpoint().is_empty()))) {
++                !request->ui_proxy->alloy_display_endpoint().is_empty()) ||
++               (device->type == MediaStreamType::DISPLAY_AUDIO_CAPTURE &&
++                !request->ui_proxy->alloy_display_audio_endpoint().is_empty()))) {
+             // Post the reason for this exact session before stopping the
+             // device or releasing its UI request. StopDevice may close video
+             // transport, so run it only after Core has handled the reason.
+@@ -3941,12 +3943,17 @@ void MediaStreamManager::HandleAccessRequestResponse(
+           request->ui_proxy && IsAlloyDisplayVideoType(device.type)
+               ? request->ui_proxy->alloy_display_endpoint()
+               : base::UnguessableToken();
++      const base::UnguessableToken display_audio_endpoint =
++          request->ui_proxy && device.type == MediaStreamType::DISPLAY_AUDIO_CAPTURE
++              ? request->ui_proxy->alloy_display_audio_endpoint()
++              : base::UnguessableToken();
+ #else
+       const base::UnguessableToken camera_endpoint;
+       const base::UnguessableToken display_endpoint;
++      const base::UnguessableToken display_audio_endpoint;
+ #endif
+       if (endpoint.is_empty() && camera_endpoint.is_empty() &&
+-          display_endpoint.is_empty() &&
++          display_endpoint.is_empty() && display_audio_endpoint.is_empty() &&
+           request->request_type() == blink::MEDIA_GENERATE_STREAM) {
+         MediaRequestState state;
+         if (FindExistingRequestedDevice(*request, device, &device, &state)) {
+@@ -3979,6 +3986,12 @@ void MediaStreamManager::HandleAccessRequestResponse(
+         auto opened_device = device;
+         opened_device.id = AlloyDisplayEndpointId(display_endpoint);
+         device.set_session_id(video_capture_manager_->Open(opened_device));
++      } else if (!display_audio_endpoint.is_empty()) {
++        // The app's display PCM enters through the same AudioService ingress
++        // as the microphone, never a loopback or desktop audio source.
++        auto opened_device = device;
++        opened_device.id = display_audio_endpoint.ToString();
++        device.set_session_id(audio_input_device_manager_->Open(opened_device));
+ #endif
+       } else {
+         device.set_session_id(GetDeviceManager(device.type)->Open(device));
+diff --git a/content/browser/renderer_host/media/media_stream_ui_proxy.cc b/content/browser/renderer_host/media/media_stream_ui_proxy.cc
+index a8a2a35..1b4dbcf 100644
+--- a/content/browser/renderer_host/media/media_stream_ui_proxy.cc
++++ b/content/browser/renderer_host/media/media_stream_ui_proxy.cc
+@@ -147,7 +147,8 @@ class MediaStreamUIProxy::Core {
+       std::unique_ptr<MediaStreamUI> stream_ui,
+       base::UnguessableToken alloy_microphone_endpoint,
+       base::UnguessableToken alloy_camera_endpoint = {},
+-      base::UnguessableToken alloy_display_endpoint = {});
++      base::UnguessableToken alloy_display_endpoint = {},
++      base::UnguessableToken alloy_display_audio_endpoint = {});
+ 
+   base::WeakPtr<Core> GetWeakPtr() {
+     CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M155);
+@@ -166,6 +167,7 @@ class MediaStreamUIProxy::Core {
+   alloy::capture::CaptureRelease release_alloy_microphone_;
+   alloy::capture::CaptureRelease release_alloy_camera_;
+   alloy::capture::CaptureRelease release_alloy_display_;
++  alloy::capture::CaptureRelease release_alloy_display_audio_;
+ #endif
+   friend class FakeMediaStreamUIProxy;
+   void ProcessStopRequestFromUI();
+@@ -258,6 +260,8 @@ void MediaStreamUIProxy::Core::RecordAlloyStop(
+           ? release_alloy_microphone_
+           : IsAlloyDisplayVideoType(type)
+                 ? release_alloy_display_
++          : type == blink::mojom::MediaStreamType::DISPLAY_AUDIO_CAPTURE
++                ? release_alloy_display_audio_
+                 : release_alloy_camera_;
+   release.RunAndReset(capture_reason);
+   if (ack) {
+@@ -368,6 +372,7 @@ void MediaStreamUIProxy::Core::ProcessAlloyDisplayResponse(
+   blink::mojom::StreamDevicesSet devices;
+   Result status = Result::PERMISSION_DENIED;
+   base::UnguessableToken display_endpoint;
++  base::UnguessableToken display_audio_endpoint;
+   if (frame && frame->GetLastCommittedOrigin() == request->url_origin) {
+     if (granted.has_value()) {
+       auto stream = blink::mojom::StreamDevices::New();
+@@ -376,6 +381,14 @@ void MediaStreamUIProxy::Core::ProcessAlloyDisplayResponse(
+           request->video_type,
+           kAlloyDisplayDeviceId, granted->source.label);
+       video.display_media_info = AlloyDisplayMediaInformation(granted->source);
++      if (!granted->audio.is_empty()) {
++        // Display audio of the same source, as its own track and stream.
++        stream->audio_device.emplace(
++            blink::mojom::MediaStreamType::DISPLAY_AUDIO_CAPTURE,
++            kAlloyDisplayAudioDeviceId, granted->source.label);
++        display_audio_endpoint = granted->audio;
++        release_alloy_display_audio_ = admission->ReleaseFor(granted->audio);
++      }
+       devices.stream_devices.push_back(std::move(stream));
+       display_endpoint = granted->video;
+       status = Result::OK;
+@@ -385,7 +398,8 @@ void MediaStreamUIProxy::Core::ProcessAlloyDisplayResponse(
+   }
+   ProcessAccessRequestResponseWithEndpoint(
+       request->render_process_id, request->render_frame_id, request->url_origin,
+-      devices, status, nullptr, {}, {}, display_endpoint);
++      devices, status, nullptr, {}, {}, display_endpoint,
++      display_audio_endpoint);
+ }
+ 
+ void MediaStreamUIProxy::Core::RequestAlloyMicrophoneAccess(
+@@ -571,7 +585,8 @@ void MediaStreamUIProxy::Core::ProcessAccessRequestResponseWithEndpoint(
+     std::unique_ptr<MediaStreamUI> stream_ui,
+     base::UnguessableToken alloy_microphone_endpoint,
+     base::UnguessableToken alloy_camera_endpoint,
+-    base::UnguessableToken alloy_display_endpoint) {
++    base::UnguessableToken alloy_display_endpoint,
++    base::UnguessableToken alloy_display_audio_endpoint) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M155);
+   CHECK((result != blink::mojom::MediaStreamRequestResult::OK &&
+          stream_devices_set.stream_devices.empty()) ||
+@@ -643,7 +658,8 @@ void MediaStreamUIProxy::Core::ProcessAccessRequestResponseWithEndpoint(
+       base::BindOnce(&MediaStreamUIProxy::ProcessAccessRequestResponse, proxy_,
+                      std::move(filtered_devices_set), result,
+                      is_allowed_while_screen_locked, alloy_microphone_endpoint,
+-                     alloy_camera_endpoint, alloy_display_endpoint));
++                     alloy_camera_endpoint, alloy_display_endpoint,
++                     alloy_display_audio_endpoint));
+ }
+ 
+ void MediaStreamUIProxy::Core::ProcessStopRequestFromUI() {
+@@ -853,7 +869,8 @@ void MediaStreamUIProxy::ProcessAccessRequestResponse(
+     bool is_allowed_while_screen_locked,
+     base::UnguessableToken alloy_microphone_endpoint,
+     base::UnguessableToken alloy_camera_endpoint,
+-    base::UnguessableToken alloy_display_endpoint) {
++    base::UnguessableToken alloy_display_endpoint,
++    base::UnguessableToken alloy_display_audio_endpoint) {
+   CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M155);
+ 
+   if (response_callback_) {
+@@ -869,6 +886,10 @@ void MediaStreamUIProxy::ProcessAccessRequestResponse(
+         result == blink::mojom::MediaStreamRequestResult::OK
+             ? alloy_display_endpoint
+             : base::UnguessableToken();
++    alloy_display_audio_endpoint_ =
++        result == blink::mojom::MediaStreamRequestResult::OK
++            ? alloy_display_audio_endpoint
++            : base::UnguessableToken();
+     std::move(response_callback_)
+         .Run(*stream_devices_set, result, is_allowed_while_screen_locked);
+   }
+diff --git a/content/browser/renderer_host/media/media_stream_ui_proxy.h b/content/browser/renderer_host/media/media_stream_ui_proxy.h
+index 4b933fb..562f488 100644
+--- a/content/browser/renderer_host/media/media_stream_ui_proxy.h
++++ b/content/browser/renderer_host/media/media_stream_ui_proxy.h
+@@ -89,6 +89,9 @@ class CONTENT_EXPORT MediaStreamUIProxy {
+   base::UnguessableToken alloy_display_endpoint() const {
+     return alloy_display_endpoint_;
+   }
++  base::UnguessableToken alloy_display_audio_endpoint() const {
++    return alloy_display_audio_endpoint_;
++  }
+ 
+   // Forwards the request to select an audio output device to the
+   // RenderFrameHostDelegate associated with the given render frame.
+@@ -165,7 +168,8 @@ class CONTENT_EXPORT MediaStreamUIProxy {
+       bool is_allowed_while_screen_locked,
+       base::UnguessableToken alloy_microphone_endpoint = {},
+       base::UnguessableToken alloy_camera_endpoint = {},
+-      base::UnguessableToken alloy_display_endpoint = {});
++      base::UnguessableToken alloy_display_endpoint = {},
++      base::UnguessableToken alloy_display_audio_endpoint = {});
+   void ProcessStopRequestFromUI();
+   void ProcessChangeSourceRequestFromUI(const DesktopMediaID& media_id,
+                                         bool captured_surface_control_active);
+@@ -179,6 +183,7 @@ class CONTENT_EXPORT MediaStreamUIProxy {
+   base::UnguessableToken alloy_microphone_endpoint_;
+   base::UnguessableToken alloy_camera_endpoint_;
+   base::UnguessableToken alloy_display_endpoint_;
++  base::UnguessableToken alloy_display_audio_endpoint_;
+   base::OnceClosure stop_callback_;
+   MediaStreamUI::SourceCallback source_callback_;
+   MediaStreamUI::StateChangeCallback state_change_callback_;
+diff --git a/third_party/blink/renderer/modules/mediastream/user_media_processor.cc b/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
+index 7635133..74584d6 100644
+--- a/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
++++ b/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
+@@ -1867,7 +1867,8 @@ MediaStreamSource* UserMediaProcessor::InitializeAudioSourceObject(
+   std::unique_ptr<blink::MediaStreamAudioSource> audio_source =
+       CreateAudioSource(device, std::move(source_ready));
+ #if BUILDFLAG(IS_LINUX)
+-  if (device.type == mojom::blink::MediaStreamType::DEVICE_AUDIO_CAPTURE) {
++  if (device.type == mojom::blink::MediaStreamType::DEVICE_AUDIO_CAPTURE ||
++      device.type == mojom::blink::MediaStreamType::DISPLAY_AUDIO_CAPTURE) {
+     audio_source->SetIntentionalStopCallback(
+         blink::BindOnce(&UserMediaProcessor::ReportIntentionalMicrophoneStop,
+                         WrapWeakPersistent(this), device));
+@@ -2558,7 +2559,8 @@ void UserMediaProcessor::OnLocalSourceStopped(
+ #if BUILDFLAG(IS_LINUX)
+   const auto& device = source_impl->device();
+   using Reason = mojom::blink::AlloyCaptureStopReason;
+-  if (device.type == mojom::blink::MediaStreamType::DEVICE_AUDIO_CAPTURE) {
++  if (device.type == mojom::blink::MediaStreamType::DEVICE_AUDIO_CAPTURE ||
++      device.type == mojom::blink::MediaStreamType::DISPLAY_AUDIO_CAPTURE) {
+     if (!static_cast<MediaStreamAudioSource*>(source_impl)
+              ->reported_intentional_stop()) {
+       GetMediaStreamDispatcherHost()->StopAlloyCapture(
+@@ -2595,7 +2597,8 @@ void UserMediaProcessor::StopLocalSource(MediaStreamSource* source,
+     const auto& device = source_impl->device();
+     String device_id(device.id.data());
+ #if BUILDFLAG(IS_LINUX)
+-    if (device.type == mojom::blink::MediaStreamType::DEVICE_AUDIO_CAPTURE) {
++    if (device.type == mojom::blink::MediaStreamType::DEVICE_AUDIO_CAPTURE ||
++        device.type == mojom::blink::MediaStreamType::DISPLAY_AUDIO_CAPTURE) {
+       MediaStreamAudioSource::From(source)->PrepareIntentionalStop(
+           /*document_ended=*/true);
+     } else if (device.type ==

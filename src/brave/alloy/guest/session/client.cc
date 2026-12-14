@@ -4,6 +4,7 @@
 #include "brave/alloy/guest/media/gpu_types.h"
 
 #include "base/alloy/buildflags.h"
+#include "brave/alloy/guest/capture/guest_capture_client.h"
 #if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
 #include "brave/alloy/guest/media/diagnostics.h"
 #include <cstdio>
@@ -30,6 +31,7 @@
 #include <utility>
 
 #include "brave/alloy/guest/build_identity.h"
+#include "brave/alloy/guest/capture/guest_microphone_control.h"
 #include "brave/alloy/guest/linux_lock/protection.h"
 #include "brave/alloy/guest/providers.h"
 #include "brave/alloy/guest/session/supervisor.h"
@@ -166,6 +168,7 @@ struct Command {
   std::optional<Owner> original_owner;
   std::shared_ptr<const base::ScopedFD> revocation;
   std::shared_ptr<const base::ScopedFD> view_guard;
+  base::ScopedFD capture_resource;
 };
 
 bool Revoked(const std::shared_ptr<const base::ScopedFD>& revocation) {
@@ -410,6 +413,27 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
         std::lock_guard guard(core->mutex);
         auto found = core->referees.find(view);
         return found == core->referees.end() ? nullptr : found->second;
+      },
+      [weak, view](std::string operation, std::string payload,
+                   base::ScopedFD resource, ExtensionCompletion completion) {
+        auto core = weak.lock();
+        if (!core || !resource.is_valid() ||
+            !IsCaptureResource(Feature::kCapture, operation)) return false;
+        Command command;
+        command.kind = Message::kExtensionCall;
+        command.view = view;
+        command.feature = Feature::kCapture;
+        command.operation = std::move(operation);
+        command.payload = std::move(payload);
+        command.completion = std::move(completion);
+        command.capture_resource = std::move(resource);
+        return core->Enqueue(std::move(command), "ACTIVE");
+      },
+      [weak, view](Feature feature, const ExtensionSink* sink) {
+        auto core = weak.lock();
+        if (!core) return;
+        std::lock_guard guard(core->mutex);
+        DetachExtensionSink(core->sinks, view, feature, sink);
       }
     };
   }
@@ -509,7 +533,8 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     auto found = sinks.find({view, feature});
     return found == sinks.end() ? nullptr : found->second;
   }
-  void RetireExtensions(uint64_t view, bool draining = false, bool native_closed = false) {
+  void RetireExtensions(uint64_t view, bool draining = false, bool native_closed = false,
+                        ViewEnd end = ViewEnd::kClosed) {
     std::shared_ptr<ViewReferee> referee;
     {
       std::lock_guard guard(mutex);
@@ -523,8 +548,8 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     }
     // Keep the original receiver published until all referee effects have
     // enqueued their receipts, including when a receipt requests close.
-    auto retire = [self = shared_from_this(), view, draining] {
-      self->RetireExtensionSinks(view, draining);
+    auto retire = [self = shared_from_this(), view, draining, end] {
+      self->RetireExtensionSinks(view, draining, end);
     };
     if (!referee) { retire(); return; }
     if (draining) {
@@ -536,7 +561,7 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
       referee->EndDrain(native_closed, std::move(retire));
     }
   }
-  void RetireExtensionSinks(uint64_t view, bool draining) {
+  void RetireExtensionSinks(uint64_t view, bool draining, ViewEnd end) {
     std::vector<std::shared_ptr<ExtensionSink>> retire;
     std::shared_ptr<ExtensionSink> stream_sink;
     {
@@ -559,7 +584,7 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
       }
     }
     if (stream_sink && draining) stream_sink->Revoke();
-    for (const auto& sink : retire) sink->Retire();
+    for (const auto& sink : retire) sink->ViewEnded(end);
   }
   void WaitExtensions() {
     std::vector<std::shared_ptr<ExtensionSink>> retired;
@@ -567,6 +592,8 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     for (const auto& sink : retired) sink->Wait();
   }
   const int wake;
+  // The PREPARED capabilities (kFeatureNames bits), for the capture binder.
+  std::atomic<uint64_t> features{0};
   std::set<uint64_t> closing_views;
   std::mutex mutex;
   std::string state = "STARTING";
@@ -578,7 +605,7 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
   std::deque<Command> commands;
   std::map<uint64_t, NavigationRequests> navigations;
   std::map<uint64_t, Owner> extension_owners;
-  std::map<std::pair<uint64_t, Feature>, std::shared_ptr<ExtensionSink>> sinks;
+  ExtensionSinks sinks;
   std::vector<std::shared_ptr<ExtensionSink>> retired_sinks;
   std::map<Feature, std::shared_ptr<ExtensionClientState>> client_states;
   std::map<uint64_t, std::shared_ptr<ViewReferee>> referees;
@@ -589,6 +616,17 @@ class ViewImpl final : public AlloyGuestView {
   ViewImpl(uint64_t id, std::weak_ptr<ClientCore> client)
       : id_(id), client_(std::move(client)) {}
   uint64_t GetId() override { return id_; }
+  // v3 section 2, row 1: only a session that reported "capture" binds.
+  bool BindCapture(scoped_refptr<base::SequencedTaskRunner> runner,
+                   capture::GuestCaptureProviders providers,
+                   capture::GuestCaptureReady ready) {
+    auto client = client_.lock();
+    const uint64_t capture =
+        uint64_t{1} << static_cast<size_t>(Feature::kCapture);
+    return client && !closed_ && (client->features.load() & capture) &&
+           capture::BindGuestCapture(client->Endpoint(id_), std::move(runner),
+                                     std::move(providers), std::move(ready));
+  }
   CefRefPtr<AlloyGuestMedia> GetMedia() override {
     std::lock_guard guard(media_mutex_);
     if (!media_) {
@@ -737,7 +775,8 @@ class SessionImpl final : public AlloyGuestSession {
     ViewEntry entry = std::move(found->second);
     entry.view->Retire();
     auto pending = core_->RetireNavigations(id);
-    core_->RetireExtensions(id, /*draining=*/false, native_closed);
+    core_->RetireExtensions(id, /*draining=*/false, native_closed,
+                            ViewEndForCancelReason(reason));
     views_.erase(found);
     if (entry.offer_parent)
       if (auto sink = core_->Sink(entry.offer_parent->first, entry.offer_parent->second)) sink->ViewRetired(id);
@@ -809,8 +848,8 @@ class SessionImpl final : public AlloyGuestSession {
       auto match = pending_extensions_.Take(reply.id, envelope.owner, reply.feature, &pending);
       if (match == ExtensionReplies::Match::kUnknown) return true;
       if (match == ExtensionReplies::Match::kInvalid) return false;
-      if (!session->Owns(pending.owner) && reply.result != ProviderResult::kRetired)
-        reply.result = ProviderResult::kCancelled;
+      reply.result = SettleExtensionReply(pending, reply.result, session->Owns(pending.owner),
+                                          session->Find(pending.owner.view).has_value());
       if (pending.completion) pending.completion(reply.result, reply.completed_us, std::move(reply.payload));
       return true;
     }
@@ -834,6 +873,7 @@ class SessionImpl final : public AlloyGuestSession {
       if (!session->Prepared(report))
         return false;
       startup_gpu_pictures_ = features & kGpuPicturesCapability;
+      core_->features = features;
       active_limits_ = fields[4];
       StateChanged("PREPARED");
       if (!core_->IsClosing())
@@ -907,7 +947,12 @@ class SessionImpl final : public AlloyGuestSession {
       if (!UnpackExtension(envelope.payload, &event) || event.id) return false;
       if (event.operation == stream::kInteractionOperation)
         return core_->ReceiveInteraction(event.feature, envelope.owner, event.payload);
-      if (view->closed() || !session->Owns(envelope.owner)) return true;
+      // A stop only removes the exact inner capture owner in the original
+      // view's sink. Navigation may already have replaced the outer owner.
+      const bool capture_stop = event.feature == Feature::kCapture &&
+                                capture::IsCaptureEndEvent(event.operation);
+      if (view->closed() || (!capture_stop && !session->Owns(envelope.owner)))
+        return true;
       if (auto sink = core_->Sink(envelope.owner.view, event.feature))
         sink->Event(envelope.owner, std::move(event.operation), std::move(event.payload));
       return true;
@@ -956,9 +1001,14 @@ class SessionImpl final : public AlloyGuestSession {
       std::shared_ptr<const base::ScopedFD> revocation;
       uint64_t extension = 0;
       Feature feature = Feature::kStream;
-      bool guard_sent = false;
+      bool resource_sent = false;
       std::shared_ptr<const base::ScopedFD> view_guard = {};
       std::string operation = {};
+      base::ScopedFD capture_resource = {};
+
+      bool NeedsResource() const {
+        return !resource_sent && (view_guard || capture_resource.is_valid());
+      }
     };
     std::deque<Outgoing> outgoing;
     if (launched) {
@@ -1004,9 +1054,10 @@ class SessionImpl final : public AlloyGuestSession {
         for (auto& command : core_->TakeCommands()) cancel_command(command);
         if (!prepared)
           break;  // Startup abort: no admitted browser/view needs native close.
-        // Finish an already-started logical frame, but discard all unsent work.
-        // Never replace a partially sent frame with a different message.
-        if (peer.HasPendingSend() && !outgoing.empty()) {
+        // Finish an already-started logical frame or resource pair, but
+        // discard all unsent work.
+        if (!outgoing.empty() &&
+            (peer.HasPendingSend() || outgoing.front().resource_sent)) {
           auto pending = std::move(outgoing.front());
           outgoing.clear();
           outgoing.push_back(std::move(pending));
@@ -1092,7 +1143,8 @@ class SessionImpl final : public AlloyGuestSession {
             }
             extension = next_extension++;
             if (!pending_extensions_.Add(extension, {
-                envelope.owner, command.feature, std::move(command.completion)})) {
+                envelope.owner, command.feature, std::move(command.completion),
+                IsViewScopedCall(command.feature, command.operation)})) {
               running = false;
               break;
             }
@@ -1100,7 +1152,7 @@ class SessionImpl final : public AlloyGuestSession {
         }
         outgoing.push_back({std::move(envelope), std::move(command.revocation), extension,
                             command.feature, false, std::move(command.view_guard),
-                            std::move(command.operation)});
+                            std::move(command.operation), std::move(command.capture_resource)});
       }
       if (!running) {
         for (auto& command : commands) cancel_command(command);
@@ -1110,11 +1162,11 @@ class SessionImpl final : public AlloyGuestSession {
         for (auto& command : commands) cancel_command(command);
         continue;
       }
-      const bool needs_guard = !outgoing.empty() && outgoing.front().view_guard && !outgoing.front().guard_sent;
-      pollfd events[] = {{child.channel, static_cast<short>(POLLIN | (outgoing.empty() || needs_guard ? 0 : POLLOUT)), 0},
+      const bool needs_resource = !outgoing.empty() && outgoing.front().NeedsResource();
+      pollfd events[] = {{child.channel, static_cast<short>(POLLIN | (outgoing.empty() || needs_resource ? 0 : POLLOUT)), 0},
                          {core_->wake, POLLIN, 0}, {child.pidfd, POLLIN, 0},
                          {closing_started ? -1 : child.resources,
-                          static_cast<short>(POLLIN | (needs_guard ? POLLOUT : 0)), 0}};
+                          static_cast<short>(POLLIN | (needs_resource ? POLLOUT : 0)), 0}};
       int observed;
       do { observed = poll(events, 4, -1); } while (observed < 0 && errno == EINTR);
       if (observed < 0)
@@ -1138,7 +1190,7 @@ class SessionImpl final : public AlloyGuestSession {
       }
       if (((events[0].revents | events[3].revents) & POLLOUT) && !outgoing.empty()) {
         auto& next = outgoing.front();
-        if (!next.guard_sent && ((next.operation != kGuardedPublicationOperation && Revoked(next.revocation)) ||
+        if (!next.resource_sent && ((next.operation != kGuardedPublicationOperation && Revoked(next.revocation)) ||
             Revoked(next.view_guard)) &&
             peer.DiscardBeforeSend()) {
           ExtensionReplies::Pending cancelled;
@@ -1146,15 +1198,16 @@ class SessionImpl final : public AlloyGuestSession {
               ExtensionReplies::Match::kReady) break;
           if (cancelled.completion) cancelled.completion(ProviderResult::kRetired, 0, {});
           outgoing.pop_front();
-        } else if (needs_guard) {
-          // Pair one read-only duplicate with each command. Once the handle
-          // is sent, the control half must follow even if the pipe revokes.
-          Envelope guard;
-          guard.owner = next.envelope.owner;
-          if (!PackExtension({next.feature, next.extension, next.operation, {}}, &guard.payload)) break;
-          std::vector<int> handles{next.view_guard->get()};
+        } else if (needs_resource) {
+          // Once the resource half is sent, the control half must follow,
+          // even if the command is revoked or the client begins closing.
+          Envelope pair;
+          pair.owner = next.envelope.owner;
+          if (!PackExtension({next.feature, next.extension, next.operation, {}}, &pair.payload)) break;
+          std::vector<int> handles{next.view_guard ? next.view_guard->get()
+                                                    : next.capture_resource.get()};
           if (next.revocation) handles.push_back(next.revocation->get());
-          if (resources->Send(std::move(guard), handles)) next.guard_sent = true;
+          if (resources->Send(std::move(pair), handles)) next.resource_sent = true;
           else if (errno != EAGAIN && errno != EWOULDBLOCK) break;
         } else if (peer.Send(child.channel, next.envelope))
           outgoing.pop_front();
@@ -1225,6 +1278,15 @@ class SessionImpl final : public AlloyGuestSession {
 };
 }  // namespace
 }  // namespace alloy::guest
+
+bool alloy::capture::BindGuestViewCapture(
+    AlloyGuestView* view,
+    scoped_refptr<base::SequencedTaskRunner> runner,
+    GuestCaptureProviders providers,
+    GuestCaptureReady ready) {
+  return view && static_cast<guest::ViewImpl*>(view)->BindCapture(
+      std::move(runner), std::move(providers), std::move(ready));
+}
 
 CefRefPtr<AlloyGuestSettings> AlloyCreateGuestSettings(
     const CefString& storage_mode, const CefString& network_state,

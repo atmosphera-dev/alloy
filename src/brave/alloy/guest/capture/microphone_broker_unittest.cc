@@ -53,9 +53,10 @@ class Provider final : public MicrophoneProvider {
   }
   void OnAudioStreamAccounting(uint64_t,
                                CaptureEndReason,
-                               MicrophoneIngressAccounting,
+                               MicrophoneIngressAccounting ingress,
                                MicrophonePacketGap pending) override {
     events.push_back("accounting");
+    accounted_ingress.push_back(ingress);
     accounted.push_back(pending);
   }
   void OnStreamEnded(uint64_t id, CaptureEndReason reason) override {
@@ -74,6 +75,7 @@ class Provider final : public MicrophoneProvider {
   std::vector<CaptureEndReason> cancelled;
   std::vector<uint64_t> ended;
   std::vector<CaptureEndReason> endings;
+  std::vector<MicrophoneIngressAccounting> accounted_ingress;
   std::vector<MicrophonePacketGap> accounted;
 };
 
@@ -91,11 +93,12 @@ class Transport final : public MicrophoneTransport {
     if (delay_registration) {
       registered_callback = std::move(reply);
     } else {
-      std::move(reply).Run(true);
+      std::move(reply).Run(!fail_registration_inline);
     }
   }
   bool Push(Endpoint endpoint, MicrophonePacket packet) override {
     packets.push_back({endpoint, packet.first_sample});
+    pushed.push_back(std::move(packet));
     return true;
   }
   size_t FreeSlots(Endpoint) const override { return free_slots; }
@@ -129,8 +132,10 @@ class Transport final : public MicrophoneTransport {
   std::vector<Endpoint> revoked;
   std::map<Endpoint, RecordingEvents> recording;
   std::vector<std::pair<Endpoint, base::TimeTicks>> packets;
+  std::vector<MicrophonePacket> pushed;
   std::vector<std::pair<Endpoint, bool>> mutes;
   std::vector<std::pair<Endpoint, base::UnguessableToken>> references;
+  bool fail_registration_inline = false;
 };
 
 class NoReferenceTransport final : public PlayoutReferenceTransport {
@@ -926,6 +931,104 @@ TEST_F(MicrophoneBrokerTest, ObserveCatalogChangedFiresOnlyOnVisibleChanges) {
   ASSERT_EQ(6u, observed_labels.size());
   EXPECT_TRUE(observed_labels.back().empty());
   EXPECT_FALSE(observed_grant_state.back());
+}
+
+TEST_F(MicrophoneBrokerTest,
+       DeviceErrorDuringRegistrationRetiresInsteadOfPublishing) {
+  Bind();
+  transport->delay_registration = true;
+  std::optional<ReadyResult> ready;
+  auto release = Request(document, &ready);
+  ASSERT_TRUE(std::exchange(provider->consent, nullptr)->Allow({"mic", ""}));
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(provider->reply->Started(1, kDefaultAudioCapacity));
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(broker->DeviceError(StreamId()));
+  EXPECT_FALSE(broker->DeviceError(StreamId()));
+  std::move(transport->registered_callback).Run(true);
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(ready);
+  EXPECT_FALSE(ready->has_value());
+  EXPECT_EQ(std::vector{CaptureEndReason::kDeviceError}, provider->endings);
+  EXPECT_EQ(transport->registered, transport->revoked);
+}
+
+TEST_F(MicrophoneBrokerTest,
+       BindRechecksClosedAfterUnbindObserverClosesBroker) {
+  Bind();
+  auto sub = broker->ObserveUnbind(base::BindLambdaForTesting(
+      [this](CaptureEndReason) { broker->Close(); }));
+  auto replacement = std::make_shared<Provider>();
+  EXPECT_TRUE(broker->Bind(replacement).is_empty());
+  tasks.RunUntilIdle();
+  EXPECT_EQ(1, std::ranges::count(provider->events, "unbound"));
+  EXPECT_TRUE(replacement->events.empty());
+}
+
+TEST_F(MicrophoneBrokerTest, PartialPcmWriteBeforeRecordingIsFullAndCountsGap) {
+  Bind();
+  std::optional<ReadyResult> ready;
+  auto release = Request(document, &ready);
+  ASSERT_TRUE(std::exchange(provider->consent, nullptr)->Allow({"mic", ""}));
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(provider->reply->Started(1, kDefaultAudioCapacity));
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(ready && ready->has_value());
+  const std::vector<float> half(240, 0.25f);
+  const auto t0 = base::TimeTicks() + base::Seconds(2);
+  EXPECT_EQ(AudioWriteResult::kFull,
+            broker->WriteAudio(StreamId(), half.data(), half.size(), t0, 0));
+  transport->StartRecording(**ready);
+  EXPECT_EQ(AudioWriteResult::kAccepted,
+            broker->WriteAudio(StreamId(), half.data(), half.size(),
+                               t0 + base::Milliseconds(5), 0));
+  EXPECT_EQ(AudioWriteResult::kAccepted,
+            broker->WriteAudio(StreamId(), half.data(), half.size(),
+                               t0 + base::Milliseconds(10), 0));
+  tasks.RunUntilIdle();
+  ASSERT_EQ(1u, transport->pushed.size());
+  EXPECT_EQ(t0 + base::Milliseconds(5), transport->pushed[0].first_sample);
+  EXPECT_EQ(1u, transport->pushed[0].gap_count);
+  EXPECT_EQ(base::Milliseconds(5), transport->pushed[0].gap_duration);
+}
+
+TEST_F(MicrophoneBrokerTest, PreRecordingPushAudioDropIsCountedAndCarriesGap) {
+  Bind();
+  std::optional<ReadyResult> ready;
+  auto release = Request(document, &ready);
+  ASSERT_TRUE(std::exchange(provider->consent, nullptr)->Allow({"mic", ""}));
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(provider->reply->Started(1, kDefaultAudioCapacity));
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(ready && ready->has_value());
+  const auto t0 = base::TimeTicks() + base::Seconds(2);
+  EXPECT_FALSE(broker->PushAudio(StreamId(),
+                                 {std::vector<float>(480, 0.25f), t0, {}, 0}));
+  transport->StartRecording(**ready);
+  EXPECT_TRUE(broker->PushAudio(
+      StreamId(),
+      {std::vector<float>(480, 0.5f), t0 + base::Milliseconds(10), {}, 0}));
+  ASSERT_EQ(1u, transport->pushed.size());
+  EXPECT_EQ(1u, transport->pushed[0].gap_count);
+  EXPECT_EQ(base::Milliseconds(10), transport->pushed[0].gap_duration);
+  ASSERT_TRUE(broker->EndStream(StreamId()));
+  tasks.RunUntilIdle();
+  ASSERT_EQ(1u, provider->accounted_ingress.size());
+  EXPECT_EQ(1u, provider->accounted_ingress[0].dropped_packets);
+}
+
+TEST_F(MicrophoneBrokerTest, InlineRegisterFailureSkipsMutedUpdateOnRetiredStream) {
+  Bind();
+  transport->fail_registration_inline = true;
+  std::optional<ReadyResult> ready;
+  auto release = Request(document, &ready);
+  ASSERT_TRUE(std::exchange(provider->consent, nullptr)->Allow({"mic", ""}));
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(broker->SetMuted(StreamId(), true));
+  ASSERT_TRUE(provider->reply->Started(1, kDefaultAudioCapacity));
+  tasks.RunUntilIdle();
+  EXPECT_TRUE(transport->mutes.empty());
+  EXPECT_EQ(std::vector{CaptureEndReason::kStartFailed}, provider->endings);
 }
 
 }  // namespace

@@ -28,7 +28,8 @@ AudioWriteResult AudioPacketizer::Write(const float* interleaved,
                                         base::TimeTicks time,
                                         uint32_t frames_lost_before,
                                         size_t free_slots,
-                                        std::vector<MicrophonePacket>* packets) {
+                                        std::vector<MicrophonePacket>* packets,
+                                        bool accepting) {
   if (!interleaved || !frames || frames > kMaxAudioWriteFrames ||
       time.is_null() || (!last_time_.is_null() && time <= last_time_)) {
     ++invalid_writes_;
@@ -56,6 +57,11 @@ AudioWriteResult AudioPacketizer::Write(const float* interleaved,
   }
   const size_t waiting_frames = waiting_.size() / channels_;
   const size_t total = waiting_frames + frames;
+  if (!accepting) {
+    Lose(total);
+    waiting_.clear();
+    return AudioWriteResult::kFull;
+  }
   const size_t whole = total / kAudioPacketFrames;
   if (whole > free_slots) {
     Lose(total);

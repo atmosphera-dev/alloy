@@ -485,5 +485,63 @@ TEST_F(DeviceRequestsTest, AnExactRequestRefusesAnyOtherDevice) {
   EXPECT_EQ("mic2", provider_->microphone.device);
 }
 
+TEST_F(DeviceRequestsTest, RemoveCameraInvalidatesReusedCameraGrant) {
+  ASSERT_TRUE(camera_->Grant(document_, "cam"));
+  auto releases = Request(Both());
+  ASSERT_EQ(1u, provider_->requests.size());
+  EXPECT_TRUE(provider_->requests[0].cameras.empty());
+  requests_.RemoveCamera("cam");
+  ASSERT_TRUE(std::exchange(provider_->consent, nullptr)->Allow({"mic", ""}));
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureRequestOutcome::kFailed}, provider_->outcomes);
+  ASSERT_TRUE(ready_);
+  EXPECT_EQ(CaptureStartFailure::kNotFound, ready_->error());
+  EXPECT_FALSE(microphone_->HasConsent(document_, microphone_id_));
+}
+
+TEST_F(DeviceRequestsTest,
+       RevokedReusedMicrophoneGrantIsNotRestoredOnCameraConsent) {
+  ASSERT_TRUE(microphone_->Grant(document_, microphone_id_));
+  auto releases = Request(Both());
+  ASSERT_EQ(1u, provider_->requests.size());
+  EXPECT_TRUE(provider_->requests[0].microphones.empty());
+  microphone_->RevokeGrants(binding_, document_);
+  ASSERT_TRUE(std::exchange(provider_->consent, nullptr)->Allow({"", "cam"}));
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureRequestOutcome::kFailed}, provider_->outcomes);
+  ASSERT_TRUE(ready_);
+  EXPECT_EQ(CaptureStartFailure::kNotFound, ready_->error());
+  EXPECT_FALSE(microphone_->HasConsent(document_, microphone_id_));
+  EXPECT_FALSE(camera_->HasGrant(document_, "cam"));
+}
+
+TEST_F(DeviceRequestsTest,
+       RevokedReusedCameraGrantIsNotRestoredOnMicrophoneConsent) {
+  ASSERT_TRUE(camera_->Grant(document_, "cam"));
+  auto releases = Request(Both());
+  ASSERT_EQ(1u, provider_->requests.size());
+  EXPECT_TRUE(provider_->requests[0].cameras.empty());
+  camera_->RevokeGrants(document_);
+  ASSERT_TRUE(std::exchange(provider_->consent, nullptr)->Allow({"mic", ""}));
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureRequestOutcome::kFailed}, provider_->outcomes);
+  ASSERT_TRUE(ready_);
+  EXPECT_EQ(CaptureStartFailure::kNotFound, ready_->error());
+  EXPECT_FALSE(microphone_->HasConsent(document_, microphone_id_));
+  EXPECT_FALSE(camera_->HasGrant(document_, "cam"));
+}
+
+TEST_F(DeviceRequestsTest, MissingMicrophoneFailsWithoutCommittingCameraGrant) {
+  ASSERT_TRUE(microphone_->Grant(document_, microphone_id_));
+  auto releases = Request(Both());
+  ASSERT_TRUE(microphone_->SetCatalog(binding_, {}));
+  ASSERT_TRUE(std::exchange(provider_->consent, nullptr)->Allow({"", "cam"}));
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(std::vector{CaptureRequestOutcome::kFailed}, provider_->outcomes);
+  ASSERT_TRUE(ready_);
+  EXPECT_EQ(CaptureStartFailure::kNotFound, ready_->error());
+  EXPECT_FALSE(camera_->HasGrant(document_, "cam"));
+}
+
 }  // namespace
 }  // namespace alloy::capture

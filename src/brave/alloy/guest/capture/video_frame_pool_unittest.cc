@@ -187,5 +187,33 @@ TEST(VideoFramePoolTest, DisplayFramesChangeSizeAndFormatPerFrame) {
   EXPECT_TRUE(pool->DuplicateHandle(grown->credit).is_valid());
 }
 
+TEST(VideoFramePoolTest, AcquirePrefersExistingFittingFreeSlotBeforeGrowing) {
+  auto pool = VideoFramePool::CreateForDisplay(kOwner, 2);
+  ASSERT_TRUE(pool);
+  const std::vector<uint8_t> small(4 * 2 * 4, 7);
+  auto first = pool->Acquire(kArgb);
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(pool->WritePlane(first->credit, 0, small, 16, 16, 2));
+  ASSERT_EQ(VideoFramePool::SubmitResult::kAccepted,
+            pool->Submit(first->credit));
+
+  constexpr VideoFrameFormat kLarge{64, 48, VideoPixelFormat::kNv12};
+  const std::vector<uint8_t> luma(64 * 48, 9), chroma(64 * 24, 5);
+  auto second = pool->Acquire(kLarge);
+  ASSERT_TRUE(second);
+  ASSERT_TRUE(pool->WritePlane(second->credit, 0, luma, 64, 64, 48));
+  ASSERT_TRUE(pool->WritePlane(second->credit, 1, chroma, 64, 64, 24));
+  ASSERT_EQ(VideoFramePool::SubmitResult::kAccepted,
+            pool->Submit(second->credit));
+
+  ASSERT_TRUE(pool->Release(first->credit));
+  ASSERT_TRUE(pool->Release(second->credit));
+
+  // Slot 1 already fits kLarge; Acquire must reuse it instead of growing slot 0.
+  auto reused = pool->Acquire(kLarge);
+  ASSERT_TRUE(reused);
+  EXPECT_EQ(second->credit.slot, reused->credit.slot);
+}
+
 }  // namespace
 }  // namespace alloy::capture

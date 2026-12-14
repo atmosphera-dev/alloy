@@ -170,6 +170,30 @@ TEST_F(VideoStreamFrontTest, WriteVideoFrameCopiesAndSubmits) {
   EXPECT_EQ(VideoColorSpace::kBt601Full, delivered_[0].color_space);
 }
 
+TEST_F(VideoStreamFrontTest, IncompletePlaneSubmitAbandonsLeaseAndPreservesCapacity) {
+  constexpr VideoFrameFormat kNv12{4, 4, VideoPixelFormat::kNv12};
+  auto front = MakeUnconfigured(std::vector<VideoFrameFormat>{kNv12});
+  ASSERT_TRUE(front->Configure(2));
+  const std::vector<uint8_t> luma(4 * 4, 1);
+  const std::vector<uint8_t> chroma(4 * 2, 2);
+  // Submit twice without writing the chroma plane: neither should leak a slot.
+  for (int i = 0; i < 3; ++i) {
+    auto slot = front->Acquire(kNv12);
+    ASSERT_TRUE(slot) << i;
+    ASSERT_TRUE(front->WritePlane(slot->credit, 0, luma, 4, 4, 4));
+    EXPECT_EQ(Submit::kInvalid,
+              front->Submit(slot->credit, kTime + base::Milliseconds(i),
+                            VideoColorSpace::kBt709Limited));
+  }
+  auto valid = front->Acquire(kNv12);
+  ASSERT_TRUE(valid);
+  ASSERT_TRUE(front->WritePlane(valid->credit, 0, luma, 4, 4, 4));
+  ASSERT_TRUE(front->WritePlane(valid->credit, 1, chroma, 4, 4, 2));
+  EXPECT_EQ(Submit::kAccepted,
+            front->Submit(valid->credit, kTime + base::Milliseconds(10),
+                          VideoColorSpace::kBt709Limited));
+}
+
 TEST(VideoColorSpaceTest, ArgbIsSrgbAndYuvFollowsTheFrame) {
   EXPECT_EQ(gfx::ColorSpace::CreateSRGB(),
             ToChromiumColorSpace(VideoPixelFormat::kArgb8888,

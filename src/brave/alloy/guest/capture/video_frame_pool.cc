@@ -154,30 +154,44 @@ std::optional<VideoFrameSlot> VideoFramePool::Acquire(VideoFrameFormat format) {
   if (!layout || (!any_format_ && !std::ranges::contains(formats_, format))) {
     return std::nullopt;
   }
+  // Prefer an existing free slot that already fits before growing a smaller
+  // one, so an allocation failure (e.g. EMFILE) cannot drop a frame when a
+  // reusable slot already exists.
+  std::optional<size_t> chosen;
   for (size_t i = 0; i < slots_.size(); ++i) {
     if (slots_[i]->state != Slot::State::kFree) {
       continue;
     }
-    if (slots_[i]->size < layout->bytes) {
-      // A sealed slot can't grow; a consumer never holds a free slot, so a
-      // fresh one replaces it.
-      auto grown = std::make_unique<Slot>(layout->bytes);
-      if (!grown->Allocate()) {
-        ++dropped_;
-        return std::nullopt;
-      }
-      slots_[i] = std::move(grown);
+    if (slots_[i]->size >= layout->bytes) {
+      chosen = i;
+      break;
     }
-    auto& slot = *slots_[i];
-    slot.layout = *layout;
-    slot.format = format;
-    slot.written_planes = 0;
-    slot.token = next_token_++;
-    slot.state = Slot::State::kAcquired;
-    return VideoFrameSlot{{owner_, slot.token, i}, format};
+    if (!chosen) {
+      chosen = i;
+    }
   }
-  ++dropped_;
-  return std::nullopt;
+  if (!chosen) {
+    ++dropped_;
+    return std::nullopt;
+  }
+  const size_t i = *chosen;
+  if (slots_[i]->size < layout->bytes) {
+    // A sealed slot can't grow; a consumer never holds a free slot, so a
+    // fresh one replaces it.
+    auto grown = std::make_unique<Slot>(layout->bytes);
+    if (!grown->Allocate()) {
+      ++dropped_;
+      return std::nullopt;
+    }
+    slots_[i] = std::move(grown);
+  }
+  auto& slot = *slots_[i];
+  slot.layout = *layout;
+  slot.format = format;
+  slot.written_planes = 0;
+  slot.token = next_token_++;
+  slot.state = Slot::State::kAcquired;
+  return VideoFrameSlot{{owner_, slot.token, i}, format};
 }
 
 const VideoFramePool::Slot* VideoFramePool::Find(VideoFrameCredit credit) const {

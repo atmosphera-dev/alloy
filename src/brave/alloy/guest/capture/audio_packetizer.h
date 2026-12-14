@@ -30,13 +30,16 @@ class AudioPacketizer {
   ~AudioPacketizer();
 
   // |time| is the capture time of the write's first frame. On kAccepted,
-  // the write's whole packets are appended to |packets|.
+  // the write's whole packets are appended to |packets|. While |accepting|
+  // is false (before recording begins), valid unmuted writes return kFull
+  // and count as a gap without buffering partial frames.
   AudioWriteResult Write(const float* interleaved,
                          size_t frames,
                          base::TimeTicks time,
                          uint32_t frames_lost_before,
                          size_t free_slots,
-                         std::vector<MicrophonePacket>* packets);
+                         std::vector<MicrophonePacket>* packets,
+                         bool accepting = true);
 
   // Loss not yet attached to a packet, for the stream's end record.
   MicrophonePacketGap pending_gap() const;

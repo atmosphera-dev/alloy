@@ -209,6 +209,9 @@ void DeviceRequests::RemoveCamera(const std::string& device) {
                     [&device](const CameraStreamInfo& camera) {
                       return camera.device == device;
                     });
+      if (record.camera.id == device) {
+        record.camera.id.clear();
+      }
     }
   }
 }
@@ -230,24 +233,47 @@ void DeviceRequests::OnConsent(Endpoint key,
     return;
   }
   const auto document = record->owner.document;
-  std::string microphone = record->microphone.id;
-  std::string camera = record->camera.id;
-  if (selection && !selection->microphone.empty()) {
-    microphone = microphone_ ? microphone_->CatalogId(selection->microphone)
-                             : std::string();
-    if (!std::ranges::contains(record->candidates.microphones, microphone)) {
-      microphone.clear();
+  std::string microphone;
+  if (selection && record->microphone.requested) {
+    if (!record->microphone.id.empty()) {
+      // Reused grant omitted from the prompt: it must still be live on the
+      // broker and in the catalog; never restore a revoked grant.
+      if (microphone_ &&
+          microphone_->HasConsent(document, record->microphone.id) &&
+          !microphone_->ProviderId(record->microphone.id).empty()) {
+        microphone = record->microphone.id;
+      }
+    } else if (!selection->microphone.empty()) {
+      microphone = microphone_ ? microphone_->CatalogId(selection->microphone)
+                               : std::string();
+      if (!std::ranges::contains(record->candidates.microphones, microphone)) {
+        microphone.clear();
+      }
     }
   }
-  if (selection && !selection->camera.empty() &&
-      std::ranges::contains(record->candidates.cameras, selection->camera,
-                            &CameraStreamInfo::device)) {
-    camera = selection->camera;
+  std::string camera;
+  if (selection && record->camera.requested) {
+    if (!record->camera.id.empty()) {
+      // Reused grant omitted from the prompt: it must still be live on the
+      // broker and present in candidates.
+      if (camera_ && camera_->HasGrant(document, record->camera.id) &&
+          std::ranges::contains(record->candidates.cameras, record->camera.id,
+                                &CameraStreamInfo::device)) {
+        camera = record->camera.id;
+      }
+    } else if (!selection->camera.empty() &&
+               std::ranges::contains(record->candidates.cameras,
+                                     selection->camera,
+                                     &CameraStreamInfo::device)) {
+      camera = selection->camera;
+    }
   }
-  // Both or deny (v3 section 3, row 3); a device may have left meanwhile.
+  // Both or deny (v3 section 3, row 3); validate both before committing either
+  // grant so a missing or revoked device cannot leak the other kind's grant.
   const bool complete =
       (!record->microphone.requested ||
-       (!microphone.empty() && microphone_ && microphone_->request_provider())) &&
+       (!microphone.empty() && microphone_ && microphone_->request_provider() &&
+        !microphone_->ProviderId(microphone).empty())) &&
       (!record->camera.requested ||
        (!camera.empty() && camera_ && camera_->request_provider()));
   if (!selection || !complete || !owner_->IsLive(document)) {
@@ -258,10 +284,10 @@ void DeviceRequests::OnConsent(Endpoint key,
     return;
   }
   if (record->microphone.requested) {
-    microphone_->Grant(document, microphone);
+    CHECK(microphone_->Grant(document, microphone));
   }
   if (record->camera.requested) {
-    camera_->Grant(document, camera);
+    CHECK(camera_->Grant(document, camera));
   }
   record->microphone.id = microphone;
   record->camera.id = camera;

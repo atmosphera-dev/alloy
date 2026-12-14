@@ -85,6 +85,7 @@ class MEDIA_EXPORT NativeAudioSources {
   base::WeakPtr<NativeAudioSources> GetWeakPtr() {
     return weak_factory_.GetWeakPtr();
   }
+  size_t ChoiceCountForTest() const { return choices_.size(); }
 
  private:
   struct Source {
@@ -118,6 +119,7 @@ class MEDIA_EXPORT NativeAudioSources {
         captures;
   };
   InputChoice& Choice(const std::string& endpoint);
+  void PruneChoice(const std::string& endpoint);
   void BeforeCapture(const std::string& endpoint, base::TimeTicks capture);
 
   std::map<std::string, Source> sources_;

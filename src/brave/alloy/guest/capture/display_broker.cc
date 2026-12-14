@@ -263,7 +263,8 @@ void DisplayBroker::OnAudioStartAnswer(Endpoint endpoint,
                            weak_factory_.GetWeakPtr(), endpoint)},
       base::BindOnce(&DisplayBroker::OnRegistered, weak_factory_.GetWeakPtr(),
                      endpoint));
-  if (stream->muted) {
+  stream = FindLive(endpoint);
+  if (stream && stream->muted) {
     audio_transport_->SetMuted(endpoint, true);
   }
 }
@@ -319,9 +320,16 @@ bool DisplayBroker::PushAudio(uint64_t stream_id, MicrophonePacket packet) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   const auto endpoint = FindStream(stream_id);
   auto* stream = endpoint.is_empty() ? nullptr : FindLive(endpoint);
-  return stream && stream->info.kind == DisplayStreamKind::kAudio &&
-         stream->recording &&
-         audio_transport_->Push(endpoint, std::move(packet));
+  if (!stream || stream->info.kind != DisplayStreamKind::kAudio) {
+    return false;
+  }
+  if (!stream->recording) {
+    RecordPreRecordingDrop(&stream->pre_recording_gap,
+                           &stream->pre_recording_drops, packet);
+    return false;
+  }
+  AttachPreRecordingGap(&stream->pre_recording_gap, &packet);
+  return audio_transport_->Push(endpoint, std::move(packet));
 }
 
 AudioWriteResult DisplayBroker::WriteAudio(uint64_t stream_id,
@@ -382,6 +390,10 @@ void DisplayBroker::OnRegistered(Endpoint endpoint, bool registered) {
   }
   if (!registered) {
     End(endpoint, CaptureEndReason::kStartFailed);
+    return;
+  }
+  if (it->second.pending_device_error) {
+    End(endpoint, CaptureEndReason::kDeviceError);
     return;
   }
   it->second.stage = Stage::kLive;
@@ -476,9 +488,16 @@ void DisplayBroker::RevokeDocument(CaptureViewOwner::Document document,
 bool DisplayBroker::DeviceError(uint64_t stream_id) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   const auto endpoint = FindStream(stream_id);
-  if (endpoint.is_empty() || streams_.at(endpoint).stage != Stage::kLive ||
-      !owner_->referee().Pending(streams_.at(endpoint).ticket)) {
+  auto* stream = endpoint.is_empty() ? nullptr : FindLive(endpoint);
+  if (!stream || stream->stage == Stage::kPending) {
     return false;
+  }
+  if (stream->stage == Stage::kRegistering) {
+    if (stream->pending_device_error) {
+      return false;
+    }
+    stream->pending_device_error = true;
+    return true;
   }
   End(endpoint, CaptureEndReason::kDeviceError);
   return true;
@@ -583,8 +602,22 @@ void DisplayBroker::End(Endpoint endpoint,
   auto& stream = it->second;
   stream.end_reason = reason;
   stream.failure = failure;
-  owner_->referee().Resolve(stream.ticket,
-                            guest::ViewReferee::Outcome::kCancelled);
+  // Before publication, claim both unpublished tickets synchronously so a
+  // second queued start failure cannot overwrite the first failure's error.
+  std::vector<guest::ViewReferee::Ticket> tickets{stream.ticket};
+  if (!stream.published && !stream.sibling.is_empty()) {
+    if (auto* sibling = FindLive(stream.sibling)) {
+      sibling->end_reason = reason;
+      sibling->failure = failure;
+      tickets.push_back(sibling->ticket);
+    }
+  }
+  if (tickets.size() == 1) {
+    owner_->referee().Resolve(stream.ticket,
+                              guest::ViewReferee::Outcome::kCancelled);
+  } else {
+    owner_->referee().RetireTickets(tickets);
+  }
 }
 
 void DisplayBroker::OnTicketEnded(Endpoint endpoint) {
@@ -620,8 +653,9 @@ void DisplayBroker::OnTicketEnded(Endpoint endpoint) {
                                      base::unexpected(stream.failure)));
   }
   if (stream.info.kind == DisplayStreamKind::kAudio) {
-    const auto accounting = TakeAudioStreamAccounting(
+    auto accounting = TakeAudioStreamAccounting(
         *audio_transport_, endpoint, stream.front.get());
+    accounting.ingress.dropped_packets += stream.pre_recording_drops;
     provider_->OnAudioStreamAccounting(stream.info.owner.generation,
                                        stream.end_reason, accounting.ingress,
                                        accounting.app_pending);

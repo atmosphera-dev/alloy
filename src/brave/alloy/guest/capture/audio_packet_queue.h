@@ -30,6 +30,7 @@ class AudioPacketQueue {
   void Sent();
   // Removes and returns the waiting packets (not the one in flight).
   std::deque<MicrophonePacket> TakeWaiting();
+  size_t waiting() const;
   size_t free() const;
 
  private:
@@ -37,6 +38,13 @@ class AudioPacketQueue {
   std::deque<MicrophonePacket> waiting_;
   bool in_flight_ = false;
 };
+
+// Snapshot of browser ingress accounting including packets still waiting in
+// |queue| (which an explicit Revoke will discard without reaching the utility),
+// without double-counting once TakeWaiting() has already drained them.
+MicrophoneIngressAccounting SnapshotMicrophoneIngress(
+    const MicrophonePacketDelivery& delivery,
+    const AudioPacketQueue& queue);
 
 }  // namespace alloy::capture
 

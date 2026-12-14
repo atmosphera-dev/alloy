@@ -146,6 +146,8 @@ class CameraBroker {
     bool reconfigured = false;
     // Set as a stream ends for Reconfigure: its endpoint carries on.
     bool keep_endpoint = false;
+    // Late device error reported while registration is still in flight.
+    bool pending_device_error = false;
   };
 
   // A stream's pending start, with the transport's front attached.

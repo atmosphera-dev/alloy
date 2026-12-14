@@ -501,5 +501,21 @@ TEST(NativeAudioSourcesTest, EchoReferenceSetBeforeListeningIsUsed) {
   EXPECT_EQ(reference, echo.app_reference());
 }
 
+TEST(NativeAudioSourcesTest, RevokedChoiceIsRemovedWhenLastWatcherLeaves) {
+  NativeAudioSources sources;
+  const auto endpoint = base::UnguessableToken::Create().ToString();
+  const auto reference = base::UnguessableToken::Create().ToString();
+  ASSERT_TRUE(sources.Register(endpoint, 1, kMinAudioCapacity));
+  ASSERT_TRUE(sources.RegisterReference(reference, 1));
+  ASSERT_TRUE(sources.SetInputReference(endpoint, reference));
+  {
+    auto watch = sources.WatchInputReference(
+        endpoint, base::BindRepeating([](const std::string&) {}));
+    sources.Revoke(endpoint);
+    EXPECT_EQ(1u, sources.ChoiceCountForTest());
+  }
+  EXPECT_EQ(0u, sources.ChoiceCountForTest());
+}
+
 }  // namespace
 }  // namespace alloy::capture

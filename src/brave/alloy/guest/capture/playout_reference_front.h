@@ -81,6 +81,9 @@ class PlayoutReferenceFront
   };
   explicit PlayoutReferenceFront(int channels);
   ~PlayoutReferenceFront();
+  void DeliverToConsumer(ConsumerId id,
+                         Deliver deliver,
+                         PlayoutDelivery delivery);
 
   const int channels_;
   mutable base::Lock lock_;

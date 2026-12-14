@@ -202,5 +202,19 @@ TEST_F(PlayoutReferenceFrontTest, WritesFromAnyThread) {
   EXPECT_EQ(2u, log.packets.size());
 }
 
+TEST_F(PlayoutReferenceFrontTest, EndSuppressesAlreadyQueuedDeliveries) {
+  auto front = PlayoutReferenceFront::Create(48000, 1);
+  ConsumerLog log;
+  const auto consumer = Attach(*front, log);
+  front->AddFreeSlots(consumer, 8);
+  ASSERT_EQ(kAccepted, Write(*front, 0, 480));
+  front->Reset();
+  front->End();
+  tasks_.RunUntilIdle();
+  EXPECT_TRUE(log.packets.empty());
+  EXPECT_TRUE(log.events.empty());
+  EXPECT_EQ(1, log.ended);
+}
+
 }  // namespace
 }  // namespace alloy::capture

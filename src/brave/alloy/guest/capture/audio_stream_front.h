@@ -68,6 +68,7 @@ class AudioStreamFront : public base::RefCountedThreadSafe<AudioStreamFront> {
   mutable base::Lock lock_;
   std::optional<AudioPacketizer> packetizer_ GUARDED_BY(lock_);
   size_t free_ GUARDED_BY(lock_) = 0;
+  bool accepting_ GUARDED_BY(lock_) = false;
   bool muted_ GUARDED_BY(lock_) = false;
   bool ended_ GUARDED_BY(lock_) = false;
 };

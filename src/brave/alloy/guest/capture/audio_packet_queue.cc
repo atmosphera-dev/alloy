@@ -37,9 +37,21 @@ std::deque<MicrophonePacket> AudioPacketQueue::TakeWaiting() {
   return std::exchange(waiting_, {});
 }
 
+size_t AudioPacketQueue::waiting() const {
+  return waiting_.size();
+}
+
 size_t AudioPacketQueue::free() const {
   const size_t used = waiting_.size() + (in_flight_ ? 1 : 0);
   return used < capacity_ ? capacity_ - used : 0;
+}
+
+MicrophoneIngressAccounting SnapshotMicrophoneIngress(
+    const MicrophonePacketDelivery& delivery,
+    const AudioPacketQueue& queue) {
+  auto accounting = delivery.Accounting();
+  accounting.dropped_packets += queue.waiting();
+  return accounting;
 }
 
 }  // namespace alloy::capture

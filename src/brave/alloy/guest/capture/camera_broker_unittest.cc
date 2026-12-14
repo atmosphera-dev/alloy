@@ -702,5 +702,23 @@ TEST_F(CameraBrokerTest, HasAnyGrantReflectsActiveDocumentGrantsOnly) {
   EXPECT_FALSE(broker_->HasAnyGrant(other));
 }
 
+TEST_F(CameraBrokerTest,
+       DeviceErrorDuringRegistrationRetiresInsteadOfPublishing) {
+  EXPECT_TRUE(broker_->Grant(document_, "test-camera"));
+  Start();
+  const auto id = provider_->last_generation;
+  ASSERT_TRUE(provider_->reply->Started(kFormat, 2));
+  task_environment_.RunUntilIdle();
+  ASSERT_TRUE(broker_->DeviceError(id));
+  EXPECT_FALSE(broker_->DeviceError(id));
+  std::move(transport_->registered).Run(true);
+  task_environment_.RunUntilIdle();
+  ASSERT_TRUE(ready_);
+  EXPECT_FALSE(ready_->has_value());
+  EXPECT_EQ(1, ready_count_);
+  EXPECT_EQ(std::vector{CaptureEndReason::kDeviceError}, provider_->endings);
+  EXPECT_EQ(std::vector{endpoint_}, transport_->revocations);
+}
+
 }  // namespace
 }  // namespace alloy::capture

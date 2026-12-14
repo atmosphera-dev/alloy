@@ -220,10 +220,13 @@ class DisplayBroker {
     // The other stream of the same request, if any.
     Endpoint sibling;
     bool published = false;
+    bool pending_device_error = false;
     // Audio streams.
     scoped_refptr<AudioStreamStart> audio_reply;
     bool recording = false;
     bool muted = false;
+    uint64_t pre_recording_drops = 0;
+    MicrophonePacketGap pre_recording_gap;
     // Audio streams: the app's any-thread writer (gap 5).
     scoped_refptr<AudioStreamFront> front;
     // Video streams: the transport's front for the app's frames, if any.

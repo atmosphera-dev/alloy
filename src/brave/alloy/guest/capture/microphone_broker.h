@@ -132,6 +132,14 @@ AudioStreamAccounting TakeAudioStreamAccounting(
     base::UnguessableToken endpoint,
     const AudioStreamFront* front);
 
+// Records an audio packet rejected before native recording started so its
+// loss is counted in ingress accounting and carried as a gap into later audio.
+void RecordPreRecordingDrop(MicrophonePacketGap* pending_gap,
+                            uint64_t* dropped,
+                            const MicrophonePacket& packet);
+void AttachPreRecordingGap(MicrophonePacketGap* pending_gap,
+                           MicrophonePacket* packet);
+
 // One per view. Only the view's native adapter may mint or retire documents.
 // Document retirement must be driven by exact browser-document lifetime, not
 // main-frame state or picture generations. Requests are the view's
@@ -243,6 +251,9 @@ class MicrophoneBroker : public base::RefCounted<MicrophoneBroker> {
     Stage stage = Stage::kPending;
     bool recording = false;
     bool muted = false;
+    bool pending_device_error = false;
+    uint64_t pre_recording_drops = 0;
+    MicrophonePacketGap pre_recording_gap;
     // The app's any-thread writer (gap 5); re-chunks once Started.
     scoped_refptr<AudioStreamFront> front;
     CaptureStopReason stop_reason = CaptureStopReason::kUnspecified;

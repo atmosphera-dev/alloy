@@ -111,17 +111,13 @@ MicrophoneIngressResult NativeAudioSources::Push(
 
 void NativeAudioSources::Revoke(const std::string& endpoint) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (const auto choice = choices_.find(endpoint);
-      choice != choices_.end() && choice->second.watchers->empty() &&
-      choice->second.captures->empty()) {
-    choices_.erase(choice);
-  }
   const auto entry = sources_.extract(endpoint);
   if (!entry.empty() && entry.mapped().stream) {
     auto* stream = entry.mapped().stream.get();
     entry.mapped().stream = nullptr;
     stream->Revoke();
   }
+  PruneChoice(endpoint);
 }
 
 bool NativeAudioSources::RegisterReference(const std::string& reference,
@@ -173,10 +169,11 @@ void NativeAudioSources::RevokeReference(const std::string& reference) {
   if (!references_.erase(reference)) {
     return;
   }
-  for (auto& [endpoint, choice] : choices_) {
-    if (choice.reference == reference) {
-      choice.reference.clear();
-      choice.watchers->Notify(choice.reference);
+  for (auto it = choices_.begin(); it != choices_.end();) {
+    auto current = it++;
+    if (current->second.reference == reference) {
+      current->second.reference.clear();
+      current->second.watchers->Notify(current->second.reference);
     }
   }
 }
@@ -189,8 +186,24 @@ NativeAudioSources::InputChoice& NativeAudioSources::Choice(
         base::RepeatingCallbackList<void(const std::string&)>>();
     it->second.captures = std::make_unique<
         base::RepeatingCallbackList<void(base::TimeTicks)>>();
+    auto prune = base::BindRepeating(&NativeAudioSources::PruneChoice,
+                                     weak_factory_.GetWeakPtr(), endpoint);
+    it->second.watchers->set_removal_callback(prune);
+    it->second.captures->set_removal_callback(std::move(prune));
   }
   return it->second;
+}
+
+void NativeAudioSources::PruneChoice(const std::string& endpoint) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (sources_.contains(endpoint)) {
+    return;
+  }
+  if (const auto choice = choices_.find(endpoint);
+      choice != choices_.end() && choice->second.watchers->empty() &&
+      choice->second.captures->empty()) {
+    choices_.erase(choice);
+  }
 }
 
 bool NativeAudioSources::SetInputReference(const std::string& endpoint,

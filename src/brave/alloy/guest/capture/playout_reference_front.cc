@@ -56,7 +56,10 @@ AudioWriteResult PlayoutReferenceFront::Write(const float* interleaved,
                          delivery.packets};
     // Posted under the lock, so concurrent writers' packets keep their order.
     consumer.sequence->PostTask(
-        FROM_HERE, base::BindOnce(consumer.deliver, std::move(copy)));
+        FROM_HERE,
+        base::BindOnce(&PlayoutReferenceFront::DeliverToConsumer,
+                       base::WrapRefCounted(this), id, consumer.deliver,
+                       std::move(copy)));
   }
   return result;
 }
@@ -70,8 +73,22 @@ void PlayoutReferenceFront::Reset() {
   for (auto& [id, consumer] : consumers_) {
     consumer.sequence->PostTask(
         FROM_HERE,
-        base::BindOnce(consumer.deliver, PlayoutDelivery{.restart = true}));
+        base::BindOnce(&PlayoutReferenceFront::DeliverToConsumer,
+                       base::WrapRefCounted(this), id, consumer.deliver,
+                       PlayoutDelivery{.restart = true}));
   }
+}
+
+void PlayoutReferenceFront::DeliverToConsumer(ConsumerId id,
+                                              Deliver deliver,
+                                              PlayoutDelivery delivery) {
+  {
+    base::AutoLock lock(lock_);
+    if (ended_ || !consumers_.contains(id)) {
+      return;
+    }
+  }
+  deliver.Run(std::move(delivery));
 }
 
 PlayoutReferenceFront::ConsumerId PlayoutReferenceFront::Attach(

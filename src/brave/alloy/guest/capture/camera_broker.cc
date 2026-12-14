@@ -236,7 +236,12 @@ void CameraBroker::Unbind(CaptureEndReason reason) {
 void CameraBroker::DeviceError(Endpoint endpoint) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   const auto it = streams_.find(endpoint);
-  if (it != streams_.end() && it->second.stage == Stage::kLive) {
+  if (it == streams_.end() || !owner_->referee().Pending(it->second.ticket)) {
+    return;
+  }
+  if (it->second.stage == Stage::kRegistering) {
+    it->second.pending_device_error = true;
+  } else if (it->second.stage == Stage::kLive) {
     End(endpoint, CaptureEndReason::kDeviceError);
   }
 }
@@ -273,8 +278,19 @@ bool CameraBroker::EndStream(uint64_t stream_id) {
 bool CameraBroker::DeviceError(uint64_t stream_id) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   const auto endpoint = FindStream(stream_id);
-  if (!endpoint || streams_.at(*endpoint).stage != Stage::kLive) {
+  if (!endpoint) {
     return false;
+  }
+  auto& stream = streams_.at(*endpoint);
+  if (stream.stage == Stage::kPending) {
+    return false;
+  }
+  if (stream.stage == Stage::kRegistering) {
+    if (stream.pending_device_error) {
+      return false;
+    }
+    stream.pending_device_error = true;
+    return true;
   }
   End(*endpoint, CaptureEndReason::kDeviceError);
   return true;
@@ -332,6 +348,10 @@ void CameraBroker::OnRegistered(Endpoint endpoint, bool registered) {
     return;
   }
   auto& stream = it->second;
+  if (stream.pending_device_error) {
+    End(endpoint, CaptureEndReason::kDeviceError);
+    return;
+  }
   stream.stage = Stage::kLive;
   if (stream.observer.live) {
     std::move(stream.observer.live).Run(endpoint);

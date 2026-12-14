@@ -78,6 +78,7 @@ VideoFramePool::SubmitResult VideoStreamFront::Submit(
   }
   const auto result = pool_->Submit(credit);
   if (result != VideoFramePool::SubmitResult::kAccepted) {
+    pool_->Abandon(credit);
     return result;
   }
   last_capture_ = captured;

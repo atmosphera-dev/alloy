@@ -53,5 +53,26 @@ TEST(AudioPacketQueueTest, PacketsLeaveInOrderAndWaitingCanBeTaken) {
   EXPECT_EQ(7u, queue.free());
 }
 
+TEST(AudioPacketQueueTest, SnapshotCountsWaitingPacketsWithoutDoubleCounting) {
+  MicrophonePacketDelivery delivery(base::Milliseconds(10), {});
+  AudioPacketQueue queue(8);
+  ASSERT_TRUE(queue.Add(Numbered(1)));
+  ASSERT_TRUE(queue.Add(Numbered(2)));
+  ASSERT_TRUE(queue.Add(Numbered(3)));
+  ASSERT_TRUE(queue.Send());
+  delivery.Begin({});
+  // 1 in flight (non-final), 2 waiting in queue.
+  auto snap = SnapshotMicrophoneIngress(delivery, queue);
+  EXPECT_EQ(2u, snap.dropped_packets);
+  EXPECT_FALSE(snap.downstream_results_final);
+  // After End() drains waiting into delivery, Snapshot does not double-count.
+  for (const auto& packet : queue.TakeWaiting()) {
+    delivery.Drop({packet.gap_duration, packet.gap_count});
+  }
+  auto after = SnapshotMicrophoneIngress(delivery, queue);
+  EXPECT_EQ(2u, after.dropped_packets);
+  EXPECT_FALSE(after.downstream_results_final);
+}
+
 }  // namespace
 }  // namespace alloy::capture

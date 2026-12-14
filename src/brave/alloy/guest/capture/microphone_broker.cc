@@ -36,6 +36,26 @@ AudioStreamAccounting TakeAudioStreamAccounting(
           front ? front->pending_gap() : MicrophonePacketGap()};
 }
 
+void RecordPreRecordingDrop(MicrophonePacketGap* pending_gap,
+                            uint64_t* dropped,
+                            const MicrophonePacket& packet) {
+  ++(*dropped);
+  pending_gap->Accumulate({packet.gap_duration, packet.gap_count});
+  pending_gap->Accumulate(
+      {base::Seconds(1) * kAudioPacketFrames / kAudioSampleRate, 1});
+}
+
+void AttachPreRecordingGap(MicrophonePacketGap* pending_gap,
+                           MicrophonePacket* packet) {
+  if (!pending_gap->count) {
+    return;
+  }
+  MicrophonePacketGap combined = std::exchange(*pending_gap, {});
+  combined.Accumulate({packet->gap_duration, packet->gap_count});
+  packet->gap_duration = combined.duration;
+  packet->gap_count = combined.count;
+}
+
 MicrophoneBroker::MicrophoneBroker(
     std::shared_ptr<CaptureViewOwner> owner,
     std::unique_ptr<MicrophoneTransport> transport)
@@ -79,6 +99,9 @@ MicrophoneBroker::Binding MicrophoneBroker::Bind(
   }
   scoped_refptr<MicrophoneBroker> keep_alive(this);
   Unbind(binding_);
+  if (closed_) {
+    return {};
+  }
   binding_ = Binding::Create();
   provider_ = std::move(provider);
   return binding_;
@@ -97,6 +120,7 @@ void MicrophoneBroker::RetireAll(CaptureEndReason reason) {
   if (!provider_) {
     return;
   }
+  auto provider = std::move(provider_);
   const bool had_devices = !catalog_.empty();
   binding_ = {};
   catalog_.clear();
@@ -114,7 +138,7 @@ void MicrophoneBroker::RetireAll(CaptureEndReason reason) {
                         [](std::shared_ptr<MicrophoneProvider> provider) {
                           provider->OnUnbound();
                         },
-                        std::move(provider_)));
+                        std::move(provider)));
 }
 
 bool HasVisibleMicrophoneCatalogChanged(
@@ -345,6 +369,10 @@ void MicrophoneBroker::OnStartAnswer(Endpoint endpoint,
                            weak_factory_.GetWeakPtr(), endpoint)},
       base::BindOnce(&MicrophoneBroker::OnRegistered,
                      weak_factory_.GetWeakPtr(), endpoint));
+  stream = FindLive(endpoint);
+  if (!stream) {
+    return;
+  }
   if (stream->muted) {
     transport_->SetMuted(endpoint, true);
   }
@@ -362,6 +390,10 @@ void MicrophoneBroker::OnRegistered(Endpoint endpoint, bool registered) {
   scoped_refptr<MicrophoneBroker> keep_alive(this);
   if (!registered) {
     End(endpoint, CaptureEndReason::kStartFailed);
+    return;
+  }
+  if (stream->pending_device_error) {
+    End(endpoint, CaptureEndReason::kDeviceError);
     return;
   }
   stream->stage = Stage::kLive;
@@ -447,8 +479,16 @@ bool MicrophoneBroker::PushAudio(uint64_t stream_id, MicrophonePacket packet) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   const auto endpoint = FindStream(stream_id);
   auto* stream = endpoint.is_empty() ? nullptr : FindLive(endpoint);
-  return stream && stream->recording &&
-         transport_->Push(endpoint, std::move(packet));
+  if (!stream) {
+    return false;
+  }
+  if (!stream->recording) {
+    RecordPreRecordingDrop(&stream->pre_recording_gap,
+                           &stream->pre_recording_drops, packet);
+    return false;
+  }
+  AttachPreRecordingGap(&stream->pre_recording_gap, &packet);
+  return transport_->Push(endpoint, std::move(packet));
 }
 
 bool MicrophoneBroker::EndStream(uint64_t stream_id) {
@@ -472,8 +512,15 @@ bool MicrophoneBroker::DeviceError(uint64_t stream_id) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   const auto endpoint = FindStream(stream_id);
   auto* stream = endpoint.is_empty() ? nullptr : FindLive(endpoint);
-  if (!stream || stream->stage != Stage::kLive) {
+  if (!stream || stream->stage == Stage::kPending) {
     return false;
+  }
+  if (stream->stage == Stage::kRegistering) {
+    if (stream->pending_device_error) {
+      return false;
+    }
+    stream->pending_device_error = true;
+    return true;
   }
   scoped_refptr<MicrophoneBroker> keep_alive(this);
   End(endpoint, CaptureEndReason::kDeviceError);
@@ -566,8 +613,9 @@ void MicrophoneBroker::OnTicketEnded(Endpoint endpoint) {
                                                 stream.failure));
   }
   const auto id = stream.info.owner.generation;
-  const auto accounting = TakeAudioStreamAccounting(*transport_, endpoint,
-                                                    stream.front.get());
+  auto accounting = TakeAudioStreamAccounting(*transport_, endpoint,
+                                              stream.front.get());
+  accounting.ingress.dropped_packets += stream.pre_recording_drops;
   stream.provider->OnAudioStreamAccounting(id, stream.end_reason,
                                            accounting.ingress,
                                            accounting.app_pending);

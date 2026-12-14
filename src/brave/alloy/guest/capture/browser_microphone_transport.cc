@@ -145,7 +145,8 @@ class AudioServiceMicrophoneTransport final
   MicrophoneIngressAccounting Accounting(Endpoint endpoint) const override {
     const auto found = endpoints_.find(endpoint);
     if (found == endpoints_.end()) return {};
-    return found->second.delivery.Accounting();
+    return SnapshotMicrophoneIngress(found->second.delivery,
+                                     found->second.queue);
   }
 
  private:

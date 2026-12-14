@@ -75,8 +75,10 @@ class TestProvider final : public DisplayProvider {
                                MicrophoneIngressAccounting ingress,
                                MicrophonePacketGap app_pending) override {
     events.push_back("audio-accounting");
+    accounted_ingress.push_back(ingress);
     accounted_pending.push_back(app_pending);
   }
+  std::vector<MicrophoneIngressAccounting> accounted_ingress;
   std::vector<MicrophonePacketGap> accounted_pending;
 
   std::shared_ptr<DisplayConsent> consent;
@@ -734,6 +736,93 @@ TEST_F(DisplayBrokerTest, HasActiveVideoStreamReflectsLiveDocumentVideoOnly) {
   EXPECT_TRUE(broker_->HasActiveVideoStream(document_));
   owner_->RetireDocument(document_);
   EXPECT_FALSE(broker_->HasActiveVideoStream(document_));
+}
+
+TEST_F(DisplayAudioBrokerTest,
+       FirstStartFailureWinsAcrossQueuedSiblingFailuresInBothOrders) {
+  for (const bool audio_first : {true, false}) {
+    provider_->consent.reset();
+    ready_.reset();
+    ready_count_ = 0;
+    provider_->endings.clear();
+    provider_->ended_ids.clear();
+    auto release = Request(/*audio=*/true);
+    ASSERT_TRUE(provider_->consent->Allow({kScreen, true}));
+    task_environment_.RunUntilIdle();
+    if (audio_first) {
+      ASSERT_TRUE(provider_->audio_reply->Fail(CaptureStartFailure::kNotFound));
+      ASSERT_TRUE(provider_->reply->Fail(CaptureStartFailure::kBusy));
+    } else {
+      ASSERT_TRUE(provider_->reply->Fail(CaptureStartFailure::kBusy));
+      ASSERT_TRUE(provider_->audio_reply->Fail(CaptureStartFailure::kNotFound));
+    }
+    task_environment_.RunUntilIdle();
+    ASSERT_TRUE(ready_);
+    EXPECT_EQ(audio_first ? CaptureStartFailure::kNotFound
+                          : CaptureStartFailure::kBusy,
+              ready_->error());
+    EXPECT_EQ(1, ready_count_);
+    EXPECT_EQ((std::vector{CaptureEndReason::kStartFailed,
+                           CaptureEndReason::kStartFailed}),
+              provider_->endings);
+  }
+}
+
+TEST_F(DisplayAudioBrokerTest,
+       DeviceErrorDuringAudioRegistrationRetiresInsteadOfPublishing) {
+  auto release = Request(/*audio=*/true);
+  ASSERT_TRUE(provider_->consent->Allow({kScreen, true}));
+  task_environment_.RunUntilIdle();
+  ASSERT_TRUE(provider_->reply->Started(kInitial, 3));
+  ASSERT_TRUE(provider_->audio_reply->Started(2, 8));
+  task_environment_.RunUntilIdle();
+  std::move(transport_->registered).Run(true);
+  ASSERT_TRUE(broker_->DeviceError(provider_->audio_id));
+  EXPECT_FALSE(broker_->DeviceError(provider_->audio_id));
+  std::move(audio_->registered).Run(true);
+  task_environment_.RunUntilIdle();
+  ASSERT_TRUE(ready_);
+  EXPECT_FALSE(ready_->has_value());
+  EXPECT_EQ((std::vector{CaptureEndReason::kDeviceError,
+                         CaptureEndReason::kDeviceError}),
+            provider_->endings);
+}
+
+TEST_F(DisplayBrokerTest,
+       DeviceErrorDuringVideoRegistrationRetiresInsteadOfPublishing) {
+  auto release = Request();
+  ASSERT_TRUE(provider_->consent->Allow({kScreen, false}));
+  task_environment_.RunUntilIdle();
+  ASSERT_TRUE(provider_->reply->Started(kInitial, 3));
+  task_environment_.RunUntilIdle();
+  ASSERT_TRUE(broker_->DeviceError(provider_->stream_id));
+  std::move(transport_->registered).Run(true);
+  task_environment_.RunUntilIdle();
+  ASSERT_TRUE(ready_);
+  EXPECT_FALSE(ready_->has_value());
+  EXPECT_EQ(std::vector{CaptureEndReason::kDeviceError}, provider_->endings);
+}
+
+TEST_F(DisplayAudioBrokerTest, PreRecordingPushAudioDropIsCountedAndCarriesGap) {
+  auto release = StartPair();
+  std::move(audio_->registered).Run(true);
+  MicrophonePacket early{std::vector<float>(2 * 480, 0.25f),
+                         base::TimeTicks() + base::Seconds(1), {}, 0};
+  EXPECT_FALSE(broker_->PushAudio(provider_->audio_id, std::move(early)));
+  std::move(audio_->events.started).Run();
+  MicrophonePacket live{std::vector<float>(2 * 480, 0.5f),
+                        base::TimeTicks() + base::Seconds(1) +
+                            base::Milliseconds(10),
+                        {},
+                        0};
+  EXPECT_TRUE(broker_->PushAudio(provider_->audio_id, std::move(live)));
+  ASSERT_EQ(1u, audio_->packets.size());
+  EXPECT_EQ(1u, audio_->packets[0].gap_count);
+  EXPECT_EQ(base::Milliseconds(10), audio_->packets[0].gap_duration);
+  ASSERT_TRUE(broker_->EndStream(provider_->audio_id));
+  task_environment_.RunUntilIdle();
+  ASSERT_EQ(1u, provider_->accounted_ingress.size());
+  EXPECT_EQ(1u, provider_->accounted_ingress[0].dropped_packets);
 }
 
 }  // namespace

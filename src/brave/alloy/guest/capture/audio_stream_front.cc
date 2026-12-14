@@ -31,7 +31,8 @@ AudioWriteResult AudioStreamFront::Write(const float* interleaved,
   }
   std::vector<MicrophonePacket> packets;
   const auto result = packetizer_->Write(interleaved, frames, first_sample,
-                                         frames_lost_before, free_, &packets);
+                                         frames_lost_before, free_, &packets,
+                                         accepting_);
   free_ -= packets.size();
   const auto gap =
       publish_gaps_ ? packetizer_->TakePendingGap() : MicrophonePacketGap();
@@ -59,6 +60,9 @@ void AudioStreamFront::Start(int channels) {
 void AudioStreamFront::AddFreeSlots(size_t slots) {
   DCHECK(sequence_->RunsTasksInCurrentSequence());
   base::AutoLock lock(lock_);
+  if (slots > 0) {
+    accepting_ = true;
+  }
   free_ += slots;
 }
 

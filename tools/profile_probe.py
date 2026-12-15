@@ -573,6 +573,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if trial_kind == 'script':
                     meta = ('<meta http-equiv="origin-trial" content="'+trial_token+'">').encode()
                     body = body.replace(b'<meta charset="utf-8">', b'<meta charset="utf-8">'+meta)
+        elif path == '/guest-embedded-restart':
+            kind = 'text/html'
+            body = (REPO/'tools/testdata/guest-embedded-restart.html').read_bytes()
+        elif path == '/profile_embedded_frame_call.js':
+            kind = 'application/javascript'
+            body = (REPO/'tools/profile_embedded_frame_call.js').read_bytes()
         elif path.startswith('/page/'):
             label = path.rsplit('/', 1)[1]
             nonce = secrets.token_hex(8)

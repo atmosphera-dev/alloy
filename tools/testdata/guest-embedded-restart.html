@@ -1,0 +1,91 @@
+<!doctype html>
+<!-- SPDX-FileCopyrightText: 2026 Alex Indigo -->
+<!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
+<meta charset="utf-8">
+<title>Guest restart pending</title>
+<script defer src="/profile_embedded_frame_call.js"></script>
+<script>
+function check(ok, detail) {
+  if (!ok) throw Error(detail);
+}
+
+function checkData(samples, marker) {
+  const stages = ['frame', 'dedicated', 'shared', 'reread'];
+  const actors = ['frame', 'dedicated', 'shared'];
+  check(Object.keys(samples).length === stages.length, 'embedded data stage count');
+  for (const [index, stage] of stages.entries()) {
+    for (const namespace of ['default', 'named']) {
+      for (const kind of ['idb', 'cache', 'opfs']) {
+        for (const [position, actor] of actors.entries()) {
+          const expected = marker && position <= index ?
+            `${marker}|${namespace}|${actor}|${kind}` : null;
+          check(samples[stage][namespace][kind][actor] === expected,
+                `${stage} ${namespace} ${actor} ${kind}`);
+        }
+      }
+      const sync = marker && index >= 1 ? `${marker}|${namespace}|sync` : null;
+      check(samples[stage][namespace].sync === sync, `${stage} ${namespace} sync`);
+    }
+  }
+}
+
+async function memory(send, marker) {
+  const scalar = await send('scalar-read');
+  check(scalar.local === null && scalar.session === null, 'scalar survived restart');
+  checkData(await send('data-read'), null);
+  check(await send('sw-read') === null, 'service worker survived restart');
+  const before = await send('network-read');
+  check(!before.cookie && !before.echo.cookie, 'cookie survived restart');
+
+  const written = await send('scalar-write');
+  check(written.local === marker && written.session === marker, 'embedded scalar write failed');
+  checkData(await send('data-write'), marker);
+  const worker = await send('sw-write');
+  check(worker.marker === marker && JSON.stringify(worker) === JSON.stringify(await send('sw-read')),
+        'embedded worker did not activate and answer messages');
+  const after = await send('network-write');
+  check(after.cookie.includes('embedded_js=' + marker) && !after.cookie.includes('embedded_http=') &&
+        after.echo.cookie.includes('embedded_js=' + marker) &&
+        after.echo.cookie.includes('embedded_http=' + marker), 'cookie write failed');
+  const token = before.cache[0].cacheToken;
+  check(/^[a-f0-9]{32}$/.test(token), 'native cache token missing');
+  for (const {cache} of [before, after]) {
+    check(cache.length === 2 && cache.every(row => row.marker === marker && row.cacheToken === token),
+          'embedded HTTP cache was not reused while live');
+  }
+  return {cache_token: token};
+}
+
+async function stateless(send) {
+  const refused = await send('admission-read');
+  check(refused.cookie === '', 'stateless cookie admitted');
+  for (const kind of ['localStorage', 'sessionStorage', 'idb', 'cache', 'opfs',
+                      'bucket', 'bucketKeys', 'bucketDelete']) {
+    check(refused[kind] && refused[kind] !== 'admitted', 'stateless ' + kind + ' admitted');
+  }
+  check(refused.serviceWorker.api, 'native service worker API missing');
+  for (const operation of ['register', 'single', 'inventory']) {
+    const result = refused.serviceWorker[operation];
+    check(result.status === 'rejected' && result.message &&
+          ['NotSupportedError', 'InvalidStateError', 'SecurityError'].includes(result.name),
+          'stateless worker ' + operation);
+  }
+  return {refused};
+}
+
+async function exercise() {
+  const address = new URL(location.href);
+  const mode = address.searchParams.get('mode');
+  const marker = address.searchParams.get('marker');
+  check(/^(memory|stateless)$/.test(mode) && /^ALLOY_STATE_[a-f0-9]{32}$/.test(marker),
+        'invalid test case');
+  address.hostname = 'localhost';
+  const send = action => callEmbeddedFrame(address.origin, action, marker);
+  const receipt = mode === 'memory' ? await memory(send, marker) : await stateless(send);
+  document.title = 'ALLOY_RESTART_PASS ' + JSON.stringify(receipt);
+}
+
+addEventListener('DOMContentLoaded', () => {
+  exercise().catch(error => { document.title = 'ALLOY_RESTART_FAIL ' + error.message; });
+});
+</script>

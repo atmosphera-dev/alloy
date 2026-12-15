@@ -61,7 +61,6 @@ static int peer_memory_only;
 static alloy_network_state_t network_state;
 static int browser_count;
 static int bootstrap_browser;
-static int no_disk_bootstrap;
 static int persistent_only;
 static int memory_only;
 static int control_setup_started, control_setup_complete;
@@ -146,26 +145,6 @@ static cef_dialog_handler_t* CEF_CALLBACK get_dialogs(cef_client_t* self) {
 }
 static cef_request_handler_t* CEF_CALLBACK get_requests(cef_client_t* self) {
   return &requests;
-}
-static void remove_no_disk_transport(cef_command_line_t* command_line,
-                                    const char* stage) {
-  if (no_disk_bootstrap) {
-    cef_string_t key={0};text(&key,"alloy-no-disk");
-    if (command_line->is_read_only(command_line)) fail("read-only launch command line");
-    command_line->remove_switch(command_line,&key);
-    if (command_line->has_switch(command_line,&key)) fail("launch switch not removed");
-    cef_string_clear(&key);
-    printf("PROFILE_EVENT {\"event\":\"no-disk-command-line-test\",\"stage\":\"%s\"}\n",stage);
-  }
-  release_ref(command_line);
-}
-static void CEF_CALLBACK process_command_line(cef_app_t* self,
-    const cef_string_t* process_type,cef_command_line_t* command_line) {
-  remove_no_disk_transport(command_line,"bootstrap");
-}
-static void CEF_CALLBACK child_command_line(cef_browser_process_handler_t* self,
-    cef_command_line_t* command_line) {
-  remove_no_disk_transport(command_line,"child");
 }
 static int CEF_CALLBACK certificate_error(cef_request_handler_t* self,
     cef_browser_t* browser,cef_errorcode_t error,const cef_string_t* url,
@@ -385,7 +364,7 @@ static void CEF_CALLBACK created(cef_life_span_handler_t* self,
   if (!shares || (!persistent_only && (!no_cache_path || !isolated)) ||
       (persistent_only && no_cache_path)) fail("browser lost its native context mode");
   if (inject_no_disk_write && !no_disk_write_injected && !peer) {
-    if (!memory_only || !control_setup_complete || no_disk_bootstrap)
+    if (!memory_only || !control_setup_complete)
       fail("invalid post-barrier no-disk negative control");
     cef_string_utf8_t root={0};
     cef_string_utf16_to_utf8(profile_root.str,profile_root.length,&root);
@@ -540,7 +519,7 @@ static void make_browser(const cef_string_t* url,cef_request_context_t* request_
                                       dll_arg(request_context))) fail("browser creation refused");
 }
 static void start_stateless(void) {
-  if (!no_disk_bootstrap && !control_setup_complete)
+  if (!control_setup_complete)
     fail("no-disk context creation before native control persistence completion");
   printf("PROFILE_EVENT {\"event\":\"%s-start\"}\n",memory_only?"memory":"stateless");
   primary_scope_configured=0;
@@ -575,10 +554,6 @@ static void CEF_CALLBACK initialized(cef_browser_process_handler_t* self) {
     make_browser(&blank_url,shared_context);
     return;
   }
-  if (no_disk_bootstrap) {
-    start_stateless();
-    return;
-  }
   /* This explicit persistent parent is only fixture setup. Observe its native
    * startup/store completion and inventory it before starting the context. */
   cef_request_context_t* parent=cef_request_context_get_global_context();
@@ -606,9 +581,7 @@ int main(int argc,char** argv) {
   const char* file=getenv("ALLOY_PROFILE_SELECTED_FILE");
   const char* output=getenv("ALLOY_PROFILE_OUTPUT_FILE");
   const char* scope=getenv("ALLOY_PROFILE_EMBEDDED_SCOPE");
-  no_disk_bootstrap=getenv("ALLOY_PROFILE_NO_DISK")!=NULL;
   persistent_only=getenv("ALLOY_PROFILE_PERSISTENT")!=NULL;
-  if (persistent_only && no_disk_bootstrap) fail("conflicting native context modes");
   memory_only=getenv("ALLOY_PROFILE_MEMORY")!=NULL;
   inject_no_disk_write=getenv("ALLOY_PROFILE_INJECT_NO_DISK_WRITE")!=NULL;
   if (!url || !root || !network || !file || !output) return 9;
@@ -634,9 +607,7 @@ int main(int argc,char** argv) {
   control_persistence_callback.on_complete=control_persistence_complete;
   base(&dialogs.base,sizeof(dialogs));dialogs.on_file_dialog=file_dialog;
   app.get_browser_process_handler=get_process;
-  app.on_before_command_line_processing=process_command_line;
   process_handler.on_context_initialized=initialized;
-  process_handler.on_before_child_process_launch=child_command_line;
   process_handler.on_register_custom_preferences=register_preferences;
   client.get_render_handler=get_render; client.get_life_span_handler=get_life;
   client.get_display_handler=get_display;
@@ -652,8 +623,7 @@ int main(int argc,char** argv) {
   display.on_title_change=title_changed;
   cef_settings_t settings={0}; settings.size=sizeof(settings);
   settings.windowless_rendering_enabled=1;
-  if (!no_disk_bootstrap)
-    cef_string_copy(profile_root.str,profile_root.length,&settings.cache_path);
+  cef_string_copy(profile_root.str,profile_root.length,&settings.cache_path);
   cef_string_copy(profile_root.str,profile_root.length,&settings.root_cache_path);
   if (!cef_initialize(&args,&settings,&app,NULL)) return cef_get_exit_code();
   cef_run_message_loop();

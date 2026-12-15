@@ -7,7 +7,7 @@ const [port,base,mode,scope,phase,secret,eventLog]=process.argv.slice(2);
 __CDP_HELPERS__
 __EMBEDDED_FRAME_HELPERS__
 const embeddedBase=base.replace('127.0.0.1','localhost');
-const targets=await until(async()=>{const p=await pageTargets();return p.length===2?p:null},'two native no-disk browsers');
+const targets=await until(async()=>{const p=await pageTargets();return p.length===2?p:null},'two persistent-control browsers');
 const clients=await Promise.all(targets.map(connect));
 for(let n=0;n<2;n++){
   await clients[n].send('Page.enable');

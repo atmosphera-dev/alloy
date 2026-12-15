@@ -1,6 +1,11 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Explicit fontconfig and dconf system-state boundaries for browser probes."""
+"""Fontconfig/dconf allowances for in-process storage-mode proofs only.
+
+These fixtures measure browser storage separately from desktop system state.
+They do not prove guest process containment. The AlloyGuestSession restart probe
+inventories real default paths, including Fontconfig and dconf, without allowances.
+"""
 from fnmatch import fnmatchcase
 
 

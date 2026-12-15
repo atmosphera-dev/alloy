@@ -46,10 +46,12 @@ class AssemblyTest(unittest.TestCase):
             source=dict(commit='a' * 40, tree='b' * 40, sha256='c' * 64, dirty=False),
             configuration='Verify_Alloy',
             apply_fingerprint='d' * 64,
-            cef_api_hash='e' * 40,
+            cef_api_hash=acceptance.SDK_API_HASH,
             binaries={name: 'f' * 64 for name in acceptance.RUNTIME_BINARIES},
         )
         self.cpu = self.receipt('cpu', acceptance.CPU_COMPLETE)
+        self.cpu['sdk_examples'] = dict(status='pass', markers=[acceptance.SDK_PASS],
+                                        cef_api_hash=acceptance.SDK_API_HASH, evidence_sha256='e' * 64)
         self.package = self.receipt('package', acceptance.PACKAGE_PASS)
         self.ark = self.receipt('ark', acceptance.ARK_PASS)
 
@@ -66,6 +68,12 @@ class AssemblyTest(unittest.TestCase):
     def test_complete_receipts_pass(self):
         result = acceptance.assemble(self.cpu, self.package, self.ark)
         self.assertEqual(result['status'], acceptance.ACCEPTANCE_PASS)
+        self.assertEqual(result['sdk_examples'], self.cpu['sdk_examples'])
+
+    def test_cpu_requires_matching_sdk_examples(self):
+        for sdk in ({}, {**self.cpu['sdk_examples'], 'cef_api_hash': '0' * 40}):
+            with self.subTest(sdk=sdk), self.assertRaisesRegex(ValueError, 'SDK example evidence'):
+                acceptance.assemble(dict(self.cpu, sdk_examples=sdk), self.package, self.ark)
 
     def test_missing_row_fails(self):
         del self.cpu['rows']['10']
@@ -126,6 +134,28 @@ class AssemblyTest(unittest.TestCase):
                             del ark['rows']['6'][name]
                         with self.assertRaisesRegex(ValueError, name):
                             acceptance.assemble(self.cpu, self.package, ark)
+
+
+class SdkExampleTest(unittest.TestCase):
+    def test_example_must_report_exactly_one_pinned_hash(self):
+        expected = f'SDK_EXAMPLE_PASS {acceptance.SDK_API_HASH}\n'
+        self.assertEqual(acceptance.sdk_example_hash(expected, Path('run.log')),
+                         acceptance.SDK_API_HASH)
+        for text in ('', 'SDK_EXAMPLE_PASS ' + '0' * 40, expected * 2):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, 'Expected SDK API hash'):
+                acceptance.sdk_example_hash(text, Path('run.log'))
+
+    def test_compiler_dependencies_must_stay_inside_public_sdk(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sdk = Path(directory).resolve()
+            source = sdk / 'example.c'
+            depfile = sdk / 'example.d'
+            public = 'include/capi/alloy/alloy_guest_session_capi.h'
+            depfile.write_text(f'example.o: example.c \\\n {public}\n')
+            acceptance.validate_sdk_dependencies(depfile, source, sdk, sdk)
+            depfile.write_text(f'example.o: example.c {public} include/../private.h\n')
+            with self.assertRaisesRegex(ValueError, 'Private SDK includes.*private.h'):
+                acceptance.validate_sdk_dependencies(depfile, source, sdk, sdk)
 
 
 class ProducerReceiptTest(unittest.TestCase):

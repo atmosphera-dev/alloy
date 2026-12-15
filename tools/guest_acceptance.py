@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Collect and assemble the ten design-2 guest acceptance rows."""
 import argparse
+import ast
 import ctypes
 from dataclasses import dataclass
 import hashlib
@@ -11,14 +12,17 @@ import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 
 sys.dont_write_bytecode = True
 from ark_media_test import verify_bundle
 from guest_stream_probe import GPU_STREAM_CHECKS, STREAM_PASS
+from guest_test_support.sdk_compile import compile_consumer
 from workspace import temp_path, validate_output, workspace_path
 
 TOOLS = Path(__file__).resolve().parent
@@ -29,6 +33,19 @@ CPU_COMPLETE = 'CPU_COMPLETE_HARDWARE_PENDING'
 PACKAGE_PASS = 'GUEST_PACKAGE_PASS'
 ARK_PASS = 'GUEST_ARK_HARDWARE_PASS'
 ACCEPTANCE_PASS = 'GUEST_ACCEPTANCE_PASS'
+SDK_PASS = 'SDK_EXAMPLES_PASS'
+SDK_API_HASH = '79ed0c03b22116551d4b3e5c32cbe56f08f30a5d'
+SDK_EXAMPLES = TOOLS / 'guest_test_support/sdk_examples'
+# Same Linux header inventory as CEF's tools/make_distrib.py.
+SDK_HEADER_LISTS = {
+    'cef_paths.gypi': ('autogen_cpp_includes', 'autogen_capi_includes'),
+    'cef_paths2.gypi': ('includes_common', 'includes_common_capi', 'includes_capi',
+                        'includes_wrapper', 'includes_linux', 'includes_linux_capi'),
+}
+SDK_BUILD_HEADERS = (
+    'cef_api_versions.h', 'cef_color_ids.h', 'cef_command_ids.h', 'cef_config.h',
+    'cef_pack_resources.h', 'cef_pack_strings.h', 'cef_version.h',
+)
 
 RUNTIME_BINARIES = ('libcef.so', 'alloy_guest_host', 'alloy_guest_engine',
                     'alloy_guest_media_consumer')
@@ -234,6 +251,12 @@ def validate_receipt(kind, receipt):
     require(receipt.get('schema') == 1 and receipt.get('kind') == kind and
             receipt.get('status') == STATUSES[kind], f'{kind} receipt is incomplete')
     validate_identity(receipt.get('identity', {}))
+    if kind == 'cpu':
+        sdk = receipt.get('sdk_examples', {})
+        require(sdk.get('status') == 'pass' and sdk.get('markers') == [SDK_PASS]
+                and valid_digest(sdk.get('evidence_sha256'))
+                and sdk.get('cef_api_hash') == receipt['identity']['cef_api_hash'] == SDK_API_HASH,
+                'CPU receipt is missing matching public SDK example evidence')
     rows = receipt.get('rows', {})
     require(set(rows) == {str(number) for number in REQUIRED[kind]}, f'{kind} row set mismatch')
     for number, checks in REQUIRED[kind].items():
@@ -259,7 +282,8 @@ def assemble(cpu, package, ark):
         for number, checks in receipt['rows'].items():
             rows.setdefault(number, {}).update(checks)
     require(set(rows) == {str(number) for number in range(1, 11)}, 'Missing design-2 row')
-    return dict(schema=1, status=ACCEPTANCE_PASS, identity=cpu['identity'], rows=rows)
+    return dict(schema=1, status=ACCEPTANCE_PASS, identity=cpu['identity'], rows=rows,
+                sdk_examples=cpu['sdk_examples'])
 
 
 def digest(path):
@@ -382,6 +406,80 @@ def run_logged(command, log, env=None):
         result = subprocess.run(command, cwd=WORK, env=env, stdout=stream, stderr=subprocess.STDOUT)
     require(result.returncode == 0, f'exit {result.returncode}: {log}')
     return log.read_text(errors='replace')
+
+
+def stage_sdk_headers(out, sdk):
+    cef = out.parents[1] / 'cef'
+    for manifest, lists in SDK_HEADER_LISTS.items():
+        variables = ast.literal_eval((cef / manifest).read_text())['variables']
+        for key in lists:
+            for name in variables[key]:
+                target = sdk / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(cef / name, target)
+    for name in SDK_BUILD_HEADERS:
+        shutil.copyfile(out / 'gen/cef/include' / name, sdk / 'include' / name)
+    # The translator inventories interfaces, not the constants their headers include.
+    navigation_types = 'include/internal/alloy_guest_navigation_types.h'
+    shutil.copyfile(cef / navigation_types, sdk / navigation_types)
+    # The distribution replaces CEF's source-only net-error shim with the
+    # exported enum list. Do the same without adding Chromium to the search path.
+    transfers = ast.literal_eval((cef / 'tools/distrib/transfer.cfg').read_text())
+    for transfer in transfers:
+        target = sdk / transfer['target']
+        if target.is_relative_to(sdk / 'include'):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(cef / transfer['source'], target)
+
+
+def validate_sdk_dependencies(log, source, sdk, cwd):
+    # -MMD lists only non-system headers, including quoted and absolute includes.
+    _, colon, dependencies = log.read_text().replace('\\\n', ' ').partition(':')
+    paths = {(cwd / name).resolve() for name in shlex.split(dependencies)}
+    require(colon and source in paths and len(paths) > 1, f'Incomplete SDK dependencies: {log}')
+    private = sorted(path for path in paths - {source} if not path.is_relative_to(sdk / 'include'))
+    require(not private, f'Private SDK includes in {source.name}: {private}')
+
+
+def sdk_example_hash(text, log):
+    hashes = re.findall(r'^SDK_EXAMPLE_PASS ([^\s]+)$', text, re.M)
+    require(hashes == [SDK_API_HASH], f'Expected SDK API hash {SDK_API_HASH}, got {hashes}: {log}')
+    return hashes[0]
+
+
+def run_sdk_examples(out, evidence):
+    env = {key: os.environ[key] for key in ('PATH', 'TMPDIR', 'LANG') if key in os.environ}
+    env['LD_LIBRARY_PATH'] = str(out)
+    observations = {}
+    with tempfile.TemporaryDirectory(prefix='guest-sdk-') as directory:
+        sdk = Path(directory)
+        stage_sdk_headers(out, sdk)
+        for language, suffix in (('c', '.c'), ('cpp', '.cc')):
+            case = evidence / language
+            case.mkdir()
+            source = sdk / ('guest_settings' + suffix)
+            shutil.copyfile(SDK_EXAMPLES / source.name, source)
+            binary = sdk / ('guest-settings-' + language)
+            dependencies = case / (source.stem + '.d')
+            if language == 'c':
+                run_logged(['cc', '-std=c11', '-DCEF_API_VERSION=CEF_EXPERIMENTAL',
+                            '-I', sdk, '-MMD', '-MF', dependencies, source,
+                            out / 'libcef.so', '-o', binary], case / 'build.log', env)
+                cwd = WORK
+            else:
+                compile_consumer(source, binary, out, case, sdk_root=sdk, env=env)
+                dependencies.with_suffix('.o').unlink()
+                cwd = out.parents[1]
+            validate_sdk_dependencies(dependencies, source, sdk, cwd)
+            log = case / 'run.log'
+            observations[language] = dict(cef_api_hash=sdk_example_hash(run_logged([binary], log, env), log),
+                                          source_sha256=digest(source), dependencies_sha256=digest(dependencies),
+                                          build_sha256=digest(case / 'build.log'), run_sha256=digest(log))
+    result = evidence / 'sdk-examples.json'
+    save(result, dict(configuration=out.name, libcef_sha256=digest(out / 'libcef.so'),
+                      examples=observations))
+    print(SDK_PASS, flush=True)
+    return dict(passing((SDK_PASS,), result), cef_api_hash=SDK_API_HASH)
 
 
 def prepare(out, evidence, targets, manifest_path):
@@ -607,9 +705,11 @@ def gpu_run_proof(name, markers, source, evidence, identity, summary, hardware):
     return passing(markers, copied / 'receipt.json')
 
 
-def complete_receipt(kind, identity, rows, evidence, manifest_path):
+def complete_receipt(kind, identity, rows, evidence, manifest_path, *, sdk_examples=None):
     require(source_identity(manifest_path) == identity['source'], 'Source changed while running acceptance')
     receipt = dict(schema=1, kind=kind, status=STATUSES[kind], identity=identity, rows=rows)
+    if sdk_examples is not None:
+        receipt['sdk_examples'] = sdk_examples
     validate_receipt(kind, receipt)
     save(evidence / 'receipt.json', receipt)
     print(receipt['status'], flush=True)
@@ -618,7 +718,7 @@ def complete_receipt(kind, identity, rows, evidence, manifest_path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group(required=True)
-    action.add_argument('--check', choices=('cpu', 'package', 'ark-bundle', 'assemble'))
+    action.add_argument('--check', choices=('cpu', 'package', 'ark-bundle', 'assemble', 'sdk-examples'))
     action.add_argument('--write-source-manifest', type=Path)
     parser.add_argument('--out', type=Path)
     parser.add_argument('--evidence', type=Path)
@@ -643,6 +743,9 @@ def main():
     require(Path(os.environ['TMPDIR']).resolve() == temp_path(WORK) and evidence.is_relative_to(WORK),
             'Use the assigned guest workspace for TMPDIR and evidence')
     evidence.mkdir(parents=True)
+    if args.check == 'sdk-examples':
+        run_sdk_examples(out, evidence)
+        return
     if args.check == 'assemble':
         inputs = (args.cpu_evidence, args.pkg_evidence, args.ark_evidence)
         require(all(inputs), 'Assembly requires --cpu-evidence, --pkg-evidence and --ark-evidence')
@@ -662,7 +765,11 @@ def main():
                    render_node=args.render_node, strace=args.strace)
     if args.check == 'cpu':
         identity = prepare(out, evidence, BUILD_TARGETS, args.source_manifest)
-        complete_receipt('cpu', identity, cpu_rows(out, evidence, context), evidence, args.source_manifest)
+        sdk_dir = evidence / 'sdk-examples'
+        sdk_dir.mkdir()
+        sdk_examples = run_sdk_examples(out, sdk_dir)
+        complete_receipt('cpu', identity, cpu_rows(out, evidence, context), evidence, args.source_manifest,
+                         sdk_examples=sdk_examples)
     elif args.check == 'package':
         targets = ('alloy_guest_sdk_consumer', 'alloy_guest_media_consumer', 'alloy_guest_engine')
         identity = prepare(out, evidence, targets, args.source_manifest)
@@ -688,5 +795,5 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (ValueError, OSError, subprocess.SubprocessError) as error:
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
         sys.exit(f'Guest acceptance failed: {error}')

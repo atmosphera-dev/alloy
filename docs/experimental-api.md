@@ -2,15 +2,37 @@
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
 # Experimental SDK API
 
-Alloy's C++ declarations are in `include/alloy/alloy_profile.h` and
-`include/alloy/alloy_request_context.h`. CEF generates the corresponding
-`include/capi/alloy/*_capi.h` headers and C/C++ wrappers. Do not hand-write the
-bindings. These interfaces are experimental, not a stable ABI promise.
+Alloy's declarations live in `src/cef/include/alloy/` and ship in the SDK under
+`include/alloy/`. CEF's translator generates `include/capi/alloy/*_capi.h` and
+the C/C++ wrappers from these declarations. These interfaces are experimental;
+use bindings from the selected Alloy build rather than hand-writing them.
+
+| # | Header | Surface |
+|---|---|---|
+| 1 | `alloy_profile.h` | Encrypted profiles, keys, site records and locking |
+| 2 | `alloy_request_context.h` | In-process storage modes and capabilities |
+| 3 | `alloy_guest_session.h` | Guest settings, sessions and views |
+| 4 | `alloy_guest_protection.h` | Achieved guest protection and disclosed limits |
+| 5 | `alloy_guest_stream.h` | Pictures, remote input and live interaction receipts |
+| 6 | `alloy_guest_media.h` | GPU buffer leases, guest PCM and clock mapping |
+| 7 | `alloy_guest_integration.h` | App providers for native UI, clipboard and files |
+| 8 | `alloy_guest_accessibility.h` | Guest semantic updates and native actions |
+| 9 | `alloy_capture.h` | App-supplied capture for regular and guest views |
+| 10 | `alloy_input.h` | Shared Linux input seat for regular OSR and guest streams |
+| 11 | `alloy_guest_namespace_lock.h` | Namespace/package extension placeholder; the deferred M7 backend is unavailable |
 
 Define `CEF_API_VERSION=CEF_EXPERIMENTAL` for an SDK consumer. Before using
 the API, call `cef_api_hash(CEF_API_VERSION, 0)` and compare the non-null result
 with `CEF_API_HASH_PLATFORM`. Build with the headers and wrapper from that same
 Alloy output; never substitute a stock CEF SDK.
+
+The existing public `Cef*` surface is the in-process compatibility boundary:
+use CEF lifecycle and browser APIs for supported OSR and Alloy-style windows.
+Chrome-style windows and `chrome://settings` are outside Alloy's supported
+surface. Use `Alloy*` for Alloy-specific storage policy and guest sessions,
+and use the shared [capture provider](capture.md) in place of CEF media
+permission hooks for microphone, camera and display inputs. A guest view is
+not a remote `CefBrowser`, and Chromium or Brave internals are not SDK APIs.
 
 | # | Topic | Entry points and contract |
 |---|---|---|
@@ -21,11 +43,11 @@ Alloy output; never substitute a stock CEF SDK.
 | 5 | [Decay](profile-decay.md) | Persistent `SetDecaySettings` / `GetDecaySettings` period/timebase policy |
 | 6 | [Auto-lock](profile-auto-lock.md) | Runtime idle policy, native trigger availability and lock events |
 | 7 | [Embedded exceptions](embed-list-settings.md) | Explicit directional lists, owned by the outer site's record |
-| 8 | [Guest sessions](guest-sessions.md) | Separate developmental browser sessions, explicit report acceptance and asynchronous closure |
+| 8 | [Guest mode](guest-mode.md) | Separate browser sessions, explicit report acceptance and asynchronous closure |
 | 9 | [Linux OSR input](shared-input.md) | One app-side XKB and pointer seat for regular OSR and remote guest streams |
 | 10 | [Capture](capture.md) | App-supplied microphone, camera and display capture for regular and guest views; replaces CEF's media permission hooks |
 
-## Threads and completion
+## In-process profile threads and completion
 
 Create/open/unlock and synchronous `Lock` perform blocking crypto/filesystem
 work on an embedder background thread; they can run before `CefInitialize`.
@@ -48,7 +70,7 @@ Callbacks can reenter and release owners. They retain the original profile
 generation, never switch to a newly unlocked profile or a global context.
 Unlocking requires a fresh encrypted context; old contexts stay revoked.
 
-## Ownership
+## In-process profile ownership
 
 C++ uses normal `CefRefPtr` ownership. Native C passes one counted reference
 for each refptr argument, including callbacks, and releases returned references.
@@ -65,16 +87,28 @@ copies. Avoid profile/handler reference cycles, or break them when releasing UI.
 
 ## SDK verification
 
-On the assigned `alloy-do-build` guest, from `/home/builder/work/alloy-b`, with
-`TMPDIR=/home/builder/work/alloy-b/tmp` and `PYTHONDONTWRITEBYTECODE=1`:
+The normal build runs CEF's generation and updates the experimental hash.
+After changing a declaration, run CEF's `tools/translator.py` with `--root-dir`
+pointing to the prepared CEF tree, then run `tools/version_manager.py -c
+--fast-check` from that tree to check its hash. Generated bindings and build
+headers live in the prepared checkout/output; the Alloy repository tracks
+declarations and translator patches.
+
+From `/home/builder/work/alloy` inside the assigned `alloy-gm-m9` build VM,
+with `TMPDIR=/home/builder/work/tmp` and `PYTHONDONTWRITEBYTECODE=1`, run
+against the prepared Verify build:
 
 ```sh
-python3 src/cef/tools/translator.py --root-dir src/cef
-python3 src/cef/tools/version_manager.py -c --fast-check
-python3 repo/tools/profile_probe.py --out src/out/Verify_Alloy --check core
+python3 repo/tools/guest_acceptance.py --out src/out/Verify_Alloy \
+  --check sdk-examples --evidence evidence/verify-sdk-examples
 ```
 
-The normal build updates the untracked experimental hash before compiling.
-The explicit check then verifies it. Generated output belongs in the prepared
-CEF checkout; this repository tracks the declarations and translator patches.
-Repeat SDK acceptance against Release output before publishing a PR.
+The check stages translated CEF headers and the selected build's `gen/cef`
+headers in an isolated SDK include tree. Both examples must compile, link and
+run with public SDK dependencies only. Each calls `cef_api_hash(999999, 0)`
+and compares it with its own generated `CEF_API_HASH_PLATFORM`. Acceptance
+also checks the pinned Linux hash
+`79ed0c03b22116551d4b3e5c32cbe56f08f30a5d`; update that pin for an intentional
+experimental ABI change. Require `SDK_EXAMPLES_PASS`. Repeat with
+`src/out/Release_Alloy` and a fresh evidence directory. The full
+`--check cpu` run includes this SDK gate.

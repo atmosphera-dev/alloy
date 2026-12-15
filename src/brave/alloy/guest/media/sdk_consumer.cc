@@ -4,6 +4,7 @@
 #include "include/alloy/alloy_guest_session.h"
 #include "include/cef_api_hash.h"
 #include "include/cef_parser.h"
+#include "brave/alloy/guest/media/overlay_audio_gap.h"
 #include "brave/alloy/guest/media/reference_player.h"
 #include "brave/alloy/guest/media/reference_clipboard.h"
 #include "brave/alloy/guest/media/reference_commands.h"
@@ -115,13 +116,15 @@ void DrawClickTiming(void* data, int width, int height, const std::string& text)
   cairo_destroy(context); cairo_surface_destroy(surface);
 }
 class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
-                       public AlloyGuestStreamHandler, public AlloyGuestMediaHandler {
+                       public AlloyGuestStreamHandler, public AlloyGuestMediaHandler,
+                       public AlloyGuestIntegrationHandler, public AlloyGuestAccessibilityHandler {
  public:
   bool Start(bool developmental, const std::string& node, const std::string& display, bool window,
-             bool native_timing, bool display_only) {
+             bool native_timing, bool display_only, bool overlay) {
     display_only_ = display_only;
     wayland_window_ = window;
     native_timing_ = native_timing;
+    overlay_ = overlay;
     const std::string protection = developmental ? "unavailable" : "data-writes-denied";
     auto settings = node.empty()
         ? AlloyCreateGuestSettings("memory", "keep", protection, developmental, "")
@@ -158,14 +161,15 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   }
   void OnStateChanged(CefRefPtr<AlloyGuestSession> session, const CefString& state) override {
     Diagnostic("state", ",\"state\":" + Quote(state.ToString()));
-    if (state == "ACTIVE") session->CreateView(1920, 1080, this);
+    if (state == "ACTIVE")
+      session->CreateView(overlay_ ? 640 : 1920, overlay_ ? 480 : 1080, this);
   }
   void OnClosed(CefRefPtr<AlloyGuestSession>, const CefString& reason) override {
     GradingReceipt("closed", ",\"reason\":" + Quote(reason.ToString()));
     std::lock_guard lock(mutex_);
     closed_ = true; failed_ = reason != "closed";
     RetireInputLocked();
-    session_ = nullptr; view_ = nullptr; stream_ = nullptr; media_ = nullptr;
+    session_ = nullptr; view_ = nullptr; stream_ = nullptr; media_ = nullptr; menu_ = nullptr;
     cv_.notify_all();
   }
   void OnReady(CefRefPtr<AlloyGuestView> view) override {
@@ -177,8 +181,16 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     bool picture = stream && stream->Start(this, 16, 1920ULL * 1080 * 4 * 16);
     Diagnostic("start-queued", ",\"audio\":" + std::string(audio ? "true" : "false") +
           ",\"picture\":" + (picture ? "true" : "false"));
-    if (picture) stream->Configure(1920, 1080, 1, 60);
+    if (picture) stream->Configure(overlay_ ? 640 : 1920, overlay_ ? 480 : 1080, 1, 60);
     if (audio) media->SynchronizeClock();
+    if (overlay_) {
+      auto integration = view->GetIntegration();
+      auto ax = view->GetAccessibility();
+      if (!audio || !picture || !integration || !integration->Start(this) || !ax || !ax->Start(this))
+        OnUnavailable();
+      else
+        Diagnostic("overlay-ready", ",\"view\":" + std::to_string(view->GetId()));
+    }
   }
   void OnTitleChanged(CefRefPtr<AlloyGuestView>, uint64_t document, const CefString& title) override {
     AdmitDocument(document);
@@ -264,6 +276,8 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     const auto code = alloy::reference::Inspect(picture);
     if (picture.identity) picture.identity->Publish(alloy::reference::PictureCodeFields(code));
     GradingReceipt("frame", ",\"gpu\":" + std::string(frame->GetGpuBuffer() ? "true" : "false") +
+          ",\"view\":" + std::to_string(frame->GetViewId()) +
+          ",\"surface\":" + std::to_string(frame->GetSurface()) +
           ",\"document\":" + std::to_string(frame->GetDocumentId()) +
           ",\"generation\":" + std::to_string(frame->GetGeneration()) +
           ",\"sequence\":" + std::to_string(frame->GetSequence()) +
@@ -282,7 +296,17 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     }
   }
   void OnAudioPacket(CefRefPtr<AlloyGuestAudioPacket> packet) override {
-    player_.Audio(packet);
+    bool omit = false;
+    if (overlay_ && packet->GetDocumentId()) {
+      std::lock_guard lock(mutex_);
+      omit = overlay_gap_.ShouldOmit();
+    }
+    if (!omit) player_.Audio(packet);
+    else Diagnostic("overlay-audio-gap", ",\"view\":" + std::to_string(packet->GetViewId()) +
+          ",\"document\":" + std::to_string(packet->GetDocumentId()) +
+          ",\"sequence\":" + std::to_string(packet->GetSequence()) +
+          ",\"reference_us\":" + std::to_string(packet->GetReferenceTimeUs()) +
+          ",\"frames\":" + std::to_string(packet->GetFrames()));
     if (interactive_) return;
     std::vector<float> data(packet->GetByteSize() / sizeof(float));
     if (packet->ReadSamples(data.data(), packet->GetByteSize(), 0) != packet->GetByteSize()) {
@@ -344,8 +368,10 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
           ",\"capture_us\":" + std::to_string(value->GetAppCaptureTimeUs()) +
           ",\"dispatch_us\":" + std::to_string(value->GetDispatchTimeUs()) +
           ",\"kind\":" + Quote(value->GetKind().ToString()) +
+          ",\"view\":" + std::to_string(value->GetViewId()) +
           ",\"document\":" + std::to_string(value->GetDocumentId()) +
           ",\"generation\":" + std::to_string(value->GetGeneration()) +
+          ",\"surface\":" + std::to_string(value->GetSurface()) +
           ",\"source\":" + Quote(value->GetSource().ToString()) +
           ",\"details\":" + CefWriteJSON(details, JSON_WRITER_DEFAULT).ToString() +
           ",\"outcome\":" + Quote(value->GetOutcome().ToString()));
@@ -356,6 +382,36 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   void OnWindowRetired(uint64_t, const CefString&) override {}
   void OnCursor(int, CefRefPtr<CefBinaryValue>, int, int, int, int, double, uint64_t) override {}
   void OnImeBounds(const CefRange&, const std::vector<CefRect>&, uint64_t) override {}
+  void OnUpdate(CefRefPtr<CefDictionaryValue> update) override {
+    auto value = CefValue::Create();
+    value->SetDictionary(update);
+    Diagnostic("overlay-ax", ",\"update\":" + CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString());
+  }
+  void OnMenuRequest(CefRefPtr<AlloyGuestMenuRequest> menu) override {
+    { std::lock_guard lock(mutex_); menu_ = menu; }
+    auto items = CefValue::Create();
+    items->SetList(menu->GetItems());
+    Diagnostic("overlay-menu", ",\"request\":" + std::to_string(menu->GetId()) +
+          ",\"x\":" + std::to_string(menu->GetX()) + ",\"y\":" + std::to_string(menu->GetY()) +
+          ",\"items\":" + CefWriteJSON(items, JSON_WRITER_DEFAULT).ToString());
+  }
+  void OnRequestEnded(uint64_t id, const CefString& reason) override {
+    { std::lock_guard lock(mutex_); if (menu_ && menu_->GetId() == id) menu_ = nullptr; }
+    Diagnostic("overlay-request-ended", ",\"request\":" + std::to_string(id) +
+          ",\"reason\":" + Quote(reason.ToString()));
+  }
+  void OnDownloadProgress(const CefString&, const CefString&, int64_t, int64_t) override {}
+  void OnFileSelection(CefRefPtr<AlloyGuestFileSelection> request) override { request->Deny(); }
+  void OnClipboardRequest(CefRefPtr<AlloyGuestClipboardRequest> request) override { request->Deny(); }
+  void OnDragRequest(CefRefPtr<AlloyGuestDragRequest> request) override {
+    request->Finish(0, 0, 0, "app", 0);
+  }
+  void OnFullscreenRequest(CefRefPtr<AlloyGuestFullscreenRequest> request) override {
+    request->Decide(false, "app", 0);
+  }
+  void OnFullscreenChanged(uint64_t, uint64_t, bool) override {}
+  void OnDragOperationChanged(int, uint64_t) override {}
+
   bool Command(const std::string& line) {
     std::istringstream input(line); std::string command; input >> command;
     CefRefPtr<AlloyGuestView> view;
@@ -366,7 +422,14 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
       std::lock_guard lock(mutex_);
       view = view_; stream = stream_; media = media_; document = document_; geometry = geometry_;
     }
-    if (command == "navigate") {
+    if (command == "overlay" && overlay_) {
+      std::string payload;
+      std::getline(input >> std::ws, payload);
+      auto value = CefParseJSON(payload, JSON_PARSER_RFC);
+      auto data = value ? value->GetDictionary() : nullptr;
+      if (!data || !view || !stream || !media) GradingReceipt("invalid-command");
+      else OverlayCommand(data, view, stream, document, geometry, media->GetAppTimeUs());
+    } else if (command == "navigate") {
       std::string url; std::getline(input >> std::ws, url);
       const auto request = view ? view->Navigate(url) : 0;
       Diagnostic("navigate-queued", ",\"ok\":" + std::string(request ? "true" : "false") +
@@ -419,7 +482,8 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
               CefRefPtr<AlloyGuestStream> stream;
               { std::lock_guard lock(mutex_); stream = stream_; }
               return !stream || stream->Configure(geometry.width, geometry.height, geometry.scale, 60);
-            }, display_only_, grading_receipts ? alloy::reference::Player::Report(GradingReceipt) : nullptr);
+             }, display_only_,
+             (grading_receipts || overlay_) ? alloy::reference::Player::Report(GradingReceipt) : nullptr);
       });
       if (ok) { player_started_ = true; media->SynchronizeClock(); }
       GradingReceipt(interactive ? "interactive-ready" : display_only_ ? "display-ready" : "recording",
@@ -549,6 +613,71 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     return ok;
   }
  private:
+  void OverlayCommand(CefRefPtr<CefDictionaryValue> data, CefRefPtr<AlloyGuestView> view,
+                      CefRefPtr<AlloyGuestStream> stream, uint64_t document,
+                      uint64_t generation, uint64_t capture) {
+    const auto kind = data->GetString("kind").ToString();
+    const int x = data->GetInt("x");
+    const int y = data->GetInt("y");
+    const auto surface = static_cast<uint64_t>(data->GetInt("surface"));
+    uint64_t id = 0;
+    bool queued = false;
+    if (kind == "focus") {
+      id = stream->SendFocus("app", document, generation, true, capture);
+    } else if (kind == "pointer") {
+      id = stream->SendPointer("app", document, generation, surface, x, y,
+                              data->GetString("action"), data->GetInt("button"), 1, 0, capture);
+    } else if (kind == "wheel") {
+      id = stream->SendWheel("app", document, generation, surface, x, y, 0, data->GetInt("dy"), 0, capture);
+    } else if (kind == "key") {
+      CefKeyEvent event;
+      event.type = KEYEVENT_CHAR;
+      event.character = data->GetInt("character");
+      event.unmodified_character = event.character;
+      event.windows_key_code = event.character;
+      id = stream->SendKey("app", document, generation, event, capture);
+    } else if (kind == "ime-set") {
+      auto text = data->GetString("text");
+      const auto end = static_cast<int>(text.length());
+      CefCompositionUnderline underline;
+      underline.range = CefRange(0, end);
+      underline.color = 0xff202020;
+      underline.style = CEF_CUS_SOLID;
+      id = stream->SetComposition("app", document, generation, text, {underline},
+                                 CefRange(-1, -1), CefRange(end, end), capture);
+    } else if (kind == "ime-commit") {
+      id = stream->CommitText("app", document, generation, data->GetString("text"),
+                             CefRange(-1, -1), 0, capture);
+    } else if (kind == "menu-decision") {
+      CefRefPtr<AlloyGuestMenuRequest> menu;
+      {
+        std::lock_guard lock(mutex_);
+        menu = menu_;
+      }
+      if (menu) {
+        queued = data->GetBool("cancel") ? menu->Cancel("app", capture) :
+            menu->Select(data->GetInt("command"), 0, false, "app", capture);
+      }
+    } else if (kind == "ax") {
+      uint64_t tree_generation = 0, node_generation = 0;
+      if (auto ax = view->GetAccessibility();
+          ax && ParseReceiptCapacity(data->GetString("tree_generation").ToString(), tree_generation) &&
+          ParseReceiptCapacity(data->GetString("node_generation").ToString(), node_generation)) {
+        id = ax->SendAction("app", document, generation, data->GetString("tree"), tree_generation,
+                            data->GetInt("node"), node_generation, "default", "", 0, 0, capture);
+      }
+    } else if (kind == "gap") {
+      std::lock_guard lock(mutex_);
+      const int packets = data->GetInt("packets");
+      queued = packets > 0 && overlay_gap_.Arm(packets);
+    }
+    Diagnostic("overlay-queued", ",\"kind\":" + Quote(kind) +
+          ",\"ok\":" + (id || queued ? "true" : "false") +
+          ",\"id\":" + std::to_string(id) + ",\"capture_us\":" + std::to_string(capture) +
+          ",\"view\":" + std::to_string(view->GetId()) + ",\"document\":" + std::to_string(document) +
+          ",\"generation\":" + std::to_string(generation));
+  }
+
   void RetireInputLocked() {
     if (input_target_) input_target_->Retire();
     input_target_ = nullptr;
@@ -581,6 +710,8 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   bool wayland_window_ = false;
   bool native_timing_ = false;
   bool display_only_ = false;
+  bool overlay_ = false;
+  alloy::reference::OverlayAudioGap overlay_gap_;  // Under mutex_.
     bool gpu_mode_ = false, retain_gpu_ = false;
     uint64_t adapter_ = 0;
   std::string requested_adapter_;
@@ -593,6 +724,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   CefRefPtr<AlloyGuestView> view_;
   CefRefPtr<AlloyGuestStream> stream_;
   CefRefPtr<AlloyGuestMedia> media_;
+  CefRefPtr<AlloyGuestMenuRequest> menu_;
   std::shared_ptr<const alloy::reference::Picture> latest_;
   std::vector<Held> presentation_, recorder_;
   IMPLEMENT_REFCOUNTING(Consumer);
@@ -606,6 +738,7 @@ int main(int argc, char** argv) {
   bool window = false;
   bool native_timing = false;
   bool display_only = false;
+  bool overlay = false;
   std::string node, display;
   uint64_t receipt_capacity = 0;
   for (int i = 1; i < argc; ++i) {
@@ -613,6 +746,7 @@ int main(int argc, char** argv) {
     if (argument == "--developmental-unavailable") developmental = true;
     else if (argument == "--wayland-window") window = true;
     else if (argument == "--display-only") display_only = true;
+    else if (argument == "--acceptance-overlay") overlay = true;
     else if (argument == "--native-frame-timing") native_timing = true;
     else if (argument == "--gpu-adapter" && i + 1 < argc) node = argv[++i];
     else if (argument == "--gpu-display" && i + 1 < argc) display = argv[++i];
@@ -622,6 +756,7 @@ int main(int argc, char** argv) {
     else return 2;
   }
   if ((node.empty() && !display.empty()) || (display_only && !window)) return 2;
+  if (overlay && (window || !node.empty() || receipt_capacity)) return 2;
   ReferenceReceipts receipts;
   if (receipt_capacity) {
     if (!receipts.Open("grading-receipts.bin", receipt_capacity)) {
@@ -633,7 +768,7 @@ int main(int argc, char** argv) {
   ReferenceEventLog log(stdout, 4096, LogDropReceipt);
   event_log = &log;
   CefRefPtr<Consumer> consumer = new Consumer;
-  bool ok = consumer->Start(developmental, node, display, window, native_timing, display_only);
+  bool ok = consumer->Start(developmental, node, display, window, native_timing, display_only, overlay);
   if (ok) {
     std::string line;
     while (std::getline(std::cin, line) && consumer->Command(line)) {}

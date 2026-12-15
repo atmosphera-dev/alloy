@@ -1,0 +1,116 @@
+<!-- SPDX-FileCopyrightText: 2026 Alex Indigo
+     SPDX-License-Identifier: LGPL-3.0-or-later -->
+<!doctype html>
+<meta charset="utf-8">
+<title>starting</title>
+<style>
+  body { margin: 0; background: #e7edf1; font: 18px sans-serif; }
+  #marker, #edit, #scroller, #ax, #state, #start { position: absolute; }
+  #marker { inset: 0 auto auto 0; }
+  #start { left: 24px; top: 16px; }
+  #edit { left: 24px; top: 52px; width: 220px; height: 36px; font: inherit; }
+  #scroller { left: 24px; top: 144px; width: 220px; height: 100px; overflow: scroll; }
+  #scroller div { height: 600px; background: linear-gradient(#97b3c6, #34576c); }
+  #ax { left: 24px; top: 270px; }
+  #state { left: 24px; top: 324px; }
+</style>
+<canvas id="marker" width="192" height="4" aria-hidden="true"></canvas>
+<button id="start">Start audio</button>
+<input id="edit" aria-label="Recording editor">
+<div id="scroller"><div>Scroll target</div></div>
+<button id="ax">Recording AX target</button>
+<output id="state">Ready</output>
+<script>
+  // The page never receives driver commands, expected event IDs, or overlay
+  // timestamps. The picture and tone change only in response to DOM events.
+  const edit = document.querySelector('#edit');
+  const scroller = document.querySelector('#scroller');
+  const marker = document.querySelector('#marker').getContext('2d', {alpha: false});
+  const state = document.querySelector('#state');
+  let observed = [0, 0, 0, 0];
+  let heartbeat = 0;
+  let wheelPoint;
+  let audio;
+  let oscillator;
+
+  function paint() {
+    const bytes = [0xd3, ...observed, heartbeat++ & 255];
+    for (const [column, byte] of bytes.entries()) {
+      for (let bit = 0; bit < 8; bit++) {
+        marker.fillStyle = byte & (1 << bit) ? 'white' : 'black';
+        marker.fillRect(4 * (8 * column + bit), 0, 4, 4);
+      }
+    }
+    requestAnimationFrame(paint);
+  }
+
+  async function publish(stage, x, y, value, description) {
+    observed = [stage, x, y, value];
+    state.value = description;
+    if (!audio) {
+      audio = new AudioContext({sampleRate: 48000});
+      oscillator = audio.createOscillator();
+      const gain = audio.createGain();
+      gain.gain.value = 0.25;
+      oscillator.connect(gain).connect(audio.destination);
+      oscillator.start();
+    }
+    oscillator.frequency.value = 400 + stage * 200;
+    await audio.resume();
+    // Give each source tone a distinct plateau before allowing the driver
+    // to advance. This is part of the stimulus, not a latency assertion.
+    const settled = audio.currentTime + 0.18;
+    function waitForTone() {
+      if (observed[0] !== stage) return;
+      if (audio.currentTime >= settled) document.title = `settled:${stage}`;
+      else requestAnimationFrame(waitForTone);
+    }
+    requestAnimationFrame(waitForTone);
+  }
+
+  document.querySelector('#start').addEventListener('click', event => {
+    if (event.isTrusted && observed[0] === 0)
+      publish(10, event.clientX, event.clientY, 1, 'Audio started');
+  });
+  edit.addEventListener('click', event => {
+    if (event.isTrusted && observed[0] === 10 && document.activeElement === edit)
+      publish(1, event.clientX, event.clientY, 1, 'Editor clicked and focused');
+  });
+  edit.addEventListener('input', event => {
+    if (!event.isTrusted) return;
+    if (observed[0] === 1 && edit.value === 'a')
+      publish(2, 0, 0, edit.value.charCodeAt(0), `Typed: ${edit.value}`);
+    if (observed[0] === 4 && edit.value === 'a\u5b57')
+      publish(5, 0, 0, edit.value.charCodeAt(1) & 255, `Committed: ${edit.value}`);
+  });
+  scroller.addEventListener('wheel', event => {
+    if (event.isTrusted) wheelPoint = [event.clientX, event.clientY];
+  }, {passive: true});
+  scroller.addEventListener('scroll', () => {
+    if (observed[0] === 2 && wheelPoint && scroller.scrollTop > 0)
+      publish(3, ...wheelPoint, 1, 'Scroll position changed');
+  });
+  edit.addEventListener('compositionupdate', event => {
+    if (event.isTrusted && observed[0] === 3 && event.data === '\u6f22')
+      publish(4, 0, 0, event.data.charCodeAt(0) & 255, `Composing: ${event.data}`);
+  });
+  edit.addEventListener('contextmenu', event => {
+    if (event.isTrusted && (observed[0] === 5 || observed[0] === 6)) {
+      const stage = observed[0] + 1;
+      publish(stage, event.clientX, event.clientY, edit.value.length, `Menu ${stage - 5} requested`);
+    }
+  });
+  edit.addEventListener('selectionchange', event => {
+    if (event.isTrusted && observed[0] === 7 && edit.selectionStart === 0 &&
+        edit.selectionEnd === edit.value.length && edit.value.length === 2)
+      publish(8, 0, 0, edit.selectionEnd, 'Menu selected the entire editor text');
+  });
+  document.querySelector('#ax').addEventListener('click', event => {
+    if (event.isTrusted && observed[0] === 8)
+      publish(9, 0, 0, 1, 'AX activated the button');
+  });
+  requestAnimationFrame(() => {
+    paint();
+    document.title = 'ready';
+  });
+</script>

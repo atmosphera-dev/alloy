@@ -272,6 +272,11 @@ executable("alloy_guest_media_consumer") {
   use_libcxx_modules = false
 }
 
+test("alloy_guest_acceptance_unittests") {
+  sources = [ "media/overlay_audio_gap_unittest.cc" ]
+  deps = [ "//base/test:run_all_unittests", "//testing/gtest" ]
+}
+
 executable("alloy_regular_input_probe") {
   testonly = true
   sources = [ "media/regular_input_probe.cc", "media/reference_input.h",

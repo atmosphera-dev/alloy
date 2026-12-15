@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Actual-bootstrap custody regressions; run only in the assigned Alloy guest."""
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import select
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 
 from workspace import validate_workspace, workspace_path
@@ -69,6 +71,20 @@ def compile_fixture(destination, root=None):
     subprocess.run(['cc', '-std=c11', '-O2', '-static', '-Wall', '-Wextra', '-Werror',
                     str(REPO / 'tools/testdata/guest-lifetime/pin_reuse.c'),
                     '-o', str(destination / 'alloy_pin_probe')], check=True)
+
+
+@contextmanager
+def staged_fixture(fixture, out, check):
+    # The existing build-output allowance applies to alloy_* executables
+    # directly inside an output directory. The suffix selects the native case
+    # across re-execs without relying on an inherited app environment.
+    out.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='Alloy_Lifetime_', suffix=f'.{check}', dir=out) as directory:
+        runtime = Path(directory)
+        shutil.copy2(fixture / 'driver', runtime / 'alloy_lifetime_driver')
+        for name in ('alloy_guest_host', 'alloy_registry_probe', 'alloy_pin_probe'):
+            shutil.copy2(fixture / name, runtime / name)
+        yield runtime
 
 
 def descendants(parent):
@@ -165,17 +181,12 @@ def cleanup_driver(process, handles, target):
         raise ExceptionGroup('Lifetime fixture cleanup failed', errors)
 
 
-def case(fixture, evidence, policy, check):
+def case(runtime, evidence, policy, check):
     target = evidence / check / policy
     target.mkdir(parents=True)
-    for name in ('driver', 'alloy_guest_host'):
-        shutil.copy2(fixture / name, target / name)
-    if check.startswith('registration-'):
-        shutil.copy2(fixture / 'alloy_registry_probe', target / 'alloy_registry_probe')
-    command = [str(target / 'driver'), policy, check]
+    command = [str(runtime / 'alloy_lifetime_driver'), policy, check]
     if check == 'pin-reuse':
-        shutil.copy2(fixture / 'alloy_pin_probe', target / 'alloy_pin_probe')
-        command = [str(target / 'alloy_pin_probe'), *command]
+        command = [str(runtime / 'alloy_pin_probe'), *command]
     process = subprocess.Popen(command, stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, bufsize=1)
@@ -379,12 +390,13 @@ def main():
         compile_fixture(fixture, args.source_root)
     rows = []
     for check in (CHECKS if args.check == 'all' else (args.check,)):
-        for policy in POLICIES:
-            try:
-                rows.append(case(fixture, args.evidence, policy, check))
-            except Exception as error:
-                rows.append(dict(policy=policy, check=check, passed=False,
-                                 error=f'{type(error).__name__}: {error}'))
+        with staged_fixture(fixture, WORK / 'src/out', check) as runtime:
+            for policy in POLICIES:
+                try:
+                    rows.append(case(runtime, args.evidence, policy, check))
+                except Exception as error:
+                    rows.append(dict(policy=policy, check=check, passed=False,
+                                     error=f'{type(error).__name__}: {error}'))
     (args.evidence / 'result.json').write_text(json.dumps(rows, indent=2) + '\n')
     print(json.dumps(rows, indent=2), flush=True)
     assert all(row['passed'] for row in rows), 'Lifetime regression failed'

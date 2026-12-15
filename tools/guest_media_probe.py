@@ -55,7 +55,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
 
-def pcm(out, evidence, seconds, playback=False, stress=False):
+def local_video_receipt(result):
+    delivered = result['unique_delivered']
+    presented = result['presentation']['unique_frames']
+    recorded = result['recording']['unique_frames']
+    gaps = result['app']['video_gaps']
+    assert delivered > 0 and presented > 0 and recorded > 0 and gaps == 0, (
+        delivered, presented, recorded, gaps)
+    return dict(available=True, source='local', transport='CPU-shared-memory', gpu_proof=False,
+                delivered_unique=delivered, presented_unique=presented, recorded_unique=recorded,
+                decoded_frames=result['recording']['decoded_frames'], video_gaps=gaps)
+
+
+def pcm(out, evidence, seconds, playback=False, stress=False, *, video_only=False):
     source = generate(WORK / 'support/m4/media', max(90 if stress else 20, seconds + 20),
                       numbered_beeps=playback)
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -169,7 +181,7 @@ def pcm(out, evidence, seconds, playback=False, stress=False):
             result['app'] = json.loads((app / 'result.json').read_text())
             assert result['app']['encoded'] and result['app']['muxed'] and not result['app']['failed']
             result['presentation'] = analyze.presentation(app, numbered_cues=True)
-            result['recording'] = analyze.recording(app, numbered_cues=True)
+            result['recording'] = analyze.recording(app, numbered_cues=True, monotonic_numbers=video_only)
             assert result['recording']['audio_frames'] == sum(v['frames'] for v in client.events
                 if v['event'] == 'pcm') + result['app']['timestamp_gap_frames']
             assert not result['app']['audio_gaps'] and not result['app']['video_gaps']
@@ -177,6 +189,8 @@ def pcm(out, evidence, seconds, playback=False, stress=False):
             result['steady_seconds_requested'] = seconds
             # Persist measured failures too, before asserting acceptance.
             (evidence / 'measured.json').write_text(json.dumps(result, indent=2) + '\n')
+            if video_only:
+                return local_video_receipt(result)
             for consumer in ('presentation', 'recording'):
                 av = result[consumer]['av']
                 assert av is not None, (consumer, result[consumer].get('error'))
@@ -192,6 +206,7 @@ def main():
     parser.add_argument('--check', choices=('pcm', 'pcm-stress', 'av-input', 'video'), required=True)
     parser.add_argument('--seconds', type=int, default=10)
     parser.add_argument('--evidence', type=Path, required=True)
+    parser.add_argument('--source', choices=('youtube', 'local'), default='youtube')
     parser.add_argument('--youtube-url', default='https://www.youtube.com/watch?v=aqz-KE-bpKQ')
     args = parser.parse_args()
     out = args.out.absolute()
@@ -200,7 +215,9 @@ def main():
     evidence = args.evidence.absolute()
     assert evidence.resolve() == evidence and evidence.is_relative_to(WORK)
     evidence.mkdir(parents=True, exist_ok=False)
-    if args.check == 'video':
+    if args.check == 'video' and args.source == 'local':
+        result = pcm(out, evidence, args.seconds, playback=True, video_only=True)
+    elif args.check == 'video':
         client = Client(out, evidence, playback=True)
         try:
             result = youtube.run(client, evidence, args.youtube_url, args.seconds)

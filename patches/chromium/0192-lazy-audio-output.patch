@@ -101,6 +101,43 @@
    bool monitoring_started_for_video_ = false;
  
    bool added_device_changed_observer_ = false;
+--- a/media/audio/BUILD.gn
++++ b/media/audio/BUILD.gn
+@@ -300,5 +300,6 @@
+       "//brave/alloy/guest/capture/native_audio_sources.h",
+       "//brave/alloy/guest/media/audio_output.cc",
+       "//brave/alloy/guest/media/audio_output.h",
++      "linux/alloy_pulse_server.h",
+     ]
+   }
+--- /dev/null
++++ b/media/audio/linux/alloy_pulse_server.h
+@@ -0,0 +1,25 @@
++// SPDX-FileCopyrightText: 2026 Alex Indigo
++// SPDX-License-Identifier: LGPL-3.0-or-later
++
++#ifndef MEDIA_AUDIO_LINUX_ALLOY_PULSE_SERVER_H_
++#define MEDIA_AUDIO_LINUX_ALLOY_PULSE_SERVER_H_
++
++#include "base/functional/function_ref.h"
++#include "media/base/media_export.h"
++
++namespace base {
++class Environment;
++class FilePath;
++}  // namespace base
++
++namespace media {
++
++// Checks for a configured or present Pulse endpoint without initializing
++// libpulse. The connection itself remains responsible for detecting failure.
++MEDIA_EXPORT bool HasReachablePulseServer(
++    base::Environment& environment,
++    base::FunctionRef<bool(const base::FilePath&)> path_exists);
++
++}  // namespace media
++
++#endif  // MEDIA_AUDIO_LINUX_ALLOY_PULSE_SERVER_H_
 --- a/media/audio/linux/audio_manager_linux.cc
 +++ b/media/audio/linux/audio_manager_linux.cc
 @@ -3,6 +3,7 @@
@@ -111,15 +148,19 @@
  
  #include "base/command_line.h"
  #include "base/logging.h"
-@@ -11,6 +12,7 @@
+@@ -11,6 +12,11 @@
  #if BUILDFLAG(IS_LINUX)
++#include "base/environment.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
  #include "base/process/alloy_guest_runtime.h"
  #include "brave/alloy/guest/media/audio_output.h"
 +#include "media/audio/audio_device_description.h"
++#include "media/audio/linux/alloy_pulse_server.h"
  #endif
  #include "media/base/media_switches.h"
  #include "media/media_buildflags.h"
-@@ -25,6 +27,7 @@
+@@ -25,6 +31,7 @@
  
  #if defined(USE_PULSEAUDIO)
  #include "media/audio/pulse/audio_manager_pulse.h"
@@ -127,8 +168,31 @@
  #include "media/audio/pulse/pulse_util.h"
  #endif
  
-@@ -32,6 +35,137 @@
+@@ -32,6 +39,166 @@
  
++#if BUILDFLAG(IS_LINUX)
++bool HasReachablePulseServer(
++    base::Environment& environment,
++    base::FunctionRef<bool(const base::FilePath&)> path_exists) {
++  if (!environment.GetVar("PULSE_SERVER").value_or("").empty() ||
++      !environment.GetVar("PULSE_CLIENTCONFIG").value_or("").empty()) {
++    return true;
++  }
++
++  const auto has_configured_path =
++      [&](base::cstring_view variable, base::FilePath::StringViewType suffix) {
++        const auto directory = environment.GetVar(variable);
++        return directory && !directory->empty() &&
++               path_exists(base::FilePath(*directory).Append(suffix));
++      };
++  return has_configured_path("PULSE_RUNTIME_PATH", "native") ||
++         has_configured_path("XDG_RUNTIME_DIR", "pulse/native") ||
++         has_configured_path("XDG_CONFIG_HOME", "pulse/client.conf") ||
++         path_exists(base::FilePath("/run/pulse/native")) ||
++         path_exists(base::FilePath("/var/run/pulse/native"));
++}
++#endif
++
  namespace {
  
 +#if BUILDFLAG(IS_LINUX)
@@ -230,6 +294,12 @@
 +    DCHECK(GetTaskRunner()->BelongsToCurrentThread());
 +#if defined(USE_PULSEAUDIO)
 +    if (!output_backend_chosen_) {
++      // Initializing libpulse can create config files even without a server.
++      // Check afresh on each attempt so a later server can still be selected.
++      base::Environment environment;
++      if (!HasReachablePulseServer(environment, base::PathExists)) {
++        return false;
++      }
 +      output_backend_chosen_ =
 +          pulse::InitPulseOutput(&output_mainloop_, &output_context_);
 +    }
@@ -265,7 +335,7 @@
  std::unique_ptr<AudioManager> CreatePlatformAudioManager(
      std::unique_ptr<AudioThread> audio_thread,
      AudioLogFactory* audio_log_factory) {
-@@ -56,6 +190,10 @@
+@@ -56,6 +222,10 @@
    }
  #endif  // BUILDFLAG(USE_CRAS)
  
@@ -276,7 +346,7 @@
  #if defined(USE_PULSEAUDIO)
    pa_threaded_mainloop* pa_mainloop = nullptr;
    pa_context* pa_context = nullptr;
-@@ -74,6 +212,7 @@
+@@ -74,6 +244,7 @@
    return std::make_unique<FakeAudioManager>(std::move(audio_thread),
                                              audio_log_factory);
  #endif

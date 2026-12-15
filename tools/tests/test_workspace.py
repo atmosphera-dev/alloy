@@ -19,6 +19,14 @@ import shared_proto_inventory as proto
 
 
 class HostAdmission(unittest.TestCase):
+    def test_expected_host_requires_exact_match_without_provisioning_lookup(self):
+        with patch.object(w.socket, 'gethostname', return_value='ark'), \
+             patch.object(Path, 'lstat') as marker:
+            self.assertTrue(w.is_build_host('ark'))
+            self.assertFalse(w.is_build_host('alloy-gm-m9'))
+            self.assertFalse(w.is_build_host(''))
+            marker.assert_not_called()
+
     def test_existing_hosts_need_no_marker(self):
         for host in w.HOSTS:
             with self.subTest(host=host), \
@@ -53,7 +61,7 @@ class HostAdmission(unittest.TestCase):
                 self.assertFalse(w.is_build_host())
 
     def test_foreign_and_invalid_task_names_rejected_even_with_marker(self):
-        for host in ('laptop', 'foreign-records', 'alloy-', 'alloy--a',
+        for host in ('laptop', 'ark', 'foreign-records', 'alloy-', 'alloy--a',
                      'alloy-1', 'alloy-A', 'alloy-a-', 'alloy-a.home',
                      'alloy-a_b', 'alloy-' + 'a' * 49):
             with self.subTest(host=host), \

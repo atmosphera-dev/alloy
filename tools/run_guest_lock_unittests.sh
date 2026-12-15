@@ -31,7 +31,7 @@ sudo -n unshare --mount --propagation private bash -eu -c '
   runner=$3
   shift 3
   if [[ $1 == --launch ]]; then
-    runuser --preserve-environment -u "$runner" -- python3 "$2" --fixture-out "$3" --evidence "$4"
+    runuser --preserve-environment -u "$runner" -- python3 -B "$2" --fixture-out "$3" --evidence "$4"
     shift 4
   fi
   exec runuser --preserve-environment -u "$runner" -- "$@"

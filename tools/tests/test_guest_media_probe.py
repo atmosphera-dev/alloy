@@ -17,6 +17,51 @@ class MediaProbeTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    def test_local_video_uses_shared_playback_and_reports_three_counts(self):
+        evidence = self.root / 'evidence'
+        result = dict(available=True, source='local', delivered_unique=12,
+                      presented_unique=10, recorded_unique=11)
+        with mock.patch.object(probe, 'WORK', self.root), \
+             mock.patch.object(probe, 'validate_output'), \
+             mock.patch.object(probe, 'pcm', return_value=result) as pcm, \
+             mock.patch.object(probe, 'Client') as client, \
+             mock.patch.object(sys, 'argv', ['guest_media_probe.py', '--out', str(self.root),
+                 '--check', 'video', '--source', 'local', '--evidence', str(evidence)]):
+            probe.main()
+        pcm.assert_called_once_with(self.root, evidence, 10, playback=True, video_only=True)
+        client.assert_not_called()
+        self.assertEqual(json.loads((evidence / 'result.json').read_text()), result)
+
+    def test_video_defaults_to_youtube_and_disposes_its_client(self):
+        evidence = self.root / 'evidence'
+        result = dict(available=False, reason='site-refused-playback')
+        with mock.patch.object(probe, 'WORK', self.root), \
+             mock.patch.object(probe, 'validate_output'), \
+             mock.patch.object(probe, 'Client') as client, \
+             mock.patch.object(probe.youtube, 'run', return_value=result) as youtube, \
+             mock.patch.object(sys, 'argv', ['guest_media_probe.py', '--out', str(self.root),
+                 '--check', 'video', '--youtube-url', 'https://example.invalid/watch',
+                 '--evidence', str(evidence)]):
+            probe.main()
+        client.assert_called_once_with(self.root, evidence, playback=True)
+        youtube.assert_called_once_with(client.return_value, evidence, 'https://example.invalid/watch', 10)
+        client.return_value.dispose.assert_called_once_with()
+        self.assertEqual(json.loads((evidence / 'result.json').read_text()), result)
+
+    def test_local_video_requires_all_picture_counts_and_no_video_gaps(self):
+        result = dict(unique_delivered=12, presentation=dict(unique_frames=10),
+                      recording=dict(unique_frames=11, decoded_frames=12), app=dict(video_gaps=0))
+        self.assertEqual(probe.local_video_receipt(result), dict(
+            available=True, source='local', transport='CPU-shared-memory', gpu_proof=False,
+            delivered_unique=12, presented_unique=10, recorded_unique=11,
+            decoded_frames=12, video_gaps=0))
+        for key, value in (
+            ('unique_delivered', 0), ('presentation', dict(unique_frames=0)),
+            ('recording', dict(unique_frames=0, decoded_frames=12)), ('app', dict(video_gaps=1)),
+        ):
+            with self.subTest(key=key), self.assertRaises(AssertionError):
+                probe.local_video_receipt({**result, key: value})
+
     def test_consumer_launch_failure_releases_log_and_audio(self):
         for operation in ('log open', 'spawn'):
             with self.subTest(operation=operation):

@@ -74,6 +74,14 @@ def sha256(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+ACCEPTANCE_STREAM_SUPPORT = (
+    'guest_stream_probe.py', 'workspace.py',
+    'testdata/guest-stream/child.html', 'testdata/guest-stream/damage.html',
+    'testdata/guest-stream/frames.html', 'testdata/guest-stream/input.html',
+)
+ACCEPTANCE_STREAM_CONSUMER = 'alloy_guest_stream_consumer'
+
+
 def verify_bundle(root):
     require(root == root.resolve(), 'Use the real bundle directory, not a symlink.')
     manifest = root / 'SHA256SUMS'
@@ -99,6 +107,15 @@ def verify_bundle(root):
     if metadata.get('desktop_impact'):
         require({f'runtime/{desktop_impact.PROBE}', 'support/guest_test_support/media/desktop_impact.py'} <= names,
                 'The desktop-impact inputs are missing from the checked manifest.')
+    if metadata.get('acceptance_identity'):
+        hardware_inputs = {
+            'run-guest-gpu-recovery', 'support/guest_gpu_recovery_probe.py',
+            'support/guest_test_support/media/client.py', 'support/guest_test_support/media/devices.py',
+            f'runtime/{ACCEPTANCE_STREAM_CONSUMER}',
+            *(f'support/{name}' for name in ACCEPTANCE_STREAM_SUPPORT),
+        }
+        require(hardware_inputs <= names,
+                'GPU recovery, exhaustion and stream inputs are missing from the checked manifest.')
     return metadata
 
 
@@ -251,6 +268,11 @@ def preflight(root, metadata, results, *, interactive=False, render_node=None,
     sinks = json.loads(capture(['pactl', '--format=json', 'list', 'sinks'], env=pulse_env))
     cards = json.loads(capture(['pactl', '--format=json', 'list', 'cards'], env=pulse_env))
     sink, audio_output = select_sink(sinks, default_name, cards)
+    if metadata.get('acceptance_identity'):
+        card = audio_output['card']['alsa_card']
+        audio_output['codecs'] = sorted(
+            row.removeprefix('Codec: ') for path in Path(f'/proc/asound/card{card}').glob('codec#*')
+            for row in path.read_text().splitlines() if row.startswith('Codec: '))
     # Derived from PCM/monitor/mux copies, timing logs and the delivered fixture.
     seconds = 3600 + 2 * 20
     required = seconds * (48000 * 8 * 3 + 100 * 2048 + 60 * 2048) + 2 * (root / 'fixtures/source.mp4').stat().st_size
@@ -261,9 +283,13 @@ def preflight(root, metadata, results, *, interactive=False, render_node=None,
     require(free >= required, f'Need about {required / 2**30:.1f} GiB free on the results filesystem; only {free / 2**30:.1f} GiB is free.')
     for name in ('alloy_guest_host', 'alloy_guest_engine', 'alloy_guest_media_consumer'):
         require(os.access(root / 'runtime' / name, os.X_OK), f'Runtime file is not executable: {name}.')
+    versions = {}
+    if metadata.get('acceptance_identity') and not interactive:
+        versions = dict(kernel=list(os.uname()), os=Path('/etc/os-release').read_text(),
+                        ffmpeg=capture(['ffmpeg', '-version']).decode(errors='replace'))
     return dict(landlock_abi=abi, gpu=gpu, audio_server=server, sink=sink, audio_output=audio_output,
-                free_bytes=free, estimated_output_bytes=required, configuration=metadata['configuration'],
-                **session, display_route='existing-wayland-session', display_measurements={})
+                 free_bytes=free, estimated_output_bytes=required, configuration=metadata['configuration'],
+                 **session, display_route='existing-wayland-session', display_measurements={}, **versions)
 
 
 def child_pids(parent):
@@ -1475,6 +1501,7 @@ def main(argv=None):
         stages = {}
         whole_scratch = ScratchTracker(os.getpid())
         control = hardware = None
+        acceptance_provenance = {}
         wall_deadline = wall_time() + RUN_WALL_CAP
         try:
             # Unix-domain sockets need the short caller-supplied TMPDIR, not
@@ -1484,6 +1511,9 @@ def main(argv=None):
                 require(os.environ.get('TMPDIR'), 'Set TMPDIR to a short disk-backed directory for the isolation proof.')
                 isolation_dir = Path(os.environ['TMPDIR']).resolve(strict=True)
             metadata = verify_bundle(bundle)
+            if metadata.get('acceptance_identity'):
+                acceptance_provenance = dict(acceptance_identity=metadata['acceptance_identity'],
+                                             bundle_sha256=sha256(bundle / 'SHA256SUMS'))
             if impact:
                 require(metadata.get('desktop_impact'), 'This bundle does not include the desktop-impact probe.')
             # Keep even pactl's client cookie/config/temp writes private.
@@ -1560,7 +1590,8 @@ def main(argv=None):
                   mode=('desktop-impact' if impact else 'desktop-isolation' if args.desktop_isolation else 'input-diagnostic' if args.input_probes is not None
                         else 'short-only' if args.short_only else 'full'),
                   native_frame_timing=args.native_frame_timing,
-                 full_acceptance=bool(passed and not diagnostic_short and not impact), **impact_receipt))
+                 full_acceptance=bool(passed and not diagnostic_short and not impact),
+                 **impact_receipt, **acceptance_provenance))
             if impact:
                 print_desktop_impact(stages, issues)
             else:

@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include "profile_control.h"
 #include "include/cef_api_hash.h"
+#include "include/capi/alloy/alloy_capture_capi.h"
 #include "include/capi/alloy/alloy_request_context_capi.h"
 #include "include/capi/cef_app_capi.h"
 #include "include/capi/cef_browser_capi.h"
@@ -35,6 +36,17 @@ static cef_load_handler_t load_handler;
 static cef_permission_handler_t permissions;
 static cef_dialog_handler_t dialogs;
 static cef_request_handler_t requests;
+static alloy_capture_provider_t capture_provider;
+static const char camera_id[] = "cam-1";
+
+/* Owned by the CEF UI sequence, along with the browser lifecycle callbacks. */
+struct browser_capture {
+  int browser_id;
+  alloy_capture_binding_t* binding;
+  struct browser_capture* next;
+};
+static struct browser_capture* captures;
+
 static cef_callback_t* held_certificate;
 static int hold_next_certificate;
 static cef_string_t selected_file, output_file;
@@ -216,16 +228,73 @@ static void CEF_CALLBACK permission_dismissed(cef_permission_handler_t* self,
       (unsigned long long)prompt_id,result);
   release_ref(browser);
 }
-static int CEF_CALLBACK media_permission(cef_permission_handler_t* self,
-    cef_browser_t* browser,cef_frame_t* frame,const cef_string_t* origin,
-    uint32_t requested,cef_media_access_callback_t* callback) {
-  if (requested!=CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE)
-    fail("unexpected media permission request");
-  printf("PROFILE_EVENT {\"event\":\"media-permission\",\"browser\":%d,\"permissions\":%u}\n",
-      browser->get_identifier(browser),requested);
-  callback->cont(callback,requested);
-  release_ref(callback); release_ref(frame); release_ref(browser);
-  return 1;
+static void CEF_CALLBACK capture_request(alloy_capture_provider_t* self,
+    alloy_capture_request_t* request) {
+  if (request->get_kinds_mask(request) != ALLOY_CAPTURE_KIND_CAMERA) {
+    request->deny(request);
+  } else {
+    cef_string_t id = {0};
+    text(&id, camera_id);
+    alloy_capture_selection_t* selection = alloy_create_capture_selection();
+    if (!selection ||
+        !selection->select_device(selection, ALLOY_CAPTURE_KIND_CAMERA, &id) ||
+        !request->allow(request, dll_arg(selection)))
+      fail("fixture camera selection refused");
+    release_ref(selection);
+    cef_string_clear(&id);
+  }
+  release_ref(request);
+}
+
+static void CEF_CALLBACK start_camera(alloy_capture_provider_t* self,
+    alloy_capture_video_stream_t* stream) {
+  alloy_capture_kind_t kind = stream->get_kind(stream);
+  /* The page checks track and device identity without consuming frames. */
+  if (kind != ALLOY_CAPTURE_KIND_CAMERA ||
+      !stream->started(stream, stream->get_width(stream), stream->get_height(stream),
+                       stream->get_frame_rate(stream), stream->get_pixel_format(stream), 2))
+    fail("fixture camera start refused");
+  printf("PROFILE_EVENT {\"event\":\"camera-started\",\"kind\":%u}\n", (unsigned)kind);
+  release_ref(stream);
+}
+
+static void bind_camera(cef_browser_t* browser) {
+  struct browser_capture* entry = malloc(sizeof(*entry));
+  if (!entry) fail("fixture camera binding allocation failed");
+  entry->browser_id = browser->get_identifier(browser);
+  entry->binding = alloy_capture_bind_browser(dll_arg(browser), &capture_provider);
+  if (!entry->binding) fail("fixture camera binding refused");
+
+  cef_string_t id = {0}, label = {0}, group = {0};
+  text(&id, camera_id);
+  text(&label, "Profile fixture camera");
+  text(&group, "profile-camera-group");
+  alloy_capture_device_t* device =
+      alloy_create_capture_device(ALLOY_CAPTURE_KIND_CAMERA, &id, &label, &group);
+  cef_string_clear(&id);
+  cef_string_clear(&label);
+  cef_string_clear(&group);
+  if (!device ||
+      !device->add_video_format(device, 640, 480, 30, ALLOY_CAPTURE_PIXEL_FORMAT_NV12))
+    fail("fixture camera format refused");
+  alloy_capture_device_t* devices[] = {dll_arg(device)};
+  if (!entry->binding->set_devices(entry->binding, ALLOY_CAPTURE_KIND_CAMERA, 1, devices))
+    fail("fixture camera catalog refused");
+  release_ref(device);
+
+  entry->next = captures;
+  captures = entry;
+}
+
+static void unbind_camera(int browser_id) {
+  struct browser_capture** link = &captures;
+  while (*link && (*link)->browser_id != browser_id) link = &(*link)->next;
+  if (!*link) fail("fixture camera binding missing on close");
+  struct browser_capture* entry = *link;
+  *link = entry->next;
+  entry->binding->unbind(entry->binding);
+  release_ref(entry->binding);
+  free(entry);
 }
 static void CEF_CALLBACK register_preferences(cef_browser_process_handler_t* self,
     cef_preferences_type_t type,cef_preference_registrar_t* registrar) {
@@ -264,6 +333,7 @@ static int parent_preference_isolated(cef_request_context_t* actual) {
 static void CEF_CALLBACK created(cef_life_span_handler_t* self,
     cef_browser_t* browser) {
   ++browser_count;
+  bind_camera(browser);
   cef_browser_host_t* host=browser->get_host(browser);
   cef_request_context_t* actual=host->get_request_context(host);
   if (!context) {
@@ -333,6 +403,7 @@ static void CEF_CALLBACK created(cef_life_span_handler_t* self,
 }
 static void CEF_CALLBACK closed(cef_life_span_handler_t* self,
     cef_browser_t* browser) {
+  unbind_camera(browser->get_identifier(browser));
   printf("PROFILE_EVENT {\"event\":\"%s\",\"browser\":%d}\n",
        browser->get_identifier(browser)==bootstrap_browser ? "bootstrap-closed" : "closed",
        browser->get_identifier(browser));
@@ -555,6 +626,9 @@ int main(int argc,char** argv) {
   base(&life.base,sizeof(life)); base(&display.base,sizeof(display));
   base(&load_handler.base,sizeof(load_handler));
   base(&permissions.base,sizeof(permissions));
+  base(&capture_provider.base,sizeof(capture_provider));
+  capture_provider.on_capture_request=capture_request;
+  capture_provider.on_video_stream_start=start_camera;
   base(&requests.base,sizeof(requests));requests.on_certificate_error=certificate_error;
   base(&control_persistence_callback.base,sizeof(control_persistence_callback));
   control_persistence_callback.on_complete=control_persistence_complete;
@@ -573,7 +647,6 @@ int main(int argc,char** argv) {
   client.get_request_handler=get_requests;
   permissions.on_show_permission_prompt=permission_prompt;
   permissions.on_dismiss_permission_prompt=permission_dismissed;
-  permissions.on_request_media_access_permission=media_permission;
   render.get_view_rect=view; render.on_paint=paint;
   life.on_after_created=created; life.on_before_close=closed;
   display.on_title_change=title_changed;

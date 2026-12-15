@@ -1397,6 +1397,11 @@
       "patch": "chromium/0223-alloy-enumerate-devices-and-devicechange.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0224-guest-loopback-capture-delay.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

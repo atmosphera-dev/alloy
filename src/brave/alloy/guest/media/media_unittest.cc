@@ -36,9 +36,18 @@
 #include "media/audio/audio_manager.h"
 #include "media/audio/test_audio_thread.h"
 #include "media/base/audio_parameters.h"
+#include "services/audio/loopback_capture_delay.h"
 #include "testing/gtest/include/gtest/gtest.h"
 namespace alloy::guest::media {
 namespace {
+TEST(LoopbackCaptureDelay, GuestStartsWithoutExtraDelay) {
+  EXPECT_EQ(::audio::InitialLoopbackCaptureDelay(true), base::Milliseconds(0));
+}
+
+TEST(LoopbackCaptureDelay, RegularStartsWithHardwareMargin) {
+  EXPECT_EQ(::audio::InitialLoopbackCaptureDelay(false), base::Milliseconds(20));
+}
+
 TEST(ReferenceWindowGeometry, RejectsOldScaleEvenWhenPixelExtentsCoincide) {
   alloy::reference::WindowGeometry window;
   window.SuggestSize(1280, 800);

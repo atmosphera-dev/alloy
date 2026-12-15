@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""NUC-only filesystem notifications, independent of dying-thread registers.
+"""Build-guest filesystem notifications, independent of dying-thread registers.
 
 The privileged notification collector never changes access decisions. The caller
 supplies the completed native process accounting for attribution after collection.
@@ -13,11 +13,12 @@ import os
 from pathlib import Path
 import select
 import re
-import socket
 import struct
 import subprocess
 import sys
 import time
+
+from workspace import is_build_host
 
 WORK = Path('/home/builder/work/alloy')
 FAN_CLOEXEC = 0x1
@@ -51,7 +52,7 @@ KERNEL_INTERFACES = frozenset(('proc', 'sysfs', 'devpts', 'cgroup2', 'securityfs
 
 
 def boundary():
-    assert socket.gethostname() == 'wakaba-build'
+    assert is_build_host()
     assert os.environ['TMPDIR'] == '/home/builder/work/tmp'
 
 

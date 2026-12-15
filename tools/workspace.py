@@ -20,9 +20,11 @@ HOSTS = ('wakaba-build', 'alloy-do-build')
 DO_MARKER = Path('/etc/alloy-build-prerequisites-ready')
 
 
-def is_build_host():
-    """Admit named guests only with the provisioned image's protected marker."""
+def is_build_host(expected_hostname=None):
+    """Match an explicitly assigned host, or admit a provisioned build guest."""
     host = socket.gethostname()
+    if expected_hostname is not None:
+        return host == expected_hostname
     if host in HOSTS:
         return True
     if not re.fullmatch(r'alloy-[a-z](?:[a-z0-9-]{0,46}[a-z0-9])?', host):

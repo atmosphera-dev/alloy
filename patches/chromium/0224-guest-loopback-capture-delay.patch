@@ -1,0 +1,91 @@
+diff --git a/services/audio/BUILD.gn b/services/audio/BUILD.gn
+--- a/services/audio/BUILD.gn
++++ b/services/audio/BUILD.gn
+@@ -7,6 +7,11 @@ import("//build/config/cast.gni")
+ import("//media/media_options.gni")
+ import("//testing/test.gni")
+ 
++source_set("loopback_capture_delay") {
++  sources = [ "loopback_capture_delay.h" ]
++  public_deps = [ "//base" ]
++}
++
+ source_set("audio") {
+   _configs = configs
+   configs = []
+@@ -75,6 +80,7 @@ source_set("audio") {
+   ]
+ 
+   deps = [
++    ":loopback_capture_delay",
+     ":testing_api_support",
+     "//build:chromecast_buildflags",
+   ]
+diff --git a/services/audio/loopback_capture_delay.h b/services/audio/loopback_capture_delay.h
+new file mode 100644
+--- /dev/null
++++ b/services/audio/loopback_capture_delay.h
+@@ -0,0 +1,20 @@
++// SPDX-FileCopyrightText: 2026 Alex Indigo
++// SPDX-License-Identifier: LGPL-3.0-or-later
++#ifndef SERVICES_AUDIO_LOOPBACK_CAPTURE_DELAY_H_
++#define SERVICES_AUDIO_LOOPBACK_CAPTURE_DELAY_H_
++
++#include "base/time/time.h"
++
++namespace audio {
++
++// The guest's fake output already publishes samples ahead of the capture
++// clock. Hardware output still starts with the conservative capture margin.
++inline constexpr base::TimeDelta InitialLoopbackCaptureDelay(
++    bool guest_runtime) {
++  constexpr base::TimeDelta kInitialCaptureDelay = base::Milliseconds(20);
++  return guest_runtime ? base::Milliseconds(0) : kInitialCaptureDelay;
++}
++
++}  // namespace audio
++
++#endif  // SERVICES_AUDIO_LOOPBACK_CAPTURE_DELAY_H_
+diff --git a/services/audio/loopback_signal_provider.cc b/services/audio/loopback_signal_provider.cc
+--- a/services/audio/loopback_signal_provider.cc
++++ b/services/audio/loopback_signal_provider.cc
+@@ -10,25 +10,35 @@
+ 
+ #include "base/functional/bind.h"
+ #include "base/trace_event/trace_event.h"
++#include "build/build_config.h"
+ #include "media/base/audio_bus.h"
+ #include "media/base/vector_math.h"
++#include "services/audio/loopback_capture_delay.h"
++
++#if BUILDFLAG(IS_LINUX)
++#include "base/process/alloy_guest_runtime.h"
++#endif
+ 
+ namespace audio {
+ 
+ namespace {
+ 
+-// Start with a conservative, but reasonable capture delay that should work for
+-// most platforms (i.e., not needing an increase during a loopback session).
+-constexpr base::TimeDelta kInitialCaptureDelay = base::Milliseconds(20);
++base::TimeDelta LoopbackCaptureDelayForProcess() {
++#if BUILDFLAG(IS_LINUX)
++  return InitialLoopbackCaptureDelay(alloy_guest_is_runtime());
++#else
++  return InitialLoopbackCaptureDelay(false);
++#endif
++}
+ 
+ }  // namespace
+ 
+ LoopbackSignalProvider::LoopbackSignalProvider(
+     const media::AudioParameters& output_params,
+     std::unique_ptr<LoopbackGroupObserver> loopback_group_observer)
+     : output_params_(output_params),
+       loopback_group_observer_(std::move(loopback_group_observer)),
+-      capture_delay_(kInitialCaptureDelay),
++      capture_delay_(LoopbackCaptureDelayForProcess()),
+       transfer_bus_(media::AudioBus::Create(output_params)) {}
+ 
+ LoopbackSignalProvider::~LoopbackSignalProvider() {

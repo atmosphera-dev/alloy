@@ -9,13 +9,13 @@ import os
 from pathlib import Path
 import shlex
 import shutil
-import socket
 import subprocess
 import tempfile
 
 from guest_test_support.media.generate import generate
 from guest_test_support.media.desktop_impact import PROBE
-from ark_media_test import DIAGNOSTIC_BUNDLE, environment
+from ark_media_test import ACCEPTANCE_STREAM_CONSUMER, ACCEPTANCE_STREAM_SUPPORT, DIAGNOSTIC_BUNDLE, environment
+from workspace import is_build_host, temp_path, validate_output
 
 
 def digest(path):
@@ -50,22 +50,32 @@ def main():
     parser.add_argument('--destination', type=Path, required=True)
     parser.add_argument('--verify-media-diagnostics', type=Path, metavar='SOURCE_RECEIPT',
                         help='Package the separate Verify diagnostic build, with its source receipt.')
+    parser.add_argument('--expected-hostname', help='Require an exact hostname instead of build-guest admission')
+    parser.add_argument('--out', type=Path)
+    parser.add_argument('--acceptance-manifest', type=Path)
     args = parser.parse_args()
-    assert socket.gethostname() == 'alloy-gm-m4'
-    assert os.environ['TMPDIR'] == '/home/builder/work/tmp'
     repo = Path(__file__).resolve().parents[1]
     work = repo.parent
-    diagnostic = args.verify_media_diagnostics is not None
+    assert is_build_host(args.expected_hostname), 'run only on the assigned host or an approved build guest'
+    assert os.environ['TMPDIR'] == str(temp_path(work))
+    if bool(args.out) != bool(args.acceptance_manifest) or args.out and args.verify_media_diagnostics:
+        parser.error('Acceptance packaging requires both --out and --acceptance-manifest')
+    diagnostic = args.verify_media_diagnostics is not None or bool(args.out and args.out.name == 'Verify_Alloy')
     configuration = 'Verify_Alloy' if diagnostic else 'Release_Alloy'
-    out = work / 'src/out' / configuration
+    out = args.out.resolve() if args.out else work / 'src/out' / configuration
+    validate_output(work, out, repo)
     args_root = repo / 'tools/args'
     assert (out / 'args.gn').read_bytes() == (args_root / ('verify.gn' if diagnostic else 'release.gn')).read_bytes()
-    source_receipt = work / 'evidence/ark-release-final-source-01.json'
     if diagnostic:
         for name in ('release.gn', 'brave_static_args.gni'):
             assert (out / name).read_bytes() == (args_root / name).read_bytes(), name
-        source_receipt = args.verify_media_diagnostics.resolve(strict=True)
+    source_receipt = args.acceptance_manifest or args.verify_media_diagnostics
+    if source_receipt:
+        source_receipt = source_receipt.resolve(strict=True)
         assert source_receipt.is_relative_to(work / 'evidence')
+    else:
+        source_receipt = work / 'evidence/ark-release-final-source-01.json'
+    acceptance = json.loads(source_receipt.read_text())['identity'] if args.acceptance_manifest else None
     destination = args.destination.absolute()
     assert destination.is_relative_to(work) and destination == destination.resolve()
     assert not destination.exists()
@@ -73,7 +83,8 @@ def main():
     runtime = destination / 'runtime'
     runtime.mkdir()
     required = ['libcef.so', 'alloy_guest_host', 'alloy_guest_engine', 'alloy_guest_media_consumer']
-    files = {out / name for name in required}
+    runtime_names = [*required, ACCEPTANCE_STREAM_CONSUMER] if acceptance else required
+    files = {out / name for name in runtime_names}
     assert all(path.is_file() for path in files)
     libraries = {'libEGL.so', 'libGLESv2.so', 'libvk_swiftshader.so', 'libvulkan.so.1'}
     files.update(path for path in out.iterdir() if path.is_file() and (
@@ -84,6 +95,9 @@ def main():
         target = runtime / path.relative_to(out)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, target)
+    if acceptance:
+        assert acceptance['configuration'] == configuration
+        assert acceptance['binaries'] == {name: digest(runtime / name) for name in required}
     tool_source = repo / 'tools/guest_test_support/media/desktop_impact_probe.c'
     build_desktop_probe(tool_source, runtime / PROBE)
     # Exercise the real app's CEF ABI/hash gate without starting a session.
@@ -94,7 +108,8 @@ def main():
     linked = subprocess.run([str(runtime / 'alloy_guest_media_consumer'), '--ark-bundle-link-check'],
         cwd=runtime, env=link_env, capture_output=True, text=True, timeout=30)
     assert linked.returncode == 2, (linked.returncode, linked.stdout, linked.stderr)
-    link_receipt = link_root / 'result.json' if diagnostic else work / 'evidence/ark-release-link-check-01.json'
+    link_receipt = (link_root / 'result.json' if diagnostic or acceptance else
+                    work / 'evidence/ark-release-link-check-01.json')
     link_receipt.write_text(json.dumps(dict(returncode=linked.returncode, expected=2,
         scope=f'{configuration} app/library ABI and loader check only; no guest session or hardware test'), indent=2) + '\n')
     shutil.copy2(work / 'src/cef/LICENSE.txt', runtime / 'LICENSE.cef.txt')
@@ -142,20 +157,36 @@ def main():
     metadata = dict(configuration=configuration, source_inputs=inputs,
         source_delivery_sha256=digest(source_receipt),
         args_gn=(out / 'args.gn').read_text(),
-        runtime_sha256={name: digest(runtime / name) for name in [*required, PROBE]},
+         runtime_sha256={name: digest(runtime / name) for name in [*runtime_names, PROBE]},
         desktop_impact=True,
         scope='User-run protected DMA-BUF when a render node is selected, otherwise protected shared memory; default ALSA audio',
         display_route='app-presenter-only existing Wayland session; headless guest',
         build_identity_sha256=digest(out / 'gen/brave/alloy/guest/build_identity.h'))
     if diagnostic:
         metadata['diagnostic_format'] = DIAGNOSTIC_BUNDLE
+    if diagnostic or acceptance:
         shutil.copy2(source_receipt, support / 'source-delivery.json')
+    if acceptance:
+        metadata['acceptance_identity'] = acceptance
+        runner = destination / 'run-guest-gpu-recovery'
+        shutil.copy2(repo / 'tools/run-guest-gpu-recovery', runner)
+        runner.chmod(0o755)
+        shutil.copy2(repo / 'tools/guest_gpu_recovery_probe.py', support)
+        for name in ACCEPTANCE_STREAM_SUPPORT:
+            target = support / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(repo / 'tools' / name, target)
+        for name in ('client.py', 'devices.py'):
+            shutil.copy2(repo / 'tools/guest_test_support/media' / name,
+                         support / 'guest_test_support/media' / name)
     (support / 'bundle.json').write_text(json.dumps(metadata, indent=2) + '\n')
     manifest = ''.join(digest(path) + '  ' + str(path.relative_to(destination)) + '\n'
         for path in sorted(destination.rglob('*')) if path.is_file())
     (destination / 'SHA256SUMS').write_text(manifest)
     subprocess.run(['sha256sum', '-c', 'SHA256SUMS'], cwd=destination, check=True)
     subprocess.run(['bash', '-n', str(destination / 'run-guest-test')], check=True)
+    if acceptance:
+        subprocess.run(['bash', '-n', str(destination / 'run-guest-gpu-recovery')], check=True)
     subprocess.run([str(destination / 'run-guest-test'), '--dry-run'], cwd=destination, check=True)
     print('ARK_MEDIA_BUNDLE_PACKAGED', destination, digest(destination / 'SHA256SUMS'), flush=True)
 

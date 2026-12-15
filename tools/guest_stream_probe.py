@@ -24,6 +24,9 @@ from workspace import validate_output, workspace_path
 
 REPO = Path(__file__).resolve().parents[1]
 WORK = workspace_path(REPO)
+FIXTURES = Path(__file__).resolve().parent / 'testdata/guest-stream'
+GPU_STREAM_CHECKS = ('recovery-overlap', 'held-touch-picture-kind')
+STREAM_PASS = 'GUEST_STREAM_PASS'
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -1075,27 +1078,9 @@ def startup_failure(out, evidence):
     return {'case': 'session-startup-failure-exits', 'status': 'passed'}
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--check', choices=('frames', 'cross-site-crash', 'resize-during-press', 'held-touch-epoch',
-                                            'close-before-native', 'close-after-native', 'session-close-after-native',
-                                            'recovery-overlap', 'held-touch-picture-kind', 'window-open',
-                                            'seat-retirement', 'queued-seat-retirement',
-                                            'in-flight-seat-retirement', 'popup-timing', 'all'),
-                        required=True)
-    parser.add_argument('--evidence', type=Path, required=True)
-    parser.add_argument('--gpu-node')
-    args = parser.parse_args(argv)
-    if (args.check in ('recovery-overlap', 'held-touch-picture-kind')) != bool(args.gpu_node):
-        parser.error('--gpu-node is required only for recovery-overlap and held-touch-picture-kind')
-    out = args.out.resolve()
-    validate_output(WORK, out, REPO)
-    evidence = args.evidence.resolve()
-    if not evidence.is_relative_to(WORK):
-        parser.error('Evidence must stay in the assigned disk-backed guest workspace')
+def run_stream_probe(out, evidence, check, gpu_node=None):
     evidence.mkdir(parents=True, mode=0o700, exist_ok=False)
-    handler = partial(QuietHandler, directory=str(REPO / 'tools/testdata/guest-stream'))
+    handler = partial(QuietHandler, directory=str(FIXTURES))
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler)
     server.daemon_threads = True
     server.navigation_waiting = threading.Event()
@@ -1109,22 +1094,23 @@ def main(argv=None):
     server.native_press = threading.Event()
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
-    result = {'check': args.check, 'status': 'running'}
+    result = {'check': check, 'status': 'running'}
     start = time.monotonic()
     try:
         base = f'http://127.0.0.1:{server.server_port}'
-        rows = frames(out, evidence, base) if args.check in ('frames', 'all') else []
-        if args.check == 'recovery-overlap':
-            rows.append(recovery_overlap(out, evidence / args.check, base, args.gpu_node))
-        if args.check in ('resize-during-press', 'held-touch-epoch', 'held-touch-picture-kind',
-                          'close-before-native', 'close-after-native', 'session-close-after-native',
-                          'seat-retirement', 'queued-seat-retirement',
-                          'in-flight-seat-retirement', 'popup-timing', 'window-open'):
-            rows.append(edge_checks(out, evidence / args.check, base, args.check, server, args.gpu_node))
-        if args.check in ('cross-site-crash', 'all'):
+        rows = frames(out, evidence, base) if check in ('frames', 'all') else []
+        if check == 'recovery-overlap':
+            rows.append(recovery_overlap(out, evidence / check, base, gpu_node))
+        if check in ('resize-during-press', 'held-touch-epoch', 'held-touch-picture-kind',
+                     'close-before-native', 'close-after-native', 'session-close-after-native',
+                     'seat-retirement', 'queued-seat-retirement',
+                     'in-flight-seat-retirement', 'popup-timing', 'window-open'):
+            rows.append(edge_checks(out, evidence / check, base, check, server, gpu_node))
+        if check in ('cross-site-crash', 'all'):
             rows.append(cross_site_crash(out, evidence / 'cross-site-crash', base, server))
-        if args.check == 'all':
-            rows.extend(input_checks(out, evidence / 'input', f'http://127.0.0.1:{server.server_port}', server))
+        if check in ('input', 'all'):
+            rows.extend(input_checks(out, evidence / 'input', base, server))
+        if check == 'all':
             for case in ('empty-text', 'touch-capture', 'pointer-capture', 'seat-retirement',
                          'queued-seat-retirement', 'in-flight-seat-retirement', 'popup-timing', 'resize-during-press',
                          'held-touch-epoch', 'close-before-native', 'close-after-native', 'session-close-after-native',
@@ -1132,7 +1118,6 @@ def main(argv=None):
                 rows.append(edge_checks(out, evidence / case, base, case, server))
             rows.append(startup_failure(out, evidence / 'startup-failure'))
         result.update(status='passed', cases=rows, seconds=time.monotonic() - start)
-        print('GUEST_STREAM_PASS', flush=True)
     except BaseException as error:
         result.update(status='failed', error=repr(error), seconds=time.monotonic() - start)
         raise
@@ -1143,6 +1128,29 @@ def main(argv=None):
         server.server_close()
         worker.join()
         (evidence / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--check', choices=('frames', 'cross-site-crash', 'resize-during-press', 'held-touch-epoch',
+                                            'close-before-native', 'close-after-native', 'session-close-after-native',
+                                            *GPU_STREAM_CHECKS, 'input', 'window-open',
+                                            'seat-retirement', 'queued-seat-retirement',
+                                            'in-flight-seat-retirement', 'popup-timing', 'all'),
+                        required=True)
+    parser.add_argument('--evidence', type=Path, required=True)
+    parser.add_argument('--gpu-node')
+    args = parser.parse_args(argv)
+    if (args.check in GPU_STREAM_CHECKS) != bool(args.gpu_node):
+        parser.error('--gpu-node is required only for recovery-overlap and held-touch-picture-kind')
+    out = args.out.resolve()
+    validate_output(WORK, out, REPO)
+    evidence = args.evidence.resolve()
+    if not evidence.is_relative_to(WORK):
+        parser.error('Evidence must stay in the assigned disk-backed guest workspace')
+    run_stream_probe(out, evidence, args.check, args.gpu_node)
+    print(STREAM_PASS, flush=True)
 
 
 if __name__ == '__main__':

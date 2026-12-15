@@ -6,14 +6,15 @@ import json
 import os
 from pathlib import Path
 import select
-import socket
 import subprocess
 import sys
+
+from workspace import is_build_host
 
 
 class Display:
     def __init__(self, label):
-        assert socket.gethostname() == 'wakaba-build'
+        assert is_build_host()
         assert os.environ['TMPDIR'] == '/home/builder/work/tmp'
         assert os.geteuid() == 1000 and label.isdigit()
         self.log = (Path('/home/builder/work/alloy/logs')/

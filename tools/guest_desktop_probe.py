@@ -8,13 +8,13 @@ import http.server
 import json
 import os
 from pathlib import Path
-import socket
 import tempfile
 import threading
 import time
 
 from guest_test_support.media.client import Client
 from guest_test_support.desktop_isolation import DesktopIsolation
+from workspace import is_build_host
 
 
 class Page(http.server.BaseHTTPRequestHandler):
@@ -90,7 +90,7 @@ def main():
     parser.add_argument('--cpu', action='store_true', help='request no GPU at all')
     parser.add_argument('--unusable', action='store_true', help='node exists but cannot allocate native pixmaps')
     args = parser.parse_args()
-    assert socket.gethostname() == 'alloy-gm-m4', 'run only on the assigned cloud guest'
+    assert is_build_host(), 'run only on an approved build guest'
     assert not (args.cpu and args.unusable)
     probe(args.out.resolve(), args.evidence, None if args.cpu else args.render_node, args.unusable)
     print('GUEST_DESKTOP_ISOLATION_PASS')

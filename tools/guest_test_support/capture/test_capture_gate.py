@@ -73,6 +73,24 @@ class CaptureGateTest(unittest.TestCase):
             ('failed ALSA control', f'{alsa} = -1 ENOENT (No such file or directory)', True),
             ('successful ALSA control', f'{alsa} = 8</dev/snd/controlC15>', False),
             ('failed ALSA capture PCM', f'{pcm} = -1 ENOENT (No such file or directory)', False),
+            ('writable Pulse library',
+             'openat(AT_FDCWD, "/lib/libpulse.so.0", O_RDWR|O_CLOEXEC) = 8', False),
+            ('writable ALSA Pulse plugin',
+             'open("/lib/libasound_module_conf_pulse.so", O_WRONLY) = -1 EACCES', False),
+            ('create Pulse config',
+             'openat2(AT_FDCWD, "/etc/pulse/client.conf", '
+             '{flags=O_RDONLY|O_CREAT, mode=0644, resolve=0}, 24) = 8', False),
+            ('truncate ALSA Pulse config',
+             'open("/etc/alsa/conf.d/99-pulse.conf", O_RDONLY|O_TRUNC) = 8', False),
+            ('read-only PipeWire library',
+             'openat(AT_FDCWD, "/lib/libpipewire-0.3.so.0", O_RDONLY) = 8', False),
+            ('read-only JACK library',
+             'openat(AT_FDCWD, "/lib/libjack.so.0", O_RDONLY) = 8', False),
+            ('Pulse library under a JACK path',
+             'openat(AT_FDCWD, "/lib/jack/libpulse.so.0", O_RDONLY) = 8', False),
+            ('successful JACK control socket',
+             'connect(7, {sa_family=AF_UNIX, sun_path="/dev/shm/jack_1000/default/jack_0"}, 32) = 0',
+             False),
         )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -91,6 +109,39 @@ class CaptureGateTest(unittest.TestCase):
                     self.assertIs(summary['ok'], allowed)
                     if not allowed:
                         self.assertTrue(summary['native'] or summary['sound_violations'])
+
+    def test_read_only_pulse_discovery_requires_enumeration(self):
+        pulse_connect = ('connect(7, {sa_family=AF_UNIX, sun_path="/run/user/1000/pulse/native"},'
+                         ' 32) = -1 ENOENT (No such file or directory)')
+        opens = (
+            'openat(AT_FDCWD</work>, "/lib/libpulse.so.0", O_RDONLY|O_CLOEXEC) = '
+            '8</lib/libpulse.so.0.24.2>',
+            'openat(AT_FDCWD, "/lib/alsa-lib/libasound_module_conf_pulse.so", O_RDONLY) = 8',
+            'open("/lib/pulseaudio/libpulsecommon-16.1.so", O_RDONLY|O_CLOEXEC) = 8',
+            'openat(AT_FDCWD, "/etc/alsa/conf.d/99-pulse.conf", O_RDONLY) = '
+            '8</usr/share/alsa/alsa.conf.d/pulse.conf>',
+            'openat2(AT_FDCWD, "/etc/pulse/client.conf", '
+            '{flags=O_RDONLY|O_CLOEXEC, resolve=0}, 24) = 8',
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            case = root / 'cases' / 'av'
+            case.mkdir(parents=True)
+            (case / 'trace-complete.json').write_text('{"ok": true}')
+            groups = [(row,) for row in opens] + [(*opens, pulse_connect)]
+            for rows in groups:
+                for enumeration in (True, False):
+                    with self.subTest(rows=rows, enumeration=enumeration):
+                        (case / 'syscalls.1').write_text(
+                            'execve("cefclient", ["--type=zygote"], 0) = 0\n'
+                            + '\n'.join(rows) + '\n')
+                        options = ['--enumeration', 'av'] if enumeration else []
+                        result = subprocess.run([sys.executable, SCANNER, root, *options],
+                                                capture_output=True, text=True, timeout=30)
+                        self.assertEqual(result.returncode, 0 if enumeration else 1, result.stdout)
+                        summary = json.loads((root / 'no-native.json').read_text())['av']
+                        self.assertEqual(summary['sound_rows'], len(rows))
+                        self.assertIs(summary['ok'], enumeration)
 
     def test_display_fault_fails_even_with_passing_receipts(self):
         for mode, end in (('close', run_regular_display.VIEW_CLOSED),

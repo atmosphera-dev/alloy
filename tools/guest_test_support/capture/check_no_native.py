@@ -5,8 +5,9 @@
 
 Zero native capture devices, zero capture portals (ScreenCast, Camera,
 RemoteDesktop) and zero Pulse/PipeWire/JACK access in every case, except that
-cases named in --enumeration may run output discovery (2A (b2)): failed Pulse
-connects and failed /dev/snd/controlC* opens by the retained ALSA output fallback.
+cases named in --enumeration may run output discovery (2A (b2)): read-only
+Pulse library and configuration opens, failed Pulse connects and failed
+/dev/snd/controlC* opens by the retained ALSA output fallback.
 Other portal traffic (Secret, Settings) is counted and reported, not capture.
 Note (8): a case counts only when its
 harness recorded a whole trace (<case>/trace-complete.json ok; for a
@@ -18,16 +19,29 @@ from collections import Counter
 from pathlib import Path
 from native_trace_rules import AUDIO_SOCKET, DEVICE
 
-sound_library = re.compile(r'libpulse|pipewire', re.I)
+pulse_library = re.compile(r'(?:libpulse|libasound_module_[^/"]*pulse)[^/"]*\.so[^/"]*', re.I)
+pulse_config = re.compile(r'(?:^|/)99-pulse\.conf$|(?:^|/)\.?pulse/client\.conf$', re.I)
+sound_library = re.compile(r'libpulse|libasound_module_[^/"]*pulse|pipewire|libjack', re.I)
+jack_socket = re.compile(
+    r'(?:sun_path=@?"?|<(?:UNIX|socket)[^>]*)[^"\n]{0,200}/jack(?:/|_[0-9])', re.I)
+other_audio_provider = re.compile(r'pipewire|jack', re.I)
+file_open = re.compile(
+    r'\b(?:open\(|openat2?\([^,]+,\s*)"(?P<path>[^"]+)",\s*'
+    r'(?:\{flags=)?(?P<flags>[A-Z0-9_|]+)[,})]')
+write_flags = {'O_WRONLY', 'O_RDWR', 'O_CREAT', 'O_TRUNC', 'O_TMPFILE'}
 capture_portal = re.compile(r'org\.freedesktop\.(?:impl\.)?portal\.(?:ScreenCast|Camera|RemoteDesktop)')
 any_portal = re.compile(r'org\.freedesktop\.(?:impl\.)?portal[A-Za-z.]*')
 alsa_output_probe = re.compile(r'\b(?:open|openat2?)\([^"]*"/dev/snd/controlC[0-9]+",')
 unix_connect = re.compile(r'\bconnect\([^,]+,\s*\{sa_family=AF_UNIX,\s*sun_path=@?"([^"]+)"')
-syscall_failure = re.compile(r'\)\s+= -1 ([A-Z][A-Z0-9]*)\b')
+syscall_failure = re.compile(r'\)\s+= -1 ([A-Z][A-Z0-9]*)(?: \([^"]*\))?$')
 unconfirmed_connect = {'EINPROGRESS', 'EALREADY', 'EISCONN', 'EINTR'}
 
 
-def is_failed_output_discovery(row):
+def is_permitted_output_discovery(row, opened, is_pulse_config):
+    if opened and (is_pulse_config or pulse_library.fullmatch(opened['path'].rsplit('/', 1)[-1])):
+        flags = set(opened['flags'].split('|'))
+        return ('O_RDONLY' in flags and not flags & write_flags
+                and not other_audio_provider.search(row, opened.start('path')))
     failure = syscall_failure.search(row)
     if not failure:
         return False
@@ -36,8 +50,7 @@ def is_failed_output_discovery(row):
     address = unix_connect.search(row)
     if not address or failure[1] in unconfirmed_connect:
         return False
-    path = address[1].lower()
-    return 'pulse' in path and 'pipewire' not in path and 'jackd' not in path
+    return 'pulse' in address[1].lower() and not other_audio_provider.search(address[1])
 
 
 parser = argparse.ArgumentParser(); parser.add_argument('evidence', type=Path)
@@ -52,12 +65,16 @@ for case in sorted(args.evidence.glob('cases/*')):
             alsa_control = enum and alsa_output_probe.search(row)
             if capture_portal.search(row) or (DEVICE.search(row) and not alsa_control):
                 native.append(f'{path.name}: {row[:160]}')
-            if alsa_control or AUDIO_SOCKET.search(row) or sound_library.search(row):
-                sound_rows.append(row)
+            opened = file_open.search(row)
+            is_pulse_config = opened is not None and pulse_config.search(opened['path']) is not None
+            if (alsa_control or is_pulse_config or AUDIO_SOCKET.search(row)
+                    or sound_library.search(row) or jack_socket.search(row)):
+                sound_rows.append((row, opened, is_pulse_config))
             portals.update(any_portal.findall(row))
             m = re.search(r'execve\(.*--(?:utility-sub-)?type=([\w.-]+)', row)
             if m: types.add(m.group(1))
-    bad_sound = [r for r in sound_rows if not enum or not is_failed_output_discovery(r)]
+    bad_sound = [row for row, opened, is_pulse_config in sound_rows
+                 if not enum or not is_permitted_output_discovery(row, opened, is_pulse_config)]
     record = case / 'trace-complete.json'
     complete = json.loads(record.read_text()) if record.is_file() else {'ok': False}
     case_ok = bool(traces) and 'zygote' in types and not native and not bad_sound \

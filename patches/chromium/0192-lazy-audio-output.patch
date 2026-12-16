@@ -112,7 +112,7 @@
    }
 --- /dev/null
 +++ b/media/audio/linux/alloy_pulse_server.h
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,33 @@
 +// SPDX-FileCopyrightText: 2026 Alex Indigo
 +// SPDX-License-Identifier: LGPL-3.0-or-later
 +
@@ -120,6 +120,7 @@
 +#define MEDIA_AUDIO_LINUX_ALLOY_PULSE_SERVER_H_
 +
 +#include <string>
++#include <vector>
 +
 +#include "base/functional/function_ref.h"
 +#include "media/base/media_export.h"
@@ -133,28 +134,35 @@
 +
 +// Checks for a configured or present Pulse endpoint without initializing
 +// libpulse. The connection itself remains responsible for detecting failure.
++// read_config returns the resolved file path, or an empty path on failure.
 +MEDIA_EXPORT bool HasReachablePulseServer(
 +    base::Environment& environment,
 +    base::FunctionRef<bool(const base::FilePath&)> path_exists,
-+    base::FunctionRef<bool(const base::FilePath&, std::string*)> read_config);
++    base::FunctionRef<base::FilePath(const base::FilePath&, std::string*)>
++        read_config,
++    base::FunctionRef<std::vector<base::FilePath>(const base::FilePath&)>
++        list_directory);
 +
 +}  // namespace media
 +
 +#endif  // MEDIA_AUDIO_LINUX_ALLOY_PULSE_SERVER_H_
 --- a/media/audio/linux/audio_manager_linux.cc
 +++ b/media/audio/linux/audio_manager_linux.cc
-@@ -3,6 +3,8 @@
+@@ -3,6 +3,9 @@
  // found in the LICENSE file.
  
++#include <algorithm>
  #include <memory>
 +#include <string_view>
 +#include <utility>
  
  #include "base/command_line.h"
  #include "base/logging.h"
-@@ -11,6 +13,13 @@
+@@ -11,6 +14,15 @@
  #if BUILDFLAG(IS_LINUX)
++#include "base/containers/flat_set.h"
 +#include "base/environment.h"
++#include "base/files/file_enumerator.h"
 +#include "base/files/file_path.h"
 +#include "base/files/file_util.h"
  #include "base/process/alloy_guest_runtime.h"
@@ -166,7 +174,7 @@
  #endif
  #include "media/base/media_switches.h"
  #include "media/media_buildflags.h"
-@@ -25,6 +34,7 @@
+@@ -25,6 +37,7 @@
  
  #if defined(USE_PULSEAUDIO)
  #include "media/audio/pulse/audio_manager_pulse.h"
@@ -174,16 +182,60 @@
  #include "media/audio/pulse/pulse_util.h"
  #endif
  
-@@ -32,6 +42,202 @@
+@@ -32,6 +45,272 @@
  
 +#if BUILDFLAG(IS_LINUX)
 +namespace {
 +
-+bool SystemPulseConfigHasServer(std::string_view contents) {
-+  bool has_server = false;
++using ReadConfig =
++    base::FunctionRef<base::FilePath(const base::FilePath&, std::string*)>;
++using ListDirectory =
++    base::FunctionRef<std::vector<base::FilePath>(const base::FilePath&)>;
++
++base::FilePath ReadPulseConfigFile(const base::FilePath& path,
++                                   std::string* contents) {
++  const auto resolved_path = base::MakeAbsoluteFilePath(path);
++  if (!resolved_path.empty() &&
++      base::ReadFileToString(resolved_path, contents)) {
++    return resolved_path;
++  }
++  return {};
++}
++
++std::vector<base::FilePath> ListPulseConfigFiles(const base::FilePath& directory) {
++  std::vector<base::FilePath> files;
++  base::FileEnumerator(directory, false, base::FileEnumerator::FILES)
++      .ForEach([&](const base::FilePath& path) { files.push_back(path); });
++  return files;
++}
++
++bool ReadPulseServerSetting(const base::FilePath& path,
++                            ReadConfig read_config,
++                            base::flat_set<base::FilePath>& active_files,
++                            bool& has_server) {
++  std::string contents;
++  const auto resolved_path = read_config(path, &contents);
++  if (resolved_path.empty() || !active_files.insert(resolved_path).second) {
++    return false;
++  }
++
 +  for (auto line : base::SplitStringPiece(contents, "\n", base::KEEP_WHITESPACE,
 +                                          base::SPLIT_WANT_NONEMPTY)) {
-+    line = line.substr(0, line.find_first_of("#;"));
++    line = base::TrimWhitespaceASCII(
++        line.substr(0, line.find_first_of("#;")), base::TRIM_ALL);
++    if (line.starts_with(".include ")) {
++      const auto filename =
++          base::TrimWhitespaceASCII(line.substr(9), base::TRIM_ALL);
++      if (!filename.empty()) {
++        base::FilePath include(filename);
++        if (!include.IsAbsolute()) {
++          include = path.DirName().Append(include);
++        }
++        ReadPulseServerSetting(include, read_config, active_files, has_server);
++      }
++      continue;
++    }
++
 +    const size_t equals = line.find('=');
 +    if (equals != std::string_view::npos &&
 +        base::TrimWhitespaceASCII(line.substr(0, equals), base::TRIM_ALL) ==
@@ -191,6 +243,25 @@
 +      has_server =
 +          !base::TrimWhitespaceASCII(line.substr(equals + 1), base::TRIM_ALL)
 +               .empty();
++    }
++  }
++  active_files.erase(resolved_path);
++  return true;
++}
++
++bool PulseConfigHasServer(const base::FilePath& path,
++                          ReadConfig read_config,
++                          ListDirectory list_directory) {
++  base::flat_set<base::FilePath> active_files;
++  bool has_server = false;
++  if (!ReadPulseServerSetting(path, read_config, active_files, has_server)) {
++    return false;
++  }
++  auto files = list_directory(path.AddExtension(".d"));
++  std::ranges::sort(files);
++  for (const auto& file : files) {
++    if (file.BaseName().value().ends_with(".conf")) {
++      ReadPulseServerSetting(file, read_config, active_files, has_server);
 +    }
 +  }
 +  return has_server;
@@ -201,36 +272,43 @@
 +bool HasReachablePulseServer(
 +    base::Environment& environment,
 +    base::FunctionRef<bool(const base::FilePath&)> path_exists,
-+    base::FunctionRef<bool(const base::FilePath&, std::string*)> read_config) {
++    ReadConfig read_config,
++    ListDirectory list_directory) {
 +  if (!environment.GetVar("PULSE_SERVER").value_or("").empty() ||
 +      !environment.GetVar("PULSE_CLIENTCONFIG").value_or("").empty()) {
 +    return true;
 +  }
 +
-+  const auto has_configured_path =
-+      [&](base::cstring_view variable, base::FilePath::StringViewType suffix) {
++  const auto path_from_env =
++      [&](base::cstring_view variable, std::string_view suffix) {
 +        const auto directory = environment.GetVar(variable);
-+        return directory && !directory->empty() &&
-+               path_exists(base::FilePath(*directory).Append(suffix));
++        return directory && !directory->empty()
++                   ? base::FilePath(*directory).Append(suffix)
++                   : base::FilePath();
 +      };
-+  const bool default_config_home =
-+      environment.GetVar("XDG_CONFIG_HOME").value_or("").empty();
-+  if (has_configured_path("PULSE_RUNTIME_PATH", "native") ||
-+      has_configured_path("XDG_RUNTIME_DIR", "pulse/native") ||
-+      has_configured_path("XDG_CONFIG_HOME", "pulse/client.conf") ||
-+      (default_config_home &&
-+       (has_configured_path("HOME", ".config/pulse/client.conf") ||
-+        has_configured_path("HOME", ".pulse/client.conf"))) ||
-+      path_exists(base::FilePath("/run/pulse/native")) ||
-+      path_exists(base::FilePath("/var/run/pulse/native"))) {
-+    return true;
++  for (const auto& socket :
++       {path_from_env("PULSE_RUNTIME_PATH", "native"),
++        path_from_env("XDG_RUNTIME_DIR", "pulse/native"),
++        base::FilePath("/run/pulse/native"),
++        base::FilePath("/var/run/pulse/native")}) {
++    if (!socket.empty() && path_exists(socket)) {
++      return true;
++    }
 +  }
 +
-+  // The shipped system config is normally comment-only. Its mere presence
++  // Check HOME independently of XDG_CONFIG_HOME. A comment-only config
 +  // must not initialize libpulse and create files for a stateless view.
-+  std::string system_config;
-+  return read_config(base::FilePath("/etc/pulse/client.conf"), &system_config) &&
-+         SystemPulseConfigHasServer(system_config);
++  for (const auto& config :
++       {path_from_env("XDG_CONFIG_HOME", "pulse/client.conf"),
++        path_from_env("HOME", ".config/pulse/client.conf"),
++        path_from_env("HOME", ".pulse/client.conf"),
++        base::FilePath("/etc/pulse/client.conf")}) {
++    if (!config.empty() &&
++        PulseConfigHasServer(config, read_config, list_directory)) {
++      return true;
++    }
++  }
++  return false;
 +}
 +#endif
 +
@@ -339,7 +417,7 @@
 +      // Check afresh on each attempt so a later server can still be selected.
 +      base::Environment environment;
 +      if (!HasReachablePulseServer(environment, base::PathExists,
-+                                   base::ReadFileToString)) {
++                                   ReadPulseConfigFile, ListPulseConfigFiles)) {
 +        return false;
 +      }
 +      output_backend_chosen_ =
@@ -377,7 +455,7 @@
  std::unique_ptr<AudioManager> CreatePlatformAudioManager(
      std::unique_ptr<AudioThread> audio_thread,
      AudioLogFactory* audio_log_factory) {
-@@ -56,6 +261,10 @@
+@@ -56,6 +335,10 @@
    }
  #endif  // BUILDFLAG(USE_CRAS)
  
@@ -388,7 +466,7 @@
  #if defined(USE_PULSEAUDIO)
    pa_threaded_mainloop* pa_mainloop = nullptr;
    pa_context* pa_context = nullptr;
-@@ -74,6 +283,7 @@
+@@ -74,6 +357,7 @@
    return std::make_unique<FakeAudioManager>(std::move(audio_thread),
                                              audio_log_factory);
  #endif

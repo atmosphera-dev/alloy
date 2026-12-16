@@ -16,8 +16,9 @@ required). Prints a short summary; exit 1 on violation.
 import argparse, json, re, sys
 from collections import Counter
 from pathlib import Path
-device = re.compile(r'/dev/(snd(?:/|"|>)|video[0-9]*|v4l(?:/|"|>)|media[0-9]+|dsp(?:[0-9]+)?(?:"|>))', re.I)
-sound = re.compile(r'(sun_path=|<(?:UNIX|socket)[^>]*)(?:[^"\n]{0,200})(?:pulse|pipewire|jackd)|libpulse|pipewire', re.I)
+from native_trace_rules import AUDIO_SOCKET, DEVICE
+
+sound_library = re.compile(r'libpulse|pipewire', re.I)
 capture_portal = re.compile(r'org\.freedesktop\.(?:impl\.)?portal\.(?:ScreenCast|Camera|RemoteDesktop)')
 any_portal = re.compile(r'org\.freedesktop\.(?:impl\.)?portal[A-Za-z.]*')
 pulse_connect_ok = re.compile(r'connect\(.*pulse/native.*\) = 0')
@@ -32,12 +33,12 @@ for case in sorted(args.evidence.glob('cases/*')):
     native, sound_rows, portals, types = [], [], Counter(), set()
     for path in traces:
         for row in path.read_text(errors='replace').splitlines():
-            if device.search(row) or capture_portal.search(row):
+            if DEVICE.search(row) or capture_portal.search(row):
                 if case.name in args.enumeration and alloy_ok(row):
                     sound_rows.append(row)
                 else:
                     native.append(f'{path.name}: {row[:160]}')
-            if sound.search(row):
+            if AUDIO_SOCKET.search(row) or sound_library.search(row):
                 sound_rows.append(row)
             portals.update(any_portal.findall(row))
             m = re.search(r'execve\(.*--(?:utility-sub-)?type=([\w.-]+)', row)

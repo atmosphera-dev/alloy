@@ -92,6 +92,17 @@ class EnumerateRulesTest(unittest.TestCase):
         noop_event['eventCount'] = 7
         self.assertFalse(rules.judge_granted(noop_event)[0])
 
+        for kind in ('audio', 'video'):
+            with self.subTest(noop=kind):
+                replaced = copy.deepcopy(good)
+                original = replaced['afterNoop'][kind][1]
+                replaced['afterNoop'][kind][1] = {**original, 'deviceId': original['deviceId'] + '-new'}
+                self.assertFalse(rules.judge_granted(replaced)[0])
+
+                reordered = copy.deepcopy(good)
+                reordered['afterNoop'][kind].reverse()
+                self.assertTrue(rules.judge_granted(reordered)[0])
+
         id_changed = copy.deepcopy(good)
         id_changed['mic2FullIdStable'] = False
         self.assertFalse(rules.judge_granted(id_changed)[0])
@@ -120,6 +131,14 @@ class EnumerateRulesTest(unittest.TestCase):
         leaked_after = copy.deepcopy(good)
         leaked_after['pre']['eventsAfterRevokeMutate'] = 1
         self.assertFalse(rules.judge_revoke(leaked_after)[0])
+
+        for field in ('clearedAfterRevoke', 'clearedAfterNav'):
+            for video in ([], [c1], blank('videoinput') * 2, blank('audioinput')):
+                with self.subTest(field=field, video=video):
+                    changed = copy.deepcopy(good)
+                    snapshot = changed['pre'] if field == 'clearedAfterRevoke' else changed
+                    snapshot[field]['video'] = video
+                    self.assertFalse(rules.judge_revoke(changed)[0])
 
 
 if __name__ == '__main__':

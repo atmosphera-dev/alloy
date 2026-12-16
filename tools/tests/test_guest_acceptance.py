@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import copy
+import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import stat
 import sys
@@ -156,6 +158,84 @@ class SdkExampleTest(unittest.TestCase):
             depfile.write_text(f'example.o: example.c {public} include/../private.h\n')
             with self.assertRaisesRegex(ValueError, 'Private SDK includes.*private.h'):
                 acceptance.validate_sdk_dependencies(depfile, source, sdk, sdk)
+
+
+class RuntimeGateTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.work = Path(temporary.name)
+        self.out = self.work / 'src/out/Verify_Alloy'
+        self.out.mkdir(parents=True)
+        self.evidence = self.work / 'evidence'
+        for name in acceptance.RUNTIME_BINARIES:
+            (self.out / name).write_text(name)
+        self.identity = dict(source={'commit': 'test'}, configuration=self.out.name,
+                             binaries={name: acceptance.digest(self.out / name)
+                                       for name in acceptance.RUNTIME_BINARIES})
+
+    def gate(self, check, prepare, probe, *, cpu_rows=None, save=None):
+        argv = ['guest_acceptance.py', '--check', check, '--out', str(self.out),
+                '--evidence', str(self.evidence)]
+        with patch.object(sys, 'argv', argv), patch.dict(os.environ, TMPDIR=str(self.work)), \
+             patch.object(acceptance, 'WORK', self.work), patch.object(acceptance, 'validate_output'), \
+             patch.object(acceptance, 'temp_path', return_value=self.work), \
+             patch.object(acceptance, 'source_identity', return_value=self.identity['source']), \
+             patch.object(acceptance, 'validate_receipt'), \
+             patch.object(acceptance, 'run_sdk_examples', return_value={}), \
+             patch.object(acceptance, 'cpu_rows', side_effect=cpu_rows), \
+             patch.object(acceptance, 'run_probe', side_effect=probe), \
+             patch.object(acceptance, 'run_logged'), \
+             patch.object(acceptance, 'prepare', side_effect=prepare) as setup, \
+             patch.object(acceptance, 'save', side_effect=save or acceptance.save):
+            acceptance.main()
+        return setup.call_args.args[2]
+
+    def assert_runtime_locked(self):
+        with (self.out / '.alloy-runtime.lock').open('a') as lock:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_package_holds_runtime_lock_through_publication(self):
+        def prepare(*args, **kwargs):
+            self.assert_runtime_locked()
+            return self.identity
+
+        def probe(*args):
+            self.assert_runtime_locked()
+            return {'status': 'pass'}
+
+        def save(path, value):
+            self.assert_runtime_locked()
+            acceptance_save(path, value)
+
+        acceptance_save = acceptance.save
+        self.gate('package', prepare, probe, save=save)
+        self.assertTrue((self.evidence / 'receipt.json').is_file())
+        with (self.out / '.alloy-runtime.lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_digest_changed_during_probes_blocks_receipt(self):
+        for check in ('cpu', 'package'):
+            with self.subTest(check=check):
+                self.evidence = self.work / check
+                runtime = self.out / 'alloy_guest_engine'
+                runtime.write_text(runtime.name)
+
+                def probe(*args):
+                    runtime.write_text('replacement')
+                    return {}
+
+                with self.assertRaisesRegex(ValueError, 'Runtime.*alloy_guest_engine'):
+                    self.gate(check, lambda *args, **kwargs: self.identity, probe, cpu_rows=probe)
+                self.assertFalse((self.evidence / 'receipt.json').exists())
+
+    def test_package_and_ark_build_host_before_runtime_hashing(self):
+        for check in ('package', 'ark-bundle'):
+            with self.subTest(check=check):
+                self.evidence = self.work / check
+                targets = self.gate(check, lambda *args, **kwargs: self.identity, lambda *args: {})
+                self.assertIn('alloy_guest_host', targets)
 
 
 class ProducerReceiptTest(unittest.TestCase):

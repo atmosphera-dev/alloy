@@ -23,7 +23,7 @@ sys.dont_write_bytecode = True
 from ark_media_test import verify_bundle
 from guest_stream_probe import GPU_STREAM_CHECKS, STREAM_PASS
 from guest_test_support.sdk_compile import compile_consumer
-from workspace import temp_path, validate_output, workspace_path
+from workspace import runtime_lock, temp_path, validate_output, workspace_path
 
 TOOLS = Path(__file__).resolve().parent
 REPO = TOOLS.parent
@@ -399,11 +399,12 @@ def machine_versions():
                 userspace_drivers=output(['dpkg-query', '-W', 'libgbm1', 'libdrm2', 'libegl-mesa0']))
 
 
-def run_logged(command, log, env=None):
+def run_logged(command, log, env=None, *, pass_fds=()):
     env = dict(os.environ if env is None else env, PYTHONDONTWRITEBYTECODE='1')
     with log.open('x') as stream:
         print('COMMAND', json.dumps(list(map(str, command))), file=stream, flush=True)
-        result = subprocess.run(command, cwd=WORK, env=env, stdout=stream, stderr=subprocess.STDOUT)
+        result = subprocess.run(command, cwd=WORK, env=env, stdout=stream, stderr=subprocess.STDOUT,
+                                pass_fds=pass_fds)
     require(result.returncode == 0, f'exit {result.returncode}: {log}')
     return log.read_text(errors='replace')
 
@@ -482,16 +483,21 @@ def run_sdk_examples(out, evidence):
     return dict(passing((SDK_PASS,), result), cef_api_hash=SDK_API_HASH)
 
 
-def prepare(out, evidence, targets, manifest_path):
+def runtime_digests(out):
+    return {name: digest(out / name) for name in RUNTIME_BINARIES}
+
+
+def prepare(out, evidence, targets, manifest_path, *, lock_fd):
     source = source_identity(manifest_path)
     report = evidence / 'alloy-apply.json'
     run_logged([sys.executable, TOOLS / 'alloy_apply.py', '--root', WORK / 'src', '--report', report],
                evidence / 'apply.log')
     configuration = 'verify' if out.name == 'Verify_Alloy' else 'release'
-    build = [sys.executable, TOOLS / 'alloy_build.py', '--config', configuration]
+    build = [sys.executable, TOOLS / 'alloy_build.py', '--config', configuration,
+             '--runtime-lock-fd', str(lock_fd)]
     for target in targets:
         build += ['--target', target]
-    run_logged(build, evidence / 'build.log')
+    run_logged(build, evidence / 'build.log', pass_fds=(lock_fd,))
     apply = read(report)
     state = read(WORK / 'apply-state/state.json')
     require(apply['unresolved'] == 0 and state['mode'] == 'full' and 'pending' not in state,
@@ -499,7 +505,7 @@ def prepare(out, evidence, targets, manifest_path):
     require(source_identity(manifest_path) == source, 'Source changed while building')
     identity = dict(source=source, configuration=out.name, apply_fingerprint=state['fingerprint'],
                     cef_api_hash=library_api_hash(out),
-                    binaries={name: digest(out / name) for name in RUNTIME_BINARIES})
+                     binaries=runtime_digests(out))
     validate_identity(identity)
     save(evidence / 'manifest.json', dict(identity=identity, machine=machine_versions(),
          alloy_apply_report=apply, alloy_apply_report_sha256=digest(report),
@@ -705,7 +711,10 @@ def gpu_run_proof(name, markers, source, evidence, identity, summary, hardware):
     return passing(markers, copied / 'receipt.json')
 
 
-def complete_receipt(kind, identity, rows, evidence, manifest_path, *, sdk_examples=None):
+def complete_receipt(kind, identity, rows, out, evidence, manifest_path, *, sdk_examples=None):
+    current = runtime_digests(out)
+    changed = [name for name, sha in identity['binaries'].items() if current[name] != sha]
+    require(not changed, f'Runtime changed while running acceptance: {", ".join(changed)}')
     require(source_identity(manifest_path) == identity['source'], 'Source changed while running acceptance')
     receipt = dict(schema=1, kind=kind, status=STATUSES[kind], identity=identity, rows=rows)
     if sdk_examples is not None:
@@ -713,6 +722,41 @@ def complete_receipt(kind, identity, rows, evidence, manifest_path, *, sdk_examp
     validate_receipt(kind, receipt)
     save(evidence / 'receipt.json', receipt)
     print(receipt['status'], flush=True)
+
+
+def run_runtime_check(args, out, evidence, lock_fd):
+    host = platform.node()
+    context = dict(out=out, host=host, tools=TOOLS, alloy_data_dir=args.alloy_data_dir.resolve(),
+                   render_node=args.render_node, strace=args.strace)
+    if args.check == 'cpu':
+        identity = prepare(out, evidence, BUILD_TARGETS, args.source_manifest, lock_fd=lock_fd)
+        sdk_dir = evidence / 'sdk-examples'
+        sdk_dir.mkdir()
+        sdk_examples = run_sdk_examples(out, sdk_dir)
+        complete_receipt('cpu', identity, cpu_rows(out, evidence, context), out, evidence,
+                         args.source_manifest, sdk_examples=sdk_examples)
+    elif args.check == 'package':
+        targets = ('alloy_guest_sdk_consumer', 'alloy_guest_media_consumer', 'alloy_guest_engine',
+                   'alloy_guest_host')
+        identity = prepare(out, evidence, targets, args.source_manifest, lock_fd=lock_fd)
+        proof = run_probe(PACKAGE_PROBE, evidence, context, None)
+        complete_receipt('package', identity, {'3': {PACKAGE_PROBE.name: proof}}, out, evidence,
+                         args.source_manifest)
+    else:
+        targets = ('alloy_guest_engine', 'alloy_guest_media_consumer', 'alloy_guest_stream_consumer',
+                   'alloy_guest_host')
+        identity = prepare(out, evidence, targets, args.source_manifest, lock_fd=lock_fd)
+        bundle = (args.bundle or evidence / 'bundle').resolve()
+        if args.ark_results:
+            require(args.bundle is not None, 'Import requires the original verified --bundle')
+            rows = ark_rows(identity, bundle, args.ark_results.resolve(), evidence)
+            complete_receipt('ark', identity, rows, out, evidence, args.source_manifest)
+        else:
+            manifest = evidence / 'manifest.json'
+            run_logged([sys.executable, TOOLS / 'package_ark_media_test.py', '--destination', bundle,
+                        '--out', out, '--acceptance-manifest', manifest, '--expected-hostname', host],
+                       evidence / 'bundle.log')
+            print('ARK_BUNDLE_READY_HARDWARE_PENDING', bundle, flush=True)
 
 
 def main():
@@ -753,43 +797,15 @@ def main():
         result = assemble(*(read(path) for path in paths))
         require(source_identity(args.source_manifest) == result['identity']['source']
                 and out.name == result['identity']['configuration']
-                and {name: digest(out / name) for name in RUNTIME_BINARIES} == result['identity']['binaries'],
+                 and runtime_digests(out) == result['identity']['binaries'],
                 'Current checkout/build differs from the assembled identity')
         result['receipt_sha256'] = dict(zip(STATUSES, map(digest, paths), strict=True))
         save(evidence / 'receipt.json', result)
         print(ACCEPTANCE_PASS, flush=True)
         return
 
-    host = platform.node()
-    context = dict(out=out, host=host, tools=TOOLS, alloy_data_dir=args.alloy_data_dir.resolve(),
-                   render_node=args.render_node, strace=args.strace)
-    if args.check == 'cpu':
-        identity = prepare(out, evidence, BUILD_TARGETS, args.source_manifest)
-        sdk_dir = evidence / 'sdk-examples'
-        sdk_dir.mkdir()
-        sdk_examples = run_sdk_examples(out, sdk_dir)
-        complete_receipt('cpu', identity, cpu_rows(out, evidence, context), evidence, args.source_manifest,
-                         sdk_examples=sdk_examples)
-    elif args.check == 'package':
-        targets = ('alloy_guest_sdk_consumer', 'alloy_guest_media_consumer', 'alloy_guest_engine')
-        identity = prepare(out, evidence, targets, args.source_manifest)
-        proof = run_probe(PACKAGE_PROBE, evidence, context, None)
-        complete_receipt('package', identity, {'3': {PACKAGE_PROBE.name: proof}}, evidence,
-                         args.source_manifest)
-    else:
-        identity = prepare(out, evidence, ('alloy_guest_engine', 'alloy_guest_media_consumer',
-                                          'alloy_guest_stream_consumer'), args.source_manifest)
-        bundle = (args.bundle or evidence / 'bundle').resolve()
-        if args.ark_results:
-            require(args.bundle is not None, 'Import requires the original verified --bundle')
-            rows = ark_rows(identity, bundle, args.ark_results.resolve(), evidence)
-            complete_receipt('ark', identity, rows, evidence, args.source_manifest)
-        else:
-            manifest = evidence / 'manifest.json'
-            run_logged([sys.executable, TOOLS / 'package_ark_media_test.py', '--destination', bundle,
-                        '--out', out, '--acceptance-manifest', manifest, '--expected-hostname', host],
-                       evidence / 'bundle.log')
-            print('ARK_BUNDLE_READY_HARDWARE_PENDING', bundle, flush=True)
+    with runtime_lock(out) as lock_fd:
+        run_runtime_check(args, out, evidence, lock_fd)
 
 
 if __name__ == '__main__':

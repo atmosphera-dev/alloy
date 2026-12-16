@@ -9,7 +9,8 @@ task. A trace is complete when
   6.8's PTRACE_LISTEN EIO abort, after which it detaches every tracee);
 - every task's file ends with its exit record (`+++ exited with N +++`,
   `+++ killed by SIG... +++` or `+++ superseded by execve ... +++`), which
-  strace writes only while still attached when the task ends;
+  strace writes only while still attached when the task ends. On exec
+  supersession, the successor must also be covered by a trace file;
 - the app's own (root) task has such a file;
 - no row shows a task detached mid-call (`<detached ...>`).
 A tracer killed or quitting mid-run leaves open files, so the check fails.
@@ -28,7 +29,7 @@ STRACE = os.environ.get('M8_STRACE', 'strace')
 EXIT_RECORD = re.compile(
     r'^(?:[0-9]+(?:\.[0-9]+)? )?\+\+\+ (?:exited with -?[0-9]+'
     r'|killed by SIG[A-Z0-9]+(?: \(core dumped\))?'
-    r'|superseded by execve in pid [0-9]+) \+\+\+$')
+    r'|superseded by execve in pid (?P<successor>[0-9]+)) \+\+\+$')
 DIAGNOSTIC = re.compile(r'^\S*strace: ')
 
 
@@ -56,10 +57,17 @@ def trace_problems(folder, prefix, log_text, root_pid):
     root = Path(folder) / f'{prefix}.{root_pid}'
     if not root.is_file():
         problems.append(f'no trace of the app task {root.name}')
+    names = {path.name for path in files}
     for path in files:
         row = last_row(path)
-        if not EXIT_RECORD.match(row):
+        terminal = EXIT_RECORD.match(row)
+        if terminal is None:
             problems.append(f'{path.name} ends without an exit record: {row[:120]!r}')
+        elif pid := terminal['successor']:
+            successor = f'{prefix}.{pid}'
+            # The same loop validates this file's terminal record as well.
+            if successor not in names:
+                problems.append(f'{path.name} is superseded by missing {successor}')
         detached = [r for r in path.read_text(errors='replace').splitlines()
                     if '<detached ...>' in r]
         if detached:

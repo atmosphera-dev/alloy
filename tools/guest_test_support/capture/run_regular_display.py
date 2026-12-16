@@ -32,6 +32,10 @@ def receipts(log, prefix):
 
 
 def verify(mode, log):
+    faults = [row for row in log if 'ALLOY_CAPTURE_FIXTURE_FAULT' in row]
+    if faults:
+        print(f'{mode} fixture faults={faults}', flush=True)
+        return False
     starts = receipts(log, 'ALLOY_DISPLAY_START ')
     ends = receipts(log, 'ALLOY_DISPLAY_END ')
     requests = receipts(log, 'ALLOY_DISPLAY_REQUEST ')

@@ -31,11 +31,20 @@ class HasReachablePulseServerTest : public testing::Test {
   bool HasServer() {
     return HasReachablePulseServer(
         environment_,
-        [this](const base::FilePath& path) { return paths_.contains(path); });
+        [this](const base::FilePath& path) { return paths_.contains(path); },
+        [this](const base::FilePath& path, std::string* contents) {
+          EXPECT_EQ(path, base::FilePath("/etc/pulse/client.conf"));
+          if (!system_config_) {
+            return false;
+          }
+          *contents = *system_config_;
+          return true;
+        });
   }
 
   TestEnvironment environment_;
   base::flat_set<base::FilePath> paths_;
+  std::optional<std::string> system_config_;
 };
 
 TEST_F(HasReachablePulseServerTest, NoEndpoint) {
@@ -77,6 +86,35 @@ TEST_F(HasReachablePulseServerTest, XdgClientConfig) {
   environment_.values["XDG_CONFIG_HOME"] = "/config";
   paths_.emplace("/config/pulse/client.conf");
   EXPECT_TRUE(HasServer());
+}
+
+TEST_F(HasReachablePulseServerTest, HomeDefaultClientConfig) {
+  environment_.values["HOME"] = "/home/client";
+  paths_.emplace("/home/client/.config/pulse/client.conf");
+  EXPECT_TRUE(HasServer());
+  environment_.values["XDG_CONFIG_HOME"] = "";
+  EXPECT_TRUE(HasServer());
+  environment_.values["XDG_CONFIG_HOME"] = "/other";
+  EXPECT_FALSE(HasServer());
+}
+
+TEST_F(HasReachablePulseServerTest, HomeLegacyClientConfig) {
+  environment_.values["HOME"] = "/home/client";
+  paths_.emplace("/home/client/.pulse/client.conf");
+  EXPECT_TRUE(HasServer());
+}
+
+TEST_F(HasReachablePulseServerTest, SystemConfigWithActiveServer) {
+  system_config_ = "; default-server = tcp:example.invalid\n"
+                   "  # default-server = tcp:example.invalid\n"
+                   "autospawn = no\n"
+                   "default-server = # empty setting\n"
+                   "other-default-server = tcp:example.invalid\n";
+  EXPECT_FALSE(HasServer());
+  *system_config_ += "\tdefault-server \t= tcp:server.invalid ; endpoint\r\n";
+  EXPECT_TRUE(HasServer());
+  *system_config_ += "default-server = ; unset\n";
+  EXPECT_FALSE(HasServer());
 }
 
 TEST_F(HasReachablePulseServerTest, SystemSockets) {

@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 
-from workspace import temp_path, validate_source, workspace_path
+from workspace import runtime_lock, temp_path, validate_source, workspace_path
 
 REPO = Path(__file__).resolve().parents[1]
 WORK = workspace_path(REPO)
@@ -45,6 +45,7 @@ def main():
     parser.add_argument('--gate', action='store_true',
                         help='Also build Alloy tests and native API/test-double support')
     parser.add_argument('--timeout', type=int, default=32400)
+    parser.add_argument('--runtime-lock-fd', type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     targets = list(dict.fromkeys((args.target or ['cefclient']) +
                                 (GATE_TARGETS if args.gate else [])))
@@ -64,9 +65,8 @@ def main():
                TARGET_ARCH='x64', RUSTUP_HOME=str(ROOT / 'third_party/rust-toolchain'),
                GSUTIL_ENABLE_LUCI_AUTH='0', BRAVE_CHANNEL='development',
                DEPOT_TOOLS_WIN_TOOLCHAIN='0', NINJA_STATUS='[%f/%t] ', PYTHONUNBUFFERED='1')
-    with (WORK / 'source.lock').open('a') as lock:
+    with runtime_lock(out, args.runtime_lock_fd), (WORK / 'source.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        out.mkdir(parents=True, exist_ok=True)
         for source, dest in [(args.config + '.gn', 'args.gn'), ('release.gn', 'release.gn'),
                              ('brave_static_args.gni', 'brave_static_args.gni')]:
             body = (REPO / 'tools/args' / source).read_bytes()

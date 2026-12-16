@@ -5,9 +5,39 @@ import sys
 import unittest
 from array import array
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from guest_test_support.recording.verify_overlay import verify_gaps, verify_timeline
+from guest_test_support.recording import verify_overlay
+
+
+class OverlayDecodeTest(unittest.TestCase):
+    def decode(self, markers):
+        video = dict(streams=[dict(codec_name='h264', pix_fmt='gbrp', time_base='1/1000')],
+                     frames=[dict(pts=index) for index in range(len(markers))])
+        audio = dict(streams=[dict(codec_name='pcm_f32le', sample_rate='48000', channels=2,
+                                   start_pts=0, time_base='1/1000')])
+        raw = bytearray(verify_overlay.MARKER_STRIDE * len(markers))
+        for index, values in enumerate(markers):
+            if values is not None:
+                for byte, value in enumerate((0xd3, *values)):
+                    for bit in range(8):
+                        offset = index * verify_overlay.MARKER_STRIDE + 4 * (8 * byte + bit) + 2
+                        raw[offset] = 255 if value & (1 << bit) else 0
+        with patch.object(verify_overlay, 'probe', side_effect=[video, audio]), \
+             patch.object(verify_overlay, 'decode', side_effect=[raw, bytes(8)]):
+            return verify_overlay.decode_media(Path('recording.mkv'))[0]
+
+    def test_blank_startup_picture_precedes_fixture_admission(self):
+        initial, effect = (0, 0, 0, 0), (1, 40, 50, 1)
+        self.assertEqual(self.decode([None, initial, effect]), [(1000, initial), (2000, effect)])
+
+    def test_missing_admitted_picture_marker_is_rejected(self):
+        initial, effect = (0, 0, 0, 0), (1, 40, 50, 1)
+        for markers in ([None, initial, None, effect], [None, initial, effect, None]):
+            with self.subTest(markers=markers), self.assertRaisesRegex(ValueError, 'page marker'):
+                self.decode(markers)
 
 
 class OverlayTimelineTest(unittest.TestCase):

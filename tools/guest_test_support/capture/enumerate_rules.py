@@ -11,10 +11,11 @@ RAW_IDS = {
 }
 
 
-def is_single_blank(entries):
+def is_single_blank(entries, *, kind=None):
     return (
         isinstance(entries, list)
         and len(entries) == 1
+        and (kind is None or entries[0].get('kind') == kind)
         and entries[0].get('deviceId') == ''
         and entries[0].get('label') == ''
         and entries[0].get('groupId') == ''
@@ -48,6 +49,10 @@ def find_by_label(entries, label):
         if e.get('label') == label:
             return e
     return None
+
+
+def device_ids(entries):
+    return {entry['deviceId'] for entry in entries}
 
 
 def judge_unbound(result):
@@ -170,11 +175,17 @@ def judge_granted(result):
     checks['remove_cam_list'] = ok
     checks['remove_cam_event_count_6'] = result.get('eventsAfterRemoveCam') == 6
 
+    before_audio_ok, _ = has_salted_ids_and_labels(
+        rem_cam.get('audio'), ['Alloy Mic One', 'Alloy Mic Two Renamed'])
     ok_a, _ = has_salted_ids_and_labels(
         after_noop.get('audio'), ['Alloy Mic One', 'Alloy Mic Two Renamed'])
     ok_v, _ = has_salted_ids_and_labels(
         after_noop.get('video'), ['Alloy Cam One', 'Alloy Cam Two Renamed'])
-    checks['noop_list_unchanged'] = ok_a and ok_v
+    checks['noop_list_unchanged'] = (
+        ok_a and ok_v and before_audio_ok and checks['remove_cam_list']
+        and device_ids(after_noop['audio']) == device_ids(rem_cam['audio'])
+        and device_ids(after_noop['video']) == device_ids(rem_cam['video'])
+    )
     checks['noop_no_spurious_events'] = (
         result.get('eventsAfterNoop') == 6 and result.get('eventCount') == 6
     )
@@ -206,10 +217,12 @@ def judge_revoke(result):
         'after_revoke_video_blank': is_single_blank(after_revoke.get('video')),
         'zero_events_before_post_revoke': pre.get('eventsBeforePostRevokeMutate') == 0,
         'cleared_after_revoke': cleared_revoke.get('audio') == [],
+        'cleared_after_revoke_video_blank': is_single_blank(cleared_revoke.get('video'), kind='videoinput'),
         'zero_events_after_revoke': pre.get('eventsAfterRevokeMutate') == 0,
         'after_nav_audio_blank': is_single_blank(after_nav.get('audio')),
         'after_nav_video_blank': is_single_blank(after_nav.get('video')),
         'cleared_after_nav': cleared_nav.get('audio') == [],
+        'cleared_after_nav_video_blank': is_single_blank(cleared_nav.get('video'), kind='videoinput'),
         'zero_events_after_nav': result.get('eventsAfterNav') == 0,
     }
     return all(checks.values()), {'checks': checks}

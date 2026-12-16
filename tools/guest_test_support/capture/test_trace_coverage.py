@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Unit tests for trace_coverage (Note (8)): a trace counts only when it
 covers the whole run."""
+from contextlib import contextmanager, suppress
 import json
 import os
 from pathlib import Path
@@ -10,12 +11,31 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import trace_coverage as tc
 
 LISTEN = ('/usr/bin/strace: ptrace(PTRACE_LISTEN,pid:1256828,sig:0): '
           'Input/output error')
+CHILD_TIMEOUT = 30
+
+
+@contextmanager
+def child_with_stdin(command, **kwargs):
+    child = subprocess.Popen(command, stdin=subprocess.PIPE, **kwargs)
+    try:
+        yield child
+    finally:
+        try:
+            with suppress(BrokenPipeError):
+                child.stdin.close()
+        finally:
+            try:
+                child.wait(timeout=CHILD_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=CHILD_TIMEOUT)
 
 
 class TraceFolder:
@@ -50,6 +70,14 @@ class TraceCompleteTest(unittest.TestCase):
     def test_complete_trace_has_no_problems(self):
         self.complete()
         self.assertEqual(self.problems(log='[1:2:INFO] chrome says strace: nothing\n'), [])
+
+    def test_superseded_trace_requires_successor(self):
+        self.complete()
+        successor = self.folder.root / 'trace.105'
+        successor.unlink()
+        self.assertIn(successor.name, ' '.join(self.problems()))
+        self.folder.add(105, '2.0 write(1, "x", 1) = 1')
+        self.assertIn(successor.name, ' '.join(self.problems()))
 
     def test_without_timestamps(self):
         self.folder.add(100, 'exit_group(0) = ?', '+++ exited with 0 +++')
@@ -109,15 +137,13 @@ class TraceCompleteTest(unittest.TestCase):
 
 class TracerTest(unittest.TestCase):
     def test_child_identity_and_exit(self):
-        child = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'],
-                                 stdin=subprocess.PIPE)
-        identity = tc.process_identity(child.pid)
-        self.assertEqual(identity[0], child.pid)
-        self.assertTrue(tc.alive(identity))
-        child.stdin.close()
-        # A zombie (exited, not yet reaped) counts as gone.
-        self.assertTrue(tc.wait_gone(identity, timeout=30))
-        child.wait()
+        with child_with_stdin([sys.executable, '-c', 'import sys; sys.stdin.read()']) as child:
+            identity = tc.process_identity(child.pid)
+            self.assertEqual(identity[0], child.pid)
+            self.assertTrue(tc.alive(identity))
+            child.stdin.close()
+            # A zombie (exited, not yet reaped) counts as gone.
+            self.assertTrue(tc.wait_gone(identity, timeout=CHILD_TIMEOUT))
         self.assertFalse(tc.alive(identity))
 
     def test_reused_pid_is_not_the_same_process(self):
@@ -129,17 +155,13 @@ class TracerTest(unittest.TestCase):
         self.assertIsNone(tc.tracer_of(os.getpid(), timeout=0))
 
     def test_tracer_of_traced_process(self):
-        child = subprocess.Popen([tc.STRACE, '-D', '-qq', '-e', 'trace=none', '-o', os.devnull,
-                                  sys.executable, '-c', 'import sys; sys.stdin.read()'],
-                                 stdin=subprocess.PIPE)
-        try:
+        command = [tc.STRACE, '-D', '-qq', '-e', 'trace=none', '-o', os.devnull,
+                   sys.executable, '-c', 'import sys; sys.stdin.read()']
+        with child_with_stdin(command) as child:
             tracer = tc.tracer_of(child.pid, timeout=30)
             self.assertIsNotNone(tracer)
             self.assertNotEqual(tracer[0], child.pid)
             self.assertTrue(tc.alive(tracer))
-        finally:
-            child.stdin.close()
-            child.wait()
         self.assertTrue(tc.wait_gone(tracer, timeout=30))
 
 
@@ -148,18 +170,18 @@ class CheckTraceCompleteTest(unittest.TestCase):
 
     def run_traced(self, folder, kill_tracer):
         log = folder / 'stderr.log'
-        with log.open('w') as err:
-            child = subprocess.Popen(
-                [tc.STRACE, '-D', '-ff', '-ttt', '-e', 'trace=%process,write', '-o',
-                 str(folder / 'trace'), 'sh', '-c', 'read x; (true); echo done'],
-                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err)
+        command = [tc.STRACE, '-D', '-ff', '-ttt', '-e', 'trace=%process,write', '-o',
+                   str(folder / 'trace'), 'sh', '-c', 'read x; (true); echo done']
+        with log.open('w') as err, child_with_stdin(command, stdout=subprocess.DEVNULL,
+                                                   stderr=err) as child:
             tracer = tc.tracer_of(child.pid, timeout=30)
+            self.assertIsNotNone(tracer)
             if kill_tracer:
                 tc.kill_tracer(tracer)
                 self.assertTrue(tc.wait_gone(tracer, timeout=30))
             child.stdin.write(b'\n')
             child.stdin.close()
-            self.assertEqual(child.wait(), 0)
+            self.assertEqual(child.wait(timeout=CHILD_TIMEOUT), 0)
         return tc.check_trace_complete(folder, 'trace', log, child.pid, tracer)
 
     def test_traced_run_passes(self):
@@ -224,30 +246,42 @@ class CheckTraceTest(unittest.TestCase):
                       ['problems'][0])
         self.assertTrue(tc.record_trace_check(*args, tracer_killed=True))
 
-    def test_kill_tracer_on_row(self):
+    def run_tracer_kill_control(self):
         log = self.root / 'browser.log'
         log.write_text('first\n')
-        probe = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'],
-                                 stdin=subprocess.PIPE)
-        tracer = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'],
-                                  stdin=subprocess.PIPE)
-        try:
+        command = [sys.executable, '-c', 'import sys; sys.stdin.read()']
+        with child_with_stdin(command) as probe, child_with_stdin(command) as tracer:
             identity = tc.process_identity(tracer.pid)
             log.write_text('first\nALLOY_DISPLAY_START 4 1\n')
             tc.kill_tracer_on_row(log, 'ALLOY_DISPLAY_START ', probe, identity, timeout=30)
-            self.assertEqual(tracer.wait(), -9)
+            self.assertEqual(tracer.wait(timeout=CHILD_TIMEOUT), -9)
             self.assertIsNone(probe.poll())
-        finally:
-            probe.stdin.close()
-            probe.wait()
+
+    def test_kill_tracer_on_row(self):
+        self.run_tracer_kill_control()
 
     def test_kill_tracer_on_row_needs_the_row(self):
         log = self.root / 'browser.log'
         log.write_text('first\n')
-        probe = subprocess.Popen([sys.executable, '-c', 'pass'])
-        probe.wait()
-        with self.assertRaises(AssertionError):
-            tc.kill_tracer_on_row(log, 'ALLOY_DISPLAY_START ', probe, self.gone, timeout=30)
+        with child_with_stdin([sys.executable, '-c', 'pass']) as probe:
+            probe.wait(timeout=CHILD_TIMEOUT)
+            with self.assertRaises(AssertionError):
+                tc.kill_tracer_on_row(log, 'ALLOY_DISPLAY_START ', probe, self.gone, timeout=30)
+
+    def test_tracer_and_probe_reaped_when_control_raises(self):
+        probe, tracer = Mock(), Mock()
+        probe.poll.return_value = tracer.poll.return_value = None
+        with patch.object(subprocess, 'Popen', side_effect=[probe, tracer]), \
+             patch.object(tc, 'process_identity'), \
+             patch.object(tc, 'kill_tracer_on_row', side_effect=ValueError('control failed')), \
+             self.assertRaisesRegex(ValueError, 'control failed'):
+            self.run_tracer_kill_control()
+        for child in (probe, tracer):
+            with self.subTest(child=child):
+                child.stdin.close.assert_called_once()
+                self.assertTrue(child.wait.called)
+                self.assertTrue(all(call.kwargs.get('timeout', 0) > 0
+                                    for call in child.wait.call_args_list))
 
     def test_split_mode(self):
         self.assertEqual(tc.split_mode('capture'), ('capture', False))

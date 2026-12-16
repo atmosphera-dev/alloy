@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Build workspace admission contract; no original-workspace writes."""
 import os
+import fcntl
 import json
 from pathlib import Path
 import stat
@@ -69,6 +70,26 @@ class HostAdmission(unittest.TestCase):
                  patch.object(Path, 'lstat') as marker:
                 self.assertFalse(w.is_build_host())
                 marker.assert_not_called()
+
+
+class RuntimeLockTest(unittest.TestCase):
+    def test_inherited_builder_lock_preserves_parent_exclusion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / 'Release_Alloy'
+            command = (
+                'from pathlib import Path; import sys; from workspace import runtime_lock\n'
+                'with runtime_lock(Path(sys.argv[1]), int(sys.argv[2])):\n'
+                '    pass\n'
+            )
+            env = dict(os.environ, PYTHONPATH=str(TOOLS))
+            with w.runtime_lock(out) as lock:
+                subprocess.run([sys.executable, '-c', command, str(out), str(lock)],
+                               pass_fds=(lock,), env=env, timeout=30, check=True)
+                with self.assertRaises(BlockingIOError):
+                    with w.runtime_lock(out):
+                        self.fail('Independent build acquired the output lock.')
+            with (out / '.alloy-runtime.lock').open('a') as released:
+                fcntl.flock(released, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 class Admission(unittest.TestCase):

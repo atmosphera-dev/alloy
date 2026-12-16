@@ -20,6 +20,7 @@ import time
 
 from guest_test_support.display import environment
 from guest_test_support.session import OwnedProcesses
+from native_trace_rules import AUDIO_SOCKET, DEVICE
 import peer_rules
 import trace_coverage
 
@@ -110,8 +111,7 @@ class Case:
 
 
 def check_no_native(folder):
-    device = re.compile(r'/dev/(snd(?:/|"|>)|video[0-9]*|v4l(?:/|"|>)|media[0-9]+|dsp(?:[0-9]+)?(?:"|>))', re.I)
-    native = re.compile(r'(sun_path=|<(?:UNIX|socket)[^>]*)(?:[^"\n]{0,200})(?:pulse|pipewire|jackd)|org\.freedesktop\.(?:portal|impl\.portal)', re.I)
+    portal = re.compile(r'org\.freedesktop\.(?:portal|impl\.portal)', re.I)
     screen = re.compile(r'connect\(.*(?:X11-unix|wayland-)|^[0-9.]+ (?:shmget|shmat)\(')
     mdns = re.compile(r'224\.0\.0\.251|ff02::fb|htons\(5353\)')
     traces = sorted(folder.glob('trace.*'))
@@ -120,7 +120,8 @@ def check_no_native(folder):
     for path in traces:
         data = path.read_text(errors='replace')
         hits = [row for row in data.splitlines()
-                if device.search(row) or native.search(row) or screen.search(row) or mdns.search(row)]
+                if DEVICE.search(row) or AUDIO_SOCKET.search(row) or portal.search(row)
+                or screen.search(row) or mdns.search(row)]
         assert not hits, (path, hits[:5])
         coverage += [(path.name, row) for row in data.splitlines() if 'execve(' in row]
     assert any('alloy_guest_host' in row for _, row in coverage), coverage

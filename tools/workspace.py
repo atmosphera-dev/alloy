@@ -5,6 +5,8 @@
 Selection follows the delivered repository, not cwd or an arbitrary environment
 variable. Validation happens at entry points, before any locks or writes.
 """
+from contextlib import contextmanager
+import fcntl
 import os
 from pathlib import Path
 import pwd
@@ -97,3 +99,24 @@ def validate_output(work, out, repo=None):
     if out.resolve() not in {work / 'src/out' / name
                              for name in ('Release_Alloy', 'Verify_Alloy')}:
         raise RuntimeError('Only the selected workspace release/verify outputs are supported')
+
+
+@contextmanager
+def runtime_lock(out, inherited_fd=None):
+    """Serialize acceptance and builds that share an output directory."""
+    path = out / '.alloy-runtime.lock'
+    if inherited_fd is None:
+        out.mkdir(parents=True, exist_ok=True)
+        lock = path.open('a')
+    else:
+        if not os.path.samestat(path.stat(), os.fstat(inherited_fd)):
+            raise RuntimeError(f'Inherited runtime lock does not belong to {out}')
+        lock = open(inherited_fd, 'a', closefd=False)
+    with lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise BlockingIOError(f'Another build or acceptance gate owns {path}') from error
+        # The build subprocess inherits this open file description. Closing
+        # its copy must not explicitly unlock the acceptance process's copy.
+        yield lock.fileno()

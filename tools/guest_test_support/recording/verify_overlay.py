@@ -117,11 +117,14 @@ def decode_media(recording):
     pictures = []
     for index, frame in enumerate(video['frames']):
         effect = marker(raw[index * MARKER_STRIDE:(index + 1) * MARKER_STRIDE])
-        if effect is not None:
-            pts = stream_time_us(frame['pts'], video_stream['time_base'])
-            if pictures and pts <= pictures[-1][0]:
-                raise ValueError('Decoded picture timestamps do not advance.')
-            pictures.append((pts, effect))
+        if effect is None:
+            if pictures:
+                raise ValueError(f'Missing or invalid page marker in admitted picture {index}.')
+            continue
+        pts = stream_time_us(frame['pts'], video_stream['time_base'])
+        if pictures and pts <= pictures[-1][0]:
+            raise ValueError('Decoded picture timestamps do not advance.')
+        pictures.append((pts, effect))
     if not pictures or pictures[0][1] != (0, 0, 0, 0):
         raise ValueError('Missing initial decoded page marker.')
 

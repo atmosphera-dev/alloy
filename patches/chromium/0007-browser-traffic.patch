@@ -36,7 +36,7 @@ diff --git a/chrome/browser/net/BUILD.gn b/chrome/browser/net/BUILD.gn
  import("//build/config/features.gni")
  import("//chrome/common/features.gni")
  import("//components/enterprise/buildflags/buildflags.gni")
-@@ -26,8 +27,24 @@
+@@ -26,8 +27,38 @@
    ]
  }
  
@@ -54,6 +54,20 @@ diff --git a/chrome/browser/net/BUILD.gn b/chrome/browser/net/BUILD.gn
 +  ]
 +}
 +
++source_set("alloy_profile_parental_policy") {
++  public = [ "alloy_profile_parental_policy.h" ]
++  sources = [ "alloy_profile_parental_policy.cc" ]
++  public_deps = [
++    "//mojo/public/cpp/bindings",
++    "//services/network/public/mojom",
++  ]
++  deps = [
++    "//content/public/browser",
++    "//net",
++    "//url",
++  ]
++}
++
  source_set("net") {
    public = [
 +    "alloy_traffic_policy.h",
@@ -61,6 +75,11 @@ diff --git a/chrome/browser/net/BUILD.gn b/chrome/browser/net/BUILD.gn
      "cert_verifier_service_time_updater.h",
      "chrome_mojo_proxy_resolver_factory.h",
      "chrome_network_delegate.h",
+@@ -64,3 +92,4 @@
+   public_deps = [
++    ":alloy_profile_parental_policy",
+     ":probe_message_proto",
+     "//base",
 diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/browser/net/profile_network_context_service.cc
 --- a/chrome/browser/net/profile_network_context_service.cc
 +++ b/chrome/browser/net/profile_network_context_service.cc
@@ -94,10 +113,17 @@ diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/brow
    registry->RegisterBooleanPref(embedder_support::kAlternateErrorPagesEnabled,
                                  true);
    registry->RegisterBooleanPref(prefs::kQuicAllowed, true);
-@@ -680,6 +689,18 @@
+@@ -680,6 +689,25 @@
    registry->RegisterIntegerPref(
        prefs::kAmbientAuthenticationInPrivateModesEnabled,
        static_cast<int>(net::AmbientAuthAllowedProfileTypes::kRegularOnly));
++}
++
++bool ProfileNetworkContextService::SetAlloyParentalPolicy(
++    uint32_t denied_classes,
++    std::vector<std::string> denied_hosts) {
++  return alloy_parental_policy_.Update(*profile_, denied_classes,
++                                        std::move(denied_hosts));
 +}
 +
 +void ProfileNetworkContextService::UpdateAlloyTrafficOptions() {
@@ -113,7 +139,7 @@ diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/brow
  }
  
  void ProfileNetworkContextService::DisableQuicIfNotAllowed() {
-@@ -1356,6 +1377,15 @@
+@@ -1356,6 +1377,16 @@
    network_context_params->alloy_guard_log_path =
        root.AppendASCII("alloy-guard.log");
  
@@ -126,12 +152,25 @@ diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/brow
 +      alloy_prefs->GetBoolean(alloy::kDnsPrefetchEnabled);
 +  network_context_params->alloy_preconnect_enabled =
 +      alloy_prefs->GetBoolean(alloy::kPreconnectEnabled);
++  alloy_parental_policy_.Configure(*network_context_params);
    network_context_params->accept_language = ComputeAcceptLanguage();
    network_context_params->enable_referrers = enable_referrers_.GetValue();
  
 diff --git a/chrome/browser/net/profile_network_context_service.h b/chrome/browser/net/profile_network_context_service.h
 --- a/chrome/browser/net/profile_network_context_service.h
 +++ b/chrome/browser/net/profile_network_context_service.h
+@@ -22,3 +22,4 @@
+ #include "build/chromeos_buildflags.h"
+ #include "chrome/browser/enterprise/encryption/cache_encryption_provider_impl.h"
++#include "chrome/browser/net/alloy_profile_parental_policy.h"
+ #include "chrome/browser/net/proxy_config_monitor.h"
+@@ -112,2 +112,6 @@
++  // In-memory policy for new and already loaded NetworkContexts.
++  bool SetAlloyParentalPolicy(uint32_t denied_classes,
++                             std::vector<std::string> denied_hosts);
++
+   static void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry);
+   static void RegisterLocalStatePrefs(PrefRegistrySimple* registry);
 @@ -217,6 +217,7 @@
    // Creates parameters for the NetworkContext. Use |in_memory| instead of
    // |profile_->IsOffTheRecord()| because sometimes normal profiles want off the
@@ -140,6 +179,12 @@ diff --git a/chrome/browser/net/profile_network_context_service.h b/chrome/brows
    void ConfigureNetworkContextParamsInternal(
        bool in_memory,
        const base::FilePath& relative_partition_path,
+@@ -252,4 +257,5 @@
+   BooleanPrefMember quic_allowed_;
++  alloy::AlloyProfileParentalPolicy alloy_parental_policy_;
+   StringPrefMember pref_accept_language_;
+   BooleanPrefMember enable_referrers_;
+   PrefChangeRegistrar pref_change_registrar_;
 diff --git a/chrome/browser/policy/configuration_policy_handler_list_factory.cc b/chrome/browser/policy/configuration_policy_handler_list_factory.cc
 --- a/chrome/browser/policy/configuration_policy_handler_list_factory.cc
 +++ b/chrome/browser/policy/configuration_policy_handler_list_factory.cc

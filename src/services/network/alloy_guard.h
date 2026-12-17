@@ -4,18 +4,22 @@
 #define SERVICES_NETWORK_ALLOY_GUARD_H_
 
 #include <cstdint>
+#include <string>
 #include <string_view>
+#include <vector>
 
+#include "base/containers/flat_set.h"
 #include "base/containers/span.h"
+#include "base/functional/callback_forward.h"
 #include "base/memory/ref_counted.h"
 #include "base/synchronization/lock.h"
+#include "base/task/sequenced_task_runner.h"
 #include "net/base/alloy_traffic_class.h"
 #include "services/network/alloy_buildflags.h"
 
 #if BUILDFLAG(ALLOY_ENABLE_GUARD_LOG)
 #include <memory>
 #include "base/files/file.h"
-#include "base/task/sequenced_task_runner.h"
 #endif
 
 namespace network {
@@ -26,6 +30,14 @@ namespace network {
 class AlloyGuard : public base::RefCountedThreadSafe<AlloyGuard> {
  public:
   using TrafficClass = net::AlloyTrafficClass;
+  enum class BlockReason {
+    kGuardClassDenied,
+    kTrafficToggleOff,
+    kParentalPolicyDenied,
+    kUnannotatedDenied,
+    kBypassClosed,
+    kOther,
+  };
   enum class Operation {
     kRequest, kStandaloneDns, kPreconnect, kOwnedDns, kDownloadContinuation,
     kWorkerScript
@@ -36,12 +48,25 @@ class AlloyGuard : public base::RefCountedThreadSafe<AlloyGuard> {
     bool dns_prefetch = false;
     bool preconnect = false;
   };
+  struct ParentalPolicy {
+    uint32_t denied_classes = 0;
+    std::vector<std::string> denied_hosts;
+  };
   struct Decision {
     bool allowed;
     std::string_view annotation_id;
     TrafficClass traffic_class;
     std::string_view originating_annotation_id;
+    BlockReason reason = BlockReason::kOther;
   };
+  struct BlockEvent {
+    TrafficClass traffic_class;
+    BlockReason reason;
+    std::string url_or_host;
+    std::string entry_point;
+    uint32_t dropped_before = 0;
+  };
+  using BlockEventObserver = base::RepeatingCallback<void(BlockEvent)>;
   struct Annotation { int hash; std::string_view id; };
 
   enum class RecordingMode { kPermitted, kForbidden };
@@ -53,6 +78,14 @@ class AlloyGuard : public base::RefCountedThreadSafe<AlloyGuard> {
   void Configure(base::File log, Options options);
 #endif
   void SetOptions(Options options);
+  // Invalid entries refuse the entire update and preserve the previous policy.
+  bool SetParentalPolicy(ParentalPolicy policy);
+  // Replace the observer or clear it with an empty callback. Deliveries run
+  // asynchronously on the supplied sequence; clearing discards queued events.
+  // A callback already claimed by that sequence may finish.
+  void SetBlockEventObserver(
+      scoped_refptr<base::SequencedTaskRunner> task_runner,
+      BlockEventObserver observer);
   Decision Decide(int annotation_hash, std::string_view endpoint,
                   std::string_view source,
                   Operation operation = Operation::kRequest,
@@ -67,14 +100,28 @@ class AlloyGuard : public base::RefCountedThreadSafe<AlloyGuard> {
     return net::AlloyAnnotationHash(id);
   }
   static Decision Classify(int hash);
+  static uint32_t ClassBit(TrafficClass traffic_class);
   static std::string_view ClassName(TrafficClass traffic_class);
   static base::span<const Annotation> Catalog();
 
  private:
+  class BlockEventObserverState;
   friend class base::RefCountedThreadSafe<AlloyGuard>;
   ~AlloyGuard();
+  BlockReason BaselineDenial(const Decision& result,
+                             int annotation_hash,
+                             Operation operation,
+                             int owner_annotation_hash) const
+      EXCLUSIVE_LOCKS_REQUIRED(lock_);
+  bool ParentalPolicyDenies(TrafficClass traffic_class,
+                            std::string_view endpoint) const
+      EXCLUSIVE_LOCKS_REQUIRED(lock_);
+
   base::Lock lock_;
   Options options_ GUARDED_BY(lock_);
+  uint32_t denied_classes_ GUARDED_BY(lock_) = 0;
+  base::flat_set<std::string> denied_hosts_ GUARDED_BY(lock_);
+  scoped_refptr<BlockEventObserverState> block_event_observer_ GUARDED_BY(lock_);
 #if BUILDFLAG(ALLOY_ENABLE_GUARD_LOG)
   const bool recording_permitted_;
   std::shared_ptr<base::File> log_ GUARDED_BY(lock_);

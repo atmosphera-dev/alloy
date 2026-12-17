@@ -474,8 +474,10 @@ test("alloy_network_fanout_unittests") {
   sources = [ "network_fanout_test_main.cc", "network_fanout_retirement_unittest.cc" ]
   deps = [
     ":capabilities", "//base", "//base/test:test_support", "//net",
+    "//chrome/browser/net:alloy_profile_parental_policy",
     "//content/test:test_support", "//content/public/browser", "//content/public/common",
     "//mojo/public/cpp/bindings", "//services/cert_verifier/public/mojom",
+    "//services/network/public/cpp",
     "//services/network:alloy_buildflags", "//services/network/public/mojom",
     "//testing/gtest",
   ]

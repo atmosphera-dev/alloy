@@ -8,6 +8,7 @@ import unittest
 import zlib
 
 from guest_test_support.media.receipts import ReceiptError, ReceiptReader, capacity as receipt_capacity, validate
+from guest_test_support.media.analyze import monitor_beeps
 
 
 NAME = 'grading-receipts.bin'
@@ -28,6 +29,9 @@ def write_receipts(path, rows, *, capacity=None):
 class ReceiptReaderTests(unittest.TestCase):
     pcm = {'event': 'pcm', 'sequence': 7, 'frames': 480}
     finished = {'event': 'finished'}
+    monitor = dict(event='monitor-sample', first_sample=0, frames=24, first_app_us=1_000_000,
+                   timing_valid=True, latency_us=-40, sink_us=250, sink_input=1,
+                   sink_index=2, monitor_source_index=3)
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -74,6 +78,38 @@ class ReceiptReaderTests(unittest.TestCase):
         self.replace_bytes(80, b'[')
         with self.assertRaisesRegex(ReceiptError, 'checksum'):
             validate(self.path)
+
+    def test_late_monitor_corruption_is_not_lost_in_the_compact_summary(self):
+        initial = [dict(self.monitor, first_sample=i * 24) for i in range(32)]
+        last = dict(self.monitor, first_sample=32 * 24)
+        for bad, reason in ((dict(last, first_sample=last['first_sample'] + 1), 'sample range'),
+                            (dict(last, frames=-1), 'sample range'),
+                            (dict(last, first_app_us=None), 'first_app_us'),
+                            (dict(last, latency_us='bad'), 'latency_us')):
+            with self.subTest(reason=reason, bad=bad):
+                write_receipts(self.path, [*initial, bad, self.finished])
+                with self.assertRaisesRegex(ReceiptError, reason):
+                    validate(self.path)
+        write_receipts(self.path, [*initial, last, self.finished])
+        self.replace_bytes(64 + len(initial) * 1024 + 16, b'[')
+        with self.assertRaisesRegex(ReceiptError, 'checksum'):
+            validate(self.path)
+
+    def test_sealed_monitor_index_keeps_invalid_chunks_and_missing_frame_boundaries(self):
+        chunks = [self.monitor,
+                  dict(self.monitor, first_sample=24, frames=0, timing_valid=False, missing_frames=88),
+                  dict(self.monitor, first_sample=24, first_app_us=None, timing_valid=False),
+                  dict(self.monitor, first_sample=48, first_app_us=1_003_000)]
+        write_receipts(self.path, [*chunks, self.finished])
+        samples = validate(self.path).tables['monitor-sample']
+        self.assertEqual(samples.measurement()['frames'], 72)
+        self.assertEqual(samples.measurement()['missing_monitor_frames'], 88)
+        self.assertEqual(samples.measurement()['invalid_timing_chunks'], 2)
+        start, end = samples.coverage()
+        self.assertEqual(start, 1.)
+        self.assertAlmostEqual(end, 1.0035)
+        onsets = list(enumerate([48, 23, 24, 0, 47, 71, 72]))
+        self.assertEqual(list(monitor_beeps(samples, onsets)), list(monitor_beeps(chunks, onsets)))
 
     def test_capacity_failure_is_visible_live_and_after_exit(self):
         write_receipts(self.path, [self.pcm])

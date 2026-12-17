@@ -12,6 +12,7 @@ import subprocess
 from typing import NamedTuple
 from .coverage import contains, complement, merged
 from . import mux_timing, numbered_av
+from .receipts import MonitorSamples
 
 
 def audio_invalid_intervals(root, end_app_us, *, observations=None):
@@ -318,13 +319,24 @@ def recording(root, allow_partial=False, *, require_numbered_flash=False, number
 
 
 def monitor_beeps(timing, onsets):
-    indices = [row['first_sample'] for row in timing]
+    if isinstance(timing, MonitorSamples):
+        sample_timing = timing.sample_timing
+    else:
+        indices = [row['first_sample'] for row in timing]
+
+        def sample_timing(sample):
+            index = bisect.bisect_right(indices, sample) - 1
+            assert index >= 0
+            row = timing[index]
+            offset = sample - row['first_sample']
+            if row.get('timing_valid', True) and offset < row['frames']:
+                return row['first_app_us'], offset
+
     for cue, sample in onsets:
-        index = bisect.bisect_right(indices, sample) - 1
-        assert index >= 0
-        row = timing[index]
-        if row.get('timing_valid', True) and sample < row['first_sample'] + row['frames']:
-            yield cue, (row['first_app_us'] + (sample - row['first_sample']) * 1000000 / 48000) / 1000000
+        observation = sample_timing(sample)
+        if observation is not None:
+            at, offset = observation
+            yield cue, (at + offset * 1000000 / 48000) / 1000000
 
 
 def presentation(root, valid_intervals=None, *, numbered_cues=False, allow_partial=False, evidence=None):
@@ -349,9 +361,12 @@ def presentation(root, valid_intervals=None, *, numbered_cues=False, allow_parti
         excluded_unobserved_flash_references_us=excluded)
     if not numbered_cues:
         return dict(receipt, av=pair(flashes, beeps, valid_intervals=valid_intervals))
-    valid = [row for row in timing if row.get('timing_valid', True) and row['frames']]
-    coverage = (valid[0]['first_app_us'] / 1000000,
-                valid[-1]['first_app_us'] / 1000000 + valid[-1]['frames'] / 48000) if valid else (0, 0)
+    if evidence is None:
+        valid = [row for row in timing if row.get('timing_valid', True) and row['frames']]
+        coverage = (valid[0]['first_app_us'] / 1000000,
+                    valid[-1]['first_app_us'] / 1000000 + valid[-1]['frames'] / 48000) if valid else (0, 0)
+    else:
+        coverage = timing.coverage()
     numbered_pictures = ((row['number'] if row['numbered'] else None, row['flash'], row['app_us'] / 1000000)
                          for row in identified)
     if allow_partial:
@@ -359,7 +374,7 @@ def presentation(root, valid_intervals=None, *, numbered_cues=False, allow_parti
                     **live_numbered_metrics(numbered_pictures, samples, onsets, monitor_times,
                                             coverage, valid_intervals))
     assert valid_intervals is None  # The CPU loop grades the entire measured window.
-    assert valid, 'no timed audio monitor samples'
+    assert coverage != (0, 0), 'no timed audio monitor samples'
     return dict(receipt, monitor_observation_seconds=coverage,
                 legacy=read_av_metric(pair, flashes, beeps),
                 **numbered_metrics(numbered_pictures, samples, onsets, monitor_times.get, coverage))

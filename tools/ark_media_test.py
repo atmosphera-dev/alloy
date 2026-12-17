@@ -680,29 +680,27 @@ def monitor_measurement(app, hardware, analyze, *, evidence=None):
             route['sink_name'] == hardware['sink']['name'] and
             route['sink_index'] == hardware['sink']['index'],
             'Live monitor is not isolated on the selected hardware sink.')
-    timing = analyze.rows(app / 'monitor.jsonl') if evidence is None else evidence.tables['monitor-sample']
+    measurement = dict(route=route, clock='Pulse sound-card domain; signed latency mapped to app monotonic time',
+                       timing_evidence='app/monitor.jsonl' if evidence is None else grading_receipts.NAME,
+                       pcm_evidence='app/monitor.f32')
     if evidence is not None:
-        sample = 0
-        for row in timing:
-            if row.get('first_sample') != sample or type(row.get('frames')) is not int or row['frames'] < 0:
-                raise grading_receipts.ReceiptError('Monitor timing grading receipts have an incomplete sample range.')
-            sample += row['frames']
-        if not timing or sample * 8 != (app / 'monitor.f32').stat().st_size:
-            raise grading_receipts.ReceiptError('Monitor timing grading receipts do not account for the captured PCM.')
+        timing = evidence.tables['monitor-sample']
+        timing.check_pcm_size(app / 'monitor.f32')
+        require(timing.matches_route(route), 'Live monitor route changed during observation.')
+        return dict(measurement, **timing.measurement())
+    timing = analyze.rows(app / 'monitor.jsonl')
     require(bool(timing), 'No hardware-clock monitor timing was captured.')
-    require(all(all(row[key] == route[key] for key in ('sink_input', 'sink_index', 'monitor_source_index'))
+    require(all(all(row[key] == route[key] for key in grading_receipts.MONITOR_ROUTE_KEYS)
                 for row in timing), 'Live monitor route changed during observation.')
     usable = [row for row in timing if row.get('timing_valid', True)]
-    return dict(route=route, clock='Pulse sound-card domain; signed latency mapped to app monotonic time',
+    return dict(measurement,
         invalid_timing_chunks=len(timing)-len(usable),
         missing_monitor_frames=sum(row.get('missing_frames',0) for row in timing),
         reported_latency_us=dict(min=min((row['latency_us'] for row in usable), default=None),
                                  max=max((row['latency_us'] for row in usable), default=None)),
         sink_latency_us=dict(min=min((row['sink_us'] for row in usable), default=None),
                              max=max((row['sink_us'] for row in usable), default=None)),
-        chunks=len(timing), frames=sum(row['frames'] for row in timing),
-        timing_evidence='app/monitor.jsonl' if evidence is None else grading_receipts.NAME,
-        pcm_evidence='app/monitor.f32')
+        chunks=len(timing), frames=sum(row['frames'] for row in timing))
 
 
 def invalid_receipts(seconds, error):

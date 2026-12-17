@@ -297,6 +297,26 @@ class ArkRunnerTests(unittest.TestCase):
                     runner.monitor_measurement(self.root, dict(sink=self.sink()), analyze,
                                                evidence=receipts.validate(path))
 
+    def test_sealed_monitor_measurement_checks_route_on_every_row(self):
+        route = dict(event='monitor-route', mode='sink-input-on-selected-sink', sink_name=self.sink()['name'],
+                     sink_input=5, sink_index=self.sink()['index'], monitor_source_index=9)
+        row = dict(route, event='monitor-sample', first_sample=0, frames=3,
+                   first_app_us=1_000_000, latency_us=-12000, sink_us=20_000)
+        missing = dict(row, first_sample=3, frames=0, timing_valid=False, missing_frames=12)
+        (self.root / 'monitor.f32').write_bytes(bytes(24))
+        path = self.root / receipts.NAME
+        write_receipts(path, [route, row, missing, dict(event='finished')])
+        result = runner.monitor_measurement(self.root, dict(sink=self.sink()), analyze,
+                                            evidence=receipts.validate(path))
+        self.assertEqual(result['reported_latency_us'], dict(min=-12000, max=-12000))
+        self.assertEqual(result['missing_monitor_frames'], 12)
+        self.assertEqual(result['frames'], 3)
+        for changed in (dict(row, sink_input=6), row):
+            write_receipts(path, [route, changed, dict(missing, sink_input=6), dict(event='finished')])
+            with self.assertRaisesRegex(runner.RunFailure, 'route changed'):
+                runner.monitor_measurement(self.root, dict(sink=self.sink()), analyze,
+                                           evidence=receipts.validate(path))
+
     def test_private_disk_paths_preserve_existing_wayland_and_audio_sockets(self):
         hardware = dict(audio_server='unix:/run/user/1000/pulse/native', sink=self.sink(),
                         wayland_display='desktop', xdg_runtime_dir='/run/user/1000')
@@ -786,7 +806,8 @@ print('OWNED_DESCENDANTS_REAPED')
                                  identity_missing=True))
             pictures.sort(key=lambda row: row['app_us'])
         (app / 'presented.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in pictures))
-        monitor = dict(first_app_us=1_000_000, first_sample=0, frames=13*48000)
+        monitor = dict(first_app_us=1_000_000, first_sample=0, frames=13*48000,
+                       sink_input=42, sink_index=1, monitor_source_index=7, latency_us=0, sink_us=0)
         (app / 'monitor.jsonl').write_text(json.dumps(monitor))
         (app / 'recorded.jsonl').touch()
         (app / 'monitor.f32').write_bytes(pcm.tobytes())

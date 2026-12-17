@@ -7,6 +7,7 @@
 #include "include/capi/alloy/alloy_guard_capi.h"
 #include "include/capi/alloy/alloy_guest_session_capi.h"
 #include "include/capi/alloy/alloy_input_capi.h"
+#include "include/capi/alloy/alloy_status_capi.h"
 #include "include/cef_api_hash.h"
 
 int main(void) {
@@ -50,6 +51,16 @@ int main(void) {
     policy->base.release(&policy->base);
   if (!policy_matches) {
     fputs("Guard policy did not round-trip\n", stderr);
+    return 1;
+  }
+  alloy_capability_status_t* status =
+      alloy_query_capability(ALLOY_CAPABILITY_ENCRYPTED_PROFILES);
+  const int capability_matches =
+      status && status->get_state(status) == ALLOY_CAPABILITY_AVAILABLE;
+  if (status)
+    status->base.release(&status->base);
+  if (!capability_matches) {
+    fputs("Status capability did not round-trip\n", stderr);
     return 1;
   }
   printf("SDK_EXAMPLE_PASS %s\n", hash);

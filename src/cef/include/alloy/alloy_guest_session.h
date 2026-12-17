@@ -14,6 +14,7 @@
 #include "include/alloy/alloy_guest_accessibility.h"
 #include "include/alloy/alloy_guest_namespace_lock.h"
 #include "include/alloy/alloy_guard.h"
+#include "include/alloy/alloy_status.h"
 
 #if CEF_API_ADDED(CEF_EXPERIMENTAL)
 class AlloyGuestSession;
@@ -170,6 +171,15 @@ class AlloyGuestView : public virtual CefBaseRefCounted {
   /*--cef()--*/
   virtual CefRefPtr<AlloyGuestMedia> GetMedia() = 0;
   ///
+  /// Queue an origin protection query in the guest while the view is active.
+  /// True means queued; |callback| receives the snapshot or NULL on the
+  /// session's client sequence. No callback follows a false return.
+  ///
+  /*--cef()--*/
+  virtual bool GetEffectiveProtection(
+      const CefString& origin,
+      CefRefPtr<AlloyEffectiveProtectionCallback> callback) = 0;
+  ///
   /// Queue a URL while ACTIVE, using CEF's normal scheme validation and native
   /// admission. Return a nonzero, monotonically increasing ID local to this
   /// view, or zero if rejected (e.g. invalid URL or no longer ACTIVE). Rejected
@@ -283,6 +293,21 @@ class AlloyGuestSession : public virtual CefBaseRefCounted {
   virtual bool SetParentalPolicy(
       CefRefPtr<AlloyParentalPolicy> policy,
       CefRefPtr<AlloyGuardUpdateCallback> callback) = 0;
+  ///
+  /// Queue a readiness query while ACTIVE. True means queued; |callback|
+  /// receives the snapshot from the guest context or NULL. No callback follows
+  /// a false return.
+  ///
+  /*--cef()--*/
+  virtual bool GetDataReadiness(CefRefPtr<AlloyDataReadinessCallback> callback) = 0;
+  ///
+  /// Replace the live guest readiness observer while ACTIVE. NULL clears it.
+  /// True means queued. Undelivered notifications for the previous observer
+  /// are discarded; a callback already in flight can finish.
+  ///
+  /*--cef(optional_param=observer)--*/
+  virtual bool ObserveDataReadiness(
+      CefRefPtr<AlloyDataReadinessObserver> observer) = 0;
   ///
   /// Stop admitting work immediately; cancel views and close/reap the owned
   /// browser-host and its remaining children gracefully. Page unload handlers

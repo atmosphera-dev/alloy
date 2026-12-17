@@ -7,6 +7,7 @@
 #include "include/alloy/alloy_guard.h"
 #include "include/alloy/alloy_guest_session.h"
 #include "include/alloy/alloy_input.h"
+#include "include/alloy/alloy_status.h"
 #include "include/cef_api_hash.h"
 
 int main() {
@@ -30,6 +31,12 @@ int main() {
   if (!policy || policy->GetDeniedClasses() != denied || hosts.size() != 1 ||
       hosts[0] != "example.test") {
     std::fputs("Guard policy did not round-trip\n", stderr);
+    return 1;
+  }
+  auto capability = AlloyQueryCapability(ALLOY_CAPABILITY_ENCRYPTED_PROFILES);
+  if (!capability || capability->GetState() != ALLOY_CAPABILITY_AVAILABLE ||
+      !capability->GetReason().empty()) {
+    std::fputs("Status capability did not round-trip\n", stderr);
     return 1;
   }
   std::printf("SDK_EXAMPLE_PASS %s\n", hash);

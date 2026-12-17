@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/session/client.h"
+#include "brave/alloy/status/capabilities.h"
 #include "brave/alloy/guest/media/gpu_types.h"
 
 #include "base/alloy/buildflags.h"
@@ -36,6 +37,7 @@
 #include "brave/alloy/guest/providers.h"
 #include "brave/alloy/guest/session/supervisor.h"
 #include "brave/alloy/guest/session/extensions.h"
+#include "cef/libcef/browser/alloy/alloy_status_impl.h"
 #include "brave/alloy/guest/session/view_referee.h"
 #include "brave/alloy/guest/stream/stream_client.h"
 #include "brave/alloy/guest/integration/integration_client.h"
@@ -202,13 +204,20 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
   bool EnqueueGuard(std::string operation,
                     std::string payload,
                     ExtensionCompletion completion = {}) {
-    if (!(features & (1u << static_cast<unsigned>(Feature::kGuard))) ||
-        !FitsExtensionEnvelope(Feature::kGuard, operation, payload)) {
+    return EnqueueExtension(Feature::kGuard, 0, std::move(operation),
+                            std::move(payload), std::move(completion));
+  }
+  bool EnqueueExtension(Feature feature, uint64_t view,
+                        std::string operation, std::string payload,
+                        ExtensionCompletion completion) {
+    if (!(features & (uint64_t{1} << static_cast<unsigned>(feature))) ||
+        !FitsExtensionEnvelope(feature, operation, payload)) {
       return false;
     }
     Command command;
     command.kind = Message::kExtensionCall;
-    command.feature = Feature::kGuard;
+    command.feature = feature;
+    command.view = view;
     command.operation = std::move(operation);
     command.payload = std::move(payload);
     command.completion = std::move(completion);
@@ -246,6 +255,41 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     {
       std::lock_guard guard(mutex);
       previous = std::move(guard_observer);
+    }
+  }
+  bool ObserveReadiness(CefRefPtr<AlloyDataReadinessObserver> observer) {
+    CefRefPtr<AlloyDataReadinessObserver> previous;
+    {
+      std::lock_guard guard(mutex);
+      if (closing || state != "ACTIVE" ||
+          !(features & (uint64_t{1} << static_cast<unsigned>(Feature::kStatus))))
+        return false;
+      const auto subscription = readiness_subscription.Replace(!!observer);
+      if (!subscription)
+        return false;
+      Command command;
+      command.kind = Message::kExtensionCall;
+      command.feature = Feature::kStatus;
+      command.operation = kObserveStatusReadiness;
+      command.payload = std::to_string(*subscription);
+      previous = std::exchange(readiness_observer, std::move(observer));
+      commands.push_back(std::move(command));
+      WakeCallback()();
+    }
+    return true;
+  }
+  CefRefPtr<AlloyDataReadinessObserver> ReadinessObserver(uint64_t subscription) {
+    std::lock_guard guard(mutex);
+    return !closing && state == "ACTIVE" && readiness_subscription.Matches(subscription)
+               ? readiness_observer
+               : nullptr;
+  }
+  void ReleaseReadinessObserver() {
+    CefRefPtr<AlloyDataReadinessObserver> previous;
+    {
+      std::lock_guard guard(mutex);
+      readiness_subscription.Retire();
+      previous = std::move(readiness_observer);
     }
   }
   uint64_t EnqueueNavigation(Command command, const std::atomic<bool>& retired) {
@@ -655,6 +699,8 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
   std::deque<Command> commands;
   uint64_t guard_subscription = 0;
   CefRefPtr<AlloyBlockEventObserver> guard_observer;
+  StatusSubscription readiness_subscription;
+  CefRefPtr<AlloyDataReadinessObserver> readiness_observer;
   std::map<uint64_t, NavigationRequests> navigations;
   std::map<uint64_t, Owner> extension_owners;
   ExtensionSinks sinks;
@@ -687,6 +733,35 @@ class ViewImpl final : public AlloyGuestView {
       media_ = media::MakeClient(client->Endpoint(id_));
     }
     return media_;
+  }
+  bool GetEffectiveProtection(
+      const CefString& origin,
+      CefRefPtr<AlloyEffectiveProtectionCallback> callback) override {
+    auto client = client_.lock();
+    auto value = origin.ToString();
+    if (!client || closed_ || !callback || value.empty() ||
+        value.find('\0') != std::string::npos)
+      return false;
+    return client->EnqueueExtension(
+        Feature::kStatus, id_, kGetStatusProtection, std::move(value),
+        [callback = std::move(callback)](ProviderResult result, uint64_t,
+                                         std::string payload) {
+          StatusProtection data;
+          if (result != ProviderResult::kOk ||
+              !UnpackStatusProtection(payload, &data)) {
+            callback->OnComplete(nullptr);
+            return;
+          }
+          callback->OnComplete(status::MakeProtection({
+              data.shields_enabled,
+              static_cast<alloy_adblock_mode_t>(data.adblock_mode),
+              static_cast<alloy_fingerprint_mode_t>(data.fingerprint_mode),
+              data.noscript_enabled,
+              static_cast<alloy_cookie_blocking_t>(data.cookie_blocking),
+              data.adblock_data_ready, data.custom_filters_active,
+              static_cast<alloy_status_embedded_scope_t>(data.embedded_state_scope),
+          }));
+        });
   }
   CefRefPtr<AlloyGuestStream> GetStream() override {
     std::lock_guard guard(stream_mutex_);
@@ -866,6 +941,28 @@ class SessionImpl final : public AlloyGuestSession {
     return PackGuardParentalPolicy(value, &payload) &&
            UpdateGuard(kSetGuardPolicy, std::move(payload), std::move(callback));
   }
+  bool GetDataReadiness(CefRefPtr<AlloyDataReadinessCallback> callback) override {
+    if (!callback)
+      return false;
+    return core_->EnqueueExtension(
+        Feature::kStatus, 0, kGetStatusReadiness, {},
+        [callback = std::move(callback)](ProviderResult result, uint64_t,
+                                         std::string payload) {
+          status::DataReadinessSnapshot data;
+          uint64_t subscription = 0;
+          if (result != ProviderResult::kOk ||
+              !UnpackStatusReadiness(payload, &subscription, &data) ||
+              subscription) {
+            callback->OnComplete(nullptr);
+            return;
+          }
+          callback->OnComplete(status::MakeReadiness(std::move(data)));
+        });
+  }
+  bool ObserveDataReadiness(
+      CefRefPtr<AlloyDataReadinessObserver> observer) override {
+    return core_->ObserveReadiness(std::move(observer));
+  }
   void Close() override { core_->Close(); }
   void Terminate() override { core_->Terminate(); }
 
@@ -883,13 +980,25 @@ class SessionImpl final : public AlloyGuestSession {
         });
   }
 
-  bool DispatchGuardEvent(const Envelope& envelope, Session& session) {
+  bool DispatchSessionEvent(const Envelope& envelope, Session& session) {
     ExtensionRequest message;
-    GuardBlockEvent event;
     if (envelope.owner != Owner{} ||
-        !UnpackExtension(envelope.payload, &message) ||
-        message.feature != Feature::kGuard || message.id ||
-        message.operation != kGuardBlockEvent ||
+        !UnpackExtension(envelope.payload, &message) || message.id) {
+      return false;
+    }
+    if (message.feature == Feature::kStatus &&
+        message.operation == kStatusReadinessChanged) {
+      status::DataReadinessSnapshot data;
+      uint64_t subscription = 0;
+      if (!UnpackStatusReadiness(message.payload, &subscription, &data) ||
+          !subscription)
+        return false;
+      if (auto observer = core_->ReadinessObserver(subscription))
+        observer->OnDataReadinessChanged(status::MakeReadiness(std::move(data)));
+      return true;
+    }
+    GuardBlockEvent event;
+    if (message.feature != Feature::kGuard || message.operation != kGuardBlockEvent ||
         !UnpackGuardBlockEvent(message.payload, &event)) {
       return false;
     }
@@ -989,11 +1098,17 @@ class SessionImpl final : public AlloyGuestSession {
       auto match = pending_extensions_.Take(reply.id, envelope.owner, reply.feature, &pending);
       if (match == ExtensionReplies::Match::kUnknown) return true;
       if (match == ExtensionReplies::Match::kInvalid) return false;
-      const bool current = IsSessionScopedCall(pending.feature)
+      const bool current = pending.owner == Owner{}
           ? session->state() == State::kActive && !core_->IsClosing()
           : session->Owns(pending.owner);
+      bool view_live = session->Find(pending.owner.view).has_value();
+      if (pending.feature == Feature::kStatus && pending.view_scoped) {
+        const auto view = views_.find(pending.owner.view);
+        view_live = view_live && !core_->IsClosing() &&
+                    view != views_.end() && !view->second.view->closed();
+      }
       reply.result = SettleExtensionReply(pending, reply.result, current,
-                                          session->Find(pending.owner.view).has_value());
+                                          view_live);
       if (pending.completion) pending.completion(reply.result, reply.completed_us, std::move(reply.payload));
       return true;
     }
@@ -1017,6 +1132,12 @@ class SessionImpl final : public AlloyGuestSession {
       if (!session->Prepared(report))
         return false;
       startup_gpu_pictures_ = features & kGpuPicturesCapability;
+      // PREPARED reached this client only after supervisor admission and the
+      // child's LinuxSandboxPreflight. Developmental admits are not evidence.
+      status::ProcessGuestStartupEvidence().RecordPrepared(
+          report.filesystem != Protection::kUnavailable,
+          settings_.gpu_frames ? std::make_optional(startup_gpu_pictures_)
+                               : std::nullopt);
       core_->features = features;
       active_limits_ = fields[4];
       StateChanged("PREPARED");
@@ -1043,7 +1164,7 @@ class SessionImpl final : public AlloyGuestSession {
       return false;
     }
     if (envelope.message == Message::kExtensionEvent && !envelope.owner.view)
-      return DispatchGuardEvent(envelope, *session);
+      return DispatchSessionEvent(envelope, *session);
     auto found = views_.find(envelope.owner.view);
     if (found == views_.end())
       return true;  // An already retired original owner cannot be resurrected.
@@ -1135,6 +1256,7 @@ class SessionImpl final : public AlloyGuestSession {
     }
     bool launched = outcome == LaunchOutcome::kReady && core_->Admit();
     if (outcome == LaunchOutcome::kUnavailable && !core_->IsClosing()) {
+      status::ProcessGuestStartupEvidence().RecordHostRefusal();
       core_->Close();
       handler_->OnPrepared(this, new ProtectionImpl({"unavailable",
           "{\"before_engine\":true,\"runtime_supervision\":false,\"process_teardown\":\"unavailable\"}",
@@ -1258,7 +1380,7 @@ class SessionImpl final : public AlloyGuestSession {
             continue;
           }
         } else {
-          auto owner = IsSessionScopedCall(command.feature)
+          auto owner = IsSessionScopedCall(command.feature, command.operation)
               ? std::optional<Owner>(Owner{})
               : session.Find(command.view);
           if (!owner) {
@@ -1396,6 +1518,7 @@ class SessionImpl final : public AlloyGuestSession {
                  native_closed);
     pending_extensions_.Cancel();
     core_->ReleaseGuardObserver();
+    core_->ReleaseReadinessObserver();
     // EOF is a close request to the supervisor, which serializes it against
     // registration, terminates/reaps members, and only then exits.
     int cleanup = ReapSupervisor(&child);

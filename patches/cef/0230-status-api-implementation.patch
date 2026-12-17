@@ -1,0 +1,26 @@
+diff --git a/BUILD.gn b/BUILD.gn
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -102,6 +102,7 @@
+ import("//cef/libcef/features/features.gni")
+ import("//chrome/common/features.gni")
++import("//components/spellcheck/spellcheck_build_features.gni")
+ import("//content/public/app/mac_helpers.gni")
+ import("//extensions/buildflags/buildflags.gni")
+ import("//media/media_options.gni")
+ import("//mojo/public/tools/bindings/mojom.gni")
+@@ -1180,6 +1181,14 @@
+   deps += [ "//brave/alloy/site_records:capabilities" ]
+   sources += [ "libcef/browser/alloy/alloy_guard_impl.cc",
+                "libcef/browser/alloy/alloy_guard_impl.h" ]
++  sources += [
++    "libcef/browser/alloy/alloy_status_impl.cc",
++    "libcef/browser/alloy/alloy_status_impl.h",
++  ]
+   deps += [ "//chrome/browser/net" ]
++  if (enable_spellcheck) {
++    deps += [ "//chrome/browser/spellchecker" ]
++  }
++  deps += [ "//components/spellcheck:buildflags" ]
+   if (is_linux) {
+     deps += [ "//brave/alloy/guest:session", "//brave/alloy/guest/media",

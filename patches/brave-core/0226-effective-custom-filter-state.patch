@@ -1,0 +1,240 @@
+--- a/browser/brave_browser_process.h
++++ b/browser/brave_browser_process.h
+@@ -89,6 +89,9 @@
+   virtual ~BraveBrowserProcess();
+   virtual void StartBraveServices() = 0;
+   virtual brave_shields::AdBlockService* ad_block_service() = 0;
++  virtual brave_shields::AdBlockService* existing_ad_block_service() {
++    return nullptr;
++  }
+   virtual https_upgrade_exceptions::HttpsUpgradeExceptionsService*
+   https_upgrade_exceptions_service() = 0;
+   virtual debounce::DebounceComponentInstaller*
+--- a/browser/brave_browser_process_impl.h
++++ b/browser/brave_browser_process_impl.h
+@@ -105,6 +105,9 @@
+ 
+   void StartBraveServices() override;
+   brave_shields::AdBlockService* ad_block_service() override;
++  brave_shields::AdBlockService* existing_ad_block_service() override {
++    return ad_block_service_.get();
++  }
+   https_upgrade_exceptions::HttpsUpgradeExceptionsService*
+   https_upgrade_exceptions_service() override;
+   debounce::DebounceComponentInstaller* debounce_component_installer() override;
+--- a/components/brave_shields/core/common/adblock/rs/src/lib.rs
++++ b/components/brave_shields/core/common/adblock/rs/src/lib.rs
+@@ -24,6 +24,11 @@
+         Absent,
+         Accepted,
+         Rejected,
++    }
++
++    struct FilterSetEvidence {
++        bundled: BundledFilters,
++        custom_rules: bool,
+     }
+ 
+     extern "Rust" {
+@@ -43,6 +48,8 @@
+             read_ok: bool,
+         );
+         fn bundled_filters(&self) -> BundledFilters;
++        fn add_custom_filter_list(&mut self, rules: &CxxVector<u8>, permission_mask: u8);
++        fn load_evidence(&self) -> FilterSetEvidence;
+     }
+     extern "Rust" {
+         type BraveCoreResourceStorage;
+--- a/components/brave_shields/core/common/adblock/rs/src/filter_set.rs
++++ b/components/brave_shields/core/common/adblock/rs/src/filter_set.rs
+@@ -3,13 +3,13 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this file,
+  * You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use adblock::{lists::ParseOptions, resources::PermissionMask, FilterSet as InnerFilterSet};
++use adblock::{lists::{parse_filter, ParseOptions}, resources::PermissionMask, FilterSet as InnerFilterSet};
+ use cxx::CxxVector;
+ 
+-use crate::ffi::{AddFilterListResult, AddedFiltersRecord, BundledFilters, ResultKind};
++use crate::ffi::{AddFilterListResult, AddedFiltersRecord, BundledFilters, FilterSetEvidence, ResultKind};
+ use crate::result::InternalError;
+ 
+-pub struct FilterSet(pub(crate) InnerFilterSet, Vec<u8>, BundledFilters);
++pub struct FilterSet(pub(crate) InnerFilterSet, Vec<u8>, FilterSetEvidence);
+ 
+ impl Default for Box<FilterSet> {
+     fn default() -> Self {
+@@ -21,7 +21,7 @@
+     Box::new(FilterSet(
+         InnerFilterSet::new(debug),
+         crate::ffi::hash_filter_source(&[], &[u8::from(debug)], 0),
+-        BundledFilters::Absent,
++        FilterSetEvidence { bundled: BundledFilters::Absent, custom_rules: false },
+     ))
+ }
+ 
+@@ -39,9 +39,9 @@
+         // Keep the existing rule and source-identity inputs, but distinguish
+         // an unreadable file from a readable file containing zero rules.
+         let parsed = self.add_filter_list_with_permissions(rules, permission_mask);
+-        self.2 = if read_ok
++        self.2.bundled = if read_ok
+             && parsed.result_kind == ResultKind::Success
+-            && self.2 != BundledFilters::Rejected
++            && self.2.bundled != BundledFilters::Rejected
+         {
+             BundledFilters::Accepted
+         } else {
+@@ -50,7 +50,24 @@
+     }
+ 
+     pub fn bundled_filters(&self) -> BundledFilters {
+-        self.2
++        self.2.bundled
++    }
++
++    pub fn add_custom_filter_list(&mut self, rules: &CxxVector<u8>, permission_mask: u8) {
++        let options = ParseOptions {
++            permissions: PermissionMask::from_bits(permission_mask),
++            ..Default::default()
++        };
++        // The native engine uses this parser when it compiles the set.
++        // Stop after finding one valid rule; comments are not evidence.
++        if let Ok(text) = std::str::from_utf8(rules.as_slice()) {
++            self.2.custom_rules |= text.lines().any(|line| parse_filter(line, false, options).is_ok());
++        }
++        self.add_filter_list_with_permissions(rules, permission_mask);
++    }
++
++    pub fn load_evidence(&self) -> FilterSetEvidence {
++        FilterSetEvidence { bundled: self.2.bundled, custom_rules: self.2.custom_rules }
+     }
+ 
+     pub fn add_filter_list(&mut self, rules: &CxxVector<u8>) -> AddFilterListResult {
+--- a/components/brave_shields/content/browser/ad_block_custom_filters_provider.cc
++++ b/components/brave_shields/content/browser/ad_block_custom_filters_provider.cc
+@@ -30,7 +30,7 @@
+                              rust::Box<adblock::FilterSet>* filter_set) {
+   TRACE_EVENT("brave.adblock", "AddDATBufferToFilterSet_CustomFiltersProvider",
+               perfetto::TerminatingFlow::ProcessScoped(flow_id));
+-  (*filter_set)->add_filter_list_with_permissions(buffer, permission_mask);
++  (*filter_set)->add_custom_filter_list(buffer, permission_mask);
+ }
+ 
+ // Custom filters get all permissions granted, i.e. all bits of the mask set,
+--- a/components/brave_shields/content/browser/ad_block_service.h
++++ b/components/brave_shields/content/browser/ad_block_service.h
+@@ -94,7 +94,7 @@
+         std::optional<DATFileDataBuffer>,
+         std::unique_ptr<rust::Box<adblock::FilterSet>>,
+         AdblockResourceStorageBox,
+-        std::optional<adblock::BundledFilters>)>;
++        std::optional<adblock::FilterSetEvidence>)>;
+ 
+     SourceProviderObserver(
+         OnResourcesLoadedCallback on_resources_loaded,
+@@ -124,7 +124,7 @@
+ 
+     void OnDATFileRead(
+         DATFileDataBuffer dat,
+-        std::optional<adblock::BundledFilters> sources = std::nullopt);
++        std::optional<adblock::FilterSetEvidence> sources = std::nullopt);
+ 
+    private:
+     void LoadResources(
+@@ -175,6 +175,7 @@
+   bool Close(base::OnceClosure done);
+   bool IsClosed() const { return closed_; }
+   alloy::status::DataReadiness& BundledFiltersReadiness();
++  bool HasActiveCustomFilters() const;
+   base::CallbackListSubscription ObserveClose(base::RepeatingClosure callback) {
+     DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);CHECK(!closed_);
+     return closing_observers_.Add(std::move(callback));
+@@ -272,7 +273,7 @@
+       std::optional<DATFileDataBuffer> dat,
+       std::unique_ptr<rust::Box<adblock::FilterSet>> filter_set,
+       AdblockResourceStorageBox storage,
+-      std::optional<adblock::BundledFilters> sources);
++      std::optional<adblock::FilterSetEvidence> sources);
+ 
+   void OnDATLoaded(bool is_default_engine, bool success);
+   void OnEngineLoaded(
+@@ -341,6 +342,8 @@
+ 
+   const std::unique_ptr<alloy::status::DataReadiness> profile_readiness_;
+   alloy::status::BundledFilterReadiness bundled_filters_readiness_;
++  // The custom source belongs to the additional engine only.
++  bool active_custom_filters_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
+   std::unique_ptr<SourceProviderObserver> default_service_observer_
+       GUARDED_BY_CONTEXT(sequence_checker_);
+   std::unique_ptr<SourceProviderObserver> additional_filters_service_observer_
+--- a/components/brave_shields/content/browser/ad_block_service.cc
++++ b/components/brave_shields/content/browser/ad_block_service.cc
+@@ -130,7 +130,7 @@
+ 
+ void AdBlockService::SourceProviderObserver::OnDATFileRead(
+     DATFileDataBuffer dat,
+-    std::optional<adblock::BundledFilters> sources) {
++    std::optional<adblock::FilterSetEvidence> sources) {
+   // Load the cached DAT immediately with empty resources so filter rules are
+   // available for network blocking without waiting for the resource component.
+   on_resources_loaded_.Run(engine_is_default_, std::move(dat), nullptr,
+@@ -154,7 +154,7 @@
+            std::optional<DATFileDataBuffer> dat) {
+           if(!self||self->epoch_!=epoch||!epoch->current())return;
+           if(dat){
+-            const auto sources = (*self->pending_filter_set_)->bundled_filters();
++            const auto sources = (*self->pending_filter_set_)->load_evidence();
+             self->pending_filter_set_.reset();
+             self->OnDATFileRead(std::move(*dat), sources);
+           }else self->LoadResources(std::move(self->pending_filter_set_));
+@@ -175,7 +175,7 @@
+     std::unique_ptr<rust::Box<adblock::FilterSet>> filter_set,
+     AdblockResourceStorageBox storage) {
+   const auto sources = filter_set
+-                           ? std::make_optional((*filter_set)->bundled_filters())
++                           ? std::make_optional((*filter_set)->load_evidence())
+                            : std::nullopt;
+   on_resources_loaded_.Run(engine_is_default_, std::nullopt,
+                            std::move(filter_set), std::move(storage), sources);
+@@ -185,6 +185,11 @@
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   return profile_readiness_ ? *profile_readiness_
+                             : alloy::status::ProcessDataReadiness();
++}
++
++bool AdBlockService::HasActiveCustomFilters() const {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  return !closed_ && active_custom_filters_;
+ }
+ 
+ AdBlockComponentServiceManager* AdBlockService::component_service_manager() {
+@@ -440,7 +445,7 @@
+     std::optional<DATFileDataBuffer> dat,
+     std::unique_ptr<rust::Box<adblock::FilterSet>> filter_set,
+     AdblockResourceStorageBox storage,
+-    std::optional<adblock::BundledFilters> sources) {
++    std::optional<adblock::FilterSetEvidence> sources) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   if(closed_)return;
+   auto epoch=(is_default_engine ? default_service_observer_ : additional_filters_service_observer_)->epoch();
+@@ -456,13 +461,16 @@
+             std::move(resources),serialize,std::move(dat)),epoch);
+       },is_default_engine,serialize,epoch,std::move(filter_set),std::move(storage),std::move(dat)),
+       base::BindOnce([](base::WeakPtr<AdBlockService> self,std::shared_ptr<AdBlockLoadEpoch> epoch,
+-          bool which, bool cached, std::optional<adblock::BundledFilters> sources,
++          bool which, bool cached, std::optional<adblock::FilterSetEvidence> sources,
+           AdBlockEngineWrapper::LoadResult result) {
+         if(!self||!result.current||!epoch->current())return;
++        if (!which && result.loaded && !result.resources_only) {
++          self->active_custom_filters_ = sources && sources->custom_rules;
++        }
+         if (sources) {
+           std::optional<bool> accepted;
+-          if (*sources != adblock::BundledFilters::Absent)
+-            accepted = *sources == adblock::BundledFilters::Accepted;
++          if (sources->bundled != adblock::BundledFilters::Absent)
++            accepted = sources->bundled == adblock::BundledFilters::Accepted;
+           self->bundled_filters_readiness_.RecordEngineResult(
+               which, accepted, result.loaded);
+         }

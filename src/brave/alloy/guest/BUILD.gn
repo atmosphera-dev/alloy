@@ -168,6 +168,9 @@ _implementation = [
   "//cef/include/alloy/alloy_guest_protection.h",
   "//cef/include/alloy/alloy_guest_stream.h",
   "//cef/include/alloy/alloy_guest_media.h",
+  "//cef/include/alloy/alloy_status.h",
+  "//cef/libcef/browser/alloy/alloy_status_impl.cc",
+  "//cef/libcef/browser/alloy/alloy_status_impl.h",
 ]
 
 action("build_identity") {
@@ -186,7 +189,7 @@ action("build_identity") {
 source_set("provider_api") {
   sources = [ "providers.h", "session/extensions.h", "session/extensions.cc",
               "session/view_referee.h", "session/view_referee.cc" ]
-  public_deps = [ "protocol", "stream:resources" ]
+  public_deps = [ "protocol", "stream:resources", "//brave/alloy/status:data_readiness" ]
 }
 
 source_set("foundation") {

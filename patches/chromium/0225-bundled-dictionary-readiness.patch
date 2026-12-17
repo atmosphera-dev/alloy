@@ -1,0 +1,181 @@
+--- a/chrome/browser/spellchecker/spellcheck_hunspell_dictionary.h
++++ b/chrome/browser/spellchecker/spellcheck_hunspell_dictionary.h
+@@ -16,6 +16,7 @@
+ #include "base/memory/weak_ptr.h"
+ #include "base/observer_list.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "brave/alloy/status/data_readiness.h"
+ #include "build/build_config.h"
+ #include "components/spellcheck/browser/spellcheck_dictionary.h"
+ #include "components/spellcheck/spellcheck_buildflags.h"
+@@ -73,6 +74,9 @@
+ 
+   const base::File& GetDictionaryFile() const;
+   const std::string& GetLanguage() const;
++  const alloy::status::ProviderReadiness& alloy_readiness() const {
++    return alloy_readiness_;
++  }
+   const std::string& GetPlatformSpellcheckLanguage() const;
+   bool HasPlatformSupport() const;
+   bool IsUsingPlatformChecker() const;
+@@ -144,7 +148,8 @@
+ 
+   // The reply point for PostTaskAndReplyWithResult, called after the dictionary
+   // file has been initialized.
+-  void InitializeDictionaryLocationComplete(DictionaryFile file);
++  void InitializeDictionaryLocationComplete(uint64_t generation,
++                                            DictionaryFile file);
+ #endif
+ 
+ #if BUILDFLAG(USE_BROWSER_SPELLCHECKER)
+@@ -189,6 +194,7 @@
+ 
+   // Dictionary file path and descriptor.
+   DictionaryFile dictionary_file_;
++  alloy::status::ProviderReadiness alloy_readiness_;
+ 
+   base::WeakPtrFactory<SpellcheckHunspellDictionary> weak_ptr_factory_{this};
+ };
+--- a/chrome/browser/spellchecker/spellcheck_hunspell_dictionary.cc
++++ b/chrome/browser/spellchecker/spellcheck_hunspell_dictionary.cc
+@@ -263,9 +263,18 @@
+ }
+ 
+ void SpellcheckHunspellDictionary::InitializeDictionaryLocationComplete(
+-    DictionaryFile file) {
+-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
++    uint64_t generation, DictionaryFile file) {
++  DCHECK_CURRENTLY_ON(BrowserThread::UI);
++  if (alloy_readiness_.generation != generation) {
++    return;
++  }
+   dictionary_file_ = std::move(file);
++  const auto bundled = alloy::DataDirectory();
++  const bool valid_bdict = dictionary_file_.file.IsValid() && bundled &&
++      dictionary_file_.path.DirName() == bundled->AppendASCII("dictionaries");
++  alloy_readiness_.state = valid_bdict ? alloy::status::DataState::kReady
++                                      : alloy::status::DataState::kFailed;
++  spellcheck_service_->RefreshAlloyDictionaryReadiness();
+ 
+   if (!dictionary_file_.file.IsValid()) {
+     spellcheck_service_->SignalStatusEvent(SpellcheckService::BDICT_CORRUPTED);
+@@ -312,13 +321,16 @@
+     // support this language. In either case, we must use Hunspell for this
+     // language, unless we are on Android, which doesn't support Hunspell.
+ #if !BUILDFLAG(IS_ANDROID) && BUILDFLAG(USE_RENDERER_SPELLCHECKER)
++    alloy_readiness_.state = alloy::status::DataState::kLoading;
++    const auto generation = ++alloy_readiness_.generation;
++    spellcheck_service_->RefreshAlloyDictionaryReadiness();
+     task_runner_->PostTaskAndReplyWithResult(
+         FROM_HERE,
+         base::BindOnce(&InitializeDictionaryLocation,
+                        base::RetainedRef(task_runner_.get()), language_),
+         base::BindOnce(
+             &SpellcheckHunspellDictionary::InitializeDictionaryLocationComplete,
+-            weak_ptr_factory_.GetWeakPtr()));
++            weak_ptr_factory_.GetWeakPtr(), generation));
+ #endif  // !BUILDFLAG(IS_ANDROID) && BUILDFLAG(USE_RENDERER_SPELLCHECKER)
+   }
+ }
+--- a/chrome/browser/spellchecker/spellcheck_service.h
++++ b/chrome/browser/spellchecker/spellcheck_service.h
+@@ -131,6 +131,11 @@
+   const std::vector<std::unique_ptr<SpellcheckHunspellDictionary>>&
+   GetHunspellDictionaries();
+ 
++  alloy::status::DataReadiness& alloy_dictionary_readiness() {
++    return alloy_dictionary_readiness_;
++  }
++  void RefreshAlloyDictionaryReadiness();
++
+   // Returns whether spellchecking is enabled in preferences and if there are
+   // dictionaries available.
+   bool IsSpellcheckEnabled() const;
+@@ -314,6 +319,7 @@
+ 
+   std::vector<std::unique_ptr<SpellcheckHunspellDictionary>>
+       hunspell_dictionaries_;
++  alloy::status::DataReadiness alloy_dictionary_readiness_;
+ 
+ #if BUILDFLAG(IS_WIN)
+   // Maps accept language tags to Windows spellcheck BCP47 tags, an analog
+--- a/chrome/browser/spellchecker/spellcheck_service.cc
++++ b/chrome/browser/spellchecker/spellcheck_service.cc
+@@ -92,6 +92,8 @@
+ SpellcheckService::SpellcheckService(content::BrowserContext* context)
+     : context_(context) {
+   DCHECK_CURRENTLY_ON(BrowserThread::UI);
++  alloy_dictionary_readiness_.SetDirectoryState(
++      alloy::status::ProcessDataReadiness().GetDirectoryState());
+ 
+ #if BUILDFLAG(IS_MAC)
+   bool defer_spellcheck =
+@@ -607,8 +609,11 @@
+         std::make_unique<SpellcheckHunspellDictionary>(
+             dictionary, platform_spellcheck_language, context_, this));
+     hunspell_dictionaries_.back()->AddObserver(this);
+-    hunspell_dictionaries_.back()->Load();
+-  }
++  }
++  for (const auto& dictionary : GetHunspellDictionaries()) {
++    dictionary->Load();
++  }
++  RefreshAlloyDictionaryReadiness();
+ 
+ #if BUILDFLAG(IS_WIN)
+   if (RecordSpellingConfigurationMetrics(context_)) {
+@@ -637,6 +642,18 @@
+ const std::vector<std::unique_ptr<SpellcheckHunspellDictionary>>&
+ SpellcheckService::GetHunspellDictionaries() {
+   return hunspell_dictionaries_;
++}
++
++void SpellcheckService::RefreshAlloyDictionaryReadiness() {
++  DCHECK_CURRENTLY_ON(BrowserThread::UI);
++  alloy::status::DataReadinessSnapshot::Dictionaries current;
++  for (const auto& dictionary : GetHunspellDictionaries()) {
++    const auto& readiness = dictionary->alloy_readiness();
++    if (readiness.generation) {
++      current.emplace(dictionary->GetLanguage(), readiness);
++    }
++  }
++  alloy_dictionary_readiness_.SetSpellcheckDictionaries(std::move(current));
+ }
+ 
+ bool SpellcheckService::IsSpellcheckEnabled() const {
+--- a/chrome/browser/spellchecker/spellcheck_factory.h
++++ b/chrome/browser/spellchecker/spellcheck_factory.h
+@@ -19,6 +19,7 @@
+  public:
+   // Returns the spell check host. This will create the SpellcheckService
+   // if it does not already exist. This can return NULL.
+   static SpellcheckService* GetForContext(content::BrowserContext* context);
++  static SpellcheckService* GetIfExists(content::BrowserContext* context);
+
+   static SpellcheckServiceFactory* GetInstance();
+--- a/chrome/browser/spellchecker/spellcheck_factory.cc
++++ b/chrome/browser/spellchecker/spellcheck_factory.cc
+@@ -22,6 +22,13 @@
+       GetInstance()->GetServiceForBrowserContext(context, true));
+ }
+
++// static
++SpellcheckService* SpellcheckServiceFactory::GetIfExists(
++    content::BrowserContext* context) {
++  return static_cast<SpellcheckService*>(
++      GetInstance()->GetServiceForBrowserContext(context, false));
++}
++
+ // static
+ SpellcheckServiceFactory* SpellcheckServiceFactory::GetInstance() {
+   static base::NoDestructor<SpellcheckServiceFactory> instance;
+--- a/chrome/browser/spellchecker/BUILD.gn
++++ b/chrome/browser/spellchecker/BUILD.gn
+@@ -33,6 +33,7 @@
+ 
+   public_deps = [
+     "//base",
++    "//brave/alloy/status:data_readiness",
+     "//chrome/browser/profiles",
+     "//components/keyed_service/core",
+     "//components/prefs",

@@ -29,6 +29,7 @@ Providers::Providers(Owns owns, Lives lives, Post post)
   providers_.emplace(Feature::kAccessibility, AccessibilityProvider());
   providers_.emplace(Feature::kNamespaceLock, NamespaceLockProvider());
   providers_.emplace(Feature::kCapture, CaptureProvider());
+  providers_.emplace(Feature::kGuard, Provider{});
 }
 Providers::~Providers() {
   Close();
@@ -57,8 +58,11 @@ void Providers::Invoke(Feature feature, Owner owner, const std::string& operatio
   const bool view_scoped =
       !check && IsViewScopedCall(feature, operation) &&
       (!resource.is_valid() || IsCaptureResource(feature, operation));
-  const bool admitted_owner = release || (view_scoped ? lives_(owner.view) : owns_(owner));
-  if (closed_ || !admitted_ || !owner.request || !admitted_owner) {
+  const bool session_scoped = IsSessionScopedCall(feature);
+  const bool admitted_owner = session_scoped
+      ? owner == Owner{} && !release && !check && !resource.is_valid()
+      : owner.request && (release || (view_scoped ? lives_(owner.view) : owns_(owner)));
+  if (closed_ || !admitted_ || !admitted_owner) {
     reply(check && admitted_ && !closed_ ? ProviderResult::kRetired : ProviderResult::kCancelled, {});
     return;
   }
@@ -82,16 +86,16 @@ void Providers::Invoke(Feature feature, Owner owner, const std::string& operatio
   auto guarded = found->second.guarded_call;
   auto resource_call = found->second.resource_call;
   auto post = post_;
-  ProviderReply complete = [lifetime, pending, post, id, release, scoped = !!check]
+  ProviderReply complete = [lifetime, pending, post, id, release, session_scoped, scoped = !!check]
       (ProviderResult result, std::string value) {
-    post([lifetime, pending, result, id, release, scoped, value = std::move(value)]() mutable {
+    post([lifetime, pending, result, id, release, session_scoped, scoped, value = std::move(value)]() mutable {
       auto live = lifetime.lock();
       if (!live || !live->owner || !pending->reply)
         return;
       auto* registry = live->owner;
       auto reply = std::exchange(pending->reply, {});
       registry->pending_.erase(id);
-      const bool current = release || (pending->view_scoped
+      const bool current = session_scoped || release || (pending->view_scoped
           ? registry->lives_(pending->owner.view) : registry->owns_(pending->owner));
       if (registry->closed_ || !current) {
         result = scoped && !registry->closed_ ? ProviderResult::kRetired : ProviderResult::kCancelled;

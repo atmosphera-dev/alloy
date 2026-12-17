@@ -31,12 +31,13 @@ class AlloyGuard : public base::RefCountedThreadSafe<AlloyGuard> {
  public:
   using TrafficClass = net::AlloyTrafficClass;
   enum class BlockReason {
-    kGuardClassDenied,
-    kTrafficToggleOff,
-    kParentalPolicyDenied,
-    kUnannotatedDenied,
-    kBypassClosed,
-    kOther,
+    // Stable values in the browser-side Guard observer transport.
+    kGuardClassDenied = 0,
+    kTrafficToggleOff = 1,
+    kParentalPolicyDenied = 2,
+    kUnannotatedDenied = 3,
+    kBypassClosed = 4,
+    kOther = 5,
   };
   enum class Operation {
     kRequest, kStandaloneDns, kPreconnect, kOwnedDns, kDownloadContinuation,
@@ -67,6 +68,7 @@ class AlloyGuard : public base::RefCountedThreadSafe<AlloyGuard> {
     uint32_t dropped_before = 0;
   };
   using BlockEventObserver = base::RepeatingCallback<void(BlockEvent)>;
+  class BlockEventSource;
   struct Annotation { int hash; std::string_view id; };
 
   enum class RecordingMode { kPermitted, kForbidden };
@@ -86,6 +88,9 @@ class AlloyGuard : public base::RefCountedThreadSafe<AlloyGuard> {
   void SetBlockEventObserver(
       scoped_refptr<base::SequencedTaskRunner> task_runner,
       BlockEventObserver observer);
+  // A profile shares one source across its NetworkContexts and generations.
+  // Changing a context's source does not unbind the other contexts.
+  void SetBlockEventSource(scoped_refptr<BlockEventSource> source);
   Decision Decide(int annotation_hash, std::string_view endpoint,
                   std::string_view source,
                   Operation operation = Operation::kRequest,
@@ -121,12 +126,35 @@ class AlloyGuard : public base::RefCountedThreadSafe<AlloyGuard> {
   Options options_ GUARDED_BY(lock_);
   uint32_t denied_classes_ GUARDED_BY(lock_) = 0;
   base::flat_set<std::string> denied_hosts_ GUARDED_BY(lock_);
-  scoped_refptr<BlockEventObserverState> block_event_observer_ GUARDED_BY(lock_);
+  scoped_refptr<BlockEventSource> block_event_source_ GUARDED_BY(lock_);
+  scoped_refptr<BlockEventSource> own_block_events_;
 #if BUILDFLAG(ALLOY_ENABLE_GUARD_LOG)
   const bool recording_permitted_;
   std::shared_ptr<base::File> log_ GUARDED_BY(lock_);
   const scoped_refptr<base::SequencedTaskRunner> log_runner_;
 #endif
+};
+
+class AlloyGuard::BlockEventSource
+    : public base::RefCountedThreadSafe<BlockEventSource> {
+ public:
+  // Acknowledge after the final consumer returns. Until then the event counts
+  // against the shared 64-event limit, even across an IPC boundary.
+  using Observer = base::RepeatingCallback<void(BlockEvent, base::OnceClosure)>;
+  BlockEventSource();
+  void SetObserver(scoped_refptr<base::SequencedTaskRunner> task_runner,
+                   Observer observer);
+
+ private:
+  friend class AlloyGuard;
+  friend class base::RefCountedThreadSafe<BlockEventSource>;
+  ~BlockEventSource();
+  void Enqueue(const Decision& denial,
+               std::string_view endpoint,
+               std::string_view source);
+
+  base::Lock lock_;
+  scoped_refptr<BlockEventObserverState> observer_ GUARDED_BY(lock_);
 };
 
 }  // namespace network

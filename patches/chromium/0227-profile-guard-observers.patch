@@ -1,0 +1,81 @@
+diff --git a/chrome/browser/net/BUILD.gn b/chrome/browser/net/BUILD.gn
+--- a/chrome/browser/net/BUILD.gn
++++ b/chrome/browser/net/BUILD.gn
+@@ -58,4 +58,5 @@
+ source_set("net") {
+   public = [
++    "alloy_profile_block_events.h",
+     "alloy_traffic_policy.h",
+     "alloy_traffic_prefs.h",
+diff --git a/chrome/browser/net/profile_network_context_service.h b/chrome/browser/net/profile_network_context_service.h
+--- a/chrome/browser/net/profile_network_context_service.h
++++ b/chrome/browser/net/profile_network_context_service.h
+@@ -23,3 +23,5 @@
+ #include "chrome/browser/enterprise/encryption/cache_encryption_provider_impl.h"
++#include "chrome/browser/net/alloy_profile_block_events.h"
+ #include "chrome/browser/net/alloy_profile_parental_policy.h"
++#include "chrome/browser/net/alloy_traffic_prefs.h"
+ #include "chrome/browser/net/proxy_config_monitor.h"
+@@ -112,6 +114,10 @@
+ 
+   // In-memory policy for new and already loaded NetworkContexts.
+   bool SetAlloyParentalPolicy(uint32_t denied_classes,
+                              std::vector<std::string> denied_hosts);
++  bool ObserveAlloyTrafficSettings(
++      alloy::TrafficSettingsObserver::Callback observer);
++  bool ObserveAlloyBlockEvents(
++      alloy::AlloyProfileBlockEvents::Observer observer);
+ 
+   static void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry);
+@@ -257,4 +263,6 @@
+   BooleanPrefMember quic_allowed_;
+   alloy::AlloyProfileParentalPolicy alloy_parental_policy_;
++  alloy::AlloyProfileBlockEvents alloy_block_events_;
++  std::unique_ptr<alloy::TrafficSettingsObserver> alloy_traffic_observer_;
+   StringPrefMember pref_accept_language_;
+   BooleanPrefMember enable_referrers_;
+diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/browser/net/profile_network_context_service.cc
+--- a/chrome/browser/net/profile_network_context_service.cc
++++ b/chrome/browser/net/profile_network_context_service.cc
+@@ -702,8 +702,30 @@
+ bool ProfileNetworkContextService::SetAlloyParentalPolicy(
+     uint32_t denied_classes,
+     std::vector<std::string> denied_hosts) {
++  if (is_shutting_down_)
++    return false;
+   return alloy_parental_policy_.Update(*profile_, denied_classes,
+                                         std::move(denied_hosts));
+ }
+ 
++bool ProfileNetworkContextService::ObserveAlloyTrafficSettings(
++    alloy::TrafficSettingsObserver::Callback observer) {
++  if (is_shutting_down_)
++    return false;
++  alloy_traffic_observer_.reset();
++  if (observer) {
++    alloy_traffic_observer_ = std::make_unique<alloy::TrafficSettingsObserver>(
++        *profile_->GetPrefs(), std::move(observer));
++  }
++  return true;
++}
++
++bool ProfileNetworkContextService::ObserveAlloyBlockEvents(
++    alloy::AlloyProfileBlockEvents::Observer observer) {
++  if (is_shutting_down_)
++    return false;
++  alloy_block_events_.Observe(std::move(observer));
++  return true;
++}
++
+ void ProfileNetworkContextService::UpdateAlloyTrafficOptions() {
+@@ -1447,3 +1468,4 @@
+   alloy_parental_policy_.Configure(*network_context_params);
++  alloy_block_events_.Configure(*network_context_params);
+   network_context_params->accept_language = ComputeAcceptLanguage();
+   network_context_params->enable_referrers = enable_referrers_.GetValue();
+@@ -1754,3 +1776,5 @@
+ void ProfileNetworkContextService::Shutdown() {
+   is_shutting_down_ = true;
++  alloy_block_events_.Observe({});
++  alloy_traffic_observer_.reset();
+ 

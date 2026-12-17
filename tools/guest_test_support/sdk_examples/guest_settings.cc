@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "include/alloy/alloy_capture.h"
+#include "include/alloy/alloy_guard.h"
 #include "include/alloy/alloy_guest_session.h"
 #include "include/alloy/alloy_input.h"
 #include "include/cef_api_hash.h"
@@ -19,6 +20,16 @@ int main() {
                                            false, "");
   if (!settings || settings->GetRequiredProtection() != "data-writes-denied") {
     std::fputs("Guest settings did not round-trip\n", stderr);
+    return 1;
+  }
+  const uint32_t denied = 1u << ALLOY_TRAFFIC_CLASS_WEB_RTC;
+  auto policy = AlloyCreateParentalPolicy(denied, {"Example.test"});
+  std::vector<CefString> hosts;
+  if (policy)
+    policy->GetDeniedHosts(hosts);
+  if (!policy || policy->GetDeniedClasses() != denied || hosts.size() != 1 ||
+      hosts[0] != "example.test") {
+    std::fputs("Guard policy did not round-trip\n", stderr);
     return 1;
   }
   std::printf("SDK_EXAMPLE_PASS %s\n", hash);

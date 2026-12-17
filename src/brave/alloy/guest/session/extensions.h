@@ -3,10 +3,13 @@
 #ifndef BRAVE_ALLOY_GUEST_SESSION_EXTENSIONS_H_
 #define BRAVE_ALLOY_GUEST_SESSION_EXTENSIONS_H_
 
+#include <array>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <map>
 #include <string>
+#include <vector>
 #include "brave/alloy/guest/providers.h"
 #include "brave/alloy/guest/stream/resource_lane.h"
 #include "brave/alloy/guest/stream/interaction.h"
@@ -59,6 +62,9 @@ inline constexpr char kCaptureRevokeOperation[] = "capture-revoke";
 inline bool IsViewScopedCall(Feature feature, std::string_view operation) {
   return feature == Feature::kCapture && !operation.empty();
 }
+inline bool IsSessionScopedCall(Feature feature) {
+  return feature == Feature::kGuard;
+}
 inline bool HasInteractionReceipt(Feature feature, std::string_view operation) {
   return (feature == Feature::kStream && (operation == "input" ||
       operation == kGuardedInputOperation)) ||
@@ -85,6 +91,57 @@ using ExtensionCall = std::function<bool(Feature, std::string, std::string,
 enum class ViewEnd { kClosed, kDisconnected };
 // The session's view-cancel reason ("closed", "cancelled", "failed").
 ViewEnd ViewEndForCancelReason(std::string_view reason);
+
+// Copied session-control values. These do not depend on the generated CEF
+// headers or on any browser/network service implementation types.
+struct GuardTrafficSettingState {
+  bool enabled = false;
+  bool managed = false;
+  bool user_modifiable = false;
+  bool operator==(const GuardTrafficSettingState&) const = default;
+};
+using GuardTrafficSettings = std::array<GuardTrafficSettingState, 4>;
+inline constexpr uint32_t kGuardUnknownTrafficClass = 9;
+inline constexpr uint32_t kGuardOtherBlockReason = 5;
+inline constexpr uint32_t kGuardDenyClassMask =
+    (1u << kGuardUnknownTrafficClass) - 1;
+inline constexpr char kGetGuardTraffic[] = "get-traffic";
+inline constexpr char kSetGuardTraffic[] = "set-traffic";
+inline constexpr char kSetGuardPolicy[] = "set-parental-policy";
+inline constexpr char kObserveGuardEvents[] = "observe-block-events";
+inline constexpr char kGuardBlockEvent[] = "block-event";
+inline constexpr char kConsumeGuardBlockEvent[] = "consume-block-event";
+
+struct GuardBlockEvent {
+  uint64_t subscription = 0;
+  uint64_t delivery = 0;
+  uint32_t traffic_class = 0;
+  uint32_t reason = 0;
+  std::string url_or_host;
+  std::string entry_point;
+  uint32_t dropped_before = 0;
+  uint64_t view_id = 0;
+  uint64_t document_id = 0;
+  bool operator==(const GuardBlockEvent&) const = default;
+};
+
+struct GuardParentalPolicy {
+  uint32_t denied_classes = 0;
+  std::vector<std::string> denied_hosts;
+  bool operator==(const GuardParentalPolicy&) const = default;
+};
+
+bool PackGuardTrafficSettings(const GuardTrafficSettings& settings,
+                              std::string* payload);
+bool UnpackGuardTrafficSettings(const std::string& payload,
+                                GuardTrafficSettings* settings);
+bool PackGuardBlockEvent(const GuardBlockEvent& event, std::string* payload);
+bool UnpackGuardBlockEvent(const std::string& payload, GuardBlockEvent* event);
+bool PackGuardParentalPolicy(const GuardParentalPolicy& policy,
+                             std::string* payload);
+bool UnpackGuardParentalPolicy(const std::string& payload,
+                               GuardParentalPolicy* policy);
+
 class ExtensionSink {
  public:
   virtual ~ExtensionSink() = default;

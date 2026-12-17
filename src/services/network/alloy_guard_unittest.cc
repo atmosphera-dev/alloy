@@ -267,6 +267,54 @@ TEST_F(AlloyGuardTest, ClearingObserverDiscardsPendingEventsAndDrops) {
   EXPECT_EQ(replacements.front().dropped_before, 0u);
 }
 
+TEST_F(AlloyGuardTest, SharedSourceCountsInFlightDeliveryAcrossContexts) {
+  auto first = base::MakeRefCounted<AlloyGuard>(AlloyGuard::RecordingMode::kForbidden);
+  auto second = base::MakeRefCounted<AlloyGuard>(AlloyGuard::RecordingMode::kForbidden);
+  auto source = base::MakeRefCounted<AlloyGuard::BlockEventSource>();
+  first->SetBlockEventSource(source);
+  second->SetBlockEventSource(source);
+  auto runner = base::MakeRefCounted<base::TestSimpleTaskRunner>();
+  std::vector<AlloyGuard::BlockEvent> events;
+  base::OnceClosure received;
+  source->SetObserver(runner, base::BindLambdaForTesting(
+      [&](AlloyGuard::BlockEvent event, base::OnceClosure consumed) {
+        EXPECT_FALSE(received);
+        events.push_back(std::move(event));
+        received = std::move(consumed);
+      }));
+
+  const int blocked = AlloyGuard::Hash("reporting");
+  EXPECT_FALSE(first->Decide(blocked, "blocked.example", "in-flight").allowed);
+  runner->RunUntilIdle();
+  ASSERT_EQ(events.size(), 1u);
+  EXPECT_EQ(events.front().dropped_before, 0u);
+  for (size_t index = 0; index < 65; ++index) {
+    auto& context = index % 2 ? first : second;
+    EXPECT_FALSE(context->Decide(blocked, "blocked.example",
+                                 std::to_string(index)).allowed);
+  }
+  runner->RunUntilIdle();
+  EXPECT_EQ(events.size(), 1u);
+  ASSERT_TRUE(received);
+  std::move(received).Run();
+  runner->RunUntilIdle();
+  ASSERT_EQ(events.size(), 2u);
+  EXPECT_EQ(events.back().dropped_before, 2u);
+  EXPECT_EQ(events.back().entry_point, "0");
+
+  source->SetObserver(runner, base::BindLambdaForTesting(
+      [&](AlloyGuard::BlockEvent event, base::OnceClosure consumed) {
+        events.push_back(std::move(event));
+        std::move(consumed).Run();
+      }));
+  std::move(received).Run();
+  EXPECT_FALSE(second->Decide(blocked, "blocked.example", "new-owner").allowed);
+  runner->RunUntilIdle();
+  ASSERT_EQ(events.size(), 3u);
+  EXPECT_EQ(events.back().entry_point, "new-owner");
+  EXPECT_EQ(events.back().dropped_before, 0u);
+}
+
 TEST_F(AlloyGuardTest, RealPreconnectLabelsAndTheirDnsFollowThePreconnectToggle) {
   auto guard = base::MakeRefCounted<AlloyGuard>();
   for (auto id : {"predictive_preconnect", "search_engine_preconnect", "network_hints_preconnect"}) {

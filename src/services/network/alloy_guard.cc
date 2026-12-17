@@ -12,6 +12,7 @@
 #include "base/functional/bind.h"
 #include "base/functional/callback.h"
 #include "base/location.h"
+#include "base/task/bind_post_task.h"
 #include "net/base/alloy_guard_policy.h"
 #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
 #if BUILDFLAG(ALLOY_ENABLE_GUARD_LOG)
@@ -35,7 +36,7 @@ class AlloyGuard::BlockEventObserverState
  public:
   BlockEventObserverState(
       scoped_refptr<base::SequencedTaskRunner> task_runner,
-      BlockEventObserver observer)
+      BlockEventSource::Observer observer)
       : task_runner_(std::move(task_runner)), observer_(std::move(observer)) {
     CHECK(task_runner_);
   }
@@ -64,7 +65,7 @@ class AlloyGuard::BlockEventObserverState
   void Clear() {
     // Release the callback outside the lock: its bound state may reenter.
     // Release the runner too, so a queued task cannot keep its own runner alive.
-    BlockEventObserver observer;
+    BlockEventSource::Observer observer;
     scoped_refptr<base::SequencedTaskRunner> task_runner;
     {
       base::AutoLock lock(lock_);
@@ -94,7 +95,8 @@ class AlloyGuard::BlockEventObserverState
   }
 
   void Deliver() {
-    BlockEventObserver observer;
+    BlockEventSource::Observer observer;
+    scoped_refptr<base::SequencedTaskRunner> task_runner;
     BlockEvent event;
     {
       base::AutoLock lock(lock_);
@@ -106,9 +108,17 @@ class AlloyGuard::BlockEventObserverState
       pending_.pop_front();
       event.dropped_before = std::exchange(dropped_since_last_delivery_, 0);
       observer = observer_;
+      task_runner = task_runner_;
       delivering_ = true;
     }
-    observer.Run(std::move(event));
+    observer.Run(std::move(event),
+                 base::BindPostTask(
+                     task_runner,
+                     base::BindOnce(&BlockEventObserverState::Acknowledge,
+                                    this)));
+  }
+
+  void Acknowledge() {
     {
       base::AutoLock lock(lock_);
       delivering_ = false;
@@ -123,24 +133,57 @@ class AlloyGuard::BlockEventObserverState
   static constexpr size_t kMaxInFlight = 64;
   base::Lock lock_;
   scoped_refptr<base::SequencedTaskRunner> task_runner_ GUARDED_BY(lock_);
-  BlockEventObserver observer_ GUARDED_BY(lock_);
+  BlockEventSource::Observer observer_ GUARDED_BY(lock_);
   base::circular_deque<BlockEvent> pending_ GUARDED_BY(lock_);
   uint32_t dropped_since_last_delivery_ GUARDED_BY(lock_) = 0;
   bool delivery_scheduled_ GUARDED_BY(lock_) = false;
   bool delivering_ GUARDED_BY(lock_) = false;
 };
 
+AlloyGuard::BlockEventSource::BlockEventSource() = default;
+AlloyGuard::BlockEventSource::~BlockEventSource() {
+  SetObserver(nullptr, {});
+}
+
+void AlloyGuard::BlockEventSource::SetObserver(
+    scoped_refptr<base::SequencedTaskRunner> task_runner,
+    Observer observer) {
+  scoped_refptr<BlockEventObserverState> replacement;
+  if (observer) {
+    replacement = base::MakeRefCounted<BlockEventObserverState>(
+        std::move(task_runner), std::move(observer));
+  }
+  scoped_refptr<BlockEventObserverState> previous;
+  {
+    base::AutoLock lock(lock_);
+    previous = std::exchange(observer_, std::move(replacement));
+  }
+  if (previous)
+    previous->Clear();
+}
+
+void AlloyGuard::BlockEventSource::Enqueue(const Decision& denial,
+                                         std::string_view endpoint,
+                                         std::string_view source) {
+  scoped_refptr<BlockEventObserverState> observer;
+  {
+    base::AutoLock lock(lock_);
+    observer = observer_;
+  }
+  if (observer)
+    observer->Enqueue(denial, endpoint, source);
+}
+
 AlloyGuard::AlloyGuard([[maybe_unused]] RecordingMode recording_mode)
+    : own_block_events_(base::MakeRefCounted<BlockEventSource>())
 #if BUILDFLAG(ALLOY_ENABLE_GUARD_LOG)
-    : recording_permitted_(recording_mode == RecordingMode::kPermitted),
+      , recording_permitted_(recording_mode == RecordingMode::kPermitted),
       log_runner_(base::ThreadPool::CreateSequencedTaskRunner(
           {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
            base::TaskShutdownBehavior::BLOCK_SHUTDOWN}))
 #endif
 {}
-AlloyGuard::~AlloyGuard() {
-  SetBlockEventObserver(nullptr, {});
-}
+AlloyGuard::~AlloyGuard() = default;
 
 #if BUILDFLAG(ALLOY_ENABLE_GUARD_LOG)
 void AlloyGuard::Configure(base::File log, Options options) {
@@ -162,18 +205,29 @@ void AlloyGuard::SetOptions(Options options) {
 void AlloyGuard::SetBlockEventObserver(
     scoped_refptr<base::SequencedTaskRunner> task_runner,
     BlockEventObserver observer) {
-  scoped_refptr<BlockEventObserverState> replacement;
-  if (observer) {
-    replacement = base::MakeRefCounted<BlockEventObserverState>(
-        std::move(task_runner), std::move(observer));
+  if (!observer) {
+    own_block_events_->SetObserver(nullptr, {});
+    SetBlockEventSource(nullptr);
+    return;
   }
-  scoped_refptr<BlockEventObserverState> previous;
+  own_block_events_->SetObserver(
+      std::move(task_runner),
+      base::BindRepeating(
+          [](const BlockEventObserver& deliver, BlockEvent event,
+             base::OnceClosure acknowledge) {
+            deliver.Run(std::move(event));
+            std::move(acknowledge).Run();
+          },
+          std::move(observer)));
+  SetBlockEventSource(own_block_events_);
+}
+
+void AlloyGuard::SetBlockEventSource(scoped_refptr<BlockEventSource> source) {
+  scoped_refptr<BlockEventSource> previous;
   {
     base::AutoLock lock(lock_);
-    previous = std::exchange(block_event_observer_, std::move(replacement));
+    previous = std::exchange(block_event_source_, std::move(source));
   }
-  if (previous)
-    previous->Clear();
 }
 
 bool AlloyGuard::SetParentalPolicy(ParentalPolicy policy) {
@@ -265,7 +319,7 @@ AlloyGuard::Decision AlloyGuard::Decide(int hash, std::string_view endpoint,
     result.traffic_class = net::IsAlloyPageDownloadOwner(owner_hash)
         ? TrafficClass::kPageDownload : origin.traffic_class;
   }
-  scoped_refptr<BlockEventObserverState> observer;
+  scoped_refptr<BlockEventSource> observer;
   {
     base::AutoLock lock(lock_);
     result.reason = BaselineDenial(result, hash, operation, owner_hash);
@@ -275,7 +329,7 @@ AlloyGuard::Decision AlloyGuard::Decide(int hash, std::string_view endpoint,
     }
     result.allowed = result.reason == BlockReason::kOther;
     if (!result.allowed)
-      observer = block_event_observer_;
+      observer = block_event_source_;
 #if BUILDFLAG(ALLOY_ENABLE_GUARD_LOG)
     if (!result.allowed && recording_permitted_ &&
         !base::alloy::IsNoDiskProcess()) {

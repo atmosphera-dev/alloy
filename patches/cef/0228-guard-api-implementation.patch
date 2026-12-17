@@ -1,0 +1,11 @@
+diff --git a/BUILD.gn b/BUILD.gn
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -1179,4 +1179,7 @@
+   }
+   deps += [ "//brave/alloy/site_records:capabilities" ]
++  sources += [ "libcef/browser/alloy/alloy_guard_impl.cc",
++               "libcef/browser/alloy/alloy_guard_impl.h" ]
++  deps += [ "//chrome/browser/net" ]
+   if (is_linux) {
+     deps += [ "//brave/alloy/guest:session", "//brave/alloy/guest/media",

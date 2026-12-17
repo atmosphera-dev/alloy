@@ -217,6 +217,32 @@ executable("alloy_browser_creation_consumer") {
   deps = [ "//cef:libcef", "//cef:libcef_dll_wrapper" ]
 }
 
+if (is_linux) {
+  executable("alloy_guard_boundary_unittests") {
+    testonly = true
+    sources = [ "guard_boundary_unittest.cc" ]
+    configs += [
+      "//cef:libcef_includes_config",
+      "//cef/libcef/features:config",
+    ]
+    deps = [
+      "//base/test:test_support",
+      "//cef:libcef",
+      "//cef:libcef_test_support",
+      "//chrome/browser:browser_process",
+      "//chrome/browser/policy",
+      "//components/policy/core/browser",
+      "//components/policy/core/common",
+      "//components/policy:generated",
+      "//content/public/browser",
+      "//net",
+      "//services/network/public/cpp",
+      "//services/network/public/mojom",
+      "//testing/gtest",
+    ]
+  }
+}
+
 executable("alloy_site_settings_consumer") {
   testonly = true
   use_libcxx_modules = false

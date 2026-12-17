@@ -6,6 +6,7 @@
 #include "include/cef_parser.h"
 #include "brave/alloy/guest/media/overlay_audio_gap.h"
 #include "brave/alloy/guest/media/reference_player.h"
+#include "brave/alloy/guest/media/reference_picture_admission.h"
 #include "brave/alloy/guest/media/reference_clipboard.h"
 #include "brave/alloy/guest/media/reference_commands.h"
 #include "brave/alloy/guest/media/reference_event_log.h"
@@ -178,7 +179,8 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
       std::lock_guard lock(mutex_); view_ = view; stream_ = stream; media_ = media;
     }
     bool audio = media && media->Start(this, 48000, CEF_CHANNEL_LAYOUT_STEREO, 480, 64, 1024 * 1024);
-    bool picture = stream && stream->Start(this, 16, 1920ULL * 1080 * 4 * 16);
+    constexpr auto picture_slots = alloy::reference::kReferencePicturePoolSlots;
+    bool picture = stream && stream->Start(this, picture_slots, 1920ULL * 1080 * 4 * picture_slots);
     Diagnostic("start-queued", ",\"audio\":" + std::string(audio ? "true" : "false") +
           ",\"picture\":" + (picture ? "true" : "false"));
     if (picture) stream->Configure(overlay_ ? 640 : 1920, overlay_ ? 480 : 1080, 1, 60);

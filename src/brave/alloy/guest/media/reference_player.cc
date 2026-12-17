@@ -241,8 +241,8 @@ class Player::State {
              (!wayland_window_ || display_frames_[1]->GetReferenceTimeUs() <= due)) {
         display_frames_.pop_front(); ++display_retired_pictures_;
       }
-      // These are the reference app's recorder credits, not an engine quota.
-      // The remaining negotiated slots keep presentation independent of a slow encoder.
+      // Reserve a FIFO position before asynchronous staging. Completed
+      // recorder slots hold snapshots, so encoder lag does not pin engine leases.
       auto slot = admission.record ? record_frames_.Reserve() : nullptr;
       if (receipt_ && !display_only_ && !interactive_)
         receipt_("recorder-admission", ",\"kind\":\"video\",\"sequence\":" +

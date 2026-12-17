@@ -4,22 +4,25 @@
 #define BRAVE_ALLOY_GUEST_MEDIA_REFERENCE_PICTURE_ADMISSION_H_
 
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <utility>
 
 namespace alloy::reference {
 
+// The reference consumer negotiates this many picture leases with the engine.
+inline constexpr uint32_t kReferencePicturePoolSlots = 16;
+
 // Called under the player lock. A recorder slot counts both pending readbacks
 // and CPU snapshots waiting for the encoder.
 class PictureAdmission {
  public:
   struct Decision { bool display, readback, record; };
-  // A burst of eight pictures may still be waiting when the next arrives.
-  // Both lanes need the headroom; either bound can independently drop it.
-  static constexpr size_t kRecorderCapacity = 9;
-  // Includes the current job. Encoder backlog holds CPU data only.
-  static constexpr size_t kReadbackCapacity = 9;
+  // Allow a full pool's worth of arrivals before either worker has run.
+  // Pending GPU jobs retain engine leases; ready recorder snapshots do not.
+  static constexpr size_t kRecorderCapacity = kReferencePicturePoolSlots;
+  static constexpr size_t kReadbackCapacity = kReferencePicturePoolSlots;
 
   Decision AdmitPicture(bool needs_readback) {
     // Presentation owns an independent lease. An overflow loses recorder

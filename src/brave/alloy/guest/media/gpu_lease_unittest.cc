@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/media/gpu_lease.h"
 #include "brave/alloy/guest/media/gpu_pool.h"
+#include "brave/alloy/guest/media/reference_readback_order.h"
 #include "brave/alloy/guest/media/reference_wayland.h"
 #include "cef/include/alloy/alloy_guest_session.h"
 #include "cef/include/cef_api_hash.h"
@@ -20,6 +21,22 @@
 #include "testing/gtest/include/gtest/gtest.h"
 namespace alloy::guest::media {
 namespace {
+TEST(GuestGpuLease, FourReadbackStagingSlotsRemainReservedThroughFifoCompletion) {
+  alloy::reference::ReadbackSlots slots;
+  for (size_t i = 0; i < 4; ++i) {
+    ASSERT_EQ(i, slots.Reserve());
+  }
+  EXPECT_EQ(4u, slots.InFlight());
+  EXPECT_FALSE(slots.Reserve());
+  EXPECT_EQ(0u, slots.ReleaseOldest());
+  EXPECT_EQ(0u, slots.Reserve());
+  for (size_t i = 1; i < 4; ++i) {
+    EXPECT_EQ(i, slots.ReleaseOldest());
+  }
+  EXPECT_EQ(0u, slots.ReleaseOldest());
+  EXPECT_FALSE(slots.ReleaseOldest());
+}
+
 TEST(GuestGpuLease, RefusedClickDoesNotAdvanceMarkerOrdinal) {
   alloy::reference::InteractiveClickReceipts receipts;
   // Click 1 was queued, then refused: there is no accepted receipt.

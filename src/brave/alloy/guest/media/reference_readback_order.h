@@ -26,7 +26,7 @@ inline std::optional<ReadbackLayout> CachedReadbackLayout(int width, int height,
 // Taking a job for completion does not release its staging slot.
 class ReadbackSlots {
  public:
-  static constexpr size_t kCapacity = 2;
+  static constexpr size_t kCapacity = 4;
   bool CanReserve() const { return in_flight_ < kCapacity; }
   size_t InFlight() const { return in_flight_; }
   std::optional<size_t> Reserve() {

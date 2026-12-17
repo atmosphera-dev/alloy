@@ -143,6 +143,32 @@
  }
  
  bool SpellcheckService::IsSpellcheckEnabled() const {
+--- a/chrome/browser/spellchecker/spellcheck_factory.h
++++ b/chrome/browser/spellchecker/spellcheck_factory.h
+@@ -19,6 +19,7 @@
+  public:
+   // Returns the spell check host. This will create the SpellcheckService
+   // if it does not already exist. This can return NULL.
+   static SpellcheckService* GetForContext(content::BrowserContext* context);
++  static SpellcheckService* GetIfExists(content::BrowserContext* context);
+
+   static SpellcheckServiceFactory* GetInstance();
+--- a/chrome/browser/spellchecker/spellcheck_factory.cc
++++ b/chrome/browser/spellchecker/spellcheck_factory.cc
+@@ -22,6 +22,13 @@
+       GetInstance()->GetServiceForBrowserContext(context, true));
+ }
+
++// static
++SpellcheckService* SpellcheckServiceFactory::GetIfExists(
++    content::BrowserContext* context) {
++  return static_cast<SpellcheckService*>(
++      GetInstance()->GetServiceForBrowserContext(context, false));
++}
++
+ // static
+ SpellcheckServiceFactory* SpellcheckServiceFactory::GetInstance() {
+   static base::NoDestructor<SpellcheckServiceFactory> instance;
 --- a/chrome/browser/spellchecker/BUILD.gn
 +++ b/chrome/browser/spellchecker/BUILD.gn
 @@ -33,6 +33,7 @@

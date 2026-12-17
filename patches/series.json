@@ -1442,6 +1442,16 @@
       "patch": "cef/0226-status-internals.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0229-status-api-types.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0230-status-api-implementation.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

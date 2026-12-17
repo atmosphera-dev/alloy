@@ -1,0 +1,82 @@
+diff --git a/include/internal/cef_types.h b/include/internal/cef_types.h
+--- a/include/internal/cef_types.h
++++ b/include/internal/cef_types.h
+@@ -4452,4 +4452,78 @@
+ } alloy_traffic_setting_t;
+ 
++///
++/// EXPERIMENTAL: Provider of bundled protection or language data.
++///
++typedef enum {
++  ALLOY_DATA_PROVIDER_ADBLOCK_DEFAULT_RESOURCES,
++  ALLOY_DATA_PROVIDER_ADBLOCK_FILTER_CATALOG,
++  ALLOY_DATA_PROVIDER_ADBLOCK_FILTERS,
++  ALLOY_DATA_PROVIDER_LOCAL_DATA_FILES,
++  ALLOY_DATA_PROVIDER_SPELLCHECK_DICTIONARY,
++} alloy_data_provider_t;
++
++///
++/// EXPERIMENTAL: Native bundled-data readiness.
++///
++typedef enum {
++  ALLOY_DATA_NOT_CONFIGURED,
++  ALLOY_DATA_DIRECTORY_INVALID,
++  ALLOY_DATA_LOADING,
++  ALLOY_DATA_READY,
++  ALLOY_DATA_FAILED,
++} alloy_data_readiness_state_t;
++
++///
++/// EXPERIMENTAL: Engine-wide capabilities.
++///
++typedef enum {
++  ALLOY_CAPABILITY_GUEST_MODE,
++  ALLOY_CAPABILITY_GUEST_GPU_FRAMES,
++  ALLOY_CAPABILITY_CAPTURE_PROVIDERS,
++  ALLOY_CAPABILITY_ENCRYPTED_PROFILES,
++  ALLOY_CAPABILITY_ADBLOCK_SHIELD,
++  ALLOY_CAPABILITY_SPELLCHECK,
++  ALLOY_CAPABILITY_DEVTOOLS_PROTOCOL,
++} alloy_capability_t;
++
++///
++/// EXPERIMENTAL: Engine-wide capability availability.
++///
++typedef enum {
++  ALLOY_CAPABILITY_AVAILABLE,
++  ALLOY_CAPABILITY_COMPILED_OUT,
++  ALLOY_CAPABILITY_UNSUPPORTED_COMPOSITION,
++  ALLOY_CAPABILITY_UNAVAILABLE_ENVIRONMENT,
++  ALLOY_CAPABILITY_DATA_NOT_READY,
++} alloy_capability_state_t;
++
++/// EXPERIMENTAL: Effective ad blocking mode.
++typedef enum {
++  ALLOY_ADBLOCK_AGGRESSIVE,
++  ALLOY_ADBLOCK_STANDARD,
++  ALLOY_ADBLOCK_ALLOW,
++} alloy_adblock_mode_t;
++
++/// EXPERIMENTAL: Effective fingerprint protection mode.
++typedef enum {
++  ALLOY_FINGERPRINT_STRICT,
++  ALLOY_FINGERPRINT_STANDARD,
++  ALLOY_FINGERPRINT_ALLOW,
++} alloy_fingerprint_mode_t;
++
++/// EXPERIMENTAL: Effective unpartitioned cookie access.
++typedef enum {
++  ALLOY_COOKIE_ALLOW,
++  ALLOY_COOKIE_BLOCK_THIRD_PARTY,
++  ALLOY_COOKIE_BLOCK,
++} alloy_cookie_blocking_t;
++
++/// EXPERIMENTAL: Attached isolation scope (NONE if no owner is attached).
++typedef enum {
++  ALLOY_EMBEDDED_SCOPE_NONE,
++  ALLOY_EMBEDDED_SCOPE_PER_OUTER_SITE,
++  ALLOY_EMBEDDED_SCOPE_PER_TAB,
++} alloy_status_embedded_scope_t;
++
+ #endif
+ 

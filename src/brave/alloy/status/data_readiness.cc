@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "base/check.h"
+#include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/no_destructor.h"
 
@@ -130,6 +131,13 @@ void DataReadiness::AddObserver(Observer* observer) {
 
 void DataReadiness::RemoveObserver(Observer* observer) {
   observers_->RemoveObserver(observer);
+}
+
+base::ScopedClosureRunner DataReadiness::Subscribe(Observer* observer) {
+  AddObserver(observer);
+  return base::ScopedClosureRunner(base::BindOnce(
+      base::IgnoreResult(&ObserverList::RemoveObserver), observers_,
+      base::Unretained(observer)));
 }
 
 void DataReadiness::Notify(DataProvider provider,

@@ -67,3 +67,22 @@ test("alloy_status_unittests") {
     "//testing/gtest",
   ]
 }
+
+if (is_linux) {
+  executable("alloy_status_boundary_unittests") {
+    testonly = true
+    sources = [ "status_boundary_unittest.cc" ]
+    configs += [
+      "//cef:libcef_includes_config",
+      "//cef/libcef/features:config",
+    ]
+    deps = [
+      "//base/test:test_support",
+      "//brave/alloy:data_paths",
+      "//cef:libcef",
+      "//cef:libcef_test_support",
+      "//content/public/browser",
+      "//testing/gtest",
+    ]
+  }
+}

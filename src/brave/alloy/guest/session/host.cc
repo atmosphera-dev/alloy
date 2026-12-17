@@ -65,6 +65,7 @@
 #include "cef/libcef/browser/browser_host_base.h"
 #include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
 #include "cef/libcef/browser/alloy/alloy_guard_impl.h"
+#include "cef/libcef/browser/alloy/alloy_status_impl.h"
 #include "cef/libcef/common/api_version_util.h"
 #include "cef/libcef/common/net/url_util.h"
 #include "content/browser/alloy_camera_capture.h"
@@ -82,6 +83,7 @@
 #include "net/http/http_response_headers.h"
 #include "net/base/net_errors.h"
 #include "url/gurl.h"
+#include "url/origin.h"
 #include "url/url_constants.h"
 
 namespace alloy::guest {
@@ -538,6 +540,28 @@ class NativeView final : public CefClient,
           attempt->Finish(status);
         }, attempt));
   }
+  bool ReadProtection(const std::string& origin, std::string* response) {
+    if (closing_ || !browser_ || origin.find('\0') != std::string::npos)
+      return false;
+    const auto principal = url::Origin::Create(GURL(origin));
+    if (principal.opaque() || !principal.GetURL().SchemeIsHTTPOrHTTPS())
+      return false;
+    auto* main = web_contents() ? web_contents()->GetPrimaryMainFrame() : nullptr;
+    const bool current = main && main->GetLastCommittedOrigin() == principal;
+    auto protection = AlloyGetEffectiveProtection(
+        browser_->GetHost()->GetRequestContext(), principal.Serialize(),
+        current ? browser_ : nullptr, nullptr);
+    return protection && PackStatusProtection({
+        protection->IsShieldsEnabled(),
+        static_cast<uint8_t>(protection->GetAdblockMode()),
+        static_cast<uint8_t>(protection->GetFingerprintMode()),
+        protection->IsNoscriptEnabled(),
+        static_cast<uint8_t>(protection->GetCookieBlocking()),
+        protection->IsAdblockDataReady(), protection->HasActiveCustomFilters(),
+        static_cast<uint8_t>(protection->GetEmbeddedStateScope()),
+    }, response);
+  }
+
   void Close(bool force = false) {
     if (closing_)
       return;
@@ -1115,6 +1139,66 @@ class GuardHost {
   base::WeakPtrFactory<GuardHost> weak_factory_{this};
 };
 
+class StatusHost {
+ public:
+  StatusHost(const CefRefPtr<CefRequestContext>& context, Emit emit)
+      : context_(context), emit_(std::move(emit)) {}
+
+  void Call(const std::string& operation, const std::string& payload,
+            ProviderReply reply) {
+    std::string response;
+    const bool ok = Dispatch(operation, payload, &response);
+    reply(ok ? ProviderResult::kOk : ProviderResult::kFailed,
+          std::move(response));
+  }
+
+  void Clear() {
+    weak_factory_.InvalidateWeakPtrs();
+    if (subscribed_)
+      status::ObserveReadiness(context_, {});
+    subscribed_ = false;
+  }
+
+ private:
+  bool Dispatch(const std::string& operation, const std::string& payload,
+                std::string* response) {
+    if (operation == kGetStatusReadiness) {
+      auto data = payload.empty() ? status::ReadReadiness(context_) : std::nullopt;
+      return data && PackStatusReadiness(0, *data, response);
+    }
+    if (operation != kObserveStatusReadiness)
+      return false;
+    uint64_t subscription = 0;
+    if (!ParseUnsigned(payload, &subscription) ||
+        (subscription && subscription <= last_subscription_))
+      return false;
+    Clear();
+    if (!subscription)
+      return true;
+    last_subscription_ = subscription;
+    subscribed_ = status::ObserveReadiness(
+        context_, base::BindRepeating(&StatusHost::OnChanged,
+                                       weak_factory_.GetWeakPtr(), subscription));
+    return subscribed_;
+  }
+
+  void OnChanged(uint64_t subscription, status::DataReadinessSnapshot data) {
+    std::string body;
+    std::string payload;
+    if (PackStatusReadiness(subscription, data, &body) &&
+        PackExtension({Feature::kStatus, 0, kStatusReadinessChanged,
+                       std::move(body)}, &payload)) {
+      emit_({Message::kExtensionEvent, {}, 0, {}, std::move(payload)});
+    }
+  }
+
+  const CefRefPtr<CefRequestContext>& context_;
+  const Emit emit_;
+  bool subscribed_ = false;
+  uint64_t last_subscription_ = 0;
+  base::WeakPtrFactory<StatusHost> weak_factory_{this};
+};
+
 class ContextReady final : public CefRequestContextHandler {
  public:
   explicit ContextReady(std::shared_ptr<bool> ready) : ready_(std::move(ready)) {}
@@ -1364,6 +1448,22 @@ int RunBrowser(const CefMainArgs& args) {
                const std::string& payload, ProviderReply reply) {
         guard_host.Call(owner, operation, payload, std::move(reply));
       }});
+  StatusHost status_host(context, emit);
+  providers.Install(Feature::kStatus, Provider{
+      [&status_host, &views](const Owner& owner, const std::string& operation,
+                             const std::string& payload, ProviderReply reply) {
+        if (IsSessionScopedCall(Feature::kStatus, operation)) {
+          status_host.Call(operation, payload, std::move(reply));
+          return;
+        }
+        std::string response;
+        const auto view = views.find(owner.view);
+        const bool ok = operation == kGetStatusProtection &&
+                        view != views.end() &&
+                        view->second->ReadProtection(payload, &response);
+        reply(ok ? ProviderResult::kOk : ProviderResult::kFailed,
+              std::move(response));
+      }});
   Envelope prepared;
   prepared.message = Message::kPrepared;
   std::string active_limits;
@@ -1522,6 +1622,7 @@ int RunBrowser(const CefMainArgs& args) {
       content::MediaInternals::GetInstance()->SetAlloyGuestMediaObserver({});
 #endif
     guard_host.Clear();
+    status_host.Clear();
     providers.Close();
     popups->Close();
     session.BeginClose();

@@ -55,6 +55,28 @@ CookieBlocking ReadCookieBlocking(
 
 }  // namespace
 
+bool HasExplicitAdblockOwner(content::BrowserContext& context) {
+  return site_records::RequestContextPolicy::Get(context) ||
+         site_records::NativeProfileConfiguration::Get(context);
+}
+
+DataReadinessSnapshot ReadAdblockReadiness(content::BrowserContext& context) {
+  auto data = ProcessDataReadiness().GetSnapshot();
+  if (HasExplicitAdblockOwner(context)) {
+    constexpr auto filters = DataProvider::kAdblockFilters;
+    auto* adblock = brave_shields::ExistingAdBlockServiceForContext(context);
+    auto& entry = data.providers[static_cast<std::size_t>(filters)];
+    // Unavailable owners have no accepted filter generation. Preserve
+    // directory failures, which apply to every owner in this process.
+    if (adblock) {
+      entry = adblock->BundledFiltersReadiness().GetSnapshot().Get(filters);
+    } else if (entry.state != DataState::kDirectoryInvalid) {
+      entry = {};
+    }
+  }
+  return data;
+}
+
 std::optional<EffectiveProtection> QueryEffectiveProtection(
     content::BrowserContext& context,
     const GURL& origin,
@@ -90,17 +112,11 @@ std::optional<EffectiveProtection> QueryEffectiveProtection(
     return std::nullopt;
   }
 
-  auto data = ProcessDataReadiness().GetSnapshot();
   auto* adblock = brave_shields::ExistingAdBlockServiceForContext(context);
-  if (site_records::RequestContextPolicy::Get(context) || configuration) {
-    constexpr auto filters = DataProvider::kAdblockFilters;
-    data.providers[static_cast<std::size_t>(filters)] =
-        adblock ? adblock->BundledFiltersReadiness().GetSnapshot().Get(filters)
-                : ProviderReadiness();
-  }
   return ReadProtectionSettings(
       *shields, shields_origin.GetURL(),
-      ReadCookieBlocking(*cookies, principal, document), data,
+      ReadCookieBlocking(*cookies, principal, document),
+      ReadAdblockReadiness(context),
       adblock && adblock->HasActiveCustomFilters(),
       content::GetAttachedAlloyEmbeddedStateScope(context));
 }

@@ -38,6 +38,12 @@ struct EffectiveProtection {
   std::optional<site_records::EmbeddedStateScope> embedded_state_scope;
 };
 
+// Read the process registry and replace its filter result for explicit
+// contexts with evidence from their own existing AdBlock service.
+DataReadinessSnapshot ReadAdblockReadiness(content::BrowserContext& context);
+
+bool HasExplicitAdblockOwner(content::BrowserContext& context);
+
 EffectiveProtection ReadProtectionSettings(
     brave_shields::BraveShieldsSettingsService& shields,
     const GURL& origin,

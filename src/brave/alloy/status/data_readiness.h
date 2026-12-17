@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 
+#include "base/functional/callback_helpers.h"
 #include "base/memory/scoped_refptr.h"
 #include "base/observer_list_threadsafe.h"
 #include "base/synchronization/lock.h"
@@ -89,6 +90,9 @@ class DataReadiness {
   // and pending notifications are dropped after removal.
   void AddObserver(Observer* observer);
   void RemoveObserver(Observer* observer);
+  // The returned removal keeps the notification list, not the provider, alive.
+  // Destroy it on the registration sequence before destroying |observer|.
+  base::ScopedClosureRunner Subscribe(Observer* observer);
 
  private:
   using ObserverList = base::ObserverListThreadSafe<

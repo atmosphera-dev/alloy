@@ -23,6 +23,16 @@ constexpr int AlloyAnnotationHash(std::string_view id) {
   return hash;
 }
 
+constexpr bool IsAlloyAppDownloadOwner(int hash) {
+  return hash == AlloyAnnotationHash("alloy_app_download");
+}
+
+constexpr bool IsAlloyAppPurposeAnnotation(int hash) {
+  return hash == AlloyAnnotationHash("alloy_app_adblock_subscription") ||
+         hash == AlloyAnnotationHash("alloy_app_embedder_asset") ||
+         IsAlloyAppDownloadOwner(hash);
+}
+
 // These labels describe continuations, never permission on their own.
 constexpr bool IsAlloyDownloadContinuation(int hash) {
   return hash == AlloyAnnotationHash("download_manager_resume") ||
@@ -96,6 +106,9 @@ constexpr AlloyTrafficClass ClassifyAlloyAnnotation(int hash) {
       hash == AlloyAnnotationHash("search_engine_preconnect") ||
       hash == AlloyAnnotationHash("network_hints_preconnect")) {
     return C::kOnBehalfOfPage;
+  }
+  if (IsAlloyAppPurposeAnnotation(hash)) {
+    return C::kBrowserService;
   }
   return C::kBrowserService;
 }

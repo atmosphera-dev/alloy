@@ -1,0 +1,58 @@
+diff --git a/components/download/internal/common/resource_downloader.cc b/components/download/internal/common/resource_downloader.cc
+--- a/components/download/internal/common/resource_downloader.cc
++++ b/components/download/internal/common/resource_downloader.cc
+@@ -15,6 +15,7 @@
+ #include "components/download/public/common/url_loader_factory_provider.h"
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+ #include "mojo/public/cpp/bindings/remote.h"
++#include "net/base/alloy_app_network_policy.h"
+ #include "net/base/alloy_traffic_class.h"
+ #include "services/device/public/mojom/wake_lock_provider.mojom.h"
+ #include "services/network/public/cpp/record_ontransfersizeupdate_utils.h"
+@@ -298,4 +299,7 @@
+ bool ResourceDownloader::CanRequestURL(const GURL& url) {
++  if (net::IsAlloyAppDownloadOwner(alloy_download_owner_) &&
++      !net::IsAlloyAppHttpUrl(url))
++    return false;
+   return url_security_policy_
+              ? url_security_policy_.Run(render_process_id_, url)
+              : true;
+diff --git a/services/network/cors/cors_url_loader_factory.cc b/services/network/cors/cors_url_loader_factory.cc
+--- a/services/network/cors/cors_url_loader_factory.cc
++++ b/services/network/cors/cors_url_loader_factory.cc
+@@ -461,8 +461,9 @@
+   if (!context_->alloy_guard()
+-           .DecideRequest(
++           .DecideRequestFromFactory(
+                traffic_annotation.unique_id_hash_code,
+                resource_request.url.spec(),
+                "URLLoaderFactory.CreateLoaderAndStart",
++               is_trusted_,
+                resource_request.trusted_params
+                    ? resource_request.trusted_params->AlloyOriginatingOwner(
+                          traffic_annotation.unique_id_hash_code, is_trusted_)
+@@ -494,8 +495,9 @@
+   if (!context_->alloy_guard()
+-           .DecideRequest(
++           .DecideRequestFromFactory(
+                traffic_annotation.unique_id_hash_code,
+                resource_request.url.spec(),
+                "URLLoaderFactory.CreateLoaderAndStart",
++               is_trusted_,
+                resource_request.trusted_params
+                    ? resource_request.trusted_params->AlloyOriginatingOwner(
+                          traffic_annotation.unique_id_hash_code, is_trusted_)
+diff --git a/services/network/url_loader_factory.cc b/services/network/url_loader_factory.cc
+--- a/services/network/url_loader_factory.cc
++++ b/services/network/url_loader_factory.cc
+@@ -219,8 +219,9 @@
+   if (!context_->alloy_guard()
+-           .DecideRequest(
++           .DecideRequestFromFactory(
+                traffic_annotation.unique_id_hash_code,
+                resource_request.url.spec(),
+                "URLLoaderFactory.CreateLoaderAndStart",
++               params_->is_trusted,
+                resource_request.trusted_params
+                    ? resource_request.trusted_params->AlloyOriginatingOwner(
+                          traffic_annotation.unique_id_hash_code,

@@ -41,7 +41,7 @@ class AlloyGuard : public base::RefCountedThreadSafe<AlloyGuard> {
   };
   enum class Operation {
     kRequest, kStandaloneDns, kPreconnect, kOwnedDns, kDownloadContinuation,
-    kWorkerScript
+    kWorkerScript, kUntrustedAppRequest
   };
   struct Options {
     bool favicons = true;
@@ -100,6 +100,13 @@ class AlloyGuard : public base::RefCountedThreadSafe<AlloyGuard> {
   Decision DecideRequest(int annotation_hash, std::string_view endpoint,
                          std::string_view source,
                          int owner_annotation_hash = 0);
+  // A renderer can supply the transport annotation. Only a browser-owned
+  // factory can originate a reviewed app-purpose request.
+  Decision DecideRequestFromFactory(int annotation_hash,
+                                    std::string_view endpoint,
+                                    std::string_view source,
+                                    bool trusted_factory,
+                                    int owner_annotation_hash);
 
   static constexpr int Hash(std::string_view id) {
     return net::AlloyAnnotationHash(id);

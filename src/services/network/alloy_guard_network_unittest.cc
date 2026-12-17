@@ -41,6 +41,7 @@
 #include "services/network/public/mojom/clear_data_filter.mojom.h"
 #include "services/network/public/mojom/mdns_responder.mojom.h"
 #include "services/network/public/cpp/resource_request.h"
+#include "services/network/public/cpp/simple_url_loader.h"
 #include "services/network/public/mojom/trust_tokens.mojom.h"
 #include "services/network/sct_auditing/sct_auditing_handler.h"
 #include "services/network/socket_factory.h"
@@ -362,7 +363,7 @@ TEST_F(AlloyGuardNetworkTest, NativeMdnsCannotAllocateOrJoinMulticastSockets) {
   EXPECT_FALSE(net::CreateAndBindMDnsSocket(net::ADDRESS_FAMILY_IPV6, 0, nullptr));
 }
 
-TEST_F(AlloyGuardNetworkTest, DownloadContinuationsReachOnlyTheirPageOwnedConsumer) {
+TEST_F(AlloyGuardNetworkTest, DownloadContinuationsReachOnlyTheirOwnedConsumer) {
   auto notifier = net::NetworkChangeNotifier::CreateMockIfNeeded();
   auto service = NetworkService::CreateForTesting();
   base::ScopedTempDir dir;
@@ -378,22 +379,32 @@ TEST_F(AlloyGuardNetworkTest, DownloadContinuationsReachOnlyTheirPageOwnedConsum
   auto context = NetworkContext::CreateForTesting(service.get(),
       remote.BindNewPipeAndPassReceiver(), std::move(params), {});
   std::atomic<int> received = 0;
+  std::atomic<int> ranges_received = 0;
   net::EmbeddedTestServer server;
   server.RegisterRequestHandler(base::BindRepeating(
-      [](std::atomic<int>* received, const net::test_server::HttpRequest& request)
+      [](std::atomic<int>* received, std::atomic<int>* ranges_received,
+         const net::test_server::HttpRequest& request)
           -> std::unique_ptr<net::test_server::HttpResponse> {
         ++*received;
         auto response = std::make_unique<net::test_server::BasicHttpResponse>();
-        response->set_code(net::HTTP_OK);
-        response->set_content("download-continuation-consumer");
+        const auto range = request.headers.find("Range");
+        if (range != request.headers.end() && range->second == "bytes=8-") {
+          ++*ranges_received;
+          response->set_code(net::HTTP_PARTIAL_CONTENT);
+          response->AddCustomHeader("Content-Range", "bytes 8-11/12");
+          response->set_content("tail");
+        } else {
+          response->set_code(net::HTTP_BAD_REQUEST);
+        }
         response->set_content_type("application/octet-stream");
         return response;
-      }, &received));
+      }, &received, &ranges_received));
   ASSERT_TRUE(server.Start());
   int allowed_count = 0;
   int denied_count = 0;
   for (auto continuation : {"download_manager_resume", "parallel_download_job"}) {
     for (auto owner : {"renderer_initiated_download", "navigation_url_loader",
+                       "alloy_app_download", "alloy_app_embedder_asset",
                        "missing", "reporting", "blink_resource_loader",
                        "download_manager_resume", "unknown_download_owner"}) {
       net::TestDelegate consumer;
@@ -401,11 +412,15 @@ TEST_F(AlloyGuardNetworkTest, DownloadContinuationsReachOnlyTheirPageOwnedConsum
           server.GetURL("/file"), net::DEFAULT_PRIORITY, &consumer,
           static_cast<net::NetworkTrafficAnnotationTag>(Tag(continuation)),
           net::handles::kInvalidNetworkHandle, false, std::nullopt, Tag(owner));
+      request->SetExtraRequestHeaderByName("Range", "bytes=8-", true);
       request->Start();
       consumer.RunUntilComplete();
-      if (net::IsAlloyPageDownloadOwner(AlloyGuard::Hash(owner))) {
+      if (std::string_view(owner) == "renderer_initiated_download" ||
+          std::string_view(owner) == "navigation_url_loader" ||
+          std::string_view(owner) == "alloy_app_download") {
         EXPECT_EQ(consumer.request_status(), net::OK);
-        EXPECT_EQ(consumer.data_received(), "download-continuation-consumer");
+        EXPECT_EQ(request->GetResponseCode(), net::HTTP_PARTIAL_CONTENT);
+        EXPECT_EQ(consumer.data_received(), "tail");
         ++allowed_count;
       } else {
         EXPECT_EQ(consumer.request_status(), net::ERR_NETWORK_ACCESS_DENIED);
@@ -414,9 +429,10 @@ TEST_F(AlloyGuardNetworkTest, DownloadContinuationsReachOnlyTheirPageOwnedConsum
       }
     }
   }
-  EXPECT_EQ(allowed_count, 4);
-  EXPECT_EQ(denied_count, 10);
+  EXPECT_EQ(allowed_count, 6);
+  EXPECT_EQ(denied_count, 12);
   EXPECT_EQ(received.load(), allowed_count);
+  EXPECT_EQ(ranges_received.load(), allowed_count);
   tasks_.RunUntilIdle();
 #if BUILDFLAG(ALLOY_ENABLE_GUARD_LOG)
   std::string log;
@@ -436,6 +452,102 @@ TEST_F(AlloyGuardNetworkTest, DownloadContinuationsReachOnlyTheirPageOwnedConsum
 #endif
   context.reset();
   tasks_.RunUntilIdle();
+}
+
+TEST_F(AlloyGuardNetworkTest, ReviewedAppRequestsUseTheLiveFactoryPolicy) {
+  using Reason = AlloyGuard::BlockReason;
+  auto notifier = net::NetworkChangeNotifier::CreateMockIfNeeded();
+  auto service = NetworkService::CreateForTesting();
+  base::ScopedTempDir dir;
+  ASSERT_TRUE(dir.CreateUniqueTempDir());
+  const auto log = dir.GetPath().AppendASCII("alloy-guard.log");
+  auto params = CreateNetworkContextParamsForTesting();
+  params->cert_verifier_params =
+      FakeTestCertVerifierParamsFactory::GetCertVerifierParams();
+#if BUILDFLAG(ALLOY_ENABLE_GUARD_LOG)
+  params->alloy_guard_log =
+      base::File(log, base::File::FLAG_CREATE_ALWAYS | base::File::FLAG_APPEND);
+#endif
+  std::vector<AlloyGuard::BlockEvent> events;
+  mojo::Remote<mojom::NetworkContext> remote;
+  auto context = NetworkContext::CreateForTesting(
+      service.get(), remote.BindNewPipeAndPassReceiver(), std::move(params), {});
+  context->alloy_guard().SetBlockEventObserver(
+      base::SequencedTaskRunner::GetCurrentDefault(),
+      base::BindRepeating(
+          [](std::vector<AlloyGuard::BlockEvent>* events,
+             AlloyGuard::BlockEvent event) { events->push_back(std::move(event)); },
+          &events));
+
+  std::atomic<int> reached = 0;
+  GURL redirected;
+  net::EmbeddedTestServer server;
+  server.RegisterRequestHandler(base::BindRepeating(
+      [](std::atomic<int>* reached, const GURL* redirected,
+         const net::test_server::HttpRequest& request)
+          -> std::unique_ptr<net::test_server::HttpResponse> {
+        ++*reached;
+        auto response = std::make_unique<net::test_server::BasicHttpResponse>();
+        if (request.relative_url == "/redirect") {
+          response->set_code(net::HTTP_FOUND);
+          response->AddCustomHeader("Location", redirected->spec());
+        } else {
+          response->set_code(net::HTTP_OK);
+          response->set_content_type("text/plain");
+          response->set_content("reviewed-app-consumer");
+        }
+        return response;
+      }, &reached, &redirected));
+  ASSERT_TRUE(server.InitializeAndListen());
+  redirected = server.GetURL("localhost", "/blocked");
+  server.StartAcceptingConnections();
+
+  const auto load = [&](bool trusted, const GURL& url) {
+    auto factory_params = mojom::URLLoaderFactoryParams::New();
+    factory_params->process_id = OriginatingProcessId::browser();
+    factory_params->is_trusted = trusted;
+    factory_params->is_orb_enabled = false;
+    factory_params->isolation_info =
+        net::IsolationInfo::CreateForInternalRequest(url::Origin::Create(url));
+    mojo::Remote<mojom::URLLoaderFactory> factory;
+    remote->CreateURLLoaderFactory(factory.BindNewPipeAndPassReceiver(),
+                                   std::move(factory_params));
+    auto request = std::make_unique<ResourceRequest>();
+    request->url = url;
+    request->credentials_mode = mojom::CredentialsMode::kOmit;
+    auto loader = SimpleURLLoader::Create(
+        std::move(request), static_cast<net::NetworkTrafficAnnotationTag>(
+                                Tag("alloy_app_embedder_asset")));
+    base::test::TestFuture<std::optional<std::string>> body;
+    loader->DownloadToString(factory.get(), body.GetCallback(), 1024);
+    auto bytes = body.Take();
+    return std::pair(std::move(bytes), loader->NetError());
+  };
+
+  const auto url = server.GetURL("/asset");
+  const auto [body, status] = load(true, url);
+  EXPECT_EQ(status, net::OK);
+  EXPECT_EQ(body, "reviewed-app-consumer");
+  EXPECT_EQ(reached.load(), 1);
+  EXPECT_EQ(load(false, url).second, net::ERR_NETWORK_ACCESS_DENIED);
+  ASSERT_TRUE(context->alloy_guard().SetParentalPolicy(
+      {AlloyGuard::ClassBit(AlloyGuard::TrafficClass::kBrowserService), {}}));
+  EXPECT_EQ(load(true, url).second, net::ERR_NETWORK_ACCESS_DENIED);
+  ASSERT_TRUE(context->alloy_guard().SetParentalPolicy({0, {"localhost"}}));
+  EXPECT_EQ(load(true, server.GetURL("/redirect")).second,
+            net::ERR_NETWORK_ACCESS_DENIED);
+  EXPECT_EQ(reached.load(), 2);
+
+  tasks_.RunUntilIdle();
+  ASSERT_EQ(events.size(), 3u);
+  EXPECT_EQ(events[0].reason, Reason::kBypassClosed);
+  EXPECT_EQ(events[1].reason, Reason::kParentalPolicyDenied);
+  EXPECT_EQ(events[2].reason, Reason::kParentalPolicyDenied);
+  EXPECT_EQ(events[2].url_or_host, redirected.spec());
+  context->alloy_guard().SetBlockEventObserver(nullptr, {});
+#if !BUILDFLAG(ALLOY_ENABLE_GUARD_LOG)
+  EXPECT_FALSE(base::PathExists(log));
+#endif
 }
 
 TEST_F(AlloyGuardNetworkTest, NativeRequestsAndReportingCannotBypassFactories) {

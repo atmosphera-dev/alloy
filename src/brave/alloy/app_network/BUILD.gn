@@ -1,0 +1,51 @@
+# SPDX-FileCopyrightText: 2026 Alex Indigo
+# SPDX-License-Identifier: LGPL-3.0-or-later
+import("//testing/test.gni")
+
+source_set("app_network") {
+  sources = [
+    "app_download.cc",
+    "app_download.h",
+    "app_request.cc",
+    "app_request.h",
+  ]
+  public_deps = [
+    "//base",
+    "//net",
+    "//services/network/public/cpp",
+    "//url",
+  ]
+  deps = [
+    "//components/download/public/common:public",
+    "//components/keyed_service/core",
+  ]
+}
+
+source_set("browser_context") {
+  sources = [
+    "app_network_context.cc",
+    "app_network_context.h",
+  ]
+  public_deps = [
+    ":app_network",
+    "//components/download/public/common:public",
+  ]
+  deps = [
+    "//components/keyed_service/content",
+    "//content/public/browser",
+  ]
+}
+
+test("alloy_app_network_unittests") {
+  sources = [ "app_network_unittest.cc" ]
+  deps = [
+    ":app_network",
+    "//base/test:run_all_unittests",
+    "//base/test:test_support",
+    "//components/download/public/common:public",
+    "//components/keyed_service/core",
+    "//mojo/core/embedder",
+    "//services/network:test_support",
+    "//testing/gtest",
+  ]
+}

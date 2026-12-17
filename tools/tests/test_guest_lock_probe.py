@@ -3,7 +3,9 @@
 """Lock-driver receipts must reject missing paths and weaker protection."""
 import errno
 import json
+import os
 from pathlib import Path
+import pwd
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,38 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from guest_lock_probe import (bus_calls, correlate_render_grant, inventory, inventory_equal, main, protected,
                               render_grant_launch, role_of, verify_render_grant, wait_bus_output)
+
+
+class LockDeviceFixture(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ALLOY_LOCK_UNITTEST_BINARY'), 'requires the native lock test binary')
+    def test_wrapper_provisions_drm_without_changing_the_outer_dev(self):
+        wrapper = Path(__file__).resolve().parents[1] / 'run_guest_lock_unittests.sh'
+        binary = Path(os.environ['ALLOY_LOCK_UNITTEST_BINARY']).resolve(strict=True)
+        with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as directory:
+            result = subprocess.run([
+                'sudo', '-n', 'unshare', '--mount', '--propagation', 'private', 'bash', '-euc', r'''
+                    mount -t tmpfs -o mode=0755 tmpfs "$1"
+                    cp -a /dev/{null,zero,full,random,urandom,tty} "$1/"
+                    mkdir "$1/shm"
+                    mount --bind /dev/shm "$1/shm"
+                    mount --move "$1" /dev
+                    [[ ! -e /dev/dri && ! -L /dev/dri ]]
+                    echo "Outer /dev/dri absent before wrapper"
+                    status=0
+                    runuser --preserve-environment -u "$2" -- env TMPDIR="$3" \
+                        bash "$4" "$5" || status=$?
+                    [[ ! -e /dev/dri && ! -L /dev/dri ]]
+                    echo "Outer /dev/dri absent after wrapper"
+                    exit "$status"
+                ''', 'bash', directory, pwd.getpwuid(os.getuid()).pw_name, os.environ['TMPDIR'], wrapper, binary,
+            ], capture_output=True, text=True, timeout=120)
+        output = result.stdout + result.stderr
+        self.assertIn('Outer /dev/dri absent before wrapper', output)
+        self.assertIn('Outer /dev/dri absent after wrapper', output)
+        self.assertEqual(result.returncode, 0, output)
+        for test in ('RenderGrantRejectsNonRenderPathsAndDeviceAliases',
+                     'SelectedRenderGrantDoesNotAuthorizeOtherNodesOrDiskWrites'):
+            self.assertRegex(output, rf'\[(?: +OK +|\d+/\d+)\] LinuxLockTest\.{test} \(\d+ ms\)')
 
 
 class LockReceipts(unittest.TestCase):

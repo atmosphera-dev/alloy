@@ -48,12 +48,18 @@ class ReferenceReceipts {
     }
     const int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) return false;
-    bytes_ = sizeof(Header) + capacity * sizeof(Record);
-    const int error = posix_fallocate(fd, 0, bytes_);
-    void* map = error ? MAP_FAILED : mmap(nullptr, bytes_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    const size_t bytes = sizeof(Header) + capacity * sizeof(Record);
+    const int error = posix_fallocate(fd, 0, bytes);
+    void* map = error ? MAP_FAILED : mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     const int saved = error ? error : errno;
     close(fd);
-    if (map == MAP_FAILED) { errno = saved; return false; }
+    if (map == MAP_FAILED) {
+      // Only this path follows a successful exclusive create.
+      unlink(path);
+      errno = saved;
+      return false;
+    }
+    bytes_ = bytes;
     header_ = static_cast<Header*>(map);
     records_ = reinterpret_cast<Record*>(header_ + 1);
     header_->capacity = capacity;

@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Follow the native writer's committed prefix, then independently validate it."""
+from array import array
+from bisect import bisect_right
 import ctypes
 from functools import cache
 import json
@@ -15,6 +17,7 @@ HEADER = struct.Struct('<8s7Q')
 PREFIX = struct.Struct('<QII')
 RECORD_SIZE = 1024
 MAGIC = b'ALYRCPT1'
+MONITOR_ROUTE_KEYS = ('sink_input', 'sink_index', 'monitor_source_index')
 FAILURES = {1: 'receipt capacity exhausted', 2: 'grading receipt exceeds record size',
             3: 'grading receipt commit index incomplete'}
 # Bulk observations used after collection, not by live endpoint probes.
@@ -149,11 +152,109 @@ class ReceiptReader:
             raise ReceiptError(f'Cannot read live grading receipts: {error}') from error
 
 
+def extend_range(bounds, value):
+    low, high = bounds
+    bounds[0] = value if low is None else min(low, value)
+    bounds[1] = value if high is None else max(high, value)
+
+
+class MonitorSamples:
+    """Keep grading totals and a fixed-width index into captured stereo PCM."""
+    def __init__(self):
+        self._ends = array('Q')
+        self._app_us = array('q')
+        self._valid = bytearray()
+        self._route = None
+        self._single_route = True
+        self._chunks = self._frames = self._invalid = self._missing = 0
+        self._latency = [None, None]
+        self._sink = [None, None]
+        self._first_timed = self._last_timed = None
+
+    def __len__(self):
+        return self._chunks
+
+    def append(self, row):
+        first, frames = row.get('first_sample'), row.get('frames')
+        if (type(first) is not int or first != self._frames or type(frames) is not int
+                or not 0 <= frames < (1 << 64) - self._frames):
+            raise ReceiptError('Monitor timing grading receipts have an incomplete sample range.')
+        route = tuple(row.get(key) for key in MONITOR_ROUTE_KEYS)
+        if any(type(index) is not int for index in route):
+            raise ReceiptError('Invalid route in monitor-sample grading receipt.')
+        if self._route is None:
+            self._route = route
+        self._single_route &= self._route == route
+
+        valid = row.get('timing_valid', True)
+        missing = row.get('missing_frames', 0)
+        if type(valid) is not bool:
+            raise ReceiptError('Invalid timing_valid in monitor-sample grading receipt.')
+        if type(missing) is not int or missing < 0:
+            raise ReceiptError('Invalid missing_frames in monitor-sample grading receipt.')
+        at = 0
+        if valid:
+            latency, sink = row.get('latency_us'), row.get('sink_us')
+            if type(latency) is not int:
+                raise ReceiptError('Invalid latency_us in monitor-sample grading receipt.')
+            if type(sink) is not int:
+                raise ReceiptError('Invalid sink_us in monitor-sample grading receipt.')
+            extend_range(self._latency, latency)
+            extend_range(self._sink, sink)
+            if frames:
+                at = row.get('first_app_us')
+                if type(at) is not int or not -(1 << 63) <= at < (1 << 63):
+                    raise ReceiptError('Invalid first_app_us in monitor-sample grading receipt.')
+                if self._first_timed is None:
+                    self._first_timed = at
+                self._last_timed = (at, frames)
+        else:
+            self._invalid += 1
+
+        self._chunks += 1
+        self._frames += frames
+        self._missing += missing
+        # Empty rows contribute totals but cover no sample. All other rows
+        # need just an end index, signed timestamp and validity byte.
+        if frames:
+            self._ends.append(self._frames)
+            self._app_us.append(at)
+            self._valid.append(valid)
+
+    def check_pcm_size(self, path):
+        if not self._chunks or self._frames * 8 != path.stat().st_size:
+            raise ReceiptError('Monitor timing grading receipts do not account for the captured PCM.')
+
+    def matches_route(self, route):
+        return self._single_route and self._route == tuple(route[key] for key in MONITOR_ROUTE_KEYS)
+
+    def measurement(self):
+        return dict(invalid_timing_chunks=self._invalid, missing_monitor_frames=self._missing,
+                    reported_latency_us=dict(zip(('min', 'max'), self._latency)),
+                    sink_latency_us=dict(zip(('min', 'max'), self._sink)),
+                    chunks=self._chunks, frames=self._frames)
+
+    def coverage(self):
+        if self._last_timed is None:
+            return (0, 0)
+        at, frames = self._last_timed
+        return (self._first_timed / 1000000, at / 1000000 + frames / 48000)
+
+    def sample_timing(self, sample):
+        assert self._chunks and sample >= 0
+        index = bisect_right(self._ends, sample)
+        if index == len(self._ends) or not self._valid[index]:
+            return None
+        first = self._ends[index - 1] if index else 0
+        return self._app_us[index], sample - first
+
+
 class ValidatedReceipts:
     """Events and bulk tables from one seal-checked file, not from stdout."""
     def __init__(self):
         self.events = []
         self.tables = {name: [] for name in TABLES}
+        self.tables['monitor-sample'] = MonitorSamples()
 
     def append(self, event):
         table = self.tables.get(event['event'])

@@ -1,14 +1,23 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// Explicit synthetic acceptance consumer of the translated public SDK only.
+// Synthetic acceptance consumer. Input goes through the translated public SDK.
+#include "base/process/alloy_guest_runtime.h"
+#include "brave/alloy/guest/protocol/wire.h"
 #include "include/alloy/alloy_guest_session.h"
 #include "include/alloy/alloy_input.h"
 #include "include/cef_api_hash.h"
 #include "include/cef_parser.h"
+#include "sandbox/linux/system_headers/linux_syscalls.h"
 
 #include <linux/input-event-codes.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
+#include <array>
 #include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -20,6 +29,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -42,6 +52,81 @@ void Event(const std::string& event, const std::string& fields = {}) {
   std::cout << "GUEST_STREAM_EVENT {\"event\":" << Quote(event)
             << ",\"thread\":" << std::hash<std::thread::id>{}(std::this_thread::get_id())
             << fields << "}" << std::endl;
+}
+uint64_t WireNumber(std::string_view bytes) {
+  uint64_t value = 0;
+  for (unsigned char byte : bytes) value = (value << 8) | byte;
+  return value;
+}
+template <size_t N>
+bool ReadWireFields(std::string_view payload, std::array<std::string_view, N>& fields) {
+  for (auto& field : fields) {
+    if (payload.size() < 4) return false;
+    const auto size = WireNumber(payload.substr(0, 4));
+    payload.remove_prefix(4);
+    if (payload.size() < size) return false;
+    field = payload.substr(0, size);
+    payload.remove_prefix(size);
+  }
+  return payload.empty();
+}
+bool IsSeatButtonPacket(std::string_view packet, uint64_t view, uint64_t id) {
+  // Only a complete target-input envelope on the stopped browser's control
+  // lane counts. The extension call ID is distinct from the interaction ID.
+  constexpr uint64_t kExtensionCall = 19;
+  if (packet.size() < ALLOY_GUEST_ENVELOPE_SIZE || !packet.starts_with("AGS1") ||
+      WireNumber(packet.substr(4, 2)) != ALLOY_GUEST_PROTOCOL_VERSION ||
+      WireNumber(packet.substr(6, 2)) != kExtensionCall ||
+      WireNumber(packet.substr(40, 8)) != view) return false;
+  const auto payload = packet.substr(ALLOY_GUEST_ENVELOPE_SIZE);
+  if (WireNumber(packet.substr(8, 4)) != payload.size()) return false;
+  std::array<std::string_view, 4> extension;
+  std::array<std::string_view, 10> input;
+  if (!ReadWireFields(payload, extension) || extension[0] != "1" ||
+      extension[2] != "target-input" || !ReadWireFields(extension[3], input) ||
+      input[0] != std::to_string(id) || input[6] != "seat-fixture" ||
+      input[7] != "pointer") return false;
+  auto value = CefParseJSON(std::string(input[9]), JSON_PARSER_RFC);
+  auto details = value ? value->GetDictionary() : nullptr;
+  return details && details->GetString("action") == "down";
+}
+bool PeekSeatButton(int socket, uint64_t view, uint64_t id) {
+  std::array<char, ALLOY_GUEST_CONTROL_CHUNK_SIZE> packet;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  do {
+    const auto count = recv(socket, packet.data(), packet.size(), MSG_PEEK | MSG_DONTWAIT);
+    if (count > 0) {
+      if (IsSeatButtonPacket({packet.data(), static_cast<size_t>(count)}, view, id)) return true;
+    } else if (count < 0 && (errno == EAGAIN || errno == EINTR)) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    } else {
+      return false;
+    }
+  } while (std::chrono::steady_clock::now() < deadline);
+  return false;
+}
+bool BufferedSeatButton(int pid, uint64_t inode, uint64_t view, uint64_t id) {
+  // The harness owns and stops our descendant before requesting this peek.
+  // Pin its socket by inode and restore the shared peek offset before resume.
+  const int process = syscall(__NR_pidfd_open, pid, 0);
+  if (process < 0) return false;
+  const int socket = syscall(__NR_pidfd_getfd, process, ALLOY_GUEST_CONTROL_FD, 0);
+  close(process);
+  if (socket < 0) return false;
+  struct stat info;
+  int original_offset;
+  socklen_t size = sizeof(original_offset);
+  const int start = 0;
+  bool observed = false;
+  if (fstat(socket, &info) == 0 && S_ISSOCK(info.st_mode) && info.st_ino == inode &&
+      getsockopt(socket, SOL_SOCKET, SO_PEEK_OFF, &original_offset, &size) == 0 &&
+      setsockopt(socket, SOL_SOCKET, SO_PEEK_OFF, &start, sizeof(start)) == 0) {
+    observed = PeekSeatButton(socket, view, id);
+    if (setsockopt(socket, SOL_SOCKET, SO_PEEK_OFF, &original_offset, size) != 0)
+      observed = false;
+  }
+  close(socket);
+  return observed;
 }
 uint64_t Checksum(const std::vector<uint8_t>& pixels) {
   uint64_t hash = 1469598103934665603ULL;
@@ -304,6 +389,13 @@ class Consumer final : public AlloyGuestSessionHandler,
       } else if (what == "press") {
         double x = 0, y = 0; input >> x >> y;
         id = PressSeat(seat_, target_, x, y);
+      } else if (what == "buffered") {
+        int pid = 0;
+        uint64_t inode = 0, button = 0;
+        if ((input >> pid >> inode >> button) && pid > 0 && inode && button && view &&
+            BufferedSeatButton(pid, inode, view->GetId(), button)) id = button;
+        Event("seat-button-buffered", ",\"id\":" + std::to_string(id));
+        return true;
       } else if (what == "retire-on-title" && seat_ && target_) {
         double x = 0, y = 0; input >> x >> y;
         std::lock_guard guard(mutex_);

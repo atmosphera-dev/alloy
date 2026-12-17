@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import sys
@@ -9,6 +10,40 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import guest_stream_probe as probe
+
+
+class BufferedSeatTests(unittest.TestCase):
+    def retire(self, client, observed_id):
+        buffered = Mock(side_effect=[0, 512])
+
+        def stopped(_client, _out, *, with_receiver=False):
+            return nullcontext((buffered, 42, 100) if with_receiver else buffered)
+
+        replies = {
+            'seat press 10 20': {'id': 9},
+            'seat buffered 42 100 9': {'id': observed_id},
+            'seat retire': {'id': 0},
+        }
+        client.command.side_effect = lambda text, *_: replies[text]
+        with patch.object(probe, 'stopped_control', side_effect=stopped):
+            return probe.retire_buffered_press(client, Path('out'), 10, 20)
+
+    def test_motion_occupancy_or_wrong_button_id_cannot_advance_retirement(self):
+        for observed_id in (0, 8):
+            with self.subTest(observed_id=observed_id):
+                client = Mock()
+                with self.assertRaisesRegex(AssertionError, 'exact seat button'):
+                    self.retire(client, observed_id)
+                self.assertNotIn('seat retire', [call.args[0] for call in client.command.call_args_list])
+
+    def test_exact_buffered_button_advances_retirement(self):
+        client = Mock()
+        self.assertEqual(self.retire(client, 9), 9)
+        self.assertEqual([call.args for call in client.command.call_args_list], [
+            ('seat press 10 20', 'seat-command'),
+            ('seat buffered 42 100 9', 'seat-button-buffered'),
+            ('seat retire', 'seat-command'),
+        ])
 
 
 class HeldTouchEpochTests(unittest.TestCase):

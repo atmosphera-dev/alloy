@@ -297,6 +297,26 @@ class ArkRunnerTests(unittest.TestCase):
                     runner.monitor_measurement(self.root, dict(sink=self.sink()), analyze,
                                                evidence=receipts.validate(path))
 
+    def test_sealed_monitor_measurement_checks_route_on_every_row(self):
+        route = dict(event='monitor-route', mode='sink-input-on-selected-sink', sink_name=self.sink()['name'],
+                     sink_input=5, sink_index=self.sink()['index'], monitor_source_index=9)
+        row = dict(route, event='monitor-sample', first_sample=0, frames=3,
+                   first_app_us=1_000_000, latency_us=-12000, sink_us=20_000)
+        missing = dict(row, first_sample=3, frames=0, timing_valid=False, missing_frames=12)
+        (self.root / 'monitor.f32').write_bytes(bytes(24))
+        path = self.root / receipts.NAME
+        write_receipts(path, [route, row, missing, dict(event='finished')])
+        result = runner.monitor_measurement(self.root, dict(sink=self.sink()), analyze,
+                                            evidence=receipts.validate(path))
+        self.assertEqual(result['reported_latency_us'], dict(min=-12000, max=-12000))
+        self.assertEqual(result['missing_monitor_frames'], 12)
+        self.assertEqual(result['frames'], 3)
+        for changed in (dict(row, sink_input=6), row):
+            write_receipts(path, [route, changed, dict(missing, sink_input=6), dict(event='finished')])
+            with self.assertRaisesRegex(runner.RunFailure, 'route changed'):
+                runner.monitor_measurement(self.root, dict(sink=self.sink()), analyze,
+                                           evidence=receipts.validate(path))
+
     def test_private_disk_paths_preserve_existing_wayland_and_audio_sockets(self):
         hardware = dict(audio_server='unix:/run/user/1000/pulse/native', sink=self.sink(),
                         wayland_display='desktop', xdg_runtime_dir='/run/user/1000')
@@ -786,7 +806,8 @@ print('OWNED_DESCENDANTS_REAPED')
                                  identity_missing=True))
             pictures.sort(key=lambda row: row['app_us'])
         (app / 'presented.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in pictures))
-        monitor = dict(first_app_us=1_000_000, first_sample=0, frames=13*48000)
+        monitor = dict(first_app_us=1_000_000, first_sample=0, frames=13*48000,
+                       sink_input=42, sink_index=1, monitor_source_index=7, latency_us=0, sink_us=0)
         (app / 'monitor.jsonl').write_text(json.dumps(monitor))
         (app / 'recorded.jsonl').touch()
         (app / 'monitor.f32').write_bytes(pcm.tobytes())
@@ -801,7 +822,8 @@ print('OWNED_DESCENDANTS_REAPED')
         recording = dict(decoded_frames=1, audio_frames=480, **analyze.read_av_metric(
             numbered_av.pair_cues, recorded_cues, recorded_cues, (0, 14)))
         with mock.patch.object(analyze, 'recording', return_value=recording), \
-             mock.patch.object(runner, 'decode_recorded_ids', return_value=[750]), \
+             mock.patch.object(analyze, 'observe_recorded_video',
+                               return_value=analyze.RecordedVideo({}, [(750, 0., True)])), \
              mock.patch.object(runner, 'capture', return_value='{"streams": [{"time_base": "1/1000"}]}'), \
              mock.patch.object(runner.mux_timing, 'check_frames', return_value=0), \
              mock.patch('guest_test_support.media.endpoints.export',
@@ -996,38 +1018,61 @@ print('OWNED_DESCENDANTS_REAPED')
         app = self.root / 'app'
         app.mkdir()
         values = self.gate_values()
-        state = dict(values['state'], video_frames=61, video_base_us=0, audio_admission_base_us=0)
+        ids = [300, None, *range(301, 361)]
+        state = dict(values['state'], video_frames=len(ids), video_base_us=0, audio_admission_base_us=0)
         (app / 'result.json').write_text(json.dumps(state))
-        analyze = mock.Mock()
-        analyze.recording.return_value = dict(values['recording'], decoded_frames=61)
-        analyze.rows.return_value = []
         events = [dict(event='prepared', gpu_pictures=True), dict(event='pcm', frames=480)]
         events.extend(dict(event='frame', numbered=True, number=n, gpu=n < 330) for n in range(300, 361))
         # Duplicates and unnumbered pictures do not contribute to delivery.
         events.extend([dict(event='frame', numbered=True, number=300, gpu=False),
                        dict(event='frame', numbered=False, number=299, gpu=True)])
-        self.write_assessment_receipts(state, events, [dict(number=n) for n in range(300, 361)])
-        raw = b''.join(n.to_bytes(2, 'little') + bytes(254) for n in range(300, 361))
-        decoder = mock.Mock(stdout=io.BytesIO(raw))
-        decoder.wait.return_value = 0
+        self.write_assessment_receipts(state, events, [dict(number=n) for n in ids])
+        raw = b''.join((n or 0).to_bytes(2, 'little') + bytes(254) for n in ids)
+        timing = dict(streams=[dict(time_base='1/1000')], frames=[
+            dict(pts=i * 10, best_effort_timestamp_time=str(i / 100)) for i in range(len(ids))])
 
-        def decode(command, **kwargs):
-            if kwargs.get('timeout') is not None and decode_error:
-                raise decode_error
-            return subprocess.CompletedProcess(command, 0, stdout=raw)
+        def media_command(command, **kwargs):
+            if command[0] == 'ffmpeg' and '0:v:0' in command:
+                log = kwargs.get('stderr')
+                if hasattr(log, 'write'):
+                    log.write(b'decoder diagnostic\n')
+                    if decode_error:
+                        raise decode_error
+                output = raw
+            elif command[0] == 'ffmpeg' and '0:a:0' in command:
+                output = bytes(480 * 8)
+            elif command[0] == 'ffprobe' and '-show_frames' in command:
+                output = json.dumps(timing).encode()
+            elif command[0] == 'ffprobe' and 'a:0' in command:
+                output = b'{"streams":[{"start_time":"0"}]}'
+            elif command[0] == 'ffprobe' and command[-1] == str(app / 'video.mkv'):
+                output = b'{"streams":[{"time_base":"1/90000"}]}'
+            else:
+                self.fail(f'Unexpected media command: {command}')
+            return subprocess.CompletedProcess(command, 0, stdout=output)
 
-        with mock.patch.object(runner.subprocess, 'Popen', return_value=decoder), \
-             mock.patch.object(runner.subprocess, 'run', side_effect=decode), \
-             mock.patch.object(runner, 'capture', return_value='{"streams":[{"time_base":"1/1000"}]}'), \
-             mock.patch.object(runner.mux_timing, 'marker_id', side_effect=lambda p: int.from_bytes(p[:2], 'little')), \
-             mock.patch.object(runner.mux_timing, 'check_frames', return_value=0), \
+        with mock.patch.object(runner.subprocess, 'run', side_effect=media_command) as media, \
+             mock.patch.object(runner.mux_timing, 'marker_id',
+                               side_effect=lambda p: int.from_bytes(p[:2], 'little') or None), \
+             mock.patch.object(runner.mux_timing, 'check_frames', return_value=0) as grade, \
              mock.patch('guest_test_support.media.endpoints.export', return_value={
                  'valid_presentation': {'samples': 0}, 'valid_order_failed': False}):
-            return runner.assessment(self.root, events, 1, analyze, {'valid': False})
+            result = runner.assessment(self.root, events, 1, analyze, {'valid': False})
+        commands = [call.args[0] for call in media.call_args_list]
+        self.assertEqual(sum(c[0] == 'ffmpeg' and '0:v:0' in c for c in commands), 1)
+        self.assertEqual(sum(c[0] == 'ffprobe' and '-show_frames' in c for c in commands), 1)
+        self.assertEqual(sum(c[0] == 'ffprobe' and c[-1] == str(app / 'video.mkv') for c in commands), 1)
+        self.assertEqual((self.root / 'rate-decode.log').read_bytes(), b'decoder diagnostic\n')
+        actual_ids, _, actual_timing, encoder_base, _, _ = grade.call_args.args
+        self.assertEqual(actual_ids, ids)
+        self.assertEqual(actual_timing, timing)
+        self.assertEqual(encoder_base, '1/90000')
+        return result
 
     def test_decode_timeout_prevents_assessment(self):
         with self.assertRaisesRegex(runner.RunFailure, 'Recording picture decode timed out'):
             self.assess_numbered_frames(decode_error=subprocess.TimeoutExpired('ffmpeg', 1800))
+        self.assertEqual((self.root / 'rate-decode.log').read_bytes(), b'decoder diagnostic\n')
 
     def test_numbered_cpu_fallback_counts_toward_delivery_after_gpu_startup(self):
         result = self.assess_numbered_frames()

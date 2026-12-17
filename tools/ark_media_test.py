@@ -680,44 +680,27 @@ def monitor_measurement(app, hardware, analyze, *, evidence=None):
             route['sink_name'] == hardware['sink']['name'] and
             route['sink_index'] == hardware['sink']['index'],
             'Live monitor is not isolated on the selected hardware sink.')
-    timing = analyze.rows(app / 'monitor.jsonl') if evidence is None else evidence.tables['monitor-sample']
+    measurement = dict(route=route, clock='Pulse sound-card domain; signed latency mapped to app monotonic time',
+                       timing_evidence='app/monitor.jsonl' if evidence is None else grading_receipts.NAME,
+                       pcm_evidence='app/monitor.f32')
     if evidence is not None:
-        sample = 0
-        for row in timing:
-            if row.get('first_sample') != sample or type(row.get('frames')) is not int or row['frames'] < 0:
-                raise grading_receipts.ReceiptError('Monitor timing grading receipts have an incomplete sample range.')
-            sample += row['frames']
-        if not timing or sample * 8 != (app / 'monitor.f32').stat().st_size:
-            raise grading_receipts.ReceiptError('Monitor timing grading receipts do not account for the captured PCM.')
+        timing = evidence.tables['monitor-sample']
+        timing.check_pcm_size(app / 'monitor.f32')
+        require(timing.matches_route(route), 'Live monitor route changed during observation.')
+        return dict(measurement, **timing.measurement())
+    timing = analyze.rows(app / 'monitor.jsonl')
     require(bool(timing), 'No hardware-clock monitor timing was captured.')
-    require(all(all(row[key] == route[key] for key in ('sink_input', 'sink_index', 'monitor_source_index'))
+    require(all(all(row[key] == route[key] for key in grading_receipts.MONITOR_ROUTE_KEYS)
                 for row in timing), 'Live monitor route changed during observation.')
     usable = [row for row in timing if row.get('timing_valid', True)]
-    return dict(route=route, clock='Pulse sound-card domain; signed latency mapped to app monotonic time',
+    return dict(measurement,
         invalid_timing_chunks=len(timing)-len(usable),
         missing_monitor_frames=sum(row.get('missing_frames',0) for row in timing),
         reported_latency_us=dict(min=min((row['latency_us'] for row in usable), default=None),
                                  max=max((row['latency_us'] for row in usable), default=None)),
         sink_latency_us=dict(min=min((row['sink_us'] for row in usable), default=None),
                              max=max((row['sink_us'] for row in usable), default=None)),
-        chunks=len(timing), frames=sum(row['frames'] for row in timing),
-        timing_evidence='app/monitor.jsonl' if evidence is None else grading_receipts.NAME,
-        pcm_evidence='app/monitor.f32')
-
-
-def decode_recorded_ids(recording, log_path):
-    command = ['ffmpeg', '-v', 'error', '-nostdin', '-i', str(recording),
-               '-map', '0:v:0', '-vf', mux_timing.MARKER_FILTER,
-               '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1']
-    with log_path.open('xb') as log:
-        try:
-            decoded = subprocess.run(command, stdout=subprocess.PIPE, stderr=log, timeout=1800)
-        except subprocess.TimeoutExpired as error:
-            raise RunFailure('Recording picture decode timed out; see ' + str(log_path)) from error
-    pixels = decoded.stdout
-    require(decoded.returncode == 0 and len(pixels) % 256 == 0,
-            'The recording picture decode did not complete; see ' + str(log_path))
-    return [mux_timing.marker_id(pixels[i:i + 256]) for i in range(0, len(pixels), 256)]
+        chunks=len(timing), frames=sum(row['frames'] for row in timing))
 
 
 def invalid_receipts(seconds, error):
@@ -769,7 +752,11 @@ def assessment(root, events, seconds, analyze, visibility, collection=None, *, e
     av_intervals = [part for start, end in valid_intervals for part in complement(start, end, audio_invalid)] if collection else None
     live = analyze.presentation(app, valid_intervals=av_intervals,
                                 numbered_cues=True, allow_partial=True, evidence=evidence) if valid else None
-    recording = analyze.recording(app, numbered_cues=True, allow_partial=True)
+    try:
+        video = analyze.observe_recorded_video(app / 'recording.mkv', decode_log=root / 'rate-decode.log')
+    except analyze.RecordingDecodeError as error:
+        raise RunFailure(str(error)) from error
+    recording = analyze.recording(app, numbered_cues=True, allow_partial=True, video=video)
     from guest_test_support.media.endpoints import export
     # Input never had an A/V/source-rate warmup exclusion.
     input_intervals = collection['input_valid_intervals'] if collection else (
@@ -787,20 +774,18 @@ def assessment(root, events, seconds, analyze, visibility, collection=None, *, e
     presented = {v['number'] for v in filter(analyze.has_picture_identity, pictures)
                   if v['numbered'] and first <= v['number'] < last and
                   (valid_intervals is None or contains(valid_intervals, v['app_us']))}
-    decoded_ids = decode_recorded_ids(app / 'recording.mkv', root / 'rate-decode.log')
+    decoded_ids = [number for number, _, _ in video.frames]
     require(max((number for number in decoded_ids if number is not None), default=0) >= last,
             'The recording does not cover the complete source window.')
     recorded = {number for number in decoded_ids if number is not None and first <= number < last}
     rates = {name: len(values) / (collection['valid_seconds'] if collection and name == 'presentation' else rate_seconds)
              if (collection['valid_seconds'] if collection and name == 'presentation' else rate_seconds) > 0 else 0
              for name, values in [('delivery', delivered), ('presentation', presented), ('recording', recorded)]}
-    timing = json.loads(capture(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_frames',
-        '-show_entries', 'stream=time_base:frame=pts', '-of', 'json', str(app / 'recording.mkv')], timeout=1800))
     encoder = json.loads(capture(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
         '-show_entries', 'stream=time_base', '-of', 'json', str(app / 'video.mkv')]))
     require(len(decoded_ids) == recording['decoded_frames'] == state['video_frames'],
             'Recording picture count changed during encoding/muxing.')
-    pts_error = mux_timing.check_frames(decoded_ids, supplied, timing, encoder['streams'][0]['time_base'],
+    pts_error = mux_timing.check_frames(decoded_ids, supplied, video.timing, encoder['streams'][0]['time_base'],
                                         state['video_base_us'], state['audio_admission_base_us'])
     checks = gate_checks(seconds, state, live, recording, inputs, rates, observed, True, valid,
                          coverage_seconds=collection['valid_seconds'] if collection else None,

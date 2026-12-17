@@ -3,13 +3,16 @@
 """Inspect decoded recordings and app presentation/audio-device observations."""
 from array import array
 import bisect
+from contextlib import nullcontext
 from fractions import Fraction
 import json
 from pathlib import Path
 import statistics
 import subprocess
+from typing import NamedTuple
 from .coverage import contains, complement, merged
 from . import mux_timing, numbered_av
+from .receipts import MonitorSamples
 
 
 def audio_invalid_intervals(root, end_app_us, *, observations=None):
@@ -215,30 +218,64 @@ def require_monotonic_frame_numbers(numbers):
         raise ValueError('Decoded frame numbers go backwards.')
 
 
-def recording(root, allow_partial=False, *, require_numbered_flash=False, numbered_cues=False,
-              monotonic_numbers=False):
+class RecordedVideo(NamedTuple):
+    # Each decoded frame is aligned with its original integer PTS in timing.
+    timing: dict
+    frames: list[tuple[int | None, float, bool]]
+
+
+class RecordingDecodeError(RuntimeError):
+    """A logged picture decode could not finish."""
+
+
+def decode_recording_pixels(path, log_path):
+    command = ['ffmpeg', '-v', 'error', '-nostdin', '-i', str(path),
+        '-map', '0:v:0', '-vf', mux_timing.MARKER_FILTER,
+        '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1']
+    with log_path.open('xb') if log_path is not None else nullcontext() as log:
+        try:
+            pixels = subprocess.check_output(command, stderr=log, timeout=1800)
+        except subprocess.TimeoutExpired as error:
+            if log_path is None:
+                raise
+            raise RecordingDecodeError(f'Recording picture decode timed out; see {log_path}') from error
+        except subprocess.CalledProcessError as error:
+            if log_path is None:
+                raise
+            raise RecordingDecodeError(f'The recording picture decode did not complete; see {log_path}') from error
+    if len(pixels) % 256 and log_path is not None:
+        raise RecordingDecodeError(f'The recording picture decode did not complete; see {log_path}')
+    assert len(pixels) % 256 == 0
+    return pixels
+
+
+def observe_recorded_video(path, *, require_numbered_flash=False, decode_log=None):
     timing = json.loads(subprocess.check_output(['ffprobe', '-v', 'error',
         '-select_streams', 'v:0', '-show_frames', '-show_entries',
-        'stream=time_base:frame=pts,best_effort_timestamp_time', '-of', 'json', str(root / 'recording.mkv')], timeout=1800))
-    video_times = [float(v['best_effort_timestamp_time']) for v in timing['frames']]
-    audio_timing = json.loads(subprocess.check_output(['ffprobe', '-v', 'error',
-        '-select_streams', 'a:0', '-show_entries', 'stream=start_time',
-        '-of', 'json', str(root / 'recording.mkv')], timeout=30))
-    audio_origin = float(audio_timing['streams'][0]['start_time'])
-    raw = subprocess.check_output(['ffmpeg', '-v', 'error', '-nostdin', '-i', str(root / 'recording.mkv'),
-        '-map', '0:v:0', '-vf', mux_timing.MARKER_FILTER,
-        '-fps_mode', 'passthrough', '-f', 'rawvideo', 'pipe:1'], timeout=1800)
-    assert len(raw) % 256 == 0
-    assert len(video_times) == len(raw) // 256, 'decoded pixels/PTS count differs'
-    moments, numbers, decoded = [], [], []
-    for index in range(len(raw) // 256):
+        'stream=time_base:frame=pts,best_effort_timestamp_time', '-of', 'json', str(path)], timeout=1800))
+    raw = decode_recording_pixels(path, decode_log)
+    assert len(timing['frames']) == len(raw) // 256, 'decoded pixels/PTS count differs'
+    decoded = []
+    for index, frame in enumerate(timing['frames']):
         pixels = raw[index * 256:(index + 1) * 256]
         number = mux_timing.marker_id(pixels)
-        if number is not None:
-            numbers.append(number)
         flash = pixels[6 * 32 + 2] > 200 and (not require_numbered_flash or number is not None)
-        moments.append((video_times[index], flash))
-        decoded.append((number, video_times[index], flash))
+        decoded.append((number, float(frame['best_effort_timestamp_time']), flash))
+    return RecordedVideo(timing, decoded)
+
+
+def recording(root, allow_partial=False, *, require_numbered_flash=False, numbered_cues=False,
+              monotonic_numbers=False, video=None):
+    path = root / 'recording.mkv'
+    if video is None:
+        video = observe_recorded_video(path, require_numbered_flash=require_numbered_flash)
+    timing, decoded = video
+    moments = [(at, flash) for _, at, flash in decoded]
+    numbers = [number for number, _, _ in decoded if number is not None]
+    audio_timing = json.loads(subprocess.check_output(['ffprobe', '-v', 'error',
+        '-select_streams', 'a:0', '-show_entries', 'stream=start_time',
+        '-of', 'json', str(path)], timeout=30))
+    audio_origin = float(audio_timing['streams'][0]['start_time'])
     if monotonic_numbers:
         require_monotonic_frame_numbers(numbers)
     audio_bytes = subprocess.check_output(['ffmpeg', '-v', 'error', '-nostdin',
@@ -276,19 +313,30 @@ def recording(root, allow_partial=False, *, require_numbered_flash=False, number
     beeps = [audio_origin + frame / 48000 for frame in pulse_samples(audio)]
     audio_end = audio_origin + len(audio) / 48000
     flashes, excluded = observed_flashes(moments, audio_origin, audio_end)
-    return dict(unique_frames=len(set(numbers)), decoded_frames=len(raw) // 256,
+    return dict(unique_frames=len(set(numbers)), decoded_frames=len(decoded),
         audio_frames=len(audio), audio_observation_seconds=[audio_origin, audio_end],
         excluded_unobserved_flashes=excluded, av=pair(flashes, beeps, allow_partial=allow_partial))
 
 
 def monitor_beeps(timing, onsets):
-    indices = [row['first_sample'] for row in timing]
+    if isinstance(timing, MonitorSamples):
+        sample_timing = timing.sample_timing
+    else:
+        indices = [row['first_sample'] for row in timing]
+
+        def sample_timing(sample):
+            index = bisect.bisect_right(indices, sample) - 1
+            assert index >= 0
+            row = timing[index]
+            offset = sample - row['first_sample']
+            if row.get('timing_valid', True) and offset < row['frames']:
+                return row['first_app_us'], offset
+
     for cue, sample in onsets:
-        index = bisect.bisect_right(indices, sample) - 1
-        assert index >= 0
-        row = timing[index]
-        if row.get('timing_valid', True) and sample < row['first_sample'] + row['frames']:
-            yield cue, (row['first_app_us'] + (sample - row['first_sample']) * 1000000 / 48000) / 1000000
+        observation = sample_timing(sample)
+        if observation is not None:
+            at, offset = observation
+            yield cue, (at + offset * 1000000 / 48000) / 1000000
 
 
 def presentation(root, valid_intervals=None, *, numbered_cues=False, allow_partial=False, evidence=None):
@@ -313,9 +361,12 @@ def presentation(root, valid_intervals=None, *, numbered_cues=False, allow_parti
         excluded_unobserved_flash_references_us=excluded)
     if not numbered_cues:
         return dict(receipt, av=pair(flashes, beeps, valid_intervals=valid_intervals))
-    valid = [row for row in timing if row.get('timing_valid', True) and row['frames']]
-    coverage = (valid[0]['first_app_us'] / 1000000,
-                valid[-1]['first_app_us'] / 1000000 + valid[-1]['frames'] / 48000) if valid else (0, 0)
+    if evidence is None:
+        valid = [row for row in timing if row.get('timing_valid', True) and row['frames']]
+        coverage = (valid[0]['first_app_us'] / 1000000,
+                    valid[-1]['first_app_us'] / 1000000 + valid[-1]['frames'] / 48000) if valid else (0, 0)
+    else:
+        coverage = timing.coverage()
     numbered_pictures = ((row['number'] if row['numbered'] else None, row['flash'], row['app_us'] / 1000000)
                          for row in identified)
     if allow_partial:
@@ -323,7 +374,7 @@ def presentation(root, valid_intervals=None, *, numbered_cues=False, allow_parti
                     **live_numbered_metrics(numbered_pictures, samples, onsets, monitor_times,
                                             coverage, valid_intervals))
     assert valid_intervals is None  # The CPU loop grades the entire measured window.
-    assert valid, 'no timed audio monitor samples'
+    assert coverage != (0, 0), 'no timed audio monitor samples'
     return dict(receipt, monitor_observation_seconds=coverage,
                 legacy=read_av_metric(pair, flashes, beeps),
                 **numbered_metrics(numbered_pictures, samples, onsets, monitor_times.get, coverage))

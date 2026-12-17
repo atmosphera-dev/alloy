@@ -30,7 +30,8 @@ class AudioDevice {
     int64_t read_index = 0, write_index = 0, since_underrun = 0;
     uint32_t tlength = 0, prebuf = 0, minreq = 0;
     bool playing = false;
-
+    uint64_t live_underflows = 0;
+    std::optional<LiveAudioUnderflow::Event> last_live_underflow;
   };
   struct Route {
     uint32_t sink_input = PA_INVALID_INDEX, sink = PA_INVALID_INDEX, monitor_source = PA_INVALID_INDEX;
@@ -217,6 +218,12 @@ class AudioDevice {
     if (underflow_.Complete(index)) underflow_pending_ = false;
     pa_threaded_mainloop_unlock(loop_);
   }
+  uint64_t LiveUnderflowCount() {
+    pa_threaded_mainloop_lock(loop_);
+    const auto count = underflow_.episodes();
+    pa_threaded_mainloop_unlock(loop_);
+    return count;
+  }
   bool StartQueued() {
     pa_threaded_mainloop_lock(loop_);
     success_ = false;
@@ -256,6 +263,8 @@ class AudioDevice {
       value.sink_us = info->sink_usec; value.source_us = info->source_usec; value.transport_us = info->transport_usec;
       value.read_index = info->read_index; value.write_index = info->write_index;
       value.since_underrun = info->since_underrun; value.playing = info->playing;
+      value.live_underflows = underflow_.episodes();
+      value.last_live_underflow = underflow_.last();
       const auto* attributes = pa_stream_get_buffer_attr(stream_);
       if (attributes) { value.tlength = attributes->tlength; value.prebuf = attributes->prebuf; value.minreq = attributes->minreq; }
     }

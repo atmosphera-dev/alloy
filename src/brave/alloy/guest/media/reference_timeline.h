@@ -87,6 +87,29 @@ inline bool AudioNeedsStart(bool playing, int64_t read_index, int64_t write_inde
   return !playing && write_index > read_index;
 }
 
+// A trigger acknowledges one stop. Cached timing can still report that stop
+// after the trigger succeeds. Rearm on playback or an indexed newer underflow
+// that the timing sample has caught up to, even if no playing sample was seen.
+class LiveAudioRecovery {
+ public:
+  void ObservePlaying(bool playing) {
+    if (playing) triggered_stop_.reset();
+  }
+
+  bool ShouldTrigger(bool playing, int64_t read_index, int64_t write_index,
+                     std::optional<int64_t> underflow_index) {
+    ObservePlaying(playing);
+    if (!AudioNeedsStart(playing, read_index, write_index)) return false;
+    if (triggered_stop_ && (!underflow_index || *underflow_index <= *triggered_stop_ ||
+                            read_index < *underflow_index)) return false;
+    triggered_stop_ = read_index;
+    return true;
+  }
+
+ private:
+  std::optional<int64_t> triggered_stop_;
+};
+
 // Pulse reports an underflow byte index, not a source generation. This owner
 // appends relative to the stream's zero-based write index. Match notifications
 // to bytes submitted during the current live lifetime, not cached timing.
@@ -98,14 +121,17 @@ class LiveAudioUnderflow {
     written_ += static_cast<int64_t>(bytes);
     if (!live) Reset();
   }
-  void Reset() { cutoff_ = written_; pending_.reset(); }
+  void Reset() { cutoff_ = written_; pending_.reset(); last_.reset(); }
   template <typename Clock>
   bool Notify(int64_t index, const Clock& clock) {
     if (index <= cutoff_ || index > written_) return false;
     cutoff_ = index;
-    pending_ = Event{index, clock()};
+    last_ = pending_ = Event{index, clock()};
+    ++episodes_;
     return true;
   }
+  uint64_t episodes() const { return episodes_; }
+  std::optional<Event> last() const { return last_; }
   bool pending() const { return pending_.has_value(); }
   std::optional<Event> ConfirmStopped(bool playing, int64_t read_index) {
     if (!pending_) return std::nullopt;
@@ -121,7 +147,8 @@ class LiveAudioUnderflow {
   }
  private:
   int64_t written_ = 0, cutoff_ = 0;
-  std::optional<Event> pending_;
+  std::optional<Event> pending_, last_;
+  uint64_t episodes_ = 0;
 };
 
 inline uint64_t AudioFrameReference(uint64_t reference_us, size_t frame) {

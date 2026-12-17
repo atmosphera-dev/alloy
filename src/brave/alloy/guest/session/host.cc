@@ -38,6 +38,7 @@
 #include <deque>
 #include <fcntl.h>
 #include <functional>
+#include <limits>
 #include <limits.h>
 #include <map>
 #include <memory>
@@ -50,6 +51,7 @@
 
 #include "base/check.h"
 #include "base/files/file_path.h"
+#include "base/memory/weak_ptr.h"
 #include "base/process/alloy_guest_runtime.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/token.h"
@@ -62,6 +64,7 @@
 #include "cef/include/cef_render_handler.h"
 #include "cef/libcef/browser/browser_host_base.h"
 #include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
+#include "cef/libcef/browser/alloy/alloy_guard_impl.h"
 #include "cef/libcef/common/api_version_util.h"
 #include "cef/libcef/common/net/url_util.h"
 #include "content/browser/alloy_camera_capture.h"
@@ -980,6 +983,138 @@ class NativeView final : public CefClient,
 };
 NAVIGATION_HANDLE_USER_DATA_KEY_IMPL(NativeView::NavigationTag);
 
+class GuardHost {
+ public:
+  GuardHost(const CefRefPtr<CefRequestContext>& context, Emit emit)
+      : context_(context), emit_(std::move(emit)) {}
+
+  void Call(const Owner&, const std::string& operation, const std::string& payload,
+            ProviderReply reply) {
+    std::string response;
+    const bool ok = Dispatch(operation, payload, &response);
+    reply(ok ? ProviderResult::kOk : ProviderResult::kFailed,
+          std::move(response));
+  }
+
+  void Clear() {
+    if (context_ && subscribed_)
+      alloy::guard::ObserveBlockEvents(context_, {});
+    subscribed_ = false;
+    consumed_.Reset();
+  }
+
+ private:
+  bool Dispatch(const std::string& operation, const std::string& payload,
+                std::string* response) {
+    if (operation == kGetGuardTraffic)
+      return payload.empty() && GetTraffic(response);
+    if (operation == kSetGuardTraffic)
+      return SetTraffic(payload);
+    if (operation == kSetGuardPolicy)
+      return SetPolicy(payload);
+    if (operation == kObserveGuardEvents)
+      return Observe(payload);
+    if (operation == kConsumeGuardBlockEvent)
+      return Acknowledge(payload);
+    return false;
+  }
+
+  bool GetTraffic(std::string* response) {
+    GuardTrafficSettings snapshot;
+    for (size_t index = 0; index < snapshot.size(); ++index) {
+      auto state = AlloyGetTrafficSetting(
+          context_, static_cast<alloy_traffic_setting_t>(index));
+      if (!state)
+        return false;
+      snapshot[index] = {state->IsEnabled(), state->IsManaged(),
+                         state->IsUserModifiable()};
+    }
+    return PackGuardTrafficSettings(snapshot, response);
+  }
+
+  bool SetTraffic(const std::string& payload) {
+    std::vector<std::string> fields;
+    uint64_t setting = 0;
+    if (!UnpackFields(payload, 2, &fields) ||
+        !ParseUnsigned(fields[0], &setting) ||
+        setting >= GuardTrafficSettings{}.size() ||
+        (fields[1] != "0" && fields[1] != "1")) {
+      return false;
+    }
+    return AlloySetTrafficSetting(context_,
+                                  static_cast<alloy_traffic_setting_t>(setting),
+                                  fields[1] == "1");
+  }
+
+  bool SetPolicy(const std::string& payload) {
+    GuardParentalPolicy value;
+    if (!UnpackGuardParentalPolicy(payload, &value))
+      return false;
+    if (!value.denied_classes && value.denied_hosts.empty())
+      return AlloySetParentalPolicy(context_, nullptr);
+    const std::vector<CefString> hosts(value.denied_hosts.begin(),
+                                       value.denied_hosts.end());
+    auto policy = AlloyCreateParentalPolicy(value.denied_classes, hosts);
+    return policy && AlloySetParentalPolicy(context_, std::move(policy));
+  }
+
+  bool Observe(const std::string& payload) {
+    uint64_t subscription = 0;
+    if (!ParseUnsigned(payload, &subscription) ||
+        (subscription && subscription <= last_subscription_)) {
+      return false;
+    }
+    Clear();
+    if (!subscription)
+      return true;
+    last_subscription_ = subscription;
+    subscribed_ = alloy::guard::ObserveBlockEvents(
+        context_, base::BindRepeating(&GuardHost::OnEvent,
+                                      weak_factory_.GetWeakPtr(), subscription));
+    return subscribed_;
+  }
+
+  void OnEvent(uint64_t subscription,
+               CefRefPtr<AlloyBlockEvent> event,
+               base::OnceClosure consumed) {
+    CHECK(!consumed_);
+    CHECK_LT(delivery_, std::numeric_limits<uint64_t>::max());
+    std::string body;
+    std::string payload;
+    CHECK(PackGuardBlockEvent(
+        {subscription, ++delivery_, static_cast<uint32_t>(event->GetTrafficClass()),
+         static_cast<uint32_t>(event->GetReason()), event->GetUrlOrHost().ToString(),
+         event->GetEntryPoint().ToString(), event->GetDroppedBefore(),
+         event->GetViewId(), event->GetDocumentId()},
+        &body));
+    CHECK(PackExtension({Feature::kGuard, 0, kGuardBlockEvent, std::move(body)},
+                        &payload));
+    consumed_ = std::move(consumed);
+    emit_({Message::kExtensionEvent, {}, 0, {}, std::move(payload)});
+  }
+
+  bool Acknowledge(const std::string& payload) {
+    uint64_t delivery = 0;
+    if (!ParseUnsigned(payload, &delivery) || !delivery || delivery > delivery_)
+      return false;
+    // A replacement may have retired a previously emitted event before its
+    // acknowledgement arrived. It must not release a later delivery.
+    if (delivery == delivery_ && consumed_)
+      std::move(consumed_).Run();
+    return true;
+  }
+
+  // RunBrowser owns the context pointer and clears the Guard observer before
+  // releasing that context. No observer callback retains the guest process.
+  const CefRefPtr<CefRequestContext>& context_;
+  const Emit emit_;
+  bool subscribed_ = false;
+  uint64_t last_subscription_ = 0;
+  uint64_t delivery_ = 0;
+  base::OnceClosure consumed_;
+  base::WeakPtrFactory<GuardHost> weak_factory_{this};
+};
+
 class ContextReady final : public CefRequestContextHandler {
  public:
   explicit ContextReady(std::shared_ptr<bool> ready) : ready_(std::move(ready)) {}
@@ -1220,6 +1355,15 @@ int RunBrowser(const CefMainArgs& args) {
   report.filesystem = developmental ? Protection::kUnavailable : Protection::kDataWritesDenied;
   report.ram_scratch = true;
   ControlQueue outgoing;
+  auto emit = [&outgoing, &peer](Envelope envelope) {
+    outgoing.Push(std::move(envelope), peer.HasPendingSend());
+  };
+  GuardHost guard_host(context, emit);
+  providers.Install(Feature::kGuard, Provider{
+      [&guard_host](const Owner& owner, const std::string& operation,
+               const std::string& payload, ProviderReply reply) {
+        guard_host.Call(owner, operation, payload, std::move(reply));
+      }});
   Envelope prepared;
   prepared.message = Message::kPrepared;
   std::string active_limits;
@@ -1228,7 +1372,7 @@ int RunBrowser(const CefMainArgs& args) {
     if (providers.Available(static_cast<Feature>(index)))
       features |= uint64_t{1} << index;
   features &= supported_features;
-  static_assert(kMaxControlPayload >= url::kMaxURLChars + 4);
+  static_assert(kMaxControlPayload >= url::kMaxURLChars + 512);
   CefRefPtr<LinuxSandboxPreflight> preflight;
   bool prepared_queued = false;
   bool prepared_delivered = false;
@@ -1247,9 +1391,6 @@ int RunBrowser(const CefMainArgs& args) {
   bool failed = false;
   bool closing = false;
   uint64_t last_extension = 0;
-  auto emit = [&outgoing, &peer](Envelope envelope) {
-    outgoing.Push(std::move(envelope), peer.HasPendingSend());
-  };
   auto gpu_pictures_lost = [&] { gpu_picture_failed = true; };
   auto picture_sent = [&](bool gpu) {
     if (gpu) {
@@ -1380,6 +1521,7 @@ int RunBrowser(const CefMainArgs& args) {
     if (media_diagnostics && session.state() == State::kActive)
       content::MediaInternals::GetInstance()->SetAlloyGuestMediaObserver({});
 #endif
+    guard_host.Clear();
     providers.Close();
     popups->Close();
     session.BeginClose();

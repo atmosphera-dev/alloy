@@ -13,6 +13,7 @@
 #include "include/alloy/alloy_guest_integration.h"
 #include "include/alloy/alloy_guest_accessibility.h"
 #include "include/alloy/alloy_guest_namespace_lock.h"
+#include "include/alloy/alloy_guard.h"
 
 #if CEF_API_ADDED(CEF_EXPERIMENTAL)
 class AlloyGuestSession;
@@ -251,6 +252,37 @@ class AlloyGuestSession : public virtual CefBaseRefCounted {
   /*--cef()--*/
   virtual bool CreateView(int width, int height,
                            CefRefPtr<AlloyGuestViewHandler> handler) = 0;
+  ///
+  /// Read guest-native traffic preferences and policy provenance while ACTIVE.
+  /// True means queued. |callback| receives the guest snapshot or NULL.
+  ///
+  /*--cef()--*/
+  virtual bool GetTrafficSettings(
+      CefRefPtr<AlloyTrafficSettingsCallback> callback) = 0;
+  ///
+  /// Queue an in-memory update while ACTIVE. |callback| reports whether the
+  /// guest applied the change; managed or nonmodifiable settings are refused.
+  ///
+  /*--cef()--*/
+  virtual bool SetTrafficSetting(
+      alloy_traffic_setting_t setting,
+      bool enabled,
+      CefRefPtr<AlloyGuardUpdateCallback> callback) = 0;
+  ///
+  /// Replace the live session observer while ACTIVE. NULL clears pending
+  /// events and their drop count. True means queued.
+  ///
+  /*--cef(optional_param=observer)--*/
+  virtual bool SetBlockEventObserver(
+      CefRefPtr<AlloyBlockEventObserver> observer) = 0;
+  ///
+  /// Queue a deny-only policy for this ACTIVE session. NULL clears it. Only
+  /// the guest's successful callback reports acceptance; no rules reach disk.
+  ///
+  /*--cef(optional_param=policy)--*/
+  virtual bool SetParentalPolicy(
+      CefRefPtr<AlloyParentalPolicy> policy,
+      CefRefPtr<AlloyGuardUpdateCallback> callback) = 0;
   ///
   /// Stop admitting work immediately; cancel views and close/reap the owned
   /// browser-host and its remaining children gracefully. Page unload handlers

@@ -43,6 +43,7 @@
 #include "brave/alloy/guest/media/media_client.h"
 #include "cef/include/cef_api_hash.h"
 #include "cef/include/cef_version.h"
+#include "cef/libcef/browser/alloy/alloy_guard_impl.h"
 #include "cef/libcef/common/api_version_util.h"
 #include "cef/libcef/common/net/url_util.h"
 #include "net/base/net_errors.h"
@@ -197,6 +198,55 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
     commands.push_back(std::move(command));
     WakeCallback()();
     return true;
+  }
+  bool EnqueueGuard(std::string operation,
+                    std::string payload,
+                    ExtensionCompletion completion = {}) {
+    if (!(features & (1u << static_cast<unsigned>(Feature::kGuard))) ||
+        !FitsExtensionEnvelope(Feature::kGuard, operation, payload)) {
+      return false;
+    }
+    Command command;
+    command.kind = Message::kExtensionCall;
+    command.feature = Feature::kGuard;
+    command.operation = std::move(operation);
+    command.payload = std::move(payload);
+    command.completion = std::move(completion);
+    return Enqueue(std::move(command), "ACTIVE");
+  }
+  bool ObserveGuard(CefRefPtr<AlloyBlockEventObserver> observer) {
+    CefRefPtr<AlloyBlockEventObserver> previous;
+    {
+      std::lock_guard guard(mutex);
+      if (closing || state != "ACTIVE" ||
+          !(features & (1u << static_cast<unsigned>(Feature::kGuard))) ||
+          guard_subscription == std::numeric_limits<uint64_t>::max()) {
+        return false;
+      }
+      ++guard_subscription;
+      Command command;
+      command.kind = Message::kExtensionCall;
+      command.feature = Feature::kGuard;
+      command.operation = kObserveGuardEvents;
+      command.payload = std::to_string(observer ? guard_subscription : 0);
+      previous = std::exchange(guard_observer, std::move(observer));
+      commands.push_back(std::move(command));
+      WakeCallback()();
+    }
+    return true;
+  }
+  CefRefPtr<AlloyBlockEventObserver> GuardObserver(uint64_t subscription) {
+    std::lock_guard guard(mutex);
+    return !closing && state == "ACTIVE" && subscription == guard_subscription
+               ? guard_observer
+               : nullptr;
+  }
+  void ReleaseGuardObserver() {
+    CefRefPtr<AlloyBlockEventObserver> previous;
+    {
+      std::lock_guard guard(mutex);
+      previous = std::move(guard_observer);
+    }
   }
   uint64_t EnqueueNavigation(Command command, const std::atomic<bool>& retired) {
     std::lock_guard guard(mutex);
@@ -603,6 +653,8 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
   Admission admission = Admission::kStarting;
   bool custody_error = false;
   std::deque<Command> commands;
+  uint64_t guard_subscription = 0;
+  CefRefPtr<AlloyBlockEventObserver> guard_observer;
   std::map<uint64_t, NavigationRequests> navigations;
   std::map<uint64_t, Owner> extension_owners;
   ExtensionSinks sinks;
@@ -761,10 +813,99 @@ class SessionImpl final : public AlloyGuestSession {
     command.handler = std::move(handler);
     return core_->Enqueue(std::move(command), "ACTIVE");
   }
+  bool GetTrafficSettings(
+      CefRefPtr<AlloyTrafficSettingsCallback> callback) override {
+    if (!callback)
+      return false;
+    return core_->EnqueueGuard(
+        kGetGuardTraffic, {},
+        [callback = std::move(callback)](ProviderResult result, uint64_t,
+                                        std::string payload) {
+          GuardTrafficSettings snapshot;
+          if (result != ProviderResult::kOk ||
+              !UnpackGuardTrafficSettings(payload, &snapshot)) {
+            callback->OnComplete(nullptr);
+            return;
+          }
+          alloy::guard::TrafficStates states;
+          for (size_t index = 0; index < states.size(); ++index) {
+            const auto& state = snapshot[index];
+            states[index] = alloy::guard::MakeTrafficSettingState(
+                state.enabled, state.managed, state.user_modifiable);
+          }
+          callback->OnComplete(alloy::guard::MakeTrafficSettings(std::move(states)));
+        });
+  }
+  bool SetTrafficSetting(
+      alloy_traffic_setting_t setting,
+      bool enabled,
+      CefRefPtr<AlloyGuardUpdateCallback> callback) override {
+    std::string payload;
+    const auto index = static_cast<size_t>(setting);
+    if (index >= GuardTrafficSettings{}.size() ||
+        !PackFields({std::to_string(index), enabled ? "1" : "0"}, &payload)) {
+      return false;
+    }
+    return UpdateGuard(kSetGuardTraffic, std::move(payload), std::move(callback));
+  }
+  bool SetBlockEventObserver(
+      CefRefPtr<AlloyBlockEventObserver> observer) override {
+    return core_->ObserveGuard(std::move(observer));
+  }
+  bool SetParentalPolicy(CefRefPtr<AlloyParentalPolicy> policy,
+                         CefRefPtr<AlloyGuardUpdateCallback> callback) override {
+    GuardParentalPolicy value;
+    if (policy) {
+      value.denied_classes = policy->GetDeniedClasses();
+      std::vector<CefString> hosts;
+      policy->GetDeniedHosts(hosts);
+      for (const auto& host : hosts)
+        value.denied_hosts.push_back(host.ToString());
+    }
+    std::string payload;
+    return PackGuardParentalPolicy(value, &payload) &&
+           UpdateGuard(kSetGuardPolicy, std::move(payload), std::move(callback));
+  }
   void Close() override { core_->Close(); }
   void Terminate() override { core_->Terminate(); }
 
  private:
+  bool UpdateGuard(std::string operation,
+                   std::string payload,
+                   CefRefPtr<AlloyGuardUpdateCallback> callback) {
+    if (!callback)
+      return false;
+    return core_->EnqueueGuard(
+        std::move(operation), std::move(payload),
+        [callback = std::move(callback)](ProviderResult result, uint64_t,
+                                        std::string) {
+          callback->OnComplete(result == ProviderResult::kOk);
+        });
+  }
+
+  bool DispatchGuardEvent(const Envelope& envelope, Session& session) {
+    ExtensionRequest message;
+    GuardBlockEvent event;
+    if (envelope.owner != Owner{} ||
+        !UnpackExtension(envelope.payload, &message) ||
+        message.feature != Feature::kGuard || message.id ||
+        message.operation != kGuardBlockEvent ||
+        !UnpackGuardBlockEvent(message.payload, &event)) {
+      return false;
+    }
+    if (session.state() == State::kActive) {
+      if (auto observer = core_->GuardObserver(event.subscription)) {
+        observer->OnBlockEvent(alloy::guard::MakeBlockEvent(
+            static_cast<alloy_traffic_class_t>(event.traffic_class),
+            static_cast<alloy_block_reason_t>(event.reason), event.url_or_host,
+            event.entry_point, event.dropped_before, event.view_id,
+            event.document_id));
+      }
+      core_->EnqueueGuard(kConsumeGuardBlockEvent, std::to_string(event.delivery));
+    }
+    return true;
+  }
+
   void StateChanged(const std::string& state) {
     if (core_->SetState(state)) handler_->OnStateChanged(this, state);
   }
@@ -848,7 +989,10 @@ class SessionImpl final : public AlloyGuestSession {
       auto match = pending_extensions_.Take(reply.id, envelope.owner, reply.feature, &pending);
       if (match == ExtensionReplies::Match::kUnknown) return true;
       if (match == ExtensionReplies::Match::kInvalid) return false;
-      reply.result = SettleExtensionReply(pending, reply.result, session->Owns(pending.owner),
+      const bool current = IsSessionScopedCall(pending.feature)
+          ? session->state() == State::kActive && !core_->IsClosing()
+          : session->Owns(pending.owner);
+      reply.result = SettleExtensionReply(pending, reply.result, current,
                                           session->Find(pending.owner.view).has_value());
       if (pending.completion) pending.completion(reply.result, reply.completed_us, std::move(reply.payload));
       return true;
@@ -898,6 +1042,8 @@ class SessionImpl final : public AlloyGuestSession {
       *reason = "closed";
       return false;
     }
+    if (envelope.message == Message::kExtensionEvent && !envelope.owner.view)
+      return DispatchGuardEvent(envelope, *session);
     auto found = views_.find(envelope.owner.view);
     if (found == views_.end())
       return true;  // An already retired original owner cannot be resurrected.
@@ -1112,7 +1258,9 @@ class SessionImpl final : public AlloyGuestSession {
             continue;
           }
         } else {
-          auto owner = session.Find(command.view);
+          auto owner = IsSessionScopedCall(command.feature)
+              ? std::optional<Owner>(Owner{})
+              : session.Find(command.view);
           if (!owner) {
             if (command.completion) command.completion(ProviderResult::kCancelled, 0, {});
             continue;
@@ -1247,6 +1395,7 @@ class SessionImpl final : public AlloyGuestSession {
       CancelView(views_.begin()->first, reason == "failed" ? "failed" : "cancelled",
                  native_closed);
     pending_extensions_.Cancel();
+    core_->ReleaseGuardObserver();
     // EOF is a close request to the supervisor, which serializes it against
     // registration, terminates/reaps members, and only then exits.
     int cleanup = ReapSupervisor(&child);

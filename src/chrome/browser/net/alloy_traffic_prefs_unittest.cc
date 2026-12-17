@@ -120,5 +120,56 @@ TEST_F(AlloyTrafficPolicyTest, AllCurrentNetworkPredictionPolicyValues) {
     EXPECT_TRUE(prefs_->FindPreference(kPreconnectEnabled)->IsManaged());
   }
 }
+
+TEST_F(AlloyTrafficPolicyTest, TypedSettingsRefuseManagedWrites) {
+  const auto setting = TrafficSetting::kOpenSearch;
+  ASSERT_TRUE(SetTrafficSetting(*prefs_, setting, true));
+  EXPECT_EQ(GetTrafficSetting(*prefs_, setting),
+            (TrafficSettingState{true, false, true}));
+
+  policy::PolicyMap policies;
+  Set(policies, "AlloyOpenSearchEnabled", base::Value(false));
+  UpdateProviderPolicy(policies);
+  EXPECT_EQ(GetTrafficSetting(*prefs_, setting),
+            (TrafficSettingState{false, true, false}));
+  EXPECT_FALSE(SetTrafficSetting(*prefs_, setting, false));
+  EXPECT_FALSE(SetTrafficSetting(*prefs_, setting, true));
+
+  policies.Clear();
+  UpdateProviderPolicy(policies);
+  EXPECT_EQ(GetTrafficSetting(*prefs_, setting),
+            (TrafficSettingState{true, false, true}));
+  const auto invalid = static_cast<TrafficSetting>(99);
+  EXPECT_FALSE(GetTrafficSetting(*prefs_, invalid).has_value());
+  EXPECT_FALSE(SetTrafficSetting(*prefs_, invalid, true));
+}
+
+TEST_F(AlloyTrafficPolicyTest, TypedObserverReportsProvenanceOnlyChanges) {
+  using Change = std::pair<TrafficSetting, TrafficSettingState>;
+  std::vector<Change> observed;
+  {
+    TrafficSettingsObserver observer(
+        *prefs_, base::BindRepeating(
+                     [](std::vector<Change>* changes, TrafficSetting setting,
+                        TrafficSettingState state) {
+                       changes->emplace_back(setting, state);
+                     },
+                     &observed));
+    policy::PolicyMap policies;
+    Set(policies, "AlloyFaviconsEnabled", base::Value(true));
+    UpdateProviderPolicy(policies);
+    prefs_->SetBoolean(kFaviconsEnabled, false);
+    ASSERT_EQ(observed.size(), 1u);
+    EXPECT_EQ(observed[0],
+              (Change{TrafficSetting::kFavicons, {true, true, false}}));
+    policies.Clear();
+    UpdateProviderPolicy(policies);
+    ASSERT_EQ(observed.size(), 2u);
+    EXPECT_EQ(observed[1],
+              (Change{TrafficSetting::kFavicons, {false, false, true}}));
+  }
+  EXPECT_TRUE(SetTrafficSetting(*prefs_, TrafficSetting::kFavicons, true));
+  EXPECT_EQ(observed.size(), 2u);
+}
 }  // namespace
 }  // namespace alloy

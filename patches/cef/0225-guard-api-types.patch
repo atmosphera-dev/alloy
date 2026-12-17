@@ -1,0 +1,49 @@
+diff --git a/include/internal/cef_types.h b/include/internal/cef_types.h
+--- a/include/internal/cef_types.h
++++ b/include/internal/cef_types.h
+@@ -4416,6 +4416,45 @@
+   ALLOY_PLAYOUT_FLAG_NONE = 0,
+   ALLOY_PLAYOUT_FLAG_DISCONTINUITY = 1 << 0,
+ } alloy_playout_flags_t;
+ 
++///
++/// EXPERIMENTAL: The native Guard class. Bit N of a policy mask denies
++/// class N, except UNKNOWN, which is not a valid policy bit.
++///
++typedef enum {
++  ALLOY_TRAFFIC_CLASS_PAGE_LOAD = 0,
++  ALLOY_TRAFFIC_CLASS_PAGE_DOWNLOAD = 1,
++  ALLOY_TRAFFIC_CLASS_SERVICE_WORKER = 2,
++  ALLOY_TRAFFIC_CLASS_WEB_SOCKET = 3,
++  ALLOY_TRAFFIC_CLASS_WEB_TRANSPORT = 4,
++  ALLOY_TRAFFIC_CLASS_WEB_RTC = 5,
++  ALLOY_TRAFFIC_CLASS_ON_BEHALF_OF_PAGE = 6,
++  ALLOY_TRAFFIC_CLASS_BROWSER_SERVICE = 7,
++  ALLOY_TRAFFIC_CLASS_UNANNOTATED = 8,
++  ALLOY_TRAFFIC_CLASS_UNKNOWN = 9,
++} alloy_traffic_class_t;
++
++///
++/// EXPERIMENTAL: The admission rule that denied the operation.
++///
++typedef enum {
++  ALLOY_BLOCK_REASON_GUARD_CLASS_DENIED = 0,
++  ALLOY_BLOCK_REASON_TRAFFIC_TOGGLE_OFF = 1,
++  ALLOY_BLOCK_REASON_PARENTAL_POLICY_DENIED = 2,
++  ALLOY_BLOCK_REASON_UNANNOTATED_DENIED = 3,
++  ALLOY_BLOCK_REASON_BYPASS_CLOSED = 4,
++  ALLOY_BLOCK_REASON_OTHER = 5,
++} alloy_block_reason_t;
++
++///
++/// EXPERIMENTAL: Independently controlled native traffic preferences.
++///
++typedef enum {
++  ALLOY_TRAFFIC_SETTING_FAVICONS = 0,
++  ALLOY_TRAFFIC_SETTING_OPEN_SEARCH = 1,
++  ALLOY_TRAFFIC_SETTING_DNS_PREFETCH = 2,
++  ALLOY_TRAFFIC_SETTING_PRECONNECT = 3,
++} alloy_traffic_setting_t;
++
+ #endif
+ 

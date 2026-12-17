@@ -102,6 +102,54 @@ TEST(GuestProtocol, FieldsRejectTrailingAndTruncatedInputWithoutPartialResult) {
   EXPECT_EQ("one", fields[0]);
   EXPECT_FALSE(PackFields({std::string(kMaxControlPayload, 'x')}, &payload));
 }
+
+TEST(GuestProtocol, GuardTrafficSettingsPreserveManagedProvenance) {
+  const GuardTrafficSettings settings = {{{true, true, false},
+                                          {false, false, true},
+                                          {true, false, true},
+                                          {false, false, false}}};
+  std::string wire;
+  ASSERT_TRUE(PackGuardTrafficSettings(settings, &wire));
+  GuardTrafficSettings received = {};
+  ASSERT_TRUE(UnpackGuardTrafficSettings(wire, &received));
+  EXPECT_EQ(settings, received);
+  EXPECT_FALSE(UnpackGuardTrafficSettings(wire + 'x', &received));
+  EXPECT_EQ(settings, received);
+}
+
+TEST(GuestProtocol, GuardBlockEventPreservesDropCountAndSubscription) {
+  const GuardBlockEvent event{42, 1, 0, 2, "https://blocked.example/",
+                              "ResolveHost", UINT32_MAX, 0, 0};
+  std::string wire;
+  ASSERT_TRUE(PackGuardBlockEvent(event, &wire));
+  GuardBlockEvent received;
+  ASSERT_TRUE(UnpackGuardBlockEvent(wire, &received));
+  EXPECT_EQ(event, received);
+
+  ASSERT_TRUE(PackFields({"42", "1", "0", "2", "blocked.example", "ResolveHost",
+                          "4294967296", "0", "0"}, &wire));
+  EXPECT_FALSE(UnpackGuardBlockEvent(wire, &received));
+  ASSERT_TRUE(PackFields({"0", "1", "0", "2", "blocked.example", "ResolveHost",
+                          "0", "0", "0"}, &wire));
+  EXPECT_FALSE(UnpackGuardBlockEvent(wire, &received));
+  EXPECT_EQ(event, received);
+}
+
+TEST(GuestProtocol, GuardParentalPolicyPreservesDenyOnlyMaskAndClear) {
+  const GuardParentalPolicy policy{1u << 5, {"example.test", "127.0.0.1"}};
+  std::string wire;
+  ASSERT_TRUE(PackGuardParentalPolicy(policy, &wire));
+  GuardParentalPolicy received;
+  ASSERT_TRUE(UnpackGuardParentalPolicy(wire, &received));
+  EXPECT_EQ(policy, received);
+  ASSERT_TRUE(PackFields({"512", "0", ""}, &wire));
+  EXPECT_FALSE(UnpackGuardParentalPolicy(wire, &received));
+  EXPECT_EQ(policy, received);
+  ASSERT_TRUE(PackGuardParentalPolicy({}, &wire));
+  ASSERT_TRUE(UnpackGuardParentalPolicy(wire, &received));
+  EXPECT_EQ(GuardParentalPolicy{}, received);
+}
+
 TEST(GuestProtocol, ControlFieldsAreNotLimitedToOneSocketPacket) {
   // Chromium's pinned URL limit is 2 MiB, not a 16-bit string/packet limit.
   std::string payload;
@@ -447,6 +495,48 @@ TEST(GuestProviders, UnsupportedNeverInvokesNativeFallback) {
     EXPECT_EQ(1, count);
   }
 }
+TEST(GuestProviders, GuardCommandsBelongToTheAdmittedSession) {
+  std::deque<std::function<void()>> posted;
+  ProviderReply complete;
+  Providers providers(
+      [](const Owner&) { return true; }, [](uint64_t) { return true; },
+      [&](std::function<void()> task) { posted.push_back(std::move(task)); });
+  ASSERT_TRUE(providers.Install(Feature::kGuard, Provider{
+      [&](const Owner& owner, const std::string& operation,
+          const std::string&, ProviderReply reply) {
+        EXPECT_EQ(Owner{}, owner);
+        EXPECT_EQ(kGetGuardTraffic, operation);
+        complete = std::move(reply);
+      }}));
+  std::vector<ProviderResult> results;
+  auto reply = [&](ProviderResult result, std::string) {
+    results.push_back(result);
+  };
+  providers.Invoke(Feature::kGuard, {}, kGetGuardTraffic, {}, reply);
+  providers.Admit();
+  const Owner view{1, 2, 3, 4};
+  providers.Invoke(Feature::kGuard, view, kGetGuardTraffic, {}, reply);
+  EXPECT_FALSE(complete);
+  EXPECT_EQ((std::vector{ProviderResult::kCancelled, ProviderResult::kCancelled}),
+            results);
+
+  providers.Invoke(Feature::kGuard, {}, kGetGuardTraffic, {}, reply);
+  ASSERT_TRUE(complete);
+  providers.Cancel(view);
+  providers.CancelView(view.view);
+  complete(ProviderResult::kOk, "native-snapshot");
+  ASSERT_EQ(posted.size(), 1u);
+  posted.front()();
+  posted.pop_front();
+  ASSERT_EQ(results.size(), 3u);
+  EXPECT_EQ(ProviderResult::kOk, results.back());
+
+  providers.Invoke(Feature::kGuard, {}, kGetGuardTraffic, {}, reply);
+  providers.Close();
+  ASSERT_EQ(results.size(), 4u);
+  EXPECT_EQ(ProviderResult::kCancelled, results.back());
+}
+
 TEST(GuestProviders, LateAndDuplicateRepliesStayWithOriginalOwner) {
   auto session = Active();
   auto owner = session.CreateView();

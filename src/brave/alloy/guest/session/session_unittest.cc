@@ -4,6 +4,7 @@
 #include "brave/alloy/guest/providers.h"
 #include "brave/alloy/guest/session/control_queue.h"
 #include "brave/alloy/guest/session/extensions.h"
+#include "brave/alloy/status/data_readiness.h"
 #include "brave/alloy/guest/session/view_referee.h"
 
 #include <dirent.h>
@@ -133,6 +134,65 @@ TEST(GuestProtocol, GuardBlockEventPreservesDropCountAndSubscription) {
                           "0", "0", "0"}, &wire));
   EXPECT_FALSE(UnpackGuardBlockEvent(wire, &received));
   EXPECT_EQ(event, received);
+}
+
+TEST(GuestProtocol, ReadinessPreservesProviderAndDictionaryEvidence) {
+  using status::DataProvider;
+  using status::DataState;
+  status::DataReadinessSnapshot snapshot;
+  snapshot.providers[static_cast<size_t>(DataProvider::kLocalDataFiles)] =
+      {DataState::kReady, 7, "1.2.3"};
+  snapshot.providers[static_cast<size_t>(DataProvider::kSpellcheckDictionary)] =
+      {DataState::kLoading, 13, std::nullopt};
+  snapshot.dictionaries.emplace(
+      "en-US", status::ProviderReadiness{DataState::kReady, 4, std::nullopt});
+  snapshot.dictionaries.emplace(
+      "fr", status::ProviderReadiness{DataState::kLoading, 2, std::nullopt});
+  std::string wire;
+  ASSERT_TRUE(PackStatusReadiness(19, snapshot, &wire));
+  uint64_t subscription = 0;
+  status::DataReadinessSnapshot received;
+  ASSERT_TRUE(UnpackStatusReadiness(wire, &subscription, &received));
+  EXPECT_EQ(19u, subscription);
+  EXPECT_EQ(snapshot.providers, received.providers);
+  EXPECT_EQ(snapshot.dictionaries, received.dictionaries);
+  EXPECT_FALSE(UnpackStatusReadiness(wire + 'x', &subscription, &received));
+}
+
+TEST(GuestProtocol, ReadinessObserverRetiresOnUnbindReplacementAndClose) {
+  StatusSubscription slot;
+  const auto first = slot.Replace(true);
+  ASSERT_TRUE(first);
+  EXPECT_TRUE(slot.Matches(*first));
+  EXPECT_EQ(0u, slot.Replace(false));
+  EXPECT_FALSE(slot.Matches(*first));
+  EXPECT_FALSE(slot.Matches(0));
+  const auto second = slot.Replace(true);
+  ASSERT_TRUE(second);
+  EXPECT_GT(*second, *first);
+  EXPECT_FALSE(slot.Matches(*first));
+  EXPECT_TRUE(slot.Matches(*second));
+  slot.Retire();
+  EXPECT_FALSE(slot.Matches(*second));
+  EXPECT_FALSE(slot.Replace(true));
+}
+
+TEST(GuestProtocol, StatusRequestsKeepTheirSessionOrViewAuthority) {
+  EXPECT_TRUE(IsSessionScopedCall(Feature::kStatus, kGetStatusReadiness));
+  EXPECT_TRUE(IsSessionScopedCall(Feature::kStatus, kObserveStatusReadiness));
+  EXPECT_FALSE(IsSessionScopedCall(Feature::kStatus, kGetStatusProtection));
+  EXPECT_TRUE(IsViewScopedCall(Feature::kStatus, kGetStatusProtection));
+  EXPECT_FALSE(IsViewScopedCall(Feature::kStatus, kGetStatusReadiness));
+}
+
+TEST(GuestProtocol, ProtectionPreservesNativeValuesAndRejectsInvalidModes) {
+  const StatusProtection protection{true, 1, 2, true, 1, true, false, 2};
+  std::string wire;
+  ASSERT_TRUE(PackStatusProtection(protection, &wire));
+  StatusProtection received;
+  ASSERT_TRUE(UnpackStatusProtection(wire, &received));
+  EXPECT_EQ(protection, received);
+  EXPECT_FALSE(UnpackStatusProtection("19000000", &received));
 }
 
 TEST(GuestProtocol, GuardParentalPolicyPreservesDenyOnlyMaskAndClear) {

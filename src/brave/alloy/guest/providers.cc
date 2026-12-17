@@ -30,6 +30,7 @@ Providers::Providers(Owns owns, Lives lives, Post post)
   providers_.emplace(Feature::kNamespaceLock, NamespaceLockProvider());
   providers_.emplace(Feature::kCapture, CaptureProvider());
   providers_.emplace(Feature::kGuard, Provider{});
+  providers_.emplace(Feature::kStatus, Provider{});
 }
 Providers::~Providers() {
   Close();
@@ -58,7 +59,7 @@ void Providers::Invoke(Feature feature, Owner owner, const std::string& operatio
   const bool view_scoped =
       !check && IsViewScopedCall(feature, operation) &&
       (!resource.is_valid() || IsCaptureResource(feature, operation));
-  const bool session_scoped = IsSessionScopedCall(feature);
+  const bool session_scoped = IsSessionScopedCall(feature, operation);
   const bool admitted_owner = session_scoped
       ? owner == Owner{} && !release && !check && !resource.is_valid()
       : owner.request && (release || (view_scoped ? lives_(owner.view) : owns_(owner)));

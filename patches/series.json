@@ -1424,6 +1424,36 @@
       "stage": "after-prune"
     },
     {
+      "patch": "brave-core/0225-bundled-data-readiness.patch",
+      "root": "brave",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0225-bundled-dictionary-readiness.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "brave-core/0226-effective-custom-filter-state.patch",
+      "root": "brave",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0226-status-internals.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0229-status-api-types.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0230-status-api-implementation.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
       "patch": "chromium/0229-app-network-boundary.patch",
       "root": ".",
       "stage": "after-prune"

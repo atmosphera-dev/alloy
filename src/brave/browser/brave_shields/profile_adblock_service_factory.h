@@ -11,6 +11,9 @@ class AdBlockService;
 // UI-sequence lookup from original browser ownership, never a resource URL or
 // an OTR parent. Null means refusal for that declared Alloy context.
 AdBlockService* AdBlockServiceForContext(content::BrowserContext&);
+// Read-only inspection of an already attached Alloy profile service.
+AdBlockService* ExistingProfileAdBlockService(content::BrowserContext&);
+AdBlockService* ExistingAdBlockServiceForContext(content::BrowserContext&);
 PrefService* AdBlockPrefsForContext(content::BrowserContext&);
 // Capture at admission; continuations may resolve only this original owner.
 class AdBlockServiceLease {

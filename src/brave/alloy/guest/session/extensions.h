@@ -8,11 +8,13 @@
 #include <functional>
 #include <memory>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 #include "brave/alloy/guest/providers.h"
 #include "brave/alloy/guest/stream/resource_lane.h"
 #include "brave/alloy/guest/stream/interaction.h"
+#include "brave/alloy/status/data_readiness.h"
 
 namespace alloy::guest {
 class ViewReferee;
@@ -59,11 +61,19 @@ inline constexpr char kCaptureRevokeOperation[] = "capture-revoke";
 // packet replies or release mapped camera/display frame slots early. Capture
 // brokers and hosts enforce exact inner stream/document ticket ownership.
 // Only the view's retirement ends them.
+inline constexpr char kGetStatusReadiness[] = "get-data-readiness";
+inline constexpr char kObserveStatusReadiness[] = "observe-data-readiness";
+inline constexpr char kStatusReadinessChanged[] = "data-readiness-changed";
+inline constexpr char kGetStatusProtection[] = "get-effective-protection";
 inline bool IsViewScopedCall(Feature feature, std::string_view operation) {
-  return feature == Feature::kCapture && !operation.empty();
+  return (feature == Feature::kCapture && !operation.empty()) ||
+         (feature == Feature::kStatus && operation == kGetStatusProtection);
 }
-inline bool IsSessionScopedCall(Feature feature) {
-  return feature == Feature::kGuard;
+inline bool IsSessionScopedCall(Feature feature, std::string_view operation) {
+  return feature == Feature::kGuard ||
+         (feature == Feature::kStatus &&
+          (operation == kGetStatusReadiness ||
+           operation == kObserveStatusReadiness));
 }
 inline bool HasInteractionReceipt(Feature feature, std::string_view operation) {
   return (feature == Feature::kStream && (operation == "input" ||
@@ -140,7 +150,43 @@ bool UnpackGuardBlockEvent(const std::string& payload, GuardBlockEvent* event);
 bool PackGuardParentalPolicy(const GuardParentalPolicy& policy,
                              std::string* payload);
 bool UnpackGuardParentalPolicy(const std::string& payload,
-                               GuardParentalPolicy* policy);
+                                GuardParentalPolicy* policy);
+
+bool PackStatusReadiness(uint64_t subscription,
+                         const status::DataReadinessSnapshot& data,
+                         std::string* payload);
+bool UnpackStatusReadiness(const std::string& payload,
+                           uint64_t* subscription,
+                           status::DataReadinessSnapshot* data);
+
+// Wire modes are the explicit values in the experimental SDK enums.
+struct StatusProtection {
+  bool shields_enabled = false;
+  uint8_t adblock_mode = 0;
+  uint8_t fingerprint_mode = 0;
+  bool noscript_enabled = false;
+  uint8_t cookie_blocking = 0;
+  bool adblock_data_ready = false;
+  bool custom_filters_active = false;
+  uint8_t embedded_state_scope = 0;
+  bool operator==(const StatusProtection&) const = default;
+};
+
+bool PackStatusProtection(StatusProtection data, std::string* payload);
+bool UnpackStatusProtection(const std::string& payload, StatusProtection* data);
+
+// The client asks for monotonic IDs so an event from a replaced observer
+// cannot reach the current one. The owner serializes operations on this slot.
+class StatusSubscription {
+ public:
+  std::optional<uint64_t> Replace(bool bound);
+  bool Matches(uint64_t id) const;
+  void Retire();
+
+ private:
+  uint64_t next_ = 1;
+  uint64_t current_ = 0;
+};
 
 class ExtensionSink {
  public:

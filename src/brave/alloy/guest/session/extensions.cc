@@ -156,6 +156,131 @@ bool UnpackGuardParentalPolicy(const std::string& payload,
   return true;
 }
 
+namespace {
+
+void AppendReadiness(std::vector<std::string>& fields,
+                     const status::ProviderReadiness& value) {
+  fields.push_back(std::to_string(static_cast<unsigned>(value.state)));
+  fields.push_back(std::to_string(value.generation));
+  fields.push_back(value.version.value_or(""));
+}
+
+bool ReadProvider(const std::vector<std::string>& fields,
+                  size_t offset,
+                  status::ProviderReadiness* result) {
+  uint64_t state = 0;
+  if (!ParseUnsigned(fields[offset], &state) ||
+      state > static_cast<unsigned>(status::DataState::kFailed) ||
+      !ParseUnsigned(fields[offset + 1], &result->generation))
+    return false;
+  result->state = static_cast<status::DataState>(state);
+  if (!fields[offset + 2].empty())
+    result->version = fields[offset + 2];
+  return true;
+}
+
+constexpr size_t kReadinessHeaderFields = 2;
+constexpr size_t kProviderFields = 3;
+constexpr size_t kDictionaryFields = 1 + kProviderFields;
+
+}  // namespace
+
+bool PackStatusReadiness(uint64_t subscription,
+                         const status::DataReadinessSnapshot& data,
+                         std::string* payload) {
+  std::vector<std::string> fields;
+  for (const auto& value : data.providers)
+    AppendReadiness(fields, value);
+  for (const auto& [language, value] : data.dictionaries) {
+    fields.push_back(language);
+    AppendReadiness(fields, value);
+  }
+  std::string body;
+  return PackFields(fields, &body) &&
+         PackFields({std::to_string(subscription),
+                     std::to_string(data.dictionaries.size()), std::move(body)},
+                    payload);
+}
+
+bool UnpackStatusReadiness(const std::string& payload,
+                           uint64_t* subscription,
+                           status::DataReadinessSnapshot* data) {
+  std::vector<std::string> header;
+  uint64_t id = 0;
+  uint64_t count = 0;
+  if (!UnpackFields(payload, kReadinessHeaderFields + 1, &header) ||
+      !ParseUnsigned(header[0], &id) || !ParseUnsigned(header[1], &count) ||
+      count > header[2].size() / (4 * kDictionaryFields)) {
+    return false;
+  }
+  status::DataReadinessSnapshot value;
+  std::vector<std::string> fields;
+  if (!UnpackFields(header[2],
+                    value.providers.size() * kProviderFields +
+                        count * kDictionaryFields,
+                    &fields))
+    return false;
+  size_t offset = 0;
+  for (auto& provider : value.providers) {
+    if (!ReadProvider(fields, offset, &provider))
+      return false;
+    offset += kProviderFields;
+  }
+  for (; offset < fields.size(); offset += kDictionaryFields) {
+    status::ProviderReadiness dictionary;
+    if (fields[offset].empty() ||
+        !ReadProvider(fields, offset + 1, &dictionary) ||
+        !value.dictionaries.emplace(fields[offset], std::move(dictionary)).second)
+      return false;
+  }
+  *subscription = id;
+  *data = std::move(value);
+  return true;
+}
+
+bool PackStatusProtection(StatusProtection data, std::string* payload) {
+  if (data.adblock_mode > 2 || data.fingerprint_mode > 2 ||
+      data.cookie_blocking > 2 || data.embedded_state_scope > 2)
+    return false;
+  *payload = {GuardBit(data.shields_enabled), char('0' + data.adblock_mode),
+              char('0' + data.fingerprint_mode), GuardBit(data.noscript_enabled),
+              char('0' + data.cookie_blocking), GuardBit(data.adblock_data_ready),
+              GuardBit(data.custom_filters_active),
+              char('0' + data.embedded_state_scope)};
+  return true;
+}
+
+bool UnpackStatusProtection(const std::string& payload, StatusProtection* data) {
+  constexpr std::string_view limits = "12212112";
+  if (payload.size() != limits.size())
+    return false;
+  for (size_t i = 0; i < limits.size(); ++i) {
+    if (payload[i] < '0' || payload[i] > limits[i])
+      return false;
+  }
+  *data = {payload[0] == '1', static_cast<uint8_t>(payload[1] - '0'),
+           static_cast<uint8_t>(payload[2] - '0'), payload[3] == '1',
+           static_cast<uint8_t>(payload[4] - '0'), payload[5] == '1',
+           payload[6] == '1', static_cast<uint8_t>(payload[7] - '0')};
+  return true;
+}
+
+std::optional<uint64_t> StatusSubscription::Replace(bool bound) {
+  if (!next_)
+    return std::nullopt;
+  current_ = bound ? next_++ : 0;
+  return current_;
+}
+
+bool StatusSubscription::Matches(uint64_t id) const {
+  return id && id == current_;
+}
+
+void StatusSubscription::Retire() {
+  current_ = 0;
+  next_ = 0;
+}
+
 bool PackExtension(const ExtensionRequest& request, std::string* payload) {
   return PackFields({std::to_string(static_cast<int>(request.feature)),
                      std::to_string(request.id), request.operation,

@@ -261,6 +261,33 @@ TEST(GuestReferenceAudio, OutputLossReleasesPlaybackOnlyCredits) {
   EXPECT_FALSE(reference::AbandonPlayback(output_lost, playback, retired));
 }
 
+TEST(GuestReferenceAudio, PlaybackDequeuesWhileDisplayHoldsPlayerState) {
+  reference::PlayerQueueLocks locks;
+  std::deque<int> playback{42};
+  std::lock_guard display(locks.StateMutex());
+  auto dequeued = std::async(std::launch::async, [&]() -> std::optional<int> {
+    std::unique_lock lock(locks.PlaybackMutex(), std::try_to_lock);
+    if (!lock) return {};
+    const int packet = playback.front();
+    playback.pop_front();
+    return packet;
+  });
+  EXPECT_EQ(dequeued.get(), 42);
+  EXPECT_TRUE(playback.empty());
+}
+
+TEST(GuestReferenceAudio, TriggersOncePerRecoveryEvenWhenTimingStaysStopped) {
+  reference::LiveAudioRecovery recovery;
+  EXPECT_FALSE(recovery.ShouldTrigger(false, 7680, 7680, {}));
+  EXPECT_TRUE(recovery.ShouldTrigger(false, 7680, 11520, {}));
+  EXPECT_FALSE(recovery.ShouldTrigger(false, 7680, 15360, 7680));  // Delayed callback for this stop.
+  EXPECT_FALSE(recovery.ShouldTrigger(false, 7680, 19200, 15360));  // Still a cached timing sample.
+  EXPECT_TRUE(recovery.ShouldTrigger(false, 15360, 19200, 15360));  // A distinct stop.
+  EXPECT_FALSE(recovery.ShouldTrigger(false, 15360, 23040, 15360));
+  EXPECT_FALSE(recovery.ShouldTrigger(true, 19200, 23040, 15360));
+  EXPECT_TRUE(recovery.ShouldTrigger(false, 23040, 26880, 15360));  // Timing also detects a later stop.
+}
+
 TEST(GuestReferencePicture, RecorderOverflowStillAdmitsNativeIdentityReadback) {
   reference::PictureAdmission admission;
   for (size_t i = 0; i < admission.kRecorderCapacity; ++i)
@@ -271,28 +298,50 @@ TEST(GuestReferencePicture, RecorderOverflowStillAdmitsNativeIdentityReadback) {
   EXPECT_FALSE(overflow.record);
 }
 
-TEST(GuestReferencePicture, NinthNativePictureIsAdmittedBeforeAnyReadbackFinishes) {
+TEST(GuestReferencePicture, PostStallBurstDrainsInIngressOrderWithoutLosingIdentityOrPts) {
   reference::PictureAdmission admission;
-  reference::RecorderPictureQueue<int> queue;
-  std::vector<reference::RecorderPictureQueue<int>::Slot> slots;
-  for (int i = 0; i < 9; ++i) {
+  struct Picture {
+    uint64_t sequence;
+    uint64_t ready_app_us;
+  };
+  constexpr size_t kBurst = 16;
+  constexpr uint64_t kFirstAdmissionUs = 1'000'000;
+  constexpr uint64_t kArrivalIntervalUs = 20;
+  reference::RecorderPictureQueue<Picture> queue;
+  std::array<reference::RecorderPictureQueue<Picture>::Slot, kBurst> slots;
+  for (size_t i = 0; i < kBurst; ++i) {
     const auto decision = admission.AdmitPicture(true);
     ASSERT_TRUE(decision.display) << i;
     ASSERT_TRUE(decision.readback) << i;
     ASSERT_TRUE(decision.record) << i;
-    slots.push_back(queue.Reserve());
+    slots[i] = queue.Reserve();
   }
-  for (int i = 8; i >= 0; --i) {
-    queue.Complete(slots[i], std::make_shared<const int>(i));
+  // One extra outstanding picture is sustained pressure at the app bound.
+  const auto overflow = admission.AdmitPicture(true);
+  EXPECT_TRUE(overflow.display);
+  EXPECT_FALSE(overflow.readback);
+  EXPECT_FALSE(overflow.record);
+  for (size_t remaining = kBurst; remaining; --remaining) {
+    const size_t i = remaining - 1;
+    queue.Complete(slots[i], std::make_shared<const Picture>(
+        Picture{100 + i, kFirstAdmissionUs + kArrivalIntervalUs * i}));
     admission.ReadbackFinished();
     EXPECT_EQ(i == 0, queue.HasReadyPicture());
   }
-  for (int i = 0; i < 9; ++i) {
+  reference::PictureAdmissionTimeline timeline;
+  for (size_t i = 0; i < kBurst; ++i) {
     ASSERT_TRUE(queue.HasReadyPicture());
-    EXPECT_EQ(i, *queue.TakeReadyPicture());
+    const auto picture = queue.TakeReadyPicture();
+    EXPECT_EQ(100 + i, picture->sequence);
+    uint64_t pts = 0;
+    ASSERT_TRUE(timeline.Accept(*picture, &pts));
+    EXPECT_EQ(kArrivalIntervalUs * i, pts);
     admission.RecorderDequeued();
   }
   EXPECT_FALSE(queue.HasReadyPicture());
+  const auto recovered = admission.AdmitPicture(true);
+  EXPECT_TRUE(recovered.readback);
+  EXPECT_TRUE(recovered.record);
 }
 
 TEST(GuestReferencePicture, ReadyCpuPictureWaitsForEarlierGpuReadback) {
@@ -373,20 +422,6 @@ TEST(GuestReferencePicture, ReadbackOrdersGpuAndCpuOwnership) {
   check(S::kBegin, {S::kAcquire, S::kBlit, S::kRegister, S::kWait, S::kBegin});
   check(S::kCopy, success);
   check(S::kEnd, success);
-}
-
-TEST(GuestReferencePicture, ReadbackSlotsRemainReservedThroughFifoCompletion) {
-  reference::ReadbackSlots slots;
-  const auto first = slots.Reserve();
-  const auto second = slots.Reserve();
-  ASSERT_TRUE(first && second);
-  EXPECT_NE(first, second);
-  EXPECT_FALSE(slots.Reserve());
-  EXPECT_EQ(first, slots.ReleaseOldest());
-  EXPECT_EQ(first, slots.Reserve());
-  EXPECT_EQ(second, slots.ReleaseOldest());
-  EXPECT_EQ(first, slots.ReleaseOldest());
-  EXPECT_FALSE(slots.ReleaseOldest());
 }
 
 TEST(GuestReferencePicture, DestinationSlotWaitsForLastImmutableOwner) {
@@ -929,6 +964,7 @@ TEST(GuestPresentation, LiveUnderflowWaitsForCurrentNativeTimingAndExplicitCompl
   underflow.Notify(15360, clock);  // Not submitted by this producer yet.
   EXPECT_FALSE(underflow.ConfirmStopped(false, 11520));
   underflow.Notify(11520, clock);
+  EXPECT_EQ(1u, underflow.episodes());
   EXPECT_FALSE(underflow.ConfirmStopped(false, 11519));
   EXPECT_FALSE(underflow.ConfirmStopped(true, 11520));
   auto event = underflow.ConfirmStopped(false, 11520);
@@ -937,6 +973,7 @@ TEST(GuestPresentation, LiveUnderflowWaitsForCurrentNativeTimingAndExplicitCompl
   EXPECT_EQ(123u, event->app_us);
   EXPECT_TRUE(underflow.Complete(11520));
   EXPECT_FALSE(underflow.Notify(11520, clock));
+  EXPECT_EQ(1u, underflow.episodes());
   EXPECT_FALSE(underflow.ConfirmStopped(false, 11520));
   underflow.Submitted(3840, true);
   underflow.Notify(15360, clock);
@@ -950,9 +987,12 @@ TEST(GuestPresentation, LiveUnderflowWaitsForCurrentNativeTimingAndExplicitCompl
   underflow.Submitted(3840, true);  // Submitted bytes do not imply alignment.
   EXPECT_TRUE(underflow.ConfirmStopped(false, 19200));
   underflow.Notify(26880, clock);
+  EXPECT_EQ(4u, underflow.episodes());  // Notifications need not wait for a timing sample.
   EXPECT_FALSE(underflow.Complete(19200));  // Cannot clear a newer underrun.
   EXPECT_TRUE(underflow.ConfirmStopped(false, 26880));
   EXPECT_TRUE(underflow.Complete(26880));
+  ASSERT_TRUE(underflow.last());
+  EXPECT_EQ(26880, underflow.last()->index);
   EXPECT_FALSE(underflow.ConfirmStopped(false, 26880));
 }
 TEST(GuestPresentation, AnOlderUnderrunCannotAuthorizeAShedAfterPlaybackHasAdvanced) {

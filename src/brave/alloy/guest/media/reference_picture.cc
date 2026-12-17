@@ -241,10 +241,11 @@ class GpuReader::State {
     bool cached_xe = false;
   };
 
-  // Recorder queue + active encoder, latest picture + in-flight snapshot
-  // command, and two writers (FIFO completion and synchronous reread). The
-  // synchronous virtual display can keep a front picture as well.
-  using Destinations = ReadbackDestinations<PictureAdmission::kRecorderCapacity + 6>;
+  // A staged identity-only readback can need a destination even when the
+  // recorder is full. Also allow the active encoder, latest picture, snapshot
+  // command, synchronous read and virtual display front to hold one each.
+  using Destinations = ReadbackDestinations<
+      PictureAdmission::kRecorderCapacity + ReadbackSlots::kCapacity + 5>;
 
   struct Transfer : PendingReadback, std::enable_shared_from_this<Transfer> {
     State& reader;

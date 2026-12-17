@@ -533,7 +533,7 @@ def input_checks(out, evidence, base, server):
 
 
 @contextmanager
-def stopped_control(client, out):
+def stopped_control(client, out, *, with_receiver=False):
     with_processes = OwnedProcesses(client.process.pid, out)
     try:
         (browser, handle), = [(row, fd) for row, fd in zip(with_processes.members, with_processes.handles)
@@ -553,7 +553,7 @@ def stopped_control(client, out):
             while '\nState:\tT' not in (proc / 'status').read_text():
                 assert time.monotonic() < deadline, 'engine did not stop'
                 time.sleep(.01)
-            yield buffered
+            yield (buffered, browser['pid'], control) if with_receiver else buffered
         finally:
             signal.pidfd_send_signal(handle, signal.SIGCONT)
     finally:
@@ -568,12 +568,14 @@ def wait_for_buffered_command(buffered, before):
 
 
 def retire_buffered_press(client, out, x, y):
-    with stopped_control(client, out) as buffered:
+    with stopped_control(client, out, with_receiver=True) as (buffered, pid, inode):
         before = buffered()
         assert before == 0, 'control lane was not quiet before the press'
         press = client.command(f'seat press {x} {y}', 'seat-command')
         assert press['id'], press
         wait_for_buffered_command(buffered, before)
+        receipt = client.command(f'seat buffered {pid} {inode} {press["id"]}', 'seat-button-buffered')
+        assert receipt['id'] == press['id'], ('exact seat button did not reach the stopped engine', receipt)
         client.command('seat retire', 'seat-command')
     return press['id']
 

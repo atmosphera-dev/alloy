@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/session/client.h"
+#include "brave/alloy/status/capabilities.h"
 #include "brave/alloy/guest/media/gpu_types.h"
 
 #include "base/alloy/buildflags.h"
@@ -873,6 +874,12 @@ class SessionImpl final : public AlloyGuestSession {
       if (!session->Prepared(report))
         return false;
       startup_gpu_pictures_ = features & kGpuPicturesCapability;
+      // PREPARED reached this client only after supervisor admission and the
+      // child's LinuxSandboxPreflight. Developmental admits are not evidence.
+      status::ProcessGuestStartupEvidence().RecordPrepared(
+          report.filesystem != Protection::kUnavailable,
+          settings_.gpu_frames ? std::make_optional(startup_gpu_pictures_)
+                               : std::nullopt);
       core_->features = features;
       active_limits_ = fields[4];
       StateChanged("PREPARED");
@@ -989,6 +996,7 @@ class SessionImpl final : public AlloyGuestSession {
     }
     bool launched = outcome == LaunchOutcome::kReady && core_->Admit();
     if (outcome == LaunchOutcome::kUnavailable && !core_->IsClosing()) {
+      status::ProcessGuestStartupEvidence().RecordHostRefusal();
       core_->Close();
       handler_->OnPrepared(this, new ProtectionImpl({"unavailable",
           "{\"before_engine\":true,\"runtime_supervision\":false,\"process_teardown\":\"unavailable\"}",

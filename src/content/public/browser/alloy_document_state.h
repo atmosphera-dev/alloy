@@ -3,6 +3,8 @@
 #ifndef CONTENT_PUBLIC_BROWSER_ALLOY_DOCUMENT_STATE_H_
 #define CONTENT_PUBLIC_BROWSER_ALLOY_DOCUMENT_STATE_H_
 
+#include <optional>
+
 #include "base/memory/weak_ptr.h"
 #include "base/supports_user_data.h"
 #include "brave/alloy/site_records/embedded_state.h"
@@ -17,6 +19,10 @@ namespace content {
 class RenderFrameHost;
 class NavigationHandle;
 class BrowserContext;
+// Read the attached scope without attaching ContextData or opening a registry.
+CONTENT_EXPORT std::optional<alloy::site_records::EmbeddedStateScope>
+GetAttachedAlloyEmbeddedStateScope(BrowserContext& context);
+
 // R12: the final committed primary top-level document, never an embed/worker,
 // same-document update, failed navigation or intermediate redirect hop.
 CONTENT_EXPORT void RecordAlloyCommittedSiteVisit(NavigationHandle* navigation);

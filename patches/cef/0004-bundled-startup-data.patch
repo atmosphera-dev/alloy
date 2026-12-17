@@ -10,29 +10,34 @@
      configs += [
 --- a/libcef/common/chrome/chrome_main_delegate_cef.cc
 +++ b/libcef/common/chrome/chrome_main_delegate_cef.cc
-@@ -23,2 +23,7 @@
+@@ -23,2 +23,8 @@
  #include "cef/libcef/common/resource_util.h"
 +#include "base/files/file_util.h"
 +#include "brave/alloy/bundled_data.h"
++#include "brave/alloy/status/data_readiness.h"
 +#if BUILDFLAG(IS_POSIX)
 +#include <unistd.h>
 +#endif
  #include "cef/libcef/renderer/chrome/chrome_content_renderer_client_cef.h"
-@@ -435,2 +440,17 @@
+@@ -435,2 +441,21 @@
 +  // Validate the embedder's final browser command line, including changes from
 +  // OnBeforeCommandLineProcessing, before browser initialization loads pages.
 +  if (process_type.empty()) {
 +    const auto data_dir = alloy::DataDirectory();
-+    if (data_dir && (!data_dir->IsAbsolute() ||
-+                     !base::DirectoryExists(*data_dir) ||
-+                     !base::PathIsReadable(*data_dir))) {
-+      return 1;
-+    }
++    using alloy::status::DirectoryState;
++    auto state = DirectoryState::kNotConfigured;
++    if (data_dir) {
++      bool valid = data_dir->IsAbsolute() && base::DirectoryExists(*data_dir) &&
++                   base::PathIsReadable(*data_dir);
 +#if BUILDFLAG(IS_POSIX)
-+    if (data_dir && access(data_dir->value().c_str(), X_OK) != 0) {
++      valid = valid && access(data_dir->value().c_str(), X_OK) == 0;
++#endif
++      state = valid ? DirectoryState::kAccepted : DirectoryState::kInvalid;
++    }
++    alloy::status::ProcessDataReadiness().SetDirectoryState(state);
++    if (state == DirectoryState::kInvalid) {
 +      return 1;
 +    }
-+#endif
 +  }
    // Call as early as possible.
    InitLogging(command_line);

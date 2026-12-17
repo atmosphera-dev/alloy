@@ -111,6 +111,9 @@ class ContextData final : public base::SupportsUserData::Data {
     scope_ = scope;
     return true;
   }
+  std::optional<EmbeddedStateScope> scope() const {
+    return closed_ ? std::nullopt : std::make_optional(scope_);
+  }
   bool ConfigurePolicy(std::unique_ptr<EmbeddedFirstPartyPolicy> policy) {
     if (closed_ || registry_) {
       return false;
@@ -387,6 +390,14 @@ std::optional<base::UnguessableToken> Nonce(AlloyEmbeddedResolution value) {
 }
 
 }  // namespace
+
+std::optional<EmbeddedStateScope> GetAttachedAlloyEmbeddedStateScope(
+    BrowserContext& context) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  const auto* data =
+      static_cast<const ContextData*>(context.GetUserData(&kContextKey));
+  return data && !context.ShutdownStarted() ? data->scope() : std::nullopt;
+}
 
 std::optional<url::Origin> AlloyConsideredFirstPartyCookieOrigin(
     const base::WeakPtr<base::SupportsUserData>& owner,

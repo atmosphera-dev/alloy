@@ -1,0 +1,69 @@
+# SPDX-FileCopyrightText: 2026 Alex Indigo
+# SPDX-License-Identifier: LGPL-3.0-or-later
+import("//testing/test.gni")
+
+source_set("data_readiness") {
+  sources = [
+    "data_readiness.cc",
+    "data_readiness.h",
+  ]
+  public_deps = [ "//base" ]
+}
+
+source_set("capabilities") {
+  sources = [
+    "capabilities.cc",
+    "capabilities.h",
+  ]
+  public_deps = [ ":data_readiness" ]
+  deps = [ "//components/spellcheck:buildflags" ]
+}
+
+source_set("effective_protection") {
+  sources = [
+    "effective_protection.cc",
+    "effective_protection.h",
+  ]
+  public_deps = [
+    ":data_readiness",
+    "//brave/components/brave_shields/core/browser",
+  ]
+}
+
+source_set("effective_protection_profile") {
+  sources = [ "effective_protection_profile.cc" ]
+  public_deps = [ ":effective_protection" ]
+  deps = [
+    "//brave/alloy/site_records:capabilities",
+    "//brave/alloy/site_records:site_profile_configuration",
+    "//brave/browser/brave_shields",
+    "//chrome/browser/content_settings:content_settings_factory",
+    "//chrome/browser/profiles:profile",
+    "//components/content_settings/core/browser",
+    "//content/public/browser",
+    "//net",
+  ]
+}
+
+test("alloy_status_unittests") {
+  sources = [
+    "capabilities_unittest.cc",
+    "data_readiness_unittest.cc",
+    "effective_protection_unittest.cc",
+    "native_data_readiness_unittest.cc",
+  ]
+  deps = [
+    ":capabilities",
+    ":data_readiness",
+    ":effective_protection",
+    "//base/test:run_all_unittests",
+    "//base/test:test_support",
+    "//brave/alloy/site_records:embedded_state",
+    "//brave/components/brave_shields/core/browser",
+    "//brave/components/query_filter/browser",
+    "//components/content_settings/core/browser",
+    "//components/spellcheck:buildflags",
+    "//components/sync_preferences:test_support",
+    "//testing/gtest",
+  ]
+}

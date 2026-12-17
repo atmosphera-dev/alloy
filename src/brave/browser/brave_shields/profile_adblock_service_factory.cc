@@ -12,6 +12,7 @@
 #include "brave/alloy/site_records/profile_subscription_fetch.h"
 #include "brave/alloy/site_records/request_context_policy.h"
 #include "brave/browser/brave_browser_process.h"
+#include "brave/components/brave_shields/content/browser/ad_block_service.h"
 #include "chrome/browser/browser_process.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/browser_thread.h"
@@ -124,6 +125,23 @@ bool Legacy(content::BrowserContext& context) {
 AdBlockService* AdBlockServiceForContext(content::BrowserContext& context) {
   if(Legacy(context))return g_brave_browser_process?g_brave_browser_process->ad_block_service():nullptr;
   auto owner=Lookup(context);return owner?owner->Get():nullptr;
+}
+AdBlockService* ExistingProfileAdBlockService(content::BrowserContext& context) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!Admitted(context))
+    return nullptr;
+  const auto* data =
+      static_cast<const ContextData*>(context.GetUserData(&kContextOwner));
+  return data ? data->owner->Get() : nullptr;
+}
+AdBlockService* ExistingAdBlockServiceForContext(content::BrowserContext& context) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!Legacy(context))
+    return ExistingProfileAdBlockService(context);
+  auto* service = g_brave_browser_process
+                      ? g_brave_browser_process->existing_ad_block_service()
+                      : nullptr;
+  return service && !service->IsClosed() ? service : nullptr;
 }
 PrefService* AdBlockPrefsForContext(content::BrowserContext& context) {
   if(Legacy(context))return g_browser_process?g_browser_process->local_state():nullptr;

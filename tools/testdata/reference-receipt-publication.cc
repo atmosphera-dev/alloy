@@ -7,10 +7,69 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <thread>
 
 namespace {
+enum class OpenFailure { kNone, kAllocation, kMapping };
+OpenFailure open_failure = OpenFailure::kNone;
+}  // namespace
+
+// The standalone fixture links with --wrap=posix_fallocate,--wrap=mmap.
+extern "C" int __real_posix_fallocate(int fd, off_t offset, off_t length);
+extern "C" int __wrap_posix_fallocate(int fd, off_t offset, off_t length) {
+  if (open_failure == OpenFailure::kAllocation) return ENOSPC;
+  return __real_posix_fallocate(fd, offset, length);
+}
+
+extern "C" void* __real_mmap(void* address, size_t length, int prot,
+                             int flags, int fd, off_t offset);
+extern "C" void* __wrap_mmap(void* address, size_t length, int prot,
+                             int flags, int fd, off_t offset) {
+  if (open_failure == OpenFailure::kMapping) {
+    errno = ENOMEM;
+    return MAP_FAILED;
+  }
+  return __real_mmap(address, length, prot, flags, fd, offset);
+}
+
+namespace {
 using alloy::reference::ReferenceReceipts;
+
+bool CheckRetryAfterFailure(const std::filesystem::path& path,
+                            OpenFailure failure, int expected_errno) {
+  ReferenceReceipts receipts;
+  open_failure = failure;
+  const bool opened = receipts.Open(path.c_str(), 1);
+  const int error = errno;
+  open_failure = OpenFailure::kNone;
+
+  const bool leaked = std::filesystem::exists(path);
+  const bool retried = !opened && receipts.Open(path.c_str(), 1);
+  if (!opened && error == expected_errno && !leaked && retried &&
+      receipts.Seal()) {
+    return true;
+  }
+  std::fprintf(stderr, "FAIL: open failure %d: opened=%d errno=%d leaked=%d retry=%d\n",
+               expected_errno, opened, error, leaked, retried);
+  return false;
+}
+
+bool CheckExistingFile(const std::filesystem::path& path) {
+  std::ofstream(path) << "existing receipt\n";
+  ReferenceReceipts receipts;
+  const bool opened = receipts.Open(path.c_str(), 1);
+  const int error = errno;
+  std::ifstream input(path);
+  std::string content;
+  if (!opened && error == EEXIST &&
+      std::getline(input, content) && content == "existing receipt" &&
+      input.peek() == std::char_traits<char>::eof()) {
+    return true;
+  }
+  std::fputs("FAIL: exclusive open did not preserve the existing receipt\n", stderr);
+  return false;
+}
 
 bool CheckConcurrentPrefix(const std::filesystem::path& path) {
   constexpr uint64_t kRounds = 32768;
@@ -63,10 +122,15 @@ int main() {
   if (!tmp) return 2;
   auto scratch = (std::filesystem::path(tmp) / "test-receipt-publication-XXXXXX").string();
   if (!mkdtemp(scratch.data())) return 2;
-  const auto path = std::filesystem::path(scratch) / "concurrent.bin";
-  const bool complete = CheckConcurrentPrefix(path);
-  std::filesystem::remove(path);
-  std::filesystem::remove(scratch);
-  if (!complete) return 1;
+  const std::filesystem::path directory(scratch);
+  const bool allocation = CheckRetryAfterFailure(
+      directory / "allocation.bin", OpenFailure::kAllocation, ENOSPC);
+  const bool mapping = CheckRetryAfterFailure(
+      directory / "mapping.bin", OpenFailure::kMapping, ENOMEM);
+  const bool existing = CheckExistingFile(directory / "existing.bin");
+  const bool complete = CheckConcurrentPrefix(directory / "concurrent.bin");
+  std::filesystem::remove_all(directory);
+  if (!allocation || !mapping || !existing || !complete) return 1;
+  std::puts("PASS: post-create failures clean up for retry; EEXIST preserves the file");
   std::puts("PASS: each group of completed posts advances the live prefix without another writer");
 }

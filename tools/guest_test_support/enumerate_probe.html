@@ -251,9 +251,10 @@ async function runGranted() {
     eventsAfterAddCam,
     afterRenameCam: compact(afterRenameCamFull),
     eventsAfterRenameCam,
-    afterRemoveCam: compact(afterRemoveCamFull),
+    // The no-op proof compares identities, including changes past the prefix.
+    afterRemoveCam: afterRemoveCamFull,
     eventsAfterRemoveCam,
-    afterNoop: compact(afterNoopFull),
+    afterNoop: afterNoopFull,
     eventsAfterNoop,
     eventCount,
   });

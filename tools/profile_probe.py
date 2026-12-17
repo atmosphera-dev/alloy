@@ -573,6 +573,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if trial_kind == 'script':
                     meta = ('<meta http-equiv="origin-trial" content="'+trial_token+'">').encode()
                     body = body.replace(b'<meta charset="utf-8">', b'<meta charset="utf-8">'+meta)
+        elif path == '/guest-embedded-restart':
+            kind = 'text/html'
+            body = (REPO/'tools/testdata/guest-embedded-restart.html').read_bytes()
+        elif path == '/profile_embedded_frame_call.js':
+            kind = 'application/javascript'
+            body = (REPO/'tools/profile_embedded_frame_call.js').read_bytes()
         elif path.startswith('/page/'):
             label = path.rsplit('/', 1)[1]
             nonce = secrets.token_hex(8)
@@ -721,7 +727,6 @@ def run_case(out, executable, root, mode, base, marker, symbol_file, baseline=-1
             'gdb', '-nx', '-q', '--batch', '-ex', 'source '+str(REPO/'tools/profile_readiness.py'),
             '-ex', 'run', '--args', str(executable),
             '--off-screen-rendering-enabled', '--ozone-platform=x11', '--disable-gpu',
-            '--use-fake-device-for-media-stream',
              '--remote-debugging-port='+str(port)]
     if not certificate_base and not memory:
         argv.append('--ignore-certificate-errors')
@@ -862,8 +867,10 @@ def run_case(out, executable, root, mode, base, marker, symbol_file, baseline=-1
     assert all(v['shares_context'] and v['empty_cache_path'] and
                v['parent_preference_isolated'] for v in created), created
     if baseline < 0 and not certificate_base and not memory:
-        media_events = [v for v in events if v['event'] == 'media-permission']
-        assert len(media_events) == 3 and all(v['permissions'] == 2 for v in media_events), media_events
+        # A document can reuse its capture grant, but each getUserMedia call
+        # must still start its own camera stream.
+        media_events = [v for v in events if v['event'] == 'camera-started']
+        assert len(media_events) == 3 and all(v['kind'] == 2 for v in media_events), media_events
         file_events = [v for v in events if v['event'] == 'file-picker']
         assert [v['held'] for v in file_events] == ([0, 0, 1, 0] if exercise_files else []), file_events
         assert [v['save'] for v in file_events] == ([0, 1, 0, 0] if exercise_files else []), file_events

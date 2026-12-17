@@ -12,10 +12,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from guest_test_support.media.analyze import (has_picture_identity, input_latency, legacy_recording_metrics,
     live_numbered_metrics, monitor_beeps, numbered_metrics, observed_flashes, pair, pair_live_cues, pulse_samples,
     presentation_references, read_av_metric)
-from guest_test_support.media import numbered_av
+from guest_test_support.media import analyze, numbered_av
 
 
 class MediaAnalysisTests(unittest.TestCase):
+    def test_decoded_numbered_frames_can_repeat_but_cannot_go_backwards(self):
+        analyze.require_monotonic_frame_numbers([0, 0, 1, 3, 5])
+        with self.assertRaisesRegex(ValueError, 'go backwards'):
+            analyze.require_monotonic_frame_numbers([0, 3, 2])
+
     def test_picture_identity_selection_keeps_valid_unnumbered_rows(self):
         unnumbered = dict(numbered=False, flash=False)
         numbered = dict(numbered=True, number=30, flash=True)

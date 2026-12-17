@@ -89,7 +89,10 @@ class BundleInteractiveHarnessTests(unittest.TestCase):
             patch(runner.os, 'umask')
             patch(runner, 'wayland_session')
             patch(runner, 'interactive_session', side_effect=interactive)
-            patch(harness.socket, 'gethostname', return_value='alloy-gm-m4')
+            if harness is input_probe:
+                patch(harness, 'is_build_host', return_value=True)
+            else:
+                patch(harness.socket, 'gethostname', return_value='alloy-gm-m4')
             cleanup.audio.server = 'unix:private'
             patch(harness, 'AudioService', return_value=cleanup.audio)
             patch(harness.subprocess, 'Popen', side_effect=launch)

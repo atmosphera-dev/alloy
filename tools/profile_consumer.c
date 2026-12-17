@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include "profile_control.h"
 #include "include/cef_api_hash.h"
+#include "include/capi/alloy/alloy_capture_capi.h"
 #include "include/capi/alloy/alloy_request_context_capi.h"
 #include "include/capi/cef_app_capi.h"
 #include "include/capi/cef_browser_capi.h"
@@ -35,6 +36,17 @@ static cef_load_handler_t load_handler;
 static cef_permission_handler_t permissions;
 static cef_dialog_handler_t dialogs;
 static cef_request_handler_t requests;
+static alloy_capture_provider_t capture_provider;
+static const char camera_id[] = "cam-1";
+
+/* Owned by the CEF UI sequence, along with the browser lifecycle callbacks. */
+struct browser_capture {
+  int browser_id;
+  alloy_capture_binding_t* binding;
+  struct browser_capture* next;
+};
+static struct browser_capture* captures;
+
 static cef_callback_t* held_certificate;
 static int hold_next_certificate;
 static cef_string_t selected_file, output_file;
@@ -49,7 +61,6 @@ static int peer_memory_only;
 static alloy_network_state_t network_state;
 static int browser_count;
 static int bootstrap_browser;
-static int no_disk_bootstrap;
 static int persistent_only;
 static int memory_only;
 static int control_setup_started, control_setup_complete;
@@ -135,26 +146,6 @@ static cef_dialog_handler_t* CEF_CALLBACK get_dialogs(cef_client_t* self) {
 static cef_request_handler_t* CEF_CALLBACK get_requests(cef_client_t* self) {
   return &requests;
 }
-static void remove_no_disk_transport(cef_command_line_t* command_line,
-                                    const char* stage) {
-  if (no_disk_bootstrap) {
-    cef_string_t key={0};text(&key,"alloy-no-disk");
-    if (command_line->is_read_only(command_line)) fail("read-only launch command line");
-    command_line->remove_switch(command_line,&key);
-    if (command_line->has_switch(command_line,&key)) fail("launch switch not removed");
-    cef_string_clear(&key);
-    printf("PROFILE_EVENT {\"event\":\"no-disk-command-line-test\",\"stage\":\"%s\"}\n",stage);
-  }
-  release_ref(command_line);
-}
-static void CEF_CALLBACK process_command_line(cef_app_t* self,
-    const cef_string_t* process_type,cef_command_line_t* command_line) {
-  remove_no_disk_transport(command_line,"bootstrap");
-}
-static void CEF_CALLBACK child_command_line(cef_browser_process_handler_t* self,
-    cef_command_line_t* command_line) {
-  remove_no_disk_transport(command_line,"child");
-}
 static int CEF_CALLBACK certificate_error(cef_request_handler_t* self,
     cef_browser_t* browser,cef_errorcode_t error,const cef_string_t* url,
     cef_sslinfo_t* info,cef_callback_t* callback) {
@@ -216,16 +207,73 @@ static void CEF_CALLBACK permission_dismissed(cef_permission_handler_t* self,
       (unsigned long long)prompt_id,result);
   release_ref(browser);
 }
-static int CEF_CALLBACK media_permission(cef_permission_handler_t* self,
-    cef_browser_t* browser,cef_frame_t* frame,const cef_string_t* origin,
-    uint32_t requested,cef_media_access_callback_t* callback) {
-  if (requested!=CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE)
-    fail("unexpected media permission request");
-  printf("PROFILE_EVENT {\"event\":\"media-permission\",\"browser\":%d,\"permissions\":%u}\n",
-      browser->get_identifier(browser),requested);
-  callback->cont(callback,requested);
-  release_ref(callback); release_ref(frame); release_ref(browser);
-  return 1;
+static void CEF_CALLBACK capture_request(alloy_capture_provider_t* self,
+    alloy_capture_request_t* request) {
+  if (request->get_kinds_mask(request) != ALLOY_CAPTURE_KIND_CAMERA) {
+    request->deny(request);
+  } else {
+    cef_string_t id = {0};
+    text(&id, camera_id);
+    alloy_capture_selection_t* selection = alloy_create_capture_selection();
+    if (!selection ||
+        !selection->select_device(selection, ALLOY_CAPTURE_KIND_CAMERA, &id) ||
+        !request->allow(request, dll_arg(selection)))
+      fail("fixture camera selection refused");
+    release_ref(selection);
+    cef_string_clear(&id);
+  }
+  release_ref(request);
+}
+
+static void CEF_CALLBACK start_camera(alloy_capture_provider_t* self,
+    alloy_capture_video_stream_t* stream) {
+  alloy_capture_kind_t kind = stream->get_kind(stream);
+  /* The page checks track and device identity without consuming frames. */
+  if (kind != ALLOY_CAPTURE_KIND_CAMERA ||
+      !stream->started(stream, stream->get_width(stream), stream->get_height(stream),
+                       stream->get_frame_rate(stream), stream->get_pixel_format(stream), 2))
+    fail("fixture camera start refused");
+  printf("PROFILE_EVENT {\"event\":\"camera-started\",\"kind\":%u}\n", (unsigned)kind);
+  release_ref(stream);
+}
+
+static void bind_camera(cef_browser_t* browser) {
+  struct browser_capture* entry = malloc(sizeof(*entry));
+  if (!entry) fail("fixture camera binding allocation failed");
+  entry->browser_id = browser->get_identifier(browser);
+  entry->binding = alloy_capture_bind_browser(dll_arg(browser), &capture_provider);
+  if (!entry->binding) fail("fixture camera binding refused");
+
+  cef_string_t id = {0}, label = {0}, group = {0};
+  text(&id, camera_id);
+  text(&label, "Profile fixture camera");
+  text(&group, "profile-camera-group");
+  alloy_capture_device_t* device =
+      alloy_create_capture_device(ALLOY_CAPTURE_KIND_CAMERA, &id, &label, &group);
+  cef_string_clear(&id);
+  cef_string_clear(&label);
+  cef_string_clear(&group);
+  if (!device ||
+      !device->add_video_format(device, 640, 480, 30, ALLOY_CAPTURE_PIXEL_FORMAT_NV12))
+    fail("fixture camera format refused");
+  alloy_capture_device_t* devices[] = {dll_arg(device)};
+  if (!entry->binding->set_devices(entry->binding, ALLOY_CAPTURE_KIND_CAMERA, 1, devices))
+    fail("fixture camera catalog refused");
+  release_ref(device);
+
+  entry->next = captures;
+  captures = entry;
+}
+
+static void unbind_camera(int browser_id) {
+  struct browser_capture** link = &captures;
+  while (*link && (*link)->browser_id != browser_id) link = &(*link)->next;
+  if (!*link) fail("fixture camera binding missing on close");
+  struct browser_capture* entry = *link;
+  *link = entry->next;
+  entry->binding->unbind(entry->binding);
+  release_ref(entry->binding);
+  free(entry);
 }
 static void CEF_CALLBACK register_preferences(cef_browser_process_handler_t* self,
     cef_preferences_type_t type,cef_preference_registrar_t* registrar) {
@@ -264,6 +312,7 @@ static int parent_preference_isolated(cef_request_context_t* actual) {
 static void CEF_CALLBACK created(cef_life_span_handler_t* self,
     cef_browser_t* browser) {
   ++browser_count;
+  bind_camera(browser);
   cef_browser_host_t* host=browser->get_host(browser);
   cef_request_context_t* actual=host->get_request_context(host);
   if (!context) {
@@ -315,7 +364,7 @@ static void CEF_CALLBACK created(cef_life_span_handler_t* self,
   if (!shares || (!persistent_only && (!no_cache_path || !isolated)) ||
       (persistent_only && no_cache_path)) fail("browser lost its native context mode");
   if (inject_no_disk_write && !no_disk_write_injected && !peer) {
-    if (!memory_only || !control_setup_complete || no_disk_bootstrap)
+    if (!memory_only || !control_setup_complete)
       fail("invalid post-barrier no-disk negative control");
     cef_string_utf8_t root={0};
     cef_string_utf16_to_utf8(profile_root.str,profile_root.length,&root);
@@ -333,6 +382,7 @@ static void CEF_CALLBACK created(cef_life_span_handler_t* self,
 }
 static void CEF_CALLBACK closed(cef_life_span_handler_t* self,
     cef_browser_t* browser) {
+  unbind_camera(browser->get_identifier(browser));
   printf("PROFILE_EVENT {\"event\":\"%s\",\"browser\":%d}\n",
        browser->get_identifier(browser)==bootstrap_browser ? "bootstrap-closed" : "closed",
        browser->get_identifier(browser));
@@ -469,7 +519,7 @@ static void make_browser(const cef_string_t* url,cef_request_context_t* request_
                                       dll_arg(request_context))) fail("browser creation refused");
 }
 static void start_stateless(void) {
-  if (!no_disk_bootstrap && !control_setup_complete)
+  if (!control_setup_complete)
     fail("no-disk context creation before native control persistence completion");
   printf("PROFILE_EVENT {\"event\":\"%s-start\"}\n",memory_only?"memory":"stateless");
   primary_scope_configured=0;
@@ -504,10 +554,6 @@ static void CEF_CALLBACK initialized(cef_browser_process_handler_t* self) {
     make_browser(&blank_url,shared_context);
     return;
   }
-  if (no_disk_bootstrap) {
-    start_stateless();
-    return;
-  }
   /* This explicit persistent parent is only fixture setup. Observe its native
    * startup/store completion and inventory it before starting the context. */
   cef_request_context_t* parent=cef_request_context_get_global_context();
@@ -535,9 +581,7 @@ int main(int argc,char** argv) {
   const char* file=getenv("ALLOY_PROFILE_SELECTED_FILE");
   const char* output=getenv("ALLOY_PROFILE_OUTPUT_FILE");
   const char* scope=getenv("ALLOY_PROFILE_EMBEDDED_SCOPE");
-  no_disk_bootstrap=getenv("ALLOY_PROFILE_NO_DISK")!=NULL;
   persistent_only=getenv("ALLOY_PROFILE_PERSISTENT")!=NULL;
-  if (persistent_only && no_disk_bootstrap) fail("conflicting native context modes");
   memory_only=getenv("ALLOY_PROFILE_MEMORY")!=NULL;
   inject_no_disk_write=getenv("ALLOY_PROFILE_INJECT_NO_DISK_WRITE")!=NULL;
   if (!url || !root || !network || !file || !output) return 9;
@@ -555,14 +599,15 @@ int main(int argc,char** argv) {
   base(&life.base,sizeof(life)); base(&display.base,sizeof(display));
   base(&load_handler.base,sizeof(load_handler));
   base(&permissions.base,sizeof(permissions));
+  base(&capture_provider.base,sizeof(capture_provider));
+  capture_provider.on_capture_request=capture_request;
+  capture_provider.on_video_stream_start=start_camera;
   base(&requests.base,sizeof(requests));requests.on_certificate_error=certificate_error;
   base(&control_persistence_callback.base,sizeof(control_persistence_callback));
   control_persistence_callback.on_complete=control_persistence_complete;
   base(&dialogs.base,sizeof(dialogs));dialogs.on_file_dialog=file_dialog;
   app.get_browser_process_handler=get_process;
-  app.on_before_command_line_processing=process_command_line;
   process_handler.on_context_initialized=initialized;
-  process_handler.on_before_child_process_launch=child_command_line;
   process_handler.on_register_custom_preferences=register_preferences;
   client.get_render_handler=get_render; client.get_life_span_handler=get_life;
   client.get_display_handler=get_display;
@@ -573,14 +618,12 @@ int main(int argc,char** argv) {
   client.get_request_handler=get_requests;
   permissions.on_show_permission_prompt=permission_prompt;
   permissions.on_dismiss_permission_prompt=permission_dismissed;
-  permissions.on_request_media_access_permission=media_permission;
   render.get_view_rect=view; render.on_paint=paint;
   life.on_after_created=created; life.on_before_close=closed;
   display.on_title_change=title_changed;
   cef_settings_t settings={0}; settings.size=sizeof(settings);
   settings.windowless_rendering_enabled=1;
-  if (!no_disk_bootstrap)
-    cef_string_copy(profile_root.str,profile_root.length,&settings.cache_path);
+  cef_string_copy(profile_root.str,profile_root.length,&settings.cache_path);
   cef_string_copy(profile_root.str,profile_root.length,&settings.root_cache_path);
   if (!cef_initialize(&args,&settings,&app,NULL)) return cef_get_exit_code();
   cef_run_message_loop();

@@ -27,6 +27,40 @@ def quoted(value):
 
 
 class LifetimeReceipts(unittest.TestCase):
+    def test_staged_fixture_uses_owned_app_paths_and_cleans_up_after_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / 'fixture'
+            fixture.mkdir()
+            names = {'driver': 'alloy_lifetime_driver',
+                     'alloy_guest_host': 'alloy_guest_host',
+                     'alloy_registry_probe': 'alloy_registry_probe',
+                     'alloy_pin_probe': 'alloy_pin_probe'}
+            for source in names:
+                path = fixture / source
+                path.write_text(source)
+                path.chmod(0o700)
+            out = root / 'src/out'
+            out.mkdir(parents=True)
+            with lifetime.staged_fixture(fixture, out, 'late') as other:
+                with self.assertRaisesRegex(RuntimeError, 'injected case failure'):
+                    with lifetime.staged_fixture(fixture, out, 'late') as runtime:
+                        self.assertEqual(runtime.suffix, '.late')
+                        self.assertEqual(runtime.parent, out)
+                        self.assertNotEqual(runtime, other)
+                        self.assertEqual(runtime.stat().st_uid, os.geteuid())
+                        self.assertEqual(runtime.stat().st_mode & 0o777, 0o700)
+                        self.assertEqual({p.name for p in runtime.iterdir()}, set(names.values()))
+                        for source, executable in names.items():
+                            copy = runtime / executable
+                            self.assertEqual(copy.read_text(), source)
+                            self.assertTrue(os.access(copy, os.X_OK))
+                        raise RuntimeError('injected case failure')
+                self.assertFalse(runtime.exists())
+                self.assertTrue(other.is_dir())
+            self.assertFalse(other.exists())
+            self.assertTrue(fixture.is_dir())
+
     def test_signal_wrapper_selection_matches_the_supplied_source_tree(self):
         for modern in (False, True):
             with self.subTest(modern=modern), tempfile.TemporaryDirectory() as directory, \
@@ -49,7 +83,6 @@ class LifetimeReceipts(unittest.TestCase):
 
     def test_probe_refusal_cannot_pass_without_a_retained_original(self):
         with tempfile.TemporaryDirectory() as directory, \
-             patch.object(lifetime.shutil, 'copy2'), \
              patch.object(lifetime.subprocess, 'Popen') as popen, \
              patch.object(lifetime, 'line', return_value='REFUSED pidfd_send_signal(SIGKILL)'), \
              patch.object(lifetime, 'descendants', return_value=[]), \
@@ -61,7 +94,6 @@ class LifetimeReceipts(unittest.TestCase):
     def test_probe_refusal_requires_the_retained_original_to_exit(self):
         for did_exit in (False, True):
             with self.subTest(did_exit=did_exit), tempfile.TemporaryDirectory() as directory, \
-                 patch.object(lifetime.shutil, 'copy2'), \
                  patch.object(lifetime.subprocess, 'Popen') as popen, \
                  patch.object(lifetime, 'line', side_effect=['REFUSAL_ORIGINAL 123',
                                                            'REFUSED pidfd_send_signal(SIGKILL)']), \
@@ -82,7 +114,6 @@ class LifetimeReceipts(unittest.TestCase):
 
     def test_late_child_deadline_cannot_pass_with_only_the_named_creator(self):
         with tempfile.TemporaryDirectory() as directory, \
-             patch.object(lifetime.shutil, 'copy2'), \
              patch.object(lifetime.subprocess, 'Popen') as popen, \
              patch.object(lifetime, 'line', side_effect=['LAUNCHED 1 OWNER 123',
                                                        'REAPED APP_SIGNALS_UNCHANGED']), \

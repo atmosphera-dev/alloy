@@ -208,7 +208,15 @@ def live_numbered_metrics(pictures, samples, onsets, monitor_times, coverage, va
                 **pair_live_cues(flashes, beeps, coverage, valid_intervals))
 
 
-def recording(root, allow_partial=False, *, require_numbered_flash=False, numbered_cues=False):
+def require_monotonic_frame_numbers(numbers):
+    # The capture path may sample a displayed frame twice. It cannot go back
+    # to an older source frame during uninterrupted playback.
+    if any(current < previous for previous, current in zip(numbers, numbers[1:])):
+        raise ValueError('Decoded frame numbers go backwards.')
+
+
+def recording(root, allow_partial=False, *, require_numbered_flash=False, numbered_cues=False,
+              monotonic_numbers=False):
     timing = json.loads(subprocess.check_output(['ffprobe', '-v', 'error',
         '-select_streams', 'v:0', '-show_frames', '-show_entries',
         'stream=time_base:frame=pts,best_effort_timestamp_time', '-of', 'json', str(root / 'recording.mkv')], timeout=1800))
@@ -231,6 +239,8 @@ def recording(root, allow_partial=False, *, require_numbered_flash=False, number
         flash = pixels[6 * 32 + 2] > 200 and (not require_numbered_flash or number is not None)
         moments.append((video_times[index], flash))
         decoded.append((number, video_times[index], flash))
+    if monotonic_numbers:
+        require_monotonic_frame_numbers(numbers)
     audio_bytes = subprocess.check_output(['ffmpeg', '-v', 'error', '-nostdin',
         '-i', str(root / 'recording.mkv'), '-map', '0:a:0', '-f', 'f32le',
         '-ac', '2' if numbered_cues else '1', '-ar', '48000', 'pipe:1'], timeout=1800)

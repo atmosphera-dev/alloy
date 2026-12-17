@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Live GPU process recovery on the developmental hardware guest."""
+"""Live GPU process recovery and restart exhaustion on a packaged hardware run."""
 import argparse
 from array import array
 import bisect
@@ -10,7 +10,6 @@ import http.server
 import json
 import os
 from pathlib import Path
-import socket
 import subprocess
 import threading
 import time
@@ -18,6 +17,9 @@ import time
 from guest_test_support.media import analyze
 from guest_test_support.media.client import Client
 from guest_test_support.session import OwnedProcesses, descendants, process_role, process_threads
+from guest_stream_probe import GPU_STREAM_CHECKS, STREAM_PASS, run_stream_probe
+from ark_media_test import (capture, select_render_node, select_sink, sha256,
+                            verify_audio_route, verify_bundle, wayland_session)
 
 
 LIMIT_US = 40_000
@@ -44,7 +46,10 @@ def cpu_receipts(client, evidence, stop):
                        cgroup=dict(line.split() for line in (group / 'cpu.stat').read_text().splitlines()),
                        pressure=(group / 'cpu.pressure').read_text(), processes=[])
             app = client.process.pid
-            for pid in {app, client.audio.process.pid, *descendants(app)}:
+            pids = {app, *descendants(app)}
+            if client.audio:
+                pids.add(client.audio.process.pid)
+            for pid in pids:
                 proc = Path('/proc') / str(pid)
                 try:
                     comm, stat = (proc / 'stat').read_text().rsplit(')', 1)
@@ -164,15 +169,16 @@ def kill_gpu(client, runtime):
         owned.close()
 
 
-def run(runtime, evidence, server, exhaust):
-    client = Client(runtime, evidence, playback=True, arguments=(
-        '--developmental-unavailable', '--gpu-adapter', '/dev/dri/renderD128'))
+def run(runtime, evidence, server, exhaust, gpu_device, audio):
+    client = Client(runtime, evidence, arguments=('--gpu-adapter', gpu_device['node']),
+                    launch_environment=dict(PULSE_SERVER=audio['audio_server'],
+                                            PULSE_SINK=audio['sink']['name']))
     stop = threading.Event()
     cpu_logger = threading.Thread(target=cpu_receipts, args=(client, evidence, stop))
     cpu_logger.start()
     try:
         prepared = client.wait('prepared')
-        assert prepared['gpu_pictures'] and prepared['protection'] == 'unavailable', prepared
+        assert prepared['gpu_pictures'] and prepared['protection'] == 'data-writes-denied', prepared
         client.wait('configured', lambda v: v['generation'] >= 2 and v['width'] == 1920)
         client.wait('audio-state', lambda v: v['state'] == 'configured')
         client.command(f'record {evidence / "app"}', 'recording', lambda v: v['ok'])
@@ -183,6 +189,7 @@ def run(runtime, evidence, server, exhaust):
         live = lambda v: v['numbered'] and v['has_reference']
         first = client.wait('frame', lambda v: live(v) and v['gpu'])
         client.wait('pcm', lambda v: v['peak'] > .1)
+        verify_audio_route(client.process.pid, audio)
         # Run the fault inside the existing measurement window, not inside
         # startup warmup. The numbered fixture is 60 fps with a flash every 120.
         before = client.wait('frame', lambda v: live(v) and v['gpu'] and v['number'] >= 510)
@@ -190,7 +197,7 @@ def run(runtime, evidence, server, exhaust):
         client.run_for(.06)
         client.command('retain-gpu off', 'retaining-gpu', lambda v: not v['on'])
         # Signal only the positively identified GPU child of this test app,
-        # by pidfd inside the CT. Never reset or rebind the shared DRM device.
+        # by pidfd. Never reset or rebind the shared DRM device.
         kills = []
         previous_gpu = before
         for crash in range(3 if exhaust else 1):
@@ -218,6 +225,7 @@ def run(runtime, evidence, server, exhaust):
         for _ in range(STEADY_SECONDS + 2 if exhaust else 7):
             client.send('clock')
             client.run_for(1)
+        verify_audio_route(client.process.pid, audio)
         client.finish()
         app = evidence / 'app'
         state = json.loads((app / 'result.json').read_text())
@@ -315,26 +323,82 @@ def run(runtime, evidence, server, exhaust):
         client.dispose()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('runtime', type=Path)
-    parser.add_argument('fixtures', type=Path)
-    parser.add_argument('evidence', type=Path)
-    parser.add_argument('--exhaust', action='store_true', help='exercise the existing restart budget for sustained fallback')
-    args = parser.parse_args()
-    assert socket.gethostname() == 'alloy-gm-m4-gbm', 'CT 813 only'
-    evidence = args.evidence.resolve()
+def hardware_audio():
+    session = wayland_session()
+    address = os.environ.get('PULSE_SERVER') or f'unix:{session["xdg_runtime_dir"]}/pulse/native'
+    if not address.startswith('unix:/') or not Path(address.removeprefix('unix:')).is_socket():
+        raise ValueError('Hardware recovery requires the local audio-server socket')
+    env = dict(os.environ, PULSE_SERVER=address)
+    default = capture(['pactl', 'get-default-sink'], env=env).decode().strip()
+    sinks = json.loads(capture(['pactl', '--format=json', 'list', 'sinks'], env=env))
+    cards = json.loads(capture(['pactl', '--format=json', 'list', 'cards'], env=env))
+    sink, output = select_sink(sinks, default, cards)
+    return dict(audio_server=address, sink=sink, audio_output=output)
+
+
+def observe_recovery(bundle, evidence, exhaust, gpu, audio, identity, bundle_sha256):
     evidence.mkdir()
-    handler = functools.partial(Fixture, directory=str(args.fixtures.resolve()))
+    handler = functools.partial(Fixture, directory=bundle / 'fixtures')
     with http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            run(args.runtime.resolve(), evidence, server, args.exhaust)
+            run(bundle / 'runtime', evidence, server, exhaust, gpu, audio)
         finally:
             server.shutdown()
             worker.join()
-    print('CT813_GPU_RECOVERY_PASS')
+    marker = 'GUEST_GPU_EXHAUSTION_PASS' if exhaust else 'GUEST_GPU_RECOVERY_PASS'
+    receipt = dict(schema=1, status='pass', marker=marker, exhaust=exhaust, gpu=gpu,
+                   audio_output=audio['audio_output'], identity=identity, bundle_sha256=bundle_sha256,
+                   measured_sha256=sha256(evidence / 'measured.json'),
+                   injected_sha256=sha256(evidence / 'injected.json'))
+    (evidence / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
+    print(marker, flush=True)
+
+
+def observe_stream_recovery(bundle, evidence, gpu, identity, bundle_sha256):
+    for check in GPU_STREAM_CHECKS:
+        case = evidence / f'stream-{check}'
+        run_stream_probe(bundle / 'runtime', case, check, gpu['node'])
+        receipt = dict(schema=1, status='pass', marker=STREAM_PASS, gpu=gpu,
+                       identity=identity, bundle_sha256=bundle_sha256,
+                       result_sha256=sha256(case / 'result.json'))
+        (case / 'receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
+        print(f'{STREAM_PASS} {check}', flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--hardware-run', action='store_true',
+                        help='Explicitly opt in to killing the probe app GPU child')
+    parser.add_argument('--bundle', type=Path, required=True)
+    parser.add_argument('--evidence', type=Path, required=True,
+                        help='Existing results directory from ./run-guest-test')
+    parser.add_argument('--render-node')
+    args = parser.parse_args()
+    bundle = args.bundle.resolve()
+    evidence = args.evidence.resolve(strict=True)
+    if not args.hardware_run or os.geteuid() == 0:
+        parser.error('Run unprivileged with --hardware-run on the assigned hardware')
+    metadata = verify_bundle(bundle)
+    identity = metadata.get('acceptance_identity')
+    bundle_sha256 = sha256(bundle / 'SHA256SUMS')
+    summary = json.loads((evidence / 'summary.json').read_text())
+    if not identity or summary.get('acceptance_identity') != identity or \
+            summary.get('bundle_sha256') != bundle_sha256 or summary.get('full_acceptance') is not True:
+        parser.error('Use the passing full results of this exact acceptance bundle')
+    gpu = select_render_node(args.render_node)
+    if gpu['driver'].startswith('virtio') or str(gpu.get('pci_id')).upper().startswith('1AF4:'):
+        parser.error('Hardware GPU recovery requires a non-virtio DRM render device')
+    if gpu != summary.get('gpu'):
+        parser.error('Use the same hardware render device as the full run')
+    audio = hardware_audio()
+    hardware = json.loads((evidence / 'hardware.json').read_text())
+    if audio['audio_output']['name'] != hardware['audio_output']['name']:
+        parser.error('Use the same default ALSA hardware output as the full run')
+    observe_recovery(bundle, evidence / 'gpu-recovery', False, gpu, audio, identity, bundle_sha256)
+    observe_recovery(bundle, evidence / 'gpu-exhaustion', True, gpu, audio, identity, bundle_sha256)
+    observe_stream_recovery(bundle, evidence, gpu, identity, bundle_sha256)
 
 
 if __name__ == '__main__':

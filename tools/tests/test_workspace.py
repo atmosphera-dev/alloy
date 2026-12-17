@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Build workspace admission contract; no original-workspace writes."""
 import os
+import fcntl
 import json
 from pathlib import Path
 import stat
@@ -19,6 +20,14 @@ import shared_proto_inventory as proto
 
 
 class HostAdmission(unittest.TestCase):
+    def test_expected_host_requires_exact_match_without_provisioning_lookup(self):
+        with patch.object(w.socket, 'gethostname', return_value='ark'), \
+             patch.object(Path, 'lstat') as marker:
+            self.assertTrue(w.is_build_host('ark'))
+            self.assertFalse(w.is_build_host('alloy-gm-m9'))
+            self.assertFalse(w.is_build_host(''))
+            marker.assert_not_called()
+
     def test_existing_hosts_need_no_marker(self):
         for host in w.HOSTS:
             with self.subTest(host=host), \
@@ -53,7 +62,7 @@ class HostAdmission(unittest.TestCase):
                 self.assertFalse(w.is_build_host())
 
     def test_foreign_and_invalid_task_names_rejected_even_with_marker(self):
-        for host in ('laptop', 'foreign-records', 'alloy-', 'alloy--a',
+        for host in ('laptop', 'ark', 'foreign-records', 'alloy-', 'alloy--a',
                      'alloy-1', 'alloy-A', 'alloy-a-', 'alloy-a.home',
                      'alloy-a_b', 'alloy-' + 'a' * 49):
             with self.subTest(host=host), \
@@ -61,6 +70,26 @@ class HostAdmission(unittest.TestCase):
                  patch.object(Path, 'lstat') as marker:
                 self.assertFalse(w.is_build_host())
                 marker.assert_not_called()
+
+
+class RuntimeLockTest(unittest.TestCase):
+    def test_inherited_builder_lock_preserves_parent_exclusion(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / 'Release_Alloy'
+            command = (
+                'from pathlib import Path; import sys; from workspace import runtime_lock\n'
+                'with runtime_lock(Path(sys.argv[1]), int(sys.argv[2])):\n'
+                '    pass\n'
+            )
+            env = dict(os.environ, PYTHONPATH=str(TOOLS))
+            with w.runtime_lock(out) as lock:
+                subprocess.run([sys.executable, '-c', command, str(out), str(lock)],
+                               pass_fds=(lock,), env=env, timeout=30, check=True)
+                with self.assertRaises(BlockingIOError):
+                    with w.runtime_lock(out):
+                        self.fail('Independent build acquired the output lock.')
+            with (out / '.alloy-runtime.lock').open('a') as released:
+                fcntl.flock(released, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 class Admission(unittest.TestCase):

@@ -14,7 +14,6 @@ import re
 from pathlib import Path
 import select
 import signal
-import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -27,6 +26,7 @@ from guest_test_support.media.devices import AudioService
 from guest_test_support.media.input_checks import check_input
 from guest_test_support.media.input_wayland import VirtualSeat
 from guest_test_support.media.selection_fixture import SelectionFixture
+from workspace import is_build_host, temp_path, validate_output, workspace_path
 
 
 def wait(observe, process, seconds=25):
@@ -583,6 +583,7 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
             clipboard_failures = check_clipboard_fault(seat, ready, clipboard, fixture, path,
                                                        client, fault, target, guest_out)
         elif guest_out:
+            initial = client.wait('configured', lambda row: [row['width'], row['height']] == ready['size'])
             with ThreadPoolExecutor(max_workers=1) as input_worker:
                 action = input_worker.submit(perform, seat, ready, layout, env, fixture, path, case, clipboard)
                 while not action.done():
@@ -605,10 +606,12 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
         elif guest_out and not fault_mode:
             def resize_guest(held):
                 after = len(client.events)
-                client.command('configure 1600 900', 'configure-queued', lambda r: r['ok'])
-                client.wait('configured', lambda r: r['width'] == 1600 and r['height'] == 900, after=after)
+                size = [800, 450]
+                sway_command(env, f'[app_id="alloy-m4-reference"] floating enable, resize set {size[0]} {size[1]}')
+                client.wait('configured', lambda r: r['generation'] > initial['generation'] and
+                            [r['width'], r['height']] == size, after=after)
                 resized = wait(lambda: next((r for r in fixture.events(path) if r['seq'] > held['seq'] and
-                                      r['type'] == 'resized' and r['size'] == [1600, 900]), None), case)
+                                      r['type'] == 'resized' and r['size'] == size), None), case)
                 await_input_target(seat, fixture, path, case, resized['seq'], 500, 200)
 
             if not check_held_key(seat, fixture, path, case, resize_guest):
@@ -647,17 +650,22 @@ def main():
     mode.add_argument('--guest-out', type=Path)
     mode.add_argument('--regular', type=Path)
     parser.add_argument('--evidence', type=Path, required=True)
+    parser.add_argument('--expected-hostname', help='Require an exact hostname instead of build-guest admission')
     parser.add_argument('--fixture', type=Path, help='serve a candidate page without replacing the bundle')
     parser.add_argument('--selection-fault', choices=('cancel', 'ignore', 'missing-device', 'retire',
                                                       'cancel-before-commit', 'cancel-after-commit'))
     args = parser.parse_args()
     if args.selection_fault and not args.guest_out:
         parser.error('--selection-fault requires --guest-out')
-    assert socket.gethostname() == 'alloy-gm-m4'
-    assert os.environ['TMPDIR'] == '/home/builder/work/tmp'
+    assert is_build_host(args.expected_hostname), 'run only on the assigned host or an approved build guest'
+    repo = Path(__file__).resolve().parents[1]
+    work = workspace_path(repo)
+    assert os.environ['TMPDIR'] == str(temp_path(work))
     bundle = args.bundle.resolve() if args.bundle else None
     guest_out = args.guest_out.resolve() if args.guest_out else None
     regular = args.regular.resolve() if args.regular else None
+    if guest_out is not None:
+        validate_output(work, guest_out, repo)
     args.evidence.mkdir()
     fixture = args.fixture or (bundle / 'fixtures/interactive.html' if bundle else
                                Path(__file__).parent / 'guest_test_support/media/interactive.html')
@@ -666,6 +674,8 @@ def main():
                                   layout, args.selection_fault) for layout in layouts}
     (args.evidence / 'verdict.json').write_text(json.dumps(verdict, indent=2) + '\n')
     print(json.dumps(verdict))
+    if not any(verdict.values()):
+        print('GUEST_NATIVE_INPUT_PASS', flush=True)
     return int(any(verdict.values()))
 
 

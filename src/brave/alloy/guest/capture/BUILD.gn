@@ -106,6 +106,7 @@ if (is_linux) {
 
   test("alloy_capture_unittests") {
     sources = [
+      "alloy_pulse_server_unittest.cc",
       "audio_packet_queue_unittest.cc",
       "audio_packetizer_unittest.cc",
       "audio_stream_front_unittest.cc",

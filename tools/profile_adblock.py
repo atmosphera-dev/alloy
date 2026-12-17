@@ -8,13 +8,12 @@ import json
 import os
 from pathlib import Path
 import signal
-import socket
 import subprocess
 import threading
 import time
 import traceback
 from urllib.parse import parse_qs, urlsplit
-from workspace import temp_path, validate_output, workspace_path
+from workspace import is_build_host, temp_path, validate_output, workspace_path
 import profile_system_cache as system_cache
 
 REPO=Path(__file__).resolve().parents[1]
@@ -57,7 +56,7 @@ def main():
     parser.add_argument('--expect-isolation-red',action='store_true',help='Accept only the original native alpha-to-beta filter leak with all preceding controls passed')
     parser.add_argument('--profile-root',type=Path,help='Explicit shared owned profile fixture for separately executed cold/lifecycle cases')
     args=parser.parse_args()
-    assert socket.gethostname()=='wakaba-build' and os.geteuid()==1000
+    assert is_build_host() and os.geteuid()==1000
     assert os.environ['TMPDIR']==str(temp_path(W))
     out=args.out.resolve();validate_output(W,out,REPO)
     evidence=args.evidence.resolve()

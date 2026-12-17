@@ -2341,8 +2341,10 @@ TEST_F(NativeEmbeddedStateTest,
   ASSERT_EQ(before.Get<1>()->error_code, blink::mojom::IDBException::kNoError);
   ASSERT_EQ(before.Get<0>().size(), 1u);
   EXPECT_EQ(before.Get<0>()[0]->name, u"scoped-native-database");
+  base::test::TestFuture<void> disconnected;
+  factory.set_disconnect_handler(disconnected.GetCallback());
   first_.reset();
-  factory.FlushForTesting();
+  ASSERT_TRUE(disconnected.Wait());
   ASSERT_FALSE(factory.is_connected())
       << "held native factory survived scope retirement";
   Reply after;

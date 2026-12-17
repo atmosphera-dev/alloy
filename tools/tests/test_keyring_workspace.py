@@ -94,6 +94,7 @@ class PrivateSessionAdmission(unittest.TestCase):
                 self.assertNotIn(name, env)
             self.assertEqual(env['ALLOY_TEST_KEYRING_PARENT_BUS_ADDRESS'], real)
             self.assertEqual(env['TMPDIR'], str(w.temp_path(work)))
+            self.assertEqual(env['XDG_CACHE_HOME'], str(root/'cache'))
 
     def test_session_home_workspace_and_scratch_must_match(self):
         work = w.PRIMARY

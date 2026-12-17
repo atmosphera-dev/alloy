@@ -120,10 +120,15 @@ def frame_body():
             '</script>').encode()
 
 
+def frame_helpers():
+    return (ROOT/'profile_embedded_frame_call.js').read_text() + '\n' + \
+        (ROOT/'profile_embedded_frame.mjs').read_text()
+
+
 def build_drive(helpers, scope):
     assert scope in SCOPES
     from profile_memory import DRIVE
-    fixture = (ROOT/'profile_embedded_frame.mjs').read_text()
+    fixture = frame_helpers()
     fragment = r'''
 const embeddedScope=__SCOPE__;
 const embeddedURL=new URL(base);embeddedURL.hostname='localhost';

@@ -6,12 +6,11 @@ import argparse
 import json
 import os
 from pathlib import Path
-import socket
 import subprocess
 import time
 
 from smoke import session_processes, terminate_session, wait_for_session_exit
-from workspace import temp_path, validate_output, workspace_path
+from workspace import is_build_host, temp_path, validate_output, workspace_path
 import profile_system_cache as system_cache
 
 REPO = Path(__file__).resolve().parents[1]
@@ -27,7 +26,7 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--inside', action='store_true')
     args = parser.parse_args()
-    assert socket.gethostname() == 'wakaba-build'
+    assert is_build_host()
     assert os.environ['TMPDIR'] == str(temp_path(W))
     out = args.out.resolve()
     validate_output(W, out, REPO)

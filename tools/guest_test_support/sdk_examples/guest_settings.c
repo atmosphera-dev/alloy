@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "include/capi/alloy/alloy_capture_capi.h"
+#include "include/capi/alloy/alloy_guard_capi.h"
 #include "include/capi/alloy/alloy_guest_session_capi.h"
 #include "include/capi/alloy/alloy_input_capi.h"
 #include "include/cef_api_hash.h"
@@ -37,6 +38,18 @@ int main(void) {
   cef_string_clear(&protection);
   if (!matches) {
     fputs("Guest settings did not round-trip\n", stderr);
+    return 1;
+  }
+  const uint32_t denied = 1u << ALLOY_TRAFFIC_CLASS_WEB_RTC;
+  cef_string_list_t hosts = cef_string_list_alloc();
+  alloy_parental_policy_t* policy = alloy_create_parental_policy(denied, hosts);
+  cef_string_list_free(hosts);
+  const int policy_matches =
+      policy && policy->get_denied_classes(policy) == denied;
+  if (policy)
+    policy->base.release(&policy->base);
+  if (!policy_matches) {
+    fputs("Guard policy did not round-trip\n", stderr);
     return 1;
   }
   printf("SDK_EXAMPLE_PASS %s\n", hash);

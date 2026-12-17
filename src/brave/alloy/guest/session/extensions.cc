@@ -61,6 +61,101 @@ ViewEnd ViewEndForCancelReason(std::string_view reason) {
   return reason == "failed" ? ViewEnd::kDisconnected : ViewEnd::kClosed;
 }
 
+namespace {
+char GuardBit(bool value) {
+  return value ? '1' : '0';
+}
+}  // namespace
+
+bool PackGuardTrafficSettings(const GuardTrafficSettings& settings,
+                              std::string* payload) {
+  std::string value;
+  for (const auto& state : settings) {
+    value += {GuardBit(state.enabled), GuardBit(state.managed),
+              GuardBit(state.user_modifiable)};
+  }
+  *payload = std::move(value);
+  return true;
+}
+
+bool UnpackGuardTrafficSettings(const std::string& payload,
+                                GuardTrafficSettings* settings) {
+  GuardTrafficSettings value;
+  constexpr size_t kStateWidth = 3;
+  if (payload.size() != value.size() * kStateWidth ||
+      payload.find_first_not_of("01") != std::string::npos) {
+    return false;
+  }
+  for (size_t index = 0; index < value.size(); ++index) {
+    const size_t offset = index * kStateWidth;
+    value[index] = {payload[offset] == '1', payload[offset + 1] == '1',
+                    payload[offset + 2] == '1'};
+  }
+  *settings = value;
+  return true;
+}
+
+bool PackGuardBlockEvent(const GuardBlockEvent& event, std::string* payload) {
+  return PackFields(
+      {std::to_string(event.subscription), std::to_string(event.delivery),
+       std::to_string(event.traffic_class), std::to_string(event.reason),
+       event.url_or_host, event.entry_point, std::to_string(event.dropped_before),
+       std::to_string(event.view_id), std::to_string(event.document_id)},
+      payload);
+}
+
+bool UnpackGuardBlockEvent(const std::string& payload, GuardBlockEvent* event) {
+  std::vector<std::string> fields;
+  GuardBlockEvent value;
+  uint64_t traffic_class = 0, reason = 0, dropped = 0;
+  if (!UnpackFields(payload, 9, &fields) ||
+      !ParseUnsigned(fields[0], &value.subscription) || !value.subscription ||
+      !ParseUnsigned(fields[1], &value.delivery) || !value.delivery ||
+      !ParseUnsigned(fields[2], &traffic_class) ||
+      traffic_class > kGuardUnknownTrafficClass ||
+      !ParseUnsigned(fields[3], &reason) || reason > kGuardOtherBlockReason ||
+      !ParseUnsigned(fields[6], &dropped) ||
+      dropped > std::numeric_limits<uint32_t>::max() ||
+      !ParseUnsigned(fields[7], &value.view_id) ||
+      !ParseUnsigned(fields[8], &value.document_id)) {
+    return false;
+  }
+  value.traffic_class = static_cast<uint32_t>(traffic_class);
+  value.reason = static_cast<uint32_t>(reason);
+  value.url_or_host = std::move(fields[4]);
+  value.entry_point = std::move(fields[5]);
+  value.dropped_before = static_cast<uint32_t>(dropped);
+  *event = std::move(value);
+  return true;
+}
+
+bool PackGuardParentalPolicy(const GuardParentalPolicy& policy,
+                             std::string* payload) {
+  std::string hosts;
+  return !(policy.denied_classes & ~kGuardDenyClassMask) &&
+         PackFields(policy.denied_hosts, &hosts) &&
+         PackFields({std::to_string(policy.denied_classes),
+                     std::to_string(policy.denied_hosts.size()),
+                     std::move(hosts)},
+                    payload);
+}
+
+bool UnpackGuardParentalPolicy(const std::string& payload,
+                               GuardParentalPolicy* policy) {
+  std::vector<std::string> fields;
+  GuardParentalPolicy value;
+  uint64_t mask = 0, count = 0;
+  if (!UnpackFields(payload, 3, &fields) || !ParseUnsigned(fields[0], &mask) ||
+      mask > kGuardDenyClassMask || !ParseUnsigned(fields[1], &count) ||
+      count > fields[2].size() / 4 ||
+      !UnpackFields(fields[2], static_cast<size_t>(count), &value.denied_hosts)) {
+    return false;
+  }
+  value.denied_classes = static_cast<uint32_t>(mask);
+  *policy = std::move(value);
+  return true;
+}
+
 bool PackExtension(const ExtensionRequest& request, std::string* payload) {
   return PackFields({std::to_string(static_cast<int>(request.feature)),
                      std::to_string(request.id), request.operation,

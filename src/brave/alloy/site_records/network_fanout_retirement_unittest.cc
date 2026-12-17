@@ -13,10 +13,12 @@
 #include "base/functional/callback_helpers.h"
 #include "base/test/test_future.h"
 #include "brave/alloy/site_records/request_context_policy.h"
+#include "chrome/browser/net/alloy_profile_parental_policy.h"
 #include "content/browser/alloy_network_generation.h"
 #include "content/browser/storage_partition_impl.h"
 #include "content/public/browser/alloy_network_retirement.h"
 #include "content/public/browser/network_service_instance.h"
+#include "content/public/browser/storage_partition_config.h"
 #include "content/public/common/content_client.h"
 #include "content/public/test/browser_task_environment.h"
 #include "content/public/test/test_browser_context.h"
@@ -26,8 +28,13 @@
 #include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/bindings/remote.h"
+#include "net/base/alloy_traffic_class.h"
+#include "net/base/host_port_pair.h"
+#include "net/base/net_errors.h"
+#include "net/base/network_anonymization_key.h"
 #include "services/cert_verifier/public/mojom/cert_verifier_service_factory.mojom.h"
 #include "services/network/alloy_buildflags.h"
+#include "services/network/public/cpp/simple_host_resolver.h"
 #include "services/network/public/mojom/cert_verifier_service_updater.mojom.h"
 #include "services/network/public/mojom/network_context.mojom-shared-message-ids.h"
 #include "services/network/public/mojom/network_context.mojom-test-utils.h"
@@ -44,6 +51,7 @@ class FanoutBrowserClient final : public content::TestContentBrowserClient {
       cert_verifier::mojom::CertVerifierCreationParams*) override {
     params->user_agent="alloy-fanout-test";params->accept_language="en";
     params->alloy_stateless=true;
+    parental_policy.Configure(*params);
 #if BUILDFLAG(ALLOY_ENABLE_GUARD_LOG)
     params->alloy_guard_log=base::File(logs_.GetPath().AppendASCII(
         "guard-"+std::to_string(++next_log_)+".log"),
@@ -51,6 +59,8 @@ class FanoutBrowserClient final : public content::TestContentBrowserClient {
 #endif
     return true;
   }
+  AlloyProfileParentalPolicy parental_policy;
+
  private:
   base::ScopedTempDir logs_;
 #if BUILDFLAG(ALLOY_ENABLE_GUARD_LOG)
@@ -201,6 +211,69 @@ class BrowserNetworkFanoutTest : public testing::Test {
   content::BrowserTaskEnvironment tasks_;
   std::unique_ptr<content::TestBrowserContext> context_;
 };
+
+int ResolvePageHost(network::mojom::NetworkContext* context,
+                    const std::string& host) {
+  auto resolver = network::SimpleHostResolver::Create(context);
+  auto params = network::mojom::ResolveHostParameters::New();
+  params->alloy_request_annotation =
+      net::AlloyAnnotationHash("blink_resource_loader");
+  base::test::TestFuture<int, const net::ResolveErrorInfo&,
+                         const net::AddressList&,
+                         const net::HostResolverEndpointResults&> result;
+  resolver->ResolveHost(
+      network::mojom::HostResolverHost::NewHostPortPair(
+          net::HostPortPair(host, 443)),
+      net::NetworkAnonymizationKey::CreateTransient(), std::move(params),
+      result.GetCallback());
+  return result.Get<0>();
+}
+
+TEST_F(BrowserNetworkFanoutTest, ParentalPolicyReachesLiveAndNewNetworkContexts) {
+  // The native resolver accepts an IP literal without a DNS or socket request.
+  const std::string host = "127.0.0.1";
+
+  const auto partition_for = [&](std::string_view name) {
+    return static_cast<content::StoragePartitionImpl*>(
+        context_->GetStoragePartition(content::StoragePartitionConfig::Create(
+            context_.get(), "alloy", name, /*in_memory=*/true)));
+  };
+  auto* existing = partition_for("existing");
+  auto* shared = Partition().GetNetworkContext();
+  auto* existing_context = existing->GetNetworkContext();
+  auto first = Partition().CreateAlloyNetworkGeneration();
+  auto second = existing->CreateAlloyNetworkGeneration();
+  ASSERT_EQ(net::OK, ResolvePageHost(shared, host));
+  ASSERT_EQ(net::OK, ResolvePageHost(existing_context, host));
+  ASSERT_EQ(net::OK, ResolvePageHost(first->GetNetworkContext(), host));
+  ASSERT_EQ(net::OK, ResolvePageHost(second->GetNetworkContext(), host));
+
+  auto& policy =
+      static_cast<FanoutBrowserClient*>(
+          content::GetContentClientForTesting()->browser())->parental_policy;
+  ASSERT_TRUE(policy.Update(*context_, 0, {host}));
+  EXPECT_EQ(net::ERR_NETWORK_ACCESS_DENIED, ResolvePageHost(shared, host));
+  EXPECT_EQ(net::ERR_NETWORK_ACCESS_DENIED, ResolvePageHost(existing_context, host));
+  EXPECT_EQ(net::ERR_NETWORK_ACCESS_DENIED,
+            ResolvePageHost(first->GetNetworkContext(), host));
+  EXPECT_EQ(net::ERR_NETWORK_ACCESS_DENIED,
+            ResolvePageHost(second->GetNetworkContext(), host));
+
+  auto* new_partition = partition_for("new");
+  auto* new_context = new_partition->GetNetworkContext();
+  auto new_generation = existing->CreateAlloyNetworkGeneration();
+  EXPECT_EQ(net::ERR_NETWORK_ACCESS_DENIED, ResolvePageHost(new_context, host));
+  EXPECT_EQ(net::ERR_NETWORK_ACCESS_DENIED,
+            ResolvePageHost(new_generation->GetNetworkContext(), host));
+
+  ASSERT_TRUE(policy.Update(*context_, 0, {}));
+  EXPECT_EQ(net::OK, ResolvePageHost(shared, host));
+  EXPECT_EQ(net::OK, ResolvePageHost(existing_context, host));
+  EXPECT_EQ(net::OK, ResolvePageHost(first->GetNetworkContext(), host));
+  EXPECT_EQ(net::OK, ResolvePageHost(second->GetNetworkContext(), host));
+  EXPECT_EQ(net::OK, ResolvePageHost(new_context, host));
+  EXPECT_EQ(net::OK, ResolvePageHost(new_generation->GetNetworkContext(), host));
+}
 
 TEST_F(BrowserNetworkFanoutTest, SharedAndCutPrepareBeforeReadyAndAllRepliesDrain) {
   FanoutNetworkActor shared,first,second,retired;

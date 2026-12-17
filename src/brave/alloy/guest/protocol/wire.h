@@ -6,8 +6,9 @@
 #define ALLOY_GUEST_PROTOCOL_VERSION 1
 #define ALLOY_GUEST_ENVELOPE_SIZE 72
 // url/url_constants.h on the pin: Chromium accepts URLs up to 2 MiB. One
-// length-prefixed URL is the largest control field; resources use their lane.
-#define ALLOY_GUEST_MAX_CONTROL_PAYLOAD (2u * 1024u * 1024u + 4u)
+// length-prefixed URL is the largest field. Allow room for the Guard event's
+// enclosing extension, entry point, and decimal IDs without truncating it.
+#define ALLOY_GUEST_MAX_CONTROL_PAYLOAD (2u * 1024u * 1024u + 512u)
 #define ALLOY_GUEST_CONTROL_CHUNK_SIZE 16384u
 #define ALLOY_GUEST_CLOSE_MESSAGE 13
 #define ALLOY_GUEST_CLOSED_MESSAGE 14

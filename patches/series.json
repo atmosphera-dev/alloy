@@ -1404,6 +1404,26 @@
       "stage": "after-prune"
     },
     {
+      "patch": "cef/0225-guard-api-types.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0226-guard-observer-transport.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0227-profile-guard-observers.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0228-guard-api-implementation.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
       "patch": "brave-core/0225-bundled-data-readiness.patch",
       "root": "brave",
       "stage": "after-prune"

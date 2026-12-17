@@ -2824,7 +2824,15 @@ diff --git a/services/network/BUILD.gn b/services/network/BUILD.gn
  
  component("network_service") {
    sources = [
-@@ -359,6 +378,7 @@
+@@ -274,6 +293,7 @@
+   if (is_p2p_enabled) {
+     sources += [
++      "p2p/alloy_udp_policy.h",
+       "p2p/socket.cc",
+       "p2p/socket.h",
+       "p2p/socket_manager.cc",
+       "p2p/socket_manager.h",
+@@ -359,6 +379,7 @@
    configs += [ "//build/config/compiler:wexit_time_destructors" ]
  
    deps = [
@@ -3799,12 +3807,22 @@ diff --git a/services/network/p2p/socket_tcp.cc b/services/network/p2p/socket_tc
 diff --git a/services/network/p2p/socket_udp.cc b/services/network/p2p/socket_udp.cc
 --- a/services/network/p2p/socket_udp.cc
 +++ b/services/network/p2p/socket_udp.cc
-@@ -239,6 +239,16 @@
+@@ -20,6 +20,7 @@
+ #include "net/base/net_errors.h"
+ #include "net/base/port_util.h"
+ #include "net/log/net_log_source.h"
++#include "services/network/p2p/alloy_udp_policy.h"
+ #include "services/network/p2p/socket_throttler.h"
+ #include "services/network/public/cpp/p2p_socket_type.h"
+ #include "services/network/public/mojom/p2p.mojom.h"
+@@ -239,6 +240,18 @@
      uint16_t max_port,
      const P2PHostAndIPEndPoint& remote_address,
      const net::NetworkAnonymizationKey& network_anonymization_key) {
 +  if (!alloy_.Check(remote_address.ip_address.ToString(),
-+                    "P2PSocketUdp.Init")) {
++                    "P2PSocketUdp.Init") ||
++      (!remote_address.hostname.empty() &&
++       !alloy_.Check(remote_address.hostname, "P2PSocketUdp.Init"))) {
 +    receiver_.ResetWithReason(
 +        static_cast<uint32_t>(net::ERR_NETWORK_ACCESS_DENIED),
 +        "net::ERR_NETWORK_ACCESS_DENIED");
@@ -3816,11 +3834,11 @@ diff --git a/services/network/p2p/socket_udp.cc b/services/network/p2p/socket_ud
    DCHECK(!socket_);
    DCHECK((min_port == 0 && max_port == 0) || min_port > 0);
    DCHECK_LE(min_port, max_port);
-@@ -618,6 +628,14 @@
+@@ -618,6 +631,14 @@
  
  void P2PSocketUdp::Send(base::span<const uint8_t> data,
                          const P2PPacketInfo& packet_info) {
-+  if (!alloy_.Check(alloy_endpoint_, "P2PSocketUdp.Send")) {
++  if (!AlloyAllowsP2PUdpSend(alloy_, packet_info.destination)) {
 +    receiver_.ResetWithReason(
 +        static_cast<uint32_t>(net::ERR_NETWORK_ACCESS_DENIED),
 +        "net::ERR_NETWORK_ACCESS_DENIED");
@@ -3831,11 +3849,12 @@ diff --git a/services/network/p2p/socket_udp.cc b/services/network/p2p/socket_ud
    TRACE_EVENT0("net", "P2PSocketUdp::Send");
    // If there's an error in SendPacket, `this` is destroyed by the internal call
    // to P2PSocket::OnError, so do not reference this after SendPacket returns
-@@ -654,6 +672,14 @@
+@@ -654,6 +675,15 @@
  
  void P2PSocketUdp::SendBatch(
      std::vector<mojom::P2PSendPacketPtr> packet_batch) {
-+  if (!alloy_.Check(alloy_endpoint_, "P2PSocketUdp.SendBatch")) {
++  // Preflight the entire batch before sending or queueing any packet.
++  if (!AlloyAllowsP2PUdpSendBatch(alloy_, packet_batch)) {
 +    receiver_.ResetWithReason(
 +        static_cast<uint32_t>(net::ERR_NETWORK_ACCESS_DENIED),
 +        "net::ERR_NETWORK_ACCESS_DENIED");
@@ -3846,7 +3865,7 @@ diff --git a/services/network/p2p/socket_udp.cc b/services/network/p2p/socket_ud
    TRACE_EVENT0("net", "P2PSocketUdp::SendBatch");
    for (auto& packet : packet_batch) {
      // If there's an error in SendPacket, this object is destroyed by the
-@@ -675,6 +701,14 @@
+@@ -675,6 +705,14 @@
  }
  
  void P2PSocketUdp::SetOption(P2PSocketOption option, int32_t value) {

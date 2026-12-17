@@ -16,7 +16,11 @@
 #include "base/test/bind.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_simple_task_runner.h"
+#include "net/base/ip_address.h"
+#include "net/base/ip_endpoint.h"
+#include "services/network/p2p/alloy_udp_policy.h"
 #include "services/network/public/cpp/resource_request.h"
+#include "services/network/public/mojom/p2p.mojom.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace network {
@@ -159,6 +163,34 @@ TEST_F(AlloyGuardTest, InvalidHostRulePreservesActivePolicy) {
                    .allowed);
   EXPECT_TRUE(guard->DecideRequest(page, "https://other.test/", "boundary")
                   .allowed);
+}
+
+TEST_F(AlloyGuardTest, P2PUdpChecksEverySendDestination) {
+  auto guard =
+      base::MakeRefCounted<AlloyGuard>(AlloyGuard::RecordingMode::kForbidden);
+  ASSERT_TRUE(guard->SetParentalPolicy(
+      {0, {"198.51.100.7", "[2001:db8::1]"}}));
+  const AlloyCapability capability(guard,
+                                   AlloyGuard::Hash("alloy_webrtc_manager"));
+  const net::IPEndPoint initial(net::IPAddress::IPv4Localhost(), 3478);
+  ASSERT_TRUE(capability.Check(initial.ToString(), "P2PSocketUdp.Init"));
+  EXPECT_TRUE(AlloyAllowsP2PUdpSend(capability, initial));
+
+  std::vector<mojom::P2PSendPacketPtr> batch;
+  batch.push_back(mojom::P2PSendPacket::New());
+  batch.front()->packet_info.destination = initial;
+  EXPECT_TRUE(AlloyAllowsP2PUdpSendBatch(capability, batch));
+
+  batch.push_back(mojom::P2PSendPacket::New());
+  for (const char* literal : {"198.51.100.7", "2001:db8::1"}) {
+    SCOPED_TRACE(literal);
+    net::IPAddress address;
+    ASSERT_TRUE(address.AssignFromIPLiteral(literal));
+    const net::IPEndPoint denied(address, 1234);
+    EXPECT_FALSE(AlloyAllowsP2PUdpSend(capability, denied));
+    batch.back()->packet_info.destination = denied;
+    EXPECT_FALSE(AlloyAllowsP2PUdpSendBatch(capability, batch));
+  }
 }
 
 TEST_F(AlloyGuardTest, ParentalPolicyRechecksRetainedEffectiveOwner) {

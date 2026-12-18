@@ -9,12 +9,13 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <utility>
 #include "brave/alloy/guest/media/reference_pixels.h"
 
 namespace alloy::reference {
 
-// The submitter serializes SetGeometry and Take. Leases can be returned from
-// any reader thread, even after a resize or after the pool is destroyed.
+// A single submitter configures and takes destinations. Leases can be returned
+// from any reader thread, even after a resize or after the pool is destroyed.
 template <size_t Capacity, typename Storage = PixelStorage>
 class ReadbackDestinations {
  private:
@@ -53,17 +54,9 @@ class ReadbackDestinations {
     std::unique_ptr<Slot, ReturnSlot> slot_;
   };
 
-  // The staging surface has already validated the packed extent. Only this
-  // boundary provisions backing storage; no zero-fill before the row copy.
+  // The staging surface has already validated the packed extent.
   bool SetGeometry(int width, int height) {
-    if (width == width_ && height == height_) return false;
-    for (auto& slot : slots_) {
-      // Only leased slots from a previous geometry survive this replacement.
-      slot = std::make_shared<Slot>(size_t(width) * 4, height);
-    }
-    width_ = width;
-    height_ = height;
-    return true;
+    return SetLayout(size_t(width) * 4, height);
   }
 
   Lease Take() {
@@ -78,9 +71,33 @@ class ReadbackDestinations {
     return lease;
   }
 
+  // A contiguous CPU picture needs no separate row layout. Publish its
+  // snapshot only after the entire destination has been overwritten.
+  template <typename Read>
+  std::shared_ptr<const Storage> CopyBytes(size_t size, Read read) {
+    SetLayout(size, 1);
+    auto lease = Take();
+    if (!lease) return {};
+    auto& pixels = lease.slot_->pixels;
+    if (read(pixels.data(), pixels.size()) != pixels.size()) return {};
+    return {std::make_shared<Lease>(std::move(lease)), &pixels};
+  }
+
  private:
+  bool SetLayout(size_t row_bytes, int height) {
+    if (row_bytes == row_bytes_ && height == height_) return false;
+    for (auto& slot : slots_) {
+      // Only leased slots from a previous layout survive this replacement.
+      slot = std::make_shared<Slot>(row_bytes, height);
+    }
+    row_bytes_ = row_bytes;
+    height_ = height;
+    return true;
+  }
+
   std::array<std::shared_ptr<Slot>, Capacity> slots_;
-  int width_ = 0, height_ = 0;
+  size_t row_bytes_ = 0;
+  int height_ = 0;
 };
 
 }  // namespace alloy::reference

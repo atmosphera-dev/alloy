@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Collect and assemble the ten design-2 guest acceptance rows."""
 import argparse
-import ast
 import ctypes
 from dataclasses import dataclass
 import hashlib
@@ -23,6 +22,7 @@ sys.dont_write_bytecode = True
 from ark_media_test import verify_bundle
 from guest_stream_probe import GPU_STREAM_CHECKS, STREAM_PASS
 from guest_test_support.sdk_compile import compile_consumer
+from package_sdk_linux import EXCLUDED_CEF_HEADERS, EXCLUDED_CEF_SYMBOLS, SDK_API_HASH, stage_sdk_headers
 from workspace import runtime_lock, temp_path, validate_output, workspace_path
 
 TOOLS = Path(__file__).resolve().parent
@@ -34,29 +34,7 @@ PACKAGE_PASS = 'GUEST_PACKAGE_PASS'
 ARK_PASS = 'GUEST_ARK_HARDWARE_PASS'
 ACCEPTANCE_PASS = 'GUEST_ACCEPTANCE_PASS'
 SDK_PASS = 'SDK_EXAMPLES_PASS'
-SDK_API_HASH = '9d46f6e01f966e6d39cff66ce2a643df3c95802e'
 SDK_EXAMPLES = TOOLS / 'guest_test_support/sdk_examples'
-# Same Linux header inventory as CEF's tools/make_distrib.py.
-SDK_HEADER_LISTS = {
-    'cef_paths.gypi': ('autogen_cpp_includes', 'autogen_capi_includes'),
-    'cef_paths2.gypi': ('includes_common', 'includes_common_capi', 'includes_capi',
-                        'includes_wrapper', 'includes_linux', 'includes_linux_capi'),
-}
-SDK_BUILD_HEADERS = (
-    'cef_api_versions.h', 'cef_color_ids.h', 'cef_command_ids.h', 'cef_config.h',
-    'cef_pack_resources.h', 'cef_pack_strings.h', 'cef_version.h',
-)
-EXCLUDED_CEF_HEADERS = (
-    'cef_media_router', 'cef_component_updater', 'cef_server',
-    'cef_command_handler', 'cef_urlrequest', 'cef_crash_util',
-)
-EXCLUDED_CEF_SYMBOLS = (
-    'cef_launch_process', 'cef_urlrequest_create', 'cef_server_create',
-    'cef_begin_tracing', 'cef_end_tracing', 'cef_media_router_get_global',
-    'cef_crash_reporting_enabled', 'cef_set_crash_key_value',
-    'cef_preference_manager_get_chrome_variations_as_switches',
-    'cef_preference_manager_get_chrome_variations_as_strings',
-)
 
 RUNTIME_BINARIES = ('libcef.so', 'alloy_guest_host', 'alloy_guest_engine',
                     'alloy_guest_media_consumer')
@@ -418,30 +396,6 @@ def run_logged(command, log, env=None, *, pass_fds=()):
                                 pass_fds=pass_fds)
     require(result.returncode == 0, f'exit {result.returncode}: {log}')
     return log.read_text(errors='replace')
-
-
-def stage_sdk_headers(out, sdk):
-    cef = out.parents[1] / 'cef'
-    for manifest, lists in SDK_HEADER_LISTS.items():
-        variables = ast.literal_eval((cef / manifest).read_text())['variables']
-        for key in lists:
-            for name in variables[key]:
-                target = sdk / name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(cef / name, target)
-    for name in SDK_BUILD_HEADERS:
-        shutil.copyfile(out / 'gen/cef/include' / name, sdk / 'include' / name)
-    # The translator inventories interfaces, not the constants their headers include.
-    navigation_types = 'include/internal/alloy_guest_navigation_types.h'
-    shutil.copyfile(cef / navigation_types, sdk / navigation_types)
-    # The distribution replaces CEF's source-only net-error shim with the
-    # exported enum list. Do the same without adding Chromium to the search path.
-    transfers = ast.literal_eval((cef / 'tools/distrib/transfer.cfg').read_text())
-    for transfer in transfers:
-        target = sdk / transfer['target']
-        if target.is_relative_to(sdk / 'include'):
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(cef / transfer['source'], target)
 
 
 def validate_sdk_dependencies(log, source, sdk, cwd):

@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: 2026 Alex Indigo
+# SPDX-License-Identifier: LGPL-3.0-or-later
+cmake_minimum_required(VERSION 3.20)
+project(AlloySDK LANGUAGES C CXX)
+
+find_package(Threads REQUIRED)
+add_library(Alloy::libcef SHARED IMPORTED GLOBAL)
+set_target_properties(Alloy::libcef PROPERTIES
+  IMPORTED_LOCATION "${CMAKE_CURRENT_SOURCE_DIR}/lib/libcef.so"
+  INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}"
+  INTERFACE_COMPILE_DEFINITIONS "CEF_API_VERSION=CEF_EXPERIMENTAL"
+)
+
+add_library(libcef_dll_wrapper STATIC
+@ALLOY_WRAPPER_SOURCES@
+)
+add_library(Alloy::wrapper ALIAS libcef_dll_wrapper)
+set_target_properties(libcef_dll_wrapper PROPERTIES POSITION_INDEPENDENT_CODE ON PREFIX "")
+target_compile_features(libcef_dll_wrapper PUBLIC cxx_std_20)
+target_compile_definitions(libcef_dll_wrapper PRIVATE WRAPPING_CEF_SHARED)
+target_compile_options(libcef_dll_wrapper PRIVATE -fno-exceptions -fno-rtti)
+target_include_directories(libcef_dll_wrapper PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/libcef_dll/private")
+target_link_libraries(libcef_dll_wrapper PUBLIC Alloy::libcef PRIVATE Threads::Threads ${CMAKE_DL_LIBS})

@@ -4,6 +4,7 @@
 
 #include <utility>
 
+#include "base/check.h"
 #include "base/no_destructor.h"
 #include "base/process/alloy_guest_runtime.h"
 #include "brave/alloy/app_network/app_download.h"
@@ -28,13 +29,21 @@ class AppRequestShutdownNotifierFactory final
             "AlloyAppRequestShutdown") {}
 };
 
+AppRequestShutdownNotifierFactory* g_request_shutdown_notifier_factory =
+    nullptr;
+
 KeyedServiceShutdownNotifier* RequestShutdownNotifier(
     content::BrowserContext& context) {
-  static base::NoDestructor<AppRequestShutdownNotifierFactory> factory;
-  return factory->Get(&context);
+  CHECK(g_request_shutdown_notifier_factory);
+  return g_request_shutdown_notifier_factory->Get(&context);
 }
 
 }  // namespace
+
+void EnsureAppRequestShutdownNotifierFactoryBuilt() {
+  static base::NoDestructor<AppRequestShutdownNotifierFactory> factory;
+  g_request_shutdown_notifier_factory = factory.get();
+}
 
 std::unique_ptr<AppRequest> StartAppRequest(
     content::BrowserContext& context,

@@ -1244,6 +1244,11 @@
       "stage": "after-prune"
     },
     {
+      "patch": "chromium/0177-guest-software-capture-destination.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
       "patch": "chromium/0190-app-microphone-audio-service.patch",
       "root": ".",
       "stage": "after-prune"
@@ -1471,6 +1476,11 @@
     {
       "patch": "cef/0232-app-network-api-implementation.patch",
       "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "brave-core/0233-app-network-shutdown-registration.patch",
+      "root": "brave",
       "stage": "after-prune"
     },
     {

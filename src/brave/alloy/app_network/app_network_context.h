@@ -13,6 +13,9 @@ class WebContents;
 
 namespace alloy {
 
+// Call during browser startup, before keyed-service factory registration closes.
+void EnsureAppRequestShutdownNotifierFactoryBuilt();
+
 // UI-sequence entry points for a regular Alloy browser. If the profile or
 // browser is unavailable, no operation is queued and callbacks are not invoked.
 std::unique_ptr<AppRequest> StartAppRequest(

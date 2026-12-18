@@ -1,0 +1,4250 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index a47c580..4a5f349 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -616,8 +616,6 @@ source_set("libcef_static") {
+     "libcef/browser/chrome/views/toolbar_view_impl.h",
+     "libcef/browser/chrome/views/toolbar_view_view.cc",
+     "libcef/browser/chrome/views/toolbar_view_view.h",
+-    "libcef/browser/component_updater_impl.cc",
+-    "libcef/browser/component_updater_impl.h",
+     "libcef/browser/context.cc",
+     "libcef/browser/context.h",
+     "libcef/browser/context_menu_params_impl.cc",
+@@ -658,16 +656,6 @@ source_set("libcef_static") {
+     "libcef/browser/main_runner.h",
+     "libcef/browser/media_access_query.cc",
+     "libcef/browser/media_access_query.h",
+-    "libcef/browser/media_router/media_route_impl.cc",
+-    "libcef/browser/media_router/media_route_impl.h",
+-    "libcef/browser/media_router/media_router_impl.cc",
+-    "libcef/browser/media_router/media_router_impl.h",
+-    "libcef/browser/media_router/media_router_manager.cc",
+-    "libcef/browser/media_router/media_router_manager.h",
+-    "libcef/browser/media_router/media_sink_impl.cc",
+-    "libcef/browser/media_router/media_sink_impl.h",
+-    "libcef/browser/media_router/media_source_impl.cc",
+-    "libcef/browser/media_router/media_source_impl.h",
+     "libcef/browser/media_stream_registrar.cc",
+     "libcef/browser/media_stream_registrar.h",
+     "libcef/browser/menu_manager.cc",
+@@ -747,7 +735,6 @@ source_set("libcef_static") {
+     "libcef/browser/print_settings_impl.h",
+     "libcef/browser/printing/print_util.cc",
+     "libcef/browser/printing/print_util.h",
+-    "libcef/browser/process_util_impl.cc",
+     "libcef/browser/request_context_handler_map.cc",
+     "libcef/browser/request_context_handler_map.h",
+     "libcef/browser/request_context_impl.cc",
+diff --git a/cef_paths2.gypi b/cef_paths2.gypi
+index df2727d..80d763b 100644
+--- a/cef_paths2.gypi
++++ b/cef_paths2.gypi
+@@ -57,7 +57,6 @@
+       'include/internal/cef_trace_event_internal.h',
+       'include/internal/cef_types.h',
+       'include/internal/cef_types_color.h',
+-      'include/internal/cef_types_component.h',
+       'include/internal/cef_types_content_settings.h',
+       'include/internal/cef_types_geometry.h',
+       'include/internal/cef_types_osr.h',
+@@ -278,8 +277,6 @@
+       'tests/cefclient/browser/client_prefs.cc',
+       'tests/cefclient/browser/client_prefs.h',
+       'tests/cefclient/browser/client_types.h',
+-      'tests/cefclient/browser/component_test.cc',
+-      'tests/cefclient/browser/component_test.h',
+       'tests/cefclient/browser/config_test.cc',
+       'tests/cefclient/browser/config_test.h',
+       'tests/cefclient/browser/default_client_handler.cc',
+@@ -294,8 +291,6 @@
+       'tests/cefclient/browser/main_context.h',
+       'tests/cefclient/browser/main_context_impl.cc',
+       'tests/cefclient/browser/main_context_impl.h',
+-      'tests/cefclient/browser/media_router_test.cc',
+-      'tests/cefclient/browser/media_router_test.h',
+       'tests/cefclient/browser/osr_dragdrop_events.h',
+       'tests/cefclient/browser/osr_renderer_settings.h',
+       'tests/cefclient/browser/preferences_test.cc',
+@@ -357,7 +352,6 @@
+     'cefclient_sources_resources': [
+       'tests/cefclient/resources/binary_transfer.html',
+       'tests/cefclient/resources/binding.html',
+-      'tests/cefclient/resources/components.html',
+       'tests/cefclient/resources/config.html',
+       'tests/cefclient/resources/dialogs.html',
+       'tests/cefclient/resources/draggable.html',
+@@ -365,7 +359,6 @@
+       'tests/cefclient/resources/ipc_performance.html',
+       'tests/cefclient/resources/localstorage.html',
+       'tests/cefclient/resources/logo.png',
+-      'tests/cefclient/resources/media_router.html',
+       'tests/cefclient/resources/menu_icon.1x.png',
+       'tests/cefclient/resources/menu_icon.2x.png',
+       'tests/cefclient/resources/other_tests.html',
+diff --git a/include/cef_component_updater.h b/include/cef_component_updater.h
+deleted file mode 100644
+index 58e2e1e..0000000
+--- a/include/cef_component_updater.h
++++ /dev/null
+@@ -1,166 +0,0 @@
+-// Copyright (c) 2026 Marshall A. Greenblatt. All rights reserved.
+-//
+-// Redistribution and use in source and binary forms, with or without
+-// modification, are permitted provided that the following conditions are
+-// met:
+-//
+-//    * Redistributions of source code must retain the above copyright
+-// notice, this list of conditions and the following disclaimer.
+-//    * Redistributions in binary form must reproduce the above
+-// copyright notice, this list of conditions and the following disclaimer
+-// in the documentation and/or other materials provided with the
+-// distribution.
+-//    * Neither the name of Google Inc. nor the name Chromium Embedded
+-// Framework nor the names of its contributors may be used to endorse
+-// or promote products derived from this software without specific prior
+-// written permission.
+-//
+-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+-// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+-// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+-// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+-// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+-// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+-// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+-// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+-// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+-// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+-// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+-//
+-// ---------------------------------------------------------------------------
+-//
+-// The contents of this file must follow a specific format in order to
+-// support the CEF translator tool. See the translator.README.txt file in the
+-// tools directory for more information.
+-//
+-
+-#ifndef CEF_INCLUDE_CEF_COMPONENT_UPDATER_H_
+-#define CEF_INCLUDE_CEF_COMPONENT_UPDATER_H_
+-#pragma once
+-
+-#include <vector>
+-
+-#include "include/cef_api_hash.h"
+-#include "include/cef_base.h"
+-#include "include/internal/cef_types_component.h"
+-
+-#if CEF_API_ADDED(14600)
+-
+-///
+-/// Callback interface for component update results.
+-///
+-/*--cef(source=client,added=14600)--*/
+-class CefComponentUpdateCallback : public virtual CefBaseRefCounted {
+- public:
+-  ///
+-  /// Called when the component update operation completes.
+-  /// |component_id| is the ID of the component that was updated.
+-  /// |error| contains the result of the operation.
+-  ///
+-  /*--cef()--*/
+-  virtual void OnComplete(const CefString& component_id,
+-                          cef_component_update_error_t error) = 0;
+-};
+-
+-///
+-/// Class representing a snapshot of a component's state at the time of
+-/// retrieval. To get updated information, retrieve a new CefComponent object
+-/// via CefComponentUpdater::GetComponentByID or GetComponents. The methods of
+-/// this class may be called on any thread.
+-///
+-/*--cef(source=library,added=14600)--*/
+-class CefComponent : public virtual CefBaseRefCounted {
+- public:
+-  ///
+-  /// Returns the unique identifier for this component.
+-  ///
+-  /*--cef()--*/
+-  virtual CefString GetID() = 0;
+-
+-  ///
+-  /// Returns the human-readable name of this component.
+-  /// Returns an empty string if the component is not installed.
+-  ///
+-  /*--cef()--*/
+-  virtual CefString GetName() = 0;
+-
+-  ///
+-  /// Returns the version of this component as a string (e.g., "1.2.3.4").
+-  /// Returns an empty string if the component is not installed.
+-  ///
+-  /*--cef()--*/
+-  virtual CefString GetVersion() = 0;
+-
+-  ///
+-  /// Returns the state of this component at the time this object was created.
+-  /// A component is considered installed when its state is one of:
+-  /// CEF_COMPONENT_STATE_UPDATED, CEF_COMPONENT_STATE_UP_TO_DATE, or
+-  /// CEF_COMPONENT_STATE_RUN.
+-  ///
+-  /*--cef(default_retval=CEF_COMPONENT_STATE_NEW)--*/
+-  virtual cef_component_state_t GetState() = 0;
+-};
+-
+-///
+-/// This class provides access to Chromium's component updater service, allowing
+-/// clients to discover registered components and trigger on-demand updates. The
+-/// methods of this class may only be called on the browser process UI thread.
+-/// If the CEF context is not initialized or the component updater service is
+-/// not available, methods will return safe defaults (0, nullptr, or empty).
+-///
+-/*--cef(source=library,added=14600)--*/
+-class CefComponentUpdater : public virtual CefBaseRefCounted {
+- public:
+-  ///
+-  /// Returns the global CefComponentUpdater singleton. Returns nullptr if
+-  /// called from the incorrect thread.
+-  ///
+-  /*--cef()--*/
+-  static CefRefPtr<CefComponentUpdater> GetComponentUpdater();
+-
+-  ///
+-  /// Returns the number of registered components, or 0 if the service is not
+-  /// available.
+-  ///
+-  /*--cef()--*/
+-  virtual size_t GetComponentCount() = 0;
+-
+-  ///
+-  /// Populates |components| with all registered components. Any existing
+-  /// contents will be cleared first.
+-  ///
+-  /*--cef(count_func=components:GetComponentCount)--*/
+-  virtual void GetComponents(
+-      std::vector<CefRefPtr<CefComponent>>& components) = 0;
+-
+-  ///
+-  /// Returns the component with the specified |component_id|, or nullptr if
+-  /// not found or the service is not available.
+-  ///
+-  /*--cef()--*/
+-  virtual CefRefPtr<CefComponent> GetComponentByID(
+-      const CefString& component_id) = 0;
+-
+-  ///
+-  /// Triggers an on-demand update for the component with the specified
+-  /// |component_id|. |priority| specifies whether the update should be
+-  /// processed in the background or foreground. Use
+-  /// CEF_COMPONENT_UPDATE_PRIORITY_FOREGROUND for user-initiated updates.
+-  ///
+-  /// |callback| will be called asynchronously on the UI thread when the
+-  /// update operation completes. The callback is always executed, including
+-  /// when the component is already up-to-date (returns
+-  /// CEF_COMPONENT_UPDATE_ERROR_NONE), when the requested component doesn't
+-  /// exist, or when the service is unavailable (returns
+-  /// CEF_COMPONENT_UPDATE_ERROR_SERVICE_ERROR). The callback may be nullptr
+-  /// if no notification is needed.
+-  ///
+-  /*--cef(optional_param=callback)--*/
+-  virtual void Update(const CefString& component_id,
+-                      cef_component_update_priority_t priority,
+-                      CefRefPtr<CefComponentUpdateCallback> callback) = 0;
+-};
+-
+-#endif  // CEF_API_ADDED(14600)
+-
+-#endif  // CEF_INCLUDE_CEF_COMPONENT_UPDATER_H_
+diff --git a/include/cef_media_router.h b/include/cef_media_router.h
+deleted file mode 100644
+index 0550c2a..0000000
+--- a/include/cef_media_router.h
++++ /dev/null
+@@ -1,318 +0,0 @@
+-// Copyright (c) 2020 Marshall A. Greenblatt. All rights reserved.
+-//
+-// Redistribution and use in source and binary forms, with or without
+-// modification, are permitted provided that the following conditions are
+-// met:
+-//
+-//    * Redistributions of source code must retain the above copyright
+-// notice, this list of conditions and the following disclaimer.
+-//    * Redistributions in binary form must reproduce the above
+-// copyright notice, this list of conditions and the following disclaimer
+-// in the documentation and/or other materials provided with the
+-// distribution.
+-//    * Neither the name of Google Inc. nor the name Chromium Embedded
+-// Framework nor the names of its contributors may be used to endorse
+-// or promote products derived from this software without specific prior
+-// written permission.
+-//
+-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+-// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+-// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+-// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+-// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+-// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+-// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+-// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+-// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+-// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+-// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+-//
+-// ---------------------------------------------------------------------------
+-//
+-// The contents of this file must follow a specific format in order to
+-// support the CEF translator tool. See the translator.README.txt file in the
+-// tools directory for more information.
+-//
+-
+-#ifndef CEF_INCLUDE_CEF_MEDIA_ROUTER_H_
+-#define CEF_INCLUDE_CEF_MEDIA_ROUTER_H_
+-#pragma once
+-
+-#include <vector>
+-
+-#include "include/cef_base.h"
+-#include "include/cef_callback.h"
+-#include "include/cef_registration.h"
+-
+-class CefMediaObserver;
+-class CefMediaRoute;
+-class CefMediaRouteCreateCallback;
+-class CefMediaSink;
+-class CefMediaSinkDeviceInfoCallback;
+-class CefMediaSource;
+-
+-///
+-/// Supports discovery of and communication with media devices on the local
+-/// network via the Cast and DIAL protocols. The methods of this class may be
+-/// called on any browser process thread unless otherwise indicated.
+-///
+-/*--cef(source=library)--*/
+-class CefMediaRouter : public virtual CefBaseRefCounted {
+- public:
+-  ///
+-  /// Returns the MediaRouter object associated with the global request context.
+-  /// If |callback| is non-NULL it will be executed asnychronously on the UI
+-  /// thread after the manager's storage has been initialized. Equivalent to
+-  /// calling CefRequestContext::GetGlobalContext()->GetMediaRouter().
+-  ///
+-  /*--cef(optional_param=callback)--*/
+-  static CefRefPtr<CefMediaRouter> GetGlobalMediaRouter(
+-      CefRefPtr<CefCompletionCallback> callback);
+-
+-  ///
+-  /// Add an observer for MediaRouter events. The observer will remain
+-  /// registered until the returned Registration object is destroyed.
+-  ///
+-  /*--cef()--*/
+-  virtual CefRefPtr<CefRegistration> AddObserver(
+-      CefRefPtr<CefMediaObserver> observer) = 0;
+-
+-  ///
+-  /// Returns a MediaSource object for the specified media source URN. Supported
+-  /// URN schemes include "cast:" and "dial:", and will be already known by the
+-  /// client application (e.g. "cast:<appId>?clientId=<clientId>").
+-  ///
+-  /*--cef()--*/
+-  virtual CefRefPtr<CefMediaSource> GetSource(const CefString& urn) = 0;
+-
+-  ///
+-  /// Trigger an asynchronous call to CefMediaObserver::OnSinks on all
+-  /// registered observers.
+-  ///
+-  /*--cef()--*/
+-  virtual void NotifyCurrentSinks() = 0;
+-
+-  ///
+-  /// Create a new route between |source| and |sink|. Source and sink must be
+-  /// valid, compatible (as reported by CefMediaSink::IsCompatibleWith), and a
+-  /// route between them must not already exist. |callback| will be executed
+-  /// on success or failure. If route creation succeeds it will also trigger an
+-  /// asynchronous call to CefMediaObserver::OnRoutes on all registered
+-  /// observers.
+-  ///
+-  /*--cef()--*/
+-  virtual void CreateRoute(CefRefPtr<CefMediaSource> source,
+-                           CefRefPtr<CefMediaSink> sink,
+-                           CefRefPtr<CefMediaRouteCreateCallback> callback) = 0;
+-
+-  ///
+-  /// Trigger an asynchronous call to CefMediaObserver::OnRoutes on all
+-  /// registered observers.
+-  ///
+-  /*--cef()--*/
+-  virtual void NotifyCurrentRoutes() = 0;
+-};
+-
+-///
+-/// Implemented by the client to observe MediaRouter events and registered via
+-/// CefMediaRouter::AddObserver. The methods of this class will be called on the
+-/// browser process UI thread.
+-///
+-/*--cef(source=client)--*/
+-class CefMediaObserver : public virtual CefBaseRefCounted {
+- public:
+-  typedef cef_media_route_connection_state_t ConnectionState;
+-
+-  ///
+-  /// The list of available media sinks has changed or
+-  /// CefMediaRouter::NotifyCurrentSinks was called.
+-  ///
+-  /*--cef()--*/
+-  virtual void OnSinks(const std::vector<CefRefPtr<CefMediaSink>>& sinks) = 0;
+-
+-  ///
+-  /// The list of available media routes has changed or
+-  /// CefMediaRouter::NotifyCurrentRoutes was called.
+-  ///
+-  /*--cef()--*/
+-  virtual void OnRoutes(
+-      const std::vector<CefRefPtr<CefMediaRoute>>& routes) = 0;
+-
+-  ///
+-  /// The connection state of |route| has changed.
+-  ///
+-  /*--cef()--*/
+-  virtual void OnRouteStateChanged(CefRefPtr<CefMediaRoute> route,
+-                                   ConnectionState state) = 0;
+-
+-  ///
+-  /// A message was received over |route|. |message| is only valid for
+-  /// the scope of this callback and should be copied if necessary.
+-  ///
+-  /*--cef()--*/
+-  virtual void OnRouteMessageReceived(CefRefPtr<CefMediaRoute> route,
+-                                      const void* message,
+-                                      size_t message_size) = 0;
+-};
+-
+-///
+-/// Represents the route between a media source and sink. Instances of this
+-/// object are created via CefMediaRouter::CreateRoute and retrieved via
+-/// CefMediaObserver::OnRoutes. Contains the status and metadata of a
+-/// routing operation. The methods of this class may be called on any browser
+-/// process thread unless otherwise indicated.
+-///
+-/*--cef(source=library)--*/
+-class CefMediaRoute : public virtual CefBaseRefCounted {
+- public:
+-  ///
+-  /// Returns the ID for this route.
+-  ///
+-  /*--cef()--*/
+-  virtual CefString GetId() = 0;
+-
+-  ///
+-  /// Returns the source associated with this route.
+-  ///
+-  /*--cef()--*/
+-  virtual CefRefPtr<CefMediaSource> GetSource() = 0;
+-
+-  ///
+-  /// Returns the sink associated with this route.
+-  ///
+-  /*--cef()--*/
+-  virtual CefRefPtr<CefMediaSink> GetSink() = 0;
+-
+-  ///
+-  /// Send a message over this route. |message| will be copied if necessary.
+-  ///
+-  /*--cef()--*/
+-  virtual void SendRouteMessage(const void* message, size_t message_size) = 0;
+-
+-  ///
+-  /// Terminate this route. Will result in an asynchronous call to
+-  /// CefMediaObserver::OnRoutes on all registered observers.
+-  ///
+-  /*--cef()--*/
+-  virtual void Terminate() = 0;
+-};
+-
+-///
+-/// Callback interface for CefMediaRouter::CreateRoute. The methods of this
+-/// class will be called on the browser process UI thread.
+-///
+-/*--cef(source=client)--*/
+-class CefMediaRouteCreateCallback : public virtual CefBaseRefCounted {
+- public:
+-  typedef cef_media_route_create_result_t RouteCreateResult;
+-
+-  ///
+-  /// Method that will be executed when the route creation has finished.
+-  /// |result| will be CEF_MRCR_OK if the route creation succeeded. |error| will
+-  /// be a description of the error if the route creation failed. |route| is the
+-  /// resulting route, or empty if the route creation failed.
+-  ///
+-  /*--cef(optional_param=error,optional_param=route)--*/
+-  virtual void OnMediaRouteCreateFinished(RouteCreateResult result,
+-                                          const CefString& error,
+-                                          CefRefPtr<CefMediaRoute> route) = 0;
+-};
+-
+-///
+-/// Represents a sink to which media can be routed. Instances of this object are
+-/// retrieved via CefMediaObserver::OnSinks. The methods of this class may
+-/// be called on any browser process thread unless otherwise indicated.
+-///
+-/*--cef(source=library)--*/
+-class CefMediaSink : public virtual CefBaseRefCounted {
+- public:
+-  typedef cef_media_sink_icon_type_t IconType;
+-
+-  ///
+-  /// Returns the ID for this sink.
+-  ///
+-  /*--cef()--*/
+-  virtual CefString GetId() = 0;
+-
+-  ///
+-  /// Returns the name of this sink.
+-  ///
+-  /*--cef()--*/
+-  virtual CefString GetName() = 0;
+-
+-  ///
+-  /// Returns the icon type for this sink.
+-  ///
+-  /*--cef(default_retval=CEF_MSIT_GENERIC)--*/
+-  virtual IconType GetIconType() = 0;
+-
+-  ///
+-  /// Asynchronously retrieves device info.
+-  ///
+-  /*--cef()--*/
+-  virtual void GetDeviceInfo(
+-      CefRefPtr<CefMediaSinkDeviceInfoCallback> callback) = 0;
+-
+-  ///
+-  /// Returns true if this sink accepts content via Cast.
+-  ///
+-  /*--cef()--*/
+-  virtual bool IsCastSink() = 0;
+-
+-  ///
+-  /// Returns true if this sink accepts content via DIAL.
+-  ///
+-  /*--cef()--*/
+-  virtual bool IsDialSink() = 0;
+-
+-  ///
+-  /// Returns true if this sink is compatible with |source|.
+-  ///
+-  /*--cef()--*/
+-  virtual bool IsCompatibleWith(CefRefPtr<CefMediaSource> source) = 0;
+-};
+-
+-///
+-/// Callback interface for CefMediaSink::GetDeviceInfo. The methods of this
+-/// class will be called on the browser process UI thread.
+-///
+-/*--cef(source=client)--*/
+-class CefMediaSinkDeviceInfoCallback : public virtual CefBaseRefCounted {
+- public:
+-  ///
+-  /// Method that will be executed asyncronously once device information has
+-  /// been retrieved.
+-  ///
+-  /*--cef()--*/
+-  virtual void OnMediaSinkDeviceInfo(
+-      const CefMediaSinkDeviceInfo& device_info) = 0;
+-};
+-
+-///
+-/// Represents a source from which media can be routed. Instances of this object
+-/// are retrieved via CefMediaRouter::GetSource. The methods of this class may
+-/// be called on any browser process thread unless otherwise indicated.
+-///
+-/*--cef(source=library)--*/
+-class CefMediaSource : public virtual CefBaseRefCounted {
+- public:
+-  ///
+-  /// Returns the ID (media source URN or URL) for this source.
+-  ///
+-  /*--cef()--*/
+-  virtual CefString GetId() = 0;
+-
+-  ///
+-  /// Returns true if this source outputs its content via Cast.
+-  ///
+-  /*--cef()--*/
+-  virtual bool IsCastSource() = 0;
+-
+-  ///
+-  /// Returns true if this source outputs its content via DIAL.
+-  ///
+-  /*--cef()--*/
+-  virtual bool IsDialSource() = 0;
+-};
+-
+-#endif  // CEF_INCLUDE_CEF_MEDIA_ROUTER_H_
+diff --git a/include/cef_process_util.h b/include/cef_process_util.h
+deleted file mode 100644
+index c3e6731..0000000
+--- a/include/cef_process_util.h
++++ /dev/null
+@@ -1,57 +0,0 @@
+-// Copyright (c) 2012 Marshall A. Greenblatt. All rights reserved.
+-//
+-// Redistribution and use in source and binary forms, with or without
+-// modification, are permitted provided that the following conditions are
+-// met:
+-//
+-//    * Redistributions of source code must retain the above copyright
+-// notice, this list of conditions and the following disclaimer.
+-//    * Redistributions in binary form must reproduce the above
+-// copyright notice, this list of conditions and the following disclaimer
+-// in the documentation and/or other materials provided with the
+-// distribution.
+-//    * Neither the name of Google Inc. nor the name Chromium Embedded
+-// Framework nor the names of its contributors may be used to endorse
+-// or promote products derived from this software without specific prior
+-// written permission.
+-//
+-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+-// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+-// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+-// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+-// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+-// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+-// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+-// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+-// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+-// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+-// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+-//
+-// ---------------------------------------------------------------------------
+-//
+-// The contents of this file must follow a specific format in order to
+-// support the CEF translator tool. See the translator.README.txt file in the
+-// tools directory for more information.
+-//
+-
+-#ifndef CEF_INCLUDE_CEF_PROCESS_UTIL_H_
+-#define CEF_INCLUDE_CEF_PROCESS_UTIL_H_
+-#pragma once
+-
+-#include "include/cef_base.h"
+-#include "include/cef_command_line.h"
+-
+-///
+-/// Launches the process specified via |command_line|. Returns true upon
+-/// success. Must be called on the browser process TID_PROCESS_LAUNCHER thread.
+-///
+-/// Unix-specific notes:
+-/// - All file descriptors open in the parent process will be closed in the
+-///   child process except for stdin, stdout, and stderr.
+-/// - If the first argument on the command line does not contain a slash,
+-///   PATH will be searched. (See man execvp.)
+-///
+-/*--cef()--*/
+-bool CefLaunchProcess(CefRefPtr<CefCommandLine> command_line);
+-
+-#endif  // CEF_INCLUDE_CEF_PROCESS_UTIL_H_
+diff --git a/include/cef_request_context.h b/include/cef_request_context.h
+index 77a1c02..46ea241 100644
+--- a/include/cef_request_context.h
++++ b/include/cef_request_context.h
+@@ -42,7 +42,6 @@
+ 
+ #include "include/cef_callback.h"
+ #include "include/cef_cookie.h"
+-#include "include/cef_media_router.h"
+ #include "include/cef_preference.h"
+ #include "include/cef_registration.h"
+ #include "include/cef_values.h"
+@@ -248,15 +247,6 @@ class CefRequestContext : public CefPreferenceManager {
+   virtual void ResolveHost(const CefString& origin,
+                            CefRefPtr<CefResolveCallback> callback) = 0;
+ 
+-  ///
+-  /// Returns the MediaRouter object associated with this context.  If
+-  /// |callback| is non-NULL it will be executed asnychronously on the UI thread
+-  /// after the manager's context has been initialized.
+-  ///
+-  /*--cef(optional_param=callback)--*/
+-  virtual CefRefPtr<CefMediaRouter> GetMediaRouter(
+-      CefRefPtr<CefCompletionCallback> callback) = 0;
+-
+   ///
+   /// Returns the current value for |content_type| that applies for the
+   /// specified URLs. If both URLs are empty the default value will be returned.
+diff --git a/include/internal/cef_types.h b/include/internal/cef_types.h
+index 94989c9..953540d 100644
+--- a/include/internal/cef_types.h
++++ b/include/internal/cef_types.h
+@@ -3597,72 +3597,6 @@ typedef struct _cef_audio_parameters_t {
+   int frames_per_buffer;
+ } cef_audio_parameters_t;
+ 
+-///
+-/// Result codes for CefMediaRouter::CreateRoute. Should be kept in sync with
+-/// Chromium's media_router::mojom::RouteRequestResultCode type.
+-///
+-typedef enum {
+-  CEF_MRCR_UNKNOWN_ERROR,
+-  CEF_MRCR_OK,
+-  CEF_MRCR_TIMED_OUT,
+-  CEF_MRCR_ROUTE_NOT_FOUND,
+-  CEF_MRCR_SINK_NOT_FOUND,
+-  CEF_MRCR_INVALID_ORIGIN,
+-  CEF_MRCR_OFF_THE_RECORD_MISMATCH_DEPRECATED,
+-  CEF_MRCR_NO_SUPPORTED_PROVIDER,
+-  CEF_MRCR_CANCELLED,
+-  CEF_MRCR_ROUTE_ALREADY_EXISTS,
+-  CEF_MRCR_DESKTOP_PICKER_FAILED,
+-  CEF_MRCR_ROUTE_ALREADY_TERMINATED,
+-  CEF_MRCR_REDUNDANT_REQUEST,
+-  CEF_MRCR_USER_NOT_ALLOWED,
+-  CEF_MRCR_NOTIFICATION_DISABLED,
+-  CEF_MRCR_NUM_VALUES,
+-} cef_media_route_create_result_t;
+-
+-///
+-/// Connection state for a MediaRoute object. Should be kept in sync with
+-/// Chromium's blink::mojom::PresentationConnectionState type.
+-///
+-typedef enum {
+-  CEF_MRCS_UNKNOWN = -1,
+-  CEF_MRCS_CONNECTING,
+-  CEF_MRCS_CONNECTED,
+-  CEF_MRCS_CLOSED,
+-  CEF_MRCS_TERMINATED,
+-  CEF_MRCS_NUM_VALUES,
+-} cef_media_route_connection_state_t;
+-
+-///
+-/// Icon types for a MediaSink object. Should be kept in sync with Chromium's
+-/// media_router::SinkIconType type.
+-///
+-typedef enum {
+-  CEF_MSIT_CAST,
+-  CEF_MSIT_CAST_AUDIO_GROUP,
+-  CEF_MSIT_CAST_AUDIO,
+-  CEF_MSIT_MEETING,
+-  CEF_MSIT_HANGOUT,
+-  CEF_MSIT_EDUCATION,
+-  CEF_MSIT_WIRED_DISPLAY,
+-  CEF_MSIT_GENERIC,
+-  CEF_MSIT_NUM_VALUES,
+-} cef_media_sink_icon_type_t;
+-
+-///
+-/// Device information for a MediaSink object.
+-///
+-typedef struct _cef_media_sink_device_info_t {
+-  ///
+-  /// Size of this structure.
+-  ///
+-  size_t size;
+-
+-  cef_string_t ip_address;
+-  int port;
+-  cef_string_t model_name;
+-} cef_media_sink_device_info_t;
+-
+ ///
+ /// Represents commands available to TextField. Should be kept in sync with
+ /// Chromium's views::TextField::MenuCommands type.
+diff --git a/include/internal/cef_types_component.h b/include/internal/cef_types_component.h
+deleted file mode 100644
+index 7119260..0000000
+--- a/include/internal/cef_types_component.h
++++ /dev/null
+@@ -1,184 +0,0 @@
+-// Copyright (c) 2026 Marshall A. Greenblatt. All rights reserved.
+-//
+-// Redistribution and use in source and binary forms, with or without
+-// modification, are permitted provided that the following conditions are
+-// met:
+-//
+-//    * Redistributions of source code must retain the above copyright
+-// notice, this list of conditions and the following disclaimer.
+-//    * Redistributions in binary form must reproduce the above
+-// copyright notice, this list of conditions and the following disclaimer
+-// in the documentation and/or other materials provided with the
+-// distribution.
+-//    * Neither the name of Google Inc. nor the name Chromium Embedded
+-// Framework nor the names of its contributors may be used to endorse
+-// or promote products derived from this software without specific prior
+-// written permission.
+-//
+-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+-// "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+-// LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+-// A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+-// OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+-// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+-// LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+-// DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+-// THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+-// (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+-// OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+-
+-#ifndef CEF_INCLUDE_INTERNAL_CEF_TYPES_COMPONENT_H_
+-#define CEF_INCLUDE_INTERNAL_CEF_TYPES_COMPONENT_H_
+-#pragma once
+-
+-#include "include/cef_api_hash.h"
+-
+-#ifdef __cplusplus
+-extern "C" {
+-#endif
+-
+-#if CEF_API_ADDED(14600)
+-
+-///
+-/// Component update error codes. These map to update_client::Error values
+-/// from components/update_client/update_client_errors.h
+-///
+-typedef enum {
+-  ///
+-  /// No error.
+-  ///
+-  CEF_COMPONENT_UPDATE_ERROR_NONE = 0,
+-
+-  ///
+-  /// An update is already in progress for this component.
+-  ///
+-  CEF_COMPONENT_UPDATE_ERROR_UPDATE_IN_PROGRESS = 1,
+-
+-  ///
+-  /// The update was canceled.
+-  ///
+-  CEF_COMPONENT_UPDATE_ERROR_UPDATE_CANCELED = 2,
+-
+-  ///
+-  /// The update should be retried later.
+-  ///
+-  CEF_COMPONENT_UPDATE_ERROR_RETRY_LATER = 3,
+-
+-  ///
+-  /// A service error occurred.
+-  ///
+-  CEF_COMPONENT_UPDATE_ERROR_SERVICE_ERROR = 4,
+-
+-  ///
+-  /// An error occurred during the update check.
+-  ///
+-  CEF_COMPONENT_UPDATE_ERROR_UPDATE_CHECK_ERROR = 5,
+-
+-  ///
+-  /// The component was not found.
+-  ///
+-  CEF_COMPONENT_UPDATE_ERROR_CRX_NOT_FOUND = 6,
+-
+-  ///
+-  /// An invalid argument was provided.
+-  ///
+-  CEF_COMPONENT_UPDATE_ERROR_INVALID_ARGUMENT = 7,
+-
+-  ///
+-  /// Bad CRX data callback.
+-  ///
+-  CEF_COMPONENT_UPDATE_ERROR_BAD_CRX_DATA_CALLBACK = 8,
+-
+-} cef_component_update_error_t;
+-
+-///
+-/// Component update priority. Maps to
+-/// component_updater::OnDemandUpdater::Priority.
+-///
+-typedef enum {
+-  ///
+-  /// Background priority. Update requests may be queued.
+-  ///
+-  CEF_COMPONENT_UPDATE_PRIORITY_BACKGROUND = 0,
+-
+-  ///
+-  /// Foreground priority. Update requests are processed immediately.
+-  ///
+-  CEF_COMPONENT_UPDATE_PRIORITY_FOREGROUND = 1,
+-
+-} cef_component_update_priority_t;
+-
+-///
+-/// Component state values. These map to update_client::ComponentState values
+-/// from components/update_client/update_client.h
+-///
+-/// A component is considered "installed" when its state is one of:
+-/// CEF_COMPONENT_STATE_UPDATED, CEF_COMPONENT_STATE_UP_TO_DATE, or
+-/// CEF_COMPONENT_STATE_RUN.
+-///
+-typedef enum {
+-  ///
+-  /// The component has not yet been checked for updates.
+-  ///
+-  CEF_COMPONENT_STATE_NEW = 0,
+-
+-  ///
+-  /// The component is being checked for updates now.
+-  ///
+-  CEF_COMPONENT_STATE_CHECKING = 1,
+-
+-  ///
+-  /// An update is available and will soon be processed.
+-  ///
+-  CEF_COMPONENT_STATE_CAN_UPDATE = 2,
+-
+-  ///
+-  /// An update is being downloaded.
+-  ///
+-  CEF_COMPONENT_STATE_DOWNLOADING = 3,
+-
+-  ///
+-  /// An update is being decompressed.
+-  ///
+-  CEF_COMPONENT_STATE_DECOMPRESSING = 4,
+-
+-  ///
+-  /// A patch is being applied.
+-  ///
+-  CEF_COMPONENT_STATE_PATCHING = 5,
+-
+-  ///
+-  /// An update is being installed.
+-  ///
+-  CEF_COMPONENT_STATE_UPDATING = 6,
+-
+-  ///
+-  /// An update was successfully applied. The component is now installed.
+-  ///
+-  CEF_COMPONENT_STATE_UPDATED = 7,
+-
+-  ///
+-  /// The component was already up to date. The component is installed.
+-  ///
+-  CEF_COMPONENT_STATE_UP_TO_DATE = 8,
+-
+-  ///
+-  /// The service encountered an error during the update process.
+-  ///
+-  CEF_COMPONENT_STATE_UPDATE_ERROR = 9,
+-
+-  ///
+-  /// The component is running a server-specified action. The component is
+-  /// installed.
+-  ///
+-  CEF_COMPONENT_STATE_RUN = 10,
+-
+-} cef_component_state_t;
+-
+-#endif  // CEF_API_ADDED(14600)
+-
+-#ifdef __cplusplus
+-}
+-#endif
+-
+-#endif  // CEF_INCLUDE_INTERNAL_CEF_TYPES_COMPONENT_H_
+diff --git a/include/internal/cef_types_wrappers.h b/include/internal/cef_types_wrappers.h
+index d94c816..ce5c310 100644
+--- a/include/internal/cef_types_wrappers.h
++++ b/include/internal/cef_types_wrappers.h
+@@ -773,32 +773,6 @@ using CefCompositionUnderline =
+ ///
+ using CefAudioParameters = CefStructBaseSimple<cef_audio_parameters_t>;
+ 
+-struct CefMediaSinkDeviceInfoTraits {
+-  using struct_type = cef_media_sink_device_info_t;
+-
+-  static inline void init(struct_type* s) { s->size = sizeof(struct_type); }
+-
+-  static inline void clear(struct_type* s) {
+-    cef_string_clear(&s->ip_address);
+-    cef_string_clear(&s->model_name);
+-  }
+-
+-  static inline void set(const struct_type* src,
+-                         struct_type* target,
+-                         bool copy) {
+-    cef_string_set(src->ip_address.str, src->ip_address.length,
+-                   &target->ip_address, copy);
+-    target->port = src->port;
+-    cef_string_set(src->model_name.str, src->model_name.length,
+-                   &target->model_name, copy);
+-  }
+-};
+-
+-///
+-/// Class representing MediaSink device info.
+-///
+-using CefMediaSinkDeviceInfo = CefStructBase<CefMediaSinkDeviceInfoTraits>;
+-
+ ///
+ /// Class representing accelerated paint info.
+ ///
+diff --git a/libcef/browser/browser_context.cc b/libcef/browser/browser_context.cc
+index 1e239fe..85416a0 100644
+--- a/libcef/browser/browser_context.cc
++++ b/libcef/browser/browser_context.cc
+@@ -15,7 +15,6 @@
+ #include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
+ #include "cef/libcef/browser/context.h"
+-#include "cef/libcef/browser/media_router/media_router_manager.h"
+ #include "cef/libcef/browser/request_context_impl.h"
+ #include "cef/libcef/browser/thread_util.h"
+ #include "cef/libcef/common/cef_switches.h"
+@@ -223,9 +222,6 @@ void CefBrowserContext::Shutdown() {
+   // Unregister the context first to avoid re-entrancy during shutdown.
+   g_manager.Get().RemoveImpl(this, cache_path_);
+ 
+-  // Destroy objects that may hold references to the MediaRouter.
+-  media_router_manager_.reset();
+-
+   // Invalidate any Getter references to this object.
+   InvalidateContextGetters();
+ }
+@@ -394,15 +390,6 @@ network::mojom::NetworkContext* CefBrowserContext::GetNetworkContext() {
+   return browser_context->GetDefaultStoragePartition()->GetNetworkContext();
+ }
+ 
+-CefMediaRouterManager* CefBrowserContext::GetMediaRouterManager() {
+-  CEF_REQUIRE_UIT();
+-  if (!media_router_manager_) {
+-    media_router_manager_ =
+-        std::make_unique<CefMediaRouterManager>(AsBrowserContext());
+-  }
+-  return media_router_manager_.get();
+-}
+-
+ CefRefPtr<CefRequestContextImpl> CefBrowserContext::GetAnyRequestContext(
+     bool prefer_no_handler) const {
+   CEF_REQUIRE_UIT();
+diff --git a/libcef/browser/browser_context.h b/libcef/browser/browser_context.h
+index 4237776..366df4f 100644
+--- a/libcef/browser/browser_context.h
++++ b/libcef/browser/browser_context.h
+@@ -81,7 +81,6 @@ class BrowserContext;
+ struct GlobalRenderFrameHostId;
+ }  // namespace content
+ 
+-class CefMediaRouterManager;
+ class CefRequestContextImpl;
+ class Profile;
+ 
+@@ -162,8 +161,6 @@ class CefBrowserContext {
+ 
+   network::mojom::NetworkContext* GetNetworkContext();
+ 
+-  CefMediaRouterManager* GetMediaRouterManager();
+-
+   // Returns any CefRequestContext associated with this object, or nullptr if
+   // none exist. If |prefer_no_handler| is true this method will try to return a
+   // context without an associated CefRequestContextHandler. Use
+@@ -221,7 +218,6 @@ class CefBrowserContext {
+ 
+   scoped_refptr<CefIOThreadState> iothread_state_;
+   CookieableSchemes cookieable_schemes_;
+-  std::unique_ptr<CefMediaRouterManager> media_router_manager_;
+ 
+   // CefRequestContextImpl objects referencing this object.
+   std::set<raw_ptr<CefRequestContextImpl>> request_context_set_;
+diff --git a/libcef/browser/component_updater_impl.cc b/libcef/browser/component_updater_impl.cc
+deleted file mode 100644
+index 9b0d9d0..0000000
+--- a/libcef/browser/component_updater_impl.cc
++++ /dev/null
+@@ -1,214 +0,0 @@
+-// Copyright (c) 2026 The Chromium Embedded Framework Authors. All rights
+-// reserved. Use of this source code is governed by a BSD-style license that can
+-// be found in the LICENSE file.
+-
+-#include "cef/libcef/browser/component_updater_impl.h"
+-
+-#include "base/functional/bind.h"
+-#include "base/no_destructor.h"
+-#include "base/notreached.h"
+-#include "cef/libcef/browser/context.h"
+-#include "cef/libcef/browser/thread_util.h"
+-#include "cef/libcef/common/api_version_util.h"
+-#include "chrome/browser/browser_process.h"
+-#include "components/component_updater/component_updater_service.h"
+-#include "components/update_client/crx_update_item.h"
+-#include "components/update_client/update_client.h"
+-#include "components/update_client/update_client_errors.h"
+-
+-namespace {
+-
+-cef_component_state_t ToCefComponentState(update_client::ComponentState state) {
+-  switch (state) {
+-    case update_client::ComponentState::kNew:
+-      return CEF_COMPONENT_STATE_NEW;
+-    case update_client::ComponentState::kChecking:
+-      return CEF_COMPONENT_STATE_CHECKING;
+-    case update_client::ComponentState::kCanUpdate:
+-      return CEF_COMPONENT_STATE_CAN_UPDATE;
+-    case update_client::ComponentState::kDownloading:
+-      return CEF_COMPONENT_STATE_DOWNLOADING;
+-    case update_client::ComponentState::kDecompressing:
+-      return CEF_COMPONENT_STATE_DECOMPRESSING;
+-    case update_client::ComponentState::kPatching:
+-      return CEF_COMPONENT_STATE_PATCHING;
+-    case update_client::ComponentState::kUpdating:
+-      return CEF_COMPONENT_STATE_UPDATING;
+-    case update_client::ComponentState::kUpdated:
+-      return CEF_COMPONENT_STATE_UPDATED;
+-    case update_client::ComponentState::kUpToDate:
+-      return CEF_COMPONENT_STATE_UP_TO_DATE;
+-    case update_client::ComponentState::kUpdateError:
+-      return CEF_COMPONENT_STATE_UPDATE_ERROR;
+-    case update_client::ComponentState::kRun:
+-      return CEF_COMPONENT_STATE_RUN;
+-  }
+-  NOTREACHED() << "Unexpected ComponentState: " << static_cast<int>(state);
+-}
+-
+-cef_component_update_error_t ToCefUpdateError(update_client::Error error) {
+-  switch (error) {
+-    case update_client::Error::NONE:
+-      return CEF_COMPONENT_UPDATE_ERROR_NONE;
+-    case update_client::Error::UPDATE_IN_PROGRESS:
+-      return CEF_COMPONENT_UPDATE_ERROR_UPDATE_IN_PROGRESS;
+-    case update_client::Error::UPDATE_CANCELED:
+-      return CEF_COMPONENT_UPDATE_ERROR_UPDATE_CANCELED;
+-    case update_client::Error::RETRY_LATER:
+-      return CEF_COMPONENT_UPDATE_ERROR_RETRY_LATER;
+-    case update_client::Error::SERVICE_ERROR:
+-      return CEF_COMPONENT_UPDATE_ERROR_SERVICE_ERROR;
+-    case update_client::Error::UPDATE_CHECK_ERROR:
+-      return CEF_COMPONENT_UPDATE_ERROR_UPDATE_CHECK_ERROR;
+-    case update_client::Error::CRX_NOT_FOUND:
+-      return CEF_COMPONENT_UPDATE_ERROR_CRX_NOT_FOUND;
+-    case update_client::Error::INVALID_ARGUMENT:
+-      return CEF_COMPONENT_UPDATE_ERROR_INVALID_ARGUMENT;
+-    case update_client::Error::BAD_CRX_DATA_CALLBACK:
+-      return CEF_COMPONENT_UPDATE_ERROR_BAD_CRX_DATA_CALLBACK;
+-  }
+-  NOTREACHED() << "Unexpected update_client::Error: "
+-               << static_cast<int>(error);
+-}
+-
+-component_updater::OnDemandUpdater::Priority ToChromiumPriority(
+-    cef_component_update_priority_t priority) {
+-  switch (priority) {
+-    case CEF_COMPONENT_UPDATE_PRIORITY_BACKGROUND:
+-      return component_updater::OnDemandUpdater::Priority::BACKGROUND;
+-    case CEF_COMPONENT_UPDATE_PRIORITY_FOREGROUND:
+-      return component_updater::OnDemandUpdater::Priority::FOREGROUND;
+-  }
+-  NOTREACHED() << "Unexpected update priority: " << static_cast<int>(priority);
+-}
+-
+-void OnUpdateComplete(CefRefPtr<CefComponentUpdateCallback> callback,
+-                      const std::string& component_id,
+-                      update_client::Error error) {
+-  CEF_REQUIRE_UIT();
+-  if (callback) {
+-    callback->OnComplete(component_id, ToCefUpdateError(error));
+-  }
+-}
+-
+-CefRefPtr<CefComponentImpl> CreateComponentFromItem(
+-    std::string id,
+-    const update_client::CrxUpdateItem& item) {
+-  std::string name;
+-  std::string version;
+-  if (item.component) {
+-    name = item.component->name;
+-    version = item.component->version.GetString();
+-  }
+-  return new CefComponentImpl(std::move(id), std::move(name),
+-                              std::move(version),
+-                              ToCefComponentState(item.state));
+-}
+-
+-component_updater::ComponentUpdateService* GetComponentUpdateService() {
+-  if (!CONTEXT_STATE_VALID()) {
+-    return nullptr;
+-  }
+-  CEF_REQUIRE_UIT_RETURN(nullptr);
+-  return g_browser_process->component_updater();
+-}
+-
+-}  // namespace
+-
+-CefComponentImpl::CefComponentImpl(std::string id,
+-                                   std::string name,
+-                                   std::string version,
+-                                   cef_component_state_t state)
+-    : id_(std::move(id)),
+-      name_(std::move(name)),
+-      version_(std::move(version)),
+-      state_(state) {}
+-
+-CefString CefComponentImpl::GetID() {
+-  return id_;
+-}
+-
+-CefString CefComponentImpl::GetName() {
+-  return name_;
+-}
+-
+-CefString CefComponentImpl::GetVersion() {
+-  return version_;
+-}
+-
+-cef_component_state_t CefComponentImpl::GetState() {
+-  return state_;
+-}
+-
+-size_t CefComponentUpdaterImpl::GetComponentCount() {
+-  auto* service = GetComponentUpdateService();
+-  if (!service) {
+-    return 0;
+-  }
+-  return service->GetComponentIDs().size();
+-}
+-
+-void CefComponentUpdaterImpl::GetComponents(
+-    std::vector<CefRefPtr<CefComponent>>& components) {
+-  components.clear();
+-  auto* service = GetComponentUpdateService();
+-  if (!service) {
+-    return;
+-  }
+-
+-  const auto& component_ids = service->GetComponentIDs();
+-  components.reserve(component_ids.size());
+-
+-  for (const auto& component_id : component_ids) {
+-    update_client::CrxUpdateItem item;
+-    CHECK(service->GetComponentDetails(component_id, &item));
+-    components.push_back(CreateComponentFromItem(component_id, item));
+-  }
+-}
+-
+-CefRefPtr<CefComponent> CefComponentUpdaterImpl::GetComponentByID(
+-    const CefString& component_id) {
+-  auto* service = GetComponentUpdateService();
+-  if (!service) {
+-    return nullptr;
+-  }
+-
+-  std::string id = component_id.ToString();
+-  update_client::CrxUpdateItem item;
+-
+-  if (service->GetComponentDetails(id, &item)) {
+-    return CreateComponentFromItem(std::move(id), item);
+-  }
+-  return nullptr;
+-}
+-
+-void CefComponentUpdaterImpl::Update(
+-    const CefString& component_id,
+-    cef_component_update_priority_t priority,
+-    CefRefPtr<CefComponentUpdateCallback> callback) {
+-  auto* service = GetComponentUpdateService();
+-  if (!service) {
+-    if (callback) {
+-      CEF_POST_TASK(CEF_UIT,
+-                    base::BindOnce(&CefComponentUpdateCallback::OnComplete,
+-                                   callback, component_id.ToString(),
+-                                   CEF_COMPONENT_UPDATE_ERROR_SERVICE_ERROR));
+-    }
+-    return;
+-  }
+-
+-  std::string id = component_id.ToString();
+-  service->GetOnDemandUpdater().OnDemandUpdate(
+-      id, ToChromiumPriority(priority),
+-      base::BindOnce(&OnUpdateComplete, callback, id));
+-}
+-
+-// static
+-CefRefPtr<CefComponentUpdater> CefComponentUpdater::GetComponentUpdater() {
+-  CEF_API_REQUIRE_ADDED(14600);
+-  CEF_REQUIRE_UIT_RETURN(nullptr);
+-
+-  static base::NoDestructor<CefRefPtr<CefComponentUpdaterImpl>> instance(
+-      new CefComponentUpdaterImpl());
+-  return instance->get();
+-}
+diff --git a/libcef/browser/component_updater_impl.h b/libcef/browser/component_updater_impl.h
+deleted file mode 100644
+index 6588352..0000000
+--- a/libcef/browser/component_updater_impl.h
++++ /dev/null
+@@ -1,59 +0,0 @@
+-// Copyright (c) 2026 The Chromium Embedded Framework Authors. All rights
+-// reserved. Use of this source code is governed by a BSD-style license that can
+-// be found in the LICENSE file.
+-
+-#ifndef CEF_LIBCEF_BROWSER_COMPONENT_UPDATER_IMPL_H_
+-#define CEF_LIBCEF_BROWSER_COMPONENT_UPDATER_IMPL_H_
+-#pragma once
+-
+-#include <string>
+-#include <vector>
+-
+-#include "cef/include/cef_component_updater.h"
+-
+-class CefComponentImpl : public CefComponent {
+- public:
+-  CefComponentImpl(std::string id,
+-                   std::string name,
+-                   std::string version,
+-                   cef_component_state_t state);
+-
+-  CefComponentImpl(const CefComponentImpl&) = delete;
+-  CefComponentImpl& operator=(const CefComponentImpl&) = delete;
+-
+-  // CefComponent methods:
+-  CefString GetID() override;
+-  CefString GetName() override;
+-  CefString GetVersion() override;
+-  cef_component_state_t GetState() override;
+-
+- private:
+-  const std::string id_;
+-  const std::string name_;
+-  const std::string version_;
+-  const cef_component_state_t state_;
+-
+-  IMPLEMENT_REFCOUNTING(CefComponentImpl);
+-};
+-
+-class CefComponentUpdaterImpl : public CefComponentUpdater {
+- public:
+-  CefComponentUpdaterImpl() = default;
+-
+-  CefComponentUpdaterImpl(const CefComponentUpdaterImpl&) = delete;
+-  CefComponentUpdaterImpl& operator=(const CefComponentUpdaterImpl&) = delete;
+-
+-  // CefComponentUpdater methods:
+-  size_t GetComponentCount() override;
+-  void GetComponents(std::vector<CefRefPtr<CefComponent>>& components) override;
+-  CefRefPtr<CefComponent> GetComponentByID(
+-      const CefString& component_id) override;
+-  void Update(const CefString& component_id,
+-              cef_component_update_priority_t priority,
+-              CefRefPtr<CefComponentUpdateCallback> callback) override;
+-
+- private:
+-  IMPLEMENT_REFCOUNTING(CefComponentUpdaterImpl);
+-};
+-
+-#endif  // CEF_LIBCEF_BROWSER_COMPONENT_UPDATER_IMPL_H_
+diff --git a/libcef/browser/media_router/media_route_impl.cc b/libcef/browser/media_router/media_route_impl.cc
+deleted file mode 100644
+index 36f52c0..0000000
+--- a/libcef/browser/media_router/media_route_impl.cc
++++ /dev/null
+@@ -1,89 +0,0 @@
+-// Copyright (c) 2020 The Chromium Embedded Framework Authors. All rights
+-// reserved. Use of this source code is governed by a BSD-style license that
+-// can be found in the LICENSE file.
+-
+-#include "cef/libcef/browser/media_router/media_route_impl.h"
+-
+-#include "cef/libcef/browser/media_router/media_router_manager.h"
+-#include "cef/libcef/browser/media_router/media_sink_impl.h"
+-#include "cef/libcef/browser/media_router/media_source_impl.h"
+-#include "cef/libcef/browser/thread_util.h"
+-
+-namespace {
+-
+-// Do not keep a reference to the object returned by this method.
+-CefBrowserContext* GetBrowserContext(const CefBrowserContext::Getter& getter) {
+-  CEF_REQUIRE_UIT();
+-  DCHECK(!getter.is_null());
+-
+-  // Will return nullptr if the BrowserContext has been shut down.
+-  return getter.Run();
+-}
+-
+-}  // namespace
+-
+-CefMediaRouteImpl::CefMediaRouteImpl(
+-    const media_router::MediaRoute& route,
+-    const CefBrowserContext::Getter& browser_context_getter)
+-    : route_(route), browser_context_getter_(browser_context_getter) {
+-  CEF_REQUIRE_UIT();
+-}
+-
+-CefString CefMediaRouteImpl::GetId() {
+-  return route_.media_route_id();
+-}
+-
+-CefRefPtr<CefMediaSource> CefMediaRouteImpl::GetSource() {
+-  return new CefMediaSourceImpl(route_.media_source().id());
+-}
+-
+-CefRefPtr<CefMediaSink> CefMediaRouteImpl::GetSink() {
+-  return new CefMediaSinkImpl(
+-      route_.media_sink_id(), route_.media_sink_name(),
+-      route_.media_source().IsDialSource()
+-          ? media_router::mojom::MediaRouteProviderId::DIAL
+-          : media_router::mojom::MediaRouteProviderId::CAST);
+-}
+-
+-void CefMediaRouteImpl::SendRouteMessage(const void* message,
+-                                         size_t message_size) {
+-  std::string message_str(reinterpret_cast<const char*>(message), message_size);
+-
+-  if (!CEF_CURRENTLY_ON_UIT()) {
+-    CEF_POST_TASK(
+-        CEF_UIT,
+-        base::BindOnce(
+-            [](CefRefPtr<CefMediaRouteImpl> self, std::string message_str) {
+-              self->SendRouteMessageInternal(std::move(message_str));
+-            },
+-            CefRefPtr<CefMediaRouteImpl>(this), std::move(message_str)));
+-    return;
+-  }
+-
+-  SendRouteMessageInternal(std::move(message_str));
+-}
+-
+-void CefMediaRouteImpl::Terminate() {
+-  if (!CEF_CURRENTLY_ON_UIT()) {
+-    CEF_POST_TASK(CEF_UIT, base::BindOnce(&CefMediaRouteImpl::Terminate, this));
+-    return;
+-  }
+-
+-  auto browser_context = GetBrowserContext(browser_context_getter_);
+-  if (!browser_context) {
+-    return;
+-  }
+-
+-  browser_context->GetMediaRouterManager()->TerminateRoute(
+-      route_.media_route_id());
+-}
+-
+-void CefMediaRouteImpl::SendRouteMessageInternal(std::string message) {
+-  auto browser_context = GetBrowserContext(browser_context_getter_);
+-  if (!browser_context) {
+-    return;
+-  }
+-
+-  browser_context->GetMediaRouterManager()->SendRouteMessage(
+-      route_.media_route_id(), message);
+-}
+diff --git a/libcef/browser/media_router/media_route_impl.h b/libcef/browser/media_router/media_route_impl.h
+deleted file mode 100644
+index b23eace..0000000
+--- a/libcef/browser/media_router/media_route_impl.h
++++ /dev/null
+@@ -1,41 +0,0 @@
+-// Copyright (c) 2020 The Chromium Embedded Framework Authors. All rights
+-// reserved. Use of this source code is governed by a BSD-style license that
+-// can be found in the LICENSE file.
+-
+-#ifndef CEF_LIBCEF_BROWSER_MEDIA_ROUTER_MEDIA_ROUTE_IMPL_H_
+-#define CEF_LIBCEF_BROWSER_MEDIA_ROUTER_MEDIA_ROUTE_IMPL_H_
+-#pragma once
+-
+-#include "cef/include/cef_media_router.h"
+-#include "cef/libcef/browser/browser_context.h"
+-#include "components/media_router/common/media_route.h"
+-
+-// Implementation of the CefMediaRoute interface. Only created on the UI thread.
+-class CefMediaRouteImpl : public CefMediaRoute {
+- public:
+-  CefMediaRouteImpl(const media_router::MediaRoute& route,
+-                    const CefBrowserContext::Getter& browser_context_getter);
+-
+-  CefMediaRouteImpl(const CefMediaRouteImpl&) = delete;
+-  CefMediaRouteImpl& operator=(const CefMediaRouteImpl&) = delete;
+-
+-  // CefMediaRoute methods.
+-  CefString GetId() override;
+-  CefRefPtr<CefMediaSource> GetSource() override;
+-  CefRefPtr<CefMediaSink> GetSink() override;
+-  void SendRouteMessage(const void* message, size_t message_size) override;
+-  void Terminate() override;
+-
+-  const media_router::MediaRoute& route() const { return route_; }
+-
+- private:
+-  void SendRouteMessageInternal(std::string message);
+-
+-  // Read-only after creation.
+-  const media_router::MediaRoute route_;
+-  const CefBrowserContext::Getter browser_context_getter_;
+-
+-  IMPLEMENT_REFCOUNTING(CefMediaRouteImpl);
+-};
+-
+-#endif  // CEF_LIBCEF_BROWSER_MEDIA_ROUTER_MEDIA_ROUTE_IMPL_H_
+diff --git a/libcef/browser/media_router/media_router_impl.cc b/libcef/browser/media_router/media_router_impl.cc
+deleted file mode 100644
+index ab70163..0000000
+--- a/libcef/browser/media_router/media_router_impl.cc
++++ /dev/null
+@@ -1,347 +0,0 @@
+-// Copyright (c) 2020 The Chromium Embedded Framework Authors. All rights
+-// reserved. Use of this source code is governed by a BSD-style license that
+-// can be found in the LICENSE file.
+-
+-#include "cef/libcef/browser/media_router/media_router_impl.h"
+-
+-#include "cef/libcef/browser/media_router/media_route_impl.h"
+-#include "cef/libcef/browser/media_router/media_router_manager.h"
+-#include "cef/libcef/browser/media_router/media_sink_impl.h"
+-#include "cef/libcef/browser/media_router/media_source_impl.h"
+-#include "cef/libcef/browser/thread_util.h"
+-
+-namespace {
+-
+-// Do not keep a reference to the object returned by this method.
+-CefBrowserContext* GetBrowserContext(const CefBrowserContext::Getter& getter) {
+-  CEF_REQUIRE_UIT();
+-  DCHECK(!getter.is_null());
+-
+-  // Will return nullptr if the BrowserContext has been shut down.
+-  return getter.Run();
+-}
+-
+-}  // namespace
+-
+-class CefRegistrationImpl : public CefRegistration,
+-                            public CefMediaRouterManager::Observer {
+- public:
+-  explicit CefRegistrationImpl(CefRefPtr<CefMediaObserver> observer)
+-      : observer_(observer) {
+-    DCHECK(observer_);
+-  }
+-
+-  CefRegistrationImpl(const CefRegistrationImpl&) = delete;
+-  CefRegistrationImpl& operator=(const CefRegistrationImpl&) = delete;
+-
+-  ~CefRegistrationImpl() override {
+-    CEF_REQUIRE_UIT();
+-
+-    // May be null if OnMediaRouterDestroyed was called.
+-    if (browser_context_getter_.is_null()) {
+-      return;
+-    }
+-
+-    auto browser_context = GetBrowserContext(browser_context_getter_);
+-    if (!browser_context) {
+-      return;
+-    }
+-
+-    browser_context->GetMediaRouterManager()->RemoveObserver(this);
+-  }
+-
+-  void Initialize(const CefBrowserContext::Getter& browser_context_getter) {
+-    CEF_REQUIRE_UIT();
+-    DCHECK(!browser_context_getter.is_null());
+-    DCHECK(browser_context_getter_.is_null());
+-    browser_context_getter_ = browser_context_getter;
+-
+-    auto browser_context = GetBrowserContext(browser_context_getter_);
+-    if (!browser_context) {
+-      return;
+-    }
+-
+-    browser_context->GetMediaRouterManager()->AddObserver(this);
+-  }
+-
+- private:
+-  // CefMediaRouterManager::Observer methods:
+-  void OnMediaRouterDestroyed() override { browser_context_getter_.Reset(); }
+-
+-  void OnMediaSinks(
+-      const CefMediaRouterManager::MediaSinkVector& sinks) override {
+-    std::vector<CefRefPtr<CefMediaSink>> cef_sinks;
+-    for (const auto& sink : sinks) {
+-      cef_sinks.push_back(new CefMediaSinkImpl(sink.sink));
+-    }
+-    observer_->OnSinks(cef_sinks);
+-  }
+-
+-  void OnMediaRoutes(
+-      const CefMediaRouterManager::MediaRouteVector& routes) override {
+-    std::vector<CefRefPtr<CefMediaRoute>> cef_routes;
+-    for (const auto& route : routes) {
+-      cef_routes.push_back(MakeCefRoute(route));
+-    }
+-    observer_->OnRoutes(cef_routes);
+-  }
+-
+-  void OnMediaRouteMessages(
+-      const media_router::MediaRoute& route,
+-      const CefMediaRouterManager::MediaMessageVector& messages) override {
+-    CefRefPtr<CefMediaRoute> cef_route = MakeCefRoute(route);
+-    for (const auto& message : messages) {
+-      if (message->type == media_router::mojom::RouteMessage::Type::TEXT) {
+-        if (message->message.has_value()) {
+-          const std::string& str = *(message->message);
+-          observer_->OnRouteMessageReceived(cef_route, str.c_str(), str.size());
+-        }
+-      } else if (message->type ==
+-                 media_router::mojom::RouteMessage::Type::BINARY) {
+-        if (message->data.has_value()) {
+-          const std::vector<uint8_t>& data = *(message->data);
+-          observer_->OnRouteMessageReceived(cef_route, data.data(),
+-                                            data.size());
+-        }
+-      }
+-    }
+-  }
+-
+-  void OnMediaRouteStateChange(
+-      const media_router::MediaRoute& route,
+-      const content::PresentationConnectionStateChangeInfo& info) override {
+-    observer_->OnRouteStateChanged(MakeCefRoute(route),
+-                                   ToConnectionState(info.state));
+-  }
+-
+-  CefRefPtr<CefMediaRoute> MakeCefRoute(const media_router::MediaRoute& route) {
+-    return new CefMediaRouteImpl(route, browser_context_getter_);
+-  }
+-
+-  static CefMediaObserver::ConnectionState ToConnectionState(
+-      blink::mojom::PresentationConnectionState state) {
+-    static_assert(static_cast<int>(CEF_MRCS_NUM_VALUES) - 1 ==
+-                      static_cast<int>(
+-                          blink::mojom::PresentationConnectionState::kMaxValue),
+-                  "Enum values in cef_media_route_connection_state_t must "
+-                  "match blink::mojom::PresentationConnectionState");
+-
+-    switch (state) {
+-      case blink::mojom::PresentationConnectionState::CONNECTING:
+-        return CEF_MRCS_CONNECTING;
+-      case blink::mojom::PresentationConnectionState::CONNECTED:
+-        return CEF_MRCS_CONNECTED;
+-      case blink::mojom::PresentationConnectionState::CLOSED:
+-        return CEF_MRCS_CLOSED;
+-      case blink::mojom::PresentationConnectionState::TERMINATED:
+-        return CEF_MRCS_TERMINATED;
+-    }
+-    DCHECK(false);
+-    return CEF_MRCS_UNKNOWN;
+-  }
+-
+-  CefRefPtr<CefMediaObserver> observer_;
+-  CefBrowserContext::Getter browser_context_getter_;
+-
+-  IMPLEMENT_REFCOUNTING_DELETE_ON_UIT(CefRegistrationImpl);
+-};
+-
+-CefMediaRouterImpl::CefMediaRouterImpl() = default;
+-
+-void CefMediaRouterImpl::Initialize(
+-    const CefBrowserContext::Getter& browser_context_getter,
+-    CefRefPtr<CefCompletionCallback> callback) {
+-  CEF_REQUIRE_UIT();
+-  DCHECK(!initialized_);
+-  DCHECK(!browser_context_getter.is_null());
+-  DCHECK(browser_context_getter_.is_null());
+-  browser_context_getter_ = browser_context_getter;
+-
+-  initialized_ = true;
+-  if (!init_callbacks_.empty()) {
+-    for (auto& init_callback : init_callbacks_) {
+-      std::move(init_callback).Run();
+-    }
+-    init_callbacks_.clear();
+-  }
+-
+-  if (callback) {
+-    // Execute client callback asynchronously for consistency.
+-    CEF_POST_TASK(CEF_UIT, base::BindOnce(&CefCompletionCallback::OnComplete,
+-                                          callback.get()));
+-  }
+-}
+-
+-CefRefPtr<CefRegistration> CefMediaRouterImpl::AddObserver(
+-    CefRefPtr<CefMediaObserver> observer) {
+-  if (!observer) {
+-    return nullptr;
+-  }
+-  CefRefPtr<CefRegistrationImpl> registration =
+-      new CefRegistrationImpl(observer);
+-  StoreOrTriggerInitCallback(base::BindOnce(
+-      &CefMediaRouterImpl::InitializeRegistrationInternal, this, registration));
+-  return registration.get();
+-}
+-
+-CefRefPtr<CefMediaSource> CefMediaRouterImpl::GetSource(const CefString& urn) {
+-  if (urn.empty()) {
+-    return nullptr;
+-  }
+-
+-  // Check for a valid URL and supported Cast/DIAL schemes.
+-  GURL presentation_url(urn.ToString());
+-  if (!media_router::IsValidPresentationUrl(presentation_url)) {
+-    return nullptr;
+-  }
+-
+-  if (presentation_url.SchemeIsHTTPOrHTTPS()) {
+-    // We don't support tab/desktop mirroring, which is what Cast uses for
+-    // arbitrary HTTP/HTTPS URLs (see CastMediaSource).
+-    return nullptr;
+-  }
+-
+-  return new CefMediaSourceImpl(presentation_url);
+-}
+-
+-void CefMediaRouterImpl::NotifyCurrentSinks() {
+-  StoreOrTriggerInitCallback(
+-      base::BindOnce(&CefMediaRouterImpl::NotifyCurrentSinksInternal, this));
+-}
+-
+-void CefMediaRouterImpl::CreateRoute(
+-    CefRefPtr<CefMediaSource> source,
+-    CefRefPtr<CefMediaSink> sink,
+-    CefRefPtr<CefMediaRouteCreateCallback> callback) {
+-  StoreOrTriggerInitCallback(base::BindOnce(
+-      &CefMediaRouterImpl::CreateRouteInternal, this, source, sink, callback));
+-}
+-
+-void CefMediaRouterImpl::NotifyCurrentRoutes() {
+-  StoreOrTriggerInitCallback(
+-      base::BindOnce(&CefMediaRouterImpl::NotifyCurrentRoutesInternal, this));
+-}
+-
+-void CefMediaRouterImpl::InitializeRegistrationInternal(
+-    CefRefPtr<CefRegistrationImpl> registration) {
+-  DCHECK(ValidContext());
+-
+-  registration->Initialize(browser_context_getter_);
+-}
+-
+-void CefMediaRouterImpl::NotifyCurrentSinksInternal() {
+-  DCHECK(ValidContext());
+-
+-  auto browser_context = GetBrowserContext(browser_context_getter_);
+-  if (!browser_context) {
+-    return;
+-  }
+-
+-  browser_context->GetMediaRouterManager()->NotifyCurrentSinks();
+-}
+-
+-void CefMediaRouterImpl::CreateRouteInternal(
+-    CefRefPtr<CefMediaSource> source,
+-    CefRefPtr<CefMediaSink> sink,
+-    CefRefPtr<CefMediaRouteCreateCallback> callback) {
+-  DCHECK(ValidContext());
+-
+-  std::string error;
+-
+-  auto browser_context = GetBrowserContext(browser_context_getter_);
+-  if (!browser_context) {
+-    error = "Context is not valid";
+-  } else if (!source) {
+-    error = "Source is empty or invalid";
+-  } else if (!sink) {
+-    error = "Sink is empty or invalid";
+-  } else if (!sink->IsCompatibleWith(source)) {
+-    error = "Sink is not compatible with source";
+-  }
+-
+-  if (!error.empty()) {
+-    LOG(WARNING) << "Media route creation failed: " << error;
+-    if (callback) {
+-      callback->OnMediaRouteCreateFinished(CEF_MRCR_UNKNOWN_ERROR, error,
+-                                           nullptr);
+-    }
+-    return;
+-  }
+-
+-  auto source_impl = static_cast<CefMediaSourceImpl*>(source.get());
+-  auto sink_impl = static_cast<CefMediaSinkImpl*>(sink.get());
+-
+-  browser_context->GetMediaRouterManager()->CreateRoute(
+-      source_impl->source().id(), sink_impl->sink().id(), url::Origin(),
+-      base::BindOnce(&CefMediaRouterImpl::CreateRouteCallback, this, callback));
+-}
+-
+-void CefMediaRouterImpl::NotifyCurrentRoutesInternal() {
+-  DCHECK(ValidContext());
+-
+-  auto browser_context = GetBrowserContext(browser_context_getter_);
+-  if (!browser_context) {
+-    return;
+-  }
+-
+-  browser_context->GetMediaRouterManager()->NotifyCurrentRoutes();
+-}
+-
+-void CefMediaRouterImpl::CreateRouteCallback(
+-    CefRefPtr<CefMediaRouteCreateCallback> callback,
+-    const media_router::RouteRequestResult& result) {
+-  static_assert(static_cast<int>(CEF_MRCR_NUM_VALUES) - 1 ==
+-                    static_cast<int>(
+-                        media_router::mojom::RouteRequestResultCode::kMaxValue),
+-                "Enum values in cef_media_route_create_result_t must match "
+-                "media_router::mojom::RouteRequestResultCode");
+-
+-  DCHECK(ValidContext());
+-
+-  if (result.result_code() != media_router::mojom::RouteRequestResultCode::OK) {
+-    LOG(WARNING) << "Media route creation failed: " << result.error() << " ("
+-                 << result.result_code() << ")";
+-  }
+-
+-  if (!callback) {
+-    return;
+-  }
+-
+-  CefRefPtr<CefMediaRoute> route;
+-  if (result.result_code() == media_router::mojom::RouteRequestResultCode::OK &&
+-      result.route()) {
+-    route = new CefMediaRouteImpl(*result.route(), browser_context_getter_);
+-  }
+-
+-  callback->OnMediaRouteCreateFinished(
+-      static_cast<cef_media_route_create_result_t>(result.result_code()),
+-      result.error(), route);
+-}
+-
+-void CefMediaRouterImpl::StoreOrTriggerInitCallback(
+-    base::OnceClosure callback) {
+-  if (!CEF_CURRENTLY_ON_UIT()) {
+-    CEF_POST_TASK(
+-        CEF_UIT, base::BindOnce(&CefMediaRouterImpl::StoreOrTriggerInitCallback,
+-                                this, std::move(callback)));
+-    return;
+-  }
+-
+-  if (initialized_) {
+-    std::move(callback).Run();
+-  } else {
+-    init_callbacks_.emplace_back(std::move(callback));
+-  }
+-}
+-
+-bool CefMediaRouterImpl::ValidContext() const {
+-  return CEF_CURRENTLY_ON_UIT() && initialized_;
+-}
+-
+-// CefMediaRouter methods ------------------------------------------------------
+-
+-// static
+-CefRefPtr<CefMediaRouter> CefMediaRouter::GetGlobalMediaRouter(
+-    CefRefPtr<CefCompletionCallback> callback) {
+-  return CefRequestContext::GetGlobalContext()->GetMediaRouter(callback);
+-}
+diff --git a/libcef/browser/media_router/media_router_impl.h b/libcef/browser/media_router/media_router_impl.h
+deleted file mode 100644
+index 14d2152..0000000
+--- a/libcef/browser/media_router/media_router_impl.h
++++ /dev/null
+@@ -1,65 +0,0 @@
+-// Copyright (c) 2020 The Chromium Embedded Framework Authors. All rights
+-// reserved. Use of this source code is governed by a BSD-style license that
+-// can be found in the LICENSE file.
+-
+-#ifndef CEF_LIBCEF_BROWSER_MEDIA_ROUTER_MEDIA_ROUTER_IMPL_H_
+-#define CEF_LIBCEF_BROWSER_MEDIA_ROUTER_MEDIA_ROUTER_IMPL_H_
+-#pragma once
+-
+-#include "cef/include/cef_media_router.h"
+-#include "cef/libcef/browser/browser_context.h"
+-#include "components/media_router/common/mojom/media_router.mojom.h"
+-
+-class CefRegistrationImpl;
+-
+-// Implementation of the CefMediaRouter interface. May be created on any thread.
+-class CefMediaRouterImpl : public CefMediaRouter {
+- public:
+-  CefMediaRouterImpl();
+-
+-  CefMediaRouterImpl(const CefMediaRouterImpl&) = delete;
+-  CefMediaRouterImpl& operator=(const CefMediaRouterImpl&) = delete;
+-
+-  // Called on the UI thread after object creation and before any other object
+-  // methods are executed on the UI thread.
+-  void Initialize(const CefBrowserContext::Getter& browser_context_getter,
+-                  CefRefPtr<CefCompletionCallback> callback);
+-
+-  // CefMediaRouter methods.
+-  CefRefPtr<CefRegistration> AddObserver(
+-      CefRefPtr<CefMediaObserver> observer) override;
+-  CefRefPtr<CefMediaSource> GetSource(const CefString& urn) override;
+-  void NotifyCurrentSinks() override;
+-  void CreateRoute(CefRefPtr<CefMediaSource> source,
+-                   CefRefPtr<CefMediaSink> sink,
+-                   CefRefPtr<CefMediaRouteCreateCallback> callback) override;
+-  void NotifyCurrentRoutes() override;
+-
+- private:
+-  void InitializeRegistrationInternal(
+-      CefRefPtr<CefRegistrationImpl> registration);
+-  void NotifyCurrentSinksInternal();
+-  void CreateRouteInternal(CefRefPtr<CefMediaSource> source,
+-                           CefRefPtr<CefMediaSink> sink,
+-                           CefRefPtr<CefMediaRouteCreateCallback> callback);
+-  void NotifyCurrentRoutesInternal();
+-
+-  void CreateRouteCallback(CefRefPtr<CefMediaRouteCreateCallback> callback,
+-                           const media_router::RouteRequestResult& result);
+-
+-  // If the context is fully initialized execute |callback|, otherwise
+-  // store it until the context is fully initialized.
+-  void StoreOrTriggerInitCallback(base::OnceClosure callback);
+-
+-  bool ValidContext() const;
+-
+-  // Only accessed on the UI thread. Will be non-null after Initialize().
+-  CefBrowserContext::Getter browser_context_getter_;
+-
+-  bool initialized_ = false;
+-  std::vector<base::OnceClosure> init_callbacks_;
+-
+-  IMPLEMENT_REFCOUNTING(CefMediaRouterImpl);
+-};
+-
+-#endif  // CEF_LIBCEF_BROWSER_MEDIA_ROUTER_MEDIA_ROUTER_IMPL_H_
+diff --git a/libcef/browser/media_router/media_router_manager.cc b/libcef/browser/media_router/media_router_manager.cc
+deleted file mode 100644
+index 2418bd1..0000000
+--- a/libcef/browser/media_router/media_router_manager.cc
++++ /dev/null
+@@ -1,68 +0,0 @@
+-// Copyright (c) 2020 The Chromium Embedded Framework Authors. All rights
+-// reserved. Use of this source code is governed by a BSD-style license that
+-// can be found in the LICENSE file.
+-
+-#include "cef/libcef/browser/media_router/media_router_manager.h"
+-
+-#include "cef/libcef/browser/thread_util.h"
+-#include "components/media_router/common/route_request_result.h"
+-
+-CefMediaRouterManager::CefMediaRouterManager(content::BrowserContext*) {}
+-
+-CefMediaRouterManager::~CefMediaRouterManager() {
+-  CEF_REQUIRE_UIT();
+-  for (auto& observer : observers_) {
+-    observers_.RemoveObserver(&observer);
+-    observer.OnMediaRouterDestroyed();
+-  }
+-}
+-
+-void CefMediaRouterManager::AddObserver(Observer* observer) {
+-  CEF_REQUIRE_UIT();
+-  observers_.AddObserver(observer);
+-}
+-
+-void CefMediaRouterManager::RemoveObserver(Observer* observer) {
+-  CEF_REQUIRE_UIT();
+-  observers_.RemoveObserver(observer);
+-}
+-
+-void CefMediaRouterManager::NotifyCurrentSinks() {
+-  CEF_REQUIRE_UIT();
+-  for (auto& observer : observers_) {
+-    observer.OnMediaSinks({});
+-  }
+-}
+-
+-void CefMediaRouterManager::NotifyCurrentRoutes() {
+-  CEF_REQUIRE_UIT();
+-  for (auto& observer : observers_) {
+-    observer.OnMediaRoutes({});
+-  }
+-}
+-
+-void CefMediaRouterManager::CreateRoute(const media_router::MediaSource::Id&,
+-                                        const media_router::MediaSink::Id&,
+-                                        const url::Origin&,
+-                                        CreateRouteResultCallback callback) {
+-  CEF_REQUIRE_UIT();
+-  auto result = media_router::RouteRequestResult::FromError(
+-      "Local-network discovery and casting are disabled in Alloy",
+-      media_router::mojom::RouteRequestResultCode::NO_SUPPORTED_PROVIDER);
+-  std::move(callback).Run(*result);
+-}
+-
+-void CefMediaRouterManager::SendRouteMessage(
+-    const media_router::MediaRoute::Id&,
+-    const std::string&) {
+-  CEF_REQUIRE_UIT();
+-}
+-
+-void CefMediaRouterManager::TerminateRoute(
+-    const media_router::MediaRoute::Id&) {
+-  CEF_REQUIRE_UIT();
+-}
+-
+-void CefMediaRouterManager::OnSinksUpdated(const MediaSinkVector&) {
+-  CEF_REQUIRE_UIT();
+-}
+diff --git a/libcef/browser/media_router/media_router_manager.h b/libcef/browser/media_router/media_router_manager.h
+deleted file mode 100644
+index d6025dc..0000000
+--- a/libcef/browser/media_router/media_router_manager.h
++++ /dev/null
+@@ -1,84 +0,0 @@
+-// Copyright (c) 2020 The Chromium Embedded Framework Authors. All rights
+-// reserved. Use of this source code is governed by a BSD-style license that
+-// can be found in the LICENSE file.
+-
+-#ifndef CEF_LIBCEF_BROWSER_MEDIA_ROUTER_MEDIA_ROUTER_MANAGER_H_
+-#define CEF_LIBCEF_BROWSER_MEDIA_ROUTER_MEDIA_ROUTER_MANAGER_H_
+-#pragma once
+-
+-#include "base/memory/raw_ptr.h"
+-#include "base/memory/weak_ptr.h"
+-#include "base/observer_list.h"
+-#include "cef/include/cef_media_router.h"
+-#include "chrome/browser/ui/media_router/query_result_manager.h"
+-#include "components/media_router/browser/media_router.h"
+-#include "components/media_router/common/mojom/media_router.mojom.h"
+-
+-namespace content {
+-class BrowserContext;
+-}
+-
+-class CefMediaRoutesObserver;
+-class CefPresentationConnection;
+-class CefPresentationConnectionMessageObserver;
+-
+-// Manages CEF usage of MediaRouter. Owned by CefBrowserContext and only
+-// accessed on the UI thread.
+-class CefMediaRouterManager
+-    : public media_router::MediaSinkWithCastModesObserver {
+- public:
+-  using MediaRouteVector = std::vector<media_router::MediaRoute>;
+-  using MediaSinkVector = std::vector<media_router::MediaSinkWithCastModes>;
+-  using MediaMessageVector = std::vector<media_router::mojom::RouteMessagePtr>;
+-
+-  class Observer : public base::CheckedObserver {
+-   public:
+-    virtual void OnMediaRouterDestroyed() = 0;
+-
+-    virtual void OnMediaSinks(const MediaSinkVector& sinks) = 0;
+-    virtual void OnMediaRoutes(const MediaRouteVector& routes) = 0;
+-
+-    virtual void OnMediaRouteMessages(const media_router::MediaRoute& route,
+-                                      const MediaMessageVector& messages) = 0;
+-    virtual void OnMediaRouteStateChange(
+-        const media_router::MediaRoute& route,
+-        const content::PresentationConnectionStateChangeInfo& info) = 0;
+-
+-   protected:
+-    ~Observer() override = default;
+-  };
+-
+-  explicit CefMediaRouterManager(content::BrowserContext* browser_context);
+-
+-  CefMediaRouterManager(const CefMediaRouterManager&) = delete;
+-  CefMediaRouterManager& operator=(const CefMediaRouterManager&) = delete;
+-
+-  ~CefMediaRouterManager() override;
+-
+-  // |observer| must outlive this object or be removed.
+-  void AddObserver(Observer* observer);
+-  void RemoveObserver(Observer* observer);
+-
+-  void NotifyCurrentSinks();
+-  void NotifyCurrentRoutes();
+-
+-  using CreateRouteResultCallback =
+-      base::OnceCallback<void(const media_router::RouteRequestResult& result)>;
+-
+-  void CreateRoute(const media_router::MediaSource::Id& source_id,
+-                   const media_router::MediaSink::Id& sink_id,
+-                   const url::Origin& origin,
+-                   CreateRouteResultCallback callback);
+-
+-  void SendRouteMessage(const media_router::MediaRoute::Id& route_id,
+-                        const std::string& message);
+-  void TerminateRoute(const media_router::MediaRoute::Id& route_id);
+-
+-  // MediaSinkWithCastModesObserver methods.
+-  void OnSinksUpdated(const MediaSinkVector& sinks) override;
+-
+- private:
+-  base::ObserverList<Observer> observers_;
+-};
+-
+-#endif  // CEF_LIBCEF_BROWSER_MEDIA_ROUTER_MEDIA_ROUTER_MANAGER_H_
+diff --git a/libcef/browser/media_router/media_sink_impl.cc b/libcef/browser/media_router/media_sink_impl.cc
+deleted file mode 100644
+index e975a06..0000000
+--- a/libcef/browser/media_router/media_sink_impl.cc
++++ /dev/null
+@@ -1,139 +0,0 @@
+-// Copyright (c) 2020 The Chromium Embedded Framework Authors. All rights
+-// reserved. Use of this source code is governed by a BSD-style license that
+-// can be found in the LICENSE file.
+-
+-#include "cef/libcef/browser/media_router/media_sink_impl.h"
+-
+-#include "base/strings/string_number_conversions.h"
+-#include "cef/libcef/browser/thread_util.h"
+-#include "chrome/browser/media/router/discovery/dial/dial_media_sink_service_impl.h"
+-#include "chrome/browser/media/router/discovery/mdns/cast_media_sink_service_impl.h"
+-#include "chrome/browser/media/router/providers/cast/dual_media_sink_service.h"
+-#include "components/media_router/common/discovery/media_sink_internal.h"
+-#include "components/media_router/common/discovery/media_sink_service_base.h"
+-
+-namespace {
+-
+-using SinkServiceVector = std::vector<media_router::MediaSinkServiceBase*>;
+-
+-SinkServiceVector GetSinkServices() {
+-  CEF_REQUIRE_UIT();
+-  auto sink_service = media_router::DualMediaSinkService::GetInstance();
+-  return {sink_service->GetCastMediaSinkServiceImpl(),
+-          sink_service->GetDialMediaSinkServiceImpl()};
+-}
+-
+-void GetSinkInternalAndContinue(
+-    SinkServiceVector services,
+-    const media_router::MediaSink::Id& sink_id,
+-    CefRefPtr<CefMediaSinkDeviceInfoCallback> callback) {
+-  CEF_REQUIRE_IOT();
+-
+-  CefMediaSinkDeviceInfo device_info;
+-  const media_router::MediaSinkInternal* sink_internal = nullptr;
+-
+-  for (auto service : services) {
+-    sink_internal = service->GetSinkById(sink_id);
+-    if (sink_internal) {
+-      break;
+-    }
+-  }
+-
+-  if (sink_internal) {
+-    if (sink_internal->is_cast_sink()) {
+-      const auto& cast_data = sink_internal->cast_data();
+-      CefString(&device_info.ip_address) =
+-          cast_data.ip_endpoint.ToStringWithoutPort();
+-      device_info.port = cast_data.ip_endpoint.port();
+-      CefString(&device_info.model_name) = cast_data.model_name;
+-    } else if (sink_internal->is_dial_sink()) {
+-      const auto& dial_data = sink_internal->dial_data();
+-      CefString(&device_info.ip_address) = dial_data.ip_address.ToString();
+-      if (dial_data.app_url.is_valid() && dial_data.app_url.has_port()) {
+-        base::StringToInt(dial_data.app_url.port(), &device_info.port);
+-      }
+-      CefString(&device_info.model_name) = dial_data.model_name;
+-    }
+-  }
+-
+-  // Execute the callback on the UI thread.
+-  CEF_POST_TASK(
+-      CEF_UIT,
+-      base::BindOnce(&CefMediaSinkDeviceInfoCallback::OnMediaSinkDeviceInfo,
+-                     callback, device_info));
+-}
+-
+-void GetDeviceInfo(const media_router::MediaSink::Id& sink_id,
+-                   CefRefPtr<CefMediaSinkDeviceInfoCallback> callback) {
+-  auto next_step = base::BindOnce(
+-      [](const media_router::MediaSink::Id& sink_id,
+-         CefRefPtr<CefMediaSinkDeviceInfoCallback> callback) {
+-        CEF_POST_TASK(CEF_IOT,
+-                      base::BindOnce(GetSinkInternalAndContinue,
+-                                     GetSinkServices(), sink_id, callback));
+-      },
+-      sink_id, callback);
+-
+-  if (CEF_CURRENTLY_ON(CEF_UIT)) {
+-    std::move(next_step).Run();
+-  } else {
+-    CEF_POST_TASK(CEF_UIT, std::move(next_step));
+-  }
+-}
+-
+-}  // namespace
+-
+-CefMediaSinkImpl::CefMediaSinkImpl(const media_router::MediaSink& sink)
+-    : sink_(sink) {}
+-
+-CefMediaSinkImpl::CefMediaSinkImpl(
+-    const media_router::MediaSink::Id& sink_id,
+-    const std::string& sink_name,
+-    media_router::mojom::MediaRouteProviderId provider_id)
+-    : sink_(sink_id,
+-            sink_name,
+-            media_router::SinkIconType::GENERIC,
+-            provider_id) {}
+-
+-CefString CefMediaSinkImpl::GetId() {
+-  return sink_.id();
+-}
+-
+-CefString CefMediaSinkImpl::GetName() {
+-  return sink_.name();
+-}
+-
+-CefMediaSink::IconType CefMediaSinkImpl::GetIconType() {
+-  // Verify that our enum matches Chromium's values.
+-  static_assert(static_cast<int>(CEF_MSIT_NUM_VALUES) ==
+-                    static_cast<int>(media_router::SinkIconType::TOTAL_COUNT),
+-                "Enum values in cef_media_sink_icon_type_t must match "
+-                "media_router::SinkIconType");
+-
+-  return static_cast<CefMediaSink::IconType>(sink_.icon_type());
+-}
+-
+-void CefMediaSinkImpl::GetDeviceInfo(
+-    CefRefPtr<CefMediaSinkDeviceInfoCallback> callback) {
+-  ::GetDeviceInfo(sink_.id(), callback);
+-}
+-
+-bool CefMediaSinkImpl::IsCastSink() {
+-  return sink_.provider_id() == media_router::mojom::MediaRouteProviderId::CAST;
+-}
+-
+-bool CefMediaSinkImpl::IsDialSink() {
+-  return sink_.provider_id() == media_router::mojom::MediaRouteProviderId::DIAL;
+-}
+-
+-bool CefMediaSinkImpl::IsCompatibleWith(CefRefPtr<CefMediaSource> source) {
+-  if (source) {
+-    if (IsCastSink()) {
+-      return source->IsCastSource();
+-    }
+-    if (IsDialSink()) {
+-      return source->IsDialSource();
+-    }
+-  }
+-  return false;
+-}
+diff --git a/libcef/browser/media_router/media_sink_impl.h b/libcef/browser/media_router/media_sink_impl.h
+deleted file mode 100644
+index bee2980..0000000
+--- a/libcef/browser/media_router/media_sink_impl.h
++++ /dev/null
+@@ -1,42 +0,0 @@
+-// Copyright (c) 2020 The Chromium Embedded Framework Authors. All rights
+-// reserved. Use of this source code is governed by a BSD-style license that
+-// can be found in the LICENSE file.
+-
+-#ifndef CEF_LIBCEF_BROWSER_MEDIA_ROUTER_MEDIA_SINK_IMPL_H_
+-#define CEF_LIBCEF_BROWSER_MEDIA_ROUTER_MEDIA_SINK_IMPL_H_
+-#pragma once
+-
+-#include "cef/include/cef_media_router.h"
+-#include "components/media_router/common/media_sink.h"
+-
+-// Implementation of the CefMediaSink interface. May be created on any thread.
+-class CefMediaSinkImpl : public CefMediaSink {
+- public:
+-  explicit CefMediaSinkImpl(const media_router::MediaSink& sink);
+-  CefMediaSinkImpl(const media_router::MediaSink::Id& sink_id,
+-                   const std::string& sink_name,
+-                   media_router::mojom::MediaRouteProviderId provider_id);
+-
+-  CefMediaSinkImpl(const CefMediaSinkImpl&) = delete;
+-  CefMediaSinkImpl& operator=(const CefMediaSinkImpl&) = delete;
+-
+-  // CefMediaSink methods.
+-  CefString GetId() override;
+-  CefString GetName() override;
+-  IconType GetIconType() override;
+-  void GetDeviceInfo(
+-      CefRefPtr<CefMediaSinkDeviceInfoCallback> callback) override;
+-  bool IsCastSink() override;
+-  bool IsDialSink() override;
+-  bool IsCompatibleWith(CefRefPtr<CefMediaSource> source) override;
+-
+-  const media_router::MediaSink& sink() const { return sink_; }
+-
+- private:
+-  // Read-only after creation.
+-  const media_router::MediaSink sink_;
+-
+-  IMPLEMENT_REFCOUNTING(CefMediaSinkImpl);
+-};
+-
+-#endif  // CEF_LIBCEF_BROWSER_MEDIA_ROUTER_MEDIA_SINK_IMPL_H_
+diff --git a/libcef/browser/media_router/media_source_impl.cc b/libcef/browser/media_router/media_source_impl.cc
+deleted file mode 100644
+index 6d0d778..0000000
+--- a/libcef/browser/media_router/media_source_impl.cc
++++ /dev/null
+@@ -1,24 +0,0 @@
+-// Copyright (c) 2020 The Chromium Embedded Framework Authors. All rights
+-// reserved. Use of this source code is governed by a BSD-style license that
+-// can be found in the LICENSE file.
+-
+-#include "cef/libcef/browser/media_router/media_source_impl.h"
+-
+-CefMediaSourceImpl::CefMediaSourceImpl(
+-    const media_router::MediaSource::Id& source_id)
+-    : source_(source_id) {}
+-
+-CefMediaSourceImpl::CefMediaSourceImpl(const GURL& presentation_url)
+-    : source_(presentation_url) {}
+-
+-CefString CefMediaSourceImpl::GetId() {
+-  return source_.id();
+-}
+-
+-bool CefMediaSourceImpl::IsCastSource() {
+-  return !IsDialSource();
+-}
+-
+-bool CefMediaSourceImpl::IsDialSource() {
+-  return source_.IsDialSource();
+-}
+diff --git a/libcef/browser/media_router/media_source_impl.h b/libcef/browser/media_router/media_source_impl.h
+deleted file mode 100644
+index 8f2fcda..0000000
+--- a/libcef/browser/media_router/media_source_impl.h
++++ /dev/null
+@@ -1,35 +0,0 @@
+-// Copyright (c) 2020 The Chromium Embedded Framework Authors. All rights
+-// reserved. Use of this source code is governed by a BSD-style license that
+-// can be found in the LICENSE file.
+-
+-#ifndef CEF_LIBCEF_BROWSER_MEDIA_ROUTER_MEDIA_SOURCE_IMPL_H_
+-#define CEF_LIBCEF_BROWSER_MEDIA_ROUTER_MEDIA_SOURCE_IMPL_H_
+-#pragma once
+-
+-#include "cef/include/cef_media_router.h"
+-#include "components/media_router/common/media_source.h"
+-
+-// Implementation of the CefMediaSource interface. May be created on any thread.
+-class CefMediaSourceImpl : public CefMediaSource {
+- public:
+-  explicit CefMediaSourceImpl(const media_router::MediaSource::Id& source_id);
+-  explicit CefMediaSourceImpl(const GURL& presentation_url);
+-
+-  CefMediaSourceImpl(const CefMediaSourceImpl&) = delete;
+-  CefMediaSourceImpl& operator=(const CefMediaSourceImpl&) = delete;
+-
+-  // CefMediaSource methods.
+-  CefString GetId() override;
+-  bool IsCastSource() override;
+-  bool IsDialSource() override;
+-
+-  const media_router::MediaSource& source() const { return source_; }
+-
+- private:
+-  // Read-only after creation.
+-  const media_router::MediaSource source_;
+-
+-  IMPLEMENT_REFCOUNTING(CefMediaSourceImpl);
+-};
+-
+-#endif  // CEF_LIBCEF_BROWSER_MEDIA_ROUTER_MEDIA_SOURCE_IMPL_H_
+diff --git a/libcef/browser/process_util_impl.cc b/libcef/browser/process_util_impl.cc
+deleted file mode 100644
+index 16e6d6d..0000000
+--- a/libcef/browser/process_util_impl.cc
++++ /dev/null
+@@ -1,30 +0,0 @@
+-// Copyright (c) 2012 The Chromium Embedded Framework Authors. All rights
+-// reserved. Use of this source code is governed by a BSD-style license that
+-// can be found in the LICENSE file.
+-
+-#include "base/logging.h"
+-#include "base/notreached.h"
+-#include "base/process/launch.h"
+-#include "cef/include/cef_process_util.h"
+-#include "cef/libcef/common/command_line_impl.h"
+-#include "content/public/browser/child_process_launcher_utils.h"
+-
+-bool CefLaunchProcess(CefRefPtr<CefCommandLine> command_line) {
+-  if (!command_line.get()) {
+-    DCHECK(false) << "invalid parameter";
+-    return false;
+-  }
+-
+-  if (!content::CurrentlyOnProcessLauncherTaskRunner()) {
+-    DCHECK(false) << "called on invalid thread";
+-    return false;
+-  }
+-
+-  CefCommandLineImpl* impl =
+-      static_cast<CefCommandLineImpl*>(command_line.get());
+-
+-  CefValueController::AutoLock lock_scope(impl->controller());
+-
+-  base::LaunchOptions options;
+-  return base::LaunchProcess(impl->command_line(), options).IsValid();
+-}
+diff --git a/libcef/browser/request_context_impl.cc b/libcef/browser/request_context_impl.cc
+index bf3d9d8..63e2948 100644
+--- a/libcef/browser/request_context_impl.cc
++++ b/libcef/browser/request_context_impl.cc
+@@ -699,13 +699,6 @@ void CefRequestContextImpl::ResolveHost(
+                                    this, origin, callback));
+ }
+ 
+-CefRefPtr<CefMediaRouter> CefRequestContextImpl::GetMediaRouter(
+-    CefRefPtr<CefCompletionCallback> callback) {
+-  CefRefPtr<CefMediaRouterImpl> media_router = new CefMediaRouterImpl();
+-  InitializeMediaRouterInternal(media_router, callback);
+-  return media_router.get();
+-}
+-
+ CefRefPtr<CefValue> CefRequestContextImpl::GetWebsiteSetting(
+     const CefString& requesting_url,
+     const CefString& top_level_url,
+@@ -1266,20 +1259,6 @@ void CefRequestContextImpl::InitializeCookieManagerInternal(
+                         cookie_manager, callback));
+ }
+ 
+-void CefRequestContextImpl::InitializeMediaRouterInternal(
+-    CefRefPtr<CefMediaRouterImpl> media_router,
+-    CefRefPtr<CefCompletionCallback> callback) {
+-  GetBrowserContext(content::GetUIThreadTaskRunner({}),
+-                    base::BindOnce(
+-                        [](CefRefPtr<CefMediaRouterImpl> media_router,
+-                           CefRefPtr<CefCompletionCallback> callback,
+-                           CefBrowserContext::Getter browser_context_getter) {
+-                          media_router->Initialize(browser_context_getter,
+-                                                   callback);
+-                        },
+-                        media_router, callback));
+-}
+-
+ CefBrowserContext* CefRequestContextImpl::browser_context() const {
+   return browser_context_;
+ }
+diff --git a/libcef/browser/request_context_impl.h b/libcef/browser/request_context_impl.h
+index 6c9cf5d..6fe37bb 100644
+--- a/libcef/browser/request_context_impl.h
++++ b/libcef/browser/request_context_impl.h
+@@ -11,7 +11,6 @@
+ #include "base/memory/raw_ptr.h"
+ #include "cef/include/cef_request_context.h"
+ #include "cef/libcef/browser/browser_context.h"
+-#include "cef/libcef/browser/media_router/media_router_impl.h"
+ #include "cef/libcef/browser/net_service/cookie_manager_impl.h"
+ #include "cef/libcef/browser/thread_util.h"
+ 
+@@ -135,8 +134,6 @@ class CefRequestContextImpl : public CefRequestContext {
+   void CloseAllConnections(CefRefPtr<CefCompletionCallback> callback) override;
+   void ResolveHost(const CefString& origin,
+                    CefRefPtr<CefResolveCallback> callback) override;
+-  CefRefPtr<CefMediaRouter> GetMediaRouter(
+-      CefRefPtr<CefCompletionCallback> callback) override;
+   CefRefPtr<CefValue> GetWebsiteSetting(
+       const CefString& requesting_url,
+       const CefString& top_level_url,
+@@ -242,8 +239,6 @@ class CefRequestContextImpl : public CefRequestContext {
+   void InitializeCookieManagerInternal(
+       CefRefPtr<CefCookieManagerImpl> cookie_manager,
+       CefRefPtr<CefCompletionCallback> callback);
+-  void InitializeMediaRouterInternal(CefRefPtr<CefMediaRouterImpl> media_router,
+-                                     CefRefPtr<CefCompletionCallback> callback);
+ 
+   CefBrowserContext* browser_context() const;
+ 
+diff --git a/tests/cefclient/browser/component_test.cc b/tests/cefclient/browser/component_test.cc
+deleted file mode 100644
+index 3bfa0fd..0000000
+--- a/tests/cefclient/browser/component_test.cc
++++ /dev/null
+@@ -1,197 +0,0 @@
+-// Copyright (c) 2026 The Chromium Embedded Framework Authors. All rights
+-// reserved. Use of this source code is governed by a BSD-style license that
+-// can be found in the LICENSE file.
+-
+-#include "tests/cefclient/browser/component_test.h"
+-
+-#include "include/cef_component_updater.h"
+-#include "include/cef_parser.h"
+-#include "include/wrapper/cef_helpers.h"
+-
+-namespace client::component_test {
+-
+-namespace {
+-
+-const char kTestUrlPath[] = "/components";
+-
+-const char* GetErrorName(cef_component_update_error_t error) {
+-  switch (error) {
+-    case CEF_COMPONENT_UPDATE_ERROR_NONE:
+-      return "None";
+-    case CEF_COMPONENT_UPDATE_ERROR_UPDATE_IN_PROGRESS:
+-      return "Update in progress";
+-    case CEF_COMPONENT_UPDATE_ERROR_UPDATE_CANCELED:
+-      return "Update canceled";
+-    case CEF_COMPONENT_UPDATE_ERROR_RETRY_LATER:
+-      return "Retry later";
+-    case CEF_COMPONENT_UPDATE_ERROR_SERVICE_ERROR:
+-      return "Service error";
+-    case CEF_COMPONENT_UPDATE_ERROR_UPDATE_CHECK_ERROR:
+-      return "Update check error";
+-    case CEF_COMPONENT_UPDATE_ERROR_CRX_NOT_FOUND:
+-      return "Component not found";
+-    case CEF_COMPONENT_UPDATE_ERROR_INVALID_ARGUMENT:
+-      return "Invalid argument";
+-    case CEF_COMPONENT_UPDATE_ERROR_BAD_CRX_DATA_CALLBACK:
+-      return "Bad CRX data callback";
+-  }
+-  return "Unknown error";
+-}
+-
+-const char* GetStateName(cef_component_state_t state) {
+-  switch (state) {
+-    case CEF_COMPONENT_STATE_NEW:
+-      return "New";
+-    case CEF_COMPONENT_STATE_CHECKING:
+-      return "Checking for update...";
+-    case CEF_COMPONENT_STATE_CAN_UPDATE:
+-      return "Update available";
+-    case CEF_COMPONENT_STATE_DOWNLOADING:
+-      return "Downloading...";
+-    case CEF_COMPONENT_STATE_DECOMPRESSING:
+-      return "Decompressing...";
+-    case CEF_COMPONENT_STATE_PATCHING:
+-      return "Patching...";
+-    case CEF_COMPONENT_STATE_UPDATING:
+-      return "Updating...";
+-    case CEF_COMPONENT_STATE_UPDATED:
+-      return "Updated";
+-    case CEF_COMPONENT_STATE_UP_TO_DATE:
+-      return "Up to date";
+-    case CEF_COMPONENT_STATE_UPDATE_ERROR:
+-      return "Update error";
+-    case CEF_COMPONENT_STATE_RUN:
+-      return "Running action";
+-  }
+-  return "Unknown";
+-}
+-
+-// Callback for component update operations
+-class ComponentUpdateCallbackImpl : public CefComponentUpdateCallback {
+- public:
+-  explicit ComponentUpdateCallbackImpl(
+-      CefRefPtr<CefMessageRouterBrowserSide::Callback> callback)
+-      : callback_(callback) {}
+-
+-  void OnComplete(const CefString& component_id,
+-                  cef_component_update_error_t error) override {
+-    CEF_REQUIRE_UI_THREAD();
+-
+-    CefRefPtr<CefDictionaryValue> result = CefDictionaryValue::Create();
+-    result->SetString("componentId", component_id);
+-    result->SetInt("error", static_cast<int>(error));
+-    result->SetString("errorName", GetErrorName(error));
+-
+-    CefRefPtr<CefValue> value = CefValue::Create();
+-    value->SetDictionary(result);
+-    CefString json = CefWriteJSON(value, JSON_WRITER_DEFAULT);
+-    callback_->Success(json);
+-  }
+-
+- private:
+-  CefRefPtr<CefMessageRouterBrowserSide::Callback> callback_;
+-
+-  IMPLEMENT_REFCOUNTING(ComponentUpdateCallbackImpl);
+-};
+-
+-// Message handler for component test page
+-class Handler : public CefMessageRouterBrowserSide::Handler {
+- public:
+-  Handler() = default;
+-  Handler(const Handler&) = delete;
+-  Handler& operator=(const Handler&) = delete;
+-
+-  bool OnQuery(CefRefPtr<CefBrowser> browser,
+-               CefRefPtr<CefFrame> frame,
+-               int64_t query_id,
+-               const CefString& request,
+-               bool persistent,
+-               CefRefPtr<Callback> callback) override {
+-    CEF_REQUIRE_UI_THREAD();
+-
+-    // Only handle messages from the test URL.
+-    const std::string& url = frame->GetURL();
+-    if (!test_runner::IsTestURL(url, kTestUrlPath)) {
+-      return false;
+-    }
+-
+-    // Parse the JSON request
+-    CefRefPtr<CefValue> value =
+-        CefParseJSON(request, JSON_PARSER_ALLOW_TRAILING_COMMAS);
+-    if (!value || value->GetType() != VTYPE_DICTIONARY) {
+-      callback->Failure(1, "Invalid request format");
+-      return true;
+-    }
+-
+-    CefRefPtr<CefDictionaryValue> dict = value->GetDictionary();
+-    CefString action = dict->GetString("action");
+-
+-    if (action == "getComponents") {
+-      return HandleGetComponents(callback);
+-    } else if (action == "updateComponent") {
+-      CefString componentId = dict->GetString("componentId");
+-      return HandleUpdateComponent(componentId, callback);
+-    }
+-
+-    return false;  // Not handled
+-  }
+-
+- private:
+-  bool HandleGetComponents(CefRefPtr<Callback> callback) {
+-    CefRefPtr<CefComponentUpdater> updater =
+-        CefComponentUpdater::GetComponentUpdater();
+-    if (!updater) {
+-      callback->Failure(2, "Component updater not available");
+-      return true;
+-    }
+-
+-    std::vector<CefRefPtr<CefComponent>> components;
+-    updater->GetComponents(components);
+-
+-    CefRefPtr<CefListValue> componentList = CefListValue::Create();
+-    for (size_t i = 0; i < components.size(); ++i) {
+-      CefRefPtr<CefComponent> component = components[i];
+-      CefRefPtr<CefDictionaryValue> componentDict =
+-          CefDictionaryValue::Create();
+-      componentDict->SetString("id", component->GetID());
+-      componentDict->SetString("name", component->GetName());
+-      componentDict->SetString("version", component->GetVersion());
+-      componentDict->SetString("status", GetStateName(component->GetState()));
+-      componentList->SetDictionary(i, componentDict);
+-    }
+-
+-    CefRefPtr<CefValue> value = CefValue::Create();
+-    value->SetList(componentList);
+-    CefString json = CefWriteJSON(value, JSON_WRITER_DEFAULT);
+-    callback->Success(json);
+-    return true;
+-  }
+-
+-  bool HandleUpdateComponent(const CefString& componentId,
+-                             CefRefPtr<Callback> callback) {
+-    if (componentId.empty()) {
+-      callback->Failure(3, "Component ID is required");
+-      return true;
+-    }
+-
+-    CefRefPtr<CefComponentUpdater> updater =
+-        CefComponentUpdater::GetComponentUpdater();
+-    if (!updater) {
+-      callback->Failure(2, "Component updater not available");
+-      return true;
+-    }
+-
+-    // Request update directly via the updater with component ID.
+-    updater->Update(componentId, CEF_COMPONENT_UPDATE_PRIORITY_FOREGROUND,
+-                    new ComponentUpdateCallbackImpl(callback));
+-    return true;
+-  }
+-};
+-
+-}  // namespace
+-
+-void CreateMessageHandlers(test_runner::MessageHandlerSet& handlers) {
+-  handlers.insert(new Handler());
+-}
+-
+-}  // namespace client::component_test
+diff --git a/tests/cefclient/browser/component_test.h b/tests/cefclient/browser/component_test.h
+deleted file mode 100644
+index ec40fa9..0000000
+--- a/tests/cefclient/browser/component_test.h
++++ /dev/null
+@@ -1,17 +0,0 @@
+-// Copyright (c) 2026 The Chromium Embedded Framework Authors. All rights
+-// reserved. Use of this source code is governed by a BSD-style license that
+-// can be found in the LICENSE file.
+-
+-#ifndef CEF_TESTS_CEFCLIENT_BROWSER_COMPONENT_TEST_H_
+-#define CEF_TESTS_CEFCLIENT_BROWSER_COMPONENT_TEST_H_
+-#pragma once
+-
+-#include "tests/cefclient/browser/test_runner.h"
+-
+-namespace client::component_test {
+-
+-void CreateMessageHandlers(test_runner::MessageHandlerSet& handlers);
+-
+-}  // namespace client::component_test
+-
+-#endif  // CEF_TESTS_CEFCLIENT_BROWSER_COMPONENT_TEST_H_
+diff --git a/tests/cefclient/browser/media_router_test.cc b/tests/cefclient/browser/media_router_test.cc
+deleted file mode 100644
+index b40a6c9..0000000
+--- a/tests/cefclient/browser/media_router_test.cc
++++ /dev/null
+@@ -1,596 +0,0 @@
+-// Copyright (c) 2020 The Chromium Embedded Framework Authors. All rights
+-// reserved. Use of this source code is governed by a BSD-style license that
+-// can be found in the LICENSE file.
+-
+-#include "tests/cefclient/browser/media_router_test.h"
+-
+-#include <string>
+-#include <vector>
+-
+-#include "include/base/cef_logging.h"
+-#include "include/cef_media_router.h"
+-#include "include/cef_parser.h"
+-#include "tests/cefclient/browser/test_runner.h"
+-
+-namespace client::media_router_test {
+-
+-namespace {
+-
+-const char kTestUrlPath[] = "/media_router";
+-
+-// Application-specific error codes.
+-const int kMessageFormatError = 1;
+-const int kRequestFailedError = 2;
+-
+-// Message strings.
+-const char kNameKey[] = "name";
+-const char kNameValueSubscribe[] = "subscribe";
+-const char kNameValueCreateRoute[] = "createRoute";
+-const char kNameValueTerminateRoute[] = "terminateRoute";
+-const char kNameValueSendMessage[] = "sendMessage";
+-const char kSourceKey[] = "source_urn";
+-const char kSinkKey[] = "sink_id";
+-const char kRouteKey[] = "route_id";
+-const char kMessageKey[] = "message";
+-const char kSuccessKey[] = "success";
+-const char kPayloadKey[] = "payload";
+-
+-// Convert a dictionary value to a JSON string.
+-CefString GetJSON(CefRefPtr<CefDictionaryValue> dictionary) {
+-  CefRefPtr<CefValue> value = CefValue::Create();
+-  value->SetDictionary(dictionary);
+-  return CefWriteJSON(value, JSON_WRITER_DEFAULT);
+-}
+-
+-typedef CefMessageRouterBrowserSide::Callback CallbackType;
+-
+-void SendSuccess(CefRefPtr<CallbackType> callback,
+-                 CefRefPtr<CefDictionaryValue> result) {
+-  callback->Success(GetJSON(result));
+-}
+-
+-void SendFailure(CefRefPtr<CallbackType> callback,
+-                 int error_code,
+-                 const std::string& error_message) {
+-  callback->Failure(error_code, error_message);
+-}
+-
+-// Callback for CefMediaRouter::CreateRoute.
+-class MediaRouteCreateCallback : public CefMediaRouteCreateCallback {
+- public:
+-  explicit MediaRouteCreateCallback(CefRefPtr<CallbackType> create_callback)
+-      : create_callback_(create_callback) {}
+-
+-  MediaRouteCreateCallback(const MediaRouteCreateCallback&) = delete;
+-  MediaRouteCreateCallback& operator=(const MediaRouteCreateCallback&) = delete;
+-
+-  // CefMediaRouteCreateCallback method:
+-  void OnMediaRouteCreateFinished(RouteCreateResult result,
+-                                  const CefString& error,
+-                                  CefRefPtr<CefMediaRoute> route) override {
+-    CEF_REQUIRE_UI_THREAD();
+-    if (result == CEF_MRCR_OK) {
+-      CefRefPtr<CefDictionaryValue> dict = CefDictionaryValue::Create();
+-      dict->SetString(kRouteKey, route->GetId());
+-      SendSuccess(create_callback_, dict);
+-    } else {
+-      SendFailure(create_callback_, kRequestFailedError + result, error);
+-    }
+-    create_callback_ = nullptr;
+-  }
+-
+- private:
+-  CefRefPtr<CallbackType> create_callback_;
+-
+-  IMPLEMENT_REFCOUNTING(MediaRouteCreateCallback);
+-};
+-
+-// Observes MediaRouter events. Only accessed on the UI thread.
+-class MediaObserver : public CefMediaObserver {
+- public:
+-  typedef std::vector<CefRefPtr<CefMediaRoute>> MediaRouteVector;
+-  typedef std::vector<CefRefPtr<CefMediaSink>> MediaSinkVector;
+-
+-  MediaObserver(CefRefPtr<CefMediaRouter> media_router,
+-                CefRefPtr<CallbackType> subscription_callback)
+-      : media_router_(media_router),
+-        subscription_callback_(subscription_callback) {}
+-
+-  ~MediaObserver() override { ClearSinkInfoMap(); }
+-
+-  MediaObserver(const MediaObserver&) = delete;
+-  MediaObserver& operator=(const MediaObserver&) = delete;
+-
+-  bool CreateRoute(const std::string& source_urn,
+-                   const std::string& sink_id,
+-                   CefRefPtr<CallbackType> callback,
+-                   std::string& error) {
+-    CefRefPtr<CefMediaSource> source = GetSource(source_urn);
+-    if (!source) {
+-      error = "Invalid source: " + source_urn;
+-      return false;
+-    }
+-
+-    CefRefPtr<CefMediaSink> sink = GetSink(sink_id);
+-    if (!sink) {
+-      error = "Invalid sink: " + sink_id;
+-      return false;
+-    }
+-
+-    media_router_->CreateRoute(source, sink,
+-                               new MediaRouteCreateCallback(callback));
+-    return true;
+-  }
+-
+-  bool TerminateRoute(const std::string& route_id, std::string& error) {
+-    CefRefPtr<CefMediaRoute> route = GetRoute(route_id);
+-    if (!route) {
+-      error = "Invalid route: " + route_id;
+-      return false;
+-    }
+-
+-    route->Terminate();
+-    return true;
+-  }
+-
+-  bool SendRouteMessage(const std::string& route_id,
+-                        const std::string& message,
+-                        std::string& error) {
+-    CefRefPtr<CefMediaRoute> route = GetRoute(route_id);
+-    if (!route) {
+-      error = "Invalid route: " + route_id;
+-      return false;
+-    }
+-
+-    route->SendRouteMessage(message.c_str(), message.size());
+-    return true;
+-  }
+-
+- protected:
+-  class DeviceInfoCallback : public CefMediaSinkDeviceInfoCallback {
+-   public:
+-    // Callback to be executed when the device info is available.
+-    using CallbackType =
+-        base::OnceCallback<void(const std::string& sink_id,
+-                                const CefMediaSinkDeviceInfo& device_info)>;
+-
+-    DeviceInfoCallback(const std::string& sink_id, CallbackType callback)
+-        : sink_id_(sink_id), callback_(std::move(callback)) {}
+-
+-    DeviceInfoCallback(const DeviceInfoCallback&) = delete;
+-    DeviceInfoCallback& operator=(const DeviceInfoCallback&) = delete;
+-
+-    void OnMediaSinkDeviceInfo(
+-        const CefMediaSinkDeviceInfo& device_info) override {
+-      CEF_REQUIRE_UI_THREAD();
+-      std::move(callback_).Run(sink_id_, device_info);
+-    }
+-
+-   private:
+-    const std::string sink_id_;
+-    CallbackType callback_;
+-
+-    IMPLEMENT_REFCOUNTING(DeviceInfoCallback);
+-  };
+-
+-  // CefMediaObserver methods:
+-  void OnSinks(const MediaSinkVector& sinks) override {
+-    CEF_REQUIRE_UI_THREAD();
+-
+-    ClearSinkInfoMap();
+-
+-    // Reset pending sink state.
+-    pending_sink_callbacks_ = sinks.size();
+-    pending_sink_query_id_ = ++next_sink_query_id_;
+-
+-    if (sinks.empty()) {
+-      // No sinks, send the response immediately.
+-      SendSinksResponse();
+-      return;
+-    }
+-
+-    for (const auto& sink : sinks) {
+-      const std::string& sink_id = sink->GetId();
+-      SinkInfo* info = new SinkInfo;
+-      info->sink = sink;
+-      sink_info_map_.insert(std::make_pair(sink_id, info));
+-
+-      // Request the device info asynchronously. Send the response once all
+-      // callbacks have executed.
+-      auto callback = base::BindOnce(&MediaObserver::OnSinkDeviceInfo, this,
+-                                     pending_sink_query_id_);
+-      sink->GetDeviceInfo(new DeviceInfoCallback(sink_id, std::move(callback)));
+-    }
+-  }
+-
+-  void OnRoutes(const MediaRouteVector& routes) override {
+-    CEF_REQUIRE_UI_THREAD();
+-
+-    route_map_.clear();
+-
+-    CefRefPtr<CefDictionaryValue> payload = CefDictionaryValue::Create();
+-    CefRefPtr<CefListValue> routes_list = CefListValue::Create();
+-    routes_list->SetSize(routes.size());
+-
+-    size_t idx = 0;
+-    for (const auto& route : routes) {
+-      const std::string& route_id = route->GetId();
+-      route_map_.insert(std::make_pair(route_id, route));
+-
+-      CefRefPtr<CefDictionaryValue> route_dict = CefDictionaryValue::Create();
+-      route_dict->SetString("id", route_id);
+-      route_dict->SetString(kSourceKey, route->GetSource()->GetId());
+-      route_dict->SetString(kSinkKey, route->GetSink()->GetId());
+-      routes_list->SetDictionary(idx++, route_dict);
+-    }
+-
+-    payload->SetList("routes_list", routes_list);
+-    SendResponse("onRoutes", payload);
+-  }
+-
+-  void OnRouteStateChanged(CefRefPtr<CefMediaRoute> route,
+-                           ConnectionState state) override {
+-    CEF_REQUIRE_UI_THREAD();
+-
+-    CefRefPtr<CefDictionaryValue> payload = CefDictionaryValue::Create();
+-    payload->SetString(kRouteKey, route->GetId());
+-    payload->SetInt("connection_state", state);
+-    SendResponse("onRouteStateChanged", payload);
+-  }
+-
+-  void OnRouteMessageReceived(CefRefPtr<CefMediaRoute> route,
+-                              const void* message,
+-                              size_t message_size) override {
+-    CEF_REQUIRE_UI_THREAD();
+-
+-    std::string message_str(static_cast<const char*>(message), message_size);
+-
+-    CefRefPtr<CefDictionaryValue> payload = CefDictionaryValue::Create();
+-    payload->SetString(kRouteKey, route->GetId());
+-    payload->SetString(kMessageKey, message_str);
+-    SendResponse("onRouteMessageReceived", payload);
+-  }
+-
+- private:
+-  CefRefPtr<CefMediaSource> GetSource(const std::string& source_urn) {
+-    CefRefPtr<CefMediaSource> source = media_router_->GetSource(source_urn);
+-    if (!source) {
+-      return nullptr;
+-    }
+-    return source;
+-  }
+-
+-  CefRefPtr<CefMediaSink> GetSink(const std::string& sink_id) {
+-    SinkInfoMap::const_iterator it = sink_info_map_.find(sink_id);
+-    if (it != sink_info_map_.end()) {
+-      return it->second->sink;
+-    }
+-    return nullptr;
+-  }
+-
+-  void ClearSinkInfoMap() {
+-    for (const auto& [key, value] : sink_info_map_) {
+-      delete value;
+-    }
+-    sink_info_map_.clear();
+-  }
+-
+-  void OnSinkDeviceInfo(int sink_query_id,
+-                        const std::string& sink_id,
+-                        const CefMediaSinkDeviceInfo& device_info) {
+-    // Discard callbacks that arrive after a new call to OnSinks().
+-    if (sink_query_id != pending_sink_query_id_) {
+-      return;
+-    }
+-
+-    SinkInfoMap::const_iterator it = sink_info_map_.find(sink_id);
+-    if (it != sink_info_map_.end()) {
+-      it->second->device_info = device_info;
+-    }
+-
+-    // Send the response once we've received all expected callbacks.
+-    DCHECK_GT(pending_sink_callbacks_, 0U);
+-    if (--pending_sink_callbacks_ == 0U) {
+-      SendSinksResponse();
+-    }
+-  }
+-
+-  CefRefPtr<CefMediaRoute> GetRoute(const std::string& route_id) {
+-    RouteMap::const_iterator it = route_map_.find(route_id);
+-    if (it != route_map_.end()) {
+-      return it->second;
+-    }
+-    return nullptr;
+-  }
+-
+-  void SendResponse(const std::string& name,
+-                    CefRefPtr<CefDictionaryValue> payload) {
+-    CefRefPtr<CefDictionaryValue> result = CefDictionaryValue::Create();
+-    result->SetString(kNameKey, name);
+-    result->SetDictionary(kPayloadKey, payload);
+-    SendSuccess(subscription_callback_, result);
+-  }
+-
+-  void SendSinksResponse() {
+-    CefRefPtr<CefDictionaryValue> payload = CefDictionaryValue::Create();
+-    CefRefPtr<CefListValue> sinks_list = CefListValue::Create();
+-    sinks_list->SetSize(sink_info_map_.size());
+-
+-    size_t idx = 0;
+-    for (const auto& [sink_id, info] : sink_info_map_) {
+-      CefRefPtr<CefDictionaryValue> sink_dict = CefDictionaryValue::Create();
+-      sink_dict->SetString("id", sink_id);
+-      sink_dict->SetString("name", info->sink->GetName());
+-      sink_dict->SetInt("icon", info->sink->GetIconType());
+-      sink_dict->SetString("ip_address",
+-                           CefString(&info->device_info.ip_address));
+-      sink_dict->SetInt("port", info->device_info.port);
+-      sink_dict->SetString("model_name",
+-                           CefString(&info->device_info.model_name));
+-      sink_dict->SetString("type", info->sink->IsCastSink()   ? "cast"
+-                                   : info->sink->IsDialSink() ? "dial"
+-                                                              : "unknown");
+-      sinks_list->SetDictionary(idx++, sink_dict);
+-    }
+-
+-    payload->SetList("sinks_list", sinks_list);
+-    SendResponse("onSinks", payload);
+-  }
+-
+-  CefRefPtr<CefMediaRouter> media_router_;
+-  CefRefPtr<CallbackType> subscription_callback_;
+-
+-  struct SinkInfo {
+-    CefRefPtr<CefMediaSink> sink;
+-    CefMediaSinkDeviceInfo device_info;
+-  };
+-  typedef std::map<std::string, SinkInfo*> SinkInfoMap;
+-
+-  // Used to uniquely identify a call to OnSinks(), for the purpose of
+-  // associating OnMediaSinkDeviceInfo() callbacks.
+-  int next_sink_query_id_ = 0;
+-
+-  // State from the most recent call to OnSinks().
+-  SinkInfoMap sink_info_map_;
+-  int pending_sink_query_id_ = -1;
+-  size_t pending_sink_callbacks_ = 0U;
+-
+-  // State from the most recent call to OnRoutes().
+-  typedef std::map<std::string, CefRefPtr<CefMediaRoute>> RouteMap;
+-  RouteMap route_map_;
+-
+-  IMPLEMENT_REFCOUNTING(MediaObserver);
+-};
+-
+-// Handle messages in the browser process. Only accessed on the UI thread.
+-class Handler : public CefMessageRouterBrowserSide::Handler {
+- public:
+-  typedef std::vector<std::string> NameVector;
+-
+-  Handler() { CEF_REQUIRE_UI_THREAD(); }
+-
+-  ~Handler() override {
+-    for (const auto& [key, value] : subscription_state_map_) {
+-      delete value;
+-    }
+-  }
+-
+-  Handler(const Handler&) = delete;
+-  Handler& operator=(const Handler&) = delete;
+-
+-  // Called due to cefQuery execution in media_router.html.
+-  bool OnQuery(CefRefPtr<CefBrowser> browser,
+-               CefRefPtr<CefFrame> frame,
+-               int64_t query_id,
+-               const CefString& request,
+-               bool persistent,
+-               CefRefPtr<Callback> callback) override {
+-    CEF_REQUIRE_UI_THREAD();
+-
+-    // Only handle messages from the test URL.
+-    const std::string& url = frame->GetURL();
+-    if (!test_runner::IsTestURL(url, kTestUrlPath)) {
+-      return false;
+-    }
+-
+-    // Parse |request| as a JSON dictionary.
+-    CefRefPtr<CefDictionaryValue> request_dict = ParseJSON(request);
+-    if (!request_dict) {
+-      SendFailure(callback, kMessageFormatError, "Incorrect message format");
+-      return true;
+-    }
+-
+-    // Verify the "name" key.
+-    if (!VerifyKey(request_dict, kNameKey, VTYPE_STRING, callback)) {
+-      return true;
+-    }
+-
+-    const std::string& message_name = request_dict->GetString(kNameKey);
+-    if (message_name == kNameValueSubscribe) {
+-      // Subscribe to notifications from the media router.
+-
+-      if (!persistent) {
+-        SendFailure(callback, kMessageFormatError,
+-                    "Subscriptions must be persistent");
+-        return true;
+-      }
+-
+-      if (!CreateSubscription(browser, query_id, callback)) {
+-        SendFailure(callback, kRequestFailedError,
+-                    "Browser is already subscribed");
+-      }
+-      return true;
+-    }
+-
+-    // All other messages require a current subscription.
+-    CefRefPtr<MediaObserver> media_observer =
+-        GetMediaObserver(browser->GetIdentifier());
+-    if (!media_observer) {
+-      SendFailure(callback, kRequestFailedError,
+-                  "Browser is not currently subscribed");
+-    }
+-
+-    if (message_name == kNameValueCreateRoute) {
+-      // Create a new route.
+-
+-      // Verify the "source_urn" key.
+-      if (!VerifyKey(request_dict, kSourceKey, VTYPE_STRING, callback)) {
+-        return true;
+-      }
+-      // Verify the "sink_id" key.
+-      if (!VerifyKey(request_dict, kSinkKey, VTYPE_STRING, callback)) {
+-        return true;
+-      }
+-
+-      const std::string& source_urn = request_dict->GetString(kSourceKey);
+-      const std::string& sink_id = request_dict->GetString(kSinkKey);
+-
+-      // |callback| will be executed once the route is created.
+-      std::string error;
+-      if (!media_observer->CreateRoute(source_urn, sink_id, callback, error)) {
+-        SendFailure(callback, kRequestFailedError, error);
+-      }
+-      return true;
+-    } else if (message_name == kNameValueTerminateRoute) {
+-      // Terminate an existing route.
+-
+-      // Verify the "route" key.
+-      if (!VerifyKey(request_dict, kRouteKey, VTYPE_STRING, callback)) {
+-        return true;
+-      }
+-
+-      const std::string& route_id = request_dict->GetString(kRouteKey);
+-      std::string error;
+-      if (!media_observer->TerminateRoute(route_id, error)) {
+-        SendFailure(callback, kRequestFailedError, error);
+-      } else {
+-        SendSuccessACK(callback);
+-      }
+-      return true;
+-    } else if (message_name == kNameValueSendMessage) {
+-      // Send a route message.
+-
+-      // Verify the "route_id" key.
+-      if (!VerifyKey(request_dict, kRouteKey, VTYPE_STRING, callback)) {
+-        return true;
+-      }
+-      // Verify the "message" key.
+-      if (!VerifyKey(request_dict, kMessageKey, VTYPE_STRING, callback)) {
+-        return true;
+-      }
+-
+-      const std::string& route_id = request_dict->GetString(kRouteKey);
+-      const std::string& message = request_dict->GetString(kMessageKey);
+-      std::string error;
+-      if (!media_observer->SendRouteMessage(route_id, message, error)) {
+-        SendFailure(callback, kRequestFailedError, error);
+-      } else {
+-        SendSuccessACK(callback);
+-      }
+-      return true;
+-    }
+-
+-    return false;
+-  }
+-
+-  void OnQueryCanceled(CefRefPtr<CefBrowser> browser,
+-                       CefRefPtr<CefFrame> frame,
+-                       int64_t query_id) override {
+-    CEF_REQUIRE_UI_THREAD();
+-    RemoveSubscription(browser->GetIdentifier(), query_id);
+-  }
+-
+- private:
+-  static void SendSuccessACK(CefRefPtr<Callback> callback) {
+-    CefRefPtr<CefDictionaryValue> result = CefDictionaryValue::Create();
+-    result->SetBool(kSuccessKey, true);
+-    SendSuccess(callback, result);
+-  }
+-
+-  // Convert a JSON string to a dictionary value.
+-  static CefRefPtr<CefDictionaryValue> ParseJSON(const CefString& string) {
+-    CefRefPtr<CefValue> value = CefParseJSON(string, JSON_PARSER_RFC);
+-    if (value.get() && value->GetType() == VTYPE_DICTIONARY) {
+-      return value->GetDictionary();
+-    }
+-    return nullptr;
+-  }
+-
+-  // Verify that |key| exists in |dictionary| and has type |value_type|. Fails
+-  // |callback| and returns false on failure.
+-  static bool VerifyKey(CefRefPtr<CefDictionaryValue> dictionary,
+-                        const char* key,
+-                        cef_value_type_t value_type,
+-                        CefRefPtr<Callback> callback) {
+-    if (!dictionary->HasKey(key) || dictionary->GetType(key) != value_type) {
+-      SendFailure(
+-          callback, kMessageFormatError,
+-          "Missing or incorrectly formatted message key: " + std::string(key));
+-      return false;
+-    }
+-    return true;
+-  }
+-
+-  // Subscription state associated with a single browser.
+-  struct SubscriptionState {
+-    int64_t query_id;
+-    CefRefPtr<MediaObserver> observer;
+-    CefRefPtr<CefRegistration> registration;
+-  };
+-
+-  bool CreateSubscription(CefRefPtr<CefBrowser> browser,
+-                          int64_t query_id,
+-                          CefRefPtr<Callback> callback) {
+-    const int browser_id = browser->GetIdentifier();
+-    if (subscription_state_map_.contains(browser_id)) {
+-      // An subscription already exists for this browser.
+-      return false;
+-    }
+-
+-    CefRefPtr<CefMediaRouter> media_router =
+-        browser->GetHost()->GetRequestContext()->GetMediaRouter(nullptr);
+-
+-    SubscriptionState* state = new SubscriptionState();
+-    state->query_id = query_id;
+-    state->observer = new MediaObserver(media_router, callback);
+-    state->registration = media_router->AddObserver(state->observer);
+-    subscription_state_map_.insert(std::make_pair(browser_id, state));
+-
+-    // Trigger sink and route callbacks.
+-    media_router->NotifyCurrentSinks();
+-    media_router->NotifyCurrentRoutes();
+-
+-    return true;
+-  }
+-
+-  void RemoveSubscription(int browser_id, int64_t query_id) {
+-    SubscriptionStateMap::iterator it =
+-        subscription_state_map_.find(browser_id);
+-    if (it != subscription_state_map_.end() &&
+-        it->second->query_id == query_id) {
+-      delete it->second;
+-      subscription_state_map_.erase(it);
+-    }
+-  }
+-
+-  CefRefPtr<MediaObserver> GetMediaObserver(int browser_id) {
+-    SubscriptionStateMap::const_iterator it =
+-        subscription_state_map_.find(browser_id);
+-    if (it != subscription_state_map_.end()) {
+-      return it->second->observer;
+-    }
+-    return nullptr;
+-  }
+-
+-  // Map of browser ID to SubscriptionState object.
+-  typedef std::map<int, SubscriptionState*> SubscriptionStateMap;
+-  SubscriptionStateMap subscription_state_map_;
+-};
+-
+-}  // namespace
+-
+-void CreateMessageHandlers(test_runner::MessageHandlerSet& handlers) {
+-  handlers.insert(new Handler());
+-}
+-
+-}  // namespace client::media_router_test
+diff --git a/tests/cefclient/browser/media_router_test.h b/tests/cefclient/browser/media_router_test.h
+deleted file mode 100644
+index 925b16a..0000000
+--- a/tests/cefclient/browser/media_router_test.h
++++ /dev/null
+@@ -1,18 +0,0 @@
+-// Copyright (c) 2020 The Chromium Embedded Framework Authors. All rights
+-// reserved. Use of this source code is governed by a BSD-style license that
+-// can be found in the LICENSE file.
+-
+-#ifndef CEF_TESTS_CEFCLIENT_BROWSER_MEDIA_ROUTER_TEST_H_
+-#define CEF_TESTS_CEFCLIENT_BROWSER_MEDIA_ROUTER_TEST_H_
+-#pragma once
+-
+-#include "tests/cefclient/browser/test_runner.h"
+-
+-namespace client::media_router_test {
+-
+-// Create message handlers. Called from test_runner.cc.
+-void CreateMessageHandlers(test_runner::MessageHandlerSet& handlers);
+-
+-}  // namespace client::media_router_test
+-
+-#endif  // CEF_TESTS_CEFCLIENT_BROWSER_MEDIA_ROUTER_TEST_H_
+diff --git a/tests/cefclient/browser/resource.h b/tests/cefclient/browser/resource.h
+index 37c561d..6200891 100644
+--- a/tests/cefclient/browser/resource.h
++++ b/tests/cefclient/browser/resource.h
+@@ -46,7 +46,6 @@
+ #define IDC_STATIC -1
+ #define IDS_BINARY_TRANSFER_HTML 1000
+ #define IDS_BINDING_HTML 1001
+-#define IDS_COMPONENTS_HTML 1002
+ #define IDS_CONFIG_HTML 1003
+ #define IDS_DIALOGS_HTML 1004
+ #define IDS_DRAGGABLE_HTML 1005
+@@ -54,7 +53,6 @@
+ #define IDS_IPC_PERFORMANCE_HTML 1007
+ #define IDS_LOCALSTORAGE_HTML 1008
+ #define IDS_LOGO_PNG 1009
+-#define IDS_MEDIA_ROUTER_HTML 1010
+ #define IDS_MENU_ICON_1X_PNG 1011
+ #define IDS_MENU_ICON_2X_PNG 1012
+ #define IDS_OSRTEST_HTML 1013
+diff --git a/tests/cefclient/browser/resource_util_win_idmap.cc b/tests/cefclient/browser/resource_util_win_idmap.cc
+index f22ac4e..c48d8ec 100644
+--- a/tests/cefclient/browser/resource_util_win_idmap.cc
++++ b/tests/cefclient/browser/resource_util_win_idmap.cc
+@@ -15,7 +15,6 @@ int GetResourceId(const char* resource_name) {
+     int id;
+   } resource_map[] = {{"binary_transfer.html", IDS_BINARY_TRANSFER_HTML},
+                       {"binding.html", IDS_BINDING_HTML},
+-                      {"components.html", IDS_COMPONENTS_HTML},
+                       {"config.html", IDS_CONFIG_HTML},
+                       {"dialogs.html", IDS_DIALOGS_HTML},
+                       {"draggable.html", IDS_DRAGGABLE_HTML},
+@@ -23,7 +22,6 @@ int GetResourceId(const char* resource_name) {
+                       {"ipc_performance.html", IDS_IPC_PERFORMANCE_HTML},
+                       {"localstorage.html", IDS_LOCALSTORAGE_HTML},
+                       {"logo.png", IDS_LOGO_PNG},
+-                      {"media_router.html", IDS_MEDIA_ROUTER_HTML},
+                       {"menu_icon.1x.png", IDS_MENU_ICON_1X_PNG},
+                       {"menu_icon.2x.png", IDS_MENU_ICON_2X_PNG},
+                       {"osr_test.html", IDS_OSRTEST_HTML},
+diff --git a/tests/cefclient/browser/test_runner.cc b/tests/cefclient/browser/test_runner.cc
+index d882fff..0303fc9 100644
+--- a/tests/cefclient/browser/test_runner.cc
++++ b/tests/cefclient/browser/test_runner.cc
+@@ -21,12 +21,10 @@
+ #include "tests/cefclient/browser/base_client_handler.h"
+ #include "tests/cefclient/browser/binary_transfer_test.h"
+ #include "tests/cefclient/browser/binding_test.h"
+-#include "tests/cefclient/browser/component_test.h"
+ #include "tests/cefclient/browser/config_test.h"
+ #include "tests/cefclient/browser/dialog_test.h"
+ #include "tests/cefclient/browser/hang_test.h"
+ #include "tests/cefclient/browser/main_context.h"
+-#include "tests/cefclient/browser/media_router_test.h"
+ #include "tests/cefclient/browser/preferences_test.h"
+ #include "tests/cefclient/browser/resource.h"
+ #include "tests/cefclient/browser/response_filter_test.h"
+@@ -866,9 +864,6 @@ void CreateMessageHandlers(MessageHandlerSet& handlers) {
+   // Create the binding test handlers.
+   binding_test::CreateMessageHandlers(handlers);
+ 
+-  // Create the component test handlers.
+-  component_test::CreateMessageHandlers(handlers);
+-
+   // Create the config test handlers.
+   config_test::CreateMessageHandlers(handlers);
+ 
+@@ -878,9 +873,6 @@ void CreateMessageHandlers(MessageHandlerSet& handlers) {
+   // Create the hang test handlers.
+   hang_test::CreateMessageHandlers(handlers);
+ 
+-  // Create the media router test handlers.
+-  media_router_test::CreateMessageHandlers(handlers);
+-
+   // Create the preferences test handlers.
+   preferences_test::CreateMessageHandlers(handlers);
+ 
+diff --git a/tests/cefclient/resources/components.html b/tests/cefclient/resources/components.html
+deleted file mode 100644
+index 51b4946..0000000
+--- a/tests/cefclient/resources/components.html
++++ /dev/null
+@@ -1,259 +0,0 @@
+-<!DOCTYPE html>
+-<html>
+-<head>
+-  <meta charset="utf-8">
+-  <title>CEF Component Updater</title>
+-  <style>
+-    body {
+-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+-      margin: 20px;
+-      background: #f5f5f5;
+-      min-width: 500px;
+-    }
+-    h1 {
+-      color: #333;
+-      border-bottom: 1px solid #ddd;
+-      padding-bottom: 10px;
+-    }
+-    .section {
+-      background: white;
+-      border: 1px solid #ddd;
+-      border-radius: 4px;
+-      padding: 20px;
+-      margin-bottom: 20px;
+-    }
+-    .section h2 {
+-      margin-top: 0;
+-      color: #555;
+-    }
+-    .component-row {
+-      display: flex;
+-      align-items: center;
+-      margin-bottom: 15px;
+-      padding: 10px;
+-      background: #f9f9f9;
+-      border-radius: 4px;
+-    }
+-    .component-info {
+-      flex: 1;
+-    }
+-    .component-name {
+-      font-weight: bold;
+-      font-size: 14px;
+-    }
+-    .component-id {
+-      font-family: monospace;
+-      font-size: 12px;
+-      color: #666;
+-    }
+-    .component-version {
+-      font-size: 12px;
+-      color: #888;
+-      margin-top: 2px;
+-    }
+-    .component-status {
+-      font-size: 12px;
+-      color: #666;
+-      margin-top: 2px;
+-    }
+-    .component-status.status-up-to-date {
+-      color: #28a745;
+-    }
+-    .component-status.status-error {
+-      color: #dc3545;
+-    }
+-    .component-status.status-updating {
+-      color: #ffc107;
+-    }
+-    .update-btn {
+-      background: #0066cc;
+-      color: white;
+-      border: none;
+-      padding: 8px 16px;
+-      border-radius: 4px;
+-      cursor: pointer;
+-      font-size: 14px;
+-    }
+-    .update-btn:hover {
+-      background: #0052a3;
+-    }
+-    .update-btn:disabled {
+-      background: #ccc;
+-      cursor: not-allowed;
+-    }
+-    .update-btn.updating {
+-      background: #ffc107;
+-      color: #333;
+-    }
+-    .update-btn.success {
+-      background: #28a745;
+-    }
+-    .update-btn.error {
+-      background: #dc3545;
+-    }
+-    #status-message {
+-      padding: 10px;
+-      margin-bottom: 20px;
+-      border-radius: 4px;
+-      display: none;
+-    }
+-    #status-message.info {
+-      background: #d1ecf1;
+-      color: #0c5460;
+-      display: block;
+-    }
+-    #status-message.error {
+-      background: #f8d7da;
+-      color: #721c24;
+-      display: block;
+-    }
+-    #status-message.success {
+-      background: #d4edda;
+-      color: #155724;
+-      display: block;
+-    }
+-    .loading {
+-      text-align: center;
+-      padding: 40px;
+-      color: #666;
+-    }
+-    .no-components {
+-      text-align: center;
+-      padding: 40px;
+-      color: #999;
+-    }
+-    .refresh-btn {
+-      background: #6c757d;
+-      color: white;
+-      border: none;
+-      padding: 8px 16px;
+-      border-radius: 4px;
+-      cursor: pointer;
+-      font-size: 14px;
+-      margin-bottom: 15px;
+-    }
+-    .refresh-btn:hover {
+-      background: #5a6268;
+-    }
+-  </style>
+-</head>
+-<body>
+-  <h1>CEF Component Updater</h1>
+-  <div id="status-message"></div>
+-
+-  <div class="section">
+-    <h2>Registered Components</h2>
+-    <button class="refresh-btn" id="refresh-btn">Refresh List</button>
+-    <div id="components-container">
+-      <div class="loading">Loading components...</div>
+-    </div>
+-  </div>
+-
+-  <script>
+-    const container = document.getElementById('components-container');
+-
+-    function escapeHtml(text) {
+-      const div = document.createElement('div');
+-      div.textContent = text;
+-      return div.innerHTML;
+-    }
+-
+-    function showStatus(type, message) {
+-      const statusMessage = document.getElementById('status-message');
+-      statusMessage.className = type;
+-      statusMessage.textContent = message;
+-    }
+-
+-    function getStatusClass(status) {
+-      if (status === 'Up to date' || status === 'Updated') {
+-        return 'status-up-to-date';
+-      }
+-      if (status === 'Update error') {
+-        return 'status-error';
+-      }
+-      if (status.includes('...')) {
+-        return 'status-updating';
+-      }
+-      return '';
+-    }
+-
+-    function renderComponents(components) {
+-      if (!components?.length) {
+-        container.innerHTML = '<div class="no-components">No components registered</div>';
+-        return;
+-      }
+-
+-      container.innerHTML = components.map(comp => {
+-        const version = comp.version || 'Not installed';
+-        const name = comp.name || 'No name';
+-        const status = comp.status || 'Unknown';
+-        const statusClass = getStatusClass(status);
+-        return `
+-          <div class="component-row">
+-            <div class="component-info">
+-              <div class="component-name">${escapeHtml(name)}</div>
+-              <div class="component-id">${escapeHtml(comp.id)}</div>
+-              <div class="component-version">Version: ${escapeHtml(version)}</div>
+-              <div class="component-status ${statusClass}" id="status-${escapeHtml(comp.id)}">Status: ${escapeHtml(status)}</div>
+-            </div>
+-            <button class="update-btn" data-id="${escapeHtml(comp.id)}">Check for update</button>
+-          </div>`;
+-      }).join('');
+-    }
+-
+-    function updateComponent(componentId, button) {
+-      button.disabled = true;
+-      button.className = 'update-btn updating';
+-      button.textContent = 'Updating...';
+-
+-      window.cefQuery({
+-        request: JSON.stringify({ action: 'updateComponent', componentId }),
+-        onSuccess: (response) => {
+-          const result = JSON.parse(response);
+-          const id = result.componentId;
+-          if (result.error === 0) {
+-            button.className = 'update-btn success';
+-            button.textContent = 'Updated!';
+-            showStatus('success', `Component ${id} updated successfully`);
+-            setTimeout(loadComponents, 1500);
+-          } else {
+-            button.className = 'update-btn error';
+-            button.textContent = `Error: ${result.errorName}`;
+-            showStatus('error', `Update failed for ${id}: ${result.errorName}`);
+-          }
+-        },
+-        onFailure: (errorCode, errorMessage) => {
+-          button.className = 'update-btn error';
+-          button.textContent = 'Failed';
+-          button.disabled = false;
+-          showStatus('error', `Update request failed: ${errorMessage}`);
+-        }
+-      });
+-    }
+-
+-    function loadComponents() {
+-      container.innerHTML = '<div class="loading">Loading components...</div>';
+-
+-      window.cefQuery({
+-        request: JSON.stringify({ action: 'getComponents' }),
+-        onSuccess: (response) => renderComponents(JSON.parse(response)),
+-        onFailure: (errorCode, errorMessage) => {
+-          container.innerHTML = `<div class="no-components">Failed to load components: ${errorMessage}</div>`;
+-          showStatus('error', `Failed to load components: ${errorMessage}`);
+-        }
+-      });
+-    }
+-
+-    // Event listeners
+-    container.addEventListener('click', (e) => {
+-      if (e.target.classList.contains('update-btn')) {
+-        updateComponent(e.target.dataset.id, e.target);
+-      }
+-    });
+-
+-    document.getElementById('refresh-btn').addEventListener('click', loadComponents);
+-
+-    loadComponents();
+-  </script>
+-</body>
+-</html>
+diff --git a/tests/cefclient/resources/media_router.html b/tests/cefclient/resources/media_router.html
+deleted file mode 100644
+index 0e874ff..0000000
+--- a/tests/cefclient/resources/media_router.html
++++ /dev/null
+@@ -1,592 +0,0 @@
+-<html>
+-<head>
+-<style>
+-body {
+-  font-family: Verdana, Arial;
+-  font-size: 12px;
+-}
+-
+-/* Give the same font styling to form elements. */
+-input, select, textarea, button {
+-  font-family: inherit;
+-  font-size: inherit;
+-}
+-
+-.content {
+-  display: flex;
+-  flex-direction: column;
+-  width: 100%;
+-  height: 100%;
+-}
+-
+-.description {
+-  padding-bottom: 5px;
+-}
+-
+-.description .title {
+-  font-size: 120%;
+-  font-weight: bold;
+-}
+-
+-.route_controls {
+-  flex: 0;
+-  align-self: center;
+-  text-align: right;
+-  padding-bottom: 5px;
+-}
+-
+-.route_controls .label {
+-  display: inline-block;
+-  vertical-align: top;
+-  font-weight: bold;
+-}
+-
+-.route_controls .control {
+-  width: 500px;
+-}
+-
+-.messages {
+-  flex: 1;
+-  min-height: 100px;
+-  border: 1px solid gray;
+-  overflow: auto;
+-}
+-
+-.messages .message {
+-  padding: 3px;
+-  border-bottom: 1px solid #cccbca;
+-}
+-
+-.messages .message .timestamp {
+-  font-size: 90%;
+-  font-style: italic;
+-}
+-
+-.messages .status {
+-  background-color: #d6d6d6;  /* light gray */
+-}
+-
+-.messages .sent {
+-  background-color: #c5e8fc;  /* light blue */
+-}
+-
+-.messages .recv {
+-  background-color: #fcf4e3;  /* light yellow */
+-}
+-
+-.message_controls {
+-  flex: 0;
+-  text-align: right;
+-  padding-top: 5px;
+-}
+-
+-.message_controls textarea {
+-  width: 100%;
+-  height: 10em;
+-}
+-</style>
+-<script language="JavaScript">
+-// Application state.
+-var demoMode = false;
+-var currentSubscriptionId = null;
+-var currentRouteId = null;
+-
+-// List of currently supported source protocols.
+-var allowedSourceProtocols = ['cast', 'dial'];
+-
+-// Values from cef_media_route_connection_state_t.
+-var CEF_MRCS_UNKNOWN = 0;
+-var CEF_MRCS_CONNECTING = 1;
+-var CEF_MRCS_CONNECTED = 2;
+-var CEF_MRCS_CLOSED = 3;
+-var CEF_MRCS_TERMINATED = 4;
+-
+-function getStateLabel(state) {
+-  switch (state) {
+-    case CEF_MRCS_CONNECTING: return "CONNECTING";
+-    case CEF_MRCS_CONNECTED: return "CONNECTED";
+-    case CEF_MRCS_CLOSED: return "CLOSED";
+-    case CEF_MRCS_TERMINATED: return "TERMINATED";
+-    default: break;
+-  }
+-  return "UNKNOWN";
+-}
+-
+-// Values from cef_media_sink_icon_type_t.
+-var CEF_MSIT_CAST = 0;
+-var CEF_MSIT_CAST_AUDIO_GROUP = 1;
+-var CEF_MSIT_CAST_AUDIO = 2;
+-var CEF_MSIT_MEETING = 3;
+-var CEF_MSIT_HANGOUT = 4;
+-var CEF_MSIT_EDUCATION = 5;
+-var CEF_MSIT_WIRED_DISPLAY = 6;
+-var CEF_MSIT_GENERIC = 7;
+-
+-function getIconTypeLabel(type) {
+-  switch (type) {
+-    case CEF_MSIT_CAST: return "CAST";
+-    case CEF_MSIT_CAST_AUDIO_GROUP: return "CAST_AUDIO_GROUP";
+-    case CEF_MSIT_CAST_AUDIO: return "CAST_AUDIO";
+-    case CEF_MSIT_MEETING: return "MEETING";
+-    case CEF_MSIT_HANGOUT: return "HANGOUT";
+-    case CEF_MSIT_EDUCATION: return "EDUCATION";
+-    case CEF_MSIT_WIRED_DISPLAY: return "WIRED_DISPLAY";
+-    case CEF_MSIT_GENERIC: return "GENERIC";
+-    default: break;
+-  }
+-  return "UNKNOWN";
+-}
+-
+-
+-///
+-// Manage show/hide of default text for form elements.
+-///
+-
+-// Default messages that are shown until the user focuses on the input field.
+-var defaultSourceText = 'Enter URN here and click "Create Route"';
+-var defaultMessageText = 'Enter message contents here and click "Send Message"';
+-
+-function getDefaultText(control) {
+-  if (control === 'source')
+-    return defaultSourceText;
+-  if (control === 'message')
+-    return defaultMessageText;
+-  return null;
+-}
+-
+-function hideDefaultText(control) {
+-  var element = document.getElementById(control);
+-  var defaultText = getDefaultText(control);
+-  if (element.value === defaultText)
+-    element.value = '';
+-}
+-
+-function showDefaultText(control) {
+-  var element = document.getElementById(control);
+-  var defaultText = getDefaultText(control);
+-  if (element.value === '')
+-    element.value = defaultText;
+-}
+-
+-function initDefaultText() {
+-  showDefaultText('source');
+-  showDefaultText('message');
+-}
+-
+-
+-///
+-// Retrieve current form values. Return null if validation fails.
+-///
+-
+-function getCurrentSource() {
+-  var sourceInput = document.getElementById('source');
+-  var value = sourceInput.value;
+-  if (value === defaultSourceText || value.length === 0 || value.indexOf(':') < 0) {
+-    return null;
+-  }
+-
+-  // Validate the URN value.
+-  try {
+-    var url = new URL(value);
+-    if ((url.hostname.length === 0 && url.pathname.length === 0) ||
+-        !allowedSourceProtocols.includes(url.protocol.slice(0, -1))) {
+-      return null;
+-    }
+-  } catch (e) {
+-    return null;
+-  }
+-
+-  return value;
+-}
+-
+-function getCurrentSink() {
+-  var sinksSelect = document.getElementById('sink');
+-  if (sinksSelect.options.length === 0)
+-    return null;
+-  return sinksSelect.value;
+-}
+-
+-function getCurrentMessage() {
+-  var messageInput = document.getElementById('message');
+-  if (messageInput.value === defaultMessageText || messageInput.value.length === 0)
+-    return null;
+-  return messageInput.value;
+-}
+-
+-
+-///
+-// Set disabled state of form elements.
+-///
+-
+-function updateControls() {
+-  document.getElementById('source').disabled = hasRoute();
+-  document.getElementById('sink').disabled = hasRoute();
+-  document.getElementById('create_route').disabled =
+-      hasRoute() || getCurrentSource() === null || getCurrentSink() === null;
+-  document.getElementById('terminate_route').disabled = !hasRoute();
+-  document.getElementById('message').disabled = !hasRoute();
+-  document.getElementById('send_message').disabled = !hasRoute() || getCurrentMessage() === null;
+-}
+-
+-
+-///
+-// Manage the media sinks list.
+-///
+-
+-/*
+-Expected format for |sinks| is:
+-  [
+-    {
+-      name: string,
+-      type: string ('cast' or 'dial'),
+-      id: string,
+-      icon: int
+-    }, ...
+-  ]
+-*/
+-function updateSinks(sinks) {
+-  var sinksSelect = document.getElementById('sink');
+-
+-  // Currently selected value.
+-  var selectedValue = sinksSelect.options.length === 0 ? null : sinksSelect.value;
+-
+-  // Build a list of old (existing) values.
+-  var oldValues = [];
+-  for (var i = 0; i < sinksSelect.options.length; ++i) {
+-    oldValues.push(sinksSelect.options[i].value);
+-  }
+-
+-  // Build a list of new (possibly new or existing) values.
+-  var newValues = [];
+-  for(var i = 0; i < sinks.length; i++) {
+-    newValues.push(sinks[i].id);
+-  }
+-
+-  // Remove old values that no longer exist.
+-  for (var i = sinksSelect.options.length - 1; i >= 0; --i) {
+-    if (!newValues.includes(sinksSelect.options[i].value)) {
+-      sinksSelect.remove(i);
+-    }
+-  }
+-
+-  // Add new values that don't already exist.
+-  for(var i = 0; i < sinks.length; i++) {
+-    var sink = sinks[i];
+-    if (oldValues.includes(sink.id))
+-      continue;
+-    var opt = document.createElement('option');
+-    opt.innerHTML = sink.name + ' (' + sink.model_name + ', ' + sink.type + ', ' +
+-                    getIconTypeLabel(sink.icon) + ', ' + sink.ip_address + ':' + sink.port + ')';
+-    opt.value = sink.id;
+-    sinksSelect.appendChild(opt);
+-  }
+-
+-  if (sinksSelect.options.length === 0) {
+-    selectedValue = null;
+-  } else if (!newValues.includes(selectedValue)) {
+-    // The previously selected value no longer exists.
+-    // Select the first value in the new list.
+-    selectedValue = sinksSelect.options[0].value;
+-    sinksSelect.value = selectedValue;
+-  }
+-
+-  updateControls();
+-
+-  return selectedValue;
+-}
+-
+-
+-///
+-// Manage the current media route.
+-///
+-
+-function hasRoute() {
+-  return currentRouteId !== null;
+-}
+-
+-function createRoute() {
+-  console.assert(!hasRoute());
+-  var source = getCurrentSource();
+-  console.assert(source !== null);
+-  var sink = getCurrentSink();
+-  console.assert(sink !== null);
+-
+-  if (demoMode) {
+-    onRouteCreated('demo-route-id');
+-    return;
+-  }
+-
+-  sendCefQuery(
+-    {name: 'createRoute', source_urn: source, sink_id: sink},
+-    (message) => onRouteCreated(JSON.parse(message).route_id)
+-  );
+-}
+-
+-function onRouteCreated(route_id) {
+-  currentRouteId = route_id;
+-  showStatusMessage('Route ' + route_id + '\ncreated');
+-  updateControls();
+-}
+-
+-function terminateRoute() {
+-  console.assert(hasRoute());
+-  var source = getCurrentSource();
+-  console.assert(source !== null);
+-  var sink = getCurrentSink();
+-  console.assert(sink !== null);
+-
+-  if (demoMode) {
+-    onRouteTerminated();
+-    return;
+-  }
+-
+-  sendCefQuery(
+-    {name: 'terminateRoute', route_id: currentRouteId},
+-    (unused) => {}
+-  );
+-}
+-
+-function onRouteTerminated() {
+-  showStatusMessage('Route ' + currentRouteId + '\nterminated');
+-  currentRouteId = null;
+-  updateControls();
+-}
+-
+-
+-///
+-// Manage messages.
+-///
+-
+-function sendMessage() {
+-  console.assert(hasRoute());
+-  var message = getCurrentMessage();
+-  console.assert(message !== null);
+-
+-  if (demoMode) {
+-    showSentMessage(message);
+-    setTimeout(function(){ if (hasRoute()) { recvMessage('Demo ACK for: ' + message); } }, 1000);
+-    return;
+-  }
+-
+-  sendCefQuery(
+-    {name: 'sendMessage', route_id: currentRouteId, message: message},
+-    (unused) => showSentMessage(message)
+-  );
+-}
+-
+-function recvMessage(message) {
+-  console.assert(hasRoute());
+-  console.assert(message !== undefined && message !== null && message.length > 0);
+-  showRecvMessage(message);
+-}
+-
+-function showStatusMessage(message) {
+-  showMessage('status', message);
+-}
+-
+-function showSentMessage(message) {
+-  showMessage('sent', message);
+-}
+-
+-function showRecvMessage(message) {
+-  showMessage('recv', message);
+-}
+-
+-function showMessage(type, message) {
+-  if (!['status', 'sent', 'recv'].includes(type)) {
+-    console.warn('Invalid message type: ' + type);
+-    return;
+-  }
+-
+-  if (message[0] === '{') {
+-    try {
+-      // Pretty print JSON strings.
+-      message = JSON.stringify(JSON.parse(message), null, 2);
+-    } catch(e) {}
+-  }
+-
+-  var messagesDiv = document.getElementById('messages');
+-
+-  var newDiv = document.createElement("div");
+-  newDiv.innerHTML =
+-      '<span class="timestamp">' + (new Date().toLocaleString()) +
+-      ' (' + type.toUpperCase() + ')</span><br/>';
+-  // Escape any HTML tags or entities in |message|.
+-  var pre = document.createElement('pre');
+-  pre.appendChild(document.createTextNode(message));
+-  newDiv.appendChild(pre);
+-  newDiv.className = 'message ' + type;
+-
+-  messagesDiv.appendChild(newDiv);
+-
+-  // Always scroll to bottom.
+-  messagesDiv.scrollTop = messagesDiv.scrollHeight;
+-}
+-
+-
+-///
+-// Manage communication with native code in media_router_test.cc.
+-///
+-
+-function onCefError(code, message) {
+-  showStatusMessage('ERROR: ' + message + ' (' + code + ')');
+-}
+-
+-function sendCefQuery(payload, onSuccess, onFailure=onCefError, persistent=false) {
+-  // Results in a call to the OnQuery method in media_router_test.cc
+-  return window.cefQuery({
+-    request: JSON.stringify(payload),
+-    onSuccess: onSuccess,
+-    onFailure: onFailure,
+-    persistent: persistent
+-  });
+-}
+-
+-/*
+-Expected format for |message| is:
+-  {
+-    name: string,
+-    payload: dictionary
+-  }
+-*/
+-function onCefSubscriptionMessage(message) {
+-  if (message.name === 'onSinks') {
+-    // List of sinks.
+-    updateSinks(message.payload.sinks_list);
+-  } else if (message.name === 'onRouteStateChanged') {
+-    // Route status changed.
+-    if (message.payload.route_id === currentRouteId) {
+-      var connection_state = message.payload.connection_state;
+-      showStatusMessage('Route ' + currentRouteId +
+-                        '\nconnection state ' + getStateLabel(connection_state) +
+-                        ' (' + connection_state + ')');
+-      if ([CEF_MRCS_CLOSED, CEF_MRCS_TERMINATED].includes(connection_state)) {
+-        onRouteTerminated();
+-      }
+-    }
+-  } else if (message.name === 'onRouteMessageReceived') {
+-    // Route message received.
+-    if (message.payload.route_id === currentRouteId) {
+-      recvMessage(message.payload.message);
+-    }
+-  }
+-}
+-
+-// Subscribe to ongoing message notifications from the native code.
+-function startCefSubscription() {
+-  currentSubscriptionId = sendCefQuery(
+-    {name: 'subscribe'},
+-    (message) => onCefSubscriptionMessage(JSON.parse(message)),
+-    (code, message) => {
+-      onCefError(code, message);
+-      currentSubscriptionId = null;
+-    },
+-    true
+-  );
+-}
+-
+-function stopCefSubscription() {
+-  if (currentSubscriptionId !== null) {
+-    // Results in a call to the OnQueryCanceled method in media_router_test.cc
+-    window.cefQueryCancel(currentSubscriptionId);
+-  }
+-}
+-
+-
+-///
+-// Example app load/unload.
+-///
+-
+-function initDemoMode() {
+-  demoMode = true;
+-
+-  var sinks = [
+-    {
+-      name: 'Sink 1',
+-      type: 'cast',
+-      id: 'sink1',
+-      icon: CEF_MSIT_CAST
+-    },
+-    {
+-      name: 'Sink 2',
+-      type: 'dial',
+-      id: 'sink2',
+-      icon: CEF_MSIT_GENERIC
+-    }
+-  ];
+-  updateSinks(sinks);
+-
+-  showStatusMessage('Running in Demo mode.');
+-  showSentMessage('Demo sent message.');
+-  showRecvMessage('Demo recv message.');
+-}
+-
+-function onLoad() {
+-  initDefaultText();
+-
+-  if (window.cefQuery === undefined) {
+-    // Initialize demo mode when running outside of CEF.
+-    // This supports development and testing of the HTML/JS behavior outside
+-    // of a cefclient build.
+-    initDemoMode();
+-    return;
+-  }
+-
+-  startCefSubscription()
+-}
+-
+-function onUnload() {
+-  if (demoMode)
+-    return;
+-
+-  if (hasRoute())
+-    terminateRoute();
+-  stopCefSubscription();
+-}
+-</script>
+-<title>Media Router Example</title>
+-</head>
+-<body bgcolor="white" onLoad="onLoad()" onUnload="onUnload()">
+-<div class="content">
+-  <div class="description">
+-    <span class="title">Media Router Example</span>
+-    <p>
+-      <b>Overview:</b>
+-      Chromium supports communication with devices on the local network via the
+-      <a href="https://blog.oakbits.com/google-cast-protocol-overview.html" target="_blank">Cast</a> and
+-      <a href="http://www.dial-multiscreen.org/" target="_blank">DIAL</a> protocols.
+-      CEF exposes this functionality via the CefMediaRouter interface which is demonstrated by this test.
+-      Test code is implemented in resources/media_router.html and browser/media_router_test.cc.
+-    </p>
+-    <p>
+-      <b>Usage:</b>
+-      Devices available on your local network will be discovered automatically and populated in the "Sink" list.
+-      Enter a URN for "Source", select an available device from the "Sink" list, and click the "Create Route" button.
+-      Cast URNs take the form "cast:<i>&lt;appId&gt;</i>?clientId=<i>&lt;clientId&gt;</i>" and DIAL URNs take the form "dial:<i>&lt;appId&gt;</i>",
+-      where <i>&lt;appId&gt;</i> is the <a href="https://developers.google.com/cast/docs/registration" target="_blank">registered application ID</a>
+-      and <i>&lt;clientId&gt;</i> is an arbitrary numeric identifier.
+-      Status information and messages will be displayed in the center of the screen.
+-      After creating a route you can send messages to the receiver app using the textarea at the bottom of the screen.
+-      Messages are usually in JSON format with a example of Cast communication to be found
+-      <a href="https://github.com/chromiumembedded/cef/issues/2900#issuecomment-1465022620" target="_blank">here</a>.
+-    </p>
+-  </div>
+-  <div class="route_controls">
+-    <span class="label">Source:</span>
+-    <input type="text" id="source" class="control" onInput="updateControls()" onFocus="hideDefaultText('source')" onBlur="showDefaultText('source')"/>
+-    <br/>
+-    <span class="label">Sink:</span>
+-    <select id="sink" size="3" class="control"></select>
+-    <br/>
+-    <input type="button" id="create_route" onclick="createRoute()" value="Create Route" disabled/>
+-    <input type="button" id="terminate_route" onclick="terminateRoute()" value="Terminate Route" disabled/>
+-  </div>
+-  <div id="messages" class="messages">
+-  </div>
+-  <div class="message_controls">
+-    <textarea id="message" onInput="updateControls()" onFocus="hideDefaultText('message')" onBlur="showDefaultText('message')" disabled></textarea>
+-    <br/><input type="button" id="send_message" onclick="sendMessage()" value="Send Message" disabled/>
+-  </div>
+-</div>
+-</body>
+-</html>
+diff --git a/tests/cefclient/resources/other_tests.html b/tests/cefclient/resources/other_tests.html
+index 2b311ba..97a6462 100644
+--- a/tests/cefclient/resources/other_tests.html
++++ b/tests/cefclient/resources/other_tests.html
+@@ -25,7 +25,6 @@
+ <li><a href="performance2">JavaScript Performance (2) Tests</a></li>
+ <li><a href="window">JavaScript Window Manipulation</a></li>
+ <li><a href="localstorage">Local Storage</a></li>
+-<li><a href="media_router">Media Router (Cast/DIAL)</a></li>
+ <li><a href="pdf.pdf">PDF Viewer direct</a></li>
+ <li><a href="pdf">PDF Viewer iframe</a></li>
+ <li><a href="preferences">Preferences</a></li>
+diff --git a/tests/cefclient/win/cefclient.rc b/tests/cefclient/win/cefclient.rc
+index 476e5c6..2d0163a 100644
+--- a/tests/cefclient/win/cefclient.rc
++++ b/tests/cefclient/win/cefclient.rc
+@@ -31,7 +31,6 @@ LANGUAGE LANG_ENGLISH, SUBLANG_ENGLISH_US
+ 
+ IDS_BINARY_TRANSFER_HTML BINARY "tests\\cefclient\\resources\\binary_transfer.html"
+ IDS_BINDING_HTML BINARY "tests\\cefclient\\resources\\binding.html"
+-IDS_COMPONENTS_HTML BINARY "tests\\cefclient\\resources\\components.html"
+ IDS_CONFIG_HTML BINARY "tests\\cefclient\\resources\\config.html"
+ IDS_DIALOGS_HTML BINARY "tests\\cefclient\\resources\\dialogs.html"
+ IDS_DRAGGABLE_HTML BINARY "tests\\cefclient\\resources\\draggable.html"
+@@ -39,7 +38,6 @@ IDS_HANG_HTML BINARY "tests\\cefclient\\resources\\hang.html"
+ IDS_IPC_PERFORMANCE_HTML BINARY "tests\\cefclient\\resources\\ipc_performance.html"
+ IDS_LOCALSTORAGE_HTML BINARY "tests\\cefclient\\resources\\localstorage.html"
+ IDS_LOGO_PNG BINARY "tests\\cefclient\\resources\\logo.png"
+-IDS_MEDIA_ROUTER_HTML BINARY "tests\\cefclient\\resources\\media_router.html"
+ IDS_MENU_ICON_1X_PNG BINARY "tests\\cefclient\\resources\\menu_icon.1x.png"
+ IDS_MENU_ICON_2X_PNG BINARY "tests\\cefclient\\resources\\menu_icon.2x.png"
+ IDS_OSRTEST_HTML BINARY "tests\\shared\\resources\\osr_test.html"

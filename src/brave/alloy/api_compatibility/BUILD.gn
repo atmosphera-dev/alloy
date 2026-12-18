@@ -25,7 +25,10 @@ source_set("test_main") {
 }
 
 test("alloy_api_compatibility_unittests") {
-  sources = [ "api_compatibility_unittest.cc" ]
+  sources = [
+    "api_compatibility_unittest.cc",
+    "runtime_style_unittest.cc",
+  ]
   deps = [
     ":test_main",
     "//base/test:test_support",

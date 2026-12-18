@@ -39,13 +39,17 @@ source_set("browser_context") {
 test("alloy_app_network_unittests") {
   sources = [ "app_network_unittest.cc" ]
   deps = [
-    ":app_network",
+    ":browser_context",
     "//base/test:run_all_unittests",
     "//base/test:test_support",
     "//components/download/public/common:public",
+    "//components/keyed_service/content",
     "//components/keyed_service/core",
+    "//content/public/browser",
+    "//content/test:test_support",
     "//mojo/core/embedder",
     "//services/network:test_support",
+    "//services/network/public/mojom",
     "//testing/gtest",
   ]
 }

@@ -1,10 +1,20 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/app_network/app_download.h"
+#include "brave/alloy/app_network/app_network_context.h"
 #include "brave/alloy/app_network/app_request.h"
 
+#include <algorithm>
+#include <string_view>
 #include <utility>
+#include <vector>
 
+#include "base/check.h"
+#include "base/files/file_path.h"
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
+#include "base/memory/raw_ptr.h"
+#include "base/process/process.h"
 #include "base/test/bind.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_future.h"
@@ -14,7 +24,16 @@
 #include "components/download/public/common/download_save_info.h"
 #include "components/download/public/common/download_url_parameters.h"
 #include "components/download/public/common/download_utils.h"
+#include "components/keyed_service/content/browser_context_dependency_manager.h"
+#include "components/keyed_service/core/keyed_service_base_factory.h"
 #include "components/keyed_service/core/keyed_service_shutdown_notifier.h"
+#include "content/public/browser/network_service_util.h"
+#include "content/public/test/browser_task_environment.h"
+#include "content/public/test/test_browser_context.h"
+#include "content/public/test/test_content_browser_client.h"
+#include "content/public/test/test_content_client_initializer.h"
+#include "content/public/test/test_utils.h"
+#include "content/public/test/url_loader_interceptor.h"
 #include "mojo/core/embedder/embedder.h"
 #include "net/base/alloy_traffic_class.h"
 #include "net/base/net_errors.h"
@@ -22,6 +41,7 @@
 #include "net/url_request/redirect_info.h"
 #include "services/network/public/cpp/url_loader_completion_status.h"
 #include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
+#include "services/network/public/mojom/network_context.mojom.h"
 #include "services/network/public/mojom/url_response_head.mojom.h"
 #include "services/network/test/test_url_loader_factory.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -31,6 +51,95 @@ namespace alloy {
 namespace {
 
 using Purpose = AlloyAppRequestPurpose;
+
+class AppNetworkTestBrowserClient : public content::TestContentBrowserClient {
+ public:
+  bool ConfigureNetworkContextParams(
+      content::BrowserContext* context,
+      bool in_memory,
+      const base::FilePath& partition,
+      network::mojom::NetworkContextParams* params,
+      cert_verifier::mojom::CertVerifierCreationParams* verifier) override {
+    const bool configured =
+        TestContentBrowserClient::ConfigureNetworkContextParams(
+            context, in_memory, partition, params, verifier);
+    params->alloy_guard_log_path =
+        context->GetPath().AppendASCII("app-network-guard.log");
+    return configured;
+  }
+};
+
+bool IsAppRequestShutdownFactory(const DependencyNode* node) {
+  const auto* factory = static_cast<const KeyedServiceBaseFactory*>(node);
+  return std::string_view(factory->name()) == "AlloyAppRequestShutdown";
+}
+
+bool ServeAppAsset(const GURL& url,
+                   content::URLLoaderInterceptor::RequestParams* params) {
+  if (params->url_request.url != url)
+    return false;
+  content::URLLoaderInterceptor::WriteResponse(
+      "HTTP/1.1 200 OK\nContent-Type: text/plain\n\n", "asset",
+      params->client.get());
+  return true;
+}
+
+void RequestAfterFactoryRegistrationIsFrozen() {
+  mojo::core::Init();
+  content::BrowserTaskEnvironment tasks;
+  content::TestContentClientInitializer content_client;
+  AppNetworkTestBrowserClient browser_client;
+  content::ScopedContentBrowserClientSetting browser_client_setting(
+      &browser_client);
+  content::ForceInProcessNetworkService();
+
+  auto* manager = BrowserContextDependencyManager::GetInstance();
+  EnsureAppRequestShutdownNotifierFactoryBuilt();
+  std::vector<raw_ptr<DependencyNode, VectorExperimental>> factories;
+  ASSERT_TRUE(manager->GetDependencyGraphForTesting().GetConstructionOrder(
+      &factories));
+  const bool registered_before_freeze =
+      std::ranges::any_of(factories, IsAppRequestShutdownFactory);
+  manager->DisallowKeyedServiceFactoryRegistration(
+      "EnsureAppRequestShutdownNotifierFactoryBuilt()");
+
+  const GURL url("https://app-network.test/asset");
+  content::URLLoaderInterceptor interceptor(
+      base::BindRepeating(&ServeAppAsset, url));
+  content::TestBrowserContext context;
+  manager->MarkBrowserContextLive(&context);
+  manager->CreateBrowserContextServicesForTest(&context);
+  base::ScopedClosureRunner shutdown(base::BindOnce(
+      &BrowserContextDependencyManager::DestroyBrowserContextServices,
+      base::Unretained(manager), base::Unretained(&context)));
+
+  AppRequest::Options options;
+  options.url = url;
+  base::test::TestFuture<AppRequest::Result> done;
+  auto request = StartAppRequest(context, Purpose::kEmbedderAsset,
+                                 std::move(options), {}, done.GetCallback());
+  ASSERT_TRUE(request);
+  const auto& result = done.Get();
+  ASSERT_EQ(net::OK, result.net_error);
+  ASSERT_EQ(url, result.final_url);
+  // Exercise the request path above, then verify the registration order even
+  // when the manager's DCHECK is compiled out.
+  CHECK(registered_before_freeze)
+      << "App request shutdown factory was missing before the "
+         "registration freeze";
+}
+
+TEST(AppNetworkContextDeathTest,
+     StartsRequestAfterFactoryRegistrationIsFrozen) {
+  // The dependency manager's registration freeze is process-wide.
+  ASSERT_EXIT(
+      {
+        RequestAfterFactoryRegistrationIsFrozen();
+        base::Process::TerminateCurrentProcessImmediately(
+            testing::Test::HasFailure() ? 1 : 0);
+      },
+      testing::ExitedWithCode(0), "");
+}
 
 class AppRequestTest : public testing::Test {
  protected:

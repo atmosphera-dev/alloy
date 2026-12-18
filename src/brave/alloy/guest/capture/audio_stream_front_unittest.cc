@@ -18,7 +18,7 @@ using enum AudioWriteResult;
 class AudioStreamFrontTest : public testing::Test {
  protected:
   scoped_refptr<AudioStreamFront> Make(bool publish_gaps) {
-    return base::MakeRefCounted<AudioStreamFront>(
+    auto front = base::MakeRefCounted<AudioStreamFront>(
         tasks_.GetMainThreadTaskRunner(),
         base::BindLambdaForTesting(
             [this](std::vector<MicrophonePacket> packets, MicrophonePacketGap gap) {
@@ -26,8 +26,12 @@ class AudioStreamFrontTest : public testing::Test {
                 delivered_.push_back(std::move(packet));
               }
               published_.push_back(gap);
-            }),
-        publish_gaps);
+            }));
+    if (publish_gaps) {
+      front->SetGapPublisher(base::BindLambdaForTesting(
+          [this](MicrophonePacketGap gap) { recorded_.push_back(gap); }));
+    }
+    return front;
   }
 
   // Mono frames numbered from |first|, written |ms| after the stream start.
@@ -44,6 +48,7 @@ class AudioStreamFrontTest : public testing::Test {
   base::test::TaskEnvironment tasks_;
   std::vector<MicrophonePacket> delivered_;
   std::vector<MicrophonePacketGap> published_;
+  std::vector<MicrophonePacketGap> recorded_;
 };
 
 // Before Started a write is invalid; until the sink adds slots it's FULL.
@@ -101,6 +106,9 @@ TEST_F(AudioStreamFrontTest, LossIsPublishedAtOnceOnlyForRings) {
   auto ring = Make(/*publish_gaps=*/true);
   ring->Start(1);
   EXPECT_EQ(kFull, Write(*ring, 0, 480));
+  ASSERT_EQ(1u, recorded_.size());
+  EXPECT_EQ(1u, recorded_[0].count);
+  EXPECT_TRUE(published_.empty());
   tasks_.RunUntilIdle();
   ASSERT_EQ(1u, published_.size());
   EXPECT_EQ(1u, published_[0].count);

@@ -101,6 +101,7 @@ GuestMicrophoneRing::~GuestMicrophoneRing() {
 }
 
 bool GuestMicrophoneRing::Configure(int channels, size_t capacity) {
+  base::AutoLock lock(lock_);
   if (storage_ || retired_ || !ValidChannels(channels) ||
       !IsValidAudioCapacity(capacity) || !clock_.generation) {
     return false;
@@ -133,23 +134,28 @@ base::ScopedFD GuestMicrophoneRing::DuplicateRing() const {
 bool GuestMicrophoneRing::Publish(GuestMicrophoneWatermark next) {
   storage_->commit.store(EncodeWatermark(next), std::memory_order_release);
   if (next.packets == kInvalidCount || next.gaps == kInvalidCount) {
-    Retire();
+    retired_ = true;
     return false;
   }
   committed_ = next;
   return true;
 }
 
+void GuestMicrophoneRing::AddWatermarkGaps(uint64_t count) {
+  const uint64_t total = committed_.gaps + count;
+  Publish({committed_.packets,
+           static_cast<uint32_t>(std::min<uint64_t>(total, kInvalidCount))});
+}
+
 void GuestMicrophoneRing::Drop(MicrophonePacketGap gap) {
   pending_gap_.Accumulate(gap);
   pending_gap_.Accumulate({kPacketDuration, 1});
-  const uint64_t total = static_cast<uint64_t>(committed_.gaps) +
-                         (gap.IsValid() ? static_cast<uint64_t>(gap.count) : 0) + 1;
-  Publish({committed_.packets, static_cast<uint32_t>(std::min<uint64_t>(total, kInvalidCount))});
+  AddWatermarkGaps((gap.IsValid() ? static_cast<uint64_t>(gap.count) : 0) + 1);
 }
 
 std::optional<GuestMicrophoneCredit> GuestMicrophoneRing::Write(
     MicrophonePacket packet) {
+  base::AutoLock lock(lock_);
   if (retired_ || !storage_) {
     return std::nullopt;
   }
@@ -182,13 +188,22 @@ std::optional<GuestMicrophoneCredit> GuestMicrophoneRing::Write(
 }
 
 void GuestMicrophoneRing::CommitGap(MicrophonePacketGap gap) {
-  if (retired_ || !storage_ || !gap.count || !gap.IsValid()) {
-    return;
+  if (RecordGap(gap)) {
+    AttachRecordedGap(gap);
   }
+}
+
+bool GuestMicrophoneRing::RecordGap(MicrophonePacketGap gap) {
+  base::AutoLock lock(lock_);
+  if (retired_ || !storage_ || !gap.count || !gap.IsValid()) {
+    return false;
+  }
+  AddWatermarkGaps(gap.count);
+  return true;
+}
+
+void GuestMicrophoneRing::AttachRecordedGap(MicrophonePacketGap gap) {
   pending_gap_.Accumulate(gap);
-  const uint64_t total = static_cast<uint64_t>(committed_.gaps) + gap.count;
-  Publish({committed_.packets,
-           static_cast<uint32_t>(std::min<uint64_t>(total, kInvalidCount))});
 }
 
 void GuestMicrophoneRing::ResetTimeline() {
@@ -196,6 +211,7 @@ void GuestMicrophoneRing::ResetTimeline() {
 }
 
 size_t GuestMicrophoneRing::FreeSlots() const {
+  base::AutoLock lock(lock_);
   if (retired_ || !storage_) {
     return 0;
   }
@@ -218,6 +234,7 @@ bool GuestMicrophoneRing::Release(GuestMicrophoneCredit credit) {
 }
 
 void GuestMicrophoneRing::Retire() {
+  base::AutoLock lock(lock_);
   retired_ = true;
 }
 

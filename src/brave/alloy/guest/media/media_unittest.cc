@@ -1004,6 +1004,28 @@ TEST(GuestPresentation, AnOlderUnderrunCannotAuthorizeAShedAfterPlaybackHasAdvan
   EXPECT_FALSE(underflow.pending());
   EXPECT_FALSE(underflow.ConfirmStopped(false, 15360));
 }
+TEST(GuestPresentation, SameLifetimeSourceGapKeepsIndexedStopForNextTrigger) {
+  using alloy::reference::ShouldResetLiveUnderflow;
+  alloy::reference::LiveAudioUnderflow underflow;
+  alloy::reference::LiveAudioRecovery recovery;
+  const auto clock = [] { return uint64_t{123}; };
+  underflow.Submitted(7680, false);
+  underflow.Submitted(3840, true);
+  ASSERT_TRUE(underflow.Notify(11520, clock));
+  ASSERT_TRUE(recovery.ShouldTrigger(false, 11520, 15360, 11520));
+  ASSERT_TRUE(underflow.Complete(11520));
+
+  underflow.Submitted(3840, true);
+  ASSERT_TRUE(underflow.Notify(15360, clock));
+  if (ShouldResetLiveUnderflow(true, false)) underflow.Reset();
+  ASSERT_TRUE(underflow.last());
+  EXPECT_EQ(15360, underflow.last()->index);
+  EXPECT_TRUE(underflow.ConfirmStopped(false, 15360));
+  underflow.Submitted(3840, true);
+  EXPECT_TRUE(recovery.ShouldTrigger(false, 15360, 19200, underflow.last()->index));
+  EXPECT_FALSE(recovery.ShouldTrigger(false, 15360, 19200, underflow.last()->index));
+  EXPECT_TRUE(ShouldResetLiveUnderflow(true, true));
+}
 TEST(GuestPresentation, LiveDepthCountsOnlyOneContiguousGeneration) {
   alloy::reference::LiveAudioRun run(4);
   EXPECT_TRUE(run.Include(4, 960, 1000000, 240, 0));

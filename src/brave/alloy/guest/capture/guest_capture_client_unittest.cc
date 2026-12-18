@@ -439,6 +439,33 @@ TEST_F(GuestMicrophoneClientTest, LossBeforeTheGuestMapsTheRingKeepsItMappable) 
   EXPECT_EQ((GuestMicrophoneWatermark{1, 1}), reader.Snapshot());
 }
 
+TEST_F(GuestMicrophoneClientTest, BrowserStopSeesFullLossBeforeDeliveryRuns) {
+  Bind();
+  ASSERT_NO_FATAL_FAILURE(StartMicrophone());
+  ASSERT_TRUE(provider->start->Started(1, kDefaultAudioCapacity));
+  tasks.RunUntilIdle();
+  ASSERT_TRUE(mapped_reply);
+  std::move(mapped_reply)(ProviderResult::kOk, 0, {});
+  tasks.RunUntilIdle();
+  for (size_t i = 1; i <= kDefaultAudioCapacity; ++i) {
+    ASSERT_EQ(AudioWriteResult::kAccepted, Write(i));
+  }
+  EXPECT_EQ(AudioWriteResult::kFull, Write(kDefaultAudioCapacity + 1));
+  // The browser may take its terminal snapshot before any app-side tasks run.
+  EXPECT_EQ((GuestMicrophoneWatermark{0, 1}), reader.Snapshot());
+
+  tasks.RunUntilIdle();
+  const auto limit = reader.Snapshot();
+  ASSERT_EQ((GuestMicrophoneWatermark{kDefaultAudioCapacity, 1}), limit);
+  const guest::media::SessionClock clock(base::TimeTicks::Now());
+  for (uint32_t index = 1; index <= kDefaultAudioCapacity; ++index) {
+    const auto packet = reader.Read({kOwner, index}, clock, *limit);
+    ASSERT_TRUE(packet);
+    EXPECT_EQ(0u, packet->gap_count);
+  }
+  EXPECT_EQ(*limit, DrainGuestMicrophoneRing(kOwner, reader, clock));
+}
+
 TEST_F(GuestMicrophoneClientTest, OnlyExactCreditAndOwnCompletionReopenRing) {
   Bind();
   ASSERT_NO_FATAL_FAILURE(StartMicrophone());

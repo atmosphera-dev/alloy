@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <string_view>
 
 #include <fcntl.h>
@@ -46,25 +47,18 @@ class ReferenceReceipts {
       errno = EINVAL;
       return false;
     }
-    const int fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (fd < 0) return false;
-    const size_t bytes = sizeof(Header) + capacity * sizeof(Record);
-    const int error = posix_fallocate(fd, 0, bytes);
-    void* map = error ? MAP_FAILED : mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    const int saved = error ? error : errno;
-    close(fd);
-    if (map == MAP_FAILED) {
-      // Only this path follows a successful exclusive create.
-      unlink(path);
-      errno = saved;
-      return false;
-    }
-    bytes_ = bytes;
-    header_ = static_cast<Header*>(map);
-    records_ = reinterpret_cast<Record*>(header_ + 1);
-    header_->capacity = capacity;
-    Atomic(header_->magic).store(kMagic, std::memory_order_release);
-    return true;
+    const std::string_view pathname(path);
+    const size_t slash = pathname.find_last_of('/');
+    const size_t basename = slash == std::string_view::npos ? 0 : slash + 1;
+    const std::string directory =
+        basename ? std::string(pathname.substr(0, basename)) : ".";
+    const int dir = open(directory.c_str(), O_DIRECTORY | O_PATH | O_CLOEXEC);
+    if (dir < 0) return false;
+    const bool opened = OpenInDirectory(dir, path + basename, capacity);
+    const int saved = errno;
+    close(dir);
+    errno = saved;
+    return opened;
   }
 
   bool Post(std::string_view payload) {
@@ -118,6 +112,39 @@ class ReferenceReceipts {
   }
 
  private:
+  bool OpenInDirectory(int dir, const char* name, uint64_t capacity) {
+    const int fd = openat(dir, ".", O_RDWR | O_TMPFILE | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    const size_t bytes = sizeof(Header) + capacity * sizeof(Record);
+    const int error = posix_fallocate(fd, 0, bytes);
+    void* map = error ? MAP_FAILED
+                      : mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+      const int saved = error ? error : errno;
+      close(fd);
+      errno = saved;
+      return false;
+    }
+    auto* header = static_cast<Header*>(map);
+    header->capacity = capacity;
+    Atomic(header->magic).store(kMagic, std::memory_order_release);
+    // Link the prepared inode without replacing an existing pathname. Use
+    // our fd through procfs so an unprivileged producer can publish it.
+    const std::string source = "/proc/self/fd/" + std::to_string(fd);
+    const int linked = linkat(AT_FDCWD, source.c_str(), dir, name, AT_SYMLINK_FOLLOW);
+    const int saved = errno;
+    close(fd);
+    if (linked != 0) {
+      munmap(map, bytes);
+      errno = saved;
+      return false;
+    }
+    bytes_ = bytes;
+    header_ = header;
+    records_ = reinterpret_cast<Record*>(header_ + 1);
+    return true;
+  }
+
   static std::atomic_ref<uint64_t> Atomic(uint64_t& field) { return std::atomic_ref<uint64_t>(field); }
 
   static uint32_t Checksum(std::string_view bytes) {

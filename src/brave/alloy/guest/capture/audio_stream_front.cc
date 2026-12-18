@@ -10,11 +10,9 @@ namespace alloy::capture {
 
 AudioStreamFront::AudioStreamFront(
     scoped_refptr<base::SequencedTaskRunner> sequence,
-    Deliver deliver,
-    bool publish_gaps)
+    Deliver deliver)
     : sequence_(std::move(sequence)),
-      deliver_(std::move(deliver)),
-      publish_gaps_(publish_gaps) {}
+      deliver_(std::move(deliver)) {}
 
 AudioStreamFront::~AudioStreamFront() = default;
 
@@ -34,14 +32,24 @@ AudioWriteResult AudioStreamFront::Write(const float* interleaved,
                                          frames_lost_before, free_, &packets,
                                          accepting_);
   free_ -= packets.size();
-  const auto gap =
-      publish_gaps_ ? packetizer_->TakePendingGap() : MicrophonePacketGap();
+  const auto gap = PublishPendingGap();
   if (!packets.empty() || gap.count) {
     // Posted under the lock, so concurrent writers' packets keep their order.
     sequence_->PostTask(FROM_HERE,
                         base::BindOnce(deliver_, std::move(packets), gap));
   }
   return result;
+}
+
+MicrophonePacketGap AudioStreamFront::PublishPendingGap() {
+  if (!publish_gap_ || !packetizer_) {
+    return {};
+  }
+  const auto gap = packetizer_->TakePendingGap();
+  if (gap.count) {
+    publish_gap_.Run(gap);
+  }
+  return gap;
 }
 
 bool AudioStreamFront::ended() const {
@@ -54,6 +62,20 @@ void AudioStreamFront::Start(int channels) {
   if (!packetizer_ && !ended_) {
     packetizer_.emplace(channels);
     packetizer_->SetMuted(muted_);
+  }
+}
+
+void AudioStreamFront::SetGapPublisher(PublishGap publish_gap) {
+  DCHECK(sequence_->RunsTasksInCurrentSequence());
+  base::AutoLock lock(lock_);
+  if (ended_) {
+    return;
+  }
+  publish_gap_ = std::move(publish_gap);
+  const auto gap = PublishPendingGap();
+  if (gap.count) {
+    sequence_->PostTask(
+        FROM_HERE, base::BindOnce(deliver_, std::vector<MicrophonePacket>(), gap));
   }
 }
 
@@ -84,6 +106,7 @@ void AudioStreamFront::End() {
   DCHECK(sequence_->RunsTasksInCurrentSequence());
   base::AutoLock lock(lock_);
   ended_ = true;
+  publish_gap_.Reset();
 }
 
 }  // namespace alloy::capture

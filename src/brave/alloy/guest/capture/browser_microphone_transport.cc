@@ -87,14 +87,12 @@ class AudioServiceMicrophoneTransport final
       return false;
     }
     auto& state = found->second;
-    const MicrophonePacketGap gap{packet.gap_duration, packet.gap_count};
     if (state.stage == Stage::kRegistering) {
-      state.delivery.Drop(gap);
+      state.queue.DropTail({packet.gap_duration, packet.gap_count});
       return false;
     }
     if (!state.queue.Add(std::move(packet))) {
       // FULL: the stream's capacity is taken (v3 4.3); a gap, not an end.
-      state.delivery.Drop(gap);
       return false;
     }
     SendNext(endpoint, state);

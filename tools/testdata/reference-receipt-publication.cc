@@ -13,11 +13,19 @@
 namespace {
 enum class OpenFailure { kNone, kAllocation, kMapping };
 OpenFailure open_failure = OpenFailure::kNone;
+std::filesystem::path opening_path;
+bool published_while_opening = false;
+
+void ObserveReceiptPath() {
+  published_while_opening |=
+      !opening_path.empty() && std::filesystem::exists(opening_path);
+}
 }  // namespace
 
 // The standalone fixture links with --wrap=posix_fallocate,--wrap=mmap.
 extern "C" int __real_posix_fallocate(int fd, off_t offset, off_t length);
 extern "C" int __wrap_posix_fallocate(int fd, off_t offset, off_t length) {
+  ObserveReceiptPath();
   if (open_failure == OpenFailure::kAllocation) return ENOSPC;
   return __real_posix_fallocate(fd, offset, length);
 }
@@ -26,6 +34,7 @@ extern "C" void* __real_mmap(void* address, size_t length, int prot,
                              int flags, int fd, off_t offset);
 extern "C" void* __wrap_mmap(void* address, size_t length, int prot,
                              int flags, int fd, off_t offset) {
+  ObserveReceiptPath();
   if (open_failure == OpenFailure::kMapping) {
     errno = ENOMEM;
     return MAP_FAILED;
@@ -34,24 +43,28 @@ extern "C" void* __wrap_mmap(void* address, size_t length, int prot,
 }
 
 namespace {
-using alloy::reference::ReferenceReceipts;
+  using alloy::reference::ReferenceReceipts;
 
 bool CheckRetryAfterFailure(const std::filesystem::path& path,
                             OpenFailure failure, int expected_errno) {
   ReferenceReceipts receipts;
   open_failure = failure;
+  opening_path = path;
+  published_while_opening = false;
   const bool opened = receipts.Open(path.c_str(), 1);
   const int error = errno;
   open_failure = OpenFailure::kNone;
+  opening_path.clear();
 
   const bool leaked = std::filesystem::exists(path);
   const bool retried = !opened && receipts.Open(path.c_str(), 1);
-  if (!opened && error == expected_errno && !leaked && retried &&
+  if (!opened && error == expected_errno && !published_while_opening && !leaked && retried &&
       receipts.Seal()) {
     return true;
   }
-  std::fprintf(stderr, "FAIL: open failure %d: opened=%d errno=%d leaked=%d retry=%d\n",
-               expected_errno, opened, error, leaked, retried);
+  std::fprintf(stderr,
+               "FAIL: open failure %d: opened=%d errno=%d published early=%d leaked=%d retry=%d\n",
+               expected_errno, opened, error, published_while_opening, leaked, retried);
   return false;
 }
 

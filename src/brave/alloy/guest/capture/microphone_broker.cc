@@ -329,8 +329,7 @@ MicrophoneBroker::Endpoint MicrophoneBroker::StartRequested(
   stream.front = base::MakeRefCounted<AudioStreamFront>(
       runner_,
       base::BindRepeating(&MicrophoneBroker::OnFrontPackets,
-                          weak_factory_.GetWeakPtr(), endpoint),
-      /*publish_gaps=*/false);
+                          weak_factory_.GetWeakPtr(), endpoint));
   reply->AttachFront(stream.front);
   streams_.emplace(endpoint, std::move(stream));
   // Keep start before end even if the stream retires before either runs.

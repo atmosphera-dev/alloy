@@ -97,7 +97,7 @@ class Client final : public guest::ExtensionSink,
     MicrophoneStreamInfo info;
     scoped_refptr<AudioStreamStart> start;
     // Sent with the app's Started answer, written once the guest mapped it.
-    std::unique_ptr<GuestMicrophoneRing> ring;
+    std::shared_ptr<GuestMicrophoneRing> ring;
     // The app's any-thread writer (gap 5); re-chunks once Started.
     scoped_refptr<AudioStreamFront> front;
     bool ring_mapped = false;
@@ -119,7 +119,7 @@ class Client final : public guest::ExtensionSink,
     // Audio streams: the ring is sent with the app's Started answer and
     // written once the guest has mapped it.
     scoped_refptr<AudioStreamStart> audio_start;
-    std::unique_ptr<GuestMicrophoneRing> ring;
+    std::shared_ptr<GuestMicrophoneRing> ring;
     scoped_refptr<AudioStreamFront> audio_front;
     bool ring_mapped = false;
     PendingAudioControl pending_control = PendingAudioControl::kNone;
@@ -391,13 +391,13 @@ class Client final : public guest::ExtensionSink,
     stream->start = nullptr;
     std::string payload;
     if (result.has_value()) {
-      auto ring = std::make_unique<GuestMicrophoneRing>(owner, *clock_);
+      auto ring = std::make_shared<GuestMicrophoneRing>(owner, *clock_);
       base::ScopedFD fd;
       if (ring->Configure(result->channels, result->capacity) &&
           PackDisplayAudioRing(owner, *result, &payload) &&
           (fd = ring->DuplicateRing()).is_valid()) {
         stream->ring = std::move(ring);
-        stream->front->Start(result->channels);
+        StartRingFront(*stream->front, stream->ring, result->channels);
         if (endpoint_.capture_resource(guest::kMicrophoneRingOperation,
                 std::move(payload), std::move(fd),
                 [weak = weak_from_this(), owner](ProviderResult status, uint64_t,
@@ -409,8 +409,8 @@ class Client final : public guest::ExtensionSink,
                 })) {
           return;
         }
-        stream->ring.reset();
         stream->front->End();
+        stream->ring.reset();
       }
       result = base::unexpected(CaptureStartFailure::kError);
     }
@@ -696,13 +696,13 @@ class Client final : public guest::ExtensionSink,
     stream->audio_start = nullptr;
     std::string payload;
     if (result.has_value()) {
-      auto ring = std::make_unique<GuestMicrophoneRing>(owner, *clock_);
+      auto ring = std::make_shared<GuestMicrophoneRing>(owner, *clock_);
       base::ScopedFD fd;
       if (ring->Configure(result->channels, result->capacity) &&
           PackDisplayAudioRing(owner, *result, &payload) &&
           (fd = ring->DuplicateRing()).is_valid()) {
         stream->ring = std::move(ring);
-        stream->audio_front->Start(result->channels);
+        StartRingFront(*stream->audio_front, stream->ring, result->channels);
         if (endpoint_.capture_resource(guest::kDisplayAudioRingOperation,
                 std::move(payload), std::move(fd),
                 [weak = weak_from_this(), owner](ProviderResult status, uint64_t,
@@ -714,8 +714,8 @@ class Client final : public guest::ExtensionSink,
                 })) {
           return;
         }
-        stream->ring.reset();
         stream->audio_front->End();
+        stream->ring.reset();
       }
       result = base::unexpected(CaptureStartFailure::kError);
     }
@@ -937,8 +937,17 @@ class Client final : public guest::ExtensionSink,
     return base::MakeRefCounted<AudioStreamFront>(
         runner_,
         base::BindRepeating(&Client::OnAudioFront, weak_from_this(), owner,
-                            operation),
-        /*publish_gaps=*/true);
+                            operation));
+  }
+
+  static void StartRingFront(AudioStreamFront& front,
+                             std::shared_ptr<GuestMicrophoneRing> ring,
+                             int channels) {
+    front.SetGapPublisher(base::BindRepeating(
+        [](const std::shared_ptr<GuestMicrophoneRing>& ring,
+           MicrophonePacketGap gap) { ring->RecordGap(gap); },
+        std::move(ring)));
+    front.Start(channels);
   }
 
   static void OnAudioFront(std::weak_ptr<Client> weak, Owner owner,
@@ -950,8 +959,8 @@ class Client final : public guest::ExtensionSink,
     }
   }
 
-  // Loss is published on the ring's watermark when it happens, so a stop
-  // right after it still counts it (2A (k)); then each packet is written.
+  // The watermark already includes this loss. Attach it here, after any
+  // earlier packets, so it annotates only PCM accepted after the loss.
   void DeliverAudio(Owner owner, const char* operation,
                     std::vector<MicrophonePacket> packets,
                     MicrophonePacketGap gap) {
@@ -959,13 +968,13 @@ class Client final : public guest::ExtensionSink,
     if (!Sending() || !ring) {
       return;  // Ended: nothing more is delivered.
     }
-    ring->CommitGap(gap);
     for (auto& packet : packets) {
       if (!SendAudio(*ring, operation, std::move(packet))) {
         // No ring slot was committed; return the front's reserved credit.
         front->AddFreeSlots(1);
       }
     }
+    ring->AttachRecordedGap(gap);
   }
 
   // Returns false when ring.Write() rejected the packet without committing a

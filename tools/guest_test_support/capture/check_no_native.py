@@ -25,6 +25,7 @@ sound_library = re.compile(r'libpulse|libasound_module_[^/"]*pulse|pipewire|libj
 jack_socket = re.compile(
     r'(?:sun_path=@?"?|<(?:UNIX|socket)[^>]*)[^"\n]{0,200}/jack(?:/|_[0-9])', re.I)
 other_audio_provider = re.compile(r'pipewire|jack', re.I)
+pulse_config_home = re.compile(r'/home/[^/"<>]+/')
 file_open = re.compile(
     r'\b(?:open\(|openat2?\([^,]+,\s*)"(?P<path>[^"]+)",\s*'
     r'(?:\{flags=)?(?P<flags>[A-Z0-9_|]+)[,})]')
@@ -40,8 +41,12 @@ unconfirmed_connect = {'EINPROGRESS', 'EALREADY', 'EISCONN', 'EINTR'}
 def is_permitted_output_discovery(row, opened, is_pulse_config):
     if opened and (is_pulse_config or pulse_library.fullmatch(opened['path'].rsplit('/', 1)[-1])):
         flags = set(opened['flags'].split('|'))
+        path_and_result = row[opened.start('path'):]
+        if is_pulse_config:
+            # Ignore a username, including in strace's resolved fd path.
+            path_and_result = pulse_config_home.sub('/home/', path_and_result)
         return ('O_RDONLY' in flags and not flags & write_flags
-                and not other_audio_provider.search(row, opened.start('path')))
+                and not other_audio_provider.search(path_and_result))
     failure = syscall_failure.search(row)
     if not failure:
         return False

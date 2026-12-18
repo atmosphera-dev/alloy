@@ -119,6 +119,7 @@ class MEDIA_EXPORT NativeAudioSources {
         captures;
   };
   InputChoice& Choice(const std::string& endpoint);
+  void SchedulePruneChoice(const std::string& endpoint);
   void PruneChoice(const std::string& endpoint);
   void BeforeCapture(const std::string& endpoint, base::TimeTicks capture);
 

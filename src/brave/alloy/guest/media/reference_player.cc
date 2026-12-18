@@ -559,6 +559,7 @@ class Player::State {
       CefRefPtr<AlloyGuestAudioPacket> packet;
       std::vector<CefRefPtr<AlloyGuestAudioPacket>> retired;
       bool silence = false, live = false, reset = false;
+      bool source_lifetime_changed = false;
       uint64_t arrival = 0, dequeued = 0;
       size_t queued_packets = 0, skip_frames = 0;
       std::optional<int64_t> session_offset;
@@ -589,7 +590,8 @@ class Player::State {
         }
         if (!play_audio_.empty()) {
           auto* const head = play_audio_.front().packet.get();
-          const bool same_lifetime = source_epoch == source_state_epoch_ && generation == head->GetGeneration() &&
+          source_lifetime_changed = !generation || source_epoch != source_state_epoch_;
+          const bool same_lifetime = !source_lifetime_changed && generation == head->GetGeneration() &&
               next_source.Continues(head->GetFirstSample(), head->GetReferenceTimeUs(), head->GetGapTimeUs());
           live = !source_stopped_ && !stopping_;
           reset = !same_lifetime || !live;
@@ -641,7 +643,7 @@ class Player::State {
         const auto observation = device->Observe(now_);
         if (!AudioObservation(observation, false)) break;
         before = observation.timing;
-      } else if (reset && live) {
+      } else if (ShouldResetLiveUnderflow(live, source_lifetime_changed)) {
         device->ResetLiveUnderflow();
       }
       if (packet) generation = packet->GetGeneration();

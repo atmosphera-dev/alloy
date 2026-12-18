@@ -14,6 +14,7 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace alloy::reference {
@@ -112,37 +113,91 @@ class ReferenceReceipts {
   }
 
  private:
+  enum class OpenResult { kOpened, kFailed, kRetryNamed };
+
   bool OpenInDirectory(int dir, const char* name, uint64_t capacity) {
     const int fd = openat(dir, ".", O_RDWR | O_TMPFILE | O_CLOEXEC, 0600);
-    if (fd < 0) return false;
+    if (fd >= 0) {
+      const auto result = OpenFile(dir, name, fd, nullptr, capacity);
+      if (result != OpenResult::kRetryNamed) return result == OpenResult::kOpened;
+    } else if (errno != EOPNOTSUPP && errno != EISDIR && errno != EINVAL) {
+      return false;
+    }
+
+    std::string temporary;
+    const int named_fd = OpenNamedFile(dir, name, temporary);
+    return named_fd >= 0 &&
+           OpenFile(dir, name, named_fd, temporary.c_str(), capacity) == OpenResult::kOpened;
+  }
+
+  static int OpenNamedFile(int dir, std::string_view name, std::string& temporary) {
+    static std::atomic<uint64_t> next{0};
+    const std::string prefix = ".alloy-receipt." + std::to_string(getpid()) + ".";
+    constexpr int kAttempts = 32;
+    for (int attempt = 0; attempt < kAttempts; ++attempt) {
+      temporary = prefix + std::to_string(next.fetch_add(1, std::memory_order_relaxed));
+      if (temporary == name) continue;
+      const int fd = openat(dir, temporary.c_str(),
+                            O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+      if (fd >= 0 || errno != EEXIST) return fd;
+    }
+    errno = EEXIST;
+    return -1;
+  }
+
+  static bool MatchesTemporaryFile(int dir, const char* temporary, int fd) {
+    struct stat opened;
+    struct stat named;
+    if (fstat(fd, &opened) != 0 ||
+        fstatat(dir, temporary, &named, AT_SYMLINK_NOFOLLOW) != 0) {
+      return false;
+    }
+    if (opened.st_dev == named.st_dev && opened.st_ino == named.st_ino) return true;
+    errno = ESTALE;
+    return false;
+  }
+
+  static int LinkPreparedFile(int dir, const char* name, int fd, const char* temporary) {
+    // Both link paths publish without replacing an existing receipt.
+    if (temporary) {
+      if (!MatchesTemporaryFile(dir, temporary, fd)) return -1;
+      return linkat(dir, temporary, dir, name, 0);
+    }
+    // Use our fd through procfs so an unprivileged producer can publish it.
+    const std::string source = "/proc/self/fd/" + std::to_string(fd);
+    return linkat(AT_FDCWD, source.c_str(), dir, name, AT_SYMLINK_FOLLOW);
+  }
+
+  OpenResult OpenFile(int dir, const char* name, int fd, const char* temporary,
+                      uint64_t capacity) {
     const size_t bytes = sizeof(Header) + capacity * sizeof(Record);
     const int error = posix_fallocate(fd, 0, bytes);
     void* map = error ? MAP_FAILED
                       : mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (map == MAP_FAILED) {
-      const int saved = error ? error : errno;
-      close(fd);
-      errno = saved;
-      return false;
+    int linked = -1;
+    if (map != MAP_FAILED) {
+      auto* header = static_cast<Header*>(map);
+      header->capacity = capacity;
+      Atomic(header->magic).store(kMagic, std::memory_order_release);
+      linked = LinkPreparedFile(dir, name, fd, temporary);
     }
-    auto* header = static_cast<Header*>(map);
-    header->capacity = capacity;
-    Atomic(header->magic).store(kMagic, std::memory_order_release);
-    // Link the prepared inode without replacing an existing pathname. Use
-    // our fd through procfs so an unprivileged producer can publish it.
-    const std::string source = "/proc/self/fd/" + std::to_string(fd);
-    const int linked = linkat(AT_FDCWD, source.c_str(), dir, name, AT_SYMLINK_FOLLOW);
-    const int saved = errno;
+    const int saved = error ? error : errno;
+    if (temporary && MatchesTemporaryFile(dir, temporary, fd))
+      unlinkat(dir, temporary, 0);
     close(fd);
     if (linked != 0) {
-      munmap(map, bytes);
+      if (map != MAP_FAILED) munmap(map, bytes);
       errno = saved;
-      return false;
+      if (map != MAP_FAILED && !temporary &&
+          (saved == ENOENT || saved == EACCES || saved == EXDEV || saved == EOPNOTSUPP)) {
+        return OpenResult::kRetryNamed;
+      }
+      return OpenResult::kFailed;
     }
     bytes_ = bytes;
-    header_ = header;
+    header_ = static_cast<Header*>(map);
     records_ = reinterpret_cast<Record*>(header_ + 1);
-    return true;
+    return OpenResult::kOpened;
   }
 
   static std::atomic_ref<uint64_t> Atomic(uint64_t& field) { return std::atomic_ref<uint64_t>(field); }

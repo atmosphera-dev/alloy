@@ -12,11 +12,24 @@ AudioPacketQueue& AudioPacketQueue::operator=(AudioPacketQueue&&) = default;
 AudioPacketQueue::~AudioPacketQueue() = default;
 
 bool AudioPacketQueue::Add(MicrophonePacket packet) {
+  MicrophonePacketGap gap{packet.gap_duration, packet.gap_count};
   if (!free()) {
+    DropTail(gap);
     return false;
+  }
+  if (gap.IsValid()) {
+    gap.Accumulate(std::exchange(tail_gap_, {}));
+    packet.gap_duration = gap.duration;
+    packet.gap_count = gap.count;
   }
   waiting_.push_back(std::move(packet));
   return true;
+}
+
+void AudioPacketQueue::DropTail(MicrophonePacketGap gap) {
+  ++dropped_packets_;
+  tail_gap_.Accumulate(gap);
+  tail_gap_.Accumulate({base::Milliseconds(10), 1});
 }
 
 std::optional<MicrophonePacket> AudioPacketQueue::Send() {
@@ -50,7 +63,7 @@ MicrophoneIngressAccounting SnapshotMicrophoneIngress(
     const MicrophonePacketDelivery& delivery,
     const AudioPacketQueue& queue) {
   auto accounting = delivery.Accounting();
-  accounting.dropped_packets += queue.waiting();
+  accounting.dropped_packets += queue.dropped_packets() + queue.waiting();
   return accounting;
 }
 

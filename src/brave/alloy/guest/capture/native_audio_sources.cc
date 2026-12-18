@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "base/functional/bind.h"
+#include "base/task/sequenced_task_runner.h"
 #include "base/unguessable_token.h"
 #include "media/base/audio_bus.h"
 #include "media/base/channel_layout.h"
@@ -117,7 +118,7 @@ void NativeAudioSources::Revoke(const std::string& endpoint) {
     entry.mapped().stream = nullptr;
     stream->Revoke();
   }
-  PruneChoice(endpoint);
+  SchedulePruneChoice(endpoint);
 }
 
 bool NativeAudioSources::RegisterReference(const std::string& reference,
@@ -186,12 +187,23 @@ NativeAudioSources::InputChoice& NativeAudioSources::Choice(
         base::RepeatingCallbackList<void(const std::string&)>>();
     it->second.captures = std::make_unique<
         base::RepeatingCallbackList<void(base::TimeTicks)>>();
-    auto prune = base::BindRepeating(&NativeAudioSources::PruneChoice,
+    auto prune = base::BindRepeating(&NativeAudioSources::SchedulePruneChoice,
                                      weak_factory_.GetWeakPtr(), endpoint);
     it->second.watchers->set_removal_callback(prune);
     it->second.captures->set_removal_callback(std::move(prune));
   }
   return it->second;
+}
+
+void NativeAudioSources::SchedulePruneChoice(const std::string& endpoint) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (sources_.contains(endpoint) || !choices_.contains(endpoint)) {
+    return;
+  }
+  // Removing subscriptions can invoke this while either list is notifying.
+  base::SequencedTaskRunner::GetCurrentDefault()->PostNonNestableTask(
+      FROM_HERE, base::BindOnce(&NativeAudioSources::PruneChoice,
+                                weak_factory_.GetWeakPtr(), endpoint));
 }
 
 void NativeAudioSources::PruneChoice(const std::string& endpoint) {

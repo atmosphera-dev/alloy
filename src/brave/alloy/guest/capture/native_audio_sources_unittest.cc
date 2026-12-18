@@ -502,6 +502,7 @@ TEST(NativeAudioSourcesTest, EchoReferenceSetBeforeListeningIsUsed) {
 }
 
 TEST(NativeAudioSourcesTest, RevokedChoiceIsRemovedWhenLastWatcherLeaves) {
+  base::test::SingleThreadTaskEnvironment tasks;
   NativeAudioSources sources;
   const auto endpoint = base::UnguessableToken::Create().ToString();
   const auto reference = base::UnguessableToken::Create().ToString();
@@ -514,6 +515,38 @@ TEST(NativeAudioSourcesTest, RevokedChoiceIsRemovedWhenLastWatcherLeaves) {
     sources.Revoke(endpoint);
     EXPECT_EQ(1u, sources.ChoiceCountForTest());
   }
+  tasks.RunUntilIdle();
+  EXPECT_EQ(0u, sources.ChoiceCountForTest());
+}
+
+TEST(NativeAudioSourcesTest, ChoicesOutliveReentrantSubscriptionRemoval) {
+  base::test::SingleThreadTaskEnvironment tasks;
+  NativeAudioSources sources;
+  const auto endpoint = base::UnguessableToken::Create().ToString();
+  const auto reference = base::UnguessableToken::Create().ToString();
+  ASSERT_TRUE(sources.Register(endpoint, 1, kMinAudioCapacity));
+  ASSERT_TRUE(sources.RegisterReference(reference, 1));
+  ASSERT_TRUE(sources.SetInputReference(endpoint, reference));
+  auto capture = sources.WatchCapture(
+      endpoint, base::BindRepeating([](base::TimeTicks) {}));
+  base::CallbackListSubscription watch;
+  watch = sources.WatchInputReference(
+      endpoint, base::BindLambdaForTesting([&](const std::string& changed) {
+        EXPECT_TRUE(changed.empty());
+        watch = {};
+        capture = {};
+        EXPECT_EQ(1u, sources.ChoiceCountForTest());
+      }));
+  sources.Revoke(endpoint);
+  sources.RevokeReference(reference);
+  EXPECT_EQ(1u, sources.ChoiceCountForTest());
+
+  watch = sources.WatchInputReference(
+      endpoint, base::BindRepeating([](const std::string&) {}));
+  tasks.RunUntilIdle();
+  EXPECT_EQ(1u, sources.ChoiceCountForTest());
+  watch = {};
+  tasks.RunUntilIdle();
   EXPECT_EQ(0u, sources.ChoiceCountForTest());
 }
 

@@ -25,15 +25,17 @@ namespace alloy::capture {
 // on that sequence returns each slot it frees with AddFreeSlots.
 class AudioStreamFront : public base::RefCountedThreadSafe<AudioStreamFront> {
  public:
-  // Runs on the sequence with one write's packets. With |publish_gaps|, it
-  // also gets the loss to publish at once (a ring's watermark, 2A (k));
-  // otherwise the next packet carries it, or the end accounting does.
+  // Runs on the sequence with one write's packets and any trailing loss
+  // already counted on the ring watermark. This orders gap attachment with
+  // the packets. Without a publisher, gaps travel with the next packet.
   using Deliver = base::RepeatingCallback<void(std::vector<MicrophonePacket>,
                                                MicrophonePacketGap)>;
+  // Runs from any writer while holding the front lock; it must not call back
+  // into the front or wait for the delivery sequence.
+  using PublishGap = base::RepeatingCallback<void(MicrophonePacketGap)>;
 
   AudioStreamFront(scoped_refptr<base::SequencedTaskRunner> sequence,
-                   Deliver deliver,
-                   bool publish_gaps);
+                   Deliver deliver);
   AudioStreamFront(const AudioStreamFront&) = delete;
   AudioStreamFront& operator=(const AudioStreamFront&) = delete;
 
@@ -50,6 +52,9 @@ class AudioStreamFront : public base::RefCountedThreadSafe<AudioStreamFront> {
   // slots until the sink adds them. Idempotent.
   void Start(int channels);
   // The sequence.
+  // Once the ring is configured, publish any pre-map loss and count all new
+  // gaps synchronously, even if the delivery sequence has not run yet.
+  void SetGapPublisher(PublishGap publish_gap);
   void AddFreeSlots(size_t slots);
   // Clarification 3: muted writes are accepted, dropped and counted.
   void SetMuted(bool muted);
@@ -61,11 +66,12 @@ class AudioStreamFront : public base::RefCountedThreadSafe<AudioStreamFront> {
  private:
   friend class base::RefCountedThreadSafe<AudioStreamFront>;
   ~AudioStreamFront();
+  MicrophonePacketGap PublishPendingGap() EXCLUSIVE_LOCKS_REQUIRED(lock_);
 
   const scoped_refptr<base::SequencedTaskRunner> sequence_;
   const Deliver deliver_;
-  const bool publish_gaps_;
   mutable base::Lock lock_;
+  PublishGap publish_gap_ GUARDED_BY(lock_);
   std::optional<AudioPacketizer> packetizer_ GUARDED_BY(lock_);
   size_t free_ GUARDED_BY(lock_) = 0;
   bool accepting_ GUARDED_BY(lock_) = false;

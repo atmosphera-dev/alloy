@@ -241,8 +241,7 @@ TEST(AudioStreamAccountingTest, TakesIngressAndTheFrontsPendingLoss) {
     void Revoke(base::UnguessableToken) override {}
   } transport;
   auto front = base::MakeRefCounted<AudioStreamFront>(
-      tasks.GetMainThreadTaskRunner(), base::DoNothing(),
-      /*publish_gaps=*/false);
+      tasks.GetMainThreadTaskRunner(), base::DoNothing());
   front->Start(1);
   const float pcm[960] = {};
   ASSERT_EQ(AudioWriteResult::kFull,

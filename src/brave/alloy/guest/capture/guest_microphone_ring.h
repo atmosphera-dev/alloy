@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "base/files/scoped_file.h"
+#include "base/synchronization/lock.h"
 #include "brave/alloy/guest/capture/capture_outcomes.h"
 #include "brave/alloy/guest/capture/microphone_packet.h"
 #include "brave/alloy/guest/capture/microphone_packet_delivery.h"
@@ -41,8 +42,9 @@ std::optional<GuestMicrophoneCredit> UnpackGuestMicrophoneCredit(
 
 struct GuestMicrophoneStorage;
 
-// Confined to the app provider sequence. Slots are written once per commit
-// and may be reused only after the matching receipt.
+// Slots are written on the app provider sequence and may be reused only
+// after the matching receipt. Any app writer can record a gap in the
+// watermark before the provider sequence delivers it.
 class GuestMicrophoneRing {
  public:
   GuestMicrophoneRing(guest::Owner owner, guest::media::ClockSample clock);
@@ -57,6 +59,10 @@ class GuestMicrophoneRing {
   // Loss the app detected before any packet carries it: published on the
   // watermark now (decision k), attached to the next packet's record.
   void CommitGap(MicrophonePacketGap gap);
+  // Counts loss synchronously without modifying which packet carries it.
+  bool RecordGap(MicrophonePacketGap gap);
+  // The provider sequence attaches previously recorded loss in write order.
+  void AttachRecordedGap(MicrophonePacketGap gap);
   // Playout reference only: starts a new timeline (e.g. after Reset or
   // discontinuity) so an earlier future audible timestamp is accepted.
   void ResetTimeline();
@@ -67,19 +73,21 @@ class GuestMicrophoneRing {
   void Retire();
 
  private:
-  bool Publish(GuestMicrophoneWatermark next);
-  void Drop(MicrophonePacketGap gap);
+  bool Publish(GuestMicrophoneWatermark next) EXCLUSIVE_LOCKS_REQUIRED(lock_);
+  void AddWatermarkGaps(uint64_t count) EXCLUSIVE_LOCKS_REQUIRED(lock_);
+  void Drop(MicrophonePacketGap gap) EXCLUSIVE_LOCKS_REQUIRED(lock_);
 
   const guest::Owner owner_;
   const guest::media::ClockSample clock_;
   base::ScopedFD fd_;
+  mutable base::Lock lock_;
   GuestMicrophoneStorage* storage_ = nullptr;
-  GuestMicrophoneWatermark committed_;
+  GuestMicrophoneWatermark committed_ GUARDED_BY(lock_);
   MicrophonePacketGap pending_gap_;
   std::vector<uint32_t> held_;
   uint64_t last_time_ = 0;
   int channels_ = 0;
-  bool retired_ = false;
+  bool retired_ GUARDED_BY(lock_) = false;
 };
 
 // The browser only reads. Sample time is recovered from the exchange on the

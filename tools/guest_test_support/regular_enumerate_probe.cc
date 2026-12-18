@@ -81,6 +81,27 @@ bool EvaluateProbePass(bool cef_called,
   return !cef_called && result && !fixture_faulted && !teardown_timed_out;
 }
 
+void StartTeardown(bool& started,
+                   const std::function<void()>& unbind,
+                   const std::function<void()>& await_settled) {
+  if (std::exchange(started, true)) {
+    return;
+  }
+  unbind();
+  await_settled();
+}
+
+bool CheckStdinCloseAwaitsUnbound() {
+  bool started = false;
+  int unbind_requests = 0;
+  bool waited_after_unbind = false;
+  for (int i = 0; i < 2; ++i) {
+    StartTeardown(started, [&] { ++unbind_requests; },
+                  [&] { waited_after_unbind = unbind_requests == 1; });
+  }
+  return waited_after_unbind && unbind_requests == 1;
+}
+
 bool RunSelfTests() {
   cef_api_hash(CEF_API_VERSION, 0);
   if (!IsPassingEnumerateResult(
@@ -137,6 +158,10 @@ bool RunSelfTests() {
     std::cerr << "FAIL: exhausted teardown retries must record timeout\n";
     return false;
   }
+  if (!CheckStdinCloseAwaitsUnbound()) {
+    std::cerr << "FAIL: stdin close must await settlement after unbinding\n";
+    return false;
+  }
   if (!EvaluateProbePass(false, true, false, false)) {
     std::cerr << "FAIL: clean probe must pass\n";
     return false;
@@ -178,7 +203,7 @@ class Client final : public CefClient,
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     browser_ = browser;
     if (close_requested_) {
-      browser->GetHost()->CloseBrowser(true);
+      BeginTeardown(browser);
       return;
     }
     if (mode_ != "unbound") {
@@ -227,16 +252,11 @@ class Client final : public CefClient,
     }
     alloy_fixture::WriteLine(text);
     const bool passing = IsPassingEnumerateResult(text);
-    CefRefPtr<alloy_fixture::EnumerateCapture> fixture;
     {
       std::lock_guard lock(mutex_);
       result_ = !cef_called_ && passing;
-      fixture = fixture_;
     }
-    if (fixture) {
-      fixture->Unbind();
-    }
-    AwaitSettled(browser, 100);
+    BeginTeardown(browser);
     return true;
   }
 
@@ -278,7 +298,13 @@ class Client final : public CefClient,
  private:
   void CloseOnUI() {
     close_requested_ = true;
-    if (closing_ || !browser_) {
+    if (!closing_ && browser_) {
+      BeginTeardown(browser_);
+    }
+  }
+
+  void BeginTeardown(CefRefPtr<CefBrowser> browser) {
+    if (closing_) {
       return;
     }
     CefRefPtr<alloy_fixture::EnumerateCapture> fixture;
@@ -286,10 +312,11 @@ class Client final : public CefClient,
       std::lock_guard lock(mutex_);
       fixture = fixture_;
     }
-    if (fixture) {
-      fixture->Unbind();
-    }
-    browser_->GetHost()->CloseBrowser(true);
+    StartTeardown(teardown_started_, [&] {
+      if (fixture) {
+        fixture->Unbind();
+      }
+    }, [&] { AwaitSettled(browser, 100); });
   }
 
   void AwaitSettled(CefRefPtr<CefBrowser> browser, int attempts) {
@@ -332,6 +359,7 @@ class Client final : public CefClient,
   CefRefPtr<alloy_fixture::EnumerateCapture> fixture_;
   std::atomic<bool> closing_{false};
   bool close_requested_ = false;
+  bool teardown_started_ = false;
   bool cef_called_ = false;
   bool result_ = false;
   bool teardown_timed_out_ = false;

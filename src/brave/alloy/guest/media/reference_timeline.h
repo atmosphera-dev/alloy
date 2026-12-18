@@ -151,6 +151,11 @@ class LiveAudioUnderflow {
   uint64_t episodes_ = 0;
 };
 
+inline bool ShouldResetLiveUnderflow(bool live, bool source_lifetime_changed) {
+  // Missing source samples don't change Pulse's byte-index lifetime.
+  return live && source_lifetime_changed;
+}
+
 inline uint64_t AudioFrameReference(uint64_t reference_us, size_t frame) {
   return reference_us + uint64_t(frame) * 1000000 / 48000;
 }

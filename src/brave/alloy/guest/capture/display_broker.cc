@@ -225,8 +225,7 @@ void DisplayBroker::StartAudio(Endpoint endpoint,
   stream.front = base::MakeRefCounted<AudioStreamFront>(
       runner_,
       base::BindRepeating(&DisplayBroker::OnFrontPackets,
-                          weak_factory_.GetWeakPtr(), endpoint),
-      /*publish_gaps=*/false);
+                          weak_factory_.GetWeakPtr(), endpoint));
   reply->AttachFront(stream.front);
   streams_.emplace(endpoint, std::move(stream));
   streams_.at(video).sibling = endpoint;

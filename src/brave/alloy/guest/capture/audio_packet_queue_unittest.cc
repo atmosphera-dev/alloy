@@ -53,6 +53,40 @@ TEST(AudioPacketQueueTest, PacketsLeaveInOrderAndWaitingCanBeTaken) {
   EXPECT_EQ(7u, queue.free());
 }
 
+TEST(AudioPacketQueueTest, FullLossFollowsPacketsAlreadyQueued) {
+  MicrophonePacketDelivery delivery(base::Milliseconds(10), {});
+  AudioPacketQueue queue(2);
+  ASSERT_TRUE(queue.Add(Numbered(1)));
+  ASSERT_TRUE(queue.Add(Numbered(2)));
+  ASSERT_TRUE(queue.Send());
+  delivery.Begin({});
+  auto lost = Numbered(3);
+  lost.gap_duration = base::Milliseconds(4);
+  lost.gap_count = 1;
+  EXPECT_FALSE(queue.Add(std::move(lost)));
+  EXPECT_EQ(2u, SnapshotMicrophoneIngress(delivery, queue).dropped_packets);
+
+  queue.Sent();
+  delivery.Finish(false);  // A head delivery failure precedes packet 2.
+  auto second = queue.Send();
+  ASSERT_TRUE(second);
+  EXPECT_EQ(2.0f, second->planar_pcm.front());
+  const auto earlier = delivery.Begin({second->gap_duration, second->gap_count});
+  EXPECT_EQ(1u, earlier.count);
+  EXPECT_EQ(base::Milliseconds(10), earlier.duration);
+  ASSERT_TRUE(queue.Add(Numbered(4)));
+  queue.Sent();
+  delivery.Finish(true);
+
+  auto fourth = queue.Send();
+  ASSERT_TRUE(fourth);
+  EXPECT_EQ(4.0f, fourth->planar_pcm.front());
+  const auto later = delivery.Begin({fourth->gap_duration, fourth->gap_count});
+  EXPECT_EQ(2u, later.count);
+  EXPECT_EQ(base::Milliseconds(14), later.duration);
+  EXPECT_EQ(2u, SnapshotMicrophoneIngress(delivery, queue).dropped_packets);
+}
+
 TEST(AudioPacketQueueTest, SnapshotCountsWaitingPacketsWithoutDoubleCounting) {
   MicrophonePacketDelivery delivery(base::Milliseconds(10), {});
   AudioPacketQueue queue(8);

@@ -11,6 +11,7 @@
 #include "brave/alloy/guest/media/reference_audio_device.h"
 #include "brave/alloy/guest/media/reference_audio_rate.h"
 #include "brave/alloy/guest/media/reference_picture_admission.h"
+#include "brave/alloy/guest/media/reference_readback_destination.h"
 #include "brave/alloy/guest/media/reference_readback_order.h"
 #include "brave/alloy/guest/media/reference_wayland.h"
 #include <algorithm>
@@ -864,6 +865,7 @@ class Player::State {
   void Render() {
     if (wayland_window_) { RenderWindow(); return; }
     uint64_t tick = 0;
+    ReadbackDestinations<2> cpu_destinations;
     std::shared_ptr<const alloy::reference::Picture> front;
     while (!stopping_ && !failed_) {
       {
@@ -879,8 +881,9 @@ class Player::State {
         // Publishing this independently retained Picture is the virtual display
         // commit; copying that entire snapshot again adds no ownership or pixels.
         if (!front->pixels) {
-          auto pixels = std::make_shared<PixelStorage>(front->GetByteSize());
-          if (front->ReadPixels(pixels->data(), pixels->size(), 0) != pixels->size()) { Fail("display-copy"); break; }
+          auto pixels = cpu_destinations.CopyBytes(front->GetByteSize(),
+              [&front](void* out, size_t size) { return front->ReadPixels(out, size, 0); });
+          if (!pixels) { Fail("display-copy"); break; }
           auto owned = std::make_shared<alloy::reference::Picture>(*front);
           owned->pixels = std::move(pixels); front = std::move(owned);
         }

@@ -1244,6 +1244,11 @@
       "stage": "after-prune"
     },
     {
+      "patch": "chromium/0177-guest-software-capture-destination.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
       "patch": "chromium/0190-app-microphone-audio-service.patch",
       "root": ".",
       "stage": "after-prune"

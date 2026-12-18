@@ -20,6 +20,7 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <fcntl.h>
 #include <future>
@@ -492,6 +493,44 @@ TEST(GuestReferencePicture, DestinationCheckoutDoesNotAllocateAtStableGeometry) 
   ASSERT_TRUE(reused);
   EXPECT_EQ(address, reused.pixels().data());
   EXPECT_EQ(3u, CountingPixelStorage::allocations);
+}
+
+TEST(GuestReferencePicture, VirtualDisplayReusesTwoDestinationsUntilByteSizeChanges) {
+  reference::ReadbackDestinations<2, CountingPixelStorage> pool;
+  CountingPixelStorage::allocations = 0;
+  auto snapshot = [&](size_t bytes, int value) {
+    return pool.CopyBytes(bytes, [value](void* out, size_t size) {
+      std::memset(out, value, size);
+      return size;
+    });
+  };
+
+  auto first = snapshot(8, 1);
+  auto second = snapshot(8, 2);
+  ASSERT_TRUE(first && second);
+  EXPECT_NE(first->data(), second->data());
+  EXPECT_EQ(1, first->data()[0]);
+  EXPECT_EQ(2u, CountingPixelStorage::allocations);
+  const auto* first_address = first->data();
+  first.reset();
+  auto third = snapshot(8, 3);
+  ASSERT_TRUE(third);
+  EXPECT_EQ(first_address, third->data());
+  EXPECT_EQ(3, third->data()[7]);
+  EXPECT_EQ(2, second->data()[7]);
+  EXPECT_EQ(2u, CountingPixelStorage::allocations);
+
+  auto resized = snapshot(12, 4);
+  ASSERT_TRUE(resized);
+  EXPECT_EQ(12u, resized->size());
+  EXPECT_EQ(4, resized->data()[11]);
+  EXPECT_EQ(3, third->data()[7]);
+  EXPECT_EQ(2, second->data()[7]);
+  EXPECT_EQ(4u, CountingPixelStorage::allocations);
+
+  EXPECT_FALSE(pool.CopyBytes(12, [](void*, size_t size) { return size - 1; }));
+  ASSERT_TRUE(snapshot(12, 5));
+  EXPECT_EQ(4u, CountingPixelStorage::allocations);
 }
 
 TEST(GuestReferencePicture, CachedReadbackLayoutAlignsOddRowsAndAllocation) {

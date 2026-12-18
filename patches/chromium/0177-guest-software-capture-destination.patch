@@ -1,0 +1,327 @@
+--- a/components/viz/common/frame_sinks/copy_output_request.h
++++ b/components/viz/common/frame_sinks/copy_output_request.h
+@@ -11,6 +11,7 @@
+ #include <utility>
+ 
+ #include "base/functional/callback.h"
++#include "base/memory/raw_span.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/unguessable_token.h"
+ #include "components/viz/common/frame_sinks/blit_request.h"
+@@ -145,6 +146,22 @@
+   bool has_blit_request() const { return blit_request_.has_value(); }
+   const BlitRequest& blit_request() const { return *blit_request_; }
+ 
++  struct SoftwareDestination {
++    base::raw_span<uint8_t> pixels;
++    size_t stride;
++  };
++
++  // Optional local Viz destination for an unscaled N32 premultiplied read.
++  // The result callback must keep the backing alive until delivery (including
++  // cancellation). The renderer can ignore this and return a normal bitmap.
++  void SetSoftwareDestination(base::span<uint8_t> pixels, size_t stride);
++  const std::optional<SoftwareDestination>& software_destination() const {
++    return software_destination_;
++  }
++  void SendResultInSoftwareDestination(const gfx::Rect& rect,
++                                       const gfx::ColorSpace& color_space,
++                                       TrackedElementRects tracked_rects);
++
+   // A capture is considered secure if the captured content is not easily
+   // accessible to JavaScript or users, and cannot be trivially shared or
+   // streamed out of the device. Used for capture prevention, e.g. for protected
+@@ -187,6 +204,7 @@
+   std::optional<gfx::Rect> result_selection_;
+ 
+   std::optional<BlitRequest> blit_request_;
++  std::optional<SoftwareDestination> software_destination_;
+ 
+   bool is_secure_ = false;
+ };
+--- a/components/viz/common/frame_sinks/copy_output_request.cc
++++ b/components/viz/common/frame_sinks/copy_output_request.cc
+@@ -41,6 +41,20 @@
+   }
+ }
+ 
++class SoftwareDestinationResult final : public viz::CopyOutputResult {
++ public:
++  SoftwareDestinationResult(const gfx::Rect& rect,
++                            const gfx::ColorSpace& color_space)
++      : CopyOutputResult(Format::RGBA, Destination::kSystemMemory, rect, false),
++        color_space_(color_space) {}
++
++  bool IsWrittenToSoftwareDestination() const override { return true; }
++  gfx::ColorSpace GetRGBAColorSpace() const override { return color_space_; }
++
++ private:
++  const gfx::ColorSpace color_space_;
++};
++
+ }  // namespace
+ 
+ namespace viz {
+@@ -125,6 +139,23 @@
+   blit_request_ = std::move(blit_request);
+ }
+ 
++void CopyOutputRequest::SetSoftwareDestination(base::span<uint8_t> pixels,
++                                               size_t stride) {
++  DCHECK_EQ(result_format_, ResultFormat::RGBA);
++  DCHECK_EQ(result_destination_, ResultDestination::kSystemMemory);
++  software_destination_ = SoftwareDestination{pixels, stride};
++}
++
++void CopyOutputRequest::SendResultInSoftwareDestination(
++    const gfx::Rect& rect,
++    const gfx::ColorSpace& color_space,
++    TrackedElementRects tracked_rects) {
++  DCHECK(software_destination_);
++  auto result = std::make_unique<SoftwareDestinationResult>(rect, color_space);
++  result->SetTrackedElementRects(std::move(tracked_rects));
++  SendResult(std::move(result));
++}
++
+ void CopyOutputRequest::SendError(CopyOutputResult::Error error) {
+   SendResult(std::make_unique<CopyOutputResult>(result_format_,
+                                                 result_destination_, error));
+@@ -137,6 +168,7 @@
+                   !!result_task_runner_);
+   CHECK(result_task_runner_);
+   CHECK(result_callback_);
++  software_destination_.reset();
+   auto task = base::BindOnce(std::move(result_callback_), std::move(result));
+   result_task_runner_->PostTask(FROM_HERE, std::move(task));
+   // Remove the reference to the task runner (no-op if we didn't have one).
+--- a/components/viz/common/frame_sinks/copy_output_result.h
++++ b/components/viz/common/frame_sinks/copy_output_result.h
+@@ -211,6 +211,10 @@
+   // Returns the color space of the image data returned by ReadRGBAPlane().
+   virtual gfx::ColorSpace GetRGBAColorSpace() const;
+ 
++  // Local Viz result. Its pixels are already in the caller's destination and
++  // cannot be read back from this result.
++  virtual bool IsWrittenToSoftwareDestination() const { return false; }
++
+   void SetTrackedElementRects(TrackedElementRects tracked_element_rects) {
+     tracked_element_rects_ = std::move(tracked_element_rects);
+   }
+--- a/components/viz/service/display/software_renderer.cc
++++ b/components/viz/service/display/software_renderer.cc
+@@ -652,12 +652,60 @@
+   current_canvas_->drawRect(gfx::RectToSkRect(quad->rect), current_paint_);
+ }
+ 
++namespace {
++
++bool CopySoftwareRenderPassDirectly(
++    SkCanvas& canvas,
++    const copy_output::RenderPassGeometry& geometry,
++    const sk_sp<SkColorSpace>& color_space,
++    CopyOutputRequest& request) {
++  const auto& destination = request.software_destination();
++  if (!destination || request.is_scaled() || !request.has_result_selection() ||
++      request.result_selection() != geometry.result_selection ||
++      geometry.result_selection.IsEmpty()) {
++    return false;
++  }
++
++  const SkImageInfo source = canvas.imageInfo();
++  const gfx::Size size = geometry.result_selection.size();
++  if (source.colorType() != kN32_SkColorType ||
++      source.alphaType() != kPremul_SkAlphaType ||
++      (source.colorSpace() &&
++       !SkColorSpace::Equals(source.colorSpace(), color_space.get())) ||
++      !gfx::Rect(source.width(), source.height())
++           .Contains(gfx::Rect(size) + geometry.readback_offset)) {
++    return false;
++  }
++
++  const SkImageInfo info =
++      SkImageInfo::MakeN32Premul(size.width(), size.height(), color_space);
++  if (destination->stride != info.minRowBytes() ||
++      destination->pixels.size() < info.computeMinByteSize() ||
++      !canvas.readPixels(info, destination->pixels.data(), destination->stride,
++                         geometry.readback_offset.x(),
++                         geometry.readback_offset.y())) {
++    return false;
++  }
++
++  request.SendResultInSoftwareDestination(
++      geometry.result_selection, gfx::ColorSpace(*color_space),
++      geometry.tracked_element_rects);
++  return true;
++}
++
++}  // namespace
++
+ void SoftwareRenderer::CopyDrawnRenderPass(
+     const copy_output::RenderPassGeometry& geometry,
+     std::unique_ptr<CopyOutputRequest> request) {
+   sk_sp<SkColorSpace> color_space = CurrentRenderPassSkColorSpace();
+   DCHECK(color_space);
+ 
++  if (CopySoftwareRenderPassDirectly(*current_canvas_, geometry, color_space,
++                                     *request)) {
++    return;
++  }
++
+   SkBitmap bitmap;
+   if (request->is_scaled()) {
+     // Resolve the source for the scaling input: Initialize a SkPixmap that
+--- a/components/viz/service/display/software_renderer_unittest.cc
++++ b/components/viz/service/display/software_renderer_unittest.cc
+@@ -6,16 +6,19 @@
+ 
+ #include <stdint.h>
+ 
++#include <array>
+ #include <memory>
+ #include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
+ #include "base/functional/bind.h"
++#include "base/test/test_future.h"
+ #include "cc/test/pixel_test_utils.h"
+ #include "cc/test/render_pass_test_utils.h"
+ #include "cc/test/resource_provider_test_utils.h"
+ #include "components/viz/client/client_resource_provider.h"
++#include "components/viz/common/frame_sinks/copy_output_request.h"
+ #include "components/viz/common/frame_sinks/copy_output_result.h"
+ #include "components/viz/common/quads/compositor_render_pass.h"
+ #include "components/viz/common/quads/debug_border_draw_quad.h"
+@@ -114,6 +117,72 @@
+   }
+ };
+ 
++TEST_F(SoftwareRendererTest, UnscaledCopyWritesSoftwareDestination) {
++  constexpr int kWidth = 8;
++  constexpr int kHeight = 6;
++  constexpr int kStride = kWidth * 4;
++  const gfx::Rect rect(kWidth, kHeight);
++  auto pass = std::make_unique<AggregatedRenderPass>();
++  pass->SetNew(AggregatedRenderPassId{1}, rect, rect, gfx::Transform());
++  pass->has_transparent_background = true;
++
++  auto* state = pass->CreateAndAppendSharedQuadState();
++  state->SetAll(gfx::Transform(), rect, rect, gfx::MaskFilterInfo(),
++                /*clip=*/std::nullopt, /*contents_opaque=*/false,
++                /*opacity_f=*/1.f, SkBlendMode::kSrcOver,
++                /*sorting_context=*/0, /*layer_id=*/0u,
++                /*fast_rounded_corner=*/false);
++  const gfx::Rect painted(1, 1, 3, 2);
++  auto* quad = pass->CreateAndAppendDrawQuad<SolidColorDrawQuad>();
++  quad->SetNew(state, painted, painted, SkColor4f{1.f, .5f, .25f, .5f}, false);
++
++  std::array<uint8_t, kStride * kHeight> direct_pixels{}, fallback_pixels{};
++  std::array<uint8_t, (kStride + 4) * kHeight> padded_pixels{};
++  using ResultFuture =
++      base::test::TestFuture<std::unique_ptr<CopyOutputResult>>;
++  ResultFuture direct, fallback, padded;
++  auto add_request = [&](ResultFuture& result, base::span<uint8_t> pixels,
++                         size_t stride) {
++    auto request = std::make_unique<CopyOutputRequest>(
++        CopyOutputRequest::ResultFormat::RGBA,
++        CopyOutputRequest::ResultDestination::kSystemMemory,
++        result.GetCallback());
++    request->set_result_selection(rect);
++    if (!pixels.empty()) {
++      request->SetSoftwareDestination(pixels, stride);
++    }
++    pass->copy_requests.push_back(std::move(request));
++  };
++  add_request(direct, direct_pixels, kStride);
++  add_request(fallback, {}, 0);
++  add_request(padded, padded_pixels, kStride + 4);
++
++  // Use a non-root render pass: the standard test output device's root
++  // canvas is opaque, whereas the pass backing is premultiplied N32.
++  auto root = std::make_unique<AggregatedRenderPass>();
++  const gfx::Rect root_rect(device_viewport_size_);
++  root->SetNew(AggregatedRenderPassId{2}, root_rect, root_rect, gfx::Transform());
++  AggregatedRenderPassList list;
++  list.push_back(std::move(pass));
++  list.push_back(std::move(root));
++  renderer_->DrawFrame(&list, 1.f, device_viewport_size_, display_color_spaces_,
++                       {}, {});
++  renderer_->SwapBuffersSkipped();
++
++  auto written = direct.Take();
++  auto bitmap = fallback.Take();
++  auto stride_mismatch = padded.Take();
++  ASSERT_FALSE(written->IsEmpty());
++  ASSERT_TRUE(bitmap->ReadRGBAPlane(fallback_pixels, kStride));
++  EXPECT_NE(fallback_pixels[1 * kStride + 1 * 4 + 3], 0);
++  EXPECT_TRUE(written->IsWrittenToSoftwareDestination());
++  EXPECT_FALSE(written->ScopedAccessSkBitmap().bitmap().readyToDraw());
++  EXPECT_EQ(written->GetRGBAColorSpace(), bitmap->GetRGBAColorSpace());
++  EXPECT_EQ(direct_pixels, fallback_pixels);
++  EXPECT_FALSE(stride_mismatch->IsWrittenToSoftwareDestination());
++  EXPECT_TRUE(stride_mismatch->ScopedAccessSkBitmap().bitmap().readyToDraw());
++}
++
+ TEST_F(SoftwareRendererTest, SolidColorQuad) {
+   gfx::Size outer_size(100, 100);
+   gfx::Size inner_size(98, 98);
+--- a/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
++++ b/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
+@@ -1217,6 +1217,11 @@
+   }
+ 
+   // Request a copy of the next frame from the frame sink.
++#if BUILDFLAG(IS_LINUX)
++  // The result callback takes ownership of this frame (and its writable
++  // mapping) below. Only offer the full, packed ARGB plane for a guest copy.
++  VideoFrame* const destination_frame = frame_capture.frame.get();
++#endif
+   auto request = std::make_unique<CopyOutputRequest>(
+       VideoPixelFormatToCopyOutputRequestFormat(pixel_format_),
+       should_capture_texture_results
+@@ -1241,6 +1246,17 @@
+   // in `frame`, and the current contents.
+   request->set_result_selection(gfx::Rect(content_rect.size()));
+ 
++#if BUILDFLAG(IS_LINUX)
++  if (alloy_guest_is_runtime() &&
++      buffer_format_preference_ == mojom::BufferFormatPreference::kDefault &&
++      pixel_format_ == media::PIXEL_FORMAT_ARGB && !request->is_scaled() &&
++      overlays_.empty() && content_rect == destination_frame->visible_rect()) {
++    request->SetSoftwareDestination(
++        destination_frame->GetWritableVisiblePlaneData(VideoFrame::Plane::kARGB),
++        destination_frame->stride(VideoFrame::Plane::kARGB));
++  }
++#endif
++
+   if (blit_request) {
+     request->set_blit_request(std::move(*blit_request));
+   }
+@@ -1382,15 +1398,18 @@
+   } else if (pixel_format_ == media::PIXEL_FORMAT_ARGB ||
+              pixel_format_ == media::PIXEL_FORMAT_RGBAF16) {
+     if (buffer_format_preference_ == mojom::BufferFormatPreference::kDefault) {
+-      int stride = frame->stride(VideoFrame::Plane::kARGB);
+-      // Note: ResultFormat::RGBA CopyOutputResult's format currently is
+-      // kN32_SkColorType, which can be RGBA or BGRA depending on the platform.
+-      const size_t subrect_offset =
+-          content_rect.y() * stride + content_rect.x() * 4;
+-      const base::span<uint8_t> pixels =
+-          frame->GetWritableVisiblePlaneData(VideoFrame::Plane::kARGB)
+-              .subspan(subrect_offset);
+-      bool success = result->ReadRGBAPlane(pixels, stride);
++      bool success = result->IsWrittenToSoftwareDestination();
++      if (!success) {
++        int stride = frame->stride(VideoFrame::Plane::kARGB);
++        // Note: ResultFormat::RGBA CopyOutputResult's format currently is
++        // kN32_SkColorType, which can be RGBA or BGRA depending on the platform.
++        const size_t subrect_offset =
++            content_rect.y() * stride + content_rect.x() * 4;
++        const base::span<uint8_t> pixels =
++            frame->GetWritableVisiblePlaneData(VideoFrame::Plane::kARGB)
++                .subspan(subrect_offset);
++        success = result->ReadRGBAPlane(pixels, stride);
++      }
+       if (success) {
+         frame->set_color_space(result->GetRGBAColorSpace());
+         UMA_HISTOGRAM_CAPTURE_DURATION(

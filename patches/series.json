@@ -1472,6 +1472,31 @@
       "patch": "cef/0232-app-network-api-implementation.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0233-alloy-runtime-style.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0234-prune-inactive-cef-facades.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0235-prune-cef-app-network-and-chrome-facades.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0236-baseline-alloy-cef-api-hashes.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0237-complete-linked-cef-test-migration.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

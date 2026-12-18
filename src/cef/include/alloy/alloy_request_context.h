@@ -6,6 +6,7 @@
 #pragma once
 
 #include "include/cef_request_context.h"
+#include "include/cef_request_context_handler.h"
 #include "include/alloy/alloy_profile.h"
 
 #if CEF_API_ADDED(CEF_EXPERIMENTAL)

@@ -1,0 +1,320 @@
+--- a/libcef/browser/browser_host_create.cc
++++ b/libcef/browser/browser_host_create.cc
+@@ -5,7 +5,7 @@
+ 
+ #include "cef/include/cef_browser.h"
+ #include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
+-#include "cef/libcef/browser/chrome/chrome_browser_host_impl.h"
++#include "cef/libcef/browser/alloy/alloy_runtime_style.h"
+ #include "cef/libcef/browser/chrome/views/chrome_child_window.h"
+ #include "cef/libcef/browser/context.h"
+ #include "cef/libcef/browser/thread_util.h"
+@@ -50,6 +50,11 @@
+     const CefBrowserSettings& settings,
+     CefRefPtr<CefDictionaryValue> extra_info,
+     CefRefPtr<CefRequestContext> request_context) {
++  if (!alloy::IsRuntimeStyleSupported(
++          windowInfo.runtime_style, windowInfo.windowless_rendering_enabled)) {
++    return false;
++  }
++
+   // Verify that the context is in a valid state.
+   if (!CONTEXT_STATE_VALID()) {
+     DCHECK(false) << "context not valid";
+@@ -108,6 +113,11 @@
+     const CefBrowserSettings& settings,
+     CefRefPtr<CefDictionaryValue> extra_info,
+     CefRefPtr<CefRequestContext> request_context) {
++  if (!alloy::IsRuntimeStyleSupported(
++          windowInfo.runtime_style, windowInfo.windowless_rendering_enabled)) {
++    return nullptr;
++  }
++
+   // Verify that the context is in a valid state.
+   if (!CONTEXT_STATE_VALID()) {
+     DCHECK(false) << "context not valid";
+@@ -269,12 +279,7 @@
+ CefRefPtr<CefBrowserHostBase> CefBrowserHostBase::Create(
+     CefBrowserCreateParams& create_params) {
+   if (create_params.IsChromeStyle()) {
+-    if (auto browser =
+-            chrome_child_window::MaybeCreateChildBrowser(create_params)) {
+-      return browser.get();
+-    }
+-    auto browser = ChromeBrowserHostImpl::Create(create_params);
+-    return browser.get();
++    return nullptr;
+   }
+ 
+   auto browser = AlloyBrowserHostImpl::Create(create_params);
+--- a/libcef/browser/browser_info_manager.cc
++++ b/libcef/browser/browser_info_manager.cc
+@@ -9,6 +9,7 @@
+ #include "base/command_line.h"
+ #include "base/logging.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "cef/libcef/browser/alloy/alloy_runtime_style.h"
+ #include "cef/libcef/browser/browser_guest_util.h"
+ #include "cef/libcef/browser/browser_host_base.h"
+ #include "cef/libcef/browser/browser_platform_delegate.h"
+@@ -209,6 +210,12 @@
+     }
+   }
+ 
++  if (allow && !alloy::IsRuntimeStyleSupported(
++                   window_info.runtime_style,
++                   window_info.windowless_rendering_enabled)) {
++    return false;
++  }
++
+   if (allow) {
+     CefBrowserCreateParams create_params;
+     create_params.MaybeSetWindowInfo(window_info, /*allow_alloy_style=*/true,
+--- a/libcef/browser/views/browser_view_impl.cc
++++ b/libcef/browser/views/browser_view_impl.cc
+@@ -7,6 +7,7 @@
+ #include <memory>
+ #include <optional>
+ 
++#include "cef/libcef/browser/alloy/alloy_runtime_style.h"
+ #include "cef/libcef/browser/browser_event_util.h"
+ #include "cef/libcef/browser/browser_host_base.h"
+ #include "cef/libcef/browser/chrome/views/chrome_browser_view.h"
+@@ -38,7 +39,7 @@
+ bool ComputeAlloyStyle(
+     CefBrowserViewDelegate* cef_delegate,
+     bool is_devtools_popup,
+-    std::optional<cef_runtime_style_t> opener_runtime_style) {
++    cef_runtime_style_t opener_runtime_style) {
+   if (is_devtools_popup) {
+     // Alloy style is not supported with Chrome DevTools popups.
+     if (cef_delegate &&
+@@ -49,25 +50,19 @@
+     return false;
+   }
+ 
+-  if (opener_runtime_style) {
+-    // Popup style must match the opener style.
+-    const bool opener_alloy_style =
+-        *opener_runtime_style == CEF_RUNTIME_STYLE_ALLOY;
+-    if (cef_delegate) {
+-      const auto requested_style = cef_delegate->GetBrowserRuntimeStyle();
+-      if (requested_style != CEF_RUNTIME_STYLE_DEFAULT &&
+-          requested_style != (opener_alloy_style ? CEF_RUNTIME_STYLE_ALLOY
+-                                                 : CEF_RUNTIME_STYLE_CHROME)) {
+-        LOG(ERROR)
+-            << "GetBrowserRuntimeStyle() for popups must match opener style";
+-      }
++  // Popup style must match the opener style.
++  const bool opener_alloy_style =
++      opener_runtime_style == CEF_RUNTIME_STYLE_ALLOY;
++  if (cef_delegate) {
++    const auto requested_style = cef_delegate->GetBrowserRuntimeStyle();
++    if (requested_style != CEF_RUNTIME_STYLE_DEFAULT &&
++        requested_style != (opener_alloy_style ? CEF_RUNTIME_STYLE_ALLOY
++                                               : CEF_RUNTIME_STYLE_CHROME)) {
++      LOG(ERROR)
++          << "GetBrowserRuntimeStyle() for popups must match opener style";
+     }
+-    return opener_alloy_style;
+   }
+-
+-  // Chrome style is the default unless Alloy is specifically requested.
+-  return cef_delegate &&
+-         cef_delegate->GetBrowserRuntimeStyle() == CEF_RUNTIME_STYLE_ALLOY;
++  return opener_alloy_style;
+ }
+ 
+ }  // namespace
+@@ -107,6 +102,12 @@
+     CefRefPtr<CefBrowserViewDelegate> delegate) {
+   CEF_REQUIRE_UIT_RETURN(nullptr);
+ 
++  const auto style = delegate ? delegate->GetBrowserRuntimeStyle()
++                              : CEF_RUNTIME_STYLE_DEFAULT;
++  if (!alloy::IsRuntimeStyleSupported(style)) {
++    return nullptr;
++  }
++
+   if (!request_context) {
+     request_context = CefRequestContext::GetGlobalContext();
+   }
+@@ -120,8 +121,7 @@
+   }
+ 
+   CefRefPtr<CefBrowserViewImpl> browser_view =
+-      new CefBrowserViewImpl(delegate, /*is_devtools_popup=*/false,
+-                             /*opener_runtime_style=*/std::nullopt);
++      new CefBrowserViewImpl(delegate, /*is_alloy_style=*/true);
+   browser_view->SetPendingBrowserCreateParams(
+       window_info, client, url, settings, extra_info, request_context);
+   browser_view->Initialize();
+@@ -137,8 +137,9 @@
+     cef_runtime_style_t opener_runtime_style) {
+   CEF_REQUIRE_UIT_RETURN(nullptr);
+ 
+-  CefRefPtr<CefBrowserViewImpl> browser_view =
+-      new CefBrowserViewImpl(delegate, is_devtools, opener_runtime_style);
++  CefRefPtr<CefBrowserViewImpl> browser_view = new CefBrowserViewImpl(
++      delegate,
++      ComputeAlloyStyle(delegate.get(), is_devtools, opener_runtime_style));
+   browser_view->Initialize();
+   browser_view->SetDefaults(settings);
+   return browser_view;
+@@ -382,12 +383,9 @@
+ 
+ CefBrowserViewImpl::CefBrowserViewImpl(
+     CefRefPtr<CefBrowserViewDelegate> delegate,
+-    bool is_devtools_popup,
+-    std::optional<cef_runtime_style_t> opener_runtime_style)
++    bool is_alloy_style)
+     : ParentClass(delegate),
+-      is_alloy_style_(ComputeAlloyStyle(delegate.get(),
+-                                        is_devtools_popup,
+-                                        opener_runtime_style)),
++      is_alloy_style_(is_alloy_style),
+       weak_ptr_factory_(this) {}
+ 
+ void CefBrowserViewImpl::SetPendingBrowserCreateParams(
+--- a/libcef/browser/views/browser_view_impl.h
++++ b/libcef/browser/views/browser_view_impl.h
+@@ -112,8 +112,7 @@
+   // Always call Initialize() after creation.
+   // |delegate| may be nullptr.
+   CefBrowserViewImpl(CefRefPtr<CefBrowserViewDelegate> delegate,
+-                     bool is_devtools_popup,
+-                     std::optional<cef_runtime_style_t> opener_runtime_style);
++                     bool is_alloy_style);
+ 
+   void SetPendingBrowserCreateParams(
+       const CefWindowInfo& window_info,
+--- a/libcef/browser/views/window_impl.cc
++++ b/libcef/browser/views/window_impl.cc
+@@ -8,6 +8,7 @@
+ 
+ #include "base/i18n/rtl.h"
+ #include "base/memory/raw_ptr.h"
++#include "cef/libcef/browser/alloy/alloy_runtime_style.h"
+ #include "cef/libcef/browser/browser_event_util.h"
+ #include "cef/libcef/browser/thread_util.h"
+ #include "cef/libcef/browser/views/browser_view_impl.h"
+@@ -142,6 +143,12 @@
+     CefRefPtr<CefWindowDelegate> delegate,
+     gfx::AcceleratedWidget parent_widget) {
+   CEF_REQUIRE_UIT_RETURN(nullptr);
++  const auto style = delegate ? delegate->GetWindowRuntimeStyle()
++                              : CEF_RUNTIME_STYLE_DEFAULT;
++  if (!alloy::IsRuntimeStyleSupported(style)) {
++    return nullptr;
++  }
++
+   CefRefPtr<CefWindowImpl> window = new CefWindowImpl(delegate);
+   window->Initialize();
+   window->CreateWidget(parent_widget);
+@@ -912,7 +919,7 @@
+     : ParentClass(delegate) {}
+ 
+ CefWindowView* CefWindowImpl::CreateRootView() {
+-  return new CefWindowView(delegate(), this);
++  return new CefWindowView(delegate(), this, /*is_alloy_style=*/true);
+ }
+ 
+ void CefWindowImpl::InitializeRootView() {
+--- a/libcef/browser/views/window_view.cc
++++ b/libcef/browser/views/window_view.cc
+@@ -373,21 +373,6 @@
+   widget->SetBounds(gfx::Rect(position, size));
+ }
+ 
+-bool ComputeAlloyStyle(CefWindowDelegate* cef_delegate) {
+-  const auto default_style = CEF_RUNTIME_STYLE_CHROME;
+-
+-  auto result_style = default_style;
+-
+-  if (cef_delegate) {
+-    auto requested_style = cef_delegate->GetWindowRuntimeStyle();
+-    if (requested_style != CEF_RUNTIME_STYLE_DEFAULT) {
+-      result_style = requested_style;
+-    }
+-  }
+-
+-  return result_style == CEF_RUNTIME_STYLE_ALLOY;
+-}
+-
+ }  // namespace
+ 
+ // Manages the views-based root window. This object will be deleted when the
+@@ -495,10 +480,11 @@
+ };
+ 
+ CefWindowView::CefWindowView(CefWindowDelegate* cef_delegate,
+-                             Delegate* window_delegate)
++                             Delegate* window_delegate,
++                             bool is_alloy_style)
+     : ParentClass(cef_delegate),
+       window_delegate_(window_delegate),
+-      is_alloy_style_(ComputeAlloyStyle(cef_delegate)) {
++      is_alloy_style_(is_alloy_style) {
+   DCHECK(window_delegate_);
+ }
+ 
+--- a/libcef/browser/views/window_view.h
++++ b/libcef/browser/views/window_view.h
+@@ -48,7 +48,9 @@
+ 
+   // |cef_delegate| may be nullptr.
+   // |window_delegate| must be non-nullptr.
+-  CefWindowView(CefWindowDelegate* cef_delegate, Delegate* window_delegate);
++  CefWindowView(CefWindowDelegate* cef_delegate,
++                Delegate* window_delegate,
++                bool is_alloy_style);
+   ~CefWindowView() override;
+ 
+   CefWindowView(const CefWindowView&) = delete;
+--- a/tests/cefclient/browser/main_context_impl.cc
++++ b/tests/cefclient/browser/main_context_impl.cc
+@@ -85,28 +85,9 @@
+     use_views_ = false;
+   }
+ 
+-  // Whether Alloy style will be used.
+-  use_alloy_style_ = command_line_->HasSwitch(switches::kUseAlloyStyle);
+-
+-  if (use_windowless_rendering_ && !use_alloy_style_) {
+-    LOG(WARNING) << "Windowless rendering requires Alloy style.";
+-    use_alloy_style_ = true;
+-  }
+-
+-  // Whether to use a native parent window.
+-  const bool use_chrome_native_parent =
+-      command_line->HasSwitch(switches::kUseNative);
+-
+-#if defined(OS_MAC)
+-  if (use_chrome_native_parent && !use_alloy_style_) {
+-    // MacOS does not support Chrome style with native parent. See issue #3294.
+-    LOG(WARNING) << "Native parent on MacOS requires Alloy style";
+-    use_alloy_style_ = true;
+-  }
+-#endif
+-
+-  if (!use_views_ && !use_chrome_native_parent && !use_windowless_rendering_) {
+-    LOG(WARNING) << "Chrome runtime defaults to the Views framework.";
++  use_alloy_style_ = true;
++  if (!command_line->HasSwitch(switches::kUseNative) &&
++      !use_windowless_rendering_) {
+     use_views_ = true;
+   }
+ 
+--- a/tests/cefclient/browser/views_window.cc
++++ b/tests/cefclient/browser/views_window.cc
+@@ -1125,9 +1125,7 @@
+     SetBrowserView(browser_view);
+   }
+ 
+-  use_alloy_style_window_ =
+-      use_alloy_style_ &&
+-      !command_line_->HasSwitch(switches::kUseChromeStyleWindow);
++  use_alloy_style_window_ = use_alloy_style_;
+ 
+   const bool is_normal_type = type_ == WindowType::NORMAL;
+ 

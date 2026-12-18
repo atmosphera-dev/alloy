@@ -34,7 +34,7 @@ PACKAGE_PASS = 'GUEST_PACKAGE_PASS'
 ARK_PASS = 'GUEST_ARK_HARDWARE_PASS'
 ACCEPTANCE_PASS = 'GUEST_ACCEPTANCE_PASS'
 SDK_PASS = 'SDK_EXAMPLES_PASS'
-SDK_API_HASH = 'df53c790737a8f53a98218f4ed5b4f5957babcff'
+SDK_API_HASH = '9d46f6e01f966e6d39cff66ce2a643df3c95802e'
 SDK_EXAMPLES = TOOLS / 'guest_test_support/sdk_examples'
 # Same Linux header inventory as CEF's tools/make_distrib.py.
 SDK_HEADER_LISTS = {
@@ -45,6 +45,17 @@ SDK_HEADER_LISTS = {
 SDK_BUILD_HEADERS = (
     'cef_api_versions.h', 'cef_color_ids.h', 'cef_command_ids.h', 'cef_config.h',
     'cef_pack_resources.h', 'cef_pack_strings.h', 'cef_version.h',
+)
+EXCLUDED_CEF_HEADERS = (
+    'cef_media_router', 'cef_component_updater', 'cef_server',
+    'cef_command_handler', 'cef_urlrequest', 'cef_crash_util',
+)
+EXCLUDED_CEF_SYMBOLS = (
+    'cef_launch_process', 'cef_urlrequest_create', 'cef_server_create',
+    'cef_begin_tracing', 'cef_end_tracing', 'cef_media_router_get_global',
+    'cef_crash_reporting_enabled', 'cef_set_crash_key_value',
+    'cef_preference_manager_get_chrome_variations_as_switches',
+    'cef_preference_manager_get_chrome_variations_as_strings',
 )
 
 RUNTIME_BINARIES = ('libcef.so', 'alloy_guest_host', 'alloy_guest_engine',
@@ -448,6 +459,33 @@ def sdk_example_hash(text, log):
     return hashes[0]
 
 
+def check_sdk_exclusions(out, sdk, evidence, env):
+    results = {}
+    for base in EXCLUDED_CEF_HEADERS:
+        for compiler, language, header in (
+            ('c++', 'c++', f'include/{base}.h'),
+            ('cc', 'c', f'include/capi/{base}_capi.h'),
+        ):
+            command = [compiler, '-fsyntax-only', '-x', language, '-I', str(sdk), '-']
+            result = subprocess.run(command, input=f'#include "{header}"\n',
+                                    cwd=sdk, env=dict(env, LC_ALL='C'), text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            log = evidence / (Path(header).stem + '.log')
+            log.write_text(f'COMMAND {json.dumps(command)}\n{result.stdout}')
+            require(not (sdk / header).exists() and result.returncode == 1 and
+                    f'{header}: No such file or directory' in result.stdout,
+                    f'Expected unavailable SDK header {header}: {log}')
+            results[header] = digest(log)
+
+    lib = out / 'libcef.so'
+    log = evidence / 'exports.log'
+    exports = run_logged(['nm', '-D', '--format=posix', lib], log, env)
+    symbols = {line.split()[0].partition('@')[0] for line in exports.splitlines()[1:] if line}
+    leaked = set(EXCLUDED_CEF_SYMBOLS) & symbols
+    require(not leaked, f'Excluded CEF symbols exported: {sorted(leaked)}: {log}')
+    return dict(headers=results, symbols=list(EXCLUDED_CEF_SYMBOLS), exports_sha256=digest(log))
+
+
 def run_sdk_examples(out, evidence):
     env = {key: os.environ[key] for key in ('PATH', 'TMPDIR', 'LANG') if key in os.environ}
     env['LD_LIBRARY_PATH'] = str(out)
@@ -476,9 +514,12 @@ def run_sdk_examples(out, evidence):
             observations[language] = dict(cef_api_hash=sdk_example_hash(run_logged([binary], log, env), log),
                                           source_sha256=digest(source), dependencies_sha256=digest(dependencies),
                                           build_sha256=digest(case / 'build.log'), run_sha256=digest(log))
+        excluded = evidence / 'exclusions'
+        excluded.mkdir()
+        exclusions = check_sdk_exclusions(out, sdk, excluded, env)
     result = evidence / 'sdk-examples.json'
     save(result, dict(configuration=out.name, libcef_sha256=digest(out / 'libcef.so'),
-                      examples=observations))
+                      examples=observations, exclusions=exclusions))
     print(SDK_PASS, flush=True)
     return dict(passing((SDK_PASS,), result), cef_api_hash=SDK_API_HASH)
 

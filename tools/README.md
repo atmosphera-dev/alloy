@@ -100,9 +100,9 @@ LevelDB's optional diagnostic `LOG` writer shares the build gate; database
 contents and write-ahead journals retain their normal behavior.
 
 The same build gate makes file-based NetLog, SSL-key logging, startup/background
-tracing, CEF tracing and local crash reporting unavailable in product builds.
-`chrome://net-export` is unavailable. `CefBeginTracing` and `CefEndTracing`
-return false without writing a supplied or temporary file. Recording owners
+tracing and local crash reporting unavailable in product builds.
+`chrome://net-export` is unavailable. The CEF SDK omits `CefBeginTracing`,
+`CefEndTracing` and the crash reporting API. Recording owners
 select memory backing for CDP trace/resource streams until the embedder
 reads/closes them; explicit functional exports retain the file-backed stream
 default. File tracing and DevTools media recording requests are rejected.
@@ -114,7 +114,7 @@ retained without URLs, configuration, timestamps or diagnostic history.
 V8 diagnostic output flags use its native read-only compile-time representation
 in product builds, including logfile/profiler/compiler graph/dump paths;
 verification retains the upstream mutable diagnostics. Normal optimization
-inputs and all public CEF headers/ABI are retained.
+inputs remain available.
 Reporting/NEL emits its live observer notifications in product, then drops the
 report instead of retaining it for retry/delivery or history queries. Its
 endpoint/policy configuration remains functional state. Verification retains

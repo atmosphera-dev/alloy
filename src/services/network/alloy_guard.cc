@@ -299,6 +299,17 @@ AlloyGuard::Decision AlloyGuard::DecideRequest(int hash,
                 owner_hash > 0 ? owner_hash : 0);
 }
 
+AlloyGuard::Decision AlloyGuard::DecideRequestFromFactory(
+    int hash, std::string_view endpoint, std::string_view source,
+    bool trusted_factory, int owner_hash) {
+  if (net::IsAlloyAppPurposeAnnotation(hash) &&
+      (!trusted_factory ||
+       (net::IsAlloyAppDownloadOwner(hash) && owner_hash != hash))) {
+    return Decide(hash, endpoint, source, Operation::kUntrustedAppRequest);
+  }
+  return DecideRequest(hash, endpoint, source, trusted_factory ? owner_hash : 0);
+}
+
 AlloyGuard::Decision AlloyGuard::Decide(int hash, std::string_view endpoint,
                                       std::string_view source,
                                       Operation operation, int owner_hash) {
@@ -392,8 +403,20 @@ AlloyGuard::BlockReason AlloyGuard::BaselineDenial(const Decision& result,
         return BlockReason::kTrafficToggleOff;
       break;
     }
-    case TrafficClass::kBrowserService:
-      return BlockReason::kGuardClassDenied;
+    case TrafficClass::kBrowserService: {
+      const bool reviewed_app_traffic =
+          (operation == Operation::kRequest &&
+           net::IsAlloyAppPurposeAnnotation(hash)) ||
+          (operation == Operation::kOwnedDns &&
+           net::IsAlloyAppPurposeAnnotation(owner_hash)) ||
+          (operation == Operation::kDownloadContinuation &&
+           net::IsAlloyAppDownloadOwner(owner_hash));
+      if (!reviewed_app_traffic)
+        return operation == Operation::kUntrustedAppRequest
+                   ? BlockReason::kBypassClosed
+                   : BlockReason::kGuardClassDenied;
+      break;
+    }
     case TrafficClass::kUnannotated:
       return BlockReason::kUnannotatedDenied;
     default:
@@ -416,7 +439,8 @@ AlloyGuard::BlockReason AlloyGuard::BaselineDenial(const Decision& result,
     }
   } else if (operation == Operation::kDownloadContinuation) {
     if (!net::IsAlloyDownloadContinuation(hash) ||
-        !net::IsAlloyPageDownloadOwner(owner_hash)) {
+        (!net::IsAlloyPageDownloadOwner(owner_hash) &&
+         !net::IsAlloyAppDownloadOwner(owner_hash))) {
       return BlockReason::kBypassClosed;
     }
   } else if (owner_hash &&

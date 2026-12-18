@@ -1,0 +1,77 @@
+# SPDX-FileCopyrightText: 2026 Alex Indigo
+# SPDX-License-Identifier: LGPL-3.0-or-later
+import("//testing/test.gni")
+
+source_set("app_network") {
+  sources = [
+    "app_download.cc",
+    "app_download.h",
+    "app_request.cc",
+    "app_request.h",
+  ]
+  public_deps = [
+    "//base",
+    "//net",
+    "//services/network/public/cpp",
+    "//url",
+  ]
+  deps = [
+    "//components/download/public/common:public",
+    "//components/keyed_service/core",
+  ]
+}
+
+source_set("browser_context") {
+  sources = [
+    "app_network_context.cc",
+    "app_network_context.h",
+  ]
+  public_deps = [
+    ":app_network",
+    "//components/download/public/common:public",
+  ]
+  deps = [
+    "//components/keyed_service/content",
+    "//content/public/browser",
+  ]
+}
+
+test("alloy_app_network_unittests") {
+  sources = [ "app_network_unittest.cc" ]
+  deps = [
+    ":browser_context",
+    "//base/test:run_all_unittests",
+    "//base/test:test_support",
+    "//components/download/public/common:public",
+    "//components/keyed_service/content",
+    "//components/keyed_service/core",
+    "//content/public/browser",
+    "//content/test:test_support",
+    "//mojo/core/embedder",
+    "//services/network:test_support",
+    "//services/network/public/mojom",
+    "//testing/gtest",
+  ]
+}
+
+if (is_linux) {
+  executable("alloy_app_network_boundary_unittests") {
+    testonly = true
+    sources = [ "app_network_boundary_unittest.cc" ]
+    configs += [
+      "//cef:libcef_includes_config",
+      "//cef/libcef/features:config",
+    ]
+    deps = [
+      "//base/test:test_support",
+      "//cef:libcef",
+      "//cef:libcef_static",
+      "//cef:libcef_test_support",
+      "//components/download/public/common:public",
+      "//content/public/browser",
+      "//net",
+      "//net:test_support",
+      "//testing/gtest",
+    ]
+  }
+}

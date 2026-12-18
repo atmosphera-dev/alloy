@@ -27,6 +27,7 @@ group("alloy_api_test_support") {
   testonly = true
   deps = [
     "api_compatibility:alloy_api_compatibility_unittests",
+    "app_network:alloy_app_network_unittests",
     "navigation_mock:alloy_navigation_mock_unittests",
     "//brave/browser/renderer_context_menu/test:unit_tests",
     "//brave/browser/ui/views/frame:unit_tests",

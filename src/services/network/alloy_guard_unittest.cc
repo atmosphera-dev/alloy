@@ -41,7 +41,8 @@ TEST_F(AlloyGuardTest, PinnedCatalogDefaultDeny) {
       "service_worker_update_checker", "websocket_stream",
       "websocket_basic_stream", "webrtc_peer_connection",
       "webrtc_rtc_transport", "alloy_webrtc_manager",
-      "alloy_webtransport_page", "favicon_loader"};
+      "alloy_webtransport_page", "favicon_loader", "alloy_app_adblock_subscription",
+      "alloy_app_embedder_asset", "alloy_app_download"};
   EXPECT_GE(guard->Catalog().size(), 599u);
   for (const auto& entry : guard->Catalog()) {
     SCOPED_TRACE(entry.id);
@@ -72,6 +73,109 @@ TEST_F(AlloyGuardTest, ClassesAndMissingAnnotations) {
                                   "page", "boundary", -1).allowed);
   EXPECT_FALSE(guard->DecideRequest(guard->Hash("reporting"), "collector",
                                    "boundary", guard->Hash("navigation_url_loader")).allowed);
+}
+
+TEST_F(AlloyGuardTest, ReviewedAppPurposesAdmitOnlyTheirOwnTraffic) {
+  auto guard = base::MakeRefCounted<AlloyGuard>();
+  constexpr std::string_view url = "https://example.com/asset";
+  for (std::string_view id : {"alloy_app_adblock_subscription",
+                              "alloy_app_embedder_asset",
+                              "alloy_app_download"}) {
+    SCOPED_TRACE(id);
+    const int owner = AlloyGuard::Hash(id);
+    const auto initial = guard->DecideRequest(owner, url, "URLLoader");
+    EXPECT_TRUE(initial.allowed);
+    EXPECT_EQ(initial.traffic_class, C::kBrowserService);
+    EXPECT_EQ(initial.annotation_id, id);
+    EXPECT_TRUE(guard->DecideRequestFromFactory(owner, url, "Factory", true,
+                                               owner).allowed);
+    EXPECT_EQ(guard->DecideRequestFromFactory(owner, url, "Factory", false,
+                                             owner).reason,
+              AlloyGuard::BlockReason::kBypassClosed);
+
+    const auto dns = guard->Decide(AlloyGuard::Hash("alloy_native_dns"),
+                                   "example.com", "HostResolver",
+                                   Op::kOwnedDns, owner);
+    EXPECT_TRUE(dns.allowed);
+    EXPECT_EQ(dns.traffic_class, C::kBrowserService);
+    EXPECT_EQ(dns.originating_annotation_id, id);
+    EXPECT_FALSE(guard->Decide(owner, "example.com", "HostResolver",
+                               Op::kStandaloneDns).allowed);
+    EXPECT_FALSE(guard->DecideRequest(AlloyGuard::Hash("navigation_url_loader"),
+                                      url, "URLLoader", owner).allowed);
+  }
+  for (std::string_view id : {"missing", "reporting",
+                              "alloy_app_unreviewed_purpose"}) {
+    SCOPED_TRACE(id);
+    EXPECT_FALSE(guard->DecideRequest(AlloyGuard::Hash(id), url,
+                                      "URLLoader").allowed);
+  }
+}
+
+TEST_F(AlloyGuardTest, AppPurposeParentalDenialsDeliverTransientEvents) {
+  using Reason = AlloyGuard::BlockReason;
+  auto guard = base::MakeRefCounted<AlloyGuard>();
+  std::vector<AlloyGuard::BlockEvent> events;
+  guard->SetBlockEventObserver(
+      base::SequencedTaskRunner::GetCurrentDefault(),
+      base::BindLambdaForTesting(
+          [&](AlloyGuard::BlockEvent event) { events.push_back(std::move(event)); }));
+  constexpr std::string_view url = "https://files.example.com/asset";
+  const int owner = AlloyGuard::Hash("alloy_app_embedder_asset");
+
+  ASSERT_TRUE(guard->SetParentalPolicy({AlloyGuard::ClassBit(C::kBrowserService),
+                                       {}}));
+  EXPECT_EQ(guard->DecideRequest(owner, url, "URLLoader").reason,
+            Reason::kParentalPolicyDenied);
+  ASSERT_TRUE(guard->SetParentalPolicy({0, {"example.com"}}));
+  EXPECT_EQ(guard->DecideRequest(owner, url, "Redirect").reason,
+            Reason::kParentalPolicyDenied);
+  EXPECT_EQ(guard->Decide(AlloyGuard::Hash("alloy_native_dns"),
+                          "files.example.com", "HostResolver", Op::kOwnedDns,
+                          owner).reason,
+            Reason::kParentalPolicyDenied);
+  EXPECT_TRUE(events.empty());
+  tasks_.RunUntilIdle();
+  ASSERT_EQ(events.size(), 3u);
+  EXPECT_EQ(events[0].entry_point, "URLLoader");
+  EXPECT_EQ(events[1].entry_point, "Redirect");
+  EXPECT_EQ(events[2].entry_point, "HostResolver");
+  for (const auto& event : events) {
+    EXPECT_EQ(event.reason, Reason::kParentalPolicyDenied);
+    EXPECT_EQ(event.traffic_class, C::kBrowserService);
+  }
+}
+
+TEST_F(AlloyGuardTest, AppDownloadContinuationsPreserveNonPageOwnership) {
+  auto guard = base::MakeRefCounted<AlloyGuard>();
+  constexpr std::string_view url = "https://example.com/archive";
+  const int app_download = AlloyGuard::Hash("alloy_app_download");
+  EXPECT_FALSE(net::IsAlloyPageDownloadOwner(app_download));
+  EXPECT_FALSE(guard->DecideRequestFromFactory(app_download, url, "Factory",
+                                              true, 0).allowed);
+  for (std::string_view id : {"download_manager_resume", "parallel_download_job"}) {
+    SCOPED_TRACE(id);
+    const int transport = AlloyGuard::Hash(id);
+    const auto app = guard->DecideRequest(transport, url, "download", app_download);
+    EXPECT_TRUE(app.allowed);
+    EXPECT_EQ(app.traffic_class, C::kBrowserService);
+    EXPECT_EQ(app.originating_annotation_id, "alloy_app_download");
+    const auto page = guard->DecideRequest(
+        transport, url, "download", AlloyGuard::Hash("navigation_url_loader"));
+    EXPECT_TRUE(page.allowed);
+    EXPECT_EQ(page.traffic_class, C::kPageDownload);
+    for (int invalid : {0, AlloyGuard::Hash("alloy_app_embedder_asset"),
+                        AlloyGuard::Hash("alloy_app_adblock_subscription")}) {
+      EXPECT_FALSE(guard->DecideRequest(transport, url, "download", invalid).allowed);
+    }
+    ASSERT_TRUE(guard->SetParentalPolicy({AlloyGuard::ClassBit(C::kBrowserService),
+                                         {}}));
+    EXPECT_EQ(guard->DecideRequest(transport, url, "download", app_download).reason,
+              AlloyGuard::BlockReason::kParentalPolicyDenied);
+    EXPECT_TRUE(guard->DecideRequest(
+        transport, url, "download", AlloyGuard::Hash("navigation_url_loader")).allowed);
+    ASSERT_TRUE(guard->SetParentalPolicy({}));
+  }
 }
 
 TEST_F(AlloyGuardTest, TogglesAndRetainedCapabilityRecheck) {

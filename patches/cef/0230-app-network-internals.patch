@@ -1,0 +1,11 @@
+diff --git a/BUILD.gn b/BUILD.gn
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -1192,6 +1192,7 @@
+     deps += [ "//chrome/browser/spellchecker" ]
+   }
+   deps += [ "//components/spellcheck:buildflags" ]
++  deps += [ "//brave/alloy/app_network:browser_context" ]
+   if (is_linux) {
+     deps += [ "//brave/alloy/guest:session", "//brave/alloy/guest/media",
+               "//brave/alloy/guest/media:reference_time" ]

@@ -1452,6 +1452,31 @@
       "patch": "cef/0230-status-api-implementation.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0229-app-network-boundary.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0230-app-network-internals.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0231-app-network-api-types.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0232-app-network-api-implementation.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "brave-core/0233-app-network-shutdown-registration.patch",
+      "root": "brave",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

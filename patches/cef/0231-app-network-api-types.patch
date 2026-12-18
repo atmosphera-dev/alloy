@@ -1,0 +1,19 @@
+diff --git a/include/internal/cef_types.h b/include/internal/cef_types.h
+--- a/include/internal/cef_types.h
++++ b/include/internal/cef_types.h
+@@ -4529,5 +4529,14 @@
+   ALLOY_EMBEDDED_SCOPE_PER_OUTER_SITE,
+   ALLOY_EMBEDDED_SCOPE_PER_TAB,
+ } alloy_status_embedded_scope_t;
+-
++
++///
++/// EXPERIMENTAL: Reviewed purpose for an embedder-owned request or download.
++///
++typedef enum {
++  ALLOY_APP_REQUEST_PURPOSE_ADBLOCK_SUBSCRIPTION,
++  ALLOY_APP_REQUEST_PURPOSE_EMBEDDER_ASSET,
++  ALLOY_APP_REQUEST_PURPOSE_APP_DOWNLOAD,
++} alloy_app_request_purpose_t;
++
+ #endif

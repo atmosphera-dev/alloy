@@ -49,3 +49,25 @@ test("alloy_app_network_unittests") {
     "//testing/gtest",
   ]
 }
+
+if (is_linux) {
+  executable("alloy_app_network_boundary_unittests") {
+    testonly = true
+    sources = [ "app_network_boundary_unittest.cc" ]
+    configs += [
+      "//cef:libcef_includes_config",
+      "//cef/libcef/features:config",
+    ]
+    deps = [
+      "//base/test:test_support",
+      "//cef:libcef",
+      "//cef:libcef_static",
+      "//cef:libcef_test_support",
+      "//components/download/public/common:public",
+      "//content/public/browser",
+      "//net",
+      "//net:test_support",
+      "//testing/gtest",
+    ]
+  }
+}

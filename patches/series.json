@@ -1462,6 +1462,16 @@
       "patch": "cef/0230-app-network-internals.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0231-app-network-api-types.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0232-app-network-api-implementation.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

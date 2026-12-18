@@ -25,6 +25,7 @@
 #include "services/network/public/mojom/url_response_head.mojom.h"
 #include "services/network/test/test_url_loader_factory.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "url/origin.h"
 
 namespace alloy {
 namespace {
@@ -183,15 +184,20 @@ TEST(AppDownloadTest, OnlyTheReviewedAppDownloadCanClaimOwnership) {
     ASSERT_TRUE(annotation);
     download::DownloadUrlParameters params(GURL("https://example.com/file"),
                                            *annotation);
+    const auto page = url::Origin::Create(GURL("https://page.example"));
+    params.set_initiator(page);
     const bool app_download = purpose == Purpose::kAppDownload;
     EXPECT_EQ(ConfigureAppDownload(params, u"example.bin"), app_download);
     EXPECT_FALSE(net::IsAlloyPageDownloadOwner(params.alloy_download_owner()));
     if (app_download) {
       EXPECT_EQ(params.alloy_download_owner(), annotation->unique_id_hash_code);
+      EXPECT_FALSE(params.initiator());
       EXPECT_EQ(params.suggested_name(), u"example.bin");
       EXPECT_TRUE(params.skip_service_worker_interception());
     } else {
       EXPECT_EQ(params.alloy_download_owner(), 0);
+      ASSERT_TRUE(params.initiator());
+      EXPECT_EQ(page, *params.initiator());
     }
   }
 }

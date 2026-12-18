@@ -1,11 +1,11 @@
 diff --git a/BUILD.gn b/BUILD.gn
 --- a/BUILD.gn
 +++ b/BUILD.gn
-@@ -1182,6 +1182,7 @@
-   deps += [ "//brave/alloy/site_records:capabilities" ]
-   sources += [ "libcef/browser/alloy/alloy_guard_impl.cc",
-                "libcef/browser/alloy/alloy_guard_impl.h" ]
+@@ -1192,6 +1192,7 @@
+     deps += [ "//chrome/browser/spellchecker" ]
+   }
+   deps += [ "//components/spellcheck:buildflags" ]
 +  deps += [ "//brave/alloy/app_network:browser_context" ]
-   deps += [ "//chrome/browser/net" ]
    if (is_linux) {
      deps += [ "//brave/alloy/guest:session", "//brave/alloy/guest/media",
+               "//brave/alloy/guest/media:reference_time" ]

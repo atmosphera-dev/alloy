@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "include/capi/alloy/alloy_app_network_capi.h"
 #include "include/capi/alloy/alloy_capture_capi.h"
 #include "include/capi/alloy/alloy_guard_capi.h"
 #include "include/capi/alloy/alloy_guest_session_capi.h"

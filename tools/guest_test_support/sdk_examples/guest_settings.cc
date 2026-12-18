@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "include/alloy/alloy_app_network.h"
 #include "include/alloy/alloy_capture.h"
 #include "include/alloy/alloy_guard.h"
 #include "include/alloy/alloy_guest_session.h"

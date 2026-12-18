@@ -208,6 +208,7 @@ TEST(GuestResources, SlowLaneSendReturnsWithoutWaiting) {
 }
 TEST(GuestExtensions, OneWireFormatForAllFeatures) {
   for (size_t i = 0; i < kFeatureNames.size(); ++i) {
+    SCOPED_TRACE(kFeatureNames[i]);
     ExtensionRequest original{static_cast<Feature>(i), 123, "operation", std::string("a\0b", 3)};
     std::string payload;
     ASSERT_TRUE(PackExtension(original, &payload));
@@ -225,9 +226,14 @@ TEST(GuestExtensions, OneWireFormatForAllFeatures) {
     EXPECT_EQ(1234567u, response.completed_us);
     EXPECT_EQ(original.payload, response.payload);
   }
+  // The loop includes both kGuard and kStatus; the next wire ID is invalid.
+  static_assert(static_cast<size_t>(Feature::kStatus) + 1 ==
+                kFeatureNames.size());
   ExtensionRequest decoded;
   std::string invalid;
-  PackFields({"7", "1", "operation", "payload"}, &invalid);
+  ASSERT_TRUE(PackFields(
+      {std::to_string(kFeatureNames.size()), "1", "operation", "payload"},
+      &invalid));
   EXPECT_FALSE(UnpackExtension(invalid, &decoded));
 }
 TEST(GuestExtensions, ConcurrentCallsShareOwnerAndCompleteOnce) {

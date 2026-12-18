@@ -3,9 +3,12 @@
 #ifndef CEF_LIBCEF_BROWSER_ALLOY_ALLOY_STATUS_IMPL_H_
 #define CEF_LIBCEF_BROWSER_ALLOY_ALLOY_STATUS_IMPL_H_
 
-#include "base/functional/callback_forward.h"
+#include "base/functional/callback.h"
+#include "base/memory/raw_ref.h"
 #include "brave/alloy/status/data_readiness.h"
 #include "cef/include/alloy/alloy_status.h"
+
+class Profile;
 
 namespace alloy::status {
 
@@ -25,6 +28,23 @@ CefRefPtr<AlloyDataReadiness> MakeReadiness(DataReadinessSnapshot data);
 CefRefPtr<AlloyEffectiveProtection> MakeProtection(ProtectionSnapshot data);
 
 using ReadinessDelivery = base::RepeatingCallback<void(DataReadinessSnapshot)>;
+
+// Subscriptions live on the UI sequence for the request context wrapper that
+// registered them. The wrapper keeps its browser context alive.
+class ReadinessObservation final : public DataReadiness::Observer {
+ public:
+  ReadinessObservation(Profile& profile, ReadinessDelivery delivery);
+  void OnDataReadinessChanged(DataProvider, ProviderReadiness) override;
+
+ private:
+  const raw_ref<Profile> profile_;
+  const ReadinessDelivery delivery_;
+  DataReadinessSnapshot last_;
+  base::ScopedClosureRunner process_;
+  base::ScopedClosureRunner adblock_;
+  base::ScopedClosureRunner dictionary_;
+};
+
 bool ObserveReadiness(CefRefPtr<CefRequestContext> context,
                       ReadinessDelivery delivery);
 std::optional<DataReadinessSnapshot> ReadReadiness(

@@ -14,6 +14,7 @@
 #include "cef/include/cef_api_hash.h"
 #include "cef/include/cef_app.h"
 #include "cef/include/cef_command_line.h"
+#include "cef/include/cef_request_context_handler.h"
 #include "cef/include/cef_values.h"
 #include "content/public/browser/network_service_util.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -94,6 +95,56 @@ TEST(RegularStatus, CopiesReadinessAndRetiresPendingObserver) {
   EXPECT_GT(after->Get(kProvider)->GetGeneration(), first->GetGeneration());
   EXPECT_TRUE(observer->observed->GetDictionary("fr"));
   EXPECT_FALSE(observer->observed->GetDictionary("de"));
+}
+
+class SharingHandler final : public CefRequestContextHandler {
+ private:
+  IMPLEMENT_REFCOUNTING(SharingHandler);
+};
+
+TEST(RegularStatus, ReadinessRegistrationsBelongToIndividualContextWrappers) {
+  auto context = CefRequestContext::GetGlobalContext();
+  ASSERT_TRUE(context);
+  auto shared = CefRequestContext::CreateContext(context, new SharingHandler);
+  ASSERT_TRUE(shared);
+  ASSERT_NE(context.get(), shared.get());
+  ASSERT_TRUE(shared->IsSame(context));
+  ASSERT_TRUE(shared->IsSharingWith(context));
+  // The first test can leave a dictionary selected in the global profile.
+  ASSERT_TRUE(SetDictionary(*context, "en-US"));
+  DrainUi();
+
+  CefRefPtr<ReadinessObserver> first = new ReadinessObserver;
+  CefRefPtr<ReadinessObserver> second = new ReadinessObserver;
+  ASSERT_TRUE(AlloyObserveDataReadiness(context, first));
+  base::ScopedClosureRunner unbind(base::BindOnce(
+      [](CefRefPtr<CefRequestContext> owner) {
+        EXPECT_TRUE(AlloyObserveDataReadiness(owner, nullptr));
+      },
+      context));
+  ASSERT_TRUE(AlloyObserveDataReadiness(shared, second));
+  base::RunLoop failed(base::RunLoop::Type::kNestableTasksAllowed);
+  second->failed = failed.QuitClosure();
+  ASSERT_TRUE(SetDictionary(*context, "fr"));
+  failed.Run();
+  second->failed.Reset();
+  DrainUi();
+  EXPECT_GT(first->calls, 0);
+  EXPECT_GT(second->calls, 0);
+  const int first_calls = first->calls;
+  const int second_calls = second->calls;
+
+  ASSERT_TRUE(SetDictionary(*context, "de"));
+  ASSERT_TRUE(AlloyObserveDataReadiness(shared, nullptr));
+  DrainUi();
+  EXPECT_GT(first->calls, first_calls);
+  EXPECT_EQ(second->calls, second_calls);
+
+  ASSERT_TRUE(AlloyObserveDataReadiness(shared, second));
+  ASSERT_TRUE(SetDictionary(*context, "en-US"));
+  shared = nullptr;
+  DrainUi();
+  EXPECT_EQ(second->calls, second_calls);
 }
 
 TEST(RegularStatus, ExposesCapabilityAndReadOnlyProtection) {

@@ -7,6 +7,7 @@
 
 #include "brave/alloy/status/data_readiness.h"
 #include "brave/components/brave_shields/core/common/shields_settings.mojom-shared.h"
+#include "net/cookies/cookie_setting_override.h"
 
 class GURL;
 
@@ -17,6 +18,15 @@ namespace content {
 class BrowserContext;
 class RenderFrameHost;
 }  // namespace content
+namespace content_settings {
+class CookieSettings;
+}  // namespace content_settings
+namespace net {
+class IsolationInfo;
+}  // namespace net
+namespace url {
+class Origin;
+}  // namespace url
 namespace alloy::site_records {
 enum class EmbeddedStateScope;
 }  // namespace alloy::site_records
@@ -43,6 +53,12 @@ struct EffectiveProtection {
 DataReadinessSnapshot ReadAdblockReadiness(content::BrowserContext& context);
 
 bool HasExplicitAdblockOwner(content::BrowserContext& context);
+
+CookieBlocking ReadCookieBlocking(
+    const content_settings::CookieSettings& cookies,
+    const url::Origin& origin,
+    const net::IsolationInfo* document_isolation,
+    net::CookieSettingOverrides document_overrides);
 
 EffectiveProtection ReadProtectionSettings(
     brave_shields::BraveShieldsSettingsService& shields,

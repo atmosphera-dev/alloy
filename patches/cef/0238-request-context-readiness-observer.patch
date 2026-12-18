@@ -1,0 +1,64 @@
+--- a/libcef/browser/request_context_impl.h
++++ b/libcef/browser/request_context_impl.h
+@@ -26,6 +26,10 @@
+ class Registrar;
+ }
+
++namespace alloy::status {
++class ReadinessObservation;
++}
++
+ class CefBrowserContext;
+
+ // Implementation of the CefRequestContext interface. All methods are thread-
+@@ -86,6 +90,10 @@
+   // after the browser context has been initialized.
+   CefBrowserContext* GetBrowserContext();
+
++  // UI thread. Replaces this wrapper's registration, or clears it on nullptr.
++  void SetAlloyReadinessObservation(
++      std::unique_ptr<alloy::status::ReadinessObservation> observation);
++
+   // If the context is fully initialized execute |callback|, otherwise
+   // store it until the context is fully initialized.
+   void ExecuteWhenBrowserContextInitialized(base::OnceClosure callback);
+@@ -249,6 +257,7 @@
+
+   std::unique_ptr<pref_helper::Registrar> pref_registrar_;
+   std::unique_ptr<setting_helper::Registrar> setting_registrar_;
++  std::unique_ptr<alloy::status::ReadinessObservation> readiness_observation_;
+
+   IMPLEMENT_REFCOUNTING_DELETE_ON_UIT(CefRequestContextImpl);
+ };
+--- a/libcef/browser/request_context_impl.cc
++++ b/libcef/browser/request_context_impl.cc
+@@ -15,6 +15,7 @@
+ #include "base/atomic_sequence_num.h"
+ #include "base/logging.h"
+ #include "base/strings/stringprintf.h"
++#include "cef/libcef/browser/alloy/alloy_status_impl.h"
+ #include "cef/libcef/browser/browser_context.h"
+ #include "cef/libcef/browser/context.h"
+ #include "cef/libcef/browser/prefs/pref_helper.h"
+@@ -348,6 +349,8 @@
+ CefRequestContextImpl::~CefRequestContextImpl() {
+   CEF_REQUIRE_UIT();
+
++  readiness_observation_.reset();
++
+   if (browser_context_) {
+     // May result in |browser_context_| being deleted if no other
+     // CefRequestContextImpl are referencing it.
+@@ -355,6 +358,12 @@
+   }
+ }
+
++void CefRequestContextImpl::SetAlloyReadinessObservation(
++    std::unique_ptr<alloy::status::ReadinessObservation> observation) {
++  CEF_REQUIRE_UIT();
++  readiness_observation_ = std::move(observation);
++}
++
+ // static
+ CefRefPtr<CefRequestContextImpl>
+ CefRequestContextImpl::CreateGlobalRequestContext(

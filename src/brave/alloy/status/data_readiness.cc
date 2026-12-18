@@ -90,17 +90,26 @@ std::optional<uint64_t> DataReadiness::BeginLoad(DataProvider provider) {
 }
 
 void DataReadiness::CompleteLoad(DataProvider provider,
-                                 uint64_t generation,
-                                 bool ready,
-                                 std::optional<std::string> version) {
+                                uint64_t generation,
+                                bool ready,
+                                std::optional<std::string> version) {
+  CompleteLoad(provider, generation,
+               ready ? DataState::kReady : DataState::kFailed,
+               std::move(version));
+}
+
+void DataReadiness::CompleteLoad(DataProvider provider,
+                                uint64_t generation,
+                                DataState terminal_state,
+                                std::optional<std::string> version) {
   base::AutoLock lock(lock_);
   auto& entry = snapshot_.providers[static_cast<std::size_t>(provider)];
   if (entry.state != DataState::kLoading || entry.generation != generation ||
       generation == 0 || directory_ != DirectoryState::kAccepted) {
     return;
   }
-  entry.state = ready ? DataState::kReady : DataState::kFailed;
-  if (ready) {
+  entry.state = terminal_state;
+  if (terminal_state == DataState::kReady) {
     entry.version = std::move(version);
   }
   Notify(provider, entry);
@@ -167,19 +176,44 @@ void BundledFilterReadiness::RecordEngineResult(
     std::optional<bool> sources_accepted,
     bool engine_loaded) {
   auto& result = engine_results_[is_default_engine ? 0 : 1];
-  if (!sources_accepted && (!result || !engine_loaded)) {
+  if (!sources_accepted) {
+    // Failed replacements leave the previous engine and its inputs in place.
+    if (!engine_loaded || result == EngineResult::kAbsent) {
+      return;
+    }
+    result = EngineResult::kAbsent;
+  } else {
+    result = *sources_accepted && engine_loaded ? EngineResult::kReady
+                                                : EngineResult::kFailed;
+  }
+
+  const auto [primary, additional] = engine_results_;
+  if (primary == EngineResult::kUnreported ||
+      additional == EngineResult::kUnreported) {
     return;
   }
-  result = sources_accepted
-               ? std::make_optional(*sources_accepted && engine_loaded)
-               : std::nullopt;
-  constexpr auto provider = DataProvider::kAdblockFilters;
-  const auto generation = readiness_.BeginLoad(provider);
-  if (generation && (engine_results_[0] || engine_results_[1])) {
-    readiness_.CompleteLoad(provider, *generation,
-                            engine_results_[0].value_or(true) &&
-                                engine_results_[1].value_or(true));
+  auto terminal_state = DataState::kNotConfigured;
+  if (primary == EngineResult::kFailed || additional == EngineResult::kFailed) {
+    terminal_state = DataState::kFailed;
+  } else if (primary == EngineResult::kReady ||
+             additional == EngineResult::kReady) {
+    terminal_state = DataState::kReady;
   }
+  constexpr auto provider = DataProvider::kAdblockFilters;
+  if (const auto generation = readiness_.BeginLoad(provider)) {
+    readiness_.CompleteLoad(provider, *generation, terminal_state);
+  }
+}
+
+bool CustomFilterReadiness::RecordEnginePublication(
+    std::optional<bool> custom_rules,
+    bool source_epoch_current) {
+  // The original epoch may be revoked after the engine swap and before its
+  // reply. The rules still describe the installed engine until it is replaced.
+  if (custom_rules) {
+    active_ = *custom_rules;
+  }
+  return source_epoch_current;
 }
 
 }  // namespace alloy::status

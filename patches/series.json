@@ -1507,6 +1507,11 @@
       "patch": "cef/0237-complete-linked-cef-test-migration.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0238-request-context-readiness-observer.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

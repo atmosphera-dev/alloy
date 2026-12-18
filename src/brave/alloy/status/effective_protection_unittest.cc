@@ -5,10 +5,15 @@
 #include "base/test/task_environment.h"
 #include "brave/alloy/site_records/embedded_state.h"
 #include "brave/components/brave_shields/core/browser/brave_shields_settings_service.h"
+#include "components/content_settings/core/browser/cookie_settings.h"
 #include "components/content_settings/core/browser/host_content_settings_map.h"
+#include "components/content_settings/core/common/content_settings_pattern.h"
+#include "components/privacy_sandbox/privacy_sandbox_prefs.h"
 #include "components/sync_preferences/testing_pref_service_syncable.h"
+#include "net/base/isolation_info.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "url/gurl.h"
+#include "url/origin.h"
 
 namespace alloy::status {
 namespace {
@@ -16,6 +21,45 @@ namespace {
 using brave_shields::mojom::AdBlockMode;
 using brave_shields::mojom::FingerprintMode;
 using site_records::EmbeddedStateScope;
+
+TEST(EffectiveProtectionTest, DocumentCookieAllowOverridesFirstPartyBlock) {
+  base::test::TaskEnvironment task_environment;
+  sync_preferences::TestingPrefServiceSyncable prefs;
+  HostContentSettingsMap::RegisterProfilePrefs(prefs.registry());
+  content_settings::CookieSettings::RegisterProfilePrefs(prefs.registry());
+  privacy_sandbox::RegisterProfilePrefs(prefs.registry());
+  auto map = base::MakeRefCounted<HostContentSettingsMap>(
+      &prefs, false, false, false, false);
+  auto cookies = base::MakeRefCounted<content_settings::CookieSettings>(
+      map.get(), &prefs, false,
+      content_settings::CookieSettings::NoFedCmSharingPermissionsCallback(),
+      "chrome-extension");
+  const GURL outer("https://outer.test/");
+  const GURL embedded("https://embedded.test/");
+  const auto origin = url::Origin::Create(embedded);
+  const auto isolation = net::IsolationInfo::Create(
+      net::IsolationInfo::RequestType::kOther, url::Origin::Create(outer),
+      origin, net::SiteForCookies());
+  const auto embedded_pattern =
+      ContentSettingsPattern::FromURLNoWildcard(embedded);
+  const auto outer_pattern = ContentSettingsPattern::FromURLNoWildcard(outer);
+  cookies->SetDefaultCookieSetting(CONTENT_SETTING_BLOCK);
+  map->SetContentSettingCustomScope(embedded_pattern, outer_pattern,
+                                    ContentSettingsType::COOKIES,
+                                    CONTENT_SETTING_ALLOW);
+
+  EXPECT_EQ(CookieBlocking::kBlock,
+            ReadCookieBlocking(*cookies, origin, nullptr, {}));
+  EXPECT_EQ(CookieBlocking::kAllow,
+            ReadCookieBlocking(*cookies, origin, &isolation, {}));
+  map->SetContentSettingCustomScope(embedded_pattern, outer_pattern,
+                                    ContentSettingsType::COOKIES,
+                                    CONTENT_SETTING_DEFAULT);
+  EXPECT_EQ(CookieBlocking::kBlock,
+            ReadCookieBlocking(*cookies, origin, &isolation, {}));
+  cookies->ShutdownOnUIThread();
+  map->ShutdownOnUIThread();
+}
 
 TEST(EffectiveProtectionTest, ReadsNativeOverridesAndMasksDisabledShields) {
   base::test::TaskEnvironment task_environment;

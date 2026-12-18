@@ -12,6 +12,7 @@
 #include "base/version.h"
 #include "brave/components/brave_shields/core/browser/ad_block_component_filters_provider.h"
 #include "brave/components/brave_shields/core/browser/ad_block_filters_provider_manager.h"
+#include "brave/components/brave_shields/core/browser/ad_block_load_epoch.h"
 #include "brave/components/brave_shields/core/browser/filter_list_catalog_entry.h"
 #include "brave/components/brave_shields/core/common/adblock/rs/src/lib.rs.h"
 #include "brave/components/query_filter/browser/query_filter_component_installer.h"
@@ -78,6 +79,25 @@ TEST(NativeDataReadinessTest, CustomEvidenceRequiresAParsedCustomRule) {
   EXPECT_FALSE(adblock::new_filter_set(false)->load_evidence().custom_rules);
 }
 
+TEST(NativeDataReadinessTest, CommittedCustomEvidenceSurvivesEpochInvalidation) {
+  auto filters = adblock::new_filter_set(false);
+  filters->add_custom_filter_list({'|', '|', 'x', '^'}, 255);
+  brave_shields::AdBlockLoadEpoch epoch;
+  std::optional<bool> committed_rules;
+  ASSERT_TRUE(epoch.Publish(
+      [&] { committed_rules = filters->load_evidence().custom_rules; }));
+  epoch.Revoke();
+
+  CustomFilterReadiness readiness;
+  EXPECT_FALSE(
+      readiness.RecordEnginePublication(committed_rules, epoch.current()));
+  EXPECT_TRUE(readiness.active());
+  EXPECT_TRUE(readiness.RecordEnginePublication(std::nullopt, true));
+  EXPECT_TRUE(readiness.active());
+  EXPECT_TRUE(readiness.RecordEnginePublication(false, true));
+  EXPECT_FALSE(readiness.active());
+}
+
 TEST(NativeDataReadinessTest, EmptyResourceListParses) {
   bool parsed = false;
   auto storage = adblock::new_resource_storage_with_status("[]", parsed);
@@ -114,8 +134,11 @@ TEST(NativeDataReadinessTest, QueryFilterReadinessFollowsTheInstalledParser) {
   base::ScopedTempDir bundle;
   ASSERT_TRUE(bundle.CreateUniqueTempDir());
   const auto rules = bundle.GetPath().AppendASCII("query-filter.json");
-  auto& readiness = ProcessDataReadiness();
-  readiness.SetDirectoryState(DirectoryState::kAccepted);
+  static DataReadiness& readiness = []() -> DataReadiness& {
+    auto& process_readiness = ProcessDataReadiness();
+    process_readiness.SetDirectoryState(DirectoryState::kAccepted);
+    return process_readiness;
+  }();
   component_updater::QueryFilterComponentInstallerPolicy policy;
   const base::Version chrome_version("156.0.8078.48");
 

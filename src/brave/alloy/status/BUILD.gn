@@ -27,7 +27,9 @@ source_set("effective_protection") {
   public_deps = [
     ":data_readiness",
     "//brave/components/brave_shields/core/browser",
+    "//net",
   ]
+  deps = [ "//components/content_settings/core/browser" ]
 }
 
 source_set("effective_protection_profile") {
@@ -62,6 +64,7 @@ test("alloy_status_unittests") {
     "//brave/components/brave_shields/core/browser",
     "//brave/components/query_filter/browser",
     "//components/content_settings/core/browser",
+    "//components/privacy_sandbox:privacy_sandbox_prefs",
     "//components/spellcheck:buildflags",
     "//components/sync_preferences:test_support",
     "//testing/gtest",

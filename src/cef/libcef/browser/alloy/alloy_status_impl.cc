@@ -6,8 +6,6 @@
 #include <vector>
 
 #include "base/functional/bind.h"
-#include "base/memory/raw_ref.h"
-#include "base/supports_user_data.h"
 #include "brave/alloy/site_records/embedded_state.h"
 #include "brave/alloy/site_records/native_profile_configuration.h"
 #include "brave/alloy/status/capabilities.h"
@@ -152,47 +150,6 @@ DataReadinessSnapshot ReadProfile(Profile& profile) {
   return data;
 }
 
-class ReadinessObservation final : public base::SupportsUserData::Data,
-                                   public DataReadiness::Observer {
- public:
-  ReadinessObservation(Profile& profile, ReadinessDelivery delivery)
-      : profile_(profile), delivery_(std::move(delivery)) {
-    process_ = ProcessDataReadiness().Subscribe(this);
-    if (HasExplicitAdblockOwner(profile)) {
-      // Start the admitted native owner if the embedder subscribed before
-      // creating its first view. Stateless contexts cannot create this owner.
-      if (auto* service = brave_shields::AdBlockServiceForContext(profile))
-        adblock_ = service->BundledFiltersReadiness().Subscribe(this);
-    }
-    if (auto* owner = DictionaryOwner(profile, true))
-      dictionary_ = owner->Subscribe(this);
-    last_ = ReadProfile(profile);
-  }
-
-  void OnDataReadinessChanged(DataProvider, ProviderReadiness) override {
-    if (!IsAdmitted(*profile_))
-      return;
-    auto current = ReadProfile(*profile_);
-    if (last_.providers == current.providers &&
-        last_.dictionaries == current.dictionaries)
-      return;
-    last_ = current;
-    // The callback may replace or remove this registration synchronously.
-    auto notify = delivery_;
-    notify.Run(std::move(current));
-  }
-
- private:
-  const raw_ref<Profile> profile_;
-  const ReadinessDelivery delivery_;
-  DataReadinessSnapshot last_;
-  base::ScopedClosureRunner process_;
-  base::ScopedClosureRunner adblock_;
-  base::ScopedClosureRunner dictionary_;
-};
-
-const char kReadinessObserver = 0;
-
 content::RenderFrameHost* ResolveDocument(CefRefPtr<CefBrowser> browser,
                                            CefRefPtr<CefFrame> frame) {
   if (browser && !browser->IsValid())
@@ -262,6 +219,35 @@ static_assert(CookieBlocking::kBlock == static_cast<CookieBlocking>(ALLOY_COOKIE
 
 }  // namespace
 
+ReadinessObservation::ReadinessObservation(Profile& profile,
+                                           ReadinessDelivery delivery)
+    : profile_(profile), delivery_(std::move(delivery)) {
+  process_ = ProcessDataReadiness().Subscribe(this);
+  if (HasExplicitAdblockOwner(profile)) {
+    // Start the admitted native owner if the embedder subscribed before
+    // creating its first view. Stateless contexts cannot create this owner.
+    if (auto* service = brave_shields::AdBlockServiceForContext(profile))
+      adblock_ = service->BundledFiltersReadiness().Subscribe(this);
+  }
+  if (auto* owner = DictionaryOwner(profile, true))
+    dictionary_ = owner->Subscribe(this);
+  last_ = ReadProfile(profile);
+}
+
+void ReadinessObservation::OnDataReadinessChanged(DataProvider,
+                                                   ProviderReadiness) {
+  if (!IsAdmitted(*profile_))
+    return;
+  auto current = ReadProfile(*profile_);
+  if (last_.providers == current.providers &&
+      last_.dictionaries == current.dictionaries)
+    return;
+  last_ = current;
+  // The callback may replace or remove this registration synchronously.
+  auto notify = delivery_;
+  notify.Run(std::move(current));
+}
+
 CefRefPtr<AlloyDataReadiness> MakeReadiness(DataReadinessSnapshot data) {
   return new Readiness(std::move(data));
 }
@@ -281,12 +267,11 @@ bool ObserveReadiness(CefRefPtr<CefRequestContext> context,
   auto* profile = ResolveProfile(context);
   if (!profile)
     return false;
-  if (delivery) {
-    profile->SetUserData(&kReadinessObserver,
-        std::make_unique<ReadinessObservation>(*profile, std::move(delivery)));
-  } else {
-    profile->RemoveUserData(&kReadinessObserver);
-  }
+  auto* impl = static_cast<CefRequestContextImpl*>(context.get());
+  impl->SetAlloyReadinessObservation(
+      delivery
+          ? std::make_unique<ReadinessObservation>(*profile, std::move(delivery))
+          : nullptr);
   return true;
 }
 

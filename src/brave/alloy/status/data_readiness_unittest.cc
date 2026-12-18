@@ -50,7 +50,7 @@ TEST(SpellcheckReadinessTest, DoesNotAcceptEvidenceWithoutDataDirectory) {
             DataState::kDirectoryInvalid);
 }
 
-TEST(DataReadinessTest, BundledEvidenceBelongsToTheOwningServiceAndEngine) {
+TEST(DataReadinessTest, BundledEvidenceWaitsForBothEngineSlotsOfItsOwner) {
   DataReadiness first;
   DataReadiness second;
   first.SetDirectoryState(DirectoryState::kAccepted);
@@ -62,10 +62,14 @@ TEST(DataReadinessTest, BundledEvidenceBelongsToTheOwningServiceAndEngine) {
   filters.RecordEngineResult(true, std::nullopt, true);
   EXPECT_EQ(0u, first.GetSnapshot().Get(provider).generation);
   filters.RecordEngineResult(true, true, true);
+  EXPECT_EQ(DataState::kLoading, first.GetSnapshot().Get(provider).state);
+  filters.RecordEngineResult(false, std::nullopt, true);
   EXPECT_EQ(DataState::kReady, first.GetSnapshot().Get(provider).state);
   EXPECT_EQ(DataState::kLoading, second.GetSnapshot().Get(provider).state);
 
   other_filters.RecordEngineResult(false, true, false);
+  EXPECT_EQ(DataState::kLoading, second.GetSnapshot().Get(provider).state);
+  other_filters.RecordEngineResult(true, std::nullopt, true);
   EXPECT_EQ(DataState::kFailed, second.GetSnapshot().Get(provider).state);
   EXPECT_EQ(DataState::kReady, first.GetSnapshot().Get(provider).state);
 
@@ -76,8 +80,23 @@ TEST(DataReadinessTest, BundledEvidenceBelongsToTheOwningServiceAndEngine) {
   EXPECT_EQ(DataState::kFailed, first.GetSnapshot().Get(provider).state);
   filters.RecordEngineResult(false, std::nullopt, true);
   EXPECT_EQ(DataState::kReady, first.GetSnapshot().Get(provider).state);
+}
+
+TEST(DataReadinessTest, ClearingLastBundledSourceCompletesLoadAsNotConfigured) {
+  DataReadiness readiness;
+  readiness.SetDirectoryState(DirectoryState::kAccepted);
+  BundledFilterReadiness filters(readiness);
+  constexpr auto provider = DataProvider::kAdblockFilters;
+  filters.RecordEngineResult(false, std::nullopt, true);
+  filters.RecordEngineResult(true, true, true);
+  const auto loaded = readiness.GetSnapshot().Get(provider);
+  ASSERT_EQ(DataState::kReady, loaded.state);
+
   filters.RecordEngineResult(true, std::nullopt, true);
-  EXPECT_EQ(DataState::kLoading, first.GetSnapshot().Get(provider).state);
+  const auto cleared = readiness.GetSnapshot().Get(provider);
+  EXPECT_EQ(DataState::kNotConfigured, cleared.state);
+  EXPECT_GT(cleared.generation, loaded.generation);
+  EXPECT_FALSE(cleared.version);
 }
 
 constexpr auto kFilters = DataProvider::kAdblockFilters;

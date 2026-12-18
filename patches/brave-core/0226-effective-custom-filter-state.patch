@@ -159,12 +159,13 @@
  
    void OnDATLoaded(bool is_default_engine, bool success);
    void OnEngineLoaded(
-@@ -341,6 +342,8 @@
+@@ -341,6 +342,9 @@
  
    const std::unique_ptr<alloy::status::DataReadiness> profile_readiness_;
    alloy::status::BundledFilterReadiness bundled_filters_readiness_;
 +  // The custom source belongs to the additional engine only.
-+  bool active_custom_filters_ GUARDED_BY_CONTEXT(sequence_checker_) = false;
++  alloy::status::CustomFilterReadiness custom_filter_readiness_
++      GUARDED_BY_CONTEXT(sequence_checker_);
    std::unique_ptr<SourceProviderObserver> default_service_observer_
        GUARDED_BY_CONTEXT(sequence_checker_);
    std::unique_ptr<SourceProviderObserver> additional_filters_service_observer_
@@ -205,7 +206,7 @@
 +
 +bool AdBlockService::HasActiveCustomFilters() const {
 +  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-+  return !closed_ && active_custom_filters_;
++  return !closed_ && custom_filter_readiness_.active();
  }
  
  AdBlockComponentServiceManager* AdBlockService::component_service_manager() {
@@ -218,16 +219,24 @@
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
    if(closed_)return;
    auto epoch=(is_default_engine ? default_service_observer_ : additional_filters_service_observer_)->epoch();
-@@ -456,13 +461,16 @@
+@@ -456,13 +461,23 @@
              std::move(resources),serialize,std::move(dat)),epoch);
        },is_default_engine,serialize,epoch,std::move(filter_set),std::move(storage),std::move(dat)),
        base::BindOnce([](base::WeakPtr<AdBlockService> self,std::shared_ptr<AdBlockLoadEpoch> epoch,
 -          bool which, bool cached, std::optional<adblock::BundledFilters> sources,
 +          bool which, bool cached, std::optional<adblock::FilterSetEvidence> sources,
            AdBlockEngineWrapper::LoadResult result) {
-         if(!self||!result.current||!epoch->current())return;
-+        if (!which && result.loaded && !result.resources_only) {
-+          self->active_custom_filters_ = sources && sources->custom_rules;
+-        if(!self||!result.current||!epoch->current())return;
++        if (!self || !result.current)
++          return;
++        const bool replaced_additional =
++            !which && result.loaded && !result.resources_only;
++        const auto custom_rules = replaced_additional
++            ? std::make_optional(sources && sources->custom_rules)
++            : std::nullopt;
++        if (!self->custom_filter_readiness_.RecordEnginePublication(
++                custom_rules, epoch->current())) {
++          return;
 +        }
          if (sources) {
            std::optional<bool> accepted;

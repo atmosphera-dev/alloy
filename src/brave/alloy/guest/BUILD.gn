@@ -310,6 +310,7 @@ source_set("stream_client_test_support") {
               "stream/stream_client_unittest.cc" ]
   deps = [ ":foundation", "media:gpu", "//cef:libcef", "//cef:cef_make_headers", "//testing/gtest" ]
   configs += [ "//cef:libcef_autogen_config", "//cef:libcef_includes_config" ]
+  defines = [ "USING_CHROMIUM_INCLUDES" ]
 }
 source_set("media_client_test_support") {
   testonly = true
@@ -317,6 +318,7 @@ source_set("media_client_test_support") {
   deps = [ ":foundation", "media", "//cef:libcef", "//cef:cef_make_headers", "//media",
            "//testing/gtest" ]
   configs += [ "//cef:libcef_autogen_config", "//cef:libcef_includes_config" ]
+  defines = [ "USING_CHROMIUM_INCLUDES" ]
 }
 test("alloy_guest_gpu_lease_unittests") {
   sources = [ "media/gpu_lease_unittest.cc", "media/gpu_lease.cc", "media/gpu_native.cc",

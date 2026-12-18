@@ -14,46 +14,10 @@
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/render_frame_host.h"
-#include "net/base/isolation_info.h"
 #include "net/cookies/alloy_cookie_settings.h"
 #include "url/origin.h"
 
 namespace alloy::status {
-namespace {
-
-// Report native access to unpartitioned cookies. Temporary/partitioned jars
-// can remain usable under a third-party cookie block.
-CookieBlocking ReadCookieBlocking(
-    const content_settings::CookieSettings& cookies,
-    const url::Origin& origin,
-    content::RenderFrameHost* document) {
-  const GURL url = origin.GetURL();
-  const auto first_party = net::SiteForCookies::FromOrigin(origin);
-  if (!cookies.IsFullCookieAccessAllowed(url, first_party, origin, {},
-                                        std::nullopt)) {
-    return CookieBlocking::kBlock;
-  }
-  if (!document) {
-    return cookies.ShouldBlockThirdPartyCookies() ? CookieBlocking::kThirdParty
-                                                  : CookieBlocking::kAllow;
-  }
-
-  auto overrides = document->GetCookieSettingOverrides();
-  net::ApplyAlloyCookieOrigin(
-      content::AlloyConsideredFirstPartyCookieOrigin(
-          content::AlloyDocumentStateOwner(document),
-          document->GetBrowserContext()),
-      url, overrides);
-  const auto& isolation = document->GetIsolationInfoForSubresources();
-  if (!cookies.IsFullCookieAccessAllowed(url, isolation.site_for_cookies(),
-                                        isolation.top_frame_origin(),
-                                        overrides, std::nullopt)) {
-    return CookieBlocking::kThirdParty;
-  }
-  return CookieBlocking::kAllow;
-}
-
-}  // namespace
 
 bool HasExplicitAdblockOwner(content::BrowserContext& context) {
   return site_records::RequestContextPolicy::Get(context) ||
@@ -112,10 +76,20 @@ std::optional<EffectiveProtection> QueryEffectiveProtection(
     return std::nullopt;
   }
 
+  const net::IsolationInfo* isolation = nullptr;
+  net::CookieSettingOverrides overrides;
+  if (document) {
+    isolation = &document->GetIsolationInfoForSubresources();
+    overrides = document->GetCookieSettingOverrides();
+    net::ApplyAlloyCookieOrigin(
+        content::AlloyConsideredFirstPartyCookieOrigin(
+            content::AlloyDocumentStateOwner(document), &context),
+        principal.GetURL(), overrides);
+  }
   auto* adblock = brave_shields::ExistingAdBlockServiceForContext(context);
   return ReadProtectionSettings(
       *shields, shields_origin.GetURL(),
-      ReadCookieBlocking(*cookies, principal, document),
+      ReadCookieBlocking(*cookies, principal, isolation, overrides),
       ReadAdblockReadiness(context),
       adblock && adblock->HasActiveCustomFilters(),
       content::GetAttachedAlloyEmbeddedStateScope(context));

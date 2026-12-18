@@ -3,8 +3,37 @@
 #include "brave/alloy/status/effective_protection.h"
 
 #include "brave/components/brave_shields/core/browser/brave_shields_settings_service.h"
+#include "components/content_settings/core/browser/cookie_settings.h"
+#include "net/base/isolation_info.h"
+#include "url/origin.h"
 
 namespace alloy::status {
+
+// Report native access to unpartitioned cookies. Temporary/partitioned jars
+// can remain usable under a third-party cookie block.
+CookieBlocking ReadCookieBlocking(
+    const content_settings::CookieSettings& cookies,
+    const url::Origin& origin,
+    const net::IsolationInfo* document_isolation,
+    net::CookieSettingOverrides document_overrides) {
+  const GURL url = origin.GetURL();
+  if (document_isolation &&
+      cookies.IsFullCookieAccessAllowed(
+          url, document_isolation->site_for_cookies(),
+          document_isolation->top_frame_origin(), document_overrides,
+          std::nullopt)) {
+    return CookieBlocking::kAllow;
+  }
+  const auto first_party = net::SiteForCookies::FromOrigin(origin);
+  if (!cookies.IsFullCookieAccessAllowed(url, first_party, origin, {},
+                                        std::nullopt)) {
+    return CookieBlocking::kBlock;
+  }
+  if (document_isolation || cookies.ShouldBlockThirdPartyCookies()) {
+    return CookieBlocking::kThirdParty;
+  }
+  return CookieBlocking::kAllow;
+}
 
 EffectiveProtection ReadProtectionSettings(
     brave_shields::BraveShieldsSettingsService& shields,

@@ -95,6 +95,13 @@ class DataReadiness {
   base::ScopedClosureRunner Subscribe(Observer* observer);
 
  private:
+  friend class BundledFilterReadiness;
+
+  void CompleteLoad(DataProvider provider,
+                    uint64_t generation,
+                    DataState terminal_state,
+                    std::optional<std::string> version = std::nullopt);
+
   using ObserverList = base::ObserverListThreadSafe<
       Observer, base::RemoveObserverPolicy::kAddingSequenceOnly>;
 
@@ -123,8 +130,22 @@ class BundledFilterReadiness {
                           bool engine_loaded);
 
  private:
+  enum class EngineResult { kUnreported, kAbsent, kReady, kFailed };
+
   DataReadiness& readiness_;
-  std::array<std::optional<bool>, 2> engine_results_;
+  std::array<EngineResult, 2> engine_results_{};
+};
+
+class CustomFilterReadiness {
+ public:
+  // A value describes a committed replacement of the additional engine.
+  // Returns whether the source epoch may still publish source readiness.
+  bool RecordEnginePublication(std::optional<bool> custom_rules,
+                               bool source_epoch_current);
+  bool active() const { return active_; }
+
+ private:
+  bool active_ = false;
 };
 
 }  // namespace alloy::status

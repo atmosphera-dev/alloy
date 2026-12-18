@@ -1474,6 +1474,11 @@
       "stage": "after-prune"
     },
     {
+      "patch": "brave-core/0233-app-network-shutdown-registration.patch",
+      "root": "brave",
+      "stage": "after-prune"
+    },
+    {
       "patch": "cef/0233-alloy-runtime-style.patch",
       "root": "cef",
       "stage": "after-prune"

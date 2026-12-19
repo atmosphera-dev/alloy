@@ -1254,6 +1254,11 @@
       "stage": "after-prune"
     },
     {
+      "patch": "chromium/0179-guest-headless-angle-gbm.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
       "patch": "chromium/0190-app-microphone-audio-service.patch",
       "root": ".",
       "stage": "after-prune"

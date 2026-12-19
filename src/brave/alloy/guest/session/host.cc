@@ -1219,7 +1219,8 @@ class HostApp final : public CefApp, public CefBrowserProcessHandler {
     // No guest display service. The GPU child uses the same selected node.
     command->AppendSwitchWithValue("ozone-platform", "headless");
     if (startup_compositor_ == StartupCompositor::kGpu) {
-      command->AppendSwitchWithValue("use-gl", "egl");
+      command->AppendSwitchWithValue("use-gl", "angle");
+      command->AppendSwitchWithValue("use-angle", "gles-egl");
       command->AppendSwitchWithValue("alloy-headless-render-node", settings_.gpu_adapter);
       command->AppendSwitch("enable-native-gpu-memory-buffers");
       command->AppendSwitch("disable-accelerated-video-decode");

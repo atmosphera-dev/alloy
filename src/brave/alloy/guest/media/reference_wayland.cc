@@ -190,15 +190,10 @@ class WaylandWindow::State {
     return static_cast<bool>(log);
   }
  private:
-  struct Buffer {
+  struct Buffer : WaylandBufferStorage {
     State* owner = nullptr;
     wl_buffer* proxy = nullptr;
-    void* data = MAP_FAILED;
     size_t bytes = 0;
-    int width = 0, height = 0;
-    bool busy = false;
-    std::shared_ptr<const PixelStorage> source;
-    std::shared_ptr<const WindowGpuPicture> gpu;
     uint64_t reference = 0;
   };
   struct Output {
@@ -549,7 +544,7 @@ class WaylandWindow::State {
   void CreateCursor() {
     auto buffer = std::make_unique<Buffer>();
     if (!Allocate(*buffer, 14, 20, WL_SHM_FORMAT_ARGB8888)) return;
-    auto* pixels = static_cast<uint32_t*>(buffer->data);
+    auto* pixels = reinterpret_cast<uint32_t*>(buffer->ShmPixels(14, 20));
     // A small neutral arrow; keep pointer state independent of page paint.
     for (int y = 0; y < buffer->height; ++y) {
       const int edge = y < 14 ? (y * 3) / 4 : 0;
@@ -613,7 +608,9 @@ class WaylandWindow::State {
     }
   }
   void DrawHud(Buffer& buffer) {
-    interactive_->draw(buffer.data, buffer.width, buffer.height, hud_text_);
+    auto* pixels = buffer.ShmPixels(buffer.width, buffer.height);
+    if (!pixels) { failed_ = true; return; }
+    interactive_->draw(pixels, buffer.width, buffer.height, hud_text_);
     wl_surface_attach(hud_, buffer.proxy, 0, 0);
     wl_surface_damage(hud_, 0, 0, buffer.width, buffer.height);
     wl_surface_commit(hud_);
@@ -625,8 +622,8 @@ class WaylandWindow::State {
     buffer.busy = false;
     if (buffer.gpu) {
       if (!buffer.owner->CompleteGpu(buffer)) { buffer.owner->failed_ = true; return; }
-      wl_buffer_destroy(buffer.proxy); buffer.proxy = nullptr;
       buffer.gpu.reset();
+      buffer.owner->Free(buffer);
     }
   }
   bool CompleteGpu(Buffer& buffer) {
@@ -737,18 +734,27 @@ class WaylandWindow::State {
   bool Allocate(Buffer& buffer, int width, int height, uint32_t format = WL_SHM_FORMAT_XRGB8888) {
     Free(buffer);
     if (width <= 0 || height <= 0 || uint64_t(width) * height * 4 > INT32_MAX) return false;
-    buffer.width = width; buffer.height = height; buffer.bytes = size_t(width) * height * 4;
-    buffer.owner = this;
+    const size_t bytes = size_t(width) * height * 4;
     const int fd = memfd_create("alloy-reference-window", MFD_CLOEXEC);
     if (fd < 0) return false;
-    if (ftruncate(fd, buffer.bytes)) { close(fd); return false; }
-    buffer.data = mmap(nullptr, buffer.bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (buffer.data == MAP_FAILED) { close(fd); return false; }
-    auto* pool = wl_shm_create_pool(shm_, fd, buffer.bytes); close(fd);
+    if (ftruncate(fd, bytes)) { close(fd); return false; }
+    buffer.bytes = bytes;
+    buffer.data = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (!buffer.data || buffer.data == MAP_FAILED) { close(fd); Free(buffer); return false; }
+    auto* pool = wl_shm_create_pool(shm_, fd, bytes);
+    close(fd);
+    if (!pool) { Free(buffer); return false; }
     buffer.proxy = wl_shm_pool_create_buffer(pool, 0, width, height, width * 4, format);
     wl_shm_pool_destroy(pool);
     static const wl_buffer_listener listener{Released};
-    wl_buffer_add_listener(buffer.proxy, &listener, &buffer);
+    if (!buffer.proxy || wl_buffer_add_listener(buffer.proxy, &listener, &buffer) < 0) {
+      Free(buffer);
+      return false;
+    }
+    buffer.owner = this;
+    buffer.width = width;
+    buffer.height = height;
+    buffer.backing = BufferBacking::kShm;
     return true;
   }
   bool Submit(std::shared_ptr<const WindowPicture> picture) {
@@ -764,8 +770,7 @@ class WaylandWindow::State {
     // Repainting the unchanged image should not re-scale its pixels. Prefer
     // the released buffer already holding that immutable image.
     for (auto& buffer : buffers_)
-      if (!buffer->busy && buffer->source == picture->pixels &&
-          buffer->width == buffer_width && buffer->height == buffer_height) {
+      if (buffer->MatchesShmSource(*picture, buffer_width, buffer_height)) {
         free = buffer.get(); break;
       }
     if (!repaint) {
@@ -776,8 +781,9 @@ class WaylandWindow::State {
             !formats_.contains({picture->gpu->format, picture->gpu->modifier})) {
           Emit("display-error", ",\"reason\":\"Native GPU format/modifier or viewport unavailable\""); return false;
         }
-        Free(*free); free->owner = this; free->gpu = picture->gpu; free->reference = picture->reference_us;
+        Free(*free);
         auto* params = zwp_linux_dmabuf_v1_create_params(dmabuf_);
+        if (!params) return false;
         for (size_t i = 0; i < picture->gpu->planes.size(); ++i) {
           const auto& plane = picture->gpu->planes[i];
           zwp_linux_buffer_params_v1_add(params, plane.fd, i, plane.offset, plane.stride,
@@ -787,25 +793,39 @@ class WaylandWindow::State {
             picture->gpu->format, 0);
         zwp_linux_buffer_params_v1_destroy(params);
         static const wl_buffer_listener listener{Released};
-        wl_buffer_add_listener(free->proxy, &listener, free);
+        if (!free->proxy || wl_buffer_add_listener(free->proxy, &listener, free) < 0) {
+          Free(*free);
+          return false;
+        }
+        free->owner = this;
+        free->gpu = picture->gpu;
+        free->reference = picture->reference_us;
         free->width = picture->width;
         free->height = picture->height;
+        free->backing = BufferBacking::kGpu;
         if (!resize_ && !viewport_) viewport_ = wp_viewporter_get_viewport(viewporter_, surface_);
       } else {
-      if ((!free->data || free->width != buffer_width || free->height != buffer_height) &&
-          !Allocate(*free, buffer_width, buffer_height)) return false;
-      if (buffer_width != picture->width && (columns_.size() != size_t(buffer_width) || source_width_ != picture->width)) {
-        columns_.resize(buffer_width); source_width_ = picture->width;
-        for (int x = 0; x < buffer_width; ++x) columns_[x] = size_t(x * int64_t(picture->width) / buffer_width) * 4;
-      }
-      auto* dest = static_cast<uint8_t*>(free->data);
-      if (free->source != picture->pixels) for (int y = 0; y < buffer_height; ++y) {
-        auto* row = picture->pixels->data() + size_t(y * int64_t(picture->height) / buffer_height) * picture->stride;
-        if (buffer_width == picture->width) memcpy(dest + size_t(y) * buffer_width * 4, row, size_t(buffer_width) * 4);
-        else for (int x = 0; x < buffer_width; ++x)
-          memcpy(dest + (size_t(y) * buffer_width + x) * 4, row + columns_[x], 4);
-      }
-      free->source = picture->pixels;
+        if (!free->IsShm(buffer_width, buffer_height) &&
+            !Allocate(*free, buffer_width, buffer_height)) return false;
+        if (!free->MatchesShmSource(*picture, buffer_width, buffer_height)) {
+          if (buffer_width != picture->width &&
+              (columns_.size() != size_t(buffer_width) || source_width_ != picture->width)) {
+            columns_.resize(buffer_width);
+            source_width_ = picture->width;
+            for (int x = 0; x < buffer_width; ++x)
+              columns_[x] = size_t(x * int64_t(picture->width) / buffer_width) * 4;
+          }
+          auto* dest = free->ShmPixels(buffer_width, buffer_height);
+          for (int y = 0; y < buffer_height; ++y) {
+            auto* row = picture->pixels->data() +
+                size_t(y * int64_t(picture->height) / buffer_height) * picture->stride;
+            if (buffer_width == picture->width)
+              memcpy(dest + size_t(y) * buffer_width * 4, row, size_t(buffer_width) * 4);
+            else for (int x = 0; x < buffer_width; ++x)
+              memcpy(dest + (size_t(y) * buffer_width + x) * 4, row + columns_[x], 4);
+          }
+          free->source = picture->pixels;
+        }
       }
     }
     auto pending = std::make_unique<Pending>(Pending{this, ++commit_, clock_(), *picture});

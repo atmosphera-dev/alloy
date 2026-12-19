@@ -46,6 +46,77 @@ TEST(GuestReferenceWayland, PendingRepaintRequiresReleasedSlotForBothSourceKinds
   }
 }
 
+TEST(GuestReferenceWayland, ReleasedGpuBufferRequiresShmAllocation) {
+  WaylandBufferStorage released_gpu;
+  // Even if a released GPU slot retains the requested dimensions, there is
+  // no SHM mapping to write the CPU fallback into.
+  released_gpu.backing = BufferBacking::kGpu;
+  released_gpu.width = 4;
+  released_gpu.height = 2;
+  WindowPicture fallback;
+  fallback.width = released_gpu.width;
+  fallback.height = released_gpu.height;
+  fallback.pixels = std::make_shared<PixelStorage>(32);
+
+  ASSERT_EQ(MAP_FAILED, released_gpu.data);
+  EXPECT_FALSE(released_gpu.IsShm(fallback.width, fallback.height));
+  EXPECT_EQ(nullptr, released_gpu.ShmPixels(fallback.width, fallback.height));
+  EXPECT_FALSE(released_gpu.MatchesShmSource(fallback, fallback.width,
+                                            fallback.height));
+  released_gpu.backing = BufferBacking::kEmpty;
+  EXPECT_EQ(nullptr, released_gpu.ShmPixels(fallback.width, fallback.height));
+}
+
+TEST(GuestReferenceWayland, ReleasedShmBufferReusesMappingAndMatchingPixels) {
+  uint8_t mapping[32] = {};
+  WindowPicture picture;
+  picture.width = 4;
+  picture.height = 2;
+  picture.pixels = std::make_shared<PixelStorage>(sizeof(mapping));
+  WaylandBufferStorage buffer;
+  buffer.backing = BufferBacking::kShm;
+  buffer.data = mapping;
+  buffer.width = picture.width;
+  buffer.height = picture.height;
+  buffer.source = picture.pixels;
+
+  EXPECT_TRUE(buffer.IsShm(picture.width, picture.height));
+  EXPECT_EQ(mapping, buffer.ShmPixels(picture.width, picture.height));
+  EXPECT_TRUE(buffer.MatchesShmSource(picture, picture.width, picture.height));
+  EXPECT_FALSE(buffer.MatchesShmSource(picture, picture.width + 1,
+                                       picture.height));
+  EXPECT_EQ(nullptr, buffer.ShmPixels(picture.width, picture.height + 1));
+  buffer.busy = true;
+  EXPECT_FALSE(buffer.MatchesShmSource(picture, picture.width, picture.height));
+  buffer.busy = false;
+  picture.gpu = std::make_shared<WindowGpuPicture>();
+  EXPECT_FALSE(buffer.MatchesShmSource(picture, picture.width, picture.height));
+  picture.gpu.reset();
+  picture.pixels = std::make_shared<PixelStorage>(sizeof(mapping));
+  EXPECT_FALSE(buffer.MatchesShmSource(picture, picture.width, picture.height));
+  buffer.data = MAP_FAILED;
+  EXPECT_EQ(nullptr, buffer.ShmPixels(picture.width, picture.height));
+  buffer.data = nullptr;
+  EXPECT_EQ(nullptr, buffer.ShmPixels(picture.width, picture.height));
+}
+
+TEST(GuestReferenceWayland, GpuPictureWithoutPixelsNeverHitsShmCache) {
+  WindowPicture picture;
+  picture.width = 4;
+  picture.height = 2;
+  picture.gpu = std::make_shared<WindowGpuPicture>();
+  WaylandBufferStorage released_gpu;
+  released_gpu.backing = BufferBacking::kGpu;
+  released_gpu.width = picture.width;
+  released_gpu.height = picture.height;
+  const WaylandBufferStorage empty;
+
+  ASSERT_EQ(nullptr, picture.pixels);
+  EXPECT_FALSE(released_gpu.MatchesShmSource(picture, picture.width,
+                                            picture.height));
+  EXPECT_FALSE(empty.MatchesShmSource(picture, empty.width, empty.height));
+}
+
 TEST(GuestReferenceWayland, PendingAcquireFenceCannotHideConfigureTimeout) {
   // A connected but silent compositor keeps Run in startup. No real display
   // or GPU is needed to exercise the pending acquire path on the client.

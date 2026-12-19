@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -58,6 +59,30 @@ struct WindowPicture {
   std::string fields;
   std::function<std::string()> identity_fields;
   std::string Fields() const { return fields + (identity_fields ? identity_fields() : ""); }
+};
+enum class BufferBacking { kEmpty, kShm, kGpu };
+
+struct WaylandBufferStorage {
+  BufferBacking backing = BufferBacking::kEmpty;
+  void* data = MAP_FAILED;
+  int width = 0, height = 0;
+  bool busy = false;
+  std::shared_ptr<const PixelStorage> source;
+  std::shared_ptr<const WindowGpuPicture> gpu;
+
+  bool IsShm(int buffer_width, int buffer_height) const {
+    return backing == BufferBacking::kShm && !gpu && data &&
+        data != MAP_FAILED && width == buffer_width && height == buffer_height;
+  }
+  uint8_t* ShmPixels(int buffer_width, int buffer_height) const {
+    return IsShm(buffer_width, buffer_height) ? static_cast<uint8_t*>(data)
+                                             : nullptr;
+  }
+  bool MatchesShmSource(const WindowPicture& picture,
+                        int buffer_width, int buffer_height) const {
+    return !busy && !picture.gpu && picture.pixels &&
+        IsShm(buffer_width, buffer_height) && source == picture.pixels;
+  }
 };
 struct WindowPresentation {
   uint64_t commit = 0, app_us = 0, raw_ns = 0;

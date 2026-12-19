@@ -60,6 +60,9 @@ python3 repo/tools/package_sdk_linux.py --destination sdk
 
 ## Embedding options
 
+See [Building a browser](docs/building-a-browser.md) for end-to-end wiring
+and multi-account designs.
+
 - **In process:** Use `Cef*` for the browser lifecycle, off-screen rendering
   (OSR) or Alloy-style windows. Chrome-style windows and `chrome://settings`
   are unavailable. The [CEF compatibility table](docs/cef-compatibility.md)

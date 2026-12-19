@@ -7,6 +7,9 @@ Alloy's declarations live in `src/cef/include/alloy/` and ship in the SDK under
 the C/C++ wrappers from these declarations. These interfaces are experimental;
 use bindings from the selected Alloy build rather than hand-writing them.
 
+See [Building a browser](building-a-browser.md) for the integration sequence
+and multi-account designs.
+
 | # | Header | Surface |
 |---|---|---|
 | 1 | `alloy_profile.h` | Encrypted profiles, keys, site records and locking |

@@ -20,8 +20,8 @@ Download `alloy-0.1.0-linux-x64.tar.zst` and its `.sha256` file from
 In the download directory, verify the checksum before unpacking:
 
 ```sh
-sha256sum -c alloy-0.1.0-linux-x64.tar.zst.sha256
-tar --zstd -xf alloy-0.1.0-linux-x64.tar.zst
+sha256sum -c alloy-0.1.0-linux-x64.tar.zst.sha256 && \
+  tar --zstd -xf alloy-0.1.0-linux-x64.tar.zst
 ```
 
 Use the headers in `include/`, wrapper and runtime from the same SDK. Do not

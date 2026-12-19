@@ -2,35 +2,90 @@
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
 # Alloy
 
-Alloy is a privacy-first browser engine for embedding in applications. It is
-built from Chromium, Brave and the Chromium Embedded Framework (CEF).
+Alloy is an embeddable browser engine built on Chromium, Brave and the
+Chromium Embedded Framework (CEF). It blocks unsolicited browser background
+traffic and lets your application decide what sites can store, which filters
+to use and when to run a browser in a separate process group.
 
-Alloy powers Wakaba, a browser for kids, but is not specific to it: Alloy
-provides the mechanisms, and the embedding application chooses the policy.
+**Alloy 0.1.0** is the first experimental release. It targets **Linux x64 only**
+and uses Chromium `156.0.8078.48`. Use this release to validate the
+[`Alloy*` API](docs/experimental-api.md) before `1.0.0`; it may still change.
 
-## What it does
+## Get started
 
-- **No automatic phone-home traffic.** The [network guard](docs/guard-api.md)
-  blocks unsolicited browser background traffic and exposes typed traffic
-  classes, traffic toggles, transient block notices and deny-only parental
-  policy. Product builds keep no request or block history or logs.
-- **Embedder-selected blocking lists.** The application supplies its own
+### Use the prebuilt SDK
+
+Download `alloy-0.1.0-linux-x64.tar.zst` and its `.sha256` file from
+[GitHub Releases](https://github.com/atmosphera-dev/alloy/releases).
+In the download directory, verify the checksum before unpacking:
+
+```sh
+sha256sum -c alloy-0.1.0-linux-x64.tar.zst.sha256
+tar --zstd -xf alloy-0.1.0-linux-x64.tar.zst
+```
+
+Use the headers in `include/`, wrapper and runtime from the same SDK. Do not
+mix them with stock CEF or another Alloy build.
+
+- **C++ (CMake 3.20+, C++20):** Add the unpacked SDK with
+  `add_subdirectory("/path/to/alloy-0.1.0-linux-x64" alloy-sdk)` and link
+  your target to `Alloy::wrapper`. CMake builds the wrapper from `libcef_dll/`
+  and links the matching `lib/libcef.so`.
+- **C:** Add the SDK root to your include path, use the headers under
+  `include/capi/`, define `CEF_API_VERSION=CEF_EXPERIMENTAL` and link
+  `lib/libcef.so`.
+
+**Before calling Alloy APIs**, call `cef_api_hash(CEF_API_VERSION, 0)`.
+Stop if the result is null or its contents differ from `CEF_API_HASH_PLATFORM`.
+For 0.1.0, `VERSION.json` records the Linux x64 experimental API hash
+`9d46f6e01f966e6d39cff66ce2a643df3c95802e`.
+
+Keep `lib/` and `Resources/` in their original relative layout. See the
+[SDK guide](tools/sdk_linux/README.md) for executable placement, library
+search paths and sandbox setup. The archive includes notices in `LICENSES/`.
+
+### Build from source
+
+Follow the [Linux build guide](tools/README.md) for the required build
+environment, checkout, patching and build commands. [`pins.json`](pins.json)
+fixes the upstream revisions and tool versions. A full build takes several
+hours; subsequent builds are incremental.
+
+To package the SDK and checksum from a Release build, run this from the
+prepared workspace with this repository in `repo/`:
+
+```sh
+python3 repo/tools/package_sdk_linux.py --destination sdk
+```
+
+## Embedding options
+
+- **In process:** Use `Cef*` for the browser lifecycle, off-screen rendering
+  (OSR) or Alloy-style windows. Chrome-style windows and `chrome://settings`
+  are unavailable. The [CEF compatibility table](docs/cef-compatibility.md)
+  covers 133 exceptions, including removed APIs and runtime restrictions.
+- **Guest mode:** Each [guest session](docs/guest-mode.md) runs in a separate
+  browser process group with one memory-only or stateless context. Your app
+  checks the achieved protection before accepting the session and presents
+  streamed video and PCM audio. A guest view is not a remote `CefBrowser`.
+
+## What your application controls
+
+- **Network policy.** The [network guard](docs/guard-api.md) lets you toggle
+  traffic classes, receive transient block notices and apply deny-only parental
+  policies. Product builds keep no request or block history or logs.
+- **Filter lists and dictionaries.** Supply an optional
   [data directory](docs/data-directory.md) with `--alloy-data-dir`. Alloy ships
   no lists or dictionaries and downloads none automatically. The
   [status API](docs/status-api.md) reports bundled-data readiness, engine
   capabilities and effective protection.
-- **Three profile modes.** [Request contexts](docs/profile-modes.md) can
+- **In-process storage.** [Request contexts](docs/profile-modes.md) can
   refuse site storage (stateless), keep it in RAM (memory-only), or use an
-  encrypted profile unlocked by a password, OS keyring or embedder key
-  provider. [Site records](docs/site-records.md) can be listed and deleted by
-  registrable domain and support decay when unused. Encrypted profiles also
-  support [auto-lock](docs/profile-auto-lock.md).
-- **Guest mode.** Each [Linux guest session](docs/guest-mode.md) runs in an
-  isolated process group, with Landlock write containment in protected mode
-  and no inherited desktop display or session bus access. GUI and windowless
-  embedders can stream video without a display (DMA-BUF when available,
-  shared-memory CPU frames otherwise) and PCM audio, bridge accessibility,
-  and supply integration providers for native UI, clipboard and files.
+  [encrypted profile](docs/encrypted-profiles.md) unlocked with a password,
+  OS keyring or [custom key provider](docs/profile-key-sources.md). You can
+  list and delete [site records](docs/site-records.md) by registrable domain,
+  [expire unused records](docs/profile-decay.md) and configure
+  [auto-lock](docs/profile-auto-lock.md).
 - **Media capture.** One [capture API](docs/capture.md) (`alloy_capture.h`)
   lets the app supply microphone, camera and display capture to regular and
   guest views, with Chromium APM microphone echo cancellation.
@@ -39,25 +94,6 @@ provides the mechanisms, and the embedding application chooses the policy.
   profiles, subject to the guard. A
   [shared Linux input seat](docs/shared-input.md) routes keyboard and pointer
   input to regular off-screen views and guest streams.
-
-## Status
-
-Alloy 0.1.0 is pre-release. The Linux x64 SDK is ready for validation. The
-`Alloy*` API is experimental and may change. Use the headers, wrapper and
-runtime from the same build and follow the
-[experimental API hash check](docs/experimental-api.md).
-
-Limits:
-
-- Linux x64 only.
-- Regular CEF embedders can use off-screen rendering (OSR) or Alloy-style
-  windows. Chrome-style windows and `chrome://settings` are unavailable.
-- Unsupported Chrome-hosted and background-service APIs have been removed
-  from the SDK. The [133-entry CEF compatibility table](docs/cef-compatibility.md)
-  lists what's removed, what remains available with qualifications and what
-  is restricted at runtime.
-
-Upstream versions are pinned in [`pins.json`](pins.json).
 
 ## Repository layout
 
@@ -68,39 +104,6 @@ Upstream versions are pinned in [`pins.json`](pins.json).
 | 3 | `tools/` | Checkout, apply, build, test and packaging tools |
 | 4 | `harness/` | Phone-home regression harness (verification builds only) |
 | 5 | `docs/` | Design notes and API guides |
-
-## Building
-
-See [`tools/README.md`](tools/README.md). Builds/tests run inside the assigned
-DigitalOcean guest `alloy-do-build`, not the source host. The tools support
-`/home/builder/work/alloy` and `/home/builder/work/alloy-b`, each with this
-repository delivered to its own `repo/`. For an already-prepared lane-B checkout,
-run inside that guest from `/home/builder/work/alloy-b`:
-
-```sh
-export TMPDIR=/home/builder/work/alloy-b/tmp
-export PYTHONDONTWRITEBYTECODE=1
-python3 repo/tools/alloy_apply.py --root src --report evidence/apply.json
-python3 repo/tools/alloy_build.py --config release   # product build
-python3 repo/tools/smoke.py --out src/out/Release_Alloy --local-fixture
-python3 repo/tools/alloy_build.py --config verify    # verification build
-python3 repo/tools/smoke.py --out src/out/Verify_Alloy --local-fixture
-```
-
-A full build takes several hours; later builds are incremental.
-
-To assemble the redistributable Linux x64 SDK from the Release build, run in
-the same cloud build VM and workspace:
-
-```sh
-python3 repo/tools/package_sdk_linux.py --destination sdk
-```
-
-The resulting `alloy-0.1.0-linux-x64.tar.zst` contains headers under `include/`,
-wrapper sources under `libcef_dll/` with a CMake build, runtime binaries in
-`lib/`, resources in `Resources/`, `VERSION.json` and `LICENSES/`. A SHA-256
-checksum is written alongside the archive. See the
-[SDK usage guide](tools/sdk_linux/README.md) for linking and runtime layout.
 
 ## License
 

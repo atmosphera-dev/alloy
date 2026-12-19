@@ -1249,6 +1249,11 @@
       "stage": "after-prune"
     },
     {
+      "patch": "chromium/0178-quic-session-key-annotation-parity.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
       "patch": "chromium/0190-app-microphone-audio-service.patch",
       "root": ".",
       "stage": "after-prune"

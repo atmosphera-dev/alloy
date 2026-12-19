@@ -1,0 +1,385 @@
+diff --git a/net/quic/quic_session_pool.cc b/net/quic/quic_session_pool.cc
+index 41d1f96..8f8f824 100644
+--- a/net/quic/quic_session_pool.cc
++++ b/net/quic/quic_session_pool.cc
+@@ -319,6 +319,12 @@ void LogUsingExistingSession(const NetLogWithSource& request_net_log,
+       request_net_log.source());
+ }
+ 
++bool HasOriginatingAnnotationHashMismatch(const QuicSessionKey& lhs,
++                                          const QuicSessionKey& rhs) {
++  return lhs.originating_annotation_hash() !=
++         rhs.originating_annotation_hash();
++}
++
+ void LogSessionKeyMismatch(QuicSessionKeyPartialMatchResult result,
+                            const url::SchemeHostPort destination,
+                            const QuicSessionKey session_key,
+@@ -371,6 +377,9 @@ void LogSessionKeyMismatch(QuicSessionKeyPartialMatchResult result,
+             QuicSessionKeyMismatchedField::kRequireDNSHttpsAlpn)) {
+       mismatched_combinations |= (1 << 2);
+     }
++    if (HasOriginatingAnnotationHashMismatch(session_key, active_key.value())) {
++      total_mismatch++;
++    }
+ 
+     base::UmaHistogramCounts1000(
+         base::StrCat(
+@@ -2171,6 +2180,9 @@ QuicConnectionReuseDetails QuicSessionPool::DetermineQuicConnectionReuseDetails(
+     check_mismatch(
+         session_key.target_network() != target_key.target_network(),
+         QuicSessionNonReuseReason::kNoSessionExisted_KeyMismatch_Other);
++    check_mismatch(
++        HasOriginatingAnnotationHashMismatch(session_key, target_key),
++        QuicSessionNonReuseReason::kNoSessionExisted_KeyMismatch_Other);
+ 
+     // If multiple key fields differ, categorize as MultipleFields rather than
+     // attributing arbitrarily to a single field.
+diff --git a/net/http/http_stream_factory_job.cc b/net/http/http_stream_factory_job.cc
+index da24f96..1d96cb9 100644
+--- a/net/http/http_stream_factory_job.cc
++++ b/net/http/http_stream_factory_job.cc
+@@ -352,7 +352,8 @@ bool HttpStreamFactory::Job::HasAvailableQuicSession() const {
+       request_info_.socket_tag, request_info_.network_anonymization_key,
+       request_info_.secure_dns_policy, require_dns_https_alpn,
+       disable_cert_verification_network_fetches(),
+-      request_info_.target_network);
++      request_info_.target_network,
++      request_info_.originating_annotation.unique_id_hash_code);
+ 
+   // `WS_OVER_H3` requires a QUIC session that supports Extended CONNECT.
+   if (job_type_ == WS_OVER_H3) {
+@@ -374,7 +375,8 @@ bool HttpStreamFactory::Job::TargettedSocketGroupHasActiveSocket() const {
+       destination_, request_info_.privacy_mode,
+       request_info_.network_anonymization_key, request_info_.secure_dns_policy,
+       disable_cert_verification_network_fetches(),
+-      request_info_.target_network);
++      request_info_.target_network,
++      request_info_.originating_annotation.unique_id_hash_code);
+   return pool->HasActiveSocket(connection_group);
+ }
+ 
+diff --git a/net/http/http_stream_factory_job_controller.cc b/net/http/http_stream_factory_job_controller.cc
+index a8c824a..bd154e5 100644
+--- a/net/http/http_stream_factory_job_controller.cc
++++ b/net/http/http_stream_factory_job_controller.cc
+@@ -1153,7 +1153,8 @@ int HttpStreamFactory::JobController::DoCreateJobs() {
+         request_info_.secure_dns_policy,
+         /*require_dns_https_alpn=*/false,
+         disable_cert_verification_network_fetches(),
+-        request_info_.target_network);
++        request_info_.target_network,
++        request_info_.originating_annotation.unique_id_hash_code);
+ 
+     quic::ParsedQuicVersion ws_quic_version =
+         quic::ParsedQuicVersion::Unsupported();
+@@ -1650,7 +1651,8 @@ HttpStreamFactory::JobController::GetAdvertisedAltSvcInternal(
+         request_info.socket_tag, request_info.network_anonymization_key,
+         request_info.secure_dns_policy, /*require_dns_https_alpn=*/false,
+         disable_cert_verification_network_fetches(),
+-        request_info.target_network);
++        request_info.target_network,
++        request_info.originating_annotation.unique_id_hash_code);
+ 
+     GURL destination = CreateAltSvcUrl(
+         request_info.url, alternative_service_info.GetHostPortPair());
+diff --git a/net/quic/quic_session_pool_proxy_job.cc b/net/quic/quic_session_pool_proxy_job.cc
+index 8ac4d35..085c14f 100644
+--- a/net/quic/quic_session_pool_proxy_job.cc
++++ b/net/quic/quic_session_pool_proxy_job.cc
+@@ -195,7 +195,7 @@ int QuicSessionPool::ProxyJob::DoCreateProxySession() {
+       session_key.target_network(), net_log(), &net_error_details_,
+       session_creation_initiator_, connection_management_config_,
+       /*failed_on_default_network_callback=*/CompletionOnceCallback(),
+-      io_callback_);
++      io_callback_, session_key.originating_annotation_hash());
+ }
+ 
+ int QuicSessionPool::ProxyJob::DoCreateProxySessionComplete(int rv) {
+diff --git a/net/quic/quic_session_pool_test_base.h b/net/quic/quic_session_pool_test_base.h
+index 9e0f06a..cfe463b 100644
+--- a/net/quic/quic_session_pool_test_base.h
++++ b/net/quic/quic_session_pool_test_base.h
+@@ -186,6 +186,7 @@ class QuicSessionPoolTestBase : private QuicSessionPoolFeatureInitializer,
+     int cert_verify_flags = 0;
+     GURL url = GURL(kDefaultUrl);
+     handles::NetworkHandle target_network = handles::kInvalidNetworkHandle;
++    int originating_annotation_hash = -1;
+     NetLogWithSource net_log;
+     NetErrorDetails net_error_details;
+     MultiplexedSessionCreationInitiator session_creation_initiator =
+diff --git a/net/quic/quic_session_pool_test_base.cc b/net/quic/quic_session_pool_test_base.cc
+index 9ce6d7b..6653d96 100644
+--- a/net/quic/quic_session_pool_test_base.cc
++++ b/net/quic/quic_session_pool_test_base.cc
+@@ -145,7 +145,8 @@ int QuicSessionPoolTestBase::RequestBuilder::CallRequest() {
+       secure_dns_policy, require_dns_https_alpn, cert_verify_flags, url,
+       target_network, net_log, &net_error_details, session_creation_initiator,
+       connection_management_config,
+-      std::move(failed_on_default_network_callback), std::move(callback));
++      std::move(failed_on_default_network_callback), std::move(callback),
++      originating_annotation_hash);
+ }
+ 
+ QuicSessionPoolFeatureInitializer::QuicSessionPoolFeatureInitializer(
+diff --git a/net/quic/quic_session_pool_test.cc b/net/quic/quic_session_pool_test.cc
+index a0c622f..b9cb6e5 100644
+--- a/net/quic/quic_session_pool_test.cc
++++ b/net/quic/quic_session_pool_test.cc
+@@ -17451,6 +17451,110 @@ TEST_P(QuicSessionPoolTest,
+           .non_reuse_reason);
+ }
+ 
++TEST_P(QuicSessionPoolTest,
++       DetermineQuicConnectionReuseDetails_OriginatingAnnotationMismatch) {
++  base::test::ScopedFeatureList scoped_feature_list;
++  scoped_feature_list.InitAndEnableFeature(
++      features::kPartitionConnectionsByNetworkIsolationKey);
++
++  const url::SchemeHostPort kGoogleDestination(
++      url::kHttpsScheme, "www.google.com", kDefaultServerPort);
++  constexpr int kAnnotationA = 1001;
++  constexpr int kAnnotationB = 2002;
++
++  Initialize();
++
++  ProofVerifyDetailsChromium verify_details = GoogleProofVerifyDetails();
++  crypto_client_stream_factory_.AddProofVerifyDetails(&verify_details);
++  crypto_client_stream_factory_.AddProofVerifyDetails(&verify_details);
++
++  MockQuicData socket_data_a(version_);
++  socket_data_a.AddReadPauseForever();
++  socket_data_a.AddWrite(SYNCHRONOUS, ConstructInitialSettingsPacket());
++  socket_data_a.AddSocketDataToFactory(socket_factory_.get());
++
++  MockQuicData socket_data_b(version_);
++  socket_data_b.AddReadPauseForever();
++  client_maker_.Reset();
++  socket_data_b.AddWrite(SYNCHRONOUS, ConstructInitialSettingsPacket());
++  socket_data_b.AddSocketDataToFactory(socket_factory_.get());
++
++  // Establish an active QUIC session under annotation hash A.
++  RequestBuilder builder_a(this);
++  builder_a.destination = kGoogleDestination;
++  builder_a.url = GURL("https://www.google.com");
++  builder_a.originating_annotation_hash = kAnnotationA;
++  EXPECT_EQ(ERR_IO_PENDING, builder_a.CallRequest());
++  EXPECT_THAT(callback_.WaitForResult(), IsOk());
++  std::unique_ptr<HttpStream> stream_a = CreateStream(&builder_a.request);
++
++  QuicSessionKey key_a(kGoogleDestination.host(), kGoogleDestination.port(),
++                       PRIVACY_MODE_DISABLED, ProxyChain::Direct(),
++                       SessionUsage::kDestination, SocketTag(),
++                       NetworkAnonymizationKey(), SecureDnsPolicy::kAllow,
++                       /*require_dns_https_alpn=*/false,
++                       /*disable_cert_verification_network_fetches=*/false,
++                       handles::kInvalidNetworkHandle, kAnnotationA);
++  EXPECT_TRUE(pool_->CanUseExistingSession(key_a, kGoogleDestination));
++
++  // Same annotation hash reuses the active session synchronously.
++  RequestBuilder builder_a_reuse(this);
++  builder_a_reuse.destination = kGoogleDestination;
++  builder_a_reuse.url = GURL("https://www.google.com");
++  builder_a_reuse.originating_annotation_hash = kAnnotationA;
++  EXPECT_EQ(OK, builder_a_reuse.CallRequest());
++
++  // Different annotation hash with identical upstream fields must not alias or
++  // reuse the session, and must classify as KeyMismatch_Other without aborting.
++  QuicSessionKey key_b(kGoogleDestination.host(), kGoogleDestination.port(),
++                       PRIVACY_MODE_DISABLED, ProxyChain::Direct(),
++                       SessionUsage::kDestination, SocketTag(),
++                       NetworkAnonymizationKey(), SecureDnsPolicy::kAllow,
++                       /*require_dns_https_alpn=*/false,
++                       /*disable_cert_verification_network_fetches=*/false,
++                       handles::kInvalidNetworkHandle, kAnnotationB);
++  EXPECT_FALSE(key_a.CanUseForAliasing(key_b));
++  EXPECT_FALSE(pool_->CanUseExistingSession(key_b, kGoogleDestination));
++  EXPECT_EQ(QuicSessionNonReuseReason::kNoSessionExisted_KeyMismatch_Other,
++            QuicSessionPoolPeer::DetermineQuicConnectionReuseDetailsForTesting(
++                pool_.get(), key_b)
++                .non_reuse_reason);
++
++  // Annotation mismatch combined with another differing field classifies as
++  // MultipleFields.
++  QuicSessionKey key_b_privacy(
++      kGoogleDestination.host(), kGoogleDestination.port(),
++      PRIVACY_MODE_ENABLED, ProxyChain::Direct(), SessionUsage::kDestination,
++      SocketTag(), NetworkAnonymizationKey(), SecureDnsPolicy::kAllow,
++      /*require_dns_https_alpn=*/false,
++      /*disable_cert_verification_network_fetches=*/false,
++      handles::kInvalidNetworkHandle, kAnnotationB);
++  EXPECT_EQ(
++      QuicSessionNonReuseReason::kNoSessionExisted_KeyMismatch_MultipleFields,
++      QuicSessionPoolPeer::DetermineQuicConnectionReuseDetailsForTesting(
++          pool_.get(), key_b_privacy)
++          .non_reuse_reason);
++
++  // Requesting a session under annotation hash B must succeed without hitting
++  // NOTREACHED and must record a non-zero mismatch count in
++  // LogSessionKeyMismatch.
++  base::HistogramTester histogram_tester;
++  TestCompletionCallback callback_b;
++  RequestBuilder builder_b(this);
++  builder_b.destination = kGoogleDestination;
++  builder_b.url = GURL("https://www.google.com");
++  builder_b.originating_annotation_hash = kAnnotationB;
++  builder_b.callback = callback_b.callback();
++  EXPECT_EQ(ERR_IO_PENDING, builder_b.CallRequest());
++  EXPECT_THAT(callback_b.WaitForResult(), IsOk());
++  std::unique_ptr<HttpStream> stream_b = CreateStream(&builder_b.request);
++  base::RunLoop().RunUntilIdle();
++  histogram_tester.ExpectUniqueSample(
++      "Net.QuicSession.SessionKeyMismatch.TotalMismatchedField.GoogleHost", 1,
++      1);
++  EXPECT_TRUE(pool_->CanUseExistingSession(key_b, kGoogleDestination));
++}
++
+ TEST_P(QuicSessionPoolTest, ConfigureSupportedGroupsAndKeyShares) {
+   SSLContextConfig ssl_config;
+   ssl_config.supported_named_groups = {
+diff --git a/net/http/http_stream_factory_job_controller_unittest.cc b/net/http/http_stream_factory_job_controller_unittest.cc
+index 1817e3c..e412a8a 100644
+--- a/net/http/http_stream_factory_job_controller_unittest.cc
++++ b/net/http/http_stream_factory_job_controller_unittest.cc
+@@ -7903,7 +7903,8 @@ class HttpStreamFactoryJobControllerWsOverH3Test
+   }
+ 
+   void SetUpWithQuicSession(const HttpRequestInfo& request_info,
+-                            bool enable_extended_connect) {
++                            bool enable_extended_connect,
++                            int originating_annotation_hash = -1) {
+     EnableWebsocketsOverHttp3();
+ 
+     // Provide mock UDP socket data for the QUIC session created below.
+@@ -7917,8 +7918,8 @@ class HttpStreamFactoryJobControllerWsOverH3Test
+     Initialize(request_info);
+ 
+     url::SchemeHostPort server(GURL("https://www.example.com"));
+-    CreateAndActivateMockQuicSession(std::move(server),
+-                                     enable_extended_connect);
++    CreateAndActivateMockQuicSession(std::move(server), enable_extended_connect,
++                                     originating_annotation_hash);
+ 
+     request_delegate_->set_is_websocket(true);
+     has_quic_session_ = true;
+@@ -7937,7 +7938,8 @@ class HttpStreamFactoryJobControllerWsOverH3Test
+ 
+  private:
+   void CreateAndActivateMockQuicSession(url::SchemeHostPort server,
+-                                        bool enable_extended_connect) {
++                                        bool enable_extended_connect,
++                                        int originating_annotation_hash = -1) {
+     const IPEndPoint kIpEndPoint = IPEndPoint(IPAddress::IPv4AllZeros(), 0);
+ 
+     std::unique_ptr<DatagramClientSocket> socket =
+@@ -7958,7 +7960,7 @@ class HttpStreamFactoryJobControllerWsOverH3Test
+         NetworkAnonymizationKey(), SecureDnsPolicy::kAllow,
+         /*require_dns_https_alpn=*/false,
+         /*disable_cert_verification_network_fetches=*/false,
+-        handles::kInvalidNetworkHandle);
++        handles::kInvalidNetworkHandle, originating_annotation_hash);
+     quic::QuicConfig quic_config(quic::test::DefaultQuicConfig());
+     auto new_session = std::make_unique<QuicChromiumClientSession>(
+         connection, std::move(socket), session_->quic_session_pool(),
+@@ -8244,6 +8246,75 @@ TEST_F(HttpStreamFactoryJobControllerWsOverH3Test,
+   should_check_data_consumed_ = false;
+   EXPECT_TRUE(HttpStreamFactoryPeer::IsJobControllerDeleted(factory_));
+ }
++
++TEST_F(HttpStreamFactoryJobControllerWsOverH3Test,
++       ReusesSessionWithMatchingOriginatingAnnotation) {
++  HttpRequestInfo request_info = CreateWebSocketRequestInfo();
++  request_info.originating_annotation =
++      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
++  SetUpWithQuicSession(
++      request_info, /*enable_extended_connect=*/true,
++      request_info.originating_annotation.unique_id_hash_code);
++
++  request_ = CreateWebSocketJobControllerAndStart(request_info);
++
++  ASSERT_TRUE(job_controller_->ws_over_h3_job());
++  EXPECT_EQ(HttpStreamFactory::WS_OVER_H3,
++            job_controller_->ws_over_h3_job()->job_type());
++  EXPECT_TRUE(job_controller_->ws_over_h3_job()->HasAvailableQuicSession());
++
++  auto stream = request_delegate_->WaitForWebSocketStream();
++  EXPECT_TRUE(stream);
++
++  request_.reset();
++  should_check_data_consumed_ = false;
++  EXPECT_TRUE(HttpStreamFactoryPeer::IsJobControllerDeleted(factory_));
++}
++
++TEST_F(HttpStreamFactoryJobControllerWsOverH3Test,
++       DoesNotReuseSessionWithDifferentOriginatingAnnotation) {
++  HttpRequestInfo request_info = CreateWebSocketRequestInfo();
++  request_info.originating_annotation =
++      MutableNetworkTrafficAnnotationTag(TRAFFIC_ANNOTATION_FOR_TESTS);
++  SetUpWithQuicSession(
++      request_info, /*enable_extended_connect=*/true,
++      request_info.originating_annotation.unique_id_hash_code + 1);
++
++  request_ = CreateWebSocketJobControllerAndStart(request_info);
++
++  EXPECT_FALSE(job_controller_->ws_over_h3_job());
++  EXPECT_TRUE(job_controller_->main_job());
++
++  request_.reset();
++  should_check_data_consumed_ = false;
++  EXPECT_TRUE(HttpStreamFactoryPeer::IsJobControllerDeleted(factory_));
++}
+ #endif  // BUILDFLAG(ENABLE_WEBSOCKETS)
+ 
++TEST(ClientSocketPoolGroupIdTest, OriginatingAnnotationHashEquality) {
++  const url::SchemeHostPort destination(url::kHttpsScheme, "www.example.com",
++                                        443);
++  const ClientSocketPool::GroupId group_a(
++      destination, PRIVACY_MODE_DISABLED, NetworkAnonymizationKey(),
++      SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false,
++      handles::kInvalidNetworkHandle, 1001);
++  const ClientSocketPool::GroupId group_a_same(
++      destination, PRIVACY_MODE_DISABLED, NetworkAnonymizationKey(),
++      SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false,
++      handles::kInvalidNetworkHandle, 1001);
++  const ClientSocketPool::GroupId group_b(
++      destination, PRIVACY_MODE_DISABLED, NetworkAnonymizationKey(),
++      SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false,
++      handles::kInvalidNetworkHandle, 2002);
++  const ClientSocketPool::GroupId group_default(
++      destination, PRIVACY_MODE_DISABLED, NetworkAnonymizationKey(),
++      SecureDnsPolicy::kAllow, /*disable_cert_network_fetches=*/false,
++      handles::kInvalidNetworkHandle);
++
++  EXPECT_EQ(group_a, group_a_same);
++  EXPECT_NE(group_a, group_b);
++  EXPECT_NE(group_a, group_default);
++  EXPECT_TRUE(group_a < group_b || group_b < group_a);
++}
++
+ }  // namespace net::test
+diff --git a/net/socket/mock_client_socket_pool_manager.cc b/net/socket/mock_client_socket_pool_manager.cc
+index baaa41d..a85af9a 100644
+--- a/net/socket/mock_client_socket_pool_manager.cc
++++ b/net/socket/mock_client_socket_pool_manager.cc
+@@ -39,7 +39,6 @@ base::OnceClosure MockClientSocketPoolManager::PrepareTransportPoolRetirement(
+   // This fake does not model physical native transport retirement. Never make
+   // an unconfigured fake report successful retirement of resources it ignores.
+   CHECK(false);
+-  return {};
+ }
+ 
+ ClientSocketPool* MockClientSocketPoolManager::GetSocketPool(
+diff --git a/net/socket/client_socket_pool_base_unittest.cc b/net/socket/client_socket_pool_base_unittest.cc
+index 449212a..9528f29 100644
+--- a/net/socket/client_socket_pool_base_unittest.cc
++++ b/net/socket/client_socket_pool_base_unittest.cc
+@@ -571,7 +571,8 @@ class TestConnectJobFactory : public ConnectJobFactory {
+       bool disable_cert_network_fetches,
+       const CommonConnectJobParams* common_connect_job_params,
+       handles::NetworkHandle target_network,
+-      ConnectJob::Delegate* delegate) const override {
++      ConnectJob::Delegate* delegate,
++      int originating_annotation_hash) const override {
+     EXPECT_TRUE(!job_types_ || !job_types_->empty());
+     TestConnectJob::JobType job_type = job_type_;
+     if (job_types_ && !job_types_->empty()) {

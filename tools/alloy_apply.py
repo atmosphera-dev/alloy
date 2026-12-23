@@ -12,6 +12,7 @@ managed files are rejected before publication, including on a no-change rerun.
 import argparse
 import ast
 from collections import Counter
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -71,6 +72,17 @@ def run(args, cwd, check=True, env=None, input_data=None):
         raise RuntimeError(f'{args}:\n{p.stdout.decode(errors="replace")}\n'
                            f'{p.stderr.decode(errors="replace")}')
     return p
+
+
+@contextmanager
+def isolated_git_repository():
+    """Select repositories by cwd even when invoked from a Git hook."""
+    names = run(['git', 'rev-parse', '--local-env-vars'], WORK).stdout.decode().split()
+    inherited = {name: os.environ.pop(name) for name in names if name in os.environ}
+    try:
+        yield
+    finally:
+        os.environ.update(inherited)
 
 
 def capture(path):
@@ -312,11 +324,20 @@ def triage_pruning(mirror, paths):
     return conflicts
 
 
+def cef_condition_unmet(row):
+    condition = row['condition']
+    return bool(condition) and condition not in os.environ
+
+
 def triage_rows(rows, mirror, source_objects):
     results = []
     for row in rows:
-        result = triage_patch(row['patch'], mirror / row['root'], row['strip'],
-                              source_objects.get(row['root']))
+        if cef_condition_unmet(row):
+            result = dict(status='conflict', failing_files=[], condition_unmet=row['condition'],
+                          stderr=f"Required environment variable is unset: {row['condition']}")
+        else:
+            result = triage_patch(row['patch'], mirror / row['root'], row['strip'],
+                                  source_objects.get(row['root']))
         results.append(dict(name=row['name'], stage=row['stage'], root=row['root'], **result))
     return results
 
@@ -384,6 +405,11 @@ def main():
     if args.triage and args.report and (args.report.resolve().is_relative_to(STATE)
                                       or args.report.resolve() == WORK / 'source.lock'):
         parser.error('Triage report must be outside apply-state and cannot replace source.lock')
+    with isolated_git_repository():
+        apply(args)
+
+
+def apply(args):
     pins = json.loads((REPO / 'pins.json').read_text())
     with (WORK / 'source.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -456,7 +482,7 @@ def main():
                         materialize(target(mirror, name), entry)
                 rows = []
                 for row in cef:
-                    if row['condition'] and row['condition'] not in os.environ:
+                    if cef_condition_unmet(row):
                         raise RuntimeError(f'Unexpected conditional CEF patch: {row["name"]}')
                     cwd = mirror / row['root']
                     check = run(['git', 'apply', '-p0', '--ignore-whitespace', '--check',

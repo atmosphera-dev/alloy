@@ -54,7 +54,10 @@ per-patch diagnostics to find the first failure in a dependent stack.
 1. Record the initial CEF patch counts, update `cef_baseline` and
    `cef_resolutions` in [`patches/series.json`](../patches/series.json), and
    rebase the Chromium, Brave Core and CEF composition patches. Update
-   `final_files` to match the reconstructed files before pruning.
+   `final_files` to match the reconstructed files before pruning. If triage
+   reports an unset CEF patch condition, resolve it and rerun triage before
+   recording the baseline. Such patches are reported as conflicts and do not
+   change the scratch tree.
 2. Re-run triage, then rebase the Chromium, Brave Core and CEF `after-prune`
    patches against the pruned tree, in series order. Run the full applier
    without `--triage` on the fresh workspace and check `evidence/apply.json`.

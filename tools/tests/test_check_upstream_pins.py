@@ -19,9 +19,14 @@ class CheckUpstreamPinsTest(unittest.TestCase):
         import check_upstream_pins
 
         self.checker = check_upstream_pins
-        self.pins = json.loads((TOOLS.parent / 'pins.json').read_text())
-        self.pins['chromium']['tag'] = '156.0.8078.48'
-        self.pins['cef']['branch'] = '8078'
+        self.pins = {
+            'brave-core': {'url': 'https://github.com/brave/brave-core.git', 'revision': 'b' * 40,
+                           'version': '1.99.52'},
+            'chromium': {'tag': '156.0.8078.48', 'revision': 'c' * 40},
+            'cef': {'url': 'https://github.com/chromiumembedded/cef.git', 'branch': '8078',
+                    'revision': 'a' * 40},
+            'tooling': {'node': 'v24.21.0', 'pnpm': '11.28.5', 'brave_depot_tools': 'd' * 40},
+        }
 
     def test_parse_chromium_tag_requires_exact_release_version(self):
         self.assertEqual(self.checker.parse_chromium_tag('158.0.8127.108'),
@@ -126,6 +131,8 @@ class CheckUpstreamPinsTest(unittest.TestCase):
         cef = cef_record('158.0.8127.108')
         brave = brave_record('158.0.8127.108', 'v1.100.62')
         with tempfile.TemporaryDirectory() as tmp:
+            pins = Path(tmp) / 'fixture-pins.json'
+            pins.write_text(json.dumps(self.pins))
             output = Path(tmp) / 'candidate.json'
             with (patch.object(self.checker, 'discover_cef', return_value=[cef]),
                   patch.object(self.checker, 'discover_brave',
@@ -134,7 +141,7 @@ class CheckUpstreamPinsTest(unittest.TestCase):
                                return_value='c' * 40) as resolve,
                   patch.object(self.checker, 'print_report'),
                   patch('sys.stderr')):
-                argv = ['--pins', str(TOOLS.parent / 'pins.json'), '--json']
+                argv = ['--pins', str(pins), '--json']
                 self.assertEqual(self.checker.main(argv + ['--check']), 2)
                 self.assertEqual(self.checker.main(argv + ['--target', '158.0.8127.108',
                                                            '--write', str(output)]), 0)

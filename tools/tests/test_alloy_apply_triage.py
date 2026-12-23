@@ -18,7 +18,9 @@ import alloy_apply
 
 
 def git(directory, *args):
-    return subprocess.check_output(['git', '-C', str(directory), *args])
+    names = subprocess.check_output(['git', 'rev-parse', '--local-env-vars'], text=True).split()
+    env = {name: value for name, value in os.environ.items() if name not in names}
+    return subprocess.check_output(['git', '-C', str(directory), *args], env=env)
 
 
 def init_repo(directory):
@@ -59,6 +61,16 @@ class ApplyTriageTest(unittest.TestCase):
                          [{'name': 'one'}])
         with self.assertRaisesRegex(RuntimeError, 'patch.cfg'):
             alloy_apply.parse_cef_patch_config(b'patches = list()')
+
+    def test_git_fixture_ignores_callers_repository_selection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            root = directory / 'repo'
+            with patch.dict(os.environ, {'GIT_DIR': str(directory / 'foreign/.git'),
+                                         'GIT_WORK_TREE': str(directory / 'foreign')}):
+                init_repo(root)
+            self.assertTrue((root / '.git').is_dir())
+            self.assertFalse((directory / 'foreign').exists())
 
     def test_triage_patch_reports_clean_offset_three_way_and_conflict(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -133,7 +145,11 @@ class ApplyTriageTest(unittest.TestCase):
             (repo / 'patches').mkdir(parents=True)
             (repo / 'pins.json').write_text(json.dumps(pins))
             (root / 'cef/patch/patches').mkdir(parents=True)
-            (root / 'cef/patch/patch.cfg').write_text("patches = [{'name': 'cef-first'}]\n")
+            (root / 'cef/patch/patch.cfg').write_text(
+                "patches = [{'name': 'conditional', 'condition': 'ALLOY_TEST_DISABLED_CEF_PATCH'}, "
+                "{'name': 'cef-first'}]\n")
+            (root / 'cef/patch/patches/conditional.patch').write_text(
+                '--- shared.txt\n+++ shared.txt\n@@ -1 +1 @@\n-start\n+disabled\n')
             (root / 'shared.txt').write_text('start\n')
             (root / 'cef/patch/patches/cef-first.patch').write_text(
                 '--- shared.txt\n+++ shared.txt\n@@ -1 +1 @@\n-start\n+cef\n')
@@ -161,7 +177,10 @@ class ApplyTriageTest(unittest.TestCase):
                   patch.object(alloy_apply.prune_origin, 'discover', return_value=['shared.txt']),
                   patch.object(alloy_apply.prune_origin, 'render', side_effect=prune),
                   patch.object(sys, 'argv', argv), redirect_stdout(stdout), redirect_stderr(io.StringIO())):
-                alloy_apply.main()
+                with patch.dict(os.environ, {'GIT_DIR': str(work / 'unrelated/.git'),
+                                             'GIT_WORK_TREE': str(work / 'unrelated')}):
+                    alloy_apply.main()
+                    self.assertEqual(os.environ['GIT_DIR'], str(work / 'unrelated/.git'))
                 argv[-1] = str(state / 'state.json')
                 with self.assertRaises(SystemExit):
                     alloy_apply.main()
@@ -169,8 +188,11 @@ class ApplyTriageTest(unittest.TestCase):
             result = json.loads(report.read_text())
             self.assertEqual(result['pin_matches'], {'chromium': True, 'brave-core': True, 'cef': False})
             self.assertEqual([(row['name'], row['stage'], row['status']) for row in result['patches']],
-                             [('cef-first', 'cef', 'clean'), ('compose.patch', 'composition', 'clean'),
+                             [('conditional', 'cef', 'conflict'), ('cef-first', 'cef', 'clean'),
+                              ('compose.patch', 'composition', 'clean'),
                               ('broken.patch', 'after-prune', 'conflict'),
                               ('last.patch', 'after-prune', 'clean')])
+            self.assertIn('ALLOY_TEST_DISABLED_CEF_PATCH', result['patches'][0]['stderr'])
+            self.assertFalse((work / 'unrelated').exists())
             self.assertIn('ALLOY_APPLY_TRIAGE_SUMMARY', stdout.getvalue())
             self.assertEqual((snapshot(root), snapshot(state)), before)

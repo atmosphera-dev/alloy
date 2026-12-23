@@ -1,0 +1,155 @@
+# SPDX-FileCopyrightText: 2026 Alex Indigo
+# SPDX-License-Identifier: LGPL-3.0-or-later
+
+import copy
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+TOOLS = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TOOLS))
+
+
+class CheckUpstreamPinsTest(unittest.TestCase):
+    def setUp(self):
+        import check_upstream_pins
+
+        self.checker = check_upstream_pins
+        self.pins = json.loads((TOOLS.parent / 'pins.json').read_text())
+        self.pins['chromium']['tag'] = '156.0.8078.48'
+        self.pins['cef']['branch'] = '8078'
+
+    def test_parse_chromium_tag_requires_exact_release_version(self):
+        self.assertEqual(self.checker.parse_chromium_tag('158.0.8127.108'),
+                         (158, 0, 8127, 108))
+        for value in ('v158.0.8127.108', '158.0.8127', '158.0.8127.0108'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.checker.parse_chromium_tag(value)
+
+    def test_parse_cef_compatibility_is_data_not_executable_code(self):
+        text = ("# comment\n{'chromium_checkout': 'refs/tags/158.0.8127.108', "
+                f"'depot_tools_checkout': '{'d' * 40}'" + '}')
+        self.assertEqual(self.checker.parse_cef_compatibility(text),
+                         ('158.0.8127.108', 'd' * 40))
+        with self.assertRaises(ValueError):
+            self.checker.parse_cef_compatibility("{'chromium_checkout': str(1)}")
+
+    def test_exact_candidates_are_sorted_with_same_branch_and_even_milestone(self):
+        cef = [
+            cef_record('160.0.8195.6'),
+            cef_record('159.0.8160.7'),
+            cef_record('158.0.8127.108'),
+            cef_record('156.0.8078.58'),
+            cef_record('156.0.8078.48'),
+        ]
+        brave = [
+            brave_record('156.0.8078.58', 'v1.99.55'),
+            brave_record('158.0.8127.108', 'v1.100.62'),
+            brave_record('158.0.8127.108', 'v1.100.9'),
+            brave_record('159.0.8160.7', 'v1.101.2'),
+            brave_record('160.0.8195.7', 'v1.102.3'),
+        ]
+        candidates, unmatched = self.checker.match_upstream_candidates(self.pins, cef, brave)
+        self.assertEqual([(row['chromium_tag'], row['kind'], row['brave']['tag'])
+                          for row in candidates],
+                         [('158.0.8127.108', 'milestone', 'v1.100.62'),
+                          ('156.0.8078.58', 'same_branch', 'v1.99.55')])
+        self.assertEqual([row['chromium_tag'] for row in unmatched], ['160.0.8195.6'])
+
+    def test_cef_branch_must_agree_with_chromium_tag(self):
+        cef = dict(cef_record('158.0.8127.108'), branch='8195')
+        with self.assertRaisesRegex(ValueError, 'branch'):
+            self.checker.match_upstream_candidates(self.pins, [cef], [])
+
+    def test_candidate_document_preserves_schema_and_requires_tag_parity(self):
+        original = copy.deepcopy(self.pins)
+        cef = cef_record('158.0.8127.108')
+        brave = brave_record('158.0.8127.108', 'v1.100.62')
+        candidate = dict(chromium_tag=cef['chromium_tag'], cef=cef, brave=brave)
+        tooling = dict(node='v26.13.1', pnpm='11.28.11', brave_depot_tools='d' * 40)
+        result = self.checker.build_pins_document(self.pins, candidate, 'c' * 40, tooling)
+        self.assertEqual(self.pins, original)
+        self.assertEqual(list(result), list(original))
+        self.assertEqual(result['brave-core']['version'], '1.100.62')
+        self.assertEqual(result['chromium'], dict(tag='158.0.8127.108', revision='c' * 40))
+        self.assertEqual(result['cef']['branch'], '8127')
+        self.assertEqual(result['tooling'], tooling)
+        with self.assertRaisesRegex(ValueError, 'Chromium'):
+            self.checker.build_pins_document(self.pins, dict(candidate, chromium_tag='158.0.8127.109'),
+                                             'c' * 40, tooling)
+        with self.assertRaisesRegex(ValueError, 'revision'):
+            self.checker.build_pins_document(self.pins, candidate, 'abc', tooling)
+
+    def test_tooling_proposes_supported_versions_and_keeps_explicit_depot_pin(self):
+        brave = dict(brave_record('158.0.8127.108', 'v1.100.62'),
+                     tool_requirements=dict(node='>=26.13.1 <27.0.0', pnpm='>=11.28.11'))
+        current = dict(node='v24.21.0', pnpm='11.29.0', brave_depot_tools='e' * 40)
+        proposed = self.checker.candidate_tooling(current, brave)
+        self.assertEqual(proposed, dict(current, node='v26.13.1'))
+        brave['depot_tools_revision'] = 'd' * 40
+        self.assertEqual(self.checker.candidate_tooling(current, brave)['brave_depot_tools'],
+                         'd' * 40)
+
+    def test_only_published_stable_brave_tags_are_candidates(self):
+        chromium_tag = '158.0.8127.108'
+        unpublished = brave_record(chromium_tag, 'v1.101.2')
+        prerelease = brave_record(chromium_tag, 'v1.100.63')
+        stable = brave_record(chromium_tag, 'v1.100.62')
+        wrong_chromium = brave_record('158.0.8127.109', 'v1.101.3')
+        responses = [
+            HTTPError('https://api.github.com/', 404, 'not found', None, None),
+            json.dumps(dict(tag_name=prerelease['tag'], draft=False, prerelease=True,
+                            published_at='2026-12-02T11:00:00Z')),
+            json.dumps(dict(tag_name=stable['tag'], draft=False, prerelease=False,
+                            published_at='2026-12-02T11:00:00Z')),
+        ]
+        with patch.object(self.checker, 'fetch_text', side_effect=responses) as fetch:
+            self.assertEqual(self.checker.published_brave_records(
+                [stable, prerelease, unpublished, wrong_chromium], {chromium_tag}), [stable])
+        self.assertEqual(fetch.call_count, 3)
+
+    def test_brave_metadata_uses_the_commit_and_actual_chromium_tag(self):
+        package = dict(config=dict(projects=dict(chrome=dict(tag='158.0.8127.108'))),
+                       devEngines=dict(runtime=dict(name='node', version='>=26.13.1 <27.0.0')))
+        with patch.object(self.checker, 'fetch_text', return_value=json.dumps(package)) as fetch:
+            record = self.checker.read_brave_record('https://github.com/brave/brave-core.git',
+                                                    'v1.100.62', 'b' * 40)
+        fetch.assert_called_once_with(f'https://raw.githubusercontent.com/brave/brave-core/{"b" * 40}/package.json')
+        self.assertEqual(record['chromium_tag'], '158.0.8127.108')
+        self.assertEqual(record['tool_requirements'], {'node': '>=26.13.1 <27.0.0'})
+
+    def test_cli_check_and_write_use_exact_chromium_revision(self):
+        cef = cef_record('158.0.8127.108')
+        brave = brave_record('158.0.8127.108', 'v1.100.62')
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'candidate.json'
+            with (patch.object(self.checker, 'discover_cef', return_value=[cef]),
+                  patch.object(self.checker, 'discover_brave',
+                               return_value=(brave_record('156.0.8078.48', 'v1.99.52'), [brave])),
+                  patch.object(self.checker, 'resolve_chromium_revision',
+                               return_value='c' * 40) as resolve,
+                  patch.object(self.checker, 'print_report'),
+                  patch('sys.stderr')):
+                argv = ['--pins', str(TOOLS.parent / 'pins.json'), '--json']
+                self.assertEqual(self.checker.main(argv + ['--check']), 2)
+                self.assertEqual(self.checker.main(argv + ['--target', '158.0.8127.108',
+                                                           '--write', str(output)]), 0)
+                resolve.assert_called_with('158.0.8127.108')
+                self.assertEqual(json.loads(output.read_text())['chromium']['revision'], 'c' * 40)
+                self.assertEqual(self.checker.main(argv + ['--target', '158.0.8127.109',
+                                                           '--write', str(output)]), 1)
+                self.assertEqual(json.loads(output.read_text())['chromium']['tag'], '158.0.8127.108')
+
+
+def cef_record(tag):
+    return dict(chromium_tag=tag, branch=tag.split('.')[2], revision='a' * 40,
+                depot_tools_revision='d' * 40)
+
+
+def brave_record(chromium_tag, tag):
+    return dict(chromium_tag=chromium_tag, tag=tag, revision='b' * 40,
+                tool_requirements={})

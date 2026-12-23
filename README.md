@@ -58,6 +58,15 @@ prepared workspace with this repository in `repo/`:
 python3 repo/tools/package_sdk_linux.py --destination sdk
 ```
 
+## Upstream updates
+
+Alloy pins an exact Chromium release tag shared by Brave Core and CEF in
+[`pins.json`](pins.json). We track CEF's even Chromium milestones, roughly
+monthly, once both upstreams publish the same release tag. Between milestones,
+we take matched security point releases on the current Chromium branch when
+available. Expediting out-of-band Chromium security fixes is ongoing work.
+See the [upstream update runbook](docs/upstream-updates.md).
+
 ## Embedding options
 
 See [Building a browser](docs/building-a-browser.md) for end-to-end wiring

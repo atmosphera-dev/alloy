@@ -10,13 +10,16 @@ managed files are rejected before publication, including on a no-change rerun.
 """
 
 import argparse
+import ast
 from collections import Counter
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -60,14 +63,26 @@ def patch_files(body, strip):
     return {relative(os.fsdecode(n)[strip:]) for n in names if n != b'/dev/null'}
 
 
-def run(args, cwd, check=True):
-    p = subprocess.run(list(map(str, args)), cwd=cwd, capture_output=True,
+def run(args, cwd, check=True, env=None, input_data=None):
+    p = subprocess.run(list(map(str, args)), cwd=cwd, capture_output=True, input=input_data,
                        env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1',
-                                TMPDIR=str(temp_path(WORK))), timeout=180)
+                                TMPDIR=str(temp_path(WORK)), LC_ALL='C', **(env or {})),
+                       timeout=180)
     if check and p.returncode:
         raise RuntimeError(f'{args}:\n{p.stdout.decode(errors="replace")}\n'
                            f'{p.stderr.decode(errors="replace")}')
     return p
+
+
+@contextmanager
+def isolated_git_repository():
+    """Select repositories by cwd even when invoked from a Git hook."""
+    names = run(['git', 'rev-parse', '--local-env-vars'], WORK).stdout.decode().split()
+    inherited = {name: os.environ.pop(name) for name in names if name in os.environ}
+    try:
+        yield
+    finally:
+        os.environ.update(inherited)
 
 
 def capture(path):
@@ -143,10 +158,242 @@ def publish(state, state_path):
     return touched
 
 
+def expected_cef_baseline(composition, cef_only=False):
+    if composition is None and cef_only:
+        return dict(clean=86, offset=21, conflict=10)
+    baseline = (composition or {}).get('cef_baseline')
+    if (not isinstance(baseline, dict) or set(baseline) != {'clean', 'offset', 'conflict'}
+            or any(type(value) is not int or value < 0 for value in baseline.values())):
+        raise RuntimeError('patches/series.json must declare valid cef_baseline counts')
+    return baseline
+
+
+def cef_apply_totals(counts, total_cef, cef_only):
+    clean_or_offset = counts.get('clean', 0) + counts.get('offset', 0)
+    return dict(applied=clean_or_offset if cef_only else total_cef,
+                unresolved=counts.get('conflict', 0) if cef_only else 0)
+
+
+def parse_cef_patch_config(body):
+    """Read the Patcher's literal patch list without executing the checkout."""
+    try:
+        statement, = ast.parse(body).body
+        if not (isinstance(statement, ast.Assign) and len(statement.targets) == 1
+                and isinstance(statement.targets[0], ast.Name) and statement.targets[0].id == 'patches'):
+            raise ValueError('expected a patches assignment')
+        patches = ast.literal_eval(statement.value)
+        if not isinstance(patches, list):
+            raise ValueError('expected a patch list')
+        return patches
+    except (SyntaxError, ValueError) as error:
+        raise RuntimeError(f'Cannot read CEF patch.cfg: {error}') from error
+
+
+def load_patch_layers(composition, inputs, paths, repo_roots):
+    cfg = ROOT / 'cef/patch/patch.cfg'
+    config = cfg.read_bytes()
+    inputs['patch.cfg'] = digest(config)
+    cef, layers, downstream = [], [], []
+    for row in parse_cef_patch_config(config):
+        patch = ROOT / 'cef/patch/patches' / (row['name'] + '.patch')
+        prefix = relative(row['path']) if row.get('path') else '.'
+        cef.append(patch_entry(row['name'], prefix, patch, 0, 'cef', paths, repo_roots,
+                               inputs, 'cef/' + row['name'], row.get('condition')))
+    if composition is not None:
+        for row in composition['series']:
+            name = relative(row['patch'])
+            prefix = relative(row['root']) if row['root'] != '.' else '.'
+            stage = row.get('stage', 'composition')
+            if stage not in ('composition', 'after-prune'):
+                raise RuntimeError(f'Unknown patch stage: {stage}')
+            (layers if stage == 'composition' else downstream).append(
+                patch_entry(name, prefix, REPO / 'patches' / name, 1, stage, paths,
+                            repo_roots, inputs, name))
+    return cef, layers, downstream
+
+
+def patch_entry(name, prefix, patch, strip, stage, paths, repo_roots, inputs, key, condition=None):
+    body = patch.read_bytes()
+    files = {relative(str(PurePosixPath(prefix) / path))
+             for path in patch_files(body, strip * 2)}
+    paths.update(files)
+    repo_roots.add(prefix)
+    inputs[key] = digest(body)
+    return dict(name=name, root=prefix, patch=patch, strip=strip, stage=stage, condition=condition)
+
+
+def three_way_apply(command, cwd, files):
+    """Stage only patch paths in a scratch index; conflicts stay out of the worktree."""
+    with tempfile.TemporaryDirectory(prefix='triage-index-', dir=temp_path(WORK)) as tmp:
+        env = {'GIT_INDEX_FILE': str(Path(tmp) / 'index')}
+        existing = [name for name in files if target(cwd, name).exists()]
+        if existing:
+            run(['git', '--literal-pathspecs', 'add', '-f', '--', *existing], cwd, env=env)
+        result = run([*command, '--3way', '--cached'], cwd, check=False, env=env)
+        if result.returncode == 0:
+            run(['git', 'checkout-index', '--all', '--force'], cwd, env=env)
+            index = run(['git', 'ls-files', '-z'], cwd, env=env).stdout
+            staged = {os.fsdecode(name) for name in index.split(b'\0') if name}
+            for name in set(existing) - staged:
+                target(cwd, name).unlink()
+        return result
+
+
+def patch_failure_files(output, files):
+    failed = []
+    for name in files:
+        if (f'error: patch failed: {name}:' in output or
+                f'error: {name}:' in output or f"to '{name}' with conflicts" in output):
+            failed.append(name)
+    return failed or files
+
+
+def copy_patch_base_blobs(body, cwd, source_objects):
+    """Use the source object store only for reads; Git can freshen packs on writes."""
+    base_ids = set(re.findall(rb'^index ([0-9a-f]+)\.\.[0-9a-f]+(?: |$)', body, re.M))
+    env = {'GIT_ALTERNATE_OBJECT_DIRECTORIES': source_objects}
+    for base in sorted(base_ids):
+        if not base.strip(b'0'):
+            continue
+        result = run(['git', 'cat-file', 'blob', base.decode('ascii')], cwd, check=False, env=env)
+        if result.returncode == 0:
+            run(['git', 'hash-object', '-w', '--stdin'], cwd, input_data=result.stdout)
+
+
+def triage_patch(patch_path, cwd, strip=1, source_objects=None):
+    """Classify and advance one patch in the scratch tree on success."""
+    patch_path = patch_path.resolve()
+    options = ['--ignore-whitespace'] if strip == 0 else ['--binary']
+    command = ['git', 'apply', f'-p{strip}', '--verbose', *options, patch_path]
+    checked = run([*command, '--check'], cwd, check=False)
+    output = (checked.stdout + checked.stderr).decode(errors='replace')
+    if checked.returncode == 0:
+        run(command, cwd)
+        status = 'offset' if re.search(r'\(offset [-+]?\d+ lines?\)', output) else 'clean'
+        return dict(status=status, failing_files=[], stderr='')
+
+    body = patch_path.read_bytes()
+    files = sorted(patch_files(body, strip * 2))
+    if strip:
+        if source_objects:
+            copy_patch_base_blobs(body, cwd, source_objects)
+        merged = three_way_apply(command, cwd, files)
+        if merged.returncode == 0:
+            return dict(status='three_way', failing_files=[], stderr='')
+        output += (merged.stdout + merged.stderr).decode(errors='replace')
+    return dict(status='conflict', failing_files=patch_failure_files(output, files),
+                stderr=output.strip()[-2000:])
+
+
+def init_triage_mirror(mirror, repo_roots, paths):
+    source_objects = {}
+    for prefix in sorted(repo_roots):
+        directory = mirror / prefix
+        directory.mkdir(parents=True, exist_ok=True)
+        run(['git', 'init', '--quiet'], directory)
+        source_repo = ROOT / prefix
+        if source_repo.is_dir():
+            source_objects[prefix] = run(
+                ['git', 'rev-parse', '--path-format=absolute', '--git-path', 'objects'],
+                source_repo).stdout.decode().strip()
+    for name in sorted(paths):
+        source = target(ROOT, name)
+        if source.exists():
+            destination = target(mirror, name)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
+    return source_objects
+
+
+def triage_pruning(mirror, paths):
+    conflicts = []
+    for name in paths:
+        path = target(mirror, name)
+        before = path.read_bytes() if path.exists() else None
+        try:
+            after = prune_origin.render(name, before)
+        except (RuntimeError, UnicodeError) as error:
+            conflicts.append(dict(path=name, error=str(error)))
+            continue
+        if after != before:
+            if after is None:
+                path.unlink()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(after)
+    return conflicts
+
+
+def cef_condition_unmet(row):
+    condition = row['condition']
+    return bool(condition) and condition not in os.environ
+
+
+def triage_rows(rows, mirror, source_objects):
+    results = []
+    for row in rows:
+        if cef_condition_unmet(row):
+            result = dict(status='conflict', failing_files=[], condition_unmet=row['condition'],
+                          stderr=f"Required environment variable is unset: {row['condition']}")
+        else:
+            result = triage_patch(row['patch'], mirror / row['root'], row['strip'],
+                                  source_objects.get(row['root']))
+        results.append(dict(name=row['name'], stage=row['stage'], root=row['root'], **result))
+    return results
+
+
+def run_triage(composition, pin_matches):
+    paths = set()
+    repo_roots = {'.', 'brave', 'cef'}
+    cef, layers, downstream = load_patch_layers(composition, {}, paths, repo_roots)
+    prune_paths = prune_origin.discover(ROOT)
+    paths.update(prune_paths)
+    with tempfile.TemporaryDirectory(prefix='triage-', dir=temp_path(WORK)) as tmp:
+        mirror = Path(tmp)
+        source_objects = init_triage_mirror(mirror, repo_roots, paths)
+        rows = triage_rows([*cef, *layers], mirror, source_objects)
+        pruning = triage_pruning(mirror, prune_paths)
+        rows.extend(triage_rows(downstream, mirror, source_objects))
+    statuses = ('clean', 'offset', 'three_way', 'conflict')
+    stage_counts = {}
+    for stage in ('cef', 'composition', 'after-prune'):
+        counts = Counter(row['status'] for row in rows if row['stage'] == stage)
+        stage_counts[stage] = {status: counts[status] for status in statuses}
+    totals = {status: sum(counts[status] for counts in stage_counts.values()) for status in statuses}
+    return dict(pin_matches=pin_matches, patches=rows, counts=totals,
+                stage_counts=stage_counts, prune_conflicts=pruning)
+
+
+def print_triage(report):
+    print(f"{'stage':<15} {'clean':>6} {'offset':>6} {'three_way':>9} {'conflict':>8}")
+    for stage, counts in report['stage_counts'].items():
+        print(f"{stage:<15} {counts['clean']:>6} {counts['offset']:>6} "
+              f"{counts['three_way']:>9} {counts['conflict']:>8}")
+    summary = dict(report['counts'], total=len(report['patches']),
+                   prune_conflicts=len(report['prune_conflicts']))
+    print('ALLOY_APPLY_TRIAGE_SUMMARY', json.dumps(summary, sort_keys=True), flush=True)
+
+
+def write_triage_report(path, report):
+    if path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as temp:
+            temporary = Path(temp.name)
+            try:
+                temp.write(json.dumps(report, indent=2) + '\n')
+                temp.close()
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
+    print_triage(report)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
-    parser.add_argument('--cef-only', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--cef-only', action='store_true')
+    mode.add_argument('--triage', action='store_true', help='report all patches in a scratch mirror')
     parser.add_argument('--report', type=Path)
     args = parser.parse_args()
     try:
@@ -155,57 +402,49 @@ def main():
         parser.error(str(error))
     if args.report and args.report.resolve().is_relative_to(ROOT):
         parser.error('Report must be outside src, to preserve no-touch reapplication')
+    if args.triage and args.report and (args.report.resolve().is_relative_to(STATE)
+                                      or args.report.resolve() == WORK / 'source.lock'):
+        parser.error('Triage report must be outside apply-state and cannot replace source.lock')
+    with isolated_git_repository():
+        apply(args)
+
+
+def apply(args):
     pins = json.loads((REPO / 'pins.json').read_text())
-    STATE.mkdir(exist_ok=True)
-    (STATE / 'blobs').mkdir(exist_ok=True)
     with (WORK / 'source.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        pin_matches = {}
         for rel, key in [('.', 'chromium'), ('brave', 'brave-core'), ('cef', 'cef')]:
             got = run(['git', 'rev-parse', 'HEAD'], ROOT / rel).stdout.decode().strip()
-            if got != pins[key]['revision']:
-                raise RuntimeError(f'{rel} pin mismatch: {got}')
+            pin_matches[key] = got == pins[key]['revision']
+            if not pin_matches[key]:
+                if not args.triage:
+                    raise RuntimeError(f'{rel} pin mismatch: {got}')
+                print(f'WARNING: {key} pin mismatch: {got}', file=sys.stderr, flush=True)
+        series_path = REPO / 'patches/series.json'
+        series_bytes = series_path.read_bytes() if series_path.exists() else None
+        composition = json.loads(series_bytes) if series_bytes is not None else None
+        if args.triage:
+            if composition is None:
+                raise RuntimeError('Full triage requires patches/series.json')
+            write_triage_report(args.report, run_triage(composition, pin_matches))
+            return
+        baseline = expected_cef_baseline(composition, args.cef_only)
+        STATE.mkdir(exist_ok=True)
+        (STATE / 'blobs').mkdir(exist_ok=True)
         state_path = STATE / 'state.json'
         state = json.loads(state_path.read_text()) if state_path.exists() else dict(schema=1, baseline={})
         if 'pending' in state:
             print('RESUME_PUBLICATION', publish(state, state_path), flush=True)
         if args.cef_only and state.get('mode') == 'full':
             raise RuntimeError('CEF-only measurement would remove composed layers; use the saved report')
-        scope = {}
-        cfg = ROOT / 'cef/patch/patch.cfg'
-        exec(compile(cfg.read_bytes(), str(cfg), 'exec'), scope)
-        cef = []
-        inputs = {'pins': pins, 'patch.cfg': digest(cfg.read_bytes())}
+        inputs = {'pins': pins}
         paths = set(state['baseline'])
         repo_roots = {'.', 'brave', 'cef'}
-        for row in scope['patches']:
-            patch = ROOT / 'cef/patch/patches' / (row['name'] + '.patch')
-            body = patch.read_bytes()
-            prefix = relative(row['path']) if row.get('path') else '.'
-            repo_roots.add(prefix)
-            files = {relative(str(PurePosixPath(prefix) / f)) for f in patch_files(body, 0)}
-            paths.update(files)
-            cef.append(dict(name=row['name'], root=prefix, patch=patch, files=files,
-                            condition=row.get('condition')))
-            inputs['cef/' + row['name']] = digest(body)
-        series_path = REPO / 'patches/series.json'
-        composition = json.loads(series_path.read_text()) if series_path.exists() and not args.cef_only else {}
-        layers = []
-        downstream = []
-        if composition:
-            inputs['series.json'] = digest(series_path.read_bytes())
-            for row in composition['series']:
-                patch = REPO / 'patches' / relative(row['patch'])
-                body = patch.read_bytes()
-                prefix = relative(row['root']) if row['root'] != '.' else '.'
-                files = {relative(str(PurePosixPath(prefix) / f)) for f in patch_files(body, 2)}
-                paths.update(files)
-                repo_roots.add(prefix)
-                stage = row.get('stage', 'composition')
-                if stage not in ('composition', 'after-prune'):
-                    raise RuntimeError(f'Unknown patch stage: {stage}')
-                (layers if stage == 'composition' else downstream).append(
-                    dict(patch=patch, root=prefix, files=files))
-                inputs[row['patch']] = digest(body)
+        cef, layers, downstream = load_patch_layers(
+            None if args.cef_only else composition, inputs, paths, repo_roots)
+        if series_bytes is not None:
+            inputs['series.json'] = digest(series_bytes)
         prune_paths = []
         if not args.cef_only:
             prune_paths = prune_origin.discover(ROOT)
@@ -243,7 +482,7 @@ def main():
                         materialize(target(mirror, name), entry)
                 rows = []
                 for row in cef:
-                    if row['condition'] and row['condition'] not in os.environ:
+                    if cef_condition_unmet(row):
                         raise RuntimeError(f'Unexpected conditional CEF patch: {row["name"]}')
                     cwd = mirror / row['root']
                     check = run(['git', 'apply', '-p0', '--ignore-whitespace', '--check',
@@ -258,7 +497,7 @@ def main():
                                      check=(check.stdout + check.stderr).decode(errors='replace'),
                                      patcher=(actual.stdout + actual.stderr).decode(errors='replace')))
                 counts = dict(Counter(r['initial'] for r in rows))
-                if counts != {'clean': 86, 'offset': 21, 'conflict': 10}:
+                if any(counts.get(status, 0) != expected for status, expected in baseline.items()):
                     raise RuntimeError(f'Unexpected CEF baseline: {counts}')
                 for layer in layers:
                     run(['git', 'apply', '-p1', '--binary', '--check', layer['patch']], mirror / layer['root'])
@@ -297,9 +536,8 @@ def main():
                 for name, p in overlays.items():
                     materialize(target(mirror, name), capture(p))
                 outputs = {name: capture(target(mirror, name)) for name in sorted(paths)}
-                report = dict(initial_counts=counts, patches=rows,
-                               applied=107 if args.cef_only else 117,
-                               unresolved=10 if args.cef_only else 0, pruning=pruning)
+                report = dict(initial_counts=counts, patches=rows, pruning=pruning,
+                              **cef_apply_totals(counts, len(rows), args.cef_only))
                 remove_dirs = [] if args.cef_only else ['brave/' + d for d in prune_origin.DELETE_DIRS]
                 state['pending'] = dict(outputs=outputs, fingerprint=fingerprint, mode=mode,
                                         report=report, remove_dirs=remove_dirs)

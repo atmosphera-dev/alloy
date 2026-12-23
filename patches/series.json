@@ -1,5 +1,10 @@
 {
   "schema": 1,
+  "cef_baseline": {
+    "clean": 86,
+    "offset": 21,
+    "conflict": 10
+  },
   "series": [
     {
       "patch": "chromium/0001-spike-composition.patch",

@@ -50,6 +50,9 @@ commit barrier prevents an earlier expiration snapshot from deleting it. Live
 writers cannot recreate the retired generation. Later explicit navigation can
 create a fresh record with a fresh key and generation. Unrelated sites and
 profile-private settings survive; the expired outer site's embed list does not.
+Native retirement destroys the selected browsers even when the embedder's
+`DoClose` refuses ordinary window closing. The original frame/worker drain and
+cleanup/publication barriers still gate completion.
 
 Expiration retires the selected record identity, not a record found by parsing
 its domain as a content-setting pattern. Exact hosts, including trailing dots,
@@ -69,7 +72,12 @@ On the assigned build guest, `profile_probe.py --check decay` exercises a
 six-second policy through the public SDK: cold-process unlock without reapplying
 settings, expired settings/list absence, live pages and workers retiring despite
 continued writes, visited-site survival, and fresh-navigation isolation. Live
-verification uses the shared explicit-deletion fixture for cookies,
+cases first request ordinary `CloseBrowser(true)`, require an identified
+`DoClose` veto and confirm the same document is still alive. Matching native
+browser-close receipts must precede the post-decay settings completion, while
+the unrelated browser remains alive. These are required checks, not a claim
+that a particular source revision has been run.
+Live verification uses the shared explicit-deletion fixture for cookies,
 localStorage, sessionStorage, IndexedDB, Cache Storage, OPFS, service-worker
 registration, and same-origin and top-site CDN HTTP caches. Fresh alpha values
 must be absent while beta's values and cached responses remain unchanged. The

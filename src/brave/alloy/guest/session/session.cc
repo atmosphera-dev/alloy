@@ -3,13 +3,75 @@
 #include "brave/alloy/guest/session/session.h"
 
 #include <limits>
+#include <vector>
 
 namespace alloy::guest {
 namespace {
 bool Next(uint64_t value) {
   return value != 0 && value != std::numeric_limits<uint64_t>::max();
 }
+
+bool ParseFlag(const std::string& field, bool* value) {
+  if (field != "0" && field != "1") return false;
+  *value = field == "1";
+  return true;
+}
 }  // namespace
+
+std::string_view NavigationControlName(NavigationControl control) {
+  switch (control) {
+    case NavigationControl::kBack: return "back";
+    case NavigationControl::kForward: return "forward";
+    case NavigationControl::kReload: return "reload";
+    case NavigationControl::kReloadIgnoreCache: return "reload-ignore-cache";
+    case NavigationControl::kStop: return "stop";
+  }
+  return {};
+}
+
+bool PackNavigationControl(NavigationControl control, std::string* payload) {
+  return PackFields({std::string(NavigationControlName(control))}, payload);
+}
+
+bool UnpackNavigationControl(const std::string& payload, NavigationControl* control) {
+  std::vector<std::string> fields;
+  if (!UnpackFields(payload, 1, &fields)) return false;
+  for (auto value : {NavigationControl::kBack, NavigationControl::kForward,
+                     NavigationControl::kReload, NavigationControl::kReloadIgnoreCache,
+                     NavigationControl::kStop}) {
+    if (fields[0] == NavigationControlName(value)) {
+      *control = value;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ValidNavigationControl(NavigationControl control, uint64_t request) {
+  return control == NavigationControl::kStop ? !request : IsAppNavigation(request);
+}
+
+NavigationStart ClassifyNavigationStart(bool main_frame_tagged, bool any_started) {
+  if (main_frame_tagged) return NavigationStart::kMainFrame;
+  return any_started ? NavigationStart::kSubframesOnly : NavigationStart::kNothing;
+}
+
+bool PackNavigationState(const NavigationState& state, std::string* payload) {
+  return PackFields({state.url, state.can_go_back ? "1" : "0",
+                     state.can_go_forward ? "1" : "0", state.is_loading ? "1" : "0"},
+                    payload);
+}
+
+bool UnpackNavigationState(const std::string& payload, NavigationState* state) {
+  std::vector<std::string> fields;
+  NavigationState value;
+  if (!UnpackFields(payload, 4, &fields) || !ParseFlag(fields[1], &value.can_go_back) ||
+      !ParseFlag(fields[2], &value.can_go_forward) || !ParseFlag(fields[3], &value.is_loading))
+    return false;
+  value.url = std::move(fields[0]);
+  *state = std::move(value);
+  return true;
+}
 
 bool Session::Prepared(const ProtectionReport& report) {
   if (state_ != State::kStarting || !report.bootstrap_before_engine ||

@@ -96,6 +96,39 @@ void Event(const std::string& name, const std::string& kind,
             << fields << "}" << std::endl;
 }
 
+// Only what a real click needs: geometry, one presented picture and receipts.
+class Pictures final : public AlloyGuestStreamHandler {
+ public:
+  Pictures(std::string name, uint64_t view) : name_(std::move(name)), view_(view) {}
+  void OnConfigured(uint64_t generation, int, int, double) override {
+    Event(name_, "configured", Field() + ",\"generation\":" + std::to_string(generation));
+  }
+  void OnFrame(CefRefPtr<AlloyGuestFrame> frame) override {
+    const auto shown = std::make_pair(frame->GetDocumentId(), frame->GetGeneration());
+    if (std::exchange(shown_, shown) != shown)
+      Event(name_, "picture", Field() + ",\"document\":" + std::to_string(shown.first) +
+            ",\"generation\":" + std::to_string(shown.second));
+  }
+  void OnInteraction(CefRefPtr<AlloyGuestInteraction> value) override {
+    Event(name_, "interaction", Field() + ",\"id\":" + std::to_string(value->GetId()) +
+          ",\"outcome\":" + Quote(value->GetOutcome().ToString()));
+  }
+  void OnPopup(bool, const CefRect&, uint64_t) override {}
+  void OnWindowOpen(CefRefPtr<AlloyGuestPopup> popup, const CefString&, const CefString&,
+                    int, bool, const CefRect&) override { popup->Deny(); }
+  void OnWindowRetired(uint64_t, const CefString&) override {}
+  void OnCursor(int, CefRefPtr<CefBinaryValue>, int, int, int, int, double, uint64_t) override {}
+  void OnImeBounds(const CefRange&, const std::vector<CefRect>&, uint64_t) override {}
+  void OnUnavailable() override { Event(name_, "stream-unavailable", Field()); }
+  void OnClosed() override {}
+ private:
+  std::string Field() const { return ",\"view\":" + std::to_string(view_); }
+  const std::string name_;
+  const uint64_t view_;
+  std::pair<uint64_t, uint64_t> shown_;
+  IMPLEMENT_REFCOUNTING(Pictures);
+};
+
 class Guest final : public AlloyGuestSessionHandler,
                     public AlloyGuestViewHandler {
  public:
@@ -186,6 +219,14 @@ class Guest final : public AlloyGuestSessionHandler,
           ",\"reason\":" + Quote(status == ALLOY_GUEST_NAVIGATION_RENDERER_CRASHED
               ? "renderer-crash" : status == -3 ? "cancelled" : "native"));
   }
+  void OnNavigationStateChanged(CefRefPtr<AlloyGuestView> view, const CefString& url,
+                                bool can_go_back, bool can_go_forward, bool is_loading) override {
+    Event(name_, "navigation-state", ",\"view\":" + std::to_string(view->GetId()) +
+          ",\"url\":" + Quote(url.ToString()) +
+          ",\"back\":" + (can_go_back ? "true" : "false") +
+          ",\"forward\":" + (can_go_forward ? "true" : "false") +
+          ",\"loading\":" + (is_loading ? "true" : "false"));
+  }
   void OnClosed(CefRefPtr<AlloyGuestView> view, const CefString& reason) override {
     // Retain the retired SDK object deliberately so the driver can prove stale
     // calls are refused, not accidentally sent to a new view/document.
@@ -215,14 +256,40 @@ class Guest final : public AlloyGuestSessionHandler,
     }
     Event(name_, "create-queued", ",\"ok\":" + std::string(queued ? "true" : "false"));
   }
-  void Navigate(uint64_t id, const std::string& url) {
-    CefRefPtr<AlloyGuestView> view;
-    {
-      std::lock_guard guard(mutex_);
-      auto found = views_.find(id);
-      if (found != views_.end()) view = found->second;
+  void Navigate(uint64_t id, const std::string& url) { QueueNavigation(FindView(id), url); }
+  bool Control(uint64_t id, const std::string& action) {
+    auto view = FindView(id);
+    if (action == "stop") {
+      if (view) view->Stop();
+      Event(name_, "stop-called", ",\"view\":" + std::to_string(id));
+      return true;
     }
-    QueueNavigation(view, url);
+    uint64_t request = 0;
+    if (action == "back") request = view ? view->GoBack() : 0;
+    else if (action == "forward") request = view ? view->GoForward() : 0;
+    else if (action == "reload") request = view ? view->Reload(false) : 0;
+    else if (action == "reload-ignore-cache") request = view ? view->Reload(true) : 0;
+    else return false;
+    QueuedNavigation(view, request);
+    return true;
+  }
+  void StartStream(uint64_t id) {
+    auto view = FindView(id);
+    auto stream = view ? view->GetStream() : nullptr;
+    const bool queued = stream && stream->Start(new Pictures(name_, id), 3, 8 * 1024 * 1024) &&
+                        stream->Configure(640, 480, 1, 30);
+    Event(name_, "stream-queued", ",\"ok\":" + std::string(queued ? "true" : "false"));
+  }
+  void Click(uint64_t id, uint64_t document, uint64_t generation, int x, int y) {
+    constexpr uint32_t kLeftButton = 16;  // EVENTFLAG_LEFT_MOUSE_BUTTON
+    auto view = FindView(id);
+    auto stream = view ? view->GetStream() : nullptr;
+    const auto down = stream ? stream->SendPointer("app", document, generation, 0, x, y,
+                                                   "down", 0, 1, kLeftButton, 0) : 0;
+    const auto up = stream ? stream->SendPointer("app", document, generation, 0, x, y,
+                                                 "up", 0, 1, 0, 0) : 0;
+    Event(name_, "click-queued", ",\"ok\":" + std::string(down && up ? "true" : "false") +
+          ",\"id\":" + std::to_string(up));
   }
   void Close() {
     CefRefPtr<AlloyGuestSession> session;
@@ -247,8 +314,15 @@ class Guest final : public AlloyGuestSessionHandler,
   }
   bool closed() const { return closed_; }
  private:
+  CefRefPtr<AlloyGuestView> FindView(uint64_t id) {
+    std::lock_guard guard(mutex_);
+    auto found = views_.find(id);
+    return found == views_.end() ? nullptr : found->second;
+  }
   void QueueNavigation(CefRefPtr<AlloyGuestView> view, const std::string& url) {
-    const auto request = view ? view->Navigate(url) : 0;
+    QueuedNavigation(view, view ? view->Navigate(url) : 0);
+  }
+  void QueuedNavigation(CefRefPtr<AlloyGuestView> view, uint64_t request) {
     Event(name_, "navigate-queued", ",\"ok\":" + std::string(request ? "true" : "false") +
           ",\"request\":" + std::to_string(request) +
           ",\"view\":" + std::to_string(view ? view->GetId() : 0));
@@ -497,6 +571,21 @@ int main(int argc, char** argv) {
           std::string url;
           command >> view >> url;
           found->second->Navigate(view, url);
+        } else if (operation == "control") {
+          uint64_t view;
+          std::string action;
+          command >> view;
+          while (command >> action)
+            if (!found->second->Control(view, action)) return 2;
+        } else if (operation == "stream") {
+          uint64_t view;
+          command >> view;
+          found->second->StartStream(view);
+        } else if (operation == "click") {
+          uint64_t view = 0, document = 0, generation = 0;
+          int x = 0, y = 0;
+          if (!(command >> view >> document >> generation >> x >> y)) return 2;
+          found->second->Click(view, document, generation, x, y);
         } else return 2;
       }
     }

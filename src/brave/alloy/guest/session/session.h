@@ -7,6 +7,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "brave/alloy/guest/protocol/session.h"
@@ -46,6 +47,33 @@ class NavigationOutcome {
  private:
   std::optional<Owner> pending_;
 };
+
+// History, reload and stop commands. Unlike a URL, they apply to whatever the
+// view shows when they arrive.
+enum class NavigationControl { kBack, kForward, kReload, kReloadIgnoreCache, kStop };
+std::string_view NavigationControlName(NavigationControl control);
+bool PackNavigationControl(NavigationControl control, std::string* payload);
+bool UnpackNavigationControl(const std::string& payload, NavigationControl* control);
+// Every control except stop is a request with one completion.
+bool ValidNavigationControl(NavigationControl control, uint64_t request);
+
+// What a history or reload call started, and so who completes its request.
+enum class NavigationStart {
+  kMainFrame,      // The tagged native request completes it.
+  kSubframesOnly,  // The current document stays; complete now.
+  kNothing,        // Aborted without a document.
+};
+NavigationStart ClassifyNavigationStart(bool main_frame_tagged, bool any_started);
+
+struct NavigationState {
+  std::string url;
+  bool can_go_back = false;
+  bool can_go_forward = false;
+  bool is_loading = false;
+  bool operator==(const NavigationState&) const = default;
+};
+bool PackNavigationState(const NavigationState& state, std::string* payload);
+bool UnpackNavigationState(const std::string& payload, NavigationState* state);
 
 enum class State { kStarting, kPrepared, kActive, kClosing, kClosed, kFailed };
 enum class Protection { kUnavailable, kNamedWritersOnly, kDataWritesDenied,

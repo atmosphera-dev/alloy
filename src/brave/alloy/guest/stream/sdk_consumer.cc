@@ -295,6 +295,8 @@ class Consumer final : public AlloyGuestSessionHandler,
           ",\"request\":" + std::to_string(request) +
           ",\"document\":" + std::to_string(document) + ",\"status\":" + std::to_string(status));
   }
+  void OnNavigationStateChanged(CefRefPtr<AlloyGuestView>, const CefString&,
+                                bool, bool, bool) override {}
   void QueueNavigation(CefRefPtr<AlloyGuestView> view, const std::string& url) {
     const auto request = view ? view->Navigate(url) : 0;
     Event("navigate-queued", ",\"ok\":" + std::string(request ? "true" : "false") +

@@ -38,7 +38,7 @@ mix them with stock CEF or another Alloy build.
 **Before calling Alloy APIs**, call `cef_api_hash(CEF_API_VERSION, 0)`.
 Stop if the result is null or its contents differ from `CEF_API_HASH_PLATFORM`.
 For 0.1.0, `VERSION.json` records the Linux x64 experimental API hash
-`62a6e409f6bfa442e217ab9b2e286f5d790fa729`.
+`5e6da6e0f4f401de5d16ca7d1d4ed4a03fed2357`.
 
 Keep `lib/` and `Resources/` in their original relative layout. See the
 [SDK guide](tools/sdk_linux/README.md) for executable placement, library

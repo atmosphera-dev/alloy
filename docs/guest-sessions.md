@@ -78,6 +78,37 @@ Native document adoption is independent of that single-use outcome: a pending
 cross-site renderer can still commit after the old primary crashes. Its matching
 document, title and stream become live without a second completion callback.
 
+## Navigation controls
+
+`GoBack()`, `GoForward()` and `Reload(ignore_cache)` return IDs from the same
+sequence as `Navigate`, with the same single completion. They return zero only
+when the view is not ACTIVE. `Stop()` has no ID of its own.
+
+| # | Case | Completion |
+|---|---|---|
+| 1 | Page loaded, or restored from the back-forward cache | HTTP status, new document |
+| 2 | Same-document history entry (for example a hash) | 0, current document |
+| 3 | Only subframes navigate | 0 at once, current document; the frames load afterwards |
+| 4 | No entry to go to, or nothing to reload | `ERR_ABORTED`, document 0 |
+| 5 | Reload of a page that was the result of a form POST | `ERR_ABORTED`, document 0. The form is not sent again and the page stays |
+| 6 | `Stop()`, or the page calling `window.stop()`, before the load finished | `ERR_ABORTED` |
+
+Commands apply to what the view shows when they arrive, so each one counts:
+two quick `GoBack()` calls go back two entries, and the first may complete with
+`ERR_ABORTED`. A `Navigate` still replaces an unstarted `Navigate`.
+
+Chromium's history rules apply. `GoBack()` and `GoForward()` skip entries that a
+page added by itself without user interaction. A stateless session keeps no form
+data, so reloading a POST result there sends a plain GET. If Chromium drops a
+cached page while restoring it, the request completes with `ERR_ABORTED` and
+the page then loads normally, reported with request 0.
+
+`OnNavigationStateChanged(view, url, can_go_back, can_go_forward, is_loading)`
+supplies what an address bar and its buttons need. The first call follows
+`OnReady`; later calls report changes. Quick intermediate states may be skipped,
+but the latest state always arrives, after the events that caused it. `url` is
+the last committed URL and may be empty.
+
 ## Sequences, ownership and shutdown
 
 | # | Contract | Behavior |

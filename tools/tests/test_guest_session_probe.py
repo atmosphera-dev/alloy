@@ -21,6 +21,7 @@ from urllib.request import urlopen
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 import guest_session_probe as probe
+from guest_test_support import navigation
 from guest_test_support.fixtures import Fixtures
 from guest_test_support.session import (Client, OwnedProcesses, descendants, process_role, kill_renderers,
     navigate_after_crash, assert_navigation_outcomes, RENDERER_CRASH_ABORT)
@@ -256,6 +257,53 @@ class GuestProbeTests(unittest.TestCase):
         with Fixtures(TOOLS.parent) as fixtures:
             self.assertEqual((TOOLS / 'testdata/smoke/index.html').read_bytes(),
                              urlopen(fixtures.base + '/smoke').read())
+
+    def test_held_response_waits_for_its_test_and_only_once(self):
+        with Fixtures(TOOLS.parent) as fixtures:
+            gate = fixtures.hold('/title/HELD')
+            bodies = []
+            reader = threading.Thread(
+                target=lambda: bodies.append(urlopen(fixtures.base + '/title/HELD').read()))
+            reader.start()
+            self.assertTrue(gate.reached.wait(10))
+            self.assertEqual([], bodies)
+            gate.release.set()
+            reader.join(10)
+            self.assertIn(b'<title>HELD</title>', bodies[0])
+            self.assertIn(b'<title>HELD</title>', urlopen(fixtures.base + '/title/HELD').read())
+            self.assertEqual(2, fixtures.count('/title/HELD'))
+
+    def test_slow_body_sends_its_title_before_the_rest(self):
+        with Fixtures(TOOLS.parent) as fixtures:
+            gate = fixtures.hold('/slow-body/one')
+            with urlopen(fixtures.base + '/slow-body/one') as response:
+                self.assertIn(b'SLOW_BODY', response.read1())
+                gate.release.set()
+                self.assertEqual(b'<p>end</p>', response.read())
+
+    def test_post_is_counted_apart_from_get(self):
+        with Fixtures(TOOLS.parent) as fixtures:
+            urlopen(fixtures.base + '/post-result', data=b'value=one').read()
+            self.assertEqual(1, fixtures.count('/post-result', 'POST'))
+            self.assertEqual(0, fixtures.count('/post-result'))
+
+    def test_every_accepted_request_needs_exactly_one_completion(self):
+        queued = [dict(event='navigate-queued', view=1, request=request, ok=True) for request in (1, 2)]
+        done = [dict(event='load', view=1, request=request) for request in (1, 2)]
+        native = dict(event='load', view=1, request=0)
+        self.assertEqual(2, navigation.assert_exactly_once(queued + done + [native]))
+        for wrong in (done[:1], done + done[:1], done + [dict(event='load', view=1, request=3)]):
+            with self.assertRaises(AssertionError):
+                navigation.assert_exactly_once(queued + wrong)
+
+    def test_state_must_follow_ready_and_only_report_changes(self):
+        ready = dict(event='view-ready', view=1)
+        state = dict(event='navigation-state', view=1, url='', back=False, forward=False, loading=False)
+        changed = dict(state, loading=True)
+        navigation.assert_state_follows_ready([ready, state, changed, state])
+        for wrong in ([state, ready], [ready, state, state], [ready]):
+            with self.assertRaises(AssertionError):
+                navigation.assert_state_follows_ready(wrong)
 
     def test_unblocked_tracker_counterpart_really_supplies_a_script(self):
         with Fixtures(TOOLS.parent) as fixtures:

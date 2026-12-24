@@ -111,8 +111,8 @@ class AlloyGuestViewHandler : public virtual CefBaseRefCounted {
   virtual void OnTitleChanged(CefRefPtr<AlloyGuestView> view,
                               uint64_t document, const CefString& title) = 0;
   ///
-  /// Each accepted Navigate request completes exactly once with its |request|
-  /// ID and |status|: HTTP status, zero when unavailable, a negative native
+  /// Each accepted Navigate, GoBack, GoForward or Reload request completes
+  /// exactly once with its |request| ID and |status|: HTTP status, zero when unavailable, a negative native
   /// error, or ALLOY_GUEST_NAVIGATION_RENDERER_CRASHED. Cancellation (including
   /// supersession) reports ERR_ABORTED. |document| is zero if no native
   /// document was assigned. For a native-initiated load |request| is zero.
@@ -123,6 +123,17 @@ class AlloyGuestViewHandler : public virtual CefBaseRefCounted {
   virtual void OnNavigationComplete(CefRefPtr<AlloyGuestView> view,
                                     uint64_t request, uint64_t document,
                                     int status) = 0;
+  ///
+  /// The view's current navigation state, for an address bar and its buttons.
+  /// |url| is the last committed URL and may be empty. |can_go_back| and
+  /// |can_go_forward| say whether GoBack and GoForward have somewhere to go.
+  /// The first call follows OnReady. Later calls report changes; only the latest
+  /// state matters, so quick intermediate states may be skipped.
+  ///
+  /*--cef(optional_param=url)--*/
+  virtual void OnNavigationStateChanged(CefRefPtr<AlloyGuestView> view,
+                                        const CefString& url, bool can_go_back,
+                                        bool can_go_forward, bool is_loading) = 0;
   ///
   /// View requests/owners retired. No further callback is delivered for it.
   /// |reason| distinguishes "closed", "cancelled" and "failed".
@@ -188,6 +199,35 @@ class AlloyGuestView : public virtual CefBaseRefCounted {
   ///
   /*--cef()--*/
   virtual uint64_t Navigate(const CefString& url) = 0;
+  ///
+  /// Queue going back one entry in this view's session history while ACTIVE.
+  /// Return an ID from the same sequence as Navigate, or zero if the view is not
+  /// ACTIVE. Each call counts: two quick calls go back two entries, and the first
+  /// may complete with ERR_ABORTED. The ID also completes with ERR_ABORTED when
+  /// there is nothing to go back to. If only subframes navigate, the current
+  /// document stays and the ID completes with it and status zero.
+  ///
+  /*--cef()--*/
+  virtual uint64_t GoBack() = 0;
+  ///
+  /// Queue going forward one entry, with the same rules as GoBack.
+  ///
+  /*--cef()--*/
+  virtual uint64_t GoForward() = 0;
+  ///
+  /// Queue reloading the current page, with the same return value as GoBack. If
+  /// |ignore_cache| is true, load it again without using cached copies. A page
+  /// that was the result of a form POST is not resubmitted: the ID completes
+  /// with ERR_ABORTED and the page stays.
+  ///
+  /*--cef()--*/
+  virtual uint64_t Reload(bool ignore_cache) = 0;
+  ///
+  /// Queue stopping the current load. A pending request completes with
+  /// ERR_ABORTED. No effect when nothing is loading.
+  ///
+  /*--cef()--*/
+  virtual void Stop() = 0;
   ///
   /// Stop admission immediately and retire the view asynchronously. Idempotent.
   ///

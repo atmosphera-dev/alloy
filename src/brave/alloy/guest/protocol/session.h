@@ -49,6 +49,10 @@ enum class Message : uint16_t {
   kExtensionResource,
   kExtensionViewOffer,
   kGpuPictureMode,
+  // Client to host: one history, reload or stop command for a view.
+  kNavigationControl,
+  // Host to client: the view's latest URL, history and loading state.
+  kNavigationState,
 #if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
   kMediaDiagnostic,
 #endif

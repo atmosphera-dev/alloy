@@ -1542,6 +1542,11 @@
       "patch": "cef/0240-regular-osr-gpu-frames.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0241-guest-history-request-ids.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

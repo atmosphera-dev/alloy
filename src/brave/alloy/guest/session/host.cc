@@ -73,6 +73,7 @@
 #include "content/browser/alloy_microphone_capture.h"
 #include "ui/gfx/color_space.h"
 #include "content/public/browser/alloy_document_identity.h"
+#include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/navigation_handle_user_data.h"
 #include "content/public/browser/page_navigator.h"
@@ -440,6 +441,7 @@ class NativeView final : public CefClient,
     if (pending_popup) browser_->GetHost()->WasHidden(true);
     if (closing_) { browser_->GetHost()->CloseBrowser(true); return; }
     created_(owner_);
+    if (!pending_popup) StartNavigationState();
     // Unlike a newly requested blank view, window.open's initial about:blank
     // is already a scriptable original document (including document.write).
     // Offer its view first, then admit that actual native document through the
@@ -504,6 +506,7 @@ class NativeView final : public CefClient,
     browser_->GetHost()->NotifyScreenInfoChanged(); browser_->GetHost()->WasResized();
     browser_->GetHost()->WasHidden(false);
     emit_({Message::kViewCreated, {}, 0, owner_, {}});
+    StartNavigationState();
     if (DocumentReady() && owner_.document && web_contents()) {
       emit_({Message::kTitle, {}, 0, owner_, CefString(web_contents()->GetTitle()).ToString()});
       if (!web_contents()->IsLoading())
@@ -517,10 +520,7 @@ class NativeView final : public CefClient,
       emit_({Message::kCancel, {}, 0, original, {}});
       return;
     }
-    if (auto earlier = unstarted_.lock()) earlier->Finish(net::ERR_ABORTED);
-    auto attempt = std::make_shared<NavigationAttempt>(request, base::BindOnce(
-        &NativeView::EmitUnstarted, weak_.GetWeakPtr(), original));
-    unstarted_ = attempt;
+    auto attempt = BeginAttempt(original);
 
     // Use the existing CEF main-frame handoff. The token follows this native
     // request, even if CEF or beforeunload defers it; it never follows a URL.
@@ -532,13 +532,38 @@ class NativeView final : public CefClient,
     params.user_gesture = false;
     CefBrowserHostBase::FromBrowser(browser_)->LoadMainFrameURL(
         params,
-        base::BindRepeating([](const std::shared_ptr<NavigationAttempt>& attempt,
-                               content::NavigationHandle& handle) {
-          NavigationTag::CreateForNavigationHandle(handle, attempt);
-        }, attempt),
+        base::BindRepeating(&NativeView::TagRequest, attempt),
         base::BindRepeating([](const std::shared_ptr<NavigationAttempt>& attempt, int status) {
           attempt->Finish(status);
         }, attempt));
+  }
+  // |request| is zero only for stop, which ends requests and has none.
+  void Control(uint64_t request, NavigationControl control) {
+    if (control == NavigationControl::kStop) {
+      StopLoading();
+      return;
+    }
+    const Owner original{owner_.view, 0, request, owner_.generation};
+    if (closing_ || !web_contents()) {
+      emit_({Message::kCancel, {}, 0, original, {}});
+      return;
+    }
+    auto attempt = BeginAttempt(original);
+    const bool started = web_contents()->GetController().AlloyNavigateHistory(
+        HistoryAction(control), base::BindRepeating(&NativeView::TagRequest, attempt));
+    switch (ClassifyNavigationStart(attempt->tagged, started)) {
+      case NavigationStart::kMainFrame:
+        break;
+      case NavigationStart::kSubframesOnly:
+        if (attempt->ClaimStarted()) {
+          emit_({Message::kNavigationComplete, {}, 0,
+                 {owner_.view, owner_.document, request, owner_.generation}, "0"});
+        }
+        break;
+      case NavigationStart::kNothing:
+        attempt->Finish(net::ERR_ABORTED);
+        break;
+    }
   }
   bool ReadProtection(const std::string& origin, std::string* response) {
     if (closing_ || !browser_ || origin.find('\0') != std::string::npos)
@@ -645,6 +670,20 @@ class NativeView final : public CefClient,
     media_.OwnerChanged(owner_, DocumentReady());
   }
   void DidFinishNavigation(content::NavigationHandle* navigation) override {
+    FinishNavigation(navigation);
+    if (navigation->IsInPrimaryMainFrame()) UpdateNavigationState();
+  }
+  void DidStartLoading() override { UpdateNavigationState(); }
+  void DidStopLoading() override { UpdateNavigationState(); }
+  void NavigationListPruned(const content::PrunedDetails&) override { UpdateNavigationState(); }
+  void NavigationEntriesDeleted() override { UpdateNavigationState(); }
+  void FrameReceivedUserActivation(content::RenderFrameHost*) override {
+    // Chromium makes script-added history entries reachable on the first user
+    // gesture, right after this call.
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(&NativeView::UpdateNavigationState, weak_.GetWeakPtr()));
+  }
+  void FinishNavigation(content::NavigationHandle* navigation) {
     if (!closing_ && navigation->IsInPrimaryMainFrame() && navigation->IsSameDocument()) {
       if (auto* tag = NavigationTag::GetForNavigationHandle(*navigation);
           tag && tag->attempt->ClaimStarted()) {
@@ -683,6 +722,8 @@ class NativeView final : public CefClient,
     }
     status_ = navigation->GetResponseHeaders()
                   ? navigation->GetResponseHeaders()->response_code() : 0;
+    // A restored page is already loaded and never reports DidFinishLoad.
+    if (navigation->IsServedFromBackForwardCache()) CompleteLoad(status_);
   }
   void TitleWasSetForMainFrame(content::RenderFrameHost* frame) override {
     if (Current(frame))
@@ -690,12 +731,11 @@ class NativeView final : public CefClient,
               ? std::string() : CefString(web_contents()->GetTitle()).ToString()});
   }
   void DidFinishLoad(content::RenderFrameHost* frame, const GURL&) override {
-    if (Current(frame)) {
-      // Read the native page title at completed load as well. A title mutation
-      // before DidFinishNavigation must not be lost or attributed to blank.
-      emit_({Message::kTitle, {}, 0, owner_, CefString(web_contents()->GetTitle()).ToString()});
-      CompleteNavigation(status_);
-    }
+    if (Current(frame)) CompleteLoad(status_);
+  }
+  void DidFailLoad(content::RenderFrameHost* frame, const GURL&, int error) override {
+    // For example window.stop(), or Stop() during a slow body.
+    if (Current(frame)) CompleteNavigation(error);
   }
  private:
   bool CaptureEvent(std::string operation, std::string payload) {
@@ -929,6 +969,8 @@ class NativeView final : public CefClient,
     }
     const uint64_t request;
     base::OnceCallback<void(int)> completion;
+    // A native main-frame request carries this attempt.
+    bool tagged = false;
   };
   class NavigationTag : public content::NavigationHandleUserData<NavigationTag> {
    public:
@@ -940,10 +982,64 @@ class NativeView final : public CefClient,
         : attempt(std::move(attempt)) {}
     NAVIGATION_HANDLE_USER_DATA_KEY_DECL();
   };
+  // One unstarted request at a time: a newer one ends the older one here.
+  std::shared_ptr<NavigationAttempt> BeginAttempt(const Owner& original) {
+    if (auto earlier = unstarted_.lock()) earlier->Finish(net::ERR_ABORTED);
+    auto attempt = std::make_shared<NavigationAttempt>(original.request, base::BindOnce(
+        &NativeView::EmitUnstarted, weak_.GetWeakPtr(), original));
+    unstarted_ = attempt;
+    return attempt;
+  }
+  // Chromium can create a second request for one back-forward cache restore.
+  // Both share the attempt, so dropping either does not complete it.
+  static void TagRequest(const std::shared_ptr<NavigationAttempt>& attempt,
+                         content::NavigationHandle& handle) {
+    attempt->tagged = true;
+    NavigationTag::CreateForNavigationHandle(handle, attempt);
+  }
+  static content::NavigationController::AlloyHistoryAction HistoryAction(
+      NavigationControl control) {
+    using Action = content::NavigationController::AlloyHistoryAction;
+    switch (control) {
+      case NavigationControl::kBack: return Action::kBack;
+      case NavigationControl::kForward: return Action::kForward;
+      case NavigationControl::kReload: return Action::kReload;
+      case NavigationControl::kReloadIgnoreCache: return Action::kReloadBypassingCache;
+      case NavigationControl::kStop: break;
+    }
+    NOTREACHED();
+  }
+  void StopLoading() {
+    if (closing_ || !web_contents()) return;
+    if (auto attempt = unstarted_.lock()) attempt->Finish(net::ERR_ABORTED);
+    web_contents()->Stop();
+    CompleteNavigation(net::ERR_ABORTED);
+  }
+  // The first state follows kViewCreated, so none is sent before this call.
+  void StartNavigationState() {
+    reports_navigation_state_ = true;
+    UpdateNavigationState();
+  }
+  void UpdateNavigationState() {
+    if (!reports_navigation_state_ || closing_ || !web_contents()) return;
+    auto& controller = web_contents()->GetController();
+    NavigationState state{web_contents()->GetLastCommittedURL().spec(), controller.CanGoBack(),
+                          controller.CanGoForward(), web_contents()->IsLoading()};
+    std::string payload;
+    if (navigation_state_ == state || !PackNavigationState(state, &payload)) return;
+    navigation_state_ = std::move(state);
+    emit_({Message::kNavigationState, {}, 0, owner_, std::move(payload)});
+  }
   void EmitUnstarted(Owner original, int status) {
     if (!closing_) {
       emit_({Message::kNavigationComplete, {}, 0, original, std::to_string(status)});
     }
+  }
+  void CompleteLoad(int status) {
+    // Read the native page title at completed load as well. A title mutation
+    // before DidFinishNavigation must not be lost or attributed to blank.
+    emit_({Message::kTitle, {}, 0, owner_, CefString(web_contents()->GetTitle()).ToString()});
+    CompleteNavigation(status);
   }
   void CompleteNavigation(int status) {
     if (closing_) return;
@@ -978,6 +1074,8 @@ class NativeView final : public CefClient,
   NavigationOutcome outcome_;
   std::weak_ptr<NavigationAttempt> unstarted_;
   int status_ = 0;
+  bool reports_navigation_state_ = false;
+  std::optional<NavigationState> navigation_state_;
   bool closing_ = false;
   bool closed_ = false;
   const std::shared_ptr<ViewReferee> referee_;
@@ -1786,6 +1884,23 @@ int RunBrowser(const CefMainArgs& args) {
         continue;
       }
       found->second->Navigate(request.owner.request, normalized);
+    } else if (request.message == Message::kNavigationControl) {
+      NavigationControl control;
+      if (!UnpackNavigationControl(request.payload, &control) ||
+          !ValidNavigationControl(control, request.owner.request)) {
+        failed = true;
+        close();
+        continue;
+      }
+      // Unlike a URL, this is not tied to the document it was issued against:
+      // the second of two quick GoBack() calls must still go back.
+      auto found = views.find(request.owner.view);
+      if (found != views.end() && session.Find(request.owner.view)) {
+        found->second->Control(request.owner.request, control);
+      } else if (request.owner.request) {
+        request.owner.document = 0;
+        emit({Message::kCancel, {}, 0, request.owner, {}});
+      }
     } else if (request.message == Message::kExtensionCall) {
       ExtensionRequest extension;
       if (!UnpackExtension(request.payload, &extension) ||

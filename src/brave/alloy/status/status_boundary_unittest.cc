@@ -158,6 +158,10 @@ TEST(RegularStatus, ExposesCapabilityAndReadOnlyProtection) {
   ASSERT_TRUE(gpu);
   EXPECT_EQ(ALLOY_CAPABILITY_UNAVAILABLE_ENVIRONMENT, gpu->GetState());
   EXPECT_FALSE(gpu->GetReason().empty());
+  auto regular_gpu = AlloyQueryCapability(ALLOY_CAPABILITY_REGULAR_GPU_FRAMES);
+  ASSERT_TRUE(regular_gpu);
+  EXPECT_EQ(ALLOY_CAPABILITY_UNAVAILABLE_ENVIRONMENT, regular_gpu->GetState());
+  EXPECT_FALSE(regular_gpu->GetReason().empty());
 
   EXPECT_FALSE(AlloyGetEffectiveProtection(context, "data:text/plain,opaque",
                                             nullptr, nullptr));

@@ -50,7 +50,7 @@ class FixturePicture final : public AlloyGuestFrame {
  public:
   FixturePicture(uint64_t reference, std::barrier<>* throttle = nullptr)
       : reference_(reference), throttle_(throttle) {}
-  CefRefPtr<AlloyGuestGpuBuffer> GetGpuBuffer() override { return nullptr; }
+  CefRefPtr<AlloyGpuBuffer> GetGpuBuffer() override { return nullptr; }
   uint64_t GetViewId() override { return 1; }
   uint64_t GetDocumentId() override { return 1; }
   uint64_t GetGeneration() override { return 1; }

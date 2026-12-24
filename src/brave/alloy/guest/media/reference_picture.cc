@@ -251,7 +251,7 @@ class GpuReader::State {
     State& reader;
     Staging& staging;
     ReadbackClock::time_point started;
-    CefRefPtr<AlloyGuestGpuBuffer> buffer;
+    CefRefPtr<AlloyGpuBuffer> buffer;
     GLuint source = 0;
     ScopedFd release;
     Destinations::Lease destination;
@@ -326,7 +326,7 @@ class GpuReader::State {
                                           hi[i], static_cast<EGLint>(modifier >> 32)});
   }
 
-  bool ImportSource(CefRefPtr<AlloyGuestGpuBuffer> buffer, int width, int height, Attachment& source) {
+  bool ImportSource(CefRefPtr<AlloyGpuBuffer> buffer, int width, int height, Attachment& source) {
     std::array<ScopedFd, 4> handles;
     std::vector<EGLint> attributes{EGL_WIDTH, width, EGL_HEIGHT, height,
         EGL_LINUX_DRM_FOURCC_EXT, static_cast<EGLint>(buffer->GetDrmFormat())};
@@ -450,7 +450,7 @@ class GpuReader::State {
   std::array<Staging, ReadbackSlots::kCapacity + 1> staging_;
   Destinations destinations_;
   std::optional<drm_xe_mem_region> xe_system_memory_;
-  CefRefPtr<AlloyGuestGpuBuffer> unretired_;
+  CefRefPtr<AlloyGpuBuffer> unretired_;
   std::string node_;
   bool attempted_ = false, ready_ = false;
   std::atomic<bool> failed_ = false;

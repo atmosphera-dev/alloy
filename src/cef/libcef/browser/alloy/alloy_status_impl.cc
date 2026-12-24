@@ -6,6 +6,12 @@
 #include <vector>
 
 #include "base/functional/bind.h"
+#include "build/build_config.h"
+#if BUILDFLAG(IS_LINUX)
+#include "base/command_line.h"
+#include "brave/alloy/gpu/gpu_types.h"
+#include "content/browser/gpu/gpu_data_manager_impl.h"
+#endif
 #include "brave/alloy/site_records/embedded_state.h"
 #include "brave/alloy/site_records/native_profile_configuration.h"
 #include "brave/alloy/status/capabilities.h"
@@ -196,6 +202,7 @@ static_assert(Capability::kEncryptedProfiles == static_cast<Capability>(ALLOY_CA
 static_assert(Capability::kAdblockShield == static_cast<Capability>(ALLOY_CAPABILITY_ADBLOCK_SHIELD));
 static_assert(Capability::kSpellcheck == static_cast<Capability>(ALLOY_CAPABILITY_SPELLCHECK));
 static_assert(Capability::kDevToolsProtocol == static_cast<Capability>(ALLOY_CAPABILITY_DEVTOOLS_PROTOCOL));
+static_assert(Capability::kRegularGpuFrames == static_cast<Capability>(ALLOY_CAPABILITY_REGULAR_GPU_FRAMES));
 static_assert(CapabilityState::kAvailable == static_cast<CapabilityState>(ALLOY_CAPABILITY_AVAILABLE));
 static_assert(CapabilityState::kCompiledOut == static_cast<CapabilityState>(ALLOY_CAPABILITY_COMPILED_OUT));
 static_assert(CapabilityState::kUnsupportedComposition == static_cast<CapabilityState>(ALLOY_CAPABILITY_UNSUPPORTED_COMPOSITION));
@@ -305,17 +312,43 @@ CefRefPtr<AlloyCapabilityStatus> AlloyQueryCapability(
     alloy_capability_t capability) {
   CEF_API_REQUIRE_ADDED(CEF_EXPERIMENTAL);
   using namespace alloy::status;
-  if (static_cast<unsigned>(capability) > ALLOY_CAPABILITY_DEVTOOLS_PROTOCOL)
+  if (static_cast<unsigned>(capability) > ALLOY_CAPABILITY_REGULAR_GPU_FRAMES)
     return nullptr;
   auto data = ProcessDataReadiness().GetSnapshot();
+  bool engine_ready = false;
   if (CONTEXT_STATE_VALID()) {
     if (!CEF_CURRENTLY_ON_UIT())
       return nullptr;
+    engine_ready = true;
     if (auto* profile = ResolveProfile(CefRequestContext::GetGlobalContext()))
       data = ReadProfile(*profile);
   }
+  RegularGpuEvidence regular_gpu;
+#if BUILDFLAG(IS_LINUX)
+  if (capability == ALLOY_CAPABILITY_REGULAR_GPU_FRAMES) {
+    regular_gpu.engine_initialized = engine_ready;
+    if (const auto* command = base::CommandLine::ForCurrentProcess()) {
+      regular_gpu.headless_ozone =
+          command->GetSwitchValueASCII("ozone-platform") == "headless";
+      regular_gpu.render_node =
+          command->GetSwitchValueASCII("alloy-headless-render-node");
+    }
+    if (engine_ready && regular_gpu.headless_ozone &&
+        alloy::gpu::GpuAdapterPath(regular_gpu.render_node)) {
+      auto* gpu_data = content::GpuDataManagerImpl::GetInstance();
+      regular_gpu.gpu_compositing_active =
+          gpu_data && !gpu_data->IsGpuCompositingDisabled();
+      if (regular_gpu.gpu_compositing_active) {
+        regular_gpu.copier_ready =
+            alloy::gpu::ProbeNativeGpuCopier(regular_gpu.render_node);
+      }
+    }
+  }
+#else
+  (void)engine_ready;
+#endif
   return new CapabilityResult(
-      QueryCapability(static_cast<Capability>(capability), data));
+      QueryCapability(static_cast<Capability>(capability), data, regular_gpu));
 }
 
 CefRefPtr<AlloyEffectiveProtection> AlloyGetEffectiveProtection(

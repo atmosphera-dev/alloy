@@ -48,7 +48,7 @@ class Frame final : public AlloyGuestFrame {
       pixels_[at]=pixels_[at+1]=pixels_[at+2]=((bits>>(x/8))&1)*255;
     }
   }
-  CefRefPtr<AlloyGuestGpuBuffer> GetGpuBuffer() override { return nullptr; }
+  CefRefPtr<AlloyGpuBuffer> GetGpuBuffer() override { return nullptr; }
   uint64_t GetViewId() override { return 1; }
   uint64_t GetDocumentId() override { return 1; }
   uint64_t GetGeneration() override { return 1; }

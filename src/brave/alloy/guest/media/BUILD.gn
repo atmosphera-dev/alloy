@@ -17,7 +17,7 @@ source_set("reference_time") {
   public_deps = [ "//base" ]
 }
 source_set("gpu") {
-  sources = [ "gpu_types.cc", "gpu_sync.h", "gpu_sync.cc",
+  sources = [ "gpu_types.cc", "gpu_types.h", "gpu_sync.h",
               "gpu_pool.h", "gpu_pool.cc" ]
-  public_deps = [ "//base", "..:provider_api" ]
+  public_deps = [ "//base", "//brave/alloy/gpu", "..:provider_api" ]
 }

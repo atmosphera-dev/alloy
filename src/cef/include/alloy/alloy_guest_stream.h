@@ -5,6 +5,7 @@
 #pragma once
 #include "include/cef_base.h"
 #include "include/cef_values.h"
+#include "include/alloy/alloy_gpu.h"
 #include "include/alloy/alloy_guest_media.h"
 #include <vector>
 #if CEF_API_ADDED(CEF_EXPERIMENTAL)
@@ -125,7 +126,7 @@ class AlloyGuestFrame : public virtual CefBaseRefCounted {
   /// extent credit (shared backing appearing in several planes is counted per plane).
   ///
   /*--cef()--*/
-  virtual CefRefPtr<AlloyGuestGpuBuffer> GetGpuBuffer() = 0;
+  virtual CefRefPtr<AlloyGpuBuffer> GetGpuBuffer() = 0;
   ///
   /// Return the session-local view ID.
   ///

@@ -191,7 +191,8 @@ void RetireNativeSite(scoped_refptr<sr::SitePrefStore> prefs, GURL site,
   }, *target);
   auto close = base::BindRepeating([](content::WebContents* contents) {
     auto browser = CefBrowserHostBase::GetBrowserForContents(contents);
-    CHECK(browser); browser->CloseBrowser(true);
+    // Security retirement must not wait on an embedder's DoClose veto.
+    CHECK(browser); browser->DestroyBrowser();
   });
   auto networks = std::make_shared<std::vector<base::OnceClosure>>();
   auto sites = std::make_shared<std::vector<base::OnceClosure>>();

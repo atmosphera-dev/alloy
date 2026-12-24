@@ -42,7 +42,9 @@ for(const url of [first,second]){
 const [a,b]=sockets;
 let controlSerial=0;
 async function sendCommand(c,name){
-  return value(c,'document.title='+JSON.stringify('ALLOY_ENCRYPTED:'+(++controlSerial)+':'+name)+';true');
+  const sequence=++controlSerial;
+  await value(c,'document.title='+JSON.stringify('ALLOY_ENCRYPTED:'+sequence+':'+name)+';true');
+  return sequence;
 }
 async function noise(c){return value(c,`(async()=>{
   const draw=__NOISE_FUNCTION__;
@@ -114,8 +116,10 @@ if(phase==='live'){
     try{retainedRecordDb.transaction('values','readwrite').objectStore('values').put(marker,'value')}catch{}
     retainedRecordCache.put('/record-cache',new Response(marker)).catch(()=>{});
   },10);true`);
-  await sendCommand(a,'delete');
+  const alphaVeto=await proveCloseVeto(a,sendCommand,events),betaVeto=await proveCloseVeto(b,sendCommand,events);
+  try{await sendCommand(a,'delete')}catch(error){if(!error.cdpTerminal)throw error}
   await until(async()=>(await events()).some(e=>e.event==='deleted'),'key/native teardown/unlink completion');
+  checkRetirementClosed(await events(),[alphaVeto],e=>e.event==='deletion-result',[betaVeto]);
   const after=await(await fetch('http://127.0.0.1:'+port+'/json/list')).json();
   for(const target of after)ancestry.set(target.id,target);
   check(!after.some(t=>retiredIds.has(t.id)||ownsTarget(t)),
@@ -145,7 +149,7 @@ if(phase==='live'){
   checkRetiredRecord(freshRecord,alphaRecord);
   checkRetainedRecord(retainedRecord,betaRecord);
   live={before,after,tree,beta,alphaNoise,betaNoise,retainedNoise,freshNoise,freshSettings,freshTarget,
-    alphaRecord,betaRecord,freshRecord,retainedRecord};
+    alphaRecord,betaRecord,freshRecord,retainedRecord,alphaVeto,betaVeto};
 }
 let allLive=null,allReader=null;
 if(phase==='all-live'){
@@ -175,9 +179,12 @@ if(phase==='all-live'){
   for(const record of initial)check(afterWrites.some(r=>r.domain===record.domain&&r.last_visit===record.last_visit),
     'listing, reads or background writes refreshed last visit');
   const oldPages=pages.map(p=>p.id);
+  const vetoes=[];
+  for(const c of [a,b])vetoes.push(await proveCloseVeto(c,sendCommand,events));
   try{await sendCommand(a,'delete-all')}catch(error){if(!error.cdpTerminal)throw error}
   const empty=await until(async()=>(await events()).find(e=>e.event==='all-empty'),'empty catalogue at delete-all completion');
   check(empty.count===0,'delete-all acknowledged a nonempty catalogue');
+  checkRetirementClosed(await events(),vetoes,e=>e.event==='deletion-result');
   check(!(await pageTargets()).some(t=>oldPages.includes(t.id)),'old live-writing document survived delete-all');
   const fresh=[],readbacks=[];
   for(let i=0;i<2;i++){
@@ -192,7 +199,7 @@ if(phase==='all-live'){
   const renewed=await catalogue(fresh[0]);
   check(renewed.length===2&&initial.every(old=>renewed.some(r=>r.domain===old.domain&&r.last_visit>old.last_visit)),
     'later visits did not create fresh public records with new visit times');
-  allReader=fresh[0];allLive={initial,afterWrites,empty,renewed,readbacks};
+  allReader=fresh[0];allLive={initial,afterWrites,empty,renewed,readbacks,vetoes};
 }
 const reader=allReader??(phase==='live'?b:a);
 let embeddedRouting=null;

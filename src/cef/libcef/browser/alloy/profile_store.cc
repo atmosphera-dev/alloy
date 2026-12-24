@@ -34,6 +34,7 @@
 #include "cef/libcef/browser/browser_context.h"
 #include "cef/libcef/browser/browser_host_base.h"
 #include "cef/libcef/browser/browser_info_manager.h"
+#include "cef/libcef/browser/browser_platform_delegate.h"
 #include "cef/libcef/browser/chrome/chrome_browser_context.h"
 #include "content/public/browser/web_contents.h"
 #include "cef/libcef/browser/context.h"
@@ -42,12 +43,14 @@
 #include "chrome/browser/history/history_service_factory.h"
 #include "components/history/core/browser/history_service.h"
 #include "components/prefs/pref_service.h"
+#include "content/public/browser/alloy_capture_view.h"
 #include "content/public/browser/alloy_site_retirement.h"
 #include "content/public/browser/alloy_network_retirement.h"
 #include "content/public/browser/browser_context.h"
 #include "content/browser/alloy_embedded_state.h"
 #include "cef/libcef/common/api_version_util.h"
 #include "third_party/icu/source/common/unicode/ustring.h"
+#include "ui/views/widget/widget.h"
 #include "url/gurl.h"
 
 namespace {
@@ -143,6 +146,31 @@ void RetireNativeHistory(content::BrowserContext* context, const GURL& site,
   service->RetireAlloyRecord(target.domain(), std::move(done));
 }
 
+// Destroys a browser whose site may no longer be open. DoClose can't refuse:
+// the page goes now, and the window CEF created for it closes as well. A Views
+// window belongs to the embedder and can hold other browsers, so there DoClose
+// still decides about the window, but never about the page.
+void RetireBrowser(CefRefPtr<CefBrowserHostBase> browser) {
+  CEF_REQUIRE_UIT();
+  base::WeakPtr<views::Widget> window;
+  if (browser->is_views_hosted()) {
+    auto client = browser->GetClient();
+    auto handler = client ? client->GetLifeSpanHandler() : nullptr;
+    const bool keep_window = handler && handler->DoClose(browser.get());
+    if (!browser->platform_delegate()) return;  // Destroyed inside DoClose.
+    auto* widget = browser->platform_delegate()->GetWindowWidget();
+    if (widget && !keep_window) window = widget->GetWeakPtr();
+  } else if (!browser->IsWindowless()) {
+    // Only posts the close; the window goes once the platform delivers it.
+    browser->platform_delegate()->CloseHostWindow();
+  }
+  // End capture as view-closed before the documents retire.
+  if (auto* contents = browser->GetWebContents()) content::CloseAlloyCaptureView(*contents);
+  browser->DestroyBrowser();
+  // An embedder's CanClose() sees a finished browser and lets the window go.
+  if (window && !window->IsClosed()) window->Close();
+}
+
 void RetireNativeSite(scoped_refptr<sr::SitePrefStore> prefs, GURL site,
                       sr::SitePrefStore::Completion done) {
   CEF_REQUIRE_UIT();
@@ -191,8 +219,7 @@ void RetireNativeSite(scoped_refptr<sr::SitePrefStore> prefs, GURL site,
   }, *target);
   auto close = base::BindRepeating([](content::WebContents* contents) {
     auto browser = CefBrowserHostBase::GetBrowserForContents(contents);
-    // Security retirement must not wait on an embedder's DoClose veto.
-    CHECK(browser); browser->DestroyBrowser();
+    CHECK(browser); RetireBrowser(std::move(browser));
   });
   auto networks = std::make_shared<std::vector<base::OnceClosure>>();
   auto sites = std::make_shared<std::vector<base::OnceClosure>>();

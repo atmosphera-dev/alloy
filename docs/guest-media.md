@@ -32,7 +32,9 @@ In a GPU-enabled session, each view may switch between GPU and CPU pictures at
 any frame, in either direction. Apps must accept both and use `GetGpuBuffer()`
 on each frame to choose how to read it. A null result identifies a CPU picture.
 There is no new callback or renegotiation to acknowledge.
-For a GPU frame, `GetGpuBuffer()` returns a separately retainable counted lease.
+For a GPU frame, `GetGpuBuffer()` returns a separately retainable counted
+`AlloyGpuBuffer` lease (declared in `include/alloy/alloy_gpu.h` and shared with
+[regular-view GPU frames](regular-gpu-frames.md)).
 GetStride is zero and ReadPixels returns zero: no hidden CPU readback. The GPU
 lease exposes its render-node device identity, DRM ARGB8888/sRGB/premultiplied
 format, modifier, and all plane strides/offsets. CopyPlaneHandle and

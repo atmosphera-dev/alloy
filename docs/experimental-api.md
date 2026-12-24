@@ -17,15 +17,16 @@ and multi-account designs.
 | 3 | `alloy_guest_session.h` | Guest settings, sessions and views |
 | 4 | `alloy_guest_protection.h` | Achieved guest protection and disclosed limits |
 | 5 | `alloy_guest_stream.h` | Pictures, remote input and live interaction receipts |
-| 6 | `alloy_guest_media.h` | GPU buffer leases, guest PCM and clock mapping |
-| 7 | `alloy_guest_integration.h` | App providers for native UI, clipboard and files |
-| 8 | `alloy_guest_accessibility.h` | Guest semantic updates and native actions |
-| 9 | `alloy_capture.h` | App-supplied capture for regular and guest views |
-| 10 | `alloy_input.h` | Shared Linux input seat for regular OSR and guest streams |
-| 11 | `alloy_guest_namespace_lock.h` | Namespace/package extension placeholder; the deferred M7 backend is unavailable |
-| 12 | `alloy_guard.h` | Traffic classes, traffic settings, transient block events and deny-only parental policy |
-| 13 | `alloy_status.h` | Bundled-data readiness, engine capabilities and effective protection |
-| 14 | `alloy_app_network.h` | Purpose-declared regular-profile app requests and downloads |
+| 6 | `alloy_guest_media.h` | Guest PCM and clock mapping (uses `AlloyGpuBuffer` from `alloy_gpu.h`) |
+| 7 | `alloy_gpu.h` | Shared `AlloyGpuBuffer` lease and regular OSR GPU frame binding |
+| 8 | `alloy_guest_integration.h` | App providers for native UI, clipboard and files |
+| 9 | `alloy_guest_accessibility.h` | Guest semantic updates and native actions |
+| 10 | `alloy_capture.h` | App-supplied capture for regular and guest views |
+| 11 | `alloy_input.h` | Shared Linux input seat for regular OSR and guest streams |
+| 12 | `alloy_guest_namespace_lock.h` | Namespace/package extension placeholder; the deferred M7 backend is unavailable |
+| 13 | `alloy_guard.h` | Traffic classes, traffic settings, transient block events and deny-only parental policy |
+| 14 | `alloy_status.h` | Bundled-data readiness, engine capabilities and effective protection |
+| 15 | `alloy_app_network.h` | Purpose-declared regular-profile app requests and downloads |
 
 Define `CEF_API_VERSION=CEF_EXPERIMENTAL` for an SDK consumer. Before using
 the API, call `cef_api_hash(CEF_API_VERSION, 0)` and compare the non-null result
@@ -55,6 +56,7 @@ not a remote `CefBrowser`, and Chromium or Brave internals are not SDK APIs.
 | 11 | [Guard API](guard-api.md) | Typed traffic controls, live denial notifications and profile/session policy |
 | 12 | [Status API](status-api.md) | Regular and guest readiness, capability discovery and protection snapshots |
 | 13 | [App networking](app-network.md) | Cancellable app requests and native app downloads in regular profiles |
+| 14 | [Regular-view GPU frames](regular-gpu-frames.md) | Shared retainable `AlloyGpuBuffer` leases and regular OSR GPU/CPU frame delivery |
 
 ## In-process profile threads and completion
 
@@ -117,7 +119,7 @@ headers in an isolated SDK include tree. Both examples must compile, link and
 run with public SDK dependencies only. Each calls `cef_api_hash(999999, 0)`
 and compares it with its own generated `CEF_API_HASH_PLATFORM`. Acceptance
 also checks the pinned Linux hash
-`9d46f6e01f966e6d39cff66ce2a643df3c95802e`; update that pin for an intentional
+`62a6e409f6bfa442e217ab9b2e286f5d790fa729`; update that pin for an intentional
 experimental ABI change. Require `SDK_EXAMPLES_PASS`. Repeat with
 `src/out/Release_Alloy` and a fresh evidence directory. The full
 `--check cpu` run includes this SDK gate.

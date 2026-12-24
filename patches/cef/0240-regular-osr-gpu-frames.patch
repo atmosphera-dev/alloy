@@ -1,0 +1,458 @@
+diff --git a/BUILD.gn b/BUILD.gn
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -342,6 +342,7 @@
+       "//brave/alloy/guest:alloy_guest_media_unittests",
+       "//brave/alloy/guest:alloy_guest_media_consumer",
+       "//brave/alloy/guest:alloy_guest_gpu_lease_unittests",
++      "//brave/alloy/gpu:alloy_gpu_unittests",
+     ]
+   }
+ 
+@@ -1178,6 +1179,11 @@
+   if (is_linux) {
+     deps += [ "//brave/alloy/guest:session", "//brave/alloy/guest/media",
+               "//brave/alloy/guest/media:reference_time" ]
++    deps += [ "//brave/alloy/gpu", "//brave/alloy/gpu:gpu_buffer" ]
++    sources += [
++      "libcef/browser/alloy/alloy_gpu_impl.cc",
++      "libcef/browser/alloy/alloy_gpu_impl.h",
++    ]
+     # The public capture API (include/alloy/alloy_capture.h).
+     sources += [ "libcef/browser/alloy/alloy_capture_impl.cc" ]
+     deps += [ "//brave/alloy/guest/capture:public_capture_types" ]
+@@ -1193,7 +1199,6 @@
+       "//brave/alloy/guest/media/media_client.cc",
+       "//brave/alloy/guest/media/media_host.h",
+       "//brave/alloy/guest/media/media_client.h",
+-      "//brave/alloy/guest/media/gpu_native.cc",
+       "//brave/alloy/guest/media/gpu_lease.cc",
+       "//brave/alloy/guest/stream/input.cc",
+       "//brave/alloy/guest/stream/input.h",
+--- a/libcef/browser/alloy/alloy_browser_host_impl.cc
++++ b/libcef/browser/alloy/alloy_browser_host_impl.cc
+@@ -8,5 +8,6 @@
+ #include "content/public/browser/alloy_guest_integration.h"
+ #include "content/public/browser/alloy_capture_view.h"
+ #include "cef/libcef/browser/alloy/profile_settings.h"
++#include "cef/libcef/browser/alloy/alloy_gpu_impl.h"
+ 
+ #include <memory>
+@@ -444,12 +445,16 @@
+ }
+ 
+ #if BUILDFLAG(IS_LINUX)
+-void AlloyBrowserHostImpl::SetAlloyGuestSharedTexture(bool enabled) {
++void AlloyBrowserHostImpl::SetAlloySharedTexture(bool enabled) {
+   CEF_REQUIRE_UIT();
+-  if (alloy_guest_is_runtime() && platform_delegate_) {
+-    platform_delegate_->SetAlloyGuestSharedTexture(enabled);
++  if (platform_delegate_) {
++    platform_delegate_->SetAlloySharedTexture(enabled);
+   }
+ }
++
++void AlloyBrowserHostImpl::SetAlloyGuestSharedTexture(bool enabled) {
++  SetAlloySharedTexture(enabled);
++}
+ #endif
+ 
+ void AlloyBrowserHostImpl::SetWindowlessFrameRate(int frame_rate) {
+@@ -517,6 +522,14 @@
+ 
+   destruction_state_ = DESTRUCTION_STATE_COMPLETED;
+ 
++#if BUILDFLAG(IS_LINUX)
++  if (auto interceptor = alloy_osr_frame_interceptor_.lock()) {
++    alloy_osr_frame_interceptor_.reset();
++    interceptor->OnBrowserClosing();
++  }
++  alloy_gpu_capture_failure_.Reset();
++#endif
++
+   // Destroy any platform constructs first.
+   if (javascript_dialog_manager_.get()) {
+     javascript_dialog_manager_->Destroy();
+@@ -917,4 +930,12 @@
+       content::CloseAlloyCaptureView(*source);
+     }
+ 
++#if BUILDFLAG(IS_LINUX)
++    if (auto interceptor = alloy_osr_frame_interceptor_.lock()) {
++      alloy_osr_frame_interceptor_.reset();
++      interceptor->OnBrowserClosing();
++    }
++    alloy_gpu_capture_failure_.Reset();
++#endif
++
+     if (!IsWindowless() && !window_destroyed_) {
+--- a/libcef/browser/alloy/alloy_browser_host_impl.h
++++ b/libcef/browser/alloy/alloy_browser_host_impl.h
+@@ -8,6 +8,7 @@
+ #pragma once
+ 
+ #include <map>
++#include <memory>
+ #include <string>
+ #include <vector>
+ 
+@@ -27,6 +28,9 @@
+ 
+ class CefAudioCapturer;
+ namespace alloy::guest::stream { class NativeFrameClock; }
++#if BUILDFLAG(IS_LINUX)
++namespace alloy::gpu_impl { class AlloyOsrFrameInterceptor; }
++#endif
+ class CefBrowserInfo;
+ class SiteInstance;
+ 
+@@ -93,14 +97,32 @@
+   void SendCaptureLostEvent() override;
+   int GetWindowlessFrameRate() override;
+ #if BUILDFLAG(IS_LINUX)
++  void SetAlloySharedTexture(bool enabled);
+   void SetAlloyGuestSharedTexture(bool enabled);
++  void SetAlloyGpuCaptureFailure(base::RepeatingClosure failure) {
++    alloy_gpu_capture_failure_ = std::move(failure);
++  }
++  bool HasAlloyGpuCaptureFailure() const {
++    return !alloy_gpu_capture_failure_.is_null();
++  }
++  void NotifyAlloyGpuCaptureFailure() {
++    if (alloy_gpu_capture_failure_) {
++      alloy_gpu_capture_failure_.Run();
++    }
++  }
+   void SetAlloyGuestGpuCaptureFailure(base::RepeatingClosure failure) {
+-    alloy_guest_gpu_capture_failure_ = std::move(failure);
++    SetAlloyGpuCaptureFailure(std::move(failure));
+   }
+   void NotifyAlloyGuestGpuCaptureFailure() {
+-    if (alloy_guest_gpu_capture_failure_) {
+-      alloy_guest_gpu_capture_failure_.Run();
+-    }
++    NotifyAlloyGpuCaptureFailure();
++  }
++  void SetAlloyOsrFrameInterceptor(
++      std::weak_ptr<alloy::gpu_impl::AlloyOsrFrameInterceptor> interceptor) {
++    alloy_osr_frame_interceptor_ = std::move(interceptor);
++  }
++  std::shared_ptr<alloy::gpu_impl::AlloyOsrFrameInterceptor>
++  GetAlloyOsrFrameInterceptor() const {
++    return alloy_osr_frame_interceptor_.lock();
+   }
+ #endif
+   void SetWindowlessFrameRate(int frame_rate) override;
+@@ -300,7 +322,9 @@
+   friend class CefBrowserPlatformDelegateAlloy;
+ 
+ #if BUILDFLAG(IS_LINUX)
+-  base::RepeatingClosure alloy_guest_gpu_capture_failure_;
++  base::RepeatingClosure alloy_gpu_capture_failure_;
++  std::weak_ptr<alloy::gpu_impl::AlloyOsrFrameInterceptor>
++      alloy_osr_frame_interceptor_;
+ #endif
+ 
+   static CefRefPtr<AlloyBrowserHostImpl> CreateInternal(
+--- a/libcef/browser/browser_platform_delegate.h
++++ b/libcef/browser/browser_platform_delegate.h
+@@ -318,7 +318,10 @@
+   virtual void SendExternalBeginFrame();
+ 
+ #if BUILDFLAG(IS_LINUX)
+-  virtual void SetAlloyGuestSharedTexture(bool enabled) {}
++  virtual void SetAlloySharedTexture(bool enabled) {}
++  void SetAlloyGuestSharedTexture(bool enabled) {
++    SetAlloySharedTexture(enabled);
++  }
+ #endif
+ 
+   // Set the windowless frame rate. Only used with windowless rendering.
+--- a/libcef/browser/osr/browser_platform_delegate_osr.cc
++++ b/libcef/browser/osr/browser_platform_delegate_osr.cc
+@@ -299,9 +299,9 @@
+ }
+ 
+ #if BUILDFLAG(IS_LINUX)
+-void CefBrowserPlatformDelegateOsr::SetAlloyGuestSharedTexture(bool enabled) {
++void CefBrowserPlatformDelegateOsr::SetAlloySharedTexture(bool enabled) {
+   if (view_osr_) {
+-    view_osr_->SetAlloyGuestSharedTexture(enabled);
++    view_osr_->SetAlloySharedTexture(enabled);
+   }
+ }
+ 
+--- a/libcef/browser/osr/browser_platform_delegate_osr.h
++++ b/libcef/browser/osr/browser_platform_delegate_osr.h
+@@ -62,7 +62,7 @@
+   void SendExternalBeginFrame() override;
+   void SetWindowlessFrameRate(int frame_rate) override;
+ #if BUILDFLAG(IS_LINUX)
+-  void SetAlloyGuestSharedTexture(bool enabled) override;
++  void SetAlloySharedTexture(bool enabled) override;
+   bool SetAlloyGuestFrameClock(
+       std::shared_ptr<alloy::guest::stream::NativeFrameClock> clock) override;
+ #endif
+--- a/libcef/browser/osr/render_widget_host_view_osr.cc
++++ b/libcef/browser/osr/render_widget_host_view_osr.cc
+@@ -24,6 +24,7 @@
+ #endif
+ #include "cc/base/switches.h"
+ #include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
++#include "cef/libcef/browser/alloy/alloy_gpu_impl.h"
+ #include "cef/libcef/browser/osr/osr_util.h"
+ #include "cef/libcef/browser/osr/synthetic_gesture_target_osr.h"
+ #include "cef/libcef/browser/osr/touch_selection_controller_client_osr.h"
+@@ -65,14 +66,6 @@
+ 
+ namespace {
+ 
+-bool AlloyGuestCpuReferenceConsumer(bool use_shared_texture) {
+-#if BUILDFLAG(IS_LINUX)
+-  return alloy_guest_is_runtime() && !use_shared_texture;
+-#else
+-  return false;
+-#endif
+-}
+-
+ // The maximum number of damage rects to cache for outstanding frame requests
+ // (for OnAcceleratedPaint).
+ const size_t kMaxDamageRects = 10;
+@@ -397,13 +390,35 @@
+              : false;
+ }
+ 
++CefRefPtr<AlloyBrowserHostImpl> CefRenderWidgetHostViewOSR::GetAlloyBrowser()
++    const {
++  return browser_impl_
++             ? browser_impl_
++             : (parent_host_view_ ? parent_host_view_->browser_impl_ : nullptr);
++}
++
++bool CefRenderWidgetHostViewOSR::UseCpuReferenceConsumer() const {
++#if BUILDFLAG(IS_LINUX)
++  if (use_shared_texture_) {
++    return false;
++  }
++  if (alloy_guest_is_runtime()) {
++    return true;
++  }
++  auto browser = GetAlloyBrowser();
++  return browser && browser->HasAlloyGpuCaptureFailure();
++#else
++  return false;
++#endif
++}
++
+ bool CefRenderWidgetHostViewOSR::CanStartVideoCapture() const {
+   const bool has_browser =
+       browser_impl_ || (parent_host_view_ && parent_host_view_->browser_impl_);
+   return alloy::guest::stream::CanStartOsrCapture(
+       has_browser,
+       !content::GpuDataManagerImpl::GetInstance()->IsGpuCompositingDisabled(),
+-      AlloyGuestCpuReferenceConsumer(use_shared_texture_));
++      UseCpuReferenceConsumer());
+ }
+ 
+ void CefRenderWidgetHostViewOSR::ShowWithVisibility(
+@@ -1125,7 +1140,7 @@
+   // The direct software Draw IPC has no original frame reference time. Guest
+   // CPU pictures use the same timestamped frame-sink capture path as GPU-backed
+   // compositing, including after a software-compositor fallback.
+-  host_display_client_->SetActive(!AlloyGuestCpuReferenceConsumer(use_shared_texture_));
++  host_display_client_->SetActive(!UseCpuReferenceConsumer());
+   return base::WrapUnique(host_display_client_.get());
+ }
+ 
+@@ -1689,8 +1704,20 @@
+   rcList.emplace_back(rect_in_pixels.x(), rect_in_pixels.y(),
+                       rect_in_pixels.width(), rect_in_pixels.height());
+ 
+-  handler->OnPaint(browser_impl_.get(), IsPopupWidget() ? PET_POPUP : PET_VIEW,
+-                   rcList, pixels, pixel_size.width(), pixel_size.height());
++  const auto paint_type = IsPopupWidget() ? PET_POPUP : PET_VIEW;
++#if BUILDFLAG(IS_LINUX)
++  auto target_browser = GetAlloyBrowser();
++  auto interceptor =
++      target_browser ? target_browser->GetAlloyOsrFrameInterceptor() : nullptr;
++  if (!interceptor ||
++      !interceptor->OnPaint(paint_type, pixels, pixel_size.width(),
++                            pixel_size.height())) {
++#endif
++    handler->OnPaint(browser_impl_.get(), paint_type, rcList, pixels,
++                     pixel_size.width(), pixel_size.height());
++#if BUILDFLAG(IS_LINUX)
++  }
++#endif
+ 
+   // Release the resize hold when we reach the desired size.
+   if (hold_resize_) {
+@@ -1725,9 +1752,17 @@
+   rcList.emplace_back(rect_in_pixels.x(), rect_in_pixels.y(),
+                       rect_in_pixels.width(), rect_in_pixels.height());
+ 
+-  handler->OnAcceleratedPaint(browser_impl_.get(),
+-                              IsPopupWidget() ? PET_POPUP : PET_VIEW, rcList,
+-                              info);
++  const auto paint_type = IsPopupWidget() ? PET_POPUP : PET_VIEW;
++#if BUILDFLAG(IS_LINUX)
++  auto target_browser = GetAlloyBrowser();
++  auto interceptor =
++      target_browser ? target_browser->GetAlloyOsrFrameInterceptor() : nullptr;
++  if (!interceptor || !interceptor->OnAcceleratedPaint(paint_type, info)) {
++#endif
++    handler->OnAcceleratedPaint(browser_impl_.get(), paint_type, rcList, info);
++#if BUILDFLAG(IS_LINUX)
++  }
++#endif
+ 
+   // Release the resize hold when we reach the desired size.
+   if (hold_resize_) {
+@@ -1753,7 +1788,7 @@
+ }
+ 
+ #if BUILDFLAG(IS_LINUX)
+-void CefRenderWidgetHostViewOSR::SetAlloyGuestSharedTexture(bool enabled) {
++void CefRenderWidgetHostViewOSR::SetAlloySharedTexture(bool enabled) {
+   if (use_shared_texture_ == enabled) {
+     return;
+   }
+@@ -1763,14 +1798,18 @@
+   // This runs outside OnFrameCaptured().
+   video_consumer_.reset();
+   if (host_display_client_) {
+-    host_display_client_->SetActive(false);
++    host_display_client_->SetActive(!UseCpuReferenceConsumer() && !enabled);
+   }
+   if (is_showing_ && CanStartVideoCapture()) {
+     video_consumer_ = std::make_unique<CefVideoConsumerOSR>(this, enabled);
+     UpdateFrameRate();
+     video_consumer_->RequestRefreshFrame(std::nullopt);
+   }
+ }
++
++void CefRenderWidgetHostViewOSR::SetAlloyGuestSharedTexture(bool enabled) {
++  SetAlloySharedTexture(enabled);
++}
+ 
+ bool CefRenderWidgetHostViewOSR::SetAlloyGuestFrameClock(
+     std::shared_ptr<alloy::guest::stream::NativeFrameClock> clock) {
+--- a/libcef/browser/osr/render_widget_host_view_osr.h
++++ b/libcef/browser/osr/render_widget_host_view_osr.h
+@@ -267,8 +267,9 @@
+ #if BUILDFLAG(IS_LINUX)
+   bool SetAlloyGuestFrameClock(
+       std::shared_ptr<alloy::guest::stream::NativeFrameClock> clock);
++  void SetAlloySharedTexture(bool enabled);
+   void SetAlloyGuestSharedTexture(bool enabled);
+-  base::WeakPtr<CefRenderWidgetHostViewOSR> GetAlloyGuestWeakView() {
++  base::WeakPtr<CefRenderWidgetHostViewOSR> GetAlloyWeakView() {
+     return weak_ptr_factory_.GetWeakPtr();
+   }
+   void OnBeginFrame(base::TimeTicks begin, base::TimeDelta interval,
+@@ -301,6 +302,7 @@
+   void ImeCancelComposition() override;
+ 
+   CefRefPtr<AlloyBrowserHostImpl> browser_impl() const { return browser_impl_; }
++  CefRefPtr<AlloyBrowserHostImpl> GetAlloyBrowser() const;
+   void set_browser_impl(CefRefPtr<AlloyBrowserHostImpl> browser) {
+     browser_impl_ = browser;
+   }
+@@ -345,6 +347,7 @@
+   bool is_hidden() const { return !is_showing_; }
+ 
+  private:
++  bool UseCpuReferenceConsumer() const;
+   bool CanStartVideoCapture() const;
+   void SetFrameRate();
+   bool SetScreenInfo();
+--- a/libcef/browser/osr/web_contents_view_osr.cc
++++ b/libcef/browser/osr/web_contents_view_osr.cc
+@@ -128,23 +128,25 @@
+       background_color_, use_shared_texture_, use_external_begin_frame_, host,
+       parent);
+ #if BUILDFLAG(IS_LINUX)
+-  if (alloy_guest_is_runtime()) {
+-    std::erase_if(guest_gpu_widgets_, [](const auto& widget) { return !widget; });
+-    guest_gpu_widgets_.push_back(view->GetAlloyGuestWeakView());
+-  }
++  std::erase_if(gpu_widgets_, [](const auto& widget) { return !widget; });
++  gpu_widgets_.push_back(view->GetAlloyWeakView());
+ #endif
+   return view;
+ }
+ 
+ #if BUILDFLAG(IS_LINUX)
+-void CefWebContentsViewOSR::SetAlloyGuestSharedTexture(bool enabled) {
++void CefWebContentsViewOSR::SetAlloySharedTexture(bool enabled) {
+   use_shared_texture_ = enabled;
+   // Track popup, hidden and speculative widgets across both preferences.
+   // Later widgets are created directly with the current preference.
+-  for (const auto& widget : guest_gpu_widgets_) {
++  for (const auto& widget : gpu_widgets_) {
+     if (widget) {
+-      widget->SetAlloyGuestSharedTexture(enabled);
++      widget->SetAlloySharedTexture(enabled);
+     }
+   }
+ }
++
++void CefWebContentsViewOSR::SetAlloyGuestSharedTexture(bool enabled) {
++  SetAlloySharedTexture(enabled);
++}
+ #endif
+--- a/libcef/browser/osr/web_contents_view_osr.h
++++ b/libcef/browser/osr/web_contents_view_osr.h
+@@ -40,6 +40,7 @@
+ 
+   void RenderViewCreated();
+ #if BUILDFLAG(IS_LINUX)
++  void SetAlloySharedTexture(bool enabled);
+   void SetAlloyGuestSharedTexture(bool enabled);
+ #endif
+ 
+@@ -107,7 +108,7 @@
+   bool use_shared_texture_;
+   const bool use_external_begin_frame_;
+ #if BUILDFLAG(IS_LINUX)
+-  std::vector<base::WeakPtr<CefRenderWidgetHostViewOSR>> guest_gpu_widgets_;
++  std::vector<base::WeakPtr<CefRenderWidgetHostViewOSR>> gpu_widgets_;
+ #endif
+ 
+   raw_ptr<content::WebContents> web_contents_ = nullptr;
+--- a/libcef/browser/osr/video_consumer_osr.cc
++++ b/libcef/browser/osr/video_consumer_osr.cc
+@@ -66,10 +66,14 @@
+             : viz::mojom::BufferFormatPreference::kDefault);
+   } else {
+ #if BUILDFLAG(IS_LINUX)
+-    if (use_shared_texture_ && alloy_guest_is_runtime()) {
+-      // A deliberate Hide/Stop must not report failure after a later Show.
+-      video_capturer_->StopAndResetConsumer();
+-      return;
++    if (use_shared_texture_) {
++      auto browser = view_->GetAlloyBrowser();
++      if (alloy_guest_is_runtime() ||
++          (browser && browser->HasAlloyGpuCaptureFailure())) {
++        // A deliberate Hide/Stop must not report failure after a later Show.
++        video_capturer_->StopAndResetConsumer();
++        return;
++      }
+     }
+ #endif
+     video_capturer_->Stop();
+@@ -80,9 +84,11 @@
+ #if BUILDFLAG(IS_LINUX)
+   // Viz reports first-buffer allocation failure by stopping capture, before
+   // CEF can issue OnAcceleratedPaint. The host switches off this callback stack.
+-  if (use_shared_texture_ && alloy_guest_is_runtime()) {
+-    if (auto browser = view_->browser_impl()) {
+-      browser->NotifyAlloyGuestGpuCaptureFailure();
++  if (use_shared_texture_) {
++    if (auto browser = view_->GetAlloyBrowser();
++        browser &&
++        (alloy_guest_is_runtime() || browser->HasAlloyGpuCaptureFailure())) {
++      browser->NotifyAlloyGpuCaptureFailure();
+     }
+   }
+ #endif

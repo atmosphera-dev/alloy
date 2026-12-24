@@ -1,0 +1,91 @@
+--- a/content/browser/gpu/gpu_process_host.h
++++ b/content/browser/gpu/gpu_process_host.h
+@@ -12,6 +12,7 @@
+ #include <string>
+ 
+ #include "base/atomicops.h"
++#include "base/callback_list.h"
+ #include "base/functional/callback.h"
+ #include "base/location.h"
+ #include "base/memory/weak_ptr.h"
+@@ -70,6 +71,9 @@
+   CONTENT_EXPORT static AlloyGuestService GetAlloyGuestService();
+   using AlloyGuestCrashCallback =
+       base::RepeatingCallback<void(AlloyGuestService, base::TimeTicks)>;
++  // Subscribe without clobbering other observers (guest or regular OSR).
++  CONTENT_EXPORT static base::CallbackListSubscription
++  AddAlloyGpuCrashCallback(AlloyGuestCrashCallback callback);
+   CONTENT_EXPORT static void SetAlloyGuestCrashCallback(
+       AlloyGuestCrashCallback callback);
+ #endif
+--- a/content/browser/gpu/gpu_process_host.cc
++++ b/content/browser/gpu/gpu_process_host.cc
+@@ -379,9 +379,17 @@
+ std::array<GpuProcessHost*, GPU_PROCESS_KIND_COUNT> g_gpu_process_hosts;
+ 
+ #if BUILDFLAG(IS_LINUX)
+-GpuProcessHost::AlloyGuestCrashCallback& GuestCrashCallbackStorage() {
+-  static base::NoDestructor<GpuProcessHost::AlloyGuestCrashCallback> callback;
+-  return *callback;
++using AlloyGpuCrashCallbackList = base::RepeatingCallbackList<void(
++    GpuProcessHost::AlloyGuestService, base::TimeTicks)>;
++
++AlloyGpuCrashCallbackList& GuestCrashCallbackStorage() {
++  static base::NoDestructor<AlloyGpuCrashCallbackList> callbacks;
++  return *callbacks;
++}
++
++base::CallbackListSubscription& LegacyGuestCrashSubscriptionStorage() {
++  static base::NoDestructor<base::CallbackListSubscription> subscription;
++  return *subscription;
+ }
+ #endif
+ 
+@@ -774,9 +782,17 @@
+           host->GetFallbackCrashLimit(), base::Minutes(GetForgiveMinutes(mode))};
+ }
+ 
++base::CallbackListSubscription GpuProcessHost::AddAlloyGpuCrashCallback(
++    AlloyGuestCrashCallback callback) {
++  CHECK_CURRENTLY_ON(BrowserThread::UI);
++  return GuestCrashCallbackStorage().Add(std::move(callback));
++}
++
+ void GpuProcessHost::SetAlloyGuestCrashCallback(AlloyGuestCrashCallback callback) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI);
+-  GuestCrashCallbackStorage() = std::move(callback);
++  LegacyGuestCrashSubscriptionStorage() =
++      callback ? GuestCrashCallbackStorage().Add(std::move(callback))
++               : base::CallbackListSubscription();
+ }
+ #endif
+ 
+@@ -1550,11 +1566,10 @@
+   IncrementCrashCount(mode_);
+ #if BUILDFLAG(IS_LINUX)
+   alloy_guest_service_initialized_ = false;
+-  if (auto& callback = GuestCrashCallbackStorage()) {
+-    callback.Run({host_id_, mode_, false, GetFallbackCrashLimit(),
+-                  base::Minutes(GetForgiveMinutes(mode_))},
+-                 base::TimeTicks::Now());
+-  }
++  GuestCrashCallbackStorage().Notify(
++      AlloyGuestService{host_id_, mode_, false, GetFallbackCrashLimit(),
++                        base::Minutes(GetForgiveMinutes(mode_))},
++      base::TimeTicks::Now());
+ #endif
+   auto* const histogram = GetProcessLifetimeUmaName(mode_);
+   if (histogram) {
+--- a/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
++++ b/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
+@@ -1434,9 +1434,8 @@
+         // A generic empty result can be normal same-source coalescing. Only
+         // an actual shared-image copy failure should stop native capture.
+         if (buffer_format_preference_ == mojom::BufferFormatPreference::
+                                              kPreferSharedImageWithNativeHandle &&
+-            result->error() == CopyOutputResult::Error::kSharedImageCopyFailed &&
+-            alloy_guest_is_runtime()) {
++            result->error() == CopyOutputResult::Error::kSharedImageCopyFailed) {
+           Stop();
+           return;
+         }

@@ -139,7 +139,11 @@ entry points as removed.
 - **Regular OSR:** Supply `CefRenderHandler`, a nonempty `GetViewRect` and
   screen scale. Copy the `OnPaint` pixels you need beyond the callback and
   composite the separate popup surface in its reported bounds. Notify
-  `WasResized` when the view changes size.
+  `WasResized` when the view changes size. On Linux with
+  `--ozone-platform=headless` and `--alloy-headless-render-node=/dev/dri/renderDN`,
+  bind the browser with `AlloyBindBrowserGpuFrames` to receive retainable
+  `AlloyGpuBuffer` DMA-BUF or CPU fallback frames covering `PET_VIEW` and
+  `PET_POPUP`. See [regular-view GPU frames](regular-gpu-frames.md).
 - **Guest admission:** Use `AlloyCreateGuestSettings` for memory or stateless
   mode and the minimum protection (or `AlloyCreateGuestGpuSettings` to request
   a DRM render node). Pass the settings to `AlloyStartGuestSession`. In

@@ -275,6 +275,14 @@ executable("alloy_encrypted_context_consumer") {
   deps = [ "//cef:libcef", "//cef:libcef_dll_wrapper" ]
 }
 
+executable("alloy_windowed_retirement_consumer") {
+  testonly = true
+  use_libcxx_modules = false
+  sources = [ "windowed_retirement_consumer.cc" ]
+  defines = [ "USING_CEF_SHARED" ]
+  deps = [ "//cef:libcef", "//cef:libcef_dll_wrapper" ]
+}
+
 executable("alloy_embedded_profile_consumer") {
   testonly = true
   use_libcxx_modules = false

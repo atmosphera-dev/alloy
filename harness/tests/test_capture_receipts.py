@@ -3,6 +3,7 @@
 """Final capture evidence requires one complete numeric terminal receipt."""
 import importlib.util
 from pathlib import Path
+import tempfile
 import unittest
 
 spec = importlib.util.spec_from_file_location(
@@ -92,6 +93,29 @@ class CaptureReceipts(unittest.TestCase):
                 result = receipts.validate_capture_receipt(text)
                 self.assertIsNone(result['counters'])
                 self.assertIsNotNone(result['error'])
+
+    def test_every_capture_log_reaches_the_gate(self):
+        logs = ('uplink.log', 'nflog.log', 'observe/tcpdump.log', 'enforce/tcpdump.log')
+        for bad in (None, *logs):
+            for content in (receipt(dropped='10'), None):
+                with self.subTest(bad=bad, content=content), tempfile.TemporaryDirectory() as root:
+                    campaign = Path(root)
+                    for name in logs:
+                        path = campaign / name
+                        path.parent.mkdir(exist_ok=True)
+                        if name != bad:
+                            path.write_text(receipt())
+                        elif content is not None:
+                            path.write_text(content)
+                    collected, failures = receipts.collect_capture_receipts(
+                        campaign, ('observe', 'enforce'))
+                    self.assertEqual(tuple(collected), logs)
+                    self.assertEqual([name for name in logs if collected[name]['error']],
+                                     [bad] if bad else [])
+                    self.assertEqual(len(failures), 1 if bad else 0)
+                    if bad:
+                        self.assertIn(str(campaign / bad), failures[0])
+                        self.assertIn(collected[bad]['error'], failures[0])
 
 
 if __name__ == '__main__':

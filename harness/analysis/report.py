@@ -20,7 +20,7 @@ import time
 import urllib.parse
 from dscp import check as dscp_check, packets, classes as wire_classes
 from netlog_stream import adapt as adapt_netlog
-from capture_receipts import validate_capture_receipt
+from capture_receipts import collect_capture_receipts
 
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--campaign',required=True,type=Path)
@@ -234,10 +234,7 @@ if tag=='final':
     if not (campaign/'run-complete.json').exists() or min(status['elapsed'].values())<contract['target']:
         failures.append('fixed-duration exposure incomplete')
     if (campaign/'FAILED.json').exists() or (campaign/'cleanup-failed.json').exists():failures.append('collection/cleanup failed')
-    for p in [campaign/'uplink.log',campaign/'nflog.log',*[campaign/l/'tcpdump.log' for l in LANES]]:
-        receipt=validate_capture_receipt(p.read_text() if p.exists() else None)
-        capture_receipts[str(p.relative_to(campaign))]=receipt
-        if receipt['error']:failures.append('capture receipt '+str(p)+': '+receipt['error'])
+    capture_receipts,receipt_failures=collect_capture_receipts(campaign,LANES);failures+=receipt_failures
 analysis_seconds=time.monotonic()-start
 fixed_scan_seconds=relabel['catalog']['scan_elapsed_seconds']
 variable_seconds=max(0,analysis_seconds-fixed_scan_seconds)

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -124,12 +125,22 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     Check(browser->GetHost()->GetRequestContext()->IsSharingWith(context_), "actual browser context");
     std::printf("ENCRYPTED_EVENT {\"event\":\"browser-created\",\"id\":%d}\n", browser->GetIdentifier());
   }
+  bool DoClose(CefRefPtr<CefBrowser> browser) override {
+    const int id = browser->GetIdentifier();
+    const auto control = close_controls_.find(id);
+    const unsigned long sequence = control == close_controls_.end() ? 0 : control->second;
+    if (control != close_controls_.end()) close_controls_.erase(control);
+    std::printf("ENCRYPTED_EVENT {\"event\":\"close-vetoed\",\"id\":%d,\"sequence\":%lu}\n", id, sequence);
+    // Deliberately retain the browser. Security retirement must bypass this
+    // embedder veto, while an ordinary close is our positive control.
+    return true;
+  }
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
     ++closed_;
     std::printf("ENCRYPTED_EVENT {\"event\":\"browser-closed\",\"id\":%d}\n", browser->GetIdentifier());
   }
   /// Dispatch each identified SDK command once and verify its native completion receipts.
-  void OnTitleChange(CefRefPtr<CefBrowser>, const CefString& title) override {
+  void OnTitleChange(CefRefPtr<CefBrowser> browser, const CefString& title) override {
     const auto raw = title.ToString();
     const std::string prefix = "ALLOY_ENCRYPTED:";
     if (!raw.starts_with(prefix)) return;
@@ -145,6 +156,11 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     if (sequence <= last_control_) return;
     last_control_ = sequence;
     const auto value = prefix+raw.substr(separator+1);
+    if (value == "ALLOY_ENCRYPTED:close-control") {
+      Check(phase_ == "live" || phase_ == "all-live" || phase_ == "decay-live", "live close control phase");
+      Check(close_controls_.emplace(browser->GetIdentifier(), sequence).second, "one pending close control per browser");
+      browser->GetHost()->CloseBrowser(true);
+    }
     if (value == "ALLOY_ENCRYPTED:write") Write();
     if (value == "ALLOY_ENCRYPTED:read") Read();
     if (value == "ALLOY_ENCRYPTED:list-records") {
@@ -344,6 +360,7 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
   std::vector<CefRefPtr<CefBrowser>> browsers_;
   bool written_ = false, read_ = false, locking_ = false, recreated_ = false;
   unsigned long last_control_ = 0;
+  std::map<int, unsigned long> close_controls_;
   int closed_ = 0;
   IMPLEMENT_REFCOUNTING(Consumer);
 };

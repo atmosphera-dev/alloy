@@ -3,6 +3,26 @@
 """Shared end-consumer fixtures for live explicit deletion and decay."""
 
 HELPERS = r'''
+async function proveCloseVeto(c,command,events){
+  const document=await value(c,'window.retirementDocument=crypto.randomUUID()');
+  const sequence=await command(c,'close-control');
+  const veto=await until(async()=>(await events()).find(e=>e.event==='close-vetoed'&&e.sequence===sequence),
+    'identified native DoClose veto');
+  check(Number.isInteger(veto.id)&&veto.id>0,'native veto browser identity');
+  check(!(await events()).some(e=>e.event==='browser-closed'&&e.id===veto.id),'vetoed browser closed');
+  check(await value(c,'window.retirementDocument')===document,'vetoed original document lost');
+  return {...veto,document};
+}
+function checkRetirementClosed(receipts,retired,completion,retained=[]){
+  const completed=receipts.findIndex(completion);
+  check(completed>=0,'native retirement completion receipt missing');
+  for(const control of retired){
+    const closed=receipts.findIndex(e=>e.event==='browser-closed'&&e.id===control.id);
+    check(closed>=0&&closed<completed,'original native browser not closed before completion '+JSON.stringify(control));
+  }
+  for(const control of retained)check(!receipts.some(e=>e.event==='browser-closed'&&e.id===control.id),
+    'unrelated native browser closed '+JSON.stringify(control));
+}
 async function seedRecord(c){return value(c,`(async()=>{
   const marker='record-'+location.hostname;
   document.cookie='record_value='+marker+'; Path=/; Secure; SameSite=Lax';

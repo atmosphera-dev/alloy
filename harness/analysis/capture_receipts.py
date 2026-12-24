@@ -53,3 +53,16 @@ def validate_capture_receipt(text):
     dropped = counters['dropped_by_kernel']
     return dict(counters=counters,
                 error=f'nonzero kernel drops: {dropped}' if dropped else None)
+
+
+def collect_capture_receipts(campaign, lanes):
+    """Validate every final capture log; return named receipts and gate failures."""
+    receipts = {}
+    failures = []
+    for path in [campaign / 'uplink.log', campaign / 'nflog.log',
+                 *[campaign / lane / 'tcpdump.log' for lane in lanes]]:
+        receipt = validate_capture_receipt(path.read_text() if path.exists() else None)
+        receipts[str(path.relative_to(campaign))] = receipt
+        if receipt['error']:
+            failures.append('capture receipt ' + str(path) + ': ' + receipt['error'])
+    return receipts, failures

@@ -76,12 +76,77 @@
  #endif
    auto* const histogram = GetProcessLifetimeUmaName(mode_);
    if (histogram) {
+--- a/components/viz/host/client_frame_sink_video_capturer.cc
++++ b/components/viz/host/client_frame_sink_video_capturer.cc
+@@ -91,6 +91,14 @@ void ClientFrameSinkVideoCapturer::SetIsSecure(bool is_secure) {
+   capturer_remote_->SetIsSecure(is_secure);
+ }
+ 
++void ClientFrameSinkVideoCapturer::SetStopOnSharedImageCopyFailure(
++    bool enabled) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++
++  stop_on_shared_image_copy_failure_ = enabled;
++  capturer_remote_->SetStopOnSharedImageCopyFailure(enabled);
++}
++
+ void ClientFrameSinkVideoCapturer::ChangeTarget(
+     const std::optional<VideoCaptureTarget>& target) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+@@ -238,6 +246,10 @@ void ClientFrameSinkVideoCapturer::EstablishConnection() {
+   if (is_secure_.has_value()) {
+     capturer_remote_->SetIsSecure(*is_secure_);
+   }
++  if (stop_on_shared_image_copy_failure_.has_value()) {
++    capturer_remote_->SetStopOnSharedImageCopyFailure(
++        *stop_on_shared_image_copy_failure_);
++  }
+   if (target_) {
+     capturer_remote_->ChangeTarget(target_.value(), sub_capture_version_);
+   }
+--- a/components/viz/host/client_frame_sink_video_capturer.h
++++ b/components/viz/host/client_frame_sink_video_capturer.h
+@@ -95,6 +95,7 @@ class VIZ_HOST_EXPORT ClientFrameSinkVideoCapturer
+                     uint32_t sub_capture_target_version);
+ 
+   void SetIsSecure(bool is_secure);
++  void SetStopOnSharedImageCopyFailure(bool enabled);
+ 
+   void Stop();
+   void RequestRefreshFrame();
+@@ -164,6 +165,7 @@ class VIZ_HOST_EXPORT ClientFrameSinkVideoCapturer
+   std::optional<ResolutionConstraints> resolution_constraints_;
+   std::optional<bool> auto_throttling_enabled_;
+   std::optional<bool> is_secure_;
++  std::optional<bool> stop_on_shared_image_copy_failure_;
+   std::optional<VideoCaptureTarget> target_;
+   std::optional<bool> animated_content_sampler_enabled_;
+   std::optional<float> majority_damaged_pixel_min_ratio_;
 --- a/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
 +++ b/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
-@@ -1434,9 +1434,8 @@
+@@ -421,6 +421,12 @@ void FrameSinkVideoCapturerImpl::SetIsSecure(bool is_secure) {
+   is_secure_ = is_secure;
+ }
+ 
++void FrameSinkVideoCapturerImpl::SetStopOnSharedImageCopyFailure(bool enabled) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++
++  stop_on_shared_image_copy_failure_ = enabled;
++}
++
+ void FrameSinkVideoCapturerImpl::ChangeTarget(
+     const std::optional<VideoCaptureTarget>& target,
+     uint32_t sub_capture_version) {
+@@ -1433,11 +1439,12 @@ void FrameSinkVideoCapturerImpl::DidCopyFrame(
+       if (result->IsEmpty()) {
+ #if BUILDFLAG(IS_LINUX)
          // A generic empty result can be normal same-source coalescing. Only
-         // an actual shared-image copy failure should stop native capture.
-         if (buffer_format_preference_ == mojom::BufferFormatPreference::
+-        // an actual shared-image copy failure should stop native capture.
+-        if (buffer_format_preference_ == mojom::BufferFormatPreference::
++        // an actual shared-image copy failure should stop native capture, and
++        // only for a client that asked for it because it recovers by itself.
++        if (stop_on_shared_image_copy_failure_ &&
++            buffer_format_preference_ == mojom::BufferFormatPreference::
                                               kPreferSharedImageWithNativeHandle &&
 -            result->error() == CopyOutputResult::Error::kSharedImageCopyFailed &&
 -            alloy_guest_is_runtime()) {
@@ -89,3 +154,199 @@
            Stop();
            return;
          }
+--- a/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.h
++++ b/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.h
+@@ -124,6 +124,7 @@ class VIZ_SERVICE_EXPORT FrameSinkVideoCapturerImpl final
+   void SetAnimationFpsLockIn(bool enabled,
+                              float majority_damaged_pixel_min_ratio) final;
+   void SetIsSecure(bool is_secure) final;
++  void SetStopOnSharedImageCopyFailure(bool enabled) final;
+   void ChangeTarget(const std::optional<VideoCaptureTarget>& target,
+                     uint32_t sub_capture_target_version) final;
+   void Start(mojo::PendingRemote<mojom::FrameSinkVideoConsumer> consumer,
+@@ -446,6 +447,10 @@ class VIZ_SERVICE_EXPORT FrameSinkVideoCapturerImpl final
+   // content or by enterprise policy.
+   bool is_secure_ = false;
+ 
++  // Whether a shared-image copy failure stops capture instead of being retried.
++  // Belongs to the client, so it outlives Stop().
++  bool stop_on_shared_image_copy_failure_ = false;
++
+   // The target requested by the client, as provided in the last call to
+   // ChangeTarget(). May be nullopt if no target is currently set.
+   std::optional<VideoCaptureTarget> target_;
+--- a/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl_unittest.cc
++++ b/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl_unittest.cc
+@@ -520,6 +520,11 @@ class FakeCapturableFrameSink : public CapturableFrameSink {
+         NOTREACHED();
+       }
+     }
++    if (copy_error_) {
++      result = std::make_unique<CopyOutputResult>(
++          request->result_format(), request->result_destination(),
++          *copy_error_);
++    }
+     results_.push_back(base::BindOnce(
+         [](std::unique_ptr<CopyOutputRequest> request,
+            std::unique_ptr<CopyOutputResult> result) {
+@@ -558,6 +563,12 @@ class FakeCapturableFrameSink : public CapturableFrameSink {
+ 
+   void SetCopyOutputColor(SkColor color) { color_ = color; }
+ 
++  // Makes later copy requests produce an empty result carrying `error`, until
++  // reset with nullopt.
++  void SetCopyOutputError(std::optional<CopyOutputResult::Error> error) {
++    copy_error_ = error;
++  }
++
+   // Returns number of copy output result callbacks that have been prepared to
+   // be sent back to the capturer. A new result callback is inserted every
+   // time a new CopyOutputRequest arrives and does not correspond to the
+@@ -607,6 +618,7 @@ class FakeCapturableFrameSink : public CapturableFrameSink {
+   gfx::Rect crop_bounds_;
+   gfx::Rect capture_bounds_;
+   std::vector<base::OnceClosure> results_;
++  std::optional<CopyOutputResult::Error> copy_error_;
+   bool last_copy_request_is_secure_ = false;
+ };
+ 
+@@ -2660,4 +2672,92 @@ INSTANTIATE_TEST_SUITE_P(
+     FrameSinkVideoCapturerTest,
+     testing::ValuesIn(GetFrameSinkVideoCapturerTestParams()));
+ 
++#if BUILDFLAG(IS_LINUX)
++// Copy failures of shared-image captures with an exportable native handle.
++class FrameSinkVideoCapturerNativeCopyFailureTest
++    : public FrameSinkVideoCapturerTest {
++ public:
++  void SetUp() override {
++    FrameSinkVideoCapturerTest::SetUp();
++    EXPECT_CALL(frame_sink_manager_,
++                FindCapturableFrameSink(kVideoCaptureTarget))
++        .WillRepeatedly(Return(&frame_sink_));
++    capturer_->ChangeTarget(kVideoCaptureTarget,
++                            /*sub_capture_target_version=*/0);
++  }
++
++  // Starts capture and fails the copy made by its immediate refresh.
++  void StartAndFailFirstCopy(MockConsumer* consumer,
++                             CopyOutputResult::Error error) {
++    const int copies = frame_sink_.num_copy_results();
++    frame_sink_.SetCopyOutputError(error);
++    StartCapture(consumer);
++    ASSERT_EQ(copies + 1, frame_sink_.num_copy_results());
++    frame_sink_.SendCopyOutputResult(copies);
++    frame_sink_.SetCopyOutputError(std::nullopt);
++  }
++
++  // Expects a running capture whose scheduled retry delivers a frame.
++  void ExpectRetryDeliversFrame(MockConsumer* consumer) {
++    EXPECT_EQ(0, consumer->num_frames_received());
++    EXPECT_EQ(1, frame_sink_.number_clients_capturing());
++    ASSERT_TRUE(IsRefreshRetryTimerRunning());
++    const int copies = frame_sink_.num_copy_results();
++    AdvanceClockForRefreshTimer();
++    ASSERT_EQ(copies + 1, frame_sink_.num_copy_results());
++    frame_sink_.SendCopyOutputResult(copies);
++    EXPECT_EQ(1, consumer->num_frames_received());
++  }
++};
++
++TEST_P(FrameSinkVideoCapturerNativeCopyFailureTest, RetriesByDefault) {
++  NiceMock<MockConsumer> consumer;
++  EXPECT_CALL(consumer, OnStopped()).Times(0);
++  StartAndFailFirstCopy(&consumer,
++                        CopyOutputResult::Error::kSharedImageCopyFailed);
++  ExpectRetryDeliversFrame(&consumer);
++  testing::Mock::VerifyAndClearExpectations(&consumer);
++
++  StopCapture();
++}
++
++TEST_P(FrameSinkVideoCapturerNativeCopyFailureTest, StopsWhenRequested) {
++  capturer_->SetStopOnSharedImageCopyFailure(true);
++
++  // The setting outlives the stop, so a restarted capture stops as well.
++  for (int i = 0; i < 2; ++i) {
++    SCOPED_TRACE(testing::Message() << "capture #" << i);
++    // Keep the oracle from rate-limiting the restarted capture.
++    AdvanceClockToNextVsync();
++    NiceMock<MockConsumer> consumer;
++    EXPECT_CALL(consumer, OnStopped()).Times(1);
++    StartAndFailFirstCopy(&consumer,
++                          CopyOutputResult::Error::kSharedImageCopyFailed);
++    EXPECT_EQ(0, consumer.num_frames_received());
++    EXPECT_EQ(0, frame_sink_.number_clients_capturing());
++    EXPECT_FALSE(IsRefreshRetryTimerRunning());
++  }
++}
++
++TEST_P(FrameSinkVideoCapturerNativeCopyFailureTest,
++       GenericEmptyResultDoesNotStop) {
++  capturer_->SetStopOnSharedImageCopyFailure(true);
++
++  NiceMock<MockConsumer> consumer;
++  EXPECT_CALL(consumer, OnStopped()).Times(0);
++  StartAndFailFirstCopy(&consumer, CopyOutputResult::Error::kUnknown);
++  ExpectRetryDeliversFrame(&consumer);
++  testing::Mock::VerifyAndClearExpectations(&consumer);
++
++  StopCapture();
++}
++
++INSTANTIATE_TEST_SUITE_P(
++    All,
++    FrameSinkVideoCapturerNativeCopyFailureTest,
++    testing::Values(std::make_tuple(
++        mojom::BufferFormatPreference::kPreferSharedImageWithNativeHandle,
++        media::PIXEL_FORMAT_ARGB)));
++#endif
++
+ }  // namespace viz
+--- a/content/browser/devtools/devtools_video_consumer_unittest.cc
++++ b/content/browser/devtools/devtools_video_consumer_unittest.cc
+@@ -87,6 +87,7 @@ class MockFrameSinkVideoCapturer : public viz::mojom::FrameSinkVideoCapturer {
+   // This is never called.
+   MOCK_METHOD1(SetAutoThrottlingEnabled, void(bool));
+   MOCK_METHOD1(SetIsSecure, void(bool));
++  MOCK_METHOD1(SetStopOnSharedImageCopyFailure, void(bool));
+   void ChangeTarget(const std::optional<viz::VideoCaptureTarget>& target,
+                     uint32_t sub_capture_target_version) final {
+     frame_sink_id_ = target ? target->frame_sink_id : viz::FrameSinkId();
+--- a/content/browser/media/capture/frame_sink_video_capture_device_unittest.cc
++++ b/content/browser/media/capture/frame_sink_video_capture_device_unittest.cc
+@@ -108,6 +108,7 @@ class MockFrameSinkVideoCapturer : public viz::mojom::FrameSinkVideoCapturer {
+                     bool use_fixed_aspect_ratio));
+   MOCK_METHOD1(SetAutoThrottlingEnabled, void(bool));
+   MOCK_METHOD1(SetIsSecure, void(bool));
++  MOCK_METHOD1(SetStopOnSharedImageCopyFailure, void(bool));
+   void ChangeTarget(const std::optional<viz::VideoCaptureTarget>& target,
+                     uint32_t sub_capture_version) final {
+     DCHECK_NOT_ON_DEVICE_THREAD();
+--- a/remoting/host/chromeos/frame_sink_desktop_capturer_unittest.cc
++++ b/remoting/host/chromeos/frame_sink_desktop_capturer_unittest.cc
+@@ -197,6 +197,7 @@ class MockFrameSinkVideoCapturer : public viz::mojom::FrameSinkVideoCapturer {
+ 
+   MOCK_METHOD(void, SetAutoThrottlingEnabled, (bool enabled));
+   MOCK_METHOD(void, SetIsSecure, (bool is_secure));
++  MOCK_METHOD(void, SetStopOnSharedImageCopyFailure, (bool enabled));
+ 
+   MOCK_METHOD(void,
+               SetAnimationFpsLockIn,
+--- a/services/viz/privileged/mojom/compositing/frame_sink_video_capture.mojom
++++ b/services/viz/privileged/mojom/compositing/frame_sink_video_capture.mojom
+@@ -183,6 +183,14 @@ interface FrameSinkVideoCapturer {
+   // content or by enterprise policy.
+   SetIsSecure(bool secure);
+ 
++  // Sets whether a failed copy into a shared image stops the capture. When
++  // true, such a failure under `kPreferSharedImageWithNativeHandle` stops the
++  // capture and the consumer gets OnStopped(). When false, the capturer
++  // retries as it does after any other failed copy.
++  //
++  // Default, if never called: false.
++  SetStopOnSharedImageCopyFailure(bool enabled);
++
+   // Targets a different compositor frame sink. This may be called anytime,
+   // before or after Start().
+   //

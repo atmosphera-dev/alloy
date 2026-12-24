@@ -166,11 +166,15 @@ bool OsrFramePool::Release(uint64_t token) {
   return true;
 }
 
-bool OsrFramePool::FailLease(uint64_t token, bool* current_copier) {
+bool OsrFramePool::FailLease(uint64_t token,
+                             bool* current_copier,
+                             uint64_t* failed_epoch) {
   if (current_copier) *current_copier = false;
+  if (failed_epoch) *failed_epoch = 0;
   std::lock_guard lock(mutex_);
   auto it = live_.find(token);
   if (it == live_.end()) return false;
+  if (failed_epoch) *failed_epoch = it->second.epoch;
   if (it->second.gpu && copier_ && it->second.epoch == epoch_) {
     copier_.reset();
     if (current_copier) *current_copier = true;
@@ -287,6 +291,9 @@ std::optional<OsrGpuCapture> OsrFrameSession::OnGpuPaint(
   if (!capture) {
     return std::nullopt;
   }
+  if (service.id > 0) {
+    last_service_ = service;
+  }
   if (recovery_.state() == GpuRecovery::State::kTryingGpu) {
     recovery_.GpuPicture();
     ApplyMode(OsrGpuMode::kGpu, "");
@@ -298,6 +305,7 @@ void OsrFrameSession::HandleGpuCrash(GpuRecovery::Service failed,
                                      GpuRecovery::Budget budget,
                                      base::TimeTicks now) {
   if (retired_ || recovery_.state() == GpuRecovery::State::kCpuOnly) return;
+  if (failed.id > 0 && last_service_.id > failed.id) return;
   last_service_ = failed;
   recovery_.ProcessCrashed(failed, budget, now);
   cpu_progress_ = false;
@@ -327,6 +335,18 @@ void OsrFrameSession::HandleCaptureFailure(GpuRecovery::Service service,
                         ? OsrGpuMode::kCpuOnly
                         : OsrGpuMode::kCpuFallback;
   ApplyMode(next, reason);
+}
+
+bool OsrFrameSession::HandleLeaseFailure(uint64_t failed_epoch,
+                                         GpuRecovery::Service service,
+                                         GpuRecovery::Budget budget,
+                                         base::TimeTicks now,
+                                         const std::string& reason) {
+  if (retired_ || pool_.copier_epoch() != failed_epoch) {
+    return false;
+  }
+  HandleCaptureFailure(service, budget, now, reason);
+  return true;
 }
 
 void OsrFrameSession::PollRecovery(GpuRecovery::Service service,

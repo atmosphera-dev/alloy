@@ -91,7 +91,9 @@ class OsrFramePool {
                                           bool* unavailable);
 
   bool Release(uint64_t token);
-  bool FailLease(uint64_t token, bool* current_copier);
+  bool FailLease(uint64_t token,
+                 bool* current_copier,
+                 uint64_t* failed_epoch = nullptr);
   void Retire();
 
   size_t held_slots() const;
@@ -179,6 +181,12 @@ class OsrFrameSession {
                             GpuRecovery::Budget budget,
                             base::TimeTicks now,
                             const std::string& reason);
+
+  bool HandleLeaseFailure(uint64_t failed_epoch,
+                          GpuRecovery::Service service,
+                          GpuRecovery::Budget budget,
+                          base::TimeTicks now,
+                          const std::string& reason);
 
   void PollRecovery(GpuRecovery::Service service,
                     GpuRecovery::Budget budget,

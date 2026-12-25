@@ -5,6 +5,7 @@
 // channel, then evaluate JavaScript and receive a console message and a network
 // event. Compile strictly against an unpacked alloy-*-linux-x64 SDK archive.
 // Pass a URL to inspect it instead of the built-in page.
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -36,8 +37,15 @@ class Example final : public AlloyGuestSessionHandler,
       return false;
     }
     std::unique_lock lock(mutex_);
-    // Every path below ends the session, and its OnClosed comes last.
-    changed_.wait(lock, [this] { return closed_; });
+    // Every path below ends the session, and its OnClosed comes last. A given
+    // URL might never log or load, so stop waiting for its events eventually.
+    if (!changed_.wait_for(lock, std::chrono::minutes(2),
+                           [this] { return closed_; })) {
+      lock.unlock();
+      Finish();
+      lock.lock();
+      changed_.wait(lock, [this] { return closed_; });
+    }
     return evaluated_ && console_ && network_ && channel_closed_;
   }
 

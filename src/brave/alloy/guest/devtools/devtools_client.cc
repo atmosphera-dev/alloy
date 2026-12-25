@@ -83,8 +83,10 @@ class ClientState final : public ExtensionSink,
     if (!Live()) {
       return;
     }
-    Retire();
+    // Queued first: OnClosed may start the next endpoint, whose attach the
+    // guest refuses while this one is still attached.
     DetachGuest();
+    Retire();
   }
 
   bool closed() {
@@ -275,12 +277,12 @@ Endpoints::~Endpoints() = default;
 
 CefRefPtr<AlloyGuestDevTools> Endpoints::Get(const Connect& connect) {
   std::lock_guard lock(mutex_);
-  if (current_ && !state_->closed()) {
-    return current_;
-  }
   auto endpoint = connect();
   if (!endpoint) {
     return nullptr;
+  }
+  if (current_ && !state_->closed()) {
+    return current_;
   }
   state_ = std::make_shared<ClientState>(next_attachment_++,
                                          std::move(*endpoint), state_);

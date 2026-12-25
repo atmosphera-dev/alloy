@@ -16,9 +16,9 @@ Check `IsAvailable("devtools")` in PREPARED, or query
 1. In or after the view's `OnReady`, call `GetDevTools()` and `Start(handler)`.
    False means nothing started and no callback follows. After true the handler
    gets exactly one `OnClosed`.
-2. Call `SendMessage(message, message_size)` with one UTF-8 JSON command: an
-   integer `id`, a `method` and optional `params`. The bytes are copied. True
-   means queued. Empty, non-UTF-8 or larger than 64 MiB input returns false.
+2. Call `SendMessage(message, message_size)` with one UTF-8 JSON command: a
+   32-bit integer `id`, a `method` and optional `params`. The bytes are copied.
+   True means queued. Empty, non-UTF-8 or larger than 64 MiB input returns false.
 3. `OnMessage` delivers replies, events and refusals in order. The pointer is
    valid only during the callback.
 4. Call `Stop()` to detach. Undelivered messages are dropped.
@@ -47,8 +47,10 @@ that callback returns. A closed view returns null.
 
 ## Allowed and refused commands
 
-The guest checks every command against a fixed allowlist before Chromium sees
-it. Anything not listed is refused. A refusal is a normal error reply with the
+The guest checks every command against a fixed list of methods before Chromium
+sees it: `kAllowedMethods` in
+[`cdp_gate.cc`](../src/brave/alloy/guest/devtools/cdp_gate.cc). Anything not
+listed is refused, also in an allowed domain. A refusal is a normal error reply with the
 command's `id`, code `-32601` and a reason. An allowed command can still fail
 with Chromium's own error.
 

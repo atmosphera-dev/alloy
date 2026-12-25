@@ -13,6 +13,7 @@
 
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
+#include "base/numerics/safe_conversions.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/values.h"
 
@@ -334,6 +335,7 @@ CdpGateResult EvaluateCdpCommand(std::string_view json) {
   base::Value id_value;
   std::optional<std::string> exact_int_literal;
   bool id_valid = true;
+  bool id_fits_reply = true;
 
   if (const base::Value* raw_id = parsed->Find("id")) {
     if (raw_id->is_none()) {
@@ -354,6 +356,7 @@ CdpGateResult EvaluateCdpCommand(std::string_view json) {
           value >= -kMaxSafeJsonInteger && value <= kMaxSafeJsonInteger) {
         exact_int_literal = base::NumberToString(static_cast<int64_t>(value));
         id_json = *exact_int_literal;
+        id_fits_reply = base::IsValueInRangeForNumericType<int32_t>(value);
       } else {
         id_valid = false;
       }
@@ -404,6 +407,13 @@ CdpGateResult EvaluateCdpCommand(std::string_view json) {
       !IsAllowlistedMethod(method)) {
     return MakeRefusal(id_json, id_value, exact_int_literal, std::move(method),
                        "CDP method is not allowed in guest sessions");
+  }
+
+  // Chromium answers such a command without its id, so the app could never
+  // match the reply.
+  if (!id_fits_reply) {
+    return MakeRefusal(id_json, id_value, exact_int_literal, std::move(method),
+                       "CDP command id must be a 32-bit integer");
   }
 
   CdpGateResult allowed;

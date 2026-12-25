@@ -100,6 +100,9 @@ class GuestDevToolsClient : public testing::Test {
                              std::string payload,
                              ExtensionCompletion complete) {
         EXPECT_EQ(Feature::kDevTools, feature);
+        if (operation == kDetachOperation && on_detach_) {
+          std::exchange(on_detach_, nullptr)();
+        }
         std::lock_guard lock(mutex_);
         if (view_closed_) {
           return false;
@@ -141,6 +144,8 @@ class GuestDevToolsClient : public testing::Test {
   bool view_closed_ = false;
   ExtensionSinks sinks_;
   std::vector<Call> calls_;
+  // Runs once, just before the first detach is queued.
+  std::function<void()> on_detach_;
   std::optional<Endpoints> endpoints_{std::in_place};
 };
 
@@ -233,6 +238,22 @@ TEST_F(GuestDevToolsClient, RestartInsideOnClosedFollowsTheFinishedEndpoint) {
   EXPECT_TRUE(restarted);
   EXPECT_EQ(0u, delivered_early);
   EXPECT_EQ((Seen{"closed"}), first->seen());
+  // The guest serves calls in order and admits one attachment at a time.
+  EXPECT_EQ((Seen{kAttachOperation, kDetachOperation, kAttachOperation}),
+            Operations());
+}
+
+TEST_F(GuestDevToolsClient, StopQueuesTheDetachBeforeTheChannelRetires) {
+  CefRefPtr<Handler> handler = new Handler;
+  auto devtools = Get();
+  ASSERT_TRUE(devtools->Start(handler));
+  auto sink = Sink();
+  // Only a channel that hasn't retired reports a malformed event. If it had,
+  // its OnClosed could already start an endpoint ahead of this detach.
+  on_detach_ = [&] { sink->Event({}, "unknown", ""); };
+  devtools->Stop();
+  sink->Wait();
+  EXPECT_EQ((Seen{"unavailable", "closed"}), handler->seen());
 }
 
 TEST_F(GuestDevToolsClient, MalformedGuestDataEndsTheChannel) {
@@ -311,6 +332,12 @@ TEST_F(GuestDevToolsClient, StartOnAClosedViewHasNoCallback) {
   EXPECT_FALSE(Send(devtools, "{}"));
   EXPECT_TRUE(handler->seen().empty());
   EXPECT_TRUE(handler->HasOneRef());
+}
+
+TEST_F(GuestDevToolsClient, AClosedViewReturnsNoUnstartedEndpoint) {
+  ASSERT_TRUE(Get());
+  view_closed_ = true;
+  EXPECT_FALSE(Get());
 }
 
 }  // namespace

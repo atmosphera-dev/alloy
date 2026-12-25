@@ -289,6 +289,15 @@ TEST(CdpGateTest, PreservesRawJsonIdTypesOnRefusal) {
       EvaluateCdpCommand(R"({"method":"Input.dispatchKeyEvent"})"), "null",
       "AlloyInputSeat");
   ExpectRefusedWithCode(
+      EvaluateCdpCommand(R"({"id":2147483648,"method":"Runtime.enable"})"),
+      "2147483648", "32-bit");
+  ExpectRefusedWithCode(
+      EvaluateCdpCommand(R"({"id":-2147483649,"method":"Runtime.enable"})"),
+      "-2147483649", "32-bit");
+  EXPECT_TRUE(
+      EvaluateCdpCommand(R"({"id":2147483647,"method":"Runtime.enable"})")
+          .allowed);
+  ExpectRefusedWithCode(
       EvaluateCdpCommand(R"({"id":true,"method":"Runtime.enable"})"), "null",
       "id");
   ExpectRefusedWithCode(

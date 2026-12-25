@@ -23,7 +23,7 @@ class Endpoints {
   Endpoints();
   ~Endpoints();
   // |connect| supplies the view's session endpoint, or nullopt once the view
-  // closed. An endpoint that exists is returned without asking.
+  // closed, which then has no DevTools endpoint either.
   using Connect = std::function<std::optional<ExtensionEndpoint>()>;
   CefRefPtr<AlloyGuestDevTools> Get(const Connect& connect);
 

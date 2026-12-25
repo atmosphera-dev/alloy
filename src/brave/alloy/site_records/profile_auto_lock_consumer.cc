@@ -230,6 +230,23 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     inside_lock_callback_ = false;
     Event(returned_event);
   }
+  bool DispatchIme(const std::string& command) {
+    if (command != "ime-set" && command != "ime-commit" &&
+        command != "ime-finish" && command != "ime-cancel") return false;
+    Check(!!managed_, "IME targets the managed browser");
+    auto host = managed_->GetHost();
+    if (command == "ime-set") {
+      host->ImeSetComposition("draft", {}, CefRange(-1, -1), CefRange(5, 5));
+    } else if (command == "ime-commit") {
+      host->ImeCommitText("committed", CefRange(-1, -1), 0);
+    } else if (command == "ime-finish") {
+      host->ImeFinishComposingText(false);
+    } else {
+      host->ImeCancelComposition();
+    }
+    Event(command.c_str());  // Receipt follows actual native API dispatch.
+    return true;
+  }
   void Command(const std::string& command, int browser_id) {
     if (command == "ready") Event("ready");
     else if (command == "start") Context(false);
@@ -253,6 +270,12 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
           "context preparation queued immediately before lock");
       Check(profile_->LockAsync(new LockReply), "explicit lock accepted during pending navigation");
     }
+    else if (command == "ime-focus") {
+      Check(!!managed_, "focus targets the managed browser before idle");
+      managed_->GetHost()->SetFocus(true);
+      Event("ime-focus");
+    }
+    else if (DispatchIme(command)) {}
     else if (command == "arm-idle") Check(profile_->SetAutoLock(1500, this), "short test idle period");
     else if (command == "input") {
       CefKeyEvent input; input.type = KEYEVENT_RAWKEYDOWN; input.windows_key_code = 65;

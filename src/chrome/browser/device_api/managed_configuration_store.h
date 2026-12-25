@@ -47,6 +47,7 @@ class ManagedConfigurationStore {
   UpdateResult SetCurrentPolicy(std::string hash, base::DictValue configuration);
   UpdateResult Clear();
   std::optional<base::DictValue> Get(const std::vector<std::string>& keys);
+  std::optional<base::DictValue> GetAll();
 
  private:
   struct Snapshot {

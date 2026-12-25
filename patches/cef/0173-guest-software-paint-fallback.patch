@@ -1,6 +1,6 @@
 --- a/libcef/browser/alloy/alloy_browser_host_impl.cc
 +++ b/libcef/browser/alloy/alloy_browser_host_impl.cc
-@@ -452,6 +452,15 @@
+@@ -437,6 +437,15 @@ int AlloyBrowserHostImpl::GetWindowlessFrameRate() {
    return osr_util::ClampFrameRate(settings_.windowless_frame_rate);
  }
  
@@ -18,8 +18,8 @@
      CEF_POST_TASK(CEF_UIT,
 --- a/libcef/browser/alloy/alloy_browser_host_impl.h
 +++ b/libcef/browser/alloy/alloy_browser_host_impl.h
-@@ -92,6 +92,17 @@
-   void SendTouchEvent(const CefTouchEvent& event) override;
+@@ -92,6 +92,17 @@ class AlloyBrowserHostImpl : public CefBrowserHostBase,
+   void SendExternalBeginFrame() override;
    void SendCaptureLostEvent() override;
    int GetWindowlessFrameRate() override;
 +#if BUILDFLAG(IS_LINUX)
@@ -36,19 +36,20 @@
    void SetWindowlessFrameRate(int frame_rate) override;
  #if BUILDFLAG(IS_LINUX)
    bool SetAlloyGuestFrameClock(
-@@ -295,4 +306,8 @@
+@@ -289,6 +300,10 @@ class AlloyBrowserHostImpl : public CefBrowserHostBase,
+  private:
    friend class CefBrowserPlatformDelegateAlloy;
-+
+ 
 +#if BUILDFLAG(IS_LINUX)
 +  base::RepeatingClosure alloy_guest_gpu_capture_failure_;
 +#endif
--
 +
    static CefRefPtr<AlloyBrowserHostImpl> CreateInternal(
        const CefBrowserSettings& settings,
+       CefRefPtr<CefClient> client,
 --- a/libcef/browser/browser_platform_delegate.h
 +++ b/libcef/browser/browser_platform_delegate.h
-@@ -317,6 +317,10 @@
+@@ -326,6 +326,10 @@ class CefBrowserPlatformDelegate {
    // Send the external begin frame message. Only used with windowless rendering.
    virtual void SendExternalBeginFrame();
  
@@ -61,7 +62,7 @@
  #if BUILDFLAG(IS_LINUX)
 --- a/libcef/browser/osr/browser_platform_delegate_osr.cc
 +++ b/libcef/browser/osr/browser_platform_delegate_osr.cc
-@@ -299,6 +299,12 @@
+@@ -363,6 +363,12 @@ void CefBrowserPlatformDelegateOsr::SetWindowlessFrameRate(int frame_rate) {
  }
  
  #if BUILDFLAG(IS_LINUX)
@@ -76,7 +77,7 @@
    auto* view = GetOSRHostView();
 --- a/libcef/browser/osr/browser_platform_delegate_osr.h
 +++ b/libcef/browser/osr/browser_platform_delegate_osr.h
-@@ -62,6 +62,7 @@
+@@ -66,6 +66,7 @@ class CefBrowserPlatformDelegateOsr
    void SendExternalBeginFrame() override;
    void SetWindowlessFrameRate(int frame_rate) override;
  #if BUILDFLAG(IS_LINUX)
@@ -86,7 +87,7 @@
  #endif
 --- a/libcef/browser/osr/render_widget_host_view_osr.cc
 +++ b/libcef/browser/osr/render_widget_host_view_osr.cc
-@@ -1744,6 +1744,25 @@
+@@ -1873,6 +1873,25 @@ ui::TextInputType CefRenderWidgetHostViewOSR::GetTextInputType() {
  }
  
  #if BUILDFLAG(IS_LINUX)
@@ -114,7 +115,7 @@
    if (alloy_frame_clock_) {
 --- a/libcef/browser/osr/render_widget_host_view_osr.h
 +++ b/libcef/browser/osr/render_widget_host_view_osr.h
-@@ -267,6 +267,10 @@
+@@ -280,6 +280,10 @@ class CefRenderWidgetHostViewOSR
  #if BUILDFLAG(IS_LINUX)
    bool SetAlloyGuestFrameClock(
        std::shared_ptr<alloy::guest::stream::NativeFrameClock> clock);
@@ -125,10 +126,63 @@
    void OnBeginFrame(base::TimeTicks begin, base::TimeDelta interval,
        std::optional<base::TimeTicks> first_coalesced) override;
    void OnBeginFrameSourceShuttingDown() override;
+--- a/libcef/browser/osr/video_consumer_osr.cc
++++ b/libcef/browser/osr/video_consumer_osr.cc
+@@ -6,7 +6,9 @@
+ 
+ #include "build/build_config.h"
+ #if BUILDFLAG(IS_LINUX)
++#include "base/process/alloy_guest_runtime.h"
+ #include "brave/alloy/guest/media/reference_time_bridge.h"
++#include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
+ #endif
+ #include "cef/libcef/browser/osr/render_widget_host_view_osr.h"
+ #include "media/base/video_frame_metadata.h"
+@@ -63,10 +65,29 @@ void CefVideoConsumerOSR::SetActive(bool active) {
+ #endif
+                                : viz::mojom::BufferFormatPreference::kDefault);
+   } else {
++#if BUILDFLAG(IS_LINUX)
++    if (use_shared_texture_ && alloy_guest_is_runtime()) {
++      // A deliberate Hide/Stop must not report failure after a later Show.
++      video_capturer_->StopAndResetConsumer();
++      return;
++    }
++#endif
+     video_capturer_->Stop();
+   }
+ }
+ 
++void CefVideoConsumerOSR::OnStopped() {
++#if BUILDFLAG(IS_LINUX)
++  // Viz reports first-buffer allocation failure by stopping capture, before
++  // CEF can issue OnAcceleratedPaint. The host switches off this callback stack.
++  if (use_shared_texture_ && alloy_guest_is_runtime()) {
++    if (auto browser = view_->browser_impl()) {
++      browser->NotifyAlloyGuestGpuCaptureFailure();
++    }
++  }
++#endif
++}
++
+ void CefVideoConsumerOSR::SetFrameRate(base::TimeDelta frame_rate) {
+   video_capturer_->SetMinCapturePeriod(frame_rate);
+ }
+--- a/libcef/browser/osr/video_consumer_osr.h
++++ b/libcef/browser/osr/video_consumer_osr.h
+@@ -34,7 +34,7 @@ class CefVideoConsumerOSR : public viz::mojom::FrameSinkVideoConsumer {
+       mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+           callbacks) override;
+   void OnFrameWithEmptyRegionCapture() override {}
+-  void OnStopped() override {}
++  void OnStopped() override;
+   void OnLog(const std::string& message) override {}
+   void OnNewCaptureVersion(
+       const media::CaptureVersion& capture_version) override {}
 --- a/libcef/browser/osr/web_contents_view_osr.cc
 +++ b/libcef/browser/osr/web_contents_view_osr.cc
-@@ -109,9 +109,7 @@
-         render_widget_host->GetView());
+@@ -110,9 +110,7 @@ content::RenderWidgetHostViewBase* CefWebContentsViewOSR::CreateViewForWidget(
+     return view;
    }
  
 -  return new CefRenderWidgetHostViewOSR(background_color_, use_shared_texture_,
@@ -138,7 +192,7 @@
  }
  
  // Called for popup and fullscreen widgets.
-@@ -121,11 +119,36 @@
+@@ -122,11 +120,36 @@ CefWebContentsViewOSR::CreateViewForChildWidget(
    CefRenderWidgetHostViewOSR* view = GetView();
    CHECK(view);
  
@@ -191,7 +245,7 @@
  #include "content/browser/renderer_host/render_view_host_delegate_view.h"
  #include "content/browser/web_contents/web_contents_view.h"
  #include "third_party/skia/include/core/SkColor.h"
-@@ -36,6 +39,9 @@
+@@ -36,6 +39,9 @@ class CefWebContentsViewOSR : public content::WebContentsView,
    content::WebContents* web_contents() const { return web_contents_; }
  
    void RenderViewCreated();
@@ -201,7 +255,7 @@
  
    // WebContentsView methods.
    gfx::NativeView GetNativeView() const override;
-@@ -94,9 +100,14 @@
+@@ -95,10 +101,15 @@ class CefWebContentsViewOSR : public content::WebContentsView,
    CefRenderWidgetHostViewOSR* GetView() const;
    AlloyBrowserHostImpl* GetBrowser() const;
    CefTouchSelectionControllerClientOSR* GetSelectionControllerClient() const;
@@ -218,56 +272,3 @@
  
    raw_ptr<content::WebContents> web_contents_ = nullptr;
  };
---- a/libcef/browser/osr/video_consumer_osr.h
-+++ b/libcef/browser/osr/video_consumer_osr.h
-@@ -32,5 +32,5 @@
-       mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
-           callbacks) override;
-   void OnFrameWithEmptyRegionCapture() override {}
--  void OnStopped() override {}
-+  void OnStopped() override;
-   void OnLog(const std::string& message) override {}
---- a/libcef/browser/osr/video_consumer_osr.cc
-+++ b/libcef/browser/osr/video_consumer_osr.cc
-@@ -7,5 +7,7 @@
- #include "build/build_config.h"
- #if BUILDFLAG(IS_LINUX)
-+#include "base/process/alloy_guest_runtime.h"
- #include "brave/alloy/guest/media/reference_time_bridge.h"
-+#include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
- #endif
- #include "cef/libcef/browser/osr/render_widget_host_view_osr.h"
-@@ -60,13 +62,32 @@
-                   kPreferSharedImageWithNativeHandle
- #else
-             ? viz::mojom::BufferFormatPreference::kPreferMappableSharedImage
- #endif
-             : viz::mojom::BufferFormatPreference::kDefault);
-   } else {
-+#if BUILDFLAG(IS_LINUX)
-+    if (use_shared_texture_ && alloy_guest_is_runtime()) {
-+      // A deliberate Hide/Stop must not report failure after a later Show.
-+      video_capturer_->StopAndResetConsumer();
-+      return;
-+    }
-+#endif
-     video_capturer_->Stop();
-   }
- }
-+
-+void CefVideoConsumerOSR::OnStopped() {
-+#if BUILDFLAG(IS_LINUX)
-+  // Viz reports first-buffer allocation failure by stopping capture, before
-+  // CEF can issue OnAcceleratedPaint. The host switches off this callback stack.
-+  if (use_shared_texture_ && alloy_guest_is_runtime()) {
-+    if (auto browser = view_->browser_impl()) {
-+      browser->NotifyAlloyGuestGpuCaptureFailure();
-+    }
-+  }
-+#endif
-+}
--
-+
- void CefVideoConsumerOSR::SetFrameRate(base::TimeDelta frame_rate) {
-   video_capturer_->SetMinCapturePeriod(frame_rate);
- }

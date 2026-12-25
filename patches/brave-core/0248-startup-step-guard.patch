@@ -1,0 +1,13 @@
+diff --git a/app/brave_main_delegate.cc b/app/brave_main_delegate.cc
+--- a/app/brave_main_delegate.cc
++++ b/app/brave_main_delegate.cc
+@@ -140,6 +140,9 @@ void BraveMainDelegate::AppendCommandLineOptions() {
+ }
+ 
+ std::optional<int> BraveMainDelegate::BasicStartupComplete() {
++  // ChromeMainDelegateCef does these two steps itself, with the app's switches
++  // in between. If this patch stops applying because Brave added a step here,
++  // add that step there too.
+   BraveMainDelegate::AppendCommandLineOptions();
+   return ChromeMainDelegate::BasicStartupComplete();
+ }

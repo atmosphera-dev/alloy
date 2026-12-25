@@ -1,48 +1,14 @@
---- a/content/browser/renderer_host/clipboard_host_impl.h
-+++ b/content/browser/renderer_host/clipboard_host_impl.h
-@@ -39,6 +39,7 @@
- namespace content {
- 
- class BrowserContext;
-+class AlloyGuestClipboard;
- class ClipboardHostImplTest;
- class RenderFrameHost;
- class ServiceWorkerHost;
-@@ -78,6 +79,7 @@
- 
-     // The embedder's per-request write check. A document has none.
-     virtual bool CanWrite() = 0;
-+    virtual RenderFrameHost* GetFrame() { return nullptr; }
- 
-     virtual BrowserContext* GetBrowserContext() = 0;
-     virtual StoragePartitionImpl* GetStoragePartition() = 0;
-@@ -122,6 +124,9 @@
-   static void Create(
-       RenderFrameHost* render_frame_host,
-       mojo::PendingReceiver<blink::mojom::ClipboardHost> receiver);
-+
-+  void PrepareRead(ui::ClipboardBuffer buffer,
-+      base::OnceCallback<void(ClipboardHostImpl*)> ready);
- 
-   // mojom::ClipboardHost
-   void RegisterClipboardListener(
-@@ -228,6 +233,8 @@
- 
-   absl::uint128 GetSequenceNumberImpl(ui::ClipboardBuffer clipboard_buffer);
- 
-+  ui::Clipboard* GetClipboard();
-+  void SendClipboardChangeNotification();
-   bool IsPasteAllowed();
-   bool IsWriteAllowed();
- 
-@@ -375,6 +382,7 @@
-   // The destructor must not touch it.
-   const std::unique_ptr<Context> context_;
- 
-+  std::shared_ptr<AlloyGuestClipboard> guest_clipboard_;
-   std::unique_ptr<ui::ScopedClipboardWriter> clipboard_writer_;
- 
-   // Counts the number of expected `Write*` calls to be made to the current
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -1646,6 +1646,8 @@ source_set("browser") {
+     "renderer_host/browsing_context_group_swap.h",
+     "renderer_host/browsing_context_state.cc",
+     "renderer_host/browsing_context_state.h",
++    "renderer_host/alloy_guest_clipboard.cc",
++    "renderer_host/alloy_guest_clipboard.h",
+     "renderer_host/clipboard_host_impl.cc",
+     "renderer_host/clipboard_host_impl.h",
+     "renderer_host/code_cache_host_impl.cc",
 --- a/content/browser/renderer_host/clipboard_host_impl.cc
 +++ b/content/browser/renderer_host/clipboard_host_impl.cc
 @@ -3,6 +3,8 @@
@@ -54,15 +20,15 @@
  
  #include <algorithm>
  #include <memory>
-@@ -91,6 +93,7 @@
+@@ -91,6 +93,7 @@ class FrameClipboardContext : public ClipboardHostImpl::Context {
          &*render_frame_host_);
    }
    bool CanWrite() override { return true; }
 +  RenderFrameHost* GetFrame() override { return &*render_frame_host_; }
  
    BrowserContext* GetBrowserContext() override {
-     return render_frame_host_->GetBrowserContext();
-@@ -256,51 +259,94 @@
+     return GetContentClient()->browser()->GetUserBrowserContext(
+@@ -264,51 +267,94 @@ class ClipboardHostDocumentHelper
    void IsFormatAvailable(blink::mojom::ClipboardFormat format,
                           ui::ClipboardBuffer clipboard_buffer,
                           IsFormatAvailableCallback callback) override {
@@ -169,7 +135,7 @@
    }
    void WriteUnsanitizedCustomFormat(const std::u16string& format,
                                      mojo_base::BigBuffer data) override {
-@@ -350,6 +396,15 @@
+@@ -360,6 +406,15 @@ class ClipboardHostDocumentHelper
  
  ClipboardHostImpl::ClipboardHostImpl(std::unique_ptr<Context> context)
      : context_(std::move(context)) {
@@ -185,7 +151,7 @@
    ResetClipboardWriter();
  }
  
-@@ -378,10 +433,27 @@
+@@ -389,10 +444,27 @@ ClipboardHostImpl::~ClipboardHostImpl() {
    }
  }
  
@@ -214,7 +180,7 @@
    const base::UnguessableToken& salt =
        context_->GetStoragePartition()->GetPartitionUUIDPerStorageKey(
            context_->GetStorageKey());
-@@ -408,6 +480,18 @@
+@@ -419,6 +491,18 @@ void ClipboardHostImpl::GetSequenceNumber(ui::ClipboardBuffer clipboard_buffer,
      std::move(callback).Run(absl::uint128());
      return;
    }
@@ -233,7 +199,7 @@
    std::move(callback).Run(GetSequenceNumberImpl(clipboard_buffer));
  }
  
-@@ -418,7 +502,7 @@
+@@ -429,7 +513,7 @@ void ClipboardHostImpl::ReadAvailableTypes(
      std::move(callback).Run({});
      return;
    }
@@ -242,7 +208,7 @@
    auto data_endpoint = context_->CreateDataEndpoint();
  
    // If an enterprise Data Controls rule modified the clipboard, get the last
-@@ -464,7 +548,7 @@
+@@ -475,7 +559,7 @@ void ClipboardHostImpl::OnGetAllAvailableFormatsForReadAvailableTypes(
      return;
    }
  
@@ -251,7 +217,7 @@
    clipboard->ReadAvailableTypes(
        clipboard_buffer, data_dst,
        base::BindOnce(&ClipboardHostImpl::OnReadAvailableTypes,
-@@ -486,7 +570,7 @@
+@@ -497,7 +581,7 @@ void ClipboardHostImpl::IsFormatAvailable(blink::mojom::ClipboardFormat format,
      std::move(callback).Run(false);
      return;
    }
@@ -260,7 +226,7 @@
    auto data_endpoint = context_->CreateDataEndpoint();
    clipboard->GetAllAvailableFormats(
        clipboard_buffer, data_endpoint,
-@@ -535,7 +619,7 @@
+@@ -546,7 +630,7 @@ void ClipboardHostImpl::ReadText(ui::ClipboardBuffer clipboard_buffer,
        clipboard_buffer, context_->CreateDataEndpoint(),
        base::BindOnce(&ClipboardHostImpl::OnReadText,
                       weak_ptr_factory_.GetWeakPtr(), clipboard_buffer,
@@ -269,7 +235,7 @@
                           clipboard_buffer),
                       std::move(callback)));
  }
-@@ -568,13 +652,13 @@
+@@ -579,13 +663,13 @@ void ClipboardHostImpl::ReadHtml(ui::ClipboardBuffer clipboard_buffer,
      std::move(callback).Run(std::u16string(), GURL(), 0, 0);
      return;
    }
@@ -285,7 +251,7 @@
                           clipboard_buffer),
                       std::move(callback)));
  }
-@@ -620,11 +704,11 @@
+@@ -631,11 +715,11 @@ void ClipboardHostImpl::ReadSvg(ui::ClipboardBuffer clipboard_buffer,
      return;
    }
    auto data_dst = context_->CreateDataEndpoint();
@@ -299,7 +265,7 @@
                           clipboard_buffer),
                       std::move(callback)));
  }
-@@ -659,11 +743,11 @@
+@@ -670,11 +754,11 @@ void ClipboardHostImpl::ReadRtf(ui::ClipboardBuffer clipboard_buffer,
    }
  
    auto data_dst = context_->CreateDataEndpoint();
@@ -313,7 +279,7 @@
                           clipboard_buffer),
                       std::move(callback)));
  }
-@@ -697,11 +781,11 @@
+@@ -708,11 +792,11 @@ void ClipboardHostImpl::ReadPng(ui::ClipboardBuffer clipboard_buffer,
      return;
    }
    auto data_dst = context_->CreateDataEndpoint();
@@ -327,7 +293,7 @@
                           clipboard_buffer),
                       std::move(callback)));
  }
-@@ -751,13 +835,13 @@
+@@ -762,13 +846,13 @@ void ClipboardHostImpl::ReadFiles(ui::ClipboardBuffer clipboard_buffer,
      return;
    }
  
@@ -343,7 +309,7 @@
                           clipboard_buffer),
                       std::move(callback)));
  }
-@@ -844,11 +928,11 @@
+@@ -855,11 +939,11 @@ void ClipboardHostImpl::ReadDataTransferCustomData(
    }
  
    auto data_dst = context_->CreateDataEndpoint();
@@ -357,7 +323,7 @@
                           clipboard_buffer),
                       std::move(callback)));
  }
-@@ -1039,7 +1123,7 @@
+@@ -1050,7 +1134,7 @@ void ClipboardHostImpl::ReadAvailableCustomAndStandardFormats(
    }
  
    auto data_endpoint = context_->CreateDataEndpoint();
@@ -366,7 +332,7 @@
        ->ReadAvailableStandardAndCustomFormatNames(
            ui::ClipboardBuffer::kCopyPaste, data_endpoint,
            base::BindOnce(
-@@ -1070,11 +1154,11 @@
+@@ -1081,11 +1165,11 @@ void ClipboardHostImpl::ReadUnsanitizedCustomFormat(
    // corresponding to the MIME type.
    std::string format_name = base::UTF16ToASCII(format);
    auto data_endpoint = context_->CreateDataEndpoint();
@@ -380,7 +346,7 @@
                           ui::ClipboardBuffer::kCopyPaste),
                       std::move(callback)));
  }
-@@ -1095,7 +1179,7 @@
+@@ -1106,7 +1190,7 @@ void ClipboardHostImpl::OnExtractCustomPlatformNames(
      return;
    }
  
@@ -389,7 +355,7 @@
        ui::ClipboardFormatType::CustomPlatformType(web_custom_format_string),
        data_endpoint,
        base::BindOnce(&ClipboardHostImpl::OnReadUnsanitizedCustomFormat,
-@@ -1206,6 +1290,12 @@
+@@ -1217,6 +1301,12 @@ void ClipboardHostImpl::PasteIfPolicyAllowed(
    const ui::DataTransferEndpoint* data_dst_endpoint =
        base::OptionalToPtr(data_dst.data_transfer_endpoint());
  
@@ -402,7 +368,7 @@
    GetSourceClipboardEndpoint(
        data_dst_endpoint, clipboard_buffer,
        base::BindOnce(&ClipboardHostImpl::OnGetSourceClipboardEndpoint,
-@@ -1306,7 +1396,8 @@
+@@ -1317,7 +1407,8 @@ void ClipboardHostImpl::ResetClipboardWriter() {
          std::make_unique<ui::DataTransferEndpoint>(std::move(*data_endpoint));
    }
    clipboard_writer_ = std::make_unique<ui::ScopedClipboardWriter>(
@@ -412,7 +378,7 @@
  }
  
  bool ClipboardHostImpl::CanSendClipboardChangeNotification() const {
-@@ -1315,6 +1406,18 @@
+@@ -1326,6 +1417,18 @@ bool ClipboardHostImpl::CanSendClipboardChangeNotification() const {
  }
  
  void ClipboardHostImpl::OnClipboardDataChanged() {
@@ -431,7 +397,7 @@
    if (!CanSendClipboardChangeNotification()) {
      return;
    }
-@@ -1326,7 +1429,7 @@
+@@ -1337,7 +1440,7 @@ void ClipboardHostImpl::OnClipboardDataChanged() {
    }
  
    auto data_endpoint = context_->CreateDataEndpoint();
@@ -440,7 +406,7 @@
        ui::ClipboardBuffer::kCopyPaste, data_endpoint,
        base::BindOnce(&ClipboardHostImpl::OnReadAvailableTypesForUpdate,
                       weak_ptr_factory_.GetWeakPtr(), change_id));
-@@ -1366,7 +1469,7 @@
+@@ -1377,7 +1480,7 @@ void ClipboardHostImpl::ExtractText(
      ui::ClipboardBuffer clipboard_buffer,
      std::optional<ui::DataTransferEndpoint> data_dst,
      base::OnceCallback<void(std::u16string)> callback) {
@@ -449,38 +415,125 @@
    clipboard->GetAllAvailableFormats(
        clipboard_buffer, data_dst,
        base::BindOnce(
---- a/ui/base/clipboard/scoped_clipboard_writer.h
-+++ b/ui/base/clipboard/scoped_clipboard_writer.h
-@@ -9,6 +9,7 @@
- #include <string_view>
+--- a/content/browser/renderer_host/clipboard_host_impl.h
++++ b/content/browser/renderer_host/clipboard_host_impl.h
+@@ -39,6 +39,7 @@ struct ClipboardMetadata;
+ namespace content {
  
- #include "base/component_export.h"
-+#include "base/memory/raw_ptr.h"
- #include "base/containers/flat_map.h"
- #include "third_party/skia/include/core/SkBitmap.h"
+ class BrowserContext;
++class AlloyGuestClipboard;
+ class ClipboardHostImplTest;
+ class RenderFrameHost;
+ class ServiceWorkerHost;
+@@ -78,6 +79,7 @@ class CONTENT_EXPORT ClipboardHostImpl : public blink::mojom::ClipboardHost,
+ 
+     // The embedder's per-request write check. A document has none.
+     virtual bool CanWrite() = 0;
++    virtual RenderFrameHost* GetFrame() { return nullptr; }
+ 
+     virtual BrowserContext* GetBrowserContext() = 0;
+     virtual StoragePartitionImpl* GetStoragePartition() = 0;
+@@ -123,6 +125,9 @@ class CONTENT_EXPORT ClipboardHostImpl : public blink::mojom::ClipboardHost,
+       RenderFrameHost* render_frame_host,
+       mojo::PendingReceiver<blink::mojom::ClipboardHost> receiver);
+ 
++  void PrepareRead(ui::ClipboardBuffer buffer,
++      base::OnceCallback<void(ClipboardHostImpl*)> ready);
++
+   // mojom::ClipboardHost
+   void RegisterClipboardListener(
+       mojo::PendingRemote<blink::mojom::ClipboardListener> listener) override;
+@@ -228,6 +233,8 @@ class CONTENT_EXPORT ClipboardHostImpl : public blink::mojom::ClipboardHost,
+ 
+   absl::uint128 GetSequenceNumberImpl(ui::ClipboardBuffer clipboard_buffer);
+ 
++  ui::Clipboard* GetClipboard();
++  void SendClipboardChangeNotification();
+   bool IsPasteAllowed();
+   bool IsWriteAllowed();
+ 
+@@ -375,6 +382,7 @@ class CONTENT_EXPORT ClipboardHostImpl : public blink::mojom::ClipboardHost,
+   // The destructor must not touch it.
+   const std::unique_ptr<Context> context_;
+ 
++  std::shared_ptr<AlloyGuestClipboard> guest_clipboard_;
+   std::unique_ptr<ui::ScopedClipboardWriter> clipboard_writer_;
+ 
+   // Counts the number of expected `Write*` calls to be made to the current
+--- a/ui/base/clipboard/clipboard_factory_ozone.cc
++++ b/ui/base/clipboard/clipboard_factory_ozone.cc
+@@ -4,6 +4,9 @@
+ 
+ #include "base/command_line.h"
+ #include "build/build_config.h"
++#if BUILDFLAG(IS_LINUX)
++#include "base/process/alloy_guest_runtime.h"
++#endif
  #include "ui/base/clipboard/clipboard.h"
-@@ -36,7 +37,8 @@
-   // DataTransferEndpoint, if possible.
-   explicit ScopedClipboardWriter(
-       ClipboardBuffer buffer,
--      std::unique_ptr<DataTransferEndpoint> src = nullptr);
-+      std::unique_ptr<DataTransferEndpoint> src = nullptr,
-+      Clipboard* clipboard = nullptr);
-   ScopedClipboardWriter(const ScopedClipboardWriter&) = delete;
-   ScopedClipboardWriter& operator=(const ScopedClipboardWriter&) = delete;
-   ~ScopedClipboardWriter();
-@@ -121,6 +123,8 @@
+ #include "ui/base/clipboard/clipboard_non_backed.h"
+ #include "ui/base/clipboard/clipboard_ozone.h"
+@@ -13,6 +16,11 @@
+ namespace ui {
  
-   // The type is set at construction, and can be changed before committing.
-   const ClipboardBuffer buffer_;
-+  // Optional injected backend; its owner outlives this scoped writer.
-+  const raw_ptr<Clipboard> clipboard_;
+ Clipboard* Clipboard::Create() {
++#if BUILDFLAG(IS_LINUX)
++  // Calls without an original document are denied, never sent to Ozone.
++  // Document ClipboardHosts inject their app backend explicitly.
++  if (alloy_guest_is_runtime()) return new ClipboardNonBacked(true);
++#endif
+ #if BUILDFLAG(IS_CHROMEOS)
+   // On ChromeOS builds (both on-device and linux-chromeos), always use
+   // ClipboardNonBacked so that Ash clipboard features (e.g. ClipboardHistory)
+--- a/ui/base/clipboard/clipboard_non_backed.cc
++++ b/ui/base/clipboard/clipboard_non_backed.cc
+@@ -463,7 +463,8 @@ ClipboardNonBacked* ClipboardNonBacked::GetForCurrentThread() {
+ }
  
-   // Contains the `Clipboard::PrivacyTypes` based on whether the content was
-   // marked as confidential or off the record. e.g. password is considered as
+ // ClipboardNonBacked implementation.
+-ClipboardNonBacked::ClipboardNonBacked() {
++ClipboardNonBacked::ClipboardNonBacked(bool deny_writes)
++    : deny_writes_(deny_writes) {
+   DCHECK(CalledOnValidThread());
+   RegisterInstance(this);
+ 
+@@ -519,6 +520,7 @@ std::unique_ptr<ClipboardData> ClipboardNonBacked::WriteClipboardData(
+     std::unique_ptr<ClipboardData> data,
+     ClipboardBuffer buffer) {
+   DCHECK(CalledOnValidThread());
++  if (deny_writes_) return nullptr;
+ #if BUILDFLAG(IS_CHROMEOS)
+   SyncToPlatform(buffer, *data);
+ #endif
+@@ -1005,6 +1007,7 @@ void ClipboardNonBacked::WritePortableAndPlatformRepresentations(
+     std::vector<Clipboard::PlatformRepresentation> platform_representations,
+     std::unique_ptr<DataTransferEndpoint> data_src,
+     uint32_t privacy_types) {
++  if (deny_writes_) return;
+   DCHECK(CalledOnValidThread());
+   DCHECK(IsSupportedClipboardBuffer(buffer));
+ 
+--- a/ui/base/clipboard/clipboard_non_backed.h
++++ b/ui/base/clipboard/clipboard_non_backed.h
+@@ -87,7 +87,7 @@ class COMPONENT_EXPORT(UI_BASE_CLIPBOARD) ClipboardNonBacked
+   FRIEND_TEST_ALL_PREFIXES(ClipboardNonBackedTest, ClipboardBufferTypes);
+   FRIEND_TEST_ALL_PREFIXES(ClipboardNonBackedMockTimeTest,
+                            RecordsTimeIntervalBetweenCommitAndRead);
+-  ClipboardNonBacked();
++  explicit ClipboardNonBacked(bool deny_writes = false);
+   ~ClipboardNonBacked() override;
+ 
+   // Clipboard overrides:
+@@ -160,6 +160,7 @@ class COMPONENT_EXPORT(UI_BASE_CLIPBOARD) ClipboardNonBacked
+   const ClipboardInternal& GetInternalClipboard(ClipboardBuffer buffer) const;
+   ClipboardInternal& GetInternalClipboard(ClipboardBuffer buffer);
+ 
++  const bool deny_writes_;
+   base::flat_map<ClipboardBuffer, std::unique_ptr<ClipboardInternal>>
+       internal_clipboards_;
+ 
 --- a/ui/base/clipboard/scoped_clipboard_writer.cc
 +++ b/ui/base/clipboard/scoped_clipboard_writer.cc
-@@ -29,8 +29,8 @@
+@@ -29,8 +29,8 @@ namespace ui {
  
  ScopedClipboardWriter::ScopedClipboardWriter(
      ClipboardBuffer buffer,
@@ -491,7 +544,7 @@
  
  ScopedClipboardWriter::~ScopedClipboardWriter() {
    static constexpr size_t kMaxRepresentations = 1 << 12;
-@@ -54,7 +54,7 @@
+@@ -54,7 +54,7 @@ ScopedClipboardWriter::~ScopedClipboardWriter() {
      if (text_iter != objects_.end()) {
        const auto& text_data =
            std::get<Clipboard::TextData>(text_iter->second.data);
@@ -500,7 +553,7 @@
            text_data.data, frame_url_, main_frame_url_);
      }
    }
-@@ -67,7 +67,7 @@
+@@ -67,7 +67,7 @@ ScopedClipboardWriter::~ScopedClipboardWriter() {
        raw_objects.emplace_back(std::move(raw_object.second));
      }
  
@@ -509,85 +562,32 @@
          buffer_, objects_, std::move(raw_objects),
          std::move(platform_representations_), std::move(data_src_),
          privacy_types_);
---- a/ui/base/clipboard/clipboard_factory_ozone.cc
-+++ b/ui/base/clipboard/clipboard_factory_ozone.cc
-@@ -5,6 +5,9 @@
- #include "base/command_line.h"
- #include "base/notreached.h"
- #include "build/build_config.h"
-+#if BUILDFLAG(IS_LINUX)
-+#include "base/process/alloy_guest_runtime.h"
-+#endif
+--- a/ui/base/clipboard/scoped_clipboard_writer.h
++++ b/ui/base/clipboard/scoped_clipboard_writer.h
+@@ -9,6 +9,7 @@
+ #include <string_view>
+ 
+ #include "base/component_export.h"
++#include "base/memory/raw_ptr.h"
+ #include "base/containers/flat_map.h"
+ #include "third_party/skia/include/core/SkBitmap.h"
  #include "ui/base/clipboard/clipboard.h"
- #include "ui/base/clipboard/clipboard_non_backed.h"
- #include "ui/base/clipboard/clipboard_ozone.h"
-@@ -14,6 +17,11 @@
- namespace ui {
+@@ -36,7 +37,8 @@ class COMPONENT_EXPORT(UI_BASE_CLIPBOARD) ScopedClipboardWriter {
+   // DataTransferEndpoint, if possible.
+   explicit ScopedClipboardWriter(
+       ClipboardBuffer buffer,
+-      std::unique_ptr<DataTransferEndpoint> src = nullptr);
++      std::unique_ptr<DataTransferEndpoint> src = nullptr,
++      Clipboard* clipboard = nullptr);
+   ScopedClipboardWriter(const ScopedClipboardWriter&) = delete;
+   ScopedClipboardWriter& operator=(const ScopedClipboardWriter&) = delete;
+   ~ScopedClipboardWriter();
+@@ -121,6 +123,8 @@ class COMPONENT_EXPORT(UI_BASE_CLIPBOARD) ScopedClipboardWriter {
  
- Clipboard* Clipboard::Create() {
-+#if BUILDFLAG(IS_LINUX)
-+  // Calls without an original document are denied, never sent to Ozone.
-+  // Document ClipboardHosts inject their app backend explicitly.
-+  if (alloy_guest_is_runtime()) return new ClipboardNonBacked(true);
-+#endif
-   // On Linux Desktop, Ozone's Clipboard impl is always used.
-   // On Linux builds of ash-chrome, use platform-backed implementation iff
-   // use-system-clipboard command line switch is passed.
---- a/ui/base/clipboard/clipboard_non_backed.h
-+++ b/ui/base/clipboard/clipboard_non_backed.h
-@@ -75,7 +75,7 @@
-   FRIEND_TEST_ALL_PREFIXES(ClipboardNonBackedTest, ClipboardBufferTypes);
-   FRIEND_TEST_ALL_PREFIXES(ClipboardNonBackedMockTimeTest,
-                            RecordsTimeIntervalBetweenCommitAndRead);
--  ClipboardNonBacked();
-+  explicit ClipboardNonBacked(bool deny_writes = false);
-   ~ClipboardNonBacked() override;
+   // The type is set at construction, and can be changed before committing.
+   const ClipboardBuffer buffer_;
++  // Optional injected backend; its owner outlives this scoped writer.
++  const raw_ptr<Clipboard> clipboard_;
  
-   // Clipboard overrides:
-@@ -148,6 +148,7 @@
-   const ClipboardInternal& GetInternalClipboard(ClipboardBuffer buffer) const;
-   ClipboardInternal& GetInternalClipboard(ClipboardBuffer buffer);
- 
-+  const bool deny_writes_;
-   base::flat_map<ClipboardBuffer, std::unique_ptr<ClipboardInternal>>
-       internal_clipboards_;
- };
---- a/ui/base/clipboard/clipboard_non_backed.cc
-+++ b/ui/base/clipboard/clipboard_non_backed.cc
-@@ -450,7 +450,8 @@
- }
- 
- // ClipboardNonBacked implementation.
--ClipboardNonBacked::ClipboardNonBacked() {
-+ClipboardNonBacked::ClipboardNonBacked(bool deny_writes)
-+    : deny_writes_(deny_writes) {
-   DCHECK(CalledOnValidThread());
-   RegisterInstance(this);
- 
-@@ -493,6 +494,7 @@
-     std::unique_ptr<ClipboardData> data,
-     ClipboardBuffer buffer) {
-   DCHECK(CalledOnValidThread());
-+  if (deny_writes_) return nullptr;
-   return GetInternalClipboard(buffer).WriteData(std::move(data));
- }
- 
-@@ -967,6 +969,7 @@
-     std::vector<Clipboard::PlatformRepresentation> platform_representations,
-     std::unique_ptr<DataTransferEndpoint> data_src,
-     uint32_t privacy_types) {
-+  if (deny_writes_) return;
-   DCHECK(CalledOnValidThread());
-   DCHECK(IsSupportedClipboardBuffer(buffer));
- 
---- a/content/browser/BUILD.gn
-+++ b/content/browser/BUILD.gn
-@@ -1632,6 +1632,8 @@
-     "renderer_host/browsing_context_group_swap.h",
-     "renderer_host/browsing_context_state.cc",
-     "renderer_host/browsing_context_state.h",
-+    "renderer_host/alloy_guest_clipboard.cc",
-+    "renderer_host/alloy_guest_clipboard.h",
-     "renderer_host/clipboard_host_impl.cc",
-     "renderer_host/clipboard_host_impl.h",
-     "renderer_host/code_cache_host_impl.cc",
+   // Contains the `Clipboard::PrivacyTypes` based on whether the content was
+   // marked as confidential or off the record. e.g. password is considered as

@@ -84,7 +84,8 @@ TEST_F(FirstPartyRetirementTest, SessionStorageRetiresAllClonesAndLateCloneCanno
   mojo::Remote<storage::mojom::SessionStorageControl> control;
   storage::SessionStorageImpl storage({}, storage::SessionStorageImpl::BackingMode::kNoDisk,
       base::NullCallback(), control.BindNewPipeAndPassReceiver());
-  const std::string source(36, '1'), clone(36, '2');
+  const std::string source = "11111111_1111_1111_1111_111111111111";
+  const std::string clone = "22222222_2222_2222_2222_222222222222";
   storage.CreateNamespace(source);
   Area old, other;
   storage.BindStorageArea(alpha_, source, old.BindNewPipeAndPassReceiver());

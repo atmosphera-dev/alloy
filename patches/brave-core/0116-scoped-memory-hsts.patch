@@ -1,6 +1,6 @@
 --- a/chromium_src/net/http/transport_security_state.cc
 +++ b/chromium_src/net/http/transport_security_state.cc
-@@ -181,7 +181,9 @@
+@@ -177,7 +177,9 @@ bool TransportSecurityState::AddHSTSHeader(const IsolationInfo& isolation_info,
                                             std::string_view value) {
    DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
    auto auto_reset_partition_hash = enabled_sts_hosts_.SetScopedPartitionHash(
@@ -13,7 +13,7 @@
      return false;
 --- a/chromium_src/net/http/transport_security_state.h
 +++ b/chromium_src/net/http/transport_security_state.h
-@@ -50,6 +50,8 @@
+@@ -50,6 +50,8 @@ class NET_EXPORT TransportSecurityState
    bool AddHSTSHeader(const IsolationInfo& isolation_info,
                       std::string_view host,
                       std::string_view value);
@@ -22,10 +22,10 @@
  
    // This is used only for manual adding via net-internals page.
    void AddHSTS(std::string_view host,
-@@ -62,6 +64,9 @@
+@@ -62,6 +64,9 @@ class NET_EXPORT TransportSecurityState
                            const NetLogWithSource& net_log = NetLogWithSource());
-   bool GetDynamicSTSState(const std::string& host, STSState* result);
-   bool DeleteDynamicDataForHost(const std::string& host);
+   bool GetDynamicSTSState(std::string_view host, STSState* result);
+   bool DeleteDynamicDataForHost(std::string_view host);
 +
 + private:
 +  bool alloy_scoped_memory_only_ = false;

@@ -1,311 +1,3 @@
---- a/components/brave_shields/core/common/adblock/rs/src/lib.rs
-+++ b/components/brave_shields/core/common/adblock/rs/src/lib.rs
-@@ -19,6 +19,13 @@
- #[allow(unsafe_op_in_unsafe_fn)]
- #[cxx::bridge(namespace = adblock)]
- mod ffi {
-+    #[derive(Clone, Copy, PartialEq, Eq)]
-+    enum BundledFilters {
-+        Absent,
-+        Accepted,
-+        Rejected,
-+    }
-+
-     extern "Rust" {
-         type FilterSet;
-         fn new_filter_set(debug: bool) -> Box<FilterSet>;
-@@ -29,10 +36,21 @@
-             rules: &CxxVector<u8>,
-             permission_mask: u8,
-         ) -> AddFilterListResult;
-+        fn add_bundled_filter_list(
-+            &mut self,
-+            rules: &CxxVector<u8>,
-+            permission_mask: u8,
-+            read_ok: bool,
-+        );
-+        fn bundled_filters(&self) -> BundledFilters;
-     }
-     extern "Rust" {
-         type BraveCoreResourceStorage;
-         fn new_resource_storage(resources_json: &CxxString) -> Box<BraveCoreResourceStorage>;
-+        fn new_resource_storage_with_status(
-+            resources_json: &CxxString,
-+            parsed: &mut bool,
-+        ) -> Box<BraveCoreResourceStorage>;
-         fn new_empty_resource_storage() -> Box<BraveCoreResourceStorage>;
-         fn clone_resource_storage(
-             storage: &BraveCoreResourceStorage,
---- a/components/brave_shields/core/common/adblock/rs/src/resource_storage.rs
-+++ b/components/brave_shields/core/common/adblock/rs/src/resource_storage.rs
-@@ -21,9 +21,17 @@
- 
- /// Creates a new ResourceStorage from JSON string.
- pub fn new_resource_storage(resources_json: &CxxString) -> Box<BraveCoreResourceStorage> {
--    let resources = serde_json::from_str::<Vec<Resource>>(resources_json.to_str().unwrap_or("[]"))
--        .unwrap_or_default();
--    let in_memory_storage = InMemoryResourceStorage::from_resources(resources);
-+    let mut parsed = false;
-+    new_resource_storage_with_status(resources_json, &mut parsed)
-+}
-+
-+pub fn new_resource_storage_with_status(
-+    resources_json: &CxxString,
-+    parsed: &mut bool,
-+) -> Box<BraveCoreResourceStorage> {
-+    let resources = serde_json::from_slice::<Vec<Resource>>(resources_json.as_bytes());
-+    *parsed = resources.is_ok();
-+    let in_memory_storage = InMemoryResourceStorage::from_resources(resources.unwrap_or_default());
-     let shared_storage = Arc::new(in_memory_storage);
-     Box::new(BraveCoreResourceStorage { shared_storage })
- }
---- a/components/brave_shields/core/common/adblock/rs/src/filter_set.rs
-+++ b/components/brave_shields/core/common/adblock/rs/src/filter_set.rs
-@@ -6,10 +6,10 @@
- use adblock::{lists::ParseOptions, resources::PermissionMask, FilterSet as InnerFilterSet};
- use cxx::CxxVector;
- 
--use crate::ffi::{AddFilterListResult, AddedFiltersRecord};
-+use crate::ffi::{AddFilterListResult, AddedFiltersRecord, BundledFilters, ResultKind};
- use crate::result::InternalError;
- 
--pub struct FilterSet(pub(crate) InnerFilterSet, Vec<u8>);
-+pub struct FilterSet(pub(crate) InnerFilterSet, Vec<u8>, BundledFilters);
- 
- impl Default for Box<FilterSet> {
-     fn default() -> Self {
-@@ -18,13 +18,39 @@
- }
- 
- pub fn new_filter_set(debug: bool) -> Box<FilterSet> {
--    Box::new(FilterSet(InnerFilterSet::new(debug),
--        crate::ffi::hash_filter_source(&[], &[u8::from(debug)], 0)))
-+    Box::new(FilterSet(
-+        InnerFilterSet::new(debug),
-+        crate::ffi::hash_filter_source(&[], &[u8::from(debug)], 0),
-+        BundledFilters::Absent,
-+    ))
- }
- 
- impl FilterSet {
-     pub fn source_identity(&self) -> &[u8] {
-         &self.1
-+    }
-+
-+    pub fn add_bundled_filter_list(
-+        &mut self,
-+        rules: &CxxVector<u8>,
-+        permission_mask: u8,
-+        read_ok: bool,
-+    ) {
-+        // Keep the existing rule and source-identity inputs, but distinguish
-+        // an unreadable file from a readable file containing zero rules.
-+        let parsed = self.add_filter_list_with_permissions(rules, permission_mask);
-+        self.2 = if read_ok
-+            && parsed.result_kind == ResultKind::Success
-+            && self.2 != BundledFilters::Rejected
-+        {
-+            BundledFilters::Accepted
-+        } else {
-+            BundledFilters::Rejected
-+        };
-+    }
-+
-+    pub fn bundled_filters(&self) -> BundledFilters {
-+        self.2
-     }
- 
-     pub fn add_filter_list(&mut self, rules: &CxxVector<u8>) -> AddFilterListResult {
---- a/components/brave_shields/core/browser/filter_list_catalog_entry.h
-+++ b/components/brave_shields/core/browser/filter_list_catalog_entry.h
-@@ -79,7 +79,8 @@
-     const std::string& locale);
- 
- std::vector<FilterListCatalogEntry> FilterListCatalogFromJSON(
--    const std::string& catalog_json);
-+    const std::string& catalog_json,
-+    bool* accepted = nullptr);
- 
- }  // namespace brave_shields
- 
---- a/components/brave_shields/core/browser/filter_list_catalog_entry.cc
-+++ b/components/brave_shields/core/browser/filter_list_catalog_entry.cc
-@@ -194,7 +194,11 @@
- }
- 
- std::vector<FilterListCatalogEntry> FilterListCatalogFromJSON(
--    const std::string& catalog_json) {
-+    const std::string& catalog_json,
-+    bool* accepted) {
-+  if (accepted) {
-+    *accepted = false;
-+  }
-   std::vector<FilterListCatalogEntry> catalog =
-       std::vector<FilterListCatalogEntry>();
- 
-@@ -205,16 +209,21 @@
-     return catalog;
-   }
- 
-+  bool all_entries_accepted = true;
-   base::JSONValueConverter<FilterListCatalogEntry> converter;
- 
-   for (const auto& item : *parsed_json) {
-     FilterListCatalogEntry entry;
-     if (!converter.Convert(item, &entry) || !entry.public_key_sha256) {
-+      all_entries_accepted = false;
-       continue;
-     }
-     catalog.push_back(entry);
-   }
- 
-+  if (accepted) {
-+    *accepted = all_entries_accepted;
-+  }
-   return catalog;
- }
- 
---- a/components/brave_shields/core/browser/BUILD.gn
-+++ b/components/brave_shields/core/browser/BUILD.gn
-@@ -43,6 +43,7 @@
-   ]
-   deps = [
-     "//brave/alloy:data_paths",
-+    "//brave/alloy/status:data_readiness",
-     "//base",
-     "//brave/components/brave_component_updater/browser",
-     "//brave/components/brave_shields/core/common",
---- a/components/brave_shields/core/browser/ad_block_default_resource_provider.cc
-+++ b/components/brave_shields/core/browser/ad_block_default_resource_provider.cc
-@@ -5,11 +5,13 @@
- 
- #include "brave/components/brave_shields/core/browser/ad_block_default_resource_provider.h"
- 
-+#include <optional>
- #include <string>
- #include <utility>
- 
- #include "base/files/file_path.h"
- #include "base/task/thread_pool.h"
-+#include "brave/alloy/status/data_readiness.h"
- #include "brave/components/brave_component_updater/browser/dat_file_util.h"
- #include "brave/components/brave_shields/core/browser/ad_block_component_installer.h"
- 
-@@ -55,6 +57,11 @@
-     return;
-   }
- 
-+  using alloy::status::DataProvider;
-+  using alloy::status::ProcessDataReadiness;
-+  const auto generation =
-+      ProcessDataReadiness().BeginLoad(DataProvider::kAdblockDefaultResources);
-+
-   // Load the resources (as ResourceStorage)
-   base::ThreadPool::PostTaskAndReplyWithResult(
-       FROM_HERE, {base::MayBlock()},
-@@ -62,14 +69,21 @@
-                      resources_path),
-       base::BindOnce(
-           [](base::WeakPtr<AdBlockDefaultResourceProvider> provider,
-+             std::optional<uint64_t> generation,
-              const std::string& resources_json) {
-             if (!provider) {
-               return;
-             }
--            auto storage = adblock::new_resource_storage(resources_json);
-+            bool parsed = false;
-+            auto storage = adblock::new_resource_storage_with_status(
-+                resources_json, parsed);
-+            if (generation) {
-+              ProcessDataReadiness().CompleteLoad(
-+                  DataProvider::kAdblockDefaultResources, *generation, parsed);
-+            }
-             provider->NotifyResourcesLoaded(std::move(storage));
-           },
--          weak_factory_.GetWeakPtr()));
-+          weak_factory_.GetWeakPtr(), generation));
- }
- 
- void AdBlockDefaultResourceProvider::LoadResources(
---- a/components/brave_shields/core/browser/ad_block_component_service_manager.cc
-+++ b/components/brave_shields/core/browser/ad_block_component_service_manager.cc
-@@ -25,6 +25,7 @@
- #include "base/task/sequenced_task_runner.h"
- #include "base/time/time.h"
- #include "base/values.h"
-+#include "brave/alloy/status/data_readiness.h"
- #include "brave/components/brave_component_updater/browser/brave_on_demand_updater.h"
- #include "brave/components/brave_shields/core/browser/ad_block_component_filters_provider.h"
- #include "brave/components/brave_shields/core/browser/ad_block_filters_provider.h"
-@@ -536,7 +537,16 @@
- void AdBlockComponentServiceManager::OnFilterListCatalogLoaded(
-     const std::string& catalog_json) {
-   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
--  SetFilterListCatalog(FilterListCatalogFromJSON(catalog_json));
-+  using alloy::status::DataProvider;
-+  using alloy::status::ProcessDataReadiness;
-+  const auto generation =
-+      ProcessDataReadiness().BeginLoad(DataProvider::kAdblockFilterCatalog);
-+  bool accepted = false;
-+  SetFilterListCatalog(FilterListCatalogFromJSON(catalog_json, &accepted));
-+  if (generation) {
-+    ProcessDataReadiness().CompleteLoad(DataProvider::kAdblockFilterCatalog,
-+                                        *generation, accepted);
-+  }
- 
-   // Bundled lists change only with an application release.
- }
---- a/components/brave_shields/core/browser/ad_block_component_filters_provider.cc
-+++ b/components/brave_shields/core/browser/ad_block_component_filters_provider.cc
-@@ -6,6 +6,7 @@
- #include "brave/components/brave_shields/core/browser/ad_block_component_filters_provider.h"
- 
- #include <memory>
-+#include <optional>
- #include <string>
- #include <utility>
- 
-@@ -31,12 +32,14 @@
- 
- // static
- void AddDATBufferToFilterSet(uint8_t permission_mask,
--                             DATFileDataBuffer buffer,
-+                             std::optional<DATFileDataBuffer> buffer,
-                              const perfetto::Flow& flow,
-                              rust::Box<adblock::FilterSet>* filter_set) {
-   TRACE_EVENT("brave.adblock",
-               "AddDATBufferToFilterSet_AdBlockComponentFiltersProvider", flow);
--  (*filter_set)->add_filter_list_with_permissions(buffer, permission_mask);
-+  const bool read_ok = buffer.has_value();
-+  (*filter_set)->add_bundled_filter_list(
-+      std::move(buffer).value_or(DATFileDataBuffer()), permission_mask, read_ok);
- }
- 
- // static
-@@ -45,11 +48,12 @@
-         void(base::OnceCallback<void(rust::Box<adblock::FilterSet>*)>)> cb,
-     uint8_t permission_mask,
-     const perfetto::Flow& flow,
--    DATFileDataBuffer buffer) {
-+    std::optional<DATFileDataBuffer> buffer) {
-   TRACE_EVENT("brave.adblock",
-               "OnReadDATFileData_AdBlockComponentFiltersProvider", flow);
-   std::move(cb).Run(
--      base::BindOnce(&AddDATBufferToFilterSet, permission_mask, buffer, flow));
-+      base::BindOnce(&AddDATBufferToFilterSet, permission_mask,
-+                     std::move(buffer), flow));
- }
- 
- }  // namespace
-@@ -144,7 +148,7 @@
- 
-   base::ThreadPool::PostTaskAndReplyWithResult(
-       FROM_HERE, {base::MayBlock()},
--      base::BindOnce(&brave_component_updater::ReadDATFileData, list_file_path),
-+      base::BindOnce(&base::ReadFileToBytes, list_file_path),
-       base::BindOnce(&OnReadDATFileData, std::move(cb), permission_mask_,
-                      flow));
- }
 --- a/components/brave_shields/content/browser/BUILD.gn
 +++ b/components/brave_shields/content/browser/BUILD.gn
 @@ -4,6 +4,8 @@
@@ -317,67 +9,9 @@
    sources = [
      "ad_block_custom_filter_reset_util.cc",
      "ad_block_custom_filter_reset_util.h",
---- a/components/brave_shields/content/browser/ad_block_service.h
-+++ b/components/brave_shields/content/browser/ad_block_service.h
-@@ -28,6 +28,7 @@
- #include "base/task/sequenced_task_runner.h"
- #include "base/threading/sequence_bound.h"
- #include "base/values.h"
-+#include "brave/alloy/status/data_readiness.h"
- #include "brave/components/brave_shields/content/browser/ad_block_engine_wrapper.h"
- #include "brave/components/brave_shields/content/browser/ad_block_subscription_download_manager.h"
- #include "brave/components/brave_shields/content/browser/ad_block_subscription_service_manager.h"
-@@ -92,7 +93,8 @@
-         bool,
-         std::optional<DATFileDataBuffer>,
-         std::unique_ptr<rust::Box<adblock::FilterSet>>,
--        AdblockResourceStorageBox)>;
-+        AdblockResourceStorageBox,
-+        std::optional<adblock::BundledFilters>)>;
- 
-     SourceProviderObserver(
-         OnResourcesLoadedCallback on_resources_loaded,
-@@ -120,7 +122,9 @@
-     }
-     const std::string& snapshot_identity() const {return snapshot_identity_;}
- 
--    void OnDATFileRead(DATFileDataBuffer dat);
-+    void OnDATFileRead(
-+        DATFileDataBuffer dat,
-+        std::optional<adblock::BundledFilters> sources = std::nullopt);
- 
-    private:
-     void LoadResources(
-@@ -170,6 +174,7 @@
-       ProfileBackends backends);
-   bool Close(base::OnceClosure done);
-   bool IsClosed() const { return closed_; }
-+  alloy::status::DataReadiness& BundledFiltersReadiness();
-   base::CallbackListSubscription ObserveClose(base::RepeatingClosure callback) {
-     DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);CHECK(!closed_);
-     return closing_observers_.Add(std::move(callback));
-@@ -266,7 +271,8 @@
-       bool is_default_engine,
-       std::optional<DATFileDataBuffer> dat,
-       std::unique_ptr<rust::Box<adblock::FilterSet>> filter_set,
--      AdblockResourceStorageBox storage);
-+      AdblockResourceStorageBox storage,
-+      std::optional<adblock::BundledFilters> sources);
- 
-   void OnDATLoaded(bool is_default_engine, bool success);
-   void OnEngineLoaded(
-@@ -333,6 +339,8 @@
-   std::unique_ptr<AdBlockComponentServiceManager> component_service_manager_
-       GUARDED_BY_CONTEXT(sequence_checker_);
- 
-+  const std::unique_ptr<alloy::status::DataReadiness> profile_readiness_;
-+  alloy::status::BundledFilterReadiness bundled_filters_readiness_;
-   std::unique_ptr<SourceProviderObserver> default_service_observer_
-       GUARDED_BY_CONTEXT(sequence_checker_);
-   std::unique_ptr<SourceProviderObserver> additional_filters_service_observer_
 --- a/components/brave_shields/content/browser/ad_block_service.cc
 +++ b/components/brave_shields/content/browser/ad_block_service.cc
-@@ -129,11 +129,12 @@
+@@ -129,11 +129,12 @@ void AdBlockService::SourceProviderObserver::LoadResources(
  }
  
  void AdBlockService::SourceProviderObserver::OnDATFileRead(
@@ -392,7 +26,7 @@
    // Kick off resource loading separately — when resources arrive,
    // OnAllLoaded will call UseResources to update them.
    LoadResources(nullptr);
-@@ -153,7 +154,9 @@
+@@ -153,7 +154,9 @@ void AdBlockService::SourceProviderObserver::OnFilterSetCreated(
             std::optional<DATFileDataBuffer> dat) {
            if(!self||self->epoch_!=epoch||!epoch->current())return;
            if(dat){
@@ -403,7 +37,7 @@
            }else self->LoadResources(std::move(self->pending_filter_set_));
          },weak_factory_.GetWeakPtr(),epoch_));
      return;
-@@ -165,14 +168,23 @@
+@@ -165,14 +168,23 @@ void AdBlockService::SourceProviderObserver::OnResourcesLoaded(
      AdblockResourceStorageBox storage) {
    if(!epoch_->current())return;
    on_resources_loaded_.Run(engine_is_default_, std::nullopt, nullptr,
@@ -429,7 +63,7 @@
  }
  
  AdBlockComponentServiceManager* AdBlockService::component_service_manager() {
-@@ -231,8 +243,17 @@
+@@ -231,8 +243,17 @@ AdBlockService::AdBlockService(
        list_p3a_(local_state),
        engine_wrapper_(task_runner_,
                        std::make_unique<AdBlockEngine>(true),
@@ -448,7 +82,7 @@
    // Initializes adblock-rust's domain resolution implementation
    adblock::set_domain_resolver();
  
-@@ -418,7 +439,8 @@
+@@ -418,7 +439,8 @@ void AdBlockService::OnResourcesLoaded(
      bool is_default_engine,
      std::optional<DATFileDataBuffer> dat,
      std::unique_ptr<rust::Box<adblock::FilterSet>> filter_set,
@@ -458,7 +92,7 @@
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
    if(closed_)return;
    auto epoch=(is_default_engine ? default_service_observer_ : additional_filters_service_observer_)->epoch();
-@@ -434,13 +456,21 @@
+@@ -434,13 +456,21 @@ void AdBlockService::OnResourcesLoaded(
              std::move(resources),serialize,std::move(dat)),epoch);
        },is_default_engine,serialize,epoch,std::move(filter_set),std::move(storage),std::move(dat)),
        base::BindOnce([](base::WeakPtr<AdBlockService> self,std::shared_ptr<AdBlockLoadEpoch> epoch,
@@ -482,9 +116,377 @@
  }
  
  void AdBlockService::OnDATLoaded(bool is_default_engine, bool success) {
+--- a/components/brave_shields/content/browser/ad_block_service.h
++++ b/components/brave_shields/content/browser/ad_block_service.h
+@@ -28,6 +28,7 @@
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/threading/sequence_bound.h"
+ #include "base/values.h"
++#include "brave/alloy/status/data_readiness.h"
+ #include "brave/components/brave_shields/content/browser/ad_block_engine_wrapper.h"
+ #include "brave/components/brave_shields/content/browser/ad_block_subscription_download_manager.h"
+ #include "brave/components/brave_shields/content/browser/ad_block_subscription_service_manager.h"
+@@ -92,7 +93,8 @@ class AdBlockService {
+         bool,
+         std::optional<DATFileDataBuffer>,
+         std::unique_ptr<rust::Box<adblock::FilterSet>>,
+-        AdblockResourceStorageBox)>;
++        AdblockResourceStorageBox,
++        std::optional<adblock::BundledFilters>)>;
+ 
+     SourceProviderObserver(
+         OnResourcesLoadedCallback on_resources_loaded,
+@@ -120,7 +122,9 @@ class AdBlockService {
+     }
+     const std::string& snapshot_identity() const {return snapshot_identity_;}
+ 
+-    void OnDATFileRead(DATFileDataBuffer dat);
++    void OnDATFileRead(
++        DATFileDataBuffer dat,
++        std::optional<adblock::BundledFilters> sources = std::nullopt);
+ 
+    private:
+     void LoadResources(
+@@ -170,6 +174,7 @@ class AdBlockService {
+       ProfileBackends backends);
+   bool Close(base::OnceClosure done);
+   bool IsClosed() const { return closed_; }
++  alloy::status::DataReadiness& BundledFiltersReadiness();
+   base::CallbackListSubscription ObserveClose(base::RepeatingClosure callback) {
+     DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);CHECK(!closed_);
+     return closing_observers_.Add(std::move(callback));
+@@ -266,7 +271,8 @@ class AdBlockService {
+       bool is_default_engine,
+       std::optional<DATFileDataBuffer> dat,
+       std::unique_ptr<rust::Box<adblock::FilterSet>> filter_set,
+-      AdblockResourceStorageBox storage);
++      AdblockResourceStorageBox storage,
++      std::optional<adblock::BundledFilters> sources);
+ 
+   void OnDATLoaded(bool is_default_engine, bool success);
+   void OnEngineLoaded(
+@@ -333,6 +339,8 @@ class AdBlockService {
+   std::unique_ptr<AdBlockComponentServiceManager> component_service_manager_
+       GUARDED_BY_CONTEXT(sequence_checker_);
+ 
++  const std::unique_ptr<alloy::status::DataReadiness> profile_readiness_;
++  alloy::status::BundledFilterReadiness bundled_filters_readiness_;
+   std::unique_ptr<SourceProviderObserver> default_service_observer_
+       GUARDED_BY_CONTEXT(sequence_checker_);
+   std::unique_ptr<SourceProviderObserver> additional_filters_service_observer_
+--- a/components/brave_shields/core/browser/BUILD.gn
++++ b/components/brave_shields/core/browser/BUILD.gn
+@@ -43,6 +43,7 @@ static_library("browser") {
+   ]
+   deps = [
+     "//brave/alloy:data_paths",
++    "//brave/alloy/status:data_readiness",
+     "//base",
+     "//brave/components/brave_component_updater/browser",
+     "//brave/components/brave_shields/core/common",
+--- a/components/brave_shields/core/browser/ad_block_component_filters_provider.cc
++++ b/components/brave_shields/core/browser/ad_block_component_filters_provider.cc
+@@ -5,6 +5,7 @@
+ 
+ #include "brave/components/brave_shields/core/browser/ad_block_component_filters_provider.h"
+ 
++#include <optional>
+ #include <string>
+ #include <utility>
+ 
+@@ -30,12 +31,14 @@ void AddNothingToFilterSet(rust::Box<adblock::FilterSet>*) {}
+ 
+ // static
+ void AddDATBufferToFilterSet(uint8_t permission_mask,
+-                             DATFileDataBuffer buffer,
++                             std::optional<DATFileDataBuffer> buffer,
+                              const perfetto::Flow& flow,
+                              rust::Box<adblock::FilterSet>* filter_set) {
+   TRACE_EVENT("brave.adblock",
+               "AddDATBufferToFilterSet_AdBlockComponentFiltersProvider", flow);
+-  (*filter_set)->add_filter_list_with_permissions(buffer, permission_mask);
++  const bool read_ok = buffer.has_value();
++  (*filter_set)->add_bundled_filter_list(
++      std::move(buffer).value_or(DATFileDataBuffer()), permission_mask, read_ok);
+ }
+ 
+ // static
+@@ -44,11 +47,12 @@ void OnReadDATFileData(
+         void(base::OnceCallback<void(rust::Box<adblock::FilterSet>*)>)> cb,
+     uint8_t permission_mask,
+     const perfetto::Flow& flow,
+-    DATFileDataBuffer buffer) {
++    std::optional<DATFileDataBuffer> buffer) {
+   TRACE_EVENT("brave.adblock",
+               "OnReadDATFileData_AdBlockComponentFiltersProvider", flow);
+   std::move(cb).Run(
+-      base::BindOnce(&AddDATBufferToFilterSet, permission_mask, buffer, flow));
++      base::BindOnce(&AddDATBufferToFilterSet, permission_mask,
++                     std::move(buffer), flow));
+ }
+ 
+ }  // namespace
+@@ -143,7 +147,7 @@ void AdBlockComponentFiltersProvider::LoadFilterSet(
+ 
+   base::ThreadPool::PostTaskAndReplyWithResult(
+       FROM_HERE, {base::MayBlock()},
+-      base::BindOnce(&brave_component_updater::ReadDATFileData, list_file_path),
++      base::BindOnce(&base::ReadFileToBytes, list_file_path),
+       base::BindOnce(&OnReadDATFileData, std::move(cb), permission_mask_,
+                      flow));
+ }
+--- a/components/brave_shields/core/browser/ad_block_component_service_manager.cc
++++ b/components/brave_shields/core/browser/ad_block_component_service_manager.cc
+@@ -23,6 +23,7 @@
+ #include "base/sequence_checker.h"
+ #include "base/time/time.h"
+ #include "base/values.h"
++#include "brave/alloy/status/data_readiness.h"
+ #include "brave/components/brave_component_updater/browser/brave_on_demand_updater.h"
+ #include "brave/components/brave_shields/core/browser/ad_block_component_filters_provider.h"
+ #include "brave/components/brave_shields/core/browser/ad_block_filters_provider.h"
+@@ -534,7 +535,16 @@ base::ListValue AdBlockComponentServiceManager::GetRegionalLists() {
+ void AdBlockComponentServiceManager::OnFilterListCatalogLoaded(
+     const std::string& catalog_json) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+-  SetFilterListCatalog(FilterListCatalogFromJSON(catalog_json));
++  using alloy::status::DataProvider;
++  using alloy::status::ProcessDataReadiness;
++  const auto generation =
++      ProcessDataReadiness().BeginLoad(DataProvider::kAdblockFilterCatalog);
++  bool accepted = false;
++  SetFilterListCatalog(FilterListCatalogFromJSON(catalog_json, &accepted));
++  if (generation) {
++    ProcessDataReadiness().CompleteLoad(DataProvider::kAdblockFilterCatalog,
++                                        *generation, accepted);
++  }
+ 
+   // Bundled lists change only with an application release.
+ }
+--- a/components/brave_shields/core/browser/ad_block_default_resource_provider.cc
++++ b/components/brave_shields/core/browser/ad_block_default_resource_provider.cc
+@@ -5,11 +5,13 @@
+ 
+ #include "brave/components/brave_shields/core/browser/ad_block_default_resource_provider.h"
+ 
++#include <optional>
+ #include <string>
+ #include <utility>
+ 
+ #include "base/files/file_path.h"
+ #include "base/task/thread_pool.h"
++#include "brave/alloy/status/data_readiness.h"
+ #include "brave/components/brave_component_updater/browser/dat_file_util.h"
+ #include "brave/components/brave_shields/core/browser/ad_block_component_installer.h"
+ 
+@@ -55,6 +57,11 @@ void AdBlockDefaultResourceProvider::OnComponentReady(
+     return;
+   }
+ 
++  using alloy::status::DataProvider;
++  using alloy::status::ProcessDataReadiness;
++  const auto generation =
++      ProcessDataReadiness().BeginLoad(DataProvider::kAdblockDefaultResources);
++
+   // Load the resources (as ResourceStorage)
+   base::ThreadPool::PostTaskAndReplyWithResult(
+       FROM_HERE, {base::MayBlock()},
+@@ -62,14 +69,21 @@ void AdBlockDefaultResourceProvider::OnComponentReady(
+                      resources_path),
+       base::BindOnce(
+           [](base::WeakPtr<AdBlockDefaultResourceProvider> provider,
++             std::optional<uint64_t> generation,
+              const std::string& resources_json) {
+             if (!provider) {
+               return;
+             }
+-            auto storage = adblock::new_resource_storage(resources_json);
++            bool parsed = false;
++            auto storage = adblock::new_resource_storage_with_status(
++                resources_json, parsed);
++            if (generation) {
++              ProcessDataReadiness().CompleteLoad(
++                  DataProvider::kAdblockDefaultResources, *generation, parsed);
++            }
+             provider->NotifyResourcesLoaded(std::move(storage));
+           },
+-          weak_factory_.GetWeakPtr()));
++          weak_factory_.GetWeakPtr(), generation));
+ }
+ 
+ void AdBlockDefaultResourceProvider::LoadResources(
+--- a/components/brave_shields/core/browser/filter_list_catalog_entry.cc
++++ b/components/brave_shields/core/browser/filter_list_catalog_entry.cc
+@@ -193,7 +193,11 @@ FindAdBlockFilterListsByLocale(
+ }
+ 
+ std::vector<FilterListCatalogEntry> FilterListCatalogFromJSON(
+-    const std::string& catalog_json) {
++    const std::string& catalog_json,
++    bool* accepted) {
++  if (accepted) {
++    *accepted = false;
++  }
+   std::vector<FilterListCatalogEntry> catalog =
+       std::vector<FilterListCatalogEntry>();
+ 
+@@ -204,16 +208,21 @@ std::vector<FilterListCatalogEntry> FilterListCatalogFromJSON(
+     return catalog;
+   }
+ 
++  bool all_entries_accepted = true;
+   base::JSONValueConverter<FilterListCatalogEntry> converter;
+ 
+   for (const auto& item : *parsed_json) {
+     FilterListCatalogEntry entry;
+     if (!converter.Convert(item, &entry) || !entry.public_key_sha256) {
++      all_entries_accepted = false;
+       continue;
+     }
+     catalog.push_back(entry);
+   }
+ 
++  if (accepted) {
++    *accepted = all_entries_accepted;
++  }
+   return catalog;
+ }
+ 
+--- a/components/brave_shields/core/browser/filter_list_catalog_entry.h
++++ b/components/brave_shields/core/browser/filter_list_catalog_entry.h
+@@ -79,7 +79,8 @@ FindAdBlockFilterListsByLocale(
+     const std::string& locale);
+ 
+ std::vector<FilterListCatalogEntry> FilterListCatalogFromJSON(
+-    const std::string& catalog_json);
++    const std::string& catalog_json,
++    bool* accepted = nullptr);
+ 
+ }  // namespace brave_shields
+ 
+--- a/components/brave_shields/core/common/adblock/rs/src/filter_set.rs
++++ b/components/brave_shields/core/common/adblock/rs/src/filter_set.rs
+@@ -6,10 +6,10 @@
+ use adblock::{lists::ParseOptions, resources::PermissionMask, FilterSet as InnerFilterSet};
+ use cxx::CxxVector;
+ 
+-use crate::ffi::{AddFilterListResult, AddedFiltersRecord};
++use crate::ffi::{AddFilterListResult, AddedFiltersRecord, BundledFilters, ResultKind};
+ use crate::result::InternalError;
+ 
+-pub struct FilterSet(pub(crate) InnerFilterSet, Vec<u8>);
++pub struct FilterSet(pub(crate) InnerFilterSet, Vec<u8>, BundledFilters);
+ 
+ impl Default for Box<FilterSet> {
+     fn default() -> Self {
+@@ -18,8 +18,11 @@ impl Default for Box<FilterSet> {
+ }
+ 
+ pub fn new_filter_set(debug: bool) -> Box<FilterSet> {
+-    Box::new(FilterSet(InnerFilterSet::new(debug),
+-        crate::ffi::hash_filter_source(&[], &[u8::from(debug)], 0)))
++    Box::new(FilterSet(
++        InnerFilterSet::new(debug),
++        crate::ffi::hash_filter_source(&[], &[u8::from(debug)], 0),
++        BundledFilters::Absent,
++    ))
+ }
+ 
+ impl FilterSet {
+@@ -27,6 +30,29 @@ impl FilterSet {
+         &self.1
+     }
+ 
++    pub fn add_bundled_filter_list(
++        &mut self,
++        rules: &CxxVector<u8>,
++        permission_mask: u8,
++        read_ok: bool,
++    ) {
++        // Keep the existing rule and source-identity inputs, but distinguish
++        // an unreadable file from a readable file containing zero rules.
++        let parsed = self.add_filter_list_with_permissions(rules, permission_mask);
++        self.2 = if read_ok
++            && parsed.result_kind == ResultKind::Success
++            && self.2 != BundledFilters::Rejected
++        {
++            BundledFilters::Accepted
++        } else {
++            BundledFilters::Rejected
++        };
++    }
++
++    pub fn bundled_filters(&self) -> BundledFilters {
++        self.2
++    }
++
+     pub fn add_filter_list(&mut self, rules: &CxxVector<u8>) -> AddFilterListResult {
+         self.add_filter_list_with_permissions(rules, 0)
+     }
+--- a/components/brave_shields/core/common/adblock/rs/src/lib.rs
++++ b/components/brave_shields/core/common/adblock/rs/src/lib.rs
+@@ -19,6 +19,13 @@ use resource_storage::*;
+ #[allow(unsafe_op_in_unsafe_fn)]
+ #[cxx::bridge(namespace = adblock)]
+ mod ffi {
++    #[derive(Clone, Copy, PartialEq, Eq)]
++    enum BundledFilters {
++        Absent,
++        Accepted,
++        Rejected,
++    }
++
+     extern "Rust" {
+         type FilterSet;
+         fn new_filter_set(debug: bool) -> Box<FilterSet>;
+@@ -29,10 +36,21 @@ mod ffi {
+             rules: &CxxVector<u8>,
+             permission_mask: u8,
+         ) -> AddFilterListResult;
++        fn add_bundled_filter_list(
++            &mut self,
++            rules: &CxxVector<u8>,
++            permission_mask: u8,
++            read_ok: bool,
++        );
++        fn bundled_filters(&self) -> BundledFilters;
+     }
+     extern "Rust" {
+         type BraveCoreResourceStorage;
+         fn new_resource_storage(resources_json: &CxxString) -> Box<BraveCoreResourceStorage>;
++        fn new_resource_storage_with_status(
++            resources_json: &CxxString,
++            parsed: &mut bool,
++        ) -> Box<BraveCoreResourceStorage>;
+         fn new_empty_resource_storage() -> Box<BraveCoreResourceStorage>;
+         fn clone_resource_storage(
+             storage: &BraveCoreResourceStorage,
+--- a/components/brave_shields/core/common/adblock/rs/src/resource_storage.rs
++++ b/components/brave_shields/core/common/adblock/rs/src/resource_storage.rs
+@@ -21,9 +21,17 @@ impl ResourceStorageBackend for BraveCoreResourceStorage {
+ 
+ /// Creates a new ResourceStorage from JSON string.
+ pub fn new_resource_storage(resources_json: &CxxString) -> Box<BraveCoreResourceStorage> {
+-    let resources = serde_json::from_str::<Vec<Resource>>(resources_json.to_str().unwrap_or("[]"))
+-        .unwrap_or_default();
+-    let in_memory_storage = InMemoryResourceStorage::from_resources(resources);
++    let mut parsed = false;
++    new_resource_storage_with_status(resources_json, &mut parsed)
++}
++
++pub fn new_resource_storage_with_status(
++    resources_json: &CxxString,
++    parsed: &mut bool,
++) -> Box<BraveCoreResourceStorage> {
++    let resources = serde_json::from_slice::<Vec<Resource>>(resources_json.as_bytes());
++    *parsed = resources.is_ok();
++    let in_memory_storage = InMemoryResourceStorage::from_resources(resources.unwrap_or_default());
+     let shared_storage = Arc::new(in_memory_storage);
+     Box::new(BraveCoreResourceStorage { shared_storage })
+ }
 --- a/components/query_filter/browser/BUILD.gn
 +++ b/components/query_filter/browser/BUILD.gn
-@@ -23,6 +23,7 @@
+@@ -23,6 +23,7 @@ static_library("browser") {
  
    deps = [
      "//brave/alloy:data_paths",
@@ -502,7 +504,7 @@
  #include <vector>
  
  #include "base/check_is_test.h"
-@@ -18,6 +19,7 @@
+@@ -17,6 +18,7 @@
  #include "base/logging.h"
  #include "base/task/thread_pool.h"
  #include "brave/alloy/bundled_data.h"
@@ -510,7 +512,7 @@
  #include "components/version_info/version_info.h"
  #include "brave/components/query_filter/browser/query_filter_data.h"
  #include "brave/components/query_filter/common/constants.h"
-@@ -48,21 +50,22 @@
+@@ -46,21 +48,22 @@ std::string ReadQueryFilterFile(const base::FilePath& path) {
  
  // Reads the |json_data| and updates the component version iff the current rules
  // were updated.
@@ -536,7 +538,7 @@
  }
  
  }  // namespace
-@@ -107,6 +110,10 @@
+@@ -105,6 +108,10 @@ void QueryFilterComponentInstallerPolicy::ComponentReady(
    VLOG(1) << "Component ready, version " << version.GetString() << " in "
            << install_dir.value();
  
@@ -547,7 +549,7 @@
    base::ThreadPool::PostTaskAndReplyWithResult(
        FROM_HERE,
        {base::MayBlock(), base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN,
-@@ -115,8 +122,22 @@
+@@ -113,8 +120,22 @@ void QueryFilterComponentInstallerPolicy::ComponentReady(
            &ReadQueryFilterFile,
            install_dir.AppendASCII(query_filter::kQueryFilterJsonFile)),
        base::BindOnce(
@@ -572,7 +574,7 @@
  
              if (g_on_file_loaded_callback_for_testing_) {
                CHECK_IS_TEST();
-@@ -125,7 +146,7 @@
+@@ -123,7 +144,7 @@ void QueryFilterComponentInstallerPolicy::ComponentReady(
                g_on_file_loaded_callback_for_testing_ = nullptr;
              }
            },

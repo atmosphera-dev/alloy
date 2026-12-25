@@ -1,0 +1,91 @@
+diff --git a/chrome/browser/net/BUILD.gn b/chrome/browser/net/BUILD.gn
+--- a/chrome/browser/net/BUILD.gn
++++ b/chrome/browser/net/BUILD.gn
+@@ -148,11 +148,6 @@ source_set("net") {
+     public += [ "chrome_mojo_proxy_resolver_mac.h" ]
+   }
+ 
+-  if (is_linux && use_dbus) {
+-    public += [ "chrome_mojo_proxy_resolver_linux.h" ]
+-    public_deps += [ "//components/dbus" ]
+-  }
+-
+   if (use_nss_certs) {
+     public += [
+       "nss_service.h",
+@@ -322,11 +317,6 @@ source_set("impl") {
+     sources += [ "chrome_mojo_proxy_resolver_mac.cc" ]
+   }
+ 
+-  if (is_linux && use_dbus) {
+-    sources += [ "chrome_mojo_proxy_resolver_linux.cc" ]
+-    deps += [ "//dbus" ]
+-  }
+-
+   if (chrome_root_store_cert_management_ui) {
+     sources += [ "server_certificate_database_service_factory.cc" ]
+   }
+@@ -509,15 +499,6 @@ source_set("unit_tests") {
+       sources += [ "disk_cache_dir_policy_handler_unittest.cc" ]
+     }
+   }
+-  if (is_linux && use_dbus) {
+-    sources += [ "chrome_mojo_proxy_resolver_linux_unittest.cc" ]
+-    deps += [
+-      "//components/dbus",
+-      "//dbus",
+-      "//dbus:test_support",
+-      "//services/proxy_resolver/public/mojom",
+-    ]
+-  }
+   if (is_chromeos) {
+     sources += [
+       "network_annotation_monitor_unittest.cc",
+diff --git a/chrome/browser/net/system_network_context_manager.cc b/chrome/browser/net/system_network_context_manager.cc
+--- a/chrome/browser/net/system_network_context_manager.cc
++++ b/chrome/browser/net/system_network_context_manager.cc
+@@ -114,8 +114,6 @@
+ #include "chrome/browser/net/chrome_mojo_proxy_resolver_win.h"
+ #elif BUILDFLAG(IS_MAC)
+ #include "chrome/browser/net/chrome_mojo_proxy_resolver_mac.h"
+-#elif BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
+-#include "chrome/browser/net/chrome_mojo_proxy_resolver_linux.h"
+ #endif
+ 
+ #if BUILDFLAG(ENABLE_REQUEST_HEADER_INTEGRITY)
+@@ -1088,8 +1086,9 @@ void SystemNetworkContextManager::ConfigureDefaultNetworkContextParams(
+     }
+   }
+ 
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || \
+-    (BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS))
++  // Not on Linux: the desktop portal is another process and would be told the URL
++  // of every request. Its resolver is not built.
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC)
+   if (command_line.HasSwitch(switches::kUseSystemProxyResolver)) {
+ #if BUILDFLAG(IS_WIN)
+     network_context_params->system_proxy_resolver =
+@@ -1097,9 +1096,6 @@ void SystemNetworkContextManager::ConfigureDefaultNetworkContextParams(
+ #elif BUILDFLAG(IS_MAC)
+     network_context_params->system_proxy_resolver =
+         ChromeMojoProxyResolverMac::CreateWithSelfOwnedReceiver();
+-#else  // BUILDFLAG(IS_LINUX) && BUILDFLAG(USE_DBUS)
+-    network_context_params->system_proxy_resolver =
+-        ChromeMojoProxyResolverLinux::CreateWithSelfOwnedReceiver();
+ #endif
+   }
+ #endif
+diff --git a/net/base/network_change_notifier_linux.cc b/net/base/network_change_notifier_linux.cc
+--- a/net/base/network_change_notifier_linux.cc
++++ b/net/base/network_change_notifier_linux.cc
+@@ -170,7 +170,9 @@ NetworkChangeNotifierLinux::NetworkChangeNotifierLinux(
+                        // posted before the deleter can post.
+                        base::Unretained(blocking_thread_objects_.get())));
+   }
+-  if (initialize_blocking_thread_objects || bus) {
++  // Only with a test bus: Alloy does not ask the desktop portal, another process,
++  // about the network.
++  if (bus) {
+     portal_monitor_ = PortalMonitor::Create(
+         bus, base::BindRepeating(
+                  &NetworkChangeNotifierLinux::OnPortalConnectionCostChanged,

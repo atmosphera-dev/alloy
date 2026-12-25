@@ -17,6 +17,7 @@
 #include "chrome/browser/autofill/personal_data_manager_factory.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+#include "chrome/browser/extensions/api/preference/preference_api.h"
 #include "chrome/browser/favicon/favicon_service_factory.h"
 #include "chrome/browser/favicon/favicon_utils.h"
 #include "chrome/browser/history/history_service_factory.h"
@@ -216,6 +217,10 @@ TEST_F(StatelessNativeProfileCreationTest,
     EXPECT_NE(child->GetHomePage(), parent_home);
     EXPECT_FALSE(child->IsChild());
     child->Init();
+    {
+      // Follows this context's own preferences, never those of its parent.
+      extensions::PreferenceEventRouter preference_events(child.get());
+    }
     (void)autofill::AutofillClientProviderFactory::GetForProfile(child.get());
     ASSERT_NE(child->GetExtensionSpecialStoragePolicy(), nullptr);
     EXPECT_NE(child->GetExtensionSpecialStoragePolicy(), parent_storage_policy);

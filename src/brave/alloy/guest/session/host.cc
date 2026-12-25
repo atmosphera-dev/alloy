@@ -538,7 +538,7 @@ class NativeView final : public CefClient,
     // Use the existing CEF main-frame handoff. The token follows this native
     // request, even if CEF or beforeunload defers it; it never follows a URL.
     content::OpenURLParams params(
-        url, content::Referrer(), ::WindowOpenDisposition::CURRENT_TAB,
+        url, content::Referrer(), ::WindowOpenDisposition::kCurrentTab,
         static_cast<ui::PageTransition>(ui::PAGE_TRANSITION_TYPED |
                                         ui::PAGE_TRANSITION_FROM_ADDRESS_BAR),
         /*is_renderer_initiated=*/false);

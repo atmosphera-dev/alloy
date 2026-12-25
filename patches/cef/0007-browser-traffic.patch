@@ -1,7 +1,7 @@
 diff --git a/libcef/browser/alloy/alloy_browser_host_impl.cc b/libcef/browser/alloy/alloy_browser_host_impl.cc
 --- a/libcef/browser/alloy/alloy_browser_host_impl.cc
 +++ b/libcef/browser/alloy/alloy_browser_host_impl.cc
-@@ -34,6 +34,7 @@
+@@ -34,9 +34,11 @@
  #include "cef/libcef/common/values_impl.h"
  #include "chrome/browser/file_select_helper.h"
  #include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
@@ -9,11 +9,17 @@ diff --git a/libcef/browser/alloy/alloy_browser_host_impl.cc b/libcef/browser/al
  #include "chrome/common/webui_url_constants.h"
  #include "components/input/native_web_keyboard_event.h"
  #include "components/printing/browser/print_composite_client.h"
-@@ -193,6 +194,7 @@
++#include "components/tabs/public/tab_interface.h"
+ #include "components/zoom/page_zoom.h"
+ #include "content/browser/gpu/compositor_util.h"
+ #include "content/public/browser/desktop_media_id.h"
+@@ -193,6 +195,9 @@ CefRefPtr<AlloyBrowserHostImpl> AlloyBrowserHostImpl::CreateInternal(
        settings, client, web_contents, browser_info, opener, request_context,
        std::move(platform_delegate));
    browser->InitializeBrowser();
-+  SearchEngineTabHelper::CreateForWebContents(web_contents);
++  // The shared TabFeatures attach the owner of OpenSearch requests.
++  DCHECK(SearchEngineTabHelper::From(
++      tabs::TabInterface::MaybeGetFromContents(web_contents)));
  
    if (!browser->CreateHostWindow()) {
      return nullptr;

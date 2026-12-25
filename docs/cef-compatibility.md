@@ -146,7 +146,7 @@ settings](guard-api.md) for Alloy's app-owned networking and policy APIs.
 | 103 | `LOG` | Runtime-curtailed | Wrapper macro remains; normal product log sinks are disabled. Fatal handling remains. |
 | 104 | `TRACE_EVENT*` | Retained with Alloy qualification | Instrumentation remains; it does not restore product trace-file output. |
 | 105 | `CefCommandLine::AppendSwitchWithValue("log-net-log", ...)` | Runtime-curtailed | Product NetLog recording is disabled whether set through the API, startup callback, or argv. |
-| 106 | `CefApp::OnBeforeCommandLineProcessing` | Retained with Alloy qualification | Startup customization remains, including `alloy-data-dir`; switches cannot revive removed services or product recording. |
+| 106 | `CefApp::OnBeforeCommandLineProcessing` | Retained with Alloy qualification | Startup customization remains, including `alloy-data-dir`; switches cannot revive removed services or product recording. The callback sees Brave's and CEF's default switches and has the last word over them. Since Chromium 158, Chromium's own startup checks run after it, so `disable-web-security` needs a non-default `user-data-dir`, also when an app adds it here. |
 | 107 | `CefSettings.javascript_flags` | Retained with Alloy qualification | Supported V8 flags remain; they do not widen network admission or override product diagnostics policy. |
 
 ## Browser creation, Views, popups, and policy UI
@@ -179,3 +179,17 @@ settings](guard-api.md) for Alloy's app-owned networking and policy APIs.
 | 131 | `CefBrowserProcessHandler::GetDefaultRequestContextHandler` | Removed | Supply a handler when explicitly creating the request context. |
 | 132 | `CefSettings.chrome_policy_id` | Retained with Alloy qualification | Local platform policy remains separate from unsupported cloud management transport. |
 | 133 | `CefDisplayHandler::OnContentsBoundsChange` | Retained with Alloy qualification | Handle bounds in the embedder or OSR integration; no Chrome Views default placement. |
+
+## Added in Chromium 158
+
+These rows are not part of the 133 surveyed exceptions. They describe API that
+CEF added after the survey.
+
+| # | API | Disposition | Alloy behavior or replacement |
+|---|---|---|---|
+| 134 | `CefBrowserHost::SendMouseEvent` | Retained with Alloy qualification | Replaces the deprecated mouse calls. Counts as user activity for [auto-lock](profile-auto-lock.md), except a leave event. |
+| 135 | `CefBrowserHost::SendWheelEvent` | Retained with Alloy qualification | Counts as user activity for auto-lock. |
+| 136 | `CefBrowserHost::SendKeyboardEvent` | Retained with Alloy qualification | Counts as user activity for auto-lock. |
+| 137 | `CefBrowserHost::SendGestureEvent` | Retained with Alloy qualification | Counts as user activity for auto-lock. |
+| 138 | `CefInputHandler`, `CefClient::GetInputHandler` | Retained with Alloy qualification | Regular browsers only. [Guest views](guest-mode.md) are not `CefBrowser` objects and have none of the calls in this table; they keep their own input API. |
+| 139 | `CefWindowDelegate::OnKeyboardEvent`, `CefTextfieldDelegate::OnKeyboardEvent` | Retained | Replace the deprecated `OnKeyEvent` forms in supported Views windows. |

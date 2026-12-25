@@ -1,114 +1,22 @@
-diff --git a/chrome/browser/sync/sync_service_factory.cc b/chrome/browser/sync/sync_service_factory.cc
---- a/chrome/browser/sync/sync_service_factory.cc
-+++ b/chrome/browser/sync/sync_service_factory.cc
-@@ -544,12 +544,8 @@
+diff --git a/chrome/browser/autofill/autofill_ai_model_cache_factory.cc b/chrome/browser/autofill/autofill_ai_model_cache_factory.cc
+--- a/chrome/browser/autofill/autofill_ai_model_cache_factory.cc
++++ b/chrome/browser/autofill/autofill_ai_model_cache_factory.cc
+@@ -31,9 +31,8 @@ AutofillAiModelCacheFactory* AutofillAiModelCacheFactory::GetInstance() {
  }
  
- SyncServiceFactory::SyncServiceFactory()
+ AutofillAiModelCacheFactory::AutofillAiModelCacheFactory()
 -    : ProfileKeyedServiceFactory(
--          "SyncService",
--          ProfileSelections::Builder()
--              .WithRegular(ProfileSelection::kOriginalOnly)
--              .WithAshInternals(ProfileSelection::kNone)
--              .Build()) {
-+    : ProfileKeyedServiceFactory("SyncService",
+-          "AutofillAiModelCache",
+-          ProfileSelections::BuildRedirectedInIncognito()) {
++    : ProfileKeyedServiceFactory("AutofillAiModelCache",
 +                                 ProfileSelections::BuildNoProfilesSelected()) {
-   // The SyncServiceImpl depends on various KeyedServices being around
-   // when it is shut down.  Specify those dependencies here to build the proper
-   // destruction order. Note that some of the dependencies are listed here but
-diff --git a/chrome/browser/enterprise/client_certificates/certificate_store_factory.cc b/chrome/browser/enterprise/client_certificates/certificate_store_factory.cc
---- a/chrome/browser/enterprise/client_certificates/certificate_store_factory.cc
-+++ b/chrome/browser/enterprise/client_certificates/certificate_store_factory.cc
-@@ -38,7 +38,7 @@
- 
- CertificateStoreFactory::CertificateStoreFactory()
-     : ProfileKeyedServiceFactory("CertificateStore",
--                                 ProfileSelections::BuildForRegularProfile()) {
-+                                 ProfileSelections::BuildNoProfilesSelected()) {
- #if BUILDFLAG(IS_CHROMEOS)
-   DependsOn(kcer::KcerFactoryAsh::GetInstance());
- #endif  // BUILDFLAG(IS_CHROMEOS)
-diff --git a/chrome/browser/enterprise/client_certificates/certificate_provisioning_service_factory.cc b/chrome/browser/enterprise/client_certificates/certificate_provisioning_service_factory.cc
---- a/chrome/browser/enterprise/client_certificates/certificate_provisioning_service_factory.cc
-+++ b/chrome/browser/enterprise/client_certificates/certificate_provisioning_service_factory.cc
-@@ -58,7 +58,7 @@
- 
- CertificateProvisioningServiceFactory::CertificateProvisioningServiceFactory()
-     : ProfileKeyedServiceFactory("CertificateProvisioningService",
--                                 ProfileSelections::BuildForRegularProfile()) {
-+                                 ProfileSelections::BuildNoProfilesSelected()) {
-   DependsOn(CertificateStoreFactory::GetInstance());
-   DependsOn(enterprise::ProfileIdServiceFactory::GetInstance());
- }
-diff --git a/chrome/browser/gcm/gcm_profile_service_factory.cc b/chrome/browser/gcm/gcm_profile_service_factory.cc
---- a/chrome/browser/gcm/gcm_profile_service_factory.cc
-+++ b/chrome/browser/gcm/gcm_profile_service_factory.cc
-@@ -137,15 +137,8 @@
+   DependsOn(HistoryServiceFactory::GetInstance());
  }
  
- GCMProfileServiceFactory::GCMProfileServiceFactory()
--    : ProfileKeyedServiceFactory(
--          "GCMProfileService",
--          ProfileSelections::Builder()
--              .WithRegular(ProfileSelection::kOwnInstance)
--              .WithGuest(ProfileSelection::kOwnInstance)
--              // TODO(crbug.com/41488885): Check if this service is needed for
--              // Ash Internals.
--              .WithAshInternals(ProfileSelection::kOwnInstance)
--              .Build()) {
-+    : ProfileKeyedServiceFactory("GCMProfileService",
-+                                 ProfileSelections::BuildNoProfilesSelected()) {
-   DependsOn(IdentityManagerFactory::GetInstance());
- }
- 
-diff --git a/chrome/browser/gcm/instance_id/instance_id_profile_service_factory.cc b/chrome/browser/gcm/instance_id/instance_id_profile_service_factory.cc
---- a/chrome/browser/gcm/instance_id/instance_id_profile_service_factory.cc
-+++ b/chrome/browser/gcm/instance_id/instance_id_profile_service_factory.cc
-@@ -46,15 +46,8 @@
- }
- 
- InstanceIDProfileServiceFactory::InstanceIDProfileServiceFactory()
--    : ProfileKeyedServiceFactory(
--          "InstanceIDProfileService",
--          ProfileSelections::Builder()
--              .WithRegular(ProfileSelection::kOwnInstance)
--              .WithGuest(ProfileSelection::kOwnInstance)
--              // TODO(crbug.com/41488885): Check if this service is needed for
--              // Ash Internals.
--              .WithAshInternals(ProfileSelection::kOwnInstance)
--              .Build()) {
-+    : ProfileKeyedServiceFactory("InstanceIDProfileService",
-+                                 ProfileSelections::BuildNoProfilesSelected()) {
-   // GCM is needed for device ID.
-   DependsOn(gcm::GCMProfileServiceFactory::GetInstance());
- }
-diff --git a/chrome/browser/push_messaging/push_messaging_service_factory.cc b/chrome/browser/push_messaging/push_messaging_service_factory.cc
---- a/chrome/browser/push_messaging/push_messaging_service_factory.cc
-+++ b/chrome/browser/push_messaging/push_messaging_service_factory.cc
-@@ -44,17 +44,8 @@
- }
- 
- PushMessagingServiceFactory::PushMessagingServiceFactory()
--    : ProfileKeyedServiceFactory(
--          "PushMessagingProfileService",
--          ProfileSelections::Builder()
--              .WithRegular(ProfileSelection::kOwnInstance)
--              // TODO(crbug.com/40257657): Check if this service is needed in
--              // Guest mode.
--              .WithGuest(ProfileSelection::kOwnInstance)
--              // TODO(crbug.com/41488885): Check if this service is needed for
--              // Ash Internals.
--              .WithAshInternals(ProfileSelection::kOwnInstance)
--              .Build()) {
-+    : ProfileKeyedServiceFactory("PushMessagingProfileService",
-+                                 ProfileSelections::BuildNoProfilesSelected()) {
-   DependsOn(gcm::GCMProfileServiceFactory::GetInstance());
-   DependsOn(instance_id::InstanceIDProfileServiceFactory::GetInstance());
-   DependsOn(HostContentSettingsMapFactory::GetInstance());
 diff --git a/chrome/browser/commerce/shopping_service_factory.cc b/chrome/browser/commerce/shopping_service_factory.cc
 --- a/chrome/browser/commerce/shopping_service_factory.cc
 +++ b/chrome/browser/commerce/shopping_service_factory.cc
-@@ -55,17 +55,8 @@
+@@ -55,17 +55,8 @@ ShoppingService* ShoppingServiceFactory::GetForBrowserContextIfExists(
  }
  
  ShoppingServiceFactory::ShoppingServiceFactory()
@@ -128,186 +36,60 @@ diff --git a/chrome/browser/commerce/shopping_service_factory.cc b/chrome/browse
    DependsOn(BookmarkModelFactory::GetInstance());
    DependsOn(IdentityManagerFactory::GetInstance());
    DependsOn(OptimizationGuideKeyedServiceFactory::GetInstance());
-diff --git a/chrome/browser/safe_browsing/notification_telemetry/notification_telemetry_service_factory.cc b/chrome/browser/safe_browsing/notification_telemetry/notification_telemetry_service_factory.cc
---- a/chrome/browser/safe_browsing/notification_telemetry/notification_telemetry_service_factory.cc
-+++ b/chrome/browser/safe_browsing/notification_telemetry/notification_telemetry_service_factory.cc
-@@ -32,11 +32,8 @@
- }
- 
- NotificationTelemetryServiceFactory::NotificationTelemetryServiceFactory()
--    : ProfileKeyedServiceFactory(
--          "NotificationTelemetryService",
--          ProfileSelections::Builder()
--              .WithRegular(ProfileSelection::kOriginalOnly)
--              .Build()) {
-+    : ProfileKeyedServiceFactory("NotificationTelemetryService",
-+                                 ProfileSelections::BuildNoProfilesSelected()) {
-   DependsOn(PushMessagingServiceFactory::GetInstance());
- }
- 
-diff --git a/chrome/browser/invalidation/profile_invalidation_provider_factory.cc b/chrome/browser/invalidation/profile_invalidation_provider_factory.cc
---- a/chrome/browser/invalidation/profile_invalidation_provider_factory.cc
-+++ b/chrome/browser/invalidation/profile_invalidation_provider_factory.cc
-@@ -71,17 +71,8 @@
- }
- 
- ProfileInvalidationProviderFactory::ProfileInvalidationProviderFactory()
--    : ProfileKeyedServiceFactory(
--          "InvalidationService",
--          ProfileSelections::Builder()
--              .WithRegular(ProfileSelection::kOriginalOnly)
--              // TODO(crbug.com/40257657): Check if this service is needed in
--              // Guest mode.
--              .WithGuest(ProfileSelection::kOriginalOnly)
--              // TODO(crbug.com/41488885): Check if this service is needed for
--              // Ash Internals.
--              .WithAshInternals(ProfileSelection::kOriginalOnly)
--              .Build()) {
-+    : ProfileKeyedServiceFactory("InvalidationService",
-+                                 ProfileSelections::BuildNoProfilesSelected()) {
-   DependsOn(gcm::GCMProfileServiceFactory::GetInstance());
-   DependsOn(instance_id::InstanceIDProfileServiceFactory::GetInstance());
- }
-diff --git a/chrome/browser/autofill/autofill_ai_model_cache_factory.cc b/chrome/browser/autofill/autofill_ai_model_cache_factory.cc
---- a/chrome/browser/autofill/autofill_ai_model_cache_factory.cc
-+++ b/chrome/browser/autofill/autofill_ai_model_cache_factory.cc
-@@ -31,9 +31,8 @@
- }
- 
- AutofillAiModelCacheFactory::AutofillAiModelCacheFactory()
--    : ProfileKeyedServiceFactory(
--          "AutofillAiModelCache",
--          ProfileSelections::BuildRedirectedInIncognito()) {
-+    : ProfileKeyedServiceFactory("AutofillAiModelCache",
-+                                 ProfileSelections::BuildNoProfilesSelected()) {
-   DependsOn(HistoryServiceFactory::GetInstance());
- }
- 
-diff --git a/chrome/browser/persisted_state_db/session_proto_db_factory.h b/chrome/browser/persisted_state_db/session_proto_db_factory.h
---- a/chrome/browser/persisted_state_db/session_proto_db_factory.h
-+++ b/chrome/browser/persisted_state_db/session_proto_db_factory.h
-@@ -103,17 +103,9 @@
- 
- template <typename T>
- SessionProtoDBFactory<T>::SessionProtoDBFactory()
--    : ProfileKeyedServiceFactory(
--          "SessionProtoDBFactory",
--          ProfileSelections::Builder()
--              .WithRegular(ProfileSelection::kOriginalOnly)
--              // TODO(crbug.com/40257657): Check if this service is needed in
--              // Guest mode.
--              .WithGuest(ProfileSelection::kOriginalOnly)
--              // TODO(crbug.com/41488885): Check if this service is needed for
--              // Ash Internals.
--              .WithAshInternals(ProfileSelection::kOriginalOnly)
--              .Build()) {}
-+    : ProfileKeyedServiceFactory("SessionProtoDBFactory",
-+                                 ProfileSelections::BuildNoProfilesSelected()) {
-+}
- 
- template <typename T>
- SessionProtoDBFactory<T>::~SessionProtoDBFactory() = default;
-diff --git a/components/sync/base/command_line_switches.cc b/components/sync/base/command_line_switches.cc
---- a/components/sync/base/command_line_switches.cc
-+++ b/components/sync/base/command_line_switches.cc
-@@ -11,7 +11,7 @@
- namespace syncer {
- 
- bool IsSyncAllowedByFlag() {
--  return !base::CommandLine::ForCurrentProcess()->HasSwitch(kDisableSync);
-+  return false;
- }
- 
- }  // namespace syncer
 diff --git a/chrome/browser/download/background_download_service_factory.cc b/chrome/browser/download/background_download_service_factory.cc
 --- a/chrome/browser/download/background_download_service_factory.cc
 +++ b/chrome/browser/download/background_download_service_factory.cc
-@@ -218,5 +218,5 @@
+@@ -218,5 +218,5 @@ BackgroundDownloadServiceFactory::BuildServiceInstanceFor(
  
  SimpleFactoryKey* BackgroundDownloadServiceFactory::GetKeyToUse(
      SimpleFactoryKey* key) const {
 -  return key;
--}
 +  return nullptr;
-+}
-diff --git a/chrome/browser/web_applications/web_app_utils.cc b/chrome/browser/web_applications/web_app_utils.cc
---- a/chrome/browser/web_applications/web_app_utils.cc
-+++ b/chrome/browser/web_applications/web_app_utils.cc
-@@ -212,32 +212,7 @@
-     FILE_PATH_LITERAL("Temp");
- 
- bool AreWebAppsEnabled(Profile* profile) {
--  if (!profile || profile->IsSystemProfile()) {
--    return false;
--  }
--
--#if BUILDFLAG(IS_CHROMEOS)
--  // Web Apps should not be installed to the ChromeOS system profiles except the
--  // lock screen app profile.
--  if (!ash::ProfileHelper::IsUserProfile(profile) &&
--      !ash::IsShimlessRmaAppBrowserContext(profile)) {
--    return false;
--  }
--  auto* user_manager = user_manager::UserManager::Get();
--
--  // Don't enable for Chrome App or ARC Kiosk sessions.
--  if (user_manager && (user_manager->IsLoggedInAsKioskChromeApp() ||
--                       user_manager->IsLoggedInAsKioskArcvmApp())) {
--    return false;
--  }
--
--  // Guest session forces OTR to be turned on.
--  if (profile->IsGuestSession()) {
--    return profile->IsOffTheRecord();
--  }
--#endif  // BUILDFLAG(IS_CHROMEOS)
--
--  return !profile->IsOffTheRecord();
-+  return false;
+ }
+diff --git a/chrome/browser/enterprise/client_certificates/certificate_provisioning_service_factory.cc b/chrome/browser/enterprise/client_certificates/certificate_provisioning_service_factory.cc
+--- a/chrome/browser/enterprise/client_certificates/certificate_provisioning_service_factory.cc
++++ b/chrome/browser/enterprise/client_certificates/certificate_provisioning_service_factory.cc
+@@ -60,14 +60,8 @@ CertificateProvisioningServiceFactory::GetForProfile(Profile* profile) {
  }
  
- bool IsWebAppInstallByUserPolicyEnabled(Profile* profile) {
-diff --git a/chrome/browser/extensions/api/gcm/gcm_api.cc b/chrome/browser/extensions/api/gcm/gcm_api.cc
---- a/chrome/browser/extensions/api/gcm/gcm_api.cc
-+++ b/chrome/browser/extensions/api/gcm/gcm_api.cc
-@@ -90,15 +90,8 @@
+ CertificateProvisioningServiceFactory::CertificateProvisioningServiceFactory()
+-    : ProfileKeyedServiceFactory(
+-          "CertificateProvisioningService",
+-          base::FeatureList::IsEnabled(
+-              enterprise_isolated_mode::kEnterpriseIsolatedModeMilestone2)
+-              ? ProfileSelections::Builder()
+-                    .WithIsolatedMode(ProfileSelection::kRedirectedToOriginal)
+-                    .Build()
+-              : ProfileSelections::BuildForRegularProfile()) {
++    : ProfileKeyedServiceFactory("CertificateProvisioningService",
++                                 ProfileSelections::BuildNoProfilesSelected()) {
+   DependsOn(CertificateStoreFactory::GetInstance());
+   DependsOn(enterprise::ProfileIdServiceFactory::GetInstance());
+ }
+diff --git a/chrome/browser/enterprise/client_certificates/certificate_store_factory.cc b/chrome/browser/enterprise/client_certificates/certificate_store_factory.cc
+--- a/chrome/browser/enterprise/client_certificates/certificate_store_factory.cc
++++ b/chrome/browser/enterprise/client_certificates/certificate_store_factory.cc
+@@ -40,14 +40,8 @@ CertificateStore* CertificateStoreFactory::GetForProfile(Profile* profile) {
  }
  
- bool GcmApiFunction::IsGcmApiEnabled(std::string* error) const {
--  Profile* profile = Profile::FromBrowserContext(browser_context());
--
--  // GCM is not supported in incognito mode.
--  if (profile->IsOffTheRecord()) {
--    *error = "GCM is not supported in incognito mode.";
--    return false;
--  }
--
--  return true;
-+  *error = kGCMDisabled;
-+  return false;
- }
- 
- gcm::GCMDriver* GcmApiFunction::GetGCMDriver() const {
-diff --git a/chrome/browser/extensions/api/instance_id/instance_id_api.cc b/chrome/browser/extensions/api/instance_id/instance_id_api.cc
---- a/chrome/browser/extensions/api/instance_id/instance_id_api.cc
-+++ b/chrome/browser/extensions/api/instance_id/instance_id_api.cc
-@@ -56,11 +56,7 @@
- InstanceIDApiFunction::~InstanceIDApiFunction() = default;
- 
- ExtensionFunction::ResponseAction InstanceIDApiFunction::Run() {
--  if (Profile::FromBrowserContext(browser_context())->IsOffTheRecord()) {
--    return RespondNow(Error(
--        "chrome.instanceID not supported in incognito mode"));
--  }
--  return DoWork();
-+  return RespondNow(Error(kDisabled));
- }
- 
- instance_id::InstanceID* InstanceIDApiFunction::GetInstanceID() const {
+ CertificateStoreFactory::CertificateStoreFactory()
+-    : ProfileKeyedServiceFactory(
+-          "CertificateStore",
+-          base::FeatureList::IsEnabled(
+-              enterprise_isolated_mode::kEnterpriseIsolatedModeMilestone2)
+-              ? ProfileSelections::Builder()
+-                    .WithIsolatedMode(ProfileSelection::kRedirectedToOriginal)
+-                    .Build()
+-              : ProfileSelections::BuildForRegularProfile()) {
++    : ProfileKeyedServiceFactory("CertificateStore",
++                                 ProfileSelections::BuildNoProfilesSelected()) {
+ #if BUILDFLAG(IS_CHROMEOS)
+   DependsOn(kcer::KcerFactoryAsh::GetInstance());
+ #endif  // BUILDFLAG(IS_CHROMEOS)
 diff --git a/chrome/browser/extensions/api/gcm/extension_gcm_app_handler.cc b/chrome/browser/extensions/api/gcm/extension_gcm_app_handler.cc
 --- a/chrome/browser/extensions/api/gcm/extension_gcm_app_handler.cc
 +++ b/chrome/browser/extensions/api/gcm/extension_gcm_app_handler.cc
-@@ -50,23 +50,11 @@
+@@ -50,23 +50,11 @@ ExtensionGCMAppHandler::GetFactoryInstance() {
  }
  
  ExtensionGCMAppHandler::ExtensionGCMAppHandler(content::BrowserContext* context)
@@ -333,53 +115,90 @@ diff --git a/chrome/browser/extensions/api/gcm/extension_gcm_app_handler.cc b/ch
  
  void ExtensionGCMAppHandler::ShutdownHandler() {
    js_event_router_.reset();
-diff --git a/chrome/browser/notifications/scheduler/notification_schedule_service_factory.cc b/chrome/browser/notifications/scheduler/notification_schedule_service_factory.cc
---- a/chrome/browser/notifications/scheduler/notification_schedule_service_factory.cc
-+++ b/chrome/browser/notifications/scheduler/notification_schedule_service_factory.cc
-@@ -9,6 +9,7 @@
- 
- #include "base/no_destructor.h"
- #include "build/build_config.h"
-+#include "chrome/browser/notifications/scheduler/internal/noop_notification_schedule_service.h"
- #include "chrome/browser/notifications/scheduler/notification_background_task_scheduler_impl.h"
- #include "chrome/browser/notifications/scheduler/public/display_agent.h"
- #include "chrome/browser/notifications/scheduler/public/finds_agent.h"
-@@ -53,30 +54,7 @@
- std::unique_ptr<KeyedService>
- NotificationScheduleServiceFactory::BuildServiceInstanceFor(
-     SimpleFactoryKey* key) const {
--  auto* profile_key = ProfileKey::FromSimpleFactoryKey(key);
--  base::FilePath storage_dir = profile_key->GetPath().Append(
--      chrome::kNotificationSchedulerStorageDirname);
--  auto client_registrar =
--      std::make_unique<notifications::NotificationSchedulerClientRegistrar>();
--#if BUILDFLAG(IS_ANDROID)
--  auto display_agent = std::make_unique<DisplayAgentAndroid>();
--  auto background_task_scheduler =
--      std::make_unique<NotificationBackgroundTaskSchedulerAndroid>();
--  auto tips_agent = std::make_unique<TipsAgentAndroid>();
--  auto finds_agent = std::make_unique<FindsAgentAndroid>();
--#else
--  auto display_agent = notifications::DisplayAgent::Create();
--  auto background_task_scheduler =
--      std::make_unique<NotificationBackgroundTaskSchedulerImpl>();
--  auto tips_agent = notifications::TipsAgent::Create();
--  auto finds_agent = notifications::FindsAgent::Create();
--#endif  // BUILDFLAG(IS_ANDROID)
--  auto* db_provider = profile_key->GetProtoDatabaseProvider();
--  return notifications::CreateNotificationScheduleService(
--      std::move(client_registrar), std::move(background_task_scheduler),
--      std::move(display_agent), std::move(tips_agent), std::move(finds_agent),
--      db_provider, storage_dir, profile_key->IsOffTheRecord(),
--      profile_key->GetPrefs());
-+  return std::make_unique<notifications::NoopNotificationScheduleService>();
+diff --git a/chrome/browser/extensions/api/gcm/gcm_api.cc b/chrome/browser/extensions/api/gcm/gcm_api.cc
+--- a/chrome/browser/extensions/api/gcm/gcm_api.cc
++++ b/chrome/browser/extensions/api/gcm/gcm_api.cc
+@@ -90,15 +90,8 @@ bool GcmApiFunction::PreRunValidation(std::string* error) {
  }
  
- SimpleFactoryKey* NotificationScheduleServiceFactory::GetKeyToUse(
+ bool GcmApiFunction::IsGcmApiEnabled(std::string* error) const {
+-  Profile* profile = Profile::FromBrowserContext(browser_context());
+-
+-  // GCM is not supported in incognito mode.
+-  if (profile->IsOffTheRecord()) {
+-    *error = "GCM is not supported in incognito mode.";
+-    return false;
+-  }
+-
+-  return true;
++  *error = kGCMDisabled;
++  return false;
+ }
+ 
+ gcm::GCMDriver* GcmApiFunction::GetGCMDriver() const {
+diff --git a/chrome/browser/extensions/api/instance_id/instance_id_api.cc b/chrome/browser/extensions/api/instance_id/instance_id_api.cc
+--- a/chrome/browser/extensions/api/instance_id/instance_id_api.cc
++++ b/chrome/browser/extensions/api/instance_id/instance_id_api.cc
+@@ -56,11 +56,7 @@ InstanceIDApiFunction::InstanceIDApiFunction() = default;
+ InstanceIDApiFunction::~InstanceIDApiFunction() = default;
+ 
+ ExtensionFunction::ResponseAction InstanceIDApiFunction::Run() {
+-  if (Profile::FromBrowserContext(browser_context())->IsOffTheRecord()) {
+-    return RespondNow(Error(
+-        "chrome.instanceID not supported in incognito mode"));
+-  }
+-  return DoWork();
++  return RespondNow(Error(kDisabled));
+ }
+ 
+ instance_id::InstanceID* InstanceIDApiFunction::GetInstanceID() const {
+diff --git a/chrome/browser/gcm/gcm_profile_service_factory.cc b/chrome/browser/gcm/gcm_profile_service_factory.cc
+--- a/chrome/browser/gcm/gcm_profile_service_factory.cc
++++ b/chrome/browser/gcm/gcm_profile_service_factory.cc
+@@ -136,15 +136,9 @@ GCMProfileServiceFactory* GCMProfileServiceFactory::GetInstance() {
+ }
+ 
+ GCMProfileServiceFactory::GCMProfileServiceFactory()
+-    : ProfileKeyedServiceFactory(
+-          "GCMProfileService",
+-          ProfileSelections::Builder()
+-              .WithRegular(ProfileSelection::kOwnInstance)
+-              .WithGuest(ProfileSelection::kOwnInstance)
+-              // TODO(crbug.com/41488885): Check if this service is needed for
+-              // Ash Internals.
+-              .WithAshInternals(ProfileSelection::kOwnInstance)
+-              .Build()) {}
++    : ProfileKeyedServiceFactory("GCMProfileService",
++                                 ProfileSelections::BuildNoProfilesSelected()) {
++}
+ 
+ GCMProfileServiceFactory::~GCMProfileServiceFactory() = default;
+ 
+diff --git a/chrome/browser/gcm/instance_id/instance_id_profile_service_factory.cc b/chrome/browser/gcm/instance_id/instance_id_profile_service_factory.cc
+--- a/chrome/browser/gcm/instance_id/instance_id_profile_service_factory.cc
++++ b/chrome/browser/gcm/instance_id/instance_id_profile_service_factory.cc
+@@ -46,15 +46,8 @@ InstanceIDProfileServiceFactory::GetInstance() {
+ }
+ 
+ InstanceIDProfileServiceFactory::InstanceIDProfileServiceFactory()
+-    : ProfileKeyedServiceFactory(
+-          "InstanceIDProfileService",
+-          ProfileSelections::Builder()
+-              .WithRegular(ProfileSelection::kOwnInstance)
+-              .WithGuest(ProfileSelection::kOwnInstance)
+-              // TODO(crbug.com/41488885): Check if this service is needed for
+-              // Ash Internals.
+-              .WithAshInternals(ProfileSelection::kOwnInstance)
+-              .Build()) {
++    : ProfileKeyedServiceFactory("InstanceIDProfileService",
++                                 ProfileSelections::BuildNoProfilesSelected()) {
+   // GCM is needed for device ID.
+   DependsOn(gcm::GCMProfileServiceFactory::GetInstance());
+ }
 diff --git a/chrome/browser/image_fetcher/image_fetcher_service_factory.cc b/chrome/browser/image_fetcher/image_fetcher_service_factory.cc
 --- a/chrome/browser/image_fetcher/image_fetcher_service_factory.cc
 +++ b/chrome/browser/image_fetcher/image_fetcher_service_factory.cc
-@@ -36,16 +36,9 @@
+@@ -36,16 +36,9 @@ namespace {
  
  // The path under the browser context's data directory which the image_cache
  // will be stored.
@@ -397,7 +216,7 @@ diff --git a/chrome/browser/image_fetcher/image_fetcher_service_factory.cc b/chr
  image_fetcher::ImageFetcherService* GetImageFetcherService(
      SimpleFactoryKey* key) {
    return ImageFetcherServiceFactory::GetForKey(key);
-@@ -92,39 +85,14 @@
+@@ -92,39 +85,14 @@ ImageFetcherServiceFactory::~ImageFetcherServiceFactory() = default;
  std::unique_ptr<KeyedService>
  ImageFetcherServiceFactory::BuildServiceInstanceFor(
      SimpleFactoryKey* key) const {
@@ -440,203 +259,138 @@ diff --git a/chrome/browser/image_fetcher/image_fetcher_service_factory.cc b/chr
  }
  
  SimpleFactoryKey* ImageFetcherServiceFactory::GetKeyToUse(
-diff --git a/components/image_fetcher/core/image_fetcher_service.cc b/components/image_fetcher/core/image_fetcher_service.cc
---- a/components/image_fetcher/core/image_fetcher_service.cc
-+++ b/components/image_fetcher/core/image_fetcher_service.cc
-@@ -27,12 +27,15 @@
-       image_fetcher_(
-           std::make_unique<ImageFetcherImpl>(std::move(image_decoder),
-                                              url_loader_factory)),
--      cached_image_fetcher_(
--          std::make_unique<CachedImageFetcher>(image_fetcher_.get(),
--                                               image_cache,
--                                               read_only)),
--      reduced_mode_image_fetcher_(std::make_unique<ReducedModeImageFetcher>(
--          cached_image_fetcher_.get())) {}
-+      cached_image_fetcher_(image_cache ? std::make_unique<CachedImageFetcher>(
-+                                              image_fetcher_.get(),
-+                                              image_cache,
-+                                              read_only)
-+                                        : nullptr),
-+      reduced_mode_image_fetcher_(
-+          cached_image_fetcher_ ? std::make_unique<ReducedModeImageFetcher>(
-+                                      cached_image_fetcher_.get())
-+                                : nullptr) {}
- 
- ImageFetcherService::ImageFetcherService() {
-   CHECK_IS_TEST();
-@@ -41,6 +44,9 @@
- ImageFetcherService::~ImageFetcherService() = default;
- 
- ImageFetcher* ImageFetcherService::GetImageFetcher(ImageFetcherConfig config) {
-+  if (!image_cache_) {
-+    return image_fetcher_.get();
-+  }
-   switch (config) {
-     case ImageFetcherConfig::kNetworkOnly:
-       return image_fetcher_.get();
-diff --git a/content/browser/browser_context.cc b/content/browser/browser_context.cc
---- a/content/browser/browser_context.cc
-+++ b/content/browser/browser_context.cc
-@@ -72,6 +72,25 @@
- #include "url/gurl.h"
- 
- namespace content {
-+namespace {
-+class NoStoreVideoStats final : public media::VideoDecodeStatsDB {
-+ public:
-+  void Initialize(InitializeCB callback) override {
-+    std::move(callback).Run(false);
-+  }
-+  void AppendDecodeStats(const VideoDescKey&,
-+                         const DecodeStatsEntry&,
-+                         AppendDecodeStatsCB callback) override {
-+    std::move(callback).Run(false);
-+  }
-+  void GetDecodeStats(const VideoDescKey&, GetDecodeStatsCB callback) override {
-+    std::move(callback).Run(false, nullptr);
-+  }
-+  void ClearStats(base::OnceClosure callback) override {
-+    std::move(callback).Run();
-+  }
-+};
-+}  // namespace
- 
- class PrefetchService;
- class PrefetchServiceDelegate;
-@@ -460,25 +479,8 @@
- std::unique_ptr<media::VideoDecodePerfHistory>
- BrowserContext::CreateVideoDecodePerfHistory() {
-   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
--
--  const char kUseInMemoryDBParamName[] = "db_in_memory";
--  const bool kUseInMemoryDBDefault = false;
--  bool use_in_memory_db = base::GetFieldTrialParamByFeatureAsBool(
--      media::kMediaCapabilitiesWithParameters, kUseInMemoryDBParamName,
--      kUseInMemoryDBDefault);
--
--  std::unique_ptr<media::VideoDecodeStatsDB> stats_db;
--  if (use_in_memory_db) {
--    stats_db = std::make_unique<media::InMemoryVideoDecodeStatsDBImpl>(nullptr);
--  } else {
--    auto* db_provider =
--        GetDefaultStoragePartition()->GetProtoDatabaseProvider();
--
--    stats_db = media::VideoDecodeStatsDBImpl::Create(
--        GetPath().Append(FILE_PATH_LITERAL("VideoDecodeStats")), db_provider);
--  }
--
--  return std::make_unique<media::VideoDecodePerfHistory>(std::move(stats_db));
-+  return std::make_unique<media::VideoDecodePerfHistory>(
-+      std::make_unique<NoStoreVideoStats>());
+diff --git a/chrome/browser/invalidation/profile_invalidation_provider_factory.cc b/chrome/browser/invalidation/profile_invalidation_provider_factory.cc
+--- a/chrome/browser/invalidation/profile_invalidation_provider_factory.cc
++++ b/chrome/browser/invalidation/profile_invalidation_provider_factory.cc
+@@ -71,17 +71,8 @@ ProfileInvalidationProviderFactory::GetInstance() {
  }
  
- FederatedIdentityApiPermissionContextDelegate*
-diff --git a/content/browser/browser_context_impl.cc b/content/browser/browser_context_impl.cc
---- a/content/browser/browser_context_impl.cc
-+++ b/content/browser/browser_context_impl.cc
-@@ -52,6 +52,29 @@
- #endif
- 
- namespace content {
-+namespace {
-+class NoStoreWebrtcStats final : public media::WebrtcVideoStatsDB {
-+ public:
-+  void Initialize(InitializeCB callback) override {
-+    std::move(callback).Run(false);
-+  }
-+  void AppendVideoStats(const VideoDescKey&,
-+                        const VideoStats&,
-+                        AppendVideoStatsCB callback) override {
-+    std::move(callback).Run(false);
-+  }
-+  void GetVideoStats(const VideoDescKey&, GetVideoStatsCB callback) override {
-+    std::move(callback).Run(false, std::nullopt);
-+  }
-+  void GetVideoStatsCollection(const VideoDescKey&,
-+                               GetVideoStatsCollectionCB callback) override {
-+    std::move(callback).Run(false, std::nullopt);
-+  }
-+  void ClearStats(base::OnceClosure callback) override {
-+    std::move(callback).Run();
-+  }
-+};
-+}  // namespace
- 
- namespace {
- 
-@@ -241,19 +264,9 @@
- 
- std::unique_ptr<media::WebrtcVideoPerfHistory>
- BrowserContextImpl::CreateWebrtcVideoPerfHistory() {
--  // TODO(crbug.com/40172952): Implement in memory path in
--  // off_the_record_profile_impl.cc and web_engine_browser_context.cc
--
--  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
--  auto* db_provider =
--      self_->GetDefaultStoragePartition()->GetProtoDatabaseProvider();
--
--  std::unique_ptr<media::WebrtcVideoStatsDB> stats_db =
--      media::WebrtcVideoStatsDBImpl::Create(
--          self_->GetPath().Append(FILE_PATH_LITERAL("WebrtcVideoStats")),
--          db_provider);
--
--  return std::make_unique<media::WebrtcVideoPerfHistory>(std::move(stats_db));
-+  CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
-+  return std::make_unique<media::WebrtcVideoPerfHistory>(
-+      std::make_unique<NoStoreWebrtcStats>());
+ ProfileInvalidationProviderFactory::ProfileInvalidationProviderFactory()
+-    : ProfileKeyedServiceFactory(
+-          "InvalidationService",
+-          ProfileSelections::Builder()
+-              .WithRegular(ProfileSelection::kOriginalOnly)
+-              // TODO(crbug.com/40257657): Check if this service is needed in
+-              // Guest mode.
+-              .WithGuest(ProfileSelection::kOriginalOnly)
+-              // TODO(crbug.com/41488885): Check if this service is needed for
+-              // Ash Internals.
+-              .WithAshInternals(ProfileSelection::kOriginalOnly)
+-              .Build()) {
++    : ProfileKeyedServiceFactory("InvalidationService",
++                                 ProfileSelections::BuildNoProfilesSelected()) {
+   DependsOn(gcm::GCMProfileServiceFactory::GetInstance());
+   DependsOn(instance_id::InstanceIDProfileServiceFactory::GetInstance());
  }
+diff --git a/chrome/browser/notifications/scheduler/notification_schedule_service_factory.cc b/chrome/browser/notifications/scheduler/notification_schedule_service_factory.cc
+--- a/chrome/browser/notifications/scheduler/notification_schedule_service_factory.cc
++++ b/chrome/browser/notifications/scheduler/notification_schedule_service_factory.cc
+@@ -9,6 +9,7 @@
  
- media::WebrtcVideoPerfHistory* BrowserContextImpl::GetWebrtcVideoPerfHistory() {
-diff --git a/chrome/browser/sync/sync_invalidations_service_factory.cc b/chrome/browser/sync/sync_invalidations_service_factory.cc
---- a/chrome/browser/sync/sync_invalidations_service_factory.cc
-+++ b/chrome/browser/sync/sync_invalidations_service_factory.cc
-@@ -12,6 +12,30 @@
- #include "components/gcm_driver/instance_id/instance_id_profile_service.h"
- #include "components/sync/invalidations/sync_invalidations_service_impl.h"
- 
-+namespace {
-+class NoStoreSyncInvalidations final : public syncer::SyncInvalidationsService {
-+ public:
-+  void StartListening() override {}
-+  void StopListening() override {}
-+  void StopListeningPermanently() override {}
-+  void AddListener(syncer::InvalidationsListener*) override {}
-+  bool HasListener(syncer::InvalidationsListener*) override { return false; }
-+  void RemoveListener(syncer::InvalidationsListener*) override {}
-+  void AddTokenObserver(syncer::FCMRegistrationTokenObserver*) override {}
-+  void RemoveTokenObserver(syncer::FCMRegistrationTokenObserver*) override {}
-+  std::optional<std::string> GetFCMRegistrationToken() const override {
-+    return std::string();
-+  }
-+  void SetInterestedDataTypesHandler(
-+      syncer::InterestedDataTypesHandler*) override {}
-+  std::optional<syncer::DataTypeSet> GetInterestedDataTypes() const override {
-+    return std::nullopt;
-+  }
-+  void SetInterestedDataTypes(const syncer::DataTypeSet&) override {}
-+  void SetCommittedAdditionalInterestedDataTypesCallback(
-+      InterestedDataTypesAppliedCallback) override {}
-+};
-+}  // namespace
- syncer::SyncInvalidationsService*
- SyncInvalidationsServiceFactory::GetForProfile(Profile* profile) {
-   return static_cast<syncer::SyncInvalidationsService*>(
-@@ -41,13 +65,5 @@
+ #include "base/no_destructor.h"
+ #include "build/build_config.h"
++#include "chrome/browser/notifications/scheduler/internal/noop_notification_schedule_service.h"
+ #include "chrome/browser/notifications/scheduler/notification_background_task_scheduler_impl.h"
+ #include "chrome/browser/notifications/scheduler/public/display_agent.h"
+ #include "chrome/browser/notifications/scheduler/public/finds_agent.h"
+@@ -53,30 +54,7 @@ NotificationScheduleServiceFactory::~NotificationScheduleServiceFactory() =
  std::unique_ptr<KeyedService>
- SyncInvalidationsServiceFactory::BuildServiceInstanceForBrowserContext(
-     content::BrowserContext* context) const {
--  Profile* profile = Profile::FromBrowserContext(context);
--
--  gcm::GCMDriver* gcm_driver =
--      gcm::GCMProfileServiceFactory::GetForProfile(profile)->driver();
--  instance_id::InstanceIDDriver* instance_id_driver =
--      instance_id::InstanceIDProfileServiceFactory::GetForProfile(profile)
--          ->driver();
--  return std::make_unique<syncer::SyncInvalidationsServiceImpl>(
--      gcm_driver, instance_id_driver);
-+  return std::make_unique<NoStoreSyncInvalidations>();
+ NotificationScheduleServiceFactory::BuildServiceInstanceFor(
+     SimpleFactoryKey* key) const {
+-  auto* profile_key = ProfileKey::FromSimpleFactoryKey(key);
+-  base::FilePath storage_dir = profile_key->GetPath().Append(
+-      chrome::kNotificationSchedulerStorageDirname);
+-  auto client_registrar =
+-      std::make_unique<notifications::NotificationSchedulerClientRegistrar>();
+-#if BUILDFLAG(IS_ANDROID)
+-  auto display_agent = std::make_unique<DisplayAgentAndroid>();
+-  auto background_task_scheduler =
+-      std::make_unique<NotificationBackgroundTaskSchedulerAndroid>();
+-  auto tips_agent = std::make_unique<TipsAgentAndroid>();
+-  auto finds_agent = std::make_unique<FindsAgentAndroid>();
+-#else
+-  auto display_agent = notifications::DisplayAgent::Create();
+-  auto background_task_scheduler =
+-      std::make_unique<NotificationBackgroundTaskSchedulerImpl>();
+-  auto tips_agent = notifications::TipsAgent::Create();
+-  auto finds_agent = notifications::FindsAgent::Create();
+-#endif  // BUILDFLAG(IS_ANDROID)
+-  auto* db_provider = profile_key->GetProtoDatabaseProvider();
+-  return notifications::CreateNotificationScheduleService(
+-      std::move(client_registrar), std::move(background_task_scheduler),
+-      std::move(display_agent), std::move(tips_agent), std::move(finds_agent),
+-      db_provider, storage_dir, profile_key->IsOffTheRecord(),
+-      profile_key->GetPrefs());
++  return std::make_unique<notifications::NoopNotificationScheduleService>();
  }
+ 
+ SimpleFactoryKey* NotificationScheduleServiceFactory::GetKeyToUse(
+diff --git a/chrome/browser/persisted_state_db/session_proto_db_factory.h b/chrome/browser/persisted_state_db/session_proto_db_factory.h
+--- a/chrome/browser/persisted_state_db/session_proto_db_factory.h
++++ b/chrome/browser/persisted_state_db/session_proto_db_factory.h
+@@ -103,17 +103,9 @@ SessionProtoDB<T>* SessionProtoDBFactory<T>::GetForProfile(
+ 
+ template <typename T>
+ SessionProtoDBFactory<T>::SessionProtoDBFactory()
+-    : ProfileKeyedServiceFactory(
+-          "SessionProtoDBFactory",
+-          ProfileSelections::Builder()
+-              .WithRegular(ProfileSelection::kOriginalOnly)
+-              // TODO(crbug.com/40257657): Check if this service is needed in
+-              // Guest mode.
+-              .WithGuest(ProfileSelection::kOriginalOnly)
+-              // TODO(crbug.com/41488885): Check if this service is needed for
+-              // Ash Internals.
+-              .WithAshInternals(ProfileSelection::kOriginalOnly)
+-              .Build()) {}
++    : ProfileKeyedServiceFactory("SessionProtoDBFactory",
++                                 ProfileSelections::BuildNoProfilesSelected()) {
++}
+ 
+ template <typename T>
+ SessionProtoDBFactory<T>::~SessionProtoDBFactory() = default;
+diff --git a/chrome/browser/push_messaging/push_messaging_service_factory.cc b/chrome/browser/push_messaging/push_messaging_service_factory.cc
+--- a/chrome/browser/push_messaging/push_messaging_service_factory.cc
++++ b/chrome/browser/push_messaging/push_messaging_service_factory.cc
+@@ -39,19 +39,8 @@ PushMessagingServiceFactory* PushMessagingServiceFactory::GetInstance() {
+ }
+ 
+ PushMessagingServiceFactory::PushMessagingServiceFactory()
+-    : ProfileKeyedServiceFactory(
+-          "PushMessagingProfileService",
+-          ProfileSelections::Builder()
+-              // The Push API is not currently supported in incognito/OTR mode.
+-              // See https://crbug.com/41124656.
+-              .WithRegular(ProfileSelection::kOriginalOnly)
+-              // TODO(crbug.com/40257657): Check if this service is needed in
+-              // Guest mode.
+-              .WithGuest(ProfileSelection::kOriginalOnly)
+-              // TODO(crbug.com/41488885): Check if this service is needed for
+-              // Ash Internals.
+-              .WithAshInternals(ProfileSelection::kOriginalOnly)
+-              .Build()) {
++    : ProfileKeyedServiceFactory("PushMessagingProfileService",
++                                 ProfileSelections::BuildNoProfilesSelected()) {
+   DependsOn(gcm::GCMProfileServiceFactory::GetInstance());
+   DependsOn(instance_id::InstanceIDProfileServiceFactory::GetInstance());
+   DependsOn(HostContentSettingsMapFactory::GetInstance());
+diff --git a/chrome/browser/safe_browsing/notification_telemetry/notification_telemetry_service_factory.cc b/chrome/browser/safe_browsing/notification_telemetry/notification_telemetry_service_factory.cc
+--- a/chrome/browser/safe_browsing/notification_telemetry/notification_telemetry_service_factory.cc
++++ b/chrome/browser/safe_browsing/notification_telemetry/notification_telemetry_service_factory.cc
+@@ -32,11 +32,8 @@ NotificationTelemetryServiceFactory::GetInstance() {
+ }
+ 
+ NotificationTelemetryServiceFactory::NotificationTelemetryServiceFactory()
+-    : ProfileKeyedServiceFactory(
+-          "NotificationTelemetryService",
+-          ProfileSelections::Builder()
+-              .WithRegular(ProfileSelection::kOriginalOnly)
+-              .Build()) {
++    : ProfileKeyedServiceFactory("NotificationTelemetryService",
++                                 ProfileSelections::BuildNoProfilesSelected()) {
+   DependsOn(PushMessagingServiceFactory::GetInstance());
+ }
+ 
 diff --git a/chrome/browser/sync/data_type_store_service_factory.cc b/chrome/browser/sync/data_type_store_service_factory.cc
 --- a/chrome/browser/sync/data_type_store_service_factory.cc
 +++ b/chrome/browser/sync/data_type_store_service_factory.cc
@@ -686,7 +440,7 @@ diff --git a/chrome/browser/sync/data_type_store_service_factory.cc b/chrome/bro
  
  // static
  DataTypeStoreServiceFactory* DataTypeStoreServiceFactory::GetInstance() {
-@@ -38,7 +75,6 @@
+@@ -38,7 +75,6 @@ DataTypeStoreServiceFactory::~DataTypeStoreServiceFactory() = default;
  std::unique_ptr<KeyedService>
  DataTypeStoreServiceFactory::BuildServiceInstanceForBrowserContext(
      content::BrowserContext* context) const {
@@ -696,6 +450,180 @@ diff --git a/chrome/browser/sync/data_type_store_service_factory.cc b/chrome/bro
 +  return std::make_unique<NoStoreDataTypeService>(
 +      Profile::FromBrowserContext(context)->GetPath());
  }
+diff --git a/chrome/browser/sync/sync_invalidations_service_factory.cc b/chrome/browser/sync/sync_invalidations_service_factory.cc
+--- a/chrome/browser/sync/sync_invalidations_service_factory.cc
++++ b/chrome/browser/sync/sync_invalidations_service_factory.cc
+@@ -12,6 +12,30 @@
+ #include "components/gcm_driver/instance_id/instance_id_profile_service.h"
+ #include "components/sync/invalidations/sync_invalidations_service_impl.h"
+ 
++namespace {
++class NoStoreSyncInvalidations final : public syncer::SyncInvalidationsService {
++ public:
++  void StartListening() override {}
++  void StopListening() override {}
++  void StopListeningPermanently() override {}
++  void AddListener(syncer::InvalidationsListener*) override {}
++  bool HasListener(syncer::InvalidationsListener*) override { return false; }
++  void RemoveListener(syncer::InvalidationsListener*) override {}
++  void AddTokenObserver(syncer::FCMRegistrationTokenObserver*) override {}
++  void RemoveTokenObserver(syncer::FCMRegistrationTokenObserver*) override {}
++  std::optional<std::string> GetFCMRegistrationToken() const override {
++    return std::string();
++  }
++  void SetInterestedDataTypesHandler(
++      syncer::InterestedDataTypesHandler*) override {}
++  std::optional<syncer::DataTypeSet> GetInterestedDataTypes() const override {
++    return std::nullopt;
++  }
++  void SetInterestedDataTypes(const syncer::DataTypeSet&) override {}
++  void SetCommittedAdditionalInterestedDataTypesCallback(
++      InterestedDataTypesAppliedCallback) override {}
++};
++}  // namespace
+ syncer::SyncInvalidationsService*
+ SyncInvalidationsServiceFactory::GetForProfile(Profile* profile) {
+   return static_cast<syncer::SyncInvalidationsService*>(
+@@ -41,13 +65,5 @@ SyncInvalidationsServiceFactory::~SyncInvalidationsServiceFactory() = default;
+ std::unique_ptr<KeyedService>
+ SyncInvalidationsServiceFactory::BuildServiceInstanceForBrowserContext(
+     content::BrowserContext* context) const {
+-  Profile* profile = Profile::FromBrowserContext(context);
+-
+-  gcm::GCMDriver* gcm_driver =
+-      gcm::GCMProfileServiceFactory::GetForProfile(profile)->driver();
+-  instance_id::InstanceIDDriver* instance_id_driver =
+-      instance_id::InstanceIDProfileServiceFactory::GetForProfile(profile)
+-          ->driver();
+-  return std::make_unique<syncer::SyncInvalidationsServiceImpl>(
+-      gcm_driver, instance_id_driver);
++  return std::make_unique<NoStoreSyncInvalidations>();
+ }
+diff --git a/chrome/browser/sync/sync_service_factory.cc b/chrome/browser/sync/sync_service_factory.cc
+--- a/chrome/browser/sync/sync_service_factory.cc
++++ b/chrome/browser/sync/sync_service_factory.cc
+@@ -543,12 +543,8 @@ SyncServiceFactory::GetAsSyncServiceImplForProfileForTesting(Profile* profile) {
+ }
+ 
+ SyncServiceFactory::SyncServiceFactory()
+-    : ProfileKeyedServiceFactory(
+-          "SyncService",
+-          ProfileSelections::Builder()
+-              .WithRegular(ProfileSelection::kOriginalOnly)
+-              .WithAshInternals(ProfileSelection::kNone)
+-              .Build()) {
++    : ProfileKeyedServiceFactory("SyncService",
++                                 ProfileSelections::BuildNoProfilesSelected()) {
+   // The SyncServiceImpl depends on various KeyedServices being around
+   // when it is shut down.  Specify those dependencies here to build the proper
+   // destruction order. Note that some of the dependencies are listed here but
+diff --git a/chrome/browser/web_applications/web_app_utils.cc b/chrome/browser/web_applications/web_app_utils.cc
+--- a/chrome/browser/web_applications/web_app_utils.cc
++++ b/chrome/browser/web_applications/web_app_utils.cc
+@@ -213,32 +213,7 @@ constexpr base::FilePath::CharType kTempDirectoryName[] =
+     FILE_PATH_LITERAL("Temp");
+ 
+ bool AreWebAppsEnabled(Profile* profile) {
+-  if (!profile || profile->IsSystemProfile()) {
+-    return false;
+-  }
+-
+-#if BUILDFLAG(IS_CHROMEOS)
+-  // Web Apps should not be installed to the ChromeOS system profiles except the
+-  // lock screen app profile.
+-  if (!ash::ProfileHelper::IsUserProfile(profile) &&
+-      !ash::IsShimlessRmaAppBrowserContext(profile)) {
+-    return false;
+-  }
+-  auto* user_manager = user_manager::UserManager::Get();
+-
+-  // Don't enable for Chrome App or ARC Kiosk sessions.
+-  if (user_manager && (user_manager->IsLoggedInAsKioskChromeApp() ||
+-                       user_manager->IsLoggedInAsKioskArcvmApp())) {
+-    return false;
+-  }
+-
+-  // Guest session forces OTR to be turned on.
+-  if (profile->IsGuestSession()) {
+-    return profile->IsOffTheRecord();
+-  }
+-#endif  // BUILDFLAG(IS_CHROMEOS)
+-
+-  return !profile->IsOffTheRecord();
++  return false;
+ }
+ 
+ bool IsWebAppInstallByUserPolicyEnabled(Profile* profile) {
+diff --git a/components/image_fetcher/core/image_fetcher_service.cc b/components/image_fetcher/core/image_fetcher_service.cc
+--- a/components/image_fetcher/core/image_fetcher_service.cc
++++ b/components/image_fetcher/core/image_fetcher_service.cc
+@@ -27,12 +27,15 @@ ImageFetcherService::ImageFetcherService(
+       image_fetcher_(
+           std::make_unique<ImageFetcherImpl>(std::move(image_decoder),
+                                              url_loader_factory)),
+-      cached_image_fetcher_(
+-          std::make_unique<CachedImageFetcher>(image_fetcher_.get(),
+-                                               image_cache,
+-                                               read_only)),
+-      reduced_mode_image_fetcher_(std::make_unique<ReducedModeImageFetcher>(
+-          cached_image_fetcher_.get())) {}
++      cached_image_fetcher_(image_cache ? std::make_unique<CachedImageFetcher>(
++                                              image_fetcher_.get(),
++                                              image_cache,
++                                              read_only)
++                                        : nullptr),
++      reduced_mode_image_fetcher_(
++          cached_image_fetcher_ ? std::make_unique<ReducedModeImageFetcher>(
++                                      cached_image_fetcher_.get())
++                                : nullptr) {}
+ 
+ ImageFetcherService::ImageFetcherService() {
+   CHECK_IS_TEST();
+@@ -41,6 +44,9 @@ ImageFetcherService::ImageFetcherService() {
+ ImageFetcherService::~ImageFetcherService() = default;
+ 
+ ImageFetcher* ImageFetcherService::GetImageFetcher(ImageFetcherConfig config) {
++  if (!image_cache_) {
++    return image_fetcher_.get();
++  }
+   switch (config) {
+     case ImageFetcherConfig::kNetworkOnly:
+       return image_fetcher_.get();
+diff --git a/components/sync/base/command_line_switches.cc b/components/sync/base/command_line_switches.cc
+--- a/components/sync/base/command_line_switches.cc
++++ b/components/sync/base/command_line_switches.cc
+@@ -11,7 +11,7 @@
+ namespace syncer {
+ 
+ bool IsSyncAllowedByFlag() {
+-  return !base::CommandLine::ForCurrentProcess()->HasSwitch(kDisableSync);
++  return false;
+ }
+ 
+ }  // namespace syncer
+diff --git a/components/update_client/crx_cache.cc b/components/update_client/crx_cache.cc
+--- a/components/update_client/crx_cache.cc
++++ b/components/update_client/crx_cache.cc
+@@ -261,16 +261,9 @@ class CrxCacheError : public CrxCacheSynchronous {
+ };
+ 
+ CrxCache::CrxCache(std::optional<base::FilePath> path) {
+-  if (path) {
+-    delegate_ = base::SequenceBound<CrxCacheImpl>(
+-        base::ThreadPool::CreateSequencedTaskRunner(
+-            {base::MayBlock(), base::TaskPriority::USER_VISIBLE}),
+-        *path);
+-  } else {
+-    delegate_ = base::SequenceBound<CrxCacheError>(
+-        base::ThreadPool::CreateSequencedTaskRunner(
+-            {base::MayBlock(), base::TaskPriority::USER_VISIBLE}));
+-  }
++  delegate_ = base::SequenceBound<CrxCacheError>(
++      base::ThreadPool::CreateSequencedTaskRunner(
++          {base::MayBlock(), base::TaskPriority::USER_VISIBLE}));
+ }
+ 
+ CrxCache::~CrxCache() = default;
 diff --git a/components/value_store/value_store_factory_impl.cc b/components/value_store/value_store_factory_impl.cc
 --- a/components/value_store/value_store_factory_impl.cc
 +++ b/components/value_store/value_store_factory_impl.cc
@@ -752,7 +680,7 @@ diff --git a/components/value_store/value_store_factory_impl.cc b/components/val
  
  ValueStoreFactoryImpl::ValueStoreFactoryImpl(const base::FilePath& profile_path)
      : profile_path_(profile_path) {}
-@@ -26,15 +72,24 @@
+@@ -26,15 +72,24 @@ base::FilePath ValueStoreFactoryImpl::GetDBPath(
  std::unique_ptr<ValueStore> ValueStoreFactoryImpl::CreateValueStore(
      const base::FilePath& directory,
      const std::string& uma_client_name) {
@@ -777,64 +705,10 @@ diff --git a/components/value_store/value_store_factory_impl.cc b/components/val
    return base::DirectoryExists(GetDBPath(directory));
  }
  
-diff --git a/components/update_client/crx_cache.cc b/components/update_client/crx_cache.cc
---- a/components/update_client/crx_cache.cc
-+++ b/components/update_client/crx_cache.cc
-@@ -261,16 +261,9 @@
- };
- 
- CrxCache::CrxCache(std::optional<base::FilePath> path) {
--  if (path) {
--    delegate_ = base::SequenceBound<CrxCacheImpl>(
--        base::ThreadPool::CreateSequencedTaskRunner(
--            {base::MayBlock(), base::TaskPriority::USER_VISIBLE}),
--        *path);
--  } else {
--    delegate_ = base::SequenceBound<CrxCacheError>(
--        base::ThreadPool::CreateSequencedTaskRunner(
--            {base::MayBlock(), base::TaskPriority::USER_VISIBLE}));
--  }
-+  delegate_ = base::SequenceBound<CrxCacheError>(
-+      base::ThreadPool::CreateSequencedTaskRunner(
-+          {base::MayBlock(), base::TaskPriority::USER_VISIBLE}));
- }
- 
- CrxCache::~CrxCache() = default;
-diff --git a/content/browser/storage_partition_impl.cc b/content/browser/storage_partition_impl.cc
---- a/content/browser/storage_partition_impl.cc
-+++ b/content/browser/storage_partition_impl.cc
-@@ -1508,10 +1508,6 @@
-   content_index_context_ = base::MakeRefCounted<ContentIndexContextImpl>(
-       browser_context_, service_worker_context_);
- 
--  background_fetch_context_ = base::MakeRefCounted<BackgroundFetchContext>(
--      weak_factory_.GetWeakPtr(), service_worker_context_, quota_manager_proxy,
--      *devtools_background_services_context_.get());
--
-   background_sync_context_ = base::MakeRefCounted<BackgroundSyncContextImpl>();
-   background_sync_context_->Init(service_worker_context_,
-                                  *devtools_background_services_context_.get());
-@@ -1599,15 +1595,7 @@
-   font_access_manager_ = FontAccessManager::Create();
- 
- #if BUILDFLAG(ENABLE_LIBRARY_CDMS)
--  if (is_in_memory()) {
--    // Pass an empty path if in_memory so that CdmStorage.db is not stored on
--    // disk.
--    cdm_storage_manager_ =
--        std::make_unique<CdmStorageManager>(base::FilePath());
--  } else {
--    cdm_storage_manager_ = std::make_unique<CdmStorageManager>(
--        partition_path_.Append(kCdmStorageDatabaseFileName));
--  }
-+  cdm_storage_manager_ = std::make_unique<CdmStorageManager>(base::FilePath());
- #endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS)
- 
- 
 diff --git a/content/browser/background_fetch/background_fetch_service_impl.cc b/content/browser/background_fetch/background_fetch_service_impl.cc
 --- a/content/browser/background_fetch/background_fetch_service_impl.cc
 +++ b/content/browser/background_fetch/background_fetch_service_impl.cc
-@@ -38,39 +38,7 @@
+@@ -38,39 +38,7 @@ void BackgroundFetchServiceImpl::CreateForWorker(
      const net::NetworkIsolationKey& network_isolation_key,
      const ServiceWorkerVersionBaseInfo& info,
      mojo::PendingReceiver<blink::mojom::BackgroundFetchService> receiver) {
@@ -874,7 +748,7 @@ diff --git a/content/browser/background_fetch/background_fetch_service_impl.cc b
  }
  
  // static
-@@ -79,33 +47,6 @@
+@@ -79,33 +47,6 @@ void BackgroundFetchServiceImpl::CreateForFrame(
      mojo::PendingReceiver<blink::mojom::BackgroundFetchService> receiver) {
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M158);
    CHECK(render_frame_host, base::NotFatalUntil::M158);
@@ -908,40 +782,133 @@ diff --git a/content/browser/background_fetch/background_fetch_service_impl.cc b
  }
  
  BackgroundFetchServiceImpl::BackgroundFetchServiceImpl(
-diff --git a/content/browser/storage_partition_impl_map.cc b/content/browser/storage_partition_impl_map.cc
---- a/content/browser/storage_partition_impl_map.cc
-+++ b/content/browser/storage_partition_impl_map.cc
-@@ -462,7 +462,9 @@
-             partition->GetPath().Append(kWebSQLDirname)));
-   }
+diff --git a/content/browser/browser_context.cc b/content/browser/browser_context.cc
+--- a/content/browser/browser_context.cc
++++ b/content/browser/browser_context.cc
+@@ -72,6 +72,25 @@
+ #include "url/gurl.h"
  
--  partition->GetBackgroundFetchContext()->Initialize();
-+  if (auto* background_fetch = partition->GetBackgroundFetchContext()) {
-+    background_fetch->Initialize();
+ namespace content {
++namespace {
++class NoStoreVideoStats final : public media::VideoDecodeStatsDB {
++ public:
++  void Initialize(InitializeCB callback) override {
++    std::move(callback).Run(false);
 +  }
++  void AppendDecodeStats(const VideoDescKey&,
++                         const DecodeStatsEntry&,
++                         AppendDecodeStatsCB callback) override {
++    std::move(callback).Run(false);
++  }
++  void GetDecodeStats(const VideoDescKey&, GetDecodeStatsCB callback) override {
++    std::move(callback).Run(false, nullptr);
++  }
++  void ClearStats(base::OnceClosure callback) override {
++    std::move(callback).Run();
++  }
++};
++}  // namespace
+ 
+ class PrefetchService;
+ class PrefetchServiceDelegate;
+@@ -469,25 +488,8 @@ variations::VariationsClient* BrowserContext::GetVariationsClient() {
+ std::unique_ptr<media::VideoDecodePerfHistory>
+ BrowserContext::CreateVideoDecodePerfHistory() {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
+-
+-  const char kUseInMemoryDBParamName[] = "db_in_memory";
+-  const bool kUseInMemoryDBDefault = false;
+-  bool use_in_memory_db = base::GetFieldTrialParamByFeatureAsBool(
+-      media::kMediaCapabilitiesWithParameters, kUseInMemoryDBParamName,
+-      kUseInMemoryDBDefault);
+-
+-  std::unique_ptr<media::VideoDecodeStatsDB> stats_db;
+-  if (use_in_memory_db) {
+-    stats_db = std::make_unique<media::InMemoryVideoDecodeStatsDBImpl>(nullptr);
+-  } else {
+-    auto* db_provider =
+-        GetDefaultStoragePartition()->GetProtoDatabaseProvider();
+-
+-    stats_db = media::VideoDecodeStatsDBImpl::Create(
+-        GetPath().Append(FILE_PATH_LITERAL("VideoDecodeStats")), db_provider);
+-  }
+-
+-  return std::make_unique<media::VideoDecodePerfHistory>(std::move(stats_db));
++  return std::make_unique<media::VideoDecodePerfHistory>(
++      std::make_unique<NoStoreVideoStats>());
  }
  
- }  // namespace content
+ FederatedIdentityApiPermissionContextDelegate*
+diff --git a/content/browser/browser_context_impl.cc b/content/browser/browser_context_impl.cc
+--- a/content/browser/browser_context_impl.cc
++++ b/content/browser/browser_context_impl.cc
+@@ -55,6 +55,29 @@
+ #endif
+ 
+ namespace content {
++namespace {
++class NoStoreWebrtcStats final : public media::WebrtcVideoStatsDB {
++ public:
++  void Initialize(InitializeCB callback) override {
++    std::move(callback).Run(false);
++  }
++  void AppendVideoStats(const VideoDescKey&,
++                        const VideoStats&,
++                        AppendVideoStatsCB callback) override {
++    std::move(callback).Run(false);
++  }
++  void GetVideoStats(const VideoDescKey&, GetVideoStatsCB callback) override {
++    std::move(callback).Run(false, std::nullopt);
++  }
++  void GetVideoStatsCollection(const VideoDescKey&,
++                               GetVideoStatsCollectionCB callback) override {
++    std::move(callback).Run(false, std::nullopt);
++  }
++  void ClearStats(base::OnceClosure callback) override {
++    std::move(callback).Run();
++  }
++};
++}  // namespace
+ 
+ namespace {
+ 
+@@ -244,19 +267,9 @@ media::VideoDecodePerfHistory* BrowserContextImpl::GetVideoDecodePerfHistory() {
+ 
+ std::unique_ptr<media::WebrtcVideoPerfHistory>
+ BrowserContextImpl::CreateWebrtcVideoPerfHistory() {
+-  // TODO(crbug.com/40172952): Implement in memory path in
+-  // off_the_record_profile_impl.cc and web_engine_browser_context.cc
+-
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
+-  auto* db_provider =
+-      self_->GetDefaultStoragePartition()->GetProtoDatabaseProvider();
+-
+-  std::unique_ptr<media::WebrtcVideoStatsDB> stats_db =
+-      media::WebrtcVideoStatsDBImpl::Create(
+-          self_->GetPath().Append(FILE_PATH_LITERAL("WebrtcVideoStats")),
+-          db_provider);
+-
+-  return std::make_unique<media::WebrtcVideoPerfHistory>(std::move(stats_db));
++  return std::make_unique<media::WebrtcVideoPerfHistory>(
++      std::make_unique<NoStoreWebrtcStats>());
+ }
+ 
+ media::WebrtcVideoPerfHistory* BrowserContextImpl::GetWebrtcVideoPerfHistory() {
 diff --git a/content/browser/media/cdm_registry_impl.cc b/content/browser/media/cdm_registry_impl.cc
 --- a/content/browser/media/cdm_registry_impl.cc
 +++ b/content/browser/media/cdm_registry_impl.cc
-@@ -471,8 +471,10 @@
+@@ -478,6 +478,7 @@ media::CdmCapabilityOrStatus CdmRegistryImpl::GetCapabilityOrStatus(
+   }
  
-   // `status` could be kUninitialized if HW secure capability checking is not
-   // allowed.
--  const auto [capability, status] = GetCapability(key_system, robustness);
--
-+  auto [capability, status] = GetCapability(key_system, robustness);
-+  if (capability) {
+   if (capability.has_value()) {
 +    capability->session_types.erase(media::CdmSessionType::kPersistentLicense);
-+  }
-   return {IsEnabled(status) ? capability : std::nullopt, status};
- }
- 
+     return std::move(capability).value();
+   }
+   return base::unexpected(media::CdmCapabilityQueryStatus::kUnknown);
 diff --git a/content/browser/media/media_interface_proxy.cc b/content/browser/media/media_interface_proxy.cc
 --- a/content/browser/media/media_interface_proxy.cc
 +++ b/content/browser/media/media_interface_proxy.cc
-@@ -523,8 +523,10 @@
+@@ -541,8 +541,10 @@ void MediaInterfaceProxy::CreateMediaFoundationRenderer(
  }
  #endif  // BUILDFLAG(IS_WIN)
  
@@ -953,41 +920,55 @@ diff --git a/content/browser/media/media_interface_proxy.cc b/content/browser/me
    CHECK(thread_checker_.CalledOnValidThread(), base::NotFatalUntil::M160);
    DVLOG(1) << __func__ << ": cdm_config=" << cdm_config;
  
-diff --git a/extensions/browser/api/declarative_net_request/prefs_helper.cc b/extensions/browser/api/declarative_net_request/prefs_helper.cc
---- a/extensions/browser/api/declarative_net_request/prefs_helper.cc
-+++ b/extensions/browser/api/declarative_net_request/prefs_helper.cc
-@@ -58,7 +58,6 @@
- // However for both of these cases, we want the dynamic ruleset preferences to
- // stay unchanged. Also, this helps provide flexibility to have the dynamic
- // ruleset preference schema diverge from the static one.
--constexpr std::string_view kDynamicRulesetPref = "dnr_dynamic_ruleset";
+diff --git a/content/browser/storage_partition_impl.cc b/content/browser/storage_partition_impl.cc
+--- a/content/browser/storage_partition_impl.cc
++++ b/content/browser/storage_partition_impl.cc
+@@ -1504,10 +1504,6 @@ void StoragePartitionImpl::Initialize(
+   content_index_context_ = base::MakeRefCounted<ContentIndexContextImpl>(
+       browser_context_, service_worker_context_);
  
- base::flat_set<int> GetDisabledStaticRuleIdsFromDict(
-     const base::DictValue* disabled_rule_ids_dict,
-@@ -277,17 +276,11 @@
+-  background_fetch_context_ = base::MakeRefCounted<BackgroundFetchContext>(
+-      weak_factory_.GetWeakPtr(), service_worker_context_, quota_manager_proxy,
+-      *devtools_background_services_context_.get());
+-
+   background_sync_context_ = base::MakeRefCounted<BackgroundSyncContextImpl>();
+   background_sync_context_->Init(service_worker_context_,
+                                  *devtools_background_services_context_.get());
+@@ -1595,15 +1591,7 @@ void StoragePartitionImpl::Initialize(
+   font_access_manager_ = FontAccessManager::Create();
  
- bool PrefsHelper::GetDynamicRulesetChecksum(const ExtensionId& extension_id,
-                                             int& checksum) const {
--  std::string pref =
--      ExtensionPrefs::JoinPrefs({kDynamicRulesetPref, kChecksumKey});
--  return prefs_->ReadPrefAsInteger(extension_id, pref, &checksum);
-+  return false;
+ #if BUILDFLAG(ENABLE_LIBRARY_CDMS)
+-  if (is_in_memory()) {
+-    // Pass an empty path if in_memory so that CdmStorage.db is not stored on
+-    // disk.
+-    cdm_storage_manager_ =
+-        std::make_unique<CdmStorageManager>(base::FilePath());
+-  } else {
+-    cdm_storage_manager_ = std::make_unique<CdmStorageManager>(
+-        partition_path_.Append(kCdmStorageDatabaseFileName));
+-  }
++  cdm_storage_manager_ = std::make_unique<CdmStorageManager>(base::FilePath());
+ #endif  // BUILDFLAG(ENABLE_LIBRARY_CDMS)
+ 
+ 
+diff --git a/content/browser/storage_partition_impl_map.cc b/content/browser/storage_partition_impl_map.cc
+--- a/content/browser/storage_partition_impl_map.cc
++++ b/content/browser/storage_partition_impl_map.cc
+@@ -462,7 +462,9 @@ void StoragePartitionImplMap::PostCreateInitialization(
+             partition->GetPath().Append(kWebSQLDirname)));
+   }
+ 
+-  partition->GetBackgroundFetchContext()->Initialize();
++  if (auto* background_fetch = partition->GetBackgroundFetchContext()) {
++    background_fetch->Initialize();
++  }
  }
  
- void PrefsHelper::SetDynamicRulesetChecksum(const ExtensionId& extension_id,
--                                            int checksum) {
--  std::string pref =
--      ExtensionPrefs::JoinPrefs({kDynamicRulesetPref, kChecksumKey});
--  prefs_->UpdateExtensionPref(extension_id, pref, base::Value(checksum));
--}
-+                                            int checksum) {}
- 
- std::optional<std::set<RulesetID>> PrefsHelper::GetEnabledStaticRulesets(
-     const ExtensionId& extension_id) const {
+ }  // namespace content
 diff --git a/extensions/browser/api/declarative_net_request/declarative_net_request_api.cc b/extensions/browser/api/declarative_net_request/declarative_net_request_api.cc
 --- a/extensions/browser/api/declarative_net_request/declarative_net_request_api.cc
 +++ b/extensions/browser/api/declarative_net_request/declarative_net_request_api.cc
-@@ -115,46 +115,7 @@
+@@ -115,46 +115,7 @@ DeclarativeNetRequestUpdateDynamicRulesFunction::
  
  ExtensionFunction::ResponseAction
  DeclarativeNetRequestUpdateDynamicRulesFunction::Run() {
@@ -1035,7 +1016,7 @@ diff --git a/extensions/browser/api/declarative_net_request/declarative_net_requ
  }
  
  void DeclarativeNetRequestUpdateDynamicRulesFunction::OnDynamicRulesUpdated(
-@@ -175,26 +136,8 @@
+@@ -175,26 +136,8 @@ DeclarativeNetRequestGetDynamicRulesFunction::
  
  ExtensionFunction::ResponseAction
  DeclarativeNetRequestGetDynamicRulesFunction::Run() {
@@ -1064,3 +1045,34 @@ diff --git a/extensions/browser/api/declarative_net_request/declarative_net_requ
  }
  
  void DeclarativeNetRequestGetDynamicRulesFunction::OnDynamicRulesFetched(
+diff --git a/extensions/browser/api/declarative_net_request/prefs_helper.cc b/extensions/browser/api/declarative_net_request/prefs_helper.cc
+--- a/extensions/browser/api/declarative_net_request/prefs_helper.cc
++++ b/extensions/browser/api/declarative_net_request/prefs_helper.cc
+@@ -58,7 +58,6 @@ constexpr std::string_view kUseActionCountAsBadgeText =
+ // However for both of these cases, we want the dynamic ruleset preferences to
+ // stay unchanged. Also, this helps provide flexibility to have the dynamic
+ // ruleset preference schema diverge from the static one.
+-constexpr std::string_view kDynamicRulesetPref = "dnr_dynamic_ruleset";
+ 
+ base::flat_set<int> GetDisabledStaticRuleIdsFromDict(
+     const base::DictValue* disabled_rule_ids_dict,
+@@ -277,17 +276,11 @@ void PrefsHelper::SetStaticRulesetChecksum(
+ 
+ bool PrefsHelper::GetDynamicRulesetChecksum(const ExtensionId& extension_id,
+                                             int& checksum) const {
+-  std::string pref =
+-      ExtensionPrefs::JoinPrefs({kDynamicRulesetPref, kChecksumKey});
+-  return prefs_->ReadPrefAsInteger(extension_id, pref, &checksum);
++  return false;
+ }
+ 
+ void PrefsHelper::SetDynamicRulesetChecksum(const ExtensionId& extension_id,
+-                                            int checksum) {
+-  std::string pref =
+-      ExtensionPrefs::JoinPrefs({kDynamicRulesetPref, kChecksumKey});
+-  prefs_->UpdateExtensionPref(extension_id, pref, base::Value(checksum));
+-}
++                                            int checksum) {}
+ 
+ std::optional<std::set<RulesetID>> PrefsHelper::GetEnabledStaticRulesets(
+     const ExtensionId& extension_id) const {

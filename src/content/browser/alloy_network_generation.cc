@@ -337,6 +337,18 @@ network::mojom::NetworkContext* GetAlloyNetworkContextForDocument(
   return frame->GetStoragePartition()->GetNetworkContext();
 }
 
+bool AlloyDocumentUsesSharedNetworkContext(RenderFrameHostImpl* frame) {
+  if (!AlloyDocumentStateAdmitted(frame))
+    return false;
+  const auto selected = GetAlloyEmbeddedStateForDocument(frame);
+  if (selected.temporary || selected.temporary_admission_closed)
+    return false;
+  const auto* policy = alloy::site_records::RequestContextPolicy::Get(
+      *frame->GetBrowserContext());
+  return !policy ||
+         policy->network_state() != alloy::site_records::NetworkState::kCut;
+}
+
 void RetireAlloyNetworkGenerationForDocument(RenderFrameHostImpl* frame) {
   if (auto* data = AlloyDocumentNetworkData::GetForCurrentDocument(frame))
     data->Retire();

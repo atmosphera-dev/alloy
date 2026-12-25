@@ -6,7 +6,7 @@
 #include "content/browser/file_system_access/file_system_access_directory_handle_impl.h"
 #include "content/browser/file_system_access/file_system_access_file_handle_impl.h"
 #include "content/browser/file_system_access/file_system_chooser.h"
-#include "content/browser/web_contents_based_canceller.h"
+#include "content/public/browser/web_contents_based_canceller.h"
 namespace content {
 CONTENT_EXPORT bool UsesAlloyGuestExternalFiles(const storage::FileSystemURL& url);
 CONTENT_EXPORT std::unique_ptr<FileSystemAccessFileHandleImpl> CreateAlloyGuestFileHandle(

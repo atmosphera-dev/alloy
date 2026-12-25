@@ -1,32 +1,6 @@
---- a/content/browser/dom_storage/dom_storage_context_wrapper.h
-+++ b/content/browser/dom_storage/dom_storage_context_wrapper.h
-@@ -6,6 +6,7 @@
- #define CONTENT_BROWSER_DOM_STORAGE_DOM_STORAGE_CONTEXT_WRAPPER_H_
- 
- #include <map>
-+#include <memory>
- #include <optional>
- #include <string>
- 
-@@ -41,6 +42,7 @@
- class SessionStorageNamespaceHandleImpl;
- class RenderFrameHostImpl;
- class StoragePartitionImpl;
-+class AlloySessionStorageRouter;
- 
- // This is owned by Storage Partition and encapsulates all its dom storage
- // state.
-@@ -195,6 +197,7 @@
-   // Connections to the partition's Session and Local Storage control interfaces
-   // within the Storage Service.
-   mojo::Remote<storage::mojom::SessionStorageControl> session_storage_control_;
-+  std::unique_ptr<AlloySessionStorageRouter> session_storage_router_;
-   mojo::Remote<storage::mojom::LocalStorageControl> local_storage_control_;
- 
-   std::optional<storage::StoragePolicyObserver> storage_policy_observer_;
 --- a/content/browser/dom_storage/dom_storage_context_wrapper.cc
 +++ b/content/browser/dom_storage/dom_storage_context_wrapper.cc
-@@ -144,6 +144,13 @@
+@@ -145,6 +145,13 @@ storage::mojom::SessionStorageControl*
  DOMStorageContextWrapper::GetSessionStorageControl() {
    if (!session_storage_control_)
      return nullptr;
@@ -40,7 +14,7 @@
    return session_storage_control_.get();
  }
  
-@@ -173,7 +180,7 @@
+@@ -174,7 +181,7 @@ void DOMStorageContextWrapper::GetSessionStorageUsage(
      return;
    }
  
@@ -49,7 +23,7 @@
        base::BindOnce(&AdaptSessionStorageUsageInfo, std::move(callback)));
  }
  
-@@ -210,7 +217,7 @@
+@@ -211,7 +218,7 @@ void DOMStorageContextWrapper::DeleteSessionStorage(
      std::move(callback).Run();
      return;
    }
@@ -58,7 +32,7 @@
        usage_info.storage_key, usage_info.namespace_id, std::move(callback));
  }
  
-@@ -223,7 +230,7 @@
+@@ -224,7 +231,7 @@ void DOMStorageContextWrapper::PerformSessionStorageCleanup(
      return;
    }
  
@@ -67,7 +41,7 @@
  }
  
  scoped_refptr<SessionStorageNamespaceHandle>
-@@ -239,7 +246,7 @@
+@@ -240,7 +247,7 @@ void DOMStorageContextWrapper::StartScavengingUnusedSessionStorage() {
      return;
    }
  
@@ -76,7 +50,7 @@
  }
  
  void DOMStorageContextWrapper::SetForceKeepSessionState() {
-@@ -257,6 +264,7 @@
+@@ -258,6 +265,7 @@ void DOMStorageContextWrapper::Shutdown() {
    partition_ = nullptr;
  
    // Signals the implementation to perform shutdown operations.
@@ -84,7 +58,7 @@
    session_storage_control_.reset();
    local_storage_control_.reset();
  
-@@ -266,7 +274,7 @@
+@@ -267,7 +275,7 @@ void DOMStorageContextWrapper::Shutdown() {
  
  void DOMStorageContextWrapper::Flush() {
    if (session_storage_control_)
@@ -93,7 +67,7 @@
    if (local_storage_control_)
      local_storage_control_->Flush();
  }
-@@ -330,7 +338,7 @@
+@@ -335,7 +343,7 @@ void DOMStorageContextWrapper::BindNamespace(
    }
  
    CHECK(session_storage_control_, base::NotFatalUntil::M158);
@@ -102,19 +76,18 @@
  }
  
  void DOMStorageContextWrapper::BindStorageArea(
-@@ -340,14 +348,41 @@
-     mojo::PendingReceiver<blink::mojom::StorageArea> receiver,
-     ChildProcessSecurityPolicyImpl::Handle security_policy_handle,
-     mojo::ReportBadMessageCallback bad_message_callback) {
+@@ -349,14 +357,41 @@ void DOMStorageContextWrapper::BindStorageArea(
+     std::move(bad_message_callback).Run(storage::kInvalidNamespaceIdError);
+     return;
+   }
 +  const auto process_id = security_policy_handle.child_id();
 +  RenderFrameHostImpl* frame = nullptr;
    if (!IsRequestValid(StorageType::kSessionStorage, storage_key,
                        local_frame_token, std::move(security_policy_handle),
 -                      std::move(bad_message_callback))) {
--    return;
 +                      std::move(bad_message_callback), &frame)) {
-+    return;
-+  }
+     return;
+   }
 +  if (partition_) {
 +    if (!frame && storage_key.nonce()) {
 +      frame = FindStorageFrame(process_id, partition_, storage_key);
@@ -139,7 +112,7 @@
 +        return;
 +      }
 +    }
-   }
++  }
    CHECK(session_storage_control_, base::NotFatalUntil::M158);
 -  session_storage_control_->BindStorageArea(storage_key, namespace_id,
 -                                            std::move(receiver));
@@ -148,7 +121,7 @@
  }
  
  bool DOMStorageContextWrapper::IsRequestValid(
-@@ -420,8 +455,8 @@
+@@ -429,8 +464,8 @@ void DOMStorageContextWrapper::OnSessionStorageDisconnected() {
    // namespaces.
    base::AutoLock lock(alive_namespaces_lock_);
    for (const auto& entry : alive_namespaces_)
@@ -159,7 +132,7 @@
  
    partition_->ResetSessionStorageConnections();
  }
-@@ -430,6 +465,7 @@
+@@ -439,6 +474,7 @@ void DOMStorageContextWrapper::MaybeBindSessionStorageControl(
      bool clear_on_open) {
    if (!partition_)
      return;
@@ -167,7 +140,7 @@
    session_storage_control_.reset();
    partition_->GetStorageService()->BindSessionStorageControl(
        partition_->GetStoragePartitionPath(), clear_on_open,
-@@ -492,7 +528,7 @@
+@@ -501,7 +537,7 @@ void DOMStorageContextWrapper::PurgeMemory(PurgeOption purge_option) {
  
    if (purge_option == PURGE_AGGRESSIVE) {
      CHECK(session_storage_control_, base::NotFatalUntil::M158);
@@ -176,3 +149,29 @@
      local_storage_control_->PurgeMemory();
    }
  }
+--- a/content/browser/dom_storage/dom_storage_context_wrapper.h
++++ b/content/browser/dom_storage/dom_storage_context_wrapper.h
+@@ -6,6 +6,7 @@
+ #define CONTENT_BROWSER_DOM_STORAGE_DOM_STORAGE_CONTEXT_WRAPPER_H_
+ 
+ #include <map>
++#include <memory>
+ #include <optional>
+ #include <string>
+ 
+@@ -41,6 +42,7 @@ namespace content {
+ class SessionStorageNamespaceHandleImpl;
+ class RenderFrameHostImpl;
+ class StoragePartitionImpl;
++class AlloySessionStorageRouter;
+ 
+ // This is owned by Storage Partition and encapsulates all its dom storage
+ // state.
+@@ -195,6 +197,7 @@ class CONTENT_EXPORT DOMStorageContextWrapper
+   // Connections to the partition's Session and Local Storage control interfaces
+   // within the Storage Service.
+   mojo::Remote<storage::mojom::SessionStorageControl> session_storage_control_;
++  std::unique_ptr<AlloySessionStorageRouter> session_storage_router_;
+   mojo::Remote<storage::mojom::LocalStorageControl> local_storage_control_;
+ 
+   std::optional<storage::StoragePolicyObserver> storage_policy_observer_;

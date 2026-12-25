@@ -1,6 +1,16 @@
+--- a/extensions/browser/api/storage/BUILD.gn
++++ b/extensions/browser/api/storage/BUILD.gn
+@@ -51,6 +51,7 @@ source_set("storage") {
+   ]
+ 
+   deps = [
++    "//brave/alloy/site_records:capabilities",
+     ":settings_namespace",
+     ":settings_observer",
+     "//base",
 --- a/extensions/browser/api/storage/storage_frontend.cc
 +++ b/extensions/browser/api/storage/storage_frontend.cc
-@@ -20,6 +20,7 @@
+@@ -21,6 +21,7 @@
  #include "base/strings/string_util.h"
  #include "base/strings/stringprintf.h"
  #include "base/trace_event/trace_event.h"
@@ -8,7 +18,7 @@
  #include "components/value_store/value_store_factory.h"
  #include "content/public/browser/browser_context.h"
  #include "content/public/browser/browser_thread.h"
-@@ -242,6 +243,11 @@
+@@ -244,6 +245,11 @@ void StorageFrontend::Init(
    TRACE_EVENT0("browser,startup", "StorageFrontend::Init");
  
    DCHECK_CURRENTLY_ON(BrowserThread::UI);
@@ -20,13 +30,3 @@
    DCHECK(!browser_context_->IsOffTheRecord());
  
    caches_[settings_namespace::LOCAL] = new LocalValueStoreCache(factory);
---- a/extensions/browser/api/storage/BUILD.gn
-+++ b/extensions/browser/api/storage/BUILD.gn
-@@ -57,6 +57,7 @@
-   configs += [ "//build/config/compiler:wexit_time_destructors" ]
- 
-   deps = [
-+    "//brave/alloy/site_records:capabilities",
-     ":settings_namespace",
-     ":settings_observer",
-     "//base",

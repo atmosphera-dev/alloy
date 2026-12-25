@@ -1,0 +1,15 @@
+diff --git a/chrome/common/chrome_features.cc b/chrome/common/chrome_features.cc
+--- a/chrome/common/chrome_features.cc
++++ b/chrome/common/chrome_features.cc
+@@ -1219,9 +1219,9 @@ BASE_FEATURE(kHappinessTrackingSurveysForDesktopScheduledRestart,
+ BASE_OVERRIDDEN_FEATURE(kHttpsFirstBalancedMode, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+ // Automatically enables HTTPS-First Mode in a balanced configuration when
+-// possible.
++// possible. Off in Alloy: warnings before plain HTTP pages are the app's choice.
+ BASE_FEATURE(kHttpsFirstBalancedModeAutoEnable,
+-             base::FEATURE_ENABLED_BY_DEFAULT);
++             base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+ // Kill switch for crbug.com/40892208.
+ BASE_FEATURE(kHttpsFirstModeForAdvancedProtectionUsers,

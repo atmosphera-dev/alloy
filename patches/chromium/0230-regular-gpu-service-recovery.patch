@@ -1,81 +1,3 @@
---- a/content/browser/gpu/gpu_process_host.h
-+++ b/content/browser/gpu/gpu_process_host.h
-@@ -12,6 +12,7 @@
- #include <string>
- 
- #include "base/atomicops.h"
-+#include "base/callback_list.h"
- #include "base/functional/callback.h"
- #include "base/location.h"
- #include "base/memory/weak_ptr.h"
-@@ -70,6 +71,9 @@
-   CONTENT_EXPORT static AlloyGuestService GetAlloyGuestService();
-   using AlloyGuestCrashCallback =
-       base::RepeatingCallback<void(AlloyGuestService, base::TimeTicks)>;
-+  // Subscribe without clobbering other observers (guest or regular OSR).
-+  CONTENT_EXPORT static base::CallbackListSubscription
-+  AddAlloyGpuCrashCallback(AlloyGuestCrashCallback callback);
-   CONTENT_EXPORT static void SetAlloyGuestCrashCallback(
-       AlloyGuestCrashCallback callback);
- #endif
---- a/content/browser/gpu/gpu_process_host.cc
-+++ b/content/browser/gpu/gpu_process_host.cc
-@@ -379,9 +379,17 @@
- std::array<GpuProcessHost*, GPU_PROCESS_KIND_COUNT> g_gpu_process_hosts;
- 
- #if BUILDFLAG(IS_LINUX)
--GpuProcessHost::AlloyGuestCrashCallback& GuestCrashCallbackStorage() {
--  static base::NoDestructor<GpuProcessHost::AlloyGuestCrashCallback> callback;
--  return *callback;
-+using AlloyGpuCrashCallbackList = base::RepeatingCallbackList<void(
-+    GpuProcessHost::AlloyGuestService, base::TimeTicks)>;
-+
-+AlloyGpuCrashCallbackList& GuestCrashCallbackStorage() {
-+  static base::NoDestructor<AlloyGpuCrashCallbackList> callbacks;
-+  return *callbacks;
-+}
-+
-+base::CallbackListSubscription& LegacyGuestCrashSubscriptionStorage() {
-+  static base::NoDestructor<base::CallbackListSubscription> subscription;
-+  return *subscription;
- }
- #endif
- 
-@@ -774,9 +782,17 @@
-           host->GetFallbackCrashLimit(), base::Minutes(GetForgiveMinutes(mode))};
- }
- 
-+base::CallbackListSubscription GpuProcessHost::AddAlloyGpuCrashCallback(
-+    AlloyGuestCrashCallback callback) {
-+  CHECK_CURRENTLY_ON(BrowserThread::UI);
-+  return GuestCrashCallbackStorage().Add(std::move(callback));
-+}
-+
- void GpuProcessHost::SetAlloyGuestCrashCallback(AlloyGuestCrashCallback callback) {
-   CHECK_CURRENTLY_ON(BrowserThread::UI);
--  GuestCrashCallbackStorage() = std::move(callback);
-+  LegacyGuestCrashSubscriptionStorage() =
-+      callback ? GuestCrashCallbackStorage().Add(std::move(callback))
-+               : base::CallbackListSubscription();
- }
- #endif
- 
-@@ -1550,11 +1566,10 @@
-   IncrementCrashCount(mode_);
- #if BUILDFLAG(IS_LINUX)
-   alloy_guest_service_initialized_ = false;
--  if (auto& callback = GuestCrashCallbackStorage()) {
--    callback.Run({host_id_, mode_, false, GetFallbackCrashLimit(),
--                  base::Minutes(GetForgiveMinutes(mode_))},
--                 base::TimeTicks::Now());
--  }
-+  GuestCrashCallbackStorage().Notify(
-+      AlloyGuestService{host_id_, mode_, false, GetFallbackCrashLimit(),
-+                        base::Minutes(GetForgiveMinutes(mode_))},
-+      base::TimeTicks::Now());
- #endif
-   auto* const histogram = GetProcessLifetimeUmaName(mode_);
-   if (histogram) {
 --- a/components/viz/host/client_frame_sink_video_capturer.cc
 +++ b/components/viz/host/client_frame_sink_video_capturer.cc
 @@ -91,6 +91,14 @@ void ClientFrameSinkVideoCapturer::SetIsSecure(bool is_secure) {
@@ -137,7 +59,7 @@
  void FrameSinkVideoCapturerImpl::ChangeTarget(
      const std::optional<VideoCaptureTarget>& target,
      uint32_t sub_capture_version) {
-@@ -1433,11 +1439,12 @@ void FrameSinkVideoCapturerImpl::DidCopyFrame(
+@@ -1441,11 +1447,12 @@ void FrameSinkVideoCapturerImpl::DidCopyFrame(
        if (result->IsEmpty()) {
  #if BUILDFLAG(IS_LINUX)
          // A generic empty result can be normal same-source coalescing. Only
@@ -202,7 +124,7 @@
    // Returns number of copy output result callbacks that have been prepared to
    // be sent back to the capturer. A new result callback is inserted every
    // time a new CopyOutputRequest arrives and does not correspond to the
-@@ -607,6 +618,7 @@ class FakeCapturableFrameSink : public CapturableFrameSink {
+@@ -613,6 +624,7 @@ class FakeCapturableFrameSink : public CapturableFrameSink {
    gfx::Rect crop_bounds_;
    gfx::Rect capture_bounds_;
    std::vector<base::OnceClosure> results_;
@@ -210,7 +132,25 @@
    bool last_copy_request_is_secure_ = false;
  };
  
-@@ -2660,4 +2672,92 @@ INSTANTIATE_TEST_SUITE_P(
+@@ -1621,7 +1633,7 @@ TEST_P(FrameSinkVideoCapturerTest, RefreshRecoversAfterCaptureVersionChange) {
+   frame_sink_.SendCopyOutputResult(1);
+   ASSERT_EQ(1, consumer.num_frames_received());
+   EXPECT_EQ(media::CaptureVersion(kSourceId, 1),
+-            consumer.TakeFrame(0)->metadata().capture_version);
++            consumer.TakeFrame(0)->metadata().capture.version);
+   EXPECT_FALSE(IsRefreshRetryTimerRunning());
+   consumer.SendDoneNotification(0);
+ 
+@@ -1631,7 +1643,7 @@ TEST_P(FrameSinkVideoCapturerTest, RefreshRecoversAfterCaptureVersionChange) {
+   EXPECT_EQ(2, frame_sink_.num_copy_results());
+   ASSERT_EQ(2, consumer.num_frames_received());
+   EXPECT_EQ(media::CaptureVersion(kSourceId, 1),
+-            consumer.TakeFrame(1)->metadata().capture_version);
++            consumer.TakeFrame(1)->metadata().capture.version);
+   consumer.SendDoneNotification(1);
+   StopCapture();
+ }
+@@ -2724,4 +2736,92 @@ INSTANTIATE_TEST_SUITE_P(
      FrameSinkVideoCapturerTest,
      testing::ValuesIn(GetFrameSinkVideoCapturerTestParams()));
  
@@ -313,9 +253,87 @@
    void ChangeTarget(const std::optional<viz::VideoCaptureTarget>& target,
                      uint32_t sub_capture_target_version) final {
      frame_sink_id_ = target ? target->frame_sink_id : viz::FrameSinkId();
+--- a/content/browser/gpu/gpu_process_host.cc
++++ b/content/browser/gpu/gpu_process_host.cc
+@@ -379,9 +379,17 @@ enum GPUProcessLifetimeEvent {
+ std::array<GpuProcessHost*, GPU_PROCESS_KIND_COUNT> g_gpu_process_hosts;
+ 
+ #if BUILDFLAG(IS_LINUX)
+-GpuProcessHost::AlloyGuestCrashCallback& GuestCrashCallbackStorage() {
+-  static base::NoDestructor<GpuProcessHost::AlloyGuestCrashCallback> callback;
+-  return *callback;
++using AlloyGpuCrashCallbackList = base::RepeatingCallbackList<void(
++    GpuProcessHost::AlloyGuestService, base::TimeTicks)>;
++
++AlloyGpuCrashCallbackList& GuestCrashCallbackStorage() {
++  static base::NoDestructor<AlloyGpuCrashCallbackList> callbacks;
++  return *callbacks;
++}
++
++base::CallbackListSubscription& LegacyGuestCrashSubscriptionStorage() {
++  static base::NoDestructor<base::CallbackListSubscription> subscription;
++  return *subscription;
+ }
+ #endif
+ 
+@@ -772,9 +780,17 @@ GpuProcessHost::AlloyGuestService GpuProcessHost::GetAlloyGuestService() {
+           host->GetFallbackCrashLimit(), base::Minutes(GetForgiveMinutes(mode))};
+ }
+ 
++base::CallbackListSubscription GpuProcessHost::AddAlloyGpuCrashCallback(
++    AlloyGuestCrashCallback callback) {
++  CHECK_CURRENTLY_ON(BrowserThread::UI);
++  return GuestCrashCallbackStorage().Add(std::move(callback));
++}
++
+ void GpuProcessHost::SetAlloyGuestCrashCallback(AlloyGuestCrashCallback callback) {
+   CHECK_CURRENTLY_ON(BrowserThread::UI);
+-  GuestCrashCallbackStorage() = std::move(callback);
++  LegacyGuestCrashSubscriptionStorage() =
++      callback ? GuestCrashCallbackStorage().Add(std::move(callback))
++               : base::CallbackListSubscription();
+ }
+ #endif
+ 
+@@ -1548,11 +1564,10 @@ void GpuProcessHost::RecordProcessCrash() {
+   IncrementCrashCount(mode_);
+ #if BUILDFLAG(IS_LINUX)
+   alloy_guest_service_initialized_ = false;
+-  if (auto& callback = GuestCrashCallbackStorage()) {
+-    callback.Run({host_id_, mode_, false, GetFallbackCrashLimit(),
+-                  base::Minutes(GetForgiveMinutes(mode_))},
+-                 base::TimeTicks::Now());
+-  }
++  GuestCrashCallbackStorage().Notify(
++      AlloyGuestService{host_id_, mode_, false, GetFallbackCrashLimit(),
++                        base::Minutes(GetForgiveMinutes(mode_))},
++      base::TimeTicks::Now());
+ #endif
+   auto* const histogram = GetProcessLifetimeUmaName(mode_);
+   if (histogram) {
+--- a/content/browser/gpu/gpu_process_host.h
++++ b/content/browser/gpu/gpu_process_host.h
+@@ -12,6 +12,7 @@
+ #include <string>
+ 
+ #include "base/atomicops.h"
++#include "base/callback_list.h"
+ #include "base/functional/callback.h"
+ #include "base/location.h"
+ #include "base/memory/weak_ptr.h"
+@@ -70,6 +71,9 @@ class GpuProcessHost final : public BrowserChildProcessHostDelegate,
+   CONTENT_EXPORT static AlloyGuestService GetAlloyGuestService();
+   using AlloyGuestCrashCallback =
+       base::RepeatingCallback<void(AlloyGuestService, base::TimeTicks)>;
++  // Subscribe without clobbering other observers (guest or regular OSR).
++  CONTENT_EXPORT static base::CallbackListSubscription
++  AddAlloyGpuCrashCallback(AlloyGuestCrashCallback callback);
+   CONTENT_EXPORT static void SetAlloyGuestCrashCallback(
+       AlloyGuestCrashCallback callback);
+ #endif
 --- a/content/browser/media/capture/frame_sink_video_capture_device_unittest.cc
 +++ b/content/browser/media/capture/frame_sink_video_capture_device_unittest.cc
-@@ -108,6 +108,7 @@ class MockFrameSinkVideoCapturer : public viz::mojom::FrameSinkVideoCapturer {
+@@ -109,6 +109,7 @@ class MockFrameSinkVideoCapturer : public viz::mojom::FrameSinkVideoCapturer {
                      bool use_fixed_aspect_ratio));
    MOCK_METHOD1(SetAutoThrottlingEnabled, void(bool));
    MOCK_METHOD1(SetIsSecure, void(bool));

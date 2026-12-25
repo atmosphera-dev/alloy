@@ -1,11 +1,14 @@
 --- a/content/browser/zygote_host/zygote_host_impl_linux.cc
 +++ b/content/browser/zygote_host/zygote_host_impl_linux.cc
-@@ -21,2 +21,3 @@
+@@ -19,4 +19,5 @@
  #include "base/process/memory.h"
+ #include "base/strings/strcat.h"
 +#include "base/process/alloy_guest_runtime.h"
  #include "base/strings/string_number_conversions.h"
-@@ -118,3 +119,4 @@
+ #include "base/time/time.h"
+@@ -133,4 +134,5 @@ void ZygoteHostImpl::Init(const base::CommandLine& command_line) {
    } else if (!command_line.HasSwitch(
                   sandbox::policy::switches::kDisableSetuidSandbox) &&
 +             !alloy_guest_is_runtime() &&
               !sandbox_binary_.empty()) {
+     use_suid_sandbox_ = true;

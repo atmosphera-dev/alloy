@@ -16,6 +16,7 @@
 #include "content/public/browser/child_process_host.h"
 #include "mojo/public/cpp/bindings/message.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/blink/public/common/dom_storage/session_storage_namespace_id.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
 #include "third_party/blink/public/common/tokens/tokens.h"
 #include "third_party/blink/public/mojom/dom_storage/storage_area.mojom.h"
@@ -29,8 +30,8 @@ class DOMStorageContextWrapperTest : public ChromeRenderViewHostTestHarness {
     ChromeRenderViewHostTestHarness::SetUp();
     context_ = base::MakeRefCounted<DOMStorageContextWrapper>(nullptr);
     auto* security_policy = ChildProcessSecurityPolicyImpl::GetInstance();
-    security_policy->Add(kTestProcessIdOrigin1, profile());
-    security_policy->Add(kTestProcessIdOrigin2, profile());
+    security_policy->Add(kTestProcessIdOrigin1);
+    security_policy->Add(kTestProcessIdOrigin2);
     security_policy->AddFutureIsolatedOrigins(
         {test_storage_key1_.origin(), test_storage_key2_.origin()},
         ChildProcessSecurityPolicy::IsolatedOriginSource::TEST);
@@ -70,7 +71,7 @@ class DOMStorageContextWrapperTest : public ChromeRenderViewHostTestHarness {
         process_id);
   }
   const std::string test_namespace_id_{
-      base::Uuid::GenerateRandomV4().AsLowercaseString()};
+      blink::AllocateSessionStorageNamespaceId()};
   const blink::StorageKey test_storage_key1_{
       blink::StorageKey::CreateFromStringForTesting("https://host1.com/")};
   const blink::StorageKey test_storage_key2_{

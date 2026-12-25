@@ -1,7 +1,7 @@
 --- a/BUILD.gn
 +++ b/BUILD.gn
-@@ -326,3 +326,11 @@
-   ]
+@@ -334,4 +334,12 @@ group("cef") {
+   }
  
 +  if (is_linux) {
 +    deps += [
@@ -12,7 +12,9 @@
 +  }
 +
    if (is_win) {
-@@ -1162,2 +1170,13 @@
+     deps += [
+@@ -1198,4 +1206,15 @@ source_set("libcef_static") {
+   }
    deps += [ "//brave/alloy/site_records:capabilities" ]
 +  if (is_linux) {
 +    deps += [ "//brave/alloy/guest:session" ]
@@ -26,3 +28,4 @@
 +    sources += [ "//brave/alloy/guest/session/unavailable.cc" ]
 +  }
    sources += [ "libcef/browser/alloy/profile_store.cc" ]
+   deps += [ "//brave/alloy/site_records:auto_lock",

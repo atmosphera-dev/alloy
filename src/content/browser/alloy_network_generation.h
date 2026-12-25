@@ -63,6 +63,11 @@ network::mojom::NetworkContext* GetAlloyNetworkContextForDocument(
 void SetAlloyNetworkGenerationForDocument(
     RenderFrameHostImpl* frame,
     scoped_refptr<AlloyNetworkGeneration> generation);
+// True when the document's requests use the storage partition's own context.
+// Any other context can close with the document's data, so nothing may be sent
+// to it after that data is destroyed. Never creates a context.
+CONTENT_EXPORT bool AlloyDocumentUsesSharedNetworkContext(
+    RenderFrameHostImpl* frame);
 // Called by the canonical document owner before any teardown callback. Borrowed
 // subframe/worker references cannot extend a top-level generation's authority.
 void RetireAlloyNetworkGenerationForDocument(RenderFrameHostImpl* frame);

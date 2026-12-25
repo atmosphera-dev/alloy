@@ -1,6 +1,129 @@
+--- a/components/brave_component_updater/browser/BUILD.gn
++++ b/components/brave_component_updater/browser/BUILD.gn
+@@ -73,6 +73,7 @@ component("browser") {
+   ]
+ 
+   deps = [
++    "//brave/alloy:data_paths",
+     "//base",
+     "//components/component_updater",
+     "//components/crx_file",
+--- a/components/brave_component_updater/browser/local_data_files_service.cc
++++ b/components/brave_component_updater/browser/local_data_files_service.cc
+@@ -6,6 +6,11 @@
+ #include "brave/components/brave_component_updater/browser/local_data_files_service.h"
+ 
+ #include "brave/components/brave_component_updater/browser/local_data_files_observer.h"
++#include "base/functional/bind.h"
++#include "base/location.h"
++#include "base/task/sequenced_task_runner.h"
++#include "brave/alloy/bundled_data.h"
++#include "components/crx_file/id_util.h"
+ 
+ using brave_component_updater::BraveComponent;
+ 
+@@ -23,9 +28,12 @@ LocalDataFilesService::~LocalDataFilesService() {
+ bool LocalDataFilesService::Start() {
+   if (initialized_)
+     return true;
+-  Register(kLocalDataFilesComponentName,
+-           kLocalDataFilesComponentPublicKeySHA256);
+   initialized_ = true;
++  if (const auto data_dir = alloy::DataDirectory()) {
++    OnComponentReady(
++        crx_file::id_util::GenerateIdFromHash(kLocalDataFilesComponentPublicKeySHA256),
++        data_dir->AppendASCII("lists/local-data"), "{}");
++  }
+   return true;
+ }
+ 
+@@ -33,12 +41,30 @@ void LocalDataFilesService::OnComponentReady(
+     const std::string& component_id,
+     const base::FilePath& install_dir,
+     const std::string& manifest) {
++  ready_component_id_ = component_id;
++  ready_install_dir_ = install_dir;
++  ready_manifest_ = manifest;
+   for (auto& observer : observers_)
+     observer.OnComponentReady(component_id, install_dir, manifest);
+ }
+ 
+ void LocalDataFilesService::AddObserver(LocalDataFilesObserver* observer) {
+   observers_.AddObserver(observer);
++  if (!ready_install_dir_.empty()) {
++    // Observers register in their base constructor. Replay after construction,
++    // and check membership so destruction before delivery is safe.
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(&LocalDataFilesService::NotifyObserver,
++                                 weak_factory_.GetWeakPtr(),
++                                 base::Unretained(observer)));
++  }
++}
++
++void LocalDataFilesService::NotifyObserver(LocalDataFilesObserver* observer) {
++  if (observers_.HasObserver(observer)) {
++    observer->OnComponentReady(ready_component_id_, ready_install_dir_,
++                              ready_manifest_);
++  }
+ }
+ 
+ void LocalDataFilesService::RemoveObserver(LocalDataFilesObserver* observer) {
+--- a/components/brave_component_updater/browser/local_data_files_service.h
++++ b/components/brave_component_updater/browser/local_data_files_service.h
+@@ -14,6 +14,7 @@
+ #include "base/component_export.h"
+ #include "base/files/file_path.h"
+ #include "base/observer_list.h"
++#include "base/memory/weak_ptr.h"
+ #include "brave/components/brave_component_updater/browser/brave_component.h"
+ #include "crypto/sha2.h"
+ 
+@@ -50,8 +51,13 @@ class COMPONENT_EXPORT(BRAVE_COMPONENT_UPDATER) LocalDataFilesService
+       const std::string& manifest) override;
+ 
+  private:
++  void NotifyObserver(LocalDataFilesObserver* observer);
+   bool initialized_;
++  std::string ready_component_id_;
++  base::FilePath ready_install_dir_;
++  std::string ready_manifest_;
+   base::ObserverList<LocalDataFilesObserver>::Unchecked observers_;
++  base::WeakPtrFactory<LocalDataFilesService> weak_factory_{this};
+ };
+ 
+ // Creates the LocalDataFilesService
+--- a/components/brave_shields/core/browser/BUILD.gn
++++ b/components/brave_shields/core/browser/BUILD.gn
+@@ -41,6 +41,7 @@ static_library("browser") {
+     "filter_list_catalog_entry.h",
+   ]
+   deps = [
++    "//brave/alloy:data_paths",
+     "//base",
+     "//brave/components/brave_component_updater/browser",
+     "//brave/components/brave_shields/core/common",
+--- a/components/brave_shields/core/browser/ad_block_component_filters_provider.cc
++++ b/components/brave_shields/core/browser/ad_block_component_filters_provider.cc
+@@ -106,16 +106,10 @@ void AdBlockComponentFiltersProvider::OnComponentReady(
+   TRACE_EVENT(
+       "brave.adblock", "AdBlockComponentFiltersProvider::OnComponentReady",
+       perfetto::TerminatingFlow::FromPointer(this), "path", path.value());
+-  base::FilePath old_path = component_path_;
+   component_path_ = path;
+ 
+   NotifyObservers(engine_is_default_);
+ 
+-  if (!old_path.empty()) {
+-    base::ThreadPool::PostTask(
+-        FROM_HERE, {base::TaskPriority::BEST_EFFORT, base::MayBlock()},
+-        base::BindOnce(IgnoreResult(&base::DeletePathRecursively), old_path));
+-  }
+ }
+ 
+ bool AdBlockComponentFiltersProvider::IsInitialized() const {
 --- a/components/brave_shields/core/browser/ad_block_component_installer.cc
 +++ b/components/brave_shields/core/browser/ad_block_component_installer.cc
-@@ -5,134 +5,20 @@
+@@ -5,133 +5,20 @@
  
  #include "brave/components/brave_shields/core/browser/ad_block_component_installer.h"
  
@@ -10,7 +133,6 @@
 -
 -#include "base/containers/span.h"
  #include "base/functional/bind.h"
--#include "base/functional/callback.h"
 -#include "brave/components/brave_component_updater/browser/brave_on_demand_updater.h"
 -#include "brave/components/brave_shields/core/common/brave_shield_constants.h"
 -#include "components/component_updater/component_installer.h"
@@ -19,7 +141,7 @@
 +#include "base/task/sequenced_task_runner.h"
 +#include "brave/alloy/bundled_data.h"
  #include "components/crx_file/id_util.h"
--#include "crypto/sha2.h"
+-#include "crypto/hash.h"
 -
 -using brave_component_updater::BraveOnDemandUpdater;
  
@@ -31,7 +153,7 @@
 -    : public component_updater::ComponentInstallerPolicy {
 - public:
 -  AdBlockComponentInstallerPolicy(
--      base::span<const uint8_t, crypto::kSHA256Length> component_hash,
+-      base::span<const uint8_t, crypto::hash::kSha256Size> component_hash,
 -      const std::string& component_name,
 -      OnComponentReadyCallback callback);
 -  ~AdBlockComponentInstallerPolicy() override;
@@ -62,11 +184,11 @@
 - private:
 -  const std::string component_name_;
 -  OnComponentReadyCallback ready_callback_;
--  std::array<uint8_t, crypto::kSHA256Length> component_hash_;
+-  std::array<uint8_t, crypto::hash::kSha256Size> component_hash_;
 -};
 -
 -AdBlockComponentInstallerPolicy::AdBlockComponentInstallerPolicy(
--    base::span<const uint8_t, crypto::kSHA256Length> component_hash,
+-    base::span<const uint8_t, crypto::hash::kSha256Size> component_hash,
 -    const std::string& component_name,
 -    OnComponentReadyCallback callback)
 -    : component_name_(component_name), ready_callback_(callback) {
@@ -143,7 +265,7 @@
  }
  
  }  // namespace
-@@ -140,57 +26,29 @@
+@@ -139,37 +26,17 @@ void OnRegistered(const std::string& component_id) {
  void RegisterAdBlockDefaultResourceComponent(
      component_updater::ComponentUpdateService* cus,
      OnComponentReadyCallback callback) {
@@ -185,10 +307,8 @@
  }
  
  void RegisterAdBlockFiltersComponent(
-     component_updater::ComponentUpdateService* cus,
--    base::span<const uint8_t, crypto::kSHA256Length>
--        component_public_key_sha256,
-+    base::span<const uint8_t, crypto::kSHA256Length> component_public_key_sha256,
+@@ -178,18 +45,11 @@ void RegisterAdBlockFiltersComponent(
+         component_public_key_sha256,
      const std::string& component_name,
      OnComponentReadyCallback callback) {
 -  // In test, |cus| could be nullptr.
@@ -210,132 +330,20 @@
  }
  
  }  // namespace brave_shields
---- a/components/brave_shields/core/browser/ad_block_component_filters_provider.cc
-+++ b/components/brave_shields/core/browser/ad_block_component_filters_provider.cc
-@@ -107,16 +107,10 @@
-   TRACE_EVENT(
-       "brave.adblock", "AdBlockComponentFiltersProvider::OnComponentReady",
-       perfetto::TerminatingFlow::FromPointer(this), "path", path.value());
--  base::FilePath old_path = component_path_;
-   component_path_ = path;
- 
-   NotifyObservers(engine_is_default_);
- 
--  if (!old_path.empty()) {
--    base::ThreadPool::PostTask(
--        FROM_HERE, {base::TaskPriority::BEST_EFFORT, base::MayBlock()},
--        base::BindOnce(IgnoreResult(&base::DeletePathRecursively), old_path));
--  }
- }
- 
- bool AdBlockComponentFiltersProvider::IsInitialized() const {
---- a/components/brave_component_updater/browser/local_data_files_service.cc
-+++ b/components/brave_component_updater/browser/local_data_files_service.cc
-@@ -6,6 +6,11 @@
- #include "brave/components/brave_component_updater/browser/local_data_files_service.h"
- 
- #include "brave/components/brave_component_updater/browser/local_data_files_observer.h"
-+#include "base/functional/bind.h"
-+#include "base/location.h"
-+#include "base/task/sequenced_task_runner.h"
-+#include "brave/alloy/bundled_data.h"
-+#include "components/crx_file/id_util.h"
- 
- using brave_component_updater::BraveComponent;
- 
-@@ -23,9 +28,12 @@
- bool LocalDataFilesService::Start() {
-   if (initialized_)
-     return true;
--  Register(kLocalDataFilesComponentName,
--           kLocalDataFilesComponentPublicKeySHA256);
-   initialized_ = true;
-+  if (const auto data_dir = alloy::DataDirectory()) {
-+    OnComponentReady(
-+        crx_file::id_util::GenerateIdFromHash(kLocalDataFilesComponentPublicKeySHA256),
-+        data_dir->AppendASCII("lists/local-data"), "{}");
-+  }
-   return true;
- }
- 
-@@ -33,12 +39,30 @@
-     const std::string& component_id,
-     const base::FilePath& install_dir,
-     const std::string& manifest) {
-+  ready_component_id_ = component_id;
-+  ready_install_dir_ = install_dir;
-+  ready_manifest_ = manifest;
-   for (auto& observer : observers_)
-     observer.OnComponentReady(component_id, install_dir, manifest);
- }
- 
- void LocalDataFilesService::AddObserver(LocalDataFilesObserver* observer) {
-   observers_.AddObserver(observer);
-+  if (!ready_install_dir_.empty()) {
-+    // Observers register in their base constructor. Replay after construction,
-+    // and check membership so destruction before delivery is safe.
-+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-+        FROM_HERE, base::BindOnce(&LocalDataFilesService::NotifyObserver,
-+                                 weak_factory_.GetWeakPtr(),
-+                                 base::Unretained(observer)));
-+  }
-+}
-+
-+void LocalDataFilesService::NotifyObserver(LocalDataFilesObserver* observer) {
-+  if (observers_.HasObserver(observer)) {
-+    observer->OnComponentReady(ready_component_id_, ready_install_dir_,
-+                              ready_manifest_);
-+  }
- }
- 
- void LocalDataFilesService::RemoveObserver(LocalDataFilesObserver* observer) {
---- a/components/brave_component_updater/browser/local_data_files_service.h
-+++ b/components/brave_component_updater/browser/local_data_files_service.h
-@@ -14,6 +14,7 @@
- #include "base/component_export.h"
- #include "base/files/file_path.h"
- #include "base/observer_list.h"
-+#include "base/memory/weak_ptr.h"
- #include "brave/components/brave_component_updater/browser/brave_component.h"
- #include "crypto/sha2.h"
- 
-@@ -50,8 +51,13 @@
-       const std::string& manifest) override;
- 
-  private:
-+  void NotifyObserver(LocalDataFilesObserver* observer);
-   bool initialized_;
-+  std::string ready_component_id_;
-+  base::FilePath ready_install_dir_;
-+  std::string ready_manifest_;
-   base::ObserverList<LocalDataFilesObserver>::Unchecked observers_;
-+  base::WeakPtrFactory<LocalDataFilesService> weak_factory_{this};
- };
- 
- // Creates the LocalDataFilesService
---- a/components/brave_component_updater/browser/BUILD.gn
-+++ b/components/brave_component_updater/browser/BUILD.gn
-@@ -73,6 +73,7 @@
+--- a/components/query_filter/browser/BUILD.gn
++++ b/components/query_filter/browser/BUILD.gn
+@@ -22,6 +22,8 @@ static_library("browser") {
    ]
  
    deps = [
 +    "//brave/alloy:data_paths",
-     "//base",
-     "//components/component_updater",
-     "//components/crx_file",
---- a/components/brave_shields/core/browser/BUILD.gn
-+++ b/components/brave_shields/core/browser/BUILD.gn
-@@ -41,6 +41,7 @@
-     "filter_list_catalog_entry.h",
-   ]
-   deps = [
-+    "//brave/alloy:data_paths",
-     "//base",
-     "//brave/components/brave_component_updater/browser",
-     "//brave/components/brave_shields/core/common",
++    "//components/version_info",
+     "//brave/components/brave_component_updater/browser:public",
+     "//brave/components/query_filter/common",
+     "//brave/components/query_filter/common/internal",
 --- a/components/query_filter/browser/query_filter_component_installer.cc
 +++ b/components/query_filter/browser/query_filter_component_installer.cc
-@@ -17,7 +17,8 @@
+@@ -16,7 +16,8 @@
  #include "base/functional/bind.h"
  #include "base/logging.h"
  #include "base/task/thread_pool.h"
@@ -344,8 +352,8 @@
 +#include "components/version_info/version_info.h"
  #include "brave/components/query_filter/browser/query_filter_data.h"
  #include "brave/components/query_filter/common/constants.h"
- #include "brave/components/query_filter/common/features.h"
-@@ -60,6 +61,8 @@
+ #include "components/component_updater/component_installer.h"
+@@ -58,6 +59,8 @@ void OnQueryFilterFileRead(const base::Version& version,
      return;
    }
    data->UpdateVersion(version);
@@ -354,7 +362,7 @@
  }
  
  }  // namespace
-@@ -163,13 +166,18 @@
+@@ -159,13 +162,18 @@ void RegisterQueryFilterComponent(
      return;
    }
  
@@ -380,14 +388,3 @@
  }
  
  }  // namespace component_updater
---- a/components/query_filter/browser/BUILD.gn
-+++ b/components/query_filter/browser/BUILD.gn
-@@ -22,6 +22,8 @@
-   ]
- 
-   deps = [
-+    "//brave/alloy:data_paths",
-+    "//components/version_info",
-     "//brave/components/brave_component_updater/browser:public",
-     "//brave/components/query_filter/common",
-     "//brave/components/query_filter/common/internal",

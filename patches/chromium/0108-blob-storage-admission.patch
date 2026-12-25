@@ -1,6 +1,6 @@
 --- a/content/browser/blob_storage/chrome_blob_storage_context.cc
 +++ b/content/browser/blob_storage/chrome_blob_storage_context.cc
-@@ -94,7 +94,9 @@
+@@ -94,7 +94,9 @@ class BlobHandleImpl : public BlobHandle {
  
  }  // namespace
  
@@ -11,7 +11,7 @@
  
  // static
  ChromeBlobStorageContext* ChromeBlobStorageContext::GetFor(
-@@ -177,7 +179,8 @@
+@@ -177,7 +179,8 @@ void ChromeBlobStorageContext::InitializeOnIOThread(
      scoped_refptr<base::TaskRunner> file_task_runner) {
    CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M159);
    context_ = std::make_unique<BlobStorageContext>(profile_dir, blob_storage_dir,
@@ -21,7 +21,7 @@
    // Signal the BlobMemoryController when it's appropriate to calculate its
    // storage limits.
    content::GetIOThreadTaskRunner({base::TaskPriority::BEST_EFFORT})
-@@ -204,6 +207,9 @@
+@@ -204,6 +207,9 @@ std::unique_ptr<BlobHandle> ChromeBlobStorageContext::CreateMemoryBackedBlob(
      const std::string& content_type) {
    CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M159);
  
@@ -31,7 +31,7 @@
    std::string uuid(base::Uuid::GenerateRandomV4().AsLowercaseString());
    auto blob_data_builder = std::make_unique<storage::BlobDataBuilder>(uuid);
    blob_data_builder->set_content_type(content_type);
-@@ -231,6 +237,9 @@
+@@ -231,6 +237,9 @@ void ChromeBlobStorageContext::CreateFileSystemBlobWithFileAccess(
          file_access) {
    CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M159);
  
@@ -43,7 +43,7 @@
      // Use AppendFileSystemFile here, since we're streaming the file directly
 --- a/content/browser/blob_storage/chrome_blob_storage_context.h
 +++ b/content/browser/blob_storage/chrome_blob_storage_context.h
-@@ -54,7 +54,8 @@
+@@ -54,7 +54,8 @@ class CONTENT_EXPORT ChromeBlobStorageContext
      : public base::RefCountedThreadSafe<ChromeBlobStorageContext,
                                          BrowserThread::DeleteOnIOThread> {
   public:
@@ -53,7 +53,7 @@
  
    // Must be called on the UI thread.
    static ChromeBlobStorageContext* GetFor(
-@@ -143,6 +144,7 @@
+@@ -143,6 +144,7 @@ class CONTENT_EXPORT ChromeBlobStorageContext
    friend struct BrowserThread::DeleteOnThread<BrowserThread::IO>;
    friend class base::DeleteHelper<ChromeBlobStorageContext>;
  
@@ -63,21 +63,23 @@
  
 --- a/storage/browser/blob/blob_data_handle.cc
 +++ b/storage/browser/blob/blob_data_handle.cc
-@@ -36,8 +36,13 @@
+@@ -34,10 +34,15 @@ BlobDataHandle::BlobDataHandleShared::BlobDataHandleShared(
+     : uuid_(uuid),
        content_type_(content_type),
-       content_disposition_(content_disposition),
        size_(size),
 +      storage_admission_(context->storage_admission()),
        context_(context->AsWeakPtr()) {
-   context_->IncrementBlobRefCount(uuid);
-+}
-+
-+bool BlobDataHandle::IsStorageAccessAllowed() const {
-+  return !shared_->storage_admission_ || shared_->storage_admission_.Run();
+   context_->IncrementBlobHandleCount(uuid);
  }
  
++bool BlobDataHandle::IsStorageAccessAllowed() const {
++  return !shared_->storage_admission_ || shared_->storage_admission_.Run();
++}
++
  std::unique_ptr<BlobReader> BlobDataHandle::CreateReader() const {
-@@ -116,6 +121,9 @@
+   return base::WrapUnique(new BlobReader(this));
+ }
+@@ -109,6 +114,9 @@ void BlobDataHandle::RunOnConstructionBegin(BlobStatusCallback done) {
  }
  
  std::unique_ptr<BlobDataSnapshot> BlobDataHandle::CreateSnapshot() const {
@@ -98,7 +100,7 @@
  #include "base/memory/ref_counted.h"
  #include "base/memory/weak_ptr.h"
  #include "base/task/sequenced_task_runner_helpers.h"
-@@ -80,6 +80,10 @@
+@@ -80,6 +80,10 @@ class COMPONENT_EXPORT(STORAGE_BROWSER) BlobDataHandle {
    // of time.
    std::unique_ptr<BlobReader> CreateReader() const;
  
@@ -109,9 +111,9 @@
    // May be accessed on any thread.
    const std::string& uuid() const;
    // May be accessed on any thread.
-@@ -123,6 +127,7 @@
+@@ -119,6 +123,7 @@ class COMPONENT_EXPORT(STORAGE_BROWSER) BlobDataHandle {
+     const std::string uuid_;
      const std::string content_type_;
-     const std::string content_disposition_;
      const uint64_t size_;
 +    const base::RepeatingCallback<bool()> storage_admission_;
      base::WeakPtr<BlobStorageContext> context_;
@@ -119,7 +121,7 @@
  
 --- a/storage/browser/blob/blob_impl.cc
 +++ b/storage/browser/blob/blob_impl.cc
-@@ -102,11 +102,17 @@
+@@ -104,11 +104,17 @@ void BlobImpl::UpdateHandle(std::unique_ptr<BlobDataHandle> new_handle) {
  }
  
  void BlobImpl::Clone(mojo::PendingReceiver<blink::mojom::Blob> receiver) {
@@ -137,7 +139,7 @@
    data_pipe_getter_receivers_.Add(this, std::move(receiver));
  }
  
-@@ -147,6 +153,19 @@
+@@ -149,6 +155,19 @@ void BlobImpl::Load(
  }
  
  void BlobImpl::ReadSideData(ReadSideDataCallback callback) {
@@ -157,7 +159,7 @@
    handle_->RunOnConstructionComplete(base::BindOnce(
        [](BlobDataHandle handle, ReadSideDataCallback callback,
           BlobStatus status) {
-@@ -157,6 +176,10 @@
+@@ -159,6 +178,10 @@ void BlobImpl::ReadSideData(ReadSideDataCallback callback) {
          }
  
          auto snapshot = handle.CreateSnapshot();
@@ -168,7 +170,7 @@
          // Currently side data is supported only for blobs with a single entry.
          const auto& items = snapshot->items();
          if (items.size() != 1) {
-@@ -190,6 +213,20 @@
+@@ -192,6 +215,20 @@ void BlobImpl::ReadSideData(ReadSideDataCallback callback) {
  }
  
  void BlobImpl::CaptureSnapshot(CaptureSnapshotCallback callback) {
@@ -189,7 +191,7 @@
    handle_->RunOnConstructionComplete(base::BindOnce(
        [](base::WeakPtr<BlobImpl> blob_impl, CaptureSnapshotCallback callback,
           BlobStatus status) {
-@@ -208,6 +245,10 @@
+@@ -210,6 +247,10 @@ void BlobImpl::CaptureSnapshot(CaptureSnapshotCallback callback) {
          }
  
          auto snapshot = handle->CreateSnapshot();
@@ -200,7 +202,7 @@
          // Only blobs consisting of a single file can have a modification
          // time.
          const auto& items = snapshot->items();
-@@ -260,6 +301,9 @@
+@@ -262,6 +303,9 @@ void BlobImpl::GetInternalUUID(GetInternalUUIDCallback callback) {
  
  void BlobImpl::Clone(
      mojo::PendingReceiver<network::mojom::DataPipeGetter> receiver) {
@@ -212,7 +214,7 @@
  
 --- a/storage/browser/blob/blob_reader.cc
 +++ b/storage/browser/blob/blob_reader.cc
-@@ -83,7 +83,9 @@
+@@ -83,7 +83,9 @@ BlobReader::BlobReader(const BlobDataHandle* blob_handle)
            {base::MayBlock(), base::TaskPriority::USER_BLOCKING})),
        net_error_(net::OK) {
    if (blob_handle) {
@@ -223,7 +225,7 @@
        net_error_ = ConvertBlobErrorToNetError(blob_handle->GetBlobStatus());
      } else {
        blob_handle_ = std::make_unique<BlobDataHandle>(*blob_handle);
-@@ -93,8 +95,15 @@
+@@ -93,8 +95,15 @@ BlobReader::BlobReader(const BlobDataHandle* blob_handle)
  
  BlobReader::~BlobReader() = default;
  
@@ -239,7 +241,7 @@
    DCHECK(!total_size_calculated_);
    DCHECK(size_callback_.is_null());
    if (!blob_handle_.get())
-@@ -131,6 +140,11 @@
+@@ -131,6 +140,11 @@ bool BlobReader::has_side_data() const {
  
  void BlobReader::ReadSideData(StatusCallback done) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -251,7 +253,7 @@
  
    side_data_.reset();
    if (!has_side_data()) {
-@@ -145,6 +159,9 @@
+@@ -145,6 +159,9 @@ void BlobReader::ReadSideData(StatusCallback done) {
  }
  
  std::optional<mojo_base::BigBuffer> BlobReader::TakeSideData() {
@@ -261,7 +263,7 @@
    return std::move(side_data_);
  }
  
-@@ -153,6 +170,11 @@
+@@ -153,6 +170,11 @@ void BlobReader::DidReadSideData(StatusCallback done,
                                   int result,
                                   mojo_base::BigBuffer data) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -273,7 +275,7 @@
    if (result == expected_size) {
      DCHECK_EQ(static_cast<size_t>(expected_size), data.size());
      RecordBytesReadFromDataHandle(/* item_index= */ 0, result);
-@@ -165,6 +187,9 @@
+@@ -165,6 +187,9 @@ void BlobReader::DidReadSideData(StatusCallback done,
  
  BlobReader::Status BlobReader::SetReadRange(uint64_t offset, uint64_t length) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -283,7 +285,7 @@
  
    if (!blob_handle_.get())
      return ReportError(net::ERR_FILE_NOT_FOUND);
-@@ -214,6 +239,9 @@
+@@ -214,6 +239,9 @@ BlobReader::Status BlobReader::Read(net::IOBuffer* buffer,
    DCHECK(read_callback_.is_null());
  
    *bytes_read = 0;
@@ -293,7 +295,7 @@
    if (!blob_data_.get())
      return ReportError(net::ERR_FILE_NOT_FOUND);
    if (!total_size_calculated_)
-@@ -260,13 +288,25 @@
+@@ -260,13 +288,25 @@ void BlobReader::ReadSingleMojoDataItem(
      mojo::ScopedDataPipeProducerHandle producer,
      net::CompletionOnceCallback done) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -322,7 +324,7 @@
  }
  
  void BlobReader::Kill() {
-@@ -315,6 +355,10 @@
+@@ -315,6 +355,10 @@ BlobReader::Status BlobReader::ReportError(int net_error) {
  void BlobReader::AsyncCalculateSize(net::CompletionOnceCallback done,
                                      BlobStatus status) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -333,7 +335,7 @@
  
    if (BlobStatusIsError(status)) {
      InvalidateCallbacksAndDone(ConvertBlobErrorToNetError(status),
-@@ -341,6 +385,9 @@
+@@ -341,6 +385,9 @@ void BlobReader::AsyncCalculateSize(net::CompletionOnceCallback done,
  BlobReader::Status BlobReader::CalculateSizeImpl(
      net::CompletionOnceCallback* done) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -343,7 +345,7 @@
    DCHECK(!total_size_calculated_);
    DCHECK(size_callback_.is_null());
  
-@@ -437,6 +484,11 @@
+@@ -437,6 +484,11 @@ void BlobReader::DidGetFileItemLength(
    // Do nothing if we have encountered an error.
    if (net_error_)
      return;
@@ -355,7 +357,7 @@
  
    if (!result.has_value()) {
      InvalidateCallbacksAndDone(result.error(), std::move(size_callback_));
-@@ -466,6 +518,13 @@
+@@ -466,6 +518,13 @@ void BlobReader::DidCountSize() {
    DCHECK(!net_error_);
    total_size_calculated_ = true;
    remaining_bytes_ = total_size_;
@@ -369,7 +371,7 @@
    // This is set only if we're async.
    if (!size_callback_.is_null())
      std::move(size_callback_).Run(net::OK);
-@@ -482,12 +541,18 @@
+@@ -482,12 +541,18 @@ BlobReader::Status BlobReader::ReadLoop(int* bytes_read) {
      return read_status;
    }
  
@@ -388,7 +390,7 @@
  
    // Are we done with reading all the blob data?
    if (remaining_bytes_ == 0)
-@@ -665,6 +730,9 @@
+@@ -665,6 +730,9 @@ void BlobReader::DidReadItem(int result) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
    DCHECK(io_pending_) << "Asynchronous IO completed while IO wasn't pending?";
    io_pending_ = false;
@@ -400,7 +402,7 @@
      return;
 --- a/storage/browser/blob/blob_reader.h
 +++ b/storage/browser/blob/blob_reader.h
-@@ -193,6 +193,7 @@
+@@ -193,6 +193,7 @@ class COMPONENT_EXPORT(STORAGE_BROWSER) BlobReader {
    }
  
   private:
@@ -410,7 +412,7 @@
                                    net::CompletionOnceCallback done);
 --- a/storage/browser/blob/blob_storage_context.cc
 +++ b/storage/browser/blob/blob_storage_context.cc
-@@ -55,8 +55,10 @@
+@@ -58,8 +58,10 @@ BlobStorageContext::BlobStorageContext()
  BlobStorageContext::BlobStorageContext(
      const base::FilePath& profile_directory,
      const base::FilePath& storage_directory,
@@ -423,17 +425,17 @@
        memory_controller_(storage_directory, std::move(file_runner)) {
    base::trace_event::MemoryDumpManager::GetInstance()->RegisterDumpProvider(
        this, "BlobStorageContext",
-@@ -70,6 +72,9 @@
+@@ -73,6 +75,9 @@ BlobStorageContext::~BlobStorageContext() {
  
  std::unique_ptr<BlobDataHandle> BlobStorageContext::GetBlobDataFromUUID(
      const std::string& uuid) {
 +  if (!IsStorageAccessAllowed()) {
 +    return nullptr;
 +  }
-   BlobEntry* entry = registry_.GetEntry(uuid);
+   scoped_refptr<BlobEntry> entry = registry_.GetEntry(uuid);
    if (!entry)
      return nullptr;
-@@ -388,6 +393,9 @@
+@@ -383,6 +388,9 @@ void BlobStorageContext::NotifyTransportComplete(const std::string& uuid) {
  
  void BlobStorageContext::Bind(
      mojo::PendingReceiver<mojom::BlobStorageContext> receiver) {
@@ -443,17 +445,17 @@
    receivers_.Add(this, std::move(receiver));
  }
  
-@@ -413,6 +421,9 @@
+@@ -404,6 +412,9 @@ void BlobStorageContext::DecrementBlobHandleCount(const std::string& uuid) {
  std::unique_ptr<BlobDataSnapshot> BlobStorageContext::CreateSnapshot(
      const std::string& uuid) {
    std::unique_ptr<BlobDataSnapshot> result;
 +  if (!IsStorageAccessAllowed()) {
 +    return result;
 +  }
-   BlobEntry* entry = registry_.GetEntry(uuid);
+   scoped_refptr<BlobEntry> entry = registry_.GetEntry(uuid);
    if (entry->status() != BlobStatus::DONE)
      return result;
-@@ -674,6 +685,9 @@
+@@ -653,6 +664,9 @@ void BlobStorageContext::RegisterFromDataItem(
      mojo::PendingReceiver<::blink::mojom::Blob> blob,
      const std::string& uuid,
      mojom::BlobDataItemPtr item) {
@@ -463,17 +465,7 @@
    if (registry_.HasEntry(uuid)) {
      receivers_.ReportBadMessage("duplicate uuid");
      return;
-@@ -691,6 +705,9 @@
-     mojo::PendingReceiver<::blink::mojom::Blob> blob,
-     const std::string& uuid,
-     mojo_base::BigBuffer data) {
-+  if (!IsStorageAccessAllowed()) {
-+    return;
-+  }
-   if (registry_.HasEntry(uuid)) {
-     receivers_.ReportBadMessage("duplicate uuid");
-     return;
-@@ -710,6 +727,10 @@
+@@ -673,6 +687,10 @@ void BlobStorageContext::WriteBlobToFile(
      std::optional<base::Time> last_modified,
      uint64_t expected_size,
      BlobStorageContext::WriteBlobToFileCallback callback) {
@@ -495,7 +487,7 @@
  #include "base/memory/scoped_refptr.h"
  #include "base/memory/weak_ptr.h"
  #include "base/trace_event/memory_dump_provider.h"
-@@ -62,7 +62,8 @@
+@@ -62,7 +62,8 @@ class COMPONENT_EXPORT(STORAGE_BROWSER) BlobStorageContext
    // Disk support is enabled if |file_runner| isn't null.
    BlobStorageContext(const base::FilePath& profile_directory,
                       const base::FilePath& blob_storage_directory,
@@ -505,7 +497,7 @@
  
    BlobStorageContext(const BlobStorageContext&) = delete;
    BlobStorageContext& operator=(const BlobStorageContext&) = delete;
-@@ -201,6 +202,12 @@
+@@ -197,6 +198,12 @@ class COMPONENT_EXPORT(STORAGE_BROWSER) BlobStorageContext
    std::unique_ptr<BlobDataSnapshot> CreateSnapshot(const std::string& uuid);
  
    BlobStatus GetBlobStatus(const std::string& uuid) const;
@@ -518,7 +510,7 @@
  
    // Runs |done| when construction completes with the final status of the blob.
    void RunOnConstructionComplete(const std::string& uuid,
-@@ -268,6 +275,7 @@
+@@ -260,6 +267,7 @@ class COMPONENT_EXPORT(STORAGE_BROWSER) BlobStorageContext
                         WriteBlobToFileCallback callback) override;
    void Clone(mojo::PendingReceiver<mojom::BlobStorageContext> cloned) override;
  

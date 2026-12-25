@@ -1,7 +1,7 @@
 diff --git a/components/download/database/download_db_conversions.cc b/components/download/database/download_db_conversions.cc
 --- a/components/download/database/download_db_conversions.cc
 +++ b/components/download/database/download_db_conversions.cc
-@@ -224,6 +224,7 @@
+@@ -226,6 +226,7 @@ download_pb::InProgressInfo DownloadDBConversions::InProgressInfoToProto(
    proto.set_range_request_to(in_progress_info.range_request_to);
    proto.set_fetched_via_service_worker(
        in_progress_info.fetched_via_service_worker);
@@ -9,7 +9,7 @@ diff --git a/components/download/database/download_db_conversions.cc b/component
    return proto;
  }
  
-@@ -231,6 +232,7 @@
+@@ -233,6 +234,7 @@ download_pb::InProgressInfo DownloadDBConversions::InProgressInfoToProto(
  InProgressInfo DownloadDBConversions::InProgressInfoFromProto(
      const download_pb::InProgressInfo& proto) {
    InProgressInfo info;
@@ -20,9 +20,9 @@ diff --git a/components/download/database/download_db_conversions.cc b/component
 diff --git a/components/download/database/in_progress/download_entry.h b/components/download/database/in_progress/download_entry.h
 --- a/components/download/database/in_progress/download_entry.h
 +++ b/components/download/database/in_progress/download_entry.h
-@@ -52,6 +52,8 @@
-   // True if a Service Worker fetch handler produced the original response.
-   bool fetched_via_service_worker = false;
+@@ -61,6 +61,8 @@ struct DownloadEntry {
+   ::network::mojom::RequestMode fetch_request_mode =
+       ::network::mojom::RequestMode::kNavigate;
  
 +  int alloy_download_owner = 0;
 +
@@ -32,8 +32,8 @@ diff --git a/components/download/database/in_progress/download_entry.h b/compone
 diff --git a/components/download/database/in_progress/in_progress_info.cc b/components/download/database/in_progress/in_progress_info.cc
 --- a/components/download/database/in_progress/in_progress_info.cc
 +++ b/components/download/database/in_progress/in_progress_info.cc
-@@ -36,7 +36,8 @@
-          credentials_mode == other.credentials_mode &&
+@@ -37,7 +37,8 @@ bool InProgressInfo::operator==(const InProgressInfo& other) const {
+          fetch_request_mode == other.fetch_request_mode &&
           range_request_from == other.range_request_from &&
           range_request_to == other.range_request_to &&
 -         fetched_via_service_worker == other.fetched_via_service_worker;
@@ -45,7 +45,7 @@ diff --git a/components/download/database/in_progress/in_progress_info.cc b/comp
 diff --git a/components/download/database/in_progress/in_progress_info.h b/components/download/database/in_progress/in_progress_info.h
 --- a/components/download/database/in_progress/in_progress_info.h
 +++ b/components/download/database/in_progress/in_progress_info.h
-@@ -135,6 +135,8 @@
+@@ -139,6 +139,8 @@ struct InProgressInfo {
    // Persisted so that resume across browser restart still knows to restart
    // (vs Range-resume) the download against the SW.
    bool fetched_via_service_worker = false;
@@ -57,18 +57,19 @@ diff --git a/components/download/database/in_progress/in_progress_info.h b/compo
 diff --git a/components/download/database/proto/download_entry.proto b/components/download/database/proto/download_entry.proto
 --- a/components/download/database/proto/download_entry.proto
 +++ b/components/download/database/proto/download_entry.proto
-@@ -89,6 +89,7 @@
-   optional string serialized_embedder_download_data = 33;
+@@ -90,6 +90,8 @@ message InProgressInfo {
    reserved 34;
    optional bool fetched_via_service_worker = 35;
-+  optional int32 alloy_download_owner = 36 [default = 0];
+   optional int32 fetch_request_mode = 36;  // network::mojom::RequestMode
++  // Far above upstream's numbers: upstream took 36, Alloy's first number.
++  optional int32 alloy_download_owner = 1001 [default = 0];
  }
  
  // Stores various metadata related to a download.
 diff --git a/components/download/internal/common/download_item_impl.cc b/components/download/internal/common/download_item_impl.cc
 --- a/components/download/internal/common/download_item_impl.cc
 +++ b/components/download/internal/common/download_item_impl.cc
-@@ -435,6 +435,7 @@
+@@ -438,6 +438,7 @@ DownloadItemImpl::DownloadItemImpl(
    DCHECK(base::Uuid::ParseCaseInsensitive(guid_).is_valid());
  
    if (download_entry) {
@@ -76,7 +77,7 @@ diff --git a/components/download/internal/common/download_item_impl.cc b/compone
      download_source_ = download_entry->download_source;
      fetch_error_body_ = download_entry->fetch_error_body;
      request_headers_ = download_entry->request_headers;
-@@ -499,6 +500,7 @@
+@@ -505,6 +506,7 @@ DownloadItemImpl::DownloadItemImpl(DownloadItemImplDelegate* delegate,
        allow_auto_open_after_completion_(info.allow_auto_open_after_completion)
  #endif  // BUILDFLAG(IS_ANDROID)
  {
@@ -84,7 +85,7 @@ diff --git a/components/download/internal/common/download_item_impl.cc b/compone
    request_info_.fetched_via_service_worker = info.fetched_via_service_worker;
    delegate_->Attach();
    Init(true /* actively downloading */, TYPE_ACTIVE_DOWNLOAD);
-@@ -2641,6 +2643,7 @@
+@@ -2661,6 +2663,7 @@ void DownloadItemImpl::ResumeInterruptedDownload(
    // associated renderer) goes away before a response is received.
    std::unique_ptr<DownloadUrlParameters> download_params(
        new DownloadUrlParameters(GetURL(), traffic_annotation));
@@ -95,7 +96,7 @@ diff --git a/components/download/internal/common/download_item_impl.cc b/compone
 diff --git a/components/download/internal/common/download_utils.cc b/components/download/internal/common/download_utils.cc
 --- a/components/download/internal/common/download_utils.cc
 +++ b/components/download/internal/common/download_utils.cc
-@@ -456,6 +456,7 @@
+@@ -456,6 +456,7 @@ std::unique_ptr<network::ResourceRequest> CreateResourceRequest(
    request->url = params->url();
    request->request_initiator = params->initiator();
    request->trusted_params = network::ResourceRequest::TrustedParams();
@@ -103,7 +104,7 @@ diff --git a/components/download/internal/common/download_utils.cc b/components/
    request->has_user_gesture = params->has_user_gesture();
  
    // TODO(crbug.com/382291442): Remove feature guarding once launched.
-@@ -607,6 +608,7 @@
+@@ -613,6 +614,7 @@ DownloadDBEntry CreateDownloadDBEntryFromItem(const DownloadItemImpl& item) {
    download_info.guid = item.GetGuid();
    download_info.id = item.GetId();
    InProgressInfo in_progress_info;
@@ -111,18 +112,18 @@ diff --git a/components/download/internal/common/download_utils.cc b/components/
    in_progress_info.url_chain = item.GetUrlChain();
    in_progress_info.referrer_url = item.GetReferrerUrl();
    in_progress_info.serialized_embedder_download_data =
-@@ -665,6 +667,7 @@
+@@ -672,6 +674,7 @@ std::unique_ptr<DownloadEntry> CreateDownloadEntryFromDownloadDBEntry(
        entry->download_info->guid, std::string(), ukm_info->download_source,
        in_progress_info->fetch_error_body, in_progress_info->request_headers,
        ukm_info->ukm_download_id);
 +  download_entry->alloy_download_owner = in_progress_info->alloy_download_owner;
    download_entry->fetched_via_service_worker =
        in_progress_info->fetched_via_service_worker;
-   return download_entry;
+   download_entry->credentials_mode = in_progress_info->credentials_mode;
 diff --git a/components/download/internal/common/parallel_download_job.cc b/components/download/internal/common/parallel_download_job.cc
 --- a/components/download/internal/common/parallel_download_job.cc
 +++ b/components/download/internal/common/parallel_download_job.cc
-@@ -28,6 +28,7 @@
+@@ -28,6 +28,7 @@ ParallelDownloadJob::ParallelDownloadJob(
          url_loader_factory_provider,
      DownloadJobFactory::WakeLockProviderBinder wake_lock_provider_binder)
      : DownloadJobImpl(download_item, std::move(cancel_request_callback), true),
@@ -130,7 +131,7 @@ diff --git a/components/download/internal/common/parallel_download_job.cc b/comp
        initial_request_offset_(create_info.offset),
        initial_received_slices_(download_item->GetReceivedSlices()),
        content_length_(create_info.total_bytes),
-@@ -262,6 +263,7 @@
+@@ -262,6 +263,7 @@ void ParallelDownloadJob::CreateRequest(int64_t offset) {
    // The parallel requests only use GET method.
    std::unique_ptr<DownloadUrlParameters> download_params(
        new DownloadUrlParameters(download_item_->GetURL(), traffic_annotation));
@@ -141,7 +142,7 @@ diff --git a/components/download/internal/common/parallel_download_job.cc b/comp
 diff --git a/components/download/internal/common/parallel_download_job.h b/components/download/internal/common/parallel_download_job.h
 --- a/components/download/internal/common/parallel_download_job.h
 +++ b/components/download/internal/common/parallel_download_job.h
-@@ -89,6 +89,7 @@
+@@ -89,6 +89,7 @@ class COMPONENTS_DOWNLOAD_EXPORT ParallelDownloadJob
    virtual void CreateRequest(int64_t offset);
  
    // Information about the initial request when download is started.
@@ -160,7 +161,7 @@ diff --git a/components/download/internal/common/resource_downloader.cc b/compon
  #include "services/device/public/mojom/wake_lock_provider.mojom.h"
  #include "services/network/public/cpp/record_ontransfersizeupdate_utils.h"
  #include "services/network/public/cpp/shared_url_loader_factory.h"
-@@ -166,6 +167,10 @@
+@@ -166,6 +167,10 @@ void ResourceDownloader::Start(
      std::unique_ptr<DownloadUrlParameters> download_url_parameters,
      bool is_parallel_request,
      bool is_background_mode) {
@@ -171,7 +172,7 @@ diff --git a/components/download/internal/common/resource_downloader.cc b/compon
    callback_ = std::move(download_url_parameters->callback());
    upload_callback_ = download_url_parameters->upload_callback();
    guid_ = download_url_parameters->guid();
-@@ -211,6 +216,9 @@
+@@ -212,6 +217,9 @@ void ResourceDownloader::InterceptResponse(
      mojo::ScopedDataPipeConsumerHandle response_body,
      network::mojom::URLLoaderClientEndpointsPtr endpoints,
      bool is_transient) {
@@ -181,7 +182,7 @@ diff --git a/components/download/internal/common/resource_downloader.cc b/compon
    // Set the URLLoader.
    url_loader_.Bind(std::move(endpoints->url_loader));
  
-@@ -244,6 +252,7 @@
+@@ -246,6 +254,7 @@ void ResourceDownloader::InterceptResponse(
  void ResourceDownloader::OnResponseStarted(
      std::unique_ptr<DownloadCreateInfo> download_create_info,
      mojom::DownloadStreamHandlePtr stream_handle) {
@@ -192,7 +193,7 @@ diff --git a/components/download/internal/common/resource_downloader.cc b/compon
 diff --git a/components/download/internal/common/resource_downloader.h b/components/download/internal/common/resource_downloader.h
 --- a/components/download/internal/common/resource_downloader.h
 +++ b/components/download/internal/common/resource_downloader.h
-@@ -133,6 +133,8 @@
+@@ -133,6 +133,8 @@ class COMPONENTS_DOWNLOAD_EXPORT ResourceDownloader
    // Whether this is a new download.
    bool is_new_download_;
  
@@ -204,7 +205,7 @@ diff --git a/components/download/internal/common/resource_downloader.h b/compone
 diff --git a/components/download/public/common/download_create_info.h b/components/download/public/common/download_create_info.h
 --- a/components/download/public/common/download_create_info.h
 +++ b/components/download/public/common/download_create_info.h
-@@ -56,6 +56,9 @@
+@@ -56,6 +56,9 @@ struct COMPONENTS_DOWNLOAD_EXPORT DownloadCreateInfo {
  
    bool is_new_download;
  
@@ -217,7 +218,7 @@ diff --git a/components/download/public/common/download_create_info.h b/componen
 diff --git a/components/download/public/common/download_item_impl.h b/components/download/public/common/download_item_impl.h
 --- a/components/download/public/common/download_item_impl.h
 +++ b/components/download/public/common/download_item_impl.h
-@@ -434,6 +434,8 @@
+@@ -444,6 +444,8 @@ class COMPONENTS_DOWNLOAD_EXPORT DownloadItemImpl
      return request_headers_;
    }
  
@@ -226,7 +227,7 @@ diff --git a/components/download/public/common/download_item_impl.h b/components
    bool fetch_error_body() const { return fetch_error_body_; }
  
    bool fetched_via_service_worker() const {
-@@ -741,6 +743,7 @@
+@@ -751,6 +753,7 @@ class COMPONENTS_DOWNLOAD_EXPORT DownloadItemImpl
  
    void UpdateRenameProgress(int64_t bytes_so_far, int64_t bytes_per_sec);
  
@@ -237,17 +238,17 @@ diff --git a/components/download/public/common/download_item_impl.h b/components
 diff --git a/components/download/public/common/download_url_parameters.h b/components/download/public/common/download_url_parameters.h
 --- a/components/download/public/common/download_url_parameters.h
 +++ b/components/download/public/common/download_url_parameters.h
-@@ -392,6 +392,9 @@
-   const net::NetworkTrafficAnnotationTag& GetNetworkTrafficAnnotation() {
+@@ -402,6 +402,9 @@ class COMPONENTS_DOWNLOAD_EXPORT DownloadUrlParameters {
      return traffic_annotation_;
    }
-+
+ 
 +  int alloy_download_owner() const { return alloy_download_owner_; }
 +  void set_alloy_download_owner(int owner) { alloy_download_owner_ = owner; }
- 
++
    DownloadSource download_source() const { return download_source_; }
  
-@@ -432,6 +435,7 @@
+   const UploadProgressCallback& upload_callback() const {
+@@ -442,6 +445,7 @@ class COMPONENTS_DOWNLOAD_EXPORT DownloadUrlParameters {
    bool fetch_error_body_;
    bool transient_;
    std::string guid_;
@@ -258,7 +259,7 @@ diff --git a/components/download/public/common/download_url_parameters.h b/compo
 diff --git a/services/network/cors/cors_url_loader_factory.cc b/services/network/cors/cors_url_loader_factory.cc
 --- a/services/network/cors/cors_url_loader_factory.cc
 +++ b/services/network/cors/cors_url_loader_factory.cc
-@@ -382,9 +382,11 @@
+@@ -382,9 +382,11 @@ void CorsURLLoaderFactory::CreateLoaderAndStart(
      mojo::PendingRemote<mojom::URLLoaderClient> client,
      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
    if (!context_->alloy_guard()
@@ -272,7 +273,7 @@ diff --git a/services/network/cors/cors_url_loader_factory.cc b/services/network
             .allowed) {
      URLLoaderCompletionStatus status(net::ERR_NETWORK_ACCESS_DENIED);
      mojo::Remote<mojom::URLLoaderClient>(std::move(client))->OnComplete(status);
-@@ -403,9 +405,11 @@
+@@ -403,9 +405,11 @@ void CorsURLLoaderFactory::CreateLoaderAndStart(
      mojo::PendingRemote<mojom::URLLoaderClient> client,
      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
    if (!context_->alloy_guard()
@@ -289,7 +290,7 @@ diff --git a/services/network/cors/cors_url_loader_factory.cc b/services/network
 diff --git a/services/network/network_service_network_delegate.cc b/services/network/network_service_network_delegate.cc
 --- a/services/network/network_service_network_delegate.cc
 +++ b/services/network/network_service_network_delegate.cc
-@@ -102,18 +102,11 @@
+@@ -102,18 +102,11 @@ int NetworkServiceNetworkDelegate::OnBeforeURLRequest(
      net::URLRequest* request,
      net::CompletionOnceCallback callback,
      GURL* new_url) {
@@ -315,7 +316,7 @@ diff --git a/services/network/network_service_network_delegate.cc b/services/net
 diff --git a/services/network/public/cpp/resource_request.cc b/services/network/public/cpp/resource_request.cc
 --- a/services/network/public/cpp/resource_request.cc
 +++ b/services/network/public/cpp/resource_request.cc
-@@ -197,6 +197,7 @@
+@@ -197,6 +197,7 @@ ResourceRequest::TrustedParams::TrustedParams(const TrustedParams& other) {
  ResourceRequest::TrustedParams& ResourceRequest::TrustedParams::operator=(
      const TrustedParams& other) {
    TRACE_EVENT("loading", "ResourceRequest::TrustedParams.copy");
@@ -323,7 +324,7 @@ diff --git a/services/network/public/cpp/resource_request.cc b/services/network/
    isolation_info = other.isolation_info;
    disable_secure_dns = other.disable_secure_dns;
    has_user_activation = other.has_user_activation;
-@@ -241,7 +242,8 @@
+@@ -239,7 +240,8 @@ ResourceRequest::TrustedParams& ResourceRequest::TrustedParams::operator=(
  
  bool ResourceRequest::TrustedParams::EqualsForTesting(
      const TrustedParams& other) const {
@@ -336,7 +337,7 @@ diff --git a/services/network/public/cpp/resource_request.cc b/services/network/
 diff --git a/services/network/public/cpp/resource_request.h b/services/network/public/cpp/resource_request.h
 --- a/services/network/public/cpp/resource_request.h
 +++ b/services/network/public/cpp/resource_request.h
-@@ -111,6 +111,9 @@
+@@ -111,6 +111,9 @@ struct COMPONENT_EXPORT(NETWORK_CPP_BASE) ResourceRequest {
  
      bool EqualsForTesting(const TrustedParams& other) const;
  
@@ -349,7 +350,7 @@ diff --git a/services/network/public/cpp/resource_request.h b/services/network/p
 diff --git a/services/network/public/cpp/url_request_mojom_traits.cc b/services/network/public/cpp/url_request_mojom_traits.cc
 --- a/services/network/public/cpp/url_request_mojom_traits.cc
 +++ b/services/network/public/cpp/url_request_mojom_traits.cc
-@@ -62,6 +62,7 @@
+@@ -62,6 +62,7 @@ bool StructTraits<network::mojom::TrustedUrlRequestParamsDataView,
    if (!data.ReadIsolationInfo(&out->isolation_info)) {
      return false;
    }
@@ -360,7 +361,7 @@ diff --git a/services/network/public/cpp/url_request_mojom_traits.cc b/services/
 diff --git a/services/network/public/cpp/url_request_mojom_traits.h b/services/network/public/cpp/url_request_mojom_traits.h
 --- a/services/network/public/cpp/url_request_mojom_traits.h
 +++ b/services/network/public/cpp/url_request_mojom_traits.h
-@@ -88,6 +88,10 @@
+@@ -87,6 +87,10 @@ template <>
  struct COMPONENT_EXPORT(NETWORK_CPP_BASE)
      StructTraits<network::mojom::TrustedUrlRequestParamsDataView,
                   network::ResourceRequest::TrustedParams> {
@@ -374,7 +375,7 @@ diff --git a/services/network/public/cpp/url_request_mojom_traits.h b/services/n
 diff --git a/services/network/public/mojom/url_request.mojom b/services/network/public/mojom/url_request.mojom
 --- a/services/network/public/mojom/url_request.mojom
 +++ b/services/network/public/mojom/url_request.mojom
-@@ -76,6 +76,9 @@
+@@ -76,6 +76,9 @@ struct EnabledClientHints {
  // `disable_secure_dns` optional, and take precedence over the corresponding
  // URLLoaderFactoryParams value when set, so they behave consistently.
  struct TrustedUrlRequestParams {
@@ -387,7 +388,7 @@ diff --git a/services/network/public/mojom/url_request.mojom b/services/network/
 diff --git a/services/network/throttling/throttling_network_transaction.cc b/services/network/throttling/throttling_network_transaction.cc
 --- a/services/network/throttling/throttling_network_transaction.cc
 +++ b/services/network/throttling/throttling_network_transaction.cc
-@@ -111,15 +111,10 @@
+@@ -112,15 +112,10 @@ bool ThrottlingNetworkTransaction::CheckFailed() {
  
  int ThrottlingNetworkTransaction::CheckAlloyAdmission(
      std::string_view source) const {
@@ -409,7 +410,7 @@ diff --git a/services/network/throttling/throttling_network_transaction.cc b/ser
 diff --git a/services/network/url_loader.cc b/services/network/url_loader.cc
 --- a/services/network/url_loader.cc
 +++ b/services/network/url_loader.cc
-@@ -466,7 +466,11 @@
+@@ -467,7 +467,11 @@ URLLoader::URLLoader(
        request.url, request.priority, this, traffic_annotation,
        factory_params_->target_network.value_or(
            net::handles::kInvalidNetworkHandle),
@@ -425,7 +426,7 @@ diff --git a/services/network/url_loader.cc b/services/network/url_loader.cc
 diff --git a/services/network/url_loader_factory.cc b/services/network/url_loader_factory.cc
 --- a/services/network/url_loader_factory.cc
 +++ b/services/network/url_loader_factory.cc
-@@ -206,9 +206,11 @@
+@@ -206,9 +206,11 @@ void URLLoaderFactory::CreateLoaderAndStartWithSyncClient(
      base::WeakPtr<mojom::URLLoaderClient> sync_client,
      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
    if (!context_->alloy_guard()

@@ -165,6 +165,7 @@
 #include "storage/browser/blob/blob_storage_context.h"
 #include "storage/browser/quota/quota_manager_proxy.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/blink/public/common/dom_storage/session_storage_namespace_id.h"
 #include "third_party/blink/public/common/features.h"
 #include "third_party/blink/public/common/indexeddb/indexeddb_key.h"
 #include "third_party/blink/public/common/indexeddb/indexeddb_key_range.h"
@@ -380,6 +381,20 @@ class NativeMemoryBlobSource final : public storage::mojom::BlobDataItemReader {
   const std::string side_data_;
 };
 
+void RegisterMemoryBlob(storage::mojom::BlobStorageContext& context,
+                        mojo::PendingReceiver<blink::mojom::Blob> receiver,
+                        const std::string& uuid,
+                        const std::string& bytes) {
+  auto item = storage::mojom::BlobDataItem::New();
+  item->type = storage::mojom::BlobDataItemType::kIndexedDB;
+  item->size = bytes.size();
+  item->content_type = "text/plain";
+  mojo::MakeSelfOwnedReceiver(
+      std::make_unique<NativeMemoryBlobSource>(bytes, std::string()),
+      item->reader.InitWithNewPipeAndPassReceiver());
+  context.RegisterFromDataItem(std::move(receiver), uuid, std::move(item));
+}
+
 class NativeDeferredBlobSource final
     : public storage::mojom::BlobDataItemReader {
  public:
@@ -459,14 +474,14 @@ class NativeBlobRead final : public mojo::DataPipeDrainer::Client {
     mojo::ScopedDataPipeProducerHandle producer;
     mojo::ScopedDataPipeConsumerHandle consumer;
     CHECK_EQ(mojo::CreateDataPipe(nullptr, producer, consumer), MOJO_RESULT_OK);
-    base::test::TestFuture<int32_t, uint64_t> status;
+    base::test::TestFuture<base::expected<base::ByteSize, int32_t>> status;
     getter.Read(std::move(producer), status.GetCallback());
     mojo::DataPipeDrainer drainer(this, std::move(consumer));
     EXPECT_TRUE(completed_.Wait());
     const auto result = status.Take();
-    if (std::get<0>(result) == net::OK)
-      EXPECT_EQ(std::get<1>(result), bytes_.size());
-    return {std::get<0>(result), bytes_};
+    if (result.has_value())
+      EXPECT_EQ(result->InBytes(), bytes_.size());
+    return {result.has_value() ? net::OK : result.error(), bytes_};
   }
   std::string Read(blink::mojom::Blob& blob) {
     mojo::ScopedDataPipeProducerHandle producer;
@@ -485,7 +500,8 @@ class NativeBlobRead final : public mojo::DataPipeDrainer::Client {
     mojo::ScopedDataPipeConsumerHandle consumer;
     CHECK_EQ(mojo::CreateDataPipe(nullptr, producer, consumer), MOJO_RESULT_OK);
     mojo::Remote<network::mojom::DataPipeGetter> getter;
-    base::test::TestFuture<int32_t, uint64_t> getter_reply;
+    base::test::TestFuture<base::expected<base::ByteSize, int32_t>>
+        getter_reply;
     if (delivery == Delivery::kGetter) {
       blob.AsDataPipeGetter(getter.BindNewPipeAndPassReceiver());
       getter->Read(std::move(producer), getter_reply.GetCallback());
@@ -498,7 +514,7 @@ class NativeBlobRead final : public mojo::DataPipeDrainer::Client {
     std::move(boundary).Run();
     EXPECT_TRUE(completed_.Wait());
     if (delivery == Delivery::kGetter) {
-      EXPECT_EQ(getter_reply.Get<0>(), net::OK);
+      EXPECT_TRUE(getter_reply.Get().has_value());
     }
     return bytes_;
   }
@@ -762,8 +778,8 @@ class NativeEmbeddedStateTest : public ChromeRenderViewHostTestHarness {
     auto* a = Embed(first_.get());
     auto* b = Embed(second_.get());
     auto* control = Dom(a)->GetSessionStorageControl();
-    const auto source = base::Uuid::GenerateRandomV4().AsLowercaseString();
-    const auto target = base::Uuid::GenerateRandomV4().AsLowercaseString();
+    const auto source = blink::AllocateSessionStorageNamespaceId();
+    const auto target = blink::AllocateSessionStorageNamespaceId();
     control->CreateNamespace(source);
     auto area = OpenSession(a, source);
     base::test::TestFuture<bool> written;
@@ -1408,6 +1424,8 @@ void NativeDiskEmbeddedLocalStorageTest::CheckEmbeddedNetworkOwnership(
       web_contents()->GetPrimaryMainFrame());
   auto* top_context = content::GetAlloyNetworkContextForDocument(top);
   ASSERT_EQ(top_context, partition->GetNetworkContext());
+  EXPECT_TRUE(content::AlloyDocumentUsesSharedNetworkContext(top));
+  EXPECT_FALSE(content::AlloyDocumentUsesSharedNetworkContext(alpha));
   ASSERT_NE(first->GetNetworkContext(), top_context);
   ASSERT_EQ(content::GetAlloyNetworkContextForDocument(alpha),
             first->GetNetworkContext());
@@ -1489,6 +1507,7 @@ void NativeDiskEmbeddedLocalStorageTest::CheckEmbeddedNetworkOwnership(
                   .temporary_admission_closed);
   EXPECT_NE(content::GetAlloyNetworkContextForDocument(alpha), top_context)
       << "revoked embedded authority must not fall through to the real jar";
+  EXPECT_FALSE(content::AlloyDocumentUsesSharedNetworkContext(alpha));
   EXPECT_EQ(content::GetAlloyNetworkContextForDocument(beta),
             peer->GetNetworkContext());
   EXPECT_EQ(content::GetAlloyNetworkContextForDocument(top), top_context);
@@ -1676,6 +1695,20 @@ TEST_F(NativeEmbeddedStateTest,
             client.get());
   beta->Retire();
   EXPECT_FALSE(client);
+}
+
+// Lookup results are keyed by the visited URL and would stay in memory after the
+// site's record is deleted.
+TEST_F(NativeEmbeddedStateTest, ServiceWorkerLookupResultsAreNotKept) {
+  content::EmbeddedWorkerTestHelper helper(base::FilePath(),
+                                           TestingProfile::Builder().Build());
+  auto& buffer =
+      helper.context()->registry().storage_shared_buffer_for_testing();
+  EXPECT_FALSE(buffer.enable_find_registration_result());
+  const auto key = blink::StorageKey::CreateFromStringForTesting(
+      "https://worker.test/");
+  buffer.PutRegistrationScopes(key, {GURL("https://worker.test/visited")});
+  EXPECT_TRUE(buffer.TakeRegistrationScopes().empty());
 }
 
 TEST_F(NativeEmbeddedStateTest,
@@ -2164,7 +2197,7 @@ TEST_F(NativeEmbeddedStateTest, SessionStorageEndpointEndsWithItsTabScope) {
   auto* dom = static_cast<content::DOMStorageContextWrapper*>(
       partition->GetDOMStorageContext());
   const std::string namespace_id =
-      base::Uuid::GenerateRandomV4().AsLowercaseString();
+      blink::AllocateSessionStorageNamespaceId();
   dom->GetSessionStorageControl()->CreateNamespace(namespace_id);
   mojo::Remote<blink::mojom::StorageArea> area;
   dom->BindStorageArea(
@@ -2225,8 +2258,8 @@ TEST_F(NativeEmbeddedStateTest, SessionClonePreservesMutationOrdering) {
   auto* b = Embed(first_.get(), "https://other-embedded.test/");
   auto* dom = Dom(a);
   auto* control = dom->GetSessionStorageControl();
-  const auto source = base::Uuid::GenerateRandomV4().AsLowercaseString();
-  const auto target = base::Uuid::GenerateRandomV4().AsLowercaseString();
+  const auto source = blink::AllocateSessionStorageNamespaceId();
+  const auto target = blink::AllocateSessionStorageNamespaceId();
   control->CreateNamespace(source);
   auto real = OpenSession(first_->GetPrimaryMainFrame(), source);
   auto first = OpenSession(a, source);
@@ -2454,10 +2487,10 @@ TEST_F(NativeDiskEmbeddedLocalStorageTest,
   std::vector<mojo::Remote<blink::mojom::Blob>> inputs;
   auto external_blob = [&](const std::string& bytes) {
     mojo::Remote<blink::mojom::Blob> original;
-    input_context->RegisterFromMemory(
-        original.BindNewPipeAndPassReceiver(),
-        base::Uuid::GenerateRandomV4().AsLowercaseString(),
-        base::as_byte_span(bytes));
+    RegisterMemoryBlob(*input_context.get(),
+                       original.BindNewPipeAndPassReceiver(),
+                       base::Uuid::GenerateRandomV4().AsLowercaseString(),
+                       bytes);
     mojo::PendingRemote<blink::mojom::Blob> input;
     original->Clone(input.InitWithNewPipeAndPassReceiver());
     inputs.push_back(std::move(original));
@@ -3502,9 +3535,9 @@ TEST_P(NativeDiskEmbeddedCacheMetadataTest,
     auto blob = blink::mojom::SerializedBlob::New();
     blob->uuid = base::Uuid::GenerateRandomV4().AsLowercaseString();
     blob->size = bytes.size();
-    input_context->RegisterFromMemory(
-        blob->blob.InitWithNewPipeAndPassReceiver(), blob->uuid,
-        base::as_byte_span(bytes));
+    RegisterMemoryBlob(*input_context.get(),
+                       blob->blob.InitWithNewPipeAndPassReceiver(), blob->uuid,
+                       bytes);
     return blob;
   };
   for (bool named : {false, true}) {
@@ -3575,8 +3608,8 @@ TEST_P(NativeDiskEmbeddedCacheMetadataTest,
       operation->response->response_time = base::Time::Now();
       operation->response->blob = make_blob(marker);
       const auto input_id = operation->response->blob->uuid;
-      operation->response->side_data_blob_for_cache_put =
-          make_blob(marker + "-metadata");
+      operation->response->side_data_for_cache_put =
+          mojo_base::BigBuffer(base::as_byte_span(marker + "-metadata"));
       std::vector<blink::mojom::BatchOperationPtr> operations;
       operations.push_back(std::move(operation));
       base::test::TestFuture<blink::mojom::CacheStorageVerboseErrorPtr> stored;
@@ -3622,7 +3655,7 @@ TEST_P(NativeDiskEmbeddedCacheMetadataTest,
     ASSERT_EQ(read_metadata(peer_metadata), "beta-cache-body-metadata");
     RecordProperty("positive_cache_blob_" + namespace_name,
                    "native-body-metadata-and-peer-readback");
-    // Chromium 156.0.8078.48 gives each matched response its original cache's
+    // Chromium gives each matched response its original cache's
     // one-shot writer (cache_storage_cache.cc, SideDataWriter). CodeCacheHost
     // no longer selects a CacheStorageControl by process/profile lookup.
     ASSERT_TRUE(response->cache_storage_side_data_writer.is_valid());
@@ -4361,8 +4394,8 @@ TEST_F(NativeEmbeddedStateTest, SessionAdmissionPreservesPendingNativeClone) {
   auto* frame = Embed(first_.get());
   auto* dom = Dom(frame);
   auto* control = dom->GetSessionStorageControl();
-  const auto source = base::Uuid::GenerateRandomV4().AsLowercaseString();
-  const auto target = base::Uuid::GenerateRandomV4().AsLowercaseString();
+  const auto source = blink::AllocateSessionStorageNamespaceId();
+  const auto target = blink::AllocateSessionStorageNamespaceId();
   control->CreateNamespace(source);
   control->CloneNamespace(
       source, target,
@@ -4393,8 +4426,8 @@ TEST_F(NativeEmbeddedStateTest, SessionAdmissionPreservesPendingNativeClone) {
 TEST_F(NativeEmbeddedStateTest, SessionPendingCloneSurvivesSourceDeletion) {
   auto* frame = Embed(first_.get());
   auto* control = Dom(frame)->GetSessionStorageControl();
-  const auto source = base::Uuid::GenerateRandomV4().AsLowercaseString();
-  const auto target = base::Uuid::GenerateRandomV4().AsLowercaseString();
+  const auto source = blink::AllocateSessionStorageNamespaceId();
+  const auto target = blink::AllocateSessionStorageNamespaceId();
   control->CreateNamespace(source);
   auto area = OpenSession(frame, source);
   base::test::TestFuture<bool> written;
@@ -4412,7 +4445,7 @@ TEST_F(NativeEmbeddedStateTest, SessionPendingCloneSurvivesSourceDeletion) {
 TEST_F(NativeEmbeddedStateTest, SessionMoveAndBackNeverReviveOldScope) {
   auto* frame = Embed(first_.get());
   auto* control = Dom(frame)->GetSessionStorageControl();
-  const auto ns = base::Uuid::GenerateRandomV4().AsLowercaseString();
+  const auto ns = blink::AllocateSessionStorageNamespaceId();
   control->CreateNamespace(ns);
   auto area = OpenSession(frame, ns);
   base::test::TestFuture<bool> written;
@@ -4447,7 +4480,7 @@ TEST_F(NativeDiskEmbeddedLocalStorageTest,
       partition->GetDOMStorageContext());
   auto* control = dom->GetSessionStorageControl();
   auto* router = static_cast<content::AlloySessionStorageRouter*>(control);
-  const auto ns = base::Uuid::GenerateRandomV4().AsLowercaseString();
+  const auto ns = blink::AllocateSessionStorageNamespaceId();
   control->CreateNamespace(ns);
   auto open = [&](content::RenderFrameHost* target) {
     mojo::Remote<blink::mojom::StorageArea> area;

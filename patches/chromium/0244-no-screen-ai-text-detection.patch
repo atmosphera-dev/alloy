@@ -1,0 +1,21 @@
+diff --git a/chrome/browser/chrome_browser_interface_binders.cc b/chrome/browser/chrome_browser_interface_binders.cc
+--- a/chrome/browser/chrome_browser_interface_binders.cc
++++ b/chrome/browser/chrome_browser_interface_binders.cc
+@@ -93,7 +93,6 @@
+     BUILDFLAG(IS_CHROMEOS)
+ #include "chrome/browser/screen_ai/screen_ai_service_router.h"
+ #include "chrome/browser/screen_ai/screen_ai_service_router_factory.h"
+-#include "chrome/browser/text_detection/text_detection_impl.h"
+ #include "chrome/browser/web_applications/sub_apps/sub_apps_service_impl.h"
+ #include "services/shape_detection/public/mojom/textdetection.mojom.h"
+ #endif
+@@ -426,7 +425,8 @@ void BindScreen2xMainContentExtractor(
+ void BindTextDetection(
+     content::RenderFrameHost* frame_host,
+     mojo::PendingReceiver<shape_detection::mojom::TextDetection> receiver) {
+-  text_detection::TextDetectionImpl::Create(frame_host, std::move(receiver));
++  // Dropping the receiver tells the page that no detector exists. Chromium's
++  // would register Screen AI for download and record when it was last used.
+ }
+ #endif
+ 

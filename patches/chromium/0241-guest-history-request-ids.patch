@@ -1,14 +1,14 @@
 --- a/content/browser/renderer_host/navigation_controller_impl.cc
 +++ b/content/browser/renderer_host/navigation_controller_impl.cc
-@@ -38,6 +38,7 @@
- #include <algorithm>
+@@ -39,6 +39,7 @@
+ #include <ranges>
  #include <utility>
  
 +#include "base/auto_reset.h"
  #include "base/command_line.h"
- #include "base/containers/adapters.h"
  #include "base/debug/crash_logging.h"
-@@ -1050,6 +1051,38 @@ void NavigationControllerImpl::Reload(ReloadType reload_type,
+ #include "base/debug/dump_without_crashing.h"
+@@ -1051,6 +1052,38 @@ void NavigationControllerImpl::Reload(ReloadType reload_type,
        /*navigation_api_key=*/nullptr, actual_navigation_start);
  }
  
@@ -47,7 +47,7 @@
  void NavigationControllerImpl::CancelPendingReload() {
    pending_reload_ = ReloadType::NONE;
  }
-@@ -5027,6 +5060,9 @@ NavigationControllerImpl::CreateNavigationRequestFromEntry(
+@@ -5076,6 +5109,9 @@ NavigationControllerImpl::CreateNavigationRequestFromEntry(
  
    request->set_remove_extra_headers_on_cross_origin_redirect(
        entry->GetRemoveExtraHeadersOnCrossOriginRedirect());
@@ -69,7 +69,7 @@
    void NotifyEntryChanged(NavigationEntry* entry) override;
    void CopyStateFrom(NavigationController* source, bool needs_reload) override;
    bool CanPruneAllButLastCommitted() override;
-@@ -1209,6 +1212,9 @@ class CONTENT_EXPORT NavigationControllerImpl : public NavigationController {
+@@ -1227,6 +1230,9 @@ class CONTENT_EXPORT NavigationControllerImpl : public NavigationController {
    // NO_RELOAD otherwise.
    ReloadType pending_reload_ = ReloadType::NONE;
  
@@ -81,7 +81,7 @@
  
 --- a/content/public/browser/navigation_controller.h
 +++ b/content/public/browser/navigation_controller.h
-@@ -696,6 +696,22 @@ class NavigationController {
+@@ -703,6 +703,22 @@ class NavigationController {
    // NOTE: |reload_type| should never be NONE.
    virtual void Reload(ReloadType reload_type, bool check_for_repost) = 0;
  

@@ -1,5 +1,5 @@
 diff --git a/content/browser/gpu/gpu_process_host.cc b/content/browser/gpu/gpu_process_host.cc
-index 49a3020..deb077f 100644
+index 1a73223..947f4ed 100644
 --- a/content/browser/gpu/gpu_process_host.cc
 +++ b/content/browser/gpu/gpu_process_host.cc
 @@ -573,7 +573,7 @@ void BindDiscardableMemoryReceiverOnUI(
@@ -11,8 +11,30 @@ index 49a3020..deb077f 100644
      return;
    }
    if ((features::SkiaGraphiteUsesPersistentCache() ||
+diff --git a/gpu/command_buffer/service/service_utils.cc b/gpu/command_buffer/service/service_utils.cc
+index 4b8fa27..3b05aa4 100644
+--- a/gpu/command_buffer/service/service_utils.cc
++++ b/gpu/command_buffer/service/service_utils.cc
+@@ -8,6 +8,7 @@
+ #include <string>
+ #include <string_view>
+ 
++#include "base/alloy/storage_policy.h"
+ #include "base/command_line.h"
+ #include "base/logging.h"
+ #include "base/memory_coordinator/memory_consumer.h"
+@@ -232,7 +233,8 @@ GpuPreferences ParseGpuPreferences(const base::CommandLine* command_line) {
+     gpu_preferences.gpu_program_cache_size *= 1024;
+   }
+   gpu_preferences.disable_gpu_shader_disk_cache =
+-      command_line->HasSwitch(switches::kDisableGpuShaderDiskCache);
++      command_line->HasSwitch(switches::kDisableGpuShaderDiskCache) ||
++      !base::alloy::AllowsGpuDiskCaches();
+   gpu_preferences.enable_threaded_texture_mailboxes =
+       command_line->HasSwitch(switches::kEnableThreadedTextureMailboxes);
+   gpu_preferences.gl_shader_interm_output =
 diff --git a/gpu/config/gpu_finch_features.cc b/gpu/config/gpu_finch_features.cc
-index 2d19ed0..b398ff5 100644
+index f5b84ca..005bf1a 100644
 --- a/gpu/config/gpu_finch_features.cc
 +++ b/gpu/config/gpu_finch_features.cc
 @@ -3,6 +3,7 @@
@@ -23,7 +45,7 @@ index 2d19ed0..b398ff5 100644
  
  #include <string_view>
  
-@@ -251,6 +252,9 @@ BASE_FEATURE(kClearGrShaderDiskCacheOnInvalidPrefix,
+@@ -255,6 +256,9 @@ BASE_FEATURE(kGpuInitOptimization, base::FEATURE_DISABLED_BY_DEFAULT);
  BASE_FEATURE(kGpuShaderDiskCache, base::FEATURE_ENABLED_BY_DEFAULT);
  
  bool IsShaderDiskCacheEnabled(const base::CommandLine* command_line) {

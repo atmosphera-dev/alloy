@@ -1,6 +1,6 @@
 --- a/components/services/storage/public/mojom/blob_storage_context.mojom
 +++ b/components/services/storage/public/mojom/blob_storage_context.mojom
-@@ -90,4 +90,10 @@
+@@ -86,4 +86,10 @@ interface BlobStorageContext {
  
    // Binds another Mojo connection to this context.
    Clone(pending_receiver<BlobStorageContext> receiver);
@@ -11,30 +11,86 @@
 +                   pending_remote<blink.mojom.Blob> source,
 +                   string content_type, uint64 size);
  };
---- a/storage/browser/blob/blob_storage_context.h
-+++ b/storage/browser/blob/blob_storage_context.h
-@@ -274,6 +274,10 @@
-                        uint64_t expected_size,
+--- a/content/browser/indexed_db/instance/mock_blob_storage_context.cc
++++ b/content/browser/indexed_db/instance/mock_blob_storage_context.cc
+@@ -91,6 +91,15 @@ void MockBlobStorageContext::RegisterFromDataItem(
+   mojo::MakeSelfOwnedReceiver(std::move(fake_blob), std::move(blob));
+ }
+ 
++void MockBlobStorageContext::RegisterFromBlob(
++    mojo::PendingReceiver<blink::mojom::Blob> blob,
++    mojo::PendingRemote<blink::mojom::Blob> source,
++    const std::string& content_type,
++    uint64_t size) {
++  mojo::Remote<blink::mojom::Blob> remote(std::move(source));
++  remote->Clone(std::move(blob));
++}
++
+ void MockBlobStorageContext::WriteBlobToFile(
+     mojo::PendingRemote<::blink::mojom::Blob> blob,
+     const base::FilePath& path,
+--- a/content/browser/indexed_db/instance/mock_blob_storage_context.h
++++ b/content/browser/indexed_db/instance/mock_blob_storage_context.h
+@@ -41,6 +41,10 @@ class MockBlobStorageContext : public ::storage::mojom::BlobStorageContext {
                         WriteBlobToFileCallback callback) override;
-   void Clone(mojo::PendingReceiver<mojom::BlobStorageContext> cloned) override;
+   void Clone(mojo::PendingReceiver<::storage::mojom::BlobStorageContext>
+                  receiver) override;
 +  void RegisterFromBlob(mojo::PendingReceiver<blink::mojom::Blob> blob,
 +                        mojo::PendingRemote<blink::mojom::Blob> source,
 +                        const std::string& content_type,
 +                        uint64_t size) override;
  
-   const base::RepeatingCallback<bool()> storage_admission_;
-   base::FilePath profile_directory_;
+   static BlobWriteCallback CreateBlobWriteCallback(
+       bool* succeeded,
+--- a/content/browser/indexed_db/instance/transaction.cc
++++ b/content/browser/indexed_db/instance/transaction.cc
+@@ -791,11 +791,20 @@ bool Transaction::CreateExternalObjects(
+ 
+         total_blob_size += info->size;
+ 
++        if (info->file && info->file->last_modified.ToDeltaSinceWindowsEpoch() <
++                              base::TimeDelta()) {
++          return false;
++        }
++        // Bind ownership before either backend retains or clones the remote.
++        // Ordinary contexts preserve the original Blob reference; scoped ones
++        // add their native admission without mutating the input's authority.
++        mojo::PendingRemote<blink::mojom::Blob> admitted_blob;
++        bucket_context_->blob_storage_context()->RegisterFromBlob(
++            admitted_blob.InitWithNewPipeAndPassReceiver(),
++            std::move(info->blob), base::UTF16ToUTF8(info->mime_type),
++            info->size);
++        info->blob = std::move(admitted_blob);
+         if (info->file) {
+-          if (info->file->last_modified.ToDeltaSinceWindowsEpoch() <
+-              base::TimeDelta()) {
+-            return false;
+-          }
+           (*external_objects)[i] = IndexedDBExternalObject(
+               std::move(info->blob), info->file->name, info->mime_type,
+               info->file->last_modified, info->size);
+@@ -1237,8 +1246,8 @@ void Transaction::OnInactivityTimeout() {
+ 
+ void Transaction::SetState(State state) {
+   state_ = state;
+-    scheduling_priority_at_last_state_change_ =
+-        connection_->scheduling_priority();
++  scheduling_priority_at_last_state_change_ =
++      connection_->scheduling_priority();
+   if (!IsAcceptingRequests()) {
+     CloseOpenCursors();
+   }
 --- a/storage/browser/blob/blob_storage_context.cc
 +++ b/storage/browser/blob/blob_storage_context.cc
-@@ -18,6 +18,7 @@
+@@ -19,6 +19,7 @@
  #include "base/logging.h"
  #include "base/memory/ptr_util.h"
  #include "base/memory/raw_ptr.h"
 +#include "base/memory/ref_counted.h"
  #include "base/numerics/safe_conversions.h"
  #include "base/numerics/safe_math.h"
- #include "base/strings/stringprintf.h"
-@@ -27,7 +28,10 @@
+ #include "base/strings/strcat.h"
+@@ -30,7 +31,10 @@
  #include "base/time/time.h"
  #include "base/trace_event/memory_dump_manager.h"
  #include "base/trace_event/trace_event.h"
@@ -45,7 +101,7 @@
  #include "storage/browser/blob/blob_data_builder.h"
  #include "storage/browser/blob/blob_data_item.h"
  #include "storage/browser/blob/blob_data_snapshot.h"
-@@ -42,6 +46,88 @@
+@@ -45,6 +49,88 @@ namespace storage {
  namespace {
  using ItemCopyEntry = BlobEntry::ItemCopyEntry;
  using QuotaAllocationTask = BlobMemoryController::QuotaAllocationTask;
@@ -134,7 +190,7 @@
  }  // namespace
  
  BlobStorageContext::BlobStorageContext()
-@@ -720,6 +806,48 @@
+@@ -680,6 +766,48 @@ void BlobStorageContext::RegisterFromDataItem(
    BlobImpl::Create(std::move(handle), std::move(blob));
  }
  
@@ -183,72 +239,16 @@
  void BlobStorageContext::WriteBlobToFile(
      mojo::PendingRemote<::blink::mojom::Blob> pending_blob,
      const base::FilePath& file_path,
---- a/content/browser/indexed_db/instance/transaction.cc
-+++ b/content/browser/indexed_db/instance/transaction.cc
-@@ -797,11 +797,20 @@
- 
-         total_blob_size += info->size;
- 
-+        if (info->file && info->file->last_modified.ToDeltaSinceWindowsEpoch() <
-+                              base::TimeDelta()) {
-+          return false;
-+        }
-+        // Bind ownership before either backend retains or clones the remote.
-+        // Ordinary contexts preserve the original Blob reference; scoped ones
-+        // add their native admission without mutating the input's authority.
-+        mojo::PendingRemote<blink::mojom::Blob> admitted_blob;
-+        bucket_context_->blob_storage_context()->RegisterFromBlob(
-+            admitted_blob.InitWithNewPipeAndPassReceiver(),
-+            std::move(info->blob), base::UTF16ToUTF8(info->mime_type),
-+            info->size);
-+        info->blob = std::move(admitted_blob);
-         if (info->file) {
--          if (info->file->last_modified.ToDeltaSinceWindowsEpoch() <
--              base::TimeDelta()) {
--            return false;
--          }
-           (*external_objects)[i] = IndexedDBExternalObject(
-               std::move(info->blob), info->file->name, info->mime_type,
-               info->file->last_modified, info->size);
-@@ -1240,8 +1249,8 @@
- 
- void Transaction::SetState(State state) {
-   state_ = state;
--    scheduling_priority_at_last_state_change_ =
--        connection_->scheduling_priority();
-+  scheduling_priority_at_last_state_change_ =
-+      connection_->scheduling_priority();
-   if (!IsAcceptingRequests()) {
-     CloseOpenCursors();
-   }
---- a/content/browser/indexed_db/instance/mock_blob_storage_context.h
-+++ b/content/browser/indexed_db/instance/mock_blob_storage_context.h
-@@ -44,6 +44,10 @@
+--- a/storage/browser/blob/blob_storage_context.h
++++ b/storage/browser/blob/blob_storage_context.h
+@@ -266,6 +266,10 @@ class COMPONENT_EXPORT(STORAGE_BROWSER) BlobStorageContext
+                        uint64_t expected_size,
                         WriteBlobToFileCallback callback) override;
-   void Clone(mojo::PendingReceiver<::storage::mojom::BlobStorageContext>
-                  receiver) override;
+   void Clone(mojo::PendingReceiver<mojom::BlobStorageContext> cloned) override;
 +  void RegisterFromBlob(mojo::PendingReceiver<blink::mojom::Blob> blob,
 +                        mojo::PendingRemote<blink::mojom::Blob> source,
 +                        const std::string& content_type,
 +                        uint64_t size) override;
  
-   static BlobWriteCallback CreateBlobWriteCallback(
-       bool* succeeded,
---- a/content/browser/indexed_db/instance/mock_blob_storage_context.cc
-+++ b/content/browser/indexed_db/instance/mock_blob_storage_context.cc
-@@ -98,6 +98,15 @@
-   NOTREACHED();
- }
- 
-+void MockBlobStorageContext::RegisterFromBlob(
-+    mojo::PendingReceiver<blink::mojom::Blob> blob,
-+    mojo::PendingRemote<blink::mojom::Blob> source,
-+    const std::string& content_type,
-+    uint64_t size) {
-+  mojo::Remote<blink::mojom::Blob> remote(std::move(source));
-+  remote->Clone(std::move(blob));
-+}
-+
- void MockBlobStorageContext::WriteBlobToFile(
-     mojo::PendingRemote<::blink::mojom::Blob> blob,
-     const base::FilePath& path,
+   const base::RepeatingCallback<bool()> storage_admission_;
+   base::FilePath profile_directory_;

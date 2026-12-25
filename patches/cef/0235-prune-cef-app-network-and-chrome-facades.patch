@@ -1,8 +1,8 @@
 diff --git a/BUILD.gn b/BUILD.gn
-index 4a5f349..a926725 100644
+index 46c1d58..15c941b 100644
 --- a/BUILD.gn
 +++ b/BUILD.gn
-@@ -612,10 +612,6 @@ source_set("libcef_static") {
+@@ -645,10 +645,6 @@ source_set("libcef_static") {
      "libcef/browser/chrome/views/chrome_child_window.h",
      "libcef/browser/chrome/views/chrome_views_util.cc",
      "libcef/browser/chrome/views/chrome_views_util.h",
@@ -13,7 +13,7 @@ index 4a5f349..a926725 100644
      "libcef/browser/context.cc",
      "libcef/browser/context.h",
      "libcef/browser/context_menu_params_impl.cc",
-@@ -674,8 +670,6 @@ source_set("libcef_static") {
+@@ -707,8 +703,6 @@ source_set("libcef_static") {
      "libcef/browser/net/crlset_file_util_impl.cc",
      "libcef/browser/net/throttle_handler.cc",
      "libcef/browser/net/throttle_handler.h",
@@ -22,7 +22,7 @@ index 4a5f349..a926725 100644
      "libcef/browser/net_service/cookie_helper.cc",
      "libcef/browser/net_service/cookie_helper.h",
      "libcef/browser/net_service/cookie_manager_impl.cc",
-@@ -740,8 +734,6 @@ source_set("libcef_static") {
+@@ -773,8 +767,6 @@ source_set("libcef_static") {
      "libcef/browser/request_context_impl.cc",
      "libcef/browser/request_context_impl.h",
      "libcef/browser/scheme_impl.cc",
@@ -31,7 +31,7 @@ index 4a5f349..a926725 100644
      "libcef/browser/setting_helper.cc",
      "libcef/browser/setting_helper.h",
      "libcef/browser/simple_menu_model_impl.cc",
-@@ -898,7 +890,6 @@ source_set("libcef_static") {
+@@ -931,7 +923,6 @@ source_set("libcef_static") {
      "libcef/common/time_util.h",
      "libcef/common/tracker.cc",
      "libcef/common/tracker.h",
@@ -40,10 +40,10 @@ index 4a5f349..a926725 100644
      "libcef/common/value_base.h",
      "libcef/common/values_impl.cc",
 diff --git a/cef_paths2.gypi b/cef_paths2.gypi
-index 80d763b..c980915 100644
+index 74a7857..172436d 100644
 --- a/cef_paths2.gypi
 +++ b/cef_paths2.gypi
-@@ -307,15 +307,11 @@
+@@ -320,15 +320,11 @@
        'tests/cefclient/browser/root_window_views.h',
        'tests/cefclient/browser/scheme_test.cc',
        'tests/cefclient/browser/scheme_test.h',
@@ -59,7 +59,7 @@ index 80d763b..c980915 100644
        'tests/cefclient/browser/views_menu_bar.cc',
        'tests/cefclient/browser/views_menu_bar.h',
        'tests/cefclient/browser/views_overlay_browser.cc',
-@@ -367,11 +363,8 @@
+@@ -380,11 +376,8 @@
        'tests/cefclient/resources/pip.html',
        'tests/cefclient/resources/preferences.html',
        'tests/cefclient/resources/response_filter.html',
@@ -71,7 +71,7 @@ index 80d763b..c980915 100644
        'tests/cefclient/resources/window.html',
        'tests/cefclient/resources/xmlhttprequest.html',
      ],
-@@ -618,7 +611,6 @@
+@@ -642,7 +635,6 @@
        'tests/ceftests/run_all_unittests.cc',
        'tests/ceftests/scheme_handler_unittest.cc',
        'tests/ceftests/scoped_temp_dir_unittest.cc',
@@ -79,7 +79,7 @@ index 80d763b..c980915 100644
        'tests/ceftests/send_shared_process_message_unittest.cc',
        "tests/ceftests/shared_process_message_unittest.cc",
        'tests/ceftests/stream_unittest.cc',
-@@ -639,7 +631,6 @@
+@@ -663,7 +655,6 @@
        'tests/ceftests/test_server_manager.cc',
        'tests/ceftests/test_server_runner.h',
        'tests/ceftests/test_server_runner.cc',
@@ -87,7 +87,7 @@ index 80d763b..c980915 100644
        'tests/ceftests/test_server_runner_test.cc',
        'tests/ceftests/test_server_unittest.cc',
        'tests/ceftests/test_suite.cc',
-@@ -653,7 +644,6 @@
+@@ -678,7 +669,6 @@
        'tests/ceftests/tracing_unittest.cc',
        'tests/ceftests/track_callback.h',
        'tests/ceftests/translator_unittest.cc',
@@ -95,7 +95,7 @@ index 80d763b..c980915 100644
        'tests/ceftests/v8_unittest.cc',
        'tests/ceftests/values_unittest.cc',
        'tests/ceftests/version_unittest.cc',
-@@ -731,7 +721,6 @@
+@@ -767,7 +757,6 @@
        'tests/ceftests/scheme_handler_unittest.cc',
        'tests/ceftests/send_shared_process_message_unittest.cc',
        "tests/ceftests/shared_process_message_unittest.cc",
@@ -103,7 +103,7 @@ index 80d763b..c980915 100644
        'tests/ceftests/test_handler.cc',
        'tests/ceftests/test_handler.h',
        'tests/ceftests/test_request.cc',
-@@ -744,7 +733,6 @@
+@@ -780,7 +769,6 @@
        'tests/ceftests/test_server_manager.cc',
        'tests/ceftests/test_server_runner.h',
        'tests/ceftests/test_server_runner.cc',
@@ -112,7 +112,7 @@ index 80d763b..c980915 100644
        'tests/ceftests/test_suite.cc',
        'tests/ceftests/test_suite.h',
 diff --git a/include/cef_browser.h b/include/cef_browser.h
-index 1831ac2..d1e1b08 100644
+index 150ffea..37601e3 100644
 --- a/include/cef_browser.h
 +++ b/include/cef_browser.h
 @@ -505,12 +505,6 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
@@ -151,7 +151,7 @@ index 1831ac2..d1e1b08 100644
    ///
    /// Explicitly close the associated DevTools browser, if any.
    ///
-@@ -1033,28 +1011,6 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
+@@ -1065,28 +1043,6 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
    /*--cef()--*/
    virtual void ExitFullscreen(bool will_cause_resize) = 0;
  
@@ -181,7 +181,7 @@ index 1831ac2..d1e1b08 100644
    /// Returns true if the render process associated with this browser is
    /// currently unresponsive as indicated by a lack of input event processing
 diff --git a/include/cef_browser_process_handler.h b/include/cef_browser_process_handler.h
-index a8d5dc3..f5fc351 100644
+index 94cf0d6..224e848 100644
 --- a/include/cef_browser_process_handler.h
 +++ b/include/cef_browser_process_handler.h
 @@ -39,10 +39,8 @@
@@ -195,7 +195,7 @@ index a8d5dc3..f5fc351 100644
  #include "include/cef_values.h"
  
  ///
-@@ -137,30 +135,6 @@ class CefBrowserProcessHandler : public virtual CefBaseRefCounted {
+@@ -145,30 +143,6 @@ class CefBrowserProcessHandler : public virtual CefBaseRefCounted {
    ///
    /*--cef()--*/
    virtual void OnScheduleMessagePumpWork(int64_t delay_ms) {}
@@ -227,7 +227,7 @@ index a8d5dc3..f5fc351 100644
  
  #endif  // CEF_INCLUDE_CEF_BROWSER_PROCESS_HANDLER_H_
 diff --git a/include/cef_client.h b/include/cef_client.h
-index a70b492..18c219e 100644
+index df2ae5b..d41d1eb 100644
 --- a/include/cef_client.h
 +++ b/include/cef_client.h
 @@ -40,7 +40,6 @@
@@ -238,7 +238,7 @@ index a70b492..18c219e 100644
  #include "include/cef_context_menu_handler.h"
  #include "include/cef_dialog_handler.h"
  #include "include/cef_display_handler.h"
-@@ -71,13 +70,6 @@ class CefClient : public virtual CefBaseRefCounted {
+@@ -74,13 +73,6 @@ class CefClient : public virtual CefBaseRefCounted {
    /*--cef()--*/
    virtual CefRefPtr<CefAudioHandler> GetAudioHandler() { return nullptr; }
  
@@ -1435,10 +1435,10 @@ index 77a82a6..0000000
 -
 -#endif  // CEF_INCLUDE_CEF_URLREQUEST_H_
 diff --git a/include/internal/cef_types.h b/include/internal/cef_types.h
-index 953540d..80d5b29 100644
+index 8e0e80d..d858a6f 100644
 --- a/include/internal/cef_types.h
 +++ b/include/internal/cef_types.h
-@@ -1646,7 +1646,8 @@ typedef enum {
+@@ -1656,7 +1656,8 @@ typedef enum {
  } cef_transition_type_t;
  
  ///
@@ -1448,7 +1448,7 @@ index 953540d..80d5b29 100644
  ///
  typedef enum {
    ///
-@@ -1691,7 +1692,7 @@ typedef enum {
+@@ -1701,7 +1702,7 @@ typedef enum {
    UR_FLAG_REPORT_UPLOAD_PROGRESS = 1 << 4,
  
    ///
@@ -1457,7 +1457,7 @@ index 953540d..80d5b29 100644
    ///
    UR_FLAG_NO_DOWNLOAD_DATA = 1 << 5,
  
-@@ -1710,7 +1711,7 @@ typedef enum {
+@@ -1720,7 +1721,7 @@ typedef enum {
  } cef_urlrequest_flags_t;
  
  ///
@@ -1541,10 +1541,10 @@ index 441591c..ec5c37a 100644
    /*--cef()--*/
    virtual bool OnGestureCommand(CefRefPtr<CefBrowserView> browser_view,
 diff --git a/libcef/browser/alloy/alloy_browser_host_impl.cc b/libcef/browser/alloy/alloy_browser_host_impl.cc
-index 838cc7c..816fc06 100644
+index 36b5eca..647efaf 100644
 --- a/libcef/browser/alloy/alloy_browser_host_impl.cc
 +++ b/libcef/browser/alloy/alloy_browser_host_impl.cc
-@@ -334,16 +334,6 @@ CefWindowHandle AlloyBrowserHostImpl::GetOpenerWindowHandle() {
+@@ -337,16 +337,6 @@ CefWindowHandle AlloyBrowserHostImpl::GetOpenerWindowHandle() {
    return opener_window_handle_;
  }
  
@@ -1562,7 +1562,7 @@ index 838cc7c..816fc06 100644
    return IsWindowless();
  }
 diff --git a/libcef/browser/alloy/alloy_browser_host_impl.h b/libcef/browser/alloy/alloy_browser_host_impl.h
-index 11e9eb0..69666de 100644
+index 05d0eff..b8664b1 100644
 --- a/libcef/browser/alloy/alloy_browser_host_impl.h
 +++ b/libcef/browser/alloy/alloy_browser_host_impl.h
 @@ -126,9 +126,6 @@ class AlloyBrowserHostImpl : public CefBrowserHostBase,
@@ -1576,7 +1576,7 @@ index 11e9eb0..69666de 100644
    // CefBrowserHostBase methods:
    bool IsWindowless() const override;
 diff --git a/libcef/browser/browser_host_base.cc b/libcef/browser/browser_host_base.cc
-index e40bdc7..7181ea7 100644
+index 9733d6c..af4765b 100644
 --- a/libcef/browser/browser_host_base.cc
 +++ b/libcef/browser/browser_host_base.cc
 @@ -31,8 +31,6 @@
@@ -1651,7 +1651,7 @@ index e40bdc7..7181ea7 100644
  void CefBrowserHostBase::CloseDevTools() {
    if (!CEF_CURRENTLY_ON_UIT()) {
      CEF_POST_TASK(CEF_UIT,
-@@ -1452,12 +1401,6 @@ bool CefBrowserHostBase::Navigate(const content::OpenURLParams& params) {
+@@ -1525,12 +1474,6 @@ bool CefBrowserHostBase::Navigate(const content::OpenURLParams& params) {
    return true;
  }
  
@@ -1665,7 +1665,7 @@ index e40bdc7..7181ea7 100644
    if (!CEF_CURRENTLY_ON_UIT()) {
      CEF_POST_TASK(CEF_UIT,
 diff --git a/libcef/browser/browser_host_base.h b/libcef/browser/browser_host_base.h
-index 759dc47..e250efd 100644
+index 75e427e..c1da206 100644
 --- a/libcef/browser/browser_host_base.h
 +++ b/libcef/browser/browser_host_base.h
 @@ -227,7 +227,6 @@ class CefBrowserHostBase : public CefBrowserHost,
@@ -1687,7 +1687,7 @@ index 759dc47..e250efd 100644
    void CloseDevTools() override;
    bool HasDevTools() override;
    void ReplaceMisspelling(const CefString& word) override;
-@@ -470,9 +465,6 @@ class CefBrowserHostBase : public CefBrowserHost,
+@@ -474,9 +469,6 @@ class CefBrowserHostBase : public CefBrowserHost,
    virtual bool Navigate(const content::OpenURLParams& params);
    std::optional<GURL> GetMainFrameNavigationURL(const content::OpenURLParams& params);
  
@@ -1698,7 +1698,7 @@ index 759dc47..e250efd 100644
    bool EnsureFileDialogManager();
  
 diff --git a/libcef/browser/chrome/chrome_browser_delegate.cc b/libcef/browser/chrome/chrome_browser_delegate.cc
-index 3c4eead..9655afb 100644
+index d1a4f47..b6f1fff 100644
 --- a/libcef/browser/chrome/chrome_browser_delegate.cc
 +++ b/libcef/browser/chrome/chrome_browser_delegate.cc
 @@ -14,12 +14,10 @@
@@ -1714,7 +1714,7 @@ index 3c4eead..9655afb 100644
  #include "chrome/browser/profiles/profile.h"
  #include "chrome/browser/ui/browser.h"
  #include "chrome/browser/ui/browser_tabstrip.h"
-@@ -90,65 +88,12 @@ Browser* ChromeBrowserDelegate::CreateDevToolsBrowser(
+@@ -93,65 +91,12 @@ Browser* ChromeBrowserDelegate::CreateDevToolsBrowser(
    // for normal popups.
    //
  
@@ -1782,7 +1782,7 @@ index 3c4eead..9655afb 100644
    create_params.popup_with_alloy_style_opener = false;
  
    auto platform_delegate = CefBrowserPlatformDelegate::Create(create_params);
-@@ -191,9 +136,9 @@ Browser* ChromeBrowserDelegate::CreateDevToolsBrowser(
+@@ -194,9 +139,9 @@ Browser* ChromeBrowserDelegate::CreateDevToolsBrowser(
  
    // Give the opener browser a reference to the new DevTools browser. Do this
    // last because we don't want the client to attempt access to the DevTools
@@ -1795,7 +1795,7 @@ index 3c4eead..9655afb 100644
  
    auto browser = browser_host->browser();
    CHECK(browser);
-@@ -289,82 +234,6 @@ bool ChromeBrowserDelegate::ShowStatusBubble(bool show_by_default) {
+@@ -292,82 +237,6 @@ bool ChromeBrowserDelegate::ShowStatusBubble(bool show_by_default) {
    return *show_status_bubble_;
  }
  
@@ -1803,7 +1803,7 @@ index 3c4eead..9655afb 100644
 -                                          WindowOpenDisposition disposition) {
 -  // Verify that our enum matches Chromium's values.
 -  static_assert(static_cast<int>(CEF_WOD_NUM_VALUES) - 1 ==
--                    static_cast<int>(WindowOpenDisposition::MAX_VALUE),
+-                    static_cast<int>(WindowOpenDisposition::kMaxValue),
 -                "Enum values in cef_window_open_disposition_t must match "
 -                "WindowOpenDisposition");
 -
@@ -1878,7 +1878,7 @@ index 3c4eead..9655afb 100644
  void ChromeBrowserDelegate::UpdateFindBarBoundingBox(gfx::Rect* bounds) {
    if (auto cef_window_view = GetCefWindowView()) {
      cef_window_view->UpdateFindBarBoundingBox(bounds);
-@@ -519,14 +388,6 @@ CefRefPtr<ChromeBrowserHostImpl> ChromeBrowserDelegate::CreateBrowserHost(
+@@ -522,14 +391,6 @@ CefRefPtr<ChromeBrowserHostImpl> ChromeBrowserDelegate::CreateBrowserHost(
    DCHECK(!opener.get() || browser_info->is_popup());
    DCHECK(browser || opener);
  
@@ -1893,7 +1893,7 @@ index 3c4eead..9655afb 100644
    if (!client) {
      LOG(WARNING) << "Creating a chrome browser without a client";
    }
-@@ -546,15 +407,8 @@ CefRefPtr<ChromeBrowserHostImpl> ChromeBrowserDelegate::CreateBrowserHost(
+@@ -549,15 +410,8 @@ CefRefPtr<ChromeBrowserHostImpl> ChromeBrowserDelegate::CreateBrowserHost(
    // CefRequestContextHandler. Otherwise, get or create a CefRequestContext
    // that matches.
    if (chrome_browser_context != request_context_impl->GetBrowserContext()) {
@@ -1928,10 +1928,10 @@ index 639ecc8..c78ec9b 100644
    void UpdateDialogTopInset(int* dialog_top_y) override;
    std::optional<bool> SupportsWindowFeature(int feature) const override;
 diff --git a/libcef/browser/chrome/chrome_browser_host_impl.cc b/libcef/browser/chrome/chrome_browser_host_impl.cc
-index 9928f8d..edb5032 100644
+index e946a3b..e258672 100644
 --- a/libcef/browser/chrome/chrome_browser_host_impl.cc
 +++ b/libcef/browser/chrome/chrome_browser_host_impl.cc
-@@ -314,36 +314,6 @@ void ChromeBrowserHostImpl::DragSourceEndedAt(int x,
+@@ -310,36 +310,6 @@ void ChromeBrowserHostImpl::DragSourceEndedAt(int x,
    NOTIMPLEMENTED();
  }
  
@@ -1969,10 +1969,10 @@ index 9928f8d..edb5032 100644
    if (browser_ && is_views_hosted_) {
      return static_cast<ChromeBrowserView*>(
 diff --git a/libcef/browser/chrome/chrome_browser_host_impl.h b/libcef/browser/chrome/chrome_browser_host_impl.h
-index d65742e..83f5021 100644
+index 63d3bdc..c5d6c2a 100644
 --- a/libcef/browser/chrome/chrome_browser_host_impl.h
 +++ b/libcef/browser/chrome/chrome_browser_host_impl.h
-@@ -105,9 +105,6 @@ class ChromeBrowserHostImpl : public CefBrowserHostBase {
+@@ -104,9 +104,6 @@ class ChromeBrowserHostImpl : public CefBrowserHostBase {
    void DragTargetDrop(const CefMouseEvent& event) override;
    void DragSourceSystemDragEnded() override;
    void DragSourceEndedAt(int x, int y, DragOperationsMask op) override;
@@ -1983,11 +1983,11 @@ index d65742e..83f5021 100644
    Browser* browser() const { return browser_; }
  
 diff --git a/libcef/browser/chrome/chrome_content_browser_client_cef.cc b/libcef/browser/chrome/chrome_content_browser_client_cef.cc
-index a4b915a..f4e2be5 100644
+index 1e824da..54d7217 100644
 --- a/libcef/browser/chrome/chrome_content_browser_client_cef.cc
 +++ b/libcef/browser/chrome/chrome_content_browser_client_cef.cc
-@@ -779,12 +779,12 @@ ChromeContentBrowserClientCef::CreateLoginDelegate(
-     bool first_auth_attempt,
+@@ -788,12 +788,12 @@ ChromeContentBrowserClientCef::CreateLoginDelegate(
+     bool do_not_prompt_for_login,
      content::GuestPageHolder* guest,
      content::LoginDelegate::LoginAuthRequiredCallback auth_required_callback) {
 -  // |web_contents| is nullptr for CefURLRequests without an associated frame.
@@ -2002,7 +2002,7 @@ index a4b915a..f4e2be5 100644
    }
  
 diff --git a/libcef/browser/chrome/views/chrome_browser_view.cc b/libcef/browser/chrome/views/chrome_browser_view.cc
-index df0dc7b..34a015e 100644
+index 020129b..897a4d0 100644
 --- a/libcef/browser/chrome/views/chrome_browser_view.cc
 +++ b/libcef/browser/chrome/views/chrome_browser_view.cc
 @@ -12,12 +12,7 @@ ChromeBrowserView::ChromeBrowserView(CefBrowserViewImpl* cef_browser_view)
@@ -2017,9 +2017,9 @@ index df0dc7b..34a015e 100644
 -}
 +ChromeBrowserView::~ChromeBrowserView() = default;
  
- void ChromeBrowserView::InitBrowser(Browser* browser) {
-   DCHECK(!web_view_);
-@@ -82,40 +77,5 @@ void ChromeBrowserView::OnGestureEvent(ui::GestureEvent* event) {
+ bool ChromeBrowserView::HandleKeyboardEvent(
+     const input::NativeWebKeyboardEvent& event) {
+@@ -90,40 +85,5 @@ void ChromeBrowserView::OnGestureEvent(ui::GestureEvent* event) {
    ParentClass::OnGestureEvent(event);
  }
  
@@ -2061,7 +2061,7 @@ index df0dc7b..34a015e 100644
  BEGIN_METADATA(ChromeBrowserView)
  END_METADATA
 diff --git a/libcef/browser/chrome/views/chrome_browser_view.h b/libcef/browser/chrome/views/chrome_browser_view.h
-index 2cf516f..327a32a 100644
+index 1fcf74e..9b511b0 100644
 --- a/libcef/browser/chrome/views/chrome_browser_view.h
 +++ b/libcef/browser/chrome/views/chrome_browser_view.h
 @@ -9,7 +9,6 @@
@@ -2072,19 +2072,18 @@ index 2cf516f..327a32a 100644
  #include "cef/libcef/browser/views/browser_view_view.h"
  #include "cef/libcef/browser/views/view_view.h"
  #include "chrome/browser/ui/browser.h"
-@@ -49,11 +48,6 @@ class ChromeBrowserView
-   void OnBoundsChanged(const gfx::Rect& previous_bounds) override;
-   void OnGestureEvent(ui::GestureEvent* event) override;
+@@ -51,10 +50,7 @@ class ChromeBrowserView
  
--  // BrowserView methods:
+   // BrowserView methods:
+   bool HandleKeyboardEvent(const input::NativeWebKeyboardEvent& event) override;
 -  ToolbarView* OverrideCreateToolbar() override;
 -  void WillDestroyToolbar() override;
--
+ 
 -  CefRefPtr<CefToolbarViewImpl> cef_toolbar() const { return cef_toolbar_; }
    CefBrowserViewImpl* cef_browser_view() const { return cef_browser_view_; }
  
   private:
-@@ -63,7 +57,6 @@ class ChromeBrowserView
+@@ -64,7 +60,6 @@ class ChromeBrowserView
  
    bool destroyed_ = false;
  
@@ -2386,7 +2385,7 @@ index 1e3d2da..4a9cd18 100644
  };
  
 diff --git a/libcef/browser/frame_host_impl.cc b/libcef/browser/frame_host_impl.cc
-index 447fe06..4085702 100644
+index 004b23e..802ea35 100644
 --- a/libcef/browser/frame_host_impl.cc
 +++ b/libcef/browser/frame_host_impl.cc
 @@ -14,7 +14,6 @@
@@ -3452,10 +3451,10 @@ index 01d2294..538f25a 100644
    content::LoginDelegate::LoginAuthRequiredCallback callback_;
 diff --git a/libcef/browser/server_impl.cc b/libcef/browser/server_impl.cc
 deleted file mode 100644
-index 78a115b..0000000
+index 50d20aa..0000000
 --- a/libcef/browser/server_impl.cc
 +++ /dev/null
-@@ -1,705 +0,0 @@
+@@ -1,714 +0,0 @@
 -// Copyright (c) 2017 The Chromium Embedded Framework Authors. All rights
 -// reserved. Use of this source code is governed by a BSD-style license that
 -// can be found in the LICENSE file.
@@ -3951,9 +3950,11 @@ index 78a115b..0000000
 -  DCHECK(!info->is_websocket);
 -
 -  if (request_info.peer.address().empty()) {
--    LOG(ERROR) << "HTTP request has no peer address: connection_id="
--               << connection_id << ", method=" << request_info.method
--               << ", path=" << request_info.path;
+-    // The client may disconnect after the request is read but before
+-    // HttpServer retrieves the peer address. Don't pass an empty client address
+-    // to the handler.
+-    server_->Close(connection_id);
+-    return;
 -  }
 -
 -  handler_->OnHttpRequest(this, connection_id, request_info.peer.ToString(),
@@ -3972,6 +3973,13 @@ index 78a115b..0000000
 -  }
 -
 -  DCHECK(!info->is_websocket);
+-
+-  if (request_info.peer.address().empty()) {
+-    // See the corresponding check in OnHttpRequest.
+-    server_->Close(connection_id);
+-    return;
+-  }
+-
 -  info->is_websocket = true;
 -  info->is_websocket_pending = true;
 -
@@ -4365,10 +4373,10 @@ index 6993918..19df66b 100644
   public:
    CefTraceSubscriber();
 diff --git a/libcef/browser/views/browser_view_impl.cc b/libcef/browser/views/browser_view_impl.cc
-index f9a9689..db329d0 100644
+index 4e2fe8e..3078d8b 100644
 --- a/libcef/browser/views/browser_view_impl.cc
 +++ b/libcef/browser/views/browser_view_impl.cc
-@@ -247,15 +247,6 @@ CefRefPtr<CefBrowser> CefBrowserViewImpl::GetBrowser() {
+@@ -245,15 +245,6 @@ CefRefPtr<CefBrowser> CefBrowserViewImpl::GetBrowser() {
    return browser_;
  }
  
@@ -4505,7 +4513,7 @@ index 99841ed..0000000
 -  }
 -}
 diff --git a/libcef/renderer/frame_impl.cc b/libcef/renderer/frame_impl.cc
-index 679f699..d554e0a 100644
+index fe59f1a..486558a 100644
 --- a/libcef/renderer/frame_impl.cc
 +++ b/libcef/renderer/frame_impl.cc
 @@ -20,7 +20,6 @@
@@ -4531,7 +4539,7 @@ index 679f699..d554e0a 100644
                                        CefRefPtr<CefProcessMessage> message) {
    CEF_REQUIRE_RT_RETURN_VOID();
 diff --git a/libcef/renderer/frame_impl.h b/libcef/renderer/frame_impl.h
-index 5f7b88d..822a904 100644
+index d39cf9f..58cef8d 100644
 --- a/libcef/renderer/frame_impl.h
 +++ b/libcef/renderer/frame_impl.h
 @@ -77,9 +77,6 @@ class CefFrameImpl
@@ -4593,7 +4601,7 @@ index a5e7d87..cb5f6e3 100644
    IMPLEMENT_REFCOUNTING(ClientBrowserDelegate);
  };
 diff --git a/tests/cefclient/browser/client_handler.cc b/tests/cefclient/browser/client_handler.cc
-index f7f8cb3..7927f9b 100644
+index d64acd0..575dd30 100644
 --- a/tests/cefclient/browser/client_handler.cc
 +++ b/tests/cefclient/browser/client_handler.cc
 @@ -14,7 +14,6 @@
@@ -4947,7 +4955,7 @@ index f7f8cb3..7927f9b 100644
      case CLIENT_ID_SHOW_SSL_INFO:
        ShowSSLInformation(browser);
        return true;
-@@ -1023,23 +728,6 @@ void ClientHandler::OnBeforePopupAborted(CefRefPtr<CefBrowser> browser,
+@@ -1048,23 +753,6 @@ void ClientHandler::OnBeforePopupAborted(CefRefPtr<CefBrowser> browser,
        browser->GetIdentifier(), popup_id);
  }
  
@@ -4971,7 +4979,7 @@ index f7f8cb3..7927f9b 100644
  void ClientHandler::OnAfterCreated(CefRefPtr<CefBrowser> browser) {
    CEF_REQUIRE_UI_THREAD();
  
-@@ -1277,30 +965,6 @@ void ClientHandler::OnProtocolExecution(CefRefPtr<CefBrowser> browser,
+@@ -1302,30 +990,6 @@ void ClientHandler::OnProtocolExecution(CefRefPtr<CefBrowser> browser,
    }
  }
  
@@ -5003,7 +5011,7 @@ index f7f8cb3..7927f9b 100644
    CefRefPtr<CefNavigationEntry> nav =
        browser->GetHost()->GetVisibleNavigationEntry();
 diff --git a/tests/cefclient/browser/client_handler.h b/tests/cefclient/browser/client_handler.h
-index 1995d80..28dff41 100644
+index 928ba54..d448f53 100644
 --- a/tests/cefclient/browser/client_handler.h
 +++ b/tests/cefclient/browser/client_handler.h
 @@ -27,7 +27,6 @@ class ClientDownloadImageCallback;
@@ -5014,7 +5022,7 @@ index 1995d80..28dff41 100644
                        public CefContextMenuHandler,
                        public CefDisplayHandler,
                        public CefDownloadHandler,
-@@ -115,7 +114,6 @@ class ClientHandler : public BaseClientHandler,
+@@ -119,7 +118,6 @@ class ClientHandler : public BaseClientHandler,
    void DetachDelegate();
  
    // CefClient methods
@@ -5022,7 +5030,7 @@ index 1995d80..28dff41 100644
    CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override {
      return this;
    }
-@@ -143,17 +141,6 @@ class ClientHandler : public BaseClientHandler,
+@@ -152,17 +150,6 @@ class ClientHandler : public BaseClientHandler,
    }
  #endif
  
@@ -5040,7 +5048,7 @@ index 1995d80..28dff41 100644
    // CefContextMenuHandler methods
    void OnBeforeContextMenu(CefRefPtr<CefBrowser> browser,
                             CefRefPtr<CefFrame> frame,
-@@ -241,12 +228,6 @@ class ClientHandler : public BaseClientHandler,
+@@ -259,12 +246,6 @@ class ClientHandler : public BaseClientHandler,
        bool* no_javascript_access) override;
    void OnBeforePopupAborted(CefRefPtr<CefBrowser> browser,
                              int popup_id) override;
@@ -5053,7 +5061,7 @@ index 1995d80..28dff41 100644
    void OnAfterCreated(CefRefPtr<CefBrowser> browser) override;
    bool DoClose(CefRefPtr<CefBrowser> browser) override;
    void OnBeforeClose(CefRefPtr<CefBrowser> browser) override;
-@@ -312,13 +293,6 @@ class ClientHandler : public BaseClientHandler,
+@@ -330,13 +311,6 @@ class ClientHandler : public BaseClientHandler,
                             CefRefPtr<CefRequest> request,
                             bool& allow_os_execution) override;
  
@@ -5067,7 +5075,7 @@ index 1995d80..28dff41 100644
    // Test if the current site has SSL information available.
    bool HasSSLInformation(CefRefPtr<CefBrowser> browser);
  
-@@ -401,7 +375,6 @@ class ClientHandler : public BaseClientHandler,
+@@ -419,7 +393,6 @@ class ClientHandler : public BaseClientHandler,
    bool offline_;
  
    // True if the Chrome toolbar and menu contents/commands should be filtered.
@@ -5186,10 +5194,10 @@ index c48d8ec..2b5f3ec 100644
                        {"window_icon.1x.png", IDS_WINDOW_ICON_1X_PNG},
                        {"window_icon.2x.png", IDS_WINDOW_ICON_2X_PNG},
 diff --git a/tests/cefclient/browser/root_window_gtk.cc b/tests/cefclient/browser/root_window_gtk.cc
-index 4c844f5..98d2ad5 100644
+index 4ca8407..3fc759d 100644
 --- a/tests/cefclient/browser/root_window_gtk.cc
 +++ b/tests/cefclient/browser/root_window_gtk.cc
-@@ -1176,8 +1176,6 @@ GtkWidget* RootWindowGtk::CreateMenuBar() {
+@@ -1193,8 +1193,6 @@ GtkWidget* RootWindowGtk::CreateMenuBar() {
      AddMenuEntry(test_menu, "Set FPS", ID_TESTS_OSR_FPS);
      AddMenuEntry(test_menu, "Set Scale Factor", ID_TESTS_OSR_DSF);
    }
@@ -5621,7 +5629,7 @@ index ed3b2db..0000000
 -
 -#endif  // CEF_TESTS_CEFCLIENT_BROWSER_SERVER_TEST_H_
 diff --git a/tests/cefclient/browser/test_runner.cc b/tests/cefclient/browser/test_runner.cc
-index 0303fc9..9575d8e 100644
+index 803e977..23ec93c 100644
 --- a/tests/cefclient/browser/test_runner.cc
 +++ b/tests/cefclient/browser/test_runner.cc
 @@ -14,7 +14,6 @@
@@ -5724,7 +5732,7 @@ index 0303fc9..9575d8e 100644
      case ID_TESTS_PRINT:
        browser->GetHost()->Print();
        break;
-@@ -876,15 +805,9 @@ void CreateMessageHandlers(MessageHandlerSet& handlers) {
+@@ -880,15 +809,9 @@ void CreateMessageHandlers(MessageHandlerSet& handlers) {
    // Create the preferences test handlers.
    preferences_test::CreateMessageHandlers(handlers);
  
@@ -6023,7 +6031,7 @@ index baae344..21d1955 100644
  
    // Menu button.
 diff --git a/tests/cefclient/browser/views_window.cc b/tests/cefclient/browser/views_window.cc
-index 95cf8fd..5a0bea6 100644
+index a773351..552337b 100644
 --- a/tests/cefclient/browser/views_window.cc
 +++ b/tests/cefclient/browser/views_window.cc
 @@ -91,8 +91,6 @@ void AddTestMenuItems(CefRefPtr<CefMenuModel> test_menu) {
@@ -6090,7 +6098,7 @@ index 95cf8fd..5a0bea6 100644
  bool ViewsWindow::UseFramelessWindowForPictureInPicture(
      CefRefPtr<CefBrowserView> browser_view) {
    return hide_pip_frame_;
-@@ -1048,8 +1023,7 @@ void ViewsWindow::OnWindowChanged(CefRefPtr<CefView> view, bool added) {
+@@ -1064,8 +1039,7 @@ void ViewsWindow::OnWindowChanged(CefRefPtr<CefView> view, bool added) {
        overlay_controls_ =
            new ViewsOverlayControls(with_window_buttons, use_bottom_controls_);
        overlay_controls_->Initialize(window_, CreateMenuButton(),
@@ -6100,7 +6108,7 @@ index 95cf8fd..5a0bea6 100644
      }
  
      if (with_overlay_browser_) {
-@@ -1134,7 +1108,6 @@ ViewsWindow::ViewsWindow(WindowType type,
+@@ -1150,7 +1124,6 @@ ViewsWindow::ViewsWindow(WindowType type,
    const bool hide_frame = command_line->HasSwitch(switches::kHideFrame);
    const bool show_overlays = is_normal_type && hide_frame && !with_controls_ &&
                               !command_line->HasSwitch(switches::kHideOverlays);
@@ -6108,7 +6116,7 @@ index 95cf8fd..5a0bea6 100644
    const bool show_window_buttons =
        command_line->HasSwitch(switches::kShowWindowButtons);
    accepts_first_mouse_ = command_line->HasSwitch(switches::kAcceptsFirstMouse);
-@@ -1157,11 +1130,6 @@ ViewsWindow::ViewsWindow(WindowType type,
+@@ -1173,11 +1146,6 @@ ViewsWindow::ViewsWindow(WindowType type,
    hide_on_close_ = command_line->HasSwitch(switches::kHideWindowOnClose);
  #endif
  
@@ -6120,7 +6128,7 @@ index 95cf8fd..5a0bea6 100644
    use_bottom_controls_ = command_line->HasSwitch(switches::kUseBottomControls);
  
  #if !defined(OS_MAC)
-@@ -1234,17 +1202,9 @@ CefRefPtr<CefMenuButton> ViewsWindow::CreateMenuButton() {
+@@ -1250,17 +1218,9 @@ CefRefPtr<CefMenuButton> ViewsWindow::CreateMenuButton() {
  
  CefRefPtr<CefView> ViewsWindow::CreateLocationBar() {
    DCHECK(!location_bar_);
@@ -6141,7 +6149,7 @@ index 95cf8fd..5a0bea6 100644
    return location_bar_;
  }
  
-@@ -1261,14 +1221,12 @@ void ViewsWindow::AddBrowserView() {
+@@ -1277,14 +1237,12 @@ void ViewsWindow::AddBrowserView() {
    // Allow |browser_view_| to grow and fill any remaining space.
    window_layout->SetFlexForView(browser_view_, 1);
  
@@ -6158,7 +6166,7 @@ index 95cf8fd..5a0bea6 100644
  
    CefRefPtr<CefPanel> menu_panel;
    if (menu_bar_) {
-@@ -1277,43 +1235,35 @@ void ViewsWindow::AddControls() {
+@@ -1293,43 +1251,35 @@ void ViewsWindow::AddControls() {
  
    LabelButtons browse_buttons;
  
@@ -6226,7 +6234,7 @@ index 95cf8fd..5a0bea6 100644
  #if defined(OS_MAC)
    if (frameless_ && with_standard_buttons_) {
 diff --git a/tests/cefclient/browser/views_window.h b/tests/cefclient/browser/views_window.h
-index 3491b85..62966ae 100644
+index 3011994..e6dcfeb 100644
 --- a/tests/cefclient/browser/views_window.h
 +++ b/tests/cefclient/browser/views_window.h
 @@ -141,8 +141,6 @@ class ViewsWindow : public CefBrowserViewDelegate,
@@ -6238,7 +6246,7 @@ index 3491b85..62966ae 100644
    bool UseFramelessWindowForPictureInPicture(
        CefRefPtr<CefBrowserView> browser_view) override;
  #if CEF_API_ADDED(13601)
-@@ -275,7 +273,6 @@ class ViewsWindow : public CefBrowserViewDelegate,
+@@ -287,7 +285,6 @@ class ViewsWindow : public CefBrowserViewDelegate,
    bool with_controls_;
    bool with_overlay_controls_;
    bool with_standard_buttons_;
@@ -6340,7 +6348,7 @@ index bdd03c5..1f369e5 100644
      <summary class="cat_header_0">Runtime configuration</summary>
      <p class="desc">
 diff --git a/tests/cefclient/resources/other_tests.html b/tests/cefclient/resources/other_tests.html
-index 97a6462..7c14190 100644
+index 2ccb92a..242529a 100644
 --- a/tests/cefclient/resources/other_tests.html
 +++ b/tests/cefclient/resources/other_tests.html
 @@ -39,9 +39,7 @@
@@ -6783,10 +6791,12 @@ index 5935fbf..69fce44 100644
  
  // Create a new application handler instance.
 diff --git a/tests/ceftests/client_app_delegates.cc b/tests/ceftests/client_app_delegates.cc
+index 1eae867..83a343e 100644
 --- a/tests/ceftests/client_app_delegates.cc
 +++ b/tests/ceftests/client_app_delegates.cc
-@@ -28,9 +28,5 @@ void CreateBrowserDelegates(ClientAppBrowser::DelegateSet& delegates) {
-   CreateMediaAccessBrowserTests(delegates);
+@@ -37,10 +37,6 @@ void CreateBrowserDelegates(ClientAppBrowser::DelegateSet& delegates) {
+       ClientAppBrowser::DelegateSet & delegates);
+   CreateDocumentPictureInPictureBrowserTests(delegates);
  
 -  // Bring in URLRequest tests.
 -  extern void CreateURLRequestBrowserTests(ClientAppBrowser::DelegateSet &
@@ -6795,7 +6805,7 @@ diff --git a/tests/ceftests/client_app_delegates.cc b/tests/ceftests/client_app_
  }
  
  void CreateRenderDelegates(ClientAppRenderer::DelegateSet& delegates) {
-@@ -95,11 +91,6 @@ void RegisterCustomSchemes(CefRawPtr<CefSchemeRegistrar> registrar) {
+@@ -105,11 +101,6 @@ void RegisterCustomSchemes(CefRawPtr<CefSchemeRegistrar> registrar) {
        CefRawPtr<CefSchemeRegistrar> registrar);
    RegisterCookieCustomSchemes(registrar);
  
@@ -6807,7 +6817,8 @@ diff --git a/tests/ceftests/client_app_delegates.cc b/tests/ceftests/client_app_
    // Bring in the resource request handler tests.
    extern void RegisterResourceRequestHandlerCustomSchemes(
        CefRawPtr<CefSchemeRegistrar> registrar);
-@@ -117,10 +108,5 @@ void RegisterCookieableSchemes(std::vector<std::string>& cookieable_schemes) {
+@@ -126,11 +117,6 @@ void RegisterCookieableSchemes(std::vector<std::string>& cookieable_schemes) {
+   extern void RegisterCookieCookieableSchemes(std::vector<std::string> &
                                                cookieable_schemes);
    RegisterCookieCookieableSchemes(cookieable_schemes);
 -
@@ -6819,7 +6830,7 @@ diff --git a/tests/ceftests/client_app_delegates.cc b/tests/ceftests/client_app_
  
  namespace client {
 diff --git a/tests/ceftests/cookie_unittest.cc b/tests/ceftests/cookie_unittest.cc
-index d3374d6..221e141 100644
+index 964cc61..ec66742 100644
 --- a/tests/ceftests/cookie_unittest.cc
 +++ b/tests/ceftests/cookie_unittest.cc
 @@ -12,7 +12,6 @@
@@ -6830,7 +6841,7 @@ index d3374d6..221e141 100644
  #include "include/cef_waitable_event.h"
  #include "include/wrapper/cef_closure_task.h"
  #include "include/wrapper/cef_scoped_temp_dir.h"
-@@ -1200,7 +1199,7 @@ class CookieAccessResponseHandler {
+@@ -1238,7 +1237,7 @@ class CookieAccessResponseHandler {
    virtual ~CookieAccessResponseHandler() = default;
  };
  
@@ -6840,10 +6851,10 @@ index d3374d6..221e141 100644
    for (const auto& [name, value] : header_map) {
      if (client::AsciiStrToLower(name) == header_name_lower) {
 diff --git a/tests/ceftests/download_unittest.cc b/tests/ceftests/download_unittest.cc
-index b60a473..646d2b8 100644
+index e77e08d..32202ff 100644
 --- a/tests/ceftests/download_unittest.cc
 +++ b/tests/ceftests/download_unittest.cc
-@@ -13,6 +13,7 @@
+@@ -14,6 +14,7 @@
  
  #include "include/base/cef_callback.h"
  #include "include/base/cef_callback_helpers.h"
@@ -6851,18 +6862,18 @@ index b60a473..646d2b8 100644
  #include "include/cef_devtools_message_observer.h"
  #include "include/cef_parser.h"
  #include "include/cef_request_context.h"
-@@ -379,7 +380,9 @@ class DownloadTestHandler : public TestHandler {
+@@ -588,7 +589,9 @@ class DownloadTestHandler : public TestHandler {
        }
      } else {
        // Begin the download progammatically.
--      browser->GetHost()->StartDownload(kTestDownloadUrl);
+-      browser->GetHost()->StartDownload(download_resource_url_);
 +      ASSERT_TRUE(AlloyStartAppDownload(
 +          browser->GetHost(), ALLOY_APP_REQUEST_PURPOSE_APP_DOWNLOAD,
-+          kTestDownloadUrl, {}));
++          download_resource_url_, {}));
      }
    }
  
-@@ -808,7 +811,9 @@ class DownloadDefaultTestHandler : public TestHandler,
+@@ -1077,7 +1080,9 @@ class DownloadDefaultTestHandler : public TestHandler,
        event.y = 20;
        SendJavaScriptClickEvent(browser, event);
      } else {
@@ -6873,7 +6884,7 @@ index b60a473..646d2b8 100644
      }
    }
  
-@@ -1090,7 +1095,9 @@ class DownloadPauseResumeTestHandler : public TestHandler {
+@@ -1359,7 +1364,9 @@ class DownloadPauseResumeTestHandler : public TestHandler {
                   CefRefPtr<CefFrame> frame,
                   int httpStatusCode) override {
      // Start the download programmatically
@@ -6884,7 +6895,7 @@ index b60a473..646d2b8 100644
    }
  
    bool OnBeforeDownload(
-@@ -1451,7 +1458,9 @@ class DownloadGbkFilenameTestHandler : public TestHandler {
+@@ -1720,7 +1727,9 @@ class DownloadGbkFilenameTestHandler : public TestHandler {
    void OnLoadEnd(CefRefPtr<CefBrowser> browser,
                   CefRefPtr<CefFrame> frame,
                   int httpStatusCode) override {
@@ -6896,10 +6907,10 @@ index b60a473..646d2b8 100644
  
    bool OnBeforeDownload(
 diff --git a/tests/ceftests/life_span_unittest.cc b/tests/ceftests/life_span_unittest.cc
-index 4796871..3bc338a 100644
+index b1ee769..933cf9b 100644
 --- a/tests/ceftests/life_span_unittest.cc
 +++ b/tests/ceftests/life_span_unittest.cc
-@@ -391,187 +391,3 @@ TEST(LifeSpanTest, OnUnloadDisallow) {
+@@ -394,187 +394,3 @@ TEST(LifeSpanTest, OnUnloadDisallow) {
  
    ReleaseAndWaitForDestructor(handler);
  }
@@ -7089,10 +7100,10 @@ index 4796871..3bc338a 100644
 -}
 diff --git a/tests/ceftests/server_unittest.cc b/tests/ceftests/server_unittest.cc
 deleted file mode 100644
-index ec8adfa..0000000
+index 188ac59..0000000
 --- a/tests/ceftests/server_unittest.cc
 +++ /dev/null
-@@ -1,1485 +0,0 @@
+@@ -1,1649 +0,0 @@
 -// Copyright (c) 2017 The Chromium Embedded Framework Authors. All rights
 -// reserved. Use of this source code is governed by a BSD-style license that
 -// can be found in the LICENSE file.
@@ -7103,7 +7114,9 @@ index ec8adfa..0000000
 -#include <set>
 -#include <sstream>
 -
+-#include "include/base/cef_build.h"
 -#include "include/base/cef_callback.h"
+-#include "include/base/cef_callback_helpers.h"
 -#include "include/base/cef_ref_counted.h"
 -#include "include/cef_command_line.h"
 -#include "include/cef_server.h"
@@ -7113,6 +7126,12 @@ index ec8adfa..0000000
 -#include "tests/ceftests/routing_test_handler.h"
 -#include "tests/ceftests/test_util.h"
 -#include "tests/gtest/include/gtest/gtest.h"
+-
+-#if defined(OS_POSIX)
+-#include <arpa/inet.h>
+-#include <sys/socket.h>
+-#include <unistd.h>
+-#endif
 -
 -namespace {
 -
@@ -8578,6 +8597,162 @@ index ec8adfa..0000000
 -  handler->ExecuteTest();
 -  ReleaseAndWaitForDestructor(handler);
 -}
+-
+-#if defined(OS_POSIX)
+-namespace {
+-
+-// POSIX GetPeerAddress checks whether the socket is still connected. A client
+-// FIN queued after the request makes this check fail once the request is read.
+-class HalfClosedClientTestHandler : public CefServerHandler {
+- public:
+-  void ExecuteTest(bool websocket) {
+-    CefServer::CreateServer(kTestServerAddress, kTestServerPort, 1, this);
+-    ASSERT_TRUE(created_->TimedWait(kTestTimeout));
+-    auto server = server_;
+-
+-    SendRequest(websocket);
+-
+-    // Also unblock the server if socket setup or sending failed.
+-    request_sent_->Signal();
+-    server->Shutdown();
+-    EXPECT_TRUE(destroyed_->TimedWait(kTestTimeout));
+-  }
+-
+-  void SetDestroyEvent(CefRefPtr<CefWaitableEvent> event) {
+-    destroy_event_ = event;
+-  }
+-
+-  void OnServerCreated(CefRefPtr<CefServer> server) override {
+-    EXPECT_TRUE(server->IsRunning());
+-    server_ = server;
+-    created_->Signal();
+-
+-    // HttpServer posts its accept loop before calling OnServerCreated. Keep
+-    // that loop blocked until the entire request and FIN have been sent.
+-    if (!request_sent_->TimedWait(kTestTimeout)) {
+-      ADD_FAILURE() << "Timed out waiting for the client request";
+-      server->Shutdown();
+-    }
+-  }
+-
+-  void OnServerDestroyed(CefRefPtr<CefServer> server) override {
+-    EXPECT_FALSE(server->HasConnection());
+-    EXPECT_EQ(1, connected_count_);
+-    EXPECT_EQ(1, disconnected_count_);
+-    server_ = nullptr;
+-    destroyed_->Signal();
+-  }
+-
+-  void OnClientConnected(CefRefPtr<CefServer> server,
+-                         int connection_id) override {
+-    EXPECT_TRUE(server->IsValidConnection(connection_id));
+-    ++connected_count_;
+-  }
+-
+-  void OnClientDisconnected(CefRefPtr<CefServer> server,
+-                            int connection_id) override {
+-    EXPECT_FALSE(server->IsValidConnection(connection_id));
+-    ++disconnected_count_;
+-    disconnected_->Signal();
+-  }
+-
+-  void OnHttpRequest(CefRefPtr<CefServer> server,
+-                     int connection_id,
+-                     const CefString& client_address,
+-                     CefRefPtr<CefRequest> request) override {
+-    ADD_FAILURE() << "Delivered an HTTP request from a half-closed client";
+-    server->CloseConnection(connection_id);
+-  }
+-
+-  void OnWebSocketRequest(CefRefPtr<CefServer> server,
+-                          int connection_id,
+-                          const CefString& client_address,
+-                          CefRefPtr<CefRequest> request,
+-                          CefRefPtr<CefCallback> callback) override {
+-    ADD_FAILURE() << "Delivered a WebSocket request from a half-closed client";
+-    callback->Cancel();
+-  }
+-
+-  void OnWebSocketConnected(CefRefPtr<CefServer>, int) override {
+-    ADD_FAILURE() << "Unexpected WebSocket connection";
+-  }
+-
+-  void OnWebSocketMessage(CefRefPtr<CefServer>,
+-                          int,
+-                          const void*,
+-                          size_t) override {
+-    ADD_FAILURE() << "Unexpected WebSocket message";
+-  }
+-
+- private:
+-  ~HalfClosedClientTestHandler() override {
+-    if (destroy_event_) {
+-      destroy_event_->Signal();
+-    }
+-  }
+-
+-  void SendRequest(bool websocket) {
+-    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+-    ASSERT_GE(fd, 0);
+-    base::ScopedClosureRunner close_socket(
+-        base::BindOnce([](int fd) { close(fd); }, fd));
+-
+-    sockaddr_in address = {};
+-    address.sin_family = AF_INET;
+-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+-    address.sin_port = htons(kTestServerPort);
+-    ASSERT_EQ(
+-        0, connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)));
+-
+-    std::string request = "GET / HTTP/1.1\r\nHost: localhost\r\n";
+-    if (websocket) {
+-      request +=
+-          "Connection: Upgrade\r\nUpgrade: websocket\r\n"
+-          "Sec-WebSocket-Version: 13\r\n"
+-          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+-    }
+-    request += "\r\n";
+-    ASSERT_EQ(static_cast<ssize_t>(request.size()),
+-              send(fd, request.data(), request.size(), 0));
+-    ASSERT_EQ(0, shutdown(fd, SHUT_WR));
+-    request_sent_->Signal();
+-
+-    // Keep the receiving side open until the server closes the connection.
+-    EXPECT_TRUE(disconnected_->TimedWait(kTestTimeout));
+-  }
+-
+-  CefRefPtr<CefServer> server_;
+-  CefRefPtr<CefWaitableEvent> created_ =
+-      CefWaitableEvent::CreateWaitableEvent(false, false);
+-  CefRefPtr<CefWaitableEvent> request_sent_ =
+-      CefWaitableEvent::CreateWaitableEvent(false, false);
+-  CefRefPtr<CefWaitableEvent> disconnected_ =
+-      CefWaitableEvent::CreateWaitableEvent(false, false);
+-  CefRefPtr<CefWaitableEvent> destroyed_ =
+-      CefWaitableEvent::CreateWaitableEvent(false, false);
+-  CefRefPtr<CefWaitableEvent> destroy_event_;
+-  int connected_count_ = 0;
+-  int disconnected_count_ = 0;
+-
+-  IMPLEMENT_REFCOUNTING(HalfClosedClientTestHandler);
+-};
+-
+-}  // namespace
+-
+-TEST(ServerTest, HttpHalfClosedClient) {
+-  CefRefPtr<HalfClosedClientTestHandler> handler =
+-      new HalfClosedClientTestHandler();
+-  handler->ExecuteTest(false);
+-  ReleaseAndWaitForDestructor(handler);
+-}
+-
+-TEST(ServerTest, WebSocketHalfClosedClient) {
+-  CefRefPtr<HalfClosedClientTestHandler> handler =
+-      new HalfClosedClientTestHandler();
+-  handler->ExecuteTest(true);
+-  ReleaseAndWaitForDestructor(handler);
+-}
+-#endif  // defined(OS_POSIX)
 diff --git a/tests/ceftests/test_request.cc b/tests/ceftests/test_request.cc
 index 3fe7215..b5a8bf8 100644
 --- a/tests/ceftests/test_request.cc
@@ -9347,10 +9522,10 @@ index 66346d8..d209fe7 100644
  // Define the tests.
 diff --git a/tests/ceftests/urlrequest_unittest.cc b/tests/ceftests/urlrequest_unittest.cc
 deleted file mode 100644
-index 3aa10ab..0000000
+index e674cb4..0000000
 --- a/tests/ceftests/urlrequest_unittest.cc
 +++ /dev/null
-@@ -1,3194 +0,0 @@
+@@ -1,3271 +0,0 @@
 -// Copyright (c) 2012 The Chromium Embedded Framework Authors. All rights
 -// reserved. Use of this source code is governed by a BSD-style license that
 -// can be found in the LICENSE file.
@@ -9782,8 +9957,8 @@ index 3aa10ab..0000000
 -using GetTestCookieCallback =
 -    base::OnceCallback<void(bool /* cookie exists */)>;
 -
--// Tests if the save cookie has been set. If set, it will be deleted at the same
--// time.
+-// Tests if the save cookie has been set and deletes both cookies owned by the
+-// test, including the send cookie created during setup.
 -void GetTestCookie(CefRefPtr<CefRequestContext> request_context,
 -                   bool server_backend,
 -                   GetTestCookieCallback callback) {
@@ -9803,7 +9978,8 @@ index 3aa10ab..0000000
 -      if (cookie_name == kRequestSaveCookieName) {
 -        cookie_exists_ = true;
 -        deleteCookie = true;
--        return false;
+-      } else if (cookie_name == kRequestSendCookieName) {
+-        deleteCookie = true;
 -      }
 -      return true;
 -    }
@@ -11993,6 +12169,9 @@ index 3aa10ab..0000000
 -                  "/URLRequestTest.Test") {}
 -
 -  void RunTest() override {
+-    const auto reuse = GetReusableBrowserStats();
+-    share_context_ = CanReuseContext() && context_mode_ != CONTEXT_GLOBAL &&
+-                     reuse.enabled && reuse.limit > 0;
 -    // Time out the test after a reasonable period of time.
 -    SetTestTimeout(5000);
 -
@@ -12009,10 +12188,24 @@ index 3aa10ab..0000000
 -    EXPECT_TRUE(CefCurrentlyOn(TID_FILE_USER_VISIBLE));
 -
 -    if (context_mode_ == CONTEXT_ONDISK) {
--      EXPECT_TRUE(context_tmpdir_.CreateUniqueTempDirUnderPath(
--          CefTestSuite::GetInstance()->root_cache_path()));
--      context_tmpdir_path_ = context_tmpdir_.GetPath();
--      EXPECT_FALSE(context_tmpdir_path_.empty());
+-      // Fixed paths distinguish the custom-cookie configuration from the
+-      // default server configuration. Fresh-context tests keep unique paths.
+-      // Process-lifetime path metadata holds no CEF objects; the directories
+-      // themselves are registered for cleanup after CEF shutdown.
+-      static auto* shared_paths = new std::map<bool, CefString>;
+-      if (share_context_ && shared_paths->contains(test_server_backend_)) {
+-        context_tmpdir_path_ = shared_paths->at(test_server_backend_);
+-      } else {
+-        EXPECT_TRUE(context_tmpdir_.CreateUniqueTempDirUnderPath(
+-            CefTestSuite::GetInstance()->root_cache_path()));
+-        context_tmpdir_path_ = context_tmpdir_.GetPath();
+-        EXPECT_FALSE(context_tmpdir_path_.empty());
+-        if (share_context_) {
+-          shared_paths->emplace(test_server_backend_, context_tmpdir_path_);
+-          CefTestSuite::GetInstance()->RegisterTempDirectory(
+-              context_tmpdir_.Take());
+-        }
+-      }
 -    }
 -
 -    CefPostTask(TID_UI,
@@ -12027,17 +12220,9 @@ index 3aa10ab..0000000
 -        base::BindOnce(&RequestTestHandler::OnIncompleteRequest, this));
 -    test_runner_->Initialize();
 -
--    // Configure the number of times that SignalTestCompletion() will be called.
--    // We need to call it at least 1 time if we don't create a browser.
--    size_t completion_count = test_frame_method_ ? 0U : 1U;
--    if (context_mode_ != CONTEXT_GLOBAL) {
--      // Don't end the test until the temporary request context has been
--      // destroyed.
--      completion_count++;
--    }
--    if (completion_count > 0U) {
--      SetSignalTestCompletionCount(completion_count);
--    }
+-    // Complete after explicit cleanup and, for frame requests, browser closure.
+-    // Context destruction must not retain the fixture or signal completion.
+-    SetSignalTestCompletionCount(1U);
 -
 -    // Get or create the request context.
 -    if (context_mode_ == CONTEXT_GLOBAL) {
@@ -12051,7 +12236,7 @@ index 3aa10ab..0000000
 -      CefRequestContextSettings settings;
 -
 -      if (context_mode_ == CONTEXT_ONDISK) {
--        EXPECT_FALSE(context_tmpdir_.IsEmpty());
+-        EXPECT_FALSE(context_tmpdir_path_.empty());
 -        CefString(&settings.cache_path) = context_tmpdir_path_;
 -      }
 -
@@ -12060,17 +12245,31 @@ index 3aa10ab..0000000
 -        CefString(&settings.cookieable_schemes_list) = GetRequestScheme(false);
 -      }
 -
--      // Create a new temporary request context. Calls OnContextInitialized.
--      CefRequestContext::CreateContext(settings,
--                                       new RequestContextHandler(this));
+-      // Initialize a fresh or shared context before setting up the backend.
+-      if (share_context_) {
+-        CreateReusableRequestContext(
+-            settings, /*is_global=*/false,
+-            base::BindOnce(&RequestTestHandler::OnReusableContextInitialized,
+-                           this));
+-      } else {
+-        CefRequestContext::CreateContext(
+-            settings, new RequestContextHandler(base::BindOnce(
+-                          &RequestTestHandler::OnContextInitialized, this)));
+-      }
 -    }
 -  }
 -
--  void OnContextInitialized(CefRefPtr<CefRequestContext> request_context) {
+-  virtual void OnContextInitialized(
+-      CefRefPtr<CefRequestContext> request_context) {
 -    EXPECT_TRUE(CefCurrentlyOn(TID_UI));
 -    EXPECT_TRUE(request_context.get());
 -    test_runner_->SetRequestContext(request_context);
 -    PreSetupComplete();
+-  }
+-
+-  void OnReusableContextInitialized(ReusableRequestContext context) {
+-    reusable_context_ = context;
+-    OnContextInitialized(context.context);
 -  }
 -
 -  void PreSetupComplete() {
@@ -12106,12 +12305,19 @@ index 3aa10ab..0000000
 -      AddResource(test_url_,
 -                  "<html><head><link rel=\"icon\" href=\"data:image/gif;base64,"
 -                  "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
--                  "\"></head><body>TEST</body></html>",
+-                  "\"></head><body>" +
+-                      GetCurrentTestName() + "</body></html>",
 -                  "text/html");
 -
 -      // Create the browser who's main frame will be the initiator for the
 -      // request.
--      CreateBrowser(test_url_, test_runner_->GetRequestContext());
+-      if (CanReuseBrowser() &&
+-          (context_mode_ == CONTEXT_GLOBAL || share_context_)) {
+-        CreateReusableBrowser(test_url_, CefSize(800, 600),
+-                              CefBrowserSettings(), reusable_context_);
+-      } else {
+-        CreateBrowser(test_url_, test_runner_->GetRequestContext());
+-      }
 -    } else {
 -      // Run the test now.
 -      test_running_ = true;
@@ -12209,9 +12415,9 @@ index 3aa10ab..0000000
 -
 -  void MaybeClearAuthCredentials() {
 -    if (test_runner_->settings_.expect_authentication &&
--        context_mode_ == CONTEXT_GLOBAL) {
+-        (context_mode_ == CONTEXT_GLOBAL || share_context_)) {
 -      // Clear the HTTP authentication cache to avoid leaking state between
--      // test runs when using the global request context.
+-      // test runs when using a shared request context.
 -      test_runner_->GetRequestContext()->ClearHttpAuthCredentials(
 -          new TestCompletionCallback(
 -              base::BindOnce(&RequestTestHandler::MaybeClearCache, this)));
@@ -12222,9 +12428,9 @@ index 3aa10ab..0000000
 -  }
 -
 -  void MaybeClearCache() {
--    if (context_mode_ == CONTEXT_GLOBAL) {
+-    if (context_mode_ == CONTEXT_GLOBAL || share_context_) {
 -      // Clear the HTTP cache to avoid leaking state between test runs when
--      // using the global request context.
+-      // using a shared request context.
 -      test_runner_->GetRequestContext()->ClearHttpCache(
 -          new TestCompletionCallback(
 -              base::BindOnce(&RequestTestHandler::DestroyTest, this)));
@@ -12235,6 +12441,7 @@ index 3aa10ab..0000000
 -  }
 -
 -  void DestroyTest() override {
+-    EXPECT_UI_THREAD();
 -    if (test_frame_method_) {
 -      // Expect at least 1 call to OnBeforeResourceLoad for every test.
 -      // Redirect tests may get multiple calls.
@@ -12250,48 +12457,43 @@ index 3aa10ab..0000000
 -      EXPECT_EQ(0, auth_credentials_ct_);
 -    }
 -
--    TestHandler::DestroyTest();
--
--    // Release references to the context and handler.
+-    // Backend shutdown has completed. Release the runner's context reference
+-    // before signaling cleanup, independently of the context's lifetime.
 -    test_runner_->Destroy();
--
--    // These tests don't create a browser that would signal implicitly.
--    if (!test_frame_method_) {
--      OnTestComplete();
--    }
--  }
--
--  void OnTestComplete() {
--    if (!CefCurrentlyOn(TID_UI)) {
--      CefPostTask(TID_UI,
--                  base::BindOnce(&RequestTestHandler::OnTestComplete, this));
--      return;
--    }
--
 -    if (!context_tmpdir_.IsEmpty()) {
 -      // Temp directory will be deleted on application shutdown.
 -      context_tmpdir_.Take();
 -    }
 -
+-    TestHandler::DestroyTest();
 -    SignalTestCompletion();
 -  }
 -
+- protected:
+-  virtual bool CanReuseContext() const {
+-    return test_mode_ != REQTEST_INCOMPLETE_PROCESS_REQUEST &&
+-           test_mode_ != REQTEST_INCOMPLETE_READ_RESPONSE;
+-  }
+-  virtual bool CanReuseBrowser() const {
+-    return test_frame_method_ && CanReuseContext();
+-  }
+-
 - private:
--  // Used with temporary request contexts to signal test completion once the
--  // temporary context has been destroyed.
+-  // Retain the fixture only until initialization completes, so a context can
+-  // outlive the test without retaining it or affecting completion.
 -  class RequestContextHandler : public CefRequestContextHandler {
 -   public:
--    explicit RequestContextHandler(CefRefPtr<RequestTestHandler> test_handler)
--        : test_handler_(test_handler) {}
--    ~RequestContextHandler() override { test_handler_->OnTestComplete(); }
+-    explicit RequestContextHandler(
+-        base::OnceCallback<void(CefRefPtr<CefRequestContext>)> callback)
+-        : callback_(std::move(callback)) {}
 -
 -    void OnRequestContextInitialized(
 -        CefRefPtr<CefRequestContext> request_context) override {
--      test_handler_->OnContextInitialized(request_context);
+-      std::move(callback_).Run(request_context);
 -    }
 -
 -   private:
--    CefRefPtr<RequestTestHandler> test_handler_;
+-    base::OnceCallback<void(CefRefPtr<CefRequestContext>)> callback_;
 -
 -    IMPLEMENT_REFCOUNTING(RequestContextHandler);
 -  };
@@ -12305,6 +12507,8 @@ index 3aa10ab..0000000
 -  scoped_refptr<RequestTestRunner> test_runner_;
 -
 -  bool test_running_ = false;
+-  bool share_context_ = false;
+-  ReusableRequestContext reusable_context_;
 -
 -  CefRefPtr<CefFrame> test_frame_;
 -  int test_frame_resource_load_ct_ = 0;
@@ -12316,6 +12520,35 @@ index 3aa10ab..0000000
 -  int auth_credentials_ct_ = 0;
 -
 -  IMPLEMENT_REFCOUNTING(RequestTestHandler);
+-};
+-
+-// Keep the context alive beyond fixture destruction to verify that test
+-// completion and fixture ownership are independent of context destruction.
+-class RetainedContextTestHandler : public RequestTestHandler {
+- public:
+-  RetainedContextTestHandler(ContextTestMode context_mode,
+-                             bool server_backend,
+-                             bool frame_method,
+-                             CefRefPtr<CefRequestContext>& retained_context)
+-      : RequestTestHandler(REQTEST_GET,
+-                           context_mode,
+-                           server_backend,
+-                           frame_method),
+-        retained_context_(retained_context) {}
+-
+-  void OnContextInitialized(
+-      CefRefPtr<CefRequestContext> request_context) override {
+-    retained_context_ = request_context;
+-    RequestTestHandler::OnContextInitialized(request_context);
+-  }
+-
+- protected:
+-  bool CanReuseContext() const override { return false; }
+-
+- private:
+-  CefRefPtr<CefRequestContext>& retained_context_;
+-
+-  IMPLEMENT_REFCOUNTING(RetainedContextTestHandler);
 -};
 -
 -}  // namespace
@@ -12457,6 +12690,25 @@ index 3aa10ab..0000000
 -REQ_TEST_CACHE_SET(WithoutFrame, false)
 -REQ_TEST_CACHE_SET(WithFrame, true)
 -
+-#define RETAINED_CONTEXT_TEST(name, context_mode, server_backend,       \
+-                              frame_method)                             \
+-  TEST(URLRequestTest, ContextOutlivesTest##name) {                     \
+-    CefRefPtr<CefRequestContext> retained_context;                      \
+-    CefRefPtr<RetainedContextTestHandler> handler =                     \
+-        new RetainedContextTestHandler(context_mode, server_backend,    \
+-                                       frame_method, retained_context); \
+-    handler->ExecuteTest();                                             \
+-    ReleaseAndWaitForDestructor(handler);                               \
+-    EXPECT_TRUE(retained_context);                                      \
+-  }
+-
+-RETAINED_CONTEXT_TEST(InMemoryWithoutFrame, CONTEXT_INMEMORY, false, false)
+-RETAINED_CONTEXT_TEST(InMemoryWithFrame, CONTEXT_INMEMORY, true, true)
+-RETAINED_CONTEXT_TEST(OnDiskWithoutFrame, CONTEXT_ONDISK, true, false)
+-RETAINED_CONTEXT_TEST(OnDiskWithFrame, CONTEXT_ONDISK, false, true)
+-
+-#undef RETAINED_CONTEXT_TEST
+-
 -namespace {
 -
 -class InvalidURLTestClient : public CefURLRequestClient {
@@ -12546,7 +12798,7 @@ index 3aa10ab..0000000
 -  delegates.insert(new URLRequestBrowserTest);
 -}
 diff --git a/tests/ceftests/v8_unittest.cc b/tests/ceftests/v8_unittest.cc
-index 252830f..4d25a6f 100644
+index 7a3f264..109e79e 100644
 --- a/tests/ceftests/v8_unittest.cc
 +++ b/tests/ceftests/v8_unittest.cc
 @@ -5,6 +5,7 @@
@@ -12557,8 +12809,8 @@ index 252830f..4d25a6f 100644
  #include "include/cef_task.h"
  #include "include/cef_v8.h"
  #include "include/wrapper/cef_closure_task.h"
-@@ -108,8 +109,7 @@ enum V8TestMode {
- };
+@@ -148,8 +149,7 @@ bool GetV8TestIdentity(const std::string& url,
+ }
  
  // Renderer side.
 -class V8RendererTest : public ClientAppRenderer::Delegate,
@@ -12567,13 +12819,15 @@ index 252830f..4d25a6f 100644
   public:
    V8RendererTest() = default;
  
-@@ -2923,24 +2923,6 @@ class V8RendererTest : public ClientAppRenderer::Delegate,
+@@ -2963,26 +2963,6 @@ class V8RendererTest : public ClientAppRenderer::Delegate,
      }
    }
  
 -  CefRefPtr<CefLoadHandler> GetLoadHandler(
 -      CefRefPtr<ClientAppRenderer> app) override {
--    if (test_mode_ == V8TEST_NONE) {
+-    // Only the isolated DevTools test needs renderer load callbacks. Do not
+-    // claim the load handler for unrelated suites sharing this renderer.
+-    if (test_mode_ != V8TEST_ON_UNCAUGHT_EXCEPTION_DEV_TOOLS) {
 -      return nullptr;
 -    }
 -
@@ -12592,7 +12846,7 @@ index 252830f..4d25a6f 100644
    void OnContextCreated(CefRefPtr<ClientAppRenderer> app,
                          CefRefPtr<CefBrowser> browser,
                          CefRefPtr<CefFrame> frame,
-@@ -3145,72 +3127,6 @@ class V8RendererTest : public ClientAppRenderer::Delegate,
+@@ -3191,72 +3171,6 @@ class V8RendererTest : public ClientAppRenderer::Delegate,
      return false;
    }
  
@@ -12663,9 +12917,9 @@ index 252830f..4d25a6f 100644
 -  }
 -
   protected:
-   // Return from the test.
-   void DestroyTest() {
-@@ -3252,7 +3168,8 @@ class V8RendererTest : public ClientAppRenderer::Delegate,
+   bool ConfigureTest(CefRefPtr<ClientAppRenderer> app,
+                      CefRefPtr<CefBrowser> browser,
+@@ -3343,7 +3257,8 @@ class V8RendererTest : public ClientAppRenderer::Delegate,
  };
  
  // Browser side.
@@ -12673,9 +12927,9 @@ index 252830f..4d25a6f 100644
 +class V8TestHandler : public TestHandler,
 +                      public CefDevToolsMessageObserver {
   public:
-   V8TestHandler(V8TestMode test_mode, const char* test_url)
-       : test_mode_(test_mode), test_url_(test_url) {}
-@@ -3374,36 +3291,13 @@ class V8TestHandler : public TestHandler {
+   V8TestHandler(V8TestMode test_mode,
+                 const char* test_url,
+@@ -3499,36 +3414,13 @@ class V8TestHandler : public TestHandler {
                                                                          : 5000);
    }
  
@@ -12715,7 +12969,7 @@ index 252830f..4d25a6f 100644
        return;
      }
  
-@@ -3417,6 +3311,27 @@ class V8TestHandler : public TestHandler {
+@@ -3543,6 +3435,27 @@ class V8TestHandler : public TestHandler {
      }
    }
  
@@ -12743,10 +12997,10 @@ index 252830f..4d25a6f 100644
    bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser,
                                  CefRefPtr<CefFrame> frame,
                                  CefProcessId source_process,
-@@ -3445,6 +3360,7 @@ class V8TestHandler : public TestHandler {
- 
-   V8TestMode test_mode_;
+@@ -3579,6 +3492,7 @@ class V8TestHandler : public TestHandler {
    const char* test_url_;
+   const char* test_name_;
+   std::string run_id_;
 +  CefRefPtr<CefRegistration> devtools_registration_;
    TrackCallback got_message_;
    TrackCallback got_success_;

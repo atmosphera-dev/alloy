@@ -1,6 +1,6 @@
 --- a/components/content_settings/core/browser/content_settings_pref_provider.cc
 +++ b/components/content_settings/core/browser/content_settings_pref_provider.cc
-@@ -209,6 +209,24 @@
+@@ -209,6 +209,24 @@ PrefProvider::PrefProvider(PrefService* prefs,
    });
  }
  
@@ -25,7 +25,7 @@
  PrefProvider::~PrefProvider() {
    DCHECK(!prefs_);
  }
-@@ -244,7 +262,10 @@
+@@ -244,7 +262,10 @@ bool PrefProvider::SetWebsiteSetting(
    DCHECK(CalledOnValidThread());
    DCHECK(prefs_);
  
@@ -39,7 +39,7 @@
    if (!supports_type(content_type)) {
 --- a/components/content_settings/core/browser/content_settings_pref_provider.h
 +++ b/components/content_settings/core/browser/content_settings_pref_provider.h
-@@ -44,6 +44,9 @@
+@@ -44,6 +44,9 @@ class PrefProvider : public UserModifiableProvider {
    PrefProvider& operator=(const PrefProvider&) = delete;
  
    ~PrefProvider() override;
@@ -49,7 +49,7 @@
  
    // UserModifiableProvider implementations.
    std::unique_ptr<RuleIterator> GetRuleIterator(
-@@ -129,6 +132,7 @@
+@@ -129,6 +132,7 @@ class PrefProvider : public UserModifiableProvider {
    raw_ptr<PrefService> prefs_;
  
    const bool off_the_record_;
@@ -59,8 +59,8 @@
  
 --- a/components/content_settings/core/browser/host_content_settings_map.cc
 +++ b/components/content_settings/core/browser/host_content_settings_map.cc
-@@ -334,6 +334,11 @@
-   DeleteStorageAccessRwsGrantsIfFeatureDisabled();
+@@ -333,6 +333,11 @@ HostContentSettingsMap::HostContentSettingsMap(PrefService* prefs,
+   DeleteStorageAccessRwsGrants();
  }
  
 +void HostContentSettingsMap::EnableDocumentPermissionState() {
@@ -73,7 +73,7 @@
      user_prefs::PrefRegistrySyncable* registry) {
 --- a/components/content_settings/core/browser/host_content_settings_map.h
 +++ b/components/content_settings/core/browser/host_content_settings_map.h
-@@ -91,6 +91,7 @@
+@@ -91,6 +91,7 @@ class HostContentSettingsMap : public content_settings::Observer,
    HostContentSettingsMap& operator=(const HostContentSettingsMap&) = delete;
  
    static void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry);
@@ -83,12 +83,15 @@
    // |RegisterProvider|, not in addition.
 --- a/content/browser/renderer_host/render_frame_host_impl.cc
 +++ b/content/browser/renderer_host/render_frame_host_impl.cc
-@@ -79,3 +79,4 @@
+@@ -75,6 +75,7 @@
+ #include "content/browser/about_url_loader_factory.h"
+ #include "content/browser/accessibility/render_accessibility_host.h"
  #include "content/browser/alloy_network_generation.h"
 +#include "brave/alloy/site_records/request_context_policy.h"
  #include "content/browser/back_forward_cache/back_forward_cache_disable.h"
  #include "content/browser/back_forward_cache/back_forward_cache_impl.h"
-@@ -16613,6 +16614,11 @@
+ #include "content/browser/bad_message.h"
+@@ -16954,6 +16955,11 @@ bool RenderFrameHostImpl::DidCommitNavigationInternal(
          navigation_request->devtools_navigation_token());
      document_associated_data_->SetNetworkRestrictionsId(
          navigation_request->network_restrictions_id());

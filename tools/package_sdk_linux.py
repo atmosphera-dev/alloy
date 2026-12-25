@@ -18,7 +18,7 @@ from workspace import runtime_lock, validate_output, workspace_path
 
 ALLOY_VERSION = '0.1.0'
 SDK_NAME = f'alloy-{ALLOY_VERSION}-linux-x64'
-SDK_API_HASH = 'd2b113aaeb29da7cdad45860a52695f5cb513be5'
+SDK_API_HASH = '221145a1e922d076fb4ffd26c47845c91299fcf6'
 SDK_HEADER_LISTS = {
     'cef_paths.gypi': ('autogen_cpp_includes', 'autogen_capi_includes'),
     'cef_paths2.gypi': ('includes_common', 'includes_common_capi', 'includes_capi',
@@ -72,6 +72,13 @@ def cef_inventory(cef, lists, prefix):
     return sorted(inventory)
 
 
+def forwarded_header(text):
+    """The Chromium file that a CEF header only forwards to, or None. An SDK has no Chromium files."""
+    code = [line.strip() for line in text.splitlines() if line.strip() and not line.startswith('//')]
+    match = re.fullmatch(r'#include "(?!include/)([^"]+)"', code[0]) if len(code) == 1 else None
+    return match and match[1]
+
+
 def stage_sdk_headers(out, sdk):
     cef = out.parents[1] / 'cef'
     headers = set(cef_inventory(cef, SDK_HEADER_LISTS, 'include'))
@@ -87,9 +94,11 @@ def stage_sdk_headers(out, sdk):
             copy_file(cef / path, sdk / path)
     for name in SDK_BUILD_HEADERS:
         copy_file(out / 'gen/cef/include' / name, sdk / 'include' / name)
-    # Same net-error transfer as CEF's distribution, without a Chromium include.
-    copy_file(cef.parent / 'net/base/net_error_list.h',
-              sdk / 'include/base/internal/cef_net_error_list.h')
+    # Same transfers as CEF's distribution, without a Chromium include. CEF's
+    # lists do not name all of these files.
+    for path in sorted((cef / 'include/base/internal').iterdir()):
+        if source := forwarded_header(path.read_text()):
+            copy_file(cef.parent / source, sdk / path.relative_to(cef))
 
 
 def stage_wrapper(cef, sdk, template):

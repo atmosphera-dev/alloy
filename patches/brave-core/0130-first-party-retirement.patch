@@ -8,7 +8,7 @@
  
  #include <optional>
  
-@@ -188,7 +189,9 @@
+@@ -184,7 +185,9 @@ bool TransportSecurityState::AddHSTSHeader(const IsolationInfo& isolation_info,
        !enabled_sts_hosts_.IsPartitionHashValid()) {
      return false;
    }
@@ -19,7 +19,7 @@
  }
  
  // Use NetworkAnonymizationKey to create PartitionHash for accessing/storing
-@@ -201,6 +204,30 @@
+@@ -197,6 +200,30 @@ void TransportSecurityState::AddHSTS(std::string_view host,
        GetHostBoundPartitionHashForHSTS(host));
    TransportSecurityState_ChromiumImpl::AddHSTS(host, expiry,
                                                 include_subdomains);
@@ -61,10 +61,10 @@
  #include "net/base/isolation_info.h"
  
  namespace net {
-@@ -64,9 +66,13 @@
+@@ -64,9 +66,13 @@ class NET_EXPORT TransportSecurityState
                            const NetLogWithSource& net_log = NetLogWithSource());
-   bool GetDynamicSTSState(const std::string& host, STSState* result);
-   bool DeleteDynamicDataForHost(const std::string& host);
+   bool GetDynamicSTSState(std::string_view host, STSState* result);
+   bool DeleteDynamicDataForHost(std::string_view host);
 +  // Dynamic native memory only; immutable preloads are never touched.
 +  void RetireAlloyRecord(const std::string& domain);
  
@@ -77,16 +77,16 @@
  }  // namespace net
 --- a/net/http/partitioned_host_state_map.h
 +++ b/net/http/partitioned_host_state_map.h
-@@ -111,6 +111,19 @@
+@@ -111,6 +111,19 @@ class NET_EXPORT PartitionedHostStateMap : public PartitionedHostStateMapBase {
      return map_.find(GetKeyWithPartitionHash(k));
    }
  
 +  // R13: remove every host in one native top-site partition.
 +  bool DeletePartition(const key_type& partition) {
 +    bool removed = false;
-+    const auto suffix = base::span(partition).template first<crypto::kSHA256Length / 2>();
++    const auto suffix = base::span(partition).template first<crypto::hash::kSha256Size / 2>();
 +    for (auto it = map_.begin(); it != map_.end();) {
-+      const auto key_suffix = base::span(it->first).template last<crypto::kSHA256Length / 2>();
++      const auto key_suffix = base::span(it->first).template last<crypto::hash::kSha256Size / 2>();
 +      if (std::equal(suffix.begin(), suffix.end(), key_suffix.begin())) {
 +        it = map_.erase(it); removed = true;
 +      } else ++it;

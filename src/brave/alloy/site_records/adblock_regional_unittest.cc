@@ -15,6 +15,7 @@
 #include "components/prefs/pref_registry_simple.h"
 #include "components/prefs/pref_service_factory.h"
 #include "components/prefs/scoped_user_pref_update.h"
+#include "crypto/sha2.h"
 #include "testing/gtest/include/gtest/gtest.h"
 namespace alloy::site_records {
 namespace {

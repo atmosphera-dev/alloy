@@ -1,0 +1,28 @@
+diff --git a/libcef/browser/main_runner.cc b/libcef/browser/main_runner.cc
+--- a/libcef/browser/main_runner.cc
++++ b/libcef/browser/main_runner.cc
+@@ -23,6 +23,7 @@
+ #include "chrome/common/chrome_result_codes.h"
+ #include "chrome/common/profiler/main_thread_stack_sampling_profiler.h"
+ #include "components/crash/core/app/crash_switches.h"
++#include "components/keep_alive_registry/keep_alive_registry.h"
+ #include "components/keep_alive_registry/keep_alive_types.h"
+ #include "components/metrics/persistent_system_profile.h"
+ #include "content/app/content_main_runner_impl.h"
+@@ -134,9 +135,13 @@ void CefMainRunner::DoMessageLoopWork() {
+   if (!do_message_loop_work_called_) {
+     do_message_loop_work_called_ = true;
+     // Prevent closing the last Chrome browser window from starting shutdown
+-    // while the application is driving the message loop.
+-    keep_alive_ = std::make_unique<ScopedKeepAlive>(
+-        KeepAliveOrigin::APP_CONTROLLER, KeepAliveRestartOption::DISABLED);
++    // while the application is driving the message loop. An application can
++    // also drain the loop here after RunMessageLoop() ended: shutdown has begun
++    // by then and no longer accepts a keep-alive.
++    if (!KeepAliveRegistry::GetInstance()->IsShuttingDown()) {
++      keep_alive_ = std::make_unique<ScopedKeepAlive>(
++          KeepAliveOrigin::APP_CONTROLLER, KeepAliveRestartOption::DISABLED);
++    }
+   }
+ 
+   base::RunLoop run_loop;

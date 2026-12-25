@@ -8,7 +8,7 @@
  #include "build/build_config.h"
  #include "content/browser/back_forward_cache/back_forward_cache_can_store_document_result.h"
  #include "content/browser/back_forward_cache/back_forward_cache_metrics.h"
-@@ -2111,6 +2112,11 @@
+@@ -2136,6 +2137,11 @@ void BackForwardCacheImpl::DestroyEvictedFrames() {
  }
  
  bool BackForwardCacheImpl::IsAllowed(const GURL& current_url) {
@@ -30,7 +30,7 @@
  #include "components/embedder_support/user_agent_utils.h"
  #include "components/variations/net/variations_http_headers.h"
  #include "content/browser/browser_context_impl.h"
-@@ -830,6 +831,11 @@
+@@ -830,6 +831,11 @@ void PrefetchService::PrefetchUrl(
  PrefetchService::CheckEligibilityResult
  PrefetchService::CheckInitialEligibilityOfPrefetch(
      CheckEligibilityParams params) {
@@ -60,7 +60,7 @@
  #include "content/public/browser/preloading.h"
  #include "content/public/browser/preloading_data.h"
  #include "content/public/browser/render_frame_host.h"
-@@ -539,6 +541,11 @@
+@@ -547,6 +549,11 @@ void PrerenderHostRegistry::RemoveObserver(Observer* observer) {
  PrerenderHostId PrerenderHostRegistry::CreateAndStartHost(
      const PrerenderAttributes& attributes,
      PreloadingAttempt* attempt) {
@@ -74,7 +74,7 @@
            ? attributes.initiator_origin.value().GetURL().spec()
 --- a/content/browser/renderer_host/frame_navigation_entry.h
 +++ b/content/browser/renderer_host/frame_navigation_entry.h
-@@ -175,6 +175,13 @@
+@@ -175,6 +175,13 @@ class CONTENT_EXPORT FrameNavigationEntry
    const std::vector<GURL>& redirect_chain() const { return redirect_chain_; }
  
    void SetPageState(const blink::PageState& page_state);
@@ -90,7 +90,7 @@
    // Remember the set of bindings granted to this FrameNavigationEntry at the
 --- a/content/browser/renderer_host/navigation_controller_impl.cc
 +++ b/content/browser/renderer_host/navigation_controller_impl.cc
-@@ -56,6 +56,7 @@
+@@ -55,6 +55,7 @@
  #include "base/trace_event/optional_trace_event.h"
  #include "base/trace_event/trace_event.h"
  #include "base/types/optional_util.h"
@@ -98,7 +98,7 @@
  #include "build/build_config.h"
  #include "cc/base/switches.h"
  #include "content/browser/back_forward_cache/back_forward_cache_impl.h"
-@@ -2069,6 +2070,10 @@
+@@ -2082,6 +2083,10 @@ NavigationControllerImpl::RendererDidNavigate(
          // We don't send a notification about auto-subframe PageState during
          // UpdateStateForFrame, since it looks like nothing has changed.  Send
          // it here at commit time instead.
@@ -107,9 +107,9 @@
 +          GetLastCommittedEntry()->DiscardRestorePayload();
 +        }
          NotifyEntryChanged(GetLastCommittedEntry());
-         return false;
+         return result;
        }
-@@ -2082,8 +2087,11 @@
+@@ -2095,8 +2100,11 @@ NavigationControllerImpl::RendererDidNavigate(
    //
    // TODO(akalin): Use "sane time" as described in
    // https://www.chromium.org/developers/design-documents/sane-time .
@@ -123,11 +123,10 @@
    DVLOG(1) << "Navigation finished at (smoothed) timestamp "
             << timestamp.ToDeltaSinceWindowsEpoch().InMicroseconds();
  
-@@ -2184,6 +2192,23 @@
- 
+@@ -2197,6 +2205,23 @@ NavigationControllerImpl::RendererDidNavigate(
    active_entry->SetIsOverridingUserAgent(
        navigation_request->is_overriding_user_agent());
-+
+ 
 +  if (alloy::site_records::RequestContextPolicy::IsStateless(
 +          *browser_context_)) {
 +    // Keep only the active document's working entry and any still-in-flight
@@ -144,10 +143,11 @@
 +    // The original POST has already committed. Never save it for a reload.
 +    active_entry->DiscardRestorePayload();
 +  }
- 
++
    NotifyNavigationEntryCommitted(details, &deferred_notifier);
  
-@@ -5484,6 +5509,11 @@
+   if (overriding_user_agent_changed) {
+@@ -5507,6 +5532,11 @@ void NavigationControllerImpl::DidAccessInitialMainDocument() {
  void NavigationControllerImpl::UpdateStateForFrame(
      RenderFrameHostImpl* rfhi,
      const blink::PageState& page_state) {
@@ -161,12 +161,10 @@
                          "render_frame_host", rfhi);
 --- a/content/browser/renderer_host/navigation_entry_impl.cc
 +++ b/content/browser/renderer_host/navigation_entry_impl.cc
-@@ -428,6 +428,31 @@
- std::unique_ptr<NavigationEntryImpl> NavigationEntryImpl::FromNavigationEntry(
-     std::unique_ptr<NavigationEntry> entry) {
+@@ -430,6 +430,31 @@ std::unique_ptr<NavigationEntryImpl> NavigationEntryImpl::FromNavigationEntry(
    return base::WrapUnique(FromNavigationEntry(entry.release()));
-+}
-+
+ }
+ 
 +std::unique_ptr<NavigationEntryImpl> NavigationEntryImpl::CloneUrlOnly() const {
 +  auto entry = std::make_unique<NavigationEntryImpl>();
 +  entry->SetURL(GetVirtualURL());
@@ -190,12 +188,14 @@
 +    }
 +  }
 +  post_data_.reset();
- }
- 
++}
++
  NavigationEntryImpl::NavigationEntryImpl()
+     : NavigationEntryImpl(nullptr,
+                           GURL(),
 --- a/content/browser/renderer_host/navigation_entry_impl.h
 +++ b/content/browser/renderer_host/navigation_entry_impl.h
-@@ -124,6 +124,10 @@
+@@ -124,6 +124,10 @@ class CONTENT_EXPORT NavigationEntryImpl : public NavigationEntry {
    NavigationEntryImpl& operator=(const NavigationEntryImpl&) = delete;
  
    ~NavigationEntryImpl() override;
@@ -208,7 +208,7 @@
    bool IsInitialEntry() const override;
 --- a/content/browser/renderer_host/navigation_request.cc
 +++ b/content/browser/renderer_host/navigation_request.cc
-@@ -1781,6 +1781,16 @@
+@@ -1852,6 +1852,16 @@ NavigationRequest::NavigationRequest(
        initiator_navigation_state_(initiator_navigation_state),
        should_ignore_initiator_policies_for_inheritance_(
            should_ignore_initiator_policies_for_inheritance) {

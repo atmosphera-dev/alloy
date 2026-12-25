@@ -129,8 +129,8 @@ observation and transient embedder events remain usable. Browsing-state stores
 such as History, Top Sites, Favicons and Site Characteristics are separate from
 this diagnostic-removal work and retain their existing behavior.
 
-`alloy_apply.py --cef-only` measures the uncomposed CEF stage: 117 entries,
-86 clean / 21 hunk-offset / 10 conflict. Full apply requires the exported
+`alloy_apply.py --cef-only` measures the uncomposed CEF stage: 118 entries,
+85 clean / 22 hunk-offset / 11 conflict. Full apply requires the exported
 composition in `patches/series.json` and verifies the reconstructed source bytes.
 The CEF patcher runs in a target-only mirror against preserved Brave baseline
 bytes. Only changed outputs are published to the live source tree. Baselines,
@@ -470,6 +470,14 @@ python3 repo/tools/alloy_apply.py --root src --report evidence/apply.json
 python3 repo/tools/alloy_build.py --config release
 python3 repo/tools/alloy_build.py --config verify
 python3 repo/tools/probe_blocking.py --out src/out/Release_Alloy
+```
+
+`portal_probe.py -- COMMAND` runs a browser command on a private session bus and
+fails if it asks the desktop portals for a proxy or for the network state:
+
+```sh
+python3 repo/tools/portal_probe.py -- src/out/Release_Alloy/cefclient \
+    --no-sandbox --use-system-proxy-resolver http://127.0.0.1:8000/
 ```
 
 Use durable units named `alloy-b-…`, with WorkingDirectory, log paths and TMPDIR

@@ -1,8 +1,8 @@
 diff --git a/BUILD.gn b/BUILD.gn
-index a47c580..4a5f349 100644
+index 72730aa..46c1d58 100644
 --- a/BUILD.gn
 +++ b/BUILD.gn
-@@ -616,8 +616,6 @@ source_set("libcef_static") {
+@@ -649,8 +649,6 @@ source_set("libcef_static") {
      "libcef/browser/chrome/views/toolbar_view_impl.h",
      "libcef/browser/chrome/views/toolbar_view_view.cc",
      "libcef/browser/chrome/views/toolbar_view_view.h",
@@ -11,7 +11,7 @@ index a47c580..4a5f349 100644
      "libcef/browser/context.cc",
      "libcef/browser/context.h",
      "libcef/browser/context_menu_params_impl.cc",
-@@ -658,16 +656,6 @@ source_set("libcef_static") {
+@@ -691,16 +689,6 @@ source_set("libcef_static") {
      "libcef/browser/main_runner.h",
      "libcef/browser/media_access_query.cc",
      "libcef/browser/media_access_query.h",
@@ -28,7 +28,7 @@ index a47c580..4a5f349 100644
      "libcef/browser/media_stream_registrar.cc",
      "libcef/browser/media_stream_registrar.h",
      "libcef/browser/menu_manager.cc",
-@@ -747,7 +735,6 @@ source_set("libcef_static") {
+@@ -780,7 +768,6 @@ source_set("libcef_static") {
      "libcef/browser/print_settings_impl.h",
      "libcef/browser/printing/print_util.cc",
      "libcef/browser/printing/print_util.h",
@@ -37,18 +37,18 @@ index a47c580..4a5f349 100644
      "libcef/browser/request_context_handler_map.h",
      "libcef/browser/request_context_impl.cc",
 diff --git a/cef_paths2.gypi b/cef_paths2.gypi
-index df2727d..80d763b 100644
+index e445e3c..74a7857 100644
 --- a/cef_paths2.gypi
 +++ b/cef_paths2.gypi
-@@ -57,7 +57,6 @@
+@@ -59,7 +59,6 @@
        'include/internal/cef_trace_event_internal.h',
        'include/internal/cef_types.h',
        'include/internal/cef_types_color.h',
 -      'include/internal/cef_types_component.h',
        'include/internal/cef_types_content_settings.h',
        'include/internal/cef_types_geometry.h',
-       'include/internal/cef_types_osr.h',
-@@ -278,8 +277,6 @@
+       'include/internal/cef_types_input.h',
+@@ -291,8 +290,6 @@
        'tests/cefclient/browser/client_prefs.cc',
        'tests/cefclient/browser/client_prefs.h',
        'tests/cefclient/browser/client_types.h',
@@ -57,7 +57,7 @@ index df2727d..80d763b 100644
        'tests/cefclient/browser/config_test.cc',
        'tests/cefclient/browser/config_test.h',
        'tests/cefclient/browser/default_client_handler.cc',
-@@ -294,8 +291,6 @@
+@@ -307,8 +304,6 @@
        'tests/cefclient/browser/main_context.h',
        'tests/cefclient/browser/main_context_impl.cc',
        'tests/cefclient/browser/main_context_impl.h',
@@ -66,7 +66,7 @@ index df2727d..80d763b 100644
        'tests/cefclient/browser/osr_dragdrop_events.h',
        'tests/cefclient/browser/osr_renderer_settings.h',
        'tests/cefclient/browser/preferences_test.cc',
-@@ -357,7 +352,6 @@
+@@ -370,7 +365,6 @@
      'cefclient_sources_resources': [
        'tests/cefclient/resources/binary_transfer.html',
        'tests/cefclient/resources/binding.html',
@@ -74,7 +74,7 @@ index df2727d..80d763b 100644
        'tests/cefclient/resources/config.html',
        'tests/cefclient/resources/dialogs.html',
        'tests/cefclient/resources/draggable.html',
-@@ -365,7 +359,6 @@
+@@ -378,7 +372,6 @@
        'tests/cefclient/resources/ipc_performance.html',
        'tests/cefclient/resources/localstorage.html',
        'tests/cefclient/resources/logo.png',
@@ -670,10 +670,10 @@ index 77a1c02..46ea241 100644
    /// Returns the current value for |content_type| that applies for the
    /// specified URLs. If both URLs are empty the default value will be returned.
 diff --git a/include/internal/cef_types.h b/include/internal/cef_types.h
-index 94989c9..953540d 100644
+index 9ebf7ec..8e0e80d 100644
 --- a/include/internal/cef_types.h
 +++ b/include/internal/cef_types.h
-@@ -3597,72 +3597,6 @@ typedef struct _cef_audio_parameters_t {
+@@ -3554,72 +3554,6 @@ typedef struct _cef_audio_parameters_t {
    int frames_per_buffer;
  } cef_audio_parameters_t;
  
@@ -748,10 +748,10 @@ index 94989c9..953540d 100644
  /// Chromium's views::TextField::MenuCommands type.
 diff --git a/include/internal/cef_types_component.h b/include/internal/cef_types_component.h
 deleted file mode 100644
-index 7119260..0000000
+index c1cdcf7..0000000
 --- a/include/internal/cef_types_component.h
 +++ /dev/null
-@@ -1,184 +0,0 @@
+@@ -1,191 +0,0 @@
 -// Copyright (c) 2026 Marshall A. Greenblatt. All rights reserved.
 -//
 -// Redistribution and use in source and binary forms, with or without
@@ -842,6 +842,13 @@ index 7119260..0000000
 -  /// Bad CRX data callback.
 -  ///
 -  CEF_COMPONENT_UPDATE_ERROR_BAD_CRX_DATA_CALLBACK = 8,
+-
+-#if CEF_API_ADDED(15800)
+-  ///
+-  /// Component updates are disabled.
+-  ///
+-  CEF_COMPONENT_UPDATE_ERROR_UPDATE_DISABLED = 9,
+-#endif
 -
 -} cef_component_update_error_t;
 -
@@ -937,10 +944,10 @@ index 7119260..0000000
 -
 -#endif  // CEF_INCLUDE_INTERNAL_CEF_TYPES_COMPONENT_H_
 diff --git a/include/internal/cef_types_wrappers.h b/include/internal/cef_types_wrappers.h
-index d94c816..ce5c310 100644
+index 6df6c63..9d6ec5c 100644
 --- a/include/internal/cef_types_wrappers.h
 +++ b/include/internal/cef_types_wrappers.h
-@@ -773,32 +773,6 @@ using CefCompositionUnderline =
+@@ -817,32 +817,6 @@ using CefCompositionUnderline =
  ///
  using CefAudioParameters = CefStructBaseSimple<cef_audio_parameters_t>;
  
@@ -1042,10 +1049,10 @@ index 4237776..366df4f 100644
    std::set<raw_ptr<CefRequestContextImpl>> request_context_set_;
 diff --git a/libcef/browser/component_updater_impl.cc b/libcef/browser/component_updater_impl.cc
 deleted file mode 100644
-index 9b0d9d0..0000000
+index d3a10bc..0000000
 --- a/libcef/browser/component_updater_impl.cc
 +++ /dev/null
-@@ -1,214 +0,0 @@
+@@ -1,216 +0,0 @@
 -// Copyright (c) 2026 The Chromium Embedded Framework Authors. All rights
 -// reserved. Use of this source code is governed by a BSD-style license that can
 -// be found in the LICENSE file.
@@ -1112,6 +1119,8 @@ index 9b0d9d0..0000000
 -      return CEF_COMPONENT_UPDATE_ERROR_CRX_NOT_FOUND;
 -    case update_client::Error::INVALID_ARGUMENT:
 -      return CEF_COMPONENT_UPDATE_ERROR_INVALID_ARGUMENT;
+-    case update_client::Error::UPDATE_DISABLED:
+-      return CEF_COMPONENT_UPDATE_ERROR_UPDATE_DISABLED;
 -    case update_client::Error::BAD_CRX_DATA_CALLBACK:
 -      return CEF_COMPONENT_UPDATE_ERROR_BAD_CRX_DATA_CALLBACK;
 -  }
@@ -2426,10 +2435,10 @@ index 6c9cf5d..6fe37bb 100644
  
 diff --git a/tests/cefclient/browser/component_test.cc b/tests/cefclient/browser/component_test.cc
 deleted file mode 100644
-index 3bfa0fd..0000000
+index 547e976..0000000
 --- a/tests/cefclient/browser/component_test.cc
 +++ /dev/null
-@@ -1,197 +0,0 @@
+@@ -1,201 +0,0 @@
 -// Copyright (c) 2026 The Chromium Embedded Framework Authors. All rights
 -// reserved. Use of this source code is governed by a BSD-style license that
 -// can be found in the LICENSE file.
@@ -2466,6 +2475,10 @@ index 3bfa0fd..0000000
 -      return "Invalid argument";
 -    case CEF_COMPONENT_UPDATE_ERROR_BAD_CRX_DATA_CALLBACK:
 -      return "Bad CRX data callback";
+-#if CEF_API_ADDED(15800)
+-    case CEF_COMPONENT_UPDATE_ERROR_UPDATE_DISABLED:
+-      return "Updates disabled";
+-#endif
 -  }
 -  return "Unknown error";
 -}
@@ -3317,7 +3330,7 @@ index f22ac4e..c48d8ec 100644
                        {"menu_icon.2x.png", IDS_MENU_ICON_2X_PNG},
                        {"osr_test.html", IDS_OSRTEST_HTML},
 diff --git a/tests/cefclient/browser/test_runner.cc b/tests/cefclient/browser/test_runner.cc
-index d882fff..0303fc9 100644
+index 94f4a1b..803e977 100644
 --- a/tests/cefclient/browser/test_runner.cc
 +++ b/tests/cefclient/browser/test_runner.cc
 @@ -21,12 +21,10 @@
@@ -3333,7 +3346,7 @@ index d882fff..0303fc9 100644
  #include "tests/cefclient/browser/preferences_test.h"
  #include "tests/cefclient/browser/resource.h"
  #include "tests/cefclient/browser/response_filter_test.h"
-@@ -866,9 +864,6 @@ void CreateMessageHandlers(MessageHandlerSet& handlers) {
+@@ -870,9 +868,6 @@ void CreateMessageHandlers(MessageHandlerSet& handlers) {
    // Create the binding test handlers.
    binding_test::CreateMessageHandlers(handlers);
  
@@ -3343,7 +3356,7 @@ index d882fff..0303fc9 100644
    // Create the config test handlers.
    config_test::CreateMessageHandlers(handlers);
  
-@@ -878,9 +873,6 @@ void CreateMessageHandlers(MessageHandlerSet& handlers) {
+@@ -882,9 +877,6 @@ void CreateMessageHandlers(MessageHandlerSet& handlers) {
    // Create the hang test handlers.
    hang_test::CreateMessageHandlers(handlers);
  
@@ -4217,7 +4230,7 @@ index 0e874ff..0000000
 -</body>
 -</html>
 diff --git a/tests/cefclient/resources/other_tests.html b/tests/cefclient/resources/other_tests.html
-index 2b311ba..97a6462 100644
+index 7725ffa..2ccb92a 100644
 --- a/tests/cefclient/resources/other_tests.html
 +++ b/tests/cefclient/resources/other_tests.html
 @@ -25,7 +25,6 @@

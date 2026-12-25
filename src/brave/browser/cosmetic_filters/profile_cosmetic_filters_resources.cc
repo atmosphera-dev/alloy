@@ -3,6 +3,7 @@
 #include "brave/browser/cosmetic_filters/profile_cosmetic_filters_resources.h"
 #include "base/callback_list.h"
 #include "base/functional/bind.h"
+#include "base/memory/self_deleting.h"
 #include "base/memory/weak_ptr.h"
 #include "base/values.h"
 #include "brave/browser/brave_shields/profile_adblock_service_factory.h"
@@ -26,8 +27,9 @@ class ProfileResources final:public content::DocumentService<mojom::CosmeticFilt
  public:
   ProfileResources(content::RenderFrameHost& frame,
       mojo::PendingReceiver<mojom::CosmeticFiltersResources> receiver,
-      brave_shields::AdBlockServiceLease original)
-      :DocumentService(frame,std::move(receiver)),WebContentsObserver(content::WebContents::FromRenderFrameHost(&frame)),original_(std::move(original)),
+      brave_shields::AdBlockServiceLease original,
+      base::SelfDeletingPassKey key)
+      :DocumentService(frame,std::move(receiver),key),WebContentsObserver(content::WebContents::FromRenderFrameHost(&frame)),original_(std::move(original)),
        document_(content::AlloyDocumentStateOwner(&frame)) {
     close_=original_.Get()->ObserveClose(base::BindRepeating(&ProfileResources::Retire,weak_.GetWeakPtr()));
   }
@@ -52,6 +54,7 @@ class ProfileResources final:public content::DocumentService<mojom::CosmeticFilt
     },url,aggressive),std::move(callback));
   }
  private:
+  ~ProfileResources() override=default;
   void RenderFrameHostChanged(content::RenderFrameHost* old,content::RenderFrameHost*) override {
     if(old==&render_frame_host())Retire();
   }
@@ -85,6 +88,6 @@ void BindProfileCosmeticFiltersResources(content::RenderFrameHost& frame,
     mojo::PendingReceiver<mojom::CosmeticFiltersResources> receiver){
   if(!CanQuery(frame))return;
   brave_shields::AdBlockServiceLease original(*frame.GetBrowserContext());if(!original.Get())return;
-  new ProfileResources(frame,std::move(receiver),std::move(original));
+  base::MakeSelfDeleting<ProfileResources>(frame,std::move(receiver),std::move(original));
 }
 }

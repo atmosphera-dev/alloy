@@ -53,22 +53,22 @@ class LinuxSdkTest(unittest.TestCase):
     def test_version_uses_generated_cef_macros_and_checks_pinned_hash(self):
         path = self.stage / 'include'
         self.write(path / 'cef_version.h',
-                   '#define CEF_VERSION "156.8.2+g426920c+chromium-156.0.8078.48"\n'
-                   '#define CEF_COMMIT_HASH "426920c33ef22551e0b8f48cf343d623ac25642d"\n'
-                   '#define CHROME_VERSION_MAJOR 156\n#define CHROME_VERSION_MINOR 0\n'
-                   '#define CHROME_VERSION_BUILD 8078\n#define CHROME_VERSION_PATCH 48\n')
+                   '#define CEF_VERSION "158.0.0-HEAD.1+g8900448+chromium-158.1.100.0"\n'
+                   '#define CEF_COMMIT_HASH "89004482e7003e635a6178275ac8c294c1512103"\n'
+                   '#define CHROME_VERSION_MAJOR 158\n#define CHROME_VERSION_MINOR 1\n'
+                   '#define CHROME_VERSION_BUILD 100\n#define CHROME_VERSION_PATCH 0\n')
         api = path / 'cef_api_versions.h'
         self.write(api, '#if defined(OS_LINUX)\n'
-                   '#define CEF_API_HASH_999999 "d2b113aaeb29da7cdad45860a52695f5cb513be5"\n'
+                   '#define CEF_API_HASH_999999 "221145a1e922d076fb4ffd26c47845c91299fcf6"\n'
                    '#endif\n')
         pins = json.loads((Path(sdk.__file__).resolve().parents[1] / 'pins.json').read_text())
         version = sdk.sdk_version(path, pins)
         self.assertEqual(version['alloy'], '0.1.0')
-        self.assertEqual(version['chromium'], '156.0.8078.48')
+        self.assertEqual(version['chromium'], '158.0.8127.108')
         self.assertEqual(version['cef_commit'], pins['cef']['revision'])
-        self.assertEqual(version['cef_version'], '156.8.2+g426920c+chromium-156.0.8078.48')
+        self.assertEqual(version['cef_version'], '158.0.0-HEAD.1+g8900448+chromium-158.1.100.0')
         self.assertEqual(version['linux_x64_experimental_api_hash'],
-                         'd2b113aaeb29da7cdad45860a52695f5cb513be5')
+                         '221145a1e922d076fb4ffd26c47845c91299fcf6')
         self.write(api, api.read_text().replace(sdk.SDK_API_HASH, '0' * 40))
         with self.assertRaisesRegex(RuntimeError, 'experimental API hash'):
             sdk.sdk_version(path, pins)
@@ -126,6 +126,7 @@ class LinuxSdkTest(unittest.TestCase):
         self.write(self.cef / 'cef_paths.gypi', repr({'variables': auto}))
         manually_listed = dict.fromkeys(
             (*sdk.SDK_HEADER_LISTS['cef_paths2.gypi'], *sdk.WRAPPER_LISTS['cef_paths2.gypi']), [])
+        manually_listed['includes_common'] = ['include/base/internal/cef_dom_key_data.inc']
         self.write(self.cef / 'cef_paths2.gypi', repr({'variables': manually_listed}))
         navigation = 'include/internal/alloy_guest_navigation_types.h'
         for path in (*public, private, wrapper_source, navigation,
@@ -133,7 +134,10 @@ class LinuxSdkTest(unittest.TestCase):
             self.write(self.cef / path)
         for name in sdk.SDK_BUILD_HEADERS:
             self.write(self.out / 'gen/cef/include' / name)
-        net_errors = self.write(self.cef.parent / 'net/base/net_error_list.h', 'NET_ERROR(FAILED, -2)\n')
+        forwarded = {'cef_net_error_list.h': 'net/base/net_error_list.h', 'cef_dom_key_data.inc': 'ui/dom_key_data.inc'}
+        for name, source in forwarded.items():
+            self.write(self.cef / 'include/base/internal' / name, f'// Comment.\n\n#include "{source}"\n')
+            self.write(self.cef.parent / source, f'content of {source}\n')
         template = self.write(self.root / 'CMakeLists.txt.in', '@ALLOY_WRAPPER_SOURCES@\n')
         sdk.stage_sdk_headers(self.out, self.stage)
         sdk.stage_wrapper(self.cef, self.stage, template)
@@ -142,9 +146,16 @@ class LinuxSdkTest(unittest.TestCase):
         self.assertFalse((self.stage / private).exists())
         self.assertTrue((self.stage / 'libcef_dll/private' / private).is_file())
         self.assertFalse((self.stage / 'include/capi/alloy/alloy_example_capi_versions.h').exists())
-        self.assertEqual((self.stage / 'include/base/internal/cef_net_error_list.h').read_text(),
-                         net_errors.read_text())
+        for name, source in forwarded.items():
+            self.assertEqual((self.stage / 'include/base/internal' / name).read_text(),
+                             f'content of {source}\n')
         self.assertIn(wrapper_source, (self.stage / 'CMakeLists.txt').read_text())
+
+    def test_only_files_that_just_forward_to_chromium_are_replaced(self):
+        self.assertEqual(sdk.forwarded_header('// Why.\n\n#include "net/a.h"\n'), 'net/a.h')
+        for kept in ('', '#include "include/base/a.h"\n', '#include <map>\n',
+                     '#include "net/a.h"\nint x;\n', '#define A\n'):
+            self.assertIsNone(sdk.forwarded_header(kept), kept)
 
     def test_dynamic_export_scan_rejects_a_real_excluded_export(self):
         lib = self.stage / 'lib/libcef.so'

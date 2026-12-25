@@ -1,94 +1,14 @@
---- a/content/public/browser/origin_trials_controller_delegate.h
-+++ b/content/public/browser/origin_trials_controller_delegate.h
-@@ -5,7 +5,11 @@
- #ifndef CONTENT_PUBLIC_BROWSER_ORIGIN_TRIALS_CONTROLLER_DELEGATE_H_
- #define CONTENT_PUBLIC_BROWSER_ORIGIN_TRIALS_CONTROLLER_DELEGATE_H_
+--- a/chrome/browser/origin_trials/BUILD.gn
++++ b/chrome/browser/origin_trials/BUILD.gn
+@@ -15,6 +15,8 @@ source_set("origin_trials") {
  
-+#include <memory>
-+#include <optional>
- #include <string>
-+#include "base/memory/weak_ptr.h"
-+#include "base/supports_user_data.h"
- 
- #include "base/containers/flat_set.h"
- #include "base/observer_list_types.h"
-@@ -55,6 +59,15 @@
-   };
- 
-   virtual ~OriginTrialsControllerDelegate() = default;
-+
-+  // Capture the original browser-owned state before any persistence/query.
-+  // Ordinary embedders retain their existing BrowserContext-lifetime delegate.
-+  virtual std::shared_ptr<OriginTrialsControllerDelegate> GetForStateOwner(
-+      std::optional<base::WeakPtr<base::SupportsUserData>> owner) {
-+    return std::shared_ptr<OriginTrialsControllerDelegate>(
-+        this, [](OriginTrialsControllerDelegate*) {});
-+  }
-+  virtual bool IsStateAdmissionOpen() const { return true; }
- 
-   // Observers.
-   virtual void AddObserver(Observer* observer) {}
---- a/components/origin_trials/browser/leveldb_persistence_provider.h
-+++ b/components/origin_trials/browser/leveldb_persistence_provider.h
-@@ -60,6 +60,7 @@
-       const base::FilePath& profile_dir,
-       leveldb_proto::ProtoDatabaseProvider* database_provider);
-   ~LevelDbPersistenceProvider() override;
-+  static std::unique_ptr<LevelDbPersistenceProvider> CreateInMemory();
- 
-   // Create an instance for testing that uses the provided |db| instance
-   static std::unique_ptr<LevelDbPersistenceProvider> CreateForTesting(
-@@ -78,6 +79,9 @@
-   void ClearPersistedTokens() override;
- 
-  private:
-+  struct MemoryTag {};
-+  explicit LevelDbPersistenceProvider(MemoryTag);
-+  bool memory_only_ = false;
-   bool db_loaded_;
-   // Proto db for storing all the entries, keyed by serialized origin.
-   std::unique_ptr<
---- a/components/origin_trials/browser/leveldb_persistence_provider.cc
-+++ b/components/origin_trials/browser/leveldb_persistence_provider.cc
-@@ -150,6 +150,20 @@
-               base::ThreadPool::CreateSequencedTaskRunner(
-                   {base::MayBlock(), base::TaskPriority::USER_BLOCKING}))) {}
- 
-+LevelDbPersistenceProvider::LevelDbPersistenceProvider(MemoryTag)
-+    : memory_only_(true),
-+      db_loaded_(true),
-+      trial_status_cache_(std::make_unique<OriginTrialMap>()),
-+      site_origins_map_(std::make_unique<SiteOriginsMap>()),
-+      lookups_before_db_loaded_(0) {
-+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-+}
-+
-+std::unique_ptr<LevelDbPersistenceProvider>
-+LevelDbPersistenceProvider::CreateInMemory() {
-+  return base::WrapUnique(new LevelDbPersistenceProvider(MemoryTag{}));
-+}
-+
- // Private constructor
- LevelDbPersistenceProvider::LevelDbPersistenceProvider(
-     std::unique_ptr<
-@@ -392,7 +406,7 @@
- 
-   UpdateSiteToOriginsMap(origin, !needs_delete);
- 
--  if (db_loaded_) {
-+  if (db_loaded_ && !memory_only_) {
-     std::string origin_key = origin.Serialize();
-     std::unique_ptr<ProtoKeyEntryVector> entries_to_save =
-         std::make_unique<ProtoKeyEntryVector>();
-@@ -414,6 +428,8 @@
-   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-   trial_status_cache_ = std::make_unique<OriginTrialMap>();
-   site_origins_map_ = std::make_unique<SiteOriginsMap>();
-+  if (memory_only_)
-+    return;
-   db_->UpdateEntriesWithRemoveFilter(
-       std::make_unique<ProtoKeyEntryVector>(),
-       base::BindRepeating([](const std::string& key) { return true; }),
+   deps = [
+     "//base",
++    "//brave/alloy/site_records:embedded_state",
++    "//brave/alloy/site_records:capabilities",
+     "//components/keyed_service/content",
+     "//components/origin_trials:browser",
+     "//third_party/blink/public/common",
 --- a/chrome/browser/origin_trials/origin_trials_factory.cc
 +++ b/chrome/browser/origin_trials/origin_trials_factory.cc
 @@ -3,11 +3,16 @@
@@ -304,7 +224,7 @@
  base::LazyInstance<OriginTrialsFactory>::DestructorAtExit
      g_origin_trials_factory = LAZY_INSTANCE_INITIALIZER;
  
-@@ -23,7 +217,7 @@
+@@ -23,7 +217,7 @@ base::LazyInstance<OriginTrialsFactory>::DestructorAtExit
  // static
  content::OriginTrialsControllerDelegate*
  OriginTrialsFactory::GetForBrowserContext(content::BrowserContext* context) {
@@ -313,7 +233,7 @@
        GetInstance()->GetServiceForBrowserContext(context, true));
  }
  
-@@ -40,7 +234,7 @@
+@@ -40,7 +234,7 @@ OriginTrialsFactory::OriginTrialsFactory()
                // Do not use for system and internal profiles
                // TODO(crbug.com/40247867): May need to enable Guest in the
                // future.
@@ -322,32 +242,215 @@
                .WithSystem(ProfileSelection::kNone)
                .WithAshInternals(ProfileSelection::kNone)
                .Build()) {}
-@@ -51,9 +245,5 @@
+@@ -51,9 +245,5 @@ std::unique_ptr<KeyedService>
  OriginTrialsFactory::BuildServiceInstanceForBrowserContext(
      content::BrowserContext* context) const {
-   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
 -  return std::make_unique<origin_trials::OriginTrials>(
 -      std::make_unique<origin_trials::LevelDbPersistenceProvider>(
 -          context->GetPath(),
 -          context->GetDefaultStoragePartition()->GetProtoDatabaseProvider()),
 -      std::make_unique<blink::TrialTokenValidator>());
--}
 +  return std::make_unique<AlloyOriginTrialsRoot>(context);
-+}
---- a/chrome/browser/origin_trials/BUILD.gn
-+++ b/chrome/browser/origin_trials/BUILD.gn
-@@ -15,6 +15,8 @@
+ }
+--- a/components/origin_trials/browser/leveldb_persistence_provider.cc
++++ b/components/origin_trials/browser/leveldb_persistence_provider.cc
+@@ -150,6 +150,20 @@ LevelDbPersistenceProvider::LevelDbPersistenceProvider(
+               base::ThreadPool::CreateSequencedTaskRunner(
+                   {base::MayBlock(), base::TaskPriority::USER_BLOCKING}))) {}
  
-   deps = [
-     "//base",
-+    "//brave/alloy/site_records:embedded_state",
-+    "//brave/alloy/site_records:capabilities",
-     "//components/keyed_service/content",
-     "//components/origin_trials:browser",
-     "//third_party/blink/public/common",
++LevelDbPersistenceProvider::LevelDbPersistenceProvider(MemoryTag)
++    : memory_only_(true),
++      db_loaded_(true),
++      trial_status_cache_(std::make_unique<OriginTrialMap>()),
++      site_origins_map_(std::make_unique<SiteOriginsMap>()),
++      lookups_before_db_loaded_(0) {
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
++}
++
++std::unique_ptr<LevelDbPersistenceProvider>
++LevelDbPersistenceProvider::CreateInMemory() {
++  return base::WrapUnique(new LevelDbPersistenceProvider(MemoryTag{}));
++}
++
+ // Private constructor
+ LevelDbPersistenceProvider::LevelDbPersistenceProvider(
+     std::unique_ptr<
+@@ -392,7 +406,7 @@ void LevelDbPersistenceProvider::SavePersistentTrialTokens(
+ 
+   UpdateSiteToOriginsMap(origin, !needs_delete);
+ 
+-  if (db_loaded_) {
++  if (db_loaded_ && !memory_only_) {
+     std::string origin_key = origin.Serialize();
+     std::unique_ptr<ProtoKeyEntryVector> entries_to_save =
+         std::make_unique<ProtoKeyEntryVector>();
+@@ -414,6 +428,8 @@ void LevelDbPersistenceProvider::ClearPersistedTokens() {
+   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+   trial_status_cache_ = std::make_unique<OriginTrialMap>();
+   site_origins_map_ = std::make_unique<SiteOriginsMap>();
++  if (memory_only_)
++    return;
+   db_->UpdateEntriesWithRemoveFilter(
+       std::make_unique<ProtoKeyEntryVector>(),
+       base::BindRepeating([](const std::string& key) { return true; }),
+--- a/components/origin_trials/browser/leveldb_persistence_provider.h
++++ b/components/origin_trials/browser/leveldb_persistence_provider.h
+@@ -60,6 +60,7 @@ class LevelDbPersistenceProvider : public OriginTrialsPersistenceProvider {
+       const base::FilePath& profile_dir,
+       leveldb_proto::ProtoDatabaseProvider* database_provider);
+   ~LevelDbPersistenceProvider() override;
++  static std::unique_ptr<LevelDbPersistenceProvider> CreateInMemory();
+ 
+   // Create an instance for testing that uses the provided |db| instance
+   static std::unique_ptr<LevelDbPersistenceProvider> CreateForTesting(
+@@ -78,6 +79,9 @@ class LevelDbPersistenceProvider : public OriginTrialsPersistenceProvider {
+   void ClearPersistedTokens() override;
+ 
+  private:
++  struct MemoryTag {};
++  explicit LevelDbPersistenceProvider(MemoryTag);
++  bool memory_only_ = false;
+   bool db_loaded_;
+   // Proto db for storing all the entries, keyed by serialized origin.
+   std::unique_ptr<
+--- a/content/browser/loader/url_loader_throttles.cc
++++ b/content/browser/loader/url_loader_throttles.cc
+@@ -18,6 +18,7 @@
+ #include "content/browser/renderer_host/frame_tree_node.h"
+ #include "content/browser/webid/webid_utils.h"
+ #include "content/common/features.h"
++#include "content/public/browser/alloy_document_state.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/client_hints_controller_delegate.h"
+ #include "content/public/browser/content_browser_client.h"
+@@ -87,9 +88,16 @@ CreateContentBrowserURLLoaderThrottles(
+ 
+   // Handle Critical Origin Trial headers if the context supports it and this
+   // is a navigation request.
+-  OriginTrialsControllerDelegate* origin_trials_delegate =
++  auto* origin_trials_root =
+       browser_context->GetOriginTrialsControllerDelegate();
++  std::optional<base::WeakPtr<base::SupportsUserData>> state_owner;
++  if (frame_tree_node)
++    state_owner = AlloyPendingNavigationStateOwner(frame_tree_node_id);
++  auto origin_trials_delegate =
++      origin_trials_root ? origin_trials_root->GetForStateOwner(state_owner)
++                         : nullptr;
+   if (origin_trials_delegate &&
++      origin_trials_delegate->IsStateAdmissionOpen() &&
+       CriticalOriginTrialsThrottle::IsNavigationRequest(request)) {
+     // Critical Origin Trials may restart the network request, so only allow on
+     // safe methods, since the origin trials in question may change request
+@@ -112,7 +120,7 @@ CreateContentBrowserURLLoaderThrottles(
+                     navigation_id.value(), ukm::SourceIdType::NAVIGATION_ID))
+               : std::nullopt;
+       throttles.push_back(std::make_unique<CriticalOriginTrialsThrottle>(
+-          *origin_trials_delegate, std::move(top_origin), source_id));
++          std::move(origin_trials_delegate), std::move(top_origin), source_id));
+     }
+   }
+ 
+--- a/content/browser/origin_trials/critical_origin_trials_throttle.cc
++++ b/content/browser/origin_trials/critical_origin_trials_throttle.cc
+@@ -33,7 +33,18 @@ CriticalOriginTrialsThrottle::CriticalOriginTrialsThrottle(
+     OriginTrialsControllerDelegate& origin_trials_delegate,
+     std::optional<url::Origin> top_frame_origin,
+     std::optional<ukm::SourceId> source_id)
+-    : origin_trials_delegate_(origin_trials_delegate),
++    : CriticalOriginTrialsThrottle(
++          std::shared_ptr<OriginTrialsControllerDelegate>(
++              &origin_trials_delegate,
++              [](OriginTrialsControllerDelegate*) {}),
++          std::move(top_frame_origin),
++          source_id) {}
++
++CriticalOriginTrialsThrottle::CriticalOriginTrialsThrottle(
++    std::shared_ptr<OriginTrialsControllerDelegate> origin_trials_delegate,
++    std::optional<url::Origin> top_frame_origin,
++    std::optional<ukm::SourceId> source_id)
++    : origin_trials_delegate_(std::move(origin_trials_delegate)),
+       top_frame_origin_(std::move(top_frame_origin)),
+       source_id_(source_id) {}
+ 
+@@ -45,7 +56,8 @@ void CriticalOriginTrialsThrottle::WillStartRequest(
+   // Right now, Persistent Origin Trials are only supported on navigation
+   // requests. Until support is implemented for other request types, we need to
+   // only intercept navigation requests.
+-  is_navigation_request_ = IsNavigationRequest(*request);
++  is_navigation_request_ = origin_trials_delegate_->IsStateAdmissionOpen() &&
++                           IsNavigationRequest(*request);
+ 
+   if (is_navigation_request_)
+     SetPreRequestFields(request->url);
+@@ -55,7 +67,8 @@ void CriticalOriginTrialsThrottle::BeforeWillProcessResponse(
+     const GURL& response_url,
+     const network::mojom::URLResponseHead& response_head,
+     RestartWithURLReset* restart_with_url_reset) {
+-  if (is_navigation_request_) {
++  if (is_navigation_request_ &&
++      origin_trials_delegate_->IsStateAdmissionOpen()) {
+     // TODO(crbug.com/571118321): CHECK-exclusion: Convert to a CHECK once
+     // we are confident it won't be triggered.
+     DCHECK_EQ(response_url, request_url_);
+@@ -67,7 +80,8 @@ void CriticalOriginTrialsThrottle::BeforeWillRedirectRequest(
+     const net::RedirectInfo& redirect_info,
+     const network::mojom::URLResponseHead& response_head,
+     RestartWithURLReset* restart_with_url_reset) {
+-  if (is_navigation_request_) {
++  if (is_navigation_request_ &&
++      origin_trials_delegate_->IsStateAdmissionOpen()) {
+     MaybeRestartWithTrials(response_head, restart_with_url_reset);
+     // Update the stored information for the new request
+     SetPreRequestFields(redirect_info.new_url);
+@@ -77,6 +91,10 @@ void CriticalOriginTrialsThrottle::BeforeWillRedirectRequest(
+ void CriticalOriginTrialsThrottle::MaybeRestartWithTrials(
+     const network::mojom::URLResponseHead& response_head,
+     RestartWithURLReset* restart_with_url_reset) {
++  if (!origin_trials_delegate_->IsStateAdmissionOpen()) {
++    original_persisted_trials_.clear();
++    return;
++  }
+   if (!response_head.headers)
+     return;
+ 
+--- a/content/browser/origin_trials/critical_origin_trials_throttle.h
++++ b/content/browser/origin_trials/critical_origin_trials_throttle.h
+@@ -5,6 +5,7 @@
+ #ifndef CONTENT_BROWSER_ORIGIN_TRIALS_CRITICAL_ORIGIN_TRIALS_THROTTLE_H_
+ #define CONTENT_BROWSER_ORIGIN_TRIALS_CRITICAL_ORIGIN_TRIALS_THROTTLE_H_
+ 
++#include <memory>
+ #include <optional>
+ 
+ #include "base/containers/flat_set.h"
+@@ -33,6 +34,10 @@ class CONTENT_EXPORT CriticalOriginTrialsThrottle
+       std::optional<url::Origin> top_frame_origin,
+       std::optional<ukm::SourceId> source_id);
+ 
++  CriticalOriginTrialsThrottle(
++      std::shared_ptr<OriginTrialsControllerDelegate> origin_trials_delegate,
++      std::optional<url::Origin> top_frame_origin,
++      std::optional<ukm::SourceId> source_id);
+   ~CriticalOriginTrialsThrottle() override;
+ 
+   // blink::URLLoaderThrottle
+@@ -53,9 +58,9 @@ class CONTENT_EXPORT CriticalOriginTrialsThrottle
+   static bool IsNavigationRequest(const network::ResourceRequest& request);
+ 
+  private:
+-  // The delegate is owned by the BrowserContext, and is expected to outlive
+-  // this throttle.
+-  raw_ref<OriginTrialsControllerDelegate> origin_trials_delegate_;
++  // Retain the original native object without extending scope admission.
++  // Scoped delegates remain closed and empty after their owner retires.
++  std::shared_ptr<OriginTrialsControllerDelegate> origin_trials_delegate_;
+ 
+   std::optional<url::Origin> top_frame_origin_;
+ 
 --- a/content/browser/renderer_host/navigation_request.cc
 +++ b/content/browser/renderer_host/navigation_request.cc
-@@ -875,7 +875,8 @@
+@@ -889,7 +889,8 @@ void PersistOriginTrialsFromHeaders(
      const url::Origin& partition_origin,
      const network::mojom::URLResponseHead* response,
      BrowserContext* browser_context,
@@ -356,23 +459,23 @@
 +    base::WeakPtr<base::SupportsUserData> state_owner) {
    // It is not possible to serialize opaque origins, so we cannot save any
    // information for them.
-   if (origin.opaque())
-@@ -886,9 +887,11 @@
-   if (!response || !response->headers)
+   if (origin.opaque()) {
+@@ -902,9 +903,11 @@ void PersistOriginTrialsFromHeaders(
      return;
+   }
  
 -  OriginTrialsControllerDelegate* origin_trials_delegate =
 -      browser_context->GetOriginTrialsControllerDelegate();
--  if (!origin_trials_delegate)
+-  if (!origin_trials_delegate) {
 +  auto* root = browser_context->GetOriginTrialsControllerDelegate();
 +  auto origin_trials_delegate =
 +      root ? root->GetForStateOwner(state_owner) : nullptr;
 +  if (!origin_trials_delegate ||
-+      !origin_trials_delegate->IsStateAdmissionOpen())
++      !origin_trials_delegate->IsStateAdmissionOpen()) {
      return;
+   }
  
-   std::vector<std::string> tokens =
-@@ -7276,7 +7279,8 @@
+@@ -7698,7 +7701,8 @@ void NavigationRequest::CommitNavigation() {
    }
  
    PersistOriginTrialsFromHeaders(origin_to_commit, partition_origin, response(),
@@ -382,53 +485,14 @@
  
    // Sticky user activation should only be preserved for same-site subframe
    // navigations, and same-origin top-frame navigations behind the feature flag
---- a/content/browser/renderer_host/origin_trial_state_host_impl.h
-+++ b/content/browser/renderer_host/origin_trial_state_host_impl.h
-@@ -5,7 +5,9 @@
- #ifndef CONTENT_BROWSER_RENDERER_HOST_ORIGIN_TRIAL_STATE_HOST_IMPL_H_
- #define CONTENT_BROWSER_RENDERER_HOST_ORIGIN_TRIAL_STATE_HOST_IMPL_H_
- 
-+#include "content/public/browser/alloy_document_state.h"
- #include "content/public/browser/document_service.h"
-+#include "content/public/browser/origin_trials_controller_delegate.h"
- #include "content/public/browser/runtime_feature_state/runtime_feature_state_document_data.h"
- #include "mojo/public/cpp/bindings/pending_receiver.h"
- #include "third_party/blink/public/mojom/origin_trials/origin_trial_state_host.mojom.h"
-@@ -22,7 +24,8 @@
- // RenderFrameHost's RuntimeFeatureStateReadContext with the validated feature
- // state we receive.
- class CONTENT_EXPORT OriginTrialStateHostImpl
--    : public DocumentService<blink::mojom::OriginTrialStateHost> {
-+    : public DocumentService<blink::mojom::OriginTrialStateHost>,
-+      public OriginTrialsControllerDelegate::Observer {
-  public:
-   OriginTrialStateHostImpl(const OriginTrialStateHostImpl&) = delete;
-   OriginTrialStateHostImpl& operator=(const OriginTrialStateHostImpl&) = delete;
-@@ -40,7 +43,16 @@
-       const std::string& token,
-       const std::vector<url::Origin>& script_origins) override;
- 
-+  void OnStatusChanged(const OriginTrialStatusChangeDetails&) override {}
-+  void OnPersistedTokensCleared() override;
-+  std::string trial_name() override { return {}; }
-+
-  private:
-+  bool StateAdmissionOpen() const;
-+  base::WeakPtr<base::SupportsUserData> state_owner_;
-+  std::optional<alloy::site_records::RecordCapability> embedded_capability_;
-+  std::shared_ptr<OriginTrialsControllerDelegate> captured_delegate_;
-+  bool observing_delegate_ = false;
-   explicit OriginTrialStateHostImpl(
-       RenderFrameHost& host,
-       mojo::PendingReceiver<blink::mojom::OriginTrialStateHost> receiver);
 --- a/content/browser/renderer_host/origin_trial_state_host_impl.cc
 +++ b/content/browser/renderer_host/origin_trial_state_host_impl.cc
-@@ -19,9 +19,43 @@
- OriginTrialStateHostImpl::OriginTrialStateHostImpl(
+@@ -20,9 +20,43 @@ OriginTrialStateHostImpl::OriginTrialStateHostImpl(
      RenderFrameHost& host,
-     mojo::PendingReceiver<blink::mojom::OriginTrialStateHost> receiver)
--    : DocumentService(host, std::move(receiver)) {}
-+    : DocumentService(host, std::move(receiver)),
+     mojo::PendingReceiver<blink::mojom::OriginTrialStateHost> receiver,
+     base::SelfDeletingPassKey key)
+-    : DocumentService(host, std::move(receiver), key) {}
++    : DocumentService(host, std::move(receiver), key),
 +      state_owner_(AlloyDocumentStateOwner(&host)) {
 +  auto selected = GetAlloyEmbeddedStateForDocument(&host);
 +  if (selected.temporary)
@@ -469,7 +533,7 @@
  
  // static
  void OriginTrialStateHostImpl::Create(
-@@ -37,6 +68,8 @@
+@@ -38,6 +72,8 @@ void OriginTrialStateHostImpl::ApplyFeatureDiffForOriginTrial(
      base::flat_map<::blink::mojom::RuntimeFeature,
                     ::blink::mojom::OriginTrialFeatureStatePtr>
          origin_trial_features) {
@@ -478,7 +542,7 @@
    // TODO(crbug.com/40243430): RuntimeFeatureState does not yet support
    // HTTP header origin trial tokens, which currently cause this function to be
    // called between RenderFrameHostImpl::CommitNavigation() and
-@@ -134,11 +167,8 @@
+@@ -135,11 +171,8 @@ void OriginTrialStateHostImpl::ApplyFeatureDiffForOriginTrial(
  void OriginTrialStateHostImpl::EnablePersistentTrial(
      const std::string& token,
      const std::vector<url::Origin>& script_origins) {
@@ -492,142 +556,76 @@
      return;
    }
  
---- a/content/browser/loader/url_loader_throttles.cc
-+++ b/content/browser/loader/url_loader_throttles.cc
-@@ -18,6 +18,7 @@
- #include "content/browser/renderer_host/frame_tree_node.h"
- #include "content/browser/webid/webid_utils.h"
- #include "content/common/features.h"
+--- a/content/browser/renderer_host/origin_trial_state_host_impl.h
++++ b/content/browser/renderer_host/origin_trial_state_host_impl.h
+@@ -5,7 +5,9 @@
+ #ifndef CONTENT_BROWSER_RENDERER_HOST_ORIGIN_TRIAL_STATE_HOST_IMPL_H_
+ #define CONTENT_BROWSER_RENDERER_HOST_ORIGIN_TRIAL_STATE_HOST_IMPL_H_
+ 
 +#include "content/public/browser/alloy_document_state.h"
- #include "content/public/browser/browser_context.h"
- #include "content/public/browser/client_hints_controller_delegate.h"
- #include "content/public/browser/content_browser_client.h"
-@@ -87,9 +88,16 @@
+ #include "content/public/browser/document_service.h"
++#include "content/public/browser/origin_trials_controller_delegate.h"
+ #include "content/public/browser/runtime_feature_state/runtime_feature_state_document_data.h"
+ #include "mojo/public/cpp/bindings/pending_receiver.h"
+ #include "third_party/blink/public/mojom/origin_trials/origin_trial_state_host.mojom.h"
+@@ -22,7 +24,8 @@ class RenderFrameHost;
+ // RenderFrameHost's RuntimeFeatureStateReadContext with the validated feature
+ // state we receive.
+ class CONTENT_EXPORT OriginTrialStateHostImpl
+-    : public DocumentService<blink::mojom::OriginTrialStateHost> {
++    : public DocumentService<blink::mojom::OriginTrialStateHost>,
++      public OriginTrialsControllerDelegate::Observer {
+  public:
+   static void Create(
+       RenderFrameHost* render_frame_host,
+@@ -44,7 +47,17 @@ class CONTENT_EXPORT OriginTrialStateHostImpl
+       const std::string& token,
+       const std::vector<url::Origin>& script_origins) override;
  
-   // Handle Critical Origin Trial headers if the context supports it and this
-   // is a navigation request.
--  OriginTrialsControllerDelegate* origin_trials_delegate =
-+  auto* origin_trials_root =
-       browser_context->GetOriginTrialsControllerDelegate();
-+  std::optional<base::WeakPtr<base::SupportsUserData>> state_owner;
-+  if (frame_tree_node)
-+    state_owner = AlloyPendingNavigationStateOwner(frame_tree_node_id);
-+  auto origin_trials_delegate =
-+      origin_trials_root ? origin_trials_root->GetForStateOwner(state_owner)
-+                         : nullptr;
-   if (origin_trials_delegate &&
-+      origin_trials_delegate->IsStateAdmissionOpen() &&
-       CriticalOriginTrialsThrottle::IsNavigationRequest(request)) {
-     // Critical Origin Trials may restart the network request, so only allow on
-     // safe methods, since the origin trials in question may change request
-@@ -112,7 +120,7 @@
-                     navigation_id.value(), ukm::SourceIdType::NAVIGATION_ID))
-               : std::nullopt;
-       throttles.push_back(std::make_unique<CriticalOriginTrialsThrottle>(
--          *origin_trials_delegate, std::move(top_origin), source_id));
-+          std::move(origin_trials_delegate), std::move(top_origin), source_id));
-     }
-   }
- 
---- a/content/browser/origin_trials/critical_origin_trials_throttle.h
-+++ b/content/browser/origin_trials/critical_origin_trials_throttle.h
-@@ -5,6 +5,7 @@
- #ifndef CONTENT_BROWSER_ORIGIN_TRIALS_CRITICAL_ORIGIN_TRIALS_THROTTLE_H_
- #define CONTENT_BROWSER_ORIGIN_TRIALS_CRITICAL_ORIGIN_TRIALS_THROTTLE_H_
++  void OnStatusChanged(const OriginTrialStatusChangeDetails&) override {}
++  void OnPersistedTokensCleared() override;
++  std::string trial_name() override { return {}; }
++
+  private:
++  bool StateAdmissionOpen() const;
++  base::WeakPtr<base::SupportsUserData> state_owner_;
++  std::optional<alloy::site_records::RecordCapability> embedded_capability_;
++  std::shared_ptr<OriginTrialsControllerDelegate> captured_delegate_;
++  bool observing_delegate_ = false;
++
+   // `this` can only be destructed as a DocumentService.
+   ~OriginTrialStateHostImpl() override;
+ };
+--- a/content/public/browser/origin_trials_controller_delegate.h
++++ b/content/public/browser/origin_trials_controller_delegate.h
+@@ -5,7 +5,11 @@
+ #ifndef CONTENT_PUBLIC_BROWSER_ORIGIN_TRIALS_CONTROLLER_DELEGATE_H_
+ #define CONTENT_PUBLIC_BROWSER_ORIGIN_TRIALS_CONTROLLER_DELEGATE_H_
  
 +#include <memory>
- #include <optional>
++#include <optional>
+ #include <string>
++#include "base/memory/weak_ptr.h"
++#include "base/supports_user_data.h"
  
  #include "base/containers/flat_set.h"
-@@ -33,6 +34,10 @@
-       std::optional<url::Origin> top_frame_origin,
-       std::optional<ukm::SourceId> source_id);
+ #include "base/observer_list_types.h"
+@@ -56,6 +60,15 @@ class CONTENT_EXPORT OriginTrialsControllerDelegate {
  
-+  CriticalOriginTrialsThrottle(
-+      std::shared_ptr<OriginTrialsControllerDelegate> origin_trials_delegate,
-+      std::optional<url::Origin> top_frame_origin,
-+      std::optional<ukm::SourceId> source_id);
-   ~CriticalOriginTrialsThrottle() override;
+   virtual ~OriginTrialsControllerDelegate() = default;
  
-   // blink::URLLoaderThrottle
-@@ -53,9 +58,9 @@
-   static bool IsNavigationRequest(const network::ResourceRequest& request);
- 
-  private:
--  // The delegate is owned by the BrowserContext, and is expected to outlive
--  // this throttle.
--  raw_ref<OriginTrialsControllerDelegate> origin_trials_delegate_;
-+  // Retain the original native object without extending scope admission.
-+  // Scoped delegates remain closed and empty after their owner retires.
-+  std::shared_ptr<OriginTrialsControllerDelegate> origin_trials_delegate_;
- 
-   std::optional<url::Origin> top_frame_origin_;
- 
---- a/content/browser/origin_trials/critical_origin_trials_throttle.cc
-+++ b/content/browser/origin_trials/critical_origin_trials_throttle.cc
-@@ -33,7 +33,18 @@
-     OriginTrialsControllerDelegate& origin_trials_delegate,
-     std::optional<url::Origin> top_frame_origin,
-     std::optional<ukm::SourceId> source_id)
--    : origin_trials_delegate_(origin_trials_delegate),
-+    : CriticalOriginTrialsThrottle(
-+          std::shared_ptr<OriginTrialsControllerDelegate>(
-+              &origin_trials_delegate,
-+              [](OriginTrialsControllerDelegate*) {}),
-+          std::move(top_frame_origin),
-+          source_id) {}
-+
-+CriticalOriginTrialsThrottle::CriticalOriginTrialsThrottle(
-+    std::shared_ptr<OriginTrialsControllerDelegate> origin_trials_delegate,
-+    std::optional<url::Origin> top_frame_origin,
-+    std::optional<ukm::SourceId> source_id)
-+    : origin_trials_delegate_(std::move(origin_trials_delegate)),
-       top_frame_origin_(std::move(top_frame_origin)),
-       source_id_(source_id) {}
- 
-@@ -45,7 +56,8 @@
-   // Right now, Persistent Origin Trials are only supported on navigation
-   // requests. Until support is implemented for other request types, we need to
-   // only intercept navigation requests.
--  is_navigation_request_ = IsNavigationRequest(*request);
-+  is_navigation_request_ = origin_trials_delegate_->IsStateAdmissionOpen() &&
-+                           IsNavigationRequest(*request);
- 
-   if (is_navigation_request_)
-     SetPreRequestFields(request->url);
-@@ -55,9 +67,10 @@
-     const GURL& response_url,
-     const network::mojom::URLResponseHead& response_head,
-     RestartWithURLReset* restart_with_url_reset) {
--  if (is_navigation_request_) {
-+  if (is_navigation_request_ &&
-+      origin_trials_delegate_->IsStateAdmissionOpen()) {
-     // TODO(crbug.com/571118321): CHECK-exclusion: Convert to a CHECK once
-     // we are confident it won't be triggered.
-     DCHECK_EQ(response_url, request_url_);
-     MaybeRestartWithTrials(response_head, restart_with_url_reset);
-   }
-@@ -65,7 +78,8 @@
-     const net::RedirectInfo& redirect_info,
-     const network::mojom::URLResponseHead& response_head,
-     RestartWithURLReset* restart_with_url_reset) {
--  if (is_navigation_request_) {
-+  if (is_navigation_request_ &&
-+      origin_trials_delegate_->IsStateAdmissionOpen()) {
-     MaybeRestartWithTrials(response_head, restart_with_url_reset);
-     // Update the stored information for the new request
-     SetPreRequestFields(redirect_info.new_url);
-@@ -75,6 +89,10 @@
- void CriticalOriginTrialsThrottle::MaybeRestartWithTrials(
-     const network::mojom::URLResponseHead& response_head,
-     RestartWithURLReset* restart_with_url_reset) {
-+  if (!origin_trials_delegate_->IsStateAdmissionOpen()) {
-+    original_persisted_trials_.clear();
-+    return;
++  // Capture the original browser-owned state before any persistence/query.
++  // Ordinary embedders retain their existing BrowserContext-lifetime delegate.
++  virtual std::shared_ptr<OriginTrialsControllerDelegate> GetForStateOwner(
++      std::optional<base::WeakPtr<base::SupportsUserData>> owner) {
++    return std::shared_ptr<OriginTrialsControllerDelegate>(
++        this, [](OriginTrialsControllerDelegate*) {});
 +  }
-   if (!response_head.headers)
-     return;
- 
++  virtual bool IsStateAdmissionOpen() const { return true; }
++
+   // Observers.
+   virtual void AddObserver(Observer* observer) {}
+   virtual void RemoveObserver(Observer* observer) {}
 --- a/third_party/blink/renderer/build/scripts/templates/runtime_feature_state_read_context.h.tmpl
 +++ b/third_party/blink/renderer/build/scripts/templates/runtime_feature_state_read_context.h.tmpl
 @@ -6,6 +6,7 @@
@@ -638,7 +636,7 @@
  #include "base/containers/flat_map.h"
  #include "base/containers/span.h"
  #include "base/notreached.h"
-@@ -130,12 +131,41 @@
+@@ -130,14 +131,43 @@ class BLINK_COMMON_EXPORT RuntimeFeatureStateReadContext {
      // Feature values sent from the renderer process take precedence over state
      // held currently in the browser process, so insert_or_assign is used.
      for (auto const& feature : modified_features) {
@@ -659,8 +657,8 @@
        possible_third_party_feature_overrides_.insert_or_assign(feature.first,
                                                                 feature.second);
      }
-+  }
-+
+   }
+ 
 +  base::flat_map<blink::mojom::RuntimeFeature, std::optional<bool>> prior_trial_features_;
 +  base::flat_map<blink::mojom::RuntimeFeature, std::optional<std::vector<std::string>>> prior_trial_tokens_;
 +
@@ -677,6 +675,8 @@
 +    }
 +    prior_trial_features_.clear();
 +    prior_trial_tokens_.clear();
-   }
- 
++  }
++
    // RuntimeFeatureStateDocumentData should be able to update the origin used
+   // for token validation upon its construction.
+   friend class ::content::RuntimeFeatureStateDocumentData;

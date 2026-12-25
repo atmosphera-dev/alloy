@@ -40,6 +40,21 @@ inline constexpr int64_t kEchoEnd = 432000;        // 9 s
 inline constexpr int64_t kEchoEvent = kEchoNearStart;
 // The microphone keeps going (silence) until the page stops reading.
 inline constexpr int64_t kEchoWriteEnd = 528000;  // 11 s
+// Whether the timeline is written. The reference outlives an ended stream and
+// always runs to the end. Without one the microphone counts: the page's stop
+// ends its stream at once, which may only cut the silence after the signals.
+constexpr bool EchoTimelineWritten(bool reference, bool streaming,
+                                   int64_t samples) {
+  return samples >= kEchoWriteEnd ||
+         (!reference && !streaming && samples >= kEchoEnd);
+}
+static_assert(EchoTimelineWritten(true, false, kEchoWriteEnd));
+static_assert(EchoTimelineWritten(false, true, kEchoWriteEnd));
+static_assert(EchoTimelineWritten(false, false, kEchoEnd));
+static_assert(!EchoTimelineWritten(false, false, kEchoEnd - 1));
+static_assert(!EchoTimelineWritten(false, true, kEchoWriteEnd - 1));
+static_assert(!EchoTimelineWritten(true, false, kEchoWriteEnd - 1));
+
 // The reference is written this far ahead of when it is heard.
 inline constexpr uint64_t kEchoReferenceLeadUs = 30000;
 
@@ -258,10 +273,10 @@ class EchoCapture final : public AlloyCaptureProvider {
         ++(after_event_ ? after_[result] : before_[result]);
         ++ref_next_;
       }
-      // Done once the timeline is written (the reference outlives an ended
-      // stream).
       if (t0_ && !reported_ &&
-          (reference_ ? ref_next_ : mic_next_) * kPacketFrames >= kEchoWriteEnd) {
+          EchoTimelineWritten(
+              !!reference_, !!stream_,
+              (reference_ ? ref_next_ : mic_next_) * kPacketFrames)) {
         reported_ = true;
         Report();
       }

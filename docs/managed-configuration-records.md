@@ -54,6 +54,16 @@ generation. Configuration policy is external input; deletion does not rewrite
 that input, and it may reassert only under the embedder's agreed fresh-admission
 contract.
 
+## Differences from Chromium
+
+Chromium repeats a failed download on a timer, when a page reads the
+configuration and when the network connection changes. Alloy does none of these:
+a download starts only when the policy changes, a page first watches the origin
+or a fresh admission is refreshed. Reading the whole configuration, which
+Chromium's policy page uses, returns stored data only. Observers of every origin
+are also told when an origin's record is deleted, so a copy they hold does not
+outlive it.
+
 ## Verification scope
 
 `ManagedOriginDatabaseTest` covers the 123/124-byte boundary, near-maximum valid

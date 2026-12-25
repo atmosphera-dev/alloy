@@ -1,0 +1,47 @@
+diff --git a/content/browser/service_worker/service_worker_registry.cc b/content/browser/service_worker/service_worker_registry.cc
+--- a/content/browser/service_worker/service_worker_registry.cc
++++ b/content/browser/service_worker/service_worker_registry.cc
+@@ -49,12 +49,6 @@ namespace content {
+ 
+ namespace {
+ 
+-BASE_FEATURE(kServiceWorkerBackgroundUpdateForServiceWorkerScopeCache,
+-             base::FEATURE_ENABLED_BY_DEFAULT);
+-
+-BASE_FEATURE(kServiceWorkerBackgroundUpdateForFindRegistrationForClientUrl,
+-             base::FEATURE_ENABLED_BY_DEFAULT);
+-
+ BASE_FEATURE(kReduceCallingServiceWorkerRegisteredStorageKeysOnStartup,
+              base::FEATURE_ENABLED_BY_DEFAULT);
+ 
+@@ -223,10 +217,11 @@ ServiceWorkerRegistry::ServiceWorkerRegistry(
+                                  StorageSharedBuffer>(
+           base::FeatureList::IsEnabled(
+               features::kServiceWorkerBackgroundUpdateForRegisteredStorageKeys),
+-          base::FeatureList::IsEnabled(
+-              kServiceWorkerBackgroundUpdateForServiceWorkerScopeCache),
+-          base::FeatureList::IsEnabled(
+-              kServiceWorkerBackgroundUpdateForFindRegistrationForClientUrl))),
++          // Never keep scopes or lookup results for later: they hold visited
++          // URLs until the same URL is opened again, also after the site's
++          // record is deleted.
++          /*enable_registration_scopes=*/false,
++          /*enable_find_registration_result=*/false)),
+       quota_manager_proxy_(quota_manager_proxy),
+       special_storage_policy_(special_storage_policy),
+       registration_scope_cache_(kServiceWorkerScopeCacheLimitSize),
+diff --git a/content/browser/service_worker/service_worker_registry.h b/content/browser/service_worker/service_worker_registry.h
+--- a/content/browser/service_worker/service_worker_registry.h
++++ b/content/browser/service_worker/service_worker_registry.h
+@@ -324,6 +324,11 @@ class CONTENT_EXPORT ServiceWorkerRegistry {
+   // This method sends an IPC message without using the queuing mechanism.
+   void DisableStorageForTesting(base::OnceClosure callback);
+ 
++  storage::ServiceWorkerStorage::StorageSharedBuffer&
++  storage_shared_buffer_for_testing() {
++    return storage_shared_buffer();
++  }
++
+  private:
+   friend class ServiceWorkerRegistryTest;
+   FRIEND_TEST_ALL_PREFIXES(ServiceWorkerRegistryTest, StoragePolicyChange);

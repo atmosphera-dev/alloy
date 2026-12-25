@@ -1,7 +1,7 @@
 --- a/chrome/browser/ssl/BUILD.gn
 +++ b/chrome/browser/ssl/BUILD.gn
-@@ -120,6 +120,8 @@
-   ]
+@@ -115,6 +115,8 @@ source_set("impl") {
+   public_deps = [ ":ssl" ]
  
    deps = [
 +    "//brave/alloy/site_records:document_settings",
@@ -30,7 +30,7 @@
  #include "content/public/browser/web_contents.h"
  #include "ui/base/class_property.h"
  #include "ui/base/interaction/element_identifier.h"
-@@ -185,6 +188,11 @@
+@@ -185,6 +188,11 @@ void AskBeforeHttpDialogController::ShowDialog(
      const GURL& request_url,
      ukm::SourceId navigation_source_id,
      security_interstitials::https_only_mode::FallbackReason fallback_reason) {
@@ -42,7 +42,7 @@
    if (!web_contents) {
      return;
    }
-@@ -558,6 +566,10 @@
+@@ -558,6 +566,10 @@ void AskBeforeHttpDialogController::OnContinueButtonClicked(
    }
    Profile* profile =
        Profile::FromBrowserContext(web_contents_ptr->GetBrowserContext());
@@ -53,7 +53,7 @@
    StatefulSSLHostStateDelegate* state =
        static_cast<StatefulSSLHostStateDelegate*>(
            profile->GetSSLHostStateDelegate());
-@@ -571,6 +583,8 @@
+@@ -571,6 +583,8 @@ void AskBeforeHttpDialogController::OnContinueButtonClicked(
          request_url.GetHost(),
          web_contents_ptr->GetPrimaryMainFrame()->GetStoragePartition());
    }
@@ -72,7 +72,7 @@
  #include "build/build_config.h"
  #include "components/security_interstitials/core/https_only_mode_metrics.h"
  #include "components/security_interstitials/core/metrics_helper.h"
-@@ -110,6 +111,7 @@
+@@ -110,6 +111,7 @@ class AskBeforeHttpDialogController : public content::WebContentsObserver {
    ui::ScopedUnownedUserData<AskBeforeHttpDialogController>
        scoped_unowned_user_data_;
  
@@ -94,7 +94,7 @@
  #include "content/public/browser/navigation_handle.h"
  #include "content/public/browser/web_contents.h"
  #include "url/gurl.h"
-@@ -43,8 +45,8 @@
+@@ -43,8 +45,8 @@ bool ShouldIgnoreSslInterstitialBecauseNavigationDefaultedToHttps(
      return false;
    }
    StatefulSSLHostStateDelegate* state =
@@ -125,7 +125,7 @@
  #include "content/public/browser/web_contents.h"
  
  // static
-@@ -39,7 +42,14 @@
+@@ -39,7 +42,14 @@ HttpsOnlyModeControllerClient::HttpsOnlyModeControllerClient(
            chrome::ChromeUINewTabURLAsGURL(),
            std::move(settings_page_helper)),
        web_contents_(web_contents),
@@ -141,7 +141,7 @@
  
  HttpsOnlyModeControllerClient::~HttpsOnlyModeControllerClient() = default;
  
-@@ -51,6 +61,10 @@
+@@ -51,6 +61,10 @@ void HttpsOnlyModeControllerClient::Proceed() {
    // LINT.IfChange(HttpsFirstModeProceedLogic)
    Profile* profile =
        Profile::FromBrowserContext(web_contents_->GetBrowserContext());
@@ -152,7 +152,7 @@
    StatefulSSLHostStateDelegate* state =
        static_cast<StatefulSSLHostStateDelegate*>(
            profile->GetSSLHostStateDelegate());
-@@ -64,6 +78,8 @@
+@@ -64,6 +78,8 @@ void HttpsOnlyModeControllerClient::Proceed() {
          request_url_.GetHost(),
          web_contents_->GetPrimaryMainFrame()->GetStoragePartition());
    }
@@ -172,7 +172,7 @@
  #include "components/security_interstitials/content/security_interstitial_controller_client.h"
  
  namespace content {
-@@ -40,6 +42,7 @@
+@@ -40,6 +42,7 @@ class HttpsOnlyModeControllerClient
   private:
    raw_ptr<content::WebContents> web_contents_;
    const GURL request_url_;
@@ -283,7 +283,7 @@
    if (base::FeatureList::IsEnabled(
            security_interstitials::features::kHttpsFirstDialogUi)) {
      // Close the Ask-before-HTTP dialog if a new navigation begins in the
-@@ -71,7 +151,7 @@
+@@ -71,7 +152,7 @@ void HttpsOnlyModeTabHelper::DidFinishNavigation(
    // dialog UI.
    if (base::FeatureList::IsEnabled(
            security_interstitials::features::kHttpsFirstDialogUi) &&
@@ -292,7 +292,7 @@
        !navigation_handle->GetURL().SchemeIsCryptographic()) {
      auto* tab = tabs::TabInterface::MaybeGetFromContents(
          navigation_handle->GetWebContents());
-@@ -98,6 +178,20 @@
+@@ -98,6 +179,20 @@ void HttpsOnlyModeTabHelper::DidFinishNavigation(
  HttpsOnlyModeTabHelper::HttpsOnlyModeTabHelper(
      content::WebContents* web_contents)
      : WebContentsObserver(web_contents),
@@ -330,7 +330,7 @@
  #include "content/public/browser/web_contents_observer.h"
  #include "content/public/browser/web_contents_user_data.h"
  
-@@ -32,34 +37,60 @@
+@@ -32,34 +37,60 @@ class HttpsOnlyModeTabHelper
    void DidFinishNavigation(
        content::NavigationHandle* navigation_handle) override;
  
@@ -344,36 +344,36 @@
 +    if (auto* state = GetState()) {
 +      state->is_navigation_upgraded_ = upgraded;
 +    }
-   }
--  bool is_navigation_upgraded() const { return is_navigation_upgraded_; }
++  }
 +  bool is_navigation_upgraded() const {
 +    auto* state = GetState();
 +    return state ? state->is_navigation_upgraded_ : false;
-+  }
+   }
+-  bool is_navigation_upgraded() const { return is_navigation_upgraded_; }
  
    void set_is_navigation_fallback(bool fallback) {
 -    is_navigation_fallback_ = fallback;
 +    if (auto* state = GetState()) {
 +      state->is_navigation_fallback_ = fallback;
 +    }
-   }
--  bool is_navigation_fallback() const { return is_navigation_fallback_; }
++  }
 +  bool is_navigation_fallback() const {
 +    auto* state = GetState();
 +    return state ? state->is_navigation_fallback_ : false;
-+  }
+   }
+-  bool is_navigation_fallback() const { return is_navigation_fallback_; }
  
    void set_fallback_url(const GURL& fallback_url) {
 -    fallback_url_ = fallback_url;
 +    if (auto* state = GetState()) {
 +      state->fallback_url_ = fallback_url;
 +    }
-   }
--  GURL fallback_url() const { return fallback_url_; }
++  }
 +  GURL fallback_url() const {
 +    auto* state = GetState();
 +    return state ? state->fallback_url_ : GURL();
-+  }
+   }
+-  GURL fallback_url() const { return fallback_url_; }
  
    bool has_failed_upgrade(const GURL& url) const {
 -    return failed_upgrade_urls_.contains(url);
@@ -401,7 +401,7 @@
        return it->second;
      }
      return security_interstitials::https_only_mode::FallbackReason::kNone;
-@@ -67,69 +98,94 @@
+@@ -67,69 +98,94 @@ class HttpsOnlyModeTabHelper
  
    void set_fallback_reason(
        security_interstitials::https_only_mode::FallbackReason reason) {
@@ -424,12 +424,12 @@
 +    if (auto* state = GetState()) {
 +      state->is_exempt_error_ = is_exempt_error;
 +    }
-   }
--  bool is_exempt_error() const { return is_exempt_error_; }
++  }
 +  bool is_exempt_error() const {
 +    auto* state = GetState();
 +    return state ? state->is_exempt_error_ : false;
-+  }
+   }
+-  bool is_exempt_error() const { return is_exempt_error_; }
  
    void set_is_typed_schemeless_upgrade(bool is_typed_schemeless_upgrade) {
 -    is_typed_schemeless_upgrade_ = is_typed_schemeless_upgrade;
@@ -454,26 +454,13 @@
 -  // Throttle has a NavigationHandle (and thus the Navigation ID) but the
 -  // Interceptor has the NavigationEntry's ID which does not match.
 -  bool is_navigation_upgraded_ = false;
-+  struct NativeNavigationState final : public base::SupportsUserData::Data {
-+    // TODO(crbug.com/40771668): Track upgrade status per-navigation rather than
-+    // per-WebContents, in case multiple navigations occur in the WebContents
-+    // and the metadata is not cleared. This may be tricky however as the
-+    // Interceptor and the Throttle have slightly different views of the
-+    // navigation -- the Throttle has a NavigationHandle (and thus the
-+    // Navigation ID) but the Interceptor has the NavigationEntry's ID which
-+    // does not match.
-+    bool is_navigation_upgraded_ = false;
- 
+-
 -  // Set to true if the current navigation is a fallback to HTTP.
 -  bool is_navigation_fallback_ = false;
-+    // Set to true if the current navigation is a fallback to HTTP.
-+    bool is_navigation_fallback_ = false;
- 
+-
 -  // HTTP URL that the current navigation should fall back to on failure.
 -  GURL fallback_url_;
-+    // HTTP URL that the current navigation should fall back to on failure.
-+    GURL fallback_url_;
- 
+-
 -  // Holds the set of URLs that have failed to be upgraded to HTTPS in this
 -  // WebContents. This is used to immediately show the HTTP interstitial without
 -  // re-trying to upgrade the navigation -- currently this is only applied to
@@ -486,6 +473,36 @@
 -  // hostnames will also be on the HTTP allowlist, bypassing upgrade attempts.
 -  std::map<GURL, security_interstitials::https_only_mode::FallbackReason>
 -      failed_upgrade_urls_;
+-
+-  security_interstitials::https_only_mode::FallbackReason fallback_reason_ =
+-      security_interstitials::https_only_mode::FallbackReason::kNone;
+-
+-  // Set to true if the current navigation resulted in a net error that is
+-  // indicative of potentially-transient network conditions (such as a hostname
+-  // resolution failure, the network being disconnected, or an address being
+-  // unreachable) which don't signal that the server doesn't support HTTPS. This
+-  // is used to track whether to maintain upgrade state across reloads (such as
+-  // the automatic net error reload) and continue the upgrade attempt
+-  // post-reload.
+-  bool is_exempt_error_ = false;
+-
+-  bool is_typed_schemeless_upgrade_ = false;
++  struct NativeNavigationState final : public base::SupportsUserData::Data {
++    // TODO(crbug.com/40771668): Track upgrade status per-navigation rather than
++    // per-WebContents, in case multiple navigations occur in the WebContents
++    // and the metadata is not cleared. This may be tricky however as the
++    // Interceptor and the Throttle have slightly different views of the
++    // navigation -- the Throttle has a NavigationHandle (and thus the
++    // Navigation ID) but the Interceptor has the NavigationEntry's ID which
++    // does not match.
++    bool is_navigation_upgraded_ = false;
++
++    // Set to true if the current navigation is a fallback to HTTP.
++    bool is_navigation_fallback_ = false;
++
++    // HTTP URL that the current navigation should fall back to on failure.
++    GURL fallback_url_;
++
 +    // Holds the set of URLs that have failed to be upgraded to HTTPS in this
 +    // WebContents. This is used to immediately show the HTTP interstitial
 +    // without re-trying to upgrade the navigation -- currently this is only
@@ -498,20 +515,10 @@
 +    // hostnames will also be on the HTTP allowlist, bypassing upgrade attempts.
 +    std::map<GURL, security_interstitials::https_only_mode::FallbackReason>
 +        failed_upgrade_urls_;
- 
--  security_interstitials::https_only_mode::FallbackReason fallback_reason_ =
--      security_interstitials::https_only_mode::FallbackReason::kNone;
++
 +    security_interstitials::https_only_mode::FallbackReason fallback_reason_ =
 +        security_interstitials::https_only_mode::FallbackReason::kNone;
- 
--  // Set to true if the current navigation resulted in a net error that is
--  // indicative of potentially-transient network conditions (such as a hostname
--  // resolution failure, the network being disconnected, or an address being
--  // unreachable) which don't signal that the server doesn't support HTTPS. This
--  // is used to track whether to maintain upgrade state across reloads (such as
--  // the automatic net error reload) and continue the upgrade attempt
--  // post-reload.
--  bool is_exempt_error_ = false;
++
 +    // Set to true if the current navigation resulted in a net error that is
 +    // indicative of potentially-transient network conditions (such as a
 +    // hostname resolution failure, the network being disconnected, or an
@@ -520,8 +527,7 @@
 +    // across reloads (such as the automatic net error reload) and continue the
 +    // upgrade attempt post-reload.
 +    bool is_exempt_error_ = false;
- 
--  bool is_typed_schemeless_upgrade_ = false;
++
 +    bool is_typed_schemeless_upgrade_ = false;
 +
 +    GURL approved_reload_url;
@@ -562,7 +568,7 @@
  #include "content/public/browser/navigation_controller.h"
  #include "content/public/browser/navigation_entry.h"
  #include "content/public/browser/storage_partition.h"
-@@ -209,6 +212,8 @@
+@@ -209,6 +212,8 @@ HttpsUpgradesInterceptor::HttpsUpgradesInterceptor(
      content::FrameTreeNodeId frame_tree_node_id,
      content::NavigationUIData* navigation_ui_data)
      : frame_tree_node_id_(frame_tree_node_id),
@@ -571,7 +577,7 @@
        navigation_ui_data_(navigation_ui_data) {}
  
  HttpsUpgradesInterceptor::~HttpsUpgradesInterceptor() = default;
-@@ -245,6 +250,13 @@
+@@ -245,6 +250,13 @@ void HttpsUpgradesInterceptor::MaybeCreateLoader(
      const network::ResourceRequest& tentative_resource_request,
      content::BrowserContext* browser_context,
      content::URLLoaderRequestInterceptor::LoaderCallback callback) {
@@ -585,7 +591,7 @@
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
  
    // Note: Redirects cause a restarted request with a new call to
-@@ -282,8 +294,7 @@
+@@ -282,8 +294,7 @@ void HttpsUpgradesInterceptor::MaybeCreateLoader(
    }
  
    StatefulSSLHostStateDelegate* state =
@@ -595,7 +601,7 @@
    auto* storage_partition =
        web_contents->GetPrimaryMainFrame()->GetStoragePartition();
  
-@@ -392,7 +403,13 @@
+@@ -392,7 +403,13 @@ void HttpsUpgradesInterceptor::MaybeCreateLoader(
        tentative_resource_request.method,
        tentative_resource_request.transition_type, std::move(callback));
    network::mojom::NetworkContext* network_context =
@@ -610,7 +616,7 @@
  
    CHECK(tentative_resource_request.trusted_params);
    network_context->IsHSTSActiveForHost(
-@@ -411,6 +428,17 @@
+@@ -411,6 +428,17 @@ void HttpsUpgradesInterceptor::MaybeCreateLoaderOnHstsQueryCompleted(
      int transition_type,
      content::URLLoaderRequestInterceptor::LoaderCallback callback,
      bool is_hsts_active_for_host) {
@@ -628,7 +634,7 @@
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
  
    // Reconstruct objects here instead of binding them as parameters to this
-@@ -527,8 +555,7 @@
+@@ -527,8 +555,7 @@ void HttpsUpgradesInterceptor::MaybeCreateLoaderOnHstsQueryCompleted(
    // TODO(crbug.com/40248833): Move this to a helper function `IsAllowlisted()`,
    // especially once this gets more complicated for HFM vs. Upgrades.
    StatefulSSLHostStateDelegate* state =
@@ -638,7 +644,7 @@
    // StatefulSSLHostStateDelegate can be null during tests.
    auto* storage_partition =
        web_contents->GetPrimaryMainFrame()->GetStoragePartition();
-@@ -698,6 +725,16 @@
+@@ -698,6 +725,16 @@ bool HttpsUpgradesInterceptor::MaybeCreateLoaderForResponse(
      mojo::ScopedDataPipeConsumerHandle* response_body,
      mojo::PendingReceiver<network::mojom::URLLoaderClient>* client_receiver,
      blink::ThrottlingURLLoader* url_loader) {
@@ -655,7 +661,7 @@
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
    // When an upgraded navigation fails, this method creates a loader to trigger
    // the fallback to HTTP.
-@@ -770,8 +807,7 @@
+@@ -770,8 +807,7 @@ bool HttpsUpgradesInterceptor::MaybeCreateLoaderForResponse(
    Profile* profile =
        Profile::FromBrowserContext(web_contents->GetBrowserContext());
    StatefulSSLHostStateDelegate* state =
@@ -675,7 +681,7 @@
  #include "chrome/browser/ssl/https_only_mode_tab_helper.h"
  #include "components/security_interstitials/core/https_only_mode_metrics.h"
  #include "content/public/browser/url_loader_request_interceptor.h"
-@@ -115,6 +116,7 @@
+@@ -115,6 +116,7 @@ class HttpsUpgradesInterceptor : public content::URLLoaderRequestInterceptor,
  
    // Used to access the WebContents for the navigation.
    content::FrameTreeNodeId frame_tree_node_id_;
@@ -702,7 +708,7 @@
  #include "content/public/browser/web_contents.h"
  #include "net/base/url_util.h"
  #include "url/gurl.h"
-@@ -88,8 +91,13 @@
+@@ -88,8 +91,13 @@ ComputeInterstitialState(content::WebContents* web_contents, const GURL& url) {
    }
  
    StatefulSSLHostStateDelegate* state =
@@ -784,12 +790,10 @@
  }
  
  }  // namespace
-@@ -26,6 +71,67 @@
- StatefulSSLHostStateDelegateFactory::GetForProfile(Profile* profile) {
-   return static_cast<StatefulSSLHostStateDelegate*>(
+@@ -28,6 +73,67 @@ StatefulSSLHostStateDelegateFactory::GetForProfile(Profile* profile) {
        GetInstance()->GetServiceForBrowserContext(profile, true));
-+}
-+
+ }
+ 
 +// static
 +StatefulSSLHostStateDelegate* StatefulSSLHostStateDelegateFactory::GetForOwner(
 +    Profile* profile,
@@ -849,9 +853,11 @@
 +            GetForProfile(profile)->RegisterDocumentInstance(instance);
 +          },
 +          profile, std::move(approved)));
- }
- 
++}
++
  // static
+ StatefulSSLHostStateDelegateFactory*
+ StatefulSSLHostStateDelegateFactory::GetInstance() {
 --- a/chrome/browser/ssl/stateful_ssl_host_state_delegate_factory.h
 +++ b/chrome/browser/ssl/stateful_ssl_host_state_delegate_factory.h
 @@ -5,11 +5,17 @@
@@ -872,7 +878,7 @@
  class Profile;
  
  // Singleton that associates all StatefulSSLHostStateDelegates with
-@@ -17,6 +23,12 @@
+@@ -17,6 +23,12 @@ class Profile;
  class StatefulSSLHostStateDelegateFactory : public ProfileKeyedServiceFactory {
   public:
    static StatefulSSLHostStateDelegate* GetForProfile(Profile* profile);
@@ -887,7 +893,7 @@
  
 --- a/chrome/browser/ui/page_info/chrome_page_info_delegate.cc
 +++ b/chrome/browser/ui/page_info/chrome_page_info_delegate.cc
-@@ -619,6 +619,14 @@
+@@ -631,6 +631,14 @@ ChromePageInfoDelegate::GetPermissionActionsHistory() {
  
  StatefulSSLHostStateDelegate*
  ChromePageInfoDelegate::GetStatefulSSLHostStateDelegate() {
@@ -904,7 +910,7 @@
  
 --- a/components/security_interstitials/content/stateful_ssl_host_state_delegate.cc
 +++ b/components/security_interstitials/content/stateful_ssl_host_state_delegate.cc
-@@ -86,7 +86,10 @@
+@@ -86,7 +86,10 @@ bool HostFilterToPatternFilter(
  
  StatefulSSLHostStateDelegate::StatefulSSLHostStateDelegate(
      content::BrowserContext* browser_context,
@@ -916,7 +922,7 @@
      : clock_(new base::DefaultClock()),
        browser_context_(browser_context),
        host_content_settings_map_(host_content_settings_map),
-@@ -95,7 +98,28 @@
+@@ -95,7 +98,28 @@ StatefulSSLHostStateDelegate::StatefulSSLHostStateDelegate(
            clock_.get(),
            base::Seconds(kHTTPSFirstModeBypassExpirationInSeconds)),
        https_only_mode_enforcelist_(host_content_settings_map_, clock_.get()),
@@ -946,7 +952,7 @@
  
  StatefulSSLHostStateDelegate::~StatefulSSLHostStateDelegate() = default;
  
-@@ -104,6 +128,10 @@
+@@ -104,6 +128,10 @@ void StatefulSSLHostStateDelegate::AllowCert(
      const net::X509Certificate& cert,
      net::Error error,
      content::StoragePartition* storage_partition) {
@@ -957,7 +963,7 @@
    if (!storage_partition ||
        storage_partition != browser_context_->GetDefaultStoragePartition()) {
      // Decisions for non-default storage partitions are stored in memory only;
-@@ -143,6 +171,16 @@
+@@ -143,6 +171,16 @@ void StatefulSSLHostStateDelegate::AllowCert(
  
  void StatefulSSLHostStateDelegate::Clear(
      base::RepeatingCallback<bool(const std::string&)> host_filter) {
@@ -974,7 +980,7 @@
    // Convert host matching to content settings pattern matching. Content
    // settings deletion is done synchronously on the UI thread, so we can use
    // |host_filter| by reference.
-@@ -172,6 +210,10 @@
+@@ -172,6 +210,10 @@ StatefulSSLHostStateDelegate::QueryPolicy(
      const net::X509Certificate& cert,
      net::Error error,
      content::StoragePartition* storage_partition) {
@@ -985,7 +991,7 @@
    if (!storage_partition ||
        storage_partition != browser_context_->GetDefaultStoragePartition()) {
      if (allowed_certs_for_non_default_storage_partitions_.find(host) ==
-@@ -217,6 +259,10 @@
+@@ -217,6 +259,10 @@ StatefulSSLHostStateDelegate::QueryPolicy(
  void StatefulSSLHostStateDelegate::HostRanInsecureContent(
      const std::string& host,
      InsecureContentType content_type) {
@@ -996,7 +1002,7 @@
    switch (content_type) {
      case MIXED_CONTENT:
        ran_mixed_content_hosts_.insert(host);
-@@ -230,6 +276,10 @@
+@@ -230,6 +276,10 @@ void StatefulSSLHostStateDelegate::HostRanInsecureContent(
  bool StatefulSSLHostStateDelegate::DidHostRunInsecureContent(
      const std::string& host,
      InsecureContentType content_type) {
@@ -1007,7 +1013,7 @@
    switch (content_type) {
      case MIXED_CONTENT:
        return ran_mixed_content_hosts_.contains(host);
-@@ -242,6 +292,10 @@
+@@ -242,6 +292,10 @@ bool StatefulSSLHostStateDelegate::DidHostRunInsecureContent(
  void StatefulSSLHostStateDelegate::AllowHttpForHost(
      const std::string& host,
      content::StoragePartition* storage_partition) {
@@ -1018,7 +1024,7 @@
    bool is_nondefault_storage =
        !storage_partition ||
        storage_partition != browser_context_->GetDefaultStoragePartition();
-@@ -251,6 +305,10 @@
+@@ -251,6 +305,10 @@ void StatefulSSLHostStateDelegate::AllowHttpForHost(
  bool StatefulSSLHostStateDelegate::IsHttpAllowedForHost(
      const std::string& host,
      content::StoragePartition* storage_partition) {
@@ -1029,7 +1035,7 @@
    bool is_nondefault_storage =
        !storage_partition ||
        storage_partition != browser_context_->GetDefaultStoragePartition();
-@@ -262,6 +320,10 @@
+@@ -262,6 +320,10 @@ void StatefulSSLHostStateDelegate::SetHttpsEnforcementForHost(
      const std::string& host,
      bool enforced,
      content::StoragePartition* storage_partition) {
@@ -1040,7 +1046,7 @@
    bool is_nondefault_storage =
        !storage_partition ||
        storage_partition != browser_context_->GetDefaultStoragePartition();
-@@ -275,6 +337,10 @@
+@@ -275,6 +337,10 @@ void StatefulSSLHostStateDelegate::SetHttpsEnforcementForHost(
  bool StatefulSSLHostStateDelegate::IsHttpsEnforcedForUrl(
      const GURL& url,
      content::StoragePartition* storage_partition) {
@@ -1051,7 +1057,7 @@
    bool is_nondefault_storage =
        !storage_partition ||
        storage_partition != browser_context_->GetDefaultStoragePartition();
-@@ -284,6 +350,10 @@
+@@ -284,6 +350,10 @@ bool StatefulSSLHostStateDelegate::IsHttpsEnforcedForUrl(
  
  std::set<GURL> StatefulSSLHostStateDelegate::GetHttpsEnforcedHosts(
      content::StoragePartition* storage_partition) const {
@@ -1062,7 +1068,7 @@
    bool is_nondefault_storage =
        !storage_partition ||
        storage_partition != browser_context_->GetDefaultStoragePartition();
-@@ -291,16 +361,46 @@
+@@ -291,16 +361,46 @@ std::set<GURL> StatefulSSLHostStateDelegate::GetHttpsEnforcedHosts(
  }
  
  void StatefulSSLHostStateDelegate::ClearHttpsOnlyModeAllowlist() {
@@ -1109,7 +1115,7 @@
    GURL url = GetSecureGURLForHost(host);
    host_content_settings_map_->SetWebsiteSettingDefaultScope(
        url, GURL(), ContentSettingsType::SSL_CERT_DECISIONS, base::Value());
-@@ -321,6 +421,10 @@
+@@ -321,6 +421,10 @@ bool StatefulSSLHostStateDelegate::HasAllowException(
  
  bool StatefulSSLHostStateDelegate::HasAllowExceptionForAnyHost(
      content::StoragePartition* storage_partition) {
@@ -1120,7 +1126,7 @@
    return HasCertAllowExceptionForAnyHost(storage_partition) ||
           IsHttpAllowedForAnyHost(storage_partition);
  }
-@@ -366,10 +470,24 @@
+@@ -366,10 +470,24 @@ bool StatefulSSLHostStateDelegate::IsHttpAllowedForAnyHost(
  // extreme caution as it can have a big, negative impact on network performance.
  void StatefulSSLHostStateDelegate::RevokeUserAllowExceptionsHard(
      const std::string& host) {
@@ -1147,7 +1153,7 @@
  }
  
  bool StatefulSSLHostStateDelegate::
-@@ -397,6 +515,10 @@
+@@ -397,6 +515,10 @@ void StatefulSSLHostStateDelegate::SetClockForTesting(
  bool StatefulSSLHostStateDelegate::HasCertAllowException(
      const std::string& host,
      content::StoragePartition* storage_partition) {
@@ -1164,16 +1170,15 @@
  #include <memory>
  #include <set>
  #include <string>
--
 +#include <vector>
-+
+ 
 +#include "base/functional/callback.h"
  #include "base/memory/raw_ptr.h"
 +#include "base/memory/weak_ptr.h"
  #include "components/keyed_service/core/keyed_service.h"
  #include "components/security_interstitials/core/https_only_mode_allowlist.h"
  #include "components/security_interstitials/core/https_only_mode_enforcelist.h"
-@@ -26,6 +29,10 @@
+@@ -26,6 +29,10 @@ class DictValue;
  class FilePath;
  }  //  namespace base
  
@@ -1184,7 +1189,7 @@
  namespace content {
  class BrowserContext;
  class StoragePartition;
-@@ -37,9 +44,19 @@
+@@ -37,9 +44,19 @@ class StoragePartition;
  class StatefulSSLHostStateDelegate : public content::SSLHostStateDelegate,
                                       public KeyedService {
   public:
@@ -1205,7 +1210,7 @@
  
    StatefulSSLHostStateDelegate(const StatefulSSLHostStateDelegate&) = delete;
    StatefulSSLHostStateDelegate& operator=(const StatefulSSLHostStateDelegate&) =
-@@ -180,6 +197,11 @@
+@@ -180,6 +197,11 @@ class StatefulSSLHostStateDelegate : public content::SSLHostStateDelegate,
    security_interstitials::HttpsOnlyModeEnforcelist https_only_mode_enforcelist_;
  
    bool https_first_balanced_mode_suppressed_for_testing;
@@ -1234,7 +1239,7 @@
  #include "net/base/net_errors.h"
  
  using net::SSLInfo;
-@@ -18,8 +25,13 @@
+@@ -18,8 +25,13 @@ SSLErrorHandler::SSLErrorHandler(WebContents* web_contents,
                                   const GURL& url,
                                   net::Error net_error,
                                   const net::SSLInfo& ssl_info,
@@ -1249,11 +1254,10 @@
        request_url_(url),
        is_primary_main_frame_request_(is_primary_main_frame_request),
        ssl_info_(ssl_info),
-@@ -30,6 +42,22 @@
- }
+@@ -31,6 +43,22 @@ SSLErrorHandler::SSLErrorHandler(WebContents* web_contents,
  
  SSLErrorHandler::~SSLErrorHandler() {}
-+
+ 
 +SSLHostStateDelegate* SSLErrorHandler::GetScopedStateDelegate() const {
 +  if (!owner_) {
 +    return nullptr;
@@ -1269,9 +1273,10 @@
 +  auto* root = context->GetSSLHostStateDelegate();
 +  return root ? root->ForAlloyStateOwner(state_owner) : nullptr;
 +}
- 
++
  void SSLErrorHandler::CancelRequest() {
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
+   if (delegate_)
 --- a/content/browser/ssl/ssl_error_handler.h
 +++ b/content/browser/ssl/ssl_error_handler.h
 @@ -6,6 +6,7 @@
@@ -1282,7 +1287,7 @@
  #include "base/memory/weak_ptr.h"
  #include "content/public/browser/browser_thread.h"
  #include "content/public/browser/global_request_id.h"
-@@ -20,6 +21,8 @@
+@@ -20,6 +21,8 @@ class URLRequest;
  namespace content {
  
  class WebContents;
@@ -1291,7 +1296,7 @@
  
  // SSLErrorHandler is the UI-thread class for handling SSL certificate
  // errors. Users of this class can call CancelRequest(),
-@@ -48,7 +51,8 @@
+@@ -48,7 +51,8 @@ class SSLErrorHandler {
                    const GURL& url,
                    net::Error net_error,
                    const net::SSLInfo& ssl_info,
@@ -1301,7 +1306,7 @@
  
    SSLErrorHandler(const SSLErrorHandler&) = delete;
    SSLErrorHandler& operator=(const SSLErrorHandler&) = delete;
-@@ -68,6 +72,8 @@
+@@ -68,6 +72,8 @@ class SSLErrorHandler {
    net::Error cert_error() const { return cert_error_; }
  
    bool fatal() const { return fatal_; }
@@ -1310,7 +1315,7 @@
  
    // Cancels the associated net::URLRequest.
    void CancelRequest();
-@@ -85,6 +91,8 @@
+@@ -85,6 +91,8 @@ class SSLErrorHandler {
  
   private:
    base::WeakPtr<Delegate> delegate_;
@@ -1337,7 +1342,7 @@
  #include "content/public/browser/browser_context.h"
  #include "content/public/browser/browser_task_traits.h"
  #include "content/public/browser/browser_thread.h"
-@@ -43,6 +45,14 @@
+@@ -43,6 +45,14 @@ namespace {
  
  const char kSSLManagerKeyName[] = "content_ssl_manager";
  
@@ -1352,7 +1357,7 @@
  // Used to log type of mixed content displayed/ran, matches histogram enum
  // (MixedContentType). DO NOT REORDER.
  enum class MixedContentType {
-@@ -60,6 +70,13 @@
+@@ -60,6 +70,13 @@ void OnAllowCertificate(SSLErrorHandler* handler,
                          bool record_decision,
                          CertificateRequestResultType decision) {
    CHECK(handler->ssl_info().is_valid(), base::NotFatalUntil::M160);
@@ -1366,7 +1371,7 @@
    switch (decision) {
      case CERTIFICATE_REQUEST_RESULT_TYPE_CONTINUE:
        // Note that we should not call SetMaxSecurityStyle here, because
-@@ -127,9 +144,9 @@
+@@ -127,9 +144,9 @@ void SSLManager::OnSSLCertificateError(
      frame_tree_node = navigation_or_document->GetFrameTreeNode();
    }
  
@@ -1379,7 +1384,7 @@
  
    if (!web_contents || !frame_tree_node) {
      // Check if the DevTools Browser target is set to ignore certificate errors.
-@@ -253,13 +270,16 @@
+@@ -253,13 +270,16 @@ void SSLManager::DidDisplayContentWithCertErrors() {
  }
  
  void SSLManager::DidRunMixedContent(const GURL& security_origin) {
@@ -1399,7 +1404,7 @@
    }
    // TODO(crbug.com/40223471): Ensure proper notify_changes is passed to
    // UpdateEntry.
-@@ -268,12 +288,15 @@
+@@ -268,12 +288,15 @@ void SSLManager::DidRunMixedContent(const GURL& security_origin) {
  }
  
  void SSLManager::DidRunContentWithCertErrors(const GURL& security_origin) {
@@ -1417,7 +1422,7 @@
          security_origin.GetHost(), SSLHostStateDelegate::CERT_ERRORS_CONTENT);
    }
    // TODO(crbug.com/40223471): Ensure proper notify_changes is passed to
-@@ -283,6 +306,14 @@
+@@ -283,6 +306,14 @@ void SSLManager::DidRunContentWithCertErrors(const GURL& security_origin) {
  }
  
  void SSLManager::OnCertError(std::unique_ptr<SSLErrorHandler> handler) {
@@ -1432,7 +1437,7 @@
    // First we check if we know the policy for this error.
    CHECK(handler->ssl_info().is_valid(), base::NotFatalUntil::M160);
  
-@@ -294,8 +325,8 @@
+@@ -294,8 +325,8 @@ void SSLManager::OnCertError(std::unique_ptr<SSLErrorHandler> handler) {
      // through even if there are certificate errors. Errors on localhost
      // are unlikely to indicate actual security problems.
      judgment = SSLHostStateDelegate::ALLOWED;
@@ -1443,7 +1448,7 @@
          handler->request_url().GetHost(), *handler->ssl_info().cert.get(),
          handler->cert_error(),
          controller_->frame_tree().GetMainFrame()->GetStoragePartition());
-@@ -314,16 +345,22 @@
+@@ -314,16 +345,22 @@ void SSLManager::OnCertError(std::unique_ptr<SSLErrorHandler> handler) {
  }
  
  bool SSLManager::HasAllowExceptionForAnyHost() {
@@ -1468,7 +1473,7 @@
    const std::string& scheme = final_response_url.scheme();
    const std::string& host = final_response_url.host();
  
-@@ -332,8 +369,8 @@
+@@ -332,8 +369,8 @@ void SSLManager::DidStartResourceResponse(
    }
    // If the scheme is https: or wss and the cert did not have any errors, revoke
    // any previous decisions that have occurred.
@@ -1479,7 +1484,7 @@
            host,
            controller_->frame_tree().GetMainFrame()->GetStoragePartition())) {
      return;
-@@ -343,7 +380,7 @@
+@@ -343,7 +380,7 @@ void SSLManager::DidStartResourceResponse(
    // clear out any exceptions that were made by the user for bad
    // certificates. This intentionally does not apply to cached resources
    // (see https://crbug.com/634553 for an explanation).
@@ -1488,7 +1493,7 @@
  }
  
  void SSLManager::OnCertErrorInternal(std::unique_ptr<SSLErrorHandler> handler) {
-@@ -376,6 +413,9 @@
+@@ -376,6 +413,9 @@ bool SSLManager::UpdateEntry(NavigationEntryImpl* entry,
                               int add_content_status_flags,
                               int remove_content_status_flags,
                               bool notify_changes) {
@@ -1498,7 +1503,7 @@
    // We don't always have a navigation entry to update, for example in the
    // case of the Web Inspector.
    if (!entry)
-@@ -386,7 +426,7 @@
+@@ -386,7 +426,7 @@ bool SSLManager::UpdateEntry(NavigationEntryImpl* entry,
    entry->GetSSL().content_status &= ~remove_content_status_flags;
    entry->GetSSL().content_status |= add_content_status_flags;
  
@@ -1507,7 +1512,7 @@
      const std::optional<url::Origin>& entry_origin =
          entry->root_node()->frame_entry->committed_origin();
      // In some cases (e.g., unreachable URLs), navigation entries might not have
-@@ -394,7 +434,7 @@
+@@ -394,7 +434,7 @@ bool SSLManager::UpdateEntry(NavigationEntryImpl* entry,
      // those cases.
      if (entry_origin.has_value()) {
        const std::string& host = entry_origin->host();
@@ -1516,7 +1521,7 @@
                host, SSLHostStateDelegate::MIXED_CONTENT)) {
          entry->GetSSL().content_status |= SSLStatus::RAN_INSECURE_CONTENT;
        }
-@@ -403,7 +443,7 @@
+@@ -403,7 +443,7 @@ bool SSLManager::UpdateEntry(NavigationEntryImpl* entry,
        // main page is HTTPS with a certificate.
        if (entry->GetURL().SchemeIsCryptographic() &&
            entry->GetSSL().certificate &&
@@ -1536,17 +1541,17 @@
  #include "net/base/net_errors.h"
  #include "net/cert/x509_certificate.h"
  
-@@ -43,6 +45,13 @@
-     // errors on an HTTPS page.
+@@ -44,6 +46,13 @@ class SSLHostStateDelegate {
      CERT_ERRORS_CONTENT,
    };
-+
+ 
 +  // Ordinary embedders retain their native context-wide delegate. Stateless
 +  // delegates resolve the engine's admitted navigation/document owner instead.
 +  virtual SSLHostStateDelegate* ForAlloyStateOwner(
 +      const base::WeakPtr<base::SupportsUserData>&) {
 +    return this;
 +  }
- 
++
    // Records that |cert| is permitted to be used for |host| in the future, for
    // a specified |error| type.
+   virtual void AllowCert(const std::string&,

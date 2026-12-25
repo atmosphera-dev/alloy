@@ -8,7 +8,8 @@ traffic and lets your application decide what sites can store, which filters
 to use and when to run a browser in a separate process group.
 
 **Alloy 0.1.0** is the first experimental release. It targets **Linux x64 only**
-and uses Chromium `156.0.8078.48`. Use this release to validate the
+and uses Chromium `156.0.8078.48`; the source in this repository uses Chromium
+`158.0.8127.108`. Use this release to validate the
 [`Alloy*` API](docs/experimental-api.md) before `1.0.0`; it may still change.
 
 ## Get started
@@ -41,7 +42,7 @@ Stop if the result is null or its contents differ from `CEF_API_HASH_PLATFORM`.
 `VERSION.json` records the SDK's Linux x64 experimental API hash:
 
 - Published 0.1.0 release: `9d46f6e01f966e6d39cff66ce2a643df3c95802e`
-- SDK built from this source: `d2b113aaeb29da7cdad45860a52695f5cb513be5`
+- SDK built from this source: `221145a1e922d076fb4ffd26c47845c91299fcf6`
 
 Keep `lib/` and `Resources/` in their original relative layout. See the
 [SDK guide](tools/sdk_linux/README.md) for executable placement, library

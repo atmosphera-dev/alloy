@@ -1,6 +1,6 @@
 --- a/chrome/browser/favicon/favicon_service_factory.cc
 +++ b/chrome/browser/favicon/favicon_service_factory.cc
-@@ -45,7 +45,8 @@
+@@ -45,7 +45,8 @@ favicon::FaviconService* FaviconServiceFactory::GetForProfile(
    if (alloy::site_records::RequestContextPolicy::IsStateless(*profile)) {
      return nullptr;
    }
@@ -10,7 +10,7 @@
      return static_cast<favicon::FaviconService*>(
          GetInstance()->GetServiceForBrowserContext(profile, true));
    } else if (sat == ServiceAccessType::EXPLICIT_ACCESS) {
-@@ -75,6 +76,7 @@
+@@ -76,6 +77,7 @@ FaviconServiceFactory::FaviconServiceFactory()
      : ProfileKeyedServiceFactory(
            "FaviconService",
            ProfileSelections::Builder()
@@ -20,16 +20,16 @@
                // Guest mode.
 --- a/chrome/browser/history/history_service_factory.cc
 +++ b/chrome/browser/history/history_service_factory.cc
-@@ -3,6 +3,8 @@
- // found in the LICENSE file.
+@@ -4,6 +4,8 @@
  
  #include "chrome/browser/history/history_service_factory.h"
-+
-+#include "brave/alloy/site_records/request_context_policy.h"
  
++#include "brave/alloy/site_records/request_context_policy.h"
++
  #include "chrome/browser/bookmarks/bookmark_model_factory.h"
  #include "chrome/browser/history/chrome_history_client.h"
-@@ -27,7 +29,10 @@
+ #include "chrome/browser/profiles/profile.h"
+@@ -27,7 +29,10 @@ std::unique_ptr<KeyedService> BuildHistoryService(
        std::make_unique<history::ContentVisitDelegate>(context),
        /*device_info_tracker=*/nullptr, /*local_device_info_provider=*/nullptr);
    history_service->Init(history::HistoryDatabaseParamsForPath(
@@ -41,7 +41,7 @@
    return history_service;
    }();
    built_service->InitHistoryRetentionPref(
-@@ -95,6 +100,7 @@
+@@ -95,6 +100,7 @@ HistoryServiceFactory::HistoryServiceFactory()
      : ProfileKeyedServiceFactory(
            "HistoryService",
            ProfileSelections::Builder()
@@ -51,16 +51,16 @@
                // Guest mode.
 --- a/chrome/browser/history/history_tab_helper.cc
 +++ b/chrome/browser/history/history_tab_helper.cc
-@@ -3,6 +3,8 @@
- // found in the LICENSE file.
+@@ -4,6 +4,8 @@
  
  #include "chrome/browser/history/history_tab_helper.h"
-+
-+#include "brave/alloy/site_records/request_context_policy.h"
  
++#include "brave/alloy/site_records/request_context_policy.h"
++
  #include <optional>
  #include <string>
-@@ -649,7 +651,12 @@
+ 
+@@ -653,7 +655,12 @@ history::HistoryService* HistoryTabHelper::GetHistoryService() {
    }
    Profile* profile =
        Profile::FromBrowserContext(web_contents()->GetBrowserContext());
@@ -76,7 +76,7 @@
  
 --- a/chrome/browser/media/webrtc/media_device_salt_service_factory.cc
 +++ b/chrome/browser/media/webrtc/media_device_salt_service_factory.cc
-@@ -25,6 +25,7 @@
+@@ -25,6 +25,7 @@ MediaDeviceSaltServiceFactory::MediaDeviceSaltServiceFactory()
      : ProfileKeyedServiceFactory(
            "MediaDeviceSaltServiceFactory",
            ProfileSelections::Builder()
@@ -86,7 +86,7 @@
                .WithGuest(ProfileSelection::kOriginalOnly)
 --- a/chrome/browser/origin_trials/origin_trials_factory.cc
 +++ b/chrome/browser/origin_trials/origin_trials_factory.cc
-@@ -36,6 +36,7 @@
+@@ -36,6 +36,7 @@ OriginTrialsFactory::OriginTrialsFactory()
      : ProfileKeyedServiceFactory(
            "OriginTrials",
            ProfileSelections::Builder()
@@ -96,7 +96,7 @@
                // future.
 --- a/chrome/browser/profiles/off_the_record_profile_impl.cc
 +++ b/chrome/browser/profiles/off_the_record_profile_impl.cc
-@@ -603,6 +603,19 @@
+@@ -619,6 +619,19 @@ OffTheRecordProfileImpl::GetReduceAcceptLanguageControllerDelegate() {
    return ReduceAcceptLanguageFactory::GetForProfile(this);
  }
  
@@ -118,7 +118,7 @@
    // Use the original profile's DB to seed the OTR VideoDecodePerfHistory. The
 --- a/chrome/browser/profiles/off_the_record_profile_impl.h
 +++ b/chrome/browser/profiles/off_the_record_profile_impl.h
-@@ -113,6 +113,8 @@
+@@ -113,6 +113,8 @@ class OffTheRecordProfileImpl : public Profile {
        override;
    content::ReduceAcceptLanguageControllerDelegate*
    GetReduceAcceptLanguageControllerDelegate() override;
@@ -129,25 +129,25 @@
    content::FileSystemAccessPermissionContext*
 --- a/chrome/browser/profiles/profile_selections.cc
 +++ b/chrome/browser/profiles/profile_selections.cc
-@@ -53,6 +53,14 @@
-   CHECK(selection == ProfileSelection::kNone ||
-         selection == ProfileSelection::kOwnInstance);
-   selections_->alloy_stateless_profile_selection_ = selection;
-+  return *this;
-+}
-+
+@@ -58,6 +58,14 @@ ProfileSelections::Builder& ProfileSelections::Builder::WithAlloyStateless(
+   return *this;
+ }
+ 
 +ProfileSelections::Builder& ProfileSelections::Builder::WithAlloyMemory(
 +    ProfileSelection selection) {
 +  CHECK(selection == ProfileSelection::kNone ||
 +        selection == ProfileSelection::kOwnInstance);
 +  selections_->alloy_memory_profile_selection_ = selection;
-   return *this;
- }
++  return *this;
++}
++
+ ProfileSelections::Builder& ProfileSelections::Builder::WithIsolatedMode(
+     ProfileSelection selection) {
+   CHECK(selection == ProfileSelection::kNone ||
+@@ -165,6 +173,12 @@ ProfileSelection ProfileSelections::GetProfileSelection(
+     return ProfileSelection::kNone;
+   }
  
-@@ -155,6 +163,12 @@
- 
- ProfileSelection ProfileSelections::GetProfileSelection(
-     Profile* profile) const {
 +  const auto* policy = alloy::site_records::RequestContextPolicy::Get(*profile);
 +  if (policy &&
 +      policy->storage_mode() == alloy::site_records::StorageMode::kMemory &&
@@ -159,7 +159,7 @@
        (alloy::site_records::RequestContextPolicy::IsStateless(*profile) ||
 --- a/chrome/browser/profiles/profile_selections.h
 +++ b/chrome/browser/profiles/profile_selections.h
-@@ -69,6 +69,9 @@
+@@ -69,6 +69,9 @@ class ProfileSelections {
      // Configuration/runtime factories may opt into a private native instance.
      // Retained stores keep their normal stateless rejection. Never redirects.
      Builder& WithAlloyStateless(ProfileSelection selection);
@@ -169,7 +169,7 @@
  
      // In Ash there are internal profiles that are not user profiles, such as a
      // the signin or the lockscreen profile.
-@@ -161,6 +164,8 @@
+@@ -161,6 +164,8 @@ class ProfileSelections {
    ProfileSelection guest_profile_selection_ = ProfileSelection::kNone;
    ProfileSelection system_profile_selection_ = ProfileSelection::kNone;
    ProfileSelection ash_internals_profile_selection_ = ProfileSelection::kNone;
@@ -178,53 +178,82 @@
    std::optional<ProfileSelection> alloy_stateless_profile_selection_ =
        std::nullopt;
    std::optional<ProfileSelection> isolated_mode_profile_selection_ =
---- a/chrome/browser/ui/tab_helpers.cc
-+++ b/chrome/browser/ui/tab_helpers.cc
-@@ -3,6 +3,8 @@
- // found in the LICENSE file.
- 
- #include "chrome/browser/ui/tab_helpers.h"
-+
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -549,6 +549,7 @@ if (!is_android) {
+       ":tab_strip",
+       ":tabs",
+       ":utils",
++      "//brave/alloy/site_records:capabilities",
+       "//chrome/app:command_ids",
+       "//chrome/app/vector_icons",
+       "//chrome/browser:browser_process",
+--- a/chrome/browser/ui/tabs/tab_features.cc
++++ b/chrome/browser/ui/tabs/tab_features.cc
+@@ -13,6 +13,7 @@
+ #include "base/no_destructor.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/time/default_tick_clock.h"
 +#include "brave/alloy/site_records/request_context_policy.h"
+ #include "cef/libcef/features/features.h"
+ #include "chrome/browser/actor/actor_keyed_service.h"
+ #include "chrome/browser/actor/actor_surface_tab_helper.h"
+@@ -400,6 +401,21 @@ std::optional<int64_t> GetPageContentAnnotationsTabId(
+   return std::nullopt;
+ }
  
- #include <cstdint>
- #include <memory>
-@@ -370,11 +372,19 @@
-   FindBarState::ConfigureWebContents(web_contents);
-   history::WebContentsTopSitesObserver::CreateForWebContents(
-       web_contents, TopSitesFactory::GetForProfile(profile).get());
-+  const auto* history_policy =
++// Records history for regular profiles and for private ones whose storage policy
++// allows history in memory.
++void MaybeCreateHistoryTabHelper(Profile* profile,
++                                 content::WebContents* contents) {
++  const auto* policy =
 +      alloy::site_records::RequestContextPolicy::Get(*profile);
 +  if (!profile->IsOffTheRecord() ||
-+      (history_policy &&
-+       history_policy
-+           ->StorageCapability(alloy::site_records::StorePurpose::kHistory)
++      (policy &&
++       policy->StorageCapability(alloy::site_records::StorePurpose::kHistory)
 +           .Allows(alloy::site_records::StorePurpose::kHistory,
 +                   alloy::site_records::StorageAccess::kWriteMemory))) {
-+    HistoryTabHelper::GetOrCreateForWebContents(web_contents);
++    HistoryTabHelper::GetOrCreateForWebContents(contents);
 +  }
-   if (!profile->IsOffTheRecord()) {
--    auto* history_tab_helper =
--        HistoryTabHelper::GetOrCreateForWebContents(web_contents);
--    HistoryClustersTabHelper::CreateForWebContents(web_contents,
--                                                   history_tab_helper);
-+    HistoryClustersTabHelper::CreateForWebContents(
-+        web_contents, HistoryTabHelper::FromWebContents(web_contents));
-   }
-   HttpsOnlyModeTabHelper::CreateForWebContents(web_contents);
-   webapps::InstallableManager::CreateForWebContents(web_contents);
++}
++
+ }  // namespace
+ 
+ TabFeatures::TabFeatures() = default;
+@@ -461,9 +477,7 @@ void TabFeatures::Init(TabInterface& tab, Profile* profile) {
+ 
+   favicon::CreateContentFaviconDriverForWebContents(tab.GetContents());
+ 
+-  if (!profile->IsOffTheRecord()) {
+-    HistoryTabHelper::GetOrCreateForWebContents(tab.GetContents());
+-  }
++  MaybeCreateHistoryTabHelper(profile, tab.GetContents());
+ 
+   webapps::InstallableManager::CreateForWebContents(tab.GetContents());
+ 
+@@ -1546,9 +1560,7 @@ void TabFeatures::WillDiscardContents(tabs::TabInterface* tab,
+ 
+   favicon::CreateContentFaviconDriverForWebContents(new_contents);
+ 
+-  if (!profile->IsOffTheRecord()) {
+-    HistoryTabHelper::GetOrCreateForWebContents(new_contents);
+-  }
++  MaybeCreateHistoryTabHelper(profile, new_contents);
+ 
+   webapps::InstallableManager::CreateForWebContents(new_contents);
+ 
 --- a/components/favicon/content/content_favicon_driver.cc
 +++ b/components/favicon/content/content_favicon_driver.cc
-@@ -3,6 +3,8 @@
- // found in the LICENSE file.
+@@ -4,6 +4,8 @@
  
  #include "components/favicon/content/content_favicon_driver.h"
-+
-+#include "brave/alloy/site_records/request_context_policy.h"
  
++#include "brave/alloy/site_records/request_context_policy.h"
++
  #include "base/functional/bind.h"
  #include "base/memory/ptr_util.h"
-@@ -133,6 +135,17 @@
+ #include "components/favicon/content/favicon_url_util.h"
+@@ -133,6 +135,17 @@ bool ContentFaviconDriver::IsOffTheRecord() {
    return web_contents()->GetBrowserContext()->IsOffTheRecord();
  }
  
@@ -242,7 +271,7 @@
  void ContentFaviconDriver::OnFaviconUpdated(
      const GURL& page_url,
      FaviconDriverObserver::NotificationIconType notification_icon_type,
-@@ -230,7 +243,7 @@
+@@ -236,7 +249,7 @@ void ContentFaviconDriver::DidStartNavigation(
      return;
  
    content::ReloadType reload_type = navigation_handle->GetReloadType();
@@ -253,7 +282,7 @@
    if (!navigation_handle->IsSameDocument()) {
 --- a/components/favicon/content/content_favicon_driver.h
 +++ b/components/favicon/content/content_favicon_driver.h
-@@ -83,6 +83,7 @@
+@@ -83,6 +83,7 @@ class ContentFaviconDriver
    void DownloadManifest(const GURL& url,
                          ManifestDownloadCallback callback) override;
    bool IsOffTheRecord() override;
@@ -263,7 +292,7 @@
                          const GURL& icon_url,
 --- a/components/favicon/core/favicon_database.cc
 +++ b/components/favicon/core/favicon_database.cc
-@@ -1039,7 +1039,9 @@
+@@ -1040,7 +1040,9 @@ sql::InitStatus FaviconDatabase::OpenDatabase(sql::Database* db,
    if (!db_.has_error_callback()) {
      db->set_error_callback(base::BindRepeating(&DatabaseErrorCallback, db));
    }
@@ -276,7 +305,7 @@
  sql::InitStatus FaviconDatabase::InitImpl(const base::FilePath& db_name) {
 --- a/components/favicon/core/favicon_handler.cc
 +++ b/components/favicon/core/favicon_handler.cc
-@@ -273,7 +273,7 @@
+@@ -273,7 +273,7 @@ void FaviconHandler::SetFavicon(const GURL& icon_url,
    // Associate the icon to all URLs in `page_urls_`, which contains page URLs
    // within the same site/document that have been considered to reliably share
    // the same icon candidates.
@@ -285,7 +314,7 @@
      service_->SetFavicons(page_urls_, icon_url, icon_type, image);
    }
  
-@@ -288,7 +288,7 @@
+@@ -288,7 +288,7 @@ void FaviconHandler::MaybeDeleteFaviconMappings() {
    // state to be checked at the very end.
    if (!error_other_than_404_found_ &&
        notification_icon_type_ != favicon_base::IconType::kInvalid) {
@@ -294,7 +323,7 @@
        service_->DeleteFaviconMappings(page_urls_, notification_icon_type_);
      }
  
-@@ -398,7 +398,7 @@
+@@ -398,7 +398,7 @@ void FaviconHandler::OnFaviconDataForManifestFromFaviconService(
    // UI, as there is no privacy downside in showing favicons fetched while the
    // user was browsing in non-incognito mode.
    bool has_expired_or_incomplete_result =
@@ -303,7 +332,7 @@
        HasExpiredOrIncompleteResult(preferred_icon_size(),
                                     favicon_bitmap_results);
  
-@@ -610,7 +610,7 @@
+@@ -610,7 +610,7 @@ void FaviconHandler::OnFaviconDataForInitialURLFromFaviconService(
    // UI, as there is no privacy downside in showing favicons fetched while the
    // user was browsing in non-incognito mode.
    initial_history_result_expired_or_incomplete_ =
@@ -312,7 +341,7 @@
        HasExpiredOrIncompleteResult(preferred_icon_size(),
                                     favicon_bitmap_results);
    redownload_icons_ = initial_history_result_expired_or_incomplete_ &&
-@@ -627,7 +627,7 @@
+@@ -627,7 +627,7 @@ void FaviconHandler::OnFaviconDataForInitialURLFromFaviconService(
      // - The favicon in the database is expired.
      // AND
      // - Redownloading the favicon fails with a non-404 error code.
@@ -321,7 +350,7 @@
        service_->CloneFaviconMappingsForPages(last_page_url_, icon_types_,
                                               page_urls_);
      }
-@@ -675,7 +675,7 @@
+@@ -675,7 +675,7 @@ void FaviconHandler::GetFaviconAndUpdateMappingsUnlessIncognito(
    // We don't know the favicon, but we may have previously downloaded the
    // favicon for another page that shares the same favicon. Ask for the
    // favicon given the favicon URL.
@@ -330,7 +359,7 @@
      service_->GetFavicon(icon_url, icon_type, preferred_icon_size(),
                           std::move(callback),
                           &cancelable_task_tracker_for_candidates_);
-@@ -699,7 +699,7 @@
+@@ -699,7 +699,7 @@ void FaviconHandler::OnFaviconData(
    // expired so websites don't know if a site was previously visited in regular
    // mode.
    bool has_expired_or_incomplete_result =
@@ -341,7 +370,7 @@
  
 --- a/components/favicon/core/favicon_handler.h
 +++ b/components/favicon/core/favicon_handler.h
-@@ -107,6 +107,10 @@
+@@ -107,6 +107,10 @@ class FaviconHandler {
      // Returns whether the user is operating in an off-the-record context.
      virtual bool IsOffTheRecord() = 0;
  
@@ -354,16 +383,16 @@
      // See its documentation for details.
 --- a/components/history/content/browser/content_visit_delegate.cc
 +++ b/components/history/content/browser/content_visit_delegate.cc
-@@ -3,6 +3,8 @@
- // found in the LICENSE file.
+@@ -4,6 +4,8 @@
  
  #include "components/history/content/browser/content_visit_delegate.h"
-+
-+#include "content/public/browser/browser_context.h"
  
++#include "content/public/browser/browser_context.h"
++
  #include <utility>
  
-@@ -140,7 +142,7 @@
+ #include "base/check.h"
+@@ -140,7 +142,7 @@ ContentVisitDelegate::ContentVisitDelegate(
              browser_context, this);
    } else {
      visitedlink_writer_ = std::make_unique<visitedlink::VisitedLinkWriter>(
@@ -374,7 +403,7 @@
  
 --- a/components/history/core/browser/history_backend.cc
 +++ b/components/history/core/browser/history_backend.cc
-@@ -128,6 +128,8 @@
+@@ -128,6 +128,8 @@ class HistoryPathsTracker {
    }
  
    void AddPath(const base::FilePath& file_path) {
@@ -383,7 +412,7 @@
      base::AutoLock auto_lock(lock_);
      paths_.insert(file_path);
    }
-@@ -446,7 +448,8 @@
+@@ -446,7 +448,8 @@ void HistoryBackend::InitWithCachedParams() {
  
    TRACE_EVENT0("browser", "HistoryBackend::Init");
  
@@ -393,7 +422,7 @@
        << "History directory does not exist. If you are in a test make sure "
           "that ~TestingProfile() has not been called or that the "
           "ScopedTempDirectory used outlives this task.";
-@@ -519,7 +522,8 @@
+@@ -519,7 +522,8 @@ void HistoryBackend::ClearCachedDataForContextID(ContextID context_id) {
  }
  
  base::FilePath HistoryBackend::GetFaviconsFileName() const {
@@ -403,7 +432,7 @@
  }
  
  SegmentID HistoryBackend::GetLastSegmentID(VisitID from_visit) {
-@@ -1310,7 +1314,9 @@
+@@ -1314,7 +1318,9 @@ void HistoryBackend::InitImpl(
    HistoryPathsTracker::GetInstance()->AddPath(history_dir_);
  #endif
  
@@ -414,7 +443,7 @@
    base::FilePath favicon_name = GetFaviconsFileName();
  
    // History database.
-@@ -4108,7 +4114,9 @@
+@@ -4119,7 +4125,9 @@ bool HistoryBackend::ClearAllFaviconHistory(
      // error opening it. In this case, we just try to blow it away to try to
      // fix the error if it exists. This may fail, in which case either the
      // file doesn't exist or there's no more we can do.
@@ -427,16 +456,15 @@
    if (!favicon_backend_->ClearAllExcept(kept_urls)) {
 --- a/components/history/core/browser/history_database.cc
 +++ b/components/history/core/browser/history_database.cc
-@@ -117,9 +117,10 @@
+@@ -117,9 +117,10 @@ bool HistoryDatabase::RazeDbIfTooOld() {
  }
  
  sql::InitStatus HistoryDatabase::Init(const base::FilePath& history_name) {
 -  const bool database_exists = base::PathExists(history_name);
--
--  if (!db_.Open(history_name))
 +  const bool database_exists =
 +      !history_name.empty() && base::PathExists(history_name);
-+
+ 
+-  if (!db_.Open(history_name))
 +  if (!(history_name.empty() ? db_.OpenInMemory() : db_.Open(history_name)))
      return LogInitFailure(InitStep::OPEN);
  

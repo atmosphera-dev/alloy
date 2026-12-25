@@ -106,6 +106,12 @@ Session OnClosed waits for stream completion after owned processes are reaped.
 An app that stalls its own callback may delay that final notification, not the
 forced process teardown. Release retained session/handler cycles explicitly.
 
+While a callback stalls, only the latest cursor and the latest IME bounds stay
+pending. A newer value replaces the pending one and takes its own place in the
+event order. The last value is always delivered, also after a resize or
+navigation, because the guest reports this state only when it changes. Every
+other callback keeps its order and is delivered individually.
+
 ## Current verification scope
 
 The CPU-only commit tests actual display-server-free headless Ozone output,

@@ -16,6 +16,7 @@ _implementation = [
   "stream/frame_info.h",
   "stream/frame_membership.h",
   "stream/lease.h", "stream/lease.cc", "stream/stream_client.h", "stream/stream_client.cc",
+  "stream/callback_queue.h",
   "stream/view.h", "stream/view.cc", "stream/shared_input.cc",
   "stream/click_sequence.h", "stream/native_key_dispatch.h",
   "stream/gpu_recovery.h", "stream/picture_pools.h",
@@ -324,6 +325,7 @@ test("alloy_guest_media_unittests") {
 source_set("stream_client_test_support") {
   testonly = true
   sources = [ "stream/input.cc", "stream/lease.cc", "stream/stream_client.cc",
+              "stream/callback_queue.h",
               "stream/stream_client_unittest.cc" ]
   deps = [ ":foundation", "media:gpu", "//cef:libcef", "//cef:cef_make_headers", "//testing/gtest" ]
   configs += [ "//cef:libcef_autogen_config", "//cef:libcef_includes_config" ]

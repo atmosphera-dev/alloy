@@ -43,7 +43,7 @@ void AdBlockFiltersProviderManager::ForceNotifyObserver(AdBlockFiltersProvider::
   if(AreAllProvidersInitialized(which))observer.OnChanged(which);
 }
 std::string AdBlockFiltersProviderManager::GetNameForDebugging(){return "AdBlockFiltersProviderManager";}
-const base::flat_set<AdBlockFiltersProvider*>& AdBlockFiltersProviderManager::GetProviders(bool which) const {
+const base::flat_set<raw_ptr<AdBlockFiltersProvider>>& AdBlockFiltersProviderManager::GetProviders(bool which) const {
   return which ? default_engine_filters_providers_ : additional_engine_filters_providers_;
 }
 void AdBlockFiltersProviderManager::OnChanged(bool which) {
@@ -58,7 +58,7 @@ bool AdBlockFiltersProviderManager::MaybeConsumeEngineStartupChangeNotification(
 }
 bool AdBlockFiltersProviderManager::AreAllProvidersInitialized(bool which) const {
   const auto& providers=GetProviders(which);if(providers.empty())return false;
-  for(auto* provider:providers)if(!provider->IsInitialized())return false;
+  for(AdBlockFiltersProvider* provider:providers)if(!provider->IsInitialized())return false;
   return true;
 }
 void AdBlockFiltersProviderManager::LoadFilterSet(Loaded){NOTREACHED();}
@@ -67,7 +67,7 @@ void AdBlockFiltersProviderManager::LoadFilterSetForEngine(bool which,Loaded don
   const auto& providers=GetProviders(which);
   pending_.emplace(id,Pending{which,std::move(done),{},providers.size()});
   if(providers.empty()){FinishLoad(id);return;}
-  for(auto* provider:providers)task_tracker_.PostTask(
+  for(AdBlockFiltersProvider* provider:providers)task_tracker_.PostTask(
       base::SequencedTaskRunner::GetCurrentDefault().get(),FROM_HERE,
       base::BindOnce(&AdBlockFiltersProvider::LoadFilterSet,provider->AsWeakPtr(),
           base::BindOnce(&AdBlockFiltersProviderManager::SourceLoaded,weak_factory_.GetWeakPtr(),id)));

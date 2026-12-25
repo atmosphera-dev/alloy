@@ -1,0 +1,26 @@
+diff --git a/libcef/common/chrome/chrome_main_delegate_cef.cc b/libcef/common/chrome/chrome_main_delegate_cef.cc
+--- a/libcef/common/chrome/chrome_main_delegate_cef.cc
++++ b/libcef/common/chrome/chrome_main_delegate_cef.cc
+@@ -193,6 +193,10 @@ std::optional<int> ChromeMainDelegateCef::BasicStartupComplete() {
+     environment->SetVar("__GL_SHADER_DISK_CACHE", "0");
+   }
+ 
++  // Brave's default switches come first, so that settings and the client's
++  // OnBeforeCommandLineProcessing can see, change and remove them.
++  BraveMainDelegate::AppendCommandLineOptions();
++
+   base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
+ 
+   const std::string& process_type =
+@@ -465,8 +469,9 @@ std::optional<int> ChromeMainDelegateCef::BasicStartupComplete() {
+   }
+ 
+   // Chromium's early startup checks must see settings and client modifications,
+-  // including do-not-de-elevate on Windows.
+-  auto result = BraveMainDelegate::BasicStartupComplete();
++  // including do-not-de-elevate on Windows. BraveMainDelegate's own version
++  // would add its default switches again, over the client's choices.
++  auto result = ChromeMainDelegate::BasicStartupComplete();
+   if (result.has_value()) {
+     return result;
+   }

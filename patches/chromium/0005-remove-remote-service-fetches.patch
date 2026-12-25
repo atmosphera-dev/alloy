@@ -1,167 +1,325 @@
---- a/components/variations/service/variations_service.cc
-+++ b/components/variations/service/variations_service.cc
-@@ -114,12 +114,6 @@
- // For the HTTP date headers, the resolution of the server time is 1 second.
- const uint32_t kServerTimeResolutionInSeconds = 1;
+--- a/chrome/browser/spellchecker/spellcheck_hunspell_dictionary.cc
++++ b/chrome/browser/spellchecker/spellcheck_hunspell_dictionary.cc
+@@ -15,7 +15,6 @@
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/location.h"
+-#include "base/no_destructor.h"
+ #include "base/notreached.h"
+ #include "base/observer_list.h"
+ #include "base/path_service.h"
+@@ -34,12 +33,6 @@
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/browser_thread.h"
+ #include "content/public/browser/render_process_host.h"
+-#include "content/public/browser/storage_partition.h"
+-#include "net/base/load_flags.h"
+-#include "net/traffic_annotation/network_traffic_annotation.h"
+-#include "services/network/public/cpp/resource_request.h"
+-#include "services/network/public/cpp/simple_url_loader.h"
+-#include "services/network/public/mojom/url_response_head.mojom.h"
+ #include "url/gurl.h"
  
--// Timeout for fetching the variations seed.
--const base::TimeDelta kVariationsSeedFetchTimeout = base::Seconds(60);
--
--// Whether the VariationsService should fetch the seed for testing.
--bool g_should_fetch_for_testing = false;
--
- // Returns a string that will be used for the value of the 'osname' URL param
- // to the variations server.
- std::string GetPlatformString() {
-@@ -273,22 +267,8 @@
- // Variations seed fetching is only enabled in official Chrome builds, if a URL
- // is specified on the command line, and for testing.
- bool IsFetchingEnabled() {
--#if BUILDFLAG(GOOGLE_CHROME_BRANDING)
--  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
--          switches::kDisableVariationsSeedFetch)) {
--    return false;
--  }
--#else
--  if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
--          switches::kVariationsServerURL) &&
--      !g_should_fetch_for_testing) {
--    DVLOG(1)
--        << "Not performing repeated fetching in unofficial build without --"
--        << switches::kVariationsServerURL << " specified.";
--    return false;
--  }
--#endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING)
--  return true;
-+  // Alloy ships no remote experiment seed. There is no runtime override.
-+  return false;
- }
+ #if !BUILDFLAG(IS_ANDROID)
+@@ -51,10 +44,7 @@ using content::BrowserThread;
  
- // Returns the already downloaded first run seed, and clear the seed from the
-@@ -702,23 +682,11 @@
- }
+ namespace {
  
- // static
--void VariationsService::EnableFetchForTesting() {
--  g_should_fetch_for_testing = true;
+-GURL& GetDownloadUrlForTesting() {
+-  static base::NoDestructor<GURL> download_url_for_testing;
+-  return *download_url_for_testing;
 -}
-+void VariationsService::EnableFetchForTesting() {}
++
  
- void VariationsService::DoActualFetch() {
-   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
--  // Normally, there shouldn't be a fetch in progress when this fires.
--  // However it's not impossible - for example if Chrome was paused (e.g. in a
--  // debugger or if the machine was suspended) and the previous request hasn't
--  // completed yet. In this case, don't start a new request and just let the
--  // previous one finish.
--  if (is_fetching_seed_) {
+ // Close the file.
+ void CloseDictionary(base::File file) {
+@@ -63,32 +53,7 @@ void CloseDictionary(base::File file) {
+   file.Close();
+ }
+ 
+-// Saves |data| to file at |path|. Returns true on successful save, otherwise
+-// returns false.
+-bool SaveDictionaryData(std::string data, const base::FilePath& path) {
+-  base::ScopedBlockingCall scoped_blocking_call(FROM_HERE,
+-                                                base::BlockingType::MAY_BLOCK);
+ 
+-  if (!base::WriteFile(path, data)) {
+-    bool success = false;
+-#if BUILDFLAG(IS_WIN)
+-    base::FilePath dict_dir;
+-    base::PathService::Get(chrome::DIR_USER_DATA, &dict_dir);
+-    base::FilePath fallback_file_path =
+-        dict_dir.Append(path.BaseName());
+-    if (base::WriteFile(fallback_file_path, data)) {
+-      success = true;
+-    }
+-#endif
+-
+-    if (!success) {
+-      base::DeleteFile(path);
+-      return false;
+-    }
+-  }
+-
+-  return true;
+-}
+ 
+ }  // namespace
+ 
+@@ -127,7 +92,6 @@ SpellcheckHunspellDictionary::SpellcheckHunspellDictionary(
+       language_(language),
+       platform_spellcheck_language_(platform_spellcheck_language),
+       use_browser_spellchecker_(false),
+-      browser_context_(browser_context),
+       spellcheck_service_(spellcheck_service),
+       download_status_(DOWNLOAD_NONE),
+       dictionary_file_(task_runner_.get()) {}
+@@ -165,12 +129,8 @@ void SpellcheckHunspellDictionary::Load() {
+ 
+ void SpellcheckHunspellDictionary::RetryDownloadDictionary(
+     content::BrowserContext* browser_context) {
+-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+-  if (dictionary_file_.file.IsValid()) {
+-    NOTREACHED();
+-  }
+-  browser_context_ = browser_context;
+-  DownloadDictionary(GetDictionaryURL());
++  // Retry only the installed release dictionary, never a remote download.
++  Load();
+ }
+ 
+ bool SpellcheckHunspellDictionary::IsReady() const {
+@@ -222,116 +182,8 @@ bool SpellcheckHunspellDictionary::IsDownloadFailure() {
+   return download_status_ == DOWNLOAD_FAILED;
+ }
+ 
+-void SpellcheckHunspellDictionary::OnSimpleLoaderComplete(
+-    std::optional<std::string> data) {
+-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+-
+-  bool is_success = simple_loader_->NetError() == net::OK;
+-  int response_code = -1;
+-  if (simple_loader_->ResponseInfo() && simple_loader_->ResponseInfo()->headers)
+-    response_code = simple_loader_->ResponseInfo()->headers->response_code();
+-
+-  if (!is_success || ((response_code / 100) != 2)) {
+-    // Initialize will not try to download the file a second time.
+-    InformListenersOfDownloadFailure();
 -    return;
 -  }
--  is_fetching_seed_ = true;
--  last_request_was_http_retry_ = false;
--  FetchSeedOverHTTPS();
-+  is_fetching_seed_ = false;
- }
- 
- void VariationsService::FetchSeedOverHTTPS() {
-@@ -750,70 +718,7 @@
- void VariationsService::DoFetchFromURL(const GURL& url,
-                                        std::string header_serial_number) {
-   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
--  DCHECK(IsFetchingEnabled());
--  DCHECK(!pending_seed_request_);
 -
--  CHECK(state_manager_);
--  safe_seed_manager_.RecordFetchStarted(state_manager_->startup_visibility());
+-  // We don't need the loader anymore.
+-  simple_loader_.reset();
+-
+-  // Basic sanity check on the dictionary. There's a small chance of 200 status
+-  // code for a body that represents some form of failure.
+-  if (!data || data->size() < 4 || data->compare(0, 4, "BDic") != 0) {
+-    InformListenersOfDownloadFailure();
+-    return;
+-  }
+-
+-#if !BUILDFLAG(IS_ANDROID)
+-  // To prevent corrupted dictionary data from causing a renderer crash, scan
+-  // the dictionary data and verify it is sane before save it to a file.
+-  if (!hunspell::BDict::Verify(base::as_byte_span(*data))) {
+-    // Let PostTaskAndReply caller send to InformListenersOfInitialization
+-    // through SaveDictionaryDataComplete().
+-    SaveDictionaryDataComplete(false);
+-    return;
+-  }
+-#endif
+-
+-  task_runner_->PostTaskAndReplyWithResult(
+-      FROM_HERE,
+-      base::BindOnce(&SaveDictionaryData, std::move(data).value(),
+-                     dictionary_file_.path),
+-      base::BindOnce(&SpellcheckHunspellDictionary::SaveDictionaryDataComplete,
+-                     weak_ptr_factory_.GetWeakPtr()));
+-}
+-
+ void SpellcheckHunspellDictionary::SetDownloadURLForTesting(const GURL url) {
+-  GetDownloadUrlForTesting() = url;
+-}
+-
+-GURL SpellcheckHunspellDictionary::GetDictionaryURL() {
+-  if (GetDownloadUrlForTesting() != GURL()) {
+-    return GetDownloadUrlForTesting();
+-  }
+-
+-  std::string bdict_file = dictionary_file_.path.BaseName().MaybeAsASCII();
+-  DCHECK(!bdict_file.empty());
+-
+-  static const char kDownloadServerUrl[] =
+-      "https://dict.brave.com/edgedl/chrome/dict/";
+-
+-  return GURL(std::string(kDownloadServerUrl) +
+-              base::ToLowerASCII(bdict_file));
+-}
+-
+-void SpellcheckHunspellDictionary::DownloadDictionary(GURL url) {
+-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+-  DCHECK(browser_context_);
+-
+-  download_status_ = DOWNLOAD_IN_PROGRESS;
+-  for (Observer& observer : observers_)
+-    observer.OnHunspellDictionaryDownloadBegin(language_);
 -
 -  net::NetworkTrafficAnnotationTag traffic_annotation =
--      net::DefineNetworkTrafficAnnotation("chrome_variations_service", R"(
+-      net::DefineNetworkTrafficAnnotation("spellcheck_hunspell_dictionary", R"(
 -        semantics {
--          sender: "Chrome Variations Service"
+-          sender: "Spellcheck Dictionary Downloader"
 -          description:
--            "Retrieves the list of Google Chrome's Variations from the server, "
--            "which will apply to the next Chrome session upon a restart."
--          trigger:
--            "Requests are made periodically while Google Chrome is running."
--          data: "The operating system name."
+-            "When user selects a new language for spell checking in Google "
+-            "Chrome, a new dictionary is downloaded for it."
+-          trigger: "User selects a new language for spell checking."
+-          data:
+-            "The spell checking language identifier. No user identifier is "
+-            "sent."
 -          destination: GOOGLE_OWNED_SERVICE
 -        }
 -        policy {
 -          cookies_allowed: NO
--          setting: "This feature cannot be disabled by settings."
+-          setting:
+-            "You can prevent downloading dictionaries by not selecting 'Use "
+-            "this language for spell checking.' in Chrome's settings under "
+-            "Lanugagues -> 'Language and input settings...'."
 -          policy_exception_justification:
--            "The ChromeVariations policy prevents Variations from applying, "
--            "but Google Chrome still downloads Variations from the server "
--            "periodically. This way, the downloaded Variations apply "
--            "immediately on restart if you unset the ChromeVariations policy."
+-            "Not implemented, considered not useful."
 -        })");
+-
 -  auto resource_request = std::make_unique<network::ResourceRequest>();
 -  resource_request->url = url;
 -  resource_request->credentials_mode = network::mojom::CredentialsMode::kOmit;
+-  simple_loader_ = network::SimpleURLLoader::Create(std::move(resource_request),
+-                                                    traffic_annotation);
+-  network::mojom::URLLoaderFactory* loader_factory =
+-      browser_context_->GetDefaultStoragePartition()
+-          ->GetURLLoaderFactoryForBrowserProcess()
+-          .get();
+-  simple_loader_->DownloadToStringOfUnboundedSizeUntilCrashAndDie(
+-      loader_factory,
+-      base::BindOnce(&SpellcheckHunspellDictionary::OnSimpleLoaderComplete,
+-                     base::Unretained(this)));
 -
--  const bool enable_deltas =
--      !header_serial_number.empty() && !delta_error_since_last_success_;
+-  // Attempt downloading the dictionary only once.
+-  browser_context_ = nullptr;
++  // The removed network transport cannot be restored by a test URL override.
+ }
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+@@ -416,40 +268,16 @@ void SpellcheckHunspellDictionary::InitializeDictionaryLocationComplete(
+   dictionary_file_ = std::move(file);
+ 
+   if (!dictionary_file_.file.IsValid()) {
+-    // Notify browser tests that this dictionary is corrupted. Skip downloading
+-    // the dictionary in browser tests.
+-    // TODO(rouslan): Remove this test-only case.
+-    if (spellcheck_service_->SignalStatusEvent(
+-          SpellcheckService::BDICT_CORRUPTED)) {
+-      browser_context_ = nullptr;
+-    }
 -
--  if (!header_serial_number.empty()) {
--    resource_request->headers.SetHeader("If-None-Match",
--                                        std::move(header_serial_number));
+-    if (browser_context_) {
+-      // Download from the UI thread to check that |browser_context_| is
+-      // still valid.
+-      DownloadDictionary(GetDictionaryURL());
+-      return;
+-    }
++    spellcheck_service_->SignalStatusEvent(SpellcheckService::BDICT_CORRUPTED);
++    InformListenersOfDownloadFailure();
+   }
+ 
++
+   InformListenersOfInitialization();
+ }
+ #endif  // !BUILDFLAG(IS_ANDROID)
+ 
+-void SpellcheckHunspellDictionary::SaveDictionaryDataComplete(
+-    bool dictionary_saved) {
+-  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+ 
+-  if (dictionary_saved) {
+-    download_status_ = DOWNLOAD_NONE;
+-    for (Observer& observer : observers_)
+-      observer.OnHunspellDictionaryDownloadSuccess(language_);
+-    Load();
+-  } else {
+-    InformListenersOfDownloadFailure();
+-    InformListenersOfInitialization();
 -  }
--  // Tell the server that delta-compressed and gzipped seeds are supported.
--  const char* supported_im = enable_deltas ? "x-bm,gzip" : "gzip";
--  resource_request->headers.SetHeader("A-IM", supported_im);
+-}
+ 
+ void SpellcheckHunspellDictionary::InformListenersOfInitialization() {
+   for (Observer& observer : observers_)
+--- a/chrome/browser/spellchecker/spellcheck_hunspell_dictionary.h
++++ b/chrome/browser/spellchecker/spellcheck_hunspell_dictionary.h
+@@ -130,13 +130,7 @@ class SpellcheckHunspellDictionary : public SpellcheckDictionary {
+     scoped_refptr<base::TaskRunner> task_runner_;
+   };
+ 
+-  void OnSimpleLoaderComplete(std::optional<std::string> response_body);
+ 
+-  // Determine the correct url to download the dictionary.
+-  GURL GetDictionaryURL();
 -
--  pending_seed_request_ = network::SimpleURLLoader::Create(
--      std::move(resource_request), traffic_annotation);
--  // Ensure our callback is called even with "304 Not Modified" responses.
--  pending_seed_request_->SetAllowHttpErrorResults(true);
--  pending_seed_request_->SetTimeoutDuration(kVariationsSeedFetchTimeout);
--  pending_seed_request_->DownloadToStringOfUnboundedSizeUntilCrashAndDie(
--      client_->GetURLLoaderFactory().get(),
--      base::BindOnce(&VariationsService::OnSimpleLoaderComplete,
--                     weak_ptr_factory_.GetWeakPtr()));
--
--  const base::TimeTicks now = base::TimeTicks::Now();
--  base::TimeDelta time_since_last_fetch;
--  // Record a time delta of 0 (default value) if there was no previous fetch.
--  if (!last_request_started_time_.is_null()) {
--    time_since_last_fetch = now - last_request_started_time_;
+-  // Attempt to download the dictionary.
+-  void DownloadDictionary(GURL url);
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+   // Figures out the location for the dictionary, verifies its contents, and
+@@ -157,9 +151,7 @@ class SpellcheckHunspellDictionary : public SpellcheckDictionary {
+   void SpellCheckPlatformSetLanguageComplete(bool result);
+ #endif
+ 
+-  // The reply point for PostTaskAndReplyWithResult, called after the dictionary
+-  // file has been saved.
+-  void SaveDictionaryDataComplete(bool dictionary_saved);
++
+ 
+   // Notify listeners that the dictionary has been initialized.
+   void InformListenersOfInitialization();
+@@ -185,12 +177,7 @@ class SpellcheckHunspellDictionary : public SpellcheckDictionary {
+   // Whether to use the platform spellchecker instead of Hunspell.
+   bool use_browser_spellchecker_;
+ 
+-  // Used for downloading the dictionary file. SpellcheckHunspellDictionary does
+-  // not hold a reference, and it is only valid to use it on the UI thread.
+-  raw_ptr<content::BrowserContext> browser_context_;
+ 
+-  // Used for downloading the dictionary file.
+-  std::unique_ptr<network::SimpleURLLoader> simple_loader_;
+ 
+   const raw_ptr<SpellcheckService> spellcheck_service_;
+ 
+--- a/components/component_updater/component_updater_service.cc
++++ b/components/component_updater/component_updater_service.cc
+@@ -178,22 +178,7 @@ base::Version CrxUpdateService::GetMaxPreviousProductVersion(
+ 
+ void CrxUpdateService::Start() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+-  if (update_checks_disabled_) {
+-    VLOG(1) << "CrxUpdateService update checks are disabled";
+-    return;
 -  }
--  base::UmaHistogramCustomCounts("Variations.TimeSinceLastFetchAttempt",
--                                 time_since_last_fetch.InMinutes(), 1,
--                                 base::Days(7).InMinutes(), 50);
--  ++request_count_;
--  last_request_started_time_ = now;
--  delta_error_since_last_success_ = false;
-+  is_fetching_seed_ = false;
- }
- 
- void VariationsService::ContinueRetryOverHTTP(
-@@ -1061,20 +966,8 @@
- }
- 
- void VariationsService::StartRepeatedVariationsSeedFetch() {
--  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+-  VLOG(1) << "CrxUpdateService starting up. "
+-          << "First update attempt will take place in "
+-          << config_->InitialDelay() << " seconds. "
+-          << "Next update attempt will take place in "
+-          << config_->NextCheckDelay() << " seconds. ";
 -
--  // Initialize Variations server URLs.
--  variations_server_url_ = GetVariationsServerURL(USE_HTTPS);
--  insecure_variations_server_url_ = GetVariationsServerURL(USE_HTTP);
--
--  DCHECK(!request_scheduler_);
--  request_scheduler_.reset(VariationsRequestScheduler::Create(
--      base::BindRepeating(&VariationsService::FetchVariationsSeed,
--                          weak_ptr_factory_.GetWeakPtr()),
--      local_state_));
--  // Note that the act of starting the scheduler will start the fetch, if the
--  // scheduler deems appropriate.
--  request_scheduler_->Start();
-+  // The remote fetch scheduler is not part of Alloy.
-+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+-  scheduler_->Schedule(
+-      config_->InitialDelay(), config_->NextCheckDelay(),
+-      base::BindRepeating(
+-          base::IgnoreResult(&CrxUpdateService::CheckForUpdates),
+-          weak_ptr_factory_.GetWeakPtr()),
+-      base::DoNothing());
++  // Release resources replace remote component updates; never start a timer.
  }
  
- void VariationsService::FetchVariationsSeed() {
+ // Stops the update loop. In flight operations will be completed.
 --- a/components/safe_browsing/core/browser/db/v4_update_protocol_manager.cc
 +++ b/components/safe_browsing/core/browser/db/v4_update_protocol_manager.cc
-@@ -116,13 +116,8 @@
+@@ -116,13 +116,8 @@ void V4UpdateProtocolManager::ScheduleNextUpdateWithBackoff(bool back_off) {
  void V4UpdateProtocolManager::ScheduleNextUpdateAfterInterval(
      base::TimeDelta interval) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -176,7 +334,7 @@
  }
  
  std::string V4UpdateProtocolManager::GetBase64SerializedUpdateRequestProto() {
-@@ -207,63 +202,7 @@
+@@ -207,63 +202,7 @@ bool V4UpdateProtocolManager::ParseUpdateResponse(
  
  void V4UpdateProtocolManager::IssueUpdateRequest() {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -364,7 +522,7 @@
  NetworkFetcherImpl::~NetworkFetcherImpl() = default;
  
  void NetworkFetcherImpl::PostRequest(
-@@ -125,48 +29,12 @@
+@@ -125,48 +29,12 @@ void NetworkFetcherImpl::PostRequest(
      ResponseStartedCallback response_started_callback,
      ProgressCallback progress_callback,
      PostRequestCompleteCallback post_request_complete_callback) {
@@ -419,7 +577,7 @@
  }
  
  base::OnceClosure NetworkFetcherImpl::DownloadToFile(
-@@ -175,92 +43,22 @@
+@@ -175,92 +43,22 @@ base::OnceClosure NetworkFetcherImpl::DownloadToFile(
      ResponseStartedCallback response_started_callback,
      ProgressCallback progress_callback,
      DownloadToFileCompleteCallback download_to_file_complete_callback) {
@@ -529,7 +687,7 @@
  NetworkFetcherChromiumFactory::NetworkFetcherChromiumFactory(
 --- a/components/update_client/net/network_impl.h
 +++ b/components/update_client/net/network_impl.h
-@@ -53,27 +53,8 @@
+@@ -53,27 +53,8 @@ class NetworkFetcherImpl : public NetworkFetcher {
        DownloadToFileCompleteCallback download_to_file_complete_callback)
        override;
  
@@ -538,15 +696,15 @@
 -      ResponseStartedCallback response_started_callback,
 -      const GURL& final_url,
 -      const network::mojom::URLResponseHead& response_head);
- 
+-
 -  void OnProgressCallback(ProgressCallback response_started_callback,
 -                          uint64_t current);
- 
--  static constexpr int kMaxRetriesOnNetworkChange = 3;
 -
+-  static constexpr int kMaxRetriesOnNetworkChange = 3;
+ 
 -  void OnDownloadToFileComplete(base::FilePath file_path);
 -  void CancelDownloadToFile();
--
+ 
 -  scoped_refptr<network::SharedURLLoaderFactory> shared_url_network_factory_;
 -  SendCookiesPredicate cookie_predicate_;
 -  // The loader and the completion callback of the download in progress, if
@@ -557,321 +715,177 @@
  };
  
  }  // namespace update_client
---- a/components/component_updater/component_updater_service.cc
-+++ b/components/component_updater/component_updater_service.cc
-@@ -176,18 +176,7 @@
+--- a/components/variations/service/variations_service.cc
++++ b/components/variations/service/variations_service.cc
+@@ -117,18 +117,12 @@ const uint32_t kServerPublicKeyVersion = 1;
+ // For the HTTP date headers, the resolution of the server time is 1 second.
+ const uint32_t kServerTimeResolutionInSeconds = 1;
  
- void CrxUpdateService::Start() {
-   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
--  VLOG(1) << "CrxUpdateService starting up. "
--          << "First update attempt will take place in "
--          << config_->InitialDelay() << " seconds. "
--          << "Next update attempt will take place in "
--          << config_->NextCheckDelay() << " seconds. ";
+-// Timeout for fetching the variations seed.
+-const base::TimeDelta kVariationsSeedFetchTimeout = base::Seconds(60);
 -
--  scheduler_->Schedule(
--      config_->InitialDelay(), config_->NextCheckDelay(),
--      base::BindRepeating(
--          base::IgnoreResult(&CrxUpdateService::CheckForUpdates),
--          weak_ptr_factory_.GetWeakPtr()),
--      base::DoNothing());
-+  // Release resources replace remote component updates; never start a timer.
- }
+ // Delay before retrying runtime mutable seed processing when it is too early to
+ // close the UMA log, and the maximum number of retries per session before
+ // applying the seed anyway.
+ constexpr base::TimeDelta kRetryRuntimeMutableSeedDelay = base::Seconds(30);
+ constexpr int kMaxRuntimeMutableSeedRetries = 4;
  
- // Stops the update loop. In flight operations will be completed.
---- a/chrome/browser/spellchecker/spellcheck_hunspell_dictionary.cc
-+++ b/chrome/browser/spellchecker/spellcheck_hunspell_dictionary.cc
-@@ -15,7 +15,6 @@
- #include "base/files/file_util.h"
- #include "base/functional/bind.h"
- #include "base/location.h"
--#include "base/no_destructor.h"
- #include "base/notreached.h"
- #include "base/observer_list.h"
- #include "base/path_service.h"
-@@ -34,12 +33,6 @@
- #include "content/public/browser/browser_context.h"
- #include "content/public/browser/browser_thread.h"
- #include "content/public/browser/render_process_host.h"
--#include "content/public/browser/storage_partition.h"
--#include "net/base/load_flags.h"
--#include "net/traffic_annotation/network_traffic_annotation.h"
--#include "services/network/public/cpp/resource_request.h"
--#include "services/network/public/cpp/simple_url_loader.h"
--#include "services/network/public/mojom/url_response_head.mojom.h"
- #include "url/gurl.h"
- 
- #if !BUILDFLAG(IS_ANDROID)
-@@ -51,10 +44,7 @@
- 
- namespace {
- 
--GURL& GetDownloadUrlForTesting() {
--  static base::NoDestructor<GURL> download_url_for_testing;
--  return *download_url_for_testing;
--}
-+
- 
- // Close the file.
- void CloseDictionary(base::File file) {
-@@ -63,32 +53,7 @@
-   file.Close();
- }
- 
--// Saves |data| to file at |path|. Returns true on successful save, otherwise
--// returns false.
--bool SaveDictionaryData(std::string data, const base::FilePath& path) {
--  base::ScopedBlockingCall scoped_blocking_call(FROM_HERE,
--                                                base::BlockingType::MAY_BLOCK);
+-// Whether the VariationsService should fetch the seed for testing.
+-bool g_should_fetch_for_testing = false;
 -
--  if (!base::WriteFile(path, data)) {
--    bool success = false;
--#if BUILDFLAG(IS_WIN)
--    base::FilePath dict_dir;
--    base::PathService::Get(chrome::DIR_USER_DATA, &dict_dir);
--    base::FilePath fallback_file_path =
--        dict_dir.Append(path.BaseName());
--    if (base::WriteFile(fallback_file_path, data)) {
--      success = true;
--    }
--#endif
--
--    if (!success) {
--      base::DeleteFile(path);
--      return false;
--    }
+ // Returns a string that will be used for the value of the 'osname' URL param
+ // to the variations server.
+ std::string GetPlatformString() {
+@@ -282,22 +276,8 @@ bool GetInstanceManipulations(const net::HttpResponseHeaders* headers,
+ // Variations seed fetching is only enabled in official Chrome builds, if a URL
+ // is specified on the command line, and for testing.
+ bool IsFetchingEnabled() {
+-#if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+-  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+-          switches::kDisableVariationsSeedFetch)) {
+-    return false;
 -  }
--
+-#else
+-  if (!base::CommandLine::ForCurrentProcess()->HasSwitch(
+-          switches::kVariationsServerURL) &&
+-      !g_should_fetch_for_testing) {
+-    DVLOG(1)
+-        << "Not performing repeated fetching in unofficial build without --"
+-        << switches::kVariationsServerURL << " specified.";
+-    return false;
+-  }
+-#endif  // BUILDFLAG(GOOGLE_CHROME_BRANDING)
 -  return true;
--}
-+
- 
- }  // namespace
- 
-@@ -127,7 +92,6 @@
-       language_(language),
-       platform_spellcheck_language_(platform_spellcheck_language),
-       use_browser_spellchecker_(false),
--      browser_context_(browser_context),
-       spellcheck_service_(spellcheck_service),
-       download_status_(DOWNLOAD_NONE),
-       dictionary_file_(task_runner_.get()) {}
-@@ -165,12 +129,8 @@
- 
- void SpellcheckHunspellDictionary::RetryDownloadDictionary(
-     content::BrowserContext* browser_context) {
--  DCHECK_CURRENTLY_ON(BrowserThread::UI);
--  if (dictionary_file_.file.IsValid()) {
--    NOTREACHED();
--  }
--  browser_context_ = browser_context;
--  DownloadDictionary(GetDictionaryURL());
-+  // Retry only the installed release dictionary, never a remote download.
-+  Load();
++  // Alloy ships no remote experiment seed. There is no runtime override.
++  return false;
  }
  
- bool SpellcheckHunspellDictionary::IsReady() const {
-@@ -222,116 +182,8 @@
-   return download_status_ == DOWNLOAD_FAILED;
+ // Returns the already downloaded first run seed, and clear the seed from the
+@@ -727,23 +707,11 @@ std::unique_ptr<VariationsService> VariationsService::Create(
  }
  
--void SpellcheckHunspellDictionary::OnSimpleLoaderComplete(
--    std::optional<std::string> data) {
--  DCHECK_CURRENTLY_ON(BrowserThread::UI);
--
--  bool is_success = simple_loader_->NetError() == net::OK;
--  int response_code = -1;
--  if (simple_loader_->ResponseInfo() && simple_loader_->ResponseInfo()->headers)
--    response_code = simple_loader_->ResponseInfo()->headers->response_code();
--
--  if (!is_success || ((response_code / 100) != 2)) {
--    // Initialize will not try to download the file a second time.
--    InformListenersOfDownloadFailure();
+ // static
+-void VariationsService::EnableFetchForTesting() {
+-  g_should_fetch_for_testing = true;
+-}
++void VariationsService::EnableFetchForTesting() {}
+ 
+ void VariationsService::DoActualFetch() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+-  // Normally, there shouldn't be a fetch in progress when this fires.
+-  // However it's not impossible - for example if Chrome was paused (e.g. in a
+-  // debugger or if the machine was suspended) and the previous request hasn't
+-  // completed yet. In this case, don't start a new request and just let the
+-  // previous one finish.
+-  if (is_fetching_seed_) {
 -    return;
 -  }
+-  is_fetching_seed_ = true;
+-  last_request_was_http_retry_ = false;
+-  FetchSeedOverHTTPS();
++  is_fetching_seed_ = false;
+ }
+ 
+ void VariationsService::FetchSeedOverHTTPS() {
+@@ -775,78 +743,7 @@ const std::string& VariationsService::GetLatestSerialNumber() {
+ void VariationsService::DoFetchFromURL(const GURL& url,
+                                        std::string header_serial_number) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+-  DCHECK(IsFetchingEnabled());
+-  DCHECK(!pending_seed_request_);
 -
--  // We don't need the loader anymore.
--  simple_loader_.reset();
--
--  // Basic sanity check on the dictionary. There's a small chance of 200 status
--  // code for a body that represents some form of failure.
--  if (!data || data->size() < 4 || data->compare(0, 4, "BDic") != 0) {
--    InformListenersOfDownloadFailure();
--    return;
--  }
--
--#if !BUILDFLAG(IS_ANDROID)
--  // To prevent corrupted dictionary data from causing a renderer crash, scan
--  // the dictionary data and verify it is sane before save it to a file.
--  if (!hunspell::BDict::Verify(base::as_byte_span(*data))) {
--    // Let PostTaskAndReply caller send to InformListenersOfInitialization
--    // through SaveDictionaryDataComplete().
--    SaveDictionaryDataComplete(false);
--    return;
--  }
--#endif
--
--  task_runner_->PostTaskAndReplyWithResult(
--      FROM_HERE,
--      base::BindOnce(&SaveDictionaryData, std::move(data).value(),
--                     dictionary_file_.path),
--      base::BindOnce(&SpellcheckHunspellDictionary::SaveDictionaryDataComplete,
--                     weak_ptr_factory_.GetWeakPtr()));
--}
--
- void SpellcheckHunspellDictionary::SetDownloadURLForTesting(const GURL url) {
--  GetDownloadUrlForTesting() = url;
--}
--
--GURL SpellcheckHunspellDictionary::GetDictionaryURL() {
--  if (GetDownloadUrlForTesting() != GURL()) {
--    return GetDownloadUrlForTesting();
--  }
--
--  std::string bdict_file = dictionary_file_.path.BaseName().MaybeAsASCII();
--  DCHECK(!bdict_file.empty());
--
--  static const char kDownloadServerUrl[] =
--      "https://dict.brave.com/edgedl/chrome/dict/";
--
--  return GURL(std::string(kDownloadServerUrl) +
--              base::ToLowerASCII(bdict_file));
--}
--
--void SpellcheckHunspellDictionary::DownloadDictionary(GURL url) {
--  DCHECK_CURRENTLY_ON(BrowserThread::UI);
--  DCHECK(browser_context_);
--
--  download_status_ = DOWNLOAD_IN_PROGRESS;
--  for (Observer& observer : observers_)
--    observer.OnHunspellDictionaryDownloadBegin(language_);
+-  CHECK(state_manager_);
+-  safe_seed_manager_.RecordFetchStarted(state_manager_->startup_visibility());
 -
 -  net::NetworkTrafficAnnotationTag traffic_annotation =
--      net::DefineNetworkTrafficAnnotation("spellcheck_hunspell_dictionary", R"(
+-      net::DefineNetworkTrafficAnnotation("chrome_variations_service", R"(
 -        semantics {
--          sender: "Spellcheck Dictionary Downloader"
+-          sender: "Chrome Variations Service"
 -          description:
--            "When user selects a new language for spell checking in Google "
--            "Chrome, a new dictionary is downloaded for it."
--          trigger: "User selects a new language for spell checking."
--          data:
--            "The spell checking language identifier. No user identifier is "
--            "sent."
+-            "Retrieves the list of Google Chrome's Variations from the server, "
+-            "which will apply to the next Chrome session upon a restart."
+-          trigger:
+-            "Requests are made periodically while Google Chrome is running."
+-          data: "The operating system name."
 -          destination: GOOGLE_OWNED_SERVICE
 -        }
 -        policy {
 -          cookies_allowed: NO
--          setting:
--            "You can prevent downloading dictionaries by not selecting 'Use "
--            "this language for spell checking.' in Chrome's settings under "
--            "Lanugagues -> 'Language and input settings...'."
+-          setting: "This feature cannot be disabled by settings."
 -          policy_exception_justification:
--            "Not implemented, considered not useful."
+-            "The ChromeVariations policy prevents Variations from applying, "
+-            "but Google Chrome still downloads Variations from the server "
+-            "periodically. This way, the downloaded Variations apply "
+-            "immediately on restart if you unset the ChromeVariations policy."
 -        })");
--
 -  auto resource_request = std::make_unique<network::ResourceRequest>();
 -  resource_request->url = url;
 -  resource_request->credentials_mode = network::mojom::CredentialsMode::kOmit;
--  simple_loader_ = network::SimpleURLLoader::Create(std::move(resource_request),
--                                                    traffic_annotation);
--  network::mojom::URLLoaderFactory* loader_factory =
--      browser_context_->GetDefaultStoragePartition()
--          ->GetURLLoaderFactoryForBrowserProcess()
--          .get();
--  simple_loader_->DownloadToStringOfUnboundedSizeUntilCrashAndDie(
--      loader_factory,
--      base::BindOnce(&SpellcheckHunspellDictionary::OnSimpleLoaderComplete,
--                     base::Unretained(this)));
 -
--  // Attempt downloading the dictionary only once.
--  browser_context_ = nullptr;
-+  // The removed network transport cannot be restored by a test URL override.
+-  const bool enable_deltas =
+-      !header_serial_number.empty() && !delta_error_since_last_success_;
+-
+-  if (!header_serial_number.empty()) {
+-    resource_request->headers.SetHeader("If-None-Match",
+-                                        std::move(header_serial_number));
+-  }
+-  // Tell the server that delta-compressed and gzipped seeds are supported.
+-  const char* supported_im = enable_deltas ? "x-bm,gzip" : "gzip";
+-  resource_request->headers.SetHeader("A-IM", supported_im);
+-
+-  // Advertise the pinned seed signing key IDs trusted by this client. Key ID 0
+-  // is the legacy ECDSA P-256 key and is omitted once distrusted.
+-  const char* supported_key_ids =
+-      local_state_->GetBoolean(prefs::kVariationsLegacySeedKeyDistrusted)
+-          ? kSupportedSeedKeyIdsWithoutLegacy
+-          : kSupportedSeedKeyIdsWithLegacy;
+-  resource_request->headers.SetHeader(kSeedKeyIdsHeaderName, supported_key_ids);
+-
+-  pending_seed_request_ = network::SimpleURLLoader::Create(
+-      std::move(resource_request), traffic_annotation);
+-  // Ensure our callback is called even with "304 Not Modified" responses.
+-  pending_seed_request_->SetAllowHttpErrorResults(true);
+-  pending_seed_request_->SetTimeoutDuration(kVariationsSeedFetchTimeout);
+-  pending_seed_request_->DownloadToStringOfUnboundedSizeUntilCrashAndDie(
+-      client_->GetURLLoaderFactory().get(),
+-      base::BindOnce(&VariationsService::OnSimpleLoaderComplete,
+-                     weak_ptr_factory_.GetWeakPtr()));
+-
+-  const base::TimeTicks now = base::TimeTicks::Now();
+-  base::TimeDelta time_since_last_fetch;
+-  // Record a time delta of 0 (default value) if there was no previous fetch.
+-  if (!last_request_started_time_.is_null()) {
+-    time_since_last_fetch = now - last_request_started_time_;
+-  }
+-  base::UmaHistogramCustomCounts("Variations.TimeSinceLastFetchAttempt",
+-                                 time_since_last_fetch.InMinutes(), 1,
+-                                 base::Days(7).InMinutes(), 50);
+-  ++request_count_;
+-  last_request_started_time_ = now;
+-  delta_error_since_last_success_ = false;
++  is_fetching_seed_ = false;
  }
  
- #if !BUILDFLAG(IS_ANDROID)
-@@ -412,40 +264,16 @@
-   dictionary_file_ = std::move(file);
- 
-   if (!dictionary_file_.file.IsValid()) {
--    // Notify browser tests that this dictionary is corrupted. Skip downloading
--    // the dictionary in browser tests.
--    // TODO(rouslan): Remove this test-only case.
--    if (spellcheck_service_->SignalStatusEvent(
--          SpellcheckService::BDICT_CORRUPTED)) {
--      browser_context_ = nullptr;
--    }
--
--    if (browser_context_) {
--      // Download from the UI thread to check that |browser_context_| is
--      // still valid.
--      DownloadDictionary(GetDictionaryURL());
--      return;
--    }
--  }
-+    spellcheck_service_->SignalStatusEvent(SpellcheckService::BDICT_CORRUPTED);
-+    InformListenersOfDownloadFailure();
-+  }
-+
- 
-   InformListenersOfInitialization();
+ void VariationsService::ContinueRetryOverHTTP(
+@@ -1143,20 +1040,8 @@ void VariationsService::InitResourceRequestedAllowedNotifier() {
  }
- #endif  // !BUILDFLAG(IS_ANDROID)
  
--void SpellcheckHunspellDictionary::SaveDictionaryDataComplete(
--    bool dictionary_saved) {
--  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+ void VariationsService::StartRepeatedVariationsSeedFetch() {
++  // The remote fetch scheduler is not part of Alloy.
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
 -
--  if (dictionary_saved) {
--    download_status_ = DOWNLOAD_NONE;
--    for (Observer& observer : observers_)
--      observer.OnHunspellDictionaryDownloadSuccess(language_);
--    Load();
--  } else {
--    InformListenersOfDownloadFailure();
--    InformListenersOfInitialization();
--  }
--}
-+
- 
- void SpellcheckHunspellDictionary::InformListenersOfInitialization() {
-   for (Observer& observer : observers_)
---- a/chrome/browser/spellchecker/spellcheck_hunspell_dictionary.h
-+++ b/chrome/browser/spellchecker/spellcheck_hunspell_dictionary.h
-@@ -130,13 +130,7 @@
-     scoped_refptr<base::TaskRunner> task_runner_;
-   };
- 
--  void OnSimpleLoaderComplete(std::optional<std::string> response_body);
- 
--  // Determine the correct url to download the dictionary.
--  GURL GetDictionaryURL();
+-  // Initialize Variations server URLs.
+-  variations_server_url_ = GetVariationsServerURL(USE_HTTPS);
+-  insecure_variations_server_url_ = GetVariationsServerURL(USE_HTTP);
 -
--  // Attempt to download the dictionary.
--  void DownloadDictionary(GURL url);
+-  DCHECK(!request_scheduler_);
+-  request_scheduler_.reset(VariationsRequestScheduler::Create(
+-      base::BindRepeating(&VariationsService::FetchVariationsSeed,
+-                          weak_ptr_factory_.GetWeakPtr()),
+-      local_state_));
+-  // Note that the act of starting the scheduler will start the fetch, if the
+-  // scheduler deems appropriate.
+-  request_scheduler_->Start();
+ }
  
- #if !BUILDFLAG(IS_ANDROID)
-   // Figures out the location for the dictionary, verifies its contents, and
-@@ -157,9 +151,7 @@
-   void SpellCheckPlatformSetLanguageComplete(bool result);
- #endif
- 
--  // The reply point for PostTaskAndReplyWithResult, called after the dictionary
--  // file has been saved.
--  void SaveDictionaryDataComplete(bool dictionary_saved);
-+
- 
-   // Notify listeners that the dictionary has been initialized.
-   void InformListenersOfInitialization();
-@@ -185,12 +177,7 @@
-   // Whether to use the platform spellchecker instead of Hunspell.
-   bool use_browser_spellchecker_;
- 
--  // Used for downloading the dictionary file. SpellcheckHunspellDictionary does
--  // not hold a reference, and it is only valid to use it on the UI thread.
--  raw_ptr<content::BrowserContext> browser_context_;
- 
--  // Used for downloading the dictionary file.
--  std::unique_ptr<network::SimpleURLLoader> simple_loader_;
- 
-   const raw_ptr<SpellcheckService> spellcheck_service_;
- 
+ void VariationsService::FetchVariationsSeed() {

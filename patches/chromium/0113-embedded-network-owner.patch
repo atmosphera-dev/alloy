@@ -1,6 +1,6 @@
 --- a/content/browser/renderer_host/navigation_request.cc
 +++ b/content/browser/renderer_host/navigation_request.cc
-@@ -1663,6 +1663,41 @@
+@@ -1734,6 +1734,41 @@ int64_t NavigationRequest::unique_id_counter_ = 0;
  
  scoped_refptr<AlloyNetworkGeneration>
  NavigationRequest::GetAlloyNetworkGeneration() {
@@ -44,7 +44,7 @@
    if (!policy ||
 --- a/content/browser/renderer_host/render_frame_host_impl.cc
 +++ b/content/browser/renderer_host/render_frame_host_impl.cc
-@@ -2208,7 +2208,13 @@
+@@ -2277,7 +2277,13 @@ class RenderFrameHostImpl::SubresourceLoaderFactoriesConfig {
    network::mojom::NetworkContext* alloy_network_context() const {
      return alloy_network_generation_
                 ? alloy_network_generation_->GetNetworkContext()
@@ -59,7 +59,7 @@
    }
    const url::Origin& origin() const { return origin_; }
    const net::IsolationInfo& isolation_info() const { return isolation_info_; }
-@@ -15229,7 +15235,10 @@
+@@ -15524,7 +15530,10 @@ void RenderFrameHostImpl::BindRestrictedCookieManagerWithOrigin(
        /*is_service_worker=*/false, GetProcess()->GetDeprecatedID(),
        GetRoutingID(), prefer_bound_cookie_context, cookie_setting_overrides,
        devtools_cookie_setting_overrides, std::move(receiver),
@@ -70,10 +70,10 @@
 +          .alloy_state_owner());
  }
  
- void RenderFrameHostImpl::BindTrustTokenQueryAnswerer(
+ void RenderFrameHostImpl::BindRestrictedDeviceBoundSessionManager(
 --- a/content/browser/storage_partition_impl.cc
 +++ b/content/browser/storage_partition_impl.cc
-@@ -1711,15 +1711,21 @@
+@@ -1721,15 +1721,21 @@ void StoragePartitionImpl::CreateRestrictedCookieManager(
      net::CookieSettingOverrides cookie_setting_overrides,
      net::CookieSettingOverrides devtools_cookie_setting_overrides,
      mojo::PendingReceiver<network::mojom::RestrictedCookieManager> receiver,
@@ -100,7 +100,7 @@
    }
  }
  
-@@ -3528,15 +3534,17 @@
+@@ -3582,15 +3588,17 @@ void StoragePartitionImpl::GetQuotaSettings(
  
  network::mojom::NetworkContextParamsPtr
  StoragePartitionImpl::BuildNetworkContextParams(
@@ -121,7 +121,7 @@
      // Don't re-initialize the network context during shutdown.
      return nullptr;
    }
-@@ -3570,11 +3578,13 @@
+@@ -3624,11 +3632,13 @@ StoragePartitionImpl::BuildNetworkContextParams(
    cors_exempt_header_list_ = context_params->cors_exempt_header_list;
  
  #if BUILDFLAG(ENABLE_DISK_CACHE_SQL_BACKEND)
@@ -140,7 +140,7 @@
  #endif  // ENABLE_DISK_CACHE_SQL_BACKEND
  
    if (base::FeatureList::IsEnabled(
-@@ -3582,7 +3592,7 @@
+@@ -3636,7 +3646,7 @@ StoragePartitionImpl::BuildNetworkContextParams(
        GetContentClient()->browser()->AllowCompressionDictionaryTransport(
            browser_context_)) {
      context_params->shared_dictionary_enabled = true;
@@ -149,7 +149,7 @@
        // Some callers may already initialize NetworkContextFilePaths, and we
        // don't want to overwrite them.
        if (!context_params->file_paths) {
-@@ -3594,7 +3604,7 @@
+@@ -3648,7 +3658,7 @@ StoragePartitionImpl::BuildNetworkContextParams(
      }
      if (!context_params->shared_dictionary_cache_max_size.has_value()) {
        CalculateAndSetSharedDictionaryCacheMaxSize(
@@ -158,7 +158,7 @@
      }
    }
  
-@@ -3608,14 +3618,24 @@
+@@ -3662,14 +3672,24 @@ StoragePartitionImpl::BuildNetworkContextParams(
    }
  #endif
  
@@ -185,7 +185,7 @@
    InitializeAlloyNetworkGeneration(generation.get());
    alloy_network_generations_.push_back(generation->GetWeakPtr());
    return generation;
-@@ -3625,7 +3645,7 @@
+@@ -3679,7 +3699,7 @@ void StoragePartitionImpl::InitializeAlloyNetworkGeneration(
      AlloyNetworkGeneration* generation) {
    mojo::Remote<network::mojom::NetworkContext> context;
    mojo::Remote<cert_verifier::mojom::CertVerifierServiceUpdater> verifier;
@@ -194,7 +194,7 @@
    if (!params) {
      return;
    }
-@@ -3687,9 +3707,15 @@
+@@ -3741,9 +3761,15 @@ void StoragePartitionImpl::ForEachNetworkContext(
    }
    callback(GetNetworkContext(), GetCertVerifierServiceUpdater());
    for (auto& lease : leases) {
@@ -213,7 +213,7 @@
  }
 --- a/content/browser/storage_partition_impl.h
 +++ b/content/browser/storage_partition_impl.h
-@@ -376,7 +376,9 @@
+@@ -381,7 +381,9 @@ class CONTENT_EXPORT StoragePartitionImpl
  
    // Can return nullptr while `this` is being destroyed.
    BrowserContext* browser_context() const;
@@ -224,7 +224,7 @@
    void ForEachNetworkContext(
        base::FunctionRef<void(network::mojom::NetworkContext*,
                               cert_verifier::mojom::CertVerifierServiceUpdater*)>
-@@ -457,8 +459,9 @@
+@@ -474,8 +476,9 @@ class CONTENT_EXPORT StoragePartitionImpl
        net::CookieSettingOverrides cookie_setting_overrides,
        net::CookieSettingOverrides devtools_cookie_setting_overrides,
        mojo::PendingReceiver<network::mojom::RestrictedCookieManager> receiver,
@@ -236,7 +236,7 @@
  
    mojo::PendingRemote<network::mojom::CookieAccessObserver>
    CreateCookieAccessObserverForServiceWorker();
-@@ -763,7 +766,8 @@
+@@ -779,7 +782,8 @@ class CONTENT_EXPORT StoragePartitionImpl
    // first called or there is an error.
    void InitNetworkContext();
    network::mojom::NetworkContextParamsPtr BuildNetworkContextParams(

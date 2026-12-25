@@ -1,61 +1,35 @@
---- a/ui/base/clipboard/file_info.h
-+++ b/ui/base/clipboard/file_info.h
-@@ -10,6 +10,8 @@
+--- a/chrome/browser/file_select_helper.cc
++++ b/chrome/browser/file_select_helper.cc
+@@ -351,9 +351,9 @@ void FileSelectHelper::OnListDone(int error) {
+   }
  
- #include "base/component_export.h"
- #include "base/files/file_path.h"
-+#include "base/functional/callback_helpers.h"
-+#include "base/memory/ref_counted.h"
+   std::vector<FileChooserFileInfoPtr> chooser_files;
+-  for (const auto& native_file : entry->results_) {
++  for (auto& native_file : entry->results_) {
+     chooser_files.push_back(
+-        FileChooserFileInfo::NewNativeFile(native_file->Clone()));
++        FileChooserFileInfo::NewNativeFile(std::move(native_file)));
+   }
  
- namespace ui {
- 
-@@ -22,6 +24,9 @@
- 
-   base::FilePath path;
-   base::FilePath display_name;  // Optional.
-+  // Optional native resource ownership, copied with the selected file. This
-+  // retains backing through native filtering; it confers no path authority.
-+  scoped_refptr<base::RefCountedData<base::ScopedClosureRunner>> native_file_lifetime;
- };
- 
- // Returns UTF8 file:// URL. |file_path| is expected to be an absolute path, and
---- a/third_party/blink/public/mojom/choosers/file_chooser.mojom
-+++ b/third_party/blink/public/mojom/choosers/file_chooser.mojom
-@@ -8,6 +8,7 @@
- import "mojo/public/mojom/base/string16.mojom";
- import "mojo/public/mojom/base/time.mojom";
- import "url/mojom/url.mojom";
-+import "third_party/blink/public/mojom/blob/serialized_blob.mojom";
- 
- // FileChooserParams stores arguments for an operation to open a file
- // chooser dialog.
-@@ -98,6 +99,9 @@
-   // 'root/subdir/file.txt' like posix or windows so we need base_subdirs =
-   // ['root', 'subdir'] to get all the information required.
-   array<mojo_base.mojom.String16> base_subdirs;
-+  // A browser-owned snapshot carries its native backing until consumed or
-+  // discarded. Older/native disk selections leave this field unset.
-+  [MinVersion=1] SerializedBlob? serialized_blob;
- };
- 
- struct FileSystemFileInfo {
---- a/third_party/blink/public/mojom/data_transfer/data_transfer.mojom
-+++ b/third_party/blink/public/mojom/data_transfer/data_transfer.mojom
-@@ -6,6 +6,7 @@
- 
- import "mojo/public/mojom/base/file_path.mojom";
- import "third_party/blink/public/mojom/file_system_access/file_system_access_data_transfer_token.mojom";
-+import "third_party/blink/public/mojom/blob/serialized_blob.mojom";
- 
- // Used for a list of files in clipboard or drag-and-drop.
- struct DataTransferFile {
-@@ -17,4 +18,6 @@
-   // browser in mojo FileSystemAccessManager GetEntryFromDataTransferToken() to
-   // retrieve a FileSystemAccessEntry.
-   pending_remote<FileSystemAccessDataTransferToken>? file_system_access_token;
-+  // Native backing ownership is independent of the capability-only token.
-+  [MinVersion=1] SerializedBlob? serialized_blob;
- };
+   if (dialog_type_ == ui::SelectFileDialog::SELECT_UPLOAD_FOLDER) {
+--- a/content/browser/blob_storage/file_backed_blob_factory_base.cc
++++ b/content/browser/blob_storage/file_backed_blob_factory_base.cc
+@@ -14,6 +14,7 @@
+ #include "build/build_config.h"
+ #if BUILDFLAG(IS_LINUX)
+ #include "content/browser/file_system_access/alloy_guest_uploads.h"
++#include "base/process/alloy_guest_runtime.h"
+ #endif
+ #include "storage/browser/blob/shareable_file_reference.h"
+ #include "content/browser/security/cpsp/child_process_security_policy_impl.h"
+@@ -126,6 +127,7 @@ void FileBackedBlobFactoryBase::RegisterBlob(
+   base::OnceClosure guest_consumer;
+ #if BUILDFLAG(IS_LINUX)
+   guest_consumer = AcquireAlloyGuestUploadConsumer(GetFileSelectionFrame(), file->path);
++  if (alloy_guest_is_runtime() && !guest_consumer) security_check_success = false;
+ #endif
+   base::OnceClosure do_register = base::BindOnce(
+       &ContinueRegisterBlob, std::move(blob), uuid, content_type,
 --- a/content/browser/renderer_host/data_transfer_util.cc
 +++ b/content/browser/renderer_host/data_transfer_util.cc
 @@ -3,6 +3,11 @@
@@ -70,7 +44,7 @@
  
  #include <optional>
  #include <string>
-@@ -104,6 +109,13 @@
+@@ -104,6 +109,13 @@ std::vector<blink::mojom::DataTransferFilePtr> FileInfosToDataTransferFiles(
          blink::mojom::DataTransferFile::New();
      file->path = file_info.path;
      file->display_name = file_info.display_name;
@@ -84,9 +58,46 @@
      mojo::PendingRemote<blink::mojom::FileSystemAccessDataTransferToken>
          pending_token;
      base::FilePath entry_path = file_info.path;
+--- a/third_party/blink/public/mojom/choosers/file_chooser.mojom
++++ b/third_party/blink/public/mojom/choosers/file_chooser.mojom
+@@ -8,6 +8,7 @@ import "mojo/public/mojom/base/file_path.mojom";
+ import "mojo/public/mojom/base/string16.mojom";
+ import "mojo/public/mojom/base/time.mojom";
+ import "url/mojom/url.mojom";
++import "third_party/blink/public/mojom/blob/serialized_blob.mojom";
+ 
+ // FileChooserParams stores arguments for an operation to open a file
+ // chooser dialog.
+@@ -98,6 +99,9 @@ struct NativeFileInfo {
+   // 'root/subdir/file.txt' like posix or windows so we need base_subdirs =
+   // ['root', 'subdir'] to get all the information required.
+   array<mojo_base.mojom.String16> base_subdirs;
++  // A browser-owned snapshot carries its native backing until consumed or
++  // discarded. Older/native disk selections leave this field unset.
++  [MinVersion=1] SerializedBlob? serialized_blob;
+ };
+ 
+ struct FileSystemFileInfo {
+--- a/third_party/blink/public/mojom/data_transfer/data_transfer.mojom
++++ b/third_party/blink/public/mojom/data_transfer/data_transfer.mojom
+@@ -6,6 +6,7 @@ module blink.mojom;
+ 
+ import "mojo/public/mojom/base/file_path.mojom";
+ import "third_party/blink/public/mojom/file_system_access/file_system_access_data_transfer_token.mojom";
++import "third_party/blink/public/mojom/blob/serialized_blob.mojom";
+ 
+ // Used for a list of files in clipboard or drag-and-drop.
+ struct DataTransferFile {
+@@ -17,4 +18,6 @@ struct DataTransferFile {
+   // browser in mojo FileSystemAccessManager GetEntryFromDataTransferToken() to
+   // retrieve a FileSystemAccessEntry.
+   pending_remote<FileSystemAccessDataTransferToken>? file_system_access_token;
++  // Native backing ownership is independent of the capability-only token.
++  [MinVersion=1] SerializedBlob? serialized_blob;
+ };
 --- a/third_party/blink/public/platform/web_drag_data.h
 +++ b/third_party/blink/public/platform/web_drag_data.h
-@@ -73,6 +73,7 @@
+@@ -73,6 +73,7 @@ class BLINK_PLATFORM_EXPORT WebDragData {
      WebString filename;
      WebString display_name;
      scoped_refptr<FileSystemAccessDropData> file_system_access_entry;
@@ -94,97 +105,9 @@
    };
  
    // An image being dragged out of the renderer. Contains a buffer holding
---- a/third_party/blink/renderer/platform/mojo/drag_mojom_traits.h
-+++ b/third_party/blink/renderer/platform/mojo/drag_mojom_traits.h
-@@ -52,6 +52,8 @@
-   static mojo::PendingRemote<
-       blink::mojom::blink::FileSystemAccessDataTransferToken>
-   file_system_access_token(const blink::WebDragData::FilenameItem& item);
-+  static scoped_refptr<blink::BlobDataHandle> serialized_blob(
-+      const blink::WebDragData::FilenameItem& item);
-   static bool Read(blink::mojom::DataTransferFileDataView data,
-                    blink::WebDragData::FilenameItem* out);
- };
---- a/third_party/blink/renderer/platform/mojo/drag_mojom_traits.cc
-+++ b/third_party/blink/renderer/platform/mojo/drag_mojom_traits.cc
-@@ -104,6 +104,14 @@
- }
- 
- // static
-+scoped_refptr<blink::BlobDataHandle>
-+StructTraits<blink::mojom::DataTransferFileDataView,
-+             blink::WebDragData::FilenameItem>::
-+    serialized_blob(const blink::WebDragData::FilenameItem& item) {
-+  return item.blob_info.GetBlobHandle();
-+}
-+
-+// static
- bool StructTraits<blink::mojom::DataTransferFileDataView,
-                   blink::WebDragData::FilenameItem>::
-     Read(blink::mojom::DataTransferFileDataView data,
-@@ -113,6 +121,9 @@
-       !data.ReadDisplayName(&display_name_data))
-     return false;
- 
-+  scoped_refptr<blink::BlobDataHandle> blob;
-+  if (!data.ReadSerializedBlob(&blob)) return false;
-+  if (blob) out->blob_info = blink::WebBlobInfo(std::move(blob));
-   out->filename = blink::FilePathToWebString(filename_data);
-   out->display_name = blink::FilePathToWebString(display_name_data);
-   mojo::PendingRemote<::blink::mojom::blink::FileSystemAccessDataTransferToken>
---- a/third_party/blink/renderer/core/fileapi/file.h
-+++ b/third_party/blink/renderer/core/fileapi/file.h
-@@ -99,6 +99,10 @@
-                                       wtf_size_t& index);
-   static String PathFromControlState(const FormControlState& state,
-                                      wtf_size_t& index);
-+
-+  // Adopt a browser-supplied native snapshot instead of rebuilding a path Blob.
-+  static File* CreateWithNativeSnapshot(const String& path, const String& name,
-+      const String& relative_path, scoped_refptr<BlobDataHandle> handle);
- 
-   static File* CreateWithRelativePath(ExecutionContext* context,
-                                       const String& path,
---- a/third_party/blink/renderer/core/fileapi/file.cc
-+++ b/third_party/blink/renderer/core/fileapi/file.cc
-@@ -185,6 +185,14 @@
- }
- 
- // static
-+File* File::CreateWithNativeSnapshot(const String& path, const String& name,
-+    const String& relative_path, scoped_refptr<BlobDataHandle> handle) {
-+  return CreateFromSerialization(path,
-+      name.empty() ? FilePathToString(StringToFilePath(path).BaseName()) : name,
-+      relative_path, kIsUserVisible, false, 0, std::nullopt, std::move(handle));
-+}
-+
-+// static
- File* File::CreateForFileSystemFile(ExecutionContext& context,
-                                     const KURL& url,
-                                     const FileMetadata& metadata,
---- a/third_party/blink/renderer/core/clipboard/data_object.h
-+++ b/third_party/blink/renderer/core/clipboard/data_object.h
-@@ -45,6 +45,7 @@
- namespace blink {
- 
- class KURL;
-+class BlobDataHandle;
- class SystemClipboard;
- class WebDragData;
- class ExecutionContext;
-@@ -109,7 +110,8 @@
-                    const String& display_name,
-                    const String& file_system_id,
-                    scoped_refptr<FileSystemAccessDropData>
--                       file_system_access_entry = nullptr);
-+                       file_system_access_entry = nullptr,
-+                   scoped_refptr<BlobDataHandle> native_blob = nullptr);
- 
-   // Used for dragging in filesystem from the desktop.
-   void SetFilesystemId(const String& file_system_id) {
 --- a/third_party/blink/renderer/core/clipboard/data_object.cc
 +++ b/third_party/blink/renderer/core/clipboard/data_object.cc
-@@ -85,7 +85,8 @@
+@@ -85,7 +85,8 @@ DataObject* DataObject::CreateFromClipboard(ExecutionContext* context,
                  context, FilePathToString(file->path),
                  FilePathToString(file->display_name), files->file_system_id,
                  base::MakeRefCounted<FileSystemAccessDropData>(
@@ -194,7 +117,7 @@
            }
          }
        }
-@@ -309,9 +310,13 @@
+@@ -309,9 +310,13 @@ void DataObject::AddFilename(
      const String& filename,
      const String& display_name,
      const String& file_system_id,
@@ -210,7 +133,7 @@
        file_system_id, std::move(file_system_access_entry)));
  }
  
-@@ -392,7 +397,8 @@
+@@ -392,7 +397,8 @@ DataObject* DataObject::Create(ExecutionContext* context,
                has_file_system = true;
                data_object->AddFilename(context, item.filename,
                                         item.display_name, data.FilesystemId(),
@@ -220,6 +143,56 @@
              },
              [&](const WebDragData::BinaryDataItem& item) {
                data_object->AddFileSharedBuffer(
+--- a/third_party/blink/renderer/core/clipboard/data_object.h
++++ b/third_party/blink/renderer/core/clipboard/data_object.h
+@@ -45,6 +45,7 @@
+ namespace blink {
+ 
+ class KURL;
++class BlobDataHandle;
+ class SystemClipboard;
+ class WebDragData;
+ class ExecutionContext;
+@@ -109,7 +110,8 @@ class CORE_EXPORT DataObject : public GarbageCollected<DataObject>,
+                    const String& display_name,
+                    const String& file_system_id,
+                    scoped_refptr<FileSystemAccessDropData>
+-                       file_system_access_entry = nullptr);
++                       file_system_access_entry = nullptr,
++                   scoped_refptr<BlobDataHandle> native_blob = nullptr);
+ 
+   // Used for dragging in filesystem from the desktop.
+   void SetFilesystemId(const String& file_system_id) {
+--- a/third_party/blink/renderer/core/fileapi/file.cc
++++ b/third_party/blink/renderer/core/fileapi/file.cc
+@@ -185,6 +185,14 @@ File* File::CreateWithRelativePath(ExecutionContext* context,
+   return file;
+ }
+ 
++// static
++File* File::CreateWithNativeSnapshot(const String& path, const String& name,
++    const String& relative_path, scoped_refptr<BlobDataHandle> handle) {
++  return CreateFromSerialization(path,
++      name.empty() ? FilePathToString(StringToFilePath(path).BaseName()) : name,
++      relative_path, kIsUserVisible, false, 0, std::nullopt, std::move(handle));
++}
++
+ // static
+ File* File::CreateForFileSystemFile(ExecutionContext& context,
+                                     const KURL& url,
+--- a/third_party/blink/renderer/core/fileapi/file.h
++++ b/third_party/blink/renderer/core/fileapi/file.h
+@@ -100,6 +100,10 @@ class CORE_EXPORT File final : public Blob {
+   static String PathFromControlState(const FormControlState& state,
+                                      wtf_size_t& index);
+ 
++  // Adopt a browser-supplied native snapshot instead of rebuilding a path Blob.
++  static File* CreateWithNativeSnapshot(const String& path, const String& name,
++      const String& relative_path, scoped_refptr<BlobDataHandle> handle);
++
+   static File* CreateWithRelativePath(ExecutionContext* context,
+                                       const String& path,
+                                       const String& name,
 --- a/third_party/blink/renderer/core/html/forms/file_input_type.cc
 +++ b/third_party/blink/renderer/core/html/forms/file_input_type.cc
 @@ -33,6 +33,7 @@
@@ -230,7 +203,7 @@
  #include "third_party/blink/renderer/core/fileapi/file_list.h"
  #include "third_party/blink/renderer/core/frame/web_feature.h"
  #include "third_party/blink/renderer/core/html/forms/form_controller.h"
-@@ -353,17 +354,21 @@
+@@ -353,17 +354,21 @@ FileList* FileInputType::CreateFileList(ExecutionContext& context,
              << " should start with " << FilePathToString(base_dir);
          relative_path = string_path.substr(root_length).Replace('\\', '/');
        }
@@ -257,7 +230,7 @@
      } else {
        const auto& fs_info = file->get_file_system();
        FileMetadata metadata;
-@@ -561,6 +566,26 @@
+@@ -561,6 +566,26 @@ void FileInputType::SetFilesFromPaths(const Vector<String>& paths) {
  }
  
  bool FileInputType::ReceiveDroppedFiles(const DragData* drag_data) {
@@ -284,44 +257,62 @@
    Vector<String> paths;
    drag_data->AsFilePaths(paths);
    if (paths.empty())
---- a/chrome/browser/file_select_helper.cc
-+++ b/chrome/browser/file_select_helper.cc
-@@ -278,9 +278,9 @@
-   }
+--- a/third_party/blink/renderer/platform/mojo/drag_mojom_traits.cc
++++ b/third_party/blink/renderer/platform/mojo/drag_mojom_traits.cc
+@@ -103,6 +103,14 @@ StructTraits<blink::mojom::DataTransferFileDataView,
+   return mojo::NullRemote();
+ }
  
-   std::vector<FileChooserFileInfoPtr> chooser_files;
--  for (const auto& native_file : entry->results_) {
-+  for (auto& native_file : entry->results_) {
-     chooser_files.push_back(
--        FileChooserFileInfo::NewNativeFile(native_file->Clone()));
-+        FileChooserFileInfo::NewNativeFile(std::move(native_file)));
-   }
++// static
++scoped_refptr<blink::BlobDataHandle>
++StructTraits<blink::mojom::DataTransferFileDataView,
++             blink::WebDragData::FilenameItem>::
++    serialized_blob(const blink::WebDragData::FilenameItem& item) {
++  return item.blob_info.GetBlobHandle();
++}
++
+ // static
+ bool StructTraits<blink::mojom::DataTransferFileDataView,
+                   blink::WebDragData::FilenameItem>::
+@@ -113,6 +121,9 @@ bool StructTraits<blink::mojom::DataTransferFileDataView,
+       !data.ReadDisplayName(&display_name_data))
+     return false;
  
-   if (dialog_type_ == ui::SelectFileDialog::SELECT_UPLOAD_FOLDER) {
---- a/content/browser/blob_storage/file_backed_blob_factory_base.cc
-+++ b/content/browser/blob_storage/file_backed_blob_factory_base.cc
-@@ -13,6 +13,7 @@
- #include "build/build_config.h"
- #if BUILDFLAG(IS_LINUX)
- #include "content/browser/file_system_access/alloy_guest_uploads.h"
-+#include "base/process/alloy_guest_runtime.h"
- #endif
- #include "storage/browser/blob/shareable_file_reference.h"
- #include "content/browser/security/cpsp/child_process_security_policy_impl.h"
-@@ -140,7 +141,7 @@
-     RegisterBlobSyncCallback finish_callback) {
-   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M159);
++  scoped_refptr<blink::BlobDataHandle> blob;
++  if (!data.ReadSerializedBlob(&blob)) return false;
++  if (blob) out->blob_info = blink::WebBlobInfo(std::move(blob));
+   out->filename = blink::FilePathToWebString(filename_data);
+   out->display_name = blink::FilePathToWebString(display_name_data);
+   mojo::PendingRemote<::blink::mojom::blink::FileSystemAccessDataTransferToken>
+--- a/third_party/blink/renderer/platform/mojo/drag_mojom_traits.h
++++ b/third_party/blink/renderer/platform/mojo/drag_mojom_traits.h
+@@ -52,6 +52,8 @@ struct PLATFORM_EXPORT StructTraits<blink::mojom::DataTransferFileDataView,
+   static mojo::PendingRemote<
+       blink::mojom::blink::FileSystemAccessDataTransferToken>
+   file_system_access_token(const blink::WebDragData::FilenameItem& item);
++  static scoped_refptr<blink::BlobDataHandle> serialized_blob(
++      const blink::WebDragData::FilenameItem& item);
+   static bool Read(blink::mojom::DataTransferFileDataView data,
+                    blink::WebDragData::FilenameItem* out);
+ };
+--- a/ui/base/clipboard/file_info.h
++++ b/ui/base/clipboard/file_info.h
+@@ -10,6 +10,8 @@
  
--  const bool security_check_success =
-+  bool security_check_success =
-       ChildProcessSecurityPolicyImpl::GetInstance()->CanReadFile(process_id_,
-                                                                  file->path);
+ #include "base/component_export.h"
+ #include "base/files/file_path.h"
++#include "base/functional/callback_helpers.h"
++#include "base/memory/ref_counted.h"
  
-@@ -155,6 +156,7 @@
-   base::OnceClosure guest_consumer;
- #if BUILDFLAG(IS_LINUX)
-   guest_consumer = AcquireAlloyGuestUploadConsumer(GetFileSelectionFrame(), file->path);
-+  if (alloy_guest_is_runtime() && !guest_consumer) security_check_success = false;
- #endif
-   content::GetIOThreadTaskRunner({})->PostTask(
-       FROM_HERE,
+ namespace ui {
+ 
+@@ -22,6 +24,9 @@ struct COMPONENT_EXPORT(UI_BASE_FILE_INFO) FileInfo {
+ 
+   base::FilePath path;
+   base::FilePath display_name;  // Optional.
++  // Optional native resource ownership, copied with the selected file. This
++  // retains backing through native filtering; it confers no path authority.
++  scoped_refptr<base::RefCountedData<base::ScopedClosureRunner>> native_file_lifetime;
+ };
+ 
+ // Returns UTF8 file:// URL. |file_path| is expected to be an absolute path, and

@@ -9,6 +9,7 @@
 #include <vector>
 #include "base/containers/flat_set.h"
 #include "base/functional/callback.h"
+#include "base/memory/raw_ptr.h"
 #include "base/task/cancelable_task_tracker.h"
 #include "brave/components/brave_shields/core/browser/ad_block_filters_provider.h"
 namespace brave_shields {
@@ -30,7 +31,7 @@ class AdBlockFiltersProviderManager : public AdBlockFiltersProvider,
   void MaybeNotifyObserver(AdBlockFiltersProvider::Observer&,bool is_default);
   void ForceNotifyObserver(AdBlockFiltersProvider::Observer&,bool is_default);
   std::string GetNameForDebugging() override;
-  const base::flat_set<AdBlockFiltersProvider*>& GetProviders(bool is_default) const;
+  const base::flat_set<raw_ptr<AdBlockFiltersProvider>>& GetProviders(bool is_default) const;
  private:
   bool MaybeConsumeEngineStartupChangeNotification(bool);
   bool AreAllProvidersInitialized(bool) const;
@@ -42,8 +43,8 @@ class AdBlockFiltersProviderManager : public AdBlockFiltersProvider,
   };
   std::map<uint64_t,Pending> pending_;
   uint64_t next_load_=0;
-  base::flat_set<AdBlockFiltersProvider*> default_engine_filters_providers_;
-  base::flat_set<AdBlockFiltersProvider*> additional_engine_filters_providers_;
+  base::flat_set<raw_ptr<AdBlockFiltersProvider>> default_engine_filters_providers_;
+  base::flat_set<raw_ptr<AdBlockFiltersProvider>> additional_engine_filters_providers_;
   bool suppress_default_engine_startup_change_notification_=false;
   bool suppress_additional_engine_startup_change_notification_=false;
   base::CancelableTaskTracker task_tracker_;

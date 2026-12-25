@@ -262,11 +262,10 @@ TEST_F(SitePrefStoreTest, ListedPatternPairDependencyIsRemovedFromAnotherOwnersR
   EXPECT_EQ(std::string::npos, Text(Shard(a_)).find("beta.test"));
   Reopen();
   const base::Value* value = nullptr;
-  // The native provider initializes every registered dictionary when opened.
-  // Its empty projection is not a persisted grant or generated site reference.
-  ASSERT_TRUE(store_->GetValue(name, &value));
-  ASSERT_TRUE(value->is_dict());
-  EXPECT_TRUE(value->GetDict().empty());
+  // The native provider only writes a dictionary that has something to store,
+  // so neither a grant nor an empty leftover may exist.
+  EXPECT_FALSE(store_->GetValue(name, &value));
+  EXPECT_TRUE(prefs_->GetDict(name).empty());
 }
 
 TEST_F(SitePrefStoreTest, FailedRootPublicationCannotAcknowledgePartialDependencyCleanup) {

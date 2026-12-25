@@ -1,19 +1,21 @@
 --- a/browser/BUILD.gn
 +++ b/browser/BUILD.gn
-@@ -84,4 +84,5 @@
-   sources = brave_chrome_browser_sources
-   deps = brave_chrome_browser_deps + [
+@@ -94,4 +94,5 @@ source_set("core") {
+            "//brave/browser/profiles:chromium_impl",
+            "//brave/browser/ssl:chromium_impl",
 +           "//brave/alloy/app_network:browser_context",
             "//brave/browser/ui/webui:favicon_source_chromium_impl",
             "//brave/browser/ui/window_feature_controller:chromium_impl",
 --- a/browser/browser_context_keyed_service_factories.cc
 +++ b/browser/browser_context_keyed_service_factories.cc
-@@ -8,3 +8,4 @@
+@@ -7,4 +7,5 @@
+ 
  #include "base/feature_list.h"
 +#include "brave/alloy/app_network/app_network_context.h"
  #include "brave/browser/brave_account/brave_account_service_factory.h"
  #include "brave/browser/brave_adaptive_captcha/brave_adaptive_captcha_service_factory.h"
-@@ -142,3 +143,4 @@
+@@ -141,4 +142,5 @@ namespace brave {
+ 
  void EnsureBrowserContextKeyedServiceFactoriesBuilt() {
 +  alloy::EnsureAppRequestShutdownNotifierFactoryBuilt();
    brave_adaptive_captcha::BraveAdaptiveCaptchaServiceFactory::GetInstance();

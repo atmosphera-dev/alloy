@@ -1,6 +1,6 @@
 --- a/chrome/browser/optimization_guide/optimization_guide_web_contents_observer.cc
 +++ b/chrome/browser/optimization_guide/optimization_guide_web_contents_observer.cc
-@@ -215,6 +215,15 @@
+@@ -216,6 +216,15 @@ void OptimizationGuideWebContentsObserver::NotifyNavigationFinish(
    page_data.SetNavigationData(std::move(navigation_data));
  }
  
@@ -14,20 +14,20 @@
 +}
 +
  void OptimizationGuideWebContentsObserver::FlushLastNavigationData() {
-   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
    if (!web_contents()) {
-@@ -229,7 +238,7 @@
+@@ -230,7 +239,7 @@ void OptimizationGuideWebContentsObserver::AddURLsToBatchFetchBasedOnPrediction(
      content::WebContents* web_contents) {
-   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
  
 -  if (!this->web_contents())
 +  if (!this->web_contents() || !optimization_guide_keyed_service_)
      return;
-   DCHECK_EQ(this->web_contents(), web_contents);
+   CHECK_EQ(this->web_contents(), web_contents, base::NotFatalUntil::M161);
  
 --- a/chrome/browser/optimization_guide/optimization_guide_web_contents_observer.h
 +++ b/chrome/browser/optimization_guide/optimization_guide_web_contents_observer.h
-@@ -43,6 +43,7 @@
+@@ -43,6 +43,7 @@ class OptimizationGuideWebContentsObserver
  
    // Notifies |this| to flush |last_navigation_data| so metrics are recorded.
    void FlushLastNavigationData();
@@ -35,6 +35,16 @@
  
    // Tell the observer that hints for this URL should be fetched once we reach
    // onload in this |web_contents|. Note that |web_contents| must be the
+--- a/chrome/browser/safe_browsing/BUILD.gn
++++ b/chrome/browser/safe_browsing/BUILD.gn
+@@ -32,6 +32,7 @@ static_library("safe_browsing") {
+   ]
+ 
+   deps = [
++    "//brave/alloy/site_records:capabilities",
+     "//build:branding_buildflags",
+     "//chrome/app:generated_resources",
+     "//chrome/browser:browser_features",
 --- a/chrome/browser/safe_browsing/chrome_password_reuse_detection_manager_client.cc
 +++ b/chrome/browser/safe_browsing/chrome_password_reuse_detection_manager_client.cc
 @@ -10,6 +10,7 @@
@@ -45,7 +55,7 @@
  #include "build/buildflag.h"
  #include "chrome/browser/password_manager/chrome_password_manager_client.h"
  #include "chrome/browser/password_manager/factories/password_reuse_manager_factory.h"
-@@ -236,7 +237,10 @@
+@@ -236,7 +237,10 @@ void ChromePasswordReuseDetectionManagerClient::
  
  bool ChromePasswordReuseDetectionManagerClient::IsHistorySyncAccountEmail(
      const std::string& username) {
@@ -57,13 +67,3 @@
    // Password reuse detection is tied to history sync.
    syncer::SyncService* sync_service =
        SyncServiceFactory::GetForProfile(original_profile);
---- a/chrome/browser/safe_browsing/BUILD.gn
-+++ b/chrome/browser/safe_browsing/BUILD.gn
-@@ -35,6 +35,7 @@
-   ]
- 
-   deps = [
-+    "//brave/alloy/site_records:capabilities",
-     "//build:branding_buildflags",
-     "//chrome/app:generated_resources",
-     "//chrome/browser:browser_features",

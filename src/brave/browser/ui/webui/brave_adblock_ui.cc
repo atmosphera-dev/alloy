@@ -94,7 +94,7 @@ class AdblockDOMHandler:public content::WebUIMessageHandler,
     const GURL source=service->subscription_service_manager()->GetListTextFileUrl(url);if(!source.is_valid())return;
 #if BUILDFLAG(IS_ANDROID)
     web_ui()->GetWebContents()->GetDelegate()->OpenURLFromTab(web_ui()->GetWebContents(),
-        content::OpenURLParams(source,content::Referrer(),WindowOpenDisposition::NEW_FOREGROUND_TAB,ui::PAGE_TRANSITION_AUTO_TOPLEVEL,false),{});
+        content::OpenURLParams(source,content::Referrer(),WindowOpenDisposition::kNewForegroundTab,ui::PAGE_TRANSITION_AUTO_TOPLEVEL,false),{});
 #else
     auto* browser=GlobalBrowserCollection::GetInstance()->FindBrowserWithTab(web_ui()->GetWebContents());
     ShowSingletonTabOverwritingNTP(browser,source);

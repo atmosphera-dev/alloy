@@ -14,7 +14,7 @@ diff --git a/components/capture_mode/camera_video_frame_handler.cc b/components/
 diff --git a/components/capture_mode/camera_video_frame_handler.h b/components/capture_mode/camera_video_frame_handler.h
 --- a/components/capture_mode/camera_video_frame_handler.h
 +++ b/components/capture_mode/camera_video_frame_handler.h
-@@ -145,6 +145,7 @@ class CameraVideoFrameHandler
+@@ -145,6 +145,7 @@ class CAPTURE_MODE_EXPORT CameraVideoFrameHandler
    void OnStarted() override;
    void OnStartedUsingGpuDecode() override;
    void OnStopped() override;
@@ -25,7 +25,7 @@ diff --git a/components/capture_mode/camera_video_frame_handler.h b/components/c
 diff --git a/content/browser/renderer_host/media/video_capture_controller.cc b/content/browser/renderer_host/media/video_capture_controller.cc
 --- a/content/browser/renderer_host/media/video_capture_controller.cc
 +++ b/content/browser/renderer_host/media/video_capture_controller.cc
-@@ -271,6 +271,9 @@
+@@ -269,6 +269,9 @@ void VideoCaptureController::AddClient(
    if (state_ == State::kStarted) {
      event_handler->OnStarted(id);
    }
@@ -35,7 +35,7 @@ diff --git a/content/browser/renderer_host/media/video_capture_controller.cc b/c
  
    std::unique_ptr<ControllerClient> client =
        std::make_unique<ControllerClient>(id, event_handler, session_id, params);
-@@ -581,6 +584,16 @@
+@@ -574,6 +577,16 @@ void VideoCaptureController::OnError(media::VideoCaptureError error) {
    PerformForClientsWithOpenSession(base::BindRepeating(&CallOnError, error));
  }
  
@@ -52,7 +52,7 @@ diff --git a/content/browser/renderer_host/media/video_capture_controller.cc b/c
  void VideoCaptureController::OnFrameDropped(
      media::VideoCaptureFrameDropReason reason) {
    // This method implements media::VideoFrameReceiver, which implements signals
-@@ -640,6 +653,7 @@
+@@ -633,6 +646,7 @@ void VideoCaptureController::OnStartedUsingGpuDecode() {
  
  void VideoCaptureController::OnStopped() {
    CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M152);
@@ -63,7 +63,7 @@ diff --git a/content/browser/renderer_host/media/video_capture_controller.cc b/c
 diff --git a/content/browser/renderer_host/media/video_capture_controller.h b/content/browser/renderer_host/media/video_capture_controller.h
 --- a/content/browser/renderer_host/media/video_capture_controller.h
 +++ b/content/browser/renderer_host/media/video_capture_controller.h
-@@ -119,6 +119,7 @@
+@@ -116,6 +116,7 @@ class CONTENT_EXPORT VideoCaptureController
    void OnFrameReadyInBuffer(media::ReadyFrameInBuffer frame) override;
    void OnBufferRetired(int buffer_id) override;
    void OnError(media::VideoCaptureError error) override;
@@ -71,18 +71,18 @@ diff --git a/content/browser/renderer_host/media/video_capture_controller.h b/co
    void OnFrameDropped(media::VideoCaptureFrameDropReason reason) override;
    void OnNewCaptureVersion(media::CaptureVersion capture_version) override;
    void OnFrameWithEmptyRegionCapture() override;
-@@ -282,6 +283,7 @@
+@@ -274,6 +275,7 @@ class CONTENT_EXPORT VideoCaptureController
    bool has_received_frames_;
    base::TimeTicks time_of_start_request_;
  
 +  std::optional<bool> alloy_camera_muted_;
    std::optional<media::VideoCaptureFormat> video_capture_format_;
  
-   std::optional<url::Origin> first_client_origin_;
+   // As a work-around to technical limitations, we don't allow multiple
 diff --git a/content/browser/renderer_host/media/video_capture_controller_event_handler.h b/content/browser/renderer_host/media/video_capture_controller_event_handler.h
 --- a/content/browser/renderer_host/media/video_capture_controller_event_handler.h
 +++ b/content/browser/renderer_host/media/video_capture_controller_event_handler.h
-@@ -63,6 +63,8 @@
+@@ -63,6 +63,8 @@ class VideoCaptureControllerEventHandler {
  
    // A frame was dropped - OnBufferReady() was never called for this frame. In
    // other words the frame was dropped before it reached the renderer process.
@@ -94,7 +94,7 @@ diff --git a/content/browser/renderer_host/media/video_capture_controller_event_
 diff --git a/content/browser/renderer_host/media/video_capture_host.cc b/content/browser/renderer_host/media/video_capture_host.cc
 --- a/content/browser/renderer_host/media/video_capture_host.cc
 +++ b/content/browser/renderer_host/media/video_capture_host.cc
-@@ -212,6 +212,20 @@
+@@ -214,6 +214,20 @@ void VideoCaptureHost::OnBufferReady(
    it->second->OnBufferReady(std::move(mojom_buffer));
  }
  
@@ -118,7 +118,7 @@ diff --git a/content/browser/renderer_host/media/video_capture_host.cc b/content
 diff --git a/content/browser/renderer_host/media/video_capture_host.h b/content/browser/renderer_host/media/video_capture_host.h
 --- a/content/browser/renderer_host/media/video_capture_host.h
 +++ b/content/browser/renderer_host/media/video_capture_host.h
-@@ -76,6 +76,8 @@
+@@ -76,6 +76,8 @@ class CONTENT_EXPORT VideoCaptureHost
                           int buffer_id) override;
    void OnBufferReady(const VideoCaptureControllerID& controller_id,
                       const ReadyBuffer& buffer) override;
@@ -130,7 +130,7 @@ diff --git a/content/browser/renderer_host/media/video_capture_host.h b/content/
 diff --git a/media/capture/mojom/video_capture.mojom b/media/capture/mojom/video_capture.mojom
 --- a/media/capture/mojom/video_capture.mojom
 +++ b/media/capture/mojom/video_capture.mojom
-@@ -61,6 +61,8 @@
+@@ -61,6 +61,8 @@ enum VideoCaptureState {
  union VideoCaptureResult {
    VideoCaptureState state;
    media.mojom.VideoCaptureError error_code;
@@ -142,7 +142,7 @@ diff --git a/media/capture/mojom/video_capture.mojom b/media/capture/mojom/video
 diff --git a/media/capture/video/video_frame_receiver.h b/media/capture/video/video_frame_receiver.h
 --- a/media/capture/video/video_frame_receiver.h
 +++ b/media/capture/video/video_frame_receiver.h
-@@ -73,6 +73,9 @@
+@@ -73,6 +73,9 @@ class CAPTURE_EXPORT VideoFrameReceiver {
    virtual void OnCaptureConfigurationChanged() = 0;
  
    virtual void OnError(VideoCaptureError error) = 0;
@@ -155,7 +155,7 @@ diff --git a/media/capture/video/video_frame_receiver.h b/media/capture/video/vi
 diff --git a/media/capture/video/video_frame_receiver_on_task_runner.cc b/media/capture/video/video_frame_receiver_on_task_runner.cc
 --- a/media/capture/video/video_frame_receiver_on_task_runner.cc
 +++ b/media/capture/video/video_frame_receiver_on_task_runner.cc
-@@ -51,6 +51,12 @@
+@@ -51,6 +51,12 @@ void VideoFrameReceiverOnTaskRunner::OnError(VideoCaptureError error) {
                                                     receiver_, error));
  }
  
@@ -171,7 +171,7 @@ diff --git a/media/capture/video/video_frame_receiver_on_task_runner.cc b/media/
 diff --git a/media/capture/video/video_frame_receiver_on_task_runner.h b/media/capture/video/video_frame_receiver_on_task_runner.h
 --- a/media/capture/video/video_frame_receiver_on_task_runner.h
 +++ b/media/capture/video/video_frame_receiver_on_task_runner.h
-@@ -29,6 +29,7 @@
+@@ -29,6 +29,7 @@ class CAPTURE_EXPORT VideoFrameReceiverOnTaskRunner
    void OnFrameReadyInBuffer(ReadyFrameInBuffer frame) override;
    void OnBufferRetired(int buffer_id) override;
    void OnError(VideoCaptureError error) override;
@@ -182,7 +182,7 @@ diff --git a/media/capture/video/video_frame_receiver_on_task_runner.h b/media/c
 diff --git a/services/video_capture/broadcasting_receiver.cc b/services/video_capture/broadcasting_receiver.cc
 --- a/services/video_capture/broadcasting_receiver.cc
 +++ b/services/video_capture/broadcasting_receiver.cc
-@@ -208,6 +208,9 @@
+@@ -222,6 +222,9 @@ int32_t BroadcastingReceiver::AddClient(
      added_client_context.OnStarted();
      added_client_context.OnStartedUsingGpuDecode();
    }
@@ -192,7 +192,7 @@ diff --git a/services/video_capture/broadcasting_receiver.cc b/services/video_ca
  
    for (auto& buffer_context : buffer_contexts_) {
      if (buffer_context.is_retired())
-@@ -335,6 +338,15 @@
+@@ -349,6 +352,15 @@ void BroadcastingReceiver::OnError(media::VideoCaptureError error) {
    error_ = error;
  }
  
@@ -208,7 +208,7 @@ diff --git a/services/video_capture/broadcasting_receiver.cc b/services/video_ca
  void BroadcastingReceiver::OnFrameDropped(
      media::VideoCaptureFrameDropReason reason) {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-@@ -385,6 +397,7 @@
+@@ -399,6 +411,7 @@ void BroadcastingReceiver::OnStartedUsingGpuDecode() {
  
  void BroadcastingReceiver::OnStopped() {
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
@@ -227,7 +227,7 @@ diff --git a/services/video_capture/broadcasting_receiver.h b/services/video_cap
  
  #include "base/memory/weak_ptr.h"
  #include "base/sequence_checker.h"
-@@ -81,6 +82,7 @@
+@@ -81,6 +82,7 @@ class BroadcastingReceiver : public media::VideoFrameReceiver {
    void OnFrameReadyInBuffer(media::ReadyFrameInBuffer frame) override;
    void OnBufferRetired(int32_t buffer_id) override;
    void OnError(media::VideoCaptureError error) override;
@@ -235,7 +235,7 @@ diff --git a/services/video_capture/broadcasting_receiver.h b/services/video_cap
    void OnFrameDropped(media::VideoCaptureFrameDropReason reason) override;
    void OnNewCaptureVersion(media::CaptureVersion capture_version) override;
    void OnFrameWithEmptyRegionCapture() override;
-@@ -154,6 +156,7 @@
+@@ -154,6 +156,7 @@ class BroadcastingReceiver : public media::VideoFrameReceiver {
    // This is used for relaying the error event to clients that connect after the
    // OnError() call has been received.
    media::VideoCaptureError error_;
@@ -246,7 +246,7 @@ diff --git a/services/video_capture/broadcasting_receiver.h b/services/video_cap
 diff --git a/services/video_capture/public/cpp/mock_video_frame_handler.h b/services/video_capture/public/cpp/mock_video_frame_handler.h
 --- a/services/video_capture/public/cpp/mock_video_frame_handler.h
 +++ b/services/video_capture/public/cpp/mock_video_frame_handler.h
-@@ -44,6 +44,7 @@
+@@ -44,6 +44,7 @@ class MockVideoFrameHandler : public mojom::VideoFrameHandler {
                      media::mojom::VideoFrameInfoPtr*));
    MOCK_METHOD1(DoOnBufferRetired, void(int32_t));
    MOCK_METHOD1(OnError, void(media::VideoCaptureError));
@@ -257,7 +257,7 @@ diff --git a/services/video_capture/public/cpp/mock_video_frame_handler.h b/serv
 diff --git a/services/video_capture/public/cpp/receiver_media_to_mojo_adapter.cc b/services/video_capture/public/cpp/receiver_media_to_mojo_adapter.cc
 --- a/services/video_capture/public/cpp/receiver_media_to_mojo_adapter.cc
 +++ b/services/video_capture/public/cpp/receiver_media_to_mojo_adapter.cc
-@@ -66,6 +66,10 @@
+@@ -66,6 +66,10 @@ void ReceiverMediaToMojoAdapter::OnError(media::VideoCaptureError error) {
    receiver_->OnError(error);
  }
  
@@ -271,7 +271,7 @@ diff --git a/services/video_capture/public/cpp/receiver_media_to_mojo_adapter.cc
 diff --git a/services/video_capture/public/cpp/receiver_media_to_mojo_adapter.h b/services/video_capture/public/cpp/receiver_media_to_mojo_adapter.h
 --- a/services/video_capture/public/cpp/receiver_media_to_mojo_adapter.h
 +++ b/services/video_capture/public/cpp/receiver_media_to_mojo_adapter.h
-@@ -30,6 +30,7 @@
+@@ -30,6 +30,7 @@ class ReceiverMediaToMojoAdapter : public mojom::VideoFrameHandler {
    void OnFrameReadyInBuffer(mojom::ReadyFrameInBufferPtr buffer) override;
    void OnBufferRetired(int32_t buffer_id) override;
    void OnError(media::VideoCaptureError error) override;
@@ -282,7 +282,7 @@ diff --git a/services/video_capture/public/cpp/receiver_media_to_mojo_adapter.h 
 diff --git a/services/video_capture/public/cpp/receiver_mojo_to_media_adapter.cc b/services/video_capture/public/cpp/receiver_mojo_to_media_adapter.cc
 --- a/services/video_capture/public/cpp/receiver_mojo_to_media_adapter.cc
 +++ b/services/video_capture/public/cpp/receiver_mojo_to_media_adapter.cc
-@@ -52,6 +52,10 @@
+@@ -52,6 +52,10 @@ void ReceiverMojoToMediaAdapter::OnError(media::VideoCaptureError error) {
    video_frame_handler_->OnError(error);
  }
  
@@ -296,7 +296,7 @@ diff --git a/services/video_capture/public/cpp/receiver_mojo_to_media_adapter.cc
 diff --git a/services/video_capture/public/cpp/receiver_mojo_to_media_adapter.h b/services/video_capture/public/cpp/receiver_mojo_to_media_adapter.h
 --- a/services/video_capture/public/cpp/receiver_mojo_to_media_adapter.h
 +++ b/services/video_capture/public/cpp/receiver_mojo_to_media_adapter.h
-@@ -30,6 +30,7 @@
+@@ -30,6 +30,7 @@ class ReceiverMojoToMediaAdapter : public media::VideoFrameReceiver {
    void OnFrameReadyInBuffer(media::ReadyFrameInBuffer frame) override;
    void OnBufferRetired(int buffer_id) override;
    void OnError(media::VideoCaptureError error) override;
@@ -307,7 +307,7 @@ diff --git a/services/video_capture/public/cpp/receiver_mojo_to_media_adapter.h 
 diff --git a/services/video_capture/public/mojom/video_frame_handler.mojom b/services/video_capture/public/mojom/video_frame_handler.mojom
 --- a/services/video_capture/public/mojom/video_frame_handler.mojom
 +++ b/services/video_capture/public/mojom/video_frame_handler.mojom
-@@ -103,4 +103,7 @@
+@@ -103,4 +103,7 @@ interface VideoFrameHandler {
    // Indicates that the producer side has stopped and is not going to make any
    // further calls to this VideoFrameHandler.
    OnStopped();
@@ -318,7 +318,7 @@ diff --git a/services/video_capture/public/mojom/video_frame_handler.mojom b/ser
 diff --git a/services/video_capture/public/mojom/virtual_device.mojom b/services/video_capture/public/mojom/virtual_device.mojom
 --- a/services/video_capture/public/mojom/virtual_device.mojom
 +++ b/services/video_capture/public/mojom/virtual_device.mojom
-@@ -45,6 +45,9 @@
+@@ -45,6 +45,9 @@ interface SharedMemoryVirtualDevice {
    // |buffer_id|.
    OnFrameReadyInBuffer(int32 buffer_id,
                         media.mojom.VideoFrameInfo frame_info);
@@ -331,7 +331,7 @@ diff --git a/services/video_capture/public/mojom/virtual_device.mojom b/services
 diff --git a/services/video_capture/shared_memory_virtual_device_mojo_adapter.cc b/services/video_capture/shared_memory_virtual_device_mojo_adapter.cc
 --- a/services/video_capture/shared_memory_virtual_device_mojo_adapter.cc
 +++ b/services/video_capture/shared_memory_virtual_device_mojo_adapter.cc
-@@ -218,6 +218,19 @@
+@@ -218,6 +218,19 @@ void SharedMemoryVirtualDeviceMojoAdapter::OnFrameReadyInBuffer(
    buffer_pool_->RelinquishProducerReservation(buffer_id);
  }
  
@@ -351,7 +351,7 @@ diff --git a/services/video_capture/shared_memory_virtual_device_mojo_adapter.cc
  void SharedMemoryVirtualDeviceMojoAdapter::Start(
      const media::VideoCaptureParams& requested_settings,
      mojo::PendingRemote<mojom::VideoFrameHandler> handler) {
-@@ -227,6 +240,9 @@
+@@ -227,6 +240,9 @@ void SharedMemoryVirtualDeviceMojoAdapter::Start(
        &SharedMemoryVirtualDeviceMojoAdapter::OnReceiverConnectionErrorOrClose,
        base::Unretained(this)));
    video_frame_handler_->OnStarted();
@@ -361,7 +361,7 @@ diff --git a/services/video_capture/shared_memory_virtual_device_mojo_adapter.cc
  
    // Notify receiver of known buffers */
    for (auto buffer_id : known_buffer_ids_) {
-@@ -243,6 +259,9 @@
+@@ -243,6 +259,9 @@ void SharedMemoryVirtualDeviceMojoAdapter::StartInProcess(
    DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
    video_frame_handler_in_process_ = std::move(frame_handler);
    video_frame_handler_in_process_->OnStarted();
@@ -374,16 +374,16 @@ diff --git a/services/video_capture/shared_memory_virtual_device_mojo_adapter.cc
 diff --git a/services/video_capture/shared_memory_virtual_device_mojo_adapter.h b/services/video_capture/shared_memory_virtual_device_mojo_adapter.h
 --- a/services/video_capture/shared_memory_virtual_device_mojo_adapter.h
 +++ b/services/video_capture/shared_memory_virtual_device_mojo_adapter.h
-@@ -4,6 +4,8 @@
- 
+@@ -5,6 +5,8 @@
  #ifndef SERVICES_VIDEO_CAPTURE_SHARED_MEMORY_VIRTUAL_DEVICE_MOJO_ADAPTER_H_
  #define SERVICES_VIDEO_CAPTURE_SHARED_MEMORY_VIRTUAL_DEVICE_MOJO_ADAPTER_H_
-+
-+#include <optional>
  
++#include <optional>
++
  #include "base/sequence_checker.h"
  #include "media/capture/video/video_capture_buffer_pool.h"
-@@ -41,6 +43,8 @@
+ #include "media/capture/video_capture_types.h"
+@@ -41,6 +43,8 @@ class SharedMemoryVirtualDeviceMojoAdapter
        int32_t buffer_id,
        ::media::mojom::VideoFrameInfoPtr frame_info) override;
  
@@ -392,7 +392,7 @@ diff --git a/services/video_capture/shared_memory_virtual_device_mojo_adapter.h 
    // Device implementation.
    void Start(const media::VideoCaptureParams& requested_settings,
               mojo::PendingRemote<mojom::VideoFrameHandler> receiver) override;
-@@ -71,6 +75,7 @@
+@@ -71,6 +75,7 @@ class SharedMemoryVirtualDeviceMojoAdapter
    base::WeakPtr<media::VideoFrameReceiver> video_frame_handler_in_process_;
    mojo::Remote<mojom::Producer> producer_;
    scoped_refptr<media::VideoCaptureBufferPool> buffer_pool_;
@@ -403,7 +403,7 @@ diff --git a/services/video_capture/shared_memory_virtual_device_mojo_adapter.h 
 diff --git a/third_party/blink/public/platform/media/video_capture.h b/third_party/blink/public/platform/media/video_capture.h
 --- a/third_party/blink/public/platform/media/video_capture.h
 +++ b/third_party/blink/public/platform/media/video_capture.h
-@@ -68,7 +68,9 @@
+@@ -68,7 +68,9 @@ enum VideoCaptureState {
    VIDEO_CAPTURE_STATE_ERROR_CAMERA_BUSY,
    VIDEO_CAPTURE_STATE_ENDED,
    VIDEO_CAPTURE_STATE_ERROR_START_TIMEOUT,
@@ -417,7 +417,7 @@ diff --git a/third_party/blink/public/platform/media/video_capture.h b/third_par
 diff --git a/third_party/blink/public/web/modules/mediastream/media_stream_video_source.h b/third_party/blink/public/web/modules/mediastream/media_stream_video_source.h
 --- a/third_party/blink/public/web/modules/mediastream/media_stream_video_source.h
 +++ b/third_party/blink/public/web/modules/mediastream/media_stream_video_source.h
-@@ -275,6 +275,7 @@
+@@ -275,6 +275,7 @@ class BLINK_MODULES_EXPORT MediaStreamVideoSource
  
    // Sets muted state and notifies it to all registered tracks.
    virtual void SetMutedState(bool state);
@@ -425,7 +425,7 @@ diff --git a/third_party/blink/public/web/modules/mediastream/media_stream_video
  
    // An implementation must start capturing frames after this method is called.
    // When the source has started or failed to start OnStartDone must be called.
-@@ -411,6 +412,8 @@
+@@ -411,6 +412,8 @@ class BLINK_MODULES_EXPORT MediaStreamVideoSource
    void FinalizeAddPendingTracks(mojom::MediaStreamRequestResult result);
  
    void StartFrameMonitoring();
@@ -437,7 +437,7 @@ diff --git a/third_party/blink/public/web/modules/mediastream/media_stream_video
 diff --git a/third_party/blink/renderer/modules/mediastream/local_video_capturer_source.cc b/third_party/blink/renderer/modules/mediastream/local_video_capturer_source.cc
 --- a/third_party/blink/renderer/modules/mediastream/local_video_capturer_source.cc
 +++ b/third_party/blink/renderer/modules/mediastream/local_video_capturer_source.cc
-@@ -150,6 +150,13 @@
+@@ -149,6 +149,13 @@ void LocalVideoCapturerSource::OnStateUpdate(blink::VideoCaptureState state) {
        running_callback_.Run(run_state);
        break;
  
@@ -454,7 +454,7 @@ diff --git a/third_party/blink/renderer/modules/mediastream/local_video_capturer
 diff --git a/third_party/blink/renderer/modules/mediastream/media_stream_video_capturer_source.cc b/third_party/blink/renderer/modules/mediastream/media_stream_video_capturer_source.cc
 --- a/third_party/blink/renderer/modules/mediastream/media_stream_video_capturer_source.cc
 +++ b/third_party/blink/renderer/modules/mediastream/media_stream_video_capturer_source.cc
-@@ -420,6 +420,13 @@
+@@ -423,6 +423,13 @@ void MediaStreamVideoCapturerSource::OnRunStateChanged(
      const media::VideoCaptureParams& new_capture_params,
      VideoCaptureRunState run_state) {
    DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
@@ -468,7 +468,7 @@ diff --git a/third_party/blink/renderer/modules/mediastream/media_stream_video_c
    bool is_running = (run_state == VideoCaptureRunState::kRunning);
    switch (state_) {
      case kStarting:
-@@ -444,6 +451,8 @@
+@@ -447,6 +454,8 @@ void MediaStreamVideoCapturerSource::OnRunStateChanged(
            case VideoCaptureRunState::kStopped:
              result = MediaStreamRequestResult::TRACK_START_FAILURE_VIDEO;
              break;
@@ -480,7 +480,7 @@ diff --git a/third_party/blink/renderer/modules/mediastream/media_stream_video_c
 diff --git a/third_party/blink/renderer/modules/mediastream/media_stream_video_source.cc b/third_party/blink/renderer/modules/mediastream/media_stream_video_source.cc
 --- a/third_party/blink/renderer/modules/mediastream/media_stream_video_source.cc
 +++ b/third_party/blink/renderer/modules/mediastream/media_stream_video_source.cc
-@@ -499,9 +499,12 @@
+@@ -498,9 +498,12 @@ void MediaStreamVideoSource::StartFrameMonitoring() {
    if (current_format && enable_device_rotation_detection_) {
      GetTrackAdapter()->SetSourceFrameSize(current_format->frame_size);
    }
@@ -496,12 +496,10 @@ diff --git a/third_party/blink/renderer/modules/mediastream/media_stream_video_s
  }
  
  void MediaStreamVideoSource::SetReadyState(
-@@ -513,6 +516,22 @@
-     Owner().SetReadyState(state);
-   for (auto* track : tracks_)
+@@ -514,6 +517,22 @@ void MediaStreamVideoSource::SetReadyState(
      track->OnReadyStateChanged(state);
-+}
-+
+ }
+ 
 +void MediaStreamVideoSource::SetAlloyCameraMuted(bool muted) {
 +  DCHECK(GetTaskRunner()->BelongsToCurrentThread());
 +  if (!alloy_camera_controls_mute_) {
@@ -516,13 +514,15 @@ diff --git a/third_party/blink/renderer/modules/mediastream/media_stream_video_s
 +  if (!alloy_camera_controls_mute_) {
 +    SetMutedState(muted);
 +  }
- }
- 
++}
++
  void MediaStreamVideoSource::SetMutedState(bool muted_state) {
+   DVLOG(3) << "MediaStreamVideoSource::SetMutedState state=" << muted_state;
+   DCHECK(GetTaskRunner()->BelongsToCurrentThread());
 diff --git a/third_party/blink/renderer/platform/video_capture/video_capture_impl.cc b/third_party/blink/renderer/platform/video_capture/video_capture_impl.cc
 --- a/third_party/blink/renderer/platform/video_capture/video_capture_impl.cc
 +++ b/third_party/blink/renderer/platform/video_capture/video_capture_impl.cc
-@@ -738,6 +738,9 @@
+@@ -735,6 +735,9 @@ void VideoCaptureImpl::StartCapture(
      case VIDEO_CAPTURE_STATE_STARTING:
      case VIDEO_CAPTURE_STATE_STARTED:
        clients_[client_id] = client_info;
@@ -532,7 +532,7 @@ diff --git a/third_party/blink/renderer/platform/video_capture/video_capture_imp
        OnLog("VideoCaptureImpl capture is already started or starting.");
        // TODO(sheu): Allowing resolution change will require that all
        // outstanding clients of a capture session support resolution change.
-@@ -783,8 +786,9 @@
+@@ -780,8 +783,9 @@ void VideoCaptureImpl::StartCapture(
        return;
      case VIDEO_CAPTURE_STATE_PAUSED:
      case VIDEO_CAPTURE_STATE_RESUMED:
@@ -544,11 +544,10 @@ diff --git a/third_party/blink/renderer/platform/video_capture/video_capture_imp
        NOTREACHED();
    }
  }
-@@ -836,6 +840,16 @@
- void VideoCaptureImpl::OnStateChanged(
+@@ -834,6 +838,16 @@ void VideoCaptureImpl::OnStateChanged(
      media::mojom::blink::VideoCaptureResultPtr result) {
    DCHECK_CALLED_ON_VALID_THREAD(io_thread_checker_);
-+
+ 
 +  if (result->is_alloy_camera_muted()) {
 +    alloy_camera_mute_state_ = result->get_alloy_camera_muted()
 +                                  ? VIDEO_CAPTURE_STATE_ALLOY_CAMERA_MUTED
@@ -558,10 +557,11 @@ diff --git a/third_party/blink/renderer/platform/video_capture/video_capture_imp
 +    }
 +    return;
 +  }
- 
++
    // Stop the startup deadline timer as something has happened.
    startup_timeout_.Stop();
-@@ -1135,6 +1149,7 @@
+ 
+@@ -1132,6 +1146,7 @@ void VideoCaptureImpl::RestartCapture() {
  }
  
  void VideoCaptureImpl::StartCaptureInternal() {
@@ -580,7 +580,7 @@ diff --git a/third_party/blink/renderer/platform/video_capture/video_capture_imp
  
  #include "base/functional/callback.h"
  #include "base/memory/raw_ptr.h"
-@@ -240,6 +241,7 @@
+@@ -241,6 +242,7 @@ class PLATFORM_EXPORT VideoCaptureImpl
    base::TimeTicks first_frame_ref_time_;
  
    VideoCaptureState state_;
@@ -591,7 +591,7 @@ diff --git a/third_party/blink/renderer/platform/video_capture/video_capture_imp
 diff --git a/third_party/blink/renderer/platform/video_capture/video_capturer_source.h b/third_party/blink/renderer/platform/video_capture/video_capturer_source.h
 --- a/third_party/blink/renderer/platform/video_capture/video_capturer_source.h
 +++ b/third_party/blink/renderer/platform/video_capture/video_capturer_source.h
-@@ -27,6 +27,8 @@
+@@ -27,6 +27,8 @@ enum class VideoCaptureRunState {
    kSystemPermissionsError,
    kCameraBusyError,
    kStartTimeoutError,

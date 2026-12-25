@@ -1,0 +1,13 @@
+diff --git a/components/universal_optout/features.cc b/components/universal_optout/features.cc
+--- a/components/universal_optout/features.cc
++++ b/components/universal_optout/features.cc
+@@ -19,7 +19,8 @@
+ 
+ namespace universal_optout::features {
+ 
+-BASE_FEATURE(kUniversalOptOut, base::FEATURE_ENABLED_BY_DEFAULT);
++// Off in Alloy: its service keeps a dated history of use in the preferences.
++BASE_FEATURE(kUniversalOptOut, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+ BASE_FEATURE(kUniversalOptOutExtension, base::FEATURE_ENABLED_BY_DEFAULT);
+ 

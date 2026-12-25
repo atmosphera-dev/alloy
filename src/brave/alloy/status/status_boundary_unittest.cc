@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include <string>
 #include <utility>
 
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
+#include "base/no_destructor.h"
 #include "base/run_loop.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/test/allow_check_is_test_for_testing.h"
@@ -13,9 +15,14 @@
 #include "cef/include/alloy/alloy_status.h"
 #include "cef/include/cef_api_hash.h"
 #include "cef/include/cef_app.h"
+#include "cef/include/cef_client.h"
 #include "cef/include/cef_command_line.h"
 #include "cef/include/cef_request_context_handler.h"
 #include "cef/include/cef_values.h"
+#include "cef/libcef/browser/browser_host_base.h"
+#include "chrome/browser/ui/search_engines/search_engine_tab_helper.h"
+#include "chrome/browser/ui/tabs/public/tab_features.h"
+#include "components/tabs/public/tab_interface.h"
 #include "content/public/browser/network_service_util.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
@@ -187,6 +194,82 @@ TEST(RegularStatus, ExposesCapabilityAndReadOnlyProtection) {
                              CEF_CONTENT_SETTING_VALUE_DEFAULT);
 }
 
+// What the browser process' callback found, before it changed anything.
+struct StartupSwitches {
+  bool brave_defaults = false;
+  std::string disabled_features;
+};
+StartupSwitches& SwitchesBeforeApp() {
+  static base::NoDestructor<StartupSwitches> switches;
+  return *switches;
+}
+constexpr char kAppLsoUrl[] = "https://app-choice.invalid";
+
+// Runs in a fully started browser: the app's choices are the last word over
+// Brave's and CEF's default switches, and feature lists are merged.
+TEST(StartupSwitchesTest, AppChoicesSurviveBraveDefaults) {
+  auto final_line = CefCommandLine::GetGlobalCommandLine();
+  ASSERT_TRUE(final_line);
+  ASSERT_TRUE(SwitchesBeforeApp().brave_defaults);
+  ASSERT_FALSE(SwitchesBeforeApp().disabled_features.empty());
+  EXPECT_EQ(kAppLsoUrl, final_line->GetSwitchValue("lso-url").ToString());
+  EXPECT_FALSE(final_line->HasSwitch("enable-dom-distiller"));
+  EXPECT_TRUE(final_line->HasSwitch("disable-domain-reliability"));
+  const std::string enabled =
+      final_line->GetSwitchValue("enable-features").ToString();
+  EXPECT_NE(std::string::npos, enabled.find("AlloyAppEnabledFeature")) << enabled;
+  const std::string disabled =
+      final_line->GetSwitchValue("disable-features").ToString();
+  EXPECT_NE(std::string::npos,
+            disabled.find(SwitchesBeforeApp().disabled_features +
+                          ",AlloyAppDisabledFeature"))
+      << disabled;
+}
+
+class WindowlessClient final : public CefClient,
+                               public CefRenderHandler,
+                               public CefLifeSpanHandler {
+ public:
+  CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
+  CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+  void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override {
+    rect = CefRect(0, 0, 320, 240);
+  }
+  void OnPaint(CefRefPtr<CefBrowser>, PaintElementType, const RectList&,
+               const void*, int, int) override {}
+  void OnBeforeClose(CefRefPtr<CefBrowser>) override { closed.Quit(); }
+
+  base::RunLoop closed{base::RunLoop::Type::kNestableTasksAllowed};
+
+ private:
+  IMPLEMENT_REFCOUNTING(WindowlessClient);
+};
+
+// Chromium shares its tab helpers with Alloy-style browsers since 158. The ones
+// that contact servers, change per-site state or record metrics must stay out.
+TEST(AlloyStyleTab, HasNoChromeWindowHelpers) {
+  CefRefPtr<WindowlessClient> client = new WindowlessClient();
+  CefWindowInfo window;
+  window.SetAsWindowless(0);
+  auto browser = CefBrowserHost::CreateBrowserSync(
+      window, client, "about:blank", CefBrowserSettings(), nullptr,
+      CefRequestContext::GetGlobalContext());
+  ASSERT_TRUE(browser);
+  auto host = CefBrowserHostBase::FromBrowser(browser);
+  ASSERT_TRUE(host && host->GetWebContents());
+  auto* tab = tabs::TabInterface::MaybeGetFromContents(host->GetWebContents());
+  EXPECT_TRUE(tab);
+  if (tab) {
+    EXPECT_FALSE(tab->GetBrowserWindowInterface());
+    EXPECT_TRUE(tab->GetTabFeatures());
+    EXPECT_FALSE(tab->GetTabFeatures() &&
+                 tab->GetTabFeatures()->HasChromeWindowHelpersForTesting());
+    EXPECT_TRUE(SearchEngineTabHelper::From(tab));
+  }
+  browser->GetHost()->CloseBrowser(true);
+  client->closed.Run();
+}
+
 class TestApp final : public CefApp, public CefBrowserProcessHandler {
  public:
   explicit TestApp(const base::FilePath& data) : data_(data.value()) {}
@@ -198,8 +281,22 @@ class TestApp final : public CefApp, public CefBrowserProcessHandler {
   void OnBeforeCommandLineProcessing(
       const CefString& process_type,
       CefRefPtr<CefCommandLine> command_line) override {
-    if (process_type.empty())
-      command_line->AppendSwitchWithValue(alloy::kDataDirectorySwitch, data_);
+    if (!process_type.empty())
+      return;
+    command_line->AppendSwitchWithValue(alloy::kDataDirectorySwitch, data_);
+    auto& before = SwitchesBeforeApp();
+    before.brave_defaults = command_line->HasSwitch("lso-url") &&
+                            command_line->HasSwitch("enable-dom-distiller") &&
+                            command_line->HasSwitch("disable-domain-reliability");
+    before.disabled_features =
+        command_line->GetSwitchValue("disable-features").ToString();
+    command_line->AppendSwitchWithValue("lso-url", kAppLsoUrl);
+    command_line->RemoveSwitch("enable-dom-distiller");
+    command_line->AppendSwitchWithValue("enable-features",
+                                        "AlloyAppEnabledFeature");
+    command_line->AppendSwitchWithValue(
+        "disable-features",
+        before.disabled_features + ",AlloyAppDisabledFeature");
   }
 
   void OnContextInitialized() override {

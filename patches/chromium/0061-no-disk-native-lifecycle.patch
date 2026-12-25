@@ -1,6 +1,6 @@
 --- a/chrome/browser/chrome_browser_main.cc
 +++ b/chrome/browser/chrome_browser_main.cc
-@@ -1548,13 +1548,15 @@
+@@ -1557,13 +1557,15 @@ void ChromeBrowserMainParts::PreProfileInit() {
  
  #if !BUILDFLAG(IS_ANDROID)
    // Ephemeral profiles may have been left behind if the browser crashed.
@@ -23,7 +23,7 @@
  
    // Inject the publisher dependency to AppService.
    publisher_host_factory_resetter_ =
-@@ -1635,28 +1637,31 @@
+@@ -1635,28 +1637,31 @@ void ChromeBrowserMainParts::PostProfileInit(Profile* profile,
      BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
    // Delete the media history database if it still exists.
    // TODO(crbug.com/40177301): Remove this.
@@ -32,7 +32,13 @@
 -      {base::MayBlock(), base::TaskPriority::BEST_EFFORT,
 -       base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
 -      base::BindOnce(&DeleteMediaHistoryDatabase, profile->GetPath()));
--
++  if (!base::alloy::IsNoDiskProcess()) {
++    base::ThreadPool::PostTask(
++        FROM_HERE,
++        {base::MayBlock(), base::TaskPriority::BEST_EFFORT,
++         base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
++        base::BindOnce(&DeleteMediaHistoryDatabase, profile->GetPath()));
+ 
 -  // Delete the deprecated AccessibilityAnnotatorDB if it still exists.
 -  // TODO(crbug.com/531591319): Remove this in August 2027.
 -  base::ThreadPool::PostTask(
@@ -49,13 +55,6 @@
 -      {base::MayBlock(), base::TaskPriority::BEST_EFFORT,
 -       base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
 -      base::BindOnce(&DeleteDeprecatedPrivacySandboxData, profile->GetPath()));
-+  if (!base::alloy::IsNoDiskProcess()) {
-+    base::ThreadPool::PostTask(
-+        FROM_HERE,
-+        {base::MayBlock(), base::TaskPriority::BEST_EFFORT,
-+         base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN},
-+        base::BindOnce(&DeleteMediaHistoryDatabase, profile->GetPath()));
-+
 +    // Delete the deprecated AccessibilityAnnotatorDB if it still exists.
 +    // TODO(crbug.com/531591319): Remove this in August 2027.
 +    base::ThreadPool::PostTask(
@@ -79,7 +78,7 @@
  #if !BUILDFLAG(IS_ANDROID)
 --- a/chrome/browser/extensions/chrome_extension_system_factory.cc
 +++ b/chrome/browser/extensions/chrome_extension_system_factory.cc
-@@ -129,6 +129,7 @@
+@@ -134,6 +134,7 @@ ChromeExtensionSystemFactory::BuildServiceInstanceForBrowserContext(
  content::BrowserContext* ChromeExtensionSystemFactory::GetBrowserContextToUse(
      content::BrowserContext* context) const {
    return ProfileSelections::Builder()
@@ -97,7 +96,7 @@
  
  #include <array>
  #include <optional>
-@@ -2437,6 +2438,9 @@
+@@ -2640,6 +2641,9 @@ void RegisterSigninProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
  // This method should be periodically pruned of year+ old migrations.
  // See chrome/browser/prefs/README.md for details.
  void MigrateObsoleteLocalStatePrefs(PrefService* local_state) {
@@ -107,7 +106,7 @@
    [&]() -> void {
    // IMPORTANT NOTE: This code is *not* run on iOS Chrome. If a pref is migrated
    // or cleared here, and that pref is also used in iOS Chrome, it may also need
-@@ -2574,6 +2578,9 @@
+@@ -2779,6 +2783,9 @@ void MigrateObsoleteLocalStatePrefs(PrefService* local_state) {
  // See chrome/browser/prefs/README.md for details.
  void MigrateObsoleteProfilePrefs(PrefService* profile_prefs,
                                   const base::FilePath& profile_path) {
@@ -127,7 +126,7 @@
  
  #include <algorithm>
  #include <utility>
-@@ -269,6 +270,10 @@
+@@ -269,6 +270,10 @@ ProfileAttributesStorage::ProfileAttributesStorage(
            {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
             base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN})),
        user_data_dir_(user_data_dir) {
@@ -148,7 +147,7 @@
  #include "components/prefs/in_memory_pref_store.h"
  #include "components/sync_preferences/pref_service_syncable_factory.h"
  
-@@ -789,68 +790,70 @@
+@@ -801,68 +802,70 @@ void ProfileImpl::LoadPrefsForNormalStartup(bool async_prefs) {
  void ProfileImpl::DoFinalInit(CreateMode create_mode) {
    TRACE_EVENT0("browser", "ProfileImpl::DoFinalInit");
  
@@ -281,7 +280,7 @@
  
    // Background mode and plugins are not used with all profiles. These use
    // KeyedServices that might not be available such as the ExtensionSystem for
-@@ -900,7 +903,9 @@
+@@ -912,7 +915,9 @@ void ProfileImpl::DoFinalInit(CreateMode create_mode) {
    // Listen for bookmark model load, to bootstrap the sync service.
    // Not necessary for profiles that don't have a BookmarkModel.
    // On CrOS sync service will be initialized after sign in.
@@ -292,7 +291,7 @@
    if (model) {
      // `BookmarkModelLoadedObserver` destroys itself eventually, when loading
      // completes.
-@@ -925,7 +930,9 @@
+@@ -937,7 +942,9 @@ void ProfileImpl::DoFinalInit(CreateMode create_mode) {
  
    PushMessagingServiceImpl::InitializeForProfile(this);
  
@@ -303,7 +302,7 @@
  
    content::URLDataSource::Add(this,
                                std::make_unique<PrefsInternalsSource>(this));
-@@ -960,18 +967,22 @@
+@@ -972,18 +979,22 @@ void ProfileImpl::DoFinalInit(CreateMode create_mode) {
  
    NotifyProfileInitializationComplete();
  
@@ -318,13 +317,12 @@
  
    // The Privacy Metrics service should start alongside each profile session.
 -  PrivacyMetricsServiceFactory::GetForProfile(this);
--
++  if (!base::alloy::IsNoDiskProcess()) {
++    PrivacyMetricsServiceFactory::GetForProfile(this);
+ 
 -  // The Privacy Sandbox service must be created with the profile to ensure that
 -  // preference reconciliation occurs.
 -  PrivacySandboxServiceFactory::GetForProfile(this);
-+  if (!base::alloy::IsNoDiskProcess()) {
-+    PrivacyMetricsServiceFactory::GetForProfile(this);
-+
 +    // The Privacy Sandbox service must be created with the profile to ensure
 +    // that preference reconciliation occurs.
 +    PrivacySandboxServiceFactory::GetForProfile(this);
@@ -332,7 +330,7 @@
  
  #if BUILDFLAG(IS_ANDROID)
    // The password settings service needs to start listening to settings
-@@ -986,9 +997,11 @@
+@@ -1062,9 +1073,11 @@ void ProfileImpl::DoFinalInit(CreateMode create_mode) {
  
    // The announcement notification  service might not be available for some
    // irregular profiles, like the System Profile.
@@ -347,7 +345,7 @@
    }
  
    // Request an OriginTrialsControllerDelegate to ensure it is initialized.
-@@ -1012,6 +1025,9 @@
+@@ -1088,6 +1101,9 @@ void ProfileImpl::set_last_selected_directory(const base::FilePath& path) {
  }
  
  ProfileImpl::~ProfileImpl() {
@@ -357,7 +355,7 @@
    MaybeSendDestroyedNotification();
  
  #if BUILDFLAG(ENABLE_SESSION_SERVICE)
-@@ -1044,7 +1060,7 @@
+@@ -1120,7 +1136,7 @@ ProfileImpl::~ProfileImpl() {
      ProfileDestroyer::DestroyOTRProfileImmediately(otr_profile);
  
  #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
@@ -366,7 +364,7 @@
        !extensions::ChromeContentBrowserClientExtensionsPart::
            AreExtensionsDisabledForProfile(this)) {
      ExtensionPrefValueMap* pref_value_map =
-@@ -1097,6 +1113,10 @@
+@@ -1173,6 +1189,10 @@ std::string ProfileImpl::GetProfileUserName() const {
  
  std::unique_ptr<content::ZoomLevelDelegate>
  ProfileImpl::CreateZoomLevelDelegate(const base::FilePath& partition_path) {
@@ -377,7 +375,7 @@
    return std::make_unique<ChromeZoomLevelPrefs>(
        GetPrefs(), GetPath(), partition_path,
        zoom::ZoomEventManager::GetForBrowserContext(this)->GetWeakPtr());
-@@ -1154,7 +1174,8 @@
+@@ -1231,7 +1251,8 @@ void ProfileImpl::DestroyOffTheRecordProfile(Profile* otr_profile) {
    otr_profiles_.erase(profile_id);
  #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
    // Extensions are only supported on primary OTR profile.
@@ -387,7 +385,7 @@
        !extensions::ChromeContentBrowserClientExtensionsPart::
            AreExtensionsDisabledForProfile(this)) {
      ExtensionPrefValueMap* pref_value_map =
-@@ -1202,6 +1223,12 @@
+@@ -1279,6 +1300,12 @@ ExtensionSpecialStoragePolicy* ProfileImpl::GetExtensionSpecialStoragePolicy() {
  
  void ProfileImpl::OnLocaleReady(CreateMode create_mode) {
    TRACE_EVENT0("browser", "ProfileImpl::OnLocaleReady");
@@ -400,7 +398,7 @@
  
    // Migrate obsolete prefs.
    MigrateObsoleteProfilePrefs(GetPrefs(), GetPath());
-@@ -1255,6 +1282,10 @@
+@@ -1332,6 +1359,10 @@ void ProfileImpl::OnSyncToSigninMigrationMaybeCompleted(
    }
  #endif
  
@@ -411,7 +409,7 @@
    g_browser_process->profile_manager()->InitProfileUserPrefs(this);
  
  #if BUILDFLAG(IS_CHROMEOS)
-@@ -1273,7 +1304,9 @@
+@@ -1350,7 +1381,9 @@ void ProfileImpl::OnSyncToSigninMigrationMaybeCompleted(
  
    FullBrowserTransitionManager::Get()->OnProfileCreated(this);
  
@@ -422,7 +420,7 @@
    DoFinalInit(create_mode);
  }
  
-@@ -1315,9 +1348,11 @@
+@@ -1392,9 +1425,11 @@ void ProfileImpl::OnPrefsLoaded(CreateMode create_mode, bool success) {
    // SessionService depends on Profile::GetPrefs() and therefore shouldn't be
    // forced initialized before prefs are loaded. Starting this Timer before
    // that point resulted in a racy use-before-initialized in the past.
@@ -437,7 +435,7 @@
  #endif
  }
  
-@@ -1328,6 +1363,9 @@
+@@ -1405,6 +1440,9 @@ bool ProfileImpl::WasCreatedByVersionOrLater(const std::string& version) {
  }
  
  bool ProfileImpl::ShouldRestoreOldSessionCookies() {
@@ -447,7 +445,7 @@
  #if BUILDFLAG(IS_ANDROID)
    SessionStartupPref startup_pref(SessionStartupPref::GetDefaultStartupType());
    return startup_pref.ShouldRestoreLastSession();
-@@ -1341,10 +1379,13 @@
+@@ -1418,10 +1456,13 @@ bool ProfileImpl::ShouldRestoreOldSessionCookies() {
  }
  
  bool ProfileImpl::ShouldPersistSessionCookies() const {
@@ -462,7 +460,7 @@
  #if BUILDFLAG(IS_ANDROID)
    // On Android, Session Storage doesn't support restore. So, we always clear
    // session storage on open. As such, we don't need to signal it from the
-@@ -1376,6 +1417,9 @@
+@@ -1454,6 +1495,9 @@ const PrefService* ProfileImpl::GetPrefs() const {
  }
  
  ChromeZoomLevelPrefs* ProfileImpl::GetZoomLevelPrefs() {
@@ -472,7 +470,7 @@
    return static_cast<ChromeZoomLevelPrefs*>(
        GetDefaultStoragePartition()->GetZoomLevelDelegate());
  }
-@@ -1383,8 +1427,16 @@
+@@ -1461,8 +1505,16 @@ ChromeZoomLevelPrefs* ProfileImpl::GetZoomLevelPrefs() {
  // TODO(crbug.com/40526371): Remove this function.
  PrefService* ProfileImpl::GetReadOnlyOffTheRecordPrefs() {
    if (!dummy_otr_prefs_) {
@@ -491,7 +489,7 @@
    }
    return dummy_otr_prefs_.get();
  }
-@@ -1590,6 +1642,9 @@
+@@ -1668,6 +1720,9 @@ void ProfileImpl::StopCreateSessionServiceTimer() {
  }
  
  void ProfileImpl::EnsureSessionServiceCreated() {
@@ -503,7 +501,7 @@
  #endif
 --- a/chrome/browser/profiles/profile_impl.h
 +++ b/chrome/browser/profiles/profile_impl.h
-@@ -220,6 +220,10 @@
+@@ -220,6 +220,10 @@ class ProfileImpl : public Profile {
    // initialization.
    void OnSyncToSigninMigrationMaybeCompleted(CreateMode create_mode);
  
@@ -524,26 +522,25 @@
  
  #include <stdint.h>
  
-@@ -463,11 +464,13 @@
+@@ -462,11 +463,13 @@ ProfileManager::ProfileManager(const base::FilePath& user_data_dir)
    profile_manager_android_ = std::make_unique<ProfileManagerAndroid>(this);
  #endif
  
 -  if (ProfileShortcutManager::IsFeatureEnabled() && !user_data_dir_.empty())
 -    profile_shortcut_manager_ = ProfileShortcutManager::Create(this);
--
--  zombie_metrics_timer_.Start(FROM_HERE, base::Minutes(30), this,
--                              &ProfileManager::RecordZombieMetrics);
 +  if (!base::alloy::IsNoDiskProcess()) {
 +    if (ProfileShortcutManager::IsFeatureEnabled() && !user_data_dir_.empty())
 +      profile_shortcut_manager_ = ProfileShortcutManager::Create(this);
-+
+ 
+-  zombie_metrics_timer_.Start(FROM_HERE, base::Minutes(30), this,
+-                              &ProfileManager::RecordZombieMetrics);
 +    zombie_metrics_timer_.Start(FROM_HERE, base::Minutes(30), this,
 +                                &ProfileManager::RecordZombieMetrics);
 +  }
  }
  
  ProfileManager::~ProfileManager() {
-@@ -1186,6 +1189,9 @@
+@@ -1189,6 +1192,9 @@ void ProfileManager::AutoloadProfiles() {
  }
  
  void ProfileManager::InitProfileUserPrefs(Profile* profile) {
@@ -553,7 +550,7 @@
    TRACE_EVENT0("browser", "ProfileManager::InitProfileUserPrefs");
    ProfileAttributesStorage& storage = GetProfileAttributesStorage();
  
-@@ -1444,8 +1450,10 @@
+@@ -1449,8 +1455,10 @@ void ProfileManager::RemoveKeepAlive(Profile* profile,
    // When removing the last keep alive of an ephemeral profile, schedule the
    // profile for deletion if it is not yet marked.
    bool ephemeral =
@@ -565,30 +562,16 @@
    if (ephemeral && !marked_for_deletion &&
        GetTotalRefCount(info->keep_alives) == 1) {
      delete_profile_helper_->ScheduleEphemeralProfileForDeletion(
-@@ -1544,13 +1552,15 @@
+@@ -1549,7 +1557,7 @@ void ProfileManager::DoFinalInit(ProfileInfo* profile_info,
  
    // Delete browsing data specified by the ClearBrowsingDataOnExitList policy
    // if they were not properly deleted on the last browser shutdown.
--  auto* browsing_data_lifetime_manager =
--      ChromeBrowsingDataLifetimeManagerFactory::GetForProfile(profile);
--  if (browsing_data_lifetime_manager && !profile->IsOffTheRecord() &&
--      profile->GetPrefs()->GetBoolean(
--          browsing_data::prefs::kClearBrowsingDataOnExitDeletionPending)) {
--    browsing_data_lifetime_manager->ClearBrowsingDataForOnExitPolicy(
--        /*keep_browser_alive=*/false);
-+  if (!base::alloy::IsNoDiskProcess()) {
-+    auto* browsing_data_lifetime_manager =
-+        ChromeBrowsingDataLifetimeManagerFactory::GetForProfile(profile);
-+    if (browsing_data_lifetime_manager && !profile->IsOffTheRecord() &&
-+        profile->GetPrefs()->GetBoolean(
-+            browsing_data::prefs::kClearBrowsingDataOnExitDeletionPending)) {
-+      browsing_data_lifetime_manager->ClearBrowsingDataForOnExitPolicy(
-+          /*keep_browser_alive=*/false);
-+    }
-   }
- }
- 
-@@ -1564,7 +1574,13 @@
+-  if (!profile->IsOffTheRecord() &&
++  if (!base::alloy::IsNoDiskProcess() && !profile->IsOffTheRecord() &&
+       profile->GetPrefs()->GetBoolean(
+           browsing_data::prefs::kClearBrowsingDataOnExitDeletionPending)) {
+     // This may be expensive so only do it after other conditions are
+@@ -1573,7 +1581,13 @@ void ProfileManager::DoFinalInitForServices(Profile* profile,
    TRACE_EVENT0("browser", "ProfileManager::DoFinalInitForServices");
  
  #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
@@ -603,7 +586,7 @@
  #if BUILDFLAG(IS_CHROMEOS)
    bool are_extensions_allowed_for_profile =
        ash::IsSigninBrowserContext(profile) ||
-@@ -1598,13 +1614,16 @@
+@@ -1607,10 +1621,13 @@ void ProfileManager::DoFinalInitForServices(Profile* profile,
        ->Get(profile)
        ->GetSupervisedUserExtensionsDelegate()
        ->UpdateManagementPolicyRegistration();
@@ -612,20 +595,14 @@
  
 -  // Ensure NavigationPredictorKeyedService is started.
 -  NavigationPredictorKeyedServiceFactory::GetForProfile(profile);
--
--  // Ensure PreloadingModelKeyedService is started.
--  PreloadingModelKeyedServiceFactory::GetForProfile(profile);
 +  if (!base::alloy::IsNoDiskProcess()) {
 +    // Ensure NavigationPredictorKeyedService is started.
 +    NavigationPredictorKeyedServiceFactory::GetForProfile(profile);
-+
-+    // Ensure PreloadingModelKeyedService is started.
-+    PreloadingModelKeyedServiceFactory::GetForProfile(profile);
 +  }
  
    IdentityManagerFactory::GetForProfile(profile)->OnNetworkInitialized();
    AccountReconcilorFactory::GetForProfile(profile);
-@@ -1613,8 +1632,9 @@
+@@ -1619,8 +1636,9 @@ void ProfileManager::DoFinalInitForServices(Profile* profile,
    SigninManagerAndroidFactory::GetForProfile(profile);
  #endif
  
@@ -636,7 +613,7 @@
  #endif  // BUILDFLAG(ENABLE_BOUND_SESSION_CREDENTIALS)
  
    // Initialization needs to happen after the browser context is available
-@@ -1624,6 +1644,7 @@
+@@ -1630,6 +1648,7 @@ void ProfileManager::DoFinalInitForServices(Profile* profile,
  #if BUILDFLAG(IS_WIN) && BUILDFLAG(ENABLE_DICE_SUPPORT)
    signin_util::SigninWithCredentialProviderIfPossible(profile);
  #endif
@@ -644,7 +621,7 @@
  
    // TODO(accessibility): Dynamically create AccessibilityLabelsService when
    // needed and destroy it when no longer needed.
-@@ -1638,6 +1659,9 @@
+@@ -1644,6 +1663,9 @@ void ProfileManager::DoFinalInitForServices(Profile* profile,
  }
  
  void ProfileManager::DoFinalInitLogging(Profile* profile) {
@@ -654,9 +631,9 @@
    TRACE_EVENT0("browser", "ProfileManager::DoFinalInitLogging");
    base::UmaHistogramCounts100("Profile.NumberOfProfilesAtProfileInit",
                                GetNumberOfProfiles());
-@@ -1772,6 +1796,10 @@
+@@ -1780,6 +1802,10 @@ void ProfileManager::UnloadProfile(const base::FilePath& profile_dir) {
  
-   DCHECK(profiles_info_.contains(profile_dir));
+   CHECK(profiles_info_.contains(profile_dir), base::NotFatalUntil::M162);
  
 +  if (base::alloy::IsNoDiskProcess()) {
 +    profiles_info_.erase(profile_dir);
@@ -665,7 +642,7 @@
    bool ephemeral =
        IsRegisteredAsEphemeral(&GetProfileAttributesStorage(), profile_dir);
    bool marked_for_deletion = IsProfileDirectoryMarkedForDeletion(profile_dir);
-@@ -1994,7 +2022,7 @@
+@@ -2002,7 +2028,7 @@ ProfileManager::ProfileInfo* ProfileManager::RegisterOwnedProfile(
    ProfileInfo* info_raw = info.get();
    profiles_info_.insert(
        std::make_pair(profile_ptr->GetPath(), std::move(info)));
@@ -674,7 +651,7 @@
      ever_loaded_profiles_.insert(profile_ptr->GetPath());
    return info_raw;
  }
-@@ -2011,7 +2039,7 @@
+@@ -2019,7 +2045,7 @@ ProfileManager::ProfileInfo* ProfileManager::RegisterUnownedProfile(
    auto info = ProfileInfo::FromUnownedProfile(profile);
    ProfileInfo* info_raw = info.get();
    profiles_info_.insert(std::make_pair(path, std::move(info)));
@@ -683,7 +660,7 @@
      ever_loaded_profiles_.insert(path);
    return info_raw;
  }
-@@ -2023,6 +2051,9 @@
+@@ -2031,6 +2057,9 @@ ProfileManager::ProfileInfo* ProfileManager::GetProfileInfoByPath(
  }
  
  void ProfileManager::AddProfileToStorage(Profile* profile) {
@@ -693,7 +670,7 @@
    TRACE_EVENT0("browser", "ProfileManager::AddProfileToCache");
    if (profile->IsGuestSession() || profile->IsSystemProfile())
      return;
-@@ -2119,6 +2150,9 @@
+@@ -2127,6 +2156,9 @@ void ProfileManager::SetNonPersonalProfilePrefs(Profile* profile) {
  }
  
  void ProfileManager::SaveActiveProfiles() {
@@ -701,9 +678,9 @@
 +    return;
 +  }
    PrefService* local_state = g_browser_process->local_state();
-   DCHECK(local_state);
+   CHECK(local_state, base::NotFatalUntil::M162);
    ScopedListPrefUpdate update(local_state, prefs::kProfilesLastActive);
-@@ -2198,6 +2232,9 @@
+@@ -2206,6 +2238,9 @@ void ProfileManager::OnProfileDestructionComplete(
  }
  
  void ProfileManager::SetProfileAsLastUsed(Profile* last_active) {
@@ -713,8 +690,8 @@
  #if !BUILDFLAG(IS_ANDROID)
    // The profile may incorrectly become "active" during its destruction, caused
    // by the UI teardown. See https://crbug.com/40686320
-@@ -2267,8 +2304,9 @@
-   DCHECK(profile);
+@@ -2275,8 +2310,9 @@ void ProfileManager::OnBrowserOpened(BrowserWindowInterface* browser) {
+   CHECK(profile, base::NotFatalUntil::M162);
  
    if (!profile->IsOffTheRecord() &&
 -      !IsRegisteredAsEphemeral(&GetProfileAttributesStorage(),
@@ -725,7 +702,7 @@
        browser->GetType() != BrowserWindowInterface::Type::TYPE_APP &&
        ++browser_counts_[profile] == 1) {
      active_profiles_.push_back(profile);
-@@ -2292,6 +2330,11 @@
+@@ -2300,6 +2336,11 @@ void ProfileManager::OnBrowserClosed(BrowserWindowInterface* browser) {
        SaveActiveProfiles();
    }
  
@@ -747,7 +724,7 @@
  
  #include <optional>
  
-@@ -514,7 +515,8 @@
+@@ -514,7 +515,8 @@ bool PathProvider(int key, base::FilePath* result) {
  
    // TODO(bauerb): http://crbug.com/41025680
    base::ScopedAllowBlocking allow_blocking;
@@ -767,7 +744,7 @@
  
  #include <algorithm>
  #include <cmath>
-@@ -228,6 +229,14 @@
+@@ -228,6 +229,14 @@ CleanExitBeacon::CleanExitBeacon(const std::wstring& backup_registry_key,
  
  void CleanExitBeacon::Initialize() {
    DCHECK(!initialized_);
@@ -782,7 +759,7 @@
  
    if (!user_data_dir_.empty()) {
      // Platforms that pass an empty path do so deliberately. They should not
-@@ -280,6 +289,12 @@
+@@ -280,6 +289,12 @@ bool CleanExitBeacon::IsExtendedSafeModeSupported() const {
  void CleanExitBeacon::WriteBeaconValue(bool exited_cleanly,
                                         bool is_extended_safe_mode) {
    DCHECK(initialized_);
@@ -806,7 +783,7 @@
  
  #include <stddef.h>
  #include <stdint.h>
-@@ -2200,7 +2201,9 @@
+@@ -2223,7 +2225,9 @@ ExtensionPrefs::ExtensionPrefs(
        extension_pref_value_map_(extension_pref_value_map),
        clock_(clock),
        extensions_disabled_(extensions_disabled) {
@@ -817,24 +794,21 @@
  
    // Ensure that any early observers are watching before prefs are initialized.
    for (auto* observer : early_observers)
-@@ -2208,17 +2211,19 @@
+@@ -2231,17 +2235,19 @@ ExtensionPrefs::ExtensionPrefs(
  
    InitPrefStore();
  
 -  MigrateDeprecatedDisableReasons();
--
--  CleanUpCdpInstalledExtensions();
--
--  CleanUpDuplicateSubEventFilters();
--
--  CleanUpEmptyFilteredEventLists();
 +  if (!alloy::site_records::RequestContextPolicy::IsNoDisk(*browser_context_)) {
 +    MigrateDeprecatedDisableReasons();
-+
+ 
+-  CleanUpCdpInstalledExtensions();
 +    CleanUpCdpInstalledExtensions();
-+
+ 
+-  CleanUpDuplicateSubEventFilters();
 +    CleanUpDuplicateSubEventFilters();
-+
+ 
+-  CleanUpEmptyFilteredEventLists();
 +    CleanUpEmptyFilteredEventLists();
  
  #if BUILDFLAG(IS_CHROMEOS)

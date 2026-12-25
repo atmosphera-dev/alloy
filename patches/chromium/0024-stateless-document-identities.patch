@@ -1,14 +1,14 @@
 --- a/chrome/browser/chrome_content_browser_client.cc
 +++ b/chrome/browser/chrome_content_browser_client.cc
-@@ -52,6 +52,7 @@
- #include "base/types/expected.h"
+@@ -53,6 +53,7 @@
  #include "base/types/expected_macros.h"
+ #include "base/types/optional_ref.h"
  #include "base/values.h"
 +#include "brave/alloy/site_records/request_context_policy.h"
  #include "build/android_buildflags.h"
  #include "build/branding_buildflags.h"
  #include "build/build_config.h"
-@@ -7983,6 +7984,14 @@
+@@ -8157,6 +8158,14 @@ void ChromeContentBrowserClient::GetMediaDeviceIDSalt(
    url::Origin top_frame_origin = rfh->GetMainFrame()->GetLastCommittedOrigin();
    content::BrowserContext* browser_context = rfh->GetBrowserContext();
  
@@ -33,7 +33,7 @@
  #include "build/build_config.h"
  #include "build/buildflag.h"
  #include "chrome/browser/content_settings/one_time_permission_provider.h"
-@@ -111,14 +112,18 @@
+@@ -112,14 +113,18 @@ scoped_refptr<RefcountedKeyedService>
  
    Profile* profile = static_cast<Profile*>(context);
    // extensions::ContentSettingsService::Get() needs the original profile.
@@ -54,7 +54,7 @@
  
    bool should_record_metrics = profiles::IsRegularUserProfile(profile);
    scoped_refptr<HostContentSettingsMap> settings_map(new HostContentSettingsMap(
-@@ -144,21 +149,24 @@
+@@ -145,21 +150,24 @@ scoped_refptr<RefcountedKeyedService>
  #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
    // These must be registered before before the HostSettings are passed over to
    // the IOThread.  Simplest to do this on construction.
@@ -68,11 +68,6 @@
 -          // the case where profile->IsOffTheRecord() is true? And what is the
 -          // interaction with profile->IsGuestSession()?
 -          false));
--
--  settings_map->RegisterProvider(
--      ProviderType::kExtensionInstallTimePermissionProvider,
--      std::make_unique<extensions::ExtensionInstallTimePermissionProvider>(
--          context, extensions::ExtensionRegistry::Get(context)));
 +  if (!stateless) {
 +    settings_map->RegisterProvider(
 +        ProviderType::kCustomExtensionProvider,
@@ -90,13 +85,17 @@
 +        std::make_unique<extensions::ExtensionInstallTimePermissionProvider>(
 +            context, extensions::ExtensionRegistry::Get(context)));
 +  }
-+
+ 
+-  settings_map->RegisterProvider(
+-      ProviderType::kExtensionInstallTimePermissionProvider,
+-      std::make_unique<extensions::ExtensionInstallTimePermissionProvider>(
+-          context, extensions::ExtensionRegistry::Get(context)));
  #endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
  
    supervised_user::FamilyLinkSettingsService* family_link_settings_service =
 --- a/content/browser/BUILD.gn
 +++ b/content/browser/BUILD.gn
-@@ -3637,6 +3637,8 @@
+@@ -3667,6 +3667,8 @@ source_set("browser") {
  
    sources += [ "alloy_network_generation.cc", "alloy_network_generation.h" ]
  
@@ -107,15 +106,15 @@
  if (is_android) {
 --- a/content/browser/renderer_host/render_frame_host_impl.cc
 +++ b/content/browser/renderer_host/render_frame_host_impl.cc
-@@ -205,6 +205,7 @@
+@@ -199,6 +199,7 @@
  #include "content/common/navigation_client.mojom.h"
  #include "content/common/navigation_params_utils.h"
  #include "content/public/browser/active_url_message_filter.h"
 +#include "content/public/browser/alloy_document_identity.h"
  #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/child_process_termination_info.h"
  #include "content/public/browser/clipboard_types.h"
- #include "content/public/browser/content_browser_client.h"
-@@ -16614,6 +16615,7 @@
+@@ -16955,6 +16956,7 @@ bool RenderFrameHostImpl::DidCommitNavigationInternal(
          navigation_request->network_restrictions_id());
      SetAlloyNetworkGenerationForDocument(
          this, navigation_request->GetAlloyNetworkGeneration());
@@ -125,7 +124,7 @@
      // DevTools tries to intercepts requests.
 --- a/content/public/browser/BUILD.gn
 +++ b/content/public/browser/BUILD.gn
-@@ -32,6 +32,7 @@
+@@ -32,6 +32,7 @@ source_set("browser_sources") {
      "active_url_message_filter.h",
      "allow_service_worker_result.cc",
      "allow_service_worker_result.h",

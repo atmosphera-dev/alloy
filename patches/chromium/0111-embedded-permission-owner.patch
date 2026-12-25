@@ -1,3 +1,82 @@
+--- a/brave/components/content_settings/core/browser/brave_content_settings_pref_provider.cc
++++ b/brave/components/content_settings/core/browser/brave_content_settings_pref_provider.cc
+@@ -116,8 +116,13 @@ void BravePrefProvider::CopyPluginSettingsForMigration(PrefService* prefs) {
+ BravePrefProvider::BravePrefProvider(PrefService* prefs,
+                                      bool off_the_record,
+                                      bool store_last_modified,
+-                                     bool restore_session)
+-    : PrefProvider(prefs, off_the_record, store_last_modified, restore_session),
++                                     bool restore_session,
++                                     bool isolated)
++    : PrefProvider(prefs,
++                   off_the_record,
++                   store_last_modified,
++                   restore_session,
++                   isolated),
+       initialized_(false),
+       store_last_modified_(store_last_modified),
+       weak_factory_(this) {
+--- a/brave/components/content_settings/core/browser/brave_content_settings_pref_provider.h
++++ b/brave/components/content_settings/core/browser/brave_content_settings_pref_provider.h
+@@ -38,7 +38,8 @@ class BravePrefProvider : public PrefProvider {
+   BravePrefProvider(PrefService* prefs,
+                     bool off_the_record,
+                     bool store_last_modified,
+-                    bool restore_session);
++                    bool restore_session,
++                    bool isolated = false);
+   BravePrefProvider(const BravePrefProvider&) = delete;
+   BravePrefProvider& operator=(const BravePrefProvider&) = delete;
+   ~BravePrefProvider() override;
+--- a/chrome/browser/bluetooth/chrome_bluetooth_delegate.cc
++++ b/chrome/browser/bluetooth/chrome_bluetooth_delegate.cc
+@@ -81,9 +81,10 @@ ChromeBluetoothDelegate::AllowWebBluetoothForDocument(
+   if (result != AllowWebBluetoothResult::kAllow) {
+     return result;
+   }
+-  if (HostContentSettingsMapFactory::GetForFrame(frame)->GetContentSetting(
+-          requesting.GetURL(), embedding.GetURL(),
+-          ContentSettingsType::BLUETOOTH_GUARD) == CONTENT_SETTING_BLOCK) {
++  auto* map = HostContentSettingsMapFactory::GetForFrame(frame);
++  if (!map || map->GetContentSetting(requesting.GetURL(), embedding.GetURL(),
++                                     ContentSettingsType::BLUETOOTH_GUARD) ==
++                  CONTENT_SETTING_BLOCK) {
+     return AllowWebBluetoothResult::kBlockPolicy;
+   }
+   return result;
+@@ -94,10 +95,11 @@ bool ChromeBluetoothDelegate::IsBluetoothScanningBlockedForDocument(
+     content::RenderFrameHost* frame,
+     const url::Origin& requesting,
+     const url::Origin& embedding) {
+-  return IsBluetoothScanningBlocked(context, requesting, embedding) ||
+-         HostContentSettingsMapFactory::GetForFrame(frame)->GetContentSetting(
+-             requesting.GetURL(), embedding.GetURL(),
+-             ContentSettingsType::BLUETOOTH_SCANNING) == CONTENT_SETTING_BLOCK;
++  auto* map = HostContentSettingsMapFactory::GetForFrame(frame);
++  return !map || IsBluetoothScanningBlocked(context, requesting, embedding) ||
++         map->GetContentSetting(requesting.GetURL(), embedding.GetURL(),
++                                ContentSettingsType::BLUETOOTH_SCANNING) ==
++             CONTENT_SETTING_BLOCK;
+ }
+ 
+ void ChromeBluetoothDelegate::BlockBluetoothScanningForDocument(
+@@ -105,10 +107,12 @@ void ChromeBluetoothDelegate::BlockBluetoothScanningForDocument(
+     content::RenderFrameHost* frame,
+     const url::Origin& requesting,
+     const url::Origin& embedding) {
+-  HostContentSettingsMapFactory::GetForFrame(frame)
+-      ->SetContentSettingDefaultScope(requesting.GetURL(), embedding.GetURL(),
+-                                      ContentSettingsType::BLUETOOTH_SCANNING,
+-                                      CONTENT_SETTING_BLOCK);
++  if (scoped_refptr<HostContentSettingsMap> map =
++          HostContentSettingsMapFactory::GetForFrame(frame)) {
++    map->SetContentSettingDefaultScope(requesting.GetURL(), embedding.GetURL(),
++                                       ContentSettingsType::BLUETOOTH_SCANNING,
++                                       CONTENT_SETTING_BLOCK);
++  }
+ }
+ 
+ std::string ChromeBluetoothDelegate::GetWebBluetoothBlocklist() {
 --- a/chrome/browser/content_settings/host_content_settings_map_factory.cc
 +++ b/chrome/browser/content_settings/host_content_settings_map_factory.cc
 @@ -62,62 +62,101 @@
@@ -95,7 +174,7 @@
 +          Profile::FromBrowserContext(frame->GetBrowserContext()))));
 +}
  }  // namespace
-+
+ 
 +bool HostContentSettingsMapFactory::UsesScopedSettings(
 +    content::RenderFrameHost* frame) {
 +  if (!content::AlloyDocumentStateAdmitted(frame))
@@ -114,7 +193,7 @@
 +  return content::GetAlloyEmbeddedStateForDocument(frame).backing !=
 +         Backing::kRealSite;
 +}
- 
++
  HostContentSettingsMap* HostContentSettingsMapFactory::GetForFrame(
      content::RenderFrameHost* frame) {
    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
@@ -140,7 +219,7 @@
  }
  
  KeyedService* HostContentSettingsMapFactory::GetStatelessDocumentService(
-@@ -124,14 +159,11 @@
+@@ -126,14 +165,11 @@ KeyedService* HostContentSettingsMapFactory::GetStatelessDocumentService(
      base::OnceCallback<std::unique_ptr<KeyedService>(HostContentSettingsMap*)>
          factory) {
    DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
@@ -159,18 +238,18 @@
  }
  
  HostContentSettingsMapFactory::HostContentSettingsMapFactory()
-@@ -185,7 +217,7 @@
+@@ -188,7 +224,7 @@ HostContentSettingsMapFactory* HostContentSettingsMapFactory::GetInstance() {
  }
  
  scoped_refptr<RefcountedKeyedService>
 -    HostContentSettingsMapFactory::BuildServiceInstanceFor(
 +HostContentSettingsMapFactory::BuildServiceInstanceFor(
      content::BrowserContext* context) const {
-   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M161);
  
 --- a/chrome/browser/content_settings/host_content_settings_map_factory.h
 +++ b/chrome/browser/content_settings/host_content_settings_map_factory.h
-@@ -22,7 +22,9 @@
+@@ -22,7 +22,9 @@ class HostContentSettingsMapFactory
    static HostContentSettingsMap* GetForProfile(
        content::BrowserContext* browser_context);
    static HostContentSettingsMapFactory* GetInstance();
@@ -181,41 +260,9 @@
    static HostContentSettingsMap* GetForFrame(content::RenderFrameHost* frame);
    static KeyedService* GetStatelessDocumentService(
        content::RenderFrameHost* frame,
---- a/content/public/browser/BUILD.gn
-+++ b/content/public/browser/BUILD.gn
-@@ -587,6 +587,7 @@
-   }
- 
-   public_deps = [
-+    "//brave/alloy/site_records:embedded_state",
-     "//base",
-     "//build:chromecast_buildflags",
-     "//components/download/public/common:public",
---- a/chrome/browser/permissions/permission_actions_history_factory.cc
-+++ b/chrome/browser/permissions/permission_actions_history_factory.cc
-@@ -25,7 +25,7 @@
-     return nullptr;
-   }
-   auto* profile = Profile::FromBrowserContext(frame->GetBrowserContext());
--  if (!alloy::site_records::RequestContextPolicy::IsStateless(*profile)) {
-+  if (!HostContentSettingsMapFactory::UsesScopedSettings(frame)) {
-     return GetForProfile(profile);
-   }
-   static const int type_key = 0;
---- a/chrome/browser/permissions/permission_decision_auto_blocker_factory.cc
-+++ b/chrome/browser/permissions/permission_decision_auto_blocker_factory.cc
-@@ -26,7 +26,7 @@
-     return nullptr;
-   }
-   auto* profile = Profile::FromBrowserContext(frame->GetBrowserContext());
--  if (!alloy::site_records::RequestContextPolicy::IsStateless(*profile)) {
-+  if (!HostContentSettingsMapFactory::UsesScopedSettings(frame)) {
-     return GetForProfile(profile);
-   }
-   static const int type_key = 0;
 --- a/chrome/browser/permissions/chrome_permissions_client.cc
 +++ b/chrome/browser/permissions/chrome_permissions_client.cc
-@@ -294,17 +294,15 @@
+@@ -296,17 +296,15 @@ HostContentSettingsMap* ChromePermissionsClient::GetSettingsMap(
  }
  
  HostContentSettingsMap* ChromePermissionsClient::GetSettingsMapForDocument(
@@ -240,7 +287,7 @@
  }
  
  bool ChromePermissionsClient::RequiresDocumentPermissionContext(
-@@ -315,30 +314,30 @@
+@@ -322,30 +320,30 @@ permissions::PermissionActionsHistory*
  ChromePermissionsClient::GetPermissionActionsHistoryForDocument(
      content::BrowserContext* context,
      content::RenderFrameHost* frame) {
@@ -287,24 +334,24 @@
  }
  
  void ChromePermissionsClient::SetPermissionSettingForDocument(
-@@ -347,22 +346,22 @@
+@@ -354,22 +352,22 @@ void ChromePermissionsClient::SetPermissionSettingForDocument(
      ContentSettingsType type,
      const PermissionSetting& setting,
      const content_settings::ContentSettingConstraints& constraints) {
 -  if (!alloy::site_records::RequestContextPolicy::IsStateless(
 -          *browser_context)) {
-+  auto* frame = request.alloy_document.AsRenderFrameHostIfValid();
+-    return PermissionsClient::SetPermissionSettingForDocument(
+-        browser_context, request, type, setting, constraints);
+-  }
+   auto* frame = request.alloy_document.AsRenderFrameHostIfValid();
+-  if (!frame || browser_context->ShutdownStarted()) {
 +  if (!frame || browser_context->ShutdownStarted() ||
 +      frame->GetBrowserContext() != browser_context)
-+    return;
+     return;
 +  if (!HostContentSettingsMapFactory::UsesScopedSettings(frame)) {
-     return PermissionsClient::SetPermissionSettingForDocument(
-         browser_context, request, type, setting, constraints);
++    return PermissionsClient::SetPermissionSettingForDocument(
++        browser_context, request, type, setting, constraints);
    }
--  auto* frame = request.alloy_document.AsRenderFrameHostIfValid();
--  if (!frame || browser_context->ShutdownStarted()) {
--    return;
--  }
    auto document_constraints = constraints.Clone();
 -  // All decisions end with the document. Keep any shorter native expiry,
 -  // without a profile-wide one-time grant tracker or activity timestamps.
@@ -319,38 +366,221 @@
      map->SetPermissionSettingDefaultScope(request.requesting_origin,
                                            request.embedding_origin, type,
                                            setting, document_constraints);
---- a/components/permissions/permissions_client.cc
-+++ b/components/permissions/permissions_client.cc
-@@ -78,22 +78,15 @@
- content::RenderFrameHost* PermissionsClient::GetPermissionRequestDocument(
-     content::BrowserContext* context,
-     const PermissionRequestData& request) {
--  if (RequiresOriginalPermissionDocument(context)) {
--    auto* frame = request.alloy_document.AsRenderFrameHostIfValid();
--    return frame && GetSettingsMapForDocument(context, frame) ? frame : nullptr;
--  }
--  return content::RenderFrameHost::FromID(
--      request.id.global_render_frame_host_id());
-+  auto* frame = request.alloy_document.AsRenderFrameHostIfValid();
-+  return frame && GetSettingsMapForDocument(context, frame) ? frame : nullptr;
+--- a/chrome/browser/permissions/permission_actions_history_factory.cc
++++ b/chrome/browser/permissions/permission_actions_history_factory.cc
+@@ -25,7 +25,7 @@ PermissionActionsHistoryFactory::GetForFrame(content::RenderFrameHost* frame) {
+     return nullptr;
+   }
+   auto* profile = Profile::FromBrowserContext(frame->GetBrowserContext());
+-  if (!alloy::site_records::RequestContextPolicy::IsStateless(*profile)) {
++  if (!HostContentSettingsMapFactory::UsesScopedSettings(frame)) {
+     return GetForProfile(profile);
+   }
+   static const int type_key = 0;
+--- a/chrome/browser/permissions/permission_decision_auto_blocker_factory.cc
++++ b/chrome/browser/permissions/permission_decision_auto_blocker_factory.cc
+@@ -26,7 +26,7 @@ PermissionDecisionAutoBlockerFactory::GetForFrame(
+     return nullptr;
+   }
+   auto* profile = Profile::FromBrowserContext(frame->GetBrowserContext());
+-  if (!alloy::site_records::RequestContextPolicy::IsStateless(*profile)) {
++  if (!HostContentSettingsMapFactory::UsesScopedSettings(frame)) {
+     return GetForProfile(profile);
+   }
+   static const int type_key = 0;
+--- a/components/content_settings/core/browser/content_settings_pref.cc
++++ b/components/content_settings/core/browser/content_settings_pref.cc
+@@ -152,12 +152,14 @@ ContentSettingsPref::ContentSettingsPref(
+     bool off_the_record,
+     bool restore_session,
+     NotifyObserversCallback notify_callback,
+-    PrepareProjectionCallback prepare_callback)
++    PrepareProjectionCallback prepare_callback,
++    bool inherit_user_settings)
+     : content_type_(content_type),
+       prefs_(prefs),
+       registrar_(registrar),
+       pref_name_(pref_name),
+       off_the_record_(off_the_record),
++      inherit_user_settings_(inherit_user_settings),
+       restore_session_(restore_session),
+       updating_preferences_(false),
+       notify_callback_(notify_callback),
+@@ -165,7 +167,8 @@ ContentSettingsPref::ContentSettingsPref(
+       clock_(base::DefaultClock::GetInstance()) {
+   DCHECK(prefs_);
+   content_settings::ContentSettingsRegistry::GetInstance();
+-  ReadContentSettingsFromPref();
++  if (inherit_user_settings_)
++    ReadContentSettingsFromPref();
+ 
+   registrar_->AddProjection(pref_name_,
+                   base::BindRepeating(&ContentSettingsPref::PreparePrefChange,
+@@ -203,8 +206,8 @@ void ContentSettingsPref::SetWebsiteSetting(
+   DCHECK(thread_checker_.CalledOnValidThread());
+   DCHECK(prefs_);
+   DCHECK(primary_pattern != ContentSettingsPattern::Wildcard() ||
+-         BRAVE_SET_WEBSITE_SETTING
+-         secondary_pattern != ContentSettingsPattern::Wildcard());
++         BRAVE_SET_WEBSITE_SETTING secondary_pattern !=
++             ContentSettingsPattern::Wildcard());
+ 
+   // Update in memory value map.
+   auto* map_to_modify = &off_the_record_value_map_;
+@@ -350,7 +353,7 @@ void ContentSettingsPref::ReadSettingsFromDictionary(
+ 
+     // Get settings dictionary for the current pattern string, and read
+     // settings from the dictionary.
+-    if(!i.second.is_dict()) {
++    if (!i.second.is_dict()) {
+       LOG(ERROR) << "Invalid settings dictionary for pattern string: "
+                  << pattern_str << " with value: " << i.second.DebugString();
+       continue;
+@@ -484,6 +487,8 @@ bool ContentSettingsPref::ShouldRemoveSetting(
  }
  
- content::RenderFrameHost* PermissionsClient::GetPermissionRequestDocument(
-     content::BrowserContext* context,
-     const PermissionRequest& request) {
--  if (RequiresOriginalPermissionDocument(context)) {
--    auto* frame = request.alloy_document().AsRenderFrameHostIfValid();
--    return frame && GetSettingsMapForDocument(context, frame) ? frame : nullptr;
--  }
--  return content::RenderFrameHost::FromID(request.get_requesting_frame_id());
-+  auto* frame = request.alloy_document().AsRenderFrameHostIfValid();
-+  return frame && GetSettingsMapForDocument(context, frame) ? frame : nullptr;
+ base::OnceClosure ContentSettingsPref::PreparePrefChange() {
++  if (!inherit_user_settings_)
++    return {};
+   DCHECK(thread_checker_.CalledOnValidThread());
+ 
+   if (updating_preferences_)
+--- a/components/content_settings/core/browser/content_settings_pref.h
++++ b/components/content_settings/core/browser/content_settings_pref.h
+@@ -57,7 +57,8 @@ class ContentSettingsPref {
+                       bool off_the_record,
+                       bool restore_session,
+                       NotifyObserversCallback notify_callback,
+-                      PrepareProjectionCallback prepare_callback = {});
++                      PrepareProjectionCallback prepare_callback = {},
++                      bool inherit_user_settings = true);
+ 
+   ContentSettingsPref(const ContentSettingsPref&) = delete;
+   ContentSettingsPref& operator=(const ContentSettingsPref&) = delete;
+@@ -131,6 +132,7 @@ class ContentSettingsPref {
+   const std::string pref_name_;
+ 
+   bool off_the_record_;
++  const bool inherit_user_settings_;
+ 
+   bool restore_session_;
+ 
+--- a/components/content_settings/core/browser/content_settings_pref_provider.cc
++++ b/components/content_settings/core/browser/content_settings_pref_provider.cc
+@@ -150,9 +150,11 @@ void PrefProvider::RegisterProfilePrefs(
+ PrefProvider::PrefProvider(PrefService* prefs,
+                            bool off_the_record,
+                            bool store_last_modified,
+-                           bool restore_session)
++                           bool restore_session,
++                           bool isolated)
+     : prefs_(prefs),
+       off_the_record_(off_the_record),
++      isolated_(isolated),
+       store_last_modified_(store_last_modified),
+       clock_(base::DefaultClock::GetInstance()) {
+   TRACE_EVENT_BEGIN("startup", "PrefProvider::PrefProvider");
+@@ -179,13 +181,14 @@ PrefProvider::PrefProvider(PrefService* prefs,
+       continue;
+     }
+     content_settings_prefs_.insert(std::make_pair(
+-        info->type(), std::make_unique<ContentSettingsPref>(
+-                          info->type(), prefs_, &pref_change_registrar_,
+-                          info->pref_name(), off_the_record_, restore_session,
+-                          base::BindRepeating(&PrefProvider::Notify,
+-                                              base::Unretained(this)),
+-                          base::BindRepeating(&PrefProvider::PrepareDependentSettings,
+-                                              base::Unretained(this), info->type()))));
++        info->type(),
++        std::make_unique<ContentSettingsPref>(
++            info->type(), prefs_, &pref_change_registrar_, info->pref_name(),
++            off_the_record_, restore_session,
++            base::BindRepeating(&PrefProvider::Notify, base::Unretained(this)),
++            base::BindRepeating(&PrefProvider::PrepareDependentSettings,
++                                base::Unretained(this), info->type()),
++            !isolated_)));
+   }
+ 
+ #if !BUILDFLAG(IS_IOS)
+@@ -221,13 +224,14 @@ void PrefProvider::EnableDocumentPermissionState() {
+                     ContentSettingsType::PERMISSION_ACTIONS_HISTORY}) {
+     const auto* info = WebsiteSettingsRegistry::GetInstance()->Get(type);
+     content_settings_prefs_.emplace(
+-        type, std::make_unique<ContentSettingsPref>(
+-                  type, prefs_, &pref_change_registrar_, info->pref_name(),
+-                  true, false,
+-                  base::BindRepeating(&PrefProvider::Notify,
+-                                      base::Unretained(this)),
+-                  base::BindRepeating(&PrefProvider::PrepareDependentSettings,
+-                                      base::Unretained(this), type)));
++        type,
++        std::make_unique<ContentSettingsPref>(
++            type, prefs_, &pref_change_registrar_, info->pref_name(), true,
++            false,
++            base::BindRepeating(&PrefProvider::Notify, base::Unretained(this)),
++            base::BindRepeating(&PrefProvider::PrepareDependentSettings,
++                                base::Unretained(this), type),
++            !isolated_));
+   }
  }
  
- PermissionActionsHistory*
+--- a/components/content_settings/core/browser/content_settings_pref_provider.h
++++ b/components/content_settings/core/browser/content_settings_pref_provider.h
+@@ -38,7 +38,8 @@ class PrefProvider : public UserModifiableProvider {
+   PrefProvider(PrefService* prefs,
+                bool off_the_record,
+                bool store_last_modified,
+-               bool restore_session);
++               bool restore_session,
++               bool isolated = false);
+ 
+   PrefProvider(const PrefProvider&) = delete;
+   PrefProvider& operator=(const PrefProvider&) = delete;
+@@ -135,6 +136,7 @@ class PrefProvider : public UserModifiableProvider {
+   raw_ptr<PrefService> prefs_;
+ 
+   const bool off_the_record_;
++  const bool isolated_;
+   bool document_permission_state_ = false;
+ 
+   bool store_last_modified_;
+--- a/components/content_settings/core/browser/host_content_settings_map.cc
++++ b/components/content_settings/core/browser/host_content_settings_map.cc
+@@ -294,7 +294,8 @@ HostContentSettingsMap::HostContentSettingsMap(PrefService* prefs,
+                                                bool is_off_the_record,
+                                                bool store_last_modified,
+                                                bool restore_session,
+-                                               bool should_record_metrics)
++                                               bool should_record_metrics,
++                                               bool isolated_document_state)
+     : RefcountedKeyedService(base::SingleThreadTaskRunner::GetCurrentDefault()),
+ #ifndef NDEBUG
+       used_from_thread_id_(base::PlatformThread::CurrentId()),
+@@ -314,7 +315,8 @@ HostContentSettingsMap::HostContentSettingsMap(PrefService* prefs,
+   policy_provider->AddObserver(this);
+ 
+   auto pref_provider_ptr = std::make_unique<content_settings::PrefProvider>(
+-      prefs_, is_off_the_record_, store_last_modified_, restore_session);
++      prefs_, is_off_the_record_, store_last_modified_, restore_session,
++      isolated_document_state);
+   pref_provider_ = pref_provider_ptr.get();
+   content_settings_providers_[ProviderType::kPrefProvider] =
+       std::move(pref_provider_ptr);
+--- a/components/content_settings/core/browser/host_content_settings_map.h
++++ b/components/content_settings/core/browser/host_content_settings_map.h
+@@ -85,7 +85,8 @@ class HostContentSettingsMap : public content_settings::Observer,
+                          bool is_off_the_record,
+                          bool store_last_modified,
+                          bool restore_session,
+-                         bool should_record_metrics);
++                         bool should_record_metrics,
++                         bool isolated_document_state = false);
+ 
+   HostContentSettingsMap(const HostContentSettingsMap&) = delete;
+   HostContentSettingsMap& operator=(const HostContentSettingsMap&) = delete;
 --- a/components/permissions/permission_context_base.cc
 +++ b/components/permissions/permission_context_base.cc
-@@ -93,11 +93,13 @@
+@@ -94,11 +94,13 @@ void LogPermissionBlockedMessage(content::RenderFrameHost* rfh,
  }  // namespace
  
  // static
@@ -368,7 +598,7 @@
  
  PermissionContextBase_ChromiumImpl::PermissionContextBase_ChromiumImpl(
      content::BrowserContext* browser_context,
-@@ -308,7 +310,8 @@
+@@ -316,7 +318,8 @@ bool PermissionContextBase_ChromiumImpl::UsesAutomaticEmbargo() const {
    return true;
  }
  
@@ -378,7 +608,7 @@
      const PermissionRequestID& id) const {
    const auto request = pending_requests_.find(id.ToString());
  
-@@ -324,17 +327,15 @@
+@@ -332,17 +335,15 @@ GURL PermissionContextBase_ChromiumImpl::GetEffectiveEmbedderOrigin(
    return PermissionUtil::GetLastCommittedOriginAsURL(rfh->GetMainFrame());
  }
  
@@ -402,7 +632,7 @@
  
    std::unique_ptr<PermissionResolver> resolver =
        CreatePermissionResolver(request_data.permission_descriptor);
-@@ -364,7 +365,8 @@
+@@ -372,7 +373,8 @@ content::PermissionResult PermissionContextBase_ChromiumImpl::GetPermissionStatu
    return native_result;
  }
  
@@ -412,7 +642,7 @@
      const PermissionResolver& resolver,
      content::RenderFrameHost* render_frame_host,
      const GURL& requesting_origin,
-@@ -516,7 +518,8 @@
+@@ -525,7 +527,8 @@ content::PermissionResult PermissionContextBase_ChromiumImpl::GetPermissionStatu
                                     retrieved_permission_data);
  }
  
@@ -422,7 +652,7 @@
      const blink::mojom::PermissionDescriptorPtr& permission_descriptor,
      content::RenderFrameHost* render_frame_host,
      const GURL& requesting_origin,
-@@ -541,8 +544,8 @@
+@@ -550,8 +553,8 @@ bool PermissionContextBase_ChromiumImpl::IsPermissionAvailableToOrigins(
      // possible as this corresponds to the requirements of the secure contexts
      // spec and matches what is implemented in blink. Right now we just check
      // the top level and requesting origins.
@@ -433,7 +663,7 @@
          !network::IsUrlPotentiallyTrustworthy(embedding_origin)) {
        return false;
      }
-@@ -596,8 +599,9 @@
+@@ -605,8 +608,9 @@ PermissionContextBase_ChromiumImpl::UpdatePermissionStatusWithDeviceStatus(
    return result;
  }
  
@@ -445,7 +675,7 @@
    if (!content_settings::WebsiteSettingsRegistry::GetInstance()->Get(
            content_settings_type())) {
      return;
-@@ -621,7 +625,8 @@
+@@ -630,7 +634,8 @@ bool PermissionContextBase_ChromiumImpl::IsPermissionKillSwitchOn() const {
    return param == kPermissionsKillSwitchBlockedValue;
  }
  
@@ -455,7 +685,7 @@
      content::RenderFrameHost* render_frame_host,
      const GURL& requesting_origin,
      const GURL& embedding_origin) const {
-@@ -644,15 +649,16 @@
+@@ -653,15 +658,16 @@ void PermissionContextBase_ChromiumImpl::DecidePermission(
    // origin displayed in the prompt should never differ from the top-level
    // origin. Storage access API requests are excluded as they are expected to
    // request permissions from the frame origin needing access.
@@ -475,7 +705,7 @@
      std::move(callback).Run(
          content::PermissionResult(PermissionStatus::DENIED));
      return;
-@@ -672,10 +678,11 @@
+@@ -681,10 +687,11 @@ void PermissionContextBase_ChromiumImpl::DecidePermission(
    }
  
    auto decided_cb = base::BindRepeating(
@@ -491,8 +721,7 @@
    PermissionRequestID permission_request_id = request_data->id;
  
    std::unique_ptr<PermissionRequest> request =
-@@ -698,11 +705,9 @@
-     const permissions::PermissionPromptDecision& decision,
+@@ -708,10 +715,8 @@ void PermissionContextBase_ChromiumImpl::PermissionDecided(
      const PermissionRequestData& request_data) {
    if (retired_requests_.contains(request_data.id.ToString())) return;
    const bool has_authority =
@@ -505,7 +734,7 @@
    if (has_authority) {
      UserMadePermissionDecision(request_data.id, request_data.requesting_origin,
                                 request_data.embedding_origin,
-@@ -731,7 +736,8 @@
+@@ -741,7 +746,8 @@ void PermissionContextBase_ChromiumImpl::PermissionDecided(
                        persist, /*permission_result=*/nullptr, decision);
  }
  
@@ -515,7 +744,7 @@
    return browser_context_;
  }
  
-@@ -806,7 +812,8 @@
+@@ -816,7 +822,8 @@ void PermissionContextBase_ChromiumImpl::MaybeUpdateCachedHasDevicePermission(
    }
  }
  
@@ -525,7 +754,7 @@
      const PermissionRequestData& request_data,
      const permissions::PermissionPromptDecision& decision) {
    // Note that rfh may be null, see crbug.com/426909787.
-@@ -830,9 +837,7 @@
+@@ -840,9 +847,7 @@ void PermissionContextBase_ChromiumImpl::NotifyPermissionSet(
      bool persist,
      const content::PermissionResult* permission_result,
      const permissions::PermissionPromptDecision& decision) {
@@ -536,7 +765,7 @@
                                                                request_data)) {
      std::move(callback).Run(
          content::PermissionResult(PermissionStatus::DENIED));
-@@ -871,7 +876,8 @@
+@@ -881,7 +886,8 @@ void PermissionContextBase_ChromiumImpl::NotifyPermissionSet(
      content::WebContents* web_contents =
          content::WebContents::FromRenderFrameHost(rfh);
      request->second.first->set_request_finished_callback(base::BindOnce(
@@ -546,7 +775,7 @@
          weak_factory_.GetWeakPtr(), web_contents, request_data.id,
          std::move(callback), decision.overall_decision, new_permission_result));
    } else {
-@@ -879,19 +885,21 @@
+@@ -889,19 +895,21 @@ void PermissionContextBase_ChromiumImpl::NotifyPermissionSet(
    }
  }
  
@@ -578,7 +807,7 @@
    // unavailable. We compare the device status with the cached status and notify
 --- a/components/permissions/permission_request_manager.cc
 +++ b/components/permissions/permission_request_manager.cc
-@@ -924,7 +924,8 @@
+@@ -993,7 +993,8 @@ bool PermissionRequestManager::RecreateView() {
    // has an initiated permission prompt. If a flow model is not created even
    // though a permission prompt has been requested, it will cause a crash.
    if (PermissionUtil::ShouldCurrentRequestUsePermissionElementSecondaryUI(
@@ -588,7 +817,7 @@
      if (!embedded_prompt_flow_model_) {
        embedded_prompt_flow_model_ =
            std::make_unique<EmbeddedPermissionPromptFlowModel>(web_contents(),
-@@ -1438,9 +1439,7 @@
+@@ -1507,9 +1508,7 @@ void PermissionRequestManager::CurrentRequestsDecided(
    }
  
    for (auto& request : requests_) {
@@ -599,38 +828,48 @@
                                                                  *request)) {
        continue;
      }
+--- a/components/permissions/permissions_client.cc
++++ b/components/permissions/permissions_client.cc
+@@ -78,22 +78,15 @@ void PermissionsClient::SetPermissionSettingForDocument(
+ content::RenderFrameHost* PermissionsClient::GetPermissionRequestDocument(
+     content::BrowserContext* context,
+     const PermissionRequestData& request) {
+-  if (RequiresOriginalPermissionDocument(context)) {
+-    auto* frame = request.alloy_document.AsRenderFrameHostIfValid();
+-    return frame && GetSettingsMapForDocument(context, frame) ? frame : nullptr;
+-  }
+-  return content::RenderFrameHost::FromID(
+-      request.id.global_render_frame_host_id());
++  auto* frame = request.alloy_document.AsRenderFrameHostIfValid();
++  return frame && GetSettingsMapForDocument(context, frame) ? frame : nullptr;
+ }
+ 
+ content::RenderFrameHost* PermissionsClient::GetPermissionRequestDocument(
+     content::BrowserContext* context,
+     const PermissionRequest& request) {
+-  if (RequiresOriginalPermissionDocument(context)) {
+-    auto* frame = request.alloy_document().AsRenderFrameHostIfValid();
+-    return frame && GetSettingsMapForDocument(context, frame) ? frame : nullptr;
+-  }
+-  return content::RenderFrameHost::FromID(request.get_requesting_frame_id());
++  auto* frame = request.alloy_document().AsRenderFrameHostIfValid();
++  return frame && GetSettingsMapForDocument(context, frame) ? frame : nullptr;
+ }
+ 
+ PermissionActionsHistory*
 --- a/content/browser/worker_host/dedicated_worker_host.cc
 +++ b/content/browser/worker_host/dedicated_worker_host.cc
 @@ -3,8 +3,8 @@
  // found in the LICENSE file.
  
  #include "content/browser/worker_host/dedicated_worker_host.h"
-+#include "content/browser/alloy_embedded_state.h"
- #include "content/browser/buckets/alloy_embedded_bucket_storage.h"
--#include "content/browser/alloy_embedded_state.h"
+-#include "content/browser/buckets/alloy_embedded_bucket_storage.h"
+ #include "content/browser/alloy_embedded_state.h"
++#include "content/browser/buckets/alloy_embedded_bucket_storage.h"
  
  #include <memory>
  #include <optional>
-@@ -242,8 +242,8 @@
-     mojo::PendingReceiver<blink::mojom::LockManager> receiver) {
-   GetStoragePartitionImpl()->BindLockManager(
-       GetWorkerStorageKey(), GetToken().value(), std::move(receiver));
--  GetStoragePartitionImpl()->GetLockManager()->AddLockObserver(GetToken().value(),
--                                                            this);
-+  GetStoragePartitionImpl()->GetLockManager()->AddLockObserver(
-+      GetToken().value(), this);
- }
- 
- bool DedicatedWorkerHost::OnLockContention() {
-@@ -561,7 +561,6 @@
-     worker_client_security_state_->cross_origin_embedder_policy =
-         result->main_script_load_params->response_head->parsed_headers
-             ->cross_origin_embedder_policy;
--
-   }
- 
-   // The worker global scope's document isolation policy is the same as its
-@@ -928,16 +927,17 @@
+@@ -990,16 +990,17 @@ void DedicatedWorkerHost::CreatePermissionService(
      const url::Origin& origin,
      mojo::PendingReceiver<blink::mojom::PermissionService> receiver) {
    DCHECK_CURRENTLY_ON(BrowserThread::UI);
@@ -644,15 +883,14 @@
    }
    auto* owner = GetAncestorRenderFrameHost();
 -  if (!owner) {
--    return;
--  }
 +  if (!owner || owner->GetStorageKey() != GetWorkerStorageKey() ||
 +      !AlloyDocumentStateAdmitted(owner))
-+    return;
+     return;
+-  }
    PermissionServiceContext::GetOrCreateForWorkerDocument(owner,
                                                           GetProcessHost())
        ->CreateServiceForWorker(origin, std::move(receiver));
-@@ -1071,8 +1071,10 @@
+@@ -1133,8 +1134,10 @@ void DedicatedWorkerHost::GetFileSystemAccessManager(
        GetWorkerStorageKey().origin().GetURL(), GetAncestorRenderFrameHostId(),
        /*is_worker=*/true);
    binding_context.document = ancestor_document_;
@@ -665,7 +903,7 @@
  }
  
  #if BUILDFLAG(ENABLE_COMPUTE_PRESSURE)
-@@ -1227,11 +1229,12 @@
+@@ -1289,11 +1292,12 @@ blink::StorageKey DedicatedWorkerHost::GetBucketStorageKey() {
  
  blink::mojom::PermissionStatus DedicatedWorkerHost::GetPermissionStatus(
      blink::PermissionType permission_type) {
@@ -681,7 +919,7 @@
        return blink::mojom::PermissionStatus::DENIED;
      }
      return owner->GetBrowserContext()
-@@ -1271,7 +1274,8 @@
+@@ -1333,7 +1337,8 @@ void DedicatedWorkerHost::BindCacheStorageInternal(
    if (dip_reporter_) {
      dip_reporter_->Clone(dip_reporter.InitWithNewPipeAndPassReceiver());
    }
@@ -691,7 +929,7 @@
        cross_origin_embedder_policy(), std::move(coep_reporter),
        worker_client_security_state_->document_isolation_policy,
        std::move(dip_reporter), bucket_locator, std::move(receiver));
-@@ -1282,7 +1286,8 @@
+@@ -1344,7 +1349,8 @@ void DedicatedWorkerHost::GetSandboxedFileSystemForBucket(
      const std::vector<std::string>& directory_path_components,
      blink::mojom::BucketHost::GetDirectoryCallback callback) {
    GetAlloyWorkerBucketDirectory(*GetProcessHost(), *this,
@@ -701,276 +939,13 @@
  }
  
  storage::BucketClientInfo DedicatedWorkerHost::GetBucketClientInfo() const {
---- a/chrome/browser/bluetooth/chrome_bluetooth_delegate.cc
-+++ b/chrome/browser/bluetooth/chrome_bluetooth_delegate.cc
-@@ -81,9 +81,10 @@
-   if (result != AllowWebBluetoothResult::kAllow) {
-     return result;
-   }
--  if (HostContentSettingsMapFactory::GetForFrame(frame)->GetContentSetting(
--          requesting.GetURL(), embedding.GetURL(),
--          ContentSettingsType::BLUETOOTH_GUARD) == CONTENT_SETTING_BLOCK) {
-+  auto* map = HostContentSettingsMapFactory::GetForFrame(frame);
-+  if (!map || map->GetContentSetting(requesting.GetURL(), embedding.GetURL(),
-+                                     ContentSettingsType::BLUETOOTH_GUARD) ==
-+                  CONTENT_SETTING_BLOCK) {
-     return AllowWebBluetoothResult::kBlockPolicy;
-   }
-   return result;
-@@ -94,10 +95,11 @@
-     content::RenderFrameHost* frame,
-     const url::Origin& requesting,
-     const url::Origin& embedding) {
--  return IsBluetoothScanningBlocked(context, requesting, embedding) ||
--         HostContentSettingsMapFactory::GetForFrame(frame)->GetContentSetting(
--             requesting.GetURL(), embedding.GetURL(),
--             ContentSettingsType::BLUETOOTH_SCANNING) == CONTENT_SETTING_BLOCK;
-+  auto* map = HostContentSettingsMapFactory::GetForFrame(frame);
-+  return !map || IsBluetoothScanningBlocked(context, requesting, embedding) ||
-+         map->GetContentSetting(requesting.GetURL(), embedding.GetURL(),
-+                                ContentSettingsType::BLUETOOTH_SCANNING) ==
-+             CONTENT_SETTING_BLOCK;
- }
- 
- void ChromeBluetoothDelegate::BlockBluetoothScanningForDocument(
-@@ -105,10 +107,12 @@
-     content::RenderFrameHost* frame,
-     const url::Origin& requesting,
-     const url::Origin& embedding) {
--  HostContentSettingsMapFactory::GetForFrame(frame)
--      ->SetContentSettingDefaultScope(requesting.GetURL(), embedding.GetURL(),
--                                      ContentSettingsType::BLUETOOTH_SCANNING,
--                                      CONTENT_SETTING_BLOCK);
-+  if (scoped_refptr<HostContentSettingsMap> map =
-+          HostContentSettingsMapFactory::GetForFrame(frame)) {
-+    map->SetContentSettingDefaultScope(requesting.GetURL(), embedding.GetURL(),
-+                                       ContentSettingsType::BLUETOOTH_SCANNING,
-+                                       CONTENT_SETTING_BLOCK);
-+  }
- }
- 
- std::string ChromeBluetoothDelegate::GetWebBluetoothBlocklist() {
---- a/components/content_settings/core/browser/host_content_settings_map.h
-+++ b/components/content_settings/core/browser/host_content_settings_map.h
-@@ -85,7 +85,8 @@
-                          bool is_off_the_record,
-                          bool store_last_modified,
-                          bool restore_session,
--                         bool should_record_metrics);
-+                         bool should_record_metrics,
-+                         bool isolated_document_state = false);
- 
-   HostContentSettingsMap(const HostContentSettingsMap&) = delete;
-   HostContentSettingsMap& operator=(const HostContentSettingsMap&) = delete;
---- a/components/content_settings/core/browser/host_content_settings_map.cc
-+++ b/components/content_settings/core/browser/host_content_settings_map.cc
-@@ -287,7 +287,8 @@
-                                                bool is_off_the_record,
-                                                bool store_last_modified,
-                                                bool restore_session,
--                                               bool should_record_metrics)
-+                                               bool should_record_metrics,
-+                                               bool isolated_document_state)
-     : RefcountedKeyedService(base::SingleThreadTaskRunner::GetCurrentDefault()),
- #ifndef NDEBUG
-       used_from_thread_id_(base::PlatformThread::CurrentId()),
-@@ -307,7 +308,8 @@
-   policy_provider->AddObserver(this);
- 
-   auto pref_provider_ptr = std::make_unique<content_settings::PrefProvider>(
--      prefs_, is_off_the_record_, store_last_modified_, restore_session);
-+      prefs_, is_off_the_record_, store_last_modified_, restore_session,
-+      isolated_document_state);
-   pref_provider_ = pref_provider_ptr.get();
-   content_settings_providers_[ProviderType::kPrefProvider] =
-       std::move(pref_provider_ptr);
---- a/components/content_settings/core/browser/content_settings_pref_provider.h
-+++ b/components/content_settings/core/browser/content_settings_pref_provider.h
-@@ -38,7 +38,8 @@
-   PrefProvider(PrefService* prefs,
-                bool off_the_record,
-                bool store_last_modified,
--               bool restore_session);
-+               bool restore_session,
-+               bool isolated = false);
- 
-   PrefProvider(const PrefProvider&) = delete;
-   PrefProvider& operator=(const PrefProvider&) = delete;
-@@ -132,6 +133,7 @@
-   raw_ptr<PrefService> prefs_;
- 
-   const bool off_the_record_;
-+  const bool isolated_;
-   bool document_permission_state_ = false;
- 
-   bool store_last_modified_;
---- a/components/content_settings/core/browser/content_settings_pref_provider.cc
-+++ b/components/content_settings/core/browser/content_settings_pref_provider.cc
-@@ -150,9 +150,11 @@
- PrefProvider::PrefProvider(PrefService* prefs,
-                            bool off_the_record,
-                            bool store_last_modified,
--                           bool restore_session)
-+                           bool restore_session,
-+                           bool isolated)
-     : prefs_(prefs),
-       off_the_record_(off_the_record),
-+      isolated_(isolated),
-       store_last_modified_(store_last_modified),
-       clock_(base::DefaultClock::GetInstance()) {
-   TRACE_EVENT_BEGIN("startup", "PrefProvider::PrefProvider");
-@@ -179,13 +181,14 @@
-       continue;
-     }
-     content_settings_prefs_.insert(std::make_pair(
--        info->type(), std::make_unique<ContentSettingsPref>(
--                          info->type(), prefs_, &pref_change_registrar_,
--                          info->pref_name(), off_the_record_, restore_session,
--                          base::BindRepeating(&PrefProvider::Notify,
--                                              base::Unretained(this)),
--                          base::BindRepeating(&PrefProvider::PrepareDependentSettings,
--                                              base::Unretained(this), info->type()))));
-+        info->type(),
-+        std::make_unique<ContentSettingsPref>(
-+            info->type(), prefs_, &pref_change_registrar_, info->pref_name(),
-+            off_the_record_, restore_session,
-+            base::BindRepeating(&PrefProvider::Notify, base::Unretained(this)),
-+            base::BindRepeating(&PrefProvider::PrepareDependentSettings,
-+                                base::Unretained(this), info->type()),
-+            !isolated_)));
+--- a/content/public/browser/BUILD.gn
++++ b/content/public/browser/BUILD.gn
+@@ -586,6 +586,7 @@ source_set("browser_sources") {
    }
  
- #if !BUILDFLAG(IS_IOS)
-@@ -219,13 +222,14 @@
-                     ContentSettingsType::PERMISSION_ACTIONS_HISTORY}) {
-     const auto* info = WebsiteSettingsRegistry::GetInstance()->Get(type);
-     content_settings_prefs_.emplace(
--        type, std::make_unique<ContentSettingsPref>(
--                  type, prefs_, &pref_change_registrar_, info->pref_name(),
--                  true, false,
--                  base::BindRepeating(&PrefProvider::Notify,
--                                      base::Unretained(this)),
--                  base::BindRepeating(&PrefProvider::PrepareDependentSettings,
--                                      base::Unretained(this), type)));
-+        type,
-+        std::make_unique<ContentSettingsPref>(
-+            type, prefs_, &pref_change_registrar_, info->pref_name(), true,
-+            false,
-+            base::BindRepeating(&PrefProvider::Notify, base::Unretained(this)),
-+            base::BindRepeating(&PrefProvider::PrepareDependentSettings,
-+                                base::Unretained(this), type),
-+            !isolated_));
-   }
- }
- 
---- a/components/content_settings/core/browser/content_settings_pref.h
-+++ b/components/content_settings/core/browser/content_settings_pref.h
-@@ -50,8 +50,9 @@
-                       const std::string& pref_name,
-                       bool off_the_record,
-                       bool restore_session,
--                      NotifyObserversCallback notify_callback,
--                      PrepareProjectionCallback prepare_callback = {});
-+                      NotifyObserversCallback notify_callback,
-+                      PrepareProjectionCallback prepare_callback = {},
-+                      bool inherit_user_settings = true);
- 
-   ContentSettingsPref(const ContentSettingsPref&) = delete;
-   ContentSettingsPref& operator=(const ContentSettingsPref&) = delete;
-@@ -124,6 +125,7 @@
-   const std::string pref_name_;
- 
-   bool off_the_record_;
-+  const bool inherit_user_settings_;
- 
-   bool restore_session_;
- 
---- a/components/content_settings/core/browser/content_settings_pref.cc
-+++ b/components/content_settings/core/browser/content_settings_pref.cc
-@@ -150,21 +150,24 @@
-     const std::string& pref_name,
-     bool off_the_record,
-     bool restore_session,
--    NotifyObserversCallback notify_callback,
--    PrepareProjectionCallback prepare_callback)
-+    NotifyObserversCallback notify_callback,
-+    PrepareProjectionCallback prepare_callback,
-+    bool inherit_user_settings)
-     : content_type_(content_type),
-       prefs_(prefs),
-       registrar_(registrar),
-       pref_name_(pref_name),
-       off_the_record_(off_the_record),
-+      inherit_user_settings_(inherit_user_settings),
-       restore_session_(restore_session),
-       updating_preferences_(false),
-       notify_callback_(notify_callback),
-       prepare_callback_(std::move(prepare_callback)),
-       clock_(base::DefaultClock::GetInstance()) {
-   DCHECK(prefs_);
-   content_settings::ContentSettingsRegistry::GetInstance();
--  ReadContentSettingsFromPref();
-+  if (inherit_user_settings_)
-+    ReadContentSettingsFromPref();
- 
-   registrar_->AddProjection(pref_name_,
-                   base::BindRepeating(&ContentSettingsPref::PreparePrefChange,
-@@ -200,8 +203,8 @@
-   DCHECK(thread_checker_.CalledOnValidThread());
-   DCHECK(prefs_);
-   DCHECK(primary_pattern != ContentSettingsPattern::Wildcard() ||
--         BRAVE_SET_WEBSITE_SETTING
--         secondary_pattern != ContentSettingsPattern::Wildcard());
-+         BRAVE_SET_WEBSITE_SETTING secondary_pattern !=
-+             ContentSettingsPattern::Wildcard());
- 
-   // Update in memory value map.
-   auto* map_to_modify = &off_the_record_value_map_;
-@@ -347,7 +350,7 @@
- 
-     // Get settings dictionary for the current pattern string, and read
-     // settings from the dictionary.
--    if(!i.second.is_dict()) {
-+    if (!i.second.is_dict()) {
-       LOG(ERROR) << "Invalid settings dictionary for pattern string: "
-                  << pattern_str << " with value: " << i.second.DebugString();
-       continue;
-@@ -480,6 +480,8 @@
- }
- 
- base::OnceClosure ContentSettingsPref::PreparePrefChange() {
-+  if (!inherit_user_settings_)
-+    return {};
-   DCHECK(thread_checker_.CalledOnValidThread());
- 
-   if (updating_preferences_)
---- a/brave/components/content_settings/core/browser/brave_content_settings_pref_provider.h
-+++ b/brave/components/content_settings/core/browser/brave_content_settings_pref_provider.h
-@@ -38,7 +38,8 @@
-   BravePrefProvider(PrefService* prefs,
-                     bool off_the_record,
-                     bool store_last_modified,
--                    bool restore_session);
-+                    bool restore_session,
-+                    bool isolated = false);
-   BravePrefProvider(const BravePrefProvider&) = delete;
-   BravePrefProvider& operator=(const BravePrefProvider&) = delete;
-   ~BravePrefProvider() override;
---- a/brave/components/content_settings/core/browser/brave_content_settings_pref_provider.cc
-+++ b/brave/components/content_settings/core/browser/brave_content_settings_pref_provider.cc
-@@ -116,8 +116,13 @@
- BravePrefProvider::BravePrefProvider(PrefService* prefs,
-                                      bool off_the_record,
-                                      bool store_last_modified,
--                                     bool restore_session)
--    : PrefProvider(prefs, off_the_record, store_last_modified, restore_session),
-+                                     bool restore_session,
-+                                     bool isolated)
-+    : PrefProvider(prefs,
-+                   off_the_record,
-+                   store_last_modified,
-+                   restore_session,
-+                   isolated),
-       initialized_(false),
-       store_last_modified_(store_last_modified),
-       weak_factory_(this) {
+   public_deps = [
++    "//brave/alloy/site_records:embedded_state",
+     "//base",
+     "//build:chromecast_buildflags",
+     "//components/download/public/common:public",

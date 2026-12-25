@@ -1,0 +1,184 @@
+diff --git a/chrome/browser/ui/tabs/public/tab_features.h b/chrome/browser/ui/tabs/public/tab_features.h
+--- a/chrome/browser/ui/tabs/public/tab_features.h
++++ b/chrome/browser/ui/tabs/public/tab_features.h
+@@ -536,6 +536,9 @@ class TabFeatures {
+   static ui::UserDataFactoryWithOwner<TabInterface>&
+   GetUserDataFactoryForTesting();
+ 
++  // Whether any helper exists that is reserved for tabs of a Chrome window.
++  bool HasChromeWindowHelpersForTesting() const;
++
+  private:
+   friend class BraveTabFeatures;
+   void InitBrowserFeatures(TabInterface& tab, Profile* profile);
+diff --git a/chrome/browser/ui/tabs/tab_features.cc b/chrome/browser/ui/tabs/tab_features.cc
+--- a/chrome/browser/ui/tabs/tab_features.cc
++++ b/chrome/browser/ui/tabs/tab_features.cc
+@@ -1145,7 +1145,24 @@ void TabFeatures::InitBrowserFeatures(TabInterface& tab, Profile* profile) {
+ #endif
+ }
+ 
++bool TabFeatures::HasChromeWindowHelpersForTesting() const {
++  return navigation_extension_enabler_ || glic_marketing_page_tab_helper_ ||
++         tab_context_decryption_token_tab_helper_ ||
++         v8_compile_hints_tab_helper_ || storage_access_api_tab_helper_ ||
++         revoked_permissions_tab_helper_ || no_state_prefetch_tab_helper_ ||
++         navigation_predictor_preconnect_client_ ||
++         navigation_metrics_recorder_ || site_protection_metrics_observer_ ||
++         tailored_security_url_observer_ || about_this_site_tab_helper_ ||
++         history_embeddings_tab_helper_ || browser_synced_tab_delegate_ ||
++         sync_sessions_router_;
++}
++
+ void TabFeatures::InitWebContentsFeatures(TabInterface& tab, Profile* profile) {
++  // Alloy-style browsers have no Chrome window. Helpers that contact a server,
++  // change per-site state or only record metrics stay limited to tabs that have
++  // one; Alloy-style tabs did not have them before they used TabFeatures.
++  const bool has_browser_window = !!tab.GetBrowserWindowInterface();
++
+   task_manager::WebContentsTags::CreateForTabContents(tab.GetContents());
+ 
+ #if BUILDFLAG(ENABLE_CAPTIVE_PORTAL_DETECTION)
+@@ -1185,48 +1202,54 @@ void TabFeatures::InitWebContentsFeatures(TabInterface& tab, Profile* profile) {
+   }
+   extensions::WebNavigationTabObserver::CreateForWebContents(tab.GetContents());
+   extensions::TabHelper::CreateForWebContents(tab.GetContents());
+-  navigation_extension_enabler_ =
+-      std::make_unique<extensions::NavigationExtensionEnabler>(
+-          tab.GetContents());
++  if (has_browser_window) {
++    navigation_extension_enabler_ =
++        std::make_unique<extensions::NavigationExtensionEnabler>(
++            tab.GetContents());
++  }
+ #endif
+ 
+-  if (base::FeatureList::IsEnabled(features::kGlicMarketingAutoOpen)) {
+-    glic_marketing_page_tab_helper_ =
+-        std::make_unique<glic::GlicMarketingPageTabHelper>(tab.GetContents());
+-  }
++  if (has_browser_window) {
++    if (base::FeatureList::IsEnabled(features::kGlicMarketingAutoOpen)) {
++      glic_marketing_page_tab_helper_ =
++          std::make_unique<glic::GlicMarketingPageTabHelper>(tab.GetContents());
++    }
+ 
+-  tab_context_decryption_token_tab_helper_ =
+-      TabContextDecryptionTokenTabHelper::MaybeCreate(tab.GetContents());
++    tab_context_decryption_token_tab_helper_ =
++        TabContextDecryptionTokenTabHelper::MaybeCreate(tab.GetContents());
+ 
+-  v8_compile_hints_tab_helper_ =
+-      v8_compile_hints::V8CompileHintsTabHelper::MaybeCreate(tab.GetContents());
++    v8_compile_hints_tab_helper_ =
++        v8_compile_hints::V8CompileHintsTabHelper::MaybeCreate(tab.GetContents());
+ 
+-  storage_access_api_tab_helper_ = std::make_unique<StorageAccessAPITabHelper>(
+-      tab.GetContents(),
+-      StorageAccessAPIServiceFactory::GetForBrowserContext(profile));
++    storage_access_api_tab_helper_ = std::make_unique<StorageAccessAPITabHelper>(
++        tab.GetContents(),
++        StorageAccessAPIServiceFactory::GetForBrowserContext(profile));
+ 
+-  if (auto* service =
+-          RevokedPermissionsServiceFactory::GetForProfile(profile)) {
+-    revoked_permissions_tab_helper_ =
+-        std::make_unique<RevokedPermissionsTabHelper>(tab.GetContents(),
+-                                                      service);
++    if (auto* service =
++            RevokedPermissionsServiceFactory::GetForProfile(profile)) {
++      revoked_permissions_tab_helper_ =
++          std::make_unique<RevokedPermissionsTabHelper>(tab.GetContents(),
++                                                        service);
++    }
+   }
+ 
+   external_protocol_observer_ =
+       std::make_unique<ExternalProtocolObserver>(tab.GetContents());
+ 
+-  no_state_prefetch_tab_helper_ =
+-      std::make_unique<prerender::NoStatePrefetchTabHelper>(tab.GetContents());
++  if (has_browser_window) {
++    no_state_prefetch_tab_helper_ =
++        std::make_unique<prerender::NoStatePrefetchTabHelper>(tab.GetContents());
+ 
+-  navigation_predictor_preconnect_client_ =
+-      std::make_unique<NavigationPredictorPreconnectClient>(tab.GetContents());
++    navigation_predictor_preconnect_client_ =
++        std::make_unique<NavigationPredictorPreconnectClient>(tab.GetContents());
+ 
+-  navigation_metrics_recorder_ =
+-      std::make_unique<NavigationMetricsRecorder>(tab.GetContents());
++    navigation_metrics_recorder_ =
++        std::make_unique<NavigationMetricsRecorder>(tab.GetContents());
+ 
+-  site_protection_metrics_observer_ =
+-      std::make_unique<site_protection::SiteProtectionMetricsObserver>(
+-          tab.GetContents());
++    site_protection_metrics_observer_ =
++        std::make_unique<site_protection::SiteProtectionMetricsObserver>(
++            tab.GetContents());
++  }
+ 
+   permissions::PermissionRequestManager::CreateForWebContents(
+       tab.GetContents());
+@@ -1255,7 +1278,8 @@ void TabFeatures::InitWebContentsFeatures(TabInterface& tab, Profile* profile) {
+                 std::make_unique<
+                     safe_browsing::ChromeSafeBrowsingTabObserverDelegate>());
+   }
+-  if (base::FeatureList::IsEnabled(
++  if (has_browser_window &&
++      base::FeatureList::IsEnabled(
+           safe_browsing::kTailoredSecurityIntegration)) {
+     tailored_security_url_observer_ =
+         std::make_unique<safe_browsing::TailoredSecurityUrlObserver>(
+@@ -1267,7 +1291,7 @@ void TabFeatures::InitWebContentsFeatures(TabInterface& tab, Profile* profile) {
+       tab, profile, tab.GetContents());
+ #endif
+ 
+-  if (page_info::IsAboutThisSiteFeatureEnabled()) {
++  if (has_browser_window && page_info::IsAboutThisSiteFeatureEnabled()) {
+     if (auto* optimization_guide_decider =
+             OptimizationGuideKeyedServiceFactory::GetForProfile(profile)) {
+       about_this_site_tab_helper_ =
+@@ -1283,7 +1307,7 @@ void TabFeatures::InitWebContentsFeatures(TabInterface& tab, Profile* profile) {
+   task_tab_helper_ = GetUserDataFactory().CreateInstance<tasks::TaskTabHelper>(
+       tab, tab, tab.GetContents());
+ 
+-  if (!profile->IsOffTheRecord() &&
++  if (has_browser_window && !profile->IsOffTheRecord() &&
+       HistoryEmbeddingsServiceFactory::GetForProfile(profile)) {
+     history_embeddings_tab_helper_ =
+         std::make_unique<HistoryEmbeddingsTabHelper>(tab.GetContents());
+@@ -1334,18 +1358,20 @@ void TabFeatures::InitWebContentsFeatures(TabInterface& tab, Profile* profile) {
+   }
+ #endif
+ 
+-  browser_synced_tab_delegate_ =
+-      GetUserDataFactory().CreateInstance<BrowserSyncedTabDelegate>(
+-          tab, tab, tab.GetContents(), task_tab_helper_.get(),
+-          supervised_user_navigation_observer_.get());
++  if (has_browser_window) {
++    browser_synced_tab_delegate_ =
++        GetUserDataFactory().CreateInstance<BrowserSyncedTabDelegate>(
++            tab, tab, tab.GetContents(), task_tab_helper_.get(),
++            supervised_user_navigation_observer_.get());
+ 
+-  sync_sessions_router_ =
+-      std::make_unique<sync_sessions::SyncSessionsRouterTabHelper>(
+-          tab.GetContents(),
+-          sync_sessions::SyncSessionsWebContentsRouterFactory::GetForProfile(
+-              profile),
+-          ChromeTranslateClient::FromWebContents(tab.GetContents()),
+-          favicon::ContentFaviconDriver::FromWebContents(tab.GetContents()));
++    sync_sessions_router_ =
++        std::make_unique<sync_sessions::SyncSessionsRouterTabHelper>(
++            tab.GetContents(),
++            sync_sessions::SyncSessionsWebContentsRouterFactory::GetForProfile(
++                profile),
++            ChromeTranslateClient::FromWebContents(tab.GetContents()),
++            favicon::ContentFaviconDriver::FromWebContents(tab.GetContents()));
++  }
+ 
+ #if BUILDFLAG(ENABLE_OFFLINE_PAGES)
+   offline_page_tab_helper_ =

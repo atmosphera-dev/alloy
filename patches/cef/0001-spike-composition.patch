@@ -1,8 +1,8 @@
 diff --git a/BUILD.gn b/BUILD.gn
-index dd0a558..00db117 100644
+index 4d5ed33..1450c51 100644
 --- a/BUILD.gn
 +++ b/BUILD.gn
-@@ -1724,6 +1724,8 @@ action("make_colorids_header") {
+@@ -1761,6 +1761,8 @@ action("make_colorids_header") {
    script = "tools/make_colorids_header.py"
  
    inputs = [
@@ -11,11 +11,33 @@ index dd0a558..00db117 100644
      "//ui/color/color_id.h",
      "//components/color/color_id.h",
      "//chrome/browser/ui/color/chrome_color_id.h",
+diff --git a/libcef/browser/alloy/browser_platform_delegate_alloy.cc b/libcef/browser/alloy/browser_platform_delegate_alloy.cc
+index 70fff36..44f6688 100644
+--- a/libcef/browser/alloy/browser_platform_delegate_alloy.cc
++++ b/libcef/browser/alloy/browser_platform_delegate_alloy.cc
+@@ -8,6 +8,7 @@
+ 
+ #include "base/check.h"
+ #include "base/supports_user_data.h"
++#include "brave/browser/brave_tab_helpers.h"
+ #include "cef/libcef/browser/alloy/alloy_browser_host_impl.h"
+ #include "cef/libcef/browser/alloy/alloy_tab_interface.h"
+ #include "components/performance_manager/embedder/performance_manager_registry.h"
+@@ -197,4 +198,9 @@ void CefBrowserPlatformDelegateAlloy::AttachHelpers(
+   // Adopt the WebContents now, so all observers are in place, as the network
+   // requests for its initial navigation will start immediately.
+   AlloyTabInterface::CreateForWebContents(web_contents);
++
++  // Brave attaches its Shields and privacy helpers from BraveTabFeatures, which
++  // needs a Chrome browser window. Alloy tabs use Chromium's TabFeatures, so
++  // attach them here, after the shared features and before any navigation.
++  brave::AttachTabHelpers(web_contents);
+ }
 diff --git a/libcef/browser/chrome/chrome_browser_web_contents_delegate.cc b/libcef/browser/chrome/chrome_browser_web_contents_delegate.cc
-index 6b92ce3..badf5ba 100644
+index a398ae3..152fc4e 100644
 --- a/libcef/browser/chrome/chrome_browser_web_contents_delegate.cc
 +++ b/libcef/browser/chrome/chrome_browser_web_contents_delegate.cc
-@@ -80,7 +80,7 @@ ChromeBrowserWebContentsDelegate::ChromeBrowserWebContentsDelegate(
+@@ -79,7 +79,7 @@ ChromeBrowserWebContentsDelegate::ChromeBrowserWebContentsDelegate(
      BrowserWindow& window,
      DesktopBrowserWindowCapabilities& capabilities,
      BrowserUiController& browser_ui_controller)
@@ -24,7 +46,7 @@ index 6b92ce3..badf5ba 100644
                                   exclusive_access_manager,
                                   command_controller,
                                   unload_controller,
-@@ -103,7 +103,7 @@ ChromeBrowserWebContentsDelegate::PreHandleKeyboardEvent(
+@@ -102,7 +102,7 @@ ChromeBrowserWebContentsDelegate::PreHandleKeyboardEvent(
        return result;
      }
    }
@@ -32,8 +54,26 @@ index 6b92ce3..badf5ba 100644
 +  return BraveBrowserWebContentsDelegate::PreHandleKeyboardEvent(source, event);
  }
  
+ bool ChromeBrowserWebContentsDelegate::PreHandleMouseEvent(
+@@ -113,7 +113,7 @@ bool ChromeBrowserWebContentsDelegate::PreHandleMouseEvent(
+       return true;
+     }
+   }
+-  return BrowserWebContentsDelegate::PreHandleMouseEvent(source, event);
++  return BraveBrowserWebContentsDelegate::PreHandleMouseEvent(source, event);
+ }
+ 
+ bool ChromeBrowserWebContentsDelegate::PreHandleGestureEvent(
+@@ -124,7 +124,7 @@ bool ChromeBrowserWebContentsDelegate::PreHandleGestureEvent(
+       return true;
+     }
+   }
+-  return BrowserWebContentsDelegate::PreHandleGestureEvent(source, event);
++  return BraveBrowserWebContentsDelegate::PreHandleGestureEvent(source, event);
+ }
+ 
  bool ChromeBrowserWebContentsDelegate::HandleKeyboardEvent(
-@@ -114,7 +114,7 @@ bool ChromeBrowserWebContentsDelegate::HandleKeyboardEvent(
+@@ -135,7 +135,7 @@ bool ChromeBrowserWebContentsDelegate::HandleKeyboardEvent(
        return true;
      }
    }
@@ -42,7 +82,7 @@ index 6b92ce3..badf5ba 100644
  }
  
  content::PreloadingEligibility
-@@ -139,7 +139,7 @@ content::WebContents* ChromeBrowserWebContentsDelegate::OpenURLFromTab(
+@@ -160,7 +160,7 @@ content::WebContents* ChromeBrowserWebContentsDelegate::OpenURLFromTab(
    // conditions in sync with the early returns in the base implementation, and
    // let Chrome perform the navigation and manage the callback in those cases.
    if (browser_->GetType() == BrowserWindowInterface::Type::TYPE_DEVTOOLS) {
@@ -50,8 +90,8 @@ index 6b92ce3..badf5ba 100644
 +    return BraveBrowserWebContentsDelegate::OpenURLFromTab(
          source, params, std::move(navigation_handle_callback));
    }
-   if (params.disposition == WindowOpenDisposition::NEW_SPLIT_VIEW && source) {
-@@ -150,7 +150,7 @@ content::WebContents* ChromeBrowserWebContentsDelegate::OpenURLFromTab(
+   if (params.disposition == WindowOpenDisposition::kNewSplitView && source) {
+@@ -171,7 +171,7 @@ content::WebContents* ChromeBrowserWebContentsDelegate::OpenURLFromTab(
        for (tabs::TabInterface* tab :
             browser_->GetTabStripModel()->GetSplitData(split_id)->ListTabs()) {
          if (tab != source_tab) {
@@ -60,7 +100,7 @@ index 6b92ce3..badf5ba 100644
                source, params, std::move(navigation_handle_callback));
          }
        }
-@@ -176,14 +176,14 @@ content::WebContents* ChromeBrowserWebContentsDelegate::OpenURLFromTab(
+@@ -197,14 +197,14 @@ content::WebContents* ChromeBrowserWebContentsDelegate::OpenURLFromTab(
        }
      }
    }
@@ -77,7 +117,7 @@ index 6b92ce3..badf5ba 100644
                                                    should_show_loading_ui);
    if (auto delegate = GetContentsDelegate(browser_.get(), source)) {
      delegate->LoadingStateChanged(source, should_show_loading_ui);
-@@ -198,7 +198,7 @@ void ChromeBrowserWebContentsDelegate::SetContentsBounds(
+@@ -219,7 +219,7 @@ void ChromeBrowserWebContentsDelegate::SetContentsBounds(
        return;
      }
    }
@@ -86,7 +126,7 @@ index 6b92ce3..badf5ba 100644
  }
  
  void ChromeBrowserWebContentsDelegate::UpdateTargetURL(
-@@ -207,7 +207,7 @@ void ChromeBrowserWebContentsDelegate::UpdateTargetURL(
+@@ -228,7 +228,7 @@ void ChromeBrowserWebContentsDelegate::UpdateTargetURL(
    if (auto delegate = GetContentsDelegate(browser_.get(), source)) {
      delegate->UpdateTargetURL(source, url);
    }
@@ -95,7 +135,7 @@ index 6b92ce3..badf5ba 100644
  }
  
  bool ChromeBrowserWebContentsDelegate::TakeFocus(content::WebContents* source,
-@@ -218,7 +218,7 @@ bool ChromeBrowserWebContentsDelegate::TakeFocus(content::WebContents* source,
+@@ -239,7 +239,7 @@ bool ChromeBrowserWebContentsDelegate::TakeFocus(content::WebContents* source,
      }
      return false;
    }
@@ -104,7 +144,7 @@ index 6b92ce3..badf5ba 100644
  }
  
  bool ChromeBrowserWebContentsDelegate::DidAddMessageToConsole(
-@@ -235,7 +235,7 @@ bool ChromeBrowserWebContentsDelegate::DidAddMessageToConsole(
+@@ -256,7 +256,7 @@ bool ChromeBrowserWebContentsDelegate::DidAddMessageToConsole(
      // CEF bypasses Chrome's headless console logging even without a host.
      return false;
    }
@@ -113,7 +153,7 @@ index 6b92ce3..badf5ba 100644
        source, log_level, message, line_no, source_id);
  }
  
-@@ -243,7 +243,7 @@ void ChromeBrowserWebContentsDelegate::DraggableRegionsChanged(
+@@ -264,7 +264,7 @@ void ChromeBrowserWebContentsDelegate::DraggableRegionsChanged(
      const std::vector<blink::mojom::DraggableRegionPtr>& regions,
      content::WebContents* contents) {
    if (has_app_browser_controller_) {
@@ -122,7 +162,7 @@ index 6b92ce3..badf5ba 100644
    } else if (browser_->cef_delegate()) {
      browser_->cef_delegate()->UpdateDraggableRegions(regions, contents);
    }
-@@ -256,7 +256,7 @@ void ChromeBrowserWebContentsDelegate::WebContentsCreated(
+@@ -277,7 +277,7 @@ void ChromeBrowserWebContentsDelegate::WebContentsCreated(
      const GURL& target_url,
      content::WebContents* new_contents) {
    // SessionTabHelper must exist before CEF initializes the popup browser host.
@@ -131,7 +171,7 @@ index 6b92ce3..badf5ba 100644
        source_contents, opener_id, frame_name, target_url, new_contents);
    if (browser_->cef_delegate()) {
      browser_->cef_delegate()->OnPopupWebContentsCreated(
-@@ -274,7 +274,7 @@ void ChromeBrowserWebContentsDelegate::RendererUnresponsive(
+@@ -295,7 +295,7 @@ void ChromeBrowserWebContentsDelegate::RendererUnresponsive(
        return;
      }
    }
@@ -140,7 +180,7 @@ index 6b92ce3..badf5ba 100644
        source, render_widget_host, std::move(hang_monitor_restarter));
  }
  
-@@ -286,7 +286,7 @@ void ChromeBrowserWebContentsDelegate::RendererResponsive(
+@@ -307,7 +307,7 @@ void ChromeBrowserWebContentsDelegate::RendererResponsive(
        return;
      }
    }
@@ -149,7 +189,7 @@ index 6b92ce3..badf5ba 100644
  }
  
  content::JavaScriptDialogManager*
-@@ -300,13 +300,13 @@ ChromeBrowserWebContentsDelegate::GetJavaScriptDialogManager(
+@@ -321,13 +321,13 @@ ChromeBrowserWebContentsDelegate::GetJavaScriptDialogManager(
        }
      }
    }
@@ -165,7 +205,7 @@ index 6b92ce3..badf5ba 100644
                                                          options);
    if (browser_->cef_delegate()) {
      auto* web_contents =
-@@ -321,7 +321,7 @@ void ChromeBrowserWebContentsDelegate::EnterFullscreenModeForTab(
+@@ -342,7 +342,7 @@ void ChromeBrowserWebContentsDelegate::EnterFullscreenModeForTab(
  
  void ChromeBrowserWebContentsDelegate::ExitFullscreenModeForTab(
      content::WebContents* web_contents) {
@@ -174,15 +214,6 @@ index 6b92ce3..badf5ba 100644
    if (browser_->cef_delegate()) {
      if (auto delegate = GetContentsDelegate(browser_.get(), web_contents)) {
        delegate->ExitFullscreenModeForTab(web_contents);
-@@ -349,7 +349,7 @@ void ChromeBrowserWebContentsDelegate::FindReply(
-   if (!find_in_page::FindTabHelper::FromWebContents(web_contents)) {
-     return;
-   }
--  BrowserWebContentsDelegate::FindReply(web_contents, request_id,
-+  BraveBrowserWebContentsDelegate::FindReply(web_contents, request_id,
-                                         number_of_matches, selection_rect,
-                                         active_match_ordinal, final_update);
-   if (auto delegate = GetContentsDelegate(browser_.get(), web_contents)) {
 @@ -386,7 +386,7 @@ void ChromeBrowserWebContentsDelegate::CanDownload(
        return;
      }
@@ -201,7 +232,7 @@ index 6b92ce3..badf5ba 100644
        web_contents, request, std::move(callback));
  }
 diff --git a/libcef/browser/chrome/chrome_browser_web_contents_delegate.h b/libcef/browser/chrome/chrome_browser_web_contents_delegate.h
-index 808ebf6..923a30b 100644
+index 6e83557..5e8fe62 100644
 --- a/libcef/browser/chrome/chrome_browser_web_contents_delegate.h
 +++ b/libcef/browser/chrome/chrome_browser_web_contents_delegate.h
 @@ -7,13 +7,13 @@
@@ -221,19 +252,21 @@ index 808ebf6..923a30b 100644
    ChromeBrowserWebContentsDelegate(
        BrowserWindowInterface* browser,
 diff --git a/libcef/browser/chrome/chrome_content_browser_client_cef.cc b/libcef/browser/chrome/chrome_content_browser_client_cef.cc
-index 4c4ac81..ea67be7 100644
+index f98b76b..e80fc19 100644
 --- a/libcef/browser/chrome/chrome_content_browser_client_cef.cc
 +++ b/libcef/browser/chrome/chrome_content_browser_client_cef.cc
-@@ -193,7 +193,7 @@ ChromeContentBrowserClientCef::~ChromeContentBrowserClientCef() = default;
- base::FilePath ChromeContentBrowserClientCef::GetChildProcessPath(int flags) {
+@@ -196,8 +196,8 @@ base::FilePath ChromeContentBrowserClientCef::GetChildProcessPath(
+     content::ChildProcessId child_process_id) {
    if (flags !=
        std::to_underlying(ChildProcessHostFlags::kChildProcessHelperAlerts)) {
--    return ChromeContentBrowserClient::GetChildProcessPath(flags);
-+    return BraveContentBrowserClient::GetChildProcessPath(flags);
+-    return ChromeContentBrowserClient::GetChildProcessPath(flags,
+-                                                           child_process_id);
++    return BraveContentBrowserClient::GetChildProcessPath(flags,
++                                                          child_process_id);
    }
  
    if (!base::apple::AmIBundled()) {
-@@ -206,14 +206,14 @@ base::FilePath ChromeContentBrowserClientCef::GetChildProcessPath(int flags) {
+@@ -210,14 +210,14 @@ base::FilePath ChromeContentBrowserClientCef::GetChildProcessPath(
  
  void ChromeContentBrowserClientCef::CleanupOnUIThread() {
    browser_main_parts_ = nullptr;
@@ -250,7 +283,7 @@ index 4c4ac81..ea67be7 100644
    auto browser_main_parts = std::make_unique<ChromeBrowserMainExtraPartsCef>();
    browser_main_parts_ = browser_main_parts.get();
    static_cast<ChromeBrowserMainParts*>(main_parts.get())
-@@ -224,7 +224,7 @@ ChromeContentBrowserClientCef::CreateBrowserMainParts(
+@@ -228,7 +228,7 @@ ChromeContentBrowserClientCef::CreateBrowserMainParts(
  void ChromeContentBrowserClientCef::AppendExtraCommandLineSwitches(
      base::CommandLine* command_line,
      int child_process_id) {
@@ -259,7 +292,7 @@ index 4c4ac81..ea67be7 100644
                                                               child_process_id);
  
    // Necessary to populate DIR_USER_DATA in sub-processes.
-@@ -309,7 +309,7 @@ void ChromeContentBrowserClientCef::AppendExtraCommandLineSwitches(
+@@ -313,7 +313,7 @@ void ChromeContentBrowserClientCef::AppendExtraCommandLineSwitches(
  
  void ChromeContentBrowserClientCef::RenderProcessWillLaunch(
      content::RenderProcessHost* host) {
@@ -268,7 +301,7 @@ index 4c4ac81..ea67be7 100644
  
    // If the renderer process crashes then the host may already have
    // CefBrowserInfoManager as an observer. Try to remove it first before adding
-@@ -335,7 +335,7 @@ void ChromeContentBrowserClientCef::AllowCertificateError(
+@@ -339,7 +339,7 @@ void ChromeContentBrowserClientCef::AllowCertificateError(
    }
  
    // Proceed with default handling.
@@ -277,7 +310,7 @@ index 4c4ac81..ea67be7 100644
        web_contents, cert_error, ssl_info, request_url, is_main_frame_request,
        strict_enforcement, std::move(returned_callback));
  }
-@@ -362,7 +362,7 @@ base::OnceClosure ChromeContentBrowserClientCef::SelectClientCertificate(
+@@ -366,7 +366,7 @@ base::OnceClosure ChromeContentBrowserClientCef::SelectClientCertificate(
    }
  
    if (!handler) {
@@ -286,7 +319,7 @@ index 4c4ac81..ea67be7 100644
          browser_context, process_id, web_contents, cert_request_info,
          std::move(client_certs), std::move(delegate));
    }
-@@ -389,7 +389,7 @@ base::OnceClosure ChromeContentBrowserClientCef::SelectClientCertificate(
+@@ -393,7 +393,7 @@ base::OnceClosure ChromeContentBrowserClientCef::SelectClientCertificate(
              static_cast<CefX509CertificateImpl*>(cert.get());
          client_certs.push_back(certImpl->DisconnectIdentity());
        }
@@ -295,7 +328,7 @@ index 4c4ac81..ea67be7 100644
            browser_context, process_id, web_contents, cert_request_info,
            std::move(client_certs), std::move(delegate));
      } else {
-@@ -416,7 +416,7 @@ bool ChromeContentBrowserClientCef::CanCreateWindow(
+@@ -420,7 +420,7 @@ bool ChromeContentBrowserClientCef::CanCreateWindow(
      bool opener_suppressed,
      bool* no_javascript_access) {
    // The chrome layer has popup blocker, extensions, etc.
@@ -304,7 +337,7 @@ index 4c4ac81..ea67be7 100644
            opener, opener_url, opener_top_level_frame_url, source_origin,
            container_type, target_url, referrer, frame_name, disposition,
            features, user_gesture, opener_suppressed, no_javascript_access)) {
-@@ -440,7 +440,7 @@ void ChromeContentBrowserClientCef::OverrideWebPreferences(
+@@ -444,7 +444,7 @@ void ChromeContentBrowserClientCef::OverrideWebPreferences(
      blink::web_pref::WebPreferences* prefs) {
    renderer_prefs::SetDefaultPrefs(*prefs);
  
@@ -313,7 +346,7 @@ index 4c4ac81..ea67be7 100644
                                                       main_frame_site, prefs);
  
    SkColor base_background_color;
-@@ -496,7 +496,7 @@ void ChromeContentBrowserClientCef::WillCreateURLLoaderFactory(
+@@ -504,7 +504,7 @@ void ChromeContentBrowserClientCef::WillCreateURLLoaderFactory(
    // profiles::CreateSystemProfileForUserManager.
    auto profile = Profile::FromBrowserContext(browser_context);
    if (!CefBrowserContext::FromProfile(profile)) {
@@ -322,7 +355,7 @@ index 4c4ac81..ea67be7 100644
          browser_context, frame, render_process_id, type, request_initiator,
          isolation_info, navigation_id, ukm_source_id, factory_builder,
          header_client, bypass_redirect_checks, disable_secure_dns,
-@@ -528,7 +528,7 @@ void ChromeContentBrowserClientCef::WillCreateURLLoaderFactory(
+@@ -536,7 +536,7 @@ void ChromeContentBrowserClientCef::WillCreateURLLoaderFactory(
    }
  
    // TODO(chrome): Is it necessary to proxy |header_client| callbacks?
@@ -331,7 +364,7 @@ index 4c4ac81..ea67be7 100644
        browser_context, frame, render_process_id, type, request_initiator,
        isolation_info, navigation_id, ukm_source_id, factory_builder,
        /*header_client=*/nullptr, bypass_redirect_checks, disable_secure_dns,
-@@ -589,7 +589,7 @@ bool ChromeContentBrowserClientCef::HandleExternalProtocol(
+@@ -597,7 +597,7 @@ bool ChromeContentBrowserClientCef::HandleExternalProtocol(
    // The request was unhandled and we've received a callback from
    // HandleExternalProtocolHelper. Forward to the chrome layer for default
    // handling.
@@ -340,7 +373,7 @@ index 4c4ac81..ea67be7 100644
        url, web_contents_getter, frame_tree_node_id, navigation_data,
        is_primary_main_frame, is_in_fenced_frame_tree, sandbox_flags,
        page_transition, has_user_gesture, initiating_origin, initiator_document,
-@@ -632,7 +632,7 @@ bool ChromeContentBrowserClientCef::HandleExternalProtocol(
+@@ -640,7 +640,7 @@ bool ChromeContentBrowserClientCef::HandleExternalProtocol(
  
  void ChromeContentBrowserClientCef::CreateThrottlesForNavigation(
      content::NavigationThrottleRegistry& registry) {
@@ -349,7 +382,7 @@ index 4c4ac81..ea67be7 100644
    throttle::CreateThrottlesForNavigation(registry);
  }
  
-@@ -651,7 +651,7 @@ bool ChromeContentBrowserClientCef::ConfigureNetworkContextParams(
+@@ -659,7 +659,7 @@ bool ChromeContentBrowserClientCef::ConfigureNetworkContextParams(
      return false;
    }
  
@@ -358,7 +391,7 @@ index 4c4ac81..ea67be7 100644
        context, in_memory, relative_partition_path, network_context_params,
        cert_verifier_creation_params);
  
-@@ -696,7 +696,7 @@ ChromeContentBrowserClientCef::CreateLoginDelegate(
+@@ -705,7 +705,7 @@ ChromeContentBrowserClientCef::CreateLoginDelegate(
          std::move(auth_required_callback));
    }
  
@@ -366,8 +399,8 @@ index 4c4ac81..ea67be7 100644
 +  return BraveContentBrowserClient::CreateLoginDelegate(
        auth_info, web_contents, browser_context, request_id,
        is_request_for_primary_main_frame_navigation, is_request_for_navigation,
-       url, response_headers, first_auth_attempt, guest,
-@@ -707,7 +707,7 @@ void ChromeContentBrowserClientCef::ExposeInterfacesToRenderer(
+       url, response_headers, first_auth_attempt, do_not_prompt_for_login, guest,
+@@ -716,7 +716,7 @@ void ChromeContentBrowserClientCef::ExposeInterfacesToRenderer(
      service_manager::BinderRegistry* registry,
      blink::AssociatedInterfaceRegistry* associated_registry,
      content::RenderProcessHost* host) {
@@ -376,7 +409,7 @@ index 4c4ac81..ea67be7 100644
        registry, associated_registry, host);
  
    CefBrowserManager::ExposeInterfacesToRenderer(registry, associated_registry,
-@@ -717,7 +717,7 @@ void ChromeContentBrowserClientCef::ExposeInterfacesToRenderer(
+@@ -726,7 +726,7 @@ void ChromeContentBrowserClientCef::ExposeInterfacesToRenderer(
  void ChromeContentBrowserClientCef::RegisterBrowserInterfaceBindersForFrame(
      content::RenderFrameHost* render_frame_host,
      mojo::BinderMapWithContext<content::RenderFrameHost*>* map) {
@@ -385,7 +418,7 @@ index 4c4ac81..ea67be7 100644
        render_frame_host, map);
  
    CefBrowserFrame::RegisterBrowserInterfaceBindersForFrame(render_frame_host,
-@@ -727,7 +727,7 @@ void ChromeContentBrowserClientCef::RegisterBrowserInterfaceBindersForFrame(
+@@ -736,7 +736,7 @@ void ChromeContentBrowserClientCef::RegisterBrowserInterfaceBindersForFrame(
  std::unique_ptr<content::WebContentsViewDelegate>
  ChromeContentBrowserClientCef::GetWebContentsViewDelegate(
      content::WebContents* web_contents) {
@@ -395,7 +428,7 @@ index 4c4ac81..ea67be7 100644
    // CefBrowserPlatformDelegateAlloy::AttachHelpers instead.
    if (auto* registry =
 diff --git a/libcef/browser/chrome/chrome_content_browser_client_cef.h b/libcef/browser/chrome/chrome_content_browser_client_cef.h
-index c7dc803..150574d 100644
+index adc603a..4c60942 100644
 --- a/libcef/browser/chrome/chrome_content_browser_client_cef.h
 +++ b/libcef/browser/chrome/chrome_content_browser_client_cef.h
 @@ -10,13 +10,13 @@
@@ -415,7 +448,7 @@ index c7dc803..150574d 100644
    ChromeContentBrowserClientCef();
  
 diff --git a/libcef/browser/chrome/chrome_context_menu_handler.cc b/libcef/browser/chrome/chrome_context_menu_handler.cc
-index 32b59e9..005d739 100644
+index 6406a84..5b4582d 100644
 --- a/libcef/browser/chrome/chrome_context_menu_handler.cc
 +++ b/libcef/browser/chrome/chrome_context_menu_handler.cc
 @@ -74,11 +74,11 @@ class CefRunContextMenuCallbackImpl : public CefRunContextMenuCallback {
@@ -481,10 +514,10 @@ index 32b59e9..005d739 100644
  }
  
 diff --git a/libcef/browser/chrome/views/chrome_browser_view.cc b/libcef/browser/chrome/views/chrome_browser_view.cc
-index 2969d0e..df0dc7b 100644
+index 8e9f41a..020129b 100644
 --- a/libcef/browser/chrome/views/chrome_browser_view.cc
 +++ b/libcef/browser/chrome/views/chrome_browser_view.cc
-@@ -24,7 +24,7 @@ void ChromeBrowserView::InitBrowser(Browser* browser) {
+@@ -32,7 +32,7 @@ void ChromeBrowserView::InitBrowser(Browser* browser) {
  
    // Initialize the BrowserWidget and BrowserView.
    auto chrome_widget = static_cast<ChromeBrowserWidget*>(GetWidget());
@@ -621,10 +654,10 @@ index e5ec877..e7a0b38 100644
    ChromeContentClientCef();
    ~ChromeContentClientCef() override;
 diff --git a/libcef/common/chrome/chrome_main_delegate_cef.cc b/libcef/common/chrome/chrome_main_delegate_cef.cc
-index cb60e83..cb9ee86 100644
+index cc1e4b1..66835f7 100644
 --- a/libcef/common/chrome/chrome_main_delegate_cef.cc
 +++ b/libcef/common/chrome/chrome_main_delegate_cef.cc
-@@ -147,7 +147,7 @@ void InitLogging(const base::CommandLine* command_line) {
+@@ -148,7 +148,7 @@ void InitLogging(const base::CommandLine* command_line) {
  ChromeMainDelegateCef::ChromeMainDelegateCef(CefMainRunner* runner,
                                               CefSettings* settings,
                                               CefRefPtr<CefApp> application)
@@ -633,16 +666,7 @@ index cb60e83..cb9ee86 100644
        runner_(runner),
        settings_(settings),
        application_(application) {
-@@ -160,7 +160,7 @@ ChromeMainDelegateCef::~ChromeMainDelegateCef() = default;
- 
- std::optional<int> ChromeMainDelegateCef::BasicStartupComplete() {
-   // Returns no value if startup should proceed.
--  auto result = ChromeMainDelegate::BasicStartupComplete();
-+  auto result = BraveMainDelegate::BasicStartupComplete();
-   if (result.has_value()) {
-     return result;
-   }
-@@ -185,6 +185,9 @@ std::optional<int> ChromeMainDelegateCef::BasicStartupComplete() {
+@@ -175,6 +175,9 @@ std::optional<int> ChromeMainDelegateCef::BasicStartupComplete() {
  
        const base::CommandLine::SwitchMap& map = command_line->GetSwitches();
        const_cast<base::CommandLine::SwitchMap*>(&map)->clear();
@@ -652,7 +676,16 @@ index cb60e83..cb9ee86 100644
      }
  
      bool no_sandbox = settings_->no_sandbox ? true : false;
-@@ -476,7 +479,7 @@ void ChromeMainDelegateCef::PreSandboxStartup() {
+@@ -427,7 +430,7 @@ std::optional<int> ChromeMainDelegateCef::BasicStartupComplete() {
+ 
+   // Chromium's early startup checks must see settings and client modifications,
+   // including do-not-de-elevate on Windows.
+-  auto result = ChromeMainDelegate::BasicStartupComplete();
++  auto result = BraveMainDelegate::BasicStartupComplete();
+   if (result.has_value()) {
+     return result;
+   }
+@@ -487,7 +490,7 @@ void ChromeMainDelegateCef::PreSandboxStartup() {
      }
    }
  
@@ -661,7 +694,7 @@ index cb60e83..cb9ee86 100644
  
    // Initialize crash reporting state for this process/module.
    // chrome::DIR_CRASH_DUMPS must be configured before calling this function.
-@@ -491,7 +494,7 @@ void ChromeMainDelegateCef::PreSandboxStartup() {
+@@ -502,7 +505,7 @@ void ChromeMainDelegateCef::PreSandboxStartup() {
  
  void ChromeMainDelegateCef::SandboxInitialized(
      const std::string& process_type) {
@@ -670,7 +703,7 @@ index cb60e83..cb9ee86 100644
  
  #if BUILDFLAG(IS_WIN)
    // Call after InitLogging() potentially changes values in
-@@ -510,14 +513,14 @@ std::optional<int> ChromeMainDelegateCef::PreBrowserMain() {
+@@ -521,14 +524,14 @@ std::optional<int> ChromeMainDelegateCef::PreBrowserMain() {
  
  std::optional<int> ChromeMainDelegateCef::PostEarlyInitialization(
      InvokedIn invoked_in) {
@@ -687,7 +720,7 @@ index cb60e83..cb9ee86 100644
    if (!result) {
      const auto* invoked_in_browser =
          std::get_if<InvokedInBrowserProcess>(&invoked_in);
-@@ -544,13 +547,13 @@ ChromeMainDelegateCef::RunProcess(
+@@ -555,13 +558,13 @@ ChromeMainDelegateCef::RunProcess(
      return runner_->RunMainProcess(std::move(main_function_params));
    }
  

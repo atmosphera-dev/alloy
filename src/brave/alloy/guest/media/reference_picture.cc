@@ -17,10 +17,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
-#include "third_party/khronos/EGL/egl.h"
-#include "third_party/khronos/EGL/eglext.h"
-#include "third_party/khronos/GLES3/gl3.h"
-#include "third_party/khronos/GLES2/gl2ext.h"
+#include "third_party/angle/include/EGL/egl.h"
+#include "third_party/angle/include/EGL/eglext.h"
+#include "third_party/angle/include/GLES3/gl3.h"
+#include "third_party/angle/include/GLES2/gl2ext.h"
 #include "third_party/minigbm/src/gbm.h"
 #include "third_party/minigbm/src/external/xe_drm.h"
 namespace alloy::reference {

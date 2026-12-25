@@ -54,7 +54,7 @@ index 5621b1f..5c923ed 100644
  
  #endif  // BRAVE_APP_BRAVE_MAIN_DELEGATE_H_
 diff --git a/browser/ui/views/toolbar/brave_toolbar_view.cc b/browser/ui/views/toolbar/brave_toolbar_view.cc
-index 4fe0b4c..628186b 100644
+index 851b933..c410eb6 100644
 --- a/browser/ui/views/toolbar/brave_toolbar_view.cc
 +++ b/browser/ui/views/toolbar/brave_toolbar_view.cc
 @@ -212,8 +212,9 @@ class BraveToolbarView::LayoutGuard {
@@ -70,7 +70,7 @@ index 4fe0b4c..628186b 100644
  BraveToolbarView::~BraveToolbarView() = default;
  
 diff --git a/browser/ui/views/toolbar/brave_toolbar_view.h b/browser/ui/views/toolbar/brave_toolbar_view.h
-index 3f281a9..9e4de1c 100644
+index 06fb2aa..1df8f34 100644
 --- a/browser/ui/views/toolbar/brave_toolbar_view.h
 +++ b/browser/ui/views/toolbar/brave_toolbar_view.h
 @@ -38,8 +38,10 @@ class BraveToolbarView : public ToolbarView,
@@ -102,10 +102,10 @@ index 6e2cb00..2f0e562 100644
    brave::InitializeResourceBundle();
    return ret;
 diff --git a/chromium_src/chrome/browser/renderer_context_menu/render_view_context_menu.cc b/chromium_src/chrome/browser/renderer_context_menu/render_view_context_menu.cc
-index cecd2fe..d9fc9f5 100644
+index a1909e1..105f5e0 100644
 --- a/chromium_src/chrome/browser/renderer_context_menu/render_view_context_menu.cc
 +++ b/chromium_src/chrome/browser/renderer_context_menu/render_view_context_menu.cc
-@@ -805,8 +805,7 @@ void RenderViewContextMenu::SetAIEngineForTesting(
+@@ -804,8 +804,7 @@ void RenderViewContextMenu::SetAIEngineForTesting(
  }
  #endif
  

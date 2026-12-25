@@ -1,8 +1,8 @@
 diff --git a/cef_api_versions.json b/cef_api_versions.json
-index 97e4596..bd85e6c 100644
+index ec4aac3..76100fb 100644
 --- a/cef_api_versions.json
 +++ b/cef_api_versions.json
-@@ -2,189 +2,189 @@
+@@ -2,196 +2,196 @@
    "hashes": {
      "13300": {
        "comment": "Added February 21, 2025.",
@@ -274,9 +274,19 @@ index 97e4596..bd85e6c 100644
        "sandbox_compat": "3b66cadf26145637",
 -      "windows": "8f211699a44daedd96ae2a89bbf3a8f2abc229f3"
 +      "windows": "1ce93530dc365107b34f967cfbe6f1f3aed41558"
+     },
+     "15800": {
+       "comment": "Added November 05, 2026.",
+-      "linux": "8897ebe542a667ae7611766e9f5be0d6d3d4d471",
+-      "mac": "ef54ab815fa59ca460eb89037ac5fbab8c2f6299",
++      "linux": "10f5c2edd5772aece5cd05a47686a8f8cc8f3a5a",
++      "mac": "3e92a7ebbbc82f49256956edb95f4206574abcce",
+       "sandbox_compat": "289b33a8be8a12a3",
+-      "windows": "30117326d4dc19db39e31a890ef52c85b8680e76"
++      "windows": "c995ed46da7ea5ef70254a9669383e9769598500"
      }
    },
-   "last": "15600",
+   "last": "15800",
    "min": "13300"
 -}
 \ No newline at end of file

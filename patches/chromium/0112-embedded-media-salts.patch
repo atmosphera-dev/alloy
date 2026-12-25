@@ -8,17 +8,7 @@
  
  #include <algorithm>
  #include <iterator>
-@@ -4084,7 +4085,8 @@
- #else  // !BUILDFLAG(IS_ANDROID)
-   Profile* profile =
-       Profile::FromBrowserContext(web_contents->GetBrowserContext());
--  if (profile->IsEnterpriseIsolatedModeProfile() && !security_principal.IsWebUI()) {
-+  if (profile->IsEnterpriseIsolatedModeProfile() &&
-+      !security_principal.IsWebUI()) {
-     preferred_color_scheme = blink::mojom::PreferredColorScheme::kLight;
-   } else if (profile->IsIncognitoProfile() && !security_principal.IsWebUI()) {
-     // Incognito contents follow the device color mode.
-@@ -7996,15 +7998,26 @@
+@@ -8170,15 +8171,26 @@ void ChromeContentBrowserClient::GetMediaDeviceIDSalt(
    scoped_refptr<content_settings::CookieSettings> cookie_settings =
        CookieSettingsFactory::GetForProfile(
            Profile::FromBrowserContext(browser_context));
@@ -50,7 +40,7 @@
    if (!allowed || !salt_service) {
      // Use ephemeral salt.
      std::move(callback).Run(allowed, browser_context->UniqueId());
-@@ -8985,7 +8998,8 @@
+@@ -9174,7 +9186,8 @@ base::FilePath ChromeContentBrowserClient::GetChildProcessPath(
  
  bool ChromeContentBrowserClient::ShouldUseFirstPartyStorageKey(
      const url::Origin& origin) {
@@ -75,12 +65,10 @@
  
  MediaDeviceSaltServiceFactory* MediaDeviceSaltServiceFactory::GetInstance() {
    static base::NoDestructor<MediaDeviceSaltServiceFactory> factory;
-@@ -19,6 +22,27 @@
-     content::BrowserContext* context) {
-   return static_cast<media_device_salt::MediaDeviceSaltService*>(
+@@ -21,6 +24,27 @@ MediaDeviceSaltServiceFactory::GetForBrowserContext(
        GetInstance()->GetServiceForBrowserContext(context, true));
-+}
-+
+ }
+ 
 +media_device_salt::MediaDeviceSaltService*
 +MediaDeviceSaltServiceFactory::GetForFrame(content::RenderFrameHost* frame) {
 +  if (!content::AlloyDocumentStateAdmitted(frame))
@@ -100,23 +88,25 @@
 +            return std::make_unique<media_device_salt::MediaDeviceSaltService>(
 +                nullptr, base::FilePath());
 +          })));
- }
- 
++}
++
  MediaDeviceSaltServiceFactory::MediaDeviceSaltServiceFactory()
+     : ProfileKeyedServiceFactory(
+           "MediaDeviceSaltServiceFactory",
 --- a/chrome/browser/media/webrtc/media_device_salt_service_factory.h
 +++ b/chrome/browser/media/webrtc/media_device_salt_service_factory.h
-@@ -7,6 +7,10 @@
- 
+@@ -8,6 +8,10 @@
  #include "base/no_destructor.h"
  #include "chrome/browser/profiles/profile_keyed_service_factory.h"
-+
+ 
 +namespace content {
 +class RenderFrameHost;
 +}
- 
++
  namespace media_device_salt {
  class MediaDeviceSaltService;
-@@ -25,6 +29,10 @@
+ }  // namespace media_device_salt
+@@ -25,6 +29,10 @@ class MediaDeviceSaltServiceFactory : public ProfileKeyedServiceFactory {
    static media_device_salt::MediaDeviceSaltService* GetForBrowserContext(
        content::BrowserContext* context);
  
@@ -137,7 +127,7 @@
  #include "base/feature_list.h"
  #include "base/functional/bind.h"
  #include "base/system/system_monitor.h"
-@@ -40,11 +41,15 @@
+@@ -40,11 +41,15 @@ MediaDeviceSaltService::MediaDeviceSaltService(PrefService* pref_service,
      : fallback_salt_(CreateRandomSalt()),
        fallback_salt_creation_time_(base::Time::Now()),
        media_device_id_salt_(
@@ -155,7 +145,7 @@
  
  MediaDeviceSaltService::~MediaDeviceSaltService() = default;
  
-@@ -129,11 +134,17 @@
+@@ -129,11 +134,17 @@ void MediaDeviceSaltService::FinalizeGetAllStorageKeys(
  }
  
  std::string MediaDeviceSaltService::GetGlobalSalt() {
@@ -177,7 +167,7 @@
  }  // namespace media_device_salt
 --- a/components/media_device_salt/media_device_salt_service.h
 +++ b/components/media_device_salt/media_device_salt_service.h
-@@ -29,6 +29,7 @@
+@@ -29,6 +29,7 @@ class MediaDeviceIDSalt;
  // Service that manages salts used to generate media device IDs.
  class MediaDeviceSaltService : public KeyedService {
   public:
@@ -212,7 +202,7 @@
  #include "net/cookies/site_for_cookies.h"
  #include "url/origin.h"
  
-@@ -45,6 +49,7 @@
+@@ -45,6 +49,7 @@ void GotSalt(const std::string& frame_salt,
               bool has_focus,
               bool is_background,
               std::optional<ukm::SourceId> source_id,
@@ -220,7 +210,7 @@
               MediaDeviceSaltAndOriginCallback callback,
               bool are_persistent_device_ids_allowed,
               const std::string& salt) {
-@@ -59,9 +64,9 @@
+@@ -59,9 +64,9 @@ void GotSalt(const std::string& frame_salt,
    // thus appending a constant.
    std::string group_id_salt = base::StrCat({salt, frame_salt, "group_id"});
  
@@ -233,7 +223,7 @@
    std::move(callback).Run(salt_and_origin);
  }
  
-@@ -103,13 +108,15 @@
+@@ -103,13 +108,15 @@ MediaDeviceSaltAndOrigin::MediaDeviceSaltAndOrigin(
      std::string group_id_salt,
      bool has_focus,
      bool is_background,
@@ -251,7 +241,7 @@
  
  MediaDeviceSaltAndOrigin::MediaDeviceSaltAndOrigin(
      const MediaDeviceSaltAndOrigin& other) = default;
-@@ -124,8 +131,22 @@
+@@ -124,8 +131,22 @@ MediaDeviceSaltAndOrigin& MediaDeviceSaltAndOrigin::operator=(
  MediaDeviceSaltAndOrigin::~MediaDeviceSaltAndOrigin() = default;
  
  MediaDeviceSaltAndOrigin MediaDeviceSaltAndOrigin::Empty() {
@@ -276,7 +266,7 @@
  }
  
  void GetMediaDeviceSaltAndOrigin(GlobalRenderFrameHostId render_frame_host_id,
-@@ -133,7 +154,7 @@
+@@ -133,7 +154,7 @@ void GetMediaDeviceSaltAndOrigin(GlobalRenderFrameHostId render_frame_host_id,
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
    RenderFrameHostImpl* frame_host =
        RenderFrameHostImpl::FromID(render_frame_host_id);
@@ -285,7 +275,7 @@
      std::move(callback).Run(MediaDeviceSaltAndOrigin::Empty());
      return;
    }
-@@ -153,18 +174,45 @@
+@@ -153,18 +174,45 @@ void GetMediaDeviceSaltAndOrigin(GlobalRenderFrameHostId render_frame_host_id,
    bool is_background = web_contents && web_contents->IsNeverComposited();
    std::string frame_salt = frame_host->GetMediaDeviceIDSaltBase();
  
@@ -335,7 +325,7 @@
      return blink::WebMediaDeviceInfo(
          GetHMACForRawMediaDeviceID(salt_and_origin, device_info.device_id),
          device_info.label,
-@@ -184,6 +232,7 @@
+@@ -184,6 +232,7 @@ blink::WebMediaDeviceInfoArray TranslateMediaDeviceInfoArray(
      bool has_permission,
      const MediaDeviceSaltAndOrigin& salt_and_origin,
      const blink::WebMediaDeviceInfoArray& device_infos) {
@@ -343,7 +333,7 @@
    blink::WebMediaDeviceInfoArray result;
    for (const auto& device_info : device_infos) {
      result.push_back(
-@@ -240,6 +289,8 @@
+@@ -240,6 +289,8 @@ std::string GetHMACForRawMediaDeviceID(
      const MediaDeviceSaltAndOrigin& salt_and_origin,
      const std::string& raw_device_id,
      bool use_group_salt) {
@@ -352,7 +342,7 @@
    if (raw_device_id.empty() ||
        raw_device_id == media::AudioDeviceDescription::kDefaultDeviceId ||
        raw_device_id == media::AudioDeviceDescription::kCommunicationsDeviceId) {
-@@ -261,6 +312,8 @@
+@@ -261,6 +312,8 @@ bool DoesRawMediaDeviceIDMatchHMAC(
      const MediaDeviceSaltAndOrigin& salt_and_origin,
      const std::string& hmac_device_id,
      const std::string& raw_device_id) {
@@ -361,7 +351,7 @@
    return GetHMACForRawMediaDeviceID(salt_and_origin, raw_device_id) ==
           hmac_device_id;
  }
-@@ -288,6 +341,11 @@
+@@ -288,6 +341,11 @@ void GetRawDeviceIDForMediaDeviceHMAC(
      scoped_refptr<base::SequencedTaskRunner> task_runner,
      OptionalDeviceIdCallback callback) {
    CHECK_CURRENTLY_ON(BrowserThread::IO, base::NotFatalUntil::M160);
@@ -383,7 +373,7 @@
  #include "content/common/content_export.h"
  #include "content/common/features.h"
  #include "content/public/browser/global_routing_id.h"
-@@ -30,7 +31,9 @@
+@@ -30,7 +31,9 @@ class CONTENT_EXPORT MediaDeviceSaltAndOrigin {
        std::string group_id_salt = std::string(),
        bool has_focus = false,
        bool is_background = false,
@@ -394,7 +384,7 @@
  
    MediaDeviceSaltAndOrigin(const MediaDeviceSaltAndOrigin& other);
    MediaDeviceSaltAndOrigin& operator=(const MediaDeviceSaltAndOrigin& other);
-@@ -42,8 +45,9 @@
+@@ -42,8 +45,9 @@ class CONTENT_EXPORT MediaDeviceSaltAndOrigin {
  
    static MediaDeviceSaltAndOrigin Empty();
  
@@ -406,7 +396,7 @@
    const url::Origin& origin() const { return origin_; }
    const std::optional<ukm::SourceId>& ukm_source_id() const {
      return ukm_source_id_;
-@@ -71,6 +75,8 @@
+@@ -71,6 +75,8 @@ class CONTENT_EXPORT MediaDeviceSaltAndOrigin {
    std::optional<ukm::SourceId> ukm_source_id_;
    bool has_focus_;
    bool is_background_;

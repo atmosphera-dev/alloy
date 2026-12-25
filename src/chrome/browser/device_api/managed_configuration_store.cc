@@ -125,3 +125,9 @@ std::optional<base::DictValue> ManagedConfigurationStore::Get(
   }
   return result;
 }
+
+std::optional<base::DictValue> ManagedConfigurationStore::GetAll() {
+  auto snapshot = Read();
+  if (!snapshot) return std::nullopt;
+  return std::move(snapshot->configuration);
+}

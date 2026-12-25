@@ -8,7 +8,7 @@
  #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
  #include "chrome/browser/profiles/profile.h"
  #include "components/permissions/contexts/bluetooth_chooser_context.h"
-@@ -46,6 +47,12 @@
+@@ -46,6 +47,12 @@ BluetoothChooserContextFactory::BluetoothChooserContextFactory()
  
  BluetoothChooserContextFactory::~BluetoothChooserContextFactory() = default;
  
@@ -34,7 +34,7 @@
  class Profile;
  
  namespace permissions {
-@@ -17,6 +21,8 @@
+@@ -17,6 +21,8 @@ class BluetoothChooserContext;
  class BluetoothChooserContextFactory : public ProfileKeyedServiceFactory {
   public:
    static permissions::BluetoothChooserContext* GetForProfile(Profile* profile);
@@ -53,7 +53,7 @@
  #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
  #include "chrome/browser/profiles/profile.h"
  #include "components/content_settings/core/browser/host_content_settings_map.h"
-@@ -70,6 +71,46 @@
+@@ -70,6 +71,46 @@ ChromeBluetoothDelegate::AllowWebBluetooth(
    return AllowWebBluetoothResult::kAllow;
  }
  
@@ -102,7 +102,7 @@
                                         "blocklist_additions");
 --- a/chrome/browser/bluetooth/chrome_bluetooth_delegate.h
 +++ b/chrome/browser/bluetooth/chrome_bluetooth_delegate.h
-@@ -22,6 +22,20 @@
+@@ -22,6 +22,20 @@ class ChromeBluetoothDelegate : public permissions::BluetoothDelegateImpl {
        content::BrowserContext* browser_context,
        const url::Origin& requesting_origin,
        const url::Origin& embedding_origin) override;
@@ -125,7 +125,7 @@
                                    const url::Origin& requesting_origin,
 --- a/chrome/browser/bluetooth/chrome_bluetooth_delegate_impl_client.cc
 +++ b/chrome/browser/bluetooth/chrome_bluetooth_delegate_impl_client.cc
-@@ -36,8 +36,7 @@
+@@ -36,8 +36,7 @@ ChromeBluetoothDelegateImplClient::~ChromeBluetoothDelegateImplClient() =
  permissions::BluetoothChooserContext*
  ChromeBluetoothDelegateImplClient::GetBluetoothChooserContext(
      content::RenderFrameHost* frame) {
@@ -137,7 +137,7 @@
  std::unique_ptr<content::BluetoothChooser>
 --- a/chrome/browser/content_settings/BUILD.gn
 +++ b/chrome/browser/content_settings/BUILD.gn
-@@ -147,9 +147,12 @@
+@@ -144,9 +144,12 @@ source_set("content_settings_factory") {
    sources = [
      "cookie_settings_factory.h",
      "host_content_settings_map_factory.h",
@@ -152,7 +152,7 @@
    ]
 --- a/chrome/browser/content_settings/host_content_settings_map_factory.cc
 +++ b/chrome/browser/content_settings/host_content_settings_map_factory.cc
-@@ -110,6 +110,18 @@
+@@ -110,6 +110,18 @@ HostContentSettingsMap* HostContentSettingsMapFactory::GetForFrame(
                ->settings.settings();
  }
  
@@ -187,7 +187,7 @@
  namespace content {
  class RenderFrameHost;
  }
-@@ -22,6 +24,11 @@
+@@ -22,6 +24,11 @@ class HostContentSettingsMapFactory
    static HostContentSettingsMapFactory* GetInstance();
    // Stateless user decisions belong to the actual document, not its profile.
    static HostContentSettingsMap* GetForFrame(content::RenderFrameHost* frame);
@@ -209,7 +209,7 @@
  #include "chrome/browser/hid/hid_chooser_context.h"
  #include "chrome/browser/hid/hid_chooser_context_factory.h"
  #include "chrome/browser/hid/hid_connection_tracker.h"
-@@ -257,10 +258,17 @@
+@@ -313,10 +314,17 @@ bool ChromeHidDelegate::HasDevicePermission(
      content::RenderFrameHost* render_frame_host,
      const url::Origin& origin,
      const device::mojom::HidDeviceInfo& device) {
@@ -231,7 +231,7 @@
  }
  
  void ChromeHidDelegate::RevokeDevicePermission(
-@@ -269,9 +277,17 @@
+@@ -325,9 +333,17 @@ void ChromeHidDelegate::RevokeDevicePermission(
      const url::Origin& origin,
      const device::mojom::HidDeviceInfo& device) {
    if (browser_context) {
@@ -254,7 +254,7 @@
  
 --- a/chrome/browser/hid/hid_chooser_context.cc
 +++ b/chrome/browser/hid/hid_chooser_context.cc
-@@ -114,11 +114,13 @@
+@@ -115,11 +115,13 @@ void HidChooserContext::DeviceObserver::OnDeviceChanged(
  
  void HidChooserContext::DeviceObserver::OnHidManagerConnectionError() {}
  
@@ -268,11 +268,11 @@
 +          settings ? settings
 +                   : HostContentSettingsMapFactory::GetForProfile(profile)),
        profile_(profile) {
-   DCHECK(profile_);
+   CHECK(profile_, base::NotFatalUntil::M161);
  }
 --- a/chrome/browser/hid/hid_chooser_context.h
 +++ b/chrome/browser/hid/hid_chooser_context.h
-@@ -54,7 +54,8 @@
+@@ -54,7 +54,8 @@ class HidChooserContext : public permissions::ObjectPermissionContextBase,
      virtual void OnHidChooserContextShutdown() = 0;
    };
  
@@ -292,7 +292,7 @@
  #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
  #include "chrome/browser/hid/hid_chooser_context.h"
  #include "chrome/browser/profiles/profile.h"
-@@ -45,6 +46,12 @@
+@@ -45,6 +46,12 @@ HidChooserContextFactory::HidChooserContextFactory()
  
  HidChooserContextFactory::~HidChooserContextFactory() = default;
  
@@ -339,7 +339,7 @@
  }  // namespace
 --- a/chrome/browser/serial/serial_chooser_context.cc
 +++ b/chrome/browser/serial/serial_chooser_context.cc
-@@ -131,11 +131,13 @@
+@@ -131,11 +131,13 @@ void RecordPermissionRevocation(SerialPermissionRevoked type) {
  
  }  // namespace
  
@@ -353,11 +353,11 @@
 +          settings ? settings
 +                   : HostContentSettingsMapFactory::GetForProfile(profile)),
        profile_(profile) {
-   DCHECK(profile_);
+   CHECK(profile_, base::NotFatalUntil::M162);
    permission_observation_.Observe(this);
 --- a/chrome/browser/serial/serial_chooser_context.h
 +++ b/chrome/browser/serial/serial_chooser_context.h
-@@ -40,7 +40,8 @@
+@@ -40,7 +40,8 @@ class SerialChooserContext
   public:
    using PortObserver = content::SerialDelegate::Observer;
  
@@ -377,19 +377,19 @@
  #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
  #include "chrome/browser/profiles/profile.h"
  #include "chrome/browser/serial/serial_chooser_context.h"
-@@ -24,6 +25,12 @@
- }
+@@ -25,6 +26,12 @@ SerialChooserContextFactory::SerialChooserContextFactory()
  
  SerialChooserContextFactory::~SerialChooserContextFactory() = default;
-+
+ 
 +SerialChooserContext* SerialChooserContextFactory::GetForFrame(
 +    content::RenderFrameHost* frame) {
 +  return alloy::site_records::DocumentPermissionContext<SerialChooserContext>(
 +      frame, &GetForProfile);
 +}
- 
++
  std::unique_ptr<KeyedService>
  SerialChooserContextFactory::BuildServiceInstanceForBrowserContext(
+     content::BrowserContext* context) const {
 --- a/chrome/browser/serial/serial_chooser_context_factory.h
 +++ b/chrome/browser/serial/serial_chooser_context_factory.h
 @@ -8,12 +8,17 @@
@@ -412,9 +412,9 @@
  
 --- a/chrome/browser/ui/hid/hid_chooser_controller.cc
 +++ b/chrome/browser/ui/hid/hid_chooser_controller.cc
-@@ -100,12 +100,8 @@
-   // not created for fenced frames.
-   DCHECK(!render_frame_host->IsNestedWithinFencedFrame());
+@@ -101,12 +101,8 @@ HidChooserController::HidChooserController(
+   CHECK(!render_frame_host->IsNestedWithinFencedFrame(),
+         base::NotFatalUntil::M162);
  
 -  auto* web_contents =
 -      content::WebContents::FromRenderFrameHost(render_frame_host);
@@ -423,12 +423,12 @@
    chooser_context_ =
 -      HidChooserContextFactory::GetForProfile(profile)->AsWeakPtr();
 +      HidChooserContextFactory::GetForFrame(render_frame_host)->AsWeakPtr();
-   DCHECK(chooser_context_);
+   CHECK(chooser_context_, base::NotFatalUntil::M162);
  
    chooser_context_->GetHidManager()->GetDevices(base::BindOnce(
 --- a/chrome/browser/ui/serial/serial_chooser_controller.cc
 +++ b/chrome/browser/ui/serial/serial_chooser_controller.cc
-@@ -110,10 +110,8 @@
+@@ -110,10 +110,8 @@ SerialChooserController::SerialChooserController(
        initiator_document_(render_frame_host->GetWeakDocumentPtr()) {
    origin_ = render_frame_host->GetMainFrame()->GetLastCommittedOrigin();
  
@@ -437,7 +437,7 @@
    chooser_context_ =
 -      SerialChooserContextFactory::GetForProfile(profile)->AsWeakPtr();
 +      SerialChooserContextFactory::GetForFrame(render_frame_host)->AsWeakPtr();
-   DCHECK(chooser_context_);
+   CHECK(chooser_context_, base::NotFatalUntil::M162);
  
    // Post `GetDevices` to be run later after the view is set in the current
 --- a/chrome/browser/usb/chrome_usb_delegate.cc
@@ -450,7 +450,7 @@
  #include "chrome/browser/profiles/profile.h"
  #include "chrome/browser/ui/dialogs/browser_dialogs.h"
  #include "chrome/browser/usb/usb_blocklist.h"
-@@ -310,6 +311,18 @@
+@@ -310,6 +311,18 @@ void ChromeUsbDelegate::RevokeDevicePermissionWebInitiated(
    }
  }
  
@@ -469,7 +469,7 @@
  const device::mojom::UsbDeviceInfo* ChromeUsbDelegate::GetDeviceInfo(
      content::BrowserContext* browser_context,
      const std::string& guid) {
-@@ -344,8 +357,14 @@
+@@ -344,8 +357,14 @@ bool ChromeUsbDelegate::HasDevicePermission(
      return false;
    }
  
@@ -488,7 +488,7 @@
  void ChromeUsbDelegate::GetDevices(
 --- a/chrome/browser/usb/chrome_usb_delegate.h
 +++ b/chrome/browser/usb/chrome_usb_delegate.h
-@@ -44,6 +44,12 @@
+@@ -44,6 +44,12 @@ class ChromeUsbDelegate : public content::UsbDelegate {
        content::BrowserContext* browser_context,
        const url::Origin& origin,
        const device::mojom::UsbDeviceInfo& device) override;
@@ -503,7 +503,7 @@
        const std::string& guid) override;
 --- a/chrome/browser/usb/usb_chooser_context.cc
 +++ b/chrome/browser/usb/usb_chooser_context.cc
-@@ -160,11 +160,13 @@
+@@ -160,11 +160,13 @@ void UsbChooserContext::DeviceObserver::OnDeviceRemoved(
  
  void UsbChooserContext::DeviceObserver::OnDeviceManagerConnectionError() {}
  
@@ -521,7 +521,7 @@
        std::make_unique<UsbPolicyAllowedDevices>(profile->GetPrefs());
 --- a/chrome/browser/usb/usb_chooser_context.h
 +++ b/chrome/browser/usb/usb_chooser_context.h
-@@ -31,7 +31,8 @@
+@@ -31,7 +31,8 @@ class Profile;
  class UsbChooserContext : public permissions::ObjectPermissionContextBase,
                            public device::mojom::UsbDeviceManagerClient {
   public:
@@ -541,19 +541,19 @@
  #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
  #include "chrome/browser/profiles/profile.h"
  #include "chrome/browser/usb/usb_chooser_context.h"
-@@ -24,6 +25,12 @@
- }
+@@ -25,6 +26,12 @@ UsbChooserContextFactory::UsbChooserContextFactory()
  
  UsbChooserContextFactory::~UsbChooserContextFactory() = default;
-+
+ 
 +UsbChooserContext* UsbChooserContextFactory::GetForFrame(
 +    content::RenderFrameHost* frame) {
 +  return alloy::site_records::DocumentPermissionContext<UsbChooserContext>(
 +      frame, &GetForProfile);
 +}
- 
++
  std::unique_ptr<KeyedService>
  UsbChooserContextFactory::BuildServiceInstanceForBrowserContext(
+     content::BrowserContext* context) const {
 --- a/chrome/browser/usb/usb_chooser_context_factory.h
 +++ b/chrome/browser/usb/usb_chooser_context_factory.h
 @@ -8,12 +8,17 @@
@@ -576,7 +576,7 @@
  
 --- a/chrome/browser/usb/usb_chooser_controller.cc
 +++ b/chrome/browser/usb/usb_chooser_controller.cc
-@@ -101,10 +101,8 @@
+@@ -101,10 +101,8 @@ UsbChooserController::UsbChooserController(
        render_frame_host_id_(render_frame_host->GetGlobalId()) {
    RenderFrameHost* main_frame = render_frame_host->GetMainFrame();
    origin_ = main_frame->GetLastCommittedOrigin();
@@ -590,7 +590,7 @@
        &UsbChooserController::GotUsbDeviceList, weak_factory_.GetWeakPtr()));
 --- a/components/permissions/contexts/bluetooth_chooser_context.cc
 +++ b/components/permissions/contexts/bluetooth_chooser_context.cc
-@@ -97,11 +97,14 @@
+@@ -97,11 +97,14 @@ void AddManufacturerDataTo(
  }  // namespace
  
  BluetoothChooserContext::BluetoothChooserContext(
@@ -609,7 +609,7 @@
  
 --- a/components/permissions/contexts/bluetooth_chooser_context.h
 +++ b/components/permissions/contexts/bluetooth_chooser_context.h
-@@ -41,7 +41,8 @@
+@@ -41,7 +41,8 @@ namespace permissions {
  // the WebBluetoothDeviceId and Bluetooth device address.
  class BluetoothChooserContext : public ObjectPermissionContextBase {
   public:
@@ -621,7 +621,7 @@
    // Set class as move-only.
 --- a/components/permissions/object_permission_context_base.cc
 +++ b/components/permissions/object_permission_context_base.cc
-@@ -53,7 +53,15 @@
+@@ -53,7 +53,15 @@ ObjectPermissionContextBase::~ObjectPermissionContextBase() {
    FlushScheduledSaveSettingsCalls();
  }
  
@@ -637,7 +637,7 @@
    if (host_content_settings_map_ && is_observing_) {
      host_content_settings_map_->RemoveObserver(this);
      is_observing_ = false;
-@@ -272,6 +280,9 @@
+@@ -272,6 +280,9 @@ void ObjectPermissionContextBase::NotifyPermissionChanged() {
      observer.OnObjectPermissionChanged(guard_content_settings_type_,
                                         data_content_settings_type_);
    }
@@ -647,17 +647,17 @@
  }
  
  void ObjectPermissionContextBase::NotifyPermissionRevoked(
-@@ -280,6 +291,9 @@
-     observer.OnObjectPermissionChanged(guard_content_settings_type_,
+@@ -281,6 +292,9 @@ void ObjectPermissionContextBase::NotifyPermissionRevoked(
                                         data_content_settings_type_);
      observer.OnPermissionRevoked(origin);
-+  }
+   }
 +  if (notification_target_) {
 +    notification_target_->NotifyPermissionRevoked(origin);
-   }
++  }
  }
  
-@@ -323,7 +337,8 @@
+ base::DictValue ObjectPermissionContextBase::GetWebsiteSetting(
+@@ -323,7 +337,8 @@ void ObjectPermissionContextBase::SaveWebsiteSetting(
  
    content_settings::ContentSettingConstraints constraints;
  #if !BUILDFLAG(IS_ANDROID)
@@ -677,7 +677,7 @@
  #include "base/observer_list.h"
  #include "base/observer_list_types.h"
  #include "base/values.h"
-@@ -78,6 +79,7 @@
+@@ -78,6 +79,7 @@ class ObjectPermissionContextBase : public KeyedService,
  
    void AddObserver(PermissionObserver* observer);
    void RemoveObserver(PermissionObserver* observer);
@@ -685,7 +685,7 @@
  
    ObjectPermissionContextBase(
        ContentSettingsType guard_content_settings_type,
-@@ -243,6 +245,8 @@
+@@ -243,6 +245,8 @@ class ObjectPermissionContextBase : public KeyedService,
    // triggered by our own changes.
    bool ignore_map_callbacks_ = false;
  
@@ -696,7 +696,7 @@
  
 --- a/content/browser/bluetooth/web_bluetooth_service_impl.cc
 +++ b/content/browser/bluetooth/web_bluetooth_service_impl.cc
-@@ -482,8 +482,9 @@
+@@ -482,8 +482,9 @@ WebBluetoothServiceImpl::GetBluetoothAllowed() {
    // |blink::mojom::WebBluetoothResult::WEB_BLUETOOTH_NOT_SUPPORTED| error.
    auto allow_result =
        delegate
@@ -708,7 +708,7 @@
            : BluetoothDelegate::AllowWebBluetoothResult::kBlockGloballyDisabled;
    switch (allow_result) {
      case BluetoothDelegate::AllowWebBluetoothResult::kBlockPolicy:
-@@ -532,8 +533,9 @@
+@@ -532,8 +533,9 @@ void WebBluetoothServiceImpl::OnBluetoothScanningPromptEvent(
      BluetoothDelegate* delegate =
          GetContentClient()->browser()->GetBluetoothDelegate();
      if (delegate) {
@@ -720,7 +720,7 @@
      }
    } else if (event == BluetoothScanningPrompt::Event::kCanceled) {
      result = blink::mojom::WebBluetoothResult::PROMPT_CANCELED;
-@@ -1648,9 +1650,10 @@
+@@ -1649,9 +1651,10 @@ void WebBluetoothServiceImpl::RequestScanningStart(
  
    BluetoothDelegate* delegate =
        GetContentClient()->browser()->GetBluetoothDelegate();
@@ -736,7 +736,7 @@
      return;
 --- a/content/browser/usb/web_usb_service_impl.cc
 +++ b/content/browser/usb/web_usb_service_impl.cc
-@@ -385,8 +385,13 @@
+@@ -387,8 +387,13 @@ void WebUsbServiceImpl::ForgetDevice(const std::string& guid,
      if (device_info &&
          delegate->HasDevicePermission(browser_context, render_frame_host_,
                                        origin_, *device_info)) {
@@ -754,11 +754,10 @@
    std::move(callback).Run();
 --- a/content/public/browser/bluetooth_delegate.h
 +++ b/content/public/browser/bluetooth_delegate.h
-@@ -211,6 +211,27 @@
-       content::BrowserContext* browser_context,
+@@ -212,6 +212,27 @@ class CONTENT_EXPORT BluetoothDelegate {
        const url::Origin& requesting_origin,
        const url::Origin& embedding_origin);
-+
+ 
 +  virtual AllowWebBluetoothResult AllowWebBluetoothForDocument(
 +      BrowserContext* context,
 +      RenderFrameHost* frame,
@@ -779,12 +778,13 @@
 +                                                 const url::Origin& embedding) {
 +    BlockBluetoothScanning(context, requesting, embedding);
 +  }
- 
++
    // Returns a blocklist of UUIDs that have restrictions when accessed
    // via Web Bluetooth. Parsed by BluetoothBlocklist::Add().
+   //
 --- a/content/public/browser/usb_delegate.h
 +++ b/content/public/browser/usb_delegate.h
-@@ -78,6 +78,13 @@
+@@ -78,6 +78,13 @@ class CONTENT_EXPORT UsbDelegate {
        BrowserContext* browser_context,
        const url::Origin& origin,
        const device::mojom::UsbDeviceInfo& device) = 0;

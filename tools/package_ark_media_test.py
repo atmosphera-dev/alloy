@@ -68,7 +68,7 @@ def main():
     assert (out / 'args.gn').read_bytes() == (args_root / ('verify.gn' if diagnostic else 'release.gn')).read_bytes()
     if diagnostic:
         for name in ('release.gn', 'brave_static_args.gni'):
-            assert (out / name).read_bytes() == (args_root / name).read_bytes(), name
+            assert (out.parent / 'alloy_args' / name).read_bytes() == (args_root / name).read_bytes(), name
     source_receipt = args.acceptance_manifest or args.verify_media_diagnostics
     if source_receipt:
         source_receipt = source_receipt.resolve(strict=True)

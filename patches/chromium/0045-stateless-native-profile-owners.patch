@@ -1,97 +1,13 @@
---- a/chrome/browser/profiles/profile_key.h
-+++ b/chrome/browser/profiles/profile_key.h
-@@ -5,8 +5,11 @@
- #ifndef CHROME_BROWSER_PROFILES_PROFILE_KEY_H_
- #define CHROME_BROWSER_PROFILES_PROFILE_KEY_H_
+--- a/chrome/browser/profiles/BUILD.gn
++++ b/chrome/browser/profiles/BUILD.gn
+@@ -61,6 +61,7 @@ source_set("misc") {
+   public_deps = [ ":profiles" ]
  
-+#include <optional>
-+
- #include "base/files/file_path.h"
- #include "base/memory/raw_ptr.h"
-+#include "brave/alloy/site_records/storage_mode.h"
- #include "build/build_config.h"
- #include "components/keyed_service/core/simple_factory_key.h"
- #include "components/leveldb_proto/public/proto_database_provider.h"
-@@ -22,7 +25,9 @@
- class ProfileKey : public SimpleFactoryKey {
-  public:
-   ProfileKey(const base::FilePath& path,
--             ProfileKey* original_key = nullptr);
-+             ProfileKey* original_key = nullptr,
-+             std::optional<alloy::site_records::StorageMode> alloy_mode =
-+                 std::nullopt);
- 
-   ProfileKey(const ProfileKey&) = delete;
-   ProfileKey& operator=(const ProfileKey&) = delete;
-@@ -31,6 +36,11 @@
- 
-   // Profile-specific APIs needed in reduced mode:
-   ProfileKey* GetOriginalKey();
-+  // Immutable provenance is present before SimpleKey services can initialize.
-+  // GetOriginalKey remains native lifecycle identity, not service authority.
-+  bool IsAlloyStateless() const {
-+    return alloy_mode_ == alloy::site_records::StorageMode::kStateless;
-+  }
-   PrefService* GetPrefs();
-   void SetPrefs(PrefService* prefs);
- 
-@@ -48,6 +58,7 @@
- #endif  // BUILDFLAG(IS_ANDROID)
- 
-  private:
-+  const std::optional<alloy::site_records::StorageMode> alloy_mode_;
-   raw_ptr<PrefService> prefs_ = nullptr;
-   raw_ptr<leveldb_proto::ProtoDatabaseProvider, AcrossTasksDanglingUntriaged>
-       db_provider_ = nullptr;
---- a/chrome/browser/profiles/profile_key.cc
-+++ b/chrome/browser/profiles/profile_key.cc
-@@ -12,8 +12,12 @@
- #include "chrome/browser/profiles/profile_key_android.h"
- #endif  // BUILDFLAG(IS_ANDROID)
- 
--ProfileKey::ProfileKey(const base::FilePath& path, ProfileKey* original_key)
-+ProfileKey::ProfileKey(
-+    const base::FilePath& path,
-+    ProfileKey* original_key,
-+    std::optional<alloy::site_records::StorageMode> alloy_mode)
-     : SimpleFactoryKey(path, original_key != nullptr /* is_off_the_record */),
-+      alloy_mode_(alloy_mode),
-       original_key_(original_key) {}
- 
- ProfileKey::~ProfileKey() = default;
---- a/chrome/browser/profiles/off_the_record_profile_impl.h
-+++ b/chrome/browser/profiles/off_the_record_profile_impl.h
-@@ -10,6 +10,7 @@
- #include <vector>
- 
- #include "base/memory/raw_ptr.h"
-+#include "base/memory/scoped_refptr.h"
- #include "base/task/sequenced_task_runner.h"
- #include "base/time/time.h"
- #include "build/build_config.h"
-@@ -18,6 +19,7 @@
- #include "chrome/browser/ui/zoom/chrome_zoom_level_prefs.h"
- #include "components/domain_reliability/clear_mode.h"
- #include "content/public/browser/host_zoom_map.h"
-+#include "extensions/buildflags/buildflags.h"
- 
- namespace sync_preferences {
- class PrefServiceSyncable;
-@@ -145,7 +147,14 @@
-   // Prevent |profile_| from being destroyed first.
-   std::unique_ptr<ScopedProfileKeepAlive> profile_keep_alive_;
- 
-+  // Own native policy/schema objects, initialized from process inputs only.
-+  // Prefs must die before policy, and policy before its private registry.
-+  std::unique_ptr<policy::SchemaRegistryService> alloy_schema_registry_service_;
-+  std::unique_ptr<policy::ProfilePolicyConnector> alloy_policy_connector_;
-   std::unique_ptr<sync_preferences::PrefServiceSyncable> prefs_;
-+#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
-+  scoped_refptr<ExtensionSpecialStoragePolicy> alloy_special_storage_policy_;
-+#endif
- 
-   base::CallbackListSubscription track_zoom_subscription_;
-   base::CallbackListSubscription parent_default_zoom_level_subscription_;
+   deps = [
++    "//chrome/browser/policy",
+     ":profile",
+     ":profile_downloader",
+     ":profile_manager",
 --- a/chrome/browser/profiles/off_the_record_profile_impl.cc
 +++ b/chrome/browser/profiles/off_the_record_profile_impl.cc
 @@ -8,10 +8,6 @@
@@ -144,7 +60,7 @@
  #include "chrome/browser/profiles/profile_key.h"
  #include "chrome/browser/profiles/profile_metrics.h"
  #include "chrome/browser/reduce_accept_language/reduce_accept_language_factory.h"
-@@ -66,6 +72,7 @@
+@@ -67,6 +73,7 @@
  #include "chrome/common/chrome_constants.h"
  #include "chrome/common/chrome_paths.h"
  #include "chrome/common/chrome_switches.h"
@@ -152,7 +68,7 @@
  #include "components/background_sync/background_sync_controller_impl.h"
  #include "components/content_settings/core/browser/host_content_settings_map.h"
  #include "components/guest_view/buildflags/buildflags.h"
-@@ -76,9 +83,13 @@
+@@ -77,9 +84,13 @@
  #include "components/keyed_service/core/simple_keyed_service_factory.h"
  #include "components/permissions/permission_manager.h"
  #include "components/policy/core/common/policy_pref_names.h"
@@ -166,7 +82,7 @@
  #include "components/sync_preferences/pref_service_syncable.h"
  #include "components/user_prefs/user_prefs.h"
  #include "components/zoom/zoom_event_manager.h"
-@@ -169,8 +180,12 @@
+@@ -172,8 +183,12 @@ OffTheRecordProfileImpl::OffTheRecordProfileImpl(
      : Profile(&otr_profile_id),
        profile_(real_profile),
        start_time_(base::Time::Now()),
@@ -181,7 +97,7 @@
    // It's OK to delete a System Profile, even if it still has an active OTR
    // Profile.
    if (!real_profile->IsSystemProfile()) {
-@@ -181,12 +196,22 @@
+@@ -184,12 +199,22 @@ OffTheRecordProfileImpl::OffTheRecordProfileImpl(
    if (auto network_state = otr_profile_id.GetAlloyStatelessNetworkState()) {
      alloy::site_records::RequestContextPolicy::AttachStateless(
          *this, *network_state);
@@ -210,26 +126,25 @@
    } else if (otr_profile_id.IsDevTools()) {
      prefs_ =
          CreateAutomationPrefService(PrefServiceSyncableFromProfile(profile_),
-@@ -234,9 +259,15 @@
+@@ -237,9 +262,15 @@ void OffTheRecordProfileImpl::Init() {
  #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
    // Make the chrome//extension-icon/ resource available.
    content::URLDataSource::Add(
 -      this, std::make_unique<extensions::ExtensionIconSource>(profile_));
--
--  extensions::WebRequestEventRouter::OnOTRBrowserContextCreated(profile_, this);
 +      this, std::make_unique<extensions::ExtensionIconSource>(
 +                alloy::site_records::RequestContextPolicy::IsStateless(*this)
 +                    ? this
 +                    : profile_.get()));
-+
+ 
+-  extensions::WebRequestEventRouter::OnOTRBrowserContextCreated(profile_, this);
 +  if (!alloy::site_records::RequestContextPolicy::IsStateless(*this)) {
 +    extensions::WebRequestEventRouter::OnOTRBrowserContextCreated(profile_,
 +                                                                  this);
 +  }
- #endif  // BUILDFLAG(ENABLE_EXTENSIONS_CORE)
  
-   // The DomDistillerViewerSource is not a normal WebUI so it must be registered
-@@ -296,10 +327,15 @@
+   // ProcessManagerFactory does not override
+   // ServiceIsCreatedWithBrowserContext(), and previously IncognitoProcessManager
+@@ -312,10 +343,15 @@ OffTheRecordProfileImpl::~OffTheRecordProfileImpl() {
        SimpleDependencyManager::GetInstance(), key_.get());
  
    SimpleKeyMap::GetInstance()->Dissociate(this);
@@ -247,7 +162,7 @@
  #endif
  
    // This must be called before ProfileIOData::ShutdownOnUIThread but after
-@@ -385,6 +421,9 @@
+@@ -401,6 +437,9 @@ Profile* OffTheRecordProfileImpl::GetOffTheRecordProfile(
  }
  
  std::vector<Profile*> OffTheRecordProfileImpl::GetAllOffTheRecordProfiles() {
@@ -257,7 +172,7 @@
    return profile_->GetAllOffTheRecordProfiles();
  }
  
-@@ -417,10 +456,24 @@
+@@ -433,10 +472,24 @@ const Profile* OffTheRecordProfileImpl::GetOriginalProfile() const {
  
  ExtensionSpecialStoragePolicy*
  OffTheRecordProfileImpl::GetExtensionSpecialStoragePolicy() {
@@ -282,7 +197,7 @@
    return profile_->IsChild();
  }
  
-@@ -439,25 +492,37 @@
+@@ -455,25 +508,37 @@ DownloadManagerDelegate* OffTheRecordProfileImpl::GetDownloadManagerDelegate() {
  
  policy::SchemaRegistryService*
  OffTheRecordProfileImpl::GetPolicySchemaRegistryService() {
@@ -321,7 +236,7 @@
    return GetOriginalProfile()->GetCloudPolicyManager();
  }
  
-@@ -570,16 +635,25 @@
+@@ -586,16 +651,25 @@ ProfileKey* OffTheRecordProfileImpl::GetProfileKey() const {
  
  policy::ProfilePolicyConnector*
  OffTheRecordProfileImpl::GetProfilePolicyConnector() {
@@ -347,7 +262,7 @@
    if (directory.empty()) {
      return profile_->last_selected_directory();
    }
-@@ -588,7 +662,9 @@
+@@ -604,7 +678,9 @@ base::FilePath OffTheRecordProfileImpl::last_selected_directory() {
  
  void OffTheRecordProfileImpl::set_last_selected_directory(
      const base::FilePath& path) {
@@ -358,7 +273,7 @@
  }
  
  bool OffTheRecordProfileImpl::WasCreatedByVersionOrLater(
-@@ -614,6 +690,9 @@
+@@ -630,6 +706,9 @@ bool OffTheRecordProfileImpl::IsNewProfile() const {
  }
  
  GURL OffTheRecordProfileImpl::GetHomePage() {
@@ -368,21 +283,42 @@
    return profile_->GetHomePage();
  }
  
---- a/chrome/browser/profiles/profile_impl.h
-+++ b/chrome/browser/profiles/profile_impl.h
-@@ -154,6 +154,9 @@
-   base::FilePath last_selected_directory() override;
-   void set_last_selected_directory(const base::FilePath& path) override;
-   GURL GetHomePage() override;
-+  // Resolve native command-line/default settings from the supplied context's
-+  // preferences, without consulting another Profile's mutable configuration.
-+  static GURL GetHomePageForPrefs(PrefService* prefs);
-   bool WasCreatedByVersionOrLater(const std::string& version) override;
-   bool ShouldRestoreOldSessionCookies() override;
-   bool ShouldPersistSessionCookies() const override;
+--- a/chrome/browser/profiles/off_the_record_profile_impl.h
++++ b/chrome/browser/profiles/off_the_record_profile_impl.h
+@@ -10,6 +10,7 @@
+ #include <vector>
+ 
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/scoped_refptr.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/time/time.h"
+ #include "build/build_config.h"
+@@ -18,6 +19,7 @@
+ #include "chrome/browser/ui/zoom/chrome_zoom_level_prefs.h"
+ #include "components/domain_reliability/clear_mode.h"
+ #include "content/public/browser/host_zoom_map.h"
++#include "extensions/buildflags/buildflags.h"
+ 
+ namespace sync_preferences {
+ class PrefServiceSyncable;
+@@ -145,7 +147,14 @@ class OffTheRecordProfileImpl : public Profile {
+   // Prevent |profile_| from being destroyed first.
+   std::unique_ptr<ScopedProfileKeepAlive> profile_keep_alive_;
+ 
++  // Own native policy/schema objects, initialized from process inputs only.
++  // Prefs must die before policy, and policy before its private registry.
++  std::unique_ptr<policy::SchemaRegistryService> alloy_schema_registry_service_;
++  std::unique_ptr<policy::ProfilePolicyConnector> alloy_policy_connector_;
+   std::unique_ptr<sync_preferences::PrefServiceSyncable> prefs_;
++#if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
++  scoped_refptr<ExtensionSpecialStoragePolicy> alloy_special_storage_policy_;
++#endif
+ 
+   base::CallbackListSubscription track_zoom_subscription_;
+   base::CallbackListSubscription parent_default_zoom_level_subscription_;
 --- a/chrome/browser/profiles/profile_impl.cc
 +++ b/chrome/browser/profiles/profile_impl.cc
-@@ -1711,6 +1711,10 @@
+@@ -1790,6 +1790,10 @@ bool ProfileImpl::IsSignedIn() {
  }
  
  GURL ProfileImpl::GetHomePage() {
@@ -393,7 +329,7 @@
    // --homepage overrides any preferences.
    const base::CommandLine& command_line =
        *base::CommandLine::ForCurrentProcess();
-@@ -1729,10 +1733,10 @@
+@@ -1808,10 +1812,10 @@ GURL ProfileImpl::GetHomePage() {
        return home_page;
    }
  
@@ -407,13 +343,76 @@
    if (!home_page.is_valid())
      return chrome::ChromeUINewTabURLAsGURL();
    return home_page;
---- a/chrome/browser/profiles/BUILD.gn
-+++ b/chrome/browser/profiles/BUILD.gn
-@@ -63,6 +63,7 @@
-   ]
+--- a/chrome/browser/profiles/profile_impl.h
++++ b/chrome/browser/profiles/profile_impl.h
+@@ -154,6 +154,9 @@ class ProfileImpl : public Profile {
+   base::FilePath last_selected_directory() override;
+   void set_last_selected_directory(const base::FilePath& path) override;
+   GURL GetHomePage() override;
++  // Resolve native command-line/default settings from the supplied context's
++  // preferences, without consulting another Profile's mutable configuration.
++  static GURL GetHomePageForPrefs(PrefService* prefs);
+   bool WasCreatedByVersionOrLater(const std::string& version) override;
+   bool ShouldRestoreOldSessionCookies() override;
+   bool ShouldPersistSessionCookies() const override;
+--- a/chrome/browser/profiles/profile_key.cc
++++ b/chrome/browser/profiles/profile_key.cc
+@@ -12,8 +12,12 @@
+ #include "chrome/browser/profiles/profile_key_android.h"
+ #endif  // BUILDFLAG(IS_ANDROID)
  
-   deps = [
-+    "//chrome/browser/policy",
-     ":profile",
-     ":profile_downloader",
-     ":profile_manager",
+-ProfileKey::ProfileKey(const base::FilePath& path, ProfileKey* original_key)
++ProfileKey::ProfileKey(
++    const base::FilePath& path,
++    ProfileKey* original_key,
++    std::optional<alloy::site_records::StorageMode> alloy_mode)
+     : SimpleFactoryKey(path, original_key != nullptr /* is_off_the_record */),
++      alloy_mode_(alloy_mode),
+       original_key_(original_key) {}
+ 
+ ProfileKey::~ProfileKey() = default;
+--- a/chrome/browser/profiles/profile_key.h
++++ b/chrome/browser/profiles/profile_key.h
+@@ -5,8 +5,11 @@
+ #ifndef CHROME_BROWSER_PROFILES_PROFILE_KEY_H_
+ #define CHROME_BROWSER_PROFILES_PROFILE_KEY_H_
+ 
++#include <optional>
++
+ #include "base/files/file_path.h"
+ #include "base/memory/raw_ptr.h"
++#include "brave/alloy/site_records/storage_mode.h"
+ #include "build/build_config.h"
+ #include "components/keyed_service/core/simple_factory_key.h"
+ #include "components/leveldb_proto/public/proto_database_provider.h"
+@@ -22,7 +25,9 @@ class ProfileKeyAndroid;
+ class ProfileKey : public SimpleFactoryKey {
+  public:
+   ProfileKey(const base::FilePath& path,
+-             ProfileKey* original_key = nullptr);
++             ProfileKey* original_key = nullptr,
++             std::optional<alloy::site_records::StorageMode> alloy_mode =
++                 std::nullopt);
+ 
+   ProfileKey(const ProfileKey&) = delete;
+   ProfileKey& operator=(const ProfileKey&) = delete;
+@@ -31,6 +36,11 @@ class ProfileKey : public SimpleFactoryKey {
+ 
+   // Profile-specific APIs needed in reduced mode:
+   ProfileKey* GetOriginalKey();
++  // Immutable provenance is present before SimpleKey services can initialize.
++  // GetOriginalKey remains native lifecycle identity, not service authority.
++  bool IsAlloyStateless() const {
++    return alloy_mode_ == alloy::site_records::StorageMode::kStateless;
++  }
+   PrefService* GetPrefs();
+   void SetPrefs(PrefService* prefs);
+ 
+@@ -48,6 +58,7 @@ class ProfileKey : public SimpleFactoryKey {
+ #endif  // BUILDFLAG(IS_ANDROID)
+ 
+  private:
++  const std::optional<alloy::site_records::StorageMode> alloy_mode_;
+   raw_ptr<PrefService> prefs_ = nullptr;
+   raw_ptr<leveldb_proto::ProtoDatabaseProvider, AcrossTasksDanglingUntriaged>
+       db_provider_ = nullptr;

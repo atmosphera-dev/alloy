@@ -1,34 +1,26 @@
---- a/libcef/browser/osr/browser_platform_delegate_osr.h
-+++ b/libcef/browser/osr/browser_platform_delegate_osr.h
-@@ -6,6 +6,7 @@
- #define CEF_LIBCEF_BROWSER_OSR_BROWSER_PLATFORM_DELEGATE_OSR_H_
- 
- #include "base/memory/raw_ptr.h"
-+#include "cef/libcef/browser/osr/alloy_guest_drag_sequence.h"
- #include "cef/libcef/browser/alloy/browser_platform_delegate_alloy.h"
- #include "cef/libcef/browser/native/browser_platform_delegate_native.h"
- 
-@@ -137,6 +138,7 @@
-   // document has registered an interest in the dropped data and the renderer
-   // process should pass the data to the document on drop.
-   bool document_is_handling_drag_ = false;
-+  AlloyGuestDragSequence guest_drag_sequence_;
- };
- 
- #endif  // CEF_LIBCEF_BROWSER_OSR_BROWSER_PLATFORM_DELEGATE_OSR_H_
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -734,6 +734,7 @@ source_set("libcef_static") {
+     "libcef/browser/net_service/url_loader_factory_getter.h",
+     "libcef/browser/origin_whitelist_impl.cc",
+     "libcef/browser/origin_whitelist_impl.h",
++    "libcef/browser/osr/alloy_guest_drag_sequence.h",
+     "libcef/browser/osr/browser_platform_delegate_osr.cc",
+     "libcef/browser/osr/browser_platform_delegate_osr.h",
+     "libcef/browser/osr/host_display_client_osr.cc",
 --- a/libcef/browser/osr/browser_platform_delegate_osr.cc
 +++ b/libcef/browser/osr/browser_platform_delegate_osr.cc
-@@ -7,6 +7,9 @@
- #include <utility>
+@@ -8,6 +8,9 @@
  
+ #include "base/logging.h"
  #include "base/task/current_thread.h"
 +#include "base/process/alloy_guest_runtime.h"
 +#include "build/build_config.h"
 +#include "content/public/browser/render_widget_host.h"
+ #include "cef/libcef/browser/browser_event_util.h"
  #include "cef/libcef/browser/image_impl.h"
  #include "cef/libcef/browser/osr/osr_accessibility_util.h"
- #include "cef/libcef/browser/osr/render_widget_host_view_osr.h"
-@@ -20,6 +23,21 @@
+@@ -22,6 +25,21 @@
  #include "ui/display/screen.h"
  #include "ui/events/base_event_utils.h"
  
@@ -50,7 +42,7 @@
  CefBrowserPlatformDelegateOsr::CefBrowserPlatformDelegateOsr(
      std::unique_ptr<CefBrowserPlatformDelegateNative> native_delegate,
      bool use_shared_texture,
-@@ -56,6 +74,10 @@
+@@ -58,6 +76,10 @@ void CefBrowserPlatformDelegateOsr::WebContentsCreated(
  
  void CefBrowserPlatformDelegateOsr::WebContentsDestroyed(
      content::WebContents* web_contents) {
@@ -61,7 +53,7 @@
    DCHECK_EQ(web_contents, web_contents_);
    if (auto* view = GetOSRHostView()) {
      view->ReleaseCompositor();
-@@ -87,6 +109,10 @@
+@@ -89,6 +111,10 @@ void CefBrowserPlatformDelegateOsr::BrowserCreated(
  
  void CefBrowserPlatformDelegateOsr::BrowserDestroyed(
      CefBrowserHostBase* browser) {
@@ -72,7 +64,7 @@
    view_osr_ = nullptr;
    current_rvh_for_drag_ = nullptr;
    CefBrowserPlatformDelegateAlloy::BrowserDestroyed(browser);
-@@ -313,6 +339,7 @@
+@@ -377,6 +403,7 @@ void CefBrowserPlatformDelegateOsr::DragTargetDragEnter(
      CefRefPtr<CefDragData> drag_data,
      const CefMouseEvent& event,
      cef_drag_operations_mask_t allowed_ops) {
@@ -80,7 +72,7 @@
    content::WebContentsImpl* web_contents =
        static_cast<content::WebContentsImpl*>(web_contents_);
    if (!web_contents) {
-@@ -369,7 +396,7 @@
+@@ -433,7 +460,7 @@ void CefBrowserPlatformDelegateOsr::DragTargetDragEnter(
  
    current_rwh_for_drag_->DragTargetDragEnter(*drop_data, transformed_pt,
                                               gfx::PointF(screen_pt), ops,
@@ -89,10 +81,10 @@
  }
  
  void CefBrowserPlatformDelegateOsr::DragTargetDragOver(
-@@ -394,6 +421,10 @@
+@@ -458,6 +485,10 @@ void CefBrowserPlatformDelegateOsr::DragTargetDragOver(
+   auto* view =
        web_contents->GetInputEventRouter()->GetRenderWidgetHostViewInputAtPoint(
-           web_contents->GetRenderViewHost()->GetWidget()->GetView(),
-           gfx::PointF(client_pt), &transformed_pt);
+           root_view, gfx::PointF(client_pt), &transformed_pt);
 +  if (UsesGuestDragSequence() && !view) {
 +    guest_drag_sequence_.Reset(); drag_data_ = nullptr;
 +    current_rwh_for_drag_.reset(); return;
@@ -100,7 +92,7 @@
    auto* target_rwh = content::RenderWidgetHostImpl::From(
        static_cast<content::RenderWidgetHostViewBase*>(view)
            ->GetRenderWidgetHost());
-@@ -431,10 +462,16 @@
+@@ -487,10 +518,16 @@ void CefBrowserPlatformDelegateOsr::DragTargetDragOver(
    int modifiers = TranslateWebEventModifiers(event.modifiers);
  
    target_rwh->DragTargetDragOver(transformed_pt, gfx::PointF(screen_pt), ops,
@@ -118,10 +110,10 @@
    if (current_rvh_for_drag_ != web_contents_->GetRenderViewHost() ||
        !drag_data_) {
      return;
-@@ -468,6 +505,10 @@
+@@ -526,6 +563,10 @@ void CefBrowserPlatformDelegateOsr::DragTargetDrop(const CefMouseEvent& event) {
+   auto* view =
        web_contents->GetInputEventRouter()->GetRenderWidgetHostViewInputAtPoint(
-           web_contents->GetRenderViewHost()->GetWidget()->GetView(),
-           gfx::PointF(client_pt), &transformed_pt);
+           root_view, gfx::PointF(client_pt), &transformed_pt);
 +  if (UsesGuestDragSequence() && !view) {
 +    guest_drag_sequence_.Reset(); drag_data_ = nullptr;
 +    current_rwh_for_drag_.reset(); return;
@@ -129,7 +121,7 @@
    auto* target_rwh = content::RenderWidgetHostImpl::From(
        static_cast<content::RenderWidgetHostViewBase*>(view)
            ->GetRenderWidgetHost());
-@@ -494,10 +535,19 @@
+@@ -544,12 +585,21 @@ void CefBrowserPlatformDelegateOsr::DragTargetDrop(const CefMouseEvent& event) {
                                                   transformed_screen_point);
      }
      DragTargetDragEnter(drag_data_, event, drag_allowed_ops_);
@@ -138,32 +130,42 @@
  
    if (!drag_data_) {
      return;
-+  }
-+
+   }
+ 
 +  if (UsesGuestDragSequence()) {
 +    if (guest_drag_sequence_.DeferDropIfPending(base::BindOnce(
 +            &CefBrowserPlatformDelegateOsr::DragTargetDrop, base::Unretained(this), event))) return;
 +    auto handling = guest_drag_sequence_.Handling();
 +    if (!handling) { drag_data_ = nullptr; return; }
 +    document_is_handling_drag_ = *handling;
-   }
- 
++  }
++
    {
-@@ -514,6 +564,7 @@
-   }
- 
+     CefDragDataImpl* data_impl =
+         static_cast<CefDragDataImpl*>(drag_data_.get());
+@@ -566,6 +616,7 @@ void CefBrowserPlatformDelegateOsr::DragTargetDrop(const CefMouseEvent& event) {
    drag_data_ = nullptr;
+   current_rwh_for_drag_.reset();
+   current_rvh_for_drag_ = nullptr;
 +  if (UsesGuestDragSequence()) guest_drag_sequence_.Reset();
  }
  
  void CefBrowserPlatformDelegateOsr::StartDragging(
---- a/BUILD.gn
-+++ b/BUILD.gn
-@@ -701,6 +701,7 @@
-     "libcef/browser/net_service/url_loader_factory_getter.h",
-     "libcef/browser/origin_whitelist_impl.cc",
-     "libcef/browser/origin_whitelist_impl.h",
-+    "libcef/browser/osr/alloy_guest_drag_sequence.h",
-     "libcef/browser/osr/browser_platform_delegate_osr.cc",
-     "libcef/browser/osr/browser_platform_delegate_osr.h",
-     "libcef/browser/osr/host_display_client_osr.cc",
+--- a/libcef/browser/osr/browser_platform_delegate_osr.h
++++ b/libcef/browser/osr/browser_platform_delegate_osr.h
+@@ -6,6 +6,7 @@
+ #define CEF_LIBCEF_BROWSER_OSR_BROWSER_PLATFORM_DELEGATE_OSR_H_
+ 
+ #include "base/memory/raw_ptr.h"
++#include "cef/libcef/browser/osr/alloy_guest_drag_sequence.h"
+ #include "cef/libcef/browser/alloy/browser_platform_delegate_alloy.h"
+ #include "cef/libcef/browser/native/browser_platform_delegate_native.h"
+ 
+@@ -141,6 +142,7 @@ class CefBrowserPlatformDelegateOsr
+   // document has registered an interest in the dropped data and the renderer
+   // process should pass the data to the document on drop.
+   bool document_is_handling_drag_ = false;
++  AlloyGuestDragSequence guest_drag_sequence_;
+ };
+ 
+ #endif  // CEF_LIBCEF_BROWSER_OSR_BROWSER_PLATFORM_DELEGATE_OSR_H_

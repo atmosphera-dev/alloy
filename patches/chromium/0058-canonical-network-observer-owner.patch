@@ -1,83 +1,30 @@
---- a/content/browser/storage_partition_impl.h
-+++ b/content/browser/storage_partition_impl.h
-@@ -173,6 +173,11 @@
-   mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver>
-   CreateURLLoaderNetworkObserverForNavigationRequest(
-       NavigationRequest& navigation_request) override;
-+  // A document factory can be constructed before commit. Bind its canonical
-+  // navigation/document handle, not the frame's replaceable placeholder.
-+  mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver>
-+  CreateURLLoaderNetworkObserverForDocument(
-+      scoped_refptr<NavigationOrDocumentHandle> owner);
-   storage::QuotaManager* GetQuotaManager() override;
-   BackgroundSyncContextImpl* GetBackgroundSyncContext() override;
-   storage::FileSystemContext* GetFileSystemContext() override;
-@@ -580,6 +585,9 @@
-     CreateForRenderFrameHost(
-         GlobalRenderFrameHostId global_render_frame_host_id);
+--- a/content/browser/devtools/protocol/devtools_network_resource_loader_browsertest.cc
++++ b/content/browser/devtools/protocol/devtools_network_resource_loader_browsertest.cc
+@@ -74,7 +74,8 @@ class DevtoolsNetworkResourceLoaderTest : public ContentBrowserTest {
+   mojo::Remote<network::mojom::URLLoaderFactory> CreateURLLoaderFactory() {
+     auto* frame = current_frame_host();
+     auto params = URLLoaderFactoryParamsHelper::CreateForFrame(
+-        frame, frame->GetLastCommittedOrigin(),
++        frame, frame->CreateURLLoaderNetworkObserver(),
++        frame->GetLastCommittedOrigin(),
+         frame->GetIsolationInfoForSubresources(),
+         frame->BuildClientSecurityState(),
+         /*coep_reporter=*/mojo::NullRemote(),
+--- a/content/browser/devtools/protocol/network_handler.cc
++++ b/content/browser/devtools/protocol/network_handler.cc
+@@ -4269,7 +4269,8 @@ void NetworkHandler::LoadNetworkResource(
+     }
  
-+    static StoragePartitionImpl::URLLoaderNetworkContext CreateForDocument(
-+        scoped_refptr<NavigationOrDocumentHandle> owner);
-+
-     // Creates a URLLoaderNetworkContext for the navigation request.
-     static StoragePartitionImpl::URLLoaderNetworkContext CreateForNavigation(
-         NavigationRequest& navigation_request);
-@@ -620,6 +628,8 @@
-     // Used when `context_` holds `RenderFrameHostContext`.
-     explicit URLLoaderNetworkContext(
-         GlobalRenderFrameHostId global_render_frame_host_id);
-+
-+    explicit URLLoaderNetworkContext(RenderFrameHostContext frame_context);
- 
-     // Used when `context_` holds `SharedOrServiceWorkerContext`.
-     URLLoaderNetworkContext(
---- a/content/browser/storage_partition_impl.cc
-+++ b/content/browser/storage_partition_impl.cc
-@@ -2685,6 +2685,17 @@
- }
- 
- mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver>
-+StoragePartitionImpl::CreateURLLoaderNetworkObserverForDocument(
-+    scoped_refptr<NavigationOrDocumentHandle> owner) {
-+  CHECK(owner);
-+  mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver> remote;
-+  url_loader_network_observers_.Add(
-+      this, remote.InitWithNewPipeAndPassReceiver(),
-+      URLLoaderNetworkContext::CreateForDocument(std::move(owner)));
-+  return remote;
-+}
-+
-+mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver>
- StoragePartitionImpl::CreateURLLoaderNetworkObserverForNavigationRequest(
-     NavigationRequest& navigation_request) {
-   mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver> remote;
-@@ -3945,6 +3956,10 @@
- }
- 
- StoragePartitionImpl::URLLoaderNetworkContext::URLLoaderNetworkContext(
-+    RenderFrameHostContext frame_context)
-+    : context_(std::move(frame_context)) {}
-+
-+StoragePartitionImpl::URLLoaderNetworkContext::URLLoaderNetworkContext(
-     NavigationRequest& navigation_request)
-     : context_(NavigationRequestContext{
-           navigation_request.navigation_or_document_handle()}) {}
-@@ -3973,6 +3988,12 @@
- StoragePartitionImpl::URLLoaderNetworkContext::CreateForRenderFrameHost(
-     GlobalRenderFrameHostId render_frame_host_id) {
-   return StoragePartitionImpl::URLLoaderNetworkContext(render_frame_host_id);
-+}
-+
-+StoragePartitionImpl::URLLoaderNetworkContext
-+StoragePartitionImpl::URLLoaderNetworkContext::CreateForDocument(
-+    scoped_refptr<NavigationOrDocumentHandle> owner) {
-+  return URLLoaderNetworkContext(RenderFrameHostContext{std::move(owner)});
- }
- 
- StoragePartitionImpl::URLLoaderNetworkContext
+     auto params = URLLoaderFactoryParamsHelper::CreateForFrame(
+-        frame, frame->GetLastCommittedOrigin(),
++        frame, frame->CreateURLLoaderNetworkObserver(),
++        frame->GetLastCommittedOrigin(),
+         frame->GetIsolationInfoForSubresources(),
+         frame->BuildClientSecurityState(),
+         /*coep_reporter=*/mojo::NullRemote(),
 --- a/content/browser/renderer_host/render_frame_host_impl.cc
 +++ b/content/browser/renderer_host/render_frame_host_impl.cc
-@@ -2027,6 +2027,8 @@
+@@ -2096,6 +2096,8 @@ class RenderFrameHostImpl::SubresourceLoaderFactoriesConfig {
    static SubresourceLoaderFactoriesConfig ForLastCommittedNavigation(
        RenderFrameHostImpl& frame) {
      SubresourceLoaderFactoriesConfig result;
@@ -86,7 +33,7 @@
      result.alloy_network_generation_ =
          GetAlloyNetworkGenerationForDocument(&frame);
      result.origin_ = frame.GetLastCommittedOrigin();
-@@ -2084,6 +2086,8 @@
+@@ -2153,6 +2155,8 @@ class RenderFrameHostImpl::SubresourceLoaderFactoriesConfig {
    static SubresourceLoaderFactoriesConfig ForPendingNavigation(
        NavigationRequest& navigation_request) {
      SubresourceLoaderFactoriesConfig result;
@@ -95,7 +42,7 @@
      result.alloy_network_generation_ =
          navigation_request.GetAlloyNetworkGeneration();
      result.origin_ = navigation_request.GetOriginToCommit().value();
-@@ -2192,6 +2196,13 @@
+@@ -2261,6 +2265,13 @@ class RenderFrameHostImpl::SubresourceLoaderFactoriesConfig {
    SubresourceLoaderFactoriesConfig& operator=(
        const SubresourceLoaderFactoriesConfig&) = delete;
  
@@ -109,7 +56,7 @@
    network::mojom::NetworkContext* alloy_network_context() const {
      return alloy_network_generation_
                 ? alloy_network_generation_->GetNetworkContext()
-@@ -2250,6 +2261,7 @@
+@@ -2319,6 +2330,7 @@ class RenderFrameHostImpl::SubresourceLoaderFactoriesConfig {
    // Private constructor - please go through the static For... methods.
    SubresourceLoaderFactoriesConfig() = default;
  
@@ -117,7 +64,7 @@
    scoped_refptr<AlloyNetworkGeneration> alloy_network_generation_;
    url::Origin origin_;
    net::IsolationInfo isolation_info_;
-@@ -3825,8 +3837,9 @@
+@@ -3963,8 +3975,9 @@ RenderFrameHostImpl::CreateURLLoaderFactoriesForIsolatedWorlds(
    for (const url::Origin& isolated_world_origin : isolated_world_origins) {
      network::mojom::URLLoaderFactoryParamsPtr factory_params =
          URLLoaderFactoryParamsHelper::CreateForIsolatedWorld(
@@ -129,7 +76,7 @@
              config.trust_token_issuance_policy(),
              config.trust_token_redemption_policy(),
              config.cookie_setting_overrides());
-@@ -14225,9 +14238,9 @@
+@@ -14577,9 +14590,9 @@ RenderFrameHostImpl::CreateURLLoaderFactoryParamsForMainWorld(
      const SubresourceLoaderFactoriesConfig& config,
      std::string_view debug_tag) {
    return URLLoaderFactoryParamsHelper::CreateForFrame(
@@ -142,26 +89,83 @@
        config.trust_token_issuance_policy(),
        config.trust_token_redemption_policy(), config.cookie_setting_overrides(),
        config.network_restrictions_id(),
---- a/content/browser/url_loader_factory_params_helper.h
-+++ b/content/browser/url_loader_factory_params_helper.h
-@@ -56,6 +56,8 @@
-   CONTENT_EXPORT static network::mojom::URLLoaderFactoryParamsPtr
-   CreateForFrame(
-       RenderFrameHostImpl* frame,
-+      mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver>
-+          url_loader_network_observer,
-       const url::Origin& origin,
-       const net::IsolationInfo& isolation_info,
-       network::mojom::ClientSecurityStatePtr client_security_state,
-@@ -80,6 +82,8 @@
-   // once Chrome Platform Apps are gone.
-   static network::mojom::URLLoaderFactoryParamsPtr CreateForIsolatedWorld(
-       RenderFrameHostImpl* frame,
-+      mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver>
-+          url_loader_network_observer,
-       const url::Origin& isolated_world_origin,
-       const url::Origin& main_world_origin,
-       const net::IsolationInfo& isolation_info,
+--- a/content/browser/storage_partition_impl.cc
++++ b/content/browser/storage_partition_impl.cc
+@@ -2707,6 +2707,17 @@ StoragePartitionImpl::CreateURLLoaderNetworkObserverForFrame(
+   return remote;
+ }
+ 
++mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver>
++StoragePartitionImpl::CreateURLLoaderNetworkObserverForDocument(
++    scoped_refptr<NavigationOrDocumentHandle> owner) {
++  CHECK(owner);
++  mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver> remote;
++  url_loader_network_observers_.Add(
++      this, remote.InitWithNewPipeAndPassReceiver(),
++      URLLoaderNetworkContext::CreateForDocument(std::move(owner)));
++  return remote;
++}
++
+ mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver>
+ StoragePartitionImpl::CreateURLLoaderNetworkObserverForNavigationRequest(
+     NavigationRequest& navigation_request) {
+@@ -4015,6 +4026,10 @@ StoragePartitionImpl::URLLoaderNetworkContext::URLLoaderNetworkContext(
+   }
+ }
+ 
++StoragePartitionImpl::URLLoaderNetworkContext::URLLoaderNetworkContext(
++    RenderFrameHostContext frame_context)
++    : context_(std::move(frame_context)) {}
++
+ StoragePartitionImpl::URLLoaderNetworkContext::URLLoaderNetworkContext(
+     NavigationRequest& navigation_request)
+     : context_(NavigationRequestContext{
+@@ -4046,6 +4061,12 @@ StoragePartitionImpl::URLLoaderNetworkContext::CreateForRenderFrameHost(
+   return StoragePartitionImpl::URLLoaderNetworkContext(render_frame_host_id);
+ }
+ 
++StoragePartitionImpl::URLLoaderNetworkContext
++StoragePartitionImpl::URLLoaderNetworkContext::CreateForDocument(
++    scoped_refptr<NavigationOrDocumentHandle> owner) {
++  return URLLoaderNetworkContext(RenderFrameHostContext{std::move(owner)});
++}
++
+ StoragePartitionImpl::URLLoaderNetworkContext
+ StoragePartitionImpl::URLLoaderNetworkContext::CreateForNavigation(
+     NavigationRequest& navigation_request) {
+--- a/content/browser/storage_partition_impl.h
++++ b/content/browser/storage_partition_impl.h
+@@ -174,6 +174,11 @@ class CONTENT_EXPORT StoragePartitionImpl
+   mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver>
+   CreateURLLoaderNetworkObserverForNavigationRequest(
+       NavigationRequest& navigation_request) override;
++  // A document factory can be constructed before commit. Bind its canonical
++  // navigation/document handle, not the frame's replaceable placeholder.
++  mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver>
++  CreateURLLoaderNetworkObserverForDocument(
++      scoped_refptr<NavigationOrDocumentHandle> owner);
+   storage::QuotaManager* GetQuotaManager() override;
+   storage::QuotaManagerProxy* GetQuotaManagerProxy() override;
+   BackgroundSyncContextImpl* GetBackgroundSyncContext() override;
+@@ -595,6 +600,9 @@ class CONTENT_EXPORT StoragePartitionImpl
+     CreateForRenderFrameHost(
+         GlobalRenderFrameHostId global_render_frame_host_id);
+ 
++    static StoragePartitionImpl::URLLoaderNetworkContext CreateForDocument(
++        scoped_refptr<NavigationOrDocumentHandle> owner);
++
+     // Creates a URLLoaderNetworkContext for the navigation request.
+     static StoragePartitionImpl::URLLoaderNetworkContext CreateForNavigation(
+         NavigationRequest& navigation_request);
+@@ -636,6 +644,8 @@ class CONTENT_EXPORT StoragePartitionImpl
+     explicit URLLoaderNetworkContext(
+         GlobalRenderFrameHostId global_render_frame_host_id);
+ 
++    explicit URLLoaderNetworkContext(RenderFrameHostContext frame_context);
++
+     // Used when `context_` holds `SharedOrServiceWorkerContext`.
+     URLLoaderNetworkContext(
+         const network::OriginatingProcessId& process_id,
 --- a/content/browser/url_loader_factory_params_helper.cc
 +++ b/content/browser/url_loader_factory_params_helper.cc
 @@ -13,6 +13,7 @@
@@ -172,7 +176,7 @@
  #include "content/browser/renderer_host/frame_tree_node.h"
  #include "content/browser/renderer_host/navigation_request.h"
  #include "content/browser/renderer_host/render_frame_host_impl.h"
-@@ -177,6 +178,8 @@
+@@ -177,6 +178,8 @@ base::LRUCacheSet<url::Origin>& GetRecentlyAccessedOriginSet() {
  network::mojom::URLLoaderFactoryParamsPtr
  URLLoaderFactoryParamsHelper::CreateForFrame(
      RenderFrameHostImpl* frame,
@@ -181,7 +185,7 @@
      const url::Origin& frame_origin,
      const net::IsolationInfo& isolation_info,
      network::mojom::ClientSecurityStatePtr client_security_state,
-@@ -210,7 +213,7 @@
+@@ -210,7 +213,7 @@ URLLoaderFactoryParamsHelper::CreateForFrame(
            CookieAccessDetails::Source::kNonNavigation),
        frame->CreateTrustTokenAccessObserver(),
        frame->CreateSharedDictionaryAccessObserver(),
@@ -190,7 +194,7 @@
        NetworkServiceDevToolsObserver::MakeSelfOwned(frame->frame_tree_node()),
        frame->CreateDeviceBoundSessionObserver(), trust_token_issuance_policy,
        trust_token_redemption_policy, cookie_setting_overrides, debug_tag,
-@@ -225,6 +228,8 @@
+@@ -225,6 +228,8 @@ URLLoaderFactoryParamsHelper::CreateForFrame(
  network::mojom::URLLoaderFactoryParamsPtr
  URLLoaderFactoryParamsHelper::CreateForIsolatedWorld(
      RenderFrameHostImpl* frame,
@@ -199,7 +203,7 @@
      const url::Origin& isolated_world_origin,
      const url::Origin& main_world_origin,
      const net::IsolationInfo& isolation_info,
-@@ -252,7 +257,7 @@
+@@ -252,7 +257,7 @@ URLLoaderFactoryParamsHelper::CreateForIsolatedWorld(
            CookieAccessDetails::Source::kNonNavigation),
        frame->CreateTrustTokenAccessObserver(),
        frame->CreateSharedDictionaryAccessObserver(),
@@ -208,7 +212,7 @@
        NetworkServiceDevToolsObserver::MakeSelfOwned(frame->frame_tree_node()),
        frame->CreateDeviceBoundSessionObserver(), trust_token_issuance_policy,
        trust_token_redemption_policy, cookie_setting_overrides,
-@@ -386,17 +391,11 @@
+@@ -386,17 +391,11 @@ URLLoaderFactoryParamsHelper::CreateForEarlyHintsPreload(
          device_bound_session_observer) {
    CHECK(navigation_request.GetURL().SchemeIsHTTPOrHTTPS());
  
@@ -231,9 +235,29 @@
  
    auto isolation_info = net::IsolationInfo::Create(
        net::IsolationInfo::RequestType::kOther,
+--- a/content/browser/url_loader_factory_params_helper.h
++++ b/content/browser/url_loader_factory_params_helper.h
+@@ -56,6 +56,8 @@ class URLLoaderFactoryParamsHelper {
+   CONTENT_EXPORT static network::mojom::URLLoaderFactoryParamsPtr
+   CreateForFrame(
+       RenderFrameHostImpl* frame,
++      mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver>
++          url_loader_network_observer,
+       const url::Origin& origin,
+       const net::IsolationInfo& isolation_info,
+       network::mojom::ClientSecurityStatePtr client_security_state,
+@@ -80,6 +82,8 @@ class URLLoaderFactoryParamsHelper {
+   // once Chrome Platform Apps are gone.
+   static network::mojom::URLLoaderFactoryParamsPtr CreateForIsolatedWorld(
+       RenderFrameHostImpl* frame,
++      mojo::PendingRemote<network::mojom::URLLoaderNetworkServiceObserver>
++          url_loader_network_observer,
+       const url::Origin& isolated_world_origin,
+       const url::Origin& main_world_origin,
+       const net::IsolationInfo& isolation_info,
 --- a/content/browser/worker_host/dedicated_worker_host.cc
 +++ b/content/browser/worker_host/dedicated_worker_host.cc
-@@ -705,7 +705,9 @@
+@@ -749,7 +749,9 @@ DedicatedWorkerHost::CreateNetworkFactoryForSubresources(
    // (e.g., static imports in module workers).
    network::mojom::URLLoaderFactoryParamsPtr factory_params =
        URLLoaderFactoryParamsHelper::CreateForFrame(
@@ -244,27 +268,3 @@
            worker_client_security_state_->Clone(), std::move(coep_reporter),
            std::move(dip_reporter), worker_process_host_,
            ancestor_render_frame_host->IsFeatureEnabled(
---- a/content/browser/devtools/protocol/network_handler.cc
-+++ b/content/browser/devtools/protocol/network_handler.cc
-@@ -4251,7 +4251,8 @@
-     }
- 
-     auto params = URLLoaderFactoryParamsHelper::CreateForFrame(
--        frame, frame->GetLastCommittedOrigin(),
-+        frame, frame->CreateURLLoaderNetworkObserver(),
-+        frame->GetLastCommittedOrigin(),
-         frame->GetIsolationInfoForSubresources(),
-         frame->BuildClientSecurityState(),
-         /*coep_reporter=*/mojo::NullRemote(),
---- a/content/browser/devtools/protocol/devtools_network_resource_loader_browsertest.cc
-+++ b/content/browser/devtools/protocol/devtools_network_resource_loader_browsertest.cc
-@@ -74,7 +74,8 @@
-   mojo::Remote<network::mojom::URLLoaderFactory> CreateURLLoaderFactory() {
-     auto* frame = current_frame_host();
-     auto params = URLLoaderFactoryParamsHelper::CreateForFrame(
--        frame, frame->GetLastCommittedOrigin(),
-+        frame, frame->CreateURLLoaderNetworkObserver(),
-+        frame->GetLastCommittedOrigin(),
-         frame->GetIsolationInfoForSubresources(),
-         frame->BuildClientSecurityState(),
-         /*coep_reporter=*/mojo::NullRemote(),

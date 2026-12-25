@@ -61,16 +61,20 @@ def main():
     env = dict(os.environ, TMPDIR=str(temp_path(WORK)), DEPOT_TOOLS_UPDATE='0',
                PATH=f'{depot}:{ROOT}/third_party/rust-toolchain/bin:{depot}/python2-bin:{depot}/python-bin:/usr/bin:/bin',
                PYTHONPATH=':'.join(str(ROOT / p) for p in ['brave/script', 'tools/grit/grit/extern',
-                                                         'brave/vendor/requests', 'build', 'third_party/depot_tools']),
+                                                         'brave/vendor/requests', 'build']),
                TARGET_ARCH='x64', RUSTUP_HOME=str(ROOT / 'third_party/rust-toolchain'),
                GSUTIL_ENABLE_LUCI_AUTH='0', BRAVE_CHANNEL='development',
                DEPOT_TOOLS_WIN_TOOLCHAIN='0', NINJA_STATUS='[%f/%t] ', PYTHONUNBUFFERED='1')
     with runtime_lock(out, args.runtime_lock_fd), (WORK / 'source.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for source, dest in [(args.config + '.gn', 'args.gn'), ('release.gn', 'release.gn'),
-                             ('brave_static_args.gni', 'brave_static_args.gni')]:
+        # V8 copies args.gn into another directory under out/ and runs GN there,
+        # so the files it imports sit beside the build directories.
+        shared = out.parent / 'alloy_args'
+        shared.mkdir(exist_ok=True)
+        for source, path in [(args.config + '.gn', out / 'args.gn'),
+                             ('release.gn', shared / 'release.gn'),
+                             ('brave_static_args.gni', shared / 'brave_static_args.gni')]:
             body = (REPO / 'tools/args' / source).read_bytes()
-            path = out / dest
             if not path.exists() or path.read_bytes() != body:
                 path.write_bytes(body)
         commands = [([sys.executable, 'tools/version_manager.py', '-u', '--fast-check'], ROOT / 'cef', 600),

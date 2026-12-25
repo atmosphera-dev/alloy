@@ -1,363 +1,6 @@
---- a/services/network/url_loader.h
-+++ b/services/network/url_loader.h
-@@ -41,6 +41,7 @@
- #include "services/network/devtools_durable_msg.h"
- #include "services/network/keepalive_statistics_recorder.h"
- #include "services/network/local_network_access_url_loader_interceptor.h"
-+#include "services/network/native_network_retirement.h"
- #include "services/network/network_service.h"
- #include "services/network/observer_wrapper.h"
- #include "services/network/partial_decoder.h"
-@@ -191,6 +192,10 @@
-   URLLoader& operator=(const URLLoader&) = delete;
- 
-   ~URLLoader() override;
-+  bool MatchesNetworkOwner(const NativeNetworkOwnerMatcher& matches) const;
-+  base::WeakPtr<URLLoader> PrepareNetworkRetirement(
-+      const base::RepeatingClosure& done);
-+  void RevokeNetworkState();
- 
-   // mojom::URLLoader implementation:
-   void FollowRedirect(
-@@ -481,6 +486,7 @@
-   // message as complete.
-   void MaybeCollectDurableMessage(size_t new_data_offset, int num_bytes);
- 
-+  NativeNetworkRetirement native_retirement_;
-   const raw_ptr<net::URLRequestContext> url_request_context_;
- 
-   const raw_ptr<mojom::NetworkContextClient> network_context_client_;
---- a/services/network/url_loader.cc
-+++ b/services/network/url_loader.cc
-@@ -763,7 +763,31 @@
-     url_request_->Start();
- }
- 
-+bool URLLoader::MatchesNetworkOwner(
-+    const NativeNetworkOwnerMatcher& matches) const {
-+  const auto& isolation = url_request_->isolation_info();
-+  return matches.Run(
-+      {url_request_->url(), isolation.network_anonymization_key(),
-+       url_request_->initiator().value_or(url::Origin()), &isolation});
-+}
-+base::WeakPtr<URLLoader> URLLoader::PrepareNetworkRetirement(
-+    const base::RepeatingClosure& done) {
-+  if (native_retirement_.Prepare(done))
-+    weak_ptr_factory_.InvalidateWeakPtrs();
-+  return weak_ptr_factory_.GetWeakPtr();
-+}
-+void URLLoader::RevokeNetworkState() {
-+  if (!native_retirement_.BeginRevocation())
-+    return;
-+  auto lifetime = native_retirement_.HoldCallback();
-+  auth_challenge_responder_receiver_.reset();
-+  client_cert_responder_receiver_.reset();
-+  url_request_->CancelWithError(net::ERR_ABORTED);
-+  NotifyCompleted(net::ERR_ABORTED);
-+}
-+
- URLLoader::~URLLoader() {
-+  weak_ptr_factory_.InvalidateWeakPtrs();
-   TRACE_EVENT("loading", "URLLoader::~URLLoader",
-               net::NetLogWithSourceToFlow(url_request_->net_log()));
-   if (keepalive_ && keepalive_statistics_recorder_) {
-@@ -785,6 +809,10 @@
- void URLLoader::FollowRedirect(
-     network::HttpRequestHeadersUpdateParams headers_update_params,
-     const std::optional<GURL>& new_url) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   if (!deferred_redirect_url_) {
-     NOTREACHED();
-   }
-@@ -854,6 +882,10 @@
- 
- void URLLoader::SetPriority(net::RequestPriority priority,
-                             int32_t intra_priority_value) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   if (url_request_ && resource_scheduler_client_) {
-     resource_scheduler_client_->ReprioritizeRequest(
-         url_request_.get(), priority, intra_priority_value);
-@@ -863,6 +895,10 @@
- int URLLoader::OnConnected(net::URLRequest* url_request,
-                            const net::TransportInfo& info,
-                            net::CompletionOnceCallback callback) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return net::ERR_ABORTED;
-+
-   DCHECK_EQ(url_request, url_request_.get());
- 
-   // Delegate the LNA check to the interceptor.
-@@ -971,6 +1007,10 @@
- void URLLoader::OnReceivedRedirect(net::URLRequest* url_request,
-                                    const net::RedirectInfo& redirect_info,
-                                    bool* defer_redirect) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   DCHECK(url_request == url_request_.get());
- 
-   DCHECK(!deferred_redirect_url_);
-@@ -1062,6 +1102,10 @@
- 
- void URLLoader::OnAuthRequired(net::URLRequest* url_request,
-                                const net::AuthChallengeInfo& auth_info) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   if (has_fetch_streaming_upload_body_) {
-     NotifyCompleted(net::ERR_FAILED);
-     // |this| may have been deleted.
-@@ -1092,6 +1136,10 @@
- 
- void URLLoader::OnCertificateRequested(net::URLRequest* unused,
-                                        net::SSLCertRequestInfo* cert_info) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   DCHECK(!client_cert_responder_receiver_.is_bound());
- 
-   if (!url_loader_network_observer_) {
-@@ -1111,6 +1159,10 @@
- 
- void URLLoader::OnPlatformLocalNetworkAccessPermissionRequired(
-     net::URLRequest* request) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   CHECK(!is_waiting_for_platform_local_network_permission_);
-   if (!url_loader_network_observer_) {
-     request->CancelWithError(net::ERR_LOCAL_NETWORK_PERMISSION_MISSING);
-@@ -1124,6 +1176,10 @@
- }
- 
- void URLLoader::OnPlatformLocalNetworkPermissionRequiredResponse(bool granted) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   is_waiting_for_platform_local_network_permission_ = false;
-   if (granted) {
-     url_request_->SetPlatformLocalNetworkAccessGranted();
-@@ -1136,6 +1192,10 @@
-                                       int net_error,
-                                       const net::SSLInfo& ssl_info,
-                                       bool fatal) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   if (!url_loader_network_observer_) {
-     OnSSLCertificateErrorResponse(ssl_info, net_error);
-     return;
-@@ -1148,6 +1208,10 @@
- 
- 
- void URLLoader::OnResponseStarted(net::URLRequest* url_request, int net_error) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   DCHECK(url_request == url_request_.get());
-   has_received_response_ = true;
- 
-@@ -1211,13 +1275,20 @@
- }
- 
- void URLLoader::ContinueOnResponseStarted() {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+  auto admitted = weak_ptr_factory_.GetWeakPtr();
-+
-   // Do not account header bytes when reporting received body bytes to client.
-   reported_total_encoded_bytes_ =
-       url_request_->GetTotalReceivedBytes().InBytes();
- 
-   if (upload_progress_tracker_) {
--    upload_progress_tracker_->OnUploadCompleted();
--    upload_progress_tracker_ = nullptr;
-+    auto tracker = std::move(upload_progress_tracker_);
-+    tracker->OnUploadCompleted();
-+    if (!admitted)
-+      return;
-   }
- 
-   if (!(options_ & mojom::kURLLoadOptionReadAndDiscardBody)) {
-@@ -1786,6 +1857,10 @@
- }
- 
- void URLLoader::OnReadCompleted(net::URLRequest* url_request, int bytes_read) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   DCHECK(url_request == url_request_.get());
-   if (partial_decoder_ && partial_decoder_->read_in_progress()) {
-     // When `partial_decoder_` is reading the body from `url_request`, pass the
-@@ -1807,6 +1882,10 @@
- int URLLoader::OnBeforeStartTransaction(
-     const net::HttpRequestHeaders& headers,
-     net::NetworkDelegate::OnBeforeStartTransactionCallback callback) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return net::ERR_ABORTED;
-+
-   const net::HttpRequestHeaders* used_headers = &headers;
-   net::HttpRequestHeaders headers_with_bonus_cookies;
-   bool headers_modified = false;
-@@ -1870,6 +1949,10 @@
-     const net::IPEndPoint& endpoint,
-     std::optional<GURL>* preserve_fragment_on_redirect_url,
-     const std::optional<net::SSLInfo>& ssl_info) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return net::ERR_ABORTED;
-+
-   if (header_client_) {
-     header_client_->OnHeadersReceived(
-         original_response_headers->raw_headers(), endpoint, ssl_info,
-@@ -1939,6 +2022,10 @@
- 
- void URLLoader::OnAuthCredentials(
-     const std::optional<net::AuthCredentials>& credentials) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   auth_challenge_responder_receiver_.reset();
- 
-   if (!credentials.has_value()) {
-@@ -1956,6 +2043,10 @@
-     const std::string& provider_name,
-     const std::vector<uint16_t>& algorithm_preferences,
-     mojo::PendingRemote<mojom::SSLPrivateKey> ssl_private_key) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   client_cert_responder_receiver_.reset();
-   auto key = base::MakeRefCounted<SSLPrivateKeyProxy>(
-       provider_name, algorithm_preferences, std::move(ssl_private_key));
-@@ -1964,22 +2055,37 @@
- }
- 
- void URLLoader::ContinueWithoutCertificate() {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   client_cert_responder_receiver_.reset();
-   url_request_->ContinueWithCertificate(nullptr, nullptr);
- }
- 
- void URLLoader::CancelRequest() {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   client_cert_responder_receiver_.reset();
-   url_request_->CancelWithError(net::ERR_SSL_CLIENT_AUTH_CERT_NEEDED);
- }
- 
- void URLLoader::NotifyCompleted(int error_code) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired() && error_code != net::ERR_ABORTED)
-+    return;
-+  auto admitted = weak_ptr_factory_.GetWeakPtr();
-+
-   // Ensure sending the final upload progress message here, since
-   // OnResponseCompleted can be called without OnResponseStarted on cancellation
-   // or error cases.
-   if (upload_progress_tracker_) {
--    upload_progress_tracker_->OnUploadCompleted();
--    upload_progress_tracker_ = nullptr;
-+    auto tracker = std::move(upload_progress_tracker_);
-+    tracker->OnUploadCompleted();
-+    if (!admitted)
-+      return;
-   }
- 
-   auto total_received = url_request_->GetTotalReceivedBytes();
-@@ -2031,6 +2137,8 @@
-   if (url_loader_client_.Get()) {
-     if (consumer_handle_.is_valid())
-       SendResponseToClient();
-+    if (!admitted)
-+      return;
- 
-     URLLoaderCompletionStatus status;
-     status.error_code = error_code;
-@@ -2070,6 +2178,8 @@
-     }
- 
-     url_loader_client_.Get()->OnComplete(status);
-+    if (!admitted)
-+      return;
-   }
- 
-   DeleteSelf();
-@@ -2080,10 +2190,18 @@
- }
- 
- void URLLoader::OnResponseBodyStreamConsumerClosed(MojoResult result) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   NotifyCompleted(net::ERR_FAILED);
- }
- 
- void URLLoader::OnResponseBodyStreamReady(MojoResult result) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   if (result != MOJO_RESULT_OK) {
-     NotifyCompleted(net::ERR_FAILED);
-     return;
---- a/services/network/cors/cors_url_loader.h
-+++ b/services/network/cors/cors_url_loader.h
-@@ -22,6 +22,7 @@
- #include "net/traffic_annotation/network_traffic_annotation.h"
- #include "net/url_request/redirect_info.h"
- #include "services/network/cors/preflight_controller.h"
-+#include "services/network/native_network_retirement.h"
- #include "services/network/public/cpp/cors/cors_error_status.h"
- #include "services/network/public/cpp/cross_origin_embedder_policy.h"
- #include "services/network/public/cpp/http_request_headers_update_params.h"
-@@ -103,6 +104,10 @@
-   CorsURLLoader& operator=(const CorsURLLoader&) = delete;
- 
-   ~CorsURLLoader() override;
-+  bool MatchesNetworkOwner(const NativeNetworkOwnerMatcher& matches) const;
-+  base::WeakPtr<CorsURLLoader> PrepareNetworkRetirement(
-+      const base::RepeatingClosure& done);
-+  void RevokeNetworkState();
- 
-   // Starts processing the request. This is expected to be called right after
-   // the constructor.
-@@ -244,6 +249,7 @@
-   disk_cache::Backend* GetCurrentBackend() const;
- #endif  // BUILDFLAG(ENABLE_DISK_CACHE_SQL_BACKEND)
- 
-+  NativeNetworkRetirement native_retirement_;
-   mojo::Receiver<mojom::URLLoader> receiver_;
- 
-   // We need to save these for redirect, and DevTools.
 --- a/services/network/cors/cors_url_loader.cc
 +++ b/services/network/cors/cors_url_loader.cc
-@@ -515,6 +515,30 @@
+@@ -510,6 +510,30 @@ CorsURLLoader::CorsURLLoader(
    }
  }
  
@@ -388,7 +31,7 @@
  CorsURLLoader::~CorsURLLoader() {
    TRACE_EVENT("loading", "CorsURLLoader::~CorsURLLoader",
                net::NetLogWithSourceToFlow(net_log_));
-@@ -524,6 +548,10 @@
+@@ -521,6 +545,10 @@ CorsURLLoader::~CorsURLLoader() {
  }
  
  void CorsURLLoader::Start() {
@@ -399,7 +42,7 @@
    TRACE_EVENT("loading", "CorsURLLoader::Start",
                net::NetLogWithSourceToFlow(net_log_));
    if (fetch_cors_flag_ && IsCorsEnabledRequestMode(request_.mode)) {
-@@ -549,6 +577,10 @@
+@@ -546,6 +574,10 @@ void CorsURLLoader::Start() {
  void CorsURLLoader::FollowRedirect(
      network::HttpRequestHeadersUpdateParams headers_update_params,
      const std::optional<GURL>& new_url) {
@@ -410,7 +53,7 @@
    // If this is a navigation from a renderer, then its a service worker
    // passthrough of a navigation request.  Since this case uses manual
    // redirect mode FollowRedirect() should never be called.
-@@ -798,11 +830,19 @@
+@@ -795,11 +827,19 @@ void CorsURLLoader::FollowRedirect(
  
  void CorsURLLoader::SetPriority(net::RequestPriority priority,
                                  int32_t intra_priority_value) {
@@ -430,7 +73,7 @@
    DCHECK(network_loader_);
    DCHECK(forwarding_client_);
  
-@@ -815,6 +855,10 @@
+@@ -812,6 +852,10 @@ void CorsURLLoader::OnReceiveResponse(
      mojom::URLResponseHeadPtr response_head,
      mojo::ScopedDataPipeConsumerHandle body,
      std::optional<mojo_base::BigBuffer> cached_metadata) {
@@ -441,7 +84,7 @@
    DCHECK(network_loader_);
    DCHECK(forwarding_client_);
    DCHECK(!deferred_redirect_url_);
-@@ -943,6 +987,10 @@
+@@ -940,6 +984,10 @@ void CorsURLLoader::CheckTainted(const net::RedirectInfo& redirect_info) {
  
  void CorsURLLoader::OnReceiveRedirect(const net::RedirectInfo& redirect_info,
                                        mojom::URLResponseHeadPtr response_head) {
@@ -452,7 +95,7 @@
    DCHECK(network_loader_);
    DCHECK(forwarding_client_);
    DCHECK(!deferred_redirect_url_);
-@@ -1091,6 +1139,10 @@
+@@ -1088,6 +1136,10 @@ void CorsURLLoader::OnReceiveRedirect(const net::RedirectInfo& redirect_info,
  void CorsURLLoader::OnUploadProgress(int64_t current_position,
                                       int64_t total_size,
                                       OnUploadProgressCallback ack_callback) {
@@ -463,7 +106,7 @@
    DCHECK(network_loader_);
    DCHECK(forwarding_client_);
    forwarding_client_->OnUploadProgress(current_position, total_size,
-@@ -1098,6 +1150,10 @@
+@@ -1095,6 +1147,10 @@ void CorsURLLoader::OnUploadProgress(int64_t current_position,
  }
  
  void CorsURLLoader::OnTransferSizeUpdated(int32_t transfer_size_diff) {
@@ -474,7 +117,7 @@
    DCHECK(network_loader_);
    DCHECK(forwarding_client_);
    DCHECK(!deferred_redirect_url_);
-@@ -1107,6 +1163,10 @@
+@@ -1104,6 +1160,10 @@ void CorsURLLoader::OnTransferSizeUpdated(int32_t transfer_size_diff) {
  }
  
  void CorsURLLoader::OnComplete(const URLLoaderCompletionStatus& status) {
@@ -485,7 +128,7 @@
    DCHECK(network_loader_);
    DCHECK(forwarding_client_);
  
-@@ -1243,6 +1303,10 @@
+@@ -1241,6 +1301,10 @@ void CorsURLLoader::MaybeSetOriginHeader(
  }
  
  void CorsURLLoader::StartRequest() {
@@ -496,7 +139,7 @@
    TRACE_EVENT("loading", "CorsURLLoader::StartRequest",
                net::NetLogWithSourceToFlow(net_log_));
    if (fetch_cors_flag_ && !skip_cors_enabled_scheme_check_ &&
-@@ -1301,6 +1365,10 @@
+@@ -1299,6 +1363,10 @@ bool CorsURLLoader::CheckPreflightRequired() {
  }
  
  void CorsURLLoader::StartPreflightCheck() {
@@ -506,19 +149,19 @@
 +
    mojo::PendingRemote<mojom::URLLoaderNetworkServiceObserver> remote_observer;
  
-   context_->cors_preflight_controller()->PerformPreflightCheck(
-@@ -1371,6 +1439,10 @@
+   std::unique_ptr<PreflightController::PreflightCheckHandle> handle =
+@@ -1377,7 +1445,10 @@ void CorsURLLoader::OnPreflightRequestComplete(
      int net_error,
      std::optional<CorsErrorStatus> status,
      bool has_authorization_covered_by_wildcard) {
 +  auto lifetime = native_retirement_.HoldCallback();
+   preflight_check_handle_.reset();
 +  if (native_retirement_.retired())
 +    return;
-+
+ 
    has_authorization_covered_by_wildcard_ =
        has_authorization_covered_by_wildcard;
- 
-@@ -1396,6 +1468,10 @@
+@@ -1404,6 +1475,10 @@ void CorsURLLoader::OnPreflightRequestComplete(
  }
  
  void CorsURLLoader::StartNetworkRequest() {
@@ -529,7 +172,7 @@
    TRACE_EVENT("loading", "CorsURLLoader::StartNetworkRequest",
                net::NetLogWithSourceToFlow(net_log_));
    // When `kAvoidCorsURLLoaderRestartOnRedirect` is disabled (legacy behavior),
-@@ -1429,6 +1505,7 @@
+@@ -1437,6 +1512,7 @@ void CorsURLLoader::StartNetworkRequest() {
      }
    }
  
@@ -537,7 +180,7 @@
    if (sync_network_loader_factory_) {
      sync_network_loader_factory_->CreateLoaderAndStartWithSyncClient(
          network_loader_.BindNewPipeAndPassReceiver(), request_id_, options_,
-@@ -1440,6 +1517,8 @@
+@@ -1448,6 +1524,8 @@ void CorsURLLoader::StartNetworkRequest() {
          request_, network_client_receiver_.BindNewPipeAndPassRemote(),
          traffic_annotation_);
    }
@@ -546,7 +189,7 @@
    network_client_receiver_.set_disconnect_handler(base::BindOnce(
        &CorsURLLoader::OnNetworkClientMojoDisconnect, base::Unretained(this)));
  
-@@ -1447,6 +1526,10 @@
+@@ -1455,6 +1533,10 @@ void CorsURLLoader::StartNetworkRequest() {
  }
  
  void CorsURLLoader::HandleComplete(URLLoaderCompletionStatus status) {
@@ -557,7 +200,7 @@
    TRACE_EVENT("loading", "CorsURLLoader::HandleComplete",
                net::NetLogWithSourceToFlow(net_log_), "error_code",
                status.error_code);
-@@ -1650,6 +1733,10 @@
+@@ -1658,6 +1740,10 @@ mojom::ClientSecurityStatePtr CorsURLLoader::CloneClientSecurityState() const {
  }
  
  void CorsURLLoader::OnSharedDictionaryWritten(bool success) {
@@ -568,58 +211,49 @@
    shared_dictionary_data_pipe_writer_.reset();
    if (!success) {
      MaybeReportSharedDictionaryErrorToDevTools(
---- a/services/network/cors/cors_url_loader_factory.h
-+++ b/services/network/cors/cors_url_loader_factory.h
-@@ -17,6 +17,7 @@
- #include "mojo/public/cpp/bindings/pending_remote.h"
- #include "net/cookies/cookie_setting_override.h"
+--- a/services/network/cors/cors_url_loader.h
++++ b/services/network/cors/cors_url_loader.h
+@@ -23,6 +23,7 @@
  #include "net/traffic_annotation/network_traffic_annotation.h"
+ #include "net/url_request/redirect_info.h"
+ #include "services/network/cors/preflight_controller.h"
 +#include "services/network/native_network_retirement.h"
- #include "services/network/network_context.h"
- #include "services/network/public/cpp/cors/origin_access_list.h"
+ #include "services/network/public/cpp/cors/cors_error_status.h"
  #include "services/network/public/cpp/cross_origin_embedder_policy.h"
-@@ -68,6 +69,11 @@
-   CorsURLLoaderFactory& operator=(const CorsURLLoaderFactory&) = delete;
+ #include "services/network/public/cpp/http_request_headers_update_params.h"
+@@ -104,6 +105,10 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) CorsURLLoader
+   CorsURLLoader& operator=(const CorsURLLoader&) = delete;
  
-   ~CorsURLLoaderFactory() override;
-+  bool MatchesFactoryOwner(const NativeNetworkOwnerMatcher& matches) const;
-+  base::OnceClosure PrepareNetworkRetirement(
-+      const NativeNetworkOwnerMatcher& matches,
-+      bool retire_factory,
-+      base::OnceClosure done);
+   ~CorsURLLoader() override;
++  bool MatchesNetworkOwner(const NativeNetworkOwnerMatcher& matches) const;
++  base::WeakPtr<CorsURLLoader> PrepareNetworkRetirement(
++      const base::RepeatingClosure& done);
++  void RevokeNetworkState();
  
-   mojom::URLLoaderNetworkServiceObserver* url_loader_network_service_observer()
-       const;
-@@ -185,6 +191,7 @@
+   // Starts processing the request. This is expected to be called right after
+   // the constructor.
+@@ -245,6 +250,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) CorsURLLoader
+   disk_cache::Backend* GetCurrentBackend() const;
+ #endif  // BUILDFLAG(ENABLE_DISK_CACHE_SQL_BACKEND)
  
-   // The NetworkContext owns `this`. Initialized in the construct and must be
-   // non-null.
 +  NativeNetworkRetirement native_retirement_;
-   const raw_ptr<NetworkContext> context_ = nullptr;
+   mojo::Receiver<mojom::URLLoader> receiver_;
  
-   // If false, ResourceRequests cannot have their `trusted_params` fields set.
-@@ -255,6 +262,7 @@
-   bool prevent_self_deletion_ = false;
- 
-   std::optional<base::UnguessableToken> network_restrictions_id_;
-+  base::WeakPtrFactory<CorsURLLoaderFactory> weak_factory_{this};
- };
- 
- }  // namespace cors
+   // We need to save these for redirect, and DevTools.
 --- a/services/network/cors/cors_url_loader_factory.cc
 +++ b/services/network/cors/cors_url_loader_factory.cc
-@@ -3,6 +3,10 @@
- // found in the LICENSE file.
+@@ -4,6 +4,10 @@
  
  #include "services/network/cors/cors_url_loader_factory.h"
-+
+ 
 +#include "base/barrier_closure.h"
 +#include "base/functional/callback_helpers.h"
 +#include "base/task/single_thread_task_runner.h"
- 
++
  #include <optional>
  #include <utility>
-@@ -328,6 +332,72 @@
+ 
+@@ -328,6 +332,72 @@ CorsURLLoaderFactory::CorsURLLoaderFactory(
    }
  }
  
@@ -692,7 +326,7 @@
  CorsURLLoaderFactory::~CorsURLLoaderFactory() {
    // Delete loaders one at a time, since deleting one loader can cause another
    // loader waiting on it to fail synchronously, which could result in the other
-@@ -381,6 +451,13 @@
+@@ -381,6 +451,13 @@ void CorsURLLoaderFactory::CreateLoaderAndStart(
      const ResourceRequest& resource_request,
      mojo::PendingRemote<mojom::URLLoaderClient> client,
      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
@@ -706,7 +340,7 @@
    if (!context_->alloy_guard()
             .DecideRequest(
                 traffic_annotation.unique_id_hash_code,
-@@ -407,6 +484,13 @@
+@@ -407,6 +484,13 @@ void CorsURLLoaderFactory::CreateLoaderAndStart(
      ResourceRequest& resource_request,
      mojo::PendingRemote<mojom::URLLoaderClient> client,
      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
@@ -720,360 +354,307 @@
    if (!context_->alloy_guard()
             .DecideRequest(
                 traffic_annotation.unique_id_hash_code,
---- a/services/network/prefetch_matching_url_loader_factory.h
-+++ b/services/network/prefetch_matching_url_loader_factory.h
+--- a/services/network/cors/cors_url_loader_factory.h
++++ b/services/network/cors/cors_url_loader_factory.h
 @@ -17,6 +17,7 @@
  #include "mojo/public/cpp/bindings/pending_remote.h"
- #include "mojo/public/cpp/bindings/receiver_set.h"
- #include "net/base/network_handle.h"
+ #include "net/cookies/cookie_setting_override.h"
+ #include "net/traffic_annotation/network_traffic_annotation.h"
 +#include "services/network/native_network_retirement.h"
- #include "services/network/public/mojom/network_context.mojom-forward.h"
- #include "services/network/public/mojom/url_loader.mojom-forward.h"
- #include "services/network/public/mojom/url_loader_factory.mojom.h"
-@@ -61,6 +62,9 @@
-       const PrefetchMatchingURLLoaderFactory&) = delete;
+ #include "services/network/network_context.h"
+ #include "services/network/public/cpp/cors/origin_access_list.h"
+ #include "services/network/public/cpp/cross_origin_embedder_policy.h"
+@@ -68,6 +69,11 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) CorsURLLoaderFactory final
+   CorsURLLoaderFactory& operator=(const CorsURLLoaderFactory&) = delete;
  
-   ~PrefetchMatchingURLLoaderFactory() final;
+   ~CorsURLLoaderFactory() override;
++  bool MatchesFactoryOwner(const NativeNetworkOwnerMatcher& matches) const;
 +  base::OnceClosure PrepareNetworkRetirement(
 +      const NativeNetworkOwnerMatcher& matches,
++      bool retire_factory,
 +      base::OnceClosure done);
  
-   // Implementation of mojom::URLLoaderFactory.
-   void CreateLoaderAndStart(
-@@ -104,12 +108,14 @@
-   void OnDisconnect();
-   bool IsRequestSafeForMatching(const ResourceRequest& request);
+   mojom::URLLoaderNetworkServiceObserver* url_loader_network_service_observer()
+       const;
+@@ -185,6 +191,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) CorsURLLoaderFactory final
  
+   // The NetworkContext owns `this`. Initialized in the construct and must be
+   // non-null.
 +  NativeNetworkRetirement native_retirement_;
-   const bool ignore_factory_reset_;
-   const std::unique_ptr<cors::CorsURLLoaderFactory> next_;
-   const raw_ptr<NetworkContext> context_;
-   const raw_ptr<PrefetchCache> cache_;
-   mojo::ReceiverSet<mojom::URLLoaderFactory> receivers_;
-   const bool use_matches_;
-+  base::WeakPtrFactory<PrefetchMatchingURLLoaderFactory> weak_factory_{this};
+   const raw_ptr<NetworkContext> context_ = nullptr;
+ 
+   // If false, ResourceRequests cannot have their `trusted_params` fields set.
+@@ -255,6 +262,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) CorsURLLoaderFactory final
+   bool prevent_self_deletion_ = false;
+ 
+   std::optional<base::UnguessableToken> network_restrictions_id_;
++  base::WeakPtrFactory<CorsURLLoaderFactory> weak_factory_{this};
  };
  
- }  // namespace network
---- a/services/network/prefetch_matching_url_loader_factory.cc
-+++ b/services/network/prefetch_matching_url_loader_factory.cc
-@@ -6,8 +6,10 @@
+ }  // namespace cors
+--- a/services/network/cors/preflight_cache.cc
++++ b/services/network/cors/preflight_cache.cc
+@@ -74,6 +74,22 @@ void RecordCacheMetricNetLog(CacheMetric metric,
  
- #include <memory>
+ PreflightCache::PreflightCache() : cache_(kMaxTopFrameSites) {}
+ 
++void PreflightCache::RetireMatching(const NativeNetworkOwnerMatcher& matches) {
++  for (auto site_it = cache_.begin(); site_it != cache_.end();) {
++    EntryMap& entries = site_it->second;
++    std::erase_if(entries, [&](const auto& entry) {
++      const auto& [origin, url, nik] = entry.first;
++      auto key =
++          net::NetworkAnonymizationKey::CreateFromNetworkIsolationKey(nik);
++      return matches.Run({GURL(url), key, origin, nullptr});
++    });
++    if (entries.empty()) {
++      site_it = cache_.Erase(site_it);
++    } else {
++      ++site_it;
++    }
++  }
++}
+ PreflightCache::~PreflightCache() = default;
+ 
+ void PreflightCache::AppendEntry(
+--- a/services/network/cors/preflight_cache.h
++++ b/services/network/cors/preflight_cache.h
+@@ -19,6 +19,7 @@
+ #include "net/base/schemeful_site.h"
+ #include "net/http/http_request_headers.h"
+ #include "services/network/cors/preflight_result.h"
++#include "services/network/native_network_retirement.h"
+ #include "services/network/public/mojom/clear_data_filter.mojom-forward.h"
+ #include "services/network/public/mojom/fetch_api.mojom-shared.h"
+ #include "url/origin.h"
+@@ -89,6 +90,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) PreflightCache final {
+   // cleared. Top-frame site partitions emptied by filtering are pruned from the
+   // cache.
+   void ClearCache(mojom::ClearDataFilterPtr url_filter);
++  void RetireMatching(const NativeNetworkOwnerMatcher& matches);
+ 
+   size_t CountEntriesForTesting() const;
+   size_t CountTopFrameSitesForTesting() const;
+--- a/services/network/cors/preflight_controller.cc
++++ b/services/network/cors/preflight_controller.cc
+@@ -4,6 +4,10 @@
+ 
+ #include "services/network/cors/preflight_controller.h"
  
 +#include "base/barrier_closure.h"
- #include "base/check_op.h"
- #include "base/functional/bind.h"
 +#include "base/functional/callback_helpers.h"
- #include "base/metrics/histogram_functions.h"
- #include "base/strings/strcat.h"
- #include "base/task/common/task_annotator.h"
-@@ -18,6 +20,7 @@
- #include "services/network/prefetch_url_loader_client.h"
- #include "services/network/public/cpp/features.h"
- #include "services/network/public/cpp/resource_request.h"
-+#include "services/network/public/cpp/url_loader_completion_status.h"
- #include "services/network/resource_scheduler/resource_scheduler_client.h"
++#include "base/task/single_thread_task_runner.h"
++
+ #include <algorithm>
+ #include <optional>
+ #include <string>
+@@ -381,6 +385,29 @@ class PreflightController::PreflightLoader final {
+     loader_->SetURLLoaderFactoryOptions(options);
+   }
  
- namespace network {
-@@ -83,6 +86,13 @@
-     const ResourceRequest& request,
-     mojo::PendingRemote<mojom::URLLoaderClient> client,
-     const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired()) {
-+    mojo::Remote<mojom::URLLoaderClient>(std::move(client))
-+        ->OnComplete(URLLoaderCompletionStatus(net::ERR_ABORTED));
-+    return;
++  bool MatchesNetworkOwner(const NativeNetworkOwnerMatcher& matches) const {
++    auto key = net::NetworkAnonymizationKey::CreateFromNetworkIsolationKey(
++        network_isolation_key_);
++    return matches.Run(
++        {original_request_.url, key,
++         original_request_.request_initiator.value_or(url::Origin()), nullptr});
 +  }
-+
-   // TODO: crbug.com/332706093 - This path was getting hit by the
-   // iphone-simulator bot in unittests. See if this can be turned into a
-   // NOTREACHED().
-@@ -98,6 +108,13 @@
-     ResourceRequest& request,
-     mojo::PendingRemote<mojom::URLLoaderClient> client,
-     const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired()) {
-+    mojo::Remote<mojom::URLLoaderClient>(std::move(client))
-+        ->OnComplete(URLLoaderCompletionStatus(net::ERR_ABORTED));
-+    return;
++  base::WeakPtr<PreflightLoader> PrepareNetworkRetirement(
++      const base::RepeatingClosure& done) {
++    if (native_retirement_.Prepare(done))
++      native_weak_factory_.InvalidateWeakPtrs();
++    return native_weak_factory_.GetWeakPtr();
 +  }
-+
-   LogCreateLoaderAndStartQueueTimeHistogram(request.is_outermost_main_frame);
-   // If we don't think the request should be permitted from a render process, we
-   // don't try to match it and instead let CorsURLLoaderFactory deal with the
-@@ -141,7 +158,36 @@
++  void RevokeNetworkState() {
++    if (!native_retirement_.BeginRevocation())
++      return;
++    auto lifetime = native_retirement_.HoldCallback();
++    loader_.reset();
++    auto completion = std::move(completion_callback_);
++    RemoveFromController();
++    if (completion)
++      std::move(completion).Run(net::ERR_ABORTED, std::nullopt, false);
++  }
+   PreflightLoader(const PreflightLoader&) = delete;
+   PreflightLoader& operator=(const PreflightLoader&) = delete;
  
- void PrefetchMatchingURLLoaderFactory::Clone(
-     mojo::PendingReceiver<URLLoaderFactory> receiver) {
-+  if (native_retirement_.retired())
-+    return;
+@@ -399,14 +426,16 @@ class PreflightController::PreflightLoader final {
+     DCHECK(loader_);
+ 
+     loader_->SetOnRedirectCallback(base::BindRepeating(
+-        &PreflightLoader::HandleRedirect, base::Unretained(this)));
++        &PreflightLoader::HandleRedirect, 
++        native_weak_factory_.GetWeakPtr()));
+     loader_->SetOnResponseStartedCallback(base::BindOnce(
+-        &PreflightLoader::HandleResponseHeader, base::Unretained(this)));
++        &PreflightLoader::HandleResponseHeader, 
++        native_weak_factory_.GetWeakPtr()));
+ 
+     loader_->DownloadToString(
+         loader_factory,
+         base::BindOnce(&PreflightLoader::HandleResponseBody,
+-                       base::Unretained(this)),
++                       native_weak_factory_.GetWeakPtr()),
+         0);
+   }
+ 
+@@ -423,6 +452,10 @@ class PreflightController::PreflightLoader final {
+                       const net::RedirectInfo& redirect_info,
+                       const network::mojom::URLResponseHead& response_head,
+                       std::vector<std::string>* to_be_removed_headers) {
++    auto lifetime = native_retirement_.HoldCallback();
++    if (native_retirement_.retired())
++      return;
 +
-   receivers_.Add(this, std::move(receiver), GetFactoryTaskRunner());
-+}
+     if (devtools_observer_ && *devtools_observer_) {
+       DCHECK(devtools_request_id_);
+       (*devtools_observer_)
+@@ -443,6 +476,10 @@ class PreflightController::PreflightLoader final {
+ 
+   void HandleResponseHeader(const GURL& final_url,
+                             const mojom::URLResponseHead& head) {
++    auto lifetime = native_retirement_.HoldCallback();
++    if (native_retirement_.retired())
++      return;
 +
-+base::OnceClosure PrefetchMatchingURLLoaderFactory::PrepareNetworkRetirement(
+     if (devtools_observer_ && *devtools_observer_) {
+       DCHECK(devtools_request_id_);
+       mojom::URLResponseHeadDevToolsInfoPtr head_info =
+@@ -500,6 +537,10 @@ class PreflightController::PreflightLoader final {
+   }
+ 
+   void HandleResponseBody(std::optional<std::string> response_body) {
++    auto lifetime = native_retirement_.HoldCallback();
++    if (native_retirement_.retired())
++      return;
++
+     const int error = loader_->NetError();
+     const std::optional<URLLoaderCompletionStatus>& status =
+         loader_->CompletionStatus();
+@@ -529,6 +570,7 @@ class PreflightController::PreflightLoader final {
+   }
+ 
+   // PreflightController owns all PreflightLoader instances, and should outlive.
++  NativeNetworkRetirement native_retirement_;
+   const raw_ptr<PreflightController> controller_;
+ 
+   // Holds SimpleURLLoader instance for the CORS-preflight request.
+@@ -547,6 +589,9 @@ class PreflightController::PreflightLoader final {
+   const bool acam_preflight_spec_conformant_;
+   mojo::Remote<mojom::URLLoaderNetworkServiceObserver>
+       url_loader_network_service_observer_;
++  // Callbacks of `loader_` and retirement. Separate from `weak_factory_`, which
++  // serves PreflightCheckHandle and is invalidated before the body arrives.
++  base::WeakPtrFactory<PreflightLoader> native_weak_factory_{this};
+   base::WeakPtrFactory<PreflightLoader> weak_factory_{this};
+ };
+ 
+@@ -604,6 +649,34 @@ PreflightController::CheckPreflightAccessForTesting(
+ PreflightController::PreflightController(NetworkService* network_service)
+     : network_service_(network_service) {}
+ 
++base::OnceClosure PreflightController::PrepareNetworkRetirement(
 +    const NativeNetworkOwnerMatcher& matches,
 +    base::OnceClosure done) {
-+  bool selected = next_->MatchesFactoryOwner(matches);
++  cache_.RetireMatching(matches);
++  std::vector<PreflightLoader*> selected;
++  for (const auto& loader : loaders_)
++    if (loader->MatchesNetworkOwner(matches))
++      selected.push_back(loader.get());
 +  auto drained = base::BarrierClosure(
-+      selected ? 3 : 2,
++      selected.size() + 1,
 +      base::BindOnce(
 +          [](base::OnceClosure done) {
 +            base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
 +                FROM_HERE, std::move(done));
 +          },
 +          std::move(done)));
-+  if (selected)
-+    native_retirement_.Prepare(drained);
-+  auto child = next_->PrepareNetworkRetirement(matches, selected, drained);
++  std::vector<base::WeakPtr<PreflightLoader>> originals;
++  for (auto* loader : selected)
++    originals.push_back(loader->PrepareNetworkRetirement(drained));
 +  return CommitNetworkRetirementOnDrop(base::BindOnce(
-+      [](base::WeakPtr<PrefetchMatchingURLLoaderFactory> owner, bool selected,
-+         base::OnceClosure child, base::ScopedClosureRunner finish) {
-+        std::move(child).Run();
-+        if (owner && selected)
-+          owner->ClearBindings();
++      [](std::vector<base::WeakPtr<PreflightLoader>> originals,
++         base::ScopedClosureRunner finish) {
++        for (auto& loader : originals)
++          if (loader)
++            loader->RevokeNetworkState();
 +      },
-+      weak_factory_.GetWeakPtr(), selected, std::move(child),
-+      base::ScopedClosureRunner(drained)));
- }
++      std::move(originals), base::ScopedClosureRunner(drained)));
++}
+ PreflightController::~PreflightController() = default;
  
- void PrefetchMatchingURLLoaderFactory::ClearBindings() {
---- a/services/network/prefetch_url_loader_client.h
-+++ b/services/network/prefetch_url_loader_client.h
-@@ -14,6 +14,7 @@
- #include "mojo/public/cpp/bindings/receiver.h"
- #include "mojo/public/cpp/bindings/remote.h"
- #include "net/base/network_isolation_key.h"
+ std::unique_ptr<PreflightController::PreflightCheckHandle>
+--- a/services/network/cors/preflight_controller.h
++++ b/services/network/cors/preflight_controller.h
+@@ -20,6 +20,7 @@
+ #include "net/traffic_annotation/network_traffic_annotation.h"
+ #include "services/network/cors/preflight_cache.h"
+ #include "services/network/cors/preflight_result.h"
 +#include "services/network/native_network_retirement.h"
+ #include "services/network/public/cpp/cors/cors_error_status.h"
  #include "services/network/public/cpp/resource_request.h"
- #include "services/network/public/mojom/url_loader.mojom.h"
- #include "url/gurl.h"
-@@ -42,6 +43,13 @@
-   // PrefetchURLLoaderClient is owned by the PrefetchCache. This destructor
-   // should never be called directly.
-   ~PrefetchURLLoaderClient() final;
-+  base::WeakPtr<PrefetchURLLoaderClient> GetWeakPtr() {
-+    return weak_factory_.GetWeakPtr();
-+  }
-+  bool MatchesNetworkOwner(const NativeNetworkOwnerMatcher& matches) const;
-+  base::WeakPtr<PrefetchURLLoaderClient> PrepareNetworkRetirement(
-+      const base::RepeatingClosure& done);
-+  void RevokeNetworkState();
+ #include "services/network/public/mojom/clear_data_filter.mojom-forward.h"
+@@ -111,6 +112,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) PreflightController final {
+   PreflightController& operator=(const PreflightController&) = delete;
  
-   // Accessors used by NetworkContext::PrefetchCache.
-   const net::NetworkIsolationKey& network_isolation_key() const {
-@@ -102,6 +110,7 @@
-   template <typename Method, typename... Args>
-   void ForwardToRealClient(Method method, Args... args);
- 
-+  NativeNetworkRetirement native_retirement_;
-   const ResourceRequest request_;
-   const net::NetworkIsolationKey network_isolation_key_;
-   const base::TimeTicks expiry_time_;
-@@ -125,6 +134,7 @@
- 
-   // Set to true when we lose a mojo connection.
-   bool disconnected_ = false;
-+  base::WeakPtrFactory<PrefetchURLLoaderClient> weak_factory_{this};
- };
- 
- }  // namespace network
---- a/services/network/prefetch_url_loader_client.cc
-+++ b/services/network/prefetch_url_loader_client.cc
-@@ -56,6 +56,32 @@
-   CHECK(prefetch_cache_);
- }
- 
-+bool PrefetchURLLoaderClient::MatchesNetworkOwner(
-+    const NativeNetworkOwnerMatcher& matches) const {
-+  const auto& info = request_.trusted_params->isolation_info;
-+  return matches.Run({request_.url, info.network_anonymization_key(),
-+                      request_.request_initiator.value_or(url::Origin()),
-+                      &info});
-+}
-+base::WeakPtr<PrefetchURLLoaderClient>
-+PrefetchURLLoaderClient::PrepareNetworkRetirement(
-+    const base::RepeatingClosure& done) {
-+  if (native_retirement_.Prepare(done))
-+    weak_factory_.InvalidateWeakPtrs();
-+  return weak_factory_.GetWeakPtr();
-+}
-+void PrefetchURLLoaderClient::RevokeNetworkState() {
-+  if (!native_retirement_.BeginRevocation())
-+    return;
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (real_client_)
-+    real_client_->OnComplete(URLLoaderCompletionStatus(net::ERR_ABORTED));
-+  receiver_.reset();
-+  url_loader_.reset();
-+  real_client_.reset();
-+  pending_callbacks_.clear();
-+  prefetch_cache_->Erase(this);
-+}
- PrefetchURLLoaderClient::~PrefetchURLLoaderClient() = default;
- 
- mojo::PendingReceiver<mojom::URLLoader>
-@@ -65,7 +91,7 @@
-   // This use of base::Unretained() is safe because the callback will not be
-   // called after `url_loader_` is destroyed.
-   url_loader_.set_disconnect_handler(base::BindOnce(
--      &PrefetchURLLoaderClient::OnDisconnect, base::Unretained(this)));
-+      &PrefetchURLLoaderClient::OnDisconnect, weak_factory_.GetWeakPtr()));
-   return pending_receiver;
- }
- 
-@@ -76,18 +102,23 @@
-   // This use of base::Unretained() is safe because the callback will not be
-   // called after `receiver_` is destroyed.
-   receiver_.set_disconnect_handler(base::BindOnce(
--      &PrefetchURLLoaderClient::OnDisconnect, base::Unretained(this)));
-+      &PrefetchURLLoaderClient::OnDisconnect, weak_factory_.GetWeakPtr()));
-   return pending_remote;
- }
- 
- bool PrefetchURLLoaderClient::Matches(
-     const ResourceRequest& real_request) const {
--  return PrefetchMatches(request_, real_request);
-+  return !native_retirement_.retired() &&
-+         PrefetchMatches(request_, real_request);
- }
- 
- void PrefetchURLLoaderClient::Consume(
-     mojo::PendingReceiver<mojom::URLLoader> loader,
-     mojo::PendingRemote<mojom::URLLoaderClient> client) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   // Remove ourselves from the PrefetchCache.
-   prefetch_cache_->Consume(this);
- 
-@@ -102,15 +133,18 @@
-   // This use of base::Unretained is safe because the disconnect handler will
-   // not be called after `real_client_` is destroyed.
-   real_client_.set_disconnect_handler(base::BindOnce(
--      &PrefetchURLLoaderClient::OnDisconnect, base::Unretained(this)));
-+      &PrefetchURLLoaderClient::OnDisconnect, weak_factory_.GetWeakPtr()));
-   // Move the vector to a local just to be safe against re-entrancy.
-   std::vector<base::OnceClosure> pending_callbacks =
-       std::move(pending_callbacks_);
-   // `pending_callbacks_` shouldn't be used again, but if it is, avoid undefined
-   // behavior.
-   pending_callbacks_.clear();
-+  auto admitted = weak_factory_.GetWeakPtr();
-   for (auto&& callback : pending_callbacks) {
-     std::move(callback).Run();
-+    if (!admitted || native_retirement_.retired())
-+      return;
-   }
-   if (disconnected_) {
-     OnDisconnect();
-@@ -120,6 +154,10 @@
- 
- void PrefetchURLLoaderClient::OnReceiveEarlyHints(
-     mojom::EarlyHintsPtr early_hints) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   ForwardOrRecord(&mojom::URLLoaderClient::OnReceiveEarlyHints,
-                   std::move(early_hints));
- }
-@@ -128,6 +166,10 @@
-     mojom::URLResponseHeadPtr head,
-     mojo::ScopedDataPipeConsumerHandle body,
-     std::optional<mojo_base::BigBuffer> cached_metadata) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   // If a render process is already consuming this prefetch, it is too late to
-   // decide we can't use it.
-   if (!real_client_.is_bound() && ShouldAbandonPrefetch(*head)) {
-@@ -142,6 +184,10 @@
- void PrefetchURLLoaderClient::OnReceiveRedirect(
-     const net::RedirectInfo& redirect_info,
-     mojom::URLResponseHeadPtr head) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   ForwardOrRecord(&mojom::URLLoaderClient::OnReceiveRedirect, redirect_info,
-                   std::move(head));
- }
-@@ -150,18 +196,30 @@
-     int64_t current_position,
-     int64_t total_size,
-     OnUploadProgressCallback callback) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   ForwardOrRecord(&mojom::URLLoaderClient::OnUploadProgress, current_position,
-                   total_size, std::move(callback));
- }
- 
- void PrefetchURLLoaderClient::OnTransferSizeUpdated(
-     int32_t transfer_size_diff) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   ForwardOrRecord(&mojom::URLLoaderClient::OnTransferSizeUpdated,
-                   transfer_size_diff);
- }
- 
- void PrefetchURLLoaderClient::OnComplete(
-     const URLLoaderCompletionStatus& status) {
-+  auto lifetime = native_retirement_.HoldCallback();
-+  if (native_retirement_.retired())
-+    return;
-+
-   ForwardOrRecord(&mojom::URLLoaderClient::OnComplete, status);
- }
- 
-@@ -184,7 +242,7 @@
-     // this object.
-     pending_callbacks_.push_back(base::BindOnce(
-         &PrefetchURLLoaderClient::ForwardToRealClient<Method, Args...>,
--        base::Unretained(this), method, std::forward<Args>(args)...));
-+        weak_factory_.GetWeakPtr(), method, std::forward<Args>(args)...));
-   }
- }
- 
---- a/services/network/prefetch_cache.h
-+++ b/services/network/prefetch_cache.h
-@@ -17,6 +17,7 @@
- #include "base/time/time.h"
- #include "base/timer/timer.h"
- #include "net/base/network_isolation_key.h"
-+#include "services/network/native_network_retirement.h"
- #include "url/gurl.h"
- 
- namespace net {
-@@ -51,6 +52,9 @@
-   PrefetchCache& operator=(const PrefetchCache&) = delete;
- 
-   ~PrefetchCache();
+   ~PreflightController();
 +  base::OnceClosure PrepareNetworkRetirement(
 +      const NativeNetworkOwnerMatcher& matches,
 +      base::OnceClosure done);
  
-   // Instantiates and inserts a new PrefetchURLLoaderClient. If a matching
-   // request (same NIK and URL) already exists in the cache, returns nullptr.
-@@ -107,8 +111,7 @@
-   struct PendingErasure {
-     // The client is referred to by its key rather than a pointer, so that there
-     // is no dangling reference if something else erases the client first.
--    net::NetworkIsolationKey nik;
--    GURL url;
-+    base::WeakPtr<PrefetchURLLoaderClient> original;
-     base::TimeTicks erase_time;
-   };
+   // Determines if a CORS-preflight request is needed, and checks the cache, or
+   // makes a preflight request if it is needed. A result will be notified
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -1960,6 +1960,36 @@ void NetworkContext::ClearDomainReliability(
+   std::move(callback).Run();
+ }
  
++base::OnceClosure NetworkContext::PrepareURLLoaderServiceRetirement(
++    const NativeNetworkOwnerMatcher& matches,
++    base::OnceClosure done) {
++  auto drained = base::BarrierClosure(
++      url_loader_factories_.size() + 3,
++      base::BindOnce(
++          [](base::OnceClosure done) {
++            base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++                FROM_HERE, std::move(done));
++          },
++          std::move(done)));
++  std::vector<base::OnceClosure> prepared;
++  for (const auto& factory : url_loader_factories_)
++    prepared.push_back(factory->PrepareNetworkRetirement(matches, drained));
++  prepared.push_back(
++      cors_preflight_controller_.PrepareNetworkRetirement(matches, drained));
++  if (prefetch_cache_)
++    prepared.push_back(
++        prefetch_cache_->PrepareNetworkRetirement(matches, drained));
++  else
++    drained.Run();
++  return CommitNetworkRetirementOnDrop(base::BindOnce(
++      [](std::vector<base::OnceClosure> prepared,
++         base::ScopedClosureRunner finish) {
++        for (auto& commit : prepared)
++          std::move(commit).Run();
++      },
++      std::move(prepared), base::ScopedClosureRunner(drained)));
++}
++
+ base::OnceClosure NetworkContext::PrepareTransportServiceRetirement(
+     const NativeNetworkOwnerMatcher& matches,
+     base::OnceClosure done) {
+--- a/services/network/network_context.h
++++ b/services/network/network_context.h
+@@ -218,6 +218,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
+   static void SetCertVerifierForTesting(net::CertVerifier* cert_verifier);
+ 
+   net::URLRequestContext* url_request_context() { return url_request_context_; }
++  base::OnceClosure PrepareURLLoaderServiceRetirement(
++      const NativeNetworkOwnerMatcher& matches,
++      base::OnceClosure done);
+   base::OnceClosure PrepareTransportServiceRetirement(
+       const NativeNetworkOwnerMatcher& matches,
+       base::OnceClosure done);
 --- a/services/network/prefetch_cache.cc
 +++ b/services/network/prefetch_cache.cc
 @@ -6,11 +6,14 @@
@@ -1091,7 +672,7 @@
  #include "base/types/pass_key.h"
  #include "net/base/network_isolation_key.h"
  #include "services/network/prefetch_url_loader_client.h"
-@@ -56,6 +59,41 @@
+@@ -56,6 +59,41 @@ base::TimeDelta GetEraseGraceTime() {
  PrefetchCache::PrefetchCache()
      : max_size_(GetMaxSize()), erase_grace_time_(GetEraseGraceTime()) {}
  
@@ -1133,7 +714,7 @@
  PrefetchCache::~PrefetchCache() = default;
  
  PrefetchURLLoaderClient* PrefetchCache::Emplace(
-@@ -132,8 +170,7 @@
+@@ -132,8 +170,7 @@ void PrefetchCache::Consume(PrefetchURLLoaderClient* client) {
  
  void PrefetchCache::Erase(PrefetchURLLoaderClient* client) {
    const auto it = FindInMap(client->network_isolation_key(), client->url());
@@ -1143,7 +724,7 @@
      map_.erase(it);
      client->RemoveFromList();
    }
-@@ -142,9 +179,9 @@
+@@ -142,9 +179,9 @@ void PrefetchCache::Erase(PrefetchURLLoaderClient* client) {
  
  void PrefetchCache::DelayedErase(PrefetchURLLoaderClient* client) {
    const auto now = base::TimeTicks::Now();
@@ -1156,7 +737,7 @@
    delayed_erase_queue_.push(std::move(pending_erasure));
    SchedulePendingErases(now);
  }
-@@ -166,11 +203,8 @@
+@@ -166,11 +203,8 @@ void PrefetchCache::DoDelayedErases() {
           delayed_erase_queue_.front().erase_time <= now) {
      PendingErasure pending = std::move(delayed_erase_queue_.front());
      delayed_erase_queue_.pop();
@@ -1170,27 +751,693 @@
    }
    if (!delayed_erase_queue_.empty()) {
      SchedulePendingErases(now);
---- a/services/network/url_loader_factory.h
-+++ b/services/network/url_loader_factory.h
-@@ -61,6 +61,7 @@
-   URLLoaderFactory& operator=(const URLLoaderFactory&) = delete;
+--- a/services/network/prefetch_cache.h
++++ b/services/network/prefetch_cache.h
+@@ -17,6 +17,7 @@
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "net/base/network_isolation_key.h"
++#include "services/network/native_network_retirement.h"
+ #include "url/gurl.h"
  
-   ~URLLoaderFactory() override;
-+  void RetireNetworkAdmission() { network_retired_ = true; }
+ namespace net {
+@@ -51,6 +52,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) PrefetchCache final {
+   PrefetchCache& operator=(const PrefetchCache&) = delete;
  
-   // mojom::URLLoaderFactory implementation.
-   void CreateLoaderAndStart(mojo::PendingReceiver<mojom::URLLoader> receiver,
-@@ -117,6 +118,7 @@
-       const;
+   ~PrefetchCache();
++  base::OnceClosure PrepareNetworkRetirement(
++      const NativeNetworkOwnerMatcher& matches,
++      base::OnceClosure done);
  
-   // The NetworkContext that indirectly owns |this|.
-+  bool network_retired_ = false;
+   // Instantiates and inserts a new PrefetchURLLoaderClient. If a matching
+   // request (same NIK and URL) already exists in the cache, returns nullptr.
+@@ -107,8 +111,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) PrefetchCache final {
+   struct PendingErasure {
+     // The client is referred to by its key rather than a pointer, so that there
+     // is no dangling reference if something else erases the client first.
+-    net::NetworkIsolationKey nik;
+-    GURL url;
++    base::WeakPtr<PrefetchURLLoaderClient> original;
+     base::TimeTicks erase_time;
+   };
+ 
+--- a/services/network/prefetch_matching_url_loader_factory.cc
++++ b/services/network/prefetch_matching_url_loader_factory.cc
+@@ -6,8 +6,10 @@
+ 
+ #include <memory>
+ 
++#include "base/barrier_closure.h"
+ #include "base/check_op.h"
+ #include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/strings/strcat.h"
+ #include "base/task/common/task_annotator.h"
+@@ -18,6 +20,7 @@
+ #include "services/network/prefetch_url_loader_client.h"
+ #include "services/network/public/cpp/features.h"
+ #include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/url_loader_completion_status.h"
+ #include "services/network/resource_scheduler/resource_scheduler_client.h"
+ 
+ namespace network {
+@@ -83,6 +86,13 @@ void PrefetchMatchingURLLoaderFactory::CreateLoaderAndStart(
+     const ResourceRequest& request,
+     mojo::PendingRemote<mojom::URLLoaderClient> client,
+     const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired()) {
++    mojo::Remote<mojom::URLLoaderClient>(std::move(client))
++        ->OnComplete(URLLoaderCompletionStatus(net::ERR_ABORTED));
++    return;
++  }
++
+   // TODO: crbug.com/332706093 - This path was getting hit by the
+   // iphone-simulator bot in unittests. See if this can be turned into a
+   // NOTREACHED().
+@@ -98,6 +108,13 @@ void PrefetchMatchingURLLoaderFactory::CreateLoaderAndStart(
+     ResourceRequest& request,
+     mojo::PendingRemote<mojom::URLLoaderClient> client,
+     const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired()) {
++    mojo::Remote<mojom::URLLoaderClient>(std::move(client))
++        ->OnComplete(URLLoaderCompletionStatus(net::ERR_ABORTED));
++    return;
++  }
++
+   LogCreateLoaderAndStartQueueTimeHistogram(request.is_outermost_main_frame);
+   // If we don't think the request should be permitted from a render process, we
+   // don't try to match it and instead let CorsURLLoaderFactory deal with the
+@@ -141,9 +158,38 @@ void PrefetchMatchingURLLoaderFactory::CreateLoaderAndStart(
+ 
+ void PrefetchMatchingURLLoaderFactory::Clone(
+     mojo::PendingReceiver<URLLoaderFactory> receiver) {
++  if (native_retirement_.retired())
++    return;
++
+   receivers_.Add(this, std::move(receiver), GetFactoryTaskRunner());
+ }
+ 
++base::OnceClosure PrefetchMatchingURLLoaderFactory::PrepareNetworkRetirement(
++    const NativeNetworkOwnerMatcher& matches,
++    base::OnceClosure done) {
++  bool selected = next_->MatchesFactoryOwner(matches);
++  auto drained = base::BarrierClosure(
++      selected ? 3 : 2,
++      base::BindOnce(
++          [](base::OnceClosure done) {
++            base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
++                FROM_HERE, std::move(done));
++          },
++          std::move(done)));
++  if (selected)
++    native_retirement_.Prepare(drained);
++  auto child = next_->PrepareNetworkRetirement(matches, selected, drained);
++  return CommitNetworkRetirementOnDrop(base::BindOnce(
++      [](base::WeakPtr<PrefetchMatchingURLLoaderFactory> owner, bool selected,
++         base::OnceClosure child, base::ScopedClosureRunner finish) {
++        std::move(child).Run();
++        if (owner && selected)
++          owner->ClearBindings();
++      },
++      weak_factory_.GetWeakPtr(), selected, std::move(child),
++      base::ScopedClosureRunner(drained)));
++}
++
+ void PrefetchMatchingURLLoaderFactory::ClearBindings() {
+   receivers_.Clear();
+   next_->DeleteIfNeeded();
+--- a/services/network/prefetch_matching_url_loader_factory.h
++++ b/services/network/prefetch_matching_url_loader_factory.h
+@@ -17,6 +17,7 @@
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+ #include "mojo/public/cpp/bindings/receiver_set.h"
+ #include "net/base/network_handle.h"
++#include "services/network/native_network_retirement.h"
+ #include "services/network/public/mojom/network_context.mojom-forward.h"
+ #include "services/network/public/mojom/url_loader.mojom-forward.h"
+ #include "services/network/public/mojom/url_loader_factory.mojom.h"
+@@ -60,6 +61,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) PrefetchMatchingURLLoaderFactory final
+       const PrefetchMatchingURLLoaderFactory&) = delete;
+ 
+   ~PrefetchMatchingURLLoaderFactory() final;
++  base::OnceClosure PrepareNetworkRetirement(
++      const NativeNetworkOwnerMatcher& matches,
++      base::OnceClosure done);
+ 
+   // Implementation of mojom::URLLoaderFactory.
+   void CreateLoaderAndStart(
+@@ -103,12 +107,14 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) PrefetchMatchingURLLoaderFactory final
+   void OnDisconnect();
+   bool IsRequestSafeForMatching(const ResourceRequest& request);
+ 
++  NativeNetworkRetirement native_retirement_;
+   const bool ignore_factory_reset_;
+   const std::unique_ptr<cors::CorsURLLoaderFactory> next_;
    const raw_ptr<NetworkContext> context_;
-   mojom::URLLoaderFactoryParamsPtr params_;
-   scoped_refptr<ResourceSchedulerClient> resource_scheduler_client_;
+   const raw_ptr<PrefetchCache> cache_;
+   mojo::ReceiverSet<mojom::URLLoaderFactory> receivers_;
+   const bool use_matches_;
++  base::WeakPtrFactory<PrefetchMatchingURLLoaderFactory> weak_factory_{this};
+ };
+ 
+ }  // namespace network
+--- a/services/network/prefetch_url_loader_client.cc
++++ b/services/network/prefetch_url_loader_client.cc
+@@ -56,6 +56,32 @@ PrefetchURLLoaderClient::PrefetchURLLoaderClient(
+   CHECK(prefetch_cache_);
+ }
+ 
++bool PrefetchURLLoaderClient::MatchesNetworkOwner(
++    const NativeNetworkOwnerMatcher& matches) const {
++  const auto& info = request_.trusted_params->isolation_info;
++  return matches.Run({request_.url, info.network_anonymization_key(),
++                      request_.request_initiator.value_or(url::Origin()),
++                      &info});
++}
++base::WeakPtr<PrefetchURLLoaderClient>
++PrefetchURLLoaderClient::PrepareNetworkRetirement(
++    const base::RepeatingClosure& done) {
++  if (native_retirement_.Prepare(done))
++    weak_factory_.InvalidateWeakPtrs();
++  return weak_factory_.GetWeakPtr();
++}
++void PrefetchURLLoaderClient::RevokeNetworkState() {
++  if (!native_retirement_.BeginRevocation())
++    return;
++  auto lifetime = native_retirement_.HoldCallback();
++  if (real_client_)
++    real_client_->OnComplete(URLLoaderCompletionStatus(net::ERR_ABORTED));
++  receiver_.reset();
++  url_loader_.reset();
++  real_client_.reset();
++  pending_callbacks_.clear();
++  prefetch_cache_->Erase(this);
++}
+ PrefetchURLLoaderClient::~PrefetchURLLoaderClient() = default;
+ 
+ mojo::PendingReceiver<mojom::URLLoader>
+@@ -65,7 +91,7 @@ PrefetchURLLoaderClient::GetURLLoaderPendingReceiver() {
+   // This use of base::Unretained() is safe because the callback will not be
+   // called after `url_loader_` is destroyed.
+   url_loader_.set_disconnect_handler(base::BindOnce(
+-      &PrefetchURLLoaderClient::OnDisconnect, base::Unretained(this)));
++      &PrefetchURLLoaderClient::OnDisconnect, weak_factory_.GetWeakPtr()));
+   return pending_receiver;
+ }
+ 
+@@ -76,18 +102,23 @@ PrefetchURLLoaderClient::BindNewPipeAndPassRemote() {
+   // This use of base::Unretained() is safe because the callback will not be
+   // called after `receiver_` is destroyed.
+   receiver_.set_disconnect_handler(base::BindOnce(
+-      &PrefetchURLLoaderClient::OnDisconnect, base::Unretained(this)));
++      &PrefetchURLLoaderClient::OnDisconnect, weak_factory_.GetWeakPtr()));
+   return pending_remote;
+ }
+ 
+ bool PrefetchURLLoaderClient::Matches(
+     const ResourceRequest& real_request) const {
+-  return PrefetchMatches(request_, real_request);
++  return !native_retirement_.retired() &&
++         PrefetchMatches(request_, real_request);
+ }
+ 
+ void PrefetchURLLoaderClient::Consume(
+     mojo::PendingReceiver<mojom::URLLoader> loader,
+     mojo::PendingRemote<mojom::URLLoaderClient> client) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   // Remove ourselves from the PrefetchCache.
+   prefetch_cache_->Consume(this);
+ 
+@@ -102,15 +133,18 @@ void PrefetchURLLoaderClient::Consume(
+   // This use of base::Unretained is safe because the disconnect handler will
+   // not be called after `real_client_` is destroyed.
+   real_client_.set_disconnect_handler(base::BindOnce(
+-      &PrefetchURLLoaderClient::OnDisconnect, base::Unretained(this)));
++      &PrefetchURLLoaderClient::OnDisconnect, weak_factory_.GetWeakPtr()));
+   // Move the vector to a local just to be safe against re-entrancy.
+   std::vector<base::OnceClosure> pending_callbacks =
+       std::move(pending_callbacks_);
+   // `pending_callbacks_` shouldn't be used again, but if it is, avoid undefined
+   // behavior.
+   pending_callbacks_.clear();
++  auto admitted = weak_factory_.GetWeakPtr();
+   for (auto&& callback : pending_callbacks) {
+     std::move(callback).Run();
++    if (!admitted || native_retirement_.retired())
++      return;
+   }
+   if (disconnected_) {
+     OnDisconnect();
+@@ -120,6 +154,10 @@ void PrefetchURLLoaderClient::Consume(
+ 
+ void PrefetchURLLoaderClient::OnReceiveEarlyHints(
+     mojom::EarlyHintsPtr early_hints) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   ForwardOrRecord(&mojom::URLLoaderClient::OnReceiveEarlyHints,
+                   std::move(early_hints));
+ }
+@@ -128,6 +166,10 @@ void PrefetchURLLoaderClient::OnReceiveResponse(
+     mojom::URLResponseHeadPtr head,
+     mojo::ScopedDataPipeConsumerHandle body,
+     std::optional<mojo_base::BigBuffer> cached_metadata) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   // If a render process is already consuming this prefetch, it is too late to
+   // decide we can't use it.
+   if (!real_client_.is_bound() && ShouldAbandonPrefetch(*head)) {
+@@ -142,6 +184,10 @@ void PrefetchURLLoaderClient::OnReceiveResponse(
+ void PrefetchURLLoaderClient::OnReceiveRedirect(
+     const net::RedirectInfo& redirect_info,
+     mojom::URLResponseHeadPtr head) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   ForwardOrRecord(&mojom::URLLoaderClient::OnReceiveRedirect, redirect_info,
+                   std::move(head));
+ }
+@@ -150,18 +196,30 @@ void PrefetchURLLoaderClient::OnUploadProgress(
+     int64_t current_position,
+     int64_t total_size,
+     OnUploadProgressCallback callback) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   ForwardOrRecord(&mojom::URLLoaderClient::OnUploadProgress, current_position,
+                   total_size, std::move(callback));
+ }
+ 
+ void PrefetchURLLoaderClient::OnTransferSizeUpdated(
+     int32_t transfer_size_diff) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   ForwardOrRecord(&mojom::URLLoaderClient::OnTransferSizeUpdated,
+                   transfer_size_diff);
+ }
+ 
+ void PrefetchURLLoaderClient::OnComplete(
+     const URLLoaderCompletionStatus& status) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   ForwardOrRecord(&mojom::URLLoaderClient::OnComplete, status);
+ }
+ 
+@@ -184,7 +242,7 @@ void PrefetchURLLoaderClient::ForwardOrRecord(Method method, Args... args) {
+     // this object.
+     pending_callbacks_.push_back(base::BindOnce(
+         &PrefetchURLLoaderClient::ForwardToRealClient<Method, Args...>,
+-        base::Unretained(this), method, std::forward<Args>(args)...));
++        weak_factory_.GetWeakPtr(), method, std::forward<Args>(args)...));
+   }
+ }
+ 
+--- a/services/network/prefetch_url_loader_client.h
++++ b/services/network/prefetch_url_loader_client.h
+@@ -14,6 +14,7 @@
+ #include "mojo/public/cpp/bindings/receiver.h"
+ #include "mojo/public/cpp/bindings/remote.h"
+ #include "net/base/network_isolation_key.h"
++#include "services/network/native_network_retirement.h"
+ #include "services/network/public/cpp/resource_request.h"
+ #include "services/network/public/mojom/url_loader.mojom.h"
+ #include "url/gurl.h"
+@@ -42,6 +43,13 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) PrefetchURLLoaderClient final
+   // PrefetchURLLoaderClient is owned by the PrefetchCache. This destructor
+   // should never be called directly.
+   ~PrefetchURLLoaderClient() final;
++  base::WeakPtr<PrefetchURLLoaderClient> GetWeakPtr() {
++    return weak_factory_.GetWeakPtr();
++  }
++  bool MatchesNetworkOwner(const NativeNetworkOwnerMatcher& matches) const;
++  base::WeakPtr<PrefetchURLLoaderClient> PrepareNetworkRetirement(
++      const base::RepeatingClosure& done);
++  void RevokeNetworkState();
+ 
+   // Accessors used by NetworkContext::PrefetchCache.
+   const net::NetworkIsolationKey& network_isolation_key() const {
+@@ -102,6 +110,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) PrefetchURLLoaderClient final
+   template <typename Method, typename... Args>
+   void ForwardToRealClient(Method method, Args... args);
+ 
++  NativeNetworkRetirement native_retirement_;
+   const ResourceRequest request_;
+   const net::NetworkIsolationKey network_isolation_key_;
+   const base::TimeTicks expiry_time_;
+@@ -125,6 +134,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) PrefetchURLLoaderClient final
+ 
+   // Set to true when we lose a mojo connection.
+   bool disconnected_ = false;
++  base::WeakPtrFactory<PrefetchURLLoaderClient> weak_factory_{this};
+ };
+ 
+ }  // namespace network
+--- a/services/network/url_loader.cc
++++ b/services/network/url_loader.cc
+@@ -764,7 +764,31 @@ void URLLoader::ScheduleStart() {
+     url_request_->Start();
+ }
+ 
++bool URLLoader::MatchesNetworkOwner(
++    const NativeNetworkOwnerMatcher& matches) const {
++  const auto& isolation = url_request_->isolation_info();
++  return matches.Run(
++      {url_request_->url(), isolation.network_anonymization_key(),
++       url_request_->initiator().value_or(url::Origin()), &isolation});
++}
++base::WeakPtr<URLLoader> URLLoader::PrepareNetworkRetirement(
++    const base::RepeatingClosure& done) {
++  if (native_retirement_.Prepare(done))
++    weak_ptr_factory_.InvalidateWeakPtrs();
++  return weak_ptr_factory_.GetWeakPtr();
++}
++void URLLoader::RevokeNetworkState() {
++  if (!native_retirement_.BeginRevocation())
++    return;
++  auto lifetime = native_retirement_.HoldCallback();
++  auth_challenge_responder_receiver_.reset();
++  client_cert_responder_receiver_.reset();
++  url_request_->CancelWithError(net::ERR_ABORTED);
++  NotifyCompleted(net::ERR_ABORTED);
++}
++
+ URLLoader::~URLLoader() {
++  weak_ptr_factory_.InvalidateWeakPtrs();
+   TRACE_EVENT("loading", "URLLoader::~URLLoader",
+               net::NetLogWithSourceToFlow(url_request_->net_log()));
+   if (keepalive_ && keepalive_statistics_recorder_) {
+@@ -786,6 +810,10 @@ const void* const URLLoader::kUserDataKey = &URLLoader::kUserDataKey;
+ void URLLoader::FollowRedirect(
+     network::HttpRequestHeadersUpdateParams headers_update_params,
+     const std::optional<GURL>& new_url) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   if (!deferred_redirect_url_) {
+     NOTREACHED();
+   }
+@@ -855,6 +883,10 @@ void URLLoader::FollowRedirect(
+ 
+ void URLLoader::SetPriority(net::RequestPriority priority,
+                             int32_t intra_priority_value) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   if (url_request_ && resource_scheduler_client_) {
+     resource_scheduler_client_->ReprioritizeRequest(
+         url_request_.get(), priority, intra_priority_value);
+@@ -864,6 +896,10 @@ void URLLoader::SetPriority(net::RequestPriority priority,
+ int URLLoader::OnConnected(net::URLRequest* url_request,
+                            const net::TransportInfo& info,
+                            net::CompletionOnceCallback callback) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return net::ERR_ABORTED;
++
+   DCHECK_EQ(url_request, url_request_.get());
+ 
+   // Delegate the LNA check to the interceptor.
+@@ -972,6 +1008,10 @@ mojom::URLResponseHeadPtr URLLoader::BuildResponseHead() const {
+ void URLLoader::OnReceivedRedirect(net::URLRequest* url_request,
+                                    const net::RedirectInfo& redirect_info,
+                                    bool* defer_redirect) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   DCHECK(url_request == url_request_.get());
+ 
+   DCHECK(!deferred_redirect_url_);
+@@ -1076,6 +1116,10 @@ void URLLoader::OnReceivedRedirect(net::URLRequest* url_request,
+ 
+ void URLLoader::OnAuthRequired(net::URLRequest* url_request,
+                                const net::AuthChallengeInfo& auth_info) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   if (has_fetch_streaming_upload_body_) {
+     NotifyCompleted(net::ERR_FAILED);
+     // |this| may have been deleted.
+@@ -1112,6 +1156,10 @@ void URLLoader::OnAuthRequired(net::URLRequest* url_request,
+ 
+ void URLLoader::OnCertificateRequested(net::URLRequest* unused,
+                                        net::SSLCertRequestInfo* cert_info) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   DCHECK(!client_cert_responder_receiver_.is_bound());
+ 
+   if (!url_loader_network_observer_) {
+@@ -1131,6 +1179,10 @@ void URLLoader::OnCertificateRequested(net::URLRequest* unused,
+ 
+ void URLLoader::OnPlatformLocalNetworkAccessPermissionRequired(
+     net::URLRequest* request) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   CHECK(!is_waiting_for_platform_local_network_permission_);
+   if (!url_loader_network_observer_) {
+     request->CancelWithError(net::ERR_LOCAL_NETWORK_PERMISSION_MISSING);
+@@ -1144,6 +1196,10 @@ void URLLoader::OnPlatformLocalNetworkAccessPermissionRequired(
+ }
+ 
+ void URLLoader::OnPlatformLocalNetworkPermissionRequiredResponse(bool granted) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   is_waiting_for_platform_local_network_permission_ = false;
+   if (granted) {
+     url_request_->SetPlatformLocalNetworkAccessGranted();
+@@ -1156,6 +1212,10 @@ void URLLoader::OnSSLCertificateError(net::URLRequest* request,
+                                       int net_error,
+                                       const net::SSLInfo& ssl_info,
+                                       bool fatal) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   if (!url_loader_network_observer_) {
+     OnSSLCertificateErrorResponse(ssl_info, net_error);
+     return;
+@@ -1168,6 +1228,10 @@ void URLLoader::OnSSLCertificateError(net::URLRequest* request,
+ 
+ 
+ void URLLoader::OnResponseStarted(net::URLRequest* url_request, int net_error) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   DCHECK(url_request == url_request_.get());
+   has_received_response_ = true;
+ 
+@@ -1231,13 +1295,20 @@ void URLLoader::OnDoneFinalizingTrustTokenOperation(net::Error error) {
+ }
+ 
+ void URLLoader::ContinueOnResponseStarted() {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++  auto admitted = weak_ptr_factory_.GetWeakPtr();
++
+   // Do not account header bytes when reporting received body bytes to client.
+   reported_total_encoded_bytes_ =
+       url_request_->GetTotalReceivedBytes().InBytes();
+ 
+   if (upload_progress_tracker_) {
+-    upload_progress_tracker_->OnUploadCompleted();
+-    upload_progress_tracker_ = nullptr;
++    auto tracker = std::move(upload_progress_tracker_);
++    tracker->OnUploadCompleted();
++    if (!admitted)
++      return;
+   }
+ 
+   if (!(options_ & mojom::kURLLoadOptionReadAndDiscardBody)) {
+@@ -1784,6 +1855,10 @@ void URLLoader::DidRead(int num_bytes,
+ }
+ 
+ void URLLoader::OnReadCompleted(net::URLRequest* url_request, int bytes_read) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   DCHECK(url_request == url_request_.get());
+   if (partial_decoder_ && partial_decoder_->read_in_progress()) {
+     // When `partial_decoder_` is reading the body from `url_request`, pass the
+@@ -1805,6 +1880,10 @@ void URLLoader::OnReadCompleted(net::URLRequest* url_request, int bytes_read) {
+ int URLLoader::OnBeforeStartTransaction(
+     const net::HttpRequestHeaders& headers,
+     net::NetworkDelegate::OnBeforeStartTransactionCallback callback) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return net::ERR_ABORTED;
++
+   const net::HttpRequestHeaders* used_headers = &headers;
+   net::HttpRequestHeaders headers_with_bonus_cookies;
+   bool headers_modified = false;
+@@ -1868,6 +1947,10 @@ int URLLoader::OnHeadersReceived(
+     const net::IPEndPoint& endpoint,
+     std::optional<GURL>* preserve_fragment_on_redirect_url,
+     const std::optional<net::SSLInfo>& ssl_info) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return net::ERR_ABORTED;
++
+   if (header_client_) {
+     header_client_->OnHeadersReceived(
+         original_response_headers->raw_headers(), endpoint, ssl_info,
+@@ -1937,6 +2020,10 @@ URLLoader* URLLoader::ForRequest(const net::URLRequest& request) {
+ 
+ void URLLoader::OnAuthCredentials(
+     const std::optional<net::AuthCredentials>& credentials) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   auth_challenge_responder_receiver_.reset();
+ 
+   if (!credentials.has_value()) {
+@@ -1954,6 +2041,10 @@ void URLLoader::ContinueWithCertificate(
+     const std::string& provider_name,
+     const std::vector<uint16_t>& algorithm_preferences,
+     mojo::PendingRemote<mojom::SSLPrivateKey> ssl_private_key) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   client_cert_responder_receiver_.reset();
+   auto key = base::MakeRefCounted<SSLPrivateKeyProxy>(
+       provider_name, algorithm_preferences, std::move(ssl_private_key));
+@@ -1962,22 +2053,37 @@ void URLLoader::ContinueWithCertificate(
+ }
+ 
+ void URLLoader::ContinueWithoutCertificate() {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   client_cert_responder_receiver_.reset();
+   url_request_->ContinueWithCertificate(nullptr, nullptr);
+ }
+ 
+ void URLLoader::CancelRequest() {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   client_cert_responder_receiver_.reset();
+   url_request_->CancelWithError(net::ERR_SSL_CLIENT_AUTH_CERT_NEEDED);
+ }
+ 
+ void URLLoader::NotifyCompleted(int error_code) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired() && error_code != net::ERR_ABORTED)
++    return;
++  auto admitted = weak_ptr_factory_.GetWeakPtr();
++
+   // Ensure sending the final upload progress message here, since
+   // OnResponseCompleted can be called without OnResponseStarted on cancellation
+   // or error cases.
+   if (upload_progress_tracker_) {
+-    upload_progress_tracker_->OnUploadCompleted();
+-    upload_progress_tracker_ = nullptr;
++    auto tracker = std::move(upload_progress_tracker_);
++    tracker->OnUploadCompleted();
++    if (!admitted)
++      return;
+   }
+ 
+   auto total_received = url_request_->GetTotalReceivedBytes();
+@@ -2029,6 +2135,8 @@ void URLLoader::NotifyCompleted(int error_code) {
+   if (url_loader_client_.Get()) {
+     if (consumer_handle_.is_valid())
+       SendResponseToClient();
++    if (!admitted)
++      return;
+ 
+     URLLoaderCompletionStatus status;
+     status.error_code = error_code;
+@@ -2068,6 +2176,8 @@ void URLLoader::NotifyCompleted(int error_code) {
+     }
+ 
+     url_loader_client_.Get()->OnComplete(status);
++    if (!admitted)
++      return;
+   }
+ 
+   DeleteSelf();
+@@ -2078,10 +2188,18 @@ void URLLoader::OnMojoDisconnect() {
+ }
+ 
+ void URLLoader::OnResponseBodyStreamConsumerClosed(MojoResult result) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   NotifyCompleted(net::ERR_FAILED);
+ }
+ 
+ void URLLoader::OnResponseBodyStreamReady(MojoResult result) {
++  auto lifetime = native_retirement_.HoldCallback();
++  if (native_retirement_.retired())
++    return;
++
+   if (result != MOJO_RESULT_OK) {
+     NotifyCompleted(net::ERR_FAILED);
+     return;
+--- a/services/network/url_loader.h
++++ b/services/network/url_loader.h
+@@ -41,6 +41,7 @@
+ #include "services/network/devtools_durable_msg.h"
+ #include "services/network/keepalive_statistics_recorder.h"
+ #include "services/network/local_network_access_url_loader_interceptor.h"
++#include "services/network/native_network_retirement.h"
+ #include "services/network/network_service.h"
+ #include "services/network/observer_wrapper.h"
+ #include "services/network/partial_decoder.h"
+@@ -191,6 +192,10 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) URLLoader
+   URLLoader& operator=(const URLLoader&) = delete;
+ 
+   ~URLLoader() override;
++  bool MatchesNetworkOwner(const NativeNetworkOwnerMatcher& matches) const;
++  base::WeakPtr<URLLoader> PrepareNetworkRetirement(
++      const base::RepeatingClosure& done);
++  void RevokeNetworkState();
+ 
+   // mojom::URLLoader implementation:
+   void FollowRedirect(
+@@ -481,6 +486,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) URLLoader
+   // message as complete.
+   void MaybeCollectDurableMessage(size_t new_data_offset, int num_bytes);
+ 
++  NativeNetworkRetirement native_retirement_;
+   const raw_ptr<net::URLRequestContext> url_request_context_;
+ 
+   const raw_ptr<mojom::NetworkContextClient> network_context_client_;
 --- a/services/network/url_loader_factory.cc
 +++ b/services/network/url_loader_factory.cc
-@@ -205,6 +205,16 @@
+@@ -205,6 +205,16 @@ void URLLoaderFactory::CreateLoaderAndStartWithSyncClient(
      mojo::PendingRemote<mojom::URLLoaderClient> client,
      base::WeakPtr<mojom::URLLoaderClient> sync_client,
      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
@@ -1207,267 +1454,21 @@
    if (!context_->alloy_guard()
             .DecideRequest(
                 traffic_annotation.unique_id_hash_code,
---- a/services/network/cors/preflight_controller.h
-+++ b/services/network/cors/preflight_controller.h
-@@ -20,6 +20,7 @@
- #include "net/traffic_annotation/network_traffic_annotation.h"
- #include "services/network/cors/preflight_cache.h"
- #include "services/network/cors/preflight_result.h"
-+#include "services/network/native_network_retirement.h"
- #include "services/network/public/cpp/cors/cors_error_status.h"
- #include "services/network/public/cpp/resource_request.h"
- #include "services/network/public/mojom/clear_data_filter.mojom-forward.h"
-@@ -91,6 +92,9 @@
-   PreflightController& operator=(const PreflightController&) = delete;
+--- a/services/network/url_loader_factory.h
++++ b/services/network/url_loader_factory.h
+@@ -61,6 +61,7 @@ class URLLoaderFactory : public mojom::URLLoaderFactory,
+   URLLoaderFactory& operator=(const URLLoaderFactory&) = delete;
  
-   ~PreflightController();
-+  base::OnceClosure PrepareNetworkRetirement(
-+      const NativeNetworkOwnerMatcher& matches,
-+      base::OnceClosure done);
+   ~URLLoaderFactory() override;
++  void RetireNetworkAdmission() { network_retired_ = true; }
  
-   // Determines if a CORS-preflight request is needed, and checks the cache, or
-   // makes a preflight request if it is needed. A result will be notified
---- a/services/network/cors/preflight_controller.cc
-+++ b/services/network/cors/preflight_controller.cc
-@@ -3,6 +3,10 @@
- // found in the LICENSE file.
+   // mojom::URLLoaderFactory implementation.
+   void CreateLoaderAndStart(mojo::PendingReceiver<mojom::URLLoader> receiver,
+@@ -117,6 +118,7 @@ class URLLoaderFactory : public mojom::URLLoaderFactory,
+       const;
  
- #include "services/network/cors/preflight_controller.h"
-+
-+#include "base/barrier_closure.h"
-+#include "base/functional/callback_helpers.h"
-+#include "base/task/single_thread_task_runner.h"
- 
- #include <algorithm>
- #include <optional>
-@@ -388,6 +392,29 @@
-     loader_->SetURLLoaderFactoryOptions(options);
-   }
- 
-+  bool MatchesNetworkOwner(const NativeNetworkOwnerMatcher& matches) const {
-+    auto key = net::NetworkAnonymizationKey::CreateFromNetworkIsolationKey(
-+        network_isolation_key_);
-+    return matches.Run(
-+        {original_request_.url, key,
-+         original_request_.request_initiator.value_or(url::Origin()), nullptr});
-+  }
-+  base::WeakPtr<PreflightLoader> PrepareNetworkRetirement(
-+      const base::RepeatingClosure& done) {
-+    if (native_retirement_.Prepare(done))
-+      weak_factory_.InvalidateWeakPtrs();
-+    return weak_factory_.GetWeakPtr();
-+  }
-+  void RevokeNetworkState() {
-+    if (!native_retirement_.BeginRevocation())
-+      return;
-+    auto lifetime = native_retirement_.HoldCallback();
-+    loader_.reset();
-+    auto completion = std::move(completion_callback_);
-+    RemoveFromController();
-+    if (completion)
-+      std::move(completion).Run(net::ERR_ABORTED, std::nullopt, false);
-+  }
-   PreflightLoader(const PreflightLoader&) = delete;
-   PreflightLoader& operator=(const PreflightLoader&) = delete;
- 
-@@ -395,14 +422,14 @@
-     DCHECK(loader_);
- 
-     loader_->SetOnRedirectCallback(base::BindRepeating(
--        &PreflightLoader::HandleRedirect, base::Unretained(this)));
-+        &PreflightLoader::HandleRedirect, weak_factory_.GetWeakPtr()));
-     loader_->SetOnResponseStartedCallback(base::BindOnce(
--        &PreflightLoader::HandleResponseHeader, base::Unretained(this)));
-+        &PreflightLoader::HandleResponseHeader, weak_factory_.GetWeakPtr()));
- 
-     loader_->DownloadToString(
-         loader_factory,
-         base::BindOnce(&PreflightLoader::HandleResponseBody,
--                       base::Unretained(this)),
-+                       weak_factory_.GetWeakPtr()),
-         0);
-   }
- 
-@@ -411,6 +438,10 @@
-                       const net::RedirectInfo& redirect_info,
-                       const network::mojom::URLResponseHead& response_head,
-                       std::vector<std::string>* to_be_removed_headers) {
-+    auto lifetime = native_retirement_.HoldCallback();
-+    if (native_retirement_.retired())
-+      return;
-+
-     if (devtools_observer_ && *devtools_observer_) {
-       DCHECK(devtools_request_id_);
-       (*devtools_observer_)
-@@ -430,6 +461,10 @@
- 
-   void HandleResponseHeader(const GURL& final_url,
-                             const mojom::URLResponseHead& head) {
-+    auto lifetime = native_retirement_.HoldCallback();
-+    if (native_retirement_.retired())
-+      return;
-+
-     if (devtools_observer_ && *devtools_observer_) {
-       DCHECK(devtools_request_id_);
-       mojom::URLResponseHeadDevToolsInfoPtr head_info =
-@@ -474,6 +509,10 @@
-       net::Error net_error,
-       std::optional<CorsErrorStatus> detected_error_status,
-       std::unique_ptr<PreflightResult> result) {
-+    auto lifetime = native_retirement_.HoldCallback();
-+    if (native_retirement_.retired())
-+      return;
-+
-     bool has_authorization_covered_by_wildcard =
-         result->HasAuthorizationCoveredByWildcard(original_request_.headers);
- 
-@@ -495,6 +534,10 @@
-   }
- 
-   void HandleResponseBody(std::optional<std::string> response_body) {
-+    auto lifetime = native_retirement_.HoldCallback();
-+    if (native_retirement_.retired())
-+      return;
-+
-     const int error = loader_->NetError();
-     const std::optional<URLLoaderCompletionStatus>& status =
-         loader_->CompletionStatus();
-@@ -527,6 +570,7 @@
-   void RemoveFromController() { controller_->RemoveLoader(this); }
- 
-   // PreflightController owns all PreflightLoader instances, and should outlive.
-+  NativeNetworkRetirement native_retirement_;
-   const raw_ptr<PreflightController> controller_;
- 
-   // Holds SimpleURLLoader instance for the CORS-preflight request.
-@@ -545,6 +589,7 @@
-   const bool acam_preflight_spec_conformant_;
-   mojo::Remote<mojom::URLLoaderNetworkServiceObserver>
-       url_loader_network_service_observer_;
-+  base::WeakPtrFactory<PreflightLoader> weak_factory_{this};
- };
- 
- // static
-@@ -591,6 +636,34 @@
- PreflightController::PreflightController(NetworkService* network_service)
-     : network_service_(network_service) {}
- 
-+base::OnceClosure PreflightController::PrepareNetworkRetirement(
-+    const NativeNetworkOwnerMatcher& matches,
-+    base::OnceClosure done) {
-+  cache_.RetireMatching(matches);
-+  std::vector<PreflightLoader*> selected;
-+  for (const auto& loader : loaders_)
-+    if (loader->MatchesNetworkOwner(matches))
-+      selected.push_back(loader.get());
-+  auto drained = base::BarrierClosure(
-+      selected.size() + 1,
-+      base::BindOnce(
-+          [](base::OnceClosure done) {
-+            base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
-+                FROM_HERE, std::move(done));
-+          },
-+          std::move(done)));
-+  std::vector<base::WeakPtr<PreflightLoader>> originals;
-+  for (auto* loader : selected)
-+    originals.push_back(loader->PrepareNetworkRetirement(drained));
-+  return CommitNetworkRetirementOnDrop(base::BindOnce(
-+      [](std::vector<base::WeakPtr<PreflightLoader>> originals,
-+         base::ScopedClosureRunner finish) {
-+        for (auto& loader : originals)
-+          if (loader)
-+            loader->RevokeNetworkState();
-+      },
-+      std::move(originals), base::ScopedClosureRunner(drained)));
-+}
- PreflightController::~PreflightController() = default;
- 
- void PreflightController::PerformPreflightCheck(
---- a/services/network/cors/preflight_cache.h
-+++ b/services/network/cors/preflight_cache.h
-@@ -14,6 +14,7 @@
- #include "net/base/network_isolation_key.h"
- #include "net/http/http_request_headers.h"
- #include "services/network/cors/preflight_result.h"
-+#include "services/network/native_network_retirement.h"
- #include "services/network/public/mojom/clear_data_filter.mojom-forward.h"
- #include "services/network/public/mojom/fetch_api.mojom-shared.h"
- #include "url/origin.h"
-@@ -63,6 +64,7 @@
-       bool is_ad_auction_trusted_signals_request);
- 
-   void ClearCache(mojom::ClearDataFilterPtr url_filter);
-+  void RetireMatching(const NativeNetworkOwnerMatcher& matches);
- 
-   // Counts cached entries for testing.
-   size_t CountEntriesForTesting() const;
---- a/services/network/cors/preflight_cache.cc
-+++ b/services/network/cors/preflight_cache.cc
-@@ -67,6 +67,16 @@
- }  // namespace
- 
- PreflightCache::PreflightCache() = default;
-+void PreflightCache::RetireMatching(const NativeNetworkOwnerMatcher& matches) {
-+  for (auto it = cache_.begin(); it != cache_.end();) {
-+    const auto& [origin, url, nik] = it->first;
-+    auto key = net::NetworkAnonymizationKey::CreateFromNetworkIsolationKey(nik);
-+    if (matches.Run({GURL(url), key, origin, nullptr}))
-+      it = cache_.erase(it);
-+    else
-+      ++it;
-+  }
-+}
- PreflightCache::~PreflightCache() = default;
- 
- void PreflightCache::AppendEntry(
---- a/services/network/network_context.h
-+++ b/services/network/network_context.h
-@@ -216,6 +216,9 @@
-   static void SetCertVerifierForTesting(net::CertVerifier* cert_verifier);
- 
-   net::URLRequestContext* url_request_context() { return url_request_context_; }
-+  base::OnceClosure PrepareURLLoaderServiceRetirement(
-+      const NativeNetworkOwnerMatcher& matches,
-+      base::OnceClosure done);
-   base::OnceClosure PrepareTransportServiceRetirement(
-       const NativeNetworkOwnerMatcher& matches,
-       base::OnceClosure done);
---- a/services/network/network_context.cc
-+++ b/services/network/network_context.cc
-@@ -1924,6 +1924,36 @@
-   std::move(callback).Run();
- }
- 
-+base::OnceClosure NetworkContext::PrepareURLLoaderServiceRetirement(
-+    const NativeNetworkOwnerMatcher& matches,
-+    base::OnceClosure done) {
-+  auto drained = base::BarrierClosure(
-+      url_loader_factories_.size() + 3,
-+      base::BindOnce(
-+          [](base::OnceClosure done) {
-+            base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
-+                FROM_HERE, std::move(done));
-+          },
-+          std::move(done)));
-+  std::vector<base::OnceClosure> prepared;
-+  for (const auto& factory : url_loader_factories_)
-+    prepared.push_back(factory->PrepareNetworkRetirement(matches, drained));
-+  prepared.push_back(
-+      cors_preflight_controller_.PrepareNetworkRetirement(matches, drained));
-+  if (prefetch_cache_)
-+    prepared.push_back(
-+        prefetch_cache_->PrepareNetworkRetirement(matches, drained));
-+  else
-+    drained.Run();
-+  return CommitNetworkRetirementOnDrop(base::BindOnce(
-+      [](std::vector<base::OnceClosure> prepared,
-+         base::ScopedClosureRunner finish) {
-+        for (auto& commit : prepared)
-+          std::move(commit).Run();
-+      },
-+      std::move(prepared), base::ScopedClosureRunner(drained)));
-+}
-+
- base::OnceClosure NetworkContext::PrepareTransportServiceRetirement(
-     const NativeNetworkOwnerMatcher& matches,
-     base::OnceClosure done) {
+   // The NetworkContext that indirectly owns |this|.
++  bool network_retired_ = false;
+   const raw_ptr<NetworkContext> context_;
+   mojom::URLLoaderFactoryParamsPtr params_;
+   scoped_refptr<ResourceSchedulerClient> resource_scheduler_client_;

@@ -1,6 +1,6 @@
 --- a/include/test/cef_test_helpers.h
 +++ b/include/test/cef_test_helpers.h
-@@ -98,6 +98,18 @@
+@@ -157,6 +157,18 @@ void CefClearChromeBrowserPasswordDismissalStatsForTests(
      CefRefPtr<CefBrowser> browser,
      const CefString& origin,
      CefRefPtr<CefCompletionCallback> callback);
@@ -21,28 +21,33 @@
  #endif  // CEF_INCLUDE_TEST_CEF_TEST_HELPERS_H_
 --- a/libcef/browser/test/test_helpers_impl.cc
 +++ b/libcef/browser/test/test_helpers_impl.cc
-@@ -2,6 +2,7 @@
- // reserved. Use of this source code is governed by a BSD-style license that
- // can be found in the LICENSE file.
+@@ -5,6 +5,7 @@
+ #include <memory>
  
+ #include "base/auto_reset.h"
 +#include "base/barrier_closure.h"
  #include "base/feature_list.h"
  #include "base/files/file_path.h"
  #include "base/functional/bind.h"
-@@ -17,8 +18,12 @@
- #include "chrome/browser/ui/views/frame/browser_view.h"
- #include "components/password_manager/core/browser/password_store/password_store_interface.h"
+@@ -26,6 +27,9 @@
  #include "components/password_manager/core/browser/password_store/smart_bubble_stats_store.h"
+ #include "components/viz/common/frame_sinks/copy_output_request.h"
+ #include "components/viz/common/frame_sinks/copy_output_result.h"
 +#include "components/prefs/pref_service.h"
 +#include "content/public/browser/browser_context.h"
 +#include "content/public/browser/storage_partition.h"
  #include "net/base/features.h"
  #include "services/network/public/cpp/features.h"
+ #include "third_party/blink/public/common/features.h"
+@@ -39,6 +43,7 @@
+ #include "ui/views/controls/menu/menu_controller.h"
+ #include "ui/views/controls/menu/menu_item_view.h"
+ #include "ui/views/view_tracker.h"
 +#include "services/network/public/mojom/network_context.mojom.h"
  #include "ui/views/widget/widget.h"
+ #include "ui/views/window/non_client_view.h"
  #include "url/gurl.h"
- #include "url/origin.h"
-@@ -119,3 +124,31 @@
+@@ -391,3 +396,31 @@ void CefClearChromeBrowserPasswordDismissalStatsForTests(
            expected_origin),
        base::Time(), base::Time::Max(), std::move(complete));
  }

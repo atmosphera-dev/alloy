@@ -1,8 +1,8 @@
 diff --git a/components/content_settings/core/common/cookie_settings_base.cc b/components/content_settings/core/common/cookie_settings_base.cc
-index a28ddc4..350a0be 100644
+index 5a7e510..2f3a6b8 100644
 --- a/components/content_settings/core/common/cookie_settings_base.cc
 +++ b/components/content_settings/core/common/cookie_settings_base.cc
-@@ -335,7 +335,8 @@ CookieSettingsBase::ModifierMode CookieSettingsBase::GetModifierMode(
+@@ -334,7 +334,8 @@ CookieSettingsBase::ModifierMode CookieSettingsBase::GetModifierMode(
      return ModifierMode::kBlock;
    }
    if (overrides.Has(
@@ -13,10 +13,10 @@ index a28ddc4..350a0be 100644
    }
    return ModifierMode::kUndefined;
 diff --git a/content/browser/loader/navigation_url_loader_impl.cc b/content/browser/loader/navigation_url_loader_impl.cc
-index 1e03719..ee17155 100644
+index 2da8021..de4b89f 100644
 --- a/content/browser/loader/navigation_url_loader_impl.cc
 +++ b/content/browser/loader/navigation_url_loader_impl.cc
-@@ -29,6 +29,7 @@
+@@ -31,6 +31,7 @@
  #include "components/download/public/common/download_stats.h"
  #include "content/browser/about_url_loader_factory.h"
  #include "content/browser/alloy_network_generation.h"
@@ -24,7 +24,7 @@ index 1e03719..ee17155 100644
  #include "content/browser/blob_storage/chrome_blob_storage_context.h"
  #include "content/browser/client_hints/client_hints.h"
  #include "content/browser/data_url_loader_factory.h"
-@@ -2314,6 +2315,9 @@ NavigationURLLoaderImpl::CreateNetworkLoaderFactory(
+@@ -2385,6 +2386,9 @@ NavigationURLLoaderImpl::CreateNetworkLoaderFactory(
      scoped_refptr<base::SingleThreadTaskRunner> network_response_task_runner) {
    auto generation =
        frame_tree_node->navigation_request()->GetAlloyNetworkGeneration();
@@ -34,7 +34,7 @@ index 1e03719..ee17155 100644
    mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>
        header_client;
  
-@@ -2365,15 +2369,17 @@ NavigationURLLoaderImpl::CreateNetworkLoaderFactory(
+@@ -2436,15 +2440,17 @@ NavigationURLLoaderImpl::CreateNetworkLoaderFactory(
              storage_partition, std::move(devtools_cookie_overrides),
              std::move(cookie_overrides),
              network::GetNoOpNetworkRestrictionsId(),
@@ -54,7 +54,7 @@ index 1e03719..ee17155 100644
        return std::move(factory_builder)
            .Finish(generation ? generation->GetNetworkContext()
                               : storage_partition->GetNetworkContext(),
-@@ -2575,7 +2581,8 @@ NavigationURLLoaderImpl::CreateURLLoaderFactoryWithHeaderClient(
+@@ -2649,7 +2655,8 @@ NavigationURLLoaderImpl::CreateURLLoaderFactoryWithHeaderClient(
      std::optional<net::CookieSettingOverrides> devtools_cookie_overrides,
      std::optional<net::CookieSettingOverrides> cookie_overrides,
      const base::UnguessableToken& network_restrictions_id,
@@ -64,7 +64,7 @@ index 1e03719..ee17155 100644
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M160);
  
    if (url_loader_factory::GetTestingInterceptor()) {
-@@ -2586,6 +2593,7 @@ NavigationURLLoaderImpl::CreateURLLoaderFactoryWithHeaderClient(
+@@ -2660,6 +2667,7 @@ NavigationURLLoaderImpl::CreateURLLoaderFactoryWithHeaderClient(
    network::mojom::URLLoaderFactoryParamsPtr params =
        network::mojom::URLLoaderFactoryParams::New();
    params->header_client = std::move(header_client);
@@ -73,10 +73,10 @@ index 1e03719..ee17155 100644
    params->is_trusted = true;
    params->is_orb_enabled = false;
 diff --git a/content/browser/loader/navigation_url_loader_impl.h b/content/browser/loader/navigation_url_loader_impl.h
-index b87a3e9..01382a4 100644
+index 6734180..3829620 100644
 --- a/content/browser/loader/navigation_url_loader_impl.h
 +++ b/content/browser/loader/navigation_url_loader_impl.h
-@@ -110,7 +110,8 @@ class CONTENT_EXPORT NavigationURLLoaderImpl
+@@ -140,7 +140,8 @@ class CONTENT_EXPORT NavigationURLLoaderImpl
        std::optional<net::CookieSettingOverrides> devtools_cookie_overrides,
        std::optional<net::CookieSettingOverrides> cookie_overrides,
        const base::UnguessableToken& network_restrictions_id,
@@ -87,10 +87,10 @@ index b87a3e9..01382a4 100644
    // NavigationURLLoader implementation:
    // Starts the loader by finalizing loader factories initialization and
 diff --git a/content/browser/renderer_host/render_frame_host_impl.cc b/content/browser/renderer_host/render_frame_host_impl.cc
-index d4e135b..9fa43b6 100644
+index 1d503b1..d60bb1f 100644
 --- a/content/browser/renderer_host/render_frame_host_impl.cc
 +++ b/content/browser/renderer_host/render_frame_host_impl.cc
-@@ -14258,7 +14258,7 @@ network::mojom::URLLoaderFactoryParamsPtr
+@@ -14610,7 +14610,7 @@ network::mojom::URLLoaderFactoryParamsPtr
  RenderFrameHostImpl::CreateURLLoaderFactoryParamsForMainWorld(
      const SubresourceLoaderFactoriesConfig& config,
      std::string_view debug_tag) {
@@ -99,7 +99,7 @@ index d4e135b..9fa43b6 100644
        this, config.CreateNetworkObserver(*this), config.origin(),
        config.isolation_info(), config.GetClientSecurityState(),
        config.GetCoepReporter(), config.GetDipReporter(), GetProcess(),
-@@ -14266,6 +14266,10 @@ RenderFrameHostImpl::CreateURLLoaderFactoryParamsForMainWorld(
+@@ -14618,6 +14618,10 @@ RenderFrameHostImpl::CreateURLLoaderFactoryParamsForMainWorld(
        config.trust_token_redemption_policy(), config.cookie_setting_overrides(),
        config.network_restrictions_id(),
        config.renderer_accessible_http_cache_write_enabled(), debug_tag);
@@ -111,10 +111,10 @@ index d4e135b..9fa43b6 100644
  
  bool RenderFrameHostImpl::CreateNetworkServiceDefaultFactoryAndObserve(
 diff --git a/content/browser/storage_partition_impl.cc b/content/browser/storage_partition_impl.cc
-index 63ade65..5e12eda 100644
+index e12d5d3..4f8b073 100644
 --- a/content/browser/storage_partition_impl.cc
 +++ b/content/browser/storage_partition_impl.cc
-@@ -1714,6 +1714,14 @@ void StoragePartitionImpl::CreateRestrictedCookieManager(
+@@ -1724,6 +1724,14 @@ void StoragePartitionImpl::CreateRestrictedCookieManager(
      mojo::PendingRemote<network::mojom::CookieAccessObserver> cookie_observer,
      std::optional<base::WeakPtr<base::SupportsUserData>> owner_state) {
    CHECK(initialized_, base::NotFatalUntil::M159);
@@ -130,10 +130,10 @@ index 63ade65..5e12eda 100644
            role, browser_context_, origin, isolation_info, is_service_worker,
            process_id, routing_id, prefer_bound_cookie_context, &receiver)) {
 diff --git a/content/browser/worker_host/dedicated_worker_host.cc b/content/browser/worker_host/dedicated_worker_host.cc
-index dc59c3a..ed1e649 100644
+index 0073ccf..62a1b1a 100644
 --- a/content/browser/worker_host/dedicated_worker_host.cc
 +++ b/content/browser/worker_host/dedicated_worker_host.cc
-@@ -731,6 +731,10 @@ DedicatedWorkerHost::CreateNetworkFactoryForSubresources(
+@@ -776,6 +776,10 @@ DedicatedWorkerHost::CreateNetworkFactoryForSubresources(
    // Worker subresources are not outermost-main-frame requests even when their
    // creator frame is outermost.
    factory_params->is_outermost_main_frame = false;
@@ -145,7 +145,7 @@ index dc59c3a..ed1e649 100644
    RenderFrameHost* frame = nullptr;
    if (base::FeatureList::IsEnabled(
 diff --git a/content/browser/worker_host/worker_script_fetcher.cc b/content/browser/worker_host/worker_script_fetcher.cc
-index f9a347b..0b1cfce 100644
+index e15b8de..25b7cae 100644
 --- a/content/browser/worker_host/worker_script_fetcher.cc
 +++ b/content/browser/worker_host/worker_script_fetcher.cc
 @@ -11,6 +11,7 @@
@@ -156,7 +156,7 @@ index f9a347b..0b1cfce 100644
  #include "content/browser/connection_allowlist_utils.h"
  #include "content/browser/data_url_loader_factory.h"
  #include "content/browser/devtools/devtools_agent_host_impl.h"
-@@ -553,6 +554,10 @@ void WorkerScriptFetcher::CreateScriptLoader(
+@@ -576,6 +577,10 @@ void WorkerScriptFetcher::CreateScriptLoader(
      // `WorkerScriptFetcher` in the browser process. We can mark this trusted
      // safely.
      factory_params->is_trusted = true;
@@ -168,10 +168,10 @@ index f9a347b..0b1cfce 100644
      bool bypass_redirect_checks = false;
      // TODO(crbug.com/40139181): The UKM ID could be computed.
 diff --git a/net/cookies/cookie_setting_override.h b/net/cookies/cookie_setting_override.h
-index f1855c7..8f2d57e 100644
+index 63bde5c..6871c19 100644
 --- a/net/cookies/cookie_setting_override.h
 +++ b/net/cookies/cookie_setting_override.h
-@@ -42,7 +42,11 @@ enum class CookieSettingOverride {
+@@ -39,7 +39,11 @@ enum class CookieSettingOverride {
    // exist.
    kForceEnableThirdPartyCookies,
  
@@ -185,10 +185,10 @@ index f1855c7..8f2d57e 100644
  
  using CookieSettingOverrides = base::EnumSet<CookieSettingOverride>;
 diff --git a/services/network/public/mojom/network_context.mojom b/services/network/public/mojom/network_context.mojom
-index ece831e..158f298 100644
+index 479bb2c..9e661ba 100644
 --- a/services/network/public/mojom/network_context.mojom
 +++ b/services/network/public/mojom/network_context.mojom
-@@ -986,6 +986,10 @@ struct URLLoaderFactoryParams {
+@@ -995,6 +995,10 @@ struct URLLoaderFactoryParams {
    // each URLRequest.
    CookieSettingOverrides cookie_setting_overrides;
  
@@ -200,7 +200,7 @@ index ece831e..158f298 100644
    // on requests from devtools enabled context, i.e. when
    // `ResourceRequest::devtools_request_id` is present.
 diff --git a/services/network/url_loader.cc b/services/network/url_loader.cc
-index ab96655..f53edd4 100644
+index 9e088a8..37fbcb7 100644
 --- a/services/network/url_loader.cc
 +++ b/services/network/url_loader.cc
 @@ -3,6 +3,7 @@
@@ -211,7 +211,7 @@ index ab96655..f53edd4 100644
  
  #include <algorithm>
  #include <limits>
-@@ -1063,6 +1064,9 @@ void URLLoader::OnReceivedRedirect(net::URLRequest* url_request,
+@@ -1064,6 +1065,9 @@ void URLLoader::OnReceivedRedirect(net::URLRequest* url_request,
      return;
    }
  
@@ -222,7 +222,7 @@ index ab96655..f53edd4 100644
        redirect_info.new_url, factory_params_->client_security_state,
        request_mode_, request_credentials_mode_, url_request_->initiator(),
 diff --git a/services/network/url_loader_util.cc b/services/network/url_loader_util.cc
-index 370ca04..704412c 100644
+index 96d7ff6..1326fe7 100644
 --- a/services/network/url_loader_util.cc
 +++ b/services/network/url_loader_util.cc
 @@ -3,6 +3,7 @@
@@ -233,7 +233,7 @@ index 370ca04..704412c 100644
  
  #include <algorithm>
  #include <optional>
-@@ -590,6 +591,9 @@ void ConfigureUrlRequest(const ResourceRequest& request,
+@@ -594,6 +595,9 @@ void ConfigureUrlRequest(const ResourceRequest& request,
    url_request.cookie_setting_overrides() = CalculateCookieSettingOverrides(
        factory_params.cookie_setting_overrides,
        factory_params.devtools_cookie_setting_overrides, request);
@@ -241,5 +241,5 @@ index 370ca04..704412c 100644
 +      factory_params.alloy_considered_first_party_cookie_origin, request.url,
 +      url_request.cookie_setting_overrides());
    url_request.SetLoadFlags(request.load_flags);
-   SetRequestCredentials(request.url, factory_params.client_security_state,
-                         request.mode, request.credentials_mode,
+   SetRequestCredentials(
+       request.url, factory_params.client_security_state, request.mode,

@@ -927,9 +927,10 @@ TEST_F(GuestNativeFilesTest, RoundTwoPartiallyFilteredSelectionDoesNotPinTheLast
   content::ChildProcessSecurityPolicyImpl::GetInstance()->GrantReadFile(frame->GetProcess()->GetID(), accepted);
   mojo::AssociatedRemote<blink::mojom::FileBackedBlobFactory> factory;
   content::FileBackedBlobFactoryFrameImpl::CreateForCurrentDocument(frame, factory.BindNewEndpointAndPassDedicatedReceiver());
-  mojo::Remote<blink::mojom::Blob> blob; base::test::TestFuture<void> registered;
-  factory->RegisterBlobSync(blob.BindNewPipeAndPassReceiver(), base::UnguessableToken::Create().ToString(),
-      "text/plain", blink::mojom::DataElementFile::New(accepted, 0, 6, std::nullopt), registered.GetCallback());
+  mojo::Remote<blink::mojom::Blob> blob; base::test::TestFuture<const std::string&> registered;
+  factory->RegisterBlob(blob.BindNewPipeAndPassReceiver(), "text/plain",
+      blink::mojom::DataElementFile::New(accepted, 0, 6, std::nullopt), /*block_on_registration=*/true,
+      registered.GetCallback());
   ASSERT_TRUE(registered.Wait()); listener->files.clear(); content::RunAllTasksUntilIdle();
   std::string bytes; EXPECT_TRUE(base::ReadFileToString(accepted, &bytes)); EXPECT_EQ(bytes, "abcdef");
   blob.reset(); content::RunAllTasksUntilIdle();
@@ -1065,9 +1066,10 @@ TEST_F(GuestNativeFilesTest, ReviewUploadBackingEndsAtLastNativeBlobConsumerNotD
   mojo::AssociatedRemote<blink::mojom::FileBackedBlobFactory> factory;
   content::FileBackedBlobFactoryFrameImpl::CreateForCurrentDocument(frame, factory.BindNewEndpointAndPassDedicatedReceiver());
   mojo::Remote<blink::mojom::Blob> blob, clone;
-  base::test::TestFuture<void> registered;
-  factory->RegisterBlobSync(blob.BindNewPipeAndPassReceiver(), base::UnguessableToken::Create().ToString(),
-      "text/plain", blink::mojom::DataElementFile::New(path, 0, 6, std::nullopt), registered.GetCallback());
+  base::test::TestFuture<const std::string&> registered;
+  factory->RegisterBlob(blob.BindNewPipeAndPassReceiver(), "text/plain",
+      blink::mojom::DataElementFile::New(path, 0, 6, std::nullopt), /*block_on_registration=*/true,
+      registered.GetCallback());
   ASSERT_TRUE(registered.Wait());
   // Release the source handoff only after the real native Blob acquired it.
   selection.reset();

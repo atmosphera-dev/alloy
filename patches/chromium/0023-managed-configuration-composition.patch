@@ -1,3 +1,18 @@
+--- a/chrome/browser/about_flags.cc
++++ b/chrome/browser/about_flags.cc
+@@ -14377,12 +14377,2 @@ const FeatureEntry kFeatureEntries[] = {
+ 
+-#if !BUILDFLAG(IS_ANDROID)
+-    {"managed-configuration-recover-from-failed-fetches",
+-     flag_descriptions::kManagedConfigurationRecoverFromFailedFetchesName,
+-     flag_descriptions::
+-         kManagedConfigurationRecoverFromFailedFetchesDescription,
+-     kOsDesktop,
+-     FEATURE_VALUE_TYPE(
+-         features::kManagedConfigurationRecoverFromFailedFetches)},
+-#endif  // !BUILDFLAG(IS_ANDROID)
+-
+ #if BUILDFLAG(IS_ANDROID)
 --- a/chrome/browser/device_api/managed_configuration_api_factory.cc
 +++ b/chrome/browser/device_api/managed_configuration_api_factory.cc
 @@ -7,5 +7,32 @@

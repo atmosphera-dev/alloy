@@ -7,9 +7,9 @@ diff --git a/content/browser/permissions/permission_controller_impl.cc b/content
  #include "components/content_settings/core/common/content_settings_types.h"
 +#include "content/browser/alloy_microphone_capture.h"
  #include "content/browser/permissions/permission_service_context.h"
+ #include "content/browser/permissions/permission_subscription_impl.h"
  #include "content/browser/permissions/permission_util.h"
- #include "content/browser/renderer_host/render_frame_host_impl.h"
-@@ -671,18 +672,22 @@
+@@ -661,18 +662,22 @@ PermissionControllerImpl::GetPermissionResultForCurrentDocumentInternal(
      return permission_result.value();
    }
  
@@ -49,7 +49,7 @@ diff --git a/third_party/blink/renderer/platform/p2p/mdns_responder_adapter.cc b
  #include "mojo/public/cpp/bindings/pending_remote.h"
  #include "net/base/ip_address.h"
  #include "net/base/ip_endpoint.h"
-@@ -56,14 +57,16 @@
+@@ -56,14 +57,16 @@ void MdnsResponderAdapter::CreateNameForAddress(const webrtc::IPAddress& addr,
                                                  NameCreatedCallback callback) {
    shared_remote_client_->CreateNameForAddress(
        webrtc::RtcIPAddressToNetIPAddress(addr),
@@ -71,7 +71,7 @@ diff --git a/third_party/blink/renderer/platform/p2p/mdns_responder_adapter.cc b
 diff --git a/third_party/webrtc/p2p/base/port.cc b/third_party/webrtc/p2p/base/port.cc
 --- a/third_party/webrtc/p2p/base/port.cc
 +++ b/third_party/webrtc/p2p/base/port.cc
-@@ -259,12 +259,25 @@
+@@ -277,12 +277,25 @@ bool Port::MaybeObfuscateAddress(const Candidate& c, bool is_final) {
    if (!c.is_local()) {
      return false;
    }
@@ -97,7 +97,7 @@ diff --git a/third_party/webrtc/p2p/base/port.cc b/third_party/webrtc/p2p/base/p
      SocketAddress hostname_address(name, copy.address().port());
      // In Port and Connection, we need the IP address information to
      // correctly handle the update of candidate type to prflx. The removal
-@@ -273,12 +286,9 @@
+@@ -291,12 +304,9 @@ bool Port::MaybeObfuscateAddress(const Candidate& c, bool is_final) {
      hostname_address.SetResolvedIP(addr);
      copy.set_address(hostname_address);
      copy.set_related_address(SocketAddress());

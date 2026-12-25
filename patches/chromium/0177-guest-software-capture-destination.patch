@@ -1,47 +1,6 @@
---- a/components/viz/common/frame_sinks/copy_output_request.h
-+++ b/components/viz/common/frame_sinks/copy_output_request.h
-@@ -11,6 +11,7 @@
- #include <utility>
- 
- #include "base/functional/callback.h"
-+#include "base/memory/raw_span.h"
- #include "base/task/sequenced_task_runner.h"
- #include "base/unguessable_token.h"
- #include "components/viz/common/frame_sinks/blit_request.h"
-@@ -145,6 +146,22 @@
-   bool has_blit_request() const { return blit_request_.has_value(); }
-   const BlitRequest& blit_request() const { return *blit_request_; }
- 
-+  struct SoftwareDestination {
-+    base::raw_span<uint8_t> pixels;
-+    size_t stride;
-+  };
-+
-+  // Optional local Viz destination for an unscaled N32 premultiplied read.
-+  // The result callback must keep the backing alive until delivery (including
-+  // cancellation). The renderer can ignore this and return a normal bitmap.
-+  void SetSoftwareDestination(base::span<uint8_t> pixels, size_t stride);
-+  const std::optional<SoftwareDestination>& software_destination() const {
-+    return software_destination_;
-+  }
-+  void SendResultInSoftwareDestination(const gfx::Rect& rect,
-+                                       const gfx::ColorSpace& color_space,
-+                                       TrackedElementRects tracked_rects);
-+
-   // A capture is considered secure if the captured content is not easily
-   // accessible to JavaScript or users, and cannot be trivially shared or
-   // streamed out of the device. Used for capture prevention, e.g. for protected
-@@ -187,6 +204,7 @@
-   std::optional<gfx::Rect> result_selection_;
- 
-   std::optional<BlitRequest> blit_request_;
-+  std::optional<SoftwareDestination> software_destination_;
- 
-   bool is_secure_ = false;
- };
 --- a/components/viz/common/frame_sinks/copy_output_request.cc
 +++ b/components/viz/common/frame_sinks/copy_output_request.cc
-@@ -41,6 +41,20 @@
+@@ -41,6 +41,20 @@ const char* ResultDestinationToShortString(
    }
  }
  
@@ -62,7 +21,7 @@
  }  // namespace
  
  namespace viz {
-@@ -125,6 +139,23 @@
+@@ -125,6 +139,23 @@ void CopyOutputRequest::set_blit_request(BlitRequest blit_request) {
    blit_request_ = std::move(blit_request);
  }
  
@@ -86,7 +45,7 @@
  void CopyOutputRequest::SendError(CopyOutputResult::Error error) {
    SendResult(std::make_unique<CopyOutputResult>(result_format_,
                                                  result_destination_, error));
-@@ -137,6 +168,7 @@
+@@ -137,6 +168,7 @@ void CopyOutputRequest::SendResult(std::unique_ptr<CopyOutputResult> result) {
                    !!result_task_runner_);
    CHECK(result_task_runner_);
    CHECK(result_callback_);
@@ -94,9 +53,50 @@
    auto task = base::BindOnce(std::move(result_callback_), std::move(result));
    result_task_runner_->PostTask(FROM_HERE, std::move(task));
    // Remove the reference to the task runner (no-op if we didn't have one).
+--- a/components/viz/common/frame_sinks/copy_output_request.h
++++ b/components/viz/common/frame_sinks/copy_output_request.h
+@@ -11,6 +11,7 @@
+ #include <utility>
+ 
+ #include "base/functional/callback.h"
++#include "base/memory/raw_span.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/unguessable_token.h"
+ #include "components/viz/common/frame_sinks/blit_request.h"
+@@ -145,6 +146,22 @@ class VIZ_COMMON_EXPORT CopyOutputRequest {
+   bool has_blit_request() const { return blit_request_.has_value(); }
+   const BlitRequest& blit_request() const { return *blit_request_; }
+ 
++  struct SoftwareDestination {
++    base::raw_span<uint8_t> pixels;
++    size_t stride;
++  };
++
++  // Optional local Viz destination for an unscaled N32 premultiplied read.
++  // The result callback must keep the backing alive until delivery (including
++  // cancellation). The renderer can ignore this and return a normal bitmap.
++  void SetSoftwareDestination(base::span<uint8_t> pixels, size_t stride);
++  const std::optional<SoftwareDestination>& software_destination() const {
++    return software_destination_;
++  }
++  void SendResultInSoftwareDestination(const gfx::Rect& rect,
++                                       const gfx::ColorSpace& color_space,
++                                       TrackedElementRects tracked_rects);
++
+   // A capture is considered secure if the captured content is not easily
+   // accessible to JavaScript or users, and cannot be trivially shared or
+   // streamed out of the device. Used for capture prevention, e.g. for protected
+@@ -187,6 +204,7 @@ class VIZ_COMMON_EXPORT CopyOutputRequest {
+   std::optional<gfx::Rect> result_selection_;
+ 
+   std::optional<BlitRequest> blit_request_;
++  std::optional<SoftwareDestination> software_destination_;
+ 
+   bool is_secure_ = false;
+ };
 --- a/components/viz/common/frame_sinks/copy_output_result.h
 +++ b/components/viz/common/frame_sinks/copy_output_result.h
-@@ -211,6 +211,10 @@
+@@ -212,6 +212,10 @@ class VIZ_COMMON_EXPORT CopyOutputResult {
    // Returns the color space of the image data returned by ReadRGBAPlane().
    virtual gfx::ColorSpace GetRGBAColorSpace() const;
  
@@ -109,7 +109,7 @@
    }
 --- a/components/viz/service/display/software_renderer.cc
 +++ b/components/viz/service/display/software_renderer.cc
-@@ -652,12 +652,60 @@
+@@ -732,12 +732,60 @@ void SoftwareRenderer::DrawUnsupportedQuad(const DrawQuad* quad) {
    current_canvas_->drawRect(gfx::RectToSkRect(quad->rect), current_paint_);
  }
  
@@ -149,7 +149,7 @@
 +  }
 +
 +  request.SendResultInSoftwareDestination(
-+      geometry.result_selection, gfx::ColorSpace(*color_space),
++      geometry.result_selection, gfx::ColorSpace(color_space.get()),
 +      geometry.tracked_element_rects);
 +  return true;
 +}
@@ -167,12 +167,12 @@
 +    return;
 +  }
 +
-   SkBitmap bitmap;
-   if (request->is_scaled()) {
-     // Resolve the source for the scaling input: Initialize a SkPixmap that
+   if (base::FeatureList::IsEnabled(
+           features::kSoftwareReadbackIntoBlitDestination) &&
+       ReadPixelsIntoBlitDestination(geometry, *color_space, *request)) {
 --- a/components/viz/service/display/software_renderer_unittest.cc
 +++ b/components/viz/service/display/software_renderer_unittest.cc
-@@ -6,16 +6,19 @@
+@@ -6,6 +6,7 @@
  
  #include <stdint.h>
  
@@ -180,9 +180,10 @@
  #include <memory>
  #include <unordered_map>
  #include <utility>
- #include <vector>
- 
+@@ -14,10 +15,12 @@
  #include "base/functional/bind.h"
+ #include "cc/test/fake_output_surface_client.h"
+ #include "cc/test/pixel_test_output_surface.h"
 +#include "base/test/test_future.h"
  #include "cc/test/pixel_test_utils.h"
  #include "cc/test/render_pass_test_utils.h"
@@ -190,9 +191,9 @@
  #include "components/viz/client/client_resource_provider.h"
 +#include "components/viz/common/frame_sinks/copy_output_request.h"
  #include "components/viz/common/frame_sinks/copy_output_result.h"
+ #include "components/viz/common/quads/aggregated_render_pass_draw_quad.h"
  #include "components/viz/common/quads/compositor_render_pass.h"
- #include "components/viz/common/quads/debug_border_draw_quad.h"
-@@ -114,6 +117,72 @@
+@@ -117,6 +120,72 @@ class SoftwareRendererTest : public VizPixelTest {
    }
  };
  
@@ -267,7 +268,7 @@
    gfx::Size inner_size(98, 98);
 --- a/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
 +++ b/components/viz/service/frame_sinks/video_capture/frame_sink_video_capturer_impl.cc
-@@ -1217,6 +1217,11 @@
+@@ -1225,6 +1225,11 @@ void FrameSinkVideoCapturerImpl::MaybeCaptureFrame(
    }
  
    // Request a copy of the next frame from the frame sink.
@@ -279,7 +280,7 @@
    auto request = std::make_unique<CopyOutputRequest>(
        VideoPixelFormatToCopyOutputRequestFormat(pixel_format_),
        should_capture_texture_results
-@@ -1241,6 +1246,17 @@
+@@ -1249,6 +1254,17 @@ void FrameSinkVideoCapturerImpl::MaybeCaptureFrame(
    // in `frame`, and the current contents.
    request->set_result_selection(gfx::Rect(content_rect.size()));
  
@@ -297,7 +298,7 @@
    if (blit_request) {
      request->set_blit_request(std::move(*blit_request));
    }
-@@ -1382,15 +1398,18 @@
+@@ -1390,15 +1406,18 @@ void FrameSinkVideoCapturerImpl::DidCopyFrame(
    } else if (pixel_format_ == media::PIXEL_FORMAT_ARGB ||
               pixel_format_ == media::PIXEL_FORMAT_RGBAF16) {
      if (buffer_format_preference_ == mojom::BufferFormatPreference::kDefault) {

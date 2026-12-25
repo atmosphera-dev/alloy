@@ -19,7 +19,12 @@
 #include "components/pref_registry/pref_registry_syncable.h"
 #include "components/prefs/pref_service.h"
 #include "components/prefs/pref_service_factory.h"
+#include "content/public/browser/network_service_instance.h"
 #include "mojo/core/embedder/embedder.h"
+#include "net/base/net_errors.h"
+#include "services/network/public/cpp/url_loader_completion_status.h"
+#include "services/network/public/mojom/url_response_head.mojom.h"
+#include "services/network/test/test_network_connection_tracker.h"
 #include "services/network/test/test_url_loader_factory.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "testing/multiprocess_func_list.h"
@@ -50,6 +55,8 @@ NativeStore::Options Binding(std::shared_ptr<RecordFileSystem> files,
 class ManagedConfigurationTest : public testing::Test,
                                  public ManagedConfigurationAPI::Observer {
  protected:
+  using TimeSource = base::test::TaskEnvironment::TimeSource;
+  explicit ManagedConfigurationTest(TimeSource time = TimeSource::DEFAULT) : tasks_(time) {}
   static void SetUpTestSuite() { mojo::core::Init(); }
   void SetUp() override {
     ASSERT_TRUE(temp_.CreateUniqueTempDir());
@@ -166,6 +173,19 @@ class ManagedConfigurationTest : public testing::Test,
   std::unique_ptr<PrefService> prefs_;
   network::TestURLLoaderFactory network_;
   std::unique_ptr<ManagedConfigurationAPI> api_;
+};
+
+class ManagedConfigurationMockTimeTest : public ManagedConfigurationTest {
+ protected:
+  // Chromium's own service watches this tracker and repeats failed downloads.
+  ManagedConfigurationMockTimeTest() : ManagedConfigurationTest(TimeSource::MOCK_TIME) {
+    content::SetNetworkConnectionTrackerForTesting(connection_.get());
+  }
+  ~ManagedConfigurationMockTimeTest() override {
+    content::SetNetworkConnectionTrackerForTesting(nullptr);
+  }
+  std::unique_ptr<network::TestNetworkConnectionTracker> connection_ =
+      network::TestNetworkConnectionTracker::CreateInstance();
 };
 
 TEST_F(ManagedConfigurationTest, NativeNetworkCacheConsumerAndLiteralKeysShareOneVersion) {
@@ -381,6 +401,67 @@ TEST_F(ManagedConfigurationTest, ReentrantRevocationStopsRemainingNativeNotifica
   EXPECT_EQ(0, follower.calls);
   EXPECT_FALSE(Get(a_));
   api_->RemoveObserver(&follower);
+}
+
+TEST_F(ManagedConfigurationTest, EveryOriginReaderSeesWholeSnapshotsAndLosesThemWithTheRecord) {
+  // Shaped like the policy page's provider, the one upstream user of these calls.
+  class Reader : public ManagedConfigurationAPI::AnyOriginObserver {
+   public:
+    explicit Reader(ManagedConfigurationAPI* api) : api_(api) { api_->AddObserver(this); }
+    ~Reader() override { api_->RemoveObserver(this); }
+    void OnAnyManagedConfigurationChanged(const url::Origin& origin) override {
+      ++calls;
+      api_->GetOriginPolicyConfiguration(origin, base::BindOnce(
+          [](Reader* reader, url::Origin origin, std::optional<base::DictValue> result) {
+            if (result) reader->values.insert_or_assign(origin, std::move(*result));
+            else reader->values.erase(origin);
+          }, base::Unretained(this), origin));
+    }
+    raw_ptr<ManagedConfigurationAPI> api_;
+    std::map<url::Origin, base::DictValue> values;
+    int calls = 0;
+  };
+  auto reader = std::make_unique<Reader>(api_.get());
+  network_.AddResponse("https://config.test/a", R"({"key":"value","nested.key":{"on":true}})");
+  network_.AddResponse("https://config.test/b", R"({"other":7})");
+  Policy(a_, "https://config.test/a", "v1");
+  Policy(b_, "https://config.test/b", "v1");
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(2, reader->calls);
+  ASSERT_EQ(2u, reader->values.size());
+  EXPECT_EQ(2u, reader->values[a_].size());
+  EXPECT_EQ("\"value\"", *reader->values[a_].FindString("key"));
+  EXPECT_EQ(R"({"on":true})", *reader->values[a_].FindString("nested.key"));
+  EXPECT_EQ("7", *reader->values[b_].FindString("other"));
+
+  api_->RevokeOrigin(a_);
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(3, reader->calls);
+  EXPECT_FALSE(reader->values.contains(a_));
+  EXPECT_TRUE(reader->values.contains(b_));
+  api_->RevokeOrigin(a_);  // Nothing left to lose: no second report.
+  EXPECT_EQ(3, reader->calls);
+  reader.reset();
+  Policy(b_, "", "");
+  tasks_.RunUntilIdle();
+}
+
+TEST_F(ManagedConfigurationMockTimeTest, FailedDownloadIsNotRepeatedByReadsTimeOrANetworkChange) {
+  Policy(a_, "https://config.test/a", "v1");
+  tasks_.RunUntilIdle();
+  ASSERT_TRUE(network_.SimulateResponseForPendingRequest(
+      GURL("https://config.test/a"), network::URLLoaderCompletionStatus(net::ERR_FAILED),
+      network::mojom::URLResponseHead::New(), ""));
+  tasks_.RunUntilIdle();
+  const auto requests = network_.total_requests();
+  base::test::TestFuture<std::optional<base::DictValue>> all;
+  api_->GetOriginPolicyConfiguration(a_, all.GetCallback());
+  Get(a_);
+  connection_->SetConnectionType(net::NetworkChangeNotifier::CONNECTION_NONE);
+  connection_->SetConnectionType(net::NetworkChangeNotifier::CONNECTION_WIFI);
+  tasks_.FastForwardBy(base::Hours(1));
+  EXPECT_EQ(requests, network_.total_requests());
+  EXPECT_EQ(0, network_.NumPending());
 }
 
 TEST_F(ManagedConfigurationTest, MissingPolicyFieldsDoNotEraseTheLastValidCache) {

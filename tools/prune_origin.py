@@ -627,6 +627,8 @@ def product_code(name, text):
     if name == 'browser/resources/settings/brave_system_page/brave_system_page_index.html':
         text = re.sub(r'  <template is="dom-if" if="\[\[showOriginOnboarding_\]\]">.*?</template>\n', '', text, flags=re.S)
     if name == 'browser/resources/settings/sources.gni':
+        # A list written on one line keeps its name: later lines append to it.
+        text = re.sub(r'\[ "brave_origin_page/[^"\n]*" \]', '[]', text)
         text = re.sub(r'^.*(?:"brave_origin_page/|brave_origin_settings\.mojom|brave_origin/mojom)[^\n]*\n', '', text, flags=re.M)
     if name == 'rewrite/build/BUILD.gn.yaml':
         text = text[:text.index('substitutions:')] + 'substitutions: []\n'

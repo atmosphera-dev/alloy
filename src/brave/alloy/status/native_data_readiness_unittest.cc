@@ -16,6 +16,7 @@
 #include "brave/components/brave_shields/core/browser/filter_list_catalog_entry.h"
 #include "brave/components/brave_shields/core/common/adblock/rs/src/lib.rs.h"
 #include "brave/components/query_filter/browser/query_filter_component_installer.h"
+#include "crypto/sha2.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 // The native component provider exposes its delivery hook to this fixture.
@@ -140,7 +141,7 @@ TEST(NativeDataReadinessTest, QueryFilterReadinessFollowsTheInstalledParser) {
     return process_readiness;
   }();
   component_updater::QueryFilterComponentInstallerPolicy policy;
-  const base::Version chrome_version("156.0.8078.48");
+  const base::Version chrome_version("158.0.8127.108");
 
   for (const auto& [contents, expected] :
        {std::pair{R"([{"include":["*://*/*"],"exclude":[],"params":["fbclid"]}])",

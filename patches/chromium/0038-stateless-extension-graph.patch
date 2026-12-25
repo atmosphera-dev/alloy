@@ -1,6 +1,6 @@
 --- a/chrome/browser/extensions/BUILD.gn
 +++ b/chrome/browser/extensions/BUILD.gn
-@@ -490,6 +490,7 @@
+@@ -494,6 +494,7 @@ source_set("extensions") {
      "//chrome/browser/ui/toolbar",
    ]
    deps = [
@@ -8,7 +8,7 @@
      "//base",
      "//chrome/app:command_ids",
      "//chrome/app/theme:chrome_unscaled_resources",
-@@ -1810,6 +1811,7 @@
+@@ -1857,6 +1858,7 @@ source_set("chrome_extensions_browser_client") {
    ]
  
    deps = [
@@ -18,7 +18,7 @@
      "//chrome/browser/content_settings:content_settings_factory",
 --- a/chrome/browser/extensions/blocklist_factory.cc
 +++ b/chrome/browser/extensions/blocklist_factory.cc
-@@ -33,6 +33,7 @@
+@@ -33,6 +33,7 @@ BlocklistFactory::BlocklistFactory()
            "Blocklist",
            // Redirected in incognito.
            ProfileSelections::Builder()
@@ -36,7 +36,7 @@
  #include "build/build_config.h"
  #include "build/chromeos_buildflags.h"
  #include "chrome/browser/browser_process.h"
-@@ -121,8 +122,10 @@
+@@ -121,8 +122,10 @@ ChromeExtensionSystem::Shared::Shared(Profile* profile) : profile_(profile) {}
  ChromeExtensionSystem::Shared::~Shared() = default;
  
  void ChromeExtensionSystem::Shared::InitPrefs() {
@@ -48,7 +48,7 @@
  
    // Three state stores. Two stores, which contain declarative rules and dynamic
    // user scripts respectively, must be loaded immediately so that the
-@@ -213,6 +216,10 @@
+@@ -213,6 +216,10 @@ void ChromeExtensionSystem::Shared::InitInstallGates() {
  }
  
  void ChromeExtensionSystem::Shared::Init(bool extensions_enabled) {
@@ -59,7 +59,7 @@
    TRACE_EVENT0("browser,startup", "ChromeExtensionSystem::Shared::Init");
    const base::CommandLine* command_line =
        base::CommandLine::ForCurrentProcess();
-@@ -229,7 +236,8 @@
+@@ -229,7 +236,8 @@ void ChromeExtensionSystem::Shared::Init(bool extensions_enabled) {
    user_script_manager_ = std::make_unique<UserScriptManager>(profile_);
  
    bool autoupdate_enabled =
@@ -69,7 +69,7 @@
  #if BUILDFLAG(IS_CHROMEOS)
    if (!extensions_enabled) {
      autoupdate_enabled = false;
-@@ -385,7 +393,8 @@
+@@ -385,7 +393,8 @@ ChromeExtensionSystem::ChromeExtensionSystem(Profile* profile)
      : profile_(profile) {
    shared_ = ChromeExtensionSystemSharedFactory::GetForBrowserContext(profile);
  
@@ -81,7 +81,7 @@
  }
 --- a/chrome/browser/extensions/chrome_extension_system_factory.cc
 +++ b/chrome/browser/extensions/chrome_extension_system_factory.cc
-@@ -51,6 +51,7 @@
+@@ -52,6 +52,7 @@ ChromeExtensionSystemSharedFactory::ChromeExtensionSystemSharedFactory()
      : ProfileKeyedServiceFactory(
            "ExtensionSystemShared",
            ProfileSelections::Builder()
@@ -99,7 +99,7 @@
  #include "build/android_buildflags.h"
  #include "build/build_config.h"
  #include "build/chromeos_buildflags.h"
-@@ -314,6 +315,11 @@
+@@ -317,6 +318,11 @@ bool ChromeExtensionsBrowserClient::IsValidContext(void* context) {
  bool ChromeExtensionsBrowserClient::IsSameContext(
      content::BrowserContext* first,
      content::BrowserContext* second) {
@@ -111,7 +111,7 @@
    Profile* first_profile = Profile::FromBrowserContext(first);
    Profile* second_profile = Profile::FromBrowserContext(second);
    return first_profile->IsSameOrParent(second_profile);
-@@ -321,17 +327,31 @@
+@@ -324,17 +330,31 @@ bool ChromeExtensionsBrowserClient::IsSameContext(
  
  bool ChromeExtensionsBrowserClient::HasOffTheRecordContext(
      content::BrowserContext* context) {
@@ -140,10 +140,10 @@
 +    return context;
 +  }
 +
-   DCHECK(context);
+   CHECK(context, base::NotFatalUntil::M161);
    return static_cast<Profile*>(context)->GetOriginalProfile();
  }
-@@ -339,6 +359,11 @@
+@@ -342,6 +362,11 @@ content::BrowserContext* ChromeExtensionsBrowserClient::GetOriginalContext(
  content::BrowserContext*
  ChromeExtensionsBrowserClient::GetContextRedirectedToOriginal(
      content::BrowserContext* context) {
@@ -155,7 +155,7 @@
    return ProfileSelections::Builder()
        .WithRegular(ProfileSelection::kRedirectedToOriginal)
        .WithGuest(ProfileSelection::kRedirectedToOriginal)
-@@ -352,6 +377,11 @@
+@@ -355,6 +380,11 @@ ChromeExtensionsBrowserClient::GetContextRedirectedToOriginal(
  content::BrowserContext* ChromeExtensionsBrowserClient::
      GetContextRedirectedToOriginalWithoutAshInternals(
          content::BrowserContext* context) {
@@ -167,7 +167,7 @@
    return ProfileSelections::Builder()
        .WithRegular(ProfileSelection::kRedirectedToOriginal)
        .WithGuest(ProfileSelection::kRedirectedToOriginal)
-@@ -374,6 +404,11 @@
+@@ -377,6 +407,11 @@ content::BrowserContext* ChromeExtensionsBrowserClient::GetContextOwnInstance(
  content::BrowserContext*
  ChromeExtensionsBrowserClient::GetContextForOriginalOnly(
      content::BrowserContext* context) {
@@ -181,7 +181,7 @@
        // TODO(crbug.com/41488885): Check if this service is needed for Ash
 --- a/chrome/browser/extensions/extension_management.cc
 +++ b/chrome/browser/extensions/extension_management.cc
-@@ -1139,6 +1139,7 @@
+@@ -1160,6 +1160,7 @@ ExtensionManagementFactory::ExtensionManagementFactory()
      : ProfileKeyedServiceFactory(
            "ExtensionManagement",
            ProfileSelections::Builder()
@@ -191,7 +191,7 @@
                // redirected or should have their own instance.
 --- a/chrome/browser/extensions/forced_extensions/install_stage_tracker_factory.cc
 +++ b/chrome/browser/extensions/forced_extensions/install_stage_tracker_factory.cc
-@@ -29,6 +29,7 @@
+@@ -29,6 +29,7 @@ InstallStageTrackerFactory::InstallStageTrackerFactory()
      : ProfileKeyedServiceFactory(
            "InstallStageTracker",
            ProfileSelections::Builder()
@@ -201,7 +201,7 @@
                // TODO(crbug.com/41488885): Check if this service is needed for
 --- a/chrome/browser/extensions/install_tracker_factory.cc
 +++ b/chrome/browser/extensions/install_tracker_factory.cc
-@@ -32,6 +32,7 @@
+@@ -32,6 +32,7 @@ InstallTrackerFactory::InstallTrackerFactory()
            // The installs themselves are routed to the non-incognito profile and
            // so should the install progress.
            ProfileSelections::Builder()
@@ -211,7 +211,7 @@
                // redirected or should have their own instance.
 --- a/chrome/browser/extensions/install_verifier_factory.cc
 +++ b/chrome/browser/extensions/install_verifier_factory.cc
-@@ -35,6 +35,7 @@
+@@ -35,6 +35,7 @@ InstallVerifierFactory::InstallVerifierFactory()
      : ProfileKeyedServiceFactory(
            "InstallVerifier",
            ProfileSelections::Builder()
@@ -221,25 +221,25 @@
                // redirected or should have their own instance.
 --- a/chrome/browser/profiles/profile_selections.cc
 +++ b/chrome/browser/profiles/profile_selections.cc
-@@ -45,6 +45,14 @@
- ProfileSelections::Builder& ProfileSelections::Builder::WithSystem(
-     ProfileSelection selection) {
-   selections_->SetProfileSelectionForSystem(selection);
-+  return *this;
-+}
-+
+@@ -50,6 +50,14 @@ ProfileSelections::Builder& ProfileSelections::Builder::WithSystem(
+   return *this;
+ }
+ 
 +ProfileSelections::Builder& ProfileSelections::Builder::WithAlloyStateless(
 +    ProfileSelection selection) {
 +  CHECK(selection == ProfileSelection::kNone ||
 +        selection == ProfileSelection::kOwnInstance);
 +  selections_->alloy_stateless_profile_selection_ = selection;
-   return *this;
- }
++  return *this;
++}
++
+ ProfileSelections::Builder& ProfileSelections::Builder::WithIsolatedMode(
+     ProfileSelection selection) {
+   CHECK(selection == ProfileSelection::kNone ||
+@@ -152,6 +160,11 @@ ProfileSelection ProfileSelections::GetProfileSelection(
+     return ProfileSelection::kNone;
+   }
  
-@@ -142,6 +150,11 @@
- 
- ProfileSelection ProfileSelections::GetProfileSelection(
-     Profile* profile) const {
 +  if (alloy::site_records::RequestContextPolicy::IsStateless(*profile) &&
 +      alloy_stateless_profile_selection_) {
 +    return *alloy_stateless_profile_selection_;
@@ -250,18 +250,18 @@
    // `profile->IsRegularProfile()` because profiles that are internal ASH
 --- a/chrome/browser/profiles/profile_selections.h
 +++ b/chrome/browser/profiles/profile_selections.h
-@@ -65,6 +65,10 @@
-     // same configuration as other OTR profiles.
+@@ -66,6 +66,10 @@ class ProfileSelections {
      // The original profile of the Isolated Mode profile is the regular profile.
      Builder& WithIsolatedMode(ProfileSelection selection);
-+
+ 
 +    // Configuration/runtime factories may opt into a private native instance.
 +    // Retained stores keep their normal stateless rejection. Never redirects.
 +    Builder& WithAlloyStateless(ProfileSelection selection);
- 
++
      // In Ash there are internal profiles that are not user profiles, such as a
      // the signin or the lockscreen profile.
-@@ -157,6 +161,8 @@
+     // Note: Even though ash internal profiles are technically regular profiles,
+@@ -157,6 +161,8 @@ class ProfileSelections {
    ProfileSelection guest_profile_selection_ = ProfileSelection::kNone;
    ProfileSelection system_profile_selection_ = ProfileSelection::kNone;
    ProfileSelection ash_internals_profile_selection_ = ProfileSelection::kNone;
@@ -272,7 +272,7 @@
  };
 --- a/chrome/browser/ui/global_error/global_error_service_factory.cc
 +++ b/chrome/browser/ui/global_error/global_error_service_factory.cc
-@@ -23,6 +23,7 @@
+@@ -23,6 +23,7 @@ GlobalErrorServiceFactory::GlobalErrorServiceFactory()
      : ProfileKeyedServiceFactory(
            "GlobalErrorService",
            ProfileSelections::Builder()
@@ -282,7 +282,7 @@
                // Guest mode.
 --- a/components/value_store/value_store_factory_impl.cc
 +++ b/components/value_store/value_store_factory_impl.cc
-@@ -58,8 +58,9 @@
+@@ -58,8 +58,9 @@ class NoStoreExtensionValues final : public ValueStore {
  };
  }  // namespace
  
@@ -294,7 +294,7 @@
  
  ValueStoreFactoryImpl::~ValueStoreFactoryImpl() = default;
  
-@@ -72,7 +73,7 @@
+@@ -72,7 +73,7 @@ base::FilePath ValueStoreFactoryImpl::GetDBPath(
  std::unique_ptr<ValueStore> ValueStoreFactoryImpl::CreateValueStore(
      const base::FilePath& directory,
      const std::string& uma_client_name) {
@@ -303,7 +303,7 @@
      return std::make_unique<NoStoreExtensionValues>();
    }
    return std::make_unique<LeveldbValueStore>(uma_client_name,
-@@ -80,14 +81,14 @@
+@@ -80,14 +81,14 @@ std::unique_ptr<ValueStore> ValueStoreFactoryImpl::CreateValueStore(
  }
  
  void ValueStoreFactoryImpl::DeleteValueStore(const base::FilePath& directory) {
@@ -322,7 +322,7 @@
    return base::DirectoryExists(GetDBPath(directory));
 --- a/components/value_store/value_store_factory_impl.h
 +++ b/components/value_store/value_store_factory_impl.h
-@@ -17,7 +17,8 @@
+@@ -17,7 +17,8 @@ namespace value_store {
  // A factory to create ValueStore instances.
  class ValueStoreFactoryImpl : public ValueStoreFactory {
   public:
@@ -332,7 +332,7 @@
    ValueStoreFactoryImpl(const ValueStoreFactoryImpl&) = delete;
    ValueStoreFactoryImpl& operator=(const ValueStoreFactoryImpl&) = delete;
  
-@@ -34,6 +35,7 @@
+@@ -34,6 +35,7 @@ class ValueStoreFactoryImpl : public ValueStoreFactory {
    base::FilePath GetDBPath(const base::FilePath& directory) const;
  
    const base::FilePath profile_path_;
@@ -342,7 +342,7 @@
  }  // namespace value_store
 --- a/extensions/browser/BUILD.gn
 +++ b/extensions/browser/BUILD.gn
-@@ -613,6 +613,7 @@
+@@ -616,6 +616,7 @@ source_set("browser_sources") {
    ]
  
    deps = [
@@ -360,7 +360,7 @@
  #include "build/chromeos_buildflags.h"
  #include "content/public/browser/browser_context.h"
  #include "content/public/browser/browser_thread.h"
-@@ -1395,6 +1396,12 @@
+@@ -1397,6 +1398,12 @@ void ExtensionRegistrar::OnStartedTrackingServiceWorkerInstance(
  }
  
  bool ExtensionRegistrar::CanAddExtension(const Extension* extension) const {
@@ -383,7 +383,7 @@
  #include "build/branding_buildflags.h"
  #include "build/build_config.h"
  #include "components/crx_file/id_util.h"
-@@ -136,6 +137,14 @@
+@@ -135,6 +136,14 @@ UnpackedInstaller::~UnpackedInstaller() {
  }
  
  void UnpackedInstaller::Load(const base::FilePath& path_in) {
@@ -398,7 +398,7 @@
    DCHECK(extension_path_.empty());
    extension_path_ = path_in;
    if (!browser_context_) {
-@@ -149,6 +158,12 @@
+@@ -148,6 +157,12 @@ void UnpackedInstaller::Load(const base::FilePath& path_in) {
  bool UnpackedInstaller::LoadFromCommandLine(const base::FilePath& path_in,
                                              std::string* extension_id,
                                              bool only_allow_apps) {

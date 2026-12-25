@@ -13,6 +13,7 @@
 #include "base/at_exit.h"
 #include "base/command_line.h"
 #include "base/i18n/icu_util.h"
+#include "base/test/allow_check_is_test_for_testing.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_future.h"
 #include "leveldb/db.h"
@@ -106,6 +107,8 @@ int main(int argc, char** argv) {
   if (argc != 3) return 2;
   base::AtExitManager at_exit;
   base::CommandLine::Init(argc, argv);
+  // LevelDB's block caches expect a memory coordinator outside of tests.
+  base::test::AllowCheckIsTestForTesting();
   base::test::TaskEnvironment tasks{base::test::TaskEnvironment::MainThreadType::IO};
   REQUIRE(base::i18n::InitializeICU());
   sql::EnsureSqliteInitialized();

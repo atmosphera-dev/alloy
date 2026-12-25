@@ -1,64 +1,85 @@
---- a/services/network/web_bundle/web_bundle_manager.h
-+++ b/services/network/web_bundle/web_bundle_manager.h
-@@ -7,6 +7,8 @@
- 
- #include <map>
- #include <optional>
-+#include <set>
-+#include "base/containers/unique_ptr_adapters.h"
- 
- #include "base/component_export.h"
- #include "base/memory/weak_ptr.h"
-@@ -29,6 +31,9 @@
-  public:
-   WebBundleManager();
-   ~WebBundleManager();
-+  base::OnceClosure PrepareNetworkRetirement(
-+      const NativeNetworkOwnerMatcher& matches,
-+      base::OnceClosure done);
- 
-   WebBundleManager(const WebBundleManager&) = delete;
-   WebBundleManager& operator=(const WebBundleManager&) = delete;
-@@ -39,14 +44,16 @@
-       int32_t process_id,
-       const CrossOriginEmbedderPolicy& cross_origin_embedder_policy,
-       mojo::PendingRemote<mojom::CrossOriginEmbedderPolicyReporter>
--          coep_reporter);
-+          coep_reporter,
-+      const net::IsolationInfo& isolation_info = net::IsolationInfo());
- 
-   void StartSubresourceRequest(
-       mojo::PendingReceiver<mojom::URLLoader> receiver,
-       const ResourceRequest& url_request,
-       mojo::PendingRemote<mojom::URLLoaderClient> client,
-       int32_t process_id,
--      mojo::Remote<mojom::TrustedHeaderClient> trusted_header_client);
-+      mojo::Remote<mojom::TrustedHeaderClient> trusted_header_client,
-+      const net::IsolationInfo& isolation_info = net::IsolationInfo());
- 
-  private:
-   friend class WebBundleManagerTest;
-@@ -61,7 +68,9 @@
-   base::WeakPtr<WebBundleURLLoaderFactory> GetWebBundleURLLoaderFactory(
-       const Key& key);
- 
--  void DisconnectHandler(Key key);
-+  void DisconnectHandler(Key key,
-+                         base::WeakPtr<WebBundleURLLoaderFactory> expected);
-+  void DestroyRetiringFactory(WebBundleURLLoaderFactory* expected);
- 
-   bool AllocateMemoryForProcess(int32_t process_id, uint64_t num_bytes);
-   void ReleaseMemoryForProcess(int32_t process_id, uint64_t num_bytes);
-@@ -78,6 +87,9 @@
+--- a/services/network/cors/cors_url_loader_factory.cc
++++ b/services/network/cors/cors_url_loader_factory.cc
+@@ -537,6 +537,13 @@ void CorsURLLoaderFactory::CreateLoaderAndStart(
+         net::LOAD_IS_MAIN_FRAME_ORIGIN_RECENTLY_ACCESSED;
    }
  
-   std::map<Key, std::unique_ptr<WebBundleURLLoaderFactory>> factories_;
-+  std::set<std::unique_ptr<WebBundleURLLoaderFactory>,
-+           base::UniquePtrComparator>
-+      retiring_factories_;
-   // Pending subresource loaders for each key, which should be processed when
-   // a request for the bundle arrives later.
-   std::map<Key,
++  const net::IsolationInfo* isolation_info_ptr = &isolation_info_;
++  auto isolation_info = url_loader_util::GetIsolationInfo(
++      isolation_info_, automatically_assign_isolation_info_, resource_request);
++  if (isolation_info.has_value()) {
++    isolation_info_ptr = &isolation_info.value();
++  }
++
+   if (resource_request.destination ==
+       network::mojom::RequestDestination::kWebBundle) {
+     DCHECK(resource_request.web_bundle_token_params.has_value());
+@@ -555,7 +562,7 @@ void CorsURLLoaderFactory::CreateLoaderAndStart(
+         context_->GetWebBundleManager().CreateWebBundleURLLoaderFactory(
+             resource_request.url, *resource_request.web_bundle_token_params,
+             process_id_.GetUnsafeValue(), cross_origin_embedder_policy_,
+-            std::move(coep_reporter_remote));
++            std::move(coep_reporter_remote), *isolation_info_ptr);
+     client = web_bundle_url_loader_factory->MaybeWrapURLLoaderClient(
+         std::move(client));
+     if (!client) {
+@@ -568,13 +575,6 @@ void CorsURLLoaderFactory::CreateLoaderAndStart(
+                         : network_loader_factory_.get();
+   DCHECK(inner_url_loader_factory);
+ 
+-  const net::IsolationInfo* isolation_info_ptr = &isolation_info_;
+-  auto isolation_info = url_loader_util::GetIsolationInfo(
+-      isolation_info_, automatically_assign_isolation_info_, resource_request);
+-  if (isolation_info.has_value()) {
+-    isolation_info_ptr = &isolation_info.value();
+-  }
+-
+   // Check if the initiator's network access has been restricted.
+   if (network_restrictions_id_.has_value() &&
+       !context_->IsNetworkForNetworkRestrictionsIdAndUrlAllowed(
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -1964,7 +1964,7 @@ base::OnceClosure NetworkContext::PrepareURLLoaderServiceRetirement(
+     const NativeNetworkOwnerMatcher& matches,
+     base::OnceClosure done) {
+   auto drained = base::BarrierClosure(
+-      url_loader_factories_.size() + 3,
++      url_loader_factories_.size() + 4,
+       base::BindOnce(
+           [](base::OnceClosure done) {
+             base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+@@ -1976,6 +1976,8 @@ base::OnceClosure NetworkContext::PrepareURLLoaderServiceRetirement(
+     prepared.push_back(factory->PrepareNetworkRetirement(matches, drained));
+   prepared.push_back(
+       cors_preflight_controller_.PrepareNetworkRetirement(matches, drained));
++  prepared.push_back(
++      web_bundle_manager_.PrepareNetworkRetirement(matches, drained));
+   if (prefetch_cache_)
+     prepared.push_back(
+         prefetch_cache_->PrepareNetworkRetirement(matches, drained));
+--- a/services/network/url_loader_factory.cc
++++ b/services/network/url_loader_factory.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "services/network/url_loader_factory.h"
++#include "services/network/url_loader_util.h"
+ 
+ #include <memory>
+ #include <optional>
+@@ -266,7 +267,11 @@ void URLLoaderFactory::CreateLoaderAndStartWithSyncClient(
+     // TODO(crbug.com/379869738) Remove GetUnsafeValue.
+     context_->GetWebBundleManager().StartSubresourceRequest(
+         std::move(receiver), resource_request, std::move(client),
+-        params_->process_id.GetUnsafeValue(), std::move(trusted_header_client));
++        params_->process_id.GetUnsafeValue(), std::move(trusted_header_client),
++        url_loader_util::GetIsolationInfo(
++            params_->isolation_info,
++            params_->automatically_assign_isolation_info, resource_request)
++            .value_or(params_->isolation_info));
+     return;
+   }
+ 
 --- a/services/network/web_bundle/web_bundle_manager.cc
 +++ b/services/network/web_bundle/web_bundle_manager.cc
 @@ -6,9 +6,11 @@
@@ -73,7 +94,7 @@
  #include "base/time/time.h"
  #include "components/web_package/web_bundle_utils.h"
  #include "mojo/public/cpp/bindings/remote.h"
-@@ -52,7 +54,78 @@
+@@ -52,7 +54,78 @@ class WebBundleManager::MemoryQuotaConsumer
  WebBundleManager::WebBundleManager()
      : max_memory_per_process_(web_package::kDefaultMaxMemoryPerProcess) {}
  
@@ -153,7 +174,7 @@
  
  base::WeakPtr<WebBundleURLLoaderFactory>
  WebBundleManager::CreateWebBundleURLLoaderFactory(
-@@ -60,8 +133,8 @@
+@@ -60,8 +133,8 @@ WebBundleManager::CreateWebBundleURLLoaderFactory(
      const ResourceRequest::WebBundleTokenParams& web_bundle_token_params,
      int32_t process_id,
      const CrossOriginEmbedderPolicy& cross_origin_embedder_policy,
@@ -164,7 +185,7 @@
    Key key = GetKey(web_bundle_token_params, process_id);
    DCHECK(factories_.find(key) == factories_.end());
    DCHECK(web_bundle_token_params.handle.is_valid());
-@@ -73,16 +146,16 @@
+@@ -73,16 +146,16 @@ WebBundleManager::CreateWebBundleURLLoaderFactory(
    // Set a disconnect handler to remove a WebBundleURLLoaderFactory from this
    // WebBundleManager when the corresponding endpoint in the renderer is
    // removed.
@@ -186,7 +207,7 @@
  
    // Process pending subresource loaders if there are.
    // These subresource requests arrived earlier than the request for the bundle.
-@@ -130,7 +203,8 @@
+@@ -130,7 +203,8 @@ void WebBundleManager::StartSubresourceRequest(
      const ResourceRequest& url_request,
      mojo::PendingRemote<mojom::URLLoaderClient> client,
      int32_t process_id,
@@ -196,7 +217,7 @@
    DCHECK(url_request.web_bundle_token_params.has_value());
    DCHECK(!url_request.web_bundle_token_params->handle.is_valid());
  
-@@ -143,7 +217,7 @@
+@@ -143,7 +217,7 @@ void WebBundleManager::StartSubresourceRequest(
      auto loader = WebBundleURLLoaderFactory::CreateURLLoader(
          std::move(receiver), url_request, std::move(client),
          std::move(trusted_header_client), request_start_time,
@@ -205,7 +226,7 @@
      web_bundle_url_loader_factory->StartLoader(loader);
      return;
    }
-@@ -154,7 +228,8 @@
+@@ -154,7 +228,8 @@ void WebBundleManager::StartSubresourceRequest(
        std::move(trusted_header_client), request_start_time,
        request_start_time_ticks,
        base::BindOnce(&WebBundleManager::CleanUpWillBeDeletedURLLoader,
@@ -215,7 +236,7 @@
  }
  
  void WebBundleManager::CleanUpWillBeDeletedURLLoader(
-@@ -182,9 +257,13 @@
+@@ -182,9 +257,13 @@ void WebBundleManager::CleanUpWillBeDeletedURLLoader(
    }
  }
  
@@ -232,103 +253,80 @@
  }
  
  bool WebBundleManager::AllocateMemoryForProcess(int32_t process_id,
---- a/services/network/web_bundle/web_bundle_url_loader_factory.h
-+++ b/services/network/web_bundle/web_bundle_url_loader_factory.h
-@@ -5,8 +5,11 @@
- #ifndef SERVICES_NETWORK_WEB_BUNDLE_WEB_BUNDLE_URL_LOADER_FACTORY_H_
- #define SERVICES_NETWORK_WEB_BUNDLE_WEB_BUNDLE_URL_LOADER_FACTORY_H_
+--- a/services/network/web_bundle/web_bundle_manager.h
++++ b/services/network/web_bundle/web_bundle_manager.h
+@@ -7,6 +7,8 @@
  
-+#include <map>
+ #include <map>
  #include <optional>
- #include <vector>
-+#include "mojo/public/cpp/bindings/self_owned_receiver.h"
-+#include "services/network/native_network_retirement.h"
++#include <set>
++#include "base/containers/unique_ptr_adapters.h"
  
  #include "base/component_export.h"
  #include "base/memory/weak_ptr.h"
-@@ -46,13 +49,34 @@
-           web_bundle_memory_quota_consumer,
+@@ -29,6 +31,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebBundleManager {
+  public:
+   WebBundleManager();
+   ~WebBundleManager();
++  base::OnceClosure PrepareNetworkRetirement(
++      const NativeNetworkOwnerMatcher& matches,
++      base::OnceClosure done);
+ 
+   WebBundleManager(const WebBundleManager&) = delete;
+   WebBundleManager& operator=(const WebBundleManager&) = delete;
+@@ -39,14 +44,16 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebBundleManager {
+       int32_t process_id,
        const CrossOriginEmbedderPolicy& cross_origin_embedder_policy,
        mojo::PendingRemote<mojom::CrossOriginEmbedderPolicyReporter>
 -          coep_reporter);
 +          coep_reporter,
 +      const net::IsolationInfo& isolation_info = net::IsolationInfo());
-   ~WebBundleURLLoaderFactory();
-   WebBundleURLLoaderFactory(const WebBundleURLLoaderFactory&) = delete;
-   WebBundleURLLoaderFactory& operator=(const WebBundleURLLoaderFactory&) =
-       delete;
  
-   base::WeakPtr<WebBundleURLLoaderFactory> GetWeakPtr();
-+  base::WeakPtr<WebBundleURLLoaderFactory> GetLifetimeView() {
-+    return retirement_weak_factory_.GetWeakPtr();
-+  }
-+  void SetDisconnectHandler(base::OnceClosure handler) {
-+    web_bundle_handle_.set_disconnect_handler(std::move(handler));
-+  }
-+  bool MatchesNetworkOwner(const NativeNetworkOwnerMatcher& matches) const;
-+  base::OnceClosure PrepareNetworkRetirement(
-+      const NativeNetworkOwnerMatcher& matches,
-+      bool retire_factory,
-+      base::OnceClosure done);
-+  void RevokeNetworkState();
-+  static bool LoaderMatchesNetworkOwner(
-+      const base::WeakPtr<URLLoader>& loader,
-+      const NativeNetworkOwnerMatcher& matches);
-+  static base::WeakPtr<URLLoader> PrepareLoaderNetworkRetirement(
-+      const base::WeakPtr<URLLoader>& loader,
-+      const base::RepeatingClosure& done);
-+  static void CancelLoader(const base::WeakPtr<URLLoader>& loader,
-+                           net::Error error);
- 
-   void SetBundleStream(mojo::ScopedDataPipeConsumerHandle body);
-   void ReportErrorAndCancelPendingLoaders(SubresourceWebBundleLoadResult result,
-@@ -68,7 +92,8 @@
-       mojo::Remote<mojom::TrustedHeaderClient> trusted_header_client,
-       base::Time request_start_time,
-       base::TimeTicks request_start_time_ticks,
--      base::OnceCallback<void(URLLoader*)> will_be_deleted_callback);
-+      base::OnceCallback<void(URLLoader*)> will_be_deleted_callback,
+   void StartSubresourceRequest(
+       mojo::PendingReceiver<mojom::URLLoader> receiver,
+       const ResourceRequest& url_request,
+       mojo::PendingRemote<mojom::URLLoaderClient> client,
+       int32_t process_id,
+-      mojo::Remote<mojom::TrustedHeaderClient> trusted_header_client);
++      mojo::Remote<mojom::TrustedHeaderClient> trusted_header_client,
 +      const net::IsolationInfo& isolation_info = net::IsolationInfo());
  
-   void StartLoader(base::WeakPtr<URLLoader> loader);
-   void OnWebBundleFetchFailed();
-@@ -109,6 +134,14 @@
-   void OnDataCompleted();
-   void MaybeReportLoadResult(SubresourceWebBundleLoadResult result);
+  private:
+   friend class WebBundleManagerTest;
+@@ -61,7 +68,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebBundleManager {
+   base::WeakPtr<WebBundleURLLoaderFactory> GetWebBundleURLLoaderFactory(
+       const Key& key);
  
-+  NativeNetworkRetirement native_retirement_;
-+  const net::IsolationInfo isolation_info_;
-+  std::map<URLLoader*, base::WeakPtr<URLLoader>> active_loaders_;
-+  mojo::SelfOwnedReceiverRef<web_package::mojom::WebBundleParser>
-+      parser_receiver_;
-+  std::vector<mojo::SelfOwnedReceiverRef<mojom::URLLoaderClient>>
-+      client_receivers_;
-+  void CloseParserAndClients();
-   GURL bundle_url_;
-   mojo::Remote<mojom::WebBundleHandle> web_bundle_handle_;
-   const std::optional<::url::Origin> request_initiator_origin_lock_;
-@@ -125,6 +158,8 @@
-   std::vector<base::WeakPtr<URLLoader>> pending_loaders_;
-   orb::PerFactoryState orb_state_;
-   base::WeakPtrFactory<WebBundleURLLoaderFactory> weak_ptr_factory_{this};
-+  base::WeakPtrFactory<WebBundleURLLoaderFactory> retirement_weak_factory_{
-+      this};
- };
+-  void DisconnectHandler(Key key);
++  void DisconnectHandler(Key key,
++                         base::WeakPtr<WebBundleURLLoaderFactory> expected);
++  void DestroyRetiringFactory(WebBundleURLLoaderFactory* expected);
  
- }  // namespace network
+   bool AllocateMemoryForProcess(int32_t process_id, uint64_t num_bytes);
+   void ReleaseMemoryForProcess(int32_t process_id, uint64_t num_bytes);
+@@ -78,6 +87,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebBundleManager {
+   }
+ 
+   std::map<Key, std::unique_ptr<WebBundleURLLoaderFactory>> factories_;
++  std::set<std::unique_ptr<WebBundleURLLoaderFactory>,
++           base::UniquePtrComparator>
++      retiring_factories_;
+   // Pending subresource loaders for each key, which should be processed when
+   // a request for the bundle arrives later.
+   std::map<Key,
 --- a/services/network/web_bundle/web_bundle_url_loader_factory.cc
 +++ b/services/network/web_bundle/web_bundle_url_loader_factory.cc
-@@ -3,6 +3,9 @@
- // found in the LICENSE file.
+@@ -4,6 +4,9 @@
  
  #include "services/network/web_bundle/web_bundle_url_loader_factory.h"
-+
+ 
 +#include "base/barrier_closure.h"
 +#include "base/task/single_thread_task_runner.h"
- 
++
  #include <algorithm>
  #include <optional>
-@@ -44,13 +47,6 @@
+ 
+@@ -45,13 +48,6 @@ namespace {
  
  constexpr size_t kBlockedBodyAllocationSize = 1;
  
@@ -342,7 +340,7 @@
  // Verify the serving constraints of Web Bundle HTTP responses.
  // https://wicg.github.io/webpackage/draft-yasskin-wpack-bundled-exchanges.html#name-serving-constraints
  bool CheckWebBundleServingConstraints(
-@@ -80,8 +76,9 @@
+@@ -81,8 +77,9 @@ class WebBundleURLLoaderClient : public network::mojom::URLLoaderClient {
   public:
    WebBundleURLLoaderClient(
        base::WeakPtr<WebBundleURLLoaderFactory> factory,
@@ -354,7 +352,7 @@
  
   private:
    mojo::ScopedDataPipeConsumerHandle HandleReceiveBody(
-@@ -110,6 +107,10 @@
+@@ -111,6 +108,10 @@ class WebBundleURLLoaderClient : public network::mojom::URLLoaderClient {
  
    // network::mojom::URLLoaderClient implementation:
    void OnReceiveEarlyHints(network::mojom::EarlyHintsPtr early_hints) override {
@@ -365,7 +363,7 @@
      wrapped_->OnReceiveEarlyHints(std::move(early_hints));
    }
  
-@@ -117,6 +118,10 @@
+@@ -118,6 +119,10 @@ class WebBundleURLLoaderClient : public network::mojom::URLLoaderClient {
        network::mojom::URLResponseHeadPtr response_head,
        mojo::ScopedDataPipeConsumerHandle body,
        std::optional<mojo_base::BigBuffer> cached_metadata) override {
@@ -376,7 +374,7 @@
      std::string error_message;
      if (!CheckWebBundleServingConstraints(*response_head, error_message)) {
        if (factory_) {
-@@ -142,6 +147,10 @@
+@@ -143,6 +148,10 @@ class WebBundleURLLoaderClient : public network::mojom::URLLoaderClient {
    void OnReceiveRedirect(
        const net::RedirectInfo& redirect_info,
        network::mojom::URLResponseHeadPtr response_head) override {
@@ -387,7 +385,7 @@
      // TODO(crbug.com/40786524): Support redirection for WebBundle requests.
      if (factory_) {
        factory_->ReportErrorAndCancelPendingLoaders(
-@@ -159,11 +168,19 @@
+@@ -160,11 +169,19 @@ class WebBundleURLLoaderClient : public network::mojom::URLLoaderClient {
    void OnUploadProgress(int64_t current_position,
                          int64_t total_size,
                          OnUploadProgressCallback ack_callback) override {
@@ -407,7 +405,7 @@
      network::RecordOnTransferSizeUpdatedUMA(
          network::OnTransferSizeUpdatedFrom::kWebBundleURLLoaderClient);
  
-@@ -171,6 +188,10 @@
+@@ -172,6 +189,10 @@ class WebBundleURLLoaderClient : public network::mojom::URLLoaderClient {
    }
  
    void OnComplete(const network::URLLoaderCompletionStatus& status) override {
@@ -418,7 +416,7 @@
      if (status.error_code != net::OK) {
        if (factory_)
          factory_->OnWebBundleFetchFailed();
-@@ -183,6 +204,16 @@
+@@ -184,6 +205,16 @@ class WebBundleURLLoaderClient : public network::mojom::URLLoaderClient {
    }
  
    base::WeakPtr<WebBundleURLLoaderFactory> factory_;
@@ -435,26 +433,26 @@
    mojo::Remote<network::mojom::URLLoaderClient> wrapped_;
    bool completed_ = false;
  };
-@@ -197,8 +228,10 @@
+@@ -198,8 +229,10 @@ class WebBundleURLLoaderFactory::URLLoader : public mojom::URLLoader {
              mojo::Remote<mojom::TrustedHeaderClient> trusted_header_client,
              base::Time request_start_time,
              base::TimeTicks request_start_time_ticks,
 -            base::OnceCallback<void(URLLoader*)> disconnected_callback)
--      : url_(request.url),
+-      : request_(request),
 +            base::OnceCallback<void(URLLoader*)> disconnected_callback,
 +            const net::IsolationInfo& isolation_info)
 +      : isolation_info_(isolation_info),
-+        url_(request.url),
-         bundle_url_(request.web_bundle_token_params->bundle_url),
-         request_mode_(request.mode),
-         request_initiator_(request.request_initiator),
-@@ -224,6 +257,24 @@
++        request_(request),
+         receiver_(this, std::move(loader)),
+         client_(std::move(client)),
+         trusted_header_client_(std::move(trusted_header_client)),
+@@ -218,6 +251,24 @@ class WebBundleURLLoaderFactory::URLLoader : public mojom::URLLoader {
    URLLoader(const URLLoader&) = delete;
    URLLoader& operator=(const URLLoader&) = delete;
  
 +  bool MatchesNetworkOwner(const NativeNetworkOwnerMatcher& matches) const {
-+    return matches.Run({url_, isolation_info_.network_anonymization_key(),
-+                        request_initiator_.value_or(url::Origin()),
++    return matches.Run({request_.url, isolation_info_.network_anonymization_key(),
++                        request_.request_initiator.value_or(url::Origin()),
 +                        &isolation_info_});
 +  }
 +  bool retired() const { return native_retirement_.retired(); }
@@ -470,10 +468,10 @@
 +      weak_ptr_factory_.InvalidateWeakPtrs();
 +    return retirement_weak_factory_.GetWeakPtr();
 +  }
-   const GURL& url() const { return url_; }
-   const GURL& bundle_url() const { return bundle_url_; }
-   const mojom::RequestMode& request_mode() const { return request_mode_; }
-@@ -244,22 +295,34 @@
+   const ResourceRequest& request() const { return request_; }
+   const GURL& url() const { return request_.url; }
+   const GURL& bundle_url() const {
+@@ -241,22 +292,34 @@ class WebBundleURLLoaderFactory::URLLoader : public mojom::URLLoader {
    }
  
    void deleteThis() {
@@ -508,7 +506,7 @@
      URLLoaderCompletionStatus status(
          result == MOJO_RESULT_OK ? net::OK : net::ERR_INVALID_WEB_BUNDLE);
      status.encoded_data_length =
-@@ -273,6 +336,10 @@
+@@ -270,6 +333,10 @@ class WebBundleURLLoaderFactory::URLLoader : public mojom::URLLoader {
    }
  
    void BlockResponseForOrb(mojom::URLResponseHeadPtr response_head) {
@@ -519,7 +517,7 @@
      // A minimum implementation to block ORB-protected resources.
      //
      // TODO(crbug.com/40130781): Re-use
-@@ -301,6 +368,10 @@
+@@ -296,6 +363,10 @@ class WebBundleURLLoaderFactory::URLLoader : public mojom::URLLoader {
    void CompleteBlockedResponse(
        int error_code,
        std::optional<mojom::BlockedByResponseReason> reason) {
@@ -530,7 +528,7 @@
      URLLoaderCompletionStatus status;
      status.error_code = error_code;
      status.completion_time = base::TimeTicks::Now();
-@@ -321,6 +392,9 @@
+@@ -316,6 +387,9 @@ class WebBundleURLLoaderFactory::URLLoader : public mojom::URLLoader {
    }
  
    net::LoadTimingInfo load_timing() { return load_timing_; }
@@ -540,17 +538,17 @@
    void SetBodyLength(uint64_t body_length) { body_length_ = body_length; }
    void SetHeadersBytes(size_t headers_bytes) { headers_bytes_ = headers_bytes; }
    void SetResponseStartTime(base::TimeTicks response_start_time) {
-@@ -343,6 +417,9 @@
+@@ -338,6 +412,9 @@ class WebBundleURLLoaderFactory::URLLoader : public mojom::URLLoader {
  
    void OnMojoDisconnect() { deleteThis(); }
  
 +  NativeNetworkRetirement native_retirement_;
 +  base::ScopedClosureRunner cancel_body_;
 +  const net::IsolationInfo isolation_info_;
-   const GURL url_;
-   const GURL bundle_url_;
-   mojom::RequestMode request_mode_;
-@@ -361,6 +438,7 @@
+   const ResourceRequest request_;
+   mojo::Receiver<mojom::URLLoader> receiver_;
+   mojo::Remote<mojom::URLLoaderClient> client_;
+@@ -349,6 +426,7 @@ class WebBundleURLLoaderFactory::URLLoader : public mojom::URLLoader {
    base::TimeTicks response_start_time_;
    base::OnceCallback<void(URLLoader*)> will_be_deleted_callback_;
    base::WeakPtrFactory<URLLoader> weak_ptr_factory_{this};
@@ -558,7 +556,7 @@
  };
  
  class WebBundleURLLoaderFactory::BundleDataSource
-@@ -375,8 +453,10 @@
+@@ -363,8 +441,10 @@ class WebBundleURLLoaderFactory::BundleDataSource
                     std::unique_ptr<WebBundleMemoryQuotaConsumer>
                         web_bundle_memory_quota_consumer,
                     base::OnceClosure memory_quota_exceeded_closure,
@@ -571,7 +569,7 @@
          pipe_drainer_(
              std::make_unique<mojo::DataPipeDrainer>(this,
                                                      std::move(bundle_body))),
-@@ -395,15 +475,28 @@
+@@ -383,15 +463,28 @@ class WebBundleURLLoaderFactory::BundleDataSource
    BundleDataSource(const BundleDataSource&) = delete;
    BundleDataSource& operator=(const BundleDataSource&) = delete;
  
@@ -601,7 +599,7 @@
        pending.producer = std::move(producer);
        pending.offset = offset;
        pending.length = length;
-@@ -421,10 +514,19 @@
+@@ -409,10 +502,19 @@ class WebBundleURLLoaderFactory::BundleDataSource
      }
  
      auto writer = std::make_unique<mojo::DataPipeProducer>(std::move(producer));
@@ -625,7 +623,7 @@
    }
  
    // Implements mojom::BundleDataSource.
-@@ -488,6 +590,20 @@
+@@ -476,6 +578,20 @@ class WebBundleURLLoaderFactory::BundleDataSource
    }
  
   private:
@@ -646,7 +644,7 @@
    void ProcessPendingReads() {
      std::vector<PendingRead> pendings(std::move(pending_reads_));
      std::vector<PendingReadToDataPipe> pipe_pendings(
-@@ -498,8 +614,9 @@
+@@ -486,8 +602,9 @@ class WebBundleURLLoaderFactory::BundleDataSource
      }
  
      for (auto& pending : pipe_pendings) {
@@ -658,7 +656,7 @@
      }
    }
  
-@@ -522,12 +639,16 @@
+@@ -510,12 +627,16 @@ class WebBundleURLLoaderFactory::BundleDataSource
      ReadCallback callback;
    };
    struct PendingReadToDataPipe {
@@ -675,7 +673,7 @@
    mojo::Receiver<web_package::mojom::BundleDataSource> data_source_receiver_;
    WebBundleChunkedBuffer buffer_;
    std::vector<PendingRead> pending_reads_;
-@@ -538,6 +659,7 @@
+@@ -526,6 +647,7 @@ class WebBundleURLLoaderFactory::BundleDataSource
        web_bundle_memory_quota_consumer_;
    base::OnceClosure memory_quota_exceeded_closure_;
    base::OnceClosure data_completed_closure_;
@@ -683,7 +681,7 @@
  };
  
  WebBundleURLLoaderFactory::WebBundleURLLoaderFactory(
-@@ -547,8 +669,10 @@
+@@ -535,8 +657,10 @@ WebBundleURLLoaderFactory::WebBundleURLLoaderFactory(
      std::unique_ptr<WebBundleMemoryQuotaConsumer>
          web_bundle_memory_quota_consumer,
      const CrossOriginEmbedderPolicy& cross_origin_embedder_policy,
@@ -696,7 +694,7 @@
        web_bundle_handle_(std::move(web_bundle_handle)),
        web_bundle_memory_quota_consumer_(
            std::move(web_bundle_memory_quota_consumer)),
-@@ -568,6 +692,13 @@
+@@ -556,6 +680,13 @@ WebBundleURLLoaderFactory::WebBundleURLLoaderFactory(
  }
  
  WebBundleURLLoaderFactory::~WebBundleURLLoaderFactory() {
@@ -710,7 +708,7 @@
    for (auto loader : pending_loaders_) {
      if (loader)
        loader->OnFail(net::ERR_FAILED);
-@@ -579,6 +710,87 @@
+@@ -567,6 +698,87 @@ WebBundleURLLoaderFactory::GetWeakPtr() {
    return weak_ptr_factory_.GetWeakPtr();
  }
  
@@ -798,7 +796,7 @@
  bool WebBundleURLLoaderFactory::HasError() const {
    return load_result_.has_value() &&
           *load_result_ != SubresourceWebBundleLoadResult::kSuccess;
-@@ -586,6 +798,10 @@
+@@ -574,6 +786,10 @@ bool WebBundleURLLoaderFactory::HasError() const {
  
  void WebBundleURLLoaderFactory::SetBundleStream(
      mojo::ScopedDataPipeConsumerHandle body) {
@@ -809,18 +807,17 @@
    if (HasError())
      return;
    mojo::PendingRemote<web_package::mojom::BundleDataSource> data_source;
-@@ -595,11 +811,13 @@
+@@ -583,11 +799,13 @@ void WebBundleURLLoaderFactory::SetBundleStream(
        base::BindOnce(&WebBundleURLLoaderFactory::OnMemoryQuotaExceeded,
                       weak_ptr_factory_.GetWeakPtr()),
        base::BindOnce(&WebBundleURLLoaderFactory::OnDataCompleted,
 -                     weak_ptr_factory_.GetWeakPtr()));
--
++                     weak_ptr_factory_.GetWeakPtr()),
++      native_retirement_.HoldCallback());
+ 
 -  mojo::MakeSelfOwnedReceiver(std::make_unique<web_package::WebBundleParser>(
 -                                  std::move(data_source), bundle_url_),
 -                              parser_.BindNewPipeAndPassReceiver());
-+                     weak_ptr_factory_.GetWeakPtr()),
-+      native_retirement_.HoldCallback());
-+
 +  parser_receiver_ = mojo::MakeSelfOwnedReceiver(
 +      std::make_unique<web_package::WebBundleParser>(std::move(data_source),
 +                                                     bundle_url_),
@@ -828,7 +825,7 @@
  
    parser_->ParseMetadata(
        /*offset=*/std::nullopt,
-@@ -617,9 +835,12 @@
+@@ -605,9 +823,12 @@ WebBundleURLLoaderFactory::MaybeWrapURLLoaderClient(
    }
    mojo::PendingRemote<mojom::URLLoaderClient> client;
    auto client_impl = std::make_unique<WebBundleURLLoaderClient>(
@@ -844,7 +841,7 @@
    return client;
  }
  
-@@ -632,15 +853,26 @@
+@@ -620,15 +841,26 @@ WebBundleURLLoaderFactory::CreateURLLoader(
      mojo::Remote<mojom::TrustedHeaderClient> trusted_header_client,
      base::Time request_start_time,
      base::TimeTicks request_start_time_ticks,
@@ -877,7 +874,7 @@
    TRACE_EVENT0("loading", "WebBundleURLLoaderFactory::StartLoader");
  
    if (!loader)
-@@ -673,6 +905,10 @@
+@@ -661,6 +893,10 @@ void WebBundleURLLoaderFactory::OnBeforeSendHeadersComplete(
      int result,
      const std::optional<net::HttpRequestHeaders>& headers,
      std::optional<base::DictValue> extended_net_log_events) {
@@ -888,7 +885,7 @@
    if (!loader)
      return;
    QueueOrStartLoader(loader);
-@@ -680,6 +916,10 @@
+@@ -668,6 +904,10 @@ void WebBundleURLLoaderFactory::OnBeforeSendHeadersComplete(
  
  void WebBundleURLLoaderFactory::QueueOrStartLoader(
      base::WeakPtr<URLLoader> loader) {
@@ -899,7 +896,7 @@
    if (!loader)
      return;
    if (HasError()) {
-@@ -694,6 +934,10 @@
+@@ -682,6 +922,10 @@ void WebBundleURLLoaderFactory::QueueOrStartLoader(
  }
  
  void WebBundleURLLoaderFactory::StartLoad(base::WeakPtr<URLLoader> loader) {
@@ -910,7 +907,7 @@
    DCHECK(metadata_);
    if (!loader)
      return;
-@@ -720,11 +964,12 @@
+@@ -708,11 +952,12 @@ void WebBundleURLLoaderFactory::ReportErrorAndCancelPendingLoaders(
    DCHECK_NE(SubresourceWebBundleLoadResult::kSuccess, result);
    web_bundle_handle_->OnWebBundleError(error, message);
    MaybeReportLoadResult(result);
@@ -926,7 +923,7 @@
  
    source_.reset();
    parser_.reset();
-@@ -733,6 +978,10 @@
+@@ -721,6 +966,10 @@ void WebBundleURLLoaderFactory::ReportErrorAndCancelPendingLoaders(
  void WebBundleURLLoaderFactory::OnMetadataParsed(
      web_package::mojom::BundleMetadataPtr metadata,
      web_package::mojom::BundleMetadataParseErrorPtr error) {
@@ -937,7 +934,7 @@
    TRACE_EVENT0("loading", "WebBundleURLLoaderFactory::OnMetadataParsed");
    if (error) {
      ReportErrorAndCancelPendingLoaders(
-@@ -778,6 +1027,10 @@
+@@ -766,6 +1015,10 @@ void WebBundleURLLoaderFactory::OnResponseParsed(
      base::WeakPtr<URLLoader> loader,
      web_package::mojom::BundleResponsePtr response,
      web_package::mojom::BundleResponseParseErrorPtr error) {
@@ -948,7 +945,7 @@
    TRACE_EVENT0("loading", "WebBundleURLLoaderFactory::OnResponseParsed");
    if (!loader)
      return;
-@@ -816,6 +1069,10 @@
+@@ -804,6 +1057,10 @@ void WebBundleURLLoaderFactory::OnHeadersReceivedComplete(
      int result,
      const std::optional<std::string>& headers,
      const std::optional<GURL>& preserve_fragment_on_redirect_url) {
@@ -959,7 +956,7 @@
    if (!loader)
      return;
    SendResponseToLoader(loader, headers ? *headers : original_header,
-@@ -827,6 +1084,10 @@
+@@ -815,6 +1072,10 @@ void WebBundleURLLoaderFactory::SendResponseToLoader(
      const std::string& headers,
      uint64_t payload_offset,
      uint64_t payload_length) {
@@ -970,7 +967,7 @@
    if (!loader)
      return;
    mojom::URLResponseHeadPtr response_head =
-@@ -908,11 +1169,22 @@
+@@ -892,11 +1153,22 @@ void WebBundleURLLoaderFactory::SendResponseToLoader(
    }
    loader->OnResponse(std::move(response_head), std::move(consumer));
    source_->ReadToDataPipe(
@@ -995,7 +992,7 @@
    TRACE_EVENT0("loading", "WebBundleURLLoaderFactory::OnMemoryQuotaExceeded");
    ReportErrorAndCancelPendingLoaders(
        SubresourceWebBundleLoadResult::kMemoryQuotaExceeded,
-@@ -923,6 +1195,10 @@
+@@ -907,6 +1179,10 @@ void WebBundleURLLoaderFactory::OnMemoryQuotaExceeded() {
  }
  
  void WebBundleURLLoaderFactory::OnDataCompleted() {
@@ -1006,7 +1003,7 @@
    DCHECK(!data_completed_);
    data_completed_ = true;
    if (metadata_)
-@@ -940,6 +1216,10 @@
+@@ -924,6 +1200,10 @@ void WebBundleURLLoaderFactory::MaybeReportLoadResult(
  }
  
  void WebBundleURLLoaderFactory::OnWebBundleFetchFailed() {
@@ -1017,85 +1014,87 @@
    ReportErrorAndCancelPendingLoaders(
        SubresourceWebBundleLoadResult::kWebBundleFetchFailed,
        mojom::WebBundleErrorType::kWebBundleFetchFailed,
---- a/services/network/cors/cors_url_loader_factory.cc
-+++ b/services/network/cors/cors_url_loader_factory.cc
-@@ -537,6 +537,13 @@
-         net::LOAD_IS_MAIN_FRAME_ORIGIN_RECENTLY_ACCESSED;
-   }
+--- a/services/network/web_bundle/web_bundle_url_loader_factory.h
++++ b/services/network/web_bundle/web_bundle_url_loader_factory.h
+@@ -5,8 +5,11 @@
+ #ifndef SERVICES_NETWORK_WEB_BUNDLE_WEB_BUNDLE_URL_LOADER_FACTORY_H_
+ #define SERVICES_NETWORK_WEB_BUNDLE_WEB_BUNDLE_URL_LOADER_FACTORY_H_
  
-+  const net::IsolationInfo* isolation_info_ptr = &isolation_info_;
-+  auto isolation_info = url_loader_util::GetIsolationInfo(
-+      isolation_info_, automatically_assign_isolation_info_, resource_request);
-+  if (isolation_info.has_value()) {
-+    isolation_info_ptr = &isolation_info.value();
-+  }
-+
-   if (resource_request.destination ==
-       network::mojom::RequestDestination::kWebBundle) {
-     DCHECK(resource_request.web_bundle_token_params.has_value());
-@@ -555,7 +562,7 @@
-         context_->GetWebBundleManager().CreateWebBundleURLLoaderFactory(
-             resource_request.url, *resource_request.web_bundle_token_params,
-             process_id_.GetUnsafeValue(), cross_origin_embedder_policy_,
--            std::move(coep_reporter_remote));
-+            std::move(coep_reporter_remote), *isolation_info_ptr);
-     client = web_bundle_url_loader_factory->MaybeWrapURLLoaderClient(
-         std::move(client));
-     if (!client) {
-@@ -567,13 +574,6 @@
-       factory_override_ ? factory_override_->get()
-                         : network_loader_factory_.get();
-   DCHECK(inner_url_loader_factory);
--
--  const net::IsolationInfo* isolation_info_ptr = &isolation_info_;
--  auto isolation_info = url_loader_util::GetIsolationInfo(
--      isolation_info_, automatically_assign_isolation_info_, resource_request);
--  if (isolation_info.has_value()) {
--    isolation_info_ptr = &isolation_info.value();
--  }
- 
-   // Check if the initiator's network access has been restricted.
-   if (network_restrictions_id_.has_value() &&
---- a/services/network/url_loader_factory.cc
-+++ b/services/network/url_loader_factory.cc
-@@ -3,6 +3,7 @@
- // found in the LICENSE file.
- 
- #include "services/network/url_loader_factory.h"
-+#include "services/network/url_loader_util.h"
- 
- #include <memory>
++#include <map>
  #include <optional>
-@@ -266,7 +267,11 @@
-     // TODO(crbug.com/379869738) Remove GetUnsafeValue.
-     context_->GetWebBundleManager().StartSubresourceRequest(
-         std::move(receiver), resource_request, std::move(client),
--        params_->process_id.GetUnsafeValue(), std::move(trusted_header_client));
-+        params_->process_id.GetUnsafeValue(), std::move(trusted_header_client),
-+        url_loader_util::GetIsolationInfo(
-+            params_->isolation_info,
-+            params_->automatically_assign_isolation_info, resource_request)
-+            .value_or(params_->isolation_info));
-     return;
-   }
+ #include <vector>
++#include "mojo/public/cpp/bindings/self_owned_receiver.h"
++#include "services/network/native_network_retirement.h"
  
---- a/services/network/network_context.cc
-+++ b/services/network/network_context.cc
-@@ -1928,7 +1928,7 @@
-     const NativeNetworkOwnerMatcher& matches,
-     base::OnceClosure done) {
-   auto drained = base::BarrierClosure(
--      url_loader_factories_.size() + 3,
-+      url_loader_factories_.size() + 4,
-       base::BindOnce(
-           [](base::OnceClosure done) {
-             base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
-@@ -1940,6 +1940,8 @@
-     prepared.push_back(factory->PrepareNetworkRetirement(matches, drained));
-   prepared.push_back(
-       cors_preflight_controller_.PrepareNetworkRetirement(matches, drained));
-+  prepared.push_back(
-+      web_bundle_manager_.PrepareNetworkRetirement(matches, drained));
-   if (prefetch_cache_)
-     prepared.push_back(
-         prefetch_cache_->PrepareNetworkRetirement(matches, drained));
+ #include "base/component_export.h"
+ #include "base/memory/weak_ptr.h"
+@@ -46,13 +49,34 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebBundleURLLoaderFactory {
+           web_bundle_memory_quota_consumer,
+       const CrossOriginEmbedderPolicy& cross_origin_embedder_policy,
+       mojo::PendingRemote<mojom::CrossOriginEmbedderPolicyReporter>
+-          coep_reporter);
++          coep_reporter,
++      const net::IsolationInfo& isolation_info = net::IsolationInfo());
+   ~WebBundleURLLoaderFactory();
+   WebBundleURLLoaderFactory(const WebBundleURLLoaderFactory&) = delete;
+   WebBundleURLLoaderFactory& operator=(const WebBundleURLLoaderFactory&) =
+       delete;
+ 
+   base::WeakPtr<WebBundleURLLoaderFactory> GetWeakPtr();
++  base::WeakPtr<WebBundleURLLoaderFactory> GetLifetimeView() {
++    return retirement_weak_factory_.GetWeakPtr();
++  }
++  void SetDisconnectHandler(base::OnceClosure handler) {
++    web_bundle_handle_.set_disconnect_handler(std::move(handler));
++  }
++  bool MatchesNetworkOwner(const NativeNetworkOwnerMatcher& matches) const;
++  base::OnceClosure PrepareNetworkRetirement(
++      const NativeNetworkOwnerMatcher& matches,
++      bool retire_factory,
++      base::OnceClosure done);
++  void RevokeNetworkState();
++  static bool LoaderMatchesNetworkOwner(
++      const base::WeakPtr<URLLoader>& loader,
++      const NativeNetworkOwnerMatcher& matches);
++  static base::WeakPtr<URLLoader> PrepareLoaderNetworkRetirement(
++      const base::WeakPtr<URLLoader>& loader,
++      const base::RepeatingClosure& done);
++  static void CancelLoader(const base::WeakPtr<URLLoader>& loader,
++                           net::Error error);
+ 
+   void SetBundleStream(mojo::ScopedDataPipeConsumerHandle body);
+   void ReportErrorAndCancelPendingLoaders(SubresourceWebBundleLoadResult result,
+@@ -68,7 +92,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebBundleURLLoaderFactory {
+       mojo::Remote<mojom::TrustedHeaderClient> trusted_header_client,
+       base::Time request_start_time,
+       base::TimeTicks request_start_time_ticks,
+-      base::OnceCallback<void(URLLoader*)> will_be_deleted_callback);
++      base::OnceCallback<void(URLLoader*)> will_be_deleted_callback,
++      const net::IsolationInfo& isolation_info = net::IsolationInfo());
+ 
+   void StartLoader(base::WeakPtr<URLLoader> loader);
+   void OnWebBundleFetchFailed();
+@@ -109,6 +134,14 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebBundleURLLoaderFactory {
+   void OnDataCompleted();
+   void MaybeReportLoadResult(SubresourceWebBundleLoadResult result);
+ 
++  NativeNetworkRetirement native_retirement_;
++  const net::IsolationInfo isolation_info_;
++  std::map<URLLoader*, base::WeakPtr<URLLoader>> active_loaders_;
++  mojo::SelfOwnedReceiverRef<web_package::mojom::WebBundleParser>
++      parser_receiver_;
++  std::vector<mojo::SelfOwnedReceiverRef<mojom::URLLoaderClient>>
++      client_receivers_;
++  void CloseParserAndClients();
+   GURL bundle_url_;
+   mojo::Remote<mojom::WebBundleHandle> web_bundle_handle_;
+   const std::optional<::url::Origin> request_initiator_origin_lock_;
+@@ -125,6 +158,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebBundleURLLoaderFactory {
+   std::vector<base::WeakPtr<URLLoader>> pending_loaders_;
+   orb::PerFactoryState orb_state_;
+   base::WeakPtrFactory<WebBundleURLLoaderFactory> weak_ptr_factory_{this};
++  base::WeakPtrFactory<WebBundleURLLoaderFactory> retirement_weak_factory_{
++      this};
+ };
+ 
+ }  // namespace network

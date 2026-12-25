@@ -1,6 +1,26 @@
+--- a/chrome/browser/profiles/BUILD.gn
++++ b/chrome/browser/profiles/BUILD.gn
+@@ -61,6 +61,9 @@ source_set("misc") {
+   public_deps = [ ":profiles" ]
+ 
+   deps = [
++    "//brave/alloy/site_records:native_profile_configuration",
++    "//chrome/browser/supervised_user",
++    "//components/supervised_user/core/browser",
+     "//chrome/browser/policy",
+     ":profile",
+     ":profile_downloader",
+@@ -517,6 +520,7 @@ source_set("profile_manager_impl") {
+   ]
+ 
+   deps = [
++    "//brave/alloy/site_records:native_profile_configuration",
+     ":profile",
+     ":profile_manager",
+     ":profile_util",
 --- a/chrome/browser/profiles/profile.h
 +++ b/chrome/browser/profiles/profile.h
-@@ -67,6 +67,10 @@
+@@ -67,6 +67,10 @@ class ProfileObserver;
  // Instead of adding more members to Profile, consider creating a
  // KeyedService. See
  // http://dev.chromium.org/developers/design-documents/profile-architecture
@@ -11,7 +31,7 @@
  class Profile : public content::BrowserContext {
   public:
    enum class CreateMode {
-@@ -217,6 +221,12 @@
+@@ -217,6 +221,12 @@ class Profile : public content::BrowserContext {
    static std::unique_ptr<Profile> CreateProfile(const base::FilePath& path,
                                                  Delegate* delegate,
                                                  CreateMode create_mode);
@@ -24,36 +44,6 @@
  
    // Returns the profile corresponding to the given browser context.
    static Profile* FromBrowserContext(content::BrowserContext* browser_context);
---- a/chrome/browser/profiles/profile_impl.h
-+++ b/chrome/browser/profiles/profile_impl.h
-@@ -194,7 +194,8 @@
-               Delegate* delegate,
-               CreateMode create_mode,
-               base::Time path_creation_time,
--              scoped_refptr<base::SequencedTaskRunner> io_task_runner);
-+              scoped_refptr<base::SequencedTaskRunner> io_task_runner,
-+              std::unique_ptr<alloy::site_records::NativeProfileConfiguration> configuration);
- 
- #if BUILDFLAG(IS_ANDROID)
-   // Takes the ownership of the pre-created PrefService and other objects if
-@@ -204,6 +205,7 @@
- 
-   // Creates |prefs| from scratch in normal startup.
-   void LoadPrefsForNormalStartup(bool async_prefs);
-+  bool HasManagedEnvelope() const;
- 
-   // Does final initialization. Should be called after prefs were loaded.
-   void DoFinalInit(CreateMode create_mode);
-@@ -242,6 +244,9 @@
- 
-   policy::ConfigurationPolicyProvider* configuration_policy_provider();
- 
-+  // First member: must outlive native PrefService, policy and keyed-service
-+  // members. ProfileImpl may clear userdata before those members are destroyed.
-+  std::unique_ptr<alloy::site_records::NativeProfileConfiguration> alloy_configuration_;
-   base::FilePath path_;
- 
-   base::Time path_creation_time_;
 --- a/chrome/browser/profiles/profile_impl.cc
 +++ b/chrome/browser/profiles/profile_impl.cc
 @@ -3,6 +3,9 @@
@@ -66,7 +56,7 @@
  
  #include "base/alloy/storage_policy.h"
  #include "brave/alloy/site_records/request_context_policy.h"
-@@ -383,6 +384,14 @@
+@@ -394,6 +397,14 @@ GetTestingCloudPolicyManagerFactory() {
  std::unique_ptr<Profile> Profile::CreateProfile(const base::FilePath& path,
                                                  Delegate* delegate,
                                                  CreateMode create_mode) {
@@ -81,7 +71,7 @@
    TRACE_EVENT1("browser,startup", "Profile::CreateProfile", "profile_path",
                 path.AsUTF8Unsafe());
  
-@@ -393,7 +402,7 @@
+@@ -404,7 +415,7 @@ std::unique_ptr<Profile> Profile::CreateProfile(const base::FilePath& path,
        base::ThreadPool::CreateSequencedTaskRunner(
            {base::TaskShutdownBehavior::BLOCK_SHUTDOWN, base::MayBlock()});
    base::Time creation_time = base::Time::Now();
@@ -89,8 +79,8 @@
 +  if (!base::alloy::IsNoDiskProcess() && !configuration) {
      switch (create_mode) {
      case CreateMode::kAsynchronous:
-       DCHECK(delegate);
-@@ -417,7 +426,7 @@
+       CHECK(delegate, base::NotFatalUntil::M162);
+@@ -428,7 +439,7 @@ std::unique_ptr<Profile> Profile::CreateProfile(const base::FilePath& path,
    }
  
    std::unique_ptr<Profile> profile = base::WrapUnique(new ProfileImpl(
@@ -99,7 +89,7 @@
    return profile;
  }
  
-@@ -499,15 +508,18 @@
+@@ -510,15 +521,18 @@ ProfileImpl::ProfileImpl(
      Delegate* delegate,
      CreateMode create_mode,
      base::Time path_creation_time,
@@ -120,7 +110,7 @@
      alloy::site_records::RequestContextPolicy::AttachStateless(
          *this, alloy::site_records::NetworkState::kKeep);
    }
-@@ -639,9 +651,12 @@
+@@ -651,9 +665,12 @@ void ProfileImpl::TakePrefsFromStartupData() {
  
  void ProfileImpl::LoadPrefsForNormalStartup(bool async_prefs) {
    key_ = std::make_unique<ProfileKey>(
@@ -136,7 +126,7 @@
    pref_registry_ = base::MakeRefCounted<user_prefs::PrefRegistrySyncable>();
  
    policy::ChromeBrowserPolicyConnector* connector =
-@@ -652,7 +667,7 @@
+@@ -664,7 +681,7 @@ void ProfileImpl::LoadPrefsForNormalStartup(bool async_prefs) {
        connector->GetSchemaRegistry());
  
    // If we are creating the profile synchronously, then we should load the
@@ -145,17 +135,17 @@
      // The primary profile is only a native lifecycle/bootstrap owner. Keep its
      // identity intact, but give it no persistent state or storage admission.
      // No disk pref store, cloud-policy cache or pref migration is constructed.
-@@ -663,7 +680,16 @@
+@@ -675,7 +692,16 @@ void ProfileImpl::LoadPrefsForNormalStartup(bool async_prefs) {
      ::RegisterProfilePrefs(false, g_browser_process->GetApplicationLocale(),
                             pref_registry_.get());
      sync_preferences::PrefServiceSyncableFactory factory;
+-    factory.set_user_prefs(base::MakeRefCounted<InMemoryPrefStore>());
 +    if (alloy_configuration_) {
 +      auto* family = supervised_user::FamilyLinkSettingsServiceFactory::GetForKey(key_.get());
 +      if (family) {
 +        family->Init(alloy::site_records::NativeProfilePrefsForNamespace(*alloy_configuration_, "alloy.family_link"));
 +      }
 +    }
--    factory.set_user_prefs(base::MakeRefCounted<InMemoryPrefStore>());
 +    factory.set_user_prefs(alloy_configuration_ ? alloy_configuration_->prefs()
 +                                              : base::MakeRefCounted<InMemoryPrefStore>());
 +    // Native encrypted input has already completed its one asynchronous read.
@@ -163,7 +153,7 @@
      factory.SetAccountPrefStore(base::MakeRefCounted<InMemoryPrefStore>());
      factory.set_command_line_prefs(
          base::MakeRefCounted<ChromeCommandLinePrefStore>(
-@@ -790,7 +808,7 @@
+@@ -802,7 +828,7 @@ void ProfileImpl::LoadPrefsForNormalStartup(bool async_prefs) {
  void ProfileImpl::DoFinalInit(CreateMode create_mode) {
    TRACE_EVENT0("browser", "ProfileImpl::DoFinalInit");
  
@@ -172,7 +162,7 @@
      PrefService* prefs = GetPrefs();
  
      // Do not override the existing pref in case a profile directory is copied,
-@@ -903,7 +921,7 @@
+@@ -915,7 +941,7 @@ void ProfileImpl::DoFinalInit(CreateMode create_mode) {
    // Listen for bookmark model load, to bootstrap the sync service.
    // Not necessary for profiles that don't have a BookmarkModel.
    // On CrOS sync service will be initialized after sign in.
@@ -181,7 +171,7 @@
                               ? nullptr
                               : BookmarkModelFactory::GetForBrowserContext(this);
    if (model) {
-@@ -930,7 +948,7 @@
+@@ -942,7 +968,7 @@ void ProfileImpl::DoFinalInit(CreateMode create_mode) {
  
    PushMessagingServiceImpl::InitializeForProfile(this);
  
@@ -190,7 +180,7 @@
      site_isolation::SiteIsolationPolicy::ApplyPersistedIsolatedOrigins(this);
    }
  
-@@ -967,7 +985,7 @@
+@@ -979,7 +1005,7 @@ void ProfileImpl::DoFinalInit(CreateMode create_mode) {
  
    NotifyProfileInitializationComplete();
  
@@ -199,7 +189,7 @@
      RecordPrefValuesAfterProfileInitialization();
    }
  
-@@ -976,7 +994,7 @@
+@@ -988,7 +1014,7 @@ void ProfileImpl::DoFinalInit(CreateMode create_mode) {
    HttpsFirstModeServiceFactory::GetForProfile(this);
  
    // The Privacy Metrics service should start alongside each profile session.
@@ -208,7 +198,7 @@
      PrivacyMetricsServiceFactory::GetForProfile(this);
  
      // The Privacy Sandbox service must be created with the profile to ensure
-@@ -997,7 +1015,7 @@
+@@ -1073,7 +1099,7 @@ void ProfileImpl::DoFinalInit(CreateMode create_mode) {
  
    // The announcement notification  service might not be available for some
    // irregular profiles, like the System Profile.
@@ -217,7 +207,7 @@
      if (AnnouncementNotificationService* announcement_notification =
              AnnouncementNotificationServiceFactory::GetForProfile(this)) {
        announcement_notification->MaybeShowNotification();
-@@ -1024,6 +1042,10 @@
+@@ -1100,6 +1126,10 @@ void ProfileImpl::set_last_selected_directory(const base::FilePath& path) {
    GetPrefs()->SetFilePath(prefs::kSelectFileLastDirectory, path);
  }
  
@@ -228,7 +218,7 @@
  ProfileImpl::~ProfileImpl() {
    if (auto* policy = alloy::site_records::RequestContextPolicy::Get(*this)) {
      policy->Revoke();
-@@ -1060,7 +1082,7 @@
+@@ -1136,7 +1166,7 @@ ProfileImpl::~ProfileImpl() {
      ProfileDestroyer::DestroyOTRProfileImmediately(otr_profile);
  
  #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
@@ -237,7 +227,7 @@
        !extensions::ChromeContentBrowserClientExtensionsPart::
            AreExtensionsDisabledForProfile(this)) {
      ExtensionPrefValueMap* pref_value_map =
-@@ -1113,7 +1135,7 @@
+@@ -1189,7 +1219,7 @@ std::string ProfileImpl::GetProfileUserName() const {
  
  std::unique_ptr<content::ZoomLevelDelegate>
  ProfileImpl::CreateZoomLevelDelegate(const base::FilePath& partition_path) {
@@ -246,7 +236,7 @@
      return std::make_unique<ChromeZoomLevelOTRDelegate>(
          zoom::ZoomEventManager::GetForBrowserContext(this)->GetWeakPtr());
    }
-@@ -1174,7 +1196,7 @@
+@@ -1251,7 +1281,7 @@ void ProfileImpl::DestroyOffTheRecordProfile(Profile* otr_profile) {
    otr_profiles_.erase(profile_id);
  #if BUILDFLAG(ENABLE_EXTENSIONS_CORE)
    // Extensions are only supported on primary OTR profile.
@@ -255,7 +245,7 @@
        profile_id == OTRProfileID::PrimaryID() &&
        !extensions::ChromeContentBrowserClientExtensionsPart::
            AreExtensionsDisabledForProfile(this)) {
-@@ -1223,7 +1245,7 @@
+@@ -1300,7 +1330,7 @@ ExtensionSpecialStoragePolicy* ProfileImpl::GetExtensionSpecialStoragePolicy() {
  
  void ProfileImpl::OnLocaleReady(CreateMode create_mode) {
    TRACE_EVENT0("browser", "ProfileImpl::OnLocaleReady");
@@ -264,7 +254,7 @@
      // There is no persisted user profile. Do not enter any regular-profile
      // pref/extension/sync migration before native runtime initialization.
      InitializeRuntime(create_mode);
-@@ -1302,9 +1324,13 @@
+@@ -1379,9 +1409,13 @@ void ProfileImpl::InitializeRuntime(CreateMode create_mode) {
    BrowserContextDependencyManager::GetInstance()->CreateBrowserContextServices(
        this);
  
@@ -279,7 +269,7 @@
      ChromeVersionService::OnProfileLoaded(prefs_.get(), IsNewProfile());
    }
    DoFinalInit(create_mode);
-@@ -1312,6 +1338,7 @@
+@@ -1389,6 +1423,7 @@ void ProfileImpl::InitializeRuntime(CreateMode create_mode) {
  
  void ProfileImpl::OnPrefsLoaded(CreateMode create_mode, bool success) {
    TRACE_EVENT0("browser", "ProfileImpl::OnPrefsLoaded");
@@ -287,7 +277,7 @@
    if (!success) {
      if (delegate_)
        delegate_->OnProfileCreationFinished(this, create_mode, false, false);
-@@ -1348,7 +1375,7 @@
+@@ -1425,7 +1460,7 @@ void ProfileImpl::OnPrefsLoaded(CreateMode create_mode, bool success) {
    // SessionService depends on Profile::GetPrefs() and therefore shouldn't be
    // forced initialized before prefs are loaded. Starting this Timer before
    // that point resulted in a racy use-before-initialized in the past.
@@ -296,7 +286,7 @@
      create_session_service_timer_.Start(
          FROM_HERE, kCreateSessionServiceDelay, this,
          &ProfileImpl::EnsureSessionServiceCreated);
-@@ -1363,7 +1390,7 @@
+@@ -1440,7 +1475,7 @@ bool ProfileImpl::WasCreatedByVersionOrLater(const std::string& version) {
  }
  
  bool ProfileImpl::ShouldRestoreOldSessionCookies() {
@@ -305,7 +295,7 @@
      return false;
    }
  #if BUILDFLAG(IS_ANDROID)
-@@ -1379,11 +1406,11 @@
+@@ -1456,11 +1491,11 @@ bool ProfileImpl::ShouldRestoreOldSessionCookies() {
  }
  
  bool ProfileImpl::ShouldPersistSessionCookies() const {
@@ -319,7 +309,7 @@
      return false;
    }
  #if BUILDFLAG(IS_ANDROID)
-@@ -1417,7 +1444,7 @@
+@@ -1495,7 +1530,7 @@ const PrefService* ProfileImpl::GetPrefs() const {
  }
  
  ChromeZoomLevelPrefs* ProfileImpl::GetZoomLevelPrefs() {
@@ -328,7 +318,7 @@
      return nullptr;
    }
    return static_cast<ChromeZoomLevelPrefs*>(
-@@ -1427,7 +1454,7 @@
+@@ -1505,7 +1540,7 @@ ChromeZoomLevelPrefs* ProfileImpl::GetZoomLevelPrefs() {
  // TODO(crbug.com/40526371): Remove this function.
  PrefService* ProfileImpl::GetReadOnlyOffTheRecordPrefs() {
    if (!dummy_otr_prefs_) {
@@ -337,7 +327,7 @@
        dummy_otr_prefs_ = prefs_->CreateIndependentPrefService(
            profile_policy_connector_->policy_service(),
            g_browser_process->browser_policy_connector(),
-@@ -1642,7 +1669,7 @@
+@@ -1720,7 +1755,7 @@ void ProfileImpl::StopCreateSessionServiceTimer() {
  }
  
  void ProfileImpl::EnsureSessionServiceCreated() {
@@ -346,6 +336,36 @@
      return;
    }
    SessionServiceFactory::GetForProfile(this);
+--- a/chrome/browser/profiles/profile_impl.h
++++ b/chrome/browser/profiles/profile_impl.h
+@@ -194,7 +194,8 @@ class ProfileImpl : public Profile {
+               Delegate* delegate,
+               CreateMode create_mode,
+               base::Time path_creation_time,
+-              scoped_refptr<base::SequencedTaskRunner> io_task_runner);
++              scoped_refptr<base::SequencedTaskRunner> io_task_runner,
++              std::unique_ptr<alloy::site_records::NativeProfileConfiguration> configuration);
+ 
+ #if BUILDFLAG(IS_ANDROID)
+   // Takes the ownership of the pre-created PrefService and other objects if
+@@ -204,6 +205,7 @@ class ProfileImpl : public Profile {
+ 
+   // Creates |prefs| from scratch in normal startup.
+   void LoadPrefsForNormalStartup(bool async_prefs);
++  bool HasManagedEnvelope() const;
+ 
+   // Does final initialization. Should be called after prefs were loaded.
+   void DoFinalInit(CreateMode create_mode);
+@@ -242,6 +244,9 @@ class ProfileImpl : public Profile {
+ 
+   policy::ConfigurationPolicyProvider* configuration_policy_provider();
+ 
++  // First member: must outlive native PrefService, policy and keyed-service
++  // members. ProfileImpl may clear userdata before those members are destroyed.
++  std::unique_ptr<alloy::site_records::NativeProfileConfiguration> alloy_configuration_;
+   base::FilePath path_;
+ 
+   base::Time path_creation_time_;
 --- a/chrome/browser/profiles/profile_manager.cc
 +++ b/chrome/browser/profiles/profile_manager.cc
 @@ -3,6 +3,7 @@
@@ -356,7 +376,7 @@
  #include "base/alloy/storage_policy.h"
  
  #include <stdint.h>
-@@ -1189,7 +1190,7 @@
+@@ -1192,7 +1193,7 @@ void ProfileManager::AutoloadProfiles() {
  }
  
  void ProfileManager::InitProfileUserPrefs(Profile* profile) {
@@ -375,7 +395,7 @@
  
  #include <sstream>
  
-@@ -23,7 +24,8 @@
+@@ -23,7 +24,8 @@ StoragePartitionConfig& StoragePartitionConfig::operator=(
  // static
  StoragePartitionConfig StoragePartitionConfig::CreateDefault(
      BrowserContext* browser_context) {
@@ -385,7 +405,7 @@
  }
  
  // static
-@@ -37,7 +39,8 @@
+@@ -37,7 +39,8 @@ StoragePartitionConfig StoragePartitionConfig::Create(
    // a default partition by calling CreateDefault().
    CHECK(!partition_domain.empty());
    return StoragePartitionConfig(partition_domain, partition_name,
@@ -395,23 +415,3 @@
  }
  
  StoragePartitionConfig::StoragePartitionConfig(
---- a/chrome/browser/profiles/BUILD.gn
-+++ b/chrome/browser/profiles/BUILD.gn
-@@ -63,6 +63,9 @@
-   ]
- 
-   deps = [
-+    "//brave/alloy/site_records:native_profile_configuration",
-+    "//chrome/browser/supervised_user",
-+    "//components/supervised_user/core/browser",
-     "//chrome/browser/policy",
-     ":profile",
-     ":profile_downloader",
-@@ -484,6 +485,7 @@
-   ]
- 
-   deps = [
-+    "//brave/alloy/site_records:native_profile_configuration",
-     ":profile",
-     ":profile_manager",
-     ":profile_util",

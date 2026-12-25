@@ -22,6 +22,7 @@ class TabMetrics;
 class CaptchaMetrics;
 class DefaultBrowserMonitor;
 class DohMetrics;
+class ImageMetadataStripperMetrics;
 class MediaSessionMetricsImpl;
 class UptimeMonitorImpl;
 
@@ -47,6 +48,7 @@ class ProcessMiscMetrics {
   UptimeMonitorImpl* uptime_monitor();
   MediaSessionMetricsImpl* media_session_metrics();
   CaptchaMetrics* captcha_metrics();
+  ImageMetadataStripperMetrics* image_metadata_stripper_metrics();
 
  private:
   Web3Metrics web3_metrics_;

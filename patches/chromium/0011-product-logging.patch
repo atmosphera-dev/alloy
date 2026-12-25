@@ -1,7 +1,7 @@
 diff --git a/base/BUILD.gn b/base/BUILD.gn
 --- a/base/BUILD.gn
 +++ b/base/BUILD.gn
-@@ -1188,6 +1188,7 @@
+@@ -1193,6 +1193,7 @@ component("base") {
      ":sanitizer_buildflags",
      ":synchronization_buildflags",
      ":tracing_buildflags",
@@ -12,16 +12,16 @@ diff --git a/base/BUILD.gn b/base/BUILD.gn
 diff --git a/base/logging.cc b/base/logging.cc
 --- a/base/logging.cc
 +++ b/base/logging.cc
-@@ -3,6 +3,8 @@
- // found in the LICENSE file.
+@@ -4,6 +4,8 @@
  
  #include "base/logging.h"
-+
-+#include "base/alloy/buildflags.h"
  
++#include "base/alloy/buildflags.h"
++
  #include <limits.h>
  #include <stdint.h>
-@@ -118,7 +120,8 @@
+ 
+@@ -118,7 +120,8 @@ namespace logging {
  
  namespace {
  
@@ -31,7 +31,7 @@ diff --git a/base/logging.cc b/base/logging.cc
  
  // NOTE: Once |g_vlog_info| has been initialized, it might be in use
  // by another thread. Never delete the old VLogInfo, just create a second
-@@ -203,7 +206,8 @@
+@@ -203,7 +206,8 @@ const char* log_severity_name(int severity) {
  
  // Specifies the process' logging sink(s), represented as a combination of
  // LoggingDestination values joined by bitwise OR.
@@ -41,7 +41,7 @@ diff --git a/base/logging.cc b/base/logging.cc
  
  #if BUILDFLAG(IS_CHROMEOS)
  // Specifies the format of log header for chrome os.
-@@ -219,7 +223,7 @@
+@@ -219,7 +223,7 @@ base::ScopedFxLogger& GetScopedFxLogger() {
  #endif
  
  // For LOGGING_ERROR and above, always print to stderr.
@@ -50,7 +50,7 @@ diff --git a/base/logging.cc b/base/logging.cc
  
  // Which log file to use? This is initialized by InitLogging or
  // will be lazily initialized to the default value when it is
-@@ -271,7 +275,7 @@
+@@ -271,7 +275,7 @@ uint64_t TickCount() {
  #endif
  }
  
@@ -59,7 +59,7 @@ diff --git a/base/logging.cc b/base/logging.cc
  #if BUILDFLAG(IS_WIN)
    DeleteFile(log_name.c_str());
  #elif BUILDFLAG(IS_POSIX) || BUILDFLAG(IS_FUCHSIA)
-@@ -281,7 +285,7 @@
+@@ -281,7 +285,7 @@ void DeleteFilePath(const PathString& log_name) {
  #endif
  }
  
@@ -68,7 +68,7 @@ diff --git a/base/logging.cc b/base/logging.cc
  #if BUILDFLAG(IS_WIN)
    // On Windows we use the same path as the exe.
    wchar_t module_name[MAX_PATH];
-@@ -326,6 +330,9 @@
+@@ -326,6 +330,9 @@ base::Lock& GetLoggingLock() {
  // and can be used for writing. Returns false if the file could not be
  // initialized. |g_log_file| will be nullptr in this case.
  bool InitializeLogFileHandle() {
@@ -78,7 +78,7 @@ diff --git a/base/logging.cc b/base/logging.cc
    if (g_log_file) {
      return true;
    }
-@@ -387,6 +394,7 @@
+@@ -387,6 +394,7 @@ bool InitializeLogFileHandle() {
  #endif
  
    return true;
@@ -86,7 +86,7 @@ diff --git a/base/logging.cc b/base/logging.cc
  }
  
  void CloseFile(FileHandle log) {
-@@ -491,6 +499,7 @@
+@@ -491,6 +499,7 @@ std::string BuildCrashString(const char* file,
  }
  
  // Invokes macro to record trace event when a log message is emitted.
@@ -94,7 +94,7 @@ diff --git a/base/logging.cc b/base/logging.cc
  void TraceLogMessage(const char* file, int line, const std::string& message) {
    TRACE_EVENT_INSTANT("log", "LogMessage", [&](perfetto::EventContext ctx) {
      perfetto::protos::pbzero::LogMessage* log = ctx.event()->set_log_message();
-@@ -501,6 +510,7 @@
+@@ -501,6 +510,7 @@ void TraceLogMessage(const char* file, int line, const std::string& message) {
          base::trace_event::InternedLogMessage::Get(&ctx, message));
    });
  }
@@ -102,19 +102,20 @@ diff --git a/base/logging.cc b/base/logging.cc
  
  }  // namespace
  
-@@ -517,6 +527,11 @@
+@@ -517,6 +527,12 @@ BASE_EXPORT logging::LogSeverity LOGGING_DCHECK = LOGGING_ERROR;
  std::ostream* g_swallow_stream;
  
  bool BaseInitLoggingImpl(const LoggingSettings& settings) {
 +#if !BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
 +  // All initializers, including CEF settings and repeated init, share this sink.
 +  internal::init_rust_logging();
++  internal::update_rust_log_level(g_min_log_level);
 +  return true;
 +#else
  #if BUILDFLAG(IS_CHROMEOS)
    g_log_format = settings.log_format;
  #endif
-@@ -572,10 +587,16 @@
+@@ -573,11 +589,17 @@ bool BaseInitLoggingImpl(const LoggingSettings& settings) {
    }
  
    return InitializeLogFileHandle();
@@ -127,11 +128,12 @@ diff --git a/base/logging.cc b/base/logging.cc
 +  return;
 +#else
    g_min_log_level = std::min(LOGGING_FATAL, level);
+   internal::update_rust_log_level(g_min_log_level);
 +#endif
  }
  
  int GetMinLogLevel() {
-@@ -583,6 +604,9 @@
+@@ -585,6 +607,9 @@ int GetMinLogLevel() {
  }
  
  bool ShouldCreateLogMessage(int severity) {
@@ -141,7 +143,7 @@ diff --git a/base/logging.cc b/base/logging.cc
    if (severity < g_min_log_level) {
      return false;
    }
-@@ -590,6 +614,7 @@
+@@ -592,6 +617,7 @@ bool ShouldCreateLogMessage(int severity) {
    // Return true here unless we know ~LogMessage won't do anything.
    return g_logging_destination != LOG_NONE || g_log_message_handler ||
           severity >= kAlwaysPrintErrorLevel;
@@ -149,7 +151,7 @@ diff --git a/base/logging.cc b/base/logging.cc
  }
  
  // Returns true when LOG_TO_STDERR flag is set, or |severity| is high.
-@@ -597,6 +622,9 @@
+@@ -599,6 +625,9 @@ bool ShouldCreateLogMessage(int severity) {
  // set, or only LOG_TO_FILE is set, since that is useful for local development
  // and debugging.
  bool ShouldLogToStderr(int severity) {
@@ -159,7 +161,7 @@ diff --git a/base/logging.cc b/base/logging.cc
    if (g_logging_destination & LOG_TO_STDERR) {
      return true;
    }
-@@ -611,6 +639,7 @@
+@@ -613,6 +642,7 @@ bool ShouldLogToStderr(int severity) {
    }
    return false;
  #endif
@@ -167,7 +169,7 @@ diff --git a/base/logging.cc b/base/logging.cc
  }
  
  int GetVlogVerbosity() {
-@@ -618,6 +647,9 @@
+@@ -620,6 +650,9 @@ int GetVlogVerbosity() {
  }
  
  int GetVlogLevelHelper(const char* file, size_t N) {
@@ -177,7 +179,7 @@ diff --git a/base/logging.cc b/base/logging.cc
    DCHECK_GT(N, 0U);
  
    // Note: |g_vlog_info| may change on a different thread during startup
-@@ -625,6 +657,7 @@
+@@ -627,6 +660,7 @@ int GetVlogLevelHelper(const char* file, size_t N) {
    VlogInfo* vlog_info = GetVlogInfo();
    return vlog_info ? vlog_info->GetVlogLevel(std::string_view(file, N - 1))
                     : GetVlogVerbosity();
@@ -185,7 +187,7 @@ diff --git a/base/logging.cc b/base/logging.cc
  }
  
  void SetLogItems(bool enable_process_id,
-@@ -726,6 +759,12 @@
+@@ -728,6 +762,12 @@ LogMessage::~LogMessage() {
  }
  
  void LogMessage::Flush() {
@@ -198,7 +200,7 @@ diff --git a/base/logging.cc b/base/logging.cc
    // Don't let actions from this method affect the system error after returning.
    base::ScopedClearLastError scoped_clear_last_error;
  
-@@ -762,7 +801,9 @@
+@@ -764,7 +804,9 @@ void LogMessage::Flush() {
  #endif
    stream_ << std::endl;
    std::string str_newline(stream_.str());
@@ -208,7 +210,7 @@ diff --git a/base/logging.cc b/base/logging.cc
  
    // FATAL messages should always run the assert handler and crash, even if a
    // message handler marks them as otherwise handled.
-@@ -1242,6 +1283,11 @@
+@@ -1244,6 +1286,11 @@ void ScopedLoggingSettings::SetLogFormat(LogFormat log_format) const {
  #endif  // BUILDFLAG(IS_CHROMEOS)
  
  void RawLog(int level, const char* message) {
@@ -223,7 +225,7 @@ diff --git a/base/logging.cc b/base/logging.cc
 diff --git a/chrome/common/features.gni b/chrome/common/features.gni
 --- a/chrome/common/features.gni
 +++ b/chrome/common/features.gni
-@@ -19,6 +19,7 @@
+@@ -19,6 +19,7 @@ import("//media/media_options.gni")
  import("//net/features.gni")
  import("//pdf/features.gni")
  import("//printing/buildflags/buildflags.gni")
@@ -231,7 +233,7 @@ diff --git a/chrome/common/features.gni b/chrome/common/features.gni
  import("//services/screen_ai/buildflags/features.gni")
  import("//services/webnn/public/webnn_features.gni")
  import("//ui/base/ui_features.gni")
-@@ -34,7 +35,8 @@
+@@ -34,7 +35,8 @@ assert(use_blink, "Chromium without blink shouldn't use anything in //chrome")
  declare_args() {
    # Enables the build to have logging enabled by default.
    # This is intended for use only in developer builds.
@@ -252,7 +254,7 @@ diff --git a/chrome/common/logging_chrome.cc b/chrome/common/logging_chrome.cc
  #include "base/compiler_specific.h"
  #include "base/debug/debugger.h"
  #include "base/debug/dump_without_crashing.h"
-@@ -149,6 +150,9 @@
+@@ -149,6 +150,9 @@ LoggingDestination LoggingDestFromCommandLine(
      const base::CommandLine& command_line,
      bool& filename_is_handle) {
    filename_is_handle = false;
@@ -262,7 +264,7 @@ diff --git a/chrome/common/logging_chrome.cc b/chrome/common/logging_chrome.cc
  #if defined(NDEBUG)
    // In Release builds, log only to the log file.
    const LoggingDestination kDefaultLoggingMode = LOG_TO_FILE;
-@@ -207,6 +211,7 @@
+@@ -207,6 +211,7 @@ LoggingDestination LoggingDestFromCommandLine(
  #endif
    }
    return kDefaultLoggingMode;
@@ -281,7 +283,7 @@ diff --git a/third_party/leveldatabase/env_chromium.cc b/third_party/leveldataba
  #include "base/check_op.h"
  #include "base/compiler_specific.h"
  #include "base/containers/span.h"
-@@ -942,6 +943,11 @@
+@@ -942,6 +943,11 @@ Status ChromiumEnv::GetTestDirectory(std::string* path) {
  Status ChromiumEnv::NewLogger(const std::string& fname,
                                leveldb::Logger** result) {
    *result = nullptr;
@@ -293,7 +295,7 @@ diff --git a/third_party/leveldatabase/env_chromium.cc b/third_party/leveldataba
    FilePath path = FilePath::FromUTF8Unsafe(fname);
    ASSIGN_OR_RETURN(base::File open_result,
                     filesystem_->OpenFile(path, base::File::FLAG_CREATE_ALWAYS |
-@@ -949,6 +955,7 @@
+@@ -949,6 +955,7 @@ Status ChromiumEnv::NewLogger(const std::string& fname,
                     MakeIOError, fname, "Unable to create log file", kNewLogger);
    *result = new leveldb::ChromiumLogger(std::move(open_result));
    return Status::OK();

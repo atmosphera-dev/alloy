@@ -20,8 +20,10 @@
 #include "chrome/browser/history/history_service_factory.h"
 #include "chrome/browser/metrics/profile_metrics_service_factory.h"
 #include "chrome/browser/origin_trials/origin_trials_factory.h"
+#include "chrome/browser/extensions/api/tabs/windows_event_router.h"
 #include "chrome/browser/extensions/chrome_extension_system.h"
 #include "chrome/browser/extensions/chrome_extension_system_factory.h"
+#include "chrome/browser/extensions/data_deleter.h"
 #include "chrome/browser/permissions/permission_actions_history_factory.h"
 #include "chrome/browser/permissions/permission_decision_auto_blocker_factory.h"
 #include "chrome/browser/permissions/permission_manager_factory.h"
@@ -67,6 +69,8 @@
 #include "content/public/test/web_contents_tester.h"
 #include "content/public/test/navigation_simulator.h"
 #include "device/bluetooth/test/mock_bluetooth_device.h"
+#include "extensions/browser/browser_context_lifetime_observer.h"
+#include "extensions/browser/browser_context_lifetime_tracker.h"
 #include "extensions/browser/extension_registry.h"
 #include "extensions/browser/api/storage/settings_namespace.h"
 #include "extensions/browser/api/storage/storage_frontend.h"
@@ -77,6 +81,7 @@
 #include "extensions/browser/load_error_reporter.h"
 #include "extensions/browser/state_store.h"
 #include "extensions/browser/unpacked_installer.h"
+#include "extensions/common/extension_builder.h"
 #include "net/test/cert_test_util.h"
 #include "net/test/test_data_directory.h"
 #include "services/device/public/cpp/test/fake_hid_manager.h"
@@ -306,6 +311,49 @@ TEST_F(DocumentNativeGrantsTest,
       UsbChooserContextFactory::GetForFrame(first())->HasDevicePermission(
           site, *device));
   EXPECT_FALSE(peer->HasDevicePermission(site, *device));
+}
+
+class RelatedContextProbe : public extensions::BrowserContextLifetimeObserver {
+ public:
+  void OnRelatedOffTheRecordBrowserContextCreated(
+      content::BrowserContext&) override {
+    ++related;
+  }
+  int related = 0;
+};
+
+// Extension services follow a context's off-the-record sibling. A context
+// without disk is its own extension context, so its parent has none for it.
+TEST_F(DocumentNativeGrantsTest, ExtensionLifetimeNeverFollowsTheParent) {
+  auto* tracker =
+      extensions::ExtensionsBrowserClient::Get()->GetBrowserContextLifetimeTracker();
+  ASSERT_TRUE(tracker);
+  RelatedContextProbe parent_probe, child_probe;
+  tracker->StartObserving(*profile(), parent_probe);
+  tracker->StartObserving(*child_, child_probe);
+  ASSERT_TRUE(profile()->GetPrimaryOTRProfile(/*create_if_needed=*/true));
+  EXPECT_EQ(1, parent_probe.related);
+  EXPECT_EQ(0, child_probe.related);
+  tracker->StopObserving(child_probe);
+  tracker->StartObserving(*child_, child_probe);
+  EXPECT_EQ(0, child_probe.related);
+  tracker->StopObserving(child_probe);
+  tracker->StopObserving(parent_probe);
+}
+
+// Extension code that expects an original profile must accept such a context:
+// each of these ends the process when it does not.
+TEST_F(DocumentNativeGrantsTest, ExtensionServicesAcceptTheirOwnContext) {
+  ASSERT_TRUE(child_->IsOffTheRecord());
+  ASSERT_EQ(child_, extensions::ExtensionsBrowserClient::Get()->GetOriginalContext(
+                        child_));
+  extensions::WindowsEventRouter windows(child_);
+  extensions::ExtensionsBrowserClient::Get()->SignalContentScriptsLoaded(child_);
+  const auto extension = extensions::ExtensionBuilder("uninstalled").Build();
+  base::test::TestFuture<void> deleted;
+  extensions::DataDeleter::StartDeleting(child_, extension.get(),
+                                         deleted.GetCallback());
+  EXPECT_TRUE(deleted.Wait());
 }
 
 TEST_F(DocumentNativeGrantsTest, HidFakeManagerGrantRevocationAndRetirement) {

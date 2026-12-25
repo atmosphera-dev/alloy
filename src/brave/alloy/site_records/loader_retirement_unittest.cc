@@ -31,6 +31,7 @@ class HeldLoaderAuth final : public network::TestURLLoaderNetworkObserver {
       int32_t,
       const GURL&,
       bool,
+      bool,
       const net::AuthChallengeInfo&,
       const scoped_refptr<net::HttpResponseHeaders>&,
       mojo::PendingRemote<network::mojom::AuthChallengeResponder> responder)
@@ -384,7 +385,7 @@ TEST_F(LoaderRetirementTest, CachedPreflightGrantRetiresSelectively) {
     return cache.CheckIfRequestCanSkipPreflight(
         Origin(owner), url, Isolation(owner).network_isolation_key(),
         network::mojom::CredentialsMode::kOmit, "PUT", headers, false,
-        net::NetLogWithSource(), true, false);
+        net::NetLogWithSource(), true);
   };
   ASSERT_TRUE(allowed("alpha.test"));
   ASSERT_TRUE(allowed("beta.test"));

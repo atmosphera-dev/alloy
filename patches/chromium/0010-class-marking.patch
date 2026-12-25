@@ -1,16 +1,16 @@
 diff --git a/net/BUILD.gn b/net/BUILD.gn
-index 63c1615..dde925a 100644
+index d2d786e..e74883f 100644
 --- a/net/BUILD.gn
 +++ b/net/BUILD.gn
-@@ -9,6 +9,7 @@ import("//build/config/cronet/config.gni")
- import("//build/config/features.gni")
+@@ -10,6 +10,7 @@ import("//build/config/features.gni")
+ import("//build/rust/rust_static_library.gni")
  import("//crypto/features.gni")
  import("//net/features.gni")
 +import("//services/network/alloy.gni")
  import("//testing/libfuzzer/fuzzer_test.gni")
  import("//testing/test.gni")
  import("//third_party/icu/config.gni")
-@@ -72,6 +73,7 @@ use_external_gssapi = use_kerberos && !is_android && !is_win
+@@ -73,6 +74,7 @@ use_external_gssapi = use_kerberos && !is_android && !is_win
  buildflag_header("buildflags") {
    header = "net_buildflags.h"
    flags = [
@@ -18,7 +18,7 @@ index 63c1615..dde925a 100644
      "DISABLE_FILE_SUPPORT=$disable_file_support",
      "ENABLE_MDNS=$enable_mdns",
      "ENABLE_REPORTING=$enable_reporting",
-@@ -174,6 +176,8 @@ source_set("chrome_root_store_data") {
+@@ -192,6 +194,8 @@ rust_static_library("http_chunked_decoder_rust") {
  
  component("net") {
    sources = [
@@ -187,10 +187,10 @@ index e4b5631..f39cefb 100644
      uint32_t attempt_number = attempts_.size();
  
 diff --git a/net/dns/host_resolver_dns_task.cc b/net/dns/host_resolver_dns_task.cc
-index 929a03b..67f806c 100644
+index 060134a..93df2b1 100644
 --- a/net/dns/host_resolver_dns_task.cc
 +++ b/net/dns/host_resolver_dns_task.cc
-@@ -807,7 +807,8 @@ void HostResolverDnsTask::SortTransactionAndHandleResults(
+@@ -814,7 +814,8 @@ void HostResolverDnsTask::SortTransactionAndHandleResults(
          base::BindOnce(&HostResolverDnsTask::OnTransactionSorted,
                         weak_ptr_factory_.GetWeakPtr(),
                         std::move(transaction_info_ptr),
@@ -200,7 +200,7 @@ index 929a03b..67f806c 100644
    } else {
      HandleTransactionResults(std::move(transaction_info),
                               std::move(transaction_results));
-@@ -969,7 +970,8 @@ void HostResolverDnsTask::OnTransactionsFinished(
+@@ -976,7 +977,8 @@ void HostResolverDnsTask::OnTransactionsFinished(
            base::BindOnce(&HostResolverDnsTask::OnSortComplete,
                           weak_ptr_factory_.GetWeakPtr(),
                           tick_clock_->NowTicks(), std::move(saved_results_),
@@ -211,7 +211,7 @@ index 929a03b..67f806c 100644
      }
    }
 diff --git a/net/dns/host_resolver_dns_task_unittest.cc b/net/dns/host_resolver_dns_task_unittest.cc
-index af701ed..7989d5f 100644
+index 6b885cb..a12b81c 100644
 --- a/net/dns/host_resolver_dns_task_unittest.cc
 +++ b/net/dns/host_resolver_dns_task_unittest.cc
 @@ -519,7 +519,8 @@ class DelayingAddressSorter : public AddressSorter {
@@ -237,7 +237,7 @@ index b7cd33d..6c3f66c 100644
    friend class HostResolverManagerDnsTest;
    class LoopbackProbeJob;
 diff --git a/net/dns/host_resolver_service_endpoint_request_unittest.cc b/net/dns/host_resolver_service_endpoint_request_unittest.cc
-index f61ecfa..efec473 100644
+index 4e6c98d..b8a0f6a 100644
 --- a/net/dns/host_resolver_service_endpoint_request_unittest.cc
 +++ b/net/dns/host_resolver_service_endpoint_request_unittest.cc
 @@ -76,7 +76,8 @@ class FakeAddressSorter : public AddressSorter {
@@ -277,10 +277,10 @@ index 7851243..3a49b51 100644
  
  HttpStreamPool::TcpBasedAttempt::~TcpBasedAttempt() {
 diff --git a/net/quic/dedicated_web_transport_http3_client.cc b/net/quic/dedicated_web_transport_http3_client.cc
-index 528f2de..fd2f54d 100644
+index fdaff2a..2cdc0e2 100644
 --- a/net/quic/dedicated_web_transport_http3_client.cc
 +++ b/net/quic/dedicated_web_transport_http3_client.cc
-@@ -27,6 +27,7 @@
+@@ -31,6 +31,7 @@
  #include "net/quic/crypto/proof_verifier_chromium.h"
  #include "net/quic/quic_chromium_alarm_factory.h"
  #include "net/quic/web_transport_send_stats_tracker.h"
@@ -288,7 +288,7 @@ index 528f2de..fd2f54d 100644
  #include "net/spdy/spdy_http_utils.h"
  #include "net/third_party/quiche/src/quiche/quic/core/http/web_transport_http3.h"
  #include "net/third_party/quiche/src/quiche/quic/core/quic_connection.h"
-@@ -747,9 +748,12 @@ int DedicatedWebTransportHttp3Client::DoConnect() {
+@@ -814,9 +815,12 @@ int DedicatedWebTransportHttp3Client::DoConnect() {
                  ->client_socket_factory->CreateDatagramClientSocket(
                      DatagramSocket::DEFAULT_BIND, target_network_,
                      net_log_.net_log(), net_log_.source());
@@ -318,12 +318,12 @@ index 6ce55e4..34dc1b4 100644
    const NetworkAnonymizationKey& network_anonymization_key() const {
      return network_anonymization_key_;
 diff --git a/net/quic/quic_session_pool.cc b/net/quic/quic_session_pool.cc
-index 10ffcdb..0770e7f 100644
+index aebd60c..5e447e5 100644
 --- a/net/quic/quic_session_pool.cc
 +++ b/net/quic/quic_session_pool.cc
-@@ -1213,6 +1213,9 @@ void QuicSessionPool::ConnectAndConfigureSocket(CompletionOnceCallback callback,
-                                                 handles::NetworkHandle network,
-                                                 const SocketTag& socket_tag) {
+@@ -1227,6 +1227,9 @@ void QuicSessionPool::ConnectAndConfigureSocket(
+     handles::NetworkHandle network,
+     const SocketTag& socket_tag) {
    socket->UseNonBlockingIO();
 +#if BUILDFLAG(ALLOY_ENABLE_CLASS_MARKING)
 +  socket->ApplySocketTag(socket_tag);
@@ -331,7 +331,7 @@ index 10ffcdb..0770e7f 100644
  
    int rv;
    auto split_callback = base::SplitOnceCallback(std::move(callback));
-@@ -1350,6 +1353,9 @@ int QuicSessionPool::ConfigureSocket(DatagramClientSocket* socket,
+@@ -1386,6 +1389,9 @@ int QuicSessionPool::ConfigureSocket(DatagramClientSocket* socket,
                                       handles::NetworkHandle network,
                                       const SocketTag& socket_tag) {
    socket->UseNonBlockingIO();
@@ -587,7 +587,7 @@ index 528248e..cbf041f 100644
    // Adopts the provided socket, which must not be a connected socket.
    explicit TCPServerSocket(std::unique_ptr<TCPSocket> socket);
 diff --git a/net/socket/tcp_socket_posix.cc b/net/socket/tcp_socket_posix.cc
-index e8837a9..0128d3a 100644
+index 298393b..3ef7ffd 100644
 --- a/net/socket/tcp_socket_posix.cc
 +++ b/net/socket/tcp_socket_posix.cc
 @@ -192,10 +192,17 @@ int TCPSocketPosix::Open(AddressFamily family) {
@@ -650,7 +650,7 @@ index e8837a9..0128d3a 100644
    return rv;
  }
  
-@@ -570,7 +591,7 @@ void TCPSocketPosix::Close() {
+@@ -569,7 +590,7 @@ void TCPSocketPosix::Close() {
    }
  #endif  // BUILDFLAG(IS_MAC)
    socket_.reset();
@@ -659,7 +659,7 @@ index e8837a9..0128d3a 100644
  }
  
  bool TCPSocketPosix::IsValid() const {
-@@ -614,7 +635,16 @@ void TCPSocketPosix::ApplySocketTag(const SocketTag& tag) {
+@@ -613,7 +634,16 @@ void TCPSocketPosix::ApplySocketTag(const SocketTag& tag) {
    if (IsValid() && tag != tag_) {
      tag.Apply(socket_->socket_fd());
    }
@@ -677,7 +677,7 @@ index e8837a9..0128d3a 100644
  }
  
  void TCPSocketPosix::AcceptCompleted(
-@@ -658,6 +688,7 @@ int TCPSocketPosix::BuildTcpSocketPosix(
+@@ -657,6 +687,7 @@ int TCPSocketPosix::BuildTcpSocketPosix(
    *tcp_socket =
        TCPSocketPosix::Create(nullptr, net_log_.net_log(), net_log_.source());
    (*tcp_socket)->socket_ = std::move(accept_socket_);
@@ -685,7 +685,7 @@ index e8837a9..0128d3a 100644
    return OK;
  }
  
-@@ -671,7 +702,7 @@ int TCPSocketPosix::HandleConnectCompleted(int rv) {
+@@ -670,7 +701,7 @@ int TCPSocketPosix::HandleConnectCompleted(int rv) {
    if (rv != OK) {
      net_log_.EndEventWithIntParams(NetLogEventType::TCP_CONNECT_ATTEMPT,
                                     "os_error", errno);
@@ -769,10 +769,10 @@ index 19f223e..a456857 100644
                 int buf_len,
                 IPEndPoint* address,
 diff --git a/net/socket/udp_socket_posix.cc b/net/socket/udp_socket_posix.cc
-index b1f48b0..a613a8b 100644
+index cb0728e..ab446ff 100644
 --- a/net/socket/udp_socket_posix.cc
 +++ b/net/socket/udp_socket_posix.cc
-@@ -350,8 +350,13 @@ int UDPSocketPosix::ConfigureOpenedSocket() {
+@@ -347,8 +347,13 @@ int UDPSocketPosix::ConfigureOpenedSocket() {
      Close();
      return err;
    }
@@ -787,7 +787,7 @@ index b1f48b0..a613a8b 100644
  
    return OK;
  }
-@@ -443,7 +448,7 @@ void UDPSocketPosix::Close() {
+@@ -412,7 +417,7 @@ void UDPSocketPosix::Close() {
    socket_ = kInvalidSocket;
    addr_family_ = 0;
    is_connected_ = false;
@@ -796,7 +796,7 @@ index b1f48b0..a613a8b 100644
  }
  
  int UDPSocketPosix::GetPeerAddress(IPEndPoint* address) const {
-@@ -671,8 +676,9 @@ int UDPSocketPosix::Connect(const IPEndPoint& address) {
+@@ -640,8 +645,9 @@ int UDPSocketPosix::Connect(const IPEndPoint& address) {
    rv = InternalConnect(address);
    net_log_.EndEventWithNetErrorCode(NetLogEventType::UDP_CONNECT, rv);
    is_connected_ = (rv == OK);
@@ -808,7 +808,7 @@ index b1f48b0..a613a8b 100644
    return rv;
  }
  
-@@ -1751,6 +1757,11 @@ int UDPSocketPosix::SetTos(DiffServCodePoint dscp, EcnCodePoint ecn) {
+@@ -1720,6 +1726,11 @@ int UDPSocketPosix::SetTos(DiffServCodePoint dscp, EcnCodePoint ecn) {
    if (dscp == DSCP_NO_CHANGE && ecn == ECN_NO_CHANGE) {
      return OK;
    }
@@ -820,7 +820,7 @@ index b1f48b0..a613a8b 100644
    int dscp_and_ecn = (dscp << 2) | ecn;
    socklen_t size = sizeof(dscp_and_ecn);
    if (dscp == DSCP_NO_CHANGE || ecn == ECN_NO_CHANGE) {
-@@ -1802,7 +1813,14 @@ void UDPSocketPosix::ApplySocketTag(const SocketTag& tag) {
+@@ -1771,7 +1782,14 @@ void UDPSocketPosix::ApplySocketTag(const SocketTag& tag) {
    if (socket_ != kInvalidSocket && tag != tag_) {
      tag.Apply(socket_);
    }
@@ -837,7 +837,7 @@ index b1f48b0..a613a8b 100644
  
  int UDPSocketPosix::SetIOSNetworkServiceType(int ios_network_service_type) {
 diff --git a/services/network/BUILD.gn b/services/network/BUILD.gn
-index d92709a..39454f0 100644
+index 898bcef..91cc9cb 100644
 --- a/services/network/BUILD.gn
 +++ b/services/network/BUILD.gn
 @@ -24,12 +24,15 @@ buildflag_header("alloy_buildflags") {
@@ -859,10 +859,10 @@ index d92709a..39454f0 100644
  
  component("network_service") {
 diff --git a/services/network/p2p/socket_manager.cc b/services/network/p2p/socket_manager.cc
-index cc132d6..d607595 100644
+index 20f0a72..ab314b5 100644
 --- a/services/network/p2p/socket_manager.cc
 +++ b/services/network/p2p/socket_manager.cc
-@@ -337,6 +337,8 @@ void P2PSocketManager::GetDefaultLocalAddress(int family,
+@@ -351,6 +351,8 @@ void P2PSocketManager::GetDefaultLocalAddress(int family,
                          // network. Revisit this decision if a need arises.
                          net::handles::kInvalidNetworkHandle,
                          nullptr /* net_log */, net::NetLogSource());
@@ -872,10 +872,10 @@ index cc132d6..d607595 100644
    net::IPAddress ip_address;
    if (family == AF_INET) {
 diff --git a/services/network/p2p/socket_udp.cc b/services/network/p2p/socket_udp.cc
-index 8d22432..94c5474 100644
+index f38fa64..7a9c8b3 100644
 --- a/services/network/p2p/socket_udp.cc
 +++ b/services/network/p2p/socket_udp.cc
-@@ -254,6 +254,8 @@ void P2PSocketUdp::Init(
+@@ -257,6 +257,8 @@ void P2PSocketUdp::Init(
    DCHECK_LE(min_port, max_port);
  
    socket_ = socket_factory_.Run(net_log());
@@ -884,7 +884,7 @@ index 8d22432..94c5474 100644
  
    int result = -1;
    if (min_port == 0) {
-@@ -263,6 +265,8 @@ void P2PSocketUdp::Init(
+@@ -266,6 +268,8 @@ void P2PSocketUdp::Init(
        result = socket_->Listen(net::IPEndPoint(local_address.address(), port));
        if (result < 0 && port != max_port) {
          socket_ = socket_factory_.Run(net_log());
@@ -976,7 +976,7 @@ index 57d3c23..d3470a0 100644
  TCPServerSocket::TCPServerSocket(
      std::unique_ptr<net::ServerSocket> server_socket,
 diff --git a/services/network/udp_socket.cc b/services/network/udp_socket.cc
-index e79e87e..0d2ca66 100644
+index 6b795bc..081de95 100644
 --- a/services/network/udp_socket.cc
 +++ b/services/network/udp_socket.cc
 @@ -15,6 +15,7 @@
@@ -1002,7 +1002,7 @@ index e79e87e..0d2ca66 100644
  
    SocketWrapperImpl(const SocketWrapperImpl&) = delete;
    SocketWrapperImpl& operator=(const SocketWrapperImpl&) = delete;
-@@ -392,8 +397,9 @@ void UDPSocket::Close() {
+@@ -400,8 +405,9 @@ void UDPSocket::Close() {
  
  std::unique_ptr<UDPSocket::SocketWrapper> UDPSocket::CreateSocketWrapper()
      const {

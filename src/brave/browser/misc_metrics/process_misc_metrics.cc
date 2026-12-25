@@ -39,6 +39,7 @@ DefaultBrowserMonitor* ProcessMiscMetrics::default_browser_monitor() { return nu
 UptimeMonitorImpl* ProcessMiscMetrics::uptime_monitor() { return nullptr; }
 MediaSessionMetricsImpl* ProcessMiscMetrics::media_session_metrics() { return nullptr; }
 CaptchaMetrics* ProcessMiscMetrics::captcha_metrics() { return nullptr; }
+ImageMetadataStripperMetrics* ProcessMiscMetrics::image_metadata_stripper_metrics() { return nullptr; }
 void ProcessMiscMetrics::RegisterPrefs(PrefRegistrySimple* registry) {
 #if !BUILDFLAG(IS_ANDROID)
   MenuMetrics::RegisterPrefs(registry);

@@ -110,10 +110,33 @@ void ManagedConfigurationAPI::RevokeOrigin(const url::Origin& origin) {
   // Erase authority before destroying downloader/store; reentrant completions
   // cannot find the old binding and cannot acquire a replacement.
   auto removed = entries_.extract(origin);
+  // Copies held by observers of every origin must not outlive the record.
+  if (removed) NotifyAnyOriginObservers(origin);
+}
+
+bool ManagedConfigurationAPI::NotifyAnyOriginObservers(const url::Origin& origin) {
+  auto weak = weak_ptr_factory_.GetWeakPtr();
+  const url::Origin changed = origin;  // An observer may retire the caller's copy.
+  for (auto& observer : any_origin_observers_) {
+    observer.OnAnyManagedConfigurationChanged(changed);
+    if (!weak) return false;
+  }
+  return true;
 }
 
 void ManagedConfigurationAPI::GetOriginPolicyConfiguration(const url::Origin& origin,
     const std::vector<std::string>& keys,
+    base::OnceCallback<void(std::optional<base::DictValue>)> callback) {
+  Read(origin, keys, std::move(callback));
+}
+
+void ManagedConfigurationAPI::GetOriginPolicyConfiguration(const url::Origin& origin,
+    base::OnceCallback<void(std::optional<base::DictValue>)> callback) {
+  Read(origin, std::nullopt, std::move(callback));
+}
+
+void ManagedConfigurationAPI::Read(const url::Origin& origin,
+    std::optional<std::vector<std::string>> keys,
     base::OnceCallback<void(std::optional<base::DictValue>)> callback) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   auto found = entries_.find(origin);
@@ -122,14 +145,23 @@ void ManagedConfigurationAPI::GetOriginPolicyConfiguration(const url::Origin& or
     return;
   }
   const auto revision = found->second->revision;
-  found->second->store.AsyncCall(&ManagedConfigurationStore::Get).WithArgs(keys).Then(
-      base::BindOnce([](base::WeakPtr<ManagedConfigurationAPI> owner, url::Origin origin,
+  auto reply = base::BindOnce([](base::WeakPtr<ManagedConfigurationAPI> owner, url::Origin origin,
                         base::UnguessableToken revision,
                         base::OnceCallback<void(std::optional<base::DictValue>)> reply,
                         std::optional<base::DictValue> result) {
         if (!owner || !owner->Active(origin, revision)) result.reset();
         std::move(reply).Run(std::move(result));
-      }, weak_ptr_factory_.GetWeakPtr(), origin, revision, std::move(callback)));
+      }, weak_ptr_factory_.GetWeakPtr(), origin, revision, std::move(callback));
+  if (keys) found->second->store.AsyncCall(&ManagedConfigurationStore::Get)
+      .WithArgs(*std::move(keys)).Then(std::move(reply));
+  else found->second->store.AsyncCall(&ManagedConfigurationStore::GetAll).Then(std::move(reply));
+}
+
+void ManagedConfigurationAPI::AddObserver(AnyOriginObserver* observer) {
+  any_origin_observers_.AddObserver(observer);
+}
+void ManagedConfigurationAPI::RemoveObserver(AnyOriginObserver* observer) {
+  any_origin_observers_.RemoveObserver(observer);
 }
 
 void ManagedConfigurationAPI::AddObserver(Observer* observer) {
@@ -292,6 +324,7 @@ void ManagedConfigurationAPI::OnCommitted(const url::Origin& origin,
   if (!entry) return;
   entry->refreshing = false;
   if (!result.success || !result.changed) return;
+  if (!NotifyAnyOriginObservers(origin) || !Active(origin, revision)) return;
   auto weak = weak_ptr_factory_.GetWeakPtr();
   for (auto& observer : observers_[origin]) {
     observer.OnManagedConfigurationChanged();

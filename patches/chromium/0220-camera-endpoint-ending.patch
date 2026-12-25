@@ -1,10 +1,10 @@
 diff --git a/services/video_capture/BUILD.gn b/services/video_capture/BUILD.gn
-index c52de28..1bd563c 100644
+index ce9e333..29497c2 100644
 --- a/services/video_capture/BUILD.gn
 +++ b/services/video_capture/BUILD.gn
-@@ -100,3 +100,18 @@ source_set("tests") {
-   # enable the diagnostic by removing this line.
-   configs += [ "//build/config/compiler:no_exit_time_destructors" ]
+@@ -94,3 +94,18 @@ source_set("tests") {
+     "//ui/gfx:test_support",
+   ]
  }
 +
 +# Alloy: how an app-ended camera endpoint ends its consumer, in its own small

@@ -9,7 +9,7 @@ diff --git a/chrome/browser/ash/nearby/nearby_dependencies_provider.cc b/chrome/
  #include "services/network/public/mojom/p2p_trusted.mojom.h"
  
  namespace ash {
-@@ -223,6 +224,7 @@
+@@ -221,6 +222,7 @@ NearbyDependenciesProvider::GetWebRtcDependencies() {
  
    // Create socket manager.
    GetNetworkContext()->CreateP2PSocketManager(
@@ -20,7 +20,7 @@ diff --git a/chrome/browser/ash/nearby/nearby_dependencies_provider.cc b/chrome/
 diff --git a/chrome/browser/ash/net/network_diagnostics/fake_network_context.cc b/chrome/browser/ash/net/network_diagnostics/fake_network_context.cc
 --- a/chrome/browser/ash/net/network_diagnostics/fake_network_context.cc
 +++ b/chrome/browser/ash/net/network_diagnostics/fake_network_context.cc
-@@ -94,6 +94,7 @@
+@@ -94,6 +94,7 @@ void FakeNetworkContext::CreateTCPConnectedSocket(
  }
  
  void FakeNetworkContext::CreateUDPSocket(
@@ -31,7 +31,7 @@ diff --git a/chrome/browser/ash/net/network_diagnostics/fake_network_context.cc 
 diff --git a/chrome/browser/ash/net/network_diagnostics/fake_network_context.h b/chrome/browser/ash/net/network_diagnostics/fake_network_context.h
 --- a/chrome/browser/ash/net/network_diagnostics/fake_network_context.h
 +++ b/chrome/browser/ash/net/network_diagnostics/fake_network_context.h
-@@ -57,6 +57,7 @@
+@@ -57,6 +57,7 @@ class FakeNetworkContext : public network::TestNetworkContext {
        CreateTCPConnectedSocketCallback callback) override;
  
    void CreateUDPSocket(
@@ -50,7 +50,7 @@ diff --git a/chrome/browser/ash/net/network_diagnostics/udp_prober.cc b/chrome/b
  #include "services/network/public/cpp/simple_host_resolver.h"
  #include "services/network/public/mojom/network_context.mojom.h"
  #include "services/network/public/mojom/udp_socket.mojom.h"
-@@ -193,8 +194,9 @@
+@@ -193,8 +194,9 @@ void UdpProberImpl::OnHostResolutionComplete(
    udp_socket_listener_receiver_.set_disconnect_handler(
        base::BindOnce(&UdpProberImpl::OnDisconnect, weak_factory_.GetWeakPtr()));
  
@@ -73,7 +73,7 @@ diff --git a/chrome/browser/ash/smb_client/discovery/netbios_client.cc b/chrome/
  #include "services/network/public/mojom/network_context.mojom.h"
  
  namespace ash::smb_client {
-@@ -52,6 +53,7 @@
+@@ -52,6 +53,7 @@ NetBiosClient::NetBiosClient(network::mojom::NetworkContext* network_context)
    CHECK(network_context, base::NotFatalUntil::M160);
  
    network_context->CreateUDPSocket(
@@ -92,7 +92,7 @@ diff --git a/chrome/browser/browser_process_impl.cc b/chrome/browser/browser_pro
  #include "services/network/public/cpp/features.h"
  #include "services/network/public/cpp/shared_url_loader_factory.h"
  #include "ui/base/idle/idle.h"
-@@ -852,7 +853,9 @@
+@@ -889,7 +890,9 @@ void RequestProxyResolvingSocketFactoryOnUIThread(
          receiver) {
    network::mojom::NetworkContext* network_context =
        g_browser_process->system_network_context_manager()->GetContext();
@@ -106,7 +106,7 @@ diff --git a/chrome/browser/browser_process_impl.cc b/chrome/browser/browser_pro
 diff --git a/chrome/browser/extensions/api/gcm/extension_gcm_app_handler_unittest.cc b/chrome/browser/extensions/api/gcm/extension_gcm_app_handler_unittest.cc
 --- a/chrome/browser/extensions/api/gcm/extension_gcm_app_handler_unittest.cc
 +++ b/chrome/browser/extensions/api/gcm/extension_gcm_app_handler_unittest.cc
-@@ -68,6 +68,7 @@
+@@ -67,6 +67,7 @@
  #include "extensions/common/permissions/permissions_data.h"
  #include "extensions/common/verifier_formats.h"
  #include "mojo/public/cpp/bindings/pending_receiver.h"
@@ -114,7 +114,7 @@ diff --git a/chrome/browser/extensions/api/gcm/extension_gcm_app_handler_unittes
  #include "services/network/public/cpp/shared_url_loader_factory.h"
  #include "services/network/public/mojom/network_context.mojom.h"
  #include "services/network/test/test_network_connection_tracker.h"
-@@ -102,7 +103,9 @@
+@@ -101,7 +102,9 @@ void RequestProxyResolvingSocketFactoryOnUIThread(
    }
    network::mojom::NetworkContext* network_context =
        profile->GetDefaultStoragePartition()->GetNetworkContext();
@@ -136,7 +136,7 @@ diff --git a/chrome/browser/extensions/api/socket/udp_socket_unittest.cc b/chrom
  #include "services/network/public/mojom/udp_socket.mojom.h"
  #include "testing/gtest/include/gtest/gtest.h"
  
-@@ -45,8 +46,9 @@
+@@ -45,8 +46,9 @@ class UDPSocketUnitTest : public extensions::ExtensionServiceTestBase {
      mojo::PendingRemote<network::mojom::UDPSocketListener> listener_remote;
      mojo::PendingReceiver<network::mojom::UDPSocketListener> listener_receiver =
          listener_remote.InitWithNewPipeAndPassReceiver();
@@ -151,7 +151,7 @@ diff --git a/chrome/browser/extensions/api/socket/udp_socket_unittest.cc b/chrom
 diff --git a/chrome/browser/gcm/gcm_profile_service_factory.cc b/chrome/browser/gcm/gcm_profile_service_factory.cc
 --- a/chrome/browser/gcm/gcm_profile_service_factory.cc
 +++ b/chrome/browser/gcm/gcm_profile_service_factory.cc
-@@ -23,6 +23,7 @@
+@@ -22,6 +22,7 @@
  #include "content/public/browser/browser_thread.h"
  #include "content/public/browser/network_service_instance.h"
  #include "content/public/browser/storage_partition.h"
@@ -159,7 +159,7 @@ diff --git a/chrome/browser/gcm/gcm_profile_service_factory.cc b/chrome/browser/
  #include "services/network/public/mojom/network_context.mojom.h"
  
  #if !BUILDFLAG(IS_ANDROID)
-@@ -60,7 +61,9 @@
+@@ -59,7 +60,9 @@ void RequestProxyResolvingSocketFactoryOnUIThread(
    }
    network::mojom::NetworkContext* network_context =
        profile->GetDefaultStoragePartition()->GetNetworkContext();
@@ -173,7 +173,7 @@ diff --git a/chrome/browser/gcm/gcm_profile_service_factory.cc b/chrome/browser/
 diff --git a/chrome/browser/gcm/gcm_profile_service_unittest.cc b/chrome/browser/gcm/gcm_profile_service_unittest.cc
 --- a/chrome/browser/gcm/gcm_profile_service_unittest.cc
 +++ b/chrome/browser/gcm/gcm_profile_service_unittest.cc
-@@ -34,6 +34,7 @@
+@@ -33,6 +33,7 @@
  #include "content/public/browser/storage_partition.h"
  #include "content/public/test/browser_task_environment.h"
  #include "mojo/public/cpp/bindings/pending_receiver.h"
@@ -181,7 +181,7 @@ diff --git a/chrome/browser/gcm/gcm_profile_service_unittest.cc b/chrome/browser
  #include "services/network/public/cpp/resource_request.h"
  #include "services/network/public/cpp/shared_url_loader_factory.h"
  #include "services/network/public/mojom/network_context.mojom.h"
-@@ -60,7 +61,10 @@
+@@ -59,7 +60,10 @@ void RequestProxyResolvingSocketFactoryOnUIThread(
      return;
    return profile->GetDefaultStoragePartition()
        ->GetNetworkContext()
@@ -217,7 +217,7 @@ diff --git a/chrome/browser/media/router/providers/openscreen/network_service_as
 diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/browser/net/profile_network_context_service.cc
 --- a/chrome/browser/net/profile_network_context_service.cc
 +++ b/chrome/browser/net/profile_network_context_service.cc
-@@ -1351,6 +1351,10 @@
+@@ -1352,6 +1352,10 @@ void ProfileNetworkContextService::ConfigureNetworkContextParamsInternal(
  
    g_browser_process->system_network_context_manager()
        ->ConfigureDefaultNetworkContextParams(network_context_params);
@@ -226,8 +226,8 @@ diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/brow
 +  network_context_params->alloy_guard_log_path =
 +      root.AppendASCII("alloy-guard.log");
  
-   network_context_params->accept_language = ComputeAcceptLanguage();
-   network_context_params->enable_referrers = enable_referrers_.GetValue();
+ #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
+   if (profile_->IsTor()) {
 diff --git a/chrome/browser/net/system_network_context_manager.cc b/chrome/browser/net/system_network_context_manager.cc
 --- a/chrome/browser/net/system_network_context_manager.cc
 +++ b/chrome/browser/net/system_network_context_manager.cc
@@ -267,7 +267,7 @@ diff --git a/chrome/browser/net/system_network_context_manager.cc b/chrome/brows
  #include "services/network/public/mojom/cert_verifier_service.mojom.h"
  #include "services/network/public/mojom/network_annotation_monitor.mojom.h"
  #include "services/network/public/mojom/network_context.mojom.h"
-@@ -632,6 +639,52 @@
+@@ -645,6 +652,52 @@ SystemNetworkContextManager::SystemNetworkContextManager(
    }
  #endif  // !BUILDFLAG(IS_ANDROID)
    shared_url_loader_factory_ = new URLLoaderFactoryForSystem(this);
@@ -320,7 +320,7 @@ diff --git a/chrome/browser/net/system_network_context_manager.cc b/chrome/brows
  
    pref_change_registrar_.Init(local_state_);
  
-@@ -966,6 +1019,12 @@
+@@ -982,6 +1035,12 @@ void SystemNetworkContextManager::AddSSLConfigToNetworkContextParams(
  
  void SystemNetworkContextManager::ConfigureDefaultNetworkContextParams(
      network::mojom::NetworkContextParams* network_context_params) {
@@ -336,18 +336,18 @@ diff --git a/chrome/browser/net/system_network_context_manager.cc b/chrome/brows
 diff --git a/components/mirroring/service/fake_socket_factory.cc b/components/mirroring/service/fake_socket_factory.cc
 --- a/components/mirroring/service/fake_socket_factory.cc
 +++ b/components/mirroring/service/fake_socket_factory.cc
-@@ -92,6 +92,7 @@
+@@ -99,6 +99,7 @@ MockSocketFactory::MockSocketFactory(
  MockSocketFactory::~MockSocketFactory() = default;
  
  void MockSocketFactory::CreateUDPSocket(
 +    const net::MutableNetworkTrafficAnnotationTag& alloy_annotation,
      mojo::PendingReceiver<network::mojom::UDPSocket> receiver,
      mojo::PendingRemote<network::mojom::UDPSocketListener> listener) {
-   udp_socket_ =
+   udp_socket_ = std::make_unique<testing::NiceMock<MockUdpSocket>>(
 diff --git a/components/mirroring/service/fake_socket_factory.h b/components/mirroring/service/fake_socket_factory.h
 --- a/components/mirroring/service/fake_socket_factory.h
 +++ b/components/mirroring/service/fake_socket_factory.h
-@@ -82,6 +82,7 @@
+@@ -93,6 +93,7 @@ class MockSocketFactory : public network::mojom::SocketFactory {
  
    // network::mojom::SocketFactory implementation:
    void CreateUDPSocket(
@@ -358,7 +358,7 @@ diff --git a/components/mirroring/service/fake_socket_factory.h b/components/mir
 diff --git a/components/openscreen_platform/tls_connection_factory_unittest.cc b/components/openscreen_platform/tls_connection_factory_unittest.cc
 --- a/components/openscreen_platform/tls_connection_factory_unittest.cc
 +++ b/components/openscreen_platform/tls_connection_factory_unittest.cc
-@@ -73,6 +73,7 @@
+@@ -73,6 +73,7 @@ class FakeSocketFactory : public network::mojom::SocketFactory {
    }
  
    void CreateUDPSocket(
@@ -377,7 +377,7 @@ diff --git a/components/openscreen_platform/udp_socket.cc b/components/openscree
  #include "services/network/public/mojom/socket_factory.mojom.h"
  #include "third_party/openscreen/src/platform/base/udp_packet.h"
  
-@@ -37,8 +38,9 @@
+@@ -37,8 +38,9 @@ ErrorOr<std::unique_ptr<UdpSocket>> UdpSocket::Create(
        listener_remote.InitWithNewPipeAndPassReceiver();
  
    mojo::Remote<network::mojom::UDPSocket> socket;
@@ -400,7 +400,7 @@ diff --git a/content/browser/direct_sockets/direct_sockets_udp_browsertest.cc b/
  #include "services/network/public/cpp/features.h"
  #include "services/network/public/mojom/network_context.mojom.h"
  #include "services/network/public/mojom/udp_socket.mojom.h"
-@@ -121,6 +122,7 @@
+@@ -121,6 +122,7 @@ class DirectSocketsUdpBrowserTest : public ContentBrowserTest {
    CreateUDPServerSocket(mojo::PendingRemote<network::mojom::UDPSocketListener>
                              listener_receiver_remote) {
      GetNetworkContext()->CreateUDPSocket(
@@ -411,7 +411,7 @@ diff --git a/content/browser/direct_sockets/direct_sockets_udp_browsertest.cc b/
 diff --git a/content/browser/network_sandbox.cc b/content/browser/network_sandbox.cc
 --- a/content/browser/network_sandbox.cc
 +++ b/content/browser/network_sandbox.cc
-@@ -374,6 +374,14 @@
+@@ -378,6 +378,14 @@ void CreateAndGrantAccessLoggingError(
  SandboxGrantResult MaybeGrantSandboxAccessToNetworkContextData(
      const SandboxParameters& sandbox_params,
      network::mojom::NetworkContextParams* params) {
@@ -437,7 +437,7 @@ diff --git a/content/browser/renderer_host/p2p/socket_dispatcher_host.cc b/conte
  #include "services/network/public/cpp/p2p_param_traits.h"
  #include "services/network/public/mojom/network_context.mojom.h"
  
-@@ -85,6 +86,7 @@
+@@ -85,6 +86,7 @@ void P2PSocketDispatcherHost::BindReceiver(
    mojo::PendingRemote<network::mojom::P2PTrustedSocketManager>
        pending_trusted_socket_manager;
    process.GetStoragePartition()->GetNetworkContext()->CreateP2PSocketManager(
@@ -456,7 +456,7 @@ diff --git a/content/browser/webtransport/web_transport_connector_impl.cc b/cont
  
  namespace content {
  
-@@ -343,6 +344,7 @@
+@@ -343,6 +344,7 @@ void WebTransportConnectorImpl::OnWillCreateWebTransportCompleted(
    }
  
    process->GetStoragePartition()->GetNetworkContext()->CreateWebTransport(
@@ -475,7 +475,7 @@ diff --git a/extensions/browser/api/socket/socket_api.cc b/extensions/browser/ap
  #include "services/network/public/mojom/network_context.mojom.h"
  #include "services/network/public/mojom/network_service.mojom.h"
  #include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
-@@ -310,7 +311,9 @@
+@@ -310,7 +311,9 @@ ExtensionFunction::ResponseAction SocketCreateFunction::Work() {
        browser_context()
            ->GetDefaultStoragePartition()
            ->GetNetworkContext()
@@ -497,7 +497,7 @@ diff --git a/extensions/browser/api/sockets_udp/sockets_udp_api.cc b/extensions/
  #include "services/network/public/mojom/network_context.mojom.h"
  #include "third_party/abseil-cpp/absl/container/flat_hash_set.h"
  
-@@ -109,7 +110,9 @@
+@@ -109,7 +110,9 @@ ExtensionFunction::ResponseAction SocketsUdpCreateFunction::Work() {
    browser_context()
        ->GetDefaultStoragePartition()
        ->GetNetworkContext()
@@ -519,7 +519,7 @@ diff --git a/extensions/browser/api/sockets_udp/test_udp_echo_server.cc b/extens
  #include "services/network/public/mojom/network_context.mojom.h"
  #include "services/network/public/mojom/udp_socket.mojom.h"
  #include "services/network/test/test_udp_socket.h"
-@@ -66,6 +67,7 @@
+@@ -66,6 +67,7 @@ class TestUdpEchoServer::Core {
               net::HostPortPair* host_port_pair,
               int* result) {
      network_context->CreateUDPSocket(
@@ -538,7 +538,7 @@ diff --git a/fuchsia_web/webengine/browser/push_messaging_service_impl.cc b/fuch
  #include "services/network/public/cpp/shared_url_loader_factory.h"
  #include "services/network/public/mojom/network_context.mojom.h"
  #include "third_party/blink/public/common/permissions/permission_utils.h"
-@@ -289,7 +290,10 @@
+@@ -289,7 +290,10 @@ void PushMessagingServiceImpl::RequestProxyResolvingSocketFactoryOnUIThread(
          receiver) {
    parent_context_.GetDefaultStoragePartition()
        ->GetNetworkContext()
@@ -561,7 +561,7 @@ diff --git a/google_apis/gcm/base/socket_stream_unittest.cc b/google_apis/gcm/ba
  #include "services/network/public/mojom/proxy_resolving_socket.mojom.h"
  #include "testing/gtest/include/gtest/gtest.h"
  #include "url/origin.h"
-@@ -225,6 +226,7 @@
+@@ -225,6 +226,7 @@ void GCMSocketStreamTest::WaitForData(int msg_size) {
  
  void GCMSocketStreamTest::OpenConnection() {
    network_context_->CreateProxyResolvingSocketFactory(
@@ -580,7 +580,7 @@ diff --git a/google_apis/gcm/engine/connection_factory_impl_unittest.cc b/google
  #include "services/network/public/mojom/proxy_resolving_socket.mojom.h"
  #include "services/network/test/fake_test_cert_verifier_params_factory.h"
  #include "services/network/test/test_network_connection_tracker.h"
-@@ -298,7 +299,9 @@
+@@ -298,7 +299,9 @@ class ConnectionFactoryImplTest
    void GetProxyResolvingSocketFactory(
        mojo::PendingReceiver<network::mojom::ProxyResolvingSocketFactory>
            receiver) {
@@ -594,14 +594,14 @@ diff --git a/google_apis/gcm/engine/connection_factory_impl_unittest.cc b/google
 diff --git a/google_apis/gcm/engine/connection_handler_impl_unittest.cc b/google_apis/gcm/engine/connection_handler_impl_unittest.cc
 --- a/google_apis/gcm/engine/connection_handler_impl_unittest.cc
 +++ b/google_apis/gcm/engine/connection_handler_impl_unittest.cc
-@@ -1,7 +1,6 @@
- // Copyright 2013 The Chromium Authors
+@@ -2,7 +2,6 @@
  // Use of this source code is governed by a BSD-style license that can be
  // found in the LICENSE file.
--
  
+-
  #include "google_apis/gcm/engine/connection_handler_impl.h"
  
+ #include <stdint.h>
 @@ -40,6 +39,7 @@
  #include "net/url_request/url_request_test_util.h"
  #include "services/network/network_context.h"
@@ -610,7 +610,7 @@ diff --git a/google_apis/gcm/engine/connection_handler_impl_unittest.cc b/google
  #include "services/network/public/mojom/proxy_resolving_socket.mojom.h"
  #include "testing/gtest/include/gtest/gtest.h"
  #include "url/origin.h"
-@@ -246,6 +246,7 @@
+@@ -246,6 +246,7 @@ void GCMConnectionHandlerImplTest::BuildSocket(const ReadList& read_list,
  
    mojo_socket_factory_remote_.reset();
    network_context_->CreateProxyResolvingSocketFactory(
@@ -629,7 +629,7 @@ diff --git a/google_apis/gcm/tools/mcs_probe.cc b/google_apis/gcm/tools/mcs_prob
  #include "services/network/public/cpp/shared_url_loader_factory.h"
  #include "services/network/public/cpp/weak_wrapper_shared_url_loader_factory.h"
  #include "services/network/public/mojom/proxy_resolving_socket.mojom.h"
-@@ -405,6 +406,7 @@
+@@ -405,6 +406,7 @@ void MCSProbe::RequestProxyResolvingSocketFactory(
      mojo::PendingReceiver<network::mojom::ProxyResolvingSocketFactory>
          receiver) {
    return network_context_->CreateProxyResolvingSocketFactory(
@@ -640,7 +640,7 @@ diff --git a/google_apis/gcm/tools/mcs_probe.cc b/google_apis/gcm/tools/mcs_prob
 diff --git a/net/base/network_delegate.cc b/net/base/network_delegate.cc
 --- a/net/base/network_delegate.cc
 +++ b/net/base/network_delegate.cc
-@@ -26,6 +26,22 @@
+@@ -26,6 +26,22 @@ NetworkDelegate::~NetworkDelegate() {
    DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
  }
  
@@ -674,7 +674,7 @@ diff --git a/net/base/network_delegate.h b/net/base/network_delegate.h
  #include "net/url_request/redirect_info.h"
  
  class GURL;
-@@ -61,6 +62,10 @@
+@@ -61,6 +62,10 @@ class NET_EXPORT NetworkDelegate {
    // functions mostly forward to the private virtuals. They also add some sanity
    // checking on parameters. See the corresponding virtuals for explanations of
    // the methods and their arguments.
@@ -685,7 +685,7 @@ diff --git a/net/base/network_delegate.h b/net/base/network_delegate.h
    int NotifyBeforeURLRequest(URLRequest* request,
                               CompletionOnceCallback callback,
                               GURL* new_url);
-@@ -184,6 +189,10 @@
+@@ -184,6 +189,10 @@ class NET_EXPORT NetworkDelegate {
    // invalid and |callback| may not be called.
    //
    // The default implementation returns OK (continue with request).
@@ -699,7 +699,7 @@ diff --git a/net/base/network_delegate.h b/net/base/network_delegate.h
 diff --git a/net/dns/BUILD.gn b/net/dns/BUILD.gn
 --- a/net/dns/BUILD.gn
 +++ b/net/dns/BUILD.gn
-@@ -115,6 +115,7 @@
+@@ -115,6 +115,7 @@ source_set("dns") {
      "record_rdata.cc",
      "resolve_context.cc",
      "resolve_context.h",
@@ -718,7 +718,7 @@ diff --git a/net/dns/context_host_resolver.cc b/net/dns/context_host_resolver.cc
  #include "net/dns/dns_config.h"
  #include "net/dns/host_cache.h"
  #include "net/dns/host_resolver.h"
-@@ -84,6 +85,19 @@
+@@ -84,6 +85,19 @@ ContextHostResolver::CreateRequestInternal(
    }
  
    CHECK(resolve_context_);
@@ -738,7 +738,7 @@ diff --git a/net/dns/context_host_resolver.cc b/net/dns/context_host_resolver.cc
  
    return manager_->CreateRequest(
        std::move(host), std::move(network_anonymization_key), target_network,
-@@ -125,6 +139,18 @@
+@@ -125,6 +139,18 @@ ContextHostResolver::CreateServiceEndpointRequest(
      handles::NetworkHandle target_network,
      NetLogWithSource net_log,
      ResolveHostParameters parameters) {
@@ -760,7 +760,7 @@ diff --git a/net/dns/context_host_resolver.cc b/net/dns/context_host_resolver.cc
 diff --git a/net/dns/dns_http_attempt.cc b/net/dns/dns_http_attempt.cc
 --- a/net/dns/dns_http_attempt.cc
 +++ b/net/dns/dns_http_attempt.cc
-@@ -72,7 +72,8 @@
+@@ -72,7 +72,8 @@ DnsHTTPAttempt::DnsHTTPAttempt(base::WeakPtr<ResolveContext> resolve_context,
                                 bool use_post,
                                 URLRequestContext* url_request_context,
                                 RequestPriority request_priority,
@@ -770,7 +770,7 @@ diff --git a/net/dns/dns_http_attempt.cc b/net/dns/dns_http_attempt.cc
      : DnsAttempt(doh_server_index),
        is_probe_(is_probe),
        request_priority_(request_priority),
-@@ -158,7 +159,8 @@
+@@ -158,7 +159,8 @@ DnsHTTPAttempt::DnsHTTPAttempt(base::WeakPtr<ResolveContext> resolve_context,
        }
      )"),
        handles::kInvalidNetworkHandle, /*is_for_websockets=*/false,
@@ -783,7 +783,7 @@ diff --git a/net/dns/dns_http_attempt.cc b/net/dns/dns_http_attempt.cc
 diff --git a/net/dns/dns_http_attempt.h b/net/dns/dns_http_attempt.h
 --- a/net/dns/dns_http_attempt.h
 +++ b/net/dns/dns_http_attempt.h
-@@ -49,7 +49,8 @@
+@@ -50,7 +50,8 @@ class NET_EXPORT_PRIVATE DnsHTTPAttempt : public DnsAttempt,
                   bool use_post,
                   URLRequestContext* url_request_context,
                   RequestPriority request_priority,
@@ -796,7 +796,7 @@ diff --git a/net/dns/dns_http_attempt.h b/net/dns/dns_http_attempt.h
 diff --git a/net/dns/dns_server_iterator.cc b/net/dns/dns_server_iterator.cc
 --- a/net/dns/dns_server_iterator.cc
 +++ b/net/dns/dns_server_iterator.cc
-@@ -52,7 +52,7 @@
+@@ -52,7 +52,7 @@ size_t DohDnsServerIterator::GetNextAttemptIndex() {
      // If the DoH mode is "secure" then don't check GetDohServerAvailability()
      // because we try every server regardless of availability.
      bool secure_or_available_server =
@@ -805,7 +805,7 @@ diff --git a/net/dns/dns_server_iterator.cc b/net/dns/dns_server_iterator.cc
          resolve_context_->GetDohServerAvailability(curr_index, session_.get());
  
      // If we've tried this server |max_times_returned_| already, then we're done
-@@ -97,7 +97,7 @@
+@@ -97,7 +97,7 @@ bool DohDnsServerIterator::AttemptAvailable() {
      // If the DoH mode is "secure" then don't check GetDohServerAvailability()
      // because we try every server regardless of availability.
      bool secure_or_available_server =
@@ -817,7 +817,7 @@ diff --git a/net/dns/dns_server_iterator.cc b/net/dns/dns_server_iterator.cc
 diff --git a/net/dns/dns_server_iterator.h b/net/dns/dns_server_iterator.h
 --- a/net/dns/dns_server_iterator.h
 +++ b/net/dns/dns_server_iterator.h
-@@ -87,14 +87,16 @@
+@@ -87,14 +87,16 @@ class NET_EXPORT_PRIVATE DohDnsServerIterator : public DnsServerIterator {
                         int max_failures,
                         const SecureDnsMode& secure_dns_mode,
                         const ResolveContext* resolve_context,
@@ -836,7 +836,7 @@ diff --git a/net/dns/dns_server_iterator.h b/net/dns/dns_server_iterator.h
  
    ~DohDnsServerIterator() override = default;
  
-@@ -112,6 +114,7 @@
+@@ -112,6 +114,7 @@ class NET_EXPORT_PRIVATE DohDnsServerIterator : public DnsServerIterator {
  
   private:
    SecureDnsMode secure_dns_mode_;
@@ -847,7 +847,7 @@ diff --git a/net/dns/dns_server_iterator.h b/net/dns/dns_server_iterator.h
 diff --git a/net/dns/dns_test_util.cc b/net/dns/dns_test_util.cc
 --- a/net/dns/dns_test_util.cc
 +++ b/net/dns/dns_test_util.cc
-@@ -742,7 +742,9 @@
+@@ -742,7 +742,9 @@ std::unique_ptr<DnsTransaction> MockDnsTransactionFactory::CreateTransaction(
      SecureDnsMode secure_dns_mode,
      handles::NetworkHandle target_network,
      ResolveContext* resolve_context,
@@ -858,7 +858,7 @@ diff --git a/net/dns/dns_test_util.cc b/net/dns/dns_test_util.cc
    std::unique_ptr<MockTransaction> transaction =
        std::make_unique<MockTransaction>(rules_, std::move(hostname), qtype,
                                          attempt_mode, force_doh_server_available_,
-@@ -754,7 +756,8 @@
+@@ -754,7 +756,8 @@ std::unique_ptr<DnsTransaction> MockDnsTransactionFactory::CreateTransaction(
  }
  
  std::unique_ptr<DnsProbeRunner> MockDnsTransactionFactory::CreateDohProbeRunner(
@@ -871,7 +871,7 @@ diff --git a/net/dns/dns_test_util.cc b/net/dns/dns_test_util.cc
 diff --git a/net/dns/dns_test_util.h b/net/dns/dns_test_util.h
 --- a/net/dns/dns_test_util.h
 +++ b/net/dns/dns_test_util.h
-@@ -394,10 +394,13 @@
+@@ -394,10 +394,13 @@ class MockDnsTransactionFactory : public DnsTransactionFactory {
        SecureDnsMode secure_dns_mode,
        handles::NetworkHandle target_network,
        ResolveContext* resolve_context,
@@ -898,7 +898,7 @@ diff --git a/net/dns/dns_transaction.cc b/net/dns/dns_transaction.cc
  #include "net/dns/resolve_context.h"
  #include "net/http/http_request_headers.h"
  #include "net/log/net_log.h"
-@@ -128,7 +129,8 @@
+@@ -128,7 +129,8 @@ void ConstructDnsHTTPAttempt(base::WeakPtr<ResolveContext> resolve_context,
                               std::vector<std::unique_ptr<DnsAttempt>>* attempts,
                               URLRequestContext* url_request_context,
                               RequestPriority request_priority,
@@ -908,7 +908,7 @@ diff --git a/net/dns/dns_transaction.cc b/net/dns/dns_transaction.cc
    DCHECK(url_request_context);
  
    std::unique_ptr<DnsQuery> query;
-@@ -148,7 +150,8 @@
+@@ -148,7 +150,8 @@ void ConstructDnsHTTPAttempt(base::WeakPtr<ResolveContext> resolve_context,
    attempts->push_back(std::make_unique<DnsHTTPAttempt>(
        std::move(resolve_context), session, doh_server_index, std::move(query),
        doh_server.server_template(), gurl_without_parameters,
@@ -918,7 +918,7 @@ diff --git a/net/dns/dns_transaction.cc b/net/dns/dns_transaction.cc
  }
  
  // ----------------------------------------------------------------------------
-@@ -181,8 +184,11 @@
+@@ -181,8 +184,11 @@ const net::BackoffEntry::Policy kProbeBackoffPolicy = {
  class DnsOverHttpsProbeRunner : public DnsProbeRunner {
   public:
    DnsOverHttpsProbeRunner(base::WeakPtr<DnsSession> session,
@@ -932,7 +932,7 @@ diff --git a/net/dns/dns_transaction.cc b/net/dns/dns_transaction.cc
      DCHECK(session_);
      DCHECK(!session_->config().doh_config.servers().empty());
      DCHECK(context_);
-@@ -260,6 +266,14 @@
+@@ -260,6 +266,14 @@ class DnsOverHttpsProbeRunner : public DnsProbeRunner {
        return;
      }
  
@@ -947,7 +947,7 @@ diff --git a/net/dns/dns_transaction.cc b/net/dns/dns_transaction.cc
      // Schedule a new probe assuming this one will fail. The newly scheduled
      // probe will not run if an earlier probe has already succeeded. Probes may
      // take awhile to fail, which is why we schedule the next one here rather
-@@ -279,7 +293,8 @@
+@@ -279,7 +293,8 @@ class DnsOverHttpsProbeRunner : public DnsProbeRunner {
          context_->GetWeakPtr(), session_.get(), doh_server_index,
          formatted_probe_qname_, dns_protocol::kTypeA, /*opt_rdata=*/nullptr,
          &probe_stats->probe_attempts, context_->url_request_context(),
@@ -957,7 +957,7 @@ diff --git a/net/dns/dns_transaction.cc b/net/dns/dns_transaction.cc
  
      DnsAttempt* probe_attempt = probe_stats->probe_attempts.back().get();
      probe_attempt->Start(base::BindOnce(
-@@ -359,6 +374,7 @@
+@@ -359,6 +374,7 @@ class DnsOverHttpsProbeRunner : public DnsProbeRunner {
          base::TimeTicks::Now() - sequence_start_time);
    }
  
@@ -965,7 +965,7 @@ diff --git a/net/dns/dns_transaction.cc b/net/dns/dns_transaction.cc
    base::WeakPtr<DnsSession> session_;
    base::WeakPtr<ResolveContext> context_;
    std::vector<uint8_t> formatted_probe_qname_;
-@@ -393,8 +409,12 @@
+@@ -393,8 +409,12 @@ class DnsTransactionImpl final : public DnsTransaction {
        SecureDnsMode secure_dns_mode,
        handles::NetworkHandle target_network,
        ResolveContext* resolve_context,
@@ -980,7 +980,7 @@ diff --git a/net/dns/dns_transaction.cc b/net/dns/dns_transaction.cc
          hostname_(std::move(hostname)),
          qtype_(qtype),
          opt_rdata_(opt_rdata),
-@@ -623,6 +643,13 @@
+@@ -623,6 +643,13 @@ class DnsTransactionImpl final : public DnsTransaction {
    }
  
    AttemptResult MakeAttempt() {
@@ -994,7 +994,7 @@ diff --git a/net/dns/dns_transaction.cc b/net/dns/dns_transaction.cc
      DCHECK(MoreAttemptsAllowed());
  
      DnsConfig config = session_->config();
-@@ -727,11 +754,11 @@
+@@ -727,11 +754,11 @@ class DnsTransactionImpl final : public DnsTransaction {
      size_t doh_server_index = dns_server_iterator_->GetNextAttemptIndex();
  
      uint32_t attempt_number = attempts_.size();
@@ -1011,7 +1011,7 @@ diff --git a/net/dns/dns_transaction.cc b/net/dns/dns_transaction.cc
      ++attempts_count_for_current_name_;
      DnsAttempt* attempt = attempts_.back().get();
      // Associate this attempt with the DoH request in NetLog.
-@@ -831,7 +858,8 @@
+@@ -831,7 +858,8 @@ class DnsTransactionImpl final : public DnsTransaction {
      switch (attempt_mode_) {
        case DnsTransactionFactory::AttemptMode::kHttp:
          dns_server_iterator_ = resolve_context_->GetDohIterator(
@@ -1021,7 +1021,7 @@ diff --git a/net/dns/dns_transaction.cc b/net/dns/dns_transaction.cc
          break;
        case DnsTransactionFactory::AttemptMode::kClassic:
          dns_server_iterator_ = resolve_context_->GetClassicDnsIterator(
-@@ -946,6 +974,7 @@
+@@ -946,6 +974,7 @@ class DnsTransactionImpl final : public DnsTransaction {
            break;
          case ERR_INVALID_ARGUMENT:
          case ERR_BLOCKED_BY_CLIENT:
@@ -1029,7 +1029,7 @@ diff --git a/net/dns/dns_transaction.cc b/net/dns/dns_transaction.cc
            net_log_.EndEventWithNetErrorCode(
                NetLogEventType::DNS_TRANSACTION_QUERY, result.rv);
            return result;
-@@ -1084,6 +1113,8 @@
+@@ -1084,6 +1113,8 @@ class DnsTransactionImpl final : public DnsTransaction {
      return AttemptResult(rv, attempt);
    }
  
@@ -1038,7 +1038,7 @@ diff --git a/net/dns/dns_transaction.cc b/net/dns/dns_transaction.cc
    scoped_refptr<DnsSession> session_;
    std::string hostname_;
    uint16_t qtype_;
-@@ -1151,23 +1182,28 @@
+@@ -1151,23 +1182,28 @@ class DnsTransactionFactoryImpl : public DnsTransactionFactory {
        SecureDnsMode secure_dns_mode,
        handles::NetworkHandle target_network,
        ResolveContext* resolve_context,
@@ -1074,7 +1074,7 @@ diff --git a/net/dns/dns_transaction.cc b/net/dns/dns_transaction.cc
 diff --git a/net/dns/dns_transaction.h b/net/dns/dns_transaction.h
 --- a/net/dns/dns_transaction.h
 +++ b/net/dns/dns_transaction.h
-@@ -130,12 +130,15 @@
+@@ -130,12 +130,15 @@ class NET_EXPORT_PRIVATE DnsTransactionFactory {
        SecureDnsMode secure_dns_mode,
        handles::NetworkHandle target_network,
        ResolveContext* resolve_context,
@@ -1095,7 +1095,7 @@ diff --git a/net/dns/dns_transaction.h b/net/dns/dns_transaction.h
 diff --git a/net/dns/host_resolver.cc b/net/dns/host_resolver.cc
 --- a/net/dns/host_resolver.cc
 +++ b/net/dns/host_resolver.cc
-@@ -578,7 +578,7 @@
+@@ -578,7 +578,7 @@ int HostResolver::SquashErrorCode(int error) {
    // TODO(crbug.com/40668952): Consider squashing ERR_INTERNET_DISCONNECTED.
    if (error == OK || error == ERR_IO_PENDING ||
        error == ERR_INTERNET_DISCONNECTED || error == ERR_NAME_NOT_RESOLVED ||
@@ -1123,7 +1123,7 @@ diff --git a/net/dns/host_resolver.h b/net/dns/host_resolver.h
  #include "url/scheme_host_port.h"
  
  namespace base {
-@@ -301,6 +303,15 @@
+@@ -301,6 +303,15 @@ class NET_EXPORT HostResolver {
      // error from activating probes. No callback as probes will never "complete"
      // until cancellation.
      virtual int Start() = 0;
@@ -1139,7 +1139,7 @@ diff --git a/net/dns/host_resolver.h b/net/dns/host_resolver.h
    };
  
    // The options for features::kUseDnsHttpsSvcb experiment. See the comments
-@@ -397,6 +408,9 @@
+@@ -397,6 +408,9 @@ class NET_EXPORT HostResolver {
    // CreateRequest() calls. All fields are optional and have a reasonable
    // default.
    struct NET_EXPORT ResolveHostParameters {
@@ -1152,7 +1152,7 @@ diff --git a/net/dns/host_resolver.h b/net/dns/host_resolver.h
 diff --git a/net/dns/host_resolver_dns_task.cc b/net/dns/host_resolver_dns_task.cc
 --- a/net/dns/host_resolver_dns_task.cc
 +++ b/net/dns/host_resolver_dns_task.cc
-@@ -265,8 +265,12 @@
+@@ -265,8 +265,12 @@ HostResolverDnsTask::HostResolverDnsTask(
      const NetLogWithSource& job_net_log,
      const base::TickClock* tick_clock,
      bool fallback_available,
@@ -1167,7 +1167,7 @@ diff --git a/net/dns/host_resolver_dns_task.cc b/net/dns/host_resolver_dns_task.
        host_(std::move(host)),
        anonymization_key_(std::move(anonymization_key)),
        resolve_context_(resolve_context->AsSafeRef()),
-@@ -453,7 +457,8 @@
+@@ -453,7 +457,8 @@ void HostResolverDnsTask::CreateAndStartTransaction(
            std::move(transaction_hostname),
            DnsQueryTypeToQtype(transaction_info->type), net_log_, attempt_mode_,
            secure_dns_mode_, target_network_, &*resolve_context_,
@@ -1177,7 +1177,7 @@ diff --git a/net/dns/host_resolver_dns_task.cc b/net/dns/host_resolver_dns_task.
    transaction_info->transaction->SetRequestPriority(delegate_->priority());
  
    base::WeakPtr<TransactionInfo> transaction_info_ptr =
-@@ -510,6 +515,11 @@
+@@ -510,6 +515,11 @@ void HostResolverDnsTask::OnDnsTransactionComplete(
      uint16_t request_port,
      int net_error,
      const DnsResponse* response) {
@@ -1192,7 +1192,7 @@ diff --git a/net/dns/host_resolver_dns_task.cc b/net/dns/host_resolver_dns_task.
 diff --git a/net/dns/host_resolver_dns_task.h b/net/dns/host_resolver_dns_task.h
 --- a/net/dns/host_resolver_dns_task.h
 +++ b/net/dns/host_resolver_dns_task.h
-@@ -105,7 +105,9 @@
+@@ -105,7 +105,9 @@ class NET_EXPORT_PRIVATE HostResolverDnsTask final {
                        const NetLogWithSource& job_net_log,
                        const base::TickClock* tick_clock,
                        bool fallback_available,
@@ -1203,7 +1203,7 @@ diff --git a/net/dns/host_resolver_dns_task.h b/net/dns/host_resolver_dns_task.h
    ~HostResolverDnsTask();
  
    HostResolverDnsTask(const HostResolverDnsTask&) = delete;
-@@ -255,6 +257,8 @@
+@@ -255,6 +257,8 @@ class NET_EXPORT_PRIVATE HostResolverDnsTask final {
  
    bool ShouldTriggerHttpToHttpsUpgrade(const Results& results);
  
@@ -1223,7 +1223,7 @@ diff --git a/net/dns/host_resolver_manager.cc b/net/dns/host_resolver_manager.cc
  #include "net/dns/resolve_context.h"
  #include "net/dns/test_dns_config_service.h"
  #include "net/http/http_network_session.h"
-@@ -356,8 +357,9 @@
+@@ -356,8 +357,9 @@ class HostResolverManager::ProbeRequestImpl
  
    ~ProbeRequestImpl() override {
      // Ensure that observers are deregistered to avoid wasting memory.
@@ -1234,7 +1234,7 @@ diff --git a/net/dns/host_resolver_manager.cc b/net/dns/host_resolver_manager.cc
    }
  
    int Start() override {
-@@ -367,7 +369,13 @@
+@@ -367,7 +369,13 @@ class HostResolverManager::ProbeRequestImpl
      if (!context_)
        return ERR_CONTEXT_SHUT_DOWN;
  
@@ -1248,7 +1248,7 @@ diff --git a/net/dns/host_resolver_manager.cc b/net/dns/host_resolver_manager.cc
  
      StartRunner(false /* network_change */);
      return ERR_IO_PENDING;
-@@ -386,6 +394,22 @@
+@@ -386,6 +394,22 @@ class HostResolverManager::ProbeRequestImpl
    }
  
   private:
@@ -1271,7 +1271,7 @@ diff --git a/net/dns/host_resolver_manager.cc b/net/dns/host_resolver_manager.cc
    void StartRunner(bool network_change) {
      DCHECK(resolver_);
      DCHECK(!resolver_->invalidation_in_progress_);
-@@ -393,8 +417,13 @@
+@@ -393,8 +417,13 @@ class HostResolverManager::ProbeRequestImpl
      if (!context_)
        return;  // Reachable if the context ends before a posted task runs.
  
@@ -1286,7 +1286,7 @@ diff --git a/net/dns/host_resolver_manager.cc b/net/dns/host_resolver_manager.cc
      if (runner_)
        runner_->Start(network_change);
    }
-@@ -416,6 +445,7 @@
+@@ -416,6 +445,7 @@ class HostResolverManager::ProbeRequestImpl
  
    base::WeakPtr<ResolveContext> context_;
  
@@ -1294,7 +1294,7 @@ diff --git a/net/dns/host_resolver_manager.cc b/net/dns/host_resolver_manager.cc
    std::unique_ptr<DnsProbeRunner> runner_;
    base::WeakPtr<HostResolverManager> resolver_;
  
-@@ -803,6 +833,9 @@
+@@ -803,6 +833,9 @@ void HostResolverManager::InitializeJobKeyAndIPAddress(
      IPAddress& out_ip_address) {
    out_job_key.network_anonymization_key = network_anonymization_key;
    out_job_key.source = parameters.source;
@@ -1304,7 +1304,7 @@ diff --git a/net/dns/host_resolver_manager.cc b/net/dns/host_resolver_manager.cc
  
    const bool is_ip = out_ip_address.AssignFromIPLiteral(
        out_job_key.host.GetHostnameWithoutBrackets());
-@@ -1346,8 +1379,8 @@
+@@ -1346,8 +1379,8 @@ void HostResolverManager::PushDnsTasks(const DnsClient& dns_client,
                                         bool allow_cache,
                                         bool prioritize_local_lookups,
                                         ResolveContext* resolve_context,
@@ -1315,7 +1315,7 @@ diff --git a/net/dns/host_resolver_manager.cc b/net/dns/host_resolver_manager.cc
    // If a catch-all DNS block has been set for unit tests, we shouldn't send
    // DnsTasks. It is still necessary to call this method, however, so that the
    // correct cache tasks for the secure dns mode are added.
-@@ -1371,7 +1404,9 @@
+@@ -1371,7 +1404,9 @@ void HostResolverManager::PushDnsTasks(const DnsClient& dns_client,
        break;
      case SecureDnsMode::kAutomatic:
        DCHECK(!allow_cache || out_tasks->front() == TaskType::CACHE_LOOKUP);
@@ -1326,7 +1326,7 @@ diff --git a/net/dns/host_resolver_manager.cc b/net/dns/host_resolver_manager.cc
          // Don't run a secure DnsTask if there are no available DoH servers.
          if (dns_tasks_allowed && insecure_tasks_allowed)
            out_tasks->push_back(dns_task_type);
-@@ -1486,11 +1521,12 @@
+@@ -1486,11 +1521,12 @@ void HostResolverManager::CreateTaskSequence(
                 dns_client_->CanQueryAdditionalTypesViaInsecureDns(ech_mode))) {
              insecure_dns_mode = dns_client_->GetInsecureDnsMode(ech_mode);
            }
@@ -1344,7 +1344,7 @@ diff --git a/net/dns/host_resolver_manager.cc b/net/dns/host_resolver_manager.cc
          } else if (system_task_allowed) {
            out_tasks->push_back(TaskType::SYSTEM);
          }
-@@ -1518,7 +1554,8 @@
+@@ -1518,7 +1554,8 @@ void HostResolverManager::CreateTaskSequence(
              *dns_client_, !ShouldForceSystemResolverDueToTestOverride(),
              allow_fallback_to_systemtask_, false /* system_task_allowed */,
              job_key.secure_dns_mode, insecure_dns_mode, allow_cache,
@@ -1354,7 +1354,7 @@ diff --git a/net/dns/host_resolver_manager.cc b/net/dns/host_resolver_manager.cc
        }
        break;
      case HostResolverSource::MULTICAST_DNS:
-@@ -1951,7 +1988,8 @@
+@@ -1951,7 +1988,8 @@ void HostResolverManager::UpdateConnectionType(
  }
  
  std::unique_ptr<DnsProbeRunner> HostResolverManager::CreateDohProbeRunner(
@@ -1364,7 +1364,7 @@ diff --git a/net/dns/host_resolver_manager.cc b/net/dns/host_resolver_manager.cc
    DCHECK(resolve_context);
    DCHECK(registered_contexts_.HasObserver(resolve_context));
    if (!dns_client_ || !dns_client_->CanUseSecureDnsTransactions()) {
-@@ -1959,7 +1997,7 @@
+@@ -1959,7 +1997,7 @@ std::unique_ptr<DnsProbeRunner> HostResolverManager::CreateDohProbeRunner(
    }
  
    return dns_client_->GetTransactionFactory()->CreateDohProbeRunner(
@@ -1376,7 +1376,7 @@ diff --git a/net/dns/host_resolver_manager.cc b/net/dns/host_resolver_manager.cc
 diff --git a/net/dns/host_resolver_manager.h b/net/dns/host_resolver_manager.h
 --- a/net/dns/host_resolver_manager.h
 +++ b/net/dns/host_resolver_manager.h
-@@ -462,7 +462,8 @@
+@@ -462,7 +462,8 @@ class NET_EXPORT HostResolverManager
                             bool allow_cache,
                             bool prioritize_local_lookups,
                             ResolveContext* resolve_context,
@@ -1386,7 +1386,7 @@ diff --git a/net/dns/host_resolver_manager.h b/net/dns/host_resolver_manager.h
  
    // Initialized the sequence of tasks to run to resolve a request. The sequence
    // may be adjusted later and not all tasks need to be run.
-@@ -576,7 +577,8 @@
+@@ -576,7 +577,8 @@ class NET_EXPORT HostResolverManager
    // Returns |nullptr| if DoH probes are currently not allowed (due to
    // configuration or current connection state).
    std::unique_ptr<DnsProbeRunner> CreateDohProbeRunner(
@@ -1399,7 +1399,7 @@ diff --git a/net/dns/host_resolver_manager.h b/net/dns/host_resolver_manager.h
 diff --git a/net/dns/host_resolver_manager_job.cc b/net/dns/host_resolver_manager_job.cc
 --- a/net/dns/host_resolver_manager_job.cc
 +++ b/net/dns/host_resolver_manager_job.cc
-@@ -122,11 +122,15 @@
+@@ -122,11 +122,15 @@ bool HostResolverManager::JobKey::operator<(const JobKey& other) const {
    // `GetTargetNetwork()` for more details.
    return std::forward_as_tuple(query_types.ToEnumBitmask(), flags, source,
                                 secure_dns_mode, &*resolve_context, host,
@@ -1417,7 +1417,7 @@ diff --git a/net/dns/host_resolver_manager_job.cc b/net/dns/host_resolver_manage
  }
  
  bool HostResolverManager::JobKey::operator==(const JobKey& other) const {
-@@ -848,7 +852,8 @@
+@@ -848,7 +852,8 @@ void HostResolverManager::Job::StartDnsTask(
        key_.query_types, &*key_.resolve_context, attempt_mode,
        key_.secure_dns_mode, key_.GetTargetNetwork(), this, net_log_,
        tick_clock_, !tasks_.empty() /* fallback_available */,
@@ -1430,7 +1430,7 @@ diff --git a/net/dns/host_resolver_manager_job.cc b/net/dns/host_resolver_manage
 diff --git a/net/dns/host_resolver_manager_job.h b/net/dns/host_resolver_manager_job.h
 --- a/net/dns/host_resolver_manager_job.h
 +++ b/net/dns/host_resolver_manager_job.h
-@@ -56,6 +56,8 @@
+@@ -56,6 +56,8 @@ struct HostResolverManager::JobKey {
    HostResolverFlags flags;
    HostResolverSource source;
    SecureDnsMode secure_dns_mode;
@@ -1450,7 +1450,7 @@ diff --git a/net/dns/host_resolver_manager_request_impl.cc b/net/dns/host_resolv
  #include "net/http/http_network_session.h"
  #include "net/log/net_log_with_source.h"
  #include "net/socket/client_socket_factory.h"
-@@ -93,6 +94,16 @@
+@@ -93,6 +94,16 @@ int HostResolverManager::RequestImpl::Start(CompletionOnceCallback callback) {
      return ERR_NAME_NOT_RESOLVED;
    }
  
@@ -1478,7 +1478,7 @@ diff --git a/net/dns/host_resolver_manager_service_endpoint_request_impl.cc b/ne
  #include "net/http/http_network_session.h"
  #include "net/socket/client_socket_factory.h"
  #include "net/url_request/url_request_context.h"
-@@ -96,6 +97,14 @@
+@@ -96,6 +97,14 @@ int HostResolverManager::ServiceEndpointRequestImpl::Start(Delegate* delegate) {
      return HostResolver::SquashErrorCode(ERR_CONTEXT_SHUT_DOWN);
    }
  
@@ -1496,7 +1496,7 @@ diff --git a/net/dns/host_resolver_manager_service_endpoint_request_impl.cc b/ne
 diff --git a/net/dns/resolve_context.cc b/net/dns/resolve_context.cc
 --- a/net/dns/resolve_context.cc
 +++ b/net/dns/resolve_context.cc
-@@ -162,13 +162,15 @@
+@@ -162,13 +162,15 @@ ResolveContext::~ResolveContext() = default;
  std::unique_ptr<DnsServerIterator> ResolveContext::GetDohIterator(
      const DnsConfig& config,
      const SecureDnsMode& mode,
@@ -1517,7 +1517,7 @@ diff --git a/net/dns/resolve_context.cc b/net/dns/resolve_context.cc
 diff --git a/net/dns/resolve_context.h b/net/dns/resolve_context.h
 --- a/net/dns/resolve_context.h
 +++ b/net/dns/resolve_context.h
-@@ -103,9 +103,11 @@
+@@ -103,9 +103,11 @@ class NET_EXPORT_PRIVATE ResolveContext : public base::CheckedObserver {
    ~ResolveContext() override;
  
    // Returns an iterator for DoH DNS servers.
@@ -1535,7 +1535,7 @@ diff --git a/net/dns/resolve_context.h b/net/dns/resolve_context.h
 diff --git a/net/http/http_request_info.h b/net/http/http_request_info.h
 --- a/net/http/http_request_info.h
 +++ b/net/http/http_request_info.h
-@@ -89,6 +89,11 @@
+@@ -89,6 +89,11 @@ struct NET_EXPORT HttpRequestInfo {
  
    // Network traffic annotation received from URL request.
    MutableNetworkTrafficAnnotationTag traffic_annotation;
@@ -1550,7 +1550,7 @@ diff --git a/net/http/http_request_info.h b/net/http/http_request_info.h
 diff --git a/net/http/http_stream_factory.cc b/net/http/http_stream_factory.cc
 --- a/net/http/http_stream_factory.cc
 +++ b/net/http/http_stream_factory.cc
-@@ -101,6 +101,7 @@
+@@ -101,6 +101,7 @@ HttpStreamFactory::StreamRequestInfo::StreamRequestInfo(
        method(http_request_info.method),
        network_anonymization_key(http_request_info.network_anonymization_key),
        traffic_annotation(http_request_info.traffic_annotation),
@@ -1561,7 +1561,7 @@ diff --git a/net/http/http_stream_factory.cc b/net/http/http_stream_factory.cc
 diff --git a/net/http/http_stream_factory.h b/net/http/http_stream_factory.h
 --- a/net/http/http_stream_factory.h
 +++ b/net/http/http_stream_factory.h
-@@ -97,6 +97,7 @@
+@@ -97,6 +97,7 @@ class NET_EXPORT HttpStreamFactory {
      std::string method;
      NetworkAnonymizationKey network_anonymization_key;
      MutableNetworkTrafficAnnotationTag traffic_annotation;
@@ -1572,7 +1572,7 @@ diff --git a/net/http/http_stream_factory.h b/net/http/http_stream_factory.h
 diff --git a/net/http/http_stream_factory_job.cc b/net/http/http_stream_factory_job.cc
 --- a/net/http/http_stream_factory_job.cc
 +++ b/net/http/http_stream_factory_job.cc
-@@ -830,7 +830,8 @@
+@@ -834,7 +834,8 @@ int HttpStreamFactory::Job::DoInitConnectionImpl() {
          proxy_info_, allowed_bad_certs_, request_info_.privacy_mode,
          request_info_.network_anonymization_key,
          request_info_.secure_dns_policy, request_info_.target_network, net_log_,
@@ -1582,7 +1582,7 @@ diff --git a/net/http/http_stream_factory_job.cc b/net/http/http_stream_factory_
    }
  
    ClientSocketPool::ProxyAuthCallback proxy_auth_callback =
-@@ -843,7 +844,8 @@
+@@ -847,7 +848,8 @@ int HttpStreamFactory::Job::DoInitConnectionImpl() {
          destination_, request_info_.load_flags, priority_, session_,
          proxy_info_, allowed_bad_certs_, request_info_.privacy_mode,
          request_info_.network_anonymization_key, request_info_.target_network,
@@ -1592,7 +1592,7 @@ diff --git a/net/http/http_stream_factory_job.cc b/net/http/http_stream_factory_
    }
  
    return InitSocketHandleForHttpRequest(
-@@ -851,7 +853,8 @@
+@@ -855,7 +857,8 @@ int HttpStreamFactory::Job::DoInitConnectionImpl() {
        allowed_bad_certs_, request_info_.privacy_mode,
        request_info_.network_anonymization_key, request_info_.secure_dns_policy,
        request_info_.socket_tag, request_info_.target_network, net_log_,
@@ -1602,7 +1602,7 @@ diff --git a/net/http/http_stream_factory_job.cc b/net/http/http_stream_factory_
  }
  
  int HttpStreamFactory::Job::DoInitConnectionImplQuic() {
-@@ -906,7 +909,7 @@
+@@ -910,7 +913,7 @@ int HttpStreamFactory::Job::DoInitConnectionImplQuic() {
        request_info_.target_network, net_log_, &net_error_details_, initiator,
        management_config_,
        base::BindOnce(&Job::OnFailedOnDefaultNetwork, ptr_factory_.GetWeakPtr()),
@@ -1614,7 +1614,7 @@ diff --git a/net/http/http_stream_factory_job.cc b/net/http/http_stream_factory_
 diff --git a/net/http/http_stream_factory_job_controller.cc b/net/http/http_stream_factory_job_controller.cc
 --- a/net/http/http_stream_factory_job_controller.cc
 +++ b/net/http/http_stream_factory_job_controller.cc
-@@ -1648,7 +1648,7 @@
+@@ -1649,7 +1649,7 @@ void HttpStreamFactory::JobController::SwitchToHttpStreamPool() {
        request_info_.secure_dns_policy, disable_cert_network_fetches,
        advertised_alt_svc_.info, advertised_alt_svc_.state, allowed_alpns,
        request_info_.load_flags, proxy_info_, request_info_.target_network,
@@ -1626,7 +1626,7 @@ diff --git a/net/http/http_stream_factory_job_controller.cc b/net/http/http_stre
 diff --git a/net/http/http_stream_key.cc b/net/http/http_stream_key.cc
 --- a/net/http/http_stream_key.cc
 +++ b/net/http/http_stream_key.cc
-@@ -29,7 +29,8 @@
+@@ -29,7 +29,8 @@ HttpStreamKey::HttpStreamKey(
      SecureDnsPolicy secure_dns_policy,
      bool disable_cert_network_fetches,
      handles::NetworkHandle target_network,
@@ -1636,7 +1636,7 @@ diff --git a/net/http/http_stream_key.cc b/net/http/http_stream_key.cc
      : destination_(std::move(destination)),
        privacy_mode_(privacy_mode),
        socket_tag_(std::move(socket_tag)),
-@@ -40,7 +41,8 @@
+@@ -40,7 +41,8 @@ HttpStreamKey::HttpStreamKey(
        secure_dns_policy_(secure_dns_policy),
        disable_cert_network_fetches_(disable_cert_network_fetches),
        target_network_(target_network),
@@ -1646,7 +1646,7 @@ diff --git a/net/http/http_stream_key.cc b/net/http/http_stream_key.cc
    CHECK(socket_tag_ == SocketTag()) << "Socket tag is not supported yet";
  
    // Should only have an alt service for HTTPS requests.
-@@ -60,12 +62,12 @@
+@@ -60,12 +62,12 @@ bool HttpStreamKey::operator==(const HttpStreamKey& other) const = default;
  bool HttpStreamKey::operator<(const HttpStreamKey& other) const {
    return std::tie(destination_, privacy_mode_, socket_tag_,
                    network_anonymization_key_, secure_dns_policy_,
@@ -1662,7 +1662,7 @@ diff --git a/net/http/http_stream_key.cc b/net/http/http_stream_key.cc
  }
  
  std::string HttpStreamKey::ToString() const {
-@@ -138,7 +140,7 @@
+@@ -138,7 +140,7 @@ QuicSessionAliasKey HttpStreamKey::CalculateQuicSessionAliasKey() const {
        ProxyChain::Direct(), SessionUsage::kDestination, socket_tag(),
        network_anonymization_key(), secure_dns_policy(),
        /*require_dns_https_alpn=*/false, disable_cert_network_fetches(),
@@ -1674,7 +1674,7 @@ diff --git a/net/http/http_stream_key.cc b/net/http/http_stream_key.cc
 diff --git a/net/http/http_stream_key.h b/net/http/http_stream_key.h
 --- a/net/http/http_stream_key.h
 +++ b/net/http/http_stream_key.h
-@@ -45,7 +45,8 @@
+@@ -45,7 +45,8 @@ class NET_EXPORT_PRIVATE HttpStreamKey {
        SecureDnsPolicy secure_dns_policy,
        bool disable_cert_network_fetches,
        handles::NetworkHandle target_network,
@@ -1684,7 +1684,7 @@ diff --git a/net/http/http_stream_key.h b/net/http/http_stream_key.h
  
    ~HttpStreamKey();
  
-@@ -72,6 +73,9 @@
+@@ -72,6 +73,9 @@ class NET_EXPORT_PRIVATE HttpStreamKey {
    }
  
    handles::NetworkHandle target_network() const { return target_network_; }
@@ -1694,7 +1694,7 @@ diff --git a/net/http/http_stream_key.h b/net/http/http_stream_key.h
  
    std::string ToString() const;
  
-@@ -112,6 +116,7 @@
+@@ -112,6 +116,7 @@ class NET_EXPORT_PRIVATE HttpStreamKey {
    bool disable_cert_network_fetches_ = false;
    handles::NetworkHandle target_network_ = handles::kInvalidNetworkHandle;
    std::optional<AlternativeService> alt_service_;
@@ -1705,7 +1705,7 @@ diff --git a/net/http/http_stream_key.h b/net/http/http_stream_key.h
 diff --git a/net/http/http_stream_pool_attempt_manager.cc b/net/http/http_stream_pool_attempt_manager.cc
 --- a/net/http/http_stream_pool_attempt_manager.cc
 +++ b/net/http/http_stream_pool_attempt_manager.cc
-@@ -1136,6 +1136,8 @@
+@@ -1136,6 +1136,8 @@ void HttpStreamPool::AttemptManager::ResolveServiceEndpoint(
    HostResolver::ResolveHostParameters parameters;
    parameters.initial_priority = initial_priority;
    parameters.secure_dns_policy = stream_key().secure_dns_policy();
@@ -1717,7 +1717,7 @@ diff --git a/net/http/http_stream_pool_attempt_manager.cc b/net/http/http_stream
 diff --git a/net/http/http_stream_pool_job_controller.cc b/net/http/http_stream_pool_job_controller.cc
 --- a/net/http/http_stream_pool_job_controller.cc
 +++ b/net/http/http_stream_pool_job_controller.cc
-@@ -123,7 +123,8 @@
+@@ -123,7 +123,8 @@ HttpStreamPool::JobController::CalculateAlternative(
        request_info.socket_tag, request_info.network_anonymization_key,
        request_info.secure_dns_policy, request_info.disable_cert_network_fetches,
        request_info.target_network,
@@ -1727,7 +1727,7 @@ diff --git a/net/http/http_stream_pool_job_controller.cc b/net/http/http_stream_
  
    quic::ParsedQuicVersion quic_version = quic::ParsedQuicVersion::Unsupported();
    std::optional<QuicSessionAliasKey> quic_key;
-@@ -162,7 +163,9 @@
+@@ -162,7 +163,9 @@ HttpStreamPool::JobController::JobController(
                           request_info.network_anonymization_key,
                           request_info.secure_dns_policy,
                           request_info.disable_cert_network_fetches,
@@ -1741,7 +1741,7 @@ diff --git a/net/http/http_stream_pool_job_controller.cc b/net/http/http_stream_
 diff --git a/net/http/http_stream_pool_request_info.cc b/net/http/http_stream_pool_request_info.cc
 --- a/net/http/http_stream_pool_request_info.cc
 +++ b/net/http/http_stream_pool_request_info.cc
-@@ -29,7 +29,8 @@
+@@ -29,7 +29,8 @@ HttpStreamPoolRequestInfo::HttpStreamPoolRequestInfo(
      int load_flags,
      ProxyInfo proxy_info,
      handles::NetworkHandle target_network,
@@ -1751,7 +1751,7 @@ diff --git a/net/http/http_stream_pool_request_info.cc b/net/http/http_stream_po
      : destination(std::move(destination)),
        privacy_mode(privacy_mode),
        socket_tag(std::move(socket_tag)),
-@@ -44,8 +45,8 @@
+@@ -44,8 +45,8 @@ HttpStreamPoolRequestInfo::HttpStreamPoolRequestInfo(
        load_flags(load_flags),
        proxy_info(std::move(proxy_info)),
        target_network(target_network),
@@ -1765,7 +1765,7 @@ diff --git a/net/http/http_stream_pool_request_info.cc b/net/http/http_stream_po
 diff --git a/net/http/http_stream_pool_request_info.h b/net/http/http_stream_pool_request_info.h
 --- a/net/http/http_stream_pool_request_info.h
 +++ b/net/http/http_stream_pool_request_info.h
-@@ -34,7 +34,8 @@
+@@ -34,7 +34,8 @@ struct NET_EXPORT_PRIVATE HttpStreamPoolRequestInfo {
                              int load_flags,
                              ProxyInfo proxy_info,
                              handles::NetworkHandle target_network,
@@ -1775,7 +1775,7 @@ diff --git a/net/http/http_stream_pool_request_info.h b/net/http/http_stream_poo
  
    HttpStreamPoolRequestInfo(HttpStreamPoolRequestInfo&&);
    HttpStreamPoolRequestInfo& operator=(HttpStreamPoolRequestInfo&&);
-@@ -66,6 +67,7 @@
+@@ -66,6 +67,7 @@ struct NET_EXPORT_PRIVATE HttpStreamPoolRequestInfo {
    handles::NetworkHandle target_network = handles::kInvalidNetworkHandle;
  
    NetLogWithSource factory_job_controller_net_log;
@@ -1786,7 +1786,7 @@ diff --git a/net/http/http_stream_pool_request_info.h b/net/http/http_stream_poo
 diff --git a/net/nqe/network_quality_estimator_util.cc b/net/nqe/network_quality_estimator_util.cc
 --- a/net/nqe/network_quality_estimator_util.cc
 +++ b/net/nqe/network_quality_estimator_util.cc
-@@ -27,10 +27,13 @@
+@@ -27,10 +27,13 @@ bool IsPrivateHost(HostResolver* host_resolver,
                     url::SchemeHostPort scheme_host_port,
                     const NetworkAnonymizationKey& network_anonymization_key,
                     handles::NetworkHandle target_network,
@@ -1801,7 +1801,7 @@ diff --git a/net/nqe/network_quality_estimator_util.cc b/net/nqe/network_quality
    std::unique_ptr<HostResolver::ResolveHostRequest> request =
        host_resolver->CreateRequest(std::move(scheme_host_port),
                                     network_anonymization_key, target_network,
-@@ -59,10 +62,13 @@
+@@ -59,10 +62,13 @@ bool IsRequestForPrivateHost(const URLRequest& request,
                               NetLogWithSource net_log) {
    // Using the request's NetworkAnonymizationKey isn't necessary for privacy
    // reasons, but is needed to maximize the chances of a cache hit.
@@ -1822,7 +1822,7 @@ diff --git a/net/nqe/network_quality_estimator_util.cc b/net/nqe/network_quality
 diff --git a/net/quic/dedicated_web_transport_http3_client.cc b/net/quic/dedicated_web_transport_http3_client.cc
 --- a/net/quic/dedicated_web_transport_http3_client.cc
 +++ b/net/quic/dedicated_web_transport_http3_client.cc
-@@ -454,7 +454,8 @@
+@@ -488,7 +488,8 @@ DedicatedWebTransportHttp3Client::DedicatedWebTransportHttp3Client(
      handles::NetworkHandle target_network,
      URLRequestContext* context,
      const WebTransportParameters& parameters)
@@ -1832,7 +1832,7 @@ diff --git a/net/quic/dedicated_web_transport_http3_client.cc b/net/quic/dedicat
        origin_(origin),
        anonymization_key_(anonymization_key),
        target_network_(target_network),
-@@ -698,9 +699,11 @@
+@@ -765,9 +766,11 @@ int DedicatedWebTransportHttp3Client::DoCheckProxyComplete(int rv) {
  int DedicatedWebTransportHttp3Client::DoResolveHost() {
    next_connect_state_ = CONNECT_STATE_RESOLVE_HOST_COMPLETE;
    HostResolver::ResolveHostParameters parameters;
@@ -1848,7 +1848,7 @@ diff --git a/net/quic/dedicated_web_transport_http3_client.cc b/net/quic/dedicat
 diff --git a/net/quic/dedicated_web_transport_http3_client.h b/net/quic/dedicated_web_transport_http3_client.h
 --- a/net/quic/dedicated_web_transport_http3_client.h
 +++ b/net/quic/dedicated_web_transport_http3_client.h
-@@ -163,6 +163,7 @@
+@@ -176,6 +176,7 @@ class NET_EXPORT DedicatedWebTransportHttp3Client
                             quic::QuicErrorCode quic_error,
                             std::string_view details);
  
@@ -1859,7 +1859,7 @@ diff --git a/net/quic/dedicated_web_transport_http3_client.h b/net/quic/dedicate
 diff --git a/net/quic/quic_session_key.cc b/net/quic/quic_session_key.cc
 --- a/net/quic/quic_session_key.cc
 +++ b/net/quic/quic_session_key.cc
-@@ -30,7 +30,8 @@
+@@ -30,7 +30,8 @@ QuicSessionKey::QuicSessionKey(
      SecureDnsPolicy secure_dns_policy,
      bool require_dns_https_alpn,
      bool disable_cert_verification_network_fetches,
@@ -1869,7 +1869,7 @@ diff --git a/net/quic/quic_session_key.cc b/net/quic/quic_session_key.cc
      : QuicSessionKey(host_port_pair.host(),
                       host_port_pair.port(),
                       privacy_mode,
-@@ -41,7 +42,8 @@
+@@ -41,7 +42,8 @@ QuicSessionKey::QuicSessionKey(
                       secure_dns_policy,
                       require_dns_https_alpn,
                       disable_cert_verification_network_fetches,
@@ -1879,7 +1879,7 @@ diff --git a/net/quic/quic_session_key.cc b/net/quic/quic_session_key.cc
  
  QuicSessionKey::QuicSessionKey(
      std::string host,
-@@ -54,7 +56,8 @@
+@@ -54,7 +56,8 @@ QuicSessionKey::QuicSessionKey(
      SecureDnsPolicy secure_dns_policy,
      bool require_dns_https_alpn,
      bool disable_cert_verification_network_fetches,
@@ -1889,7 +1889,7 @@ diff --git a/net/quic/quic_session_key.cc b/net/quic/quic_session_key.cc
      : QuicSessionKey(quic::QuicServerId(std::move(host), port),
                       privacy_mode,
                       proxy_chain,
-@@ -64,7 +67,8 @@
+@@ -64,7 +67,8 @@ QuicSessionKey::QuicSessionKey(
                       secure_dns_policy,
                       require_dns_https_alpn,
                       disable_cert_verification_network_fetches,
@@ -1899,7 +1899,7 @@ diff --git a/net/quic/quic_session_key.cc b/net/quic/quic_session_key.cc
  
  QuicSessionKey::QuicSessionKey(
      const quic::QuicServerId& server_id,
-@@ -76,7 +80,8 @@
+@@ -76,7 +80,8 @@ QuicSessionKey::QuicSessionKey(
      SecureDnsPolicy secure_dns_policy,
      bool require_dns_https_alpn,
      bool disable_cert_verification_network_fetches,
@@ -1909,7 +1909,7 @@ diff --git a/net/quic/quic_session_key.cc b/net/quic/quic_session_key.cc
      : server_id_(server_id),
        privacy_mode_(privacy_mode),
        proxy_chain_(proxy_chain),
-@@ -90,7 +95,8 @@
+@@ -90,7 +95,8 @@ QuicSessionKey::QuicSessionKey(
        require_dns_https_alpn_(require_dns_https_alpn),
        disable_cert_verification_network_fetches_(
            disable_cert_verification_network_fetches),
@@ -1919,7 +1919,7 @@ diff --git a/net/quic/quic_session_key.cc b/net/quic/quic_session_key.cc
  
  QuicSessionKey::QuicSessionKey(const QuicSessionKey& other) = default;
  QuicSessionKey::QuicSessionKey(QuicSessionKey&& other) = default;
-@@ -104,13 +110,14 @@
+@@ -104,13 +110,14 @@ bool QuicSessionKey::operator<(const QuicSessionKey& other) const {
    return std::tie(port, server_id_.host(), privacy_mode_, proxy_chain_,
                    session_usage_, socket_tag_, network_anonymization_key_,
                    secure_dns_policy_, require_dns_https_alpn_,
@@ -1936,7 +1936,7 @@ diff --git a/net/quic/quic_session_key.cc b/net/quic/quic_session_key.cc
  }
  bool QuicSessionKey::operator==(const QuicSessionKey& other) const {
    return server_id_.port() == other.server_id_.port() &&
-@@ -124,7 +131,8 @@
+@@ -124,7 +131,8 @@ bool QuicSessionKey::operator==(const QuicSessionKey& other) const {
           require_dns_https_alpn_ == other.require_dns_https_alpn_ &&
           disable_cert_verification_network_fetches_ ==
               other.disable_cert_verification_network_fetches_ &&
@@ -1946,7 +1946,7 @@ diff --git a/net/quic/quic_session_key.cc b/net/quic/quic_session_key.cc
  }
  
  bool QuicSessionKey::CanUseForAliasing(const QuicSessionKey& other) const {
-@@ -137,7 +145,8 @@
+@@ -137,7 +145,8 @@ bool QuicSessionKey::CanUseForAliasing(const QuicSessionKey& other) const {
           require_dns_https_alpn_ == other.require_dns_https_alpn_ &&
           disable_cert_verification_network_fetches_ ==
               other.disable_cert_verification_network_fetches_ &&
@@ -1959,7 +1959,7 @@ diff --git a/net/quic/quic_session_key.cc b/net/quic/quic_session_key.cc
 diff --git a/net/quic/quic_session_key.h b/net/quic/quic_session_key.h
 --- a/net/quic/quic_session_key.h
 +++ b/net/quic/quic_session_key.h
-@@ -33,7 +33,8 @@
+@@ -33,7 +33,8 @@ class NET_EXPORT_PRIVATE QuicSessionKey {
                   SecureDnsPolicy secure_dns_policy,
                   bool require_dns_https_alpn,
                   bool disable_cert_verification_network_fetches,
@@ -1969,7 +1969,7 @@ diff --git a/net/quic/quic_session_key.h b/net/quic/quic_session_key.h
    QuicSessionKey(std::string host,
                   uint16_t port,
                   PrivacyMode privacy_mode,
-@@ -44,7 +45,8 @@
+@@ -44,7 +45,8 @@ class NET_EXPORT_PRIVATE QuicSessionKey {
                   SecureDnsPolicy secure_dns_policy,
                   bool require_dns_https_alpn,
                   bool disable_cert_verification_network_fetches,
@@ -1979,7 +1979,7 @@ diff --git a/net/quic/quic_session_key.h b/net/quic/quic_session_key.h
    QuicSessionKey(const quic::QuicServerId& server_id,
                   PrivacyMode privacy_mode,
                   const ProxyChain& proxy_chain,
-@@ -54,7 +56,8 @@
+@@ -54,7 +56,8 @@ class NET_EXPORT_PRIVATE QuicSessionKey {
                   SecureDnsPolicy secure_dns_policy,
                   bool require_dns_https_alpn,
                   bool disable_cert_verification_network_fetches,
@@ -1989,7 +1989,7 @@ diff --git a/net/quic/quic_session_key.h b/net/quic/quic_session_key.h
    QuicSessionKey(const QuicSessionKey& other);
    QuicSessionKey(QuicSessionKey&& other);
    QuicSessionKey& operator=(const QuicSessionKey& other);
-@@ -100,6 +103,9 @@
+@@ -100,6 +103,9 @@ class NET_EXPORT_PRIVATE QuicSessionKey {
    }
  
    handles::NetworkHandle target_network() const { return target_network_; }
@@ -1999,7 +1999,7 @@ diff --git a/net/quic/quic_session_key.h b/net/quic/quic_session_key.h
  
   private:
    quic::QuicServerId server_id_;
-@@ -113,6 +119,7 @@
+@@ -113,6 +119,7 @@ class NET_EXPORT_PRIVATE QuicSessionKey {
    bool require_dns_https_alpn_ = false;
    bool disable_cert_verification_network_fetches_ = false;
    handles::NetworkHandle target_network_ = handles::kInvalidNetworkHandle;
@@ -2010,7 +2010,7 @@ diff --git a/net/quic/quic_session_key.h b/net/quic/quic_session_key.h
 diff --git a/net/quic/quic_session_pool.cc b/net/quic/quic_session_pool.cc
 --- a/net/quic/quic_session_pool.cc
 +++ b/net/quic/quic_session_pool.cc
-@@ -434,7 +434,8 @@
+@@ -439,7 +439,8 @@ int QuicSessionRequest::Request(
      MultiplexedSessionCreationInitiator session_creation_initiator,
      std::optional<ConnectionManagementConfig> management_config,
      CompletionOnceCallback failed_on_default_network_callback,
@@ -2020,7 +2020,7 @@ diff --git a/net/quic/quic_session_pool.cc b/net/quic/quic_session_pool.cc
    DCHECK_EQ(quic_version.IsKnown(), !require_dns_https_alpn);
    DCHECK(net_error_details);
    DCHECK(callback_.is_null());
-@@ -452,11 +453,11 @@
+@@ -457,11 +458,11 @@ int QuicSessionRequest::Request(
        !!(cert_verify_flags & CertVerifier::VERIFY_DISABLE_NETWORK_FETCHES);
    CHECK(session_usage != SessionUsage::kProxy ||
          disable_cert_verification_network_fetches);
@@ -2040,7 +2040,7 @@ diff --git a/net/quic/quic_session_pool.cc b/net/quic/quic_session_pool.cc
 diff --git a/net/quic/quic_session_pool.h b/net/quic/quic_session_pool.h
 --- a/net/quic/quic_session_pool.h
 +++ b/net/quic/quic_session_pool.h
-@@ -181,7 +181,8 @@
+@@ -187,7 +187,8 @@ class NET_EXPORT_PRIVATE QuicSessionRequest {
                MultiplexedSessionCreationInitiator session_creation_initiator,
                std::optional<ConnectionManagementConfig> management_config,
                CompletionOnceCallback failed_on_default_network_callback,
@@ -2053,7 +2053,7 @@ diff --git a/net/quic/quic_session_pool.h b/net/quic/quic_session_pool.h
 diff --git a/net/quic/quic_session_pool_async_dns_job.cc b/net/quic/quic_session_pool_async_dns_job.cc
 --- a/net/quic/quic_session_pool_async_dns_job.cc
 +++ b/net/quic/quic_session_pool_async_dns_job.cc
-@@ -847,6 +847,8 @@
+@@ -926,6 +926,8 @@ int QuicSessionPool::AsyncDnsJob::DoResolveHost() {
    dns_resolution_start_time_ = base::TimeTicks::Now();
  
    HostResolver::ResolveHostParameters parameters;
@@ -2065,7 +2065,7 @@ diff --git a/net/quic/quic_session_pool_async_dns_job.cc b/net/quic/quic_session
 diff --git a/net/quic/quic_session_pool_direct_job.cc b/net/quic/quic_session_pool_direct_job.cc
 --- a/net/quic/quic_session_pool_direct_job.cc
 +++ b/net/quic/quic_session_pool_direct_job.cc
-@@ -138,6 +138,8 @@
+@@ -138,6 +138,8 @@ int QuicSessionPool::DirectJob::DoResolveHost() {
    io_state_ = STATE_RESOLVE_HOST_COMPLETE;
  
    HostResolver::ResolveHostParameters parameters;
@@ -2077,7 +2077,7 @@ diff --git a/net/quic/quic_session_pool_direct_job.cc b/net/quic/quic_session_po
 diff --git a/net/quic/web_transport_client.h b/net/quic/web_transport_client.h
 --- a/net/quic/web_transport_client.h
 +++ b/net/quic/web_transport_client.h
-@@ -123,6 +123,7 @@
+@@ -116,6 +116,7 @@ class NET_EXPORT WebTransportClientVisitor {
  
  // Parameters that determine the way WebTransport session is established.
  struct NET_EXPORT WebTransportParameters {
@@ -2088,7 +2088,7 @@ diff --git a/net/quic/web_transport_client.h b/net/quic/web_transport_client.h
 diff --git a/net/socket/client_socket_pool.cc b/net/socket/client_socket_pool.cc
 --- a/net/socket/client_socket_pool.cc
 +++ b/net/socket/client_socket_pool.cc
-@@ -125,7 +125,8 @@
+@@ -125,7 +125,8 @@ ClientSocketPool::GroupId::GroupId(
      NetworkAnonymizationKey network_anonymization_key,
      SecureDnsPolicy secure_dns_policy,
      bool disable_cert_network_fetches,
@@ -2098,7 +2098,7 @@ diff --git a/net/socket/client_socket_pool.cc b/net/socket/client_socket_pool.cc
      : destination_(std::move(destination)),
        privacy_mode_(privacy_mode),
        network_anonymization_key_(
-@@ -134,7 +135,8 @@
+@@ -134,7 +135,8 @@ ClientSocketPool::GroupId::GroupId(
                : NetworkAnonymizationKey()),
        secure_dns_policy_(secure_dns_policy),
        disable_cert_network_fetches_(disable_cert_network_fetches),
@@ -2108,7 +2108,7 @@ diff --git a/net/socket/client_socket_pool.cc b/net/socket/client_socket_pool.cc
    DCHECK(destination_.IsValid());
  
    // ClientSocketPool only expected to be used for HTTP/HTTPS/WS/WSS cases, and
-@@ -260,7 +262,8 @@
+@@ -260,7 +262,8 @@ std::unique_ptr<ConnectJob> ClientSocketPool::CreateConnectJob(
        group_id.privacy_mode(), resolution_callback, request_priority,
        socket_tag, group_id.network_anonymization_key(),
        group_id.secure_dns_policy(), group_id.disable_cert_network_fetches(),
@@ -2121,7 +2121,7 @@ diff --git a/net/socket/client_socket_pool.cc b/net/socket/client_socket_pool.cc
 diff --git a/net/socket/client_socket_pool.h b/net/socket/client_socket_pool.h
 --- a/net/socket/client_socket_pool.h
 +++ b/net/socket/client_socket_pool.h
-@@ -132,7 +132,8 @@
+@@ -132,7 +132,8 @@ class NET_EXPORT ClientSocketPool : public LowerLayeredPool {
              NetworkAnonymizationKey network_anonymization_key,
              SecureDnsPolicy secure_dns_policy,
              bool disable_cert_network_fetches,
@@ -2131,7 +2131,7 @@ diff --git a/net/socket/client_socket_pool.h b/net/socket/client_socket_pool.h
      GroupId(const GroupId& group_id);
  
      ~GroupId();
-@@ -155,6 +156,9 @@
+@@ -155,6 +156,9 @@ class NET_EXPORT ClientSocketPool : public LowerLayeredPool {
      }
  
      handles::NetworkHandle target_network() const { return target_network_; }
@@ -2141,7 +2141,7 @@ diff --git a/net/socket/client_socket_pool.h b/net/socket/client_socket_pool.h
  
      // Returns the group ID as a string, for logging.
      std::string ToString() const;
-@@ -182,6 +186,7 @@
+@@ -182,6 +186,7 @@ class NET_EXPORT ClientSocketPool : public LowerLayeredPool {
      bool disable_cert_network_fetches_;
  
      handles::NetworkHandle target_network_ = handles::kInvalidNetworkHandle;
@@ -2152,7 +2152,7 @@ diff --git a/net/socket/client_socket_pool.h b/net/socket/client_socket_pool.h
 diff --git a/net/socket/client_socket_pool_manager.cc b/net/socket/client_socket_pool_manager.cc
 --- a/net/socket/client_socket_pool_manager.cc
 +++ b/net/socket/client_socket_pool_manager.cc
-@@ -96,7 +96,8 @@
+@@ -96,7 +96,8 @@ int InitSocketPoolHelper(
      HttpNetworkSession::SocketPoolType socket_pool_type,
      CompletionOnceCallback callback,
      const ClientSocketPool::ProxyAuthCallback& proxy_auth_callback,
@@ -2162,7 +2162,7 @@ diff --git a/net/socket/client_socket_pool_manager.cc b/net/socket/client_socket
    DCHECK(endpoint.IsValid());
  
    session->ApplyTestingFixedPort(endpoint);
-@@ -105,7 +106,8 @@
+@@ -105,7 +106,8 @@ int InitSocketPoolHelper(
        !!(request_load_flags & LOAD_DISABLE_CERT_NETWORK_FETCHES);
    ClientSocketPool::GroupId connection_group(
        std::move(endpoint), privacy_mode, std::move(network_anonymization_key),
@@ -2172,7 +2172,7 @@ diff --git a/net/socket/client_socket_pool_manager.cc b/net/socket/client_socket
    scoped_refptr<ClientSocketPool::SocketParams> socket_params =
        CreateSocketParams(connection_group, allowed_bad_certs);
  
-@@ -226,7 +228,8 @@
+@@ -226,7 +228,8 @@ int InitSocketHandleForHttpRequest(
      const NetLogWithSource& net_log,
      ClientSocketHandle* socket_handle,
      CompletionOnceCallback callback,
@@ -2182,7 +2182,7 @@ diff --git a/net/socket/client_socket_pool_manager.cc b/net/socket/client_socket
    DCHECK(socket_handle);
    return InitSocketPoolHelper(
        std::move(endpoint), request_load_flags, request_priority, session,
-@@ -234,7 +237,8 @@
+@@ -234,7 +237,8 @@ int InitSocketHandleForHttpRequest(
        std::move(network_anonymization_key), secure_dns_policy, socket_tag,
        target_network, net_log, 0, socket_handle,
        HttpNetworkSession::SocketPoolType::kNormal, std::move(callback),
@@ -2192,7 +2192,7 @@ diff --git a/net/socket/client_socket_pool_manager.cc b/net/socket/client_socket
  }
  
  int InitSocketHandleForWebSocketRequest(
-@@ -250,7 +254,8 @@
+@@ -250,7 +254,8 @@ int InitSocketHandleForWebSocketRequest(
      const NetLogWithSource& net_log,
      ClientSocketHandle* socket_handle,
      CompletionOnceCallback callback,
@@ -2202,7 +2202,7 @@ diff --git a/net/socket/client_socket_pool_manager.cc b/net/socket/client_socket
    DCHECK(socket_handle);
  
    // QUIC proxies are currently not supported through this method.
-@@ -267,7 +272,8 @@
+@@ -267,7 +272,8 @@ int InitSocketHandleForWebSocketRequest(
        std::move(network_anonymization_key), SecureDnsPolicy::kAllow,
        SocketTag(), target_network, net_log, 0, socket_handle,
        HttpNetworkSession::SocketPoolType::kWebSocket, std::move(callback),
@@ -2212,7 +2212,7 @@ diff --git a/net/socket/client_socket_pool_manager.cc b/net/socket/client_socket
  }
  
  int PreconnectSocketsForHttpRequest(
-@@ -283,7 +289,8 @@
+@@ -283,7 +289,8 @@ int PreconnectSocketsForHttpRequest(
      handles::NetworkHandle target_network,
      const NetLogWithSource& net_log,
      int num_preconnect_streams,
@@ -2222,7 +2222,7 @@ diff --git a/net/socket/client_socket_pool_manager.cc b/net/socket/client_socket
    // Expect websocket schemes (ws and wss) to be converted to the http(s)
    // equivalent.
    DCHECK(endpoint.scheme() == url::kHttpScheme ||
-@@ -295,7 +302,8 @@
+@@ -295,7 +302,8 @@ int PreconnectSocketsForHttpRequest(
        std::move(network_anonymization_key), secure_dns_policy, SocketTag(),
        target_network, net_log, num_preconnect_streams, nullptr,
        HttpNetworkSession::SocketPoolType::kNormal, CompletionOnceCallback(),
@@ -2235,7 +2235,7 @@ diff --git a/net/socket/client_socket_pool_manager.cc b/net/socket/client_socket
 diff --git a/net/socket/client_socket_pool_manager.h b/net/socket/client_socket_pool_manager.h
 --- a/net/socket/client_socket_pool_manager.h
 +++ b/net/socket/client_socket_pool_manager.h
-@@ -97,7 +97,8 @@
+@@ -97,7 +97,8 @@ int InitSocketHandleForHttpRequest(
      const NetLogWithSource& net_log,
      ClientSocketHandle* socket_handle,
      CompletionOnceCallback callback,
@@ -2245,7 +2245,7 @@ diff --git a/net/socket/client_socket_pool_manager.h b/net/socket/client_socket_
  
  // A helper method that uses the passed in proxy information to initialize a
  // ClientSocketHandle with the relevant socket pool. Use this method for
-@@ -116,7 +117,8 @@
+@@ -116,7 +117,8 @@ int InitSocketHandleForWebSocketRequest(
      const NetLogWithSource& net_log,
      ClientSocketHandle* socket_handle,
      CompletionOnceCallback callback,
@@ -2255,7 +2255,7 @@ diff --git a/net/socket/client_socket_pool_manager.h b/net/socket/client_socket_
  
  // Similar to InitSocketHandleForHttpRequest except that it initiates the
  // desired number of preconnect streams from the relevant socket pool.
-@@ -133,7 +135,8 @@
+@@ -133,7 +135,8 @@ int PreconnectSocketsForHttpRequest(
      handles::NetworkHandle target_network,
      const NetLogWithSource& net_log,
      int num_preconnect_streams,
@@ -2268,7 +2268,7 @@ diff --git a/net/socket/client_socket_pool_manager.h b/net/socket/client_socket_
 diff --git a/net/socket/connect_job_factory.cc b/net/socket/connect_job_factory.cc
 --- a/net/socket/connect_job_factory.cc
 +++ b/net/socket/connect_job_factory.cc
-@@ -77,14 +77,15 @@
+@@ -77,14 +77,15 @@ std::unique_ptr<ConnectJob> ConnectJobFactory::CreateConnectJob(
      bool disable_cert_network_fetches,
      const CommonConnectJobParams* common_connect_job_params,
      handles::NetworkHandle target_network,
@@ -2292,7 +2292,7 @@ diff --git a/net/socket/connect_job_factory.cc b/net/socket/connect_job_factory.
  }
  
  std::unique_ptr<ConnectJob> ConnectJobFactory::CreateConnectJob(
-@@ -101,7 +102,8 @@
+@@ -101,7 +102,8 @@ std::unique_ptr<ConnectJob> ConnectJobFactory::CreateConnectJob(
      SecureDnsPolicy secure_dns_policy,
      const CommonConnectJobParams* common_connect_job_params,
      handles::NetworkHandle target_network,
@@ -2302,7 +2302,7 @@ diff --git a/net/socket/connect_job_factory.cc b/net/socket/connect_job_factory.
    SchemelessEndpoint schemeless_endpoint{using_ssl, std::move(endpoint)};
    return CreateConnectJob(
        std::move(schemeless_endpoint), proxy_chain, proxy_annotation_tag,
-@@ -109,7 +111,7 @@
+@@ -109,7 +111,7 @@ std::unique_ptr<ConnectJob> ConnectJobFactory::CreateConnectJob(
        force_tunnel, privacy_mode, resolution_callback, request_priority,
        socket_tag, network_anonymization_key, secure_dns_policy,
        /*disable_cert_network_fetches=*/false, common_connect_job_params,
@@ -2311,7 +2311,7 @@ diff --git a/net/socket/connect_job_factory.cc b/net/socket/connect_job_factory.
  }
  
  std::unique_ptr<ConnectJob> ConnectJobFactory::CreateConnectJob(
-@@ -128,13 +130,15 @@
+@@ -128,13 +130,15 @@ std::unique_ptr<ConnectJob> ConnectJobFactory::CreateConnectJob(
      bool disable_cert_network_fetches,
      const CommonConnectJobParams* common_connect_job_params,
      handles::NetworkHandle target_network,
@@ -2332,7 +2332,7 @@ diff --git a/net/socket/connect_job_factory.cc b/net/socket/connect_job_factory.
 diff --git a/net/socket/connect_job_factory.h b/net/socket/connect_job_factory.h
 --- a/net/socket/connect_job_factory.h
 +++ b/net/socket/connect_job_factory.h
-@@ -100,7 +100,8 @@
+@@ -100,7 +100,8 @@ class NET_EXPORT_PRIVATE ConnectJobFactory {
        bool disable_cert_network_fetches,
        const CommonConnectJobParams* common_connect_job_params,
        handles::NetworkHandle target_network,
@@ -2342,7 +2342,7 @@ diff --git a/net/socket/connect_job_factory.h b/net/socket/connect_job_factory.h
  
    // TODO(crbug.com/40181080): Rename to discourage use except in cases where
    // the scheme is non-standard or unknown.
-@@ -118,7 +119,8 @@
+@@ -118,7 +119,8 @@ class NET_EXPORT_PRIVATE ConnectJobFactory {
        SecureDnsPolicy secure_dns_policy,
        const CommonConnectJobParams* common_connect_job_params,
        handles::NetworkHandle target_network,
@@ -2352,7 +2352,7 @@ diff --git a/net/socket/connect_job_factory.h b/net/socket/connect_job_factory.h
  
   private:
    virtual std::unique_ptr<ConnectJob> CreateConnectJob(
-@@ -137,7 +139,8 @@
+@@ -137,7 +139,8 @@ class NET_EXPORT_PRIVATE ConnectJobFactory {
        bool disable_cert_network_fetches,
        const CommonConnectJobParams* common_connect_job_params,
        handles::NetworkHandle target_network,
@@ -2365,7 +2365,7 @@ diff --git a/net/socket/connect_job_factory.h b/net/socket/connect_job_factory.h
 diff --git a/net/socket/connect_job_params_factory.cc b/net/socket/connect_job_params_factory.cc
 --- a/net/socket/connect_job_params_factory.cc
 +++ b/net/socket/connect_job_params_factory.cc
-@@ -168,7 +168,8 @@
+@@ -168,7 +168,8 @@ ConnectJobParams CreateProxyParams(
      SecureDnsPolicy secure_dns_policy,
      const CommonConnectJobParams* common_connect_job_params,
      const NetworkAnonymizationKey& proxy_dns_network_anonymization_key,
@@ -2375,7 +2375,7 @@ diff --git a/net/socket/connect_job_params_factory.cc b/net/socket/connect_job_p
    const ProxyServer& proxy_server =
        proxy_chain.GetProxyServer(proxy_chain_index);
  
-@@ -235,14 +236,15 @@
+@@ -235,14 +236,15 @@ ConnectJobParams CreateProxyParams(
      params = ConnectJobParams(base::MakeRefCounted<TransportSocketParams>(
          proxy_server.host_port_pair(), proxy_dns_network_anonymization_key,
          secure_dns_policy, target_network, resolution_callback,
@@ -2393,7 +2393,7 @@ diff --git a/net/socket/connect_job_params_factory.cc b/net/socket/connect_job_p
    }
  
    // For secure connections, wrap the underlying connection params in SSL
-@@ -269,7 +271,7 @@
+@@ -269,7 +271,7 @@ ConnectJobParams CreateProxyParams(
      params = ConnectJobParams(base::MakeRefCounted<SOCKSSocketParams>(
          std::move(params), proxy_server.scheme() == ProxyServer::SCHEME_SOCKS5,
          ToHostPortPair(endpoint), network_anonymization_key,
@@ -2402,7 +2402,7 @@ diff --git a/net/socket/connect_job_params_factory.cc b/net/socket/connect_job_p
    }
  
    return params;
-@@ -291,7 +293,8 @@
+@@ -291,7 +293,8 @@ ConnectJobParams ConstructConnectJobParams(
      bool disable_cert_network_fetches,
      const CommonConnectJobParams* common_connect_job_params,
      const NetworkAnonymizationKey& proxy_dns_network_anonymization_key,
@@ -2412,7 +2412,7 @@ diff --git a/net/socket/connect_job_params_factory.cc b/net/socket/connect_job_p
    DCHECK(proxy_chain.IsValid());
  
    // Set up `ssl_config` if using SSL to the endpoint.
-@@ -323,7 +326,8 @@
+@@ -323,7 +326,8 @@ ConnectJobParams ConstructConnectJobParams(
      params = ConnectJobParams(base::MakeRefCounted<TransportSocketParams>(
          ToTransportEndpoint(endpoint), endpoint_network_anonymization_key,
          secure_dns_policy, target_network, resolution_callback,
@@ -2422,7 +2422,7 @@ diff --git a/net/socket/connect_job_params_factory.cc b/net/socket/connect_job_p
    } else {
      bool should_tunnel = force_tunnel || UsingSsl(endpoint) ||
                           !proxy_chain.is_get_to_proxy_allowed();
-@@ -334,7 +338,8 @@
+@@ -334,7 +338,8 @@ ConnectJobParams ConstructConnectJobParams(
          /*proxy_chain_index=*/proxy_chain.length() - 1, proxy_annotation_tag,
          resolution_callback, endpoint_network_anonymization_key,
          secure_dns_policy, common_connect_job_params,
@@ -2435,7 +2435,7 @@ diff --git a/net/socket/connect_job_params_factory.cc b/net/socket/connect_job_p
 diff --git a/net/socket/connect_job_params_factory.h b/net/socket/connect_job_params_factory.h
 --- a/net/socket/connect_job_params_factory.h
 +++ b/net/socket/connect_job_params_factory.h
-@@ -45,7 +45,8 @@
+@@ -45,7 +45,8 @@ NET_EXPORT_PRIVATE ConnectJobParams ConstructConnectJobParams(
      bool disable_cert_network_fetches,
      const CommonConnectJobParams* common_connect_job_params,
      const NetworkAnonymizationKey& proxy_dns_network_anonymization_key,
@@ -2448,7 +2448,7 @@ diff --git a/net/socket/connect_job_params_factory.h b/net/socket/connect_job_pa
 diff --git a/net/socket/socks_client_socket.cc b/net/socket/socks_client_socket.cc
 --- a/net/socket/socks_client_socket.cc
 +++ b/net/socket/socks_client_socket.cc
-@@ -65,7 +65,8 @@
+@@ -65,7 +65,8 @@ SOCKSClientSocket::SOCKSClientSocket(
      RequestPriority priority,
      HostResolver* host_resolver,
      SecureDnsPolicy secure_dns_policy,
@@ -2458,7 +2458,7 @@ diff --git a/net/socket/socks_client_socket.cc b/net/socket/socks_client_socket.
      : transport_socket_(std::move(transport_socket)),
        host_resolver_(host_resolver),
        secure_dns_policy_(secure_dns_policy),
-@@ -73,7 +74,8 @@
+@@ -73,7 +74,8 @@ SOCKSClientSocket::SOCKSClientSocket(
        network_anonymization_key_(network_anonymization_key),
        priority_(priority),
        net_log_(transport_socket_->NetLog()),
@@ -2468,7 +2468,7 @@ diff --git a/net/socket/socks_client_socket.cc b/net/socket/socks_client_socket.
  
  SOCKSClientSocket::~SOCKSClientSocket() {
    Disconnect();
-@@ -286,6 +288,8 @@
+@@ -286,6 +288,8 @@ int SOCKSClientSocket::DoResolveHost() {
    // SOCKS4 only supports IPv4 addresses, so only try getting the IPv4
    // addresses for the target host.
    HostResolver::ResolveHostParameters parameters;
@@ -2480,7 +2480,7 @@ diff --git a/net/socket/socks_client_socket.cc b/net/socket/socks_client_socket.
 diff --git a/net/socket/socks_client_socket.h b/net/socket/socks_client_socket.h
 --- a/net/socket/socks_client_socket.h
 +++ b/net/socket/socks_client_socket.h
-@@ -41,7 +41,8 @@
+@@ -41,7 +41,8 @@ class NET_EXPORT_PRIVATE SOCKSClientSocket : public StreamSocket {
                      RequestPriority priority,
                      HostResolver* host_resolver,
                      SecureDnsPolicy secure_dns_policy,
@@ -2490,7 +2490,7 @@ diff --git a/net/socket/socks_client_socket.h b/net/socket/socks_client_socket.h
  
    SOCKSClientSocket(const SOCKSClientSocket&) = delete;
    SOCKSClientSocket& operator=(const SOCKSClientSocket&) = delete;
-@@ -149,6 +150,7 @@
+@@ -149,6 +150,7 @@ class NET_EXPORT_PRIVATE SOCKSClientSocket : public StreamSocket {
  
    // Traffic annotation for socket control.
    NetworkTrafficAnnotationTag traffic_annotation_;
@@ -2501,7 +2501,7 @@ diff --git a/net/socket/socks_client_socket.h b/net/socket/socks_client_socket.h
 diff --git a/net/socket/socks_connect_job.cc b/net/socket/socks_connect_job.cc
 --- a/net/socket/socks_connect_job.cc
 +++ b/net/socket/socks_connect_job.cc
-@@ -28,12 +28,14 @@
+@@ -28,12 +28,14 @@ SOCKSSocketParams::SOCKSSocketParams(
      bool socks_v5,
      const HostPortPair& host_port_pair,
      const NetworkAnonymizationKey& network_anonymization_key,
@@ -2518,7 +2518,7 @@ diff --git a/net/socket/socks_connect_job.cc b/net/socket/socks_connect_job.cc
  
  SOCKSSocketParams::~SOCKSSocketParams() = default;
  
-@@ -186,7 +188,8 @@
+@@ -186,7 +188,8 @@ int SOCKSConnectJob::DoSOCKSConnect() {
          transport_connect_job_->PassSocket(), socks_params_->destination(),
          socks_params_->network_anonymization_key(), priority(), host_resolver(),
          socks_params_->transport_params()->secure_dns_policy(),
@@ -2531,7 +2531,7 @@ diff --git a/net/socket/socks_connect_job.cc b/net/socket/socks_connect_job.cc
 diff --git a/net/socket/socks_connect_job.h b/net/socket/socks_connect_job.h
 --- a/net/socket/socks_connect_job.h
 +++ b/net/socket/socks_connect_job.h
-@@ -34,7 +34,8 @@
+@@ -34,7 +34,8 @@ class NET_EXPORT_PRIVATE SOCKSSocketParams
                      bool socks_v5,
                      const HostPortPair& host_port_pair,
                      const NetworkAnonymizationKey& network_anonymization_key,
@@ -2541,7 +2541,7 @@ diff --git a/net/socket/socks_connect_job.h b/net/socket/socks_connect_job.h
  
    SOCKSSocketParams(const SOCKSSocketParams&) = delete;
    SOCKSSocketParams& operator=(const SOCKSSocketParams&) = delete;
-@@ -44,6 +45,9 @@
+@@ -44,6 +45,9 @@ class NET_EXPORT_PRIVATE SOCKSSocketParams
    }
    const HostPortPair& destination() const { return destination_; }
    bool is_socks_v5() const { return socks_v5_; }
@@ -2551,7 +2551,7 @@ diff --git a/net/socket/socks_connect_job.h b/net/socket/socks_connect_job.h
    const NetworkAnonymizationKey& network_anonymization_key() {
      return network_anonymization_key_;
    }
-@@ -64,6 +68,7 @@
+@@ -64,6 +68,7 @@ class NET_EXPORT_PRIVATE SOCKSSocketParams
    const NetworkAnonymizationKey network_anonymization_key_;
  
    NetworkTrafficAnnotationTag traffic_annotation_;
@@ -2562,7 +2562,7 @@ diff --git a/net/socket/socks_connect_job.h b/net/socket/socks_connect_job.h
 diff --git a/net/socket/tcp_connect_job.cc b/net/socket/tcp_connect_job.cc
 --- a/net/socket/tcp_connect_job.cc
 +++ b/net/socket/tcp_connect_job.cc
-@@ -222,6 +222,8 @@
+@@ -222,6 +222,8 @@ int TcpConnectJob::ConnectInternal() {
    int rv = OK;
    if (!endpoint_override_) {
      HostResolver::ResolveHostParameters parameters;
@@ -2574,7 +2574,7 @@ diff --git a/net/socket/tcp_connect_job.cc b/net/socket/tcp_connect_job.cc
 diff --git a/net/socket/transport_connect_job.cc b/net/socket/transport_connect_job.cc
 --- a/net/socket/transport_connect_job.cc
 +++ b/net/socket/transport_connect_job.cc
-@@ -62,8 +62,10 @@
+@@ -62,8 +62,10 @@ TransportSocketParams::TransportSocketParams(
      SecureDnsPolicy secure_dns_policy,
      handles::NetworkHandle target_network,
      OnHostResolutionCallback host_resolution_callback,
@@ -2586,7 +2586,7 @@ diff --git a/net/socket/transport_connect_job.cc b/net/socket/transport_connect_
        network_anonymization_key_(std::move(network_anonymization_key)),
        secure_dns_policy_(secure_dns_policy),
        target_network_(target_network),
-@@ -283,6 +285,8 @@
+@@ -283,6 +285,8 @@ int TransportConnectJob::DoResolveHost() {
    next_state_ = STATE_RESOLVE_HOST_COMPLETE;
  
    HostResolver::ResolveHostParameters parameters;
@@ -2598,7 +2598,7 @@ diff --git a/net/socket/transport_connect_job.cc b/net/socket/transport_connect_
 diff --git a/net/socket/transport_connect_job.h b/net/socket/transport_connect_job.h
 --- a/net/socket/transport_connect_job.h
 +++ b/net/socket/transport_connect_job.h
-@@ -58,12 +58,16 @@
+@@ -58,12 +58,16 @@ class NET_EXPORT_PRIVATE TransportSocketParams
                          SecureDnsPolicy secure_dns_policy,
                          handles::NetworkHandle target_network,
                          OnHostResolutionCallback host_resolution_callback,
@@ -2616,7 +2616,7 @@ diff --git a/net/socket/transport_connect_job.h b/net/socket/transport_connect_j
    const NetworkAnonymizationKey& network_anonymization_key() const {
      return network_anonymization_key_;
    }
-@@ -81,6 +85,7 @@
+@@ -81,6 +85,7 @@ class NET_EXPORT_PRIVATE TransportSocketParams
    ~TransportSocketParams();
  
    const Endpoint destination_;
@@ -2627,7 +2627,7 @@ diff --git a/net/socket/transport_connect_job.h b/net/socket/transport_connect_j
 diff --git a/net/url_request/url_request.cc b/net/url_request/url_request.cc
 --- a/net/url_request/url_request.cc
 +++ b/net/url_request/url_request.cc
-@@ -352,6 +352,10 @@
+@@ -352,6 +352,10 @@ base::DictValue URLRequest::GetStateAsValue(
    dict.Set("is_pending", is_pending_);
  
    dict.Set("traffic_annotation", traffic_annotation_.unique_id_hash_code);
@@ -2638,7 +2638,7 @@ diff --git a/net/url_request/url_request.cc b/net/url_request/url_request.cc
  
    if (status_ != OK)
      dict.Set("net_error", status_);
-@@ -647,15 +651,17 @@
+@@ -647,15 +651,17 @@ void URLRequest::Start() {
  
  ///////////////////////////////////////////////////////////////////////////////
  
@@ -2665,7 +2665,7 @@ diff --git a/net/url_request/url_request.cc b/net/url_request/url_request.cc
      : context_(context),
        net_log_(CreateNetLogWithSource(context->net_log(), net_log_source)),
        url_chain_(1, url),
-@@ -666,7 +672,8 @@
+@@ -666,7 +672,8 @@ URLRequest::URLRequest(base::PassKey<URLRequestContext> pass_key,
        redirect_limit_(kMaxRedirects),
        priority_(priority),
        creation_time_(base::TimeTicks::Now()),
@@ -2675,7 +2675,7 @@ diff --git a/net/url_request/url_request.cc b/net/url_request/url_request.cc
    // Sanity check out environment.
    DCHECK(base::SingleThreadTaskRunner::HasCurrentDefault());
  
-@@ -674,7 +681,8 @@
+@@ -674,7 +681,8 @@ URLRequest::URLRequest(base::PassKey<URLRequestContext> pass_key,
    net_log_.BeginEvent(NetLogEventType::REQUEST_ALIVE,
                        [&](NetLogCaptureMode capture_mode) {
                          return NetLogURLRequestConstructorParams(
@@ -2688,7 +2688,7 @@ diff --git a/net/url_request/url_request.cc b/net/url_request/url_request.cc
 diff --git a/net/url_request/url_request.h b/net/url_request/url_request.h
 --- a/net/url_request/url_request.h
 +++ b/net/url_request/url_request.h
-@@ -249,7 +249,8 @@
+@@ -249,7 +249,8 @@ class NET_EXPORT URLRequest : public base::SupportsUserData {
               NetworkTrafficAnnotationTag traffic_annotation,
               bool is_for_websockets,
               handles::NetworkHandle target_network,
@@ -2698,7 +2698,7 @@ diff --git a/net/url_request/url_request.h b/net/url_request/url_request.h
  
    URLRequest(const URLRequest&) = delete;
    URLRequest& operator=(const URLRequest&) = delete;
-@@ -816,6 +817,10 @@
+@@ -816,6 +817,10 @@ class NET_EXPORT URLRequest : public base::SupportsUserData {
    // or after the response headers are received.
    ConnectionAttempts GetConnectionAttempts() const;
  
@@ -2709,7 +2709,7 @@ diff --git a/net/url_request/url_request.h b/net/url_request/url_request.h
    const NetworkTrafficAnnotationTag& traffic_annotation() const {
      return traffic_annotation_;
    }
-@@ -1266,6 +1271,7 @@
+@@ -1266,6 +1271,7 @@ class NET_EXPORT URLRequest : public base::SupportsUserData {
    std::optional<base::flat_set<net::SourceStreamType>> accepted_stream_types_;
  
    const NetworkTrafficAnnotationTag traffic_annotation_;
@@ -2720,7 +2720,7 @@ diff --git a/net/url_request/url_request.h b/net/url_request/url_request.h
 diff --git a/net/url_request/url_request_context.cc b/net/url_request/url_request_context.cc
 --- a/net/url_request/url_request_context.cc
 +++ b/net/url_request/url_request_context.cc
-@@ -148,10 +148,12 @@
+@@ -148,10 +148,12 @@ std::unique_ptr<URLRequest> URLRequestContext::CreateRequest(
      NetworkTrafficAnnotationTag traffic_annotation,
      handles::NetworkHandle target_network,
      bool is_for_websockets,
@@ -2738,7 +2738,7 @@ diff --git a/net/url_request/url_request_context.cc b/net/url_request/url_reques
 diff --git a/net/url_request/url_request_context.h b/net/url_request/url_request_context.h
 --- a/net/url_request/url_request_context.h
 +++ b/net/url_request/url_request_context.h
-@@ -127,8 +127,8 @@
+@@ -127,8 +127,8 @@ class NET_EXPORT URLRequestContext final {
        NetworkTrafficAnnotationTag traffic_annotation,
        handles::NetworkHandle target_network,
        bool is_for_websockets = false,
@@ -2752,7 +2752,7 @@ diff --git a/net/url_request/url_request_context.h b/net/url_request/url_request
 diff --git a/net/url_request/url_request_http_job.cc b/net/url_request/url_request_http_job.cc
 --- a/net/url_request/url_request_http_job.cc
 +++ b/net/url_request/url_request_http_job.cc
-@@ -448,6 +448,8 @@
+@@ -448,6 +448,8 @@ void URLRequestHttpJob::Start() {
    request_info_.secure_dns_policy = request_->secure_dns_policy();
    request_info_.traffic_annotation =
        MutableNetworkTrafficAnnotationTag(request_->traffic_annotation());
@@ -2764,7 +2764,7 @@ diff --git a/net/url_request/url_request_http_job.cc b/net/url_request/url_reque
 diff --git a/net/url_request/url_request_netlog_params.cc b/net/url_request/url_request_netlog_params.cc
 --- a/net/url_request/url_request_netlog_params.cc
 +++ b/net/url_request/url_request_netlog_params.cc
-@@ -20,11 +20,16 @@
+@@ -20,11 +20,16 @@ base::DictValue NetLogURLRequestConstructorParams(
      const GURL& url,
      RequestPriority priority,
      NetworkTrafficAnnotationTag traffic_annotation,
@@ -2785,7 +2785,7 @@ diff --git a/net/url_request/url_request_netlog_params.cc b/net/url_request/url_
 diff --git a/net/url_request/url_request_netlog_params.h b/net/url_request/url_request_netlog_params.h
 --- a/net/url_request/url_request_netlog_params.h
 +++ b/net/url_request/url_request_netlog_params.h
-@@ -34,7 +34,8 @@
+@@ -34,7 +34,8 @@ NET_EXPORT base::DictValue NetLogURLRequestConstructorParams(
      const GURL& url,
      RequestPriority priority,
      NetworkTrafficAnnotationTag traffic_annotation,
@@ -2798,11 +2798,10 @@ diff --git a/net/url_request/url_request_netlog_params.h b/net/url_request/url_r
 diff --git a/services/network/BUILD.gn b/services/network/BUILD.gn
 --- a/services/network/BUILD.gn
 +++ b/services/network/BUILD.gn
-@@ -9,6 +9,25 @@
- import("//net/features.gni")
+@@ -10,6 +10,25 @@ import("//net/features.gni")
  import("//services/network/public/cpp/features.gni")
  import("//testing/libfuzzer/fuzzer_test.gni")
-+
+ 
 +import("//testing/test.gni")
 +import("//services/network/alloy.gni")
 +import("//build/buildflag_header.gni")
@@ -2821,19 +2820,20 @@ diff --git a/services/network/BUILD.gn b/services/network/BUILD.gn
 +  sources = [ "alloy_guard_test_main.cc", "alloy_guard_unittest.cc", "alloy_guard_network_unittest.cc", "alloy_guard_dns_unittest.cc", "alloy_test_dns_server.h" ]
 +  deps = [ ":alloy_guard", ":network_service", ":test_support", "//base/test:test_support", "//net:test_support", "//mojo/core/embedder", "//services/network/public/cpp:cpp_p2p", "//third_party/webrtc_overrides:webrtc_component", "//testing/gtest" ]
 +}
- 
++
  component("network_service") {
    sources = [
-@@ -274,6 +293,7 @@
+     "accept_ch_frame_interceptor.cc",
+@@ -274,6 +293,7 @@ component("network_service") {
+ 
    if (is_p2p_enabled) {
      sources += [
 +      "p2p/alloy_udp_policy.h",
        "p2p/socket.cc",
        "p2p/socket.h",
        "p2p/socket_manager.cc",
-       "p2p/socket_manager.h",
-@@ -359,6 +379,7 @@
-   configs += [ "//build/config/compiler:wexit_time_destructors" ]
+@@ -366,6 +386,7 @@ component("network_service") {
+   }
  
    deps = [
 +    ":alloy_guard",
@@ -2851,7 +2851,7 @@ diff --git a/services/network/cors/cors_url_loader_factory.cc b/services/network
  #include "services/network/cors/cors_url_loader.h"
  #include "services/network/cors/cors_util.h"
  #include "services/network/cors/preflight_controller.h"
-@@ -380,6 +381,16 @@
+@@ -380,6 +381,16 @@ void CorsURLLoaderFactory::CreateLoaderAndStart(
      const ResourceRequest& resource_request,
      mojo::PendingRemote<mojom::URLLoaderClient> client,
      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
@@ -2868,7 +2868,7 @@ diff --git a/services/network/cors/cors_url_loader_factory.cc b/services/network
    NOTREACHED() << "Non-const ref version of this method should be used as a "
                    "performance optimization.";
  }
-@@ -391,6 +402,16 @@
+@@ -391,6 +402,16 @@ void CorsURLLoaderFactory::CreateLoaderAndStart(
      ResourceRequest& resource_request,
      mojo::PendingRemote<mojom::URLLoaderClient> client,
      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
@@ -2896,7 +2896,7 @@ diff --git a/services/network/host_resolver.cc b/services/network/host_resolver.
  #include "services/network/public/cpp/host_resolver_mojom_traits.h"
  #include "services/network/public/mojom/host_resolver.mojom.h"
  #include "services/network/resolve_host_request.h"
-@@ -38,10 +39,17 @@
+@@ -38,10 +39,17 @@ std::optional<net::HostResolver::ResolveHostParameters>
  ConvertOptionalParameters(
      const mojom::ResolveHostParametersPtr& mojo_parameters) {
    if (!mojo_parameters) {
@@ -2915,7 +2915,7 @@ diff --git a/services/network/host_resolver.cc b/services/network/host_resolver.
    parameters.dns_query_type = mojo_parameters->dns_query_type;
    parameters.initial_priority = mojo_parameters->initial_priority;
    parameters.source = mojo_parameters->source;
-@@ -105,6 +113,26 @@
+@@ -105,6 +113,26 @@ void HostResolver::ResolveHost(
      const net::NetworkAnonymizationKey& network_anonymization_key,
      mojom::ResolveHostParametersPtr optional_parameters,
      mojo::PendingRemote<mojom::ResolveHostClient> response_client) {
@@ -2953,7 +2953,7 @@ diff --git a/services/network/host_resolver.h b/services/network/host_resolver.h
  #include "services/network/public/mojom/host_resolver.mojom.h"
  
  namespace net {
-@@ -59,6 +60,9 @@
+@@ -59,6 +60,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) HostResolver
  
    ~HostResolver() override;
  
@@ -2963,7 +2963,7 @@ diff --git a/services/network/host_resolver.h b/services/network/host_resolver.h
    void ResolveHost(
        mojom::HostResolverHostPtr host,
        const net::NetworkAnonymizationKey& network_anonymization_key,
-@@ -85,6 +89,7 @@
+@@ -85,6 +89,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) HostResolver
    mojo::Receiver<mojom::HostResolver> receiver_;
    mojo::PendingReceiver<mojom::HostResolver> pending_receiver_;
    ConnectionShutdownCallback connection_shutdown_callback_;
@@ -2974,7 +2974,7 @@ diff --git a/services/network/host_resolver.h b/services/network/host_resolver.h
 diff --git a/services/network/network_context.cc b/services/network/network_context.cc
 --- a/services/network/network_context.cc
 +++ b/services/network/network_context.cc
-@@ -144,6 +144,7 @@
+@@ -146,6 +146,7 @@
  #include "services/network/proxy_config_service_mojo.h"
  #include "services/network/proxy_lookup_request.h"
  #include "services/network/proxy_resolving_socket_factory_mojo.h"
@@ -2982,7 +2982,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
  #include "services/network/public/cpp/cert_verifier/mojo_cert_verifier.h"
  #include "services/network/public/cpp/constants.h"
  #include "services/network/public/cpp/content_security_policy/content_security_policy.h"
-@@ -738,6 +739,17 @@
+@@ -741,6 +742,17 @@ NetworkContext::NetworkContext(
                                          : nullptr),
        variations_headers_(std::move(params_->initial_variations_headers)) {
    TRACE_EVENT0("loading", "NetworkContext::NetworkContext");
@@ -3000,7 +3000,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
  
    if (features::ShouldBindNetworkContextDirectReceiver()) {
      receiver_.emplace<DirectReceiver>(mojo::DirectReceiverKey{}, this);
-@@ -840,7 +850,7 @@
+@@ -843,7 +855,7 @@ NetworkContext::NetworkContext(
        receiver_);
  
    socket_factory_ = std::make_unique<SocketFactory>(
@@ -3009,7 +3009,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
  #if BUILDFLAG(IS_WIN)
    if (params_->socket_brokers) {
      socket_factory_->BindSocketBroker(
-@@ -931,13 +941,13 @@
+@@ -934,13 +946,13 @@ NetworkContext::NetworkContext(
        is_observing_reporting_service_(false),
  #endif  // BUILDFLAG(ENABLE_REPORTING)
        receiver_(std::in_place_type<Receiver>, this),
@@ -3028,7 +3028,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
        cors_preflight_controller_(network_service),
        http_auth_merged_preferences_(network_service),
        ohttp_handler_(this),
-@@ -948,6 +958,17 @@
+@@ -951,6 +963,17 @@ NetworkContext::NetworkContext(
        prefetch_cache_(prefetch_enabled_ ? std::make_unique<PrefetchCache>()
                                          : nullptr) {
    TRACE_EVENT0("loading", "NetworkContext::NetworkContext");
@@ -3046,7 +3046,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
  
    if (features::ShouldBindNetworkContextDirectReceiver()) {
      receiver_.emplace<DirectReceiver>(mojo::DirectReceiverKey{}, this);
-@@ -2029,9 +2048,21 @@
+@@ -2061,9 +2084,21 @@ void NetworkContext::OnNewSCTAuditingReportSent() {
  #endif  // BUILDFLAG(IS_CT_SUPPORTED)
  
  void NetworkContext::CreateUDPSocket(
@@ -3069,7 +3069,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
  }
  
  void NetworkContext::CreateRestrictedUDPSocket(
-@@ -2044,6 +2075,14 @@
+@@ -2076,6 +2111,14 @@ void NetworkContext::CreateRestrictedUDPSocket(
      bool allow_multicast,
      bool allow_source_specific_multicast,
      CreateRestrictedUDPSocketCallback callback) {
@@ -3084,7 +3084,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
    // SimpleHostResolver is transitively owned by |this|.
    socket_factory_->CreateRestrictedUDPSocket(
        addr, mode, traffic_annotation, std::move(params), std::move(receiver),
-@@ -2057,6 +2096,15 @@
+@@ -2089,6 +2132,15 @@ void NetworkContext::CreateTCPServerSocket(
      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation,
      mojo::PendingReceiver<mojom::TCPServerSocket> receiver,
      CreateTCPServerSocketCallback callback) {
@@ -3100,7 +3100,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
    socket_factory_->CreateTCPServerSocket(
        local_addr, std::move(options),
        static_cast<net::NetworkTrafficAnnotationTag>(traffic_annotation),
-@@ -2071,6 +2119,18 @@
+@@ -2103,6 +2155,18 @@ void NetworkContext::CreateTCPConnectedSocket(
      mojo::PendingReceiver<mojom::TCPConnectedSocket> receiver,
      mojo::PendingRemote<mojom::SocketObserver> observer,
      CreateTCPConnectedSocketCallback callback) {
@@ -3119,7 +3119,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
    socket_factory_->CreateTCPConnectedSocket(
        local_addr, remote_addr_list, std::move(tcp_connected_socket_options),
        traffic_annotation, std::move(receiver), std::move(observer),
-@@ -2082,6 +2142,15 @@
+@@ -2114,6 +2178,15 @@ void NetworkContext::CreateTCPBoundSocket(
      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation,
      mojo::PendingReceiver<mojom::TCPBoundSocket> receiver,
      CreateTCPBoundSocketCallback callback) {
@@ -3135,7 +3135,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
    socket_factory_->CreateTCPBoundSocket(
        local_addr,
        static_cast<net::NetworkTrafficAnnotationTag>(traffic_annotation),
-@@ -2089,9 +2158,22 @@
+@@ -2121,9 +2194,22 @@ void NetworkContext::CreateTCPBoundSocket(
  }
  
  void NetworkContext::CreateProxyResolvingSocketFactory(
@@ -3159,7 +3159,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
        std::move(receiver));
  }
  
-@@ -2151,6 +2233,15 @@
+@@ -2205,6 +2291,15 @@ void NetworkContext::CreateWebSocket(
      const base::UnguessableToken& network_restrictions_id,
      mojom::IPAddressSpace target_address_space,
      std::optional<int64_t> target_network) {
@@ -3175,7 +3175,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
  #if BUILDFLAG(ENABLE_WEBSOCKETS)
    if (!websocket_factory_) {
      websocket_factory_ = std::make_unique<WebSocketFactory>(this);
-@@ -2171,6 +2262,7 @@
+@@ -2225,6 +2320,7 @@ void NetworkContext::CreateWebSocket(
  }
  
  void NetworkContext::CreateWebTransport(
@@ -3183,7 +3183,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
      const GURL& url,
      const url::Origin& origin,
      const net::NetworkAnonymizationKey& key,
-@@ -2188,6 +2280,17 @@
+@@ -2242,6 +2338,17 @@ void NetworkContext::CreateWebTransport(
          url_loader_network_observer,
      mojom::ClientSecurityStatePtr client_security_state,
      const base::UnguessableToken& network_restrictions_id) {
@@ -3201,7 +3201,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
    if (!IsNetworkForNetworkRestrictionsIdAndUrlAllowed(network_restrictions_id,
                                                        url, key)) {
      mojo::Remote<mojom::WebTransportHandshakeClient> remote_handshake_client(
-@@ -2201,8 +2304,8 @@
+@@ -2255,8 +2362,8 @@ void NetworkContext::CreateWebTransport(
        anticipated_concurrent_incoming_unidirectional_streams,
        anticipated_concurrent_incoming_bidirectional_streams,
        std::move(additional_headers), this, std::move(pending_handshake_client),
@@ -3212,7 +3212,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
  }
  
  void NetworkContext::CreateNetLogExporter(
-@@ -2216,6 +2319,26 @@
+@@ -2270,6 +2377,26 @@ void NetworkContext::ResolveHost(
      const net::NetworkAnonymizationKey& network_anonymization_key,
      mojom::ResolveHostParametersPtr optional_parameters,
      mojo::PendingRemote<mojom::ResolveHostClient> response_client) {
@@ -3239,7 +3239,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
    // Dns request is disallowed if network access is disabled for the partition
    // nonce or the network_restrictions_id.
    // TODO(crbug.com/447954811): For Connection Allowlist DNS lookups, define a
-@@ -2257,6 +2380,7 @@
+@@ -2311,6 +2438,7 @@ void NetworkContext::ResolveHost(
      internal_host_resolver_ = std::make_unique<HostResolver>(
          url_request_context_->host_resolver(), url_request_context_->net_log());
    }
@@ -3247,7 +3247,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
    internal_host_resolver_->ResolveHost(
        std::move(host), network_anonymization_key,
        std::move(optional_parameters), std::move(response_client));
-@@ -2265,6 +2389,17 @@
+@@ -2319,6 +2447,17 @@ void NetworkContext::ResolveHost(
  void NetworkContext::CreateHostResolver(
      const std::optional<net::DnsConfigOverrides>& config_overrides,
      mojo::PendingReceiver<mojom::HostResolver> receiver) {
@@ -3265,7 +3265,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
    net::HostResolver* internal_resolver = url_request_context_->host_resolver();
    std::unique_ptr<net::HostResolver> private_internal_resolver;
  
-@@ -2292,12 +2427,14 @@
+@@ -2346,12 +2485,14 @@ void NetworkContext::CreateHostResolver(
      internal_resolver = private_internal_resolver.get();
    }
  
@@ -3282,7 +3282,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
  }
  
  void NetworkContext::VerifyCertInternal(
-@@ -2550,6 +2687,14 @@
+@@ -2603,6 +2744,14 @@ void NetworkContext::PreconnectSockets(
      const std::optional<net::ConnectionKeepAliveConfig>& keepalive_config,
      mojo::PendingRemote<mojom::ConnectionChangeObserverClient>
          connection_change_observer_client) {
@@ -3297,7 +3297,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
    DCHECK(!require_network_anonymization_key_ ||
           !network_anonymization_key.IsEmpty());
  
-@@ -2640,21 +2785,46 @@
+@@ -2693,22 +2842,47 @@ void NetworkContext::PreconnectSockets(
  
  #if BUILDFLAG(IS_P2P_ENABLED)
  void NetworkContext::CreateP2PSocketManager(
@@ -3329,7 +3329,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
    socket_managers_[socket_manager.get()] = std::move(socket_manager);
  }
  #endif  // BUILDFLAG(IS_P2P_ENABLED)
-+
+ 
 +void NetworkContext::SetAlloyTrafficOptions(bool favicons,
 +                                            bool open_search,
 +                                            bool dns_prefetch,
@@ -3342,10 +3342,11 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
 +  alloy_guard_->SetParentalPolicy(
 +      {policy->denied_classes, std::move(policy->denied_hosts)});
 +}
- 
++
  void NetworkContext::CreateMdnsResponder(
      mojo::PendingReceiver<mojom::MdnsResponder> responder_receiver) {
-@@ -3232,12 +3396,14 @@
+ #if BUILDFLAG(ENABLE_MDNS)
+@@ -3290,12 +3464,14 @@ URLRequestContextOwner NetworkContext::MakeURLRequestContext(
    }
  #endif
  
@@ -3368,7 +3369,7 @@ diff --git a/services/network/network_context.cc b/services/network/network_cont
 diff --git a/services/network/network_context.h b/services/network/network_context.h
 --- a/services/network/network_context.h
 +++ b/services/network/network_context.h
-@@ -52,6 +52,7 @@
+@@ -53,6 +53,7 @@
  #include "net/reporting/reporting_target_type.h"
  #include "net/storage_access_api/status.h"
  #include "net/traffic_annotation/network_traffic_annotation.h"
@@ -3376,7 +3377,7 @@ diff --git a/services/network/network_context.h b/services/network/network_conte
  #include "services/network/cors/preflight_controller.h"
  #include "services/network/http_cache_data_counter.h"
  #include "services/network/http_cache_data_remover.h"
-@@ -374,6 +375,7 @@
+@@ -381,6 +382,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
    }
  
    void CreateUDPSocket(
@@ -3384,7 +3385,7 @@ diff --git a/services/network/network_context.h b/services/network/network_conte
        mojo::PendingReceiver<mojom::UDPSocket> receiver,
        mojo::PendingRemote<mojom::UDPSocketListener> listener) override;
    void CreateRestrictedUDPSocket(
-@@ -407,6 +409,7 @@
+@@ -414,6 +416,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
        mojo::PendingReceiver<mojom::TCPBoundSocket> receiver,
        CreateTCPBoundSocketCallback callback) override;
    void CreateProxyResolvingSocketFactory(
@@ -3392,7 +3393,7 @@ diff --git a/services/network/network_context.h b/services/network/network_conte
        mojo::PendingReceiver<mojom::ProxyResolvingSocketFactory> receiver)
        override;
    void LookUpProxyForURL(
-@@ -437,6 +440,7 @@
+@@ -445,6 +448,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
        mojom::IPAddressSpace target_address_space,
        std::optional<int64_t> target_network) override;
    void CreateWebTransport(
@@ -3400,7 +3401,7 @@ diff --git a/services/network/network_context.h b/services/network/network_conte
        const GURL& url,
        const url::Origin& origin,
        const net::NetworkAnonymizationKey& network_anonymization_key,
-@@ -519,6 +523,7 @@
+@@ -527,6 +531,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
            connection_change_observer_client) override;
  #if BUILDFLAG(IS_P2P_ENABLED)
    void CreateP2PSocketManager(
@@ -3408,7 +3409,7 @@ diff --git a/services/network/network_context.h b/services/network/network_conte
        const net::NetworkAnonymizationKey& network_anonymization_key,
        mojo::PendingRemote<mojom::P2PTrustedSocketManagerClient> client,
        mojo::PendingReceiver<mojom::P2PTrustedSocketManager>
-@@ -526,6 +531,13 @@
+@@ -534,6 +539,13 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
        mojo::PendingReceiver<mojom::P2PSocketManager> socket_manager_receiver)
        override;
  #endif  // BUILDFLAG(IS_P2P_ENABLED)
@@ -3422,7 +3423,7 @@ diff --git a/services/network/network_context.h b/services/network/network_conte
    void CreateMdnsResponder(
        mojo::PendingReceiver<mojom::MdnsResponder> responder_receiver) override;
    void SetDocumentReportingEndpoints(
-@@ -995,6 +1006,7 @@
+@@ -1017,6 +1029,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkContext
    // Owned by URLRequestContext.
    raw_ptr<NetworkServiceNetworkDelegate> network_delegate_ = nullptr;
  
@@ -3441,7 +3442,7 @@ diff --git a/services/network/network_context_unittest.cc b/services/network/net
  #include "services/network/public/cpp/permissions_policy/permissions_policy.h"
  #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-shared.h"
  
-@@ -2318,6 +2319,7 @@
+@@ -2374,6 +2375,7 @@ TEST_F(NetworkContextTest, P2PHostResolution) {
    mojo::Remote<mojom::P2PTrustedSocketManager> trusted_socket_manager;
    mojo::Remote<mojom::P2PSocketManager> socket_manager;
    network_context_remote_->CreateP2PSocketManager(
@@ -3449,7 +3450,7 @@ diff --git a/services/network/network_context_unittest.cc b/services/network/net
        network_anonymization_key, receiver.BindNewPipeAndPassRemote(),
        trusted_socket_manager.BindNewPipeAndPassReceiver(),
        socket_manager.BindNewPipeAndPassReceiver());
-@@ -2390,6 +2392,7 @@
+@@ -2446,6 +2448,7 @@ TEST_F(NetworkContextTest, P2PHostResolutionWithFamily) {
    mojo::Remote<mojom::P2PTrustedSocketManager> trusted_socket_manager;
    mojo::Remote<mojom::P2PSocketManager> socket_manager;
    network_context_remote_->CreateP2PSocketManager(
@@ -3457,7 +3458,7 @@ diff --git a/services/network/network_context_unittest.cc b/services/network/net
        network_anonymization_key, receiver.BindNewPipeAndPassRemote(),
        trusted_socket_manager.BindNewPipeAndPassReceiver(),
        socket_manager.BindNewPipeAndPassReceiver());
-@@ -4787,6 +4790,7 @@
+@@ -4843,6 +4846,7 @@ TEST_F(NetworkContextTest, CreateUDPSocket) {
    net::IPEndPoint server_addr(GetLocalHostWithAnyPort());
    mojo::Remote<mojom::UDPSocket> server_socket;
    network_context->CreateUDPSocket(
@@ -3465,7 +3466,7 @@ diff --git a/services/network/network_context_unittest.cc b/services/network/net
        server_socket.BindNewPipeAndPassReceiver(),
        listener_receiver.BindNewPipeAndPassRemote());
    test::UDPSocketTestHelper helper(&server_socket);
-@@ -4794,8 +4798,9 @@
+@@ -4850,8 +4854,9 @@ TEST_F(NetworkContextTest, CreateUDPSocket) {
  
    // Create a client socket to send datagrams.
    mojo::Remote<mojom::UDPSocket> client_socket;
@@ -3488,7 +3489,7 @@ diff --git a/services/network/network_service_network_delegate.cc b/services/net
  #include "services/network/public/cpp/features.h"
  #include "services/network/url_loader.h"
  #include "services/network/url_loader_util.h"
-@@ -84,10 +85,39 @@
+@@ -84,10 +85,39 @@ void NetworkServiceNetworkDelegate::MaybeTruncateReferrer(
    }
  }
  
@@ -3531,7 +3532,7 @@ diff --git a/services/network/network_service_network_delegate.cc b/services/net
 diff --git a/services/network/network_service_network_delegate.h b/services/network/network_service_network_delegate.h
 --- a/services/network/network_service_network_delegate.h
 +++ b/services/network/network_service_network_delegate.h
-@@ -53,6 +53,10 @@
+@@ -53,6 +53,10 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) NetworkServiceNetworkDelegate
  
   private:
    // net::NetworkDelegateImpl implementation.
@@ -3553,7 +3554,7 @@ diff --git a/services/network/p2p/socket.h b/services/network/p2p/socket.h
  #include "services/network/public/cpp/p2p_socket_type.h"
  #include "services/network/public/mojom/p2p.mojom.h"
  
-@@ -76,6 +77,9 @@
+@@ -76,6 +77,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) P2PSocket : public mojom::P2PSocket {
    P2PSocket& operator=(const P2PSocket&) = delete;
  
    ~P2PSocket() override;
@@ -3563,7 +3564,7 @@ diff --git a/services/network/p2p/socket.h b/services/network/p2p/socket.h
  
    // Initializes the socket. Returns false when initialization fails.
    // |min_port| and |max_port| specify the valid range of allowed ports.
-@@ -153,6 +157,8 @@
+@@ -158,6 +162,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) P2PSocket : public mojom::P2PSocket {
    // destroy the socket.
    void OnError();
  
@@ -3575,7 +3576,7 @@ diff --git a/services/network/p2p/socket.h b/services/network/p2p/socket.h
 diff --git a/services/network/p2p/socket_manager.cc b/services/network/p2p/socket_manager.cc
 --- a/services/network/p2p/socket_manager.cc
 +++ b/services/network/p2p/socket_manager.cc
-@@ -92,7 +92,8 @@
+@@ -93,7 +93,8 @@ class P2PSocketManager::DnsRequest {
    void Resolve(const std::string& host_name,
                 std::optional<net::AddressFamily> family,
                 const net::NetworkAnonymizationKey& network_anonymization_key,
@@ -3585,7 +3586,7 @@ diff --git a/services/network/p2p/socket_manager.cc b/services/network/p2p/socke
      DCHECK(!done_callback.is_null());
  
      host_name_ = host_name;
-@@ -113,6 +114,8 @@
+@@ -114,6 +115,8 @@ class P2PSocketManager::DnsRequest {
      net::HostPortPair host(host_name_, 0);
  
      net::HostResolver::ResolveHostParameters parameters;
@@ -3594,7 +3595,7 @@ diff --git a/services/network/p2p/socket_manager.cc b/services/network/p2p/socke
      if (enable_mdns_ && HasLocalTld(host_name_)) {
  #if BUILDFLAG(ENABLE_MDNS)
        // HostResolver/MDnsClient expects a key without a trailing dot.
-@@ -172,8 +175,12 @@
+@@ -173,8 +176,12 @@ P2PSocketManager::P2PSocketManager(
          trusted_socket_manager_receiver,
      mojo::PendingReceiver<mojom::P2PSocketManager> socket_manager_receiver,
      DeleteCallback delete_callback,
@@ -3609,7 +3610,7 @@ diff --git a/services/network/p2p/socket_manager.cc b/services/network/p2p/socke
        url_request_context_(url_request_context),
        network_anonymization_key_(network_anonymization_key),
        network_list_task_runner_(base::ThreadPool::CreateSequencedTaskRunner(
-@@ -204,6 +211,10 @@
+@@ -214,6 +221,10 @@ P2PSocketManager::~P2PSocketManager() {
  
  void P2PSocketManager::OnNetworkChanged(
      net::NetworkChangeNotifier::ConnectionType type) {
@@ -3620,7 +3621,7 @@ diff --git a/services/network/p2p/socket_manager.cc b/services/network/p2p/socke
    // NetworkChangeNotifier always emits CONNECTION_NONE notification whenever
    // network configuration changes. All other notifications can be ignored.
    if (type != net::NetworkChangeNotifier::CONNECTION_NONE)
-@@ -376,6 +387,10 @@
+@@ -390,6 +401,10 @@ void P2PSocketManager::SendNetworkList(
  
  void P2PSocketManager::StartNetworkNotifications(
      mojo::PendingRemote<mojom::P2PNetworkNotificationClient> client) {
@@ -3631,7 +3632,7 @@ diff --git a/services/network/p2p/socket_manager.cc b/services/network/p2p/socke
    DCHECK(!network_notification_client_);
    network_notification_client_.Bind(std::move(client));
    network_notification_client_.set_disconnect_handler(base::BindOnce(
-@@ -392,6 +407,14 @@
+@@ -406,6 +421,14 @@ void P2PSocketManager::GetHostAddress(
      std::optional<net::AddressFamily> address_family,
      bool enable_mdns,
      mojom::P2PSocketManager::GetHostAddressCallback callback) {
@@ -3646,17 +3647,17 @@ diff --git a/services/network/p2p/socket_manager.cc b/services/network/p2p/socke
    auto request = std::make_unique<DnsRequest>(
        url_request_context_->host_resolver(), enable_mdns);
    DnsRequest* request_ptr = request.get();
-@@ -399,7 +422,8 @@
-   request_ptr->Resolve(
-       host_name, address_family, network_anonymization_key_,
-       base::BindOnce(&P2PSocketManager::OnAddressResolved,
--                     base::Unretained(this), request_ptr, std::move(callback)));
-+                     base::Unretained(this), request_ptr, std::move(callback)),
-+      alloy_.originating_annotation_hash());
+@@ -413,7 +436,8 @@ void P2PSocketManager::GetHostAddress(
+   request_ptr->Resolve(host_name, address_family, network_anonymization_key_,
+                        base::BindOnce(&P2PSocketManager::OnAddressResolved,
+                                       weak_factory_.GetWeakPtr(), request_ptr,
+-                                      std::move(callback)));
++                                      std::move(callback)),
++                       alloy_.originating_annotation_hash());
  }
  
  void P2PSocketManager::CreateSocket(
-@@ -411,6 +435,11 @@
+@@ -425,6 +449,11 @@ void P2PSocketManager::CreateSocket(
      const std::optional<base::UnguessableToken>& devtools_token,
      mojo::PendingRemote<mojom::P2PSocketClient> client,
      mojo::PendingReceiver<mojom::P2PSocket> receiver) {
@@ -3668,7 +3669,7 @@ diff --git a/services/network/p2p/socket_manager.cc b/services/network/p2p/socke
    if (port_range.min_port > port_range.max_port ||
        (port_range.min_port == 0 && port_range.max_port != 0)) {
      trusted_socket_manager_client_->InvalidSocketPortRangeRequested();
-@@ -449,6 +478,8 @@
+@@ -463,6 +492,8 @@ void P2PSocketManager::CreateSocket(
    if (!socket)
      return;
  
@@ -3677,7 +3678,7 @@ diff --git a/services/network/p2p/socket_manager.cc b/services/network/p2p/socke
    P2PSocket* socket_ptr = socket.get();
    sockets_[socket_ptr] = std::move(socket);
  
-@@ -459,11 +490,19 @@
+@@ -473,11 +504,19 @@ void P2PSocketManager::CreateSocket(
  }
  
  void P2PSocketManager::StartRtpDump(bool incoming, bool outgoing) {
@@ -3708,7 +3709,7 @@ diff --git a/services/network/p2p/socket_manager.h b/services/network/p2p/socket
  #include "services/network/p2p/socket.h"
  #include "services/network/p2p/socket_throttler.h"
  #include "services/network/public/cpp/p2p_socket_type.h"
-@@ -77,7 +78,10 @@
+@@ -77,7 +78,10 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) P2PSocketManager final
            trusted_socket_manager_receiver,
        mojo::PendingReceiver<mojom::P2PSocketManager> socket_manager_receiver,
        DeleteCallback delete_callback,
@@ -3720,7 +3721,7 @@ diff --git a/services/network/p2p/socket_manager.h b/services/network/p2p/socket
  
    P2PSocketManager(const P2PSocketManager&) = delete;
    P2PSocketManager& operator=(const P2PSocketManager&) = delete;
-@@ -150,6 +154,8 @@
+@@ -150,6 +154,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) P2PSocketManager final
  
    void OnConnectionError();
  
@@ -3732,7 +3733,7 @@ diff --git a/services/network/p2p/socket_manager.h b/services/network/p2p/socket
 diff --git a/services/network/p2p/socket_tcp.cc b/services/network/p2p/socket_tcp.cc
 --- a/services/network/p2p/socket_tcp.cc
 +++ b/services/network/p2p/socket_tcp.cc
-@@ -80,6 +80,16 @@
+@@ -80,6 +80,16 @@ void P2PSocketTcpBase::Init(
      uint16_t max_port,
      const P2PHostAndIPEndPoint& remote_address,
      const net::NetworkAnonymizationKey& network_anonymization_key) {
@@ -3749,7 +3750,7 @@ diff --git a/services/network/p2p/socket_tcp.cc b/services/network/p2p/socket_tc
    DCHECK(!socket_);
  
    remote_address_ = remote_address;
-@@ -114,7 +124,8 @@
+@@ -114,7 +124,8 @@ void P2PSocketTcpBase::Init(
  
    socket_ = proxy_resolving_socket_factory_->CreateSocket(
        GURL("https://" + dest_host_port_pair.ToString()),
@@ -3759,7 +3760,7 @@ diff --git a/services/network/p2p/socket_tcp.cc b/services/network/p2p/socket_tc
  
    if (IsPseudoTlsClientSocket(type_)) {
      socket_ = std::make_unique<webrtc::FakeSSLClientSocket>(std::move(socket_));
-@@ -398,6 +409,14 @@
+@@ -400,6 +411,14 @@ bool P2PSocketTcpBase::SendPacket(base::span<const uint8_t> data,
  
  void P2PSocketTcpBase::Send(base::span<const uint8_t> data,
                              const P2PPacketInfo& packet_info) {
@@ -3774,7 +3775,7 @@ diff --git a/services/network/p2p/socket_tcp.cc b/services/network/p2p/socket_tc
    if (!SendPacket(data, packet_info)) {
      LOG(ERROR) << "Socket destroyed while sending";
    }
-@@ -405,6 +424,14 @@
+@@ -407,6 +426,14 @@ void P2PSocketTcpBase::Send(base::span<const uint8_t> data,
  
  void P2PSocketTcpBase::SendBatch(
      std::vector<mojom::P2PSendPacketPtr> packet_batch) {
@@ -3789,7 +3790,7 @@ diff --git a/services/network/p2p/socket_tcp.cc b/services/network/p2p/socket_tc
    for (auto& packet : packet_batch) {
      // If there's an error in SendPacket, this object is destroyed by the
      // internal call to P2PSocket::OnError, so do not reference this after
-@@ -416,6 +443,14 @@
+@@ -418,6 +445,14 @@ void P2PSocketTcpBase::SendBatch(
  }
  
  void P2PSocketTcpBase::SetOption(P2PSocketOption option, int32_t value) {
@@ -3815,7 +3816,7 @@ diff --git a/services/network/p2p/socket_udp.cc b/services/network/p2p/socket_ud
  #include "services/network/p2p/socket_throttler.h"
  #include "services/network/public/cpp/p2p_socket_type.h"
  #include "services/network/public/mojom/p2p.mojom.h"
-@@ -239,6 +240,18 @@
+@@ -239,6 +240,18 @@ void P2PSocketUdp::Init(
      uint16_t max_port,
      const P2PHostAndIPEndPoint& remote_address,
      const net::NetworkAnonymizationKey& network_anonymization_key) {
@@ -3834,7 +3835,7 @@ diff --git a/services/network/p2p/socket_udp.cc b/services/network/p2p/socket_ud
    DCHECK(!socket_);
    DCHECK((min_port == 0 && max_port == 0) || min_port > 0);
    DCHECK_LE(min_port, max_port);
-@@ -618,6 +631,14 @@
+@@ -620,6 +633,14 @@ bool P2PSocketUdp::HandleSendResult(uint64_t packet_id,
  
  void P2PSocketUdp::Send(base::span<const uint8_t> data,
                          const P2PPacketInfo& packet_info) {
@@ -3849,7 +3850,7 @@ diff --git a/services/network/p2p/socket_udp.cc b/services/network/p2p/socket_ud
    TRACE_EVENT0("net", "P2PSocketUdp::Send");
    // If there's an error in SendPacket, `this` is destroyed by the internal call
    // to P2PSocket::OnError, so do not reference this after SendPacket returns
-@@ -654,6 +675,15 @@
+@@ -656,6 +677,15 @@ bool P2PSocketUdp::SendPacket(base::span<const uint8_t> data,
  
  void P2PSocketUdp::SendBatch(
      std::vector<mojom::P2PSendPacketPtr> packet_batch) {
@@ -3865,7 +3866,7 @@ diff --git a/services/network/p2p/socket_udp.cc b/services/network/p2p/socket_ud
    TRACE_EVENT0("net", "P2PSocketUdp::SendBatch");
    for (auto& packet : packet_batch) {
      // If there's an error in SendPacket, this object is destroyed by the
-@@ -675,6 +705,14 @@
+@@ -677,6 +707,14 @@ void P2PSocketUdp::SendFromInterceptor(const P2PPendingPacket& packet) {
  }
  
  void P2PSocketUdp::SetOption(P2PSocketOption option, int32_t value) {
@@ -3883,7 +3884,7 @@ diff --git a/services/network/p2p/socket_udp.cc b/services/network/p2p/socket_ud
 diff --git a/services/network/proxy_resolving_client_socket.cc b/services/network/proxy_resolving_client_socket.cc
 --- a/services/network/proxy_resolving_client_socket.cc
 +++ b/services/network/proxy_resolving_client_socket.cc
-@@ -44,10 +44,12 @@
+@@ -44,10 +44,12 @@ ProxyResolvingClientSocket::ProxyResolvingClientSocket(
      const GURL& url,
      const net::NetworkAnonymizationKey& network_anonymization_key,
      bool use_tls,
@@ -3897,7 +3898,7 @@ diff --git a/services/network/proxy_resolving_client_socket.cc b/services/networ
        url_(url),
        network_anonymization_key_(network_anonymization_key),
        use_tls_(use_tls),
-@@ -294,7 +296,7 @@
+@@ -294,7 +296,7 @@ int ProxyResolvingClientSocket::DoInitConnection() {
        // There is currently no use case for targeting a specific network when
        // ProxyResolvingClientSocket is used. Expose this capability once (if)
        // there is a need.
@@ -3909,7 +3910,7 @@ diff --git a/services/network/proxy_resolving_client_socket.cc b/services/networ
 diff --git a/services/network/proxy_resolving_client_socket.h b/services/network/proxy_resolving_client_socket.h
 --- a/services/network/proxy_resolving_client_socket.h
 +++ b/services/network/proxy_resolving_client_socket.h
-@@ -58,7 +58,8 @@
+@@ -58,7 +58,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) ProxyResolvingClientSocket
        const GURL& url,
        const net::NetworkAnonymizationKey& network_anonymization_key,
        bool use_tls,
@@ -3919,7 +3920,7 @@ diff --git a/services/network/proxy_resolving_client_socket.h b/services/network
  
    ProxyResolvingClientSocket(const ProxyResolvingClientSocket&) = delete;
    ProxyResolvingClientSocket& operator=(const ProxyResolvingClientSocket&) =
-@@ -135,6 +136,7 @@
+@@ -135,6 +136,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) ProxyResolvingClientSocket
  
    std::unique_ptr<net::ProxyResolutionRequest> proxy_resolve_request_;
    net::ProxyInfo proxy_info_;
@@ -3930,7 +3931,7 @@ diff --git a/services/network/proxy_resolving_client_socket.h b/services/network
 diff --git a/services/network/proxy_resolving_client_socket_factory.cc b/services/network/proxy_resolving_client_socket_factory.cc
 --- a/services/network/proxy_resolving_client_socket_factory.cc
 +++ b/services/network/proxy_resolving_client_socket_factory.cc
-@@ -89,7 +89,8 @@
+@@ -89,7 +89,8 @@ std::unique_ptr<ProxyResolvingClientSocket>
  ProxyResolvingClientSocketFactory::CreateSocket(
      const GURL& url,
      const net::NetworkAnonymizationKey& network_anonymization_key,
@@ -3940,7 +3941,7 @@ diff --git a/services/network/proxy_resolving_client_socket_factory.cc b/service
    // |request_context|'s HttpAuthCache might have updates. For example, a user
    // might have since entered proxy credentials. Clear the http auth of
    // |network_session_| and copy over the data from |request_context|'s auth
-@@ -110,7 +111,8 @@
+@@ -110,7 +111,8 @@ ProxyResolvingClientSocketFactory::CreateSocket(
    network_session_->http_auth_cache()->CopyProxyEntriesFrom(*other_auth_cache);
    return std::make_unique<ProxyResolvingClientSocket>(
        network_session_.get(), common_connect_job_params_.get(), url,
@@ -3953,7 +3954,7 @@ diff --git a/services/network/proxy_resolving_client_socket_factory.cc b/service
 diff --git a/services/network/proxy_resolving_client_socket_factory.h b/services/network/proxy_resolving_client_socket_factory.h
 --- a/services/network/proxy_resolving_client_socket_factory.h
 +++ b/services/network/proxy_resolving_client_socket_factory.h
-@@ -57,7 +57,8 @@
+@@ -57,7 +57,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) ProxyResolvingClientSocketFactory {
    std::unique_ptr<ProxyResolvingClientSocket> CreateSocket(
        const GURL& url,
        const net::NetworkAnonymizationKey& network_anonymization_key,
@@ -3980,7 +3981,7 @@ diff --git a/services/network/proxy_resolving_socket_factory_mojo.cc b/services/
  
  ProxyResolvingSocketFactoryMojo::~ProxyResolvingSocketFactoryMojo() {}
  
-@@ -28,12 +31,20 @@
+@@ -28,12 +31,20 @@ void ProxyResolvingSocketFactoryMojo::CreateProxyResolvingSocket(
      mojo::PendingReceiver<mojom::ProxyResolvingSocket> receiver,
      mojo::PendingRemote<mojom::SocketObserver> observer,
      CreateProxyResolvingSocketCallback callback) {
@@ -4014,7 +4015,7 @@ diff --git a/services/network/proxy_resolving_socket_factory_mojo.h b/services/n
  #include "services/network/proxy_resolving_client_socket_factory.h"
  #include "services/network/public/mojom/proxy_resolving_socket.mojom.h"
  #include "services/network/tls_socket_factory.h"
-@@ -24,7 +25,8 @@
+@@ -24,7 +25,8 @@ namespace network {
  class COMPONENT_EXPORT(NETWORK_SERVICE) ProxyResolvingSocketFactoryMojo
      : public mojom::ProxyResolvingSocketFactory {
   public:
@@ -4024,7 +4025,7 @@ diff --git a/services/network/proxy_resolving_socket_factory_mojo.h b/services/n
  
    ProxyResolvingSocketFactoryMojo(const ProxyResolvingSocketFactoryMojo&) =
        delete;
-@@ -44,6 +46,7 @@
+@@ -44,6 +46,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) ProxyResolvingSocketFactoryMojo
        CreateProxyResolvingSocketCallback callback) override;
  
   private:
@@ -4035,7 +4036,7 @@ diff --git a/services/network/proxy_resolving_socket_factory_mojo.h b/services/n
 diff --git a/services/network/proxy_resolving_socket_mojo.cc b/services/network/proxy_resolving_socket_mojo.cc
 --- a/services/network/proxy_resolving_socket_mojo.cc
 +++ b/services/network/proxy_resolving_socket_mojo.cc
-@@ -19,8 +19,12 @@
+@@ -19,8 +19,12 @@ ProxyResolvingSocketMojo::ProxyResolvingSocketMojo(
      std::unique_ptr<net::StreamSocket> socket,
      const net::NetworkTrafficAnnotationTag& traffic_annotation,
      mojo::PendingRemote<mojom::SocketObserver> observer,
@@ -4050,7 +4051,7 @@ diff --git a/services/network/proxy_resolving_socket_mojo.cc b/services/network/
        tls_socket_factory_(tls_socket_factory),
        socket_(std::move(socket)),
        traffic_annotation_(traffic_annotation) {}
-@@ -39,6 +43,13 @@
+@@ -39,6 +43,13 @@ ProxyResolvingSocketMojo::~ProxyResolvingSocketMojo() {
  void ProxyResolvingSocketMojo::Connect(
      mojom::ProxyResolvingSocketFactory::CreateProxyResolvingSocketCallback
          callback) {
@@ -4064,7 +4065,7 @@ diff --git a/services/network/proxy_resolving_socket_mojo.cc b/services/network/
    DCHECK(socket_);
    DCHECK(callback);
    DCHECK(!connect_callback_);
-@@ -57,6 +68,12 @@
+@@ -57,6 +68,12 @@ void ProxyResolvingSocketMojo::UpgradeToTLS(
      mojo::PendingReceiver<mojom::TLSClientSocket> receiver,
      mojo::PendingRemote<mojom::SocketObserver> observer,
      mojom::ProxyResolvingSocket::UpgradeToTLSCallback callback) {
@@ -4088,7 +4089,7 @@ diff --git a/services/network/proxy_resolving_socket_mojo.h b/services/network/p
  #include "services/network/proxy_resolving_client_socket.h"
  #include "services/network/public/mojom/proxy_resolving_socket.mojom.h"
  #include "services/network/socket_data_pump.h"
-@@ -31,7 +32,9 @@
+@@ -31,7 +32,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) ProxyResolvingSocketMojo
        std::unique_ptr<net::StreamSocket> socket,
        const net::NetworkTrafficAnnotationTag& traffic_annotation,
        mojo::PendingRemote<mojom::SocketObserver> observer,
@@ -4099,7 +4100,7 @@ diff --git a/services/network/proxy_resolving_socket_mojo.h b/services/network/p
  
    ProxyResolvingSocketMojo(const ProxyResolvingSocketMojo&) = delete;
    ProxyResolvingSocketMojo& operator=(const ProxyResolvingSocketMojo&) = delete;
-@@ -61,6 +64,8 @@
+@@ -61,6 +64,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) ProxyResolvingSocketMojo
    const net::StreamSocket* BorrowSocket() override;
    std::unique_ptr<net::StreamSocket> TakeSocket() override;
  
@@ -4111,7 +4112,7 @@ diff --git a/services/network/proxy_resolving_socket_mojo.h b/services/network/p
 diff --git a/services/network/public/cpp/BUILD.gn b/services/network/public/cpp/BUILD.gn
 --- a/services/network/public/cpp/BUILD.gn
 +++ b/services/network/public/cpp/BUILD.gn
-@@ -58,6 +58,7 @@
+@@ -57,6 +57,7 @@ component("cpp") {
    output_name = "network_cpp"
  
    sources = [
@@ -4119,7 +4120,7 @@ diff --git a/services/network/public/cpp/BUILD.gn b/services/network/public/cpp/
      "avail_language_header_parser.cc",
      "avail_language_header_parser.h",
      "basic_data_buffer_factory.cc",
-@@ -212,6 +213,7 @@
+@@ -209,6 +210,7 @@ component("cpp") {
    ]
  
    deps = [
@@ -4130,7 +4131,7 @@ diff --git a/services/network/public/cpp/BUILD.gn b/services/network/public/cpp/
 diff --git a/services/network/public/mojom/host_resolver.mojom b/services/network/public/mojom/host_resolver.mojom
 --- a/services/network/public/mojom/host_resolver.mojom
 +++ b/services/network/public/mojom/host_resolver.mojom
-@@ -192,6 +192,8 @@
+@@ -192,6 +192,8 @@ enum DnsQueryType {
  // HostResolver::ResolveHost() calls. All fields are optional and have a
  // reasonable default.
  struct ResolveHostParameters {
@@ -4142,7 +4143,7 @@ diff --git a/services/network/public/mojom/host_resolver.mojom b/services/networ
 diff --git a/services/network/public/mojom/network_context.mojom b/services/network/public/mojom/network_context.mojom
 --- a/services/network/public/mojom/network_context.mojom
 +++ b/services/network/public/mojom/network_context.mojom
-@@ -10,6 +10,7 @@
+@@ -10,6 +10,7 @@ import "components/variations/variations.mojom";
  import "mojo/public/mojom/base/big_buffer.mojom";
  import "mojo/public/mojom/base/byte_size.mojom";
  import "mojo/public/mojom/base/file_path.mojom";
@@ -4150,7 +4151,9 @@ diff --git a/services/network/public/mojom/network_context.mojom b/services/netw
  import "mojo/public/mojom/base/time.mojom";
  import "mojo/public/mojom/base/unguessable_token.mojom";
  import "mojo/public/mojom/base/values.mojom";
-@@ -351,6 +352,19 @@
+@@ -351,8 +352,21 @@ struct SocketBrokerRemotes {
+   pending_remote<SocketBroker> server;
+ };
  
 +// Browser-owned, additional deny rules for a profile's NetworkContexts.
 +struct AlloyParentalPolicy {
@@ -4170,7 +4173,7 @@ diff --git a/services/network/public/mojom/network_context.mojom b/services/netw
    // The user agent string.
    string user_agent;
  
-@@ -1053,6 +1060,9 @@
+@@ -1055,6 +1069,9 @@ struct WildcardQuicHint {
  // network restrictions is in the comment for `RestrictNetworkForIds()` below.
  [RequireContext=sandbox.mojom.Context.kPrivilegedUtility]
  interface NetworkContext {
@@ -4180,7 +4183,7 @@ diff --git a/services/network/public/mojom/network_context.mojom b/services/netw
    // Sets a client for this network context.
    SetClient(pending_remote<NetworkContextClient> client);
  
-@@ -1457,7 +1466,7 @@
+@@ -1472,7 +1489,7 @@ interface NetworkContext {
    // is not interested in incoming data.
    // Any sockets that are created but are yet to be destroyed will be destroyed
    // when NetworkContext goes away.
@@ -4189,7 +4192,7 @@ diff --git a/services/network/public/mojom/network_context.mojom b/services/netw
                    pending_remote<UDPSocketListener>? listener);
  
    // Creates a Restricted UDP socket that wraps an internal UDP Socket connected
-@@ -1555,7 +1564,7 @@
+@@ -1570,7 +1587,7 @@ interface NetworkContext {
    //
    // Any sockets that are created but are yet to be destroyed will be destroyed
    // when NetworkContext goes away.
@@ -4198,7 +4201,7 @@ diff --git a/services/network/public/mojom/network_context.mojom b/services/netw
        pending_receiver<ProxyResolvingSocketFactory> factory);
  
    // Looks up what proxy to use for a particular URL.
-@@ -1644,7 +1653,7 @@
+@@ -1664,7 +1681,7 @@ interface NetworkContext {
    // The |network_restrictions_id| is used to block WebTransport connections
    // that don't adhere to the current context's Connection Allowlist:
    // https://wicg.github.io/connection-allowlists
@@ -4207,7 +4210,7 @@ diff --git a/services/network/public/mojom/network_context.mojom b/services/netw
        url.mojom.Url url,
        url.mojom.Origin origin,
        NetworkAnonymizationKey network_anonymization_key,
-@@ -1697,7 +1706,7 @@
+@@ -1717,7 +1734,7 @@ interface NetworkContext {
    // the P2PSocketManager instance, and affects DNS cache shard used and proxy
    // connection sharing.
    [EnableIf=is_p2p_enabled]
@@ -4219,7 +4222,7 @@ diff --git a/services/network/public/mojom/network_context.mojom b/services/netw
 diff --git a/services/network/public/mojom/socket_factory.mojom b/services/network/public/mojom/socket_factory.mojom
 --- a/services/network/public/mojom/socket_factory.mojom
 +++ b/services/network/public/mojom/socket_factory.mojom
-@@ -53,6 +53,6 @@
+@@ -53,6 +53,6 @@ interface SocketFactory {
    //
    // Any sockets that are created but are yet to be destroyed will be destroyed
    // when the underlying NetworkContext goes away.
@@ -4230,7 +4233,7 @@ diff --git a/services/network/public/mojom/socket_factory.mojom b/services/netwo
 diff --git a/services/network/restricted_udp_socket.cc b/services/network/restricted_udp_socket.cc
 --- a/services/network/restricted_udp_socket.cc
 +++ b/services/network/restricted_udp_socket.cc
-@@ -109,6 +109,7 @@
+@@ -119,6 +119,7 @@ void RestrictedUDPSocket::SendTo(base::span<const uint8_t> data,
  
    auto params = mojom::ResolveHostParameters::New();
    params->dns_query_type = dns_query_type;
@@ -4254,7 +4257,7 @@ diff --git a/services/network/socket_factory.cc b/services/network/socket_factor
        client_socket_factory_(nullptr),
        tls_socket_factory_(url_request_context) {
    if (url_request_context->GetNetworkSessionContext()) {
-@@ -47,10 +49,23 @@
+@@ -47,10 +49,23 @@ SocketFactory::SocketFactory(net::NetLog* net_log,
  SocketFactory::~SocketFactory() = default;
  
  void SocketFactory::CreateUDPSocket(
@@ -4279,7 +4282,7 @@ diff --git a/services/network/socket_factory.cc b/services/network/socket_factor
        std::move(receiver));
  }
  
-@@ -65,7 +80,9 @@
+@@ -65,7 +80,9 @@ void SocketFactory::CreateRestrictedUDPSocket(
      bool allow_multicast,
      bool allow_source_specific_multicast,
      mojom::NetworkContext::CreateRestrictedUDPSocketCallback callback) {
@@ -4290,7 +4293,7 @@ diff --git a/services/network/socket_factory.cc b/services/network/socket_factor
    switch (mode) {
      case mojom::RestrictedUDPSocketMode::BOUND:
        udp_socket->Bind(addr, /*options=*/
-@@ -159,6 +176,9 @@
+@@ -159,6 +176,9 @@ void SocketFactory::CreateTCPServerSocketHelper(
      const net::NetworkTrafficAnnotationTag& traffic_annotation,
      mojo::PendingReceiver<mojom::TCPServerSocket> receiver,
      mojom::NetworkContext::CreateTCPServerSocketCallback callback) {
@@ -4300,7 +4303,7 @@ diff --git a/services/network/socket_factory.cc b/services/network/socket_factor
  #if BUILDFLAG(IS_CHROMEOS)
    if (options->connection_tracker) {
      socket->AttachConnectionTracker(std::move(options->connection_tracker));
-@@ -182,10 +202,24 @@
+@@ -182,10 +202,24 @@ void SocketFactory::CreateTCPConnectedSocket(
      mojo::PendingReceiver<mojom::TCPConnectedSocket> receiver,
      mojo::PendingRemote<mojom::SocketObserver> observer,
      mojom::SocketFactory::CreateTCPConnectedSocketCallback callback) {
@@ -4325,7 +4328,7 @@ diff --git a/services/network/socket_factory.cc b/services/network/socket_factor
    TCPConnectedSocket* socket_raw = socket.get();
    tcp_connected_socket_receiver_.Add(std::move(socket), std::move(receiver));
    socket_raw->Connect(local_addr, remote_addr_list,
-@@ -201,6 +235,8 @@
+@@ -201,6 +235,8 @@ void SocketFactory::CreateTCPBoundSocket(
    auto socket =
        std::make_unique<TCPBoundSocket>(this, net_log_, traffic_annotation);
    net::IPEndPoint local_addr_out;
@@ -4345,7 +4348,7 @@ diff --git a/services/network/socket_factory.h b/services/network/socket_factory
  #include "services/network/public/mojom/network_context.mojom.h"
  #include "services/network/public/mojom/restricted_udp_socket.mojom.h"
  #include "services/network/public/mojom/socket_factory.mojom.h"
-@@ -50,7 +51,9 @@
+@@ -50,7 +51,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) SocketFactory
    // Constructs a SocketFactory. If |net_log| is non-null, it is used to
    // log NetLog events when logging is enabled. |net_log| must outlive |this|.
    SocketFactory(net::NetLog* net_log,
@@ -4356,7 +4359,7 @@ diff --git a/services/network/socket_factory.h b/services/network/socket_factory
  
    SocketFactory(const SocketFactory&) = delete;
    SocketFactory& operator=(const SocketFactory&) = delete;
-@@ -59,6 +62,7 @@
+@@ -59,6 +62,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) SocketFactory
  
    // mojom::SocketFactory implementation:
    void CreateUDPSocket(
@@ -4364,7 +4367,7 @@ diff --git a/services/network/socket_factory.h b/services/network/socket_factory
        mojo::PendingReceiver<mojom::UDPSocket> receiver,
        mojo::PendingRemote<mojom::UDPSocketListener> listener) override;
    void CreateTCPConnectedSocket(
-@@ -144,6 +148,7 @@
+@@ -144,6 +148,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) SocketFactory
        int result);
  #endif
  
@@ -4375,7 +4378,7 @@ diff --git a/services/network/socket_factory.h b/services/network/socket_factory
 diff --git a/services/network/tcp_bound_socket.cc b/services/network/tcp_bound_socket.cc
 --- a/services/network/tcp_bound_socket.cc
 +++ b/services/network/tcp_bound_socket.cc
-@@ -36,6 +36,10 @@
+@@ -36,6 +36,10 @@ TCPBoundSocket::~TCPBoundSocket() = default;
  
  int TCPBoundSocket::Bind(const net::IPEndPoint& local_addr,
                           net::IPEndPoint* local_addr_out) {
@@ -4386,7 +4389,7 @@ diff --git a/services/network/tcp_bound_socket.cc b/services/network/tcp_bound_s
    bind_address_ = local_addr;
  
    int result = socket_->Open(local_addr.GetFamily());
-@@ -58,6 +62,11 @@
+@@ -58,6 +62,11 @@ void TCPBoundSocket::Listen(
      uint32_t backlog,
      mojo::PendingReceiver<mojom::TCPServerSocket> receiver,
      ListenCallback callback) {
@@ -4398,7 +4401,7 @@ diff --git a/services/network/tcp_bound_socket.cc b/services/network/tcp_bound_s
    DCHECK(socket_->IsValid());
  
    if (!socket_) {
-@@ -80,6 +89,7 @@
+@@ -80,6 +89,7 @@ void TCPBoundSocket::Listen(
        std::make_unique<TCPServerSocket>(
            std::make_unique<net::TCPServerSocket>(std::move(socket_)), backlog,
            socket_factory_, traffic_annotation_);
@@ -4406,7 +4409,7 @@ diff --git a/services/network/tcp_bound_socket.cc b/services/network/tcp_bound_s
    socket_factory_->OnBoundSocketListening(
        receiver_id_, std::move(server_socket), std::move(receiver));
    // The above call will have destroyed |this|.
-@@ -91,6 +101,15 @@
+@@ -91,6 +101,15 @@ void TCPBoundSocket::Connect(
      mojo::PendingReceiver<mojom::TCPConnectedSocket> receiver,
      mojo::PendingRemote<mojom::SocketObserver> observer,
      ConnectCallback callback) {
@@ -4422,7 +4425,7 @@ diff --git a/services/network/tcp_bound_socket.cc b/services/network/tcp_bound_s
    DCHECK(socket_->IsValid());
  
    if (!socket_) {
-@@ -112,6 +131,7 @@
+@@ -112,6 +131,7 @@ void TCPBoundSocket::Connect(
        std::move(observer), socket_->net_log().net_log(),
        socket_factory_->tls_socket_factory(),
        nullptr /* client_socket_factory */, traffic_annotation_);
@@ -4441,7 +4444,7 @@ diff --git a/services/network/tcp_bound_socket.h b/services/network/tcp_bound_so
  #include "services/network/public/mojom/tcp_socket.mojom.h"
  #include "services/network/tcp_server_socket.h"
  
-@@ -43,6 +44,9 @@
+@@ -43,6 +44,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) TCPBoundSocket
    TCPBoundSocket& operator=(const TCPBoundSocket&) = delete;
  
    ~TCPBoundSocket() override;
@@ -4451,7 +4454,7 @@ diff --git a/services/network/tcp_bound_socket.h b/services/network/tcp_bound_so
  
    // Attempts to bind a socket to the specified address. Returns net::OK on
    // success, setting |local_addr_out| to the bound address. Returns a network
-@@ -64,6 +68,7 @@
+@@ -64,6 +68,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) TCPBoundSocket
                 ConnectCallback callback) override;
  
   private:
@@ -4462,7 +4465,7 @@ diff --git a/services/network/tcp_bound_socket.h b/services/network/tcp_bound_so
 diff --git a/services/network/tcp_connected_socket.cc b/services/network/tcp_connected_socket.cc
 --- a/services/network/tcp_connected_socket.cc
 +++ b/services/network/tcp_connected_socket.cc
-@@ -123,6 +123,15 @@
+@@ -123,6 +123,15 @@ void TCPConnectedSocket::Connect(
      const net::AddressList& remote_addr_list,
      mojom::TCPConnectedSocketOptionsPtr tcp_connected_socket_options,
      mojom::NetworkContext::CreateTCPConnectedSocketCallback callback) {
@@ -4478,7 +4481,7 @@ diff --git a/services/network/tcp_connected_socket.cc b/services/network/tcp_con
    DCHECK(!socket_);
    DCHECK(callback);
  
-@@ -155,6 +164,12 @@
+@@ -155,6 +164,12 @@ void TCPConnectedSocket::ConnectWithSocket(
      std::unique_ptr<net::TransportClientSocket> socket,
      mojom::TCPConnectedSocketOptionsPtr tcp_connected_socket_options,
      mojom::NetworkContext::CreateTCPConnectedSocketCallback callback) {
@@ -4491,7 +4494,7 @@ diff --git a/services/network/tcp_connected_socket.cc b/services/network/tcp_con
    socket_ = std::move(socket);
    connect_callback_ = std::move(callback);
  
-@@ -179,6 +194,13 @@
+@@ -179,6 +194,13 @@ void TCPConnectedSocket::UpgradeToTLS(
      mojo::PendingReceiver<mojom::TLSClientSocket> receiver,
      mojo::PendingRemote<mojom::SocketObserver> observer,
      mojom::TCPConnectedSocket::UpgradeToTLSCallback callback) {
@@ -4516,7 +4519,7 @@ diff --git a/services/network/tcp_connected_socket.h b/services/network/tcp_conn
  #include "services/network/public/cpp/net_adapters.h"
  #include "services/network/public/mojom/address_family.mojom.h"
  #include "services/network/public/mojom/ip_endpoint.mojom.h"
-@@ -60,6 +61,9 @@
+@@ -60,6 +61,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) TCPConnectedSocket
    TCPConnectedSocket& operator=(const TCPConnectedSocket&) = delete;
  
    ~TCPConnectedSocket() override;
@@ -4526,7 +4529,7 @@ diff --git a/services/network/tcp_connected_socket.h b/services/network/tcp_conn
  
    void Connect(
        const std::optional<net::IPEndPoint>& local_addr,
-@@ -93,6 +97,7 @@
+@@ -93,6 +97,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) TCPConnectedSocket
                      SetKeepAliveCallback callback) override;
  
   private:
@@ -4537,7 +4540,7 @@ diff --git a/services/network/tcp_connected_socket.h b/services/network/tcp_conn
 diff --git a/services/network/tcp_server_socket.cc b/services/network/tcp_server_socket.cc
 --- a/services/network/tcp_server_socket.cc
 +++ b/services/network/tcp_server_socket.cc
-@@ -46,6 +46,10 @@
+@@ -46,6 +46,10 @@ base::expected<net::IPEndPoint, int32_t> TCPServerSocket::Listen(
      const net::IPEndPoint& local_addr,
      int backlog,
      std::optional<bool> ipv6_only) {
@@ -4548,7 +4551,7 @@ diff --git a/services/network/tcp_server_socket.cc b/services/network/tcp_server
    if (backlog == 0) {
      // SocketPosix::Listen and TCPSocketWin::Listen DCHECKs on backlog > 0.
      return base::unexpected(net::ERR_INVALID_ARGUMENT);
-@@ -65,6 +69,12 @@
+@@ -65,6 +69,12 @@ base::expected<net::IPEndPoint, int32_t> TCPServerSocket::Listen(
  void TCPServerSocket::Accept(
      mojo::PendingRemote<mojom::SocketObserver> observer,
      AcceptCallback callback) {
@@ -4561,7 +4564,7 @@ diff --git a/services/network/tcp_server_socket.cc b/services/network/tcp_server
    if (pending_accepts_queue_.size() >= static_cast<size_t>(backlog_)) {
      std::move(callback).Run(net::ERR_INSUFFICIENT_RESOURCES, std::nullopt,
                              mojo::NullRemote(),
-@@ -132,6 +142,7 @@
+@@ -132,6 +142,7 @@ void TCPServerSocket::OnAcceptCompleted(int result) {
              accepted_socket_.release())),
          std::move(receive_producer_handle), std::move(send_consumer_handle),
          traffic_annotation_);
@@ -4580,7 +4583,7 @@ diff --git a/services/network/tcp_server_socket.h b/services/network/tcp_server_
  #include "services/network/public/mojom/tcp_socket.mojom.h"
  
  #if BUILDFLAG(IS_CHROMEOS)
-@@ -64,6 +65,9 @@
+@@ -64,6 +65,9 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) TCPServerSocket
    TCPServerSocket& operator=(const TCPServerSocket&) = delete;
  
    ~TCPServerSocket() override;
@@ -4590,7 +4593,7 @@ diff --git a/services/network/tcp_server_socket.h b/services/network/tcp_server_
  
    base::expected<net::IPEndPoint, int32_t> Listen(
        const net::IPEndPoint& local_addr,
-@@ -83,6 +87,7 @@
+@@ -83,6 +87,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) TCPServerSocket
    void SetSocketForTest(std::unique_ptr<net::ServerSocket> socket);
  
   private:
@@ -4601,7 +4604,7 @@ diff --git a/services/network/tcp_server_socket.h b/services/network/tcp_server_
 diff --git a/services/network/test/test_network_context.h b/services/network/test/test_network_context.h
 --- a/services/network/test/test_network_context.h
 +++ b/services/network/test/test_network_context.h
-@@ -175,6 +175,7 @@
+@@ -180,6 +180,7 @@ class TestNetworkContext : public mojom::NetworkContext {
    void SetSCTAuditingMode(mojom::SCTAuditingMode mode) override {}
  #endif  // BUILDFLAG(IS_CT_SUPPORTED)
    void CreateUDPSocket(
@@ -4609,7 +4612,7 @@ diff --git a/services/network/test/test_network_context.h b/services/network/tes
        mojo::PendingReceiver<mojom::UDPSocket> receiver,
        mojo::PendingRemote<mojom::UDPSocketListener> listener) override {}
    void CreateRestrictedUDPSocket(
-@@ -208,6 +209,7 @@
+@@ -213,6 +214,7 @@ class TestNetworkContext : public mojom::NetworkContext {
        mojo::PendingReceiver<mojom::TCPBoundSocket> receiver,
        CreateTCPBoundSocketCallback callback) override {}
    void CreateProxyResolvingSocketFactory(
@@ -4617,7 +4620,7 @@ diff --git a/services/network/test/test_network_context.h b/services/network/tes
        mojo::PendingReceiver<mojom::ProxyResolvingSocketFactory> receiver)
        override {}
    void CreateWebSocket(
-@@ -231,6 +233,7 @@
+@@ -236,6 +238,7 @@ class TestNetworkContext : public mojom::NetworkContext {
        mojom::IPAddressSpace target_address_space,
        std::optional<int64_t> target_network) override {}
    void CreateWebTransport(
@@ -4625,7 +4628,7 @@ diff --git a/services/network/test/test_network_context.h b/services/network/tes
        const GURL& url,
        const url::Origin& origin,
        const net::NetworkAnonymizationKey& network_anonymization_key,
-@@ -323,6 +326,7 @@
+@@ -328,6 +331,7 @@ class TestNetworkContext : public mojom::NetworkContext {
            observer_client) override {}
  #if BUILDFLAG(IS_P2P_ENABLED)
    void CreateP2PSocketManager(
@@ -4633,7 +4636,7 @@ diff --git a/services/network/test/test_network_context.h b/services/network/tes
        const net::NetworkAnonymizationKey& network_anonymization_key,
        mojo::PendingRemote<mojom::P2PTrustedSocketManagerClient> client,
        mojo::PendingReceiver<mojom::P2PTrustedSocketManager>
-@@ -330,6 +334,8 @@
+@@ -335,6 +339,8 @@ class TestNetworkContext : public mojom::NetworkContext {
        mojo::PendingReceiver<mojom::P2PSocketManager> socket_manager_receiver)
        override {}
  #endif  // BUILDFLAG(IS_P2P_ENABLED)
@@ -4645,7 +4648,7 @@ diff --git a/services/network/test/test_network_context.h b/services/network/tes
 diff --git a/services/network/throttling/throttling_network_transaction.cc b/services/network/throttling/throttling_network_transaction.cc
 --- a/services/network/throttling/throttling_network_transaction.cc
 +++ b/services/network/throttling/throttling_network_transaction.cc
-@@ -23,8 +23,10 @@
+@@ -24,8 +24,10 @@
  namespace network {
  
  ThrottlingNetworkTransaction::ThrottlingNetworkTransaction(
@@ -4658,7 +4661,7 @@ diff --git a/services/network/throttling/throttling_network_transaction.cc b/ser
        network_transaction_(std::move(network_transaction)) {}
  
  ThrottlingNetworkTransaction::~ThrottlingNetworkTransaction() {
-@@ -107,9 +109,33 @@
+@@ -108,9 +110,33 @@ bool ThrottlingNetworkTransaction::CheckFailed() {
    return false;
  }
  
@@ -4692,7 +4695,7 @@ diff --git a/services/network/throttling/throttling_network_transaction.cc b/ser
    DCHECK(request);
    started_ = true;
  
-@@ -149,6 +175,12 @@
+@@ -150,6 +176,12 @@ int ThrottlingNetworkTransaction::Start(const net::HttpRequestInfo* request,
  
  int ThrottlingNetworkTransaction::RestartIgnoringLastError(
      net::CompletionOnceCallback callback) {
@@ -4705,7 +4708,7 @@ diff --git a/services/network/throttling/throttling_network_transaction.cc b/ser
    if (CheckFailed())
      return net::ERR_INTERNET_DISCONNECTED;
    if (!interceptor_)
-@@ -164,6 +196,12 @@
+@@ -165,6 +197,12 @@ int ThrottlingNetworkTransaction::RestartWithCertificate(
      scoped_refptr<net::X509Certificate> client_cert,
      scoped_refptr<net::SSLPrivateKey> client_private_key,
      net::CompletionOnceCallback callback) {
@@ -4718,7 +4721,7 @@ diff --git a/services/network/throttling/throttling_network_transaction.cc b/ser
    if (CheckFailed())
      return net::ERR_INTERNET_DISCONNECTED;
    if (!interceptor_) {
-@@ -183,6 +221,11 @@
+@@ -184,6 +222,11 @@ int ThrottlingNetworkTransaction::RestartWithCertificate(
  int ThrottlingNetworkTransaction::RestartWithAuth(
      const net::AuthCredentials& credentials,
      net::CompletionOnceCallback callback) {
@@ -4743,7 +4746,7 @@ diff --git a/services/network/throttling/throttling_network_transaction.h b/serv
  #include "services/network/throttling/throttling_network_interceptor.h"
  
  namespace net {
-@@ -46,7 +48,8 @@
+@@ -46,7 +48,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) ThrottlingNetworkTransaction
      : public net::HttpTransaction {
   public:
    explicit ThrottlingNetworkTransaction(
@@ -4753,7 +4756,7 @@ diff --git a/services/network/throttling/throttling_network_transaction.h b/serv
  
    ThrottlingNetworkTransaction(const ThrottlingNetworkTransaction&) = delete;
    ThrottlingNetworkTransaction& operator=(const ThrottlingNetworkTransaction&) =
-@@ -103,6 +106,11 @@
+@@ -103,6 +106,11 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) ThrottlingNetworkTransaction
    friend class ThrottlingControllerTestHelper;
  
   private:
@@ -4781,7 +4784,7 @@ diff --git a/services/network/throttling/throttling_network_transaction_factory.
  
  ThrottlingNetworkTransactionFactory::~ThrottlingNetworkTransactionFactory() {}
  
-@@ -21,7 +23,7 @@
+@@ -21,7 +23,7 @@ std::unique_ptr<net::HttpTransaction>
  ThrottlingNetworkTransactionFactory::CreateTransaction(
      net::RequestPriority priority) {
    return std::make_unique<ThrottlingNetworkTransaction>(
@@ -4801,7 +4804,7 @@ diff --git a/services/network/throttling/throttling_network_transaction_factory.
  
  namespace net {
  class HttpCache;
-@@ -25,7 +26,8 @@
+@@ -25,7 +26,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) ThrottlingNetworkTransactionFactory
      : public net::HttpTransactionFactory {
   public:
    explicit ThrottlingNetworkTransactionFactory(
@@ -4811,7 +4814,7 @@ diff --git a/services/network/throttling/throttling_network_transaction_factory.
  
    ThrottlingNetworkTransactionFactory(
        const ThrottlingNetworkTransactionFactory&) = delete;
-@@ -41,6 +43,7 @@
+@@ -41,6 +43,7 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) ThrottlingNetworkTransactionFactory
    net::HttpNetworkSession* GetSession() override;
  
   private:
@@ -4822,7 +4825,7 @@ diff --git a/services/network/throttling/throttling_network_transaction_factory.
 diff --git a/services/network/udp_socket.cc b/services/network/udp_socket.cc
 --- a/services/network/udp_socket.cc
 +++ b/services/network/udp_socket.cc
-@@ -166,8 +166,10 @@
+@@ -166,8 +166,10 @@ UDPSocket::PendingSendRequest::PendingSendRequest() {}
  UDPSocket::PendingSendRequest::~PendingSendRequest() {}
  
  UDPSocket::UDPSocket(mojo::PendingRemote<mojom::UDPSocketListener> listener,
@@ -4835,7 +4838,7 @@ diff --git a/services/network/udp_socket.cc b/services/network/udp_socket.cc
        is_bound_(false),
        is_connected_(false),
        listener_(std::move(listener)),
-@@ -178,6 +180,12 @@
+@@ -178,6 +180,12 @@ UDPSocket::~UDPSocket() {}
  void UDPSocket::Connect(const net::IPEndPoint& remote_addr,
                          mojom::UDPSocketOptionsPtr options,
                          ConnectCallback callback) {
@@ -4848,7 +4851,7 @@ diff --git a/services/network/udp_socket.cc b/services/network/udp_socket.cc
    if (IsConnectedOrBound()) {
      std::move(callback).Run(net::ERR_SOCKET_IS_CONNECTED, std::nullopt);
      return;
-@@ -199,6 +207,12 @@
+@@ -199,6 +207,12 @@ void UDPSocket::Connect(const net::IPEndPoint& remote_addr,
  void UDPSocket::Bind(const net::IPEndPoint& local_addr,
                       mojom::UDPSocketOptionsPtr options,
                       BindCallback callback) {
@@ -4861,7 +4864,7 @@ diff --git a/services/network/udp_socket.cc b/services/network/udp_socket.cc
    if (IsConnectedOrBound()) {
      std::move(callback).Run(net::ERR_SOCKET_IS_CONNECTED, std::nullopt);
      return;
-@@ -218,6 +232,11 @@
+@@ -218,6 +232,11 @@ void UDPSocket::Bind(const net::IPEndPoint& local_addr,
  }
  
  void UDPSocket::SetBroadcast(bool broadcast, SetBroadcastCallback callback) {
@@ -4873,7 +4876,7 @@ diff --git a/services/network/udp_socket.cc b/services/network/udp_socket.cc
    if (!is_bound_) {
      std::move(callback).Run(net::ERR_UNEXPECTED);
      return;
-@@ -228,6 +247,11 @@
+@@ -228,6 +247,11 @@ void UDPSocket::SetBroadcast(bool broadcast, SetBroadcastCallback callback) {
  
  void UDPSocket::SetSendBufferSize(int32_t send_buffer_size,
                                    SetSendBufferSizeCallback callback) {
@@ -4885,7 +4888,7 @@ diff --git a/services/network/udp_socket.cc b/services/network/udp_socket.cc
    if (!is_bound_) {
      std::move(callback).Run(net::ERR_UNEXPECTED);
      return;
-@@ -238,6 +262,11 @@
+@@ -238,6 +262,11 @@ void UDPSocket::SetSendBufferSize(int32_t send_buffer_size,
  
  void UDPSocket::SetReceiveBufferSize(int32_t receive_buffer_size,
                                       SetSendBufferSizeCallback callback) {
@@ -4897,7 +4900,7 @@ diff --git a/services/network/udp_socket.cc b/services/network/udp_socket.cc
    if (!is_bound_) {
      std::move(callback).Run(net::ERR_UNEXPECTED);
      return;
-@@ -249,6 +278,11 @@
+@@ -249,6 +278,11 @@ void UDPSocket::SetReceiveBufferSize(int32_t receive_buffer_size,
  void UDPSocket::JoinGroup(const net::IPAddress& group_address,
                            const std::optional<net::IPAddress>& source_address,
                            JoinGroupCallback callback) {
@@ -4909,7 +4912,7 @@ diff --git a/services/network/udp_socket.cc b/services/network/udp_socket.cc
    if (!is_bound_) {
      std::move(callback).Run(net::ERR_UNEXPECTED);
      return;
-@@ -260,6 +294,11 @@
+@@ -264,6 +298,11 @@ void UDPSocket::JoinGroup(const net::IPAddress& group_address,
  void UDPSocket::LeaveGroup(const net::IPAddress& group_address,
                             const std::optional<net::IPAddress>& source_address,
                             LeaveGroupCallback callback) {
@@ -4921,7 +4924,7 @@ diff --git a/services/network/udp_socket.cc b/services/network/udp_socket.cc
    if (!is_bound_) {
      std::move(callback).Run(net::ERR_UNEXPECTED);
      return;
-@@ -274,6 +313,10 @@
+@@ -282,6 +321,10 @@ void UDPSocket::ReceiveMore(uint32_t num_additional_datagrams) {
  
  void UDPSocket::ReceiveMoreWithBufferSize(uint32_t num_additional_datagrams,
                                            uint32_t buffer_size) {
@@ -4932,7 +4935,7 @@ diff --git a/services/network/udp_socket.cc b/services/network/udp_socket.cc
    if (!listener_)
      return;
    if (!IsConnectedOrBound()) {
-@@ -298,6 +341,12 @@
+@@ -306,6 +349,12 @@ void UDPSocket::SendTo(
      base::span<const uint8_t> data,
      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation,
      SendToCallback callback) {
@@ -4945,7 +4948,7 @@ diff --git a/services/network/udp_socket.cc b/services/network/udp_socket.cc
    if (!is_bound_) {
      std::move(callback).Run(net::ERR_UNEXPECTED);
      return;
-@@ -312,6 +361,12 @@
+@@ -320,6 +369,12 @@ void UDPSocket::Send(
      base::span<const uint8_t> data,
      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation,
      SendCallback callback) {
@@ -4969,7 +4972,7 @@ diff --git a/services/network/udp_socket.h b/services/network/udp_socket.h
  #include "services/network/public/mojom/address_family.mojom.h"
  #include "services/network/public/mojom/ip_endpoint.mojom.h"
  #include "services/network/public/mojom/udp_socket.mojom.h"
-@@ -76,7 +77,8 @@
+@@ -76,7 +77,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) UDPSocket : public mojom::UDPSocket {
    };
  
    UDPSocket(mojo::PendingRemote<mojom::UDPSocketListener> listener,
@@ -4979,7 +4982,7 @@ diff --git a/services/network/udp_socket.h b/services/network/udp_socket.h
  
    UDPSocket(const UDPSocket&) = delete;
    UDPSocket& operator=(const UDPSocket&) = delete;
-@@ -149,6 +151,8 @@
+@@ -149,6 +151,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) UDPSocket : public mojom::UDPSocket {
    void OnRecvFromCompleted(uint32_t buffer_size, int net_result);
    void OnSendToCompleted(int net_result);
  
@@ -4999,7 +5002,7 @@ diff --git a/services/network/udp_socket_unittest.cc b/services/network/udp_sock
  #include "services/network/public/mojom/udp_socket.mojom.h"
  #include "services/network/socket_factory.h"
  #include "services/network/test/udp_socket_test_util.h"
-@@ -215,8 +216,9 @@
+@@ -215,8 +216,9 @@ class UDPSocketTest : public testing::Test {
  
  TEST_F(UDPSocketTest, Settings) {
    mojo::Remote<mojom::UDPSocket> socket_remote;
@@ -5011,7 +5014,7 @@ diff --git a/services/network/udp_socket_unittest.cc b/services/network/udp_sock
    net::IPEndPoint server_addr;
    net::IPEndPoint any_port(GetLocalHostWithAnyPort());
  
-@@ -234,8 +236,9 @@
+@@ -234,8 +236,9 @@ TEST_F(UDPSocketTest, Settings) {
  // be used after Connect().
  TEST_F(UDPSocketTest, TestSendWithBind) {
    mojo::Remote<mojom::UDPSocket> socket_remote;
@@ -5023,7 +5026,7 @@ diff --git a/services/network/udp_socket_unittest.cc b/services/network/udp_sock
  
    net::IPEndPoint server_addr(GetLocalHostWithAnyPort());
  
-@@ -257,8 +260,10 @@
+@@ -257,8 +260,10 @@ TEST_F(UDPSocketTest, TestSendToWithConnect) {
    mojo::Receiver<mojom::UDPSocketListener> listener_receiver(&listener);
  
    mojo::Remote<mojom::UDPSocket> server_socket;
@@ -5036,7 +5039,7 @@ diff --git a/services/network/udp_socket_unittest.cc b/services/network/udp_sock
  
    net::IPEndPoint server_addr(GetLocalHostWithAnyPort());
    test::UDPSocketTestHelper helper(&server_socket);
-@@ -266,8 +271,9 @@
+@@ -266,8 +271,9 @@ TEST_F(UDPSocketTest, TestSendToWithConnect) {
  
    // Create a client socket to send datagrams.
    mojo::Remote<mojom::UDPSocket> client_socket;
@@ -5048,7 +5051,7 @@ diff --git a/services/network/udp_socket_unittest.cc b/services/network/udp_sock
    net::IPEndPoint client_addr(GetLocalHostWithAnyPort());
    test::UDPSocketTestHelper client_helper(&client_socket);
    ASSERT_EQ(net::OK,
-@@ -291,8 +297,9 @@
+@@ -291,8 +297,9 @@ TEST_F(UDPSocketTest, TestSendToWithConnect) {
  // important.
  TEST_F(UDPSocketTest, MAYBE_TestUnexpectedSequences) {
    mojo::Remote<mojom::UDPSocket> socket_remote;
@@ -5060,7 +5063,7 @@ diff --git a/services/network/udp_socket_unittest.cc b/services/network/udp_sock
    test::UDPSocketTestHelper helper(&socket_remote);
    net::IPEndPoint local_addr(GetLocalHostWithAnyPort());
  
-@@ -432,8 +439,10 @@
+@@ -432,8 +439,10 @@ TEST_F(UDPSocketTest, TestReadSend) {
    mojo::Receiver<mojom::UDPSocketListener> listener_receiver(&listener);
  
    mojo::Remote<mojom::UDPSocket> server_socket;
@@ -5073,7 +5076,7 @@ diff --git a/services/network/udp_socket_unittest.cc b/services/network/udp_sock
  
    net::IPEndPoint server_addr(GetLocalHostWithAnyPort());
    test::UDPSocketTestHelper helper(&server_socket);
-@@ -441,8 +450,9 @@
+@@ -441,8 +450,9 @@ TEST_F(UDPSocketTest, TestReadSend) {
  
    // Create a client socket to send datagrams.
    mojo::Remote<mojom::UDPSocket> client_socket;
@@ -5085,7 +5088,7 @@ diff --git a/services/network/udp_socket_unittest.cc b/services/network/udp_sock
    net::IPEndPoint client_addr(GetLocalHostWithAnyPort());
    test::UDPSocketTestHelper client_helper(&client_socket);
    ASSERT_EQ(net::OK,
-@@ -497,8 +507,9 @@
+@@ -497,8 +507,9 @@ TEST_F(UDPSocketTest, TestReadSend) {
  TEST_F(UDPSocketTest, MAYBE_TestReadSendTo) {
    // Create a server socket to send data.
    mojo::Remote<mojom::UDPSocket> server_socket;
@@ -5097,7 +5100,7 @@ diff --git a/services/network/udp_socket_unittest.cc b/services/network/udp_sock
  
    net::IPEndPoint server_addr(GetLocalHostWithAnyPort());
    test::UDPSocketTestHelper helper(&server_socket);
-@@ -509,8 +520,10 @@
+@@ -509,8 +520,10 @@ TEST_F(UDPSocketTest, MAYBE_TestReadSendTo) {
    mojo::Receiver<mojom::UDPSocketListener> listener_receiver(&listener);
  
    mojo::Remote<mojom::UDPSocket> client_socket;
@@ -5110,7 +5113,7 @@ diff --git a/services/network/udp_socket_unittest.cc b/services/network/udp_sock
    net::IPEndPoint client_addr(GetLocalHostWithAnyPort());
    test::UDPSocketTestHelper client_helper(&client_socket);
    ASSERT_EQ(net::OK,
-@@ -565,8 +578,10 @@
+@@ -565,8 +578,10 @@ TEST_F(UDPSocketTest, TestReceiveMoreWithBufferSize) {
    mojo::Receiver<mojom::UDPSocketListener> listener_receiver(&listener);
  
    mojo::Remote<mojom::UDPSocket> server_socket;
@@ -5123,7 +5126,7 @@ diff --git a/services/network/udp_socket_unittest.cc b/services/network/udp_sock
  
    net::IPEndPoint server_addr(GetLocalHostWithAnyPort());
    test::UDPSocketTestHelper helper(&server_socket);
-@@ -574,8 +589,9 @@
+@@ -574,8 +589,9 @@ TEST_F(UDPSocketTest, TestReceiveMoreWithBufferSize) {
  
    // Create a client socket to send datagrams.
    mojo::Remote<mojom::UDPSocket> client_socket;
@@ -5135,7 +5138,7 @@ diff --git a/services/network/udp_socket_unittest.cc b/services/network/udp_sock
    net::IPEndPoint client_addr(GetLocalHostWithAnyPort());
    test::UDPSocketTestHelper client_helper(&client_socket);
    ASSERT_EQ(net::OK,
-@@ -611,8 +627,9 @@
+@@ -611,8 +627,9 @@ TEST_F(UDPSocketTest, TestReceiveMoreWithBufferSize) {
  // serialization/deserialization in mojo.
  TEST_F(UDPSocketTest, TestSendToInvalidAddress) {
    mojo::Remote<mojom::UDPSocket> server_socket;
@@ -5147,7 +5150,7 @@ diff --git a/services/network/udp_socket_unittest.cc b/services/network/udp_sock
  
    net::IPEndPoint server_addr(GetLocalHostWithAnyPort());
    test::UDPSocketTestHelper helper(&server_socket);
-@@ -687,8 +704,10 @@
+@@ -687,8 +704,10 @@ TEST_F(UDPSocketTest, MAYBE_JoinMulticastGroup) {
    mojo::Remote<mojom::UDPSocket> socket_remote;
    test::UDPSocketListenerImpl listener;
    mojo::Receiver<mojom::UDPSocketListener> listener_receiver(&listener);
@@ -5160,7 +5163,7 @@ diff --git a/services/network/udp_socket_unittest.cc b/services/network/udp_sock
  
    test::UDPSocketTestHelper helper(&socket_remote);
  
-@@ -719,8 +738,9 @@
+@@ -719,8 +738,9 @@ TEST_F(UDPSocketTest, MAYBE_JoinMulticastGroup) {
  
    // Create a second socket to send a packet to multicast group.
    mojo::Remote<mojom::UDPSocket> second_socket_remote;
@@ -5172,7 +5175,19 @@ diff --git a/services/network/udp_socket_unittest.cc b/services/network/udp_sock
    test::UDPSocketTestHelper second_socket_helper(&second_socket_remote);
    net::IPEndPoint second_socket_address(bind_ip_address, 0);
    ASSERT_EQ(net::OK,
-@@ -756,16 +776,18 @@
+@@ -756,8 +776,9 @@ TEST_F(UDPSocketTest, MAYBE_JoinMulticastGroup) {
+ 
+ TEST_F(UDPSocketTest, JoinAndLeaveGroupRejectInvalidGroupAddress) {
+   mojo::Remote<mojom::UDPSocket> socket_remote;
+-  factory()->CreateUDPSocket(socket_remote.BindNewPipeAndPassReceiver(),
+-                             mojo::NullRemote());
++  factory()->CreateUDPSocket(
++      net::MutableNetworkTrafficAnnotationTag(network::alloy::kBrowserSocket),
++      socket_remote.BindNewPipeAndPassReceiver(), mojo::NullRemote());
+   test::UDPSocketTestHelper helper(&socket_remote);
+ 
+   net::IPEndPoint socket_address(net::IPAddress::IPv4Localhost(), 0);
+@@ -769,16 +790,18 @@ TEST_F(UDPSocketTest, JoinAndLeaveGroupRejectInvalidGroupAddress) {
  
  TEST_F(UDPSocketTest, ErrorHappensDuringSocketOptionsConfiguration) {
    mojo::Remote<mojom::UDPSocket> server_socket_remote;
@@ -5206,7 +5221,7 @@ diff --git a/services/network/url_loader_factory.cc b/services/network/url_loade
  #include "services/network/cookie_manager.h"
  #include "services/network/cookie_settings.h"
  #include "services/network/cors/cors_url_loader_factory.h"
-@@ -204,6 +205,21 @@
+@@ -204,6 +205,21 @@ void URLLoaderFactory::CreateLoaderAndStartWithSyncClient(
      mojo::PendingRemote<mojom::URLLoaderClient> client,
      base::WeakPtr<mojom::URLLoaderClient> sync_client,
      const net::MutableNetworkTrafficAnnotationTag& traffic_annotation) {
@@ -5231,7 +5246,7 @@ diff --git a/services/network/url_loader_factory.cc b/services/network/url_loade
 diff --git a/services/network/web_transport.cc b/services/network/web_transport.cc
 --- a/services/network/web_transport.cc
 +++ b/services/network/web_transport.cc
-@@ -58,10 +58,11 @@
+@@ -58,10 +58,11 @@ net::WebTransportParameters CreateParameters(
          anticipated_concurrent_incoming_unidirectional_streams,
      std::optional<uint16_t>
          anticipated_concurrent_incoming_bidirectional_streams,
@@ -5245,7 +5260,7 @@ diff --git a/services/network/web_transport.cc b/services/network/web_transport.
    params.application_protocols = std::move(application_protocols);
  
    switch (congestion_control) {
-@@ -607,7 +608,8 @@
+@@ -612,7 +613,8 @@ WebTransport::WebTransport(
      mojo::PendingRemote<mojom::WebTransportHandshakeClient> handshake_client,
      mojo::PendingRemote<mojom::URLLoaderNetworkServiceObserver>
          url_loader_network_observer,
@@ -5255,7 +5270,7 @@ diff --git a/services/network/web_transport.cc b/services/network/web_transport.
      : transport_(net::CreateWebTransportClient(
            url,
            origin,
-@@ -623,7 +625,8 @@
+@@ -628,7 +630,8 @@ WebTransport::WebTransport(
                congestion_control,
                anticipated_concurrent_incoming_unidirectional_streams,
                anticipated_concurrent_incoming_bidirectional_streams,
@@ -5268,7 +5283,7 @@ diff --git a/services/network/web_transport.cc b/services/network/web_transport.
 diff --git a/services/network/web_transport.h b/services/network/web_transport.h
 --- a/services/network/web_transport.h
 +++ b/services/network/web_transport.h
-@@ -77,7 +77,8 @@
+@@ -77,7 +77,8 @@ class COMPONENT_EXPORT(NETWORK_SERVICE) WebTransport final
        mojo::PendingRemote<mojom::WebTransportHandshakeClient> handshake_client,
        mojo::PendingRemote<mojom::URLLoaderNetworkServiceObserver>
            url_loader_network_observer,
@@ -5281,7 +5296,7 @@ diff --git a/services/network/web_transport.h b/services/network/web_transport.h
 diff --git a/services/network/web_transport_unittest.cc b/services/network/web_transport_unittest.cc
 --- a/services/network/web_transport_unittest.cc
 +++ b/services/network/web_transport_unittest.cc
-@@ -41,6 +41,7 @@
+@@ -43,6 +43,7 @@
  #include "net/url_request/url_request_context.h"
  #include "services/network/network_context.h"
  #include "services/network/network_service.h"
@@ -5289,7 +5304,7 @@ diff --git a/services/network/web_transport_unittest.cc b/services/network/web_t
  #include "services/network/public/cpp/constants.h"
  #include "services/network/public/cpp/features.h"
  #include "services/network/public/mojom/client_security_state.mojom.h"
-@@ -526,6 +527,7 @@
+@@ -565,6 +566,7 @@ class WebTransportTest : public testing::TestWithParam<std::string_view> {
            url_loader_network_observer,
        mojom::ClientSecurityStatePtr client_security_state) {
      network_context_->CreateWebTransport(
@@ -5297,7 +5312,7 @@ diff --git a/services/network/web_transport_unittest.cc b/services/network/web_t
          url, origin, key, std::move(fingerprints), application_protocols,
          mojom::WebTransportCongestionControl::kDefault,
          /*anticipated_concurrent_incoming_unidirectional_streams=*/std::nullopt,
-@@ -588,6 +590,7 @@
+@@ -627,6 +629,7 @@ class WebTransportTest : public testing::TestWithParam<std::string_view> {
        mojo::PendingRemote<mojom::WebTransportHandshakeClient>
            handshake_client) {
      network_context_->CreateWebTransport(
@@ -5308,10 +5323,10 @@ diff --git a/services/network/web_transport_unittest.cc b/services/network/web_t
 diff --git a/tools/traffic_annotation/summary/annotations.xml b/tools/traffic_annotation/summary/annotations.xml
 --- a/tools/traffic_annotation/summary/annotations.xml
 +++ b/tools/traffic_annotation/summary/annotations.xml
-@@ -549,4 +549,10 @@
-  <item id="data_sharing_service_block_person" added_in_milestone="133" content_hash_code="06956fce" os_list="linux,windows,android,chromeos" file_path="components/data_sharing/internal/data_sharing_network_loader_impl.cc" />
-  <item id="data_sharing_service_leave_group" added_in_milestone="133" content_hash_code="044d5af8" os_list="linux,windows,android,chromeos" file_path="components/data_sharing/internal/data_sharing_network_loader_impl.cc" />
-  <item id="data_sharing_service_join_group" added_in_milestone="133" content_hash_code="0609a53c" os_list="linux,windows,android,chromeos" file_path="components/data_sharing/internal/data_sharing_network_loader_impl.cc" />
+@@ -554,4 +554,10 @@ Refer to README.md for content description and update process.
+  <item id="cryptauth_cmtg_device_keys" added_in_milestone="157" content_hash_code="05dfe7f9" os_list="linux,windows,android,chromeos" file_path="components/webauthn/core/browser/cryptauth_cmtg_device_key_provider.cc" />
+  <item id="private_ai_cert_fetch" added_in_milestone="157" content_hash_code="06d0631f" os_list="linux,windows,chromeos,android" file_path="components/private_ai/tls_certificate_downloader.cc" />
+  <item id="private_ai_tls_client" added_in_milestone="158" content_hash_code="06ded3c7" os_list="linux,windows,chromeos,android" file_path="components/private_ai/tls_websocket_client.cc" />
 + <item id="alloy_webtransport_page" added_in_milestone="156" content_hash_code="074e5f2a" os_list="linux" file_path="services/network/public/cpp/alloy_annotations.h" />
 + <item id="alloy_webrtc_manager" added_in_milestone="156" content_hash_code="01535a92" os_list="linux" file_path="services/network/public/cpp/alloy_annotations.h" />
 + <item id="alloy_browser_socket" added_in_milestone="156" content_hash_code="03a0ba4c" os_list="linux" file_path="services/network/public/cpp/alloy_annotations.h" />

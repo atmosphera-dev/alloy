@@ -3,7 +3,9 @@
 #ifndef BRAVE_ALLOY_SITE_RECORDS_ENCRYPTED_FILE_CONTENTS_H_
 #define BRAVE_ALLOY_SITE_RECORDS_ENCRYPTED_FILE_CONTENTS_H_
 
+#include <atomic>
 #include <memory>
+#include <set>
 #include <vector>
 
 #include "brave/alloy/site_records/authenticated_objects.h"
@@ -54,14 +56,27 @@ class EncryptedFileContents {
   EncryptedFileContents& operator=(const EncryptedFileContents&) = delete;
 
   FileStatus Read(uint64_t offset, base::span<uint8_t> out, size_t* read);
-  FileStatus Write(uint64_t offset, base::span<const uint8_t> bytes);
+  // With |outer|, the written objects go again unless that update is accepted.
+  FileStatus Write(uint64_t offset,
+                   base::span<const uint8_t> bytes,
+                   ObjectUpdate* outer = nullptr);
   FileStatus SetLength(uint64_t length);
   const FileContentsRoot& root() const { return root_; }
   void Revoke();
   bool KeysClearedForTesting() const;
   // Authenticates map pages/bounds and returns live map/data object identities
   // for post-publication GC. Data ciphertext is authenticated on actual read.
-  FileStatus Reachable(std::set<ObjectId>* objects);
+  // A large map takes a while; |stop| ends the walk with kCancelled.
+  FileStatus Reachable(std::set<ObjectId>* objects,
+                       const std::atomic<bool>* stop = nullptr);
+  // The same for a file that has no handle, in one pass over its map.
+  static FileStatus Reachable(ObjectDirectory& directory,
+                              const SecretKey& record_key,
+                              RecordCapability capability,
+                              StorePurpose purpose,
+                              const FileContentsRoot& authenticated_root,
+                              std::set<ObjectId>* objects,
+                              const std::atomic<bool>* stop = nullptr);
 
  private:
   EncryptedFileContents(ObjectDirectory& directory,
@@ -71,10 +86,15 @@ class EncryptedFileContents {
                          const FileContentsRoot& root);
   FileStatus Admission(StorageAccess access) const;
   FileStatus Remember(FileStatus status);
-  FileStatus ReadChunk(uint64_t index, ObjectPage* page);
+  // |extent| receives the object that holds the chunk now, empty for a hole.
+  FileStatus ReadChunk(uint64_t index,
+                       ObjectPage* page,
+                       ObjectRef* extent = nullptr);
   FileStatus SealChunk(uint64_t index,
                        const ObjectPage& page,
-                       ObjectRef* chunks);
+                       const ObjectRef& previous,
+                       ObjectRef* chunks,
+                       ObjectUpdate* update);
   FileStatus ValidateMap();
 
   ObjectDirectory& directory_;

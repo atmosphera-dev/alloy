@@ -316,6 +316,7 @@ FileStatus ObjectDirectory::Child(const ObjectId& name,
   auto result = std::unique_ptr<ObjectDirectory>(
       new ObjectDirectory(path_.AppendASCII(physical), std::move(child)));
   result->fault_ = fault_;
+  result->staging_limit_ = staging_limit_;
   *out = std::move(result);
   return FileStatus::kOk;
 }
@@ -343,37 +344,155 @@ FileStatus ObjectDirectory::Seal(
   if (status != FileStatus::kOk) {
     return status;
   }
-  // O_EXCL is also a collision detector: never reuse an extent on retry.
-  const auto name = ObjectName(ref.id);
-  base::File file(HANDLE_EINTR(openat(directory_.GetPlatformFile(), name.c_str(),
-                                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
-                                        O_CLOEXEC,
-                                    0600)));
-  if (!file.IsValid()) {
-    return FileStatus::kIo;
-  }
   const auto extent_key = ExtentKey(key, ref.id, type);
   const auto ciphertext = crypto::aead::Seal(
       crypto::aead::AES_256_GCM_SIV, extent_key.bytes(), plaintext,
       Nonce(type, index), AdditionalData(type, binding, ref.id, index));
-  const auto physical = path_.AppendASCII(name);
-  if (ciphertext.size() != kCipherSize ||
-      !file.WriteAndCheck(0, ciphertext)) {
+  if (ciphertext.size() != kCipherSize) {
     return FileStatus::kIo;
   }
-  status = Fault(PublishFence::kObjectWritten, physical);
+  ref.digest = Digest(ciphertext);
+  const auto [staged, inserted] = staged_.try_emplace(ref.id);
+  if (!inserted) {
+    return FileStatus::kIo;
+  }
+  staged->second.sequence = next_sequence_++;
+  staged->second.ciphertext.assign(ciphertext.begin(), ciphertext.end());
+  staged_order_.emplace(staged->second.sequence, ref.id);
+  staged_bytes_ += ciphertext.size();
+  if (staged_bytes_ > staging_limit_) {
+    status = WriteStaged();
+    if (status == FileStatus::kOk) {
+      status = Fault(PublishFence::kEarlyObjectsWritten, path_);
+    }
+    if (status != FileStatus::kOk) {
+      // The caller never learns this ID. What others staged stays staged.
+      Retire(ref.id);
+      return status;
+    }
+  }
+  *out = ref;
+  return FileStatus::kOk;
+}
+
+void ObjectDirectory::Unstage(
+    std::map<ObjectId, StagedObject>::iterator object) {
+  staged_bytes_ -= object->second.ciphertext.size();
+  staged_order_.erase(object->second.sequence);
+  staged_.erase(object);
+}
+
+FileStatus ObjectDirectory::WriteStaged() {
+  // Bounds the open descriptors, not the data: a batch is only about speed.
+  constexpr size_t kBatch = 128;
+  while (!staged_order_.empty()) {
+    std::vector<ObjectId> ids;
+    for (const auto& [sequence, id] : staged_order_) {
+      ids.push_back(id);
+      if (ids.size() == kBatch) {
+        break;
+      }
+    }
+    const auto status = WriteBatch(ids);
+    if (status != FileStatus::kOk) {
+      return status;
+    }
+  }
+  return FileStatus::kOk;
+}
+
+FileStatus ObjectDirectory::WriteBatch(base::span<const ObjectId> ids) {
+  std::vector<std::pair<ObjectId, base::File>> files;
+  const auto status = [&] {
+    for (const auto& id : ids) {
+      const auto name = ObjectName(id);
+      // O_EXCL is also a collision detector: never write into another object.
+      base::File file(HANDLE_EINTR(openat(
+          directory_.GetPlatformFile(), name.c_str(),
+          O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)));
+      if (!file.IsValid()) {
+        return FileStatus::kIo;
+      }
+      files.emplace_back(id, std::move(file));
+      auto& written = files.back().second;
+      if (!written.WriteAndCheck(0, staged_.at(id).ciphertext)) {
+        return FileStatus::kIo;
+      }
+      const auto result =
+          Fault(PublishFence::kObjectWritten, path_.AppendASCII(name));
+      if (result != FileStatus::kOk) {
+        return result;
+      }
+      // Only a hint, so that the flushes below wait for one another's I/O. Each
+      // object still gets its own flush, and that one reports every error.
+      sync_file_range(written.GetPlatformFile(), 0, 0, SYNC_FILE_RANGE_WRITE);
+    }
+    auto result = Fault(PublishFence::kObjectBatchWritten, path_);
+    if (result != FileStatus::kOk) {
+      return result;
+    }
+    for (auto& [id, file] : files) {
+      if (!file.Flush()) {
+        return FileStatus::kIo;
+      }
+      result = Fault(PublishFence::kObjectSynced,
+                     path_.AppendASCII(ObjectName(id)));
+      if (result != FileStatus::kOk) {
+        return result;
+      }
+    }
+    return FileStatus::kOk;
+  }();
+  if (status == FileStatus::kOk) {
+    for (const auto& id : ids) {
+      Unstage(staged_.find(id));
+    }
+    return status;
+  }
+  // Remove torn or unflushed files at once. Their ciphertext is still staged,
+  // so accepted state stays complete and a later attempt writes whole files.
+  for (const auto& [id, file] : files) {
+    unlinkat(directory_.GetPlatformFile(), ObjectName(id).c_str(), 0);
+  }
+  return status;
+}
+
+void ObjectDirectory::Retire(const ObjectId& id) {
+  const auto staged = staged_.find(id);
+  if (staged != staged_.end()) {
+    Unstage(staged);
+  } else {
+    obsolete_.insert(id);
+  }
+}
+
+FileStatus ObjectDirectory::UnlinkObsolete() {
+  if (obsolete_.empty()) {
+    return FileStatus::kOk;
+  }
+  for (const auto& id : obsolete_) {
+    if (unlinkat(directory_.GetPlatformFile(), ObjectName(id).c_str(), 0) != 0 &&
+        errno != ENOENT) {
+      return FileStatus::kIo;
+    }
+  }
+  const auto status = Fault(PublishFence::kObsoleteObjectsUnlinked, path_);
   if (status != FileStatus::kOk) {
     return status;
   }
-  if (!file.Flush()) {
+  if (!directory_.Flush()) {
     return FileStatus::kIo;
   }
-  status = Fault(PublishFence::kObjectSynced, physical);
-  if (status == FileStatus::kOk) {
-    ref.digest = Digest(ciphertext);
-    *out = ref;
-  }
-  return status;
+  obsolete_.clear();
+  return Fault(PublishFence::kObsoleteDirectorySynced, path_);
+}
+
+void ObjectDirectory::DropStaged() {
+  staged_.clear();
+  staged_order_.clear();
+  staged_bytes_ = 0;
+  // Not unlinked: the published root may still name these.
+  obsolete_.clear();
 }
 
 FileStatus ObjectDirectory::ReadPhysical(const std::string& name,
@@ -411,8 +530,16 @@ FileStatus ObjectDirectory::Read(ObjectType type,
       binding.size() > kRecordChunkSize) {
     return FileStatus::kInvalid;
   }
-  std::vector<uint8_t> ciphertext;
-  auto status = ReadPhysical(ObjectName(ref.id), kCipherSize, &ciphertext);
+  std::vector<uint8_t> physical;
+  base::span<const uint8_t> ciphertext;
+  auto status = FileStatus::kOk;
+  const auto staged = staged_.find(ref.id);
+  if (staged != staged_.end()) {
+    ciphertext = staged->second.ciphertext;
+  } else {
+    status = ReadPhysical(ObjectName(ref.id), kCipherSize, &physical);
+    ciphertext = physical;
+  }
   if (status != FileStatus::kOk || ciphertext.size() != kCipherSize ||
       Digest(ciphertext) != ref.digest) {
     return FileStatus::kIntegrity;
@@ -430,6 +557,10 @@ FileStatus ObjectDirectory::Read(ObjectType type,
 }
 
 FileStatus ObjectDirectory::Sync() {
+  const auto status = WriteStaged();
+  if (status != FileStatus::kOk) {
+    return status;
+  }
   if (!directory_.Flush()) {
     return FileStatus::kIo;
   }
@@ -581,7 +712,7 @@ FileStatus ObjectDirectory::Prune(const std::set<ObjectId>& live) {
       status = FileStatus::kIntegrity;
       break;
     }
-    if (!live.contains(id) &&
+    if (!live.contains(id) && !obsolete_.contains(id) &&
         unlinkat(directory_.GetPlatformFile(), name.c_str(), 0) != 0) {
       status = FileStatus::kIo;
       break;
@@ -599,6 +730,47 @@ FileStatus ObjectDirectory::Prune(const std::set<ObjectId>& live) {
     return FileStatus::kIo;
   }
   return Fault(PublishFence::kObsoleteDirectorySynced, path_);
+}
+
+ObjectUpdate::ObjectUpdate(ObjectDirectory& directory)
+    : directory_(directory) {}
+
+ObjectUpdate::~ObjectUpdate() {
+  for (const auto& id : created_) {
+    directory_.Retire(id);
+  }
+}
+
+void ObjectUpdate::Created(const ObjectRef& ref) {
+  created_.insert(ref.id);
+}
+
+void ObjectUpdate::Replaced(const ObjectRef& ref) {
+  if (ref.empty()) {
+    return;
+  }
+  if (created_.erase(ref.id)) {
+    directory_.Retire(ref.id);
+  } else {
+    replaced_.push_back(ref.id);
+  }
+}
+
+void ObjectUpdate::Accept() {
+  for (const auto& id : replaced_) {
+    directory_.Retire(id);
+  }
+  replaced_.clear();
+  created_.clear();
+}
+
+void ObjectUpdate::AcceptInto(ObjectUpdate& outer) {
+  outer.created_.merge(created_);
+  for (const auto& id : replaced_) {
+    outer.Replaced({.id = id});
+  }
+  replaced_.clear();
+  created_.clear();
 }
 
 FileStatus ObjectDirectory::RemoveChild(const ObjectId& name) {

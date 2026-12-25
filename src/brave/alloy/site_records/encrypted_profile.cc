@@ -6,11 +6,14 @@
 #include <condition_variable>
 #include <algorithm>
 #include <chrono>
+#include <optional>
 
 namespace alloy::site_records {
 namespace {
 constexpr size_t kDescriptorSize = 56;
 constexpr size_t kEnvelopeSize = 80;
+// Between two records, so that background cleanup never delays a page for long.
+constexpr auto kCleanupPause = std::chrono::milliseconds(100);
 
 FileStatus ParseBootstrap(base::span<const uint8_t> bootstrap,
                            KeySourceParameters* parameters) {
@@ -24,8 +27,15 @@ struct EncryptedProfile::DecayState {
   std::mutex mutex;
   std::condition_variable changed;
   bool stop = false;
+  // Counts notifications: one that arrives while the thread works, or just as a
+  // wait times out, must not be lost.
+  uint64_t changes = 0;
   std::shared_ptr<RecordFileSystem> files;
   std::function<void()> native;
+  void Notify() {
+    ++changes;
+    changed.notify_all();
+  }
 };
 
 EncryptedProfile::EncryptedProfile(base::FilePath path)
@@ -34,7 +44,7 @@ EncryptedProfile::~EncryptedProfile() {
   {
     std::lock_guard lock(decay_->mutex);
     decay_->stop = true;
-    decay_->changed.notify_all();
+    decay_->Notify();
   }
   if (decay_thread_.joinable()) decay_thread_.join();
   Lock();
@@ -44,7 +54,7 @@ void EncryptedProfile::StartDecay(const std::shared_ptr<RecordFileSystem>& files
   std::lock_guard lock(decay_->mutex);
   decay_->files = files;
   decay_->native = {};
-  decay_->changed.notify_all();
+  decay_->Notify();
   if (decay_thread_.joinable()) return;
   decay_thread_ = std::thread([state = decay_] {
     std::unique_lock lock(state->mutex);
@@ -54,18 +64,34 @@ void EncryptedProfile::StartDecay(const std::shared_ptr<RecordFileSystem>& files
         state->changed.wait(lock);
         continue;
       }
+      const auto changes = state->changes;
       const auto policy_status = ReadDecayPolicy(*state->files, &policy);
-      if (policy_status != FileStatus::kOk) state->files->Lock();
-      if (policy_status != FileStatus::kOk || !policy.period_us) {
+      if (policy_status != FileStatus::kOk) {
+        state->files->Lock();
         state->changed.wait(lock);
         continue;
       }
-      // The same engine timer runs before CefInitialize and without any UI.
-      // Binding native owners serializes against the standalone sweep here.
-      if (state->native) state->native();
-      else if (DecayBeforeAdmission(state->files) != FileStatus::kOk) state->files->Lock();
-      state->changed.wait_for(lock, std::chrono::microseconds(
-          std::min<int64_t>(policy.period_us, 60 * 1000000LL)));
+      std::optional<std::chrono::steady_clock::time_point> next_decay;
+      if (policy.period_us) {
+        // The same engine timer runs before CefInitialize and without any UI.
+        // Binding native owners serializes against the standalone sweep here.
+        if (state->native) state->native();
+        else if (DecayBeforeAdmission(state->files) != FileStatus::kOk) state->files->Lock();
+        next_decay = std::chrono::steady_clock::now() + std::chrono::microseconds(
+            std::min<int64_t>(policy.period_us, 60 * 1000000LL));
+      }
+      // Records without a store open keep what a crash left until this gets to
+      // them. An integrity error closes the profile, as it did at unlock.
+      bool more = true;
+      while (more && state->changes == changes) {
+        state->changed.wait_for(lock, kCleanupPause);
+        if (state->changes != changes ||
+            (next_decay && std::chrono::steady_clock::now() >= *next_decay) ||
+            state->files->CollectLeftovers(&more) != FileStatus::kOk) break;
+      }
+      const auto notified = [&] { return state->changes != changes; };
+      if (next_decay) state->changed.wait_until(lock, *next_decay, notified);
+      else state->changed.wait(lock, notified);
     }
   });
 }
@@ -75,7 +101,7 @@ FileStatus EncryptedProfile::SetDecayPolicy(DecayPolicy policy) {
   if (!files_ || busy_ || locking_) return FileStatus::kDenied;
   std::lock_guard decay_lock(decay_->mutex);
   const auto status = WriteDecayPolicy(*files_, policy);
-  decay_->changed.notify_all();
+  decay_->Notify();
   return status;
 }
 FileStatus EncryptedProfile::GetDecayPolicy(DecayPolicy* policy) const {

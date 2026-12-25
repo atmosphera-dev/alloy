@@ -1,0 +1,891 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Alex Indigo
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Downloads, notifications and background sync in regular off-screen views.
+
+Every case runs in its own app process, once per storage mode. The app decides
+through CefDownloadHandler; the case checks what the page, the app, the disk and
+the session bus see afterwards."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, suppress
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import queue
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from urllib.parse import parse_qs, urlsplit
+
+from guest_test_support.sdk_compile import compile_consumer
+from workspace import temp_path, validate_output, workspace_path
+
+REPO = Path(__file__).resolve().parents[1]
+WORK = workspace_path(REPO)
+SUPPORT = REPO / 'tools/guest_test_support'
+MODES = ('default', 'stateless', 'memory', 'encrypted')
+SITE = 'downloadsite.localhost'
+OTHER = 'othersite.localhost'
+SECRET_PATH = 'privateaddress'
+SECRET_NAME = 'privatefilename'
+SECRET_FOLDER = 'privatefolder'
+WAIT = 60  # Only ends a stuck case; no result depends on how long something takes.
+
+BODY = bytes(range(251)) * 4000
+SMALL = bytes((index * 7) % 256 for index in range(5000))
+BYTES = 'Uint8Array.from({length:5000},(_,i)=>(i*7)%256)'
+LINK = "const a=document.createElement('a');a.id='go';a.textContent='go';document.body.append(a);"
+BUTTON = "const b=document.createElement('button');b.id='go';document.body.append(b);b.onclick=()=>{%s};"
+BLOB = f"URL.createObjectURL(new Blob([{BYTES}],{{type:'application/octet-stream'}}))"
+KINDS = {
+    'link': (f"{LINK}a.href='/{SECRET_PATH}/bytes';a.download='{SECRET_NAME}.bin'", BODY),
+    'attachment': (f"{LINK}a.href='/{SECRET_PATH}/attachment'", BODY),
+    'unshown': (f"{LINK}a.href='/{SECRET_PATH}/{SECRET_NAME}.zip'", BODY),
+    'blob': (f"{LINK}a.href={BLOB};a.download='{SECRET_NAME}.bin'", SMALL),
+    'data': (f"{LINK}a.href='data:application/octet-stream;base64,'+btoa(String.fromCharCode(...{BYTES}));"
+             f"a.download='{SECRET_NAME}.bin'", SMALL),
+    'script': (BUTTON % f"const l=document.createElement('a');l.href={BLOB};l.download='{SECRET_NAME}.bin';l.click()",
+               SMALL),
+    'popup': (BUTTON % f"window.open('/{SECRET_PATH}/attachment','w','width=320,height=240')", BODY),
+}
+SCRIPTS = {
+    'none': '',
+    'held': f"{LINK}a.href='/{SECRET_PATH}/held';a.download='{SECRET_NAME}.bin'",
+    'held-attachment': f"{LINK}a.href='/{SECRET_PATH}/attachment/held'",
+    'held-popup': BUTTON % f"window.open('/{SECRET_PATH}/attachment/held','w','width=320,height=240')",
+    **{name: script for name, (script, _) in KINDS.items()},
+}
+PAGE = """<!doctype html><meta charset=utf-8><title>probe</title>
+<style>#go{position:absolute;left:0;top:0;width:200px;height:80px;display:block}</style><body>
+<script>addEventListener('mousemove', () => console.log('pointed'), {once: true});%s</script>"""
+WORKER = """
+oninstall = () => skipWaiting();
+onactivate = event => event.waitUntil(clients.claim());
+const tell = async text => (await clients.matchAll()).forEach(client => client.postMessage(text));
+onsync = event => event.waitUntil(tell('sync ' + event.tag));
+onnotificationclick = event => event.waitUntil((async () => {
+  await tell('click ' + event.notification.tag);
+  if (event.notification.tag === 'opens') {
+    await clients.openWindow('/page?kind=none').catch(() => null);
+    await tell('opened');
+  }
+})());
+onnotificationclose = event => event.waitUntil(tell('close ' + event.notification.tag));
+"""
+WITH_WORKER = """(async () => { try {
+  navigator.serviceWorker.onmessage = event => console.log('worker ' + event.data);
+  await navigator.serviceWorker.register('/worker.js');
+  const registration = await navigator.serviceWorker.ready;
+  if (!navigator.serviceWorker.controller)
+    await new Promise(done => navigator.serviceWorker.oncontrollerchange = done);
+  %s
+} catch (error) { console.log('refused ' + error.name + ' ' + error.message); } })()"""
+
+
+class Held:
+    """A response that stops halfway until the case lets it finish."""
+    def __init__(self):
+        self.release = threading.Event()
+        self.lost = threading.Event()
+        self.given_up = threading.Event()  # The browser closed the connection.
+
+
+@contextmanager
+def site_server():
+    held = Held()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def reply(self, body, kind, **headers):
+            self.send_response(200)
+            self.send_header('Content-Type', kind)
+            self.send_header('Content-Length', str(len(body)))
+            for name, value in headers.items():
+                self.send_header(name.replace('_', '-'), value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            if url.path == '/page':
+                script = SCRIPTS[parse_qs(url.query).get('kind', ['none'])[0]]
+                self.reply((PAGE % script).encode(), 'text/html')
+            elif url.path == '/worker.js':
+                self.reply(WORKER.encode(), 'text/javascript')
+            elif url.path.endswith('/bytes'):
+                self.reply(BODY, 'application/octet-stream')
+            elif url.path.endswith('.zip'):
+                self.reply(BODY, 'application/zip')
+            elif url.path.endswith('/attachment'):
+                self.reply(BODY, 'text/plain',
+                           Content_Disposition=f'attachment; filename="{SECRET_NAME}.txt"')
+            elif url.path.endswith('/held'):
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/octet-stream')
+                self.send_header('Content-Length', str(len(BODY)))
+                if '/attachment/' in url.path:
+                    self.send_header('Content-Disposition', f'attachment; filename="{SECRET_NAME}.bin"')
+                self.end_headers()
+                try:
+                    self.wfile.write(BODY[:len(BODY) // 2])
+                    self.wfile.flush()
+                    closed = select.poll()
+                    closed.register(self.connection, select.POLLRDHUP)
+                    while not held.release.wait(0.05):
+                        if closed.poll(0):
+                            held.given_up.set()
+                            return
+                        if held.lost.is_set():
+                            return
+                    self.wfile.write(BODY[len(BODY) // 2:])
+                except OSError:
+                    held.given_up.set()
+                finally:
+                    self.close_connection = True
+            else:
+                self.send_error(404)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        yield server.server_port, held
+    finally:
+        held.release.set()
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+class Stopped(Exception):
+    """The app process ended although the case still needed it."""
+
+
+class Missing(AssertionError):
+    """The app is running but never reported the event a case waits for."""
+
+
+class App:
+    def __init__(self, binary, library, root, bus=None):
+        self.root = root
+        folders = {name: root / name for name in ('home', 'config', 'data', 'cache', 'tmp', 'run')}
+        for folder in folders.values():
+            folder.mkdir(mode=0o700, exist_ok=True)
+        environment = {
+            'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'LD_LIBRARY_PATH': str(library),
+            'HOME': str(folders['home']), 'XDG_CONFIG_HOME': str(folders['config']),
+            'XDG_DATA_HOME': str(folders['data']), 'XDG_CACHE_HOME': str(folders['cache']),
+            'XDG_RUNTIME_DIR': str(folders['run']), 'TMPDIR': str(folders['tmp']),
+            'DBUS_SESSION_BUS_ADDRESS': bus or 'disabled:',
+        }
+        self.errors = (root / 'stderr.log').open('ab')
+        self.process = subprocess.Popen(
+            [binary, root / 'app', '--ozone-platform=headless', '--disable-gpu',
+             '--disable-gpu-compositing'], cwd=library, env=environment, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=self.errors, text=True, bufsize=1)
+        self.events = []
+        self.arrivals = queue.Queue()
+        threading.Thread(target=self.read, daemon=True).start()
+        self.wait('ready', 'app')
+
+    def read(self):
+        for line in self.process.stdout:
+            if line.startswith('{'):
+                self.arrivals.put(json.loads(line))
+        self.arrivals.put(None)
+
+    def send(self, verb, name='', **fields):
+        try:
+            self.process.stdin.write(json.dumps(dict(fields, do=verb, name=name)) + '\n')
+        except BrokenPipeError:
+            raise Stopped(f'before {verb}') from None
+
+    def wait(self, event, name, matches=lambda row: True, after=0, limit=WAIT):
+        """The first matching event since `after`, whether or not it has arrived yet."""
+        position = after
+        deadline = time.monotonic() + limit
+        while True:
+            while position < len(self.events):
+                row = self.events[position]
+                position += 1
+                if row['event'] == event and row['name'] == name and matches(row):
+                    return row
+            try:
+                row = self.arrivals.get(timeout=max(0.01, deadline - time.monotonic()))
+            except queue.Empty:
+                raise Missing(f'No {event} for {name}; last events: {self.events[-6:]}') from None
+            if row is None:
+                raise Stopped(f'waiting for {event}, exit code {self.process.wait(WAIT)}')
+            self.events.append(row)
+
+    def ask(self, verb, name, event, **fields):
+        after = len(self.events)
+        self.send(verb, name, **fields)
+        row = self.wait(event, name, after=after)
+        assert row.get('ok', True), row
+        return row
+
+    def seen(self, event, name):
+        return [row for row in self.events if row['event'] == event and row['name'] == name]
+
+    def answers(self, view):
+        """The page still runs script, so its view, renderer and browser process are alive."""
+        after = len(self.events)
+        self.send('script', view, code="console.log('alive ' + 6 * 7)")
+        self.wait('console', view, lambda row: row['text'] == 'alive 42', after)
+
+    def accepts_input(self, view):
+        """A view drops input until its page has been shown, so point until the page notices."""
+        deadline = time.monotonic() + WAIT
+        while True:
+            self.send('point', view)
+            try:
+                return self.wait('console', view, lambda row: row['text'] == 'pointed', limit=0.5)
+            except Missing:
+                assert time.monotonic() < deadline, f'{view} takes no input'
+
+    def state(self, view, state, after=0):
+        return self.wait('update', view, lambda row: row['state'] == state, after)
+
+    def quit(self):
+        self.send('quit')
+        self.process.stdin.close()  # The app reads commands until its input ends.
+        self.wait('shutdown', 'app')
+        code = self.process.wait(WAIT)
+        assert code == 0, f'exit code {code}'
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait()
+        self.errors.close()
+
+
+class Case:
+    def __init__(self, context, mode, name):
+        self.binary, self.library = context['binary'], context['library']
+        self.evidence = context['evidence'] / f'{name}-{mode}'
+        self.evidence.mkdir(parents=True)
+        self.mode, self.name = mode, name
+        # Chromium's sockets need short paths, so the case works outside the evidence.
+        self.root = Path(tempfile.mkdtemp(prefix='rd-', dir=temp_path(WORK)))
+        self.folder = self.root / SECRET_FOLDER
+        self.folder.mkdir()
+
+    def page(self, kind='none', site=SITE):
+        return f'http://{site}:{self.port}/page?kind={kind}'
+
+    def context(self, app, name='context', mode=None, profile='profile'):
+        return app.ask('context', name, 'context', mode=mode or self.mode,
+                       path=str(self.root / profile))
+
+    def view(self, app, kind='none', name='view', context='context', folder=None, site=SITE):
+        folder = folder or self.folder
+        folder.mkdir(exist_ok=True)
+        app.send('view', name, context=context, url=self.page(kind, site), folder=str(folder))
+        row = app.wait('loaded', name)
+        assert row['status'] == 200, row
+        app.accepts_input(name)
+
+    def files(self, folder=None):
+        found = {}
+        for path in (folder or self.folder).iterdir():
+            with suppress(FileNotFoundError):  # The browser may be deleting it.
+                found[path.name] = path.read_bytes()
+        return found
+
+    def eventually(self, check, why):
+        """Waits for work the browser does on its own file threads."""
+        deadline = time.monotonic() + WAIT
+        while not check():
+            sizes = {name: len(data) for name, data in self.files().items()}
+            assert time.monotonic() < deadline, f'{why}; files: {sizes}'
+            time.sleep(0.05)
+
+    def downloaded(self, app, view='view', body=BODY, folder=None):
+        app.wait('before-download', view)
+        done = app.state(view, 'complete')
+        files = self.files(folder)
+        assert list(files.values()) == [body], {name: len(data) for name, data in files.items()}
+        assert Path(done['path']).name in files, done
+        return done
+
+
+# Row 1: every kind of download arrives complete after the app was asked.
+def kind_case(kind):
+    def run(case, app):
+        case.context(app)
+        case.view(app, kind)
+        app.send('click', 'view')
+        view = 'view-popup' if kind == 'popup' else 'view'
+        case.downloaded(app, view, KINDS[kind][1])
+        app.answers('view')
+        app.quit()
+        return dict(asked=[row['event'] for row in app.events if row['event'] in
+                           ('can-download', 'before-download')])
+    return run
+
+
+def slow_case(kind):
+    """A page load that becomes a download outlives that load, however long the rest takes."""
+    def run(case, app):
+        case.context(app)
+        case.view(app, kind)
+        app.send('click', 'view')
+        view = 'view-popup' if kind == 'held-popup' else 'view'
+        app.wait('update', view, lambda row: row['received'] > 0 and row['path'])
+        app.answers('view')
+        case.held.release.set()
+        case.downloaded(app, view)
+        app.answers('view')
+        app.quit()
+    return run
+
+
+def app_started(case, app):
+    case.context(app)
+    case.view(app)
+    app.ask('app-download', 'view', 'app-download',
+            url=f'http://{SITE}:{case.port}/{SECRET_PATH}/attachment')
+    case.downloaded(app)
+    app.answers('view')
+    app.quit()
+
+
+def after_devtools(case, app):
+    """The DevTools download commands reach the same download manager."""
+    case.context(app)
+    case.view(app, 'link')
+    for method in ('Page.setDownloadBehavior', 'Browser.setDownloadBehavior'):
+        app.ask('devtools', 'view', 'devtools', method=method, params={'behavior': 'default'})
+        app.answers('view')
+    app.send('click', 'view')
+    case.downloaded(app)
+    app.quit()
+
+
+# Row 2: the app refuses, stops, pauses or outlives a download.
+def refused_first(case, app):
+    case.context(app)
+    case.view(app, 'link')
+    app.ask('policy', 'view', 'policy', allowed=False, answer='save')
+    app.send('click', 'view')
+    app.wait('can-download', 'view')
+    app.answers('view')
+    app.quit()
+    assert not app.seen('before-download', 'view') and not case.files(), case.files()
+
+
+def refused_before(answer):
+    def run(case, app):
+        case.context(app)
+        case.view(app, 'link')
+        app.ask('policy', 'view', 'policy', allowed=True, answer=answer)
+        app.send('click', 'view')
+        app.wait('before-download', 'view')
+        app.state('view', 'canceled')
+        app.answers('view')
+        app.quit()
+        assert not case.files(), case.files()
+    return run
+
+
+def start_held(case, app, view='view', kind='held', **options):
+    case.view(app, kind, view, **options)
+    app.send('click', view)
+    return app.wait('update', view, lambda row: row['received'] > 0 and row['path'])
+
+
+def both_requests(run):
+    """Once for a request of the page, once for a page load that became a download."""
+    return {'': lambda case, app: run(case, app, 'held'),
+            '-attachment': lambda case, app: run(case, app, 'held-attachment')}
+
+
+def given_up(case):
+    """The download no longer holds its connection, so it holds no network either."""
+    assert case.held.given_up.wait(WAIT), 'the connection of the ended download stayed open'
+
+
+def cancelled(case, app, kind):
+    case.context(app)
+    item = start_held(case, app, kind=kind)
+    app.send('cancel', 'view', id=item['id'])
+    app.state('view', 'canceled')
+    given_up(case)
+    case.eventually(lambda: not case.files(), 'the partial file stayed')
+    app.answers('view')
+    app.quit()
+    assert not case.files()
+
+
+def paused(case, app, kind):
+    case.context(app)
+    item = start_held(case, app, kind=kind)
+    app.send('pause', 'view', id=item['id'])
+    app.wait('update', 'view', lambda row: row['paused'])
+    case.held.release.set()
+    app.answers('view')
+    assert not [row for row in app.seen('update', 'view') if row['state'] == 'complete']
+    app.send('resume', 'view', id=item['id'])
+    case.downloaded(app)
+    app.answers('view')
+    app.quit()
+
+
+def view_closed(case, app, kind):
+    # CEF cancels the requests of a view that closes, and its download with them.
+    case.context(app)
+    case.view(app, name='other')
+    start_held(case, app, kind=kind)
+    app.ask('close', 'view', 'closed')
+    given_up(case)
+    case.eventually(lambda: not case.files(), 'the partial file stayed')
+    case.held.release.set()
+    app.answers('other')
+    app.quit()
+    assert not case.files(), case.files().keys()
+
+
+def context_released(case, app, kind):
+    case.context(app)
+    case.context(app, 'other', mode='memory')
+    case.view(app, name='other', context='other')
+    start_held(case, app, kind=kind)
+    app.ask('close', 'view', 'closed')
+    if case.mode == 'encrypted':
+        app.ask('lock', 'context', 'locked')
+    app.ask('release', 'context', 'released')
+    given_up(case)
+    case.eventually(lambda: not case.files(), 'the partial file stayed')
+    case.held.release.set()
+    app.answers('other')
+    app.quit()
+    assert not case.files()
+
+
+def app_ended(case, app, kind):
+    case.context(app)
+    start_held(case, app, kind=kind)
+    app.quit()
+    assert not case.files(), f'the partial file stayed: {list(case.files())}'
+
+
+def server_lost(case, app, kind):
+    """An interrupted download says so, and the view goes on with a working network."""
+    case.context(app)
+    start_held(case, app, kind=kind)
+    case.held.lost.set()
+    app.state('view', 'interrupted')
+    after = len(app.events)
+    app.send('load', 'view', url=case.page())
+    assert app.wait('loaded', 'view', after=after)['status'] == 200
+    app.answers('view')
+    app.quit()
+
+
+# Row 3: notifications and background sync, allowed by the app.
+class NotificationService:
+    """The user's side of a desktop notification service."""
+    def __init__(self, environment):
+        self.process = subprocess.Popen(
+            [sys.executable, SUPPORT / 'notification_service.py'], env=environment, text=True,
+            bufsize=1, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.lines = queue.Queue()
+        threading.Thread(target=lambda: [self.lines.put(line.split()) for line in self.process.stdout],
+                         daemon=True).start()
+        self.expect('ready')
+
+    def expect(self, what, number=None):
+        """Skips to the next report of this kind and returns its notification number."""
+        while True:
+            try:
+                kind, *rest = self.lines.get(timeout=WAIT)
+            except queue.Empty:
+                raise AssertionError(f'the notification service saw no "{what}"') from None
+            if kind == what and (number is None or rest == [number]):
+                return rest[0] if rest else None
+
+    def act(self, verb, number):
+        self.process.stdin.write(f'{verb} {number}\n')
+
+
+@contextmanager
+def session_bus(case, daemon):
+    """A private session bus, optionally with a notification service, and its full traffic."""
+    log = case.evidence / 'bus.log'
+    bus = subprocess.Popen(['dbus-daemon', '--session', '--nofork', '--print-address',
+                            f'--address=unix:path={case.root}/bus'], stdout=subprocess.PIPE, text=True)
+    processes = [bus]
+    try:
+        address = bus.stdout.readline().strip()
+        environment = dict(os.environ, DBUS_SESSION_BUS_ADDRESS=address)
+        with log.open('wb') as stream:
+            processes.append(subprocess.Popen(['dbus-monitor', '--address', address],
+                                              env=environment, stdout=stream))
+            case.eventually(lambda: b'NameAcquired' in log.read_bytes(), 'the bus monitor did not start')
+            service = None
+            if daemon:
+                service = NotificationService(environment)
+                processes.append(service.process)
+            yield address, service
+    finally:
+        for process in reversed(processes):
+            process.terminate()
+            process.wait()
+
+
+def worker(app, code):
+    after = len(app.events)
+    app.send('script', 'view', code=WITH_WORKER % code)
+    return after
+
+
+def said(app, text, after=0):
+    row = app.wait('console', 'view', lambda row: row['text'].startswith((text, 'refused ')), after)
+    assert row['text'].startswith(text), row
+    return row['text']
+
+
+def allowed_site(case, app):
+    case.context(app)
+    app.ask('allow', 'context', 'allowed', url=f'http://{SITE}:{case.port}/')
+    case.view(app)
+
+
+def no_worker(case, app):
+    """Stateless documents have no service workers; asking for one only fails in the page."""
+    after = worker(app, "console.log('registered')")
+    row = app.wait('console', 'view', lambda row: row['text'].startswith(('registered', 'refused ')), after)
+    assert row['text'].startswith('refused '), row
+    app.answers('view')
+    return row['text']
+
+
+def page_notification(case, app, service):
+    app.send('script', 'view', code="""
+        window.shown = new Notification('probe title', {tag: 'page'});
+        for (const kind of ['show', 'click', 'close', 'error'])
+          shown['on' + kind] = () => console.log('page ' + kind);""")
+    said(app, 'page show')
+    if service:
+        service.act('click', service.expect('shown'))
+        said(app, 'page click')
+    app.send('script', 'view', code='shown.close()')
+    said(app, 'page close')
+    app.answers('view')
+    if service:
+        # A page notification can be clicked after its page has gone.
+        case.view(app, name='short-lived')
+        app.send('script', 'short-lived', code="new Notification('probe title', {tag: 'gone'})")
+        shown = service.expect('shown')
+        app.ask('close', 'short-lived', 'closed')
+        service.act('click', shown)
+        service.expect('closed', shown)
+        app.answers('view')
+
+
+def worker_notification(case, app, service):
+    after = worker(app, """await registration.showNotification('probe title', {tag: 'worker'});
+        console.log('shown ' + (await registration.getNotifications()).length);""")
+    said(app, 'shown 1', after)
+    if service:
+        shown = service.expect('shown')
+        service.act('click', shown)
+        said(app, 'worker click worker', after)
+        service.act('close', shown)
+        said(app, 'worker close worker', after)
+        after = worker(app, "await registration.showNotification('probe title', {tag: 'opens'});")
+        service.act('click', service.expect('shown'))
+        said(app, 'worker opened', after)
+        app.answers('view')
+    after = worker(app, """for (const each of await registration.getNotifications()) each.close();
+        await registration.showNotification('second', {tag: 'second'});
+        for (const each of await registration.getNotifications()) each.close();
+        console.log('left ' + (await registration.getNotifications()).length);""")
+    said(app, 'left 0', after)
+    app.answers('view')
+
+
+def notification_case(show, daemon):
+    def run(case, _app):
+        with session_bus(case, daemon) as (address, service):
+            app = case.start(address)
+            allowed_site(case, app)
+            if case.mode in ('stateless', 'default') and show is worker_notification:
+                result = no_worker(case, app)
+            elif case.mode in ('stateless', 'default'):
+                result = None
+                app.send('script', 'view', code="console.log('permission ' + Notification.permission)")
+                app.wait('console', 'view', lambda row: row['text'].startswith('permission '))
+            else:
+                result = show(case, app, service)
+            app.quit()
+        profiles = [str(path.relative_to(case.root)) for path in case.root.rglob('Preferences')]
+        assert not profiles, f'a Chrome profile appeared: {profiles}'
+        return dict(result=result)
+    run.starts_itself = True
+    return run
+
+
+def background_sync(case, app):
+    allowed_site(case, app)
+    if case.mode in ('stateless', 'default'):
+        result = no_worker(case, app)
+    else:
+        after = worker(app, "await registration.sync.register('probe');")
+        result = said(app, 'worker sync probe', after)
+        app.answers('view')
+    app.quit()
+    return dict(result=result)
+
+
+def other_services(case, app):
+    """Services with the same dependencies as downloads. They need not work, only not crash."""
+    allowed_site(case, app)
+    if case.mode in ('stateless', 'default'):
+        result = no_worker(case, app)
+    else:
+        after = worker(app, """
+            const settle = promise => promise.then(() => 'done', error => error.name);
+            registration.backgroundFetch.fetch('probe', ['/page?kind=none'], {title: 'probe'})
+                .catch(() => null);  // Alloy never answers this one.
+            const pushed = await settle(registration.pushManager.subscribe({userVisibleOnly: true}));
+            console.log('settled push ' + pushed);""")
+        result = said(app, 'settled ', after)
+    case.view(app, name='other')
+    app.send('script', 'view', code=f"fetch('/{SECRET_PATH}/bytes', {{keepalive: true, method: 'POST', body: 'x'}})")
+    app.answers('view')
+    app.ask('close', 'view', 'closed')
+    app.answers('other')
+    app.quit()
+    return dict(result=result)
+
+
+# Row 4: what a finished download leaves behind.
+def traces(root, skip=()):
+    """Files whose name or content names the site, the address or the saved file."""
+    words = [word.encode(code) for word in (SITE, SECRET_PATH, SECRET_NAME, SECRET_FOLDER)
+             for code in ('utf-8', 'utf-16-le')]
+    found = {}
+    for path in sorted(root.rglob('*')):
+        relative = str(path.relative_to(root))
+        if any(path.is_relative_to(each) for each in skip):
+            continue
+        content = path.read_bytes() if path.is_file() and not path.is_symlink() else b''
+        hits = sorted({word.decode('utf-16-le' if b'\0' in word else 'utf-8') for word in words
+                       if word in content or word in relative.encode()})
+        if hits:
+            found[relative] = hits
+    return found
+
+
+def listing(root):
+    return sorted(str(path.relative_to(root)) for path in root.rglob('*') if not path.is_dir())
+
+
+def leftovers(case, _app):
+    with session_bus(case, daemon=False) as (address, _service):
+        app = case.start(address)
+        case.context(app)
+        case.view(app, 'link')
+        app.answers('view')
+        before = listing(case.root)
+        app.send('click', 'view')
+        done = case.downloaded(app)
+        app.answers('view')
+        app.quit()
+        bus = (case.evidence / 'bus.log').read_text(errors='replace')
+    after = listing(case.root)
+    saved = Path(done['path'])
+    skip = [case.folder]
+    found = traces(case.root, skip)
+    result = dict(added=sorted(set(after) - set(before)), removed=sorted(set(before) - set(after)),
+                  traces=found, attributes=os.listxattr(saved),
+                  bus=[word for word in (SITE, SECRET_PATH, SECRET_NAME, SECRET_FOLDER) if word in bus],
+                  launcher='com.canonical.Unity' in bus, files=after)
+    (case.evidence / 'leftovers.json').write_text(json.dumps(result, indent=1))
+    assert not found, f'readable traces: {found}'
+    assert not result['attributes'] and not result['bus'] and not result['launcher'], result
+    if case.mode != 'encrypted':
+        extra = [name for name in result['added'] if not name.startswith((SECRET_FOLDER, 'bus'))]
+        assert not [name for name in extra if name.startswith('profile')], extra
+    result.pop('files')
+    return result
+
+
+def record_removed(how):
+    def run(case, app):
+        if case.mode != 'encrypted':
+            app.quit()
+            return dict(skipped='only a password profile has records')
+        site = f'http://{SITE}:{case.port}/'
+        case.context(app)
+        if how == 'decay':
+            app.ask('decay', 'context', 'decay', seconds=6)
+        case.view(app, 'link')
+        app.send('click', 'view')
+        done = case.downloaded(app)
+        assert SITE in app.ask('records', 'context', 'records')['domains']
+        if how == 'delete':
+            app.ask('delete', 'context', 'deleted', url=site)
+        else:
+            app.ask('close', 'view', 'closed')
+            case.eventually(lambda: SITE not in app.ask('records', 'context', 'records')['domains'],
+                            'the record did not decay')
+        assert SITE not in app.ask('records', 'context', 'records')['domains']
+        assert Path(done['path']).read_bytes() == BODY, 'the saved file must stay'
+        # A later download of another site starts clean and the app goes on.
+        case.view(app, 'link', 'later', folder=case.root / 'later', site=OTHER)
+        app.send('click', 'later')
+        case.downloaded(app, 'later', folder=case.root / 'later')
+        app.quit()
+        case.app = app = case.start()
+        case.context(app)
+        assert SITE not in app.ask('records', 'context', 'records')['domains']
+        app.quit()
+        found = traces(case.root, [case.folder, case.root / 'later'])
+        assert not found, found
+        return dict(records='removed', file='kept')
+    return run
+
+
+# Row 5: contexts that download at the same time.
+def side_by_side(case, app):
+    names = ('first', 'second') if case.mode in ('memory', 'encrypted') else ('first',)
+    for name in names:
+        case.context(app, name, profile=name)
+        start_held(case, app, name + '-view', context=name, folder=case.root / (name + '-files'))
+    case.held.release.set()
+    paths = {}
+    for name in names:
+        done = case.downloaded(app, name + '-view', folder=case.root / (name + '-files'))
+        paths[name] = done['path']
+        rows = app.seen('update', name + '-view')
+        assert {row['id'] for row in rows} == {done['id']}, rows
+        assert all(not row['path'] or Path(row['path']).parent.name == name + '-files' for row in rows)
+        app.answers(name + '-view')
+    app.quit()
+    return dict(paths=len(set(paths.values())))
+
+
+CASES = {
+    **{f'kind-{kind}': kind_case(kind) for kind in KINDS},
+    'slow-attachment': slow_case('held-attachment'),
+    'slow-popup': slow_case('held-popup'),
+    'app-started': app_started,
+    'after-devtools': after_devtools,
+    'refused-can-download': refused_first,
+    'refused-before-download': refused_before('refuse'),
+    'dropped-before-download': refused_before('drop'),
+    **{name + suffix: run for name, check in (
+        ('cancelled', cancelled), ('paused', paused), ('view-closed', view_closed),
+        ('context-released', context_released), ('app-ended', app_ended),
+        ('server-lost', server_lost)) for suffix, run in both_requests(check).items()},
+    'page-notification': notification_case(page_notification, daemon=False),
+    'page-notification-service': notification_case(page_notification, daemon=True),
+    'worker-notification': notification_case(worker_notification, daemon=False),
+    'worker-notification-service': notification_case(worker_notification, daemon=True),
+    'background-sync': background_sync,
+    'other-services': other_services,
+    'leftovers': leftovers,
+    'record-deleted': record_removed('delete'),
+    'record-decayed': record_removed('decay'),
+    'side-by-side': side_by_side,
+}
+
+
+def crash_stack(text):
+    """What ended the browser process: the failed check or signal and the frames below it."""
+    lines = text.splitlines()
+    start = next((index for index, line in enumerate(lines)
+                  if 'FATAL' in line or line.startswith('Received signal')), None)
+    if start is None:
+        return []
+    frames = [line for line in lines[start + 1:start + 40] if line.startswith('#')]
+    noise = ('base::debug::', 'logging::', 'libc.so')
+    return [lines[start][:200]] + [frame[:160] for frame in frames
+                                  if not any(word in frame for word in noise)][:12]
+
+
+def run_case(context, mode, name):
+    case = Case(context, mode, name)
+    run = CASES[name]
+    apps = []
+
+    def start(bus=None):
+        apps.append(App(case.binary, case.library, case.root, bus))
+        return apps[-1]
+
+    case.start = start
+    row = dict(case=name, mode=mode)
+    try:
+        with site_server() as (case.port, case.held):
+            detail = run(case, None if name == 'leftovers' or getattr(run, 'starts_itself', False)
+                         else start())
+        row.update(pass_=True, detail=detail)
+    except Exception as error:
+        for app in apps:
+            app.close()
+        errors = case.root / 'stderr.log'
+        text = errors.read_text(errors='replace') if errors.exists() else ''
+        row.update(pass_=False, error=f'{type(error).__name__}: {error}'[:600], stack=crash_stack(text),
+                   trace=traceback.format_exc()[-1200:])
+    finally:
+        for app in apps:
+            app.close()
+        (case.evidence / 'events.json').write_text(
+            '\n'.join(json.dumps(event) for app in apps for event in app.events) + '\n')
+        if (case.root / 'stderr.log').exists():
+            shutil.copy(case.root / 'stderr.log', case.evidence / 'stderr.log')
+        shutil.rmtree(case.root, ignore_errors=True)
+    (case.evidence / 'result.json').write_text(json.dumps(row, indent=1) + '\n')
+    print(('PASS' if row['pass_'] else 'FAIL'), name, mode,
+          '' if row['pass_'] else ' | '.join([row['error'][:160], *row['stack'][:4]]), flush=True)
+    return row
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out', type=Path, required=True)
+    parser.add_argument('--evidence', type=Path, required=True)
+    parser.add_argument('--case', action='append', choices=CASES)
+    parser.add_argument('--mode', action='append', choices=MODES)
+    parser.add_argument('--jobs', type=int, default=4)
+    parser.add_argument('--library', type=Path, help='run against another copy of the built runtime')
+    args = parser.parse_args()
+    out, evidence = args.out.resolve(), args.evidence.resolve()
+    validate_output(WORK, out, REPO)
+    assert evidence.is_relative_to(WORK) and Path(os.environ['TMPDIR']).resolve() == temp_path(WORK)
+    evidence.mkdir(parents=True)
+    library = args.library.resolve() if args.library else out
+    binary = library / 'alloy_regular_download_probe'
+    compile_consumer(SUPPORT / 'regular_download_probe.cc', binary, out, evidence)
+    context = dict(binary=binary, library=library, evidence=evidence)
+    names, modes = args.case or list(CASES), args.mode or list(MODES)
+    with ThreadPoolExecutor(args.jobs) as pool:
+        rows = list(pool.map(lambda pair: run_case(context, *pair),
+                             [(mode, name) for name in names for mode in modes]))
+    (evidence / 'results.json').write_text(json.dumps(rows, indent=1) + '\n')
+    failed = [row for row in rows if not row['pass_']]
+    print(f'{len(rows) - len(failed)} passed, {len(failed)} failed', flush=True)
+    if failed:
+        return 1
+    print('REGULAR_DOWNLOADS_PASS', flush=True)
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

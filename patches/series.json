@@ -1612,6 +1612,11 @@
       "patch": "cef/0251-drain-after-message-loop.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0252-unmanaged-profile-keep-alive.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

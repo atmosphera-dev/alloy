@@ -46,14 +46,8 @@ class ControlQueue {
     auto first = pending_.begin();
     if (sending_front && first != pending_.end())
       ++first;  // Never alter the logical frame already being sent.
-    if (envelope.message == Message::kDocumentStarted) {
-      for (auto it = first; it != pending_.end();) {
-        if (it->message == Message::kTitle && it->owner.view == envelope.owner.view)
-          it = pending_.erase(it);
-        else
-          ++it;
-      }
-    }
+    if (envelope.message == Message::kDocumentStarted)
+      EraseUnsent(first, Message::kTitle, envelope.owner.view);
     if (envelope.message == Message::kTitle) {
       for (auto it = first; it != pending_.end(); ++it) {
         if (it->message == Message::kTitle && it->owner == envelope.owner) {
@@ -62,9 +56,21 @@ class ControlQueue {
         }
       }
     }
+    // Only the latest state matters. It joins the back of the queue, so it
+    // never overtakes the events that caused it.
+    if (envelope.message == Message::kNavigationState)
+      EraseUnsent(first, Message::kNavigationState, envelope.owner.view);
     pending_.push_back(std::move(envelope));
   }
  private:
+  void EraseUnsent(std::deque<Envelope>::iterator first, Message message, uint64_t view) {
+    for (auto it = first; it != pending_.end();) {
+      if (it->message == message && it->owner.view == view)
+        it = pending_.erase(it);
+      else
+        ++it;
+    }
+  }
   base::RunLoop* pump_ = nullptr;
   std::deque<Envelope> pending_;
 };

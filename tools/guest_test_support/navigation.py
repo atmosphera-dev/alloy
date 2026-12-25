@@ -1,0 +1,349 @@
+# SPDX-FileCopyrightText: 2026 Alex Indigo
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Real-guest scenarios for history, reload, stop and navigation state."""
+from .session import OwnedProcesses, RENDERER_CRASH_ABORT, kill_renderers
+
+ABORTED = -3
+
+
+class View:
+    """One guest view, driven only through the public SDK."""
+
+    def __init__(self, client, fixtures):
+        self.client = client
+        self.fixtures = fixtures
+        after = len(client.events)
+        client.send('create guest -')
+        self.id = client.wait('guest', 'view-ready', after=after)['view']
+
+    def events(self, *kinds):
+        return [row for row in self.client.events
+                if row['name'] == 'guest' and row['event'] in kinds and row.get('view') == self.id]
+
+    def wait(self, event, predicate=lambda row: True, after=0):
+        return self.client.wait('guest', event, lambda row: row['view'] == self.id and predicate(row),
+                                after=after)
+
+    def queue(self, command, count=1):
+        """Send one command and return the request IDs it was given."""
+        after = len(self.client.events)
+        self.client.send(command)
+        requests = []
+        while len(requests) < count:
+            row = self.wait('navigate-queued', lambda row: row['request'] not in requests, after)
+            assert row['ok'] and row['request'] > max(requests, default=0), row
+            requests.append(row['request'])
+        return requests
+
+    def navigate(self, path):
+        return self.queue(f'navigate guest {self.id} {self.fixtures.base}{path}')[0]
+
+    def control(self, *actions):
+        return self.queue(f'control guest {self.id} {" ".join(actions)}', len(actions))
+
+    def stop(self):
+        after = len(self.client.events)
+        self.client.send(f'control guest {self.id} stop')
+        self.wait('stop-called', after=after)
+
+    def outcome(self, request, status):
+        row = self.wait('load', lambda row: row['request'] == request)
+        assert row['status'] == status, row
+        return row
+
+    def title(self, title, document=None):
+        return self.wait('title', lambda row: row['title'] == title and
+                         document in (None, row['document']))
+
+    def shows(self, title, document):
+        """Wait until the latest title the app received is this one."""
+        return self.wait('title', lambda row: row is self.events('title')[-1] and
+                         (row['title'], row['document']) == (title, document))
+
+    def load(self, path, title):
+        loaded = self.outcome(self.navigate(path), page_status(path))
+        self.title(title, loaded['document'])
+        return loaded
+
+    def settled(self, path, back, forward, follows=None):
+        """Wait until the latest reported state is this one, and nothing is loading."""
+        expected = dict(url=self.fixtures.base + path, back=back, forward=forward, loading=False)
+
+        def current(row):
+            return (row is self.events('navigation-state')[-1] and
+                    all(row[key] == value for key, value in expected.items()))
+        row = self.wait('navigation-state', current)
+        if follows is not None:
+            assert_order(self.client.events, follows, row)
+        return row
+
+    def click(self, document):
+        """A real click, which is what makes script-added history reachable."""
+        shown = self.wait('picture', lambda row: row['document'] == document)
+        after = len(self.client.events)
+        self.client.send(f'click guest {self.id} {document} {shown["generation"]} 320 400')
+        queued = self.client.wait('guest', 'click-queued', after=after)
+        receipt = self.wait('interaction', lambda row: row['id'] == queued['id'], after)
+        assert receipt['outcome'] == 'accepted', receipt
+
+    def start_pictures(self):
+        after = len(self.client.events)
+        self.client.send(f'stream guest {self.id}')
+        assert self.client.wait('guest', 'stream-queued', after=after)['ok']
+
+
+def page_status(path):
+    return 203 if path.startswith('/fresh/') else 200
+
+
+def position(events, row):
+    return next(index for index, value in enumerate(events) if value is row)
+
+
+def assert_order(events, *rows):
+    positions = [position(events, row) for row in rows]
+    assert positions == sorted(positions), rows
+
+
+def assert_exactly_once(events):
+    """Every accepted request ID completes once, and no other ID is reported."""
+    accepted = [(row['view'], row['request']) for row in events
+                if row['event'] == 'navigate-queued' and row['ok']]
+    completed = [(row['view'], row['request']) for row in events
+                 if row['event'] == 'load' and row['request']]
+    assert len(set(accepted)) == len(accepted), accepted
+    assert sorted(completed) == sorted(accepted), (sorted(accepted), sorted(completed))
+    return len(accepted)
+
+
+def assert_state_follows_ready(events):
+    """No state precedes its view, and unchanged states are not repeated."""
+    ready, latest = set(), {}
+    for row in events:
+        if row['event'] == 'view-ready':
+            ready.add(row['view'])
+        elif row['event'] == 'navigation-state':
+            assert row['view'] in ready, row
+            state = [row[key] for key in ('url', 'back', 'forward', 'loading')]
+            assert latest.get(row['view']) != state, row
+            latest[row['view']] = state
+    assert ready == set(latest), (ready, latest)
+
+
+def back_and_forward(view):
+    first = view.load('/fresh/BACK_A', 'BACK_A')
+    second = view.load('/fresh/BACK_B', 'BACK_B')
+    view.settled('/fresh/BACK_B', True, False, second)
+    back = view.outcome(view.control('back')[0], 203)
+    view.title('BACK_A', back['document'])
+    view.settled('/fresh/BACK_A', False, True, back)
+    forward = view.outcome(view.control('forward')[0], 203)
+    view.title('BACK_B', forward['document'])
+    view.settled('/fresh/BACK_B', True, False, forward)
+    documents = [row['document'] for row in (first, second, back, forward)]
+    assert documents == sorted(set(documents)), documents
+    assert view.fixtures.count('/fresh/BACK_A') == view.fixtures.count('/fresh/BACK_B') == 2
+
+
+def two_quick_backs(view):
+    for name in ('QUICK_A', 'QUICK_B', 'QUICK_C'):
+        view.load('/title/' + name, name)
+    first, second = view.control('back', 'back')
+    landed = view.outcome(second, 200)
+    view.title('QUICK_A', landed['document'])
+    view.settled('/title/QUICK_A', False, True, landed)
+    earlier = view.wait('load', lambda row: row['request'] == first)
+    # The first may still load before the second replaces it.
+    assert earlier['status'] in (ABORTED, 200), earlier
+    assert_order(view.client.events, earlier, landed)
+
+
+def no_history(view):
+    for action in ('back', 'forward', 'reload'):
+        assert view.outcome(view.control(action)[0], ABORTED)['document'] == 0
+    loaded = view.load('/title/ONLY', 'ONLY')
+    view.settled('/title/ONLY', False, False, loaded)
+    for action in ('back', 'forward'):
+        assert view.outcome(view.control(action)[0], ABORTED)['document'] == 0
+    view.settled('/title/ONLY', False, False)
+
+
+def cached_restore(view):
+    view.load('/history/CACHED_A', 'CACHED_A')
+    second = view.load('/history/CACHED_B', 'CACHED_B')
+    restored = view.outcome(view.control('back')[0], 200)
+    assert restored['document'] > second['document'], restored
+    title = view.title('CACHED_A', restored['document'])
+    assert_order(view.client.events, title, restored)
+    view.title('RESTORED_CACHED_A', restored['document'])
+    view.settled('/history/CACHED_A', False, True, restored)
+    # The page came back from memory: no second request, and no DidFinishLoad.
+    assert view.fixtures.count('/history/CACHED_A') == 1
+    forward = view.outcome(view.control('forward')[0], 200)
+    view.title('RESTORED_CACHED_B', forward['document'])
+    view.settled('/history/CACHED_B', True, False, forward)
+    assert view.fixtures.count('/history/CACHED_B') == 1
+
+
+def same_document(view):
+    loaded = view.load('/title/HASH', 'HASH')
+    for request, path, back in ((view.navigate('/title/HASH#part'), '/title/HASH#part', True),
+                                (None, '/title/HASH', False)):
+        request = request or view.control('back')[0]
+        moved = view.outcome(request, 0)
+        assert moved['document'] == loaded['document'], moved
+        view.settled(path, back, not back, moved)
+    assert view.fixtures.count('/title/HASH') == 1
+
+
+def same_document_title(view):
+    """Going back restores the entry's title, which Chromium does not report."""
+    document = view.load('/hash-page', 'HASH_TOP')['document']
+    view.outcome(view.navigate('/hash-page#part'), 0)
+    view.shows('HASH_PART', document)
+    page = view.fixtures.hold('/page-title/2/HASH_TOP')
+    view.outcome(view.control('back')[0], 0)
+    assert page.reached.wait(30), 'The page did not report its title'
+    page.release.set()
+    view.shows('HASH_TOP', document)
+
+
+def subframe_only(view):
+    view.start_pictures()
+    loaded = view.load('/frame-page', 'FRAME_ONE')
+    view.click(loaded['document'])
+    view.shows('FRAME_TWO', loaded['document'])
+    view.settled('/frame-page', True, False, loaded)
+    page = view.fixtures.hold('/page-title/3/FRAME_ONE')
+    back = view.outcome(view.control('back')[0], 0)
+    assert back['document'] == loaded['document'], back
+    assert page.reached.wait(30), 'The page did not report its title'
+    page.release.set()
+    view.shows('FRAME_ONE', loaded['document'])
+    view.settled('/frame-page', False, True, back)
+    assert view.fixtures.count('/frame-page') == 1
+
+
+def script_history(view):
+    """Chromium skips entries a page added by itself until the user interacts."""
+    view.start_pictures()
+    loaded = view.load('/push-page', 'PUSH_PENDING')
+    view.title('PUSHED', loaded['document'])
+    view.settled('/push-page#pushed', False, False)
+    view.click(loaded['document'])
+    view.title('CLICKED', loaded['document'])
+    view.settled('/push-page#pushed', True, False)
+
+
+def reloads(view):
+    page, asset = '/history/RELOAD', '/asset/RELOAD.js'
+    documents = [view.load(page, 'RELOAD')['document']]
+    assert (view.fixtures.count(page), view.fixtures.count(asset)) == (1, 1)
+    for action, requests in (('reload', (2, 1)), ('reload-ignore-cache', (3, 2))):
+        loaded = view.outcome(view.control(action)[0], 200)
+        documents.append(loaded['document'])
+        view.settled(page, False, False, loaded)
+        assert (view.fixtures.count(page), view.fixtures.count(asset)) == requests, action
+    assert documents == sorted(set(documents)), documents
+
+
+def post_reload_refused(view):
+    view.navigate('/post-form')
+    result = view.title('POST_RESULT')
+    view.wait('load', lambda row: row['document'] == result['document'] and row['status'] == 200)
+    for action in ('reload', 'reload-ignore-cache'):
+        assert view.outcome(view.control(action)[0], ABORTED)['document'] == 0
+    assert view.fixtures.count('/post-result', 'POST') == 1
+    assert view.fixtures.count('/post-result') == 0
+    view.load('/title/AFTER_POST', 'AFTER_POST')
+
+
+def stop_slow_response(view):
+    view.load('/title/BEFORE_STOP', 'BEFORE_STOP')
+    gate = view.fixtures.hold('/title/HELD')
+    request = view.navigate('/title/HELD')
+    assert gate.reached.wait(30), 'The held request did not reach the server'
+    view.wait('navigation-state', lambda row: row['loading'] and row['url'].endswith('/BEFORE_STOP'))
+    view.stop()
+    stopped = view.outcome(request, ABORTED)
+    view.settled('/title/BEFORE_STOP', False, False, stopped)
+    gate.release.set()
+    view.stop()  # Nothing is loading, so nothing completes.
+    view.load('/title/AFTER_STOP', 'AFTER_STOP')
+
+
+def stop_slow_body(view):
+    gate = view.fixtures.hold('/slow-body/one')
+    request = view.navigate('/slow-body/one')
+    page = view.title('SLOW_BODY')
+    view.stop()
+    stopped = view.outcome(request, ABORTED)
+    assert stopped['document'] == page['document'], (stopped, page)
+    view.settled('/slow-body/one', False, False, stopped)
+    gate.release.set()
+
+
+def page_stops_itself(view):
+    gate = view.fixtures.hold('/stop-self/one')
+    stopped = view.outcome(view.navigate('/stop-self/one'), ABORTED)
+    view.title('STOP_SELF', stopped['document'])
+    view.settled('/stop-self/one', False, False, stopped)
+    gate.release.set()
+
+
+def crash_while_held(view, path, start):
+    """Kill the page's renderer and the request's own before the response."""
+    gate = view.fixtures.hold(path)
+    request = start()
+    assert gate.reached.wait(30), 'The held navigation did not reach the server'
+    processes = OwnedProcesses(view.client.process.pid, view.client.out)
+    try:
+        kill_renderers(zip(processes.members, processes.handles))
+    finally:
+        processes.close()
+    view.outcome(request, RENDERER_CRASH_ABORT)
+    gate.release.set()
+    view.load('/title/AFTER_CRASH', 'AFTER_CRASH')
+
+
+def crash_during_back(view):
+    view.load('/fresh/CRASH_A', 'CRASH_A')
+    view.load('/fresh/CRASH_B', 'CRASH_B')
+    crash_while_held(view, '/fresh/CRASH_A', lambda: view.control('back')[0])
+
+
+def crash_during_navigate(view):
+    view.load('/fresh/CRASH_C', 'CRASH_C')
+    crash_while_held(view, '/fresh/CRASH_D', lambda: view.navigate('/fresh/CRASH_D'))
+
+
+def close_with_pending(view):
+    view.load('/fresh/CLOSE_A', 'CLOSE_A')
+    view.load('/fresh/CLOSE_B', 'CLOSE_B')
+    gate = view.fixtures.hold('/fresh/CLOSE_A')
+    request = view.control('back')[0]
+    assert gate.reached.wait(30), 'The held back navigation did not reach the server'
+    view.client.send('close guest')
+    view.client.closed()
+    assert_order(view.client.events, view.outcome(request, ABORTED), view.wait('view-closed'))
+    gate.release.set()
+
+
+# Killing renderers ends every view's page and closing ends the session, so
+# those come last.
+SCENARIOS = (back_and_forward, two_quick_backs, no_history, cached_restore, same_document,
+             same_document_title, subframe_only, script_history, reloads, post_reload_refused,
+             stop_slow_response, stop_slow_body, page_stops_itself, crash_during_back,
+             crash_during_navigate, close_with_pending)
+
+
+def run_scenarios(client, fixtures, scenarios=SCENARIOS):
+    rows = []
+    for scenario in scenarios:
+        after = len(client.events)
+        view = View(client, fixtures)
+        scenario(view)
+        rows.append(dict(case=scenario.__name__.replace('_', '-'), view=view.id,
+                         outcomes=[row for row in client.events[after:]
+                                   if row['event'] == 'load' and row['view'] == view.id]))
+    return rows

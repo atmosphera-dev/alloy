@@ -223,6 +223,8 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     event->SetString("request", std::to_string(request));
     event->SetInt("status", status); Event("load", event);
   }
+  void OnNavigationStateChanged(CefRefPtr<AlloyGuestView>, const CefString&,
+                                bool, bool, bool) override {}
   void OnClosed(CefRefPtr<AlloyGuestView>, const CefString& reason) override {
     auto event = CefDictionaryValue::Create(); event->SetString("reason", reason); Event("view-closed", event);
   }

@@ -125,6 +125,8 @@ class Guest final : public AlloyGuestSessionHandler,
     data->SetInt("status", status);
     Event(name_, "load", data);
   }
+  void OnNavigationStateChanged(CefRefPtr<AlloyGuestView>, const CefString&,
+                                bool, bool, bool) override {}
   void OnClosed(CefRefPtr<AlloyGuestView>, const CefString&) override {}
   void OnConfigured(uint64_t generation, int, int, double) override {
     auto data = CefDictionaryValue::Create();

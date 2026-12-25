@@ -1,0 +1,39 @@
+--- a/libcef/browser/browser_host_base.h
++++ b/libcef/browser/browser_host_base.h
+@@ -325,11 +325,14 @@
+ 
+   // Methods called from CefFrameHostImpl.
+   // The guest-only callbacks attach native request state and report a load
+-  // with no surviving navigation handle. They are not a public CEF API.
++  // with no surviving navigation handle. |guest_wanted| is asked on every run,
++  // so a deferred load that was cancelled meanwhile does nothing. They are not a
++  // public CEF API.
+   void LoadMainFrameURL(
+       const content::OpenURLParams& params,
+       base::RepeatingCallback<void(content::NavigationHandle&)> guest_created = {},
+-      base::RepeatingCallback<void(int)> guest_no_navigation = {});
++      base::RepeatingCallback<void(int)> guest_no_navigation = {},
++      base::RepeatingCallback<bool()> guest_wanted = {});
+   virtual void OnSetFocus(cef_focus_source_t source) = 0;
+   void ViewText(const std::string& text);
+ 
+--- a/libcef/browser/browser_host_base.cc
++++ b/libcef/browser/browser_host_base.cc
+@@ -1326,9 +1326,15 @@
+ void CefBrowserHostBase::LoadMainFrameURL(
+     const content::OpenURLParams& params,
+     base::RepeatingCallback<void(content::NavigationHandle&)> guest_created,
+-    base::RepeatingCallback<void(int)> guest_no_navigation) {
++    base::RepeatingCallback<void(int)> guest_no_navigation,
++    base::RepeatingCallback<bool()> guest_wanted) {
++  if (guest_wanted && !guest_wanted.Run()) {
++    return;
++  }
++
+   auto callback = base::BindOnce(&CefBrowserHostBase::LoadMainFrameURL, this,
+-                                 params, guest_created, guest_no_navigation);
++                                 params, guest_created, guest_no_navigation,
++                                 guest_wanted);
+   if (!CEF_CURRENTLY_ON_UIT()) {
+     CEF_POST_TASK(CEF_UIT, std::move(callback));
+     return;

@@ -153,6 +153,10 @@ entry points as removed.
   Check required features, including `gpu_pictures` if GPU is mandatory, then
   call `Accept()` or `Close()`. Wait for `OnStateChanged` reporting `ACTIVE`
   before `CreateView`; attach endpoints in `OnReady` before `Navigate`.
+- **Guest toolbar:** Connect the buttons to the view's `GoBack`, `GoForward`,
+  `Reload` and `Stop`, and draw the address and button states from
+  `OnNavigationStateChanged`. Do not keep a second history in the app. See
+  [navigation controls](guest-sessions.md#navigation-controls).
 - **Guest pictures:** Start `AlloyGuestStream` with bounded frame slots and
   bytes, then configure DIP size, scale and cadence. Full credit drops new
   frames rather than blocking or spilling to disk. Check `GetGpuBuffer()`

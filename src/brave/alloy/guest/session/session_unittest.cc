@@ -6,6 +6,7 @@
 #include "brave/alloy/guest/session/extensions.h"
 #include "brave/alloy/status/data_readiness.h"
 #include "brave/alloy/guest/session/view_referee.h"
+#include "cef/include/internal/alloy_guest_navigation_types.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -456,6 +457,140 @@ TEST(GuestNavigationOutcome, ReplacementCancelsOnlyAnUncompletedOriginal) {
   outcome.Begin(first);
   outcome.Retire();
   EXPECT_FALSE(outcome.Finish(first));
+}
+TEST(GuestNavigationControl, EveryCommandRoundTripsAndUnknownValuesFail) {
+  for (auto control : {NavigationControl::kBack, NavigationControl::kForward,
+                       NavigationControl::kReload, NavigationControl::kReloadIgnoreCache,
+                       NavigationControl::kStop}) {
+    std::string wire;
+    ASSERT_TRUE(PackNavigationControl(control, &wire));
+    // Start from a different value, so the result must come from the wire.
+    auto received = control == NavigationControl::kStop ? NavigationControl::kBack
+                                                        : NavigationControl::kStop;
+    ASSERT_TRUE(UnpackNavigationControl(wire, &received));
+    EXPECT_EQ(control, received);
+  }
+  std::string wire;
+  auto received = NavigationControl::kStop;
+  for (const std::vector<std::string>& fields : std::vector<std::vector<std::string>>{
+           {""}, {"Back"}, {"back "}, {"back", "back"}, {}}) {
+    ASSERT_TRUE(PackFields(fields, &wire));
+    EXPECT_FALSE(UnpackNavigationControl(wire, &received));
+  }
+  EXPECT_EQ(NavigationControl::kStop, received);
+}
+TEST(GuestNavigationControl, OnlyStopHasNoRequest) {
+  for (auto control : {NavigationControl::kBack, NavigationControl::kForward,
+                       NavigationControl::kReload, NavigationControl::kReloadIgnoreCache}) {
+    EXPECT_TRUE(ValidNavigationControl(control, 1));
+    EXPECT_FALSE(ValidNavigationControl(control, 0));
+    EXPECT_FALSE(ValidNavigationControl(control, kNativeRequestBit));
+  }
+  EXPECT_TRUE(ValidNavigationControl(NavigationControl::kStop, 0));
+  EXPECT_FALSE(ValidNavigationControl(NavigationControl::kStop, 1));
+}
+TEST(GuestNavigationControl, CompletionFollowsWhatTheCallStarted) {
+  EXPECT_EQ(NavigationStart::kMainFrame, ClassifyNavigationStart(true, true));
+  // A tagged request that is already gone completes through its tag.
+  EXPECT_EQ(NavigationStart::kMainFrame, ClassifyNavigationStart(true, false));
+  EXPECT_EQ(NavigationStart::kSubframesOnly, ClassifyNavigationStart(false, true));
+  EXPECT_EQ(NavigationStart::kNothing, ClassifyNavigationStart(false, false));
+}
+TEST(GuestNavigationLoad, IsWantedUntilItsCompletionIsUsedOrDropped) {
+  int reported = 0;
+  auto completion = [&reported] {
+    return base::BindOnce([](int* reported, int status) { *reported = status; }, &reported);
+  };
+  // Stop, a newer request and close report the older one.
+  base::OnceCallback<void(int)> stopped = completion();
+  EXPECT_TRUE(LoadStillWanted(stopped));
+  EXPECT_EQ(0, reported);
+  std::move(stopped).Run(-3);
+  EXPECT_EQ(-3, reported);
+  EXPECT_FALSE(LoadStillWanted(stopped));
+  // A started native navigation takes the completion over.
+  base::OnceCallback<void(int)> started = completion();
+  started.Reset();
+  EXPECT_FALSE(LoadStillWanted(started));
+}
+TEST(GuestNavigationStatus, OnlyAnUncommittedRequestCanEndWithItsRenderer) {
+  constexpr int kAborted = -3, kConnectionRefused = -102;
+  EXPECT_EQ(ALLOY_GUEST_NAVIGATION_RENDERER_CRASHED, NavigationEndStatus(false, true, kAborted));
+  EXPECT_EQ(ALLOY_GUEST_NAVIGATION_RENDERER_CRASHED, NavigationEndStatus(false, true, 0));
+  EXPECT_EQ(kAborted, NavigationEndStatus(false, false, kAborted));
+  EXPECT_EQ(kConnectionRefused, NavigationEndStatus(true, false, kConnectionRefused));
+  EXPECT_EQ(0, NavigationEndStatus(true, true, 0));
+}
+TEST(GuestNavigationTitle, DiffersByTextAndByDocument) {
+  EXPECT_TRUE(TitleDiffers(std::nullopt, 1, "one"));
+  EXPECT_TRUE(TitleDiffers(std::nullopt, 1, ""));
+  const SentTitle sent{1, "one"};
+  EXPECT_FALSE(TitleDiffers(sent, 1, "one"));
+  EXPECT_TRUE(TitleDiffers(sent, 1, "two"));
+  EXPECT_TRUE(TitleDiffers(sent, 1, ""));
+  EXPECT_TRUE(TitleDiffers(sent, 2, "one"));
+}
+TEST(GuestNavigationState, RoundTripsAndRejectsMalformedFlags) {
+  for (int flags = 0; flags < 8; ++flags) {
+    const NavigationState state{flags ? "https://example.test/#part" : "",
+                                (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0};
+    std::string wire;
+    ASSERT_TRUE(PackNavigationState(state, &wire));
+    NavigationState received{"other", !state.can_go_back, !state.can_go_forward,
+                             !state.is_loading};
+    ASSERT_TRUE(UnpackNavigationState(wire, &received));
+    EXPECT_EQ(state, received);
+  }
+  const NavigationState original{"kept", true, false, true};
+  NavigationState received = original;
+  std::string wire;
+  for (const std::vector<std::string>& fields : std::vector<std::vector<std::string>>{
+           {"url", "1", "0"}, {"url", "1", "0", "2"}, {"url", "", "0", "0"},
+           {"url", "0", "true", "0"}, {"url", "0", "0", "0", "0"}}) {
+    ASSERT_TRUE(PackFields(fields, &wire));
+    EXPECT_FALSE(UnpackNavigationState(wire, &received));
+  }
+  EXPECT_EQ(original, received);
+}
+TEST(GuestNavigationState, WireMessagesAreKnownAndStateEndsWithTheSession) {
+  for (auto message : {Message::kNavigationControl, Message::kNavigationState}) {
+    std::vector<uint8_t> wire;
+    Envelope received;
+    ASSERT_TRUE(Encode({message, Id(), 1, {1, 0, 0, 1}, "payload"}, &wire));
+    ASSERT_TRUE(Decode(wire, &received));
+    EXPECT_EQ(message, received.message);
+  }
+  auto session = Active();
+  EXPECT_TRUE(session.CanDispatchControl(Message::kNavigationState));
+  ASSERT_TRUE(session.BeginClose());
+  EXPECT_FALSE(session.CanDispatchControl(Message::kNavigationState));
+}
+TEST(GuestControlQueue, NavigationStateKeepsOnlyTheLatestBehindItsCauses) {
+  ControlQueue queue;
+  Owner first{1, 1, 1, 1}, replaced{1, 2, 2, 2}, second{2, 2, 2, 1};
+  queue.Push({Message::kNavigationState, {}, 0, first, "old"});
+  queue.Push({Message::kNavigationState, {}, 0, second, "other view"});
+  queue.Push({Message::kDocumentStarted, {}, 0, replaced, {}});
+  queue.Push({Message::kNavigationComplete, {}, 0, replaced, "200"});
+  queue.Push({Message::kNavigationState, {}, 0, replaced, "latest"});
+  std::vector<std::pair<Message, std::string>> sent;
+  for (; !queue.empty(); queue.pop_front())
+    sent.emplace_back(queue.front().message, queue.front().payload);
+  EXPECT_EQ((std::vector<std::pair<Message, std::string>>{
+                {Message::kNavigationState, "other view"}, {Message::kDocumentStarted, ""},
+                {Message::kNavigationComplete, "200"}, {Message::kNavigationState, "latest"}}),
+            sent);
+}
+TEST(GuestControlQueue, NavigationStateBeingSentNeverChanges) {
+  ControlQueue queue;
+  Owner owner{1, 1, 1, 1};
+  queue.Push({Message::kNavigationState, {}, 0, owner, "in-flight"});
+  queue.Push({Message::kNavigationState, {}, 0, owner, "new"}, true);
+  queue.Push({Message::kNavigationState, {}, 0, owner, "newest"}, true);
+  ASSERT_EQ(2u, queue.size());
+  EXPECT_EQ("in-flight", queue.front().payload);
+  queue.pop_front();
+  EXPECT_EQ("newest", queue.front().payload);
 }
 TEST(GuestControlQueue, SlowConsumerStopsFurtherProducerBatches) {
   base::test::SingleThreadTaskEnvironment tasks;

@@ -140,6 +140,7 @@ _implementation = [
   "//cef/libcef/browser/browser_host_base.h",
   "//cef/libcef/browser/browser_host_base.cc",
   "//content/public/browser/navigation_controller.h",
+  "//content/browser/renderer_host/navigation_controller_impl.h",
   "//content/browser/renderer_host/navigation_controller_impl.cc",
   "//cef/libcef/common/mojom/cef.mojom",
   "//cef/libcef/renderer/frame_impl.h",

@@ -60,6 +60,8 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
     data->SetString("request", std::to_string(request));
     data->SetInt("status", status); Event("load", data);
   }
+  void OnNavigationStateChanged(CefRefPtr<AlloyGuestView>, const CefString&,
+                                bool, bool, bool) override {}
   void OnClosed(CefRefPtr<AlloyGuestView>, const CefString&) override { Event("view-closed"); }
   void OnUpdate(CefRefPtr<CefDictionaryValue> update) override { Event("update", update); }
   void OnUnavailable() override { Event("unavailable"); }

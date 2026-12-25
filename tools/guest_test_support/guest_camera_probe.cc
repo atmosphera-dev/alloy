@@ -107,6 +107,8 @@ class Probe final : public AlloyGuestSessionHandler,
                             uint64_t document, int status) override {
     Print("load", document, std::to_string(status));
   }
+  void OnNavigationStateChanged(CefRefPtr<AlloyGuestView>, const CefString&,
+                                bool, bool, bool) override {}
   void OnClosed(CefRefPtr<AlloyGuestView>, const CefString& reason) override {
     Print("view-closed", 0, reason);
   }

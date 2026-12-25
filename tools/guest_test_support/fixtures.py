@@ -65,6 +65,43 @@ control.sendmsg([b'bound'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i'
         channel.close()
 
 
+class Gate:
+    """One held response: the test sees the request arrive and decides when it goes on."""
+    def __init__(self):
+        self.reached = threading.Event()
+        self.release = threading.Event()
+
+
+def history_page(name):
+    """A cacheable page that names itself, and says when it is a cached restore."""
+    return (f'<!doctype html><title>{name}</title><script src="/asset/{name}.js"></script><script>'
+            f"onpageshow=event=>{{if(event.persisted)document.title='RESTORED_{name}'}};"
+            '</script>').encode()
+
+
+FRAME_PAGE = b'''<!doctype html><title>FRAME_PENDING</title>
+<style>html,body{height:100%;margin:0}iframe{pointer-events:none}</style>
+<iframe src="/title/ONE"></iframe><script>
+const frame=document.querySelector('iframe');let reports=0;
+frame.onload=()=>{document.title='FRAME_'+frame.contentDocument.title;
+fetch('/page-title/'+(++reports)+'/'+document.title)};
+onclick=()=>frame.src='/title/TWO';
+</script>'''
+HASH_PAGE = b'''<!doctype html><title>HASH_TOP</title><script>
+let reports=0;
+onhashchange=()=>{document.title=location.hash?'HASH_PART':'HASH_TOP';
+fetch('/page-title/'+(++reports)+'/'+document.title)};
+</script>'''
+PUSH_PAGE = b'''<!doctype html><title>PUSH_PENDING</title>
+<style>html,body{height:100%;margin:0}</style><script>
+onload=()=>setTimeout(()=>{history.pushState(null,'','#pushed');document.title='PUSHED'});
+onclick=()=>document.title='CLICKED';
+</script>'''
+POST_FORM = b'''<!doctype html><title>POST_FORM</title>
+<form method="post" action="/post-result"><input name="value" value="one"></form>
+<script>onload=()=>setTimeout(()=>document.forms[0].submit())</script>'''
+
+
 class Fixtures:
     def __init__(self, repo: Path, tls_root=None, tracker_https=False):
         self.repo = repo
@@ -75,6 +112,7 @@ class Fixtures:
         self.protocol_errors = []
         self.navigation_waiting = threading.Event()
         self.navigation_release = threading.Event()
+        self.gates = {}
         self.lock = threading.Lock()
         outer = self
 
@@ -89,17 +127,81 @@ class Fixtures:
                         'tls_on_plain_http': self.raw_requestline.startswith(b'\x16\x03'),
                     })
 
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get('Content-Length', 0)))
+                with outer.lock:
+                    outer.requests.append({'host': self.headers.get('Host'),
+                                           'path': self.path, 'method': 'POST'})
+                self.reply(b'<!doctype html><title>POST_RESULT</title>')
+
+            def reply(self, body, content_type='text/html; charset=utf-8', cache='no-store',
+                      status=200):
+                self.send_response(status)
+                self.send_header('Content-Type', content_type)
+                self.send_header('Cache-Control', cache)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def reply_in_two_parts(self, first, gate):
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                self.wfile.write(first)
+                self.wfile.flush()
+                gate.reached.set()
+                gate.release.wait()
+                try:
+                    self.wfile.write(b'<p>end</p>')
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # The page stopped loading, which is what these fixtures test.
+
             def do_GET(self):
                 with outer.lock:
                     outer.requests.append({'host': self.headers.get('Host'),
                                            'path': self.path})
                 path = urlsplit(self.path).path
                 content_type = 'text/html; charset=utf-8'
+                cache = 'no-store'
+                status = 200
+                gate = outer.gates.get(path)
+                if path.startswith('/slow-body/'):
+                    return self.reply_in_two_parts(
+                        b'<!doctype html><title>SLOW_BODY</title>', gate)
+                if path.startswith('/stop-self/'):
+                    return self.reply_in_two_parts(
+                        b'<!doctype html><title>STOP_SELF</title><script>window.stop()</script>', gate)
+                if gate is not None:
+                    gate.reached.set()
+                    gate.release.wait()
                 if path == '/smoke':
                     body = (repo / 'tools/testdata/smoke/index.html').read_bytes()
                 elif path.startswith('/title/'):
                     title = path.removeprefix('/title/')
                     body = ('<!doctype html><title>' + title + '</title>').encode()
+                elif path.startswith('/fresh/'):
+                    # Chromium only keeps pages with status 200 in its back-forward cache.
+                    status = 203
+                    body = f'<!doctype html><title>{path.removeprefix("/fresh/")}</title>'.encode()
+                elif path.startswith('/history/'):
+                    body = history_page(path.removeprefix('/history/'))
+                    cache = 'max-age=600'
+                elif path.startswith('/asset/'):
+                    content_type = 'application/javascript'
+                    body = b'window.assetLoaded=true;'
+                    cache = 'max-age=600'
+                elif path == '/frame-page':
+                    body = FRAME_PAGE
+                elif path == '/hash-page':
+                    body = HASH_PAGE
+                elif path.startswith('/page-title/'):
+                    body = b''  # The page itself says which title it has now.
+                elif path == '/push-page':
+                    body = PUSH_PAGE
+                elif path == '/post-form':
+                    body = POST_FORM
                 elif path == '/set-cookie':
                     body = b'''<!doctype html><script>document.cookie='alloy_session=one; path=/';
 document.title=document.cookie.includes('alloy_session=one')?'COOKIE_SET':'COOKIE_REFUSED';</script>'''
@@ -145,12 +247,11 @@ outcomes,trackerExecuted:window.trackerExecuted});})();</script>''').encode()
                 else:
                     self.send_error(404)
                     return
-                self.send_response(200)
-                self.send_header('Content-Type', content_type)
-                self.send_header('Cache-Control', 'no-store')
-                self.send_header('Content-Length', str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.reply(body, content_type, cache, status)
+                except (BrokenPipeError, ConnectionResetError):
+                    if gate is None:
+                        raise  # Only a held request may be abandoned by its page.
 
         if tracker_https:
             assert tls_root is not None
@@ -187,8 +288,20 @@ outcomes,trackerExecuted:window.trackerExecuted});})();</script>''').encode()
         self.thread.start()
         return self
 
+    def hold(self, path):
+        """Hold the next responses to |path| until the returned gate is released."""
+        gate = self.gates[path] = Gate()
+        return gate
+
+    def count(self, path, method='GET'):
+        with self.lock:
+            return sum(row['path'] == path and row.get('method', 'GET') == method
+                       for row in self.requests)
+
     def __exit__(self, *args):
         self.navigation_release.set()
+        for gate in self.gates.values():
+            gate.release.set()
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()

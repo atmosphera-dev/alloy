@@ -16,6 +16,7 @@ import time
 from workspace import validate_output, workspace_path
 from guest_test_support.display import environment
 from guest_test_support.fixtures import Fixtures, tracker_loopback_aliases
+from guest_test_support import navigation
 from guest_test_support.native_consumer import native_consumer_executable
 from guest_test_support.session import (Client, OwnedProcesses, descendants, kill_renderers,
                                        navigate_after_crash, assert_navigation_outcomes)
@@ -318,7 +319,8 @@ def foundation(out, evidence, fixtures):
         after = len(client.events)
         client.send(f'navigate guest {page["view"]} {fixtures.base}/title/STALE_VIEW')
         assert not client.wait('guest', 'navigate-queued', after=after)['ok']
-        callback_names = {'prepared', 'state', 'title', 'load', 'view-ready', 'view-closed', 'closed'}
+        callback_names = {'prepared', 'state', 'title', 'load', 'navigation-state', 'view-ready', 'view-closed',
+                          'closed'}
         callback_threads = {v['thread'] for v in client.events
                             if v['name'] == 'guest' and v['event'] in callback_names}
         assert len(callback_threads) == 1, callback_threads
@@ -543,11 +545,23 @@ def navigation_pair(out, evidence, fixtures, identical):
         return [dict(queued=queued, outcomes=outcomes)]
 
 
+def navigation_controls(out, evidence, fixtures):
+    with Client(out, evidence / 'client') as client:
+        client.start()
+        client.active()
+        rows = navigation.run_scenarios(client, fixtures)
+        client.finish()
+        accepted = navigation.assert_exactly_once(client.events)
+        navigation.assert_state_follows_ready(client.events)
+        return rows + [dict(case='every-accepted-request-completed-once', requests=accepted)]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--check', choices=('foundation', 'smoke', 'blocking', 'recovery',
-                                           'navigation-pair', 'navigation-identical'), required=True)
+                                           'navigation-pair', 'navigation-identical',
+                                           'navigation-controls'), required=True)
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--alloy-data-dir', type=Path)
     args = parser.parse_args(argv)
@@ -573,6 +587,8 @@ def main(argv=None):
                 rows = recovery(out, evidence, fixtures)
             elif args.check in ('navigation-pair', 'navigation-identical'):
                 rows = navigation_pair(out, evidence, fixtures, args.check == 'navigation-identical')
+            elif args.check == 'navigation-controls':
+                rows = navigation_controls(out, evidence, fixtures)
             else:
                 rows = blocking(out, evidence, fixtures, args.alloy_data_dir.resolve())
             (evidence / 'fixture-requests.json').write_text(json.dumps(fixtures.requests, indent=2) + '\n')
@@ -581,7 +597,8 @@ def main(argv=None):
         marker = {'foundation': 'GUEST_FOUNDATION_PASS', 'smoke': 'GUEST_SMOKE_PASS',
                   'blocking': 'GUEST_BLOCKING_PASS', 'recovery': 'GUEST_RECOVERY_PASS',
                   'navigation-pair': 'GUEST_NAVIGATION_PAIR_PASS',
-                  'navigation-identical': 'GUEST_NAVIGATION_IDENTICAL_PASS'}[args.check]
+                  'navigation-identical': 'GUEST_NAVIGATION_IDENTICAL_PASS',
+                  'navigation-controls': 'GUEST_NAVIGATION_CONTROLS_PASS'}[args.check]
         print(marker, flush=True)
         return 0
     except BaseException as error:

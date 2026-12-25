@@ -15,8 +15,18 @@
 typedef uint64_t(CEF_CALLBACK *navigate_fn)(alloy_guest_view_t*, const cef_string_t*);
 typedef void(CEF_CALLBACK *navigation_complete_fn)(alloy_guest_view_handler_t*,
     alloy_guest_view_t*, uint64_t, uint64_t, int);
+typedef uint64_t(CEF_CALLBACK *history_fn)(alloy_guest_view_t*);
+typedef uint64_t(CEF_CALLBACK *reload_fn)(alloy_guest_view_t*, int);
+typedef void(CEF_CALLBACK *navigation_state_fn)(alloy_guest_view_handler_t*,
+    alloy_guest_view_t*, const cef_string_t*, int, int, int);
 _Static_assert(_Generic(((alloy_guest_view_t*)0)->navigate, navigate_fn: 1, default: 0),
     "Navigate must return a request ID");
+_Static_assert(_Generic(((alloy_guest_view_t*)0)->go_back, history_fn: 1, default: 0) &&
+    _Generic(((alloy_guest_view_t*)0)->go_forward, history_fn: 1, default: 0) &&
+    _Generic(((alloy_guest_view_t*)0)->reload, reload_fn: 1, default: 0),
+    "History and reload must return a request ID");
+_Static_assert(_Generic(((alloy_guest_view_handler_t*)0)->on_navigation_state_changed,
+    navigation_state_fn: 1, default: 0), "State must name the URL and its flags");
 _Static_assert(_Generic(((alloy_guest_view_handler_t*)0)->on_navigation_complete,
     navigation_complete_fn: 1, default: 0), "Completion must name the request and document");
 

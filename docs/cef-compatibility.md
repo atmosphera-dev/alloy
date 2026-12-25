@@ -86,10 +86,10 @@ settings](guard-api.md) for Alloy's app-owned networking and policy APIs.
 | 53 | `CefBrowserHost::DownloadImage` | Retained with Alloy qualification | Favicon loads obey the favicon setting. Ordinary image loads retain page ownership. |
 | 54 | `CefDownloadImageCallback::OnDownloadImageFinished` | Retained with Alloy qualification | Denied favicon fetches yield no decoded image; no particular HTTP status is guaranteed. |
 | 55 | `CefDisplayHandler::OnFaviconURLChange` | Retained with Alloy qualification | Candidate URL notification does not prove an icon was fetched. Automatic fetches obey the favicon setting. |
-| 56 | `CefBrowserHost::ShowDevTools` | Removed | Build the debugger UI in the embedder using the retained CDP transport. |
-| 57 | `CefBrowserHost::SendDevToolsMessage` | Retained with Alloy qualification | CDP works without the Chrome frontend. Dedicated remote resource loads stay guarded; product request recording is curtailed. |
-| 58 | `CefBrowserHost::ExecuteDevToolsMethod` | Retained with Alloy qualification | Successful dispatch does not imply the method's network or recording operation is allowed. |
-| 59 | `CefSettings.remote_debugging_port` | Retained with Alloy qualification | Explicit regular-engine CDP listener. Guest mode does not expose a public listener. |
+| 56 | `CefBrowserHost::ShowDevTools` | Removed | Build the debugger UI in the embedder using the retained CDP transport, or [guest DevTools](guest-devtools.md) for guest views. |
+| 57 | `CefBrowserHost::SendDevToolsMessage` | Retained with Alloy qualification | CDP works without the Chrome frontend. Dedicated remote resource loads stay guarded. Network events and bodies go live to the app; Alloy records none. Guest views use `AlloyGuestDevTools::SendMessage`. |
+| 58 | `CefBrowserHost::ExecuteDevToolsMethod` | Retained with Alloy qualification | Successful dispatch does not imply the method's network or recording operation is allowed. Guest views use `AlloyGuestDevTools`, which refuses methods outside its allowlist. |
+| 59 | `CefSettings.remote_debugging_port` | Retained with Alloy qualification | Explicit regular-engine CDP listener. Guest mode has no listener; its [private channel](guest-devtools.md) needs none. |
 
 ## Preferences, profiles, permissions, and spelling
 
@@ -140,7 +140,7 @@ settings](guard-api.md) for Alloy's app-owned networking and policy APIs.
 | 97 | `CefSettings.log_file` | Runtime-curtailed | Retained for layout and verify use; cannot enable product logging. |
 | 98 | `CefSettings.log_severity` | Runtime-curtailed | Retained for layout and verify use; cannot re-enable product log sinks. |
 | 99 | `CefSettings.log_items` | Runtime-curtailed | Retained for layout and verify use; cannot enable a product log by selecting fields. |
-| 100 | `CefDisplayHandler::OnConsoleMessage` | Retained with Alloy qualification | Transient console callbacks remain; normal product console log fallback is disabled. |
+| 100 | `CefDisplayHandler::OnConsoleMessage` | Retained with Alloy qualification | Transient console callbacks remain; normal product console log fallback is disabled. Guest views report console events through [guest DevTools](guest-devtools.md). |
 | 101 | `CefBeginTracing` | Removed | No public CEF trace recording API. Verification instrumentation is internal. |
 | 102 | `CefEndTracing` | Removed | No public trace-file export API. `CefNowFromSystemTraceTime` remains a clock utility. |
 | 103 | `LOG` | Runtime-curtailed | Wrapper macro remains; normal product log sinks are disabled. Fatal handling remains. |
@@ -174,7 +174,7 @@ settings](guard-api.md) for Alloy's app-owned networking and policy APIs.
 | 126 | `CefBrowserSettings.chrome_zoom_bubble` | Runtime-curtailed | Field retained for layout. Zoom itself remains available without Chrome's bubble. |
 | 127 | `CefSettings.use_views_default_popup` | Runtime-curtailed | Field retained for layout; it cannot select a Chrome-created Views popup. |
 | 128 | `CefLifeSpanHandler::OnBeforePopup` | Retained with Alloy qualification | Alloy-style popup handling remains; requesting an unsupported Chrome host cannot create it. |
-| 129 | `CefLifeSpanHandler::OnBeforeDevToolsPopup` | Removed | No Chrome DevTools frontend popup; CDP transport remains. |
+| 129 | `CefLifeSpanHandler::OnBeforeDevToolsPopup` | Removed | No Chrome DevTools frontend popup; CDP transport and [guest DevTools](guest-devtools.md) remain. |
 | 130 | `CefBrowserProcessHandler::GetDefaultClient` | Removed | Pass a client explicitly when creating a browser or view. |
 | 131 | `CefBrowserProcessHandler::GetDefaultRequestContextHandler` | Removed | Supply a handler when explicitly creating the request context. |
 | 132 | `CefSettings.chrome_policy_id` | Retained with Alloy qualification | Local platform policy remains separate from unsupported cloud management transport. |

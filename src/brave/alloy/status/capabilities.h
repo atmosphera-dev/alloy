@@ -20,6 +20,7 @@ enum class Capability {
   kSpellcheck,
   kDevToolsProtocol,
   kRegularGpuFrames,
+  kGuestDevTools,
 };
 
 enum class CapabilityState {

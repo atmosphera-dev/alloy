@@ -36,12 +36,14 @@
 #include "brave/alloy/guest/linux_lock/protection.h"
 #include "brave/alloy/guest/providers.h"
 #include "brave/alloy/guest/session/supervisor.h"
+#include "brave/alloy/guest/session/event_scope.h"
 #include "brave/alloy/guest/session/extensions.h"
 #include "cef/libcef/browser/alloy/alloy_status_impl.h"
 #include "brave/alloy/guest/session/view_referee.h"
 #include "brave/alloy/guest/stream/stream_client.h"
 #include "brave/alloy/guest/integration/integration_client.h"
 #include "brave/alloy/guest/accessibility/accessibility_client.h"
+#include "brave/alloy/guest/devtools/devtools_client.h"
 #include "brave/alloy/guest/media/media_client.h"
 #include "cef/include/cef_api_hash.h"
 #include "cef/include/cef_version.h"
@@ -455,9 +457,9 @@ struct ClientCore : public std::enable_shared_from_this<ClientCore> {
           std::lock_guard guard(core->mutex);
           auto found = core->extension_owners.find(view);
           if (core->closing || found == core->extension_owners.end() ||
-              core->closing_views.contains(view) || core->sinks.contains({view, feature})) return false;
+              core->closing_views.contains(view) ||
+              !AttachExtensionSink(core->sinks, view, feature, sink)) return false;
           owner = found->second;
-          core->sinks.emplace(std::make_pair(view, feature), sink);
         }
         sink->OwnerChanged(owner);
         return true;
@@ -813,6 +815,13 @@ class ViewImpl final : public AlloyGuestView {
     }
     return accessibility_;
   }
+  CefRefPtr<AlloyGuestDevTools> GetDevTools() override {
+    return devtools_.Get([this]() -> std::optional<ExtensionEndpoint> {
+      auto client = client_.lock();
+      if (!client || closed_) return std::nullopt;
+      return client->Endpoint(id_);
+    });
+  }
   void Close() override {
     if (!BeginDrain()) return;
     if (auto client = client_.lock()) {
@@ -841,6 +850,7 @@ class ViewImpl final : public AlloyGuestView {
   CefRefPtr<AlloyGuestAccessibility> accessibility_;
   std::mutex media_mutex_;
   CefRefPtr<AlloyGuestMedia> media_;
+  devtools::Endpoints devtools_;
   IMPLEMENT_REFCOUNTING(ViewImpl);
 };
 
@@ -1214,11 +1224,8 @@ class SessionImpl final : public AlloyGuestSession {
       if (!UnpackExtension(envelope.payload, &event) || event.id) return false;
       if (event.operation == stream::kInteractionOperation)
         return core_->ReceiveInteraction(event.feature, envelope.owner, event.payload);
-      // A stop only removes the exact inner capture owner in the original
-      // view's sink. Navigation may already have replaced the outer owner.
-      const bool capture_stop = event.feature == Feature::kCapture &&
-                                capture::IsCaptureEndEvent(event.operation);
-      if (view->closed() || (!capture_stop && !session->Owns(envelope.owner)))
+      if (!DeliversExtensionEvent(event.feature, event.operation, !view->closed(),
+                                  session->Owns(envelope.owner)))
         return true;
       if (auto sink = core_->Sink(envelope.owner.view, event.feature))
         sink->Event(envelope.owner, std::move(event.operation), std::move(event.payload));

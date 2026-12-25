@@ -21,12 +21,13 @@ and multi-account designs.
 | 7 | `alloy_gpu.h` | Shared `AlloyGpuBuffer` lease and regular OSR GPU frame binding |
 | 8 | `alloy_guest_integration.h` | App providers for native UI, clipboard and files |
 | 9 | `alloy_guest_accessibility.h` | Guest semantic updates and native actions |
-| 10 | `alloy_capture.h` | App-supplied capture for regular and guest views |
-| 11 | `alloy_input.h` | Shared Linux input seat for regular OSR and guest streams |
-| 12 | `alloy_guest_namespace_lock.h` | Namespace/package extension placeholder; the deferred M7 backend is unavailable |
-| 13 | `alloy_guard.h` | Traffic classes, traffic settings, transient block events and deny-only parental policy |
-| 14 | `alloy_status.h` | Bundled-data readiness, engine capabilities and effective protection |
-| 15 | `alloy_app_network.h` | Purpose-declared regular-profile app requests and downloads |
+| 10 | `alloy_guest_devtools.h` | Private DevTools Protocol channel to a guest view |
+| 11 | `alloy_capture.h` | App-supplied capture for regular and guest views |
+| 12 | `alloy_input.h` | Shared Linux input seat for regular OSR and guest streams |
+| 13 | `alloy_guest_namespace_lock.h` | Namespace/package extension placeholder; the deferred M7 backend is unavailable |
+| 14 | `alloy_guard.h` | Traffic classes, traffic settings, transient block events and deny-only parental policy |
+| 15 | `alloy_status.h` | Bundled-data readiness, engine capabilities and effective protection |
+| 16 | `alloy_app_network.h` | Purpose-declared regular-profile app requests and downloads |
 
 Define `CEF_API_VERSION=CEF_EXPERIMENTAL` for an SDK consumer. Before using
 the API, call `cef_api_hash(CEF_API_VERSION, 0)` and compare the non-null result
@@ -57,6 +58,7 @@ not a remote `CefBrowser`, and Chromium or Brave internals are not SDK APIs.
 | 12 | [Status API](status-api.md) | Regular and guest readiness, capability discovery and protection snapshots |
 | 13 | [App networking](app-network.md) | Cancellable app requests and native app downloads in regular profiles |
 | 14 | [Regular-view GPU frames](regular-gpu-frames.md) | Shared retainable `AlloyGpuBuffer` leases and regular OSR GPU/CPU frame delivery |
+| 15 | [Guest DevTools](guest-devtools.md) | Allowlisted CDP commands and live events for one guest view, without a listener |
 
 ## In-process profile threads and completion
 
@@ -119,7 +121,7 @@ headers in an isolated SDK include tree. Both examples must compile, link and
 run with public SDK dependencies only. Each calls `cef_api_hash(999999, 0)`
 and compares it with its own generated `CEF_API_HASH_PLATFORM`. Acceptance
 also checks the pinned Linux hash
-`62a6e409f6bfa442e217ab9b2e286f5d790fa729`; update that pin for an intentional
+`2cbdd12279bc58e66c76641e905d731965d322d0`; update that pin for an intentional
 experimental ABI change. Require `SDK_EXAMPLES_PASS`. Repeat with
 `src/out/Release_Alloy` and a fresh evidence directory. The full
 `--check cpu` run includes this SDK gate.

@@ -31,6 +31,7 @@ Providers::Providers(Owns owns, Lives lives, Post post)
   providers_.emplace(Feature::kCapture, CaptureProvider());
   providers_.emplace(Feature::kGuard, Provider{});
   providers_.emplace(Feature::kStatus, Provider{});
+  providers_.emplace(Feature::kDevTools, DevToolsProvider());
 }
 Providers::~Providers() {
   Close();

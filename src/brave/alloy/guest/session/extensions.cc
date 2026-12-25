@@ -48,6 +48,13 @@ bool ParseSigned(const std::string& text, int64_t* value) {
   auto parsed = std::from_chars(text.data(), text.data() + text.size(), *value);
   return parsed.ec == std::errc() && parsed.ptr == text.data() + text.size();
 }
+bool AttachExtensionSink(ExtensionSinks& sinks, uint64_t view, Feature feature,
+                         std::shared_ptr<ExtensionSink> sink) {
+  auto& slot = sinks[{view, feature}];
+  if (slot && !sink->Replaces(slot.get())) return false;
+  slot = std::move(sink);
+  return true;
+}
 bool DetachExtensionSink(ExtensionSinks& sinks, uint64_t view, Feature feature,
                          const ExtensionSink* sink) {
   const auto found = sinks.find({view, feature});

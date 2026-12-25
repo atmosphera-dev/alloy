@@ -178,8 +178,12 @@ entry points as removed.
   use `Resync()` on bridge reset, and send actions against the original
   document, geometry, tree and node. The app creates native accessible
   objects. Session and view lifecycle callbacks share a sequence; stream,
-  media, integration and accessibility each have their own. Marshal work to
+  media, integration, accessibility and DevTools each have their own. Marshal work to
   the app's UI owner.
+- **Guest DevTools:** Start `AlloyGuestDevTools` before `Navigate` to inspect
+  a page from the app's own developer tools: console, DOM and CSS, screenshots
+  and live network events. There is no listener or bundled frontend, and input
+  still goes through the seat. See [guest DevTools](guest-devtools.md).
 - **Shared seat:** Use one `AlloyInputSeat` per physical seat. Hit-test the
   presented surface and use its DIP coordinates. Create one input target
   per presented epoch via `AlloyCreateBrowserInputTarget` on CEF UI or

@@ -1542,6 +1542,11 @@
       "patch": "cef/0240-regular-osr-gpu-frames.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0242-guest-devtools-types.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

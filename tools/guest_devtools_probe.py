@@ -132,6 +132,10 @@ class Guest:
         loaded = self.client.wait('guest', 'load', lambda row: row['view'] == view and row['request'], after=after)
         assert loaded['status'] == 200, loaded
 
+    def back(self, view):
+        after = self.command('back', view=view)
+        return self.client.wait('guest', 'load', lambda row: row['view'] == view and row['request'], after=after)
+
     def attach(self, view, restart=False):
         after = self.command('cdp-start', view=view, restart=restart)
         started = self.client.wait('guest', 'cdp-started', after=after)
@@ -251,6 +255,39 @@ def streamed_body(channel, base):
     return dict(body=body.decode())
 
 
+def durable_body(channel, view, port):
+    """Have Chromium keep a body outside its page, and prove that it did."""
+    base = f'http://127.0.0.1:{port}'
+    channel.call('Network.disable')
+    channel.call('Network.enable', maxTotalBufferSize=1 << 20, enableDurableMessages=True)
+    after = len(channel.guest.client.events)
+    assert channel.evaluate(f"attempt('{base}/durable')", awaitPromise=True) == 'loaded'
+    number = channel.event('Network.requestWillBeSent',
+                           lambda p: p['request']['url'].endswith('/durable'), after)['requestId']
+    channel.event('Network.loadingFinished', lambda p: p['requestId'] == number, after)
+    # The renderer that loaded it is gone after this; a plain body would be too.
+    channel.guest.navigate(view, f'http://localhost:{port}/page')
+    body = channel.call('Network.getResponseBody', requestId=number)['body']
+    assert body == 'body of /durable', body
+    channel.guest.navigate(view, base + '/page')
+    return number
+
+
+def back_while_attached(channel, view, port):
+    """The channel follows the app's own Back, with its domains still enabled."""
+    guest = channel.guest
+    guest.navigate(view, f'http://127.0.0.1:{port}/page?first')
+    guest.navigate(view, f'http://localhost:{port}/page?second')
+    assert channel.evaluate('location.host + location.search') == f'localhost:{port}?second'
+    completed = guest.back(view)
+    # Zero when the page came back from memory without an HTTP response.
+    assert completed['status'] in (0, 200) and completed['document'], completed
+    assert channel.evaluate('location.host + location.search') == f'127.0.0.1:{port}?first'
+    after = len(guest.client.events)
+    channel.event('Runtime.consoleAPICalled', after=after)
+    return dict(status=completed['status'])
+
+
 def navigation_and_crash(channel, view, port):
     guest = channel.guest
     guest.navigate(view, f'http://localhost:{port}/page')
@@ -326,7 +363,7 @@ def guarded(channel, view, port, requests):
     return dict(navigate=navigated['errorText'])
 
 
-def restart(channel, old_request):
+def restart(channel, old_requests):
     client = channel.guest.client
     assert channel.evaluate('ticks') > 0
     channel.guest.command('cdp-stop', channel=channel.number)
@@ -345,10 +382,13 @@ def restart(channel, old_request):
               if row['event'] == 'cdp']
     assert events and not any(events), events
     fresh.call('Network.enable')
-    lost = fresh.reply('Network.getResponseBody', requestId=old_request)
-    assert 'error' in lost, lost
+    lost = {}
+    for kind, request in old_requests.items():
+        reply = fresh.reply('Network.getResponseBody', requestId=request)
+        assert 'error' in reply, (kind, reply)
+        lost[kind] = reply['error']['message']
     assert 'cdp-unavailable' not in channel_history(client.events, channel.number)
-    return fresh, dict(old_body=lost['error']['message'])
+    return fresh, dict(old_bodies=lost)
 
 
 SYSTEM_STATE = r'''
@@ -422,14 +462,36 @@ def close_while_pending(guest, view, channel, last):
     guest.client.closed()
 
 
-def exercise(client, port, requests, unchanged):
-    results = {}
+def activate(client):
     guest = Guest(client)
     guest.command('start', required='data-writes-denied')
     prepared = client.wait('guest', 'prepared')
     protected(prepared)
     assert prepared['devtools'] and prepared['capability'], prepared
     client.active()
+    return guest
+
+
+def lost_connection(client, port):
+    """The guest's browser process dies: unavailable, then closed, both once."""
+    guest = activate(client)
+    view = guest.create()
+    guest.navigate(view, f'http://127.0.0.1:{port}/page')
+    channel = guest.attach(view)
+    assert channel.evaluate('document.title') == 'READY'
+    with Members(client.process.pid) as members:
+        members.kill('browser')
+        client.closed(reason='failed')
+        members.exited()
+    client.finish()
+    kinds = channel_history(client.events, channel.number)
+    assert kinds.count('cdp-unavailable') == 1 and kinds[-2] == 'cdp-unavailable', kinds[-5:]
+    return dict(callbacks=kinds[-2:])
+
+
+def exercise(client, port, requests, unchanged):
+    results = {}
+    guest = activate(client)
     view = guest.create()
     base = f'http://127.0.0.1:{port}'
     guest.navigate(view, base + '/page')
@@ -440,14 +502,17 @@ def exercise(client, port, requests, unchanged):
     results['network'] = network(channel, base)
     results['streamed_body'] = streamed_body(channel, base)
     results['navigation_and_crash'] = navigation_and_crash(channel, view, port)
+    results['back_while_attached'] = back_while_attached(channel, view, port)
+    guest.navigate(view, base + '/page')
     results['refusals'] = refusals(channel, view, base, requests)
     results['guarded'] = guarded(channel, view, port, requests)
-    request = network(channel, base)['request']
+    old = dict(durable=durable_body(channel, view, port))
+    old['plain'] = network(channel, base)['request']
     attached = system_state(client)
     assert_private(attached)
     unchanged()
     results['private'] = dict(before=before, attached=attached)
-    fresh, results['restart'] = restart(channel, request)
+    fresh, results['restart'] = restart(channel, old)
     last = attach_before_first_page(guest, base)
     results['attach_before_first_page'] = dict(channel=last.number)
     close_while_pending(guest, view, fresh, last)
@@ -476,10 +541,15 @@ def main():
             inventory_equal(baseline, root_inventory(roots))
         prefix = ['sudo', '-n', '-u', name, 'env', '-i', 'PATH=/usr/bin:/bin', 'LANG=C.UTF-8',
                   'HOME=' + str(home), 'LD_LIBRARY_PATH=' + str(out)]
-        with Client(out, evidence / 'client', launch_prefix=prefix, launch_environment=os.environ,
-                    abort_callback=lambda process: abort_account(name, process),
-                    command=[str(out / 'alloy_guest_devtools_consumer')]) as client:
+
+        def launch(directory):
+            return Client(out, evidence / directory, launch_prefix=prefix, launch_environment=os.environ,
+                          abort_callback=lambda process: abort_account(name, process),
+                          command=[str(out / 'alloy_guest_devtools_consumer')])
+        with launch('client') as client:
             results = exercise(client, port, requests, unchanged)
+        with launch('lost') as client:
+            results['lost_connection'] = lost_connection(client, port)
         assert_no_runtime_entries(out)
         unchanged()
         results['unchanged_paths'] = len(baseline)

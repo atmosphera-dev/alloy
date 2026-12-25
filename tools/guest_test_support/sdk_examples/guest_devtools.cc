@@ -3,7 +3,8 @@
 //
 // Standalone SDK consumer: open a protected guest, attach the private DevTools
 // channel, then evaluate JavaScript and receive a console message and a network
-// event. Compile strictly against an unpacked alloy-*-linux-x64 SDK archive.
+// event. Open a second page, go back, and check that the first one returned.
+// Compile strictly against an unpacked alloy-*-linux-x64 SDK archive.
 // Pass a URL to inspect it instead of the built-in page.
 #include <chrono>
 #include <condition_variable>
@@ -21,7 +22,11 @@ namespace {
 
 constexpr char kPage[] =
     "data:text/html,<!doctype html><title>Guest DevTools</title>";
+constexpr char kSecondPage[] =
+    "data:text/html,<!doctype html><title>Second page</title>";
 constexpr int kEvaluateId = 3;
+constexpr int kFirstAddressId = 4;
+constexpr int kReturnedAddressId = 5;
 
 class Example final : public AlloyGuestSessionHandler,
                       public AlloyGuestViewHandler,
@@ -39,14 +44,16 @@ class Example final : public AlloyGuestSessionHandler,
     std::unique_lock lock(mutex_);
     // Every path below ends the session, and its OnClosed comes last. A given
     // URL might never log or load, so stop waiting for its events eventually.
-    if (!changed_.wait_for(lock, std::chrono::minutes(2),
-                           [this] { return closed_; })) {
+    const bool in_time = changed_.wait_for(lock, std::chrono::minutes(2),
+                                           [this] { return closed_; });
+    if (!in_time) {
       lock.unlock();
       Finish();
       lock.lock();
       changed_.wait(lock, [this] { return closed_; });
     }
-    return evaluated_ && console_ && network_ && channel_closed_;
+    return in_time && evaluated_ && console_ && network_ && returned_ &&
+           channel_closed_;
   }
 
   // AlloyGuestSessionHandler:
@@ -71,6 +78,7 @@ class Example final : public AlloyGuestSessionHandler,
     std::printf("Session closed: %s\n", reason.ToString().c_str());
     std::lock_guard lock(mutex_);
     session_ = nullptr;
+    view_ = nullptr;
     devtools_ = nullptr;
     closed_ = true;
     changed_.notify_all();
@@ -81,6 +89,7 @@ class Example final : public AlloyGuestSessionHandler,
     auto devtools = view->GetDevTools();
     {
       std::lock_guard lock(mutex_);
+      view_ = view;
       devtools_ = devtools;
     }
     // Attached before the first page, so its own request is reported too.
@@ -93,11 +102,33 @@ class Example final : public AlloyGuestSessionHandler,
   }
   void OnTitleChanged(CefRefPtr<AlloyGuestView>, uint64_t,
                       const CefString&) override {}
-  void OnNavigationComplete(CefRefPtr<AlloyGuestView>, uint64_t, uint64_t,
-                            int status) override {
-    if (status < 0 ||
-        !Send(R"({"id":3,"method":"Runtime.evaluate","params":{"expression":)"
-              R"("console.log('hello from the guest'); 6 * 7"}})")) {
+  // One request runs at a time, so each completion belongs to the current step.
+  void OnNavigationComplete(CefRefPtr<AlloyGuestView> view, uint64_t request,
+                            uint64_t, int status) override {
+    if (!request) {
+      return;  // The page's own navigation.
+    }
+    Step step;
+    {
+      std::lock_guard lock(mutex_);
+      step = step_;
+      if (step == Step::kSecondPage) {
+        step_ = Step::kBack;
+      }
+    }
+    bool ok = status >= 0;
+    if (ok && step == Step::kFirstPage) {
+      ok = Send(R"({"id":3,"method":"Runtime.evaluate","params":{"expression":)"
+                R"("console.log('hello from the guest'); 6 * 7"}})") &&
+           Send(R"({"id":4,"method":"Runtime.evaluate",)"
+                R"("params":{"expression":"location.href"}})");
+    } else if (ok && step == Step::kSecondPage) {
+      ok = view->GoBack() != 0;
+    } else if (ok) {
+      ok = Send(R"({"id":5,"method":"Runtime.evaluate",)"
+                R"("params":{"expression":"location.href"}})");
+    }
+    if (!ok) {
       Finish();
     }
   }
@@ -113,14 +144,24 @@ class Example final : public AlloyGuestSessionHandler,
     }
     auto value = parsed->GetDictionary();
     const auto method = value->GetString("method").ToString();
+    const int id = value->GetInt("id");
+    auto reply = value->GetDictionary("result");
+    auto answer = reply ? reply->GetDictionary("result") : nullptr;
+    CefRefPtr<AlloyGuestView> leave;
     bool done = false;
     {
       std::lock_guard lock(mutex_);
-      if (value->GetInt("id") == kEvaluateId && value->HasKey("result")) {
-        const int answer =
-            value->GetDictionary("result")->GetDictionary("result")->GetInt("value");
-        std::printf("Evaluated: %d\n", answer);
-        evaluated_ = answer == 42;
+      if (id == kEvaluateId && answer) {
+        std::printf("Evaluated: %d\n", answer->GetInt("value"));
+        evaluated_ = answer->GetInt("value") == 42;
+      } else if (id == kFirstAddressId && answer) {
+        first_address_ = answer->GetString("value").ToString();
+        step_ = Step::kSecondPage;
+        leave = view_;
+      } else if (id == kReturnedAddressId && answer) {
+        returned_ = !first_address_.empty() &&
+                    answer->GetString("value").ToString() == first_address_;
+        std::puts(returned_ ? "Back on the first page" : "Back went elsewhere");
       } else if (method == "Runtime.consoleAPICalled" && !console_) {
         std::puts("Console message received");
         console_ = true;
@@ -128,9 +169,9 @@ class Example final : public AlloyGuestSessionHandler,
         std::puts("Network event received");
         network_ = true;
       }
-      done = evaluated_ && console_ && network_;
+      done = evaluated_ && console_ && network_ && returned_;
     }
-    if (done) {
+    if (done || (leave && !leave->Navigate(kSecondPage))) {
       Finish();
     }
   }
@@ -144,6 +185,8 @@ class Example final : public AlloyGuestSessionHandler,
   }
 
  private:
+  enum class Step { kFirstPage, kSecondPage, kBack };
+
   bool Send(const std::string& command) {
     CefRefPtr<AlloyGuestDevTools> devtools;
     {
@@ -173,10 +216,14 @@ class Example final : public AlloyGuestSessionHandler,
   std::mutex mutex_;
   std::condition_variable changed_;
   CefRefPtr<AlloyGuestSession> session_;
+  CefRefPtr<AlloyGuestView> view_;
   CefRefPtr<AlloyGuestDevTools> devtools_;
+  Step step_ = Step::kFirstPage;
+  std::string first_address_;
   bool evaluated_ = false;
   bool console_ = false;
   bool network_ = false;
+  bool returned_ = false;
   bool channel_closed_ = false;
   bool closed_ = false;
   IMPLEMENT_REFCOUNTING(Example);

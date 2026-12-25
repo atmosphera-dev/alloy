@@ -175,6 +175,9 @@ class App final : public AlloyGuestSessionHandler,
     } else if (operation == "navigate") {
       auto view = View(command->GetInt("view"));
       ok = view && view->Navigate(command->GetString("url"));
+    } else if (operation == "back") {
+      auto view = View(command->GetInt("view"));
+      ok = view && view->GoBack();
     } else if (operation == "deny-host") {
       std::vector<CefString> hosts{command->GetString("host")};
       auto policy = AlloyCreateParentalPolicy(0, hosts);

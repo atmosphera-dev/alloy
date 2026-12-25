@@ -86,7 +86,7 @@ when the view is not ACTIVE. `Stop()` has no ID of its own.
 
 | # | Case | Completion |
 |---|---|---|
-| 1 | Page loaded, or restored from the back-forward cache | HTTP status, new document |
+| 1 | Page loaded, or restored from the back-forward cache | HTTP status, or 0 when there is none (for example `data:`), new document |
 | 2 | Same-document history entry (for example a hash) | 0, current document |
 | 3 | Only subframes navigate | 0 at once, current document; the frames load afterwards |
 | 4 | No entry to go to, or nothing to reload | `ERR_ABORTED`, document 0 |

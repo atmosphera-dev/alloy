@@ -536,6 +536,9 @@ class NativeView final : public CefClient,
         base::BindRepeating(&NativeView::TagRequest, attempt),
         base::BindRepeating([](const std::shared_ptr<NavigationAttempt>& attempt, int status) {
           attempt->Finish(status);
+        }, attempt),
+        base::BindRepeating([](const std::shared_ptr<NavigationAttempt>& attempt) {
+          return LoadStillWanted(attempt->completion);
         }, attempt));
   }
   // |request| is zero only for stop, which ends requests and has none.
@@ -592,6 +595,9 @@ class NativeView final : public CefClient,
     if (closing_)
       return;
      closing_ = true;
+     // The client completes requests ended by close. This only keeps a deferred
+     // load from starting.
+     if (auto attempt = unstarted_.lock()) attempt->Finish(net::ERR_ABORTED);
      CloseCapture();
      integration_.Close();
      actions_->Reset();

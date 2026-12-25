@@ -90,7 +90,7 @@ when the view is not ACTIVE. `Stop()` has no ID of its own.
 | 2 | Same-document history entry (for example a hash) | 0, current document |
 | 3 | Only subframes navigate | 0 at once, current document; the frames load afterwards |
 | 4 | No entry to go to, or nothing to reload | `ERR_ABORTED`, document 0 |
-| 5 | Reload of a page that was the result of a form POST | `ERR_ABORTED`, document 0. The form is not sent again and the page stays |
+| 5 | Reload of a page that was the result of a form POST | Where the form data is kept: `ERR_ABORTED`, document 0, and the page stays. A stateless session keeps none and sends a plain GET. The form is never sent again |
 | 6 | `Stop()`, or the page calling `window.stop()`, before the load finished | `ERR_ABORTED` |
 
 Commands apply to what the view shows when they arrive, so each one counts:
@@ -98,10 +98,9 @@ two quick `GoBack()` calls go back two entries, and the first may complete with
 `ERR_ABORTED`. A `Navigate` still replaces an unstarted `Navigate`.
 
 Chromium's history rules apply. `GoBack()` and `GoForward()` skip entries that a
-page added by itself without user interaction. A stateless session keeps no form
-data, so reloading a POST result there sends a plain GET. If Chromium drops a
-cached page while restoring it, the request completes with `ERR_ABORTED` and
-the page then loads normally, reported with request 0.
+page added by itself until the user has interacted with the page. If Chromium
+drops a cached page while restoring it, the request completes with `ERR_ABORTED`
+and the page then loads normally, reported with request 0.
 
 `OnNavigationStateChanged(view, url, can_go_back, can_go_forward, is_loading)`
 supplies what an address bar and its buttons need. The first call follows

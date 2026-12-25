@@ -496,6 +496,23 @@ TEST(GuestNavigationControl, CompletionFollowsWhatTheCallStarted) {
   EXPECT_EQ(NavigationStart::kSubframesOnly, ClassifyNavigationStart(false, true));
   EXPECT_EQ(NavigationStart::kNothing, ClassifyNavigationStart(false, false));
 }
+TEST(GuestNavigationLoad, IsWantedUntilItsCompletionIsUsedOrDropped) {
+  int reported = 0;
+  auto completion = [&reported] {
+    return base::BindOnce([](int* reported, int status) { *reported = status; }, &reported);
+  };
+  // Stop, a newer request and close report the older one.
+  base::OnceCallback<void(int)> stopped = completion();
+  EXPECT_TRUE(LoadStillWanted(stopped));
+  EXPECT_EQ(0, reported);
+  std::move(stopped).Run(-3);
+  EXPECT_EQ(-3, reported);
+  EXPECT_FALSE(LoadStillWanted(stopped));
+  // A started native navigation takes the completion over.
+  base::OnceCallback<void(int)> started = completion();
+  started.Reset();
+  EXPECT_FALSE(LoadStillWanted(started));
+}
 TEST(GuestNavigationStatus, OnlyAnUncommittedRequestCanEndWithItsRenderer) {
   constexpr int kAborted = -3, kConnectionRefused = -102;
   EXPECT_EQ(ALLOY_GUEST_NAVIGATION_RENDERER_CRASHED, NavigationEndStatus(false, true, kAborted));

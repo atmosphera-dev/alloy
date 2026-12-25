@@ -5,6 +5,7 @@
 #include <limits>
 #include <vector>
 
+#include "base/functional/callback.h"
 #include "cef/include/internal/alloy_guest_navigation_types.h"
 
 namespace alloy::guest {
@@ -56,6 +57,10 @@ bool ValidNavigationControl(NavigationControl control, uint64_t request) {
 NavigationStart ClassifyNavigationStart(bool main_frame_tagged, bool any_started) {
   if (main_frame_tagged) return NavigationStart::kMainFrame;
   return any_started ? NavigationStart::kSubframesOnly : NavigationStart::kNothing;
+}
+
+bool LoadStillWanted(const base::OnceCallback<void(int)>& completion) {
+  return !completion.is_null();
 }
 
 int NavigationEndStatus(bool committed, bool renderer_gone, int net_error) {

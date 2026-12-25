@@ -10,6 +10,7 @@
 #include <string_view>
 #include <utility>
 
+#include "base/functional/callback_forward.h"
 #include "brave/alloy/guest/protocol/session.h"
 
 namespace alloy::guest {
@@ -64,6 +65,10 @@ enum class NavigationStart {
   kNothing,        // Aborted without a document.
 };
 NavigationStart ClassifyNavigationStart(bool main_frame_tagged, bool any_started);
+
+// Whether a deferred load should still start. |completion| is null once the
+// request was reported or a native navigation took it over.
+bool LoadStillWanted(const base::OnceCallback<void(int)>& completion);
 
 // The status of a navigation that did not load. A request that ended because its
 // own renderer died is a crash, not a cancellation.

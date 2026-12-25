@@ -205,7 +205,8 @@ class AlloyGuestView : public virtual CefBaseRefCounted {
   /// ACTIVE. Each call counts: two quick calls go back two entries, and the first
   /// may complete with ERR_ABORTED. The ID also completes with ERR_ABORTED when
   /// there is nothing to go back to. If only subframes navigate, the current
-  /// document stays and the ID completes with it and status zero.
+  /// document stays and the ID completes with it and status zero. Entries that a
+  /// page added by itself are skipped until the user has interacted with the page.
   ///
   /*--cef()--*/
   virtual uint64_t GoBack() = 0;
@@ -217,8 +218,9 @@ class AlloyGuestView : public virtual CefBaseRefCounted {
   ///
   /// Queue reloading the current page, with the same return value as GoBack. If
   /// |ignore_cache| is true, load it again without using cached copies. A page
-  /// that was the result of a form POST is not resubmitted: the ID completes
-  /// with ERR_ABORTED and the page stays.
+  /// that was the result of a form POST is not resubmitted: where the form data
+  /// is kept, the ID completes with ERR_ABORTED and the page stays. A stateless
+  /// session keeps none and sends a plain GET.
   ///
   /*--cef()--*/
   virtual uint64_t Reload(bool ignore_cache) = 0;

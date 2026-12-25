@@ -117,7 +117,6 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   FileStatus OpenRecord(const Request& request, std::shared_ptr<RecordFileSystem>* files,
                         RecordCapability* capability, std::unique_ptr<RecordSqliteVfs>* vfs);
   void Released(uint64_t lease);
-  void AddWaiter(std::string domain, base::TimeDelta limit, base::OnceCallback<void(bool)> done);
   void Expire(uint64_t waiter);
   // Frees the key, starts the next Open for it and returns finished waiters.
   std::vector<base::OnceClosure> Finish(const Key& key) EXCLUSIVE_LOCKS_REQUIRED(lock_);
@@ -125,6 +124,14 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   std::vector<base::OnceClosure> Refuse(const std::string& domain, FileStatus status)
       EXCLUSIVE_LOCKS_REQUIRED(lock_);
   bool InUse(const std::string& domain) const EXCLUSIVE_LOCKS_REQUIRED(lock_);
+  // The next two return work for the caller to run after it released the lock.
+  // `done` is part of it when nothing is in use.
+  [[nodiscard]] base::OnceClosure AddWaiter(std::string domain, base::TimeDelta limit,
+      base::OnceCallback<void(bool)> done) EXCLUSIVE_LOCKS_REQUIRED(lock_);
+  // Refuses waiting opens, asks open stores to close and waits for them, as one
+  // step: an open that finishes later finds the waiter and closes by itself.
+  [[nodiscard]] std::vector<base::OnceClosure> Leave(std::string domain, FileStatus refusal,
+      base::TimeDelta limit, base::OnceCallback<void(bool)> done) EXCLUSIVE_LOCKS_REQUIRED(lock_);
 
   const std::shared_ptr<RecordFileSystem> files_;
   const ErrorCallback on_error_;

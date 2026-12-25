@@ -206,22 +206,28 @@ std::vector<base::OnceClosure> RecordStores::Refuse(const std::string& domain, F
   return refused;
 }
 
-void RecordStores::AddWaiter(std::string domain, base::TimeDelta limit,
-                             base::OnceCallback<void(bool)> done) {
-  bool idle;
-  {
-    base::AutoLock lock(lock_);
-    idle = !InUse(domain);
-    if (!idle) {
-      auto runner = base::SequencedTaskRunner::GetCurrentDefault();
-      const auto id = ++next_id_;
-      waiters_.emplace(id, Waiter{std::move(domain), base::BindPostTask(runner, std::move(done))});
-      if (!limit.is_max())
-        runner->PostDelayedTask(FROM_HERE,
-            base::BindOnce(&RecordStores::Expire, base::WrapRefCounted(this), id), limit);
-    }
-  }
-  if (idle) std::move(done).Run(true);
+base::OnceClosure RecordStores::AddWaiter(std::string domain, base::TimeDelta limit,
+                                          base::OnceCallback<void(bool)> done) {
+  if (!InUse(domain)) return base::BindOnce(std::move(done), true);
+  auto runner = base::SequencedTaskRunner::GetCurrentDefault();
+  const auto id = ++next_id_;
+  waiters_.emplace(id, Waiter{std::move(domain), base::BindPostTask(runner, std::move(done))});
+  if (limit.is_max()) return base::DoNothing();
+  return base::BindOnce([](scoped_refptr<base::SequencedTaskRunner> runner,
+                           base::OnceClosure expire, base::TimeDelta limit) {
+    runner->PostDelayedTask(FROM_HERE, std::move(expire), limit);
+  }, runner, base::BindOnce(&RecordStores::Expire, base::WrapRefCounted(this), id), limit);
+}
+
+std::vector<base::OnceClosure> RecordStores::Leave(std::string domain, FileStatus refusal,
+                                                   base::TimeDelta limit,
+                                                   base::OnceCallback<void(bool)> done) {
+  auto tasks = Refuse(domain, refusal);
+  for (auto& [id, lease] : leases_)
+    if ((domain.empty() || lease.key.first == domain) && lease.close)
+      tasks.push_back(std::move(lease.close));
+  tasks.push_back(AddWaiter(std::move(domain), limit, std::move(done)));
+  return tasks;
 }
 
 void RecordStores::Expire(uint64_t id) {
@@ -242,12 +248,10 @@ void RecordStores::Retire(const GURL& url, const url::Origin& origin, base::Once
   std::vector<base::OnceClosure> tasks;
   {
     base::AutoLock lock(lock_);
-    tasks = Refuse(domain, FileStatus::kBusy);
-    for (auto& [id, lease] : leases_)
-      if (lease.key.first == domain && lease.close) tasks.push_back(std::move(lease.close));
+    tasks = Leave(domain, FileStatus::kBusy, base::TimeDelta::Max(),
+                  base::IgnoreArgs<bool>(std::move(done)));
   }
   RunAll(std::move(tasks));
-  AddWaiter(domain, base::TimeDelta::Max(), base::IgnoreArgs<bool>(std::move(done)));
 }
 
 void RecordStores::CloseAll(base::TimeDelta limit, base::OnceCallback<void(bool)> done) {
@@ -255,16 +259,18 @@ void RecordStores::CloseAll(base::TimeDelta limit, base::OnceCallback<void(bool)
   {
     base::AutoLock lock(lock_);
     closing_ = true;
-    tasks = Refuse({}, FileStatus::kDenied);
-    for (auto& [id, lease] : leases_)
-      if (lease.close) tasks.push_back(std::move(lease.close));
+    tasks = Leave({}, FileStatus::kDenied, limit, std::move(done));
   }
   RunAll(std::move(tasks));
-  AddWaiter({}, limit, std::move(done));
 }
 
 void RecordStores::WhenUnused(base::TimeDelta limit, base::OnceClosure done) {
-  AddWaiter({}, limit, base::IgnoreArgs<bool>(std::move(done)));
+  base::OnceClosure task;
+  {
+    base::AutoLock lock(lock_);
+    task = AddWaiter({}, limit, base::IgnoreArgs<bool>(std::move(done)));
+  }
+  std::move(task).Run();
 }
 
 bool RecordStores::HasOpenStoresForTesting() const {

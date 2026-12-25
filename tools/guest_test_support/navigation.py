@@ -55,6 +55,11 @@ class View:
         return self.wait('title', lambda row: row['title'] == title and
                          document in (None, row['document']))
 
+    def shows(self, title, document):
+        """Wait until the latest title the app received is this one."""
+        return self.wait('title', lambda row: row is self.events('title')[-1] and
+                         (row['title'], row['document']) == (title, document))
+
     def load(self, path, title):
         loaded = self.outcome(self.navigate(path), page_status(path))
         self.title(title, loaded['document'])
@@ -191,15 +196,30 @@ def same_document(view):
     assert view.fixtures.count('/title/HASH') == 1
 
 
+def same_document_title(view):
+    """Going back restores the entry's title, which Chromium does not report."""
+    document = view.load('/hash-page', 'HASH_TOP')['document']
+    view.outcome(view.navigate('/hash-page#part'), 0)
+    view.shows('HASH_PART', document)
+    page = view.fixtures.hold('/page-title/2/HASH_TOP')
+    view.outcome(view.control('back')[0], 0)
+    assert page.reached.wait(30), 'The page did not report its title'
+    page.release.set()
+    view.shows('HASH_TOP', document)
+
+
 def subframe_only(view):
     view.start_pictures()
-    loaded = view.load('/frame-page', 'FRAME_ONE_1')
+    loaded = view.load('/frame-page', 'FRAME_ONE')
     view.click(loaded['document'])
-    view.title('FRAME_TWO_2', loaded['document'])
+    view.shows('FRAME_TWO', loaded['document'])
     view.settled('/frame-page', True, False, loaded)
+    page = view.fixtures.hold('/page-title/3/FRAME_ONE')
     back = view.outcome(view.control('back')[0], 0)
     assert back['document'] == loaded['document'], back
-    view.title('FRAME_ONE_3', loaded['document'])
+    assert page.reached.wait(30), 'The page did not report its title'
+    page.release.set()
+    view.shows('FRAME_ONE', loaded['document'])
     view.settled('/frame-page', False, True, back)
     assert view.fixtures.count('/frame-page') == 1
 
@@ -271,23 +291,30 @@ def page_stops_itself(view):
     gate.release.set()
 
 
-def crash_during_back(view):
-    view.load('/fresh/CRASH_A', 'CRASH_A')
-    view.load('/fresh/CRASH_B', 'CRASH_B')
-    gate = view.fixtures.hold('/fresh/CRASH_A')
-    request = view.control('back')[0]
-    assert gate.reached.wait(30), 'The held back navigation did not reach the server'
+def crash_while_held(view, path, start):
+    """Kill the page's renderer and the request's own before the response."""
+    gate = view.fixtures.hold(path)
+    request = start()
+    assert gate.reached.wait(30), 'The held navigation did not reach the server'
     processes = OwnedProcesses(view.client.process.pid, view.client.out)
     try:
         kill_renderers(zip(processes.members, processes.handles))
     finally:
         processes.close()
-    # Like Navigate: the page's renderer reports the crash, but a request whose
-    # own renderer died first was already cancelled.
-    ended = view.wait('load', lambda row: row['request'] == request)
-    assert ended['status'] in (ABORTED, RENDERER_CRASH_ABORT), ended
+    view.outcome(request, RENDERER_CRASH_ABORT)
     gate.release.set()
     view.load('/title/AFTER_CRASH', 'AFTER_CRASH')
+
+
+def crash_during_back(view):
+    view.load('/fresh/CRASH_A', 'CRASH_A')
+    view.load('/fresh/CRASH_B', 'CRASH_B')
+    crash_while_held(view, '/fresh/CRASH_A', lambda: view.control('back')[0])
+
+
+def crash_during_navigate(view):
+    view.load('/fresh/CRASH_C', 'CRASH_C')
+    crash_while_held(view, '/fresh/CRASH_D', lambda: view.navigate('/fresh/CRASH_D'))
 
 
 def close_with_pending(view):
@@ -303,10 +330,11 @@ def close_with_pending(view):
 
 
 # Killing renderers ends every view's page and closing ends the session, so
-# those two come last.
+# those come last.
 SCENARIOS = (back_and_forward, two_quick_backs, no_history, cached_restore, same_document,
-             subframe_only, script_history, reloads, post_reload_refused, stop_slow_response,
-             stop_slow_body, page_stops_itself, crash_during_back, close_with_pending)
+             same_document_title, subframe_only, script_history, reloads, post_reload_refused,
+             stop_slow_response, stop_slow_body, page_stops_itself, crash_during_back,
+             crash_during_navigate, close_with_pending)
 
 
 def run_scenarios(client, fixtures, scenarios=SCENARIOS):

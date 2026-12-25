@@ -281,6 +281,40 @@ class GuestProbeTests(unittest.TestCase):
                 gate.release.set()
                 self.assertEqual(b'<p>end</p>', response.read())
 
+    def test_only_the_latest_title_counts_as_shown(self):
+        titles = [dict(name='guest', event='title', view=1, document=2, title=title)
+                  for title in ('ONE', 'TWO')]
+        client = Mock(events=list(titles))
+        client.wait.side_effect = lambda name, event, predicate, after=0: next(
+            (row for row in client.events[after:] if predicate(row)), None)
+        view = navigation.View.__new__(navigation.View)
+        view.client, view.id = client, 1
+        self.assertIsNone(view.shows('ONE', 2))
+        self.assertIsNone(view.shows('TWO', 3))
+        self.assertIs(titles[1], view.shows('TWO', 2))
+        client.events.append(dict(titles[0]))
+        self.assertIs(client.events[-1], view.shows('ONE', 2))
+
+    def test_a_crashed_request_must_not_look_cancelled(self):
+        with Fixtures(TOOLS.parent) as fixtures:
+            for status in (navigation.ABORTED, RENDERER_CRASH_ABORT):
+                view = Mock(fixtures=fixtures)
+                view.outcome = lambda request, expected: self.assertEqual(expected, status)
+                start = Mock(side_effect=lambda: fixtures.gates['/title/HELD'].reached.set())
+                with patch('guest_test_support.navigation.OwnedProcesses'), \
+                     patch('guest_test_support.navigation.kill_renderers') as kill:
+                    if status == RENDERER_CRASH_ABORT:
+                        navigation.crash_while_held(view, '/title/HELD', start)
+                    else:
+                        with self.assertRaises(AssertionError):
+                            navigation.crash_while_held(view, '/title/HELD', start)
+                    kill.assert_called_once()
+
+    def test_page_can_report_its_own_title(self):
+        with Fixtures(TOOLS.parent) as fixtures:
+            self.assertEqual(b'', urlopen(fixtures.base + '/page-title/1/HASH_TOP').read())
+            self.assertEqual(1, fixtures.count('/page-title/1/HASH_TOP'))
+
     def test_post_is_counted_apart_from_get(self):
         with Fixtures(TOOLS.parent) as fixtures:
             urlopen(fixtures.base + '/post-result', data=b'value=one').read()

@@ -74,6 +74,7 @@
 #include "ui/gfx/color_space.h"
 #include "content/public/browser/alloy_document_identity.h"
 #include "content/public/browser/navigation_controller.h"
+#include "content/public/browser/navigation_discard_reason.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/navigation_handle_user_data.h"
 #include "content/public/browser/page_navigator.h"
@@ -508,7 +509,7 @@ class NativeView final : public CefClient,
     emit_({Message::kViewCreated, {}, 0, owner_, {}});
     StartNavigationState();
     if (DocumentReady() && owner_.document && web_contents()) {
-      emit_({Message::kTitle, {}, 0, owner_, CefString(web_contents()->GetTitle()).ToString()});
+      SendTitle();
       if (!web_contents()->IsLoading())
         emit_({Message::kNavigationComplete, {}, 0, owner_, std::to_string(status_)});
     }
@@ -670,6 +671,7 @@ class NativeView final : public CefClient,
     media_.OwnerChanged(owner_, DocumentReady());
   }
   void DidFinishNavigation(content::NavigationHandle* navigation) override {
+    if (KeepsDocument(navigation)) SendChangedTitle();
     FinishNavigation(navigation);
     if (navigation->IsInPrimaryMainFrame()) UpdateNavigationState();
   }
@@ -690,7 +692,7 @@ class NativeView final : public CefClient,
         const Owner original{owner_.view, tag->document, tag->attempt->request,
                              owner_.generation};
         emit_({Message::kNavigationComplete, {}, 0, original,
-               std::to_string(navigation->GetNetErrorCode())});
+               std::to_string(EndStatus(navigation))});
       }
       return;
     }
@@ -717,7 +719,7 @@ class NativeView final : public CefClient,
     }
     media_.OwnerChanged(owner_, DocumentReady());
     if (!navigation->HasCommitted() || navigation->GetNetErrorCode() != net::OK) {
-      CompleteNavigation(static_cast<int>(navigation->GetNetErrorCode()));
+      CompleteNavigation(EndStatus(navigation));
       return;
     }
     status_ = navigation->GetResponseHeaders()
@@ -726,9 +728,7 @@ class NativeView final : public CefClient,
     if (navigation->IsServedFromBackForwardCache()) CompleteLoad(status_);
   }
   void TitleWasSetForMainFrame(content::RenderFrameHost* frame) override {
-    if (Current(frame))
-      emit_({Message::kTitle, {}, 0, owner_, web_contents()->GetTitle().empty()
-              ? std::string() : CefString(web_contents()->GetTitle()).ToString()});
+    if (Current(frame)) SendTitle();
   }
   void DidFinishLoad(content::RenderFrameHost* frame, const GURL&) override {
     if (Current(frame)) CompleteLoad(status_);
@@ -1038,8 +1038,35 @@ class NativeView final : public CefClient,
   void CompleteLoad(int status) {
     // Read the native page title at completed load as well. A title mutation
     // before DidFinishNavigation must not be lost or attributed to blank.
-    emit_({Message::kTitle, {}, 0, owner_, CefString(web_contents()->GetTitle()).ToString()});
+    SendTitle();
     CompleteNavigation(status);
+  }
+  static int EndStatus(content::NavigationHandle* navigation) {
+    return NavigationEndStatus(
+        navigation->HasCommitted(),
+        navigation->GetNavigationDiscardReason() ==
+            content::NavigationDiscardReason::kRenderProcessGone,
+        static_cast<int>(navigation->GetNetErrorCode()));
+  }
+  // A same-document move or a subframe load in the primary page.
+  static bool KeepsDocument(content::NavigationHandle* navigation) {
+    if (!navigation->HasCommitted()) return false;
+    if (navigation->IsInPrimaryMainFrame()) return navigation->IsSameDocument();
+    auto* parent = navigation->GetParentFrame();
+    return parent && parent->GetMainFrame()->IsInPrimaryMainFrame();
+  }
+  std::string Title() { return CefString(web_contents()->GetTitle()).ToString(); }
+  // Every title goes through here.
+  void SendTitle() {
+    sent_title_ = SentTitle{owner_.document, Title()};
+    emit_({Message::kTitle, {}, 0, owner_, sent_title_->title});
+  }
+  // Each history entry stores a title. Moving to an entry brings its title back
+  // without a title notification.
+  void SendChangedTitle() {
+    if (web_contents() && Current(web_contents()->GetPrimaryMainFrame()) &&
+        TitleDiffers(sent_title_, owner_.document, Title()))
+      SendTitle();
   }
   void CompleteNavigation(int status) {
     if (closing_) return;
@@ -1076,6 +1103,7 @@ class NativeView final : public CefClient,
   int status_ = 0;
   bool reports_navigation_state_ = false;
   std::optional<NavigationState> navigation_state_;
+  std::optional<SentTitle> sent_title_;
   bool closing_ = false;
   bool closed_ = false;
   const std::shared_ptr<ViewReferee> referee_;

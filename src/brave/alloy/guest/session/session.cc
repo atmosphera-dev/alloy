@@ -5,6 +5,8 @@
 #include <limits>
 #include <vector>
 
+#include "cef/include/internal/alloy_guest_navigation_types.h"
+
 namespace alloy::guest {
 namespace {
 bool Next(uint64_t value) {
@@ -54,6 +56,15 @@ bool ValidNavigationControl(NavigationControl control, uint64_t request) {
 NavigationStart ClassifyNavigationStart(bool main_frame_tagged, bool any_started) {
   if (main_frame_tagged) return NavigationStart::kMainFrame;
   return any_started ? NavigationStart::kSubframesOnly : NavigationStart::kNothing;
+}
+
+int NavigationEndStatus(bool committed, bool renderer_gone, int net_error) {
+  return !committed && renderer_gone ? ALLOY_GUEST_NAVIGATION_RENDERER_CRASHED : net_error;
+}
+
+bool TitleDiffers(const std::optional<SentTitle>& sent, uint64_t document,
+                  const std::string& title) {
+  return !sent || sent->document != document || sent->title != title;
 }
 
 bool PackNavigationState(const NavigationState& state, std::string* payload) {

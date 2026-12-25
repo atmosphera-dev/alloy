@@ -65,6 +65,18 @@ enum class NavigationStart {
 };
 NavigationStart ClassifyNavigationStart(bool main_frame_tagged, bool any_started);
 
+// The status of a navigation that did not load. A request that ended because its
+// own renderer died is a crash, not a cancellation.
+int NavigationEndStatus(bool committed, bool renderer_gone, int net_error);
+
+// The last title sent to the app, and the document it was for.
+struct SentTitle {
+  uint64_t document = 0;
+  std::string title;
+};
+bool TitleDiffers(const std::optional<SentTitle>& sent, uint64_t document,
+                  const std::string& title);
+
 struct NavigationState {
   std::string url;
   bool can_go_back = false;

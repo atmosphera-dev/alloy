@@ -82,10 +82,15 @@ def history_page(name):
 FRAME_PAGE = b'''<!doctype html><title>FRAME_PENDING</title>
 <style>html,body{height:100%;margin:0}iframe{pointer-events:none}</style>
 <iframe src="/title/ONE"></iframe><script>
-// Chromium reports only changed titles, and going back restores the old one.
-const frame=document.querySelector('iframe');let loads=0;
-frame.onload=()=>document.title='FRAME_'+frame.contentDocument.title+'_'+(++loads);
+const frame=document.querySelector('iframe');let reports=0;
+frame.onload=()=>{document.title='FRAME_'+frame.contentDocument.title;
+fetch('/page-title/'+(++reports)+'/'+document.title)};
 onclick=()=>frame.src='/title/TWO';
+</script>'''
+HASH_PAGE = b'''<!doctype html><title>HASH_TOP</title><script>
+let reports=0;
+onhashchange=()=>{document.title=location.hash?'HASH_PART':'HASH_TOP';
+fetch('/page-title/'+(++reports)+'/'+document.title)};
 </script>'''
 PUSH_PAGE = b'''<!doctype html><title>PUSH_PENDING</title>
 <style>html,body{height:100%;margin:0}</style><script>
@@ -189,6 +194,10 @@ class Fixtures:
                     cache = 'max-age=600'
                 elif path == '/frame-page':
                     body = FRAME_PAGE
+                elif path == '/hash-page':
+                    body = HASH_PAGE
+                elif path.startswith('/page-title/'):
+                    body = b''  # The page itself says which title it has now.
                 elif path == '/push-page':
                     body = PUSH_PAGE
                 elif path == '/post-form':

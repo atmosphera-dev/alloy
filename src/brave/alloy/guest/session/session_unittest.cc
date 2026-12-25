@@ -6,6 +6,7 @@
 #include "brave/alloy/guest/session/extensions.h"
 #include "brave/alloy/status/data_readiness.h"
 #include "brave/alloy/guest/session/view_referee.h"
+#include "cef/include/internal/alloy_guest_navigation_types.h"
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -494,6 +495,23 @@ TEST(GuestNavigationControl, CompletionFollowsWhatTheCallStarted) {
   EXPECT_EQ(NavigationStart::kMainFrame, ClassifyNavigationStart(true, false));
   EXPECT_EQ(NavigationStart::kSubframesOnly, ClassifyNavigationStart(false, true));
   EXPECT_EQ(NavigationStart::kNothing, ClassifyNavigationStart(false, false));
+}
+TEST(GuestNavigationStatus, OnlyAnUncommittedRequestCanEndWithItsRenderer) {
+  constexpr int kAborted = -3, kConnectionRefused = -102;
+  EXPECT_EQ(ALLOY_GUEST_NAVIGATION_RENDERER_CRASHED, NavigationEndStatus(false, true, kAborted));
+  EXPECT_EQ(ALLOY_GUEST_NAVIGATION_RENDERER_CRASHED, NavigationEndStatus(false, true, 0));
+  EXPECT_EQ(kAborted, NavigationEndStatus(false, false, kAborted));
+  EXPECT_EQ(kConnectionRefused, NavigationEndStatus(true, false, kConnectionRefused));
+  EXPECT_EQ(0, NavigationEndStatus(true, true, 0));
+}
+TEST(GuestNavigationTitle, DiffersByTextAndByDocument) {
+  EXPECT_TRUE(TitleDiffers(std::nullopt, 1, "one"));
+  EXPECT_TRUE(TitleDiffers(std::nullopt, 1, ""));
+  const SentTitle sent{1, "one"};
+  EXPECT_FALSE(TitleDiffers(sent, 1, "one"));
+  EXPECT_TRUE(TitleDiffers(sent, 1, "two"));
+  EXPECT_TRUE(TitleDiffers(sent, 1, ""));
+  EXPECT_TRUE(TitleDiffers(sent, 2, "one"));
 }
 TEST(GuestNavigationState, RoundTripsAndRejectsMalformedFlags) {
   for (int flags = 0; flags < 8; ++flags) {

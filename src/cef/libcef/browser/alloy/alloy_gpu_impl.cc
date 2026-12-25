@@ -91,6 +91,14 @@ BrowserRegistry& Registry() {
   return *registry;
 }
 
+// Keep one process-owned retirement worker so release fences registered on
+// AlloyGpuBuffer outlive both binding teardown and the last public reference.
+std::shared_ptr<alloy::gpu::GpuRetirements> SharedRetirements() {
+  static base::NoDestructor<std::shared_ptr<alloy::gpu::GpuRetirements>>
+      retirements(std::make_shared<alloy::gpu::GpuRetirements>());
+  return *retirements;
+}
+
 class OsrFrameImpl final : public AlloyOsrFrame {
  public:
   OsrFrameImpl(OsrFrameMeta meta,
@@ -150,7 +158,7 @@ class BindingCore final : public base::RefCountedThreadSafe<BindingCore> {
         render_node_(std::move(render_node)),
         frame_slots_(frame_slots),
         byte_budget_(byte_budget),
-        retirements_(std::make_shared<alloy::gpu::GpuRetirements>()),
+        retirements_(SharedRetirements()),
         callback_runner_(base::ThreadPool::CreateSequencedTaskRunner(
             {base::MayBlock(), base::TaskPriority::USER_VISIBLE})) {}
 
@@ -231,6 +239,7 @@ class BindingCore final : public base::RefCountedThreadSafe<BindingCore> {
     }
 
     mode_.store(ToPublicMode(session_->mode()), std::memory_order_release);
+    prior_shared_texture_ = host_->GetAlloySharedTexture();
     interceptor_ = std::make_shared<Interceptor>(this);
     host_->SetAlloyOsrFrameInterceptor(interceptor_);
     host_->SetAlloyGpuCaptureFailure(base::BindRepeating(
@@ -385,12 +394,25 @@ class BindingCore final : public base::RefCountedThreadSafe<BindingCore> {
       return;
     }
     bool current_copier = false;
-    session_->pool().FailLease(token, &current_copier);
+    uint64_t failed_epoch = 0;
+    session_->pool().FailLease(token, &current_copier, &failed_epoch);
     if (current_copier) {
       CEF_POST_TASK(CEF_UIT,
-                    base::BindOnce(&BindingCore::HandleCaptureFailureOnUi,
-                                   base::WrapRefCounted(this),
-                                   "gpu-release-fence-failed"));
+                    base::BindOnce(&BindingCore::HandleLeaseFailureOnUi,
+                                   base::WrapRefCounted(this), failed_epoch));
+    }
+  }
+
+  void HandleLeaseFailureOnUi(uint64_t failed_epoch) {
+    CEF_REQUIRE_UIT();
+    if (finished_ || !session_) {
+      return;
+    }
+    const auto service = content::GpuProcessHost::GetAlloyGuestService();
+    if (session_->HandleLeaseFailure(
+            failed_epoch, ToRecoveryService(service), ToRecoveryBudget(service),
+            base::TimeTicks::Now(), "gpu-release-fence-failed")) {
+      UpdateRecoveryTimer();
     }
   }
 
@@ -517,7 +539,7 @@ class BindingCore final : public base::RefCountedThreadSafe<BindingCore> {
       host_->SetAlloyGpuCaptureFailure({});
       host_->SetAlloyOsrFrameInterceptor({});
       if (reason != "browser-closed") {
-        host_->SetAlloySharedTexture(false);
+        host_->SetAlloySharedTexture(prior_shared_texture_);
       }
       host_ = nullptr;
     }
@@ -557,6 +579,7 @@ class BindingCore final : public base::RefCountedThreadSafe<BindingCore> {
   std::atomic<alloy_gpu_frame_mode_t> mode_{ALLOY_GPU_FRAME_MODE_CPU_ONLY};
   std::atomic<bool> unbound_{false};
   bool finished_ = false;
+  bool prior_shared_texture_ = false;
 };
 
 class BindingImpl final : public AlloyOsrFrameBinding {

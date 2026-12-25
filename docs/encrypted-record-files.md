@@ -138,6 +138,19 @@ envelopes never acknowledges key destruction or invokes teardown as though it
 had succeeded. A later record for the same domain has a new random key and
 generation even though its HMAC directory name can be the same.
 
+Native site retirement for single deletion, delete-all and decay is
+non-vetoable: CEF browsers are destroyed directly, not sent an ordinary
+`CloseBrowser(true)` request that an embedder can refuse through `DoClose`.
+Completion still waits for the original document/frame and worker identities
+to disappear and for native cleanup/publication; scheduling a close is not
+completion. Unrelated site browsers remain alive.
+
+The window goes with the page. CEF closes the native window it created for a
+retired browser. A CEF Views window belongs to the embedder and can hold other
+browsers, so `DoClose` is still called there and decides only about the window:
+return true to keep it. The page is destroyed either way. `profile_probe.py
+--check windows` checks this against the X server.
+
 Encryption does not hide record counts, ciphertext sizes or physical timestamps.
 Someone without the key cannot identify domains by hashing guesses. A password
 holder recovering SSD residual blocks may recover old traces; no secure-block

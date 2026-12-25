@@ -20,6 +20,7 @@ import time
 import urllib.parse
 from dscp import check as dscp_check, packets, classes as wire_classes
 from netlog_stream import adapt as adapt_netlog
+from capture_receipts import collect_capture_receipts
 
 parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--campaign',required=True,type=Path)
@@ -226,15 +227,14 @@ for lane,r in results.items():
             if not shutdown['normal'] or shutdown['forced']:failures.append(lane+': browser shutdown not normal')
 if not uplink or not wire['kiwix_uplink_packets'] or wire['nonzero_uplink_packets']:
     failures.append('physical uplink positive control/DSCP stripping failed')
+capture_receipts={}
 if tag=='final':
     if partial:failures.append('partial final evidence tail')
     if not (campaign/'restored.json').exists():failures.append('cleanup not proven')
     if not (campaign/'run-complete.json').exists() or min(status['elapsed'].values())<contract['target']:
         failures.append('fixed-duration exposure incomplete')
     if (campaign/'FAILED.json').exists() or (campaign/'cleanup-failed.json').exists():failures.append('collection/cleanup failed')
-    for p in [campaign/'uplink.log',campaign/'nflog.log',*[campaign/l/'tcpdump.log' for l in LANES]]:
-        text=p.read_text()
-        if '0 packets dropped by kernel' not in text:failures.append('capture drop receipt absent: '+str(p))
+    capture_receipts,receipt_failures=collect_capture_receipts(campaign,LANES);failures+=receipt_failures
 analysis_seconds=time.monotonic()-start
 fixed_scan_seconds=relabel['catalog']['scan_elapsed_seconds']
 variable_seconds=max(0,analysis_seconds-fixed_scan_seconds)
@@ -249,6 +249,7 @@ report=dict(time=datetime.datetime.now(datetime.timezone.utc).isoformat(),tag=ta
     partial_tails=partial,packet_snapshot_details=packet_details,
     wire=wire,failures=failures,pass_=not failures,
     analysis_complete=True,collection_independent=True)
+if tag=='final':report['capture_receipts']=capture_receipts
 dump(out/'summary.json',report);dump(out/'input-manifest.json',manifest)
 md=['# Alloy regression harness — '+tag,'',f'Campaign: `{campaign}`',f'Analysis: {analysis_seconds:.3f}s / 600s budget.',
     f'Exposure: {status["elapsed"]}; fixed target {status["target"]}s.','',
@@ -273,6 +274,10 @@ for lane,r in results.items():
 md+=['','## DSCP cross-check','', '| # | Lane | Classes | Local ICMP/ND | Kernel TCP (parent class) | Unmarked resolver | Unmarked elsewhere | Invalid | NFT matches |', '|---|---|---|---|---|---|---|---|---|']
 for n,(lane,r) in enumerate(results.items(),1):
     md.append(f'| {n} | {lane} | {r["dscp"]["classes"]} | {r["dscp"]["local_kernel_control"]} | {r["dscp"]["kernel_tcp_control_by_parent_class"]} | {r["dscp"]["unmarked_resolver"]} | {r["dscp"]["unmarked_elsewhere"]} | {r["dscp"]["invalid_packets"]} | {r["nft_matches_pcap"]} |')
+if tag=='final':
+    md+=['','## Capture receipts','']
+    for path,receipt in capture_receipts.items():
+        md.append(f'{path}: counters={receipt["counters"]}; error={receipt["error"]}.')
 md+=['',f'Physical uplink: {wire}.',f'Failures: {failures}.',f'Complete NetLog events: { {l:r["netlog_events"] for l,r in results.items()} }.',
      f'Partial live tails retained for later re-read: {len(partial)}. No historical NetLog ring overwrite.',
      '', 'Final exposure and cleanup gates apply only to the final result; interim results retain live-tail qualifications.']

@@ -2,8 +2,16 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //
 // Standalone SDK consumer proving regular in-process OSR frame delivery via
-// AlloyBindBrowserGpuFrames and AlloyGpuBuffer. Compile strictly against an
-// unpacked alloy-*-linux-x64 SDK archive with -ldl.
+// AlloyBindBrowserGpuFrames and AlloyGpuBuffer, and that the browser's own
+// CefRenderHandler paints before binding, after unbinding, and after hide and
+// show. Compile strictly against an unpacked alloy-*-linux-x64 SDK archive with
+// -ldl.
+//
+// --render-node=PATH    DRM render node, default /dev/dri/renderD128
+// --shared-texture      Create the browser with shared textures enabled
+// --wait-for-cpu-only   Unbind only after GPU frames and then the permanent CPU
+//                       mode. Something else must kill the GPU process; each
+//                       mode change and the first GPU frame after it is printed.
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
@@ -50,10 +58,31 @@ constexpr uint8_t kExpectedA = 0xff;
 constexpr char kDataUrl[] =
     "data:text/html,<!doctype html>"
     "<body style='margin:0;overflow:hidden;background:%231080f0'></body>";
+// Painted only after the browser was hidden and shown again.
+constexpr char kSecondColorScript[] =
+    "document.body.style.background='#f08010'";
+
+struct Options {
+  std::string render_node = "/dev/dri/renderD128";
+  bool shared_texture = false;
+  bool wait_for_cpu_only = false;
+};
 
 bool ChannelNear(uint8_t actual, uint8_t expected) {
   const int diff = static_cast<int>(actual) - static_cast<int>(expected);
   return diff >= -8 && diff <= 8;
+}
+
+// `bgra` is one premultiplied BGRA8 pixel.
+bool IsFirstColor(const uint8_t* bgra) {
+  return ChannelNear(bgra[0], kExpectedB) && ChannelNear(bgra[1], kExpectedG) &&
+         ChannelNear(bgra[2], kExpectedR) && ChannelNear(bgra[3], kExpectedA);
+}
+
+// The second color swaps red and blue.
+bool IsSecondColor(const uint8_t* bgra) {
+  return ChannelNear(bgra[0], kExpectedR) && ChannelNear(bgra[1], kExpectedG) &&
+         ChannelNear(bgra[2], kExpectedB) && ChannelNear(bgra[3], kExpectedA);
 }
 
 bool WaitAcquireFence(int fd) {
@@ -302,8 +331,10 @@ bool ImportAndReadGpuCenterPixel(const std::string& render_node,
 
 class FrameSink final : public AlloyOsrFrameHandler {
  public:
-  FrameSink(std::string render_node, alloy_capability_state_t cap_state)
-      : render_node_(std::move(render_node)), cap_state_(cap_state) {}
+  FrameSink(const Options& options, alloy_capability_state_t cap_state)
+      : render_node_(options.render_node),
+        wait_for_cpu_only_(options.wait_for_cpu_only),
+        cap_state_(cap_state) {}
 
   void OnFrame(CefRefPtr<AlloyOsrFrame> frame) override {
     if (!frame || passed_.load()) return;
@@ -332,9 +363,15 @@ class FrameSink final : public AlloyOsrFrameHandler {
           ChannelNear(rgba[1], kExpectedG) &&
           ChannelNear(rgba[2], kExpectedB) &&
           ChannelNear(rgba[3], kExpectedA)) {
-        observed_gpu_.store(true);
-        passed_.store(true);
-        NotifyDone();
+        const bool first = !observed_gpu_.exchange(true);
+        if (!wait_for_cpu_only_) {
+          passed_.store(true);
+          NotifyDone();
+        } else if (first || cpu_frame_since_gpu_) {
+          std::puts("REGULAR_GPU_OSR_GPU_FRAME");
+          std::fflush(stdout);
+        }
+        cpu_frame_since_gpu_ = false;
       }
       return;
     }
@@ -355,18 +392,17 @@ class FrameSink final : public AlloyOsrFrameHandler {
         (static_cast<size_t>(width / 2) * 4);
     if (at + 4 > pixels.size()) return;
     // CPU storage is BGRA8 premultiplied.
-    const uint8_t b = pixels[at + 0];
-    const uint8_t g = pixels[at + 1];
-    const uint8_t r = pixels[at + 2];
-    const uint8_t a = pixels[at + 3];
-    if (ChannelNear(r, kExpectedR) && ChannelNear(g, kExpectedG) &&
-        ChannelNear(b, kExpectedB) && ChannelNear(a, kExpectedA)) {
+    if (IsFirstColor(pixels.data() + at)) {
       if (cap_state_ != ALLOY_CAPABILITY_AVAILABLE &&
           cap_state_ != ALLOY_CAPABILITY_UNAVAILABLE_ENVIRONMENT) {
         Fail("Unexpected capability state for CPU frame delivery");
         return;
       }
-      observed_gpu_.store(false);
+      cpu_frame_since_gpu_ = true;
+      if (wait_for_cpu_only_) {
+        FinishIfCpuOnly();
+        return;
+      }
       passed_.store(true);
       NotifyDone();
     }
@@ -374,9 +410,17 @@ class FrameSink final : public AlloyOsrFrameHandler {
 
   void OnGpuModeChanged(alloy_gpu_frame_mode_t mode,
                         const CefString& reason) override {
-    std::lock_guard lock(mutex_);
-    last_mode_ = mode;
-    last_reason_ = reason.ToString();
+    {
+      std::lock_guard lock(mutex_);
+      last_mode_ = mode;
+      last_reason_ = reason.ToString();
+    }
+    if (wait_for_cpu_only_) {
+      std::printf("REGULAR_GPU_OSR_MODE %d %s\n", static_cast<int>(mode),
+                  reason.ToString().c_str());
+      std::fflush(stdout);
+      FinishIfCpuOnly();
+    }
   }
 
   void OnUnbound(const CefString&) override {
@@ -419,6 +463,15 @@ class FrameSink final : public AlloyOsrFrameHandler {
   }
 
  private:
+  // The mode change and the first CPU frame can arrive in either order.
+  void FinishIfCpuOnly() {
+    if (observed_gpu_.load() && cpu_frame_since_gpu_ &&
+        last_mode() == ALLOY_GPU_FRAME_MODE_CPU_ONLY) {
+      passed_.store(true);
+      NotifyDone();
+    }
+  }
+
   void Fail(const char* message) {
     {
       std::lock_guard lock(mutex_);
@@ -440,7 +493,10 @@ class FrameSink final : public AlloyOsrFrameHandler {
   }
 
   const std::string render_node_;
+  const bool wait_for_cpu_only_;
   const alloy_capability_state_t cap_state_;
+  // Used only on the binding's callback sequence.
+  bool cpu_frame_since_gpu_ = false;
   std::atomic<bool> passed_{false};
   std::atomic<bool> failed_{false};
   std::atomic<bool> observed_gpu_{false};
@@ -454,14 +510,23 @@ class FrameSink final : public AlloyOsrFrameHandler {
   IMPLEMENT_REFCOUNTING(FrameSink);
 };
 
+// What the browser's own render handler is waiting for.
+enum class Step {
+  kFirstPaint,   // before binding
+  kBound,        // frames belong to the binding
+  kUnbound,      // a fresh picture without any page change
+  kShownAgain,   // a page change after hide and show
+  kFinished,
+};
+
 class DemoClient final : public CefClient,
                          public CefRenderHandler,
                          public CefLifeSpanHandler {
  public:
-  DemoClient(std::string render_node,
+  DemoClient(const Options& options,
              CefRefPtr<FrameSink> sink,
              base::OnceClosure on_closed)
-      : render_node_(std::move(render_node)),
+      : render_node_(options.render_node),
         sink_(std::move(sink)),
         on_closed_(std::move(on_closed)) {}
 
@@ -473,21 +538,32 @@ class DemoClient final : public CefClient,
   }
 
   void OnPaint(CefRefPtr<CefBrowser>,
-               PaintElementType,
+               PaintElementType type,
                const RectList&,
-               const void*,
-               int,
-               int) override {}
+               const void* buffer,
+               int width,
+               int height) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (type != PET_VIEW || !buffer || width <= 0 || height <= 0) return;
+    const auto* center = static_cast<const uint8_t*>(buffer) +
+                         (static_cast<size_t>(height / 2) * width + width / 2) * 4;
+    OnOwnPaint(IsFirstColor(center), IsSecondColor(center));
+  }
+
+  // Shared textures arrive here while GPU compositing works. Their pixels are
+  // not read back: the binding already proves the import path.
+  void OnAcceleratedPaint(CefRefPtr<CefBrowser>,
+                          PaintElementType type,
+                          const RectList&,
+                          const CefAcceleratedPaintInfo& info) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (type != PET_VIEW || info.plane_count <= 0) return;
+    OnOwnPaint(true, true);
+  }
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
     browser_ = browser;
-    binding_ = AlloyBindBrowserGpuFrames(browser, sink_, render_node_, 4,
-                                         4u * 1024u * 1024u);
-    if (!binding_) {
-      std::fputs("AlloyBindBrowserGpuFrames returned NULL\n", stderr);
-      browser->GetHost()->CloseBrowser(true);
-    }
   }
 
   void OnBeforeClose(CefRefPtr<CefBrowser>) override {
@@ -497,25 +573,73 @@ class DemoClient final : public CefClient,
     if (on_closed_) std::move(on_closed_).Run();
   }
 
+  // The binding delivered what the sink waited for, or the sink failed.
+  void Unbind() {
+    CEF_REQUIRE_UI_THREAD();
+    if (step_ != Step::kBound || !binding_) return;
+    if (sink_->failed()) {
+      Close();
+      return;
+    }
+    // The binding takes every paint until it is gone.
+    step_ = Step::kUnbound;
+    binding_->Unbind();
+  }
+
   void Close() {
     CEF_REQUIRE_UI_THREAD();
     if (binding_) binding_->Unbind();
     if (browser_) browser_->GetHost()->CloseBrowser(true);
   }
 
+  Step step() const { return step_; }
+
  private:
+  void OnOwnPaint(bool first_color, bool second_color) {
+    if (step_ == Step::kFirstPaint && first_color) {
+      step_ = Step::kBound;
+      CefPostTask(TID_UI, base::BindOnce(&DemoClient::Bind, this));
+    } else if (step_ == Step::kUnbound && first_color) {
+      step_ = Step::kShownAgain;
+      CefPostTask(TID_UI, base::BindOnce(&DemoClient::HideAndShow, this));
+    } else if (step_ == Step::kShownAgain && second_color) {
+      step_ = Step::kFinished;
+      CefPostTask(TID_UI, base::BindOnce(&DemoClient::Close, this));
+    }
+  }
+
+  void Bind() {
+    CEF_REQUIRE_UI_THREAD();
+    if (!browser_) return;
+    binding_ = AlloyBindBrowserGpuFrames(browser_, sink_, render_node_, 4,
+                                         4u * 1024u * 1024u);
+    if (!binding_) {
+      std::fputs("AlloyBindBrowserGpuFrames returned NULL\n", stderr);
+      Close();
+    }
+  }
+
+  void HideAndShow() {
+    CEF_REQUIRE_UI_THREAD();
+    if (!browser_) return;
+    browser_->GetHost()->WasHidden(true);
+    browser_->GetHost()->WasHidden(false);
+    auto frame = browser_->GetMainFrame();
+    frame->ExecuteJavaScript(kSecondColorScript, frame->GetURL(), 0);
+  }
+
   const std::string render_node_;
   CefRefPtr<FrameSink> sink_;
   CefRefPtr<CefBrowser> browser_;
   CefRefPtr<AlloyOsrFrameBinding> binding_;
   base::OnceClosure on_closed_;
+  Step step_ = Step::kFirstPaint;
   IMPLEMENT_REFCOUNTING(DemoClient);
 };
 
 class DemoApp final : public CefApp, public CefBrowserProcessHandler {
  public:
-  explicit DemoApp(std::string render_node)
-      : render_node_(std::move(render_node)) {}
+  explicit DemoApp(Options options) : options_(std::move(options)) {}
 
   CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override {
     return this;
@@ -537,18 +661,20 @@ class DemoApp final : public CefApp, public CefBrowserProcessHandler {
       return;
     }
 
-    sink_ = new FrameSink(render_node_, cap_state_);
+    sink_ = new FrameSink(options_, cap_state_);
     sink_->SetUnboundCallback(base::BindOnce(&DemoApp::OnBindingUnbound, this));
     client_ = new DemoClient(
-        render_node_, sink_,
-        base::BindOnce(&DemoApp::OnBrowserClosed, this));
-    sink_->SetDoneCallback(base::BindOnce(&DemoClient::Close, client_));
+        options_, sink_, base::BindOnce(&DemoApp::OnBrowserClosed, this));
+    sink_->SetDoneCallback(base::BindOnce(&DemoClient::Unbind, client_));
+    const int64_t give_up_ms = options_.wait_for_cpu_only ? 120000 : 30000;
     CefPostDelayedTask(TID_UI, base::BindOnce(&DemoClient::Close, client_),
-                       15000);
-    CefPostDelayedTask(TID_UI, base::BindOnce(&CefQuitMessageLoop), 20000);
+                       give_up_ms);
+    CefPostDelayedTask(TID_UI, base::BindOnce(&CefQuitMessageLoop),
+                       give_up_ms + 5000);
 
     CefWindowInfo info;
     info.SetAsWindowless(0);
+    info.shared_texture_enabled = options_.shared_texture;
     CefBrowserSettings settings;
     settings.windowless_frame_rate = 30;
     CefBrowserHost::CreateBrowser(info, client_, kDataUrl, settings, nullptr,
@@ -574,10 +700,12 @@ class DemoApp final : public CefApp, public CefBrowserProcessHandler {
   }
 
   int ExitCode() const {
-    if (!sink_ || sink_->failed() || !sink_->passed() || !sink_->unbound()) {
-      std::fprintf(stderr, "REGULAR_GPU_OSR_FAIL error=%s unbound=%d\n",
+    const int step = client_ ? static_cast<int>(client_->step()) : -1;
+    if (!sink_ || sink_->failed() || !sink_->passed() || !sink_->unbound() ||
+        step != static_cast<int>(Step::kFinished)) {
+      std::fprintf(stderr, "REGULAR_GPU_OSR_FAIL error=%s unbound=%d step=%d\n",
                    sink_ ? sink_->error().c_str() : "no-sink",
-                   sink_ ? sink_->unbound() : 0);
+                   sink_ ? sink_->unbound() : 0, step);
       return 1;
     }
     if (cap_state_ == ALLOY_CAPABILITY_AVAILABLE && !sink_->observed_gpu() &&
@@ -586,8 +714,11 @@ class DemoApp final : public CefApp, public CefBrowserProcessHandler {
                  stderr);
       return 1;
     }
-    std::printf("REGULAR_GPU_OSR_PASS mode=%s cap_state=%d reason=%s hash=%s\n",
-                sink_->observed_gpu() ? "gpu" : "cpu_only",
+    std::printf("REGULAR_GPU_OSR_PASS mode=%s own_paints=restored cap_state=%d "
+                "reason=%s hash=%s\n",
+                options_.wait_for_cpu_only ? "gpu_then_cpu_only"
+                : sink_->observed_gpu()    ? "gpu"
+                                           : "cpu_only",
                 static_cast<int>(cap_state_),
                 cap_reason_.empty() ? "ok" : cap_reason_.c_str(),
                 cef_api_hash(CEF_API_VERSION, 0));
@@ -595,7 +726,7 @@ class DemoApp final : public CefApp, public CefBrowserProcessHandler {
   }
 
  private:
-  const std::string render_node_;
+  const Options options_;
   alloy_capability_state_t cap_state_ = ALLOY_CAPABILITY_UNAVAILABLE_ENVIRONMENT;
   std::string cap_reason_;
   CefRefPtr<FrameSink> sink_;
@@ -618,13 +749,15 @@ int main(int argc, char** argv) {
   const int child = CefExecuteProcess(args, nullptr, nullptr);
   if (child >= 0) return child;
 
-  std::string render_node = "/dev/dri/renderD128";
+  Options options;
   for (int i = 1; i < argc; ++i) {
     const std::string arg(argv[i]);
     constexpr char kPrefix[] = "--render-node=";
     if (arg.starts_with(kPrefix)) {
-      render_node = arg.substr(sizeof(kPrefix) - 1);
+      options.render_node = arg.substr(sizeof(kPrefix) - 1);
     }
+    options.shared_texture |= arg == "--shared-texture";
+    options.wait_for_cpu_only |= arg == "--wait-for-cpu-only";
   }
 
   const char* tmp_base = std::getenv("TMPDIR");
@@ -643,7 +776,7 @@ int main(int argc, char** argv) {
   CefString(&settings.root_cache_path) = dir;
   CefString(&settings.cache_path) = dir;
 
-  CefRefPtr<DemoApp> app = new DemoApp(render_node);
+  CefRefPtr<DemoApp> app = new DemoApp(options);
   if (!CefInitialize(args, settings, app, nullptr)) {
     std::filesystem::remove_all(dir);
     return 1;

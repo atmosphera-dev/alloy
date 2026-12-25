@@ -7,7 +7,10 @@
 #include "content/browser/file_system_access/fixed_file_system_access_permission_grant.h"
 #include "cef/libcef/browser/osr/alloy_guest_drag_sequence.h"
 #include <fcntl.h>
+#include <algorithm>
 #include <atomic>
+#include <map>
+#include <thread>
 #include <linux/magic.h>
 #include <sys/vfs.h>
 #include <unistd.h>
@@ -15,12 +18,20 @@
 #include "base/files/scoped_file.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/task/thread_pool.h"
+#include "base/task/bind_post_task.h"
+#include "base/task/single_thread_task_runner.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/json/json_writer.h"
+#include "base/json/json_reader.h"
+#include "base/run_loop.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/test/test_future.h"
 #include "base/unguessable_token.h"
+#include "brave/alloy/guest/integration/integration_client.h"
+#include "brave/alloy/guest/integration/native_requests.h"
+#include "brave/alloy/guest/session/view_referee.h"
+#include "brave/alloy/site_records/request_context_policy.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
 #include "components/file_access/scoped_file_access.h"
 #include "components/file_access/scoped_file_access_delegate.h"
@@ -41,6 +52,7 @@
 #include "third_party/blink/public/mojom/file_system_access/file_system_access_data_transfer_token.mojom.h"
 #include "content/public/test/web_contents_tester.h"
 #include "storage/browser/file_system/file_system_context.h"
+#include "storage/browser/file_system/external_mount_points.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace alloy::guest::integration {
@@ -51,6 +63,23 @@ Metadata Entry() {
   return {base::UnguessableToken::Create().ToString(), base::UnguessableToken::Create().ToString(),
           "selected.txt", "text/plain", 6, 1234, false, true, true};
 }
+Cap::Result EntriesResult(const std::vector<Metadata>& selected) {
+  base::ListValue entries;
+  for (const auto& meta : selected) {
+    base::DictValue entry;
+    entry.Set("capability", meta.capability); entry.Set("identity", meta.identity);
+    entry.Set("name", meta.name); entry.Set("mime", meta.mime);
+    entry.Set("size", std::to_string(meta.size)); entry.Set("modified-ms", std::to_string(meta.modified_ms));
+    entry.Set("directory", meta.directory); entry.Set("readable", meta.readable); entry.Set("writable", meta.writable);
+    base::ListValue ancestors;
+    for (const auto& ancestor : meta.ancestors) ancestors.Append(ancestor);
+    entry.Set("ancestors", std::move(ancestors)); entries.Append(std::move(entry));
+  }
+  base::DictValue body; body.Set("entries", std::move(entries));
+  content::AlloyGuestIntegrationData result; result.details.Set("status", "ok");
+  std::string bytes; EXPECT_TRUE(base::JSONWriter::Write(body, &bytes)); result.bytes.push_back(bytes);
+  return result;
+}
 class FileProvider final : public content::AlloyGuestIntegration {
  public:
   std::vector<Metadata> selected;
@@ -58,22 +87,19 @@ class FileProvider final : public content::AlloyGuestIntegration {
   bool live = true;
   std::vector<base::OnceClosure> retired;
   std::vector<std::string> releases;
+  base::RepeatingClosure on_release;
+  bool defer_entries = false;
+  Reply pending_entries;
+  void CompleteEntries() { std::move(pending_entries).Run(EntriesResult(selected)); }
   void Request(content::RenderFrameHost*, Operation operation,
     content::AlloyGuestIntegrationData data, Reply reply) override {
-    if (operation == Operation::kSelectFiles) {
-      base::ListValue entries;
-      for (const auto& meta : selected) {
-        base::DictValue entry;
-        entry.Set("capability", meta.capability); entry.Set("identity", meta.identity);
-        entry.Set("name", meta.name); entry.Set("mime", meta.mime);
-        entry.Set("size", std::to_string(meta.size)); entry.Set("modified-ms", std::to_string(meta.modified_ms));
-        entry.Set("directory", false); entry.Set("readable", true); entry.Set("writable", false);
-        entry.Set("ancestors", base::ListValue()); entries.Append(std::move(entry));
-      }
-      base::DictValue body; body.Set("entries", std::move(entries));
-      content::AlloyGuestIntegrationData result; result.details.Set("status", "ok");
-      std::string bytes; EXPECT_TRUE(base::JSONWriter::Write(body, &bytes)); result.bytes.push_back(bytes);
-      std::move(reply).Run(std::move(result)); return;
+    const auto* requested = data.details.FindString("operation");
+    if (operation == Operation::kSelectFiles || (requested && (*requested == "entries" ||
+        *requested == "child-entry" || *requested == "child-file" ||
+        *requested == "child-directory" || *requested == "open-write"))) {
+      if (defer_entries) pending_entries = std::move(reply);
+      else std::move(reply).Run(EntriesResult(selected));
+      return;
     }
     EXPECT_EQ(operation, Operation::kFileRead);
     EXPECT_TRUE(data.admitted && data.admitted.Run());
@@ -99,13 +125,649 @@ class FileProvider final : public content::AlloyGuestIntegration {
       base::OnceClosure callback) override {
     retired.push_back(std::move(callback)); return CaptureAdmission(original, true);
   }
-  void RetireFile(const std::string& capability) override { releases.push_back(capability); }
+  void RetireFile(const std::string& capability) override {
+    releases.push_back(capability);
+    if (on_release) on_release.Run();
+  }
   void Revoke() {
     live = false; auto callbacks = std::move(retired);
     for (auto& callback : callbacks) std::move(callback).Run();
   }
 };
 class GuestNativeFilesTest : public ChromeRenderViewHostTestHarness {};
+
+// Real app objects: MakeClient alone issues their wire tokens. Destruction must
+// happen on the same serialized callback sequence that read their metadata.
+class JoinedFile final : public AlloyGuestFile {
+ public:
+  using OperationCallback = base::RepeatingCallback<void(CefRefPtr<AlloyGuestFileOperation>)>;
+  JoinedFile(Metadata metadata, OperationCallback operation,
+      base::RepeatingCallback<void(std::string, bool)> destroyed)
+      : metadata_(std::move(metadata)), operation_(std::move(operation)),
+        destroyed_(std::move(destroyed)) {}
+  CefString GetIdentifier() override {
+    callback_thread_ = std::this_thread::get_id();
+    return metadata_.identity;
+  }
+  void GetAncestorIdentifiers(std::vector<CefString>& output) override {
+    for (const auto& ancestor : metadata_.ancestors) output.emplace_back(ancestor);
+  }
+  CefString GetName() override { return metadata_.name; }
+  bool IsDirectory() override { return metadata_.directory; }
+  bool CanRead() override { return metadata_.readable; }
+  bool CanWrite() override { return metadata_.writable; }
+  uint64_t GetSize() override { return metadata_.size; }
+  int64_t GetModifiedTimeMs() override { return metadata_.modified_ms; }
+  CefString GetMimeType() override { return metadata_.mime; }
+  void OnOperation(CefRefPtr<AlloyGuestFileOperation> operation) override {
+    EXPECT_EQ(callback_thread_, std::this_thread::get_id());
+    operation_.Run(std::move(operation));
+  }
+ private:
+  ~JoinedFile() override {
+    destroyed_.Run(metadata_.name, callback_thread_ == std::this_thread::get_id());
+  }
+  const Metadata metadata_;
+  const OperationCallback operation_;
+  const base::RepeatingCallback<void(std::string, bool)> destroyed_;
+  std::thread::id callback_thread_;
+  IMPLEMENT_REFCOUNTING(JoinedFile);
+};
+
+class JoinedFileHandler final : public AlloyGuestIntegrationHandler {
+ public:
+  JoinedFileHandler(base::RepeatingCallback<void(CefRefPtr<AlloyGuestFileSelection>)> selection,
+      base::RepeatingCallback<void(std::string)> ended, base::RepeatingClosure barrier)
+      : selection_(std::move(selection)), ended_(std::move(ended)), barrier_(std::move(barrier)) {}
+  void OnFileSelection(CefRefPtr<AlloyGuestFileSelection> request) override {
+    selection_.Run(std::move(request));
+  }
+  void OnRequestEnded(uint64_t, const CefString& reason) override { ended_.Run(reason.ToString()); }
+  void OnFullscreenChanged(uint64_t, uint64_t, bool) override { barrier_.Run(); }
+  void OnDownloadProgress(const CefString&, const CefString&, int64_t, int64_t) override {}
+  void OnClipboardRequest(CefRefPtr<AlloyGuestClipboardRequest>) override { ADD_FAILURE(); }
+  void OnMenuRequest(CefRefPtr<AlloyGuestMenuRequest>) override { ADD_FAILURE(); }
+  void OnDragRequest(CefRefPtr<AlloyGuestDragRequest>) override { ADD_FAILURE(); }
+  void OnFullscreenRequest(CefRefPtr<AlloyGuestFullscreenRequest>) override { ADD_FAILURE(); }
+  void OnDragOperationChanged(int, uint64_t) override {}
+  void OnUnavailable() override { ADD_FAILURE() << "Joined file transport unavailable"; }
+  void OnClosed() override {}
+ private:
+  const base::RepeatingCallback<void(CefRefPtr<AlloyGuestFileSelection>)> selection_;
+  const base::RepeatingCallback<void(std::string)> ended_;
+  const base::RepeatingClosure barrier_;
+  IMPLEMENT_REFCOUNTING(JoinedFileHandler);
+};
+
+class GuestJoinedFilesTest : public ChromeRenderViewHostTestHarness {
+ protected:
+  void SetUp() override {
+    ChromeRenderViewHostTestHarness::SetUp();
+    site_records::RequestContextPolicy::AttachMemory(*profile());
+    content::WebContentsTester::For(web_contents())->NavigateAndCommit(GURL("https://files.test/"));
+    ui_ = base::SingleThreadTaskRunner::GetCurrentDefault();
+    requests_ = std::make_unique<NativeRequests>(owner_,
+        [this](Owner owner, std::string operation, std::string payload) {
+          RecordNativeEvent(owner, std::move(operation), std::move(payload));
+        }, [](Owner) { return true; }, [] { return 42u; }, [] { return 5u; },
+        NativeRequests::UiDispatch(), std::make_shared<ViewReferee>(owner_.view));
+    requests_->Bind(web_contents());
+    ExtensionEndpoint endpoint;
+    endpoint.attach = [this](Feature, std::shared_ptr<ExtensionSink> sink) {
+      sink_ = std::move(sink); sink_->OwnerChanged(owner_); return true;
+    };
+    endpoint.call = [this](Feature, std::string operation, std::string payload, ExtensionCompletion reply) {
+      return QueueCall(owner_, std::move(operation), std::move(payload), std::move(reply));
+    };
+    endpoint.owned_call = [this](Feature, Owner owner, std::string operation,
+        std::string payload, ExtensionCompletion reply) {
+      return QueueCall(owner, std::move(operation), std::move(payload), std::move(reply));
+    };
+    endpoint.interact = [this](Feature, Owner owner, std::string operation, stream::InteractionData action) {
+      action.id = ++next_action_;
+      const auto id = action.id;
+      std::string payload;
+      if (!stream::PackInteraction(action, &payload) || !QueueCall(owner, std::move(operation),
+          std::move(payload), [](ProviderResult result, uint64_t, std::string) {
+            EXPECT_EQ(ProviderResult::kOk, result);
+          })) return uint64_t{0};
+      return id;
+    };
+    client_ = MakeClient(std::move(endpoint));
+    handler_ = new JoinedFileHandler(
+        base::BindPostTask(ui_, selections_.GetRepeatingCallback()),
+        base::BindPostTask(ui_, base::BindRepeating(&GuestJoinedFilesTest::RecordAppEnding,
+            base::Unretained(this))),
+        base::BindPostTask(ui_, barrier_.GetRepeatingCallback()));
+    ASSERT_TRUE(client_->Start(handler_));
+    ASSERT_TRUE(started_.Wait());
+  }
+  void TearDown() override {
+    // All tested outcomes are asserted before this terminal cleanup. Pump UI
+    // before Wait, since client uploads may have queued native calls there.
+    requests_->Close();
+    sink_->Retire();
+    base::RunLoop().RunUntilIdle();
+    sink_->Wait();
+    base::RunLoop().RunUntilIdle();
+    client_ = nullptr; handler_ = nullptr; sink_.reset(); requests_.reset();
+    ChromeRenderViewHostTestHarness::TearDown();
+  }
+  bool QueueCall(Owner owner, std::string operation, std::string payload, ExtensionCompletion reply) {
+    return ui_->PostTask(FROM_HERE, base::BindOnce(&GuestJoinedFilesTest::DispatchCall,
+        base::Unretained(this), owner, std::move(operation), std::move(payload), std::move(reply)));
+  }
+  void DispatchCall(Owner owner, std::string operation, std::string payload, ExtensionCompletion reply) {
+    const bool start = operation == "start";
+    requests_->Call(owner, operation, payload,
+        [this, start, reply = std::move(reply)](ProviderResult result, std::string response) mutable {
+          reply(result, 42, std::move(response));
+          if (start) { EXPECT_EQ(ProviderResult::kOk, result); started_.SetValue(); }
+        });
+  }
+  void RecordNativeEvent(Owner owner, std::string operation, std::string payload) {
+    if (operation == stream::kInteractionOperation) {
+      // Session::Client routes shared action receipts before feature sinks.
+      // The integration client accepts requests/notifications, not receipts.
+      stream::InteractionData receipt;
+      ASSERT_TRUE(stream::UnpackInteraction(payload, &receipt));
+      EXPECT_NE(0u, receipt.id);
+      EXPECT_EQ("accepted", receipt.outcome);
+      return;
+    }
+    bool completed = false;
+    if (operation == "request-ended") {
+      std::vector<std::string> fields;
+      ASSERT_TRUE(UnpackFields(payload, 2, &fields));
+      native_endings_.push_back(fields[1]);
+      completed = fields[1] == "completed";
+    } else if (operation == "file-retired") {
+      auto details = base::JSONReader::ReadDict(payload, base::JSON_PARSE_RFC);
+      ASSERT_TRUE(details);
+      const auto* token = details->FindString("capability");
+      ASSERT_TRUE(token);
+      ++releases_[*token];
+    }
+    sink_->Event(owner, std::move(operation), std::move(payload));
+    // NativeRequests has validated and emitted completed, but its real native
+    // reply wrapper has not run yet. Exercise that precise admission boundary.
+    if (completed && after_completed_) std::move(after_completed_).Run();
+  }
+  void RecordAppEnding(std::string reason) { app_endings_.push_back(std::move(reason)); }
+  void RecordDestruction(std::string name, bool callback_sequence) {
+    EXPECT_TRUE(callback_sequence) << name;
+    ++destroyed_[name];
+  }
+  void FlushClient() {
+    // A FIFO callback barrier only. File issuance, completion and retirement
+    // above are all actual NativeRequests events, never synthesized here.
+    sink_->Event(owner_, "fullscreen-changed", R"({"generation":"5","fullscreen":false})");
+    ASSERT_TRUE(barrier_.WaitAndClear());
+    EXPECT_EQ(native_endings_, app_endings_);
+  }
+  CefRefPtr<AlloyGuestFile> AppFile(Metadata metadata) {
+    return new JoinedFile(std::move(metadata), base::BindPostTask(ui_, operations_.GetRepeatingCallback()),
+        base::BindPostTask(ui_, base::BindRepeating(&GuestJoinedFilesTest::RecordDestruction,
+            base::Unretained(this))));
+  }
+  std::optional<Cap::Entries> Select(const std::vector<Metadata>& entries) {
+    base::test::TestFuture<std::optional<Cap::Entries>> selected;
+    base::DictValue details; details.Set("mode", "open-multiple");
+    Cap::Select(web_contents()->GetPrimaryMainFrame(), std::move(details), selected.GetCallback());
+    if (!selections_.Wait()) return std::nullopt;
+    auto request = selections_.Take();
+    std::vector<CefRefPtr<AlloyGuestFile>> files;
+    for (const auto& entry : entries) files.push_back(AppFile(entry));
+    EXPECT_TRUE(request->Complete(files, "joined-files", 7));
+    files.clear(); request = nullptr;
+    return selected.Take();
+  }
+  scoped_refptr<Cap> Root() {
+    auto metadata = Entry(); metadata.name = "root"; metadata.directory = true; metadata.size = 0;
+    auto selected = Select({metadata});
+    if (!selected || selected->size() != 1) return nullptr;
+    return selected->front();
+  }
+  Cap::Result Reply(scoped_refptr<Cap> parent, std::string operation,
+      const std::vector<Metadata>& entries, base::RepeatingCallback<bool()> extra = {}) {
+    base::test::TestFuture<Cap::Result> result;
+    parent->Call(operation, {}, {}, result.GetCallback(), std::move(extra));
+    if (!operations_.Wait()) return std::nullopt;
+    auto request = operations_.Take();
+    EXPECT_EQ(operation, request->GetKind().ToString());
+    std::vector<CefRefPtr<AlloyGuestFile>> files;
+    for (const auto& entry : entries) files.push_back(AppFile(entry));
+    EXPECT_TRUE(request->CompleteEntries(files));
+    files.clear(); request = nullptr;
+    return result.Take();
+  }
+  std::vector<std::string> Tokens(const Cap::Result& result) {
+    std::vector<std::string> tokens;
+    auto body = Cap::Body(result);
+    if (!body) return tokens;
+    const auto* entries = body->FindList("entries");
+    if (!entries) return tokens;
+    for (const auto& entry : *entries) {
+      const auto* token = entry.GetDict().FindString("capability");
+      if (token) tokens.push_back(*token);
+    }
+    return tokens;
+  }
+  void ExpectReleased(const std::vector<std::string>& tokens) {
+    for (const auto& token : tokens) EXPECT_EQ(1u, releases_[token]) << token;
+  }
+  void ReleaseRoot(scoped_refptr<Cap>& root) {
+    const auto token = root->metadata().capability;
+    root.reset(); FlushClient(); ExpectReleased({token});
+    EXPECT_EQ(1u, destroyed_["root"]);
+  }
+  Owner owner_{1, 1, 1, 1};
+  scoped_refptr<base::SingleThreadTaskRunner> ui_;
+  std::unique_ptr<NativeRequests> requests_;
+  std::shared_ptr<ExtensionSink> sink_;
+  CefRefPtr<AlloyGuestIntegration> client_;
+  CefRefPtr<JoinedFileHandler> handler_;
+  base::test::TestFuture<void> started_, barrier_;
+  base::test::TestFuture<CefRefPtr<AlloyGuestFileSelection>> selections_;
+  base::test::TestFuture<CefRefPtr<AlloyGuestFileOperation>> operations_;
+  std::atomic<uint64_t> next_action_{0};
+  std::map<std::string, unsigned> releases_, destroyed_;
+  std::vector<std::string> native_endings_, app_endings_;
+  base::OnceClosure after_completed_;
+};
+
+TEST_F(GuestJoinedFilesTest, RetainedRejectedReplyReleasesIssuedObjectsIncludingTail) {
+  auto root = Root(); ASSERT_TRUE(root);
+  const auto document = root->original()->GetWeakDocumentPtr();
+  auto first = Entry(), conflict = Entry(), tail = Entry();
+  first.name = "first"; conflict.name = "conflict"; tail.name = "tail";
+  conflict.identity = root->metadata().identity;
+  conflict.directory = true; conflict.size = 0;
+  conflict.ancestors = {base::UnguessableToken::Create().ToString()};
+  auto result = Reply(root, "entries", {first, conflict, tail});
+  ASSERT_TRUE(result);
+  const auto tokens = Tokens(result); ASSERT_EQ(3u, tokens.size());
+  FlushClient(); EXPECT_TRUE(destroyed_.empty());
+  EXPECT_FALSE(root->Children(result));
+  FlushClient();
+  EXPECT_TRUE(result);  // Failure drains custody even with this response alive.
+  ExpectReleased(tokens);
+  EXPECT_EQ(1u, destroyed_["first"]); EXPECT_EQ(1u, destroyed_["conflict"]);
+  EXPECT_EQ(1u, destroyed_["tail"]); EXPECT_EQ(0u, destroyed_["root"]);
+  EXPECT_TRUE(document.AsRenderFrameHostIfValid()); EXPECT_TRUE(root->Admitted());
+  EXPECT_EQ((std::vector<std::string>{"completed", "completed"}), app_endings_);
+  result.reset(); FlushClient(); ExpectReleased(tokens);
+  EXPECT_EQ(3u, releases_.size());
+  ReleaseRoot(root);
+}
+
+TEST_F(GuestJoinedFilesTest, DroppingUndecodedResponseReleasesWholeBatch) {
+  auto root = Root(); ASSERT_TRUE(root);
+  const auto document = root->original()->GetWeakDocumentPtr();
+  auto first = Entry(), second = Entry(); first.name = "first"; second.name = "second";
+  auto result = Reply(root, "entries", {first, second});
+  ASSERT_TRUE(result);
+  const auto tokens = Tokens(result); ASSERT_EQ(2u, tokens.size());
+  FlushClient(); EXPECT_TRUE(destroyed_.empty()); EXPECT_TRUE(releases_.empty());
+  result.reset();  // Deliberately never call Children or DecodeEntries.
+  FlushClient(); ExpectReleased(tokens);
+  EXPECT_EQ(1u, destroyed_["first"]); EXPECT_EQ(1u, destroyed_["second"]);
+  EXPECT_EQ(0u, destroyed_["root"]);
+  EXPECT_TRUE(document.AsRenderFrameHostIfValid()); EXPECT_TRUE(root->Admitted());
+  ReleaseRoot(root);
+}
+
+TEST_F(GuestJoinedFilesTest, WrapperReleasesCompletedReplyAfterOperationAdmissionEnds) {
+  auto root = Root(); ASSERT_TRUE(root);
+  bool admitted = true;
+  auto first = Entry(), tail = Entry(); first.name = "first"; tail.name = "tail";
+  after_completed_ = base::BindOnce([](bool* admitted) { *admitted = false; }, &admitted);
+  auto result = Reply(root, "entries", {first, tail},
+      base::BindRepeating([](bool* admitted) { return *admitted; }, &admitted));
+  EXPECT_FALSE(result); FlushClient();
+  EXPECT_EQ(1u, destroyed_["first"]); EXPECT_EQ(1u, destroyed_["tail"]);
+  EXPECT_EQ(2u, releases_.size());
+  for (const auto& [token, count] : releases_) EXPECT_EQ(1u, count);
+  EXPECT_EQ((std::vector<std::string>{"completed", "completed"}), app_endings_);
+  EXPECT_TRUE(root->Admitted()); EXPECT_EQ(0u, destroyed_["root"]);
+  ReleaseRoot(root);
+}
+
+TEST_F(GuestJoinedFilesTest, NavigationBetweenCompletedAndWrapperCannotAuthorizeReplacement) {
+  auto root = Root(); ASSERT_TRUE(root);
+  const auto document = root->original()->GetWeakDocumentPtr();
+  auto first = Entry(), tail = Entry(); first.name = "first"; tail.name = "tail";
+  after_completed_ = base::BindOnce([](content::WebContents* contents) {
+    content::WebContentsTester::For(contents)->NavigateAndCommit(GURL("https://replacement.test/"));
+  }, web_contents());
+  auto result = Reply(root, "entries", {first, tail});
+  EXPECT_FALSE(result); FlushClient();
+  EXPECT_FALSE(root->Admitted());
+  EXPECT_NE(document.AsRenderFrameHostIfValid(), web_contents()->GetPrimaryMainFrame());
+  EXPECT_EQ(1u, destroyed_["first"]); EXPECT_EQ(1u, destroyed_["tail"]);
+  EXPECT_EQ(1u, destroyed_["root"]); EXPECT_EQ(3u, releases_.size());
+  ++owner_.document; requests_->SetOwner(owner_); sink_->OwnerChanged(owner_);
+  base::test::TestFuture<Cap::Result> denied;
+  root->Call("entries", {}, {}, denied.GetCallback());
+  EXPECT_FALSE(denied.Take());
+  auto fresh = Entry(); fresh.name = "replacement";
+  auto selected = Select({fresh}); ASSERT_TRUE(selected); ASSERT_EQ(1u, selected->size());
+  EXPECT_TRUE(selected->front()->Admitted());
+  EXPECT_EQ(web_contents()->GetPrimaryMainFrame(), selected->front()->original());
+  root.reset(); FlushClient();
+  for (const auto& [token, count] : releases_) EXPECT_EQ(1u, count);
+  EXPECT_EQ(0u, destroyed_["replacement"]);
+  const auto fresh_token = selected->front()->metadata().capability;
+  selected.reset(); FlushClient(); ExpectReleased({fresh_token});
+  EXPECT_EQ(1u, destroyed_["replacement"]);
+}
+
+TEST_F(GuestJoinedFilesTest, AcceptedMultiSelectRetiresExactlyOnceOnActualNavigation) {
+  auto first = Entry(), second = Entry(); first.name = "first"; second.name = "second";
+  auto selected = Select({first, second});
+  ASSERT_TRUE(selected); ASSERT_EQ(2u, selected->size());
+  std::vector<std::string> tokens;
+  for (const auto& cap : *selected) tokens.push_back(cap->metadata().capability);
+  FlushClient(); EXPECT_TRUE(destroyed_.empty()); EXPECT_TRUE(releases_.empty());
+  content::WebContentsTester::For(web_contents())->NavigateAndCommit(GURL("https://replacement.test/"));
+  FlushClient(); ExpectReleased(tokens);
+  for (const auto& cap : *selected) EXPECT_FALSE(cap->Admitted());
+  EXPECT_EQ(1u, destroyed_["first"]); EXPECT_EQ(1u, destroyed_["second"]);
+  selected.reset(); FlushClient(); ExpectReleased(tokens);
+}
+
+TEST_F(GuestJoinedFilesTest, ChildEntryAndOpenWriteKeepOnlyTheirNativeOwnership) {
+  auto root = Root(); ASSERT_TRUE(root);
+  const auto document = root->original()->GetWeakDocumentPtr();
+  auto child = Entry(); child.name = "child"; child.ancestors = {root->metadata().identity};
+  auto child_result = Reply(root, "child-entry", {child});
+  ASSERT_TRUE(child_result);
+  auto children = root->Children(child_result); ASSERT_TRUE(children); ASSERT_EQ(1u, children->size());
+  const auto child_token = children->front()->metadata().capability;
+  child_result.reset(); FlushClient(); EXPECT_TRUE(destroyed_.empty());
+  auto transaction = Entry(); transaction.name = "transaction";
+  auto write_result = Reply(children->front(), "open-write", {transaction});
+  ASSERT_TRUE(write_result);
+  auto writers = children->front()->Children(write_result); ASSERT_TRUE(writers); ASSERT_EQ(1u, writers->size());
+  const auto writer_token = writers->front()->metadata().capability;
+  write_result.reset(); FlushClient(); EXPECT_TRUE(destroyed_.empty()); EXPECT_TRUE(releases_.empty());
+  writers.reset(); FlushClient(); ExpectReleased({writer_token});
+  EXPECT_EQ(1u, destroyed_["transaction"]); EXPECT_EQ(0u, destroyed_["child"]);
+  children.reset(); FlushClient(); ExpectReleased({child_token, writer_token});
+  EXPECT_EQ(1u, destroyed_["child"]); EXPECT_EQ(0u, destroyed_["root"]);
+  EXPECT_TRUE(document.AsRenderFrameHostIfValid()); EXPECT_TRUE(root->Admitted());
+  EXPECT_EQ((std::vector<std::string>{"completed", "completed", "completed"}), app_endings_);
+  ReleaseRoot(root);
+}
+
+struct PickerRegistration {
+  storage::FileSystemURL url;
+  std::string mount;
+};
+std::optional<PickerRegistration> FindPickerRegistration(content::BrowserContext* browser,
+    storage::FileSystemContext* context, const Metadata& entry) {
+  std::vector<storage::MountPoints::MountPointInfo> mounts;
+  storage::ExternalMountPoints::GetSystemInstance()->AddMountPointInfosTo(&mounts);
+  for (const auto& mount : mounts) {
+    const auto path = base::FilePath::FromUTF8Unsafe(mount.name).AppendASCII(entry.name);
+    auto url = context->CreateCrackedFileSystemURL(blink::StorageKey(),
+        storage::kFileSystemTypeExternal, path);
+    if (!url.is_valid()) continue;
+    auto cap = Cap::FromURL(browser, url);
+    if (cap && cap->metadata().capability == entry.capability)
+      return PickerRegistration{std::move(url), mount.name};
+  }
+  return std::nullopt;
+}
+
+TEST_F(GuestNativeFilesTest, OpenMultiplePickerRollsBackFileBeforeRejectedDirectory) {
+  content::WebContentsTester::For(web_contents())->NavigateAndCommit(GURL("https://files.test/"));
+  auto provider = std::make_unique<FileProvider>(); auto* app = provider.get();
+  auto first = Entry(), directory = Entry(); directory.directory = true; directory.size = 0;
+  app->selected = {first, directory};
+  content::AlloyGuestIntegration::Install(web_contents(), std::move(provider));
+  auto* frame = web_contents()->GetPrimaryMainFrame();
+  const auto document = frame->GetWeakDocumentPtr();
+  auto* context = frame->GetStoragePartition()->GetFileSystemContext();
+  content::FileSystemChooser::Options options(ui::SelectFileDialog::SELECT_OPEN_MULTI_FILE,
+      blink::mojom::AcceptsTypesInfo::New(), u"", {}, {});
+  auto canceller = content::WebContentsBasedCanceller::Create(frame,
+      content::WebContentsBasedCanceller::CancelCondition::kActiveState);
+  ASSERT_TRUE(canceller);
+  std::optional<PickerRegistration> registration;
+  base::test::TestFuture<blink::mojom::FileSystemAccessErrorPtr, std::vector<content::PathInfo>> result;
+  content::ShowAlloyGuestFilePicker(frame, options, base::BindOnce(
+      [](content::BrowserContext* browser, storage::FileSystemContext* context, Metadata first,
+          std::optional<PickerRegistration>* registration, content::FileSystemChooser::ResultCallback reply,
+          blink::mojom::FileSystemAccessErrorPtr error, std::vector<content::PathInfo> paths) {
+        // Observe the actual first registration while Selected still owns its
+        // local vector. Keep only its URL/name, never a capability reference.
+        *registration = FindPickerRegistration(browser, context, first);
+        std::move(reply).Run(std::move(error), std::move(paths));
+      }, profile(), base::RetainedRef(context), first, &registration, result.GetCallback()), {}, std::move(canceller));
+  ASSERT_TRUE(result.Wait());
+  EXPECT_NE(result.Get<0>()->status, blink::mojom::FileSystemAccessStatus::kOk);
+  EXPECT_TRUE(result.Get<1>().empty());
+  ASSERT_TRUE(registration);  // Proves we traversed partial native registration.
+  EXPECT_FALSE(Cap::FromURL(profile(), registration->url));
+  base::FilePath mounted_path;
+  EXPECT_FALSE(storage::ExternalMountPoints::GetSystemInstance()->GetRegisteredPath(
+      registration->mount, &mounted_path));
+  EXPECT_EQ(app->releases.size(), 2u);
+  for (const auto& entry : app->selected)
+    EXPECT_EQ(std::count(app->releases.begin(), app->releases.end(), entry.capability), 1);
+  EXPECT_EQ(document.AsRenderFrameHostIfValid(), frame);
+  EXPECT_TRUE(app->live);
+}
+
+TEST_F(GuestNativeFilesTest, OpenMultiplePickerTransfersPinsToSelectionCleanup) {
+  content::WebContentsTester::For(web_contents())->NavigateAndCommit(GURL("https://files.test/"));
+  auto provider = std::make_unique<FileProvider>(); auto* app = provider.get();
+  app->selected = {Entry(), Entry()};
+  content::AlloyGuestIntegration::Install(web_contents(), std::move(provider));
+  auto* frame = web_contents()->GetPrimaryMainFrame();
+  const auto document = frame->GetWeakDocumentPtr();
+  auto* context = frame->GetStoragePartition()->GetFileSystemContext();
+  content::FileSystemChooser::Options options(ui::SelectFileDialog::SELECT_OPEN_MULTI_FILE,
+      blink::mojom::AcceptsTypesInfo::New(), u"", {}, {});
+  auto canceller = content::WebContentsBasedCanceller::Create(frame,
+      content::WebContentsBasedCanceller::CancelCondition::kActiveState);
+  ASSERT_TRUE(canceller);
+  base::test::TestFuture<blink::mojom::FileSystemAccessErrorPtr, std::vector<content::PathInfo>> result;
+  content::ShowAlloyGuestFilePicker(frame, options, result.GetCallback(), {}, std::move(canceller));
+  ASSERT_TRUE(result.Wait());
+  ASSERT_EQ(result.Get<0>()->status, blink::mojom::FileSystemAccessStatus::kOk);
+  ASSERT_EQ(result.Get<1>().size(), 2u);
+  auto cleanup = content::HoldAlloyGuestFileSelection(frame, context, result.Get<1>());
+  std::vector<PickerRegistration> registrations;
+  for (size_t i = 0; i < app->selected.size(); ++i) {
+    auto registration = FindPickerRegistration(profile(), context, app->selected[i]);
+    ASSERT_TRUE(registration);
+    auto cap = Cap::FromURL(profile(), registration->url);
+    ASSERT_TRUE(cap); EXPECT_TRUE(cap->Admitted());
+    EXPECT_EQ(cap->virtual_path(), result.Get<1>()[i].path);
+    registrations.push_back(std::move(*registration));
+  }
+  EXPECT_TRUE(app->releases.empty());
+  cleanup.RunAndReset(); cleanup.RunAndReset();
+  for (const auto& registration : registrations) {
+    EXPECT_FALSE(Cap::FromURL(profile(), registration.url));
+    base::FilePath mounted_path;
+    EXPECT_FALSE(storage::ExternalMountPoints::GetSystemInstance()->GetRegisteredPath(
+        registration.mount, &mounted_path));
+  }
+  EXPECT_EQ(app->releases.size(), 2u);
+  for (const auto& entry : app->selected)
+    EXPECT_EQ(std::count(app->releases.begin(), app->releases.end(), entry.capability), 1);
+  EXPECT_EQ(document.AsRenderFrameHostIfValid(), frame);
+  EXPECT_TRUE(app->live);
+}
+
+TEST_F(GuestNativeFilesTest, ReplyOwnershipClaimsOnceAndDrainsBeforeReentrantRetirement) {
+  content::WebContentsTester::For(web_contents())->NavigateAndCommit(GURL("https://files.test/"));
+  auto provider = std::make_unique<FileProvider>(); auto* app = provider.get();
+  content::AlloyGuestIntegration::Install(web_contents(), std::move(provider));
+  const auto first = Entry(), second = Entry(), third = Entry();
+  auto result = EntriesResult({first, second, third, second});
+  auto owner = std::make_shared<content::AlloyGuestFileReplyOwnership>(web_contents()->GetWeakPtr(), result);
+  base::ScopedClosureRunner ticket(owner->Take(first.capability));
+  EXPECT_FALSE(owner->Take(first.capability));
+  EXPECT_FALSE(owner->Take(Entry().capability));
+  app->on_release = base::BindRepeating(&content::AlloyGuestFileReplyOwnership::Abort,
+      base::Unretained(owner.get()));
+  owner->Abort();
+  EXPECT_EQ(app->releases.size(), 2u);
+  EXPECT_EQ(std::count(app->releases.begin(), app->releases.end(), second.capability), 1);
+  EXPECT_EQ(std::count(app->releases.begin(), app->releases.end(), third.capability), 1);
+  EXPECT_FALSE(owner->Take(second.capability));
+  ticket.RunAndReset(); ticket.RunAndReset();
+  EXPECT_EQ(std::count(app->releases.begin(), app->releases.end(), first.capability), 1);
+  app->on_release.Reset(); owner.reset();
+  EXPECT_EQ(app->releases.size(), 3u);
+}
+
+TEST_F(GuestNativeFilesTest, RetainedFailedReplyRollsBackConstructedEntryAndUnvisitedTail) {
+  content::WebContentsTester::For(web_contents())->NavigateAndCommit(GURL("https://files.test/"));
+  auto provider = std::make_unique<FileProvider>(); auto* app = provider.get();
+  content::AlloyGuestIntegration::Install(web_contents(), std::move(provider));
+  auto* frame = web_contents()->GetPrimaryMainFrame();
+  auto canonical = Entry(); canonical.ancestors = {Entry().identity};
+  auto existing = Cap::Create(frame, canonical); ASSERT_TRUE(existing);
+  auto conflict = canonical; conflict.capability = Entry().capability; conflict.ancestors.clear();
+  const auto first = Entry(), tail = Entry();
+  auto result = EntriesResult({first, conflict, tail});
+  result->file_reply_ownership = std::make_shared<content::AlloyGuestFileReplyOwnership>(
+      web_contents()->GetWeakPtr(), result);
+  EXPECT_FALSE(Cap::DecodeEntries(frame, result));
+  ASSERT_TRUE(result);  // Rejection must drain now, not on result destruction.
+  EXPECT_TRUE(existing->Admitted());
+  EXPECT_EQ(app->releases.size(), 3u);
+  for (const auto& entry : {first, conflict, tail})
+    EXPECT_EQ(std::count(app->releases.begin(), app->releases.end(), entry.capability), 1);
+  EXPECT_FALSE(Cap::DecodeEntries(frame, result));
+  result.reset(); EXPECT_EQ(app->releases.size(), 3u);
+  existing.reset(); EXPECT_EQ(app->releases.size(), 4u);
+}
+
+TEST_F(GuestNativeFilesTest, ReplyOwnershipPrecedesMetadataValidationAndMissingFrame) {
+  content::WebContentsTester::For(web_contents())->NavigateAndCommit(GURL("https://files.test/"));
+  auto provider = std::make_unique<FileProvider>(); auto* app = provider.get();
+  content::AlloyGuestIntegration::Install(web_contents(), std::move(provider));
+  auto* frame = web_contents()->GetPrimaryMainFrame();
+  auto invalid = Entry(); invalid.name = "../invalid";
+  const auto tail = Entry();
+  auto result = EntriesResult({invalid, tail});
+  EXPECT_FALSE(Cap::DecodeEntries(frame, result));  // Direct-call local custody.
+  EXPECT_EQ(app->releases.size(), 2u);
+  const auto missing_frame = Entry();
+  result = EntriesResult({missing_frame});
+  result->file_reply_ownership = std::make_shared<content::AlloyGuestFileReplyOwnership>(
+      web_contents()->GetWeakPtr(), result);
+  EXPECT_FALSE(Cap::DecodeEntries(nullptr, result));
+  EXPECT_EQ(app->releases.size(), 3u);
+  EXPECT_EQ(app->releases.back(), missing_frame.capability);
+  result.reset(); EXPECT_EQ(app->releases.size(), 3u);
+}
+
+TEST_F(GuestNativeFilesTest, DuplicateReplyTokenRollsBackWithoutDoubleRetirement) {
+  content::WebContentsTester::For(web_contents())->NavigateAndCommit(GURL("https://files.test/"));
+  auto provider = std::make_unique<FileProvider>(); auto* app = provider.get();
+  content::AlloyGuestIntegration::Install(web_contents(), std::move(provider));
+  auto first = Entry(), tail = Entry();
+  auto result = EntriesResult({first, first, tail});
+  result->file_reply_ownership = std::make_shared<content::AlloyGuestFileReplyOwnership>(
+      web_contents()->GetWeakPtr(), result);
+  EXPECT_FALSE(Cap::DecodeEntries(web_contents()->GetPrimaryMainFrame(), result));
+  EXPECT_EQ(app->releases.size(), 2u);
+  EXPECT_EQ(std::count(app->releases.begin(), app->releases.end(), first.capability), 1);
+  EXPECT_EQ(std::count(app->releases.begin(), app->releases.end(), tail.capability), 1);
+  result.reset(); EXPECT_EQ(app->releases.size(), 2u);
+}
+
+TEST_F(GuestNativeFilesTest, EntriesWrappersOwnUndecodedRepliesAndRejectEndedOperations) {
+  content::WebContentsTester::For(web_contents())->NavigateAndCommit(GURL("https://files.test/"));
+  auto provider = std::make_unique<FileProvider>(); auto* app = provider.get();
+  content::AlloyGuestIntegration::Install(web_contents(), std::move(provider));
+  auto* frame = web_contents()->GetPrimaryMainFrame();
+  auto cap = Cap::Create(frame, Entry()); ASSERT_TRUE(cap);
+  app->defer_entries = true;
+  for (const auto* operation : {"entries", "child-entry", "child-file", "child-directory", "open-write"}) {
+    SCOPED_TRACE(operation);
+    for (bool end_operation : {false, true}) {
+      const auto first = Entry(), tail = Entry(); app->selected = {first, tail};
+      bool admitted = true;
+      base::test::TestFuture<Cap::Result> response;
+      cap->Call(operation, {}, {}, response.GetCallback(),
+          base::BindRepeating([](bool* admitted) { return *admitted; }, &admitted));
+      ASSERT_TRUE(app->pending_entries);
+      admitted = !end_operation;
+      const auto before = app->releases.size();
+      app->CompleteEntries();
+      auto result = response.Take();
+      EXPECT_EQ(result.has_value(), !end_operation);
+      if (result) {
+        EXPECT_TRUE(result->file_reply_ownership);
+        EXPECT_EQ(app->releases.size(), before);
+      }
+      result.reset();  // No Children/DecodeEntries call.
+      EXPECT_EQ(app->releases.size(), before + 2);
+      EXPECT_EQ(std::count(app->releases.begin(), app->releases.end(), first.capability), 1);
+      EXPECT_EQ(std::count(app->releases.begin(), app->releases.end(), tail.capability), 1);
+      EXPECT_TRUE(cap->Admitted());
+    }
+  }
+}
+
+TEST_F(GuestNativeFilesTest, SelectWrapperOwnsWholeReplyAfterPresentationEnds) {
+  content::WebContentsTester::For(web_contents())->NavigateAndCommit(GURL("https://files.test/"));
+  auto provider = std::make_unique<FileProvider>(); auto* app = provider.get();
+  content::AlloyGuestIntegration::Install(web_contents(), std::move(provider));
+  app->selected = {Entry(), Entry()}; app->defer_entries = true;
+  bool admitted = true;
+  base::test::TestFuture<std::optional<Cap::Entries>> response;
+  Cap::Select(web_contents()->GetPrimaryMainFrame(), {}, response.GetCallback(),
+      base::BindRepeating([](bool* admitted) { return *admitted; }, &admitted));
+  ASSERT_TRUE(app->pending_entries);
+  admitted = false; app->CompleteEntries();
+  EXPECT_FALSE(response.Take());
+  EXPECT_EQ(app->releases.size(), 2u);
+  for (const auto& entry : app->selected)
+    EXPECT_EQ(std::count(app->releases.begin(), app->releases.end(), entry.capability), 1);
+}
+
+TEST_F(GuestNativeFilesTest, SuccessfulReplyTransfersTicketsUntilNativeRetirement) {
+  content::WebContentsTester::For(web_contents())->NavigateAndCommit(GURL("https://files.test/"));
+  auto provider = std::make_unique<FileProvider>(); auto* app = provider.get();
+  content::AlloyGuestIntegration::Install(web_contents(), std::move(provider));
+  auto* frame = web_contents()->GetPrimaryMainFrame();
+  auto parent = Cap::Create(frame, Entry()); ASSERT_TRUE(parent);
+  for (const auto* operation : {"child-entry", "open-write"}) {
+    SCOPED_TRACE(operation);
+    app->selected = {Entry()};
+    base::test::TestFuture<Cap::Result> response;
+    parent->Call(operation, {}, {}, response.GetCallback());
+    auto result = response.Take(); ASSERT_TRUE(result);
+    auto entries = parent->Children(result); ASSERT_TRUE(entries); ASSERT_EQ(entries->size(), 1u);
+    EXPECT_FALSE(parent->Children(result));  // Consumed tokens cannot be reacquired.
+    result.reset();
+    EXPECT_TRUE(entries->front()->Admitted());
+    EXPECT_EQ(std::count(app->releases.begin(), app->releases.end(), app->selected.front().capability), 0);
+    entries.reset();
+    EXPECT_EQ(std::count(app->releases.begin(), app->releases.end(), app->selected.front().capability), 1);
+  }
+  app->selected = {Entry(), Entry()};
+  base::test::TestFuture<std::optional<Cap::Entries>> response;
+  Cap::Select(frame, {}, response.GetCallback());
+  auto entries = response.Take(); ASSERT_TRUE(entries); ASSERT_EQ(entries->size(), 2u);
+  for (const auto& cap : *entries) EXPECT_TRUE(cap->Admitted());
+  app->Revoke();
+  for (const auto& cap : *entries) EXPECT_FALSE(cap->Admitted());
+  for (const auto& entry : app->selected)
+    EXPECT_EQ(std::count(app->releases.begin(), app->releases.end(), entry.capability), 1);
+  const auto retired = app->releases.size();
+  entries.reset(); parent.reset();
+  EXPECT_EQ(app->releases.size(), retired);
+}
 
 struct SnapshotAccessState {
   std::atomic<bool> allowed{false};

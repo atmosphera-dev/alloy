@@ -22,6 +22,21 @@
 namespace content {
 namespace {
 const int kRegistry = 0;
+base::WeakPtr<WebContents> OriginalContents(RenderFrameHost* original) {
+  auto* contents = original ? WebContents::FromRenderFrameHost(original) : nullptr;
+  return contents ? contents->GetOutermostWebContents()->GetWeakPtr() : base::WeakPtr<WebContents>();
+}
+base::OnceClosure RetirementTicket(base::WeakPtr<WebContents> contents, std::string token) {
+  return base::BindOnce([](base::WeakPtr<WebContents> contents, std::string token) {
+    if (auto* bridge = AlloyGuestIntegration::Get(contents.get())) bridge->RetireFile(token);
+  }, std::move(contents), std::move(token));
+}
+void OwnEntriesReply(base::WeakPtr<WebContents> contents,
+    AlloyGuestFileCapability::Result& result) {
+  if (result && !result->file_reply_ownership)
+    result->file_reply_ownership = std::make_shared<AlloyGuestFileReplyOwnership>(
+        std::move(contents), result);
+}
 bool Number(const base::DictValue& value, const char* name, uint64_t* result) {
   const auto* text = value.FindString(name);
   return text && base::StringToUint64(*text, result);
@@ -37,6 +52,28 @@ bool ValidEntriesReply(const base::DictValue& details, const std::vector<std::st
   return true;
 }
 }  // namespace
+
+AlloyGuestFileReplyOwnership::AlloyGuestFileReplyOwnership(base::WeakPtr<WebContents> contents,
+    const std::optional<AlloyGuestIntegrationData>& result) : contents_(std::move(contents)) {
+  auto body = AlloyGuestFileCapability::Body(result);
+  const auto* entries = body ? body->FindList("entries") : nullptr;
+  if (!entries) return;
+  for (const auto& entry : *entries) {
+    const auto* token = entry.is_dict() ? entry.GetDict().FindString("capability") : nullptr;
+    if (token && base::UnguessableToken::DeserializeFromString(*token)) pending_.insert(*token);
+  }
+}
+AlloyGuestFileReplyOwnership::~AlloyGuestFileReplyOwnership() { Abort(); }
+base::OnceClosure AlloyGuestFileReplyOwnership::Take(const std::string& token) {
+  if (!pending_.erase(token)) return {};
+  return RetirementTicket(contents_, token);
+}
+void AlloyGuestFileReplyOwnership::Abort() {
+  // Detach first: bridge notifications may reenter the response's cleanup.
+  auto pending = std::exchange(pending_, {});
+  auto contents = contents_;
+  for (const auto& token : pending) RetirementTicket(contents, token).Run();
+}
 
 class AlloyGuestFileRegistry final : public base::SupportsUserData::Data {
  public:
@@ -138,18 +175,24 @@ base::File::Info AlloyGuestFileMetadata::FileInfo() const {
   return result;
 }
 AlloyGuestFileCapability::AlloyGuestFileCapability(RenderFrameHost* original,
-    AlloyGuestFileMetadata metadata)
+    AlloyGuestFileMetadata metadata, base::ScopedClosureRunner ticket)
     : base::RefCountedDeleteOnSequence<AlloyGuestFileCapability>(
           base::SequencedTaskRunner::GetCurrentDefault()), metadata_(std::move(metadata)),
       document_(original->GetWeakDocumentPtr()),
-      contents_(WebContents::FromRenderFrameHost(original)->GetOutermostWebContents()->GetWeakPtr()) {}
+      contents_(OriginalContents(original)), ticket_(std::move(ticket)) {}
 AlloyGuestFileCapability::~AlloyGuestFileCapability() { ReleaseRegistration(); }
 
 scoped_refptr<AlloyGuestFileCapability> AlloyGuestFileCapability::Create(
     RenderFrameHost* original, AlloyGuestFileMetadata metadata, base::RepeatingCallback<bool()> extra) {
+  base::ScopedClosureRunner ticket(RetirementTicket(OriginalContents(original), metadata.capability));
+  return CreateWithTicket(original, std::move(metadata), std::move(extra), std::move(ticket));
+}
+scoped_refptr<AlloyGuestFileCapability> AlloyGuestFileCapability::CreateWithTicket(
+    RenderFrameHost* original, AlloyGuestFileMetadata metadata, base::RepeatingCallback<bool()> extra,
+    base::ScopedClosureRunner ticket) {
   auto* bridge = AlloyGuestIntegration::Get(original);
   if (!original || !bridge) return nullptr;
-  auto cap = base::AdoptRef(new AlloyGuestFileCapability(original, std::move(metadata)));
+  auto cap = base::AdoptRef(new AlloyGuestFileCapability(original, std::move(metadata), std::move(ticket)));
   auto* registry = AlloyGuestFileRegistry::Get(original->GetBrowserContext());
   if (!registry || !registry->RegisterIdentity(cap->metadata_)) { cap->Retire(); return nullptr; }
   cap->registry_ = registry->GetWeakPtr();
@@ -169,7 +212,7 @@ void AlloyGuestFileCapability::ReleaseRegistration() {
   released_ = true;
   if (registry_) for (const auto& path : registered_paths_) registry_->Remove(path);
   if (!mount_.empty()) storage::ExternalMountPoints::GetSystemInstance()->RevokeFileSystem(mount_);
-  if (auto* bridge = AlloyGuestIntegration::Get(contents_.get())) bridge->RetireFile(metadata_.capability);
+  ticket_.RunAndReset();
 }
 void AlloyGuestFileCapability::Retire() {
   if (!live_) return;
@@ -188,6 +231,10 @@ std::optional<base::DictValue> AlloyGuestFileCapability::Body(const Result& resu
 }
 std::optional<AlloyGuestFileCapability::Entries> AlloyGuestFileCapability::DecodeEntries(
     RenderFrameHost* original, const Result& result, base::RepeatingCallback<bool()> extra) {
+  auto ownership = result && result->file_reply_ownership ? result->file_reply_ownership
+      : std::make_shared<AlloyGuestFileReplyOwnership>(OriginalContents(original), result);
+  base::ScopedClosureRunner rollback(base::BindOnce(
+      [](std::shared_ptr<AlloyGuestFileReplyOwnership> owner) { owner->Abort(); }, ownership));
   auto body = Body(result);
   const auto* entries = body ? body->FindList("entries") : nullptr;
   if (!entries) return std::nullopt;
@@ -195,10 +242,14 @@ std::optional<AlloyGuestFileCapability::Entries> AlloyGuestFileCapability::Decod
   for (const auto& entry : *entries) {
     auto metadata = entry.is_dict() ? AlloyGuestFileMetadata::Parse(entry.GetDict()) : std::nullopt;
     if (!metadata) return std::nullopt;
-    auto cap = Create(original, std::move(*metadata), extra);
+    auto ticket = ownership->Take(metadata->capability);
+    if (!ticket) return std::nullopt;
+    auto cap = CreateWithTicket(original, std::move(*metadata), extra,
+        base::ScopedClosureRunner(std::move(ticket)));
     if (!cap) return std::nullopt;
     output.push_back(std::move(cap));
   }
+  rollback.ReplaceClosure({});
   return output;
 }
 void AlloyGuestFileCapability::Select(RenderFrameHost* original, base::DictValue details,
@@ -212,14 +263,15 @@ void AlloyGuestFileCapability::Select(RenderFrameHost* original, base::DictValue
   const auto kind = mode && *mode == "download" ? AlloyGuestIntegration::Operation::kDownload
                                                : AlloyGuestIntegration::Operation::kSelectFiles;
   bridge->Request(original, kind, std::move(data), base::BindOnce(
-      [](WeakDocumentPtr document, base::RepeatingCallback<bool()> extra,
+      [](base::WeakPtr<WebContents> contents, WeakDocumentPtr document, base::RepeatingCallback<bool()> extra,
           EntriesReply reply, Result result) {
+        OwnEntriesReply(std::move(contents), result);
         auto* original = document.AsRenderFrameHostIfValid();
         // A chooser's visibility/callback lease ends with the presentation.
         // Selected objects retain their document lease, not that UI object.
         std::move(reply).Run(original && (!extra || extra.Run())
             ? DecodeEntries(original, result) : std::nullopt);
-      }, document, std::move(extra), std::move(reply)));
+      }, OriginalContents(original), document, std::move(extra), std::move(reply)));
 }
 void AlloyGuestFileCapability::Call(std::string operation, base::DictValue details,
     std::vector<std::string> bytes, Reply reply, base::RepeatingCallback<bool()> extra) {
@@ -248,8 +300,9 @@ void AlloyGuestFileCapability::Call(std::string operation, base::DictValue detai
   details.Set("operation", std::move(operation)); details.Set("capability", metadata_.capability);
   AlloyGuestIntegrationData data; data.details = std::move(details); data.bytes = std::move(bytes);
   const auto* requested = data.details.FindString("operation");
-  if (requested && (*requested == "entries" || *requested == "child-entry" || *requested == "child-file" ||
-                    *requested == "child-directory" || *requested == "open-write")) {
+  const bool returns_entries = requested && (*requested == "entries" || *requested == "child-entry" ||
+      *requested == "child-file" || *requested == "child-directory" || *requested == "open-write");
+  if (returns_entries) {
     data.validate_reply = base::BindRepeating([](const base::DictValue& details,
         const std::vector<std::string>& bytes) {
       const auto* status = details.FindString("status");
@@ -261,11 +314,13 @@ void AlloyGuestFileCapability::Call(std::string operation, base::DictValue detai
         return cap && cap->Admitted() && (!extra || extra.Run());
       }, weak_.GetWeakPtr(), extra);
   bridge->Request(original(), kind, std::move(data), base::BindOnce(
-      [](scoped_refptr<AlloyGuestFileCapability> cap, base::RepeatingCallback<bool()> extra,
+      [](base::WeakPtr<WebContents> contents, bool returns_entries,
+          scoped_refptr<AlloyGuestFileCapability> cap, base::RepeatingCallback<bool()> extra,
           Reply reply, Result result) {
+        if (returns_entries) OwnEntriesReply(std::move(contents), result);
         if (!cap->Admitted() || (extra && !extra.Run())) result.reset();
         std::move(reply).Run(std::move(result));
-      }, base::WrapRefCounted(this), std::move(extra), std::move(reply)));
+      }, contents_, returns_entries, base::WrapRefCounted(this), std::move(extra), std::move(reply)));
 }
 void AlloyGuestFileCapability::Stat(Reply reply, base::RepeatingCallback<bool()> extra) {
   Call("stat", {}, {}, base::BindOnce(

@@ -4,12 +4,14 @@
 #define CONTENT_BROWSER_FILE_SYSTEM_ACCESS_ALLOY_GUEST_FILE_CAPABILITY_H_
 
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 #include <utility>
 #include "base/callback_list.h"
 #include "base/files/file.h"
 #include "base/files/file_path.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/ref_counted_delete_on_sequence.h"
 #include "base/memory/weak_ptr.h"
 #include "content/common/content_export.h"
@@ -18,6 +20,23 @@
 namespace storage { class FileSystemContext; class FileSystemURL; }
 namespace content {
 class AlloyGuestFileRegistry;
+
+// Takes custody before metadata validation or consumer admission. All operations
+// and returned retirement tickets run on native UI, just like the bridge.
+class CONTENT_EXPORT AlloyGuestFileReplyOwnership final {
+ public:
+  AlloyGuestFileReplyOwnership(base::WeakPtr<WebContents> contents,
+      const std::optional<AlloyGuestIntegrationData>& result);
+  ~AlloyGuestFileReplyOwnership();
+  AlloyGuestFileReplyOwnership(const AlloyGuestFileReplyOwnership&) = delete;
+  AlloyGuestFileReplyOwnership& operator=(const AlloyGuestFileReplyOwnership&) = delete;
+  base::OnceClosure Take(const std::string& token);
+  void Abort();
+
+ private:
+  base::WeakPtr<WebContents> contents_;
+  std::set<std::string> pending_;
+};
 
 struct CONTENT_EXPORT AlloyGuestFileMetadata {
   std::string capability, identity, name, mime;
@@ -74,12 +93,17 @@ class CONTENT_EXPORT AlloyGuestFileCapability final
  private:
   friend class base::RefCountedDeleteOnSequence<AlloyGuestFileCapability>;
   friend class base::DeleteHelper<AlloyGuestFileCapability>;
-  AlloyGuestFileCapability(RenderFrameHost* original, AlloyGuestFileMetadata metadata);
+  static scoped_refptr<AlloyGuestFileCapability> CreateWithTicket(RenderFrameHost* original,
+      AlloyGuestFileMetadata metadata, base::RepeatingCallback<bool()> extra,
+      base::ScopedClosureRunner ticket);
+  AlloyGuestFileCapability(RenderFrameHost* original, AlloyGuestFileMetadata metadata,
+      base::ScopedClosureRunner ticket);
   ~AlloyGuestFileCapability();
   void ReleaseRegistration();
   AlloyGuestFileMetadata metadata_;
   WeakDocumentPtr document_;
   base::WeakPtr<WebContents> contents_;
+  base::ScopedClosureRunner ticket_;
   base::RepeatingCallback<bool()> admitted_;
   base::RepeatingCallback<bool()> extra_;
   bool live_ = true, released_ = false;

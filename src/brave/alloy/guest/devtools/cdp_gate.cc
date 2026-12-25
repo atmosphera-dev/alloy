@@ -14,6 +14,7 @@
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/numerics/safe_conversions.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/values.h"
 
@@ -262,32 +263,70 @@ bool IsAllowlistedMethod(std::string_view method) {
          kAllowedMethods.end();
 }
 
-CdpGateResult MakeRefusal(const std::string& id_json,
-                          const base::Value& id_value,
-                          const std::optional<std::string>& exact_int_literal,
+// Chromium accepts only signed 32-bit integer ids.
+std::optional<int> CommandId(const base::Value* id) {
+  if (id && id->is_int()) {
+    return id->GetInt();
+  }
+  // An integer can also be written as 7.0 or 7e0.
+  if (id && id->is_double() &&
+      base::IsValueInRangeForNumericType<int>(id->GetDouble()) &&
+      std::trunc(id->GetDouble()) == id->GetDouble()) {
+    return static_cast<int>(id->GetDouble());
+  }
+  return std::nullopt;
+}
+
+// The given id as JSON. Null when it's missing, or an integer too large for
+// the parser to have kept exactly.
+std::string IdForReply(const base::Value* id) {
+  if (!id) {
+    return "null";
+  }
+  if (id->is_double() && std::trunc(id->GetDouble()) == id->GetDouble()) {
+    return std::abs(id->GetDouble()) <= kMaxSafeJsonInteger
+               ? base::NumberToString(static_cast<int64_t>(id->GetDouble()))
+               : "null";
+  }
+  std::string json;
+  return base::JSONWriter::Write(*id, &json) ? json : "null";
+}
+
+CdpGateResult MakeRefusal(std::string id_json,
                           std::string method,
                           std::string_view message) {
-  CdpGateResult result;
-  result.allowed = false;
-  result.id_json = id_json;
-  result.method = std::move(method);
-
   base::DictValue error;
   error.Set("code", kJsonRpcMethodNotFound);
-  error.Set("message", std::string(message));
+  error.Set("message", message);
+  std::string error_json;
+  base::JSONWriter::Write(error, &error_json);
 
-  if (exact_int_literal.has_value()) {
-    std::string error_json;
-    base::JSONWriter::Write(error, &error_json);
-    result.refusal_error_json =
-        "{\"id\":" + *exact_int_literal + ",\"error\":" + error_json + "}";
-  } else {
-    base::DictValue root;
-    root.Set("id", id_value.Clone());
-    root.Set("error", std::move(error));
-    base::JSONWriter::Write(root, &result.refusal_error_json);
-  }
+  CdpGateResult result;
+  result.refusal_error_json =
+      base::StrCat({"{\"id\":", id_json, ",\"error\":", error_json, "}"});
+  result.id_json = std::move(id_json);
+  result.method = std::move(method);
   return result;
+}
+
+// Why a command with these top-level keys can't be sent, or empty.
+std::string_view TopLevelRefusalMessage(const base::DictValue& command) {
+  for (const auto [key, value] : command) {
+    if (key == "sessionId") {
+      if (!value.is_none() &&
+          !(value.is_string() && value.GetString().empty())) {
+        return "Unexpected sessionId; guest DevTools is scoped to a single "
+               "private view";
+      }
+    } else if (key == "params") {
+      if (!value.is_dict()) {
+        return "CDP command params must be an object";
+      }
+    } else if (key != "id" && key != "method") {
+      return "CDP command accepts only id, method and params";
+    }
+  }
+  return {};
 }
 
 std::string_view ExplicitRefusalMessage(std::string_view method,
@@ -322,105 +361,66 @@ std::string_view ExplicitRefusalMessage(std::string_view method,
   return {};
 }
 
+// Why |method| isn't allowed, or empty when it is.
+std::string_view MethodRefusalMessage(std::string_view method) {
+  const size_t dot = method.find('.');
+  const std::string_view explicit_refusal = ExplicitRefusalMessage(
+      method, method.substr(0, dot == std::string_view::npos ? 0 : dot));
+  if (!explicit_refusal.empty()) {
+    return explicit_refusal;
+  }
+  return IsAllowlistedMethod(method)
+             ? std::string_view()
+             : "CDP method is not allowed in guest sessions";
+}
+
 }  // namespace
 
 CdpGateResult EvaluateCdpCommand(std::string_view json) {
   auto parsed = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
   if (!parsed.has_value()) {
-    return MakeRefusal("null", base::Value(), std::nullopt, "",
-                       "CDP command must be a JSON object");
+    return MakeRefusal("null", "", "CDP command must be a JSON object");
   }
 
-  std::string id_json = "null";
-  base::Value id_value;
-  std::optional<std::string> exact_int_literal;
-  bool id_valid = true;
-  bool id_fits_reply = true;
-
-  if (const base::Value* raw_id = parsed->Find("id")) {
-    if (raw_id->is_none()) {
-      id_json = "null";
-    } else if (raw_id->is_int()) {
-      id_json = base::NumberToString(raw_id->GetInt());
-      id_value = base::Value(raw_id->GetInt());
-    } else if (raw_id->is_string()) {
-      if (!base::JSONWriter::Write(*raw_id, &id_json)) {
-        id_json = "null";
-        id_valid = false;
-      } else {
-        id_value = base::Value(raw_id->GetString());
-      }
-    } else if (raw_id->is_double()) {
-      const double value = raw_id->GetDouble();
-      if (std::isfinite(value) && std::trunc(value) == value &&
-          value >= -kMaxSafeJsonInteger && value <= kMaxSafeJsonInteger) {
-        exact_int_literal = base::NumberToString(static_cast<int64_t>(value));
-        id_json = *exact_int_literal;
-        id_fits_reply = base::IsValueInRangeForNumericType<int32_t>(value);
-      } else {
-        id_valid = false;
-      }
-    } else {
-      id_valid = false;
-    }
-  }
-
+  const base::Value* raw_id = parsed->Find("id");
+  const std::optional<int> id = CommandId(raw_id);
+  std::string id_json = IdForReply(raw_id);
   std::string method;
-  const base::Value* method_val = parsed->Find("method");
-  if (method_val && method_val->is_string()) {
-    method = method_val->GetString();
+  if (const std::string* value = parsed->FindString("method")) {
+    method = *value;
   }
 
-  if (!id_valid) {
-    return MakeRefusal(id_json, id_value, exact_int_literal, std::move(method),
-                       "CDP command id must be an integer, string, or null");
+  std::string_view refusal = TopLevelRefusalMessage(*parsed);
+  if (refusal.empty() && method.empty()) {
+    refusal = "CDP command requires a non-empty string method";
+  }
+  if (refusal.empty()) {
+    refusal = MethodRefusalMessage(method);
+  }
+  if (refusal.empty() && !id) {
+    refusal = "CDP command id must be a 32-bit integer";
+  }
+  if (!refusal.empty()) {
+    return MakeRefusal(std::move(id_json), std::move(method), refusal);
   }
 
-  if (const base::Value* session_id = parsed->Find("sessionId")) {
-    if (!session_id->is_string() || !session_id->GetString().empty()) {
-      return MakeRefusal(
-          id_json, id_value, exact_int_literal, std::move(method),
-          "Unexpected sessionId; guest DevTools is scoped to a single private "
-          "view");
-    }
+  // Commands can carry whole request bodies: params move, they aren't copied.
+  base::DictValue command;
+  command.Set("id", *id);
+  command.Set("method", method);
+  if (base::Value* params = parsed->Find("params")) {
+    command.Set("params", std::move(*params));
   }
-
-  if (!method_val || !method_val->is_string() || method.empty()) {
-    return MakeRefusal(id_json, id_value, exact_int_literal, std::move(method),
-                       "CDP command requires a non-empty string method");
+  parsed.reset();
+  CdpGateResult result;
+  if (!base::JSONWriter::Write(command, &result.command_json)) {
+    return MakeRefusal(std::move(id_json), std::move(method),
+                       "CDP command can't be represented as JSON");
   }
-
-  const size_t dot = method.find('.');
-  const std::string_view domain = (dot == std::string_view::npos)
-                                      ? std::string_view()
-                                      : std::string_view(method).substr(0, dot);
-
-  const std::string_view explicit_refusal =
-      ExplicitRefusalMessage(method, domain);
-  if (!explicit_refusal.empty()) {
-    return MakeRefusal(id_json, id_value, exact_int_literal, std::move(method),
-                       explicit_refusal);
-  }
-
-  if (dot == std::string::npos || dot == 0 || dot + 1 >= method.size() ||
-      method.find('.', dot + 1) != std::string::npos ||
-      !IsAllowlistedMethod(method)) {
-    return MakeRefusal(id_json, id_value, exact_int_literal, std::move(method),
-                       "CDP method is not allowed in guest sessions");
-  }
-
-  // Chromium answers such a command without its id, so the app could never
-  // match the reply.
-  if (!id_fits_reply) {
-    return MakeRefusal(id_json, id_value, exact_int_literal, std::move(method),
-                       "CDP command id must be a 32-bit integer");
-  }
-
-  CdpGateResult allowed;
-  allowed.allowed = true;
-  allowed.id_json = std::move(id_json);
-  allowed.method = std::move(method);
-  return allowed;
+  result.allowed = true;
+  result.id_json = std::move(id_json);
+  result.method = std::move(method);
+  return result;
 }
 
 std::vector<std::string_view> GetGuestDevToolsDomainGroups() {

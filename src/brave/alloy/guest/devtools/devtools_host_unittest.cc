@@ -185,6 +185,46 @@ TEST_F(GuestDevToolsHost, AllowedCommandsPassAndRefusalsNeverReachChromium) {
   EXPECT_EQ(1u, agent_->commands.size());
 }
 
+TEST_F(GuestDevToolsHost, ChromiumGetsOnlyTheRebuiltCommand) {
+  ASSERT_TRUE(Attach());
+  constexpr char kEnable[] = R"({"id":1,"method":"Runtime.enable"})";
+  const std::vector<std::pair<std::string, std::string>> cases = {
+      // Two readings of one text: only the one that was checked goes on.
+      {R"({"id":1,"method":"Browser.close","method":"Runtime.enable"})",
+       kEnable},
+      {R"({"id":1,"\u006dethod":"Browser.close","method":"Runtime.enable"})",
+       kEnable},
+      {R"({"id":9,"id":1,"method":"Runtime.enable"})", kEnable},
+      {R"({"id":1,"method":"Runtime.enable","sessionId":"x","sessionId":""})",
+       kEnable},
+      {R"({"id":1,"method":"Runtime.enable","sessionId":null})", kEnable},
+      {R"({"id":1,"method":"Runtime.evaluate","params":{"expression":"2"},)"
+       R"("params":{"expression":"1"}})",
+       kEvaluate},
+      {R"({ "params" : {"\u0065xpression":"\u0031"}, )"
+       R"("m\u0065thod":"Runtime.\u0065valuate", "\u0069d" : 1 })",
+       kEvaluate},
+  };
+  for (const auto& [sent, dispatched] : cases) {
+    agent_->commands.clear();
+    EXPECT_TRUE(Send(sent));
+    EXPECT_EQ(std::vector<std::string>{dispatched}, agent_->commands) << sent;
+  }
+  agent_->commands.clear();
+  for (const char* refused :
+       {R"({"id":1,"method":"Runtime.enable","method":"Browser.close"})",
+        R"({"id":1,"method":"Runtime.enable","m\u0065thod":"Browser.close"})",
+        R"({"id":1,"method":"Runtime.enable","sessionId":"","sessionId":"x"})",
+        R"({"id":1,"method":"Runtime.enable","s\u0065ssionId":"x"})",
+        R"({"id":1,"method":"Runtime.enable","params":{},"params":[]})",
+        R"({"id":1,"method":"Runtime.enable","extra":1})"}) {
+    messages_.clear();
+    EXPECT_TRUE(Send(refused)) << refused;
+    EXPECT_EQ(1u, messages_.size()) << refused;
+  }
+  EXPECT_TRUE(agent_->commands.empty());
+}
+
 TEST_F(GuestDevToolsHost, LargeMessagesTravelInOrderedParts) {
   ASSERT_TRUE(Attach());
   const std::string large(3 * kDefaultCdpChunkSize, 'p');

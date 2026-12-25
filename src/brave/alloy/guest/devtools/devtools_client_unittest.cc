@@ -323,6 +323,17 @@ TEST_F(GuestDevToolsClient, ViewCloseWithAPendingReplyClosesOnce) {
   EXPECT_FALSE(Get());
 }
 
+TEST_F(GuestDevToolsClient, LostConnectionIsUnavailableThenClosed) {
+  CefRefPtr<Handler> handler = new Handler;
+  auto devtools = Get();
+  ASSERT_TRUE(devtools->Start(handler));
+  auto sink = Sink();
+  sink->ViewEnded(ViewEnd::kDisconnected);
+  sink->ViewEnded(ViewEnd::kClosed);
+  sink->Wait();
+  EXPECT_EQ((Seen{"unavailable", "closed"}), handler->seen());
+}
+
 TEST_F(GuestDevToolsClient, StartOnAClosedViewHasNoCallback) {
   auto devtools = Get();
   view_closed_ = true;

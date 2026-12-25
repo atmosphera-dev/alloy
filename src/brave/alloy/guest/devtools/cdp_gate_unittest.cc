@@ -4,9 +4,11 @@
 
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "base/json/json_reader.h"
+#include "base/strings/strcat.h"
 #include "base/values.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
@@ -113,18 +115,91 @@ TEST(CdpGateTest, AllowsRepresentativeMethodsAcrossAllAllowedDomains) {
   }
 }
 
-TEST(CdpGateTest, AllowsEmptySessionIdAndMissingIdForAllowedMethod) {
+TEST(CdpGateTest, AllowsAnEmptyOrNullSessionId) {
   const CdpGateResult empty_session = EvaluateCdpCommand(
       R"({"id":7,"method":"Runtime.evaluate","sessionId":""})");
   EXPECT_TRUE(empty_session.allowed);
   EXPECT_EQ(empty_session.id_json, "7");
   EXPECT_EQ(empty_session.method, "Runtime.evaluate");
 
-  const CdpGateResult missing_id =
-      EvaluateCdpCommand(R"({"method":"Log.enable"})");
-  EXPECT_TRUE(missing_id.allowed);
-  EXPECT_EQ(missing_id.id_json, "null");
-  EXPECT_EQ(missing_id.method, "Log.enable");
+  const CdpGateResult null_session = EvaluateCdpCommand(
+      R"({"id":19,"method":"Runtime.evaluate","sessionId":null})");
+  EXPECT_TRUE(null_session.allowed);
+  EXPECT_EQ(null_session.command_json,
+            R"({"id":19,"method":"Runtime.evaluate"})");
+}
+
+TEST(CdpGateTest, RebuildsTheCommandFromWhatItChecked) {
+  const std::vector<std::pair<std::string_view, std::string_view>> cases = {
+      {R"({"id":1,"method":"Page.enable"})",
+       R"({"id":1,"method":"Page.enable"})"},
+      {R"({"params":{},"method":"Page.enable","id":7.0})",
+       R"({"id":7,"method":"Page.enable","params":{}})"},
+      {R"({"id":1,"method":"Page.close","method":"Page.enable"})",
+       R"({"id":1,"method":"Page.enable"})"},
+      {R"({"id":1,"\u006dethod":"Page.enable","sessionId":""})",
+       R"({"id":1,"method":"Page.enable"})"},
+      {R"({"id":1,"method":"Page.navigate","params":{"url":"a","url":"b"}})",
+       R"({"id":1,"method":"Page.navigate","params":{"url":"b"}})"},
+      {R"({"id":1,"method":"Page.enable","params":)"
+       R"({"a":[1,-2.5,true,null,"\n\u0000\u00e9"]}})",
+       "{\"id\":1,\"method\":\"Page.enable\",\"params\":"
+       "{\"a\":[1,-2.5,true,null,\"\\n\\u0000\u00e9\"]}}"},
+  };
+  for (const auto& [sent, rebuilt] : cases) {
+    const CdpGateResult result = EvaluateCdpCommand(sent);
+    EXPECT_TRUE(result.allowed) << sent;
+    EXPECT_EQ(result.command_json, rebuilt);
+  }
+  EXPECT_TRUE(EvaluateCdpCommand(R"({"id":1,"method":"Page.close"})")
+                  .command_json.empty());
+}
+
+TEST(CdpGateTest, RefusesOtherKeysAndParamsThatAreNotAnObject) {
+  for (std::string_view extra :
+       {R"("jsonrpc":"2.0")", R"("Method":"Page.enable")", R"("":0)"}) {
+    ExpectRefusedWithCode(
+        EvaluateCdpCommand(base::StrCat(
+            {R"({"id":3,"method":"Page.enable",)", extra, "}"})),
+        "3", "only id, method and params");
+  }
+  for (std::string_view params : {"null", "[]", "1", R"("{}")"}) {
+    ExpectRefusedWithCode(
+        EvaluateCdpCommand(base::StrCat(
+            {R"({"id":3,"method":"Page.enable","params":)", params, "}"})),
+        "3", "params must be an object");
+  }
+}
+
+TEST(CdpGateTest, RefusesEveryIdChromiumWouldNotAccept) {
+  constexpr std::string_view kNoId = R"({"method":"Runtime.enable"})";
+  ExpectRefusedWithCode(EvaluateCdpCommand(kNoId), "null", "32-bit");
+  const std::vector<std::pair<std::string_view, std::string_view>> cases = {
+      {"null", "null"},
+      {R"("1")", R"("1")"},
+      {R"("a\"b")", R"("a\"b")"},
+      {"1.5", "1.5"},
+      {"true", "true"},
+      {"[1]", "[1]"},
+      {"{}", "{}"},
+      {"2147483648", "2147483648"},
+      {"-2147483649", "-2147483649"},
+      {"9007199254740991", "9007199254740991"},
+      // Beyond what the parser keeps exactly, a repeated id could be wrong.
+      {"9007199254740993", "null"},
+  };
+  for (const auto& [id, repeated] : cases) {
+    ExpectRefusedWithCode(
+        EvaluateCdpCommand(
+            base::StrCat({R"({"id":)", id, R"(,"method":"Runtime.enable"})"})),
+        repeated, "32-bit");
+  }
+  for (std::string_view id : {"2147483647", "-2147483648", "0"}) {
+    const CdpGateResult result = EvaluateCdpCommand(
+        base::StrCat({R"({"id":)", id, R"(,"method":"Runtime.enable"})"}));
+    EXPECT_TRUE(result.allowed) << id;
+    EXPECT_EQ(result.id_json, id);
+  }
 }
 
 TEST(CdpGateTest, RefusesSyntheticInput) {
@@ -234,10 +309,6 @@ TEST(CdpGateTest, RefusesUnexpectedSessionId) {
       EvaluateCdpCommand(
           R"({"id":18,"method":"Runtime.evaluate","sessionId":42})"),
       "18", "sessionId");
-  ExpectRefusedWithCode(
-      EvaluateCdpCommand(
-          R"({"id":19,"method":"Runtime.evaluate","sessionId":null})"),
-      "19", "sessionId");
 }
 
 TEST(CdpGateTest, RefusesMalformedJsonAndMissingOrBadMethod) {
@@ -288,24 +359,6 @@ TEST(CdpGateTest, PreservesRawJsonIdTypesOnRefusal) {
   ExpectRefusedWithCode(
       EvaluateCdpCommand(R"({"method":"Input.dispatchKeyEvent"})"), "null",
       "AlloyInputSeat");
-  ExpectRefusedWithCode(
-      EvaluateCdpCommand(R"({"id":2147483648,"method":"Runtime.enable"})"),
-      "2147483648", "32-bit");
-  ExpectRefusedWithCode(
-      EvaluateCdpCommand(R"({"id":-2147483649,"method":"Runtime.enable"})"),
-      "-2147483649", "32-bit");
-  EXPECT_TRUE(
-      EvaluateCdpCommand(R"({"id":2147483647,"method":"Runtime.enable"})")
-          .allowed);
-  ExpectRefusedWithCode(
-      EvaluateCdpCommand(R"({"id":true,"method":"Runtime.enable"})"), "null",
-      "id");
-  ExpectRefusedWithCode(
-      EvaluateCdpCommand(R"({"id":1.5,"method":"Runtime.enable"})"), "null",
-      "id");
-  ExpectRefusedWithCode(
-      EvaluateCdpCommand(R"({"id":{},"method":"Runtime.enable"})"), "null",
-      "id");
 }
 
 }  // namespace

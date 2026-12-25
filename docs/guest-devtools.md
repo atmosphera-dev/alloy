@@ -17,7 +17,8 @@ Check `IsAvailable("devtools")` in PREPARED, or query
    False means nothing started and no callback follows. After true the handler
    gets exactly one `OnClosed`.
 2. Call `SendMessage(message, message_size)` with one UTF-8 JSON command: a
-   32-bit integer `id`, a `method` and optional `params`. The bytes are copied.
+   signed 32-bit integer `id`, a `method` and an optional `params` object. Any
+   other key is refused, except an empty or null `sessionId`. The bytes are copied.
    True means queued. Empty, non-UTF-8 or larger than 64 MiB input returns false.
 3. `OnMessage` delivers replies, events and refusals in order. The pointer is
    valid only during the callback.
@@ -38,7 +39,7 @@ app's memory, so return promptly when a busy page has many events.
 | 1 | Navigation, including to another site | The channel and its enabled domains stay |
 | 2 | Renderer crash | The channel stays and reports `Inspector.targetCrashed`; a new navigation resumes |
 | 3 | `Stop()`, view close or session close | `OnClosed` |
-| 4 | Channel failure, a message over 64 MiB, or DevTools not offered | `OnUnavailable`, then `OnClosed` |
+| 4 | Lost guest connection, channel failure, a message over 64 MiB, or DevTools not offered | `OnUnavailable`, then `OnClosed` |
 
 `OnClosed` is always the last callback and precedes the session's `OnClosed`.
 Pending commands get no reply after it. `GetDevTools()` then returns a new
@@ -50,9 +51,14 @@ that callback returns. A closed view returns null.
 The guest checks every command against a fixed list of methods before Chromium
 sees it: `kAllowedMethods` in
 [`cdp_gate.cc`](../src/brave/alloy/guest/devtools/cdp_gate.cc). Anything not
-listed is refused, also in an allowed domain. A refusal is a normal error reply with the
-command's `id`, code `-32601` and a reason. An allowed command can still fail
-with Chromium's own error.
+listed is refused, also in an allowed domain. A refusal is a normal error reply
+with the command's `id`, code `-32601` and a reason. An allowed command can still
+fail with Chromium's own error.
+
+Chromium never receives the app's text. The guest builds a new command from the
+`id`, `method` and `params` it checked, so a repeated key or an escaped key name
+can't mean one thing to the check and another to Chromium. The last of repeated
+keys counts.
 
 Allowed domains: `Runtime`, `Log`, `DOM`, `CSS`, `Page`, `Network`, `Fetch`,
 `IO` (`read` and `close`), `Performance` and `Emulation`, with these exceptions:
@@ -79,8 +85,9 @@ main target only; there is no way to attach to child targets.
 
 Network events and bodies are delivered live to the attached app. Alloy writes
 none of it to disk and keeps nothing after detach: detaching ends Chromium's
-DevTools session, which frees every buffer its domains held. A body from before
-a detach cannot be read after attaching again. The app owns what it received.
+DevTools session, which frees every buffer its domains held, including bodies
+kept with `enableDurableMessages`. A body from before a detach cannot be read
+after attaching again. The app owns what it received.
 
 `Page.navigate`, page scripts and `Fetch` rewrites remain subject to the
 [Network Guard](guard-api.md), Shields and the parental policy. CDP cannot admit

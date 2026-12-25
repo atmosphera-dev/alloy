@@ -135,6 +135,13 @@ class ClientState final : public ExtensionSink,
     std::lock_guard lock(mutex_);
     RetireLocked();
   }
+  void ViewEnded(ViewEnd end) override {
+    if (end == ViewEnd::kDisconnected) {
+      Fail();
+    } else {
+      Retire();
+    }
+  }
   void Wait() override {
     std::unique_lock lock(mutex_);
     cv_.wait(lock, [this] { return done_; });

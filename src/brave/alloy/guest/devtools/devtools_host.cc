@@ -96,9 +96,10 @@ bool DevToolsHost::SendPart(const std::string& payload) {
     case CdpReassembler::Status::kComplete:
       break;
   }
-  const auto gate = EvaluateCdpCommand(command);
+  // The app's own text ends here; Chromium only gets what the gate rebuilt.
+  const auto gate = EvaluateCdpCommand(std::exchange(command, {}));
   if (gate.allowed) {
-    Dispatch(command);
+    Dispatch(gate.command_json);
   } else {
     EmitMessage(gate.refusal_error_json);
   }

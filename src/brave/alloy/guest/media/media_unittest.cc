@@ -971,6 +971,43 @@ TEST(GuestPresentation, RecordingKeepsPositiveReferenceGapsWithinOneSourceGenera
   // The recorder must honor the timestamp without dropping samples.
   EXPECT_EQ(1440u, alloy::reference::RecordingSamplePosition(origin + 30000, origin, 48000));
 }
+TEST(GuestPresentation, RecorderAcceptsPacketsLessThanOneSampleEarly) {
+  constexpr uint64_t origin = 1860163, boundary = origin + 10000;
+  using alloy::reference::RecordingTarget;
+  EXPECT_EQ(480u, RecordingTarget(boundary, origin, 48000, 480));
+  for (uint64_t early : {1u, 10u, 20u})
+    EXPECT_EQ(480u, RecordingTarget(boundary - early, origin, 48000, 480)) << early;
+  // One sample is 20.83 us: 21 us early overlaps, and so does exactly one sample.
+  EXPECT_EQ(478u, RecordingTarget(boundary - 21, origin, 48000, 480));
+  EXPECT_EQ(480u, RecordingTarget(boundary, origin, 48000, 481));
+  EXPECT_EQ(0u, RecordingTarget(origin - 1, origin, 48000, 480));
+}
+TEST(GuestPresentation, RecorderKeepsLatePacketsAndGapsUnchanged) {
+  constexpr uint64_t origin = 1860163;
+  for (uint64_t late : {0u, 1u, 10u, 11u, 20u, 21u, 20000u}) {
+    const uint64_t reference = origin + 10000 + late;
+    EXPECT_EQ(alloy::reference::RecordingSamplePosition(reference, origin, 48000),
+              alloy::reference::RecordingTarget(reference, origin, 48000, 480)) << late;
+  }
+  constexpr auto max = std::numeric_limits<uint64_t>::max();
+  EXPECT_EQ(max, alloy::reference::RecordingTarget(max, 0, 1000001, 0));
+  EXPECT_EQ(0u, alloy::reference::RecordingTarget(0, 0, 48000, max));
+}
+TEST(GuestPresentation, RecorderFollowsContiguousMicrosecondReferencesAtAnyPhase) {
+  for (const uint32_t rate : {8000u, 44100u, 48000u, 96000u}) {
+    for (uint64_t phase : {0u, 1u, 250000u, 999999u}) {  // Millionths of a microsecond.
+      uint64_t cursor = 0;
+      const auto reference = [&](uint64_t frame) {
+        return 1000 + (phase + frame * 1000000 * 1000000 / rate) / 1000000;
+      };
+      for (int packet = 0; packet < 2000; ++packet) {
+        ASSERT_EQ(cursor, alloy::reference::RecordingTarget(reference(cursor), reference(0), rate, cursor))
+            << rate << " " << phase << " " << packet;
+        cursor += 441;
+      }
+    }
+  }
+}
 TEST(GuestPresentation, RecorderUsesAdmissionIntervalsEvenWhenPictureReferencesStep) {
   alloy::reference::PictureAdmissionTimeline timeline;
   uint64_t pts = 0;

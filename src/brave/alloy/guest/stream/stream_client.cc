@@ -12,6 +12,7 @@
 #include <thread>
 #include <utility>
 #include "base/strings/string_number_conversions.h"
+#include "brave/alloy/guest/stream/callback_queue.h"
 #include "brave/alloy/guest/stream/lease.h"
 #include "brave/alloy/guest/media/gpu_lease.h"
 #include "brave/alloy/guest/stream/input.h"
@@ -233,7 +234,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       auto pixels = fields[7].empty() ? nullptr : CefBinaryValue::Create(fields[7].data(), fields[7].size());
       std::lock_guard lock(mutex_);
       if (retired_ || owner != owner_ || generation != generation_) return;
-      tasks_.push_back([this, generation, pixels, scale, type = values[0], width = values[1], height = values[2],
+      QueueLatest(tasks_, CallbackStateKind::kCursor, [this, generation, pixels, scale, type = values[0], width = values[1], height = values[2],
                         hx = values[3], hy = values[4]] {
         handler_->OnCursor(type, pixels, width, height, hx, hy, scale, generation);
       });
@@ -260,7 +261,8 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       }
       std::lock_guard lock(mutex_);
       if (retired_ || owner != owner_ || generation != generation_) return;
-      tasks_.push_back([this, selection, bounds, generation] { handler_->OnImeBounds(selection, bounds, generation); });
+      QueueLatest(tasks_, CallbackStateKind::kImeBounds,
+          [this, selection, bounds, generation] { handler_->OnImeBounds(selection, bounds, generation); });
       cv_.notify_one();
     } else if (operation == "frame") {
       Accept(owner, payload, nullptr);
@@ -709,7 +711,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   void Run() {
     for (;;) {
       std::function<void()> task;
-      std::deque<Task> abandoned;
+      std::deque<CallbackTask> abandoned;
       bool skip = false;
       {
         std::unique_lock lock(mutex_);
@@ -753,11 +755,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
   std::shared_ptr<TimingReceipt> timing_receipt_;
   uint64_t timing_ticket_ = 0;
   CefRefPtr<AlloyGuestStreamHandler> handler_;
-  struct Task : std::function<void()> {
-    using std::function<void()>::function;
-    bool terminal = false;
-  };
-  std::deque<Task> tasks_;
+  std::deque<CallbackTask> tasks_;
   bool revoked_ = false;
   std::map<uint64_t, Pending> pending_;
   struct CpuObservation {

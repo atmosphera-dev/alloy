@@ -16,6 +16,7 @@ _implementation = [
   "stream/frame_info.h",
   "stream/frame_membership.h",
   "stream/lease.h", "stream/lease.cc", "stream/stream_client.h", "stream/stream_client.cc",
+  "stream/callback_queue.h",
   "stream/view.h", "stream/view.cc", "stream/shared_input.cc",
   "stream/click_sequence.h", "stream/native_key_dispatch.h",
   "stream/gpu_recovery.h", "stream/picture_pools.h",
@@ -298,6 +299,28 @@ test("alloy_guest_acceptance_unittests") {
   deps = [ "//base/test:run_all_unittests", "//testing/gtest" ]
 }
 
+executable("alloy_reference_audio_quantization") {
+  testonly = true
+  # Standalone actual-Player regression: same implementation and native link
+  # dependencies as alloy_guest_media_consumer, with a synthetic public source.
+  include_dirs = [ "//third_party/libdrm/src/include/drm" ]
+  sources = [ "media/reference_audio_quantization_consumer.cc",
+              "media/reference_player.cc", "media/reference_player.h",
+              "media/reference_timeline.h", "media/reference_picture.h", "media/reference_picture.cc",
+              "media/reference_audio_device.h", "media/reference_video_pipe.h", "media/reference_mux.h",
+              "media/reference_receipts.h",
+              "media/reference_wayland.h", "media/reference_wayland.cc", "media/reference_input.h",
+              "media/reference_clipboard.cc", "media/reference_clipboard.h" ]
+  deps = [ "//cef:libcef", "//cef:libcef_dll_wrapper", "//third_party/wayland:wayland_client",
+           "//third_party/wayland-protocols:xdg_shell_protocol",
+           "//third_party/wayland-protocols:linux_dmabuf_protocol",
+           "//third_party/wayland-protocols:viewporter_protocol",
+           "//third_party/wayland-protocols:presentation_time_protocol" ]
+  configs += [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
+  libs = [ "pulse-simple", "pulse", "cairo" ]
+  use_libcxx_modules = false
+}
+
 executable("alloy_regular_input_probe") {
   testonly = true
   sources = [ "media/regular_input_probe.cc", "media/reference_input.h",
@@ -324,6 +347,7 @@ test("alloy_guest_media_unittests") {
 source_set("stream_client_test_support") {
   testonly = true
   sources = [ "stream/input.cc", "stream/lease.cc", "stream/stream_client.cc",
+              "stream/callback_queue.h",
               "stream/stream_client_unittest.cc" ]
   deps = [ ":foundation", "media:gpu", "//cef:libcef", "//cef:cef_make_headers", "//testing/gtest" ]
   configs += [ "//cef:libcef_autogen_config", "//cef:libcef_includes_config" ]

@@ -17,9 +17,11 @@
 
 #include "brave/alloy/guest/media/gpu_lease.h"
 #include "brave/alloy/guest/media/gpu_pool.h"
+#include "brave/alloy/guest/stream/callback_queue.h"
 #include "brave/alloy/guest/stream/lease.h"
 #include "brave/alloy/guest/stream/input.h"
 #include "brave/alloy/guest/session/view_referee.h"
+#include "include/cef_api_hash.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace alloy::guest::stream {
@@ -70,7 +72,8 @@ class Handler final : public AlloyGuestStreamHandler {
       picture.set_value(std::move(frame));
     }
   }
-  void OnPopup(bool, const CefRect&, uint64_t) override {
+  void OnPopup(bool, const CefRect&, uint64_t generation) override {
+    if (record_state) events.push_back("popup:" + std::to_string(generation));
     if (!popup_) return;
     popup_->set_value();
     popup_.reset();
@@ -79,8 +82,21 @@ class Handler final : public AlloyGuestStreamHandler {
                     int, bool, const CefRect&) override {}
   void OnWindowRetired(uint64_t, const CefString&) override {}
   void OnInteraction(CefRefPtr<AlloyGuestInteraction>) override {}
-  void OnCursor(int, CefRefPtr<CefBinaryValue>, int, int, int, int, double, uint64_t) override {}
-  void OnImeBounds(const CefRange&, const std::vector<CefRect>&, uint64_t) override {}
+  void OnCursor(int type, CefRefPtr<CefBinaryValue> pixels, int width, int height,
+                int hx, int hy, double scale, uint64_t generation) override {
+    if (!record_state) return;
+    events.push_back("cursor:" + std::to_string(generation));
+    std::string bytes(pixels ? pixels->GetSize() : 0, '\0');
+    if (pixels) EXPECT_EQ(bytes.size(), pixels->GetData(bytes.data(), bytes.size(), 0));
+    cursors.push_back({type, width, height, hx, hy, scale, std::move(bytes)});
+    if (on_cursor) on_cursor();
+  }
+  void OnImeBounds(const CefRange& selection, const std::vector<CefRect>& bounds,
+                   uint64_t generation) override {
+    if (!record_state) return;
+    events.push_back("ime:" + std::to_string(generation));
+    ime.push_back({selection, bounds});
+  }
   void OnPresentationTiming(uint64_t epoch, bool, uint64_t, uint64_t, uint64_t) override {
     events.push_back("timing:" + std::to_string(epoch));
     last_epoch = epoch;
@@ -96,6 +112,16 @@ class Handler final : public AlloyGuestStreamHandler {
   unsigned receipts = 0;
   std::vector<std::string> events;
   std::function<void(uint64_t)> on_frame;
+  bool record_state = false;
+  struct CursorValue {
+    int type, width, height, hx, hy;
+    double scale;
+    std::string pixels;
+  };
+  struct ImeValue { CefRange selection; std::vector<CefRect> bounds; };
+  std::vector<CursorValue> cursors;
+  std::vector<ImeValue> ime;
+  std::function<void()> on_cursor;
 
  private:
   bool first_picture_ = false;
@@ -133,10 +159,23 @@ struct StreamFixture {
   }
   ~StreamFixture() { if (sink) { sink->Retire(); sink->Wait(); } }
 
-  void Event(std::string operation, std::vector<std::string> fields) {
+  void Event(std::string operation, std::vector<std::string> fields, Owner owner = kOwner) {
     std::string payload;
     ASSERT_TRUE(PackFields(fields, &payload));
-    sink->Event(kOwner, std::move(operation), std::move(payload));
+    sink->Event(owner, std::move(operation), std::move(payload));
+  }
+
+  void StateEvents(Owner owner, uint64_t generation, int value) {
+    // Custom cursors create real CEF values, which need the API version set.
+    ASSERT_NE(nullptr, cef_api_hash(CEF_API_VERSION, 0));
+    const auto gen = std::to_string(generation), coordinate = std::to_string(value);
+    Event("cursor", {gen, std::to_string(CT_CUSTOM), "2", "2", "1", "0", "2",
+                     std::string(16, static_cast<char>(value))}, owner);
+    Event("ime-bounds", {gen, "{\"selection\":[1,2],\"bounds\":[[" + coordinate +
+          ",3,4,5],[6,7,0,8]]}"}, owner);
+  }
+  void PopupEvent(Owner owner, uint64_t generation) {
+    Event("popup", {std::to_string(generation), "1", "1", "2", "3", "4", "DIP"}, owner);
   }
 
   std::shared_ptr<ExtensionSink> sink;
@@ -147,6 +186,141 @@ struct StreamFixture {
   std::shared_ptr<ViewReferee> referee = std::make_shared<ViewReferee>(kOwner.view);
   std::function<void()> publish;
 };
+
+TEST(GuestCallbackQueue, LatestValueReplacesAndReleasesPendingOne) {
+  for (auto kind : {CallbackStateKind::kCursor, CallbackStateKind::kImeBounds}) {
+    std::deque<CallbackTask> queue;
+    std::weak_ptr<int> previous;
+    int delivered = 0;
+    for (int value = 1; value <= 1000; ++value) {
+      auto payload = std::make_shared<int>(value);
+      QueueLatest(queue, kind, [payload, &delivered] { delivered = *payload; });
+      EXPECT_TRUE(previous.expired());
+      previous = payload;
+      ASSERT_EQ(1u, queue.size());
+    }
+    queue.front()();
+    EXPECT_EQ(1000, delivered);
+  }
+}
+
+TEST(GuestCallbackQueue, LatestValueKeepsOtherWorkAndTakesItsOwnPosition) {
+  std::deque<CallbackTask> queue;
+  std::vector<std::string> events;
+  QueueLatest(queue, CallbackStateKind::kCursor, [&] { events.push_back("old-cursor"); });
+  queue.push_back([&] { events.push_back("ordinary"); });
+  queue.push_back([&] { events.push_back("terminal"); });
+  queue.back().terminal = true;
+  QueueLatest(queue, CallbackStateKind::kImeBounds, [&] { events.push_back("ime"); });
+  QueueLatest(queue, CallbackStateKind::kCursor, [&] { events.push_back("cursor"); });
+  for (auto& task : queue) task();
+  EXPECT_EQ((std::vector<std::string>{"ordinary", "terminal", "ime", "cursor"}), events);
+}
+
+void ExpectState(const Handler& handler, size_t index, int value) {
+  ASSERT_LT(index, handler.cursors.size());
+  const auto& cursor = handler.cursors[index];
+  EXPECT_EQ(CT_CUSTOM, cursor.type);
+  EXPECT_EQ(2, cursor.width);
+  EXPECT_EQ(2, cursor.height);
+  EXPECT_EQ(1, cursor.hx);
+  EXPECT_EQ(0, cursor.hy);
+  EXPECT_EQ(2, cursor.scale);
+  EXPECT_EQ(std::string(16, static_cast<char>(value)), cursor.pixels);
+  ASSERT_LT(index, handler.ime.size());
+  const auto& ime = handler.ime[index];
+  EXPECT_EQ(1u, ime.selection.from);
+  EXPECT_EQ(2u, ime.selection.to);
+  ASSERT_EQ(2u, ime.bounds.size());
+  EXPECT_EQ(CefRect(value, 3, 4, 5), ime.bounds[0]);
+  EXPECT_EQ(CefRect(6, 7, 0, 8), ime.bounds[1]);
+}
+
+TEST(GuestStreamClient, StalledHandlerReceivesOnlyTheLatestCursorAndImeBounds) {
+  StreamFixture f;
+  CefRefPtr<Handler> handler = new Handler;
+  handler->record_state = true;
+  auto release = handler->GateConfiguration();
+  auto entered = handler->entered.get_future();
+  auto popup = handler->WatchNextPopup();
+  ASSERT_TRUE(f.stream->Start(handler, 2, 1024));
+  f.Event("configured", {"5", "10", "10", "1"});
+  ASSERT_EQ(std::future_status::ready, entered.wait_for(std::chrono::seconds(3)));
+  f.StateEvents(kOwner, 5, 1);
+  f.Event("native-frame-clock", {"5", "91", "1", "1", "2", "3"});
+  for (int value = 2; value <= 127; ++value) f.StateEvents(kOwner, 5, value);
+  f.PopupEvent(kOwner, 5);
+  release.Release();
+  ASSERT_EQ(std::future_status::ready, popup.wait_for(std::chrono::seconds(3)));
+  f.sink->Retire();
+  f.sink->Wait();
+  EXPECT_EQ(1u, handler->cursors.size());
+  EXPECT_EQ(1u, handler->ime.size());
+  ExpectState(*handler, 0, 127);
+  EXPECT_EQ((std::vector<std::string>{"configured:5", "timing:91", "cursor:5",
+                                      "ime:5", "popup:5", "closed"}), handler->events);
+}
+
+// The guest never repeats an unchanged cursor, so a resize or navigation behind
+// a pending one must not lose it: the app would keep showing the older cursor.
+TEST(GuestStreamClient, PendingCursorAndImeBoundsSurviveGeometryAndDocumentChanges) {
+  for (bool navigate : {false, true}) {
+    SCOPED_TRACE(navigate);
+    StreamFixture f;
+    CefRefPtr<Handler> handler = new Handler;
+    handler->record_state = true;
+    auto release = handler->GateConfiguration();
+    auto entered = handler->entered.get_future();
+    auto popup = handler->WatchNextPopup();
+    ASSERT_TRUE(f.stream->Start(handler, 2, 1024));
+    f.Event("configured", {"5", "10", "10", "1"});
+    ASSERT_EQ(std::future_status::ready, entered.wait_for(std::chrono::seconds(3)));
+    f.StateEvents(kOwner, 5, 7);
+    Owner owner = kOwner;
+    if (navigate) { ++owner.document; f.sink->OwnerChanged(owner); }
+    f.Event("configured", {"6", "20", "20", "1"}, owner);
+    f.PopupEvent(owner, 6);
+    release.Release();
+    ASSERT_EQ(std::future_status::ready, popup.wait_for(std::chrono::seconds(3)));
+    f.sink->Retire();
+    f.sink->Wait();
+    EXPECT_EQ(1u, handler->cursors.size());
+    ExpectState(*handler, 0, 7);
+    EXPECT_EQ((std::vector<std::string>{"configured:5", "cursor:5", "ime:5",
+                                        "configured:6", "popup:6", "closed"}), handler->events);
+  }
+}
+
+TEST(GuestStreamClient, ClaimedCursorAndLatestPendingCursorOwnIndependentPayloads) {
+  std::promise<void> entered, leave;
+  auto entered_future = entered.get_future(), leave_future = leave.get_future();
+  StreamFixture f;
+  CefRefPtr<Handler> handler = new Handler;
+  handler->record_state = true;
+  ScopedCallbackRelease release(leave);
+  handler->on_cursor = [&, receiver = handler.get()] {
+    if (receiver->cursors.size() == 1) {
+      entered.set_value();
+      leave_future.wait();
+    }
+  };
+  auto popup = handler->WatchNextPopup();
+  ASSERT_TRUE(f.stream->Start(handler, 2, 1024));
+  f.Event("configured", {"5", "10", "10", "1"});
+  f.StateEvents(kOwner, 5, 1);
+  ASSERT_EQ(std::future_status::ready, entered_future.wait_for(std::chrono::seconds(3)));
+  for (int value = 2; value <= 127; ++value) f.StateEvents(kOwner, 5, value);
+  f.PopupEvent(kOwner, 5);
+  release.Release();
+  ASSERT_EQ(std::future_status::ready, popup.wait_for(std::chrono::seconds(3)));
+  f.sink->Retire();
+  f.sink->Wait();
+  ASSERT_EQ(2u, handler->cursors.size());
+  EXPECT_EQ(std::string(16, '\1'), handler->cursors[0].pixels);
+  EXPECT_EQ(std::string(16, static_cast<char>(127)), handler->cursors[1].pixels);
+  EXPECT_EQ((std::vector<std::string>{"configured:5", "cursor:5", "cursor:5",
+                                      "ime:5", "popup:5", "closed"}), handler->events);
+}
 
 TEST(GuestStreamClient, SinkAlreadyOwnsRefereeAtAttachmentPublication) {
   for (bool terminal : {false, true}) {

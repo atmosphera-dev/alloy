@@ -169,6 +169,28 @@ navigation. Profile-wide configuration survives. See [site records](site-records
 for callback ordering and the honest deletion boundary. [Decay](profile-decay.md)
 is persisted policy; [idle/auto-lock](profile-auto-lock.md) is runtime policy.
 
+### Site stores and their lifetime
+
+`RecordStores` (`brave/alloy/site_records/record_stores.h`) is the one owner of
+native databases kept in site records, one instance per unlocked generation.
+`content/browser/alloy_record_stores.h` is the one way to reach it. It returns
+nothing for memory-only and stateless contexts, for partitions other than the
+default one and for a locked profile, and it names no record for embedded,
+nonce or opaque storage keys. A store that does not ask stays in memory. **No
+store uses it yet**: cookies and site storage are still lost on lock and quit.
+
+The native object that owns a database holds a `RecordShard` until the database
+is closed. One store of a record is open at a time; the next open waits.
+
+| # | Event | Order |
+|---|---|---|
+| 1 | Lock or quit | Contexts end, every store closes and saves, settings are flushed, keys are wiped |
+| 2 | Last profile reference dropped | The profile stays unlocked until the stores of its ended contexts have closed |
+| 3 | Deletion, delete-all, decay | The key goes first, so an open store can only fail. Completion waits until the site has no open store |
+
+Rows 1 and 2 wait at most two seconds. After that the keys are wiped anyway, and
+a lock reports an I/O error instead of success. Row 3 has no time limit.
+
 ### Native first-party working state
 
 Record deletion also retires the native working state of every attached request

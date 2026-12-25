@@ -1,0 +1,285 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "brave/alloy/site_records/record_stores.h"
+
+#include <algorithm>
+
+#include "base/check.h"
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
+#include "base/task/bind_post_task.h"
+#include "brave/alloy/site_records/native_profile_configuration.h"
+
+namespace alloy::site_records {
+namespace {
+
+const char kRecordStores = 0;
+class StoresData final : public base::SupportsUserData::Data {
+ public:
+  explicit StoresData(scoped_refptr<RecordStores> stores) : stores(std::move(stores)) {}
+  const scoped_refptr<RecordStores> stores;
+};
+
+void RunAll(std::vector<base::OnceClosure> tasks) {
+  for (auto& task : tasks) std::move(task).Run();
+}
+
+}  // namespace
+
+struct RecordStores::Request {
+  GURL url;
+  url::Origin origin;
+  Key key;
+  Admission admission;
+  // Bound to the caller's sequence.
+  base::OnceClosure close;
+  Opened opened;
+  scoped_refptr<base::SequencedTaskRunner> runner;
+};
+struct RecordStores::Lease {
+  Key key;
+  base::OnceClosure close;
+};
+struct RecordStores::Waiter {
+  // Empty means every site.
+  std::string domain;
+  base::OnceCallback<void(bool)> done;
+};
+
+RecordShard::RecordShard(scoped_refptr<RecordStores> owner, uint64_t lease, std::string domain,
+                         StorePurpose purpose, std::shared_ptr<RecordFileSystem> files,
+                         RecordCapability capability, std::unique_ptr<RecordSqliteVfs> vfs)
+    : owner_(std::move(owner)), lease_(lease), domain_(std::move(domain)), purpose_(purpose),
+      files_(std::move(files)), capability_(std::move(capability)), vfs_(std::move(vfs)) {}
+RecordShard::~RecordShard() {
+  // Checks that the database is closed before anyone is told that it is.
+  vfs_.reset();
+  owner_->Released(lease_);
+}
+sql::DatabaseOptions RecordShard::Options(sql::DatabaseOptions options) const {
+  return vfs_->Options(std::move(options));
+}
+void RecordShard::ReportError(FileStatus status) const {
+  if (status != FileStatus::kOk && !IsAdmissionRefusal(status)) owner_->on_error_.Run(status);
+}
+
+RecordStores::RecordStores(std::shared_ptr<RecordFileSystem> files, ErrorCallback on_error)
+    : files_(std::move(files)), on_error_(std::move(on_error)) {
+  CHECK(files_);
+  CHECK(on_error_);
+}
+RecordStores::~RecordStores() = default;
+
+void RecordStores::Open(const GURL& url, const url::Origin& origin, StorePurpose purpose,
+                        Admission admission, base::OnceClosure close, Opened opened) {
+  auto runner = base::SequencedTaskRunner::GetCurrentDefault();
+  auto domain = RecordDomainForPrincipal(url, origin);
+  if (domain.empty()) {
+    runner->PostTask(FROM_HERE, base::BindOnce(std::move(opened), FileStatus::kDenied, nullptr));
+    return;
+  }
+  auto request = std::make_unique<Request>();
+  request->url = url;
+  request->origin = origin;
+  request->key = {std::move(domain), purpose};
+  request->admission = admission;
+  request->close = base::BindPostTask(runner, std::move(close));
+  request->opened = std::move(opened);
+  request->runner = runner;
+  {
+    base::AutoLock lock(lock_);
+    if (!closing_) {
+      const auto key = request->key;
+      if (!active_.insert(key).second) {
+        waiting_[key].push_back(std::move(request));
+        return;
+      }
+      runner->PostTask(FROM_HERE, base::BindOnce(&RecordStores::Start,
+          base::WrapRefCounted(this), std::move(request)));
+      return;
+    }
+  }
+  runner->PostTask(FROM_HERE,
+      base::BindOnce(std::move(request->opened), FileStatus::kDenied, nullptr));
+}
+
+FileStatus RecordStores::OpenRecord(const Request& request,
+                                    std::shared_ptr<RecordFileSystem>* files,
+                                    RecordCapability* capability,
+                                    std::unique_ptr<RecordSqliteVfs>* vfs) {
+  RecordInfo record;
+  auto status = files_->ResolveRecord(request.url, request.origin,
+      request.admission == Admission::kCreate, &record);
+  if (status != FileStatus::kOk) return status;
+  *capability = files_->Capability(record.id, request.key.second);
+  // During delete-all an existing record still resolves, but it must not open.
+  status = files_->CheckAccess(*capability, request.key.second, StorageAccess::kWriteRecordFiles);
+  if (status != FileStatus::kOk) return status;
+  *files = files_;
+  return RecordSqliteVfs::Create(files_, *capability, request.key.second, vfs);
+}
+
+void RecordStores::Start(std::unique_ptr<Request> request) {
+  std::shared_ptr<RecordFileSystem> files;
+  RecordCapability capability;
+  std::unique_ptr<RecordSqliteVfs> vfs;
+  auto status = OpenRecord(*request, &files, &capability, &vfs);
+  scoped_refptr<RecordShard> shard;
+  std::vector<base::OnceClosure> after;
+  {
+    base::AutoLock lock(lock_);
+    if (status == FileStatus::kOk && closing_) status = FileStatus::kDenied;
+    if (status == FileStatus::kOk) {
+      const auto id = ++next_id_;
+      const auto& [domain, purpose] = request->key;
+      // A retirement or close that began meanwhile already waits for this key.
+      const bool leaving = std::ranges::any_of(waiters_, [&](const auto& entry) {
+        return entry.second.domain == domain;
+      });
+      if (leaving) after.push_back(std::move(request->close));
+      leases_.emplace(id, Lease{request->key, std::move(request->close)});
+      shard = base::WrapRefCounted(new RecordShard(base::WrapRefCounted(this), id, domain, purpose,
+          std::move(files), std::move(capability), std::move(vfs)));
+    } else {
+      after = Finish(request->key);
+    }
+  }
+  // Absence and refusals are answers. Anything else is damage or an I/O fault.
+  if (status != FileStatus::kOk && status != FileStatus::kNotFound && !IsAdmissionRefusal(status))
+    on_error_.Run(status);
+  std::move(request->opened).Run(status, std::move(shard));
+  RunAll(std::move(after));
+}
+
+void RecordStores::Released(uint64_t id) {
+  std::vector<base::OnceClosure> after;
+  {
+    base::AutoLock lock(lock_);
+    const auto lease = leases_.find(id);
+    CHECK(lease != leases_.end());
+    const auto key = lease->second.key;
+    leases_.erase(lease);
+    after = Finish(key);
+  }
+  RunAll(std::move(after));
+}
+
+std::vector<base::OnceClosure> RecordStores::Finish(const Key& key) {
+  std::vector<base::OnceClosure> finished;
+  const auto waiting = waiting_.find(key);
+  if (waiting != waiting_.end()) {
+    // The key stays active for the next caller, on that caller's sequence.
+    auto next = std::move(waiting->second.front());
+    waiting->second.pop_front();
+    if (waiting->second.empty()) waiting_.erase(waiting);
+    auto runner = next->runner;
+    runner->PostTask(FROM_HERE, base::BindOnce(&RecordStores::Start,
+        base::WrapRefCounted(this), std::move(next)));
+    return finished;
+  }
+  active_.erase(key);
+  for (auto it = waiters_.begin(); it != waiters_.end();) {
+    if (InUse(it->second.domain)) {
+      ++it;
+      continue;
+    }
+    finished.push_back(base::BindOnce(std::move(it->second.done), true));
+    it = waiters_.erase(it);
+  }
+  return finished;
+}
+
+bool RecordStores::InUse(const std::string& domain) const {
+  return domain.empty() ? !active_.empty() : std::ranges::any_of(active_,
+      [&](const Key& key) { return key.first == domain; });
+}
+
+std::vector<base::OnceClosure> RecordStores::Refuse(const std::string& domain, FileStatus status) {
+  std::vector<base::OnceClosure> refused;
+  std::erase_if(waiting_, [&](auto& entry) {
+    if (!domain.empty() && entry.first.first != domain) return false;
+    for (auto& request : entry.second)
+      refused.push_back(base::BindPostTask(request->runner,
+          base::BindOnce(std::move(request->opened), status, nullptr)));
+    return true;
+  });
+  return refused;
+}
+
+void RecordStores::AddWaiter(std::string domain, base::TimeDelta limit,
+                             base::OnceCallback<void(bool)> done) {
+  bool idle;
+  {
+    base::AutoLock lock(lock_);
+    idle = !InUse(domain);
+    if (!idle) {
+      auto runner = base::SequencedTaskRunner::GetCurrentDefault();
+      const auto id = ++next_id_;
+      waiters_.emplace(id, Waiter{std::move(domain), base::BindPostTask(runner, std::move(done))});
+      if (!limit.is_max())
+        runner->PostDelayedTask(FROM_HERE,
+            base::BindOnce(&RecordStores::Expire, base::WrapRefCounted(this), id), limit);
+    }
+  }
+  if (idle) std::move(done).Run(true);
+}
+
+void RecordStores::Expire(uint64_t id) {
+  base::OnceCallback<void(bool)> done;
+  {
+    base::AutoLock lock(lock_);
+    const auto waiter = waiters_.find(id);
+    if (waiter == waiters_.end()) return;
+    done = std::move(waiter->second.done);
+    waiters_.erase(waiter);
+  }
+  std::move(done).Run(false);
+}
+
+void RecordStores::Retire(const GURL& url, const url::Origin& origin, base::OnceClosure done) {
+  const auto domain = RecordDomainForPrincipal(url, origin);
+  CHECK(!domain.empty());
+  std::vector<base::OnceClosure> tasks;
+  {
+    base::AutoLock lock(lock_);
+    tasks = Refuse(domain, FileStatus::kBusy);
+    for (auto& [id, lease] : leases_)
+      if (lease.key.first == domain && lease.close) tasks.push_back(std::move(lease.close));
+  }
+  RunAll(std::move(tasks));
+  AddWaiter(domain, base::TimeDelta::Max(), base::IgnoreArgs<bool>(std::move(done)));
+}
+
+void RecordStores::CloseAll(base::TimeDelta limit, base::OnceCallback<void(bool)> done) {
+  std::vector<base::OnceClosure> tasks;
+  {
+    base::AutoLock lock(lock_);
+    closing_ = true;
+    tasks = Refuse({}, FileStatus::kDenied);
+    for (auto& [id, lease] : leases_)
+      if (lease.close) tasks.push_back(std::move(lease.close));
+  }
+  RunAll(std::move(tasks));
+  AddWaiter({}, limit, std::move(done));
+}
+
+void RecordStores::WhenUnused(base::TimeDelta limit, base::OnceClosure done) {
+  AddWaiter({}, limit, base::IgnoreArgs<bool>(std::move(done)));
+}
+
+bool RecordStores::HasOpenStoresForTesting() const {
+  base::AutoLock lock(lock_);
+  return InUse({});
+}
+
+void SetRecordStores(NativeProfileConfiguration& configuration,
+                     scoped_refptr<RecordStores> stores) {
+  CHECK(stores);
+  configuration.SetConsumerData(&kRecordStores, std::make_unique<StoresData>(std::move(stores)));
+}
+scoped_refptr<RecordStores> GetRecordStores(const NativeProfileConfiguration& configuration) {
+  const auto* data = static_cast<const StoresData*>(configuration.GetConsumerData(&kRecordStores));
+  return data ? data->stores : nullptr;
+}
+
+}  // namespace alloy::site_records

@@ -314,11 +314,19 @@ def sdk_cases(out, evidence, cases=('guest', 'local-state-legacy', 'local-state-
         print('PASS settings-sdk-'+name, flush=True)
 
 
+def check_site_data(out, evidence):
+    """Cookies, localStorage and IndexedDB of many sites through every profile ending."""
+    from profile_site_data import run
+    failed = run(out, evidence, profile_hashes)
+    assert not failed, f'{len(failed)} site-data checks failed, see site-data-results.json'
+    print('PASS encrypted-site-data', flush=True)
+
+
 def main():
     """Run isolated SDK/store phases and retain deletion, decay and lock boundary receipts."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--check', choices=['encrypted', 'delete', 'keyring'], required=True)
+    parser.add_argument('--check', choices=['encrypted', 'delete', 'keyring', 'site-data'], required=True)
     parser.add_argument('--sdk-case', choices=['guest'])
     parser.add_argument('--phase', choices=['write', 'live', 'all-live'], help='Focused browser phase and its required setup')
     parser.add_argument('--inside', action='store_true')
@@ -362,6 +370,10 @@ def main():
         if args.sdk_case:
             sdk_cases(out, evidence, (args.sdk_case,))
             save(evidence/'result.json', dict(pass_=True, sdk_case=args.sdk_case, config=out.name))
+            return 0
+        if args.check == 'site-data':
+            check_site_data(out, evidence)
+            save(evidence/'result.json', dict(pass_=True, config=out.name, site_data=True))
             return 0
         if args.check == 'encrypted' and not args.phase:
             sdk_cases(out, evidence)
@@ -478,6 +490,8 @@ def main():
             results.append(dict(phase=phase, exit=0, domain_scan_matches=0))
             save(evidence/'stages.json', results)
             print('PASS encrypted-native-'+phase, flush=True)
+        if args.check == 'encrypted' and not args.phase:
+            check_site_data(out, evidence)
         save(evidence/'result.json', dict(pass_=True, config=out.name, results=results, focused_phase=args.phase,
               actual_native_profile_and_cef_settings=True, cold_record_deletion='after-delete' in phases,
               native_profile_metadata_cold_read_and_site_deletion_preserved='after-delete' in phases,

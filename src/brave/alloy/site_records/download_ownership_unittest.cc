@@ -147,5 +147,16 @@ TEST_F(DownloadOwnershipTest, NotificationsFindTheContextThatShowedThem) {
   EXPECT_EQ("managed", NotificationPlatformBridge::GetProfileId(managed));
 }
 
+TEST_F(DownloadOwnershipTest, OnlyOrdinaryProfilesWriteNotificationPictures) {
+  auto memory = Unmanaged();
+  RequestContextPolicy::AttachMemory(*memory);
+  auto stateless = Unmanaged();
+  RequestContextPolicy::AttachStateless(*stateless, NetworkState::kKeep);
+  EXPECT_FALSE(NotificationPlatformBridge::MayWriteFiles(*memory));
+  EXPECT_FALSE(NotificationPlatformBridge::MayWriteFiles(*stateless));
+  EXPECT_TRUE(NotificationPlatformBridge::MayWriteFiles(
+      *manager_.CreateTestingProfile("managed")));
+}
+
 }  // namespace
 }  // namespace alloy::site_records

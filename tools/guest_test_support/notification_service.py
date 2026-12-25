@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""A desktop notification service for tests: reports each notification on stdout,
-and clicks or dismisses one when told to on stdin."""
+"""A desktop notification service for tests: reports each notification as a JSON line
+on stdout, and clicks or dismisses one when told to on stdin."""
+import json
 import sys
 import threading
 
@@ -24,6 +25,10 @@ INTERFACE = Gio.DBusNodeInfo.new_for_xml("""<node><interface name="org.freedeskt
 DISMISSED, CLOSED_BY_CALL = 2, 3
 
 
+def report(event, number=0, **details):
+    print(json.dumps(dict(details, event=event, number=number)), flush=True)
+
+
 class Service:
     def __init__(self, connection):
         self.connection = connection
@@ -34,26 +39,27 @@ class Service:
 
     def call(self, _connection, _sender, _path, _interface, method, parameters, invocation):
         if method == 'GetCapabilities':
-            result = GLib.Variant('(as)', (['actions', 'body', 'persistence'],))
+            result = GLib.Variant('(as)', (['actions', 'body', 'body-images', 'body-markup', 'persistence'],))
         elif method == 'GetServerInformation':
             result = GLib.Variant('(ssss)', ('probe', 'alloy', '1', '1.2'))
         elif method == 'Notify':
-            replaced = parameters.unpack()[1]
+            _app, replaced, icon, title, body, actions, hints, _timeout = parameters.unpack()
             self.last = self.last if replaced else self.last + 1
             number = replaced or self.last
             result = GLib.Variant('(u)', (number,))
-            print('shown', number, flush=True)
+            report('shown', number, title=title, body=body, actions=actions[::2],
+                   pictures=[icon, *(hints.get(key) for key in ('image-path', 'image-data'))])
         else:
             result = None
             number = parameters.unpack()[0]
-            print('closed', number, flush=True)
+            report('closed', number)
             self.signal('NotificationClosed', '(uu)', number, CLOSED_BY_CALL)
         invocation.return_value(result)
 
     def command(self, line):
-        verb, number = line.split()
+        verb, number, *action = line.split()
         if verb == 'click':
-            self.signal('ActionInvoked', '(us)', int(number), 'default')
+            self.signal('ActionInvoked', '(us)', int(number), *(action or ['default']))
         else:
             self.signal('NotificationClosed', '(uu)', int(number), DISMISSED)
 
@@ -71,7 +77,7 @@ def acquired(connection, _name):
 
 def main():
     Gio.bus_own_name(Gio.BusType.SESSION, NAME, Gio.BusNameOwnerFlags.NONE, acquired,
-                     lambda *_: print('ready', flush=True), lambda *_: sys.exit('the name is taken'))
+                     lambda *_: report('ready'), lambda *_: sys.exit('the name is taken'))
     GLib.MainLoop().run()
 
 

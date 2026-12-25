@@ -16,6 +16,7 @@ from pathlib import Path
 import queue
 import select
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,7 @@ import threading
 import time
 import traceback
 from urllib.parse import parse_qs, urlsplit
+import zlib
 
 from guest_test_support.sdk_compile import compile_consumer
 from workspace import temp_path, validate_output, workspace_path
@@ -39,6 +41,17 @@ SECRET_FOLDER = 'privatefolder'
 WAIT = 60  # Only ends a stuck case; no result depends on how long something takes.
 
 BODY = bytes(range(251)) * 4000
+
+
+def png(size):
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    rows = b''.join(b'\0' + b'\x20\x60\xa0' * size for _ in range(size))
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', size, size, 8, 2, 0, 0, 0)) +
+            chunk(b'IDAT', zlib.compress(rows)) + chunk(b'IEND', b''))
+
+
+PNG = png(64)
 SMALL = bytes((index * 7) % 256 for index in range(5000))
 BYTES = 'Uint8Array.from({length:5000},(_,i)=>(i*7)%256)'
 LINK = "const a=document.createElement('a');a.id='go';a.textContent='go';document.body.append(a);"
@@ -71,7 +84,7 @@ onactivate = event => event.waitUntil(clients.claim());
 const tell = async text => (await clients.matchAll()).forEach(client => client.postMessage(text));
 onsync = event => event.waitUntil(tell('sync ' + event.tag));
 onnotificationclick = event => event.waitUntil((async () => {
-  await tell('click ' + event.notification.tag);
+  await tell(event.action ? 'button ' + event.action : 'click ' + event.notification.tag);
   if (event.notification.tag === 'opens') {
     await clients.openWindow('/page?kind=none').catch(() => null);
     await tell('opened');
@@ -120,6 +133,8 @@ def site_server():
                 self.reply((PAGE % script).encode(), 'text/html')
             elif url.path == '/worker.js':
                 self.reply(WORKER.encode(), 'text/javascript')
+            elif url.path in ('/icon.png', '/image.png'):
+                self.reply(PNG, 'image/png')
             elif url.path.endswith('/bytes'):
                 self.reply(BODY, 'application/octet-stream')
             elif url.path.endswith('.zip'):
@@ -504,22 +519,22 @@ class NotificationService:
             [sys.executable, SUPPORT / 'notification_service.py'], env=environment, text=True,
             bufsize=1, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.lines = queue.Queue()
-        threading.Thread(target=lambda: [self.lines.put(line.split()) for line in self.process.stdout],
+        threading.Thread(target=lambda: [self.lines.put(json.loads(line)) for line in self.process.stdout],
                          daemon=True).start()
         self.expect('ready')
 
     def expect(self, what, number=None):
-        """Skips to the next report of this kind and returns its notification number."""
+        """Skips to the next report of this kind."""
         while True:
             try:
-                kind, *rest = self.lines.get(timeout=WAIT)
+                row = self.lines.get(timeout=WAIT)
             except queue.Empty:
                 raise AssertionError(f'the notification service saw no "{what}"') from None
-            if kind == what and (number is None or rest == [number]):
-                return rest[0] if rest else None
+            if row['event'] == what and number in (None, row['number']):
+                return row
 
-    def act(self, verb, number):
-        self.process.stdin.write(f'{verb} {number}\n')
+    def act(self, verb, shown, action=''):
+        self.process.stdin.write(f"{verb} {shown['number']} {action}\n")
 
 
 @contextmanager
@@ -574,14 +589,29 @@ def no_worker(case, app):
     return row['text']
 
 
+def picture_files(root):
+    return [str(path.relative_to(root)) for path in root.rglob('*')
+            if path.is_file() and PNG[:8] in path.read_bytes()]
+
+
+def only_text(case, shown):
+    """The desktop gets the words. The site's pictures never reach the disk, not even while shown."""
+    assert shown['title'] == 'probe title' and 'probe body' in shown['body'], shown
+    assert not any(shown['pictures']) and '<img' not in shown['body'], shown
+    temporary = listing(case.root / 'tmp')
+    assert not picture_files(case.root) and not temporary, (picture_files(case.root), temporary)
+
+
 def page_notification(case, app, service):
     app.send('script', 'view', code="""
-        window.shown = new Notification('probe title', {tag: 'page'});
+        window.shown = new Notification('probe title', {tag: 'page', body: 'probe body', icon: '/icon.png'});
         for (const kind of ['show', 'click', 'close', 'error'])
           shown['on' + kind] = () => console.log('page ' + kind);""")
     said(app, 'page show')
     if service:
-        service.act('click', service.expect('shown'))
+        shown = service.expect('shown')
+        only_text(case, shown)
+        service.act('click', shown)
         said(app, 'page click')
     app.send('script', 'view', code='shown.close()')
     said(app, 'page close')
@@ -593,18 +623,23 @@ def page_notification(case, app, service):
         shown = service.expect('shown')
         app.ask('close', 'short-lived', 'closed')
         service.act('click', shown)
-        service.expect('closed', shown)
+        service.expect('closed', shown['number'])
         app.answers('view')
 
 
 def worker_notification(case, app, service):
-    after = worker(app, """await registration.showNotification('probe title', {tag: 'worker'});
+    after = worker(app, """await registration.showNotification('probe title', {tag: 'worker', body: 'probe body',
+            icon: '/icon.png', image: '/image.png', actions: [{action: 'go', title: 'Go', icon: '/icon.png'}]});
         console.log('shown ' + (await registration.getNotifications()).length);""")
     said(app, 'shown 1', after)
     if service:
         shown = service.expect('shown')
+        only_text(case, shown)
         service.act('click', shown)
         said(app, 'worker click worker', after)
+        # Buttons are numbered from 0, apart from the notification itself.
+        service.act('click', shown, next(name for name in shown['actions'] if name.isdigit()))
+        said(app, 'worker button go', after)
         service.act('close', shown)
         said(app, 'worker close worker', after)
         after = worker(app, "await registration.showNotification('probe title', {tag: 'opens'});")

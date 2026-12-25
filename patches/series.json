@@ -1632,6 +1632,11 @@
       "patch": "chromium/0255-no-chrome-window-for-unmanaged-profiles.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0256-no-notification-picture-files.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

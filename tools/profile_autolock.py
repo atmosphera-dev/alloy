@@ -65,6 +65,49 @@ async function pendingNavigation(){
   await until(async()=>await value(controlPage,"fetch('/pending-status').then(r=>r.json()).then(x=>x.pending)"),
     'server received pending navigation');
 }
+async function imeState(){
+  return await value(page,`({text:document.querySelector('#editor').value,
+    focused:document.activeElement.id==='editor',composing:window.imeComposing,
+    ended:window.imeEnded,scriptEvents:window.scriptEvents})`);
+}
+async function imeReceipt(command, count){
+  await until(async()=>(await events()).filter(e=>e.event===command).length===count,
+    command+' native dispatch receipt');
+}
+async function imeIdleCase(command){
+  // All focus and prerequisite composition input precedes the measured interval.
+  await control(controlPage,'ime-focus');
+  await value(page,"document.querySelector('#editor').focus()");
+  await until(async()=>(await imeState()).focused,'editable focused before idle');
+  if(command==='ime-finish'||command==='ime-cancel'){
+    await control(controlPage,'ime-set');
+    await imeReceipt('ime-set',1);
+    await until(async()=>{const s=await imeState();return s.composing&&s.text==='draft'},
+      'active composition before idle');
+  }
+  const before=await imeState();
+  const receipts=(await events()).filter(e=>e.event===command).length;
+  await control(controlPage,'arm-idle');
+  await sleep(1000);
+  await control(controlPage,command);
+  await imeReceipt(command,receipts+1);
+  await until(async()=>{
+    const s=await imeState();
+    if(command==='ime-set')return s.composing&&s.text==='draft';
+    if(command==='ime-commit')return !s.composing&&s.text==='committed';
+    return !s.composing&&s.ended>before.ended&&s.text===(command==='ime-finish'?'draft':'');
+  },command+' editable outcome');
+  // Cross the original 1500ms deadline, still inside the restarted idle period.
+  // This asserts inactivity ordering, not an execution-speed ceiling.
+  await sleep(1000);
+  check(!(await events()).some(e=>e.event==='locked'),command+' did not restart idle period');
+  const after=await imeState();
+  check(after.scriptEvents>before.scriptEvents,'synthetic keyboard events stopped');
+  const measured=(await events());
+  check(!measured.some(e=>e.event==='native-input'||e.event==='embedder-input'),
+    'IME case contaminated by another trusted input path');
+  // The shared lock/retirement checks below now wait for idle despite ongoing DOM events.
+}
 if(trigger==='explicit'||trigger==='close')await pendingNavigation();
 if(trigger==='close'){
   await control(controlPage,'finish');
@@ -85,13 +128,15 @@ if(trigger==='close'){
     await sleep(1000);check(!(await events()).some(e=>e.event==='locked'),'input did not restart idle period');
     await control(controlPage,'embedder-input');
     await sleep(1000);check(!(await events()).some(e=>e.event==='locked'),'embedder input did not restart idle period');
+  }else if(trigger.startsWith('ime-')){
+    await imeIdleCase(trigger);
   }else if(trigger==='embedder-sleep'){
     await control(controlPage,'embedder-sleep');
   }else{
     await promisify(execFile)('dbus-send',['--session','--print-reply','--dest=org.alloy.AutoLockFixture',
       '/org/alloy/Test','org.alloy.AutoLockFixture.Trigger','string:'+trigger]);
   }
-  const expected={explicit:0,'title-callback':0,'navigation-callback':0,idle:2,sleep:3,screen:4,switch:5,'logind-lock':4,'embedder-sleep':3}[trigger];
+  const expected=trigger.startsWith('ime-')?2:{explicit:0,'title-callback':0,'navigation-callback':0,idle:2,sleep:3,screen:4,switch:5,'logind-lock':4,'embedder-sleep':3}[trigger];
   await until(async()=>(await events()).some(e=>e.event==='locked'&&e.value===expected),'lock acknowledgement and refused read');
   if(trigger==='explicit')await until(async()=>(await events()).some(e=>e.event==='late-context-refused'),
     'queued native context refused after navigation admission closed');
@@ -161,8 +206,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         else:
             body = ('''<!doctype html><body data-fixture="%s"><script>globalThis.docNonce=crypto.randomUUID();
             if(location.pathname==='/managed'){
+              const editor=document.createElement('input');editor.id='editor';document.body.append(editor);
+              window.imeComposing=false;window.imeEnded=0;window.scriptEvents=0;
+              editor.addEventListener('compositionstart',()=>{window.imeComposing=true});
+              editor.addEventListener('compositionend',()=>{window.imeComposing=false;window.imeEnded++});
               // Script-generated events must never reset the trusted-input timer.
-              setInterval(()=>dispatchEvent(new KeyboardEvent('keydown',{key:'a'})),100);
+              setInterval(()=>{dispatchEvent(new KeyboardEvent('keydown',{key:'a'}));window.scriptEvents++},100);
               (async()=>{
                 const d=new Worker('/dedicated.js');await new Promise(r=>{d.onmessage=r;d.postMessage('ready')});
                 const s=new SharedWorker('/shared.js','autolock');s.port.start();await new Promise(r=>{s.port.onmessage=r;s.port.postMessage('ready')});
@@ -199,7 +248,7 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--check', choices=['autolock'], default='autolock')
     parser.add_argument('--inside', action='store_true')
-    parser.add_argument('--case', choices=['title-callback', 'navigation-callback', 'explicit', 'idle', 'sleep', 'screen', 'logind-lock', 'switch', 'embedder-sleep', 'close'])
+    parser.add_argument('--case', choices=['title-callback', 'navigation-callback', 'explicit', 'idle', 'ime-set', 'ime-commit', 'ime-finish', 'ime-cancel', 'sleep', 'screen', 'logind-lock', 'switch', 'embedder-sleep', 'close'])
     args = parser.parse_args()
     out = args.out.resolve()
     validate_output(W, out, REPO)
@@ -221,7 +270,7 @@ def main():
     print('AUTOLOCK_EVIDENCE', evidence, flush=True)
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    cases = [args.case] if args.case else ['title-callback', 'navigation-callback', 'explicit', 'idle', 'sleep', 'screen', 'logind-lock', 'switch', 'embedder-sleep', 'close']
+    cases = [args.case] if args.case else ['title-callback', 'navigation-callback', 'explicit', 'idle', 'ime-set', 'ime-commit', 'ime-finish', 'ime-cancel', 'sleep', 'screen', 'logind-lock', 'switch', 'embedder-sleep', 'close']
     try:
         for trigger in cases:
             for choice in (['close'] if trigger == 'close' else ['close', 'locked-page']):

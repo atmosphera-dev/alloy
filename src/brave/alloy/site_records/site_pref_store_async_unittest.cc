@@ -4,10 +4,12 @@
 
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/test/bind.h"
 #include "base/test/task_environment.h"
 #include "base/threading/thread_restrictions.h"
 #include "base/synchronization/waitable_event.h"
+#include "brave/alloy/site_records/record_value_store.h"
 
 #include <atomic>
 #include "testing/gtest/include/gtest/gtest.h"
@@ -16,6 +18,55 @@
 namespace alloy::site_records {
 namespace {
 SecretKey AsyncKey() { ObjectId key; key.fill(0x27); return SecretKey(key); }
+url::Origin BoundaryManagedOrigin(size_t serialized_length) {
+  // Two legal DNS labels plus .test; https:// contributes eight bytes.
+  return url::Origin::Create(GURL("https://" + std::string(63, 'a') + "." +
+      std::string(serialized_length - 8 - 63 - 1 - 5, 'b') + ".test"));
+}
+url::Origin NearMaximumManagedOrigin() {
+  // 253-byte hostname, with every label within the 63-byte DNS limit.
+  return url::Origin::Create(GURL("https://" + std::string(63, 'a') + "." +
+      std::string(63, 'b') + "." + std::string(63, 'c') + "." +
+      std::string(56, 'd') + ".test"));
+}
+
+TEST(ManagedOriginDatabaseTest, BoundaryPreservesLegacyAndBoundsLongNames) {
+  const auto short_origin = url::Origin::Create(GURL("https://alpha.test"));
+  EXPECT_EQ(base::FilePath("/managed-" + base::HexEncode(short_origin.Serialize())),
+            ManagedOriginDatabasePath(short_origin));
+  for (size_t length : {123u, 124u}) {
+    const auto origin = BoundaryManagedOrigin(length);
+    ASSERT_FALSE(origin.opaque()); ASSERT_EQ(length, origin.Serialize().size());
+    const auto path = ManagedOriginDatabasePath(origin);
+    EXPECT_EQ(path, ManagedOriginDatabasePath(origin));
+    EXPECT_LE(path.BaseName().value().size(), 255u);
+    EXPECT_EQ(base::FilePath("/"), path.DirName());
+    const base::FilePath legacy("/managed-" + base::HexEncode(origin.Serialize()));
+    if (length == 123) EXPECT_EQ(legacy, path);
+    else EXPECT_NE(legacy, path);
+  }
+}
+
+TEST(ManagedOriginDatabaseTest, MaximumHostnameIsBoundedAndOriginPartsStayDistinct) {
+  const auto origin = NearMaximumManagedOrigin();
+  ASSERT_FALSE(origin.opaque()); ASSERT_EQ(253u, origin.host().size());
+  const auto path = ManagedOriginDatabasePath(origin);
+  EXPECT_LE(path.BaseName().value().size(), 255u);
+  EXPECT_EQ(path, ManagedOriginDatabasePath(origin));
+  EXPECT_EQ(base::FilePath("/"), path.DirName());
+  EXPECT_EQ(path.BaseName().value().size(),
+            ManagedOriginDatabasePath(BoundaryManagedOrigin(124)).BaseName().value().size());
+  const std::vector<url::Origin> variants = {
+      url::Origin::Create(GURL("http://" + origin.host())),
+      url::Origin::Create(GURL("https://" + origin.host() + ":8443")),
+      url::Origin::Create(GURL("https://z" + origin.host().substr(1)))};
+  for (const auto& variant : variants) {
+    ASSERT_FALSE(variant.opaque());
+    EXPECT_NE(path, ManagedOriginDatabasePath(variant));
+    EXPECT_LE(ManagedOriginDatabasePath(variant).BaseName().value().size(), 255u);
+  }
+}
+
 class SitePrefStoreAsyncTest : public testing::Test {
  protected:
   void SetUp() override {
@@ -40,6 +91,38 @@ class SitePrefStoreAsyncTest : public testing::Test {
     store_ = base::MakeRefCounted<SitePrefStore>(files_, base::BindRepeating([](FileStatus) {}));
     Initialize(); EXPECT_EQ(expected, store_->IsConsideredFirstParty(outer, embedded));
   }
+  void ManagedValue(const url::Origin& origin, const std::string& expected, bool write) {
+    auto binding = store_->BindManagedOrigin(origin); ASSERT_TRUE(binding);
+    bool read = false;
+    ASSERT_TRUE(binding->runner->PostTask(FROM_HERE, base::BindLambdaForTesting([&] {
+      EXPECT_TRUE(binding->admitted.Run());
+      auto native = binding->create.Run();
+      if (!native) binding->error.Run(value_store::ValueStore::Status(
+          value_store::ValueStore::READ_ONLY, "Managed configuration backend unavailable"));
+      ASSERT_TRUE(native);
+      if (write) {
+        auto result = native->Set(value_store::ValueStore::DEFAULTS, "policy", base::Value(expected));
+        if (!result.status().ok()) binding->error.Run(result.status());
+        ASSERT_TRUE(result.status().ok());
+      }
+      auto result = native->Get("policy");
+      if (!result.status().ok()) binding->error.Run(result.status());
+      ASSERT_TRUE(result.status().ok());
+      const auto* value = result.settings().FindString("policy");
+      ASSERT_TRUE(value); EXPECT_EQ(expected, *value); read = true;
+      // This local owner is destroyed on the binding FIFO, also on assertion failure.
+    })));
+    tasks_.RunUntilIdle(); EXPECT_TRUE(read);
+    EXPECT_EQ(FileStatus::kOk, store_->last_status());
+  }
+  void SharedPreferenceRemainsWritable(const std::string& expected) {
+    EXPECT_EQ(FileStatus::kOk, store_->last_status()); EXPECT_FALSE(store_->ReadOnly());
+    store_->SetValue("appearance.theme", base::Value(expected), 0);
+    ASSERT_EQ(FileStatus::kOk, store_->Flush());
+    const base::Value* value = nullptr;
+    ASSERT_TRUE(store_->GetValue("appearance.theme", &value));
+    EXPECT_EQ(expected, value->GetString()); EXPECT_EQ(FileStatus::kOk, store_->last_status());
+  }
   base::test::TaskEnvironment tasks_;
   base::ScopedTempDir temp_;
   base::FilePath path_;
@@ -47,6 +130,73 @@ class SitePrefStoreAsyncTest : public testing::Test {
   scoped_refptr<SitePrefStore> store_;
   const GURL a_{"https://alpha.test/"}, b_{"https://beta.test/"}, c_{"https://gamma.test/"};
 };
+
+TEST_F(SitePrefStoreAsyncTest, ManagedOrigin124BytesDoesNotPoisonSharedPreferences) {
+  Initialize();
+  const auto origin = BoundaryManagedOrigin(124);
+  ASSERT_FALSE(origin.opaque()); ASSERT_EQ(124u, origin.Serialize().size());
+  SharedPreferenceRemainsWritable("before");
+  ManagedValue(origin, "long-origin-policy", true);
+  ManagedValue(url::Origin::Create(a_), "unrelated-policy", true);
+  ManagedValue(origin, "long-origin-policy", false);
+  SharedPreferenceRemainsWritable("after");
+  ColdRead(a_, b_, false);
+  const base::Value* value = nullptr;
+  ASSERT_TRUE(store_->GetValue("appearance.theme", &value)); EXPECT_EQ("after", value->GetString());
+  ManagedValue(origin, "long-origin-policy", false);
+  ManagedValue(url::Origin::Create(a_), "unrelated-policy", false);
+  SharedPreferenceRemainsWritable("after-reopen");
+}
+
+TEST_F(SitePrefStoreAsyncTest, ManagedLongOriginsKeepSchemePortAndHostSeparateAfterReopen) {
+  Initialize();
+  const auto origin = NearMaximumManagedOrigin();
+  ASSERT_FALSE(origin.opaque()); ASSERT_EQ(253u, origin.host().size());
+  const std::vector<url::Origin> origins = {origin,
+      url::Origin::Create(GURL("http://" + origin.host())),
+      url::Origin::Create(GURL("https://" + origin.host() + ":8443")),
+      url::Origin::Create(GURL("https://z" + origin.host().substr(1))),
+      BoundaryManagedOrigin(123)};
+  for (size_t i = 0; i < origins.size(); ++i) {
+    ASSERT_FALSE(origins[i].opaque());
+    ManagedValue(origins[i], "policy-" + base::NumberToString(i), true);
+  }
+  for (size_t i = 0; i < origins.size(); ++i)
+    ManagedValue(origins[i], "policy-" + base::NumberToString(i), false);
+  SharedPreferenceRemainsWritable("long-origins");
+  ColdRead(a_, b_, false);
+  const base::Value* value = nullptr;
+  ASSERT_TRUE(store_->GetValue("appearance.theme", &value)); EXPECT_EQ("long-origins", value->GetString());
+  for (size_t i = 0; i < origins.size(); ++i)
+    ManagedValue(origins[i], "policy-" + base::NumberToString(i), false);
+  SharedPreferenceRemainsWritable("long-origins-reopened");
+}
+
+TEST_F(SitePrefStoreAsyncTest, ManagedShortOriginReusesExistingLegacyDatabase) {
+  Initialize();
+  const auto origin = url::Origin::Create(a_);
+  {
+    auto binding = store_->BindManagedOrigin(origin); ASSERT_TRUE(binding);
+    bool seeded = false;
+    ASSERT_TRUE(binding->runner->PostTask(FROM_HERE, base::BindLambdaForTesting([&] {
+      RecordInfo record;
+      ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, origin, false, &record));
+      std::unique_ptr<value_store::LeveldbValueStore> native;
+      // Deliberately bypass the helper to seed the pre-change on-disk identity.
+      ASSERT_EQ(FileStatus::kOk, CreateRecordValueStore(files_,
+          files_->Capability(record.id, StorePurpose::kSiteSettings), StorePurpose::kSiteSettings,
+          base::FilePath("/managed-" + base::HexEncode(origin.Serialize())), &native));
+      auto result = native->Set(value_store::ValueStore::DEFAULTS, "policy", base::Value("legacy"));
+      if (!result.status().ok()) binding->error.Run(result.status());
+      ASSERT_TRUE(result.status().ok()); seeded = true;
+    })));
+    tasks_.RunUntilIdle(); ASSERT_TRUE(seeded);
+  }
+  ManagedValue(origin, "legacy", false);
+  ColdRead(a_, b_, false);
+  ManagedValue(origin, "legacy", false);
+  SharedPreferenceRemainsWritable("legacy-preserved");
+}
 
 TEST_F(SitePrefStoreAsyncTest, RecordListInitializesWithoutBlockingOrCreatingSiteRecords) {
   bool replied = false;

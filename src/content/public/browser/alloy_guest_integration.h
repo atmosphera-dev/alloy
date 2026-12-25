@@ -3,6 +3,7 @@
 #ifndef CONTENT_PUBLIC_BROWSER_ALLOY_GUEST_INTEGRATION_H_
 #define CONTENT_PUBLIC_BROWSER_ALLOY_GUEST_INTEGRATION_H_
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -17,6 +18,7 @@
 #include "content/public/browser/weak_document_ptr.h"
 
 namespace content {
+class AlloyGuestFileReplyOwnership;
 
 // Native adapters know the original native document and their typed operation.
 // The injected owner knows transport, not the adapters' permission decisions.
@@ -30,6 +32,8 @@ struct AlloyGuestIntegrationData {
   // Native adapters validate their own reply shape/action IDs before dispatch.
   base::RepeatingCallback<bool(const base::DictValue&,
                                 const std::vector<std::string>&)> validate_reply;
+  // Native-only custody of returned file registrations; never serialized.
+  std::shared_ptr<AlloyGuestFileReplyOwnership> file_reply_ownership;
 };
 
 class AlloyGuestIntegration : public base::SupportsUserData::Data {

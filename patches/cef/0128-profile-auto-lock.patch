@@ -72,6 +72,32 @@
 +    alloy::NotifyProfileUserActivity(GetBrowserContext());
      platform_delegate_->SendTouchEvent(event);
    }
+@@ -644,5 +646,6 @@
+   if (platform_delegate_) {
++    alloy::NotifyProfileUserActivity(GetBrowserContext());
+     platform_delegate_->ImeSetComposition(text, underlines, replacement_range,
+                                           selection_range);
+   }
+ }
+@@ -665,5 +668,6 @@
+   if (platform_delegate_) {
++    alloy::NotifyProfileUserActivity(GetBrowserContext());
+     platform_delegate_->ImeCommitText(text, replacement_range,
+                                       relative_cursor_pos);
+   }
+ }
+@@ -684,4 +688,5 @@
+   if (platform_delegate_) {
++    alloy::NotifyProfileUserActivity(GetBrowserContext());
+     platform_delegate_->ImeFinishComposingText(keep_selection);
+   }
+ }
+@@ -702,4 +707,5 @@
+   if (platform_delegate_) {
++    alloy::NotifyProfileUserActivity(GetBrowserContext());
+     platform_delegate_->ImeCancelComposition();
+   }
+ }
 --- a/libcef/browser/context.cc
 +++ b/libcef/browser/context.cc
 @@ -5,2 +5,3 @@

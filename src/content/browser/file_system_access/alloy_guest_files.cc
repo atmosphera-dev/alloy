@@ -433,9 +433,11 @@ class Picker final : public base::RefCounted<Picker> {
     for (auto& cap : *entries) {
       if (cap->metadata().directory != (options_.type() == ui::SelectFileDialog::SELECT_FOLDER) ||
           !cap->RegisterURL(original->GetBrowserContext(), context)) { Cancel(); return; }
-      cap->PinSelection();
       paths.emplace_back(PathType::kExternal, cap->virtual_path(), cap->metadata().name);
     }
+    // Validation/registration is transactional: only a complete selection may
+    // survive this local vector and transfer to HoldAlloyGuestFileSelection.
+    for (auto& cap : *entries) cap->PinSelection();
     Complete(file_system_access_error::Ok(), std::move(paths));
   }
   void Complete(Error error, std::vector<PathInfo> paths) {

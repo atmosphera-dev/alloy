@@ -283,13 +283,20 @@ TEST(OsrFrameState, FailLeaseOnlyResetsCurrentEpochAndStaleFailureKeepsProgress)
   ASSERT_TRUE(new_frame);
 
   bool current = true;
-  EXPECT_TRUE(pool.FailLease(old_frame->ticket.token, &current));
+  uint64_t failed_epoch = 999;
+  EXPECT_FALSE(pool.FailLease(99999, &current, &failed_epoch));
   EXPECT_FALSE(current);
+  EXPECT_EQ(0u, failed_epoch);
+
+  EXPECT_TRUE(pool.FailLease(old_frame->ticket.token, &current, &failed_epoch));
+  EXPECT_FALSE(current);
+  EXPECT_EQ(old_frame->ticket.epoch, failed_epoch);
   EXPECT_TRUE(pool.HasCopier());
   EXPECT_EQ(1u, pool.held_slots());
 
-  EXPECT_TRUE(pool.FailLease(new_frame->ticket.token, &current));
+  EXPECT_TRUE(pool.FailLease(new_frame->ticket.token, &current, &failed_epoch));
   EXPECT_TRUE(current);
+  EXPECT_EQ(new_frame->ticket.epoch, failed_epoch);
   EXPECT_FALSE(pool.HasCopier());
   EXPECT_EQ(0u, pool.held_slots());
 
@@ -308,6 +315,57 @@ TEST(OsrFrameState, FailLeaseOnlyResetsCurrentEpochAndStaleFailureKeepsProgress)
   session.HandleCaptureFailure(kHw1, kBudget, start + base::Milliseconds(10),
                                "stale-on-stopped");
   EXPECT_TRUE(session.cpu_progress());
+
+  // Late UI-thread lease failure from an earlier copier epoch must not reset
+  // a recovered replacement copier.
+  session.PollRecovery(kHw2, kBudget, start + base::Milliseconds(100));
+  ASSERT_TRUE(session.wants_gpu());
+  ASSERT_TRUE(session.OnGpuPaint(0, src, 3, kHw2, kBudget,
+                                 start + base::Milliseconds(120)));
+  EXPECT_EQ(OsrGpuMode::kGpu, session.mode());
+  EXPECT_FALSE(session.HandleLeaseFailure(old_frame->ticket.epoch, kHw2,
+                                          kBudget,
+                                          start + base::Milliseconds(130),
+                                          "gpu-release-fence-failed"));
+  EXPECT_EQ(OsrGpuMode::kGpu, session.mode());
+  EXPECT_TRUE(session.pool().HasCopier());
+  EXPECT_TRUE(session.HandleLeaseFailure(session.pool().copier_epoch(), kHw2,
+                                         kBudget,
+                                         start + base::Milliseconds(140),
+                                         "gpu-release-fence-failed"));
+  EXPECT_EQ(OsrGpuMode::kCpuFallback, session.mode());
+  EXPECT_FALSE(session.pool().HasCopier());
+}
+
+TEST(OsrFrameState, StaleCrashFromReplacedHostDoesNotResetRecoveredGpu) {
+  std::vector<ModeEvent> modes;
+  OsrFrameSession session(
+      "/dev/dri/renderD128", true, "", kHw1, std::make_unique<FakeCopier>(),
+      [](const std::string&) -> std::unique_ptr<GpuCopier> {
+        return std::make_unique<FakeCopier>();
+      },
+      [&](OsrGpuMode mode, const std::string& reason) {
+        modes.push_back({mode, reason});
+      },
+      [](bool) {});
+  ASSERT_TRUE(session.Configure(4, 64));
+
+  base::ScopedFD src_fd(memfd_create("osr-stale-crash", MFD_CLOEXEC));
+  ASSERT_EQ(0, ftruncate(src_fd.get(), 16));
+  const GpuSource src{2, 2, kGpuArgb8888, 0, {src_fd.get()}, {{8, 0, 16}}};
+  const base::TimeTicks now = base::TimeTicks() + base::Seconds(1);
+
+  ASSERT_TRUE(session.OnGpuPaint(0, src, 10, kHw2, kBudget, now));
+  EXPECT_EQ(OsrGpuMode::kGpu, session.mode());
+  session.HandleGpuCrash(kHw1, kBudget, now + base::Milliseconds(10));
+  EXPECT_EQ(OsrGpuMode::kGpu, session.mode());
+  EXPECT_TRUE(session.pool().HasCopier());
+  EXPECT_TRUE(modes.empty());
+
+  session.HandleGpuCrash(kHw2, kBudget, now + base::Milliseconds(20));
+  EXPECT_EQ(OsrGpuMode::kCpuFallback, session.mode());
+  EXPECT_FALSE(session.pool().HasCopier());
+  ASSERT_EQ(1u, modes.size());
 }
 
 }  // namespace

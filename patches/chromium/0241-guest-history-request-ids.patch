@@ -1,0 +1,106 @@
+--- a/content/browser/renderer_host/navigation_controller_impl.cc
++++ b/content/browser/renderer_host/navigation_controller_impl.cc
+@@ -38,6 +38,7 @@
+ #include <algorithm>
+ #include <utility>
+ 
++#include "base/auto_reset.h"
+ #include "base/command_line.h"
+ #include "base/containers/adapters.h"
+ #include "base/debug/crash_logging.h"
+@@ -1050,6 +1051,38 @@ void NavigationControllerImpl::Reload(ReloadType reload_type,
+       /*navigation_api_key=*/nullptr, actual_navigation_start);
+ }
+ 
++bool NavigationControllerImpl::AlloyNavigateHistory(
++    AlloyHistoryAction action,
++    base::RepeatingCallback<void(NavigationHandle&)> on_request_created) {
++  bool created = false;
++  base::AutoReset<base::RepeatingCallback<void(NavigationHandle&)>> scope(
++      &alloy_on_request_created_,
++      base::BindRepeating(
++          [](bool* any_created,
++             const base::RepeatingCallback<void(NavigationHandle&)>& attach,
++             NavigationHandle& handle) {
++            *any_created = true;
++            attach.Run(handle);
++          },
++          base::Unretained(&created), std::move(on_request_created)));
++  switch (action) {
++    case AlloyHistoryAction::kBack:
++      return !GoBack().empty() || created;
++    case AlloyHistoryAction::kForward:
++      return !GoForward().empty() || created;
++    case AlloyHistoryAction::kReload:
++    case AlloyHistoryAction::kReloadBypassingCache:
++      Reload(action == AlloyHistoryAction::kReload
++                 ? ReloadType::NORMAL
++                 : ReloadType::BYPASSING_CACHE,
++             /*check_for_repost=*/true);
++      // Nobody can answer a repost prompt here, so never leave one pending.
++      CancelPendingReload();
++      return created;
++  }
++  NOTREACHED();
++}
++
+ void NavigationControllerImpl::CancelPendingReload() {
+   pending_reload_ = ReloadType::NONE;
+ }
+@@ -5027,6 +5060,9 @@ NavigationControllerImpl::CreateNavigationRequestFromEntry(
+ 
+   request->set_remove_extra_headers_on_cross_origin_redirect(
+       entry->GetRemoveExtraHeadersOnCrossOriginRedirect());
++  if (alloy_on_request_created_ && frame_tree_node->IsMainFrame()) {
++    alloy_on_request_created_.Run(*request);
++  }
+   return request;
+ }
+ 
+--- a/content/browser/renderer_host/navigation_controller_impl.h
++++ b/content/browser/renderer_host/navigation_controller_impl.h
+@@ -155,6 +155,9 @@ class CONTENT_EXPORT NavigationControllerImpl : public NavigationController {
+   bool IsInitialNavigation() override;
+   bool IsInitialBlankNavigation() override;
+   void Reload(ReloadType reload_type, bool check_for_repost) override;
++  bool AlloyNavigateHistory(AlloyHistoryAction action,
++                            base::RepeatingCallback<void(NavigationHandle&)>
++                                on_request_created) override;
+   void NotifyEntryChanged(NavigationEntry* entry) override;
+   void CopyStateFrom(NavigationController* source, bool needs_reload) override;
+   bool CanPruneAllButLastCommitted() override;
+@@ -1209,6 +1212,9 @@ class CONTENT_EXPORT NavigationControllerImpl : public NavigationController {
+   // NO_RELOAD otherwise.
+   ReloadType pending_reload_ = ReloadType::NONE;
+ 
++  // Set only while AlloyNavigateHistory() runs.
++  base::RepeatingCallback<void(NavigationHandle&)> alloy_on_request_created_;
++
+   // Used to get timestamps for newly-created navigation entries.
+   base::RepeatingCallback<base::Time()> get_timestamp_callback_;
+ 
+--- a/content/public/browser/navigation_controller.h
++++ b/content/public/browser/navigation_controller.h
+@@ -696,6 +696,22 @@ class NavigationController {
+   // NOTE: |reload_type| should never be NONE.
+   virtual void Reload(ReloadType reload_type, bool check_for_repost) = 0;
+ 
++  // Browser-local attachment for Alloy's private guest controls: history and
++  // reload navigations never pass through LoadURLParams. Runs the matching
++  // method above and calls |on_request_created| for each main-frame request it
++  // creates, before the request is exposed to observers. That can be more than
++  // once for one navigation. Returns whether any frame's request was started.
++  // A reload that would resubmit a form is cancelled instead of prompting.
++  enum class AlloyHistoryAction {
++    kBack,
++    kForward,
++    kReload,
++    kReloadBypassingCache,
++  };
++  virtual bool AlloyNavigateHistory(
++      AlloyHistoryAction action,
++      base::RepeatingCallback<void(NavigationHandle&)> on_request_created) = 0;
++
+   // Removing of entries -------------------------------------------------------
+ 
+   // Removes the entry at the specified |index|.  If the index is the last

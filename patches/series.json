@@ -1544,6 +1544,16 @@
       "stage": "after-prune"
     },
     {
+      "patch": "chromium/0241-guest-history-request-ids.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0241-guest-cancelled-navigation.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
       "patch": "cef/0242-guest-devtools-types.patch",
       "root": "cef",
       "stage": "after-prune"

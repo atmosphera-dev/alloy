@@ -58,9 +58,21 @@ struct GpuRetirements::State {
     std::vector<base::ScopedFD> resources;
     std::vector<base::ScopedFD> fences;
     std::function<void(bool)> done;
+    bool failed = false;
   };
 
   explicit State(FenceProbe value) : probe(std::move(value)) {}
+
+  // Drops the fences that have ended, so none is probed again, and remembers
+  // failures. One failed fence says nothing about the consumers still pending.
+  bool AllFencesEnded(Pending& item) const {
+    std::erase_if(item.fences, [&](const base::ScopedFD& fd) {
+      const auto result = probe(fd.get());
+      item.failed |= result == FenceState::kError;
+      return result != FenceState::kPending;
+    });
+    return item.fences.empty();
+  }
 
   void Run() {
     std::vector<Pending> active;
@@ -85,14 +97,8 @@ struct GpuRetirements::State {
         }
       }
       for (auto it = active.begin(); it != active.end();) {
-        bool complete = true;
-        bool failed = false;
-        for (const auto& fd : it->fences) {
-          auto result = probe(fd.get());
-          failed |= result == FenceState::kError;
-          complete &= result != FenceState::kPending;
-        }
-        if (complete || failed) {
+        if (AllFencesEnded(*it)) {
+          const bool failed = it->failed;
           auto done = std::move(it->done);
           it = active.erase(it);
           if (done) done(!failed);

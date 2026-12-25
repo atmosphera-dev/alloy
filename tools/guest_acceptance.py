@@ -122,6 +122,7 @@ PROBES = (
         'foundation': 'GUEST_FOUNDATION_PASS', 'smoke': 'GUEST_SMOKE_PASS',
         'blocking': 'GUEST_BLOCKING_PASS', 'navigation-pair': 'GUEST_NAVIGATION_PAIR_PASS',
         'navigation-identical': 'GUEST_NAVIGATION_IDENTICAL_PASS',
+        'navigation-controls': 'GUEST_NAVIGATION_CONTROLS_PASS',
     }),
     *selection_probes('integration', (5, 8), {
         'files': 'GUEST_FILES_PASS', 'file-handles': 'GUEST_FILE_HANDLES_PASS',

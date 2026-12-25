@@ -800,11 +800,22 @@ class ViewImpl final : public AlloyGuestView {
     std::string packed;
     if (!normalized.is_valid() || !PackFields({normalized.spec()}, &packed))
       return 0;
+    return QueueNavigation(Message::kNavigate, std::move(packed));
+  }
+  uint64_t GoBack() override { return QueueControl(NavigationControl::kBack); }
+  uint64_t GoForward() override { return QueueControl(NavigationControl::kForward); }
+  uint64_t Reload(bool ignore_cache) override {
+    return QueueControl(ignore_cache ? NavigationControl::kReloadIgnoreCache
+                                     : NavigationControl::kReload);
+  }
+  void Stop() override {
+    auto client = client_.lock();
+    if (!client || closed_) return;
     Command command;
-    command.kind = Message::kNavigate;
+    command.kind = Message::kNavigationControl;
     command.view = id_;
-    command.payload = std::move(packed);
-    return client->EnqueueNavigation(std::move(command), closed_);
+    if (PackNavigationControl(NavigationControl::kStop, &command.payload))
+      client->Enqueue(std::move(command), "ACTIVE");
   }
   CefRefPtr<AlloyGuestAccessibility> GetAccessibility() override {
     std::lock_guard guard(stream_mutex_);
@@ -840,6 +851,20 @@ class ViewImpl final : public AlloyGuestView {
   bool closed() const { return closed_; }
   void Retire() { closed_ = true; }
  private:
+  uint64_t QueueControl(NavigationControl control) {
+    std::string payload;
+    return PackNavigationControl(control, &payload)
+        ? QueueNavigation(Message::kNavigationControl, std::move(payload)) : 0;
+  }
+  uint64_t QueueNavigation(Message kind, std::string payload) {
+    auto client = client_.lock();
+    if (!client) return 0;
+    Command command;
+    command.kind = kind;
+    command.view = id_;
+    command.payload = std::move(payload);
+    return client->EnqueueNavigation(std::move(command), closed_);
+  }
   const uint64_t id_;
   const std::weak_ptr<ClientCore> client_;
   std::atomic<bool> closed_{false};
@@ -1231,6 +1256,15 @@ class SessionImpl final : public AlloyGuestSession {
         sink->Event(envelope.owner, std::move(event.operation), std::move(event.payload));
       return true;
     }
+    if (envelope.message == Message::kNavigationState) {
+      // This belongs to the view. A newer document does not make it stale.
+      NavigationState state;
+      if (!UnpackNavigationState(envelope.payload, &state)) return false;
+      if (session->Find(envelope.owner.view) && found->second.ready && !view->closed() && handler)
+        handler->OnNavigationStateChanged(view, state.url, state.can_go_back,
+                                          state.can_go_forward, state.is_loading);
+      return true;
+    }
     if (view->closed() || !session->Owns(envelope.owner)) return true;
     if (envelope.message == Message::kViewCreated) {
       if (found->second.ready || !handler)
@@ -1395,13 +1429,15 @@ class SessionImpl final : public AlloyGuestSession {
             continue;
           }
           envelope.owner = *owner;
-          if (command.kind == Message::kNavigate) {
+          if (command.kind == Message::kNavigate || command.kind == Message::kNavigationControl) {
             auto found = views_.find(command.view);
             if (found == views_.end() || found->second.view->closed())
               continue;
             // Consecutive intents from a single client batch have not reached
             // native code. Only the last can start; retire each original ID.
-            if (!commands.empty() && commands.front().kind == Message::kNavigate &&
+            // History, reload and stop commands each count, so keep them all.
+            if (command.kind == Message::kNavigate &&
+                !commands.empty() && commands.front().kind == Message::kNavigate &&
                 commands.front().view == command.view) {
               CompleteNavigation(found->second, Owner{command.view, 0, command.request, 0},
                                  net::ERR_ABORTED);

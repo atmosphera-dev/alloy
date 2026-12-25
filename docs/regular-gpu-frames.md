@@ -25,7 +25,11 @@ X11 display connection. Launch the browser process with:
 The embedding app stays on Wayland or X11 and imports the exported DMA-BUF
 planes into its own renderer (EGL, Vulkan, Wayland, or Qt RHI). Query
 `AlloyQueryCapability(ALLOY_CAPABILITY_REGULAR_GPU_FRAMES)` on browser UI to
-check readiness and inspect the diagnostic reason when unavailable.
+check readiness and inspect the diagnostic reason when unavailable. When
+prerequisites are present, that query runs a live native GBM/EGL `Initialize()`
+and `Probe()` on browser UI, so cache the result rather than polling it in a
+loop (it can also be stricter than `AlloyBindBrowserGpuFrames`, which does not
+run `Probe()` at bind time and instead relies on copy-failure fallback).
 
 ## Binding a regular OSR browser
 
@@ -83,9 +87,15 @@ and frames awaiting release-fence retirement), new frames are dropped and
   duplicates the caller's FD; thread-safe) before dropping its final reference.
   If registration fails, do not assume reuse is safe.
 - Storage and slot credits stay held until the final reference drops AND every
-  registered consumer fence completes on the binding's asynchronous
-  `GpuRetirements` worker. Retained frames and `AlloyGpuBuffer` leases stay
-  valid after `Unbind()` and browser close.
+  registered consumer fence has ended, by completing or by failing, on the
+  process-owned asynchronous `GpuRetirements` worker. One failed fence does not
+  release storage that another pending fence still covers. Retained frames and
+  `AlloyGpuBuffer` leases stay valid after `Unbind()` and browser close
+  (including pending release fences registered before unbind).
+- `Unbind()` restores the browser's prior shared-texture preference instead of
+  forcibly disabling it, and its normal paint path: the original
+  `CefRenderHandler` gets a fresh picture and later paints again, also without
+  GPU compositing.
 - No app fence is waited on a native paint or UI callback.
 
 ## GPU loss, fallback, and recovery

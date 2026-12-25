@@ -204,6 +204,8 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     GradingReceipt("load", ",\"request\":" + std::to_string(request) +
           ",\"document\":" + std::to_string(document) + ",\"status\":" + std::to_string(status));
   }
+  void OnNavigationStateChanged(CefRefPtr<AlloyGuestView>, const CefString&,
+                                bool, bool, bool) override {}
   void AdmitDocument(uint64_t document) {
     // A terminal navigation outcome need not represent an admitted document.
     // Like the stream reference consumer, track ownership from live delivery.

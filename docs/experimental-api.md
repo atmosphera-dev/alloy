@@ -121,7 +121,7 @@ headers in an isolated SDK include tree. Both examples must compile, link and
 run with public SDK dependencies only. Each calls `cef_api_hash(999999, 0)`
 and compares it with its own generated `CEF_API_HASH_PLATFORM`. Acceptance
 also checks the pinned Linux hash
-`2cbdd12279bc58e66c76641e905d731965d322d0`; update that pin for an intentional
+`d2b113aaeb29da7cdad45860a52695f5cb513be5`; update that pin for an intentional
 experimental ABI change. Require `SDK_EXAMPLES_PASS`. Repeat with
 `src/out/Release_Alloy` and a fresh evidence directory. The full
 `--check cpu` run includes this SDK gate.

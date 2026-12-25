@@ -9,11 +9,11 @@
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
 #include "base/process/launch.h"
-#include "base/strings/string_number_conversions.h"
 #include "base/test/multiprocess_test.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_future.h"
 #include "brave/alloy/site_records/record_value_store.h"
+#include "brave/alloy/site_records/record_value_store_binding.h"
 #include "brave/alloy/site_records/site_pref_store.h"
 #include "chrome/common/pref_names.h"
 #include "components/pref_registry/pref_registry_syncable.h"
@@ -29,9 +29,6 @@ namespace {
 using NativeStore = ManagedConfigurationStore;
 using Status = value_store::ValueStore::Status;
 SecretKey ManagedKey() { ObjectId key; key.fill(0xa7); return SecretKey(key); }
-base::FilePath Database(const url::Origin& origin) {
-  return base::FilePath("/managed-" + base::HexEncode(origin.Serialize()));
-}
 NativeStore::Options Binding(std::shared_ptr<RecordFileSystem> files,
     RecordCapability cap, const url::Origin& origin, std::atomic<int>* errors) {
   NativeStore::Options options;
@@ -43,7 +40,7 @@ NativeStore::Options Binding(std::shared_ptr<RecordFileSystem> files,
     std::unique_ptr<value_store::LeveldbValueStore> store;
     if (CreateRecordValueStore(files, cap, StorePurpose::kSiteSettings, path, &store) != FileStatus::kOk) return nullptr;
     return store;
-  }, files, cap, Database(origin));
+  }, files, cap, ManagedOriginDatabasePath(origin));
   options.error = base::BindRepeating([](std::atomic<int>* count, const Status&) {
     if (count) count->fetch_add(1);
   }, errors);

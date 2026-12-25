@@ -122,6 +122,8 @@ class App final : public AlloyGuestSessionHandler,
     data->SetInt("status", status);
     Event("load", data);
   }
+  void OnNavigationStateChanged(CefRefPtr<AlloyGuestView>, const CefString&,
+                                bool, bool, bool) override {}
   void OnClosed(CefRefPtr<AlloyGuestView> view, const CefString& reason) override {
     auto data = Number("view", static_cast<int>(view->GetId()));
     data->SetString("reason", reason);

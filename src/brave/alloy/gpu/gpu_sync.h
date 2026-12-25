@@ -27,8 +27,10 @@ FenceState ProbeSyncFileWith(int fd, decltype(&poll) poll_fence,
 
 using FenceProbe = std::function<FenceState(int)>;
 
-// One retirement worker per stream or binding. Holds descriptors until all
-// consumer fences finish, a fence fails, or retirement explicitly stops.
+// One retirement worker per instance: each guest stream owns one, while regular
+// GPU frame bindings share one process-owned instance. Holds descriptors until
+// every consumer fence has ended, by completing or by failing, or retirement
+// explicitly stops. `done` runs once: true only if all fences completed.
 // Stop and destruction never wait on fences. Failure/stop is not permission
 // to reuse producer storage.
 class GpuRetirements {

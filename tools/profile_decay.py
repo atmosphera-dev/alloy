@@ -33,14 +33,18 @@ const [port,first,second,phase,eventLog]=process.argv.slice(1);
 async function events(){return(await readFile(eventLog,'utf8')).split('\n')
   .filter(s=>s.startsWith('ENCRYPTED_EVENT ')).map(s=>JSON.parse(s.slice(16)))}
 let serial=0;
-async function command(c,name){await value(c,'document.title='+JSON.stringify('ALLOY_ENCRYPTED:'+(++serial)+':'+name)+';true')}
+async function command(c,name){
+  const sequence=++serial;
+  await value(c,'document.title='+JSON.stringify('ALLOY_ENCRYPTED:'+sequence+':'+name)+';true');
+  return sequence;
+}
 const pages=await until(async()=>{const t=await pageTargets();return t.length===2&&t.every(p=>p.url.startsWith(first)||p.url.startsWith(second))?t:null},'two encrypted tabs');
 const a=await connect(pages.find(t=>t.url.startsWith(first))),b=await connect(pages.find(t=>t.url.startsWith(second)));
 const sockets=[a,b];
 for(const c of sockets){await c.send('Page.enable');await until(async()=>await value(c,"document.readyState==='complete'&&document.body.dataset.site===location.hostname"),'fixture document')}
 async function settings(c){return value(c,"navigator.permissions.query({name:'geolocation'}).then(p=>({permission:p.state,zoom:devicePixelRatio}))")}
 let proof={phase};
-let alphaRecord,betaRecord;
+let alphaRecord,betaRecord,alphaVeto,betaVeto;
 if(phase==='decay-read'){
   check((await events()).some(e=>e.event==='decay-policy-reopened'&&e.seconds===6),'stored policy was not applied on cold unlock');
   for(const c of sockets){const state=await settings(c);check(state.permission==='prompt'&&Math.abs(state.zoom-1)<.001,'expired native settings read back '+JSON.stringify(state))}
@@ -69,6 +73,7 @@ if(phase==='decay-read'){
       await navigator.serviceWorker.register('/service.js');await navigator.serviceWorker.ready;return true;})()`);
     check(await value(a,"localStorage.getItem('decay-state')==='owned-alpha.test'&&document.cookie.includes('decay_state=owned')"),'live writer positive control');
     await until(async()=>await value(a,'lateWrites>2'),'active late writes');
+    alphaVeto=await proveCloseVeto(a,command,events);betaVeto=await proveCloseVeto(b,command,events);
   }
   await command(a,'enable-decay');await until(async()=>(await events()).some(e=>e.event==='decay-enabled'),'persisted six-second policy');
   if(phase==='decay-live'){
@@ -103,6 +108,7 @@ if(phase==='decay-read'){
     await command(b,'read');
     const lists=await until(async()=>{const e=(await events()).filter(e=>e.event==='embeds');return e.length===2?e:null},'live post-decay lists');
     check(lists.every(e=>e.count===0),'outer list or generated beta reference survived');
+    checkRetirementClosed(await events(),[alphaVeto],e=>e.event==='embeds',[betaVeto]);
     await command(b,'recreate');
     const freshTarget=await until(async()=>(await pageTargets()).find(t=>t.url===first+'/page/fresh'),'explicit fresh navigation');
     const fresh=await connect(freshTarget);sockets.push(fresh);
@@ -117,7 +123,7 @@ if(phase==='decay-read'){
     checkRetainedRecord(retainedRecord,betaRecord);
     check(reloads>0,'visited-site reload control missing');
     proof={...proof,before,after,lists,reloads,elapsedSeconds:(performance.now()-start)/1000,freshSettings:state,
-      alphaRecord,betaRecord,freshRecord,retainedRecord};
+      alphaRecord,betaRecord,freshRecord,retainedRecord,alphaVeto,betaVeto};
   }
 }
 // Preserve the observed decay outcome even if later profile lock fails. The

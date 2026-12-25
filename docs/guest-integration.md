@@ -147,6 +147,16 @@ cycles and contradictory ancestry. Repeated selections and directory-derived
 handles share Chromium's ordinary file/directory lock hierarchy; app identities
 do not create filesystem paths that the guest may open.
 
+Native reply wrappers take custody of the complete returned token batch before
+checking the consumer's lifetime. A stored, undecoded response keeps that custody;
+dropping it releases the entries. Decoding transfers each token exactly once to
+its native capability. Any decoding failure releases both admitted entries and
+the unvisited tail immediately, even if the failed response remains stored.
+Transport `request-ended=completed` still means reply delivery, not final native
+admission. File picker validation and registration finish for the whole selection
+before any chooser pins are transferred to the successful selection's cleanup
+owner. A rejected selection leaves no pins or partial native handles behind.
+
 Native permission and grant objects still decide access. Selected capabilities
 and issuing/receiving binding leases only add lifetime: navigation, provider loss,
 close and revocation cancel pending work and cannot grant a replacement page.

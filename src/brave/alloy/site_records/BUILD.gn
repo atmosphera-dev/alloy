@@ -177,6 +177,7 @@ source_set("value_stores") {
 source_set("origin_value_stores") {
   sources = [ "origin_value_store_binding.cc", "record_value_store_binding.h" ]
   public_deps = [ ":value_stores", "//url" ]
+  deps = [ "//crypto" ]
 }
 
 source_set("managed_settings_test_support") {
@@ -271,6 +272,14 @@ executable("alloy_encrypted_context_consumer") {
   testonly = true
   use_libcxx_modules = false
   sources = [ "encrypted_context_consumer.cc" ]
+  defines = [ "USING_CEF_SHARED" ]
+  deps = [ "//cef:libcef", "//cef:libcef_dll_wrapper" ]
+}
+
+executable("alloy_windowed_retirement_consumer") {
+  testonly = true
+  use_libcxx_modules = false
+  sources = [ "windowed_retirement_consumer.cc" ]
   defines = [ "USING_CEF_SHARED" ]
   deps = [ "//cef:libcef", "//cef:libcef_dll_wrapper" ]
 }

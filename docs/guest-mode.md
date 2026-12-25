@@ -38,7 +38,11 @@ in-process context while running separate guests.
    endpoints. It is not a remote `CefBrowser`. `Navigate()` returns a local
    request ID or zero if rejected; each admitted request gets one completion,
    including cancellation or renderer loss. The next app request can recover
-   in a new renderer. Browser-host death ends the session.
+   in a new renderer. `GoBack()`, `GoForward()`, `Reload(ignore_cache)` and
+   `Stop()` control the same view, and `OnNavigationStateChanged` reports its
+   URL, history and loading state. See
+   [navigation controls](guest-sessions.md#navigation-controls).
+   Browser-host death ends the session.
 5. Call `Close()` explicitly; dropping a reference is not a shutdown request.
    Close stops admission and retires views and their endpoints. Page unload
    handlers can delay graceful teardown. If the app chooses to escalate,

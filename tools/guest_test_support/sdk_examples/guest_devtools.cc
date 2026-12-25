@@ -101,6 +101,8 @@ class Example final : public AlloyGuestSessionHandler,
       Finish();
     }
   }
+  void OnNavigationStateChanged(CefRefPtr<AlloyGuestView>, const CefString&,
+                                bool, bool, bool) override {}
   void OnClosed(CefRefPtr<AlloyGuestView>, const CefString&) override {}
 
   // AlloyGuestDevToolsHandler:

@@ -4,6 +4,7 @@
 #define BRAVE_ALLOY_SITE_RECORDS_RECORD_VALUE_STORE_BINDING_H_
 #include <memory>
 #include "base/callback_list.h"
+#include "base/files/file_path.h"
 #include "base/functional/callback.h"
 #include "base/task/sequenced_task_runner.h"
 #include "brave/alloy/site_records/record_capability.h"
@@ -12,6 +13,8 @@ namespace url { class Origin; }
 namespace alloy::site_records {
 class RecordFileSystem;
 enum class FileStatus;
+// Bounded virtual database identity, preserving existing short-origin names.
+base::FilePath ManagedOriginDatabasePath(const url::Origin& origin);
 struct RecordValueStoreBinding {
   base::RepeatingCallback<std::unique_ptr<value_store::ValueStore>()> create;
   base::RepeatingCallback<bool()> admitted;

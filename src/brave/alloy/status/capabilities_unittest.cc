@@ -49,6 +49,58 @@ TEST(CapabilityTest, ReportsUnsupportedGuestComposition) {
             CapabilityState::kAvailable);
 }
 
+TEST(CapabilityTest, ReportsRegularGpuFramesAvailabilityAndReasons) {
+  const auto query = [](bool guest_runtime, RegularGpuEvidence evidence) {
+    return ResolveCapability(Capability::kRegularGpuFrames, guest_runtime, {},
+                             {}, evidence);
+  };
+#if BUILDFLAG(IS_LINUX)
+  const RegularGpuEvidence ready{true, "/dev/dri/renderD128", true, true};
+  EXPECT_EQ(query(true, ready).state,
+            CapabilityState::kUnsupportedComposition);
+  EXPECT_EQ(query(false, ready).state, CapabilityState::kAvailable);
+  EXPECT_STREQ(query(false, ready).reason, "");
+
+  auto no_headless = ready;
+  no_headless.headless_ozone = false;
+  auto res = query(false, no_headless);
+  EXPECT_EQ(res.state, CapabilityState::kUnavailableEnvironment);
+  EXPECT_STRNE(res.reason, "");
+
+  auto no_node = ready;
+  no_node.render_node.clear();
+  res = query(false, no_node);
+  EXPECT_EQ(res.state, CapabilityState::kUnavailableEnvironment);
+  EXPECT_STRNE(res.reason, "");
+
+  auto bad_node = ready;
+  bad_node.render_node = "/dev/dri/card0";
+  res = query(false, bad_node);
+  EXPECT_EQ(res.state, CapabilityState::kUnavailableEnvironment);
+  EXPECT_STRNE(res.reason, "");
+
+  auto no_init = ready;
+  no_init.engine_initialized = false;
+  res = query(false, no_init);
+  EXPECT_EQ(res.state, CapabilityState::kUnavailableEnvironment);
+  EXPECT_STREQ(res.reason, "browser engine is not initialized");
+
+  auto no_gpu = ready;
+  no_gpu.gpu_compositing_active = false;
+  res = query(false, no_gpu);
+  EXPECT_EQ(res.state, CapabilityState::kUnavailableEnvironment);
+  EXPECT_STRNE(res.reason, "");
+
+  auto bad_copier = ready;
+  bad_copier.copier_ready = false;
+  res = query(false, bad_copier);
+  EXPECT_EQ(res.state, CapabilityState::kUnavailableEnvironment);
+  EXPECT_STRNE(res.reason, "");
+#else
+  EXPECT_EQ(query(false, {}).state, CapabilityState::kCompiledOut);
+#endif
+}
+
 TEST(CapabilityTest, UsesAcceptedProviderData) {
   DataReadiness data;
   data.SetDirectoryState(DirectoryState::kAccepted);

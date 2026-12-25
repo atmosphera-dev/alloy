@@ -29,7 +29,10 @@ def is_build_host(expected_hostname=None):
         return host == expected_hostname
     if host in HOSTS:
         return True
-    if not re.fullmatch(r'alloy-[a-z](?:[a-z0-9-]{0,46}[a-z0-9])?', host):
+    if not re.fullmatch(
+            r'(?:alloy-[a-z](?:[a-z0-9-]{0,46}[a-z0-9])?'
+            r'|otk-[a-z0-9](?:[a-z0-9-]{0,40}[a-z0-9])?-f-[0-9a-f]{12})',
+            host):
         return False
     try:
         marker = DO_MARKER.lstat()
@@ -71,7 +74,7 @@ def validate_workspace(work, repo=None):
             raise RuntimeError('The CI workspace requires GITHUB_ACTIONS=true')
     elif not is_build_host() or work not in APPROVED:
         raise RuntimeError(f'Only the approved build workspaces {APPROVED} on {HOSTS} '
-                           'or provisioned alloy-<task> hosts are supported')
+                           'or provisioned alloy-<task> / otk-<label>-f-<id> hosts are supported')
     owner = workspace_owner(work).pw_uid
     if os.geteuid() not in (0, owner):
         raise RuntimeError('Workspace tools must run as the owner (or the network supervisor)')

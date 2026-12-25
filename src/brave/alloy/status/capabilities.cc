@@ -8,6 +8,7 @@
 
 #if BUILDFLAG(IS_LINUX)
 #include "base/process/alloy_guest_runtime.h"
+#include "brave/alloy/gpu/gpu_types.h"
 #endif
 
 namespace alloy::status {
@@ -47,6 +48,43 @@ CapabilityStatus GuestCapability(Capability capability,
 #endif
 }
 
+CapabilityStatus RegularGpuCapability(bool guest_runtime,
+                                      const RegularGpuEvidence& evidence) {
+#if BUILDFLAG(IS_LINUX)
+  if (guest_runtime) {
+    return {CapabilityState::kUnsupportedComposition,
+            "regular GPU frames require a regular browser"};
+  }
+  if (!evidence.headless_ozone) {
+    return {CapabilityState::kUnavailableEnvironment,
+            "regular GPU frames require --ozone-platform=headless"};
+  }
+  if (evidence.render_node.empty()) {
+    return {CapabilityState::kUnavailableEnvironment,
+            "regular GPU frames require --alloy-headless-render-node"};
+  }
+  if (!alloy::gpu::GpuAdapterPath(evidence.render_node)) {
+    return {CapabilityState::kUnavailableEnvironment,
+            "configured --alloy-headless-render-node is invalid"};
+  }
+  if (!evidence.engine_initialized) {
+    return {CapabilityState::kUnavailableEnvironment,
+            "browser engine is not initialized"};
+  }
+  if (!evidence.gpu_compositing_active) {
+    return {CapabilityState::kUnavailableEnvironment,
+            "GPU compositing is disabled or exhausted"};
+  }
+  if (!evidence.copier_ready) {
+    return {CapabilityState::kUnavailableEnvironment,
+            "native GBM/EGL DMA-BUF copier probe failed"};
+  }
+  return kAvailable;
+#else
+  return {CapabilityState::kCompiledOut, "regular GPU frames require Linux"};
+#endif
+}
+
 }  // namespace
 
 void GuestStartupEvidence::RecordPrepared(bool protected_start,
@@ -79,11 +117,14 @@ GuestStartupEvidence& ProcessGuestStartupEvidence() {
 CapabilityStatus ResolveCapability(Capability capability,
                                    bool guest_runtime,
                                    GuestStartupObservation guest,
-                                   const DataReadinessSnapshot& data) {
+                                   const DataReadinessSnapshot& data,
+                                   const RegularGpuEvidence& regular_gpu) {
   switch (capability) {
     case Capability::kGuestMode:
     case Capability::kGuestGpuFrames:
       return GuestCapability(capability, guest_runtime, guest);
+    case Capability::kRegularGpuFrames:
+      return RegularGpuCapability(guest_runtime, regular_gpu);
     case Capability::kCaptureProviders:
 #if BUILDFLAG(IS_LINUX)
       return kAvailable;
@@ -118,13 +159,15 @@ CapabilityStatus ResolveCapability(Capability capability,
 }
 
 CapabilityStatus QueryCapability(Capability capability,
-                                 const DataReadinessSnapshot& data) {
+                                 const DataReadinessSnapshot& data,
+                                 const RegularGpuEvidence& regular_gpu) {
   bool guest_runtime = false;
 #if BUILDFLAG(IS_LINUX)
   guest_runtime = alloy_guest_is_runtime();
 #endif
   return ResolveCapability(capability, guest_runtime,
-                           ProcessGuestStartupEvidence().Read(), data);
+                           ProcessGuestStartupEvidence().Read(), data,
+                           regular_gpu);
 }
 
 }  // namespace alloy::status

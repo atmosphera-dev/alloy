@@ -36,8 +36,18 @@ for a non-available capability. An initialized regular engine requires browser
 UI; before startup this call can read process evidence without a browser.
 Build flags, composition, protected guest admission and startup preflight,
 and real bundled-data readiness determine availability. An engine-wide query
-does not replace a guest's negotiated PREPARED capabilities. GPU evidence is
-from the last protected startup that tested an adapter.
+does not replace a guest's negotiated PREPARED capabilities. Guest GPU
+evidence is from the last protected startup that tested an adapter. For regular
+in-process OSR views on Linux, `ALLOY_CAPABILITY_REGULAR_GPU_FRAMES` reports
+`AVAILABLE` only when `--ozone-platform=headless`, a valid
+`--alloy-headless-render-node`, active GPU compositing, and a passing native
+GBM/EGL copier probe are all present; it reports `UNSUPPORTED_COMPOSITION` in a
+guest runtime and `COMPILED_OUT` off Linux. When those prerequisites are met,
+each query runs a live native copier `Initialize()` and `Probe()` on browser
+UI, so callers should cache the result rather than polling continuously; this
+probe can also be stricter than `AlloyBindBrowserGpuFrames`, which relies on
+copy-failure fallback instead of running `Probe()` at bind time. See
+[regular-view GPU frames](regular-gpu-frames.md).
 
 ## Effective protection (API #7)
 

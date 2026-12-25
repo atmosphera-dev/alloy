@@ -4,6 +4,7 @@
 #define BRAVE_ALLOY_STATUS_CAPABILITIES_H_
 
 #include <optional>
+#include <string>
 
 #include "base/synchronization/lock.h"
 #include "brave/alloy/status/data_readiness.h"
@@ -18,6 +19,7 @@ enum class Capability {
   kAdblockShield,
   kSpellcheck,
   kDevToolsProtocol,
+  kRegularGpuFrames,
 };
 
 enum class CapabilityState {
@@ -54,12 +56,22 @@ class GuestStartupEvidence {
 
 GuestStartupEvidence& ProcessGuestStartupEvidence();
 
+struct RegularGpuEvidence {
+  bool headless_ozone = false;
+  std::string render_node;
+  bool copier_ready = false;
+  bool gpu_compositing_active = false;
+  bool engine_initialized = true;
+};
+
 CapabilityStatus ResolveCapability(Capability capability,
                                    bool guest_runtime,
                                    GuestStartupObservation guest,
-                                   const DataReadinessSnapshot& data);
+                                   const DataReadinessSnapshot& data,
+                                   const RegularGpuEvidence& regular_gpu = {});
 CapabilityStatus QueryCapability(Capability capability,
-                                 const DataReadinessSnapshot& data);
+                                 const DataReadinessSnapshot& data,
+                                 const RegularGpuEvidence& regular_gpu = {});
 
 }  // namespace alloy::status
 

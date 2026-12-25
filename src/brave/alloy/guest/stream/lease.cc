@@ -15,7 +15,7 @@ class Frame final : public AlloyGuestFrame {
   Frame(FrameInfo info, void* pixels, std::function<void()> release,
         std::shared_ptr<FrameMembership> membership)
       : info_(info), pixels_(pixels), release_(std::move(release)), membership_(std::move(membership), this) {}
-  CefRefPtr<AlloyGuestGpuBuffer> GetGpuBuffer() override { return nullptr; }
+  CefRefPtr<AlloyGpuBuffer> GetGpuBuffer() override { return nullptr; }
   uint64_t GetViewId() override { return info_.owner.view; }
   uint64_t GetDocumentId() override { return info_.owner.document; }
   uint64_t GetGeneration() override { return info_.generation; }

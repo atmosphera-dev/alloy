@@ -1527,6 +1527,21 @@
       "patch": "cef/0238-request-context-readiness-observer.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0230-regular-gpu-service-recovery.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0239-regular-osr-gpu-types.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0240-regular-osr-gpu-frames.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

@@ -168,7 +168,7 @@ TEST(GuestGpuLease, BothConsumerFencesGateTheOriginalReleaseAfterFinalReference)
   EXPECT_EQ(-1, fcntl(owned, F_GETFD));
 }
 
-TEST(GuestGpuLease, ErrorSettlesFailedEvenWithAnotherPendingFence) {
+TEST(GuestGpuLease, ErrorSettlesFailedOnlyAfterEveryFenceEnded) {
   auto storage = FakeStorage();
   auto info = Info(storage);
   const int owned = storage.planes[0].get();
@@ -187,16 +187,24 @@ TEST(GuestGpuLease, ErrorSettlesFailedEvenWithAnotherPendingFence) {
   ASSERT_TRUE(frame->GetGpuBuffer()->AddReleaseFence(broken.get()));
   ASSERT_TRUE(frame->GetGpuBuffer()->AddReleaseFence(pending.get()));
   frame = nullptr;
+  auto processed = std::make_shared<std::promise<void>>();
+  std::vector<base::ScopedFD> marker;
+  marker.emplace_back(eventfd(1, EFD_CLOEXEC));
+  retirements->Retire({}, std::move(marker), [processed](bool) { processed->set_value(); });
+  ASSERT_EQ(std::future_status::ready, processed->get_future().wait_for(std::chrono::seconds(5)));
   {
-    std::unique_lock lock(result->mutex);
-    EXPECT_TRUE(result->cv.wait_for(lock, std::chrono::seconds(1), [&] { return result->failures; }));
+    std::lock_guard lock(result->mutex);
     EXPECT_EQ(0, result->releases);
-    EXPECT_EQ(1, result->failures);
-    EXPECT_EQ(-1, fcntl(owned, F_GETFD));
+    EXPECT_EQ(0, result->failures);  // The original lease was processed before this marker.
+    EXPECT_NE(-1, fcntl(owned, F_GETFD));
   }
-  // Let the old implementation exit too, even when proving the regression.
   const uint64_t signal = 1;
   ASSERT_EQ(8, write(pending.get(), &signal, 8));
+  std::unique_lock lock(result->mutex);
+  ASSERT_TRUE(result->cv.wait_for(lock, std::chrono::seconds(5), [&] { return result->failures; }));
+  EXPECT_EQ(0, result->releases);
+  EXPECT_EQ(1, result->failures);
+  EXPECT_EQ(-1, fcntl(owned, F_GETFD));
 }
 
 TEST(GuestGpuLease, WaylandRegistrationFailureRetiresCreditOnlyAtSessionClose) {

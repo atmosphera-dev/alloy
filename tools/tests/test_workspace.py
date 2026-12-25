@@ -64,7 +64,9 @@ class HostAdmission(unittest.TestCase):
     def test_foreign_and_invalid_task_names_rejected_even_with_marker(self):
         for host in ('laptop', 'ark', 'foreign-records', 'alloy-', 'alloy--a',
                      'alloy-1', 'alloy-A', 'alloy-a-', 'alloy-a.home',
-                     'alloy-a_b', 'alloy-' + 'a' * 49):
+                     'alloy-a_b', 'alloy-' + 'a' * 49,
+                     'otk-track1-gpu', 'otk-track1-f-1234', 'otk-track1-f-ZZZZZZZZZZZZ',
+                     'otk--f-e98ec096abb3'):
             with self.subTest(host=host), \
                  patch.object(w.socket, 'gethostname', return_value=host), \
                  patch.object(Path, 'lstat') as marker:
@@ -145,7 +147,8 @@ class Admission(unittest.TestCase):
 
     def test_approved_host_root_matrix(self):
         for host in (*w.HOSTS, 'alloy-a', 'alloy-a0', 'alloy-a--0',
-                     'alloy-site-records', 'alloy-' + 'a' * 48):
+                     'alloy-site-records', 'alloy-' + 'a' * 48,
+                     'otk-track1-gpu-f-e98ec096abb3'):
             with patch.object(w.socket, 'gethostname', return_value=host):
                 for root in w.APPROVED:
                     w.validate_source(root, root/'src', root/'repo')

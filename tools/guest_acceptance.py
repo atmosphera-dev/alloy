@@ -44,6 +44,7 @@ UNIT_ROWS = {
     'alloy_guest_stream_unittests': (4, 6, 7, 8),
     'alloy_guest_media_unittests': (4, 6, 7),
     'alloy_guest_gpu_lease_unittests': (4, 6, 7),
+    'alloy_gpu_unittests': (4, 6, 7),
     'alloy_guest_integration_unittests': (5, 8),
     'alloy_guest_accessibility_unittests': (9,),
     'alloy_guest_accessibility_client_unittests': (9,),

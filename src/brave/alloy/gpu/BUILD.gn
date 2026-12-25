@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: 2026 Alex Indigo
+# SPDX-License-Identifier: LGPL-3.0-or-later
+import("//testing/test.gni")
+
+source_set("gpu") {
+  sources = [
+    "gpu_copy_drain.h",
+    "gpu_native.cc",
+    "gpu_recovery.h",
+    "gpu_sync.cc",
+    "gpu_sync.h",
+    "gpu_types.cc",
+    "gpu_types.h",
+    "osr_frame_state.cc",
+    "osr_frame_state.h",
+  ]
+  public_deps = [ "//base" ]
+}
+
+source_set("gpu_buffer") {
+  sources = [
+    "gpu_buffer.cc",
+    "gpu_buffer.h",
+  ]
+  public_deps = [
+    ":gpu",
+    "//base",
+    "//cef:cef_make_headers",
+    "//cef:make_api_versions_header",
+  ]
+  configs += [
+    "//cef:libcef_autogen_config",
+    "//cef:libcef_includes_config",
+  ]
+  defines = [ "USING_CHROMIUM_INCLUDES" ]
+}
+
+if (is_linux) {
+  test("alloy_gpu_unittests") {
+    sources = [
+      "gpu_unittest.cc",
+      "osr_frame_state_unittest.cc",
+    ]
+    deps = [
+      ":gpu",
+      ":gpu_buffer",
+      "//base/test:run_all_unittests",
+      "//base/test:test_support",
+      "//brave/alloy/status:capabilities",
+      "//testing/gtest",
+    ]
+    configs += [
+      "//cef:libcef_autogen_config",
+      "//cef:libcef_includes_config",
+    ]
+    defines = [ "USING_CHROMIUM_INCLUDES" ]
+  }
+}

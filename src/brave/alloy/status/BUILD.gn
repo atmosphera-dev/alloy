@@ -17,6 +17,9 @@ source_set("capabilities") {
   ]
   public_deps = [ ":data_readiness" ]
   deps = [ "//components/spellcheck:buildflags" ]
+  if (is_linux) {
+    deps += [ "//brave/alloy/gpu" ]
+  }
 }
 
 source_set("effective_protection") {

@@ -1,0 +1,26 @@
+diff --git a/include/internal/cef_types.h b/include/internal/cef_types.h
+--- a/include/internal/cef_types.h
++++ b/include/internal/cef_types.h
+@@ -4424,6 +4424,7 @@
+   ALLOY_CAPABILITY_ADBLOCK_SHIELD,
+   ALLOY_CAPABILITY_SPELLCHECK,
+   ALLOY_CAPABILITY_DEVTOOLS_PROTOCOL,
++  ALLOY_CAPABILITY_REGULAR_GPU_FRAMES,
+ } alloy_capability_t;
+ 
+ ///
+@@ -4473,5 +4474,14 @@
+   ALLOY_APP_REQUEST_PURPOSE_APP_DOWNLOAD,
+ } alloy_app_request_purpose_t;
+ 
++///
++/// EXPERIMENTAL: Current frame delivery mode for a regular OSR GPU binding.
++///
++typedef enum {
++  ALLOY_GPU_FRAME_MODE_GPU,
++  ALLOY_GPU_FRAME_MODE_CPU_FALLBACK,
++  ALLOY_GPU_FRAME_MODE_CPU_ONLY,
++} alloy_gpu_frame_mode_t;
++
+ #endif
+ 

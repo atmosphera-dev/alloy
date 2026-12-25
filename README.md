@@ -38,7 +38,7 @@ mix them with stock CEF or another Alloy build.
 **Before calling Alloy APIs**, call `cef_api_hash(CEF_API_VERSION, 0)`.
 Stop if the result is null or its contents differ from `CEF_API_HASH_PLATFORM`.
 For 0.1.0, `VERSION.json` records the Linux x64 experimental API hash
-`9d46f6e01f966e6d39cff66ce2a643df3c95802e`.
+`62a6e409f6bfa442e217ab9b2e286f5d790fa729`.
 
 Keep `lib/` and `Resources/` in their original relative layout. See the
 [SDK guide](tools/sdk_linux/README.md) for executable placement, library
@@ -105,7 +105,10 @@ and multi-account designs.
   [purpose-declared requests and downloads](docs/app-network.md) in regular
   profiles, subject to the guard. A
   [shared Linux input seat](docs/shared-input.md) routes keyboard and pointer
-  input to regular off-screen views and guest streams.
+  input to regular off-screen views and guest streams. On Linux headless Ozone
+  with an explicit render node, regular OSR views can also bind
+  [retainable GPU frame leases](docs/regular-gpu-frames.md) sharing
+  `AlloyGpuBuffer` with guest streams.
 
 ## Repository layout
 

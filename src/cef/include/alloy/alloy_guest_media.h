@@ -3,70 +3,9 @@
 #ifndef ALLOY_INCLUDE_ALLOY_GUEST_MEDIA_H_
 #define ALLOY_INCLUDE_ALLOY_GUEST_MEDIA_H_
 #pragma once
+#include "include/alloy/alloy_gpu.h"
 #include "include/cef_base.h"
 #if CEF_API_ADDED(CEF_EXPERIMENTAL)
-///
-/// EXPERIMENTAL: Linux transport-owned dma-buf storage. Retain this object while
-/// using an exported plane. Handles returned by Copy* are new CLOEXEC descriptors
-/// owned by the app; descriptor numbers are never resource identity. Wait/import
-/// the acquire sync_file before reading. Every asynchronous GPU consumer adds its
-/// release sync_file before dropping its reference. The producer cannot reuse the
-/// slot until the final reference AND all submitted fences retire. No app fence
-/// is waited on a native paint callback. Retained buffers survive session close.
-/// The accepted output is ARGB8888, premultiplied alpha, sRGB, upper-left origin.
-///
-/*--cef(source=library,added=experimental)--*/
-class AlloyGuestGpuBuffer : public virtual CefBaseRefCounted {
- public:
-  ///
-  /// Return the Linux render-node device identity, not its pathname or FD.
-  ///
-  /*--cef()--*/
-  virtual uint64_t GetAdapterDevice() = 0;
-  ///
-  /// Return the negotiated DRM fourcc (ARGB8888).
-  ///
-  /*--cef()--*/
-  virtual uint32_t GetDrmFormat() = 0;
-  ///
-  /// Return the DRM modifier applying to all planes.
-  ///
-  /*--cef()--*/
-  virtual uint64_t GetModifier() = 0;
-  ///
-  /// Return the number of native planes, including modifier auxiliary planes.
-  ///
-  /*--cef()--*/
-  virtual size_t GetPlaneCount() = 0;
-  ///
-  /// Return the plane stride, or zero for an invalid plane.
-  ///
-  /*--cef()--*/
-  virtual uint32_t GetPlaneStride(size_t plane) = 0;
-  ///
-  /// Return the plane's byte offset, or zero for an invalid plane.
-  ///
-  /*--cef()--*/
-  virtual uint64_t GetPlaneOffset(size_t plane) = 0;
-  ///
-  /// Duplicate a native plane FD, or return -1. The app closes the duplicate.
-  ///
-  /*--cef()--*/
-  virtual int CopyPlaneHandle(size_t plane) = 0;
-  ///
-  /// Duplicate the acquire sync_file FD, or return -1. The app closes it.
-  ///
-  /*--cef()--*/
-  virtual int CopyAcquireFence() = 0;
-  ///
-  /// Duplicate and register one consumer's release sync_file. False means the
-  /// FD is invalid, not a sync_file, or duplication failed. No ownership of the
-  /// caller's FD is transferred. Failed GPU work never authorizes slot reuse.
-  /// Thread-safe. Call before dropping the consumer's retained reference.
-  ///
-  /*--cef()--*/
-  virtual bool AddReleaseFence(int fence_fd) = 0;
-};
 ///
 /// EXPERIMENTAL: Immutable planar IEEE float32 little-endian PCM. Retain separate
 /// presentation and recorder references. Final release returns the original

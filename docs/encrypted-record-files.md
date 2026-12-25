@@ -92,7 +92,19 @@ root intact. Sparse absence is an authenticated map decision; a missing
 referenced object is an integrity error. Shrink removes tail mappings and
 reseals a zeroed partial tail. Extension cannot reveal old bytes.
 
-`Sync` fsyncs new data/metadata and their directories, publishes the new file/
+Sealed objects wait in memory, as ciphertext, until the commit that publishes
+them. An object that is replaced before that never reaches the disk, so a commit
+costs what changed and not the size of the record. At most 8 MiB wait per
+record. Beyond that they are written and fsynced early, but no root names them
+before the next publication. Reads find waiting objects first. Deletion, lock
+and any failed publication drop them.
+
+Creating, renaming and removing names, and replacing settings, write their
+objects before they change live state. If the disk refuses one, the operation
+fails, nothing has changed and the profile stays open.
+
+`Sync` writes what still waits, fsyncs each object, then their directory. It
+publishes the new file/
 namespace/record roots in the encrypted catalogue, fsyncs a fresh opaque root
 sibling, atomically renames it over `root`, then fsyncs the root directory.
 Only the catalogue-selected roots are authoritative. Completed non-fsync writes
@@ -106,18 +118,33 @@ can never reinsert the name. Shared/reserved/pending/exclusive logical file
 locks are coordinated across handles; pending writers block new readers. Native
 adapters still implement their own higher-level ownership/transaction contracts.
 
-After publication, authenticated reachability determines garbage collection.
-Superseded catalogue pages are individually unlinkable, never append-packed
-with live keys. Record GC retains current namespace/map/data objects and all
-still-open detached file roots, so ordinary rewrites do not accumulate an
-unbounded ciphertext history. Closing detached handles releases those roots for
-the next collection. Unlock completes orphan/key-envelope cleanup before
-returning any record admission.
+Every copy-on-write update records which objects it replaces. They are unlinked
+after the next root is durable, key-bearing catalogue pages first. Superseded
+catalogue pages are individually unlinkable, never append-packed with live keys.
+Removing or replacing a file walks that file's map only. Open detached files
+keep their objects until their last handle closes or the profile locks, so
+ordinary rewrites do not accumulate ciphertext history.
+
+A killed process can leave objects that no root names. A full walk finds them:
+it authenticates every map of the record and removes what is not reachable. It
+runs at the first store open of each record. Reading site settings does not
+start it, because their owner reads one file of every record after unlock. A
+background thread of the open profile walks the records that nobody opens, one
+at a time, and gives way to a lock. Damage it finds closes the profile, like
+damage found by any other read.
+
+Unlock removes stale key envelopes and the directories of deleted records
+before returning any record admission. It authenticates every namespace, not
+every file map: a damaged map is an error when its record is first walked. A
+deletion also walks the whole catalogue and lists its directory before it is
+acknowledged.
 
 Authentication/coverage failures latch an integrity error and clear keys. A
 failed coordinator publication also closes admission and clears keys, including
 an I/O failure before root rename: native namespace/file roots may already have
 been staged, and later Sync/Close/Lock must never publish a refused operation.
+A write error on a waiting object therefore surfaces at `Sync` and has the same
+effect. Torn files are removed at once, and no ciphertext is sealed twice.
 The original pre-rename error is retained; authoritative reopen is required.
 Data-chunk COW failures before publication that leave logical roots unchanged
 remain retryable. A
@@ -165,7 +192,10 @@ No TPM, remote service or monotonic keyring counter is introduced.
 Run only on the assigned, explicitly authorized build/test machine with its
 disk-backed TMPDIR. `alloy_site_records_unittests` exercises the object, map,
 chunked-file and coordinator layers, native namespace/locking contracts, key
-clearing, concurrent handles, pending writes/deletion and post-publication GC.
+clearing, concurrent handles, pending writes/deletion and post-publication
+cleanup. It counts the objects a commit writes, compares the directory listing
+with the reachable set after random operations, and reads a stored profile that
+was written before objects were batched.
 Multiprocess children deliberately `_exit` at every observed publication-fence
 occurrence, including data/metadata writes/fsyncs, directory syncs, root
 write/fsync/rename, and obsolete-object unlink/fsync. Record deletion additionally

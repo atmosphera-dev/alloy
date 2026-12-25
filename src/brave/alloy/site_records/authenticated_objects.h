@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
@@ -105,6 +106,10 @@ enum class ObjectType : uint32_t {
 
 enum class PublishFence {
   kObjectWritten,
+  // Every object of one batch is written, none of them is known to be durable.
+  kObjectBatchWritten,
+  // Objects over the staging limit are durable, but no root names them yet.
+  kEarlyObjectsWritten,
   kObjectSynced,
   kObjectsDirectorySynced,
   kRootWritten,
@@ -141,6 +146,9 @@ class ObjectDirectory {
                    bool create,
                    std::unique_ptr<ObjectDirectory>* out);
 
+  // Seals into memory. Sync() writes what is still wanted by then; only when
+  // more than the staging limit waits are objects written before that, and no
+  // root names those either until the next publication.
   // Every call allocates a fresh random 256-bit extent ID, even on retry.
   // Exactly one (extent key, chunk index) seal is allowed per physical object.
   // Binding is canonical coordinator-supplied profile/record/generation/
@@ -157,7 +165,21 @@ class ObjectDirectory {
                   uint64_t index,
                   const ObjectRef& ref,
                   ObjectPage* out) const;
+  // Writes and flushes every staged object. If it fails, what was not written
+  // stays staged and readable, and no partial file remains.
+  FileStatus WriteStaged();
+  // Makes every staged object durable, then the directory that names them.
   FileStatus Sync();
+  // No live state refers to this object any more. A staged one is dropped and
+  // never reaches the disk. A written one may still belong to the published
+  // root, so it stays until UnlinkObsolete() after the next publication.
+  void Retire(const ObjectId& id);
+  // Only call after a root that names none of the retired objects is durable.
+  FileStatus UnlinkObsolete();
+  // Lock, revocation and deletion: forget all unpublished work.
+  void DropStaged();
+  size_t staged_bytes() const { return staged_bytes_; }
+  void SetStagingLimitForTesting(size_t bytes) { staging_limit_ = bytes; }
 
   // The bootstrap contains ONLY public key-source parameters and the wrapped
   // random profile key. It is also AEAD-bound to the root. ReadBootstrap does
@@ -174,6 +196,7 @@ class ObjectDirectory {
   // Only call on the catalogue-object directory after its new root is durable.
   // Key-bearing pages are individual unlinkable objects, never append-packed
   // alongside live pages. Failure prevents acknowledgement of key destruction.
+  // Retired objects stay: the published root may name them until the next one.
   FileStatus Prune(const std::set<ObjectId>& live);
   // The profile root contains the authoritative "root", catalogue directory,
   // record directories and possibly unpublished opaque root envelopes. After
@@ -190,10 +213,48 @@ class ObjectDirectory {
   FileStatus ReadPhysical(const std::string& name,
                           size_t maximum,
                           std::vector<uint8_t>* out) const;
+  struct StagedObject {
+    uint64_t sequence = 0;
+    std::vector<uint8_t> ciphertext;
+  };
+  void Unstage(std::map<ObjectId, StagedObject>::iterator object);
+  FileStatus WriteBatch(base::span<const ObjectId> ids);
 
+  static constexpr size_t kStagingLimit = 8 * 1024 * 1024;
   const base::FilePath path_;
   base::File directory_;
   FileFault fault_;
+  // Ciphertext only, in creation order: children before the pages naming them.
+  std::map<ObjectId, StagedObject> staged_;
+  std::map<uint64_t, ObjectId> staged_order_;
+  uint64_t next_sequence_ = 0;
+  size_t staged_bytes_ = 0;
+  size_t staging_limit_ = kStagingLimit;
+  std::set<ObjectId> obsolete_;
+};
+
+// The objects of one copy-on-write update. Until Accept() the old root is the
+// live one, so what the update replaces has to stay and what it made has to go
+// if it fails. After any failed step the update must be abandoned.
+class ObjectUpdate {
+ public:
+  explicit ObjectUpdate(ObjectDirectory& directory);
+  ~ObjectUpdate();
+  ObjectUpdate(const ObjectUpdate&) = delete;
+  ObjectUpdate& operator=(const ObjectUpdate&) = delete;
+
+  void Created(const ObjectRef& ref);
+  // An object this update made itself goes at once: nothing else can name it.
+  void Replaced(const ObjectRef& ref);
+  // The new root is the live one from here on.
+  void Accept();
+  // The new root is part of |outer|, which decides over these objects too.
+  void AcceptInto(ObjectUpdate& outer);
+
+ private:
+  ObjectDirectory& directory_;
+  std::set<ObjectId> created_;
+  std::vector<ObjectId> replaced_;
 };
 
 }  // namespace alloy::site_records

@@ -85,6 +85,11 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
   // only reopening the authenticated authoritative root can resume operation.
   // Clearing a transient fault cannot publish a previously refused mutation.
   FileStatus Sync();
+  // A killed process can leave ciphertext that no root names. It goes at the
+  // first store open of its record. For records nobody opens, call this in the
+  // background until |more| is false: each call looks at one record and
+  // authenticates everything it keeps. Lock() does not wait for it to finish.
+  FileStatus CollectLeftovers(bool* more);
   base::UnguessableToken profile_id() const;
   std::vector<uint8_t> bootstrap() const;
 
@@ -173,6 +178,9 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
                     std::string_view to);
 
   void SetFaultForTesting(FileFault fault);
+  // Zero writes every sealed object at once.
+  void SetStagingLimitForTesting(size_t bytes);
+  size_t StagedBytesForTesting() const;
   // Observes that coordinator-owned key buffers and live file helpers were
   // actually cleared after Lock, rather than merely checking a lock flag.
   bool KeysClearedForTesting() const;

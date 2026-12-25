@@ -414,11 +414,19 @@ reference, including when it starts partway through a source packet. A cut is
 not an exemption from monitored A/V or recorded-source checks.
 
 Recording uses every packet's session reference, not its first timestamp plus
-sample counts. Positive timestamp gaps become reported silence; overlapping
-references fail explicitly instead of silently skipping source samples. The
+sample counts. References are whole microseconds, so a packet less than one
+sample early is contiguous. Positive timestamp gaps become reported silence;
+overlapping references of a full sample or more fail explicitly instead of
+silently skipping source samples. The
 result records zero picture holdback and audio delay, measured picture
 latency observations, source audio frames and inserted gap frames.
 These scheduling semantics do not themselves establish latency acceptance.
+`tools/tests/run_reference_audio_quantization.py` builds and runs the actual
+Player with synthetic CPU pictures and recognizable PCM on a private Pulse sink.
+It checks successful Finish, byte-exact source and muxed PCM, and full playback
+delivery at exact and microsecond-quantized boundaries, with independent true
+gap and overlap controls. It uses the named build-guest workspace validation;
+it is not engine or hardware acceptance.
 
 Native Wayland mode uses the feedback-owned next presentation opportunity, wakes on
 source arrival/deadlines independently of repaint callbacks, and measures picture

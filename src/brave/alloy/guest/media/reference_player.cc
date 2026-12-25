@@ -1060,7 +1060,7 @@ class Player::State {
       }
       // Use every packet's absolute session reference, not a second timeline
       // reconstructed from the first timestamp and a source sample counter.
-      const uint64_t target = RecordingSamplePosition(packet->GetReferenceTimeUs(), origin, 48000);
+      const uint64_t target = RecordingTarget(packet->GetReferenceTimeUs(), origin, 48000, audio_samples_);
       if (target < audio_samples_) { Fail("recorder-overlapping-audio-reference"); break; }
       if (target > audio_samples_) {
         timestamp_gap_frames_ += target - audio_samples_;

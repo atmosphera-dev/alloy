@@ -9,9 +9,13 @@
 #include "chrome/browser/download/chrome_download_manager_delegate.h"
 #include "chrome/browser/download/download_core_service.h"
 #include "chrome/browser/download/download_core_service_factory.h"
+#include "chrome/browser/notifications/metrics/notification_metrics_logger_factory.h"
+#include "chrome/browser/notifications/notification_platform_bridge.h"
 #include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
 #include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
 #include "chrome/browser/profiles/profile_manager.h"
+#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+#include "chrome/browser/ui/browser_window/public/create_browser_window.h"
 #include "chrome/test/base/testing_browser_process.h"
 #include "chrome/test/base/testing_profile.h"
 #include "chrome/test/base/testing_profile_manager.h"
@@ -111,6 +115,36 @@ TEST_F(DownloadOwnershipTest, NoContextStartsChromesDownloadUi) {
     // TestingProfile's manager does not shut its delegate down.
     downloads->SetDownloadManagerDelegateForTesting(nullptr);
   }
+}
+
+TEST_F(DownloadOwnershipTest, NothingOpensAChromeWindowForAnUnmanagedProfile) {
+  using Status = BrowserWindowInterface::CreationStatus;
+  EXPECT_EQ(Status::kErrorProfileUnsuitable,
+            GetBrowserWindowCreationStatusForProfile(*Unmanaged()));
+  EXPECT_EQ(Status::kOk, GetBrowserWindowCreationStatusForProfile(
+                             *manager_.CreateTestingProfile("managed")));
+}
+
+TEST_F(DownloadOwnershipTest, NotificationsFindTheContextThatShowedThem) {
+  auto first = Unmanaged();
+  auto second = Unmanaged();
+  RequestContextPolicy::AttachMemory(*second);
+  const auto first_id = NotificationPlatformBridge::GetProfileId(first.get());
+  const auto second_id = NotificationPlatformBridge::GetProfileId(second.get());
+  EXPECT_NE(first_id, second_id);
+  auto load = [](const std::string& id) {
+    base::test::TestFuture<Profile*> found;
+    NotificationPlatformBridge::LoadProfile(id, false, found.GetCallback());
+    EXPECT_TRUE(found.IsReady());
+    return found.Get();
+  };
+  EXPECT_EQ(first.get(), load(first_id));
+  EXPECT_EQ(second.get(), load(second_id));
+  EXPECT_TRUE(NotificationMetricsLoggerFactory::GetForBrowserContext(second.get()));
+  second.reset();
+  EXPECT_EQ(nullptr, load(second_id));
+  auto* managed = manager_.CreateTestingProfile("managed");
+  EXPECT_EQ("managed", NotificationPlatformBridge::GetProfileId(managed));
 }
 
 }  // namespace

@@ -11,6 +11,21 @@ checked before cached reads and I/O. The binding's factory must select an
 already browser-admitted record generation; background completion cannot create
 a record or reacquire authority.
 
+## Bounded origin database identity
+
+`ManagedOriginDatabasePath` owns origin-to-database naming inside the admitted
+record. Serialized origins up to 123 bytes retain the existing
+`/managed-<hex serialized origin>` path without migration. Longer origins use
+`/managed-sha256-<hex SHA256(serialized origin)>`, a disjoint, fixed-size name
+within the encrypted namespace's existing 255-byte component limit. Scheme,
+hostname and port all participate in the identity. Long-origin databases could
+not open under the previous oversized representation; no backfill or raze is
+performed. These are virtual names inside the encrypted record, not plaintext
+physical filenames.
+
+The digest does not replace exact snapshot-origin validation. Native integrity
+and I/O failures retain their existing failure behavior.
+
 ## One snapshot, one publication
 
 The native ValueStore contains one `managed-configuration-snapshot-v1` entry:
@@ -40,6 +55,13 @@ that input, and it may reassert only under the embedder's agreed fresh-admission
 contract.
 
 ## Verification scope
+
+`ManagedOriginDatabaseTest` covers the 123/124-byte boundary, near-maximum valid
+hostnames, deterministic naming, origin separation and legacy paths.
+`SitePrefStoreAsyncTest` exercises the production managed binding on its FIFO:
+encrypted ValueStore write/read/reopen, short-origin legacy database reuse and
+continued shared preference reads/writes after long-origin operations. Native
+non-OK results are sent through the binding's production error callback.
 
 `ManagedConfigurationTest` exercises the real native API, SimpleURLLoader,
 TestURLLoaderFactory, encrypted ValueStore and consumer callbacks. It covers

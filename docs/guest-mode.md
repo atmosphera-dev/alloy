@@ -53,8 +53,8 @@ in-process context while running separate guests.
 Session/view callbacks use one dedicated serialized client sequence per
 session, independent of app-side CEF UI. `OnPrepared` can race the start
 call's return; use its session argument. Callbacks may reenter, close and
-release references. Stream, media, integration and accessibility callbacks
-each have their own serialized sequence, so marshal app UI work to its
+release references. Stream, media, integration, accessibility and
+DevTools callbacks each have their own serialized sequence, so marshal app UI work to its
 owner. Capture callbacks serialize per binding. A stalled app callback can
 delay final notification without preventing forced process teardown.
 
@@ -116,6 +116,12 @@ and node incarnations. The stream interaction feed reports native acceptance
 or refusal; acceptance alone does not establish a page effect. See
 [guest accessibility](guest-accessibility.md).
 
+`view->GetDevTools()` exposes `AlloyGuestDevTools`, a private DevTools Protocol
+channel to the view's page without any port or socket. Commands are checked
+against an allowlist inside the guest; input, targets, tracing and host paths
+are refused. It stays attached across navigations and keeps nothing after
+detach. See [guest DevTools](guest-devtools.md).
+
 [Capture](capture.md) (`alloy_capture.h`) uses one app-owned provider for
 microphone, camera and display inputs, with `AlloyCaptureBindGuestView` for
 guests and `AlloyCaptureBindBrowser` for regular views. It replaces native CEF
@@ -171,3 +177,7 @@ example uses the generated `libcef_dll_wrapper`. Both link to the matching
 `libcef.so`. The examples need no app-side CEF initialization and do not
 launch a guest. See [SDK verification](experimental-api.md#sdk-verification)
 for the build and run check.
+
+The [DevTools example](../tools/guest_test_support/sdk_examples/guest_devtools.cc)
+launches a protected guest, evaluates JavaScript and receives console and
+network events.

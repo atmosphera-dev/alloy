@@ -37,6 +37,25 @@ TEST(CapabilityTest, RequiresProtectedPreparedAndSeparateGpuEvidence) {
 #endif
 }
 
+TEST(CapabilityTest, GuestDevToolsFollowsGuestAdmission) {
+  GuestStartupEvidence evidence;
+  const auto query = [&](bool guest_runtime) {
+    return ResolveCapability(Capability::kGuestDevTools, guest_runtime,
+                             evidence.Read(), {})
+        .state;
+  };
+#if BUILDFLAG(IS_LINUX)
+  EXPECT_EQ(query(false), CapabilityState::kUnavailableEnvironment);
+  evidence.RecordPrepared(true, std::nullopt);
+  EXPECT_EQ(query(false), CapabilityState::kAvailable);
+  EXPECT_EQ(query(true), CapabilityState::kUnsupportedComposition);
+  evidence.RecordHostRefusal();
+  EXPECT_EQ(query(false), CapabilityState::kUnavailableEnvironment);
+#else
+  EXPECT_EQ(query(false), CapabilityState::kCompiledOut);
+#endif
+}
+
 TEST(CapabilityTest, ReportsUnsupportedGuestComposition) {
   for (auto capability : {Capability::kDevToolsProtocol,
                           Capability::kEncryptedProfiles}) {

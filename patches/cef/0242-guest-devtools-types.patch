@@ -1,0 +1,35 @@
+diff --git a/BUILD.gn b/BUILD.gn
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -339,6 +339,9 @@
+       "//brave/alloy/guest:alloy_guest_accessibility_unittests",
+       "//brave/alloy/guest:alloy_guest_accessibility_consumer",
+       "//brave/alloy/guest:alloy_guest_accessibility_client_unittests",
++      "//brave/alloy/guest:alloy_guest_devtools_consumer",
++      "//brave/alloy/guest:alloy_guest_devtools_unittests",
++      "//brave/alloy/guest/devtools:alloy_guest_devtools_core_unittests",
+       "//brave/alloy/guest:alloy_guest_media_unittests",
+       "//brave/alloy/guest:alloy_guest_media_consumer",
+       "//brave/alloy/guest:alloy_guest_gpu_lease_unittests",
+@@ -1220,6 +1223,10 @@
+       "//brave/alloy/guest/accessibility/accessibility_client.cc",
+       "//brave/alloy/guest/accessibility/ownership.h",
+       "//brave/alloy/guest/accessibility/ownership.cc",
++      "//brave/alloy/guest/devtools/devtools_client.cc",
++      "//brave/alloy/guest/devtools/devtools_client.h",
++      "//brave/alloy/guest/devtools/devtools_host.cc",
++      "//brave/alloy/guest/devtools/devtools_host.h",
+     ]
+     libs = [ "dl", "xkbcommon" ]
+   } else {
+diff --git a/include/internal/cef_types.h b/include/internal/cef_types.h
+--- a/include/internal/cef_types.h
++++ b/include/internal/cef_types.h
+@@ -4425,6 +4425,7 @@
+   ALLOY_CAPABILITY_SPELLCHECK,
+   ALLOY_CAPABILITY_DEVTOOLS_PROTOCOL,
+   ALLOY_CAPABILITY_REGULAR_GPU_FRAMES,
++  ALLOY_CAPABILITY_GUEST_DEVTOOLS,
+ } alloy_capability_t;
+ 
+ ///

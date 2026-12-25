@@ -9,7 +9,7 @@ _implementation = [
   "session/session.cc", "session/session.h", "session/client.cc", "session/client.h",
   "session/supervisor.cc", "session/supervisor.h", "session/host.cc",
   "session/control_queue.h",
-  "session/extensions.h", "session/extensions.cc",
+  "session/extensions.h", "session/extensions.cc", "session/event_scope.h",
   "session/view_referee.h", "session/view_referee.cc",
   "stream/resource_lane.h", "stream/resource_lane.cc",
   "stream/frame_pool.h", "stream/frame_pool.cc",
@@ -42,6 +42,12 @@ _implementation = [
   "accessibility/ownership.h", "accessibility/ownership.cc",
   "accessibility/accessibility_client.h", "accessibility/accessibility_client.cc",
   "//cef/include/alloy/alloy_guest_accessibility.h",
+  "devtools/provider.cc", "devtools/wire.h", "devtools/wire.cc",
+  "devtools/cdp_gate.h", "devtools/cdp_gate.cc",
+  "devtools/chunker.h", "devtools/chunker.cc",
+  "devtools/devtools_host.h", "devtools/devtools_host.cc",
+  "devtools/devtools_client.h", "devtools/devtools_client.cc",
+  "//cef/include/alloy/alloy_guest_devtools.h",
   "media/audio_output.h", "media/audio_output.cc", "media/session_clock.h", "media/session_clock.cc",
   "media/reference_time_bridge.h", "media/reference_time_bridge.cc",
   "media/pcm_ring.h", "media/pcm_ring.cc", "media/media_host.h", "media/media_host.cc",
@@ -203,16 +209,17 @@ source_set("provider_api") {
 }
 
 source_set("foundation") {
-  sources = [ "session/session.cc", "session/session.h", "session/control_queue.h", "providers.cc" ]
+  sources = [ "session/session.cc", "session/session.h", "session/control_queue.h",
+              "session/event_scope.h", "providers.cc" ]
   public_deps = [ "protocol", ":provider_api", "//base" ]
   deps = [ "linux_lock", "stream", "media", "integration", "accessibility",
-           "namespace_lock", "capture" ]
+           "namespace_lock", "capture", "devtools" ]
 }
 
 group("session") {
   # Library-side sources compile in libcef_static, like CEF's native adapters.
   # Their private native-header ownership does not create a circular GN edge.
-  public_deps = [ ":foundation", ":build_identity", "capture", "stream" ]
+  public_deps = [ ":foundation", ":build_identity", "capture", "stream", "devtools" ]
 }
 
 action("alloy_guest_host") {
@@ -230,7 +237,7 @@ action("alloy_guest_host") {
            "--out", rebase_path(outputs[0], root_build_dir) ]
   deps = [ ":alloy_guest_engine", ":alloy_guest_sdk_consumer", ":alloy_guest_stream_consumer",
            ":alloy_guest_integration_consumer", ":alloy_guest_accessibility_consumer",
-           ":alloy_guest_media_consumer" ]
+           ":alloy_guest_media_consumer", ":alloy_guest_devtools_consumer" ]
 }
 
 executable("alloy_guest_engine") {
@@ -378,9 +385,27 @@ test("alloy_guest_accessibility_client_unittests") {
   configs += [ "//cef/libcef/features:config" ]
 }
 
+test("alloy_guest_devtools_unittests") {
+  sources = [ "devtools/devtools_client_unittest.cc", "devtools/devtools_host_unittest.cc",
+              "//cef/libcef_dll/libcef_dll2.cc" ]
+  deps = [ "devtools", "//cef:libcef_static", "//cef:make_api_versions_header",
+           "//cef:make_pack_header_resources", "//cef:make_pack_header_strings",
+           "//cef:make_pack_header_command_ids", "//base/test:run_all_unittests",
+           "//base/test:test_support", "//content/public/browser", "//testing/gtest" ]
+  configs += [ "//cef/libcef/features:config" ]
+}
+
+executable("alloy_guest_devtools_consumer") {
+  testonly = true
+  sources = [ "devtools/sdk_consumer.cc" ]
+  deps = [ "//cef:libcef", "//cef:libcef_dll_wrapper" ]
+  configs += [ "//build/config/gcc:rpath_for_built_shared_libraries" ]
+  use_libcxx_modules = false
+}
+
 test("alloy_guest_session_unittests") {
   sources = [ "session/session_unittest.cc" ]
-  deps = [ ":foundation", "//base/test:run_all_unittests", "//base/test:test_support", "//testing/gtest" ]
+  deps = [ ":foundation", "capture", "//base/test:run_all_unittests", "//base/test:test_support", "//testing/gtest" ]
 }
 
 test("alloy_guest_integration_unittests") {

@@ -203,6 +203,7 @@ static_assert(Capability::kAdblockShield == static_cast<Capability>(ALLOY_CAPABI
 static_assert(Capability::kSpellcheck == static_cast<Capability>(ALLOY_CAPABILITY_SPELLCHECK));
 static_assert(Capability::kDevToolsProtocol == static_cast<Capability>(ALLOY_CAPABILITY_DEVTOOLS_PROTOCOL));
 static_assert(Capability::kRegularGpuFrames == static_cast<Capability>(ALLOY_CAPABILITY_REGULAR_GPU_FRAMES));
+static_assert(Capability::kGuestDevTools == static_cast<Capability>(ALLOY_CAPABILITY_GUEST_DEVTOOLS));
 static_assert(CapabilityState::kAvailable == static_cast<CapabilityState>(ALLOY_CAPABILITY_AVAILABLE));
 static_assert(CapabilityState::kCompiledOut == static_cast<CapabilityState>(ALLOY_CAPABILITY_COMPILED_OUT));
 static_assert(CapabilityState::kUnsupportedComposition == static_cast<CapabilityState>(ALLOY_CAPABILITY_UNSUPPORTED_COMPOSITION));
@@ -312,7 +313,7 @@ CefRefPtr<AlloyCapabilityStatus> AlloyQueryCapability(
     alloy_capability_t capability) {
   CEF_API_REQUIRE_ADDED(CEF_EXPERIMENTAL);
   using namespace alloy::status;
-  if (static_cast<unsigned>(capability) > ALLOY_CAPABILITY_REGULAR_GPU_FRAMES)
+  if (static_cast<unsigned>(capability) > ALLOY_CAPABILITY_GUEST_DEVTOOLS)
     return nullptr;
   auto data = ProcessDataReadiness().GetSnapshot();
   bool engine_ready = false;

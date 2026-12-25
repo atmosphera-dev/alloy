@@ -40,7 +40,7 @@ Stop if the result is null or its contents differ from `CEF_API_HASH_PLATFORM`.
 `VERSION.json` records the SDK's Linux x64 experimental API hash:
 
 - Published 0.1.0 release: `9d46f6e01f966e6d39cff66ce2a643df3c95802e`
-- SDK built from this source: `5e6da6e0f4f401de5d16ca7d1d4ed4a03fed2357`
+- SDK built from this source: `d2b113aaeb29da7cdad45860a52695f5cb513be5`
 
 Keep `lib/` and `Resources/` in their original relative layout. See the
 [SDK guide](tools/sdk_linux/README.md) for executable placement, library

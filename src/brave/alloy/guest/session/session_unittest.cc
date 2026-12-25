@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/session/session.h"
+#include "brave/alloy/guest/capture/guest_microphone_control.h"
 #include "brave/alloy/guest/providers.h"
 #include "brave/alloy/guest/session/control_queue.h"
+#include "brave/alloy/guest/session/event_scope.h"
 #include "brave/alloy/guest/session/extensions.h"
 #include "brave/alloy/status/data_readiness.h"
 #include "brave/alloy/guest/session/view_referee.h"
@@ -984,6 +986,55 @@ TEST(GuestExtensions, OnlyTheAttachedSinkDetachesItsSlot) {
   EXPECT_EQ(other_view, (sinks[{2, Feature::kCapture}]));
   EXPECT_EQ(media, (sinks[{1, Feature::kMedia}]));
   EXPECT_FALSE(DetachExtensionSink(sinks, 1, Feature::kCapture, binding.get()));
+}
+TEST(GuestProviders, OnlyItsReplacementTakesOverAnAttachedSink) {
+  class Sink final : public ExtensionSink {
+   public:
+    explicit Sink(const ExtensionSink* replaces = nullptr) : replaces_(replaces) {}
+    void Event(Owner, std::string, std::string) override {}
+    void Resource(stream::Resource) override {}
+    void OwnerChanged(Owner) override {}
+    void ViewRetired(uint64_t) override {}
+    void Retire() override {}
+    void Wait() override {}
+    bool Replaces(const ExtensionSink* attached) override {
+      return replaces_ && attached == replaces_;
+    }
+   private:
+    const ExtensionSink* const replaces_;
+  };
+  auto first = std::make_shared<Sink>();
+  auto stranger = std::make_shared<Sink>();
+  auto next = std::make_shared<Sink>(first.get());
+  ExtensionSinks sinks;
+  EXPECT_TRUE(AttachExtensionSink(sinks, 1, Feature::kDevTools, first));
+  EXPECT_FALSE(AttachExtensionSink(sinks, 1, Feature::kDevTools, stranger));
+  EXPECT_EQ(first, (sinks[{1, Feature::kDevTools}]));
+  EXPECT_TRUE(AttachExtensionSink(sinks, 2, Feature::kDevTools, stranger));
+  EXPECT_TRUE(AttachExtensionSink(sinks, 1, Feature::kDevTools, next));
+  EXPECT_EQ(next, (sinks[{1, Feature::kDevTools}]));
+  // The finished sink's own detach can't free its replacement's slot.
+  EXPECT_FALSE(DetachExtensionSink(sinks, 1, Feature::kDevTools, first.get()));
+  EXPECT_EQ(2u, sinks.size());
+}
+TEST(GuestProviders, ViewScopedEventsOutliveTheirDocumentButNotTheView) {
+  for (const char* operation : {"message-part", "detached"}) {
+    EXPECT_TRUE(DeliversExtensionEvent(Feature::kDevTools, operation, true, false));
+    EXPECT_TRUE(DeliversExtensionEvent(Feature::kDevTools, operation, true, true));
+    EXPECT_FALSE(DeliversExtensionEvent(Feature::kDevTools, operation, false, true));
+  }
+  EXPECT_TRUE(DeliversExtensionEvent(Feature::kCapture, capture::kMicrophoneEnd, true, false));
+  EXPECT_FALSE(DeliversExtensionEvent(Feature::kCapture, capture::kMicrophoneEnd, false, true));
+  EXPECT_FALSE(DeliversExtensionEvent(Feature::kCapture, capture::kMicrophoneStop, true, false));
+  EXPECT_TRUE(DeliversExtensionEvent(Feature::kStream, "configured", true, true));
+  EXPECT_FALSE(DeliversExtensionEvent(Feature::kStream, "configured", true, false));
+}
+TEST(GuestProviders, DevToolsCallsBelongToTheView) {
+  for (const char* operation : {"attach", "send-part", "detach"}) {
+    EXPECT_TRUE(IsViewScopedCall(Feature::kDevTools, operation)) << operation;
+    EXPECT_FALSE(IsSessionScopedCall(Feature::kDevTools, operation)) << operation;
+  }
+  EXPECT_FALSE(IsViewScopedCall(Feature::kDevTools, ""));
 }
 TEST(GuestProviders, ReceiptBearingOperationsExcludeOrdinaryProviderCalls) {
   EXPECT_TRUE(HasInteractionReceipt(Feature::kStream, "input"));

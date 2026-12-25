@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: 2026 Alex Indigo
+# SPDX-License-Identifier: LGPL-3.0-or-later
+import("//testing/test.gni")
+
+source_set("devtools_core") {
+  sources = [
+    "cdp_gate.cc",
+    "cdp_gate.h",
+    "chunker.cc",
+    "chunker.h",
+  ]
+  public_deps = [ "//base" ]
+}
+
+source_set("devtools") {
+  sources = [ "provider.cc", "wire.cc", "wire.h" ]
+  public_deps = [ ":devtools_core" ]
+  deps = [ "..:provider_api", "../protocol" ]
+}
+
+test("alloy_guest_devtools_core_unittests") {
+  sources = [
+    "cdp_gate_unittest.cc",
+    "chunker_unittest.cc",
+    "wire_unittest.cc",
+  ]
+  deps = [
+    ":devtools",
+    ":devtools_core",
+    "../protocol",
+    "//base",
+    "//base/test:run_all_unittests",
+    "//base/test:test_support",
+    "//testing/gtest",
+  ]
+}

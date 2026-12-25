@@ -12,6 +12,7 @@
 #include "brave/alloy/guest/integration/menus.h"
 #include "brave/alloy/guest/integration/drag.h"
 #include "brave/alloy/guest/accessibility/ownership.h"
+#include "brave/alloy/guest/devtools/devtools_host.h"
 #include "brave/alloy/guest/linux_lock/sandbox_preflight.h"
 #include "brave/alloy/guest/media/media_host.h"
 #include "brave/alloy/guest/media/session_clock.h"
@@ -382,6 +383,11 @@ class NativeView final : public CefClient,
     if (!accessibility_) { reply(ProviderResult::kCancelled, {}); return; }
     accessibility_->Call(owner, operation, payload, std::move(reply));
   }
+  void DevToolsCall(const std::string& operation, const std::string& payload,
+                    ProviderReply reply) {
+    const bool ok = devtools_ && devtools_->Call(operation, payload);
+    reply(ok ? ProviderResult::kOk : ProviderResult::kFailed, {});
+  }
   void OnPopupShow(CefRefPtr<CefBrowser>, bool visible) override {
     const auto generation = stream_.generation();
     stream_.PopupShow(visible);
@@ -438,6 +444,11 @@ class NativeView final : public CefClient,
       if (PackExtension({Feature::kAccessibility, 0, std::move(operation), std::move(payload)}, &packed))
         emit_({Message::kExtensionEvent, {}, 0, original, std::move(packed)});
     });
+    if (!closing_ && web_contents()) {
+      devtools_ = std::make_unique<devtools::DevToolsHost>(
+          devtools::DevToolsHost::AgentFor(web_contents()),
+          base::BindRepeating(&NativeView::DevToolsEvent, weak_.GetWeakPtr()));
+    }
     const bool pending_popup = referee_->AwaitingPopupAttachment();
     if (pending_popup) browser_->GetHost()->WasHidden(true);
     if (closing_) { browser_->GetHost()->CloseBrowser(true); return; }
@@ -461,6 +472,7 @@ class NativeView final : public CefClient,
     }
   }
    void OnBeforeClose(CefRefPtr<CefBrowser>) override {
+     if (devtools_) devtools_->Close();
      integration_.Close();
      actions_->Bind(nullptr);
     CloseCapture();
@@ -598,6 +610,7 @@ class NativeView final : public CefClient,
      // The client completes requests ended by close. This only keeps a deferred
      // load from starting.
      if (auto attempt = unstarted_.lock()) attempt->Finish(net::ERR_ABORTED);
+     if (devtools_) devtools_->Close();
      CloseCapture();
      integration_.Close();
      actions_->Reset();
@@ -744,6 +757,12 @@ class NativeView final : public CefClient,
     if (Current(frame)) CompleteNavigation(error);
   }
  private:
+  void DevToolsEvent(std::string operation, std::string payload) {
+    std::string packed;
+    if (!closing_ && PackExtension({Feature::kDevTools, 0, std::move(operation),
+                                    std::move(payload)}, &packed))
+      emit_({Message::kExtensionEvent, {}, 0, owner_, std::move(packed)});
+  }
   bool CaptureEvent(std::string operation, std::string payload) {
     std::string packed;
     const bool sent =
@@ -1129,6 +1148,7 @@ class NativeView final : public CefClient,
   // The app's unbinds, answered after their kinds' "-unbound" events.
   capture::CaptureUnbindAnswers unbind_answers_;
   std::unique_ptr<accessibility::Connector> accessibility_;
+  std::unique_ptr<devtools::DevToolsHost> devtools_;
   media::Host media_;
   const CreatePopup create_popup_;
   const Created created_;
@@ -1535,6 +1555,13 @@ int RunBrowser(const CefMainArgs& args) {
     auto found = views.find(owner.view);
     if (found == views.end()) { reply(ProviderResult::kCancelled, {}); return; }
     found->second->AccessibilityCall(owner, operation, payload, std::move(reply));
+  }));
+  providers.Install(Feature::kDevTools, DevToolsProvider(
+      [&views](const Owner& owner, const std::string& operation,
+               const std::string& payload, ProviderReply reply) {
+    auto found = views.find(owner.view);
+    if (found == views.end()) { reply(ProviderResult::kCancelled, {}); return; }
+    found->second->DevToolsCall(operation, payload, std::move(reply));
   }));
   auto media_provider = MediaProvider(
       [&views](Owner owner, const std::string& operation, const std::string& payload,

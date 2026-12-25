@@ -66,7 +66,8 @@ inline constexpr char kObserveStatusReadiness[] = "observe-data-readiness";
 inline constexpr char kStatusReadinessChanged[] = "data-readiness-changed";
 inline constexpr char kGetStatusProtection[] = "get-effective-protection";
 inline bool IsViewScopedCall(Feature feature, std::string_view operation) {
-  return (feature == Feature::kCapture && !operation.empty()) ||
+  return ((feature == Feature::kCapture || feature == Feature::kDevTools) &&
+          !operation.empty()) ||
          (feature == Feature::kStatus && operation == kGetStatusProtection);
 }
 inline bool IsSessionScopedCall(Feature feature, std::string_view operation) {
@@ -202,6 +203,9 @@ class ExtensionSink {
   // app take the cause from here.
   virtual void ViewEnded(ViewEnd end) { Retire(); }
   virtual void Wait() = 0;
+  // Whether this sink may take over the slot |attached| still holds. Asked
+  // under the session's lock; it must not call back into the session.
+  virtual bool Replaces(const ExtensionSink* attached) { return false; }
 };
 // App-side feature state can be shared by views in this one session without
 // importing the session consumer or exposing any native pointer over IPC.
@@ -234,6 +238,10 @@ struct ExtensionEndpoint {
 // The session's attached sinks, by view and feature.
 using ExtensionSinks =
     std::map<std::pair<uint64_t, Feature>, std::shared_ptr<ExtensionSink>>;
+// Fills |view|'s slot for |feature|. A taken slot refuses |sink| unless it
+// replaces the attached one.
+bool AttachExtensionSink(ExtensionSinks& sinks, uint64_t view, Feature feature,
+                         std::shared_ptr<ExtensionSink> sink);
 // Frees |view|'s slot for |feature| only when |sink| is the attached one, so
 // a finished binding can't detach a later one. True when it detached.
 bool DetachExtensionSink(ExtensionSinks& sinks, uint64_t view, Feature feature,

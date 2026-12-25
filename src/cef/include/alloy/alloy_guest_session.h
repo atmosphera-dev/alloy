@@ -12,6 +12,7 @@
 #include "include/alloy/alloy_guest_media.h"
 #include "include/alloy/alloy_guest_integration.h"
 #include "include/alloy/alloy_guest_accessibility.h"
+#include "include/alloy/alloy_guest_devtools.h"
 #include "include/alloy/alloy_guest_namespace_lock.h"
 #include "include/alloy/alloy_guard.h"
 #include "include/alloy/alloy_status.h"
@@ -81,8 +82,8 @@ class AlloyGuestCapabilities : public virtual CefBaseRefCounted {
  public:
   ///
   /// Query an extension name: linux_lock, stream, media, integration,
-  /// accessibility, namespace_lock, capture or gpu_pictures. For gpu_pictures,
-  /// this reports whether the prepared session negotiated DMA-BUF pictures,
+  /// accessibility, namespace_lock, capture, devtools or gpu_pictures. For
+  /// gpu_pictures, this reports whether the prepared session negotiated DMA-BUF pictures,
   /// not whether a particular view has delivered one. Foundation reports all
   /// false.
   ///
@@ -181,6 +182,13 @@ class AlloyGuestView : public virtual CefBaseRefCounted {
   ///
   /*--cef()--*/
   virtual CefRefPtr<AlloyGuestMedia> GetMedia() = 0;
+  ///
+  /// Return this view's private DevTools endpoint, or NULL once the view
+  /// closed. After an endpoint's OnClosed this returns a new one that can be
+  /// started again.
+  ///
+  /*--cef()--*/
+  virtual CefRefPtr<AlloyGuestDevTools> GetDevTools() = 0;
   ///
   /// Queue an origin protection query in the guest while the view is active.
   /// True means queued; |callback| receives the snapshot or NULL on the

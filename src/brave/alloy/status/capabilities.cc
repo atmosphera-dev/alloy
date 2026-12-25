@@ -32,7 +32,8 @@ CapabilityStatus GuestCapability(Capability capability,
     return {CapabilityState::kUnavailableEnvironment,
             "the host refused guest admission"};
   }
-  if (capability == Capability::kGuestMode) {
+  if (capability == Capability::kGuestMode ||
+      capability == Capability::kGuestDevTools) {
     return kAvailable;
   }
   if (!startup.gpu_frames.has_value()) {
@@ -122,6 +123,7 @@ CapabilityStatus ResolveCapability(Capability capability,
   switch (capability) {
     case Capability::kGuestMode:
     case Capability::kGuestGpuFrames:
+    case Capability::kGuestDevTools:
       return GuestCapability(capability, guest_runtime, guest);
     case Capability::kRegularGpuFrames:
       return RegularGpuCapability(guest_runtime, regular_gpu);

@@ -407,7 +407,7 @@ TEST(GuestGpuSync, FailedFenceNeverAuthorizesProducerReuse) {
   std::unique_lock lock(mutex); ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return done; }));
   EXPECT_FALSE(success);
 }
-TEST(GuestGpuSync, FailedConsumerSettlesWithoutWaitingForAnotherConsumer) {
+TEST(GuestGpuSync, FailedConsumerDoesNotReleaseAnotherPendingConsumer) {
   base::ScopedFD pending(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
   auto memory = Memory(); const int raw = memory.get();
   std::mutex mutex; std::condition_variable cv; bool done = false, success = true;
@@ -422,6 +422,20 @@ TEST(GuestGpuSync, FailedConsumerSettlesWithoutWaitingForAnotherConsumer) {
   queue.Retire(std::move(resources), std::move(fences), [&](bool ok) {
     std::lock_guard lock(mutex); success = ok; done = true; cv.notify_one();
   });
+  bool processed = false;
+  std::vector<base::ScopedFD> marker;
+  marker.emplace_back(eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK));
+  queue.Retire({}, std::move(marker), [&](bool ok) {
+    EXPECT_TRUE(ok);
+    std::lock_guard lock(mutex); processed = true; cv.notify_one();
+  });
+  {
+    std::unique_lock lock(mutex);
+    ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return processed; }));
+    EXPECT_FALSE(done);  // The worker saw the failure, but one consumer is still pending.
+  }
+  EXPECT_NE(-1, fcntl(raw, F_GETFD));
+  const uint64_t signal = 1; ASSERT_EQ(8, write(pending.get(), &signal, 8));
   { std::unique_lock lock(mutex); ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return done; })); }
   EXPECT_FALSE(success); EXPECT_EQ(-1, fcntl(raw, F_GETFD));
 }

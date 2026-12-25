@@ -87,12 +87,15 @@ and frames awaiting release-fence retirement), new frames are dropped and
   duplicates the caller's FD; thread-safe) before dropping its final reference.
   If registration fails, do not assume reuse is safe.
 - Storage and slot credits stay held until the final reference drops AND every
-  registered consumer fence completes on the process-owned asynchronous
-  `GpuRetirements` worker. Retained frames and `AlloyGpuBuffer` leases stay
-  valid after `Unbind()` and browser close (including pending release fences
-  registered before unbind).
+  registered consumer fence has ended, by completing or by failing, on the
+  process-owned asynchronous `GpuRetirements` worker. One failed fence does not
+  release storage that another pending fence still covers. Retained frames and
+  `AlloyGpuBuffer` leases stay valid after `Unbind()` and browser close
+  (including pending release fences registered before unbind).
 - `Unbind()` restores the browser's prior shared-texture preference instead of
-  forcibly disabling it.
+  forcibly disabling it, and its normal paint path: the original
+  `CefRenderHandler` gets a fresh picture and later paints again, also without
+  GPU compositing.
 - No app fence is waited on a native paint or UI callback.
 
 ## GPU loss, fallback, and recovery

@@ -13,6 +13,8 @@
 #include <cstring>
 #include <fcntl.h>
 #include <future>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <poll.h>
 #include <sys/eventfd.h>
@@ -35,6 +37,71 @@ GpuAllocation MakeFakeStorage() {
   a.planes.push_back(std::move(fd));
   a.acquire.reset(eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK));
   return a;
+}
+
+// Results of one retirement, in order. More than one means `done` ran twice.
+class RetirementLog {
+ public:
+  void Add(bool ok) {
+    std::lock_guard lock(mutex_);
+    results_.push_back(ok);
+    cv_.notify_all();
+  }
+  bool WaitForFirst() {
+    std::unique_lock lock(mutex_);
+    return cv_.wait_for(lock, std::chrono::seconds(5),
+                        [&] { return !results_.empty(); });
+  }
+  std::vector<bool> results() const {
+    std::lock_guard lock(mutex_);
+    return results_;
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::condition_variable cv_;
+  std::vector<bool> results_;
+};
+
+// Fence states by descriptor number. Unknown descriptors are complete.
+class FenceScript {
+ public:
+  void Set(int fd, FenceState state) {
+    std::lock_guard lock(mutex_);
+    states_[fd] = state;
+  }
+  FenceState Probe(int fd) {
+    std::lock_guard lock(mutex_);
+    const auto found = states_.find(fd);
+    const auto state =
+        found == states_.end() ? FenceState::kComplete : found->second;
+    if (state != FenceState::kPending) ++ended_probes_[fd];
+    return state;
+  }
+  int ended_probes(int fd) const {
+    std::lock_guard lock(mutex_);
+    const auto found = ended_probes_.find(fd);
+    return found == ended_probes_.end() ? 0 : found->second;
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::map<int, FenceState> states_;
+  std::map<int, int> ended_probes_;
+};
+
+// Returns after the worker has looked at every earlier item at least twice.
+void PassWorkerTwice(GpuRetirements& retirements) {
+  for (int pass = 0; pass < 2; ++pass) {
+    base::ScopedFD ready(eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK));
+    // A high number cannot be mistaken for a descriptor the worker has closed.
+    std::vector<base::ScopedFD> marker;
+    marker.emplace_back(fcntl(ready.get(), F_DUPFD_CLOEXEC, 512));
+    ASSERT_TRUE(marker.back().is_valid());
+    auto log = std::make_shared<RetirementLog>();
+    retirements.Retire({}, std::move(marker), [log](bool ok) { log->Add(ok); });
+    ASSERT_TRUE(log->WaitForFirst());
+  }
 }
 
 TEST(AlloyGpuLayout, ValidatesAdapterPathAndSourceBounds) {
@@ -205,24 +272,94 @@ TEST(AlloyGpuBuffer, FailedFenceCallsFailedCallbackAndClosesOwnedFd) {
   const int owned_fd = storage.planes[0].get();
   base::ScopedFD broken(eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK));
   base::ScopedFD pending(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
-  auto result = std::make_shared<std::promise<bool>>();
-  auto future = result->get_future();
-  std::atomic<int> released{0};
+  auto log = std::make_shared<RetirementLog>();
   auto retirements = std::make_shared<GpuRetirements>([](int fd) {
     pollfd p{fd, POLLIN, 0};
     return poll(&p, 1, 0) == 1 ? FenceState::kError : FenceState::kPending;
   });
+  std::atomic<int> released{0};
   auto buffer = MakeValidatedGpuBuffer(
       std::move(storage), retirements, [&] { ++released; },
-      [](int) { return true; }, [result] { result->set_value(true); });
+      [](int) { return true; }, [log] { log->Add(false); });
   ASSERT_TRUE(buffer->AddReleaseFence(broken.get()));
   ASSERT_TRUE(buffer->AddReleaseFence(pending.get()));
   buffer = nullptr;
-  ASSERT_EQ(std::future_status::ready,
-            future.wait_for(std::chrono::seconds(2)));
-  EXPECT_TRUE(future.get());
+
+  // The other consumer may still read the storage.
+  PassWorkerTwice(*retirements);
+  EXPECT_EQ(0u, log->results().size());
+  EXPECT_NE(-1, fcntl(owned_fd, F_GETFD));
+
+  const uint64_t one = 1;
+  ASSERT_EQ(8, write(pending.get(), &one, sizeof(one)));
+  ASSERT_TRUE(log->WaitForFirst());
+  EXPECT_EQ(std::vector<bool>{false}, log->results());
   EXPECT_EQ(0, released.load());
   EXPECT_EQ(-1, fcntl(owned_fd, F_GETFD));
+}
+
+TEST(AlloyGpuRetirements, FailedFenceHoldsStorageUntilEveryFenceEnds) {
+  for (const bool failed_first : {true, false}) {
+    for (const FenceState last : {FenceState::kComplete, FenceState::kError}) {
+      SCOPED_TRACE(testing::Message() << "failed_first=" << failed_first
+                                      << " last=" << static_cast<int>(last));
+      auto script = std::make_shared<FenceScript>();
+      base::ScopedFD storage(memfd_create("storage", MFD_CLOEXEC));
+      base::ScopedFD broken(eventfd(0, EFD_CLOEXEC));
+      base::ScopedFD pending(eventfd(0, EFD_CLOEXEC));
+      const int storage_fd = storage.get();
+      const int broken_fd = broken.get();
+      const int pending_fd = pending.get();
+      script->Set(broken_fd, FenceState::kError);
+      script->Set(pending_fd, FenceState::kPending);
+
+      std::vector<base::ScopedFD> resources, fences;
+      resources.push_back(std::move(storage));
+      fences.push_back(std::move(failed_first ? broken : pending));
+      fences.push_back(std::move(failed_first ? pending : broken));
+      auto log = std::make_shared<RetirementLog>();
+      GpuRetirements retirements([script](int fd) { return script->Probe(fd); });
+      retirements.Retire(std::move(resources), std::move(fences),
+                         [log](bool ok) { log->Add(ok); });
+
+      PassWorkerTwice(retirements);
+      EXPECT_EQ(0u, log->results().size());
+      EXPECT_NE(-1, fcntl(storage_fd, F_GETFD));
+      EXPECT_EQ(1, script->ended_probes(broken_fd));
+
+      script->Set(pending_fd, last);
+      ASSERT_TRUE(log->WaitForFirst());
+      PassWorkerTwice(retirements);
+      EXPECT_EQ(std::vector<bool>{false}, log->results());
+      EXPECT_EQ(-1, fcntl(storage_fd, F_GETFD));
+      EXPECT_EQ(1, script->ended_probes(broken_fd));
+      EXPECT_EQ(1, script->ended_probes(pending_fd));
+    }
+  }
+}
+
+TEST(AlloyGpuRetirements, CompletedFenceIsNotProbedAgain) {
+  auto script = std::make_shared<FenceScript>();
+  base::ScopedFD completed(eventfd(0, EFD_CLOEXEC));
+  base::ScopedFD pending(eventfd(0, EFD_CLOEXEC));
+  const int completed_fd = completed.get();
+  const int pending_fd = pending.get();
+  script->Set(completed_fd, FenceState::kComplete);
+  script->Set(pending_fd, FenceState::kPending);
+  std::vector<base::ScopedFD> fences;
+  fences.push_back(std::move(completed));
+  fences.push_back(std::move(pending));
+  auto log = std::make_shared<RetirementLog>();
+  GpuRetirements retirements([script](int fd) { return script->Probe(fd); });
+  retirements.Retire({}, std::move(fences), [log](bool ok) { log->Add(ok); });
+
+  PassWorkerTwice(retirements);
+  EXPECT_EQ(0u, log->results().size());
+  EXPECT_EQ(1, script->ended_probes(completed_fd));
+
+  script->Set(pending_fd, FenceState::kComplete);
+  ASSERT_TRUE(log->WaitForFirst());
+  EXPECT_EQ(std::vector<bool>{true}, log->results());
 }
 
 TEST(AlloyGpuBuffer, StoppingRetirementsSettlesPendingFenceAsFailure) {

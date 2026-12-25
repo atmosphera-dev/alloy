@@ -177,6 +177,7 @@ source_set("value_stores") {
 source_set("origin_value_stores") {
   sources = [ "origin_value_store_binding.cc", "record_value_store_binding.h" ]
   public_deps = [ ":value_stores", "//url" ]
+  deps = [ "//crypto" ]
 }
 
 source_set("managed_settings_test_support") {

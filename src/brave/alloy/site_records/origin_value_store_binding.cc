@@ -3,9 +3,12 @@
 #include "brave/alloy/site_records/record_value_store_binding.h"
 #include "brave/alloy/site_records/record_value_store.h"
 #include <atomic>
+#include <string>
+#include <string_view>
 #include "base/check.h"
 #include "base/functional/bind.h"
 #include "base/strings/string_number_conversions.h"
+#include "crypto/sha2.h"
 #include "url/origin.h"
 #include "url/gurl.h"
 
@@ -26,6 +29,18 @@ struct OriginBinding {
   }
 };
 }  // namespace
+
+base::FilePath ManagedOriginDatabasePath(const url::Origin& origin) {
+  const std::string serialized = origin.Serialize();
+  // The encrypted namespace admits at most 255 bytes per component. Keep the
+  // legacy hex identity whenever it fits; the digest prefix is disjoint from it.
+  constexpr size_t kMaxComponentBytes = 255;
+  constexpr std::string_view kLegacyPrefix = "managed-";
+  if (serialized.size() <= (kMaxComponentBytes - kLegacyPrefix.size()) / 2)
+    return base::FilePath("/managed-" + base::HexEncode(serialized));
+  return base::FilePath("/managed-sha256-" +
+                        base::HexEncode(crypto::SHA256HashString(serialized)));
+}
 
 /// Provision one original origin on its native FIFO and expose refusal-aware backend admission.
 RecordValueStoreBinding BindOriginValueStore(
@@ -63,7 +78,7 @@ RecordValueStoreBinding BindOriginValueStore(
     if (CreateRecordValueStore(state->files, state->record, StorePurpose::kSiteSettings,
         database, &store) != FileStatus::kOk) return nullptr;
     return store;
-  }, state, base::FilePath("/managed-"+base::HexEncode(origin.Serialize())));
+  }, state, ManagedOriginDatabasePath(origin));
   result.error = base::BindRepeating([](base::RepeatingCallback<void(FileStatus)> error,
       const value_store::ValueStore::Status& status) {
     if (status.code == value_store::ValueStore::READ_ONLY) return;

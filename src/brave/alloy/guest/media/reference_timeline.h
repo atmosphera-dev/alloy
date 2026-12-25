@@ -176,6 +176,18 @@ inline uint64_t RecordingSamplePosition(uint64_t reference_us, uint64_t origin_u
                                                       : static_cast<uint64_t>(frames);
 }
 
+// Where the recorder writes a packet, given its write cursor. References are
+// whole microseconds, so a contiguous packet can arrive less than one sample
+// early. A full sample early is still an overlap; later packets are unaffected.
+inline uint64_t RecordingTarget(uint64_t reference_us, uint64_t origin_us, uint32_t rate,
+                                uint64_t cursor) {
+  const uint64_t elapsed_us = reference_us > origin_us ? reference_us - origin_us : 0;
+  const __int128 early = static_cast<__int128>(cursor) * 1000000 -
+                         static_cast<__int128>(elapsed_us) * rate;
+  if (early > 0 && early < 1000000) return cursor;
+  return RecordingSamplePosition(reference_us, origin_us, rate);
+}
+
 class LiveAudioRun {
  public:
   explicit LiveAudioRun(uint64_t generation) : generation_(generation) {}

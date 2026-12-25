@@ -17,7 +17,7 @@ the browser. Abrupt process death relies on OS process teardown, not a callback.
 | # | Trigger | Mechanism |
 |---|---|---|
 | 1 | Browser close | CEF shutdown joins the profile lifecycle before its runners stop |
-| 2 | Idle | Monotonic engine timer; trusted CEF key, mouse and touch input resets it |
+| 2 | Idle | Monotonic engine timer; trusted CEF key, mouse, touch and IME input resets it |
 | 3 | Sleep | System-bus logind Manager `PrepareForSleep(true)`, including its initial property |
 | 4 | Screen lock | Own logind Session `Lock` and `LockedHint`, plus session-bus ScreenSaver `ActiveChanged(true)` |
 | 5 | User switch | Own logind Session `Active=false` or removal |
@@ -36,6 +36,12 @@ sleep/screen-lock/user-switch events with `NotifyLockSignal`. UI input outside
 CEF surfaces can call `NotifyUserActivity`; DOM events/background work do not
 reset the timer. The input timer measures activity delivered to this profile,
 not activity in another application or an unavailable OS-wide idle oracle.
+
+Windowless IME set-composition, commit-text, finish-composition and
+cancel-composition count at native browser UI admission, immediately before
+dispatch to a live platform delegate. Rejected non-windowless calls and calls
+without a delegate do not count. This applies to ordinary encrypted-profile
+windowless consumers as well as guest streaming.
 
 ## Lock completion and tab UI
 
@@ -93,3 +99,11 @@ only the previously accepted filters, preference and site record persisted.
 `alloy_site_records_unittests` also covers timer lifetime and D-Bus parsing,
 initial state, provider absence/loss and session ownership. Physical desktop
 locker integration and a real suspend are outside this fixture.
+
+Independent `ime-set`, `ime-commit`, `ime-finish` and `ime-cancel` consumer cases
+focus an editable before arming idle; finish/cancel also prepare a composition
+before arming. Each dispatches only its selected native IME operation during the
+idle interval, observes its dispatch receipt and editable outcome, survives the
+original idle deadline, then observes idle lock and retirement after input ends.
+Synthetic DOM keyboard events continue throughout and cannot prevent that lock.
+The original native-key and explicit embedder-activity cases remain covered.

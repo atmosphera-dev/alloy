@@ -7,28 +7,29 @@ Chromium Embedded Framework (CEF). It blocks unsolicited browser background
 traffic and lets your application decide what sites can store, which filters
 to use and when to run a browser in a separate process group.
 
-**Alloy 0.1.0** is the first experimental release. It targets **Linux x64 only**
-and uses Chromium `156.0.8078.48`. Use this release to validate the
+**Alloy 0.1.1** is an experimental release with bug fixes for 0.1.0. It targets
+**Linux x64 only** and uses Chromium `156.0.8078.48`. The API and its hash are
+unchanged from 0.1.0. Use it to validate the
 [`Alloy*` API](docs/experimental-api.md) before `1.0.0`; it may still change.
 
 ## Get started
 
 ### Use the prebuilt SDK
 
-Download `alloy-0.1.0-linux-x64.tar.zst` and its `.sha256` file from
+Download `alloy-0.1.1-linux-x64.tar.zst` and its `.sha256` file from
 [GitHub Releases](https://github.com/atmosphera-dev/alloy/releases).
 In the download directory, verify the checksum before unpacking:
 
 ```sh
-sha256sum -c alloy-0.1.0-linux-x64.tar.zst.sha256 && \
-  tar --zstd -xf alloy-0.1.0-linux-x64.tar.zst
+sha256sum -c alloy-0.1.1-linux-x64.tar.zst.sha256 && \
+  tar --zstd -xf alloy-0.1.1-linux-x64.tar.zst
 ```
 
 Use the headers in `include/`, wrapper and runtime from the same SDK. Do not
 mix them with stock CEF or another Alloy build.
 
 - **C++ (CMake 3.20+, C++20):** Add the unpacked SDK with
-  `add_subdirectory("/path/to/alloy-0.1.0-linux-x64" alloy-sdk)` and link
+  `add_subdirectory("/path/to/alloy-0.1.1-linux-x64" alloy-sdk)` and link
   your target to `Alloy::wrapper`. CMake builds the wrapper from `libcef_dll/`
   and links the matching `lib/libcef.so`.
 - **C:** Add the SDK root to your include path, use the headers under
@@ -37,7 +38,7 @@ mix them with stock CEF or another Alloy build.
 
 **Before calling Alloy APIs**, call `cef_api_hash(CEF_API_VERSION, 0)`.
 Stop if the result is null or its contents differ from `CEF_API_HASH_PLATFORM`.
-For 0.1.0, `VERSION.json` records the Linux x64 experimental API hash
+For 0.1.1, `VERSION.json` records the Linux x64 experimental API hash
 `9d46f6e01f966e6d39cff66ce2a643df3c95802e`.
 
 Keep `lib/` and `Resources/` in their original relative layout. See the

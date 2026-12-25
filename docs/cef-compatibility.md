@@ -1,6 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Alex Indigo -->
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
-# CEF compatibility in Alloy 0.1.0
+# CEF compatibility in Alloy 0.1.1
 
 This table covers all 133 exceptions in the CEF API surface survey. The row
 numbers match the survey. It describes the Linux SDK. CEF API version numbers

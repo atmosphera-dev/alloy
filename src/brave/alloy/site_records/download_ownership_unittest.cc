@@ -4,12 +4,19 @@
 // ProfileManager does not own and that have no parent to ask.
 #include <memory>
 
+#include "base/test/test_future.h"
+#include "brave/alloy/site_records/request_context_policy.h"
+#include "chrome/browser/download/chrome_download_manager_delegate.h"
+#include "chrome/browser/download/download_core_service.h"
+#include "chrome/browser/download/download_core_service_factory.h"
 #include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
 #include "chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h"
 #include "chrome/browser/profiles/profile_manager.h"
 #include "chrome/test/base/testing_browser_process.h"
 #include "chrome/test/base/testing_profile.h"
 #include "chrome/test/base/testing_profile_manager.h"
+#include "components/download/public/common/download_item.h"
+#include "content/public/browser/download_manager.h"
 #include "content/public/test/browser_task_environment.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
@@ -27,6 +34,18 @@ class DownloadOwnershipTest : public testing::Test {
     auto profile = TestingProfile::Builder().Build();
     profile->set_lifecycle_state(Profile::LifecycleState::kNotRegistered);
     return profile;
+  }
+  static uint32_t NextId(Profile* profile) {
+    ChromeDownloadManagerDelegate delegate(profile);
+    base::test::TestFuture<uint32_t> id;
+    delegate.GetNextId(id.GetCallback());
+    EXPECT_TRUE(id.IsReady());
+    const uint32_t result = id.Get();
+    delegate.Shutdown();
+    return result;
+  }
+  static DownloadCoreService* Downloads(Profile* profile) {
+    return DownloadCoreServiceFactory::GetForBrowserContext(profile);
   }
 
   content::BrowserTaskEnvironment tasks_;
@@ -58,6 +77,40 @@ TEST_F(DownloadOwnershipTest, KeepAliveStillCountsManagedProfiles) {
   unmanaged.reset();
   tasks_.RunUntilIdle();
   EXPECT_TRUE(profiles->HasKeepAliveForTesting(profile, kOrigin));
+}
+
+TEST_F(DownloadOwnershipTest, NoDiskContextsNumberDownloadsWithoutTheirParent) {
+  auto parent = TestingProfile::Builder().Build();
+  RequestContextPolicy::AttachStateless(*parent, NetworkState::kKeep);
+  auto* memory = TestingProfile::Builder().BuildOffTheRecord(
+      parent.get(), Profile::OTRProfileID::CreateUniqueForTesting());
+  RequestContextPolicy::AttachMemory(*memory);
+  auto* stateless = TestingProfile::Builder().BuildOffTheRecord(
+      parent.get(), Profile::OTRProfileID::CreateUniqueForTesting());
+  RequestContextPolicy::AttachStateless(*stateless, NetworkState::kCut);
+  for (Profile* profile : {static_cast<Profile*>(memory),
+                           static_cast<Profile*>(stateless),
+                           static_cast<Profile*>(parent.get())}) {
+    EXPECT_EQ(download::DownloadItem::kInvalidId, NextId(profile));
+    EXPECT_FALSE(Downloads(parent.get())->HasCreatedDownloadManager());
+  }
+}
+
+TEST_F(DownloadOwnershipTest, NoContextStartsChromesDownloadUi) {
+  auto stateless = Unmanaged();
+  RequestContextPolicy::AttachStateless(*stateless, NetworkState::kKeep);
+  auto memory = Unmanaged();
+  RequestContextPolicy::AttachMemory(*memory);
+  auto other = Unmanaged();
+  for (Profile* profile : {stateless.get(), memory.get(), other.get()}) {
+    // Builds the real delegate, as the first download of a context does.
+    auto* downloads = Downloads(profile);
+    ASSERT_TRUE(downloads->GetDownloadManagerDelegate());
+    EXPECT_TRUE(downloads->HasCreatedDownloadManager());
+    EXPECT_EQ(nullptr, downloads->GetDownloadUIController());
+    // TestingProfile's manager does not shut its delegate down.
+    downloads->SetDownloadManagerDelegateForTesting(nullptr);
+  }
 }
 
 }  // namespace

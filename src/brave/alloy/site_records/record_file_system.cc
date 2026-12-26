@@ -327,6 +327,7 @@ struct RecordFileSystem::Impl {
   base::UnguessableToken site_deletion_fence;
   // Set before Lock() waits for the mutex, so a running cleanup gives way.
   std::atomic<bool> locking{false};
+  std::function<void()> leftover_observer;
   FileFault fault;
   std::optional<size_t> staging_limit;
   std::function<DiskSpace()> free_space;
@@ -675,18 +676,24 @@ struct RecordFileSystem::Impl {
     if (status != FileStatus::kOk) {
       return status;
     }
+    if (fault) {
+      status = fault(PublishFence::kRecordWalked, record.objects->path());
+      if (status != FileStatus::kOk) {
+        return status;
+      }
+    }
     // An unlinked/overwritten file may still have native handles. Its objects
     // remain live until those handles close, but it has no namespace entry and
     // can never be reopened or resurrect its detached name.
     for (auto& [id, file] : record.files) {
       if (!files.contains(id)) {
-        status = file->contents->Reachable(&live);
+        status = file->contents->Reachable(&live, &locking);
         if (status != FileStatus::kOk) {
           return status;
         }
       }
     }
-    status = record.objects->Prune(live);
+    status = record.objects->Prune(live, &locking);
     record.leftovers = status != FileStatus::kOk;
     return status;
   }
@@ -700,13 +707,20 @@ struct RecordFileSystem::Impl {
         stop);
   }
 
+  void ReportLeftovers(Record& record) {
+    record.leftovers = true;
+    if (leftover_observer) {
+      leftover_observer();
+    }
+  }
+
   // Nothing names this content any more. Costs its own size only.
   void RetireContents(Record& record, FileStatus status,
                       const std::set<ObjectId>& objects) {
     if (status != FileStatus::kOk) {
       // Removing a file never depended on reading it. Let the walk find what
       // this map can no longer list.
-      record.leftovers = true;
+      ReportLeftovers(record);
       return;
     }
     for (const auto& id : objects) {
@@ -1002,7 +1016,10 @@ struct RecordFileSystem::Impl {
     if (record->leftovers && purpose != StorePurpose::kSiteSettings &&
         purpose != StorePurpose::kProfileSettings) {
       status = CollectRecord(*record);
-      if (status != FileStatus::kOk) return status;
+      if (status != FileStatus::kOk) {
+        ReportLeftovers(*record);
+        return status;
+      }
     }
     const auto tag = PersistentStoreTag(purpose);
     NamespaceEntry entry;
@@ -1214,21 +1231,33 @@ FileStatus RecordFileSystem::Sync() {
   std::lock_guard lock(impl_->mutex);
   return impl_->Observe(impl_->Commit());
 }
-FileStatus RecordFileSystem::CollectLeftovers(bool* more) {
-  *more = false;
+void RecordFileSystem::SetLeftoverObserver(std::function<void()> observer) {
+  std::lock_guard lock(impl_->mutex);
+  impl_->leftover_observer = std::move(observer);
+}
+
+FileStatus RecordFileSystem::CollectLeftovers(LeftoverRound* round) {
+  round->more = false;
   std::lock_guard lock(impl_->mutex);
   auto status = impl_->Admission();
   if (status != FileStatus::kOk) {
     return status;
   }
-  const auto pending = [](const auto& entry) { return entry.second->leftovers; };
+  const auto pending = [&](const auto& entry) {
+    return entry.second->leftovers && !round->failed.contains(entry.first);
+  };
   const auto found = std::ranges::find_if(impl_->records, pending);
   if (found == impl_->records.end()) {
     return FileStatus::kOk;
   }
   status = impl_->Observe(impl_->CollectRecord(*found->second));
-  *more = status == FileStatus::kOk &&
-          std::ranges::any_of(impl_->records, pending);
+  if (status == FileStatus::kCancelled || impl_->Admission() != FileStatus::kOk) {
+    return status;
+  }
+  if (status != FileStatus::kOk) {
+    round->failed.insert(found->first);
+  }
+  round->more = std::ranges::any_of(impl_->records, pending);
   return status;
 }
 
@@ -1878,6 +1907,10 @@ size_t RecordFileSystem::StagedBytesForTesting() const {
     bytes += record->objects->staged_bytes();
   }
   return bytes;
+}
+
+bool RecordFileSystem::LockRequestedForTesting() const {
+  return impl_->locking;
 }
 
 bool RecordFileSystem::KeysClearedForTesting() const {

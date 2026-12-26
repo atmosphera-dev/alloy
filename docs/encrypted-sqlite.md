@@ -61,6 +61,10 @@ and close SQLite before teardown completes, just as they must retire SQLite's
 own decoded page/statement caches. Revocation immediately rejects new file I/O;
 the crypto layer does not pretend to erase plaintext already returned to callers.
 
+`StopCheckpoints` lets a store close quickly. It refuses writes to the database
+files, so a running checkpoint ends and leaves the log for the next open. Every
+commit stays in the log, which is still written.
+
 ## Integrity and deletion
 
 Integrity and uncertain-publication failures surface as `SQLITE_IOERR_DATA`,

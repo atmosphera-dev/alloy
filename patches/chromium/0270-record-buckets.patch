@@ -1,0 +1,546 @@
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -3708,6 +3708,7 @@
+   deps += [ "//brave/alloy/site_records:embedded_state" ]
+   deps += [ "//brave/alloy/site_records:native_profile_configuration" ]
+   sources += [ "alloy_record_stores.cc", "alloy_record_stores.h" ]
++  sources += [ "quota/alloy_record_buckets.cc", "quota/alloy_record_buckets.h" ]
+   deps += [ "//brave/alloy/site_records:record_cookie_store" ]
+   deps += [ "//brave/alloy/site_records:record_stores" ]
+ 
+--- a/content/browser/storage_partition_impl.cc
++++ b/content/browser/storage_partition_impl.cc
+@@ -41,6 +41,7 @@
+ #include "base/types/optional_util.h"
+ #include "base/unguessable_token.h"
+ #include "brave/alloy/site_records/request_context_policy.h"
++#include "content/browser/quota/alloy_record_buckets.h"
+ #include "build/build_config.h"
+ #include "components/leveldb_proto/public/proto_database_provider.h"
+ #include "components/services/storage/privileged/cpp/bucket_client_info.h"
+@@ -1428,13 +1429,20 @@
+           .value_or(base::FeatureList::IsEnabled(
+               storage::features::kStaticStorageQuota));
+ 
++  auto alloy_buckets =
++      is_in_memory() ? CreateAlloyRecordBuckets(*this) : nullptr;
+   quota_context_ = base::MakeRefCounted<QuotaContext>(
+       is_in_memory(), partition_path_,
+       browser_context_->GetSpecialStoragePolicy(),
+-      base::BindRepeating(&StoragePartitionImpl::GetQuotaSettings,
+-                          weak_factory_.GetWeakPtr()),
++      alloy_buckets
++          ? base::BindRepeating(&GetAlloyRecordQuotaSettings)
++          : base::BindRepeating(&StoragePartitionImpl::GetQuotaSettings,
++                                weak_factory_.GetWeakPtr()),
+       report_static_storage_quota);
+   quota_manager_ = quota_context_->quota_manager();
++  if (alloy_buckets) {
++    quota_manager_->SetAlloyBucketRecords(std::move(alloy_buckets));
++  }
+   scoped_refptr<storage::QuotaManagerProxy> quota_manager_proxy =
+       quota_manager_->proxy();
+ 
+--- a/storage/browser/BUILD.gn
++++ b/storage/browser/BUILD.gn
+@@ -180,6 +180,7 @@
+     "quota/quota_client_type.cc",
+     "quota/quota_client_type.h",
+     "quota/quota_database.cc",
++    "quota/alloy_bucket_records.h",
+     "quota/quota_database.h",
+     "quota/quota_database_migrations.cc",
+     "quota/quota_database_migrations.h",
+--- a/storage/browser/quota/quota_database.cc
++++ b/storage/browser/quota/quota_database.cc
+@@ -7,8 +7,11 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ 
++#include <algorithm>
+ #include <memory>
++#include <set>
+ #include <tuple>
++#include <utility>
+ #include <vector>
+ 
+ #include "base/auto_reset.h"
+@@ -17,6 +20,7 @@
+ #include "base/functional/bind.h"
+ #include "base/logging.h"
+ #include "base/metrics/histogram_functions.h"
++#include "base/rand_util.h"
+ #include "base/sequence_checker.h"
+ #include "components/services/storage/public/cpp/buckets/constants.h"
+ #include "components/services/storage/public/cpp/quota_error_or.h"
+@@ -197,6 +201,7 @@
+ 
+ QuotaDatabase::~QuotaDatabase() {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  CommitAlloyRows();
+   if (db_) {
+     db_->reset_error_callback();
+     if (transaction_) {
+@@ -238,6 +243,9 @@
+     CHECK(!bucket_result->is_default());
+     bucket_result =
+         UpdateBucketExpiration(bucket_result->id, params.expiration);
++    if (alloy_records_ && !bucket_result.has_value()) {
++      return bucket_result;
++    }
+     CHECK(bucket_result.has_value());
+   }
+ 
+@@ -245,6 +253,9 @@
+     CHECK(!bucket_result->is_default());
+     bucket_result =
+         UpdateBucketPersistence(bucket_result->id, *params.persistent);
++    if (alloy_records_ && !bucket_result.has_value()) {
++      return bucket_result;
++    }
+     CHECK(bucket_result.has_value());
+   }
+ 
+@@ -279,7 +290,8 @@
+   statement.BindString(0, storage_key.Serialize());
+   statement.BindString(1, bucket_name);
+ 
+-  return BucketInfoFromSqlStatement(statement);
++  auto bucket = BucketInfoFromSqlStatement(statement);
++  return bucket.has_value() ? SyncAlloyRow(*bucket) : bucket;
+ }
+ 
+ QuotaErrorOr<BucketInfo> QuotaDatabase::UpdateBucketExpiration(
+@@ -289,6 +301,11 @@
+   QuotaError open_error = EnsureOpened();
+   if (open_error != QuotaError::kNone) {
+     return base::unexpected(open_error);
++  }
++  if (QuotaError error = UpdateAlloyRow(
++          bucket, [&](AlloyBucketRecords::Row& row) { row.expiration = expiration; });
++      error != QuotaError::kNone) {
++    return base::unexpected(error);
+   }
+ 
+   static constexpr char kSql[] =
+@@ -313,6 +330,11 @@
+   QuotaError open_error = EnsureOpened();
+   if (open_error != QuotaError::kNone) {
+     return base::unexpected(open_error);
++  }
++  if (QuotaError error = UpdateAlloyRow(
++          bucket, [&](AlloyBucketRecords::Row& row) { row.persistent = persistent; });
++      error != QuotaError::kNone) {
++    return base::unexpected(error);
+   }
+ 
+   static constexpr char kSql[] =
+@@ -455,6 +477,12 @@
+   if (!statement_set.Run()) {
+     return QuotaError::kDatabaseError;
+   }
++  if (HasAlloyRecord(storage_key)) {
++    if (const auto bucket = GetBucket(storage_key, kDefaultBucketName);
++        bucket.has_value()) {
++      alloy_changed_times_.insert(bucket->id);
++    }
++  }
+ 
+   ScheduleCommit();
+   return QuotaError::kNone;
+@@ -482,6 +510,9 @@
+   if (!statement.Run()) {
+     return QuotaError::kDatabaseError;
+   }
++  if (alloy_records_) {
++    alloy_changed_times_.insert(bucket_id);
++  }
+ 
+   ScheduleCommit();
+   return QuotaError::kNone;
+@@ -505,6 +536,9 @@
+   if (!statement.Run()) {
+     return QuotaError::kDatabaseError;
+   }
++  if (alloy_records_) {
++    alloy_changed_times_.insert(bucket_id);
++  }
+ 
+   ScheduleCommit();
+   return QuotaError::kNone;
+@@ -519,6 +553,14 @@
+   }
+ 
+   for (const auto& storage_key : storage_keys) {
++    if (HasAlloyRecord(storage_key)) {
++      const auto bucket = UpdateOrCreateBucket(
++          BucketInitParams::ForDefaultBucket(storage_key), 0);
++      if (!bucket.has_value()) {
++        return bucket.error().quota_error;
++      }
++      continue;
++    }
+     static constexpr char kSql[] =
+         "INSERT OR IGNORE INTO buckets" BUCKETS_FIELDS_INSERTER;
+     sql::Statement statement(db_->GetCachedStatement(SQL_FROM_HERE, kSql));
+@@ -585,6 +627,13 @@
+   if (storage_directory_ && !storage_directory_->DoomBucket(bucket)) {
+     storage_directory_->ClearDoomedBuckets();
+     return base::unexpected(QuotaError::kFileOperationError);
++  }
++
++  if (alloy_kept_.contains(bucket.id)) {
++    if (!alloy_records_->Remove(bucket.storage_key, bucket.id.value())) {
++      return base::unexpected(QuotaError::kUnknownError);
++    }
++    alloy_kept_.erase(bucket.id);
+   }
+ 
+   static constexpr char kSql[] =
+@@ -925,6 +974,7 @@
+   if (timer_.IsRunning()) {
+     timer_.Stop();
+   }
++  CommitAlloyRows();
+ 
+   if (transaction_) {
+     transaction_->Commit();
+@@ -994,8 +1044,214 @@
+     meta_table_.reset();
+     return QuotaError::kDatabaseError;
+   }
++  if (alloy_records_ && !LoadAlloyRows()) {
++    transaction_.reset();
++    is_disabled_ = true;
++    db_.reset();
++    meta_table_.reset();
++    return QuotaError::kDatabaseError;
++  }
+ 
+   return QuotaError::kNone;
++}
++
++void QuotaDatabase::SetAlloyBucketRecords(
++    std::unique_ptr<AlloyBucketRecords> records) {
++  CHECK(!storage_directory_);
++  CHECK(!alloy_records_);
++  alloy_records_ = std::move(records);
++}
++
++bool QuotaDatabase::HasAlloyRecord(const StorageKey& storage_key) const {
++  return alloy_records_ && alloy_records_->HasRecord(storage_key);
++}
++
++bool QuotaDatabase::LoadAlloyRows() {
++  std::vector<AlloyBucketRecords::Row> rows;
++  alloy_kept_.clear();
++  alloy_changed_times_.clear();
++  if (!alloy_records_->Load(&rows)) {
++    return false;
++  }
++  for (const auto& row : rows) {
++    if (!InsertAlloyRow(row)) {
++      return false;
++    }
++    alloy_kept_.insert(BucketId(row.id));
++  }
++  return true;
++}
++
++QuotaErrorOr<BucketInfo> QuotaDatabase::SyncAlloyRow(const BucketInfo& bucket) {
++  if (!HasAlloyRecord(bucket.storage_key)) {
++    return bucket;
++  }
++  const bool kept = alloy_kept_.contains(bucket.id);
++  if (kept && alloy_records_->WasRemoved(bucket.id.value())) {
++    if (!EraseAlloyRow(bucket.id)) {
++      return base::unexpected(QuotaError::kDatabaseError);
++    }
++    alloy_kept_.erase(bucket.id);
++    return base::unexpected(QuotaError::kNotFound);
++  }
++  const bool keeps = alloy_records_->Keeps(bucket.storage_key);
++  if (keeps == kept) {
++    return bucket;
++  }
++  if (!keeps) {
++    // A refusal means that the record is locked or gone. The next load removes
++    // what is left before anybody can read it.
++    if (alloy_records_->Remove(bucket.storage_key, bucket.id.value())) {
++      alloy_kept_.erase(bucket.id);
++    }
++    return bucket;
++  }
++  auto row = GetAlloyRow(bucket.id);
++  if (!row.has_value() || !alloy_records_->Create(&*row)) {
++    return base::unexpected(QuotaError::kUnknownError);
++  }
++  return KeepAlloyRow(bucket.id, *row);
++}
++
++QuotaErrorOr<BucketInfo> QuotaDatabase::KeepAlloyRow(
++    BucketId bucket_id,
++    const AlloyBucketRecords::Row& row) {
++  if (row.id != bucket_id.value() &&
++      (!EraseAlloyRow(bucket_id) || !InsertAlloyRow(row))) {
++    return base::unexpected(QuotaError::kDatabaseError);
++  }
++  alloy_kept_.insert(BucketId(row.id));
++  return GetBucketById(BucketId(row.id));
++}
++
++bool QuotaDatabase::EraseAlloyRow(BucketId bucket_id) {
++  sql::Statement statement(db_->GetCachedStatement(
++      SQL_FROM_HERE, "DELETE FROM buckets WHERE id = ?"));
++  statement.BindInt64(0, bucket_id.value());
++  return statement.Run();
++}
++
++bool QuotaDatabase::InsertAlloyRow(const AlloyBucketRecords::Row& row) {
++  static constexpr char kSql[] =
++      "INSERT INTO buckets (id, storage_key, host, name, use_count,"
++      " last_accessed, last_modified, expiration, quota, persistent,"
++      " durability) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
++  sql::Statement statement(db_->GetCachedStatement(SQL_FROM_HERE, kSql));
++  statement.BindInt64(0, row.id);
++  statement.BindString(1, row.storage_key.Serialize());
++  statement.BindString(2, row.storage_key.origin().host());
++  statement.BindString(3, row.name);
++  statement.BindInt(4, row.use_count);
++  statement.BindTime(5, row.last_accessed);
++  statement.BindTime(6, row.last_modified);
++  statement.BindTime(7, row.expiration);
++  statement.BindInt64(8, row.quota);
++  statement.BindBool(9, row.persistent);
++  statement.BindInt(10, row.durability);
++  return statement.Run();
++}
++
++QuotaErrorOr<AlloyBucketRecords::Row> QuotaDatabase::GetAlloyRow(
++    BucketId bucket_id) {
++  static constexpr char kSql[] =
++      "SELECT storage_key, name, use_count, last_accessed, last_modified,"
++      " expiration, quota, persistent, durability FROM buckets WHERE id = ?";
++  sql::Statement statement(db_->GetCachedStatement(SQL_FROM_HERE, kSql));
++  statement.BindInt64(0, bucket_id.value());
++  if (!statement.Step()) {
++    return base::unexpected(statement.Succeeded() ? QuotaError::kNotFound
++                                                  : QuotaError::kDatabaseError);
++  }
++  const auto storage_key =
++      StorageKey::Deserialize(statement.ColumnStringView(0));
++  if (!storage_key.has_value()) {
++    return base::unexpected(QuotaError::kStorageKeyError);
++  }
++  AlloyBucketRecords::Row row;
++  row.id = bucket_id.value();
++  row.storage_key = *storage_key;
++  row.name = statement.ColumnString(1);
++  row.use_count = statement.ColumnInt(2);
++  row.last_accessed = statement.ColumnTime(3);
++  row.last_modified = statement.ColumnTime(4);
++  row.expiration = statement.ColumnTime(5);
++  row.quota = statement.ColumnInt64(6);
++  row.persistent = statement.ColumnBool(7);
++  row.durability = statement.ColumnInt(8);
++  return row;
++}
++
++QuotaErrorOr<BucketInfo> QuotaDatabase::CreateAlloyBucket(
++    const BucketInitParams& params) {
++  AlloyBucketRecords::Row row;
++  // Random, because it names the bucket's files for as long as the bucket lives,
++  // and two tables of one profile must never choose the same.
++  row.id = 1 + static_cast<int64_t>(base::RandGenerator(uint64_t{1} << 52));
++  row.storage_key = params.storage_key;
++  row.name = params.name;
++  row.last_accessed = row.last_modified = base::Time::Now();
++  row.expiration = params.expiration;
++  row.quota = params.quota;
++  row.persistent = params.persistent.value_or(false);
++  row.durability = static_cast<int>(
++      params.durability.value_or(blink::mojom::BucketDurability::kRelaxed));
++  if (!InsertAlloyRow(row)) {
++    return base::unexpected(QuotaError::kDatabaseError);
++  }
++  const BucketId made(row.id);
++  if (!alloy_records_->Keeps(params.storage_key)) {
++    return GetBucketById(made);
++  }
++  if (!alloy_records_->Create(&row)) {
++    EraseAlloyRow(made);
++    return base::unexpected(QuotaError::kUnknownError);
++  }
++  auto bucket = KeepAlloyRow(made, row);
++  // A bucket that was there before still has to take what `params` change.
++  return bucket.has_value() && bucket->id != made
++             ? UpdateOrCreateBucket(params, 0)
++             : bucket;
++}
++
++QuotaError QuotaDatabase::UpdateAlloyRow(
++    BucketId bucket_id,
++    base::FunctionRef<void(AlloyBucketRecords::Row&)> change) {
++  if (!alloy_kept_.contains(bucket_id)) {
++    return QuotaError::kNone;
++  }
++  const auto row = GetAlloyRow(bucket_id);
++  if (!row.has_value()) {
++    return row.error().quota_error;
++  }
++  return alloy_records_->Update(row->storage_key, row->id, change)
++             ? QuotaError::kNone
++             : QuotaError::kUnknownError;
++}
++
++void QuotaDatabase::CommitAlloyRows() {
++  if (!db_) {
++    return;
++  }
++  std::vector<AlloyBucketRecords::Row> rows;
++  const auto changed = std::exchange(alloy_changed_times_, {});
++  for (const auto bucket_id : std::set<BucketId>(alloy_kept_)) {
++    auto row = GetAlloyRow(bucket_id);
++    if (!row.has_value()) {
++      continue;
++    }
++    if (!alloy_records_->Keeps(row->storage_key)) {
++      if (alloy_records_->Remove(row->storage_key, row->id)) {
++        alloy_kept_.erase(bucket_id);
++      }
++    } else if (changed.contains(bucket_id)) {
++      rows.push_back(*std::move(row));
++    }
++  }
++  // Times only order evictions. A refusal after a lock or a deletion is expected,
++  // and a fault has been reported by the records.
++  if (!rows.empty()) {
++    std::ignore = alloy_records_->UpdateTimes(rows);
++  }
+ }
+ 
+ void QuotaDatabase::OnSqliteError(int sqlite_error_code,
+@@ -1216,6 +1472,9 @@
+     base::UmaHistogramCounts100000("Storage.Buckets.BucketCount",
+                                    current_bucket_count + 1);
+   }
++  if (HasAlloyRecord(params.storage_key)) {
++    return CreateAlloyBucket(params);
++  }
+ 
+   static constexpr char kSql[] =
+       // clang-format off
+--- a/storage/browser/quota/quota_database.h
++++ b/storage/browser/quota/quota_database.h
+@@ -16,6 +16,7 @@
+ #include "base/component_export.h"
+ #include "base/files/file_path.h"
+ #include "base/functional/callback.h"
++#include "base/functional/function_ref.h"
+ #include "base/sequence_checker.h"
+ #include "base/thread_annotations.h"
+ #include "base/time/time.h"
+@@ -25,6 +26,7 @@
+ #include "components/services/storage/public/cpp/buckets/bucket_info.h"
+ #include "components/services/storage/public/cpp/buckets/bucket_init_params.h"
+ #include "components/services/storage/public/cpp/buckets/bucket_locator.h"
++#include "storage/browser/quota/alloy_bucket_records.h"
+ #include "components/services/storage/public/cpp/buckets/constants.h"
+ #include "components/services/storage/public/cpp/quota_error_or.h"
+ #include "sql/transaction.h"
+@@ -191,6 +193,10 @@
+ 
+   // Flushes previously scheduled commits.
+   void CommitNow();
++
++  // For an in-memory database: keeps the buckets that must outlive it. Call
++  // before any other use.
++  void SetAlloyBucketRecords(std::unique_ptr<AlloyBucketRecords> records);
+ 
+   // The given callback will be invoked whenever the database encounters an
+   // error.
+@@ -260,7 +266,39 @@
+   QuotaErrorOr<BucketInfo> CreateBucketInternal(const BucketInitParams& params,
+                                                 int max_bucket_count = 0);
+ 
++  // Kept buckets. Each change is durable before the caller hears about it,
++  // except for the times and use counts: those follow with the next commit.
++  // A record can refuse a change at any time. That is kUnknownError: callers take
++  // kFileOperationError for impossible, and kDatabaseError disables the table.
++  bool LoadAlloyRows();
++  bool HasAlloyRecord(const blink::StorageKey& storage_key) const;
++  // Follows a changed session-only setting: the row goes from the record, or into
++  // it. Returns the bucket as it is then, an error when it must be kept but could
++  // not be written, and kNotFound when another table has removed it.
++  QuotaErrorOr<BucketInfo> SyncAlloyRow(const BucketInfo& bucket);
++  // `row` is what the record now holds for `bucket_id`. It has another id when
++  // another table made the bucket first; this table then takes that one.
++  QuotaErrorOr<BucketInfo> KeepAlloyRow(BucketId bucket_id,
++                                        const AlloyBucketRecords::Row& row);
++  bool EraseAlloyRow(BucketId bucket_id);
++  QuotaErrorOr<AlloyBucketRecords::Row> GetAlloyRow(BucketId bucket_id);
++  // Unlike the native insert, this one has to choose the id.
++  bool InsertAlloyRow(const AlloyBucketRecords::Row& row);
++  QuotaErrorOr<BucketInfo> CreateAlloyBucket(const BucketInitParams& params);
++  QuotaError UpdateAlloyRow(
++      BucketId bucket_id,
++      base::FunctionRef<void(AlloyBucketRecords::Row&)> change);
++  // Runs with each commit: writes changed times, and removes what a changed
++  // setting no longer allows on disk.
++  void CommitAlloyRows();
++
+   SEQUENCE_CHECKER(sequence_checker_);
++
++  std::unique_ptr<AlloyBucketRecords> alloy_records_;
++  // The buckets that are in a record now.
++  std::set<BucketId> alloy_kept_ GUARDED_BY_CONTEXT(sequence_checker_);
++  // Those whose times changed since the last commit.
++  std::set<BucketId> alloy_changed_times_ GUARDED_BY_CONTEXT(sequence_checker_);
+ 
+   const std::unique_ptr<StorageDirectory> storage_directory_;
+   const base::FilePath db_file_path_;
+--- a/storage/browser/quota/quota_manager_impl.cc
++++ b/storage/browser/quota/quota_manager_impl.cc
+@@ -915,6 +915,13 @@
+   }
+ }
+ 
++void QuotaManagerImpl::SetAlloyBucketRecords(
++    std::unique_ptr<AlloyBucketRecords> records) {
++  CHECK(is_incognito_);
++  CHECK(!database_);
++  alloy_records_ = std::move(records);
++}
++
+ void QuotaManagerImpl::SetQuotaSettings(const QuotaSettings& settings) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+ 
+@@ -1726,6 +1733,9 @@
+   // Use an empty path to open an in-memory only database for incognito.
+   database_ = std::make_unique<QuotaDatabase>(is_incognito_ ? base::FilePath()
+                                                             : profile_path_);
++  if (alloy_records_) {
++    database_->SetAlloyBucketRecords(std::move(alloy_records_));
++  }
+ 
+   database_->SetDbErrorCallback(
+       base::BindPostTaskToCurrentDefault(base::BindRepeating(
+--- a/storage/browser/quota/quota_manager_impl.h
++++ b/storage/browser/quota/quota_manager_impl.h
+@@ -181,6 +181,8 @@
+ 
+   const QuotaSettings& settings() const { return settings_; }
+   void SetQuotaSettings(const QuotaSettings& settings);
++  // Call before any other use, and only for an in-memory manager.
++  void SetAlloyBucketRecords(std::unique_ptr<AlloyBucketRecords> records);
+ 
+   // Returns a proxy object that can be used on any thread.
+   QuotaManagerProxy* proxy() { return proxy_.get(); }
+@@ -759,6 +761,7 @@
+ 
+   // QuotaManagerImpl creates `database_` and later schedules it for deletion on
+   // `db_runner_`. Thus, `database_` may outlive `this`.
++  std::unique_ptr<AlloyBucketRecords> alloy_records_;
+   std::unique_ptr<QuotaDatabase> database_;
+ 
+   bool is_bootstrapping_database_ = false;

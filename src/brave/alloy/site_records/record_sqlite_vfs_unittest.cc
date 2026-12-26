@@ -148,6 +148,27 @@ TEST_F(RecordSqliteVfsTest, RealSqlDatabaseRollbackAndWalRoundTrip) {
   }
 }
 
+TEST_F(RecordSqliteVfsTest, StoppedCheckpointLeavesEveryCommitInTheLog) {
+  sqlite3* db = nullptr;
+  ASSERT_EQ(SQLITE_OK, OpenRaw("stopped.sqlite", &db));
+  Exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE t(value TEXT)");
+  Exec(db, ("INSERT INTO t VALUES('" + std::string(kMarker) + "')").c_str());
+  vfs_->StopCheckpoints();
+  EXPECT_EQ(SQLITE_IOERR_WRITE, sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr));
+  // It is not a fault, and commits go on.
+  EXPECT_EQ(FileStatus::kOk, vfs_->last_status());
+  Exec(db, "INSERT INTO t VALUES('second')");
+  sqlite3_db_config(db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
+  ASSERT_EQ(SQLITE_OK, sqlite3_close(db));
+  Reopen();
+  ASSERT_EQ(SQLITE_OK, OpenRaw("stopped.sqlite", &db));
+  CheckRow(db);
+  EXPECT_EQ(SQLITE_OK, sqlite3_exec(db, "SELECT 1/(count(*)=2) FROM t", [](void*, int, char** row, char**) {
+    return *row && std::string_view(*row) == "1" ? 0 : 1;
+  }, nullptr, nullptr));
+  ASSERT_EQ(SQLITE_OK, sqlite3_close(db));
+}
+
 TEST_F(RecordSqliteVfsTest, SharedInProcessWalAcrossRegistrationsAndReopen) {
   std::unique_ptr<RecordSqliteVfs> other;
   ASSERT_EQ(FileStatus::kOk, RecordSqliteVfs::Create(files_, cap_, kPurpose, &other));

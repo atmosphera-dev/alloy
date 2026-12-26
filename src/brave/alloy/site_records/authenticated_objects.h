@@ -17,6 +17,7 @@
 #include "base/containers/span.h"
 #include "base/files/file.h"
 #include "base/files/file_path.h"
+#include "base/memory/raw_ptr.h"
 
 namespace alloy::site_records {
 
@@ -75,6 +76,8 @@ class SecretKey {
 };
 
 void Cleanse(base::span<uint8_t> bytes);
+// Whether a part of a page is all padding.
+bool IsZero(base::span<const uint8_t> bytes);
 FileStatus RandomId(ObjectId* id);
 FileStatus RandomKey(SecretKey* key);
 SecretKey DeriveKey(const SecretKey& key,
@@ -138,7 +141,11 @@ enum class PublishFence {
   // The cleanup walk has read the record's names and removed nothing yet.
   kRecordWalked,
   kObjectSynced,
+  // Every object of every changed directory is durable, no directory is yet.
+  kAllObjectsSynced,
   kObjectsDirectorySynced,
+  // The directories are too. What names these objects is not written yet.
+  kAllDirectoriesSynced,
   kRootWritten,
   kRootSynced,
   kRootRenamed,
@@ -197,12 +204,18 @@ class ObjectDirectory {
   FileStatus WriteStaged();
   // Makes every staged object durable, then the directory that names them.
   FileStatus Sync();
+  // The same for many directories, one step at a time for all of them: every
+  // object is durable before the first directory is flushed. Flushes that follow each other share the
+  // filesystem's own commits, so many small changes cost little more than one.
+  static FileStatus SyncAll(base::span<ObjectDirectory* const> directories);
   // No live state refers to this object any more. A staged one is dropped and
   // never reaches the disk. A written one may still belong to the published
   // root, so it stays until UnlinkObsolete() after the next publication.
   void Retire(const ObjectId& id);
   // Only call after a root that names none of the retired objects is durable.
   FileStatus UnlinkObsolete();
+  static FileStatus UnlinkAllObsolete(
+      base::span<ObjectDirectory* const> directories);
   // Lock, revocation and deletion: forget all unpublished work.
   void DropStaged();
   size_t staged_bytes() const { return staged_bytes_; }
@@ -249,7 +262,18 @@ class ObjectDirectory {
     std::vector<uint8_t> ciphertext;
   };
   void Unstage(std::map<ObjectId, StagedObject>::iterator object);
-  FileStatus WriteBatch(base::span<const ObjectId> ids);
+  struct BatchObject {
+    raw_ptr<ObjectDirectory> directory;
+    ObjectId id;
+    base::File file;
+    // The file exists. It is closed as soon as it is durable.
+    bool created = false;
+  };
+  static FileStatus WriteAllStaged(
+      base::span<ObjectDirectory* const> directories);
+  static FileStatus WriteBatch(base::span<BatchObject> batch);
+  // |no_descriptor| tells that nothing was done for want of one.
+  FileStatus CreateStaged(BatchObject& object, bool* no_descriptor);
 
   static constexpr size_t kStagingLimit = 8 * 1024 * 1024;
   const base::FilePath path_;

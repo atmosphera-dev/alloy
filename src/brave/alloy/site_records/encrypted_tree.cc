@@ -108,10 +108,8 @@ FileStatus EncryptedTree::Load(const ObjectRef& ref,
   const size_t length = (static_cast<size_t>(bytes[164]) << 8) | bytes[165];
   if (bytes[0] != 1 || bytes[1] > 1 || length > kMaxValueSize ||
       !ValidRef(node->left) || !ValidRef(node->right) ||
-      !std::ranges::all_of(bytes.subspan(166u, kValueOffset - 166),
-                           [](uint8_t b) { return b == 0; }) ||
-      !std::ranges::all_of(bytes.subspan(kValueOffset + length),
-                           [](uint8_t b) { return b == 0; }) ||
+      !IsZero(bytes.subspan(166u, kValueOffset - 166)) ||
+      !IsZero(bytes.subspan(kValueOffset + length)) ||
       (node->leaf && (node->bit != 256 || !node->left.empty() ||
                        !node->right.empty())) ||
       (!node->leaf && (node->bit >= 256 || length != 0 ||

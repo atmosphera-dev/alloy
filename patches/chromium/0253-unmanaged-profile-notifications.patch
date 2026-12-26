@@ -1,0 +1,109 @@
+diff --git a/chrome/browser/notifications/metrics/notification_metrics_logger_factory.cc b/chrome/browser/notifications/metrics/notification_metrics_logger_factory.cc
+--- a/chrome/browser/notifications/metrics/notification_metrics_logger_factory.cc
++++ b/chrome/browser/notifications/metrics/notification_metrics_logger_factory.cc
+@@ -26,6 +26,8 @@ NotificationMetricsLoggerFactory::NotificationMetricsLoggerFactory()
+     : ProfileKeyedServiceFactory(
+           "NotificationMetricsLogger",
+           ProfileSelections::Builder()
++              // Callers rely on this service wherever service workers exist.
++              .WithAlloyMemory(ProfileSelection::kOwnInstance)
+               .WithRegular(ProfileSelection::kRedirectedToOriginal)
+               // TODO(crbug.com/40257657): Check if this service is needed in
+               // Guest mode.
+diff --git a/chrome/browser/notifications/notification_platform_bridge.cc b/chrome/browser/notifications/notification_platform_bridge.cc
+--- a/chrome/browser/notifications/notification_platform_bridge.cc
++++ b/chrome/browser/notifications/notification_platform_bridge.cc
+@@ -4,14 +4,40 @@
+ 
+ #include "chrome/browser/notifications/notification_platform_bridge.h"
+ 
++#include <map>
++#include <utility>
++
+ #include "base/check.h"
+ #include "base/files/file_path.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/profiles/profile_manager.h"
++
++namespace {
++
++// Profiles that ProfileManager never registered (Alloy contexts) by ID. Their
++// base name neither tells two of them apart nor lets ProfileManager find them.
++std::map<std::string, base::WeakPtr<Profile>>& UnmanagedProfiles() {
++  static base::NoDestructor<std::map<std::string, base::WeakPtr<Profile>>>
++      profiles;
++  return *profiles;
++}
++
++}  // namespace
+ 
+ // static
+ std::string NotificationPlatformBridge::GetProfileId(Profile* profile) {
+   if (!profile)
+     return std::string();
++  if (profile->lifecycle_state() == Profile::LifecycleState::kNotRegistered) {
++    const std::string& id = profile->UniqueId();
++    auto& profiles = UnmanagedProfiles();
++    std::erase_if(profiles, [](const auto& entry) { return !entry.second; });
++    profiles[id] = profile->GetWeakPtr();
++    return id;
++  }
+   const base::FilePath basename = profile->GetBaseName();
+   const std::string profile_id = basename.AsUTF8Unsafe();
+   // The conversion must be reversible.
+@@ -20,6 +46,21 @@ std::string NotificationPlatformBridge::GetProfileId(Profile* profile) {
+   return profile_id;
+ }
+ 
++// static
++void NotificationPlatformBridge::LoadProfile(
++    const std::string& profile_id,
++    bool incognito,
++    base::OnceCallback<void(Profile*)> callback) {
++  if (auto found = UnmanagedProfiles().find(profile_id);
++      found != UnmanagedProfiles().end()) {
++    std::move(callback).Run(found->second.get());
++    return;
++  }
++  g_browser_process->profile_manager()->LoadProfile(
++      GetProfileBaseNameFromProfileId(profile_id), incognito,
++      std::move(callback));
++}
++
+ // static
+ base::FilePath NotificationPlatformBridge::GetProfileBaseNameFromProfileId(
+     const std::string& profile_id) {
+diff --git a/chrome/browser/notifications/notification_platform_bridge.h b/chrome/browser/notifications/notification_platform_bridge.h
+--- a/chrome/browser/notifications/notification_platform_bridge.h
++++ b/chrome/browser/notifications/notification_platform_bridge.h
+@@ -38,6 +38,12 @@ class NotificationPlatformBridge {
+   // Returns a unique string identifier for |profile|.
+   static std::string GetProfileId(Profile* profile);
+ 
++  // Finds the profile that GetProfileId() named `profile_id`, loading it if
++  // ProfileManager owns it. Runs `callback` with nullptr if it is gone.
++  static void LoadProfile(const std::string& profile_id,
++                          bool incognito,
++                          base::OnceCallback<void(Profile*)> callback);
++
+   // Returns the basename for the profile corresponding to `profile_id`. This is
+   // the reverse of GetProfileId().
+   static base::FilePath GetProfileBaseNameFromProfileId(
+diff --git a/chrome/browser/notifications/notification_platform_bridge_linux.cc b/chrome/browser/notifications/notification_platform_bridge_linux.cc
+--- a/chrome/browser/notifications/notification_platform_bridge_linux.cc
++++ b/chrome/browser/notifications/notification_platform_bridge_linux.cc
+@@ -333,9 +333,8 @@ void ForwardNotificationOperation(NotificationOperation operation,
+   // notification response to the system NotificationDisplayService.
+   CHECK(!profile_id.empty(), base::NotFatalUntil::M161);
+ 
+-  g_browser_process->profile_manager()->LoadProfile(
+-      NotificationPlatformBridge::GetProfileBaseNameFromProfileId(profile_id),
+-      is_incognito,
++  NotificationPlatformBridge::LoadProfile(
++      profile_id, is_incognito,
+       base::BindOnce(&NotificationDisplayServiceImpl::ProfileLoadedCallback,
+                      operation, notification_type, origin, notification_id,
+                      action_index, reply, by_user, /*is_suspicious=*/false,

@@ -18,6 +18,11 @@ class SiteDataTest(unittest.TestCase):
         self.assertTrue(site_data.applies('partitioned', HTTPS))
         self.assertFalse(site_data.applies('domain', HTTPS))
         self.assertTrue(site_data.applies('domain', 'http://shop.epsilon.test:1/'))
+        self.assertFalse(site_data.applies('bucket', HTTP))
+        self.assertFalse(site_data.applies('serviceworker', HTTP))
+        self.assertTrue(site_data.applies('worker', HTTP))
+        for secure in (HTTPS, 'http://localhost:1/', 'http://127.0.0.1:1/'):
+            self.assertTrue(site_data.applies('bucket', secure))
 
     def test_only_kept_kinds_are_expected_after_a_close(self):
         with mock.patch.object(site_data, 'KEPT', ('cookie',)):
@@ -30,6 +35,12 @@ class SiteDataTest(unittest.TestCase):
         with mock.patch.object(site_data, 'KEPT', ('cookie',)):
             results = site_data.compare(1, 'case', site_data.kept({HTTP:'value'}), found, ('cookie', 'local', 'idb'))
         self.assertEqual({'cookie':False, 'local':False, 'idb':True}, {r['kind']:r['ok'] for r in results})
+
+    def test_a_bucket_is_expected_under_its_own_name(self):
+        url = 'https://shop.epsilon.test:2/'
+        found = {url:{'bucket':'sdmark_bucket_https_shop.epsilon.test'}}
+        self.assertTrue(site_data.compare(1, 'case', {url:'value'}, found, ('bucket',))[0]['ok'])
+        self.assertFalse(site_data.compare(1, 'case', {url:None}, found, ('bucket',))[0]['ok'])
 
     def test_plaintext_is_found_in_names_wide_text_and_native_files(self):
         with tempfile.TemporaryDirectory() as root:

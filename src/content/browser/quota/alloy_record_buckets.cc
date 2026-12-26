@@ -1,0 +1,275 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "content/browser/quota/alloy_record_buckets.h"
+
+#include <algorithm>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "base/files/file_path.h"
+#include "base/functional/function_ref.h"
+#include "base/no_destructor.h"
+#include "base/pickle.h"
+#include "base/strings/string_number_conversions.h"
+#include "base/synchronization/lock.h"
+#include "brave/alloy/site_records/record_capability.h"
+#include "brave/alloy/site_records/record_stores.h"
+#include "content/browser/alloy_record_stores.h"
+#include "content/browser/storage_partition_impl.h"
+#include "content/public/browser/browser_context.h"
+#include "third_party/blink/public/common/storage_key/storage_key.h"
+
+namespace content {
+namespace {
+namespace sr = alloy::site_records;
+using Row = storage::AlloyBucketRecords::Row;
+using Rows = std::vector<Row>;
+
+constexpr char kFile[] = "buckets";
+constexpr char kNewFile[] = "buckets.new";
+constexpr int kFormat = 1;
+// Far above what one site may create, and small enough to read at once.
+constexpr uint64_t kMaxBytes = 16 * 1024 * 1024;
+
+base::Pickle Encode(const Rows& rows) {
+  base::Pickle out;
+  out.WriteInt(kFormat);
+  out.WriteUInt32(rows.size());
+  for (const auto& row : rows) {
+    out.WriteInt64(row.id);
+    out.WriteString(row.storage_key.Serialize());
+    out.WriteString(row.name);
+    out.WriteInt(row.use_count);
+    for (const auto time : {row.last_accessed, row.last_modified, row.expiration})
+      out.WriteInt64(time.ToDeltaSinceWindowsEpoch().InMicroseconds());
+    out.WriteInt64(row.quota);
+    out.WriteBool(row.persistent);
+    out.WriteInt(row.durability);
+  }
+  return out;
+}
+
+bool Decode(base::span<const uint8_t> bytes, Rows* out) {
+  const auto pickle = base::Pickle::WithUnownedBuffer(bytes);
+  base::PickleIterator in(pickle);
+  int format = 0;
+  uint32_t count = 0;
+  if (!in.ReadInt(&format) || format != kFormat || !in.ReadUInt32(&count)) return false;
+  Rows rows;
+  for (uint32_t i = 0; i < count; ++i) {
+    Row row;
+    std::string key;
+    if (!in.ReadInt64(&row.id) || !in.ReadString(&key) || !in.ReadString(&row.name) ||
+        !in.ReadInt(&row.use_count)) return false;
+    for (auto* time : {&row.last_accessed, &row.last_modified, &row.expiration}) {
+      int64_t micros = 0;
+      if (!in.ReadInt64(&micros)) return false;
+      *time = base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(micros));
+    }
+    if (!in.ReadInt64(&row.quota) || !in.ReadBool(&row.persistent) || !in.ReadInt(&row.durability))
+      return false;
+    const auto parsed = blink::StorageKey::Deserialize(key);
+    if (!parsed || row.id <= 0) return false;
+    row.storage_key = *parsed;
+    rows.push_back(std::move(row));
+  }
+  *out = std::move(rows);
+  return in.ReachedEnd();
+}
+
+class RecordBuckets final : public storage::AlloyBucketRecords {
+ public:
+  RecordBuckets(scoped_refptr<sr::RecordStores> stores,
+                scoped_refptr<storage::SpecialStoragePolicy> policy)
+      : stores_(std::move(stores)), policy_(std::move(policy)) {}
+
+  bool HasRecord(const blink::StorageKey& key) const override {
+    return AlloyRecordOriginForStorageKey(key).has_value();
+  }
+  bool Keeps(const blink::StorageKey& key) const override {
+    return HasRecord(key) && !(policy_ && policy_->IsStorageSessionOnly(key.origin().GetURL()));
+  }
+
+  bool Load(Rows* out) override {
+    std::vector<sr::RecordInfo> records;
+    auto status = files().ListRecords(&records);
+    Rows all;
+    for (const auto& record : records) {
+      if (status != sr::FileStatus::kOk) break;
+      Rows rows;
+      status = Read(files().Capability(record.id, sr::StorePurpose::kQuota), &rows);
+      // The site was deleted since the list was made.
+      if (sr::IsAdmissionRefusal(status) && files().unlocked()) {
+        status = sr::FileStatus::kOk;
+        continue;
+      }
+      if (status == sr::FileStatus::kOk) {
+        std::set<std::string> kept;
+        for (const auto& row : rows)
+          if (Keeps(row.storage_key)) kept.insert(base::NumberToString(row.id));
+        status = RemoveOtherDatabases(files().Capability(record.id, sr::StorePurpose::kIndexedDb), kept);
+      }
+      for (auto& row : rows) {
+        const auto origin = AlloyRecordOriginForStorageKey(row.storage_key);
+        if (!origin || sr::RecordDomainForPrincipal(origin->GetURL(), *origin) != record.domain)
+          status = sr::FileStatus::kIntegrity;
+        else if (Keeps(row.storage_key))
+          all.push_back(std::move(row));
+        else if (!Remove(row.storage_key, row.id))
+          status = sr::FileStatus::kIo;
+      }
+    }
+    if (!Succeeded(status)) return false;
+    *out = std::move(all);
+    return true;
+  }
+
+  bool Create(const Row& row) override {
+    return Change(row.storage_key, true, [&](Rows& rows) {
+      std::erase_if(rows, [&](const Row& old) {
+        return old.storage_key == row.storage_key && old.name == row.name;
+      });
+      rows.push_back(row);
+      return true;
+    }) == sr::FileStatus::kOk;
+  }
+
+  bool Update(const Rows& changed) override {
+    std::map<std::string, Rows> sites;
+    for (const auto& row : changed) sites[Domain(row.storage_key)].push_back(row);
+    bool saved = true;
+    for (const auto& [site, updates] : sites) {
+      const auto status = Change(updates.front().storage_key, false, [&](Rows& rows) {
+        bool found = false;
+        for (const auto& update : updates) {
+          const auto old = std::ranges::find(rows, update.id, &Row::id);
+          if (old == rows.end()) continue;
+          *old = update;
+          found = true;
+        }
+        return found;
+      });
+      saved = saved && status == sr::FileStatus::kOk;
+    }
+    return saved;
+  }
+
+  bool Remove(const blink::StorageKey& key, int64_t id) override {
+    // Without a record, or while it is being deleted, the bucket is gone already.
+    sr::RecordInfo record;
+    const auto found = Resolve(key, false, &record);
+    if (found == sr::FileStatus::kNotFound || found == sr::FileStatus::kBusy) return true;
+    return Change(key, false, [&](Rows& rows) {
+      return std::erase_if(rows, [&](const Row& row) { return row.id == id; }) != 0;
+    }) == sr::FileStatus::kOk;
+  }
+
+ private:
+  sr::RecordFileSystem& files() const { return stores_->files(); }
+
+  static std::string Domain(const blink::StorageKey& key) {
+    return sr::RecordDomainForPrincipal(key.origin().GetURL(), key.origin());
+  }
+
+  // Damage and I/O faults close the profile. Absence and refusals are answers.
+  bool Succeeded(sr::FileStatus status) const {
+    stores_->ReportError(status);
+    return status == sr::FileStatus::kOk;
+  }
+
+  sr::FileStatus Resolve(const blink::StorageKey& key, bool create, sr::RecordInfo* record) {
+    const auto origin = AlloyRecordOriginForStorageKey(key);
+    return origin ? files().ResolveRecord(origin->GetURL(), *origin, create, record)
+                  : sr::FileStatus::kDenied;
+  }
+
+  // Databases without a bucket that is kept: a session-only site's from before the
+  // setting changed, or those of a bucket whose deletion was interrupted.
+  sr::FileStatus RemoveOtherDatabases(const sr::RecordCapability& record,
+                                      const std::set<std::string>& kept) {
+    std::vector<sr::RecordDirectoryEntry> entries;
+    auto status = files().List(record, sr::StorePurpose::kIndexedDb, "", &entries);
+    for (const auto& entry : entries) {
+      if (status != sr::FileStatus::kOk) break;
+      if (!kept.contains(entry.name))
+        status = files().Remove(record, sr::StorePurpose::kIndexedDb, entry.name, true);
+    }
+    return status == sr::FileStatus::kNotFound ? sr::FileStatus::kOk : status;
+  }
+
+  // An absent file means no buckets. Every other failure is one.
+  sr::FileStatus Read(const sr::RecordCapability& record, Rows* rows) {
+    std::shared_ptr<sr::RecordFile> file;
+    auto status = files().OpenFile(record, sr::StorePurpose::kQuota, kFile, sr::RecordOpen::kOpen, &file);
+    if (status == sr::FileStatus::kNotFound) return sr::FileStatus::kOk;
+    sr::RecordFileInfo info;
+    if (status == sr::FileStatus::kOk) status = file->GetInfo(&info);
+    if (status == sr::FileStatus::kOk && info.length > kMaxBytes) status = sr::FileStatus::kIntegrity;
+    if (status != sr::FileStatus::kOk) return status;
+    std::vector<uint8_t> bytes(info.length);
+    size_t read = 0;
+    status = file->Read(0, bytes, &read);
+    if (status != sr::FileStatus::kOk) return status;
+    return read == bytes.size() && Decode(bytes, rows) ? sr::FileStatus::kOk
+                                                       : sr::FileStatus::kIntegrity;
+  }
+
+  // The rename publishes the new list as a whole; before it the old one stays.
+  sr::FileStatus Write(const sr::RecordCapability& record, const Rows& rows) {
+    const auto data = Encode(rows);
+    std::shared_ptr<sr::RecordFile> file;
+    auto status = files().OpenFile(record, sr::StorePurpose::kQuota, kNewFile,
+                                   sr::RecordOpen::kCreateOrTruncate, &file);
+    if (status == sr::FileStatus::kOk) status = file->Write(0, base::as_byte_span(data));
+    if (status == sr::FileStatus::kOk) status = file->Close();
+    return status == sr::FileStatus::kOk
+        ? files().Rename(record, sr::StorePurpose::kQuota, kNewFile, kFile) : status;
+  }
+
+  // Reads, changes and rewrites the list of one site. `change` returns false when
+  // there is nothing to write. The whole list always comes from the record, so a
+  // context that is still closing cannot overwrite what a newer one has added.
+  sr::FileStatus Change(const blink::StorageKey& key, bool create,
+                        base::FunctionRef<bool(Rows&)> change) {
+    // Two contexts of one profile can overlap while the older one closes.
+    static base::NoDestructor<base::Lock> lock;
+    base::AutoLock hold(*lock);
+    sr::RecordInfo record;
+    auto status = Resolve(key, create, &record);
+    if (status == sr::FileStatus::kOk) {
+      const auto capability = files().Capability(record.id, sr::StorePurpose::kQuota);
+      Rows rows;
+      status = Read(capability, &rows);
+      if (status == sr::FileStatus::kOk && change(rows)) status = Write(capability, rows);
+    }
+    if (status != sr::FileStatus::kNotFound) stores_->ReportError(status);
+    return status;
+  }
+
+  const scoped_refptr<sr::RecordStores> stores_;
+  const scoped_refptr<storage::SpecialStoragePolicy> policy_;
+};
+
+}  // namespace
+
+std::unique_ptr<storage::AlloyBucketRecords> MakeAlloyRecordBuckets(
+    scoped_refptr<sr::RecordStores> stores, scoped_refptr<storage::SpecialStoragePolicy> policy) {
+  return std::make_unique<RecordBuckets>(std::move(stores), std::move(policy));
+}
+
+std::unique_ptr<storage::AlloyBucketRecords> CreateAlloyRecordBuckets(
+    StoragePartitionImpl& partition) {
+  auto stores = GetAlloyRecordStores(partition);
+  return stores ? MakeAlloyRecordBuckets(std::move(stores),
+                      partition.browser_context()->GetSpecialStoragePolicy()) : nullptr;
+}
+
+void GetAlloyRecordQuotaSettings(storage::OptionalQuotaSettingsCallback callback) {
+  storage::GetNominalDynamicSettings(base::FilePath(), /*is_incognito=*/true,
+                                     storage::GetDefaultDeviceInfoHelper(), std::move(callback));
+}
+
+}  // namespace content

@@ -76,16 +76,20 @@ class LockReply final : public AlloyProfileLockCallback {
 };
 class DeleteReply final : public AlloyRecordDeletionCallback {
  public:
-  explicit DeleteReply(std::function<void()> done = {}) : done_(std::move(done)) {}
+  explicit DeleteReply(std::function<void()> done = {}, bool any_result = false)
+      : done_(std::move(done)), any_result_(any_result) {}
   void OnComplete(alloy_site_settings_result_t result, bool pending) override {
     std::printf("ENCRYPTED_EVENT {\"event\":\"deletion-result\",\"result\":%d,\"pending\":%s}\n",
                 static_cast<int>(result), pending ? "true" : "false");
+    // Damage can end a deletion too.
+    if (any_result_ && result != ALLOY_SETTINGS_OK) return;
     Check(result == ALLOY_SETTINGS_OK && !pending, "live record deletion complete");
     std::puts("ENCRYPTED_EVENT {\"event\":\"deleted\"}");
     if (done_) done_();
   }
  private:
   const std::function<void()> done_;
+  const bool any_result_;
   IMPLEMENT_REFCOUNTING(DeleteReply);
 };
 class RecordsReply final : public AlloySiteRecordsCallback {
@@ -312,8 +316,8 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
       CefWindowInfo window;
       window.SetAsWindowless(0);
       window.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
-      Check(CefBrowserHost::CreateBrowser(window, this, url + suffix, CefBrowserSettings(), nullptr, context),
-            "data site browser");
+      Check(CefBrowserHost::CreateBrowser(window, this, url + suffix, CefBrowserSettings(), nullptr, context) ||
+                damaged_, "data site browser");
     }
   }
   void OpenOther() {
@@ -362,7 +366,11 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     } else if (command == "relock") {
       Relock();
     } else if (command == "delete") {
-      Check(profile_->DeleteSiteRecord(first_, new DeleteReply), "data delete queued");
+      Check(profile_->DeleteSiteRecord(first_, new DeleteReply({}, damaged_)) || damaged_, "data delete queued");
+    } else if (command == "delete-and-lock") {
+      // The lock does not wait, so it may cancel the deletion.
+      Check(profile_->DeleteSiteRecord(first_, new DeleteReply({}, /*any_result=*/true)), "data delete queued");
+      FinishData();
     } else if (command == "delete-all") {
       // Every page closes, so no further command can arrive.
       Check(profile_->DeleteAllSiteRecords(new DeleteReply([self = CefRefPtr<Consumer>(this)] {

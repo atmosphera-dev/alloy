@@ -513,6 +513,14 @@ class Whole:
         got = self.phase('after-delete-all-kill', 'data-open', profile, self.steps(['open', ''], self.look('left'),
             ['command', 'finish', 'locked']))
         self.results += whole_or_gone(6, 'kill during the deletion of all sites', self.urls, got['left'], self.acks(), 'allkill', before)
+        # A lock does not wait for a deletion that has just begun.
+        self.phase('delete-lock', 'data-open', profile, self.steps(['open', ''], self.write('deletelock'),
+            ['command', 'delete-and-lock', 'locked']))
+        end = self.event('delete-lock', 'deletion-result')
+        self.boolean(6, 'a deletion that a lock overtakes is answered', 'native', end and end['result'] in (0, 1), end)
+        got = self.phase('after-delete-lock', 'data-open', profile, self.steps(['open', ''], self.look('left'), ['command', 'finish', 'locked']))
+        self.results += gone(6, 'a site deleted right before a lock', self.first, got['left'])
+        self.results += judge(6, 'other sites when a lock follows a deletion at once', self.others, got['left'], self.acks(), 'deletelock')
 
     def decay(self):
         """Sites decay below their open pages, and while no browser runs."""

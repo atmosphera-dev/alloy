@@ -210,10 +210,11 @@ lock report the error.
 
 Rows 1 and 2 wait at most two seconds. After that the keys are wiped anyway, and
 a lock reports an I/O error instead of success. Row 3 has no time limit of its
-own. If a lock or quit gives up on a store, a deletion that waits for it ends too
-and reports CANCELLED. The key of that site is destroyed, and the next unlock
-removes its files. A delete-all stops there: sites that it had not reached keep
-their data, so call it again after the unlock.
+own. A lock or quit does not wait for a deletion: it ends the contexts below it, and
+gives up on a store after the two seconds. The deletion then ends too and reports
+CANCELLED. The key of that site is destroyed, and the next unlock removes its files.
+A delete-all stops there: sites that it had not reached keep their data, so call it
+again after the unlock.
 
 ### Cookies
 

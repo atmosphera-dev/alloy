@@ -72,6 +72,10 @@ bool NativeProfileConfiguration::admitted() const {
 bool NativeProfileConfiguration::files_open() const {
   return profile_settings_.Allows(StorePurpose::kProfileSettings, StorageAccess::kReadRecordFiles);
 }
+void NativeProfileConfiguration::SetNavigationAdmission(base::RepeatingCallback<bool()> open) {
+  CHECK(open && !navigation_open_);
+  navigation_open_ = std::move(open);
+}
 void NativeProfileConfiguration::Attach(base::SupportsUserData& context) {
   CHECK(construction_started_); CHECK(!Get(context));
   RequestContextPolicy::AttachEncrypted(context, profile_settings_);

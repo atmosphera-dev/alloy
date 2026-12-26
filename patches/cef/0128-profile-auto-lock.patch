@@ -210,11 +210,14 @@
  #include "base/alloy/storage_policy.h"
  #include "content/public/browser/generated_code_cache_settings.h"
  #include "content/public/browser/allow_service_worker_result.h"
-@@ -694,8 +697,31 @@ ChromeContentBrowserClientCef::GetGeneratedCodeCacheSettings(
+@@ -694,8 +697,29 @@ ChromeContentBrowserClientCef::GetGeneratedCodeCacheSettings(
    return BraveContentBrowserClient::GetGeneratedCodeCacheSettings(context);
  }
  
 +namespace {
++// The one place where a lock refuses a navigation. Not in CanCommitURL(): that judges
++// what a renderer claims to have committed, and a refusal there ends the renderer. A
++// commit that was sent before the lock may arrive: RecordAlloyCommittedSiteVisit().
 +class ProfileLockNavigationThrottle final : public content::NavigationThrottle {
 + public:
 +  explicit ProfileLockNavigationThrottle(content::NavigationThrottleRegistry& registry)
@@ -230,11 +233,6 @@
 +  const char* GetNameForLogging() override { return "AlloyProfileLock"; }
 +};
 +}  // namespace
-+bool ChromeContentBrowserClientCef::CanCommitURL(content::RenderProcessHost* process,
-+                                               const GURL& url) {
-+  return alloy::ProfileNavigationAllowed(*process->GetBrowserContext()) &&
-+      BraveContentBrowserClient::CanCommitURL(process, url);
-+}
 +
  void ChromeContentBrowserClientCef::CreateThrottlesForNavigation(
      content::NavigationThrottleRegistry& registry) {
@@ -242,16 +240,6 @@
    BraveContentBrowserClient::CreateThrottlesForNavigation(registry);
    throttle::CreateThrottlesForNavigation(registry);
  }
---- a/libcef/browser/chrome/chrome_content_browser_client_cef.h
-+++ b/libcef/browser/chrome/chrome_content_browser_client_cef.h
-@@ -135,6 +135,7 @@ class ChromeContentBrowserClientCef : public BraveContentBrowserClient {
-       content::BrowserContext* context) override;
-   void CreateThrottlesForNavigation(
-       content::NavigationThrottleRegistry& registry) override;
-+  bool CanCommitURL(content::RenderProcessHost* process, const GURL& url) override;
-   bool ConfigureNetworkContextParams(
-       content::BrowserContext* context,
-       bool in_memory,
 --- a/libcef/browser/context.cc
 +++ b/libcef/browser/context.cc
 @@ -3,6 +3,7 @@

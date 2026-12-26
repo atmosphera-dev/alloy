@@ -114,7 +114,7 @@ class DamageHandler final : public AlloyProfileLockHandler {
 };
 class Consumer final : public CefApp, public CefBrowserProcessHandler, public CefClient,
                        public CefRenderHandler, public CefLifeSpanHandler, public CefDisplayHandler,
-                       public CefLoadHandler {
+                       public CefLoadHandler, public CefRequestHandler {
  public:
   Consumer(std::string phase, std::string path, std::string first, std::string second)
       : phase_(std::move(phase)), first_(std::move(first)), second_(std::move(second)),
@@ -149,6 +149,13 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
+  CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+  // No test ends a renderer, so the browser did, or it crashed.
+  void OnRenderProcessTerminated(CefRefPtr<CefBrowser>, TerminationStatus status, int code,
+                                 const CefString&) override {
+    std::printf("ENCRYPTED_EVENT {\"event\":\"renderer-gone\",\"status\":%d,\"code\":%d}\n",
+                static_cast<int>(status), code);
+  }
   // Every committed document of a page that navigates without a pause.
   void OnLoadStart(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, TransitionType) override {
     if (damaged_ && frame->IsMain() && frame->GetURL().ToString().find("/moving") != std::string::npos) ++moves_;

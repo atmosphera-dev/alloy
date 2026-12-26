@@ -47,7 +47,8 @@ windowless consumers as well as guest streaming.
 
 Automatic, supplied and explicit runtime locks share the original profile's
 key/native-cache teardown barrier. Navigation admission closes first, including
-retained contexts and prepared configurations. Entry is safe inside observer and
+retained contexts and prepared configurations. A document whose commit was
+sent before that still arrives, and its page ends with the others. Entry is safe inside observer and
 embedder callbacks: native destruction runs in a posted task after the triggering
 callback returns. Repeated UI lock calls join the transition and each accepted
 callback receives its completed result. The generation's WebContents and

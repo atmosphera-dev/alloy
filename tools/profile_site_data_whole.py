@@ -683,6 +683,8 @@ class Whole:
             closed = self.event(run, 'closed')
             self.boolean(10, 'damage while pages navigate closes the profile with an error', run,
                          met_while_navigating(closed, MOVES_BEFORE_DAMAGE), closed)
+            gone = self.event(run, 'renderer-gone')
+            self.boolean(10, 'no page is ended as hostile meanwhile', run, not gone, gone)
             shutil.rmtree(copy, ignore_errors=True)  # A last request may still be at it.
 
     def closed_with_error(self, run, file, name):

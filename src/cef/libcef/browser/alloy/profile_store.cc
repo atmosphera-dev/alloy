@@ -703,10 +703,8 @@ struct ProfileRuntime final : public CefContext::Observer,
 
 const char kProfileActivityKey = 0;
 struct ProfileActivity final : base::SupportsUserData::Data {
-  ProfileActivity(base::RepeatingClosure activity, CefRefPtr<SettingsOwner> settings)
-      : activity(std::move(activity)), settings(std::move(settings)) {}
+  explicit ProfileActivity(base::RepeatingClosure activity) : activity(std::move(activity)) {}
   const base::RepeatingClosure activity;
-  const CefRefPtr<SettingsOwner> settings;
 };
 
 struct ProfileLifecycle {
@@ -999,7 +997,10 @@ class AlloyProfileImpl final : public AlloyProfile {
                        }, filters));
                   if (configuration) {
                     configuration->SetConsumerData(&kProfileActivityKey,
-                        std::make_unique<ProfileActivity>(std::move(activity), settings));
+                        std::make_unique<ProfileActivity>(std::move(activity)));
+                    configuration->SetNavigationAdmission(base::BindRepeating(
+                        [](CefRefPtr<SettingsOwner> settings) { return settings->navigation_open(); },
+                        settings));
                     sr::SetRecordStores(*configuration, settings->stores());
                     sr::SetRecordCookieStore(*configuration, settings->cookies());
                   }
@@ -1238,8 +1239,7 @@ scoped_refptr<sr::SitePrefStore> alloy::GetProfilePrefStore(CefRefPtr<AlloyProfi
 }
 
 bool alloy::ProfileNavigationAllowed(const sr::NativeProfileConfiguration& configuration) {
-  const auto* activity = static_cast<const ProfileActivity*>(configuration.GetConsumerData(&kProfileActivityKey));
-  return !activity || activity->settings->navigation_open();
+  return configuration.navigation_open();
 }
 bool alloy::ProfileNavigationAllowed(content::BrowserContext& context) {
   const auto* configuration = sr::NativeProfileConfiguration::Get(context);

@@ -228,8 +228,10 @@ memory and encrypted contexts. Send Chrome DevTools Protocol commands with
 - Closing the view, locking the profile or deleting the site's record ends the
   session. `OnDevToolsAgentDetached` is then the observer's last callback, and
   unanswered commands get no reply.
-- With `Network.enable`, request and response bodies go to the app. Alloy
-  writes none of them to disk; the app owns what it received.
+- `Network.enable` starts the network events. Bodies come on request, by the
+  event's `requestId`: `Network.getRequestPostData` and
+  `Network.getResponseBody`. Alloy writes none of this to disk; the app owns
+  what it received.
 
 For guest views use [guest DevTools](guest-devtools.md) instead.
 

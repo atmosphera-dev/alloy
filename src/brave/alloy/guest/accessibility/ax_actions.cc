@@ -44,6 +44,11 @@ std::optional<ui::AXActionData> ParseAction(const base::DictValue& details) {
     if (!value || !base::IsStringUTF8(*value)) return std::nullopt;
     action.action = ax::mojom::Action::kSetValue;
     action.value = *value;
+  } else if (*kind == "scroll-visible") {
+    // AXActionData starts with the alignment "none", which Blink reads as "do not scroll".
+    action.horizontal_scroll_alignment = action.vertical_scroll_alignment =
+        ax::mojom::ScrollAlignment::kScrollAlignmentClosestEdge;
+    action.scroll_behavior = ax::mojom::ScrollBehavior::kDoNotScrollIfVisible;
   } else if (*kind == "selection") {
     auto anchor = details.FindInt("anchor");
     auto focus = details.FindInt("focus");

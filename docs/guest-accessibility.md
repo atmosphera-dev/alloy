@@ -93,6 +93,9 @@ used. Chromium's owning RenderFrameHost performs the action after native
 membership, live-frame and current-node checks. Retired trees, other views and
 replacement documents cannot be reached through an old node identity.
 
+`scroll-visible` brings the element to the closest edge of every scrolling area
+around it. An element that is visible already does not move.
+
 The return value is the session's shared per-view interaction ID, or zero when
 unqueued. Start the view's stream handler to receive its existing OnInteraction
 feed. AX actions have kind `ax`, original source/capture time, actual session

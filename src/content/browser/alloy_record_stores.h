@@ -10,6 +10,9 @@
 #include "content/common/content_export.h"
 #include "url/origin.h"
 
+#include "mojo/public/cpp/bindings/pending_remote.h"
+#include "services/network/public/mojom/alloy_cookie_store.mojom-forward.h"
+
 namespace blink {
 class StorageKey;
 }
@@ -23,6 +26,12 @@ class StoragePartitionImpl;
 // the default one, and a profile that no longer admits native services.
 CONTENT_EXPORT scoped_refptr<alloy::site_records::RecordStores>
 GetAlloyRecordStores(StoragePartitionImpl& partition);
+
+// The persistent store for the cookie jar of this partition's own network
+// context, under the same conditions. Invalid means that cookies stay in memory.
+// The contexts of embedded state never ask.
+CONTENT_EXPORT mojo::PendingRemote<network::mojom::AlloyCookieStore> BindAlloyCookieStore(
+    StoragePartitionImpl& partition);
 
 // The principal of the record that keeps this key's data, or nullopt when the
 // data must stay in memory. Only first-party keys are kept: embedded state has a

@@ -8,6 +8,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -45,10 +46,13 @@ class RecordShard final : public base::RefCountedThreadSafe<RecordShard> {
   RecordFileSystem& files() const { return *files_; }
   // Selects this record's encrypted files for a native SQLite database.
   sql::DatabaseOptions Options(sql::DatabaseOptions options = {}) const;
+  // The first failure of this record's files, which SQLite only knows as an I/O
+  // error. It tells a lock or a deletion from damage.
   FileStatus last_status() const { return vfs_->last_status(); }
+  // Leaves each write-ahead log as it is from now on, for a quick close.
   void StopCheckpoints() const { vfs_->StopCheckpoints(); }
   // Damage and I/O faults close the profile. Expected refusals after a lock or a
-  // deletion are ignored.
+  // deletion are ignored, and so is a full disk.
   void ReportError(FileStatus status) const;
 
  private:
@@ -66,6 +70,21 @@ class RecordShard final : public base::RefCountedThreadSafe<RecordShard> {
   const std::shared_ptr<RecordFileSystem> files_;
   const RecordCapability capability_;
   std::unique_ptr<RecordSqliteVfs> vfs_;
+};
+
+// Held while another process can still send changes for any site. A lock lets the
+// pipe run dry before it closes the stores, so changes that were on their way are
+// saved. May be released on any sequence.
+class RecordSource final {
+ public:
+  RecordSource(const RecordSource&) = delete;
+  RecordSource& operator=(const RecordSource&) = delete;
+  ~RecordSource();
+
+ private:
+  friend class RecordStores;
+  explicit RecordSource(scoped_refptr<RecordStores> owner);
+  const scoped_refptr<RecordStores> owner_;
 };
 
 // Every native store kept in the records of one unlocked profile generation.
@@ -87,8 +106,25 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   // lease. `close` asks the native owner to close and release the shard. Refused
   // with kDenied (locked, closing or no record principal), kBusy (the site or all
   // sites are being deleted) or kNotFound (kExisting without a record).
+  // While all stores close, only an Open for a live `source` is still admitted.
   void Open(const GURL& url, const url::Origin& origin, StorePurpose purpose,
-            Admission admission, base::OnceClosure close, Opened opened);
+            Admission admission, base::OnceClosure close, Opened opened,
+            const RecordSource* source = nullptr);
+
+  // Null once all stores are closing.
+  std::unique_ptr<RecordSource> AddSource();
+
+  // Blocking. Whether the site has this file, without opening a store or
+  // creating a record. kNotFound also means that there is no record.
+  FileStatus HasFile(const GURL& url, const url::Origin& origin, StorePurpose purpose,
+                     std::string_view name);
+  // Blocking. The domains of all records that have this file.
+  FileStatus DomainsWithFile(StorePurpose purpose, std::string_view name,
+                             std::vector<std::string>* domains);
+  // Blocking. Makes every finished write of every store durable in one step. A
+  // store that uses it needs no sync of its own: what is published is always the
+  // content of all files at one moment.
+  void Publish();
 
   // After the record's key is gone. Asks this site's stores to close, refuses
   // every Open of this site until they have, and runs `done` with true once none
@@ -96,14 +132,14 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   // up: a lock never waits for a deletion that cannot finish.
   void Retire(const GURL& url, const url::Origin& origin, base::OnceCallback<void(bool)> done);
 
-  // Lock and quit: refuses every further Open and asks all stores to close.
+  // Lock and quit: refuses further opens and asks all stores to close.
   // `done` gets true when none is left, or false after `limit`. Then everything
   // else that waits for a store ends with false as well, and so does every later
   // Retire of a site in use. The caller revokes the keys, so a store that is still
   // open can only fail.
   void CloseAll(base::TimeDelta limit, base::OnceCallback<void(bool)> done);
 
-  // Runs `done` when no store is open or being opened, at the latest after
+  // Runs `done` when no store is open or being opened and no source is left, at the latest after
   // `limit`. Without open stores it runs before this returns. Holding the last
   // profile reference in `done` keeps the keys until released stores have saved.
   void WhenUnused(base::TimeDelta limit, base::OnceClosure done);
@@ -120,6 +156,7 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
  private:
   friend class base::RefCountedThreadSafe<RecordStores>;
   friend class RecordShard;
+  friend class RecordSource;
   using Key = std::pair<std::string, StorePurpose>;
   struct Request;
   struct Lease;
@@ -130,13 +167,19 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   FileStatus OpenRecord(const Request& request, std::shared_ptr<RecordFileSystem>* files,
                         RecordCapability* capability, std::unique_ptr<RecordSqliteVfs>* vfs);
   void Released(uint64_t lease);
+  void SourceEnded();
   void Expire(uint64_t waiter);
   void GiveUp(uint64_t waiter);
   // Frees the key, starts the next Open for it and returns finished waiters.
   std::vector<base::OnceClosure> Finish(const Key& key) EXCLUSIVE_LOCKS_REQUIRED(lock_);
-  // Removes waiting opens of `domain`, or all of them, and returns their refusals.
+  std::vector<base::OnceClosure> FinishWaiters() EXCLUSIVE_LOCKS_REQUIRED(lock_);
+  // Removes waiting opens of `domain`, or all without a source, and returns their
+  // refusals.
   std::vector<base::OnceClosure> Refuse(const std::string& domain, FileStatus status)
       EXCLUSIVE_LOCKS_REQUIRED(lock_);
+  // Closes the profile when `status` is damage or an I/O fault. Absence, refusals
+  // and a full disk are answers.
+  FileStatus Report(FileStatus status) const;
   bool InUse(const std::string& domain) const EXCLUSIVE_LOCKS_REQUIRED(lock_);
   bool Retiring(const std::string& domain) const EXCLUSIVE_LOCKS_REQUIRED(lock_);
   // The next two return work for the caller to run after it released the lock.
@@ -157,6 +200,7 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   // The limit of CloseAll is over.
   bool gave_up_ GUARDED_BY(lock_) = false;
   uint64_t next_id_ GUARDED_BY(lock_) = 0;
+  size_t sources_ GUARDED_BY(lock_) = 0;
   // Keys that are open or being opened.
   std::set<Key> active_ GUARDED_BY(lock_);
   std::map<uint64_t, Lease> leases_ GUARDED_BY(lock_);

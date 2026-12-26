@@ -98,6 +98,13 @@ FileStatus LogicalPath(const char* path, std::string* out) {
 // SQLite names the journal that can undo changes to a database after it.
 constexpr std::string_view kJournalSuffix = "-journal";
 
+// SQLite takes any beginning of a mode's name for that mode.
+bool KeepsNoJournal(const char* mode) {
+  const int length = static_cast<int>(std::string_view(mode).size());
+  return length && (sqlite3_strnicmp(mode, "memory", length) == 0 ||
+                    sqlite3_strnicmp(mode, "off", length) == 0);
+}
+
 int Error(FileStatus status, int io_error = SQLITE_IOERR) {
   switch (status) {
     case FileStatus::kOk: return SQLITE_OK;
@@ -156,11 +163,9 @@ struct RecordSqliteVfs::Impl {
   }
 
   // The journal has |bytes| that SQLite may have to write back.
-  static FileStatus HoldJournal(File& file, uint64_t bytes) {
-    if (bytes == file.journal_bytes) return FileStatus::kOk;
-    const auto status = file.data->HoldRoom(bytes);
-    if (status == FileStatus::kOk) file.journal_bytes = bytes;
-    return status;
+  static void HoldJournal(File& file, uint64_t bytes) {
+    file.data->HoldRoom(bytes);
+    file.journal_bytes = bytes;
   }
 
   // A rollback journal needs its own room and the room to write its pages back.
@@ -170,12 +175,12 @@ struct RecordSqliteVfs::Impl {
     // transaction or its undoing, and adds nothing.
     if (offset == 0 && std::ranges::all_of(bytes, [](uint8_t b) { return b == 0; })) {
       const auto status = file.data->Write(offset, bytes, RecordRoom::kHeld);
-      return status == FileStatus::kOk ? HoldJournal(file, 0) : status;
+      if (status == FileStatus::kOk) HoldJournal(file, 0);
+      return status;
     }
     const auto before = file.journal_bytes;
-    auto status = HoldJournal(file, std::max<uint64_t>(before, offset + bytes.size()));
-    if (status != FileStatus::kOk) return status;
-    status = file.data->Write(offset, bytes);
+    HoldJournal(file, std::max<uint64_t>(before, offset + bytes.size()));
+    const auto status = file.data->Write(offset, bytes);
     if (status != FileStatus::kOk) HoldJournal(file, before);
     return status;
   }
@@ -243,10 +248,10 @@ struct RecordSqliteVfs::Impl {
     auto& file = As(f);
     if (file.readonly) return SQLITE_READONLY;
     if (size < 0) return SQLITE_IOERR_TRUNCATE;
-    auto status = file.data->SetLength(size);
+    const auto status = file.data->SetLength(size);
     if (status == FileStatus::kOk && file.journal) {
       file.owner->TakeJournalRead(file.database);
-      status = HoldJournal(file, std::min<uint64_t>(file.journal_bytes, size));
+      HoldJournal(file, std::min<uint64_t>(file.journal_bytes, size));
     }
     return file.owner->Result(status, SQLITE_IOERR_TRUNCATE);
   }
@@ -321,7 +326,7 @@ struct RecordSqliteVfs::Impl {
         // Name and value follow the slot for an answer.
         auto pragma = UNSAFE_BUFFERS(base::span(static_cast<char**>(arg), 3u));
         if (sqlite3_stricmp(pragma[1], "journal_mode") != 0 || !pragma[2] ||
-            (sqlite3_stricmp(pragma[2], "memory") != 0 && sqlite3_stricmp(pragma[2], "off") != 0)) {
+            !KeepsNoJournal(pragma[2])) {
           return SQLITE_NOTFOUND;
         }
         // Nothing in the record could undo a transaction that is cut short.

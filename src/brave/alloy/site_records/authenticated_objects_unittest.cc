@@ -300,5 +300,21 @@ TEST(SecretKeyTest, WrappingBindsIdentityAndDoesNotExposeTheRecordKey) {
             UnwrapKey(wrapper, envelope, identity, &unwrapped));
 }
 
+TEST(RecordPagePaddingTest, EveryByteCounts) {
+  ObjectPage page{};
+  auto bytes = base::span(page);
+  EXPECT_TRUE(IsZero(page));
+  EXPECT_TRUE(IsZero(base::span<const uint8_t>()));
+  for (size_t i = 0; i < page.size(); ++i) {
+    bytes[i] = 1;
+    EXPECT_FALSE(IsZero(page));
+    EXPECT_FALSE(IsZero(bytes.subspan(i)));
+    EXPECT_FALSE(IsZero(bytes.first(i + 1)));
+    EXPECT_TRUE(IsZero(bytes.first(i)));
+    EXPECT_TRUE(IsZero(bytes.subspan(i + 1)));
+    bytes[i] = 0;
+  }
+}
+
 }  // namespace
 }  // namespace alloy::site_records

@@ -85,7 +85,11 @@ new seals always obtain new OS randomness.
 ## Publication, handles and errors
 
 The coordinator serializes admission, mutations, namespace changes, commit and
-revocation. All handles to one file ID share a logical revision. Partial writes
+revocation. Its barrier admits callers in the order they came. Only a lock and
+the retirement of a deleted record go to the front of the line. A `Sync` that
+waited while another publication covered its changes returns that result and
+does not publish again; an error of that publication is an error for everyone
+who waited. A lock and a deletion always publish. All handles to one file ID share a logical revision. Partial writes
 authenticate old mapped chunks even on a full overwrite, then write fresh COW
 extents/maps. A failed multi-chunk mutation leaves the prior in-process logical
 root intact. Sparse absence is an authenticated map decision; a missing
@@ -100,11 +104,13 @@ before the next publication. Reads find waiting objects first. Deletion, lock
 and any failed publication drop them.
 
 Creating, renaming and removing names, and replacing settings, write their
-objects before they change live state. If the disk refuses one, the operation
-fails, nothing has changed and the profile stays open.
+objects before they change live state. If the disk refuses one of those, the
+operation fails, nothing has changed and the profile stays open. A failure of
+the publication that follows closes the profile, like that of any other.
 
-`Sync` writes what still waits, fsyncs each object, then their directory. It
-publishes the new file/
+`Sync` writes what still waits, fsyncs each object, then their directories. Each
+of these steps is finished for all changed records before the next one starts,
+so that many changed sites share the filesystem's own commits. It publishes the new file/
 namespace/record roots in the encrypted catalogue, fsyncs a fresh opaque root
 sibling, atomically renames it over `root`, then fsyncs the root directory.
 Only the catalogue-selected roots are authoritative. Completed non-fsync writes

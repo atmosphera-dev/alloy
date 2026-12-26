@@ -315,10 +315,8 @@ FileStatus EncryptedFileContents::ReadChunk(uint64_t index,
                             page);
   if (status == FileStatus::kOk && root_.length % kRecordChunkSize != 0 &&
       index == root_.length / kRecordChunkSize &&
-      !std::ranges::all_of(
-          base::span(*page).subspan(
-              static_cast<size_t>(root_.length % kRecordChunkSize)),
-          [](uint8_t byte) { return byte == 0; })) {
+      !IsZero(base::span(*page).subspan(
+          static_cast<size_t>(root_.length % kRecordChunkSize)))) {
     status = FileStatus::kIntegrity;
   }
   return Remember(status);

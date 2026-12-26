@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/site_records/site_pref_store.h"
+#include "brave/alloy/site_records/record_cookie_store.h"
 #include "brave/alloy/site_records/record_stores.h"
+#include "services/network/public/mojom/alloy_cookie_store.mojom.h"
 #include "brave/alloy/site_records/site_profile_configuration.h"
 #include "brave/alloy/site_records/site_record_decay.h"
 
@@ -143,13 +145,20 @@ TEST_F(RecordStoresAccessTest, OnlyTheDefaultPartitionOfAnEncryptedContextReache
     return content::GetAlloyRecordStores(*static_cast<content::StoragePartitionImpl*>(
         partition ? partition : context->GetDefaultStoragePartition()));
   };
+  const auto keeps_cookies = [](content::BrowserContext* context, content::StoragePartition* partition) {
+    return content::BindAlloyCookieStore(*static_cast<content::StoragePartitionImpl*>(
+        partition ? partition : context->GetDefaultStoragePartition())).is_valid();
+  };
   // The harness profile is an ordinary context without an Alloy profile.
   EXPECT_FALSE(stores_of(profile(), nullptr));
+  EXPECT_FALSE(keeps_cookies(profile(), nullptr));
   TestingProfile memory, stateless, encrypted;
   RequestContextPolicy::AttachMemory(memory);
   RequestContextPolicy::AttachStateless(stateless, NetworkState::kKeep);
   EXPECT_FALSE(stores_of(&memory, nullptr));
   EXPECT_FALSE(stores_of(&stateless, nullptr));
+  EXPECT_FALSE(keeps_cookies(&memory, nullptr));
+  EXPECT_FALSE(keeps_cookies(&stateless, nullptr));
 
   base::ScopedTempDir temp; ASSERT_TRUE(temp.CreateUniqueTempDir());
   ObjectId key{}; key.fill(0x35);
@@ -161,14 +170,19 @@ TEST_F(RecordStoresAccessTest, OnlyTheDefaultPartitionOfAnEncryptedContextReache
       prefs->CreateNativeView(), prefs, {});
   auto stores = base::MakeRefCounted<RecordStores>(files, base::BindRepeating([](FileStatus) {}));
   SetRecordStores(*configuration, stores);
+  SetRecordCookieStore(*configuration, base::MakeRefCounted<RecordCookieStore>(stores));
   ASSERT_TRUE(configuration->BeginConstruction());
   configuration->SetTeardownHandler(base::DoNothing());
   configuration->Attach(encrypted); configuration->ConstructionFinished();
   EXPECT_EQ(stores, stores_of(&encrypted, nullptr));
-  EXPECT_FALSE(stores_of(&encrypted, encrypted.GetStoragePartition(
-      content::StoragePartitionConfig::Create(&encrypted, "guest", "part", false))));
+  EXPECT_TRUE(keeps_cookies(&encrypted, nullptr));
+  auto* guest = encrypted.GetStoragePartition(
+      content::StoragePartitionConfig::Create(&encrypted, "guest", "part", false));
+  EXPECT_FALSE(stores_of(&encrypted, guest));
+  EXPECT_FALSE(keeps_cookies(&encrypted, guest));
   ASSERT_EQ(FileStatus::kOk, files->Lock());
   EXPECT_FALSE(stores_of(&encrypted, nullptr));
+  EXPECT_FALSE(keeps_cookies(&encrypted, nullptr));
   configuration.reset(); task_environment()->RunUntilIdle();
 }
 TEST_F(RecordStoresAccessTest, OnlyFirstPartyKeysWithARecordAreKept) {

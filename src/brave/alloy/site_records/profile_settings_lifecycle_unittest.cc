@@ -4,8 +4,11 @@
 #include <functional>
 #include <atomic>
 
+#include <optional>
+
 #include "base/files/scoped_temp_dir.h"
 #include "base/test/bind.h"
+#include "base/test/run_until.h"
 #include "base/containers/span.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
@@ -641,9 +644,12 @@ class SiteStoreLifecycleTest : public ProfileSettingsLifecycleTest {
                                                RecordOpen::kOpenOrCreate, &file);
     return status == FileStatus::kOk ? file->Write(0, base::as_byte_span(text)) : status;
   }
-  static uint64_t StoredLength(RecordShard& shard) {
+  // Nothing but a missing file counts as absent.
+  static std::optional<uint64_t> StoredLength(RecordShard& shard) {
     RecordFileInfo info;
-    shard.files().Stat(shard.capability(), shard.purpose(), "value", &info);
+    const auto status = shard.files().Stat(shard.capability(), shard.purpose(), "value", &info);
+    if (status == FileStatus::kNotFound) return std::nullopt;
+    EXPECT_EQ(FileStatus::kOk, status);
     return info.length;
   }
   std::unique_ptr<NativeProfileConfiguration> input_;
@@ -708,6 +714,68 @@ TEST_F(SiteStoreLifecycleTest, DroppedProfileStaysUnlockedUntilItsStoresHaveSave
   EXPECT_EQ(26u, StoredLength(*OpenStore(a_)));
 }
 
+// A site's store never lets go, and its deletion still waits for it when the
+// profile has to close.
+enum class Removal { kOne, kAll, kDecay };
+class StuckDeletionTest : public SiteStoreLifecycleTest,
+                          public testing::WithParamInterface<std::tuple<Removal, bool>> {};
+TEST_P(StuckDeletionTest, EndsWithTheLimitOfTheLock) {
+  const auto [removal, quit] = GetParam();
+  shard_ = OpenStore(a_);
+  ASSERT_EQ(FileStatus::kOk, Write(*shard_, "deleted"));
+  prefs_->SetString(kNativeSetting, "saved before the lock");
+  std::vector<alloy_site_settings_result_t> replies;
+  CefRefPtr<AlloyRecordDeletionCallback> reply =
+      new DeletionReply([&](alloy_site_settings_result_t result) { replies.push_back(result); });
+  if (removal == Removal::kOne) {
+    ASSERT_TRUE(profile_->DeleteSiteRecord(a_.spec(), reply));
+  } else if (removal == Removal::kAll) {
+    ASSERT_TRUE(alloy::DeleteAllSiteRecordsForTesting(profile_, reply));
+  } else {
+    std::thread policy([&] { EXPECT_TRUE(profile_->SetDecaySettings(1, ALLOY_DECAY_SINCE_LAST_VISIT)); });
+    policy.join();
+  }
+  ASSERT_TRUE(base::test::RunUntil([&] { return !shard_->capability().active(); }));
+  tasks_.RunUntilIdle();
+  EXPECT_TRUE(replies.empty());
+  input_.reset();
+
+  // Both end in the completion of the lock, which also calls OnLocked. That
+  // handler needs a running CEF, so here only its neighbour is observed.
+  base::test::TestFuture<alloy_site_settings_result_t> locked;
+  if (quit) {
+    alloy::LockProfilesForBrowserClose();
+  } else {
+    ASSERT_TRUE(profile_->LockAsync(new LockReply([&](alloy_site_settings_result_t result) {
+      locked.SetValue(result);
+    })));
+    EXPECT_EQ(ALLOY_SETTINGS_IO, locked.Get());
+  }
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(ALLOY_PROFILE_LOCKED, profile_->GetState());
+  EXPECT_TRUE(shard_->files().KeysClearedForTesting());
+  EXPECT_EQ(FileStatus::kDenied, Write(*shard_, "late"));
+  if (removal != Removal::kDecay)
+    EXPECT_EQ(std::vector<alloy_site_settings_result_t>{ALLOY_SETTINGS_CANCELLED}, replies);
+
+  shard_ = nullptr;
+  stores_ = nullptr;
+  prefs_.reset();
+  store_.reset();
+  bool unlocked = false;
+  std::thread unlock([&] { unlocked = profile_->UnlockWithPassword("lifecycle-password"); });
+  unlock.join();
+  ASSERT_TRUE(unlocked);
+  OpenProjection();
+  EXPECT_EQ("saved before the lock", prefs_->GetString(kNativeSetting));
+  PrepareFilterInput(profile_, tasks_, &input_);
+  ASSERT_TRUE(input_);
+  stores_ = GetRecordStores(*input_);
+  EXPECT_EQ(std::nullopt, StoredLength(*OpenStore(a_)));
+}
+INSTANTIATE_TEST_SUITE_P(All, StuckDeletionTest,
+    testing::Combine(testing::Values(Removal::kOne, Removal::kAll, Removal::kDecay), testing::Bool()));
+
 TEST_F(SiteStoreLifecycleTest, DeletionIsAcknowledgedAfterTheSiteStoresAreClosed) {
   shard_ = OpenStore(a_);
   auto other = OpenStore(b_);
@@ -724,7 +792,7 @@ TEST_F(SiteStoreLifecycleTest, DeletionIsAcknowledgedAfterTheSiteStoresAreClosed
   shard_ = nullptr;
   tasks_.RunUntilIdle();
   EXPECT_TRUE(deleted);
-  EXPECT_EQ(0u, StoredLength(*OpenStore(a_)));
+  EXPECT_EQ(std::nullopt, StoredLength(*OpenStore(a_)));
   EXPECT_EQ(10u, StoredLength(*other));
 }
 }  // namespace

@@ -12,6 +12,7 @@
 #include "base/functional/callback_helpers.h"
 #include "base/run_loop.h"
 #include "base/synchronization/waitable_event.h"
+#include "base/task/single_thread_task_runner.h"
 #include "base/task/thread_pool.h"
 #include "base/test/bind.h"
 #include "base/test/task_environment.h"
@@ -60,6 +61,30 @@ class NativeStore {
   sql::Database db_;
 };
 
+// Runs `step` once, before it accepts the next task. A test can so step in at the
+// moment at which a store is told to close.
+class SteppingRunner final : public base::SingleThreadTaskRunner {
+ public:
+  explicit SteppingRunner(scoped_refptr<base::SingleThreadTaskRunner> runner)
+      : runner_(std::move(runner)) {}
+  void StepIn(base::OnceClosure step) { step_ = std::move(step); }
+  bool PostDelayedTask(const base::Location& from, base::OnceClosure task,
+                       base::TimeDelta delay) override {
+    if (step_) std::move(step_).Run();
+    return runner_->PostDelayedTask(from, std::move(task), delay);
+  }
+  bool PostNonNestableDelayedTask(const base::Location& from, base::OnceClosure task,
+                                  base::TimeDelta delay) override {
+    return PostDelayedTask(from, std::move(task), delay);
+  }
+  bool RunsTasksInCurrentSequence() const override { return runner_->RunsTasksInCurrentSequence(); }
+
+ private:
+  ~SteppingRunner() override = default;
+  const scoped_refptr<base::SingleThreadTaskRunner> runner_;
+  base::OnceClosure step_;
+};
+
 class RecordStoresTest : public testing::Test {
  protected:
   void SetUp() override {
@@ -91,6 +116,18 @@ class RecordStoresTest : public testing::Test {
     Open(url, result, base::DoNothing(), purpose);
     EXPECT_EQ(FileStatus::kOk, result.Get<0>());
     return std::get<1>(result.Take());
+  }
+  // Opens a store whose close request goes through the returned runner.
+  scoped_refptr<SteppingRunner> OpenStepping(const GURL& url, scoped_refptr<RecordShard>* shard) {
+    auto runner = base::MakeRefCounted<SteppingRunner>(base::SingleThreadTaskRunner::GetCurrentDefault());
+    Result result;
+    {
+      base::SingleThreadTaskRunner::CurrentHandleOverrideForTesting stepping(runner);
+      Open(url, result);
+    }
+    EXPECT_EQ(FileStatus::kOk, result.Get<0>());
+    *shard = std::get<1>(result.Take());
+    return runner;
   }
   bool HasRecord(const GURL& url) {
     RecordInfo record;
@@ -174,17 +211,21 @@ TEST_F(RecordStoresTest, DeletedSiteClosesItsStoresAndStartsEmptyLater) {
   auto other = OpenNow(b_);
   Open(a_, waiting);
   const auto ticket = RetireKey(a_);
-  stores_->Retire(a_, url::Origin::Create(a_), base::BindLambdaForTesting([&] { retired = true; }));
+  stores_->Retire(a_, url::Origin::Create(a_), base::BindLambdaForTesting([&](bool closed) { retired = closed; }));
   EXPECT_EQ(FileStatus::kBusy, waiting.Get<0>());
   tasks_.RunUntilIdle();
   EXPECT_TRUE(closed);
   EXPECT_FALSE(retired);
   EXPECT_FALSE(store->Put("late"));
-  // Until the deletion ends, no new record of this site can appear.
-  Result during;
+  // Until the deletion ends, no new record of this site can appear. That is known
+  // at once, while the old store still has the site open.
+  Result during, elsewhere;
   Open(a_, during);
-  store.reset();
   EXPECT_EQ(FileStatus::kBusy, during.Get<0>());
+  Open(GURL("https://gamma.test/"), elsewhere);
+  EXPECT_EQ(FileStatus::kOk, elsewhere.Get<0>());
+  EXPECT_FALSE(retired);
+  store.reset();
   tasks_.RunUntilIdle();
   EXPECT_TRUE(retired);
   EXPECT_FALSE(HasRecord(a_));
@@ -195,6 +236,44 @@ TEST_F(RecordStoresTest, DeletedSiteClosesItsStoresAndStartsEmptyLater) {
   ASSERT_TRUE(fresh.Put("new"));
   EXPECT_EQ(std::vector<std::string>{"new"}, fresh.Values());
   EXPECT_TRUE(errors_.empty());
+}
+
+// The second store found its record just before the key was destroyed, and becomes
+// open while the retirement tells the first one to close.
+TEST_F(RecordStoresTest, OpenThatCrossesARetirementIsAskedToCloseToo) {
+  scoped_refptr<RecordShard> first;
+  auto runner = OpenStepping(a_, &first);
+  bool closed = false, retired = false;
+  Result crossing;
+  Open(a_, crossing, base::BindLambdaForTesting([&] { closed = true; }), StorePurpose::kDomStorage);
+  runner->StepIn(base::BindLambdaForTesting([&] {
+    EXPECT_EQ(FileStatus::kOk, crossing.Get<0>());
+  }));
+  stores_->Retire(a_, url::Origin::Create(a_), base::BindLambdaForTesting([&](bool closed) { retired = closed; }));
+  ASSERT_TRUE(crossing.IsReady());
+  tasks_.RunUntilIdle();
+  EXPECT_TRUE(closed);
+  first = nullptr;
+  tasks_.RunUntilIdle();
+  EXPECT_FALSE(retired);
+  std::ignore = crossing.Take();
+  tasks_.RunUntilIdle();
+  EXPECT_TRUE(retired);
+}
+
+TEST_F(RecordStoresTest, OpenThatCrossesTheCloseOfAnotherStoreIsRefused) {
+  scoped_refptr<RecordShard> first;
+  auto runner = OpenStepping(a_, &first);
+  Result crossing;
+  Open(b_, crossing);
+  runner->StepIn(base::BindLambdaForTesting([&] {
+    EXPECT_EQ(FileStatus::kDenied, crossing.Get<0>());
+  }));
+  base::test::TestFuture<bool> closed;
+  stores_->CloseAll(kLimit, closed.GetCallback());
+  ASSERT_TRUE(crossing.IsReady());
+  first = nullptr;
+  EXPECT_TRUE(closed.Get());
 }
 
 TEST_F(RecordStoresTest, DeleteAllFenceRefusesKnownAndNewSites) {
@@ -246,6 +325,27 @@ TEST_F(RecordStoresTest, CloseAllGivesUpAtTheLimitAndLockThenRefusesTheStore) {
   ASSERT_EQ(FileStatus::kOk, files_->Lock());
   EXPECT_TRUE(files_->KeysClearedForTesting());
   EXPECT_FALSE(stuck.Put("too late"));
+}
+
+TEST_F(RecordStoresTest, RetirementsEndWhenCloseAllGivesUp) {
+  auto stuck = OpenNow(a_), other = OpenNow(b_);
+  base::test::TestFuture<bool> before, closed, after, unused_site;
+  stores_->Retire(a_, url::Origin::Create(a_), before.GetCallback());
+  // Alone it waits as long as it takes.
+  tasks_.FastForwardBy(kLimit * 10);
+  EXPECT_FALSE(before.IsReady());
+  stores_->CloseAll(kLimit, closed.GetCallback());
+  tasks_.FastForwardBy(kLimit - base::Milliseconds(1));
+  EXPECT_FALSE(before.IsReady());
+  tasks_.FastForwardBy(base::Milliseconds(1));
+  EXPECT_FALSE(closed.Get());
+  EXPECT_FALSE(before.Get());
+  // The next site of a delete-all does not start to wait again.
+  stores_->Retire(b_, url::Origin::Create(b_), after.GetCallback());
+  EXPECT_FALSE(after.Get());
+  const GURL unused("https://gamma.test/");
+  stores_->Retire(unused, url::Origin::Create(unused), unused_site.GetCallback());
+  EXPECT_TRUE(unused_site.Get());
 }
 
 TEST_F(RecordStoresTest, OpenThatCrossesCloseAllIsRefused) {

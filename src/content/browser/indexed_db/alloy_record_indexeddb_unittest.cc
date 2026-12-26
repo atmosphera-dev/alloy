@@ -493,9 +493,9 @@ TEST_F(AlloyRecordIndexedDbTest, NothingComesBackAfterTheSiteWasDeleted) {
   mojo::Remote<blink::mojom::IDBFactory> late;
   EXPECT_EQ(blink::mojom::QuotaStatusCode::kOk, Delete(bucket));
   EXPECT_FALSE(Bind(bucket, late));
-  base::test::TestFuture<void> retired;
+  base::test::TestFuture<bool> retired;
   stores_->Retire(url, url::Origin::Create(url), retired.GetCallback());
-  EXPECT_TRUE(retired.Wait());
+  EXPECT_TRUE(retired.Get());
   sr::RecordDeletion result;
   ASSERT_EQ(sr::FileStatus::kOk, files_->FinishRecordDeletion(ticket, &result));
   EXPECT_FALSE(Bind(bucket, late));
@@ -517,9 +517,9 @@ TEST_F(AlloyRecordIndexedDbTest, RetirementClosesAConnectedPage) {
   ASSERT_EQ(sr::FileStatus::kOk, files_->ResolveRecord(url, url::Origin::Create(url), false, &record));
   sr::RecordDeletion result;
   ASSERT_EQ(sr::FileStatus::kOk, files_->DeleteRecord(record.id, [] {}, &result));
-  base::test::TestFuture<void> retired;
+  base::test::TestFuture<bool> retired;
   stores_->Retire(url, url::Origin::Create(url), retired.GetCallback());
-  EXPECT_TRUE(retired.Wait());
+  EXPECT_TRUE(retired.Get());
   task_environment_.RunUntilIdle();
   EXPECT_FALSE(connection.is_connected());
   EXPECT_TRUE(other_connection.is_connected());

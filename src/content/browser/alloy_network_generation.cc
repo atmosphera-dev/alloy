@@ -21,8 +21,10 @@
 #include "content/public/browser/document_user_data.h"
 #include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "mojo/public/cpp/bindings/remote.h"
+#include "mojo/public/cpp/bindings/self_owned_receiver.h"
 #include "services/network/public/mojom/cert_verifier_service_updater.mojom.h"
 #include "services/network/public/mojom/network_context.mojom.h"
+#include "services/network/public/mojom/url_loader.mojom.h"
 
 namespace content {
 
@@ -241,7 +243,41 @@ class AlloyDocumentNetworkData final
   DOCUMENT_USER_DATA_KEY_DECL();
 };
 DOCUMENT_USER_DATA_KEY_IMPL(AlloyDocumentNetworkData);
+
+// Stands between a request's owner and its loader, and owns the network.
+class NetworkOwningLoader final : public network::mojom::URLLoader {
+ public:
+  NetworkOwningLoader(scoped_refptr<AlloyNetworkGeneration> generation,
+                      mojo::PendingRemote<network::mojom::URLLoader> loader)
+      : generation_(std::move(generation)), loader_(std::move(loader)) {}
+  ~NetworkOwningLoader() override { generation_->Shutdown(); }
+  void FollowRedirect(
+      network::HttpRequestHeadersUpdateParams headers_update_params,
+      const std::optional<GURL>& new_url) override {
+    loader_->FollowRedirect(std::move(headers_update_params), new_url);
+  }
+  void SetPriority(net::RequestPriority priority,
+                   int32_t intra_priority_value) override {
+    loader_->SetPriority(priority, intra_priority_value);
+  }
+
+ private:
+  const scoped_refptr<AlloyNetworkGeneration> generation_;
+  mojo::Remote<network::mojom::URLLoader> loader_;
+};
 }  // namespace
+
+void KeepAlloyNetworkGenerationForLoader(
+    scoped_refptr<AlloyNetworkGeneration> generation,
+    mojo::PendingRemote<network::mojom::URLLoader>& loader) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  CHECK(generation);
+  auto owned = std::exchange(loader, {});
+  mojo::MakeSelfOwnedReceiver(
+      std::make_unique<NetworkOwningLoader>(std::move(generation),
+                                            std::move(owned)),
+      loader.InitWithNewPipeAndPassReceiver());
+}
 
 void PrepareAlloyNetworkServiceRetirement(
     BrowserContext* context,

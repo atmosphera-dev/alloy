@@ -8,7 +8,20 @@
  
  #include <tuple>
  
-@@ -403,6 +404,11 @@
+@@ -386,10 +387,8 @@ void CefDownloadManagerDelegateImpl::OnDownloadCreated(DownloadManager* manager,
+     // associated WebContents and consequently no associated CEF browser. In
+     // that case DetermineDownloadTarget will be called before this method.
+     // TODO(cef): Figure out how to expose this via a client callback.
+-    const std::vector<GURL>& url_chain = item->GetUrlChain();
+-    if (!url_chain.empty()) {
+-      LOG(INFO) << "Rejected download of " << url_chain.back().spec();
+-    }
++    // The address stays out of the log.
++    LOG(INFO) << "Rejected a download without a browser";
+     item->Cancel(true);
+   }
+ }
+@@ -403,6 +402,11 @@ void CefDownloadManagerDelegateImpl::ManagerGoingDown(
  bool CefDownloadManagerDelegateImpl::DetermineDownloadTarget(
      DownloadItem* item,
      download::DownloadTargetCallback* callback) {

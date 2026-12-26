@@ -247,6 +247,10 @@ never a key, a file or a path.
   database was still being opened. The databases do not sync by themselves: a
   publication is the content of all files at one moment, so SQLite recovers as after
   a process end.
+- **Renewal.** A cookie that a site renews is the old or the new one after a kill, never
+  gone because it was renewed. The cookie jar replaces a cookie by a deletion and an
+  addition; the network process sends only what a task ends in, additions first, and an
+  addition replaces the row in the database in one step.
 - **"Session only" sites.** Their cookies are never written, so nothing is left
   after a crash or a kill either. When the setting is chosen for a site that has
   stored cookies, they are deleted from the record with the next save, about a

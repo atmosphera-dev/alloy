@@ -17,15 +17,25 @@
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/callback_helpers.h"
+#include "base/functional/function_ref.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/synchronization/waitable_event.h"
 #include "base/task/bind_post_task.h"
+#include "base/task/sequenced_task_runner.h"
+#include "base/task/thread_pool.h"
 #include "base/test/bind.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_future.h"
+#include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/bindings/remote.h"
+#include "net/cookies/alloy_cookie_changes.h"
 #include "net/cookies/canonical_cookie.h"
+#include "net/cookies/cookie_monster.h"
 #include "net/cookies/cookie_partition_key.h"
+#include "net/extras/sqlite/alloy_store_files.h"
+#include "net/extras/sqlite/sqlite_persistent_cookie_store.h"
+#include "net/log/net_log_with_source.h"
+#include "services/network/alloy_cookie_client.h"
 #include "services/network/public/mojom/alloy_cookie_store.mojom.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
@@ -66,6 +76,61 @@ std::map<std::string, std::string> Values(const Cookies& cookies) {
 }
 using Expected = std::map<std::string, std::string>;
 
+// The browser side of a pipe that only notes down what it is told.
+class Messages final : public network::mojom::AlloyCookieStore {
+ public:
+  explicit Messages(Cookies stored = {}) : stored_(std::move(stored)) {}
+  mojo::PendingRemote<network::mojom::AlloyCookieStore> Bind() { return receiver_.BindNewPipeAndPassRemote(); }
+  void Load(LoadCallback reply) override {
+    log.push_back("load");
+    std::move(reply).Run(std::exchange(stored_, {}));
+  }
+  void LoadForKey(const std::string& key, LoadForKeyCallback reply) override {
+    log.push_back("load " + key);
+    std::move(reply).Run({});
+  }
+  void Add(const net::CanonicalCookie& cookie) override { Note("add ", net::AlloyCookieOperation::kAdd, cookie); }
+  void UpdateAccessTime(const net::CanonicalCookie& cookie) override {
+    Note("access ", net::AlloyCookieOperation::kUpdateAccessTime, cookie);
+  }
+  void Delete(const net::CanonicalCookie& cookie) override {
+    Note("delete ", net::AlloyCookieOperation::kDelete, cookie);
+  }
+  void Flush(FlushCallback reply) override { log.push_back("flush"); std::move(reply).Run(); }
+
+  std::vector<std::string> log;
+  net::AlloyCookieChanges changes;
+
+ private:
+  void Note(const char* what, net::AlloyCookieOperation operation, const net::CanonicalCookie& cookie) {
+    log.push_back(what + cookie.Name() + "=" + cookie.Value());
+    changes.emplace_back(operation, cookie);
+  }
+  Cookies stored_;
+  mojo::Receiver<network::mojom::AlloyCookieStore> receiver_{this};
+};
+
+// The cookie jar of the network process.
+class CookieJar {
+ public:
+  explicit CookieJar(mojo::PendingRemote<network::mojom::AlloyCookieStore> store)
+      : jar_(base::MakeRefCounted<network::AlloyCookieClient>(std::move(store)), /*net_log=*/nullptr) {}
+  void Set(const GURL& url, const net::CanonicalCookie& cookie) {
+    base::test::TestFuture<net::CookieAccessResult> set;
+    jar_.SetCanonicalCookieAsync(std::make_unique<net::CanonicalCookie>(cookie), url,
+        net::CookieOptions::MakeAllInclusive(), set.GetCallback(), std::nullopt);
+    EXPECT_TRUE(set.Get().status.IsInclude());
+  }
+  Expected All() {
+    base::test::TestFuture<const Cookies&> all;
+    jar_.GetAllCookiesAsync(all.GetCallback());
+    return Values(all.Get());
+  }
+
+ private:
+  net::CookieMonster jar_;
+};
+
 class RecordCookieStoreTest : public testing::Test {
  protected:
   void SetUp() override {
@@ -104,7 +169,21 @@ class RecordCookieStoreTest : public testing::Test {
   }
   // What is on the disk at this moment, as after the end of the process.
   Expected LoadCopy() {
-    Expected result;
+    return ReadCopy([](mojo::PendingRemote<network::mojom::AlloyCookieStore> store) {
+      mojo::Remote<network::mojom::AlloyCookieStore> pipe(std::move(store));
+      Loaded loaded;
+      pipe->Load(loaded.GetCallback());
+      return Values(loaded.Get());
+    });
+  }
+  // The same, as the cookie jar of the next process has it.
+  Expected JarOfCopy() {
+    return ReadCopy([](mojo::PendingRemote<network::mojom::AlloyCookieStore> store) {
+      return CookieJar(std::move(store)).All();
+    });
+  }
+  Expected ReadCopy(
+      base::FunctionRef<Expected(mojo::PendingRemote<network::mojom::AlloyCookieStore>)> read) {
     const auto copy = temp_.GetPath().AppendASCII("copy" + std::to_string(++copies_));
     EXPECT_TRUE(base::CopyDirectory(path(), copy, true));
     std::shared_ptr<RecordFileSystem> files;
@@ -112,11 +191,7 @@ class RecordCookieStoreTest : public testing::Test {
     auto stores = base::MakeRefCounted<RecordStores>(files,
         base::BindRepeating([](FileStatus) { ADD_FAILURE() << "error in the copy"; }));
     auto cookies = base::MakeRefCounted<RecordCookieStore>(stores);
-    mojo::Remote<network::mojom::AlloyCookieStore> pipe(cookies->Bind());
-    Loaded loaded;
-    pipe->Load(loaded.GetCallback());
-    result = Values(loaded.Get());
-    pipe.reset();
+    const auto result = read(cookies->Bind());
     cookies = nullptr;
     tasks_.RunUntilIdle();
     EXPECT_EQ(FileStatus::kOk, files->Lock());
@@ -636,30 +711,63 @@ TEST_F(RecordCookieStoreTest, ARefusalAtAnyMomentLosesNoChangeAndNoProfile) {
   }
 }
 
-TEST(CookieChangesTest, OnlyTheLastStateOfACookieIsKept) {
-  using enum CookieOperation;
-  const GURL url("https://alpha.test/");
-  const auto one = Cookie(url, "one", "1"), other = Cookie(url, "other", "2");
-  CookieChanges changes;
-  const auto list = [&] {
-    std::string text;
-    for (const auto& [operation, cookie] : changes)
-      text += (operation == kAdd ? "+" : operation == kDelete ? "-" : "t") + cookie.Name() + cookie.Value() + " ";
-    return text;
-  };
-  for (int i = 0; i < 100; ++i) {
-    KeepLastState(changes, 0, kDelete, one);
-    KeepLastState(changes, 0, kAdd, Cookie(url, "one", base::NumberToString(i)));
-    KeepLastState(changes, 0, kUpdateAccessTime, one);
-    KeepLastState(changes, 0, kAdd, other);
+// A process can be killed after any message, and what is saved then is what stays.
+TEST_F(RecordCookieStoreTest, ARenewedCookieIsTheOldOrTheNewOneAfterEveryMessage) {
+  const GURL other_port("https://www.alpha.test:8443/");
+  auto stored = Cookie(a_, "login", "0");
+  pipe_->Add(stored);
+  Flush();
+  int renewals = 0;
+  // The row stays, then the port of the source changes, and then it changes back.
+  for (const GURL& url : {a_, other_port, other_port, a_}) {
+    SCOPED_TRACE(++renewals);
+    tasks_.FastForwardBy(base::Minutes(5));
+    const auto renewed = Cookie(url, "login", base::NumberToString(renewals));
+    const Expected before{{"www.alpha.test login", stored.Value()}},
+        after{{"www.alpha.test login", renewed.Value()}};
+    Messages messages({stored});
+    {
+      CookieJar jar(messages.Bind());
+      EXPECT_EQ(before, jar.All());
+      jar.Set(url, renewed);
+      EXPECT_EQ(after, jar.All());
+      tasks_.RunUntilIdle();
+    }
+    tasks_.RunUntilIdle();
+    ASSERT_FALSE(messages.changes.empty());
+    for (const auto& [operation, cookie] : messages.changes) {
+      switch (operation) {
+        case net::AlloyCookieOperation::kAdd: pipe_->Add(cookie); break;
+        case net::AlloyCookieOperation::kUpdateAccessTime: pipe_->UpdateAccessTime(cookie); break;
+        case net::AlloyCookieOperation::kDelete: pipe_->Delete(cookie); break;
+      }
+      Flush();
+      const auto left = JarOfCopy();
+      EXPECT_TRUE(left == before || left == after) << left.size() << " cookies";
+    }
+    EXPECT_EQ(after, LoadCopy());
+    stored = renewed;
   }
-  EXPECT_EQ("+one99 tone1 +other2 ", list());
-  KeepLastState(changes, 0, kDelete, one);
-  EXPECT_EQ("+other2 -one1 ", list());
-  // What a running save covers stays, and newer changes come after it.
-  KeepLastState(changes, 1, kDelete, other);
-  KeepLastState(changes, 1, kAdd, one);
-  EXPECT_EQ("+other2 -other2 +one1 ", list());
+  EXPECT_TRUE(errors_.empty());
+}
+
+TEST_F(RecordCookieStoreTest, AnAdditionReplacesTheStoredCookie) {
+  pipe_->Add(Cookie(a_, "name", "one"));
+  pipe_->Add(Cookie(a_, "name", "two"));
+  Flush();
+  EXPECT_EQ((Expected{{"www.alpha.test name", "two"}}), LoadCopy());
+  pipe_->Add(Cookie(a_, "name", "three"));
+  Flush();
+  EXPECT_EQ((Expected{{"www.alpha.test name", "three"}}), LoadCopy());
+  Reopen();
+  // While the database is still being opened.
+  auto shard = OpenShard(a_);
+  pipe_->Add(Cookie(a_, "name", "four"));
+  pipe_.FlushForTesting();
+  shard = nullptr;
+  Flush();
+  EXPECT_EQ((Expected{{"www.alpha.test name", "four"}}), LoadCopy());
+  EXPECT_TRUE(errors_.empty());
 }
 
 // A full disk does not even let the database open, or it is still being opened.
@@ -830,6 +938,161 @@ TEST_F(RecordCookieStoreTest, ADamagedObjectIsAnErrorAndNothingIsRewritten) {
   ASSERT_FALSE(errors_.empty());
   EXPECT_EQ(FileStatus::kIntegrity, errors_.front());
   EXPECT_EQ(before, DiskContent());
+}
+
+class AlloyCookieClientTest : public testing::Test {
+ protected:
+  using Log = std::vector<std::string>;
+  // What has been sent when everything that was started has ended.
+  Log Sent() {
+    tasks_.RunUntilIdle();
+    return std::exchange(messages_.log, {});
+  }
+  base::test::TaskEnvironment tasks_;
+  Messages messages_;
+  scoped_refptr<network::AlloyCookieClient> client_ =
+      base::MakeRefCounted<network::AlloyCookieClient>(messages_.Bind());
+  const GURL url_{"https://alpha.test/"}, other_port_{"https://alpha.test:8443/"};
+  const net::CanonicalCookie old_ = Cookie(url_, "login", "old"), new_ = Cookie(url_, "login", "new");
+};
+
+TEST_F(AlloyCookieClientTest, ARenewalIsOneAddition) {
+  client_->DeleteCookie(old_);
+  client_->AddCookie(new_);
+  EXPECT_EQ(Log{"add login=new"}, Sent());
+  // Each task by itself.
+  client_->DeleteCookie(new_);
+  EXPECT_EQ(Log{"delete login=new"}, Sent());
+  client_->AddCookie(old_);
+  EXPECT_EQ(Log{"add login=old"}, Sent());
+}
+
+TEST_F(AlloyCookieClientTest, ARenewalWithAnotherKeyAddsBeforeItDeletes) {
+  client_->DeleteCookie(old_);
+  client_->AddCookie(Cookie(other_port_, "login", "moved"));
+  EXPECT_EQ((Log{"add login=moved", "delete login=old"}), Sent());
+}
+
+TEST_F(AlloyCookieClientTest, TheLastStateOfATaskIsSent) {
+  client_->AddCookie(new_);
+  client_->DeleteCookie(new_);
+  EXPECT_EQ(Log{"delete login=new"}, Sent());
+  client_->DeleteCookie(Cookie(url_, "gone", "x"));
+  client_->UpdateCookieAccessTime(Cookie(url_, "read", "x"));
+  client_->DeleteCookie(old_);
+  client_->AddCookie(new_);
+  client_->UpdateCookieAccessTime(new_);
+  client_->UpdateCookieAccessTime(new_);
+  EXPECT_EQ((Log{"add login=new", "access read=x", "access login=new", "delete gone=x"}), Sent());
+}
+
+TEST_F(AlloyCookieClientTest, EveryOtherMessageComesAfterTheChangesBeforeIt) {
+  const auto renew = [&] {
+    client_->DeleteCookie(old_);
+    client_->AddCookie(new_);
+  };
+  renew();
+  client_->Flush(base::DoNothing());
+  client_->DeleteCookie(new_);
+  EXPECT_EQ((Log{"add login=new", "flush", "delete login=new"}), Sent());
+  renew();
+  client_->Load(base::DoNothing(), net::NetLogWithSource());
+  EXPECT_EQ((Log{"add login=new", "load"}), Sent());
+  renew();
+  client_->LoadCookiesForKey("alpha.test", base::DoNothing());
+  EXPECT_EQ((Log{"add login=new", "load alpha.test"}), Sent());
+  // The jar ends in the task of its last change.
+  renew();
+  client_ = nullptr;
+  EXPECT_EQ(Log{"add login=new"}, Sent());
+}
+
+// The native cookie database as a site record uses it, on plain files.
+class RecordCookieDatabaseTest : public testing::Test {
+ protected:
+  class PlainFiles final : public net::AlloyStoreFiles {
+   public:
+    sql::DatabaseOptions Options() const override { return sql::DatabaseOptions(); }
+    void OnFailure(int error) override { ADD_FAILURE() << error; }
+    void OnDiskFull() override { ADD_FAILURE(); }
+
+   private:
+    ~PlainFiles() override = default;
+  };
+  void SetUp() override {
+    ASSERT_TRUE(temp_.CreateUniqueTempDir());
+    Open();
+  }
+  void TearDown() override {
+    store_ = nullptr;
+    tasks_.RunUntilIdle();
+  }
+  // Changes are only written to a database that has been opened by a load.
+  Expected Open() {
+    store_ = base::MakeRefCounted<net::SQLitePersistentCookieStore>(
+        temp_.GetPath().AppendASCII("Cookies"), base::SequencedTaskRunner::GetCurrentDefault(),
+        database_runner_, /*restore_old_session_cookies=*/false, nullptr,
+        /*enable_exclusive_access=*/false, base::MakeRefCounted<PlainFiles>());
+    base::test::TestFuture<std::vector<std::unique_ptr<net::CanonicalCookie>>> loaded;
+    store_->Load(loaded.GetCallback(), net::NetLogWithSource());
+    Cookies cookies;
+    for (auto& cookie : loaded.Take()) cookies.push_back(*cookie);
+    return Values(cookies);
+  }
+  Expected Reopen() {
+    store_ = nullptr;
+    tasks_.RunUntilIdle();
+    return Open();
+  }
+  void Commit() {
+    base::test::TestFuture<void> committed;
+    store_->Flush(committed.GetCallback());
+    ASSERT_TRUE(committed.Wait());
+  }
+  net::CanonicalCookie Value(const char* value) { return Cookie(url_, "name", value); }
+
+  base::test::TaskEnvironment tasks_;
+  base::ScopedTempDir temp_;
+  const scoped_refptr<base::SequencedTaskRunner> database_runner_ =
+      base::ThreadPool::CreateSequencedTaskRunner({base::MayBlock()});
+  scoped_refptr<net::SQLitePersistentCookieStore> store_;
+  const GURL url_{"https://alpha.test/"};
+};
+
+TEST_F(RecordCookieDatabaseTest, AnAdditionReplacesTheRow) {
+  store_->AddCookie(Value("one"));
+  Commit();
+  store_->AddCookie(Value("two"));
+  EXPECT_EQ((Expected{{"alpha.test name", "two"}}), Reopen());
+  // Queued together, with other operations of the row before and after.
+  store_->UpdateCookieAccessTime(Value("two"));
+  store_->AddCookie(Value("three"));
+  store_->UpdateCookieAccessTime(Value("three"));
+  store_->AddCookie(Value("four"));
+  store_->UpdateCookieAccessTime(Value("four"));
+  EXPECT_EQ((Expected{{"alpha.test name", "four"}}), Reopen());
+  store_->DeleteCookie(Value("four"));
+  store_->AddCookie(Value("five"));
+  EXPECT_EQ((Expected{{"alpha.test name", "five"}}), Reopen());
+}
+
+TEST_F(RecordCookieDatabaseTest, ACommitBetweenQueuedOperationsKeepsACookie) {
+  store_->AddCookie(Value("one"));
+  Commit();
+  // The port of the source is part of the row: both are there until the deletion.
+  store_->AddCookie(Cookie(GURL("https://alpha.test:8443/"), "name", "moved"));
+  Commit();
+  store_->DeleteCookie(Value("one"));
+  Commit();
+  EXPECT_EQ((Expected{{"alpha.test name", "moved"}}), Reopen());
+  store_->AddCookie(Value("two"));
+  store_->DeleteCookie(Value("two"));
+  Commit();
+  store_->AddCookie(Value("three"));
+  Commit();
+  store_->AddCookie(Cookie(GURL("https://alpha.test:8443/"), "name", "four"));
+  store_->DeleteCookie(Value("three"));
+  EXPECT_EQ((Expected{{"alpha.test name", "four"}}), Reopen());
 }
 
 }  // namespace

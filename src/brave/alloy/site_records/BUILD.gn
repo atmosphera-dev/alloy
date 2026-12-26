@@ -429,6 +429,7 @@ test("alloy_site_records_unittests") {
     "record_cache_files_unittest.cc",
     "record_sqlite_vfs_unittest.cc",
     "record_cookie_store_unittest.cc",
+    "//net/cookies/alloy_cookie_changes_unittest.cc",
     "record_stores_unittest.cc",
     "test_main.cc",
   ]
@@ -482,6 +483,7 @@ test("alloy_site_records_unittests") {
     "//gin:gin_test",
     "//v8",
     "//sql:test_support",
+    "//net:extras",
     "//net:test_support",
     "//mojo/core/embedder",
     "//services/network:alloy_guard",

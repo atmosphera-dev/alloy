@@ -17,6 +17,9 @@ interface AlloyCookieStore {
   // of a running Load().
   LoadForKey(string key) => (array<CanonicalCookie> cookies);
 
+  // A browser process can end after any message, and what it has handled until then can
+  // be what stays. So an addition replaces the stored cookie with the same key, scheme
+  // and port, and nobody sends a deletion before it.
   Add(CanonicalCookie cookie);
   UpdateAccessTime(CanonicalCookie cookie);
   Delete(CanonicalCookie cookie);

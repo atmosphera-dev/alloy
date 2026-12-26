@@ -8,6 +8,7 @@
 
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
+#include "base/task/sequenced_task_runner.h"
 #include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "net/cookies/canonical_cookie.h"
 
@@ -15,7 +16,24 @@ namespace network {
 
 AlloyCookieClient::AlloyCookieClient(mojo::PendingRemote<mojom::AlloyCookieStore> store)
     : store_(std::move(store)) {}
-AlloyCookieClient::~AlloyCookieClient() = default;
+AlloyCookieClient::~AlloyCookieClient() { Send(); }
+
+void AlloyCookieClient::Change(Operation operation, const net::CanonicalCookie& cookie) {
+  changes_.emplace_back(operation, cookie);
+  if (changes_.size() == 1)
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(&AlloyCookieClient::Send, weak_factory_.GetWeakPtr()));
+}
+
+void AlloyCookieClient::Send() {
+  for (const auto& [operation, cookie] : net::AlloyCookieEndState(std::exchange(changes_, {}))) {
+    switch (operation) {
+      case Operation::kAdd: store_->Add(cookie); break;
+      case Operation::kUpdateAccessTime: store_->UpdateAccessTime(cookie); break;
+      case Operation::kDelete: store_->Delete(cookie); break;
+    }
+  }
+}
 
 bool AlloyCookieClient::Keeps(const SessionOnly& session_only, const net::CanonicalCookie& cookie) {
   // Natively only the attribute counts. A setting for https also covers a cookie
@@ -44,8 +62,8 @@ void AlloyCookieClient::Reconcile(SessionOnly before, const std::vector<net::Can
   for (const auto& cookie : jar) {
     if (!cookie.IsPersistent()) continue;
     const bool kept = Keeps(before, cookie), keeps = Keeps(session_only_, cookie);
-    if (kept && !keeps) store_->Delete(cookie);
-    if (!kept && keeps) store_->Add(cookie);
+    if (kept && !keeps) Change(Operation::kDelete, cookie);
+    if (!kept && keeps) Change(Operation::kAdd, cookie);
   }
 }
 
@@ -60,7 +78,7 @@ base::OnceCallback<void(const std::vector<net::CanonicalCookie>&)> AlloyCookieCl
     for (const auto& cookie : cookies) {
       if (Keeps(self->session_only_, cookie))
         owned.push_back(std::make_unique<net::CanonicalCookie>(cookie));
-      else self->store_->Delete(cookie);
+      else self->Change(Operation::kDelete, cookie);
     }
     std::move(loaded).Run(std::move(owned));
   }, base::Unretained(this), std::move(loaded));
@@ -69,23 +87,26 @@ base::OnceCallback<void(const std::vector<net::CanonicalCookie>&)> AlloyCookieCl
 // A load without an answer leaves the jar waiting, as it must: only the browser
 // can say that a site has no cookies.
 void AlloyCookieClient::Load(LoadedCallback loaded, const net::NetLogWithSource&) {
+  Send();
   store_->Load(Unpack(std::move(loaded)));
 }
 void AlloyCookieClient::LoadCookiesForKey(const std::string& key, LoadedCallback loaded) {
+  Send();
   store_->LoadForKey(key, Unpack(std::move(loaded)));
 }
 void AlloyCookieClient::AddCookie(const net::CanonicalCookie& cookie) {
-  if (Keeps(session_only_, cookie)) store_->Add(cookie);
+  if (Keeps(session_only_, cookie)) Change(Operation::kAdd, cookie);
 }
 void AlloyCookieClient::UpdateCookieAccessTime(const net::CanonicalCookie& cookie) {
-  if (Keeps(session_only_, cookie)) store_->UpdateAccessTime(cookie);
+  if (Keeps(session_only_, cookie)) Change(Operation::kUpdateAccessTime, cookie);
 }
 void AlloyCookieClient::DeleteCookie(const net::CanonicalCookie& cookie) {
-  store_->Delete(cookie);
+  Change(Operation::kDelete, cookie);
 }
 void AlloyCookieClient::SetForceKeepSessionState() {}
 void AlloyCookieClient::SetBeforeCommitCallback(base::RepeatingClosure) {}
 void AlloyCookieClient::Flush(base::OnceClosure done) {
+  Send();
   store_->Flush(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
       done ? std::move(done) : base::DoNothing()));
 }

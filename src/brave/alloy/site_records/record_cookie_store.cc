@@ -23,6 +23,7 @@
 #include "base/timer/timer.h"
 #include "brave/alloy/site_records/native_profile_configuration.h"
 #include "mojo/public/cpp/bindings/receiver.h"
+#include "net/cookies/alloy_cookie_changes.h"
 #include "net/cookies/canonical_cookie.h"
 #include "net/extras/sqlite/alloy_store_files.h"
 #include "net/extras/sqlite/sqlite_persistent_cookie_store.h"
@@ -99,18 +100,6 @@ std::string RecordDomainForCookie(const net::CanonicalCookie& cookie) {
   return domain;
 }
 
-void KeepLastState(CookieChanges& changes, size_t fixed, CookieOperation operation,
-                   const net::CanonicalCookie& cookie) {
-  const auto key = cookie.StrictlyUniqueKey();
-  const auto replaced = std::remove_if(changes.begin() + fixed, changes.end(),
-      [&](const auto& change) {
-        return (operation != CookieOperation::kUpdateAccessTime || change.first == operation) &&
-               change.second.StrictlyUniqueKey() == key;
-      });
-  changes.erase(replaced, changes.end());
-  changes.emplace_back(operation, cookie);
-}
-
 // Lives on one sequence that may block. The databases work on a second one, as
 // their native store requires.
 class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
@@ -168,8 +157,8 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
   }
 
  private:
-  using Operation = CookieOperation;
-  using Changes = CookieChanges;
+  using Operation = net::AlloyCookieOperation;
+  using Changes = net::AlloyCookieChanges;
   // Gets whether every change is saved.
   using Flushed = base::OnceCallback<void(bool)>;
   struct PendingFlush {
@@ -213,13 +202,13 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
       Apply(site, operation, cookie);
       return;
     }
-    KeepLastState(site.changes, 0, operation, cookie);
+    net::KeepLastAlloyCookieState(site.changes, 0, operation, cookie);
     if (!site.opening) Open(domain, site);
   }
 
   void Apply(Site& site, Operation operation, const net::CanonicalCookie& cookie) {
     Write(site, operation, cookie);
-    KeepLastState(site.unsaved, site.covered, operation, cookie);
+    net::KeepLastAlloyCookieState(site.unsaved, site.covered, operation, cookie);
     site.last_use = ++uses_;
     SaveSoon(site);
   }
@@ -235,13 +224,11 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
       case Operation::kDelete: site.store->DeleteCookie(cookie); break;
     }
   }
-  // Part of `changes` may already be in the database. An add of a row that exists
-  // would keep the old one, so each starts with a removal.
+  // Part of `changes` may already be in the database. That does no harm: an addition
+  // replaces. The database can commit between any two of them.
   static void Repeat(Site& site, const Changes& changes) {
-    for (const auto& [operation, cookie] : changes) {
-      if (operation == Operation::kAdd) Write(site, Operation::kDelete, cookie);
+    for (const auto& [operation, cookie] : net::AlloyCookieEndState(changes))
       Write(site, operation, cookie);
-    }
   }
   void OnSaveDelay() {
     OpenWaiting();

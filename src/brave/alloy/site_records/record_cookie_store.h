@@ -6,8 +6,6 @@
 #include <stddef.h>
 
 #include <string>
-#include <utility>
-#include <vector>
 
 #include "base/memory/ref_counted.h"
 #include "base/memory/scoped_refptr.h"
@@ -26,16 +24,6 @@ class NativeProfileConfiguration;
 // belongs to embedded state (partitioned to another site, below a cross-site
 // ancestor, or with a nonce).
 std::string RecordDomainForCookie(const net::CanonicalCookie& cookie);
-
-// Changes that are not saved yet, in order.
-enum class CookieOperation { kAdd, kUpdateAccessTime, kDelete };
-using CookieChanges = std::vector<std::pair<CookieOperation, net::CanonicalCookie>>;
-// Adds a change behind the first `fixed` ones, in place of those that it makes
-// meaningless. Only the last state of a cookie counts, so the list does not grow with
-// the number of writes. Whoever writes the list has to put a removal before each add:
-// the one that a page sent can be gone.
-void KeepLastState(CookieChanges& changes, size_t fixed, CookieOperation operation,
-                   const net::CanonicalCookie& cookie);
 
 // The persistent cookies of one unlocked profile generation. Each site record has
 // its own native cookie database; the network process sees one store. A change is

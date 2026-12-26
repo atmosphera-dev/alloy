@@ -182,6 +182,16 @@ TEST(GuestAccessibility, ActionGrammarOnlyAdmitsTypedNativeOperations) {
   EXPECT_FALSE(ParseAction(details));
   details.Set("anchor", 0); EXPECT_TRUE(ParseAction(details));
 }
+TEST(GuestAccessibility, ScrollVisibleAsksForTheClosestEdge) {
+  base::DictValue details;
+  details.Set("tree", ui::AXTreeID::CreateNewAXTreeID().ToString()); details.Set("node", 2);
+  details.Set("action", "scroll-visible");
+  const auto action = ParseAction(details); ASSERT_TRUE(action);
+  EXPECT_EQ(action->action, ax::mojom::Action::kScrollToMakeVisible);
+  EXPECT_EQ(action->horizontal_scroll_alignment, ax::mojom::ScrollAlignment::kScrollAlignmentClosestEdge);
+  EXPECT_EQ(action->vertical_scroll_alignment, ax::mojom::ScrollAlignment::kScrollAlignmentClosestEdge);
+  EXPECT_EQ(action->scroll_behavior, ax::mojom::ScrollBehavior::kDoNotScrollIfVisible);
+}
 TEST(GuestAccessibility, MalformedTreeTokensNeverReachNativeCheckConstructors) {
   base::DictValue details;
   details.Set("tree", "not-a-native-token"); details.Set("node", 2); details.Set("action", "default");

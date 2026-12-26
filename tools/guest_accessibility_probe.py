@@ -32,7 +32,8 @@ class Fixture(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         url = urlparse(self.path)
         if url.path in ('/clicked', '/frame-clicked', '/nested-clicked', '/replacement-clicked',
-                        '/focused', '/frame-focused', '/frame-removed', '/text', '/range'):
+                        '/focused', '/frame-focused', '/frame-removed', '/text', '/range',
+                        '/scrolled', '/settled'):
             with self.server.lock:
                 self.server.receipts.append({'path': url.path, 'query': parse_qs(url.query)})
             self.send_response(204)
@@ -290,6 +291,32 @@ def native(out, evidence, base, server):
         client.dispose()
 
 
+def scroll_visible(out, evidence, base, server):
+    """The element ends inside the visible area; one that is visible already does not move."""
+    evidence.mkdir()
+    client = Process([str(out / 'alloy_guest_accessibility_consumer')],
+                     environment(evidence / 'runtime', out), evidence, 'GUEST_AX_EVENT ')
+    results = {}
+    try:
+        client.wait('ready')
+        assert client.command({'op': 'navigate', 'url': base + '/scroll.html'})['ok']
+        client.wait('load', lambda v: v['status'] == 200)
+        visible, _ = client.node('Visible button')
+        assert client.action(visible, 'scroll-visible')['outcome'] == 'accepted'
+        # Both actions take the same pipe, so the click follows the scroll request.
+        assert client.action(visible)['outcome'] == 'accepted'
+        wait_receipt(server, '/settled', client, {'scrolls': ['0']})
+        for area, name in (('box', 'Boxed button'), ('page', 'Far button')):
+            target, _ = client.node(name)
+            results[area] = client.action(target, 'scroll-visible')
+            assert results[area]['outcome'] == 'accepted', results[area]
+            wait_receipt(server, '/scrolled', client, {'area': [area], 'visible': ['true']})
+        client.close()
+        return results
+    finally:
+        client.dispose()
+
+
 class PrivateBus:
     def __init__(self, root, env):
         root.mkdir()
@@ -451,7 +478,8 @@ def main():
     thread.start()
     base = f'http://127.0.0.1:{server.server_port}'
     try:
-        results = {'native': native(out, evidence / 'native', base, server)}
+        results = {'native': native(out, evidence / 'native', base, server),
+                   'scroll_visible': scroll_visible(out, evidence / 'scroll-visible', base, server)}
         print('GUEST_AX_PASS', flush=True)
         if args.check == 'all':
             with server.lock:

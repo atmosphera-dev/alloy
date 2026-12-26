@@ -227,7 +227,7 @@
  }
  
  void SQLitePersistentStoreBackendBase::DatabaseErrorCallback(
-@@ -247,6 +265,20 @@
+@@ -247,6 +265,24 @@
      sql::Statement* stmt) {
    DCHECK(background_task_runner_->RunsTasksInCurrentSequence());
  
@@ -235,6 +235,10 @@
 +    // A rejected row and a full disk leave the database usable. Every other
 +    // error means that its content was not read or not written.
 +    const int primary = error & 0xff;
++    if (primary == SQLITE_FULL && !alloy_failed() && alloy_files_) {
++      alloy_files_->OnDiskFull();
++      return;
++    }
 +    if (primary == SQLITE_CONSTRAINT || primary == SQLITE_FULL || alloy_failed()) {
 +      return;
 +    }
@@ -248,7 +252,7 @@
    if (!sql::IsErrorCatastrophic(error))
      return;
  
-@@ -290,4 +322,16 @@
+@@ -290,4 +326,16 @@
    }
  }
  

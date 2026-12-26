@@ -228,8 +228,13 @@ never a key, a file or a path.
   after a crash or a kill either. When the setting is chosen for a site that has
   stored cookies, they are deleted from the record with the next save, about a
   second later, and stay usable until the session ends. If the process ends before
-  that is saved, or the disk is full, they stay in the record until the site's
-  cookies are loaded again. That load drops them before any request can use them.
+  that is saved, they stay in the record until the site's cookies are loaded again.
+  That load drops them before any request can use them.
+- **Full disk.** The profile stays open. Changes that were refused stay in memory
+  and go into the next save after there is room: a new change, a flush or a lock is
+  the occasion, nothing retries by itself. If the profile closes while the disk is
+  still full, they are lost, and a cookie that was deleted or replaced meanwhile can
+  be back with its old value. Deleting a whole site is not affected.
 - **Network process crash.** The new process loads only after every message of the
   old one has been handled and saved.
 - **Deletion.** The network process ends its part with a flush through the same

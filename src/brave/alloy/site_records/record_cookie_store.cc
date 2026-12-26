@@ -60,8 +60,8 @@ scoped_refptr<base::SequencedTaskRunner> MakeRunner() {
 class CookieFiles final : public net::AlloyStoreFiles {
  public:
   using Failed = base::OnceCallback<void(FileStatus)>;
-  CookieFiles(scoped_refptr<RecordShard> shard, Failed failed)
-      : shard_(std::move(shard)), failed_(std::move(failed)) {}
+  CookieFiles(scoped_refptr<RecordShard> shard, Failed failed, base::RepeatingClosure disk_full)
+      : shard_(std::move(shard)), failed_(std::move(failed)), disk_full_(std::move(disk_full)) {}
 
   // Nothing here waits for the disk. RecordStores::Publish() makes the content of
   // all files at one moment durable, which SQLite recovers from as it does after
@@ -80,11 +80,13 @@ class CookieFiles final : public net::AlloyStoreFiles {
     shard_->ReportError(status);
     std::move(failed_).Run(status);
   }
+  void OnDiskFull() override { disk_full_.Run(); }
 
  private:
   ~CookieFiles() override = default;
   const scoped_refptr<RecordShard> shard_;
   Failed failed_;
+  const base::RepeatingClosure disk_full_;
 };
 
 }  // namespace
@@ -158,6 +160,7 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
 
  private:
   enum class Operation { kAdd, kUpdateAccessTime, kDelete };
+  using Changes = std::vector<std::pair<Operation, net::CanonicalCookie>>;
   struct PendingFlush {
     base::OnceClosure done;
     // Sites whose changes wait for their database since before this flush.
@@ -172,7 +175,15 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
     bool changed = false;
     bool saving = false;
     uint64_t last_use = 0;
-    std::vector<std::pair<Operation, net::CanonicalCookie>> changes;
+    // Waiting for the database.
+    Changes changes;
+    // Given to the database since its last complete save, in order. A running save
+    // covers the first ones.
+    Changes unsaved;
+    size_t covered = 0;
+    // A full disk refused some of them, and nobody knows which. The next save
+    // starts with all of them again.
+    bool refused = false;
     std::vector<LoadForKeyCallback> replies;
     RecordCapability record;
     scoped_refptr<net::SQLitePersistentCookieStore> store;
@@ -196,15 +207,51 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
   }
 
   void Apply(Site& site, Operation operation, const net::CanonicalCookie& cookie) {
+    Write(site, operation, cookie);
+    Remember(site, operation, cookie);
+    site.changed = true;
+    site.last_use = ++uses_;
+    if (!save_timer_.IsRunning())
+      save_timer_.Start(FROM_HERE, kSaveDelay, base::BindOnce(&Jar::OnSaveDelay, base::Unretained(this)));
+  }
+  static void Write(Site& site, Operation operation, const net::CanonicalCookie& cookie) {
     switch (operation) {
       case Operation::kAdd: site.store->AddCookie(cookie); break;
       case Operation::kUpdateAccessTime: site.store->UpdateCookieAccessTime(cookie); break;
       case Operation::kDelete: site.store->DeleteCookie(cookie); break;
     }
-    site.changed = true;
-    site.last_use = ++uses_;
-    if (!save_timer_.IsRunning())
-      save_timer_.Start(FROM_HERE, kSaveDelay, base::BindOnce(&Jar::Save, base::Unretained(this)));
+  }
+  // Only the last state of a cookie counts, so the list does not grow with the
+  // number of writes.
+  static void Remember(Site& site, Operation operation, const net::CanonicalCookie& cookie) {
+    const auto key = cookie.StrictlyUniqueKey();
+    const auto replaced = std::remove_if(site.unsaved.begin() + site.covered, site.unsaved.end(),
+        [&](const auto& change) {
+          return (operation != Operation::kUpdateAccessTime || change.first == operation) &&
+                 change.second.StrictlyUniqueKey() == key;
+        });
+    site.unsaved.erase(replaced, site.unsaved.end());
+    site.unsaved.emplace_back(operation, cookie);
+  }
+  // Part of `changes` may already be in the database. An add of a row that exists
+  // would keep the old one, so each starts with a removal.
+  static void Repeat(Site& site, const Changes& changes) {
+    for (const auto& [operation, cookie] : changes) {
+      if (operation == Operation::kAdd) Write(site, Operation::kDelete, cookie);
+      Write(site, operation, cookie);
+    }
+  }
+  void OnSaveDelay() {
+    OpenWaiting();
+    Save();
+  }
+  // Changes stay when a full disk did not even let their database open.
+  void OpenWaiting() {
+    for (auto& [domain, site] : sites_)
+      if (!site.store && !site.opening && !site.changes.empty()) Open(domain, site);
+  }
+  void OnDiskFull(const std::string& domain, uint64_t id) {
+    if (auto* site = Find(domain, id)) site->refused = true;
   }
 
   void Read(const std::string& domain, Site& site) {
@@ -215,6 +262,12 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
     if (std::exchange(site.loading, true)) return;
     site.store->Load(base::BindOnce(&Jar::OnLoaded, weak_factory_.GetWeakPtr(), domain, site.id),
                      net::NetLogWithSource());
+  }
+
+  bool HasDatabase(const std::string& domain) {
+    const GURL url = RecordPrincipalForHost(domain);
+    return stores_->HasFile(url, url::Origin::Create(url), StorePurpose::kCookies, kCookieFile) !=
+           FileStatus::kNotFound;
   }
 
   void Open(const std::string& domain, Site& site) {
@@ -251,11 +304,13 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
       // The first cookie of the site arrived after the question was asked.
       Open(domain, *site);
       return;
-    } else if (status == FileStatus::kNotFound || status == FileStatus::kBusy ||
-               (status == FileStatus::kNoSpace && site->replies.empty() && loading_all_ != domain)) {
+    } else if (status == FileStatus::kNoSpace &&
+               ((site->replies.empty() && loading_all_ != domain) || !HasDatabase(domain))) {
+      // The changes wait for the next save, flush or change.
+      Answer(domain, *site, {});
+    } else if (status == FileStatus::kNotFound || status == FileStatus::kBusy) {
       // No cookies, or a record whose key is already destroyed. Its changes go
-      // with it: they must not start a new record. On a full disk they stay in
-      // the memory of the jar.
+      // with it: they must not start a new record.
       site->changes.clear();
       Answer(domain, *site, {});
       Forget(domain);
@@ -274,12 +329,23 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
         base::FilePath("/").AppendASCII(kCookieFile), runner, database_runner_,
         /*restore_old_session_cookies=*/false, nullptr, /*enable_exclusive_access=*/false,
         base::MakeRefCounted<CookieFiles>(std::move(shard), base::BindPostTask(runner,
-            base::BindOnce(&Jar::OnFailed, weak_factory_.GetWeakPtr(), domain, site.id))));
+            base::BindOnce(&Jar::OnFailed, weak_factory_.GetWeakPtr(), domain, site.id)),
+            base::BindPostTask(runner,
+                base::BindRepeating(&Jar::OnDiskFull, weak_factory_.GetWeakPtr(), domain, site.id))));
     if (!site.replies.empty() || loading_all_ == domain) {
       LoadFrom(domain, site);
     } else {
       // Changes are only written to a database that has been opened by a load.
       site.store->LoadCookiesForKey(std::string(), base::DoNothing());
+    }
+    if (std::exchange(site.refused, false)) {
+      // Saved on the occasion that opened the database again. A timer would try for
+      // ever while the disk is full.
+      site.unsaved = std::exchange(site.changes, {});
+      Repeat(site, site.unsaved);
+      site.changed = true;
+      Save();
+      return;
     }
     for (const auto& [operation, cookie] : std::exchange(site.changes, {}))
       Apply(site, operation, cookie);
@@ -353,7 +419,8 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
     if (auto* site = Find(domain, id)) {
       const bool only_changes = site->replies.empty() && loading_all_ != domain;
       if (IsAdmissionRefusal(status)) Reopen(domain, *site);
-      else if (status == FileStatus::kNoSpace && only_changes) Forget(domain);
+      else if (status == FileStatus::kNoSpace && (only_changes || !HasDatabase(domain)))
+        CloseUntilRoom(domain, *site);
       else LeaveUnanswered(domain);
     }
     OpenEnded(domain);
@@ -363,9 +430,22 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
   // which: a deleted record has no cookies, a locked one gives no answer.
   void Reopen(const std::string& domain, Site& site) {
     site.store = nullptr;
-    site.loading = site.changed = site.saving = false;
+    site.loading = site.changed = site.saving = site.refused = false;
+    site.unsaved.clear();
+    site.covered = 0;
     if (site.replies.empty() && loading_all_ != domain) Forget(domain);
     else Open(domain, site);
+  }
+
+  // A database that a full disk broke while it was being set up.
+  // What asks for its cookies hears that none are stored.
+  void CloseUntilRoom(const std::string& domain, Site& site) {
+    site.store = nullptr;
+    site.loading = site.changed = site.saving = false;
+    site.changes = std::exchange(site.unsaved, {});
+    site.covered = 0;
+    site.refused = true;
+    Answer(domain, site, {});
   }
 
   void OnAskedToClose(const std::string& domain, uint64_t id) {
@@ -378,6 +458,7 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
 
   // Runs `done` once every change that has arrived so far is saved.
   void FlushThen(base::OnceClosure done) {
+    OpenWaiting();
     PendingFlush flush{std::move(done)};
     for (const auto& [domain, site] : sites_)
       if (site.opening && !site.changes.empty()) flush.opening.insert(domain);
@@ -404,8 +485,10 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
     std::vector<scoped_refptr<net::SQLitePersistentCookieStore>> stores;
     for (auto& [domain, site] : sites_) {
       if (!site.changed) continue;
+      if (std::exchange(site.refused, false)) Repeat(site, site.unsaved);
       site.changed = false;
       site.saving = true;
+      site.covered = site.unsaved.size();
       domains.push_back(domain);
       stores.push_back(site.store);
     }
@@ -435,7 +518,15 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
   void OnSaved(const std::vector<std::string>& domains, std::vector<base::OnceClosure> flushes) {
     save_runs_ = false;
     for (const auto& domain : domains)
-      if (const auto site = sites_.find(domain); site != sites_.end()) site->second.saving = false;
+      if (const auto found = sites_.find(domain); found != sites_.end()) {
+        auto& site = found->second;
+        site.saving = false;
+        // After a refusal everything stays for the next save, whenever that is: a
+        // full disk is no reason to try again by itself.
+        if (site.refused) site.changed = !!site.store;
+        else site.unsaved.erase(site.unsaved.begin(), site.unsaved.begin() + site.covered);
+        site.covered = 0;
+      }
     CloseIdle();
     for (auto& done : flushes) std::move(done).Run();
     if (std::exchange(save_again_, false)) Save();

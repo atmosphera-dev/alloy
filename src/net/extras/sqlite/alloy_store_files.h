@@ -20,6 +20,9 @@ class COMPONENT_EXPORT(NET_EXTRAS) AlloyStoreFiles
   virtual sql::DatabaseOptions Options() const = 0;
   // On the background sequence of the store.
   virtual void OnFailure(int sqlite_error) = 0;
+  // On the same sequence. A full disk refused a statement. The database can be
+  // used again, but changes since the last complete commit may be missing.
+  virtual void OnDiskFull() = 0;
 
  protected:
   friend class base::RefCountedThreadSafe<AlloyStoreFiles>;

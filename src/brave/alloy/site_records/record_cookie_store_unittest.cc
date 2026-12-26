@@ -524,11 +524,69 @@ TEST_F(RecordCookieStoreTest, AFullDiskKeepsTheProfileAndItsStoredCookies) {
   files_->SetFreeSpaceForTesting({});
   pipe_->Add(Cookie(a_, "later", "four"));
   Reopen();
-  EXPECT_EQ((Expected{{"www.alpha.test saved", "one"}, {"www.alpha.test later", "four"}}), Values(LoadAll()));
+  // What was refused is saved as well, now that there is room.
+  EXPECT_EQ((Expected{{"www.alpha.test saved", "one"}, {"www.alpha.test refused", "two"},
+                      {"www.alpha.test later", "four"}, {"beta.test refused-site", "three"}}), Values(LoadAll()));
   EXPECT_TRUE(errors_.empty());
 }
 
 // The authenticated content is not a cookie database, or not a whole one.
+TEST_F(RecordCookieStoreTest, AChangeOnAFullDiskIsSavedOnceThereIsRoom) {
+  const auto removed = Cookie(a_, "removed", "old"), old = Cookie(a_, "replaced", "old");
+  pipe_->Add(removed);
+  pipe_->Add(old);
+  Flush();
+  files_->SetFreeSpaceForTesting([] { return DiskSpace{.bytes = 1}; });
+  pipe_->Delete(removed);
+  pipe_->Delete(old);
+  pipe_->Add(Cookie(a_, "replaced", "new"));
+  Flush();
+  files_->SetFreeSpaceForTesting({});
+  pipe_->Add(Cookie(b_, "other", "three"));
+  Flush();
+  EXPECT_EQ((Expected{{"www.alpha.test replaced", "new"}, {"beta.test other", "three"}}), LoadCopy());
+  EXPECT_TRUE(errors_.empty());
+}
+
+// A refusal in the middle of a batch: earlier statements may be in the database,
+// later ones are not. Whatever was written, the last state of each cookie wins.
+TEST_F(RecordCookieStoreTest, ARefusalAtAnyMomentLosesNoChangeAndNoProfile) {
+  bool refused = true;
+  for (int room_for = 0; refused; ++room_for) {
+    SCOPED_TRACE(room_for);
+    ASSERT_LT(room_for, 200);
+    const auto number = base::NumberToString(room_for);
+    const auto removed = Cookie(a_, "removed" + number, "old");
+    pipe_->Add(removed);
+    for (const GURL& url : {a_, b_}) {
+      pipe_->Delete(Cookie(url, "replaced", "any"));
+      pipe_->Add(Cookie(url, "replaced", "old" + number));
+    }
+    Flush();
+    refused = false;
+    int asked = 0;
+    files_->SetFreeSpaceForTesting([&] {
+      if (asked++ < room_for) return DiskSpace{};
+      refused = true;
+      return DiskSpace{.bytes = 1};
+    });
+    pipe_->Delete(removed);
+    for (const GURL& url : {a_, b_}) {
+      pipe_->Delete(Cookie(url, "replaced", "any"));
+      pipe_->Add(Cookie(url, "replaced", "new" + number));
+    }
+    Flush();
+    // Set once more before there is room.
+    pipe_->Delete(Cookie(b_, "replaced", "any"));
+    pipe_->Add(Cookie(b_, "replaced", "newest" + number));
+    files_->SetFreeSpaceForTesting({});
+    Flush();
+    EXPECT_EQ((Expected{{"www.alpha.test replaced", "new" + number}, {"beta.test replaced", "newest" + number}}),
+              LoadCopy());
+    ASSERT_TRUE(errors_.empty());
+  }
+}
+
 TEST_F(RecordCookieStoreTest, AnUnusableDatabaseIsAnErrorAndStaysAsItIs) {
   const std::string garbage(3 * 4096, 'x');
   {

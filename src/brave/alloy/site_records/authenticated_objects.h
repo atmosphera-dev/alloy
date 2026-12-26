@@ -4,6 +4,7 @@
 #define BRAVE_ALLOY_SITE_RECORDS_AUTHENTICATED_OBJECTS_H_
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -129,6 +130,8 @@ enum class PublishFence {
   kObjectBatchWritten,
   // Objects over the staging limit are durable, but no root names them yet.
   kEarlyObjectsWritten,
+  // The cleanup walk has read the record's names and removed nothing yet.
+  kRecordWalked,
   kObjectSynced,
   kObjectsDirectorySynced,
   kRootWritten,
@@ -217,7 +220,10 @@ class ObjectDirectory {
   // Key-bearing pages are individual unlinkable objects, never append-packed
   // alongside live pages. Failure prevents acknowledgement of key destruction.
   // Retired objects stay: the published root may name them until the next one.
-  FileStatus Prune(const std::set<ObjectId>& live);
+  // |stop| ends a cleanup between two objects with kCancelled. A deletion that
+  // is about to be acknowledged passes none.
+  FileStatus Prune(const std::set<ObjectId>& live,
+                   const std::atomic<bool>* stop = nullptr);
   // The profile root contains the authoritative "root", catalogue directory,
   // record directories and possibly unpublished opaque root envelopes. After
   // authenticating root, remove ONLY unreferenced owned opaque objects/dirs.
@@ -251,6 +257,8 @@ class ObjectDirectory {
   size_t staged_bytes_ = 0;
   size_t staging_limit_ = kStagingLimit;
   std::set<ObjectId> obsolete_;
+  // Files a failed batch made and could not remove again.
+  std::set<ObjectId> torn_;
 };
 
 // The objects of one copy-on-write update. Until Accept() the old root is the

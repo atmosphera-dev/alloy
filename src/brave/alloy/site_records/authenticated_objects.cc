@@ -429,6 +429,14 @@ FileStatus ObjectDirectory::WriteBatch(base::span<const ObjectId> ids) {
   const auto status = [&] {
     for (const auto& id : ids) {
       const auto name = ObjectName(id);
+      // This object's own torn file, and no other, may make way for it.
+      if (torn_.contains(id)) {
+        if (unlinkat(directory_.GetPlatformFile(), name.c_str(), 0) != 0 &&
+            errno != ENOENT) {
+          return WriteError();
+        }
+        torn_.erase(id);
+      }
       // O_EXCL is also a collision detector: never write into another object.
       base::File file(HANDLE_EINTR(openat(
           directory_.GetPlatformFile(), name.c_str(),
@@ -475,16 +483,21 @@ FileStatus ObjectDirectory::WriteBatch(base::span<const ObjectId> ids) {
   // Remove torn or unflushed files at once. Their ciphertext is still staged,
   // so accepted state stays complete and a later attempt writes whole files.
   for (const auto& [id, file] : files) {
-    unlinkat(directory_.GetPlatformFile(), ObjectName(id).c_str(), 0);
+    if (unlinkat(directory_.GetPlatformFile(), ObjectName(id).c_str(), 0) != 0 &&
+        errno != ENOENT) {
+      torn_.insert(id);
+    }
   }
   return status;
 }
 
 void ObjectDirectory::Retire(const ObjectId& id) {
   const auto staged = staged_.find(id);
+  const bool torn = torn_.erase(id);
   if (staged != staged_.end()) {
     Unstage(staged);
-  } else {
+  }
+  if (staged == staged_.end() || torn) {
     obsolete_.insert(id);
   }
 }
@@ -532,6 +545,7 @@ void ObjectDirectory::DropStaged() {
   staged_bytes_ = 0;
   // Not unlinked: the published root may still name these.
   obsolete_.clear();
+  torn_.clear();
 }
 
 FileStatus ObjectDirectory::ReadPhysical(const std::string& name,
@@ -716,7 +730,8 @@ FileStatus ObjectDirectory::PublishRoot(
   return status;
 }
 
-FileStatus ObjectDirectory::Prune(const std::set<ObjectId>& live) {
+FileStatus ObjectDirectory::Prune(const std::set<ObjectId>& live,
+                                  const std::atomic<bool>* stop) {
   // openat(".") has an independent directory-stream offset; dup() would share
   // offsets and could make a second GC silently skip entries.
   const int copy = HANDLE_EINTR(openat(directory_.GetPlatformFile(), ".",
@@ -731,6 +746,10 @@ FileStatus ObjectDirectory::Prune(const std::set<ObjectId>& live) {
   }
   auto status = FileStatus::kOk;
   for (;;) {
+    if (stop && *stop) {
+      status = FileStatus::kCancelled;
+      break;
+    }
     errno = 0;
     const auto* entry = readdir(stream);
     if (!entry) {

@@ -266,6 +266,28 @@ struct RecordFileState {
   std::map<const RecordFile*, RecordFileLock> locks;
 };
 
+// The barrier for one call of a store on its files. Calls of cookie databases go to
+// the front of the line: pages wait for cookies on every request, a deletion and a
+// lock wait for them to be saved, and a transaction is dozens of small calls. They
+// rarely publish, so they take little time from the others, and whoever waits gets in
+// between two of them.
+class StoreCall {
+ public:
+  StoreCall(CommitBarrier& barrier, StorePurpose purpose) : barrier_(barrier) {
+    if (purpose == StorePurpose::kCookies) {
+      barrier_.urgent().lock();
+    } else {
+      barrier_.lock();
+    }
+  }
+  StoreCall(const StoreCall&) = delete;
+  StoreCall& operator=(const StoreCall&) = delete;
+  ~StoreCall() { barrier_.unlock(); }
+
+ private:
+  CommitBarrier& barrier_;
+};
+
 struct RecordFileSystem::Impl {
   struct Record {
     RecordInfo info;
@@ -1633,7 +1655,7 @@ FileStatus RecordFileSystem::OpenFile(const RecordCapability& cap,
   std::shared_ptr<RecordFile> opened;
   FileStatus status;
   {
-    std::lock_guard lock(impl_->mutex);
+    const StoreCall lock(impl_->mutex, purpose);
     status = impl_->Observe(impl_->OpenNative(cap, purpose, path, mode,
                                               weak_from_this(), &opened));
   }
@@ -1649,7 +1671,7 @@ FileStatus RecordFileSystem::OpenFile(const RecordCapability& cap,
 FileStatus RecordFileSystem::Stat(const RecordCapability& cap,
                                    StorePurpose purpose, std::string_view path,
                                    RecordFileInfo* out) {
-  std::lock_guard lock(impl_->mutex);
+  const StoreCall lock(impl_->mutex, purpose);
   Impl::Record* record;
   auto status = impl_->Check(cap, purpose, StorageAccess::kReadRecordFiles,
                               &record);
@@ -1777,7 +1799,7 @@ FileStatus RecordFileSystem::CreateDirectory(const RecordCapability& cap,
 FileStatus RecordFileSystem::Remove(const RecordCapability& cap,
                                      StorePurpose purpose,
                                      std::string_view path, bool recursive) {
-  std::lock_guard lock(impl_->mutex);
+  const StoreCall lock(impl_->mutex, purpose);
   Impl::Record* record;
   auto status = impl_->Check(cap, purpose, StorageAccess::kWriteRecordFiles,
                               &record);
@@ -2008,7 +2030,7 @@ FileStatus RecordFile::Read(uint64_t offset, base::span<uint8_t> bytes,
   if (!owner) {
     return FileStatus::kDenied;
   }
-  std::lock_guard lock(owner->impl_->mutex);
+  const StoreCall lock(owner->impl_->mutex, purpose_);
   RecordFileSystem::Impl::Record* record;
   auto status = owner->impl_->CheckHandle(*this, StorageAccess::kReadRecordFiles,
                                           &record);
@@ -2025,7 +2047,7 @@ FileStatus RecordFile::Write(uint64_t offset, base::span<const uint8_t> bytes,
   if (!owner) {
     return FileStatus::kDenied;
   }
-  std::lock_guard lock(owner->impl_->mutex);
+  const StoreCall lock(owner->impl_->mutex, purpose_);
   RecordFileSystem::Impl::Record* record;
   auto status = owner->impl_->CheckHandle(*this, StorageAccess::kWriteRecordFiles,
                                           &record);
@@ -2053,7 +2075,7 @@ void RecordFile::HoldRoom(uint64_t bytes) {
 FileStatus RecordFile::AppendBuffered(base::span<const uint8_t> bytes) {
   const auto owner = owner_.lock();
   if (!owner) return FileStatus::kDenied;
-  std::lock_guard lock(owner->impl_->mutex);
+  const StoreCall lock(owner->impl_->mutex, purpose_);
   RecordFileSystem::Impl::Record* record;
   auto status = owner->impl_->CheckHandle(*this, StorageAccess::kWriteRecordFiles, &record);
   if (status != FileStatus::kOk) return status;
@@ -2092,7 +2114,7 @@ FileStatus RecordFile::AppendBuffered(base::span<const uint8_t> bytes) {
 FileStatus RecordFile::FlushBuffered() {
   const auto owner = owner_.lock();
   if (!owner) return FileStatus::kDenied;
-  std::lock_guard lock(owner->impl_->mutex);
+  const StoreCall lock(owner->impl_->mutex, purpose_);
   RecordFileSystem::Impl::Record* record;
   auto status = owner->impl_->CheckHandle(*this, StorageAccess::kWriteRecordFiles, &record);
   if (status == FileStatus::kOk) status = owner->impl_->FlushAppend(*record, *state_);
@@ -2104,7 +2126,7 @@ FileStatus RecordFile::SetLength(uint64_t length) {
   if (!owner) {
     return FileStatus::kDenied;
   }
-  std::lock_guard lock(owner->impl_->mutex);
+  const StoreCall lock(owner->impl_->mutex, purpose_);
   RecordFileSystem::Impl::Record* record;
   auto status = owner->impl_->CheckHandle(*this, StorageAccess::kWriteRecordFiles,
                                           &record);
@@ -2124,7 +2146,7 @@ FileStatus RecordFile::GetInfo(RecordFileInfo* out) {
   if (!owner) {
     return FileStatus::kDenied;
   }
-  std::lock_guard lock(owner->impl_->mutex);
+  const StoreCall lock(owner->impl_->mutex, purpose_);
   RecordFileSystem::Impl::Record* record;
   const auto status = owner->impl_->CheckHandle(*this,
       StorageAccess::kReadRecordFiles, &record);
@@ -2141,7 +2163,7 @@ FileStatus RecordFile::Sync() {
     return FileStatus::kDenied;
   }
   const auto before = owner->impl_->mutex.completed();
-  std::lock_guard lock(owner->impl_->mutex);
+  const StoreCall lock(owner->impl_->mutex, purpose_);
   RecordFileSystem::Impl::Record* record;
   const auto status = owner->impl_->CheckHandle(*this,
       StorageAccess::kWriteRecordFiles, &record);
@@ -2156,7 +2178,7 @@ FileStatus RecordFile::Close() {
   if (!owner) {
     return FileStatus::kDenied;
   }
-  std::lock_guard lock(owner->impl_->mutex);
+  const StoreCall lock(owner->impl_->mutex, purpose_);
   if (closed_) {
     return FileStatus::kOk;
   }
@@ -2190,7 +2212,7 @@ FileStatus RecordFile::Lock(RecordFileLock requested) {
   if (!owner) {
     return FileStatus::kDenied;
   }
-  std::lock_guard lock(owner->impl_->mutex);
+  const StoreCall lock(owner->impl_->mutex, purpose_);
   RecordFileSystem::Impl::Record* record;
   const auto status = owner->impl_->CheckHandle(*this,
       StorageAccess::kReadRecordFiles, &record);
@@ -2226,7 +2248,7 @@ FileStatus RecordFile::Unlock(RecordFileLock requested) {
   if (!owner) {
     return FileStatus::kDenied;
   }
-  std::lock_guard lock(owner->impl_->mutex);
+  const StoreCall lock(owner->impl_->mutex, purpose_);
   RecordFileSystem::Impl::Record* record;
   const auto status = owner->impl_->CheckHandle(*this,
       StorageAccess::kReadRecordFiles, &record);
@@ -2246,7 +2268,7 @@ FileStatus RecordFile::HasReservedLock(bool* out) {
   if (!owner) {
     return FileStatus::kDenied;
   }
-  std::lock_guard lock(owner->impl_->mutex);
+  const StoreCall lock(owner->impl_->mutex, purpose_);
   RecordFileSystem::Impl::Record* record;
   const auto status = owner->impl_->CheckHandle(*this,
       StorageAccess::kReadRecordFiles, &record);
@@ -2270,7 +2292,7 @@ bool RecordFile::KeysClearedForTesting() const {
 FileStatus RecordFile::GetLock(RecordFileLock* out) {
   const auto owner = owner_.lock();
   if (!owner) return FileStatus::kDenied;
-  std::lock_guard lock(owner->impl_->mutex);
+  const StoreCall lock(owner->impl_->mutex, purpose_);
   RecordFileSystem::Impl::Record* record;
   const auto status = owner->impl_->CheckHandle(*this,
       StorageAccess::kReadRecordFiles, &record);

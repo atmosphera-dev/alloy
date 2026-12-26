@@ -482,6 +482,33 @@ test("alloy_site_records_unittests") {
   ]
 }
 
+# The native tests of the classes that keep localStorage in site records. They run
+# them without a record, which must not change.
+test("alloy_dom_storage_unittests") {
+  sources = [
+    "//components/services/storage/dom_storage/async_dom_storage_database_unittest.cc",
+    "//components/services/storage/dom_storage/dom_storage_database_unittest.cc",
+    "//components/services/storage/dom_storage/local_storage_impl_unittest.cc",
+    "//components/services/storage/dom_storage/session_storage_area_impl_unittest.cc",
+    "//components/services/storage/dom_storage/session_storage_data_map_unittest.cc",
+    "//components/services/storage/dom_storage/session_storage_impl_unittest.cc",
+    "//components/services/storage/dom_storage/session_storage_metadata_unittest.cc",
+    "//components/services/storage/dom_storage/session_storage_namespace_impl_unittest.cc",
+    "//components/services/storage/dom_storage/sqlite/local_storage_sqlite_unittest.cc",
+    "//components/services/storage/dom_storage/sqlite/map_entries_table_unittest.cc",
+    "//components/services/storage/dom_storage/sqlite/session_storage_sqlite_unittest.cc",
+    "//components/services/storage/dom_storage/storage_area_impl_unittest.cc",
+  ]
+  deps = [
+    "//base", "//base/test:test_support", "//mojo/core/test:run_all_unittests",
+    "//components/services/storage", "//components/services/storage:filesystem_proxy_factory",
+    "//components/services/storage:test_support", "//components/services/storage/public/cpp",
+    "//components/services/storage/public/mojom", "//mojo/public/cpp/bindings",
+    "//mojo/public/cpp/test_support:test_utils", "//sql", "//sql:test_support",
+    "//storage/browser", "//storage/browser:test_support", "//testing/gmock", "//testing/gtest",
+  ]
+}
+
 test("alloy_h3_owner_unittests") {
   sources = [
     "test_main.cc",
@@ -702,6 +729,7 @@ test("alloy_native_grants_unittests") {
     "profile_settings_lifecycle_unittest.cc",
     "producer_composition_unittest.cc",
     "record_buckets_unittest.cc",
+    "record_local_storage_unittest.cc",
     "site_retirement_unittest.cc",
     "stateless_spelling_owner_unittest.cc",
     "upstream_defaults_unittest.cc",

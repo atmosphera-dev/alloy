@@ -435,6 +435,55 @@ TEST_F(RecordCookieStoreTest, ALockWaitsForThePipeAndSavesItsLastMessages) {
                       {"beta.test new-site", "three"}}), LoadCopy());
 }
 
+// Closing a database that has nothing left to save must not cost a publication of its
+// own: a lock has one time limit for all of them.
+TEST_F(RecordCookieStoreTest, SavedDatabasesCloseWithoutPublishing) {
+  Expected expected;
+  for (const GURL& url : {a_, b_, ip_}) {
+    pipe_->Add(Cookie(url, "removed", "old"));
+    pipe_->Add(Cookie(url, "saved", "one"));
+    expected[url.GetHost() + " saved"] = "one";
+  }
+  Flush();
+  for (const GURL& url : {a_, b_, ip_}) pipe_->Delete(Cookie(url, "removed", "old"));
+  Flush();
+  std::atomic<int> publications = 0;
+  files_->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
+    if (fence == PublishFence::kRootRenamed) ++publications;
+    return FileStatus::kOk;
+  });
+  EXPECT_TRUE(CloseStores());
+  EXPECT_EQ(0, publications);
+  files_->SetFaultForTesting({});
+  // The journals that stay undo nothing, neither after a crash nor after an unlock.
+  EXPECT_EQ(expected, LoadCopy());
+  cookies_ = nullptr;
+  stores_ = nullptr;
+  tasks_.RunUntilIdle();
+  ASSERT_EQ(FileStatus::kOk, files_->Lock());
+  files_.reset();
+  ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(path(), TestKey(), &files_));
+  MakeStores();
+  EXPECT_EQ(expected, Values(LoadAll()));
+  // And they are used again by the next change.
+  pipe_->Add(Cookie(a_, "next", "two"));
+  expected["www.alpha.test next"] = "two";
+  Reopen();
+  EXPECT_EQ(expected, Values(LoadAll()));
+  EXPECT_TRUE(errors_.empty());
+}
+
+// The disk fills up after the last save. Nothing is written any more, so nothing fails.
+TEST_F(RecordCookieStoreTest, SavedDatabasesCloseOnAFullDisk) {
+  pipe_->Add(Cookie(a_, "saved", "one"));
+  Flush();
+  files_->SetFreeSpaceForTesting([] { return DiskSpace{.bytes = 1}; });
+  EXPECT_TRUE(CloseStores());
+  files_->SetFreeSpaceForTesting({});
+  EXPECT_EQ((Expected{{"www.alpha.test saved", "one"}}), LoadCopy());
+  EXPECT_TRUE(errors_.empty());
+}
+
 TEST_F(RecordCookieStoreTest, ADeletedSiteStaysDeleted) {
   pipe_->Add(Cookie(a_, "saved", "one"));
   pipe_->Add(Cookie(b_, "other", "two"));

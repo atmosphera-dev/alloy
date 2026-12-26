@@ -30,6 +30,8 @@ struct EncryptedProfile::DecayState {
   bool stop = false;
   std::shared_ptr<RecordFileSystem> files;
   std::function<void()> native;
+  // Set until the timer has waited for the first time after an unlock.
+  std::optional<DecayPolicy> swept;
 };
 
 // Its mutex is only ever taken for a moment and never held while files are
@@ -111,10 +113,15 @@ EncryptedProfile::~EncryptedProfile() {
   if (cleanup_thread_.joinable()) cleanup_thread_.join();
 }
 
-void EncryptedProfile::StartCleanup(const std::shared_ptr<RecordFileSystem>& files) {
+void EncryptedProfile::ObserveLeftovers(const std::shared_ptr<RecordFileSystem>& files) {
   files->SetLeftoverObserver([state = std::weak_ptr(cleanup_)] {
     if (const auto cleanup = state.lock()) cleanup->Signal();
   });
+}
+
+void EncryptedProfile::StartCleanup(const std::shared_ptr<RecordFileSystem>& files) {
+  std::lock_guard profile_lock(mutex_);
+  if (!files || files_ != files) return;
   {
     std::lock_guard lock(cleanup_->mutex);
     cleanup_->files = files;
@@ -124,10 +131,12 @@ void EncryptedProfile::StartCleanup(const std::shared_ptr<RecordFileSystem>& fil
     cleanup_thread_ = std::thread([state = cleanup_] { state->Run(); });
 }
 
-void EncryptedProfile::StartDecay(const std::shared_ptr<RecordFileSystem>& files) {
+void EncryptedProfile::StartDecay(const std::shared_ptr<RecordFileSystem>& files,
+                                  DecayPolicy swept) {
   std::lock_guard lock(decay_->mutex);
   decay_->files = files;
   decay_->native = {};
+  decay_->swept = swept;
   decay_->changed.notify_all();
   if (decay_thread_.joinable()) return;
   decay_thread_ = std::thread([state = decay_] {
@@ -138,7 +147,10 @@ void EncryptedProfile::StartDecay(const std::shared_ptr<RecordFileSystem>& files
         state->changed.wait(lock);
         continue;
       }
-      const auto policy_status = ReadDecayPolicy(*state->files, &policy);
+      const auto swept = std::exchange(state->swept, std::nullopt);
+      if (swept) policy = *swept;
+      const auto policy_status =
+          swept ? FileStatus::kOk : ReadDecayPolicy(*state->files, &policy);
       if (policy_status != FileStatus::kOk) state->files->Lock();
       if (policy_status != FileStatus::kOk || !policy.period_us) {
         state->changed.wait(lock);
@@ -146,7 +158,9 @@ void EncryptedProfile::StartDecay(const std::shared_ptr<RecordFileSystem>& files
       }
       // The same engine timer runs before CefInitialize and without any UI.
       // Binding native owners serializes against the standalone sweep here.
-      if (state->native) state->native();
+      if (swept) {
+        // Nothing is due yet.
+      } else if (state->native) state->native();
       else if (DecayBeforeAdmission(state->files) != FileStatus::kOk) state->files->Lock();
       state->changed.wait_for(lock, std::chrono::microseconds(
           std::min<int64_t>(policy.period_us, 60 * 1000000LL)));
@@ -159,6 +173,7 @@ FileStatus EncryptedProfile::SetDecayPolicy(DecayPolicy policy) {
   if (!files_ || busy_ || locking_) return FileStatus::kDenied;
   std::lock_guard decay_lock(decay_->mutex);
   const auto status = WriteDecayPolicy(*files_, policy);
+  decay_->swept.reset();
   decay_->changed.notify_all();
   return status;
 }
@@ -207,8 +222,8 @@ FileStatus EncryptedProfile::Create(const base::FilePath& path, KeySource& sourc
   status = RecordFileSystem::Create(path, std::move(profile_key),
                                       std::move(descriptor), &profile->files_);
   if (status == FileStatus::kOk) {
-    profile->StartDecay(profile->files_);
-    profile->StartCleanup(profile->files_);
+    profile->StartDecay(profile->files_, {});
+    profile->ObserveLeftovers(profile->files_);
     *out = std::move(profile);
   }
   return status;
@@ -244,6 +259,7 @@ FileStatus EncryptedProfile::Unlock(KeySource& source) {
   // Source callbacks can reenter state/Lock. A cancellation invalidates this
   // operation, but leaves busy set until its keys and opened store are wiped.
   std::shared_ptr<RecordFileSystem> opened;
+  DecayPolicy swept;
   auto status = [&] {
     std::vector<uint8_t> bootstrap;
     auto result = RecordFileSystem::ReadBootstrap(path_, &bootstrap);
@@ -276,6 +292,7 @@ FileStatus EncryptedProfile::Unlock(KeySource& source) {
     // Opened is private to this operation until policy loading, reference
     // pruning and key-first expiration have all completed successfully.
     if (result == FileStatus::kOk) result = DecayBeforeAdmission(opened);
+    if (result == FileStatus::kOk) result = ReadDecayPolicy(*opened, &swept);
     return result;
   }();
   std::shared_ptr<RecordFileSystem> old_locked;
@@ -288,8 +305,8 @@ FileStatus EncryptedProfile::Unlock(KeySource& source) {
     if (status == FileStatus::kOk) {
       old_locked = std::move(locked_files_);
       files_ = std::move(opened);
-      StartDecay(files_);
-      StartCleanup(files_);
+      StartDecay(files_, swept);
+      ObserveLeftovers(files_);
     }
     cleanup_pending = static_cast<bool>(opened);
     if (!cleanup_pending) {

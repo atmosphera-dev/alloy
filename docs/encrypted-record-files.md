@@ -85,8 +85,10 @@ new seals always obtain new OS randomness.
 ## Publication, handles and errors
 
 The coordinator serializes admission, mutations, namespace changes, commit and
-revocation. Its barrier admits callers in the order they came. Only a lock and
-the retirement of a deleted record go to the front of the line. A `Sync` that
+revocation. Its barrier admits callers in the order they came. Only a lock,
+the retirement of a deleted record and the calls on files of cookie databases go to
+the front of the line. Pages, deletions and locks wait for cookies, and a transaction
+is dozens of small calls that rarely publish; others get in between two of them. A `Sync` that
 waited while another publication covered its changes returns that result and
 does not publish again; an error of that publication is an error for everyone
 who waited. A lock and a deletion always publish. All handles to one file ID share a logical revision. Partial writes
@@ -136,7 +138,9 @@ it authenticates every map of the record and removes what is not reachable. It
 runs at the first store open of each record. Reading site settings does not
 start it, because their owner reads one file of every record after unlock. A
 background thread of the open profile walks the records that nobody opens, one
-at a time. It is woken again when a removed file's map could not be read. A
+at a time. It starts when the engine first uses the profile after an unlock, so never
+before `CefInitialize`, whose sandbox check forks and does not bear another thread
+that opens files. It is woken again when a removed file's map could not be read. A
 record that fails for the moment does not hold up the others and is retried
 with growing pauses, eight times at most. A lock stops any such walk between two
 objects. Damage it finds closes the profile, like damage found by any other

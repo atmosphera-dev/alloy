@@ -169,6 +169,38 @@ TEST_F(RecordBucketsTest, TimesFollowWithTheNextCommit) {
   EXPECT_EQ(1, (*entry)->use_count);
 }
 
+// A lock has to save them for all sites, and they only order evictions.
+TEST_F(RecordBucketsTest, TimesOfAllSitesCostOnePublication) {
+  std::vector<BucketInfo> made;
+  for (const char* site : {"https://alpha.test", "https://beta.test", "https://gamma.test", "http://localhost"}) {
+    made.push_back(Make(BucketInitParams::ForDefaultBucket(Key(site))));
+    made.push_back(Make(BucketInitParams(Key(site), "drafts")));
+  }
+  int publications = 0;
+  files_->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
+    if (fence == PublishFence::kRootRenamed) ++publications;
+    return FileStatus::kOk;
+  });
+  const auto later = base::Time::Now() + base::Hours(3);
+  for (const auto& bucket : made) {
+    ASSERT_EQ(QuotaError::kNone, table_->SetBucketLastAccessTime(bucket.id, later));
+    ASSERT_EQ(QuotaError::kNone, table_->SetBucketLastModifiedTime(bucket.id, later));
+  }
+  table_.reset();
+  EXPECT_EQ(1, publications);
+  files_->SetFaultForTesting({});
+  EXPECT_EQ(made.size(), AfterKill().size());
+  Restart();
+  EXPECT_EQ(made.size(), All().size());
+  for (const auto& bucket : made) {
+    const auto saved = table_->GetBucketInfoForTest(bucket.id);
+    ASSERT_TRUE(saved.has_value());
+    EXPECT_EQ(later, (*saved)->last_accessed);
+    EXPECT_EQ(later, (*saved)->last_modified);
+  }
+  EXPECT_TRUE(errors_.empty());
+}
+
 TEST_F(RecordBucketsTest, OtherKeysStayInMemory) {
   const auto alpha = url::Origin::Create(GURL("https://alpha.test"));
   using Ancestor = blink::mojom::AncestorChainBit;

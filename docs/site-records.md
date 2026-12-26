@@ -7,6 +7,12 @@ for IPs/hosts without a registrable domain), independent of scheme and port.
 Origins and StorageKeys inside that record retain their security boundaries.
 Opaque, file, data and about principals get no persistent record.
 
+A record holds the site's cookies with an expiry time, `localStorage`, IndexedDB, list
+of storage buckets and settings. Its other data lives in memory and ends with the
+context: [what an encrypted profile keeps](profile-modes.md#what-an-encrypted-profile-keeps).
+Deleting or decaying a record removes both, also while its pages and workers still
+write. A process that dies during a deletion leaves the site either complete or gone.
+
 ## List
 
 On browser UI after `CefInitialize`, call

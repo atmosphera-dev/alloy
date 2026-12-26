@@ -475,6 +475,14 @@ void RevokeAlloyEmbeddedSite(BrowserContext& context,
   }
 }
 
+scoped_refptr<alloy::site_records::EmbeddedState> GetAlloyFirstPartyState(
+    BrowserContext& context, const url::Origin& origin) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  auto* data = Context(context);
+  auto* registry = data ? data->registry() : nullptr;
+  return registry ? registry->ResolveFirstParty(origin.GetURL(), origin).first_party_state : nullptr;
+}
+
 base::OnceClosure BeginAlloyFirstPartyRetirement(BrowserContext& context,
                                                 const GURL& site) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);

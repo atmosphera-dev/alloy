@@ -259,6 +259,8 @@ struct RecordFileState {
   ~RecordFileState() { Cleanse(pending_append); }
   bool linked = true;
   bool dirty = false;
+  // Changes elsewhere that this file can undo. See RecordFile::HoldRoom().
+  uint64_t held_bytes = 0;
   size_t handles = 0;
   std::map<const RecordFile*, RecordFileLock> locks;
 };
@@ -766,20 +768,38 @@ struct RecordFileSystem::Impl {
     }
   }
 
+  // Everything accepted that the disk still has to take, except what |writer|
+  // buffers: its next write counts that itself.
+  uint64_t PromisedBytes(const RecordFileState* writer) const {
+    uint64_t bytes = catalogue_objects->staged_bytes();
+    for (const auto& [id, record] : records) {
+      bytes += record->objects->staged_bytes();
+      for (const auto& [file_id, file] : record->files) {
+        if (file->dirty) {
+          bytes += SealedEntryBound();
+        }
+        if (file.get() != writer && !file->pending_append.empty()) {
+          bytes += SealedContentBound(file->pending_append.size());
+        }
+        if (file->held_bytes) {
+          bytes += SealedContentBound(file->held_bytes);
+        }
+      }
+    }
+    return bytes;
+  }
+
   // Asked before a store adds data, so that a full disk is an answer to the
   // store and not a failed publication, which has to close the profile. The
   // settings owner is not asked: it lives on the reserve, like deletion.
   FileStatus CheckRoom(const Record& record, StorePurpose purpose,
-                       uint64_t bytes) const {
+                       uint64_t bytes,
+                       const RecordFileState* writer = nullptr) const {
     if (record.profile_private || purpose == StorePurpose::kSiteSettings) {
       return FileStatus::kOk;
     }
-    uint64_t staged = catalogue_objects->staged_bytes();
-    for (const auto& [id, other] : records) {
-      staged += other->objects->staged_bytes();
-    }
-    return HasRoomToWrite(free_space ? free_space() : root->FreeSpace(), staged,
-                          bytes)
+    return HasRoomToWrite(free_space ? free_space() : root->FreeSpace(),
+                          PromisedBytes(writer), bytes)
                ? FileStatus::kOk : FileStatus::kNoSpace;
   }
 
@@ -1959,7 +1979,8 @@ FileStatus RecordFile::Read(uint64_t offset, base::span<uint8_t> bytes,
   return owner->impl_->Observe(status);
 }
 
-FileStatus RecordFile::Write(uint64_t offset, base::span<const uint8_t> bytes) {
+FileStatus RecordFile::Write(uint64_t offset, base::span<const uint8_t> bytes,
+                             RecordRoom room) {
   const auto owner = owner_.lock();
   if (!owner) {
     return FileStatus::kDenied;
@@ -1968,9 +1989,10 @@ FileStatus RecordFile::Write(uint64_t offset, base::span<const uint8_t> bytes) {
   RecordFileSystem::Impl::Record* record;
   auto status = owner->impl_->CheckHandle(*this, StorageAccess::kWriteRecordFiles,
                                           &record);
-  if (status == FileStatus::kOk) {
+  if (status == FileStatus::kOk && room == RecordRoom::kAsk) {
     status = owner->impl_->CheckRoom(*record, purpose_,
-                                     state_->pending_append.size() + bytes.size());
+                                     state_->pending_append.size() + bytes.size(),
+                                     state_.get());
   }
   if (status == FileStatus::kOk) status = owner->impl_->FlushAppend(*record, *state_);
   if (status == FileStatus::kOk) {
@@ -1983,6 +2005,16 @@ FileStatus RecordFile::Write(uint64_t offset, base::span<const uint8_t> bytes) {
   return owner->impl_->Observe(status);
 }
 
+FileStatus RecordFile::HoldRoom(uint64_t bytes) {
+  const auto owner = owner_.lock();
+  if (!owner) return FileStatus::kDenied;
+  std::lock_guard lock(owner->impl_->mutex);
+  RecordFileSystem::Impl::Record* record;
+  const auto status = owner->impl_->CheckHandle(*this, StorageAccess::kReadRecordFiles, &record);
+  if (status == FileStatus::kOk) state_->held_bytes = bytes;
+  return status;
+}
+
 FileStatus RecordFile::AppendBuffered(base::span<const uint8_t> bytes) {
   const auto owner = owner_.lock();
   if (!owner) return FileStatus::kDenied;
@@ -1990,25 +2022,35 @@ FileStatus RecordFile::AppendBuffered(base::span<const uint8_t> bytes) {
   RecordFileSystem::Impl::Record* record;
   auto status = owner->impl_->CheckHandle(*this, StorageAccess::kWriteRecordFiles, &record);
   if (status != FileStatus::kOk) return status;
-  const uint64_t length = state_->contents->root().length + state_->pending_append.size();
+  auto& pending = state_->pending_append;
+  const uint64_t length = state_->contents->root().length + pending.size();
   if (bytes.size() > EncryptedFileContents::kMaxLength - length) return FileStatus::kInvalid;
-  status = owner->impl_->CheckRoom(*record, purpose_,
-                                   state_->pending_append.size() + bytes.size());
-  if (status != FileStatus::kOk) return status;
+  status = owner->impl_->CheckRoom(*record, purpose_, pending.size() + bytes.size(),
+                                   state_.get());
+  if (status != FileStatus::kOk || bytes.empty()) return status;
   constexpr size_t kLimit = 32768;
-  state_->pending_append.reserve(kLimit);  // Never reallocate uncleansed data.
-  while (!bytes.empty()) {
-    const size_t amount = std::min(bytes.size(), kLimit - state_->pending_append.size());
-    const auto part = bytes.first(amount);
-    state_->pending_append.insert(state_->pending_append.end(), part.begin(), part.end());
-    state_->dirty = true;
-    state_->entry.modified_us = NowMicros();
-    bytes = bytes.subspan(amount);
-    if (state_->pending_append.size() == kLimit) {
-      status = owner->impl_->FlushAppend(*record, *state_);
-      if (status != FileStatus::kOk) return owner->impl_->Observe(status);
+  const size_t total = pending.size() + bytes.size();
+  // Full pieces go to the file in one write, which changes nothing if it fails.
+  // The rest fits into the buffer, and that cannot fail.
+  if (const size_t full = total - total % kLimit) {
+    auto content = bytes.first(full - pending.size());
+    bytes = bytes.subspan(content.size());
+    WipedBytes joined;
+    if (!pending.empty()) {
+      joined.bytes.reserve(full);
+      joined.bytes.insert(joined.bytes.end(), pending.begin(), pending.end());
+      joined.bytes.insert(joined.bytes.end(), content.begin(), content.end());
+      content = joined.bytes;
     }
+    status = state_->contents->Write(state_->contents->root().length, content);
+    if (status != FileStatus::kOk) return owner->impl_->Observe(status);
+    Cleanse(pending);
+    pending.clear();
   }
+  pending.reserve(kLimit);  // Never reallocate uncleansed data.
+  pending.insert(pending.end(), bytes.begin(), bytes.end());
+  state_->dirty = true;
+  state_->entry.modified_us = NowMicros();
   return FileStatus::kOk;
 }
 

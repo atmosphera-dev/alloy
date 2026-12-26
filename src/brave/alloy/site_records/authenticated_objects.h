@@ -98,13 +98,18 @@ struct DiskSpace {
   std::optional<uint64_t> files;
 };
 
-// Whether a store may write |write_bytes| more while |staged_bytes| of sealed
-// objects still wait. A reserve stays free for what must work on a full disk:
-// publishing accepted work, settings, and deleting a site to make room. Zero
-// bytes asks for a name only. That may use half of the reserve, because SQLite
-// creates an empty log just to read a database.
+// The most that |content_bytes| become as sealed objects, their map included.
+uint64_t SealedContentBound(uint64_t content_bytes);
+// The same for the new entry of one changed file, up to the catalogue.
+uint64_t SealedEntryBound();
+
+// Whether a store may write |write_bytes| more while |waiting_bytes| of sealed
+// objects are promised to earlier work. A reserve stays free for what must work
+// on a full disk: publishing accepted work, settings, and deleting a site to
+// make room. Zero bytes asks for a name only. That may use half of the reserve,
+// because SQLite creates an empty log just to read a database.
 bool HasRoomToWrite(const DiskSpace& space,
-                    uint64_t staged_bytes,
+                    uint64_t waiting_bytes,
                     uint64_t write_bytes);
 
 struct ObjectRef {

@@ -208,6 +208,15 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
   std::unique_ptr<Impl> impl_;
 };
 
+// What a write asks of a disk that is nearly full.
+enum class RecordRoom {
+  // New data, refused before it would touch the reserve.
+  kAsk,
+  // Undoes accepted work, or ends it. HoldRoom() kept this room free, and a
+  // refusal would leave the store broken instead of unchanged.
+  kHeld,
+};
+
 // A handle shares file identity and current logical revision with other handles
 // in the coordinator. Rename preserves identity; unlink/replace detaches the
 // name while keeping old handles usable until close or generation revocation.
@@ -218,9 +227,15 @@ class RecordFile {
   RecordFile(const RecordFile&) = delete;
   RecordFile& operator=(const RecordFile&) = delete;
   FileStatus Read(uint64_t offset, base::span<uint8_t> bytes, size_t* read);
-  FileStatus Write(uint64_t offset, base::span<const uint8_t> bytes);
+  FileStatus Write(uint64_t offset,
+                   base::span<const uint8_t> bytes,
+                   RecordRoom room = RecordRoom::kAsk);
+  // This file can undo |bytes| of changes to others. Until the last handle
+  // closes or the number changes, every store leaves the room to do so.
+  FileStatus HoldRoom(uint64_t bytes);
   // Bounded coordinator-owned append buffering; all file operations observe
-  // pending bytes and lock/revoke wipes them together with the file keys.
+  // pending bytes and lock/revoke wipes them together with the file keys. A
+  // refused append takes nothing.
   FileStatus AppendBuffered(base::span<const uint8_t> bytes);
   FileStatus FlushBuffered();
   FileStatus SetLength(uint64_t length);

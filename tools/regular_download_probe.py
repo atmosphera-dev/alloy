@@ -214,7 +214,11 @@ class App:
         self.events = []
         self.arrivals = queue.Queue()
         threading.Thread(target=self.read, daemon=True).start()
-        self.wait('ready', 'app')
+        try:
+            self.wait('ready', 'app')
+        except BaseException:
+            self.close()  # The caller never gets this object, so nobody else could.
+            raise
 
     def read(self):
         for line in self.process.stdout:
@@ -239,7 +243,10 @@ class App:
                 if row['event'] == event and row['name'] == name and matches(row):
                     return row
             try:
-                row = self.arrivals.get(timeout=max(0.01, deadline - time.monotonic()))
+                left = deadline - time.monotonic()
+                if left <= 0:  # A busy page always has another event to offer.
+                    raise queue.Empty
+                row = self.arrivals.get(timeout=left)
             except queue.Empty:
                 raise Missing(f'No {event} for {name}; last events: {self.events[-6:]}') from None
             if row is None:

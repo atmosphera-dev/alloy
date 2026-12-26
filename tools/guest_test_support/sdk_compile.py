@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Compile a public C++ SDK consumer with the selected CEF build's toolchain."""
+import os
 import subprocess
 
 
@@ -35,5 +36,31 @@ def compile_consumer(source, binary, out, evidence, *, support=(), sdk_root=None
         for command in (*commands, link_command):
             print(' '.join(map(str, command)), file=stream, flush=True)
             result = subprocess.run(command, cwd=src, env=env, stdout=stream, stderr=subprocess.STDOUT)
+            if result.returncode:
+                raise RuntimeError(f'{source.name} build exited {result.returncode}; see {log}')
+
+
+SDK_PROJECT = """cmake_minimum_required(VERSION 3.20)
+project(consumer LANGUAGES C CXX)
+add_subdirectory("{sdk}" alloy-sdk)
+add_executable({name} "{source}")
+target_compile_options({name} PRIVATE -Wall -Wextra -Werror -Wno-unused-parameter -fno-exceptions -fno-rtti)
+target_link_libraries({name} PRIVATE Alloy::wrapper)
+set_target_properties({name} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "{folder}")
+"""
+
+
+def compile_with_sdk(source, binary, sdk, evidence):
+    """Compile a public C++ SDK consumer as an app would: CMake and the unpacked SDK only."""
+    project = evidence / 'project'
+    project.mkdir()
+    (project / 'CMakeLists.txt').write_text(SDK_PROJECT.format(
+        sdk=sdk, name=binary.name, source=source, folder=binary.parent))
+    log = evidence / 'build.log'
+    with log.open('x') as stream:
+        for command in (['cmake', '-S', project, '-B', project / 'build', '-DCMAKE_BUILD_TYPE=Release'],
+                        ['cmake', '--build', project / 'build', '--parallel', str(os.cpu_count())]):
+            print(' '.join(map(str, command)), file=stream, flush=True)
+            result = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT)
             if result.returncode:
                 raise RuntimeError(f'{source.name} build exited {result.returncode}; see {log}')

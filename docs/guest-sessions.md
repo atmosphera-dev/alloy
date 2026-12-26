@@ -111,6 +111,18 @@ supplies what an address bar and its buttons need. The first call follows
 but the latest state always arrives, after the events that caused it. `url` is
 the last committed URL and may be empty.
 
+## Untrusted certificates
+
+A guest refuses every certificate it does not trust, by itself and in every
+view, frame, worker and WebSocket. Nothing in a guest can accept one: not a
+stored exception, a localhost switch, DevTools or a warning page.
+
+A refused navigation completes with the certificate error, for example
+`ERR_CERT_AUTHORITY_INVALID` (-202), and the view shows Chromium's plain error
+page. It has no link, key sequence or script call that continues. A refused
+resource fails like any network error. The app cannot decide about certificates
+yet. `tools/guest_certificate_probe.py` checks this against self-signed servers.
+
 ## Sequences, ownership and shutdown
 
 | # | Contract | Behavior |

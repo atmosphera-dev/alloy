@@ -103,8 +103,9 @@ Creating, renaming and removing names, and replacing settings, write their
 objects before they change live state. If the disk refuses one, the operation
 fails, nothing has changed and the profile stays open.
 
-`Sync` writes what still waits, fsyncs each object, then their directory. It
-publishes the new file/
+`Sync` writes what still waits, fsyncs each object, then their directories. Each
+of these steps is finished for all changed records before the next one starts,
+so that many changed sites share the filesystem's own commits. It publishes the new file/
 namespace/record roots in the encrypted catalogue, fsyncs a fresh opaque root
 sibling, atomically renames it over `root`, then fsyncs the root directory.
 Only the catalogue-selected roots are authoritative. Completed non-fsync writes

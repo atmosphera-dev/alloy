@@ -260,6 +260,92 @@ TEST_F(RecordFileBatchTest, FencesKeepTheirOrder) {
             first(PublishFence::kObsoleteObjectsUnlinked, record));
 }
 
+// Many changed records are published together, one step at a time for all.
+class RecordFileManyTest : public RecordFileBatchTest {
+ protected:
+  static constexpr int kRecords = 20;
+  static std::string Site(int i) {
+    return "https://site" + std::to_string(i) + ".example/";
+  }
+  std::shared_ptr<RecordFile> OpenIn(int i, RecordOpen mode) {
+    RecordInfo record;
+    Resolve(Site(i), mode == RecordOpen::kCreate, &record);
+    std::shared_ptr<RecordFile> file;
+    EXPECT_EQ(FileStatus::kOk, fs_->OpenFile(fs_->Capability(record.id, kPurpose),
+                                             kPurpose, "database", mode, &file));
+    return file;
+  }
+  void WriteAll(char fill) {
+    files_.resize(kRecords);
+    for (int i = 0; i < kRecords; ++i) {
+      if (!files_[i]) files_[i] = OpenIn(i, RecordOpen::kCreate);
+      // More objects than one batch takes.
+      Write(files_[i], 0, Pages(4, fill));
+    }
+  }
+  std::vector<std::shared_ptr<RecordFile>> files_;
+};
+
+TEST_F(RecordFileManyTest, EachStepIsDoneForAllBeforeTheNext) {
+  WriteAll('a');
+  ASSERT_EQ(FileStatus::kOk, fs_->Sync());
+  WriteAll('b');
+  std::vector<PublishFence> seen;
+  std::set<base::FilePath> unsynced;
+  fs_->SetFaultForTesting([&](PublishFence fence, const base::FilePath& path) {
+    seen.push_back(fence);
+    if (fence == PublishFence::kObjectWritten) unsynced.insert(path);
+    if (fence == PublishFence::kObjectSynced) unsynced.erase(path);
+    if (fence == PublishFence::kObjectsDirectorySynced) EXPECT_TRUE(unsynced.empty());
+    return FileStatus::kOk;
+  });
+  ASSERT_EQ(FileStatus::kOk, fs_->Sync());
+  fs_->SetFaultForTesting({});
+  // Runs of the same step: one for the records and one for the catalogue, not
+  // one per record.
+  const auto runs = [&](PublishFence wanted) {
+    int count = 0;
+    for (size_t i = 0; i < seen.size(); ++i) {
+      count += seen[i] == wanted && (i == 0 || seen[i - 1] != wanted);
+    }
+    return count;
+  };
+  EXPECT_EQ(2, std::ranges::count(seen, PublishFence::kAllObjectsSynced));
+  EXPECT_EQ(2, std::ranges::count(seen, PublishFence::kAllDirectoriesSynced));
+  EXPECT_EQ(2, runs(PublishFence::kObjectsDirectorySynced));
+  EXPECT_EQ(2, runs(PublishFence::kObsoleteObjectsUnlinked));
+  EXPECT_EQ(2, runs(PublishFence::kObsoleteDirectorySynced));
+  EXPECT_EQ(kRecords + 1, std::ranges::count(seen, PublishFence::kObjectsDirectorySynced));
+  EXPECT_EQ(kRecords + 1, std::ranges::count(seen, PublishFence::kObsoleteDirectorySynced));
+}
+
+TEST_F(RecordFileManyTest, AFailedFlushPublishesNoneOfThem) {
+  for (auto broken : {PublishFence::kObjectSynced, PublishFence::kAllObjectsSynced,
+                      PublishFence::kObjectsDirectorySynced,
+                      PublishFence::kAllDirectoriesSynced}) {
+    SCOPED_TRACE(static_cast<int>(broken));
+    WriteAll('a');
+    ASSERT_EQ(FileStatus::kOk, fs_->Sync());
+    WriteAll('b');
+    int count = 0;
+    fs_->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
+      // Not the first one, so that some records have come further than others.
+      return fence == broken && (++count == 5 || broken == PublishFence::kAllObjectsSynced ||
+                                 broken == PublishFence::kAllDirectoriesSynced)
+                 ? FileStatus::kIo : FileStatus::kOk;
+    });
+    EXPECT_EQ(FileStatus::kIo, fs_->Sync());
+    EXPECT_FALSE(fs_->unlocked());
+    files_.clear();
+    fs_.reset();
+    Unlock();
+    for (int i = 0; i < kRecords; ++i) {
+      files_.push_back(OpenIn(i, RecordOpen::kOpen));
+      EXPECT_EQ(Pages(4, 'a'), Read(files_[i], 5 * kPage));
+    }
+  }
+}
+
 // The walk that runs at the first store open deletes every object it cannot
 // reach and fails on every one it misses. If it changes nothing, the listing
 // was exactly the reachable set.

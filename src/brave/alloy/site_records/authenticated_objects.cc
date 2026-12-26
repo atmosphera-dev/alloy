@@ -424,86 +424,106 @@ void ObjectDirectory::Unstage(
 }
 
 FileStatus ObjectDirectory::WriteStaged() {
-  // Bounds the open descriptors, not the data: a batch is only about speed.
-  constexpr size_t kBatch = 128;
-  while (!staged_order_.empty()) {
-    std::vector<ObjectId> ids;
-    for (const auto& [sequence, id] : staged_order_) {
-      ids.push_back(id);
-      if (ids.size() == kBatch) {
-        break;
-      }
-    }
-    const auto status = WriteBatch(ids);
-    if (status != FileStatus::kOk) {
-      return status;
-    }
-  }
-  return FileStatus::kOk;
+  ObjectDirectory* const self = this;
+  return WriteAllStaged(base::span_from_ref(self));
 }
 
-FileStatus ObjectDirectory::WriteBatch(base::span<const ObjectId> ids) {
-  std::vector<std::pair<ObjectId, base::File>> files;
-  const auto status = [&] {
+FileStatus ObjectDirectory::WriteAllStaged(
+    base::span<ObjectDirectory* const> directories) {
+  // Bounds the open descriptors, not the data: a batch is only about speed.
+  constexpr size_t kBatch = 128;
+  std::vector<BatchObject> batch;
+  const auto write = [&] {
+    const auto status = WriteBatch(batch);
+    batch.clear();
+    return status;
+  };
+  for (ObjectDirectory* directory : directories) {
+    // A batch that is written changes this list.
+    std::vector<ObjectId> ids;
+    for (const auto& [sequence, id] : directory->staged_order_) {
+      ids.push_back(id);
+    }
     for (const auto& id : ids) {
-      const auto name = ObjectName(id);
-      // This object's own torn file, and no other, may make way for it.
-      if (torn_.contains(id)) {
-        if (unlinkat(directory_.GetPlatformFile(), name.c_str(), 0) != 0 &&
-            errno != ENOENT) {
-          return WriteError();
+      batch.emplace_back(directory, id, base::File());
+      if (batch.size() == kBatch) {
+        const auto status = write();
+        if (status != FileStatus::kOk) {
+          return status;
         }
-        torn_.erase(id);
       }
-      // O_EXCL is also a collision detector: never write into another object.
-      base::File file(HANDLE_EINTR(openat(
-          directory_.GetPlatformFile(), name.c_str(),
-          O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)));
-      if (!file.IsValid()) {
-        return WriteError();
-      }
-      files.emplace_back(id, std::move(file));
-      auto& written = files.back().second;
-      if (!written.WriteAndCheck(0, staged_.at(id).ciphertext)) {
-        return WriteError();
-      }
-      const auto result =
-          Fault(PublishFence::kObjectWritten, path_.AppendASCII(name));
+    }
+  }
+  return batch.empty() ? FileStatus::kOk : write();
+}
+
+FileStatus ObjectDirectory::CreateStaged(BatchObject& object) {
+  const auto name = ObjectName(object.id);
+  // This object's own torn file, and no other, may make way for it.
+  if (torn_.contains(object.id)) {
+    if (unlinkat(directory_.GetPlatformFile(), name.c_str(), 0) != 0 &&
+        errno != ENOENT) {
+      return WriteError();
+    }
+    torn_.erase(object.id);
+  }
+  // O_EXCL is also a collision detector: never write into another object.
+  base::File file(HANDLE_EINTR(openat(
+      directory_.GetPlatformFile(), name.c_str(),
+      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)));
+  if (!file.IsValid()) {
+    return WriteError();
+  }
+  object.file = std::move(file);
+  if (!object.file.WriteAndCheck(0, staged_.at(object.id).ciphertext)) {
+    return WriteError();
+  }
+  const auto status = Fault(PublishFence::kObjectWritten, path_.AppendASCII(name));
+  if (status == FileStatus::kOk) {
+    // Only a hint, so that the flushes wait for one another's I/O. Each object
+    // still gets its own flush, and that one reports every error.
+    sync_file_range(object.file.GetPlatformFile(), 0, 0, SYNC_FILE_RANGE_WRITE);
+  }
+  return status;
+}
+
+FileStatus ObjectDirectory::WriteBatch(base::span<BatchObject> batch) {
+  const auto status = [&] {
+    for (auto& object : batch) {
+      const auto result = object.directory->CreateStaged(object);
       if (result != FileStatus::kOk) {
         return result;
       }
-      // Only a hint, so that the flushes below wait for one another's I/O. Each
-      // object still gets its own flush, and that one reports every error.
-      sync_file_range(written.GetPlatformFile(), 0, 0, SYNC_FILE_RANGE_WRITE);
     }
-    auto result = Fault(PublishFence::kObjectBatchWritten, path_);
+    const auto& last = *batch.back().directory;
+    auto result = last.Fault(PublishFence::kObjectBatchWritten, last.path_);
     if (result != FileStatus::kOk) {
       return result;
     }
-    for (auto& [id, file] : files) {
-      if (!file.Flush()) {
+    for (auto& object : batch) {
+      if (!object.file.Flush()) {
         return WriteError();
       }
-      result = Fault(PublishFence::kObjectSynced,
-                     path_.AppendASCII(ObjectName(id)));
+      result = object.directory->Fault(
+          PublishFence::kObjectSynced,
+          object.directory->path_.AppendASCII(ObjectName(object.id)));
       if (result != FileStatus::kOk) {
         return result;
       }
     }
     return FileStatus::kOk;
   }();
-  if (status == FileStatus::kOk) {
-    for (const auto& id : ids) {
-      Unstage(staged_.find(id));
-    }
-    return status;
-  }
-  // Remove torn or unflushed files at once. Their ciphertext is still staged,
-  // so accepted state stays complete and a later attempt writes whole files.
-  for (const auto& [id, file] : files) {
-    if (unlinkat(directory_.GetPlatformFile(), ObjectName(id).c_str(), 0) != 0 &&
-        errno != ENOENT) {
-      torn_.insert(id);
+  for (const auto& object : batch) {
+    auto& directory = *object.directory;
+    if (status == FileStatus::kOk) {
+      directory.Unstage(directory.staged_.find(object.id));
+    } else if (object.file.IsValid() &&
+               unlinkat(directory.directory_.GetPlatformFile(),
+                        ObjectName(object.id).c_str(), 0) != 0 &&
+               errno != ENOENT) {
+      // Torn or unflushed files go at once. Their ciphertext is still staged, so
+      // accepted state stays complete and a later attempt writes whole files.
+      directory.torn_.insert(object.id);
     }
   }
   return status;
@@ -522,24 +542,44 @@ void ObjectDirectory::Retire(const ObjectId& id) {
 }
 
 FileStatus ObjectDirectory::UnlinkObsolete() {
-  if (obsolete_.empty()) {
-    return FileStatus::kOk;
-  }
-  for (const auto& id : obsolete_) {
-    if (unlinkat(directory_.GetPlatformFile(), ObjectName(id).c_str(), 0) != 0 &&
-        errno != ENOENT) {
-      return FileStatus::kIo;
+  ObjectDirectory* const self = this;
+  return UnlinkAllObsolete(base::span_from_ref(self));
+}
+
+FileStatus ObjectDirectory::UnlinkAllObsolete(
+    base::span<ObjectDirectory* const> directories) {
+  for (ObjectDirectory* directory : directories) {
+    if (directory->obsolete_.empty()) {
+      continue;
+    }
+    for (const auto& id : directory->obsolete_) {
+      if (unlinkat(directory->directory_.GetPlatformFile(),
+                   ObjectName(id).c_str(), 0) != 0 &&
+          errno != ENOENT) {
+        return FileStatus::kIo;
+      }
+    }
+    const auto status =
+        directory->Fault(PublishFence::kObsoleteObjectsUnlinked, directory->path_);
+    if (status != FileStatus::kOk) {
+      return status;
     }
   }
-  const auto status = Fault(PublishFence::kObsoleteObjectsUnlinked, path_);
-  if (status != FileStatus::kOk) {
-    return status;
+  for (ObjectDirectory* directory : directories) {
+    if (directory->obsolete_.empty()) {
+      continue;
+    }
+    if (!directory->directory_.Flush()) {
+      return FileStatus::kIo;
+    }
+    directory->obsolete_.clear();
+    const auto status =
+        directory->Fault(PublishFence::kObsoleteDirectorySynced, directory->path_);
+    if (status != FileStatus::kOk) {
+      return status;
+    }
   }
-  if (!directory_.Flush()) {
-    return FileStatus::kIo;
-  }
-  obsolete_.clear();
-  return Fault(PublishFence::kObsoleteDirectorySynced, path_);
+  return FileStatus::kOk;
 }
 
 DiskSpace ObjectDirectory::FreeSpace() const {
@@ -629,14 +669,34 @@ FileStatus ObjectDirectory::Read(ObjectType type,
 }
 
 FileStatus ObjectDirectory::Sync() {
-  const auto status = WriteStaged();
+  ObjectDirectory* const self = this;
+  return SyncAll(base::span_from_ref(self));
+}
+
+FileStatus ObjectDirectory::SyncAll(
+    base::span<ObjectDirectory* const> directories) {
+  if (directories.empty()) {
+    return FileStatus::kOk;
+  }
+  const auto& last = *directories.back();
+  auto status = WriteAllStaged(directories);
+  if (status == FileStatus::kOk) {
+    status = last.Fault(PublishFence::kAllObjectsSynced, last.path_);
+  }
   if (status != FileStatus::kOk) {
     return status;
   }
-  if (!directory_.Flush()) {
-    return FileStatus::kIo;
+  for (ObjectDirectory* directory : directories) {
+    if (!directory->directory_.Flush()) {
+      return FileStatus::kIo;
+    }
+    status = directory->Fault(PublishFence::kObjectsDirectorySynced,
+                              directory->path_);
+    if (status != FileStatus::kOk) {
+      return status;
+    }
   }
-  return Fault(PublishFence::kObjectsDirectorySynced, path_);
+  return last.Fault(PublishFence::kAllDirectoriesSynced, last.path_);
 }
 
 FileStatus ObjectDirectory::ReadBootstrap(std::vector<uint8_t>* out) const {

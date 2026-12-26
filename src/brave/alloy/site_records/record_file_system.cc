@@ -863,6 +863,9 @@ struct RecordFileSystem::Impl {
     }
     auto next_catalogue = catalogue;
     ObjectUpdate catalogue_update(*catalogue_objects);
+    // One step at a time for all changed records: their objects, then their
+    // directories, then the catalogue that names them, then the root.
+    std::vector<ObjectDirectory*> changed;
     for (auto& [id, record] : records) {
       auto names = record->names;
       ObjectUpdate names_update(*record->objects);
@@ -881,10 +884,15 @@ struct RecordFileSystem::Impl {
       record->names = names;
       names_update.Accept();
       if (record->dirty) {
-        status = record->objects->Sync();
-        if (status != FileStatus::kOk) {
-          return status;
-        }
+        changed.push_back(record->objects.get());
+      }
+    }
+    status = ObjectDirectory::SyncAll(changed);
+    if (status != FileStatus::kOk) {
+      return status;
+    }
+    for (auto& [id, record] : records) {
+      if (record->dirty) {
         status = PutRecord(*record, &next_catalogue, &catalogue_update);
         if (status != FileStatus::kOk) {
           return status;
@@ -925,11 +933,14 @@ struct RecordFileSystem::Impl {
       // must complete authenticated cleanup before admitting records again.
       return FileStatus::kCommitUncertain;
     }
+    std::vector<ObjectDirectory*> all;
     for (auto& [id, record] : records) {
-      status = record->objects->UnlinkObsolete();
-      if (status != FileStatus::kOk) {
-        return FileStatus::kCommitUncertain;
-      }
+      all.push_back(record->objects.get());
+    }
+    if (ObjectDirectory::UnlinkAllObsolete(all) != FileStatus::kOk) {
+      return FileStatus::kCommitUncertain;
+    }
+    for (auto& [id, record] : records) {
       record->dirty = false;
       for (auto& [file_id, file] : record->files) {
         file->dirty = false;

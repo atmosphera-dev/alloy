@@ -85,11 +85,10 @@ if(phase==='live'){
   await value(a,`(async()=>{const registration=await navigator.serviceWorker.register('/service.js');
     await navigator.serviceWorker.ready;return new Promise(resolve=>{const channel=new MessageChannel();
     channel.port1.onmessage=resolve;registration.active.postMessage('ready',[channel.port2])})})()`);
-  const before=await(await fetch('http://127.0.0.1:'+port+'/json/list')).json();
   // CEF's dedicated targets can omit their URL even after the worker has
   // executed. Their browser-owned parentId is canonical creation ownership;
   // nested workers point to their creator worker rather than a page target.
-  const ancestry=new Map(before.map(t=>[t.id,t]));
+  let before=[],ownedBefore=[],ancestry=new Map();
   function ownsTarget(target,seen=new Set()){
     if(seen.has(target.id))throw Error('cyclic native target ancestry');
     seen.add(target.id);
@@ -100,9 +99,20 @@ if(phase==='live'){
     const parent=ancestry.get(target.parentId);
     return !!parent&&ownsTarget(parent,seen);
   }
-  const ownedBefore=before.filter(t=>ownsTarget(t));
-  const dedicated=ownedBefore.filter(t=>t.type==='worker');
-  check(dedicated.length===2&&dedicated.some(t=>dedicated.some(parent=>parent.id===t.parentId)),
+  function dedicatedReady(){
+    const dedicated=ownedBefore.filter(t=>t.type==='worker');
+    return dedicated.length===2&&dedicated.some(t=>dedicated.some(parent=>parent.id===t.parentId));
+  }
+  // The worker of the noise step is terminated, but can still be listed for a
+  // moment. One that stays, or an owned one that is missing, fails below.
+  for(let attempt=0;attempt<100;++attempt){
+    before=await(await fetch('http://127.0.0.1:'+port+'/json/list')).json();
+    ancestry=new Map(before.map(t=>[t.id,t]));
+    ownedBefore=before.filter(t=>ownsTarget(t));
+    if(dedicatedReady())break;
+    await new Promise(resolve=>setTimeout(resolve,100));
+  }
+  check(dedicatedReady(),
     'actual dedicated/nested alpha ownership missing '+JSON.stringify(before));
   check(ownedBefore.some(t=>t.type==='shared_worker')&&ownedBefore.some(t=>t.type==='service_worker'),
     'actual alpha shared/service worker missing '+JSON.stringify(before));

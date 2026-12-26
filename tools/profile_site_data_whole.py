@@ -34,6 +34,8 @@ MANY = 300
 # So many sites were written just before a lock.
 CHANGED_SITES = (8, 24, 64)
 DAMAGED_FILES = 30
+# Damaged files per store that are found while two pages navigate, and how often each page does.
+MOVING_FILES, MOVES = 5, 150
 
 WRITERS = r'''
 // Runs in pages, workers and service workers. One key per writer in each store.
@@ -192,6 +194,11 @@ class WriterHandler(SiteHandler):
             self.reply('text/html', b'<!doctype html><body><script src="/writers.js"></script><script src="/helpers.js"></script></body>')
         elif url.path == '/damaged':
             self.reply('text/html', b'<!doctype html><script src="/writers.js"></script><script>reportDamaged()</script>')
+        elif url.path == '/moving':
+            # Each document commits and leaves for the next one at once.
+            self.reply('text/html', """<!doctype html><script>
+const next=Number(new URLSearchParams(location.search).get('n')||0)+1;localStorage.sdmark_moving=next;
+if(next<%d)location.replace('/moving?n='+next);else document.title='ALLOY_ENCRYPTED:1:finish'</script>""".replace('%d', str(MOVES)).encode())
         elif url.path == '/frame-tools':
             self.reply('text/html', FRAME)
         elif url.path == '/writers.js':
@@ -589,6 +596,7 @@ class Whole:
                 damage(copy/file, way)
                 broken = (copy/file).read_bytes() if (copy/file).exists() else None
                 found = self.damaged_run(run, copy, page, writer)
+                self.closed_with_error(run, file, name)
                 end = outcome(found, value, self.event(run, 'unlocked'))
                 outcomes[end] = outcomes.get(end, 0)+1
                 self.results.append(dict(row=10, case='a file is '+way, url=file, kind=name, ok=end != 'empty', expected=value, found=found))
@@ -604,8 +612,26 @@ class Whole:
                         self.results.append(dict(row=10, case='nothing is lost once the file is back', url=file, kind=name,
                                                  ok=bool(found) and set(found) == {value}, expected=value, found=found))
                 shutil.rmtree(copy)
+            for number, file in enumerate(spread(files, MOVING_FILES)):
+                run, copy = f'moving-{name}-{number}', self.root/f'moving-{name}-{number}'
+                shutil.copytree(original, copy)
+                damage(copy/file, ('changed', 'cut', 'removed')[number % 3])
+                self.phase(run, 'data-damaged', copy, None, urls=[page+'moving', page+'moving'])
+                end = ('closed' if self.closed_with_error(run, file, name) else
+                       'locked out' if self.event(run, 'refused') else 'unharmed')
+                outcomes['moving '+end] = outcomes.get('moving '+end, 0)+1
+                shutil.rmtree(copy)
+            self.boolean(10, 'control: damage is noticed while pages navigate', name, outcomes.get('moving closed'), outcomes)
             self.reports.append(f'damage {name}: {len(files)} files, {outcomes}')
             self.boolean(10, 'control: damage behind the password is noticed', name, outcomes.get('error'), outcomes)
+
+    def closed_with_error(self, run, file, name):
+        """Whether the profile closed by itself. It then has to say why."""
+        closed = self.event(run, 'closed')
+        if closed:
+            self.results.append(dict(row=10, case='a profile that closes by itself reports an error', url=file, kind=name,
+                                     ok=closed['result'] != 0, expected='an error', found=closed['result']))
+        return bool(closed)
 
     def damaged_run(self, run, profile, page, writer):
         """What a page reads from a damaged profile; nothing when the profile closes first."""

@@ -406,9 +406,9 @@ and cancellation. The inherited file-layer crash/integrity tests still run.
 sites after quit, lock, kill, deletion and decay. `--check site-data-whole` lets a page,
 a second tab, a worker and a service worker of each site write all stores at once while
 the profile or a site ends. The server notes each finished write, and the next process
-must find it. This check also covers damage to every file of a store, a full disk,
-session-only and embedded sites, stores that stay in memory, and 300 sites, whose
-unlock and lock times it reports.
+must find it. This check also covers damage to every file of a store, also while pages
+navigate without a pause, a full disk, session-only and embedded sites, stores that stay
+in memory, and 300 sites, whose unlock and lock times it reports.
 
 `tools/profile_probe.py --check core` is the native API proof on the assigned
 build/test guest. It drives the generated C ABI and a C++ wrapper consumer

@@ -93,6 +93,15 @@ class RecordsReply final : public AlloySiteRecordsCallback {
   const Done done_;
   IMPLEMENT_REFCOUNTING(RecordsReply);
 };
+class DamageHandler final : public AlloyProfileLockHandler {
+ public:
+  explicit DamageHandler(std::function<void(alloy_site_settings_result_t)> locked) : locked_(std::move(locked)) {}
+  void OnLocked(alloy_profile_lock_reason_t, alloy_site_settings_result_t result) override { locked_(result); }
+  void OnLockTriggersChanged(int) override {}
+ private:
+  const std::function<void(alloy_site_settings_result_t)> locked_;
+  IMPLEMENT_REFCOUNTING(DamageHandler);
+};
 class Consumer final : public CefApp, public CefBrowserProcessHandler, public CefClient,
                        public CefRenderHandler, public CefLifeSpanHandler, public CefDisplayHandler {
  public:
@@ -142,6 +151,11 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
   void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override { rect = CefRect(0, 0, 1000, 700); }
   void OnPaint(CefRefPtr<CefBrowser>, PaintElementType, const RectList&, const void*, int, int) override {}
   void OnContextInitialized() override {
+    if (damaged_) {
+      Check(profile_->SetAutoLock(0, new DamageHandler([self = CefRefPtr<Consumer>(this)](auto result) {
+        if (!self->finishing_) self->Closed(result);
+      })), "damage handler");
+    }
     Check(AlloyCreateEncryptedRequestContext(profile_, nullptr, new ContextReply(
         [self = CefRefPtr<Consumer>(this)](auto result, auto context) { self->Created(result, context); })),
         "encrypted creation queued");
@@ -360,6 +374,7 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
   void FinishData() {
     // Damage closes the profile by itself, so this lock may come too late.
     if (damaged_ && profile_->GetState() != ALLOY_PROFILE_UNLOCKED) return;
+    finishing_ = true;
     const auto start = std::chrono::steady_clock::now();
     Check(profile_->LockAsync(new LockReply([start, any_result = damaged_ || measured_](auto result) {
       std::printf("ENCRYPTED_EVENT {\"event\":\"locked\",\"result\":%d,\"milliseconds\":%lld}\n",
@@ -369,14 +384,23 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     })), "data lock queued");
   }
   /// Ends the process once a damaged profile has closed itself.
-  void WatchDamagedProfile() {
+  void Closed(alloy_site_settings_result_t result) {
+    if (closed_itself_) return;
+    closed_itself_ = true;
+    std::printf("ENCRYPTED_EVENT {\"event\":\"closed\",\"result\":%d}\n", static_cast<int>(result));
+    CefQuitMessageLoop();
+  }
+  /// A context that was refused has no page that could meet the damage again. The
+  /// state tells how it ends, with the reason for the refusal.
+  void WatchDamagedProfile(alloy_site_settings_result_t refusal) {
+    // The runtime can be released before this runs again.
+    if (!profile_) return;
     const auto state = profile_->GetState();
     if (state == ALLOY_PROFILE_LOCKED || state == ALLOY_PROFILE_ERROR) {
-      std::puts("ENCRYPTED_EVENT {\"event\":\"closed\"}");
-      CefQuitMessageLoop();
+      Closed(refusal);
       return;
     }
-    CefPostDelayedTask(TID_UI, base::BindOnce(&Consumer::WatchDamagedProfile, CefRefPtr<Consumer>(this)), 50);
+    CefPostDelayedTask(TID_UI, base::BindOnce(&Consumer::WatchDamagedProfile, CefRefPtr<Consumer>(this), refusal), 50);
   }
   /// Every site is older than the policy allows, so the list becomes empty.
   void FinishAfterDecay() {
@@ -467,9 +491,9 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
           })), "locked read queued");
       return;
     }
-    if (damaged_) {
-      WatchDamagedProfile();
-      if (result != ALLOY_SETTINGS_OK) return;
+    if (damaged_ && result != ALLOY_SETTINGS_OK) {
+      WatchDamagedProfile(result);
+      return;
     }
     Check(result == ALLOY_SETTINGS_OK && context && !context->IsGlobal(), "native encrypted context created");
     Check(context->GetCachePath().empty(), "no ordinary disk backing");
@@ -555,6 +579,7 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
   CefRefPtr<AlloyProfile> profile_, other_profile_;
   CefRefPtr<CefRequestContext> context_, other_context_;
   std::vector<CefRefPtr<CefBrowser>> browsers_;
+  bool finishing_ = false, closed_itself_ = false;
   bool refused_ = false, quitting_ = false, written_ = false, read_ = false, locking_ = false, recreated_ = false;
   unsigned long last_control_ = 0;
   std::map<int, unsigned long> close_controls_;

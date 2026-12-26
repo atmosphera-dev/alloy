@@ -99,6 +99,18 @@ std::string RecordDomainForCookie(const net::CanonicalCookie& cookie) {
   return domain;
 }
 
+void KeepLastState(CookieChanges& changes, size_t fixed, CookieOperation operation,
+                   const net::CanonicalCookie& cookie) {
+  const auto key = cookie.StrictlyUniqueKey();
+  const auto replaced = std::remove_if(changes.begin() + fixed, changes.end(),
+      [&](const auto& change) {
+        return (operation != CookieOperation::kUpdateAccessTime || change.first == operation) &&
+               change.second.StrictlyUniqueKey() == key;
+      });
+  changes.erase(replaced, changes.end());
+  changes.emplace_back(operation, cookie);
+}
+
 // Lives on one sequence that may block. The databases work on a second one, as
 // their native store requires.
 class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
@@ -156,8 +168,8 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
   }
 
  private:
-  enum class Operation { kAdd, kUpdateAccessTime, kDelete };
-  using Changes = std::vector<std::pair<Operation, net::CanonicalCookie>>;
+  using Operation = CookieOperation;
+  using Changes = CookieChanges;
   // Gets whether every change is saved.
   using Flushed = base::OnceCallback<void(bool)>;
   struct PendingFlush {
@@ -201,15 +213,18 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
       Apply(site, operation, cookie);
       return;
     }
-    site.changes.emplace_back(operation, cookie);
+    KeepLastState(site.changes, 0, operation, cookie);
     if (!site.opening) Open(domain, site);
   }
 
   void Apply(Site& site, Operation operation, const net::CanonicalCookie& cookie) {
     Write(site, operation, cookie);
-    Remember(site, operation, cookie);
-    site.changed = true;
+    KeepLastState(site.unsaved, site.covered, operation, cookie);
     site.last_use = ++uses_;
+    SaveSoon(site);
+  }
+  void SaveSoon(Site& site) {
+    site.changed = true;
     if (!save_timer_.IsRunning())
       save_timer_.Start(FROM_HERE, kSaveDelay, base::BindOnce(&Jar::OnSaveDelay, base::Unretained(this)));
   }
@@ -219,18 +234,6 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
       case Operation::kUpdateAccessTime: site.store->UpdateCookieAccessTime(cookie); break;
       case Operation::kDelete: site.store->DeleteCookie(cookie); break;
     }
-  }
-  // Only the last state of a cookie counts, so the list does not grow with the
-  // number of writes.
-  static void Remember(Site& site, Operation operation, const net::CanonicalCookie& cookie) {
-    const auto key = cookie.StrictlyUniqueKey();
-    const auto replaced = std::remove_if(site.unsaved.begin() + site.covered, site.unsaved.end(),
-        [&](const auto& change) {
-          return (operation != Operation::kUpdateAccessTime || change.first == operation) &&
-                 change.second.StrictlyUniqueKey() == key;
-        });
-    site.unsaved.erase(replaced, site.unsaved.end());
-    site.unsaved.emplace_back(operation, cookie);
   }
   // Part of `changes` may already be in the database. An add of a row that exists
   // would keep the old one, so each starts with a removal.
@@ -337,17 +340,14 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
       // Changes are only written to a database that has been opened by a load.
       site.store->LoadCookiesForKey(std::string(), base::DoNothing());
     }
-    if (std::exchange(site.refused, false)) {
-      // Saved on the occasion that opened the database again. A timer would try for
-      // ever while the disk is full.
-      site.unsaved = std::exchange(site.changes, {});
-      Repeat(site, site.unsaved);
-      site.changed = true;
-      Save();
-      return;
-    }
-    for (const auto& [operation, cookie] : std::exchange(site.changes, {}))
-      Apply(site, operation, cookie);
+    const bool refused = std::exchange(site.refused, false);
+    if (!refused && site.changes.empty()) return;
+    site.unsaved = std::exchange(site.changes, {});
+    Repeat(site, site.unsaved);
+    SaveSoon(site);
+    // Refused before: saved on the occasion that opened the database again. The timer
+    // alone would try for ever while the disk is full.
+    if (refused) Save();
   }
 
   void OnLoaded(const std::string& domain, uint64_t id,

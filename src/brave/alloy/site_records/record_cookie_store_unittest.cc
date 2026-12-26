@@ -636,6 +636,65 @@ TEST_F(RecordCookieStoreTest, ARefusalAtAnyMomentLosesNoChangeAndNoProfile) {
   }
 }
 
+TEST(CookieChangesTest, OnlyTheLastStateOfACookieIsKept) {
+  using enum CookieOperation;
+  const GURL url("https://alpha.test/");
+  const auto one = Cookie(url, "one", "1"), other = Cookie(url, "other", "2");
+  CookieChanges changes;
+  const auto list = [&] {
+    std::string text;
+    for (const auto& [operation, cookie] : changes)
+      text += (operation == kAdd ? "+" : operation == kDelete ? "-" : "t") + cookie.Name() + cookie.Value() + " ";
+    return text;
+  };
+  for (int i = 0; i < 100; ++i) {
+    KeepLastState(changes, 0, kDelete, one);
+    KeepLastState(changes, 0, kAdd, Cookie(url, "one", base::NumberToString(i)));
+    KeepLastState(changes, 0, kUpdateAccessTime, one);
+    KeepLastState(changes, 0, kAdd, other);
+  }
+  EXPECT_EQ("+one99 tone1 +other2 ", list());
+  KeepLastState(changes, 0, kDelete, one);
+  EXPECT_EQ("+other2 -one1 ", list());
+  // What a running save covers stays, and newer changes come after it.
+  KeepLastState(changes, 1, kDelete, other);
+  KeepLastState(changes, 1, kAdd, one);
+  EXPECT_EQ("+other2 -other2 +one1 ", list());
+}
+
+// A full disk does not even let the database open, or it is still being opened.
+TEST_F(RecordCookieStoreTest, QueuedChangesEndInTheLastState) {
+  const auto stored = Cookie(a_, "stored", "old"), removed = Cookie(a_, "removed", "old");
+  pipe_->Add(stored);
+  pipe_->Add(removed);
+  Reopen();
+  auto shard = OpenShard(a_);
+  for (int i = 0; i < 20; ++i) {
+    // As the cookie jar replaces a cookie.
+    pipe_->Delete(stored);
+    pipe_->Add(Cookie(a_, "stored", "new" + base::NumberToString(i)));
+    pipe_->Add(Cookie(a_, "short-lived", "x"));
+    pipe_->Delete(Cookie(a_, "short-lived", "x"));
+  }
+  pipe_->Delete(removed);
+  pipe_.FlushForTesting();
+  shard = nullptr;
+  Flush();
+  EXPECT_EQ((Expected{{"www.alpha.test stored", "new19"}}), LoadCopy());
+  // A site whose only cookie came and went gets no database.
+  files_->SetFreeSpaceForTesting([] { return DiskSpace{.bytes = 1}; });
+  pipe_->Add(Cookie(b_, "short-lived", "x"));
+  pipe_.FlushForTesting();
+  tasks_.RunUntilIdle();
+  pipe_->Delete(Cookie(b_, "short-lived", "x"));
+  Flush();
+  files_->SetFreeSpaceForTesting({});
+  Flush();
+  EXPECT_TRUE(LoadKey("beta.test").empty());
+  EXPECT_EQ(FileStatus::kNotFound, stores_->HasFile(b_, url::Origin::Create(b_), StorePurpose::kCookies, "Cookies"));
+  EXPECT_TRUE(errors_.empty());
+}
+
 TEST_F(RecordCookieStoreTest, AFlushIsNotAnsweredWhenThePublicationFails) {
   pipe_->Add(Cookie(a_, "saved", "one"));
   Flush();

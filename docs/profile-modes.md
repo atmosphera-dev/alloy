@@ -33,7 +33,7 @@ become a guest or stateless context. The embedder chooses that UI policy.
 
 | # | Data of a site | After a lock or quit | After a kill or crash |
 |---|---|---|---|
-| 1 | Cookies with an expiry time | Kept | The last second of changes, and a save that was still running, can be lost |
+| 1 | Cookies with an expiry time | Kept | The last second of changes, and a save that was still running, can be lost. Changes of a site whose database was still being opened can be older |
 | 2 | `localStorage` | Kept | About the last five seconds can be lost |
 | 3 | IndexedDB, also from workers and in named storage buckets | Kept | Every transaction whose `complete` event the page got is kept |
 | 4 | Permissions, zoom, Shields and other site settings | Kept | Kept once their call has completed |
@@ -42,9 +42,10 @@ become a guest or stateless context. The embedder chooses that UI policy.
 
 Rows 1 to 3 hold for a site opened in its own tab. State of an embedded site stays
 in memory, see below. So does everything of a site whose cookie setting is "session
-only"; its new pages cannot use IndexedDB. A site that finds its IndexedDB but not
-its service worker registers it again on the next visit, as after a partial clean-up
-in any browser.
+only"; its new pages cannot use IndexedDB. A page that was already open when that was
+chosen goes on writing IndexedDB and `localStorage` to the record until it closes. A
+site that finds its IndexedDB but not its service worker registers it again on the
+next visit, as after a partial clean-up in any browser.
 
 A lock and a quit wait at most two seconds for the stores. If a slow disk needs
 longer, the lock reports an I/O error, and changes not saved by then are lost like
@@ -52,8 +53,9 @@ in a kill. Earlier data is never damaged by this.
 
 All sites together may use 15 to 20 percent of the machine's memory size for storage,
 and one site a third of that. Rows 3 and 6 (Cache Storage and file systems) count.
-More fails with the standard `QuotaExceededError`. A full disk refuses new data and
-leaves the profile open.
+More fails with the standard `QuotaExceededError`. A full disk refuses new data before
+it is written and leaves the profile open. If another program takes the room of data
+that was already accepted, saving it fails, and the profile closes with an error.
 
 Embedded state is memory-only unless an explicit considered-first-party entry
 selects the embedded site's own real record. `AlloySetEmbeddedStateScope` must

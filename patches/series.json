@@ -1687,6 +1687,11 @@
       "patch": "chromium/0294-describe-the-page-again.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0295-no-browser-in-an-ended-context.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

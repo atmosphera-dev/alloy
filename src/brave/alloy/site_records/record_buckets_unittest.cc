@@ -10,9 +10,12 @@
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/synchronization/waitable_event.h"
 #include "base/system/sys_info.h"
+#include "base/test/bind.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_future.h"
+#include "base/threading/thread.h"
 #include "brave/alloy/site_records/record_file_system.h"
 #include "brave/alloy/site_records/record_stores.h"
 #include "components/services/storage/public/cpp/buckets/bucket_init_params.h"
@@ -291,6 +294,89 @@ TEST_F(RecordBucketsTest, TwoTablesOfOneProfileKeepEachOthersBuckets) {
   // The older context saves its times when it closes.
   ASSERT_EQ(QuotaError::kNone, table_->SetBucketLastAccessTime(first.id, base::Time::Now()));
   table_.reset();
+  EXPECT_EQ(2u, AfterKill().size());
+}
+
+TEST_F(RecordBucketsTest, TwoTablesNameTheSameFilesForOneBucket) {
+  const auto key = Key("https://alpha.test");
+  auto newer = Table(files_);
+  // Both know the site before the bucket exists.
+  EXPECT_TRUE(All().empty());
+  ASSERT_TRUE(newer->GetAllBuckets().has_value());
+  const auto first = Make(BucketInitParams(key, "drafts"));
+  BucketInitParams params(key, "drafts");
+  params.expiration = base::Time::Now() + base::Days(3);
+  params.persistent = true;
+  const auto second = newer->UpdateOrCreateBucket(params, 0);
+  ASSERT_TRUE(second.has_value());
+  EXPECT_EQ(first.id, second->id);
+  EXPECT_TRUE(second->persistent);
+  EXPECT_EQ(params.expiration, second->expiration);
+  const auto found = AfterKill();
+  ASSERT_EQ(1u, found.size());
+  EXPECT_EQ(first.id, found[0].id);
+  EXPECT_TRUE(found[0].persistent);
+}
+
+TEST_F(RecordBucketsTest, BucketThatAnotherTableRemovedIsNotUsedAgain) {
+  const auto key = Key("https://alpha.test");
+  const auto old = Make(BucketInitParams(key, "drafts"));
+  auto newer = Table(files_);
+  ASSERT_TRUE(newer->GetBucket(key, "drafts").has_value());
+  ASSERT_TRUE(table_->DeleteBucketData(old.ToBucketLocator()).has_value());
+  const auto made = newer->UpdateOrCreateBucket(BucketInitParams(key, "drafts"), 0);
+  ASSERT_TRUE(made.has_value());
+  EXPECT_NE(old.id, made->id);
+  const auto found = AfterKill();
+  ASSERT_EQ(1u, found.size());
+  EXPECT_EQ(made->id, found[0].id);
+}
+
+// Tells when a table asks about a site, which is between reading its list and
+// removing what is not on it.
+class AskedPolicy final : public storage::MockSpecialStoragePolicy {
+ public:
+  bool IsStorageSessionOnly(const GURL& url) override {
+    if (asked) std::move(asked).Run();
+    return MockSpecialStoragePolicy::IsStorageSessionOnly(url);
+  }
+  base::OnceClosure asked;
+
+ private:
+  ~AskedPolicy() override = default;
+};
+
+TEST_F(RecordBucketsTest, BucketMadeWhileAnotherTableLoadsKeepsItsFiles) {
+  const auto key = Key("https://alpha.test");
+  Make(BucketInitParams(key, "first"));
+  auto policy = base::MakeRefCounted<AskedPolicy>();
+  const auto stores = base::MakeRefCounted<RecordStores>(files_, base::DoNothing());
+  auto older = content::MakeAlloyRecordBuckets(stores, nullptr);
+  auto newer = content::MakeAlloyRecordBuckets(stores, policy);
+  const auto databases = files_->Capability(Record(key).id, StorePurpose::kIndexedDb);
+  storage::AlloyBucketRecords::Row row;
+  row.id = 4711;
+  row.storage_key = key;
+  row.name = "second";
+  bool made = false;
+  base::WaitableEvent done;
+  base::Thread thread("older context");
+  ASSERT_TRUE(thread.Start());
+  policy->asked = base::BindLambdaForTesting([&] {
+    thread.task_runner()->PostTask(FROM_HERE, base::BindLambdaForTesting([&] {
+      made = older->Create(&row) &&
+          files_->CreateDirectory(databases, StorePurpose::kIndexedDb, "4711") == FileStatus::kOk;
+      done.Signal();
+    }));
+    // Without the lock it is made now. With it, it waits until the load is over.
+    done.TimedWait(base::Seconds(1));
+  });
+  std::vector<storage::AlloyBucketRecords::Row> rows;
+  EXPECT_TRUE(newer->Load(&rows));
+  thread.Stop();
+  EXPECT_TRUE(made);
+  RecordFileInfo info;
+  EXPECT_EQ(FileStatus::kOk, files_->Stat(databases, StorePurpose::kIndexedDb, "4711", &info));
   EXPECT_EQ(2u, AfterKill().size());
 }
 

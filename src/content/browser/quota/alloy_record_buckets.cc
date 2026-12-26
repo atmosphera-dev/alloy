@@ -3,6 +3,7 @@
 #include "content/browser/quota/alloy_record_buckets.h"
 
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <set>
 #include <string>
@@ -80,6 +81,18 @@ bool Decode(base::span<const uint8_t> bytes, Rows* out) {
   return in.ReachedEnd();
 }
 
+// Two contexts of one profile can overlap while the older one closes. Whoever
+// reads a list to decide something holds the lock until that is done.
+struct SharedLists {
+  base::Lock lock;
+  // Ids are random and never used again.
+  std::set<int64_t> removed;
+};
+SharedLists& Lists() {
+  static base::NoDestructor<SharedLists> lists;
+  return *lists;
+}
+
 class RecordBuckets final : public storage::AlloyBucketRecords {
  public:
   RecordBuckets(scoped_refptr<sr::RecordStores> stores,
@@ -99,40 +112,26 @@ class RecordBuckets final : public storage::AlloyBucketRecords {
     Rows all;
     for (const auto& record : records) {
       if (status != sr::FileStatus::kOk) break;
-      Rows rows;
-      status = Read(files().Capability(record.id, sr::StorePurpose::kQuota), &rows);
+      status = LoadSite(record, &all);
       // The site was deleted since the list was made.
-      if (sr::IsAdmissionRefusal(status) && files().unlocked()) {
-        status = sr::FileStatus::kOk;
-        continue;
-      }
-      if (status == sr::FileStatus::kOk) {
-        std::set<std::string> kept;
-        for (const auto& row : rows)
-          if (Keeps(row.storage_key)) kept.insert(base::NumberToString(row.id));
-        status = RemoveOtherDatabases(files().Capability(record.id, sr::StorePurpose::kIndexedDb), kept);
-      }
-      for (auto& row : rows) {
-        const auto origin = AlloyRecordOriginForStorageKey(row.storage_key);
-        if (!origin || sr::RecordDomainForPrincipal(origin->GetURL(), *origin) != record.domain)
-          status = sr::FileStatus::kIntegrity;
-        else if (Keeps(row.storage_key))
-          all.push_back(std::move(row));
-        else if (!Remove(row.storage_key, row.id))
-          status = sr::FileStatus::kIo;
-      }
+      if (sr::IsAdmissionRefusal(status) && files().unlocked()) status = sr::FileStatus::kOk;
     }
     if (!Succeeded(status)) return false;
     *out = std::move(all);
     return true;
   }
 
-  bool Create(const Row& row) override {
-    return Change(row.storage_key, true, [&](Rows& rows) {
-      std::erase_if(rows, [&](const Row& old) {
-        return old.storage_key == row.storage_key && old.name == row.name;
+  bool Create(Row* row) override {
+    return Change(row->storage_key, true, [&](Rows& rows) {
+      const auto old = std::ranges::find_if(rows, [&](const Row& other) {
+        return other.storage_key == row->storage_key && other.name == row->name;
       });
-      rows.push_back(row);
+      if (old != rows.end()) {
+        *row = *old;
+        Lists().removed.erase(row->id);
+        return false;
+      }
+      rows.push_back(*row);
       return true;
     }) == sr::FileStatus::kOk;
   }
@@ -158,13 +157,18 @@ class RecordBuckets final : public storage::AlloyBucketRecords {
   }
 
   bool Remove(const blink::StorageKey& key, int64_t id) override {
+    if (Change(key, false, [&](Rows& rows) {
+          return std::erase_if(rows, [&](const Row& row) { return row.id == id; }) != 0;
+        }, id) == sr::FileStatus::kOk) return true;
     // Without a record, or while it is being deleted, the bucket is gone already.
     sr::RecordInfo record;
     const auto found = Resolve(key, false, &record);
-    if (found == sr::FileStatus::kNotFound || found == sr::FileStatus::kBusy) return true;
-    return Change(key, false, [&](Rows& rows) {
-      return std::erase_if(rows, [&](const Row& row) { return row.id == id; }) != 0;
-    }) == sr::FileStatus::kOk;
+    return found == sr::FileStatus::kNotFound || found == sr::FileStatus::kBusy;
+  }
+
+  bool WasRemoved(int64_t id) const override {
+    base::AutoLock hold(Lists().lock);
+    return Lists().removed.contains(id);
   }
 
  private:
@@ -184,6 +188,31 @@ class RecordBuckets final : public storage::AlloyBucketRecords {
     const auto origin = AlloyRecordOriginForStorageKey(key);
     return origin ? files().ResolveRecord(origin->GetURL(), *origin, create, record)
                   : sr::FileStatus::kDenied;
+  }
+
+  // Appends the buckets of one site that are kept, and removes the others.
+  sr::FileStatus LoadSite(const sr::RecordInfo& record, Rows* out) {
+    base::AutoLock hold(Lists().lock);
+    const auto list = files().Capability(record.id, sr::StorePurpose::kQuota);
+    Rows rows;
+    auto status = Read(list, &rows);
+    if (status != sr::FileStatus::kOk) return status;
+    for (const auto& row : rows) {
+      const auto origin = AlloyRecordOriginForStorageKey(row.storage_key);
+      if (!origin || sr::RecordDomainForPrincipal(origin->GetURL(), *origin) != record.domain)
+        return sr::FileStatus::kIntegrity;
+    }
+    const bool changed = std::erase_if(rows,
+        [&](const Row& row) { return !Keeps(row.storage_key); }) != 0;
+    std::set<std::string> kept;
+    for (const auto& row : rows) {
+      kept.insert(base::NumberToString(row.id));
+      Lists().removed.erase(row.id);
+    }
+    status = RemoveOtherDatabases(files().Capability(record.id, sr::StorePurpose::kIndexedDb), kept);
+    if (status == sr::FileStatus::kOk && changed) status = Write(list, rows);
+    if (status == sr::FileStatus::kOk) std::ranges::move(rows, std::back_inserter(*out));
+    return status;
   }
 
   // Databases without a bucket that is kept: a session-only site's from before the
@@ -232,11 +261,10 @@ class RecordBuckets final : public storage::AlloyBucketRecords {
   // Reads, changes and rewrites the list of one site. `change` returns false when
   // there is nothing to write. The whole list always comes from the record, so a
   // context that is still closing cannot overwrite what a newer one has added.
+  // `removed` is an id that is gone once the list is written.
   sr::FileStatus Change(const blink::StorageKey& key, bool create,
-                        base::FunctionRef<bool(Rows&)> change) {
-    // Two contexts of one profile can overlap while the older one closes.
-    static base::NoDestructor<base::Lock> lock;
-    base::AutoLock hold(*lock);
+                        base::FunctionRef<bool(Rows&)> change, int64_t removed = 0) {
+    base::AutoLock hold(Lists().lock);
     sr::RecordInfo record;
     auto status = Resolve(key, create, &record);
     if (status == sr::FileStatus::kOk) {
@@ -244,6 +272,7 @@ class RecordBuckets final : public storage::AlloyBucketRecords {
       Rows rows;
       status = Read(capability, &rows);
       if (status == sr::FileStatus::kOk && change(rows)) status = Write(capability, rows);
+      if (status == sr::FileStatus::kOk && removed) Lists().removed.insert(removed);
     }
     if (status != sr::FileStatus::kNotFound) stores_->ReportError(status);
     return status;

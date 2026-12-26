@@ -7,7 +7,7 @@ Chromium Embedded Framework (CEF). It blocks unsolicited browser background
 traffic and lets your application decide what sites can store, which filters
 to use and when to run a browser in a separate process group.
 
-**Alloy 0.2.1** is an experimental release. It targets **Linux x64 only** and
+**Alloy 0.2.2** is an experimental release. It targets **Linux x64 only** and
 uses Chromium `158.0.8127.108`. Its API hash differs from 0.1.x, so rebuild your
 app against the new SDK. Use this release to validate the
 [`Alloy*` API](docs/experimental-api.md) before `1.0.0`; it may still change.
@@ -16,20 +16,20 @@ app against the new SDK. Use this release to validate the
 
 ### Use the prebuilt SDK
 
-Download `alloy-0.2.1-linux-x64.tar.zst` and its `.sha256` file from
+Download `alloy-0.2.2-linux-x64.tar.zst` and its `.sha256` file from
 [GitHub Releases](https://github.com/atmosphera-dev/alloy/releases).
 In the download directory, verify the checksum before unpacking:
 
 ```sh
-sha256sum -c alloy-0.2.1-linux-x64.tar.zst.sha256 && \
-  tar --zstd -xf alloy-0.2.1-linux-x64.tar.zst
+sha256sum -c alloy-0.2.2-linux-x64.tar.zst.sha256 && \
+  tar --zstd -xf alloy-0.2.2-linux-x64.tar.zst
 ```
 
 Use the headers in `include/`, wrapper and runtime from the same SDK. Do not
 mix them with stock CEF or another Alloy build.
 
 - **C++ (CMake 3.20+, C++20):** Add the unpacked SDK with
-  `add_subdirectory("/path/to/alloy-0.2.1-linux-x64" alloy-sdk)` and link
+  `add_subdirectory("/path/to/alloy-0.2.2-linux-x64" alloy-sdk)` and link
   your target to `Alloy::wrapper`. CMake builds the wrapper from `libcef_dll/`
   and links the matching `lib/libcef.so`.
 - **C:** Add the SDK root to your include path, use the headers under

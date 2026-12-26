@@ -329,8 +329,9 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
   /// Every site is older than the policy allows, so the list becomes empty.
   void FinishAfterDecay() {
     Check(profile_->ListSiteRecords(new RecordsReply([self = CefRefPtr<Consumer>(this)](auto result, const auto& records) {
-      Check(result == ALLOY_SETTINGS_OK, "records listed during decay");
-      if (records.empty()) self->FinishData();
+      // A deletion that starts meanwhile supersedes the request.
+      Check(result == ALLOY_SETTINGS_OK || result == ALLOY_SETTINGS_CANCELLED, "records listed during decay");
+      if (result == ALLOY_SETTINGS_OK && records.empty()) self->FinishData();
       else CefPostDelayedTask(TID_UI, base::BindOnce(&Consumer::FinishAfterDecay, self), 100);
     })), "data record list queued");
   }

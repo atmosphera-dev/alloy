@@ -67,13 +67,16 @@ async function seed(tag){
   localStorage.setItem(name('local'),value);sessionStorage.setItem(name('sessionstorage'),value);
   await putRecord(value,'relaxed');return value}
 // A page, a worker and their requests that go on setting data until they are ended.
+// Each writer waits for its own last write, so slow storage slows it down instead of
+// piling up work that keeps the page from doing anything else.
 async function write(){
-  setInterval(()=>{localStorage.setItem(name('local'),'sdmark_late');
-    document.cookie=name('cookie')+'=sdmark_late; Path=/; Max-Age=86400';
-    putRecord('sdmark_late','relaxed').catch(()=>{})},10);
+  const keep=async work=>{for(;;){await work().catch(()=>{});await new Promise(r=>setTimeout(r,10))}};
   const worker=new Worker('/worker.js');
   await new Promise((resolve,reject)=>{worker.onmessage=resolve;worker.onerror=()=>reject(Error('worker'))});
-  (async()=>{for(;;)await(await fetch('/set?value=sdmark_late&scheme='+scheme)).text()})().catch(()=>{});
+  keep(async()=>{localStorage.setItem(name('local'),'sdmark_late');
+    document.cookie=name('cookie')+'=sdmark_late; Path=/; Max-Age=86400'});
+  keep(()=>putRecord('sdmark_late','relaxed'));
+  keep(async()=>(await fetch('/set?value=sdmark_late&scheme='+scheme)).text());
   while(!document.cookie.includes('sdmark_late'))await new Promise(r=>setTimeout(r,10));
   return true}
 // A frame of another site, with its own persistent cookies. Reports what it can read.
@@ -119,7 +122,14 @@ async function command(name){const c=[...sockets.values()].at(-1);
   catch(error){if(!error.cdpTerminal)throw error}}
 async function each(suffix,expression,wanted=urls){
   return Object.fromEntries(await Promise.all(wanted.map(async url=>[url,await value(page(url,suffix),expression)])))}
-async function waitEvent(name){await until(async()=>(await events()).some(e=>e.event===name),'native event '+name)}
+// Deleting many sites below busy writers takes as long as the machine needs. The limit
+// only ends a run that hangs.
+async function waitEvent(name){
+  for(let n=0;n<3000;n++){
+    const failure=(await readFile(eventLog,'utf8')).split('\n').find(line=>line.startsWith('ENCRYPTED_FAIL'));
+    if(failure)throw Error(failure);
+    if((await events()).some(e=>e.event===name))return;await sleep(100)}
+  throw Error('native event '+name)}
 // A renamed child shows its arguments as one text, and this script names the type too.
 async function networkProcesses(){const found=[];
   for(const pid of (await readdir('/proc')).filter(name=>/^\d+$/.test(name)&&+name!==process.pid)){
@@ -305,7 +315,7 @@ def run_phase(out, evidence, name, phase, profile, urls, trusted_key, steps, oth
                     time.sleep(.05)
                 driver = subprocess.run(['node', '--input-type=module', '-e', DRIVE, str(port),
                     str(root/'stdio.log'), json.dumps(dict(urls=urls, steps=steps))],
-                    capture_output=True, text=True, timeout=240)
+                    capture_output=True, text=True, timeout=600)
                 (root/'driver.stdout').write_text(driver.stdout)
                 (root/'driver.stderr').write_text(driver.stderr)
                 assert driver.returncode == 0, name+': '+driver.stderr

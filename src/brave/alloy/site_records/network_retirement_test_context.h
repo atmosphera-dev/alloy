@@ -19,7 +19,8 @@ class NetworkRetirementTestContext {
   explicit NetworkRetirementTestContext(
       base::OnceCallback<void(net::URLRequestContextBuilder*)> configure = {},
       bool cache_dns = false,
-      mojo::PendingRemote<network::mojom::AlloyCookieStore> cookies = {}) {
+      mojo::PendingRemote<network::mojom::AlloyCookieStore> cookies = {},
+      network::mojom::CookieManagerParamsPtr cookie_params = {}) {
     service_ = network::NetworkService::CreateForTesting();
     std::unique_ptr<net::MockHostResolverBase> resolver;
     if (cache_dns) resolver = std::make_unique<net::MockCachingHostResolver>();
@@ -36,6 +37,7 @@ class NetworkRetirementTestContext {
                    base::File::FLAG_CREATE_ALWAYS | base::File::FLAG_APPEND);
 #endif
     params->alloy_cookie_store = std::move(cookies);
+    params->cookie_manager_params = std::move(cookie_params);
     params->cert_verifier_params =
         network::FakeTestCertVerifierParamsFactory::GetCertVerifierParams();
     context_ = network::NetworkContext::CreateForTesting(

@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <algorithm>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "base/functional/callback_helpers.h"
@@ -12,6 +14,8 @@
 #include "base/test/simple_test_clock.h"
 #include "base/test/simple_test_tick_clock.h"
 #include "brave/alloy/site_records/network_retirement_test_context.h"
+#include "components/content_settings/core/common/content_settings.h"
+#include "components/content_settings/core/common/content_settings_pattern.h"
 #include "components/services/storage/dom_storage/local_storage_impl.h"
 #include "components/services/storage/dom_storage/session_storage_impl.h"
 #include "mojo/public/cpp/bindings/callback_helpers.h"
@@ -40,6 +44,7 @@
 #include "net/http/http_server_properties.h"
 #include "net/http/transport_security_state.h"
 #include "net/url_request/url_request_context.h"
+#include "services/network/cookie_manager.h"
 #include "services/network/public/mojom/alloy_cookie_store.mojom.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
@@ -228,6 +233,105 @@ TEST_F(FirstPartyRetirementTest, RecordCookiesAreAwaitedAndTheirRetirementEndsWi
   EXPECT_EQ("flush", store.log.back());
   std::move(store.flushes[answered]).Run();
   EXPECT_TRUE(retired.Get());
+}
+
+// "Session only" for alpha.test.
+ContentSettingsForOneType AlphaSessionOnly() {
+  return {ContentSettingPatternSource(ContentSettingsPattern::FromString("[*.]alpha.test"),
+      ContentSettingsPattern::Wildcard(), base::Value(CONTENT_SETTING_SESSION_ONLY),
+      content_settings::ProviderType::kPrefProvider, /*incognito=*/false)};
+}
+class SessionOnlyCookieTest : public FirstPartyRetirementTest {
+ protected:
+  void Start(bool session_only) {
+    auto params = network::mojom::CookieManagerParams::New();
+    if (session_only) params->content_settings[ContentSettingsType::COOKIES] = AlphaSessionOnly();
+    owner_.emplace(base::OnceCallback<void(net::URLRequestContextBuilder*)>(), false, store_.Bind(),
+                   std::move(params));
+  }
+  net::CookieStore* jar() { return owner_->context().url_request_context()->cookie_store(); }
+  // The names of the cookies that a request to this site sends. `stored` answers
+  // the load that the first request causes.
+  std::vector<std::string> Sent(const char* url, std::optional<ManualCookieStore::Cookies> stored = std::nullopt) {
+    base::test::TestFuture<const net::CookieAccessResultList&, const net::CookieAccessResultList&> read;
+    jar()->GetCookieListWithOptionsAsync(GURL(url), net::CookieOptions::MakeAllInclusive(),
+                                         net::CookiePartitionKeyCollection(), read.GetCallback());
+    if (stored) {
+      EXPECT_TRUE(base::test::RunUntil([&] { return !store_.load_key.is_null(); }));
+      std::move(store_.load_key).Run(*stored);
+    }
+    std::vector<std::string> names;
+    for (const auto& cookie : read.Get<0>()) names.push_back(cookie.cookie.Name());
+    return names;
+  }
+  void Set(const char* url, const char* name) {
+    base::test::TestFuture<net::CookieAccessResult> set;
+    jar()->SetCanonicalCookieAsync(std::make_unique<net::CanonicalCookie>(PersistentCookie(url, name)),
+        GURL(url), net::CookieOptions::MakeAllInclusive(), set.GetCallback(), std::nullopt);
+    EXPECT_TRUE(set.Get().status.IsInclude());
+  }
+  // Everything the browser side has been told since the last call, loads aside.
+  std::vector<std::string> Changes() {
+    jar()->FlushStore(base::DoNothing());
+    EXPECT_TRUE(base::test::RunUntil([&] { return !store_.flushes.empty(); }));
+    for (auto& flush : std::exchange(store_.flushes, {})) std::move(flush).Run();
+    auto log = std::exchange(store_.log, {});
+    std::erase_if(log, [](const auto& line) { return line == "flush" || line.starts_with("load"); });
+    return log;
+  }
+  void ChangeSetting(ContentSettingsForOneType settings) {
+    base::test::TestFuture<void> changed;
+    owner_->context().cookie_manager()->SetContentSettings(ContentSettingsType::COOKIES,
+                                                           std::move(settings), changed.GetCallback());
+    EXPECT_TRUE(changed.Wait());
+  }
+  using Names = std::vector<std::string>;
+  ManualCookieStore store_;
+  std::optional<NetworkRetirementTestContext> owner_;
+  const char* const alpha_url_ = "https://www.alpha.test/";
+  const char* const beta_url_ = "https://beta.test/";
+};
+
+TEST_F(SessionOnlyCookieTest, ItsCookiesAreNeverStored) {
+  Start(true);
+  EXPECT_EQ(Names(), Sent(alpha_url_, ManualCookieStore::Cookies()));
+  EXPECT_EQ(Names(), Sent(beta_url_, ManualCookieStore::Cookies()));
+  Set(alpha_url_, "session-only");
+  Set(beta_url_, "kept");
+  EXPECT_EQ(Names{"session-only"}, Sent(alpha_url_));
+  EXPECT_EQ(Names{"add kept"}, Changes());
+}
+
+// The browser was killed between a change of the setting and its next save.
+TEST_F(SessionOnlyCookieTest, StoredCookiesAreDeletedAtTheNextLoadBeforeAnyRequest) {
+  Start(true);
+  EXPECT_EQ(Names(), Sent(alpha_url_, ManualCookieStore::Cookies{PersistentCookie(alpha_url_, "left")}));
+  EXPECT_EQ(Names{"stored"}, Sent(beta_url_, ManualCookieStore::Cookies{PersistentCookie(beta_url_, "stored")}));
+  EXPECT_EQ(Names{"delete left"}, Changes());
+  // The rest comes in one answer for all other sites.
+  std::move(store_.load).Run({PersistentCookie("https://other.alpha.test/", "also-left")});
+  EXPECT_EQ(Names(), Sent("https://other.alpha.test/"));
+  EXPECT_EQ(Names{"delete also-left"}, Changes());
+}
+
+TEST_F(SessionOnlyCookieTest, AChangeOfTheSettingAppliesToStoredCookiesAtOnce) {
+  Start(false);
+  EXPECT_EQ(Names{"stored"}, Sent(alpha_url_, ManualCookieStore::Cookies{PersistentCookie(alpha_url_, "stored")}));
+  std::move(store_.load).Run({PersistentCookie(beta_url_, "other")});
+  Set(alpha_url_, "fresh");
+  EXPECT_EQ(Names{"add fresh"}, Changes());
+  ChangeSetting(AlphaSessionOnly());
+  auto changes = Changes();
+  std::ranges::sort(changes);
+  EXPECT_EQ((Names{"delete fresh", "delete stored"}), changes);
+  // They last until the session ends, as the setting says.
+  EXPECT_EQ(2u, Sent(alpha_url_).size());
+  Set(alpha_url_, "later");
+  EXPECT_EQ(Names(), Changes());
+  ChangeSetting({});
+  changes = Changes();
+  std::ranges::sort(changes);
+  EXPECT_EQ((Names{"add fresh", "add later", "add stored"}), changes);
 }
 
 TEST_F(FirstPartyRetirementTest, AuthAndClientDecisionsRetireWithoutClearingProxyOrOtherSite) {

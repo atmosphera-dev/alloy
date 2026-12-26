@@ -331,6 +331,71 @@
      "session_cleanup_cookie_store.cc",
      "session_cleanup_cookie_store.h",
      "shared_dictionary/shared_dictionary_access_checker.cc",
+--- a/services/network/cookie_manager.cc
++++ b/services/network/cookie_manager.cc
+@@ -28,6 +28,7 @@
+ #include "net/cookies/cookie_util.h"
+ #include "net/url_request/url_request_context.h"
+ #include "services/network/cookie_access_delegate_impl.h"
++#include "services/network/alloy_cookie_client.h"
+ #include "services/network/session_cleanup_cookie_store.h"
+ #include "url/gurl.h"
+ 
+@@ -74,6 +75,13 @@
+                                                  &cookie_settings_));
+ }
+ 
++void CookieManager::SetAlloyCookieClient(
++    scoped_refptr<AlloyCookieClient> client) {
++  alloy_cookie_client_ = std::move(client);
++  alloy_cookie_client_->SetSessionOnly(
++      cookie_settings_.CreateDeleteCookieOnExitPredicate());
++}
++
+ CookieManager::~CookieManager() {
+   // The cookie manager will go away which means potentially clearing cookies if
+   // policy calls for it. This can be important for background mode for which
+@@ -178,6 +186,11 @@
+     SetContentSettingsCallback callback) {
+   OnSettingsWillChange();
+   cookie_settings_.set_content_settings(content_settings_type, settings);
++  if (alloy_cookie_client_ &&
++      content_settings_type == ContentSettingsType::COOKIES) {
++    alloy_cookie_client_->ChangeSessionOnly(
++        cookie_settings_.CreateDeleteCookieOnExitPredicate(), *cookie_store_);
++  }
+   if (callback) {
+     std::move(callback).Run();
+   }
+--- a/services/network/cookie_manager.h
++++ b/services/network/cookie_manager.h
+@@ -30,6 +30,7 @@
+ class GURL;
+ 
+ namespace network {
++class AlloyCookieClient;
+ class SessionCleanupCookieStore;
+ 
+ using SettingsChangeCallback = base::RepeatingClosure;
+@@ -49,6 +50,10 @@
+   CookieManager(const CookieManager&) = delete;
+   CookieManager& operator=(const CookieManager&) = delete;
+ 
++  // Keeps the "session only" settings of the store of site records up to date.
++  // Call before the first cookie is loaded.
++  void SetAlloyCookieClient(scoped_refptr<AlloyCookieClient> client);
++
+   ~CookieManager() override;
+ 
+   // Register a callback to be invoked just before settings change.
+@@ -148,6 +153,7 @@
+ 
+   const raw_ptr<net::CookieStore> cookie_store_;
+   scoped_refptr<SessionCleanupCookieStore> session_cleanup_cookie_store_;
++  scoped_refptr<AlloyCookieClient> alloy_cookie_client_;
+   mojo::ReceiverSet<mojom::CookieManager> receivers_;
+   std::vector<std::unique_ptr<ListenerRegistration>> listener_registrations_;
+   // Note: RestrictedCookieManager and CookieAccessDelegate store pointers to
 --- a/services/network/network_context.cc
 +++ b/services/network/network_context.cc
 @@ -171,6 +171,7 @@
@@ -341,7 +406,17 @@
  #include "services/network/session_cleanup_cookie_store.h"
  #include "services/network/shared_dictionary/shared_dictionary_constants.h"
  #include "services/network/shared_dictionary/shared_dictionary_manager.h"
-@@ -1520,9 +1521,15 @@
+@@ -864,6 +865,9 @@
+   cookie_manager_ = std::make_unique<CookieManager>(
+       url_request_context_, std::move(session_cleanup_cookie_store),
+       std::move(params_->cookie_manager_params));
++  if (alloy_cookie_client_) {
++    cookie_manager_->SetAlloyCookieClient(std::move(alloy_cookie_client_));
++  }
+ 
+   cookie_manager_->AddSettingsWillChangeCallback(
+       base::BindRepeating(&NetworkContext::OnCookieManagerSettingsChanged,
+@@ -1520,9 +1524,15 @@
    filter->domains.push_back(record_domain);
    auto success = std::make_shared<bool>(true);
    auto finished = base::BarrierClosure(11, base::BindOnce(
@@ -360,7 +435,7 @@
    auto cookies = mojom::CookieDeletionFilter::New();
    cookies->including_domains = std::vector<std::string>{record_domain};
    cookie_manager_->DeleteCookies(std::move(cookies), base::IgnoreArgs<uint32_t>(finished));
-@@ -3558,9 +3565,17 @@
+@@ -3558,9 +3568,18 @@
  
    // If the pref service was registered and initialized use it.
    // If not, use nullptr to indicate prefs aren't available.
@@ -369,8 +444,9 @@
 +  if (params_->alloy_cookie_store) {
 +    CHECK(!persistent_store);
 +    CHECK(!params_->alloy_scoped_memory);
-+    persistent_store = base::MakeRefCounted<AlloyCookieClient>(
++    alloy_cookie_client_ = base::MakeRefCounted<AlloyCookieClient>(
 +        std::move(params_->alloy_cookie_store));
++    persistent_store = alloy_cookie_client_;
 +  }
    std::unique_ptr<net::CookieMonster> cookie_store =
        std::make_unique<net::CookieMonster>(
@@ -379,6 +455,25 @@
            pref_service
                ? std::make_unique<KnownLegacyScopeDomainsPrefDelegate>(
                      pref_service.get())
+--- a/services/network/network_context.h
++++ b/services/network/network_context.h
+@@ -151,6 +151,7 @@
+ class ResourceSchedulerClient;
+ class SCTAuditingHandler;
+ class SQLiteTrustTokenPersister;
++class AlloyCookieClient;
+ class SessionCleanupCookieStore;
+ class SharedDictionaryManager;
+ class SharedResourceChecker;
+@@ -1033,6 +1034,8 @@
+   // |url_request_context| when the NetworkContextImpl doesn't own its own
+   // URLRequestContext.
+   URLRequestContextOwner url_request_context_owner_;
++  // Only between the creation of the cookie store and of its manager.
++  scoped_refptr<AlloyCookieClient> alloy_cookie_client_;
+   // Own pending native operations, not a record/generation registry. Explicitly
+   // clear before backing contexts/services are destroyed.
+   mojo::UniqueReceiverSet<mojom::AlloyNetworkRetirement> network_retirements_;
 --- a/services/network/public/mojom/BUILD.gn
 +++ b/services/network/public/mojom/BUILD.gn
 @@ -1955,6 +1955,7 @@

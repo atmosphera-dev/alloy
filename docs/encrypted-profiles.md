@@ -205,7 +205,7 @@ never a key, a file or a path.
 | # | Cookie | Where |
 |---|---|---|
 | 1 | With an expiry time, first-party, also `HttpOnly` and partitioned to its own site | Record of the cookie's own domain, so a redirect hop has its own record |
-| 2 | Session cookie | Memory, ends with the context |
+| 2 | Session cookie, and every cookie of a site whose setting is "session only" | Memory, ends with the context |
 | 3 | Of embedded state: partitioned to another site, below a cross-site ancestor, or with a nonce | Memory |
 | 4 | Of memory-only and stateless contexts and of other partitions | Memory, or refused |
 
@@ -219,6 +219,11 @@ never a key, a file or a path.
   before a lock, for all sites in one publication. A killed process loses at most
   that second. The databases do not sync by themselves: a publication is the
   content of all files at one moment, so SQLite recovers as after a process end.
+- **"Session only" sites.** Their cookies are never written, so nothing is left
+  after a crash or a kill either. When the setting is chosen for a site that has
+  stored cookies, they are deleted from the record at once and stay usable until
+  the session ends. If the process ends before that is saved, the next load drops
+  them before any request can use them.
 - **Network process crash.** The new process loads only after every message of the
   old one has been handled and saved.
 - **Deletion.** The network process ends its part with a flush through the same

@@ -12,25 +12,56 @@
 #include "net/cookies/canonical_cookie.h"
 
 namespace network {
-namespace {
-
-using LoadedCallback = net::CookieMonster::PersistentCookieStore::LoadedCallback;
-
-base::OnceCallback<void(const std::vector<net::CanonicalCookie>&)> Unpack(LoadedCallback loaded) {
-  return base::BindOnce([](LoadedCallback loaded, const std::vector<net::CanonicalCookie>& cookies) {
-    std::vector<std::unique_ptr<net::CanonicalCookie>> owned;
-    owned.reserve(cookies.size());
-    for (const auto& cookie : cookies)
-      owned.push_back(std::make_unique<net::CanonicalCookie>(cookie));
-    std::move(loaded).Run(std::move(owned));
-  }, std::move(loaded));
-}
-
-}  // namespace
 
 AlloyCookieClient::AlloyCookieClient(mojo::PendingRemote<mojom::AlloyCookieStore> store)
     : store_(std::move(store)) {}
 AlloyCookieClient::~AlloyCookieClient() = default;
+
+bool AlloyCookieClient::Keeps(const SessionOnly& session_only, const net::CanonicalCookie& cookie) {
+  return !session_only || !session_only.Run(cookie.Domain(),
+      cookie.SecureAttribute() ? net::CookieSourceScheme::kSecure
+                               : net::CookieSourceScheme::kNonSecure);
+}
+
+void AlloyCookieClient::SetSessionOnly(SessionOnly session_only) {
+  session_only_ = std::move(session_only);
+}
+
+void AlloyCookieClient::ChangeSessionOnly(SessionOnly session_only, net::CookieStore& jar) {
+  auto before = std::exchange(session_only_, std::move(session_only));
+  if (!before && !session_only_) return;
+  jar.GetAllCookiesAsync(base::BindOnce(
+      [](scoped_refptr<AlloyCookieClient> self, SessionOnly before,
+         const std::vector<net::CanonicalCookie>& cookies) {
+        self->Reconcile(std::move(before), cookies);
+      }, base::WrapRefCounted(this), std::move(before)));
+}
+
+void AlloyCookieClient::Reconcile(SessionOnly before, const std::vector<net::CanonicalCookie>& jar) {
+  for (const auto& cookie : jar) {
+    if (!cookie.IsPersistent()) continue;
+    const bool kept = Keeps(before, cookie), keeps = Keeps(session_only_, cookie);
+    if (kept && !keeps) store_->Delete(cookie);
+    if (!kept && keeps) store_->Add(cookie);
+  }
+}
+
+base::OnceCallback<void(const std::vector<net::CanonicalCookie>&)> AlloyCookieClient::Unpack(
+    LoadedCallback loaded) {
+  // A reply never outlives `store_`. A reference would keep the pipe open for as
+  // long as a load has no answer.
+  return base::BindOnce([](AlloyCookieClient* self, LoadedCallback loaded,
+                           const std::vector<net::CanonicalCookie>& cookies) {
+    std::vector<std::unique_ptr<net::CanonicalCookie>> owned;
+    owned.reserve(cookies.size());
+    for (const auto& cookie : cookies) {
+      if (Keeps(self->session_only_, cookie))
+        owned.push_back(std::make_unique<net::CanonicalCookie>(cookie));
+      else self->store_->Delete(cookie);
+    }
+    std::move(loaded).Run(std::move(owned));
+  }, base::Unretained(this), std::move(loaded));
+}
 
 // A load without an answer leaves the jar waiting, as it must: only the browser
 // can say that a site has no cookies.
@@ -41,10 +72,10 @@ void AlloyCookieClient::LoadCookiesForKey(const std::string& key, LoadedCallback
   store_->LoadForKey(key, Unpack(std::move(loaded)));
 }
 void AlloyCookieClient::AddCookie(const net::CanonicalCookie& cookie) {
-  store_->Add(cookie);
+  if (Keeps(session_only_, cookie)) store_->Add(cookie);
 }
 void AlloyCookieClient::UpdateCookieAccessTime(const net::CanonicalCookie& cookie) {
-  store_->UpdateAccessTime(cookie);
+  if (Keeps(session_only_, cookie)) store_->UpdateAccessTime(cookie);
 }
 void AlloyCookieClient::DeleteCookie(const net::CanonicalCookie& cookie) {
   store_->Delete(cookie);

@@ -53,7 +53,7 @@ source_set("native_profile_preferences") {
 
 source_set("site_profile_configuration") {
   sources = [ "site_profile_configuration.cc", "site_profile_configuration.h" ]
-  public_deps = [ ":native_profile_configuration", ":pref_files" ]
+  public_deps = [ ":native_profile_configuration", ":pref_files", ":record_stores" ]
 }
 
 source_set("profile_filter_storage") {
@@ -167,6 +167,11 @@ source_set("sqlite_files") {
     "//third_party/sqlite",
   ]
   deps = [ "//third_party/boringssl" ]
+}
+
+source_set("record_stores") {
+  sources = [ "record_stores.cc", "record_stores.h" ]
+  public_deps = [ ":native_profile_configuration", ":sqlite_files", "//base", "//url" ]
 }
 
 source_set("value_stores") {
@@ -399,6 +404,7 @@ test("alloy_site_records_unittests") {
     "//components/services/app_service/public/cpp/preferred_apps_list_unittest.cc",
     "record_cache_files_unittest.cc",
     "record_sqlite_vfs_unittest.cc",
+    "record_stores_unittest.cc",
     "test_main.cc",
   ]
   deps = [
@@ -408,6 +414,7 @@ test("alloy_site_records_unittests") {
     ":document_settings",
     ":embedded_state",
     ":record_files",
+    ":record_stores",
     ":profiles",
     ":pref_files",
     ":auto_lock",

@@ -1637,6 +1637,11 @@
       "patch": "chromium/0256-no-notification-picture-files.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0260-record-stores-access.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

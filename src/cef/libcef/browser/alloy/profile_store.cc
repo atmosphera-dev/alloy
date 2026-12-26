@@ -14,6 +14,7 @@
 #include "brave/alloy/site_records/request_context_policy.h"
 #include "brave/alloy/site_records/site_profile_configuration.h"
 #include "brave/alloy/site_records/profile_filter_preferences.h"
+#include "brave/alloy/site_records/record_stores.h"
 #include "brave/alloy/site_records/secret_service_key_source.h"
 #include "brave/alloy/site_records/profile_auto_lock.h"
 #include "brave/alloy/site_records/linux_lock_signals.h"
@@ -55,6 +56,11 @@
 
 namespace {
 namespace sr = alloy::site_records;
+
+// How long a lock, a quit or the last profile reference waits for open site
+// stores. Alloy takes no logind inhibitor, so before sleep this must stay well
+// inside the 5 s that logind grants by default to all inhibitors together.
+constexpr base::TimeDelta kStoreCloseLimit = base::Seconds(2);
 
 alloy_keyring_result_t KeyringResult(sr::FileStatus status,
                                     const sr::SecretServiceKeySource& source) {
@@ -171,12 +177,25 @@ void RetireBrowser(CefRefPtr<CefBrowserHostBase> browser) {
   if (window && !window->IsClosed()) window->Close();
 }
 
-void RetireNativeSite(scoped_refptr<sr::SitePrefStore> prefs, GURL site,
+void RetireNativeSite(scoped_refptr<sr::SitePrefStore> prefs,
+                      scoped_refptr<sr::RecordStores> stores, GURL site,
                       sr::SitePrefStore::Completion done) {
   CEF_REQUIRE_UIT();
   const auto target = net::AlloyNetworkRecordTarget::FromPrincipal(
       site, url::Origin::Create(site));
   if (!target) { std::move(done).Run(sr::FileStatus::kInvalid); return; }
+  // Last step: native owners have let go of the site, and none of its encrypted
+  // stores is open any more. Their keys are already gone, so nothing is saved.
+  // When a lock gives up on a store, the deletion ends as cancelled. An I/O error
+  // would close the settings journal too, and lose what the lock still saves.
+  done = base::BindOnce([](scoped_refptr<sr::RecordStores> stores, GURL site,
+                           sr::SitePrefStore::Completion done, sr::FileStatus status) {
+    stores->Retire(site, url::Origin::Create(site), base::BindOnce(
+        [](sr::SitePrefStore::Completion done, sr::FileStatus status, bool closed) {
+          if (!closed && status == sr::FileStatus::kOk) status = sr::FileStatus::kCancelled;
+          std::move(done).Run(status);
+        }, std::move(done), status));
+  }, std::move(stores), site, std::move(done));
   std::vector<content::BrowserContext*> native;
   std::vector<CefRefPtr<CefRequestContextImpl>> keepalive;
   for (auto* context : CefBrowserContext::GetAll()) {
@@ -268,6 +287,9 @@ class SettingsOwner final : public CefBaseRefCounted {
         fail_closed_(std::move(fail_closed)) {
     prefs_ = base::MakeRefCounted<sr::SitePrefStore>(files_,
         base::BindRepeating(&SettingsOwner::OnError, weak_factory_.GetWeakPtr()), runner_, admitted_);
+    stores_ = base::MakeRefCounted<sr::RecordStores>(files_, base::BindPostTask(
+        CEF_TASK_RUNNER<CEF_UIT>(),
+        base::BindRepeating(&SettingsOwner::OnError, weak_factory_.GetWeakPtr())));
   }
   ~SettingsOwner() override {
     CEF_REQUIRE_UIT(); prefs_->Invalidate();
@@ -282,7 +304,18 @@ class SettingsOwner final : public CefBaseRefCounted {
     return [post] { post.Run(); };
   }
   scoped_refptr<sr::SitePrefStore> prefs() const { return prefs_; }
+  scoped_refptr<sr::RecordStores> stores() const { return stores_; }
   sr::FileStatus failure() const { return failure_; }
+  // A store that does not close in time loses what it had not saved. The lock
+  // goes on and reports that, because keeping the keys would be worse.
+  void CloseStores(base::OnceClosure done) {
+    CEF_REQUIRE_UIT();
+    stores_->CloseAll(kStoreCloseLimit, base::BindOnce(
+        [](CefRefPtr<SettingsOwner> owner, base::OnceClosure done, bool closed) {
+          if (!closed && owner->failure_ == sr::FileStatus::kOk) owner->failure_ = sr::FileStatus::kIo;
+          std::move(done).Run();
+        }, CefRefPtr<SettingsOwner>(this), std::move(done)));
+  }
   using FiltersReady = sr::ProfileFilterPreferences::Loaded;
   void PrepareFilters(FiltersReady ready) {
     CEF_REQUIRE_UIT();
@@ -336,9 +369,10 @@ class SettingsOwner final : public CefBaseRefCounted {
   }
   void DecayNext() {
     prefs_->DecayNextAsync(base::BindOnce(
-        [](scoped_refptr<sr::SitePrefStore> prefs, GURL site, sr::SitePrefStore::Completion done) {
-          RetireNativeSite(std::move(prefs), std::move(site), std::move(done));
-        }, prefs_), base::BindOnce(
+        [](scoped_refptr<sr::SitePrefStore> prefs, scoped_refptr<sr::RecordStores> stores,
+           GURL site, sr::SitePrefStore::Completion done) {
+          RetireNativeSite(std::move(prefs), std::move(stores), std::move(site), std::move(done));
+        }, prefs_, stores_), base::BindOnce(
         [](base::WeakPtr<SettingsOwner> owner, sr::FileStatus status, bool deleted) {
           if (!owner) return;
           if (status == sr::FileStatus::kOk && deleted) owner->DecayNext();
@@ -373,6 +407,7 @@ class SettingsOwner final : public CefBaseRefCounted {
   const base::RepeatingCallback<bool()> admitted_;
   const base::RepeatingClosure fail_closed_;
   scoped_refptr<sr::SitePrefStore> prefs_;
+  scoped_refptr<sr::RecordStores> stores_;
   scoped_refptr<sr::ProfileFilterPreferences> filters_;
   bool filters_loading_ = false;
   bool decay_running_ = false;
@@ -523,6 +558,13 @@ struct ProfileRuntime final : public CefContext::Observer,
           reason, retry_busy, std::move(completion)));
       return;
     }
+    // The contexts are gone. Their site stores close on other sequences and
+    // still need the keys to save what was committed.
+    settings->CloseStores(base::BindOnce(&ProfileRuntime::FlushSettings, shared_from_this(),
+                                         reason, retry_busy, std::move(completion)));
+  }
+  void FlushSettings(sr::ProfileLockReason reason, bool retry_busy,
+                     base::OnceCallback<void(sr::FileStatus)> completion) {
     // Native consumers have sent their teardown notifications. Drain the same
     // write journal before closing cache/service admission and wiping keys.
     settings->prefs()->FlushAsync(base::BindOnce(
@@ -918,17 +960,28 @@ class AlloyProfileImpl final : public AlloyProfile {
                 std::unique_ptr<sr::NativeProfileConfiguration> configuration;
                 if (status == sr::FileStatus::kOk) {
                   auto view = prefs->CreateNativeView();
+                  // The app may drop its last profile reference together with the
+                  // context. Its destructor wipes the keys, so it waits for the
+                  // stores of this context to close.
+                  auto release_profile = base::BindOnce(
+                      [](scoped_refptr<sr::RecordStores> stores, base::OnceClosure release) {
+                        stores->WhenUnused(kStoreCloseLimit, std::move(release));
+                      }, settings->stores());
                   if (!view) status = sr::FileStatus::kCancelled;
                   else configuration = sr::MakeSiteProfileConfiguration(
-                      std::move(original), std::move(view), prefs, keepalive.Release(),
+                      std::move(original), std::move(view), prefs,
+                      base::BindOnce(std::move(release_profile), keepalive.Release()),
                       base::BindOnce([](scoped_refptr<sr::ProfileFilterPreferences> filters,
                                         base::SupportsUserData& context) {
                         sr::ProfileFilterPreferences::Attach(context, filters);
                       }, filters), base::BindRepeating([](scoped_refptr<sr::ProfileFilterPreferences> filters) {
                         return filters->available();
                        }, filters));
-                  if (configuration) configuration->SetConsumerData(&kProfileActivityKey,
-                       std::make_unique<ProfileActivity>(std::move(activity), settings));
+                  if (configuration) {
+                    configuration->SetConsumerData(&kProfileActivityKey,
+                        std::make_unique<ProfileActivity>(std::move(activity), settings));
+                    sr::SetRecordStores(*configuration, settings->stores());
+                  }
                 }
                 std::move(callback).Run(SettingsResult(status), std::move(configuration));
                }, std::move(release), std::move(original), prefs, std::move(activity), settings, std::move(callback)));
@@ -993,7 +1046,10 @@ class AlloyProfileImpl final : public AlloyProfile {
   }
   /// Retire every site through the native barrier while retaining profile and callback ownership.
   bool DeleteAllSiteRecords(CefRefPtr<AlloyRecordDeletionCallback> callback) override {
-    if (!CONTEXT_STATE_VALID() || !CEF_CURRENTLY_ON_UIT() || !callback) return false;
+    return CONTEXT_STATE_VALID() && DeleteAllSites(std::move(callback));
+  }
+  bool DeleteAllSites(CefRefPtr<AlloyRecordDeletionCallback> callback) {
+    if (!CEF_CURRENTLY_ON_UIT() || !callback) return false;
     auto prefs = SettingsProjection();
     if (!prefs) {
       CEF_POST_TASK(CEF_UIT, base::BindOnce([](base::OnceClosure release,
@@ -1002,7 +1058,8 @@ class AlloyProfileImpl final : public AlloyProfile {
       }, RetainForReply(), std::move(callback)));
       return true;
     }
-    prefs->DeleteAllSitesWithTeardownAsync(base::BindRepeating(&RetireNativeSite, prefs),
+    prefs->DeleteAllSitesWithTeardownAsync(
+        base::BindRepeating(&RetireNativeSite, prefs, Runtime()->settings->stores()),
         base::BindOnce([](base::OnceClosure release, scoped_refptr<sr::SitePrefStore> prefs,
             CefRefPtr<AlloyRecordDeletionCallback> callback, sr::FileStatus status, sr::RecordDeletion deleted) {
           base::ScopedClosureRunner keepalive(std::move(release));
@@ -1023,7 +1080,8 @@ class AlloyProfileImpl final : public AlloyProfile {
       return true;
     }
     GURL url(site.ToString());
-    prefs->DeleteSiteWithTeardownAsync(url, base::BindOnce(&RetireNativeSite, prefs, url),
+    prefs->DeleteSiteWithTeardownAsync(url,
+        base::BindOnce(&RetireNativeSite, prefs, Runtime()->settings->stores(), url),
         base::BindOnce([](base::OnceClosure release, scoped_refptr<sr::SitePrefStore> prefs,
             CefRefPtr<AlloyRecordDeletionCallback> callback, sr::FileStatus status, sr::RecordDeletion deleted) {
           if (status == sr::FileStatus::kOk && prefs->ReadOnly()) status = sr::FileStatus::kCancelled;
@@ -1189,6 +1247,12 @@ void alloy::SetProfileStandaloneLockHookForTesting(CefRefPtr<AlloyProfile> profi
                                                   base::RepeatingClosure hook) {
   CHECK(profile);
   static_cast<AlloyProfileImpl*>(profile.get())->SetStandaloneLockHookForTesting(std::move(hook));
+}
+
+bool alloy::DeleteAllSiteRecordsForTesting(CefRefPtr<AlloyProfile> profile,
+                                           CefRefPtr<AlloyRecordDeletionCallback> callback) {
+  CHECK(profile);
+  return static_cast<AlloyProfileImpl*>(profile.get())->DeleteAllSites(std::move(callback));
 }
 
 void alloy::LockProfilesForBrowserClose() {

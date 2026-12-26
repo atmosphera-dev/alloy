@@ -913,7 +913,7 @@ def run_case(out, executable, root, mode, base, marker, symbol_file, baseline=-1
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--check', choices=['stateless', 'memory', 'encrypted', 'delete', 'core', 'keyring', 'embedded', 'autolock', 'decay', 'windows'], default='core')
+    parser.add_argument('--check', choices=['stateless', 'memory', 'encrypted', 'delete', 'core', 'keyring', 'embedded', 'autolock', 'decay', 'windows', 'site-data'], default='core')
     parser.add_argument('--embedded-scope', choices=['both', 'per-tab', 'per-outer-site'],
                         default='both', help='Embedded implemented-storage slice only (default both scopes)')
     parser.add_argument('--exercise-files', action='store_true',
@@ -931,7 +931,7 @@ def main():
     if args.check == 'windows':
         from profile_windows import main as windows_main
         return windows_main()
-    if args.check in ('encrypted', 'delete'):
+    if args.check in ('encrypted', 'delete', 'site-data'):
         from profile_encrypted import main as encrypted_main
         return encrypted_main()
     if args.check in ('core', 'keyring'):

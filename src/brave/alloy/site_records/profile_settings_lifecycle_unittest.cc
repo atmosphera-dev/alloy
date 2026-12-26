@@ -4,9 +4,14 @@
 #include <functional>
 #include <atomic>
 
+#include <optional>
+
 #include "base/files/scoped_temp_dir.h"
 #include "base/test/bind.h"
+#include "base/test/run_until.h"
+#include "base/containers/span.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/synchronization/waitable_event.h"
 #include "base/run_loop.h"
 #include "base/task/single_thread_task_runner.h"
@@ -16,6 +21,7 @@
 #include "components/prefs/in_memory_pref_store.h"
 #include "components/sync_preferences/dual_layer_user_pref_store.h"
 #include "brave/alloy/site_records/native_pref_view.h"
+#include "brave/alloy/site_records/record_stores.h"
 #include "brave/alloy/site_records/site_profile_configuration.h"
 #include "brave/alloy/site_records/profile_filter_preferences.h"
 #include "brave/components/brave_shields/content/browser/ad_block_custom_filters_provider.h"
@@ -597,6 +603,197 @@ TEST_F(ProfileSettingsLifecycleTest, NativeNamespaceSharesDurabilityIsolationAnd
   ASSERT_TRUE(store_->GetValue("alloy.other_owner.setting", &value));
   EXPECT_EQ("other-value", value->GetString());
   EXPECT_EQ("outside-namespace", prefs_->GetString(kNativeSetting));
+}
+
+class DeletionReply final : public AlloyRecordDeletionCallback {
+ public:
+  explicit DeletionReply(std::function<void(alloy_site_settings_result_t)> done)
+      : done_(std::move(done)) {}
+  void OnComplete(alloy_site_settings_result_t result, bool) override { done_(result); }
+ private:
+  const std::function<void(alloy_site_settings_result_t)> done_;
+  IMPLEMENT_REFCOUNTING(DeletionReply);
+};
+
+// Site stores close on their own sequences, after the native context is gone.
+class SiteStoreLifecycleTest : public ProfileSettingsLifecycleTest {
+ protected:
+  void SetUp() override {
+    ProfileSettingsLifecycleTest::SetUp();
+    PrepareFilterInput(profile_, tasks_, &input_);
+    ASSERT_TRUE(input_);
+    stores_ = GetRecordStores(*input_);
+    ASSERT_TRUE(stores_);
+  }
+  void TearDown() override {
+    shard_ = nullptr;
+    stores_ = nullptr;
+    input_.reset();
+    ProfileSettingsLifecycleTest::TearDown();
+  }
+  scoped_refptr<RecordShard> OpenStore(const GURL& url) {
+    base::test::TestFuture<FileStatus, scoped_refptr<RecordShard>> result;
+    stores_->Open(url, url::Origin::Create(url), StorePurpose::kCookies,
+                  RecordStores::Admission::kCreate, base::DoNothing(), result.GetCallback());
+    EXPECT_EQ(FileStatus::kOk, result.Get<0>());
+    return std::get<1>(result.Take());
+  }
+  static FileStatus Write(RecordShard& shard, std::string_view text) {
+    std::shared_ptr<RecordFile> file;
+    const auto status = shard.files().OpenFile(shard.capability(), shard.purpose(), "value",
+                                               RecordOpen::kOpenOrCreate, &file);
+    return status == FileStatus::kOk ? file->Write(0, base::as_byte_span(text)) : status;
+  }
+  // Nothing but a missing file counts as absent.
+  static std::optional<uint64_t> StoredLength(RecordShard& shard) {
+    RecordFileInfo info;
+    const auto status = shard.files().Stat(shard.capability(), shard.purpose(), "value", &info);
+    if (status == FileStatus::kNotFound) return std::nullopt;
+    EXPECT_EQ(FileStatus::kOk, status);
+    return info.length;
+  }
+  std::unique_ptr<NativeProfileConfiguration> input_;
+  scoped_refptr<RecordStores> stores_;
+  scoped_refptr<RecordShard> shard_;
+  const GURL a_{"https://alpha.test/"}, b_{"https://beta.test/"};
+};
+
+TEST_F(SiteStoreLifecycleTest, LockKeepsTheKeysUntilEveryStoreHasSaved) {
+  shard_ = OpenStore(a_);
+  input_.reset();
+  bool locked = false;
+  ASSERT_TRUE(profile_->LockAsync(new LockReply([&](alloy_site_settings_result_t result) {
+    EXPECT_EQ(ALLOY_SETTINGS_OK, result); locked = true;
+  })));
+  tasks_.RunUntilIdle();
+  EXPECT_FALSE(locked);
+  EXPECT_EQ(ALLOY_PROFILE_TRANSITION, profile_->GetState());
+  EXPECT_EQ(FileStatus::kOk, Write(*shard_, "saved during the lock"));
+  shard_ = nullptr;
+  tasks_.RunUntilIdle();
+  EXPECT_TRUE(locked);
+  EXPECT_EQ(ALLOY_PROFILE_LOCKED, profile_->GetState());
+}
+
+TEST_F(SiteStoreLifecycleTest, LockGoesOnWithoutAStoreThatNeverCloses) {
+  shard_ = OpenStore(a_);
+  input_.reset();
+  base::test::TestFuture<alloy_site_settings_result_t> locked;
+  ASSERT_TRUE(profile_->LockAsync(new LockReply([&](alloy_site_settings_result_t result) {
+    locked.SetValue(result);
+  })));
+  // Real time: this is the bound that keeps a lock inside the sleep delay.
+  EXPECT_EQ(ALLOY_SETTINGS_IO, locked.Get());
+  EXPECT_EQ(ALLOY_PROFILE_LOCKED, profile_->GetState());
+  EXPECT_FALSE(shard_->capability().active());
+  EXPECT_EQ(FileStatus::kDenied, Write(*shard_, "late"));
+}
+
+TEST_F(SiteStoreLifecycleTest, DroppedProfileStaysUnlockedUntilItsStoresHaveSaved) {
+  shard_ = OpenStore(a_);
+  std::thread release([&] { profile_ = nullptr; });
+  release.join();
+  input_.reset();
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(FileStatus::kOk, Write(*shard_, "saved after the app let go"));
+  shard_ = nullptr;
+  stores_ = nullptr;
+  prefs_.reset();
+  store_.reset();
+  tasks_.RunUntilIdle();
+  const auto path = temp_.GetPath().AppendASCII("encrypted").AsUTF8Unsafe();
+  std::thread reopen([&] {
+    profile_ = AlloyOpenProfile(path);
+    ASSERT_TRUE(profile_);
+    EXPECT_TRUE(profile_->UnlockWithPassword("lifecycle-password"));
+  });
+  reopen.join();
+  PrepareFilterInput(profile_, tasks_, &input_);
+  ASSERT_TRUE(input_);
+  stores_ = GetRecordStores(*input_);
+  EXPECT_EQ(26u, StoredLength(*OpenStore(a_)));
+}
+
+// A site's store never lets go, and its deletion still waits for it when the
+// profile has to close.
+enum class Removal { kOne, kAll, kDecay };
+class StuckDeletionTest : public SiteStoreLifecycleTest,
+                          public testing::WithParamInterface<std::tuple<Removal, bool>> {};
+TEST_P(StuckDeletionTest, EndsWithTheLimitOfTheLock) {
+  const auto [removal, quit] = GetParam();
+  shard_ = OpenStore(a_);
+  ASSERT_EQ(FileStatus::kOk, Write(*shard_, "deleted"));
+  prefs_->SetString(kNativeSetting, "saved before the lock");
+  std::vector<alloy_site_settings_result_t> replies;
+  CefRefPtr<AlloyRecordDeletionCallback> reply =
+      new DeletionReply([&](alloy_site_settings_result_t result) { replies.push_back(result); });
+  if (removal == Removal::kOne) {
+    ASSERT_TRUE(profile_->DeleteSiteRecord(a_.spec(), reply));
+  } else if (removal == Removal::kAll) {
+    ASSERT_TRUE(alloy::DeleteAllSiteRecordsForTesting(profile_, reply));
+  } else {
+    std::thread policy([&] { EXPECT_TRUE(profile_->SetDecaySettings(1, ALLOY_DECAY_SINCE_LAST_VISIT)); });
+    policy.join();
+  }
+  ASSERT_TRUE(base::test::RunUntil([&] { return !shard_->capability().active(); }));
+  tasks_.RunUntilIdle();
+  EXPECT_TRUE(replies.empty());
+  input_.reset();
+
+  // Both end in the completion of the lock, which also calls OnLocked. That
+  // handler needs a running CEF, so here only its neighbour is observed.
+  base::test::TestFuture<alloy_site_settings_result_t> locked;
+  if (quit) {
+    alloy::LockProfilesForBrowserClose();
+  } else {
+    ASSERT_TRUE(profile_->LockAsync(new LockReply([&](alloy_site_settings_result_t result) {
+      locked.SetValue(result);
+    })));
+    EXPECT_EQ(ALLOY_SETTINGS_IO, locked.Get());
+  }
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(ALLOY_PROFILE_LOCKED, profile_->GetState());
+  EXPECT_TRUE(shard_->files().KeysClearedForTesting());
+  EXPECT_EQ(FileStatus::kDenied, Write(*shard_, "late"));
+  if (removal != Removal::kDecay)
+    EXPECT_EQ(std::vector<alloy_site_settings_result_t>{ALLOY_SETTINGS_CANCELLED}, replies);
+
+  shard_ = nullptr;
+  stores_ = nullptr;
+  prefs_.reset();
+  store_.reset();
+  bool unlocked = false;
+  std::thread unlock([&] { unlocked = profile_->UnlockWithPassword("lifecycle-password"); });
+  unlock.join();
+  ASSERT_TRUE(unlocked);
+  OpenProjection();
+  EXPECT_EQ("saved before the lock", prefs_->GetString(kNativeSetting));
+  PrepareFilterInput(profile_, tasks_, &input_);
+  ASSERT_TRUE(input_);
+  stores_ = GetRecordStores(*input_);
+  EXPECT_EQ(std::nullopt, StoredLength(*OpenStore(a_)));
+}
+INSTANTIATE_TEST_SUITE_P(All, StuckDeletionTest,
+    testing::Combine(testing::Values(Removal::kOne, Removal::kAll, Removal::kDecay), testing::Bool()));
+
+TEST_F(SiteStoreLifecycleTest, DeletionIsAcknowledgedAfterTheSiteStoresAreClosed) {
+  shard_ = OpenStore(a_);
+  auto other = OpenStore(b_);
+  ASSERT_EQ(FileStatus::kOk, Write(*shard_, "deleted"));
+  bool deleted = false;
+  ASSERT_TRUE(profile_->DeleteSiteRecord(a_.spec(), new DeletionReply(
+      [&](alloy_site_settings_result_t result) {
+        EXPECT_EQ(ALLOY_SETTINGS_OK, result); deleted = true;
+      })));
+  tasks_.RunUntilIdle();
+  EXPECT_FALSE(deleted);
+  EXPECT_EQ(FileStatus::kDenied, Write(*shard_, "late"));
+  EXPECT_EQ(FileStatus::kOk, Write(*other, "other site"));
+  shard_ = nullptr;
+  tasks_.RunUntilIdle();
+  EXPECT_TRUE(deleted);
+  EXPECT_EQ(std::nullopt, StoredLength(*OpenStore(a_)));
+  EXPECT_EQ(10u, StoredLength(*other));
 }
 }  // namespace
 }  // namespace alloy::site_records

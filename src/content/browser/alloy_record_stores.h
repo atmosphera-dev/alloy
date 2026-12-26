@@ -1,0 +1,34 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#ifndef CONTENT_BROWSER_ALLOY_RECORD_STORES_H_
+#define CONTENT_BROWSER_ALLOY_RECORD_STORES_H_
+
+#include <optional>
+
+#include "base/memory/scoped_refptr.h"
+#include "brave/alloy/site_records/record_stores.h"
+#include "content/common/content_export.h"
+#include "url/origin.h"
+
+namespace blink {
+class StorageKey;
+}
+
+namespace content {
+class StoragePartitionImpl;
+
+// UI-only. The one way for cookies, DOM storage, quota and IndexedDB to reach
+// encrypted site records. Null means the store stays in memory: memory-only and
+// stateless contexts, contexts without an Alloy profile, partitions other than
+// the default one, and a profile that no longer admits native services.
+CONTENT_EXPORT scoped_refptr<alloy::site_records::RecordStores>
+GetAlloyRecordStores(StoragePartitionImpl& partition);
+
+// The principal of the record that keeps this key's data, or nullopt when the
+// data must stay in memory. Only first-party keys are kept: embedded state has a
+// nonce or another top-level site, and an A-B-A frame has a cross-site ancestor.
+CONTENT_EXPORT std::optional<url::Origin> AlloyRecordOriginForStorageKey(
+    const blink::StorageKey& key);
+
+}  // namespace content
+#endif  // CONTENT_BROWSER_ALLOY_RECORD_STORES_H_

@@ -62,7 +62,7 @@ async function putRecord(value,durability,name){
     tx.oncomplete=resolve;tx.onerror=tx.onabort=()=>reject(tx.error)});
   db.close()}
 // The same script is the dedicated worker and the service worker of the site.
-self.onmessage=event=>{const [value,name]=event.data;
+self.onmessage=event=>{if(!event.ports[0])return;const [value,name]=event.data;
   const done=putRecord(value,'relaxed',name).then(()=>'ok',String).then(answer=>event.ports[0].postMessage(answer));
   event.waitUntil?.(done)};
 function ask(target,value,name){return new Promise((resolve,reject)=>{const channel=new MessageChannel();

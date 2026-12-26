@@ -1649,6 +1649,11 @@
       "stage": "after-prune"
     },
     {
+      "patch": "chromium/0265-record-local-storage.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
       "patch": "chromium/0270-record-buckets.patch",
       "root": ".",
       "stage": "after-prune"

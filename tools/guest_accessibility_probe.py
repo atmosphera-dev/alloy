@@ -373,7 +373,7 @@ def many_frames(out, evidence, base, server):
             for name in names:
                 client.node(name)
         client.close()
-        return {'rounds': 5, 'frames': len(names)}
+        return {'rounds': 5, 'frames': len(names) - 1}
     finally:
         server.page_release.set()
         client.dispose()

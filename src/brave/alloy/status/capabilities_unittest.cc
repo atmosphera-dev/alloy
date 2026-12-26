@@ -37,10 +37,16 @@ TEST(CapabilityTest, RequiresProtectedPreparedAndSeparateGpuEvidence) {
 #endif
 }
 
-TEST(CapabilityTest, GuestDevToolsFollowsGuestAdmission) {
+class GuestAdmissionTest : public testing::TestWithParam<Capability> {};
+INSTANTIATE_TEST_SUITE_P(All,
+                         GuestAdmissionTest,
+                         testing::Values(Capability::kGuestDevTools,
+                                         Capability::kGuestCertificates));
+
+TEST_P(GuestAdmissionTest, CapabilityFollowsGuestAdmission) {
   GuestStartupEvidence evidence;
   const auto query = [&](bool guest_runtime) {
-    return ResolveCapability(Capability::kGuestDevTools, guest_runtime,
+    return ResolveCapability(GetParam(), guest_runtime,
                              evidence.Read(), {})
         .state;
   };

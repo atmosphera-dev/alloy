@@ -189,6 +189,9 @@ entry points as removed.
   a page from the app's own developer tools: console, DOM and CSS, screenshots
   and live network events. There is no listener or bundled frontend, and input
   still goes through the seat. See [guest DevTools](guest-devtools.md).
+- **Untrusted certificates:** A guest refuses them. Call `SetCertificateHandler`
+  before `CreateView` to decide by name, address and fingerprint, for example for
+  a self-hosted site. See [untrusted certificates](guest-certificates.md).
 - **Shared seat:** Use one `AlloyInputSeat` per physical seat. Hit-test the
   presented surface and use its DIP coordinates. Create one input target
   per presented epoch via `AlloyCreateBrowserInputTarget` on CEF UI or

@@ -1737,6 +1737,16 @@
       "patch": "cef/0301-guest-certificate-authority.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0302-guest-certificate-handler.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0302-guest-certificate-handler.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

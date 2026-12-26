@@ -17,10 +17,10 @@
 namespace alloy::guest {
 enum class Feature { kLinuxLock, kStream, kMedia, kIntegration,
                      kAccessibility, kNamespaceLock, kCapture, kGuard, kStatus,
-                     kDevTools };
-inline constexpr std::array<std::string_view, 10> kFeatureNames = {
+                     kDevTools, kCertificates };
+inline constexpr std::array<std::string_view, 11> kFeatureNames = {
     "linux_lock", "stream", "media", "integration", "accessibility",
-    "namespace_lock", "capture", "guard", "status", "devtools"};
+    "namespace_lock", "capture", "guard", "status", "devtools", "certificates"};
 inline constexpr uint64_t kKnownFeatures = (uint64_t{1} << kFeatureNames.size()) - 1;
 // PREPARED-only capability; it does not own an extension provider.
 inline constexpr uint64_t kGpuPicturesCapability = uint64_t{1} << 63;

@@ -11,6 +11,7 @@
 #include "base/functional/bind.h"
 #include "net/base/net_errors.h"
 #include "net/cert/x509_certificate.h"
+#include "net/cert/x509_util.h"
 #include "net/ssl/ssl_info.h"
 #include "net/test/cert_test_util.h"
 #include "net/test/test_data_directory.h"
@@ -121,6 +122,10 @@ TEST(CertificateErrorTest, KeyComesFromTheReportedConnection) {
   EXPECT_EQ(net::X509Certificate::CalculateFingerprint256(
                 info.unverified_cert->cert_buffer()), error.key.leaf);
   EXPECT_TRUE(CanAccept(error));
+  // What the server sent, not the chain that was built from it.
+  EXPECT_THAT(error.certificates,
+              ElementsAre(std::string(net::x509_util::CryptoBufferAsStringPiece(
+                  info.unverified_cert->cert_buffer()))));
   EXPECT_FALSE(CanAccept(MakeError(GURL("https://nas.home:8443/"),
                                    net::ERR_CERT_DATE_INVALID, info, true)));
   info.is_fatal_cert_error = true;
@@ -468,6 +473,90 @@ TEST_F(CertificateDecisionsTest, AnswersAreSingleUseAndIdsOnlyRise) {
   EXPECT_FALSE(decisions_.Refuse(id, false));
   EXPECT_FALSE(decisions_.IsAccepted(Untrusted("a.home")));
   EXPECT_GT(app_.questions[1].id, id);
+}
+
+// The app hears of a popup's question only after it knows the popup.
+TEST_F(CertificateDecisionsTest, HeldViewAsksAfterItsRelease) {
+  auto fatal = Untrusted("fatal.home");
+  fatal.fatal = true;
+  decisions_.HoldView(kPage.view);
+  Request refused(decisions_, kPage, fatal);
+  Request held(decisions_, kPage, Untrusted());
+  EXPECT_TRUE(refused.refused());
+  EXPECT_TRUE(held.waiting());
+  EXPECT_THAT(app_.questions, IsEmpty());
+  decisions_.ReleaseView(kPage.view);
+  EXPECT_THAT(app_.Hosts(), ElementsAre("fatal.home", "nas.home"));
+  EXPECT_LT(app_.questions[0].id, app_.questions[1].id);
+  EXPECT_TRUE(decisions_.Accept(app_.questions[1].id));
+  EXPECT_TRUE(held.accepted());
+}
+
+TEST_F(CertificateDecisionsTest, HeldViewSharesAnAnswerButNeverNamesItself) {
+  decisions_.HoldView(kPage.view);
+  Request held(decisions_, kPage, Untrusted());
+  Request other(decisions_, kOtherView, Untrusted());
+  ASSERT_THAT(app_.questions, SizeIs(1));
+  EXPECT_EQ(kOtherView.view, app_.questions[0].asker.view);
+  EXPECT_TRUE(decisions_.Accept(app_.questions[0].id));
+  EXPECT_TRUE(held.accepted() && other.accepted());
+}
+
+TEST_F(CertificateDecisionsTest, HeldViewThatEndsIsNeverMentioned) {
+  auto fatal = Untrusted("fatal.home");
+  fatal.fatal = true;
+  decisions_.HoldView(kPage.view);
+  Request refused(decisions_, kPage, fatal);
+  Request held(decisions_, kPage, Untrusted());
+  decisions_.CloseView(kPage.view);
+  EXPECT_TRUE(held.refused());
+  decisions_.ReleaseView(kPage.view);
+  EXPECT_THAT(app_.questions, IsEmpty());
+  EXPECT_THAT(app_.withdrawn, IsEmpty());
+}
+
+TEST_F(CertificateDecisionsTest, HeldViewIsRefusedWithoutAHandler) {
+  decisions_.HoldView(kPage.view);
+  Request held(decisions_, kPage, Untrusted());
+  decisions_.SetHandler(nullptr);
+  EXPECT_TRUE(held.refused());
+}
+
+// The old page can live on in the back-forward cache.
+TEST_F(CertificateDecisionsTest, ReplacedPageNoLongerWaitsOrAsks) {
+  decisions_.ShowDocument(1, kResource.document);
+  Request resource(decisions_, kResource, Untrusted("a.home"));
+  Request navigation(decisions_, kReload, Untrusted("b.home"));
+  ASSERT_THAT(app_.Hosts(), ElementsAre("a.home"));
+  decisions_.ShowDocument(1, 12);  // Another navigation than kReload.
+  EXPECT_TRUE(resource.refused());
+  EXPECT_THAT(app_.withdrawn, ElementsAre(app_.questions[0].id));
+  EXPECT_TRUE(navigation.waiting());
+  EXPECT_THAT(app_.Hosts(), ElementsAre("a.home", "b.home"));
+  EXPECT_TRUE(Request(decisions_, kResource, Untrusted("c.home")).refused());
+  // Restored, it may ask again. Nothing was held against it.
+  EXPECT_TRUE(decisions_.Refuse(app_.questions[1].id, false));
+  decisions_.ShowDocument(1, kResource.document);
+  EXPECT_TRUE(Request(decisions_, kResource, Untrusted("a.home")).waiting());
+}
+
+TEST_F(CertificateDecisionsTest, LostPageNoLongerWaits) {
+  decisions_.ShowDocument(1, kResource.document);
+  Request resource(decisions_, kResource, Untrusted("a.home"));
+  Request navigation(decisions_, kReload, Untrusted("b.home"));
+  decisions_.ShowDocument(1, 0);
+  EXPECT_TRUE(resource.refused());
+  EXPECT_TRUE(navigation.waiting());
+}
+
+TEST_F(CertificateDecisionsTest, StoppedViewWithdrawsAndMayAskAgain) {
+  Request resource(decisions_, kResource, Untrusted());
+  Request other(decisions_, kOtherView, Untrusted("b.home"));
+  decisions_.StopView(kResource.view);
+  EXPECT_TRUE(resource.refused());
+  EXPECT_THAT(app_.withdrawn, ElementsAre(app_.questions[0].id));
+  EXPECT_TRUE(other.waiting());
+  EXPECT_TRUE(Request(decisions_, kResource, Untrusted()).waiting());
 }
 
 TEST_F(CertificateDecisionsTest, HandlerMayAnswerAtOnce) {

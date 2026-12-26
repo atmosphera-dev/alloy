@@ -32,6 +32,7 @@
 #include <utility>
 
 #include "brave/alloy/guest/build_identity.h"
+#include "brave/alloy/guest/certificates/certificate_client.h"
 #include "brave/alloy/guest/capture/guest_microphone_control.h"
 #include "brave/alloy/guest/linux_lock/protection.h"
 #include "brave/alloy/guest/providers.h"
@@ -891,7 +892,15 @@ class SessionImpl final : public AlloyGuestSession {
   SessionImpl(Settings settings, CefRefPtr<AlloyGuestSessionHandler> handler,
               SessionId id, int wake)
       : settings_(std::move(settings)), handler_(std::move(handler)), id_(id),
-        core_(std::make_shared<ClientCore>(wake)) {}
+        core_(std::make_shared<ClientCore>(wake)),
+        certificates_(std::make_shared<certificates::CertificateClient>(
+            [weak = std::weak_ptr<ClientCore>(core_)](std::string operation,
+                                                      std::string payload) {
+              auto core = weak.lock();
+              return core && core->EnqueueExtension(
+                  Feature::kCertificates, 0, std::move(operation),
+                  std::move(payload), {});
+            })) {}
   void Start() {
     // Worker ownership ends after final completion. It never joins app UI or
     // calls CEF's app message loop; all application callbacks use this sequence.
@@ -998,6 +1007,10 @@ class SessionImpl final : public AlloyGuestSession {
       CefRefPtr<AlloyDataReadinessObserver> observer) override {
     return core_->ObserveReadiness(std::move(observer));
   }
+  bool SetCertificateHandler(
+      CefRefPtr<AlloyGuestCertificateHandler> handler) override {
+    return certificates_->SetHandler(std::move(handler));
+  }
   void Close() override { core_->Close(); }
   void Terminate() override { core_->Terminate(); }
 
@@ -1032,6 +1045,8 @@ class SessionImpl final : public AlloyGuestSession {
         observer->OnDataReadinessChanged(status::MakeReadiness(std::move(data)));
       return true;
     }
+    if (message.feature == Feature::kCertificates)
+      return certificates_->Event(this, message.operation, message.payload);
     GuardBlockEvent event;
     if (message.feature != Feature::kGuard || message.operation != kGuardBlockEvent ||
         !UnpackGuardBlockEvent(message.payload, &event)) {
@@ -1358,6 +1373,7 @@ class SessionImpl final : public AlloyGuestSession {
         if (close_reason.empty()) close_reason = "closed";
         bool prepared = session.state() == State::kPrepared || session.state() == State::kActive;
         session.BeginClose();
+        certificates_->Close(this);
         for (const auto& [id, entry] : views_) entry.view->BeginDrain();
         StateChanged("CLOSING");
         for (auto& command : core_->TakeCommands()) cancel_command(command);
@@ -1551,6 +1567,7 @@ class SessionImpl final : public AlloyGuestSession {
       reason = "closed";
     core_->Close();
     session.BeginClose();
+    certificates_->Close(this);
     if (!closing_started)
       StateChanged(reason == "closed" || reason == "refused" ? "CLOSING" : "FAILED");
     for (auto& command : core_->TakeCommands()) {
@@ -1580,6 +1597,7 @@ class SessionImpl final : public AlloyGuestSession {
   CefRefPtr<AlloyGuestSessionHandler> handler_;
   const SessionId id_;
   const std::shared_ptr<ClientCore> core_;
+  const std::shared_ptr<certificates::CertificateClient> certificates_;
 #if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
   const bool media_diagnostics_ = MediaDiagnosticsRequested();
   bool media_diagnostics_active_ = false;

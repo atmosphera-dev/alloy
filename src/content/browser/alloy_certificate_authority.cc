@@ -19,6 +19,11 @@ AlloyCertificateError::AlloyCertificateError(const AlloyCertificateError&) =
     default;
 AlloyCertificateError::~AlloyCertificateError() = default;
 
+AlloyCertificateAsker::AlloyCertificateAsker() = default;
+AlloyCertificateAsker::AlloyCertificateAsker(const AlloyCertificateAsker&) =
+    default;
+AlloyCertificateAsker::~AlloyCertificateAsker() = default;
+
 // static
 bool AlloyCertificateAuthority::Decides() {
   return alloy_guest_is_runtime();
@@ -47,6 +52,15 @@ bool AlloyCertificateAuthority::AcceptedByInstalled(
     const AlloyCertificateError& error) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   return g_authority && g_authority->IsAccepted(error);
+}
+
+// static
+void AlloyCertificateAuthority::TrustedResponse(
+    const url::SchemeHostPort& site) {
+  DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  if (g_authority) {
+    g_authority->OnTrustedResponse(site);
+  }
 }
 
 }  // namespace content

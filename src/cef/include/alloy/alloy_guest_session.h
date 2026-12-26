@@ -12,6 +12,7 @@
 #include "include/alloy/alloy_guest_media.h"
 #include "include/alloy/alloy_guest_integration.h"
 #include "include/alloy/alloy_guest_accessibility.h"
+#include "include/alloy/alloy_guest_certificates.h"
 #include "include/alloy/alloy_guest_devtools.h"
 #include "include/alloy/alloy_guest_namespace_lock.h"
 #include "include/alloy/alloy_guard.h"
@@ -82,8 +83,8 @@ class AlloyGuestCapabilities : public virtual CefBaseRefCounted {
  public:
   ///
   /// Query an extension name: linux_lock, stream, media, integration,
-  /// accessibility, namespace_lock, capture, devtools or gpu_pictures. For
-  /// gpu_pictures, this reports whether the prepared session negotiated DMA-BUF pictures,
+  /// accessibility, namespace_lock, capture, devtools, certificates or
+  /// gpu_pictures. For gpu_pictures, this reports whether the prepared session negotiated DMA-BUF pictures,
   /// not whether a particular view has delivered one. Foundation reports all
   /// false.
   ///
@@ -358,6 +359,16 @@ class AlloyGuestSession : public virtual CefBaseRefCounted {
   /*--cef(optional_param=observer)--*/
   virtual bool ObserveDataReadiness(
       CefRefPtr<AlloyDataReadinessObserver> observer) = 0;
+  ///
+  /// Let |handler| decide about certificates the guest does not trust. Without
+  /// one the guest refuses them. Set it while ACTIVE, before CreateView, so that
+  /// no request is refused earlier. True means queued. Setting another handler
+  /// or NULL refuses the open questions without a further callback; accepted
+  /// certificates stay accepted.
+  ///
+  /*--cef(optional_param=handler)--*/
+  virtual bool SetCertificateHandler(
+      CefRefPtr<AlloyGuestCertificateHandler> handler) = 0;
   ///
   /// Stop admitting work immediately; cancel views and close/reap the owned
   /// browser-host and its remaining children gracefully. Page unload handlers

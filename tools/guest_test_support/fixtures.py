@@ -34,21 +34,22 @@ class FixtureServer(http.server.ThreadingHTTPServer):
             super().finish_request(tls, client_address)
 
 
-def tracker_https_socket():
-    """Bind the original tracker URLs' HTTPS port, without a root browser.
+def loopback_socket(port):
+    """Bind a privileged port, such as the original tracker URLs' HTTPS one,
+    without a root browser.
 
     This assigned-VM helper only binds loopback and transfers the socket. It
     changes no network configuration, services, executables or capabilities.
     """
     channel, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    code = '''import array,socket
+    code = '''import array,socket,sys
 control=socket.socket(fileno=0)
 listener=socket.socket()
 listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
-listener.bind(('127.0.0.1',443))
+listener.bind(('127.0.0.1',int(sys.argv[1])))
 control.sendmsg([b'bound'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[listener.fileno()]))])
 '''
-    helper = subprocess.Popen(['sudo', '-n', 'python3', '-c', code], stdin=child,
+    helper = subprocess.Popen(['sudo', '-n', 'python3', '-c', code, str(port)], stdin=child,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     child.close()
     try:
@@ -63,6 +64,10 @@ control.sendmsg([b'bound'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i'
         return socket.socket(fileno=handles[0])
     finally:
         channel.close()
+
+
+def tracker_https_socket():
+    return loopback_socket(443)
 
 
 class Gate:

@@ -49,7 +49,10 @@ caches are not encrypted or relocated into a system-state directory.
 Native permission, chooser, external-file and certificate decisions belong to
 their original document or pending navigation. Their working state is retired
 before teardown callbacks; a held callback or live handle cannot authorize a
-replacement document. Explicitly selected external user files remain usable
+replacement document. In a guest session with KEEP, a certificate that the app
+accepted counts for the session instead, because its connection can already be
+reused by the next document; see [untrusted certificates](guest-certificates.md).
+Explicitly selected external user files remain usable
 through the native file API while their owner is live; they are not managed
 origin-private storage.
 

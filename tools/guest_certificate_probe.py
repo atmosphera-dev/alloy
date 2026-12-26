@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Prove that a guest refuses untrusted certificates and offers no way around.
+"""Prove that a guest without a certificate handler refuses untrusted
+certificates and offers no way around.
 
 Nothing here trusts the fixture's certificate, and no switch ignores certificate
 errors. The guest keeps its own certificate database unwritten.
@@ -34,7 +35,7 @@ WORK = workspace_path(REPO)
 AUTHORITY_INVALID = -202
 # The whole top-level domain is in Chromium's HSTS preload list.
 HSTS_HOST = 'alloy-certificate-fixture.dev'
-PAGE = '''<!doctype html><title>READY</title><script>
+PAGE = '''<!doctype html><title>READY</title><link rel="icon" href="data:,"><script>
 const image = url => new Promise(done => {
   const element = new Image();
   element.onload = () => done('loaded'); element.onerror = () => done('blocked');
@@ -142,9 +143,14 @@ class Server(http.server.ThreadingHTTPServer):
     """Counts connections and requests: a refusal has the first, never the second."""
     daemon_threads = True
 
-    def __init__(self, address, tls=None):
+    def __init__(self, address, tls=None, listener=None):
         self.address_family = socket.AF_INET6 if ':' in address else socket.AF_INET
-        super().__init__((address, 0), Handler)
+        super().__init__((address, 0), Handler, bind_and_activate=listener is None)
+        if listener is not None:
+            self.socket.close()
+            self.socket = listener
+            self.server_name, self.server_port = 'localhost', listener.getsockname()[1]
+            self.server_activate()
         self.tls, self.requests, self.connections = tls, [], []
 
     def finish_request(self, request, client):
@@ -190,9 +196,9 @@ def servers(directory):
 
 
 @contextmanager
-def hosts_entry():
-    """Name the HSTS fixture inside this disposable machine, and remove it again."""
-    line = f'127.0.0.1 {HSTS_HOST} # alloy-guest-certificate-fixture\n'
+def hosts_entry(host=HSTS_HOST):
+    """Name a fixture host inside this disposable machine, and remove it again."""
+    line = f'127.0.0.1 {host} # alloy-guest-certificate-fixture\n'
     script = '''from pathlib import Path
 import sys
 p=Path('/etc/hosts'); text=p.read_text(); line=sys.argv[2]

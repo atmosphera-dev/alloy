@@ -35,7 +35,7 @@ moves to another address in between, the error is raised again; a stored
 exception then continues as before, because native decisions know no address.
 
 Guest sessions do not use this delegate for certificates; see
-`guest-sessions.md`.
+[untrusted certificates in guests](guest-certificates.md).
 
 Delegate metadata and request-reply admission are distinct from cached SSLConfig
 and socket/session authority in the network layer. Clearing the delegate is not

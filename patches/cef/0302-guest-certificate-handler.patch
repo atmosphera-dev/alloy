@@ -1,0 +1,33 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index 29833ff..2496bb1 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -348,6 +348,7 @@ group("cef") {
+       "//brave/alloy/guest:alloy_guest_accessibility_consumer",
+       "//brave/alloy/guest:alloy_guest_accessibility_client_unittests",
+       "//brave/alloy/guest/certificates:alloy_guest_certificate_unittests",
++      "//brave/alloy/guest:alloy_guest_certificate_client_unittests",
+       "//brave/alloy/guest:alloy_guest_devtools_consumer",
+       "//brave/alloy/guest:alloy_guest_devtools_unittests",
+       "//brave/alloy/guest/devtools:alloy_guest_devtools_core_unittests",
+@@ -1261,6 +1262,8 @@ source_set("libcef_static") {
+       "//brave/alloy/guest/accessibility/accessibility_client.cc",
+       "//brave/alloy/guest/accessibility/ownership.h",
+       "//brave/alloy/guest/accessibility/ownership.cc",
++      "//brave/alloy/guest/certificates/certificate_client.cc",
++      "//brave/alloy/guest/certificates/certificate_client.h",
+       "//brave/alloy/guest/certificates/certificate_host.cc",
+       "//brave/alloy/guest/certificates/certificate_host.h",
+       "//brave/alloy/guest/devtools/devtools_client.cc",
+diff --git a/include/internal/cef_types.h b/include/internal/cef_types.h
+index 4a85052..faba55c 100644
+--- a/include/internal/cef_types.h
++++ b/include/internal/cef_types.h
+@@ -4386,6 +4386,7 @@ typedef enum {
+   ALLOY_CAPABILITY_DEVTOOLS_PROTOCOL,
+   ALLOY_CAPABILITY_REGULAR_GPU_FRAMES,
+   ALLOY_CAPABILITY_GUEST_DEVTOOLS,
++  ALLOY_CAPABILITY_GUEST_CERTIFICATES,
+ } alloy_capability_t;
+ 
+ ///

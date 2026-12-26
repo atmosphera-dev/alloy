@@ -184,6 +184,8 @@ TEST(GuestProtocol, StatusRequestsKeepTheirSessionOrViewAuthority) {
   EXPECT_TRUE(IsSessionScopedCall(Feature::kStatus, kGetStatusReadiness));
   EXPECT_TRUE(IsSessionScopedCall(Feature::kStatus, kObserveStatusReadiness));
   EXPECT_FALSE(IsSessionScopedCall(Feature::kStatus, kGetStatusProtection));
+  EXPECT_TRUE(IsSessionScopedCall(Feature::kCertificates, "answer"));
+  EXPECT_FALSE(IsViewScopedCall(Feature::kCertificates, "answer"));
   EXPECT_TRUE(IsViewScopedCall(Feature::kStatus, kGetStatusProtection));
   EXPECT_FALSE(IsViewScopedCall(Feature::kStatus, kGetStatusReadiness));
 }

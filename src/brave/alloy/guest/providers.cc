@@ -32,6 +32,7 @@ Providers::Providers(Owns owns, Current current, Post post)
   providers_.emplace(Feature::kGuard, Provider{});
   providers_.emplace(Feature::kStatus, Provider{});
   providers_.emplace(Feature::kDevTools, DevToolsProvider());
+  providers_.emplace(Feature::kCertificates, Provider{});
 }
 Providers::~Providers() {
   Close();

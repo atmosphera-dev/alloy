@@ -84,7 +84,7 @@ inline bool IsViewScopedCall(Feature feature, std::string_view operation) {
          IsEndpointSetup(feature, operation);
 }
 inline bool IsSessionScopedCall(Feature feature, std::string_view operation) {
-  return feature == Feature::kGuard ||
+  return feature == Feature::kGuard || feature == Feature::kCertificates ||
          (feature == Feature::kStatus &&
           (operation == kGetStatusReadiness ||
            operation == kObserveStatusReadiness));

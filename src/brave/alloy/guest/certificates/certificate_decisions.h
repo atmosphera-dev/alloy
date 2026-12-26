@@ -45,6 +45,7 @@ struct Error {
   bool fatal = false;  // HSTS or pinning protects the host.
   // A certificate was received, and the app can be told about it in full.
   bool complete = false;
+  std::vector<std::string> certificates;  // DER, as received, leaf first.
 };
 
 // What the network service reported. |fatal| is its word on HSTS and pinning.
@@ -59,6 +60,10 @@ struct Asker {
   uint64_t view = 0;
   uint64_t document = 0;
   bool main_frame = false;
+  // Only for the app, never part of a decision.
+  uint64_t page = 0;             // The app's ID of the document.
+  std::string scheme;            // Of the request.
+  std::string top_level_origin;  // Empty for a main frame.
 };
 
 // False for errors that nobody may override, whatever the app answers.
@@ -111,6 +116,15 @@ class CertificateDecisions {
   // The site showed a valid certificate: what was accepted for it is over.
   void ForgetSite(const std::string& host, uint16_t port);
   void RetireDocument(uint64_t document);
+  // |document| is now what |view| shows. The one before it may live on in the
+  // back-forward cache, but its resources no longer wait or ask. Zero if the
+  // view's page is gone.
+  void ShowDocument(uint64_t view, uint64_t document);
+  // Everything |view| was loading has ended.
+  void StopView(uint64_t view);
+  // The app does not know |view| yet. Its questions wait for ReleaseView.
+  void HoldView(uint64_t view);
+  void ReleaseView(uint64_t view);
   void CloseView(uint64_t view);
   void Close();
 
@@ -131,6 +145,10 @@ class CertificateDecisions {
     Reply reply;
     bool accepted;
   };
+  struct Report {
+    Asker asker;
+    Error error;
+  };
 
   uint64_t ScopeOf(const Asker& asker) const;
   bool Covers(uint64_t scope, const Key& key, net::CertStatus errors) const;
@@ -139,6 +157,8 @@ class CertificateDecisions {
                               const Error& error,
                               net::CertStatus errors) const;
   bool Refused(const Asker& asker, const Key& key) const;
+  // Tells the app about a request that was refused without a question.
+  void Tell(const Asker& asker, const Error& error);
   // Refuses the waiters that |gone| selects and withdraws empty questions.
   void Drop(base::FunctionRef<bool(const Asker&)> gone);
   bool Busy(uint64_t view) const;
@@ -156,6 +176,10 @@ class CertificateDecisions {
   std::map<uint64_t, std::set<Key>> refused_;
   std::set<uint64_t> refused_documents_;
   std::set<uint64_t> closed_views_;
+  std::set<uint64_t> held_views_;
+  std::vector<Report> held_reports_;
+  std::map<uint64_t, uint64_t> shown_documents_;  // By view.
+  std::set<uint64_t> replaced_documents_;
 };
 
 }  // namespace alloy::guest::certificates

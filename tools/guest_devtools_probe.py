@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import struct
 import threading
+import time
 from urllib.parse import urlsplit
 import zlib
 
@@ -73,6 +74,13 @@ def fixture_server():
         finally:
             server.shutdown()
             thread.join()
+
+
+def wait_until(condition, what):
+    deadline = time.monotonic() + 60
+    while not condition():
+        assert time.monotonic() < deadline, what
+        time.sleep(0.02)
 
 
 def png_size(data):
@@ -462,9 +470,9 @@ def close_while_pending(guest, view, channel, last):
     guest.client.closed()
 
 
-def activate(client):
+def activate(client, **settings):
     guest = Guest(client)
-    guest.command('start', required='data-writes-denied')
+    guest.command('start', required='data-writes-denied', **settings)
     prepared = client.wait('guest', 'prepared')
     protected(prepared)
     assert prepared['devtools'] and prepared['capability'], prepared

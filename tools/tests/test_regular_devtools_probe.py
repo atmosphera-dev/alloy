@@ -117,6 +117,16 @@ class RegularDevToolsProbe(unittest.TestCase):
             self.assertEqual(probe.listeners_of_tree(1, lambda pids: {str(pid): [] for pid in pids}),
                              {'1': [], '2': []})
 
+    def test_a_socket_seen_once_is_kept(self):
+        # Closed before the tree stood still, held by a process that ended, and joined by a second one.
+        for looks, trees, expected in (
+                ([{'1': ['a']}, {'1': [], '2': []}], [[1, 2]] * 4, {'1': ['a'], '2': []}),
+                ([{'1': [], '2': ['a']}, {'1': []}], [[1, 2], [1], [1], [1]], {'1': [], '2': ['a']}),
+                ([{'1': ['b']}, {'1': ['a'], '2': []}], [[1, 2]] * 4, {'1': ['a', 'b'], '2': []})):
+            answers, states = iter(looks), iter(trees)
+            with self.subTest(looks=looks), patch.object(probe, 'process_tree', lambda root: next(states)):
+                self.assertEqual(probe.listeners_of_tree(1, lambda pids: next(answers)), expected)
+
     def test_a_case_needs_a_good_end_of_its_app(self):
         class Crashed(FakeApp):
             def seen(self, *_event):

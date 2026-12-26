@@ -559,12 +559,17 @@ def listeners(pids, prefix=('sudo', '-n')):
 
 
 def listeners_of_tree(root, look=listeners):
-    """The listening sockets of a process tree in which nothing started or ended meanwhile."""
+    """The listening sockets of a process tree in which nothing started or ended meanwhile,
+    and every one that an earlier look has found, even if its process has ended since."""
+    seen = {}
     for _ in range(100):
         pids = set(process_tree(root))
         held = look(pids)
+        for pid, sockets in held.items():
+            if sockets:
+                seen[pid] = sorted({*seen.get(pid, []), *sockets})
         if set(map(int, held)) == pids == set(process_tree(root)):
-            return held
+            return held | seen
     raise AssertionError('the processes never stood still, so some were not looked at')
 
 

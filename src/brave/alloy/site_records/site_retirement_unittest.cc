@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/site_records/site_pref_store.h"
+#include "brave/alloy/site_records/record_cookie_store.h"
+#include "brave/alloy/site_records/record_stores.h"
+#include "services/network/public/mojom/alloy_cookie_store.mojom.h"
 #include "brave/alloy/site_records/site_profile_configuration.h"
 #include "brave/alloy/site_records/site_record_decay.h"
 
@@ -60,7 +63,10 @@
 #include "services/device/public/cpp/test/fake_usb_device_manager.h"
 #include "services/device/public/cpp/test/fake_hid_manager.h"
 #include "services/device/public/cpp/test/fake_serial_port_manager.h"
+#include "content/browser/alloy_record_stores.h"
 #include "content/browser/storage_partition_impl.h"
+#include "third_party/blink/public/common/storage_key/storage_key.h"
+#include "third_party/blink/public/mojom/storage_key/ancestor_chain_bit.mojom.h"
 #include "content/browser/renderer_host/render_frame_host_impl.h"
 #include "content/browser/navigation_or_document_handle.h"
 #include "content/browser/ssl/ssl_error_handler.h"
@@ -131,6 +137,72 @@ TEST_F(SiteRecordVisitTest, OnlyCommittedTopLevelDocumentsRefreshTheRecordClock)
   EXPECT_GT(last(alpha).last_visit_us, 1);
   ASSERT_EQ(FileStatus::kOk, files->Lock());
   configuration.reset(); task_environment()->RunUntilIdle();
+}
+
+class RecordStoresAccessTest : public ChromeRenderViewHostTestHarness {};
+TEST_F(RecordStoresAccessTest, OnlyTheDefaultPartitionOfAnEncryptedContextReachesRecords) {
+  const auto stores_of = [](content::BrowserContext* context, content::StoragePartition* partition) {
+    return content::GetAlloyRecordStores(*static_cast<content::StoragePartitionImpl*>(
+        partition ? partition : context->GetDefaultStoragePartition()));
+  };
+  const auto keeps_cookies = [](content::BrowserContext* context, content::StoragePartition* partition) {
+    return content::BindAlloyCookieStore(*static_cast<content::StoragePartitionImpl*>(
+        partition ? partition : context->GetDefaultStoragePartition())).is_valid();
+  };
+  // The harness profile is an ordinary context without an Alloy profile.
+  EXPECT_FALSE(stores_of(profile(), nullptr));
+  EXPECT_FALSE(keeps_cookies(profile(), nullptr));
+  TestingProfile memory, stateless, encrypted;
+  RequestContextPolicy::AttachMemory(memory);
+  RequestContextPolicy::AttachStateless(stateless, NetworkState::kKeep);
+  EXPECT_FALSE(stores_of(&memory, nullptr));
+  EXPECT_FALSE(stores_of(&stateless, nullptr));
+  EXPECT_FALSE(keeps_cookies(&memory, nullptr));
+  EXPECT_FALSE(keeps_cookies(&stateless, nullptr));
+
+  base::ScopedTempDir temp; ASSERT_TRUE(temp.CreateUniqueTempDir());
+  ObjectId key{}; key.fill(0x35);
+  std::shared_ptr<RecordFileSystem> files;
+  ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Create(temp.GetPath().AppendASCII("profile"), SecretKey(key), {}, &files));
+  auto prefs = base::MakeRefCounted<SitePrefStore>(files, base::BindRepeating([](FileStatus) {}));
+  ASSERT_EQ(PersistentPrefStore::PREF_READ_ERROR_NONE, prefs->ReadPrefs());
+  auto configuration = MakeSiteProfileConfiguration(files->ProfileCapability(StorePurpose::kProfileSettings),
+      prefs->CreateNativeView(), prefs, {});
+  auto stores = base::MakeRefCounted<RecordStores>(files, base::BindRepeating([](FileStatus) {}));
+  SetRecordStores(*configuration, stores);
+  SetRecordCookieStore(*configuration, base::MakeRefCounted<RecordCookieStore>(stores));
+  ASSERT_TRUE(configuration->BeginConstruction());
+  configuration->SetTeardownHandler(base::DoNothing());
+  configuration->Attach(encrypted); configuration->ConstructionFinished();
+  EXPECT_EQ(stores, stores_of(&encrypted, nullptr));
+  EXPECT_TRUE(keeps_cookies(&encrypted, nullptr));
+  auto* guest = encrypted.GetStoragePartition(
+      content::StoragePartitionConfig::Create(&encrypted, "guest", "part", false));
+  EXPECT_FALSE(stores_of(&encrypted, guest));
+  EXPECT_FALSE(keeps_cookies(&encrypted, guest));
+  ASSERT_EQ(FileStatus::kOk, files->Lock());
+  EXPECT_FALSE(stores_of(&encrypted, nullptr));
+  EXPECT_FALSE(keeps_cookies(&encrypted, nullptr));
+  configuration.reset(); task_environment()->RunUntilIdle();
+}
+TEST_F(RecordStoresAccessTest, OnlyFirstPartyKeysWithARecordAreKept) {
+  const auto origin = [](const char* url) { return url::Origin::Create(GURL(url)); };
+  for (const char* url : {"https://www.alpha.test", "http://localhost:81", "http://127.0.0.1", "https://co.uk"}) {
+    EXPECT_EQ(origin(url), content::AlloyRecordOriginForStorageKey(
+        blink::StorageKey::CreateFirstParty(origin(url)))) << url;
+  }
+  const auto alpha = origin("https://alpha.test");
+  const net::SchemefulSite alpha_site(alpha), beta_site(origin("https://beta.test"));
+  using Ancestor = blink::mojom::AncestorChainBit;
+  for (const auto& key : {
+           blink::StorageKey::CreateWithNonce(alpha, base::UnguessableToken::Create()),
+           // Embedded in another site, and embedded in itself through another site.
+           blink::StorageKey::Create(alpha, beta_site, Ancestor::kCrossSite),
+           blink::StorageKey::Create(alpha, alpha_site, Ancestor::kCrossSite),
+           blink::StorageKey::CreateFirstParty(url::Origin()),
+           blink::StorageKey::CreateFirstParty(origin("file:///tmp/page"))}) {
+    EXPECT_FALSE(content::AlloyRecordOriginForStorageKey(key)) << key.GetDebugString();
+  }
 }
 
 class SiteRetirementTest : public ChromeRenderViewHostTestHarness {

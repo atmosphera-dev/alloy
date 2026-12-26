@@ -387,6 +387,8 @@ TEST_F(RecordFileSystemTest, DeleteDuringPendingWriteCannotResurrectGeneration) 
   std::condition_variable changed;
   bool pending = false;
   bool release = false;
+  // Write each object as it is sealed, so the write itself is what waits.
+  fs_->SetStagingLimitForTesting(0);
   fs_->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
     std::unique_lock lock(mutex);
     if (fence == PublishFence::kObjectWritten && !pending) {
@@ -673,6 +675,8 @@ TEST_F(RecordFileSystemTest, TornPhysicalWriteRetriesWithoutReusingItsObject) {
   ASSERT_EQ(FileStatus::kOk, fs_->OpenFile(cap_, kPurpose, "torn",
                                            RecordOpen::kCreate, &file));
   base::FilePath torn;
+  // Write each object as it is sealed, so the fault hits this very write.
+  fs_->SetStagingLimitForTesting(0);
   fs_->SetFaultForTesting([&](PublishFence fence, const base::FilePath& path) {
     if (fence == PublishFence::kObjectWritten && torn.empty()) {
       torn = path;

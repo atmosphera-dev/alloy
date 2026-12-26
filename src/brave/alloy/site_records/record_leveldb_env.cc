@@ -33,6 +33,7 @@ struct RecordLevelDbEnv::State {
       return leveldb::Status::IOError("record integrity");
     if (status == FileStatus::kNotFound) return leveldb::Status::NotFound("record file");
     if (status == FileStatus::kInvalid) return leveldb::Status::InvalidArgument("record path");
+    if (status == FileStatus::kNoSpace) return leveldb::Status::IOError("no space for record file");
     return leveldb::Status::IOError("record file unavailable");
   }
   FileStatus Open(const std::string& name, RecordOpen mode, std::shared_ptr<RecordFile>* out) {

@@ -36,14 +36,22 @@ class EncryptedTree {
                  const ObjectId& key,
                  std::vector<uint8_t>* value,
                  ObjectRef* authenticated_leaf = nullptr) const;
+  // With an update, every page these make or replace is reported to it, so the
+  // old root's pages can go once the new root is accepted and published.
+  // Without one, both roots stay complete.
   FileStatus Put(const ObjectRef& root,
                  const ObjectId& key,
                  base::span<const uint8_t> value,
-                 ObjectRef* result);
+                 ObjectRef* result,
+                 ObjectUpdate* update = nullptr);
   FileStatus Erase(const ObjectRef& root,
                    const ObjectId& key,
-                   ObjectRef* result);
-  FileStatus Visit(const ObjectRef& root, const Visitor& visitor) const;
+                   ObjectRef* result,
+                   ObjectUpdate* update = nullptr);
+  // Collects the visited page IDs too when |objects| is given.
+  FileStatus Visit(const ObjectRef& root,
+                   const Visitor& visitor,
+                   std::set<ObjectId>* objects = nullptr) const;
   // Traversal validates every page, not just directory names. Required before
   // unlinking superseded key-bearing catalogue pages after publication.
   FileStatus Reachable(const ObjectRef& root,
@@ -53,16 +61,18 @@ class EncryptedTree {
   struct Node;
   struct Bound;
   FileStatus Load(const ObjectRef& ref, const Bound& bound, Node* node) const;
-  FileStatus Store(const Node& node, ObjectRef* result);
+  FileStatus Store(const Node& node, ObjectRef* result, ObjectUpdate* update);
   FileStatus PutAt(const ObjectRef& ref,
                    const Bound& bound,
                    const ObjectId& key,
                    base::span<const uint8_t> value,
-                   ObjectRef* result);
+                   ObjectRef* result,
+                   ObjectUpdate* update);
   FileStatus EraseAt(const ObjectRef& ref,
                      const Bound& bound,
                      const ObjectId& key,
-                     ObjectRef* result);
+                     ObjectRef* result,
+                     ObjectUpdate* update);
   FileStatus Walk(const ObjectRef& ref,
                   const Bound& bound,
                   std::set<ObjectId>* seen,

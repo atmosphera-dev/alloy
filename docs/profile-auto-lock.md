@@ -62,6 +62,9 @@ services used during teardown. Profile setters and record deletion reject the
 pending transition before obtaining their settings projection. Queued APIs may
 return true for delivering a CANCELLED reply; that is not mutation admission.
 `OnLocked(reason, result)` is a transient UI callback, not a stored event log.
+Open site stores get at most two seconds to save before the keys are wiped;
+Alloy takes no logind delay inhibitor, so an embedder that needs the lock to
+finish before sleep must hold one until `OnLocked`.
 Only OK acknowledges completed teardown. Failed operations are not represented
 as successful locks. The ordinary explicit `LockAsync` completion remains.
 

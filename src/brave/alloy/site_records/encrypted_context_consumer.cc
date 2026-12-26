@@ -7,12 +7,15 @@
 #include "include/cef_app.h"
 #include "include/cef_client.h"
 #include "include/cef_preference.h"
+#include "include/base/cef_callback.h"
 #include "include/cef_render_handler.h"
+#include "include/wrapper/cef_closure_task.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -24,6 +27,12 @@ constexpr const char* kMetadataKeys[] = {"profile.name", "profile.avatar_index",
     "profile.using_default_name", "profile.using_default_avatar"};
 void Check(bool value, const char* message) {
   if (!value) { std::fprintf(stderr, "ENCRYPTED_FAIL %s\n", message); std::abort(); }
+}
+std::vector<std::string> Lines(const char* text) {
+  std::vector<std::string> lines;
+  std::istringstream input(text ? text : "");
+  for (std::string line; std::getline(input, line);) if (!line.empty()) lines.push_back(line);
+  return lines;
 }
 class ContextReply final : public AlloyRequestContextCallback {
  public:
@@ -84,7 +93,12 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
                        public CefRenderHandler, public CefLifeSpanHandler, public CefDisplayHandler {
  public:
   Consumer(std::string phase, std::string path, std::string first, std::string second)
-      : phase_(std::move(phase)), first_(std::move(first)), second_(std::move(second)) {
+      : phase_(std::move(phase)), first_(std::move(first)), second_(std::move(second)),
+        data_(phase_.starts_with("data-")) {
+    if (data_) {
+      OpenDataProfiles(path);
+      return;
+    }
     const bool keyring = std::getenv("ALLOY_ENCRYPTED_KEYRING") != nullptr;
     int keyring_result = ALLOY_KEYRING_FAILED;
     profile_ = (phase_ == "write" || phase_ == "decay-seed" || phase_ == "decay-live") ? keyring ? AlloyCreateProfileWithKeyring(path, keyring_result)
@@ -110,7 +124,11 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     // Retained SDK objects must leave the live CEF runtime before CefShutdown.
     browsers_.clear();
     context_ = nullptr;
-    std::thread release([profile = std::move(profile_)]() mutable { profile = nullptr; });
+    other_context_ = nullptr;
+    std::thread release([profile = std::move(profile_), other = std::move(other_profile_)]() mutable {
+      profile = nullptr;
+      other = nullptr;
+    });
     release.join();
   }
   void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override { rect = CefRect(0, 0, 1000, 700); }
@@ -122,10 +140,12 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
   }
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     browsers_.push_back(browser);
+    if (data_) return;
     Check(browser->GetHost()->GetRequestContext()->IsSharingWith(context_), "actual browser context");
     std::printf("ENCRYPTED_EVENT {\"event\":\"browser-created\",\"id\":%d}\n", browser->GetIdentifier());
   }
   bool DoClose(CefRefPtr<CefBrowser> browser) override {
+    if (data_) return false;
     const int id = browser->GetIdentifier();
     const auto control = close_controls_.find(id);
     const unsigned long sequence = control == close_controls_.end() ? 0 : control->second;
@@ -138,6 +158,11 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
     ++closed_;
     std::printf("ENCRYPTED_EVENT {\"event\":\"browser-closed\",\"id\":%d}\n", browser->GetIdentifier());
+    // An ordinary quit: the pages close, no explicit profile lock is requested.
+    if (quitting_ && closed_ == static_cast<int>(browsers_.size())) {
+      std::puts("ENCRYPTED_EVENT {\"event\":\"quit\"}");
+      CefQuitMessageLoop();
+    }
   }
   /// Dispatch each identified SDK command once and verify its native completion receipts.
   void OnTitleChange(CefRefPtr<CefBrowser> browser, const CefString& title) override {
@@ -156,6 +181,12 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     if (sequence <= last_control_) return;
     last_control_ = sequence;
     const auto value = prefix+raw.substr(separator+1);
+    if (data_) {
+      // A command can close the page whose title is being reported.
+      CefPostTask(TID_UI, base::BindOnce(&Consumer::DataCommand, CefRefPtr<Consumer>(this),
+                                         value.substr(prefix.size())));
+      return;
+    }
     if (value == "ALLOY_ENCRYPTED:close-control") {
       Check(phase_ == "live" || phase_ == "all-live" || phase_ == "decay-live", "live close control phase");
       Check(close_controls_.emplace(browser->GetIdentifier(), sequence).second, "one pending close control per browser");
@@ -222,6 +253,106 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     if (value == "ALLOY_ENCRYPTED:finish" && !locking_) Finish();
   }
  private:
+  // Site-data phases: the page list comes from the driver and every page keeps
+  // its own origin. Only public profile and context calls are used.
+  void OpenDataProfiles(const std::string& path) {
+    const char* other = std::getenv("ALLOY_ENCRYPTED_OTHER");
+    const bool create = phase_ == "data-create";
+    const auto open = [create](const std::string& target) {
+      auto profile = create ? AlloyCreateProfile(target, kPassword) : AlloyOpenProfile(target);
+      Check(!!profile && (create || profile->UnlockWithPassword(kPassword)), "data profile unlocked");
+      return profile;
+    };
+    profile_ = open(path);
+    if (other) other_profile_ = open(other);
+  }
+  void OpenSites(CefRefPtr<CefRequestContext> context, const std::vector<std::string>& urls,
+                 const std::string& suffix) {
+    for (const auto& url : urls) {
+      CefWindowInfo window;
+      window.SetAsWindowless(0);
+      window.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
+      Check(CefBrowserHost::CreateBrowser(window, this, url + suffix, CefBrowserSettings(), nullptr, context),
+            "data site browser");
+    }
+  }
+  void OpenOther() {
+    if (!other_profile_) return;
+    Check(AlloyCreateEncryptedRequestContext(other_profile_, nullptr, new ContextReply(
+        [self = CefRefPtr<Consumer>(this)](auto result, auto context) {
+          Check(result == ALLOY_SETTINGS_OK && context && !context->IsSharingWith(self->context_),
+                "second profile has its own context");
+          self->other_context_ = context;
+          self->OpenSites(context, {self->first_}, "?other-profile");
+        })), "second profile context queued");
+  }
+  /// Run one ordered site-data command from the driver.
+  void DataCommand(const std::string& command) {
+    if (command == "second-context") {
+      Check(AlloyCreateEncryptedRequestContext(profile_, nullptr, new ContextReply(
+          [self = CefRefPtr<Consumer>(this)](auto result, auto context) {
+            Check(result == ALLOY_SETTINGS_OK && context && context->IsSharingWith(self->context_),
+                  "second context of one profile");
+            self->OpenSites(context, {self->first_}, "?second-context");
+          })), "second context queued");
+    } else if (command == "relock") {
+      Relock();
+    } else if (command == "delete") {
+      Check(profile_->DeleteSiteRecord(first_, new DeleteReply), "data delete queued");
+    } else if (command == "delete-all") {
+      // Every page closes, so no further command can arrive.
+      Check(profile_->DeleteAllSiteRecords(new DeleteReply([self = CefRefPtr<Consumer>(this)] {
+        self->FinishData();
+      })), "data delete-all queued");
+    } else if (command == "decay") {
+      std::thread([self = CefRefPtr<Consumer>(this)] {
+        Check(self->profile_->SetDecaySettings(2, ALLOY_DECAY_SINCE_LAST_VISIT), "data decay setting");
+        CefPostTask(TID_UI, base::BindOnce(&Consumer::FinishAfterDecay, self));
+      }).detach();
+    } else if (command == "quit") {
+      quitting_ = true;
+      for (const auto& browser : std::vector<CefRefPtr<CefBrowser>>(browsers_))
+        browser->GetHost()->CloseBrowser(true);
+    } else if (command == "finish") {
+      FinishData();
+    } else {
+      Check(false, "known data command");
+    }
+  }
+  void FinishData() {
+    Check(profile_->LockAsync(new LockReply([](auto result) {
+      Check(result == ALLOY_SETTINGS_OK, "data profile locked");
+      std::puts("ENCRYPTED_EVENT {\"event\":\"locked\"}");
+      CefQuitMessageLoop();
+    })), "data lock queued");
+  }
+  /// Every site is older than the policy allows, so the list becomes empty.
+  void FinishAfterDecay() {
+    Check(profile_->ListSiteRecords(new RecordsReply([self = CefRefPtr<Consumer>(this)](auto result, const auto& records) {
+      // A deletion that starts meanwhile supersedes the request.
+      Check(result == ALLOY_SETTINGS_OK || result == ALLOY_SETTINGS_CANCELLED, "records listed during decay");
+      if (result == ALLOY_SETTINGS_OK && records.empty()) self->FinishData();
+      else CefPostDelayedTask(TID_UI, base::BindOnce(&Consumer::FinishAfterDecay, self), 100);
+    })), "data record list queued");
+  }
+  void Relock() {
+    Check(profile_->LockAsync(new LockReply([self = CefRefPtr<Consumer>(this)](auto result) {
+      Check(result == ALLOY_SETTINGS_OK, "relock locked");
+      std::puts("ENCRYPTED_EVENT {\"event\":\"relock-locked\"}");
+      // Unlocking blocks, so it never runs on browser UI.
+      std::thread([self] {
+        Check(self->profile_->UnlockWithPassword(kPassword), "relock unlocked");
+        CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<Consumer> self) {
+          Check(AlloyCreateEncryptedRequestContext(self->profile_, nullptr, new ContextReply(
+              [self](auto result, auto context) {
+                Check(result == ALLOY_SETTINGS_OK && context, "relock context");
+                self->context_ = context;
+                self->OpenSites(context, Lines(std::getenv("ALLOY_ENCRYPTED_URLS")), "?relocked");
+              })), "relock context queued");
+        }, self));
+      }).detach();
+    })), "relock queued");
+  }
   bool ContainsMetadata(CefRefPtr<CefValue> value) const {
     if (!value) return false;
     if (value->GetType() == VTYPE_STRING)
@@ -283,6 +414,12 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     }
     Check(result == ALLOY_SETTINGS_OK && context && !context->IsGlobal(), "native encrypted context created");
     Check(context->GetCachePath().empty(), "no ordinary disk backing");
+    if (data_) {
+      context_ = context;
+      OpenSites(context, Lines(std::getenv("ALLOY_ENCRYPTED_URLS")), "");
+      OpenOther();
+      return;
+    }
     auto readable = context->GetPreference("homepage");
     Check(readable && readable->GetType() == VTYPE_STRING, "pre-lock native preference readable");
     context_ = context;
@@ -355,10 +492,11 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     })), "native lock queued");
   }
   const std::string phase_, first_, second_;
-  CefRefPtr<AlloyProfile> profile_;
-  CefRefPtr<CefRequestContext> context_;
+  const bool data_;
+  CefRefPtr<AlloyProfile> profile_, other_profile_;
+  CefRefPtr<CefRequestContext> context_, other_context_;
   std::vector<CefRefPtr<CefBrowser>> browsers_;
-  bool written_ = false, read_ = false, locking_ = false, recreated_ = false;
+  bool quitting_ = false, written_ = false, read_ = false, locking_ = false, recreated_ = false;
   unsigned long last_control_ = 0;
   std::map<int, unsigned long> close_controls_;
   int closed_ = 0;

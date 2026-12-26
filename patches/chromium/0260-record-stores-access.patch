@@ -1,0 +1,11 @@
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -3707,6 +3707,8 @@ source_set("browser") {
+   ]
+   deps += [ "//brave/alloy/site_records:embedded_state" ]
+   deps += [ "//brave/alloy/site_records:native_profile_configuration" ]
++  sources += [ "alloy_record_stores.cc", "alloy_record_stores.h" ]
++  deps += [ "//brave/alloy/site_records:record_stores" ]
+ 
+ 
+ }

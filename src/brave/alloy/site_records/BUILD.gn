@@ -53,7 +53,7 @@ source_set("native_profile_preferences") {
 
 source_set("site_profile_configuration") {
   sources = [ "site_profile_configuration.cc", "site_profile_configuration.h" ]
-  public_deps = [ ":native_profile_configuration", ":pref_files" ]
+  public_deps = [ ":native_profile_configuration", ":pref_files", ":record_cookie_store", ":record_stores" ]
 }
 
 source_set("profile_filter_storage") {
@@ -92,6 +92,8 @@ source_set("record_files") {
   sources = [
     "authenticated_objects.cc",
     "authenticated_objects.h",
+    "commit_barrier.cc",
+    "commit_barrier.h",
     "encrypted_file_contents.cc",
     "encrypted_file_contents.h",
     "encrypted_tree.cc",
@@ -167,6 +169,27 @@ source_set("sqlite_files") {
     "//third_party/sqlite",
   ]
   deps = [ "//third_party/boringssl" ]
+}
+
+source_set("record_stores") {
+  sources = [ "record_stores.cc", "record_stores.h" ]
+  public_deps = [ ":native_profile_configuration", ":sqlite_files", "//base", "//url" ]
+}
+
+source_set("record_cookie_store") {
+  sources = [ "record_cookie_store.cc", "record_cookie_store.h" ]
+  public_deps = [
+    ":native_profile_configuration",
+    ":record_stores",
+    "//base",
+    "//mojo/public/cpp/bindings",
+    "//services/network/public/mojom",
+  ]
+  deps = [
+    "//net",
+    "//net:extras",
+    "//services/network/public/cpp",
+  ]
 }
 
 source_set("value_stores") {
@@ -374,6 +397,7 @@ test("alloy_site_records_unittests") {
     "renderer_cache_unittest.cc",
     "stateless_network_unittest.cc",
     "authenticated_objects_unittest.cc",
+    "commit_barrier_unittest.cc",
     "encrypted_file_contents_unittest.cc",
     "encrypted_profile_unittest.cc",
     "profile_auto_lock_unittest.cc",
@@ -381,8 +405,12 @@ test("alloy_site_records_unittests") {
     "site_record_decay_unittest.cc",
     "secret_service_key_source_unittest.cc",
     "encrypted_tree_unittest.cc",
+    "record_file_batch_unittest.cc",
     "record_file_crash_unittest.cc",
     "record_file_system_unittest.cc",
+    "record_format_unittest.cc",
+    "record_format_v1_test_util.h",
+    "record_full_disk_unittest.cc",
     "record_leveldb_env_unittest.cc",
     "record_pref_store_unittest.cc",
     "site_pref_store_unittest.cc",
@@ -399,15 +427,20 @@ test("alloy_site_records_unittests") {
     "//components/services/app_service/public/cpp/preferred_apps_list_unittest.cc",
     "record_cache_files_unittest.cc",
     "record_sqlite_vfs_unittest.cc",
+    "record_cookie_store_unittest.cc",
+    "record_stores_unittest.cc",
     "test_main.cc",
   ]
+  data = [ "testdata/record_profile_v1.bin" ]
   deps = [
     ":network_retirement_test_support",
     "//components/services/storage",
     ":capabilities",
     ":document_settings",
     ":embedded_state",
+    ":record_cookie_store",
     ":record_files",
+    ":record_stores",
     ":profiles",
     ":pref_files",
     ":auto_lock",

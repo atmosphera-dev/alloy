@@ -109,6 +109,7 @@ TEST_F(EncryptedFileContentsTest, TerabyteSparseExtensionDoesNotAllocateHoles) {
   ASSERT_EQ(FileStatus::kOk,
             file_->Write(EncryptedFileContents::kMaxLength - marker.size(),
                            marker));
+  ASSERT_EQ(FileStatus::kOk, directory_->Sync());
   Reopen();
   ExpectBytes(EncryptedFileContents::kMaxLength - marker.size(), marker);
   const std::vector<uint8_t> zeroes(100, 0);
@@ -129,6 +130,8 @@ TEST_F(EncryptedFileContentsTest, FaultedMultiChunkWritePreservesLogicalRevision
   ASSERT_EQ(FileStatus::kOk, file_->Write(0, old));
   const auto root = file_->root();
   int written = 0;
+  // Write each object as it is sealed, so the fault hits this very write.
+  directory_->SetStagingLimitForTesting(0);
   directory_->SetFaultForTesting(
       [&](PublishFence fence, const base::FilePath&) {
         return fence == PublishFence::kObjectWritten && ++written == 4
@@ -156,6 +159,7 @@ TEST_F(EncryptedFileContentsTest, CorruptionIsLatchedAndNeverRepairedByWrite) {
       });
   const std::vector<uint8_t> bytes(8000, 0x41);
   ASSERT_EQ(FileStatus::kOk, file_->Write(0, bytes));
+  ASSERT_EQ(FileStatus::kOk, directory_->Sync());
   ASSERT_FALSE(data.empty());
   auto ciphertext = base::ReadFileToBytes(data);
   ASSERT_TRUE(ciphertext);

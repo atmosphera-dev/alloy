@@ -3,8 +3,10 @@
 #ifndef BRAVE_ALLOY_SITE_RECORDS_ENCRYPTED_PROFILE_H_
 #define BRAVE_ALLOY_SITE_RECORDS_ENCRYPTED_PROFILE_H_
 
+#include <chrono>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 #include "brave/alloy/site_records/key_source.h"
@@ -12,6 +14,11 @@
 #include "brave/alloy/site_records/site_record_decay.h"
 
 namespace alloy::site_records {
+
+// How long the background cleanup waits after |failed_rounds| rounds in a row
+// that could not finish a record. The pause grows, and after the last one the
+// cleanup rests until a record needs it again or the profile is unlocked.
+std::optional<std::chrono::milliseconds> CleanupRetryPause(int failed_rounds);
 
 enum class ProfileState { kLocked, kUnlocked, kTransition, kError };
 
@@ -41,9 +48,14 @@ class EncryptedProfile {
  private:
   explicit EncryptedProfile(base::FilePath path);
   void StartDecay(const std::shared_ptr<RecordFileSystem>& files);
+  // Removes what crashes and damaged files left in records nobody opens.
+  void StartCleanup(const std::shared_ptr<RecordFileSystem>& files);
   struct DecayState;
   std::shared_ptr<DecayState> decay_;
   std::thread decay_thread_;
+  struct CleanupState;
+  std::shared_ptr<CleanupState> cleanup_;
+  std::thread cleanup_thread_;
   const base::FilePath path_;
   mutable std::mutex mutex_;
   bool busy_ = false;

@@ -12,6 +12,7 @@
 #include "brave/alloy/guest/integration/menus.h"
 #include "brave/alloy/guest/integration/drag.h"
 #include "brave/alloy/guest/accessibility/ownership.h"
+#include "brave/alloy/guest/certificates/certificate_host.h"
 #include "brave/alloy/guest/devtools/devtools_host.h"
 #include "brave/alloy/guest/linux_lock/sandbox_preflight.h"
 #include "brave/alloy/guest/media/media_host.h"
@@ -91,6 +92,7 @@
 
 namespace alloy::guest {
 namespace {
+using CertificateLifetime = certificates::CertificateDecisions::Lifetime;
 using Emit = std::function<void(Envelope)>;
 using BeginDocument = std::function<std::optional<Owner>(uint64_t)>;
 using Restart = std::function<std::optional<Owner>()>;
@@ -1610,6 +1612,14 @@ int RunBrowser(const CefMainArgs& args) {
   auto emit = [&outgoing, &peer](Envelope envelope) {
     outgoing.Push(std::move(envelope), peer.HasPendingSend());
   };
+  certificates::CertificateHost certificate_host(
+      settings.network == "cut" ? CertificateLifetime::kDocument : CertificateLifetime::kSession,
+      base::BindRepeating([](std::map<uint64_t, CefRefPtr<NativeView>>* views,
+                             content::WebContents* contents) -> uint64_t {
+        for (const auto& [id, view] : *views)
+          if (contents && view->web_contents() == contents) return id;
+        return 0;
+      }, base::Unretained(&views)));
   GuardHost guard_host(context, emit);
   providers.Install(Feature::kGuard, Provider{
       [&guard_host](const Owner& owner, const std::string& operation,
@@ -1789,6 +1799,7 @@ int RunBrowser(const CefMainArgs& args) {
     if (media_diagnostics && session.state() == State::kActive)
       content::MediaInternals::GetInstance()->SetAlloyGuestMediaObserver({});
 #endif
+    certificate_host.Close();
     guard_host.Clear();
     status_host.Clear();
     providers.Close();
@@ -1846,6 +1857,7 @@ int RunBrowser(const CefMainArgs& args) {
           providers.CancelView(found->first); popups->Cancel(*original); session.RetireView(found->first);
         }
         popups->Abort(found->first);
+        certificate_host.CloseView(found->first);
         found = views.erase(found);
       } else
         ++found;

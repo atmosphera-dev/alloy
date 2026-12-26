@@ -41,6 +41,7 @@ RUNTIME_BINARIES = ('libcef.so', 'alloy_guest_host', 'alloy_guest_engine',
 UNIT_ROWS = {
     'alloy_guest_lock_unittests': (1, 2, 3, 4),
     'alloy_guest_session_unittests': (3, 4, 5, 8),
+    'alloy_guest_certificate_unittests': (5,),
     'alloy_guest_devtools_core_unittests': (5,),
     'alloy_guest_devtools_unittests': (5,),
     'alloy_guest_stream_unittests': (4, 6, 7, 8),
@@ -63,6 +64,7 @@ UNIT_ROWS = {
         'alloy_quic_retirement_unittests', 'alloy_network_retirement_unittests',
         'alloy_no_disk_owner_unittests', 'alloy_guard_unittests', 'alloy_traffic_unittests',
         'alloy_permission_lifecycle_unittests', 'alloy_record_indexeddb_unittests',
+        'alloy_certificate_address_unittests',
     ), (5,)),
 }
 
@@ -138,6 +140,8 @@ PROBES = (
         'delete': ('PASS encrypted-native-after-all-live',),
         'keyring': ('PASS profile-keyring',),
     }.items()),
+    Probe('certificates', (5,), 'guest_certificate_probe.py',
+          ('--out', '{out}', '--evidence', '{case}'), ('GUEST_CERTIFICATE_PASS',)),
     Probe('devtools', (5,), 'guest_devtools_probe.py',
           ('--out', '{out}', '--evidence', '{case}'), ('GUEST_DEVTOOLS_PASS',)),
     Probe('profile-store', (5,), 'profile_store_probe.py', ('--out', '{out}'), ('PASS profile-core-api',)),

@@ -1,0 +1,182 @@
+diff --git a/chrome/browser/chrome_content_browser_client_navigation_throttles.cc b/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
+index 1dc3fdf..08a1be3 100644
+--- a/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
++++ b/chrome/browser/chrome_content_browser_client_navigation_throttles.cc
+@@ -75,6 +75,7 @@
+ #include "components/tabs/public/tab_interface.h"
+ #include "components/user_prefs/user_prefs.h"
+ #include "components/webapps/browser/web_contents/web_app_url_loader.h"
++#include "content/public/browser/alloy_certificate_authority.h"
+ #include "content/public/browser/navigation_handle.h"
+ #include "content/public/browser/navigation_throttle_registry.h"
+ #include "content/public/browser/web_contents.h"
+@@ -443,11 +444,15 @@ void CreateAndAddChromeThrottlesForNavigation(
+         MaybeTriggerSecurityInterstitialShownEvent(web_contents, page_url,
+                                                    reason, net_error_code, "");
+       }));
+-  registry.AddThrottle(std::make_unique<SSLErrorNavigationThrottle>(
+-      registry, base::BindOnce(&HandleSSLErrorWrapper),
+-      base::BindOnce(&IsInWebApp),
+-      base::BindOnce(
+-          &ShouldIgnoreSslInterstitialBecauseNavigationDefaultedToHttps)));
++  // Its warning page has a way around the refusal. A guest shows the plain
++  // error page, because only its certificate authority may accept.
++  if (!content::AlloyCertificateAuthority::Decides()) {
++    registry.AddThrottle(std::make_unique<SSLErrorNavigationThrottle>(
++        registry, base::BindOnce(&HandleSSLErrorWrapper),
++        base::BindOnce(&IsInWebApp),
++        base::BindOnce(
++            &ShouldIgnoreSslInterstitialBecauseNavigationDefaultedToHttps)));
++  }
+ 
+   registry.AddThrottle(std::make_unique<LoginNavigationThrottle>(registry));
+ 
+diff --git a/content/browser/BUILD.gn b/content/browser/BUILD.gn
+index 8e01bfb..8627131 100644
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -418,6 +418,7 @@ source_set("browser") {
+   ]
+ 
+   sources = [
++    "alloy_certificate_authority.cc",
+     "alloy_document_state.cc",
+     "alloy_site_retirement.cc",
+     "$target_gen_dir/devtools/protocol/audits.cc",
+diff --git a/content/browser/ssl/ssl_manager.cc b/content/browser/ssl/ssl_manager.cc
+index bbf8e6b..4efbcfd 100644
+--- a/content/browser/ssl/ssl_manager.cc
++++ b/content/browser/ssl/ssl_manager.cc
+@@ -18,9 +18,11 @@
+ #include "content/browser/navigation_or_document_handle.h"
+ #include "content/browser/navigation_subresource_loader_params.h"
+ #include "content/browser/renderer_host/navigation_entry_impl.h"
++#include "content/browser/renderer_host/navigation_request.h"
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
+ #include "content/browser/ssl/ssl_error_handler.h"
+ #include "content/browser/web_contents/web_contents_impl.h"
++#include "content/public/browser/alloy_certificate_authority.h"
+ #include "content/public/browser/alloy_document_state.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/browser_task_traits.h"
+@@ -53,6 +55,51 @@ SSLHostStateDelegate* SSLStateForDocument(SSLHostStateDelegate* root,
+              : root;
+ }
+ 
++// The top-level document that a certificate error counts for. The error of a
++// top-level navigation counts for the document this navigation will create.
++base::WeakPtr<base::SupportsUserData> TopLevelOwner(
++    NavigationOrDocumentHandle* handle) {
++  RenderFrameHostImpl* frame =
++      static_cast<RenderFrameHostImpl*>(handle->GetDocument());
++  if (!frame) {
++    auto* navigation = handle->GetNavigationRequest();
++    if (!navigation) {
++      return {};
++    }
++    if (navigation->IsInOutermostMainFrame()) {
++      return AlloyNavigationStateOwner(navigation);
++    }
++    frame = navigation->frame_tree_node()->current_frame_host();
++  }
++  return AlloyDocumentStateOwner(frame->GetOutermostMainFrame());
++}
++
++// A guest's only way to an answer. The callback owns |handler| and always runs,
++// because a handler that is only destroyed leaves its request waiting.
++void AskCertificateAuthority(NavigationOrDocumentHandle* owner,
++                             std::unique_ptr<SSLErrorHandler> handler) {
++  AlloyCertificateAsker asker;
++  asker.contents = handler->web_contents();
++  asker.document = TopLevelOwner(owner);
++  asker.main_frame = handler->is_primary_main_frame_request();
++  AlloyCertificateError error;
++  error.url = handler->request_url();
++  error.net_error = handler->cert_error();
++  error.ssl_info = handler->ssl_info();
++  error.fatal = handler->fatal();
++  AlloyCertificateAuthority::AskInstalled(
++      asker, error,
++      base::BindOnce(
++          [](std::unique_ptr<SSLErrorHandler> handler, bool accepted) {
++            if (accepted) {
++              handler->ContinueRequest();
++            } else {
++              handler->DenyRequest();
++            }
++          },
++          std::move(handler)));
++}
++
+ // Used to log type of mixed content displayed/ran, matches histogram enum
+ // (MixedContentType). DO NOT REORDER.
+ enum class MixedContentType {
+@@ -149,6 +196,10 @@ void SSLManager::OnSSLCertificateError(
+       ssl_info, fatal, navigation_or_document));
+ 
+   if (!web_contents || !frame_tree_node) {
++    if (AlloyCertificateAuthority::Decides()) {
++      handler->DenyRequest();
++      return;
++    }
+     // Check if the DevTools Browser target is set to ignore certificate errors.
+     if (devtools_instrumentation::ShouldBypassCertificateErrors()) {
+       handler->ContinueRequest();
+@@ -174,6 +225,11 @@ void SSLManager::OnSSLCertificateError(
+       frame_tree_node->navigator().controller();
+   controller.SetPendingNavigationSSLError(true);
+ 
++  if (AlloyCertificateAuthority::Decides()) {
++    AskCertificateAuthority(navigation_or_document, std::move(handler));
++    return;
++  }
++
+   SSLManager* manager = controller.ssl_manager();
+   manager->OnCertError(std::move(handler));
+ }
+diff --git a/content/browser/storage_partition_impl.cc b/content/browser/storage_partition_impl.cc
+index 4f8b073..0aff266 100644
+--- a/content/browser/storage_partition_impl.cc
++++ b/content/browser/storage_partition_impl.cc
+@@ -103,6 +103,7 @@
+ #include "content/browser/web_contents/web_contents_impl.h"
+ #include "content/browser/worker_host/shared_worker_service_impl.h"
+ #include "content/common/features.h"
++#include "content/public/browser/alloy_certificate_authority.h"
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/browser_task_traits.h"
+ #include "content/public/browser/browser_thread.h"
+@@ -2597,6 +2598,21 @@ void StoragePartitionImpl::OnSSLCertificateError(
+     return;
+   }
+ 
++  // Requests of service and shared workers have no document. In a guest they
++  // may use what was accepted before, but never ask.
++  if (AlloyCertificateAuthority::Decides() &&
++      !context.navigation_or_document()) {
++    AlloyCertificateError error;
++    error.url = url;
++    error.net_error = net_error;
++    error.ssl_info = ssl_info;
++    error.fatal = fatal;
++    std::move(response).Run(
++        AlloyCertificateAuthority::AcceptedByInstalled(error) ? net::OK
++                                                              : net_error);
++    return;
++  }
++
+   SSLErrorDelegate* delegate =
+       new SSLErrorDelegate(std::move(response));  // deletes self
+   bool is_primary_main_frame_request = context.IsPrimaryMainFrameRequest();
+diff --git a/content/public/browser/BUILD.gn b/content/public/browser/BUILD.gn
+index fcc514e..9aaecec 100644
+--- a/content/public/browser/BUILD.gn
++++ b/content/public/browser/BUILD.gn
+@@ -32,6 +32,7 @@ source_set("browser_sources") {
+     "active_url_message_filter.h",
+     "allow_service_worker_result.cc",
+     "allow_service_worker_result.h",
++    "alloy_certificate_authority.h",
+     "alloy_document_state.h",
+     "alloy_site_retirement.h",
+     "alloy_document_identity.h",

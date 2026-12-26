@@ -26,11 +26,11 @@ REPO = Path(__file__).resolve().parents[1]
 W = workspace_path(REPO)
 DRIVE = r'''
 import {readFile} from 'node:fs/promises';
-const [port,first,second,eventLog,control,scenario]=process.argv.slice(1);
+const [port,first,second,eventLog,serverControl,scenario]=process.argv.slice(1);
 ''' + CDP_HELPERS + r'''
 async function events(){return(await readFile(eventLog,'utf8')).split('\n')
  .filter(l=>l.startsWith('SSL_EVENT ')).map(l=>JSON.parse(l.slice(10)))}
-async function state(action='state'){return(await(await fetch(control+'/'+action)).json())}
+async function state(action='state'){return(await(await fetch(serverControl+'/'+action)).json())}
 const proof={scenario};let beta;
 try {
  const pages=await until(async()=>{const p=await pageTargets();return p.length===2&&
@@ -62,6 +62,26 @@ try {
    function receive(e){if(e.source===sslFrame.contentWindow&&e.origin===${JSON.stringify(first)}&&e.data.nonce===nonce){
      clearTimeout(timer);window.removeEventListener('message',receive);resolve(e.data.result)}}
    window.addEventListener('message',receive);sslFrame.contentWindow.postMessage({kind:'ssl-echo',nonce,label:${JSON.stringify(label)}},${JSON.stringify(first)})})`)}
+ if(scenario==='moved'){
+   // localhost has two addresses. Chromium takes the next one when the first
+   // refuses the connection, so closing a listener moves the site.
+   const before=await value(a,"fetch('/echo/before').then(r=>r.json())");
+   const asked=(await events()).filter(e=>e.event==='certificate').length;
+   check(asked>0,'the exception must come from a real certificate error');
+   await state('move');
+   const after=await value(a,"fetch('/echo/after').then(r=>r.json())");
+   await a.send('Page.navigate',{url:first+'/page/moved'});
+   await until(async()=>await value(a,"document.readyState==='complete'&&location.pathname==='/page/moved'"),'page on the second address');
+   const document_=await value(a,"fetch('/echo/document').then(r=>r.json())");
+   proof.moved={before,after,document_,asked};
+   check(before.address!==after.address&&document_.address===after.address,'the site did not move '+JSON.stringify(proof.moved));
+   check((await events()).filter(e=>e.event==='certificate').length===asked,'a stored exception asked again after the move');
+   check((await settings()).alpha,'the stored exception is gone');
+   await command('arm');await command('delete');
+   await until(async()=>(await events()).some(e=>e.event==='deleted'),'deletion acknowledgement');
+   await command('release');await command('finish');a.ws.close();b.ws.close();
+   console.log(JSON.stringify({pass_:true,...proof}));process.exit(0);
+ }
  const embedded=scenario.startsWith('embedded'),sessionCase=scenario.includes('resumed');
  if(embedded){await frame(first+'/page/embedded');await until(async()=>await value(b,'sslReady'),'listed alpha iframe');}
  async function alphaEcho(label){return embedded?frameEcho(label):value(a,
@@ -142,8 +162,9 @@ class Fixture(http.server.ThreadingHTTPServer):
     daemon_threads = True
     block_on_close = False
 
-    def __init__(self, cert, key):
-        super().__init__(('127.0.0.1', 0), Handler)
+    def __init__(self, cert, key, address=('127.0.0.1', 0)):
+        self.address_family = socket.AF_INET6 if ':' in address[0] else socket.AF_INET
+        super().__init__(address, Handler)
         self.lock = threading.Lock()
         self.ids = itertools.count(1)
         self.sockets, self.names, self.numbers, self.events = {}, {}, {}, []
@@ -216,7 +237,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         with self.server.lock:
             proof = dict(kind='request', path=path, connection=self.server.numbers[id(self.connection)],
-                host=self.server.names.get(id(self.connection)), resumed=self.connection.session_reused)
+                host=self.server.names.get(id(self.connection)), resumed=self.connection.session_reused,
+                address=self.connection.getsockname()[0])
             self.server.events.append(proof)
         if path.startswith('/echo/'):
             body, kind = json.dumps(proof).encode(), 'application/json'
@@ -246,6 +268,11 @@ class Control(http.server.BaseHTTPRequestHandler):
             self.server.fixture.close_host('alpha.test')
         elif self.path == '/close-beta':
             self.server.fixture.close_host('beta.test')
+        elif self.path == '/move':
+            first = self.server.first_address
+            first.shutdown()
+            first.server_close()
+            first.close_host(None)
         else:
             assert self.path == '/state'
         body = json.dumps(self.server.fixture.snapshot()).encode()
@@ -259,7 +286,7 @@ class Control(http.server.BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--scenario', choices=['pooled', 'resumed', 'embedded', 'embedded-resumed'], required=True)
+    parser.add_argument('--scenario', choices=['pooled', 'resumed', 'embedded', 'embedded-resumed', 'moved'], required=True)
     parser.add_argument('--inside', action='store_true')
     args = parser.parse_args()
     assert os.environ['TMPDIR'] == str(temp_path(W))
@@ -291,6 +318,9 @@ def main():
         fixture = Fixture(cert, key)
         control = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Control)
         control.fixture = fixture
+        if args.scenario == 'moved':
+            control.first_address = Fixture(cert, key, ('::1', fixture.server_port))
+            threading.Thread(target=control.first_address.serve_forever, daemon=True).start()
         for server in (fixture, control):
             threading.Thread(target=server.serve_forever, daemon=True).start()
         owned = {name:evidence/name for name in ('home','cache','config','data','runtime')}
@@ -304,7 +334,8 @@ def main():
         argv = ['xvfb-run','-a','-s','-screen 0 1280x720x24',str(out/'alloy_encrypted_ssl_consumer'),
             '--alloy-no-disk','--off-screen-rendering-enabled','--ozone-platform=x11','--disable-gpu',
             '--remote-debugging-port='+str(port),
-            '--host-resolver-rules=MAP alpha.test 127.0.0.1, MAP beta.test 127.0.0.1']
+            '--host-resolver-rules=MAP alpha.test ' +
+            ('localhost' if args.scenario == 'moved' else '127.0.0.1') + ', MAP beta.test 127.0.0.1']
         assert not any('ignore-certificate-errors' in v for v in argv)
         save(evidence/'argv.json', argv)
         env = dict(os.environ, HOME=str(owned['home']), XDG_CACHE_HOME=str(xdg_cache),

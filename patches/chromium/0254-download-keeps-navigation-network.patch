@@ -1,0 +1,86 @@
+diff --git a/components/download/internal/common/resource_downloader.cc b/components/download/internal/common/resource_downloader.cc
+--- a/components/download/internal/common/resource_downloader.cc
++++ b/components/download/internal/common/resource_downloader.cc
+@@ -199,6 +199,7 @@ void ResourceDownloader::Start(
+       std::make_unique<mojo::Receiver<network::mojom::URLLoaderClient>>(
+           url_loader_client_.get(),
+           url_loader_client_remote.InitWithNewPipeAndPassReceiver());
++  CompleteOnClientDisconnect();
+ 
+   // Set up the URLLoader
+   url_loader_factory_->CreateLoaderAndStart(
+@@ -252,6 +253,16 @@ void ResourceDownloader::InterceptResponse(
+   url_loader_client_receiver_ =
+       std::make_unique<mojo::Receiver<network::mojom::URLLoaderClient>>(
+           url_loader_client_.get(), std::move(endpoints->url_loader_client));
++  CompleteOnClientDisconnect();
++}
++
++void ResourceDownloader::CompleteOnClientDisconnect() {
++  // Unretained is safe: this object owns the receiver and the client. A client
++  // that already completed ignores this.
++  url_loader_client_receiver_->set_disconnect_handler(base::BindOnce(
++      &network::mojom::URLLoaderClient::OnComplete,
++      base::Unretained(url_loader_client_.get()),
++      network::URLLoaderCompletionStatus(net::ERR_CONNECTION_CLOSED)));
+ }
+ 
+ void ResourceDownloader::OnResponseStarted(
+diff --git a/components/download/internal/common/resource_downloader.h b/components/download/internal/common/resource_downloader.h
+--- a/components/download/internal/common/resource_downloader.h
++++ b/components/download/internal/common/resource_downloader.h
+@@ -108,6 +108,10 @@ class COMPONENTS_DOWNLOAD_EXPORT ResourceDownloader
+       network::mojom::URLLoaderClientEndpointsPtr url_loader_client_endpoints,
+       bool is_transient);
+ 
++  // Ends the request when its loader goes away without completing it, for
++  // example because the network it ran on was shut down.
++  void CompleteOnClientDisconnect();
++
+   // Ask the |delegate_| to destroy this object.
+   void Destroy();
+ 
+diff --git a/content/browser/renderer_host/navigation_request.cc b/content/browser/renderer_host/navigation_request.cc
+--- a/content/browser/renderer_host/navigation_request.cc
++++ b/content/browser/renderer_host/navigation_request.cc
+@@ -2459,6 +2459,13 @@ NavigationRequest::NavigationRequest(
+   UpdateNavigationHandleTimingsOnCreated();
+ }
+ 
++scoped_refptr<AlloyNetworkGeneration>
++NavigationRequest::ReleaseAlloyNetworkGeneration() {
++  return std::exchange(alloy_network_generation_owned_, false)
++             ? alloy_network_generation_
++             : nullptr;
++}
++
+ NavigationRequest::~NavigationRequest() {
+   navigation_or_document_handle_->RetireAlloyNavigationState();
+   if (alloy_network_generation_owned_ && !HasCommitted() &&
+@@ -7190,6 +7197,12 @@ void NavigationRequest::OnWillProcessResponseChecksComplete(
+             url_loader_client_endpoints_, response_body_,
+             std::move(*data_pipe_pair));
+       }
++      if (url_loader_client_endpoints_) {
++        if (auto generation = ReleaseAlloyNetworkGeneration()) {
++          KeepAlloyNetworkGenerationForLoader(
++              std::move(generation), url_loader_client_endpoints_->url_loader);
++        }
++      }
+       base::WeakPtr<NavigationRequest> this_ptr(weak_factory_.GetWeakPtr());
+       download_manager->InterceptNavigation(
+           std::move(resource_request), redirect_chain_, response_head_.Clone(),
+diff --git a/content/browser/renderer_host/navigation_request.h b/content/browser/renderer_host/navigation_request.h
+--- a/content/browser/renderer_host/navigation_request.h
++++ b/content/browser/renderer_host/navigation_request.h
+@@ -1879,6 +1879,10 @@ class CONTENT_EXPORT NavigationRequest
+       NavigationThrottle::ThrottleCheckResult result);
+ 
+   scoped_refptr<AlloyNetworkGeneration> GetAlloyNetworkGeneration();
++  // Ends this navigation's ownership of its private network, if it has one, so
++  // that the download it turned into can own it. Null if the network belongs to
++  // a document or to the storage partition.
++  scoped_refptr<AlloyNetworkGeneration> ReleaseAlloyNetworkGeneration();
+   base::WeakPtr<base::SupportsUserData> GetAlloyStateOwner();
+ 
+   const base::UnguessableToken& network_restrictions_id() const {

@@ -1,0 +1,55 @@
+diff --git a/chrome/browser/notifications/notification_platform_bridge.cc b/chrome/browser/notifications/notification_platform_bridge.cc
+--- a/chrome/browser/notifications/notification_platform_bridge.cc
++++ b/chrome/browser/notifications/notification_platform_bridge.cc
+@@ -11,6 +11,7 @@
+ #include "base/files/file_path.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/no_destructor.h"
++#include "brave/alloy/site_records/request_context_policy.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_manager.h"
+@@ -46,6 +47,11 @@ std::string NotificationPlatformBridge::GetProfileId(Profile* profile) {
+   return profile_id;
+ }
+ 
++// static
++bool NotificationPlatformBridge::MayWriteFiles(const Profile& profile) {
++  return !alloy::site_records::RequestContextPolicy::Get(profile);
++}
++
+ // static
+ void NotificationPlatformBridge::LoadProfile(
+     const std::string& profile_id,
+diff --git a/chrome/browser/notifications/notification_platform_bridge.h b/chrome/browser/notifications/notification_platform_bridge.h
+--- a/chrome/browser/notifications/notification_platform_bridge.h
++++ b/chrome/browser/notifications/notification_platform_bridge.h
+@@ -38,6 +38,10 @@ class NotificationPlatformBridge {
+   // Returns a unique string identifier for |profile|.
+   static std::string GetProfileId(Profile* profile);
+ 
++  // Whether showing a notification of `profile` may write files. No context with
++  // an Alloy storage mode leaves readable traces of a site on disk.
++  static bool MayWriteFiles(const Profile& profile);
++
+   // Finds the profile that GetProfileId() named `profile_id`, loading it if
+   // ProfileManager owns it. Runs `callback` with nullptr if it is gone.
+   static void LoadProfile(const std::string& profile_id,
+diff --git a/chrome/browser/notifications/notification_platform_bridge_linux.cc b/chrome/browser/notifications/notification_platform_bridge_linux.cc
+--- a/chrome/browser/notifications/notification_platform_bridge_linux.cc
++++ b/chrome/browser/notifications/notification_platform_bridge_linux.cc
+@@ -465,6 +465,14 @@ class NotificationPlatformBridgeLinuxImpl : public NotificationPlatformBridge {
+       notifications_.emplace(data, base::WrapUnique(data));
+     }
+ 
++    if (!NotificationPlatformBridge::MayWriteFiles(*profile)) {
++      // The desktop takes pictures as files, so this notification has none.
++      OnFilesWrittenForDisplay(notification_type, profile_id, is_incognito,
++                               std::move(copy_notification), data->dbus_id,
++                               NotificationResources());
++      return;
++    }
++
+     // Prepare resource files.
+     gfx::Image icon(copy_notification->icon().Rasterize(nullptr));
+     gfx::Image notification_icon = using_portal_

@@ -95,6 +95,15 @@ class WholeSiteDataTest(unittest.TestCase):
             second(20)
             self.assertEqual([b'abbd', b'abbd'], [file.read_bytes() for file in files])
 
+    def test_a_document_calls_only_the_hook_of_its_own_run(self):
+        heard = []
+        hooks = {'second': lambda number: heard.append(number)}
+        self.assertIn("'/moving?run=first&n=8'", whole.moving_document(dict(run=['first'], n=['7']), hooks))
+        self.assertEqual([], heard)
+        self.assertIn("'/moving?run=second&n=1'", whole.moving_document(dict(run=['second']), hooks))
+        self.assertEqual([0], heard)
+        self.assertIn(':finish', whole.moving_document(dict(run=['second'], n=[str(whole.MOVES)]), hooks))
+
     def test_damage_counts_only_when_pages_have_navigated(self):
         for closed, met in ((None, False), (dict(result=4, moves=0), False), (dict(result=4, moves=19), False),
                             (dict(result=0, moves=40), False), (dict(result=1, moves=40), False),

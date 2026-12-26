@@ -22,7 +22,9 @@ Every owner checks `Allows(its_purpose, access)` before constructing, opening or
 reading a backend. The captured purpose cannot be changed into another store's
 authority. A purpose allows a store, it does not promise that one keeps files. In
 encrypted profiles these do: cookies, DOM storage (`localStorage` only), IndexedDB,
-quota (the list of storage buckets) and site settings. All other purposes for site
+quota (the list of storage buckets) and site settings. Session cookies, "session only"
+sites and embedded sites are exceptions, see [profile modes](profile-modes.md#what-an-encrypted-profile-keeps).
+All other purposes for site
 data are served from memory today, among them HTTP and code cache, Cache Storage, file
 systems, service workers, history and favicons. Stateless rejects cookie, DOM/IndexedDB/Cache Storage, cache, history,
 worker and other storage admission, including in-memory backends. Live document

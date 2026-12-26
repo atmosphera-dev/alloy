@@ -452,6 +452,8 @@ class Whole:
         got = self.phase('delete-all', 'data-open', profile, self.steps(['open', ''], self.look('left'), ['seed', 'all', 'seeded'],
             self.write('all'), ['command', 'delete-all', 'locked']))
         self.results += whole_or_gone(6, 'kill during the deletion of one site', self.first, got['left'], self.acks(), tag, before)
+        self.results += judge(6, 'other sites after a kill during a deletion', self.others, got['left'], self.acks(),
+                              tag, before, killed=True)
         got = self.phase('lock-kill', 'data-open', profile, self.steps(['open', ''], ['read', '', 'static'], self.look('left'),
             self.write('lockkill'), ['command', 'finish'], ['sleep', 20]), kill=True)
         self.results += compare(6, 'all sites deleted while they write', none(self.urls), got['static'])

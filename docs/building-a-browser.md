@@ -236,7 +236,7 @@ with main-frame `LoadURL` and browser `GoBack`, `GoForward`, `Reload` and
 | 1 | `CefLifeSpanHandler` | Attach views on `OnAfterCreated`; route supported Alloy popups into windows or tabs in `OnBeforePopup`. Release the browser in `OnBeforeClose`. |
 | 2 | `CefRequestHandler` | Apply navigation policy in `OnBeforeBrowse`, and present recovery when `OnRenderProcessTerminated` reports a renderer exit. |
 | 3 | `CefDisplayHandler`, `CefLoadHandler` | Use main-frame address changes, title, load state and load errors to keep the owning tab and toolbar current. |
-| 4 | `CefDownloadHandler` | Choose the save destination with `OnBeforeDownload`; show progress, interruption and cancellation via `OnDownloadUpdated`. |
+| 4 | `CefDownloadHandler` | Choose the save destination with `OnBeforeDownload`; show progress, interruption and cancellation via `OnDownloadUpdated`. A download ends with the view that started it, so keep that view open until it completes. Alloy shows no download UI. |
 | 5 | `CefContextMenuHandler`, `CefDialogHandler` | Present context menus and mediate file selection and uploads in the owning view. |
 | 6 | `CefKeyboardHandler` | Handle browser shortcuts without swallowing ordinary page input or feeding duplicate events. |
 | 7 | `CefJSDialogHandler`, `CefPermissionHandler` | Present script dialogs, unload confirmation and supported non-capture web permission prompts. |

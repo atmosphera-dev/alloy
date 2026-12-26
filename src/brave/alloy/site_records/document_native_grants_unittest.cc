@@ -60,6 +60,7 @@
 #include "content/public/browser/alloy_document_state.h"
 #include "content/browser/alloy_network_generation.h"
 #include "content/browser/renderer_host/render_frame_host_impl.h"
+#include "content/browser/storage_partition_impl.h"
 #include "content/public/browser/document_user_data.h"
 #include "content/public/browser/file_system_access_entry_factory.h"
 #include "content/public/browser/permission_descriptor_util.h"
@@ -829,6 +830,30 @@ TEST_F(DocumentNetworkRetirementTest,
   disconnected.Run();
   EXPECT_FALSE(late_factory.is_connected());
   EXPECT_TRUE(peer_authority);
+}
+
+TEST_F(DocumentNetworkRetirementTest,
+       DownloadOwnsItsNavigationsNetworkUntilItsRequestEnds) {
+  auto* partition = static_cast<content::StoragePartitionImpl*>(
+      first()->GetStoragePartition());
+  auto generation = partition->CreateAlloyNetworkGeneration();
+  auto authority = generation->GetWeakPtr();
+  mojo::PendingRemote<network::mojom::URLLoader> loader;
+  auto network_side = loader.InitWithNewPipeAndPassReceiver();
+  content::KeepAlloyNetworkGenerationForLoader(std::move(generation), loader);
+  ASSERT_TRUE(loader);
+  base::RunLoop().RunUntilIdle();
+  // The navigation is gone, the download still has the network to itself.
+  EXPECT_TRUE(authority);
+  for (auto* frame : {first(), sibling()}) {
+    EXPECT_NE(authority.get(), content::GetAlloyNetworkGenerationForDocument(
+                                   content::RenderFrameHostImpl::From(frame)).get());
+  }
+  // Completion, cancelling, closing the view and releasing the context all end
+  // the request by dropping its loader.
+  loader.reset();
+  base::RunLoop().RunUntilIdle();
+  EXPECT_FALSE(authority);
 }
 
 TEST_F(DocumentNativeGrantsTest, NativeSslDecisionsAreOwnedAndExplicitClearStillWorks) {

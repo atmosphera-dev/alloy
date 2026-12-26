@@ -403,18 +403,6 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
                 static_cast<int>(result), moves_);
     CefQuitMessageLoop();
   }
-  /// A context that was refused has no page that could meet the damage again. The
-  /// state tells how it ends, with the reason for the refusal.
-  void WatchDamagedProfile(alloy_site_settings_result_t refusal) {
-    // The runtime can be released before this runs again.
-    if (!profile_) return;
-    const auto state = profile_->GetState();
-    if (state == ALLOY_PROFILE_LOCKED || state == ALLOY_PROFILE_ERROR) {
-      Closed(refusal);
-      return;
-    }
-    CefPostDelayedTask(TID_UI, base::BindOnce(&Consumer::WatchDamagedProfile, CefRefPtr<Consumer>(this), refusal), 50);
-  }
   /// Every site is older than the policy allows, so the list becomes empty.
   void FinishAfterDecay() {
     Check(profile_->ListSiteRecords(new RecordsReply([self = CefRefPtr<Consumer>(this)](auto result, const auto& records) {
@@ -504,10 +492,8 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
           })), "locked read queued");
       return;
     }
-    if (damaged_ && result != ALLOY_SETTINGS_OK) {
-      WatchDamagedProfile(result);
-      return;
-    }
+    // Without a context too the profile still has to end and to say why.
+    if (damaged_ && result != ALLOY_SETTINGS_OK) return;
     Check(result == ALLOY_SETTINGS_OK && context && !context->IsGlobal(), "native encrypted context created");
     Check(context->GetCachePath().empty(), "no ordinary disk backing");
     if (data_) {

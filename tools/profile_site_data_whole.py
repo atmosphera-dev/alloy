@@ -37,6 +37,9 @@ DAMAGED_FILES = 30
 # Runs with pages that navigate without a pause, how often each page does, and after how many
 # documents the profile is damaged.
 MOVING_RUNS, MOVES, MOVES_BEFORE_DAMAGE = 5, 150, 20
+# What a profile that damage closed may give as the reason: an I/O or an integrity error, see cef_types.h.
+# "Cancelled" is no reason.
+DAMAGE_RESULTS = (4, 5)
 
 WRITERS = r'''
 // Runs in pages, workers and service workers. One key per writer in each store.
@@ -326,7 +329,7 @@ def damage_all(profile):
 
 def met_while_navigating(closed, needed):
     """Whether a profile closed itself with an error after its pages had committed `needed` documents."""
-    return bool(closed) and closed['result'] != 0 and closed['moves'] >= needed
+    return bool(closed) and closed['result'] in DAMAGE_RESULTS and closed['moves'] >= needed
 
 
 def outcome(found, value, unlocked):
@@ -661,7 +664,7 @@ class Whole:
         closed = self.event(run, 'closed')
         if closed:
             self.results.append(dict(row=10, case='a profile that closes by itself reports an error', url=file, kind=name,
-                                     ok=closed['result'] != 0, expected='an error', found=closed['result']))
+                                     ok=closed['result'] in DAMAGE_RESULTS, expected='I/O or integrity', found=closed['result']))
         return bool(closed)
 
     def damaged_run(self, run, profile, page, writer):

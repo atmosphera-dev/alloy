@@ -153,12 +153,16 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
   }
   void Delete(const net::CanonicalCookie& cookie) override { Change(Operation::kDelete, cookie); }
   void Flush(FlushCallback reply) override {
-    flushes_.push_back(std::move(reply));
-    SaveIfNothingOpens();
+    FlushThen(std::move(reply));
   }
 
  private:
   enum class Operation { kAdd, kUpdateAccessTime, kDelete };
+  struct PendingFlush {
+    base::OnceClosure done;
+    // Sites whose changes wait for their database since before this flush.
+    std::set<std::string> opening;
+  };
   struct Site {
     // Distinguishes this attempt from an earlier one for the same domain.
     uint64_t id = 0;
@@ -258,7 +262,7 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
     } else {
       LeaveUnanswered(domain);
     }
-    SaveIfNothingOpens();
+    OpenEnded(domain);
     LoadNext();
   }
 
@@ -352,7 +356,7 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
       else if (status == FileStatus::kNoSpace && only_changes) Forget(domain);
       else LeaveUnanswered(domain);
     }
-    SaveIfNothingOpens();
+    OpenEnded(domain);
   }
 
   // The record was locked or deleted below an open database. Asking again tells
@@ -372,19 +376,27 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
     else if (receiver_.is_bound()) Save();
   }
 
-  void SaveIfNothingOpens() {
-    if (flushes_.empty() || std::ranges::any_of(sites_, [](const auto& entry) {
-          return entry.second.opening && !entry.second.changes.empty();
-        })) return;
+  // Runs `done` once every change that has arrived so far is saved.
+  void FlushThen(base::OnceClosure done) {
+    PendingFlush flush{std::move(done)};
+    for (const auto& [domain, site] : sites_)
+      if (site.opening && !site.changes.empty()) flush.opening.insert(domain);
+    flushes_.push_back(std::move(flush));
     Save();
   }
 
+  void OpenEnded(const std::string& domain) {
+    for (auto& flush : flushes_) flush.opening.erase(domain);
+    if (std::ranges::any_of(flushes_, [](const auto& flush) { return flush.opening.empty(); })) Save();
+  }
+
   // Every changed database commits, and one publication makes all of them last.
+  // Only here do flushes end, and only those without a change that is not in it.
   // One save at a time: on a busy disk they would queue up faster than they end,
   // and a flush, on which a deletion and a lock wait, would come after all of them.
   void Save() {
     save_timer_.Stop();
-    if (saves_running_) {
+    if (save_runs_) {
       save_again_ = true;
       return;
     }
@@ -397,13 +409,17 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
       domains.push_back(domain);
       stores.push_back(site.store);
     }
-    auto flushes = std::exchange(flushes_, {});
-    if (stores.empty() && !saves_running_) {
+    std::vector<base::OnceClosure> flushes;
+    std::erase_if(flushes_, [&](PendingFlush& flush) {
+      if (!flush.opening.empty()) return false;
+      flushes.push_back(std::move(flush.done));
+      return true;
+    });
+    if (stores.empty()) {
       for (auto& done : flushes) std::move(done).Run();
       return;
     }
-    // Also with nothing new: the answer to a flush then waits for older saves.
-    ++saves_running_;
+    save_runs_ = true;
     auto saved = base::BindOnce(&Jar::OnSaved, weak_factory_.GetWeakPtr(), std::move(domains),
                                 std::move(flushes));
     auto publish = base::BindOnce(
@@ -417,7 +433,7 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
   }
 
   void OnSaved(const std::vector<std::string>& domains, std::vector<base::OnceClosure> flushes) {
-    --saves_running_;
+    save_runs_ = false;
     for (const auto& domain : domains)
       if (const auto site = sites_.find(domain); site != sites_.end()) site->second.saving = false;
     CloseIdle();
@@ -457,8 +473,7 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
     answered_.clear();
     for (auto& [domain, site] : sites_) site.replies.clear();
     flushes_.clear();
-    flushes_.push_back(base::BindOnce(&Jar::OnDrained, weak_factory_.GetWeakPtr()));
-    SaveIfNothingOpens();
+    FlushThen(base::BindOnce(&Jar::OnDrained, weak_factory_.GetWeakPtr()));
   }
   void OnDrained() {
     sites_.clear();
@@ -487,8 +502,8 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
   mojo::Receiver<network::mojom::AlloyCookieStore> receiver_{this};
 
   std::map<std::string, Site> sites_;
-  std::vector<base::OnceClosure> flushes_;
-  size_t saves_running_ = 0;
+  std::vector<PendingFlush> flushes_;
+  bool save_runs_ = false;
   // Something asked for a save while one was running.
   bool save_again_ = false;
   uint64_t uses_ = 0;

@@ -325,6 +325,83 @@ TEST_F(RecordCookieStoreTest, SavesAskedForDuringASaveBecomeOne) {
   EXPECT_TRUE(saved.contains("www.alpha.test cookie19"));
 }
 
+// The next pipe may only load once every change of the old one is saved, also a
+// change whose database is still being opened when another site is saved.
+TEST_F(RecordCookieStoreTest, ATimedSaveDoesNotEndThePipeBeforeAQueuedDeletion) {
+  const auto removed = Cookie(a_, "removed", "old");
+  pipe_->Add(removed);
+  Reopen();
+  auto shard = OpenShard(a_);
+  pipe_->Delete(removed);
+  pipe_->Add(Cookie(b_, "other", "new"));
+  pipe_.FlushForTesting();
+  pipe_.reset();
+  tasks_.RunUntilIdle();
+  tasks_.FastForwardBy(2 * RecordCookieStore::kSaveDelay);
+  pipe_.Bind(cookies_->Bind());
+  Loaded loaded;
+  pipe_->Load(loaded.GetCallback());
+  tasks_.RunUntilIdle();
+  EXPECT_FALSE(loaded.IsReady());
+  shard = nullptr;
+  EXPECT_EQ((Expected{{"beta.test other", "new"}}), Values(loaded.Get()));
+}
+
+TEST_F(RecordCookieStoreTest, AFollowUpSaveDoesNotAnswerAFlushBeforeAQueuedDeletion) {
+  const auto removed = Cookie(a_, "removed", "old");
+  pipe_->Add(removed);
+  Reopen();
+  auto shard = OpenShard(a_);
+  pipe_->Delete(removed);
+  pipe_->Add(Cookie(b_, "other", "new"));
+  tasks_.RunUntilIdle();
+  base::WaitableEvent started, go_on;
+  std::atomic<int> publications = 0;
+  files_->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
+    if (fence == PublishFence::kRootRenamed && ++publications == 1) {
+      started.Signal();
+      go_on.Wait();
+    }
+    return FileStatus::kOk;
+  });
+  tasks_.AdvanceClock(RecordCookieStore::kSaveDelay);
+  started.Wait();
+  // The next save is asked for while the first one runs, and then a flush.
+  pipe_->Add(Cookie(b_, "during", "new"));
+  pipe_.FlushForTesting();
+  tasks_.AdvanceClock(RecordCookieStore::kSaveDelay);
+  base::test::TestFuture<void> flushed;
+  pipe_->Flush(flushed.GetCallback());
+  pipe_.FlushForTesting();
+  go_on.Signal();
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(2, publications);
+  EXPECT_FALSE(flushed.IsReady());
+  files_->SetFaultForTesting({});
+  shard = nullptr;
+  EXPECT_TRUE(flushed.Wait());
+  EXPECT_EQ((Expected{{"beta.test other", "new"}, {"beta.test during", "new"}}), LoadCopy());
+}
+
+// A flush waits for the databases that were being opened when it was asked for,
+// and not for those that open later: with many busy sites one always does.
+TEST_F(RecordCookieStoreTest, AFlushDoesNotWaitForSitesThatOpenLater) {
+  pipe_->Add(Cookie(a_, "first", "one"));
+  pipe_->Add(Cookie(ip_, "first", "one"));
+  Reopen();
+  auto before = OpenShard(a_), after = OpenShard(ip_);
+  base::test::TestFuture<void> flushed;
+  pipe_->Add(Cookie(a_, "before", "two"));
+  pipe_->Flush(flushed.GetCallback());
+  pipe_->Add(Cookie(ip_, "after", "two"));
+  tasks_.RunUntilIdle();
+  EXPECT_FALSE(flushed.IsReady());
+  before = nullptr;
+  EXPECT_TRUE(flushed.Wait());
+  EXPECT_TRUE(LoadCopy().contains("www.alpha.test before"));
+  after = nullptr;
+}
+
 TEST_F(RecordCookieStoreTest, TheNextPipeSeesTheLastMessagesOfThePreviousOne) {
   pipe_->Add(Cookie(a_, "first", "one"));
   Flush();

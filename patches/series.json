@@ -1692,6 +1692,11 @@
       "patch": "cef/0295-no-browser-in-an-ended-context.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0296-history-without-visited-links.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

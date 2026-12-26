@@ -4,6 +4,13 @@
 
 #include <memory>
 #include "base/files/file_util.h"
+#include "base/files/scoped_temp_dir.h"
+#include "base/test/scoped_feature_list.h"
+#include "components/history/content/browser/content_visit_delegate.h"
+#include "components/history/core/browser/history_client.h"
+#include "components/history/core/browser/history_database_params.h"
+#include "components/history/core/browser/history_service.h"
+#include "components/history/core/test/test_history_database.h"
 #include "components/visitedlink/browser/partitioned_visitedlink_writer.h"
 #include "components/visitedlink/browser/visitedlink_delegate.h"
 #include "components/visitedlink/browser/visitedlink_writer.h"
@@ -11,6 +18,7 @@
 #include "content/public/test/test_browser_context.h"
 #include "net/base/schemeful_site.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/blink/public/common/features.h"
 #include "url/gurl.h"
 #include "url/origin.h"
 
@@ -125,6 +133,27 @@ TEST_P(Writers, DelayedRebuildCannotPublishAfterRevocation) {
   RequestContextPolicy::Get(context_)->Revoke();
   Finish();
   EXPECT_EQ(0, Count()); NoFile();
+}
+// Upstream ends the process when the visited links of a history service cannot start.
+// A refusal is no such failure: the service comes up and has no visited links.
+TEST_P(Writers, HistoryServiceComesUpOnFilesThatHaveClosed) {
+  base::test::ScopedFeatureList features;
+  features.InitWithFeatureState(blink::features::kPartitionVisitedLinkDatabaseWithSelfLinks, GetParam());
+  RecordCapabilityIssuer profile(base::UnguessableToken::Create(), base::UnguessableToken::Create(),
+                                 base::UnguessableToken::Create(), StorageMode::kEncrypted);
+  RequestContextPolicy::AttachEncrypted(context_, profile.Issue(StorePurpose::kProfileSettings));
+  profile.Revoke();
+  base::ScopedTempDir temp; ASSERT_TRUE(temp.CreateUniqueTempDir());
+  history::HistoryService service(nullptr, std::make_unique<history::ContentVisitDelegate>(&context_),
+                                  nullptr, nullptr);
+  service.Init(history::TestHistoryDatabaseParamsForPath(temp.GetPath()));
+  const GURL page("https://example.test/page");
+  service.AddPage(page, base::Time::Now(), history::SOURCE_BROWSED);
+  EXPECT_FALSE(service.GetOrAddOriginSalt(url::Origin::Create(page)));
+  service.DeleteURLs({page});
+  environment_.RunUntilIdle();
+  service.Shutdown(); environment_.RunUntilIdle();
+  NoFile();
 }
 INSTANTIATE_TEST_SUITE_P(BothNativeWriters, Writers, testing::Bool());
 

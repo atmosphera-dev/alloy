@@ -176,8 +176,8 @@ native databases kept in site records, one instance per unlocked generation.
 `content/browser/alloy_record_stores.h` is the one way to reach it. It returns
 nothing for memory-only and stateless contexts, for partitions other than the
 default one and for a locked profile, and it names no record for embedded,
-nonce or opaque storage keys. A store that does not ask stays in memory. **No
-store uses it yet**: cookies and site storage are still lost on lock and quit.
+nonce or opaque storage keys. A store that does not ask stays in memory.
+**localStorage is kept.** Cookies, quota and IndexedDB are still lost on lock and quit.
 
 The native object that owns a database holds a `RecordShard` until the database
 is closed. One store of a record is open at a time; the next open waits.
@@ -193,6 +193,27 @@ a lock reports an I/O error instead of success. Row 3 has no time limit of its
 own. If a lock or quit gives up on a store, a deletion that waits for it ends too
 and reports CANCELLED: its key is destroyed, and the next unlock removes the rest.
 
+### localStorage
+
+All first-party origins of a site share one native SQLite database in the site's
+record. It is always SQLite, whatever the LevelDB rollout says, and it runs in the
+browser process: the storage service never gets files or keys. The code is
+`content/browser/dom_storage/alloy_record_local_storage.h`.
+
+| # | Case | What happens |
+|---|---|---|
+| 1 | Open and close | The database opens when a page first uses localStorage, not for every document. It closes 10 s after the last such page is gone, at once when 16 others already wait like this |
+| 2 | Save | As in Chromium: about 5 s after a change, at once when the last page is gone. Every commit is durable (`synchronous=FULL`). A killed browser can lose what was not yet committed |
+| 3 | Lock, quit, context released | The pipes of all pages are read to their end, then everything is committed and the database is closed |
+| 4 | Damage | The profile closes with an error. The page gets no answer, the file is not changed, and no empty or in-memory database takes its place |
+| 5 | Full disk | The profile stays open. New or longer values are refused the way values over the quota are. Values accepted just before are written when there is room, but are lost if the site or the profile is closed first |
+| 6 | Site set to "session only" | Stays in memory. What the record holds from before is deleted when a page of the origin next opens |
+| 7 | Embedded sites, nonce and cross-site-ancestor keys, other partitions, memory and stateless contexts | Never reach a record |
+
+sessionStorage stays in memory in the storage service. It ends with its tab and is
+never restored after a restart. A page that uses localStorage for the first time
+while the profile is already closing can lose that value.
+
 ### Native first-party working state
 
 Record deletion also retires the native working state of every attached request
@@ -205,7 +226,7 @@ storage endpoints cannot adopt the replacement lease.
 | # | Native state | Retirement owner |
 |---|---|---|
 | 1 | Cookies, including partitioned cookies and bound script-cookie endpoints | Native network context and cookie store |
-| 2 | localStorage and sessionStorage, including namespace clones | DOM storage service; old area endpoints are disconnected |
+| 2 | localStorage and sessionStorage, including namespace clones | The record's localStorage, and the DOM storage service for the rest; old area endpoints are disconnected |
 | 3 | IndexedDB, Cache Storage, OPFS, managed filesystems and quota metadata | Native quota clients, with deletion statuses joined |
 | 4 | Service workers, script resources and dependent background registrations | Existing worker teardown and native storage deletion |
 | 5 | HTTP and No-Vary-Search caches | Native resource and isolation-key ownership |

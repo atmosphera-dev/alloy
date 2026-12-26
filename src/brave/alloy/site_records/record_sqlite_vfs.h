@@ -31,6 +31,11 @@ class RecordSqliteVfs {
   // first and remains unchanged; only this explicitly named VFS is selected.
   sql::DatabaseOptions Options(sql::DatabaseOptions options = {}) const;
   FileStatus last_status() const;
+  // For databases opened from now on: closing one empties its write-ahead log but
+  // keeps the name. A full disk has no room for a new name, so without this a
+  // database that was closed cleanly could not even be read. Needs
+  // PRAGMA journal_size_limit=0.
+  void KeepLogName();
   sqlite3_vfs* vfs_for_testing();
 
  private:

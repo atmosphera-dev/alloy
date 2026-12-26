@@ -129,6 +129,7 @@ struct RecordSqliteVfs::Impl {
   std::string name;
   sqlite3_vfs vfs{};
   std::atomic<size_t> open_files{0};
+  std::atomic<bool> keep_log_name{false};
   std::atomic<FileStatus> last{FileStatus::kOk};
 
   static Impl& Self(sqlite3_vfs* v) { return *static_cast<Impl*>(v->pAppData); }
@@ -354,6 +355,7 @@ struct RecordSqliteVfs::Impl {
     file->owner = &self;
     file->data = std::move(data);
     file->path = std::move(logical);
+    file->persist_wal = self.keep_log_name;
     file->readonly = (flags & SQLITE_OPEN_READONLY) != 0;
     file->remove_on_close = (flags & SQLITE_OPEN_DELETEONCLOSE) != 0;
     static const sqlite3_io_methods methods = {
@@ -451,6 +453,7 @@ sql::DatabaseOptions RecordSqliteVfs::Options(sql::DatabaseOptions options) cons
   return std::move(options.set_vfs_name_discouraged(name()).set_mmap_enabled(false));
 }
 FileStatus RecordSqliteVfs::last_status() const { return impl_->last.load(); }
+void RecordSqliteVfs::KeepLogName() { impl_->keep_log_name = true; }
 sqlite3_vfs* RecordSqliteVfs::vfs_for_testing() { return &impl_->vfs; }
 
 }  // namespace alloy::site_records

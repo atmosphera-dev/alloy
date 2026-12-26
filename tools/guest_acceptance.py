@@ -55,7 +55,7 @@ UNIT_ROWS = {
     'alloy_video_capture_endpoint_unittests': (8,),
     'alloy_guest_acceptance_unittests': (10,),
     **dict.fromkeys((
-        'alloy_site_records_unittests', 'alloy_visited_link_unittests',
+        'alloy_site_records_unittests', 'alloy_dom_storage_unittests', 'alloy_visited_link_unittests',
         'alloy_api_compatibility_unittests', 'alloy_navigation_mock_unittests',
         'alloy_h3_owner_unittests', 'alloy_web_bundle_retirement_unittests',
         'alloy_network_ipc_retirement_unittests', 'alloy_network_fanout_unittests',

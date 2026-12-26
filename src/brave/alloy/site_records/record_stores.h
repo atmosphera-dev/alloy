@@ -8,6 +8,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -45,9 +46,13 @@ class RecordShard final : public base::RefCountedThreadSafe<RecordShard> {
   RecordFileSystem& files() const { return *files_; }
   // Selects this record's encrypted files for a native SQLite database.
   sql::DatabaseOptions Options(sql::DatabaseOptions options = {}) const;
-  // Damage and I/O faults close the profile. Expected refusals after a lock or a
-  // deletion are ignored.
+  // Damage and I/O faults close the profile. A full disk and expected refusals
+  // after a lock or a deletion do not.
   void ReportError(FileStatus status) const;
+  // The first failure of this record's files, which SQLite only knows as an I/O
+  // error. It tells a lock or a deletion from damage.
+  FileStatus last_status() const { return vfs_->last_status(); }
+  void KeepLogName() { vfs_->KeepLogName(); }
 
  private:
   friend class base::RefCountedThreadSafe<RecordShard>;
@@ -87,6 +92,14 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   // sites are being deleted) or kNotFound (kExisting without a record).
   void Open(const GURL& url, const url::Origin& origin, StorePurpose purpose,
             Admission admission, base::OnceClosure close, Opened opened);
+
+  // Blocking. Whether the site has this file, without opening a store or
+  // creating a record. kNotFound also means that there is no record.
+  FileStatus HasFile(const GURL& url, const url::Origin& origin, StorePurpose purpose,
+                     std::string_view name);
+  // Blocking. The domains of all records that have this file.
+  FileStatus DomainsWithFile(StorePurpose purpose, std::string_view name,
+                             std::vector<std::string>* domains);
 
   // After the record's key is gone. Asks this site's stores to close, refuses
   // every Open of this site until they have, and runs `done` with true once none
@@ -128,6 +141,9 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   // Removes waiting opens of `domain`, or all of them, and returns their refusals.
   std::vector<base::OnceClosure> Refuse(const std::string& domain, FileStatus status)
       EXCLUSIVE_LOCKS_REQUIRED(lock_);
+  // Closes the profile when `status` is damage or an I/O fault. Absence, a full
+  // disk and refusals are answers.
+  FileStatus Report(FileStatus status) const;
   bool InUse(const std::string& domain) const EXCLUSIVE_LOCKS_REQUIRED(lock_);
   bool Retiring(const std::string& domain) const EXCLUSIVE_LOCKS_REQUIRED(lock_);
   // The next two return work for the caller to run after it released the lock.

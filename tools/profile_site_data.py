@@ -32,10 +32,12 @@ HOSTS = ('alpha.test', 'beta.test', 'gamma.co.uk', 'delta.herokuapp.com', 'shop.
          'localhost', '127.0.0.1')
 # Every name and value the pages store starts with this, so one search finds all.
 MARK = 'sdmark'
+# Only ever embedded in another site's page.
+EMBEDDED = 'embedded.test'
 KINDS = ('cookie', 'httponly', 'domain', 'partitioned', 'local', 'idb', 'blob')
 # The kinds that site records keep so far. Each store adds its kinds here when it
 # moves into the records; until then its data must be gone once the profile closed.
-KEPT = ()
+KEPT = ('local',)
 SQLITE_MAGIC = b'SQLite format 3\x00'
 LEVELDB_TABLE_MAGIC = bytes.fromhex('57fb808b247547db')
 
@@ -64,6 +66,25 @@ async function seed(tag){
   document.cookie=name('session')+'='+value+'; Path=/; SameSite=Lax';
   localStorage.setItem(name('local'),value);sessionStorage.setItem(name('sessionstorage'),value);
   await putRecord(value,'relaxed');return value}
+// A page, a worker and their requests that go on setting data until they are ended.
+async function write(){
+  setInterval(()=>{localStorage.setItem(name('local'),'sdmark_late');
+    document.cookie=name('cookie')+'=sdmark_late; Path=/; Max-Age=86400';
+    putRecord('sdmark_late','relaxed').catch(()=>{})},10);
+  const worker=new Worker('/worker.js');
+  await new Promise((resolve,reject)=>{worker.onmessage=resolve;worker.onerror=()=>reject(Error('worker'))});
+  (async()=>{for(;;)await(await fetch('/set?value=sdmark_late&scheme='+scheme)).text()})().catch(()=>{});
+  while(!document.cookie.includes('sdmark_late'))await new Promise(r=>setTimeout(r,10));
+  return true}
+// localStorage of a frame of another site, before and after it sets a value.
+async function embeddedLocal(){
+  const frame=document.createElement('iframe');
+  frame.src=location.protocol+'//EMBEDDED_HOST:'+location.port+'/local-frame';
+  const answer=new Promise(resolve=>addEventListener('message',event=>resolve(event.data),{once:true}));
+  document.body.append(frame);const values=await answer;frame.remove();return values}
+// What another tab of this site hears of the next change.
+function hear(){window.heard=new Promise(resolve=>addEventListener('storage',
+  event=>resolve([event.key,event.newValue]),{once:true}));return true}
 async function read(){
   const cookies=Object.fromEntries((await(await fetch('/echo',{cache:'no-store'})).json()).map(c=>c.split('=')));
   const result={value:null};
@@ -87,7 +108,7 @@ import {readFile} from 'node:fs/promises';
 const [port,eventLog,input]=process.argv.slice(1);
 const {urls,steps}=JSON.parse(input);
 ''' + CDP_HELPERS + r'''
-const output={},sockets=new Map();let serial=0;
+const output={},sockets=new Map();let serial=0,suffix='';
 async function events(){return(await readFile(eventLog,'utf8')).split('\n')
   .filter(s=>s.startsWith('ENCRYPTED_EVENT ')).map(s=>JSON.parse(s.slice(16)))}
 async function open(suffix,wanted=urls){
@@ -96,13 +117,13 @@ async function open(suffix,wanted=urls){
     const c=await connect(target);sockets.set(url+suffix,c);
     await until(async()=>await value(c,"document.readyState==='complete'&&typeof seed==='function'"),'document '+url+suffix)}}
 const page=(url,suffix='')=>sockets.get(url+suffix);
-async function command(name){const c=[...sockets.values()].at(-1);
+// The last site stays when the first one is deleted.
+async function command(name){const c=page(urls.at(-1),suffix);
   try{await value(c,'document.title='+JSON.stringify('ALLOY_ENCRYPTED:'+(++serial)+':'+name)+';true')}
   catch(error){if(!error.cdpTerminal)throw error}}
 async function each(suffix,expression,wanted=urls){
   return Object.fromEntries(await Promise.all(wanted.map(async url=>[url,await value(page(url,suffix),expression)])))}
 async function waitEvent(name){await until(async()=>(await events()).some(e=>e.event===name),'native event '+name)}
-let suffix='';
 for(const [step,argument,label] of steps){
   if(step==='open')await open(argument,label?[urls[0]]:urls);
   else if(step==='seed')output[label]=await each(suffix,`seed(${JSON.stringify(argument)})`);
@@ -111,9 +132,21 @@ for(const [step,argument,label] of steps){
   else if(step==='expires')output[label]=Object.fromEntries(await Promise.all(urls.map(async url=>[url,
     (await page(url,suffix).send('Network.getCookies',{urls:[url]})).cookies.filter(c=>c.name.startsWith('sdmark_'))
       .map(c=>[c.name,c.session?null:Math.round(c.expires),c.httpOnly,c.partitionKey??null]).sort()])));
-  else if(step==='writer')await value(page(urls[0],suffix),`window.writer=setInterval(()=>{
-    localStorage.setItem(name('local'),'sdmark_late');document.cookie=name('cookie')+'=sdmark_late; Path=/; Max-Age=86400';
-    putRecord('sdmark_late','relaxed').catch(()=>{})},10);new Promise(r=>setTimeout(()=>r(true),200))`);
+  else if(step==='writer'){await each(suffix,'write()',argument==='all'?urls:[urls[0]]);
+    if(sockets.has(urls[0]+'?second-context'))await value(page(urls[0],'?second-context'),'write()')}
+  else if(step==='embedded-local')output[label]=await value(page(urls.at(-7),suffix),'embeddedLocal()');
+  else if(step==='storage-event'){
+    await value(page(urls[0],argument),'hear()');
+    await value(page(urls[0],suffix),"localStorage.setItem(name('local'),'sdmark_event');true");
+    output[label]=await value(page(urls[0],argument),'heard')}
+  // The value is set in the same turn of the script that ends the profile.
+  else if(step==='set-and-end'){
+    await each(suffix,"localStorage.setItem(name('local'),'sdmark_last_'+scheme+'_'+host);true",urls.slice(0,-1));
+    const c=page(urls.at(-1),suffix);
+    try{await value(c,"localStorage.setItem(name('local'),'sdmark_last_'+scheme+'_'+host);document.title="+
+      JSON.stringify('ALLOY_ENCRYPTED:'+(++serial)+':'+argument)+';true')}
+    catch(error){if(!error.cdpTerminal)throw error}
+    if(label)await waitEvent(label)}
   else if(step==='commit')output[label]=await value(page(urls[0],suffix),
     `putRecord('sdmark_'+${JSON.stringify(argument)},'relaxed').then(()=>'sdmark_'+${JSON.stringify(argument)})`);
   else if(step==='relock'){await command('relock');await waitEvent('relock-locked');sockets.clear();
@@ -133,7 +166,15 @@ class SiteHandler(http.server.BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         kind, body, cookies = 'text/html', b'<!doctype html><script src="/helpers.js"></script>', []
         if url.path == '/helpers.js':
-            kind, body = 'text/javascript', PAGE_HELPERS.encode()
+            kind, body = 'text/javascript', PAGE_HELPERS.replace('EMBEDDED_HOST', EMBEDDED).encode()
+        elif url.path == '/local-frame':
+            body = b'''<!doctype html><script>const before=localStorage.getItem('sdmark_local');
+              localStorage.setItem('sdmark_local','sdmark_embedded');
+              parent.postMessage([before,localStorage.getItem('sdmark_local')],'*')</script>'''
+        elif url.path == '/worker.js':
+            kind = 'text/javascript'
+            body = (b"(async()=>{for(let i=0;;i++){await(await fetch('/set?value=sdmark_late&scheme='"
+                    b"+location.protocol.slice(0,-1))).text();if(!i)postMessage(1)}})().catch(()=>{});")
         elif url.path == '/echo':
             kind = 'application/json'
             body = json.dumps([c for c in self.headers.get('Cookie', '').split('; ') if '=' in c]).encode()
@@ -177,7 +218,14 @@ def compare(row, label, expected, found, kinds=KINDS):
 
 def kept(values):
     """What is expected after the profile was closed: only the kinds in KEPT remain."""
-    return {url:{kind:value if kind in KEPT else None for kind in KINDS} for url, value in values.items()}
+    return {url:{kind:(value[kind] if isinstance(value, dict) else value) if kind in KEPT else None for kind in KINDS}
+            for url, value in values.items()}
+
+
+def last(values):
+    """The same values, with localStorage as each page set it in the turn that ended the profile."""
+    return {url:{kind:f'{MARK}_last_{urlsplit(url).scheme}_{urlsplit(url).hostname}' if kind == 'local' else value
+                 for kind in KINDS} for url, value in values.items()}
 
 
 def plaintext_matches(root, words):
@@ -241,7 +289,7 @@ def run_phase(out, evidence, name, phase, profile, urls, trusted_key, steps, oth
     argv = ['xvfb-run', '-a', '-s', '-screen 0 1280x720x24', str(out/'alloy_encrypted_context_consumer'),
         '--alloy-no-disk', '--off-screen-rendering-enabled', '--ozone-platform=x11', '--disable-gpu',
         '--ignore-certificate-errors-spki-list='+trusted_key, '--remote-debugging-port='+str(port),
-        '--host-resolver-rules='+', '.join(f'MAP {host} 127.0.0.1' for host in HOSTS[:5])]
+        '--host-resolver-rules='+', '.join(f'MAP {host} 127.0.0.1' for host in (*HOSTS[:5], EMBEDDED))]
     env = dict(os.environ, TMPDIR=str(temp_path(W)), HOME=str(owned['home']), XDG_CACHE_HOME=str(xdg_cache),
         XDG_CONFIG_HOME=str(owned['config']), XDG_DATA_HOME=str(owned['data']),
         XDG_RUNTIME_DIR=str(owned['runtime']), ALLOY_ENCRYPTED_PHASE=phase, ALLOY_ENCRYPTED_PATH=str(profile),
@@ -312,7 +360,8 @@ def run(out, evidence, profile_hashes):
             ['seed', 'one', 'seeded'], ['read', '', 'live'], ['expires', '', 'expires'],
             ['command', 'second-context'], ['open', '?second-context', 'one'], ['read', '?second-context', 'shared'],
             ['read', '?other-profile', 'separate'], ['seed-one', 'other', 'other'], ['read', '', 'after-other'],
-            ['command', 'quit', 'quit']], other=other)
+            ['embedded-local', '', 'embedded'], ['storage-event', '?second-context', 'event'],
+            ['set-and-end', 'quit', 'quit']], other=other)
         expires = got['expires']
         results += compare(0, 'control: same process', same(urls, 'one'), got['live'], (*KINDS, 'session', 'sessionstorage'))
         boolean(0, 'control: same process', 'script cannot see HttpOnly',
@@ -320,15 +369,24 @@ def run(out, evidence, profile_hashes):
         results += compare(7, 'second context shares', {urls[0]:same(urls, 'one')[urls[0]]}, got['shared'])
         results += compare(7, 'second profile starts empty', first, got['separate'])
         results += compare(7, 'second profile leaves the first alone', same(urls, 'one'), got['after-other'])
+        boolean(7, 'another tab hears of a change', 'local',
+                got['event'] == [f'{MARK}_local_http', f'{MARK}_event'], got['event'])
+        boolean(7, 'another tab has its own session', 'sessionstorage',
+                got['shared'][urls[0]]['sessionstorage'] is None, got['shared'][urls[0]]['sessionstorage'])
+        boolean(0, 'control: an embedded site has localStorage', 'local',
+                got['embedded'] == [None, MARK+'_embedded'], got['embedded'])
         # Refused credentials must neither read nor recreate anything.
         before = profile_hashes(profile)
         for refused in ('locked', 'wrong'):
             phase(refused, refused, None)
             boolean(4, refused+' profile unchanged', 'files', profile_hashes(profile) == before)
         got = phase('restart', 'data-open', [['open', ''], ['open', '?other-profile', 'one'], ['read', '', 'restarted'],
-            ['expires', '', 'expires'], ['read', '?other-profile', 'other'], ['seed', 'two', 'seeded'], ['relock'],
-            ['read', '?relocked', 'relocked'], ['seed', 'three', 'reseeded'], ['command', 'finish', 'locked']], other=other)
-        results += compare(1, 'quit, new process, unlock', kept(same(urls, 'one')), got['restarted'])
+            ['expires', '', 'expires'], ['read', '?other-profile', 'other'], ['embedded-local', '', 'embedded'],
+            ['seed', 'two', 'seeded'], ['relock'],
+            ['read', '?relocked', 'relocked'], ['seed', 'three', 'reseeded'], ['set-and-end', 'finish', 'locked']], other=other)
+        results += compare(1, 'quit, new process, unlock', kept(last(same(urls, 'one'))), got['restarted'])
+        boolean(8, 'embedded localStorage stays in memory', 'local',
+                got['embedded'] == [None, MARK+'_embedded'], got['embedded'])
         results += compare(1, 'not restored after a restart', none, got['restarted'], ('session', 'sessionstorage'))
         for url in urls:
             lasting = [c for c in expires[url] if c[1] is not None] if 'cookie' in KEPT else []
@@ -338,18 +396,25 @@ def run(out, evidence, profile_hashes):
         results += compare(2, 'lock and unlock in one process', kept(same(urls, 'two')), got['relocked'])
         got = phase('kill', 'data-open', [['open', ''], ['read', '', 'locked-exit'], ['seed', 'four', 'seeded'],
             ['commit', 'killed', 'commit']], kill=True)
-        results += compare(1, 'explicit lock, quit, new process', kept(same(urls, 'three')), got['locked-exit'])
+        results += compare(1, 'explicit lock, quit, new process', kept(last(same(urls, 'three'))), got['locked-exit'])
         got = phase('after-kill', 'data-open', [['open', ''], ['read', '', 'recovered'], ['seed', 'five', 'seeded'],
+            ['command', 'second-context'], ['open', '?second-context', 'one'],
             ['writer'], ['command', 'delete', 'deleted'], ['command', 'finish', 'locked']])
         results += compare(3, 'killed after an acknowledged commit', kept({urls[0]:'sdmark_killed'}), got['recovered'],
                            ('idb', 'blob'))
-        got = phase('after-delete', 'data-open', [['open', ''], ['read', '', 'left'], ['command', 'finish', 'locked']])
+        got = phase('after-delete', 'data-open', [['open', ''], ['read', '', 'left'], ['seed', 'six', 'seeded'],
+            ['writer', 'all'], ['command', 'delete-all', 'locked']])
         deleted = [url for url in urls if urlsplit(url).hostname == 'alpha.test']
         results += compare(6, 'deleted site stays gone after a restart', {url:None for url in deleted}, got['left'])
         results += compare(6, 'other sites survive the deletion',
                            kept({url:value for url, value in same(urls, 'five').items() if url not in deleted}),
                            got['left'])
-        words = [MARK, *(host for host in HOSTS if host not in ('localhost', '127.0.0.1')), 'epsilon.test']
+        got = phase('after-delete-all', 'data-open', [['open', ''], ['read', '', 'left'], ['seed', 'seven', 'seeded'],
+            ['writer', 'all'], ['command', 'decay', 'locked']])
+        results += compare(6, 'no site comes back after deleting all', none, got['left'])
+        got = phase('after-decay', 'data-open', [['open', ''], ['read', '', 'left'], ['command', 'finish', 'locked']])
+        results += compare(6, 'no site comes back after its decay', none, got['left'])
+        words = [MARK, *(host for host in HOSTS if host not in ('localhost', '127.0.0.1')), 'epsilon.test', EMBEDDED]
         control = evidence/'site-data-scan-control'
         control.mkdir()
         (control/'wide').write_bytes(MARK.encode('utf-16-le'))

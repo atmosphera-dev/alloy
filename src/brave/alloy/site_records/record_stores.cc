@@ -60,7 +60,8 @@ sql::DatabaseOptions RecordShard::Options(sql::DatabaseOptions options) const {
   return vfs_->Options(std::move(options));
 }
 void RecordShard::ReportError(FileStatus status) const {
-  if (status != FileStatus::kOk && !IsAdmissionRefusal(status)) owner_->on_error_.Run(status);
+  if (status != FileStatus::kOk && status != FileStatus::kNoSpace && !IsAdmissionRefusal(status))
+    owner_->on_error_.Run(status);
 }
 
 RecordStores::RecordStores(std::shared_ptr<RecordFileSystem> files, ErrorCallback on_error)
@@ -143,9 +144,7 @@ void RecordStores::Start(std::unique_ptr<Request> request) {
       after = Finish(request->key);
     }
   }
-  // Absence and refusals are answers. Anything else is damage or an I/O fault.
-  if (status != FileStatus::kOk && status != FileStatus::kNotFound && !IsAdmissionRefusal(status))
-    on_error_.Run(status);
+  Report(status);
   std::move(request->opened).Run(status, std::move(shard));
   RunAll(std::move(after));
 }
@@ -280,6 +279,38 @@ void RecordStores::CloseAll(base::TimeDelta limit, base::OnceCallback<void(bool)
     tasks = Leave({}, FileStatus::kDenied, limit, std::move(done));
   }
   RunAll(std::move(tasks));
+}
+
+FileStatus RecordStores::HasFile(const GURL& url, const url::Origin& origin, StorePurpose purpose,
+                                 std::string_view name) {
+  RecordInfo record;
+  auto status = files_->ResolveRecord(url, origin, false, &record);
+  if (status != FileStatus::kOk) return Report(status);
+  RecordFileInfo info;
+  return Report(files_->Stat(files_->Capability(record.id, purpose), purpose, name, &info));
+}
+
+FileStatus RecordStores::DomainsWithFile(StorePurpose purpose, std::string_view name,
+                                         std::vector<std::string>* domains) {
+  std::vector<RecordInfo> records;
+  auto status = files_->ListRecords(&records);
+  if (status != FileStatus::kOk) return status;
+  for (auto& record : records) {
+    RecordFileInfo info;
+    status = files_->Stat(files_->Capability(record.id, purpose), purpose, name, &info);
+    if (status == FileStatus::kOk) domains->push_back(std::move(record.domain));
+    // A record that is being deleted has nothing to offer. A lock is an answer
+    // about all of them, so it is not taken for absence.
+    else if (status != FileStatus::kNotFound && (status != FileStatus::kDenied || !files_->unlocked()) &&
+             status != FileStatus::kBusy) return Report(status);
+  }
+  return FileStatus::kOk;
+}
+
+FileStatus RecordStores::Report(FileStatus status) const {
+  if (status != FileStatus::kOk && status != FileStatus::kNotFound &&
+      status != FileStatus::kNoSpace && !IsAdmissionRefusal(status)) on_error_.Run(status);
+  return status;
 }
 
 void RecordStores::WhenUnused(base::TimeDelta limit, base::OnceClosure done) {

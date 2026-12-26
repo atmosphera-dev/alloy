@@ -98,6 +98,7 @@ The same rule applies to regular views, which use CEF's
 `CefDevToolsMessageObserver`: live delivery to the app, no Alloy recording. CEF
 keeps its DevTools session until the browser closes, even after the last
 observer is removed. Send `Network.disable` when finished to free its buffers.
+See [inspecting regular views](building-a-browser.md#inspecting-regular-views).
 
 ## Verification
 

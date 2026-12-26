@@ -147,6 +147,7 @@ class SitePrefStore final : public NativePrefSource {
   void AdvanceRevision(std::string_view key);
   void Changed(std::string_view key, bool notify, bool persist = true);
   bool CanStartNativeConstruction() const override;
+  bool NativeOwnerOpen() const override;
   bool NativeCacheAlive() const override;
   bool NativeGetValue(std::string_view key, const base::Value** out) const override;
   bool NativeGetMutableValue(std::string_view key, base::Value** out) override;

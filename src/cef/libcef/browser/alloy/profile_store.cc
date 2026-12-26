@@ -981,7 +981,7 @@ class AlloyProfileImpl final : public AlloyProfile {
                                         base::SupportsUserData& context) {
                         sr::ProfileFilterPreferences::Attach(context, filters);
                       }, filters), base::BindRepeating([](scoped_refptr<sr::ProfileFilterPreferences> filters) {
-                        return filters->available();
+                        return filters->open();
                        }, filters));
                   if (configuration) {
                     configuration->SetConsumerData(&kProfileActivityKey,

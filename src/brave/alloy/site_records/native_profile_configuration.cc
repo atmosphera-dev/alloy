@@ -67,9 +67,7 @@ const base::SupportsUserData::Data* NativeProfileConfiguration::GetConsumerData(
 }
 
 bool NativeProfileConfiguration::admitted() const {
-  return profile_settings_.Allows(StorePurpose::kProfileSettings,
-                                  StorageAccess::kReadRecordFiles) &&
-      bindings_.admitted.Run();
+  return bindings_.admitted.Run();
 }
 void NativeProfileConfiguration::Attach(base::SupportsUserData& context) {
   CHECK(construction_started_); CHECK(!Get(context));

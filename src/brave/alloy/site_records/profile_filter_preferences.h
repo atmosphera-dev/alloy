@@ -29,6 +29,8 @@ class ProfileFilterPreferences final : public InMemoryPrefStore, public base::Su
                    scoped_refptr<base::SequencedTaskRunner> runner, Error error, Loaded loaded,
                    base::RepeatingCallback<bool()> admitted = {});
   bool available() const;
+  // Until the profile closes this input. Unlike available(), says nothing about files.
+  bool open() const;
   StorageMode mode() const { return storage_->mode(); }
   bool GetValue(std::string_view key, const base::Value** out) const override;
   base::DictValue GetValues() const override;

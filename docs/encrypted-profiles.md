@@ -196,6 +196,14 @@ makes the whole profile durable and waits for the one before it. So while stores
 close, only data of the user may cost a publication of its own; what the browser
 notes down for itself goes with the last one or is left out.
 
+Damage or an I/O error ends a profile in the order of row 1: pages, contexts, stores,
+keys. The files are closed before that begins. Until its context ends a page keeps all
+its services, also those Chromium creates only now, because their callers expect
+them. Whether a service may be created depends on the life of the context, which only
+browser UI ends (`NativeProfileConfiguration::admitted()`), and never on the files.
+A service on closed files gets refusals. It never falls back to memory or to a plain
+file. `OnLocked` and the result of a lock report the error.
+
 Rows 1 and 2 wait at most two seconds. After that the keys are wiped anyway, and
 a lock reports an I/O error instead of success. Row 3 has no time limit of its
 own. If a lock or quit gives up on a store, a deletion that waits for it ends too

@@ -356,7 +356,10 @@ bool SitePrefStore::RecordWorkingStateAdmitted(std::string_view domain) const {
 }
 
 bool SitePrefStore::CanStartNativeConstruction() const {
-  return initialized_ && !closing_cache_ && Admitted();
+  return NativeOwnerOpen() && Admitted();
+}
+bool SitePrefStore::NativeOwnerOpen() const {
+  return initialized_ && !closing_cache_ && (!admitted_ || admitted_.Run());
 }
 bool SitePrefStore::NativeCacheAlive() const { return cache_ != nullptr; }
 bool SitePrefStore::NativeGetValue(std::string_view key, const base::Value** out) const {

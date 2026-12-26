@@ -42,6 +42,7 @@ class NativeProfilePreferences final : public NativePrefSource {
  private:
   ~NativeProfilePreferences() override;
   bool CanStartNativeConstruction() const override;
+  bool NativeOwnerOpen() const override;
   bool NativeCacheAlive() const override;
   bool NativeGetValue(std::string_view key, const base::Value** out) const override;
   base::DictValue NativeGetValues() const override;

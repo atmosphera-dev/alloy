@@ -858,6 +858,21 @@ TEST_F(RecordFileSystemTest, TellsItsOwnerOnceOfTheErrorThatClosedIt) {
   fs_->SetFailureObserver(observer);
   EXPECT_EQ(std::vector<FileStatus>(2, failure), told);
 }
+// A deletion cannot tell what a failed publication left on disk, so its error is
+// another one than that of the publication. Everybody hears the same one.
+TEST_F(RecordFileSystemTest, GivesOneReasonForClosingToEverybody) {
+  std::vector<FileStatus> told;
+  fs_->SetFailureObserver([&](FileStatus status) { told.push_back(status); });
+  fs_->SetFaultForTesting([](PublishFence fence, const base::FilePath&) {
+    return fence == PublishFence::kRootWritten ? FileStatus::kIo : FileStatus::kOk;
+  });
+  RecordDeletion deleted;
+  const auto status = fs_->DeleteRecord(record_.id, [] {}, &deleted);
+  EXPECT_EQ(FileStatus::kCommitUncertain, status);
+  EXPECT_EQ(std::vector<FileStatus>{status}, told);
+  EXPECT_EQ(status, fs_->failure());
+  EXPECT_EQ(status, fs_->Lock());
+}
 TEST_F(RecordFileSystemTest, ALockIsNoFailure) {
   bool told = false;
   fs_->SetFailureObserver([&](FileStatus) { told = true; });

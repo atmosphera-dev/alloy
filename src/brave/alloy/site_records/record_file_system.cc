@@ -378,10 +378,12 @@ struct RecordFileSystem::Impl {
     wrapping_key.Clear();
   }
 
-  // Every damage or I/O error that closes the files comes through here.
+  // Every damage or I/O error that closes the files comes through here. The first
+  // one is the reason, what fails afterwards only follows from it.
   void CloseWith(FileStatus status) {
-    failure = status;
     WipeKeys();
+    if (failure != FileStatus::kOk) return;
+    failure = status;
     if (failure_observer) std::exchange(failure_observer, nullptr)(status);
   }
 
@@ -868,7 +870,9 @@ struct RecordFileSystem::Impl {
     }
   }
 
-  FileStatus Commit(bool retiring_key = false) {
+  // |failed| is what the caller makes of a failed publication when it cannot tell what
+  // is on disk. It is also the reason that the files close with.
+  FileStatus Commit(bool retiring_key = false, std::optional<FileStatus> failed = std::nullopt) {
     const auto admitted = Admission();
     if (admitted != FileStatus::kOk) return admitted;
     auto status = CommitRoots(retiring_key);
@@ -876,6 +880,7 @@ struct RecordFileSystem::Impl {
       // Another program can use up the reserve. kNoSpace promises an open
       // profile, so a publication that failed for it reports an I/O error.
       if (status == FileStatus::kNoSpace) status = FileStatus::kIo;
+      if (failed) status = *failed;
       // Native callers may already have staged namespace/file roots. Never
       // let a later Close/Sync publish an operation whose publication failed.
       // Keep the real error (including pre-rename I/O), but revoke all access
@@ -1575,11 +1580,9 @@ FileStatus RecordFileSystem::ReplaceSettings(
   if (status == FileStatus::kOk) status = impl_->StageSettings(replacements);
   if (status != FileStatus::kOk) return impl_->Observe(status);
   if (replacements.empty()) return FileStatus::kOk;
-  status = impl_->Commit();
   // A failed publication must not leave a native client able to publish the
   // staged transaction later while believing that replacement was refused.
-  return status == FileStatus::kOk ? status
-      : impl_->Observe(FileStatus::kCommitUncertain);
+  return impl_->Commit(/*retiring_key=*/false, FileStatus::kCommitUncertain);
 }
 
 FileStatus RecordFileSystem::DeleteRecordWithSettings(
@@ -1632,7 +1635,7 @@ FileStatus RecordFileSystem::RetireRecordWithSettings(
     }
   }
   if (status == FileStatus::kOk) {
-    status = impl_->Commit(/*retiring_key=*/true);
+    status = impl_->Commit(/*retiring_key=*/true, FileStatus::kCommitUncertain);
   }
   // All in-flight operations were serialized before this transaction; blocked
   // operations recheck admission after this revoke, including detached files.

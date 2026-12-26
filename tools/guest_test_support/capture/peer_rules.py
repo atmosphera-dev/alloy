@@ -184,14 +184,14 @@ def assign_tone_slots(onsets, video_anchors):
     return assigned
 
 
-def fit_line(values):
+def fit_line(offsets):
     """The change along the best straight line, and what the line leaves unexplained."""
-    middle = (len(values) - 1) / 2
-    mean = statistics.fmean(values)
-    slope = (sum((i - middle) * (v - mean) for i, v in enumerate(values)) /
-             sum((i - middle) ** 2 for i in range(len(values))))
-    return (slope * (len(values) - 1),
-            sum((v - mean - slope * (i - middle)) ** 2 for i, v in enumerate(values)))
+    middle = statistics.fmean(slot for slot, _ in offsets)
+    mean = statistics.fmean(value for _, value in offsets)
+    slope = (sum((slot - middle) * (value - mean) for slot, value in offsets) /
+             sum((slot - middle) ** 2 for slot, _ in offsets))
+    return (slope * (offsets[-1][0] - offsets[0][0]),
+            sum((value - mean - slope * (slot - middle)) ** 2 for slot, value in offsets))
 
 
 def spread(values):
@@ -199,24 +199,34 @@ def spread(values):
     return sum((v - mean) ** 2 for v in values)
 
 
-def step_error(values):
-    """What one jump between two constant levels leaves unexplained, at its best place."""
-    return min(spread(values[:at]) + spread(values[at:]) for at in range(2, len(values) - 1))
+def fit_step(values):
+    """The best single jump between two constant levels: where the second level begins,
+    and what the jump leaves unexplained."""
+    def error(at):
+        return spread(values[:at]) + spread(values[at:])
+    at = min(range(2, len(values) - 1), key=error)
+    return at, error(at)
 
 
-def drift_change(values):
+def drift_change(offsets):
     """How far audio and video move apart over all pairs, and whether they do it gradually.
+    Each pair is its slot in the source and its offset. Slots can be missing.
 
     Good runs jump by about 10 ms from pair to pair, and WebRTC often corrects the sync
     once more by 15 to 20 ms, in one step. A drift is gradual instead. So when a line
     explains the pairs better than one step does, the change is what the line covers.
-    Otherwise it is the difference between the medians of the first and the last third.
+    Otherwise it is the distance between the two levels or between the medians of the
+    first and the last third, whichever is larger.
     """
-    change, line_error = fit_line(values)
-    if line_error <= step_error(values):
+    values = [value for _, value in offsets]
+    change, line_error = fit_line(offsets)
+    at, error = fit_step(values)
+    if line_error <= error:
         return change, True
     third = len(values) // 3
-    return statistics.median(values[-third:]) - statistics.median(values[:third]), False
+    changes = [statistics.median(last) - statistics.median(first) for first, last in (
+        (values[:at], values[at:]), (values[:third], values[-third:]))]
+    return max(changes, key=abs), False
 
 
 def cue_statistics(offsets):
@@ -224,7 +234,7 @@ def cue_statistics(offsets):
     width = min(10, max(1, len(offsets) // 4))
     first = statistics.median(v for _, v in offsets[:width])
     last = statistics.median(v for _, v in offsets[-width:])
-    change, gradual = drift_change([v for _, v in offsets])
+    change, gradual = drift_change(offsets)
     return {
         'pairs': len(offsets),
         'max_abs_offset_us': max(abs(v) for _, v in offsets),

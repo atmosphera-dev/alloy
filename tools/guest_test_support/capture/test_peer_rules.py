@@ -44,9 +44,6 @@ RECORDED = [
     # The first Release run of 0.2.1, refused by the rule of that time.
     [-14567, -8567, -17467, -11888, -5367, 233, 6833,
      13233, 3433, 10033, 233, 7312, 13133, 3733],
-    # Refused by it as well.
-    [-21717, -14717, 5883, -2917, 3683, -5396,
-     -138, 5062, -3017, 3583, -5817, 10383, 17083],
     [-14129, -23108, -17208, -10908, -20108, 1492,
      7892, -1329, 4292, -5108, 1592, 7992, -1208],
     [-8988, -3567, -14067, -5567, -16167, 5633, 12254,
@@ -64,6 +61,9 @@ RECORDED = [
     [-15804, -9504, -19104, -12804, -22204, -16325, -9404,
      -19904, -12704, -21504, -16404, -9304, -20204, -13025],
 ]
+# Its two levels are 22 ms apart, which is over the limit.
+RECORDED_STEP = [-21717, -14717, 5883, -2917, 3683, -5396,
+                 -138, 5062, -3017, 3583, -5817, 10383, 17083]
 
 
 class VideoOrderTests(unittest.TestCase):
@@ -150,7 +150,7 @@ class AvSyncTests(unittest.TestCase):
         # What is left of each run without its step, turned to every start.
         found = {0: [], 22_000: [], 30_000: []}
         for offsets in RECORDED:
-            at = min(range(2, len(offsets) - 1), key=lambda k: r.spread(offsets[:k]) + r.spread(offsets[k:]))
+            at, _ = r.fit_step(offsets)
             levels = [statistics.fmean(offsets[:at]), statistics.fmean(offsets[at:])]
             jumps = [v - levels[i >= at] for i, v in enumerate(offsets)]
             for turn in range(len(jumps)):
@@ -162,14 +162,29 @@ class AvSyncTests(unittest.TestCase):
                         results.append(measured > r.MAX_ABS_DRIFT_US)
         rates = {change: statistics.fmean(results) for change, results in found.items()}
         self.assertEqual(0, rates[0])
-        # The medians of three pairs at each end found 38 and 94 percent of these.
+        # The medians of three pairs at each end found 37 and 95 percent of these.
         self.assertGreater(rates[22_000], 0.6)
         self.assertGreater(rates[30_000], 0.98)
 
-    def test_a_step_over_the_limit_fails(self):
-        change, gradual = self.drift([-11_000] * 7 + [11_000] * 7)
-        self.assertFalse(gradual)
+    def test_a_step_is_measured_wherever_it_is(self):
+        for at in range(2, 13):
+            for size, over in ((19_900, False), (22_000, True)):
+                with self.subTest(at=at, size=size):
+                    change, gradual = self.drift([-size / 2] * at + [size / 2] * (14 - at))
+                    self.assertFalse(gradual)
+                    self.assertEqual(size, change)
+                    self.assertEqual(over, change > r.MAX_ABS_DRIFT_US)
+        change, _ = self.drift(RECORDED_STEP)
         self.assertGreater(change, r.MAX_ABS_DRIFT_US)
+
+    def test_drift_is_measured_in_source_time(self):
+        # Pairs without a video frame nearby are left out.
+        slots = [45, 46, 47, 57, 58, 59]
+        for change, over in ((19_900, False), (21_000, True)):
+            stats = r.cue_statistics([(m, change * (m - 52) / 14) for m in slots])
+            self.assertTrue(stats['gradual'])
+            self.assertAlmostEqual(change, stats['drift_change_us'], delta=1)
+            self.assertEqual(over, stats['drift_change_us'] > r.MAX_ABS_DRIFT_US)
 
     def test_reordered_video_or_tone_fails(self):
         self.assertFalse(r.judge_av(make_av_result(swap_video=True))[0])

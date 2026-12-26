@@ -318,7 +318,7 @@ browser process: the storage service never gets files or keys. The code is
 
 sessionStorage stays in memory in the storage service. It ends with its tab and is
 never restored after a restart. A page may also use localStorage for the first time
-while the profile closes, for example in a `pagehide` handler: its value is saved.
+while the profile begins to close: its value is saved.
 
 ### Native first-party working state
 
@@ -378,6 +378,14 @@ described in [site-record decay](site-record-decay.md).
 official Argon2id known-answer vector, wrong-password/locked behavior, encrypted
 metadata/names, private-state persistence, real key clearing, provider reentry
 and cancellation. The inherited file-layer crash/integrity tests still run.
+
+`tools/profile_probe.py --check site-data` compares every kind of site data of seven
+sites after quit, lock, kill, deletion and decay. `--check site-data-whole` lets a page,
+a second tab, a worker and a service worker of each site write all stores at once while
+the profile or a site ends. The server notes each finished write, and the next process
+must find it. This check also covers damage to every file of a store, a full disk,
+session-only and embedded sites, stores that stay in memory, and 300 sites, whose
+unlock and lock times it reports.
 
 `tools/profile_probe.py --check core` is the native API proof on the assigned
 build/test guest. It drives the generated C ABI and a C++ wrapper consumer

@@ -336,9 +336,11 @@ def main():
     """Run isolated SDK/store phases and retain deletion, decay and lock boundary receipts."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--check', choices=['encrypted', 'delete', 'keyring', 'site-data'], required=True)
+    parser.add_argument('--check', choices=['encrypted', 'delete', 'keyring', 'site-data', 'site-data-whole'],
+                        required=True)
     parser.add_argument('--sdk-case', choices=['guest'])
     parser.add_argument('--phase', choices=['write', 'live', 'all-live'], help='Focused browser phase and its required setup')
+    parser.add_argument('--group', action='append', help='Only these groups of site-data-whole')
     parser.add_argument('--inside', action='store_true')
     args = parser.parse_args()
     assert os.environ['TMPDIR'] == str(temp_path(W))
@@ -354,6 +356,8 @@ def main():
             command += ['--sdk-case', args.sdk_case]
         if args.phase:
             command += ['--phase', args.phase]
+        for group in args.group or ():
+            command += ['--group', group]
         return subprocess.run(['timeout', '--kill-after=30', '4500', *command], timeout=4540).returncode
     assert os.geteuid() == 1000
     interfaces = json.loads(subprocess.check_output(['ip', '-j', 'addr'], timeout=10))
@@ -384,6 +388,13 @@ def main():
         if args.check == 'site-data':
             check_site_data(out, evidence)
             save(evidence/'result.json', dict(pass_=True, config=out.name, site_data=True))
+            return 0
+        if args.check == 'site-data-whole':
+            from profile_site_data_whole import run
+            failed = run(out, evidence, profile_hashes, args.group)
+            assert not failed, f'{len(failed)} checks of whole sites failed, see site-data-whole-results.json'
+            save(evidence/'result.json', dict(pass_=True, config=out.name, site_data_whole=args.group or 'all'))
+            print('PASS encrypted-site-data-whole', flush=True)
             return 0
         if args.check == 'encrypted' and not args.phase:
             sdk_cases(out, evidence)

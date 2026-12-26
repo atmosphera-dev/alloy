@@ -1,0 +1,699 @@
+# SPDX-FileCopyrightText: 2026 Alex Indigo
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""All stores of a site together, while they are being written, through every way a profile or a site ends.
+
+profile_site_data.py checks each kind of data at rest. Here a page, a second tab, a
+worker and a service worker of every site go on writing while the profile is locked,
+quit or killed, or while sites are deleted or decay. Each writer counts up, waits for
+its own last write and tells the server about it. So the server knows what a page was
+promised, and the next process shows whether the promise was kept.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import ssl
+import subprocess
+import threading
+import time
+from urllib.parse import parse_qs, urlsplit
+
+import profile_site_data as site_data
+from profile_site_data import MARK, SiteHandler, compare, kept, plaintext_matches, run_phase, same, summarize
+
+# What each context can write. A worker has neither document.cookie nor localStorage.
+CONTEXTS = {'page': ('cookie', 'header', 'local', 'idb', 'bucket'), 'tab': ('cookie', 'header', 'local', 'idb', 'bucket'),
+            'worker': ('header', 'idb'), 'serviceworker': ('header', 'idb')}
+# A page that was told its commit is complete keeps it, whatever happens next. Cookies and
+# localStorage are saved a moment later, so a kill may cost the last of them.
+DURABLE = ('idb', 'bucket')
+# The writers open buckets of their own, so profile_site_data.py would find more than its one.
+AT_REST = tuple(kind for kind in site_data.KINDS if kind != 'bucket')
+MANY = 300
+# So many sites were written just before a lock.
+CHANGED_SITES = (8, 24, 64)
+DAMAGED_FILES = 30
+
+WRITERS = r'''
+// Runs in pages, workers and service workers. One key per writer in each store.
+const WHERE=typeof document==='undefined'?(typeof clients==='undefined'?'worker':'serviceworker'):'page';
+const writerKey=writer=>('sdmark_w_'+writer+'_'+location.protocol.slice(0,-1)).replaceAll('-','_');
+const connections=new Map();
+function openIn(factory,key,create){return new Promise((resolve,reject)=>{const request=factory.open(key,1);
+  request.onupgradeneeded=()=>{if(create)request.result.createObjectStore('sdmark_writes',{keyPath:'id'});else request.transaction.abort()};
+  request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error)})}
+// The page keeps its connection, so a store is open when the profile ends. Others open it each time.
+async function putIn(factory,key,value,keep){
+  const db=connections.get(key)??await openIn(factory,key,true);if(keep)connections.set(key,db);
+  await new Promise((resolve,reject)=>{const tx=db.transaction('sdmark_writes','readwrite');
+    tx.objectStore('sdmark_writes').put({id:1,text:value,blob:new Blob([value.repeat(100)])});
+    tx.oncomplete=resolve;tx.onerror=tx.onabort=()=>reject(tx.error??Error('aborted'))});
+  if(!keep)db.close()}
+async function getIn(factory,key){
+  if(!(await factory.databases()).some(db=>db.name===key))return null;
+  const db=await openIn(factory,key,false);
+  const found=await new Promise((resolve,reject)=>{const request=db.transaction('sdmark_writes').objectStore('sdmark_writes').get(1);
+    request.onsuccess=()=>resolve(request.result??null);request.onerror=()=>reject(request.error)});
+  const whole=!found||await found.blob.text()===found.text.repeat(100);db.close();
+  return whole?found?.text??null:'the blob belongs to another write'}
+const cookieIn=(text,key)=>text.split('; ').find(c=>c.startsWith(key+'='))?.slice(key.length+1)??null;
+const STORES={
+  cookie:{write:(key,value)=>{document.cookie=key+'='+value+'; Path=/; Max-Age=86400; SameSite=Lax'},
+    read:key=>cookieIn(document.cookie,key)},
+  header:{write:async(key,value)=>{await(await fetch('/writer-cookie?'+new URLSearchParams({key,value}))).text()},
+    read:async key=>cookieIn((await(await fetch('/echo',{cache:'no-store'})).json()).join('; '),key)},
+  local:{write:(key,value)=>localStorage.setItem(key,value),read:key=>localStorage.getItem(key)},
+  idb:{write:(key,value,keep)=>putIn(indexedDB,key,value,keep),read:key=>getIn(indexedDB,key)},
+  bucket:{write:async(key,value,keep)=>putIn((await navigator.storageBuckets.open(key)).indexedDB,key,value,keep),
+    read:async key=>(await navigator.storageBuckets.keys()).includes(key)?
+      getIn((await navigator.storageBuckets.open(key)).indexedDB,key):null}};
+const storeOf=writer=>STORES[writer.split('-')[1]];
+async function writeOn(writer,tag){
+  for(let n=1;;n++){let error='';
+    try{await storeOf(writer).write(writerKey(writer),'sdmark_'+tag+'_'+n,writer.startsWith('page'))}
+    catch(e){error=e.name+' '+e.message}
+    await tell({writer,tag,n,error});if(error)return}}
+// A request that fails is told as well, and tried again: nobody else's deletion may cost this site one.
+async function tell(news){for(const lost=[];;){
+  try{await(await fetch('/ack',{method:'POST',body:JSON.stringify({...news,lost})})).text();return}
+  catch(error){lost.push(error.message);if(lost.length>100)throw error;await new Promise(r=>setTimeout(r,20))}}}
+const startOwn=(writers,tag)=>Promise.all(writers.map(writer=>writeOn(writer,tag).catch(()=>{})));
+self.addEventListener('message',event=>{if(!event.data?.writers)return;
+  const done=startOwn(event.data.writers,event.data.tag);event.waitUntil?.(done)});
+// Every writer of this page, and those of its worker and service worker.
+async function startWriters(writers,tag){
+  const of=where=>writers.filter(writer=>writer.startsWith(where+'-'));
+  if(of('worker').length)new Worker('/writers.js').postMessage({writers:of('worker'),tag});
+  if(of('serviceworker').length){
+    const registration=await navigator.serviceWorker.register('/writers.js',{scope:'/writers/'});
+    const worker=registration.active??registration.waiting??registration.installing;
+    if(worker.state!=='activated')await new Promise(resolve=>worker.addEventListener('statechange',
+      ()=>worker.state==='activated'&&resolve()));
+    worker.postMessage({writers:of('serviceworker'),tag})}
+  startOwn([...of('page'),...of('tab')],tag);return true}
+async function writeOnce(writers,value){for(const writer of writers)await storeOf(writer).write(writerKey(writer),value);return true}
+async function readWriters(writers){const found={};
+  for(const writer of writers)found[writer]=await storeOf(writer).read(writerKey(writer));return found}
+// Stores that no profile keeps: Cache Storage, a service worker, a managed file and the HTTP cache.
+async function fillMemory(value){
+  await(await caches.open('sdmark_cache')).put('/cached',new Response(value));
+  await navigator.serviceWorker.register('/writers.js',{scope:'/memory/'});
+  const file=await(await(await navigator.storage.getDirectory()).getFileHandle('sdmark_file',{create:true})).createWritable();
+  await file.write(value);await file.close();return readMemory()}
+async function readMemory(){
+  const cached=await caches.match('/cached');let file=null;
+  try{file=await(await(await(await navigator.storage.getDirectory()).getFileHandle('sdmark_file')).getFile()).text()}
+  catch(error){if(error.name!=='NotFoundError')throw error}
+  return{cache:cached?await cached.text():null,file,
+    serviceworker:(await navigator.serviceWorker.getRegistrations()).some(r=>r.scope.endsWith('/memory/')),
+    // The server gives every request another answer, so an old one comes from the cache.
+    http:await(await fetch('/cacheable')).text()}}
+// A damaged store may answer with an error or end the page, but never with "nothing there".
+async function reportDamaged(){
+  const {writer,run}=Object.fromEntries(new URLSearchParams(location.search));let found;
+  try{found=await storeOf(writer).read(writerKey(writer))}catch(error){found='error '+error.name}
+  await(await fetch('/report',{method:'POST',body:JSON.stringify({run,found})})).text();
+  document.title='ALLOY_ENCRYPTED:1:finish'}
+// Runs an expression in a frame of another site inside this page.
+function inFrame(url,expression){return new Promise((resolve,reject)=>{const frame=document.createElement('iframe');
+  frame.src=url+'frame-tools';
+  addEventListener('message',function answer(event){if(event.source!==frame.contentWindow)return;
+    if(event.data==='ready'){frame.contentWindow.postMessage({expression},'*');return}
+    removeEventListener('message',answer);frame.remove();event.data.error?reject(Error(event.data.error)):resolve(event.data.found)});
+  document.body.append(frame)})}
+'''
+
+FRAME = b'''<!doctype html><script src="/helpers.js"></script><script src="/writers.js"></script><script>
+addEventListener('message',async event=>{if(!event.data?.expression)return;
+  try{parent.postMessage({found:await(0,eval)(event.data.expression)},'*')}catch(error){parent.postMessage({error:String(error)},'*')}});
+parent.postMessage('ready','*')</script>'''
+
+# Driver steps, see EXTRA_STEPS in profile_site_data.py.
+STEPS = r'''
+  each:(where,label,{expression,only})=>each(where??suffix,expression,only),
+  tabs:async()=>{await command('second-tabs');await open('?second-tab')},
+  start:async(tag,label,{where,writers})=>{await Promise.all(Object.entries(writers).map(([url,mine])=>
+    value(page(url,where??suffix),`startWriters(${JSON.stringify(mine)},${JSON.stringify(tag)})`)))},
+  // Every named writer finishes `more` further writes. The limit only ends a run that hangs.
+  progress:async(more,label,{server,writers})=>{
+    const acks=async()=>(await fetch(server+'acks')).json(),before=await acks();
+    for(let n=0;n<3000;n++){const now=await acks(),failed=writers.filter(key=>now[key]?.error);
+      if(failed.length)throw Error('a writer failed: '+failed.map(key=>key+' '+now[key].error).join('; '));
+      const waiting=writers.filter(key=>(now[key]?.n??0)<(before[key]?.n??0)+more);if(!waiting.length)return;
+      if(n===2999)throw Error('writers stand still: '+waiting.join(' '));await sleep(100)}},
+  records:async()=>{const before=(await events()).filter(e=>e.event==='records').length;await command('list-records');
+    return until(async()=>{const found=(await events()).filter(e=>e.event==='records');
+      return found.length>before?found.at(-1).records.map(r=>r.domain).sort():null},'record list')},
+  sleep:milliseconds=>sleep(milliseconds),
+  now:async()=>Date.now(),
+  fill:async(directory,label,{leave})=>{const {statfs,writeFile}=await import('node:fs/promises');const s=await statfs(directory);
+    await writeFile(directory+'/filler',Buffer.alloc(s.bavail*s.bsize-leave))},
+  empty:async directory=>{const {rm}=await import('node:fs/promises');await rm(directory+'/filler')},
+  visit:async(expression,label,{sites})=>{const queue=[...sites];
+    await Promise.all(urls.map(async url=>{const c=page(url);
+      for(let site;site=queue.shift();){await c.send('Page.navigate',{url:site});
+        await until(async()=>await value(c,`location.href===${JSON.stringify(site)}&&document.readyState==='complete'&&typeof writeOnce==='function'`),'document '+site);
+        await value(c,expression)}}))},
+'''
+
+
+class WriterHandler(SiteHandler):
+    """The sites of profile_site_data.py, and a memory of what each writer was promised."""
+    lock = threading.Lock()
+    acks, reports, lost = {}, {}, []
+    answers = 0
+
+    def reply(self, kind, body, cookie=None, cache='no-store'):
+        self.send_response(200)
+        if cookie:
+            self.send_header('Set-Cookie', cookie)
+        self.send_header('Content-Type', kind)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', cache)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        try:
+            self.answer()
+        except (ConnectionError, ssl.SSLError):
+            pass  # Pages end in the middle of their requests here.
+
+    def do_POST(self):
+        try:
+            self.listen()
+        except (ConnectionError, ssl.SSLError):
+            pass
+
+    def answer(self):
+        url = urlsplit(self.path)
+        if url.path == '/':
+            self.reply('text/html', b'<!doctype html><body><script src="/writers.js"></script><script src="/helpers.js"></script></body>')
+        elif url.path == '/damaged':
+            self.reply('text/html', b'<!doctype html><script src="/writers.js"></script><script>reportDamaged()</script>')
+        elif url.path == '/frame-tools':
+            self.reply('text/html', FRAME)
+        elif url.path == '/writers.js':
+            self.reply('text/javascript', WRITERS.encode())
+        elif url.path == '/acks':
+            with self.lock:
+                body = json.dumps(self.acks).encode()
+            self.reply('application/json', body)
+        elif url.path == '/cacheable':
+            with self.lock:
+                WriterHandler.answers += 1
+                body = f'{MARK}_answer_{self.answers}'
+            self.reply('text/plain', body.encode(), cache='max-age=86400')
+        elif url.path == '/writer-cookie':
+            query = parse_qs(url.query)
+            self.reply('text/plain', b'set', '{}={}; Path=/; Max-Age=86400; HttpOnly; SameSite=Lax'.format(
+                query['key'][0], query['value'][0]))
+        else:
+            super().do_GET()
+
+    def listen(self):
+        told = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        with self.lock:
+            if self.path == '/ack':
+                key = ack_key(self.headers['Host'], told['writer'], told['tag'])
+                self.acks[key] = dict(n=told['n']-bool(told['error']), error=told['error'])
+                if told['lost']:
+                    self.lost.append((key, *told['lost'][:3]))
+            else:
+                self.reports.setdefault(told['run'], []).append(told['found'])
+        self.reply('text/plain', b'ok')
+
+
+def ack_key(host, writer, tag):
+    return f'{host}|{writer}|{tag}'
+
+
+def writers(url, contexts=tuple(CONTEXTS)):
+    """The writers a page can start. Buckets and service workers need a secure context."""
+    parts = urlsplit(url)
+    secure = parts.scheme == 'https' or parts.hostname in ('localhost', '127.0.0.1')
+    return [f'{context}-{kind}' for context in contexts for kind in CONTEXTS[context]
+            if secure or context != 'serviceworker' and kind != 'bucket']
+
+
+def promised(found, acked, tag):
+    """The value is a write of this tag, and not older than the last one the page was told about.
+
+    The next write may have ended before its message, but never a second one."""
+    match = re.fullmatch(f'{MARK}_{tag}_([0-9]+)', found or '')
+    return bool(match) and acked <= int(match[1]) <= acked+1
+
+
+def possible(found, acked, tag, before):
+    """What may be left of a store that is saved a moment later: nothing newer than was written,
+    and nothing that is neither a write of this tag nor the value from before."""
+    match = re.fullmatch(f'{MARK}_{tag}_([0-9]+)', found or '')
+    return found == before or bool(match) and int(match[1]) <= acked+1
+
+
+def judge(row, case, urls, found, acks, tag, before=None, killed=False):
+    """One result per writer after the profile ended while `tag` was written. `before` holds the
+    values the process started with; it matters only after a kill."""
+    results = []
+    for url in urls:
+        for writer in writers(url):
+            acked = acks.get(ack_key(urlsplit(url).netloc, writer, tag), dict(n=0))['n']
+            value, kind = found[url][writer], writer.split('-')[1]
+            old = (before or {}).get(url, {}).get(writer)
+            ok = (possible(value, acked, tag, old) if killed and kind not in DURABLE else promised(value, acked, tag))
+            results.append(dict(row=row, case=case, url=url, kind=writer, ok=ok, expected=f'{tag} {acked}', found=value))
+    return results
+
+
+def gone(row, case, urls, found):
+    return [dict(row=row, case=case, url=url, kind=writer, ok=found[url][writer] is None, expected=None,
+                 found=found[url][writer]) for url in urls for writer in writers(url)]
+
+
+def site_of(url):
+    host = urlsplit(url).hostname
+    return 'epsilon.test' if host == 'shop.epsilon.test' else host
+
+
+def whole_or_gone(row, case, urls, found, acks, tag, before):
+    """A kill during a deletion leaves each site either untouched or without anything."""
+    results = []
+    for site in sorted({site_of(url) for url in urls}):
+        mine = [url for url in urls if site_of(url) == site]
+        kept_ = judge(row, case, mine, found, acks, tag, before, killed=True)
+        lost = gone(row, case, mine, found)
+        # Every durable writer was promised something, so one of them present means the site is there.
+        results += lost if all(result['ok'] for result in lost if result['kind'].split('-')[1] in DURABLE) else kept_
+    return results
+
+
+def damage(path, way):
+    """Change one stored file: one bit, half of it missing, or all of it."""
+    if way == 'removed':
+        path.unlink()
+        return
+    body = bytearray(path.read_bytes())
+    if way == 'cut':
+        body = body[:len(body)//2]
+    else:
+        body[len(body)//2] ^= 1
+    path.write_bytes(body)
+
+
+def outcome(found, value, unlocked):
+    """What damage led to, from the answers of the pages and whether the password still worked."""
+    if any(answer != value and not str(answer).startswith('error') for answer in found):
+        return 'empty'
+    if not unlocked:
+        return 'locked out'
+    return 'unharmed' if found and set(found) == {value} else 'error'
+
+
+def spread(items, count):
+    """At most `count` items, evenly from the whole list."""
+    return items if len(items) <= count else [items[i*len(items)//count] for i in range(count)]
+
+
+class Whole:
+    """The profiles, sites and results of one run."""
+
+    def __init__(self, out, evidence, profile_hashes):
+        self.out, self.root, self.hashes = out, evidence/'site-data-whole', profile_hashes
+        self.root.mkdir()
+        WriterHandler.acks.clear()
+        WriterHandler.reports.clear()
+        WriterHandler.lost.clear()
+        self.servers, urls, self.key = site_data.fixture(self.root, WriterHandler)
+        by = {(urlsplit(url).scheme, urlsplit(url).hostname):url for url in urls}
+        # The first one is deleted. It and its https page share one record.
+        self.urls = [by[key] for key in (('http', 'alpha.test'), ('https', 'beta.test'), ('https', 'alpha.test'),
+                                         ('https', 'gamma.co.uk'), ('https', 'shop.epsilon.test'), ('http', 'localhost'))]
+        self.first = [url for url in self.urls if site_of(url) == 'alpha.test']
+        self.others = [url for url in self.urls if url not in self.first]
+        self.server = f'http://127.0.0.1:{self.servers[0].server_port}/'
+        self.results, self.roots, self.profiles, self.reports = [], [], [], []
+
+    def profile(self, name):
+        self.profiles.append(self.root/name)
+        return self.profiles[-1]
+
+    def phase(self, name, mode, profile, steps, urls=None, **options):
+        # In a measured phase a lock that gave up on a store is a result, not the end of the run.
+        found, used = run_phase(self.out, self.root, name, 'data-measured' if mode == 'data-open' else mode, profile,
+                                urls or self.urls, self.key, steps, extra_steps=STEPS, **options)
+        self.roots += used
+        for ending in ('relock', 'locked'):
+            if mode == 'data-open' and (locked := self.event(name, ending)):
+                self.results.append(dict(row=2, case='every store closes before the lock gives up', url=name, kind=ending,
+                                         ok=locked['result'] == 0, expected=0, found=locked['result']))
+                self.reports.append(f"{name}: {ending} {locked['milliseconds']} ms, result {locked['result']}")
+        print('PHASE site-data-whole-'+name, flush=True)
+        return found
+
+    def acks(self):
+        with WriterHandler.lock:
+            return dict(WriterHandler.acks)
+
+    def boolean(self, row, case, kind, ok, found=None):
+        self.results.append(dict(row=row, case=case, url='', kind=kind, ok=bool(ok), expected=True, found=found))
+
+    def event(self, name, event):
+        """One native event of a finished phase."""
+        lines = (self.root/('data-'+name)/'stdio.log').read_text().splitlines()
+        return next((found for found in (json.loads(line[16:]) for line in lines if line.startswith('ENCRYPTED_EVENT '))
+                     if found['event'] == event), None)
+
+    def keys(self, tag, urls=None, contexts=tuple(CONTEXTS)):
+        return [ack_key(urlsplit(url).netloc, writer, tag) for url in urls or self.urls for writer in writers(url, contexts)]
+
+    def wait(self, tag, urls=None, contexts=tuple(CONTEXTS), more=3):
+        return ['progress', more, None, dict(server=self.server, writers=self.keys(tag, urls, contexts))]
+
+    def write(self, tag, urls=None):
+        """Start every writer of these sites and let each one finish a few writes."""
+        urls = urls or self.urls
+        return [['tabs'], ['start', tag, None, dict(writers={
+                    url:writers(url, ('page', 'worker', 'serviceworker')) for url in urls})],
+                ['start', tag, None, dict(where='?second-tab', writers={url:writers(url, ('tab',)) for url in urls})],
+                self.wait(tag, urls)]
+
+    @staticmethod
+    def values(row, case, found, expected):
+        """Every value of every page is `expected`, or its entry when that is a dict."""
+        wanted = lambda kind: expected[kind] if isinstance(expected, dict) else expected
+        return [dict(row=row, case=case, url=url, kind=kind, ok=value == wanted(kind), expected=wanted(kind), found=value)
+                for url, mine in found.items() for kind, value in mine.items()]
+
+    def look(self, label, where=None, urls=None):
+        """Everything the writers left, per page."""
+        return ['look', where, label, urls or self.urls]
+
+    def steps(self, *steps):
+        """Flattens step lists. A look becomes one evaluation per page, because pages have different writers."""
+        flat = []
+        for step in steps:
+            for one in step if step and isinstance(step[0], list) else [step]:
+                if one[0] == 'look':
+                    one = ['each', one[1], one[2], dict(only=one[3], expression='readWriters({}.filter('
+                        "writer=>isSecureContext||!/bucket|serviceworker/.test(writer)))".format(
+                            json.dumps(writers('https://any.test/'))))]
+                flat.append(one)
+        return flat
+
+    # The groups. Each has its own profile.
+
+    def writing(self):
+        """Quit, lock, kill, lock and unlock, deletion of one and of all sites, all under writers."""
+        profile, other = self.profile('writing'), self.profile('writing-other')
+        static, none = lambda tag, urls: kept(same(urls, tag)), lambda urls: {url:None for url in urls}
+        one = self.urls[0]
+        self.phase('quit', 'data-create', profile, self.steps(['open', ''], ['open', '?other-profile', 'one'],
+            ['seed', 'whole', 'seeded'], self.write('quit'),
+            ['start', 'other', None, dict(where='?other-profile', writers={one:writers(one, ('page',))})],
+            self.wait('other', [one], ('page',)), ['command', 'quit', 'quit']), other=other)
+        got = self.phase('lock', 'data-open', profile, self.steps(['open', ''], ['open', '?other-profile', 'one'],
+            ['read', '', 'static'], self.look('left'), self.look('other', '?other-profile', [one]), self.write('lock'),
+            ['command', 'finish', 'locked']), other=other)
+        acks = self.acks()
+        self.results += compare(1, 'data at rest beside writers', static('whole', self.urls), got['static'], AT_REST)
+        self.results += judge(1, 'quit while everything writes', self.urls, got['left'], acks, 'quit')
+        theirs = {writer:value for writer, value in got['other'][one].items() if writer.startswith('page')}
+        self.results += [dict(row=7, case='second profile keeps its own writes', url=one, kind=writer,
+            ok=promised(value, acks[ack_key(urlsplit(one).netloc, writer, 'other')]['n'], 'other'), expected='other', found=value)
+            for writer, value in theirs.items()]
+        got = self.phase('kill', 'data-open', profile, self.steps(['open', ''], self.look('left'), self.write('kill')), kill=True)
+        self.results += judge(1, 'lock while everything writes', self.urls, got['left'], self.acks(), 'lock')
+        before = got['left']
+        got = self.phase('relock', 'data-open', profile, self.steps(['open', ''], self.look('left'), self.write('relock'),
+            ['relock'], self.look('relocked'), self.write('delete'), ['now', '', 'asked'], ['command', 'delete', 'deleted'], ['now', '', 'deleted'],
+            self.wait('delete', self.others), ['records', '', 'records'], ['command', 'finish', 'locked']))
+        self.reports.append(f"relock: one site deleted after {got['deleted']-got['asked']} ms, all others writing")
+        self.results += judge(3, 'kill while everything writes', self.urls, got['left'], self.acks(), 'kill', before, killed=True)
+        self.results += judge(2, 'lock and unlock while everything writes', self.urls, got['relocked'], self.acks(), 'relock')
+        self.boolean(6, 'the deleted site is not listed', 'records', got['records'] ==
+                     sorted({site_of(url) for url in self.others}), got['records'])
+        before, tag = None, 'delete'
+        for pause in (0, 40, 200):
+            # The kill comes at another point of the deletion each time.
+            name = f'delete-kill-{pause}'
+            got = self.phase(name, 'data-open', profile, self.steps(['open', ''], ['read', '', 'static'], self.look('left'),
+                self.write(name), ['command', 'delete'], ['sleep', pause]), kill=True)
+            if before is None:
+                self.results += compare(6, 'other sites keep their data', static('whole', self.others), got['static'], AT_REST)
+                self.results += compare(6, 'deleted while it writes', none(self.first), got['static'])
+                self.results += gone(6, 'deleted while it writes', self.first, got['left'])
+                self.results += judge(6, 'other sites write on during a deletion', self.others, got['left'], self.acks(), tag)
+            else:
+                self.results += whole_or_gone(6, 'kill during the deletion of one site', self.first, got['left'], self.acks(), tag, before)
+                self.results += judge(6, 'other sites after a kill during a deletion', self.others, got['left'], self.acks(),
+                                      tag, before, killed=True)
+            before, tag = got['left'], name
+        got = self.phase('delete-all', 'data-open', profile, self.steps(['open', ''], self.look('left'), ['seed', 'all', 'seeded'],
+            self.write('all'), ['command', 'delete-all', 'locked']))
+        self.results += whole_or_gone(6, 'kill during the deletion of one site', self.first, got['left'], self.acks(), tag, before)
+        got = self.phase('lock-kill', 'data-open', profile, self.steps(['open', ''], ['read', '', 'static'], self.look('left'),
+            self.write('lockkill'), ['command', 'finish'], ['sleep', 20]), kill=True)
+        self.results += compare(6, 'all sites deleted while they write', none(self.urls), got['static'])
+        self.results += gone(6, 'all sites deleted while they write', self.urls, got['left'])
+        before = got['left']
+        got = self.phase('delete-all-kill', 'data-open', profile, self.steps(['open', ''], self.look('left'),
+            self.write('allkill'), ['command', 'delete-all'], ['sleep', 60]), kill=True)
+        self.results += judge(3, 'kill during a lock', self.urls, got['left'], self.acks(), 'lockkill', before, killed=True)
+        before = got['left']
+        got = self.phase('after-delete-all-kill', 'data-open', profile, self.steps(['open', ''], self.look('left'),
+            ['command', 'finish', 'locked']))
+        self.results += whole_or_gone(6, 'kill during the deletion of all sites', self.urls, got['left'], self.acks(), 'allkill', before)
+
+    def decay(self):
+        """Sites decay below their open pages, and while no browser runs."""
+        none = {url:None for url in self.urls}
+        for name, end, options in (('live', [['command', 'decay', 'locked']], {}),
+                                   ('asleep', [['command', 'decay-policy', 'decay-policy']], dict(kill=True))):
+            profile = self.profile('decay-'+name)
+            self.phase('decay-'+name, 'data-create', profile, self.steps(['open', ''], ['seed', 'decay', 'seeded'],
+                self.write('decay'+name), end), **options)
+            time.sleep(3)  # The policy counts real time: two seconds after the last visit.
+            got = self.phase('after-decay-'+name, 'data-open', profile, self.steps(['open', ''], ['read', '', 'static'],
+                self.look('left'), ['command', 'finish', 'locked']))
+            self.results += compare(6, 'decayed '+name, none, got['static'])
+            self.results += gone(6, 'decayed '+name, self.urls, got['left'])
+
+    def session(self):
+        """A site whose data the user keeps for the session only, also when it had saved some before."""
+        profile, second = self.profile('session'), [self.urls[1]]
+        rest = [url for url in self.urls if url not in second]
+        self.phase('session', 'data-create', profile, self.steps(['open', ''], ['seed', 'session', 'seeded'], self.write('before'),
+            ['command', 'quit', 'quit']))
+        got = self.phase('session-set', 'data-open', profile, self.steps(['open', ''], self.look('left'), self.write('set'),
+            ['command', 'session-only', 'session-only'], self.wait('set'), ['command', 'quit', 'quit']))
+        self.results += judge(1, 'control: saved before the setting', second, got['left'], self.acks(), 'before')
+        # Such a site gets temporary cookies and localStorage, and its new pages may not use IndexedDB.
+        light = [writer for writer in writers(second[0], ('page',)) if writer.split('-')[1] in ('cookie', 'header', 'local')]
+        seen = lambda label: ['each', None, label, dict(only=second, expression=f'readWriters({json.dumps(light)})')]
+        got = self.phase('session-kill', 'data-open', profile, self.steps(['open', ''], self.look('left', urls=rest),
+            seen('old'), ['each', None, 'set', dict(only=second, expression=f"writeOnce({json.dumps(light)},'{MARK}_visit')")],
+            seen('live'), self.write('kill-session', urls=rest)), kill=True)
+        self.results += self.values(1, 'session-only site after a quit', got['old'], None)
+        self.results += self.values(0, 'control: a session-only site works', got['live'], MARK+'_visit')
+        self.results += judge(1, 'other sites beside a session-only one', rest, got['left'], self.acks(), 'set')
+        before = got['left']
+        got = self.phase('session-off', 'data-open', profile, self.steps(['open', ''], self.look('left', urls=rest), seen('old'),
+            ['command', 'session-only-off', 'session-only-off'], ['command', 'quit', 'quit']))
+        self.results += self.values(3, 'session-only site after a kill', got['old'], None)
+        self.results += judge(3, 'other sites after a kill beside a session-only one', rest, got['left'], self.acks(),
+                              'kill-session', before, killed=True)
+        # An ordinary site again: now every store can be asked whether something had stayed.
+        got = self.phase('session-after', 'data-open', profile, self.steps(['open', ''], ['read', '', 'static'], self.look('left'),
+            ['command', 'finish', 'locked']))
+        self.results += compare(1, 'nothing comes back once the setting is off', {second[0]:None}, got['static'])
+        self.results += gone(1, 'nothing comes back once the setting is off', second, got['left'])
+
+    def embedded(self):
+        """A site with data of its own is also embedded in another one, first unlisted, then listed."""
+        profile, kinds = self.profile('embedded'), ('local', 'idb', 'blob')
+        outer, inner = self.urls[2], self.urls[1]
+        frame = lambda expression: dict(only=[outer], expression=f'inFrame({json.dumps(inner)},{json.dumps(expression)})')
+        got = self.phase('embedded', 'data-create', profile, self.steps(['open', ''], ['seed', 'own', 'seeded'],
+            ['each', '', 'frame', frame('read()')], ['each', '', 'seeded-frame', frame("seed('framed').then(read)")],
+            ['read', '', 'live'], ['command', 'quit', 'quit']))
+        self.results += compare(8, 'an embedded site does not see its record', {outer:None}, got['frame'], kinds)
+        self.results += compare(0, 'control: an embedded site has data', {outer:same([inner], 'framed')[inner]}, got['seeded-frame'], kinds)
+        self.results += compare(8, 'a frame leaves the record alone', same(self.urls, 'own'), got['live'])
+        # urls[0] and urls[2] are one site, so its list covers both.
+        got = self.phase('embedded-listed', 'data-open', profile, self.steps(['open', ''], ['read', '', 'static'],
+            ['each', '', 'frame', frame('read()')], ['command', 'list-embed', 'embed-listed'],
+            ['each', '', 'listed', frame('read()')], ['each', '', 'seeded-frame', frame("seed('listed').then(read)")],
+            ['command', 'quit', 'quit']))
+        self.results += compare(8, 'a frame is not saved into the record', kept(same(self.urls, 'own')), got['static'])
+        self.results += compare(8, 'an embedded site is not saved', {outer:None}, got['frame'], kinds)
+        self.results += compare(8, 'a listed embedded site uses its record', {outer:same([inner], 'own')[inner]}, got['listed'], kinds)
+        got = self.phase('embedded-after', 'data-open', profile, self.steps(['open', ''], ['read', '', 'static'],
+            ['command', 'finish', 'locked']))
+        self.results += compare(8, 'what a listed frame wrote is saved', {inner:same([inner], 'listed')[inner]}, got['static'], kinds)
+        rest = [url for url in self.urls if url != inner]
+        self.results += compare(8, 'other sites after a listed frame', kept(same(rest, 'own')), got['static'])
+
+    def memory(self):
+        """What the docs say stays in memory is gone after a lock and after a quit."""
+        profile, one, value = self.profile('memory'), dict(only=[self.urls[1]]), MARK+'_memory'
+        read, fill = dict(one, expression='readMemory()'), dict(one, expression=f"fillMemory('{value}')")
+        got = self.phase('memory', 'data-create', profile, self.steps(['open', ''], ['each', '', 'filled', fill], ['each', '', 'live', read],
+            ['relock'], ['each', '?relocked', 'relocked', read], ['each', '?relocked', 'again', fill], ['command', 'quit', 'quit']))
+        got |= self.phase('memory-after', 'data-open', profile, self.steps(['open', ''], ['each', '', 'restarted', read],
+            ['command', 'finish', 'locked']))
+        seen = {name:got[name][self.urls[1]] for name in ('filled', 'live', 'relocked', 'again', 'restarted')}
+        wanted = dict(cache=value, file=value, serviceworker=True, http=seen['filled']['http'])
+        self.results += self.values(0, 'control: memory stores work', {self.urls[1]:seen['live']}, wanted)
+        for name, old in (('relocked', 'live'), ('restarted', 'again')):
+            for kind, empty in (('cache', None), ('file', None), ('serviceworker', False)):
+                self.boolean(1, f'memory store is empty: {name}', kind, seen[name][kind] == empty, seen[name][kind])
+            self.boolean(1, f'memory store is empty: {name}', 'http', seen[name]['http'] != seen[old]['http'], seen[name]['http'])
+
+    def last_moment(self):
+        """A page whose first use of localStorage is the last thing it does."""
+        profile = self.profile('last-moment')
+        for number, end in enumerate((('quit', 'quit'), ('finish', 'locked'))):
+            self.phase(f'leaving-{number}', 'data-open' if number else 'data-create', profile, self.steps(['open', ''],
+                ['set-and-end', *end]))
+            got = self.phase(f'left-{number}', 'data-open', profile, self.steps(['open', ''], ['read', '', 'last'],
+                ['seed', 'between', 'seeded'], ['command', 'finish', 'locked']))
+            self.results += compare(1, 'first localStorage use at '+('lock' if number else 'quit'),
+                                    site_data.last(same(self.urls, 'any')), got['last'], ('local',))
+
+    def damaged(self):
+        """Damage in a file of one store ends in an error, never in an empty store."""
+        page = self.urls[2]
+        for writer in ('page-cookie', 'page-local', 'page-idb', 'page-bucket'):
+            name = writer.split('-')[1]
+            original, value = self.profile('damaged-'+name), f'{MARK}_intact'
+            self.phase(f'damage-{name}-empty', 'data-create', original, self.steps(['open', ''], ['command', 'quit', 'quit']),
+                       urls=[page, self.urls[1]])
+            old = self.hashes(original)
+            self.phase(f'damage-{name}-fill', 'data-open', original, self.steps(['open', ''], ['each', '', 'written', dict(
+                only=[page], expression=f'writeOnce({json.dumps([writer])},{json.dumps(value)})')], ['command', 'quit', 'quit']),
+                urls=[page, self.urls[1]])
+            files = [file for file, digest in self.hashes(original).items() if old.get(file) != digest]
+            # On a copy, because every run replaces some files.
+            intact = shutil.copytree(original, self.root/('intact-copy-'+name))
+            answer = self.damaged_run('intact-'+name, intact, page, writer)
+            self.results.append(dict(row=10, case='control: the store before the damage', url=page, kind=name,
+                                     ok=bool(answer) and set(answer) == {value}, expected=value, found=answer))
+            outcomes = {}
+            for number, file in enumerate(spread(files, DAMAGED_FILES)):
+                way, run = ('changed', 'cut', 'removed')[number % 3], f'damaged-{name}-{number}'
+                copy = self.root/run
+                shutil.copytree(original, copy)
+                damage(copy/file, way)
+                broken = (copy/file).read_bytes() if (copy/file).exists() else None
+                found = self.damaged_run(run, copy, page, writer)
+                end = outcome(found, value, self.event(run, 'unlocked'))
+                outcomes[end] = outcomes.get(end, 0)+1
+                self.results.append(dict(row=10, case='a file is '+way, url=file, kind=name, ok=end != 'empty', expected=value, found=found))
+                if end not in ('unharmed', 'empty'):
+                    # Nobody repaired the file by starting it afresh, so putting it back restores the site.
+                    now = (copy/file).read_bytes() if (copy/file).exists() else None
+                    self.results.append(dict(row=10, case='a damaged file is left alone', url=file, kind=name, ok=now == broken,
+                                             expected=True, found=now == broken))
+                    if outcomes[end] <= 2:
+                        (copy/file).parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(original/file, copy/file)
+                        found = self.damaged_run(run+'-restored', copy, page, writer)
+                        self.results.append(dict(row=10, case='nothing is lost once the file is back', url=file, kind=name,
+                                                 ok=bool(found) and set(found) == {value}, expected=value, found=found))
+                shutil.rmtree(copy)
+            self.reports.append(f'damage {name}: {len(files)} files, {outcomes}')
+            self.boolean(10, 'control: damage behind the password is noticed', name, outcomes.get('error'), outcomes)
+
+    def damaged_run(self, run, profile, page, writer):
+        """What a page reads from a damaged profile; nothing when the profile closes first."""
+        address = f'{page}damaged?writer={writer}&run={run}'
+        self.phase(run, 'data-damaged', profile, None, urls=[address, address])
+        with WriterHandler.lock:
+            return list(WriterHandler.reports.get(run, ()))
+
+    def full(self):
+        """A full disk refuses new data, keeps old data, and does not close the profile."""
+        disk = self.root/'small-disk'
+        disk.mkdir()
+        subprocess.run(['sudo', '-n', 'mount', '-t', 'tmpfs', '-o', f'size=160m,mode=0700,uid={os.getuid()},gid={os.getgid()}',
+                        'alloy-small-disk', str(disk)], check=True, timeout=30)
+        try:
+            profile = disk/'profile'
+            self.phase('full-before', 'data-create', profile, self.steps(['open', ''], ['seed', 'early', 'seeded'], ['command', 'quit', 'quit']))
+            got = self.phase('full', 'data-open', profile, self.steps(['open', ''], ['read', '', 'before'],
+                ['fill', str(disk), None, dict(leave=20 << 20)],
+                ['each', '', 'refused', dict(expression="putRecord('sdmark_refused','relaxed').then(()=>'no error',error=>error.name)")],
+                ['read', '', 'full'], ['command', 'delete', 'deleted'], ['empty', str(disk)],
+                ['each', '', 'later', dict(only=self.others, expression="seed('later')")], ['command', 'finish', 'locked']))
+            self.results += compare(9, 'before the disk is full', kept(same(self.urls, 'early')), got['before'])
+            for url, answer in got['refused'].items():
+                self.results.append(dict(row=9, case='a write on a full disk is refused', url=url, kind='idb',
+                                         ok=answer != 'no error', expected='an error', found=answer))
+            self.results += compare(9, 'old data on a full disk', kept(same(self.urls, 'early')), got['full'])
+            got = self.phase('full-after', 'data-open', profile, self.steps(['open', ''], ['read', '', 'after'], ['command', 'finish', 'locked']))
+            self.results += compare(9, 'a site deleted on a full disk', {url:None for url in self.first}, got['after'])
+            self.results += compare(9, 'new data once there is room', kept(same(self.others, 'later')), got['after'])
+            self.scan(profile)
+        finally:
+            subprocess.run(['sudo', '-n', 'umount', str(disk)], check=True, timeout=30)
+
+    def many(self):
+        """Unlock and close times with many sites. They are reported and not judged."""
+        profile, port = self.profile('many'), urlsplit(self.urls[1]).port
+        sites = [f'https://many{number:03d}.test:{port}/' for number in range(MANY)]
+        mine = writers(sites[0], ('page',))
+        write = lambda value: f'writeOnce({json.dumps(mine)},{json.dumps(value)})'
+        options = dict(urls=sites[:8], hosts=('many*.test',))
+        self.phase('many-create', 'data-create', profile, self.steps(['open', ''], ['visit', write(MARK+'_many'), None, dict(sites=sites)],
+            ['command', 'quit', 'quit']), **options)
+        got = self.phase('many-idle', 'data-measured', profile, self.steps(['open', ''], ['records', '', 'records'],
+            ['each', '', 'first', dict(expression=f'readWriters({json.dumps(mine)})')], ['command', 'finish', 'locked']), **options)
+        self.boolean(1, f'{MANY} sites are listed', 'records', len(got['records']) == MANY, len(got['records']))
+        for url, found in got['first'].items():
+            self.results += self.values(1, f'one of {MANY} sites', {url:found}, MARK+'_many')
+        for changed in CHANGED_SITES:
+            self.phase(f'many-changed-{changed}', 'data-measured', profile, self.steps(['open', ''],
+                ['visit', write(f'{MARK}_changed_{changed}'), None, dict(sites=sites[-changed:])], ['command', 'finish', 'locked']), **options)
+        for name in ('many-idle', *(f'many-changed-{changed}' for changed in CHANGED_SITES)):
+            unlocked, locked = (self.event(name, event) for event in ('unlocked', 'locked'))
+            self.reports.append('{}: unlock {} ms, lock {} ms{}'.format(name, unlocked['milliseconds'], locked['milliseconds'],
+                ' and it gave up, result '+str(locked['result']) if locked['result'] else ''))
+        self.reports.append('many: {} files, {} KiB'.format(*[sum(values) for values in zip(*(
+            (1, file.stat().st_size >> 10) for file in profile.rglob('*') if file.is_file()))]))
+
+    def scan(self, *roots):
+        words = [MARK, 'many0', 'epsilon.test', *(host for host in site_data.HOSTS if host not in ('localhost', '127.0.0.1'))]
+        for root in roots:
+            matches = plaintext_matches(root, words)
+            self.boolean(5, 'no plaintext', 'files', not matches, matches[:20])
+
+
+GROUPS = {'writing': Whole.writing, 'decay': Whole.decay, 'session': Whole.session, 'embedded': Whole.embedded,
+          'memory': Whole.memory, 'last-moment': Whole.last_moment, 'damaged': Whole.damaged, 'full': Whole.full, 'many': Whole.many}
+
+
+def run(out, evidence, profile_hashes, groups=None):
+    """Run the groups and return the failed results. One that cannot finish does not hide the others."""
+    whole = Whole(out, evidence, profile_hashes)
+    try:
+        for name in groups or GROUPS:
+            try:
+                GROUPS[name](whole)
+            except (AssertionError, subprocess.SubprocessError) as error:
+                whole.boolean(0, 'group '+name+' finishes', 'run', False, str(error)[-2000:])
+                print('FAIL site-data-whole group '+name+': '+str(error)[-600:], flush=True)
+        whole.scan(*whole.profiles, *whole.roots)
+        whole.boolean(6, 'no request of a page is lost', 'network', not WriterHandler.lost, WriterHandler.lost[:20])
+    finally:
+        for server in whole.servers:
+            server.shutdown()
+            server.server_close()
+        (evidence/'site-data-whole-results.json').write_text(json.dumps(dict(results=whole.results, reports=whole.reports,
+                                                                             acks=whole.acks()), indent=1)+'\n')
+        for line in summarize(whole.results):
+            print('{} site-data-whole row {row} {case}: {kind} {passed}/{total}'.format(
+                'PASS' if line['passed'] == line['total'] else 'FAIL', **line), flush=True)
+        for line in whole.reports:
+            print('REPORT '+line, flush=True)
+    return [result for result in whole.results if not result['ok']]

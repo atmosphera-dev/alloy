@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -38,6 +39,9 @@ enum class FileStatus {
   kCommitUncertain,
   // An asynchronous settings request lost its original admission before reply.
   kCancelled,
+  // The disk is too full for this write. It was refused before it changed
+  // anything: the profile stays open, and reading and deleting still work.
+  kNoSpace,
 };
 
 // Expected lifecycle/admission refusals are not storage failures. Keep their
@@ -86,6 +90,21 @@ FileStatus UnwrapKey(const SecretKey& wrapping_key,
                      base::span<const uint8_t> envelope,
                      base::span<const uint8_t> binding,
                      SecretKey* key);
+
+// What the disk still takes from this user. Unset when it does not say.
+struct DiskSpace {
+  std::optional<uint64_t> bytes;
+  std::optional<uint64_t> files;
+};
+
+// Whether a store may write |write_bytes| more while |staged_bytes| of sealed
+// objects still wait. A reserve stays free for what must work on a full disk:
+// publishing accepted work, settings, and deleting a site to make room. Zero
+// bytes asks for a name only. That may use half of the reserve, because SQLite
+// creates an empty log just to read a database.
+bool HasRoomToWrite(const DiskSpace& space,
+                    uint64_t staged_bytes,
+                    uint64_t write_bytes);
 
 struct ObjectRef {
   ObjectId id{};
@@ -179,6 +198,7 @@ class ObjectDirectory {
   // Lock, revocation and deletion: forget all unpublished work.
   void DropStaged();
   size_t staged_bytes() const { return staged_bytes_; }
+  DiskSpace FreeSpace() const;
   void SetStagingLimitForTesting(size_t bytes) { staging_limit_ = bytes; }
 
   // The bootstrap contains ONLY public key-source parameters and the wrapped

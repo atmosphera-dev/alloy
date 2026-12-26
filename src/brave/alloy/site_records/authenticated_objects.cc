@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -78,6 +79,12 @@ SecretKey ExtentKey(const SecretKey& key,
   std::vector<uint8_t> info(kExtentInfo.begin(), kExtentInfo.end());
   Append32(&info, static_cast<uint32_t>(type));
   return DeriveKey(key, id, info);
+}
+
+// Call right after a failed system call.
+FileStatus WriteError() {
+  return errno == ENOSPC || errno == EDQUOT ? FileStatus::kNoSpace
+                                            : FileStatus::kIo;
 }
 
 FileStatus OpenDirectory(const base::FilePath& path,
@@ -176,6 +183,22 @@ void SecretKey::Clear() {
 }
 void Cleanse(base::span<uint8_t> bytes) {
   OPENSSL_cleanse(bytes.data(), bytes.size());
+}
+bool HasRoomToWrite(const DiskSpace& space,
+                    uint64_t staged_bytes,
+                    uint64_t write_bytes) {
+  // An object is 16 bytes longer than a page, so it takes two 4 KiB blocks. A
+  // page of content needs itself and two map pages; both ends of a write can
+  // be partial. The rest covers the search paths up to the root.
+  constexpr uint64_t kObjectCost = 2 * kRecordChunkSize;
+  constexpr uint64_t kPathObjects = 64;
+  constexpr uint64_t kReserve = 32 * 1024 * 1024 / kObjectCost;
+  const uint64_t reserve = write_bytes ? kReserve : kReserve / 2;
+  const uint64_t objects = reserve + staged_bytes / kCipherSize +
+                           3 * (write_bytes / kRecordChunkSize + 2) +
+                           kPathObjects;
+  return (!space.bytes || *space.bytes >= objects * kObjectCost) &&
+         (!space.files || *space.files >= objects);
 }
 FileStatus RandomId(ObjectId* id) {
   // BoringSSL's OS RNG aborts on entropy failure, rather than using a weak
@@ -411,12 +434,12 @@ FileStatus ObjectDirectory::WriteBatch(base::span<const ObjectId> ids) {
           directory_.GetPlatformFile(), name.c_str(),
           O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)));
       if (!file.IsValid()) {
-        return FileStatus::kIo;
+        return WriteError();
       }
       files.emplace_back(id, std::move(file));
       auto& written = files.back().second;
       if (!written.WriteAndCheck(0, staged_.at(id).ciphertext)) {
-        return FileStatus::kIo;
+        return WriteError();
       }
       const auto result =
           Fault(PublishFence::kObjectWritten, path_.AppendASCII(name));
@@ -433,7 +456,7 @@ FileStatus ObjectDirectory::WriteBatch(base::span<const ObjectId> ids) {
     }
     for (auto& [id, file] : files) {
       if (!file.Flush()) {
-        return FileStatus::kIo;
+        return WriteError();
       }
       result = Fault(PublishFence::kObjectSynced,
                      path_.AppendASCII(ObjectName(id)));
@@ -485,6 +508,22 @@ FileStatus ObjectDirectory::UnlinkObsolete() {
   }
   obsolete_.clear();
   return Fault(PublishFence::kObsoleteDirectorySynced, path_);
+}
+
+DiskSpace ObjectDirectory::FreeSpace() const {
+  struct statvfs st;
+  DiskSpace space;
+  if (HANDLE_EINTR(fstatvfs(directory_.GetPlatformFile(), &st)) != 0) {
+    return space;
+  }
+  // Some filesystems report no totals; zero free means nothing on those.
+  if (st.f_blocks) {
+    space.bytes = static_cast<uint64_t>(st.f_bavail) * st.f_frsize;
+  }
+  if (st.f_files) {
+    space.files = st.f_favail;
+  }
+  return space;
 }
 
 void ObjectDirectory::DropStaged() {

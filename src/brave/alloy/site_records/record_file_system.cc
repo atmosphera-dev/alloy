@@ -329,6 +329,7 @@ struct RecordFileSystem::Impl {
   std::atomic<bool> locking{false};
   FileFault fault;
   std::optional<size_t> staging_limit;
+  std::function<DiskSpace()> free_space;
 
   FileStatus Admission() const {
     return !open ? FileStatus::kDenied : failure;
@@ -751,6 +752,23 @@ struct RecordFileSystem::Impl {
     }
   }
 
+  // Asked before a store adds data, so that a full disk is an answer to the
+  // store and not a failed publication, which has to close the profile. The
+  // settings owner is not asked: it lives on the reserve, like deletion.
+  FileStatus CheckRoom(const Record& record, StorePurpose purpose,
+                       uint64_t bytes) const {
+    if (record.profile_private || purpose == StorePurpose::kSiteSettings) {
+      return FileStatus::kOk;
+    }
+    uint64_t staged = catalogue_objects->staged_bytes();
+    for (const auto& [id, other] : records) {
+      staged += other->objects->staged_bytes();
+    }
+    return HasRoomToWrite(free_space ? free_space() : root->FreeSpace(), staged,
+                          bytes)
+               ? FileStatus::kOk : FileStatus::kNoSpace;
+  }
+
   FileStatus FlushAppend(Record& record, RecordFileState& file) {
     if (file.pending_append.empty()) return FileStatus::kOk;
     const auto status = file.contents->Write(file.contents->root().length,
@@ -786,8 +804,11 @@ struct RecordFileSystem::Impl {
   FileStatus Commit(bool retiring_key = false) {
     const auto admitted = Admission();
     if (admitted != FileStatus::kOk) return admitted;
-    const auto status = CommitRoots(retiring_key);
+    auto status = CommitRoots(retiring_key);
     if (status != FileStatus::kOk) {
+      // Another program can use up the reserve. kNoSpace promises an open
+      // profile, so a publication that failed for it reports an I/O error.
+      if (status == FileStatus::kNoSpace) status = FileStatus::kIo;
       // Native callers may already have staged namespace/file roots. Never
       // let a later Close/Sync publish an operation whose publication failed.
       // Keep the real error (including pre-rename I/O), but revoke all access
@@ -997,6 +1018,10 @@ struct RecordFileSystem::Impl {
     }
     if (!create && status != FileStatus::kOk) {
       return status;
+    }
+    if (create) {
+      status = CheckRoom(*record, purpose, 0);
+      if (status != FileStatus::kOk) return status;
     }
     if (!create && (mode == RecordOpen::kCreate || existing.directory)) {
       return existing.directory ? FileStatus::kIsDirectory : FileStatus::kExists;
@@ -1643,6 +1668,10 @@ FileStatus RecordFileSystem::CreateDirectory(const RecordCapability& cap,
       if (!recursive && i + 1 != parts.size()) {
         return status;
       }
+      status = impl_->CheckRoom(*record, purpose, 0);
+      if (status != FileStatus::kOk) {
+        return status;
+      }
       entry.purpose = tag;
       entry.parent = parent;
       entry.name = base::span(parts)[i];
@@ -1827,6 +1856,11 @@ void RecordFileSystem::SetFaultForTesting(FileFault fault) {
   }
 }
 
+void RecordFileSystem::SetFreeSpaceForTesting(std::function<DiskSpace()> space) {
+  std::lock_guard lock(impl_->mutex);
+  impl_->free_space = std::move(space);
+}
+
 void RecordFileSystem::SetStagingLimitForTesting(size_t bytes) {
   std::lock_guard lock(impl_->mutex);
   impl_->staging_limit = bytes;
@@ -1901,6 +1935,10 @@ FileStatus RecordFile::Write(uint64_t offset, base::span<const uint8_t> bytes) {
   RecordFileSystem::Impl::Record* record;
   auto status = owner->impl_->CheckHandle(*this, StorageAccess::kWriteRecordFiles,
                                           &record);
+  if (status == FileStatus::kOk) {
+    status = owner->impl_->CheckRoom(*record, purpose_,
+                                     state_->pending_append.size() + bytes.size());
+  }
   if (status == FileStatus::kOk) status = owner->impl_->FlushAppend(*record, *state_);
   if (status == FileStatus::kOk) {
     status = state_->contents->Write(offset, bytes);
@@ -1921,6 +1959,9 @@ FileStatus RecordFile::AppendBuffered(base::span<const uint8_t> bytes) {
   if (status != FileStatus::kOk) return status;
   const uint64_t length = state_->contents->root().length + state_->pending_append.size();
   if (bytes.size() > EncryptedFileContents::kMaxLength - length) return FileStatus::kInvalid;
+  status = owner->impl_->CheckRoom(*record, purpose_,
+                                   state_->pending_append.size() + bytes.size());
+  if (status != FileStatus::kOk) return status;
   constexpr size_t kLimit = 32768;
   state_->pending_append.reserve(kLimit);  // Never reallocate uncleansed data.
   while (!bytes.empty()) {

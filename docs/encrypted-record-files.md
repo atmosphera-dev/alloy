@@ -153,6 +153,21 @@ failure after root rename, or while retiring obsolete key-bearing pages, latches
 silent raze, native plaintext fallback, parent-profile read or normal cache-miss
 translation for these failures. A native adapter must preserve this distinction.
 
+### A full disk
+
+A store asks for room before it adds data. When less than the reserve of 32 MiB
+would remain after everything that still waits, the write is refused with
+`kNoSpace`. Nothing has changed then and the profile stays open. Reading,
+truncating, renaming and removing still work, and so do settings, visits and
+site deletion, which live on the reserve. Creating an empty file may use half of
+it, because SQLite creates its log to read a database. Free inodes count too. A
+filesystem that does not report its free space never causes a refusal.
+
+SQLite sees `SQLITE_FULL`, the cache `FILE_ERROR_NO_SPACE` and LevelDB an I/O
+error. If another program uses up the reserve between a write and its
+publication, the publication fails like any other I/O error and closes the
+profile.
+
 ## Record deletion and the honest boundary
 
 Deletion closes admission under the commit barrier, durably removes the wrapped

@@ -167,7 +167,7 @@ void AlloyRecordLocalStorage::Bind(const blink::StorageKey& key,
   // Taken here and not later: a lock that begins now has to wait for this pipe.
   owning_task_runner()->PostTask(FROM_HERE, base::BindOnce(
       &AlloyRecordLocalStorage::BindOnSequence, base::WrapRefCounted(this), key, std::move(receiver),
-      stores_->AddSource()));
+      stores_->AddSource(StorePurpose::kDomStorage)));
 }
 void AlloyRecordLocalStorage::GetUsage(UsageCallback done) {
   owning_task_runner()->PostTask(FROM_HERE, base::BindOnce(

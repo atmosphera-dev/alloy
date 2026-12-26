@@ -34,11 +34,13 @@
 #include "cef/include/alloy/alloy_profile.h"
 #include "cef/include/cef_api_hash.h"
 #include "cef/libcef/browser/alloy/profile_settings.h"
+#include "cef/libcef/browser/chrome/chrome_content_browser_client_cef.h"
 #include "components/pref_registry/pref_registry_syncable.h"
 #include "components/prefs/pref_service.h"
 #include "components/prefs/pref_service_factory.h"
 #include "components/content_settings/core/browser/host_content_settings_map.h"
 #include "content/public/test/browser_task_environment.h"
+#include "content/public/test/mock_render_process_host.h"
 #include "chrome/test/base/testing_profile.h"
 #include "chrome/browser/profiles/profile_key.h"
 #include "components/keyed_service/content/browser_context_dependency_manager.h"
@@ -463,6 +465,12 @@ TEST_F(ProfileSettingsLifecycleTest, EntryClosesNavigationBeforePostedTeardownAn
   }));
   input->ConstructionFinished();
   ASSERT_TRUE(alloy::ProfileNavigationAllowed(*input));
+  // A document whose commit is under way when the lock begins still arrives. The answer
+  // to that judges the renderer, so a refusal would end it as hostile.
+  ChromeContentBrowserClientCef client;
+  auto process = std::make_unique<content::MockRenderProcessHost>(native.get());
+  const GURL arriving("https://arriving.test/");
+  ASSERT_TRUE(client.CanCommitURL(process.get(), arriving));
   int completed = 0;
   auto reply = [&] {
     return new LockReply([&](alloy_site_settings_result_t status) {
@@ -472,6 +480,8 @@ TEST_F(ProfileSettingsLifecycleTest, EntryClosesNavigationBeforePostedTeardownAn
   };
   ASSERT_TRUE(profile_->LockAsync(reply()));
   EXPECT_FALSE(alloy::ProfileNavigationAllowed(*input));
+  EXPECT_TRUE(client.CanCommitURL(process.get(), arriving));
+  process.reset();
   EXPECT_TRUE(input->admitted()); EXPECT_FALSE(retired); EXPECT_EQ(0, completed);
   ASSERT_TRUE(profile_->LockAsync(reply()));
   EXPECT_FALSE(retired); EXPECT_EQ(0, completed);

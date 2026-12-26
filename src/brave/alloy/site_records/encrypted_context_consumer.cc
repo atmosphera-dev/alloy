@@ -76,16 +76,20 @@ class LockReply final : public AlloyProfileLockCallback {
 };
 class DeleteReply final : public AlloyRecordDeletionCallback {
  public:
-  explicit DeleteReply(std::function<void()> done = {}) : done_(std::move(done)) {}
+  explicit DeleteReply(std::function<void()> done = {}, bool any_result = false)
+      : done_(std::move(done)), any_result_(any_result) {}
   void OnComplete(alloy_site_settings_result_t result, bool pending) override {
     std::printf("ENCRYPTED_EVENT {\"event\":\"deletion-result\",\"result\":%d,\"pending\":%s}\n",
                 static_cast<int>(result), pending ? "true" : "false");
+    // Damage can end a deletion too.
+    if (any_result_ && result != ALLOY_SETTINGS_OK) return;
     Check(result == ALLOY_SETTINGS_OK && !pending, "live record deletion complete");
     std::puts("ENCRYPTED_EVENT {\"event\":\"deleted\"}");
     if (done_) done_();
   }
  private:
   const std::function<void()> done_;
+  const bool any_result_;
   IMPLEMENT_REFCOUNTING(DeleteReply);
 };
 class RecordsReply final : public AlloySiteRecordsCallback {
@@ -110,7 +114,7 @@ class DamageHandler final : public AlloyProfileLockHandler {
 };
 class Consumer final : public CefApp, public CefBrowserProcessHandler, public CefClient,
                        public CefRenderHandler, public CefLifeSpanHandler, public CefDisplayHandler,
-                       public CefLoadHandler {
+                       public CefLoadHandler, public CefRequestHandler {
  public:
   Consumer(std::string phase, std::string path, std::string first, std::string second)
       : phase_(std::move(phase)), first_(std::move(first)), second_(std::move(second)),
@@ -145,6 +149,13 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
+  CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+  // No test ends a renderer, so the browser did, or it crashed.
+  void OnRenderProcessTerminated(CefRefPtr<CefBrowser>, TerminationStatus status, int code,
+                                 const CefString&) override {
+    std::printf("ENCRYPTED_EVENT {\"event\":\"renderer-gone\",\"status\":%d,\"code\":%d}\n",
+                static_cast<int>(status), code);
+  }
   // Every committed document of a page that navigates without a pause.
   void OnLoadStart(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, TransitionType) override {
     if (damaged_ && frame->IsMain() && frame->GetURL().ToString().find("/moving") != std::string::npos) ++moves_;
@@ -312,8 +323,8 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
       CefWindowInfo window;
       window.SetAsWindowless(0);
       window.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
-      Check(CefBrowserHost::CreateBrowser(window, this, url + suffix, CefBrowserSettings(), nullptr, context),
-            "data site browser");
+      Check(CefBrowserHost::CreateBrowser(window, this, url + suffix, CefBrowserSettings(), nullptr, context) ||
+                damaged_, "data site browser");
     }
   }
   void OpenOther() {
@@ -362,7 +373,11 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     } else if (command == "relock") {
       Relock();
     } else if (command == "delete") {
-      Check(profile_->DeleteSiteRecord(first_, new DeleteReply), "data delete queued");
+      Check(profile_->DeleteSiteRecord(first_, new DeleteReply({}, damaged_)) || damaged_, "data delete queued");
+    } else if (command == "delete-and-lock") {
+      // The lock does not wait, so it may cancel the deletion.
+      Check(profile_->DeleteSiteRecord(first_, new DeleteReply({}, /*any_result=*/true)), "data delete queued");
+      FinishData();
     } else if (command == "delete-all") {
       // Every page closes, so no further command can arrive.
       Check(profile_->DeleteAllSiteRecords(new DeleteReply([self = CefRefPtr<Consumer>(this)] {

@@ -169,8 +169,8 @@ class WriterHandler(SiteHandler):
     lock = threading.Lock()
     acks, reports, lost = {}, {}, []
     answers = 0
-    # Hears of every document that a navigating page asks for.
-    on_move = None
+    # By run: what hears of every document that its navigating pages ask for.
+    on_move = {}
 
     def reply(self, kind, body, cookie=None, cache='no-store'):
         self.send_response(200)
@@ -201,12 +201,7 @@ class WriterHandler(SiteHandler):
         elif url.path == '/damaged':
             self.reply('text/html', b'<!doctype html><script src="/writers.js"></script><script>reportDamaged()</script>')
         elif url.path == '/moving':
-            number = int(parse_qs(url.query).get('n', ['0'])[0])
-            if WriterHandler.on_move:
-                WriterHandler.on_move(number)
-            # Each document commits and leaves for the next one at once.
-            leave = f"location.replace('/moving?n={number+1}')" if number < MOVES else "document.title='ALLOY_ENCRYPTED:1:finish'"
-            self.reply('text/html', f'<!doctype html><script>localStorage.sdmark_moving={number};{leave}</script>'.encode())
+            self.reply('text/html', moving_document(parse_qs(url.query), self.on_move).encode())
         elif url.path == '/frame-tools':
             self.reply('text/html', FRAME)
         elif url.path == '/writers.js':
@@ -238,6 +233,17 @@ class WriterHandler(SiteHandler):
             else:
                 self.reports.setdefault(told['run'], []).append(told['found'])
         self.reply('text/plain', b'ok')
+
+
+def moving_document(query, hooks):
+    """A document that commits and leaves for the next one at once. It names its run, so that a late request
+    never reaches the hook of another one."""
+    run, number = query['run'][0], int(query.get('n', ['0'])[0])
+    if hook := hooks.get(run):
+        hook(number)
+    leave = (f"location.replace('/moving?run={run}&n={number+1}')" if number < MOVES
+             else "document.title='ALLOY_ENCRYPTED:1:finish'")
+    return f'<!doctype html><script>localStorage.sdmark_moving={number};{leave}</script>'
 
 
 def ack_key(host, writer, tag):
@@ -513,6 +519,14 @@ class Whole:
         got = self.phase('after-delete-all-kill', 'data-open', profile, self.steps(['open', ''], self.look('left'),
             ['command', 'finish', 'locked']))
         self.results += whole_or_gone(6, 'kill during the deletion of all sites', self.urls, got['left'], self.acks(), 'allkill', before)
+        # A lock does not wait for a deletion that has just begun.
+        self.phase('delete-lock', 'data-open', profile, self.steps(['open', ''], self.write('deletelock'),
+            ['command', 'delete-and-lock', 'locked']))
+        end = self.event('delete-lock', 'deletion-result')
+        self.boolean(6, 'a deletion that a lock overtakes is answered', 'native', end and end['result'] in (0, 1), end)
+        got = self.phase('after-delete-lock', 'data-open', profile, self.steps(['open', ''], self.look('left'), ['command', 'finish', 'locked']))
+        self.results += gone(6, 'a site deleted right before a lock', self.first, got['left'])
+        self.results += judge(6, 'other sites when a lock follows a deletion at once', self.others, got['left'], self.acks(), 'deletelock')
 
     def decay(self):
         """Sites decay below their open pages, and while no browser runs."""
@@ -661,14 +675,16 @@ class Whole:
         for number in range(MOVING_RUNS):
             run, copy = f'moving-{number}', self.root/f'moving-{number}'
             shutil.copytree(original, copy)
-            WriterHandler.on_move = damage_after(MOVES_BEFORE_DAMAGE, copy)
+            WriterHandler.on_move[run] = damage_after(MOVES_BEFORE_DAMAGE, copy)
             try:
-                self.phase(run, 'data-damaged', copy, None, urls=[page+'moving', page+'moving'])
+                self.phase(run, 'data-damaged', copy, None, urls=[f'{page}moving?run={run}']*2)
             finally:
-                WriterHandler.on_move = None
+                del WriterHandler.on_move[run]
             closed = self.event(run, 'closed')
             self.boolean(10, 'damage while pages navigate closes the profile with an error', run,
                          met_while_navigating(closed, MOVES_BEFORE_DAMAGE), closed)
+            gone = self.event(run, 'renderer-gone')
+            self.boolean(10, 'no page is ended as hostile meanwhile', run, not gone, gone)
             shutil.rmtree(copy, ignore_errors=True)  # A last request may still be at it.
 
     def closed_with_error(self, run, file, name):

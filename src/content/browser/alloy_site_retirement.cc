@@ -3,17 +3,22 @@
 #include "content/public/browser/alloy_site_retirement.h"
 
 #include <limits>
+#include <memory>
 #include <set>
+#include <utility>
 #include <vector>
 
 #include "base/barrier_closure.h"
 #include "base/functional/bind.h"
 #include "base/task/bind_post_task.h"
 #include "base/memory/ref_counted.h"
+#include "base/memory/weak_ptr.h"
+#include "base/supports_user_data.h"
 #include "base/task/single_thread_task_runner.h"
 #include "components/services/storage/privileged/mojom/indexed_db_control.mojom.h"
 #include "components/services/storage/public/mojom/local_storage_control.mojom.h"
 #include "components/services/storage/public/mojom/session_storage_control.mojom.h"
+#include "content/browser/browser_context_impl.h"
 #include "content/browser/dom_storage/dom_storage_context_wrapper.h"
 #include "content/browser/notifications/platform_notification_context_impl.h"
 #include "content/browser/media/cdm_storage_manager.h"
@@ -46,59 +51,73 @@
 
 namespace content {
 namespace {
+// Tells a retirement that its context has ended, since a service that ends with it can
+// keep the reply it owes, and the lock waits for the retirement.
+class ContextWatch final : public base::SupportsUserData::Data {
+ public:
+  static void Add(BrowserContext& context, const void* owner, base::OnceClosure ended) {
+    context.SetUserData(owner, std::make_unique<ContextWatch>(std::move(ended)));
+  }
+  explicit ContextWatch(base::OnceClosure ended) : ended_(std::move(ended)) {}
+  ~ContextWatch() override { std::move(ended_).Run(); }
+ private:
+  base::OnceClosure ended_;
+};
+
 class FirstPartyStoresRetirement final : public BrowsingDataRemover::Observer {
  public:
   FirstPartyStoresRetirement(BrowserContext* context, std::string domain,
                              base::OnceCallback<void(bool)> done)
-      : remover_(context->GetBrowsingDataRemover()), domain_(std::move(domain)),
-        done_(std::move(done)) {}
+      : context_(context->GetWeakPtr()), domain_(std::move(domain)), done_(std::move(done)) {}
   void Start(BrowserContext* context) {
+    ContextWatch::Add(*context, this, base::BindOnce(
+        &FirstPartyStoresRetirement::ContextEnded, weak_factory_.GetWeakPtr()));
     context->ForEachLoadedStoragePartition([&](StoragePartition* partition) {
       partitions_.push_back(partition->GetConfig());
       auto* impl = static_cast<StoragePartitionImpl*>(partition);
 #if BUILDFLAG(ENABLE_LIBRARY_CDMS)
       if (auto* cdm = static_cast<CdmStorageManager*>(impl->GetCdmStorageDataModel())) {
         ++pending_;
-        cdm->RetireAlloyRecord(domain_, base::BindOnce(
-            &FirstPartyStoresRetirement::NativeDone, base::Unretained(this)));
+        cdm->RetireAlloyRecord(domain_, Reply());
       }
 #endif
       if (auto* notifications = impl->GetPlatformNotificationContext()) {
         ++pending_;
         notifications->RetireAlloyRecord(domain_, base::BindOnce(
-            [](FirstPartyStoresRetirement* self, bool success, size_t) {
-              self->NativeDone(success);
-            }, base::Unretained(this)));
+            [](base::OnceCallback<void(bool)> reply, bool success, size_t) {
+              std::move(reply).Run(success);
+            }, Reply()));
       }
       impl->ForEachNetworkContext([&](network::mojom::NetworkContext* network,
                                      cert_verifier::mojom::CertVerifierServiceUpdater*) {
         ++pending_;
         network->RetireAlloyRecordData(domain_, mojo::WrapCallbackWithDefaultInvokeIfNotRun(
             base::BindOnce(&FirstPartyStoresRetirement::NativeDone,
-                           base::Unretained(this)), false));
+                           weak_factory_.GetWeakPtr()), false));
       });
       auto* dom = impl->GetDOMStorageContext();
       ++pending_;
       dom->GetLocalStorageControl()->GetUsage(mojo::WrapCallbackWithDropHandler(
-          base::BindOnce([](FirstPartyStoresRetirement* self,
+          base::BindOnce([](base::WeakPtr<FirstPartyStoresRetirement> self,
                             scoped_refptr<DOMStorageContextWrapper> dom,
                             std::vector<storage::mojom::StorageUsageInfoPtr> entries) {
+            if (!self) return;
             for (const auto& entry : entries) if (self->Owns(entry->storage_key)) {
               ++self->pending_;
               dom->GetLocalStorageControl()->RetireStorage(entry->storage_key,
                   mojo::WrapCallbackWithDefaultInvokeIfNotRun(
-                      base::BindOnce(&FirstPartyStoresRetirement::NativeDone,
-                                     base::Unretained(self)), false));
+                      base::BindOnce(&FirstPartyStoresRetirement::NativeDone, self), false));
             }
             self->NativeDone(true);
-          }, base::Unretained(this), base::WrapRefCounted(dom)),
+          }, weak_factory_.GetWeakPtr(), base::WrapRefCounted(dom)),
           base::BindOnce(&FirstPartyStoresRetirement::NativeDone,
-                         base::Unretained(this), false)));
+                         weak_factory_.GetWeakPtr(), false)));
       ++pending_;
       dom->GetSessionStorageControl()->GetUsage(mojo::WrapCallbackWithDropHandler(
-          base::BindOnce([](FirstPartyStoresRetirement* self,
+          base::BindOnce([](base::WeakPtr<FirstPartyStoresRetirement> self,
                             scoped_refptr<DOMStorageContextWrapper> dom,
                             std::vector<storage::mojom::SessionStorageUsageInfoPtr> entries) {
+            if (!self) return;
             std::set<blink::StorageKey> keys;
             for (const auto& entry : entries) if (self->Owns(entry->storage_key))
               keys.insert(entry->storage_key);
@@ -106,18 +125,16 @@ class FirstPartyStoresRetirement final : public BrowsingDataRemover::Observer {
               ++self->pending_;
               dom->GetSessionStorageControl()->RetireStorage(key,
                   mojo::WrapCallbackWithDefaultInvokeIfNotRun(
-                      base::BindOnce(&FirstPartyStoresRetirement::NativeDone,
-                                     base::Unretained(self)), false));
+                      base::BindOnce(&FirstPartyStoresRetirement::NativeDone, self), false));
             }
             self->NativeDone(true);
-          }, base::Unretained(this), base::WrapRefCounted(dom)),
+          }, weak_factory_.GetWeakPtr(), base::WrapRefCounted(dom)),
           base::BindOnce(&FirstPartyStoresRetirement::NativeDone,
-                         base::Unretained(this), false)));
+                         weak_factory_.GetWeakPtr(), false)));
       // The ordinary ClearData path drops quota-client error statuses. R13
       // instead checks the actual force-close/delete result for every bucket.
       ++pending_;
       scoped_refptr<storage::QuotaManager> quota = impl->GetQuotaManager();
-      auto ui = GetUIThreadTaskRunner({});
       auto target = *net::AlloyNetworkRecordTarget::FromCanonicalDomain(domain_);
       auto remove_buckets = base::BindPostTask(GetIOThreadTaskRunner({}), base::BindOnce(
           [](scoped_refptr<storage::QuotaManager> quota,
@@ -143,9 +160,7 @@ class FirstPartyStoresRetirement final : public BrowsingDataRemover::Observer {
                             std::move(removed).Run();
                           }, success, removed));
                 }, quota, target, std::move(done)));
-          }, quota, target, base::BindPostTask(ui,
-               base::BindOnce(&FirstPartyStoresRetirement::NativeDone,
-                              base::Unretained(this)))));
+          }, quota, target, Reply()));
       // A closed page can still have a request for its bucket on the IndexedDB pipe.
       // The answer on the same pipe proves that the quota manager was asked before
       // the list below is made, so no bucket is created after it.
@@ -157,11 +172,23 @@ class FirstPartyStoresRetirement final : public BrowsingDataRemover::Observer {
   bool Owns(const blink::StorageKey& key) const {
     return net::AlloyRecordDomainForPrincipal(key.origin().GetURL(), key.origin()) == domain_;
   }
+  base::OnceCallback<void(bool)> Reply() {
+    return base::BindPostTask(GetUIThreadTaskRunner({}), base::BindOnce(
+        &FirstPartyStoresRetirement::NativeDone, weak_factory_.GetWeakPtr()));
+  }
+  void ContextEnded() {
+    if (!finishing_) success_ = false;
+    weak_factory_.InvalidateWeakPtrs();
+    FinishSoon();
+  }
   void NativeDone(bool success) {
     success_ = success_ && success;
     if (--pending_) return;
+    auto* context = LivingAlloyContext(context_);
+    if (!context) return;  // ContextEnded() is next.
     remaining_ = partitions_.size();
     if (!remaining_) { FinishSoon(); return; }
+    remover_ = context->GetBrowsingDataRemover();
     remover_->AddObserver(this);
     for (const auto& partition : partitions_) {
       auto filter = BrowsingDataFilterBuilder::Create(
@@ -178,32 +205,39 @@ class FirstPartyStoresRetirement final : public BrowsingDataRemover::Observer {
           std::move(filter), this);
     }
   }
+  // Also comes, with a failure, from the remover's destructor.
   void OnBrowsingDataRemoverDone(uint64_t failed_data_types) override {
     success_ = success_ && failed_data_types == 0;
     if (--remaining_) return;
-    remover_->RemoveObserver(this);
+    std::exchange(remover_, nullptr)->RemoveObserver(this);
     FinishSoon();
   }
   void FinishSoon() {
     // Keep completion asynchronous even for a context with no loaded stores.
     // This also keeps a native synchronous reply from deleting our traversal.
+    // A context that ends can say so twice, by its watch and by its remover.
+    if (std::exchange(finishing_, true)) return;
     GetUIThreadTaskRunner({})->PostTask(FROM_HERE, base::BindOnce(
         &FirstPartyStoresRetirement::Finish, base::Unretained(this)));
   }
   void Finish() {
+    weak_factory_.InvalidateWeakPtrs();
+    if (context_) context_->RemoveUserData(this);
     auto done = std::move(done_);
     const bool success = success_;
     delete this;
     std::move(done).Run(success);
   }
  private:
-  const raw_ptr<BrowsingDataRemover> remover_;
+  const base::WeakPtr<BrowserContext> context_;
+  raw_ptr<BrowsingDataRemover> remover_ = nullptr;
   const std::string domain_;
   base::OnceCallback<void(bool)> done_;
   std::vector<StoragePartitionConfig> partitions_;
   size_t pending_ = 1;
   size_t remaining_ = 0;
-  bool success_ = true;
+  bool success_ = true, finishing_ = false;
+  base::WeakPtrFactory<FirstPartyStoresRetirement> weak_factory_{this};
 };
 
 class Retirement;
@@ -265,8 +299,12 @@ class Retirement final : public base::RefCounted<Retirement> {
     success_ = !!revoke_;
     if (success_) publication_ = permissions->TakeSitePermissionRetirementPublication();
   }
-  void Start(BrowserContext* context) {
+  void Start(base::WeakPtr<BrowserContext> context) {
     alive_ = this;
+    if (!LivingAlloyContext(context)) { ContextEnded(); return; }
+    context_ = context;
+    ContextWatch::Add(*context, this,
+                      base::BindOnce(&Retirement::ContextEnded, weak_factory_.GetWeakPtr()));
     context->ForEachLoadedStoragePartition([&](StoragePartition* partition) {
       partitions_.push_back(std::make_unique<PartitionWatch>(partition, this));
       ++pending_;
@@ -329,8 +367,17 @@ class Retirement final : public base::RefCounted<Retirement> {
     MaybeFinish();
   }
   void Pending() { ++pending_; }
-  void Completed() { CHECK_GT(pending_, 0u); --pending_; MaybeFinish(); }
+  void Completed() {
+    if (ended_) return;
+    CHECK_GT(pending_, 0u); --pending_; MaybeFinish();
+  }
+  void ContextEnded() {
+    success_ = success_ && Drained();
+    ended_ = true; starting_ = false;
+    MaybeFinish();
+  }
   bool Drained() const {
+    if (ended_) return true;
     if (starting_ || pending_ || !frames_.empty()) return false;
     for (const auto& partition : partitions_) if (!partition->dedicated.empty()) return false;
     return true;
@@ -351,6 +398,8 @@ class Retirement final : public base::RefCounted<Retirement> {
             self->MaybeFinish();
             return;
           }
+          self->weak_factory_.InvalidateWeakPtrs();
+          if (self->context_) self->context_->RemoveUserData(self.get());
           self->pages_.clear(); self->partitions_.clear();
           auto done = std::move(self->done_); self->alive_ = nullptr;
           std::move(done).Run(self->success_, std::move(self->publication_));
@@ -370,8 +419,10 @@ class Retirement final : public base::RefCounted<Retirement> {
   std::set<GlobalRenderFrameHostId> frames_;
   std::vector<GlobalRenderFrameHostId> targets_;
   size_t pending_ = 0;
-  bool starting_ = true, finishing_ = false;
+  bool starting_ = true, finishing_ = false, ended_ = false;
   bool success_ = true;
+  base::WeakPtr<BrowserContext> context_;
+  base::WeakPtrFactory<Retirement> weak_factory_{this};
 };
 PageWatch::PageWatch(WebContents* contents, Retirement* owner) : WebContentsObserver(contents), owner_(owner) {}
 void PageWatch::RenderFrameDeleted(RenderFrameHost* frame) { owner_->FrameGone(frame->GetGlobalId()); }
@@ -432,13 +483,20 @@ void PartitionWatch::StopShared() {
   shared_.clear();
 }
 }  // namespace
+BrowserContext* LivingAlloyContext(const base::WeakPtr<BrowserContext>& context) {
+  // The parts of a context go before it does. Whoever they still answer while they go
+  // finds a context that can no longer be asked anything.
+  return context && BrowserContextImpl::From(context.get()) && !context->ShutdownStarted()
+             ? context.get()
+             : nullptr;
+}
+
 void RetireAlloyFirstPartyStores(BrowserContext* context, const GURL& site,
                                  base::OnceCallback<void(bool)> done) {
   const auto target = net::AlloyNetworkRecordTarget::FromPrincipal(
       site, url::Origin::Create(site));
   CHECK(context); CHECK(target); CHECK(done);
-  // Self-owned through the remover's completion; the public bridge keeps the
-  // native request context alive through this entire second-stage barrier.
+  // Self-owned until every asked store has answered or the context has ended.
   auto* retirement = new FirstPartyStoresRetirement(context, target->domain(), std::move(done));
   retirement->Start(context);
 }
@@ -450,7 +508,7 @@ base::OnceClosure PrepareAlloySiteRetirement(BrowserContext* context,
   CHECK(context); CHECK(owns); CHECK(close_page); CHECK(done);
   auto retirement = base::MakeRefCounted<Retirement>(std::move(owns), std::move(close_page), std::move(done));
   retirement->Prepare(context);
-  return base::BindOnce(&Retirement::Start, std::move(retirement), context);
+  return base::BindOnce(&Retirement::Start, std::move(retirement), context->GetWeakPtr());
 }
 void RetireAlloySiteState(BrowserContext* context,
     base::RepeatingCallback<bool(const url::Origin&)> owns,

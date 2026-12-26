@@ -1714,6 +1714,11 @@
       "stage": "after-prune"
     },
     {
+      "patch": "chromium/0297-visited-link-salts-may-be-refused.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
       "patch": "chromium/0300-certificate-error-address.patch",
       "root": ".",
       "stage": "after-prune"

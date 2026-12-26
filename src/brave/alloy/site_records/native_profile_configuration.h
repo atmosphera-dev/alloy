@@ -48,6 +48,10 @@ class NativeProfileConfiguration final {
   // No from the moment that a lock or damage closes the files, on any sequence. Reads
   // only the capability, so it never waits, and deleting a site does not change it.
   bool files_open() const;
+  // Whether a document may still arrive. The UI owner says no from the moment that a lock
+  // begins, while the services go on until the pages have ended.
+  bool navigation_open() const { return !navigation_open_ || navigation_open_.Run(); }
+  void SetNavigationAdmission(base::RepeatingCallback<bool()> open);
   base::RepeatingCallback<bool(std::string_view)> record_working_state_admission() const {
     return bindings_.record_working_state_admitted;
   }
@@ -81,6 +85,7 @@ class NativeProfileConfiguration final {
   ConsumerData consumer_data_;
   const RecordCapability profile_settings_;
   Bindings bindings_;
+  base::RepeatingCallback<bool()> navigation_open_;
   bool construction_started_ = false;
   bool teardown_requested_ = false;
   base::OnceClosure teardown_;

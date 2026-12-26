@@ -775,6 +775,30 @@ TEST_F(RecordLocalStorageRoutingTest, NothingCountsAsClearedInALockedProfile) {
   EXPECT_FALSE(clear(partition));
 }
 
+// Between the damage and the end of the pages the context still lives, but its records
+// only refuse. That must not look like an empty site.
+TEST_F(RecordLocalStorageRoutingTest, NothingCountsAsClearedOnFilesThatDamageHasClosed) {
+  EXPECT_TRUE(Open("https://alpha.test/")->Set("k", "v"));
+  auto& partition = Default(*encrypted_);
+  files_->SetFaultForTesting([](PublishFence, const base::FilePath&) { return FileStatus::kIo; });
+  RecordInfo record;
+  const GURL other("https://beta.test/");
+  ASSERT_NE(FileStatus::kOk, files_->ResolveRecord(other, url::Origin::Create(other), true, &record));
+  ASSERT_FALSE(files_->unlocked());
+  EXPECT_TRUE(content::HasLockedAlloyRecords(partition));
+  auto one_site = content::BrowsingDataFilterBuilder::Create(content::BrowsingDataFilterBuilder::Mode::kDelete);
+  one_site->AddRegisterableDomain("alpha.test");
+  for (auto* filter : {static_cast<content::BrowsingDataFilterBuilder*>(nullptr), one_site.get()}) {
+    base::test::TestFuture<bool> cleared;
+    content::ClearAlloyRecordLocalStorage(partition, filter, {}, nullptr, base::Time(),
+                                          base::Time::Max(), cleared.GetCallback());
+    EXPECT_FALSE(cleared.Get()) << (filter ? "one site" : "everything");
+  }
+  base::test::TestFuture<bool> key;
+  content::DeleteAlloyRecordLocalStorage(partition, Key("https://alpha.test/"), key.GetCallback());
+  EXPECT_FALSE(key.Get());
+}
+
 TEST_F(RecordLocalStorageRoutingTest, ASessionOnlySiteLosesItsStoredValuesAndStoresNoMore) {
   const std::string site = "https://alpha.test/", other = "https://beta.test/";
   EXPECT_TRUE(Open(site)->Set("k", "v"));

@@ -4,15 +4,22 @@
 #define CONTENT_PUBLIC_BROWSER_ALLOY_SITE_RETIREMENT_H_
 
 #include "base/functional/callback.h"
+#include "base/memory/weak_ptr.h"
 #include "content/common/content_export.h"
 #include "url/origin.h"
 
 namespace content {
 class BrowserContext;
 class WebContents;
+// UI-only. The context while it is in use, else null. A lock or damage does not wait for a
+// deletion and can end its contexts between any two of its steps, also in the middle of
+// an answer. What a context held in memory goes with it.
+CONTENT_EXPORT BrowserContext* LivingAlloyContext(const base::WeakPtr<BrowserContext>& context);
+
 // Native first-party backends join the same R13 barrier AFTER old documents,
 // workers and network writers have drained, while new admission stays closed.
-// Completion reports native deletion failure rather than acknowledging it.
+// Completion reports native deletion failure rather than acknowledging it. It always
+// comes, and reports a failure when the context ends first.
 CONTENT_EXPORT void RetireAlloyFirstPartyStores(
     BrowserContext* context, const GURL& site,
     base::OnceCallback<void(bool)> done);

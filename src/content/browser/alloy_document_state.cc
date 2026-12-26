@@ -16,11 +16,17 @@
 
 namespace content {
 void RecordAlloyCommittedSiteVisit(NavigationHandle* navigation) {
-  if (!navigation || !navigation->HasCommitted() || !navigation->IsInPrimaryMainFrame() ||
-      navigation->IsSameDocument() || navigation->IsErrorPage()) return;
+  if (!navigation || !navigation->HasCommitted() || navigation->IsSameDocument()) return;
   auto* frame = navigation->GetRenderFrameHost();
-  if (!AlloyDocumentStateAdmitted(frame)) return;
   const auto* input = alloy::site_records::NativeProfileConfiguration::Get(*frame->GetBrowserContext());
+  // This commit was sent before a lock began. The page ends in a moment, and until then
+  // it leaves no visit and opens no store.
+  if (input && !input->navigation_open()) {
+    RetireAlloyDocumentState(frame);
+    return;
+  }
+  if (!navigation->IsInPrimaryMainFrame() || navigation->IsErrorPage() ||
+      !AlloyDocumentStateAdmitted(frame)) return;
   if (input) input->DidCommitSiteVisit(navigation->GetURL(), frame->GetLastCommittedOrigin());
 }
 bool AlloyDocumentStateAdmitted(RenderFrameHost* frame) {

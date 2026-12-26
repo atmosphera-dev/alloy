@@ -75,6 +75,8 @@ class SecretKey {
 };
 
 void Cleanse(base::span<uint8_t> bytes);
+// Whether a part of a page is all padding.
+bool IsZero(base::span<const uint8_t> bytes);
 FileStatus RandomId(ObjectId* id);
 FileStatus RandomKey(SecretKey* key);
 SecretKey DeriveKey(const SecretKey& key,

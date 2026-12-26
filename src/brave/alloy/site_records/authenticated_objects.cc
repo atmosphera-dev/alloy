@@ -11,8 +11,11 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <utility>
 
+#include "base/check_op.h"
+#include "base/compiler_specific.h"
 #include "base/posix/eintr_wrapper.h"
 #include "crypto/aead.h"
 #include "crypto/hash.h"
@@ -195,6 +198,13 @@ uint64_t SealedEntryBound() {
   // Names are spread evenly by their keyed hash, so a search path is short, and
   // the files of one publication share most of theirs.
   return 16 * kCipherSize;
+}
+bool IsZero(base::span<const uint8_t> bytes) {
+  static constexpr ObjectPage kZero{};
+  CHECK_LE(bytes.size(), kZero.size());
+  // One call for the whole range: this runs for every map page that is read.
+  return bytes.empty() ||
+         UNSAFE_BUFFERS(memcmp(bytes.data(), kZero.data(), bytes.size())) == 0;
 }
 bool HasRoomToWrite(const DiskSpace& space,
                     uint64_t waiting_bytes,

@@ -315,6 +315,13 @@ FileStatus SitePrefStore::Fail(FileStatus status) {
   }
   return status;
 }
+/// A request found the files closed below this store. After damage the owner ends the
+/// pages first; ending the native views here would leave live pages without services.
+void SitePrefStore::FilesClosed() {
+  const auto failure = files_ ? files_->failure() : FileStatus::kOk;
+  if (failure == FileStatus::kOk) Invalidate();
+  else Fail(failure);
+}
 void SitePrefStore::Changed(std::string_view key, bool notify, bool persist) {
   scoped_refptr<SitePrefStore> alive(this);
   ++mutation_; AdvanceRevision(key);
@@ -628,7 +635,7 @@ void SitePrefStore::Complete(std::unique_ptr<Request> request, bool from_backend
   if (state.failure != FileStatus::kOk && state.failure != FileStatus::kDenied)
     status = Fail(state.failure);
   status = CompletionStatus(*request, status);
-  if (status == FileStatus::kCancelled && !profile_.active() && !invalidated_) Invalidate();
+  if (status == FileStatus::kCancelled && !profile_.active() && !invalidated_) FilesClosed();
   if (!profile_.active()) {
     request->entries.clear(); request->embeds.clear(); request->site = GURL();
     request->teardown.Reset();

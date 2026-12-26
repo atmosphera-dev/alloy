@@ -356,6 +356,7 @@ struct RecordFileSystem::Impl {
   // Set before Lock() waits for the mutex, so a running cleanup gives way.
   std::atomic<bool> locking{false};
   std::function<void()> leftover_observer;
+  std::function<void(FileStatus)> failure_observer;
   FileFault fault;
   std::optional<size_t> staging_limit;
   std::function<DiskSpace()> free_space;
@@ -377,11 +378,17 @@ struct RecordFileSystem::Impl {
     wrapping_key.Clear();
   }
 
+  // Every damage or I/O error that closes the files comes through here.
+  void CloseWith(FileStatus status) {
+    failure = status;
+    WipeKeys();
+    if (failure_observer) std::exchange(failure_observer, nullptr)(status);
+  }
+
   FileStatus Observe(FileStatus status) {
     if (status == FileStatus::kIntegrity ||
         status == FileStatus::kCommitUncertain) {
-      failure = status;
-      WipeKeys();
+      CloseWith(status);
     }
     return status;
   }
@@ -873,8 +880,7 @@ struct RecordFileSystem::Impl {
       // let a later Close/Sync publish an operation whose publication failed.
       // Keep the real error (including pre-rename I/O), but revoke all access
       // and require authoritative reopen instead of replaying mutable state.
-      failure = status;
-      WipeKeys();
+      CloseWith(status);
     }
     return status;
   }
@@ -1289,6 +1295,15 @@ FileStatus RecordFileSystem::Lock() {
 bool RecordFileSystem::unlocked() const {
   std::lock_guard lock(impl_->mutex);
   return impl_->Admission() == FileStatus::kOk;
+}
+FileStatus RecordFileSystem::failure() const {
+  std::lock_guard lock(impl_->mutex);
+  return impl_->failure;
+}
+void RecordFileSystem::SetFailureObserver(std::function<void(FileStatus)> observer) {
+  std::lock_guard lock(impl_->mutex);
+  if (impl_->failure == FileStatus::kOk) impl_->failure_observer = std::move(observer);
+  else if (observer) observer(impl_->failure);
 }
 base::UnguessableToken RecordFileSystem::profile_id() const {
   std::lock_guard lock(impl_->mutex);

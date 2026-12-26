@@ -292,6 +292,11 @@ class SettingsOwner final : public CefBaseRefCounted {
         CEF_TASK_RUNNER<CEF_UIT>(),
         base::BindRepeating(&SettingsOwner::OnError, weak_factory_.GetWeakPtr())));
     cookies_ = base::MakeRefCounted<sr::RecordCookieStore>(stores_);
+    // Damage ends the profile whoever finds it, also when no store reports it.
+    files_->SetFailureObserver([post = base::BindPostTask(CEF_TASK_RUNNER<CEF_UIT>(),
+        base::BindRepeating(&SettingsOwner::OnError, weak_factory_.GetWeakPtr()))](sr::FileStatus status) {
+      post.Run(status);
+    });
   }
   ~SettingsOwner() override {
     CEF_REQUIRE_UIT(); prefs_->Invalidate();

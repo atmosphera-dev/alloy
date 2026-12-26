@@ -132,6 +132,7 @@ class SitePrefStore final : public NativePrefSource {
   struct Request;
   bool Admitted() const;
   FileStatus Fail(FileStatus status);
+  void FilesClosed();
   base::DictValue Snapshot() const;
   void Enqueue(std::unique_ptr<Request> request);
   void Pump();

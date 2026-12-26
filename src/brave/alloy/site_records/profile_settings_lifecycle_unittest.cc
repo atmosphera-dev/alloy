@@ -855,6 +855,35 @@ TEST_F(ProfileSettingsLifecycleTest, FilesClosedByDamageLeaveThePagesTheirServic
   EXPECT_EQ("encrypted", left.Next().BaseName().value()); EXPECT_TRUE(left.Next().empty());
 }
 
+// The background cleanup, or a store that only gets refusals afterwards, has nobody
+// to tell. A page that asks for nothing more must not stay open for ever.
+TEST_F(ProfileSettingsLifecycleTest, DamageThatItsFinderReportsToNobodyEndsTheProfile) {
+  std::unique_ptr<NativeProfileConfiguration> input;
+  PrepareFilterInput(profile_, tasks_, &input); ASSERT_TRUE(input); ASSERT_TRUE(input->BeginConstruction());
+  auto native = std::make_unique<TestingProfile>(); input->Attach(*native);
+  bool retired = false;
+  input->SetTeardownHandler(base::BindLambdaForTesting([&] {
+    EXPECT_FALSE(alloy::ProfileNavigationAllowed(*input));
+    native.reset(); input.reset(); retired = true;
+  }));
+  input->ConstructionFinished();
+  const GURL site("https://quiet.test/");
+  base::test::TestFuture<FileStatus, scoped_refptr<RecordShard>> opened;
+  GetRecordStores(*input)->Open(site, url::Origin::Create(site), StorePurpose::kCookies,
+      RecordStores::Admission::kCreate, base::DoNothing(), opened.GetCallback());
+  tasks_.RunUntilIdle(); ASSERT_TRUE(opened.IsReady());
+  auto [status, shard] = opened.Take();
+  ASSERT_EQ(FileStatus::kOk, status);
+  ASSERT_EQ(FileStatus::kOk, shard->files().CreateDirectory(shard->capability(), StorePurpose::kCookies, "d"));
+  shard->files().SetFaultForTesting([](PublishFence, const base::FilePath&) { return FileStatus::kIo; });
+  ASSERT_NE(FileStatus::kOk, shard->files().Sync());
+  ASSERT_FALSE(shard->files().unlocked());
+  shard.reset();
+  EXPECT_FALSE(retired);
+  tasks_.RunUntilIdle();
+  EXPECT_TRUE(retired); EXPECT_NE(ALLOY_PROFILE_UNLOCKED, profile_->GetState());
+}
+
 // The key of a deleted site is gone before browser UI hears of it.
 TEST_F(ProfileSettingsLifecycleTest, DeletingOneSiteNeverTakesServicesFromThePagesOfOthers) {
   const GURL site("https://deleted.test/");

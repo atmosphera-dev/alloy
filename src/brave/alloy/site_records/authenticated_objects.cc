@@ -457,7 +457,9 @@ FileStatus ObjectDirectory::WriteAllStaged(
   return batch.empty() ? FileStatus::kOk : write();
 }
 
-FileStatus ObjectDirectory::CreateStaged(BatchObject& object) {
+FileStatus ObjectDirectory::CreateStaged(BatchObject& object,
+                                         bool* no_descriptor) {
+  *no_descriptor = false;
   const auto name = ObjectName(object.id);
   // This object's own torn file, and no other, may make way for it.
   if (torn_.contains(object.id)) {
@@ -472,9 +474,11 @@ FileStatus ObjectDirectory::CreateStaged(BatchObject& object) {
       directory_.GetPlatformFile(), name.c_str(),
       O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)));
   if (!file.IsValid()) {
+    *no_descriptor = errno == EMFILE || errno == ENFILE;
     return WriteError();
   }
   object.file = std::move(file);
+  object.created = true;
   if (!object.file.WriteAndCheck(0, staged_.at(object.id).ciphertext)) {
     return WriteError();
   }
@@ -489,35 +493,48 @@ FileStatus ObjectDirectory::CreateStaged(BatchObject& object) {
 
 FileStatus ObjectDirectory::WriteBatch(base::span<BatchObject> batch) {
   const auto status = [&] {
-    for (auto& object : batch) {
-      const auto result = object.directory->CreateStaged(object);
-      if (result != FileStatus::kOk) {
-        return result;
+    auto open = batch.first(0u);
+    const auto flush = [&] {
+      const auto& last = *open.back().directory;
+      auto result = last.Fault(PublishFence::kObjectBatchWritten, last.path_);
+      for (auto& object : open) {
+        if (result != FileStatus::kOk) {
+          return result;
+        }
+        if (!object.file.Flush()) {
+          return WriteError();
+        }
+        object.file.Close();
+        result = object.directory->Fault(
+            PublishFence::kObjectSynced,
+            object.directory->path_.AppendASCII(ObjectName(object.id)));
       }
-    }
-    const auto& last = *batch.back().directory;
-    auto result = last.Fault(PublishFence::kObjectBatchWritten, last.path_);
-    if (result != FileStatus::kOk) {
       return result;
-    }
-    for (auto& object : batch) {
-      if (!object.file.Flush()) {
-        return WriteError();
+    };
+    size_t durable = 0;
+    for (size_t i = 0; i < batch.size(); ++i) {
+      bool no_descriptor = false;
+      auto result = batch[i].directory->CreateStaged(batch[i], &no_descriptor);
+      if (no_descriptor && i > durable) {
+        // Make do with what the process has left: finish the open ones first.
+        result = flush();
+        durable = i;
+        if (result == FileStatus::kOk) {
+          result = batch[i].directory->CreateStaged(batch[i], &no_descriptor);
+        }
       }
-      result = object.directory->Fault(
-          PublishFence::kObjectSynced,
-          object.directory->path_.AppendASCII(ObjectName(object.id)));
       if (result != FileStatus::kOk) {
         return result;
       }
+      open = batch.subspan(durable, i + 1 - durable);
     }
-    return FileStatus::kOk;
+    return flush();
   }();
   for (const auto& object : batch) {
     auto& directory = *object.directory;
     if (status == FileStatus::kOk) {
       directory.Unstage(directory.staged_.find(object.id));
-    } else if (object.file.IsValid() &&
+    } else if (object.created &&
                unlinkat(directory.directory_.GetPlatformFile(),
                         ObjectName(object.id).c_str(), 0) != 0 &&
                errno != ENOENT) {

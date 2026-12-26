@@ -1,5 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <functional>
@@ -323,6 +327,30 @@ TEST_F(RecordFileManyTest, EachStepIsDoneForAllBeforeTheNext) {
   EXPECT_EQ(kRecords + 1, std::ranges::count(seen, PublishFence::kObsoleteDirectorySynced));
 }
 
+// A batch is about speed. It must not need more descriptors than are left.
+TEST_F(RecordFileManyTest, PublishesWithFewFreeDescriptors) {
+  WriteAll('a');
+  ASSERT_EQ(FileStatus::kOk, fs_->Sync());
+  WriteAll('b');
+  rlimit before;
+  ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &before));
+  const int next = open("/dev/null", O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(next, 0);
+  close(next);
+  auto few = before;
+  few.rlim_cur = next + 6;
+  ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &few));
+  const auto status = fs_->Sync();
+  ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &before));
+  EXPECT_EQ(FileStatus::kOk, status);
+  files_.clear();
+  Lock();
+  Unlock();
+  for (int i = 0; i < kRecords; ++i) {
+    EXPECT_EQ(Pages(4, 'b'), Read(OpenIn(i, RecordOpen::kOpen), 5 * kPage));
+  }
+}
+
 // Threads that work on their own files of one profile.
 class RecordFileThreadsTest : public RecordFileManyTest {
  protected:
@@ -403,6 +431,7 @@ TEST_F(RecordFileThreadsTest, AChangeDuringAPublicationIsNotCoveredByIt) {
   Write(files_[0], 0, Pages(1, 'e'));
   EXPECT_EQ(FileStatus::kOk, files_[0]->Sync());
   late.join();
+  fs_->SetFaultForTesting({});
   EXPECT_EQ(FileStatus::kOk, answer);
   EXPECT_EQ(2, publications);
 }

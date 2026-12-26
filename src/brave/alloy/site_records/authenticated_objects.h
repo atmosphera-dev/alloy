@@ -266,11 +266,14 @@ class ObjectDirectory {
     raw_ptr<ObjectDirectory> directory;
     ObjectId id;
     base::File file;
+    // The file exists. It is closed as soon as it is durable.
+    bool created = false;
   };
   static FileStatus WriteAllStaged(
       base::span<ObjectDirectory* const> directories);
   static FileStatus WriteBatch(base::span<BatchObject> batch);
-  FileStatus CreateStaged(BatchObject& object);
+  // |no_descriptor| tells that nothing was done for want of one.
+  FileStatus CreateStaged(BatchObject& object, bool* no_descriptor);
 
   static constexpr size_t kStagingLimit = 8 * 1024 * 1024;
   const base::FilePath path_;

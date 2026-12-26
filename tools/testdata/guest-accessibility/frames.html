@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>AX_FRAMES</title>
+<button onclick="hold()">Hold page</button>
+<script>
+// A request that blocks the page's main thread until the server answers.
+function hold() {
+  const request = new XMLHttpRequest();
+  request.open('GET', '/hold', false);
+  request.send();
+}
+for (let i = 1; i <= 60; ++i) {
+  const frame = document.createElement('iframe');
+  frame.width = 90; frame.height = 30;
+  frame.srcdoc = '<button>Frame button ' + i + '</button>';
+  document.body.append(frame);
+}
+</script>

@@ -1682,6 +1682,11 @@
       "patch": "chromium/0293-accessibility-errors-are-not-fatal.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0294-describe-the-page-again.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

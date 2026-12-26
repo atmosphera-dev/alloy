@@ -49,7 +49,8 @@ are delivered atomically. A missing part or sequence gap invalidates the cached
 model and requests a complete snapshot; deltas cannot leave it permanently
 stale. Apps that reset their own bridge can explicitly call `Resync()`.
 An update from a page that does not fit the tree held in the guest is refused, and
-the guest asks for the whole tree again. It never ends the session.
+the guest asks for the whole tree again. It never ends the session. Every frame
+answers such a request, also when the next one comes before its answer arrived.
 
 A slow AX handler does not build an unbounded history queue. Pending updates
 coalesce into one complete current snapshot with decimal-string

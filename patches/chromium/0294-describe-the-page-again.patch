@@ -1,0 +1,44 @@
+--- a/content/renderer/accessibility/render_accessibility_impl.cc
++++ b/content/renderer/accessibility/render_accessibility_impl.cc
+@@ -439,6 +439,14 @@
+   FireLoadCompleteIfLoaded();
+ }
+ 
++void RenderAccessibilityImpl::DescribeAgain(uint32_t reset_token) {
++  DCHECK(ax_context_);
++  set_reset_token(reset_token);
++  ax_context_->MarkDocumentDirty();
++  FireLoadCompleteIfLoaded();
++  ScheduleImmediateAXUpdate();
++}
++
+ void RenderAccessibilityImpl::MarkWebAXObjectDirty(
+     const WebAXObject& obj,
+     ax::mojom::EventFrom event_from,
+--- a/content/renderer/accessibility/render_accessibility_impl.h
++++ b/content/renderer/accessibility/render_accessibility_impl.h
+@@ -105,6 +105,9 @@
+                blink::mojom::RenderAccessibility::HitTestCallback callback);
+   void PerformAction(const ui::AXActionData& data);
+   void Reset(uint32_t reset_token);
++  // Sends the whole tree with the new token. Unlike Reset(), it also does so
++  // for a document that is still loading, and when a tree is pending already.
++  void DescribeAgain(uint32_t reset_token);
+ 
+   // Called when accessibility mode changes so that any obsolete accessibility
+   // bundles for the old mode can be ignored.
+--- a/content/renderer/accessibility/render_accessibility_manager.cc
++++ b/content/renderer/accessibility/render_accessibility_manager.cc
+@@ -55,7 +55,11 @@
+ 
+   if (old_mode == new_mode) {
+     if (render_accessibility_) {
+-      render_accessibility_->set_reset_token(reset_token);
++      // The browser switched accessibility off and on again, and the new pipe
++      // came before the end of the old one was seen. The browser ignores every
++      // tree that was sent with an older token, so the page has to describe
++      // itself again.
++      render_accessibility_->DescribeAgain(reset_token);
+     }
+     return;
+   }

@@ -136,7 +136,7 @@ void Connector::Publish(bool snapshot, const ui::AXTreeID& id,
   }
 }
 void Connector::AccessibilityEventReceived(const ui::AXUpdatesAndEvents& details) {
-  if (!started_ || !Frame(details.ax_tree_id)) return;
+  if (!started_ || !Frame(details.ax_tree_id) || trees_.IsEarly(details)) return;
   if (!trees_.Update(details)) { trees_.Clear(); Publish(true); ResetNative(); return; }
   // A parent mutation can move a whole child frame, so publish a complete
   // snapshot when cross-frame bounds may have changed. Native events stay live.

@@ -99,6 +99,26 @@ TEST(GuestAccessibility, PartialUpdateIsRefusedAndTheNextWholeTreeIsTaken) {
   EXPECT_EQ(trees.Find(id), nullptr);
   EXPECT_TRUE(trees.Update(Initial(id)));
 }
+TEST(GuestAccessibility, TreeDataAloneIsNoMisfitWhileTheTreeIsAwaited) {
+  const auto id = ui::AXTreeID::CreateNewAXTreeID();
+  // The browser reports a new focus like this, also when no tree has come yet.
+  ui::AXUpdatesAndEvents focus;
+  focus.ax_tree_id = id;
+  focus.updates.resize(1);
+  focus.updates.front().has_tree_data = true;
+  focus.updates.front().tree_data.tree_id = id;
+  focus.updates.front().tree_data.focus_id = 2;
+  TreeStream trees;
+  EXPECT_TRUE(trees.IsEarly(focus));
+  // What a page sends has nodes. It must be the whole tree now.
+  EXPECT_FALSE(trees.IsEarly(Initial(id)));
+  ASSERT_TRUE(trees.Update(Initial(id)));
+  EXPECT_FALSE(trees.IsEarly(focus));
+  EXPECT_TRUE(trees.Update(focus));
+  EXPECT_EQ(trees.Find(id)->data().focus_id, 2);
+  trees.Clear();
+  EXPECT_TRUE(trees.IsEarly(focus));
+}
 TEST(GuestAccessibility, TreeRetirementCannotResurrectOriginalGeneration) {
   TreeStream trees;
   auto id = ui::AXTreeID::CreateNewAXTreeID();

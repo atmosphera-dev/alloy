@@ -204,7 +204,7 @@ def fit_step(values):
     and what the jump leaves unexplained."""
     def error(at):
         return spread(values[:at]) + spread(values[at:])
-    at = min(range(2, len(values) - 1), key=error)
+    at = min(range(1, len(values)), key=error)
     return at, error(at)
 
 
@@ -256,6 +256,9 @@ def check_av_sync(video_anchors, onsets, warmup_us=WARMUP_US, sync_ready_us=None
         return False, {'error': 'missing video anchors or audio onsets'}
     slots = [m for m, _, _ in assigned]
     slots_increasing = all(b > a for a, b in zip(slots, slots[1:]))
+    if not slots_increasing:
+        return False, {'error': 'audio slots out of order', 'rules': {'slots_increasing': False},
+                       'slots': slots}
     first_src = assigned[0][0] * SLOT_PERIOD_US + ONSET_OFFSET_US
     all_pairs = []
     steady_pairs = []
@@ -276,14 +279,13 @@ def check_av_sync(video_anchors, onsets, warmup_us=WARMUP_US, sync_ready_us=None
     if len(steady_pairs) < MIN_SYNC_PAIRS:
         return False, {
             'error': 'too few steady pairs',
-            'slots_increasing': slots_increasing,
             'all_pairs': len(all_pairs),
             'steady_pairs': len(steady_pairs),
             'all_offsets_us': [round(v, 1) for _, v in all_pairs],
         }
     stats = cue_statistics(steady_pairs)
     rules = {
-        'slots_increasing': slots_increasing,
+        'slots_increasing': True,
         'enough_pairs': stats['pairs'] >= MIN_SYNC_PAIRS,
         'max_abs_offset': stats['max_abs_offset_us'] <= MAX_ABS_OFFSET_US,
         'drift_change': abs(stats['drift_change_us']) <= MAX_ABS_DRIFT_US,

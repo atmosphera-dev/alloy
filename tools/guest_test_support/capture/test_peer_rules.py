@@ -167,15 +167,21 @@ class AvSyncTests(unittest.TestCase):
         self.assertGreater(rates[30_000], 0.98)
 
     def test_a_step_is_measured_wherever_it_is(self):
-        for at in range(2, 13):
+        for pairs, at in [(14, at) for at in range(1, 14)] + [(6, 1), (6, 5)]:
             for size, over in ((19_900, False), (22_000, True)):
-                with self.subTest(at=at, size=size):
-                    change, gradual = self.drift([-size / 2] * at + [size / 2] * (14 - at))
+                with self.subTest(pairs=pairs, at=at, size=size):
+                    change, gradual = self.drift([-size / 2] * at + [size / 2] * (pairs - at))
                     self.assertFalse(gradual)
                     self.assertEqual(size, change)
                     self.assertEqual(over, change > r.MAX_ABS_DRIFT_US)
         change, _ = self.drift(RECORDED_STEP)
         self.assertGreater(change, r.MAX_ABS_DRIFT_US)
+
+    def test_repeated_slots_fail(self):
+        ok, d = r.check_av_sync([[481, 19_240_000]], [[1, 19_240_000 + 40_000 * i] for i in range(6)],
+                                sync_ready_us=19_000_000)
+        self.assertFalse(ok)
+        self.assertFalse(d['rules']['slots_increasing'])
 
     def test_drift_is_measured_in_source_time(self):
         # Pairs without a video frame nearby are left out.

@@ -187,9 +187,15 @@ void RetireNativeSite(scoped_refptr<sr::SitePrefStore> prefs,
   if (!target) { std::move(done).Run(sr::FileStatus::kInvalid); return; }
   // Last step: native owners have let go of the site, and none of its encrypted
   // stores is open any more. Their keys are already gone, so nothing is saved.
+  // When a lock gives up on a store, the deletion ends as cancelled. An I/O error
+  // would close the settings journal too, and lose what the lock still saves.
   done = base::BindOnce([](scoped_refptr<sr::RecordStores> stores, GURL site,
                            sr::SitePrefStore::Completion done, sr::FileStatus status) {
-    stores->Retire(site, url::Origin::Create(site), base::BindOnce(std::move(done), status));
+    stores->Retire(site, url::Origin::Create(site), base::BindOnce(
+        [](sr::SitePrefStore::Completion done, sr::FileStatus status, bool closed) {
+          if (!closed && status == sr::FileStatus::kOk) status = sr::FileStatus::kCancelled;
+          std::move(done).Run(status);
+        }, std::move(done), status));
   }, std::move(stores), site, std::move(done));
   std::vector<content::BrowserContext*> native;
   std::vector<CefRefPtr<CefRequestContextImpl>> keepalive;
@@ -1045,7 +1051,10 @@ class AlloyProfileImpl final : public AlloyProfile {
   }
   /// Retire every site through the native barrier while retaining profile and callback ownership.
   bool DeleteAllSiteRecords(CefRefPtr<AlloyRecordDeletionCallback> callback) override {
-    if (!CONTEXT_STATE_VALID() || !CEF_CURRENTLY_ON_UIT() || !callback) return false;
+    return CONTEXT_STATE_VALID() && DeleteAllSites(std::move(callback));
+  }
+  bool DeleteAllSites(CefRefPtr<AlloyRecordDeletionCallback> callback) {
+    if (!CEF_CURRENTLY_ON_UIT() || !callback) return false;
     auto prefs = SettingsProjection();
     if (!prefs) {
       CEF_POST_TASK(CEF_UIT, base::BindOnce([](base::OnceClosure release,
@@ -1243,6 +1252,12 @@ void alloy::SetProfileStandaloneLockHookForTesting(CefRefPtr<AlloyProfile> profi
                                                   base::RepeatingClosure hook) {
   CHECK(profile);
   static_cast<AlloyProfileImpl*>(profile.get())->SetStandaloneLockHookForTesting(std::move(hook));
+}
+
+bool alloy::DeleteAllSiteRecordsForTesting(CefRefPtr<AlloyProfile> profile,
+                                           CefRefPtr<AlloyRecordDeletionCallback> callback) {
+  CHECK(profile);
+  return static_cast<AlloyProfileImpl*>(profile.get())->DeleteAllSites(std::move(callback));
 }
 
 void alloy::LockProfilesForBrowserClose() {

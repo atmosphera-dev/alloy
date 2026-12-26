@@ -211,17 +211,21 @@ TEST_F(RecordStoresTest, DeletedSiteClosesItsStoresAndStartsEmptyLater) {
   auto other = OpenNow(b_);
   Open(a_, waiting);
   const auto ticket = RetireKey(a_);
-  stores_->Retire(a_, url::Origin::Create(a_), base::BindLambdaForTesting([&] { retired = true; }));
+  stores_->Retire(a_, url::Origin::Create(a_), base::BindLambdaForTesting([&](bool closed) { retired = closed; }));
   EXPECT_EQ(FileStatus::kBusy, waiting.Get<0>());
   tasks_.RunUntilIdle();
   EXPECT_TRUE(closed);
   EXPECT_FALSE(retired);
   EXPECT_FALSE(store->Put("late"));
-  // Until the deletion ends, no new record of this site can appear.
-  Result during;
+  // Until the deletion ends, no new record of this site can appear. That is known
+  // at once, while the old store still has the site open.
+  Result during, elsewhere;
   Open(a_, during);
-  store.reset();
   EXPECT_EQ(FileStatus::kBusy, during.Get<0>());
+  Open(GURL("https://gamma.test/"), elsewhere);
+  EXPECT_EQ(FileStatus::kOk, elsewhere.Get<0>());
+  EXPECT_FALSE(retired);
+  store.reset();
   tasks_.RunUntilIdle();
   EXPECT_TRUE(retired);
   EXPECT_FALSE(HasRecord(a_));
@@ -245,7 +249,7 @@ TEST_F(RecordStoresTest, OpenThatCrossesARetirementIsAskedToCloseToo) {
   runner->StepIn(base::BindLambdaForTesting([&] {
     EXPECT_EQ(FileStatus::kOk, crossing.Get<0>());
   }));
-  stores_->Retire(a_, url::Origin::Create(a_), base::BindLambdaForTesting([&] { retired = true; }));
+  stores_->Retire(a_, url::Origin::Create(a_), base::BindLambdaForTesting([&](bool closed) { retired = closed; }));
   ASSERT_TRUE(crossing.IsReady());
   tasks_.RunUntilIdle();
   EXPECT_TRUE(closed);
@@ -323,6 +327,27 @@ TEST_F(RecordStoresTest, CloseAllGivesUpAtTheLimitAndLockThenRefusesTheStore) {
   EXPECT_FALSE(stuck.Put("too late"));
 }
 
+TEST_F(RecordStoresTest, RetirementsEndWhenCloseAllGivesUp) {
+  auto stuck = OpenNow(a_), other = OpenNow(b_);
+  base::test::TestFuture<bool> before, closed, after, unused_site;
+  stores_->Retire(a_, url::Origin::Create(a_), before.GetCallback());
+  // Alone it waits as long as it takes.
+  tasks_.FastForwardBy(kLimit * 10);
+  EXPECT_FALSE(before.IsReady());
+  stores_->CloseAll(kLimit, closed.GetCallback());
+  tasks_.FastForwardBy(kLimit - base::Milliseconds(1));
+  EXPECT_FALSE(before.IsReady());
+  tasks_.FastForwardBy(base::Milliseconds(1));
+  EXPECT_FALSE(closed.Get());
+  EXPECT_FALSE(before.Get());
+  // The next site of a delete-all does not start to wait again.
+  stores_->Retire(b_, url::Origin::Create(b_), after.GetCallback());
+  EXPECT_FALSE(after.Get());
+  const GURL unused("https://gamma.test/");
+  stores_->Retire(unused, url::Origin::Create(unused), unused_site.GetCallback());
+  EXPECT_TRUE(unused_site.Get());
+}
+
 TEST_F(RecordStoresTest, OpenThatCrossesCloseAllIsRefused) {
   Result result;
   Open(a_, result);
@@ -356,6 +381,18 @@ TEST_F(RecordStoresTest, CloseAllWaitsForASourceAndOpensStoresForItsLastChanges)
   EXPECT_TRUE(closed.Get());
   Reopen();
   EXPECT_EQ(std::vector<std::string>{"last change"}, NativeStore(OpenNow(a_)).Values());
+}
+
+TEST_F(RecordStoresTest, ASourceOpensNothingAfterTheLimit) {
+  auto source = stores_->AddSource();
+  base::test::TestFuture<bool> closed;
+  stores_->CloseAll(kLimit, closed.GetCallback());
+  tasks_.FastForwardBy(kLimit);
+  EXPECT_FALSE(closed.Get());
+  Result late;
+  stores_->Open(a_, url::Origin::Create(a_), StorePurpose::kCookies, RecordStores::Admission::kCreate,
+                base::DoNothing(), late.GetCallback(), source.get());
+  EXPECT_EQ(FileStatus::kDenied, late.Get<0>());
 }
 
 TEST_F(RecordStoresTest, FilesAreFoundWithoutOpeningAStore) {

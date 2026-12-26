@@ -331,7 +331,7 @@ TEST_F(RecordCookieStoreTest, ADeletedSiteStaysDeleted) {
   pipe_->Add(Cookie(a_, "unsaved", "three"));
   const auto ticket = RetireKey(a_);
   bool retired = false;
-  stores_->Retire(a_, url::Origin::Create(a_), base::BindLambdaForTesting([&] { retired = true; }));
+  stores_->Retire(a_, url::Origin::Create(a_), base::BindLambdaForTesting([&](bool closed) { retired = closed; }));
   // Requests of the site that were still running.
   pipe_->Add(Cookie(a_, "late", "four"));
   pipe_->UpdateAccessTime(Cookie(a_, "saved", "one"));
@@ -359,11 +359,11 @@ TEST_F(RecordCookieStoreTest, ADeletionDuringTheLoadIsAnsweredWithoutThatSite) {
   pipe_->Load(rest.GetCallback());
   pipe_->LoadForKey("alpha.test", own.GetCallback());
   const auto ticket = RetireKey(a_);
-  base::test::TestFuture<void> retired;
+  base::test::TestFuture<bool> retired;
   stores_->Retire(a_, url::Origin::Create(a_), retired.GetCallback());
   EXPECT_TRUE(own.Get().empty());
   EXPECT_EQ((Expected{{"beta.test other", "two"}}), Values(rest.Get()));
-  EXPECT_TRUE(retired.Wait());
+  EXPECT_TRUE(retired.Get());
   RecordDeletion deleted;
   EXPECT_EQ(FileStatus::kOk, files_->FinishRecordDeletion(ticket, &deleted));
   EXPECT_TRUE(errors_.empty());

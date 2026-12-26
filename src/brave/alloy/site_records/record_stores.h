@@ -124,13 +124,17 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   // content of all files at one moment.
   void Publish();
 
-  // After the record's key is gone. Asks this site's stores to close and runs
-  // `done` once none is left. Opens still waiting for this site are refused.
-  void Retire(const GURL& url, const url::Origin& origin, base::OnceClosure done);
+  // After the record's key is gone. Asks this site's stores to close, refuses
+  // every Open of this site until they have, and runs `done` with true once none
+  // is left. It has no limit of its own, but ends with false when CloseAll gives
+  // up: a lock never waits for a deletion that cannot finish.
+  void Retire(const GURL& url, const url::Origin& origin, base::OnceCallback<void(bool)> done);
 
   // Lock and quit: refuses further opens and asks all stores to close.
-  // `done` gets true when none is left, or false after `limit`. The caller then
-  // revokes the keys, so a store that is still open can only fail.
+  // `done` gets true when none is left, or false after `limit`. Then everything
+  // else that waits for a store ends with false as well, and so does every later
+  // Retire of a site in use. The caller revokes the keys, so a store that is still
+  // open can only fail.
   void CloseAll(base::TimeDelta limit, base::OnceCallback<void(bool)> done);
 
   // Runs `done` when no store is open or being opened and no source is left, at the latest after
@@ -156,6 +160,7 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   void Released(uint64_t lease);
   void SourceEnded();
   void Expire(uint64_t waiter);
+  void GiveUp(uint64_t waiter);
   // Frees the key, starts the next Open for it and returns finished waiters.
   std::vector<base::OnceClosure> Finish(const Key& key) EXCLUSIVE_LOCKS_REQUIRED(lock_);
   std::vector<base::OnceClosure> FinishWaiters() EXCLUSIVE_LOCKS_REQUIRED(lock_);
@@ -167,10 +172,13 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   // refusals are answers.
   FileStatus Report(FileStatus status) const;
   bool InUse(const std::string& domain) const EXCLUSIVE_LOCKS_REQUIRED(lock_);
+  bool Retiring(const std::string& domain) const EXCLUSIVE_LOCKS_REQUIRED(lock_);
   // The next two return work for the caller to run after it released the lock.
-  // `done` is part of it when nothing is in use.
+  // `done` is part of it when there is nothing to wait for. `expire` runs at the
+  // limit, unless the waiter has finished before.
+  using Expiry = void (RecordStores::*)(uint64_t waiter);
   [[nodiscard]] base::OnceClosure AddWaiter(std::string domain, base::TimeDelta limit,
-      base::OnceCallback<void(bool)> done) EXCLUSIVE_LOCKS_REQUIRED(lock_);
+      Expiry expire, base::OnceCallback<void(bool)> done) EXCLUSIVE_LOCKS_REQUIRED(lock_);
   // Refuses waiting opens, asks open stores to close and waits for them, as one
   // step: an open that finishes later finds the waiter and closes by itself.
   [[nodiscard]] std::vector<base::OnceClosure> Leave(std::string domain, FileStatus refusal,
@@ -180,6 +188,8 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   const ErrorCallback on_error_;
   mutable base::Lock lock_;
   bool closing_ GUARDED_BY(lock_) = false;
+  // The limit of CloseAll is over.
+  bool gave_up_ GUARDED_BY(lock_) = false;
   uint64_t next_id_ GUARDED_BY(lock_) = 0;
   size_t sources_ GUARDED_BY(lock_) = 0;
   // Keys that are open or being opened.

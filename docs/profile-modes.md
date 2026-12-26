@@ -12,6 +12,11 @@ falls back to the global context or another profile.
 | 2 | Memory-only | `AlloyCreateMemoryRequestContext(handler)` | Storage in RAM only, never read from a persistent parent or written to disk. Release every context/sharing reference to end the session |
 | 3 | Encrypted | `AlloyCreateEncryptedRequestContext(profile, handler, callback)` | The explicit unlocked profile's encrypted records; only callback OK supplies a context |
 
+**Limit in 0.2.0:** an encrypted profile keeps settings, permissions and its list
+of sites, but not yet what pages store: cookies, `localStorage`, IndexedDB,
+caches and service workers live in memory and end with the context, also on lock.
+Users have to sign in again after a restart.
+
 The stateless/memory factories follow `CefRequestContext::CreateContext`
 calling semantics and return null on refusal. Encrypted creation is asynchronous
 on browser UI after `CefInitialize`. Its callback can report cancellation even

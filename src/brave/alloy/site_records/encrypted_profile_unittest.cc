@@ -3,6 +3,7 @@
 #include "brave/alloy/site_records/encrypted_profile.h"
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -264,6 +265,41 @@ TEST_F(EncryptedProfileTest, TamperedKdfDescriptorIsRejectedBeforeProviderCall) 
   EXPECT_EQ(FileStatus::kIntegrity, profile_->Unlock(source));
   EXPECT_EQ(1, source.calls);  // Creation only.
   EXPECT_TRUE(profile_->KeysClearedForTesting());
+}
+
+TEST_F(EncryptedProfileTest, CrashLeftoversOfUnopenedRecordsGoInTheBackground) {
+  ExternalSource source;
+  const auto path = temp_.GetPath().AppendASCII("leftovers");
+  std::unique_ptr<EncryptedProfile> profile;
+  ASSERT_EQ(FileStatus::kOk, EncryptedProfile::Create(path, source, &profile));
+  std::vector<base::FilePath> leftovers;
+  for (const auto* site : {"https://one.example/", "https://two.example/"}) {
+    const GURL url(site);
+    RecordInfo record;
+    ASSERT_EQ(FileStatus::kOk, profile->files()->ResolveRecord(
+        url, url::Origin::Create(url), true, &record));
+    ObjectId id;
+    ASSERT_EQ(FileStatus::kOk, RandomId(&id));
+    leftovers.push_back(path.AppendASCII(ObjectName(record.directory))
+                            .AppendASCII(ObjectName(id)));
+  }
+  ASSERT_EQ(FileStatus::kOk, profile->Lock());
+  for (const auto& file : leftovers) {
+    ASSERT_TRUE(base::WriteFile(file, std::string(4112, 'x')));
+  }
+  ASSERT_EQ(FileStatus::kOk, profile->Unlock(source));
+  // No record is opened, listed or visited here, and no decay period is set.
+  const auto remain = [&] {
+    return std::ranges::any_of(leftovers, [](const auto& file) {
+      return base::PathExists(file);
+    });
+  };
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (remain() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_FALSE(remain());
+  EXPECT_TRUE(profile->unlocked());
 }
 
 TEST_F(EncryptedProfileTest, PrivateCapabilitiesCannotAdmitSiteActivityStores) {

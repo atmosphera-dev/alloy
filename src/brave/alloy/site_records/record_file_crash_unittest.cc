@@ -9,6 +9,7 @@
 #include <string>
 
 #include "base/command_line.h"
+#include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/test/multiprocess_test.h"
@@ -23,6 +24,8 @@ namespace {
 constexpr int kInjectedCrash = 73;
 constexpr auto kPurpose = StorePurpose::kIndexedDb;
 constexpr size_t kPayloadSize = 9000;
+// Small enough that the write itself has to put objects on disk early.
+constexpr size_t kSmallStagingLimit = 4 * 4112;
 
 SecretKey CrashTestKey() {
   ObjectId bytes;
@@ -45,6 +48,7 @@ MULTIPROCESS_TEST_MAIN(AlloyRecordCrashChild) {
   const auto receipt = command->GetSwitchValuePath("record-fault-receipt");
   const int target = ParseNumber(command->GetSwitchValueASCII("record-fault"));
   const bool deleting = command->HasSwitch("record-delete");
+  const bool early = command->HasSwitch("record-early-writes");
   if (target < 1) {
     return 1;
   }
@@ -63,6 +67,9 @@ MULTIPROCESS_TEST_MAIN(AlloyRecordCrashChild) {
                       RecordOpen::kOpen, &file) != FileStatus::kOk) {
     return 4;
   }
+  if (early) {
+    fs->SetStagingLimitForTesting(kSmallStagingLimit);
+  }
   int count = 0;
   fs->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
     if (++count == target) {
@@ -77,7 +84,12 @@ MULTIPROCESS_TEST_MAIN(AlloyRecordCrashChild) {
   FileStatus status;
   if (deleting) {
     RecordDeletion result;
-    status = fs->DeleteRecord(record.id, {}, &result);
+    // Objects that wait for a commit must not outlive their record either.
+    const std::string payload(kPayloadSize, 'N');
+    status = file->Write(0, base::as_byte_span(payload));
+    if (status == FileStatus::kOk) {
+      status = fs->DeleteRecord(record.id, {}, &result);
+    }
   } else {
     const std::string payload(kPayloadSize, 'N');
     status = file->Write(0, base::as_byte_span(payload));
@@ -94,7 +106,7 @@ namespace {
 
 class RecordFileCrashTest : public testing::Test {
  protected:
-  void RunEveryFence(bool deleting) {
+  void RunEveryFence(bool deleting, bool early) {
     std::set<PublishFence> covered;
     bool reached_acknowledgement = false;
     int crashes = 0;
@@ -114,6 +126,7 @@ class RecordFileCrashTest : public testing::Test {
       std::shared_ptr<RecordFile> file;
       ASSERT_EQ(FileStatus::kOk, fs->OpenFile(fs->Capability(record.id, kPurpose),
           kPurpose, "database", RecordOpen::kCreate, &file));
+      const auto directory = path.AppendASCII(ObjectName(record.directory));
       const std::string old(kPayloadSize, 'O');
       ASSERT_EQ(FileStatus::kOk, file->Write(0, base::as_byte_span(old)));
       ASSERT_EQ(FileStatus::kOk, file->Close());
@@ -126,6 +139,9 @@ class RecordFileCrashTest : public testing::Test {
       command.AppendSwitchASCII("record-fault", std::to_string(index));
       if (deleting) {
         command.AppendSwitch("record-delete");
+      }
+      if (early) {
+        command.AppendSwitch("record-early-writes");
       }
       auto child = base::SpawnMultiProcessTestChild("AlloyRecordCrashChild",
                                                      command, {});
@@ -156,10 +172,14 @@ class RecordFileCrashTest : public testing::Test {
         std::vector<RecordInfo> records;
         ASSERT_EQ(FileStatus::kOk, fs->ListRecords(&records));
         EXPECT_TRUE(records.empty());
+        EXPECT_FALSE(base::DirectoryExists(directory));
       } else {
         ASSERT_EQ(FileStatus::kOk, found);
         ASSERT_EQ(FileStatus::kOk, fs->OpenFile(fs->Capability(record.id, kPurpose),
             kPurpose, "database", RecordOpen::kOpen, &file));
+        // Whatever the crash left is gone with the first open: one namespace
+        // page, 3 data pages and 5 map pages.
+        EXPECT_EQ(9u, CountFiles(directory));
         std::vector<uint8_t> bytes(kPayloadSize);
         size_t read = 0;
         ASSERT_EQ(FileStatus::kOk, file->Read(0, bytes, &read));
@@ -192,8 +212,10 @@ class RecordFileCrashTest : public testing::Test {
                        PublishFence::kObsoleteDirectorySynced}) {
       EXPECT_TRUE(covered.contains(fence)) << static_cast<int>(fence);
     }
+    EXPECT_EQ(early, covered.contains(PublishFence::kEarlyObjectsWritten));
     if (!deleting) {
       EXPECT_TRUE(covered.contains(PublishFence::kObjectWritten));
+      EXPECT_TRUE(covered.contains(PublishFence::kObjectBatchWritten));
       EXPECT_TRUE(covered.contains(PublishFence::kObjectSynced));
     } else {
       EXPECT_TRUE(covered.contains(PublishFence::kRecordDirectoryUnlinked));
@@ -202,14 +224,31 @@ class RecordFileCrashTest : public testing::Test {
     RecordProperty("crashed_fence_occurrences", crashes);
     RecordProperty("covered_fence_types", static_cast<int>(covered.size()));
   }
+
+  static size_t CountFiles(const base::FilePath& directory) {
+    base::FileEnumerator files(directory, false, base::FileEnumerator::FILES);
+    size_t count = 0;
+    while (!files.Next().empty()) {
+      ++count;
+    }
+    return count;
+  }
 };
 
 TEST_F(RecordFileCrashTest, ActualProcessCrashAtEveryWritePublishFence) {
-  RunEveryFence(false);
+  RunEveryFence(false, false);
+}
+
+TEST_F(RecordFileCrashTest, ActualProcessCrashAtEveryFenceWithEarlyWrites) {
+  RunEveryFence(false, true);
 }
 
 TEST_F(RecordFileCrashTest, ActualProcessCrashAtEveryDeletionPublishFence) {
-  RunEveryFence(true);
+  RunEveryFence(true, false);
+}
+
+TEST_F(RecordFileCrashTest, ActualProcessCrashAtEveryDeletionFenceWithEarlyWrites) {
+  RunEveryFence(true, true);
 }
 
 }  // namespace

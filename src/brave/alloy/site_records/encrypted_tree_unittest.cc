@@ -132,6 +132,7 @@ TEST_F(EncryptedTreeTest, MissingOrReplayedChildIsNeverAnAbsentKey) {
   ASSERT_EQ(FileStatus::kOk, tree_->Put(root, a, current, &root));
   const auto current_leaf = root;
   ASSERT_EQ(FileStatus::kOk, tree_->Put(root, b, current, &root));
+  ASSERT_EQ(FileStatus::kOk, directory_->Sync());
   auto bytes = base::ReadFileToBytes(
       temp_.GetPath().AppendASCII(ObjectName(old_leaf.id)));
   ASSERT_TRUE(bytes);
@@ -168,6 +169,9 @@ TEST_F(EncryptedTreeTest, FailedPathCopyCannotChangeCommittedRoot) {
   const std::vector<uint8_t> old{1, 2, 3};
   const std::vector<uint8_t> fresh{4, 5, 6};
   ASSERT_EQ(FileStatus::kOk, tree_->Put(root, key, old, &root));
+  ASSERT_EQ(FileStatus::kOk, directory_->Sync());
+  // Write each page as it is sealed, so the fault hits the path copy itself.
+  directory_->SetStagingLimitForTesting(0);
   directory_->SetFaultForTesting(
       [](PublishFence fence, const base::FilePath&) {
         return fence == PublishFence::kObjectSynced ? FileStatus::kIo

@@ -327,6 +327,19 @@ def damage_all(profile):
             pass
 
 
+def damage_after(needed, profile):
+    """A hook for `on_move` that damages this profile once, when a page asks for document `needed`. Requests
+    have threads of their own, and one can still be running when the next run has begun."""
+    lock, done = threading.Lock(), []
+
+    def on_move(number):
+        with lock:
+            if number >= needed and not done:
+                done.append(number)
+                damage_all(profile)
+    return on_move
+
+
 def met_while_navigating(closed, needed):
     """Whether a profile closed itself with an error after its pages had committed `needed` documents."""
     return bool(closed) and closed['result'] in DAMAGE_RESULTS and closed['moves'] >= needed
@@ -643,13 +656,9 @@ class Whole:
     def damaged_while_navigating(self, original, page):
         """Two pages commit one document after the other. Damage comes in between, so a commit is always near."""
         for number in range(MOVING_RUNS):
-            run, copy, once = f'moving-{number}', self.root/f'moving-{number}', threading.Lock()
+            run, copy = f'moving-{number}', self.root/f'moving-{number}'
             shutil.copytree(original, copy)
-
-            def on_move(moves):
-                if moves >= MOVES_BEFORE_DAMAGE and once.acquire(blocking=False):
-                    damage_all(copy)
-            WriterHandler.on_move = on_move
+            WriterHandler.on_move = damage_after(MOVES_BEFORE_DAMAGE, copy)
             try:
                 self.phase(run, 'data-damaged', copy, None, urls=[page+'moving', page+'moving'])
             finally:
@@ -657,7 +666,7 @@ class Whole:
             closed = self.event(run, 'closed')
             self.boolean(10, 'damage while pages navigate closes the profile with an error', run,
                          met_while_navigating(closed, MOVES_BEFORE_DAMAGE), closed)
-            shutil.rmtree(copy)
+            shutil.rmtree(copy, ignore_errors=True)  # A last request may still be at it.
 
     def closed_with_error(self, run, file, name):
         """Whether the profile closed by itself. It then has to say why."""

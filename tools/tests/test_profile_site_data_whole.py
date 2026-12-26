@@ -80,6 +80,21 @@ class WholeSiteDataTest(unittest.TestCase):
             whole.damage_all(Path(root))
             self.assertEqual([b'abbd', b'effh', b''], [file.read_bytes() for file in files])
 
+    def test_each_hook_damages_its_own_profile_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            files = [Path(root)/name/'file' for name in ('first', 'second')]
+            for file in files:
+                file.parent.mkdir()
+                file.write_bytes(b'abcd')
+            first, second = (whole.damage_after(20, file.parent) for file in files)
+            first(19)
+            self.assertEqual([b'abcd', b'abcd'], [file.read_bytes() for file in files])
+            for number in (20, 21):
+                first(number)
+            self.assertEqual([b'abbd', b'abcd'], [file.read_bytes() for file in files])
+            second(20)
+            self.assertEqual([b'abbd', b'abbd'], [file.read_bytes() for file in files])
+
     def test_damage_counts_only_when_pages_have_navigated(self):
         for closed, met in ((None, False), (dict(result=4, moves=0), False), (dict(result=4, moves=19), False),
                             (dict(result=0, moves=40), False), (dict(result=1, moves=40), False),

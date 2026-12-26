@@ -160,8 +160,10 @@ translation for these failures. A native adapter must preserve this distinction.
 ### A full disk
 
 A store asks for room before it adds data. When less than the reserve of 32 MiB
-would remain after everything that still waits, the write is refused with
-`kNoSpace`. Nothing has changed then and the profile stays open. Reading,
+would remain after everything that was accepted and still has to be written, the
+write is refused with `kNoSpace`. That counts staged objects, buffered appends,
+new entries of changed files, and the room to undo open SQLite transactions.
+Nothing has changed then and the profile stays open. Reading,
 truncating, renaming and removing still work, and so do settings, visits and
 site deletion, which live on the reserve. Creating an empty file may use half of
 it, because SQLite creates its log to read a database. Free inodes count too. A

@@ -184,19 +184,27 @@ void SecretKey::Clear() {
 void Cleanse(base::span<uint8_t> bytes) {
   OPENSSL_cleanse(bytes.data(), bytes.size());
 }
-bool HasRoomToWrite(const DiskSpace& space,
-                    uint64_t staged_bytes,
-                    uint64_t write_bytes) {
-  // An object is 16 bytes longer than a page, so it takes two 4 KiB blocks. A
-  // page of content needs itself and two map pages; both ends of a write can
+uint64_t SealedContentBound(uint64_t content_bytes) {
+  // A page of content needs itself and two map pages; both ends of a write can
   // be partial. The rest covers the search paths up to the root.
-  constexpr uint64_t kObjectCost = 2 * kRecordChunkSize;
   constexpr uint64_t kPathObjects = 64;
+  return (3 * (content_bytes / kRecordChunkSize + 2) + kPathObjects) *
+         kCipherSize;
+}
+uint64_t SealedEntryBound() {
+  // Names are spread evenly by their keyed hash, so a search path is short, and
+  // the files of one publication share most of theirs.
+  return 16 * kCipherSize;
+}
+bool HasRoomToWrite(const DiskSpace& space,
+                    uint64_t waiting_bytes,
+                    uint64_t write_bytes) {
+  // An object is 16 bytes longer than a page, so it takes two 4 KiB blocks.
+  constexpr uint64_t kObjectCost = 2 * kRecordChunkSize;
   constexpr uint64_t kReserve = 32 * 1024 * 1024 / kObjectCost;
   const uint64_t reserve = write_bytes ? kReserve : kReserve / 2;
-  const uint64_t objects = reserve + staged_bytes / kCipherSize +
-                           3 * (write_bytes / kRecordChunkSize + 2) +
-                           kPathObjects;
+  const uint64_t objects =
+      reserve + (waiting_bytes + SealedContentBound(write_bytes)) / kCipherSize;
   return (!space.bytes || *space.bytes >= objects * kObjectCost) &&
          (!space.files || *space.files >= objects);
 }
@@ -493,11 +501,12 @@ FileStatus ObjectDirectory::WriteBatch(base::span<const ObjectId> ids) {
 
 void ObjectDirectory::Retire(const ObjectId& id) {
   const auto staged = staged_.find(id);
+  const bool written = staged == staged_.end();
   const bool torn = torn_.erase(id);
-  if (staged != staged_.end()) {
+  if (!written) {
     Unstage(staged);
   }
-  if (staged == staged_.end() || torn) {
+  if (written || torn) {
     obsolete_.insert(id);
   }
 }

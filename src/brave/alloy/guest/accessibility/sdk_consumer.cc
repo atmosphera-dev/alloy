@@ -20,9 +20,128 @@ void Event(const char* name, CefRefPtr<CefDictionaryValue> details = nullptr) {
   std::lock_guard guard(output_mutex);
   std::cout << "GUEST_AX_EVENT " << CefWriteJSON(value, JSON_WRITER_DEFAULT).ToString() << std::endl;
 }
+// Starts every endpoint of a view in OnReady, right behind a navigation, and
+// reports what each one delivers for the page. |url| is empty for a popup: its
+// page navigates by itself.
+class Starts final : public AlloyGuestViewHandler, public AlloyGuestStreamHandler,
+                     public AlloyGuestAccessibilityHandler, public AlloyGuestIntegrationHandler,
+                     public AlloyGuestMediaHandler {
+ public:
+  Starts(std::string name, std::string url) : name_(std::move(name)), url_(std::move(url)) {}
+  void OnReady(CefRefPtr<AlloyGuestView> view) override {
+    stream_ = view->GetStream(); ax_ = view->GetAccessibility();
+    auto integration = view->GetIntegration(); auto media = view->GetMedia();
+    if (!url_.empty()) view->Navigate(url_);
+    const bool queued = stream_ && stream_->Start(this, 2, 32 * 1024 * 1024) &&
+        stream_->Configure(640, 480, 1, 30) && ax_ && ax_->Start(this) &&
+        integration && integration->Start(this) &&
+        media && media->Start(this, 48000, CEF_CHANNEL_LAYOUT_STEREO, 480, 64, 1024 * 1024);
+    if (!queued) OnUnavailable();
+  }
+  void OnTitleChanged(CefRefPtr<AlloyGuestView>, uint64_t, const CefString& title) override {
+    auto data = CefDictionaryValue::Create(); data->SetString("title", title); Report("start-title", data);
+  }
+  void OnNavigationComplete(CefRefPtr<AlloyGuestView>, uint64_t, uint64_t document, int status) override {
+    auto data = CefDictionaryValue::Create(); data->SetString("document", std::to_string(document));
+    data->SetInt("status", status); Report("start-load", data);
+  }
+  void OnNavigationStateChanged(CefRefPtr<AlloyGuestView>, const CefString&, bool, bool, bool) override {}
+  void OnClosed(CefRefPtr<AlloyGuestView>, const CefString&) override {
+    std::lock_guard guard(mutex_); stream_ = nullptr; ax_ = nullptr;
+  }
+  void OnConfigured(uint64_t generation, int width, int height, double) override {
+    auto data = CefDictionaryValue::Create(); data->SetString("geometry", std::to_string(generation));
+    data->SetInt("width", width); data->SetInt("height", height); Report("start-configured", data);
+  }
+  void OnFrame(CefRefPtr<AlloyGuestFrame> frame) override {
+    { std::lock_guard guard(mutex_); if (frame->GetDocumentId() <= pictured_) return; pictured_ = frame->GetDocumentId(); }
+    auto data = CefDictionaryValue::Create(); data->SetString("document", std::to_string(frame->GetDocumentId()));
+    Report("start-frame", data);
+    Act();
+  }
+  void OnInteraction(CefRefPtr<AlloyGuestInteraction>) override {}
+  void OnPopup(bool, const CefRect&, uint64_t) override {}
+  void OnWindowOpen(CefRefPtr<AlloyGuestPopup> popup, const CefString&, const CefString&,
+                    int, bool, const CefRect&) override { popup->Attach(640, 480, 1, new Starts("popup", "")); }
+  void OnWindowRetired(uint64_t, const CefString&) override {}
+  void OnCursor(int, CefRefPtr<CefBinaryValue>, int, int, int, int, double, uint64_t) override {}
+  void OnImeBounds(const CefRange&, const std::vector<CefRect>&, uint64_t) override {}
+  // The tree is there when it holds a button. A page's "Open popup" button is
+  // pressed; in every other page a click with the right button asks for a menu.
+  void OnUpdate(CefRefPtr<CefDictionaryValue> update) override {
+    auto trees = update->GetList("trees");
+    for (size_t i = 0; trees && i < trees->GetSize(); ++i) {
+      auto tree = trees->GetDictionary(i);
+      auto nodes = tree->GetList("nodes");
+      for (size_t j = 0; nodes && j < nodes->GetSize(); ++j) {
+        auto node = nodes->GetDictionary(j);
+        if (node->GetString("role") != "button") continue;
+        std::lock_guard guard(mutex_);
+        button_ = CefDictionaryValue::Create();
+        for (const char* key : {"document", "geometry"}) button_->SetString(key, update->GetString(key));
+        button_->SetString("tree", tree->GetString("id"));
+        button_->SetString("tree_generation", tree->GetString("generation"));
+        button_->SetInt("node", node->GetInt("id"));
+        button_->SetString("node_generation", node->GetString("generation"));
+        button_->SetString("name", node->GetString("name"));
+      }
+    }
+    Act();
+  }
+  void OnMenuRequest(CefRefPtr<AlloyGuestMenuRequest>) override { Report("start-menu"); }
+  void OnClipboardRequest(CefRefPtr<AlloyGuestClipboardRequest>) override {}
+  void OnDragRequest(CefRefPtr<AlloyGuestDragRequest>) override {}
+  void OnFullscreenRequest(CefRefPtr<AlloyGuestFullscreenRequest>) override {}
+  void OnFullscreenChanged(uint64_t, uint64_t, bool) override {}
+  void OnDragOperationChanged(int, uint64_t) override {}
+  void OnRequestEnded(uint64_t, const CefString&) override {}
+  void OnFileSelection(CefRefPtr<AlloyGuestFileSelection>) override {}
+  void OnDownloadProgress(const CefString&, const CefString&, int64_t, int64_t) override {}
+  void OnAudioPacket(CefRefPtr<AlloyGuestAudioPacket>) override {}
+  void OnStreamState(const CefString& state, uint64_t) override {
+    if (state == "configured") Report("start-media");
+  }
+  void OnClockSample(int64_t, uint64_t, uint64_t) override {}
+  void OnUnavailable() override { Report("start-unavailable"); }
+  void OnClosed() override { Report("start-endpoint-closed"); }
+
+ private:
+  static uint64_t Number(CefRefPtr<CefDictionaryValue> data, const char* key) {
+    return std::stoull(data->GetString(key).ToString());
+  }
+  void Report(const char* name, CefRefPtr<CefDictionaryValue> data = nullptr) {
+    if (!data) data = CefDictionaryValue::Create();
+    data->SetString("view", name_); Event(name, data);
+  }
+  void Act() {
+    std::lock_guard guard(mutex_);
+    const uint64_t document = button_ ? Number(button_, "document") : 0;
+    if (!document || document != pictured_ || acted_ == document || !stream_) return;
+    acted_ = document;
+    auto data = CefDictionaryValue::Create(); data->SetString("name", button_->GetString("name"));
+    data->SetString("document", button_->GetString("document"));
+    Report("start-tree", data);
+    const uint64_t geometry = Number(button_, "geometry");
+    if (button_->GetString("name") == "Open popup") {
+      ax_->SendAction("app", document, geometry, button_->GetString("tree"), Number(button_, "tree_generation"),
+                      button_->GetInt("node"), Number(button_, "node_generation"), "default", "", 0, 0, 1);
+      return;
+    }
+    stream_->SendPointer("app", document, geometry, 0, 300, 300, "down", 2, 1, 0, 1);
+    stream_->SendPointer("app", document, geometry, 0, 300, 300, "up", 2, 1, 0, 1);
+  }
+  const std::string name_, url_;
+  std::mutex mutex_;
+  CefRefPtr<AlloyGuestStream> stream_;
+  CefRefPtr<AlloyGuestAccessibility> ax_;
+  CefRefPtr<CefDictionaryValue> button_;
+  uint64_t pictured_ = 0, acted_ = 0;
+  IMPLEMENT_REFCOUNTING(Starts);
+};
 class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
                   public AlloyGuestAccessibilityHandler, public AlloyGuestStreamHandler {
  public:
+  explicit App(std::string navigate_first) : navigate_first_(std::move(navigate_first)) {}
   bool Start() {
     auto settings = AlloyCreateGuestSettings("memory", "keep", "unavailable", true, "");
     auto session = AlloyStartGuestSession(settings, this);
@@ -37,7 +156,9 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
     Event("prepared", data); session->Accept();
   }
   void OnStateChanged(CefRefPtr<AlloyGuestSession> session, const CefString& state) override {
-    if (state == "ACTIVE") session->CreateView(800, 600, this);
+    if (state != "ACTIVE") return;
+    if (navigate_first_.empty()) session->CreateView(800, 600, this);
+    else session->CreateView(640, 480, new Starts("app", navigate_first_));
   }
   void OnClosed(CefRefPtr<AlloyGuestSession>, const CefString& reason) override {
     auto data = CefDictionaryValue::Create(); data->SetString("reason", reason); Event("closed", data);
@@ -139,6 +260,7 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
     const auto parsed = std::from_chars(text.data(), text.data() + text.size(), result);
     return parsed.ec == std::errc() && parsed.ptr == text.data() + text.size() ? result : 0;
   }
+  const std::string navigate_first_;
   std::mutex mutex_; std::condition_variable cv_;
   bool closed_ = false;
   CefRefPtr<AlloyGuestSession> session_;
@@ -148,10 +270,11 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
   IMPLEMENT_REFCOUNTING(App);
 };
 }
-int main() {
+int main(int argc, char** argv) {
   const char* hash = cef_api_hash(CEF_API_VERSION, 0);
   if (!hash || std::string(hash) != CEF_API_HASH_PLATFORM) return 2;
-  CefRefPtr<App> app = new App;
+  if (argc != 1 && (argc != 3 || std::string(argv[1]) != "--navigate-first")) return 2;
+  CefRefPtr<App> app = new App(argc == 3 ? argv[2] : "");
   if (!app->Start()) return 3;
   std::string line;
   while (std::getline(std::cin, line)) {

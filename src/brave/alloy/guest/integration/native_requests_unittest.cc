@@ -10,10 +10,44 @@
 #include "base/functional/callback_helpers.h"
 #include "content/public/test/browser_task_environment.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "ui/base/clipboard/clipboard_monitor.h"
+#include "ui/base/clipboard/clipboard_observer.h"
 
 namespace alloy::guest::integration {
 namespace {
 constexpr Owner kOwner{1, 2, 3, 4};
+
+struct ClipboardNews final : ui::ClipboardObserver {
+  ClipboardNews() { ui::ClipboardMonitor::GetInstance()->AddObserver(this); }
+  ~ClipboardNews() override { ui::ClipboardMonitor::GetInstance()->RemoveObserver(this); }
+  void OnClipboardDataChanged() override { ++count; }
+  int count = 0;
+};
+
+// A changed clipboard is news for the view, so a document that is still loading
+// must not swallow it. The same call for a document's content is still refused.
+TEST(GuestNativeRequests, ClipboardChangeIsHeardWhileADocumentLoads) {
+  content::BrowserTaskEnvironment tasks;
+  ClipboardNews news;
+  bool document_ready = true;
+  NativeRequests requests(kOwner, [](Owner, auto, auto) {},
+      [&](Owner) { return document_ready; }, [] { return 42; }, [] { return 5; }, {},
+      std::make_shared<ViewReferee>(kOwner.view));
+  std::vector<ProviderResult> results;
+  const auto call = [&](const std::string& operation, const std::string& payload = {}) {
+    requests.Call(kOwner, operation, payload,
+                  [&](ProviderResult result, auto) { results.push_back(result); });
+  };
+  call("clipboard-changed");  // Nobody has started the endpoint.
+  EXPECT_EQ(0, news.count);
+  call("start");
+  document_ready = false;
+  call("clipboard-changed");
+  EXPECT_EQ(1, news.count);
+  call("cancel-publication", "1");
+  EXPECT_EQ((std::vector{ProviderResult::kUnavailable, ProviderResult::kOk,
+                         ProviderResult::kOk, ProviderResult::kCancelled}), results);
+}
 
 TEST(GuestNativeRequests, AsyncActionEndsOnceAcrossCompletionSwitchAndClose) {
   content::BrowserTaskEnvironment tasks;

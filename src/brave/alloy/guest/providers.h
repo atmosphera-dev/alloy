@@ -7,6 +7,7 @@
 #include <string_view>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -80,11 +81,11 @@ Provider DevToolsProvider(ProviderCall call = {});
 class Providers {
  public:
   using Owns = std::function<bool(const Owner&)>;
-  // Whether the view still exists, whatever its current document.
-  using Lives = std::function<bool(uint64_t view)>;
+  // The view's owner of now, or nothing when the view no longer exists.
+  using Current = std::function<std::optional<Owner>(uint64_t view)>;
   // Post must schedule onto the owning session sequence from any thread.
   using Post = std::function<void(std::function<void()>)>;
-  Providers(Owns owns, Lives lives, Post post);
+  Providers(Owns owns, Current current, Post post);
   ~Providers();
   Providers(const Providers&) = delete;
   Providers& operator=(const Providers&) = delete;
@@ -93,6 +94,9 @@ class Providers {
   bool Install(Feature feature, Provider provider);
   void Admit();
   bool Available(Feature feature) const;
+  // A provider gets the setup of an endpoint (IsEndpointSetup) with the view's
+  // owner of now, whatever document the app knew when it sent the call. Every
+  // other call keeps the owner it was sent with.
   void Invoke(Feature feature, Owner owner, const std::string& operation,
                const std::string& payload, ProviderReply reply,
                DeliveryCheck check = {}, base::ScopedFD resource = {});
@@ -107,7 +111,7 @@ class Providers {
   struct Lifetime;
   void CancelMatching(const std::function<bool(const Pending&)>& matches);
   Owns owns_;
-  Lives lives_;
+  Current current_;
   Post post_;
   bool admitted_ = false;
   bool closed_ = false;

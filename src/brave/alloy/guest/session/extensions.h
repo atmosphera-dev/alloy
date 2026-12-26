@@ -65,10 +65,23 @@ inline constexpr char kGetStatusReadiness[] = "get-data-readiness";
 inline constexpr char kObserveStatusReadiness[] = "observe-data-readiness";
 inline constexpr char kStatusReadinessChanged[] = "data-readiness-changed";
 inline constexpr char kGetStatusProtection[] = "get-effective-protection";
+// An endpoint's start and its settings belong to the view as well: a start that
+// a navigation overtakes must still start the endpoint, for the new document.
+inline bool IsEndpointSetup(Feature feature, std::string_view operation) {
+  switch (feature) {
+    case Feature::kStream: return operation == "start" || operation == "configure";
+    case Feature::kAccessibility: return operation == "start" || operation == "resync";
+    case Feature::kIntegration:
+      return operation == "start" || operation == "stop" || operation == "clipboard-changed";
+    case Feature::kMedia: return operation == "start" || operation == "clock";
+    default: return false;
+  }
+}
 inline bool IsViewScopedCall(Feature feature, std::string_view operation) {
   return ((feature == Feature::kCapture || feature == Feature::kDevTools) &&
           !operation.empty()) ||
-         (feature == Feature::kStatus && operation == kGetStatusProtection);
+         (feature == Feature::kStatus && operation == kGetStatusProtection) ||
+         IsEndpointSetup(feature, operation);
 }
 inline bool IsSessionScopedCall(Feature feature, std::string_view operation) {
   return feature == Feature::kGuard ||

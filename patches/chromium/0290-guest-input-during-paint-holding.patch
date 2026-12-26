@@ -1,0 +1,29 @@
+--- a/content/browser/renderer_host/render_widget_host_impl.cc
++++ b/content/browser/renderer_host/render_widget_host_impl.cc
+@@ -135,6 +135,7 @@
+ #include "third_party/abseil-cpp/absl/container/flat_hash_map.h"
+ #include "third_party/blink/public/common/input/synthetic_web_input_event_builders.h"
+ #include "third_party/blink/public/common/storage_key/storage_key.h"
++#include "third_party/blink/public/common/switches.h"
+ #include "third_party/blink/public/common/widget/constants.h"
+ #include "third_party/blink/public/common/widget/visual_properties.h"
+ #include "third_party/blink/public/mojom/drag/drag.mojom.h"
+@@ -1656,12 +1657,16 @@
+ }
+ 
+ void RenderWidgetHostImpl::InitializePaintHolding(bool active) {
+-  if (!active) {
++  if (!active || base::CommandLine::ForCurrentProcess()->HasSwitch(
++                     blink::switches::kAllowPreCommitInput)) {
+     // Input router remains inactive in the post-navigation page while
+     // paint-holding shows the user a snapshot of previous page.  If
+     // paint-holding is not active, there is no need to hold back input from the
+-    // new page.
++    // new page. Nor is there in an Alloy guest, which sets the switch: its
++    // input names the document it is meant for.
+     input_router()->MakeActive();
++  }
++  if (!active) {
+     return;
+   }
+ 

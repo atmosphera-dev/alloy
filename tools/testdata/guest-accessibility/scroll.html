@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>AX_SCROLL</title>
+<style>body { margin:0; height:4000px; } button { position:absolute; width:180px; height:40px; } #box { position:absolute; left:20px; top:100px; width:400px; height:200px; overflow:auto; } #inside { height:2000px; }</style>
+<button aria-label="Visible button" style="left:20px;top:20px" onclick="settled()">Visible</button>
+<div id="box"><div id="inside"></div><button id="boxed" aria-label="Boxed button" style="left:10px;top:1500px">Boxed</button></div>
+<button id="far" aria-label="Far button" style="left:20px;top:3000px">Far</button>
+<script>
+const box = document.getElementById('box');
+let scrolls = 0;
+function within(id, area) {
+  const r = document.getElementById(id).getBoundingClientRect();
+  return r.height > 0 && r.top >= area.top && r.bottom <= area.bottom;
+}
+const view = () => ({top: 0, bottom: innerHeight});
+box.addEventListener('scroll', () => { ++scrolls; fetch('/scrolled?area=box&visible=' + within('boxed', box.getBoundingClientRect())); });
+document.addEventListener('scroll', () => { ++scrolls; fetch('/scrolled?area=page&visible=' + within('far', view())); });
+// Scroll events run with the next frame, so two frames later any scroll has been seen.
+function settled() {
+  requestAnimationFrame(() => requestAnimationFrame(() => fetch('/settled?scrolls=' + scrolls)));
+}
+</script>

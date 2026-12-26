@@ -32,7 +32,8 @@ class Fixture(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
         url = urlparse(self.path)
         if url.path in ('/clicked', '/frame-clicked', '/nested-clicked', '/replacement-clicked',
-                        '/focused', '/frame-focused', '/frame-removed', '/text', '/range'):
+                        '/focused', '/frame-focused', '/frame-removed', '/text', '/range',
+                        '/scrolled', '/settled'):
             with self.server.lock:
                 self.server.receipts.append({'path': url.path, 'query': parse_qs(url.query)})
             self.send_response(204)
@@ -65,7 +66,7 @@ class Process:
             line, self.buffer = self.buffer.split(b'\n', 1)
             if line.startswith(self.prefix):
                 event = json.loads(line[len(self.prefix):])
-                assert event['event'] not in ('failed', 'unavailable', 'invalid-command'), event
+                assert event['event'] not in ('failed', 'unavailable', 'start-unavailable', 'invalid-command'), event
                 self.events.append(event)
                 if event['event'] == 'update':
                     if event['snapshot']:
@@ -129,12 +130,12 @@ class Process:
         assert receipt['capture_us'] == '1234567', receipt
         return receipt
 
-    def close(self):
+    def close(self, endpoints=2):
         if self.child.poll() is None:
             self.send({'op': 'quit'})
         closed = self.wait('closed')
         assert closed['reason'] == 'closed', closed
-        assert sum(v['event'] == 'endpoint-closed' for v in self.events) == 2, self.events[-8:]
+        assert sum(v['event'] == 'endpoint-closed' for v in self.events) == endpoints, self.events[-8:]
         assert self.child.wait(timeout=60) == 0
 
     def dispose(self):
@@ -290,6 +291,57 @@ def native(out, evidence, base, server):
         client.dispose()
 
 
+def starts(out, evidence, url, views):
+    """Endpoints started right behind a navigation all serve the page it leads to."""
+    evidence.mkdir()
+    client = Process([str(out / 'alloy_guest_accessibility_consumer'), '--navigate-first', url],
+                     environment(evidence / 'runtime', out), evidence, 'GUEST_AX_EVENT ')
+    results = {}
+    try:
+        for view, button in views:
+            def of_view(value):
+                return value['view'] == view
+            tree = client.wait('start-tree', lambda v: of_view(v) and v['name'] == button)
+            client.wait('start-configured', lambda v: of_view(v) and (v['width'], v['height']) == (640, 480))
+            client.wait('start-frame', lambda v: of_view(v) and v['document'] == tree['document'])
+            client.wait('start-media', of_view)
+            if button != 'Open popup':
+                client.wait('start-menu', of_view)
+            results[view] = tree
+        client.close(endpoints=0)
+        # Every view has stream, accessibility, integration and media.
+        assert sum(v['event'] == 'start-endpoint-closed' for v in client.events) == 4 * len(views), client.events[-8:]
+        return results
+    finally:
+        client.dispose()
+
+
+def scroll_visible(out, evidence, base, server):
+    """The element ends inside the visible area; one that is visible already does not move."""
+    evidence.mkdir()
+    client = Process([str(out / 'alloy_guest_accessibility_consumer')],
+                     environment(evidence / 'runtime', out), evidence, 'GUEST_AX_EVENT ')
+    results = {}
+    try:
+        client.wait('ready')
+        assert client.command({'op': 'navigate', 'url': base + '/scroll.html'})['ok']
+        client.wait('load', lambda v: v['status'] == 200)
+        visible, _ = client.node('Visible button')
+        assert client.action(visible, 'scroll-visible')['outcome'] == 'accepted'
+        # Both actions take the same pipe, so the click follows the scroll request.
+        assert client.action(visible)['outcome'] == 'accepted'
+        wait_receipt(server, '/settled', client, {'scrolls': ['0']})
+        for area, name in (('box', 'Boxed button'), ('page', 'Far button')):
+            target, _ = client.node(name)
+            results[area] = client.action(target, 'scroll-visible')
+            assert results[area]['outcome'] == 'accepted', results[area]
+            wait_receipt(server, '/scrolled', client, {'area': [area], 'visible': ['true']})
+        client.close()
+        return results
+    finally:
+        client.dispose()
+
+
 class PrivateBus:
     def __init__(self, root, env):
         root.mkdir()
@@ -439,6 +491,8 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--check', choices=('tree-actions', 'all'), default='all')
     parser.add_argument('--evidence', type=Path, required=True)
+    parser.add_argument('--case', choices=('native', 'scroll-visible', 'starts', 'popup-starts'),
+                        help='run one part of tree-actions alone')
     args = parser.parse_args()
     out = args.out.resolve()
     validate_output(WORK, out)
@@ -450,8 +504,18 @@ def main():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f'http://127.0.0.1:{server.server_port}'
+    cases = {
+        'native': lambda: native(out, evidence / 'native', base, server),
+        'scroll-visible': lambda: scroll_visible(out, evidence / 'scroll-visible', base, server),
+        'starts': lambda: starts(out, evidence / 'starts', base + '/replacement.html',
+                                 [('app', 'Replacement Action')]),
+        # A popup goes from its blank document to its page while the app starts its endpoints.
+        'popup-starts': lambda: [starts(out, evidence / f'popup-starts-{round}', base + '/opener.html',
+                                        [('app', 'Open popup'), ('popup', 'Replacement Action')])
+                                 for round in range(5)],
+    }
     try:
-        results = {'native': native(out, evidence / 'native', base, server)}
+        results = {name: run() for name, run in cases.items() if args.case in (None, name)}
         print('GUEST_AX_PASS', flush=True)
         if args.check == 'all':
             with server.lock:

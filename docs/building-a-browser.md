@@ -200,6 +200,42 @@ entry points as removed.
   wake time and a null target. Do not double-dispatch through low-level
   input. See [shared input](shared-input.md).
 
+### Inspecting regular views
+
+An app can build its own page inspector for regular views, in stateless,
+memory and encrypted contexts. Send Chrome DevTools Protocol commands with
+`CefBrowserHost::SendDevToolsMessage` and read replies and events in
+`CefDevToolsMessageObserver::OnDevToolsMessage`. Register the observer with
+`AddDevToolsMessageObserver` and keep the returned registration. This needs no
+`remote_debugging_port`, and the app then listens on no TCP port.
+
+`tools/regular_devtools_probe.py` tests these uses in all three modes:
+
+| # | Use | Commands and events |
+|---|---|---|
+| 1 | Whole tree, with open and closed shadow roots | `DOM.getDocument` with `depth: -1` and `pierce: true` |
+| 2 | Element at a point | `DOM.getNodeForLocation`, in CSS pixels of the document: add the scroll offset to a position in the view |
+| 3 | Box of an element | `DOM.getBoxModel`; its border matches `getBoundingClientRect`, also scrolled and zoomed |
+| 4 | Edit a style rule and take it back | `CSS.setStyleTexts`, then `DOM.undo`. Call `DOM.markUndoableState` before the edit |
+| 5 | Script in a private world that reports to the app | `Runtime.addBinding` with `executionContextName`, `Page.addScriptToEvaluateOnNewDocument` with `worldName`. The page sees neither |
+| 6 | Follow changes of the tree | `DOM.childNodeInserted`, `DOM.childNodeRemoved`, `DOM.attributeModified`, `DOM.documentUpdated` |
+
+- Node ids belong to the last `DOM.getDocument`. Calling it again starts over:
+  the old ids end, and child events come only for nodes whose children were
+  requested again.
+- The session and its enabled domains stay through navigation, also to another
+  site. Private-world scripts and bindings stay too; request the tree again
+  after `DOM.documentUpdated`.
+- Closing the view, locking the profile or deleting the site's record ends the
+  session. `OnDevToolsAgentDetached` is then the observer's last callback, and
+  unanswered commands get no reply.
+- `Network.enable` starts the network events. Bodies come on request, by the
+  event's `requestId`: `Network.getRequestPostData` and
+  `Network.getResponseBody`. Alloy writes none of this to disk; the app owns
+  what it received.
+
+For guest views use [guest DevTools](guest-devtools.md) instead.
+
 ### Unified media capture
 
 Use one app capture provider implementation and shared device/portal service

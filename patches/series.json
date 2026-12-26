@@ -1679,6 +1679,16 @@
       "stage": "after-prune"
     },
     {
+      "patch": "chromium/0291-accessibility-action-answer.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0292-guest-edit-answer.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
       "patch": "chromium/0293-accessibility-errors-are-not-fatal.patch",
       "root": ".",
       "stage": "after-prune"
@@ -1691,6 +1701,21 @@
     {
       "patch": "chromium/0295-clipboard-source-address.patch",
       "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0300-certificate-error-address.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0301-guest-certificate-authority.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0301-guest-certificate-authority.patch",
+      "root": "cef",
       "stage": "after-prune"
     }
   ],

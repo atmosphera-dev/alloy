@@ -1,0 +1,85 @@
+--- a/content/browser/renderer_host/render_frame_host_impl.cc
++++ b/content/browser/renderer_host/render_frame_host_impl.cc
+@@ -255,6 +255,7 @@
+ #include "media/mojo/mojom/remoting.mojom.h"
+ #include "media/mojo/services/media_metrics_provider.h"
+ #include "media/mojo/services/video_decode_perf_history.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "mojo/public/cpp/bindings/message.h"
+ #include "mojo/public/cpp/bindings/self_owned_receiver.h"
+ #include "mojo/public/cpp/bindings/struct_ptr.h"
+@@ -4231,6 +4232,14 @@
+ 
+ void RenderFrameHostImpl::AccessibilityPerformAction(
+     const ui::AXActionData& action_data) {
++  AlloyAccessibilityPerformAction(action_data, base::DoNothing());
++}
++
++void RenderFrameHostImpl::AlloyAccessibilityPerformAction(
++    const ui::AXActionData& action_data,
++    base::OnceClosure performed) {
++  performed =
++      mojo::WrapCallbackWithDefaultInvokeIfNotRun(std::move(performed));
+   // Don't perform any Accessibility action on an inactive frame.
+   if (IsInactiveAndDisallowActivation(
+           DisallowActivationReasonId::kAXPerformAction) ||
+@@ -4261,7 +4270,7 @@
+     }
+   }
+ 
+-  render_accessibility_->PerformAction(action_data);
++  render_accessibility_->PerformAction(action_data, std::move(performed));
+ }
+ 
+ bool RenderFrameHostImpl::AccessibilityViewHasFocus() {
+--- a/content/browser/renderer_host/render_frame_host_impl.h
++++ b/content/browser/renderer_host/render_frame_host_impl.h
+@@ -767,6 +767,9 @@
+ 
+   // ui::AXPlatformTreeManagerDelegate
+   void AccessibilityPerformAction(const ui::AXActionData& data) override;
++  // Runs |performed| when the renderer has performed the action or never will.
++  void AlloyAccessibilityPerformAction(const ui::AXActionData& data,
++                                       base::OnceClosure performed);
+   bool AccessibilityViewHasFocus() override;
+   void AccessibilityViewSetFocus() override;
+   gfx::Rect AccessibilityGetViewBounds() override;
+--- a/content/renderer/accessibility/render_accessibility_manager.cc
++++ b/content/renderer/accessibility/render_accessibility_manager.cc
+@@ -99,9 +99,11 @@
+                                  std::move(callback));
+ }
+ 
+-void RenderAccessibilityManager::PerformAction(const ui::AXActionData& data) {
++void RenderAccessibilityManager::PerformAction(const ui::AXActionData& data,
++                                               PerformActionCallback callback) {
+   DCHECK(render_accessibility_);
+   render_accessibility_->PerformAction(data);
++  std::move(callback).Run();
+ }
+ 
+ void RenderAccessibilityManager::Reset(uint32_t reset_token) {
+--- a/content/renderer/accessibility/render_accessibility_manager.h
++++ b/content/renderer/accessibility/render_accessibility_manager.h
+@@ -73,7 +73,8 @@
+       ax::mojom::Event event_to_fire,
+       int request_id,
+       blink::mojom::RenderAccessibility::HitTestCallback callback) override;
+-  void PerformAction(const ui::AXActionData& data) override;
++  void PerformAction(const ui::AXActionData& data,
++                     PerformActionCallback callback) override;
+   void Reset(uint32_t reset_token) override;
+ 
+   // Pass-through methods that communicate with the browser process,
+--- a/third_party/blink/public/mojom/render_accessibility.mojom
++++ b/third_party/blink/public/mojom/render_accessibility.mojom
+@@ -116,7 +116,8 @@
+ 
+   // Relay a request from assistive technology to perform an action, such as
+   // focusing or clicking on a node.
+-  PerformAction(ax.mojom.AXActionData action_data);
++  // Answered when the action has been performed.
++  PerformAction(ax.mojom.AXActionData action_data) => ();
+ 
+   // Tell the renderer to reset and send a new accessibility tree from scratch
+   // because the browser is out of sync. It passes a sequential reset token.

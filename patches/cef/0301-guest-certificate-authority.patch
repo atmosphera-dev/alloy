@@ -1,0 +1,21 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index a8d84ea..29833ff 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -347,6 +347,7 @@ group("cef") {
+       "//brave/alloy/guest:alloy_guest_accessibility_unittests",
+       "//brave/alloy/guest:alloy_guest_accessibility_consumer",
+       "//brave/alloy/guest:alloy_guest_accessibility_client_unittests",
++      "//brave/alloy/guest/certificates:alloy_guest_certificate_unittests",
+       "//brave/alloy/guest:alloy_guest_devtools_consumer",
+       "//brave/alloy/guest:alloy_guest_devtools_unittests",
+       "//brave/alloy/guest/devtools:alloy_guest_devtools_core_unittests",
+@@ -1260,6 +1261,8 @@ source_set("libcef_static") {
+       "//brave/alloy/guest/accessibility/accessibility_client.cc",
+       "//brave/alloy/guest/accessibility/ownership.h",
+       "//brave/alloy/guest/accessibility/ownership.cc",
++      "//brave/alloy/guest/certificates/certificate_host.cc",
++      "//brave/alloy/guest/certificates/certificate_host.h",
+       "//brave/alloy/guest/devtools/devtools_client.cc",
+       "//brave/alloy/guest/devtools/devtools_client.h",
+       "//brave/alloy/guest/devtools/devtools_host.cc",

@@ -203,6 +203,30 @@ capture time/source and session-clock dispatch/refusal time. App and agent
 actions use identical typed methods and native dispatch. The app chooses its
 own source labels, redaction and retention; Alloy retains only pending work.
 Acceptance is not proof of DOM effect or an exact first responding frame.
+
+The page gets the actions of one view in the order of their IDs: pointer, wheel,
+touch, key, text and focus input, element actions and `Edit`. These three groups
+reach the renderer on different ways. Where an action takes another way than the
+one before, the guest holds it back until the page has handled everything sent on
+the earlier way. So `accepted` means: sent to the page's renderer, after the page
+has handled every earlier action of this view that took another way. It does not
+say that the page has handled this action. Input that follows input does not
+wait, except for keys and text after a pointer action in a page with a frame from
+another site or an open drop-down list.
+
+- A page that is busy or shows a dialog holds such an action back for as long as
+  that takes. There is no time limit, and later receipts wait too.
+- An action that waits ends as `retired` when the document or the geometry
+  changes, for example because an earlier click opened a drop-down list. Read the
+  page again and send it anew.
+- Keys, text, element actions and edits follow earlier wheel and touch events,
+  but the scrolling that a wheel event starts can go on later. Between pointer,
+  wheel and touch input Chromium's own order holds: a wheel event can wait for the
+  one before it, and a click right behind it can come first.
+- Drag calls and answers to requests of the page (menus, clipboard, files,
+  fullscreen) are outside this order and never wait. An editing command chosen
+  from a menu runs at once; the actions after it follow it.
+
 `cancelled-unobserved` makes an interrupted/unobserved dispatch explicit,
 rather than claiming it succeeded or certainly did nothing.
 An input whose owner or target generation retired completes once as `retired`,

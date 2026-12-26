@@ -651,6 +651,30 @@ test("alloy_network_retirement_unittests") {
   ]
 }
 
+# The address of a refused certificate, over real sockets on both connection paths.
+test("alloy_certificate_address_unittests") {
+  sources = [
+    "test_main.cc",
+    "//net/ssl/alloy_certificate_address_unittest.cc",
+  ]
+  deps = [
+    "//base",
+    "//base/test:test_support",
+    "//mojo/core/embedder",
+    "//mojo/public/cpp/test_support:test_utils",
+    "//net",
+    "//net:quic_test_tools",
+    "//net:simple_quic_tools",
+    "//net:test_support",
+    "//net/third_party/quiche:quiche_test_support",
+    "//services/network/public/cpp",
+    "//services/network/public/mojom",
+    "//testing/gmock",
+    "//testing/gtest",
+    "//url",
+  ]
+}
+
 # IndexedDB on site records, and Chromium's own IndexedDB tests on the same code.
 test("alloy_record_indexeddb_unittests") {
   sources = [

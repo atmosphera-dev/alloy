@@ -3,6 +3,7 @@
 #include "brave/alloy/guest/integration/clipboard.h"
 #include "base/functional/bind.h"
 #include "cef/libcef/browser/frame_host_impl.h"
+#include "mojo/public/cpp/bindings/callback_helpers.h"
 namespace alloy::guest::integration {
 bool IsEditCommand(int command) {
   switch (command) {
@@ -14,7 +15,10 @@ bool IsEditCommand(int command) {
 }
 void DispatchEditCaptured(CefRefPtr<CefFrame> frame, int command,
     std::function<bool()> admitted, std::function<void(bool)> completion,
-    std::optional<base::UnguessableToken> edit_context, std::function<bool()> claim) {
+    std::optional<base::UnguessableToken> edit_context, std::function<bool()> claim,
+    std::function<void()> performed) {
+  auto answered = mojo::WrapCallbackWithDefaultInvokeIfNotRun(base::BindOnce(
+      [](std::function<void()> performed) { if (performed) performed(); }, std::move(performed)));
   if (!frame || !frame->IsValid() || !admitted()) { completion(false); return; }
   const char* name = nullptr;
   switch (command) {
@@ -33,6 +37,6 @@ void DispatchEditCaptured(CefRefPtr<CefFrame> frame, int command,
         return check() && (!final_claim || final_claim());
       }, std::move(admitted), std::move(claim)),
       base::BindOnce([](std::function<void(bool)> done, bool accepted) { done(accepted); },
-                       std::move(completion)), std::move(edit_context));
+                       std::move(completion)), std::move(edit_context), std::move(answered));
 }
 }  // namespace alloy::guest::integration

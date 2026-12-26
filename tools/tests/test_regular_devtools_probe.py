@@ -104,6 +104,37 @@ class RegularDevToolsProbe(unittest.TestCase):
                 listener.listen()
                 self.assertEqual(len(probe.listeners([os.getpid()], prefix=())[str(os.getpid())]), 1)
 
+    def test_sockets_only_count_when_every_process_was_looked_at(self):
+        with patch.object(probe, 'process_tree', return_value=[1, 2]):
+            self.assertEqual(probe.listeners_of_tree(1, lambda pids: {'1': [], '2': []}), {'1': [], '2': []})
+            answers = iter([{'1': []}, {'1': [], '2': ['socket']}])  # The second process was missed at first.
+            self.assertEqual(probe.listeners_of_tree(1, lambda pids: next(answers)), {'1': [], '2': ['socket']})
+            with self.assertRaisesRegex(AssertionError, 'never stood still'):
+                probe.listeners_of_tree(1, lambda pids: {'1': []})
+        # A process that started while the others were looked at.
+        trees = iter([[1], [1, 2], [1, 2], [1, 2]])
+        with patch.object(probe, 'process_tree', lambda root: next(trees)):
+            self.assertEqual(probe.listeners_of_tree(1, lambda pids: {str(pid): [] for pid in pids}),
+                             {'1': [], '2': []})
+
+    def test_a_case_needs_a_good_end_of_its_app(self):
+        class Crashed(FakeApp):
+            def seen(self, *_event):
+                return []
+
+            def quit(self):
+                raise AssertionError('exit code -11')
+        case = probe.Case.__new__(probe.Case)
+        case.app = Crashed()
+        with self.assertRaises(AssertionError):
+            case.finish()
+        case.app.seen = lambda *event: [dict(event=event[0])]  # quit() has checked the exit code already.
+        case.finish()
+
+    def test_a_vanished_path_belongs_to_nobody(self):
+        self.assertFalse(probe.belongs_to(Path('/nonexistent/path'), os.getuid()))
+        self.assertTrue(probe.belongs_to(Path('/'), Path('/').stat().st_uid))
+
     def test_traces_are_found_in_names_and_in_both_encodings(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

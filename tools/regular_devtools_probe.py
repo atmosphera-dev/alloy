@@ -27,6 +27,7 @@ import uuid
 import zlib
 
 from guest_devtools_probe import Channel
+from guest_test_support.native_consumer import native_consumer_executable
 from guest_test_support.sdk_compile import compile_consumer, compile_with_sdk
 from regular_download_probe import App, crash_stack
 from workspace import temp_path, validate_output, validate_workspace, workspace_path
@@ -193,6 +194,11 @@ class Case:
         after = len(self.app.events)
         self.app.send('load', view, url=url)
         self.loaded(view, url, after)
+
+    def finish(self):
+        """A case only counts if its app also ends well, now or when the case ended it."""
+        if not self.app.seen('shutdown', 'app'):
+            self.app.quit()
 
     def begin(self):
         self.start()
@@ -552,11 +558,21 @@ def listeners(pids, prefix=('sudo', '-n')):
                                      capture_output=True, text=True, check=True).stdout)
 
 
+def listeners_of_tree(root, look=listeners):
+    """The listening sockets of a process tree in which nothing started or ended meanwhile."""
+    for _ in range(100):
+        pids = set(process_tree(root))
+        held = look(pids)
+        if set(map(int, held)) == pids == set(process_tree(root)):
+            return held
+    raise AssertionError('the processes never stood still, so some were not looked at')
+
+
 def no_port(case):
     page = case.begin()
     page.enable('Runtime', 'Network', 'DOM', 'CSS', 'Page')
     assert page.evaluate('document.title') == 'inspected'
-    held = listeners(process_tree(case.app.process.pid))
+    held = listeners_of_tree(case.app.process.pid)
     # The browser, its zygotes, the network service and the page's renderer.
     assert len(held) > 4 and not any(held.values()), held
     files = [str(path.relative_to(case.root)) for path in case.root.rglob('DevToolsActivePort')]
@@ -565,6 +581,13 @@ def no_port(case):
 
 
 # Case 9
+def belongs_to(path, owner):
+    try:
+        return path.lstat().st_uid == owner
+    except FileNotFoundError:  # Deleted while looking.
+        return False
+
+
 def traces(roots, words, owner):
     """Files of this user under the roots whose name or content holds one of the words."""
     needles = [word.encode(code) for word in words for code in ('utf-8', 'utf-16-le')]
@@ -572,13 +595,13 @@ def traces(roots, words, owner):
     for root in roots:
         for folder, folders, names in os.walk(root, onerror=refuse):
             here = Path(folder)
-            folders[:] = [name for name in folders if (here / name).lstat().st_uid == owner]
+            folders[:] = [name for name in folders if belongs_to(here / name, owner)]
             for path in [here / name for name in folders + names]:
+                if not belongs_to(path, owner):
+                    continue
                 try:
-                    if path.lstat().st_uid != owner:
-                        continue
                     content = path.read_bytes() if path.is_file() and not path.is_symlink() else b''
-                except FileNotFoundError:  # Deleted while looking.
+                except FileNotFoundError:
                     continue
                 looked += 1
                 if any(needle in content or needle in os.fsencode(path) for needle in needles):
@@ -650,8 +673,7 @@ def run_case(context, mode, name):
     try:
         with site_server(case.answers) as case.port:
             detail = CASES[name][0](case)
-            if case.app.process.poll() is None:
-                case.app.quit()
+            case.finish()
         row.update(pass_=True, detail=detail)
     except Exception as error:
         if case.app:
@@ -692,14 +714,14 @@ def main():
     assert evidence.is_relative_to(WORK) and Path(os.environ['TMPDIR']).resolve() == temp_path(WORK)
     evidence.mkdir(parents=True)
     library = args.out.resolve() if args.out else args.sdk.resolve() / 'lib'
-    binary = library / 'alloy_regular_devtools_probe'
-    if args.out:
-        compile_consumer(SUPPORT / 'regular_devtools_probe.cc', binary, library, evidence)
-    else:
-        compile_with_sdk(SUPPORT / 'regular_devtools_probe.cc', binary, args.sdk.resolve(), evidence)
-    context = dict(binary=binary, library=library, evidence=evidence)
     pairs = [(mode, name) for name in args.case or CASES for mode in args.mode or MODES if mode in CASES[name][1]]
-    with ThreadPoolExecutor(args.jobs) as pool:
+    # Its own executable, so that another run can't replace it halfway.
+    with native_consumer_executable(library) as binary, ThreadPoolExecutor(args.jobs) as pool:
+        if args.out:
+            compile_consumer(SUPPORT / 'regular_devtools_probe.cc', binary, library, evidence)
+        else:
+            compile_with_sdk(SUPPORT / 'regular_devtools_probe.cc', binary, args.sdk.resolve(), evidence)
+        context = dict(binary=binary, library=library, evidence=evidence)
         rows = list(pool.map(lambda pair: run_case(context, *pair), pairs))
     (evidence / 'results.json').write_text(json.dumps(rows, indent=1) + '\n')
     failed = [row for row in rows if not row['pass_']]

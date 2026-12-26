@@ -76,6 +76,25 @@ TEST(GuestAccessibility, DeletedNodeCannotActOnReusedNumericId) {
   EXPECT_NE(original, NodeGeneration(trees, 2));
   EXPECT_NE(trees.Resolve(id.ToString(), 1, 2, NodeGeneration(trees, 2)), nullptr);
 }
+// A renderer can send a partial update against a tree that is no longer held
+// here. That is an answer to work with, never the end of the guest browser.
+TEST(GuestAccessibility, PartialUpdateIsRefusedAndTheNextWholeTreeIsTaken) {
+  const auto id = ui::AXTreeID::CreateNewAXTreeID();
+  auto partial = Initial(id);
+  partial.updates.front().nodes.pop_back();  // The root names a child that never comes.
+  TreeStream trees;
+  EXPECT_FALSE(trees.Update(partial));
+  EXPECT_EQ(trees.Find(id), nullptr);
+  ASSERT_TRUE(trees.Update(Initial(id)));
+  EXPECT_FALSE(trees.Update(partial = [&] {  // The same against a tree that is held.
+    auto change = Initial(id);
+    change.updates.front().nodes.front().child_ids = {2, 3};
+    change.updates.front().nodes.pop_back();
+    return change;
+  }()));
+  EXPECT_EQ(trees.Find(id), nullptr);
+  EXPECT_TRUE(trees.Update(Initial(id)));
+}
 TEST(GuestAccessibility, TreeRetirementCannotResurrectOriginalGeneration) {
   TreeStream trees;
   auto id = ui::AXTreeID::CreateNewAXTreeID();

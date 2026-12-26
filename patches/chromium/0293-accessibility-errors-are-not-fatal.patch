@@ -1,0 +1,15 @@
+--- a/ui/accessibility/ax_common.h
++++ b/ui/accessibility/ax_common.h
+@@ -8,9 +8,11 @@
+ #include "build/blink_buildflags.h"
+ #include "build/build_config.h"
+ 
+-#if (DCHECK_IS_ON() || !defined(OFFICIAL_BUILD)) && BUILDFLAG(USE_BLINK)
++#if DCHECK_IS_ON() && BUILDFLAG(USE_BLINK)
+ // Enable fast fails on clusterfuzz and other builds used to debug Chrome,
+ // in order to help narrow down illegal states more quickly.
++// Alloy ships builds that are not official ones. A page must not be able to end
++// the browser there with an accessibility update that does not fit.
+ #define AX_FAIL_FAST_BUILD() (1)
+ #else
+ #define AX_FAIL_FAST_BUILD() (0)

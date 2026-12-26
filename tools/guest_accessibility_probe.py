@@ -66,7 +66,7 @@ class Process:
             line, self.buffer = self.buffer.split(b'\n', 1)
             if line.startswith(self.prefix):
                 event = json.loads(line[len(self.prefix):])
-                assert event['event'] not in ('failed', 'unavailable', 'invalid-command'), event
+                assert event['event'] not in ('failed', 'unavailable', 'start-unavailable', 'invalid-command'), event
                 self.events.append(event)
                 if event['event'] == 'update':
                     if event['snapshot']:
@@ -130,12 +130,12 @@ class Process:
         assert receipt['capture_us'] == '1234567', receipt
         return receipt
 
-    def close(self):
+    def close(self, endpoints=2):
         if self.child.poll() is None:
             self.send({'op': 'quit'})
         closed = self.wait('closed')
         assert closed['reason'] == 'closed', closed
-        assert sum(v['event'] == 'endpoint-closed' for v in self.events) == 2, self.events[-8:]
+        assert sum(v['event'] == 'endpoint-closed' for v in self.events) == endpoints, self.events[-8:]
         assert self.child.wait(timeout=60) == 0
 
     def dispose(self):
@@ -286,6 +286,31 @@ def native(out, evidence, base, server):
         results['stale_document'] = refused
         assert replacement['document'] != old['document']
         client.close()
+        return results
+    finally:
+        client.dispose()
+
+
+def starts(out, evidence, url, views):
+    """Endpoints started right behind a navigation all serve the page it leads to."""
+    evidence.mkdir()
+    client = Process([str(out / 'alloy_guest_accessibility_consumer'), '--navigate-first', url],
+                     environment(evidence / 'runtime', out), evidence, 'GUEST_AX_EVENT ')
+    results = {}
+    try:
+        for view, button in views:
+            def of_view(value):
+                return value['view'] == view
+            tree = client.wait('start-tree', lambda v: of_view(v) and v['name'] == button)
+            client.wait('start-configured', lambda v: of_view(v) and (v['width'], v['height']) == (640, 480))
+            client.wait('start-frame', lambda v: of_view(v) and v['document'] == tree['document'])
+            client.wait('start-media', of_view)
+            if button != 'Open popup':
+                client.wait('start-menu', of_view)
+            results[view] = tree
+        client.close(endpoints=0)
+        # Every view has stream, accessibility, integration and media.
+        assert sum(v['event'] == 'start-endpoint-closed' for v in client.events) == 4 * len(views), client.events[-8:]
         return results
     finally:
         client.dispose()
@@ -466,6 +491,8 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--check', choices=('tree-actions', 'all'), default='all')
     parser.add_argument('--evidence', type=Path, required=True)
+    parser.add_argument('--case', choices=('native', 'scroll-visible', 'starts', 'popup-starts'),
+                        help='run one part of tree-actions alone')
     args = parser.parse_args()
     out = args.out.resolve()
     validate_output(WORK, out)
@@ -477,9 +504,18 @@ def main():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f'http://127.0.0.1:{server.server_port}'
+    cases = {
+        'native': lambda: native(out, evidence / 'native', base, server),
+        'scroll-visible': lambda: scroll_visible(out, evidence / 'scroll-visible', base, server),
+        'starts': lambda: starts(out, evidence / 'starts', base + '/replacement.html',
+                                 [('app', 'Replacement Action')]),
+        # A popup goes from its blank document to its page while the app starts its endpoints.
+        'popup-starts': lambda: [starts(out, evidence / f'popup-starts-{round}', base + '/opener.html',
+                                        [('app', 'Open popup'), ('popup', 'Replacement Action')])
+                                 for round in range(5)],
+    }
     try:
-        results = {'native': native(out, evidence / 'native', base, server),
-                   'scroll_visible': scroll_visible(out, evidence / 'scroll-visible', base, server)}
+        results = {name: run() for name, run in cases.items() if args.case in (None, name)}
         print('GUEST_AX_PASS', flush=True)
         if args.check == 'all':
             with server.lock:

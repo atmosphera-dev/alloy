@@ -77,6 +77,12 @@ serializes completions, checks original ownership and cancels exactly once.
 Replies carry session-monotonic microsecond completion times, distinct from
 actual native-action dispatch or DOM effects; locally unsent cancellations use
 zero because no guest dispatch occurred.
+An endpoint's `Start` and its settings (`Configure`, `Resync`,
+`ClipboardChanged`, `Integration.Stop`, `SynchronizeClock`) belong to the view,
+not to a document. A navigation that overtakes one does not end it: it takes
+effect for the document the view has by then. So an app can start its endpoints
+in OnReady, also when it has just called Navigate, and in a popup whose page is
+loading. Input, actions and answers stay bound to the document they name.
 Multiple calls may share one native owner without conflating its navigation
 request ID with extension call IDs. Missing providers report unavailable.
 

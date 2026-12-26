@@ -1509,7 +1509,7 @@ int RunBrowser(const CefMainArgs& args) {
   std::unique_ptr<stream::Popups> popups;
   auto runner = base::SingleThreadTaskRunner::GetCurrentDefault();
   Providers providers([&session](const Owner& owner) { return session.Owns(owner); },
-      [&session](uint64_t view) { return session.Find(view).has_value(); },
+      [&session](uint64_t view) { return session.Find(view); },
       [runner](std::function<void()> task) {
     runner->PostTask(FROM_HERE, base::BindOnce(
         [](std::function<void()> callback) { callback(); }, std::move(task)));

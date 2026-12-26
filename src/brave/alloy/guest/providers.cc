@@ -17,9 +17,9 @@ struct Providers::Lifetime {
   Providers* owner;
 };
 
-Providers::Providers(Owns owns, Lives lives, Post post)
+Providers::Providers(Owns owns, Current current, Post post)
     : owns_(std::move(owns)),
-      lives_(std::move(lives)),
+      current_(std::move(current)),
       post_(std::move(post)),
       lifetime_(std::make_shared<Lifetime>(Lifetime{this})) {
   providers_.emplace(Feature::kLinuxLock, LinuxLockProvider());
@@ -61,9 +61,10 @@ void Providers::Invoke(Feature feature, Owner owner, const std::string& operatio
       !check && IsViewScopedCall(feature, operation) &&
       (!resource.is_valid() || IsCaptureResource(feature, operation));
   const bool session_scoped = IsSessionScopedCall(feature, operation);
+  const auto view_owner = view_scoped ? current_(owner.view) : std::nullopt;
   const bool admitted_owner = session_scoped
       ? owner == Owner{} && !release && !check && !resource.is_valid()
-      : owner.request && (release || (view_scoped ? lives_(owner.view) : owns_(owner)));
+      : owner.request && (release || (view_scoped ? view_owner.has_value() : owns_(owner)));
   if (closed_ || !admitted_ || !admitted_owner) {
     reply(check && admitted_ && !closed_ ? ProviderResult::kRetired : ProviderResult::kCancelled, {});
     return;
@@ -98,7 +99,7 @@ void Providers::Invoke(Feature feature, Owner owner, const std::string& operatio
       auto reply = std::exchange(pending->reply, {});
       registry->pending_.erase(id);
       const bool current = session_scoped || release || (pending->view_scoped
-          ? registry->lives_(pending->owner.view) : registry->owns_(pending->owner));
+          ? registry->current_(pending->owner.view).has_value() : registry->owns_(pending->owner));
       if (registry->closed_ || !current) {
         result = scoped && !registry->closed_ ? ProviderResult::kRetired : ProviderResult::kCancelled;
         value.clear();
@@ -108,12 +109,13 @@ void Providers::Invoke(Feature feature, Owner owner, const std::string& operatio
     });
   };
   complete.receipt_admitted_ = [pending] { pending->receipt_admitted = true; };
+  const Owner& target = view_owner && IsEndpointSetup(feature, operation) ? *view_owner : owner;
   if (resource.is_valid())
-    resource_call(owner, operation, payload, std::move(complete), std::move(resource));
+    resource_call(target, operation, payload, std::move(complete), std::move(resource));
   else if (check)
-    guarded(owner, operation, payload, std::move(complete), std::move(check));
+    guarded(target, operation, payload, std::move(complete), std::move(check));
   else
-    call(owner, operation, payload, std::move(complete));
+    call(target, operation, payload, std::move(complete));
 }
 void Providers::Cancel(const Owner& owner) {
   CancelMatching([&owner](const Pending& pending) {

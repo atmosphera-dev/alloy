@@ -44,6 +44,13 @@ _implementation = [
   "accessibility/ownership.h", "accessibility/ownership.cc",
   "accessibility/accessibility_client.h", "accessibility/accessibility_client.cc",
   "//cef/include/alloy/alloy_guest_accessibility.h",
+  "certificates/certificate_decisions.h", "certificates/certificate_decisions.cc",
+  "certificates/certificate_host.h", "certificates/certificate_host.cc",
+  "//content/public/browser/alloy_certificate_authority.h",
+  "//content/browser/alloy_certificate_authority.cc",
+  "//content/browser/ssl/ssl_manager.cc",
+  "//content/browser/storage_partition_impl.cc",
+  "//chrome/browser/chrome_content_browser_client_navigation_throttles.cc",
   "devtools/provider.cc", "devtools/wire.h", "devtools/wire.cc",
   "devtools/cdp_gate.h", "devtools/cdp_gate.cc",
   "devtools/chunker.h", "devtools/chunker.cc",
@@ -222,7 +229,8 @@ source_set("foundation") {
 group("session") {
   # Library-side sources compile in libcef_static, like CEF's native adapters.
   # Their private native-header ownership does not create a circular GN edge.
-  public_deps = [ ":foundation", ":build_identity", "capture", "stream", "devtools" ]
+  public_deps = [ ":foundation", ":build_identity", "capture", "stream", "devtools",
+                  "certificates:decisions" ]
 }
 
 action("alloy_guest_host") {

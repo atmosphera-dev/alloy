@@ -1,0 +1,331 @@
+diff --git a/net/http/http_network_transaction.cc b/net/http/http_network_transaction.cc
+index 8e2b2c7..a94c4a4 100644
+--- a/net/http/http_network_transaction.cc
++++ b/net/http/http_network_transaction.cc
+@@ -952,7 +952,8 @@ void HttpNetworkTransaction::OnCertificateError(int result,
+ 
+   response_.ssl_info = ssl_info;
+   if (ssl_info.cert) {
+-    observed_bad_certs_.emplace_back(ssl_info.cert, ssl_info.cert_status);
++    observed_bad_certs_.emplace_back(ssl_info.cert, ssl_info.cert_status,
++                                     ssl_info.cert_error_peer);
+   }
+ 
+   // TODO(mbelshe):  For now, we're going to pass the error through, and that
+diff --git a/net/http/http_stream_pool_attempt_manager.cc b/net/http/http_stream_pool_attempt_manager.cc
+index 2e739c9..529b3ff 100644
+--- a/net/http/http_stream_pool_attempt_manager.cc
++++ b/net/http/http_stream_pool_attempt_manager.cc
+@@ -247,6 +247,9 @@ HttpStreamPool::AttemptManager::AttemptManager(Group* group, NetLog* net_log)
+     // allowed. Once HEv3 supports proxied connections, renegotiation must
+     // be disabled for connections tunneled through a proxy.
+     ssl_config.renego_allowed_default = true;
++    // For the same reason the peer is the site itself. Proxied connections must
++    // not set this once they are supported here.
++    ssl_config.peer_is_destination = true;
+     ssl_config.renego_allowed_for_protos = {NextProto::kProtoHTTP11};
+ 
+     base_ssl_config_.emplace(std::move(ssl_config));
+diff --git a/net/socket/ssl_client_socket_impl.cc b/net/socket/ssl_client_socket_impl.cc
+index 7f33f34..36e2d75 100644
+--- a/net/socket/ssl_client_socket_impl.cc
++++ b/net/socket/ssl_client_socket_impl.cc
+@@ -373,6 +373,15 @@ int SSLClientSocketImpl::Connect(CompletionOnceCallback callback) {
+ 
+   net_log_.BeginEvent(NetLogEventType::SSL_CONNECT);
+ 
++  if (ssl_config_.peer_is_destination) {
++    IPEndPoint peer;
++    if (stream_socket_->GetPeerAddress(&peer) == OK) {
++      destination_address_ = peer.address().IsIPv4MappedIPv6()
++                                 ? ConvertIPv4MappedIPv6ToIPv4(peer.address())
++                                 : peer.address();
++    }
++  }
++
+   // Set up new ssl object.
+   int rv = Init();
+   if (rv != OK) {
+@@ -519,6 +528,7 @@ bool SSLClientSocketImpl::GetSSLInfo(SSLInfo* ssl_info) {
+   ssl_info->client_cert_sent = send_client_cert_ && client_cert_.get();
+   ssl_info->encrypted_client_hello = SSL_ech_accepted(ssl_.get());
+   ssl_info->is_fatal_cert_error = is_fatal_cert_error_;
++  ssl_info->cert_error_peer = cert_error_peer_;
+   ssl_info->signed_certificate_timestamps = server_cert_verify_result_.scts;
+   ssl_info->ct_policy_compliance = server_cert_verify_result_.policy_compliance;
+ #if BUILDFLAG(CHROME_ROOT_STORE_SUPPORTED)
+@@ -1251,6 +1261,10 @@ ssl_verify_result_t SSLClientSocketImpl::HandleVerifyResult() {
+     return ssl_verify_ok;
+   }
+ 
++  if (IsCertificateError(result)) {
++    cert_error_peer_ = destination_address_;
++  }
++
+   OpenSSLPutNetError(FROM_HERE, result);
+   return ssl_verify_invalid;
+ }
+@@ -1862,7 +1876,7 @@ bool SSLClientSocketImpl::IsAllowedBadCert(X509Certificate* cert,
+     // simplicity, we do not allow certificate exceptions for the public name.
+     return false;
+   }
+-  return ssl_config_.IsAllowedBadCert(cert, cert_status);
++  return ssl_config_.IsAllowedBadCert(cert, destination_address_, cert_status);
+ }
+ 
+ }  // namespace net
+diff --git a/net/socket/ssl_client_socket_impl.h b/net/socket/ssl_client_socket_impl.h
+index 7e4fe70..5f4ba41 100644
+--- a/net/socket/ssl_client_socket_impl.h
++++ b/net/socket/ssl_client_socket_impl.h
+@@ -24,6 +24,7 @@
+ #include "net/base/completion_once_callback.h"
+ #include "net/base/host_port_pair.h"
+ #include "net/base/io_buffer.h"
++#include "net/base/ip_address.h"
+ #include "net/cert/cert_verifier.h"
+ #include "net/cert/cert_verify_result.h"
+ #include "net/log/net_log_with_source.h"
+@@ -312,6 +313,13 @@ class NET_EXPORT_PRIVATE SSLClientSocketImpl
+   // and false otherwise.
+   bool is_fatal_cert_error_ = false;
+ 
++  // The site's address, read when the handshake starts. Empty if the transport
++  // leads to a proxy or has no address.
++  std::optional<IPAddress> destination_address_;
++
++  // `destination_address_` once this connection failed certificate checking.
++  std::optional<IPAddress> cert_error_peer_;
++
+   // True if the socket should respond to client certificate requests with
+   // |client_cert_| and |client_private_key_|, which may be null to continue
+   // with no certificate. If false, client certificate requests will result in
+diff --git a/net/socket/ssl_connect_job.cc b/net/socket/ssl_connect_job.cc
+index 3776d69..6b2b616 100644
+--- a/net/socket/ssl_connect_job.cc
++++ b/net/socket/ssl_connect_job.cc
+@@ -394,6 +394,8 @@ int SSLConnectJob::DoSSLConnect() {
+   ssl_config.ignore_certificate_errors =
+       *common_connect_job_params()->ignore_certificate_errors;
+   ssl_config.network_anonymization_key = params_->network_anonymization_key();
++  ssl_config.peer_is_destination =
++      params_->GetConnectionType() == SSLSocketParams::DIRECT;
+ 
+   if (is_connected_via_stale_dns_) {
+     // If we are connecting via stale DNS, we must disable early data.
+diff --git a/net/ssl/ssl_config.cc b/net/ssl/ssl_config.cc
+index cea306f..c7f8bcc 100644
+--- a/net/ssl/ssl_config.cc
++++ b/net/ssl/ssl_config.cc
+@@ -15,8 +15,11 @@ const uint16_t kDefaultSSLVersionMax = SSL_PROTOCOL_VERSION_TLS1_3;
+ 
+ SSLConfig::CertAndStatus::CertAndStatus() = default;
+ SSLConfig::CertAndStatus::CertAndStatus(scoped_refptr<X509Certificate> cert_arg,
+-                                        CertStatus status)
+-    : cert(std::move(cert_arg)), cert_status(status) {}
++                                        CertStatus status,
++                                        std::optional<IPAddress> peer_arg)
++    : cert(std::move(cert_arg)),
++      cert_status(status),
++      peer(std::move(peer_arg)) {}
+ SSLConfig::CertAndStatus::CertAndStatus(const CertAndStatus& other) = default;
+ SSLConfig::CertAndStatus::~CertAndStatus() = default;
+ 
+@@ -28,9 +31,11 @@ SSLConfig& SSLConfig::operator=(const SSLConfig&) = default;
+ SSLConfig& SSLConfig::operator=(SSLConfig&&) = default;
+ 
+ bool SSLConfig::IsAllowedBadCert(X509Certificate* cert,
++                                 const std::optional<IPAddress>& peer,
+                                  CertStatus* cert_status) const {
+   for (const auto& allowed_bad_cert : allowed_bad_certs) {
+-    if (cert->EqualsExcludingChain(allowed_bad_cert.cert.get())) {
++    if (peer == allowed_bad_cert.peer &&
++        cert->EqualsExcludingChain(allowed_bad_cert.cert.get())) {
+       if (cert_status)
+         *cert_status = allowed_bad_cert.cert_status;
+       return true;
+diff --git a/net/ssl/ssl_config.h b/net/ssl/ssl_config.h
+index 91a9be2..ebfefcc 100644
+--- a/net/ssl/ssl_config.h
++++ b/net/ssl/ssl_config.h
+@@ -11,6 +11,7 @@
+ 
+ #include "base/containers/flat_map.h"
+ #include "base/memory/scoped_refptr.h"
++#include "net/base/ip_address.h"
+ #include "net/base/net_export.h"
+ #include "net/base/network_anonymization_key.h"
+ #include "net/base/privacy_mode.h"
+@@ -45,10 +46,13 @@ struct NET_EXPORT SSLConfig {
+   SSLConfig& operator=(const SSLConfig&);
+   SSLConfig& operator=(SSLConfig&&);
+ 
+-  // Returns true if |cert| is one of the certs in |allowed_bad_certs|.
++  // Returns true if |cert| is one of the certs in |allowed_bad_certs| and was
++  // allowed for the same |peer|. An unknown peer matches only an unknown one.
+   // The expected cert status is written to |cert_status|. |*cert_status| can
+   // be NULL if user doesn't care about the cert status.
+-  bool IsAllowedBadCert(X509Certificate* cert, CertStatus* cert_status) const;
++  bool IsAllowedBadCert(X509Certificate* cert,
++                        const std::optional<IPAddress>& peer,
++                        CertStatus* cert_status) const;
+ 
+   // Returns the set of flags to use for certificate verification, which is a
+   // bitwise OR of CertVerifier::VerifyFlags that represent this SSLConfig's
+@@ -83,12 +87,16 @@ struct NET_EXPORT SSLConfig {
+ 
+   struct NET_EXPORT CertAndStatus {
+     CertAndStatus();
+-    CertAndStatus(scoped_refptr<X509Certificate> cert, CertStatus status);
++    CertAndStatus(scoped_refptr<X509Certificate> cert,
++                  CertStatus status,
++                  std::optional<IPAddress> peer = std::nullopt);
+     CertAndStatus(const CertAndStatus&);
+     ~CertAndStatus();
+ 
+     scoped_refptr<X509Certificate> cert;
+     CertStatus cert_status = 0;
++    // SSLInfo::cert_error_peer of the error that was allowed.
++    std::optional<IPAddress> peer;
+   };
+ 
+   // Add any known-bad SSL certificate (with its cert status) to
+@@ -97,6 +105,11 @@ struct NET_EXPORT SSLConfig {
+   // response to the user explicitly accepting the bad certificate.
+   std::vector<CertAndStatus> allowed_bad_certs;
+ 
++  // True if the transport's peer is the host this session authenticates, so
++  // that its address may be reported and compared for certificate errors. False
++  // behind a proxy, where the transport's peer is the proxy.
++  bool peer_is_destination = false;
++
+   // True if all certificate errors should be ignored.
+   bool ignore_certificate_errors = false;
+ 
+diff --git a/net/ssl/ssl_info.h b/net/ssl/ssl_info.h
+index fae1fe8..ca1e4f4 100644
+--- a/net/ssl/ssl_info.h
++++ b/net/ssl/ssl_info.h
+@@ -5,8 +5,11 @@
+ #ifndef NET_SSL_SSL_INFO_H_
+ #define NET_SSL_SSL_INFO_H_
+ 
++#include <optional>
++
+ #include "base/memory/scoped_refptr.h"
+ #include "net/base/hash_value.h"
++#include "net/base/ip_address.h"
+ #include "net/base/net_export.h"
+ #include "net/cert/cert_status_flags.h"
+ #include "net/cert/ct_policy_status.h"
+@@ -112,6 +115,11 @@ class NET_EXPORT SSLInfo {
+   // and false otherwise.
+   bool is_fatal_cert_error = false;
+ 
++  // The address that presented the refused certificate, taken from the socket
++  // that received it. Set only together with a certificate error, and only if
++  // that peer is the site itself: behind a proxy it is not known and is empty.
++  std::optional<IPAddress> cert_error_peer;
++
+ #if BUILDFLAG(CHROME_ROOT_STORE_SUPPORTED)
+   // The stable identifier of the root of the chain of `verified_cert`, or one
+   // of the special values in CertVerifyResult::CrsRootIdSpecialValues.
+diff --git a/services/network/public/cpp/BUILD.gn b/services/network/public/cpp/BUILD.gn
+index 6ddae80..d602178 100644
+--- a/services/network/public/cpp/BUILD.gn
++++ b/services/network/public/cpp/BUILD.gn
+@@ -381,6 +381,7 @@ component("network_param_mojom_support") {
+     "x509_certificate_mojom_traits.h",
+   ]
+   deps = [
++    ":ip_address_mojom_support",
+     "//ipc",
+     "//mojo/public/cpp/base:shared_typemap_traits",
+     "//net",
+diff --git a/services/network/public/cpp/ssl_info_mojom_traits.cc b/services/network/public/cpp/ssl_info_mojom_traits.cc
+index 1dbc0a0..e7193a0 100644
+--- a/services/network/public/cpp/ssl_info_mojom_traits.cc
++++ b/services/network/public/cpp/ssl_info_mojom_traits.cc
+@@ -7,6 +7,7 @@
+ #include "base/notreached.h"
+ #include "services/network/public/cpp/ct_policy_status_mojom_traits.h"
+ #include "services/network/public/cpp/hash_value_mojom_traits.h"
++#include "services/network/public/cpp/ip_address_mojom_traits.h"
+ #include "services/network/public/cpp/signed_certificate_timestamp_and_status_mojom_traits.h"
+ #include "services/network/public/cpp/x509_certificate_mojom_traits.h"
+ 
+@@ -61,7 +62,8 @@ bool StructTraits<network::mojom::SSLInfoDataView, net::SSLInfo>::Read(
+          data.ReadSignedCertificateTimestamps(
+              &out->signed_certificate_timestamps) &&
+          data.ReadHandshakeType(&out->handshake_type) &&
+-         data.ReadCtPolicyCompliance(&out->ct_policy_compliance);
++         data.ReadCtPolicyCompliance(&out->ct_policy_compliance) &&
++         data.ReadCertErrorPeer(&out->cert_error_peer);
+ }
+ 
+ }  // namespace mojo
+diff --git a/services/network/public/cpp/ssl_info_mojom_traits.h b/services/network/public/cpp/ssl_info_mojom_traits.h
+index 008e96a..6463d1b 100644
+--- a/services/network/public/cpp/ssl_info_mojom_traits.h
++++ b/services/network/public/cpp/ssl_info_mojom_traits.h
+@@ -5,6 +5,7 @@
+ #ifndef SERVICES_NETWORK_PUBLIC_CPP_SSL_INFO_MOJOM_TRAITS_H_
+ #define SERVICES_NETWORK_PUBLIC_CPP_SSL_INFO_MOJOM_TRAITS_H_
+ 
++#include <optional>
+ #include <vector>
+ 
+ #include "base/component_export.h"
+@@ -12,6 +13,7 @@
+ #include "mojo/public/cpp/bindings/enum_traits.h"
+ #include "mojo/public/cpp/bindings/struct_traits.h"
+ #include "net/base/hash_value.h"
++#include "net/base/ip_address.h"
+ #include "net/cert/ct_policy_status.h"
+ #include "net/cert/signed_certificate_timestamp_and_status.h"
+ #include "net/cert/x509_certificate.h"
+@@ -84,6 +86,10 @@ class COMPONENT_EXPORT(NETWORK_CPP_NETWORK_PARAM)
+   static bool is_fatal_cert_error(const net::SSLInfo& info) {
+     return info.is_fatal_cert_error;
+   }
++  static const std::optional<net::IPAddress>& cert_error_peer(
++      const net::SSLInfo& info) {
++    return info.cert_error_peer;
++  }
+ 
+   static bool Read(network::mojom::SSLInfoDataView data, net::SSLInfo* out);
+ };
+diff --git a/services/network/public/mojom/BUILD.gn b/services/network/public/mojom/BUILD.gn
+index ead4a4e..d246d8e 100644
+--- a/services/network/public/mojom/BUILD.gn
++++ b/services/network/public/mojom/BUILD.gn
+@@ -1228,6 +1228,7 @@ mojom("mojom_network_param") {
+   ]
+ 
+   public_deps = [
++    ":mojom_ip_address",
+     "//mojo/public/mojom/base",
+     "//url/mojom:url_mojom_scheme_host_port",
+   ]
+diff --git a/services/network/public/mojom/ssl_info.mojom b/services/network/public/mojom/ssl_info.mojom
+index 0baac17..9c979ee 100644
+--- a/services/network/public/mojom/ssl_info.mojom
++++ b/services/network/public/mojom/ssl_info.mojom
+@@ -6,6 +6,7 @@ module network.mojom;
+ 
+ import "services/network/public/mojom/ct_policy_status.mojom";
+ import "services/network/public/mojom/hash_value.mojom";
++import "services/network/public/mojom/ip_address.mojom";
+ import "services/network/public/mojom/signed_certificate_timestamp_and_status.mojom";
+ import "services/network/public/mojom/x509_certificate.mojom";
+ 
+@@ -39,6 +40,9 @@ struct SSLInfo {
+   array<SignedCertificateTimestampAndStatus> signed_certificate_timestamps;
+   CTPolicyCompliance ct_policy_compliance;
+   bool is_fatal_cert_error;
++  // The address that presented a refused certificate. Null if there was no
++  // certificate error or the address is not known, as behind a proxy.
++  IPAddress? cert_error_peer;
+ 
+   // TODO(crbug.com/501919014): `net::SSLInfo` has two additional fields which
+   // are not passed over IPC: `early_data_received` and `early_data_accepted`.

@@ -19,6 +19,8 @@ class SiteDataTest(unittest.TestCase):
         self.assertFalse(site_data.applies('domain', HTTPS))
         self.assertTrue(site_data.applies('domain', 'http://shop.epsilon.test:1/'))
         self.assertFalse(site_data.applies('bucket', HTTP))
+        self.assertFalse(site_data.applies('serviceworker', HTTP))
+        self.assertTrue(site_data.applies('worker', HTTP))
         for secure in (HTTPS, 'http://localhost:1/', 'http://127.0.0.1:1/'):
             self.assertTrue(site_data.applies('bucket', secure))
 

@@ -9,6 +9,7 @@
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/system/sys_info.h"
 #include "base/test/task_environment.h"
 #include "base/test/test_future.h"
@@ -327,6 +328,34 @@ TEST_F(RecordBucketsTest, SiteThatBecameSessionOnlyLosesItsBucketsAtTheNextStart
   found = Table(files)->GetAllBuckets();
   ASSERT_TRUE(found.has_value());
   EXPECT_TRUE(found->empty());
+  EXPECT_TRUE(errors_.empty());
+}
+
+TEST_F(RecordBucketsTest, DatabasesWithoutAKeptBucketAreRemovedBeforeTheFirstUse) {
+  const auto key = Key("https://alpha.test");
+  const auto kept = Make(BucketInitParams(key, "kept"));
+  const auto capability = files_->Capability(Record(key).id, StorePurpose::kIndexedDb);
+  for (const std::string& directory : {base::NumberToString(kept.id.value()), std::string("1234")}) {
+    ASSERT_EQ(FileStatus::kOk, files_->CreateDirectory(capability, StorePurpose::kIndexedDb, directory));
+    std::shared_ptr<RecordFile> file;
+    ASSERT_EQ(FileStatus::kOk, files_->OpenFile(capability, StorePurpose::kIndexedDb, directory + "/db",
+                                                RecordOpen::kCreate, &file));
+    ASSERT_EQ(FileStatus::kOk, file->Close());
+  }
+  const auto directories = [&](const RecordCapability& record) {
+    std::vector<RecordDirectoryEntry> entries;
+    EXPECT_EQ(FileStatus::kOk, files_->List(record, StorePurpose::kIndexedDb, "", &entries));
+    return entries.size();
+  };
+  EXPECT_EQ(2u, directories(capability));
+  Restart();
+  EXPECT_EQ(1u, All().size());
+  EXPECT_EQ(1u, directories(files_->Capability(Record(key).id, StorePurpose::kIndexedDb)));
+  // The same for a site that has become session-only.
+  Restart();
+  policy_->AddSessionOnly(key.origin().GetURL());
+  EXPECT_TRUE(All().empty());
+  EXPECT_EQ(0u, directories(files_->Capability(Record(key).id, StorePurpose::kIndexedDb)));
   EXPECT_TRUE(errors_.empty());
 }
 

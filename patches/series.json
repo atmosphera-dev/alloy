@@ -1622,6 +1622,11 @@
       "patch": "chromium/0270-record-buckets.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0271-record-indexeddb.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

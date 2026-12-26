@@ -62,7 +62,7 @@ UNIT_ROWS = {
         'alloy_loader_retirement_unittests', 'alloy_service_transport_retirement_unittests',
         'alloy_quic_retirement_unittests', 'alloy_network_retirement_unittests',
         'alloy_no_disk_owner_unittests', 'alloy_guard_unittests', 'alloy_traffic_unittests',
-        'alloy_permission_lifecycle_unittests',
+        'alloy_permission_lifecycle_unittests', 'alloy_record_indexeddb_unittests',
     ), (5,)),
 }
 

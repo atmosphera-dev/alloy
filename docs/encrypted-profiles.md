@@ -177,8 +177,8 @@ native databases kept in site records, one instance per unlocked generation.
 nothing for memory-only and stateless contexts, for partitions other than the
 default one and for a locked profile, and it names no record for embedded,
 nonce or opaque storage keys. A store that does not ask stays in memory. Only
-**storage buckets** use it so far: cookies and the other site storage are still
-lost on lock and quit.
+**storage buckets** and **IndexedDB** use it so far: cookies and the other site
+storage are still lost on lock and quit.
 
 The native object that owns a database holds a `RecordShard` until the database
 is closed. One store of a record is open at a time; the next open waits.
@@ -216,6 +216,40 @@ An encrypted context has the storage limits of Chromium's incognito mode: 15 to
 20 percent of the memory for all sites, and a third of that for one. Cache Storage
 and managed file systems count too and are still in memory. A larger write fails
 with the native `QuotaExceededError`. Memory-only contexts have the same limits.
+
+### IndexedDB
+
+A kept bucket's databases live in its site's record, in a directory named by the
+bucket id. They use Chromium's SQLite backend only, which is also what every
+memory-only context uses; LevelDB is never opened in a record. Blobs are stored
+inside the database. All buckets of one site share one `RecordShard`.
+
+- **Commits are durable when the page hears of them**, also with the default
+  `relaxed` durability. Records publish a file only when it is synced, so every
+  transaction uses `synchronous=FULL`.
+- **Damage is an error, never an empty database.** Nothing is recovered, razed or
+  recreated, and `indexedDB.databases()` fails instead of leaving a database out.
+  A damaged database closes the profile with an integrity error. Only a database
+  whose first version was never committed is replaced.
+- **A full disk** fails the transaction. The profile stays open.
+- **A blob over the site's limit** is refused before any space is reserved for it.
+- **Lock and quit** abort open transactions and leave each write-ahead log as it
+  is, also one that is just being copied into its database. So closing does not
+  depend on how much was written. The next open reads the log.
+- Usage counts the files of the bucket. `navigator.storage.estimate()` therefore
+  includes data that has not been opened since the unlock.
+
+`content/browser/indexed_db/instance/alloy_record_databases.h` does all file work.
+The names it uses mean nothing outside the record. `alloy_record_indexeddb_unittests`
+watches every C library call that takes a file name while it runs each path, and
+fails if one names anything outside the encrypted profile.
+
+A session-only site's databases stay in memory. What it stored before the setting
+changed goes with the session, at the next open, or when the quota table is filled
+after an unlock, always before a page can read it.
+
+Data of embedded, nonce and A-B-A frames, other partitions, memory-only and
+stateless contexts stays in memory, as before.
 
 ### Native first-party working state
 

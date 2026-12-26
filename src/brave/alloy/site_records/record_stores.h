@@ -45,6 +45,8 @@ class RecordShard final : public base::RefCountedThreadSafe<RecordShard> {
   RecordFileSystem& files() const { return *files_; }
   // Selects this record's encrypted files for a native SQLite database.
   sql::DatabaseOptions Options(sql::DatabaseOptions options = {}) const;
+  FileStatus last_status() const { return vfs_->last_status(); }
+  void StopCheckpoints() const { vfs_->StopCheckpoints(); }
   // Damage and I/O faults close the profile. Expected refusals after a lock or a
   // deletion are ignored.
   void ReportError(FileStatus status) const;

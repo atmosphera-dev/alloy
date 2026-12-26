@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -11,6 +13,7 @@
 #include "base/functional/function_ref.h"
 #include "base/no_destructor.h"
 #include "base/pickle.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/synchronization/lock.h"
 #include "brave/alloy/site_records/record_capability.h"
 #include "brave/alloy/site_records/record_stores.h"
@@ -103,6 +106,12 @@ class RecordBuckets final : public storage::AlloyBucketRecords {
         status = sr::FileStatus::kOk;
         continue;
       }
+      if (status == sr::FileStatus::kOk) {
+        std::set<std::string> kept;
+        for (const auto& row : rows)
+          if (Keeps(row.storage_key)) kept.insert(base::NumberToString(row.id));
+        status = RemoveOtherDatabases(files().Capability(record.id, sr::StorePurpose::kIndexedDb), kept);
+      }
       for (auto& row : rows) {
         const auto origin = AlloyRecordOriginForStorageKey(row.storage_key);
         if (!origin || sr::RecordDomainForPrincipal(origin->GetURL(), *origin) != record.domain)
@@ -175,6 +184,20 @@ class RecordBuckets final : public storage::AlloyBucketRecords {
     const auto origin = AlloyRecordOriginForStorageKey(key);
     return origin ? files().ResolveRecord(origin->GetURL(), *origin, create, record)
                   : sr::FileStatus::kDenied;
+  }
+
+  // Databases without a bucket that is kept: a session-only site's from before the
+  // setting changed, or those of a bucket whose deletion was interrupted.
+  sr::FileStatus RemoveOtherDatabases(const sr::RecordCapability& record,
+                                      const std::set<std::string>& kept) {
+    std::vector<sr::RecordDirectoryEntry> entries;
+    auto status = files().List(record, sr::StorePurpose::kIndexedDb, "", &entries);
+    for (const auto& entry : entries) {
+      if (status != sr::FileStatus::kOk) break;
+      if (!kept.contains(entry.name))
+        status = files().Remove(record, sr::StorePurpose::kIndexedDb, entry.name, true);
+    }
+    return status == sr::FileStatus::kNotFound ? sr::FileStatus::kOk : status;
   }
 
   // An absent file means no buckets. Every other failure is one.

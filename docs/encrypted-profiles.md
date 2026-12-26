@@ -239,7 +239,7 @@ never a key, a file or a path.
   and go into the next save after there is room: a new change, a flush or a lock is
   the occasion, nothing retries by itself. If the profile closes while the disk is
   still full, they are lost, and a cookie that was deleted or replaced meanwhile can
-  be back with its old value. Deleting a whole site is not affected.
+  be back with its old value.
 - **Network process crash.** The new process loads only after every message of the
   old one has been handled and saved.
 - **Deletion.** The network process ends its part with a flush through the same
@@ -302,7 +302,9 @@ fails if one names anything outside the encrypted profile.
 
 A session-only site's databases stay in memory. What it stored before the setting
 changed goes with the session, at the next open, or when the quota table is filled
-after an unlock, always before a page can read it.
+after an unlock, always before a page can read it. A page that was already open
+when the setting changed goes on writing its IndexedDB and localStorage to the
+encrypted record until it closes.
 
 Data of embedded, nonce and A-B-A frames, other partitions, memory-only and
 stateless contexts stays in memory, as before.
@@ -323,7 +325,7 @@ browser process: the storage service never gets files or keys. The code is
 | 5 | Full disk, site with a database | The profile stays open. New or longer values are refused the way values over the quota are. Values accepted just before are written when there is room, but are lost if the site or the profile is closed first |
 | 6 | Full disk, site without a database | The page sees empty storage and every value is refused. That lasts until its pages are closed, also when there is room again |
 | 7 | A database that cannot be opened for lack of room | Treated like damage: the profile closes with an error, the page gets no answer, and nothing is replaced |
-| 8 | Clearing, for example `Clear-Site-Data` | Removes the values also from the file. On a full disk it can fail, and Chromium's clearing has no way to report that. Deleting the site record always works and reports |
+| 8 | Clearing, for example `Clear-Site-Data` | Removes the values also from the file. On a full disk it can fail, and Chromium's clearing has no way to report that. Deleting the site record can fail too when the disk has no room at all, but its result says so |
 | 9 | Site set to "session only" | Stays in memory. What the record holds from before is deleted when a page of the origin next opens |
 | 10 | Embedded sites, nonce and cross-site-ancestor keys, other partitions, memory and stateless contexts | Never reach a record |
 

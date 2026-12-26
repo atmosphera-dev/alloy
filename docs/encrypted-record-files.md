@@ -85,8 +85,10 @@ new seals always obtain new OS randomness.
 ## Publication, handles and errors
 
 The coordinator serializes admission, mutations, namespace changes, commit and
-revocation. Its barrier admits callers in the order they came. Only a lock and
-the retirement of a deleted record go to the front of the line. A `Sync` that
+revocation. Its barrier admits callers in the order they came. Only a lock,
+the retirement of a deleted record and the calls on files of cookie databases go to
+the front of the line. Pages, deletions and locks wait for cookies, and a transaction
+is dozens of small calls that rarely publish; others get in between two of them. A `Sync` that
 waited while another publication covered its changes returns that result and
 does not publish again; an error of that publication is an error for everyone
 who waited. A lock and a deletion always publish. All handles to one file ID share a logical revision. Partial writes

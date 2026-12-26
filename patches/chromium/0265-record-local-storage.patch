@@ -793,8 +793,8 @@
 +    "dom_storage/alloy_record_local_storage.h",
 +  ]
    sources += [ "alloy_record_stores.cc", "alloy_record_stores.h" ]
+   deps += [ "//brave/alloy/site_records:record_cookie_store" ]
    deps += [ "//brave/alloy/site_records:record_stores" ]
- 
 --- a/content/browser/dom_storage/dom_storage_context_wrapper.cc
 +++ b/content/browser/dom_storage/dom_storage_context_wrapper.cc
 @@ -5,6 +5,7 @@

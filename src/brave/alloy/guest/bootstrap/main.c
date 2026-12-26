@@ -216,15 +216,13 @@ int main(int argc, char** argv) {
     return 125;
   if (facts_fd != ALLOY_GUEST_FACTS_FD)
     close(facts_fd);
-  // The private endpoint must survive this one fixed exec. The CEF runtime
-  // arms it again before entering a role and marks it close-on-exec afterwards.
-  if (fcntl(ALLOY_GUEST_LIVENESS_FD, F_SETFD, 0))
-    return 125;
   char* separator = strrchr(executable, '/');
   if (!separator || (size_t)(separator - executable) + 20 >= sizeof(executable))
     return 125;
   strcpy(separator + 1, "alloy_guest_engine");
   argv[0] = executable;
-  execv(executable, argv);
+  // The private endpoint must survive this one fixed exec. The CEF runtime
+  // arms it again before entering a role and marks it close-on-exec afterwards.
+  alloy_guest_exec_runtime(executable, argv);
   return 125;
 }

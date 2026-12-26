@@ -1,0 +1,1149 @@
+--- a/content/browser/indexed_db/BUILD.gn
++++ b/content/browser/indexed_db/BUILD.gn
+@@ -35,6 +35,8 @@
+     "indexed_db_reporting.h",
+     "indexed_db_value.cc",
+     "indexed_db_value.h",
++    "instance/alloy_record_databases.cc",
++    "instance/alloy_record_databases.h",
+     "instance/backing_store.h",
+     "instance/backing_store_pre_close_task_queue.cc",
+     "instance/backing_store_pre_close_task_queue.h",
+@@ -98,6 +100,7 @@
+ 
+   deps = [
+     "//base",
++    "//brave/alloy/site_records:record_stores",
+     "//components/base32",
+     "//components/services/storage",
+     "//components/services/storage/public/cpp",
+--- a/content/browser/indexed_db/indexed_db_context_impl.cc
++++ b/content/browser/indexed_db/indexed_db_context_impl.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "content/browser/indexed_db/indexed_db_context_impl.h"
++
++#include "brave/alloy/site_records/record_stores.h"
+ 
+ #include <algorithm>
+ #include <compare>
+@@ -319,13 +321,16 @@
+     mojo::PendingRemote<storage::mojom::FileSystemAccessContext>
+         file_system_access_context,
+     scoped_refptr<base::SequencedTaskRunner> custom_task_runner,
+-    DisallowInactiveClientCallback client_state_checker)
++    DisallowInactiveClientCallback client_state_checker,
++    AlloyRecordAccess alloy_records)
+     : idb_task_runner_(custom_task_runner),
+       base_data_path_(base_data_path),
+       quota_manager_proxy_(std::move(quota_manager_proxy)),
+       quota_client_receiver_(&quota_client_wrapper_),
++      alloy_access_(std::move(alloy_records)),
+       force_single_thread_(!!custom_task_runner),
+       client_state_checker_(std::move(client_state_checker)) {
++  CHECK(!alloy_access_.stores || in_memory());
+   TRACE_EVENT0("IndexedDB", "init");
+ 
+   if (!idb_task_runner_) {
+@@ -431,6 +436,19 @@
+   if (bucket_info.has_value()) {
+     bucket = bucket_info.value();
+   }
++  const bool alloy_opens = bucket && IsAlloyKept(bucket->storage_key) &&
++                           !BucketContextExists(bucket->ToBucketLocator());
++  if (alloy_opens && !alloy_access_.Keeps(bucket->storage_key)) {
++    // The site has become session-only. What it stored before goes now, and it
++    // continues in memory.
++    alloy_access_.Delete(bucket->storage_key, bucket->id);
++  } else if (alloy_opens) {
++    WithAlloyShard(bucket->storage_key,
++                   base::BindOnce(&IndexedDBContextImpl::BindAlloyBucket,
++                                  weak_factory_.GetWeakPtr(), client_info,
++                                  std::move(pending_receiver), *bucket));
++    return;
++  }
+   if (bucket) {
+     EnsureBucketContext(*bucket);
+     auto iter = bucket_contexts_.find(bucket->ToBucketLocator());
+@@ -448,6 +466,10 @@
+   CHECK(idb_task_runner()->RunsTasksInCurrentSequence(),
+         base::NotFatalUntil::M158);
+   CHECK(!callback.is_null(), base::NotFatalUntil::M158);
++  if (IsAlloyKept(bucket_locator.storage_key)) {
++    DeleteAlloyBucket(bucket_locator, std::move(callback));
++    return;
++  }
+   ForceClose(
+       bucket_locator,
+       /*delete_bucket_data=*/true,
+@@ -507,7 +529,9 @@
+           .WithArgs(delete_bucket_data);
+     }
+   } else {
+-    if (delete_bucket_data) {
++    if (delete_bucket_data && IsAlloyKept(bucket.storage_key)) {
++      alloy_access_.Delete(bucket.storage_key, bucket.id);
++    } else if (delete_bucket_data && !in_memory()) {
+       std::ranges::for_each(GetStoragePaths(bucket),
+                             &base::DeletePathRecursively);
+     }
+@@ -902,6 +926,11 @@
+ 
+   // Cancel `BackingStore::Delegate` callbacks.
+   weak_factory_.InvalidateWeakPtrs();
++  for (const auto& [domain, record] : alloy_records_) {
++    if (record.shard) {
++      record.shard->StopCheckpoints();
++    }
++  }
+ 
+   if (shutdown_timer_) {
+     base::RepeatingClosure barrier = base::BarrierClosure(
+@@ -914,7 +943,7 @@
+                                      *shutdown_timer_));
+ 
+     for (auto& [locator, context] : bucket_contexts_) {
+-      base::FilePath bucket_key = GetStoragePaths(locator).front();
++      base::FilePath bucket_key = GetTaskRunnerKey(locator);
+       scoped_refptr<base::SequencedTaskRunner> bucket_task_runner =
+           GetTaskRunnerMap().LookUpTaskRunner(bucket_key);
+       context.Reset();
+@@ -937,7 +966,7 @@
+   }
+ 
+   if (force_keep_session_state_ || origins_to_purge_on_shutdown_.empty() ||
+-      in_memory()) {
++      (in_memory() && !alloy_access_.stores)) {
+     // `this` is owned by `purge_origins`, so will be deleted now.
+     return;
+   }
+@@ -1168,13 +1197,175 @@
+ 
+ void IndexedDBContextImpl::DestroyBucketContext(
+     storage::BucketLocator bucket_locator) {
++  // Its record may have asked for it to be closed first.
++  if (alloy_access_.stores && !bucket_contexts_.contains(bucket_locator)) {
++    return;
++  }
+   bucket_contexts_.erase(bucket_locator);
+   task_runner_limiters_[bucket_locator.storage_key.top_level_site()]
+       .active_bucket_count--;
++  if (const auto origin = alloy_access_.OriginOf(bucket_locator.storage_key)) {
++    ReleaseAlloyShardIfUnused(alloy::site_records::RecordDomainForPrincipal(
++        origin->GetURL(), *origin));
++  }
++}
++
++IndexedDBContextImpl::AlloyRecord::AlloyRecord() = default;
++IndexedDBContextImpl::AlloyRecord::~AlloyRecord() = default;
++
++bool IndexedDBContextImpl::IsAlloyKept(const StorageKey& storage_key) const {
++  return alloy_access_.OriginOf(storage_key).has_value();
++}
++
++base::FilePath IndexedDBContextImpl::GetTaskRunnerKey(
++    const BucketLocator& bucket_locator) const {
++  // Kept ids are random, so they also differ between profiles.
++  return IsAlloyKept(bucket_locator.storage_key)
++             ? base::FilePath::FromASCII("alloy-record")
++                   .AppendASCII(base::NumberToString(bucket_locator.id.value()))
++             : GetStoragePaths(bucket_locator).front();
++}
++
++void IndexedDBContextImpl::WithAlloyShard(const StorageKey& storage_key,
++                                          AlloyShardCallback callback) {
++  const auto origin = alloy_access_.OriginOf(storage_key);
++  CHECK(origin);
++  const std::string domain = alloy::site_records::RecordDomainForPrincipal(
++      origin->GetURL(), *origin);
++  const auto [iter, inserted] = alloy_records_.try_emplace(domain);
++  if (iter->second.shard) {
++    std::move(callback).Run(iter->second.shard);
++    return;
++  }
++  iter->second.waiting.push_back(std::move(callback));
++  if (inserted) {
++    // The bucket is listed in the record, so a missing record was deleted. It
++    // must not be made again for a page that is still closing.
++    alloy_access_.stores->Open(
++        origin->GetURL(), *origin,
++        alloy::site_records::StorePurpose::kIndexedDb,
++        alloy::site_records::RecordStores::Admission::kExisting,
++        base::BindOnce(&IndexedDBContextImpl::CloseAlloyRecord,
++                       weak_factory_.GetWeakPtr(), domain),
++        base::BindOnce(&IndexedDBContextImpl::OnAlloyShardOpened,
++                       weak_factory_.GetWeakPtr(), domain));
++  }
++}
++
++void IndexedDBContextImpl::OnAlloyShardOpened(
++    const std::string& domain,
++    alloy::site_records::FileStatus status,
++    scoped_refptr<alloy::site_records::RecordShard> shard) {
++  const auto iter = alloy_records_.find(domain);
++  CHECK(iter != alloy_records_.end());
++  auto waiting = std::move(iter->second.waiting);
++  if (shard) {
++    iter->second.shard = shard;
++  } else {
++    alloy_records_.erase(iter);
++  }
++  for (auto& callback : waiting) {
++    std::move(callback).Run(shard);
++  }
++  shard.reset();
++  ReleaseAlloyShardIfUnused(domain);
++}
++
++bool IndexedDBContextImpl::HasAlloyBucketContext(
++    const std::string& domain) const {
++  return std::ranges::any_of(bucket_contexts_, [&](const auto& entry) {
++    const auto origin = alloy_access_.OriginOf(entry.first.storage_key);
++    return origin && alloy::site_records::RecordDomainForPrincipal(
++                         origin->GetURL(), *origin) == domain;
++  });
++}
++
++void IndexedDBContextImpl::ReleaseAlloyShardIfUnused(
++    const std::string& domain) {
++  const auto iter = alloy_records_.find(domain);
++  if (iter != alloy_records_.end() && iter->second.shard &&
++      !HasAlloyBucketContext(domain)) {
++    alloy_records_.erase(iter);
++  }
++}
++
++void IndexedDBContextImpl::CloseAlloyRecord(const std::string& domain) {
++  if (const auto iter = alloy_records_.find(domain);
++      iter != alloy_records_.end() && iter->second.shard) {
++    iter->second.shard->StopCheckpoints();
++  }
++  // Each context closes its databases on its own sequence. The last reference to
++  // the lease goes with the last of them.
++  std::vector<BucketLocator> closing;
++  for (const auto& [locator, context] : bucket_contexts_) {
++    const auto origin = alloy_access_.OriginOf(locator.storage_key);
++    if (origin && alloy::site_records::RecordDomainForPrincipal(
++                      origin->GetURL(), *origin) == domain) {
++      closing.push_back(locator);
++    }
++  }
++  for (const BucketLocator& locator : closing) {
++    DestroyBucketContext(locator);
++  }
++  ReleaseAlloyShardIfUnused(domain);
++}
++
++void IndexedDBContextImpl::BindAlloyBucket(
++    const storage::BucketClientInfo& client_info,
++    mojo::PendingReceiver<blink::mojom::IDBFactory> receiver,
++    const storage::BucketInfo& bucket,
++    scoped_refptr<alloy::site_records::RecordShard> shard) {
++  if (!shard) {
++    mojo::MakeSelfOwnedReceiver(std::make_unique<MissingBucketErrorEndpoint>(),
++                                std::move(receiver));
++    return;
++  }
++  EnsureBucketContext(bucket, base::MakeRefCounted<AlloyRecordDatabases>(
++                                  std::move(shard), bucket.id));
++  bucket_contexts_.find(bucket.ToBucketLocator())
++      ->second.AsyncCall(&BucketContext::AddReceiver)
++      .WithArgs(client_info, std::move(receiver));
++}
++
++void IndexedDBContextImpl::DeleteAlloyBucket(
++    const BucketLocator& bucket_locator,
++    DeleteBucketDataCallback callback) {
++  auto remove = base::BindOnce(
++      [](base::WeakPtr<IndexedDBContextImpl> context,
++         const BucketLocator& bucket_locator,
++         DeleteBucketDataCallback callback) {
++        if (!context) {
++          std::move(callback).Run(blink::mojom::QuotaStatusCode::kErrorAbort);
++          return;
++        }
++        context->DestroyBucketContext(bucket_locator);
++        context->NotifyObserversBucketSizeChanged(bucket_locator);
++        // Also covers what a context could not remove, and a bucket that has not
++        // been used since the profile was opened.
++        const bool deleted = context->alloy_access_.Delete(
++            bucket_locator.storage_key, bucket_locator.id);
++        if (deleted) {
++          context->bucket_set_.erase(bucket_locator);
++          context->bucket_size_map_.erase(bucket_locator);
++        }
++        std::move(callback).Run(deleted
++                                    ? blink::mojom::QuotaStatusCode::kOk
++                                    : blink::mojom::QuotaStatusCode::kUnknown);
++      },
++      weak_factory_.GetWeakPtr(), bucket_locator, std::move(callback));
++  const auto iter = bucket_contexts_.find(bucket_locator);
++  if (iter == bucket_contexts_.end()) {
++    std::move(remove).Run();
++    return;
++  }
++  iter->second.AsyncCall(&BucketContext::ForceClose)
++      .WithArgs(/*doom=*/true)
++      .Then(std::move(remove));
+ }
+ 
+ void IndexedDBContextImpl::EnsureBucketContext(
+-    const storage::BucketInfo& bucket) {
++    const storage::BucketInfo& bucket,
++    scoped_refptr<AlloyRecordDatabases> alloy_records) {
+   TRACE_EVENT0("IndexedDB", "indexed_db::EnsureBucketContext");
+ 
+   const BucketLocator bucket_locator = bucket.ToBucketLocator();
+@@ -1229,7 +1420,7 @@
+     bucket_task_runner = task_runner_limiter.overflow_task_runner;
+   }
+ 
+-  base::FilePath bucket_key = GetStoragePaths(bucket_locator).front();
++  base::FilePath bucket_key = GetTaskRunnerKey(bucket_locator);
+   std::tie(bucket_task_runner, bucket_delegate.on_destroyed) =
+       GetTaskRunnerMap().GetOrCreateTaskRunner(bucket_key,
+                                                std::move(bucket_task_runner));
+@@ -1241,7 +1432,7 @@
+                                : std::move(bucket_task_runner),
+           bucket, GetDataPath(bucket_locator), std::move(bucket_delegate),
+           quota_manager_proxy_, std::move(cloned_blob_storage_context),
+-          std::move(fsa_context)));
++          std::move(fsa_context), std::move(alloy_records)));
+   CHECK(inserted);
+   if (pending_failure_injector_) {
+     iter->second.AsyncCall(&BucketContext::BindMockFailureSingletonForTesting)
+@@ -1257,7 +1448,8 @@
+ 
+ void IndexedDBContextImpl::GetBucketUsage(const BucketLocator& bucket_locator,
+                                           GetBucketUsageCallback callback) {
+-  if (!LookUpBucket(bucket_locator.id)) {
++  const bool alloy_kept = IsAlloyKept(bucket_locator.storage_key);
++  if (!alloy_kept && !LookUpBucket(bucket_locator.id)) {
+     std::move(callback).Run(0);
+     return;
+   }
+@@ -1288,7 +1480,9 @@
+         .Then(std::move(cache_usage).Then(std::move(callback)));
+   } else {
+     const uint64_t usage =
+-        in_memory() ? 0
++        alloy_kept ? alloy_access_.ReadUsage(bucket_locator.storage_key,
++                                             bucket_locator.id)
++        : in_memory() ? 0
+                     : BucketContext::ReadUsageFromDisk(
+                           bucket_locator, GetDataPath(bucket_locator));
+     std::move(cache_usage).Then(std::move(callback)).Run(usage);
+--- a/content/browser/indexed_db/indexed_db_context_impl.h
++++ b/content/browser/indexed_db/indexed_db_context_impl.h
+@@ -24,6 +24,7 @@
+ #include "components/services/storage/public/mojom/blob_storage_context.mojom.h"
+ #include "components/services/storage/public/mojom/file_system_access_context.mojom.h"
+ #include "components/services/storage/public/mojom/quota_client.mojom.h"
++#include "content/browser/indexed_db/instance/alloy_record_databases.h"
+ #include "content/browser/indexed_db/instance/bucket_context.h"
+ #include "content/common/content_export.h"
+ #include "mojo/public/cpp/bindings/pending_remote.h"
+@@ -66,7 +67,8 @@
+       mojo::PendingRemote<storage::mojom::FileSystemAccessContext>
+           file_system_access_context,
+       scoped_refptr<base::SequencedTaskRunner> custom_task_runner,
+-      DisallowInactiveClientCallback client_state_checker);
++      DisallowInactiveClientCallback client_state_checker,
++      AlloyRecordAccess alloy_records = {});
+ 
+   ~IndexedDBContextImpl() override;
+ 
+@@ -238,7 +240,39 @@
+       storage::mojom::IdbBucketMetadataPtr info,
+       base::OnceCallback<void(storage::mojom::IdbBucketMetadataPtr)> result);
+ 
+-  void EnsureBucketContext(const storage::BucketInfo& bucket);
++  void EnsureBucketContext(
++      const storage::BucketInfo& bucket,
++      scoped_refptr<AlloyRecordDatabases> alloy_records = nullptr);
++
++  // Buckets kept in site records. All buckets of one record share one lease; it
++  // ends with the last of their contexts, or when the record asks for it.
++  using AlloyShardCallback = base::OnceCallback<void(
++      scoped_refptr<alloy::site_records::RecordShard>)>;
++  struct AlloyRecord {
++    AlloyRecord();
++    ~AlloyRecord();
++    // Null while the lease is being opened.
++    scoped_refptr<alloy::site_records::RecordShard> shard;
++    std::vector<AlloyShardCallback> waiting;
++  };
++  bool IsAlloyKept(const blink::StorageKey& storage_key) const;
++  // Runs `callback` with the lease of this key's record, or with null when there
++  // is no such record or it does not admit a store any more.
++  void WithAlloyShard(const blink::StorageKey& storage_key,
++                      AlloyShardCallback callback);
++  void OnAlloyShardOpened(
++      const std::string& domain,
++      alloy::site_records::FileStatus status,
++      scoped_refptr<alloy::site_records::RecordShard> shard);
++  void CloseAlloyRecord(const std::string& domain);
++  void ReleaseAlloyShardIfUnused(const std::string& domain);
++  bool HasAlloyBucketContext(const std::string& domain) const;
++  void BindAlloyBucket(const storage::BucketClientInfo& client_info,
++                       mojo::PendingReceiver<blink::mojom::IDBFactory> receiver,
++                       const storage::BucketInfo& bucket,
++                       scoped_refptr<alloy::site_records::RecordShard> shard);
++  void DeleteAlloyBucket(const storage::BucketLocator& bucket_locator,
++                         DeleteBucketDataCallback callback);
+ 
+   void CompactBackingStoreForTesting(
+       const storage::BucketLocator& bucket_locator);
+@@ -267,7 +301,11 @@
+   base::SequenceBound<BucketContext>* GetBucketContextForTesting(
+       const storage::BucketLocator& bucket_locator);
+ 
++  // Also true with site records: only the buckets they keep have files.
+   bool in_memory() const { return base_data_path_.empty(); }
++  // Names the bucket in `GetTaskRunnerMap()`.
++  base::FilePath GetTaskRunnerKey(
++      const storage::BucketLocator& bucket_locator) const;
+ 
+   scoped_refptr<base::SequencedTaskRunner> idb_task_runner_;
+ 
+@@ -330,6 +368,10 @@
+            storage::CompareBucketLocators>
+       bucket_contexts_;
+ 
++  const AlloyRecordAccess alloy_access_;
++  // By record domain.
++  std::map<std::string, AlloyRecord> alloy_records_;
++
+   // For the most part, every bucket gets its own SequencedTaskRunner. But each
+   // "site", i.e. StorageKey's `top_level_site()`, has a cap on the number of
+   // task runners its buckets will be allotted, which is equal to the number of
+--- a/content/browser/indexed_db/indexed_db_control_wrapper.cc
++++ b/content/browser/indexed_db/indexed_db_control_wrapper.cc
+@@ -27,12 +27,14 @@
+     mojo::PendingRemote<storage::mojom::FileSystemAccessContext>
+         file_system_access_context,
+     scoped_refptr<base::SequencedTaskRunner> io_task_runner,
+-    DisallowInactiveClientCallback client_state_checker) {
++    DisallowInactiveClientCallback client_state_checker,
++    AlloyRecordAccess alloy_records) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+   context_ = std::make_unique<IndexedDBContextImpl>(
+       data_path, std::move(quota_manager_proxy),
+       std::move(blob_storage_context), std::move(file_system_access_context),
+-      /*custom_task_runner=*/nullptr, std::move(client_state_checker));
++      /*custom_task_runner=*/nullptr, std::move(client_state_checker),
++      std::move(alloy_records));
+ 
+   if (special_storage_policy) {
+     storage_policy_observer_.emplace(
+--- a/content/browser/indexed_db/indexed_db_control_wrapper.h
++++ b/content/browser/indexed_db/indexed_db_control_wrapper.h
+@@ -11,6 +11,8 @@
+ #include "components/services/storage/public/mojom/storage_policy_update.mojom.h"
+ #include "content/browser/indexed_db/indexed_db_context_impl.h"
+ #include "storage/browser/quota/storage_policy_observer.h"
++
++#include "content/browser/indexed_db/instance/alloy_record_databases.h"
+ 
+ namespace content::indexed_db {
+ 
+@@ -29,7 +31,8 @@
+       mojo::PendingRemote<storage::mojom::FileSystemAccessContext>
+           file_system_access_context,
+       scoped_refptr<base::SequencedTaskRunner> io_task_runner,
+-      DisallowInactiveClientCallback client_state_checker);
++      DisallowInactiveClientCallback client_state_checker,
++      AlloyRecordAccess alloy_records = {});
+ 
+   IndexedDBControlWrapper(const IndexedDBControlWrapper&) = delete;
+   IndexedDBControlWrapper& operator=(const IndexedDBControlWrapper&) = delete;
+--- a/content/browser/indexed_db/instance/bucket_context.cc
++++ b/content/browser/indexed_db/instance/bucket_context.cc
+@@ -328,10 +328,14 @@
+     mojo::PendingRemote<storage::mojom::BlobStorageContext>
+         blob_storage_context,
+     mojo::PendingRemote<storage::mojom::FileSystemAccessContext>
+-        file_system_access_context)
++        file_system_access_context,
++    scoped_refptr<AlloyRecordDatabases> alloy_records)
+     : bucket_info_(std::move(bucket_info)),
+       data_path_(data_path),
+-      sqlite_rollout_stage_(GetSqliteRolloutStage(in_memory())),
++      alloy_records_(std::move(alloy_records)),
++      sqlite_rollout_stage_(alloy_records_
++                                ? SqliteRolloutStage::kUseSqliteOnly
++                                : GetSqliteRolloutStage(in_memory())),
+       idle_timer_(FROM_HERE,
+                   kIdleTimeout,
+                   base::BindRepeating(&BucketContext::RunIdleTasks,
+@@ -416,6 +420,12 @@
+ 
+   if (in_memory()) {
+     ResetBackingStore();
++    return;
++  }
++
++  if (alloy_records_) {
++    ResetBackingStore();
++    alloy_records_->DeleteAll();
+     return;
+   }
+ 
+@@ -504,6 +514,8 @@
+ uint64_t BucketContext::GetUsage(bool write_in_progress) {
+   return backing_store_ ? backing_store()->EstimateSize(write_in_progress)
+          : in_memory()  ? 0
++         : alloy_records_
++             ? alloy_records_->Size([](const base::FilePath&) { return true; })
+                         : ReadUsageFromDisk(bucket_locator(), data_path_);
+ }
+ 
+@@ -1199,7 +1211,17 @@
+   // Construct paths and create required directories.
+   base::FilePath blob_path;
+   base::FilePath database_path;
+-  if (!in_memory()) {
++  if (alloy_records_) {
++    if (!create_if_missing && !alloy_records_->HasDatabase()) {
++      return {Status::NotFound("Backing store does not exist"), DatabaseError(),
++              IndexedDBDataLossInfo()};
++    }
++    if (!alloy_records_->CreateDirectory()) {
++      return {Status::IOError("Unable to create IndexedDB data path"),
++              CreateDefaultError(), IndexedDBDataLossInfo()};
++    }
++    database_path = alloy_records_->directory();
++  } else if (!in_memory()) {
+     // Creates the base directory if necessary, e.g.
+     // <user-data-dir>/<profile-name>/IndexedDB/
+     if (!base::CreateDirectory(data_path_)) {
+@@ -1305,7 +1327,8 @@
+                                 base::Unretained(this)),
+             /*on_can_close=*/
+             base::BindRepeating(&BucketContext::MaybeStartClosing,
+-                                base::Unretained(this))),
++                                base::Unretained(this)),
++            alloy_records_),
+         /*is_sqlite=*/true, histogram_suffix);
+   } else {
+     std::unique_ptr<BackingStore> backing_store;
+--- a/content/browser/indexed_db/instance/bucket_context.h
++++ b/content/browser/indexed_db/instance/bucket_context.h
+@@ -38,6 +38,7 @@
+ #include "content/browser/indexed_db/indexed_db_data_loss_info.h"
+ #include "content/browser/indexed_db/indexed_db_database_error.h"
+ #include "content/browser/indexed_db/indexed_db_external_object.h"
++#include "content/browser/indexed_db/instance/alloy_record_databases.h"
+ #include "content/browser/indexed_db/instance/blob_reader.h"
+ #include "content/browser/indexed_db/status.h"
+ #include "content/common/content_export.h"
+@@ -170,7 +171,8 @@
+                 mojo::PendingRemote<storage::mojom::BlobStorageContext>
+                     blob_storage_context,
+                 mojo::PendingRemote<storage::mojom::FileSystemAccessContext>
+-                    file_system_access_context);
++                    file_system_access_context,
++                scoped_refptr<AlloyRecordDatabases> alloy_records = nullptr);
+ 
+   BucketContext(const BucketContext&) = delete;
+   BucketContext& operator=(const BucketContext&) = delete;
+@@ -330,9 +332,12 @@
+   bool OnMemoryDump(const base::trace_event::MemoryDumpArgs& args,
+                     base::trace_event::ProcessMemoryDump* pmd) override;
+ 
+-  bool in_memory() const { return data_path_.empty(); }
++  // A bucket kept in a site record is neither in memory nor has a data path.
++  bool in_memory() const { return data_path_.empty() && !alloy_records_; }
++  bool alloy_records() const { return !!alloy_records_; }
+ 
+  private:
++  friend class AlloyRecordIndexedDbTest;
+   friend class BackingStoreTestBase;
+   friend class DatabaseTest;
+   friend class IndexedDBTest;
+@@ -462,6 +467,7 @@
+ 
+   // Base directory for blobs and backing store files.
+   const base::FilePath data_path_;
++  const scoped_refptr<AlloyRecordDatabases> alloy_records_;
+ 
+   // Set at construction. Can be overridden by
+   // `SetSqliteRolloutStageForTesting()`.
+--- a/content/browser/indexed_db/instance/sqlite/backing_store_impl.cc
++++ b/content/browser/indexed_db/instance/sqlite/backing_store_impl.cc
+@@ -47,8 +47,10 @@
+     base::RepeatingCallback<
+         std::vector<PartitionedLock>(const std::u16string& name)> lock_database,
+     base::RepeatingCallback<void(std::optional<net::Error>)> on_blob_activity,
+-    base::RepeatingClosure on_can_close)
++    base::RepeatingClosure on_can_close,
++    scoped_refptr<AlloyRecordDatabases> records)
+     : directory_(std::move(directory)),
++      records_(std::move(records)),
+       blob_storage_context_(blob_storage_context),
+       lock_database_(std::move(lock_database)),
+       on_blob_activity_(std::move(on_blob_activity)),
+@@ -148,7 +150,11 @@
+     total_size += db->GetSize();
+   }
+ 
+-  if (!in_memory()) {
++  if (records_) {
++    total_size += records_->Size([&](const base::FilePath& path) {
++      return !already_open_file_names.contains(path.BaseName());
++    });
++  } else if (!in_memory()) {
+     total_size += SumSizesOfDatabaseFiles(
+         directory_, /*include_legacy_blobs=*/true,
+         [&](const base::FilePath& path) {
+@@ -174,7 +180,8 @@
+     return false;
+   }
+ 
+-  return base::PathExists(directory_.Append(DatabaseNameToFileName(name)));
++  const base::FilePath path = directory_.Append(DatabaseNameToFileName(name));
++  return records_ ? records_->Exists(path) : base::PathExists(path);
+ }
+ 
+ StatusOr<std::vector<blink::mojom::IDBNameAndVersionPtr>>
+@@ -206,7 +213,33 @@
+     names_and_versions.emplace(name, version);
+   }
+ 
+-  if (!in_memory()) {
++  if (records_) {
++    std::vector<base::FilePath> paths;
++    if (!records_->ForEachDatabase([&](const base::FilePath& path) {
++          if (!already_known_file_names.contains(path.BaseName())) {
++            paths.push_back(path);
++          }
++        })) {
++      return base::unexpected(Status::IOError("Unable to list databases"));
++    }
++    for (const base::FilePath& path : paths) {
++      StatusOr<std::unique_ptr<DatabaseConnection>> connection =
++          DatabaseConnection::Open(/*name=*/{}, path, *this);
++      if (!connection.has_value()) {
++        // Its creation never finished, so it was removed. Anything else is an
++        // error, because leaving it out would look like deleted data.
++        if (!records_->Exists(path)) {
++          continue;
++        }
++        return base::unexpected(connection.error());
++      }
++      const std::u16string name = (*connection)->metadata().name;
++      const int64_t version = (*connection)->metadata().version;
++      names_and_versions.emplace(name, version);
++      cached_versions_.emplace(name, version);
++      std::move(**connection).GetCleanupTask().Run(/*force_closing=*/true);
++    }
++  } else if (!in_memory()) {
+     EnumerateDatabasesInDirectory(directory_, [&](const base::FilePath& path) {
+       if (already_known_file_names.contains(path.BaseName())) {
+         return;
+@@ -347,6 +380,7 @@
+ 
+ Status BackingStoreImpl::MigrateFrom(BackingStore& source, bool verify) {
+   CHECK(!in_memory());
++  CHECK(!records_);
+ 
+   bool clean_start = true;
+   EnumerateDatabasesInDirectory(
+--- a/content/browser/indexed_db/instance/sqlite/backing_store_impl.h
++++ b/content/browser/indexed_db/instance/sqlite/backing_store_impl.h
+@@ -23,6 +23,8 @@
+ #include "content/common/content_export.h"
+ #include "net/base/net_errors.h"
+ 
++#include "content/browser/indexed_db/instance/alloy_record_databases.h"
++
+ namespace content::indexed_db::sqlite {
+ 
+ class DatabaseConnection;
+@@ -44,7 +46,8 @@
+       base::RepeatingCallback<std::vector<PartitionedLock>(
+           const std::u16string& name)> lock_database,
+       base::RepeatingCallback<void(std::optional<net::Error>)> on_blob_activity,
+-      base::RepeatingClosure on_can_close);
++      base::RepeatingClosure on_can_close,
++      scoped_refptr<AlloyRecordDatabases> records = nullptr);
+   BackingStoreImpl(const BackingStoreImpl&) = delete;
+   BackingStoreImpl& operator=(const BackingStoreImpl&) = delete;
+   ~BackingStoreImpl() override;
+@@ -103,6 +106,12 @@
+   void DestroyConnection(const std::u16string& name,
+                          std::vector<PartitionedLock> locks = {});
+ 
++  // Set when the databases are kept in a site record. `directory_` and every
++  // database path are then names in that record.
++  const scoped_refptr<AlloyRecordDatabases>& records() const {
++    return records_;
++  }
++
+   storage::mojom::BlobStorageContext& blob_storage_context() {
+     return *blob_storage_context_;
+   }
+@@ -123,6 +132,7 @@
+   // The directory where all databases for this backing store will live. When
+   // this is empty, the backing store lives in memory.
+   const base::FilePath directory_;
++  const scoped_refptr<AlloyRecordDatabases> records_;
+ 
+   // This BlobStorageContext is owned by the BucketContext that owns `this`.
+   // The BlobStorageContext manages handles to web blobs (both coming from and
+--- a/content/browser/indexed_db/instance/sqlite/database_connection.cc
++++ b/content/browser/indexed_db/instance/sqlite/database_connection.cc
+@@ -337,10 +337,18 @@
+ // resources if needed). Vacuuming is not attempted if this fails.
+ bool TryVacuum(sql::Database& db,
+                const base::FilePath& db_path,
+-               base::FunctionRef<bool()> checkpoint) {
++               base::FunctionRef<bool()> checkpoint,
++               bool in_record = false) {
+   // VACUUM copies the used pages into a temp database and then overwrites the
+   // original, requiring approximately twice the used size in free space:
+   // https://www.sqlite.org/lang_vacuum.html.
++  // The record refuses to write before the disk is full, and a refused vacuum
++  // changes nothing.
++  if (in_record) {
++    bool success = checkpoint() && db.Vacuum();
++    LogVacuumEvent(success ? VacuumEvent::kSucceeded : VacuumEvent::kFailed);
++    return success;
++  }
+   base::ByteSize needed_space = GetUsedSize(db) * 2;
+   std::optional<base::SysInfo::DiskSpaceInfo> disk_space =
+       base::SysInfo::AmountOfDiskSpace(db_path.DirName());
+@@ -1004,7 +1012,9 @@
+       base::WrapUnique(new DatabaseConnection(path, backing_store));
+   Status s = connection->Init(name);
+   if (!path.empty() && !s.ok()) {
+-    bool should_retry_opening = true;
++    // In a site record only a database whose creation never finished is replaced.
++    bool should_retry_opening = !backing_store.records() ||
++                                connection->marked_for_permanent_deletion_;
+     IndexedDBDataLossInfo loss;
+     if (connection->marked_for_permanent_deletion_) {
+       if (!name) {
+@@ -1139,9 +1149,46 @@
+   }
+ }
+ 
++// Members are destroyed in reverse order: the files must outlive the database.
++struct DatabaseConnection::AlloyRecordDatabase {
++  scoped_refptr<AlloyRecordDatabases> records;
++  std::unique_ptr<sql::Database> db;
++};
++
++// static
++void DatabaseConnection::CloseAlloyDatabase(AlloyRecordDatabase database,
++                                            base::FilePath path,
++                                            bool should_delete,
++                                            bool should_vacuum,
++                                            bool force_closing) {
++  if (should_delete || force_closing) {
++    database.db->SkipCheckpointOnClose();
++  } else if (database.db->is_open()) {
++    if (should_vacuum) {
++      TryVacuum(
++          *database.db, path,
++          [&]() { return database.db->CheckpointDatabase(/*truncate=*/false); },
++          /*in_record=*/true);
++    }
++    // A lock or a deletion can stop this at any point. Then the log stays, as
++    // after a forced close.
++    if (!database.db->CheckpointDatabase(/*truncate=*/false)) {
++      database.db->SkipCheckpointOnClose();
++    }
++  }
++  database.db.reset();
++  if (should_delete && !database.records->DeleteDatabase(path)) {
++    base::UmaHistogramEnumeration(
++        "IndexedDB.SQLite.SpecificEvent.OnDisk",
++        DatabaseConnection::SpecificEvent::kDatabaseDeletionFailed);
++  }
++}
++
+ DatabaseConnection::DatabaseConnection(base::FilePath path,
+                                        BackingStoreImpl& backing_store)
+-    : path_(path), backing_store_(backing_store) {}
++    : path_(path),
++      records_(path.empty() ? nullptr : backing_store.records()),
++      backing_store_(backing_store) {}
+ 
+ DatabaseConnection::~DatabaseConnection() {
+   // Closing a `sql::Database` can be an expensive operation since it performs a
+@@ -1156,6 +1203,9 @@
+   if (!sql_error_ || (sql::IsErrorCatastrophic(error) &&
+                       !sql::IsErrorCatastrophic(*sql_error_))) {
+     sql_error_ = error;
++  }
++  if (records_) {
++    records_->ReportError(/*damaged=*/sql::IsErrorCatastrophic(error));
+   }
+ }
+ 
+@@ -1194,9 +1244,9 @@
+     // `BackingStore::Database` is deleted, `this` is deleted, at which point
+     // recovery is attempted if `sql_error_` warrants it.
+     should_attempt_recovery =
+-        had_sql_error &&
++        !records_ && had_sql_error &&
+         sql::Recovery::ShouldAttemptRecovery(db_.get(), *sql_error_);
+-    if (!should_attempt_recovery && had_sql_error &&
++    if (!records_ && !should_attempt_recovery && had_sql_error &&
+         sql::IsErrorCatastrophic(*sql_error_)) {
+       should_delete_db = true;
+     }
+@@ -1215,7 +1265,7 @@
+     // Skip if `legacy_blob_files_to_move_` is non-empty, which would indicate
+     // that there was a migration executed by `this`.
+     should_delete_legacy_blobs =
+-        legacy_blob_files_ && legacy_blob_files_to_move_.empty();
++        !records_ && legacy_blob_files_ && legacy_blob_files_to_move_.empty();
+   }
+ 
+   wal_checkpoint_weak_factory_.InvalidateWeakPtrs();
+@@ -1231,6 +1281,11 @@
+   }
+ 
+   db_->DetachFromSequence();
++  if (records_) {
++    return base::BindOnce(&DatabaseConnection::CloseAlloyDatabase,
++                          AlloyRecordDatabase{records_, std::move(db_)}, path_,
++                          should_delete_db, should_vacuum);
++  }
+   return base::BindOnce(&DatabaseConnection::CloseDatabase, std::move(db_),
+                         path_, GetLegacyBlobDirectory(), should_delete_db,
+                         should_attempt_recovery, should_vacuum,
+@@ -1260,6 +1315,17 @@
+   if (g_vfs_name_override) {
+     options.set_vfs_name_discouraged(g_vfs_name_override);
+   }
++  if (records_) {
++    // Room for a large blob. Its pages are first reserved and then filled, and a
++    // page that has to leave the cache in between costs several encrypted reads
++    // and writes. Only what is used is allocated, and idle databases return it.
++    //
++    // Nothing is synced before the first transaction of a page, because each
++    // sync publishes the whole profile and setting up a database would need a
++    // dozen. That transaction syncs, which publishes the setup with it.
++    options = records_->Options(
++        std::move(options.set_cache_size(8192).set_no_sync(true)));
++  }
+ 
+   db_ = std::make_unique<sql::Database>(
+       std::move(options), in_memory() ? kSqlTagInMemory : kSqlTag);
+@@ -1284,6 +1350,11 @@
+ 
+   const bool is_new_db = !sql::MetaTable::DoesTableExist(db_.get());
+   if (is_new_db) {
++    if (!name && records_) {
++      // The process ended before the setup was complete.
++      marked_for_permanent_deletion_ = true;
++      return Status::NotFound("Database was never created");
++    }
+     if (!name) {
+       return Fatal(Status::Corruption("Missing meta table"),
+                    SpecificEvent::kMissingMetaTable);
+@@ -1364,6 +1435,12 @@
+   if ((!is_new_db &&
+        metadata_.version == blink::IndexedDBDatabaseMetadata::NO_VERSION) ||
+       metadata_.version < blink::IndexedDBDatabaseMetadata::NO_VERSION) {
++    // The first version was never committed, so there is nothing to lose.
++    if (records_ &&
++        metadata_.version == blink::IndexedDBDatabaseMetadata::NO_VERSION) {
++      marked_for_permanent_deletion_ = true;
++      return Status::NotFound("Database was never created");
++    }
+     return Fatal(Status::Corruption("Database IDB version is invalid"),
+                  SpecificEvent::kDatabaseIdbVersionInvalid);
+   }
+@@ -1432,11 +1509,15 @@
+     db_->TrimMemory();
+     return;
+   }
++  if (records_) {
++    db_->TrimMemory();
++  }
+   if (long_idle) {
+     if (std::get<bool>(NeedsVacuum(*db_))) {
+       LogVacuumEvent(VacuumEvent::kRequestedOnLongIdle);
+-      if (TryVacuum(*db_, path_,
+-                    [this]() { return Checkpoint(/*truncate=*/false); })) {
++      if (TryVacuum(
++              *db_, path_,
++              [this]() { return Checkpoint(/*truncate=*/false); }, !!records_)) {
+         // Disk space used by the WAL file (during vacuum) is not reclaimed
+         // until a TRUNCATE checkpoint. See crbug.com/483988149.
+         Checkpoint(/*truncate=*/true);
+@@ -1461,7 +1542,7 @@
+     // Can only happen if one of the pragmas failed. Log under a common bucket.
+     LogEvent(SpecificEvent::kPragmaPageCountFailed);
+   }
+-  if (in_memory()) {
++  if (in_memory() || records_) {
+     return used_size.InBytes();
+   }
+   return used_size.InBytes() +
+@@ -1509,7 +1590,10 @@
+     legacy_blob_files_ = SnapshotLegacyBlobFiles();
+   }
+   if (transaction.durability() ==
+-      blink::mojom::IDBTransactionDurability::Strict) {
++          blink::mojom::IDBTransactionDurability::Strict ||
++      records_) {
++    // A record publishes a file when it is synced. Without that even the end of
++    // this process would lose the commit, unlike with ordinary files.
+     RETURN_STATUS_ON_ERROR(db_->Execute("PRAGMA synchronous=FULL"));
+   } else {
+     // WAL mode is guaranteed to be consistent only with synchronous=NORMAL or
+@@ -2092,6 +2176,12 @@
+                     SpecificEvent::kBlobTypeUnknown));
+         }
+         bool is_legacy_blob = !in_memory() && statement.ColumnBool(6);
++        if (is_legacy_blob && records_) {
++          // Records never had blobs in separate files.
++          return base::unexpected(
++              Fatal(Status::Corruption("Blob without content"),
++                    SpecificEvent::kBlobChunkMissing));
++        }
+         if (is_legacy_blob) {
+           value.external_objects.back().set_indexed_db_file_path(
+               GetBlobFilePath(blob_row_id));
+@@ -2856,6 +2946,15 @@
+ 
+ Status DatabaseConnection::Fatal(Status s, SpecificEvent event) {
+   LogEvent(event);
++  if (records_) {
++    // An error, never an empty database. The files stay as they are.
++    records_->ReportError(/*damaged=*/s.IsCorruption());
++    // Counts as an error of the database, so that closing it removes nothing.
++    if (!sql_error_) {
++      sql_error_ = static_cast<int>(sql::SqliteResultCode::kError);
++    }
++    return s;
++  }
+   marked_for_permanent_deletion_ = true;
+   return s;
+ }
+@@ -2877,7 +2976,7 @@
+ }
+ 
+ std::set<int64_t> DatabaseConnection::SnapshotLegacyBlobFiles() {
+-  if (in_memory()) {
++  if (in_memory() || records_) {
+     return {};
+   }
+ 
+@@ -2894,6 +2993,7 @@
+ }
+ 
+ base::FilePath DatabaseConnection::GetLegacyBlobDirectory() const {
++  CHECK(!records_);
+   return GetLegacyBlobDirectory(path_);
+ }
+ 
+--- a/content/browser/indexed_db/instance/sqlite/database_connection.h
++++ b/content/browser/indexed_db/instance/sqlite/database_connection.h
+@@ -49,6 +49,7 @@
+ }
+ 
+ namespace content::indexed_db {
++class AlloyRecordDatabases;
+ struct IndexedDBValue;
+ 
+ namespace sqlite {
+@@ -317,6 +318,16 @@
+       std::optional<std::set<int64_t>> known_legacy_blob_ids,
+       bool force_closing);
+ 
++  // The same for a database in a site record. Never recovers or razes, and
++  // removes the files only when `should_delete`. Everything committed is durable
++  // already, so a forced close leaves the write-ahead log for the next open.
++  struct AlloyRecordDatabase;
++  static void CloseAlloyDatabase(AlloyRecordDatabase database,
++                                 base::FilePath path,
++                                 bool should_delete,
++                                 bool should_vacuum,
++                                 bool force_closing);
++
+   DatabaseConnection(base::FilePath path, BackingStoreImpl& backing_store);
+ 
+   bool in_memory() const { return path_.empty(); }
+@@ -474,6 +485,9 @@
+   // The expected path for `db_`, or empty for in-memory DBs.
+   const base::FilePath path_;
+ 
++  // Outlives `db_`, whose files it owns.
++  const scoped_refptr<AlloyRecordDatabases> records_;
++
+   std::unique_ptr<sql::Database> db_;
+ 
+   // Stores the error code reported by `db_`. See `OnSqlError()` for specifics
+--- a/content/browser/indexed_db/instance/sqlite/database_connection_unittest.cc
++++ b/content/browser/indexed_db/instance/sqlite/database_connection_unittest.cc
+@@ -81,6 +81,12 @@
+                  receiver) override {
+     NOTREACHED();
+   }
++  void RegisterFromBlob(mojo::PendingReceiver<::blink::mojom::Blob> blob,
++                        mojo::PendingRemote<::blink::mojom::Blob> source,
++                        const std::string& content_type,
++                        uint64_t size) override {
++    NOTREACHED();
++  }
+ };
+ 
+ class DatabaseConnectionTest : public testing::Test {
+--- a/content/browser/indexed_db/instance/sqlite_backing_store_rollout_stage_unittest.cc
++++ b/content/browser/indexed_db/instance/sqlite_backing_store_rollout_stage_unittest.cc
+@@ -1,6 +1,8 @@
+ // Copyright 2026 The Chromium Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++
++#include "base/alloy/buildflags.h"
+ 
+ #include <map>
+ #include <string_view>
+@@ -507,7 +509,12 @@
+   int64_t average_size_ratio =
+       histograms.GetTotalSum("IndexedDB.SqliteMigration.SizeRatio.SmallDb") / 2;
+   EXPECT_GT(average_size_ratio, 1000);
++#if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
+   EXPECT_LT(average_size_ratio, 10000);
++#else
++  // Without its text log a small LevelDB store has about a third of the size.
++  EXPECT_LT(average_size_ratio, 30000);
++#endif
+ }
+ 
+ TEST_P(SqliteBackingStoreRolloutStageTest, FailedMigrationLeavesLevelDbUsable) {
+--- a/content/browser/indexed_db/instance/transaction.cc
++++ b/content/browser/indexed_db/instance/transaction.cc
+@@ -446,8 +446,19 @@
+   size_estimate += base::saturated_cast<int64_t>(key.size_estimate());
+   size_estimate += base::saturated_cast<int64_t>(total_blob_size);
+   preliminary_size_estimate_ = base::ByteSizeDelta(size_estimate.RawValue());
+-  // Warm up the disk space cache.
+-  bucket_context_->CheckCanUseDiskSpace(preliminary_size_estimate_, {});
++  if (bucket_context_->alloy_records() && total_blob_size > 0) {
++    // The put reserves the whole size of its blobs in the database, before any
++    // of their content is there. So it waits for the quota, and with it all that
++    // the page asks for afterwards.
++    AddPreemptiveEvent();
++    bucket_context_->CheckCanUseDiskSpace(
++        preliminary_size_estimate_,
++        base::BindOnce(&Transaction::OnAlloyBlobSpaceChecked,
++                       ptr_factory_.GetWeakPtr()));
++  } else {
++    // Warm up the disk space cache.
++    bucket_context_->CheckCanUseDiskSpace(preliminary_size_estimate_, {});
++  }
+ 
+   IndexedDBValue value;
+   CHECK_NE(input_value->bits.storage_type(),
+@@ -487,6 +498,18 @@
+                      std::move(index_keys), std::move(wrapped_callback),
+                      std::move(bad_message1)),
+       ObjectStoreMustExist(object_store_id, std::move(bad_message2)));
++}
++
++void Transaction::OnAlloyBlobSpaceChecked(bool allowed) {
++  if (state_ == FINISHED || !connection_->IsConnected()) {
++    return;
++  }
++  if (!allowed) {
++    Abort(DatabaseError(blink::mojom::IDBException::kQuotaError));
++    return;
++  }
++  DidCompletePreemptiveEvent();
++  bucket_context_->QueueRunTasks();
+ }
+ 
+ Status Transaction::DoPut(int64_t object_store_id,
+--- a/content/browser/indexed_db/instance/transaction.h
++++ b/content/browser/indexed_db/instance/transaction.h
+@@ -252,6 +252,8 @@
+ 
+   Status DoPendingCommit();
+ 
++  // Runs or refuses a put with blobs that waits for the quota.
++  void OnAlloyBlobSpaceChecked(bool allowed);
+   Status DoPut(int64_t object_store_id,
+                IndexedDBValue value,
+                blink::IndexedDBKey key,
+--- a/content/browser/storage_partition_impl.cc
++++ b/content/browser/storage_partition_impl.cc
+@@ -41,6 +41,7 @@
+ #include "base/types/optional_util.h"
+ #include "base/unguessable_token.h"
+ #include "brave/alloy/site_records/request_context_policy.h"
++#include "content/browser/alloy_record_stores.h"
+ #include "content/browser/quota/alloy_record_buckets.h"
+ #include "build/build_config.h"
+ #include "components/leveldb_proto/public/proto_database_provider.h"
+@@ -1488,13 +1489,21 @@
+   file_system_access_manager_->BindInternalsReceiver(
+       file_system_access_context.InitWithNewPipeAndPassReceiver());
+   base::FilePath path = is_in_memory() ? base::FilePath() : partition_path_;
++  indexed_db::AlloyRecordAccess alloy_indexed_db;
++  if (is_in_memory()) {
++    alloy_indexed_db.stores = GetAlloyRecordStores(*this);
++    alloy_indexed_db.origin_of =
++        base::BindRepeating(&AlloyRecordOriginForStorageKey);
++    alloy_indexed_db.policy = browser_context_->GetSpecialStoragePolicy();
++  }
+   indexed_db_control_wrapper_ =
+       std::make_unique<indexed_db::IndexedDBControlWrapper>(
+           path, browser_context_->GetSpecialStoragePolicy(),
+           quota_manager_proxy,
+           ChromeBlobStorageContext::GetRemoteFor(browser_context_),
+           std::move(file_system_access_context), GetIOThreadTaskRunner({}),
+-          IndexedDBClientStateCheckerFactory::GetClientStateCheckerCallback());
++          IndexedDBClientStateCheckerFactory::GetClientStateCheckerCallback(),
++          std::move(alloy_indexed_db));
+ 
+   cache_storage_control_wrapper_ = std::make_unique<CacheStorageControlWrapper>(
+       GetIOThreadTaskRunner({}), path,
+--- a/sql/database.cc
++++ b/sql/database.cc
+@@ -974,6 +974,10 @@
+   TRACE_EVENT0("sql", "Database::CollectCorruptionInfo");
+   // If the file cannot be accessed it is unlikely that an integrity check will
+   // turn up actionable information.
++  // The name of a file in an encrypted record is not a path.
++  if (options_.vfs_name_discouraged_) {
++    return std::string();
++  }
+   const base::FilePath db_path = DbPath();
+   std::optional<int64_t> db_size = base::GetFileSize(db_path);
+   if (!db_size.has_value() || *db_size < 0) {
+@@ -1366,6 +1370,13 @@
+   vfs->xAccess(vfs, path_str.c_str(), SQLITE_ACCESS_EXISTS, &path_exists);
+ 
+   return !journal_exists && !wal_exists && !path_exists;
++}
++
++void Database::SkipCheckpointOnClose() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  if (db_) {
++    sqlite3_db_config(db_, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
++  }
+ }
+ 
+ bool Database::CloseAndDelete() {
+--- a/sql/database.h
++++ b/sql/database.h
+@@ -582,6 +582,10 @@
+   // away. When not in WAL mode, this is shorthand for `Close()` + `Delete()`.
+   bool CloseAndDelete();
+ 
++  // Leaves the write-ahead log as it is when the database closes. What was
++  // committed stays in it, and the next connection reads it.
++  void SkipCheckpointOnClose();
++
+   // Release all non-essential memory associated with this database connection.
+   void TrimMemory();
+ 

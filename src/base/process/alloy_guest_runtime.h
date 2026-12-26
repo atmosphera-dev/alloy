@@ -59,6 +59,10 @@ struct alloy_guest_bootstrap_facts {
 // the supervisor has obtained the kernel sender identity and opened its pidfd.
 int alloy_guest_register_runtime(int pre_engine);
 
+// Replaces the registered bootstrap by the engine, which arms the inherited
+// liveness endpoint again. Returns only on failure.
+void alloy_guest_exec_runtime(const char* executable, char** argv);
+
 // No-op outside explicitly launched guests. The marker selects the code path,
 // not authority: the inherited socket, sealed facts and live supervisor handshake
 // establish that. Calls on a forked child register a fresh runtime identity.

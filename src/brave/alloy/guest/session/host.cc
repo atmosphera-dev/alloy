@@ -1383,6 +1383,9 @@ class HostApp final : public CefApp, public CefBrowserProcessHandler {
       command->AppendSwitchWithValue("use-angle", "swiftshader");
     }
     command->AppendSwitch("disable-breakpad");
+    // The app decides what its views load. Chromium's own reload of an error
+    // page drops an app navigation that comes just before it.
+    command->AppendSwitch("disable-auto-reload");
     // Brave disables this native web API by default. The dedicated guest has
     // app-owned external-file adapters; ordinary in-process apps stay unchanged.
     auto features = command->GetSwitchValue("enable-features").ToString();

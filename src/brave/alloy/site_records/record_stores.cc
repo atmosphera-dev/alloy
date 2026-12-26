@@ -7,6 +7,7 @@
 #include "base/check.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
+#include "base/memory/ptr_util.h"
 #include "base/task/bind_post_task.h"
 #include "brave/alloy/site_records/native_profile_configuration.h"
 
@@ -31,6 +32,7 @@ struct RecordStores::Request {
   url::Origin origin;
   Key key;
   Admission admission;
+  bool from_source;
   // Bound to the caller's sequence.
   base::OnceClosure close;
   Opened opened;
@@ -60,9 +62,11 @@ sql::DatabaseOptions RecordShard::Options(sql::DatabaseOptions options) const {
   return vfs_->Options(std::move(options));
 }
 void RecordShard::ReportError(FileStatus status) const {
-  if (status != FileStatus::kOk && status != FileStatus::kNoSpace && !IsAdmissionRefusal(status))
-    owner_->on_error_.Run(status);
+  owner_->ReportError(status);
 }
+
+RecordSource::RecordSource(scoped_refptr<RecordStores> owner) : owner_(std::move(owner)) {}
+RecordSource::~RecordSource() { owner_->SourceEnded(); }
 
 RecordStores::RecordStores(std::shared_ptr<RecordFileSystem> files, ErrorCallback on_error)
     : files_(std::move(files)), on_error_(std::move(on_error)) {
@@ -70,9 +74,16 @@ RecordStores::RecordStores(std::shared_ptr<RecordFileSystem> files, ErrorCallbac
   CHECK(on_error_);
 }
 RecordStores::~RecordStores() = default;
+void RecordStores::ReportError(FileStatus status) const {
+  // A write that a full disk refused changed nothing, and the site hears of it.
+  if (status != FileStatus::kOk && status != FileStatus::kNoSpace && !IsAdmissionRefusal(status))
+    on_error_.Run(status);
+}
 
 void RecordStores::Open(const GURL& url, const url::Origin& origin, StorePurpose purpose,
-                        Admission admission, base::OnceClosure close, Opened opened) {
+                        Admission admission, base::OnceClosure close, Opened opened,
+                        const RecordSource* source) {
+  CHECK(!source || source->owner_ == this);
   auto runner = base::SequencedTaskRunner::GetCurrentDefault();
   auto domain = RecordDomainForPrincipal(url, origin);
   if (domain.empty()) {
@@ -84,15 +95,18 @@ void RecordStores::Open(const GURL& url, const url::Origin& origin, StorePurpose
   request->origin = origin;
   request->key = {std::move(domain), purpose};
   request->admission = admission;
+  request->from_source = !!source;
   request->close = base::BindPostTask(runner, std::move(close));
   request->opened = std::move(opened);
   request->runner = runner;
   auto refusal = FileStatus::kDenied;
   {
     base::AutoLock lock(lock_);
-    if (!closing_ && Retiring(request->key.first)) {
+    // A source may open stores until the limit of CloseAll.
+    const bool admitted = !closing_ || (source && !gave_up_);
+    if (admitted && Retiring(request->key.first)) {
       refusal = FileStatus::kBusy;
-    } else if (!closing_) {
+    } else if (admitted) {
       const auto key = request->key;
       if (!active_.insert(key).second) {
         waiting_[key].push_back(std::move(request));
@@ -126,17 +140,27 @@ void RecordStores::Start(std::unique_ptr<Request> request) {
   std::shared_ptr<RecordFileSystem> files;
   RecordCapability capability;
   std::unique_ptr<RecordSqliteVfs> vfs;
-  auto status = OpenRecord(*request, &files, &capability, &vfs);
+  // Closing can begin while the request waits. It must not create a record then.
+  const auto refused = [&]() EXCLUSIVE_LOCKS_REQUIRED(lock_) {
+    return closing_ && (!request->from_source || gave_up_);
+  };
+  FileStatus status;
+  {
+    base::AutoLock lock(lock_);
+    status = refused() ? FileStatus::kDenied : FileStatus::kOk;
+  }
+  if (status == FileStatus::kOk) status = OpenRecord(*request, &files, &capability, &vfs);
   scoped_refptr<RecordShard> shard;
   std::vector<base::OnceClosure> after;
   {
     base::AutoLock lock(lock_);
-    if (status == FileStatus::kOk && closing_) status = FileStatus::kDenied;
+    if (status == FileStatus::kOk && refused())
+      status = FileStatus::kDenied;
     if (status == FileStatus::kOk) {
       const auto id = ++next_id_;
       const auto& [domain, purpose] = request->key;
-      // A retirement that began meanwhile already waits for this key.
-      if (Retiring(domain)) after.push_back(std::move(request->close));
+      // A retirement or close that began meanwhile already waits for this key.
+      if (closing_ || Retiring(domain)) after.push_back(std::move(request->close));
       leases_.emplace(id, Lease{request->key, std::move(request->close)});
       shard = base::WrapRefCounted(new RecordShard(base::WrapRefCounted(this), id, domain, purpose,
           std::move(files), std::move(capability), std::move(vfs)));
@@ -144,8 +168,7 @@ void RecordStores::Start(std::unique_ptr<Request> request) {
       after = Finish(request->key);
     }
   }
-  Report(status);
-  std::move(request->opened).Run(status, std::move(shard));
+  std::move(request->opened).Run(Report(status), std::move(shard));
   RunAll(std::move(after));
 }
 
@@ -176,6 +199,11 @@ std::vector<base::OnceClosure> RecordStores::Finish(const Key& key) {
     return finished;
   }
   active_.erase(key);
+  return FinishWaiters();
+}
+
+std::vector<base::OnceClosure> RecordStores::FinishWaiters() {
+  std::vector<base::OnceClosure> finished;
   for (auto it = waiters_.begin(); it != waiters_.end();) {
     if (InUse(it->second.domain)) {
       ++it;
@@ -188,7 +216,7 @@ std::vector<base::OnceClosure> RecordStores::Finish(const Key& key) {
 }
 
 bool RecordStores::InUse(const std::string& domain) const {
-  return domain.empty() ? !active_.empty() : std::ranges::any_of(active_,
+  return domain.empty() ? !active_.empty() || sources_ : std::ranges::any_of(active_,
       [&](const Key& key) { return key.first == domain; });
 }
 
@@ -202,10 +230,13 @@ std::vector<base::OnceClosure> RecordStores::Refuse(const std::string& domain, F
   std::vector<base::OnceClosure> refused;
   std::erase_if(waiting_, [&](auto& entry) {
     if (!domain.empty() && entry.first.first != domain) return false;
-    for (auto& request : entry.second)
+    std::erase_if(entry.second, [&](std::unique_ptr<Request>& request) {
+      if (domain.empty() && request->from_source) return false;
       refused.push_back(base::BindPostTask(request->runner,
           base::BindOnce(std::move(request->opened), status, nullptr)));
-    return true;
+      return true;
+    });
+    return entry.second.empty();
   });
   return refused;
 }
@@ -281,6 +312,24 @@ void RecordStores::CloseAll(base::TimeDelta limit, base::OnceCallback<void(bool)
   RunAll(std::move(tasks));
 }
 
+std::unique_ptr<RecordSource> RecordStores::AddSource() {
+  base::AutoLock lock(lock_);
+  if (closing_) return nullptr;
+  ++sources_;
+  return base::WrapUnique(new RecordSource(base::WrapRefCounted(this)));
+}
+
+void RecordStores::SourceEnded() {
+  std::vector<base::OnceClosure> after;
+  {
+    base::AutoLock lock(lock_);
+    CHECK(sources_);
+    --sources_;
+    after = FinishWaiters();
+  }
+  RunAll(std::move(after));
+}
+
 FileStatus RecordStores::HasFile(const GURL& url, const url::Origin& origin, StorePurpose purpose,
                                  std::string_view name) {
   RecordInfo record;
@@ -306,6 +355,8 @@ FileStatus RecordStores::DomainsWithFile(StorePurpose purpose, std::string_view 
   }
   return FileStatus::kOk;
 }
+
+void RecordStores::Publish() { Report(files_->Sync()); }
 
 FileStatus RecordStores::Report(FileStatus status) const {
   if (status != FileStatus::kOk && status != FileStatus::kNotFound &&

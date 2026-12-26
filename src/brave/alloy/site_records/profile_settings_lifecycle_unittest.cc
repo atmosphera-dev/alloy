@@ -34,6 +34,7 @@
 #include "cef/include/alloy/alloy_profile.h"
 #include "cef/include/cef_api_hash.h"
 #include "cef/libcef/browser/alloy/profile_settings.h"
+#include "cef/libcef/browser/browser_context.h"
 #include "cef/libcef/browser/chrome/chrome_content_browser_client_cef.h"
 #include "components/pref_registry/pref_registry_syncable.h"
 #include "components/prefs/pref_service.h"
@@ -452,6 +453,36 @@ std::unique_ptr<PrefService> NativeFilterPrefs(scoped_refptr<ProfileFilterPrefer
   auto registry = base::MakeRefCounted<PrefRegistrySimple>();
   brave_shields::RegisterPrefsForAdBlockService(registry.get());
   PrefServiceFactory factory; factory.set_user_prefs(prefs); return factory.Create(registry);
+}
+
+class HeldContext final : public CefBrowserContext {
+ public:
+  explicit HeldContext(bool* ended) : CefBrowserContext(CefRequestContextSettings()), ended_(ended) {}
+  content::BrowserContext* AsBrowserContext() override { return nullptr; }
+  Profile* AsProfile() override { return nullptr; }
+  bool IsInitialized() const override { return false; }
+  void StoreOrTriggerInitCallback(base::OnceClosure) override {}
+ private:
+  ~HeldContext() override { *ended_ = true; }
+  bool* const ended_;
+};
+TEST_F(ProfileSettingsLifecycleTest, ABrowserContextEndsWithItsLastHold) {
+  bool ended = false;
+  auto* context = new HeldContext(&ended);
+  {
+    std::vector<CefBrowserContext::Hold> holds;
+    holds.emplace_back(*context);
+    CefBrowserContext::Hold second(*context);
+    holds.emplace_back(*context);
+    holds.clear();
+    tasks_.RunUntilIdle(); EXPECT_FALSE(ended);
+    const CefBrowserContext::Hold moved(std::move(second));
+    EXPECT_EQ(context, moved.get()); EXPECT_FALSE(second.get());
+    tasks_.RunUntilIdle(); EXPECT_FALSE(ended);
+  }
+  // Only later, so that whoever let go can still finish.
+  EXPECT_FALSE(ended);
+  tasks_.RunUntilIdle(); EXPECT_TRUE(ended);
 }
 
 TEST_F(ProfileSettingsLifecycleTest, EntryClosesNavigationBeforePostedTeardownAndJoinsLocks) {

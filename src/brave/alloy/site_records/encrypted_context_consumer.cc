@@ -204,6 +204,13 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     ++closed_;
     std::printf("ENCRYPTED_EVENT {\"event\":\"browser-closed\",\"id\":%d}\n", browser->GetIdentifier());
     // An ordinary quit: the pages close, no explicit profile lock is requested.
+    if (drop_ && closed_ == static_cast<int>(browsers_.size())) {
+      // The browsers let go of the context a little later than this.
+      CefPostDelayedTask(TID_UI, base::BindOnce([](CefRefPtr<Consumer> self) {
+        self->browsers_.clear();
+        CefPostDelayedTask(TID_UI, base::BindOnce(&Consumer::Drop, self), 500);
+      }, CefRefPtr<Consumer>(this)), 500);
+    }
     if (quitting_ && closed_ == static_cast<int>(browsers_.size())) {
       std::puts("ENCRYPTED_EVENT {\"event\":\"quit\"}");
       CefQuitMessageLoop();
@@ -378,6 +385,10 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
       // The lock does not wait, so it may cancel the deletion.
       Check(profile_->DeleteSiteRecord(first_, new DeleteReply({}, /*any_result=*/true)), "data delete queued");
       FinishData();
+    } else if (command == "drop-and-lock" || command == "drop-and-delete") {
+      drop_ = command == "drop-and-lock" ? &Consumer::LockWhileDropping : &Consumer::DeleteWhileDropping;
+      for (const auto& browser : std::vector<CefRefPtr<CefBrowser>>(browsers_))
+        browser->GetHost()->CloseBrowser(true);
     } else if (command == "delete-all") {
       // Every page closes, so no further command can arrive.
       Check(profile_->DeleteAllSiteRecords(new DeleteReply([self = CefRefPtr<Consumer>(this)] {
@@ -397,6 +408,25 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     } else {
       Check(false, "known data command");
     }
+  }
+  void Drop() { (this->*std::exchange(drop_, nullptr))(); }
+  // Lets go of the context on another thread. That posts its end to browser UI, behind
+  // every task that is waiting there now.
+  void DropContextElsewhere() {
+    std::thread([context = std::move(context_)]() mutable { context = nullptr; }).join();
+    context_ = nullptr;
+  }
+  void LockWhileDropping() {
+    FinishData();
+    DropContextElsewhere();
+  }
+  void DeleteWhileDropping() {
+    Check(profile_->DeleteSiteRecord(first_, new DeleteReply([self = CefRefPtr<Consumer>(this)] {
+      self->FinishData();
+    })), "data delete queued");
+    // The key goes on another thread, and the next step waits here for browser UI.
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    DropContextElsewhere();
   }
   void FinishData() {
     // Damage closes the profile by itself, so this lock may come too late.
@@ -590,6 +620,7 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
   }
   const std::string phase_, first_, second_;
   const bool data_, damaged_, measured_;
+  void (Consumer::*drop_)() = nullptr;
   CefRefPtr<AlloyProfile> profile_, other_profile_;
   CefRefPtr<CefRequestContext> context_, other_context_;
   std::vector<CefRefPtr<CefBrowser>> browsers_;

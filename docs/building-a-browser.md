@@ -1,6 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Alex Indigo -->
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
-# Building a browser with Alloy 0.2.0
+# Building a browser with Alloy 0.2.1
 
 This guide targets the experimental Linux x64 SDK. It covers single-profile
 shells such as Wakaba or T1000 and workspace browsers that keep several

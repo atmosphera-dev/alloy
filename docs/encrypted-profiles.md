@@ -176,8 +176,9 @@ native databases kept in site records, one instance per unlocked generation.
 `content/browser/alloy_record_stores.h` is the one way to reach it. It returns
 nothing for memory-only and stateless contexts, for partitions other than the
 default one and for a locked profile, and it names no record for embedded,
-nonce or opaque storage keys. A store that does not ask stays in memory. **No
-store uses it yet**: cookies and site storage are still lost on lock and quit.
+nonce or opaque storage keys. A store that does not ask stays in memory.
+**Cookies use it. localStorage and IndexedDB do not yet**: they are still lost
+on lock and quit.
 
 The native object that owns a database holds a `RecordShard` until the database
 is closed. One store of a record is open at a time; the next open waits.
@@ -190,6 +191,37 @@ is closed. One store of a record is open at a time; the next open waits.
 
 Rows 1 and 2 wait at most two seconds. After that the keys are wiped anyway, and
 a lock reports an I/O error instead of success. Row 3 has no time limit.
+
+### Cookies
+
+Each site record holds its own native cookie database (`Cookies`, cookie store
+purpose). It is opened and written only by the browser process
+(`record_cookie_store.h`). The cookie jar lives in the network process and
+reaches it through `network.mojom.AlloyCookieStore`, which carries cookies and
+never a key, a file or a path.
+
+| # | Cookie | Where |
+|---|---|---|
+| 1 | With an expiry time, first-party, also `HttpOnly` and partitioned to its own site | Record of the cookie's own domain, so a redirect hop has its own record |
+| 2 | Session cookie | Memory, ends with the context |
+| 3 | Of embedded state: partitioned to another site, below a cross-site ancestor, or with a nonce | Memory |
+| 4 | Of memory-only and stateless contexts and of other partitions | Memory, or refused |
+
+- **Loading.** A request waits until the cookies of its site are read. They go
+  ahead of the background load of all other sites, which reads one site at a
+  time. A site without a cookie database is answered without opening one.
+- **Errors.** A load that fails is never answered with "no cookies". The profile
+  closes with an error, the request ends with its context, and the database stays
+  as it is: record mode never erases or recreates one.
+- **Saving.** Changes are committed about one second after the first of them and
+  before a lock, for all sites in one publication. A killed process loses at most
+  that second. The databases do not sync by themselves: a publication is the
+  content of all files at one moment, so SQLite recovers as after a process end.
+- **Network process crash.** The new process loads only after every message of the
+  old one has been handled and saved.
+- **Deletion.** The network process ends its part with a flush through the same
+  pipe. Older writes have then been seen, and refused, before the site can get a
+  new record.
 
 ### Native first-party working state
 

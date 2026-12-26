@@ -299,19 +299,40 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
       Relock();
     } else if (command == "delete") {
       Check(profile_->DeleteSiteRecord(first_, new DeleteReply), "data delete queued");
+    } else if (command == "delete-all") {
+      // Every page closes, so no further command can arrive.
+      Check(profile_->DeleteAllSiteRecords(new DeleteReply([self = CefRefPtr<Consumer>(this)] {
+        self->FinishData();
+      })), "data delete-all queued");
+    } else if (command == "decay") {
+      std::thread([self = CefRefPtr<Consumer>(this)] {
+        Check(self->profile_->SetDecaySettings(2, ALLOY_DECAY_SINCE_LAST_VISIT), "data decay setting");
+        CefPostTask(TID_UI, base::BindOnce(&Consumer::FinishAfterDecay, self));
+      }).detach();
     } else if (command == "quit") {
       quitting_ = true;
       for (const auto& browser : std::vector<CefRefPtr<CefBrowser>>(browsers_))
         browser->GetHost()->CloseBrowser(true);
     } else if (command == "finish") {
-      Check(profile_->LockAsync(new LockReply([](auto result) {
-        Check(result == ALLOY_SETTINGS_OK, "data profile locked");
-        std::puts("ENCRYPTED_EVENT {\"event\":\"locked\"}");
-        CefQuitMessageLoop();
-      })), "data lock queued");
+      FinishData();
     } else {
       Check(false, "known data command");
     }
+  }
+  void FinishData() {
+    Check(profile_->LockAsync(new LockReply([](auto result) {
+      Check(result == ALLOY_SETTINGS_OK, "data profile locked");
+      std::puts("ENCRYPTED_EVENT {\"event\":\"locked\"}");
+      CefQuitMessageLoop();
+    })), "data lock queued");
+  }
+  /// Every site is older than the policy allows, so the list becomes empty.
+  void FinishAfterDecay() {
+    Check(profile_->ListSiteRecords(new RecordsReply([self = CefRefPtr<Consumer>(this)](auto result, const auto& records) {
+      Check(result == ALLOY_SETTINGS_OK, "records listed during decay");
+      if (records.empty()) self->FinishData();
+      else CefPostDelayedTask(TID_UI, base::BindOnce(&Consumer::FinishAfterDecay, self), 100);
+    })), "data record list queued");
   }
   void Relock() {
     Check(profile_->LockAsync(new LockReply([self = CefRefPtr<Consumer>(this)](auto result) {

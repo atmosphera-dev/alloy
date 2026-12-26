@@ -1,0 +1,456 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "brave/alloy/site_records/record_cookie_store.h"
+
+#include <algorithm>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "base/containers/span.h"
+#include "base/files/file_enumerator.h"
+#include "base/files/file_util.h"
+#include "base/files/scoped_temp_dir.h"
+#include "base/functional/callback_helpers.h"
+#include "base/task/bind_post_task.h"
+#include "base/test/bind.h"
+#include "base/test/task_environment.h"
+#include "base/test/test_future.h"
+#include "mojo/public/cpp/bindings/remote.h"
+#include "net/cookies/canonical_cookie.h"
+#include "net/cookies/cookie_partition_key.h"
+#include "services/network/public/mojom/alloy_cookie_store.mojom.h"
+#include "testing/gtest/include/gtest/gtest.h"
+
+namespace alloy::site_records {
+namespace {
+
+using Cookies = std::vector<net::CanonicalCookie>;
+using Loaded = base::test::TestFuture<const Cookies&>;
+using Admission = RecordStores::Admission;
+
+SecretKey TestKey() {
+  ObjectId bytes;
+  bytes.fill(0x53);
+  return SecretKey(bytes);
+}
+
+struct CookieOptions {
+  std::string domain;
+  bool persistent = true;
+  std::optional<net::CookiePartitionKey> partition;
+};
+net::CanonicalCookie Cookie(const GURL& url, const std::string& name, const std::string& value,
+                            CookieOptions options = {}) {
+  const auto now = base::Time::Now();
+  auto cookie = net::CanonicalCookie::CreateSanitizedCookie(url, name, value, options.domain, "/",
+      now, options.persistent ? now + base::Days(30) : base::Time(), now, /*secure=*/true,
+      /*http_only=*/true, net::CookieSameSite::NO_RESTRICTION, net::COOKIE_PRIORITY_HIGH,
+      options.partition, /*status=*/nullptr);
+  CHECK(cookie);
+  return *cookie;
+}
+std::map<std::string, std::string> Values(const Cookies& cookies) {
+  std::map<std::string, std::string> values;
+  for (const auto& cookie : cookies)
+    EXPECT_TRUE(values.emplace(cookie.Domain() + " " + cookie.Name(), cookie.Value()).second)
+        << "delivered twice: " << cookie.Name();
+  return values;
+}
+using Expected = std::map<std::string, std::string>;
+
+class RecordCookieStoreTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_TRUE(temp_.CreateUniqueTempDir());
+    ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Create(path(), TestKey(), {}, &files_));
+    MakeStores();
+  }
+  void TearDown() override {
+    pipe_.reset();
+    cookies_ = nullptr;
+    tasks_.RunUntilIdle();
+  }
+  base::FilePath path() const { return temp_.GetPath().AppendASCII("profile"); }
+  void MakeStores() {
+    stores_ = base::MakeRefCounted<RecordStores>(files_, base::BindPostTaskToCurrentDefault(
+        base::BindLambdaForTesting([this](FileStatus status) { errors_.push_back(status); })));
+    cookies_ = base::MakeRefCounted<RecordCookieStore>(stores_);
+    pipe_.Bind(cookies_->Bind());
+  }
+  bool CloseStores() {
+    base::test::TestFuture<bool> closed;
+    stores_->CloseAll(base::Seconds(2), closed.GetCallback());
+    pipe_.reset();
+    return closed.Get();
+  }
+  // The end of the profile and its next unlock.
+  void Reopen() {
+    EXPECT_TRUE(CloseStores());
+    cookies_ = nullptr;
+    stores_ = nullptr;
+    tasks_.RunUntilIdle();
+    ASSERT_EQ(FileStatus::kOk, files_->Lock());
+    files_.reset();
+    ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(path(), TestKey(), &files_));
+    MakeStores();
+  }
+  // What is on the disk at this moment, as after the end of the process.
+  Expected LoadCopy() {
+    Expected result;
+    const auto copy = temp_.GetPath().AppendASCII("copy" + std::to_string(++copies_));
+    EXPECT_TRUE(base::CopyDirectory(path(), copy, true));
+    std::shared_ptr<RecordFileSystem> files;
+    EXPECT_EQ(FileStatus::kOk, RecordFileSystem::Open(copy, TestKey(), &files));
+    auto stores = base::MakeRefCounted<RecordStores>(files,
+        base::BindRepeating([](FileStatus) { ADD_FAILURE() << "error in the copy"; }));
+    auto cookies = base::MakeRefCounted<RecordCookieStore>(stores);
+    mojo::Remote<network::mojom::AlloyCookieStore> pipe(cookies->Bind());
+    Loaded loaded;
+    pipe->Load(loaded.GetCallback());
+    result = Values(loaded.Get());
+    pipe.reset();
+    cookies = nullptr;
+    tasks_.RunUntilIdle();
+    EXPECT_EQ(FileStatus::kOk, files->Lock());
+    return result;
+  }
+  Cookies LoadAll() {
+    Loaded loaded;
+    pipe_->Load(loaded.GetCallback());
+    return loaded.Take();
+  }
+  Cookies LoadKey(const std::string& key) {
+    Loaded loaded;
+    pipe_->LoadForKey(key, loaded.GetCallback());
+    return loaded.Take();
+  }
+  void Flush() {
+    base::test::TestFuture<void> flushed;
+    pipe_->Flush(flushed.GetCallback());
+    ASSERT_TRUE(flushed.Wait());
+  }
+  bool HasRecord(const GURL& url) {
+    RecordInfo record;
+    return files_->ResolveRecord(url, url::Origin::Create(url), false, &record) == FileStatus::kOk;
+  }
+  scoped_refptr<RecordShard> OpenShard(const GURL& url) {
+    base::test::TestFuture<FileStatus, scoped_refptr<RecordShard>> opened;
+    stores_->Open(url, url::Origin::Create(url), StorePurpose::kCookies, Admission::kCreate,
+                  base::DoNothing(), opened.GetCallback());
+    EXPECT_EQ(FileStatus::kOk, opened.Get<0>());
+    return std::get<1>(opened.Take());
+  }
+  // The coordinator's half of a deletion, as SitePrefStore runs it.
+  base::UnguessableToken RetireKey(const GURL& url) {
+    RecordInfo record;
+    base::UnguessableToken ticket;
+    EXPECT_EQ(FileStatus::kOk, files_->ResolveRecord(url, url::Origin::Create(url), false, &record));
+    EXPECT_EQ(FileStatus::kOk, files_->RetireRecordWithSettings(record.id, {}, &ticket));
+    return ticket;
+  }
+  std::map<base::FilePath, std::string> DiskContent() {
+    std::map<base::FilePath, std::string> content;
+    base::FileEnumerator files(path(), true, base::FileEnumerator::FILES);
+    for (auto name = files.Next(); !name.empty(); name = files.Next())
+      EXPECT_TRUE(base::ReadFileToString(name, &content[name]));
+    return content;
+  }
+
+  base::test::TaskEnvironment tasks_{base::test::TaskEnvironment::TimeSource::MOCK_TIME};
+  base::ScopedTempDir temp_;
+  std::shared_ptr<RecordFileSystem> files_;
+  scoped_refptr<RecordStores> stores_;
+  scoped_refptr<RecordCookieStore> cookies_;
+  mojo::Remote<network::mojom::AlloyCookieStore> pipe_;
+  std::vector<FileStatus> errors_;
+  int copies_ = 0;
+  const GURL a_{"https://www.alpha.test/"}, b_{"https://beta.test/"}, ip_{"https://127.0.0.1/"};
+};
+
+TEST_F(RecordCookieStoreTest, EveryAttributeSurvivesTheNextUnlock) {
+  const auto own_partition = net::CookiePartitionKey::FromURLForTesting(
+      a_, net::CookiePartitionKey::AncestorChainBit::kSameSite);
+  const std::vector<net::CanonicalCookie> written = {
+      Cookie(a_, "host", "one"), Cookie(a_, "domain", "two", {.domain = "alpha.test"}),
+      Cookie(a_, "partitioned", "three", {.partition = own_partition}),
+      Cookie(b_, "other", "four"), Cookie(ip_, "address", "five")};
+  for (const auto& cookie : written) pipe_->Add(cookie);
+  Reopen();
+  const auto read = LoadAll();
+  ASSERT_EQ(written.size(), read.size());
+  for (const auto& cookie : written)
+    EXPECT_EQ(1, std::ranges::count_if(read, [&](const auto& other) {
+      return cookie.HasEquivalentDataMembers(other);
+    })) << cookie.Name();
+  EXPECT_TRUE(errors_.empty());
+}
+
+TEST_F(RecordCookieStoreTest, OnlyPersistentFirstPartyCookiesReachARecord) {
+  using net::CookiePartitionKey;
+  using Ancestor = CookiePartitionKey::AncestorChainBit;
+  const auto partition = [](const GURL& site, Ancestor ancestor,
+                            std::optional<base::UnguessableToken> nonce = std::nullopt) {
+    return CookieOptions{.partition = CookiePartitionKey::FromURLForTesting(site, ancestor, nonce)};
+  };
+  const std::vector<net::CanonicalCookie> in_memory = {
+      Cookie(a_, "session", "x", {.persistent = false}),
+      Cookie(a_, "embedded", "x", partition(b_, Ancestor::kCrossSite)),
+      Cookie(a_, "other-top-site", "x", partition(b_, Ancestor::kSameSite)),
+      Cookie(a_, "below-other", "x", partition(a_, Ancestor::kCrossSite)),
+      Cookie(a_, "nonce", "x", partition(a_, Ancestor::kSameSite, base::UnguessableToken::Create()))};
+  for (const auto& cookie : in_memory) {
+    EXPECT_EQ("", RecordDomainForCookie(cookie)) << cookie.Name();
+    pipe_->Add(cookie);
+    pipe_->UpdateAccessTime(cookie);
+    pipe_->Delete(cookie);
+  }
+  Flush();
+  EXPECT_FALSE(HasRecord(a_));
+  EXPECT_EQ("alpha.test", RecordDomainForCookie(Cookie(a_, "kept", "x")));
+  EXPECT_EQ("alpha.test", RecordDomainForCookie(Cookie(a_, "kept", "x", partition(a_, Ancestor::kSameSite))));
+  EXPECT_EQ("127.0.0.1", RecordDomainForCookie(Cookie(ip_, "kept", "x")));
+}
+
+TEST_F(RecordCookieStoreTest, ThePagesOwnCookiesGoAheadOfAllOthers) {
+  for (int i = 0; i < 12; ++i)
+    pipe_->Add(Cookie(GURL("https://site" + std::to_string(i) + ".test/"), "name", std::to_string(i)));
+  Reopen();
+  std::vector<std::string> order;
+  Expected all;
+  base::test::TestFuture<void> done;
+  // As the cookie jar asks: everything first, then the site of the request.
+  pipe_->Load(base::BindLambdaForTesting([&](const Cookies& cookies) {
+    order.push_back("rest");
+    all = Values(cookies);
+    done.SetValue();
+  }));
+  pipe_->LoadForKey("site11.test", base::BindLambdaForTesting([&](const Cookies& cookies) {
+    order.push_back("own");
+    EXPECT_EQ((Expected{{"site11.test name", "11"}}), Values(cookies));
+  }));
+  ASSERT_TRUE(done.Wait());
+  EXPECT_EQ((std::vector<std::string>{"own", "rest"}), order);
+  EXPECT_EQ(11u, all.size());
+  EXPECT_FALSE(all.contains("site11.test name"));
+  EXPECT_TRUE(LoadKey("site3.test").empty());
+}
+
+TEST_F(RecordCookieStoreTest, ASiteWithoutCookiesOpensNoDatabase) {
+  // With the lease taken, an open of the cookie store would wait.
+  const auto lease = OpenShard(a_);
+  EXPECT_TRUE(LoadKey("alpha.test").empty());
+  EXPECT_TRUE(LoadAll().empty());
+  pipe_->Delete(Cookie(a_, "never-stored", "x"));
+  Flush();
+  EXPECT_TRUE(LoadKey("unknown.test").empty());
+  EXPECT_FALSE(HasRecord(GURL("https://unknown.test/")));
+}
+
+TEST_F(RecordCookieStoreTest, IdleSitesCloseTheirDatabases) {
+  constexpr size_t kSites = RecordCookieStore::kIdleStores + 4;
+  std::vector<GURL> sites;
+  for (size_t i = 0; i < kSites; ++i) sites.emplace_back("https://site" + std::to_string(i) + ".test/");
+  for (const auto& site : sites) pipe_->Add(Cookie(site, "name", "value"));
+  Flush();
+  tasks_.RunUntilIdle();
+  size_t closed = 0;
+  for (const auto& site : sites)
+    stores_->Open(site, url::Origin::Create(site), StorePurpose::kCookies, Admission::kExisting,
+        base::DoNothing(), base::BindLambdaForTesting([&](FileStatus status, scoped_refptr<RecordShard>) {
+          if (status == FileStatus::kOk) ++closed;
+        }));
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(kSites - RecordCookieStore::kIdleStores, closed);
+  // A closed site takes changes again.
+  pipe_->Add(Cookie(sites[0], "late", "value"));
+  Reopen();
+  EXPECT_EQ(2u, LoadKey("site0.test").size());
+}
+
+TEST_F(RecordCookieStoreTest, ChangesAreSavedShortlyAfterTheyHappen) {
+  const auto kept = Cookie(a_, "kept", "one"), removed = Cookie(a_, "removed", "two");
+  pipe_->Add(kept);
+  pipe_->Add(removed);
+  pipe_->Add(Cookie(b_, "other", "three"));
+  tasks_.FastForwardBy(RecordCookieStore::kSaveDelay);
+  tasks_.RunUntilIdle();
+  EXPECT_EQ((Expected{{"www.alpha.test kept", "one"}, {"www.alpha.test removed", "two"},
+                      {"beta.test other", "three"}}), LoadCopy());
+  pipe_->Delete(removed);
+  tasks_.FastForwardBy(RecordCookieStore::kSaveDelay);
+  tasks_.RunUntilIdle();
+  EXPECT_EQ((Expected{{"www.alpha.test kept", "one"}, {"beta.test other", "three"}}), LoadCopy());
+  // An explicit flush does not wait for the delay.
+  pipe_->Delete(kept);
+  Flush();
+  EXPECT_EQ((Expected{{"beta.test other", "three"}}), LoadCopy());
+}
+
+TEST_F(RecordCookieStoreTest, TheNextPipeSeesTheLastMessagesOfThePreviousOne) {
+  pipe_->Add(Cookie(a_, "first", "one"));
+  Flush();
+  mojo::Remote<network::mojom::AlloyCookieStore> next(cookies_->Bind());
+  Loaded own, rest;
+  next->Load(rest.GetCallback());
+  next->LoadForKey("alpha.test", own.GetCallback());
+  tasks_.RunUntilIdle();
+  EXPECT_FALSE(own.IsReady());
+  // What a crashed network process had already sent.
+  pipe_->Add(Cookie(a_, "second", "two"));
+  pipe_->Add(Cookie(b_, "third", "three"));
+  pipe_.reset();
+  EXPECT_EQ((Expected{{"www.alpha.test first", "one"}, {"www.alpha.test second", "two"}}), Values(own.Get()));
+  EXPECT_EQ((Expected{{"beta.test third", "three"}}), Values(rest.Get()));
+}
+
+TEST_F(RecordCookieStoreTest, ALockWaitsForThePipeAndSavesItsLastMessages) {
+  pipe_->Add(Cookie(a_, "before", "one"));
+  Flush();
+  base::test::TestFuture<bool> closed;
+  stores_->CloseAll(base::Seconds(2), closed.GetCallback());
+  tasks_.RunUntilIdle();
+  EXPECT_FALSE(closed.IsReady());
+  pipe_->Add(Cookie(a_, "during", "two"));
+  pipe_->Add(Cookie(b_, "new-site", "three"));
+  pipe_.reset();
+  EXPECT_TRUE(closed.Get());
+  EXPECT_FALSE(cookies_->Bind().is_valid());
+  EXPECT_EQ((Expected{{"www.alpha.test before", "one"}, {"www.alpha.test during", "two"},
+                      {"beta.test new-site", "three"}}), LoadCopy());
+}
+
+TEST_F(RecordCookieStoreTest, ADeletedSiteStaysDeleted) {
+  pipe_->Add(Cookie(a_, "saved", "one"));
+  pipe_->Add(Cookie(b_, "other", "two"));
+  Flush();
+  pipe_->Add(Cookie(a_, "unsaved", "three"));
+  const auto ticket = RetireKey(a_);
+  bool retired = false;
+  stores_->Retire(a_, url::Origin::Create(a_), base::BindLambdaForTesting([&] { retired = true; }));
+  // Requests of the site that were still running.
+  pipe_->Add(Cookie(a_, "late", "four"));
+  pipe_->UpdateAccessTime(Cookie(a_, "saved", "one"));
+  // The network process ends its part with this.
+  Flush();
+  tasks_.RunUntilIdle();
+  EXPECT_TRUE(retired);
+  RecordDeletion deleted;
+  ASSERT_EQ(FileStatus::kOk, files_->FinishRecordDeletion(ticket, &deleted));
+  tasks_.FastForwardBy(RecordCookieStore::kSaveDelay * 2);
+  EXPECT_FALSE(HasRecord(a_));
+  EXPECT_EQ((Expected{{"beta.test other", "two"}}), LoadCopy());
+  // A later visit starts from nothing.
+  pipe_->Add(Cookie(a_, "new", "five"));
+  Reopen();
+  EXPECT_EQ((Expected{{"www.alpha.test new", "five"}}), Values(LoadKey("alpha.test")));
+  EXPECT_TRUE(errors_.empty());
+}
+
+TEST_F(RecordCookieStoreTest, ADeletionDuringTheLoadIsAnsweredWithoutThatSite) {
+  pipe_->Add(Cookie(a_, "deleted", "one"));
+  pipe_->Add(Cookie(b_, "other", "two"));
+  Reopen();
+  Loaded own, rest;
+  pipe_->Load(rest.GetCallback());
+  pipe_->LoadForKey("alpha.test", own.GetCallback());
+  const auto ticket = RetireKey(a_);
+  base::test::TestFuture<void> retired;
+  stores_->Retire(a_, url::Origin::Create(a_), retired.GetCallback());
+  EXPECT_TRUE(own.Get().empty());
+  EXPECT_EQ((Expected{{"beta.test other", "two"}}), Values(rest.Get()));
+  EXPECT_TRUE(retired.Wait());
+  RecordDeletion deleted;
+  EXPECT_EQ(FileStatus::kOk, files_->FinishRecordDeletion(ticket, &deleted));
+  EXPECT_TRUE(errors_.empty());
+}
+
+TEST_F(RecordCookieStoreTest, DeleteAllRefusesNewCookies) {
+  pipe_->Add(Cookie(a_, "saved", "one"));
+  Flush();
+  base::UnguessableToken fence;
+  ASSERT_EQ(FileStatus::kOk, files_->BeginSiteDeletion(&fence));
+  pipe_->Add(Cookie(a_, "late", "two"));
+  pipe_->Add(Cookie(b_, "new-site", "three"));
+  Flush();
+  tasks_.RunUntilIdle();
+  EXPECT_FALSE(HasRecord(b_));
+  EXPECT_TRUE(errors_.empty());
+}
+
+TEST_F(RecordCookieStoreTest, ALockedProfileDoesNotAnswer) {
+  pipe_->Add(Cookie(a_, "saved", "one"));
+  Reopen();
+  ASSERT_EQ(FileStatus::kOk, files_->Lock());
+  Loaded own, rest;
+  pipe_->Load(rest.GetCallback());
+  pipe_->LoadForKey("alpha.test", own.GetCallback());
+  Flush();
+  tasks_.RunUntilIdle();
+  EXPECT_FALSE(own.IsReady());
+  EXPECT_FALSE(rest.IsReady());
+  EXPECT_TRUE(errors_.empty());
+}
+
+// The authenticated content is not a cookie database, or not a whole one.
+TEST_F(RecordCookieStoreTest, AnUnusableDatabaseIsAnErrorAndStaysAsItIs) {
+  const std::string garbage(3 * 4096, 'x');
+  {
+    const auto shard = OpenShard(a_);
+    std::shared_ptr<RecordFile> file;
+    ASSERT_EQ(FileStatus::kOk, files_->OpenFile(shard->capability(), StorePurpose::kCookies, "Cookies",
+                                                RecordOpen::kOpenOrCreate, &file));
+    ASSERT_EQ(FileStatus::kOk, file->Write(0, base::as_byte_span(garbage)));
+    ASSERT_EQ(FileStatus::kOk, file->Sync());
+  }
+  pipe_->Add(Cookie(b_, "other", "two"));
+  Reopen();
+  const auto before = DiskContent();
+  Loaded own, rest;
+  pipe_->Load(rest.GetCallback());
+  pipe_->LoadForKey("alpha.test", own.GetCallback());
+  pipe_->Add(Cookie(a_, "late", "x"));
+  Flush();
+  tasks_.RunUntilIdle();
+  EXPECT_FALSE(own.IsReady());
+  EXPECT_FALSE(rest.IsReady());
+  ASSERT_FALSE(errors_.empty());
+  EXPECT_EQ(FileStatus::kIntegrity, errors_.front());
+  const auto shard = OpenShard(a_);
+  RecordFileInfo info;
+  ASSERT_EQ(FileStatus::kOk, files_->Stat(shard->capability(), StorePurpose::kCookies, "Cookies", &info));
+  EXPECT_EQ(garbage.size(), info.length);
+  EXPECT_EQ(before.size(), DiskContent().size());
+}
+
+TEST_F(RecordCookieStoreTest, ADamagedObjectIsAnErrorAndNothingIsRewritten) {
+  for (int i = 0; i < 40; ++i)
+    pipe_->Add(Cookie(a_, "name" + std::to_string(i), std::string(1000, 'v')));
+  Reopen();
+  RecordInfo record;
+  ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), false, &record));
+  const auto directory = path().AppendASCII(ObjectName(record.directory));
+  size_t damaged_objects = 0;
+  for (auto [name, content] : DiskContent()) {
+    if (!directory.IsParent(name)) continue;
+    content[0] ^= 1;
+    ASSERT_TRUE(base::WriteFile(name, content));
+    ++damaged_objects;
+  }
+  ASSERT_GT(damaged_objects, 0u);
+  const auto before = DiskContent();
+  Loaded own;
+  pipe_->LoadForKey("alpha.test", own.GetCallback());
+  tasks_.RunUntilIdle();
+  EXPECT_FALSE(own.IsReady());
+  ASSERT_FALSE(errors_.empty());
+  EXPECT_EQ(FileStatus::kIntegrity, errors_.front());
+  EXPECT_EQ(before, DiskContent());
+}
+
+}  // namespace
+}  // namespace alloy::site_records

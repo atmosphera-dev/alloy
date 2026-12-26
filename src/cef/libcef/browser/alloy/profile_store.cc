@@ -14,6 +14,7 @@
 #include "brave/alloy/site_records/request_context_policy.h"
 #include "brave/alloy/site_records/site_profile_configuration.h"
 #include "brave/alloy/site_records/profile_filter_preferences.h"
+#include "brave/alloy/site_records/record_cookie_store.h"
 #include "brave/alloy/site_records/record_stores.h"
 #include "brave/alloy/site_records/secret_service_key_source.h"
 #include "brave/alloy/site_records/profile_auto_lock.h"
@@ -284,6 +285,7 @@ class SettingsOwner final : public CefBaseRefCounted {
     stores_ = base::MakeRefCounted<sr::RecordStores>(files_, base::BindPostTask(
         CEF_TASK_RUNNER<CEF_UIT>(),
         base::BindRepeating(&SettingsOwner::OnError, weak_factory_.GetWeakPtr())));
+    cookies_ = base::MakeRefCounted<sr::RecordCookieStore>(stores_);
   }
   ~SettingsOwner() override {
     CEF_REQUIRE_UIT(); prefs_->Invalidate();
@@ -299,6 +301,7 @@ class SettingsOwner final : public CefBaseRefCounted {
   }
   scoped_refptr<sr::SitePrefStore> prefs() const { return prefs_; }
   scoped_refptr<sr::RecordStores> stores() const { return stores_; }
+  scoped_refptr<sr::RecordCookieStore> cookies() const { return cookies_; }
   sr::FileStatus failure() const { return failure_; }
   // A store that does not close in time loses what it had not saved. The lock
   // goes on and reports that, because keeping the keys would be worse.
@@ -402,6 +405,7 @@ class SettingsOwner final : public CefBaseRefCounted {
   const base::RepeatingClosure fail_closed_;
   scoped_refptr<sr::SitePrefStore> prefs_;
   scoped_refptr<sr::RecordStores> stores_;
+  scoped_refptr<sr::RecordCookieStore> cookies_;
   scoped_refptr<sr::ProfileFilterPreferences> filters_;
   bool filters_loading_ = false;
   bool decay_running_ = false;
@@ -975,6 +979,7 @@ class AlloyProfileImpl final : public AlloyProfile {
                     configuration->SetConsumerData(&kProfileActivityKey,
                         std::make_unique<ProfileActivity>(std::move(activity), settings));
                     sr::SetRecordStores(*configuration, settings->stores());
+                    sr::SetRecordCookieStore(*configuration, settings->cookies());
                   }
                 }
                 std::move(callback).Run(SettingsResult(status), std::move(configuration));

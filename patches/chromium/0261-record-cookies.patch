@@ -1,0 +1,412 @@
+--- a/content/browser/BUILD.gn
++++ b/content/browser/BUILD.gn
+@@ -3708,6 +3708,7 @@
+   deps += [ "//brave/alloy/site_records:embedded_state" ]
+   deps += [ "//brave/alloy/site_records:native_profile_configuration" ]
+   sources += [ "alloy_record_stores.cc", "alloy_record_stores.h" ]
++  deps += [ "//brave/alloy/site_records:record_cookie_store" ]
+   deps += [ "//brave/alloy/site_records:record_stores" ]
+ 
+ 
+--- a/content/browser/storage_partition_impl.cc
++++ b/content/browser/storage_partition_impl.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "content/browser/storage_partition_impl.h"
++#include "content/browser/alloy_record_stores.h"
+ 
+ #include <stdint.h>
+ 
+@@ -3688,6 +3689,8 @@
+     context_params->file_paths.reset();
+     context_params->persist_session_cookies = false;
+     context_params->restore_old_session_cookies = false;
++  } else {
++    context_params->alloy_cookie_store = BindAlloyCookieStore(*this);
+   }
+   return context_params;
+ }
+--- a/net/BUILD.gn
++++ b/net/BUILD.gn
+@@ -2175,6 +2175,7 @@
+ 
+ component("extras") {
+   sources = [
++    "extras/sqlite/alloy_store_files.h",
+     "extras/sqlite/cookie_crypto_delegate.h",
+     "extras/sqlite/sqlite_persistent_cookie_store.cc",
+     "extras/sqlite/sqlite_persistent_cookie_store.h",
+--- a/net/extras/sqlite/sqlite_persistent_cookie_store.cc
++++ b/net/extras/sqlite/sqlite_persistent_cookie_store.cc
+@@ -350,14 +350,16 @@
+           scoped_refptr<base::SequencedTaskRunner> background_task_runner,
+           bool restore_old_session_cookies,
+           std::unique_ptr<CookieCryptoDelegate> crypto_delegate,
+-          bool enable_exclusive_access)
++          bool enable_exclusive_access,
++          scoped_refptr<AlloyStoreFiles> alloy_files)
+       : SQLitePersistentStoreBackendBase(path,
+                                          /* histogram_tag = */ "Cookie",
+                                          kCurrentVersionNumber,
+                                          kCompatibleVersionNumber,
+                                          std::move(background_task_runner),
+                                          std::move(client_task_runner),
+-                                         enable_exclusive_access),
++                                         enable_exclusive_access,
++                                         std::move(alloy_files)),
+         restore_old_session_cookies_(restore_old_session_cookies),
+         crypto_(std::move(crypto_delegate)) {}
+ 
+@@ -939,6 +941,13 @@
+                                     non_canonical_cookies_to_delete);
+     smt.Reset(true);
+   }
++  if (in_alloy_record() && (!ok || alloy_failed())) {
++    // An incomplete answer would look like cookies that do not exist.
++    delete_statement.Clear();
++    smt.Clear();
++    Reset();
++    return false;
++  }
+ 
+   DeleteTopFrameSiteKeys(std::move(top_frame_site_keys_to_delete));
+   DeleteNonCanonicalCookies(std::move(non_canonical_cookies_to_delete));
+@@ -1532,6 +1541,9 @@
+   TRACE_EVENT("loading",
+               "SQLitePersistentCookieStore::Backend::FinishedLoadingCookies",
+               perfetto::Flow::FromPointer(this));
++  if (in_alloy_record() && (!success || alloy_failed())) {
++    return;
++  }
+   PostClientTask(FROM_HERE,
+                  base::BindOnce(&Backend::NotifyLoadCompleteInForeground, this,
+                                 std::move(loaded_callback), success));
+@@ -1543,13 +1555,15 @@
+     const scoped_refptr<base::SequencedTaskRunner>& background_task_runner,
+     bool restore_old_session_cookies,
+     std::unique_ptr<CookieCryptoDelegate> crypto_delegate,
+-    bool enable_exclusive_access)
++    bool enable_exclusive_access,
++    scoped_refptr<AlloyStoreFiles> alloy_files)
+     : backend_(base::MakeRefCounted<Backend>(path,
+                                              client_task_runner,
+                                              background_task_runner,
+                                              restore_old_session_cookies,
+                                              std::move(crypto_delegate),
+-                                             enable_exclusive_access)) {
++                                             enable_exclusive_access,
++                                             std::move(alloy_files))) {
+   TRACE_EVENT("net", "SQLitePersistentCookieStore::SQLitePersistentCookieStore",
+               perfetto::Flow::FromPointer(backend_.get()));
+   if (base::FeatureList::IsEnabled(
+--- a/net/extras/sqlite/sqlite_persistent_cookie_store.h
++++ b/net/extras/sqlite/sqlite_persistent_cookie_store.h
+@@ -15,6 +15,7 @@
+ #include "base/memory/scoped_refptr.h"
+ #include "base/task/task_traits.h"
+ #include "net/cookies/cookie_monster.h"
++#include "net/extras/sqlite/alloy_store_files.h"
+ #include "net/extras/sqlite/cookie_crypto_delegate.h"
+ #include "net/log/net_log_with_source.h"
+ 
+@@ -55,7 +56,10 @@
+       const scoped_refptr<base::SequencedTaskRunner>& background_task_runner,
+       bool restore_old_session_cookies,
+       std::unique_ptr<CookieCryptoDelegate> crypto_delegate,
+-      bool enable_exclusive_access);
++      bool enable_exclusive_access,
++      // Keeps the database in an encrypted site record. A load that fails is
++      // then reported there and `LoadedCallback` never runs.
++      scoped_refptr<AlloyStoreFiles> alloy_files = nullptr);
+ 
+   SQLitePersistentCookieStore(const SQLitePersistentCookieStore&) = delete;
+   SQLitePersistentCookieStore& operator=(const SQLitePersistentCookieStore&) =
+--- a/net/extras/sqlite/sqlite_persistent_store_backend_base.cc
++++ b/net/extras/sqlite/sqlite_persistent_store_backend_base.cc
+@@ -17,6 +17,7 @@
+ #include "base/timer/elapsed_timer.h"
+ #include "base/trace_event/trace_event.h"
+ #include "sql/error_delegate_util.h"
++#include "third_party/sqlite/sqlite3.h"
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include <windows.h>
+@@ -31,14 +32,17 @@
+     const int compatible_version_number,
+     scoped_refptr<base::SequencedTaskRunner> background_task_runner,
+     scoped_refptr<base::SequencedTaskRunner> client_task_runner,
+-    bool enable_exclusive_access)
++    bool enable_exclusive_access,
++    scoped_refptr<AlloyStoreFiles> alloy_files)
+     : path_(path),
+       histogram_tag_(histogram_tag),
+       current_version_number_(current_version_number),
+       compatible_version_number_(compatible_version_number),
+       background_task_runner_(std::move(background_task_runner)),
+       client_task_runner_(std::move(client_task_runner)),
+-      enable_exclusive_access_(enable_exclusive_access) {}
++      enable_exclusive_access_(enable_exclusive_access),
++      in_alloy_record_(!!alloy_files),
++      alloy_files_(std::move(alloy_files)) {}
+ 
+ SQLitePersistentStoreBackendBase::~SQLitePersistentStoreBackendBase() {
+   // If `db_` hasn't been reset by the time this destructor is called,
+@@ -81,7 +85,7 @@
+               "SQLitePersistentCookieStoreBackendBase::InitializeDatabase",
+               perfetto::Flow::FromPointer(this));
+   DCHECK(background_task_runner_->RunsTasksInCurrentSequence());
+-  if (closed_) {
++  if (closed_ || alloy_failed()) {
+     return false;
+   }
+ 
+@@ -94,16 +98,19 @@
+   base::ElapsedTimer timer;
+ 
+   const base::FilePath dir = path_.DirName();
+-  if (!base::PathExists(dir) && !base::CreateDirectory(dir)) {
++  if (!in_alloy_record_ && !base::PathExists(dir) &&
++      !base::CreateDirectory(dir)) {
+     return false;
+   }
+ 
+   // TODO(crbug.com/40262972): Remove explicit_locking = false. This currently
+   // needs to be set to false because of several failing MigrationTests.
+   db_ = std::make_unique<sql::Database>(
+-      sql::DatabaseOptions()
+-          .set_exclusive_locking(false)
+-          .set_exclusive_database_file_lock(enable_exclusive_access_),
++      in_alloy_record_
++          ? alloy_files_->Options()
++          : sql::DatabaseOptions()
++                .set_exclusive_locking(false)
++                .set_exclusive_database_file_lock(enable_exclusive_access_),
+       histogram_tag_);
+ 
+   // base::Unretained is safe because |this| owns (and therefore outlives) the
+@@ -131,7 +138,7 @@
+       base::StrCat({histogram_tag_.value, ".TimeInitializeDB"}),
+       timer.Elapsed(), base::Milliseconds(1), base::Minutes(1), 50);
+ 
+-  initialized_ = DoInitializeDatabase();
++  initialized_ = DoInitializeDatabase() && !alloy_failed();
+ 
+   if (!initialized_) {
+     DLOG(ERROR) << "Unable to initialize " << histogram_tag_.value << " DB.";
+@@ -148,6 +155,10 @@
+ }
+ 
+ void SQLitePersistentStoreBackendBase::Reset() {
++  if (in_alloy_record_) {
++    FailInAlloyRecord();
++    return;
++  }
+   if (db_ && db_->is_open())
+     db_->Raze();
+   meta_table_.Reset();
+@@ -204,6 +215,9 @@
+ 
+   // Metatable is corrupted. Try to recover.
+   if (cur_version.value() < current_version_number_) {
++    if (in_alloy_record_) {
++      return false;
++    }
+     meta_table_.Reset();
+     db_ = std::make_unique<sql::Database>(histogram_tag_);
+     bool recovered = sql::Database::Delete(path_) && db()->Open(path_) &&
+@@ -240,6 +254,10 @@
+   meta_table_.Reset();
+   db_.reset();
+   closed_ = true;
++  if (alloy_failed()) {
++    FailInAlloyRecord();
++  }
++  alloy_files_ = nullptr;
+ }
+ 
+ void SQLitePersistentStoreBackendBase::DatabaseErrorCallback(
+@@ -247,6 +265,20 @@
+     sql::Statement* stmt) {
+   DCHECK(background_task_runner_->RunsTasksInCurrentSequence());
+ 
++  if (in_alloy_record_) {
++    // A rejected row and a full disk leave the database usable. Every other
++    // error means that its content was not read or not written.
++    const int primary = error & 0xff;
++    if (primary == SQLITE_CONSTRAINT || primary == SQLITE_FULL || alloy_failed()) {
++      return;
++    }
++    alloy_error_ = error;
++    PostBackgroundTask(
++        FROM_HERE,
++        base::BindOnce(&SQLitePersistentStoreBackendBase::FailInAlloyRecord, this));
++    return;
++  }
++
+   if (!sql::IsErrorCatastrophic(error))
+     return;
+ 
+@@ -290,4 +322,16 @@
+   }
+ }
+ 
++void SQLitePersistentStoreBackendBase::FailInAlloyRecord() {
++  DCHECK(background_task_runner_->RunsTasksInCurrentSequence());
++  if (!alloy_error_) {
++    alloy_error_ = SQLITE_ERROR;
++  }
++  meta_table_.Reset();
++  db_.reset();
++  if (auto files = std::move(alloy_files_)) {
++    files->OnFailure(*alloy_error_);
++  }
++}
++
+ }  // namespace net
+--- a/net/extras/sqlite/sqlite_persistent_store_backend_base.h
++++ b/net/extras/sqlite/sqlite_persistent_store_backend_base.h
+@@ -15,6 +15,7 @@
+ #include "base/functional/callback_forward.h"
+ #include "base/memory/ref_counted.h"
+ #include "base/thread_annotations.h"
++#include "net/extras/sqlite/alloy_store_files.h"
+ #include "sql/database.h"
+ #include "sql/meta_table.h"
+ 
+@@ -84,7 +85,8 @@
+       const int compatible_version_number,
+       scoped_refptr<base::SequencedTaskRunner> background_task_runner,
+       scoped_refptr<base::SequencedTaskRunner> client_task_runner,
+-      bool enable_exclusive_access);
++      bool enable_exclusive_access,
++      scoped_refptr<AlloyStoreFiles> alloy_files = nullptr);
+ 
+   virtual ~SQLitePersistentStoreBackendBase();
+ 
+@@ -138,6 +140,12 @@
+   void PostClientTask(const base::Location& origin, base::OnceClosure task);
+ 
+   sql::Database* db() { return db_.get(); }
++
++  // The database lives in an encrypted site record. See AlloyStoreFiles.
++  bool in_alloy_record() const { return in_alloy_record_; }
++  // True from the moment at which SQLite reports an error that it cannot answer
++  // from its own data. Whatever was read until then is incomplete.
++  bool alloy_failed() const { return alloy_error_.has_value(); }
+   const base::FilePath& path() const { return path_; }
+ 
+   sql::MetaTable* meta_table() { return &meta_table_; }
+@@ -170,6 +178,9 @@
+   // Kills the database in the case of a catastropic error.
+   void KillDatabase();
+ 
++  // Closes a record's database as it is and reports the error once.
++  void FailInAlloyRecord();
++
+   // The file path where the database is stored.
+   const base::FilePath path_;
+ 
+@@ -202,6 +213,12 @@
+   // access.
+   const bool enable_exclusive_access_;
+ 
++  const bool in_alloy_record_;
++  // Background sequence only. Released as soon as the database is closed, since
++  // a delayed commit can keep this object alive long after that.
++  scoped_refptr<AlloyStoreFiles> alloy_files_;
++  std::optional<int> alloy_error_;
++
+   // Callback to be run before Commit.
+   base::RepeatingClosure before_commit_callback_
+       GUARDED_BY(before_commit_callback_lock_);
+--- a/services/network/BUILD.gn
++++ b/services/network/BUILD.gn
+@@ -197,6 +197,8 @@
+     "restricted_udp_socket.h",
+     "sec_header_helpers.cc",
+     "sec_header_helpers.h",
++    "alloy_cookie_client.cc",
++    "alloy_cookie_client.h",
+     "session_cleanup_cookie_store.cc",
+     "session_cleanup_cookie_store.h",
+     "shared_dictionary/shared_dictionary_access_checker.cc",
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -171,6 +171,7 @@
+ #include "services/network/resolve_host_request.h"
+ #include "services/network/resource_scheduler/resource_scheduler_client.h"
+ #include "services/network/restricted_cookie_manager.h"
++#include "services/network/alloy_cookie_client.h"
+ #include "services/network/session_cleanup_cookie_store.h"
+ #include "services/network/shared_dictionary/shared_dictionary_constants.h"
+ #include "services/network/shared_dictionary/shared_dictionary_manager.h"
+@@ -1520,9 +1521,15 @@
+   filter->domains.push_back(record_domain);
+   auto success = std::make_shared<bool>(true);
+   auto finished = base::BarrierClosure(11, base::BindOnce(
+-      [](std::shared_ptr<bool> success, RetireAlloyRecordDataCallback callback) {
+-        std::move(callback).Run(*success);
+-      }, success, std::move(callback)));
++      [](base::WeakPtr<NetworkContext> self, std::shared_ptr<bool> success,
++         RetireAlloyRecordDataCallback callback) {
++        auto done = base::BindOnce(std::move(callback), *success);
++        // A cookie written just before must not reach the browser after the
++        // record is gone, where it would start a new record. The answer to this
++        // flush comes after every older message.
++        if (self) self->url_request_context_->cookie_store()->FlushStore(std::move(done));
++        else std::move(done).Run();
++      }, weak_factory_.GetWeakPtr(), success, std::move(callback)));
+   auto cookies = mojom::CookieDeletionFilter::New();
+   cookies->including_domains = std::vector<std::string>{record_domain};
+   cookie_manager_->DeleteCookies(std::move(cookies), base::IgnoreArgs<uint32_t>(finished));
+@@ -3558,9 +3565,17 @@
+ 
+   // If the pref service was registered and initialized use it.
+   // If not, use nullptr to indicate prefs aren't available.
++  scoped_refptr<net::CookieMonster::PersistentCookieStore> persistent_store =
++      session_cleanup_cookie_store;
++  if (params_->alloy_cookie_store) {
++    CHECK(!persistent_store);
++    CHECK(!params_->alloy_scoped_memory);
++    persistent_store = base::MakeRefCounted<AlloyCookieClient>(
++        std::move(params_->alloy_cookie_store));
++  }
+   std::unique_ptr<net::CookieMonster> cookie_store =
+       std::make_unique<net::CookieMonster>(
+-          session_cleanup_cookie_store.get(), net_log,
++          std::move(persistent_store), net_log,
+           pref_service
+               ? std::make_unique<KnownLegacyScopeDomainsPrefDelegate>(
+                     pref_service.get())
+--- a/services/network/public/mojom/BUILD.gn
++++ b/services/network/public/mojom/BUILD.gn
+@@ -1955,6 +1955,7 @@
+     "mdns_responder.mojom",
+     "net_log.mojom",
+     "network_annotation_monitor.mojom",
++    "alloy_cookie_store.mojom",
+     "network_context.mojom",
+     "network_context_client.mojom",
+     "network_quality_estimator_manager.mojom",
+--- a/services/network/public/mojom/network_context.mojom
++++ b/services/network/public/mojom/network_context.mojom
+@@ -24,6 +24,7 @@
+ import "services/network/public/mojom/client_security_state.mojom";
+ import "services/network/public/mojom/connection_allowlist.mojom";
+ import "services/network/public/mojom/connection_change_observer_client.mojom";
++import "services/network/public/mojom/alloy_cookie_store.mojom";
+ import "services/network/public/mojom/cookie_access_observer.mojom";
+ import "services/network/public/mojom/cookie_encryption_provider.mojom";
+ import "services/network/public/mojom/cookie_manager.mojom";
+@@ -636,6 +637,10 @@
+   // called to obtain a valid set of keys for cookie encryption.
+   pending_remote<CookieEncryptionProvider>? cookie_encryption_provider;
+ 
++  // Keeps the persistent cookies of an encrypted Alloy profile. Never set with
++  // `file_paths` cookies or for a scoped in-memory context.
++  pending_remote<AlloyCookieStore>? alloy_cookie_store;
++
+   // Enables Device Bound Session Credential for this network context.
+   bool device_bound_sessions_enabled = false;
+ 

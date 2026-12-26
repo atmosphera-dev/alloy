@@ -70,8 +70,10 @@ class CONTENT_EXPORT AlloyRecordDatabases final
   // The bucket's own directory. Never empty.
   const base::FilePath& directory() const { return directory_; }
   bool CreateDirectory() const;
-  bool HasDatabase() const;
-  bool Exists(const base::FilePath& path) const;
+  // Both answer nothing when the record cannot be read now. That is an error for the
+  // page: taken for "no", it would look like deleted data.
+  std::optional<bool> HasDatabase() const;
+  std::optional<bool> Exists(const base::FilePath& path) const;
   // Runs `visit` for each database file of the bucket, not for its write-ahead log.
   // False when the directory cannot be read.
   bool ForEachDatabase(base::FunctionRef<void(const base::FilePath&)> visit) const;

@@ -16,13 +16,18 @@ namespace {
 
 using alloy::site_records::NativeProfileConfiguration;
 
-// The encrypted profile behind this partition, or null when its data stays in
-// memory.
-const NativeProfileConfiguration* RecordProfile(StoragePartitionImpl& partition) {
+// The profile behind this partition, locked or not.
+const NativeProfileConfiguration* AnyProfile(StoragePartitionImpl& partition) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   auto* context = partition.browser_context();
   if (!context || !partition.GetConfig().is_default()) return nullptr;
-  const auto* input = NativeProfileConfiguration::Get(*context);
+  return NativeProfileConfiguration::Get(*context);
+}
+
+// The encrypted profile behind this partition, or null when its data stays in
+// memory.
+const NativeProfileConfiguration* RecordProfile(StoragePartitionImpl& partition) {
+  const auto* input = AnyProfile(partition);
   return input && input->admitted() ? input : nullptr;
 }
 
@@ -32,6 +37,11 @@ scoped_refptr<alloy::site_records::RecordStores> GetAlloyRecordStores(
     StoragePartitionImpl& partition) {
   const auto* profile = RecordProfile(partition);
   return profile ? alloy::site_records::GetRecordStores(*profile) : nullptr;
+}
+
+bool HasLockedAlloyRecords(StoragePartitionImpl& partition) {
+  const auto* profile = AnyProfile(partition);
+  return profile && !profile->admitted() && alloy::site_records::GetRecordStores(*profile);
 }
 
 mojo::PendingRemote<network::mojom::AlloyCookieStore> BindAlloyCookieStore(

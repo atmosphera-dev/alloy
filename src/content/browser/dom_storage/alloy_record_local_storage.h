@@ -48,7 +48,7 @@ class CONTENT_EXPORT AlloyRecordLocalStorage
   // The usage of all keys, or nothing when it cannot be read now.
   using Usage = std::optional<std::vector<storage::mojom::StorageUsageInfoPtr>>;
   using UsageCallback = base::OnceCallback<void(Usage)>;
-  // False when the values may still be on the disk and readable.
+  // False when the values may still be on the disk, also in a locked record.
   using DeletedCallback = base::OnceCallback<void(bool)>;
   static constexpr char kFileName[] = "LocalStorage";
   static constexpr base::TimeDelta kIdleTime = base::Seconds(10);
@@ -68,7 +68,8 @@ class CONTENT_EXPORT AlloyRecordLocalStorage
   void Bind(const blink::StorageKey& key,
             mojo::PendingReceiver<blink::mojom::StorageArea> receiver);
   // The next two never create a database. `done` always runs. A record that is
-  // locked or deleted has no usage and counts as deleted.
+  // deleted has no usage and counts as deleted. A locked one gives no usage, and its
+  // values are still there.
   void GetUsage(UsageCallback done);
   void Delete(const blink::StorageKey& key, DeletedCallback done);
   // The context or the record is gone. What pages have sent until their pipes
@@ -140,7 +141,7 @@ CONTENT_EXPORT bool BindAlloyRecordLocalStorage(
     mojo::PendingReceiver<blink::mojom::StorageArea>& receiver);
 
 // UI-only. Deletes one key from its record, if it has one there. `done` gets false
-// when the values may still be there, for example on a full disk.
+// when the values may still be there, for example on a full disk or after a lock.
 CONTENT_EXPORT void DeleteAlloyRecordLocalStorage(StoragePartitionImpl& partition,
                                                   const blink::StorageKey& key,
                                                   base::OnceCallback<void(bool)> done);

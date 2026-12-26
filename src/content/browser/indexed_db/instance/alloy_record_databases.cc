@@ -96,10 +96,11 @@ bool AlloyRecordDatabases::CreateDirectory() const {
       ? shard_->files().CreateDirectory(shard_->capability(), kPurpose, directory_.value()) : status);
 }
 
-bool AlloyRecordDatabases::Exists(const base::FilePath& path) const {
+std::optional<bool> AlloyRecordDatabases::Exists(const base::FilePath& path) const {
   sr::RecordFileInfo info;
   const auto status = shard_->files().Stat(shard_->capability(), kPurpose, path.value(), &info);
-  return status != sr::FileStatus::kNotFound && Done(status);
+  if (status == sr::FileStatus::kNotFound) return false;
+  return Done(status) ? std::make_optional(true) : std::nullopt;
 }
 
 bool AlloyRecordDatabases::ForEachDatabase(
@@ -113,9 +114,10 @@ bool AlloyRecordDatabases::ForEachDatabase(
   return true;
 }
 
-bool AlloyRecordDatabases::HasDatabase() const {
+std::optional<bool> AlloyRecordDatabases::HasDatabase() const {
   bool found = false;
-  return ForEachDatabase([&](const base::FilePath&) { found = true; }) && found;
+  const bool read = ForEachDatabase([&](const base::FilePath&) { found = true; });
+  return read ? std::make_optional(found) : std::nullopt;
 }
 
 uint64_t AlloyRecordDatabases::Size(base::FunctionRef<bool(const base::FilePath&)> filter) const {

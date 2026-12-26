@@ -30,6 +30,7 @@
 #include "components/content_settings/core/browser/host_content_settings_map.h"
 #include "components/services/storage/public/mojom/local_storage_control.mojom.h"
 #include "content/browser/alloy_embedded_state.h"
+#include "content/browser/alloy_record_stores.h"
 #include "content/browser/dom_storage/dom_storage_context_wrapper.h"
 #include "content/browser/storage_partition_impl.h"
 #include "content/public/browser/browsing_data_filter_builder.h"
@@ -606,10 +607,40 @@ TEST_F(RecordLocalStorageTest, ADeletionThatAFullDiskRefusesDoesNotCountAsDone) 
   EXPECT_EQ(Values(), Open(storage, kA)->Read());
 }
 
-TEST_F(RecordLocalStorageTest, ALockedRecordHasNothingLeftToDelete) {
+TEST_F(RecordLocalStorageTest, ALockedRecordStillHasItsValues) {
   EXPECT_TRUE(Open(Storage(kA), kA)->Set("k", "v"));
   storages_.clear();
   ASSERT_TRUE(CloseAll());
+  for (const bool locked : {false, true}) {
+    SCOPED_TRACE(locked);
+    if (locked) ASSERT_EQ(FileStatus::kOk, files_->Lock());
+    auto& storage = Storage(kA);
+    EXPECT_FALSE(Delete(storage, kA));
+    base::test::TestFuture<AlloyRecordLocalStorage::Usage> usage;
+    storage.GetUsage(usage.GetCallback());
+    EXPECT_FALSE(usage.Get());
+  }
+  EXPECT_TRUE(errors_.empty());
+  storages_.clear();
+  tasks_.RunUntilIdle();
+  stores_ = nullptr;
+  files_.reset();
+  ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(path(), TestKey(), &files_));
+  NewStores();
+  EXPECT_EQ((Values{{"k", "v"}}), Open(Storage(kA), kA)->Read());
+}
+
+TEST_F(RecordLocalStorageTest, ASiteThatIsBeingDeletedHasNothingLeft) {
+  EXPECT_TRUE(Open(Storage(kA), kA)->Set("k", "v"));
+  storages_.clear();
+  tasks_.RunUntilIdle();
+  RecordInfo record;
+  base::UnguessableToken ticket;
+  ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(GURL(kA), Site(kA), false, &record));
+  ASSERT_EQ(FileStatus::kOk, files_->RetireRecordWithSettings(record.id, {}, &ticket));
+  EXPECT_TRUE(Delete(Storage(kA), kA));
+  RecordDeletion deletion;
+  ASSERT_EQ(FileStatus::kOk, files_->FinishRecordDeletion(ticket, &deletion));
   EXPECT_TRUE(Delete(Storage(kA), kA));
 }
 
@@ -719,6 +750,29 @@ TEST_F(RecordLocalStorageRoutingTest, ClearingFollowsTheFilterAndTheKey) {
   EXPECT_EQ("---+", left());
   clear(nullptr);
   EXPECT_EQ("----", left());
+}
+
+TEST_F(RecordLocalStorageRoutingTest, NothingCountsAsClearedInALockedProfile) {
+  EXPECT_TRUE(Open("https://alpha.test/")->Set("k", "v"));
+  auto& partition = Default(*encrypted_);
+  const auto clear = [](content::StoragePartitionImpl& partition) {
+    base::test::TestFuture<bool> all, one;
+    content::ClearAlloyRecordLocalStorage(partition, nullptr, {}, nullptr, base::Time(),
+                                          base::Time::Max(), all.GetCallback());
+    content::DeleteAlloyRecordLocalStorage(partition, Key("https://alpha.test/"), one.GetCallback());
+    EXPECT_EQ(all.Get(), one.Get());
+    return all.Get();
+  };
+  EXPECT_FALSE(content::HasLockedAlloyRecords(partition));
+  EXPECT_TRUE(clear(partition));
+  // A context without records has nothing to clear there.
+  EXPECT_FALSE(content::HasLockedAlloyRecords(Default(*profile())));
+  EXPECT_TRUE(clear(Default(*profile())));
+  content::ShutdownAlloyEmbeddedState(*encrypted_);
+  task_environment()->RunUntilIdle();
+  ASSERT_EQ(FileStatus::kOk, files_->Lock());
+  EXPECT_TRUE(content::HasLockedAlloyRecords(partition));
+  EXPECT_FALSE(clear(partition));
 }
 
 TEST_F(RecordLocalStorageRoutingTest, ASessionOnlySiteLosesItsStoredValuesAndStoresNoMore) {

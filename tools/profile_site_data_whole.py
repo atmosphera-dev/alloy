@@ -527,6 +527,15 @@ class Whole:
         got = self.phase('after-delete-lock', 'data-open', profile, self.steps(['open', ''], self.look('left'), ['command', 'finish', 'locked']))
         self.results += gone(6, 'a site deleted right before a lock', self.first, got['left'])
         self.results += judge(6, 'other sites when a lock follows a deletion at once', self.others, got['left'], self.acks(), 'deletelock')
+        # An app drops its context on any thread, also right when a lock or a deletion begins.
+        self.phase('drop-lock', 'data-open', profile, self.steps(['open', ''], self.write('droplock'), ['command', 'drop-and-lock', 'locked']))
+        self.phase('drop-delete', 'data-open', profile, self.steps(['open', ''], self.look('left'), self.write('dropdelete'),
+            ['command', 'drop-and-delete', 'locked']))
+        end = self.event('drop-delete', 'deletion-result')
+        self.boolean(6, 'dropping the context does not cancel a deletion', 'native', end and end['result'] == 0, end)
+        got = self.phase('after-drop', 'data-open', profile, self.steps(['open', ''], self.look('left'), ['command', 'finish', 'locked']))
+        self.results += gone(6, 'a site deleted while the app drops its context', self.first, got['left'])
+        self.results += judge(6, 'other sites when the app drops its context', self.others, got['left'], self.acks(), 'dropdelete')
 
     def decay(self):
         """Sites decay below their open pages, and while no browser runs."""

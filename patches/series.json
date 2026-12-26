@@ -1709,6 +1709,11 @@
       "stage": "after-prune"
     },
     {
+      "patch": "cef/0296-hold-a-browser-context.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
       "patch": "chromium/0296-history-without-visited-links.patch",
       "root": ".",
       "stage": "after-prune"

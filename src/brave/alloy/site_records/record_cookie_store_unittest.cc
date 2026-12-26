@@ -448,6 +448,65 @@ TEST_F(RecordCookieStoreTest, AnUnusableDatabaseIsAnErrorAndStaysAsItIs) {
   EXPECT_EQ(before.size(), DiskContent().size());
 }
 
+// Whichever object of the site is damaged: the answer is whole, or there is none.
+// Long values lie in pages that are only read after the database has opened.
+TEST_F(RecordCookieStoreTest, NoDamageLeadsToAPartOfTheCookies) {
+  Expected all;
+  for (int i = 0; i < 6; ++i) {
+    const auto name = "name" + std::to_string(i);
+    const std::string value(3900, 'a' + i);
+    pipe_->Add(Cookie(a_, name, value));
+    all.emplace("www.alpha.test " + name, value);
+  }
+  Flush();
+  RecordInfo record;
+  ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), false, &record));
+  const auto directory = ObjectName(record.directory);
+  std::vector<base::FilePath> objects;
+  base::FileEnumerator names(path().AppendASCII(directory), false, base::FileEnumerator::FILES);
+  for (auto name = names.Next(); !name.empty(); name = names.Next()) objects.push_back(name.BaseName());
+  size_t whole = 0, none = 0;
+  for (const auto& object : objects) {
+    base::ScopedTempDir temp;
+    ASSERT_TRUE(temp.CreateUniqueTempDir());
+    const auto copy = temp.GetPath().AppendASCII("profile");
+    ASSERT_TRUE(base::CopyDirectory(path(), copy, true));
+    const auto damaged = copy.AppendASCII(directory).Append(object);
+    std::string content;
+    ASSERT_TRUE(base::ReadFileToString(damaged, &content));
+    content[content.size() / 2] ^= 1;
+    ASSERT_TRUE(base::WriteFile(damaged, content));
+    std::shared_ptr<RecordFileSystem> files;
+    if (RecordFileSystem::Open(copy, TestKey(), &files) != FileStatus::kOk) {
+      ++none;
+      continue;
+    }
+    size_t errors = 0;
+    auto stores = base::MakeRefCounted<RecordStores>(files, base::BindPostTaskToCurrentDefault(
+        base::BindLambdaForTesting([&](FileStatus status) {
+          EXPECT_EQ(FileStatus::kIntegrity, status);
+          ++errors;
+        })));
+    auto cookies = base::MakeRefCounted<RecordCookieStore>(stores);
+    mojo::Remote<network::mojom::AlloyCookieStore> pipe(cookies->Bind());
+    Loaded loaded;
+    pipe->LoadForKey("alpha.test", loaded.GetCallback());
+    tasks_.RunUntilIdle();
+    if (loaded.IsReady()) {
+      ++whole;
+      EXPECT_EQ(all, Values(loaded.Get()));
+    } else {
+      ++none;
+      EXPECT_GT(errors, 0u);
+    }
+    pipe.reset();
+    cookies = nullptr;
+    tasks_.RunUntilIdle();
+  }
+  EXPECT_GT(none, 0u);
+  EXPECT_EQ(objects.size(), whole + none);
+}
+
 TEST_F(RecordCookieStoreTest, ADamagedObjectIsAnErrorAndNothingIsRewritten) {
   for (int i = 0; i < 40; ++i)
     pipe_->Add(Cookie(a_, "name" + std::to_string(i), std::string(1000, 'v')));

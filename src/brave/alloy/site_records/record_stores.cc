@@ -136,12 +136,21 @@ void RecordStores::Start(std::unique_ptr<Request> request) {
   std::shared_ptr<RecordFileSystem> files;
   RecordCapability capability;
   std::unique_ptr<RecordSqliteVfs> vfs;
-  auto status = OpenRecord(*request, &files, &capability, &vfs);
+  // Closing can begin while the request waits. It must not create a record then.
+  const auto refused = [&]() EXCLUSIVE_LOCKS_REQUIRED(lock_) {
+    return closing_ && (!request->from_source || gave_up_);
+  };
+  FileStatus status;
+  {
+    base::AutoLock lock(lock_);
+    status = refused() ? FileStatus::kDenied : FileStatus::kOk;
+  }
+  if (status == FileStatus::kOk) status = OpenRecord(*request, &files, &capability, &vfs);
   scoped_refptr<RecordShard> shard;
   std::vector<base::OnceClosure> after;
   {
     base::AutoLock lock(lock_);
-    if (status == FileStatus::kOk && closing_ && (!request->from_source || gave_up_))
+    if (status == FileStatus::kOk && refused())
       status = FileStatus::kDenied;
     if (status == FileStatus::kOk) {
       const auto id = ++next_id_;

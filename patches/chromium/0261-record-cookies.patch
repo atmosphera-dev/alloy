@@ -18,15 +18,16 @@
  
  #include <stdint.h>
  
-@@ -3688,6 +3689,8 @@
-     context_params->file_paths.reset();
-     context_params->persist_session_cookies = false;
-     context_params->restore_old_session_cookies = false;
-+  } else {
-+    context_params->alloy_cookie_store = BindAlloyCookieStore(*this);
+@@ -3789,6 +3790,9 @@
+   if (!context_params) {
+     return;
    }
-   return context_params;
- }
++  // Only this context has the cookie jar of the profile. Other network contexts of
++  // the partition would wait for its pipe to end.
++  context_params->alloy_cookie_store = BindAlloyCookieStore(*this);
+   network_context_owner_->network_context.reset();
+   CreateNetworkContextInNetworkService(
+       network_context_owner_->network_context.BindNewPipeAndPassReceiver(),
 --- a/net/BUILD.gn
 +++ b/net/BUILD.gn
 @@ -2175,6 +2175,7 @@

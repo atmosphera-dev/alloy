@@ -217,14 +217,14 @@ never a key, a file or a path.
 - **Errors.** A load that fails is never answered with "no cookies". The profile
   closes with an error, the request ends with its context, and the database stays
   as it is: record mode never erases or recreates one.
-- **Saving.** Changes are committed about one second after the first of them and
-  before a lock, for all sites in one publication. A killed process loses at most
-  that second. The databases do not sync by themselves: a publication is the
+- **Saving.** A save starts about one second after the first change and before a
+  lock, for all sites in one publication. A killed process loses the changes of
+  that second and of a save that has not finished. The databases do not sync by themselves: a publication is the
   content of all files at one moment, so SQLite recovers as after a process end.
 - **"Session only" sites.** Their cookies are never written, so nothing is left
   after a crash or a kill either. When the setting is chosen for a site that has
-  stored cookies, they are deleted from the record at once and stay usable until
-  the session ends. If the process ends before that is saved, the next load drops
+  stored cookies, they are deleted from the record with the next save, about a
+  second later, and stay usable until the session ends. If the process ends before that is saved, the next load drops
   them before any request can use them.
 - **Network process crash.** The new process loads only after every message of the
   old one has been handled and saved.

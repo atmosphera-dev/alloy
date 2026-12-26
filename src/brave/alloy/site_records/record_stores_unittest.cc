@@ -356,6 +356,7 @@ TEST_F(RecordStoresTest, OpenThatCrossesCloseAllIsRefused) {
   EXPECT_FALSE(closed.IsReady());
   EXPECT_EQ(FileStatus::kDenied, result.Get<0>());
   EXPECT_TRUE(closed.Get());
+  EXPECT_FALSE(HasRecord(a_));
 }
 
 // Another process may still have changes on their way when the lock begins.

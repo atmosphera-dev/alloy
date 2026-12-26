@@ -28,6 +28,7 @@
 #include "net/extras/sqlite/sqlite_persistent_cookie_store.h"
 #include "net/log/net_log_with_source.h"
 #include "services/network/public/mojom/alloy_cookie_store.mojom.h"
+#include "third_party/sqlite/sqlite3.h"
 #include "url/gurl.h"
 #include "url/origin.h"
 
@@ -69,10 +70,13 @@ class CookieFiles final : public net::AlloyStoreFiles {
   sql::DatabaseOptions Options() const override {
     return shard_->Options(sql::DatabaseOptions().set_exclusive_locking(true).set_no_sync(true));
   }
-  void OnFailure(int) override {
+  void OnFailure(int sqlite_error) override {
     auto status = shard_->last_status();
-    // The files were readable, so what they contain is not a cookie database.
-    if (status == FileStatus::kOk || status == FileStatus::kNotFound) status = FileStatus::kIntegrity;
+    // The files were readable, so what they contain is not a cookie database. The
+    // status can be older than this error, but only their content is "corrupt".
+    const int primary = sqlite_error & 0xff;
+    if (status == FileStatus::kOk || status == FileStatus::kNotFound ||
+        primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB) status = FileStatus::kIntegrity;
     shard_->ReportError(status);
     std::move(failed_).Run(status);
   }

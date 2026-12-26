@@ -18,9 +18,12 @@ AlloyCookieClient::AlloyCookieClient(mojo::PendingRemote<mojom::AlloyCookieStore
 AlloyCookieClient::~AlloyCookieClient() = default;
 
 bool AlloyCookieClient::Keeps(const SessionOnly& session_only, const net::CanonicalCookie& cookie) {
-  return !session_only || !session_only.Run(cookie.Domain(),
-      cookie.SecureAttribute() ? net::CookieSourceScheme::kSecure
-                               : net::CookieSourceScheme::kNonSecure);
+  // Natively only the attribute counts. A setting for https also covers a cookie
+  // that https set without it.
+  return !session_only ||
+      !(session_only.Run(cookie.Domain(), cookie.SecureAttribute() ? net::CookieSourceScheme::kSecure
+                                                                   : net::CookieSourceScheme::kNonSecure) ||
+        session_only.Run(cookie.Domain(), cookie.SourceScheme()));
 }
 
 void AlloyCookieClient::SetSessionOnly(SessionOnly session_only) {

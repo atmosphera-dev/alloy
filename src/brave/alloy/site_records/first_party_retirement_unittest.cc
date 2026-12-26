@@ -186,10 +186,10 @@ class ManualCookieStore final : public network::mojom::AlloyCookieStore {
  private:
   mojo::Receiver<network::mojom::AlloyCookieStore> receiver_{this};
 };
-net::CanonicalCookie PersistentCookie(const char* url, const char* name) {
+net::CanonicalCookie PersistentCookie(const char* url, const char* name, bool secure = true) {
   const auto now = base::Time::Now();
   return *net::CanonicalCookie::CreateSanitizedCookie(GURL(url), name, "value", "", "/", now,
-      now + base::Days(1), now, true, false, net::CookieSameSite::LAX_MODE,
+      now + base::Days(1), now, secure, false, net::CookieSameSite::LAX_MODE,
       net::COOKIE_PRIORITY_DEFAULT, std::nullopt, nullptr);
 }
 
@@ -236,8 +236,8 @@ TEST_F(FirstPartyRetirementTest, RecordCookiesAreAwaitedAndTheirRetirementEndsWi
 }
 
 // "Session only" for alpha.test.
-ContentSettingsForOneType AlphaSessionOnly() {
-  return {ContentSettingPatternSource(ContentSettingsPattern::FromString("[*.]alpha.test"),
+ContentSettingsForOneType AlphaSessionOnly(const char* pattern = "[*.]alpha.test") {
+  return {ContentSettingPatternSource(ContentSettingsPattern::FromString(pattern),
       ContentSettingsPattern::Wildcard(), base::Value(CONTENT_SETTING_SESSION_ONLY),
       content_settings::ProviderType::kPrefProvider, /*incognito=*/false)};
 }
@@ -264,9 +264,9 @@ class SessionOnlyCookieTest : public FirstPartyRetirementTest {
     for (const auto& cookie : read.Get<0>()) names.push_back(cookie.cookie.Name());
     return names;
   }
-  void Set(const char* url, const char* name) {
+  void Set(const char* url, const char* name, bool secure = true) {
     base::test::TestFuture<net::CookieAccessResult> set;
-    jar()->SetCanonicalCookieAsync(std::make_unique<net::CanonicalCookie>(PersistentCookie(url, name)),
+    jar()->SetCanonicalCookieAsync(std::make_unique<net::CanonicalCookie>(PersistentCookie(url, name, secure)),
         GURL(url), net::CookieOptions::MakeAllInclusive(), set.GetCallback(), std::nullopt);
     EXPECT_TRUE(set.Get().status.IsInclude());
   }
@@ -300,6 +300,18 @@ TEST_F(SessionOnlyCookieTest, ItsCookiesAreNeverStored) {
   Set(beta_url_, "kept");
   EXPECT_EQ(Names{"session-only"}, Sent(alpha_url_));
   EXPECT_EQ(Names{"add kept"}, Changes());
+}
+
+TEST_F(SessionOnlyCookieTest, ASettingForHttpsCoversEveryCookieThatHttpsSets) {
+  Start(false);
+  EXPECT_EQ(Names(), Sent(alpha_url_, ManualCookieStore::Cookies()));
+  std::move(store_.load).Run({});
+  ChangeSetting(AlphaSessionOnly("https://[*.]alpha.test"));
+  Set(alpha_url_, "secure");
+  Set(alpha_url_, "plain", /*secure=*/false);
+  EXPECT_EQ(Names(), Changes());
+  Set("http://www.alpha.test/", "other-scheme", /*secure=*/false);
+  EXPECT_EQ(Names{"add other-scheme"}, Changes());
 }
 
 // The browser was killed between a change of the setting and its next save.

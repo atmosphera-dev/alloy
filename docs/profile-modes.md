@@ -61,6 +61,10 @@ run on browser UI before the context's first network document. Choose
 `per-outer-site` (default, 30-second keepalive) or `per-tab` (tab plus outer site,
 retired immediately on close or moving to a different outer site).
 
+Copying in a page hands the content to the desktop clipboard, never the address of the
+page. Clipboard managers can keep what they get. Guest pages use only the clipboard
+that the app gives them.
+
 Files deliberately selected through a native file picker remain external user
 files, not site-record data. Fontconfig/dconf system-state boundaries are
 documented separately; they never permit moving site state outside a record.

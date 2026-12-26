@@ -1687,6 +1687,11 @@
       "patch": "chromium/0294-describe-the-page-again.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0295-clipboard-source-address.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

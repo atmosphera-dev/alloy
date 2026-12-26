@@ -386,6 +386,7 @@ source_set("cache_files") {
 test("alloy_site_records_unittests") {
   sources = [
     "cookie_mode_unittest.cc",
+    "desktop_clipboard_unittest.cc",
     "document_object_grants_unittest.cc",
     "document_settings_unittest.cc",
     "embedded_state_unittest.cc",
@@ -435,6 +436,14 @@ test("alloy_site_records_unittests") {
   deps = [
     ":network_retirement_test_support",
     "//components/services/storage",
+    "//skia",
+    "//ui/base/clipboard",
+    "//ui/base/clipboard:clipboard_types",
+    "//ui/base/data_transfer_policy",
+    "//ui/base/ime",
+    "//ui/display/types",
+    "//ui/ozone",
+    "//ui/platform_window",
     ":capabilities",
     ":document_settings",
     ":embedded_state",

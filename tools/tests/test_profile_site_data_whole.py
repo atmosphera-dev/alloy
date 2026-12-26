@@ -1,0 +1,86 @@
+# SPDX-FileCopyrightText: 2026 Alex Indigo
+# SPDX-License-Identifier: LGPL-3.0-or-later
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import profile_site_data_whole as whole
+
+HTTP, HTTPS, LOCAL = 'http://alpha.test:1/', 'https://alpha.test:2/', 'http://localhost:1/'
+
+
+def everything(value, urls=(HTTP, HTTPS)):
+    return {url:{writer:value for writer in whole.writers(url)} for url in urls}
+
+
+def told(number, tag='tag', urls=(HTTP, HTTPS)):
+    return {whole.ack_key(url.split('/')[2], writer, tag):dict(n=number, error='') for url in urls for writer in whole.writers(url)}
+
+
+def failed(results):
+    return [result['kind'] for result in results if not result['ok']]
+
+
+class WholeSiteDataTest(unittest.TestCase):
+    def test_writers_follow_the_context_and_its_security(self):
+        self.assertNotIn('worker-local', whole.writers(HTTPS))
+        self.assertIn('serviceworker-idb', whole.writers(HTTPS))
+        self.assertIn('page-bucket', whole.writers(LOCAL))
+        self.assertFalse({'page-bucket', 'tab-bucket', 'serviceworker-idb'} & set(whole.writers(HTTP)))
+        self.assertEqual(['worker-header', 'worker-idb'], whole.writers(HTTPS, ('worker',)))
+
+    def test_a_promise_allows_only_the_next_write(self):
+        for found, ok in (('sdmark_tag_7', True), ('sdmark_tag_8', True), ('sdmark_tag_9', False),
+                          ('sdmark_tag_6', False), ('sdmark_old_7', False), (None, False)):
+            self.assertEqual(ok, whole.promised(found, 7, 'tag'), found)
+
+    def test_a_late_store_may_be_older_but_never_foreign(self):
+        for found, ok in (('sdmark_tag_1', True), ('sdmark_tag_8', True), ('sdmark_tag_9', False),
+                          ('sdmark_old_3', True), ('sdmark_old_2', False), (None, False)):
+            self.assertEqual(ok, whole.possible(found, 7, 'tag', 'sdmark_old_3'), found)
+        self.assertTrue(whole.possible(None, 7, 'tag', None))
+
+    def test_a_kill_excuses_only_stores_that_save_later(self):
+        found, acks = everything('sdmark_tag_2'), told(5)
+        self.assertEqual({'cookie', 'header', 'local', 'idb', 'bucket'},
+                         {kind.split('-')[1] for kind in failed(whole.judge(1, 'case', [HTTPS], found, acks, 'tag'))})
+        self.assertEqual({'idb', 'bucket'}, {kind.split('-')[1] for kind in
+                         failed(whole.judge(1, 'case', [HTTPS], found, acks, 'tag', killed=True))})
+
+    def test_part_of_a_site_is_neither_whole_nor_gone(self):
+        urls, acks = [HTTP, HTTPS], told(5)
+        check = lambda found: failed(whole.whole_or_gone(6, 'case', urls, found, acks, 'tag', None))
+        self.assertEqual([], check(everything('sdmark_tag_5')))
+        self.assertEqual([], check(everything(None)))
+        self.assertNotEqual([], check(everything('sdmark_tag_5') | {HTTP:everything(None)[HTTP]}))
+        cookie_left = everything(None)
+        cookie_left[HTTPS]['page-cookie'] = 'sdmark_tag_5'
+        self.assertEqual(['page-cookie'], check(cookie_left))
+
+    def test_a_subdomain_belongs_to_the_record_of_its_site(self):
+        self.assertEqual('epsilon.test', whole.site_of('https://shop.epsilon.test:2/'))
+        self.assertEqual('localhost', whole.site_of(LOCAL))
+
+    def test_damage_changes_cuts_or_removes_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            file = Path(directory)/'file'
+            for way, left in (('changed', b'abbd'), ('cut', b'ab'), ('removed', None)):
+                file.write_bytes(b'abcd')
+                whole.damage(file, way)
+                self.assertEqual(left, file.read_bytes() if file.exists() else None, way)
+
+    def test_an_empty_store_is_never_an_acceptable_outcome(self):
+        for found, unlocked, end in ((['v', 'v'], {}, 'unharmed'), (['v', None], {}, 'empty'), ([None], {}, 'empty'),
+                                     (['other'], {}, 'empty'), ([], {}, 'error'), (['error NotFoundError'], {}, 'error'),
+                                     ([], None, 'locked out')):
+            self.assertEqual(end, whole.outcome(found, 'v', dict(unlocked) | {'event':1} if unlocked is not None else None), found)
+
+    def test_spread_covers_the_whole_list(self):
+        self.assertEqual([1, 2], whole.spread([1, 2], 9))
+        self.assertEqual([0, 25, 50, 75], whole.spread(list(range(100)), 4))
+
+
+if __name__ == '__main__':
+    unittest.main()

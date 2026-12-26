@@ -255,6 +255,34 @@ TEST_F(RecordLocalStorageTest, ChangesSentWhileTheDatabaseOpensAreSaved) {
   EXPECT_EQ((Values{{"k", "early"}}), Open(Storage(kA), kA)->Read());
 }
 
+TEST_F(RecordLocalStorageTest, AFirstUseWhileTheProfileClosesIsSaved) {
+  auto page = Open(Storage(kA), kA);
+  page->FlushPipe();
+  storages_.clear();
+  base::test::TestFuture<bool> closed;
+  stores_->CloseAll(kLimit, closed.GetCallback());
+  tasks_.RunUntilIdle();
+  EXPECT_FALSE(closed.IsReady());
+  page->Send("k", "last");
+  page.reset();
+  EXPECT_TRUE(closed.Get());
+  Relock();
+  EXPECT_EQ((Values{{"k", "last"}}), Open(Storage(kA), kA)->Read());
+}
+
+TEST_F(RecordLocalStorageTest, APageThatComesWhileTheProfileClosesGetsNoStorage) {
+  auto old_page = Open(Storage(kA), kA);
+  old_page->FlushPipe();
+  base::test::TestFuture<bool> closed;
+  stores_->CloseAll(base::TimeDelta::Max(), closed.GetCallback());
+  auto page = Open(Storage(kA), kA);
+  page->Send("k", "late");
+  ASSERT_TRUE(base::test::RunUntil([&] { return !page->connected(); }));
+  old_page.reset();
+  EXPECT_TRUE(closed.Get());
+  EXPECT_FALSE(HasDatabase(kA));
+}
+
 TEST_F(RecordLocalStorageTest, APageThatNeverClosesDoesNotLoseWhatWasRead) {
   auto page = Open(Storage(kA), kA);
   EXPECT_TRUE(page->Set("k", "read"));

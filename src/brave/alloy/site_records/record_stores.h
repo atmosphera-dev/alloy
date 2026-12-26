@@ -84,8 +84,9 @@ class RecordSource final {
 
  private:
   friend class RecordStores;
-  explicit RecordSource(scoped_refptr<RecordStores> owner);
+  RecordSource(scoped_refptr<RecordStores> owner, StorePurpose purpose);
   const scoped_refptr<RecordStores> owner_;
+  const StorePurpose purpose_;
 };
 
 // Every native store kept in the records of one unlocked profile generation.
@@ -112,8 +113,9 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
             Admission admission, base::OnceClosure close, Opened opened,
             const RecordSource* source = nullptr);
 
-  // Null once all stores are closing.
-  std::unique_ptr<RecordSource> AddSource();
+  // For changes to stores of this purpose. Null once all stores are closing. The
+  // source of cookies ends when every change that came through it is published.
+  std::unique_ptr<RecordSource> AddSource(StorePurpose purpose);
 
   // Blocking. Whether the site has this file, without opening a store or
   // creating a record. kNotFound also means that there is no record.
@@ -133,7 +135,10 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   // up: a lock never waits for a deletion that cannot finish.
   void Retire(const GURL& url, const url::Origin& origin, base::OnceCallback<void(bool)> done);
 
-  // Lock and quit: refuses further opens and asks all stores to close.
+  // Lock and quit: refuses further opens and asks all stores to close, in two steps.
+  // Cookies go first, because their last changes exist nowhere else and all stores
+  // share the disk. The rest is asked when the cookies are saved, at the latest after
+  // half of `limit`.
   // `done` gets true when none is left, or false after `limit`. Then everything
   // else that waits for a store ends with false as well, and so does every later
   // Retire of a site in use. The caller revokes the keys, so a store that is still
@@ -168,7 +173,9 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   FileStatus OpenRecord(const Request& request, std::shared_ptr<RecordFileSystem>* files,
                         RecordCapability* capability, std::unique_ptr<RecordSqliteVfs>* vfs);
   void Released(uint64_t lease);
-  void SourceEnded();
+  void SourceEnded(StorePurpose purpose);
+  // The second step of CloseAll.
+  void AskTheRest();
   void Expire(uint64_t waiter);
   void GiveUp(uint64_t waiter);
   // Frees the key, starts the next Open for it and returns finished waiters.
@@ -189,6 +196,12 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   using Expiry = void (RecordStores::*)(uint64_t waiter);
   [[nodiscard]] base::OnceClosure AddWaiter(std::string domain, base::TimeDelta limit,
       Expiry expire, base::OnceCallback<void(bool)> done) EXCLUSIVE_LOCKS_REQUIRED(lock_);
+  // Whether an open store has to close now.
+  bool MustClose(const Key& key) const EXCLUSIVE_LOCKS_REQUIRED(lock_);
+  // Takes the close requests of the stores of `domain`, or without one of all stores
+  // that have to close now.
+  [[nodiscard]] std::vector<base::OnceClosure> TakeCloseRequests(const std::string& domain)
+      EXCLUSIVE_LOCKS_REQUIRED(lock_);
   // Refuses waiting opens, asks open stores to close and waits for them, as one
   // step: an open that finishes later finds the waiter and closes by itself.
   [[nodiscard]] std::vector<base::OnceClosure> Leave(std::string domain, FileStatus refusal,
@@ -202,6 +215,9 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   bool gave_up_ GUARDED_BY(lock_) = false;
   uint64_t next_id_ GUARDED_BY(lock_) = 0;
   size_t sources_ GUARDED_BY(lock_) = 0;
+  size_t cookie_sources_ GUARDED_BY(lock_) = 0;
+  // CloseAll has asked for the cookies only.
+  bool cookies_first_ GUARDED_BY(lock_) = false;
   // Keys that are open or being opened.
   std::set<Key> active_ GUARDED_BY(lock_);
   std::map<uint64_t, Lease> leases_ GUARDED_BY(lock_);

@@ -20,7 +20,9 @@ revokes admission and wipes keys. Releasing the last profile reference locks it.
 
 Operations are blocking and run on an embedder background thread. They can run
 before `CefInitialize`, so profile bootstrap does not require constructing an
-ordinary Chromium Profile or opening private preferences first. Browser-context
+ordinary Chromium Profile or opening private preferences first. Have them return
+before calling it: an unlocked profile then opens no file by itself until the engine
+uses it, except for [decay](site-record-decay.md) that comes due. Browser-context
 and native-store binding use the same original profile generation. See the
 [SDK index](experimental-api.md) and [mode selection](profile-modes.md).
 
@@ -188,6 +190,12 @@ is closed. One store of a record is open at a time; the next open waits.
 | 2 | Last profile reference dropped | The profile stays unlocked until the stores of its ended contexts have closed |
 | 3 | Deletion, delete-all, decay | The key goes first, so an open store can only fail. Completion waits until the site has no open store |
 
+A lock asks the cookies first, because their last changes are nowhere else yet, and the
+other stores when those are saved, at the latest after one second. Every publication
+makes the whole profile durable and waits for the one before it. So while stores
+close, only data of the user may cost a publication of its own; what the browser
+notes down for itself goes with the last one or is left out.
+
 Rows 1 and 2 wait at most two seconds. After that the keys are wiped anyway, and
 a lock reports an I/O error instead of success. Row 3 has no time limit of its
 own. If a lock or quit gives up on a store, a deletion that waits for it ends too
@@ -233,7 +241,7 @@ never a key, a file or a path.
   and go into the next save after there is room: a new change, a flush or a lock is
   the occasion, nothing retries by itself. If the profile closes while the disk is
   still full, they are lost, and a cookie that was deleted or replaced meanwhile can
-  be back with its old value. Deleting a whole site is not affected.
+  be back with its old value.
 - **Network process crash.** The new process loads only after every message of the
   old one has been handled and saved.
 - **Deletion.** The network process ends its part with a flush through the same
@@ -250,8 +258,8 @@ first use after unlock. One unreadable list fails the whole table, because a
 shorter one would look like deleted data.
 
 Creating, changing or deleting a bucket is durable before the page gets its
-answer. Access times and use counts follow within 30 seconds and may be lost at a
-lock or a kill; they only order evictions. A kept bucket has a random id that
+answer. Access times and use counts follow within 30 seconds, for all sites in one
+publication, and may be lost at a lock or a kill; they only order evictions. A kept bucket has a random id that
 never changes, which also names its files in other stores of the record.
 
 Only first-party keys are kept, by the rule above. After a deletion no bucket can
@@ -275,6 +283,8 @@ inside the database. All buckets of one site share one `RecordShard`.
 - **Commits are durable when the page hears of them**, also with the default
   `relaxed` durability. Records publish a file only when it is synced, so every
   transaction uses `synchronous=FULL`.
+- **Which blobs are open** is noted in the database only by the next write
+  transaction, because nothing else needs it. The next open removes such notes.
 - **Damage is an error, never an empty database.** Nothing is recovered, razed or
   recreated, and `indexedDB.databases()` fails instead of leaving a database out.
   A damaged database closes the profile with an integrity error. Only a database
@@ -294,7 +304,9 @@ fails if one names anything outside the encrypted profile.
 
 A session-only site's databases stay in memory. What it stored before the setting
 changed goes with the session, at the next open, or when the quota table is filled
-after an unlock, always before a page can read it.
+after an unlock, always before a page can read it. A page that was already open
+when the setting changed goes on writing its IndexedDB and localStorage to the
+encrypted record until it closes.
 
 Data of embedded, nonce and A-B-A frames, other partitions, memory-only and
 stateless contexts stays in memory, as before.
@@ -315,13 +327,13 @@ browser process: the storage service never gets files or keys. The code is
 | 5 | Full disk, site with a database | The profile stays open. New or longer values are refused the way values over the quota are. Values accepted just before are written when there is room, but are lost if the site or the profile is closed first |
 | 6 | Full disk, site without a database | The page sees empty storage and every value is refused. That lasts until its pages are closed, also when there is room again |
 | 7 | A database that cannot be opened for lack of room | Treated like damage: the profile closes with an error, the page gets no answer, and nothing is replaced |
-| 8 | Clearing, for example `Clear-Site-Data` | Removes the values also from the file. On a full disk it can fail, and Chromium's clearing has no way to report that. Deleting the site record always works and reports |
+| 8 | Clearing, for example `Clear-Site-Data` | Removes the values also from the file. On a full disk it can fail, and Chromium's clearing has no way to report that. Deleting the site record can fail too when the disk has no room at all, but its result says so |
 | 9 | Site set to "session only" | Stays in memory. What the record holds from before is deleted when a page of the origin next opens |
 | 10 | Embedded sites, nonce and cross-site-ancestor keys, other partitions, memory and stateless contexts | Never reach a record |
 
 sessionStorage stays in memory in the storage service. It ends with its tab and is
-never restored after a restart. A page that uses localStorage for the first time
-while the profile is already closing can lose that value.
+never restored after a restart. A page may also use localStorage for the first time
+while the profile begins to close: its value is saved.
 
 ### Native first-party working state
 
@@ -381,6 +393,14 @@ described in [site-record decay](site-record-decay.md).
 official Argon2id known-answer vector, wrong-password/locked behavior, encrypted
 metadata/names, private-state persistence, real key clearing, provider reentry
 and cancellation. The inherited file-layer crash/integrity tests still run.
+
+`tools/profile_probe.py --check site-data` compares every kind of site data of seven
+sites after quit, lock, kill, deletion and decay. `--check site-data-whole` lets a page,
+a second tab, a worker and a service worker of each site write all stores at once while
+the profile or a site ends. The server notes each finished write, and the next process
+must find it. This check also covers damage to every file of a store, a full disk,
+session-only and embedded sites, stores that stay in memory, and 300 sites, whose
+unlock and lock times it reports.
 
 `tools/profile_probe.py --check core` is the native API proof on the assigned
 build/test guest. It drives the generated C ABI and a C++ wrapper consumer

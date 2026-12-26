@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include <array>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -11,6 +12,7 @@
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/run_loop.h"
+#include "base/strings/cstring_view.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/thread_pool.h"
@@ -32,10 +34,14 @@
 #include "content/browser/indexed_db/instance/mock_blob_storage_context.h"
 #include "content/browser/indexed_db/instance/sqlite/database_connection.h"
 #include "content/browser/indexed_db/instance/test_blob_consumer.h"
+#include "content/browser/quota/alloy_record_buckets.h"
 #include "mojo/public/cpp/bindings/self_owned_receiver.h"
 #include "sql/database.h"
 #include "sql/test/test_helpers.h"
+#include "sql/statement.h"
+#include "storage/browser/quota/quota_database.h"
 #include "storage/browser/test/fake_blob.h"
+#include "storage/browser/test/mock_special_storage_policy.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace content::indexed_db {
@@ -252,6 +258,23 @@ class AlloyRecordIndexedDbTest : public IndexedDBTestBase {
     if (!record.has_value()) return false;
     EXPECT_TRUE(write->PutIndexDataForRecord(kStore, kIndex, Tag(), *record).ok());
     return Commit(std::move(write));
+  }
+  // The blob of the only record, as a page holds it.
+  mojo::Remote<blink::mojom::Blob> OpenBlob(BackingStore::Database& database) {
+    auto read = Begin(database, Mode::ReadOnly);
+    auto key = read->GetFirstPrimaryKeyForIndexKey(kStore, kIndex, Tag());
+    CHECK(key.has_value());
+    auto found = read->GetRecord(kStore, *key);
+    CHECK(found.has_value() && !found->external_objects.empty());
+    auto value = read->BuildMojoValue(std::move(*found), base::DoNothing());
+    mojo::Remote<blink::mojom::Blob> blob(std::move(value->external_objects[0]->get_blob_or_file()->blob));
+    EXPECT_TRUE(Commit(std::move(read)));
+    return blob;
+  }
+  static std::string ReadBlob(mojo::Remote<blink::mojom::Blob>& blob) {
+    base::test::TestFuture<std::string> content;
+    TestBlobConsumer::ReadWholeBlob(blob, content.GetCallback());
+    return content.Take();
   }
   // The value found through the index, then "|" and the content of its blob.
   std::string Read(BackingStore::Database& database) {
@@ -783,6 +806,103 @@ TEST_F(AlloyRecordIndexedDbTest, LockKeepsTheFreshWritesOfManyDatabases) {
   for (size_t i = 0; i < std::size(sites); ++i)
     for (const char16_t* name : {u"a", u"b", u"c"})
       EXPECT_EQ(std::string(sites[i]) + "|blob", Read(*Open(Store(buckets[i]), name)));
+  EXPECT_TRUE(errors_.empty());
+}
+
+// Every publication of a lock waits for all others, and there is one limit. Only what
+// a page has stored may cost one of its own; what the browser notes down for itself
+// must not add one for each site.
+TEST_F(AlloyRecordIndexedDbTest, ALockPublishesTheSameNumberOfTimesForAnyNumberOfSites) {
+  const auto publications_of_a_lock = [&](int first, int count) {
+    auto policy = base::MakeRefCounted<storage::MockSpecialStoragePolicy>();
+    auto buckets = std::make_unique<storage::QuotaDatabase>(base::FilePath());
+    buckets->SetAlloyBucketRecords(MakeAlloyRecordBuckets(stores_, policy));
+    // Loading removes databases without a listed bucket, so it comes first.
+    EXPECT_TRUE(buckets->GetAllBuckets().has_value());
+    std::vector<mojo::Remote<blink::mojom::IDBFactory>> pages(count);
+    std::vector<std::unique_ptr<BackingStore::Database>> open;
+    std::vector<mojo::Remote<blink::mojom::Blob>> blobs;
+    for (int i = 0; i < count; ++i) {
+      const auto url = "https://site" + base::NumberToString(first + i) + ".test";
+      const auto bucket = Bucket(url.c_str());
+      open.push_back(Create(Store(bucket), u"db", "value", "blob"));
+      blobs.push_back(OpenBlob(*open.back()));
+      EXPECT_EQ("blob", ReadBlob(blobs.back()));
+      pages[i] = std::move(factory_remote_);
+      const auto listed = buckets->UpdateOrCreateBucket(
+          storage::BucketInitParams::ForDefaultBucket(Key(url.c_str())), 0);
+      EXPECT_TRUE(listed.has_value());
+      EXPECT_EQ(storage::QuotaError::kNone,
+                buckets->SetBucketLastAccessTime(listed->id, base::Time::Now() + base::Hours(1)));
+    }
+    bucket_ = nullptr;
+    task_environment_.RunUntilIdle();
+    std::atomic<int> publications = 0;
+    files_->SetFaultForTesting([&](sr::PublishFence fence, const base::FilePath&) {
+      if (fence == sr::PublishFence::kRootRenamed) ++publications;
+      return sr::FileStatus::kOk;
+    });
+    blobs.clear();
+    open.clear();
+    pages.clear();
+    task_environment_.RunUntilIdle();
+    context_.reset();
+    buckets.reset();
+    EXPECT_TRUE(CloseAll());
+    files_->SetFaultForTesting({});
+    EXPECT_EQ(sr::FileStatus::kOk, files_->Lock());
+    Reopen(Path());
+    for (int i = 0; i < count; ++i) {
+      const auto url = "https://site" + base::NumberToString(first + i) + ".test";
+      EXPECT_EQ("value|blob", Read(*Open(Store(Bucket(url.c_str())), u"db")));
+    }
+    return publications.load();
+  };
+  EXPECT_EQ(publications_of_a_lock(0, 1), publications_of_a_lock(1, 6));
+  EXPECT_TRUE(errors_.empty());
+}
+
+// The page may still read a blob whose record another page has deleted.
+TEST_F(AlloyRecordIndexedDbTest, AnOpenBlobOutlivesItsRecordAndNothingElse) {
+  const auto bucket = Bucket("https://alpha.test");
+  const std::string content(300000, 'b');
+  auto database = Create(Store(bucket), u"db", "value", content);
+  ASSERT_TRUE(database);
+  auto blob = OpenBlob(*database);
+  // A transaction that is rolled back changes nothing about that.
+  {
+    auto undone = Begin(*database, Mode::ReadWrite);
+    ASSERT_TRUE(undone->ClearObjectStore(kStore).ok());
+    undone->Rollback();
+  }
+  auto clear = Begin(*database, Mode::ReadWrite);
+  ASSERT_TRUE(clear->ClearObjectStore(kStore).ok());
+  ASSERT_TRUE(Commit(std::move(clear)));
+  EXPECT_EQ(content, ReadBlob(blob));
+  const auto rows = [&](base::cstring_view sql) {
+    base::test::TestFuture<sr::FileStatus, scoped_refptr<sr::RecordShard>> opened;
+    const GURL url("https://alpha.test");
+    stores_->Open(url, url::Origin::Create(url), kPurpose, sr::RecordStores::Admission::kExisting,
+                  base::DoNothing(), opened.GetCallback());
+    auto [status, shard] = opened.Take();
+    EXPECT_EQ(sr::FileStatus::kOk, status);
+    sql::Database raw(shard->Options(sql::DatabaseOptions().set_wal_mode(true)), sql::test::kTestTag);
+    EXPECT_TRUE(raw.Open(base::FilePath(base::NumberToString(bucket.id.value()))
+                             .Append(DatabaseNameToFileName(u"db"))));
+    sql::Statement count(raw.GetUniqueStatement(sql));
+    EXPECT_TRUE(count.Step());
+    return count.ColumnInt(0);
+  };
+  // Its content goes with the next write, once nobody reads it any more.
+  blob.reset();
+  task_environment_.RunUntilIdle();
+  EXPECT_TRUE(Put(*database, 2, "next", ""));
+  database.reset();
+  factory_remote_.reset();
+  CloseIdle();
+  EXPECT_EQ(1, rows("SELECT count(*) FROM records"));
+  EXPECT_EQ(0, rows("SELECT count(*) FROM blobs"));
+  EXPECT_EQ(0, rows("SELECT count(*) FROM blob_references"));
   EXPECT_TRUE(errors_.empty());
 }
 

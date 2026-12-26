@@ -80,6 +80,20 @@ TEST_F(CommitBarrierTest, WhoLeavesCannotComeBackBeforeThoseWhoWait) {
   EXPECT_EQ("ab", order_);
 }
 
+TEST_F(CommitBarrierTest, OthersGetInBetweenTwoUrgentCallsOfOneThread) {
+  std::unique_lock lock(barrier_.urgent());
+  for (char name : std::string("abc")) {
+    Queue(name, false);
+    lock.unlock();
+    lock.lock();
+    EXPECT_EQ(name, order_.back());
+    order_ += '!';
+  }
+  lock.unlock();
+  Join();
+  EXPECT_EQ("a!b!c!", order_);
+}
+
 TEST_F(CommitBarrierTest, CompletedCountsOnlyThoseWhoLeft) {
   EXPECT_EQ(0u, barrier_.completed());
   std::unique_lock lock(barrier_);

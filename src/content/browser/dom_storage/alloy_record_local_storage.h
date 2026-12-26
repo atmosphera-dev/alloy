@@ -84,15 +84,17 @@ class CONTENT_EXPORT AlloyRecordLocalStorage
   ~AlloyRecordLocalStorage();
 
   void BindOnSequence(const blink::StorageKey& key,
-                      mojo::PendingReceiver<blink::mojom::StorageArea> receiver);
+                      mojo::PendingReceiver<blink::mojom::StorageArea> receiver,
+                      std::unique_ptr<alloy::site_records::RecordSource> source);
   void GetUsageOnSequence(UsageCallback done);
   void DeleteOnSequence(const blink::StorageKey& key, DeletedCallback done);
   void EndOnSequence();
   void Remove(Area* area);
   // kOk when there is a database to open.
   alloy::site_records::FileStatus FindDatabase();
-  // Runs `action` now or once the database is open.
-  void Use(Action action);
+  // Runs `action` now or once the database is open. While the profile closes, it
+  // opens only for a page that was there before, named by its live `source`.
+  void Use(Action action, const alloy::site_records::RecordSource* source = nullptr);
   // An operation that keeps the database open until the returned closure is gone.
   base::ScopedClosureRunner StartOperation();
   void OnOpened(alloy::site_records::FileStatus status,

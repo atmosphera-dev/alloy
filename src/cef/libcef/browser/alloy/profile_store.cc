@@ -917,6 +917,8 @@ class AlloyProfileImpl final : public AlloyProfile {
                   runtime->AutomaticLock(sr::ProfileLockReason::kExplicit);
               }, std::weak_ptr<ProfileRuntime>(runtime), runtime->services_admitted));
       profile_->BindNativeDecay(files, runtime->settings->DecayHandler());
+      // Once for each unlock, and never before CefInitialize is through.
+      profile_->StartCleanup(files);
     }
     runtime->has_settings = true;
     if (original) *original = files;

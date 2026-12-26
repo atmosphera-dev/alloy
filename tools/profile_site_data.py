@@ -201,7 +201,10 @@ async function endNetworkProcess(){
   const before=await networkProcesses();if(before.length!==1)throw Error('one network process, not '+before.length);
   process.kill(before[0],'SIGKILL');
   await until(async()=>(await networkProcesses()).some(pid=>pid!==before[0]),'new network process')}
-for(const [step,argument,label] of steps){
+// Steps of profile_site_data_whole.py.
+const EXTRA_STEPS={/*EXTRA_STEPS*/};
+for(const [step,argument,label,wanted] of steps){
+  if(EXTRA_STEPS[step]){const found=await EXTRA_STEPS[step](argument,label,wanted);if(label)output[label]=found;continue}
   // Shown with the error when a step does not finish.
   console.error('STEP '+step+' '+(label??argument??''));
   if(step==='open')await open(argument,label?[urls[0]]:urls);
@@ -349,7 +352,7 @@ def summarize(results):
             for (row, case, kind), (passed, total) in table.items()]
 
 
-def fixture(evidence):
+def fixture(evidence, handler=SiteHandler):
     """Loopback http and https origins that keep their ports through every restart."""
     cert, key = evidence/'site-data-cert.pem', evidence/'site-data-key.pem'
     with (evidence/'site-data-cert.log').open('x') as log:
@@ -359,7 +362,7 @@ def fixture(evidence):
     public = subprocess.check_output(['openssl', 'x509', '-in', str(cert), '-pubkey', '-noout'], timeout=10)
     spki = subprocess.run(['openssl', 'pkey', '-pubin', '-outform', 'DER'], input=public,
                           capture_output=True, check=True, timeout=10).stdout
-    servers = [http.server.ThreadingHTTPServer(('127.0.0.1', 0), SiteHandler) for _ in range(2)]
+    servers = [http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler) for _ in range(2)]
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(cert, key)
     servers[1].socket = tls.wrap_socket(servers[1].socket, server_side=True)
@@ -370,7 +373,8 @@ def fixture(evidence):
     return servers, urls, base64.b64encode(hashlib.sha256(spki).digest()).decode('ascii')
 
 
-def run_phase(out, evidence, name, phase, profile, urls, trusted_key, steps, other=None, kill=False):
+def run_phase(out, evidence, name, phase, profile, urls, trusted_key, steps, other=None, kill=False, extra_steps='',
+              hosts=()):
     """One cold browser process; returns what the driver read."""
     root = evidence/('data-'+name)
     root.mkdir()
@@ -384,7 +388,7 @@ def run_phase(out, evidence, name, phase, profile, urls, trusted_key, steps, oth
     argv = ['xvfb-run', '-a', '-s', '-screen 0 1280x720x24', str(out/'alloy_encrypted_context_consumer'),
         '--alloy-no-disk', '--off-screen-rendering-enabled', '--ozone-platform=x11', '--disable-gpu',
         '--ignore-certificate-errors-spki-list='+trusted_key, '--remote-debugging-port='+str(port),
-        '--host-resolver-rules='+', '.join(f'MAP {host} 127.0.0.1' for host in (*HOSTS[:5], EMBEDDED))]
+        '--host-resolver-rules='+', '.join(f'MAP {host} 127.0.0.1' for host in (*HOSTS[:5], EMBEDDED, *hosts))]
     env = dict(os.environ, TMPDIR=str(temp_path(W)), HOME=str(owned['home']), XDG_CACHE_HOME=str(xdg_cache),
         XDG_CONFIG_HOME=str(owned['config']), XDG_DATA_HOME=str(owned['data']),
         XDG_RUNTIME_DIR=str(owned['runtime']), ALLOY_ENCRYPTED_PHASE=phase, ALLOY_ENCRYPTED_PATH=str(profile),
@@ -408,7 +412,8 @@ def run_phase(out, evidence, name, phase, profile, urls, trusted_key, steps, oth
                         pass
                     assert time.monotonic() < deadline, 'DevTools readiness: '+name
                     time.sleep(.05)
-                driver = subprocess.run(['node', '--input-type=module', '-e', DRIVE, str(port),
+                driver = subprocess.run(['node', '--input-type=module', '-e',
+                    DRIVE.replace('/*EXTRA_STEPS*/', extra_steps), str(port),
                     str(root/'stdio.log'), json.dumps(dict(urls=urls, steps=steps))],
                     capture_output=True, text=True, timeout=600)
                 (root/'driver.stdout').write_text(driver.stdout)

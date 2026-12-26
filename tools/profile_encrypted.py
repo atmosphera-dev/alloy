@@ -85,11 +85,10 @@ if(phase==='live'){
   await value(a,`(async()=>{const registration=await navigator.serviceWorker.register('/service.js');
     await navigator.serviceWorker.ready;return new Promise(resolve=>{const channel=new MessageChannel();
     channel.port1.onmessage=resolve;registration.active.postMessage('ready',[channel.port2])})})()`);
-  const before=await(await fetch('http://127.0.0.1:'+port+'/json/list')).json();
   // CEF's dedicated targets can omit their URL even after the worker has
   // executed. Their browser-owned parentId is canonical creation ownership;
   // nested workers point to their creator worker rather than a page target.
-  const ancestry=new Map(before.map(t=>[t.id,t]));
+  let before=[],ownedBefore=[],ancestry=new Map();
   function ownsTarget(target,seen=new Set()){
     if(seen.has(target.id))throw Error('cyclic native target ancestry');
     seen.add(target.id);
@@ -100,9 +99,20 @@ if(phase==='live'){
     const parent=ancestry.get(target.parentId);
     return !!parent&&ownsTarget(parent,seen);
   }
-  const ownedBefore=before.filter(t=>ownsTarget(t));
-  const dedicated=ownedBefore.filter(t=>t.type==='worker');
-  check(dedicated.length===2&&dedicated.some(t=>dedicated.some(parent=>parent.id===t.parentId)),
+  function dedicatedReady(){
+    const dedicated=ownedBefore.filter(t=>t.type==='worker');
+    return dedicated.length===2&&dedicated.some(t=>dedicated.some(parent=>parent.id===t.parentId));
+  }
+  // The worker of the noise step is terminated, but can still be listed for a
+  // moment. One that stays, or an owned one that is missing, fails below.
+  for(let attempt=0;attempt<100;++attempt){
+    before=await(await fetch('http://127.0.0.1:'+port+'/json/list')).json();
+    ancestry=new Map(before.map(t=>[t.id,t]));
+    ownedBefore=before.filter(t=>ownsTarget(t));
+    if(dedicatedReady())break;
+    await new Promise(resolve=>setTimeout(resolve,100));
+  }
+  check(dedicatedReady(),
     'actual dedicated/nested alpha ownership missing '+JSON.stringify(before));
   check(ownedBefore.some(t=>t.type==='shared_worker')&&ownedBefore.some(t=>t.type==='service_worker'),
     'actual alpha shared/service worker missing '+JSON.stringify(before));
@@ -326,9 +336,11 @@ def main():
     """Run isolated SDK/store phases and retain deletion, decay and lock boundary receipts."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--check', choices=['encrypted', 'delete', 'keyring', 'site-data'], required=True)
+    parser.add_argument('--check', choices=['encrypted', 'delete', 'keyring', 'site-data', 'site-data-whole'],
+                        required=True)
     parser.add_argument('--sdk-case', choices=['guest'])
     parser.add_argument('--phase', choices=['write', 'live', 'all-live'], help='Focused browser phase and its required setup')
+    parser.add_argument('--group', action='append', help='Only these groups of site-data-whole')
     parser.add_argument('--inside', action='store_true')
     args = parser.parse_args()
     assert os.environ['TMPDIR'] == str(temp_path(W))
@@ -344,6 +356,8 @@ def main():
             command += ['--sdk-case', args.sdk_case]
         if args.phase:
             command += ['--phase', args.phase]
+        for group in args.group or ():
+            command += ['--group', group]
         return subprocess.run(['timeout', '--kill-after=30', '4500', *command], timeout=4540).returncode
     assert os.geteuid() == 1000
     interfaces = json.loads(subprocess.check_output(['ip', '-j', 'addr'], timeout=10))
@@ -374,6 +388,13 @@ def main():
         if args.check == 'site-data':
             check_site_data(out, evidence)
             save(evidence/'result.json', dict(pass_=True, config=out.name, site_data=True))
+            return 0
+        if args.check == 'site-data-whole':
+            from profile_site_data_whole import run
+            failed = run(out, evidence, profile_hashes, args.group)
+            assert not failed, f'{len(failed)} checks of whole sites failed, see site-data-whole-results.json'
+            save(evidence/'result.json', dict(pass_=True, config=out.name, site_data_whole=args.group or 'all'))
+            print('PASS encrypted-site-data-whole', flush=True)
             return 0
         if args.check == 'encrypted' and not args.phase:
             sdk_cases(out, evidence)

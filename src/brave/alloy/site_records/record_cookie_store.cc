@@ -608,7 +608,7 @@ RecordCookieStore::~RecordCookieStore() = default;
 
 mojo::PendingRemote<network::mojom::AlloyCookieStore> RecordCookieStore::Bind() {
   mojo::PendingRemote<network::mojom::AlloyCookieStore> remote;
-  auto source = stores_->AddSource();
+  auto source = stores_->AddSource(StorePurpose::kCookies);
   if (source)
     jar_.AsyncCall(&Jar::Serve).WithArgs(std::move(source), remote.InitWithNewPipeAndPassReceiver());
   return remote;

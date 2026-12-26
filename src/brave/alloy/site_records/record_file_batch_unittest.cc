@@ -447,6 +447,72 @@ TEST_F(RecordFileThreadsTest, AFailedPublicationFailsEveryoneWhoWaits) {
   EXPECT_FALSE(fs_->unlocked());
 }
 
+// Every call that SQLite makes on a cookie database, while another store waits.
+TEST_F(RecordFileThreadsTest, CallsOfCookieDatabasesGoAheadOfOtherStores) {
+  WriteAll('a');
+  ASSERT_EQ(FileStatus::kOk, fs_->Sync());
+  RecordInfo record;
+  Resolve(Site(3), false, &record);
+  const auto other_store = fs_->Capability(record.id, kPurpose);
+  int made_count = 0;
+  for (const auto purpose : {StorePurpose::kCookies, kPurpose}) {
+    const auto capability = fs_->Capability(record.id, purpose);
+    std::shared_ptr<RecordFile> file;
+    ASSERT_EQ(FileStatus::kOk, fs_->OpenFile(capability, purpose, "calls", RecordOpen::kCreate, &file));
+    std::vector<uint8_t> bytes(100, 'c');
+    RecordFileInfo info;
+    RecordFileLock held;
+    bool reserved = false;
+    size_t read = 0;
+    std::shared_ptr<RecordFile> again;
+    const std::vector<std::function<FileStatus()>> calls = {
+        [&] { return file->Write(0, bytes); },
+        [&] { return file->Read(0, bytes, &read); },
+        [&] { return file->SetLength(50); },
+        [&] { return file->GetInfo(&info); },
+        [&] { return file->Lock(RecordFileLock::kShared); },
+        [&] { return file->GetLock(&held); },
+        [&] { return file->HasReservedLock(&reserved); },
+        [&] { return file->Unlock(RecordFileLock::kNone); },
+        [&] { return fs_->Stat(capability, purpose, "calls", &info); },
+        [&] { return fs_->OpenFile(capability, purpose, "calls", RecordOpen::kOpen, &again); },
+        [&] { return again->Close(); },
+        [&] { return fs_->Remove(capability, purpose, "calls"); }};
+    for (size_t i = 0; i < calls.size(); ++i) {
+      SCOPED_TRACE(i);
+      std::thread other, caller;
+      FileStatus called = FileStatus::kInvalid, made = FileStatus::kInvalid;
+      std::optional<uint64_t> passed;
+      const auto self = std::this_thread::get_id();
+      fs_->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
+        const auto join_line = [&](size_t waiting) {
+          while (fs_->WaitingForTesting() < waiting) std::this_thread::yield();
+        };
+        const auto id = std::this_thread::get_id();
+        if (id == self && !other.joinable()) {
+          other = std::thread([&] {
+            made = fs_->CreateDirectory(other_store, kPurpose, "other" + std::to_string(++made_count));
+          });
+          join_line(1);
+          caller = std::thread([&] { called = calls[i](); });
+          join_line(2);
+        } else if (id == other.get_id() && !passed) {
+          passed = fs_->OvertakenForTesting();
+        }
+        return FileStatus::kOk;
+      });
+      Write(files_[1], 0, Pages(1, 'h'));
+      EXPECT_EQ(FileStatus::kOk, files_[1]->Sync());
+      other.join();
+      caller.join();
+      fs_->SetFaultForTesting({});
+      EXPECT_EQ(FileStatus::kOk, made);
+      EXPECT_EQ(FileStatus::kOk, called);
+      EXPECT_EQ(purpose == StorePurpose::kCookies ? 1u : 0u, passed);
+    }
+  }
+}
+
 TEST_F(RecordFileThreadsTest, DeletionAndLockGoAheadOfBusyStores) {
   constexpr int kThreads = 12;
   WriteAll('a');

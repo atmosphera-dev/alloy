@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "base/functional/function_ref.h"
 #include "base/time/time.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
 
@@ -15,7 +16,8 @@ namespace storage {
 
 // Where an in-memory quota table keeps the buckets that must outlive it. The
 // table stays the native one; this holds a copy of some of its rows. Called only
-// on the quota database sequence, which may block.
+// on the quota database sequence, which may block. Two tables of one profile can
+// overlap while the older context closes, so the record decides what exists.
 class AlloyBucketRecords {
  public:
   struct Row {
@@ -47,11 +49,18 @@ class AlloyBucketRecords {
   // refuse to open, because an empty one would look like deleted data.
   virtual bool Load(std::vector<Row>* rows) = 0;
   // These return only after the change is durable. Create is the only one that may
-  // make a new site record. Update skips rows that are no longer kept, so it never
+  // make a new site record. A bucket of the same key and name that is there already
+  // stays, and `row` becomes that one: both tables must name the same files. Update
+  // changes the row as the record has it now, and UpdateTimes only the times and use
+  // counts, never backwards: the rest of a table can be out of date. Both skip rows that are no longer kept, so it never
   // brings a deleted bucket back. Remove also succeeds when the site is gone.
-  virtual bool Create(const Row& row) = 0;
-  virtual bool Update(const std::vector<Row>& rows) = 0;
+  virtual bool Create(Row* row) = 0;
+  virtual bool Update(const blink::StorageKey& key, int64_t id,
+                      base::FunctionRef<void(Row&)> change) = 0;
+  virtual bool UpdateTimes(const std::vector<Row>& rows) = 0;
   virtual bool Remove(const blink::StorageKey& key, int64_t id) = 0;
+  // Whether any table of this process has removed the bucket since it was listed.
+  virtual bool WasRemoved(int64_t id) const = 0;
 };
 
 }  // namespace storage

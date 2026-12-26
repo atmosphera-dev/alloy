@@ -101,20 +101,17 @@
      CHECK(bucket_result.has_value());
    }
  
-@@ -279,7 +290,11 @@
+@@ -279,7 +290,8 @@
    statement.BindString(0, storage_key.Serialize());
    statement.BindString(1, bucket_name);
  
 -  return BucketInfoFromSqlStatement(statement);
 +  auto bucket = BucketInfoFromSqlStatement(statement);
-+  if (bucket.has_value() && !SyncAlloyRow(*bucket)) {
-+    return base::unexpected(QuotaError::kUnknownError);
-+  }
-+  return bucket;
++  return bucket.has_value() ? SyncAlloyRow(*bucket) : bucket;
  }
  
  QuotaErrorOr<BucketInfo> QuotaDatabase::UpdateBucketExpiration(
-@@ -289,6 +304,11 @@
+@@ -289,6 +301,11 @@
    QuotaError open_error = EnsureOpened();
    if (open_error != QuotaError::kNone) {
      return base::unexpected(open_error);
@@ -126,7 +123,7 @@
    }
  
    static constexpr char kSql[] =
-@@ -313,6 +333,11 @@
+@@ -313,6 +330,11 @@
    QuotaError open_error = EnsureOpened();
    if (open_error != QuotaError::kNone) {
      return base::unexpected(open_error);
@@ -138,7 +135,7 @@
    }
  
    static constexpr char kSql[] =
-@@ -455,6 +480,12 @@
+@@ -455,6 +477,12 @@
    if (!statement_set.Run()) {
      return QuotaError::kDatabaseError;
    }
@@ -151,7 +148,7 @@
  
    ScheduleCommit();
    return QuotaError::kNone;
-@@ -482,6 +513,9 @@
+@@ -482,6 +510,9 @@
    if (!statement.Run()) {
      return QuotaError::kDatabaseError;
    }
@@ -161,7 +158,7 @@
  
    ScheduleCommit();
    return QuotaError::kNone;
-@@ -505,6 +539,9 @@
+@@ -505,6 +536,9 @@
    if (!statement.Run()) {
      return QuotaError::kDatabaseError;
    }
@@ -171,7 +168,7 @@
  
    ScheduleCommit();
    return QuotaError::kNone;
-@@ -519,6 +556,14 @@
+@@ -519,6 +553,14 @@
    }
  
    for (const auto& storage_key : storage_keys) {
@@ -186,7 +183,7 @@
      static constexpr char kSql[] =
          "INSERT OR IGNORE INTO buckets" BUCKETS_FIELDS_INSERTER;
      sql::Statement statement(db_->GetCachedStatement(SQL_FROM_HERE, kSql));
-@@ -585,6 +630,13 @@
+@@ -585,6 +627,13 @@
    if (storage_directory_ && !storage_directory_->DoomBucket(bucket)) {
      storage_directory_->ClearDoomedBuckets();
      return base::unexpected(QuotaError::kFileOperationError);
@@ -200,7 +197,7 @@
    }
  
    static constexpr char kSql[] =
-@@ -925,6 +977,7 @@
+@@ -925,6 +974,7 @@
    if (timer_.IsRunning()) {
      timer_.Stop();
    }
@@ -208,7 +205,7 @@
  
    if (transaction_) {
      transaction_->Commit();
-@@ -994,8 +1047,188 @@
+@@ -994,8 +1044,214 @@
      meta_table_.reset();
      return QuotaError::kDatabaseError;
    }
@@ -250,13 +247,21 @@
 +  return true;
 +}
 +
-+bool QuotaDatabase::SyncAlloyRow(const BucketInfo& bucket) {
++QuotaErrorOr<BucketInfo> QuotaDatabase::SyncAlloyRow(const BucketInfo& bucket) {
 +  if (!HasAlloyRecord(bucket.storage_key)) {
-+    return true;
++    return bucket;
++  }
++  const bool kept = alloy_kept_.contains(bucket.id);
++  if (kept && alloy_records_->WasRemoved(bucket.id.value())) {
++    if (!EraseAlloyRow(bucket.id)) {
++      return base::unexpected(QuotaError::kDatabaseError);
++    }
++    alloy_kept_.erase(bucket.id);
++    return base::unexpected(QuotaError::kNotFound);
 +  }
 +  const bool keeps = alloy_records_->Keeps(bucket.storage_key);
-+  if (keeps == alloy_kept_.contains(bucket.id)) {
-+    return true;
++  if (keeps == kept) {
++    return bucket;
 +  }
 +  if (!keeps) {
 +    // A refusal means that the record is locked or gone. The next load removes
@@ -264,14 +269,31 @@
 +    if (alloy_records_->Remove(bucket.storage_key, bucket.id.value())) {
 +      alloy_kept_.erase(bucket.id);
 +    }
-+    return true;
++    return bucket;
 +  }
-+  const auto row = GetAlloyRow(bucket.id);
-+  if (!row.has_value() || !alloy_records_->Create(*row)) {
-+    return false;
++  auto row = GetAlloyRow(bucket.id);
++  if (!row.has_value() || !alloy_records_->Create(&*row)) {
++    return base::unexpected(QuotaError::kUnknownError);
 +  }
-+  alloy_kept_.insert(bucket.id);
-+  return true;
++  return KeepAlloyRow(bucket.id, *row);
++}
++
++QuotaErrorOr<BucketInfo> QuotaDatabase::KeepAlloyRow(
++    BucketId bucket_id,
++    const AlloyBucketRecords::Row& row) {
++  if (row.id != bucket_id.value() &&
++      (!EraseAlloyRow(bucket_id) || !InsertAlloyRow(row))) {
++    return base::unexpected(QuotaError::kDatabaseError);
++  }
++  alloy_kept_.insert(BucketId(row.id));
++  return GetBucketById(BucketId(row.id));
++}
++
++bool QuotaDatabase::EraseAlloyRow(BucketId bucket_id) {
++  sql::Statement statement(db_->GetCachedStatement(
++      SQL_FROM_HERE, "DELETE FROM buckets WHERE id = ?"));
++  statement.BindInt64(0, bucket_id.value());
++  return statement.Run();
 +}
 +
 +bool QuotaDatabase::InsertAlloyRow(const AlloyBucketRecords::Row& row) {
@@ -341,18 +363,19 @@
 +  if (!InsertAlloyRow(row)) {
 +    return base::unexpected(QuotaError::kDatabaseError);
 +  }
-+  const bool keeps = alloy_records_->Keeps(params.storage_key);
-+  if (keeps && !alloy_records_->Create(row)) {
-+    sql::Statement remove(db_->GetCachedStatement(
-+        SQL_FROM_HERE, "DELETE FROM buckets WHERE id = ?"));
-+    remove.BindInt64(0, row.id);
-+    remove.Run();
++  const BucketId made(row.id);
++  if (!alloy_records_->Keeps(params.storage_key)) {
++    return GetBucketById(made);
++  }
++  if (!alloy_records_->Create(&row)) {
++    EraseAlloyRow(made);
 +    return base::unexpected(QuotaError::kUnknownError);
 +  }
-+  if (keeps) {
-+    alloy_kept_.insert(BucketId(row.id));
-+  }
-+  return GetBucketById(BucketId(row.id));
++  auto bucket = KeepAlloyRow(made, row);
++  // A bucket that was there before still has to take what `params` change.
++  return bucket.has_value() && bucket->id != made
++             ? UpdateOrCreateBucket(params, 0)
++             : bucket;
 +}
 +
 +QuotaError QuotaDatabase::UpdateAlloyRow(
@@ -361,13 +384,13 @@
 +  if (!alloy_kept_.contains(bucket_id)) {
 +    return QuotaError::kNone;
 +  }
-+  auto row = GetAlloyRow(bucket_id);
++  const auto row = GetAlloyRow(bucket_id);
 +  if (!row.has_value()) {
 +    return row.error().quota_error;
 +  }
-+  change(*row);
-+  return alloy_records_->Update({*row}) ? QuotaError::kNone
-+                                        : QuotaError::kUnknownError;
++  return alloy_records_->Update(row->storage_key, row->id, change)
++             ? QuotaError::kNone
++             : QuotaError::kUnknownError;
 +}
 +
 +void QuotaDatabase::CommitAlloyRows() {
@@ -392,12 +415,12 @@
 +  // Times only order evictions. A refusal after a lock or a deletion is expected,
 +  // and a fault has been reported by the records.
 +  if (!rows.empty()) {
-+    std::ignore = alloy_records_->Update(rows);
++    std::ignore = alloy_records_->UpdateTimes(rows);
 +  }
  }
  
  void QuotaDatabase::OnSqliteError(int sqlite_error_code,
-@@ -1216,6 +1449,9 @@
+@@ -1216,6 +1472,9 @@
      base::UmaHistogramCounts100000("Storage.Buckets.BucketCount",
                                     current_bucket_count + 1);
    }
@@ -436,7 +459,7 @@
  
    // The given callback will be invoked whenever the database encounters an
    // error.
-@@ -260,7 +266,33 @@
+@@ -260,7 +266,39 @@
    QuotaErrorOr<BucketInfo> CreateBucketInternal(const BucketInitParams& params,
                                                  int max_bucket_count = 0);
  
@@ -447,8 +470,14 @@
 +  bool LoadAlloyRows();
 +  bool HasAlloyRecord(const blink::StorageKey& storage_key) const;
 +  // Follows a changed session-only setting: the row goes from the record, or into
-+  // it. False when a bucket that must be kept could not be written.
-+  bool SyncAlloyRow(const BucketInfo& bucket);
++  // it. Returns the bucket as it is then, an error when it must be kept but could
++  // not be written, and kNotFound when another table has removed it.
++  QuotaErrorOr<BucketInfo> SyncAlloyRow(const BucketInfo& bucket);
++  // `row` is what the record now holds for `bucket_id`. It has another id when
++  // another table made the bucket first; this table then takes that one.
++  QuotaErrorOr<BucketInfo> KeepAlloyRow(BucketId bucket_id,
++                                        const AlloyBucketRecords::Row& row);
++  bool EraseAlloyRow(BucketId bucket_id);
 +  QuotaErrorOr<AlloyBucketRecords::Row> GetAlloyRow(BucketId bucket_id);
 +  // Unlike the native insert, this one has to choose the id.
 +  bool InsertAlloyRow(const AlloyBucketRecords::Row& row);

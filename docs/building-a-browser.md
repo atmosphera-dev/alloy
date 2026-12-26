@@ -263,7 +263,7 @@ owner; passing `nullptr` during CEF browser creation uses the global context.
 |---|---|---|
 | A | Parallel encrypted in-process contexts | One profile directory per account, shared browser host and OS UID |
 | B | Parallel protected guest sessions | One memory-only or stateless context and separate browser process group per account, with achieved Landlock write confinement |
-| C | Hybrid regular OSR and guests | Encrypted accounts stay signed in; untrusted external links open in disposable, separately confined tabs |
+| C | Hybrid regular OSR and guests | Encrypted accounts keep their settings ([sign-ins not yet](profile-modes.md)); untrusted external links open in disposable, separately confined tabs |
 
 ### A. Parallel encrypted contexts
 

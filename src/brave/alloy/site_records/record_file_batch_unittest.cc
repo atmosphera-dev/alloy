@@ -5,6 +5,7 @@
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "base/files/file_enumerator.h"
@@ -474,6 +475,30 @@ class RecordFileLeftoverTest : public RecordFileBatchTest {
     }
   }
 
+  // Runs Lock() from another thread once |fence| is reached, and lets the
+  // operation that is there go on only when that lock waits for it.
+  void LockAt(PublishFence fence) {
+    fs_->SetFaultForTesting([this, fence](PublishFence now, const base::FilePath&) {
+      if (now == fence && !locker_.joinable()) {
+        locker_ = std::thread([this] { lock_status_ = fs_->Lock(); });
+        while (!fs_->LockRequestedForTesting()) {
+          std::this_thread::yield();
+        }
+      }
+      return FileStatus::kOk;
+    });
+  }
+  FileStatus LockResult() {
+    EXPECT_TRUE(locker_.joinable());
+    if (locker_.joinable()) {
+      locker_.join();
+    }
+    return lock_status_;
+  }
+
+  std::thread locker_;
+  FileStatus lock_status_ = FileStatus::kInvalid;
+
   void Leave(const base::FilePath& directory, char fill) {
     ObjectId id;
     ASSERT_EQ(FileStatus::kOk, RandomId(&id));
@@ -710,12 +735,12 @@ TEST_F(RecordFileLeftoverTest, LeftoversGoAtTheFirstStoreOpenOrInTheBackground) 
   EXPECT_EQ(2u, extra(directories[0]));
   // The records nobody opens: one per call, until none is left.
   size_t calls = 0;
-  bool more = true;
-  while (more && calls < 10) {
+  LeftoverRound round;
+  while (round.more && calls < 10) {
     ++calls;
-    ASSERT_EQ(FileStatus::kOk, fs_->CollectLeftovers(&more));
+    ASSERT_EQ(FileStatus::kOk, fs_->CollectLeftovers(&round));
   }
-  EXPECT_FALSE(more);
+  EXPECT_FALSE(round.more);
   EXPECT_LE(calls, 4u);  // Two sites, the private tree and nothing twice.
   EXPECT_EQ(clean, Files(path_));
   EXPECT_EQ(text, Read(settings, 100));
@@ -749,9 +774,9 @@ TEST_F(RecordFileLeftoverTest, CleanupKeepsWhatIsStagedReplacedOrDetached) {
   Write(store, kPage, Pages(3, 't'));
   Write(gone, 0, Pages(1, 'h'));
   const auto crashed = temp_.GetPath().AppendASCII("crashed");
-  bool more = true;
-  while (more) {
-    ASSERT_EQ(FileStatus::kOk, fs_->CollectLeftovers(&more));
+  LeftoverRound round;
+  while (round.more) {
+    ASSERT_EQ(FileStatus::kOk, fs_->CollectLeftovers(&round));
   }
   CopyProfileTo(crashed);
   EXPECT_EQ(Pages(1, 's') + Pages(3, 't') + Pages(1, 's'), Read(store, 6 * kPage));
@@ -774,6 +799,111 @@ TEST_F(RecordFileLeftoverTest, CleanupKeepsWhatIsStagedReplacedOrDetached) {
   EXPECT_EQ(Pages(5, 's'), Read(store, 6 * kPage));
   EXPECT_EQ(Pages(6, 'a'), Read(Open("database", RecordOpen::kOpen), 7 * kPage));
   EXPECT_EQ(Pages(2, 'd'), Read(Open("detached", RecordOpen::kOpen), 3 * kPage));
+}
+
+TEST_F(RecordFileLeftoverTest, LockStopsTheCleanupBeforeItRemovesAnything) {
+  auto file = Open("database", RecordOpen::kCreate);
+  Write(file, 0, Pages(2, 'a'));
+  file.reset();
+  Lock();
+  const auto clean = Files(RecordPath());
+  for (char fill : {'v', 'w', 'x', 'y', 'z'}) {
+    Leave(RecordPath(), fill);
+  }
+  Unlock();
+  LockAt(PublishFence::kRecordWalked);
+  std::shared_ptr<RecordFile> refused;
+  EXPECT_EQ(FileStatus::kCancelled,
+            fs_->OpenFile(cap_, kPurpose, "database", RecordOpen::kOpen, &refused));
+  EXPECT_EQ(FileStatus::kOk, LockResult());
+  EXPECT_TRUE(fs_->KeysClearedForTesting());
+  EXPECT_EQ(clean.size() + 5, Files(RecordPath()).size());
+  fs_.reset();
+  Unlock();
+  EXPECT_EQ(Pages(2, 'a'), Read(Open("database", RecordOpen::kOpen), 3 * kPage));
+  EXPECT_EQ(clean, Files(RecordPath()));
+}
+
+TEST_F(RecordFileLeftoverTest, LockStopsTheWalkOverDetachedFiles) {
+  Lock();
+  Unlock();
+  const auto cap = fs_->Capability(record_.id, StorePurpose::kSiteSettings);
+  std::vector<base::FilePath> written;
+  fs_->SetFaultForTesting([&](PublishFence fence, const base::FilePath& path) {
+    if (fence == PublishFence::kObjectWritten && path.DirName() == RecordPath()) {
+      written.push_back(path);
+    }
+    return FileStatus::kOk;
+  });
+  std::shared_ptr<RecordFile> detached;
+  ASSERT_EQ(FileStatus::kOk, fs_->OpenFile(cap, StorePurpose::kSiteSettings,
+      "detached", RecordOpen::kCreate, &detached));
+  written.clear();
+  Write(detached, 0, Pages(1, 'd'));
+  ASSERT_EQ(FileStatus::kOk, detached->Sync());
+  fs_->SetFaultForTesting({});
+  ASSERT_EQ(FileStatus::kOk, fs_->Remove(cap, StorePurpose::kSiteSettings, "detached"));
+  // Children come first: the data page, then its map page. Reading that one
+  // now would be an integrity error, so the walk shows whether it went on.
+  ASSERT_GE(written.size(), 2u);
+  ASSERT_TRUE(base::WriteFile(written[1], "damaged"));
+  LockAt(PublishFence::kRecordWalked);
+  std::shared_ptr<RecordFile> refused;
+  EXPECT_EQ(FileStatus::kCancelled,
+            fs_->OpenFile(cap_, kPurpose, "database", RecordOpen::kOpen, &refused));
+  EXPECT_EQ(FileStatus::kOk, LockResult());
+  EXPECT_TRUE(fs_->KeysClearedForTesting());
+}
+
+TEST_F(RecordFileLeftoverTest, LockDoesNotInterruptADeletion) {
+  auto file = Open("database", RecordOpen::kCreate);
+  Write(file, 0, Pages(2, 'a'));
+  ASSERT_EQ(FileStatus::kOk, file->Sync());
+  base::FilePath key_page;
+  ASSERT_EQ(FileStatus::kOk,
+            fs_->RecordKeyEnvelopePathForTesting(record_.id, &key_page));
+  // The first of these belongs to the catalogue, right before its full walk.
+  LockAt(PublishFence::kObsoleteDirectorySynced);
+  base::UnguessableToken ticket;
+  EXPECT_EQ(FileStatus::kOk, fs_->RetireRecordWithSettings(record_.id, {}, &ticket));
+  EXPECT_FALSE(base::PathExists(key_page));
+  EXPECT_EQ(FileStatus::kOk, LockResult());
+  fs_.reset();
+  ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(path_, TestKey(), &fs_));
+  std::vector<RecordInfo> records;
+  ASSERT_EQ(FileStatus::kOk, fs_->ListRecords(&records));
+  EXPECT_TRUE(records.empty());
+  EXPECT_FALSE(base::PathExists(RecordPath()));
+}
+
+TEST_F(RecordFileLeftoverTest, TornFilesThatCouldNotGoDoNotBlockTheRetry) {
+  auto file = Open("database", RecordOpen::kCreate);
+  Write(file, 0, Pages(2, 'a'));
+  ASSERT_EQ(FileStatus::kOk, file->Sync());
+  Write(file, 0, Pages(1, 'b'));  // Accepted, still staged.
+  const auto directory = RecordPath();
+  // The disk fails, and the directory takes no removal at that moment either.
+  fs_->SetFaultForTesting([directory](PublishFence fence, const base::FilePath&) {
+    if (fence != PublishFence::kObjectSynced) {
+      return FileStatus::kOk;
+    }
+    EXPECT_TRUE(base::SetPosixFilePermissions(directory, 0500));
+    return FileStatus::kIo;
+  });
+  EXPECT_EQ(FileStatus::kIo, fs_->CreateDirectory(cap_, kPurpose, "folder"));
+  fs_->SetFaultForTesting({});
+  EXPECT_TRUE(fs_->unlocked());
+  ASSERT_TRUE(base::SetPosixFilePermissions(directory, 0700));
+  EXPECT_EQ(FileStatus::kOk, file->Sync());
+  EXPECT_EQ(FileStatus::kOk, fs_->CreateDirectory(cap_, kPurpose, "folder"));
+  EXPECT_EQ(Pages(1, 'b') + Pages(1, 'a'), Read(file, 3 * kPage));
+  file.reset();
+  Lock();
+  const auto listing = Files(path_);
+  Unlock();
+  EXPECT_EQ(Pages(1, 'b') + Pages(1, 'a'), Read(Open("database", RecordOpen::kOpen), 3 * kPage));
+  // Neither the retried objects nor the abandoned ones left a file behind.
+  EXPECT_EQ(listing, Files(path_));
 }
 
 }  // namespace

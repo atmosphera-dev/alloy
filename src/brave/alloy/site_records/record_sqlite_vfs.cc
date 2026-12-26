@@ -100,6 +100,8 @@ int Error(FileStatus status, int io_error = SQLITE_IOERR) {
     case FileStatus::kIntegrity:
     case FileStatus::kCommitUncertain: return SQLITE_IOERR_DATA;
     case FileStatus::kDenied: return SQLITE_IOERR_ACCESS;
+    // The native answer: the statement fails, the connection stays usable.
+    case FileStatus::kNoSpace: return SQLITE_FULL;
     default: return io_error;
   }
 }

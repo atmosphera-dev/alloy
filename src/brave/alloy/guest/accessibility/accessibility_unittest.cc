@@ -5,6 +5,7 @@
 #include "brave/alloy/guest/accessibility/ax_actions.h"
 #include "brave/alloy/guest/protocol/session.h"
 #include <limits>
+#include "base/dcheck_is_on.h"
 #include "base/strings/string_number_conversions.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "ui/accessibility/ax_node_data.h"
@@ -79,6 +80,9 @@ TEST(GuestAccessibility, DeletedNodeCannotActOnReusedNumericId) {
 // A renderer can send a partial update against a tree that is no longer held
 // here. That is an answer to work with, never the end of the guest browser.
 TEST(GuestAccessibility, PartialUpdateIsRefusedAndTheNextWholeTreeIsTaken) {
+#if DCHECK_IS_ON()
+  GTEST_SKIP() << "An AXTree error stays fatal in a build with DCHECKs.";
+#endif
   const auto id = ui::AXTreeID::CreateNewAXTreeID();
   auto partial = Initial(id);
   partial.updates.front().nodes.pop_back();  // The root names a child that never comes.

@@ -188,6 +188,12 @@ is closed. One store of a record is open at a time; the next open waits.
 | 2 | Last profile reference dropped | The profile stays unlocked until the stores of its ended contexts have closed |
 | 3 | Deletion, delete-all, decay | The key goes first, so an open store can only fail. Completion waits until the site has no open store |
 
+A lock asks the cookies first, because their last changes are nowhere else yet, and the
+other stores when those are saved, at the latest after one second. Every publication
+makes the whole profile durable and waits for the one before it. So while stores
+close, only data of the user may cost a publication of its own; what the browser
+notes down for itself goes with the last one or is left out.
+
 Rows 1 and 2 wait at most two seconds. After that the keys are wiped anyway, and
 a lock reports an I/O error instead of success. Row 3 has no time limit of its
 own. If a lock or quit gives up on a store, a deletion that waits for it ends too
@@ -250,8 +256,8 @@ first use after unlock. One unreadable list fails the whole table, because a
 shorter one would look like deleted data.
 
 Creating, changing or deleting a bucket is durable before the page gets its
-answer. Access times and use counts follow within 30 seconds and may be lost at a
-lock or a kill; they only order evictions. A kept bucket has a random id that
+answer. Access times and use counts follow within 30 seconds, for all sites in one
+publication, and may be lost at a lock or a kill; they only order evictions. A kept bucket has a random id that
 never changes, which also names its files in other stores of the record.
 
 Only first-party keys are kept, by the rule above. After a deletion no bucket can
@@ -275,6 +281,8 @@ inside the database. All buckets of one site share one `RecordShard`.
 - **Commits are durable when the page hears of them**, also with the default
   `relaxed` durability. Records publish a file only when it is synced, so every
   transaction uses `synchronous=FULL`.
+- **Which blobs are open** is noted in the database only by the next write
+  transaction, because nothing else needs it. The next open removes such notes.
 - **Damage is an error, never an empty database.** Nothing is recovered, razed or
   recreated, and `indexedDB.databases()` fails instead of leaving a database out.
   A damaged database closes the profile with an integrity error. Only a database

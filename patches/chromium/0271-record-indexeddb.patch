@@ -773,16 +773,16 @@
  
  DatabaseConnection::~DatabaseConnection() {
    // Closing a `sql::Database` can be an expensive operation since it performs a
-@@ -1156,6 +1203,9 @@
-   if (!sql_error_ || (sql::IsErrorCatastrophic(error) &&
+@@ -1157,6 +1204,9 @@
                        !sql::IsErrorCatastrophic(*sql_error_))) {
      sql_error_ = error;
-+  }
+   }
 +  if (records_) {
 +    records_->ReportError(/*damaged=*/sql::IsErrorCatastrophic(error));
-   }
++  }
  }
  
+ base::OnceCallback<void(bool)> DatabaseConnection::GetCleanupTask() && {
 @@ -1194,9 +1244,9 @@
      // `BackingStore::Database` is deleted, `this` is deleted, at which point
      // recovery is attempted if `sql_error_` warrants it.
@@ -898,7 +898,83 @@
      RETURN_STATUS_ON_ERROR(db_->Execute("PRAGMA synchronous=FULL"));
    } else {
      // WAL mode is guaranteed to be consistent only with synchronous=NORMAL or
-@@ -2092,6 +2176,12 @@
+@@ -1517,6 +1601,9 @@
+     RETURN_STATUS_ON_ERROR(db_->Execute("PRAGMA synchronous=NORMAL"));
+   }
+   RETURN_STATUS_ON_ERROR(active_rw_transaction_->Begin());
++  if (blob_references_outdated_ && !WriteActiveBlobReferences()) {
++    return Status(*db_);
++  }
+   if (transaction.mode() == blink::mojom::IDBTransactionMode::VersionChange) {
+     metadata_snapshot_.emplace(metadata_);
+   }
+@@ -1667,6 +1754,7 @@
+   }
+   // No need to sync active blobs when the transaction successfully commits.
+   sync_active_blobs_after_transaction_ = false;
++  blob_references_outdated_ = false;
+   sweep_unused_in_memory_blobs_ = in_memory();
+   return Status::OK();
+ }
+@@ -1707,49 +1795,22 @@
+   active_rw_transaction_.reset();
+   CHECK(blobs_staged_for_commit_.empty());
+ 
++  if (records_ && sync_active_blobs_after_transaction_) {
++    // The next write transaction does that.
++    blob_references_outdated_ = true;
++    sync_active_blobs_after_transaction_ = false;
++  }
++
+   // If the transaction is rolled back, recent changes to the blob_references
+   // table may be lost. Make sure that table is up to date with memory state.
+   if (sync_active_blobs_after_transaction_) {
+     sql::Transaction sql_transaction(db_.get());
+-    if (!sql_transaction.Begin()) {
++    if (!sql_transaction.Begin() || !WriteActiveBlobReferences()) {
+       LogEvent(SpecificEvent::kSyncActiveBlobsFailed);
++      // `sql_transaction` will attempt rollback.
+       return;
+     }
+ 
+-    // Step 1, mark existing active references with an invalid (but not null)
+-    // row id. This can't immediately remove them as that could trigger cleanup
+-    // of the underlying blob.
+-    {
+-      sql::Statement statement(
+-          db_->GetCachedStatement(SQL_FROM_HERE,
+-                                  "UPDATE blob_references SET record_row_id = 0"
+-                                  "   WHERE record_row_id IS NULL"));
+-      if (!statement.Run()) {
+-        LogEvent(SpecificEvent::kSyncActiveBlobsFailed);
+-        // `sql_transaction` will attempt rollback.
+-        return;
+-      }
+-    }
+-    // Step 2, add all the active references.
+-    for (auto& [blob_number, _] : active_blobs_) {
+-      if (!AddActiveBlobReference(blob_number)) {
+-        LogEvent(SpecificEvent::kSyncActiveBlobsFailed);
+-        // `sql_transaction` will attempt rollback.
+-        return;
+-      }
+-    }
+-    // Step 3, remove the old references.
+-    {
+-      sql::Statement statement(db_->GetCachedStatement(
+-          SQL_FROM_HERE,
+-          "DELETE FROM blob_references WHERE record_row_id = 0"));
+-      if (!statement.Run()) {
+-        LogEvent(SpecificEvent::kSyncActiveBlobsFailed);
+-        // `sql_transaction` will attempt rollback.
+-        return;
+-      }
+-    }
+-
+     if (!sql_transaction.Commit()) {
+       LogEvent(SpecificEvent::kSyncActiveBlobsFailed);
+     }
+@@ -2092,6 +2153,12 @@
                      SpecificEvent::kBlobTypeUnknown));
          }
          bool is_legacy_blob = !in_memory() && statement.ColumnBool(6);
@@ -911,7 +987,86 @@
          if (is_legacy_blob) {
            value.external_objects.back().set_indexed_db_file_path(
                GetBlobFilePath(blob_row_id));
-@@ -2856,6 +2946,15 @@
+@@ -2583,6 +2650,7 @@
+   bool reset_success = [this]() {
+     sql::Transaction delete_txn(db_.get());
+     return delete_txn.Begin() &&
++           (!blob_references_outdated_ || WriteActiveBlobReferences()) &&
+            db_->Execute(
+                "DELETE FROM blob_references WHERE record_row_id IS NOT NULL") &&
+            db_->Execute("DELETE FROM index_references") &&
+@@ -2600,6 +2668,7 @@
+   }();
+ 
+   if (reset_success) {
++    blob_references_outdated_ = false;
+     // Checkpoint to make sure that the data is deleted right away. This ensures
+     // the data will be wiped from disk even if the browser later crashes. We
+     // don't checkpoint on every deletion from the database for performance
+@@ -2621,7 +2690,7 @@
+                                               bool is_legacy_blob) {
+   CHECK_EQ(active_blobs_.erase(blob_number), 1U);
+ 
+-  {
++  if (!DeferBlobReferences()) {
+     sql::Statement statement(
+         db_->GetCachedStatement(SQL_FROM_HERE,
+                                 "DELETE FROM blob_references "
+@@ -2656,8 +2725,53 @@
+   }
+ }
+ 
++bool DatabaseConnection::DeferBlobReferences() {
++  // Every commit in a record publishes the whole profile, and a lock ends all
++  // blobs at once. Only a write transaction looks at the references of active
++  // blobs, and opening the database removes what a former process left.
++  if (!records_ || db_->HasActiveTransactions()) {
++    return false;
++  }
++  blob_references_outdated_ = true;
++  return true;
++}
++
++bool DatabaseConnection::WriteActiveBlobReferences() {
++  // Step 1, mark existing active references with an invalid (but not null)
++  // row id. This can't immediately remove them as that could trigger cleanup
++  // of the underlying blob.
++  {
++    sql::Statement statement(
++        db_->GetCachedStatement(SQL_FROM_HERE,
++                                "UPDATE blob_references SET record_row_id = 0"
++                                "   WHERE record_row_id IS NULL"));
++    if (!statement.Run()) {
++      return false;
++    }
++  }
++  // Step 2, add all the active references.
++  for (auto& [blob_number, _] : active_blobs_) {
++    if (!AddActiveBlobReference(blob_number)) {
++      return false;
++    }
++  }
++  // Step 3, remove the old references.
++  {
++    sql::Statement statement(db_->GetCachedStatement(
++        SQL_FROM_HERE,
++        "DELETE FROM blob_references WHERE record_row_id = 0"));
++    if (!statement.Run()) {
++      return false;
++    }
++  }
++  return true;
++}
++
+ bool DatabaseConnection::AddActiveBlobReference(int64_t blob_number) {
+   CHECK(!in_memory());
++  if (DeferBlobReferences()) {
++    return true;
++  }
+ 
+   if (active_rw_transaction_) {
+     sync_active_blobs_after_transaction_ = true;
+@@ -2856,6 +2970,15 @@
  
  Status DatabaseConnection::Fatal(Status s, SpecificEvent event) {
    LogEvent(event);
@@ -927,7 +1082,7 @@
    marked_for_permanent_deletion_ = true;
    return s;
  }
-@@ -2877,7 +2976,7 @@
+@@ -2877,7 +3000,7 @@
  }
  
  std::set<int64_t> DatabaseConnection::SnapshotLegacyBlobFiles() {
@@ -936,7 +1091,7 @@
      return {};
    }
  
-@@ -2894,6 +2993,7 @@
+@@ -2894,6 +3017,7 @@
  }
  
  base::FilePath DatabaseConnection::GetLegacyBlobDirectory() const {
@@ -971,7 +1126,20 @@
    DatabaseConnection(base::FilePath path, BackingStoreImpl& backing_store);
  
    bool in_memory() const { return path_.empty(); }
-@@ -474,6 +485,9 @@
+@@ -365,6 +376,12 @@
+   // the loss of a `blob_references` update.
+   bool AddActiveBlobReference(int64_t blob_number);
+ 
++  // In a site record outside of a write transaction, such a row is not written
++  // but left to the next write transaction. Returns whether that is so now.
++  bool DeferBlobReferences();
++  // Makes these rows equal to `active_blobs_`, in the current transaction.
++  bool WriteActiveBlobReferences();
++
+   // The connection needs to be held open when there are active blobs or an
+   // active BackingStore::Database referencing it. This will return false if
+   // that's the case. Even when this is false, `this` may be destroyed if the
+@@ -474,6 +491,9 @@
    // The expected path for `db_`, or empty for in-memory DBs.
    const base::FilePath path_;
  
@@ -981,6 +1149,15 @@
    std::unique_ptr<sql::Database> db_;
  
    // Stores the error code reported by `db_`. See `OnSqlError()` for specifics
+@@ -562,6 +582,8 @@
+   // table to stay in sync with `active_blobs_` regardless of whether the
+   // transaction is ultimately committed or rolled back.
+   bool sync_active_blobs_after_transaction_ = false;
++  // Site records only: changes of `active_blobs_` are not in the table yet.
++  bool blob_references_outdated_ = false;
+ 
+   // Set from `OnWalFileWritten()`; used to avoid no-op checkpointing on idle.
+   bool is_wal_dirty_ = false;
 --- a/content/browser/indexed_db/instance/sqlite/database_connection_unittest.cc
 +++ b/content/browser/indexed_db/instance/sqlite/database_connection_unittest.cc
 @@ -81,6 +81,12 @@

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Downloads, notifications and background sync in regular off-screen views.
+"""Downloads, notifications, background sync and page source in regular off-screen
+views.
 
 Every case runs in its own app process, once per storage mode. The app decides
 through CefDownloadHandler; the case checks what the page, the app, the disk and
@@ -199,7 +200,7 @@ class App:
         for folder in folders.values():
             folder.mkdir(mode=0o700, exist_ok=True)
         environment = {
-            'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'LD_LIBRARY_PATH': str(library),
+            'PATH': f'{root}/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8', 'LD_LIBRARY_PATH': str(library),
             'HOME': str(folders['home']), 'XDG_CONFIG_HOME': str(folders['config']),
             'XDG_DATA_HOME': str(folders['data']), 'XDG_CACHE_HOME': str(folders['cache']),
             'XDG_RUNTIME_DIR': str(folders['run']), 'TMPDIR': str(folders['tmp']),
@@ -822,6 +823,32 @@ def side_by_side(case, app):
     return dict(paths=len(set(paths.values())))
 
 
+MENU_ID_BACK, MENU_ID_PRINT, MENU_ID_VIEW_SOURCE = 100, 131, 132
+
+
+def view_source(case, app):
+    """The page source reaches the app, and neither a file nor another program."""
+    opened = case.root / 'opened'
+    opener = case.root / 'bin/xdg-open'
+    opener.parent.mkdir()
+    opener.write_text(f'#!/bin/sh\nprintf "%s\\n" "$1" >> {opened}\nrm -f "$1"\n')
+    opener.chmod(0o700)
+    before = set(Path('/tmp').glob('CEFSource*'))
+    case.context(app)
+    case.view(app)
+    items = app.ask('menu', 'view', 'menu')['items']
+    source = app.ask('view-source', 'view', 'source')['text']
+    app.answers('view')
+    app.quit()
+    assert '<title>probe</title>' in source, source[:200]
+    written = opened.read_text().split() if opened.exists() else []
+    written += [str(path) for path in set(Path('/tmp').glob('CEFSource*')) - before]
+    assert not written, f'the page was written to {written}'
+    assert MENU_ID_BACK in items and MENU_ID_PRINT in items, items
+    assert MENU_ID_VIEW_SOURCE not in items, items
+    return dict(items=items)
+
+
 CASES = {
     **{f'kind-{kind}': kind_case(kind) for kind in KINDS},
     'slow-attachment': slow_case('held-attachment'),
@@ -845,6 +872,7 @@ CASES = {
     'record-deleted': record_removed('delete'),
     'record-decayed': record_removed('decay'),
     'side-by-side': side_by_side,
+    'view-source': view_source,
 }
 
 

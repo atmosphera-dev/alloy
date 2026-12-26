@@ -15,8 +15,10 @@
 #include "include/alloy/alloy_request_context.h"
 #include "include/cef_app.h"
 #include "include/cef_client.h"
+#include "include/cef_context_menu_handler.h"
 #include "include/cef_download_handler.h"
 #include "include/cef_parser.h"
+#include "include/cef_string_visitor.h"
 #include "include/cef_task.h"
 
 namespace {
@@ -61,6 +63,20 @@ std::string StateOf(CefRefPtr<CefDownloadItem> item) {
                                  : "in-progress";
 }
 
+class Source final : public CefStringVisitor {
+ public:
+  explicit Source(std::string name) : name_(std::move(name)) {}
+  void Visit(const CefString& text) override {
+    auto fields = Event("source", name_);
+    fields->SetString("text", text);
+    Emit(fields);
+  }
+
+ private:
+  const std::string name_;
+  IMPLEMENT_REFCOUNTING(Source);
+};
+
 class View;
 struct Context {
   CefRefPtr<CefRequestContext> request;
@@ -73,6 +89,7 @@ bool quitting = false;
 void QuitWhenClosed();
 
 class View final : public CefClient,
+                   public CefContextMenuHandler,
                    public CefDisplayHandler,
                    public CefDownloadHandler,
                    public CefLifeSpanHandler,
@@ -82,6 +99,7 @@ class View final : public CefClient,
   View(std::string name, std::string folder)
       : name_(std::move(name)), folder_(std::move(folder)) {}
 
+  CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
@@ -135,6 +153,25 @@ class View final : public CefClient,
     return true;
   }
 
+  // Reports the default items of the menu and shows none.
+  void OnBeforeContextMenu(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+                           CefRefPtr<CefContextMenuParams>,
+                           CefRefPtr<CefMenuModel> model) override {
+    auto items = CefListValue::Create();
+    for (size_t index = 0; index < model->GetCount(); ++index) {
+      items->SetInt(index, model->GetCommandIdAt(index));
+    }
+    auto fields = Event("menu", name_);
+    fields->SetList("items", items);
+    Emit(fields);
+  }
+  bool RunContextMenu(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+                      CefRefPtr<CefContextMenuParams>, CefRefPtr<CefMenuModel>,
+                      CefRefPtr<CefRunContextMenuCallback> callback) override {
+    callback->Cancel();
+    return true;
+  }
+
   bool CanDownload(CefRefPtr<CefBrowser>, const CefString& url,
                    const CefString&) override {
     auto fields = Event("can-download", name_);
@@ -173,12 +210,12 @@ class View final : public CefClient,
     mouse.y = 24;
     browser_->GetHost()->SendMouseMoveEvent(mouse, false);
   }
-  void Click() {
+  void Click(cef_mouse_button_type_t button = MBT_LEFT) {
     CefMouseEvent mouse;
     mouse.x = 24;
     mouse.y = 24;
-    browser_->GetHost()->SendMouseClickEvent(mouse, MBT_LEFT, false, 1);
-    browser_->GetHost()->SendMouseClickEvent(mouse, MBT_LEFT, true, 1);
+    browser_->GetHost()->SendMouseClickEvent(mouse, button, false, 1);
+    browser_->GetHost()->SendMouseClickEvent(mouse, button, true, 1);
   }
   CefRefPtr<CefBrowser> browser() const { return browser_; }
 
@@ -357,6 +394,12 @@ void Perform(const std::string& line) {
     view->browser()->GetMainFrame()->ExecuteJavaScript(text("code"), "", 0);
   } else if (verb == "click") {
     view->Click();
+  } else if (verb == "menu") {
+    view->Click(MBT_RIGHT);
+  } else if (verb == "view-source") {
+    // The answer to the second call follows whatever the first one did.
+    view->browser()->GetMainFrame()->ViewSource();
+    view->browser()->GetMainFrame()->GetSource(new Source(name));
   } else if (verb == "point") {
     view->Point();
   } else if (verb == "app-download") {

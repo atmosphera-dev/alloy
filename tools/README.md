@@ -475,7 +475,8 @@ python3 repo/tools/probe_blocking.py --out src/out/Release_Alloy
 `regular_download_probe.py` checks downloads, notifications and background sync
 in regular off-screen views: default, stateless, memory and encrypted contexts,
 one app process per case. It also searches the disk and the session bus for the
-site, address and file name of a finished download.
+site, address and file name of a finished download, and checks that viewing the
+page source writes no file.
 
 ```sh
 python3 repo/tools/regular_download_probe.py --out src/out/Release_Alloy \

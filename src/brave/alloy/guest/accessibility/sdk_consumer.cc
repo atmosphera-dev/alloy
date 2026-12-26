@@ -138,6 +138,40 @@ class Starts final : public AlloyGuestViewHandler, public AlloyGuestStreamHandle
   uint64_t pictured_ = 0, acted_ = 0;
   IMPLEMENT_REFCOUNTING(Starts);
 };
+// Gives the page's edits a clipboard with one text, once the test releases it.
+class Edits final : public AlloyGuestIntegrationHandler {
+ public:
+  bool Release(const CefString& text) {
+    CefRefPtr<AlloyGuestClipboardRequest> read;
+    { std::lock_guard guard(mutex_); read = std::exchange(read_, nullptr); }
+    const auto bytes = text.ToString();
+    return read && read->CompleteRead(CefBinaryValue::Create(bytes.data(), bytes.size()), "", 0, 0);
+  }
+  void OnClipboardRequest(CefRefPtr<AlloyGuestClipboardRequest> request) override {
+    if (request->IsSequenceQuery()) request->CompleteSequence("00000000000000010000000000000001");
+    else if (!request->IsRead()) request->Deny();
+    else if (request->GetRequestedFormat() == "@types") request->CompleteTypes({"text/plain"});
+    else {
+      { std::lock_guard guard(mutex_); read_ = request; }
+      Event("read-held");
+    }
+  }
+  void OnMenuRequest(CefRefPtr<AlloyGuestMenuRequest>) override {}
+  void OnDragRequest(CefRefPtr<AlloyGuestDragRequest>) override {}
+  void OnFullscreenRequest(CefRefPtr<AlloyGuestFullscreenRequest>) override {}
+  void OnFullscreenChanged(uint64_t, uint64_t, bool) override {}
+  void OnDragOperationChanged(int, uint64_t) override {}
+  void OnRequestEnded(uint64_t, const CefString&) override {}
+  void OnFileSelection(CefRefPtr<AlloyGuestFileSelection>) override {}
+  void OnDownloadProgress(const CefString&, const CefString&, int64_t, int64_t) override {}
+  void OnUnavailable() override { Event("unavailable"); }
+  void OnClosed() override { Event("endpoint-closed"); }
+
+ private:
+  std::mutex mutex_;
+  CefRefPtr<AlloyGuestClipboardRequest> read_;
+  IMPLEMENT_REFCOUNTING(Edits);
+};
 class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
                   public AlloyGuestAccessibilityHandler, public AlloyGuestStreamHandler {
  public:
@@ -244,9 +278,26 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
           data->HasKey("focused") ? data->GetBool("focused") : true, 10); ok = id != 0;
     } else if (operation == "wheel" && stream) {
       id = stream->SendWheel("app", Number(data, "document"), Number(data, "geometry"), 0,
-          300, 300, 0, data->GetInt("delta"), 0, 11); ok = id != 0;
+          data->HasKey("x") ? data->GetInt("x") : 300, data->HasKey("y") ? data->GetInt("y") : 300,
+          0, data->GetInt("delta"), 0, 11); ok = id != 0;
+    } else if (operation == "text" && stream) {
+      id = stream->CommitText("app", Number(data, "document"), Number(data, "geometry"),
+          data->GetString("text"), CefRange(-1, -1), 0, 13); ok = id != 0;
+    } else if (operation == "key" && stream) {
+      CefKeyEvent key;
+      key.type = data->GetBool("up") ? KEYEVENT_KEYUP : KEYEVENT_RAWKEYDOWN;
+      key.modifiers = data->GetInt("modifiers"); key.windows_key_code = data->GetInt("key");
+      key.native_key_code = data->GetInt("native");
+      id = stream->SendKey("app", Number(data, "document"), Number(data, "geometry"), key, 14); ok = id != 0;
+    } else if (operation == "start-edits" && view) {
+      integration_ = view->GetIntegration(); ok = integration_ && integration_->Start(edits_);
+    } else if (operation == "edit" && integration_) {
+      id = integration_->Edit(Number(data, "document"), Number(data, "geometry"), data->GetInt("command"), "app", 15);
+      ok = id != 0;
+    } else if (operation == "release-read") {
+      ok = edits_->Release(data->GetString("text"));
     } else if (operation == "pointer" && stream) {
-      id = stream->SendPointer("app", Number(data, "document"), Number(data, "geometry"), 0,
+      id = stream->SendPointer("app", Number(data, "document"), Number(data, "geometry"), data->GetInt("surface"),
           data->GetInt("x"), data->GetInt("y"), data->GetString("action"), 0, 1, 0, 12); ok = id != 0;
     }
     auto result = CefDictionaryValue::Create(); result->SetString("op", operation);
@@ -267,6 +318,9 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
   CefRefPtr<AlloyGuestView> view_;
   CefRefPtr<AlloyGuestStream> stream_;
   CefRefPtr<AlloyGuestAccessibility> ax_;
+  // Used by the command loop only.
+  CefRefPtr<AlloyGuestIntegration> integration_;
+  const CefRefPtr<Edits> edits_ = new Edits;
   IMPLEMENT_REFCOUNTING(App);
 };
 }

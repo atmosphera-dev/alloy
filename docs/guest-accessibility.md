@@ -104,6 +104,8 @@ dispatch/refusal time, typed target details and accepted/rejected outcome.
 The same allocator/feed serves pointer, key, IME and other extensions. A local
 retirement with no observed native receipt remains `cancelled-unobserved`.
 Native dispatch acceptance alone is not proof of a page effect.
+Element actions, input and editing commands reach the page in the order of their
+IDs, see [guest-streaming.md](guest-streaming.md).
 
 The app chooses retention and text/password redaction. Production Alloy stores
 no completed interaction, accessibility-event or browsing history in this

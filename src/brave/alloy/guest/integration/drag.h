@@ -16,7 +16,9 @@ class Actions {
   using Live = std::function<bool(Owner, uint64_t)>;
   using Point = std::function<bool(uint64_t, uint64_t, uint64_t, int, int, bool, CefMouseEvent*)>;
   using Notify = std::function<void(std::string, base::DictValue)>;
-  Actions(Owner owner, Live live, Point point, Notify notify);
+  // An edit leaves for a frame; the result runs when the page has performed it.
+  using EditSent = std::function<std::function<void()>(CefRefPtr<CefFrame>)>;
+  Actions(Owner owner, Live live, Point point, Notify notify, EditSent edit_sent);
   ~Actions();
   void Bind(CefRefPtr<CefBrowser> browser);
   void SetOwner(Owner owner);
@@ -34,6 +36,7 @@ class Actions {
   const Live live_;
   const Point point_;
   const Notify notify_;
+  const EditSent edit_sent_;
   CefRefPtr<CefBrowser> browser_;
   bool target_ = false;
   std::shared_ptr<Source> source_;

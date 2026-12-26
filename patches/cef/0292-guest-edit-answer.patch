@@ -1,0 +1,106 @@
+--- a/libcef/browser/frame_host_impl.cc
++++ b/libcef/browser/frame_host_impl.cc
+@@ -377,7 +377,7 @@
+ 
+ void CefFrameHostImpl::SendGuestCommand(const std::string& command,
+     base::RepeatingCallback<bool()> extra_admission, base::OnceCallback<void(bool)> completion,
+-    std::optional<base::UnguessableToken> edit_context) {
++    std::optional<base::UnguessableToken> edit_context, base::OnceClosure performed) {
+   CEF_REQUIRE_UIT();
+   auto* frame = GetRenderFrameHost();
+   auto* integration = content::AlloyGuestIntegration::Get(frame);
+@@ -389,7 +389,8 @@
+       [](const std::string& command, content::WeakDocumentPtr document,
+           base::RepeatingCallback<bool()> admission, base::RepeatingCallback<bool()> extra,
+           base::OnceCallback<void(bool)> done,
+-          std::optional<base::UnguessableToken> edit_context, const RenderFrameType& remote) {
++          std::optional<base::UnguessableToken> edit_context, base::OnceClosure performed,
++          const RenderFrameType& remote) {
+         auto* original = document.AsRenderFrameHostIfValid();
+         if (!original || !admission.Run() || (extra && !extra.Run())) {
+           std::move(done).Run(false); return;
+@@ -397,10 +398,11 @@
+         static_cast<content::WebContentsImpl*>(content::WebContents::FromRenderFrameHost(original))
+             ->RecordAlloyGuestUiInteraction(original);
+         remote->SendCommandForDocument(command,
+-            static_cast<content::RenderFrameHostImpl*>(original)->GetDocumentToken(), edit_context);
++            static_cast<content::RenderFrameHostImpl*>(original)->GetDocumentToken(), edit_context,
++            mojo::WrapCallbackWithDefaultInvokeIfNotRun(std::move(performed)));
+         std::move(done).Run(true);
+       }, command, document, std::move(admission), std::move(extra_admission),
+-         std::move(done), std::move(edit_context)));
++         std::move(done), std::move(edit_context), std::move(performed)));
+ }
+ 
+ void CefFrameHostImpl::CaptureGuestEditContext(const base::UnguessableToken& token,
+--- a/libcef/browser/frame_host_impl.h
++++ b/libcef/browser/frame_host_impl.h
+@@ -12,6 +12,7 @@
+ #include <string>
+ #include <utility>
+ 
++#include "base/functional/callback_helpers.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/synchronization/lock.h"
+ #include "cef/include/cef_frame.h"
+@@ -99,7 +100,8 @@
+   void SendCommand(const std::string& command);
+   void SendGuestCommand(const std::string& command,
+       base::RepeatingCallback<bool()> admitted, base::OnceCallback<void(bool)> completion,
+-      std::optional<base::UnguessableToken> edit_context = std::nullopt);
++      std::optional<base::UnguessableToken> edit_context = std::nullopt,
++      base::OnceClosure performed = base::DoNothing());
+   void CaptureGuestEditContext(const base::UnguessableToken& token, bool context_menu,
+       base::OnceCallback<void(bool)> completion);
+   void ReleaseGuestEditContext(const base::UnguessableToken& token);
+--- a/libcef/common/mojom/cef.mojom
++++ b/libcef/common/mojom/cef.mojom
+@@ -65,7 +65,7 @@
+   SendCommand(string command);
+   // Native guest editing retains its original document across IPC/renderer queues.
+   SendCommandForDocument(string command, blink.mojom.DocumentToken document_token,
+-                         mojo_base.mojom.UnguessableToken? edit_context);
++                         mojo_base.mojom.UnguessableToken? edit_context) => ();
+   CaptureGuestEditContext(blink.mojom.DocumentToken document_token,
+       mojo_base.mojom.UnguessableToken token, bool context_menu) => (bool captured);
+   ReleaseGuestEditContext(mojo_base.mojom.UnguessableToken token);
+--- a/libcef/renderer/frame_impl.cc
++++ b/libcef/renderer/frame_impl.cc
+@@ -871,10 +871,14 @@
+ 
+ void CefFrameImpl::SendCommandForDocument(const std::string& command,
+     const blink::DocumentToken& document_token,
+-    const std::optional<base::UnguessableToken>& edit_context) {
++    const std::optional<base::UnguessableToken>& edit_context,
++    SendCommandForDocumentCallback callback) {
++  // The answer leaves when the command has run or was dropped.
++  base::ScopedClosureRunner performed(std::move(callback));
+   ExecuteOnLocalFrame(__FUNCTION__, base::BindOnce(
+       [](CefRefPtr<CefFrameImpl> self, std::string command, blink::DocumentToken expected,
+-          std::optional<base::UnguessableToken> context, blink::WebLocalFrame* frame) {
++          std::optional<base::UnguessableToken> context, base::ScopedClosureRunner performed,
++          blink::WebLocalFrame* frame) {
+         auto valid = [&] { return self->frame_ == frame && self->frame_ &&
+             self->frame_->GetDocument().Token() == expected; };
+         if (!valid()) return;
+@@ -898,7 +902,7 @@
+           }
+         }
+         frame->ExecuteCommand(blink::WebString::FromUtf8(command));
+-      }, CefRefPtr<CefFrameImpl>(this), command, document_token, edit_context));
++      }, CefRefPtr<CefFrameImpl>(this), command, document_token, edit_context, std::move(performed)));
+ }
+ 
+ void CefFrameImpl::SendCommandWithResponse(
+--- a/libcef/renderer/frame_impl.h
++++ b/libcef/renderer/frame_impl.h
+@@ -155,7 +155,8 @@
+   void SendCommand(const std::string& command) override;
+   void SendCommandForDocument(const std::string& command,
+       const blink::DocumentToken& document_token,
+-      const std::optional<base::UnguessableToken>& edit_context) override;
++      const std::optional<base::UnguessableToken>& edit_context,
++      SendCommandForDocumentCallback callback) override;
+   void CaptureGuestEditContext(const blink::DocumentToken& document_token,
+       const base::UnguessableToken& token, bool context_menu,
+       CaptureGuestEditContextCallback callback) override;

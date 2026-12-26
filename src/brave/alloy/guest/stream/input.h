@@ -31,11 +31,16 @@ class Input {
   void DispatchKey(Owner owner, uint64_t epoch, const std::string& identity,
                    const CefKeyEvent& event, SendKey send);
   void RetireTarget(const std::string& identity, std::function<void()> lost);
-  void Dispatch(Owner owner, uint64_t generation, const CefRect& view,
+  // An input is admitted when it arrives. Zero means that it has ended already.
+  ViewReferee::Ticket Admit(Owner owner, const InteractionData& input, Receipt receipt,
+                            const DeliveryCheck& check, const std::function<uint64_t()>& clock,
+                            const ProviderReply& provider_reply = {});
+  // All other checks are made against the view as it is when the input's turn comes.
+  void Dispatch(ViewReferee::Ticket ticket, Owner owner, uint64_t generation, const CefRect& view,
                 bool popup_visible, const CefRect& popup,
                 CefRefPtr<CefBrowser> browser, bool document_ready, InteractionData input,
-                std::function<uint64_t()> clock, Receipt receipt, DeliveryCheck check = {},
-                std::function<SendKey()> bind_key = {}, const ProviderReply& provider_reply = {});
+                std::function<uint64_t()> clock, DeliveryCheck check = {},
+                std::function<SendKey()> bind_key = {});
  private:
   uint64_t last_id_ = 0;
   struct HeldTouch { CefTouchEvent event; ViewReferee::Ticket ticket = 0; };

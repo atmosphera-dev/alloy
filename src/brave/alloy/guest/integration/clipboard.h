@@ -10,9 +10,11 @@ namespace alloy::guest::integration {
 bool IsEditCommand(int command);
 // Uses CEF's real native command lane with captured document admission and the
 // same native UI-interaction bookkeeping as Chromium's own editing commands.
+// |completion| says whether the command was sent, |performed| runs when the page
+// has performed it or never will.
 void DispatchEditCaptured(CefRefPtr<CefFrame> original, int command,
     std::function<bool()> admitted, std::function<void(bool)> completion,
     std::optional<base::UnguessableToken> edit_context = std::nullopt,
-    std::function<bool()> claim = {});
+    std::function<bool()> claim = {}, std::function<void()> performed = {});
 }  // namespace alloy::guest::integration
 #endif

@@ -33,11 +33,18 @@ class Fixture(http.server.SimpleHTTPRequestHandler):
         url = urlparse(self.path)
         if url.path in ('/clicked', '/frame-clicked', '/nested-clicked', '/replacement-clicked',
                         '/focused', '/frame-focused', '/frame-removed', '/text', '/range',
-                        '/scrolled', '/settled'):
+                        '/scrolled', '/settled', '/order'):
             with self.server.lock:
                 self.server.receipts.append({'path': url.path, 'query': parse_qs(url.query)})
             self.send_response(204)
             self.end_headers()
+        elif url.path == '/when-to-hold':
+            self.server.hold_page.wait(600)
+            self.send_response(204)
+            self.end_headers()
+        elif url.path == '/later.html':
+            assert self.server.frame_release.wait(120), 'frame was not released'
+            super().do_GET()
         elif url.path == '/hold':
             self.server.page_held.set()
             assert self.server.page_release.wait(120), 'held page was not released'
@@ -166,7 +173,7 @@ def receipt(server, path, query=None):
 def wait_receipt(server, path, client, query=None):
     deadline = time.monotonic() + 60
     while not receipt(server, path, query):
-        assert time.monotonic() < deadline, ('missing native page receipt', path, query)
+        assert time.monotonic() < deadline, ('missing native page receipt', path, query, server.receipts[-8:])
         client.pump()
 
 
@@ -379,6 +386,195 @@ def many_frames(out, evidence, base, server):
         client.dispose()
 
 
+SELECT_ALL, COPY, PASTE = 117, 113, 114  # CEF MENU_ID constants
+
+
+class OrderPage:
+    """A page that reports what it saw, and the ways to act on it without waiting."""
+
+    def __init__(self, out, evidence, base, server):
+        evidence.mkdir()
+        self.server = server
+        for event in (server.page_held, server.page_release, server.hold_page, server.frame_release):
+            event.clear()
+        with server.lock:
+            server.receipts.clear()
+        self.client = Process([str(out / 'alloy_guest_accessibility_consumer')],
+                              environment(evidence / 'runtime', out), evidence, 'GUEST_AX_EVENT ')
+        self.client.wait('ready')
+        assert self.client.command({'op': 'start-edits'})['ok']
+        self.load(base + '/order.html')
+
+    def load(self, url):
+        before = len(self.client.events)
+        assert self.client.command({'op': 'navigate', 'url': url})['ok']
+        loaded = self.client.wait('load', lambda v: v['status'] == 200, after=before)
+        self.client.wait('update', lambda v: v['document'] == loaded['document'] and self.client.named('Press'), after=before)
+        self.nodes = {name: self.client.node(name)[0] for name in
+                      ('First field', 'Second field', 'Press', 'Hold page', 'Add frame', 'List')}
+
+    def send(self, op, **details):
+        queued = self.client.command(dict(op=op, document=self.nodes['Press']['document'],
+                                          geometry=self.nodes['Press']['geometry'], **details))
+        assert queued['ok'], queued
+        return queued['id']
+
+    def element(self, name, action='default'):
+        return self.send('action', **{k: v for k, v in self.nodes[name].items() if k not in ('document', 'geometry')},
+                         action=action, source='agent', value='', anchor=0, focus=0, capture_us='1')
+
+    def outcome(self, action):
+        return self.client.wait('interaction', lambda v: v['id'] == action)['outcome']
+
+    def unanswered(self, action):
+        """The guest has handled the action and a later call, and still holds the action back."""
+        before = len(self.client.events)
+        assert self.client.command({'op': 'resync'})['ok']
+        self.client.wait('update', lambda v: v['snapshot'], after=before)
+        assert not any(v['event'] == 'interaction' and v['id'] == action for v in self.client.events), action
+
+    def saw(self, step, **data):
+        wait_receipt(self.server, '/order', self.client, {k: [v] for k, v in dict(data, step=step).items()})
+
+    def dispose(self):
+        for event in (self.server.page_release, self.server.hold_page, self.server.frame_release):
+            event.set()
+        self.client.dispose()
+
+
+def busy_machine():
+    """Two busy loops for every processor."""
+    return [subprocess.Popen(['sh', '-c', 'while :; do :; done']) for _ in range(2 * os.cpu_count())]
+
+
+def end_processes(processes):
+    for process in processes:
+        process.kill()
+        process.wait()
+
+
+def order_waits(out, evidence, base, server):
+    """An action on another way stays with the guest while the page has not handled the one before."""
+    page = OrderPage(out, evidence, base, server)
+    try:
+        assert page.outcome(page.element('First field', 'focus')) == 'accepted'
+        page.saw('focus')
+        server.hold_page.set()
+        assert server.page_held.wait(60), 'the page did not ask to be held'
+        text, press = page.send('text', text='one'), page.element('Press')
+        assert page.outcome(text) == 'accepted'
+        page.unanswered(press)
+        server.page_release.set()
+        assert page.outcome(press) == 'accepted'
+        page.saw('press', first='one', second='old', wheel='0')
+        page.client.close(endpoints=3)
+    finally:
+        page.dispose()
+
+
+def order_restart(out, evidence, base, server):
+    """Accessibility restarts when a frame navigates. That is no sign that the page has performed an action."""
+    page = OrderPage(out, evidence, base, server)
+    try:
+        assert page.outcome(page.element('First field', 'focus')) == 'accepted'
+        page.saw('focus')
+        assert page.outcome(page.element('Add frame')) == 'accepted'
+        page.saw('frame')
+        held, text = page.element('Hold page'), page.send('text', text='one')
+        assert page.outcome(held) == 'accepted'
+        assert server.page_held.wait(60), 'the page did not ask to be held'
+        page.unanswered(text)
+        before = len(page.client.events)
+        server.frame_release.set()
+        # The frame's new document restarts accessibility: every tree goes, and the held page cannot send its own.
+        page.client.wait('update', lambda v: v['snapshot'] and not v['trees'], after=before)
+        page.unanswered(text)
+        server.page_release.set()
+        assert page.outcome(text) == 'accepted'
+        page.client.wait('update', lambda _: (page.client.named('First field') or [0, {'value': ''}])[1]['value'] == 'one')
+        page.client.close(endpoints=3)
+    finally:
+        page.dispose()
+
+
+def order_paste(out, evidence, base, server):
+    """A page that pastes waits for the app. The app's answer is no action, so nothing holds it back."""
+    page = OrderPage(out, evidence, base, server)
+    try:
+        assert page.outcome(page.element('First field', 'focus')) == 'accepted'
+        paste, text, press = page.send('edit', command=PASTE), page.send('text', text=' two'), page.element('Press')
+        page.client.wait('read-held')
+        page.unanswered(text)
+        assert page.client.command({'op': 'release-read', 'text': 'one'})['ok']
+        assert [page.outcome(action) for action in (paste, text, press)] == ['accepted'] * 3
+        page.saw('press', first='one two', second='old', wheel='0')
+        page.client.close(endpoints=3)
+    finally:
+        page.dispose()
+
+
+def order_wheel(out, evidence, base, server, rounds=100):
+    """Wheel events leave the browser one by one. An element action follows the last one.
+
+    On one page: Chromium can drop a wheel event right after a navigation, when the scrolling of the old page ends."""
+    page = OrderPage(out, evidence, base, server)
+    busy = busy_machine()
+    try:
+        for count in range(1, rounds + 1):
+            actions = [*(page.send('wheel', x=340, y=40, delta=-120) for _ in range(3)), page.element('Press')]
+            assert [page.outcome(action) for action in actions] == ['accepted'] * len(actions), count
+            page.saw('press', second='old', wheel=str(360 * count))
+        page.client.close(endpoints=3)
+        return {'rounds': rounds}
+    finally:
+        end_processes(busy)
+        page.dispose()
+
+
+def order_list(out, evidence, base, server):
+    """An open drop-down list has a widget of its own. Actions still follow input to it."""
+    page = OrderPage(out, evidence, base, server)
+    try:
+        before = len(page.client.events)
+        page.element('List')
+        shown = page.client.wait('popup', lambda v: v['visible'] and v['width'] > 0, after=before)
+        page.client.wait('update', lambda v: v['geometry'] == shown['geometry'] and page.client.named('Press'), after=before)
+        page.nodes['Press'], _ = page.client.node('Press')
+        moved, press = page.send('pointer', surface=1, x=10, y=10, action='move'), page.element('Press')
+        assert [page.outcome(moved), page.outcome(press)] == ['accepted'] * 2
+        page.saw('press', second='old', wheel='0')
+        page.client.close(endpoints=3)
+    finally:
+        page.dispose()
+
+
+def order_sequences(out, evidence, base, server, rounds=40):
+    """The sequences that T1000 reported, sent without waiting on a busy machine."""
+    page = OrderPage(out, evidence, base, server)
+    busy = busy_machine()
+    try:
+        for count in range(rounds):
+            if count:
+                with server.lock:
+                    server.receipts.clear()
+                page.load(f'{base}/order.html?{count}')
+            actions = [page.element('First field'), page.send('text', text='one'),
+                       page.element('Second field', 'focus'),
+                       page.send('key', key=65, native=38, modifiers=4), page.send('key', key=65, native=38, modifiers=4, up=True),
+                       page.send('text', text='new'),
+                       page.element('Press'),
+                       page.send('pointer', x=40, y=280, action='down'), page.send('pointer', x=40, y=280, action='up'),
+                       page.send('edit', command=SELECT_ALL), page.send('edit', command=COPY)]
+            assert [page.outcome(action) for action in actions] == ['accepted'] * len(actions), count
+            page.saw('press', first='one', second='new', wheel='0')
+            page.saw('copy', selected='true')
+        page.client.close(endpoints=3)
+        return {'rounds': rounds}
+    finally:
+        end_processes(busy)
+        page.dispose()
+
+
 class PrivateBus:
     def __init__(self, root, env):
         root.mkdir()
@@ -528,7 +724,9 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--check', choices=('tree-actions', 'all'), default='all')
     parser.add_argument('--evidence', type=Path, required=True)
-    parser.add_argument('--case', choices=('native', 'scroll-visible', 'many-frames', 'starts', 'popup-starts'),
+    parser.add_argument('--case', choices=('native', 'scroll-visible', 'many-frames', 'starts', 'popup-starts',
+                                           'order-waits', 'order-restart', 'order-paste', 'order-list', 'order-wheel',
+                                           'order-sequences'),
                         help='run one part of tree-actions alone')
     args = parser.parse_args()
     out = args.out.resolve()
@@ -539,6 +737,7 @@ def main():
         partial(Fixture, directory=str(REPO / 'tools/testdata/guest-accessibility')))
     server.lock, server.receipts = threading.Lock(), []
     server.page_held, server.page_release = threading.Event(), threading.Event()
+    server.hold_page, server.frame_release = threading.Event(), threading.Event()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f'http://127.0.0.1:{server.server_port}'
@@ -552,6 +751,12 @@ def main():
         'popup-starts': lambda: [starts(out, evidence / f'popup-starts-{round}', base + '/opener.html',
                                         [('app', 'Open popup'), ('popup', 'Replacement Action')])
                                  for round in range(5)],
+        'order-waits': lambda: order_waits(out, evidence / 'order-waits', base, server),
+        'order-restart': lambda: order_restart(out, evidence / 'order-restart', base, server),
+        'order-paste': lambda: order_paste(out, evidence / 'order-paste', base, server),
+        'order-list': lambda: order_list(out, evidence / 'order-list', base, server),
+        'order-wheel': lambda: order_wheel(out, evidence / 'order-wheel', base, server),
+        'order-sequences': lambda: order_sequences(out, evidence / 'order-sequences', base, server),
     }
     try:
         results = {name: run() for name, run in cases.items() if args.case in (None, name)}

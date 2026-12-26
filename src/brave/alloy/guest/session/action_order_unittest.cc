@@ -1,0 +1,194 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include "brave/alloy/guest/session/action_order.h"
+
+#include <utility>
+
+#include "brave/alloy/guest/session/view_referee.h"
+#include "testing/gtest/include/gtest/gtest.h"
+
+namespace alloy::guest {
+namespace {
+using Way = ActionRoute::Way;
+const ActionRoute kInput{Way::kInput, ""};
+const ActionRoute kButton{Way::kElement, "tree"};
+const ActionRoute kEdit{Way::kEdit, "frame"};
+
+class GuestActionOrder : public testing::Test {
+ protected:
+  void Send(const ActionRoute& route, const std::string& name) {
+    order_->Dispatch([route] { return route; }, [this, name] { sent_.push_back(name); });
+  }
+  std::vector<std::string> Sent() { return std::exchange(sent_, {}); }
+  std::vector<std::pair<ActionRoute, std::function<void()>>> asked_;
+  std::vector<std::string> sent_;
+  std::shared_ptr<ActionOrder> order_ = std::make_shared<ActionOrder>(
+      [this](const ActionRoute& route, const ActionRoute&, std::function<void()> settled) {
+        asked_.emplace_back(route, std::move(settled));
+      });
+};
+using Names = std::vector<std::string>;
+
+TEST_F(GuestActionOrder, OneRouteNeverWaitsAndCostsNoQuestion) {
+  for (const char* name : {"key", "move", "key"}) Send(kInput, name);
+  EXPECT_EQ((Names{"key", "move", "key"}), Sent());
+  EXPECT_TRUE(asked_.empty());
+}
+TEST_F(GuestActionOrder, AnotherRouteWaitsUntilThePageHasHandledTheEarlierOne) {
+  Send(kInput, "text"); Send(kButton, "press"); Send(kInput, "more text");
+  EXPECT_EQ((Names{"text"}), Sent());
+  ASSERT_EQ(1u, asked_.size());
+  EXPECT_EQ(kInput, asked_[0].first);
+  asked_[0].second();
+  EXPECT_EQ((Names{"press"}), Sent());
+  ASSERT_EQ(2u, asked_.size());
+  EXPECT_EQ(kButton, asked_[1].first);
+  asked_[1].second();
+  EXPECT_EQ((Names{"more text"}), Sent());
+  Send(kInput, "again");
+  EXPECT_EQ((Names{"again"}), Sent());
+  EXPECT_EQ(2u, asked_.size());
+}
+TEST_F(GuestActionOrder, ThreeRoutesInARowKeepTheirOrder) {
+  Send(kInput, "click"); Send(kEdit, "select all"); Send(kButton, "press"); Send(kInput, "key");
+  for (size_t turn = 0; turn < 3; ++turn) { ASSERT_EQ(turn + 1, asked_.size()); asked_[turn].second(); }
+  EXPECT_EQ((Names{"click", "select all", "press", "key"}), Sent());
+}
+TEST_F(GuestActionOrder, OnlyTheCurrentAnswerCounts) {
+  Send(kInput, "text"); Send(kButton, "press");
+  const auto answer = asked_[0].second;
+  answer(); answer();
+  EXPECT_EQ((Names{"text", "press"}), Sent());
+  Send(kInput, "more");
+  answer();  // The answer to an older question settles nothing.
+  EXPECT_TRUE(Sent().empty());
+  asked_[1].second();
+  EXPECT_EQ((Names{"more"}), Sent());
+}
+TEST_F(GuestActionOrder, AClosedPipeAnswersAtOnce) {
+  std::vector<ActionRoute> asked;
+  order_ = std::make_shared<ActionOrder>([&](const ActionRoute& route, const ActionRoute&, std::function<void()> settled) {
+    asked.push_back(route); settled();
+  });
+  Send(kInput, "text"); Send(kButton, "press"); Send(kEdit, "copy");
+  EXPECT_EQ((Names{"text", "press", "copy"}), Sent());
+  EXPECT_EQ((std::vector{kInput, kButton}), asked);
+}
+TEST_F(GuestActionOrder, AnActionSentFromInsideAnotherFollowsIt) {
+  order_->Dispatch([] { return kInput; }, [this] {
+    Send(kInput, "inner");
+    sent_.push_back("outer");
+  });
+  EXPECT_EQ((Names{"outer", "inner"}), Sent());
+}
+TEST_F(GuestActionOrder, TheRouteIsChosenWhenItsTurnComes) {
+  // A click moves the focus; the edit that follows goes to the new frame.
+  ActionRoute focused = kEdit;
+  Send(kInput, "click");
+  order_->Dispatch([&] { return focused; }, [this] { sent_.push_back("edit"); });
+  focused = {Way::kEdit, "other frame"};
+  asked_[0].second();
+  EXPECT_EQ((Names{"click", "edit"}), Sent());
+  Send(kButton, "press");
+  ASSERT_EQ(2u, asked_.size());
+  EXPECT_EQ("other frame", asked_[1].first.target);
+}
+TEST_F(GuestActionOrder, WorkSentOutsideTheOrderIsFollowedToo) {
+  Send(kInput, "click");
+  order_->Sent(kEdit);  // For example an edit that a menu chose.
+  Send(kInput, "key");
+  EXPECT_EQ((Names{"click"}), Sent());
+  ASSERT_EQ(1u, asked_.size());
+  EXPECT_EQ(kEdit, asked_[0].first);
+  order_->Sent(kEdit);  // After the question, so its answer does not cover it.
+  asked_[0].second();
+  EXPECT_TRUE(Sent().empty());
+  ASSERT_EQ(2u, asked_.size());
+  asked_[1].second();
+  EXPECT_EQ((Names{"key"}), Sent());
+}
+TEST_F(GuestActionOrder, DroppedActionsNeverLeaveButTheOldRouteStillCounts) {
+  Send(kInput, "text"); Send(kButton, "void");
+  order_->DropWaiting();
+  Send(kButton, "press");
+  EXPECT_EQ((Names{"text"}), Sent());
+  EXPECT_EQ(1u, asked_.size());
+  asked_[0].second();
+  EXPECT_EQ((Names{"press"}), Sent());
+}
+TEST_F(GuestActionOrder, ANewPageOwesNothingToTheOldOne) {
+  Send(kInput, "text"); Send(kButton, "void");
+  order_->Reset();
+  Send(kEdit, "new page");
+  EXPECT_EQ((Names{"text", "new page"}), Sent());
+  asked_[0].second();
+  Send(kButton, "press");
+  EXPECT_TRUE(Sent().empty());
+  EXPECT_EQ(2u, asked_.size());
+}
+TEST_F(GuestActionOrder, AnswersAfterTheViewAreHarmless) {
+  Send(kInput, "text"); Send(kButton, "void");
+  order_.reset();
+  asked_[0].second();
+  EXPECT_EQ((Names{"text"}), Sent());
+}
+TEST_F(GuestActionOrder, OnlySomeInputHasToBeHandledByThePageFirst) {
+  const ActionRoute keys{Way::kInput, InputPart(false)}, pointer{Way::kInput, InputPart(true)};
+  EXPECT_NE(keys, pointer);
+  // Typing after a click in a simple page costs no question to the page.
+  EXPECT_FALSE(PageMustHandleInput(keys, 1, false));
+  EXPECT_FALSE(PageMustHandleInput(pointer, 1, false));
+  // The click can move the focus to another widget, which the key has to follow.
+  EXPECT_TRUE(PageMustHandleInput(keys, 2, false));
+  // Wheel events leave one by one, each when the page has answered the last.
+  EXPECT_TRUE(PageMustHandleInput(keys, 1, true));
+  EXPECT_TRUE(PageMustHandleInput(kButton, 1, false));
+  EXPECT_TRUE(PageMustHandleInput(kEdit, 1, false));
+}
+// The referee ends a waiting action; the order must not send it afterwards.
+TEST_F(GuestActionOrder, AWaitingActionOfAnOldGeometryIsRetiredOnceAndNeverSent) {
+  const Owner owner{1, 2, 3, 4};
+  for (bool navigate : {false, true}) {
+    order_->Reset(); asked_.clear(); sent_.clear();
+    ViewReferee referee(owner.view);
+    std::vector<ViewReferee::Outcome> outcomes;
+    const auto ticket = referee.Admit({owner, 5, ViewReferee::Kind::kInteraction, 1},
+        [&](ViewReferee::Outcome outcome) { outcomes.push_back(outcome); });
+    Send(kInput, "text");
+    order_->Dispatch([] { return kButton; }, [&] {
+      if (referee.Commit(ticket, {}, [&] { sent_.push_back("press"); })) sent_.push_back("claimed");
+    });
+    Owner next = owner;
+    if (navigate) { ++next.document; ++next.generation; }
+    referee.Advance(next, 6);
+    asked_[0].second();
+    EXPECT_EQ((Names{"text"}), Sent());
+    EXPECT_EQ((std::vector{ViewReferee::Outcome::kRetired}), outcomes);
+  }
+}
+
+TEST(GuestUnansweredActions, WaitsForEveryAnswerOfItsTarget) {
+  UnansweredActions actions;
+  int answered = 0;
+  const auto count = [&] { ++answered; };
+  actions.WhenAnswered("tree", count);
+  EXPECT_EQ(1, answered);
+  const auto first = actions.Sent("tree"), second = actions.Sent("tree"), other = actions.Sent("other");
+  actions.WhenAnswered("tree", count);
+  first(); first();
+  EXPECT_EQ(1, answered);
+  second();
+  EXPECT_EQ(2, answered);
+  actions.WhenAnswered("other", count);
+  EXPECT_EQ(2, answered);
+  actions.Reset();
+  EXPECT_EQ(3, answered);
+  const auto next = actions.Sent("other");
+  other();  // An answer from before the reset.
+  actions.WhenAnswered("other", count);
+  EXPECT_EQ(3, answered);
+  next();
+  EXPECT_EQ(4, answered);
+}
+}  // namespace
+}  // namespace alloy::guest

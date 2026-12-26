@@ -505,4 +505,17 @@ bool ViewReferee::CompleteInteraction(uint64_t id, ProviderResult result, uint64
   Deliver(std::move(effects));
   return true;
 }
+ViewReferee::ClaimedEffect InteractionReceipt(
+    std::function<void(Owner, std::string, std::string)> event, Owner owner,
+    stream::InteractionData action, ProviderReply reply) {
+  return [value = std::move(action), event = std::move(event), owner,
+          reply = std::move(reply)](const ViewReferee::Claim& claim) mutable {
+    value.dispatch_us = claim.result ? claim.result->dispatch_us : 0;
+    value.outcome = claim.result ? claim.result->outcome : "retired";
+    std::string receipt;
+    if (stream::PackInteraction(value, &receipt))
+      event(owner, stream::kInteractionOperation, std::move(receipt));
+    reply(claim.result ? claim.result->provider : ProviderResult::kRetired, {});
+  };
+}
 }  // namespace alloy::guest

@@ -44,6 +44,9 @@ try {
        initial.some(e=>e.event==='certificate'&&e.url.startsWith(second)),'real initial certificate callbacks missing');
  let audit=0,controlSequence=0;
  async function command(name){await value(b,'document.title='+JSON.stringify('SSL_PROBE:'+(++controlSequence)+':'+name)+';true')}
+ // The app now locks the profile, which closes this page, often before its answer has
+ // arrived. The app's exit code and PASS line tell whether the lock ended well.
+ async function finish(){try{await command('finish')}catch{}}
  async function settings(){const n=++audit;await command('audit');return until(async()=>{
    const e=await events(),setting=e.find(e=>e.event==='settings'&&e.sequence===n),
      list=e.find(e=>e.event==='embed-list'&&e.sequence===n);
@@ -79,7 +82,7 @@ try {
    check((await settings()).alpha,'the stored exception is gone');
    await command('arm');await command('delete');
    await until(async()=>(await events()).some(e=>e.event==='deleted'),'deletion acknowledgement');
-   await command('release');await command('finish');a.ws.close();b.ws.close();
+   await command('release');await finish();a.ws.close();b.ws.close();
    console.log(JSON.stringify({pass_:true,...proof}));process.exit(0);
  }
  const embedded=scenario.startsWith('embedded'),sessionCase=scenario.includes('resumed');
@@ -145,7 +148,7 @@ try {
  }
  proof.finalServer=await state();
  check(!proof.finalServer.events.some(e=>e.kind==='request'&&e.host==='alpha.test'&&e.path===freshPath),'denied alpha fetched HTTP body');
- await command('finish');a.ws.close();b.ws.close();
+ await finish();a.ws.close();b.ws.close();
  console.log(JSON.stringify({pass_:true,...proof}));
 } catch(error){
  proof.failure=String(error);proof.server=await state();proof.native=await events();

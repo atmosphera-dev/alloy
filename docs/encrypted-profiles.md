@@ -20,7 +20,9 @@ revokes admission and wipes keys. Releasing the last profile reference locks it.
 
 Operations are blocking and run on an embedder background thread. They can run
 before `CefInitialize`, so profile bootstrap does not require constructing an
-ordinary Chromium Profile or opening private preferences first. Browser-context
+ordinary Chromium Profile or opening private preferences first. Have them return
+before calling it: an unlocked profile then opens no file by itself until the engine
+uses it, except for [decay](site-record-decay.md) that comes due. Browser-context
 and native-store binding use the same original profile generation. See the
 [SDK index](experimental-api.md) and [mode selection](profile-modes.md).
 

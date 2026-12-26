@@ -39,7 +39,8 @@ LazyInstances or changing CEF's AtExitManager lifetime. Unknown names remain
 invalid; no prefix-based fallback is used. The graph dies with the sweep.
 The engine also sweeps while unlocked, including before
 `CefInitialize`: its timer checks at intervals no greater than the period or
-60 seconds, whichever is shorter. Scheduling and native teardown can delay
+60 seconds, whichever is shorter. An unlock has just swept, so the first check comes
+one interval later, or at once when the policy changes. Scheduling and native teardown can delay
 completion; this is not a real-time deadline.
 
 Once native owners exist, the same original settings queue handles expiration

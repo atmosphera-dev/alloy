@@ -43,13 +43,20 @@ class EncryptedProfile {
   // barrier. The handler only schedules work and must never block on UI.
   void BindNativeDecay(const std::shared_ptr<RecordFileSystem>& files,
                        std::function<void()> handler);
+  // Removes what crashes and damaged files left in records nobody opens, on a
+  // thread of its own. The engine calls this when it first uses the profile, once
+  // for each unlock. It must not run earlier: an app may unlock before
+  // CefInitialize, whose sandbox check forks and may end the process when another
+  // thread opens a file at that moment. Returns at once and does no file work.
+  void StartCleanup(const std::shared_ptr<RecordFileSystem>& files);
   bool KeysClearedForTesting() const;
 
  private:
   explicit EncryptedProfile(base::FilePath path);
-  void StartDecay(const std::shared_ptr<RecordFileSystem>& files);
-  // Removes what crashes and damaged files left in records nobody opens.
-  void StartCleanup(const std::shared_ptr<RecordFileSystem>& files);
+  // `swept` is the policy that was just read and applied, so that the timer opens
+  // no file before its first interval is over or the policy changes.
+  void StartDecay(const std::shared_ptr<RecordFileSystem>& files, DecayPolicy swept);
+  void ObserveLeftovers(const std::shared_ptr<RecordFileSystem>& files);
   struct DecayState;
   std::shared_ptr<DecayState> decay_;
   std::thread decay_thread_;

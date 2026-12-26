@@ -74,7 +74,8 @@ contexts, wait for `OnRequestContextInitialized` before UI-side setup.
 - **Create, open and lock.** On an app background thread, use
   `AlloyCreateProfile` to create and unlock a new password profile, or use
   `AlloyOpenProfile` and `UnlockWithPassword` (or the original key source)
-  to reopen it. This can run before or after `CefInitialize`; failed unlock
+  to reopen it. This can run before or after `CefInitialize`, but not at the same
+  time; failed unlock
   must keep the profile unavailable. On browser UI use `SetAutoLock` with an
    `AlloyProfileLockHandler`. Set it before context creation to see initial
    trigger availability. Feed trusted app activity with

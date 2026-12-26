@@ -138,7 +138,9 @@ it authenticates every map of the record and removes what is not reachable. It
 runs at the first store open of each record. Reading site settings does not
 start it, because their owner reads one file of every record after unlock. A
 background thread of the open profile walks the records that nobody opens, one
-at a time. It is woken again when a removed file's map could not be read. A
+at a time. It starts when the engine first uses the profile after an unlock, so never
+before `CefInitialize`, whose sandbox check forks and does not bear another thread
+that opens files. It is woken again when a removed file's map could not be read. A
 record that fails for the moment does not hold up the others and is retried
 with growing pauses, eight times at most. A lock stops any such walk between two
 objects. Damage it finds closes the profile, like damage found by any other

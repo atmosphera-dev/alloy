@@ -829,6 +829,13 @@ struct RecordFileSystem::Impl {
                ? FileStatus::kOk : FileStatus::kNoSpace;
   }
 
+  // For a write to |file|. One that adds nothing needs no room.
+  FileStatus CheckRoomToAdd(const Record& record, StorePurpose purpose,
+                            const RecordFileState& file, size_t added) const {
+    return added ? CheckRoom(record, purpose, file.pending_append.size() + added, &file)
+                 : FileStatus::kOk;
+  }
+
   FileStatus FlushAppend(Record& record, RecordFileState& file) {
     if (file.pending_append.empty()) return FileStatus::kOk;
     const auto status = file.contents->Write(file.contents->root().length,
@@ -2052,9 +2059,7 @@ FileStatus RecordFile::Write(uint64_t offset, base::span<const uint8_t> bytes,
   auto status = owner->impl_->CheckHandle(*this, StorageAccess::kWriteRecordFiles,
                                           &record);
   if (status == FileStatus::kOk && room == RecordRoom::kAsk) {
-    status = owner->impl_->CheckRoom(*record, purpose_,
-                                     state_->pending_append.size() + bytes.size(),
-                                     state_.get());
+    status = owner->impl_->CheckRoomToAdd(*record, purpose_, *state_, bytes.size());
   }
   if (status == FileStatus::kOk) status = owner->impl_->FlushAppend(*record, *state_);
   if (status == FileStatus::kOk) {
@@ -2082,8 +2087,7 @@ FileStatus RecordFile::AppendBuffered(base::span<const uint8_t> bytes) {
   auto& pending = state_->pending_append;
   const uint64_t length = state_->contents->root().length + pending.size();
   if (bytes.size() > EncryptedFileContents::kMaxLength - length) return FileStatus::kInvalid;
-  status = owner->impl_->CheckRoom(*record, purpose_, pending.size() + bytes.size(),
-                                   state_.get());
+  status = owner->impl_->CheckRoomToAdd(*record, purpose_, *state_, bytes.size());
   if (status != FileStatus::kOk || bytes.empty()) return status;
   constexpr size_t kLimit = 32768;
   const size_t total = pending.size() + bytes.size();

@@ -162,6 +162,23 @@ TEST_F(RecordFullDiskTest, RefusedWriteChangesNothingAndDeletionWorks) {
   EXPECT_EQ(FileStatus::kOk, fs_->Lock());
 }
 
+TEST_F(RecordFullDiskTest, AnEmptyWriteNeedsNoRoom) {
+  std::shared_ptr<RecordFile> file;
+  ASSERT_EQ(FileStatus::kOk, fs_->OpenFile(cap_, kPurpose, "file", RecordOpen::kCreate, &file));
+  fs_->SetFreeSpaceForTesting([] { return DiskSpace{.bytes = 0}; });
+  EXPECT_EQ(FileStatus::kOk, file->Write(0, {}));
+  EXPECT_EQ(FileStatus::kOk, file->AppendBuffered({}));
+  EXPECT_EQ("", Read(file));
+  Clear();
+  // Also when content that was accepted before is still on its way.
+  ASSERT_EQ(FileStatus::kOk, file->AppendBuffered(base::as_byte_span(std::string_view("tail"))));
+  fs_->SetFreeSpaceForTesting([] { return DiskSpace{.bytes = 0}; });
+  EXPECT_EQ(FileStatus::kOk, file->AppendBuffered({}));
+  EXPECT_EQ(FileStatus::kOk, file->Write(0, {}));
+  EXPECT_EQ(FileStatus::kNoSpace, file->Write(0, base::as_byte_span(std::string_view("x"))));
+  EXPECT_EQ("tail", Read(file));
+}
+
 TEST_F(RecordFullDiskTest, AcceptedWorkKeepsItsRoomUntilItIsPublished) {
   const auto page = base::as_byte_span(std::string_view("page"));
   std::shared_ptr<RecordFile> file;

@@ -1,0 +1,34 @@
+diff --git a/chrome/browser/chrome_browser_main.cc b/chrome/browser/chrome_browser_main.cc
+--- a/chrome/browser/chrome_browser_main.cc
++++ b/chrome/browser/chrome_browser_main.cc
+@@ -864,10 +864,7 @@ std::unique_ptr<content::BrowserMainParts> ChromeBrowserMainParts::Create(
+       std::make_unique<chrome_for_testing::ChromeBrowserMainExtraPartsCft>());
+ #endif
+ 
+-#if BUILDFLAG(USE_ON_DEVICE_MODEL_SERVICE)
+-  main_parts->AddParts(
+-      std::make_unique<ChromeBrowserMainExtraPartsOptimizationGuide>());
+-#endif
++  // No ChromeBrowserMainExtraPartsOptimizationGuide: see GlobalFeatures.
+ 
+   // Always add ChromeBrowserMainExtraPartsGpu last to make sure
+   // GpuDataManager initialization could pick up about:flags settings.
+diff --git a/chrome/browser/global_features.cc b/chrome/browser/global_features.cc
+--- a/chrome/browser/global_features.cc
++++ b/chrome/browser/global_features.cc
+@@ -243,10 +243,11 @@ void GlobalFeatures::PostBrowserProcessInitCore() {
+   optimization_guide_global_feature_ =
+       std::make_unique<optimization_guide::OptimizationGuideGlobalFeature>();
+ 
+-  if (media::IsAudioProcessMlModelUsageEnabled()) {
+-    audio_process_ml_model_forwarder_ =
+-        AudioProcessMlModelForwarder::Create(g_browser_process->local_state());
+-  }
++  // No AudioProcessMlModelForwarder: it waits for a model that only Google's
++  // component updates deliver, and asking for it starts the optimization guide's
++  // on-device model service in every process. Nothing in Alloy uses that service,
++  // and it asks for the free disk space without a pause while the user data
++  // directory does not exist, which is the case in a process without one.
+ 
+   if (base::FeatureList::IsEnabled(
+           safe_browsing::kRelaunchNotificationForAdvancedProtection)) {

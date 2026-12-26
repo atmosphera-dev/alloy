@@ -32,14 +32,31 @@ static void supervisor_lost(int signal_number, siginfo_t* info, void* context) {
   (void)context;
   // Only the supervisor owns the opposite endpoint. It sends no traffic after
   // the admission acknowledgement. EOF or any later traffic ends admission.
-  _exit(125);
+  // The kernel queues the acknowledgement before it raises the event for it, so
+  // that event can arrive after the read and the arming. Only the socket tells
+  // the two apart: it is empty and open exactly when nothing was lost.
+  int saved_errno = errno;
+  char byte;
+  ssize_t result = recv(ALLOY_GUEST_LIVENESS_FD, &byte, 1,
+                        MSG_PEEK | MSG_DONTWAIT);
+  if (result != -1 || (errno != EAGAIN && errno != EWOULDBLOCK))
+    _exit(125);
+  errno = saved_errno;
+}
+
+static int set_liveness_signals_blocked(int how) {
+  sigset_t signals;
+  sigemptyset(&signals);
+  sigaddset(&signals, SIGRTMIN + 6);
+  sigaddset(&signals, SIGIO);
+  return sigprocmask(how, &signals, NULL);
 }
 
 static int arm_liveness(void) {
   struct sigaction action;
   memset(&action, 0, sizeof(action));
   action.sa_sigaction = supervisor_lost;
-  action.sa_flags = SA_SIGINFO;
+  action.sa_flags = SA_SIGINFO | SA_RESTART;
   sigemptyset(&action.sa_mask);
   int signal_number = SIGRTMIN + 6;
   // Linux falls back to SIGIO if the realtime queue is full. Handle both, also
@@ -50,11 +67,7 @@ static int arm_liveness(void) {
       fcntl(ALLOY_GUEST_LIVENESS_FD, F_SETOWN, getpid()) ||
       fcntl(ALLOY_GUEST_LIVENESS_FD, F_SETFL, O_ASYNC | O_NONBLOCK))
     return 0;
-  sigset_t signals;
-  sigemptyset(&signals);
-  sigaddset(&signals, signal_number);
-  sigaddset(&signals, SIGIO);
-  if (sigprocmask(SIG_UNBLOCK, &signals, NULL))
+  if (set_liveness_signals_blocked(SIG_UNBLOCK))
     return 0;
   // Close the acknowledgement-to-arm race. A closed peer must not be admitted
   // just because its EOF occurred before O_ASYNC was installed.
@@ -128,6 +141,16 @@ int alloy_guest_register_runtime(int pre_engine) {
     return 0;
   initialized_process = getpid();
   return arm_liveness();
+}
+
+void alloy_guest_exec_runtime(const char* executable, char** argv) {
+  // The socket stays armed across exec but the handler does not, so any event
+  // would end the new image. Hold them until it has armed the socket itself:
+  // its handler and its own look at the socket then see EOF or later traffic.
+  if (set_liveness_signals_blocked(SIG_BLOCK) ||
+      fcntl(ALLOY_GUEST_LIVENESS_FD, F_SETFD, 0))
+    return;
+  execv(executable, argv);
 }
 
 void alloy_guest_initialize_runtime(void) {

@@ -1,0 +1,149 @@
+diff --git a/include/cef_frame.h b/include/cef_frame.h
+--- a/include/cef_frame.h
++++ b/include/cef_frame.h
+@@ -112,9 +112,8 @@ class CefFrame : public virtual CefBaseRefCounted {
+   virtual void SelectAll() = 0;
+ 
+   ///
+-  /// Save this frame's HTML source to a temporary file and open it in the
+-  /// default text viewing application. This method can only be called from the
+-  /// browser process.
++  /// Does nothing in Alloy, which writes no page content to temporary files and
++  /// starts no other application with it. Use GetSource() to show the source.
+   ///
+   /*--cef()--*/
+   virtual void ViewSource() = 0;
+diff --git a/libcef/browser/browser_host_base.cc b/libcef/browser/browser_host_base.cc
+--- a/libcef/browser/browser_host_base.cc
++++ b/libcef/browser/browser_host_base.cc
+@@ -1480,18 +1480,6 @@ bool CefBrowserHostBase::Navigate(const content::OpenURLParams& params) {
+   return true;
+ }
+ 
+-void CefBrowserHostBase::ViewText(const std::string& text) {
+-  if (!CEF_CURRENTLY_ON_UIT()) {
+-    CEF_POST_TASK(CEF_UIT,
+-                  base::BindOnce(&CefBrowserHostBase::ViewText, this, text));
+-    return;
+-  }
+-
+-  if (platform_delegate_) {
+-    platform_delegate_->ViewText(text);
+-  }
+-}
+-
+ void CefBrowserHostBase::RunFileChooserForBrowser(
+     const blink::mojom::FileChooserParams& params,
+     CefFileDialogManager::RunFileChooserCallback callback) {
+diff --git a/libcef/browser/browser_host_base.h b/libcef/browser/browser_host_base.h
+--- a/libcef/browser/browser_host_base.h
++++ b/libcef/browser/browser_host_base.h
+@@ -339,7 +339,6 @@ class CefBrowserHostBase : public CefBrowserHost,
+       base::RepeatingCallback<void(int)> guest_no_navigation = {},
+       base::RepeatingCallback<bool()> guest_wanted = {});
+   virtual void OnSetFocus(cef_focus_source_t source) = 0;
+-  void ViewText(const std::string& text);
+ 
+   // Calls CefFileDialogManager methods.
+   void RunFileChooserForBrowser(
+diff --git a/libcef/browser/frame_host_impl.cc b/libcef/browser/frame_host_impl.cc
+--- a/libcef/browser/frame_host_impl.cc
++++ b/libcef/browser/frame_host_impl.cc
+@@ -39,19 +39,6 @@ void StringVisitCallback(CefRefPtr<CefStringVisitor> visitor,
+                      visitor));
+ }
+ 
+-void ViewTextCallback(CefRefPtr<CefFrameHostImpl> frame,
+-                      base::ReadOnlySharedMemoryRegion response) {
+-  if (auto browser = frame->GetBrowser()) {
+-    string_util::ExecuteWithScopedCefString(
+-        std::move(response),
+-        base::BindOnce(
+-            [](CefRefPtr<CefBrowser> browser, const CefString& str) {
+-              CefBrowserHostBase::FromBrowser(browser)->ViewText(str);
+-            },
+-            browser));
+-  }
+-}
+-
+ using CefFrameHostImplCommand = void (CefFrameHostImpl::*)();
+ using WebContentsCommand = void (content::WebContents::*)();
+ 
+@@ -153,9 +140,8 @@ void CefFrameHostImpl::SelectAll() {
+ }
+ 
+ void CefFrameHostImpl::ViewSource() {
+-  SendCommandWithResponse(
+-      "GetSource",
+-      base::BindOnce(&ViewTextCallback, CefRefPtr<CefFrameHostImpl>(this)));
++  // Does nothing: it wrote the page to a file outside every site record and
++  // started another program with it. An application can show GetSource() itself.
+ }
+ 
+ void CefFrameHostImpl::GetSource(CefRefPtr<CefStringVisitor> visitor) {
+diff --git a/libcef/browser/menu_manager.cc b/libcef/browser/menu_manager.cc
+--- a/libcef/browser/menu_manager.cc
++++ b/libcef/browser/menu_manager.cc
+@@ -428,8 +428,7 @@ void CefMenuManager::CreateDefaultModel() {
+ 
+     model_->AddSeparator();
+     model_->AddItem(MENU_ID_PRINT, GetLabel(IDS_CONTENT_CONTEXT_PRINT));
+-    model_->AddItem(MENU_ID_VIEW_SOURCE,
+-                    GetLabel(IDS_CONTENT_CONTEXT_VIEWPAGESOURCE));
++    // No MENU_ID_VIEW_SOURCE: CefFrame::ViewSource() does nothing in Alloy.
+ 
+     if (!browser_->CanGoBack()) {
+       model_->SetEnabled(MENU_ID_BACK, false);
+diff --git a/libcef/browser/native/browser_platform_delegate_native_linux.cc b/libcef/browser/native/browser_platform_delegate_native_linux.cc
+--- a/libcef/browser/native/browser_platform_delegate_native_linux.cc
++++ b/libcef/browser/native/browser_platform_delegate_native_linux.cc
+@@ -191,38 +191,6 @@ void CefBrowserPlatformDelegateNativeLinux::SizeTo(int width, int height) {
+ #endif  // BUILDFLAG(SUPPORTS_OZONE_X11)
+ }
+ 
+-void CefBrowserPlatformDelegateNativeLinux::ViewText(const std::string& text) {
+-  char buff[] = "/tmp/CEFSourceXXXXXX";
+-  int fd = mkstemp(buff);
+-
+-  if (fd == -1) {
+-    return;
+-  }
+-
+-  FILE* srcOutput = fdopen(fd, "w+");
+-  if (!srcOutput) {
+-    return;
+-  }
+-
+-  if (fputs(text.c_str(), srcOutput) < 0) {
+-    fclose(srcOutput);
+-    return;
+-  }
+-
+-  fclose(srcOutput);
+-
+-  std::string newName(buff);
+-  newName.append(".txt");
+-  if (rename(buff, newName.c_str()) != 0) {
+-    return;
+-  }
+-
+-  std::string openCommand("xdg-open ");
+-  openCommand += newName;
+-
+-  [[maybe_unused]] int result = system(openCommand.c_str());
+-}
+-
+ bool CefBrowserPlatformDelegateNativeLinux::HandleKeyboardEvent(
+     const input::NativeWebKeyboardEvent& event) {
+   // TODO(cef): Is something required here to handle shortcut keys?
+diff --git a/libcef/browser/native/browser_platform_delegate_native_linux.h b/libcef/browser/native/browser_platform_delegate_native_linux.h
+--- a/libcef/browser/native/browser_platform_delegate_native_linux.h
++++ b/libcef/browser/native/browser_platform_delegate_native_linux.h
+@@ -29,7 +29,6 @@ class CefBrowserPlatformDelegateNativeLinux
+   void SetFocus(bool setFocus) override;
+   void NotifyMoveOrResizeStarted() override;
+   void SizeTo(int width, int height) override;
+-  void ViewText(const std::string& text) override;
+   bool HandleKeyboardEvent(const input::NativeWebKeyboardEvent& event) override;
+   CefEventHandle GetEventHandle(
+       const input::NativeWebKeyboardEvent& event) const override;

@@ -180,6 +180,14 @@ settings](guard-api.md) for Alloy's app-owned networking and policy APIs.
 | 132 | `CefSettings.chrome_policy_id` | Retained with Alloy qualification | Local platform policy remains separate from unsupported cloud management transport. |
 | 133 | `CefDisplayHandler::OnContentsBoundsChange` | Retained with Alloy qualification | Handle bounds in the embedder or OSR integration; no Chrome Views default placement. |
 
+## Page source
+
+This row is not part of the 133 surveyed exceptions either.
+
+| # | API | Disposition | Alloy behavior or replacement |
+|---|---|---|---|
+| 140 | `CefFrame::ViewSource`, `MENU_ID_VIEW_SOURCE` | Runtime-curtailed | The call does nothing and the default context menu has no such item. CEF wrote the page to a file in `/tmp` and opened it with another program. Use `CefFrame::GetSource` and show the text in the app. |
+
 ## Added in Chromium 158
 
 These rows are not part of the 133 surveyed exceptions. They describe API that

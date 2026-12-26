@@ -208,9 +208,12 @@ browser process: the storage service never gets files or keys. The code is
 | 2 | Save | As in Chromium: about 5 s after a change, at once when the last page is gone. Every commit is durable (`synchronous=FULL`). A killed browser can lose what was not yet committed |
 | 3 | Lock, quit, context released | The pipes of all pages are read to their end, then everything is committed and the database is closed |
 | 4 | Damage | The profile closes with an error. The page gets no answer, the file is not changed, and no empty or in-memory database takes its place |
-| 5 | Full disk | The profile stays open. New or longer values are refused the way values over the quota are. Values accepted just before are written when there is room, but are lost if the site or the profile is closed first |
-| 6 | Site set to "session only" | Stays in memory. What the record holds from before is deleted when a page of the origin next opens |
-| 7 | Embedded sites, nonce and cross-site-ancestor keys, other partitions, memory and stateless contexts | Never reach a record |
+| 5 | Full disk, site with a database | The profile stays open. New or longer values are refused the way values over the quota are. Values accepted just before are written when there is room, but are lost if the site or the profile is closed first |
+| 6 | Full disk, site without a database | The page sees empty storage and every value is refused. That lasts until its pages are closed, also when there is room again |
+| 7 | A database that cannot be opened for lack of room | Treated like damage: the profile closes with an error, the page gets no answer, and nothing is replaced |
+| 8 | Clearing, for example `Clear-Site-Data` | Removes the values also from the file. On a full disk it can fail, and Chromium's clearing has no way to report that. Deleting the site record always works and reports |
+| 9 | Site set to "session only" | Stays in memory. What the record holds from before is deleted when a page of the origin next opens |
+| 10 | Embedded sites, nonce and cross-site-ancestor keys, other partitions, memory and stateless contexts | Never reach a record |
 
 sessionStorage stays in memory in the storage service. It ends with its tab and is
 never restored after a restart. A page that uses localStorage for the first time

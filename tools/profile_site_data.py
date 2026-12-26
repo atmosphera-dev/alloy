@@ -69,8 +69,10 @@ async function seed(tag){
 // A page, a worker and their requests that go on setting data until they are ended.
 async function write(){
   setInterval(()=>{localStorage.setItem(name('local'),'sdmark_late');
-    document.cookie=name('cookie')+'=sdmark_late; Path=/; Max-Age=86400';
-    putRecord('sdmark_late','relaxed').catch(()=>{})},10);
+    document.cookie=name('cookie')+'=sdmark_late; Path=/; Max-Age=86400'},10);
+  // One record after another: writes that nobody waits for pile up in the browser
+  // without limit, and a deletion then waits behind the messages of all other pages.
+  (async()=>{for(;;){await putRecord('sdmark_late','relaxed').catch(()=>{});await new Promise(r=>setTimeout(r,10))}})();
   const worker=new Worker('/worker.js');
   await new Promise((resolve,reject)=>{worker.onmessage=resolve;worker.onerror=()=>reject(Error('worker'))});
   (async()=>{for(;;)await(await fetch('/set?value=sdmark_late&scheme='+scheme)).text()})().catch(()=>{});

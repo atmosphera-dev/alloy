@@ -26,11 +26,11 @@ REPO = Path(__file__).resolve().parents[1]
 W = workspace_path(REPO)
 DRIVE = r'''
 import {readFile} from 'node:fs/promises';
-const [port,first,second,eventLog,control,scenario]=process.argv.slice(1);
+const [port,first,second,eventLog,serverControl,scenario]=process.argv.slice(1);
 ''' + CDP_HELPERS + r'''
 async function events(){return(await readFile(eventLog,'utf8')).split('\n')
  .filter(l=>l.startsWith('SSL_EVENT ')).map(l=>JSON.parse(l.slice(10)))}
-async function state(action='state'){return(await(await fetch(control+'/'+action)).json())}
+async function state(action='state'){return(await(await fetch(serverControl+'/'+action)).json())}
 const proof={scenario};let beta;
 try {
  const pages=await until(async()=>{const p=await pageTargets();return p.length===2&&

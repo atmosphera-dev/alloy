@@ -1383,6 +1383,11 @@ class HostApp final : public CefApp, public CefBrowserProcessHandler {
       command->AppendSwitchWithValue("use-angle", "swiftshader");
     }
     command->AppendSwitch("disable-breakpad");
+    // The browser and Blink both drop input while they hold back a page's first
+    // picture, so that nobody clicks on something unseen. An action here names
+    // its document and geometry, so an old one is retired already, and a new one
+    // must not be lost.
+    command->AppendSwitch("allow-pre-commit-input");
     // Brave disables this native web API by default. The dedicated guest has
     // app-owned external-file adapters; ordinary in-process apps stay unchanged.
     auto features = command->GetSwitchValue("enable-features").ToString();

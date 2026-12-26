@@ -194,6 +194,9 @@ each held touch receives one native cancellation using its last event, and
 mouse capture is released once. Held state is cleared before native reentry,
 so the replacement epoch may safely reuse the same touch ID.
 
+Input also reaches a page that has not shown its first picture yet, for example
+while it waits for a style sheet.
+
 Methods return an ordered view-local event ID, or zero when unqueued.
 OnInteraction reports actual native accepted/rejected dispatch, original app
 capture time/source and session-clock dispatch/refusal time. App and agent

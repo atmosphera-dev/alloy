@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+// The style sheet below holds back the first picture; the listeners are ready before it.
+const seen = [];
+for (const name of ['mousedown', 'mouseup', 'keydown'])
+  addEventListener(name, () => { seen.push(name); document.title = 'HELD:' + seen.join(); });
+document.title = 'HELD:';
+</script>
+<link rel="stylesheet" href="held.css">
+<p>First picture</p>

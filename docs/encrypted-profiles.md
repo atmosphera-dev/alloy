@@ -218,14 +218,18 @@ never a key, a file or a path.
   closes with an error, the request ends with its context, and the database stays
   as it is: record mode never erases or recreates one.
 - **Saving.** A save starts about one second after the first change and before a
-  lock, for all sites in one publication. A killed process loses the changes of
-  that second and of a save that has not finished. The databases do not sync by themselves: a publication is the
-  content of all files at one moment, so SQLite recovers as after a process end.
+  lock, for all sites in one publication. Only one save runs at a time. What changes
+  meanwhile goes into the next one, so a flush, a deletion or a lock waits for two
+  saves at most. A killed process loses the changes of the last second and of a
+  running save, and changes of a site whose database was still being opened. The
+  databases do not sync by themselves: a publication is the content of all files at
+  one moment, so SQLite recovers as after a process end.
 - **"Session only" sites.** Their cookies are never written, so nothing is left
   after a crash or a kill either. When the setting is chosen for a site that has
   stored cookies, they are deleted from the record with the next save, about a
-  second later, and stay usable until the session ends. If the process ends before that is saved, the next load drops
-  them before any request can use them.
+  second later, and stay usable until the session ends. If the process ends before
+  that is saved, or the disk is full, they stay in the record until the site's
+  cookies are loaded again. That load drops them before any request can use them.
 - **Network process crash.** The new process loads only after every message of the
   old one has been handled and saved.
 - **Deletion.** The network process ends its part with a flush through the same

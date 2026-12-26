@@ -380,8 +380,14 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
   }
 
   // Every changed database commits, and one publication makes all of them last.
+  // One save at a time: on a busy disk they would queue up faster than they end,
+  // and a flush, on which a deletion and a lock wait, would come after all of them.
   void Save() {
     save_timer_.Stop();
+    if (saves_running_) {
+      save_again_ = true;
+      return;
+    }
     std::vector<std::string> domains;
     std::vector<scoped_refptr<net::SQLitePersistentCookieStore>> stores;
     for (auto& [domain, site] : sites_) {
@@ -416,6 +422,7 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
       if (const auto site = sites_.find(domain); site != sites_.end()) site->second.saving = false;
     CloseIdle();
     for (auto& done : flushes) std::move(done).Run();
+    if (std::exchange(save_again_, false)) Save();
   }
 
   // Databases that have been published close without writing anything.
@@ -482,6 +489,8 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
   std::map<std::string, Site> sites_;
   std::vector<base::OnceClosure> flushes_;
   size_t saves_running_ = 0;
+  // Something asked for a save while one was running.
+  bool save_again_ = false;
   uint64_t uses_ = 0;
   base::OneShotTimer save_timer_;
   base::WeakPtrFactory<Jar> weak_factory_{this};

@@ -3,6 +3,7 @@
 #include "brave/alloy/site_records/record_cookie_store.h"
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <optional>
@@ -16,6 +17,8 @@
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/callback_helpers.h"
+#include "base/strings/string_number_conversions.h"
+#include "base/synchronization/waitable_event.h"
 #include "base/task/bind_post_task.h"
 #include "base/test/bind.h"
 #include "base/test/task_environment.h"
@@ -289,6 +292,37 @@ TEST_F(RecordCookieStoreTest, ChangesAreSavedShortlyAfterTheyHappen) {
   pipe_->Delete(kept);
   Flush();
   EXPECT_EQ((Expected{{"beta.test other", "three"}}), LoadCopy());
+}
+
+// A deletion and a lock wait for a flush. On a busy disk it must not come after one
+// save for every second that has passed.
+TEST_F(RecordCookieStoreTest, SavesAskedForDuringASaveBecomeOne) {
+  pipe_->Add(Cookie(a_, "first", "one"));
+  Flush();
+  base::WaitableEvent started, go_on;
+  std::atomic<int> publications = 0;
+  files_->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
+    if (fence == PublishFence::kRootRenamed && ++publications == 1) {
+      started.Signal();
+      go_on.Wait();
+    }
+    return FileStatus::kOk;
+  });
+  std::vector<base::test::TestFuture<void>> flushed(20);
+  for (size_t i = 0; i < flushed.size(); ++i) {
+    pipe_->Add(Cookie(a_, "cookie" + base::NumberToString(i), "later"));
+    pipe_->Flush(flushed[i].GetCallback());
+    if (!i) started.Wait();
+  }
+  pipe_.FlushForTesting();
+  EXPECT_FALSE(flushed.back().IsReady());
+  go_on.Signal();
+  for (auto& flush : flushed) EXPECT_TRUE(flush.Wait());
+  EXPECT_EQ(2, publications);
+  files_->SetFaultForTesting({});
+  const auto saved = LoadCopy();
+  EXPECT_EQ(flushed.size() + 1, saved.size());
+  EXPECT_TRUE(saved.contains("www.alpha.test cookie19"));
 }
 
 TEST_F(RecordCookieStoreTest, TheNextPipeSeesTheLastMessagesOfThePreviousOne) {

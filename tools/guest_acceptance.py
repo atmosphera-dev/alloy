@@ -143,6 +143,8 @@ PROBES = (
     Probe('profile-store', (5,), 'profile_store_probe.py', ('--out', '{out}'), ('PASS profile-core-api',)),
     Probe('regular-downloads', (5,), 'regular_download_probe.py',
           ('--out', '{out}', '--evidence', '{case}'), ('REGULAR_DOWNLOADS_PASS',)),
+    Probe('regular-devtools', (5,), 'regular_devtools_probe.py',
+          ('--out', '{out}', '--evidence', '{case}'), ('REGULAR_DEVTOOLS_PASS',)),
     Probe('store-inventory', (5,), 'store_inventory_probe.py', ('--out', '{out}'), ('PASS store-inventory',)),
     Probe('keyring', (5,), 'test_keyring.py',
           ('--root', '{case}/keyring', '--', sys.executable, '{tools}/keyring_probe.py',

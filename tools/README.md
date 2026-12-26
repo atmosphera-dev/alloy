@@ -482,6 +482,27 @@ python3 repo/tools/regular_download_probe.py --out src/out/Release_Alloy \
     --evidence evidence/regular-downloads
 ```
 
+`regular_devtools_probe.py` checks in-process DevTools in regular off-screen
+views: stateless, memory and encrypted contexts, one app process per case, no
+debugging port. Its app sends with `SendDevToolsMessage`, and the cases read
+only `OnDevToolsMessage`. They cover the tree with shadow roots, the element at a
+point, boxes, style edits with undo, a private world with a binding, tree events,
+the session's life cycle, listening sockets and traces on disk.
+
+```sh
+python3 repo/tools/regular_devtools_probe.py --out src/out/Release_Alloy \
+    --evidence evidence/regular-devtools
+```
+
+With `--sdk` instead of `--out` it needs no Chromium build, only CMake, a C++20
+compiler and an unpacked [SDK archive](sdk_linux/README.md). Where AppArmor
+restricts user namespaces, set up the SDK's `chrome-sandbox` first.
+
+```sh
+python3 repo/tools/regular_devtools_probe.py --sdk sdk/alloy-0.2.0-linux-x64 \
+    --evidence evidence/regular-devtools-sdk
+```
+
 `portal_probe.py -- COMMAND` runs a browser command on a private session bus and
 fails if it asks the desktop portals for a proxy or for the network state:
 

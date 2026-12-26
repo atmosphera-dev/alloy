@@ -92,6 +92,8 @@ source_set("record_files") {
   sources = [
     "authenticated_objects.cc",
     "authenticated_objects.h",
+    "commit_barrier.cc",
+    "commit_barrier.h",
     "encrypted_file_contents.cc",
     "encrypted_file_contents.h",
     "encrypted_tree.cc",
@@ -395,6 +397,7 @@ test("alloy_site_records_unittests") {
     "renderer_cache_unittest.cc",
     "stateless_network_unittest.cc",
     "authenticated_objects_unittest.cc",
+    "commit_barrier_unittest.cc",
     "encrypted_file_contents_unittest.cc",
     "encrypted_profile_unittest.cc",
     "profile_auto_lock_unittest.cc",

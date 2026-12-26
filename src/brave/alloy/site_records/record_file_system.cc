@@ -11,6 +11,7 @@
 #include <tuple>
 #include <utility>
 
+#include "brave/alloy/site_records/commit_barrier.h"
 #include "brave/alloy/site_records/encrypted_tree.h"
 #include "url/gurl.h"
 
@@ -259,6 +260,8 @@ struct RecordFileState {
   ~RecordFileState() { Cleanse(pending_append); }
   bool linked = true;
   bool dirty = false;
+  // Changes elsewhere that this file can undo. See RecordFile::HoldRoom().
+  std::atomic<uint64_t> held_bytes{0};
   size_t handles = 0;
   std::map<const RecordFile*, RecordFileLock> locks;
 };
@@ -306,7 +309,10 @@ struct RecordFileSystem::Impl {
   };
 
   explicit Impl(SecretKey key) : profile_key(std::move(key)) {}
-  mutable std::mutex mutex;
+  // The commit barrier. Every read, change and publication happens behind it.
+  mutable CommitBarrier mutex;
+  // The last publication of this process contains what these holders did.
+  std::optional<uint64_t> published_through;
   bool open = true;
   FileStatus failure = FileStatus::kOk;
   SecretKey profile_key;
@@ -766,20 +772,38 @@ struct RecordFileSystem::Impl {
     }
   }
 
+  // Everything accepted that the disk still has to take, except what |writer|
+  // buffers: its next write counts that itself.
+  uint64_t PromisedBytes(const RecordFileState* writer) const {
+    uint64_t bytes = catalogue_objects->staged_bytes();
+    for (const auto& [id, record] : records) {
+      bytes += record->objects->staged_bytes();
+      for (const auto& [file_id, file] : record->files) {
+        if (file->dirty) {
+          bytes += SealedEntryBound();
+        }
+        if (file.get() != writer && !file->pending_append.empty()) {
+          bytes += SealedContentBound(file->pending_append.size());
+        }
+        if (const uint64_t held = file->held_bytes) {
+          bytes += SealedContentBound(held);
+        }
+      }
+    }
+    return bytes;
+  }
+
   // Asked before a store adds data, so that a full disk is an answer to the
   // store and not a failed publication, which has to close the profile. The
   // settings owner is not asked: it lives on the reserve, like deletion.
   FileStatus CheckRoom(const Record& record, StorePurpose purpose,
-                       uint64_t bytes) const {
+                       uint64_t bytes,
+                       const RecordFileState* writer = nullptr) const {
     if (record.profile_private || purpose == StorePurpose::kSiteSettings) {
       return FileStatus::kOk;
     }
-    uint64_t staged = catalogue_objects->staged_bytes();
-    for (const auto& [id, other] : records) {
-      staged += other->objects->staged_bytes();
-    }
-    return HasRoomToWrite(free_space ? free_space() : root->FreeSpace(), staged,
-                          bytes)
+    return HasRoomToWrite(free_space ? free_space() : root->FreeSpace(),
+                          PromisedBytes(writer), bytes)
                ? FileStatus::kOk : FileStatus::kNoSpace;
   }
 
@@ -833,6 +857,19 @@ struct RecordFileSystem::Impl {
     return status;
   }
 
+  // For a caller that only wants its own changes durable. |before| is how many
+  // holders had left the barrier when it asked, so its changes are among theirs.
+  // If a publication covered those while the caller waited, another one would add
+  // nothing for it. A failed publication has set |failure|, for every waiter.
+  FileStatus CommitSince(uint64_t before) {
+    const auto admitted = Admission();
+    if (admitted != FileStatus::kOk) return admitted;
+    if (published_through && *published_through >= before) {
+      return FileStatus::kOk;
+    }
+    return Commit();
+  }
+
   FileStatus CommitRoots(bool retiring_key) {
     auto status = Admission();
     if (status != FileStatus::kOk) {
@@ -843,6 +880,9 @@ struct RecordFileSystem::Impl {
     }
     auto next_catalogue = catalogue;
     ObjectUpdate catalogue_update(*catalogue_objects);
+    // One step at a time for all changed records: their objects, then their
+    // directories, then the catalogue that names them, then the root.
+    std::vector<ObjectDirectory*> changed;
     for (auto& [id, record] : records) {
       auto names = record->names;
       ObjectUpdate names_update(*record->objects);
@@ -861,10 +901,15 @@ struct RecordFileSystem::Impl {
       record->names = names;
       names_update.Accept();
       if (record->dirty) {
-        status = record->objects->Sync();
-        if (status != FileStatus::kOk) {
-          return status;
-        }
+        changed.push_back(record->objects.get());
+      }
+    }
+    status = ObjectDirectory::SyncAll(changed);
+    if (status != FileStatus::kOk) {
+      return status;
+    }
+    for (auto& [id, record] : records) {
+      if (record->dirty) {
         status = PutRecord(*record, &next_catalogue, &catalogue_update);
         if (status != FileStatus::kOk) {
           return status;
@@ -905,16 +950,20 @@ struct RecordFileSystem::Impl {
       // must complete authenticated cleanup before admitting records again.
       return FileStatus::kCommitUncertain;
     }
+    std::vector<ObjectDirectory*> all;
     for (auto& [id, record] : records) {
-      status = record->objects->UnlinkObsolete();
-      if (status != FileStatus::kOk) {
-        return FileStatus::kCommitUncertain;
-      }
+      all.push_back(record->objects.get());
+    }
+    if (ObjectDirectory::UnlinkAllObsolete(all) != FileStatus::kOk) {
+      return FileStatus::kCommitUncertain;
+    }
+    for (auto& [id, record] : records) {
       record->dirty = false;
       for (auto& [file_id, file] : record->files) {
         file->dirty = false;
       }
     }
+    published_through = mutex.completed();
     return FileStatus::kOk;
   }
 
@@ -1197,7 +1246,8 @@ FileStatus RecordFileSystem::ReadBootstrap(const base::FilePath& path,
 
 FileStatus RecordFileSystem::Lock() {
   impl_->locking = true;
-  std::lock_guard lock(impl_->mutex);
+  // Keys go before anyone else gets another turn.
+  std::lock_guard lock(impl_->mutex.urgent());
   if (!impl_->open) {
     return FileStatus::kOk;
   }
@@ -1228,8 +1278,9 @@ std::vector<uint8_t> RecordFileSystem::bootstrap() const {
   return impl_->public_bootstrap;
 }
 FileStatus RecordFileSystem::Sync() {
+  const auto before = impl_->mutex.completed();
   std::lock_guard lock(impl_->mutex);
-  return impl_->Observe(impl_->Commit());
+  return impl_->Observe(impl_->CommitSince(before));
 }
 void RecordFileSystem::SetLeftoverObserver(std::function<void()> observer) {
   std::lock_guard lock(impl_->mutex);
@@ -1510,7 +1561,8 @@ FileStatus RecordFileSystem::RetireRecordWithSettings(
     base::UnguessableToken id, base::span<const SettingsReplacement> replacements,
     base::UnguessableToken* ticket, std::optional<int64_t> unchanged_visit) {
   if (!ticket) return FileStatus::kInvalid;
-  std::unique_lock lock(impl_->mutex);
+  // Stores that write without a pause must not keep a deletion waiting.
+  std::lock_guard lock(impl_->mutex.urgent());
   auto status = impl_->Admission();
   if (status != FileStatus::kOk) {
     return status;
@@ -1909,6 +1961,14 @@ size_t RecordFileSystem::StagedBytesForTesting() const {
   return bytes;
 }
 
+size_t RecordFileSystem::WaitingForTesting() const {
+  return impl_->mutex.waiting();
+}
+
+uint64_t RecordFileSystem::OvertakenForTesting() const {
+  return impl_->mutex.overtaken();
+}
+
 bool RecordFileSystem::LockRequestedForTesting() const {
   return impl_->locking;
 }
@@ -1959,7 +2019,8 @@ FileStatus RecordFile::Read(uint64_t offset, base::span<uint8_t> bytes,
   return owner->impl_->Observe(status);
 }
 
-FileStatus RecordFile::Write(uint64_t offset, base::span<const uint8_t> bytes) {
+FileStatus RecordFile::Write(uint64_t offset, base::span<const uint8_t> bytes,
+                             RecordRoom room) {
   const auto owner = owner_.lock();
   if (!owner) {
     return FileStatus::kDenied;
@@ -1968,9 +2029,10 @@ FileStatus RecordFile::Write(uint64_t offset, base::span<const uint8_t> bytes) {
   RecordFileSystem::Impl::Record* record;
   auto status = owner->impl_->CheckHandle(*this, StorageAccess::kWriteRecordFiles,
                                           &record);
-  if (status == FileStatus::kOk) {
+  if (status == FileStatus::kOk && room == RecordRoom::kAsk) {
     status = owner->impl_->CheckRoom(*record, purpose_,
-                                     state_->pending_append.size() + bytes.size());
+                                     state_->pending_append.size() + bytes.size(),
+                                     state_.get());
   }
   if (status == FileStatus::kOk) status = owner->impl_->FlushAppend(*record, *state_);
   if (status == FileStatus::kOk) {
@@ -1983,6 +2045,11 @@ FileStatus RecordFile::Write(uint64_t offset, base::span<const uint8_t> bytes) {
   return owner->impl_->Observe(status);
 }
 
+void RecordFile::HoldRoom(uint64_t bytes) {
+  // Not behind the barrier: SQLite changes this with every journal write.
+  state_->held_bytes = bytes;
+}
+
 FileStatus RecordFile::AppendBuffered(base::span<const uint8_t> bytes) {
   const auto owner = owner_.lock();
   if (!owner) return FileStatus::kDenied;
@@ -1990,25 +2057,35 @@ FileStatus RecordFile::AppendBuffered(base::span<const uint8_t> bytes) {
   RecordFileSystem::Impl::Record* record;
   auto status = owner->impl_->CheckHandle(*this, StorageAccess::kWriteRecordFiles, &record);
   if (status != FileStatus::kOk) return status;
-  const uint64_t length = state_->contents->root().length + state_->pending_append.size();
+  auto& pending = state_->pending_append;
+  const uint64_t length = state_->contents->root().length + pending.size();
   if (bytes.size() > EncryptedFileContents::kMaxLength - length) return FileStatus::kInvalid;
-  status = owner->impl_->CheckRoom(*record, purpose_,
-                                   state_->pending_append.size() + bytes.size());
-  if (status != FileStatus::kOk) return status;
+  status = owner->impl_->CheckRoom(*record, purpose_, pending.size() + bytes.size(),
+                                   state_.get());
+  if (status != FileStatus::kOk || bytes.empty()) return status;
   constexpr size_t kLimit = 32768;
-  state_->pending_append.reserve(kLimit);  // Never reallocate uncleansed data.
-  while (!bytes.empty()) {
-    const size_t amount = std::min(bytes.size(), kLimit - state_->pending_append.size());
-    const auto part = bytes.first(amount);
-    state_->pending_append.insert(state_->pending_append.end(), part.begin(), part.end());
-    state_->dirty = true;
-    state_->entry.modified_us = NowMicros();
-    bytes = bytes.subspan(amount);
-    if (state_->pending_append.size() == kLimit) {
-      status = owner->impl_->FlushAppend(*record, *state_);
-      if (status != FileStatus::kOk) return owner->impl_->Observe(status);
+  const size_t total = pending.size() + bytes.size();
+  // Full pieces go to the file in one write, which changes nothing if it fails.
+  // The rest fits into the buffer, and that cannot fail.
+  if (const size_t full = total - total % kLimit) {
+    auto content = bytes.first(full - pending.size());
+    bytes = bytes.subspan(content.size());
+    WipedBytes joined;
+    if (!pending.empty()) {
+      joined.bytes.reserve(full);
+      joined.bytes.insert(joined.bytes.end(), pending.begin(), pending.end());
+      joined.bytes.insert(joined.bytes.end(), content.begin(), content.end());
+      content = joined.bytes;
     }
+    status = state_->contents->Write(state_->contents->root().length, content);
+    if (status != FileStatus::kOk) return owner->impl_->Observe(status);
+    Cleanse(pending);
+    pending.clear();
   }
+  pending.reserve(kLimit);  // Never reallocate uncleansed data.
+  pending.insert(pending.end(), bytes.begin(), bytes.end());
+  state_->dirty = true;
+  state_->entry.modified_us = NowMicros();
   return FileStatus::kOk;
 }
 
@@ -2063,12 +2140,14 @@ FileStatus RecordFile::Sync() {
   if (!owner) {
     return FileStatus::kDenied;
   }
+  const auto before = owner->impl_->mutex.completed();
   std::lock_guard lock(owner->impl_->mutex);
   RecordFileSystem::Impl::Record* record;
   const auto status = owner->impl_->CheckHandle(*this,
       StorageAccess::kWriteRecordFiles, &record);
-  return status == FileStatus::kOk ? owner->impl_->Observe(owner->impl_->Commit())
-                                    : status;
+  return status == FileStatus::kOk
+             ? owner->impl_->Observe(owner->impl_->CommitSince(before))
+             : status;
 }
 
 /// Close clean handles under read admission; dirty linked handles still require writable commit.

@@ -1,0 +1,68 @@
+--- a/ui/accessibility/ax_tree.cc
++++ b/ui/accessibility/ax_tree.cc
+@@ -1205,7 +1205,11 @@
+ }
+ 
+ bool AXTree::Unserialize(const AXTreeUpdate& update) {
+-#if AX_FAIL_FAST_BUILD() && !defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION)
++  // Alloy ships builds that are not official ones. The updates come from
++  // renderers, and a page must not be able to end the browser with one that does
++  // not fit. So this file fails fast only with DCHECKs, not in every build that
++  // is not official (AX_FAIL_FAST_BUILD).
++#if DCHECK_IS_ON() && !defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION)
+   for (const auto& new_data : update.nodes)
+     CHECK(new_data.id != kInvalidAXNodeID)
+         << "AXTreeUpdate contains invalid node: " << update.ToString();
+@@ -1214,7 +1218,7 @@
+     CHECK_EQ(update.tree_data.tree_id, data_.tree_id)
+         << "Tree id mismatch between tree update and this tree.";
+   }
+-#endif  // AX_FAIL_FAST_BUILD()
++#endif  // DCHECK_IS_ON()
+ 
+ #if DCHECK_IS_ON()
+   ++unserialize_count_;
+@@ -1624,14 +1628,14 @@
+   observers_.Notify(&AXTreeObserver::OnAtomicUpdateFinished, this,
+                     root_->id() != old_root_id, changes);
+ 
+-#if AX_FAIL_FAST_BUILD()
++#if DCHECK_IS_ON()
+   CheckTreeConsistency(update);
+ #endif
+ 
+   return true;
+ }
+ 
+-#if AX_FAIL_FAST_BUILD()
++#if DCHECK_IS_ON()
+ void AXTree::CheckTreeConsistency(const AXTreeUpdate& update) {
+   // Return early if no expected node count was supplied.
+   if (!update.tree_checks || !update.tree_checks->node_count) {
+@@ -1653,7 +1657,7 @@
+ 
+   NOTREACHED() << msg.str();
+ }
+-#endif  // AX_FAIL_FAST_BUILD()
++#endif  // DCHECK_IS_ON()
+ 
+ AXTableInfo* AXTree::GetTableInfo(const AXNode* const_table_node) const {
+   DCHECK(!GetTreeUpdateInProgressState());
+@@ -1707,7 +1711,7 @@
+   // |update_state| must already contain information about all of the expected
+   // changes and invalidations to apply. If any of these are missing, observers
+   // may not be notified of changes.
+-  SANITIZER_CHECK(id != kInvalidAXNodeID);
++  DCHECK(id != kInvalidAXNodeID);
+   DCHECK(!GetFromId(id));
+   DCHECK_GT(update_state->GetPendingCreateNodeCount(id), 0);
+   DCHECK(update_state->InvalidatesUnignoredCachedValues(id));
+@@ -3276,7 +3280,7 @@
+   // Suppress fatal error logging in builds that target fuzzing, as fuzzers
+   // generate invalid trees by design to shake out bugs.
+   is_fatal = false;
+-#elif AX_FAIL_FAST_BUILD()
++#elif DCHECK_IS_ON()
+   // In fast-failing-builds, crash immediately with a full message, otherwise
+   // rely on UnrecoverableAccessibilityError(), which will not crash until
+   // multiple errors occur.

@@ -63,7 +63,7 @@
 +    const url::Origin* initiating_origin, Profile* profile) {
 +  if (!initiating_origin || !network::IsOriginPotentiallyTrustworthy(*initiating_origin))
 +    return false;
-+  if (profile && (!ServiceCreationGate::Allows(*profile) || profile->ShutdownStarted()))
++  if (profile && (!ServiceCreationGate::AllowsNewGrants(*profile) || profile->ShutdownStarted()))
 +    return false;
 +  if (profile && alloy::site_records::RequestContextPolicy::Get(*profile)) {
 +    if (alloy::site_records::RequestContextPolicy::IsStateless(*profile) ||
@@ -80,7 +80,7 @@
 -  return initiating_origin &&
 -         network::IsOriginPotentiallyTrustworthy(*initiating_origin);
 +  if (!web_contents || web_contents->GetBrowserContext()->ShutdownStarted() ||
-+      !ServiceCreationGate::Allows(*web_contents->GetBrowserContext()) ||
++      !ServiceCreationGate::AllowsNewGrants(*web_contents->GetBrowserContext()) ||
 +      initiator_document.WasInvalidated()) return false;
 +  auto* frame = initiator_document.AsRenderFrameHostIfValid();
 +  if (!frame) return !initiating_origin ||

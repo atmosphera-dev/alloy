@@ -25,7 +25,7 @@ void RecordAlloyCommittedSiteVisit(NavigationHandle* navigation) {
 }
 bool AlloyDocumentStateAdmitted(RenderFrameHost* frame) {
   return frame && !frame->GetBrowserContext()->ShutdownStarted() &&
-         ServiceCreationGate::Allows(*frame->GetBrowserContext()) &&
+         ServiceCreationGate::AllowsNewGrants(*frame->GetBrowserContext()) &&
          static_cast<RenderFrameHostImpl*>(frame)->IsAlloyStateAdmissionOpen();
 }
 
@@ -59,7 +59,7 @@ base::WeakPtr<base::SupportsUserData> AlloyPendingNavigationStateOwner(
 base::SupportsUserData* AlloyStateOwnerForContext(
     const base::WeakPtr<base::SupportsUserData>& owner,
     BrowserContext* context) {
-  if (!owner || !context || !ServiceCreationGate::Allows(*context))
+  if (!owner || !context || !ServiceCreationGate::AllowsNewGrants(*context))
     return nullptr;
   auto* handle = static_cast<NavigationOrDocumentHandle*>(owner.get());
   return handle->GetAlloyStateBrowserContext() == context ? owner.get()

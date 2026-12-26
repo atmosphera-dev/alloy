@@ -202,7 +202,10 @@ its services, also those Chromium creates only now, because their callers expect
 them. Whether a service may be created depends on the life of the context, which only
 browser UI ends (`NativeProfileConfiguration::admitted()`), and never on the files.
 A service on closed files gets refusals. It never falls back to memory or to a plain
-file. `OnLocked` and the result of a lock report the error.
+file. A page of such a profile gets nothing new from outside it any more, from the
+moment the files close: no program is started, and no permission, capture or native
+grant is given (`ServiceCreationGate::AllowsNewGrants()`). `OnLocked` and the result of a
+lock report the error.
 
 Rows 1 and 2 wait at most two seconds. After that the keys are wiped anyway, and
 a lock reports an I/O error instead of success. Row 3 has no time limit of its

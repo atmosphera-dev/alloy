@@ -92,6 +92,7 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
   // A publication error preserves its status, closes admission and wipes keys;
   // only reopening the authenticated authoritative root can resume operation.
   // Clearing a transient fault cannot publish a previously refused mutation.
+  // Callers that wait at the same time share one publication.
   FileStatus Sync();
   // A killed process can leave ciphertext that no root names. It goes at the
   // first store open of its record. For records nobody opens, call this in the
@@ -195,6 +196,10 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
   // Zero writes every sealed object at once.
   void SetStagingLimitForTesting(size_t bytes);
   size_t StagedBytesForTesting() const;
+  // How many threads wait for the commit barrier, and how many got it after its
+  // present holder had asked for it.
+  size_t WaitingForTesting() const;
+  uint64_t OvertakenForTesting() const;
   // True once a Lock() waits for, or has, the commit barrier.
   bool LockRequestedForTesting() const;
   // Observes that coordinator-owned key buffers and live file helpers were
@@ -232,7 +237,7 @@ class RecordFile {
                    RecordRoom room = RecordRoom::kAsk);
   // This file can undo |bytes| of changes to others. Until the last handle
   // closes or the number changes, every store leaves the room to do so.
-  FileStatus HoldRoom(uint64_t bytes);
+  void HoldRoom(uint64_t bytes);
   // Bounded coordinator-owned append buffering; all file operations observe
   // pending bytes and lock/revoke wipes them together with the file keys. A
   // refused append takes nothing.

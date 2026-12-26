@@ -7,6 +7,7 @@
 #include <charconv>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "base/command_line.h"
@@ -123,6 +124,48 @@ MULTIPROCESS_TEST_MAIN(AlloyRecordCrashChild) {
   // The non-faulted final iteration crashes AFTER the operation acknowledged
   // success, proving its result survives without a later close/Lock flush.
   _exit(status == FileStatus::kOk ? 0 : 6);
+}
+
+// Ends right after a Sync() that another thread's publication answered.
+MULTIPROCESS_TEST_MAIN(AlloyRecordSharedSyncChild) {
+  const auto path =
+      base::CommandLine::ForCurrentProcess()->GetSwitchValuePath("record-profile");
+  std::shared_ptr<RecordFileSystem> fs;
+  if (RecordFileSystem::Open(path, CrashTestKey(), &fs) != FileStatus::kOk) {
+    return 2;
+  }
+  std::vector<std::shared_ptr<RecordFile>> files(2);
+  const std::string payload(kPayloadSize, 'N');
+  for (int i = 0; i < 2; ++i) {
+    RecordInfo record;
+    if (fs->ResolveRecord(CrashSite(i), url::Origin::Create(CrashSite(i)), false,
+                          &record) != FileStatus::kOk ||
+        fs->OpenFile(fs->Capability(record.id, kPurpose), kPurpose, "database",
+                     RecordOpen::kOpen, &files[i]) != FileStatus::kOk ||
+        files[i]->Write(0, base::as_byte_span(payload)) != FileStatus::kOk) {
+      return 3;
+    }
+  }
+  int publications = 0;
+  std::thread covered;
+  fs->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
+    if (!covered.joinable()) {
+      covered = std::thread([&] {
+        const auto status = files[1]->Sync();
+        _exit(status != FileStatus::kOk ? 6 : publications == 1 ? 0 : 8);
+      });
+      while (fs->WaitingForTesting() == 0) {
+        std::this_thread::yield();
+      }
+    }
+    publications += fence == PublishFence::kRootRenamed;
+    return FileStatus::kOk;
+  });
+  if (files[0]->Sync() != FileStatus::kOk) {
+    _exit(5);
+  }
+  covered.join();
+  return 9;
 }
 
 namespace {
@@ -296,6 +339,40 @@ TEST_F(RecordFileCrashTest, ActualProcessCrashAtEveryWritePublishFence) {
 
 TEST_F(RecordFileCrashTest, ActualProcessCrashAtEveryFenceWithEarlyWrites) {
   RunEveryFence(false, true);
+}
+
+TEST_F(RecordFileCrashTest, SyncAnsweredByAnotherPublicationSurvivesACrash) {
+  base::ScopedTempDir temp;
+  ASSERT_TRUE(temp.CreateUniqueTempDir());
+  const auto path = temp.GetPath().AppendASCII("profile");
+  std::shared_ptr<RecordFileSystem> fs;
+  ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Create(path, CrashTestKey(), {}, &fs));
+  for (int i = 0; i < 2; ++i) {
+    RecordInfo record;
+    std::shared_ptr<RecordFile> file;
+    ASSERT_EQ(FileStatus::kOk, fs->ResolveRecord(CrashSite(i),
+        url::Origin::Create(CrashSite(i)), true, &record));
+    ASSERT_EQ(FileStatus::kOk, fs->OpenFile(fs->Capability(record.id, kPurpose),
+        kPurpose, "database", RecordOpen::kCreate, &file));
+  }
+  ASSERT_EQ(FileStatus::kOk, fs->Lock());
+  fs.reset();
+  auto command = base::GetMultiProcessTestChildBaseCommandLine();
+  command.AppendSwitchPath("record-profile", path);
+  auto child = base::SpawnMultiProcessTestChild("AlloyRecordSharedSyncChild", command, {});
+  ASSERT_TRUE(child.IsValid());
+  int exit = -1;
+  const bool stopped =
+      base::WaitForMultiprocessTestChildExit(child, base::Seconds(30), &exit);
+  if (!stopped) {
+    base::TerminateMultiProcessTestChild(child, 99, true);
+  }
+  ASSERT_TRUE(stopped);
+  EXPECT_EQ(0, exit);
+  ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(path, CrashTestKey(), &fs));
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_EQ(std::string(kPayloadSize, 'N'), ReadSite(*fs, i)) << i;
+  }
 }
 
 TEST_F(RecordFileCrashTest, ActualProcessCrashWhileSeveralSitesArePublished) {

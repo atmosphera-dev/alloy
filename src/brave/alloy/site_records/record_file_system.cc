@@ -11,6 +11,7 @@
 #include <tuple>
 #include <utility>
 
+#include "brave/alloy/site_records/commit_barrier.h"
 #include "brave/alloy/site_records/encrypted_tree.h"
 #include "url/gurl.h"
 
@@ -260,7 +261,7 @@ struct RecordFileState {
   bool linked = true;
   bool dirty = false;
   // Changes elsewhere that this file can undo. See RecordFile::HoldRoom().
-  uint64_t held_bytes = 0;
+  std::atomic<uint64_t> held_bytes{0};
   size_t handles = 0;
   std::map<const RecordFile*, RecordFileLock> locks;
 };
@@ -308,7 +309,10 @@ struct RecordFileSystem::Impl {
   };
 
   explicit Impl(SecretKey key) : profile_key(std::move(key)) {}
-  mutable std::mutex mutex;
+  // The commit barrier. Every read, change and publication happens behind it.
+  mutable CommitBarrier mutex;
+  // The last publication of this process contains what these holders did.
+  std::optional<uint64_t> published_through;
   bool open = true;
   FileStatus failure = FileStatus::kOk;
   SecretKey profile_key;
@@ -781,8 +785,8 @@ struct RecordFileSystem::Impl {
         if (file.get() != writer && !file->pending_append.empty()) {
           bytes += SealedContentBound(file->pending_append.size());
         }
-        if (file->held_bytes) {
-          bytes += SealedContentBound(file->held_bytes);
+        if (const uint64_t held = file->held_bytes) {
+          bytes += SealedContentBound(held);
         }
       }
     }
@@ -851,6 +855,19 @@ struct RecordFileSystem::Impl {
       WipeKeys();
     }
     return status;
+  }
+
+  // For a caller that only wants its own changes durable. |before| is how many
+  // holders had left the barrier when it asked, so its changes are among theirs.
+  // If a publication covered those while the caller waited, another one would add
+  // nothing for it. A failed publication has set |failure|, for every waiter.
+  FileStatus CommitSince(uint64_t before) {
+    const auto admitted = Admission();
+    if (admitted != FileStatus::kOk) return admitted;
+    if (published_through && *published_through >= before) {
+      return FileStatus::kOk;
+    }
+    return Commit();
   }
 
   FileStatus CommitRoots(bool retiring_key) {
@@ -946,6 +963,7 @@ struct RecordFileSystem::Impl {
         file->dirty = false;
       }
     }
+    published_through = mutex.completed();
     return FileStatus::kOk;
   }
 
@@ -1228,7 +1246,8 @@ FileStatus RecordFileSystem::ReadBootstrap(const base::FilePath& path,
 
 FileStatus RecordFileSystem::Lock() {
   impl_->locking = true;
-  std::lock_guard lock(impl_->mutex);
+  // Keys go before anyone else gets another turn.
+  std::lock_guard lock(impl_->mutex.urgent());
   if (!impl_->open) {
     return FileStatus::kOk;
   }
@@ -1259,8 +1278,9 @@ std::vector<uint8_t> RecordFileSystem::bootstrap() const {
   return impl_->public_bootstrap;
 }
 FileStatus RecordFileSystem::Sync() {
+  const auto before = impl_->mutex.completed();
   std::lock_guard lock(impl_->mutex);
-  return impl_->Observe(impl_->Commit());
+  return impl_->Observe(impl_->CommitSince(before));
 }
 void RecordFileSystem::SetLeftoverObserver(std::function<void()> observer) {
   std::lock_guard lock(impl_->mutex);
@@ -1541,7 +1561,8 @@ FileStatus RecordFileSystem::RetireRecordWithSettings(
     base::UnguessableToken id, base::span<const SettingsReplacement> replacements,
     base::UnguessableToken* ticket, std::optional<int64_t> unchanged_visit) {
   if (!ticket) return FileStatus::kInvalid;
-  std::unique_lock lock(impl_->mutex);
+  // Stores that write without a pause must not keep a deletion waiting.
+  std::lock_guard lock(impl_->mutex.urgent());
   auto status = impl_->Admission();
   if (status != FileStatus::kOk) {
     return status;
@@ -1940,6 +1961,14 @@ size_t RecordFileSystem::StagedBytesForTesting() const {
   return bytes;
 }
 
+size_t RecordFileSystem::WaitingForTesting() const {
+  return impl_->mutex.waiting();
+}
+
+uint64_t RecordFileSystem::OvertakenForTesting() const {
+  return impl_->mutex.overtaken();
+}
+
 bool RecordFileSystem::LockRequestedForTesting() const {
   return impl_->locking;
 }
@@ -2016,14 +2045,9 @@ FileStatus RecordFile::Write(uint64_t offset, base::span<const uint8_t> bytes,
   return owner->impl_->Observe(status);
 }
 
-FileStatus RecordFile::HoldRoom(uint64_t bytes) {
-  const auto owner = owner_.lock();
-  if (!owner) return FileStatus::kDenied;
-  std::lock_guard lock(owner->impl_->mutex);
-  RecordFileSystem::Impl::Record* record;
-  const auto status = owner->impl_->CheckHandle(*this, StorageAccess::kReadRecordFiles, &record);
-  if (status == FileStatus::kOk) state_->held_bytes = bytes;
-  return status;
+void RecordFile::HoldRoom(uint64_t bytes) {
+  // Not behind the barrier: SQLite changes this with every journal write.
+  state_->held_bytes = bytes;
 }
 
 FileStatus RecordFile::AppendBuffered(base::span<const uint8_t> bytes) {
@@ -2116,12 +2140,14 @@ FileStatus RecordFile::Sync() {
   if (!owner) {
     return FileStatus::kDenied;
   }
+  const auto before = owner->impl_->mutex.completed();
   std::lock_guard lock(owner->impl_->mutex);
   RecordFileSystem::Impl::Record* record;
   const auto status = owner->impl_->CheckHandle(*this,
       StorageAccess::kWriteRecordFiles, &record);
-  return status == FileStatus::kOk ? owner->impl_->Observe(owner->impl_->Commit())
-                                    : status;
+  return status == FileStatus::kOk
+             ? owner->impl_->Observe(owner->impl_->CommitSince(before))
+             : status;
 }
 
 /// Close clean handles under read admission; dirty linked handles still require writable commit.

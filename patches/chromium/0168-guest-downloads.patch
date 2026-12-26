@@ -8,20 +8,29 @@
  
  #include <algorithm>
  #include <memory>
-@@ -850,6 +851,12 @@ void ChromeDownloadManagerDelegate::SetNextId(uint32_t next_id) {
+@@ -31,6 +32,7 @@
+ #include "base/task/task_runner.h"
+ #include "base/task/thread_pool.h"
+ #include "base/time/time.h"
++#include "brave/alloy/site_records/request_context_policy.h"
+ #include "build/build_config.h"
+ #include "cef/libcef/features/features.h"
+ #include "chrome/browser/browser_process.h"
+@@ -850,6 +852,13 @@ void ChromeDownloadManagerDelegate::SetNextId(uint32_t next_id) {
  void ChromeDownloadManagerDelegate::GetNextId(
      content::DownloadIdCallback callback) {
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M161);
-+  if (alloy_guest_is_runtime()) {
-+    // The app owns persistence. Let the native manager allocate memory-only
-+    // IDs without opening an off-record guest's original-profile services.
++  if (alloy_guest_is_runtime() ||
++      alloy::site_records::RequestContextPolicy::IsNoDisk(*profile_)) {
++    // No download outlives such a context, and its original profile has no
++    // download services. Let the native manager allocate memory-only IDs.
 +    std::move(callback).Run(download::DownloadItem::kInvalidId);
 +    return;
 +  }
    if (profile_->IsOffTheRecord()) {
      profile_->GetOriginalProfile()->GetDownloadManager()->GetNextId(
          std::move(callback));
-@@ -948,6 +955,7 @@ bool ChromeDownloadManagerDelegate::DetermineDownloadTarget(
+@@ -948,6 +957,7 @@ bool ChromeDownloadManagerDelegate::DetermineDownloadTarget(
  bool ChromeDownloadManagerDelegate::ShouldAutomaticallyOpenFile(
      const GURL& url,
      const base::FilePath& path) {
@@ -29,7 +38,7 @@
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M161);
    if (path.Extension().empty()) {
      return false;
-@@ -980,6 +988,7 @@ bool ChromeDownloadManagerDelegate::ShouldAutomaticallyOpenFile(
+@@ -980,6 +990,7 @@ bool ChromeDownloadManagerDelegate::ShouldAutomaticallyOpenFile(
  bool ChromeDownloadManagerDelegate::ShouldAutomaticallyOpenFileByPolicy(
      const GURL& url,
      const base::FilePath& path) {
@@ -37,7 +46,7 @@
    CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M161);
    if (path.Extension().empty()) {
      return false;
-@@ -1461,6 +1470,7 @@ void ChromeDownloadManagerDelegate::SanitizeDownloadParameters(
+@@ -1461,6 +1472,7 @@ void ChromeDownloadManagerDelegate::SanitizeDownloadParameters(
  
  void ChromeDownloadManagerDelegate::OpenDownloadUsingPlatformHandler(
      DownloadItem* download) {
@@ -45,7 +54,7 @@
    base::FilePath platform_path(
        GetPlatformDownloadPath(download, PLATFORM_CURRENT_PATH));
    CHECK(!platform_path.empty(), base::NotFatalUntil::M161);
-@@ -1489,6 +1499,7 @@ void ChromeDownloadManagerDelegate::OpenDownloadWithDialog(
+@@ -1489,6 +1501,7 @@ void ChromeDownloadManagerDelegate::OpenDownloadWithDialog(
  #endif  // BUILDFLAG(IS_WIN)
  
  void ChromeDownloadManagerDelegate::OpenDownload(DownloadItem* download) {
@@ -53,7 +62,7 @@
    CHECK_EQ(DownloadItem::COMPLETE, download->GetState(),
             base::NotFatalUntil::M161);
    CHECK(!download->GetTargetFilePath().empty(), base::NotFatalUntil::M161);
-@@ -1569,6 +1580,7 @@ bool ChromeDownloadManagerDelegate::IsMostRecentDownloadItemAtFilePath(
+@@ -1569,6 +1582,7 @@ bool ChromeDownloadManagerDelegate::IsMostRecentDownloadItemAtFilePath(
  
  void ChromeDownloadManagerDelegate::ShowDownloadInShell(
      DownloadItem* download) {
@@ -63,25 +72,73 @@
    }
 --- a/chrome/browser/download/download_core_service_impl.cc
 +++ b/chrome/browser/download/download_core_service_impl.cc
-@@ -3,6 +3,7 @@
- // found in the LICENSE file.
- 
- #include "chrome/browser/download/download_core_service_impl.h"
-+#include "base/process/alloy_guest_runtime.h"
- 
- #include <memory>
- 
-@@ -80,6 +81,10 @@ DownloadCoreServiceImpl::GetDownloadManagerDelegate() {
+@@ -72,25 +72,21 @@ DownloadCoreServiceImpl::GetDownloadManagerDelegate() {
+   if (!profile_->IsOffTheRecord()) {
+     history::HistoryService* history = HistoryServiceFactory::GetForProfile(
+         profile_, ServiceAccessType::EXPLICIT_ACCESS);
+-    history->GetNextDownloadId(
+-        manager_delegate_->GetDownloadIdReceiverCallback());
++    // A stateless context has no history to continue numbering from.
++    if (history) {
++      history->GetNextDownloadId(
++          manager_delegate_->GetDownloadIdReceiverCallback());
++    }
+     if (!base::FeatureList::IsEnabled(
+             download::features::kDeferredDownloadHistoryLoading)) {
+       InitializeHistory(DownloadHistoryLoadTrigger::kDownloadManagerCreation);
      }
    }
  
-+  // App presentation and OS status are supplied outside the guest. Native
-+  // download state/policy above remains intact; do not bootstrap Chrome UI.
-+  if (alloy_guest_is_runtime()) return manager_delegate_.get();
-+
-   // Pass an empty delegate when constructing the DownloadUIController. The
-   // default delegate does all the notifications we need.
-   download_ui_ = std::make_unique<DownloadUIController>(
+-  // Pass an empty delegate when constructing the DownloadUIController. The
+-  // default delegate does all the notifications we need.
+-  download_ui_ = std::make_unique<DownloadUIController>(
+-      manager, std::unique_ptr<DownloadUIController::Delegate>());
+-
+-  // Include this download manager in the set monitored by the
+-  // global status updater.
+-  CHECK(g_browser_process->download_status_updater(),
+-        base::NotFatalUntil::M161);
+-  g_browser_process->download_status_updater()->AddManager(manager);
+-
++  // The app presents downloads (CefDownloadHandler, or its own guest sink).
++  // Chrome's DownloadUIController and DownloadStatusUpdater need a Chrome
++  // window and a ProfileManager profile, and announce progress on the session
++  // bus, so no context starts them. Download state and policy stay intact.
+   return manager_delegate_.get();
+ }
+ 
+--- a/chrome/browser/download/download_manager_utils.cc
++++ b/chrome/browser/download/download_manager_utils.cc
+@@ -114,10 +114,12 @@ DownloadManagerUtils::GetInProgressDownloadManager(ProfileKey* key) {
+   auto it = map.find(key);
+   // Create the InProgressDownloadManager if it hasn't been created yet.
+   if (it == map.end()) {
++    // Without a path the database only lives in memory.
++    const bool in_memory = key->IsOffTheRecord() || key->IsAlloyNoDisk();
+     auto in_progress_manager =
+         std::make_unique<download::InProgressDownloadManager>(
+-            nullptr, key->IsOffTheRecord() ? base::FilePath() : key->GetPath(),
+-            key->IsOffTheRecord() ? nullptr : key->GetProtoDatabaseProvider(),
++            nullptr, in_memory ? base::FilePath() : key->GetPath(),
++            in_memory ? nullptr : key->GetProtoDatabaseProvider(),
+             base::BindRepeating(&IgnoreOriginSecurityCheck),
+             base::BindRepeating(&content::DownloadRequestUtils::IsURLSafe),
+             base::BindRepeating(&BindWakeLockProvider));
+@@ -137,9 +139,11 @@ DownloadManagerUtils::GetInProgressDownloadManager(ProfileKey* key) {
+     base::android::GetDownloadsDirectory(&download_dir);
+     in_progress_manager->set_default_download_dir(download_dir);
+ #endif  // BUILDFLAG(IS_ANDROID)
+-    auto* download_provider =
+-        DownloadOfflineContentProviderFactory::GetForKey(key);
+-    download_provider->SetSimpleDownloadManagerCoordinator(coordinator);
++    // A stateless context has no offline content to list downloads in.
++    if (auto* download_provider =
++            DownloadOfflineContentProviderFactory::GetForKey(key)) {
++      download_provider->SetSimpleDownloadManagerCoordinator(coordinator);
++    }
+     map[key] = std::move(in_progress_manager);
+   }
+   return map[key].get();
 --- a/components/download/internal/common/download_file_factory.cc
 +++ b/components/download/internal/common/download_file_factory.cc
 @@ -25,6 +25,10 @@ DownloadFile* DownloadFileFactory::CreateFile(

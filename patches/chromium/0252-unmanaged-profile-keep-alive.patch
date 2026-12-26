@@ -1,0 +1,86 @@
+diff --git a/chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.cc b/chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.cc
+--- a/chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.cc
++++ b/chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.cc
+@@ -13,6 +13,7 @@
+ #include "chrome/browser/browser_features.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/profiles/keep_alive/profile_keep_alive_types.h"
++#include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_manager.h"
+ #include "content/public/browser/browser_task_traits.h"
+ #include "content/public/browser/browser_thread.h"
+@@ -33,8 +34,10 @@ std::unique_ptr<ScopedProfileKeepAlive> ScopedProfileKeepAlive::TryAcquire(
+     ProfileKeepAliveOrigin origin) {
+   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
+   CHECK(profile, base::NotFatalUntil::M162);
+-  if (AddKeepAlive(profile, origin)) {
++  const bool managed = IsManagedByProfileManager(*profile);
++  if (!managed || AddKeepAlive(profile, origin)) {
+     auto keep_alive = base::WrapUnique(new ScopedProfileKeepAlive());
++    keep_alive->managed_ = managed;
+     keep_alive->profile_ = profile->GetWeakPtr();
+     keep_alive->origin_ = origin;
+     return keep_alive;
+@@ -45,14 +48,21 @@ std::unique_ptr<ScopedProfileKeepAlive> ScopedProfileKeepAlive::TryAcquire(
+ 
+ ScopedProfileKeepAlive::ScopedProfileKeepAlive(Profile* profile,
+                                                ProfileKeepAliveOrigin origin)
+-    : profile_(profile->GetWeakPtr()), origin_(origin) {
++    : profile_(profile->GetWeakPtr()),
++      managed_(IsManagedByProfileManager(*profile)),
++      origin_(origin) {
+   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
+   CHECK(profile_, base::NotFatalUntil::M162);
+-  AddKeepAlive(profile, origin);
++  if (managed_) {
++    AddKeepAlive(profile, origin);
++  }
+ }
+ 
+ ScopedProfileKeepAlive::~ScopedProfileKeepAlive() {
+   CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
++  if (!managed_) {
++    return;
++  }
+   if (!base::FeatureList::IsEnabled(features::kDestroyProfileOnBrowserClose)) {
+     // Decrementing the refcount won't cause Profile destruction in this
+     // configuration, so we don't need to post a task.
+@@ -70,6 +80,11 @@ ScopedProfileKeepAlive::~ScopedProfileKeepAlive() {
+ 
+ ScopedProfileKeepAlive::ScopedProfileKeepAlive() = default;
+ 
++// static
++bool ScopedProfileKeepAlive::IsManagedByProfileManager(const Profile& profile) {
++  return profile.lifecycle_state() != Profile::LifecycleState::kNotRegistered;
++}
++
+ // static
+ void ScopedProfileKeepAlive::RemoveKeepAliveOnUIThread(
+     base::WeakPtr<Profile> profile,
+diff --git a/chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h b/chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h
+--- a/chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h
++++ b/chrome/browser/profiles/keep_alive/scoped_profile_keep_alive.h
+@@ -25,6 +25,10 @@ enum class ProfileKeepAliveOrigin;
+ //
+ // This is only meant for non-OTR Profile. Trying to acquire a keepalive on an
+ // off-the-record Profile triggers a DCHECK.
++//
++// ProfileManager can only keep alive what it owns. A Profile it never registered
++// (an Alloy context) has another owner that decides its lifetime: acquiring
++// succeeds, and neither acquiring nor releasing reaches ProfileManager.
+ class ScopedProfileKeepAlive {
+  public:
+   // Same as the constructor, but returns nullptr if the keepalive count could
+@@ -62,7 +66,12 @@ class ScopedProfileKeepAlive {
+   // Helper for TryAcquire() and the constructor.
+   static bool AddKeepAlive(Profile* profile, ProfileKeepAliveOrigin origin);
+ 
++  // Whether ProfileManager has ever registered `profile`.
++  static bool IsManagedByProfileManager(const Profile& profile);
++
+   base::WeakPtr<Profile> profile_;
++  // Decided when acquiring, so that releasing always matches it.
++  bool managed_ = true;
+   ProfileKeepAliveOrigin origin_;
+ };
+ 

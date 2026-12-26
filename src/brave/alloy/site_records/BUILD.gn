@@ -386,8 +386,12 @@ test("alloy_site_records_unittests") {
     "site_record_decay_unittest.cc",
     "secret_service_key_source_unittest.cc",
     "encrypted_tree_unittest.cc",
+    "record_file_batch_unittest.cc",
     "record_file_crash_unittest.cc",
     "record_file_system_unittest.cc",
+    "record_format_unittest.cc",
+    "record_format_v1_test_util.h",
+    "record_full_disk_unittest.cc",
     "record_leveldb_env_unittest.cc",
     "record_pref_store_unittest.cc",
     "site_pref_store_unittest.cc",
@@ -407,6 +411,7 @@ test("alloy_site_records_unittests") {
     "record_stores_unittest.cc",
     "test_main.cc",
   ]
+  data = [ "testdata/record_profile_v1.bin" ]
   deps = [
     ":network_retirement_test_support",
     "//components/services/storage",

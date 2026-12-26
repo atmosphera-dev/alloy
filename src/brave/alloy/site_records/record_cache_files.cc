@@ -29,6 +29,7 @@ struct RecordCacheFileOperationsFactory::State {
       case FileStatus::kExists: return base::File::FILE_ERROR_EXISTS;
       case FileStatus::kDenied: return base::File::FILE_ERROR_ACCESS_DENIED;
       case FileStatus::kBusy: return base::File::FILE_ERROR_IN_USE;
+      case FileStatus::kNoSpace: return base::File::FILE_ERROR_NO_SPACE;
       case FileStatus::kNotEmpty: return base::File::FILE_ERROR_NOT_EMPTY;
       case FileStatus::kNotDirectory: return base::File::FILE_ERROR_NOT_A_DIRECTORY;
       case FileStatus::kIsDirectory: return base::File::FILE_ERROR_NOT_A_FILE;

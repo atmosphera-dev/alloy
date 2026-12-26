@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/site_records/record_sqlite_vfs.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -9,6 +10,7 @@
 #include <iterator>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -93,6 +95,16 @@ FileStatus LogicalPath(const char* path, std::string* out) {
   return FileStatus::kOk;
 }
 
+// SQLite names the journal that can undo changes to a database after it.
+constexpr std::string_view kJournalSuffix = "-journal";
+
+// SQLite takes any beginning of a mode's name for that mode.
+bool KeepsNoJournal(const char* mode) {
+  const int length = static_cast<int>(std::string_view(mode).size());
+  return length && (sqlite3_strnicmp(mode, "memory", length) == 0 ||
+                    sqlite3_strnicmp(mode, "off", length) == 0);
+}
+
 int Error(FileStatus status, int io_error = SQLITE_IOERR) {
   switch (status) {
     case FileStatus::kOk: return SQLITE_OK;
@@ -100,6 +112,9 @@ int Error(FileStatus status, int io_error = SQLITE_IOERR) {
     case FileStatus::kIntegrity:
     case FileStatus::kCommitUncertain: return SQLITE_IOERR_DATA;
     case FileStatus::kDenied: return SQLITE_IOERR_ACCESS;
+    // The native answer: the statement fails and SQLite undoes it. Write() lets
+    // that through, so the connection stays usable.
+    case FileStatus::kNoSpace: return SQLITE_FULL;
     default: return io_error;
   }
 }
@@ -111,6 +126,10 @@ struct RecordSqliteVfs::Impl {
     std::shared_ptr<RecordFile> data;
     std::string path;
     std::shared_ptr<WalIndex> wal;
+    // Set for a main database and for its rollback journal.
+    std::string database;
+    bool journal = false;
+    uint64_t journal_bytes = 0;
     bool readonly = false;
     bool remove_on_close = false;
     int persist_wal = 0;
@@ -128,6 +147,43 @@ struct RecordSqliteVfs::Impl {
   sqlite3_vfs vfs{};
   std::atomic<size_t> open_files{0};
   std::atomic<FileStatus> last{FileStatus::kOk};
+  std::mutex restoring_mutex;
+  // Databases whose journal was read after their last write.
+  std::set<std::string> restoring;
+
+  void JournalRead(const std::string& database) {
+    std::lock_guard lock(restoring_mutex);
+    restoring.insert(database);
+  }
+  bool TakeJournalRead(const std::string& database) {
+    std::lock_guard lock(restoring_mutex);
+    return restoring.erase(database) != 0;
+  }
+
+  // The journal has |bytes| that SQLite may have to write back.
+  static FileStatus HoldJournal(File& file, uint64_t bytes) {
+    if (bytes == file.journal_bytes) return FileStatus::kOk;
+    const auto status = file.data->HoldRoom(bytes);
+    if (status == FileStatus::kOk) file.journal_bytes = bytes;
+    return status;
+  }
+
+  // A rollback journal needs its own room and the room to write its pages back.
+  static FileStatus WriteJournal(File& file, uint64_t offset, base::span<const uint8_t> bytes) {
+    file.owner->TakeJournalRead(file.database);
+    // Zeros over the header end a journal that keeps its size. That completes a
+    // transaction or its undoing, and adds nothing.
+    if (offset == 0 && std::ranges::all_of(bytes, [](uint8_t b) { return b == 0; })) {
+      const auto status = file.data->Write(offset, bytes, RecordRoom::kHeld);
+      return status == FileStatus::kOk ? HoldJournal(file, 0) : status;
+    }
+    const auto before = file.journal_bytes;
+    auto status = HoldJournal(file, std::max<uint64_t>(before, offset + bytes.size()));
+    if (status != FileStatus::kOk) return status;
+    status = file.data->Write(offset, bytes);
+    if (status != FileStatus::kOk) HoldJournal(file, before);
+    return status;
+  }
 
   static Impl& Self(sqlite3_vfs* v) { return *static_cast<Impl*>(v->pAppData); }
   static File& As(sqlite3_file* f) { return *reinterpret_cast<Bridge*>(f)->file; }
@@ -169,6 +225,7 @@ struct RecordSqliteVfs::Impl {
     size_t read = 0;
     const auto status = file.data->Read(offset, bytes, &read);
     if (status != FileStatus::kOk) return file.owner->Result(status, SQLITE_IOERR_READ);
+    if (file.journal) file.owner->JournalRead(file.database);
     return read == bytes.size() ? SQLITE_OK : SQLITE_IOERR_SHORT_READ;
   }
   static int Write(sqlite3_file* f, const void* in, int amount, sqlite3_int64 offset) {
@@ -177,13 +234,25 @@ struct RecordSqliteVfs::Impl {
     if (amount < 0 || offset < 0) return SQLITE_IOERR_WRITE;
     // SQLite supplies exactly amount readable bytes for the xWrite protocol.
     auto bytes = UNSAFE_BUFFERS(base::span(static_cast<const uint8_t*>(in), static_cast<size_t>(amount)));
-    return file.owner->Result(file.data->Write(offset, bytes), SQLITE_IOERR_WRITE);
+    if (file.journal) return file.owner->Result(WriteJournal(file, offset, bytes), SQLITE_IOERR_WRITE);
+    // SQLite reads its rollback journal only to undo a transaction, and writes
+    // each page back right after it has read it. That must work on a full disk:
+    // refused, it would leave a half changed database behind that cannot be read.
+    const bool restores = !file.database.empty() && file.owner->TakeJournalRead(file.database);
+    return file.owner->Result(
+        file.data->Write(offset, bytes, restores ? RecordRoom::kHeld : RecordRoom::kAsk),
+        SQLITE_IOERR_WRITE);
   }
   static int Truncate(sqlite3_file* f, sqlite3_int64 size) {
     auto& file = As(f);
     if (file.readonly) return SQLITE_READONLY;
-    return size < 0 ? SQLITE_IOERR_TRUNCATE
-        : file.owner->Result(file.data->SetLength(size), SQLITE_IOERR_TRUNCATE);
+    if (size < 0) return SQLITE_IOERR_TRUNCATE;
+    auto status = file.data->SetLength(size);
+    if (status == FileStatus::kOk && file.journal) {
+      file.owner->TakeJournalRead(file.database);
+      status = HoldJournal(file, std::min<uint64_t>(file.journal_bytes, size));
+    }
+    return file.owner->Result(status, SQLITE_IOERR_TRUNCATE);
   }
   static int Sync(sqlite3_file* f, int) {
     auto& file = As(f);
@@ -251,6 +320,17 @@ struct RecordSqliteVfs::Impl {
         if (status == FileStatus::kOk) status = file.data->GetInfo(&opened);
         if (status == FileStatus::kOk) *static_cast<int*>(arg) = named.identity != opened.identity;
         return file.owner->Result(status);
+      }
+      case SQLITE_FCNTL_PRAGMA: {
+        // Name and value follow the slot for an answer.
+        auto pragma = UNSAFE_BUFFERS(base::span(static_cast<char**>(arg), 3u));
+        if (sqlite3_stricmp(pragma[1], "journal_mode") != 0 || !pragma[2] ||
+            !KeepsNoJournal(pragma[2])) {
+          return SQLITE_NOTFOUND;
+        }
+        // Nothing in the record could undo a transaction that is cut short.
+        pragma[0] = sqlite3_mprintf("a record database needs its journal");
+        return SQLITE_ERROR;
       }
       case SQLITE_FCNTL_VFSNAME:
         *static_cast<char**>(arg) = sqlite3_mprintf("%s", file.owner->name.c_str());
@@ -354,6 +434,15 @@ struct RecordSqliteVfs::Impl {
     file->path = std::move(logical);
     file->readonly = (flags & SQLITE_OPEN_READONLY) != 0;
     file->remove_on_close = (flags & SQLITE_OPEN_DELETEONCLOSE) != 0;
+    file->journal = (flags & SQLITE_OPEN_MAIN_JOURNAL) != 0 && file->path.ends_with(kJournalSuffix);
+    if (file->journal) {
+      file->database = file->path.substr(0, file->path.size() - kJournalSuffix.size());
+      // One that is already there may have to undo what a killed process left.
+      RecordFileInfo info;
+      if (file->data->GetInfo(&info) == FileStatus::kOk) HoldJournal(*file, info.length);
+    } else if (flags & SQLITE_OPEN_MAIN_DB) {
+      file->database = file->path;
+    }
     static const sqlite3_io_methods methods = {
       3, Close, Read, Write, Truncate, Sync, Size, Lock, Unlock, Reserved,
       Control, Sector, Characteristics, ShmMap, ShmLock, ShmBarrier, ShmUnmap, Fetch, Unfetch};

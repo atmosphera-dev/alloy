@@ -26,6 +26,10 @@ class TreeStream {
   TreeStream();
   ~TreeStream();
   bool Update(const ui::AXUpdatesAndEvents& update);
+  // The browser reports a new focus or child frame with tree data and no nodes,
+  // also while the tree is still to come. That is no misfit, and the tree will
+  // bring the same data.
+  bool IsEarly(const ui::AXUpdatesAndEvents& update) const;
   bool Location(const ui::AXTreeID& id, const ui::AXLocationAndScrollUpdates& update);
   void Remove(const ui::AXTreeID& id);
   void Prune(const std::function<bool(const ui::AXTreeID&)>& owns);

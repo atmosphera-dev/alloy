@@ -219,7 +219,7 @@
    }
  
    std::optional<DomStorageDatabase::MapBatchUpdate::Usage>
-@@ -189,6 +200,64 @@
+@@ -189,6 +200,71 @@
    }
  }
  
@@ -235,6 +235,13 @@
 +  CHECK(alloy_files_);
 +  alloy_unused_callback_ = std::move(done);
 +  CheckAlloyRecordUnused();
++}
++
++void LocalStorageImpl::RetryAlloyRecordOpen() {
++  CHECK(alloy_files_);
++  if (connection_state_ == CONNECTION_IN_PROGRESS) {
++    InitiateConnection();
++  }
 +}
 +
 +void LocalStorageImpl::DeleteAlloyRecordStorage(
@@ -284,7 +291,7 @@
  void LocalStorageImpl::BindStorageArea(
      const blink::StorageKey& storage_key,
      mojo::PendingReceiver<blink::mojom::StorageArea> receiver) {
-@@ -508,6 +577,14 @@
+@@ -508,6 +584,14 @@
      bool destroy_existing_db_for_recovery) {
    CHECK_EQ(connection_state_, CONNECTION_IN_PROGRESS);
  
@@ -299,7 +306,7 @@
    // Use an in-memory database unless we were given a usable (absolute)
    // subdirectory and weren't asked to stay in memory.
    in_memory_ = in_memory_only || storage_partition_directory_.empty() ||
-@@ -538,6 +615,17 @@
+@@ -538,6 +622,17 @@
      recovery_state_->AddDestroyResult(outcome.destroy_outcome->status.ok());
    }
  
@@ -309,15 +316,15 @@
 +      // There is no database yet. Areas start empty and refuse every value.
 +      OnConnectionFinished();
 +    }
-+    // Otherwise the failure is reported and ends the pages. Until then their
-+    // requests stay unanswered.
++    // Otherwise the failure is reported. It ends the pages, or the owner tries
++    // again. Until then their requests stay unanswered.
 +    return;
 +  }
 +
    if (!outcome.open_status.ok()) {
      // If we failed to open the database, try to delete and recreate the
      // database, or ultimately fallback to an in-memory database.
-@@ -565,7 +653,7 @@
+@@ -565,7 +660,7 @@
  
    // Clear stale storage areas after a delay to prevent blocking session
    // restoration.
@@ -326,7 +333,7 @@
      base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
          FROM_HERE,
          base::BindOnce(&LocalStorageImpl::DeleteStaleStorageAreas,
-@@ -579,6 +667,7 @@
+@@ -579,6 +674,7 @@
    for (size_t i = 0; i < on_database_opened_callbacks_.size(); ++i)
      std::move(on_database_opened_callbacks_[i]).Run();
    on_database_opened_callbacks_.clear();
@@ -334,7 +341,7 @@
  }
  
  void LocalStorageImpl::DeleteAndRecreateDatabase(
-@@ -732,6 +821,12 @@
+@@ -732,6 +828,12 @@
      return;
    }
  
@@ -357,7 +364,7 @@
  #include "components/services/storage/dom_storage/async_dom_storage_database.h"
  #include "components/services/storage/dom_storage/db_status.h"
  #include "components/services/storage/dom_storage/dom_storage_database.h"
-@@ -66,8 +67,19 @@
+@@ -66,8 +67,22 @@
    LocalStorageImpl(const base::FilePath& storage_partition_directory,
                     DestructLocalStorageCallback destruct_callback,
                     mojo::PendingReceiver<mojom::LocalStorageControl> receiver);
@@ -369,6 +376,9 @@
 +  // Encrypted site records only. Runs `done`, once and later, when no area is
 +  // bound or still has work of a page that is gone. Replaces an earlier `done`.
 +  void WhenAlloyRecordUnused(base::OnceClosure done);
++  // Opens the database again after a failure that has passed. What waits for the
++  // database is still waiting.
++  void RetryAlloyRecordOpen();
 +  // Like DeleteStorage(), but `done` gets false when the values are still on the
 +  // disk, for example because it is full.
 +  void DeleteAlloyRecordStorage(const blink::StorageKey& storage_key,
@@ -377,7 +387,7 @@
    StorageAreaImpl* GetStorageAreaForTesting(
        const blink::StorageKey& storage_key);
    void FlushStorageKeyForTesting(const blink::StorageKey& storage_key);
-@@ -158,6 +170,11 @@
+@@ -158,6 +173,11 @@
    void OnGotMetaDataToDeleteStaleStorageAreas(
        StatusOr<DomStorageDatabase::Metadata> all_metadata);
    void OnReceiverDisconnected();
@@ -391,15 +401,16 @@
    // that this LocalStorageImpl can be destructed when the Receiver is
 --- a/components/services/storage/dom_storage/sqlite/local_storage_sqlite.cc
 +++ b/components/services/storage/dom_storage/sqlite/local_storage_sqlite.cc
-@@ -17,6 +17,7 @@
+@@ -17,6 +17,8 @@
  #include "components/services/storage/dom_storage/sqlite/sqlite_database_macros.h"
  #include "components/services/storage/dom_storage/sqlite/sqlite_database_utils.h"
  #include "sql/meta_table.h"
++#include "sql/sqlite_result_code.h"
 +#include "sql/sqlite_result_code_values.h"
  #include "sql/statement.h"
  #include "sql/transaction.h"
  
-@@ -105,7 +106,10 @@
+@@ -105,7 +107,10 @@
  
  }  // namespace
  
@@ -411,7 +422,7 @@
  
  LocalStorageSqlite::~LocalStorageSqlite() {
    if (database_) {
-@@ -128,13 +132,18 @@
+@@ -128,13 +133,21 @@
  
    memory_dump_id_ = memory_dump_id;
  
@@ -431,13 +442,16 @@
 +      // It holds values that cannot be read now. That is not an empty database.
 +      status = DbStatus::IOError("no space to open the database");
 +    }
-+    ReportAlloyFailure();
++    // Without an error of SQLite the content is not this database.
++    ReportAlloyFailure(static_cast<int>(alloy_disk_full_
++                                            ? sql::SqliteResultCode::kFullDisk
++                                            : sql::SqliteResultCode::kError));
 +    return status;
 +  }
  
    map_entries_table_ = std::make_unique<MapEntriesTable>(*database_);
  
-@@ -151,6 +160,47 @@
+@@ -151,6 +164,49 @@
    return DbStatus::OK();
  }
  
@@ -471,21 +485,23 @@
 +    case sql::SqliteResultCode::kConstraint:
 +      return;
 +    default:
-+      ReportAlloyFailure();
++      ReportAlloyFailure(error);
 +  }
 +}
 +
-+void LocalStorageSqlite::ReportAlloyFailure() {
++void LocalStorageSqlite::ReportAlloyFailure(int error) {
 +  if (alloy_files_ && !alloy_failed_) {
-+    alloy_failed_ = true;
-+    alloy_files_->OnFailure();
++    // A full disk says nothing about the database, so what follows still counts.
++    alloy_failed_ = sql::ToSqliteResultCode(error & 0xff) !=
++                    sql::SqliteResultCode::kFullDisk;
++    alloy_files_->OnFailure(error);
 +  }
 +}
 +
  StatusOr<std::map<DomStorageDatabase::Key, DomStorageDatabase::Value>>
  LocalStorageSqlite::ReadMapKeyValues(MapLocator map_locator) {
    CHECK_EQ(map_locator.session_ids().size(), 0u);
-@@ -166,7 +216,12 @@
+@@ -166,7 +222,16 @@
    }
  
    ASSIGN_OR_RETURN((std::map<Key, Value> map_entries),
@@ -493,13 +509,17 @@
 +                   map_entries_table_->GetMapKeyValues(*map_id),
 +                   [this](DbStatus status) {
 +                     // A value can be damaged without an error of SQLite.
-+                     ReportAlloyFailure();
++                     const int error = database_->GetErrorCode();
++                     ReportAlloyFailure(
++                         sql::IsSqliteSuccessCode(sql::ToSqliteResultCode(error))
++                             ? static_cast<int>(sql::SqliteResultCode::kCorrupt)
++                             : error);
 +                     return status;
 +                   });
  
    RETURN_UNEXPECTED_ON_ERROR(transaction.Commit());
    return map_entries;
-@@ -174,6 +229,14 @@
+@@ -174,6 +239,14 @@
  
  DbStatus LocalStorageSqlite::UpdateMaps(
      std::vector<MapBatchUpdate> map_updates) {
@@ -514,7 +534,7 @@
    sql::Transaction transaction(database_.get());
    RETURN_STATUS_ON_ERROR(transaction.Begin());
  
-@@ -301,8 +364,6 @@
+@@ -301,8 +374,6 @@
    sql::Transaction transaction(database_.get());
    RETURN_STATUS_ON_ERROR(transaction.Begin());
  
@@ -523,7 +543,7 @@
    // Delete the key/value pairs in `maps_to_delete`.
    for (const MapLocator& map : maps_to_delete) {
      // A valid `map` must be in `metadata_to_delete`.
-@@ -316,6 +377,9 @@
+@@ -316,6 +387,9 @@
      }
    }
  
@@ -557,7 +577,7 @@
    ~LocalStorageSqlite() override;
  
    LocalStorageSqlite(const LocalStorageSqlite&) = delete;
-@@ -74,6 +78,15 @@
+@@ -74,6 +78,16 @@
    DbStatus PutVersionForTesting(int64_t version) override;
  
   private:
@@ -566,14 +586,15 @@
 +  DbStatus WriteMaps(std::vector<MapBatchUpdate> map_updates);
 +
 +  // Encrypted site records only. A full disk fails one change; every other error
-+  // means that the database cannot be trusted and is reported once.
++  // means that the database cannot be trusted and is reported once, with the code
++  // of the call that failed.
 +  void OnAlloySqlError(int error, sql::Statement* statement);
-+  void ReportAlloyFailure();
++  void ReportAlloyFailure(int error);
 +
    // Looks up the `map_id` (which is the `row_id` in the `maps` table) for the
    // given `storage_key`. Returns `std::nullopt` if no map exists for
    // `storage_key`.
-@@ -100,6 +113,12 @@
+@@ -100,6 +114,12 @@
    bool OnMemoryDump(const base::trace_event::MemoryDumpArgs& args,
                      base::trace_event::ProcessMemoryDump* pmd) override;
  

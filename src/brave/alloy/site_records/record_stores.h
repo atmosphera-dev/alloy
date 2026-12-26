@@ -51,9 +51,9 @@ class RecordShard final : public base::RefCountedThreadSafe<RecordShard> {
   // Damage and I/O faults close the profile. Expected refusals after a lock or a
   // deletion are ignored, and so is a full disk.
   void ReportError(FileStatus status) const;
-  // The first failure of this record's files, which SQLite only knows as an I/O
-  // error. It tells a lock or a deletion from damage.
-  FileStatus last_status() const { return vfs_->last_status(); }
+  // Why a call of SQLite failed. It tells a full disk, a lock and a deletion from
+  // damage. Every store asks here, with the code of the call that failed.
+  FileStatus StatusOf(int sqlite_error) const { return vfs_->StatusOf(sqlite_error); }
   void KeepLogName() { vfs_->KeepLogName(); }
 
  private:

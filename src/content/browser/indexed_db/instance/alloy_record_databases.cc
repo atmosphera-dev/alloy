@@ -10,6 +10,7 @@
 #include "brave/alloy/site_records/record_file_system.h"
 #include "brave/alloy/site_records/record_stores.h"
 #include "sql/database.h"
+#include "sql/error_delegate_util.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
 
 namespace content::indexed_db {
@@ -152,12 +153,14 @@ sql::DatabaseOptions AlloyRecordDatabases::Options(sql::DatabaseOptions options)
   return shard_->Options(std::move(options));
 }
 
-void AlloyRecordDatabases::ReportError(bool damaged) const {
-  auto status = shard_->last_status();
+void AlloyRecordDatabases::ReportError(int sqlite_error) const {
+  auto status = shard_->StatusOf(sqlite_error);
   // The record was readable, so what it contains is not a usable database.
-  if (damaged && (status == sr::FileStatus::kOk || status == sr::FileStatus::kNotFound))
-    status = sr::FileStatus::kIntegrity;
+  if ((status == sr::FileStatus::kOk || status == sr::FileStatus::kNotFound) &&
+      sql::IsErrorCatastrophic(sqlite_error)) status = sr::FileStatus::kIntegrity;
   if (status != sr::FileStatus::kNotFound) shard_->ReportError(status);
 }
+
+void AlloyRecordDatabases::ReportDamage() const { shard_->ReportError(sr::FileStatus::kIntegrity); }
 
 }  // namespace content::indexed_db

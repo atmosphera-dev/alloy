@@ -81,9 +81,12 @@ class CONTENT_EXPORT AlloyRecordDatabases final
   bool DeleteAll() const;
 
   sql::DatabaseOptions Options(sql::DatabaseOptions options) const;
-  // Call after a database error. Faults of the record close the profile, and so
-  // does `damaged` content. Refusals after a lock or a deletion do not.
-  void ReportError(bool damaged) const;
+  // Call after an error of SQLite, with its extended code. Faults of the record and
+  // damaged content close the profile. Refusals after a lock or a deletion and a
+  // full disk do not.
+  void ReportError(int sqlite_error) const;
+  // For content that SQLite could read and that makes no sense.
+  void ReportDamage() const;
 
  private:
   friend class base::RefCountedThreadSafe<AlloyRecordDatabases>;

@@ -71,12 +71,9 @@ class CookieFiles final : public net::AlloyStoreFiles {
     return shard_->Options(sql::DatabaseOptions().set_exclusive_locking(true).set_no_sync(true));
   }
   void OnFailure(int sqlite_error) override {
-    auto status = shard_->last_status();
-    // The files were readable, so what they contain is not a cookie database. The
-    // status can be older than this error, but only their content is "corrupt".
-    const int primary = sqlite_error & 0xff;
-    if (status == FileStatus::kOk || status == FileStatus::kNotFound ||
-        primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB) status = FileStatus::kIntegrity;
+    auto status = shard_->StatusOf(sqlite_error);
+    // The files were readable, so what they contain is not a cookie database.
+    if (status == FileStatus::kOk || status == FileStatus::kNotFound) status = FileStatus::kIntegrity;
     shard_->ReportError(status);
     std::move(failed_).Run(status);
   }

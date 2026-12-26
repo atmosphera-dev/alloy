@@ -54,6 +54,9 @@ class CONTENT_EXPORT AlloyRecordLocalStorage
   static constexpr base::TimeDelta kIdleTime = base::Seconds(10);
   // Databases of all sites that stay open for `kIdleTime` without a page.
   static constexpr size_t kIdleStores = 16;
+  // How long pages wait for the next attempt to open a database that is there, but
+  // cannot be opened on a full disk.
+  static constexpr base::TimeDelta kRetryTime = base::Seconds(5);
 
   // Any origin of the record. The methods below may be called on any sequence;
   // callbacks run on the sequence of the caller.
@@ -99,7 +102,8 @@ class CONTENT_EXPORT AlloyRecordLocalStorage
   base::ScopedClosureRunner StartOperation();
   void OnOpened(alloy::site_records::FileStatus status,
                 scoped_refptr<alloy::site_records::RecordShard> shard);
-  void OnFailed();
+  void OnFailed(alloy::site_records::FileStatus status);
+  void RetryOpen();
   // True when no page can still send or wait for anything.
   bool Unused() const;
   void MaybeClose();
@@ -120,6 +124,8 @@ class CONTENT_EXPORT AlloyRecordLocalStorage
   std::set<std::unique_ptr<Area>, base::UniquePtrComparator> areas_;
   std::unique_ptr<IdleSlot> idle_slot_;
   base::OneShotTimer idle_timer_;
+  // Runs while the full disk keeps an existing database from being opened.
+  base::OneShotTimer retry_timer_;
   // Set by End() until everything is closed.
   scoped_refptr<AlloyRecordLocalStorage> self_;
   base::WeakPtrFactory<AlloyRecordLocalStorage> weak_factory_{this};

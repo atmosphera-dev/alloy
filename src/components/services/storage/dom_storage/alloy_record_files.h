@@ -18,9 +18,11 @@ class AlloyRecordFiles : public base::RefCountedThreadSafe<AlloyRecordFiles> {
   virtual sql::DatabaseOptions Options(sql::DatabaseOptions options) const = 0;
   // Whether there is no database yet, or an empty one.
   virtual bool IsNew() const = 0;
-  // The database cannot be read or written, for any reason but a full disk. On
-  // the sequence of the database, possibly inside a call of SQLite.
-  virtual void OnFailure() = 0;
+  // The database cannot be opened, read or written. `sqlite_error` is the extended
+  // code of the call that failed. A full disk is only reported when an existing
+  // database could not even be opened or read. On the sequence of the database,
+  // possibly inside a call of SQLite.
+  virtual void OnFailure(int sqlite_error) = 0;
 
  protected:
   friend class base::RefCountedThreadSafe<AlloyRecordFiles>;

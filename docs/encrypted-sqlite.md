@@ -83,6 +83,10 @@ with `SQLITE_FULL`. The statement fails and SQLite undoes it. The connection and
 the profile stay usable, and the database can be read, also after it is opened
 again while the disk is still full.
 
+Stores ask `RecordShard::StatusOf()` why a call failed, with its result code. Only
+that call counts, not an older refusal of the same files. So damage after a full disk
+is still damage, and a full disk is never called damage.
+
 With a rollback journal, undoing means writing the old pages back. SQLite reads
 its journal for nothing else, so the VFS lets a database write through that
 directly follows a journal read. It also lets SQLite end a journal by zeroing

@@ -59,7 +59,15 @@
          restore_old_session_cookies_(restore_old_session_cookies),
          crypto_(std::move(crypto_delegate)) {}
  
-@@ -939,6 +941,13 @@
+@@ -895,6 +897,7 @@
+ bool SQLitePersistentCookieStore::Backend::LoadCookiesForDomains(
+     const std::set<std::string>& domains) {
+   DCHECK(background_task_runner()->RunsTasksInCurrentSequence());
++  ForgetAlloyRefusal();
+ 
+   sql::Statement smt, delete_statement;
+   if (restore_old_session_cookies_) {
+@@ -939,6 +942,13 @@
                                      non_canonical_cookies_to_delete);
      smt.Reset(true);
    }
@@ -73,7 +81,7 @@
  
    DeleteTopFrameSiteKeys(std::move(top_frame_site_keys_to_delete));
    DeleteNonCanonicalCookies(std::move(non_canonical_cookies_to_delete));
-@@ -1532,6 +1541,9 @@
+@@ -1532,6 +1542,9 @@
    TRACE_EVENT("loading",
                "SQLitePersistentCookieStore::Backend::FinishedLoadingCookies",
                perfetto::Flow::FromPointer(this));
@@ -83,7 +91,7 @@
    PostClientTask(FROM_HERE,
                   base::BindOnce(&Backend::NotifyLoadCompleteInForeground, this,
                                  std::move(loaded_callback), success));
-@@ -1543,13 +1555,15 @@
+@@ -1543,13 +1556,15 @@
      const scoped_refptr<base::SequencedTaskRunner>& background_task_runner,
      bool restore_old_session_cookies,
      std::unique_ptr<CookieCryptoDelegate> crypto_delegate,
@@ -227,7 +235,7 @@
  }
  
  void SQLitePersistentStoreBackendBase::DatabaseErrorCallback(
-@@ -247,6 +265,24 @@
+@@ -247,6 +265,25 @@
      sql::Statement* stmt) {
    DCHECK(background_task_runner_->RunsTasksInCurrentSequence());
  
@@ -236,6 +244,7 @@
 +    // error means that its content was not read or not written.
 +    const int primary = error & 0xff;
 +    if (primary == SQLITE_FULL && !alloy_failed() && alloy_files_) {
++      alloy_disk_full_ = true;
 +      alloy_files_->OnDiskFull();
 +      return;
 +    }
@@ -252,14 +261,15 @@
    if (!sql::IsErrorCatastrophic(error))
      return;
  
-@@ -290,4 +326,16 @@
+@@ -290,4 +327,17 @@
    }
  }
  
 +void SQLitePersistentStoreBackendBase::FailInAlloyRecord() {
 +  DCHECK(background_task_runner_->RunsTasksInCurrentSequence());
 +  if (!alloy_error_) {
-+    alloy_error_ = SQLITE_ERROR;
++    // What ended the setup or the load was the full disk, or else the content.
++    alloy_error_ = alloy_disk_full_ ? SQLITE_FULL : SQLITE_ERROR;
 +  }
 +  meta_table_.Reset();
 +  db_.reset();
@@ -289,7 +299,7 @@
  
    virtual ~SQLitePersistentStoreBackendBase();
  
-@@ -138,6 +140,12 @@
+@@ -138,6 +140,15 @@
    void PostClientTask(const base::Location& origin, base::OnceClosure task);
  
    sql::Database* db() { return db_.get(); }
@@ -299,10 +309,13 @@
 +  // True from the moment at which SQLite reports an error that it cannot answer
 +  // from its own data. Whatever was read until then is incomplete.
 +  bool alloy_failed() const { return alloy_error_.has_value(); }
++  // Call before a load. A save that a full disk refused earlier has no part in how
++  // the load ends.
++  void ForgetAlloyRefusal() { alloy_disk_full_ = false; }
    const base::FilePath& path() const { return path_; }
  
    sql::MetaTable* meta_table() { return &meta_table_; }
-@@ -170,6 +178,9 @@
+@@ -170,6 +181,9 @@
    // Kills the database in the case of a catastropic error.
    void KillDatabase();
  
@@ -312,7 +325,7 @@
    // The file path where the database is stored.
    const base::FilePath path_;
  
-@@ -202,6 +213,12 @@
+@@ -202,6 +216,13 @@
    // access.
    const bool enable_exclusive_access_;
  
@@ -321,6 +334,7 @@
 +  // a delayed commit can keep this object alive long after that.
 +  scoped_refptr<AlloyStoreFiles> alloy_files_;
 +  std::optional<int> alloy_error_;
++  bool alloy_disk_full_ = false;
 +
    // Callback to be run before Commit.
    base::RepeatingClosure before_commit_callback_

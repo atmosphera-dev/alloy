@@ -31,6 +31,10 @@ class RecordSqliteVfs {
   // first and remains unchanged; only this explicitly named VFS is selected.
   sql::DatabaseOptions Options(sql::DatabaseOptions options = {}) const;
   FileStatus last_status() const;
+  // Why a call of SQLite failed, by its extended result code. An older failure of
+  // the same files has no part in the answer, except for damage, which stays. kOk
+  // means that the files did what was asked, so the reason is their content.
+  FileStatus StatusOf(int sqlite_error) const;
   // For a store that has to close soon, from any sequence. Refuses all further
   // writes to database files, so that a running checkpoint ends. In WAL mode this
   // loses nothing: every commit is in the log, which can still be written, and the

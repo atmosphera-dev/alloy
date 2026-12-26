@@ -656,6 +656,31 @@ TEST_F(AlloyRecordIndexedDbTest, UnreadableDatabaseIsAnErrorAndStaysUnchanged) {
   file.reset();
 }
 
+TEST_F(AlloyRecordIndexedDbTest, DamageIsAnErrorAlsoAfterAFullDisk) {
+  const auto bucket = Bucket("https://alpha.test");
+  auto* store = Store(bucket);
+  auto open = Create(store, u"open", "value", "");
+  ASSERT_TRUE(open && Create(store, u"damaged", "value", ""));
+  task_environment_.FastForwardBy(sqlite::DatabaseConnection::GetDestructionGracePeriodForTesting() +
+                                  base::Seconds(1));
+  task_environment_.RunUntilIdle();
+  files_->SetFreeSpaceForTesting([] { return sr::DiskSpace{.bytes = 1024}; });
+  EXPECT_FALSE(Put(*open, 1, "refused", ""));
+  EXPECT_TRUE(errors_.empty());
+  files_->SetFreeSpaceForTesting({});
+  // Both databases have the same lease, and so the same files below them.
+  const auto name = base::NumberToString(bucket.id.value()) + "/" + DatabaseNameToFileName(u"damaged").value();
+  std::shared_ptr<sr::RecordFile> file;
+  ASSERT_EQ(sr::FileStatus::kOk, files_->OpenFile(Record("https://alpha.test"), kPurpose, name,
+                                                  sr::RecordOpen::kOpen, &file));
+  ASSERT_EQ(sr::FileStatus::kOk, file->Write(0, std::vector<uint8_t>(8192, 0x5a)));
+  file.reset();
+  EXPECT_FALSE(Open(store, u"damaged"));
+  ASSERT_FALSE(errors_.empty());
+  EXPECT_EQ(sr::FileStatus::kIntegrity, errors_.front());
+  EXPECT_EQ("value", Read(*open));
+}
+
 TEST_F(AlloyRecordIndexedDbTest, DamagedCiphertextIsAnErrorAndStaysUnchanged) {
   const auto bucket = Bucket("https://alpha.test");
   ASSERT_TRUE(Create(Store(bucket), u"db", "value", std::string(40000, 'b')));

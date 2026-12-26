@@ -379,6 +379,11 @@ void NativeRequests::Call(Owner owner, const std::string& operation,
     return;
   }
   if (!attached_) { reply(ProviderResult::kUnavailable, {}); return; }
+  if (operation == "clipboard-changed" && payload.empty()) {
+    ui::ClipboardMonitor::GetInstance()->NotifyClipboardDataChanged();
+    reply(ProviderResult::kOk, {});
+    return;
+  }
   if (!owns_(owner)) { reply(ProviderResult::kCancelled, {}); return; }
   if (operation == "cancel-publication") {
     uint64_t id = 0;
@@ -401,11 +406,6 @@ void NativeRequests::Call(Owner owner, const std::string& operation,
       return;
     }
     CompleteUiAction(owner, action, std::move(pending_action), std::move(check));
-    return;
-  }
-  if (operation == "clipboard-changed" && payload.empty()) {
-    ui::ClipboardMonitor::GetInstance()->NotifyClipboardDataChanged();
-    reply(ProviderResult::kOk, {});
     return;
   }
   std::vector<std::string> fields;

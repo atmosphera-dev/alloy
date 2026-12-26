@@ -313,6 +313,62 @@ TEST_F(RecordStoresTest, CloseAllWaitsForEveryStoreAndRefusesTheRest) {
   EXPECT_EQ(std::vector<std::string>{"saved while closing"}, NativeStore(OpenNow(a_)).Values());
 }
 
+// Changes of cookies that are still on their way exist nowhere else. The other stores
+// use the same disk, so they are asked only when those are saved.
+TEST_F(RecordStoresTest, CloseAllAsksTheOtherStoresAfterTheCookiesAreSaved) {
+  auto cookies = stores_->AddSource(StorePurpose::kCookies);
+  auto page = stores_->AddSource(StorePurpose::kDomStorage);
+  std::vector<std::string> asked;
+  Result cookie_store, dom_store, late_store;
+  const auto close = [&](const char* name) {
+    return base::BindLambdaForTesting([&asked, name] { asked.push_back(name); });
+  };
+  Open(a_, dom_store, close("dom"), StorePurpose::kDomStorage);
+  Open(a_, cookie_store, close("cookies"));
+  auto dom_shard = std::get<1>(dom_store.Take());
+  auto cookie_shard = std::get<1>(cookie_store.Take());
+  base::test::TestFuture<bool> closed;
+  stores_->CloseAll(kLimit, closed.GetCallback());
+  // Opened by a page whose first change came with the lock.
+  stores_->Open(b_, url::Origin::Create(b_), StorePurpose::kDomStorage,
+                RecordStores::Admission::kCreate, close("late dom"), late_store.GetCallback(), page.get());
+  auto late_shard = std::get<1>(late_store.Take());
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(std::vector<std::string>{"cookies"}, asked);
+  // The source of the pages does not count, only that of the cookies.
+  page = nullptr;
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(std::vector<std::string>{"cookies"}, asked);
+  cookies = nullptr;
+  tasks_.RunUntilIdle();
+  EXPECT_EQ((std::vector<std::string>{"cookies", "dom", "late dom"}), asked);
+  EXPECT_FALSE(closed.IsReady());
+  cookie_shard = dom_shard = late_shard = nullptr;
+  EXPECT_TRUE(closed.Get());
+}
+
+TEST_F(RecordStoresTest, CookiesThatAreNeverSavedDoNotCostTheOtherStoresTheirTime) {
+  auto cookies = stores_->AddSource(StorePurpose::kCookies);
+  int asked = 0;
+  Result dom_store;
+  Open(a_, dom_store, base::BindLambdaForTesting([&] { ++asked; }), StorePurpose::kDomStorage);
+  NativeStore dom(std::get<1>(dom_store.Take()));
+  base::test::TestFuture<bool> closed;
+  stores_->CloseAll(kLimit, closed.GetCallback());
+  tasks_.FastForwardBy(kLimit / 2 - base::Milliseconds(1));
+  EXPECT_EQ(0, asked);
+  tasks_.FastForwardBy(base::Milliseconds(1));
+  EXPECT_EQ(1, asked);
+  // The keys are still there for the other half of the limit.
+  EXPECT_TRUE(dom.Put("saved in time"));
+  tasks_.FastForwardBy(kLimit / 2);
+  EXPECT_FALSE(closed.Get());
+  // The source ends too late to ask anyone again.
+  cookies = nullptr;
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(1, asked);
+}
+
 TEST_F(RecordStoresTest, CloseAllGivesUpAtTheLimitAndLockThenRefusesTheStore) {
   NativeStore stuck(OpenNow(a_));
   ASSERT_TRUE(stuck.Put("committed"));
@@ -356,6 +412,60 @@ TEST_F(RecordStoresTest, OpenThatCrossesCloseAllIsRefused) {
   EXPECT_FALSE(closed.IsReady());
   EXPECT_EQ(FileStatus::kDenied, result.Get<0>());
   EXPECT_TRUE(closed.Get());
+  EXPECT_FALSE(HasRecord(a_));
+}
+
+// Another process may still have changes on their way when the lock begins.
+TEST_F(RecordStoresTest, CloseAllWaitsForASourceAndOpensStoresForItsLastChanges) {
+  auto source = stores_->AddSource(StorePurpose::kCookies);
+  ASSERT_TRUE(source);
+  base::test::TestFuture<bool> closed;
+  stores_->CloseAll(kLimit, closed.GetCallback());
+  EXPECT_FALSE(stores_->AddSource(StorePurpose::kCookies));
+  Result refused, admitted;
+  Open(a_, refused);
+  EXPECT_EQ(FileStatus::kDenied, refused.Get<0>());
+  bool asked = false;
+  stores_->Open(a_, url::Origin::Create(a_), StorePurpose::kCookies, RecordStores::Admission::kCreate,
+                base::BindLambdaForTesting([&] { asked = true; }), admitted.GetCallback(), source.get());
+  ASSERT_EQ(FileStatus::kOk, admitted.Get<0>());
+  tasks_.RunUntilIdle();
+  EXPECT_TRUE(asked);
+  source = nullptr;
+  tasks_.RunUntilIdle();
+  EXPECT_FALSE(closed.IsReady());
+  EXPECT_TRUE(NativeStore(std::get<1>(admitted.Take())).Put("last change"));
+  EXPECT_TRUE(closed.Get());
+  Reopen();
+  EXPECT_EQ(std::vector<std::string>{"last change"}, NativeStore(OpenNow(a_)).Values());
+}
+
+TEST_F(RecordStoresTest, ASourceOpensNothingAfterTheLimit) {
+  auto source = stores_->AddSource(StorePurpose::kCookies);
+  base::test::TestFuture<bool> closed;
+  stores_->CloseAll(kLimit, closed.GetCallback());
+  tasks_.FastForwardBy(kLimit);
+  EXPECT_FALSE(closed.Get());
+  Result late;
+  stores_->Open(a_, url::Origin::Create(a_), StorePurpose::kCookies, RecordStores::Admission::kCreate,
+                base::DoNothing(), late.GetCallback(), source.get());
+  EXPECT_EQ(FileStatus::kDenied, late.Get<0>());
+}
+
+TEST_F(RecordStoresTest, FilesAreFoundWithoutOpeningAStore) {
+  EXPECT_TRUE(NativeStore(OpenNow(a_)).Put("alpha"));
+  std::ignore = OpenNow(b_);
+  const auto lease = OpenNow(a_);
+  const auto has = [&](const GURL& url) {
+    return stores_->HasFile(url, url::Origin::Create(url), StorePurpose::kCookies, "store");
+  };
+  EXPECT_EQ(FileStatus::kOk, has(a_));
+  EXPECT_EQ(FileStatus::kNotFound, has(b_));
+  EXPECT_EQ(FileStatus::kNotFound, has(GURL("https://gamma.test/")));
+  EXPECT_FALSE(HasRecord(GURL("https://gamma.test/")));
+  std::vector<std::string> domains;
+  EXPECT_EQ(FileStatus::kOk, stores_->DomainsWithFile(StorePurpose::kCookies, "store", &domains));
+  EXPECT_EQ(std::vector<std::string>{"alpha.test"}, domains);
 }
 
 TEST_F(RecordStoresTest, LastProfileReferenceOutlivesOpenStoresOnly) {

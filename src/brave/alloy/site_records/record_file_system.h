@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -52,6 +53,13 @@ enum class RecordOpen { kOpen, kOpenOrCreate, kCreate, kCreateOrTruncate };
 enum class RecordDeletion { kDeleted, kDeletedFilesPending };
 enum class RecordFileLock { kNone, kShared, kReserved, kPending, kExclusive };
 
+// One round of background cleanup over the records that need it.
+struct LeftoverRound {
+  // Records whose walk failed for now. The round goes on without them.
+  std::set<base::UnguessableToken> failed;
+  bool more = true;
+};
+
 class RecordFile;
 struct RecordFileState;
 
@@ -84,7 +92,17 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
   // A publication error preserves its status, closes admission and wipes keys;
   // only reopening the authenticated authoritative root can resume operation.
   // Clearing a transient fault cannot publish a previously refused mutation.
+  // Callers that wait at the same time share one publication.
   FileStatus Sync();
+  // A killed process can leave ciphertext that no root names. It goes at the
+  // first store open of its record. For records nobody opens, call this in the
+  // background while |round->more|: each call looks at one record and
+  // authenticates everything it keeps. Lock() does not wait for it to finish.
+  // A record that fails without damage is left out for the rest of the round.
+  FileStatus CollectLeftovers(LeftoverRound* round);
+  // Runs when a record needs that cleanup again after its last walk. It is
+  // called under the commit barrier: it must only signal, never call back.
+  void SetLeftoverObserver(std::function<void()> observer);
   base::UnguessableToken profile_id() const;
   std::vector<uint8_t> bootstrap() const;
 
@@ -173,6 +191,17 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
                     std::string_view to);
 
   void SetFaultForTesting(FileFault fault);
+  // Stands in for what the filesystem reports.
+  void SetFreeSpaceForTesting(std::function<DiskSpace()> space);
+  // Zero writes every sealed object at once.
+  void SetStagingLimitForTesting(size_t bytes);
+  size_t StagedBytesForTesting() const;
+  // How many threads wait for the commit barrier, and how many got it after its
+  // present holder had asked for it.
+  size_t WaitingForTesting() const;
+  uint64_t OvertakenForTesting() const;
+  // True once a Lock() waits for, or has, the commit barrier.
+  bool LockRequestedForTesting() const;
   // Observes that coordinator-owned key buffers and live file helpers were
   // actually cleared after Lock, rather than merely checking a lock flag.
   bool KeysClearedForTesting() const;
@@ -182,6 +211,15 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
   struct Impl;
   explicit RecordFileSystem(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
+};
+
+// What a write asks of a disk that is nearly full.
+enum class RecordRoom {
+  // New data, refused before it would touch the reserve.
+  kAsk,
+  // Undoes accepted work, or ends it. HoldRoom() kept this room free, and a
+  // refusal would leave the store broken instead of unchanged.
+  kHeld,
 };
 
 // A handle shares file identity and current logical revision with other handles
@@ -194,9 +232,15 @@ class RecordFile {
   RecordFile(const RecordFile&) = delete;
   RecordFile& operator=(const RecordFile&) = delete;
   FileStatus Read(uint64_t offset, base::span<uint8_t> bytes, size_t* read);
-  FileStatus Write(uint64_t offset, base::span<const uint8_t> bytes);
+  FileStatus Write(uint64_t offset,
+                   base::span<const uint8_t> bytes,
+                   RecordRoom room = RecordRoom::kAsk);
+  // This file can undo |bytes| of changes to others. Until the last handle
+  // closes or the number changes, every store leaves the room to do so.
+  void HoldRoom(uint64_t bytes);
   // Bounded coordinator-owned append buffering; all file operations observe
-  // pending bytes and lock/revoke wipes them together with the file keys.
+  // pending bytes and lock/revoke wipes them together with the file keys. A
+  // refused append takes nothing.
   FileStatus AppendBuffered(base::span<const uint8_t> bytes);
   FileStatus FlushBuffered();
   FileStatus SetLength(uint64_t length);

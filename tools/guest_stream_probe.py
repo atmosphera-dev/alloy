@@ -58,6 +58,16 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
+        if path == '/held.css':
+            self.server.style_waiting.set()
+            assert self.server.style_release.wait(120), 'held style sheet was not released'
+            body = b'html{background:rgb(20,60,100)}'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/css')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if path == '/no-content':
             self.send_response(204)
             self.end_headers()
@@ -1062,6 +1072,36 @@ def cross_site_crash(out, evidence, base, server):
         (evidence / 'events.json').write_text(json.dumps(client.events, indent=2) + '\n')
 
 
+def first_picture_input(out, evidence, base, server):
+    """A page gets input also while its first picture is still held back."""
+    evidence.mkdir()
+    client = Client(out, evidence)
+    try:
+        client.wait('configured')
+        client.command('navigate ' + base + '/held.html', 'navigate-queued', lambda v: v['ok'])
+        page = client.wait('title', lambda v: v['title'] == 'HELD:')
+        assert server.style_waiting.wait(30), 'the page did not ask for its style sheet'
+        geometry = next(v for v in reversed(client.events) if v['event'] == 'configured')
+        for arguments in ('focus 1', 'pointer down 20 20 0 0 1 16', 'pointer up 20 20 0 0 1 0',
+                          'key 0 65 38 97 97 0 0 0'):
+            queued = client.command(f'input 1 app {page["document"]} {geometry["generation"]} 1 {arguments}',
+                                    'queued-input')
+            receipt = client.wait('interaction', lambda v: v['id'] == queued['id'])
+            assert receipt['outcome'] == 'accepted', receipt
+        client.wait('title', lambda v: v['title'] == 'HELD:mousedown,mouseup,keydown', timeout=30)
+        assert not server.style_release.is_set()
+        server.style_release.set()
+        client.wait('load', lambda v: v['document'] == page['document'] and v['status'] == 200)
+        client.send('close')
+        client.wait('closed')
+        client.finish()
+        return {'case': 'input-before-first-picture', 'status': 'passed'}
+    finally:
+        server.style_release.set()
+        client.dispose()
+        (evidence / 'events.json').write_text(json.dumps(client.events, indent=2) + '\n')
+
+
 def startup_failure(out, evidence):
     evidence.mkdir()
     library = evidence / 'refuse-eventfd.so'
@@ -1091,6 +1131,8 @@ def run_stream_probe(out, evidence, check, gpu_node=None):
     server.cross_site_release = threading.Event()
     server.cross_site_executed_A = threading.Event()
     server.cross_site_executed_B = threading.Event()
+    server.style_waiting = threading.Event()
+    server.style_release = threading.Event()
     server.click_lock = threading.Lock()
     server.clicks = 0
     server.native_press = threading.Event()
@@ -1110,6 +1152,8 @@ def run_stream_probe(out, evidence, check, gpu_node=None):
             rows.append(edge_checks(out, evidence / check, base, check, server, gpu_node))
         if check in ('cross-site-crash', 'all'):
             rows.append(cross_site_crash(out, evidence / 'cross-site-crash', base, server))
+        if check in ('first-picture-input', 'all'):
+            rows.append(first_picture_input(out, evidence / 'first-picture-input', base, server))
         if check in ('input', 'all'):
             rows.extend(input_checks(out, evidence / 'input', base, server))
         if check == 'all':
@@ -1126,6 +1170,7 @@ def run_stream_probe(out, evidence, check, gpu_node=None):
     finally:
         server.navigation_release.set()
         server.cross_site_release.set()
+        server.style_release.set()
         server.shutdown()
         server.server_close()
         worker.join()
@@ -1137,7 +1182,7 @@ def main(argv=None):
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--check', choices=('frames', 'cross-site-crash', 'resize-during-press', 'held-touch-epoch',
                                             'close-before-native', 'close-after-native', 'session-close-after-native',
-                                            *GPU_STREAM_CHECKS, 'input', 'window-open',
+                                            *GPU_STREAM_CHECKS, 'input', 'first-picture-input', 'window-open',
                                             'seat-retirement', 'queued-seat-retirement',
                                             'in-flight-seat-retirement', 'popup-timing', 'all'),
                         required=True)

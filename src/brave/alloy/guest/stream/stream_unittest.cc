@@ -9,6 +9,7 @@
 #include "brave/alloy/guest/stream/popup.h"
 #include "brave/alloy/guest/session/view_referee.h"
 
+#include <optional>
 #include <array>
 #include <cerrno>
 #include <climits>
@@ -240,7 +241,9 @@ TEST(GuestExtensions, ConcurrentCallsShareOwnerAndCompleteOnce) {
   Owner current = kOwner;
   std::vector<ProviderReply> delayed;
   Providers providers([&](const Owner& owner) { return owner == current; },
-                      [&](uint64_t view) { return view == current.view; },
+                      [&](uint64_t view) {
+                        return view == current.view ? std::optional(current) : std::nullopt;
+                      },
                       [](std::function<void()> task) { task(); });
   ASSERT_TRUE(providers.Install(Feature::kStream, StreamProvider(
       [&](const Owner&, const std::string&, const std::string&, ProviderReply reply) {
@@ -295,7 +298,9 @@ TEST(GuestExtensions, ResourceReleaseOutlivesDocumentButCannotDispatchContent) {
   Owner current = kOwner;
   int releases = 0, calls = 0;
   Providers providers([&](const Owner& owner) { return owner == current; },
-                      [&](uint64_t view) { return view == current.view; },
+                      [&](uint64_t view) {
+                        return view == current.view ? std::optional(current) : std::nullopt;
+                      },
                       [](std::function<void()> task) { task(); });
   Provider provider = StreamProvider([&](const Owner&, const std::string&,
                                          const std::string&, ProviderReply reply) {

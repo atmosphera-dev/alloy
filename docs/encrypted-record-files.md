@@ -85,14 +85,34 @@ new seals always obtain new OS randomness.
 ## Publication, handles and errors
 
 The coordinator serializes admission, mutations, namespace changes, commit and
-revocation. All handles to one file ID share a logical revision. Partial writes
+revocation. Its barrier admits callers in the order they came. Only a lock,
+the retirement of a deleted record and the calls on files of cookie databases go to
+the front of the line. Pages, deletions and locks wait for cookies, and a transaction
+is dozens of small calls that rarely publish; others get in between two of them. A `Sync` that
+waited while another publication covered its changes returns that result and
+does not publish again; an error of that publication is an error for everyone
+who waited. A lock and a deletion always publish. All handles to one file ID share a logical revision. Partial writes
 authenticate old mapped chunks even on a full overwrite, then write fresh COW
 extents/maps. A failed multi-chunk mutation leaves the prior in-process logical
 root intact. Sparse absence is an authenticated map decision; a missing
 referenced object is an integrity error. Shrink removes tail mappings and
 reseals a zeroed partial tail. Extension cannot reveal old bytes.
 
-`Sync` fsyncs new data/metadata and their directories, publishes the new file/
+Sealed objects wait in memory, as ciphertext, until the commit that publishes
+them. An object that is replaced before that never reaches the disk, so a commit
+costs what changed and not the size of the record. At most 8 MiB wait per
+record. Beyond that they are written and fsynced early, but no root names them
+before the next publication. Reads find waiting objects first. Deletion, lock
+and any failed publication drop them.
+
+Creating, renaming and removing names, and replacing settings, write their
+objects before they change live state. If the disk refuses one of those, the
+operation fails, nothing has changed and the profile stays open. A failure of
+the publication that follows closes the profile, like that of any other.
+
+`Sync` writes what still waits, fsyncs each object, then their directories. Each
+of these steps is finished for all changed records before the next one starts,
+so that many changed sites share the filesystem's own commits. It publishes the new file/
 namespace/record roots in the encrypted catalogue, fsyncs a fresh opaque root
 sibling, atomically renames it over `root`, then fsyncs the root directory.
 Only the catalogue-selected roots are authoritative. Completed non-fsync writes
@@ -106,18 +126,39 @@ can never reinsert the name. Shared/reserved/pending/exclusive logical file
 locks are coordinated across handles; pending writers block new readers. Native
 adapters still implement their own higher-level ownership/transaction contracts.
 
-After publication, authenticated reachability determines garbage collection.
-Superseded catalogue pages are individually unlinkable, never append-packed
-with live keys. Record GC retains current namespace/map/data objects and all
-still-open detached file roots, so ordinary rewrites do not accumulate an
-unbounded ciphertext history. Closing detached handles releases those roots for
-the next collection. Unlock completes orphan/key-envelope cleanup before
-returning any record admission.
+Every copy-on-write update records which objects it replaces. They are unlinked
+after the next root is durable, key-bearing catalogue pages first. Superseded
+catalogue pages are individually unlinkable, never append-packed with live keys.
+Removing or replacing a file walks that file's map only. Open detached files
+keep their objects until their last handle closes or the profile locks, so
+ordinary rewrites do not accumulate ciphertext history.
+
+A killed process can leave objects that no root names. A full walk finds them:
+it authenticates every map of the record and removes what is not reachable. It
+runs at the first store open of each record. Reading site settings does not
+start it, because their owner reads one file of every record after unlock. A
+background thread of the open profile walks the records that nobody opens, one
+at a time. It starts when the engine first uses the profile after an unlock, so never
+before `CefInitialize`, whose sandbox check forks and does not bear another thread
+that opens files. It is woken again when a removed file's map could not be read. A
+record that fails for the moment does not hold up the others and is retried
+with growing pauses, eight times at most. A lock stops any such walk between two
+objects. Damage it finds closes the profile, like damage found by any other
+read.
+
+Unlock removes stale key envelopes and the directories of deleted records
+before returning any record admission. It authenticates every namespace, not
+every file map: a damaged map is an error when its record is first walked. A
+deletion also walks the whole catalogue and lists its directory before it is
+acknowledged.
 
 Authentication/coverage failures latch an integrity error and clear keys. A
 failed coordinator publication also closes admission and clears keys, including
 an I/O failure before root rename: native namespace/file roots may already have
 been staged, and later Sync/Close/Lock must never publish a refused operation.
+A write error on a waiting object therefore surfaces at `Sync` and has the same
+effect. Torn files are removed at once, or right before the same object is
+written again if that fails. No ciphertext is sealed twice.
 The original pre-rename error is retained; authoritative reopen is required.
 Data-chunk COW failures before publication that leave logical roots unchanged
 remain retryable. A
@@ -125,6 +166,23 @@ failure after root rename, or while retiring obsolete key-bearing pages, latches
 `kCommitUncertain`, clears keys and requires reopen. There is no old-root choice,
 silent raze, native plaintext fallback, parent-profile read or normal cache-miss
 translation for these failures. A native adapter must preserve this distinction.
+
+### A full disk
+
+A store asks for room before it adds data. When less than the reserve of 32 MiB
+would remain after everything that was accepted and still has to be written, the
+write is refused with `kNoSpace`. That counts staged objects, buffered appends,
+new entries of changed files, and the room to undo open SQLite transactions.
+Nothing has changed then and the profile stays open. Reading,
+truncating, renaming and removing still work, and so do settings, visits and
+site deletion, which live on the reserve. Creating an empty file may use half of
+it, because SQLite creates its log to read a database. Free inodes count too. A
+filesystem that does not report its free space never causes a refusal.
+
+SQLite sees `SQLITE_FULL`, the cache `FILE_ERROR_NO_SPACE` and LevelDB an I/O
+error. If another program uses up the reserve between a write and its
+publication, the publication fails like any other I/O error and closes the
+profile.
 
 ## Record deletion and the honest boundary
 
@@ -165,7 +223,10 @@ No TPM, remote service or monotonic keyring counter is introduced.
 Run only on the assigned, explicitly authorized build/test machine with its
 disk-backed TMPDIR. `alloy_site_records_unittests` exercises the object, map,
 chunked-file and coordinator layers, native namespace/locking contracts, key
-clearing, concurrent handles, pending writes/deletion and post-publication GC.
+clearing, concurrent handles, pending writes/deletion and post-publication
+cleanup. It counts the objects a commit writes, compares the directory listing
+with the reachable set after random operations, and reads a stored profile that
+was written before objects were batched.
 Multiprocess children deliberately `_exit` at every observed publication-fence
 occurrence, including data/metadata writes/fsyncs, directory syncs, root
 write/fsync/rename, and obsolete-object unlink/fsync. Record deletion additionally

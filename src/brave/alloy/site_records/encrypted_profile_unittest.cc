@@ -2,7 +2,14 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/site_records/encrypted_profile.h"
 
+#include <poll.h>
+#include <sys/inotify.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -12,7 +19,9 @@
 #include "argon2.h"
 #include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
+#include "base/files/scoped_file.h"
 #include "base/files/scoped_temp_dir.h"
+#include "base/posix/eintr_wrapper.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "url/gurl.h"
 
@@ -264,6 +273,214 @@ TEST_F(EncryptedProfileTest, TamperedKdfDescriptorIsRejectedBeforeProviderCall) 
   EXPECT_EQ(FileStatus::kIntegrity, profile_->Unlock(source));
   EXPECT_EQ(1, source.calls);  // Creation only.
   EXPECT_TRUE(profile_->KeysClearedForTesting());
+}
+
+// Every file that anyone opens below a directory.
+class OpenWatch {
+ public:
+  explicit OpenWatch(const base::FilePath& root) : fd_(inotify_init1(IN_NONBLOCK)) {
+    CHECK(fd_.is_valid());
+    Add(root);
+    base::FileEnumerator directories(root, true, base::FileEnumerator::DIRECTORIES);
+    for (auto path = directories.Next(); !path.empty(); path = directories.Next()) Add(path);
+    Forget();
+  }
+  void Forget() {
+    while (AnyWithin(0)) {}
+  }
+  bool AnyWithin(int milliseconds) {
+    pollfd ready{fd_.get(), POLLIN, 0};
+    std::array<char, 4096> events;
+    return HANDLE_EINTR(poll(&ready, 1, milliseconds)) == 1 &&
+           HANDLE_EINTR(read(fd_.get(), events.data(), events.size())) > 0;
+  }
+
+ private:
+  void Add(const base::FilePath& path) {
+    CHECK_GE(inotify_add_watch(fd_.get(), path.value().c_str(), IN_OPEN), 0);
+  }
+  base::ScopedFD fd_;
+};
+
+// An app may unlock before CefInitialize, which forks to check the sandbox. A file
+// that a thread of ours opens at that moment can end the process.
+TEST_F(EncryptedProfileTest, AnUnlockedProfileOpensNoFileUntilTheEngineUsesIt) {
+  ExternalSource source;
+  ASSERT_EQ(FileStatus::kOk, EncryptedProfile::Create(path_, source, &profile_));
+  ASSERT_EQ(FileStatus::kOk, profile_->SetDecayPolicy({int64_t{3600} * 1000000}));
+  RecordInfo record;
+  Site(&record);
+  ObjectId id;
+  ASSERT_EQ(FileStatus::kOk, RandomId(&id));
+  const auto leftover = path_.AppendASCII(ObjectName(record.directory)).AppendASCII(ObjectName(id));
+  ASSERT_EQ(FileStatus::kOk, profile_->Lock());
+  ASSERT_TRUE(base::WriteFile(leftover, std::string(4112, 'x')));
+  OpenWatch opens(path_);
+  for (int i = 0; i < 10; ++i) {
+    SCOPED_TRACE(i);
+    ASSERT_EQ(FileStatus::kOk, profile_->Unlock(source));
+    opens.Forget();
+    // The last wait is long enough for a walk that starts after its pause.
+    EXPECT_FALSE(opens.AnyWithin(i < 9 ? 20 : 1000));
+    if (i < 9) ASSERT_EQ(FileStatus::kOk, profile_->Lock());
+  }
+  EXPECT_TRUE(base::PathExists(leftover));
+  profile_->StartCleanup(profile_->files());
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (base::PathExists(leftover) && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  EXPECT_FALSE(base::PathExists(leftover));
+  // The next unlock waits for the engine again.
+  ASSERT_EQ(FileStatus::kOk, profile_->Lock());
+  ASSERT_TRUE(base::WriteFile(leftover, std::string(4112, 'x')));
+  ASSERT_EQ(FileStatus::kOk, profile_->Unlock(source));
+  opens.Forget();
+  EXPECT_FALSE(opens.AnyWithin(1000));
+}
+
+TEST_F(EncryptedProfileTest, CrashLeftoversOfUnopenedRecordsGoInTheBackground) {
+  ExternalSource source;
+  const auto path = temp_.GetPath().AppendASCII("leftovers");
+  std::unique_ptr<EncryptedProfile> profile;
+  ASSERT_EQ(FileStatus::kOk, EncryptedProfile::Create(path, source, &profile));
+  std::vector<base::FilePath> leftovers;
+  for (const auto* site : {"https://one.example/", "https://two.example/"}) {
+    const GURL url(site);
+    RecordInfo record;
+    ASSERT_EQ(FileStatus::kOk, profile->files()->ResolveRecord(
+        url, url::Origin::Create(url), true, &record));
+    ObjectId id;
+    ASSERT_EQ(FileStatus::kOk, RandomId(&id));
+    leftovers.push_back(path.AppendASCII(ObjectName(record.directory))
+                            .AppendASCII(ObjectName(id)));
+  }
+  ASSERT_EQ(FileStatus::kOk, profile->Lock());
+  for (const auto& file : leftovers) {
+    ASSERT_TRUE(base::WriteFile(file, std::string(4112, 'x')));
+  }
+  ASSERT_EQ(FileStatus::kOk, profile->Unlock(source));
+  profile->StartCleanup(profile->files());
+  // No record is opened, listed or visited here, and no decay period is set.
+  const auto remain = [&] {
+    return std::ranges::any_of(leftovers, [](const auto& file) {
+      return base::PathExists(file);
+    });
+  };
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+  while (remain() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_FALSE(remain());
+  EXPECT_TRUE(profile->unlocked());
+}
+
+// A file whose map cannot be read is removed all the same, but only the full
+// walk of its record can find the objects it leaves.
+class ProfileCleanupTest : public EncryptedProfileTest {
+ protected:
+  void SetUp() override {
+    EncryptedProfileTest::SetUp();
+    ASSERT_EQ(FileStatus::kOk, EncryptedProfile::Create(path_, source_, &profile_));
+    profile_->StartCleanup(profile_->files());
+  }
+
+  base::FilePath MakeDamagedFile(std::string_view site) {
+    const auto files = profile_->files();
+    const GURL url(site);
+    RecordInfo record;
+    EXPECT_EQ(FileStatus::kOk, files->ResolveRecord(
+        url, url::Origin::Create(url), true, &record));
+    const auto directory = path_.AppendASCII(ObjectName(record.directory));
+    const auto cap = files->Capability(record.id, StorePurpose::kIndexedDb);
+    std::shared_ptr<RecordFile> file;
+    EXPECT_EQ(FileStatus::kOk, files->OpenFile(cap, StorePurpose::kIndexedDb,
+        "damaged", RecordOpen::kCreate, &file));
+    std::vector<base::FilePath> written;
+    files->SetFaultForTesting([&](PublishFence fence, const base::FilePath& path) {
+      if (fence == PublishFence::kObjectWritten && path.DirName() == directory) {
+        written.push_back(path);
+      }
+      return FileStatus::kOk;
+    });
+    EXPECT_EQ(FileStatus::kOk, file->Write(0, base::as_byte_span(std::string_view("text"))));
+    EXPECT_EQ(FileStatus::kOk, file->Sync());
+    files->SetFaultForTesting({});
+    EXPECT_EQ(FileStatus::kOk, file->Close());
+    EXPECT_GE(written.size(), 2u);
+    // Children are written first: the data page, then the map page.
+    EXPECT_TRUE(base::WriteFile(written.at(1), "damaged"));
+    return written.at(0);
+  }
+
+  void RemoveDamagedFile(std::string_view site) {
+    const auto files = profile_->files();
+    const GURL url(site);
+    RecordInfo record;
+    ASSERT_EQ(FileStatus::kOk, files->ResolveRecord(
+        url, url::Origin::Create(url), false, &record));
+    ASSERT_EQ(FileStatus::kOk, files->Remove(
+        files->Capability(record.id, StorePurpose::kIndexedDb),
+        StorePurpose::kIndexedDb, "damaged"));
+  }
+
+  static bool Eventually(const std::function<bool()>& done) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!done() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return done();
+  }
+
+  ExternalSource source_;
+};
+
+TEST(CleanupRetryPauseTest, GrowsAndThenRests) {
+  EXPECT_FALSE(CleanupRetryPause(0));
+  auto previous = std::chrono::milliseconds(0);
+  int rounds = 0;
+  while (const auto pause = CleanupRetryPause(rounds + 1)) {
+    EXPECT_GT(*pause, previous);
+    previous = *pause;
+    ASSERT_LT(++rounds, 100);
+  }
+  EXPECT_EQ(8, rounds);
+  EXPECT_FALSE(CleanupRetryPause(rounds + 2));
+}
+
+TEST_F(ProfileCleanupTest, LeftoversMadeWhileOpenGoWithoutAnyDecayPeriod) {
+  // The first one may still meet the round that starts with the profile. Once
+  // it is gone the worker rests, and only a signal can bring it back.
+  for (const auto* site : {"https://one.example/", "https://two.example/"}) {
+    const auto data = MakeDamagedFile(site);
+    RemoveDamagedFile(site);
+    EXPECT_TRUE(Eventually([&] { return !base::PathExists(data); })) << site;
+  }
+  EXPECT_TRUE(profile_->unlocked());
+}
+
+TEST_F(ProfileCleanupTest, OneFailingRecordIsRetriedAndDoesNotStopTheOthers) {
+  const auto first = MakeDamagedFile("https://one.example/");
+  const auto second = MakeDamagedFile("https://two.example/");
+  const auto failing = first.DirName();
+  std::atomic<int> attempts{0};
+  profile_->files()->SetFaultForTesting(
+      [&](PublishFence fence, const base::FilePath& path) {
+        if (fence != PublishFence::kRecordWalked || path != failing) {
+          return FileStatus::kOk;
+        }
+        ++attempts;
+        return FileStatus::kIo;
+      });
+  RemoveDamagedFile("https://one.example/");
+  EXPECT_TRUE(Eventually([&] { return attempts >= 1; }));
+  RemoveDamagedFile("https://two.example/");
+  EXPECT_TRUE(Eventually([&] { return !base::PathExists(second); }));
+  EXPECT_TRUE(Eventually([&] { return attempts >= 2; }));
+  EXPECT_TRUE(base::PathExists(first));
+  EXPECT_TRUE(profile_->unlocked());
+  profile_->files()->SetFaultForTesting({});
+  EXPECT_TRUE(Eventually([&] { return !base::PathExists(first); }));
+  EXPECT_TRUE(profile_->unlocked());
 }
 
 TEST_F(EncryptedProfileTest, PrivateCapabilitiesCannotAdmitSiteActivityStores) {

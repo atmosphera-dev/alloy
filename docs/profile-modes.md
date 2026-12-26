@@ -12,11 +12,6 @@ falls back to the global context or another profile.
 | 2 | Memory-only | `AlloyCreateMemoryRequestContext(handler)` | Storage in RAM only, never read from a persistent parent or written to disk. Release every context/sharing reference to end the session |
 | 3 | Encrypted | `AlloyCreateEncryptedRequestContext(profile, handler, callback)` | The explicit unlocked profile's encrypted records; only callback OK supplies a context |
 
-**Limit in 0.2.0:** an encrypted profile keeps settings, permissions and its list
-of sites, but not yet what pages store: cookies, `localStorage`, IndexedDB,
-caches and service workers live in memory and end with the context, also on lock.
-Users have to sign in again after a restart.
-
 The stateless/memory factories follow `CefRequestContext::CreateContext`
 calling semantics and return null on refusal. Encrypted creation is asynchronous
 on browser UI after `CefInitialize`. Its callback can report cancellation even
@@ -33,6 +28,32 @@ Encrypted lock retires original browsers, workers, grants and native caches.
 Unlock with the chosen key source and create a new context; retaining an old
 context cannot restore admission. A locked profile does not automatically
 become a guest or stateless context. The embedder chooses that UI policy.
+
+## What an encrypted profile keeps
+
+| # | Data of a site | After a lock or quit | After a kill or crash |
+|---|---|---|---|
+| 1 | Cookies with an expiry time | Kept | The last second of changes, and a save that was still running, can be lost |
+| 2 | `localStorage` | Kept | About the last five seconds can be lost |
+| 3 | IndexedDB, also from workers and in named storage buckets | Kept | Every transaction whose `complete` event the page got is kept |
+| 4 | Permissions, zoom, Shields and other site settings | Kept | Kept once their call has completed |
+| 5 | Session cookies, `sessionStorage` | Gone | Gone |
+| 6 | HTTP cache, Cache Storage, service worker registrations, managed (origin private) file systems, compiled code, history, favicons | Gone: in memory only | Gone |
+
+Rows 1 to 3 hold for a site opened in its own tab. State of an embedded site stays
+in memory, see below. So does everything of a site whose cookie setting is "session
+only"; its new pages cannot use IndexedDB. A site that finds its IndexedDB but not
+its service worker registers it again on the next visit, as after a partial clean-up
+in any browser.
+
+A lock and a quit wait at most two seconds for the stores. If a slow disk needs
+longer, the lock reports an I/O error, and changes not saved by then are lost like
+in a kill. Earlier data is never damaged by this.
+
+All sites together may use 15 to 20 percent of the machine's memory size for storage,
+and one site a third of that. Rows 3 and 6 (Cache Storage and file systems) count.
+More fails with the standard `QuotaExceededError`. A full disk refuses new data and
+leaves the profile open.
 
 Embedded state is memory-only unless an explicit considered-first-party entry
 selects the embedded site's own real record. `AlloySetEmbeddedStateScope` must

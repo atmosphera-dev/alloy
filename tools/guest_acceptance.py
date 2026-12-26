@@ -56,14 +56,15 @@ UNIT_ROWS = {
     'alloy_video_capture_endpoint_unittests': (8,),
     'alloy_guest_acceptance_unittests': (10,),
     **dict.fromkeys((
-        'alloy_site_records_unittests', 'alloy_visited_link_unittests',
+        'alloy_site_records_unittests', 'alloy_dom_storage_unittests', 'alloy_visited_link_unittests',
         'alloy_api_compatibility_unittests', 'alloy_navigation_mock_unittests',
         'alloy_h3_owner_unittests', 'alloy_web_bundle_retirement_unittests',
         'alloy_network_ipc_retirement_unittests', 'alloy_network_fanout_unittests',
         'alloy_loader_retirement_unittests', 'alloy_service_transport_retirement_unittests',
         'alloy_quic_retirement_unittests', 'alloy_network_retirement_unittests',
         'alloy_no_disk_owner_unittests', 'alloy_guard_unittests', 'alloy_traffic_unittests',
-        'alloy_permission_lifecycle_unittests', 'alloy_certificate_address_unittests',
+        'alloy_permission_lifecycle_unittests', 'alloy_record_indexeddb_unittests',
+        'alloy_certificate_address_unittests',
     ), (5,)),
 }
 

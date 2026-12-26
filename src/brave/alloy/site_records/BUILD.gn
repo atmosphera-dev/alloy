@@ -53,7 +53,7 @@ source_set("native_profile_preferences") {
 
 source_set("site_profile_configuration") {
   sources = [ "site_profile_configuration.cc", "site_profile_configuration.h" ]
-  public_deps = [ ":native_profile_configuration", ":pref_files", ":record_stores" ]
+  public_deps = [ ":native_profile_configuration", ":pref_files", ":record_cookie_store", ":record_stores" ]
 }
 
 source_set("profile_filter_storage") {
@@ -92,6 +92,8 @@ source_set("record_files") {
   sources = [
     "authenticated_objects.cc",
     "authenticated_objects.h",
+    "commit_barrier.cc",
+    "commit_barrier.h",
     "encrypted_file_contents.cc",
     "encrypted_file_contents.h",
     "encrypted_tree.cc",
@@ -172,6 +174,22 @@ source_set("sqlite_files") {
 source_set("record_stores") {
   sources = [ "record_stores.cc", "record_stores.h" ]
   public_deps = [ ":native_profile_configuration", ":sqlite_files", "//base", "//url" ]
+}
+
+source_set("record_cookie_store") {
+  sources = [ "record_cookie_store.cc", "record_cookie_store.h" ]
+  public_deps = [
+    ":native_profile_configuration",
+    ":record_stores",
+    "//base",
+    "//mojo/public/cpp/bindings",
+    "//services/network/public/mojom",
+  ]
+  deps = [
+    "//net",
+    "//net:extras",
+    "//services/network/public/cpp",
+  ]
 }
 
 source_set("value_stores") {
@@ -379,6 +397,7 @@ test("alloy_site_records_unittests") {
     "renderer_cache_unittest.cc",
     "stateless_network_unittest.cc",
     "authenticated_objects_unittest.cc",
+    "commit_barrier_unittest.cc",
     "encrypted_file_contents_unittest.cc",
     "encrypted_profile_unittest.cc",
     "profile_auto_lock_unittest.cc",
@@ -386,8 +405,12 @@ test("alloy_site_records_unittests") {
     "site_record_decay_unittest.cc",
     "secret_service_key_source_unittest.cc",
     "encrypted_tree_unittest.cc",
+    "record_file_batch_unittest.cc",
     "record_file_crash_unittest.cc",
     "record_file_system_unittest.cc",
+    "record_format_unittest.cc",
+    "record_format_v1_test_util.h",
+    "record_full_disk_unittest.cc",
     "record_leveldb_env_unittest.cc",
     "record_pref_store_unittest.cc",
     "site_pref_store_unittest.cc",
@@ -404,15 +427,18 @@ test("alloy_site_records_unittests") {
     "//components/services/app_service/public/cpp/preferred_apps_list_unittest.cc",
     "record_cache_files_unittest.cc",
     "record_sqlite_vfs_unittest.cc",
+    "record_cookie_store_unittest.cc",
     "record_stores_unittest.cc",
     "test_main.cc",
   ]
+  data = [ "testdata/record_profile_v1.bin" ]
   deps = [
     ":network_retirement_test_support",
     "//components/services/storage",
     ":capabilities",
     ":document_settings",
     ":embedded_state",
+    ":record_cookie_store",
     ":record_files",
     ":record_stores",
     ":profiles",
@@ -453,6 +479,33 @@ test("alloy_site_records_unittests") {
     "//services/network:network_service",
     "//services/network:test_support",
     "//testing/gtest",
+  ]
+}
+
+# The native tests of the classes that keep localStorage in site records. They run
+# them without a record, which must not change.
+test("alloy_dom_storage_unittests") {
+  sources = [
+    "//components/services/storage/dom_storage/async_dom_storage_database_unittest.cc",
+    "//components/services/storage/dom_storage/dom_storage_database_unittest.cc",
+    "//components/services/storage/dom_storage/local_storage_impl_unittest.cc",
+    "//components/services/storage/dom_storage/session_storage_area_impl_unittest.cc",
+    "//components/services/storage/dom_storage/session_storage_data_map_unittest.cc",
+    "//components/services/storage/dom_storage/session_storage_impl_unittest.cc",
+    "//components/services/storage/dom_storage/session_storage_metadata_unittest.cc",
+    "//components/services/storage/dom_storage/session_storage_namespace_impl_unittest.cc",
+    "//components/services/storage/dom_storage/sqlite/local_storage_sqlite_unittest.cc",
+    "//components/services/storage/dom_storage/sqlite/map_entries_table_unittest.cc",
+    "//components/services/storage/dom_storage/sqlite/session_storage_sqlite_unittest.cc",
+    "//components/services/storage/dom_storage/storage_area_impl_unittest.cc",
+  ]
+  deps = [
+    "//base", "//base/test:test_support", "//mojo/core/test:run_all_unittests",
+    "//components/services/storage", "//components/services/storage:filesystem_proxy_factory",
+    "//components/services/storage:test_support", "//components/services/storage/public/cpp",
+    "//components/services/storage/public/mojom", "//mojo/public/cpp/bindings",
+    "//mojo/public/cpp/test_support:test_utils", "//sql", "//sql:test_support",
+    "//storage/browser", "//storage/browser:test_support", "//testing/gmock", "//testing/gtest",
   ]
 }
 
@@ -613,6 +666,38 @@ test("alloy_certificate_address_unittests") {
   ]
 }
 
+# IndexedDB on site records, and Chromium's own IndexedDB tests on the same code.
+test("alloy_record_indexeddb_unittests") {
+  sources = [
+    "//content/browser/indexed_db/alloy_file_call_watch.cc",
+    "//content/browser/indexed_db/alloy_file_call_watch.h",
+    "//content/browser/indexed_db/alloy_record_indexeddb_unittest.cc",
+  ]
+  deps = [
+    ":record_stores",
+    "//base/test:test_support",
+    "//components/services/storage:test_support",
+    "//content/browser/indexed_db:unit_tests",
+    "//content/test:run_all_unittests",
+    "//content/test:test_support",
+    "//sql",
+    "//sql:test_support",
+    "//storage/browser:test_support",
+    "//testing/gmock",
+    "//testing/gtest",
+  ]
+
+  # Every call of the program that names a file goes through the watch.
+  ldflags = []
+  foreach(call, [ "open", "open64", "openat", "openat64", "creat", "creat64", "fopen",
+                  "fopen64", "__xstat", "__xstat64", "__lxstat", "__lxstat64", "__fxstatat",
+                  "__fxstatat64",
+                  "access", "faccessat", "mkdir", "rmdir", "unlink", "unlinkat", "rename",
+                  "opendir", "statvfs", "statvfs64", "truncate", "truncate64" ]) {
+    ldflags += [ "-Wl,--wrap=$call" ]
+  }
+}
+
 test("alloy_no_disk_owner_unittests") {
   sources = [ "no_disk_owner_unittest.cc", "no_disk_test_main.cc" ]
   deps = [
@@ -657,6 +742,7 @@ test("alloy_native_grants_unittests") {
     "../guest/integration/native_grants_unittest.cc",
     "../guest/integration/native_requests_unittest.cc",
     "../guest/integration/clipboard_native_unittest.cc",
+    "../guest/stream/paint_holding_unittest.cc",
     "../guest/integration/native_files_unittest.cc",
     "local_state_ownership_unittest.cc",
     "native_audit_consumers_unittest.cc",
@@ -666,6 +752,8 @@ test("alloy_native_grants_unittests") {
     "native_profile_preferences_unittest.cc",
     "profile_settings_lifecycle_unittest.cc",
     "producer_composition_unittest.cc",
+    "record_buckets_unittest.cc",
+    "record_local_storage_unittest.cc",
     "site_retirement_unittest.cc",
     "stateless_spelling_owner_unittest.cc",
     "upstream_defaults_unittest.cc",

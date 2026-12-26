@@ -48,6 +48,9 @@ envelope travel in checked parts on the existing ordered extension route and
 are delivered atomically. A missing part or sequence gap invalidates the cached
 model and requests a complete snapshot; deltas cannot leave it permanently
 stale. Apps that reset their own bridge can explicitly call `Resync()`.
+An update from a page that does not fit the tree held in the guest is refused, and
+the guest asks for the whole tree again. It never ends the session. Every frame
+answers such a request, also when the next one comes before its answer arrived.
 
 A slow AX handler does not build an unbounded history queue. Pending updates
 coalesce into one complete current snapshot with decimal-string
@@ -90,6 +93,9 @@ node incarnation from an update. No JavaScript click/focus/value emulation is
 used. Chromium's owning RenderFrameHost performs the action after native
 membership, live-frame and current-node checks. Retired trees, other views and
 replacement documents cannot be reached through an old node identity.
+
+`scroll-visible` brings the element to the closest edge of every scrolling area
+around it. An element that is visible already does not move.
 
 The return value is the session's shared per-view interaction ID, or zero when
 unqueued. Start the view's stream handler to receive its existing OnInteraction

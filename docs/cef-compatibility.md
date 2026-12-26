@@ -1,6 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Alex Indigo -->
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
-# CEF compatibility in Alloy 0.2.0
+# CEF compatibility in Alloy 0.2.1
 
 This table covers all 133 exceptions in the CEF API surface survey. The row
 numbers match the survey. It describes the Linux SDK. CEF API version numbers
@@ -179,6 +179,14 @@ settings](guard-api.md) for Alloy's app-owned networking and policy APIs.
 | 131 | `CefBrowserProcessHandler::GetDefaultRequestContextHandler` | Removed | Supply a handler when explicitly creating the request context. |
 | 132 | `CefSettings.chrome_policy_id` | Retained with Alloy qualification | Local platform policy remains separate from unsupported cloud management transport. |
 | 133 | `CefDisplayHandler::OnContentsBoundsChange` | Retained with Alloy qualification | Handle bounds in the embedder or OSR integration; no Chrome Views default placement. |
+
+## Page source
+
+This row is not part of the 133 surveyed exceptions either.
+
+| # | API | Disposition | Alloy behavior or replacement |
+|---|---|---|---|
+| 140 | `CefFrame::ViewSource`, `MENU_ID_VIEW_SOURCE` | Runtime-curtailed | The call does nothing and the default context menu has no such item. CEF wrote the page to a file in `/tmp` and opened it with another program. Use `CefFrame::GetSource` and show the text in the app. |
 
 ## Added in Chromium 158
 

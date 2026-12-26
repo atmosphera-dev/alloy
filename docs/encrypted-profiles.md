@@ -20,7 +20,9 @@ revokes admission and wipes keys. Releasing the last profile reference locks it.
 
 Operations are blocking and run on an embedder background thread. They can run
 before `CefInitialize`, so profile bootstrap does not require constructing an
-ordinary Chromium Profile or opening private preferences first. Browser-context
+ordinary Chromium Profile or opening private preferences first. Have them return
+before calling it: an unlocked profile then opens no file by itself until the engine
+uses it, except for [decay](site-record-decay.md) that comes due. Browser-context
 and native-store binding use the same original profile generation. See the
 [SDK index](experimental-api.md) and [mode selection](profile-modes.md).
 
@@ -176,8 +178,8 @@ native databases kept in site records, one instance per unlocked generation.
 `content/browser/alloy_record_stores.h` is the one way to reach it. It returns
 nothing for memory-only and stateless contexts, for partitions other than the
 default one and for a locked profile, and it names no record for embedded,
-nonce or opaque storage keys. A store that does not ask stays in memory. **No
-store uses it yet**: cookies and site storage are still lost on lock and quit.
+nonce or opaque storage keys. A store that does not ask stays in memory.
+**Cookies, localStorage, storage buckets and IndexedDB use it.**
 
 The native object that owns a database holds a `RecordShard` until the database
 is closed. One store of a record is open at a time; the next open waits.
@@ -188,12 +190,150 @@ is closed. One store of a record is open at a time; the next open waits.
 | 2 | Last profile reference dropped | The profile stays unlocked until the stores of its ended contexts have closed |
 | 3 | Deletion, delete-all, decay | The key goes first, so an open store can only fail. Completion waits until the site has no open store |
 
+A lock asks the cookies first, because their last changes are nowhere else yet, and the
+other stores when those are saved, at the latest after one second. Every publication
+makes the whole profile durable and waits for the one before it. So while stores
+close, only data of the user may cost a publication of its own; what the browser
+notes down for itself goes with the last one or is left out.
+
 Rows 1 and 2 wait at most two seconds. After that the keys are wiped anyway, and
 a lock reports an I/O error instead of success. Row 3 has no time limit of its
 own. If a lock or quit gives up on a store, a deletion that waits for it ends too
 and reports CANCELLED. The key of that site is destroyed, and the next unlock
 removes its files. A delete-all stops there: sites that it had not reached keep
 their data, so call it again after the unlock.
+
+### Cookies
+
+Each site record holds its own native cookie database (`Cookies`, cookie store
+purpose). It is opened and written only by the browser process
+(`record_cookie_store.h`). The cookie jar lives in the network process and
+reaches it through `network.mojom.AlloyCookieStore`, which carries cookies and
+never a key, a file or a path.
+
+| # | Cookie | Where |
+|---|---|---|
+| 1 | With an expiry time, first-party, also `HttpOnly` and partitioned to its own site | Record of the cookie's own domain, so a redirect hop has its own record |
+| 2 | Session cookie, and every cookie of a site whose setting is "session only" | Memory, ends with the context |
+| 3 | Of embedded state: partitioned to another site, below a cross-site ancestor, or with a nonce | Memory |
+| 4 | Of memory-only and stateless contexts and of other partitions | Memory, or refused |
+
+- **Loading.** A request waits until the cookies of its site are read. They go
+  ahead of the background load of all other sites, which reads one site at a
+  time. A site without a cookie database is answered without opening one.
+- **Errors.** A load that fails is never answered with "no cookies". The profile
+  closes with an error, the request ends with its context, and the database stays
+  as it is: record mode never erases or recreates one.
+- **Saving.** A save starts about one second after the first change and before a
+  lock, for all sites in one publication. Only one save runs at a time. What changes
+  meanwhile goes into the next one, so a flush, a deletion or a lock waits for two
+  saves at most. A killed process loses the changes of the last second and of a
+  running save, and changes of a site whose database was still being opened. The
+  databases do not sync by themselves: a publication is the content of all files at
+  one moment, so SQLite recovers as after a process end.
+- **"Session only" sites.** Their cookies are never written, so nothing is left
+  after a crash or a kill either. When the setting is chosen for a site that has
+  stored cookies, they are deleted from the record with the next save, about a
+  second later, and stay usable until the session ends. If the process ends before
+  that is saved, they stay in the record until the site's cookies are loaded again.
+  That load drops them before any request can use them.
+- **Full disk.** The profile stays open. Changes that were refused stay in memory
+  and go into the next save after there is room: a new change, a flush or a lock is
+  the occasion, nothing retries by itself. If the profile closes while the disk is
+  still full, they are lost, and a cookie that was deleted or replaced meanwhile can
+  be back with its old value.
+- **Network process crash.** The new process loads only after every message of the
+  old one has been handled and saved.
+- **Deletion.** The network process ends its part with a flush through the same
+  pipe. Older writes have then been seen, and refused, before the site can get a
+  new record.
+
+### Storage buckets
+
+The quota table stays Chromium's in-memory one. The buckets of each site are also
+listed in the encrypted `buckets` file of that site's record: storage key, name,
+id, expiry, persistence, quota, durability, use count and times. No file outside
+the records lists sites or buckets. The table is filled from all records at its
+first use after unlock. One unreadable list fails the whole table, because a
+shorter one would look like deleted data.
+
+Creating, changing or deleting a bucket is durable before the page gets its
+answer. Access times and use counts follow within 30 seconds, for all sites in one
+publication, and may be lost at a lock or a kill; they only order evictions. A kept bucket has a random id that
+never changes, which also names its files in other stores of the record.
+
+Only first-party keys are kept, by the rule above. After a deletion no bucket can
+be created or changed until it has finished, and a late change never makes a new
+record. A site whose cookie setting is session-only keeps nothing: its buckets stay
+in memory, and rows from before the setting changed are removed when the table is
+filled, before a page can read them.
+
+An encrypted context has the storage limits of Chromium's incognito mode: 15 to
+20 percent of the memory for all sites, and a third of that for one. Cache Storage
+and managed file systems count too and are still in memory. A larger write fails
+with the native `QuotaExceededError`. Memory-only contexts have the same limits.
+
+### IndexedDB
+
+A kept bucket's databases live in its site's record, in a directory named by the
+bucket id. They use Chromium's SQLite backend only, which is also what every
+memory-only context uses; LevelDB is never opened in a record. Blobs are stored
+inside the database. All buckets of one site share one `RecordShard`.
+
+- **Commits are durable when the page hears of them**, also with the default
+  `relaxed` durability. Records publish a file only when it is synced, so every
+  transaction uses `synchronous=FULL`.
+- **Which blobs are open** is noted in the database only by the next write
+  transaction, because nothing else needs it. The next open removes such notes.
+- **Damage is an error, never an empty database.** Nothing is recovered, razed or
+  recreated, and `indexedDB.databases()` fails instead of leaving a database out.
+  A damaged database closes the profile with an integrity error. Only a database
+  whose first version was never committed is replaced.
+- **A full disk** fails the transaction. The profile stays open.
+- **A blob over the site's limit** is refused before any space is reserved for it.
+- **Lock and quit** abort open transactions and leave each write-ahead log as it
+  is, also one that is just being copied into its database. So closing does not
+  depend on how much was written. The next open reads the log.
+- Usage counts the files of the bucket. `navigator.storage.estimate()` therefore
+  includes data that has not been opened since the unlock.
+
+`content/browser/indexed_db/instance/alloy_record_databases.h` does all file work.
+The names it uses mean nothing outside the record. `alloy_record_indexeddb_unittests`
+watches every C library call that takes a file name while it runs each path, and
+fails if one names anything outside the encrypted profile.
+
+A session-only site's databases stay in memory. What it stored before the setting
+changed goes with the session, at the next open, or when the quota table is filled
+after an unlock, always before a page can read it. A page that was already open
+when the setting changed goes on writing its IndexedDB and localStorage to the
+encrypted record until it closes.
+
+Data of embedded, nonce and A-B-A frames, other partitions, memory-only and
+stateless contexts stays in memory, as before.
+
+### localStorage
+
+All first-party origins of a site share one native SQLite database in the site's
+record. It is always SQLite, whatever the LevelDB rollout says, and it runs in the
+browser process: the storage service never gets files or keys. The code is
+`content/browser/dom_storage/alloy_record_local_storage.h`.
+
+| # | Case | What happens |
+|---|---|---|
+| 1 | Open and close | The database opens when a page first uses localStorage, not for every document. It closes 10 s after the last such page is gone, at once when 16 others already wait like this |
+| 2 | Save | As in Chromium: about 5 s after a change, at once when the last page is gone. Every commit is durable (`synchronous=FULL`). A killed browser can lose what was not yet committed |
+| 3 | Lock, quit, context released | The pipes of all pages are read to their end, then everything is committed and the database is closed. Its log is left for the next open to read, because emptying it takes most of the time |
+| 4 | Damage | The profile closes with an error. The page gets no answer, the file is not changed, and no empty or in-memory database takes its place |
+| 5 | Full disk, site with a database | The profile stays open. New or longer values are refused the way values over the quota are. Values accepted just before are written when there is room, but are lost if the site or the profile is closed first |
+| 6 | Full disk, site without a database | The page sees empty storage and every value is refused. That lasts until its pages are closed, also when there is room again |
+| 7 | A database that cannot be opened for lack of room | Treated like damage: the profile closes with an error, the page gets no answer, and nothing is replaced |
+| 8 | Clearing, for example `Clear-Site-Data` | Removes the values also from the file. On a full disk it can fail, and Chromium's clearing has no way to report that. Deleting the site record can fail too when the disk has no room at all, but its result says so |
+| 9 | Site set to "session only" | Stays in memory. What the record holds from before is deleted when a page of the origin next opens |
+| 10 | Embedded sites, nonce and cross-site-ancestor keys, other partitions, memory and stateless contexts | Never reach a record |
+
+sessionStorage stays in memory in the storage service. It ends with its tab and is
+never restored after a restart. A page may also use localStorage for the first time
+while the profile begins to close: its value is saved.
 
 ### Native first-party working state
 
@@ -207,7 +347,7 @@ storage endpoints cannot adopt the replacement lease.
 | # | Native state | Retirement owner |
 |---|---|---|
 | 1 | Cookies, including partitioned cookies and bound script-cookie endpoints | Native network context and cookie store |
-| 2 | localStorage and sessionStorage, including namespace clones | DOM storage service; old area endpoints are disconnected |
+| 2 | localStorage and sessionStorage, including namespace clones | The record's localStorage, and the DOM storage service for the rest; old area endpoints are disconnected |
 | 3 | IndexedDB, Cache Storage, OPFS, managed filesystems and quota metadata | Native quota clients, with deletion statuses joined |
 | 4 | Service workers, script resources and dependent background registrations | Existing worker teardown and native storage deletion |
 | 5 | HTTP and No-Vary-Search caches | Native resource and isolation-key ownership |
@@ -253,6 +393,14 @@ described in [site-record decay](site-record-decay.md).
 official Argon2id known-answer vector, wrong-password/locked behavior, encrypted
 metadata/names, private-state persistence, real key clearing, provider reentry
 and cancellation. The inherited file-layer crash/integrity tests still run.
+
+`tools/profile_probe.py --check site-data` compares every kind of site data of seven
+sites after quit, lock, kill, deletion and decay. `--check site-data-whole` lets a page,
+a second tab, a worker and a service worker of each site write all stores at once while
+the profile or a site ends. The server notes each finished write, and the next process
+must find it. This check also covers damage to every file of a store, a full disk,
+session-only and embedded sites, stores that stay in memory, and 300 sites, whose
+unlock and lock times it reports.
 
 `tools/profile_probe.py --check core` is the native API proof on the assigned
 build/test guest. It drives the generated C ABI and a C++ wrapper consumer

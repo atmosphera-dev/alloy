@@ -11,6 +11,7 @@
 #include "include/cef_render_handler.h"
 #include "include/wrapper/cef_closure_task.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -33,6 +34,9 @@ std::vector<std::string> Lines(const char* text) {
   std::istringstream input(text ? text : "");
   for (std::string line; std::getline(input, line);) if (!line.empty()) lines.push_back(line);
   return lines;
+}
+long long MillisecondsSince(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
 }
 class ContextReply final : public AlloyRequestContextCallback {
  public:
@@ -94,7 +98,9 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
  public:
   Consumer(std::string phase, std::string path, std::string first, std::string second)
       : phase_(std::move(phase)), first_(std::move(first)), second_(std::move(second)),
-        data_(phase_.starts_with("data-")) {
+        data_(phase_.starts_with("data-")), damaged_(phase_ == "data-damaged"),
+        // A lock that gave up on a store is reported there and does not end the run.
+        measured_(phase_ == "data-measured") {
     if (data_) {
       OpenDataProfiles(path);
       return;
@@ -116,6 +122,8 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
       std::puts("ENCRYPTED_EVENT {\"event\":\"decay-policy-reopened\",\"seconds\":6}");
     }
   }
+  // A damaged profile may already refuse the password. Then there is nothing to run.
+  bool refused() const { return refused_; }
   CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
@@ -194,19 +202,7 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     }
     if (value == "ALLOY_ENCRYPTED:write") Write();
     if (value == "ALLOY_ENCRYPTED:read") Read();
-    if (value == "ALLOY_ENCRYPTED:list-records") {
-      Check(profile_->ListSiteRecords(new RecordsReply([](auto status, const auto& records) {
-        Check(status == ALLOY_SETTINGS_OK, "public record listing completed");
-        std::printf("ENCRYPTED_EVENT {\"event\":\"records\",\"records\":[");
-        bool comma = false;
-        for (const auto& record : records) {
-          std::printf("%s{\"domain\":\"%s\",\"last_visit\":%lld}", comma ? "," : "",
-              record->GetDomain().ToString().c_str(), static_cast<long long>(record->GetLastVisit()));
-          comma = true;
-        }
-        std::puts("]}");
-      })), "public record listing queued");
-    }
+    if (value == "ALLOY_ENCRYPTED:list-records") ListRecords();
     if (value == "ALLOY_ENCRYPTED:delete-all") {
       Check(phase_ == "all-live", "live delete-all phase");
       Check(profile_->DeleteAllSiteRecords(new DeleteReply([self = CefRefPtr<Consumer>(this)] {
@@ -253,14 +249,32 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     if (value == "ALLOY_ENCRYPTED:finish" && !locking_) Finish();
   }
  private:
+  void ListRecords() {
+    Check(profile_->ListSiteRecords(new RecordsReply([](auto status, const auto& records) {
+      Check(status == ALLOY_SETTINGS_OK, "public record listing completed");
+      std::printf("ENCRYPTED_EVENT {\"event\":\"records\",\"records\":[");
+      bool comma = false;
+      for (const auto& record : records) {
+        std::printf("%s{\"domain\":\"%s\",\"last_visit\":%lld}", comma ? "," : "",
+            record->GetDomain().ToString().c_str(), static_cast<long long>(record->GetLastVisit()));
+        comma = true;
+      }
+      std::puts("]}");
+    })), "public record listing queued");
+  }
   // Site-data phases: the page list comes from the driver and every page keeps
   // its own origin. Only public profile and context calls are used.
   void OpenDataProfiles(const std::string& path) {
     const char* other = std::getenv("ALLOY_ENCRYPTED_OTHER");
     const bool create = phase_ == "data-create";
-    const auto open = [create](const std::string& target) {
+    const auto open = [this, create](const std::string& target) {
       auto profile = create ? AlloyCreateProfile(target, kPassword) : AlloyOpenProfile(target);
-      Check(!!profile && (create || profile->UnlockWithPassword(kPassword)), "data profile unlocked");
+      const auto start = std::chrono::steady_clock::now();
+      const bool open = profile && (create || profile->UnlockWithPassword(kPassword));
+      refused_ = damaged_ && !open;
+      Check(open || refused_, "data profile unlocked");
+      std::printf("ENCRYPTED_EVENT {\"event\":\"%s\",\"milliseconds\":%lld}\n",
+                  open ? "unlocked" : "refused", MillisecondsSince(start));
       return profile;
     };
     profile_ = open(path);
@@ -295,27 +309,90 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
                   "second context of one profile");
             self->OpenSites(context, {self->first_}, "?second-context");
           })), "second context queued");
+    } else if (command == "second-tabs") {
+      OpenSites(context_, Lines(std::getenv("ALLOY_ENCRYPTED_URLS")), "?second-tab");
+    } else if (command == "list-records") {
+      ListRecords();
+    } else if (command == "session-only" || command == "session-only-off") {
+      // The user keeps cookies and site storage of the second site for this session only.
+      // A setting belongs to one port, but cookies are shared by all ports of a host,
+      // and stored ones follow only the setting of the standard port.
+      for (const auto& url : {second_, second_.substr(0, second_.rfind(':')) + "/"}) {
+        context_->SetContentSetting(url, url, CEF_CONTENT_SETTING_TYPE_COOKIES,
+            command == "session-only" ? CEF_CONTENT_SETTING_VALUE_SESSION_ONLY : CEF_CONTENT_SETTING_VALUE_ALLOW);
+      }
+      std::printf("ENCRYPTED_EVENT {\"event\":\"%s\"}\n", command.c_str());
+    } else if (command == "list-embed") {
+      // The first site may embed the second one as if it was visited itself.
+      Check(AlloySetFirstPartyEmbeds(context_, first_, {second_}, new SettingsReply([](auto result, const auto&) {
+        Check(result == ALLOY_SETTINGS_OK, "embedded site listed");
+        std::puts("ENCRYPTED_EVENT {\"event\":\"embed-listed\"}");
+      })), "embed list queued");
+    } else if (command == "decay-policy") {
+      std::thread([profile = profile_] {
+        Check(profile->SetDecaySettings(2, ALLOY_DECAY_SINCE_LAST_VISIT), "data decay setting");
+        std::puts("ENCRYPTED_EVENT {\"event\":\"decay-policy\"}");
+      }).detach();
     } else if (command == "relock") {
       Relock();
     } else if (command == "delete") {
       Check(profile_->DeleteSiteRecord(first_, new DeleteReply), "data delete queued");
+    } else if (command == "delete-all") {
+      // Every page closes, so no further command can arrive.
+      Check(profile_->DeleteAllSiteRecords(new DeleteReply([self = CefRefPtr<Consumer>(this)] {
+        self->FinishData();
+      })), "data delete-all queued");
+    } else if (command == "decay") {
+      std::thread([self = CefRefPtr<Consumer>(this)] {
+        Check(self->profile_->SetDecaySettings(2, ALLOY_DECAY_SINCE_LAST_VISIT), "data decay setting");
+        CefPostTask(TID_UI, base::BindOnce(&Consumer::FinishAfterDecay, self));
+      }).detach();
     } else if (command == "quit") {
       quitting_ = true;
       for (const auto& browser : std::vector<CefRefPtr<CefBrowser>>(browsers_))
         browser->GetHost()->CloseBrowser(true);
     } else if (command == "finish") {
-      Check(profile_->LockAsync(new LockReply([](auto result) {
-        Check(result == ALLOY_SETTINGS_OK, "data profile locked");
-        std::puts("ENCRYPTED_EVENT {\"event\":\"locked\"}");
-        CefQuitMessageLoop();
-      })), "data lock queued");
+      FinishData();
     } else {
       Check(false, "known data command");
     }
   }
+  void FinishData() {
+    // Damage closes the profile by itself, so this lock may come too late.
+    if (damaged_ && profile_->GetState() != ALLOY_PROFILE_UNLOCKED) return;
+    const auto start = std::chrono::steady_clock::now();
+    Check(profile_->LockAsync(new LockReply([start, any_result = damaged_ || measured_](auto result) {
+      std::printf("ENCRYPTED_EVENT {\"event\":\"locked\",\"result\":%d,\"milliseconds\":%lld}\n",
+                  static_cast<int>(result), MillisecondsSince(start));
+      Check(result == ALLOY_SETTINGS_OK || any_result, "data profile locked");
+      CefQuitMessageLoop();
+    })), "data lock queued");
+  }
+  /// Ends the process once a damaged profile has closed itself.
+  void WatchDamagedProfile() {
+    const auto state = profile_->GetState();
+    if (state == ALLOY_PROFILE_LOCKED || state == ALLOY_PROFILE_ERROR) {
+      std::puts("ENCRYPTED_EVENT {\"event\":\"closed\"}");
+      CefQuitMessageLoop();
+      return;
+    }
+    CefPostDelayedTask(TID_UI, base::BindOnce(&Consumer::WatchDamagedProfile, CefRefPtr<Consumer>(this)), 50);
+  }
+  /// Every site is older than the policy allows, so the list becomes empty.
+  void FinishAfterDecay() {
+    Check(profile_->ListSiteRecords(new RecordsReply([self = CefRefPtr<Consumer>(this)](auto result, const auto& records) {
+      // A deletion that starts meanwhile supersedes the request.
+      Check(result == ALLOY_SETTINGS_OK || result == ALLOY_SETTINGS_CANCELLED, "records listed during decay");
+      if (result == ALLOY_SETTINGS_OK && records.empty()) self->FinishData();
+      else CefPostDelayedTask(TID_UI, base::BindOnce(&Consumer::FinishAfterDecay, self), 100);
+    })), "data record list queued");
+  }
   void Relock() {
-    Check(profile_->LockAsync(new LockReply([self = CefRefPtr<Consumer>(this)](auto result) {
-      Check(result == ALLOY_SETTINGS_OK, "relock locked");
+    const auto start = std::chrono::steady_clock::now();
+    Check(profile_->LockAsync(new LockReply([start, self = CefRefPtr<Consumer>(this)](auto result) {
+      std::printf("ENCRYPTED_EVENT {\"event\":\"relock\",\"result\":%d,\"milliseconds\":%lld}\n",
+                  static_cast<int>(result), MillisecondsSince(start));
+      Check(result == ALLOY_SETTINGS_OK || self->measured_, "relock locked");
       std::puts("ENCRYPTED_EVENT {\"event\":\"relock-locked\"}");
       // Unlocking blocks, so it never runs on browser UI.
       std::thread([self] {
@@ -389,6 +466,10 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
             CefQuitMessageLoop();
           })), "locked read queued");
       return;
+    }
+    if (damaged_) {
+      WatchDamagedProfile();
+      if (result != ALLOY_SETTINGS_OK) return;
     }
     Check(result == ALLOY_SETTINGS_OK && context && !context->IsGlobal(), "native encrypted context created");
     Check(context->GetCachePath().empty(), "no ordinary disk backing");
@@ -470,11 +551,11 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     })), "native lock queued");
   }
   const std::string phase_, first_, second_;
-  const bool data_;
+  const bool data_, damaged_, measured_;
   CefRefPtr<AlloyProfile> profile_, other_profile_;
   CefRefPtr<CefRequestContext> context_, other_context_;
   std::vector<CefRefPtr<CefBrowser>> browsers_;
-  bool quitting_ = false, written_ = false, read_ = false, locking_ = false, recreated_ = false;
+  bool refused_ = false, quitting_ = false, written_ = false, read_ = false, locking_ = false, recreated_ = false;
   unsigned long last_control_ = 0;
   std::map<int, unsigned long> close_controls_;
   int closed_ = 0;
@@ -494,6 +575,11 @@ int main(int argc, char** argv) {
   const char* second = std::getenv("ALLOY_ENCRYPTED_SECOND");
   Check(phase && path && first && second, "fixture inputs");
   CefRefPtr<Consumer> consumer = new Consumer(phase, path, first, second);
+  if (consumer->refused()) {
+    consumer->ReleaseRuntime();
+    std::puts("PASS encrypted-context-consumer");
+    return 0;
+  }
   CefSettings settings;
   settings.windowless_rendering_enabled = true;
   Check(CefInitialize(args, settings, consumer, nullptr), "CEF initialization");

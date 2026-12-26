@@ -1385,6 +1385,14 @@ class HostApp final : public CefApp, public CefBrowserProcessHandler {
       command->AppendSwitchWithValue("use-angle", "swiftshader");
     }
     command->AppendSwitch("disable-breakpad");
+    // The browser and Blink both drop input while they hold back a page's first
+    // picture, so that nobody clicks on something unseen. An action here names
+    // its document and geometry, so an old one is retired already, and a new one
+    // must not be lost.
+    command->AppendSwitch("allow-pre-commit-input");
+    // The app decides what its views load. Chromium's own reload of an error
+    // page drops an app navigation that comes just before it.
+    command->AppendSwitch("disable-auto-reload");
     // Brave disables this native web API by default. The dedicated guest has
     // app-owned external-file adapters; ordinary in-process apps stay unchanged.
     auto features = command->GetSwitchValue("enable-features").ToString();
@@ -1511,7 +1519,7 @@ int RunBrowser(const CefMainArgs& args) {
   std::unique_ptr<stream::Popups> popups;
   auto runner = base::SingleThreadTaskRunner::GetCurrentDefault();
   Providers providers([&session](const Owner& owner) { return session.Owns(owner); },
-      [&session](uint64_t view) { return session.Find(view).has_value(); },
+      [&session](uint64_t view) { return session.Find(view); },
       [runner](std::function<void()> task) {
     runner->PostTask(FROM_HERE, base::BindOnce(
         [](std::function<void()> callback) { callback(); }, std::move(task)));

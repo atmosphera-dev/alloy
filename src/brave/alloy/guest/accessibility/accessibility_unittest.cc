@@ -5,6 +5,7 @@
 #include "brave/alloy/guest/accessibility/ax_actions.h"
 #include "brave/alloy/guest/protocol/session.h"
 #include <limits>
+#include "base/dcheck_is_on.h"
 #include "base/strings/string_number_conversions.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "ui/accessibility/ax_node_data.h"
@@ -75,6 +76,48 @@ TEST(GuestAccessibility, DeletedNodeCannotActOnReusedNumericId) {
   EXPECT_EQ(trees.Resolve(id.ToString(), 1, 2, original), nullptr);
   EXPECT_NE(original, NodeGeneration(trees, 2));
   EXPECT_NE(trees.Resolve(id.ToString(), 1, 2, NodeGeneration(trees, 2)), nullptr);
+}
+// A renderer can send a partial update against a tree that is no longer held
+// here. That is an answer to work with, never the end of the guest browser.
+TEST(GuestAccessibility, PartialUpdateIsRefusedAndTheNextWholeTreeIsTaken) {
+#if DCHECK_IS_ON()
+  GTEST_SKIP() << "An AXTree error stays fatal in a build with DCHECKs.";
+#endif
+  const auto id = ui::AXTreeID::CreateNewAXTreeID();
+  auto partial = Initial(id);
+  partial.updates.front().nodes.pop_back();  // The root names a child that never comes.
+  TreeStream trees;
+  EXPECT_FALSE(trees.Update(partial));
+  EXPECT_EQ(trees.Find(id), nullptr);
+  ASSERT_TRUE(trees.Update(Initial(id)));
+  EXPECT_FALSE(trees.Update(partial = [&] {  // The same against a tree that is held.
+    auto change = Initial(id);
+    change.updates.front().nodes.front().child_ids = {2, 3};
+    change.updates.front().nodes.pop_back();
+    return change;
+  }()));
+  EXPECT_EQ(trees.Find(id), nullptr);
+  EXPECT_TRUE(trees.Update(Initial(id)));
+}
+TEST(GuestAccessibility, TreeDataAloneIsNoMisfitWhileTheTreeIsAwaited) {
+  const auto id = ui::AXTreeID::CreateNewAXTreeID();
+  // The browser reports a new focus like this, also when no tree has come yet.
+  ui::AXUpdatesAndEvents focus;
+  focus.ax_tree_id = id;
+  focus.updates.resize(1);
+  focus.updates.front().has_tree_data = true;
+  focus.updates.front().tree_data.tree_id = id;
+  focus.updates.front().tree_data.focus_id = 2;
+  TreeStream trees;
+  EXPECT_TRUE(trees.IsEarly(focus));
+  // What a page sends has nodes. It must be the whole tree now.
+  EXPECT_FALSE(trees.IsEarly(Initial(id)));
+  ASSERT_TRUE(trees.Update(Initial(id)));
+  EXPECT_FALSE(trees.IsEarly(focus));
+  EXPECT_TRUE(trees.Update(focus));
+  EXPECT_EQ(trees.Find(id)->data().focus_id, 2);
+  trees.Clear();
+  EXPECT_TRUE(trees.IsEarly(focus));
 }
 TEST(GuestAccessibility, TreeRetirementCannotResurrectOriginalGeneration) {
   TreeStream trees;
@@ -181,6 +224,16 @@ TEST(GuestAccessibility, ActionGrammarOnlyAdmitsTypedNativeOperations) {
   details.Set("action", "selection"); details.Set("anchor", -1); details.Set("focus", 0);
   EXPECT_FALSE(ParseAction(details));
   details.Set("anchor", 0); EXPECT_TRUE(ParseAction(details));
+}
+TEST(GuestAccessibility, ScrollVisibleAsksForTheClosestEdge) {
+  base::DictValue details;
+  details.Set("tree", ui::AXTreeID::CreateNewAXTreeID().ToString()); details.Set("node", 2);
+  details.Set("action", "scroll-visible");
+  const auto action = ParseAction(details); ASSERT_TRUE(action);
+  EXPECT_EQ(action->action, ax::mojom::Action::kScrollToMakeVisible);
+  EXPECT_EQ(action->horizontal_scroll_alignment, ax::mojom::ScrollAlignment::kScrollAlignmentClosestEdge);
+  EXPECT_EQ(action->vertical_scroll_alignment, ax::mojom::ScrollAlignment::kScrollAlignmentClosestEdge);
+  EXPECT_EQ(action->scroll_behavior, ax::mojom::ScrollBehavior::kDoNotScrollIfVisible);
 }
 TEST(GuestAccessibility, MalformedTreeTokensNeverReachNativeCheckConstructors) {
   base::DictValue details;

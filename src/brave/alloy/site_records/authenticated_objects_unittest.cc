@@ -104,6 +104,7 @@ TEST_F(AuthenticatedObjectsTest, PartialOldExtentReplayAndTruncationAreErrors) {
   ASSERT_EQ(FileStatus::kOk,
             directory_->Seal(ObjectType::kData, key_, binding_, 0, page_,
                               &current));
+  ASSERT_EQ(FileStatus::kOk, directory_->Sync());
   const auto old = base::ReadFileToBytes(
       temp_.GetPath().AppendASCII(ObjectName(old_ref.id)));
   ASSERT_TRUE(old);
@@ -130,6 +131,8 @@ TEST_F(AuthenticatedObjectsTest, PartialOldExtentReplayAndTruncationAreErrors) {
 
 TEST_F(AuthenticatedObjectsTest, TornWriteRetryNeverReusesAnExtent) {
   base::FilePath torn;
+  // Write each object as it is sealed, so the fault hits this one.
+  directory_->SetStagingLimitForTesting(0);
   directory_->SetFaultForTesting(
       [&](PublishFence fence, const base::FilePath& path) {
         if (fence == PublishFence::kObjectWritten) {
@@ -150,7 +153,8 @@ TEST_F(AuthenticatedObjectsTest, TornWriteRetryNeverReusesAnExtent) {
             directory_->Seal(ObjectType::kData, key_, binding_, 0, page_,
                               &ref));
   EXPECT_NE(torn, temp_.GetPath().AppendASCII(ObjectName(ref.id)));
-  EXPECT_EQ(2u, CountFiles());
+  // The torn file went with the failure.
+  EXPECT_EQ(1u, CountFiles());
   ObjectPage output{};
   EXPECT_EQ(FileStatus::kOk,
             directory_->Read(ObjectType::kData, key_, binding_, 0, ref,
@@ -230,6 +234,8 @@ TEST_F(AuthenticatedObjectsTest, PruneTwiceRemovesEverySupersededKeyPage) {
     ASSERT_EQ(FileStatus::kOk,
               directory_->Seal(ObjectType::kCatalogue, key_, binding_, 0,
                                 page_, &obsolete));
+    ASSERT_EQ(FileStatus::kOk, directory_->Sync());
+    EXPECT_EQ(2u, CountFiles());
     ASSERT_EQ(FileStatus::kOk, directory_->Prune({live.id}));
     EXPECT_EQ(1u, CountFiles());
   }
@@ -240,6 +246,7 @@ TEST_F(AuthenticatedObjectsTest, SubstitutedFifoCannotBlockObjectOrRootRead) {
   ASSERT_EQ(FileStatus::kOk,
             directory_->Seal(ObjectType::kData, key_, binding_, 0, page_,
                               &ref));
+  ASSERT_EQ(FileStatus::kOk, directory_->Sync());
   const auto path = temp_.GetPath().AppendASCII(ObjectName(ref.id));
   ASSERT_TRUE(base::DeleteFile(path));
   ASSERT_EQ(0, mkfifo(path.value().c_str(), 0600));
@@ -291,6 +298,22 @@ TEST(SecretKeyTest, WrappingBindsIdentityAndDoesNotExposeTheRecordKey) {
   base::span(envelope)[79] ^= 1;
   EXPECT_EQ(FileStatus::kIntegrity,
             UnwrapKey(wrapper, envelope, identity, &unwrapped));
+}
+
+TEST(RecordPagePaddingTest, EveryByteCounts) {
+  ObjectPage page{};
+  auto bytes = base::span(page);
+  EXPECT_TRUE(IsZero(page));
+  EXPECT_TRUE(IsZero(base::span<const uint8_t>()));
+  for (size_t i = 0; i < page.size(); ++i) {
+    bytes[i] = 1;
+    EXPECT_FALSE(IsZero(page));
+    EXPECT_FALSE(IsZero(bytes.subspan(i)));
+    EXPECT_FALSE(IsZero(bytes.first(i + 1)));
+    EXPECT_TRUE(IsZero(bytes.first(i)));
+    EXPECT_TRUE(IsZero(bytes.subspan(i + 1)));
+    bytes[i] = 0;
+  }
 }
 
 }  // namespace

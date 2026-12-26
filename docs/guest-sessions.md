@@ -97,6 +97,9 @@ Commands apply to what the view shows when they arrive, so each one counts:
 two quick `GoBack()` calls go back two entries, and the first may complete with
 `ERR_ABORTED`. A `Navigate` still replaces an unstarted `Navigate`.
 
+An error page stays until the app loads something. Unlike Chrome, a guest does
+not load a failed address again by itself.
+
 Chromium's history rules apply. `GoBack()` and `GoForward()` skip entries that a
 page added by itself until the user has interacted with the page. If Chromium
 drops a cached page while restoring it, the request completes with `ERR_ABORTED`

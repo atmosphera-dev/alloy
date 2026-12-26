@@ -1,6 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Alex Indigo -->
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
-# Building a browser with Alloy 0.2.0
+# Building a browser with Alloy 0.2.1
 
 This guide targets the experimental Linux x64 SDK. It covers single-profile
 shells such as Wakaba or T1000 and workspace browsers that keep several
@@ -74,7 +74,8 @@ contexts, wait for `OnRequestContextInitialized` before UI-side setup.
 - **Create, open and lock.** On an app background thread, use
   `AlloyCreateProfile` to create and unlock a new password profile, or use
   `AlloyOpenProfile` and `UnlockWithPassword` (or the original key source)
-  to reopen it. This can run before or after `CefInitialize`; failed unlock
+  to reopen it. This can run before or after `CefInitialize`, but not at the same
+  time; failed unlock
   must keep the profile unavailable. On browser UI use `SetAutoLock` with an
    `AlloyProfileLockHandler`. Set it before context creation to see initial
    trigger availability. Feed trusted app activity with
@@ -263,7 +264,7 @@ owner; passing `nullptr` during CEF browser creation uses the global context.
 |---|---|---|
 | A | Parallel encrypted in-process contexts | One profile directory per account, shared browser host and OS UID |
 | B | Parallel protected guest sessions | One memory-only or stateless context and separate browser process group per account, with achieved Landlock write confinement |
-| C | Hybrid regular OSR and guests | Encrypted accounts keep their settings ([sign-ins not yet](profile-modes.md)); untrusted external links open in disposable, separately confined tabs |
+| C | Hybrid regular OSR and guests | Encrypted accounts [stay signed in](profile-modes.md#what-an-encrypted-profile-keeps); untrusted external links open in disposable, separately confined tabs |
 
 ### A. Parallel encrypted contexts
 

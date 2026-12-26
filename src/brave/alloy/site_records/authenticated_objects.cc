@@ -6,12 +6,16 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <utility>
 
+#include "base/check_op.h"
+#include "base/compiler_specific.h"
 #include "base/posix/eintr_wrapper.h"
 #include "crypto/aead.h"
 #include "crypto/hash.h"
@@ -78,6 +82,12 @@ SecretKey ExtentKey(const SecretKey& key,
   std::vector<uint8_t> info(kExtentInfo.begin(), kExtentInfo.end());
   Append32(&info, static_cast<uint32_t>(type));
   return DeriveKey(key, id, info);
+}
+
+// Call right after a failed system call.
+FileStatus WriteError() {
+  return errno == ENOSPC || errno == EDQUOT ? FileStatus::kNoSpace
+                                            : FileStatus::kIo;
 }
 
 FileStatus OpenDirectory(const base::FilePath& path,
@@ -176,6 +186,37 @@ void SecretKey::Clear() {
 }
 void Cleanse(base::span<uint8_t> bytes) {
   OPENSSL_cleanse(bytes.data(), bytes.size());
+}
+uint64_t SealedContentBound(uint64_t content_bytes) {
+  // A page of content needs itself and two map pages; both ends of a write can
+  // be partial. The rest covers the search paths up to the root.
+  constexpr uint64_t kPathObjects = 64;
+  return (3 * (content_bytes / kRecordChunkSize + 2) + kPathObjects) *
+         kCipherSize;
+}
+uint64_t SealedEntryBound() {
+  // Names are spread evenly by their keyed hash, so a search path is short, and
+  // the files of one publication share most of theirs.
+  return 16 * kCipherSize;
+}
+bool IsZero(base::span<const uint8_t> bytes) {
+  static constexpr ObjectPage kZero{};
+  CHECK_LE(bytes.size(), kZero.size());
+  // One call for the whole range: this runs for every map page that is read.
+  return bytes.empty() ||
+         UNSAFE_BUFFERS(memcmp(bytes.data(), kZero.data(), bytes.size())) == 0;
+}
+bool HasRoomToWrite(const DiskSpace& space,
+                    uint64_t waiting_bytes,
+                    uint64_t write_bytes) {
+  // An object is 16 bytes longer than a page, so it takes two 4 KiB blocks.
+  constexpr uint64_t kObjectCost = 2 * kRecordChunkSize;
+  constexpr uint64_t kReserve = 32 * 1024 * 1024 / kObjectCost;
+  const uint64_t reserve = write_bytes ? kReserve : kReserve / 2;
+  const uint64_t objects =
+      reserve + (waiting_bytes + SealedContentBound(write_bytes)) / kCipherSize;
+  return (!space.bytes || *space.bytes >= objects * kObjectCost) &&
+         (!space.files || *space.files >= objects);
 }
 FileStatus RandomId(ObjectId* id) {
   // BoringSSL's OS RNG aborts on entropy failure, rather than using a weak
@@ -316,6 +357,7 @@ FileStatus ObjectDirectory::Child(const ObjectId& name,
   auto result = std::unique_ptr<ObjectDirectory>(
       new ObjectDirectory(path_.AppendASCII(physical), std::move(child)));
   result->fault_ = fault_;
+  result->staging_limit_ = staging_limit_;
   *out = std::move(result);
   return FileStatus::kOk;
 }
@@ -343,37 +385,243 @@ FileStatus ObjectDirectory::Seal(
   if (status != FileStatus::kOk) {
     return status;
   }
-  // O_EXCL is also a collision detector: never reuse an extent on retry.
-  const auto name = ObjectName(ref.id);
-  base::File file(HANDLE_EINTR(openat(directory_.GetPlatformFile(), name.c_str(),
-                                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW |
-                                        O_CLOEXEC,
-                                    0600)));
-  if (!file.IsValid()) {
-    return FileStatus::kIo;
-  }
   const auto extent_key = ExtentKey(key, ref.id, type);
   const auto ciphertext = crypto::aead::Seal(
       crypto::aead::AES_256_GCM_SIV, extent_key.bytes(), plaintext,
       Nonce(type, index), AdditionalData(type, binding, ref.id, index));
-  const auto physical = path_.AppendASCII(name);
-  if (ciphertext.size() != kCipherSize ||
-      !file.WriteAndCheck(0, ciphertext)) {
+  if (ciphertext.size() != kCipherSize) {
     return FileStatus::kIo;
   }
-  status = Fault(PublishFence::kObjectWritten, physical);
-  if (status != FileStatus::kOk) {
+  ref.digest = Digest(ciphertext);
+  const auto [staged, inserted] = staged_.try_emplace(ref.id);
+  if (!inserted) {
+    return FileStatus::kIo;
+  }
+  staged->second.sequence = next_sequence_++;
+  staged->second.ciphertext.assign(ciphertext.begin(), ciphertext.end());
+  staged_order_.emplace(staged->second.sequence, ref.id);
+  staged_bytes_ += ciphertext.size();
+  if (staged_bytes_ > staging_limit_) {
+    status = WriteStaged();
+    if (status == FileStatus::kOk) {
+      status = Fault(PublishFence::kEarlyObjectsWritten, path_);
+    }
+    if (status != FileStatus::kOk) {
+      // The caller never learns this ID. What others staged stays staged.
+      Retire(ref.id);
+      return status;
+    }
+  }
+  *out = ref;
+  return FileStatus::kOk;
+}
+
+void ObjectDirectory::Unstage(
+    std::map<ObjectId, StagedObject>::iterator object) {
+  staged_bytes_ -= object->second.ciphertext.size();
+  staged_order_.erase(object->second.sequence);
+  staged_.erase(object);
+}
+
+FileStatus ObjectDirectory::WriteStaged() {
+  ObjectDirectory* const self = this;
+  return WriteAllStaged(base::span_from_ref(self));
+}
+
+FileStatus ObjectDirectory::WriteAllStaged(
+    base::span<ObjectDirectory* const> directories) {
+  // Bounds the open descriptors, not the data: a batch is only about speed.
+  constexpr size_t kBatch = 128;
+  std::vector<BatchObject> batch;
+  const auto write = [&] {
+    const auto status = WriteBatch(batch);
+    batch.clear();
     return status;
+  };
+  for (ObjectDirectory* directory : directories) {
+    // A batch that is written changes this list.
+    std::vector<ObjectId> ids;
+    for (const auto& [sequence, id] : directory->staged_order_) {
+      ids.push_back(id);
+    }
+    for (const auto& id : ids) {
+      batch.emplace_back(directory, id, base::File());
+      if (batch.size() == kBatch) {
+        const auto status = write();
+        if (status != FileStatus::kOk) {
+          return status;
+        }
+      }
+    }
   }
-  if (!file.Flush()) {
-    return FileStatus::kIo;
+  return batch.empty() ? FileStatus::kOk : write();
+}
+
+FileStatus ObjectDirectory::CreateStaged(BatchObject& object,
+                                         bool* no_descriptor) {
+  *no_descriptor = false;
+  const auto name = ObjectName(object.id);
+  // This object's own torn file, and no other, may make way for it.
+  if (torn_.contains(object.id)) {
+    if (unlinkat(directory_.GetPlatformFile(), name.c_str(), 0) != 0 &&
+        errno != ENOENT) {
+      return WriteError();
+    }
+    torn_.erase(object.id);
   }
-  status = Fault(PublishFence::kObjectSynced, physical);
+  // O_EXCL is also a collision detector: never write into another object.
+  base::File file(HANDLE_EINTR(openat(
+      directory_.GetPlatformFile(), name.c_str(),
+      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)));
+  if (!file.IsValid()) {
+    *no_descriptor = errno == EMFILE || errno == ENFILE;
+    return WriteError();
+  }
+  object.file = std::move(file);
+  object.created = true;
+  if (!object.file.WriteAndCheck(0, staged_.at(object.id).ciphertext)) {
+    return WriteError();
+  }
+  const auto status = Fault(PublishFence::kObjectWritten, path_.AppendASCII(name));
   if (status == FileStatus::kOk) {
-    ref.digest = Digest(ciphertext);
-    *out = ref;
+    // Only a hint, so that the flushes wait for one another's I/O. Each object
+    // still gets its own flush, and that one reports every error.
+    sync_file_range(object.file.GetPlatformFile(), 0, 0, SYNC_FILE_RANGE_WRITE);
   }
   return status;
+}
+
+FileStatus ObjectDirectory::WriteBatch(base::span<BatchObject> batch) {
+  const auto status = [&] {
+    auto open = batch.first(0u);
+    const auto flush = [&] {
+      const auto& last = *open.back().directory;
+      auto result = last.Fault(PublishFence::kObjectBatchWritten, last.path_);
+      for (auto& object : open) {
+        if (result != FileStatus::kOk) {
+          return result;
+        }
+        if (!object.file.Flush()) {
+          return WriteError();
+        }
+        object.file.Close();
+        result = object.directory->Fault(
+            PublishFence::kObjectSynced,
+            object.directory->path_.AppendASCII(ObjectName(object.id)));
+      }
+      return result;
+    };
+    size_t durable = 0;
+    for (size_t i = 0; i < batch.size(); ++i) {
+      bool no_descriptor = false;
+      auto result = batch[i].directory->CreateStaged(batch[i], &no_descriptor);
+      if (no_descriptor && i > durable) {
+        // Make do with what the process has left: finish the open ones first.
+        result = flush();
+        durable = i;
+        if (result == FileStatus::kOk) {
+          result = batch[i].directory->CreateStaged(batch[i], &no_descriptor);
+        }
+      }
+      if (result != FileStatus::kOk) {
+        return result;
+      }
+      open = batch.subspan(durable, i + 1 - durable);
+    }
+    return flush();
+  }();
+  for (const auto& object : batch) {
+    auto& directory = *object.directory;
+    if (status == FileStatus::kOk) {
+      directory.Unstage(directory.staged_.find(object.id));
+    } else if (object.created &&
+               unlinkat(directory.directory_.GetPlatformFile(),
+                        ObjectName(object.id).c_str(), 0) != 0 &&
+               errno != ENOENT) {
+      // Torn or unflushed files go at once. Their ciphertext is still staged, so
+      // accepted state stays complete and a later attempt writes whole files.
+      directory.torn_.insert(object.id);
+    }
+  }
+  return status;
+}
+
+void ObjectDirectory::Retire(const ObjectId& id) {
+  const auto staged = staged_.find(id);
+  const bool written = staged == staged_.end();
+  const bool torn = torn_.erase(id);
+  if (!written) {
+    Unstage(staged);
+  }
+  if (written || torn) {
+    obsolete_.insert(id);
+  }
+}
+
+FileStatus ObjectDirectory::UnlinkObsolete() {
+  ObjectDirectory* const self = this;
+  return UnlinkAllObsolete(base::span_from_ref(self));
+}
+
+FileStatus ObjectDirectory::UnlinkAllObsolete(
+    base::span<ObjectDirectory* const> directories) {
+  for (ObjectDirectory* directory : directories) {
+    if (directory->obsolete_.empty()) {
+      continue;
+    }
+    for (const auto& id : directory->obsolete_) {
+      if (unlinkat(directory->directory_.GetPlatformFile(),
+                   ObjectName(id).c_str(), 0) != 0 &&
+          errno != ENOENT) {
+        return FileStatus::kIo;
+      }
+    }
+    const auto status =
+        directory->Fault(PublishFence::kObsoleteObjectsUnlinked, directory->path_);
+    if (status != FileStatus::kOk) {
+      return status;
+    }
+  }
+  for (ObjectDirectory* directory : directories) {
+    if (directory->obsolete_.empty()) {
+      continue;
+    }
+    if (!directory->directory_.Flush()) {
+      return FileStatus::kIo;
+    }
+    directory->obsolete_.clear();
+    const auto status =
+        directory->Fault(PublishFence::kObsoleteDirectorySynced, directory->path_);
+    if (status != FileStatus::kOk) {
+      return status;
+    }
+  }
+  return FileStatus::kOk;
+}
+
+DiskSpace ObjectDirectory::FreeSpace() const {
+  struct statvfs st;
+  DiskSpace space;
+  if (HANDLE_EINTR(fstatvfs(directory_.GetPlatformFile(), &st)) != 0) {
+    return space;
+  }
+  // Some filesystems report no totals; zero free means nothing on those.
+  if (st.f_blocks) {
+    space.bytes = static_cast<uint64_t>(st.f_bavail) * st.f_frsize;
+  }
+  if (st.f_files) {
+    space.files = st.f_favail;
+  }
+  return space;
+}
+
+void ObjectDirectory::DropStaged() {
+  staged_.clear();
+  staged_order_.clear();
+  staged_bytes_ = 0;
+  // Not unlinked: the published root may still name these.
+  obsolete_.clear();
+  torn_.clear();
 }
 
 FileStatus ObjectDirectory::ReadPhysical(const std::string& name,
@@ -411,8 +659,16 @@ FileStatus ObjectDirectory::Read(ObjectType type,
       binding.size() > kRecordChunkSize) {
     return FileStatus::kInvalid;
   }
-  std::vector<uint8_t> ciphertext;
-  auto status = ReadPhysical(ObjectName(ref.id), kCipherSize, &ciphertext);
+  std::vector<uint8_t> physical;
+  base::span<const uint8_t> ciphertext;
+  auto status = FileStatus::kOk;
+  const auto staged = staged_.find(ref.id);
+  if (staged != staged_.end()) {
+    ciphertext = staged->second.ciphertext;
+  } else {
+    status = ReadPhysical(ObjectName(ref.id), kCipherSize, &physical);
+    ciphertext = physical;
+  }
   if (status != FileStatus::kOk || ciphertext.size() != kCipherSize ||
       Digest(ciphertext) != ref.digest) {
     return FileStatus::kIntegrity;
@@ -430,10 +686,34 @@ FileStatus ObjectDirectory::Read(ObjectType type,
 }
 
 FileStatus ObjectDirectory::Sync() {
-  if (!directory_.Flush()) {
-    return FileStatus::kIo;
+  ObjectDirectory* const self = this;
+  return SyncAll(base::span_from_ref(self));
+}
+
+FileStatus ObjectDirectory::SyncAll(
+    base::span<ObjectDirectory* const> directories) {
+  if (directories.empty()) {
+    return FileStatus::kOk;
   }
-  return Fault(PublishFence::kObjectsDirectorySynced, path_);
+  const auto& last = *directories.back();
+  auto status = WriteAllStaged(directories);
+  if (status == FileStatus::kOk) {
+    status = last.Fault(PublishFence::kAllObjectsSynced, last.path_);
+  }
+  if (status != FileStatus::kOk) {
+    return status;
+  }
+  for (ObjectDirectory* directory : directories) {
+    if (!directory->directory_.Flush()) {
+      return FileStatus::kIo;
+    }
+    status = directory->Fault(PublishFence::kObjectsDirectorySynced,
+                              directory->path_);
+    if (status != FileStatus::kOk) {
+      return status;
+    }
+  }
+  return last.Fault(PublishFence::kAllDirectoriesSynced, last.path_);
 }
 
 FileStatus ObjectDirectory::ReadBootstrap(std::vector<uint8_t>* out) const {
@@ -546,7 +826,8 @@ FileStatus ObjectDirectory::PublishRoot(
   return status;
 }
 
-FileStatus ObjectDirectory::Prune(const std::set<ObjectId>& live) {
+FileStatus ObjectDirectory::Prune(const std::set<ObjectId>& live,
+                                  const std::atomic<bool>* stop) {
   // openat(".") has an independent directory-stream offset; dup() would share
   // offsets and could make a second GC silently skip entries.
   const int copy = HANDLE_EINTR(openat(directory_.GetPlatformFile(), ".",
@@ -561,6 +842,10 @@ FileStatus ObjectDirectory::Prune(const std::set<ObjectId>& live) {
   }
   auto status = FileStatus::kOk;
   for (;;) {
+    if (stop && *stop) {
+      status = FileStatus::kCancelled;
+      break;
+    }
     errno = 0;
     const auto* entry = readdir(stream);
     if (!entry) {
@@ -581,7 +866,7 @@ FileStatus ObjectDirectory::Prune(const std::set<ObjectId>& live) {
       status = FileStatus::kIntegrity;
       break;
     }
-    if (!live.contains(id) &&
+    if (!live.contains(id) && !obsolete_.contains(id) &&
         unlinkat(directory_.GetPlatformFile(), name.c_str(), 0) != 0) {
       status = FileStatus::kIo;
       break;
@@ -599,6 +884,47 @@ FileStatus ObjectDirectory::Prune(const std::set<ObjectId>& live) {
     return FileStatus::kIo;
   }
   return Fault(PublishFence::kObsoleteDirectorySynced, path_);
+}
+
+ObjectUpdate::ObjectUpdate(ObjectDirectory& directory)
+    : directory_(directory) {}
+
+ObjectUpdate::~ObjectUpdate() {
+  for (const auto& id : created_) {
+    directory_.Retire(id);
+  }
+}
+
+void ObjectUpdate::Created(const ObjectRef& ref) {
+  created_.insert(ref.id);
+}
+
+void ObjectUpdate::Replaced(const ObjectRef& ref) {
+  if (ref.empty()) {
+    return;
+  }
+  if (created_.erase(ref.id)) {
+    directory_.Retire(ref.id);
+  } else {
+    replaced_.push_back(ref.id);
+  }
+}
+
+void ObjectUpdate::Accept() {
+  for (const auto& id : replaced_) {
+    directory_.Retire(id);
+  }
+  replaced_.clear();
+  created_.clear();
+}
+
+void ObjectUpdate::AcceptInto(ObjectUpdate& outer) {
+  outer.created_.merge(created_);
+  for (const auto& id : replaced_) {
+    outer.Replaced({.id = id});
+  }
+  replaced_.clear();
+  created_.clear();
 }
 
 FileStatus ObjectDirectory::RemoveChild(const ObjectId& name) {

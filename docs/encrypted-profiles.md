@@ -191,7 +191,9 @@ is closed. One store of a record is open at a time; the next open waits.
 Rows 1 and 2 wait at most two seconds. After that the keys are wiped anyway, and
 a lock reports an I/O error instead of success. Row 3 has no time limit of its
 own. If a lock or quit gives up on a store, a deletion that waits for it ends too
-and reports CANCELLED: its key is destroyed, and the next unlock removes the rest.
+and reports CANCELLED. The key of that site is destroyed, and the next unlock
+removes its files. A delete-all stops there: sites that it had not reached keep
+their data, so call it again after the unlock.
 
 ### Native first-party working state
 

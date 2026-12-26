@@ -4,6 +4,8 @@
 #include <functional>
 #include <atomic>
 
+#include <optional>
+
 #include "base/files/scoped_temp_dir.h"
 #include "base/test/bind.h"
 #include "base/test/run_until.h"
@@ -642,9 +644,12 @@ class SiteStoreLifecycleTest : public ProfileSettingsLifecycleTest {
                                                RecordOpen::kOpenOrCreate, &file);
     return status == FileStatus::kOk ? file->Write(0, base::as_byte_span(text)) : status;
   }
-  static uint64_t StoredLength(RecordShard& shard) {
+  // Nothing but a missing file counts as absent.
+  static std::optional<uint64_t> StoredLength(RecordShard& shard) {
     RecordFileInfo info;
-    shard.files().Stat(shard.capability(), shard.purpose(), "value", &info);
+    const auto status = shard.files().Stat(shard.capability(), shard.purpose(), "value", &info);
+    if (status == FileStatus::kNotFound) return std::nullopt;
+    EXPECT_EQ(FileStatus::kOk, status);
     return info.length;
   }
   std::unique_ptr<NativeProfileConfiguration> input_;
@@ -766,7 +771,7 @@ TEST_P(StuckDeletionTest, EndsWithTheLimitOfTheLock) {
   PrepareFilterInput(profile_, tasks_, &input_);
   ASSERT_TRUE(input_);
   stores_ = GetRecordStores(*input_);
-  EXPECT_EQ(0u, StoredLength(*OpenStore(a_)));
+  EXPECT_EQ(std::nullopt, StoredLength(*OpenStore(a_)));
 }
 INSTANTIATE_TEST_SUITE_P(All, StuckDeletionTest,
     testing::Combine(testing::Values(Removal::kOne, Removal::kAll, Removal::kDecay), testing::Bool()));
@@ -787,7 +792,7 @@ TEST_F(SiteStoreLifecycleTest, DeletionIsAcknowledgedAfterTheSiteStoresAreClosed
   shard_ = nullptr;
   tasks_.RunUntilIdle();
   EXPECT_TRUE(deleted);
-  EXPECT_EQ(0u, StoredLength(*OpenStore(a_)));
+  EXPECT_EQ(std::nullopt, StoredLength(*OpenStore(a_)));
   EXPECT_EQ(10u, StoredLength(*other));
 }
 }  // namespace

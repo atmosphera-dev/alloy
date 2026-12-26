@@ -54,17 +54,17 @@ ProfileFilterPreferences::ProfileFilterPreferences(std::shared_ptr<ProfileFilter
 }
 ProfileFilterPreferences::~ProfileFilterPreferences() { Wipe(); }
 bool ProfileFilterPreferences::available() const {
-  return !closing_ && status_ == FileStatus::kOk && storage_->active() &&
-      (!admitted_ || admitted_.Run());
+  return open() && status_ == FileStatus::kOk && storage_->active();
+}
+bool ProfileFilterPreferences::open() const {
+  return !closing_ && (!admitted_ || admitted_.Run());
 }
 brave_shields::AdBlockDATCacheManager::Backend ProfileFilterPreferences::DATBackend() {
   return MakeProfileFilterDATBackend(storage_,runner_,base::BindRepeating(
       &ProfileFilterPreferences::Failed,base::WrapRefCounted(this)),
-      base::BindRepeating([](scoped_refptr<ProfileFilterPreferences> self) {
-        // An expected lifecycle cut cancels new work and successful retired
-        // replies. Storage revocation/failure is not that cut: report it.
-        return !self->closing_ && (!self->admitted_ || self->admitted_.Run());
-      },base::WrapRefCounted(this)));
+      // An expected lifecycle cut cancels new work and successful retired
+      // replies. Storage revocation/failure is not that cut: report it.
+      base::BindRepeating(&ProfileFilterPreferences::open,base::WrapRefCounted(this)));
 }
 base::CallbackListSubscription ProfileFilterPreferences::ObserveClose(base::RepeatingClosure closed) {
   return consumers_closed_.Add(std::move(closed));

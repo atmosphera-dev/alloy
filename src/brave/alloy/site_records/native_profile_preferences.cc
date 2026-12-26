@@ -16,9 +16,10 @@ NativeProfilePreferences::NativeProfilePreferences(RecordCapability original,
 }
 NativeProfilePreferences::~NativeProfilePreferences() { Wipe(); }
 bool NativeProfilePreferences::CanStartNativeConstruction() const {
-  return !closing_ && admitted_.Run() && original_.Allows(
+  return NativeOwnerOpen() && original_.Allows(
       StorePurpose::kProfileSettings,StorageAccess::kReadRecordFiles);
 }
+bool NativeProfilePreferences::NativeOwnerOpen() const { return !closing_ && admitted_.Run(); }
 bool NativeProfilePreferences::NativeCacheAlive() const { return !cache_closed_; }
 bool NativeProfilePreferences::NativeCanPersist() const { return CanStartNativeConstruction(); }
 bool NativeProfilePreferences::GetValue(std::string_view key,const base::Value** out) const {return !ReadOnly()&&cache_->GetValue(key,out);}

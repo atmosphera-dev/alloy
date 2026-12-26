@@ -146,6 +146,11 @@ with growing pauses, eight times at most. A lock stops any such walk between two
 objects. Damage it finds closes the profile, like damage found by any other
 read.
 
+Damage and failed publications close the files at once, on the sequence that meets
+them. Every later call is refused, so neither the background cleanup nor an open
+store has anyone to tell. The coordinator therefore tells its owner itself, once
+(`SetFailureObserver`), and keeps the error (`failure()`).
+
 Unlock removes stale key envelopes and the directories of deleted records
 before returning any record admission. It authenticates every namespace, not
 every file map: a damaged map is an error when its record is first walked. A

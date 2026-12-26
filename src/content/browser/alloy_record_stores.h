@@ -23,7 +23,9 @@ class StoragePartitionImpl;
 // UI-only. The one way for cookies, DOM storage, quota and IndexedDB to reach
 // encrypted site records. Null means the store stays in memory: memory-only and
 // stateless contexts, contexts without an Alloy profile, partitions other than
-// the default one, and a profile that no longer admits native services.
+// the default one, and a context that its profile has ended. It is not null when
+// damage has closed the files of a live context: they refuse every open, while a
+// store in memory would look like an empty one.
 CONTENT_EXPORT scoped_refptr<alloy::site_records::RecordStores>
 GetAlloyRecordStores(StoragePartitionImpl& partition);
 

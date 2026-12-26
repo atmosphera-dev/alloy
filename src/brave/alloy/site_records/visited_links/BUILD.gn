@@ -11,6 +11,8 @@ test("alloy_visited_link_unittests") {
   sources = [ "../visited_link_policy_unittest.cc", "../test_main.cc" ]
   deps = [ ":policy", "//base/test:test_support", "//net:test_support", "//mojo/core/embedder",
            "//components/visitedlink/browser", "//components/visitedlink/common",
+           "//components/history/content/browser", "//components/history/core/browser",
+           "//components/history/core/test", "//third_party/blink/public/common",
            "//content/test:test_support", "//testing/gtest" ]
   use_libcxx_modules = false
   defines = [ "UNIT_TEST" ]

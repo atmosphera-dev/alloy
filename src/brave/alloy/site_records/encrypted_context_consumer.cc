@@ -6,11 +6,17 @@
 #include "include/cef_api_hash.h"
 #include "include/cef_app.h"
 #include "include/cef_client.h"
+#include "include/cef_load_handler.h"
 #include "include/cef_preference.h"
 #include "include/base/cef_callback.h"
 #include "include/cef_render_handler.h"
 #include "include/wrapper/cef_closure_task.h"
 
+#include <execinfo.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -93,8 +99,18 @@ class RecordsReply final : public AlloySiteRecordsCallback {
   const Done done_;
   IMPLEMENT_REFCOUNTING(RecordsReply);
 };
+class DamageHandler final : public AlloyProfileLockHandler {
+ public:
+  explicit DamageHandler(std::function<void(alloy_site_settings_result_t)> locked) : locked_(std::move(locked)) {}
+  void OnLocked(alloy_profile_lock_reason_t, alloy_site_settings_result_t result) override { locked_(result); }
+  void OnLockTriggersChanged(int) override {}
+ private:
+  const std::function<void(alloy_site_settings_result_t)> locked_;
+  IMPLEMENT_REFCOUNTING(DamageHandler);
+};
 class Consumer final : public CefApp, public CefBrowserProcessHandler, public CefClient,
-                       public CefRenderHandler, public CefLifeSpanHandler, public CefDisplayHandler {
+                       public CefRenderHandler, public CefLifeSpanHandler, public CefDisplayHandler,
+                       public CefLoadHandler {
  public:
   Consumer(std::string phase, std::string path, std::string first, std::string second)
       : phase_(std::move(phase)), first_(std::move(first)), second_(std::move(second)),
@@ -128,6 +144,11 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
+  CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
+  // Every committed document of a page that navigates without a pause.
+  void OnLoadStart(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, TransitionType) override {
+    if (damaged_ && frame->IsMain() && frame->GetURL().ToString().find("/moving") != std::string::npos) ++moves_;
+  }
   void ReleaseRuntime() {
     // Retained SDK objects must leave the live CEF runtime before CefShutdown.
     browsers_.clear();
@@ -142,6 +163,11 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
   void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override { rect = CefRect(0, 0, 1000, 700); }
   void OnPaint(CefRefPtr<CefBrowser>, PaintElementType, const RectList&, const void*, int, int) override {}
   void OnContextInitialized() override {
+    if (damaged_) {
+      Check(profile_->SetAutoLock(0, new DamageHandler([self = CefRefPtr<Consumer>(this)](auto result) {
+        if (!self->finishing_) self->Closed(result);
+      })), "damage handler");
+    }
     Check(AlloyCreateEncryptedRequestContext(profile_, nullptr, new ContextReply(
         [self = CefRefPtr<Consumer>(this)](auto result, auto context) { self->Created(result, context); })),
         "encrypted creation queued");
@@ -360,6 +386,7 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
   void FinishData() {
     // Damage closes the profile by itself, so this lock may come too late.
     if (damaged_ && profile_->GetState() != ALLOY_PROFILE_UNLOCKED) return;
+    finishing_ = true;
     const auto start = std::chrono::steady_clock::now();
     Check(profile_->LockAsync(new LockReply([start, any_result = damaged_ || measured_](auto result) {
       std::printf("ENCRYPTED_EVENT {\"event\":\"locked\",\"result\":%d,\"milliseconds\":%lld}\n",
@@ -369,14 +396,12 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     })), "data lock queued");
   }
   /// Ends the process once a damaged profile has closed itself.
-  void WatchDamagedProfile() {
-    const auto state = profile_->GetState();
-    if (state == ALLOY_PROFILE_LOCKED || state == ALLOY_PROFILE_ERROR) {
-      std::puts("ENCRYPTED_EVENT {\"event\":\"closed\"}");
-      CefQuitMessageLoop();
-      return;
-    }
-    CefPostDelayedTask(TID_UI, base::BindOnce(&Consumer::WatchDamagedProfile, CefRefPtr<Consumer>(this)), 50);
+  void Closed(alloy_site_settings_result_t result) {
+    if (closed_itself_) return;
+    closed_itself_ = true;
+    std::printf("ENCRYPTED_EVENT {\"event\":\"closed\",\"result\":%d,\"moves\":%d}\n",
+                static_cast<int>(result), moves_);
+    CefQuitMessageLoop();
   }
   /// Every site is older than the policy allows, so the list becomes empty.
   void FinishAfterDecay() {
@@ -467,10 +492,8 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
           })), "locked read queued");
       return;
     }
-    if (damaged_) {
-      WatchDamagedProfile();
-      if (result != ALLOY_SETTINGS_OK) return;
-    }
+    // Without a context too the profile still has to end and to say why.
+    if (damaged_ && result != ALLOY_SETTINGS_OK) return;
     Check(result == ALLOY_SETTINGS_OK && context && !context->IsGlobal(), "native encrypted context created");
     Check(context->GetCachePath().empty(), "no ordinary disk backing");
     if (data_) {
@@ -555,13 +578,30 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
   CefRefPtr<AlloyProfile> profile_, other_profile_;
   CefRefPtr<CefRequestContext> context_, other_context_;
   std::vector<CefRefPtr<CefBrowser>> browsers_;
+  bool finishing_ = false, closed_itself_ = false;
   bool refused_ = false, quitting_ = false, written_ = false, read_ = false, locking_ = false, recreated_ = false;
   unsigned long last_control_ = 0;
   std::map<int, unsigned long> close_controls_;
-  int closed_ = 0;
+  int closed_ = 0, moves_ = 0;
   IMPLEMENT_REFCOUNTING(Consumer);
 };
 }  // namespace
+
+// Set in the browser process, once no other end of the program is silent.
+static std::atomic<bool> g_report_exit{false};
+
+// The engine can end the process from inside, without a word and with code 0: it does
+// so when the X server drops its connection. This definition is found before the one
+// of the C library, so such an end always says where it came from.
+extern "C" __attribute__((visibility("default"))) void _exit(int code) {
+  if (g_report_exit.exchange(false)) {
+    dprintf(STDOUT_FILENO, "ENCRYPTED_EVENT {\"event\":\"exit\",\"code\":%d}\n", code);
+    void* frames[40];
+    backtrace_symbols_fd(frames, backtrace(frames, 40), STDOUT_FILENO);
+  }
+  syscall(SYS_exit_group, code);
+  __builtin_trap();
+}
 
 int main(int argc, char** argv) {
   setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -569,6 +609,7 @@ int main(int argc, char** argv) {
   CefMainArgs args(argc, argv);
   const int child = CefExecuteProcess(args, nullptr, nullptr);
   if (child >= 0) return child;
+  g_report_exit = true;
   const char* phase = std::getenv("ALLOY_ENCRYPTED_PHASE");
   const char* path = std::getenv("ALLOY_ENCRYPTED_PATH");
   const char* first = std::getenv("ALLOY_ENCRYPTED_FIRST");
@@ -584,10 +625,12 @@ int main(int argc, char** argv) {
   settings.windowless_rendering_enabled = true;
   Check(CefInitialize(args, settings, consumer, nullptr), "CEF initialization");
   CefRunMessageLoop();
+  std::puts("ENCRYPTED_EVENT {\"event\":\"loop-ended\"}");
   consumer->ReleaseRuntime();
   CefDoMessageLoopWork();
   CefShutdown();
   consumer = nullptr;
+  g_report_exit = false;
   std::puts("PASS encrypted-context-consumer");
   return 0;
 }

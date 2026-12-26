@@ -197,6 +197,17 @@ one before it. A `localStorage` change that still waits for its commit is not in
 So while stores close, only data of the user may cost a publication of its own; what
 the browser notes down for itself goes with the last one or is left out.
 
+Damage or an I/O error ends a profile in the order of row 1: pages, contexts, stores,
+keys. The files are closed before that begins. Until its context ends a page keeps all
+its services, also those Chromium creates only now, because their callers expect
+them. Whether a service may be created depends on the life of the context, which only
+browser UI ends (`NativeProfileConfiguration::admitted()`), and never on the files.
+A service on closed files gets refusals. It never falls back to memory or to a plain
+file. A page of such a profile gets nothing new from outside it any more, from the
+moment the files close: no program is started, and no permission, capture or native
+grant is given (`ServiceCreationGate::AllowsNewGrants()`). `OnLocked` and the result of a
+lock report the error.
+
 Rows 1 and 2 wait at most two seconds. After that the keys are wiped anyway, and
 a lock reports an I/O error instead of success. Row 3 has no time limit of its
 own. If a lock or quit gives up on a store, a deletion that waits for it ends too
@@ -404,8 +415,9 @@ a second tab, a worker and a service worker of each site write all stores at onc
 the profile or a site ends. The server notes each finished write, and the next process
 must find it. After a kill that holds for IndexedDB and buckets; cookies and
 `localStorage` may miss their last moment. This check also covers damage to every file
-of a store, a full disk, session-only and embedded sites, stores that stay in memory,
-and 300 sites, whose unlock and lock times it reports.
+of a store, also while pages navigate without a pause, a full disk, session-only and
+embedded sites, stores that stay in memory, and 300 sites, whose unlock and lock times
+it reports.
 
 `tools/profile_probe.py --check core` is the native API proof on the assigned
 build/test guest. It drives the generated C ABI and a C++ wrapper consumer

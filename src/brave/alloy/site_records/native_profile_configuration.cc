@@ -67,14 +67,17 @@ const base::SupportsUserData::Data* NativeProfileConfiguration::GetConsumerData(
 }
 
 bool NativeProfileConfiguration::admitted() const {
-  return profile_settings_.Allows(StorePurpose::kProfileSettings,
-                                  StorageAccess::kReadRecordFiles) &&
-      bindings_.admitted.Run();
+  return bindings_.admitted.Run();
+}
+bool NativeProfileConfiguration::files_open() const {
+  return profile_settings_.Allows(StorePurpose::kProfileSettings, StorageAccess::kReadRecordFiles);
 }
 void NativeProfileConfiguration::Attach(base::SupportsUserData& context) {
   CHECK(construction_started_); CHECK(!Get(context));
   RequestContextPolicy::AttachEncrypted(context, profile_settings_);
-  ServiceCreationGate::Attach(context, service_creation_gate());
+  ServiceCreationGate::Attach(context, service_creation_gate(), base::BindRepeating(
+      [](base::WeakPtr<NativeProfileConfiguration> owner) { return owner && owner->files_open(); },
+      weak_factory_.GetWeakPtr()));
   context.SetUserData(&kNativeConfiguration,
       std::make_unique<Reference>(weak_factory_.GetWeakPtr()));
   if (bindings_.attach_consumer) std::move(bindings_.attach_consumer).Run(context);
@@ -86,7 +89,7 @@ NativeProfileConfiguration* NativeProfileConfiguration::Get(
 }
 bool NativeProfileConfiguration::BeginConstruction() {
   if (construction_started_ || !bindings_.begin_construction ||
-      !profile_settings_.Allows(StorePurpose::kProfileSettings, StorageAccess::kReadRecordFiles)) return false;
+      !files_open()) return false;
   construction_started_ = std::move(bindings_.begin_construction).Run(base::BindOnce(
       &NativeProfileConfiguration::RequestTeardown, weak_factory_.GetWeakPtr()));
   return construction_started_;

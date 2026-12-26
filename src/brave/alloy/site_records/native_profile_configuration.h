@@ -25,6 +25,7 @@ class NativeProfileConfiguration final {
   // This common input knows neither a site-settings store nor an AdBlock owner.
   struct Bindings {
     scoped_refptr<PersistentPrefStore> prefs;
+    // Answers for the UI-owned life of the context, never for the files.
     base::RepeatingCallback<bool()> admitted;
     base::RepeatingCallback<bool(std::string_view)> record_working_state_admitted;
     base::OnceCallback<bool(base::OnceClosure)> begin_construction;
@@ -40,7 +41,13 @@ class NativeProfileConfiguration final {
   NativeProfileConfiguration(const NativeProfileConfiguration&) = delete;
   NativeProfileConfiguration& operator=(const NativeProfileConfiguration&) = delete;
 
+  // Whether this context is still in use, as its UI owner decides. It changes only on
+  // UI, so it holds for a whole task. Files can close below a live context because of
+  // damage: whoever opens one asks its capability, and takes the refusal.
   bool admitted() const;
+  // No from the moment that a lock or damage closes the files, on any sequence. Reads
+  // only the capability, so it never waits, and deleting a site does not change it.
+  bool files_open() const;
   base::RepeatingCallback<bool(std::string_view)> record_working_state_admission() const {
     return bindings_.record_working_state_admitted;
   }

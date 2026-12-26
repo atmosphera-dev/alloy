@@ -20,9 +20,11 @@ CASES = {
     'native-accepts': ('native', False, ('windows-open', 'deleted', 'window-closed', 'unrelated-window-open')),
     'native-refuses': ('native', True, ('windows-open', 'ordinary-close-refused', 'deleted',
                                         'window-closed', 'unrelated-window-open')),
-    'views-accepts': ('views', False, ('windows-open', 'deleted', 'window-closed', 'unrelated-window-open')),
+    'views-accepts': ('views', False, ('windows-open', 'deleted', 'window-closed', 'unrelated-window-open',
+                                       'late-window-stays-empty')),
     'views-refuses': ('views', True, ('windows-open', 'ordinary-close-refused', 'deleted',
-                                      'embedder-window-kept', 'window-closed', 'unrelated-window-open')),
+                                      'embedder-window-kept', 'window-closed', 'unrelated-window-open',
+                                      'late-window-stays-empty')),
 }
 
 

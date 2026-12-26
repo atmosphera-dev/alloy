@@ -180,7 +180,20 @@ TEST_F(RecordStoresAccessTest, OnlyTheDefaultPartitionOfAnEncryptedContextReache
       content::StoragePartitionConfig::Create(&encrypted, "guest", "part", false));
   EXPECT_FALSE(stores_of(&encrypted, guest));
   EXPECT_FALSE(keeps_cookies(&encrypted, guest));
+  // Null would mean that a store starts empty in memory. Files that closed below a
+  // live context refuse instead.
   ASSERT_EQ(FileStatus::kOk, files->Lock());
+  EXPECT_EQ(stores, stores_of(&encrypted, nullptr));
+  EXPECT_TRUE(keeps_cookies(&encrypted, nullptr));
+  EXPECT_FALSE(stores_of(&encrypted, guest));
+  EXPECT_FALSE(keeps_cookies(&encrypted, guest));
+  base::test::TestFuture<FileStatus, scoped_refptr<RecordShard>> opened;
+  const GURL site("https://closed.test/");
+  stores->Open(site, url::Origin::Create(site), StorePurpose::kCookies,
+      RecordStores::Admission::kCreate, base::DoNothing(), opened.GetCallback());
+  EXPECT_EQ(FileStatus::kDenied, opened.Get<0>()); EXPECT_FALSE(opened.Get<1>());
+  // Only its owner ends the context.
+  prefs->CloseNativeCacheAsync({});
   EXPECT_FALSE(stores_of(&encrypted, nullptr));
   EXPECT_FALSE(keeps_cookies(&encrypted, nullptr));
   configuration.reset(); task_environment()->RunUntilIdle();

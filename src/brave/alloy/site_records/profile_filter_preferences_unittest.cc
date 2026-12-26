@@ -90,5 +90,18 @@ TEST_F(ProfileFilterPreferencesTest, CloseDrainsAcceptedNativeEditBeforeColdEncr
   brave_shields::AdBlockCustomFiltersProvider reopened(prefs.get(), &manager);
   EXPECT_EQ("||cold-native-configuration.invalid^", reopened.GetCustomFilters()); EXPECT_TRUE(errors.empty());
 }
+
+TEST_F(ProfileFilterPreferencesTest, StaysOpenOnClosedFilesUntilTheProfileClosesIt) {
+  RequestContextPolicy::AttachMemory(*profile());
+  std::shared_ptr<ProfileFilterStorage> storage;
+  ASSERT_EQ(FileStatus::kOk, ProfileFilterStorage::Create(nullptr,
+      RequestContextPolicy::Get(*profile())->StorageCapability(StorePurpose::kProfileCustomFilters), &storage));
+  auto store = Load(storage); ASSERT_TRUE(store);
+  EXPECT_TRUE(store->available()); EXPECT_TRUE(store->open());
+  RequestContextPolicy::Get(*profile())->Revoke();
+  EXPECT_FALSE(store->available()); EXPECT_TRUE(store->open());
+  store->Close({}); EXPECT_FALSE(store->open());
+  task_environment()->RunUntilIdle();
+}
 }  // namespace
 }  // namespace alloy::site_records

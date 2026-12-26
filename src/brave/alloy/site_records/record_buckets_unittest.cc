@@ -17,14 +17,21 @@
 #include "brave/alloy/site_records/record_stores.h"
 #include "components/services/storage/public/cpp/buckets/bucket_init_params.h"
 #include "components/services/storage/public/cpp/buckets/constants.h"
+#include "content/browser/buckets/bucket_context.h"
+#include "content/browser/buckets/bucket_manager.h"
 #include "content/browser/quota/alloy_record_buckets.h"
+#include "content/public/test/browser_task_environment.h"
+#include "mojo/public/cpp/bindings/remote.h"
 #include "net/base/schemeful_site.h"
 #include "storage/browser/quota/quota_database.h"
 #include "storage/browser/quota/quota_internals.mojom.h"
+#include "storage/browser/quota/quota_manager.h"
+#include "storage/browser/quota/quota_manager_proxy.h"
 #include "storage/browser/quota/quota_settings.h"
 #include "storage/browser/test/mock_special_storage_policy.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
+#include "third_party/blink/public/mojom/buckets/bucket_manager_host.mojom.h"
 #include "url/gurl.h"
 
 namespace alloy::site_records {
@@ -382,6 +389,84 @@ TEST_F(RecordBucketsTest, ChangedSessionOnlySettingIsFollowedWhileOpen) {
   left = on_disk();
   ASSERT_EQ(1u, left.size());
   EXPECT_EQ(used.id, left[0].id);
+}
+
+class PageBuckets final : public content::BucketContext {
+ public:
+  explicit PageBuckets(blink::StorageKey key) : key_(std::move(key)) {}
+  blink::StorageKey GetBucketStorageKey() override { return key_; }
+  blink::mojom::PermissionStatus GetPermissionStatus(blink::PermissionType) override {
+    return blink::mojom::PermissionStatus::GRANTED;
+  }
+  void BindCacheStorageForBucket(const storage::BucketInfo&,
+                                 mojo::PendingReceiver<blink::mojom::CacheStorage>) override {}
+  void GetSandboxedFileSystemForBucket(const storage::BucketInfo&, const std::vector<std::string>&,
+      blink::mojom::FileSystemAccessManager::GetSandboxedFileSystemCallback) override {}
+  storage::BucketClientInfo GetBucketClientInfo() const override { return {}; }
+  base::WeakPtr<PageBuckets> GetWeakPtr() { return weak_factory_.GetWeakPtr(); }
+
+ private:
+  const blink::StorageKey key_;
+  base::WeakPtrFactory<PageBuckets> weak_factory_{this};
+};
+
+// What a page gets through the native Buckets API when its record refuses.
+TEST(RecordBucketsApiTest, RefusalsAreErrorsOfThePageNotOfTheBrowser) {
+  content::BrowserTaskEnvironment environment;
+  base::ScopedTempDir temp;
+  ASSERT_TRUE(temp.CreateUniqueTempDir());
+  ObjectId bytes{};
+  bytes.fill(0x48);
+  std::shared_ptr<RecordFileSystem> files;
+  ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Create(temp.GetPath().AppendASCII("profile"),
+                                                      SecretKey(bytes), {}, &files));
+  auto quota = base::MakeRefCounted<storage::QuotaManager>(
+      true, base::FilePath(), base::SingleThreadTaskRunner::GetCurrentDefault(), nullptr,
+      base::BindRepeating(&content::GetAlloyRecordQuotaSettings));
+  quota->SetAlloyBucketRecords(content::MakeAlloyRecordBuckets(
+      base::MakeRefCounted<RecordStores>(files, base::BindRepeating([](FileStatus) { ADD_FAILURE(); })), nullptr));
+  const auto key = Key("https://alpha.test");
+  PageBuckets page(key);
+  content::BucketManager manager(nullptr, quota->proxy());
+  mojo::Remote<blink::mojom::BucketManagerHost> api;
+  manager.BindReceiver(page.GetWeakPtr(), api.BindNewPipeAndPassReceiver(), base::DoNothing());
+  // True when the page got a bucket.
+  const auto open = [&](const char* name, bool persisted = false) {
+    auto policies = blink::mojom::BucketPolicies::New();
+    policies->has_persisted = persisted;
+    policies->persisted = persisted;
+    base::test::TestFuture<mojo::PendingRemote<blink::mojom::BucketHost>, blink::mojom::BucketError> opened;
+    api->OpenBucket(name, std::move(policies), opened.GetCallback());
+    return std::get<0>(opened.Take()).is_valid();
+  };
+  const auto remove = [&](const char* name) {
+    base::test::TestFuture<bool> removed;
+    api->DeleteBucket(name, removed.GetCallback());
+    return removed.Get();
+  };
+  ASSERT_TRUE(open("kept"));
+  // A full disk refuses new buckets and changes of old ones.
+  files->SetFreeSpaceForTesting([] { return DiskSpace{.bytes = 1024}; });
+  EXPECT_FALSE(open("new"));
+  EXPECT_FALSE(open("kept", true));
+  files->SetFreeSpaceForTesting({});
+  EXPECT_TRUE(open("new"));
+  // So does a site that is being deleted, and then a locked profile.
+  RecordInfo record;
+  ASSERT_EQ(FileStatus::kOk, files->ResolveRecord(key.origin().GetURL(), key.origin(), false, &record));
+  base::UnguessableToken ticket;
+  ASSERT_EQ(FileStatus::kOk, files->RetireRecordWithSettings(record.id, {}, &ticket));
+  EXPECT_FALSE(open("late"));
+  EXPECT_FALSE(open("kept", true));
+  EXPECT_TRUE(remove("kept"));
+  RecordDeletion result;
+  ASSERT_EQ(FileStatus::kOk, files->FinishRecordDeletion(ticket, &result));
+  ASSERT_TRUE(open("again"));
+  ASSERT_EQ(FileStatus::kOk, files->Lock());
+  EXPECT_FALSE(open("locked"));
+  EXPECT_FALSE(open("again", true));
+  EXPECT_FALSE(remove("again"));
+  EXPECT_TRUE(api.is_connected());
 }
 
 TEST(RecordQuotaTest, EncryptedContextsHaveTheLimitsOfIncognitoMode) {

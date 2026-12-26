@@ -108,7 +108,7 @@
 -  return BucketInfoFromSqlStatement(statement);
 +  auto bucket = BucketInfoFromSqlStatement(statement);
 +  if (bucket.has_value() && !SyncAlloyRow(*bucket)) {
-+    return base::unexpected(QuotaError::kFileOperationError);
++    return base::unexpected(QuotaError::kUnknownError);
 +  }
 +  return bucket;
  }
@@ -194,7 +194,7 @@
 +
 +  if (alloy_kept_.contains(bucket.id)) {
 +    if (!alloy_records_->Remove(bucket.storage_key, bucket.id.value())) {
-+      return base::unexpected(QuotaError::kFileOperationError);
++      return base::unexpected(QuotaError::kUnknownError);
 +    }
 +    alloy_kept_.erase(bucket.id);
    }
@@ -347,7 +347,7 @@
 +        SQL_FROM_HERE, "DELETE FROM buckets WHERE id = ?"));
 +    remove.BindInt64(0, row.id);
 +    remove.Run();
-+    return base::unexpected(QuotaError::kFileOperationError);
++    return base::unexpected(QuotaError::kUnknownError);
 +  }
 +  if (keeps) {
 +    alloy_kept_.insert(BucketId(row.id));
@@ -367,7 +367,7 @@
 +  }
 +  change(*row);
 +  return alloy_records_->Update({*row}) ? QuotaError::kNone
-+                                        : QuotaError::kFileOperationError;
++                                        : QuotaError::kUnknownError;
 +}
 +
 +void QuotaDatabase::CommitAlloyRows() {
@@ -436,12 +436,14 @@
  
    // The given callback will be invoked whenever the database encounters an
    // error.
-@@ -260,7 +266,31 @@
+@@ -260,7 +266,33 @@
    QuotaErrorOr<BucketInfo> CreateBucketInternal(const BucketInitParams& params,
                                                  int max_bucket_count = 0);
  
 +  // Kept buckets. Each change is durable before the caller hears about it,
 +  // except for the times and use counts: those follow with the next commit.
++  // A record can refuse a change at any time. That is kUnknownError: callers take
++  // kFileOperationError for impossible, and kDatabaseError disables the table.
 +  bool LoadAlloyRows();
 +  bool HasAlloyRecord(const blink::StorageKey& storage_key) const;
 +  // Follows a changed session-only setting: the row goes from the record, or into

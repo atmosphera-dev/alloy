@@ -3,8 +3,10 @@
 import itertools
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import regular_download_probe as probe
@@ -38,6 +40,23 @@ class WaitTest(unittest.TestCase):
     def test_a_wait_gives_up_although_other_events_keep_arriving(self):
         with self.assertRaises(probe.Missing):
             self.app(itertools.repeat(dict(event='tick', name='view'))).wait('done', 'view', limit=0.01)
+
+
+class StartTest(unittest.TestCase):
+    def test_an_app_that_never_gets_ready_is_ended(self):
+        started = []
+        with tempfile.TemporaryDirectory() as folder:
+            binary = Path(folder) / 'app'
+            binary.write_text('#!/bin/sh\nexec sleep 600\n')
+            binary.chmod(0o700)
+
+            def never(app, *_args):
+                started.append(app)
+                raise probe.Missing('ready')
+            with patch.object(probe.App, 'wait', never), self.assertRaises(probe.Missing):
+                probe.App(binary, folder, Path(folder))
+        self.assertIsNotNone(started[0].process.returncode)
+        self.assertTrue(started[0].errors.closed)
 
 
 if __name__ == '__main__':

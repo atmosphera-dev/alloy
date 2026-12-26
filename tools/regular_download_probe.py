@@ -213,7 +213,11 @@ class App:
         self.events = []
         self.arrivals = queue.Queue()
         threading.Thread(target=self.read, daemon=True).start()
-        self.wait('ready', 'app')
+        try:
+            self.wait('ready', 'app')
+        except BaseException:
+            self.close()  # The caller never gets this object, so nobody else could.
+            raise
 
     def read(self):
         for line in self.process.stdout:

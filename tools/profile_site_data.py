@@ -30,12 +30,14 @@ W = workspace_path(REPO)
 # suffix, one reached through a subdomain) and two hosts without one.
 HOSTS = ('alpha.test', 'beta.test', 'gamma.co.uk', 'delta.herokuapp.com', 'shop.epsilon.test',
          'localhost', '127.0.0.1')
+# Only ever embedded in another site's page.
+EMBEDDED = 'embedded.test'
 # Every name and value the pages store starts with this, so one search finds all.
 MARK = 'sdmark'
 KINDS = ('cookie', 'httponly', 'domain', 'partitioned', 'local', 'idb', 'blob')
 # The kinds that site records keep so far. Each store adds its kinds here when it
 # moves into the records; until then its data must be gone once the profile closed.
-KEPT = ()
+KEPT = ('cookie', 'httponly', 'domain', 'partitioned')
 SQLITE_MAGIC = b'SQLite format 3\x00'
 LEVELDB_TABLE_MAGIC = bytes.fromhex('57fb808b247547db')
 
@@ -64,6 +66,25 @@ async function seed(tag){
   document.cookie=name('session')+'='+value+'; Path=/; SameSite=Lax';
   localStorage.setItem(name('local'),value);sessionStorage.setItem(name('sessionstorage'),value);
   await putRecord(value,'relaxed');return value}
+// A page, a worker and their requests that go on setting data until they are ended.
+// Each writer waits for its own last write, so slow storage slows it down instead of
+// piling up work that keeps the page from doing anything else.
+async function write(){
+  const keep=async work=>{for(;;){await work().catch(()=>{});await new Promise(r=>setTimeout(r,10))}};
+  const worker=new Worker('/worker.js');
+  await new Promise((resolve,reject)=>{worker.onmessage=resolve;worker.onerror=()=>reject(Error('worker'))});
+  keep(async()=>{localStorage.setItem(name('local'),'sdmark_late');
+    document.cookie=name('cookie')+'=sdmark_late; Path=/; Max-Age=86400'});
+  keep(()=>putRecord('sdmark_late','relaxed'));
+  keep(async()=>(await fetch('/set?value=sdmark_late&scheme='+scheme)).text());
+  while(!document.cookie.includes('sdmark_late'))await new Promise(r=>setTimeout(r,10));
+  return true}
+// A frame of another site, with its own persistent cookies. Reports what it can read.
+async function embedded(set){
+  const frame=document.createElement('iframe');
+  frame.src=location.protocol+'//EMBEDDED_HOST:'+location.port+'/frame'+(set?'?set':'');
+  const answer=new Promise(resolve=>addEventListener('message',event=>resolve(event.data),{once:true}));
+  document.body.append(frame);const cookies=await answer;frame.remove();return cookies}
 async function read(){
   const cookies=Object.fromEntries((await(await fetch('/echo',{cache:'no-store'})).json()).map(c=>c.split('=')));
   const result={value:null};
@@ -83,7 +104,7 @@ async function read(){
 '''
 
 DRIVE = r'''
-import {readFile} from 'node:fs/promises';
+import {readFile,readdir,readlink} from 'node:fs/promises';
 const [port,eventLog,input]=process.argv.slice(1);
 const {urls,steps}=JSON.parse(input);
 ''' + CDP_HELPERS + r'''
@@ -101,7 +122,26 @@ async function command(name){const c=[...sockets.values()].at(-1);
   catch(error){if(!error.cdpTerminal)throw error}}
 async function each(suffix,expression,wanted=urls){
   return Object.fromEntries(await Promise.all(wanted.map(async url=>[url,await value(page(url,suffix),expression)])))}
-async function waitEvent(name){await until(async()=>(await events()).some(e=>e.event===name),'native event '+name)}
+// Deleting many sites below busy writers takes as long as the machine needs. The limit
+// only ends a run that hangs.
+async function waitEvent(name){
+  for(let n=0;n<3000;n++){
+    const failure=(await readFile(eventLog,'utf8')).split('\n').find(line=>line.startsWith('ENCRYPTED_FAIL'));
+    if(failure)throw Error(failure);
+    if((await events()).some(e=>e.event===name))return;await sleep(100)}
+  throw Error('native event '+name)}
+// A renamed child shows its arguments as one text, and this script names the type too.
+// Another browser on this machine lives outside of this run's network namespace.
+async function networkProcesses(){const found=[],space=pid=>readlink('/proc/'+pid+'/ns/net').catch(()=>''),ours=await space('self');
+  for(const pid of (await readdir('/proc')).filter(name=>/^\d+$/.test(name)&&+name!==process.pid)){
+    const command=await readFile('/proc/'+pid+'/cmdline','utf8').catch(()=>'');
+    if(command.split(/[\0 ]/).includes('--utility-sub-type=network.mojom.NetworkService')&&await space(pid)===ours)found.push(+pid)}
+  return found}
+// Its successor must exist before a page can load anything again.
+async function endNetworkProcess(){
+  const before=await networkProcesses();if(before.length!==1)throw Error('one network process, not '+before.length);
+  process.kill(before[0],'SIGKILL');
+  await until(async()=>(await networkProcesses()).some(pid=>pid!==before[0]),'new network process')}
 let suffix='';
 for(const [step,argument,label] of steps){
   if(step==='open')await open(argument,label?[urls[0]]:urls);
@@ -111,9 +151,9 @@ for(const [step,argument,label] of steps){
   else if(step==='expires')output[label]=Object.fromEntries(await Promise.all(urls.map(async url=>[url,
     (await page(url,suffix).send('Network.getCookies',{urls:[url]})).cookies.filter(c=>c.name.startsWith('sdmark_'))
       .map(c=>[c.name,c.session?null:Math.round(c.expires),c.httpOnly,c.partitionKey??null]).sort()])));
-  else if(step==='writer')await value(page(urls[0],suffix),`window.writer=setInterval(()=>{
-    localStorage.setItem(name('local'),'sdmark_late');document.cookie=name('cookie')+'=sdmark_late; Path=/; Max-Age=86400';
-    putRecord('sdmark_late','relaxed').catch(()=>{})},10);new Promise(r=>setTimeout(()=>r(true),200))`);
+  else if(step==='writer')await each(suffix,'write()',argument==='all'?urls:[urls[0]]);
+  else if(step==='embedded')output[label]=await value(page(urls.at(-7),suffix),`embedded(${argument==='set'})`);
+  else if(step==='end-network')await endNetworkProcess();
   else if(step==='commit')output[label]=await value(page(urls[0],suffix),
     `putRecord('sdmark_'+${JSON.stringify(argument)},'relaxed').then(()=>'sdmark_'+${JSON.stringify(argument)})`);
   else if(step==='relock'){await command('relock');await waitEvent('relock-locked');sockets.clear();
@@ -133,7 +173,16 @@ class SiteHandler(http.server.BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         kind, body, cookies = 'text/html', b'<!doctype html><script src="/helpers.js"></script>', []
         if url.path == '/helpers.js':
-            kind, body = 'text/javascript', PAGE_HELPERS.encode()
+            kind, body = 'text/javascript', PAGE_HELPERS.replace('EMBEDDED_HOST', EMBEDDED).encode()
+        elif url.path == '/frame':
+            body = b'''<!doctype html><script>(async()=>{const scheme=location.protocol.slice(0,-1);
+              if(location.search==='?set')await(await fetch('/set?value=sdmark_embedded&scheme='+scheme)).text();
+              const cookies=await(await fetch('/echo',{cache:'no-store'})).json();
+              parent.postMessage(cookies.map(c=>c.split('=')[0]).sort(),'*')})()</script>'''
+        elif url.path == '/worker.js':
+            kind = 'text/javascript'
+            body = (b"(async()=>{for(let i=0;;i++){await(await fetch('/set?value=sdmark_late&scheme='"
+                    b"+location.protocol.slice(0,-1))).text();if(!i)postMessage(1)}})().catch(()=>{});")
         elif url.path == '/echo':
             kind = 'application/json'
             body = json.dumps([c for c in self.headers.get('Cookie', '').split('; ') if '=' in c]).encode()
@@ -241,7 +290,7 @@ def run_phase(out, evidence, name, phase, profile, urls, trusted_key, steps, oth
     argv = ['xvfb-run', '-a', '-s', '-screen 0 1280x720x24', str(out/'alloy_encrypted_context_consumer'),
         '--alloy-no-disk', '--off-screen-rendering-enabled', '--ozone-platform=x11', '--disable-gpu',
         '--ignore-certificate-errors-spki-list='+trusted_key, '--remote-debugging-port='+str(port),
-        '--host-resolver-rules='+', '.join(f'MAP {host} 127.0.0.1' for host in HOSTS[:5])]
+        '--host-resolver-rules='+', '.join(f'MAP {host} 127.0.0.1' for host in (*HOSTS[:5], EMBEDDED))]
     env = dict(os.environ, TMPDIR=str(temp_path(W)), HOME=str(owned['home']), XDG_CACHE_HOME=str(xdg_cache),
         XDG_CONFIG_HOME=str(owned['config']), XDG_DATA_HOME=str(owned['data']),
         XDG_RUNTIME_DIR=str(owned['runtime']), ALLOY_ENCRYPTED_PHASE=phase, ALLOY_ENCRYPTED_PATH=str(profile),
@@ -267,7 +316,7 @@ def run_phase(out, evidence, name, phase, profile, urls, trusted_key, steps, oth
                     time.sleep(.05)
                 driver = subprocess.run(['node', '--input-type=module', '-e', DRIVE, str(port),
                     str(root/'stdio.log'), json.dumps(dict(urls=urls, steps=steps))],
-                    capture_output=True, text=True, timeout=240)
+                    capture_output=True, text=True, timeout=600)
                 (root/'driver.stdout').write_text(driver.stdout)
                 (root/'driver.stderr').write_text(driver.stderr)
                 assert driver.returncode == 0, name+': '+driver.stderr
@@ -310,10 +359,13 @@ def run(out, evidence, profile_hashes):
     try:
         got = phase('create', 'data-create', [['open', ''], ['open', '?other-profile', 'one'],
             ['seed', 'one', 'seeded'], ['read', '', 'live'], ['expires', '', 'expires'],
+            ['embedded', 'set', 'embedded'],
             ['command', 'second-context'], ['open', '?second-context', 'one'], ['read', '?second-context', 'shared'],
             ['read', '?other-profile', 'separate'], ['seed-one', 'other', 'other'], ['read', '', 'after-other'],
             ['command', 'quit', 'quit']], other=other)
         expires = got['expires']
+        boolean(0, 'control: an embedded site has cookies', 'cookies',
+                got['embedded'] == [MARK+'_partitioned_https'], got['embedded'])
         results += compare(0, 'control: same process', same(urls, 'one'), got['live'], (*KINDS, 'session', 'sessionstorage'))
         boolean(0, 'control: same process', 'script cannot see HttpOnly',
                 not any(page['scriptSeesHttpOnly'] for page in got['live'].values()))
@@ -326,15 +378,18 @@ def run(out, evidence, profile_hashes):
             phase(refused, refused, None)
             boolean(4, refused+' profile unchanged', 'files', profile_hashes(profile) == before)
         got = phase('restart', 'data-open', [['open', ''], ['open', '?other-profile', 'one'], ['read', '', 'restarted'],
-            ['expires', '', 'expires'], ['read', '?other-profile', 'other'], ['seed', 'two', 'seeded'], ['relock'],
+            ['expires', '', 'expires'], ['embedded', 'read', 'embedded'], ['read', '?other-profile', 'other'], ['seed', 'two', 'seeded'],
+            ['end-network'], ['read', '', 'new-network-process'], ['relock'],
             ['read', '?relocked', 'relocked'], ['seed', 'three', 'reseeded'], ['command', 'finish', 'locked']], other=other)
         results += compare(1, 'quit, new process, unlock', kept(same(urls, 'one')), got['restarted'])
+        boolean(8, 'embedded cookies stay in memory', 'cookies', got['embedded'] == [], got['embedded'])
         results += compare(1, 'not restored after a restart', none, got['restarted'], ('session', 'sessionstorage'))
         for url in urls:
             lasting = [c for c in expires[url] if c[1] is not None] if 'cookie' in KEPT else []
             results.append(dict(row=1, case='quit, new process, unlock', url=url, kind='cookie expiry and flags',
                                 ok=got['expires'][url] == lasting, expected=lasting, found=got['expires'][url]))
         results += compare(7, 'second profile after a restart', kept({urls[0]:same(urls, 'other')[urls[0]]}), got['other'])
+        results += compare(3, 'network process ended', same(urls, 'two'), got['new-network-process'])
         results += compare(2, 'lock and unlock in one process', kept(same(urls, 'two')), got['relocked'])
         got = phase('kill', 'data-open', [['open', ''], ['read', '', 'locked-exit'], ['seed', 'four', 'seeded'],
             ['commit', 'killed', 'commit']], kill=True)
@@ -343,13 +398,19 @@ def run(out, evidence, profile_hashes):
             ['writer'], ['command', 'delete', 'deleted'], ['command', 'finish', 'locked']])
         results += compare(3, 'killed after an acknowledged commit', kept({urls[0]:'sdmark_killed'}), got['recovered'],
                            ('idb', 'blob'))
-        got = phase('after-delete', 'data-open', [['open', ''], ['read', '', 'left'], ['command', 'finish', 'locked']])
+        got = phase('after-delete', 'data-open', [['open', ''], ['read', '', 'left'], ['seed', 'six', 'seeded'],
+            ['writer', 'all'], ['command', 'delete-all', 'locked']])
         deleted = [url for url in urls if urlsplit(url).hostname == 'alpha.test']
         results += compare(6, 'deleted site stays gone after a restart', {url:None for url in deleted}, got['left'])
         results += compare(6, 'other sites survive the deletion',
                            kept({url:value for url, value in same(urls, 'five').items() if url not in deleted}),
                            got['left'])
-        words = [MARK, *(host for host in HOSTS if host not in ('localhost', '127.0.0.1')), 'epsilon.test']
+        got = phase('after-delete-all', 'data-open', [['open', ''], ['read', '', 'left'], ['seed', 'seven', 'seeded'],
+            ['writer', 'all'], ['command', 'decay', 'locked']])
+        results += compare(6, 'no site comes back after deleting all', none, got['left'])
+        got = phase('after-decay', 'data-open', [['open', ''], ['read', '', 'left'], ['command', 'finish', 'locked']])
+        results += compare(6, 'no site comes back after its decay', none, got['left'])
+        words = [MARK, *(host for host in HOSTS if host not in ('localhost', '127.0.0.1')), 'epsilon.test', EMBEDDED]
         control = evidence/'site-data-scan-control'
         control.mkdir()
         (control/'wide').write_bytes(MARK.encode('utf-16-le'))

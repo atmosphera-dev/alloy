@@ -356,6 +356,60 @@ TEST_F(RecordStoresTest, OpenThatCrossesCloseAllIsRefused) {
   EXPECT_FALSE(closed.IsReady());
   EXPECT_EQ(FileStatus::kDenied, result.Get<0>());
   EXPECT_TRUE(closed.Get());
+  EXPECT_FALSE(HasRecord(a_));
+}
+
+// Another process may still have changes on their way when the lock begins.
+TEST_F(RecordStoresTest, CloseAllWaitsForASourceAndOpensStoresForItsLastChanges) {
+  auto source = stores_->AddSource();
+  ASSERT_TRUE(source);
+  base::test::TestFuture<bool> closed;
+  stores_->CloseAll(kLimit, closed.GetCallback());
+  EXPECT_FALSE(stores_->AddSource());
+  Result refused, admitted;
+  Open(a_, refused);
+  EXPECT_EQ(FileStatus::kDenied, refused.Get<0>());
+  bool asked = false;
+  stores_->Open(a_, url::Origin::Create(a_), StorePurpose::kCookies, RecordStores::Admission::kCreate,
+                base::BindLambdaForTesting([&] { asked = true; }), admitted.GetCallback(), source.get());
+  ASSERT_EQ(FileStatus::kOk, admitted.Get<0>());
+  tasks_.RunUntilIdle();
+  EXPECT_TRUE(asked);
+  source = nullptr;
+  tasks_.RunUntilIdle();
+  EXPECT_FALSE(closed.IsReady());
+  EXPECT_TRUE(NativeStore(std::get<1>(admitted.Take())).Put("last change"));
+  EXPECT_TRUE(closed.Get());
+  Reopen();
+  EXPECT_EQ(std::vector<std::string>{"last change"}, NativeStore(OpenNow(a_)).Values());
+}
+
+TEST_F(RecordStoresTest, ASourceOpensNothingAfterTheLimit) {
+  auto source = stores_->AddSource();
+  base::test::TestFuture<bool> closed;
+  stores_->CloseAll(kLimit, closed.GetCallback());
+  tasks_.FastForwardBy(kLimit);
+  EXPECT_FALSE(closed.Get());
+  Result late;
+  stores_->Open(a_, url::Origin::Create(a_), StorePurpose::kCookies, RecordStores::Admission::kCreate,
+                base::DoNothing(), late.GetCallback(), source.get());
+  EXPECT_EQ(FileStatus::kDenied, late.Get<0>());
+}
+
+TEST_F(RecordStoresTest, FilesAreFoundWithoutOpeningAStore) {
+  EXPECT_TRUE(NativeStore(OpenNow(a_)).Put("alpha"));
+  std::ignore = OpenNow(b_);
+  const auto lease = OpenNow(a_);
+  const auto has = [&](const GURL& url) {
+    return stores_->HasFile(url, url::Origin::Create(url), StorePurpose::kCookies, "store");
+  };
+  EXPECT_EQ(FileStatus::kOk, has(a_));
+  EXPECT_EQ(FileStatus::kNotFound, has(b_));
+  EXPECT_EQ(FileStatus::kNotFound, has(GURL("https://gamma.test/")));
+  EXPECT_FALSE(HasRecord(GURL("https://gamma.test/")));
+  std::vector<std::string> domains;
+  EXPECT_EQ(FileStatus::kOk, stores_->DomainsWithFile(StorePurpose::kCookies, "store", &domains));
+  EXPECT_EQ(std::vector<std::string>{"alpha.test"}, domains);
 }
 
 TEST_F(RecordStoresTest, LastProfileReferenceOutlivesOpenStoresOnly) {

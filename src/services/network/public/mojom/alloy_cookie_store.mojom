@@ -1,0 +1,27 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+module network.mojom;
+
+import "services/network/public/mojom/cookie_manager.mojom";
+
+// The network process side of cookies that are kept in encrypted site records.
+// The browser process implements it. Keys and files never cross this pipe, and
+// the browser decides by itself which cookies it keeps.
+//
+// Load() and LoadForKey() together answer with each cookie once. A load that
+// fails is never answered: the profile closes and takes this pipe with it.
+interface AlloyCookieStore {
+  // Every cookie that no earlier answer contained.
+  Load() => (array<CanonicalCookie> cookies);
+  // The cookies of one registrable domain, or of a host without one. Goes ahead
+  // of a running Load().
+  LoadForKey(string key) => (array<CanonicalCookie> cookies);
+
+  Add(CanonicalCookie cookie);
+  UpdateAccessTime(CanonicalCookie cookie);
+  Delete(CanonicalCookie cookie);
+
+  // Answers once the browser has seen every earlier message and has saved the
+  // changes that it keeps.
+  Flush() => ();
+};

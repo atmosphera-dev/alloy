@@ -1644,6 +1644,31 @@
       "stage": "after-prune"
     },
     {
+      "patch": "chromium/0261-record-cookies.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0270-record-buckets.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0271-record-indexeddb.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0280-no-view-source-file.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0281-no-on-device-model-service.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
       "patch": "chromium/0290-guest-input-during-paint-holding.patch",
       "root": ".",
       "stage": "after-prune"

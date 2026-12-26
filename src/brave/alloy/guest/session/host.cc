@@ -1388,6 +1388,9 @@ class HostApp final : public CefApp, public CefBrowserProcessHandler {
     // its document and geometry, so an old one is retired already, and a new one
     // must not be lost.
     command->AppendSwitch("allow-pre-commit-input");
+    // The app decides what its views load. Chromium's own reload of an error
+    // page drops an app navigation that comes just before it.
+    command->AppendSwitch("disable-auto-reload");
     // Brave disables this native web API by default. The dedicated guest has
     // app-owned external-file adapters; ordinary in-process apps stay unchanged.
     auto features = command->GetSwitchValue("enable-features").ToString();

@@ -229,31 +229,49 @@ bool EncryptedFileContents::KeysClearedForTesting() const {
   return zero(file_key_) && zero(map_key_);
 }
 
-FileStatus EncryptedFileContents::Reachable(std::set<ObjectId>* objects) {
+FileStatus EncryptedFileContents::Reachable(std::set<ObjectId>* objects,
+                                             const std::atomic<bool>* stop) {
   auto status = Admission(StorageAccess::kReadRecordFiles);
   if (status != FileStatus::kOk) {
     return status;
   }
+  const auto stopped = [stop] { return stop && *stop; };
+  if (stopped()) {
+    return FileStatus::kCancelled;
+  }
   EncryptedTree tree(directory_, ObjectType::kChunkMap, map_key_, binding_);
   std::set<ObjectId> live;
-  status = tree.Reachable(root_.chunks, &live);
-  if (status == FileStatus::kOk) {
-    status = tree.Visit(root_.chunks,
-        [&](const ObjectId& key, base::span<const uint8_t> value) {
-          uint64_t index;
-          ObjectRef ref;
-          if (!ChunkIndex(key, &index) || index >= ChunkCount(root_.length) ||
-              DecodeRef(value, &ref) != FileStatus::kOk ||
-              !live.insert(ref.id).second) {
-            return FileStatus::kIntegrity;
-          }
-          return FileStatus::kOk;
-        });
-  }
+  status = tree.Visit(root_.chunks,
+      [&](const ObjectId& key, base::span<const uint8_t> value) {
+        if (stopped()) {
+          return FileStatus::kCancelled;
+        }
+        uint64_t index;
+        ObjectRef ref;
+        if (!ChunkIndex(key, &index) || index >= ChunkCount(root_.length) ||
+            DecodeRef(value, &ref) != FileStatus::kOk ||
+            !live.insert(ref.id).second) {
+          return FileStatus::kIntegrity;
+        }
+        return FileStatus::kOk;
+      }, &live);
   if (status == FileStatus::kOk) {
     objects->insert(live.begin(), live.end());
   }
   return Remember(status);
+}
+
+FileStatus EncryptedFileContents::Reachable(
+    ObjectDirectory& directory,
+    const SecretKey& record_key,
+    RecordCapability capability,
+    StorePurpose purpose,
+    const FileContentsRoot& root,
+    std::set<ObjectId>* objects,
+    const std::atomic<bool>* stop) {
+  EncryptedFileContents file(directory, record_key, std::move(capability),
+                             purpose, root);
+  return file.Reachable(objects, stop);
 }
 
 FileStatus EncryptedFileContents::ValidateMap() {
@@ -269,7 +287,12 @@ FileStatus EncryptedFileContents::ValidateMap() {
                     });
 }
 
-FileStatus EncryptedFileContents::ReadChunk(uint64_t index, ObjectPage* page) {
+FileStatus EncryptedFileContents::ReadChunk(uint64_t index,
+                                             ObjectPage* page,
+                                             ObjectRef* extent) {
+  if (extent) {
+    *extent = ObjectRef{};
+  }
   EncryptedTree tree(directory_, ObjectType::kChunkMap, map_key_, binding_);
   std::vector<uint8_t> value;
   auto status = tree.Get(root_.chunks, ChunkKey(index), &value);
@@ -285,14 +308,15 @@ FileStatus EncryptedFileContents::ReadChunk(uint64_t index, ObjectPage* page) {
   if (status != FileStatus::kOk || index >= ChunkCount(root_.length)) {
     return Remember(FileStatus::kIntegrity);
   }
+  if (extent) {
+    *extent = ref;
+  }
   status = directory_.Read(ObjectType::kData, file_key_, binding_, index, ref,
                             page);
   if (status == FileStatus::kOk && root_.length % kRecordChunkSize != 0 &&
       index == root_.length / kRecordChunkSize &&
-      !std::ranges::all_of(
-          base::span(*page).subspan(
-              static_cast<size_t>(root_.length % kRecordChunkSize)),
-          [](uint8_t byte) { return byte == 0; })) {
+      !IsZero(base::span(*page).subspan(
+          static_cast<size_t>(root_.length % kRecordChunkSize)))) {
     status = FileStatus::kIntegrity;
   }
   return Remember(status);
@@ -300,16 +324,21 @@ FileStatus EncryptedFileContents::ReadChunk(uint64_t index, ObjectPage* page) {
 
 FileStatus EncryptedFileContents::SealChunk(uint64_t index,
                                              const ObjectPage& page,
-                                             ObjectRef* chunks) {
+                                             const ObjectRef& previous,
+                                             ObjectRef* chunks,
+                                             ObjectUpdate* update) {
   ObjectRef extent;
   auto status = directory_.Seal(ObjectType::kData, file_key_, binding_, index,
                                  page, &extent);
   if (status != FileStatus::kOk) {
     return status;
   }
+  update->Created(extent);
+  update->Replaced(previous);
   EncryptedTree tree(directory_, ObjectType::kChunkMap, map_key_, binding_);
   ObjectRef updated;
-  status = tree.Put(*chunks, ChunkKey(index), EncodeRef(extent), &updated);
+  status = tree.Put(*chunks, ChunkKey(index), EncodeRef(extent), &updated,
+                    update);
   if (status == FileStatus::kOk) {
     *chunks = updated;
   }
@@ -357,7 +386,8 @@ FileStatus EncryptedFileContents::Read(uint64_t offset,
 }
 
 FileStatus EncryptedFileContents::Write(uint64_t offset,
-                                         base::span<const uint8_t> bytes) {
+                                         base::span<const uint8_t> bytes,
+                                         ObjectUpdate* outer) {
   auto status = Admission(StorageAccess::kWriteRecordFiles);
   if (status != FileStatus::kOk) {
     return status;
@@ -370,21 +400,24 @@ FileStatus EncryptedFileContents::Write(uint64_t offset,
     return FileStatus::kOk;
   }
   auto chunks = root_.chunks;
+  ObjectUpdate update(directory_);
   size_t done = 0;
   while (done < bytes.size()) {
     CleansedPage page;
+    ObjectRef previous;
     const auto position = offset + done;
     const size_t begin = position % kRecordChunkSize;
     const auto count = std::min(bytes.size() - done, kRecordChunkSize - begin);
     // Verify even a full overwrite of a mapped old chunk. Otherwise a write
     // could silently repair corruption and hide lost user data from its owner.
-    status = ReadChunk(position / kRecordChunkSize, &page.bytes);
+    status = ReadChunk(position / kRecordChunkSize, &page.bytes, &previous);
     if (status != FileStatus::kOk) {
       return status;
     }
     base::span(page.bytes).subspan(begin, count).copy_from(
         bytes.subspan(done, count));
-    status = SealChunk(position / kRecordChunkSize, page.bytes, &chunks);
+    status = SealChunk(position / kRecordChunkSize, page.bytes, previous,
+                       &chunks, &update);
     if (status != FileStatus::kOk) {
       return status;
     }
@@ -395,6 +428,11 @@ FileStatus EncryptedFileContents::Write(uint64_t offset,
     root_.chunks = chunks;
     root_.length = std::max(root_.length, offset + bytes.size());
     ++root_.revision;
+    if (outer) {
+      update.AcceptInto(*outer);
+    } else {
+      update.Accept();
+    }
   }
   return status;
 }
@@ -411,9 +449,10 @@ FileStatus EncryptedFileContents::SetLength(uint64_t length) {
     return FileStatus::kOk;
   }
   auto chunks = root_.chunks;
+  ObjectUpdate update(directory_);
   if (length < root_.length) {
     EncryptedTree tree(directory_, ObjectType::kChunkMap, map_key_, binding_);
-    std::vector<ObjectId> removed;
+    std::vector<std::pair<ObjectId, ObjectRef>> removed;
     status = tree.Visit(chunks, [&](const ObjectId& key,
                                      base::span<const uint8_t> value) {
       uint64_t index;
@@ -423,31 +462,34 @@ FileStatus EncryptedFileContents::SetLength(uint64_t length) {
         return FileStatus::kIntegrity;
       }
       if (index >= ChunkCount(length)) {
-        removed.push_back(key);
+        removed.emplace_back(key, ref);
       }
       return FileStatus::kOk;
     });
     if (status != FileStatus::kOk) {
       return Remember(status);
     }
-    for (const auto& key : removed) {
+    for (const auto& [key, extent] : removed) {
       ObjectRef updated;
-      status = tree.Erase(chunks, key, &updated);
+      status = tree.Erase(chunks, key, &updated, &update);
       if (status != FileStatus::kOk) {
         return Remember(status);
       }
+      update.Replaced(extent);
       chunks = updated;
     }
     if (length % kRecordChunkSize != 0) {
       CleansedPage tail;
-      status = ReadChunk(length / kRecordChunkSize, &tail.bytes);
+      ObjectRef previous;
+      status = ReadChunk(length / kRecordChunkSize, &tail.bytes, &previous);
       if (status != FileStatus::kOk) {
         return status;
       }
       std::ranges::fill(base::span(tail.bytes).subspan(
                             static_cast<size_t>(length % kRecordChunkSize)),
                         0);
-      status = SealChunk(length / kRecordChunkSize, tail.bytes, &chunks);
+      status = SealChunk(length / kRecordChunkSize, tail.bytes, previous,
+                         &chunks, &update);
       if (status != FileStatus::kOk) {
         return status;
       }
@@ -458,6 +500,7 @@ FileStatus EncryptedFileContents::SetLength(uint64_t length) {
     root_.chunks = chunks;
     root_.length = length;
     ++root_.revision;
+    update.Accept();
   }
   return status;
 }

@@ -108,10 +108,8 @@ FileStatus EncryptedTree::Load(const ObjectRef& ref,
   const size_t length = (static_cast<size_t>(bytes[164]) << 8) | bytes[165];
   if (bytes[0] != 1 || bytes[1] > 1 || length > kMaxValueSize ||
       !ValidRef(node->left) || !ValidRef(node->right) ||
-      !std::ranges::all_of(bytes.subspan(166u, kValueOffset - 166),
-                           [](uint8_t b) { return b == 0; }) ||
-      !std::ranges::all_of(bytes.subspan(kValueOffset + length),
-                           [](uint8_t b) { return b == 0; }) ||
+      !IsZero(bytes.subspan(166u, kValueOffset - 166)) ||
+      !IsZero(bytes.subspan(kValueOffset + length)) ||
       (node->leaf && (node->bit != 256 || !node->left.empty() ||
                        !node->right.empty())) ||
       (!node->leaf && (node->bit >= 256 || length != 0 ||
@@ -127,7 +125,9 @@ FileStatus EncryptedTree::Load(const ObjectRef& ref,
   return status;
 }
 
-FileStatus EncryptedTree::Store(const Node& node, ObjectRef* result) {
+FileStatus EncryptedTree::Store(const Node& node,
+                                ObjectRef* result,
+                                ObjectUpdate* update) {
   ObjectPage page{};
   auto bytes = base::span(page);
   bytes[0] = 1;
@@ -141,6 +141,9 @@ FileStatus EncryptedTree::Store(const Node& node, ObjectRef* result) {
   bytes[165] = node.value.size() & 255;
   bytes.subspan(kValueOffset, node.value.size()).copy_from(node.value);
   const auto status = directory_.Seal(type_, key_, binding_, 0, page, result);
+  if (status == FileStatus::kOk && update) {
+    update->Created(*result);
+  }
   Cleanse(page);
   return status;
 }
@@ -178,18 +181,20 @@ FileStatus EncryptedTree::Get(const ObjectRef& root,
 FileStatus EncryptedTree::Put(const ObjectRef& root,
                                const ObjectId& key,
                                base::span<const uint8_t> value,
-                               ObjectRef* result) {
+                               ObjectRef* result,
+                               ObjectUpdate* update) {
   if (value.size() > kMaxValueSize) {
     return FileStatus::kInvalid;
   }
-  return PutAt(root, Bound(), key, value, result);
+  return PutAt(root, Bound(), key, value, result, update);
 }
 
 FileStatus EncryptedTree::PutAt(const ObjectRef& ref,
                                  const Bound& bound,
                                  const ObjectId& key,
                                  base::span<const uint8_t> value,
-                                 ObjectRef* result) {
+                                 ObjectRef* result,
+                                 ObjectUpdate* update) {
   if (!ValidRef(ref)) {
     return FileStatus::kIntegrity;
   }
@@ -197,7 +202,7 @@ FileStatus EncryptedTree::PutAt(const ObjectRef& ref,
   if (ref.empty()) {
     node.key = key;
     node.value.assign(value.begin(), value.end());
-    return Store(node, result);
+    return Store(node, result, update);
   }
   auto status = Load(ref, bound, &node);
   if (status != FileStatus::kOk) {
@@ -209,7 +214,7 @@ FileStatus EncryptedTree::PutAt(const ObjectRef& ref,
     leaf.key = key;
     leaf.value.assign(value.begin(), value.end());
     ObjectRef added;
-    status = Store(leaf, &added);
+    status = Store(leaf, &added, update);
     if (status != FileStatus::kOk) {
       return status;
     }
@@ -219,7 +224,7 @@ FileStatus EncryptedTree::PutAt(const ObjectRef& ref,
     branch.key = key;
     branch.left = Bit(key, common) ? ref : added;
     branch.right = Bit(key, common) ? added : ref;
-    return Store(branch, result);
+    return Store(branch, result, update);
   }
   if (node.leaf) {
     Cleanse(node.value);
@@ -228,25 +233,31 @@ FileStatus EncryptedTree::PutAt(const ObjectRef& ref,
     const bool right = Bit(key, node.bit);
     auto& child = right ? node.right : node.left;
     ObjectRef updated;
-    status = PutAt(child, {node.key, node.bit, right}, key, value, &updated);
+    status = PutAt(child, {node.key, node.bit, right}, key, value, &updated,
+                   update);
     if (status != FileStatus::kOk) {
       return status;
     }
     child = updated;
   }
-  return Store(node, result);
+  if (update) {
+    update->Replaced(ref);
+  }
+  return Store(node, result, update);
 }
 
 FileStatus EncryptedTree::Erase(const ObjectRef& root,
                                  const ObjectId& key,
-                                 ObjectRef* result) {
-  return EraseAt(root, Bound(), key, result);
+                                 ObjectRef* result,
+                                 ObjectUpdate* update) {
+  return EraseAt(root, Bound(), key, result, update);
 }
 
 FileStatus EncryptedTree::EraseAt(const ObjectRef& ref,
                                    const Bound& bound,
                                    const ObjectId& key,
-                                   ObjectRef* result) {
+                                   ObjectRef* result,
+                                   ObjectUpdate* update) {
   if (!ValidRef(ref)) {
     return FileStatus::kIntegrity;
   }
@@ -262,22 +273,29 @@ FileStatus EncryptedTree::EraseAt(const ObjectRef& ref,
     return FileStatus::kNotFound;
   }
   if (node.leaf) {
+    if (update) {
+      update->Replaced(ref);
+    }
     *result = ObjectRef{};
     return FileStatus::kOk;
   }
   const bool right = Bit(key, node.bit);
   auto& child = right ? node.right : node.left;
   ObjectRef updated;
-  status = EraseAt(child, {node.key, node.bit, right}, key, &updated);
+  status = EraseAt(child, {node.key, node.bit, right}, key, &updated,
+                   update);
   if (status != FileStatus::kOk) {
     return status;
+  }
+  if (update) {
+    update->Replaced(ref);
   }
   if (updated.empty()) {
     *result = right ? node.left : node.right;
     return FileStatus::kOk;
   }
   child = updated;
-  return Store(node, result);
+  return Store(node, result, update);
 }
 
 FileStatus EncryptedTree::Walk(const ObjectRef& ref,
@@ -308,9 +326,10 @@ FileStatus EncryptedTree::Walk(const ObjectRef& ref,
 }
 
 FileStatus EncryptedTree::Visit(const ObjectRef& root,
-                                 const Visitor& visitor) const {
+                                 const Visitor& visitor,
+                                 std::set<ObjectId>* objects) const {
   std::set<ObjectId> seen;
-  return Walk(root, Bound(), &seen, visitor);
+  return Walk(root, Bound(), objects ? objects : &seen, visitor);
 }
 
 FileStatus EncryptedTree::Reachable(const ObjectRef& root,

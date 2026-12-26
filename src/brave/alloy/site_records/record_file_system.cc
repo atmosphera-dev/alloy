@@ -3,6 +3,7 @@
 #include "brave/alloy/site_records/record_file_system.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <map>
 #include <mutex>
@@ -10,6 +11,7 @@
 #include <tuple>
 #include <utility>
 
+#include "brave/alloy/site_records/commit_barrier.h"
 #include "brave/alloy/site_records/encrypted_tree.h"
 #include "url/gurl.h"
 
@@ -258,6 +260,8 @@ struct RecordFileState {
   ~RecordFileState() { Cleanse(pending_append); }
   bool linked = true;
   bool dirty = false;
+  // Changes elsewhere that this file can undo. See RecordFile::HoldRoom().
+  std::atomic<uint64_t> held_bytes{0};
   size_t handles = 0;
   std::map<const RecordFile*, RecordFileLock> locks;
 };
@@ -275,13 +279,18 @@ struct RecordFileSystem::Impl {
     std::unique_ptr<ObjectDirectory> objects;
     ObjectRef names;
     bool dirty = false;
-    bool gc_needed = false;
+    // Objects may be on disk that no list knows: after a crash, or because a
+    // removed file's map could not be read. Cleared by a full walk.
+    bool leftovers = false;
     std::map<ObjectId, std::shared_ptr<RecordFileState>> files;
 
     ~Record() { Wipe(); }
     void Wipe() {
       if (issuer) {
         issuer->Revoke();
+      }
+      if (objects) {
+        objects->DropStaged();
       }
       key.Clear();
       namespace_key.Clear();
@@ -300,7 +309,10 @@ struct RecordFileSystem::Impl {
   };
 
   explicit Impl(SecretKey key) : profile_key(std::move(key)) {}
-  mutable std::mutex mutex;
+  // The commit barrier. Every read, change and publication happens behind it.
+  mutable CommitBarrier mutex;
+  // The last publication of this process contains what these holders did.
+  std::optional<uint64_t> published_through;
   bool open = true;
   FileStatus failure = FileStatus::kOk;
   SecretKey profile_key;
@@ -319,7 +331,12 @@ struct RecordFileSystem::Impl {
   std::set<ObjectId> deleting;
   std::map<base::UnguessableToken, ObjectId> pending_deletions;
   base::UnguessableToken site_deletion_fence;
+  // Set before Lock() waits for the mutex, so a running cleanup gives way.
+  std::atomic<bool> locking{false};
+  std::function<void()> leftover_observer;
   FileFault fault;
+  std::optional<size_t> staging_limit;
+  std::function<DiskSpace()> free_space;
 
   FileStatus Admission() const {
     return !open ? FileStatus::kDenied : failure;
@@ -328,6 +345,9 @@ struct RecordFileSystem::Impl {
   void WipeKeys() {
     for (auto& [id, record] : records) {
       record->Wipe();
+    }
+    if (catalogue_objects) {
+      catalogue_objects->DropStaged();
     }
     profile_key.Clear();
     lookup_key.Clear();
@@ -483,7 +503,7 @@ struct RecordFileSystem::Impl {
   }
 
   FileStatus PutEntry(Record& record, const NamespaceEntry& entry,
-                       ObjectRef* names) {
+                       ObjectRef* names, ObjectUpdate* update) {
     Encoder value;
     value.U32(1);
     value.U32(entry.purpose);
@@ -495,7 +515,7 @@ struct RecordFileSystem::Impl {
     ObjectRef updated;
     const auto status = Names(record).Put(*names,
         NameKey(record, entry.purpose, entry.parent, entry.name), value.bytes,
-        &updated);
+        &updated, update);
     if (status == FileStatus::kOk) {
       *names = updated;
     }
@@ -534,7 +554,8 @@ struct RecordFileSystem::Impl {
 
   using EntryVisitor = std::function<FileStatus(const ObjectId&,
                                                 const NamespaceEntry&)>;
-  FileStatus VisitEntries(Record& record, const EntryVisitor& visitor) {
+  FileStatus VisitEntries(Record& record, const EntryVisitor& visitor,
+                          std::set<ObjectId>* objects = nullptr) {
     return Names(record).Visit(record.names,
         [&](const ObjectId& key, base::span<const uint8_t> value) {
           NamespaceEntry entry;
@@ -545,7 +566,7 @@ struct RecordFileSystem::Impl {
             return FileStatus::kIntegrity;
           }
           return visitor(key, entry);
-        });
+        }, objects);
   }
 
   RecordFileInfo Info(Record& record, const NamespaceEntry& entry) {
@@ -558,7 +579,7 @@ struct RecordFileSystem::Impl {
     return info;
   }
 
-  FileStatus PutRecord(Record& record, ObjectRef* into) {
+  FileStatus PutRecord(Record& record, ObjectRef* into, ObjectUpdate* update) {
     Encoder value;
     value.U32(record.profile_private ? 2 : 3);
     value.Token(record.info.id);
@@ -571,7 +592,7 @@ struct RecordFileSystem::Impl {
     if (!record.profile_private) value.U64(record.info.last_visit_us);
     ObjectRef updated;
     const auto status = CatalogueTree().Put(*into, record.info.directory,
-                                             value.bytes, &updated);
+                                             value.bytes, &updated, update);
     if (status == FileStatus::kOk) {
       *into = updated;
     }
@@ -629,20 +650,23 @@ struct RecordFileSystem::Impl {
       return FileStatus::kOk;
     });
     if (status == FileStatus::kOk) {
+      record->leftovers = true;
       records.emplace(record->info.id, std::move(record));
     }
     return status;
   }
 
-  FileStatus PruneRecord(Record& record) {
+  // The full walk: authenticates every map and removes what nothing names.
+  // Staged, replaced and detached objects are all accounted for, so it may run
+  // between any two operations, but it costs the whole record.
+  FileStatus CollectRecord(Record& record) {
     std::set<ObjectId> live;
-    auto status = Names(record).Reachable(record.names, &live);
-    if (status != FileStatus::kOk) {
-      return status;
-    }
     std::set<ObjectId> files;
-    status = VisitEntries(record,
+    auto status = VisitEntries(record,
         [&](const ObjectId&, const NamespaceEntry& entry) {
+          if (locking) {
+            return FileStatus::kCancelled;
+          }
           if (entry.directory) {
             return FileStatus::kOk;
           }
@@ -651,34 +675,140 @@ struct RecordFileSystem::Impl {
           }
           const auto active = record.files.find(entry.root.file_id);
           if (active != record.files.end()) {
-            return active->second->contents->Reachable(&live);
+            return active->second->contents->Reachable(&live, &locking);
           }
-          std::unique_ptr<EncryptedFileContents> contents;
-          const auto purpose = PurposeForTag(entry.purpose);
-          auto result = EncryptedFileContents::Open(*record.objects, record.key,
-              record.issuer->Issue(purpose), purpose, entry.root, &contents);
-          return result == FileStatus::kOk ? contents->Reachable(&live) : result;
-        });
+          return FileObjects(record, entry, &live, &locking);
+        }, &live);
     if (status != FileStatus::kOk) {
       return status;
+    }
+    if (fault) {
+      status = fault(PublishFence::kRecordWalked, record.objects->path());
+      if (status != FileStatus::kOk) {
+        return status;
+      }
     }
     // An unlinked/overwritten file may still have native handles. Its objects
     // remain live until those handles close, but it has no namespace entry and
     // can never be reopened or resurrect its detached name.
     for (auto& [id, file] : record.files) {
       if (!files.contains(id)) {
-        status = file->contents->Reachable(&live);
+        status = file->contents->Reachable(&live, &locking);
         if (status != FileStatus::kOk) {
           return status;
         }
       }
     }
-    return record.objects->Prune(live);
+    status = record.objects->Prune(live, &locking);
+    record.leftovers = status != FileStatus::kOk;
+    return status;
+  }
+
+  FileStatus FileObjects(Record& record, const NamespaceEntry& entry,
+                         std::set<ObjectId>* objects,
+                         const std::atomic<bool>* stop = nullptr) {
+    const auto purpose = PurposeForTag(entry.purpose);
+    return EncryptedFileContents::Reachable(*record.objects, record.key,
+        record.issuer->Issue(purpose), purpose, entry.root, objects,
+        stop);
+  }
+
+  void ReportLeftovers(Record& record) {
+    record.leftovers = true;
+    if (leftover_observer) {
+      leftover_observer();
+    }
+  }
+
+  // Nothing names this content any more. Costs its own size only.
+  void RetireContents(Record& record, FileStatus status,
+                      const std::set<ObjectId>& objects) {
+    if (status != FileStatus::kOk) {
+      // Removing a file never depended on reading it. Let the walk find what
+      // this map can no longer list.
+      ReportLeftovers(record);
+      return;
+    }
+    for (const auto& id : objects) {
+      record.objects->Retire(id);
+    }
+  }
+
+  // Makes |names| the live namespace of the record. Its objects are written
+  // first: if the disk refuses them, the operation fails, nothing has changed
+  // and the profile stays usable. Later failures belong to the publication.
+  FileStatus AcceptNames(Record& record, const ObjectRef& names,
+                         ObjectUpdate* update) {
+    const auto status = record.objects->WriteStaged();
+    if (status != FileStatus::kOk) {
+      return status;
+    }
+    record.names = names;
+    update->Accept();
+    record.dirty = true;
+    return FileStatus::kOk;
+  }
+
+  // The file lost its name. Open handles keep its content until they close.
+  void Detach(Record& record, const NamespaceEntry& entry) {
+    const auto active = record.files.find(entry.root.file_id);
+    if (active != record.files.end() && active->second->handles) {
+      active->second->linked = false;
+      active->second->dirty = false;
+      return;
+    }
+    if (entry.directory) {
+      return;
+    }
+    std::set<ObjectId> objects;
+    if (active != record.files.end()) {
+      const auto status = active->second->contents->Reachable(&objects);
+      RetireContents(record, status, objects);
+      active->second->contents->Revoke();
+      record.files.erase(active);
+    } else {
+      const auto status = FileObjects(record, entry, &objects);
+      RetireContents(record, status, objects);
+    }
+  }
+
+  // Everything accepted that the disk still has to take, except what |writer|
+  // buffers: its next write counts that itself.
+  uint64_t PromisedBytes(const RecordFileState* writer) const {
+    uint64_t bytes = catalogue_objects->staged_bytes();
+    for (const auto& [id, record] : records) {
+      bytes += record->objects->staged_bytes();
+      for (const auto& [file_id, file] : record->files) {
+        if (file->dirty) {
+          bytes += SealedEntryBound();
+        }
+        if (file.get() != writer && !file->pending_append.empty()) {
+          bytes += SealedContentBound(file->pending_append.size());
+        }
+        if (const uint64_t held = file->held_bytes) {
+          bytes += SealedContentBound(held);
+        }
+      }
+    }
+    return bytes;
+  }
+
+  // Asked before a store adds data, so that a full disk is an answer to the
+  // store and not a failed publication, which has to close the profile. The
+  // settings owner is not asked: it lives on the reserve, like deletion.
+  FileStatus CheckRoom(const Record& record, StorePurpose purpose,
+                       uint64_t bytes,
+                       const RecordFileState* writer = nullptr) const {
+    if (record.profile_private || purpose == StorePurpose::kSiteSettings) {
+      return FileStatus::kOk;
+    }
+    return HasRoomToWrite(free_space ? free_space() : root->FreeSpace(),
+                          PromisedBytes(writer), bytes)
+               ? FileStatus::kOk : FileStatus::kNoSpace;
   }
 
   FileStatus FlushAppend(Record& record, RecordFileState& file) {
     if (file.pending_append.empty()) return FileStatus::kOk;
-    record.gc_needed = true;
     const auto status = file.contents->Write(file.contents->root().length,
                                                file.pending_append);
     if (status == FileStatus::kOk) {
@@ -689,11 +819,34 @@ struct RecordFileSystem::Impl {
     return status;
   }
 
-  FileStatus Commit() {
+  // Lock ends every handle, so files without a name end here too.
+  void EndDetachedFiles() {
+    for (auto& [id, record] : records) {
+      for (auto it = record->files.begin(); it != record->files.end();) {
+        auto& file = *it->second;
+        if (file.linked) {
+          ++it;
+          continue;
+        }
+        std::set<ObjectId> objects;
+        const auto status = file.contents->Reachable(&objects);
+        RetireContents(*record, status, objects);
+        Cleanse(file.pending_append);
+        file.pending_append.clear();
+        file.contents->Revoke();
+        it = record->files.erase(it);
+      }
+    }
+  }
+
+  FileStatus Commit(bool retiring_key = false) {
     const auto admitted = Admission();
     if (admitted != FileStatus::kOk) return admitted;
-    const auto status = CommitRoots();
+    auto status = CommitRoots(retiring_key);
     if (status != FileStatus::kOk) {
+      // Another program can use up the reserve. kNoSpace promises an open
+      // profile, so a publication that failed for it reports an I/O error.
+      if (status == FileStatus::kNoSpace) status = FileStatus::kIo;
       // Native callers may already have staged namespace/file roots. Never
       // let a later Close/Sync publish an operation whose publication failed.
       // Keep the real error (including pre-rename I/O), but revoke all access
@@ -704,7 +857,20 @@ struct RecordFileSystem::Impl {
     return status;
   }
 
-  FileStatus CommitRoots() {
+  // For a caller that only wants its own changes durable. |before| is how many
+  // holders had left the barrier when it asked, so its changes are among theirs.
+  // If a publication covered those while the caller waited, another one would add
+  // nothing for it. A failed publication has set |failure|, for every waiter.
+  FileStatus CommitSince(uint64_t before) {
+    const auto admitted = Admission();
+    if (admitted != FileStatus::kOk) return admitted;
+    if (published_through && *published_through >= before) {
+      return FileStatus::kOk;
+    }
+    return Commit();
+  }
+
+  FileStatus CommitRoots(bool retiring_key) {
     auto status = Admission();
     if (status != FileStatus::kOk) {
       return status;
@@ -713,14 +879,19 @@ struct RecordFileSystem::Impl {
       return FileStatus::kInvalid;
     }
     auto next_catalogue = catalogue;
+    ObjectUpdate catalogue_update(*catalogue_objects);
+    // One step at a time for all changed records: their objects, then their
+    // directories, then the catalogue that names them, then the root.
+    std::vector<ObjectDirectory*> changed;
     for (auto& [id, record] : records) {
       auto names = record->names;
+      ObjectUpdate names_update(*record->objects);
       for (auto& [file_id, file] : record->files) {
         status = FlushAppend(*record, *file);
         if (status != FileStatus::kOk) return status;
         if (file->dirty && file->linked) {
           file->entry.root = file->contents->root();
-          status = PutEntry(*record, file->entry, &names);
+          status = PutEntry(*record, file->entry, &names, &names_update);
           if (status != FileStatus::kOk) {
             return status;
           }
@@ -728,12 +899,18 @@ struct RecordFileSystem::Impl {
         }
       }
       record->names = names;
+      names_update.Accept();
       if (record->dirty) {
-        status = record->objects->Sync();
-        if (status != FileStatus::kOk) {
-          return status;
-        }
-        status = PutRecord(*record, &next_catalogue);
+        changed.push_back(record->objects.get());
+      }
+    }
+    status = ObjectDirectory::SyncAll(changed);
+    if (status != FileStatus::kOk) {
+      return status;
+    }
+    for (auto& [id, record] : records) {
+      if (record->dirty) {
+        status = PutRecord(*record, &next_catalogue, &catalogue_update);
         if (status != FileStatus::kOk) {
           return status;
         }
@@ -756,31 +933,37 @@ struct RecordFileSystem::Impl {
       return status;
     }
     catalogue = next_catalogue;
+    catalogue_update.Accept();
     ++revision;
-    std::set<ObjectId> live;
-    status = CatalogueTree().Reachable(catalogue, &live);
-    if (status == FileStatus::kOk) {
-      status = catalogue_objects->Prune(live);
+    status = catalogue_objects->UnlinkObsolete();
+    if (status == FileStatus::kOk && retiring_key) {
+      // A deletion is acknowledged for what the directory really holds, not
+      // for what the bookkeeping says was in it.
+      std::set<ObjectId> live;
+      status = CatalogueTree().Reachable(catalogue, &live);
+      if (status == FileStatus::kOk) {
+        status = catalogue_objects->Prune(live);
+      }
     }
     if (status != FileStatus::kOk) {
       // Publication succeeded but key-envelope retirement did not. Reopen
       // must complete authenticated cleanup before admitting records again.
       return FileStatus::kCommitUncertain;
     }
+    std::vector<ObjectDirectory*> all;
     for (auto& [id, record] : records) {
-      if (record->dirty || record->gc_needed) {
-        status = PruneRecord(*record);
-        if (status != FileStatus::kOk) {
-          return status == FileStatus::kIntegrity ? status
-                                                  : FileStatus::kCommitUncertain;
-        }
-      }
+      all.push_back(record->objects.get());
+    }
+    if (ObjectDirectory::UnlinkAllObsolete(all) != FileStatus::kOk) {
+      return FileStatus::kCommitUncertain;
+    }
+    for (auto& [id, record] : records) {
       record->dirty = false;
-      record->gc_needed = false;
       for (auto& [file_id, file] : record->files) {
         file->dirty = false;
       }
     }
+    published_through = mutex.completed();
     return FileStatus::kOk;
   }
 
@@ -791,8 +974,11 @@ struct RecordFileSystem::Impl {
   FileStatus StageSettings(base::span<const SettingsReplacement> replacements,
                            base::UnguessableToken deleting_record = {}) {
     struct Update {
+      explicit Update(Record& record)
+          : names(record.names), objects(*record.objects) {}
       ObjectRef names;
-      std::vector<ObjectId> detached;
+      ObjectUpdate objects;
+      std::vector<NamespaceEntry> detached;
     };
     std::map<Record*, Update> updates;
     std::set<std::tuple<base::UnguessableToken, uint32_t, ObjectId, std::string>> selected;
@@ -814,9 +1000,7 @@ struct RecordFileSystem::Impl {
       if (!selected.emplace(record->info.id, tag, entry.parent, entry.name).second) {
         return FileStatus::kInvalid;
       }
-      auto [it, inserted] = updates.try_emplace(record);
-      auto& update = it->second;
-      if (inserted) update.names = record->names;
+      auto& update = updates.try_emplace(record, *record).first->second;
       NamespaceEntry old;
       status = GetEntry(*record, tag, entry.parent, entry.name, &old);
       if (status == FileStatus::kOk) {
@@ -837,29 +1021,30 @@ struct RecordFileSystem::Impl {
           if (status != FileStatus::kOk) return status;
           if (read != count) return FileStatus::kIntegrity;
         }
-        update.detached.push_back(old.root.file_id);
+        update.detached.push_back(old);
       } else if (status != FileStatus::kNotFound) {
         return status;
       }
       std::unique_ptr<EncryptedFileContents> contents;
       status = EncryptedFileContents::Create(*record->objects, record->key,
           replacement.capability, replacement.purpose, &contents);
-      if (status == FileStatus::kOk) status = contents->Write(0, replacement.bytes);
+      if (status == FileStatus::kOk) status = contents->Write(0, replacement.bytes, &update.objects);
       if (status != FileStatus::kOk) return status;
       entry.purpose = tag;
       entry.modified_us = NowMicros();
       entry.root = contents->root();
-      status = PutEntry(*record, entry, &update.names);
+      status = PutEntry(*record, entry, &update.names, &update.objects);
+      if (status != FileStatus::kOk) return status;
+    }
+    // All records or none: write everything before the first one changes.
+    for (auto& [record, update] : updates) {
+      const auto status = record->objects->WriteStaged();
       if (status != FileStatus::kOk) return status;
     }
     for (auto& [record, update] : updates) {
-      record->names = update.names;
-      record->dirty = true;
-      record->gc_needed = true;
-      for (const auto& id : update.detached) {
-        const auto old = record->files.find(id);
-        if (old != record->files.end()) old->second->linked = false;
-      }
+      const auto status = AcceptNames(*record, update.names, &update.objects);
+      if (status != FileStatus::kOk) return status;
+      for (const auto& old : update.detached) Detach(*record, old);
     }
     return FileStatus::kOk;
   }
@@ -875,6 +1060,16 @@ struct RecordFileSystem::Impl {
     if (status != FileStatus::kOk) {
       return status;
     }
+    // The settings owner reads one small file of every record right after
+    // unlock. Its records are cleaned by their stores or in the background.
+    if (record->leftovers && purpose != StorePurpose::kSiteSettings &&
+        purpose != StorePurpose::kProfileSettings) {
+      status = CollectRecord(*record);
+      if (status != FileStatus::kOk) {
+        ReportLeftovers(*record);
+        return status;
+      }
+    }
     const auto tag = PersistentStoreTag(purpose);
     NamespaceEntry entry;
     status = Parent(*record, tag, path, &entry.parent, &entry.name);
@@ -889,6 +1084,10 @@ struct RecordFileSystem::Impl {
     }
     if (!create && status != FileStatus::kOk) {
       return status;
+    }
+    if (create) {
+      status = CheckRoom(*record, purpose, 0);
+      if (status != FileStatus::kOk) return status;
     }
     if (!create && (mode == RecordOpen::kCreate || existing.directory)) {
       return existing.directory ? FileStatus::kIsDirectory : FileStatus::kExists;
@@ -1026,13 +1225,9 @@ FileStatus RecordFileSystem::Open(const base::FilePath& path,
     status = impl->catalogue_objects->Prune(live);
   }
   if (status == FileStatus::kOk) {
-    // No keys or record access are returned before orphan/key-envelope cleanup.
-    for (auto& [id, record] : impl->records) {
-      status = impl->PruneRecord(*record);
-      if (status != FileStatus::kOk) {
-        return status;
-      }
-    }
+    // No keys or record access are returned before the key envelopes and the
+    // directories of deleted records are gone. Leftover objects of live records
+    // hold no key; CollectRecord() removes them.
     status = impl->root->CleanupRoot(impl->LiveDirectories());
   }
   if (status == FileStatus::kOk) {
@@ -1050,9 +1245,14 @@ FileStatus RecordFileSystem::ReadBootstrap(const base::FilePath& path,
 }
 
 FileStatus RecordFileSystem::Lock() {
-  std::lock_guard lock(impl_->mutex);
+  impl_->locking = true;
+  // Keys go before anyone else gets another turn.
+  std::lock_guard lock(impl_->mutex.urgent());
   if (!impl_->open) {
     return FileStatus::kOk;
+  }
+  if (impl_->Admission() == FileStatus::kOk) {
+    impl_->EndDetachedFiles();
   }
   const auto status = impl_->Commit();
   impl_->WipeKeys();
@@ -1078,8 +1278,38 @@ std::vector<uint8_t> RecordFileSystem::bootstrap() const {
   return impl_->public_bootstrap;
 }
 FileStatus RecordFileSystem::Sync() {
+  const auto before = impl_->mutex.completed();
   std::lock_guard lock(impl_->mutex);
-  return impl_->Observe(impl_->Commit());
+  return impl_->Observe(impl_->CommitSince(before));
+}
+void RecordFileSystem::SetLeftoverObserver(std::function<void()> observer) {
+  std::lock_guard lock(impl_->mutex);
+  impl_->leftover_observer = std::move(observer);
+}
+
+FileStatus RecordFileSystem::CollectLeftovers(LeftoverRound* round) {
+  round->more = false;
+  std::lock_guard lock(impl_->mutex);
+  auto status = impl_->Admission();
+  if (status != FileStatus::kOk) {
+    return status;
+  }
+  const auto pending = [&](const auto& entry) {
+    return entry.second->leftovers && !round->failed.contains(entry.first);
+  };
+  const auto found = std::ranges::find_if(impl_->records, pending);
+  if (found == impl_->records.end()) {
+    return FileStatus::kOk;
+  }
+  status = impl_->Observe(impl_->CollectRecord(*found->second));
+  if (status == FileStatus::kCancelled || impl_->Admission() != FileStatus::kOk) {
+    return status;
+  }
+  if (status != FileStatus::kOk) {
+    round->failed.insert(found->first);
+  }
+  round->more = std::ranges::any_of(impl_->records, pending);
+  return status;
 }
 
 /// Resolve a canonical site without admitting new records through a whole-set fence.
@@ -1138,6 +1368,9 @@ FileStatus RecordFileSystem::ResolveRecord(const GURL& url,
     return impl_->Observe(status);
   }
   record->objects->SetFaultForTesting(impl_->fault);
+  if (impl_->staging_limit) {
+    record->objects->SetStagingLimitForTesting(*impl_->staging_limit);
+  }
   record->dirty = true;
   const auto id = record->info.id;
   impl_->records.emplace(id, std::move(record));
@@ -1328,7 +1561,8 @@ FileStatus RecordFileSystem::RetireRecordWithSettings(
     base::UnguessableToken id, base::span<const SettingsReplacement> replacements,
     base::UnguessableToken* ticket, std::optional<int64_t> unchanged_visit) {
   if (!ticket) return FileStatus::kInvalid;
-  std::unique_lock lock(impl_->mutex);
+  // Stores that write without a pause must not keep a deletion waiting.
+  std::lock_guard lock(impl_->mutex.urgent());
   auto status = impl_->Admission();
   if (status != FileStatus::kOk) {
     return status;
@@ -1351,10 +1585,17 @@ FileStatus RecordFileSystem::RetireRecordWithSettings(
   impl_->records.erase(found);
   impl_->deleting.insert(directory);
   ObjectRef next;
-  status = impl_->CatalogueTree().Erase(impl_->catalogue, directory, &next);
+  {
+    ObjectUpdate update(*impl_->catalogue_objects);
+    status = impl_->CatalogueTree().Erase(impl_->catalogue, directory, &next,
+                                          &update);
+    if (status == FileStatus::kOk) {
+      impl_->catalogue = next;
+      update.Accept();
+    }
+  }
   if (status == FileStatus::kOk) {
-    impl_->catalogue = next;
-    status = impl_->Commit();
+    status = impl_->Commit(/*retiring_key=*/true);
   }
   // All in-flight operations were serialized before this transaction; blocked
   // operations recheck admission after this revoke, including detached files.
@@ -1492,6 +1733,7 @@ FileStatus RecordFileSystem::CreateDirectory(const RecordCapability& cap,
   ObjectId parent{};
   const auto tag = PersistentStoreTag(purpose);
   auto names = record->names;
+  ObjectUpdate update(*record->objects);
   for (size_t i = 0; i < parts.size(); ++i) {
     NamespaceEntry entry;
     // Resolve against the staged root while constructing a directory chain.
@@ -1507,6 +1749,10 @@ FileStatus RecordFileSystem::CreateDirectory(const RecordCapability& cap,
       if (!recursive && i + 1 != parts.size()) {
         return status;
       }
+      status = impl_->CheckRoom(*record, purpose, 0);
+      if (status != FileStatus::kOk) {
+        return status;
+      }
       entry.purpose = tag;
       entry.parent = parent;
       entry.name = base::span(parts)[i];
@@ -1514,7 +1760,7 @@ FileStatus RecordFileSystem::CreateDirectory(const RecordCapability& cap,
       entry.modified_us = NowMicros();
       status = RandomId(&entry.root.file_id);
       if (status == FileStatus::kOk) {
-        status = impl_->PutEntry(*record, entry, &names);
+        status = impl_->PutEntry(*record, entry, &names, &update);
       }
       if (status != FileStatus::kOk) {
         return impl_->Observe(status);
@@ -1524,9 +1770,8 @@ FileStatus RecordFileSystem::CreateDirectory(const RecordCapability& cap,
     }
     parent = entry.root.file_id;
   }
-  record->names = names;
-  record->dirty = true;
-  return impl_->Observe(impl_->Commit());
+  status = impl_->AcceptNames(*record, names, &update);
+  return impl_->Observe(status == FileStatus::kOk ? impl_->Commit() : status);
 }
 
 FileStatus RecordFileSystem::Remove(const RecordCapability& cap,
@@ -1548,9 +1793,9 @@ FileStatus RecordFileSystem::Remove(const RecordCapability& cap,
   if (status != FileStatus::kOk) {
     return impl_->Observe(status);
   }
-  std::map<ObjectId, ObjectId> removed;
+  std::map<ObjectId, NamespaceEntry> removed;
   removed.emplace(impl_->NameKey(*record, tag, target.parent, target.name),
-                  target.root.file_id);
+                  target);
   std::set<ObjectId> parents;
   if (target.directory) {
     parents.insert(target.root.file_id);
@@ -1560,7 +1805,7 @@ FileStatus RecordFileSystem::Remove(const RecordCapability& cap,
       status = impl_->VisitEntries(*record,
           [&](const ObjectId& key, const NamespaceEntry& entry) {
             if (entry.purpose == tag && parents.contains(entry.parent)) {
-              removed.emplace(key, entry.root.file_id);
+              removed.emplace(key, entry);
               if (entry.directory) {
                 parents.insert(entry.root.file_id);
               }
@@ -1576,23 +1821,22 @@ FileStatus RecordFileSystem::Remove(const RecordCapability& cap,
     } while (removed.size() != previous);
   }
   auto names = record->names;
-  for (const auto& [key, id] : removed) {
+  ObjectUpdate update(*record->objects);
+  for (const auto& [key, entry] : removed) {
     ObjectRef next;
-    status = impl_->Names(*record).Erase(names, key, &next);
+    status = impl_->Names(*record).Erase(names, key, &next, &update);
     if (status != FileStatus::kOk) {
       return impl_->Observe(status);
     }
     names = next;
   }
-  for (const auto& [key, id] : removed) {
-    const auto found = record->files.find(id);
-    if (found != record->files.end()) {
-      found->second->linked = false;
-      found->second->dirty = false;
-    }
+  status = impl_->AcceptNames(*record, names, &update);
+  if (status != FileStatus::kOk) {
+    return impl_->Observe(status);
   }
-  record->names = names;
-  record->dirty = true;
+  for (const auto& [key, entry] : removed) {
+    impl_->Detach(*record, entry);
+  }
   return impl_->Observe(impl_->Commit());
 }
 
@@ -1631,7 +1875,8 @@ FileStatus RecordFileSystem::Rename(const RecordCapability& cap,
   }
   NamespaceEntry replaced;
   status = impl_->GetEntry(*record, tag, target.parent, target.name, &replaced);
-  if (status == FileStatus::kOk) {
+  const bool replacing = status == FileStatus::kOk;
+  if (replacing) {
     if (source.directory != replaced.directory) {
       return replaced.directory ? FileStatus::kIsDirectory
                                  : FileStatus::kNotDirectory;
@@ -1653,29 +1898,30 @@ FileStatus RecordFileSystem::Rename(const RecordCapability& cap,
   }
   auto names = record->names;
   ObjectRef next;
+  ObjectUpdate update(*record->objects);
   status = impl_->Names(*record).Erase(names,
-      impl_->NameKey(*record, tag, source.parent, source.name), &next);
+      impl_->NameKey(*record, tag, source.parent, source.name), &next, &update);
   if (status != FileStatus::kOk) {
     return impl_->Observe(status);
   }
   source.parent = target.parent;
   source.name = target.name;
-  status = impl_->PutEntry(*record, source, &next);
+  status = impl_->PutEntry(*record, source, &next, &update);
   if (status != FileStatus::kOk) {
     return impl_->Observe(status);
   }
-  const auto old = record->files.find(replaced.root.file_id);
-  if (old != record->files.end()) {
-    old->second->linked = false;
-    old->second->dirty = false;
+  status = impl_->AcceptNames(*record, next, &update);
+  if (status != FileStatus::kOk) {
+    return impl_->Observe(status);
   }
   const auto live = record->files.find(source.root.file_id);
   if (live != record->files.end()) {
     live->second->entry.parent = target.parent;
     live->second->entry.name = target.name;
   }
-  record->names = next;
-  record->dirty = true;
+  if (replacing) {
+    impl_->Detach(*record, replaced);
+  }
   return impl_->Observe(impl_->Commit());
 }
 
@@ -1689,6 +1935,42 @@ void RecordFileSystem::SetFaultForTesting(FileFault fault) {
       record->objects->SetFaultForTesting(impl_->fault);
     }
   }
+}
+
+void RecordFileSystem::SetFreeSpaceForTesting(std::function<DiskSpace()> space) {
+  std::lock_guard lock(impl_->mutex);
+  impl_->free_space = std::move(space);
+}
+
+void RecordFileSystem::SetStagingLimitForTesting(size_t bytes) {
+  std::lock_guard lock(impl_->mutex);
+  impl_->staging_limit = bytes;
+  impl_->catalogue_objects->SetStagingLimitForTesting(bytes);
+  for (auto& [id, record] : impl_->records) {
+    record->objects->SetStagingLimitForTesting(bytes);
+  }
+}
+
+size_t RecordFileSystem::StagedBytesForTesting() const {
+  std::lock_guard lock(impl_->mutex);
+  size_t bytes =
+      impl_->catalogue_objects ? impl_->catalogue_objects->staged_bytes() : 0;
+  for (const auto& [id, record] : impl_->records) {
+    bytes += record->objects->staged_bytes();
+  }
+  return bytes;
+}
+
+size_t RecordFileSystem::WaitingForTesting() const {
+  return impl_->mutex.waiting();
+}
+
+uint64_t RecordFileSystem::OvertakenForTesting() const {
+  return impl_->mutex.overtaken();
+}
+
+bool RecordFileSystem::LockRequestedForTesting() const {
+  return impl_->locking;
 }
 
 bool RecordFileSystem::KeysClearedForTesting() const {
@@ -1737,7 +2019,8 @@ FileStatus RecordFile::Read(uint64_t offset, base::span<uint8_t> bytes,
   return owner->impl_->Observe(status);
 }
 
-FileStatus RecordFile::Write(uint64_t offset, base::span<const uint8_t> bytes) {
+FileStatus RecordFile::Write(uint64_t offset, base::span<const uint8_t> bytes,
+                             RecordRoom room) {
   const auto owner = owner_.lock();
   if (!owner) {
     return FileStatus::kDenied;
@@ -1746,9 +2029,13 @@ FileStatus RecordFile::Write(uint64_t offset, base::span<const uint8_t> bytes) {
   RecordFileSystem::Impl::Record* record;
   auto status = owner->impl_->CheckHandle(*this, StorageAccess::kWriteRecordFiles,
                                           &record);
+  if (status == FileStatus::kOk && room == RecordRoom::kAsk) {
+    status = owner->impl_->CheckRoom(*record, purpose_,
+                                     state_->pending_append.size() + bytes.size(),
+                                     state_.get());
+  }
   if (status == FileStatus::kOk) status = owner->impl_->FlushAppend(*record, *state_);
   if (status == FileStatus::kOk) {
-    record->gc_needed = true;
     status = state_->contents->Write(offset, bytes);
     if (status == FileStatus::kOk && !bytes.empty()) {
       state_->dirty = true;
@@ -1758,6 +2045,11 @@ FileStatus RecordFile::Write(uint64_t offset, base::span<const uint8_t> bytes) {
   return owner->impl_->Observe(status);
 }
 
+void RecordFile::HoldRoom(uint64_t bytes) {
+  // Not behind the barrier: SQLite changes this with every journal write.
+  state_->held_bytes = bytes;
+}
+
 FileStatus RecordFile::AppendBuffered(base::span<const uint8_t> bytes) {
   const auto owner = owner_.lock();
   if (!owner) return FileStatus::kDenied;
@@ -1765,22 +2057,35 @@ FileStatus RecordFile::AppendBuffered(base::span<const uint8_t> bytes) {
   RecordFileSystem::Impl::Record* record;
   auto status = owner->impl_->CheckHandle(*this, StorageAccess::kWriteRecordFiles, &record);
   if (status != FileStatus::kOk) return status;
-  const uint64_t length = state_->contents->root().length + state_->pending_append.size();
+  auto& pending = state_->pending_append;
+  const uint64_t length = state_->contents->root().length + pending.size();
   if (bytes.size() > EncryptedFileContents::kMaxLength - length) return FileStatus::kInvalid;
+  status = owner->impl_->CheckRoom(*record, purpose_, pending.size() + bytes.size(),
+                                   state_.get());
+  if (status != FileStatus::kOk || bytes.empty()) return status;
   constexpr size_t kLimit = 32768;
-  state_->pending_append.reserve(kLimit);  // Never reallocate uncleansed data.
-  while (!bytes.empty()) {
-    const size_t amount = std::min(bytes.size(), kLimit - state_->pending_append.size());
-    const auto part = bytes.first(amount);
-    state_->pending_append.insert(state_->pending_append.end(), part.begin(), part.end());
-    state_->dirty = true;
-    state_->entry.modified_us = NowMicros();
-    bytes = bytes.subspan(amount);
-    if (state_->pending_append.size() == kLimit) {
-      status = owner->impl_->FlushAppend(*record, *state_);
-      if (status != FileStatus::kOk) return owner->impl_->Observe(status);
+  const size_t total = pending.size() + bytes.size();
+  // Full pieces go to the file in one write, which changes nothing if it fails.
+  // The rest fits into the buffer, and that cannot fail.
+  if (const size_t full = total - total % kLimit) {
+    auto content = bytes.first(full - pending.size());
+    bytes = bytes.subspan(content.size());
+    WipedBytes joined;
+    if (!pending.empty()) {
+      joined.bytes.reserve(full);
+      joined.bytes.insert(joined.bytes.end(), pending.begin(), pending.end());
+      joined.bytes.insert(joined.bytes.end(), content.begin(), content.end());
+      content = joined.bytes;
     }
+    status = state_->contents->Write(state_->contents->root().length, content);
+    if (status != FileStatus::kOk) return owner->impl_->Observe(status);
+    Cleanse(pending);
+    pending.clear();
   }
+  pending.reserve(kLimit);  // Never reallocate uncleansed data.
+  pending.insert(pending.end(), bytes.begin(), bytes.end());
+  state_->dirty = true;
+  state_->entry.modified_us = NowMicros();
   return FileStatus::kOk;
 }
 
@@ -1805,7 +2110,6 @@ FileStatus RecordFile::SetLength(uint64_t length) {
                                           &record);
   if (status == FileStatus::kOk) status = owner->impl_->FlushAppend(*record, *state_);
   if (status == FileStatus::kOk) {
-    record->gc_needed = true;
     status = state_->contents->SetLength(length);
     if (status == FileStatus::kOk) {
       state_->dirty = true;
@@ -1836,12 +2140,14 @@ FileStatus RecordFile::Sync() {
   if (!owner) {
     return FileStatus::kDenied;
   }
+  const auto before = owner->impl_->mutex.completed();
   std::lock_guard lock(owner->impl_->mutex);
   RecordFileSystem::Impl::Record* record;
   const auto status = owner->impl_->CheckHandle(*this,
       StorageAccess::kWriteRecordFiles, &record);
-  return status == FileStatus::kOk ? owner->impl_->Observe(owner->impl_->Commit())
-                                    : status;
+  return status == FileStatus::kOk
+             ? owner->impl_->Observe(owner->impl_->CommitSince(before))
+             : status;
 }
 
 /// Close clean handles under read admission; dirty linked handles still require writable commit.
@@ -1866,11 +2172,15 @@ FileStatus RecordFile::Close() {
   }
   if (status == FileStatus::kOk && state_->handles == 0 &&
       (!state_->dirty || !state_->linked)) {
+    if (!state_->linked) {
+      std::set<ObjectId> objects;
+      const auto listed = state_->contents->Reachable(&objects);
+      owner->impl_->RetireContents(*record, listed, objects);
+    }
     Cleanse(state_->pending_append);
     state_->pending_append.clear();
     state_->contents->Revoke();
     record->files.erase(state_->contents->root().file_id);
-    record->gc_needed = true;
   }
   return owner->impl_->Observe(status);
 }

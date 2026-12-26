@@ -132,13 +132,15 @@ uint64_t AlloyRecordDatabases::Size(base::FunctionRef<bool(const base::FilePath&
 
 bool AlloyRecordDatabases::DeleteDatabase(const base::FilePath& path) const {
   // The database goes first. A log without its database is ignored by SQLite, but
-  // a database without its log would be an older state of what was deleted.
-  bool deleted = true;
-  for (const char* suffix : {"", kWal, kJournal}) {
+  // a database without its log would be an older state of what was deleted. So the
+  // logs stay when the database does.
+  const auto remove = [&](const char* suffix) {
     const auto status = shard_->files().Remove(shard_->capability(), kPurpose, path.value() + suffix);
-    deleted = (status == sr::FileStatus::kNotFound || Done(status)) && deleted;
-  }
-  return deleted;
+    return status == sr::FileStatus::kNotFound || Done(status);
+  };
+  if (!remove("")) return false;
+  const bool wal = remove(kWal), journal = remove(kJournal);
+  return wal && journal;
 }
 
 bool AlloyRecordDatabases::DeleteAll() const {

@@ -26,6 +26,7 @@
 #include "content/browser/indexed_db/indexed_db_context_impl.h"
 #include "content/browser/indexed_db/indexed_db_test_base.h"
 #include "content/browser/indexed_db/indexed_db_value.h"
+#include "content/browser/indexed_db/instance/alloy_record_databases.h"
 #include "content/browser/indexed_db/instance/backing_store.h"
 #include "content/browser/indexed_db/instance/bucket_context.h"
 #include "content/browser/indexed_db/instance/mock_blob_storage_context.h"
@@ -707,6 +708,37 @@ TEST_F(AlloyRecordIndexedDbTest, BlobInASeparateFileIsAnErrorAndNoFileIsAskedFor
   EXPECT_EQ("error", Read(*Open(Store(bucket), u"db")));
   ASSERT_FALSE(errors_.empty());
   EXPECT_EQ(sr::FileStatus::kIntegrity, errors_.front());
+}
+
+TEST_F(AlloyRecordIndexedDbTest, DatabaseThatCannotBeRemovedKeepsItsLog) {
+  Bucket("https://alpha.test");
+  const GURL url("https://alpha.test");
+  base::test::TestFuture<sr::FileStatus, scoped_refptr<sr::RecordShard>> opened;
+  stores_->Open(url, url::Origin::Create(url), kPurpose, sr::RecordStores::Admission::kExisting,
+                base::DoNothing(), opened.GetCallback());
+  auto [status, shard] = opened.Take();
+  ASSERT_EQ(sr::FileStatus::kOk, status);
+  auto databases = base::MakeRefCounted<AlloyRecordDatabases>(shard, storage::BucketId(77));
+  ASSERT_TRUE(databases->CreateDirectory());
+  const auto add = [&](const base::FilePath& path) {
+    std::shared_ptr<sr::RecordFile> file;
+    ASSERT_EQ(sr::FileStatus::kOk, files_->OpenFile(shard->capability(), kPurpose, path.value(),
+                                                    sr::RecordOpen::kCreateOrTruncate, &file));
+    ASSERT_EQ(sr::FileStatus::kOk, file->Close());
+  };
+  // Its name is taken by a directory in use, so removing it fails, and nothing else does.
+  const auto path = databases->directory().Append("db"), wal = databases->directory().Append("db-wal");
+  ASSERT_EQ(sr::FileStatus::kOk, files_->CreateDirectory(shard->capability(), kPurpose, path.value()));
+  add(path.Append("inside"));
+  add(wal);
+  EXPECT_FALSE(databases->DeleteDatabase(path));
+  EXPECT_TRUE(databases->Exists(wal));
+  ASSERT_EQ(sr::FileStatus::kOk, files_->Remove(shard->capability(), kPurpose, path.value(), true));
+  EXPECT_TRUE(databases->DeleteDatabase(path));
+  EXPECT_FALSE(databases->Exists(wal));
+  errors_.clear();
+  databases.reset();
+  shard.reset();
 }
 
 TEST_F(AlloyRecordIndexedDbTest, FullDiskFailsTheTransactionAndLosesNothing) {

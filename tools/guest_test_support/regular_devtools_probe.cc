@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 // An app with regular off-screen views that inspects its own pages, driven by
 // regular_devtools_probe.py: one JSON command per input line, one JSON event per
-// output line. DevTools goes in through SendDevToolsMessage and comes back only
-// through OnDevToolsMessage.
+// output line. DevTools goes in through SendDevToolsMessage, or for one case
+// ExecuteDevToolsMethod, and comes back only through OnDevToolsMessage.
 #include <cstdio>
 #include <functional>
 #include <iostream>
@@ -262,6 +262,10 @@ void Perform(const std::string& line) {
     if (!browser->GetHost()->SendDevToolsMessage(message.data(), message.size())) {
       EmitResult("cdp-refused", name, false);
     }
+  } else if (verb == "execute") {
+    const int id = command->GetInt("id");
+    EmitResult("executed", name, browser->GetHost()->ExecuteDevToolsMethod(
+        id, text("method"), command->GetDictionary("params")) == id);
   } else if (verb == "load") {
     browser->GetMainFrame()->LoadURL(text("url"));
   } else if (verb == "script") {

@@ -228,6 +228,24 @@ def tree(case):
         assert json.dumps(text) in json.dumps(seen), f'{text!r} is not in the tree'
 
 
+def execute_method(case):
+    """CefBrowserHost::ExecuteDevToolsMethod speaks to the same session as SendDevToolsMessage."""
+    page = case.begin()
+
+    def execute(method, **params):
+        number, page.next_id = page.next_id, page.next_id + 1
+        after = len(case.app.events)
+        case.app.ask('execute', page.view, 'executed', id=number, method=method, params=params)
+        return page.wait(lambda message: message.get('id') == number, after)
+    refused = page.reply('DOM.undo')
+    assert 'not enabled' in refused['error']['message'], refused
+    assert 'result' in execute('DOM.enable')
+    page.call('DOM.undo')  # Sent the other way, and the domain is on.
+    root = execute('DOM.getDocument', depth=-1, pierce=True)['result']['root']
+    assert tree_shape(root) == page.evaluate('shape(document)')
+    assert not session_of(case.app.events, page.view)['ended']
+
+
 # Cases 2 and 3 look at the page as it opens, scrolled, zoomed, and both.
 def positions(page):
     """Each position of the page with its scroll offset, once the page has reached it."""
@@ -610,6 +628,7 @@ def no_record(case):
 
 CASES = {  # Name: the check and the modes in which its situation exists.
     'tree': (tree, MODES),
+    'execute-method': (execute_method, MODES),
     'element-at-point': (element_at_point, MODES),
     'box': (box, MODES),
     'style-edit': (style_edit, MODES),

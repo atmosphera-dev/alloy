@@ -227,7 +227,8 @@ never a key, a file or a path.
 - **Saving.** A save starts about one second after the first change and before a
   lock, for all sites in one publication. Only one save runs at a time. What changes
   meanwhile goes into the next one, so a flush, a deletion or a lock waits for two
-  saves at most. A killed process loses the changes of the last second and of a
+  saves at most. When a save fails, no flush is answered as if it had worked. A
+  killed process loses the changes of the last second and of a
   running save, and changes of a site whose database was still being opened. The
   databases do not sync by themselves: a publication is the content of all files at
   one moment, so SQLite recovers as after a process end.

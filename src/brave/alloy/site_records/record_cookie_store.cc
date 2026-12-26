@@ -152,14 +152,16 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
   }
   void Delete(const net::CanonicalCookie& cookie) override { Change(Operation::kDelete, cookie); }
   void Flush(FlushCallback reply) override {
-    FlushThen(std::move(reply));
+    FlushThen(base::BindOnce(&Jar::AnswerFlush, base::Unretained(this), std::move(reply)));
   }
 
  private:
   enum class Operation { kAdd, kUpdateAccessTime, kDelete };
   using Changes = std::vector<std::pair<Operation, net::CanonicalCookie>>;
+  // Gets whether every change is saved.
+  using Flushed = base::OnceCallback<void(bool)>;
   struct PendingFlush {
-    base::OnceClosure done;
+    Flushed done;
     // Sites whose changes wait for their database since before this flush.
     std::set<std::string> opening;
   };
@@ -453,8 +455,15 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
     else if (receiver_.is_bound()) Save();
   }
 
-  // Runs `done` once every change that has arrived so far is saved.
-  void FlushThen(base::OnceClosure done) {
+  // An answer says that the changes are saved. Without that there is none: the profile
+  // closes, and the pipe ends with it.
+  void AnswerFlush(FlushCallback reply, bool saved) {
+    if (saved) std::move(reply).Run();
+    else unsaved_flushes_.push_back(std::move(reply));
+  }
+
+  // Runs `done` once every change that has arrived so far is saved, or cannot be.
+  void FlushThen(Flushed done) {
     OpenWaiting();
     PendingFlush flush{std::move(done)};
     for (const auto& [domain, site] : sites_)
@@ -489,14 +498,14 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
       domains.push_back(domain);
       stores.push_back(site.store);
     }
-    std::vector<base::OnceClosure> flushes;
+    std::vector<Flushed> flushes;
     std::erase_if(flushes_, [&](PendingFlush& flush) {
       if (!flush.opening.empty()) return false;
       flushes.push_back(std::move(flush.done));
       return true;
     });
     if (stores.empty()) {
-      for (auto& done : flushes) std::move(done).Run();
+      for (auto& done : flushes) std::move(done).Run(!publication_failed_);
       return;
     }
     save_runs_ = true;
@@ -504,28 +513,30 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
                                 std::move(flushes));
     auto publish = base::BindOnce(
         [](scoped_refptr<base::SequencedTaskRunner> runner, scoped_refptr<RecordStores> records,
-           base::OnceClosure saved) {
-          runner->PostTaskAndReply(FROM_HERE,
+           base::OnceCallback<void(FileStatus)> saved) {
+          runner->PostTaskAndReplyWithResult(FROM_HERE,
               base::BindOnce(&RecordStores::Publish, records), std::move(saved));
         }, database_runner_, stores_, std::move(saved));
     auto committed = base::BarrierClosure(stores.size(), std::move(publish));
     for (const auto& store : stores) store->Flush(committed);
   }
 
-  void OnSaved(const std::vector<std::string>& domains, std::vector<base::OnceClosure> flushes) {
+  void OnSaved(const std::vector<std::string>& domains, std::vector<Flushed> flushes,
+               FileStatus published) {
     save_runs_ = false;
+    if (published != FileStatus::kOk) publication_failed_ = true;
     for (const auto& domain : domains)
       if (const auto found = sites_.find(domain); found != sites_.end()) {
         auto& site = found->second;
         site.saving = false;
         // After a refusal everything stays for the next save, whenever that is: a
         // full disk is no reason to try again by itself.
-        if (site.refused) site.changed = !!site.store;
+        if (site.refused || publication_failed_) site.changed = !!site.store;
         else site.unsaved.erase(site.unsaved.begin(), site.unsaved.begin() + site.covered);
         site.covered = 0;
       }
     CloseIdle();
-    for (auto& done : flushes) std::move(done).Run();
+    for (auto& done : flushes) std::move(done).Run(!publication_failed_);
     if (std::exchange(save_again_, false)) Save();
   }
 
@@ -555,13 +566,15 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
     receiver_.reset();
     load_all_.Reset();
     abandoned_.clear();
+    unsaved_flushes_.clear();
     to_load_.clear();
     loading_all_.clear();
     loaded_.clear();
     answered_.clear();
     for (auto& [domain, site] : sites_) site.replies.clear();
     flushes_.clear();
-    FlushThen(base::BindOnce(&Jar::OnDrained, weak_factory_.GetWeakPtr()));
+    // Whatever comes of it: there is nobody left who could send the changes again.
+    FlushThen(base::IgnoreArgs<bool>(base::BindOnce(&Jar::OnDrained, weak_factory_.GetWeakPtr())));
   }
   void OnDrained() {
     sites_.clear();
@@ -591,6 +604,10 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
 
   std::map<std::string, Site> sites_;
   std::vector<PendingFlush> flushes_;
+  // Of the current pipe, never answered.
+  std::vector<FlushCallback> unsaved_flushes_;
+  // The files accept nothing after that, until the profile is opened again.
+  bool publication_failed_ = false;
   bool save_runs_ = false;
   // Something asked for a save while one was running.
   bool save_again_ = false;

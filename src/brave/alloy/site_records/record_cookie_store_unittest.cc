@@ -636,6 +636,29 @@ TEST_F(RecordCookieStoreTest, ARefusalAtAnyMomentLosesNoChangeAndNoProfile) {
   }
 }
 
+TEST_F(RecordCookieStoreTest, AFlushIsNotAnsweredWhenThePublicationFails) {
+  pipe_->Add(Cookie(a_, "saved", "one"));
+  Flush();
+  files_->SetFaultForTesting([](PublishFence fence, const base::FilePath&) {
+    return fence == PublishFence::kRootRenamed ? FileStatus::kIo : FileStatus::kOk;
+  });
+  pipe_->Add(Cookie(a_, "lost", "two"));
+  base::test::TestFuture<void> first, second;
+  pipe_->Flush(first.GetCallback());
+  tasks_.RunUntilIdle();
+  EXPECT_FALSE(first.IsReady());
+  ASSERT_FALSE(errors_.empty());
+  // Nor is a later one that finds nothing left to save.
+  files_->SetFaultForTesting({});
+  pipe_->Flush(second.GetCallback());
+  tasks_.FastForwardBy(2 * RecordCookieStore::kSaveDelay);
+  EXPECT_FALSE(second.IsReady());
+  EXPECT_TRUE(pipe_.is_connected());
+  // The end of the pipe does not wait for what cannot be saved.
+  EXPECT_TRUE(CloseStores());
+  EXPECT_FALSE(first.IsReady() || second.IsReady());
+}
+
 TEST_F(RecordCookieStoreTest, AnUnusableDatabaseIsAnErrorAndStaysAsItIs) {
   const std::string garbage(3 * 4096, 'x');
   {

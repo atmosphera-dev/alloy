@@ -126,8 +126,9 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
                              std::vector<std::string>* domains);
   // Blocking. Makes every finished write of every store durable in one step. A
   // store that uses it needs no sync of its own: what is published is always the
-  // content of all files at one moment.
-  void Publish();
+  // content of all files at one moment. After any other answer than kOk nothing may
+  // be called saved: the profile closes, or is locked already.
+  FileStatus Publish();
 
   // After the record's key is gone. Asks this site's stores to close, refuses
   // every Open of this site until they have, and runs `done` with true once none

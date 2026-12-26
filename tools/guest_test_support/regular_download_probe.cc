@@ -261,6 +261,7 @@ class Records final : public AlloySiteRecordsCallback {
     }
     auto fields = Event("records", name_);
     fields->SetBool("ok", result == ALLOY_SETTINGS_OK);
+    fields->SetBool("cancelled", result == ALLOY_SETTINGS_CANCELLED);
     fields->SetList("domains", domains);
     Emit(fields);
   }

@@ -104,8 +104,9 @@ before the next publication. Reads find waiting objects first. Deletion, lock
 and any failed publication drop them.
 
 Creating, renaming and removing names, and replacing settings, write their
-objects before they change live state. If the disk refuses one, the operation
-fails, nothing has changed and the profile stays open.
+objects before they change live state. If the disk refuses one of those, the
+operation fails, nothing has changed and the profile stays open. A failure of
+the publication that follows closes the profile, like that of any other.
 
 `Sync` writes what still waits, fsyncs each object, then their directories. Each
 of these steps is finished for all changed records before the next one starts,

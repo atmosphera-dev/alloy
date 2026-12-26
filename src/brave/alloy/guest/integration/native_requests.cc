@@ -93,15 +93,7 @@ std::shared_ptr<NativeRequests::PendingAction> NativeRequests::AdmitAction(
   pending->referee = referee_;
   pending->clock = clock_;
   const auto key = ViewReferee::Key{owner, action.generation, ViewReferee::Kind::kInteraction, action.id};
-  ViewReferee::ClaimedEffect finish =
-      [value = std::move(action), event = event_, owner, reply](
-          const ViewReferee::Claim& claim) mutable {
-        value.dispatch_us = claim.result ? claim.result->dispatch_us : 0;
-        value.outcome = claim.result ? claim.result->outcome : "retired";
-        std::string receipt;
-        if (stream::PackInteraction(value, &receipt)) event(owner, stream::kInteractionOperation, std::move(receipt));
-        reply(claim.result ? claim.result->provider : ProviderResult::kRetired, {});
-      };
+  const auto finish = InteractionReceipt(event_, owner, std::move(action), reply);
   pending->ticket = referee_->AdmitNativeInteraction(Feature::kIntegration, key, finish, reply);
   if (!pending->ticket) finish({ViewReferee::Outcome::kRetired});
   return pending;

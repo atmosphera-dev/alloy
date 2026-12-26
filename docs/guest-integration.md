@@ -62,7 +62,9 @@ native encodings. Text and HTML bytes are UTF-8; HTML fragment offsets are UTF-1
 code-unit offsets, checked against the decoded markup. CEF's native custom-format
 map and DataTransfer serialization are transferred as opaque native formats.
 The app never supplies a renderer frame token as clipboard authority. The
-write request includes source URL and privacy flags for the app's handling.
+write request includes source URL and privacy flags for the app's handling. The
+source URL is the address of the page: an app that offers it to the desktop lets
+clipboard managers keep it.
 
 Browser UI never waits synchronously on the app. Native renderer-main paste
 keeps Chromium's synchronous mojom contract. Each app read/sequence request
@@ -126,6 +128,8 @@ size and updates its stream viewport explicitly.
 
 Edit, menu/drag/fullscreen decisions and clipboard sink outcomes use M3's shared
 view-local IDs, source/capture time and session-clock dispatch/outcome receipts.
+`Edit` has its place in the view's one order of actions, see
+[guest-streaming.md](guest-streaming.md); drag calls and answers to requests do not.
 An accepted dispatch is not proof of a DOM effect. No interaction history or
 clipboard content is written to product logs.
 

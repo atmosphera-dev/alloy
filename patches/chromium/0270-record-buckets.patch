@@ -111,30 +111,30 @@
  }
  
  QuotaErrorOr<BucketInfo> QuotaDatabase::UpdateBucketExpiration(
-@@ -289,6 +301,11 @@
-   QuotaError open_error = EnsureOpened();
+@@ -290,6 +302,11 @@
    if (open_error != QuotaError::kNone) {
      return base::unexpected(open_error);
-+  }
+   }
 +  if (QuotaError error = UpdateAlloyRow(
 +          bucket, [&](AlloyBucketRecords::Row& row) { row.expiration = expiration; });
 +      error != QuotaError::kNone) {
 +    return base::unexpected(error);
-   }
++  }
  
    static constexpr char kSql[] =
-@@ -313,6 +330,11 @@
-   QuotaError open_error = EnsureOpened();
+       // clang-format off
+@@ -314,6 +331,11 @@
    if (open_error != QuotaError::kNone) {
      return base::unexpected(open_error);
-+  }
+   }
 +  if (QuotaError error = UpdateAlloyRow(
 +          bucket, [&](AlloyBucketRecords::Row& row) { row.persistent = persistent; });
 +      error != QuotaError::kNone) {
 +    return base::unexpected(error);
-   }
++  }
  
    static constexpr char kSql[] =
+       // clang-format off
 @@ -455,6 +477,12 @@
    if (!statement_set.Run()) {
      return QuotaError::kDatabaseError;
@@ -183,20 +183,20 @@
      static constexpr char kSql[] =
          "INSERT OR IGNORE INTO buckets" BUCKETS_FIELDS_INSERTER;
      sql::Statement statement(db_->GetCachedStatement(SQL_FROM_HERE, kSql));
-@@ -585,6 +627,13 @@
-   if (storage_directory_ && !storage_directory_->DoomBucket(bucket)) {
-     storage_directory_->ClearDoomedBuckets();
+@@ -587,6 +629,13 @@
      return base::unexpected(QuotaError::kFileOperationError);
-+  }
-+
+   }
+ 
 +  if (alloy_kept_.contains(bucket.id)) {
 +    if (!alloy_records_->Remove(bucket.storage_key, bucket.id.value())) {
 +      return base::unexpected(QuotaError::kUnknownError);
 +    }
 +    alloy_kept_.erase(bucket.id);
-   }
- 
++  }
++
    static constexpr char kSql[] =
+       "DELETE FROM buckets WHERE id = ? "
+       "RETURNING " BUCKET_TABLE_ENTRY_FIELDS_SELECTOR;
 @@ -925,6 +974,7 @@
    if (timer_.IsRunning()) {
      timer_.Stop();
@@ -205,7 +205,7 @@
  
    if (transaction_) {
      transaction_->Commit();
-@@ -994,8 +1044,214 @@
+@@ -994,10 +1044,225 @@
      meta_table_.reset();
      return QuotaError::kDatabaseError;
    }
@@ -218,8 +218,8 @@
 +  }
  
    return QuotaError::kNone;
-+}
-+
+ }
+ 
 +void QuotaDatabase::SetAlloyBucketRecords(
 +    std::unique_ptr<AlloyBucketRecords> records) {
 +  CHECK(!storage_directory_);
@@ -388,9 +388,18 @@
 +  if (!row.has_value()) {
 +    return row.error().quota_error;
 +  }
-+  return alloy_records_->Update(row->storage_key, row->id, change)
-+             ? QuotaError::kNone
-+             : QuotaError::kUnknownError;
++  if (alloy_records_->Update(row->storage_key, row->id, change)) {
++    return QuotaError::kNone;
++  }
++  if (!alloy_records_->WasRemoved(row->id)) {
++    return QuotaError::kUnknownError;
++  }
++  // Another table has deleted it.
++  if (!EraseAlloyRow(bucket_id)) {
++    return QuotaError::kDatabaseError;
++  }
++  alloy_kept_.erase(bucket_id);
++  return QuotaError::kNotFound;
 +}
 +
 +void QuotaDatabase::CommitAlloyRows() {
@@ -417,10 +426,12 @@
 +  if (!rows.empty()) {
 +    std::ignore = alloy_records_->UpdateTimes(rows);
 +  }
- }
- 
++}
++
  void QuotaDatabase::OnSqliteError(int sqlite_error_code,
-@@ -1216,6 +1472,9 @@
+                                   sql::Statement* statement) {
+   // This check is here to DCHECK the error code in a place that gives a
+@@ -1216,6 +1481,9 @@
      base::UmaHistogramCounts100000("Storage.Buckets.BucketCount",
                                     current_bucket_count + 1);
    }

@@ -140,12 +140,14 @@ class RecordBuckets final : public storage::AlloyBucketRecords {
 
   bool Update(const blink::StorageKey& key, int64_t id,
               base::FunctionRef<void(Row&)> change) override {
-    return Change(key, false, [&](Rows& rows) {
+    bool found = false;
+    const auto status = Change(key, false, [&](Rows& rows) {
       const auto row = std::ranges::find(rows, id, &Row::id);
-      if (row == rows.end()) return false;
-      change(*row);
-      return true;
-    }) == sr::FileStatus::kOk;
+      found = row != rows.end();
+      if (found) change(*row);
+      return found;
+    });
+    return status == sr::FileStatus::kOk && found;
   }
 
   bool UpdateTimes(const Rows& changed) override {

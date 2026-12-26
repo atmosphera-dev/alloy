@@ -118,6 +118,9 @@ int Error(FileStatus status, int io_error = SQLITE_IOERR) {
     default: return io_error;
   }
 }
+
+// Whether SQLite gets a code of its own for this status. StatusOf() reads it back.
+bool HasOwnCode(FileStatus status) { return Error(status, SQLITE_OK) != SQLITE_OK; }
 }  // namespace
 
 struct RecordSqliteVfs::Impl {
@@ -150,6 +153,9 @@ struct RecordSqliteVfs::Impl {
   std::atomic<bool> stop_checkpoints{false};
   std::atomic<bool> keep_log_name{false};
   std::atomic<FileStatus> last{FileStatus::kOk};
+  // The last failure that SQLite only knows as an I/O error. A missing file does not
+  // hide a fault: databases of one record can work on several threads.
+  std::atomic<FileStatus> last_io_error{FileStatus::kOk};
   std::mutex restoring_mutex;
   // Databases whose journal was read after their last write.
   std::set<std::string> restoring;
@@ -193,6 +199,11 @@ struct RecordSqliteVfs::Impl {
     auto prior = last.load();
     while (prior != FileStatus::kIntegrity && prior != FileStatus::kCommitUncertain &&
            !last.compare_exchange_weak(prior, status)) {}
+    if (!HasOwnCode(status)) {
+      auto older = last_io_error.load();
+      while ((status != FileStatus::kNotFound || older == FileStatus::kOk) &&
+             !last_io_error.compare_exchange_weak(older, status)) {}
+    }
     const auto effective = last.load();
     return Error(effective == FileStatus::kIntegrity || effective == FileStatus::kCommitUncertain
                      ? effective : status, error);
@@ -474,7 +485,7 @@ struct RecordSqliteVfs::Impl {
     const auto status = self.files->Stat(self.cap, self.purpose, logical, &info);
     if (status == FileStatus::kNotFound) return SQLITE_OK;
     if (status == FileStatus::kOk) *out = 1;
-    return self.Result(status, SQLITE_IOERR_ACCESS);
+    return self.Result(status);
   }
   static int FullPath(sqlite3_vfs*, const char* path, int size, char* out) {
     std::string logical;
@@ -542,6 +553,21 @@ sql::DatabaseOptions RecordSqliteVfs::Options(sql::DatabaseOptions options) cons
   return std::move(options.set_vfs_name_discouraged(name()).set_mmap_enabled(false));
 }
 FileStatus RecordSqliteVfs::last_status() const { return impl_->last.load(); }
+FileStatus RecordSqliteVfs::StatusOf(int sqlite_error) const {
+  const auto last = impl_->last.load();
+  if (last == FileStatus::kIntegrity || last == FileStatus::kCommitUncertain) return last;
+  switch (sqlite_error & 0xff) {
+    case SQLITE_CORRUPT:
+    case SQLITE_NOTADB: return FileStatus::kIntegrity;
+    case SQLITE_FULL: return FileStatus::kNoSpace;
+    case SQLITE_BUSY: return FileStatus::kBusy;
+    case SQLITE_IOERR:
+    case SQLITE_CANTOPEN:
+      return sqlite_error == SQLITE_IOERR_ACCESS ? FileStatus::kDenied : impl_->last_io_error.load();
+    // After a lock or a deletion nothing can be said about the content.
+    default: return impl_->Active() ? FileStatus::kOk : FileStatus::kDenied;
+  }
+}
 void RecordSqliteVfs::StopCheckpoints() { impl_->stop_checkpoints = true; }
 void RecordSqliteVfs::KeepLogName() { impl_->keep_log_name = true; }
 sqlite3_vfs* RecordSqliteVfs::vfs_for_testing() { return &impl_->vfs; }

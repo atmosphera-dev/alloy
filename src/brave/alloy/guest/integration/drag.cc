@@ -65,8 +65,9 @@ struct Actions::Source {
   }
 };
 
-Actions::Actions(Owner owner, Live live, Point point, Notify notify)
-    : owner_(owner), live_(std::move(live)), point_(std::move(point)), notify_(std::move(notify)) {}
+Actions::Actions(Owner owner, Live live, Point point, Notify notify, EditSent edit_sent)
+    : owner_(owner), live_(std::move(live)), point_(std::move(point)), notify_(std::move(notify)),
+      edit_sent_(std::move(edit_sent)) {}
 Actions::~Actions() { Reset(); }
 void Actions::Bind(CefRefPtr<CefBrowser> browser) { Reset(); browser_ = std::move(browser); }
 void Actions::SetOwner(Owner owner) {
@@ -138,12 +139,13 @@ void Actions::Dispatch(Owner original, const stream::InteractionData& action,
   }
   auto weak = weak_.GetWeakPtr();
   const auto live = live_;
-  DispatchEditCaptured(browser_->GetFocusedFrame(), command,
+  auto frame = browser_->GetFocusedFrame();
+  DispatchEditCaptured(frame, command,
       [weak, live, original, generation = action.generation] {
         return weak && live(original, generation);
       }, [completion = std::move(completion)](bool accepted) {
         completion(accepted ? "accepted" : "rejected:invalid");
-      }, std::nullopt, std::move(claim));
+      }, std::nullopt, std::move(claim), edit_sent_(frame));
 }
 
 std::string Actions::DispatchNow(Owner original, const stream::InteractionData& action,

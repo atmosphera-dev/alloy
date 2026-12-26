@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>AX_ORDER</title>
+<style>body { margin:0; } input, button, select, p, #wheel { position:absolute; margin:0; width:180px; height:40px; left:20px; } #wheel { left:300px; top:20px; }</style>
+<input aria-label="First field" id="first" style="top:20px">
+<input aria-label="Second field" id="second" value="old" style="top:80px">
+<button style="top:140px" onclick="report('press', {first: first.value, second: second.value, wheel: turned})">Press</button>
+<button style="top:200px" onclick="hold()">Hold page</button>
+<button style="left:300px; top:320px" onclick="addFrame()">Add frame</button>
+<p style="top:260px">one two</p>
+<select aria-label="List" style="top:320px"><option>First option</option><option>Second option</option></select>
+<div id="wheel"></div>
+<script>
+let turned = 0;
+function report(step, data) { fetch('/order?' + new URLSearchParams({step, ...data}), {keepalive: true}); }
+document.getElementById('wheel').addEventListener('wheel', event => { event.preventDefault(); turned += event.deltaY; }, {passive: false});
+document.addEventListener('copy', () => report('copy', {selected: String(getSelection()).includes('one two')}));
+first.addEventListener('focus', () => report('focus', {}));
+// A request that blocks the page's main thread until the server answers.
+function hold() {
+  const request = new XMLHttpRequest();
+  request.open('GET', '/hold', false);
+  request.send();
+}
+// The server can also ask for that, without any action in the page.
+fetch('/when-to-hold').then(hold);
+// A frame from another site. It has its own renderer, so it loads while this page is held.
+function addFrame() {
+  const frame = document.createElement('iframe');
+  frame.style = 'position:absolute; left:300px; top:200px; width:200px; height:100px';
+  frame.src = 'http://localhost:' + location.port + '/later.html';
+  document.body.append(frame);
+  report('frame', {});
+}
+</script>

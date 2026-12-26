@@ -1,0 +1,30 @@
+--- a/ui/base/clipboard/BUILD.gn
++++ b/ui/base/clipboard/BUILD.gn
+@@ -194,6 +194,7 @@
+   if (use_aura) {
+     if (use_ozone) {
+       sources += [
++        "alloy_desktop_clipboard.h",
+         "clipboard_factory_ozone.cc",
+         "clipboard_ozone.cc",
+         "clipboard_ozone.h",
+--- a/ui/base/clipboard/clipboard_ozone.cc
++++ b/ui/base/clipboard/clipboard_ozone.cc
+@@ -30,6 +30,7 @@
+ #include "build/build_config.h"
+ #include "clipboard_util.h"
+ #include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/base/clipboard/alloy_desktop_clipboard.h"
+ #include "ui/base/clipboard/clipboard_buffer.h"
+ #include "ui/base/clipboard/clipboard_constants.h"
+ #include "ui/base/clipboard/clipboard_metrics.h"
+@@ -265,7 +266,8 @@
+ 
+   void Offer(ClipboardBuffer buffer, PlatformClipboard::DataMap data_map) {
+     offered_data_[buffer] = data_map;
+-    platform_clipboard_->OfferClipboardData(buffer, data_map);
++    platform_clipboard_->OfferClipboardData(
++        buffer, AlloyDesktopClipboardData(std::move(data_map)));
+   }
+ 
+   void OnClipboardDataChanged(ClipboardBuffer buffer) {

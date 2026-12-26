@@ -192,9 +192,10 @@ is closed. One store of a record is open at a time; the next open waits.
 
 A lock asks the cookies first, because their last changes are nowhere else yet, and the
 other stores when those are saved, at the latest after one second. Every publication
-makes the whole profile durable and waits for the one before it. So while stores
-close, only data of the user may cost a publication of its own; what the browser
-notes down for itself goes with the last one or is left out.
+makes all of the profile durable that has reached the record files, and waits for the
+one before it. A `localStorage` change that still waits for its commit is not in it.
+So while stores close, only data of the user may cost a publication of its own; what
+the browser notes down for itself goes with the last one or is left out.
 
 Damage or an I/O error ends a profile in the order of row 1: pages, contexts, stores,
 keys. The files are closed before that begins. Until its context ends a page keeps all
@@ -238,10 +239,13 @@ never a key, a file or a path.
 - **Saving.** A save starts about one second after the first change and before a
   lock, for all sites in one publication. Only one save runs at a time. What changes
   meanwhile goes into the next one, so a flush, a deletion or a lock waits for two
-  saves at most. A killed process loses the changes of the last second and of a
-  running save, and changes of a site whose database was still being opened. The
-  databases do not sync by themselves: a publication is the content of all files at
-  one moment, so SQLite recovers as after a process end.
+  saves at most. If the database of a site is still being opened, it waits for the
+  save with that site's changes, and other sites can save more often meanwhile. When
+  a save fails, no flush is answered as if it had worked. A killed process loses the
+  changes of the last second and of a running save, and changes of a site whose
+  database was still being opened. The databases do not sync by themselves: a
+  publication is the content of all files at one moment, so SQLite recovers as after
+  a process end.
 - **"Session only" sites.** Their cookies are never written, so nothing is left
   after a crash or a kill either. When the setting is chosen for a site that has
   stored cookies, they are deleted from the record with the next save, about a
@@ -337,8 +341,8 @@ browser process: the storage service never gets files or keys. The code is
 | 4 | Damage | The profile closes with an error. The page gets no answer, the file is not changed, and no empty or in-memory database takes its place |
 | 5 | Full disk, site with a database | The profile stays open. New or longer values are refused the way values over the quota are. Values accepted just before are written when there is room, but are lost if the site or the profile is closed first |
 | 6 | Full disk, site without a database | The page sees empty storage and every value is refused. That lasts until its pages are closed, also when there is room again |
-| 7 | A database that cannot be opened for lack of room | Treated like damage: the profile closes with an error, the page gets no answer, and nothing is replaced |
-| 8 | Clearing, for example `Clear-Site-Data` | Removes the values also from the file. On a full disk it can fail, and Chromium's clearing has no way to report that. Deleting the site record can fail too when the disk has no room at all, but its result says so |
+| 7 | Full disk, and the site's database needs a new log file before it can be read. Rare, because a closed database keeps its empty log | The profile stays open. The page waits for its first answer, because empty storage would look like deleted data. Opening is tried again every 5 s and once more by a lock. If there is still no room then, what the page has sent is lost, and the stored values stay |
+| 8 | Clearing, for example `Clear-Site-Data` | Removes the values also from the file. On a full disk it can fail, and Chromium's clearing has no way to report that. Deleting the site record can fail too when the disk has no room at all, so look at its result |
 | 9 | Site set to "session only" | Stays in memory. What the record holds from before is deleted when a page of the origin next opens |
 | 10 | Embedded sites, nonce and cross-site-ancestor keys, other partitions, memory and stateless contexts | Never reach a record |
 
@@ -409,9 +413,16 @@ and cancellation. The inherited file-layer crash/integrity tests still run.
 sites after quit, lock, kill, deletion and decay. `--check site-data-whole` lets a page,
 a second tab, a worker and a service worker of each site write all stores at once while
 the profile or a site ends. The server notes each finished write, and the next process
+<<<<<<< HEAD
 must find it. This check also covers damage to every file of a store, also while pages
 navigate without a pause, a full disk, session-only and embedded sites, stores that stay
 in memory, and 300 sites, whose unlock and lock times it reports.
+=======
+must find it. After a kill that holds for IndexedDB and buckets; cookies and
+`localStorage` may miss their last moment. This check also covers damage to every file
+of a store, a full disk, session-only and embedded sites, stores that stay in memory,
+and 300 sites, whose unlock and lock times it reports.
+>>>>>>> origin/main
 
 `tools/profile_probe.py --check core` is the native API proof on the assigned
 build/test guest. It drives the generated C ABI and a C++ wrapper consumer

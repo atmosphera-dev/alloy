@@ -10,7 +10,8 @@
 namespace alloy::guest::integration {
 class Menus final : public CefContextMenuHandler {
  public:
-  explicit Menus(std::function<uint64_t()> generation);
+  using EditSent = std::function<std::function<void()>(CefRefPtr<CefFrame>)>;
+  Menus(std::function<uint64_t()> generation, EditSent edit_sent);
   ~Menus() override;
   bool RunContextMenu(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
       CefRefPtr<CefContextMenuParams>, CefRefPtr<CefMenuModel>,
@@ -32,6 +33,7 @@ class Menus final : public CefContextMenuHandler {
   bool Dispatch(int command);
   void Dismiss();
   const std::function<uint64_t()> generation_;
+  const EditSent edit_sent_;
   std::shared_ptr<Menu> current_;
   IMPLEMENT_REFCOUNTING(Menus);
 };

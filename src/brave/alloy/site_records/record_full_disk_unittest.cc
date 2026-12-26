@@ -162,6 +162,23 @@ TEST_F(RecordFullDiskTest, RefusedWriteChangesNothingAndDeletionWorks) {
   EXPECT_EQ(FileStatus::kOk, fs_->Lock());
 }
 
+TEST_F(RecordFullDiskTest, AnEmptyWriteNeedsNoRoom) {
+  std::shared_ptr<RecordFile> file;
+  ASSERT_EQ(FileStatus::kOk, fs_->OpenFile(cap_, kPurpose, "file", RecordOpen::kCreate, &file));
+  fs_->SetFreeSpaceForTesting([] { return DiskSpace{.bytes = 0}; });
+  EXPECT_EQ(FileStatus::kOk, file->Write(0, {}));
+  EXPECT_EQ(FileStatus::kOk, file->AppendBuffered({}));
+  EXPECT_EQ("", Read(file));
+  Clear();
+  // Also when content that was accepted before is still on its way.
+  ASSERT_EQ(FileStatus::kOk, file->AppendBuffered(base::as_byte_span(std::string_view("tail"))));
+  fs_->SetFreeSpaceForTesting([] { return DiskSpace{.bytes = 0}; });
+  EXPECT_EQ(FileStatus::kOk, file->AppendBuffered({}));
+  EXPECT_EQ(FileStatus::kOk, file->Write(0, {}));
+  EXPECT_EQ(FileStatus::kNoSpace, file->Write(0, base::as_byte_span(std::string_view("x"))));
+  EXPECT_EQ("tail", Read(file));
+}
+
 TEST_F(RecordFullDiskTest, AcceptedWorkKeepsItsRoomUntilItIsPublished) {
   const auto page = base::as_byte_span(std::string_view("page"));
   std::shared_ptr<RecordFile> file;
@@ -286,6 +303,44 @@ TEST_F(RecordFullDiskTest, SqliteKeepsWholeTransactionsWhereverTheDiskFills) {
     EXPECT_TRUE(finished);
     EXPECT_GT(kept, 0);
   }
+}
+
+// A store asks why a call failed. The answer is about that call, not about one that
+// was refused before it.
+TEST_F(RecordFullDiskTest, OnlyTheFailedCallTellsWhy) {
+  std::unique_ptr<RecordSqliteVfs> vfs;
+  ASSERT_EQ(FileStatus::kOk, RecordSqliteVfs::Create(fs_, cap_, kPurpose, &vfs));
+  sql::Database db(vfs->Options(sql::DatabaseOptions().set_wal_mode(true)), sql::test::kTestTag);
+  ASSERT_TRUE(db.Open(base::FilePath("/db")));
+  ASSERT_TRUE(db.Execute("PRAGMA synchronous=FULL"));
+  ASSERT_TRUE(db.Execute("CREATE TABLE t(v TEXT)"));
+  Fill();
+  EXPECT_FALSE(db.Execute("INSERT INTO t VALUES('refused')"));
+  EXPECT_EQ(FileStatus::kNoSpace, vfs->StatusOf(db.GetErrorCode()));
+  Clear();
+  EXPECT_EQ(FileStatus::kNoSpace, vfs->last_status());
+  // The content is damaged, whatever the disk said before.
+  EXPECT_EQ(FileStatus::kIntegrity, vfs->StatusOf(SQLITE_CORRUPT_VTAB));
+  EXPECT_EQ(FileStatus::kIntegrity, vfs->StatusOf(SQLITE_NOTADB));
+  // The files did what was asked.
+  EXPECT_EQ(FileStatus::kOk, vfs->StatusOf(SQLITE_ERROR));
+  EXPECT_EQ(FileStatus::kOk, vfs->StatusOf(SQLITE_IOERR_WRITE));
+  EXPECT_EQ(FileStatus::kBusy, vfs->StatusOf(SQLITE_BUSY_SNAPSHOT));
+  // A name that is not there is no fault, but it is an I/O error for SQLite.
+  sqlite3* missing = nullptr;
+  EXPECT_EQ(SQLITE_CANTOPEN, sqlite3_open_v2("/missing", &missing, SQLITE_OPEN_READONLY, vfs->name()));
+  sqlite3_close(missing);
+  EXPECT_EQ(FileStatus::kNotFound, vfs->StatusOf(SQLITE_CANTOPEN));
+  Fill();
+  EXPECT_FALSE(db.Execute("INSERT INTO t VALUES('refused')"));
+  Clear();
+  EXPECT_EQ(FileStatus::kNotFound, vfs->StatusOf(SQLITE_CANTOPEN));
+  // Nothing can be said about the content of a locked record.
+  ASSERT_EQ(FileStatus::kOk, fs_->Lock());
+  EXPECT_FALSE(db.Execute("INSERT INTO t VALUES('late')"));
+  EXPECT_EQ(FileStatus::kDenied, vfs->StatusOf(db.GetErrorCode()));
+  EXPECT_EQ(FileStatus::kDenied, vfs->StatusOf(SQLITE_ERROR));
+  db.Close();
 }
 
 TEST_F(RecordFullDiskTest, LevelDbAndCacheReportItToo) {

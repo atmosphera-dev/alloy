@@ -22,6 +22,6 @@ interface AlloyCookieStore {
   Delete(CanonicalCookie cookie);
 
   // Answers once the browser has seen every earlier message and has saved the
-  // changes that it keeps.
+  // changes that it keeps. Like a load, it is never answered when that fails.
   Flush() => ();
 };

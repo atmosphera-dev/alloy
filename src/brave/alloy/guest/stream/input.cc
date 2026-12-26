@@ -212,11 +212,9 @@ void Input::RetireTarget(const std::string& identity, std::function<void()> lost
   referee_->RetireTickets(tickets);
   if (lost) CaptureLost(identity, std::move(lost));
 }
-void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
-                      bool visible, const CefRect& popup, CefRefPtr<CefBrowser> browser, bool document_ready,
-                      InteractionData input, std::function<uint64_t()> clock, Receipt receipt,
-                      DeliveryCheck check, std::function<SendKey()> bind_key,
-                      const ProviderReply& provider_reply) {
+ViewReferee::Ticket Input::Admit(Owner owner, const InteractionData& input, Receipt receipt,
+                                 const DeliveryCheck& check, const std::function<uint64_t()>& clock,
+                                 const ProviderReply& provider_reply) {
   const auto ticket = referee_->AdmitNativeInteraction(
       Feature::kStream, {owner, input.generation, ViewReferee::Kind::kInteraction, input.id},
       [owner, value = input, receipt](const ViewReferee::Claim& claim) mutable {
@@ -225,10 +223,27 @@ void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
         receipt(owner, std::move(value));
       }, provider_reply);
   if (!ticket) {
-    input.dispatch_us = 0; input.outcome = "retired";
-    receipt(owner, std::move(input));
-    return;
+    auto ended = input;
+    ended.dispatch_us = 0; ended.outcome = "retired";
+    receipt(owner, std::move(ended));
+    return 0;
   }
+  if (input.id <= last_id_) {
+    const bool live = !check || check();
+    referee_->ResolveWithClaim(ticket, live
+        ? ViewReferee::Claim{ViewReferee::Outcome::kDelivered,
+                             ViewReferee::ActionResult{clock(), "rejected:event-order"}}
+        : ViewReferee::Claim{ViewReferee::Outcome::kRetired});
+    return 0;
+  }
+  last_id_ = input.id;
+  return ticket;
+}
+void Input::Dispatch(ViewReferee::Ticket ticket, Owner owner, uint64_t generation, const CefRect& view,
+                      bool visible, const CefRect& popup, CefRefPtr<CefBrowser> browser, bool document_ready,
+                      InteractionData input, std::function<uint64_t()> clock,
+                      DeliveryCheck check, std::function<SendKey()> bind_key) {
+  if (!referee_->Pending(ticket)) return;  // Retired while it waited.
   auto retire = [&] {
     referee_->Resolve(ticket, ViewReferee::Outcome::kRetired);
   };
@@ -237,8 +252,6 @@ void Input::Dispatch(Owner owner, uint64_t generation, const CefRect& view,
     referee_->ResolveWithClaim(ticket, {ViewReferee::Outcome::kDelivered,
         ViewReferee::ActionResult{clock(), std::string("rejected:") + reason}});
   };
-  if (input.id <= last_id_) { reject("event-order"); return; }
-  last_id_ = input.id;
   if (input.document != owner.document || input.generation != generation) {
     retire(); return;
   }

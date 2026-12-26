@@ -29,6 +29,10 @@ class StoragePartitionImpl;
 CONTENT_EXPORT scoped_refptr<alloy::site_records::RecordStores>
 GetAlloyRecordStores(StoragePartitionImpl& partition);
 
+// Whether this partition has records that nobody can read now, because the profile is
+// locked. What they hold is not gone.
+CONTENT_EXPORT bool HasLockedAlloyRecords(StoragePartitionImpl& partition);
+
 // The persistent store for the cookie jar of this partition's own network
 // context, under the same conditions. Invalid means that cookies stay in memory.
 // The contexts of embedded state never ask.

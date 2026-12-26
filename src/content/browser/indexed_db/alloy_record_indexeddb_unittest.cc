@@ -198,6 +198,11 @@ class AlloyRecordIndexedDbTest : public IndexedDBTestBase {
     bucket_ = context;
     return context->backing_store();
   }
+  // What indexedDB.databases() and deleteDatabase() do in a bucket that is not open.
+  static std::pair<Status, DatabaseError> OpenExisting(BucketContext& context) {
+    auto opened = context.InitBackingStore(/*create_if_missing=*/false);
+    return {std::get<0>(opened), std::get<1>(opened)};
+  }
   std::vector<PartitionedLock> Lock() {
     base::RunLoop loop;
     PartitionedLockHolder holder;
@@ -656,6 +661,31 @@ TEST_F(AlloyRecordIndexedDbTest, UnreadableDatabaseIsAnErrorAndStaysUnchanged) {
   file.reset();
 }
 
+TEST_F(AlloyRecordIndexedDbTest, DamageIsAnErrorAlsoAfterAFullDisk) {
+  const auto bucket = Bucket("https://alpha.test");
+  auto* store = Store(bucket);
+  auto open = Create(store, u"open", "value", "");
+  ASSERT_TRUE(open && Create(store, u"damaged", "value", ""));
+  task_environment_.FastForwardBy(sqlite::DatabaseConnection::GetDestructionGracePeriodForTesting() +
+                                  base::Seconds(1));
+  task_environment_.RunUntilIdle();
+  files_->SetFreeSpaceForTesting([] { return sr::DiskSpace{.bytes = 1024}; });
+  EXPECT_FALSE(Put(*open, 1, "refused", ""));
+  EXPECT_TRUE(errors_.empty());
+  files_->SetFreeSpaceForTesting({});
+  // Both databases have the same lease, and so the same files below them.
+  const auto name = base::NumberToString(bucket.id.value()) + "/" + DatabaseNameToFileName(u"damaged").value();
+  std::shared_ptr<sr::RecordFile> file;
+  ASSERT_EQ(sr::FileStatus::kOk, files_->OpenFile(Record("https://alpha.test"), kPurpose, name,
+                                                  sr::RecordOpen::kOpen, &file));
+  ASSERT_EQ(sr::FileStatus::kOk, file->Write(0, std::vector<uint8_t>(8192, 0x5a)));
+  file.reset();
+  EXPECT_FALSE(Open(store, u"damaged"));
+  ASSERT_FALSE(errors_.empty());
+  EXPECT_EQ(sr::FileStatus::kIntegrity, errors_.front());
+  EXPECT_EQ("value", Read(*open));
+}
+
 TEST_F(AlloyRecordIndexedDbTest, DamagedCiphertextIsAnErrorAndStaysUnchanged) {
   const auto bucket = Bucket("https://alpha.test");
   ASSERT_TRUE(Create(Store(bucket), u"db", "value", std::string(40000, 'b')));
@@ -755,13 +785,42 @@ TEST_F(AlloyRecordIndexedDbTest, DatabaseThatCannotBeRemovedKeepsItsLog) {
   add(path.Append("inside"));
   add(wal);
   EXPECT_FALSE(databases->DeleteDatabase(path));
-  EXPECT_TRUE(databases->Exists(wal));
+  EXPECT_EQ(true, databases->Exists(wal));
   ASSERT_EQ(sr::FileStatus::kOk, files_->Remove(shard->capability(), kPurpose, path.value(), true));
   EXPECT_TRUE(databases->DeleteDatabase(path));
-  EXPECT_FALSE(databases->Exists(wal));
+  EXPECT_EQ(false, databases->Exists(wal));
   errors_.clear();
   databases.reset();
   shard.reset();
+}
+
+// A page that asks while the profile is being locked must not hear "not found": it would
+// take its data for deleted, and deleteDatabase() would report success.
+TEST_F(AlloyRecordIndexedDbTest, WhatCannotBeReadIsNotMissing) {
+  const auto bucket = Bucket("https://alpha.test"), empty = Bucket("https://alpha.test", "empty");
+  ASSERT_TRUE(Create(Store(bucket), u"db", "value", ""));
+  factory_remote_.reset();
+  CloseIdle();
+  // A store that has not opened any of its databases yet.
+  auto* store = Store(bucket);
+  const auto exists = [&](const char16_t* name) { return store->DatabaseExists(name); };
+  ASSERT_TRUE(exists(u"db").has_value() && exists(u"other").has_value());
+  EXPECT_TRUE(*exists(u"db"));
+  EXPECT_FALSE(*exists(u"other"));
+  mojo::Remote<blink::mojom::IDBFactory> page;
+  auto* unopened = Bind(empty, page);
+  ASSERT_TRUE(unopened);
+  EXPECT_TRUE(OpenExisting(*unopened).first.IsNotFound());
+  ASSERT_EQ(sr::FileStatus::kOk, files_->Lock());
+  EXPECT_FALSE(exists(u"db").has_value());
+  EXPECT_FALSE(exists(u"other").has_value());
+  EXPECT_FALSE(store->GetDatabaseNamesAndVersions().has_value());
+  const auto [status, error] = OpenExisting(*unopened);
+  EXPECT_FALSE(status.ok());
+  EXPECT_FALSE(status.IsNotFound());
+  EXPECT_NE(blink::mojom::IDBException::kNoError, error.code());
+  // A lock is expected. It is not a fault of the profile.
+  EXPECT_TRUE(errors_.empty());
 }
 
 TEST_F(AlloyRecordIndexedDbTest, FullDiskFailsTheTransactionAndLosesNothing) {

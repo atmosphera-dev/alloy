@@ -12,6 +12,8 @@ of storage buckets and settings. Its other data lives in memory and ends with th
 context: [what an encrypted profile keeps](profile-modes.md#what-an-encrypted-profile-keeps).
 Deleting or decaying a record removes both, also while its pages and workers still
 write. A process that dies during a deletion leaves the site either complete or gone.
+Complete does not include the last changes of cookies and `localStorage`, which any
+[kill can lose](profile-modes.md#what-an-encrypted-profile-keeps).
 
 ## List
 

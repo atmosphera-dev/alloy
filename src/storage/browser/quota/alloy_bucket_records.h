@@ -52,8 +52,9 @@ class AlloyBucketRecords {
   // make a new site record. A bucket of the same key and name that is there already
   // stays, and `row` becomes that one: both tables must name the same files. Update
   // changes the row as the record has it now, and UpdateTimes only the times and use
-  // counts, never backwards: the rest of a table can be out of date. Both skip rows that are no longer kept, so it never
-  // brings a deleted bucket back. Remove also succeeds when the site is gone.
+  // counts, never backwards: the rest of a table can be out of date. Neither brings a
+  // deleted bucket back: Update fails, and UpdateTimes skips it. Remove also succeeds
+  // when the site is gone.
   virtual bool Create(Row* row) = 0;
   virtual bool Update(const blink::StorageKey& key, int64_t id,
                       base::FunctionRef<void(Row&)> change) = 0;

@@ -59,7 +59,8 @@ struct Menus::Menu {
   std::function<void(int, cef_event_flags_t)> finish;
 };
 
-Menus::Menus(std::function<uint64_t()> generation) : generation_(std::move(generation)) {}
+Menus::Menus(std::function<uint64_t()> generation, EditSent edit_sent)
+    : generation_(std::move(generation)), edit_sent_(std::move(edit_sent)) {}
 Menus::~Menus() { Dismiss(); }
 
 bool Menus::Offer(CefRefPtr<CefFrame> frame, bool quick,
@@ -184,7 +185,7 @@ bool Menus::Dispatch(int command) {
     const auto document = menu->document;
     DispatchEditCaptured(menu->frame, command,
         [document] { return content::AlloyDocumentStateAdmitted(document.AsRenderFrameHostIfValid()); },
-        [](bool) {}, menu->edit_context);
+        [](bool) {}, menu->edit_context, {}, edit_sent_(menu->frame));
     return true;
   }
   return !NativeCommand(command);

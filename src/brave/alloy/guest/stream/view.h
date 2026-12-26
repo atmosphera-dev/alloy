@@ -6,6 +6,7 @@
 #include <array>
 #include <functional>
 #include "base/time/time.h"
+#include "brave/alloy/guest/session/action_order.h"
 #include "brave/alloy/guest/session/extensions.h"
 #include "brave/alloy/guest/stream/input.h"
 #include "brave/alloy/guest/stream/picture_pools.h"
@@ -23,7 +24,7 @@ class View {
          std::string gpu_adapter = {}, bool gpu_frames = false,
          std::function<void()> gpu_pictures_lost = {},
          std::function<void(bool)> picture_progress = {},
-         std::shared_ptr<ViewReferee> referee = {});
+         std::shared_ptr<ViewReferee> referee = {}, InOrder in_order = {});
   void Bind(CefRefPtr<CefBrowser> browser);
   bool InitialGeometry(int width, int height, double scale);
   bool started() const { return started_ && !retired_; }
@@ -86,6 +87,7 @@ class View {
   const std::function<std::optional<uint64_t>(base::TimeTicks)> reference_clock_;
   const std::function<void()> gpu_pictures_lost_;
   const std::function<void(bool)> picture_progress_;
+  const InOrder in_order_;
 };
 }  // namespace alloy::guest::stream
 #endif

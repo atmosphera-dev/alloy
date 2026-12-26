@@ -48,12 +48,15 @@ class CONTENT_EXPORT AlloyRecordLocalStorage
   // The usage of all keys, or nothing when it cannot be read now.
   using Usage = std::optional<std::vector<storage::mojom::StorageUsageInfoPtr>>;
   using UsageCallback = base::OnceCallback<void(Usage)>;
-  // False when the values may still be on the disk and readable.
+  // False when the values may still be on the disk, also in a locked record.
   using DeletedCallback = base::OnceCallback<void(bool)>;
   static constexpr char kFileName[] = "LocalStorage";
   static constexpr base::TimeDelta kIdleTime = base::Seconds(10);
   // Databases of all sites that stay open for `kIdleTime` without a page.
   static constexpr size_t kIdleStores = 16;
+  // How long pages wait for the next attempt to open a database that is there, but
+  // cannot be opened on a full disk.
+  static constexpr base::TimeDelta kRetryTime = base::Seconds(5);
 
   // Any origin of the record. The methods below may be called on any sequence;
   // callbacks run on the sequence of the caller.
@@ -65,7 +68,8 @@ class CONTENT_EXPORT AlloyRecordLocalStorage
   void Bind(const blink::StorageKey& key,
             mojo::PendingReceiver<blink::mojom::StorageArea> receiver);
   // The next two never create a database. `done` always runs. A record that is
-  // locked or deleted has no usage and counts as deleted.
+  // deleted has no usage and counts as deleted. A locked one gives no usage, and its
+  // values are still there.
   void GetUsage(UsageCallback done);
   void Delete(const blink::StorageKey& key, DeletedCallback done);
   // The context or the record is gone. What pages have sent until their pipes
@@ -99,7 +103,8 @@ class CONTENT_EXPORT AlloyRecordLocalStorage
   base::ScopedClosureRunner StartOperation();
   void OnOpened(alloy::site_records::FileStatus status,
                 scoped_refptr<alloy::site_records::RecordShard> shard);
-  void OnFailed();
+  void OnFailed(alloy::site_records::FileStatus status);
+  void RetryOpen();
   // True when no page can still send or wait for anything.
   bool Unused() const;
   void MaybeClose();
@@ -120,6 +125,8 @@ class CONTENT_EXPORT AlloyRecordLocalStorage
   std::set<std::unique_ptr<Area>, base::UniquePtrComparator> areas_;
   std::unique_ptr<IdleSlot> idle_slot_;
   base::OneShotTimer idle_timer_;
+  // Runs while the full disk keeps an existing database from being opened.
+  base::OneShotTimer retry_timer_;
   // Set by End() until everything is closed.
   scoped_refptr<AlloyRecordLocalStorage> self_;
   base::WeakPtrFactory<AlloyRecordLocalStorage> weak_factory_{this};
@@ -134,7 +141,7 @@ CONTENT_EXPORT bool BindAlloyRecordLocalStorage(
     mojo::PendingReceiver<blink::mojom::StorageArea>& receiver);
 
 // UI-only. Deletes one key from its record, if it has one there. `done` gets false
-// when the values may still be there, for example on a full disk.
+// when the values may still be there, for example on a full disk or after a lock.
 CONTENT_EXPORT void DeleteAlloyRecordLocalStorage(StoragePartitionImpl& partition,
                                                   const blink::StorageKey& key,
                                                   base::OnceCallback<void(bool)> done);

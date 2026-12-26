@@ -184,17 +184,64 @@ def assign_tone_slots(onsets, video_anchors):
     return assigned
 
 
+def fit_line(offsets):
+    """The change along the best straight line, and what the line leaves unexplained."""
+    middle = statistics.fmean(slot for slot, _ in offsets)
+    mean = statistics.fmean(value for _, value in offsets)
+    slope = (sum((slot - middle) * (value - mean) for slot, value in offsets) /
+             sum((slot - middle) ** 2 for slot, _ in offsets))
+    return (slope * (offsets[-1][0] - offsets[0][0]),
+            sum((value - mean - slope * (slot - middle)) ** 2 for slot, value in offsets))
+
+
+def spread(values):
+    mean = statistics.fmean(values)
+    return sum((v - mean) ** 2 for v in values)
+
+
+def fit_step(values):
+    """The best single jump between two constant levels: where the second level begins,
+    and what the jump leaves unexplained."""
+    def error(at):
+        return spread(values[:at]) + spread(values[at:])
+    at = min(range(1, len(values)), key=error)
+    return at, error(at)
+
+
+def drift_change(offsets):
+    """How far audio and video move apart over all pairs, and whether they do it gradually.
+    Each pair is its slot in the source and its offset. Slots can be missing.
+
+    Good runs jump by about 10 ms from pair to pair, and WebRTC often corrects the sync
+    once more by 15 to 20 ms, in one step. A drift is gradual instead. So when a line
+    explains the pairs better than one step does, the change is what the line covers.
+    Otherwise it is the distance between the two levels or between the medians of the
+    first and the last third, whichever is larger.
+    """
+    values = [value for _, value in offsets]
+    change, line_error = fit_line(offsets)
+    at, error = fit_step(values)
+    if line_error <= error:
+        return change, True
+    third = len(values) // 3
+    changes = [statistics.median(last) - statistics.median(first) for first, last in (
+        (values[:at], values[at:]), (values[:third], values[-third:]))]
+    return max(changes, key=abs), False
+
+
 def cue_statistics(offsets):
-    """Exact M4 cue statistics (tools/guest_test_support/media/numbered_av.py)."""
+    """M4 cue statistics (tools/guest_test_support/media/numbered_av.py) for few pairs."""
     width = min(10, max(1, len(offsets) // 4))
     first = statistics.median(v for _, v in offsets[:width])
     last = statistics.median(v for _, v in offsets[-width:])
+    change, gradual = drift_change(offsets)
     return {
         'pairs': len(offsets),
         'max_abs_offset_us': max(abs(v) for _, v in offsets),
         'first_offset_us': round(first, 1),
         'last_offset_us': round(last, 1),
-        'drift_change_us': round(last - first, 1),
+        'drift_change_us': round(change, 1),
+        'gradual': gradual,
         'offsets_us': [round(v, 1) for _, v in offsets],
     }
 
@@ -209,6 +256,9 @@ def check_av_sync(video_anchors, onsets, warmup_us=WARMUP_US, sync_ready_us=None
         return False, {'error': 'missing video anchors or audio onsets'}
     slots = [m for m, _, _ in assigned]
     slots_increasing = all(b > a for a, b in zip(slots, slots[1:]))
+    if not slots_increasing:
+        return False, {'error': 'audio slots out of order', 'rules': {'slots_increasing': False},
+                       'slots': slots}
     first_src = assigned[0][0] * SLOT_PERIOD_US + ONSET_OFFSET_US
     all_pairs = []
     steady_pairs = []
@@ -229,14 +279,13 @@ def check_av_sync(video_anchors, onsets, warmup_us=WARMUP_US, sync_ready_us=None
     if len(steady_pairs) < MIN_SYNC_PAIRS:
         return False, {
             'error': 'too few steady pairs',
-            'slots_increasing': slots_increasing,
             'all_pairs': len(all_pairs),
             'steady_pairs': len(steady_pairs),
             'all_offsets_us': [round(v, 1) for _, v in all_pairs],
         }
     stats = cue_statistics(steady_pairs)
     rules = {
-        'slots_increasing': slots_increasing,
+        'slots_increasing': True,
         'enough_pairs': stats['pairs'] >= MIN_SYNC_PAIRS,
         'max_abs_offset': stats['max_abs_offset_us'] <= MAX_ABS_OFFSET_US,
         'drift_change': abs(stats['drift_change_us']) <= MAX_ABS_DRIFT_US,

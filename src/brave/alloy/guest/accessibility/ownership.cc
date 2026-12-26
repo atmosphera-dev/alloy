@@ -3,14 +3,17 @@
 #include "brave/alloy/guest/accessibility/ownership.h"
 #include <algorithm>
 #include <limits>
+#include <utility>
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/strings/string_number_conversions.h"
 #include "brave/alloy/guest/accessibility/ax_actions.h"
 #include "cef/libcef/browser/browser_host_base.h"
+#include "content/browser/renderer_host/render_frame_host_impl.h"
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
+#include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "ui/accessibility/ax_enum_util.h"
 #include "ui/accessibility/ax_event_intent.h"
 #include "ui/accessibility/ax_node.h"
@@ -18,14 +21,17 @@
 namespace alloy::guest::accessibility {
 Connector::Connector(Owner owner, CefRefPtr<CefBrowser> browser,
                        std::function<Geometry()> geometry,
-                       std::function<uint64_t()> clock, Event event)
+                       std::function<uint64_t()> clock, Event event,
+                       std::shared_ptr<ViewReferee> referee, InOrder in_order)
     : content::WebContentsObserver(CefBrowserHostBase::FromBrowser(browser)->GetWebContents()),
       owner_(owner), browser_(browser), geometry_(std::move(geometry)),
-      clock_(std::move(clock)), event_(std::move(event)) {}
+      clock_(std::move(clock)), event_(std::move(event)),
+      referee_(std::move(referee)), in_order_(std::move(in_order)) {}
 Connector::~Connector() = default;
 void Connector::SetOwner(Owner owner) {
   if (retired_ || owner == owner_) return;
   owner_ = owner;
+  unanswered_.Reset();
   trees_.Clear(); pending_frames_.clear();
   if (started_) { Publish(true); ResetNative(); }
 }
@@ -50,8 +56,27 @@ void Connector::ResetNative() {
   if (!browser_ || retired_) return;
   // Pinned CEF selects kAXModeWebContentsOnly for OSR. It deliberately does
   // not create BrowserAccessibilityManager/platform accessible objects.
+  answers_->restarting = true;
   browser_->GetHost()->SetAccessibilityState(STATE_DISABLED);
+  answers_->restarting = false;
   browser_->GetHost()->SetAccessibilityState(STATE_ENABLED);
+  // The new pipe of a frame queues behind the old one. A question about a point
+  // outside the page has no effect there.
+  for (auto& [tree, performed] : std::exchange(answers_->cut_off, {})) {
+    auto* frame = content::RenderFrameHost::FromAXTreeID(tree);
+    if (!frame || !frame->IsRenderFrameLive()) { performed(); continue; }
+    static_cast<content::RenderFrameHostImpl*>(frame)->AccessibilityHitTest(gfx::Point(-1, -1),
+        ax::mojom::Event::kNone, 0, mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+            base::BindOnce([](std::function<void()> answered, ui::AXPlatformTreeManager*,
+                              ui::AXNodeID) { answered(); }, Answer(tree, performed)),
+            nullptr, ui::kInvalidAXNodeID));
+  }
+}
+std::function<void()> Connector::Answer(const ui::AXTreeID& tree, std::function<void()> performed) {
+  return [answers = answers_, tree, performed = std::move(performed)] {
+    if (answers->restarting) answers->cut_off.emplace_back(tree, performed);
+    else performed();
+  };
 }
 void Connector::Call(Owner owner, const std::string& operation,
                        const std::string& payload, ProviderReply reply) {
@@ -64,7 +89,8 @@ void Connector::Call(Owner owner, const std::string& operation,
     Publish(true);
   } else if (operation == "action") {
     if (!started_) { reply(ProviderResult::kFailed, {}); return; }
-    Action(payload);
+    Action(payload, std::move(reply));
+    return;
   } else { reply(ProviderResult::kUnavailable, {}); return; }
   reply(ProviderResult::kOk, {});
 }
@@ -182,9 +208,27 @@ void Connector::RenderFrameHostStateChanged(content::RenderFrameHost*,
 }
 void Connector::OnWebContentsFocused(content::RenderWidgetHost*) { if (started_ && !retired_) Publish(true); }
 void Connector::OnWebContentsLostFocus(content::RenderWidgetHost*) { if (started_ && !retired_) Publish(true); }
-void Connector::Action(const std::string& payload) {
+void Connector::Action(const std::string& payload, ProviderReply reply) {
   stream::InteractionData input;
-  if (!stream::UnpackInteraction(payload, &input) || !stream::FitsInteraction(input)) return;
+  if (!stream::UnpackInteraction(payload, &input) || !stream::FitsInteraction(input)) {
+    reply(ProviderResult::kFailed, {}); return;
+  }
+  const auto receipt = InteractionReceipt(event_, owner_, input, reply);
+  const auto ticket = referee_->AdmitNativeInteraction(Feature::kAccessibility,
+      {owner_, input.generation, ViewReferee::Kind::kInteraction, input.id}, receipt, reply);
+  if (!ticket) { receipt({ViewReferee::Outcome::kRetired}); return; }
+  if (input.id <= last_action_) {
+    referee_->ResolveWithClaim(ticket, {ViewReferee::Outcome::kDelivered,
+        ViewReferee::ActionResult{clock_(), "rejected:event-order"}});
+    return;
+  }
+  last_action_ = input.id;
+  const auto details = base::JSONReader::ReadDict(input.details, base::JSON_PARSE_RFC);
+  const auto* tree = details ? details->FindString("tree") : nullptr;
+  in_order_(tree ? *tree : std::string(), [this, ticket, input] { Perform(ticket, input); });
+}
+void Connector::Perform(ViewReferee::Ticket ticket, const stream::InteractionData& input) {
+  if (!referee_->Pending(ticket)) return;  // Retired while it waited.
   std::string reason;
   auto details = base::JSONReader::ReadDict(input.details, base::JSON_PARSE_RFC);
   auto action = details ? ParseAction(*details) : std::nullopt;
@@ -192,8 +236,7 @@ void Connector::Action(const std::string& payload) {
   uint64_t tree_generation = 0, node_generation = 0;
   const auto* tree_epoch = details ? details->FindString("tree_generation") : nullptr;
   const auto* node_epoch = details ? details->FindString("node_generation") : nullptr;
-  if (input.id <= last_action_) reason = "event-order";
-  else if (input.document != owner_.document || input.generation != geometry.generation || !geometry.ready)
+  if (input.document != owner_.document || input.generation != geometry.generation || !geometry.ready)
     reason = "stale-generation";
   else if (input.kind != "ax" || input.surface || input.dispatch_us || !input.outcome.empty() ||
            !action || !tree_epoch || !node_epoch ||
@@ -203,13 +246,18 @@ void Connector::Action(const std::string& payload) {
                             action->target_node_id, node_generation)) reason = "stale-node";
   auto* frame = reason.empty() ? Frame(action->target_tree_id) : nullptr;
   if (reason.empty() && !frame) reason = "retired-frame";
-  last_action_ = std::max(last_action_, input.id);
-  input.dispatch_us = clock_();
-  if (reason.empty()) {
-    frame->AccessibilityPerformAction(*action);
-    input.outcome = "accepted";
-  } else input.outcome = "rejected:" + reason;
-  std::string receipt;
-  if (stream::PackInteraction(input, &receipt)) event_(owner_, stream::kInteractionOperation, std::move(receipt));
+  if (!reason.empty()) {
+    referee_->ResolveWithClaim(ticket, {ViewReferee::Outcome::kDelivered,
+        ViewReferee::ActionResult{clock_(), "rejected:" + reason}});
+    return;
+  }
+  referee_->CommitWithClaim(ticket,
+      {ViewReferee::Outcome::kDelivered, ViewReferee::ActionResult{clock_(), "accepted"}}, {},
+      [this, frame, action = *action] {
+        static_cast<content::RenderFrameHostImpl*>(frame)->AlloyAccessibilityPerformAction(
+            action, base::BindOnce([](std::function<void()> performed) { performed(); },
+                                   Answer(action.target_tree_id,
+                                          unanswered_.Sent(action.target_tree_id.ToString()))));
+      });
 }
 }  // namespace alloy::guest::accessibility

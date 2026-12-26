@@ -45,7 +45,7 @@ View::View(Owner owner, int width, int height, StreamEvent event,
             std::string gpu_adapter, bool gpu_frames,
             std::function<void()> gpu_pictures_lost,
             std::function<void(bool)> picture_progress,
-            std::shared_ptr<ViewReferee> referee)
+            std::shared_ptr<ViewReferee> referee, InOrder in_order)
      : owner_(owner), width_(width), height_(height),
         referee_(referee ? std::move(referee) : std::make_shared<ViewReferee>(owner.view)),
         pictures_(referee_), gpu_adapter_(std::move(gpu_adapter)), gpu_frames_(gpu_frames),
@@ -53,7 +53,7 @@ View::View(Owner owner, int width, int height, StreamEvent event,
        resource_(std::move(resource)), clock_(std::move(clock)),
        reference_clock_(std::move(reference_clock)),
        gpu_pictures_lost_(std::move(gpu_pictures_lost)),
-       picture_progress_(std::move(picture_progress)) {}
+       picture_progress_(std::move(picture_progress)), in_order_(std::move(in_order)) {}
 void View::Bind(CefRefPtr<CefBrowser> browser) { browser_ = browser; }
 bool View::PixelSize(CefSize& size) const {
   gfx::Size pixels;
@@ -337,10 +337,16 @@ void View::Call(const Owner& owner, const std::string& operation,
       if (PackInteraction(value, &packed)) event(original, kInteractionOperation, std::move(packed));
       reply(ProviderResult::kOk, {});
     };
-    // Capture the native key target only if Input commits a shared key effect.
-    auto bind_key = [browser = browser_] { return BindNativeKey(browser); };
-    input_.Dispatch(owner, generation_, rect(), popup_visible_, popup_, browser_, document_ready,
-                    std::move(input), clock_, std::move(receipt), std::move(check), std::move(bind_key), reply);
+    const auto ticket = input_.Admit(owner, input, std::move(receipt), check, clock_, reply);
+    if (!ticket) return;
+    const auto kind = input.kind;
+    auto send = [this, ticket, owner, document_ready, input = std::move(input), check = std::move(check)]() mutable {
+      // Capture the native key target only if Input commits a shared key effect.
+      auto bind_key = [browser = browser_] { return BindNativeKey(browser); };
+      input_.Dispatch(ticket, owner, generation_, rect(), popup_visible_, popup_, browser_, document_ready,
+                      std::move(input), clock_, std::move(check), std::move(bind_key));
+    };
+    if (in_order_) in_order_(kind, std::move(send)); else send();
     return;
   } else if (operation == "presentation-timing") {
     uint64_t timing[10] = {};

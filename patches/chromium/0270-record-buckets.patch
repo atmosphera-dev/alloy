@@ -1,8 +1,8 @@
 --- a/content/browser/BUILD.gn
 +++ b/content/browser/BUILD.gn
-@@ -3708,6 +3708,7 @@
-   deps += [ "//brave/alloy/site_records:embedded_state" ]
-   deps += [ "//brave/alloy/site_records:native_profile_configuration" ]
+@@ -3712,6 +3712,7 @@
+     "dom_storage/alloy_record_local_storage.h",
+   ]
    sources += [ "alloy_record_stores.cc", "alloy_record_stores.h" ]
 +  sources += [ "quota/alloy_record_buckets.cc", "quota/alloy_record_buckets.h" ]
    deps += [ "//brave/alloy/site_records:record_cookie_store" ]

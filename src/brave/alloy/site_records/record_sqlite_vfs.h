@@ -36,6 +36,11 @@ class RecordSqliteVfs {
   // loses nothing: every commit is in the log, which can still be written, and the
   // next connection reads it.
   void StopCheckpoints();
+  // For databases opened from now on: closing one empties its write-ahead log but
+  // keeps the name. A full disk has no room for a new name, so without this a
+  // database that was closed cleanly could not even be read. Needs
+  // PRAGMA journal_size_limit=0.
+  void KeepLogName();
   sqlite3_vfs* vfs_for_testing();
 
  private:

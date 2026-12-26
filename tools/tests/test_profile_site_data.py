@@ -30,6 +30,11 @@ class SiteDataTest(unittest.TestCase):
         self.assertEqual('value', wanted['cookie'])
         self.assertIsNone(wanted['local'])
 
+    def test_only_local_storage_has_a_last_word(self):
+        with mock.patch.object(site_data, 'KEPT', ('cookie', 'local')):
+            wanted = site_data.kept(site_data.last({HTTP:'value'}))[HTTP]
+        self.assertEqual(('value', 'sdmark_last_http_alpha.test', None), (wanted['cookie'], wanted['local'], wanted['idb']))
+
     def test_lost_and_unexpected_values_both_fail(self):
         found = {HTTP:{kind:None for kind in site_data.KINDS} | {'local':'value'}}
         with mock.patch.object(site_data, 'KEPT', ('cookie',)):

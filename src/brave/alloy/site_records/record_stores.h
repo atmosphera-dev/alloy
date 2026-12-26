@@ -46,14 +46,15 @@ class RecordShard final : public base::RefCountedThreadSafe<RecordShard> {
   RecordFileSystem& files() const { return *files_; }
   // Selects this record's encrypted files for a native SQLite database.
   sql::DatabaseOptions Options(sql::DatabaseOptions options = {}) const;
-  // The first failure of this record's files, which SQLite only knows as an I/O
-  // error. It tells a lock or a deletion from damage.
-  FileStatus last_status() const { return vfs_->last_status(); }
   // Leaves each write-ahead log as it is from now on, for a quick close.
   void StopCheckpoints() const { vfs_->StopCheckpoints(); }
   // Damage and I/O faults close the profile. Expected refusals after a lock or a
   // deletion are ignored, and so is a full disk.
   void ReportError(FileStatus status) const;
+  // The first failure of this record's files, which SQLite only knows as an I/O
+  // error. It tells a lock or a deletion from damage.
+  FileStatus last_status() const { return vfs_->last_status(); }
+  void KeepLogName() { vfs_->KeepLogName(); }
 
  private:
   friend class base::RefCountedThreadSafe<RecordShard>;

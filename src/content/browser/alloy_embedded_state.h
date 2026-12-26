@@ -49,6 +49,11 @@ CONTENT_EXPORT void RevokeAlloyEmbeddedSite(BrowserContext& context,
                                            const url::Origin& document_origin);
 CONTENT_EXPORT base::OnceClosure BeginAlloyFirstPartyRetirement(
     BrowserContext& context, const GURL& site);
+// The live first-party state of a site, for native stores that serve all of its
+// documents. The caller has checked that `origin` is the site itself and not
+// embedded. Null while the site or the context is retiring.
+CONTENT_EXPORT scoped_refptr<alloy::site_records::EmbeddedState>
+GetAlloyFirstPartyState(BrowserContext& context, const url::Origin& origin);
 
 // These resolve browser-owned principals and the canonical navigation/document
 // owner before binding any native store. The selection travels with content's

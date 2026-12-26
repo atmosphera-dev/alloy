@@ -30,5 +30,8 @@ void LockProfilesForBrowserClose();
 // admission. Lets lifecycle tests control overlap without filesystem timing.
 void SetProfileStandaloneLockHookForTesting(CefRefPtr<AlloyProfile> profile,
                                            base::RepeatingClosure hook);
+// AlloyProfile::DeleteAllSiteRecords without a running CEF context.
+bool DeleteAllSiteRecordsForTesting(CefRefPtr<AlloyProfile> profile,
+                                    CefRefPtr<AlloyRecordDeletionCallback> callback);
 }  // namespace alloy
 #endif

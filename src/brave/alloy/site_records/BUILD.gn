@@ -629,6 +629,7 @@ test("alloy_native_grants_unittests") {
     "profile_adblock_service_unittest.cc",
     "profile_adblock_broker_unittest.cc",
     "document_native_grants_unittest.cc",
+    "download_ownership_unittest.cc",
     "embedded_cookie_policy_unittest.cc",
     "extension_storage_admission_unittest.cc",
     "fixture_gesture_unittest.cc",

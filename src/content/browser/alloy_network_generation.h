@@ -15,6 +15,7 @@
 #include "mojo/public/cpp/bindings/pending_remote.h"
 #include "services/network/public/mojom/cert_verifier_service_updater.mojom-forward.h"
 #include "services/network/public/mojom/network_context.mojom-forward.h"
+#include "services/network/public/mojom/url_loader.mojom-forward.h"
 
 namespace content {
 
@@ -68,6 +69,12 @@ void SetAlloyNetworkGenerationForDocument(
 // to it after that data is destroyed. Never creates a context.
 CONTENT_EXPORT bool AlloyDocumentUsesSharedNetworkContext(
     RenderFrameHostImpl* frame);
+// Keeps |generation| until the holder of |loader| lets go of it. A page load
+// that turns into a download never commits, so the download's request becomes
+// the only user and the owner of the load's private network.
+CONTENT_EXPORT void KeepAlloyNetworkGenerationForLoader(
+    scoped_refptr<AlloyNetworkGeneration> generation,
+    mojo::PendingRemote<network::mojom::URLLoader>& loader);
 // Called by the canonical document owner before any teardown callback. Borrowed
 // subframe/worker references cannot extend a top-level generation's authority.
 void RetireAlloyNetworkGenerationForDocument(RenderFrameHostImpl* frame);

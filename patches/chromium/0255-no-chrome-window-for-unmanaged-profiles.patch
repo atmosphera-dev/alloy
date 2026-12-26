@@ -1,0 +1,16 @@
+diff --git a/chrome/browser/ui/browser_window/internal/create_browser_window_non_android.cc b/chrome/browser/ui/browser_window/internal/create_browser_window_non_android.cc
+--- a/chrome/browser/ui/browser_window/internal/create_browser_window_non_android.cc
++++ b/chrome/browser/ui/browser_window/internal/create_browser_window_non_android.cc
+@@ -175,6 +175,12 @@ BrowserWindowInterface::CreationStatus GetBrowserWindowCreationStatusForProfile(
+     return BrowserWindowInterface::CreationStatus::kErrorShuttingDown;
+   }
+ 
++  // An app shows the views of its Alloy contexts itself. A notification click or
++  // a service worker that opens a page must not build a Chrome window for them.
++  if (profile.lifecycle_state() == Profile::LifecycleState::kNotRegistered) {
++    return BrowserWindowInterface::CreationStatus::kErrorProfileUnsuitable;
++  }
++
+   if (!IncognitoModePrefs::CanOpenBrowser(&profile) ||
+       !profile.AllowsBrowserWindows() ||
+       IsProfileDirectoryMarkedForDeletion(profile.GetPath())) {

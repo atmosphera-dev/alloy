@@ -184,17 +184,54 @@ def assign_tone_slots(onsets, video_anchors):
     return assigned
 
 
+def fit_line(values):
+    """The change along the best straight line, and what the line leaves unexplained."""
+    middle = (len(values) - 1) / 2
+    mean = statistics.fmean(values)
+    slope = (sum((i - middle) * (v - mean) for i, v in enumerate(values)) /
+             sum((i - middle) ** 2 for i in range(len(values))))
+    return (slope * (len(values) - 1),
+            sum((v - mean - slope * (i - middle)) ** 2 for i, v in enumerate(values)))
+
+
+def spread(values):
+    mean = statistics.fmean(values)
+    return sum((v - mean) ** 2 for v in values)
+
+
+def step_error(values):
+    """What one jump between two constant levels leaves unexplained, at its best place."""
+    return min(spread(values[:at]) + spread(values[at:]) for at in range(2, len(values) - 1))
+
+
+def drift_change(values):
+    """How far audio and video move apart over all pairs, and whether they do it gradually.
+
+    Good runs jump by about 10 ms from pair to pair, and WebRTC often corrects the sync
+    once more by 15 to 20 ms, in one step. A drift is gradual instead. So when a line
+    explains the pairs better than one step does, the change is what the line covers.
+    Otherwise it is the difference between the medians of the first and the last third.
+    """
+    change, line_error = fit_line(values)
+    if line_error <= step_error(values):
+        return change, True
+    third = len(values) // 3
+    return statistics.median(values[-third:]) - statistics.median(values[:third]), False
+
+
 def cue_statistics(offsets):
-    """Exact M4 cue statistics (tools/guest_test_support/media/numbered_av.py)."""
+    """M4 cue statistics (tools/guest_test_support/media/numbered_av.py) for few pairs."""
     width = min(10, max(1, len(offsets) // 4))
     first = statistics.median(v for _, v in offsets[:width])
     last = statistics.median(v for _, v in offsets[-width:])
+    change, gradual = drift_change([v for _, v in offsets])
     return {
         'pairs': len(offsets),
         'max_abs_offset_us': max(abs(v) for _, v in offsets),
         'first_offset_us': round(first, 1),
         'last_offset_us': round(last, 1),
-        'drift_change_us': round(last - first, 1),
+        'drift_change_us': round(change, 1),
+        'gradual': gradual,
         'offsets_us': [round(v, 1) for _, v in offsets],
     }
 

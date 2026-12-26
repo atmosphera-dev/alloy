@@ -78,6 +78,12 @@ Native document adoption is independent of that single-use outcome: a pending
 cross-site renderer can still commit after the old primary crashes. Its matching
 document, title and stream become live without a second completion callback.
 
+`OnRendererGone(view, document)` reports that the page's renderer ended, also
+while the page was idle and no request is there to complete. The view stays open;
+`Reload` or `Navigate` loads in a new renderer. A request that was still loading
+completes after this call. Closing a view does not cause it, and the crash of a
+cross-site frame inside the page is not reported.
+
 ## Navigation controls
 
 `GoBack()`, `GoForward()` and `Reload(ignore_cache)` return IDs from the same

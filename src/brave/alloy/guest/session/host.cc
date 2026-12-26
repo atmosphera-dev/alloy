@@ -693,7 +693,8 @@ class NativeView final : public CefClient,
   }
   void PrimaryMainFrameRenderProcessGone(base::TerminationStatus) override {
     if (!closing_) {
-      page_document_ = 0;
+      emit_({Message::kRendererGone, {}, 0, owner_,
+             PackLostDocument(std::exchange(page_document_, 0))});
       certificate_events_.document_shown({});
     }
     StreamLost(true);

@@ -183,6 +183,11 @@ class App final : public AlloyGuestSessionHandler,
   }
   void OnNavigationStateChanged(CefRefPtr<AlloyGuestView>, const CefString&,
                                 bool, bool, bool) override {}
+  void OnRendererGone(CefRefPtr<AlloyGuestView> view, uint64_t document) override {
+    auto data = Number("view", ViewNumber(view->GetId()));
+    data->SetInt("document", static_cast<int>(document));
+    Event("renderer-gone", data);
+  }
   void OnCertificateRequest(CefRefPtr<AlloyGuestSession>,
                             CefRefPtr<AlloyGuestCertificateRequest> request) override {
     const int id = static_cast<int>(request->GetId());

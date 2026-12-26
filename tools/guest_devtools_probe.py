@@ -19,7 +19,7 @@ from guest_lock_probe import (
     Members, abort_account, assert_no_runtime_entries, disposable_account,
     inventory_equal, protected, root_inventory, run, scratch_of, snapshot,
 )
-from guest_test_support.session import Client
+from guest_test_support.session import RENDERER_CRASH_ABORT, Client
 from workspace import validate_output, workspace_path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -48,11 +48,15 @@ const attempt = url => fetch(url, {mode: 'no-cors', cache: 'no-store'})
 @contextmanager
 def fixture_server():
     requests = []
+    closing = threading.Event()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             path = urlsplit(self.path).path
             requests.append((self.headers.get('Host', '').rsplit(':', 1)[0], path))
+            if path == '/held':  # Never answered, so the page keeps loading.
+                closing.wait()
+                return
             body, kind = {'/page': (PAGE, 'text/html; charset=utf-8')}.get(
                 path, ('body of ' + path, 'text/plain'))
             body = body.encode()
@@ -72,6 +76,7 @@ def fixture_server():
         try:
             yield server.server_port, requests
         finally:
+            closing.set()
             server.shutdown()
             thread.join()
 
@@ -312,6 +317,41 @@ def navigation_and_crash(channel, view, port):
     return dict(renderers_killed=len(killed))
 
 
+def renderer_gone(channel, view, base, requests):
+    """The app hears once of each lost page, idle or not, before any completion."""
+    guest, client = channel.guest, channel.guest.client
+
+    def lose_page(after):
+        with Members(client.process.pid) as members:
+            members.kill('renderer')
+        gone = client.wait('guest', 'renderer-gone', lambda row: row['view'] == view, after=after)
+        return gone['document']
+
+    def reload():
+        after = guest.command('reload', view=view)
+        loaded = client.wait('guest', 'load', lambda row: row['view'] == view and row['request'], after=after)
+        assert loaded['status'] == 200, loaded
+        return loaded['document']
+
+    def seen(after):
+        return [(row['event'], row.get('document')) for row in client.events[after:]
+                if row['event'] in ('renderer-gone', 'load') and row['view'] == view]
+    guest.navigate(view, base + '/page')
+    first = reload()
+    after = len(client.events)
+    assert lose_page(after) == first
+    second = reload()
+    assert seen(after) == [('renderer-gone', first), ('load', second)], seen(after)
+
+    after = guest.command('navigate', view=view, url=base + '/held')
+    wait_until(lambda: any(path == '/held' for _, path in requests), 'the page is loading')
+    assert lose_page(after) == second
+    ended = client.wait('guest', 'load', lambda row: row['view'] == view and row['request'], after=after)
+    assert ended['status'] == RENDERER_CRASH_ABORT, ended
+    assert [event for event, _ in seen(after)] == ['renderer-gone', 'load'], seen(after)
+    return dict(lost=[first, second], again=reload())
+
+
 def refusals(channel, view, base, requests):
     client = channel.guest.client
     before = len(client.events)
@@ -510,6 +550,7 @@ def exercise(client, port, requests, unchanged):
     results['network'] = network(channel, base)
     results['streamed_body'] = streamed_body(channel, base)
     results['navigation_and_crash'] = navigation_and_crash(channel, view, port)
+    results['renderer_gone'] = renderer_gone(channel, view, base, requests)
     results['back_while_attached'] = back_while_attached(channel, view, port)
     guest.navigate(view, base + '/page')
     results['refusals'] = refusals(channel, view, base, requests)
@@ -528,6 +569,8 @@ def exercise(client, port, requests, unchanged):
     for number in (channel.number, fresh.number, last.number):
         assert 'cdp-unavailable' not in channel_history(client.events, number)
     results['close_while_pending'] = dict(channels=last.number)
+    # One loss in navigation_and_crash, two in renderer_gone, none by closing.
+    assert sum(row['event'] == 'renderer-gone' for row in client.events) == 3
     return results
 
 

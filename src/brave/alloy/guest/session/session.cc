@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "base/functional/callback.h"
+#include "base/strings/string_number_conversions.h"
 #include "cef/include/internal/alloy_guest_navigation_types.h"
 
 namespace alloy::guest {
@@ -87,6 +88,18 @@ bool UnpackNavigationState(const std::string& payload, NavigationState* state) {
   value.url = std::move(fields[0]);
   *state = std::move(value);
   return true;
+}
+
+std::string PackLostDocument(uint64_t document) {
+  return std::to_string(document);
+}
+
+std::optional<uint64_t> UnpackLostDocument(const std::string& payload) {
+  uint64_t document = 0;
+  return base::StringToUint64(payload, &document) &&
+                 PackLostDocument(document) == payload
+             ? std::optional(document)
+             : std::nullopt;
 }
 
 bool Session::Prepared(const ProtectionReport& report) {

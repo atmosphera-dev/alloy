@@ -1280,6 +1280,13 @@ class SessionImpl final : public AlloyGuestSession {
                                           state.can_go_forward, state.is_loading);
       return true;
     }
+    if (envelope.message == Message::kRendererGone) {
+      const auto document = UnpackLostDocument(envelope.payload);
+      if (!document) return false;
+      if (session->Find(envelope.owner.view) && found->second.ready && !view->closed() && handler)
+        handler->OnRendererGone(view, *document);
+      return true;
+    }
     if (view->closed() || !session->Owns(envelope.owner)) return true;
     if (envelope.message == Message::kViewCreated) {
       if (found->second.ready || !handler)

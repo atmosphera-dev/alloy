@@ -92,6 +92,10 @@ struct NavigationState {
 bool PackNavigationState(const NavigationState& state, std::string* payload);
 bool UnpackNavigationState(const std::string& payload, NavigationState* state);
 
+// The document that was lost with its renderer, zero if there was none.
+std::string PackLostDocument(uint64_t document);
+std::optional<uint64_t> UnpackLostDocument(const std::string& payload);
+
 enum class State { kStarting, kPrepared, kActive, kClosing, kClosed, kFailed };
 enum class Protection { kUnavailable, kNamedWritersOnly, kDataWritesDenied,
                         kReadOnlyView };

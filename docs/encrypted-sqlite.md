@@ -83,7 +83,9 @@ With a rollback journal, undoing means writing the old pages back. SQLite reads
 its journal for nothing else, so the VFS lets a database write through that
 directly follows a journal read. It also lets SQLite end a journal by zeroing
 its header. While a journal has content, no store gets the room that writing it
-back takes. `journal_mode=MEMORY` and `OFF` are refused, because the record
+back takes. Going back to a savepoint is different: SQLite keeps the journal for
+that in memory, so the VFS cannot tell those writes from new data. If one is
+refused, SQLite undoes the whole transaction instead, never a part of it. `journal_mode=MEMORY` and `OFF` are refused, because the record
 would have nothing to undo a transaction with. With WAL nothing is written back:
 a refused transaction is ignored in the log, and a log that a refused checkpoint
 could not move stays and is read from.

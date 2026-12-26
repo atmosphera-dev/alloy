@@ -1,7 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <atomic>
+#include <functional>
+#include <latch>
 #include <map>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -258,6 +266,266 @@ TEST_F(RecordFileBatchTest, FencesKeepTheirOrder) {
   EXPECT_LT(durable, first(PublishFence::kObsoleteObjectsUnlinked, catalogue));
   EXPECT_LT(first(PublishFence::kObsoleteDirectorySynced, catalogue),
             first(PublishFence::kObsoleteObjectsUnlinked, record));
+}
+
+// Many changed records are published together, one step at a time for all.
+class RecordFileManyTest : public RecordFileBatchTest {
+ protected:
+  static constexpr int kRecords = 20;
+  static std::string Site(int i) {
+    return "https://site" + std::to_string(i) + ".example/";
+  }
+  std::shared_ptr<RecordFile> OpenIn(int i, RecordOpen mode) {
+    RecordInfo record;
+    Resolve(Site(i), mode == RecordOpen::kCreate, &record);
+    std::shared_ptr<RecordFile> file;
+    EXPECT_EQ(FileStatus::kOk, fs_->OpenFile(fs_->Capability(record.id, kPurpose),
+                                             kPurpose, "database", mode, &file));
+    return file;
+  }
+  void WriteAll(char fill) {
+    files_.resize(kRecords);
+    for (int i = 0; i < kRecords; ++i) {
+      if (!files_[i]) files_[i] = OpenIn(i, RecordOpen::kCreate);
+      // More objects than one batch takes.
+      Write(files_[i], 0, Pages(4, fill));
+    }
+  }
+  std::vector<std::shared_ptr<RecordFile>> files_;
+};
+
+TEST_F(RecordFileManyTest, EachStepIsDoneForAllBeforeTheNext) {
+  WriteAll('a');
+  ASSERT_EQ(FileStatus::kOk, fs_->Sync());
+  WriteAll('b');
+  std::vector<PublishFence> seen;
+  std::set<base::FilePath> unsynced;
+  fs_->SetFaultForTesting([&](PublishFence fence, const base::FilePath& path) {
+    seen.push_back(fence);
+    if (fence == PublishFence::kObjectWritten) unsynced.insert(path);
+    if (fence == PublishFence::kObjectSynced) unsynced.erase(path);
+    if (fence == PublishFence::kObjectsDirectorySynced) EXPECT_TRUE(unsynced.empty());
+    return FileStatus::kOk;
+  });
+  ASSERT_EQ(FileStatus::kOk, fs_->Sync());
+  fs_->SetFaultForTesting({});
+  // Runs of the same step: one for the records and one for the catalogue, not
+  // one per record.
+  const auto runs = [&](PublishFence wanted) {
+    int count = 0;
+    for (size_t i = 0; i < seen.size(); ++i) {
+      count += seen[i] == wanted && (i == 0 || seen[i - 1] != wanted);
+    }
+    return count;
+  };
+  EXPECT_EQ(2, std::ranges::count(seen, PublishFence::kAllObjectsSynced));
+  EXPECT_EQ(2, std::ranges::count(seen, PublishFence::kAllDirectoriesSynced));
+  EXPECT_EQ(2, runs(PublishFence::kObjectsDirectorySynced));
+  EXPECT_EQ(2, runs(PublishFence::kObsoleteObjectsUnlinked));
+  EXPECT_EQ(2, runs(PublishFence::kObsoleteDirectorySynced));
+  EXPECT_EQ(kRecords + 1, std::ranges::count(seen, PublishFence::kObjectsDirectorySynced));
+  EXPECT_EQ(kRecords + 1, std::ranges::count(seen, PublishFence::kObsoleteDirectorySynced));
+}
+
+// A batch is about speed. It must not need more descriptors than are left.
+TEST_F(RecordFileManyTest, PublishesWithFewFreeDescriptors) {
+  WriteAll('a');
+  ASSERT_EQ(FileStatus::kOk, fs_->Sync());
+  WriteAll('b');
+  rlimit before;
+  ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &before));
+  const int next = open("/dev/null", O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(next, 0);
+  close(next);
+  auto few = before;
+  few.rlim_cur = next + 6;
+  ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &few));
+  const auto status = fs_->Sync();
+  ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &before));
+  EXPECT_EQ(FileStatus::kOk, status);
+  files_.clear();
+  Lock();
+  Unlock();
+  for (int i = 0; i < kRecords; ++i) {
+    EXPECT_EQ(Pages(4, 'b'), Read(OpenIn(i, RecordOpen::kOpen), 5 * kPage));
+  }
+}
+
+// Threads that work on their own files of one profile.
+class RecordFileThreadsTest : public RecordFileManyTest {
+ protected:
+  // Every thread has written before the first one syncs, and all others wait
+  // when the first publication begins. Returns what each Sync() answered.
+  std::vector<FileStatus> SyncAtOnce(int count, char fill,
+                                     std::function<FileStatus(PublishFence)> fault) {
+    std::vector<FileStatus> answers(count, FileStatus::kInvalid);
+    publications_ = 0;
+    fs_->SetFaultForTesting([this, count, fault](PublishFence fence, const base::FilePath&) {
+      if (fence == PublishFence::kObjectWritten && publications_ == 0) {
+        while (fs_->WaitingForTesting() + 1 < static_cast<size_t>(count)) {
+          std::this_thread::yield();
+        }
+      }
+      publications_ += fence == PublishFence::kRootRenamed;
+      return fault ? fault(fence) : FileStatus::kOk;
+    });
+    std::latch written(count);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < count; ++i) {
+      threads.emplace_back([&, i] {
+        const auto bytes = Pages(1, fill);
+        EXPECT_EQ(FileStatus::kOk, files_[i]->Write(0, base::as_byte_span(bytes)));
+        written.arrive_and_wait();
+        answers[i] = files_[i]->Sync();
+      });
+    }
+    for (auto& thread : threads) {
+      thread.join();
+    }
+    return answers;
+  }
+  std::atomic<int> publications_{0};
+};
+
+TEST_F(RecordFileThreadsTest, SyncsAtTheSameTimeShareOnePublication) {
+  WriteAll('a');
+  ASSERT_EQ(FileStatus::kOk, fs_->Sync());
+  const auto answers = SyncAtOnce(12, 'b', {});
+  EXPECT_EQ(std::vector<FileStatus>(12, FileStatus::kOk), answers);
+  EXPECT_EQ(1, publications_);
+  // What comes after that publication needs its own.
+  Write(files_[0], 0, Pages(1, 'c'));
+  EXPECT_EQ(FileStatus::kOk, files_[0]->Sync());
+  EXPECT_EQ(2, publications_);
+  // A lock and a deletion always publish.
+  RecordInfo record;
+  Resolve(Site(19), false, &record);
+  RecordDeletion deletion;
+  EXPECT_EQ(FileStatus::kOk, fs_->DeleteRecord(record.id, {}, &deletion));
+  EXPECT_EQ(3, publications_);
+  EXPECT_EQ(FileStatus::kOk, fs_->Sync());
+  const int before = publications_;
+  EXPECT_EQ(FileStatus::kOk, fs_->Lock());
+  EXPECT_EQ(before + 1, publications_);
+}
+
+TEST_F(RecordFileThreadsTest, AChangeDuringAPublicationIsNotCoveredByIt) {
+  WriteAll('a');
+  ASSERT_EQ(FileStatus::kOk, fs_->Sync());
+  std::thread late;
+  FileStatus answer = FileStatus::kInvalid;
+  int publications = 0;
+  fs_->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
+    if (fence == PublishFence::kRootWritten && !late.joinable()) {
+      late = std::thread([&] {
+        Write(files_[1], 0, Pages(1, 'l'));
+        answer = files_[1]->Sync();
+      });
+      while (fs_->WaitingForTesting() == 0) {
+        std::this_thread::yield();
+      }
+    }
+    publications += fence == PublishFence::kRootRenamed;
+    return FileStatus::kOk;
+  });
+  Write(files_[0], 0, Pages(1, 'e'));
+  EXPECT_EQ(FileStatus::kOk, files_[0]->Sync());
+  late.join();
+  fs_->SetFaultForTesting({});
+  EXPECT_EQ(FileStatus::kOk, answer);
+  EXPECT_EQ(2, publications);
+}
+
+TEST_F(RecordFileThreadsTest, AFailedPublicationFailsEveryoneWhoWaits) {
+  WriteAll('a');
+  ASSERT_EQ(FileStatus::kOk, fs_->Sync());
+  const auto answers = SyncAtOnce(12, 'b', [](PublishFence fence) {
+    return fence == PublishFence::kRootWritten ? FileStatus::kIo : FileStatus::kOk;
+  });
+  EXPECT_EQ(std::vector<FileStatus>(12, FileStatus::kIo), answers);
+  EXPECT_EQ(0, publications_);
+  EXPECT_FALSE(fs_->unlocked());
+}
+
+TEST_F(RecordFileThreadsTest, DeletionAndLockGoAheadOfBusyStores) {
+  constexpr int kThreads = 12;
+  WriteAll('a');
+  ASSERT_EQ(FileStatus::kOk, fs_->Sync());
+  const auto self = std::this_thread::get_id();
+  std::optional<uint64_t> overtaken;
+  uint64_t longest = 0;
+  size_t waiting = 0;
+  std::atomic<int> publications{0};
+  fs_->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
+    if (std::this_thread::get_id() != self) {
+      longest = std::max(longest, fs_->OvertakenForTesting());
+    } else if (!overtaken) {
+      overtaken = fs_->OvertakenForTesting();
+    }
+    waiting = std::max(waiting, fs_->WaitingForTesting());
+    publications += fence == PublishFence::kRootRenamed;
+    return FileStatus::kOk;
+  });
+  std::vector<std::thread> stores;
+  for (int i = 0; i < kThreads; ++i) {
+    stores.emplace_back([&, i] {
+      // Without a pause, until the profile is locked.
+      const auto bytes = Pages(1, 'w');
+      while (files_[i]->Write(0, base::as_byte_span(bytes)) == FileStatus::kOk &&
+             files_[i]->Sync() == FileStatus::kOk) {
+      }
+    });
+  }
+  const auto busy = [&] {
+    for (const int until = publications + 3; publications < until;) {
+      std::this_thread::yield();
+    }
+  };
+  busy();
+  RecordInfo record;
+  Resolve(Site(kThreads), false, &record);  // Its store is idle.
+  RecordDeletion deletion;
+  EXPECT_EQ(FileStatus::kOk, fs_->DeleteRecord(record.id, {}, &deletion));
+  EXPECT_EQ(RecordDeletion::kDeleted, deletion);
+  // Only who was inside already came first.
+  EXPECT_EQ(0u, overtaken);
+  busy();
+  overtaken.reset();
+  EXPECT_EQ(FileStatus::kOk, fs_->Lock());
+  EXPECT_EQ(0u, overtaken);
+  for (auto& store : stores) {
+    store.join();
+  }
+  // Nobody waits longer than one turn of everyone else.
+  EXPECT_LE(longest, kThreads + 2u);
+  EXPECT_GT(waiting, 1u);
+}
+
+TEST_F(RecordFileManyTest, AFailedFlushPublishesNoneOfThem) {
+  for (auto broken : {PublishFence::kObjectSynced, PublishFence::kAllObjectsSynced,
+                      PublishFence::kObjectsDirectorySynced,
+                      PublishFence::kAllDirectoriesSynced}) {
+    SCOPED_TRACE(static_cast<int>(broken));
+    WriteAll('a');
+    ASSERT_EQ(FileStatus::kOk, fs_->Sync());
+    WriteAll('b');
+    int count = 0;
+    fs_->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
+      // Not the first one, so that some records have come further than others.
+      return fence == broken && (++count == 5 || broken == PublishFence::kAllObjectsSynced ||
+                                 broken == PublishFence::kAllDirectoriesSynced)
+                 ? FileStatus::kIo : FileStatus::kOk;
+    });
+    EXPECT_EQ(FileStatus::kIo, fs_->Sync());
+    EXPECT_FALSE(fs_->unlocked());
+    files_.clear();
+    fs_.reset();
+    Unlock();
+    for (int i = 0; i < kRecords; ++i) {
+      files_.push_back(OpenIn(i, RecordOpen::kOpen));
+      EXPECT_EQ(Pages(4, 'a'), Read(files_[i], 5 * kPage));
+    }
+  }
 }
 
 // The walk that runs at the first store open deletes every object it cannot

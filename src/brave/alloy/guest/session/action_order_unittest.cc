@@ -21,10 +21,11 @@ class GuestActionOrder : public testing::Test {
   }
   std::vector<std::string> Sent() { return std::exchange(sent_, {}); }
   std::vector<std::pair<ActionRoute, std::function<void()>>> asked_;
+  std::vector<ActionRoute> next_;  // What each question was asked for.
   std::vector<std::string> sent_;
   std::shared_ptr<ActionOrder> order_ = std::make_shared<ActionOrder>(
-      [this](const ActionRoute& route, const ActionRoute&, std::function<void()> settled) {
-        asked_.emplace_back(route, std::move(settled));
+      [this](const ActionRoute& route, const ActionRoute& next, std::function<void()> settled) {
+        asked_.emplace_back(route, std::move(settled)); next_.push_back(next);
       });
 };
 using Names = std::vector<std::string>;
@@ -112,9 +113,36 @@ TEST_F(GuestActionOrder, DroppedActionsNeverLeaveButTheOldRouteStillCounts) {
   order_->DropWaiting();
   Send(kButton, "press");
   EXPECT_EQ((Names{"text"}), Sent());
-  EXPECT_EQ(1u, asked_.size());
-  asked_[0].second();
+  ASSERT_EQ(2u, asked_.size());
+  EXPECT_EQ(kInput, asked_[1].first);
+  asked_[1].second();
   EXPECT_EQ((Names{"press"}), Sent());
+}
+// Input behind input needs less than an edit does: only that the first has left
+// the browser. An answer to that question must not count for the edit.
+TEST_F(GuestActionOrder, TheAnswerForADroppedActionCountsForNoOther) {
+  const ActionRoute pointer{Way::kInput, InputPart(true)}, keys{Way::kInput, InputPart(false)};
+  Send(pointer, "click"); Send(keys, "void");
+  order_->DropWaiting();
+  Send(kEdit, "copy");
+  ASSERT_EQ(2u, asked_.size());
+  EXPECT_EQ(pointer, asked_[1].first);
+  EXPECT_EQ(kEdit, next_[1]);
+  asked_[0].second();
+  EXPECT_EQ((Names{"click"}), Sent());
+  asked_[1].second();
+  EXPECT_EQ((Names{"copy"}), Sent());
+}
+TEST_F(GuestActionOrder, TheQuestionForADroppedActionHoldsNothingUp) {
+  Send(kInput, "text"); Send(kButton, "void");
+  order_->DropWaiting();
+  Send(kInput, "more text");
+  EXPECT_EQ((Names{"text", "more text"}), Sent());
+  asked_[0].second();
+  EXPECT_TRUE(Sent().empty());
+  Send(kButton, "press");
+  ASSERT_EQ(2u, asked_.size());
+  EXPECT_TRUE(Sent().empty());
 }
 TEST_F(GuestActionOrder, ANewPageOwesNothingToTheOldOne) {
   Send(kInput, "text"); Send(kButton, "void");

@@ -52,8 +52,10 @@ class ActionOrder : public std::enable_shared_from_this<ActionOrder> {
   void Dispatch(Route route, std::function<void()> action);
   // Something was sent on |route| outside this order. Later actions follow it.
   void Sent(const ActionRoute& route);
-  // The waiting actions are void. The page is still the same.
-  void DropWaiting() { waiting_.clear(); }
+  // The waiting actions are void. The page is still the same, so what it was sent
+  // before still counts. The question under way was asked for a void action: its
+  // answer says nothing about another one.
+  void DropWaiting() { waiting_.clear(); settling_ = 0; }
   // The page is gone, and with it every route to it.
   void Reset();
 

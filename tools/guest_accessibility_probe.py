@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Observe native AX outcomes and real Orca against an app-owned private bus."""
 import argparse
+from contextlib import contextmanager
 from functools import partial
 import http.server
 import json
@@ -394,7 +395,7 @@ class OrderPage:
 
     def __init__(self, out, evidence, base, server):
         evidence.mkdir()
-        self.server = server
+        self.server, self.held = server, {}
         for event in (server.page_held, server.page_release, server.hold_page, server.frame_release):
             event.clear()
         with server.lock:
@@ -424,14 +425,19 @@ class OrderPage:
                          action=action, source='agent', value='', anchor=0, focus=0, capture_us='1')
 
     def outcome(self, action):
-        return self.client.wait('interaction', lambda v: v['id'] == action)['outcome']
+        receipt = self.client.wait('interaction', lambda v: v['id'] == action)
+        assert int(receipt['dispatch_us']) > self.held.get(action, 0), ('left while it had to wait', receipt, self.held)
+        return receipt['outcome']
 
     def unanswered(self, action):
-        """The guest has handled the action and a later call, and still holds the action back."""
+        """The guest has handled a later call and still holds the action back.
+
+        Its receipt can come on another way than the answer to that call. So the guest's own clock decides, too."""
         before = len(self.client.events)
         assert self.client.command({'op': 'resync'})['ok']
-        self.client.wait('update', lambda v: v['snapshot'], after=before)
+        answer = self.client.wait('update', lambda v: v['snapshot'], after=before)
         assert not any(v['event'] == 'interaction' and v['id'] == action for v in self.client.events), action
+        self.held[action] = int(answer['capture_us'])
 
     def saw(self, step, **data):
         wait_receipt(self.server, '/order', self.client, {k: [v] for k, v in dict(data, step=step).items()})
@@ -442,15 +448,18 @@ class OrderPage:
         self.client.dispose()
 
 
+@contextmanager
 def busy_machine():
     """Two busy loops for every processor."""
-    return [subprocess.Popen(['sh', '-c', 'while :; do :; done']) for _ in range(2 * os.cpu_count())]
-
-
-def end_processes(processes):
-    for process in processes:
-        process.kill()
-        process.wait()
+    loops = []
+    try:
+        for _ in range(2 * os.cpu_count()):
+            loops.append(subprocess.Popen(['sh', '-c', 'while :; do :; done']))
+        yield
+    finally:
+        for loop in loops:
+            loop.kill()
+            loop.wait()
 
 
 def order_waits(out, evidence, base, server):
@@ -518,16 +527,15 @@ def order_wheel(out, evidence, base, server, rounds=100):
 
     On one page: Chromium can drop a wheel event right after a navigation, when the scrolling of the old page ends."""
     page = OrderPage(out, evidence, base, server)
-    busy = busy_machine()
     try:
-        for count in range(1, rounds + 1):
-            actions = [*(page.send('wheel', x=340, y=40, delta=-120) for _ in range(3)), page.element('Press')]
-            assert [page.outcome(action) for action in actions] == ['accepted'] * len(actions), count
-            page.saw('press', second='old', wheel=str(360 * count))
+        with busy_machine():
+            for count in range(1, rounds + 1):
+                actions = [*(page.send('wheel', x=340, y=40, delta=-120) for _ in range(3)), page.element('Press')]
+                assert [page.outcome(action) for action in actions] == ['accepted'] * len(actions), count
+                page.saw('press', second='old', wheel=str(360 * count))
         page.client.close(endpoints=3)
         return {'rounds': rounds}
     finally:
-        end_processes(busy)
         page.dispose()
 
 
@@ -551,27 +559,26 @@ def order_list(out, evidence, base, server):
 def order_sequences(out, evidence, base, server, rounds=40):
     """The sequences that T1000 reported, sent without waiting on a busy machine."""
     page = OrderPage(out, evidence, base, server)
-    busy = busy_machine()
     try:
-        for count in range(rounds):
-            if count:
-                with server.lock:
-                    server.receipts.clear()
-                page.load(f'{base}/order.html?{count}')
-            actions = [page.element('First field'), page.send('text', text='one'),
-                       page.element('Second field', 'focus'),
-                       page.send('key', key=65, native=38, modifiers=4), page.send('key', key=65, native=38, modifiers=4, up=True),
-                       page.send('text', text='new'),
-                       page.element('Press'),
-                       page.send('pointer', x=40, y=280, action='down'), page.send('pointer', x=40, y=280, action='up'),
-                       page.send('edit', command=SELECT_ALL), page.send('edit', command=COPY)]
-            assert [page.outcome(action) for action in actions] == ['accepted'] * len(actions), count
-            page.saw('press', first='one', second='new', wheel='0')
-            page.saw('copy', selected='true')
+        with busy_machine():
+            for count in range(rounds):
+                if count:
+                    with server.lock:
+                        server.receipts.clear()
+                    page.load(f'{base}/order.html?{count}')
+                actions = [page.element('First field'), page.send('text', text='one'),
+                           page.element('Second field', 'focus'),
+                           page.send('key', key=65, native=38, modifiers=4), page.send('key', key=65, native=38, modifiers=4, up=True),
+                           page.send('text', text='new'),
+                           page.element('Press'),
+                           page.send('pointer', x=40, y=280, action='down'), page.send('pointer', x=40, y=280, action='up'),
+                           page.send('edit', command=SELECT_ALL), page.send('edit', command=COPY)]
+                assert [page.outcome(action) for action in actions] == ['accepted'] * len(actions), count
+                page.saw('press', first='one', second='new', wheel='0')
+                page.saw('copy', selected='true')
         page.client.close(endpoints=3)
         return {'rounds': rounds}
     finally:
-        end_processes(busy)
         page.dispose()
 
 

@@ -38,6 +38,11 @@ class Fixture(http.server.SimpleHTTPRequestHandler):
                 self.server.receipts.append({'path': url.path, 'query': parse_qs(url.query)})
             self.send_response(204)
             self.end_headers()
+        elif url.path == '/hold':
+            self.server.page_held.set()
+            assert self.server.page_release.wait(120), 'held page was not released'
+            self.send_response(204)
+            self.end_headers()
         else:
             super().do_GET()
 
@@ -342,6 +347,38 @@ def scroll_visible(out, evidence, base, server):
         client.dispose()
 
 
+def many_frames(out, evidence, base, server):
+    """Every frame describes itself, also after two changes of geometry that a busy page sees at once."""
+    evidence.mkdir()
+    client = Process([str(out / 'alloy_guest_accessibility_consumer')],
+                     environment(evidence / 'runtime', out), evidence, 'GUEST_AX_EVENT ')
+    names = ['Hold page'] + [f'Frame button {i}' for i in range(1, 61)]
+    try:
+        client.wait('ready')
+        assert client.command({'op': 'navigate', 'url': base + '/frames.html'})['ok']
+        client.wait('load', lambda v: v['status'] == 200)
+        for round in range(5):
+            for name in names:
+                client.node(name)
+            server.page_held.clear()
+            server.page_release.clear()
+            assert client.action(client.node('Hold page')[0])['outcome'] == 'accepted'
+            assert server.page_held.wait(60), 'the page did not ask to be held'
+            for width in (700, 800):
+                before = len(client.events)
+                assert client.command({'op': 'configure', 'width': width, 'height': 600, 'scale': 1.0})['ok']
+                geometry = client.wait('configured', lambda v: v['width'] == width, after=before)
+            server.page_release.set()
+            client.wait('update', lambda v: v['geometry'] == geometry['geometry'], after=before)
+            for name in names:
+                client.node(name)
+        client.close()
+        return {'rounds': 5, 'frames': len(names)}
+    finally:
+        server.page_release.set()
+        client.dispose()
+
+
 class PrivateBus:
     def __init__(self, root, env):
         root.mkdir()
@@ -491,7 +528,7 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--check', choices=('tree-actions', 'all'), default='all')
     parser.add_argument('--evidence', type=Path, required=True)
-    parser.add_argument('--case', choices=('native', 'scroll-visible', 'starts', 'popup-starts'),
+    parser.add_argument('--case', choices=('native', 'scroll-visible', 'many-frames', 'starts', 'popup-starts'),
                         help='run one part of tree-actions alone')
     args = parser.parse_args()
     out = args.out.resolve()
@@ -501,12 +538,14 @@ def main():
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0),
         partial(Fixture, directory=str(REPO / 'tools/testdata/guest-accessibility')))
     server.lock, server.receipts = threading.Lock(), []
+    server.page_held, server.page_release = threading.Event(), threading.Event()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f'http://127.0.0.1:{server.server_port}'
     cases = {
         'native': lambda: native(out, evidence / 'native', base, server),
         'scroll-visible': lambda: scroll_visible(out, evidence / 'scroll-visible', base, server),
+        'many-frames': lambda: many_frames(out, evidence / 'many-frames', base, server),
         'starts': lambda: starts(out, evidence / 'starts', base + '/replacement.html',
                                  [('app', 'Replacement Action')]),
         # A popup goes from its blank document to its page while the app starts its endpoints.

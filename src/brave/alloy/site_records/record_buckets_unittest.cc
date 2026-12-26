@@ -364,6 +364,29 @@ TEST_F(RecordBucketsTest, BucketThatAnotherTableRemovedIsNotUsedAgain) {
   EXPECT_EQ(made->id, found[0].id);
 }
 
+TEST_F(RecordBucketsTest, AnUpdateOfABucketThatAnotherTableRemovedFails) {
+  const auto key = Key("https://alpha.test");
+  const auto expiring = Make(BucketInitParams(key, "expiring")), persistent = Make(BucketInitParams(key, "persistent"));
+  const auto kept = Make(BucketInitParams(key, "kept"));
+  auto newer = Table(files_);
+  ASSERT_TRUE(newer->GetBucketById(expiring.id).has_value());
+  for (const auto& bucket : {expiring, persistent})
+    ASSERT_TRUE(table_->DeleteBucketData(bucket.ToBucketLocator()).has_value());
+  const auto expired = newer->UpdateBucketExpiration(expiring.id, base::Time::Now() + base::Days(1));
+  ASSERT_FALSE(expired.has_value());
+  EXPECT_EQ(QuotaError::kNotFound, expired.error().quota_error);
+  const auto persisted = newer->UpdateBucketPersistence(persistent.id, true);
+  ASSERT_FALSE(persisted.has_value());
+  EXPECT_EQ(QuotaError::kNotFound, persisted.error().quota_error);
+  // The table has learned of it, and goes on.
+  EXPECT_FALSE(newer->GetBucketById(expiring.id).has_value());
+  EXPECT_TRUE(newer->UpdateBucketPersistence(kept.id, true).has_value());
+  EXPECT_TRUE(errors_.empty());
+  const auto found = AfterKill();
+  ASSERT_EQ(1u, found.size());
+  EXPECT_EQ(kept.id, found[0].id);
+}
+
 // Tells when a table asks about a site, which is between reading its list and
 // removing what is not on it.
 class AskedPolicy final : public storage::MockSpecialStoragePolicy {

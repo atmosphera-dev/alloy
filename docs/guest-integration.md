@@ -62,7 +62,9 @@ native encodings. Text and HTML bytes are UTF-8; HTML fragment offsets are UTF-1
 code-unit offsets, checked against the decoded markup. CEF's native custom-format
 map and DataTransfer serialization are transferred as opaque native formats.
 The app never supplies a renderer frame token as clipboard authority. The
-write request includes source URL and privacy flags for the app's handling.
+write request includes source URL and privacy flags for the app's handling. The
+source URL is the address of the page: an app that offers it to the desktop lets
+clipboard managers keep it.
 
 Browser UI never waits synchronously on the app. Native renderer-main paste
 keeps Chromium's synchronous mojom contract. Each app read/sequence request

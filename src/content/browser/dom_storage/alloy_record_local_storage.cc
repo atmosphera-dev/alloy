@@ -46,10 +46,11 @@ scoped_refptr<base::SequencedTaskRunner> BlockingRunner() {
        base::TaskShutdownBehavior::BLOCK_SHUTDOWN});
 }
 
-// Whether this answer means that no value of the site can be read any more: there
-// is no database, or the record is locked or deleted.
+// Whether this answer means that the site has no value: there is no database, or the
+// whole site is being deleted. A locked record cannot be read, but its values are
+// back after the next unlock.
 bool HoldsNothing(FileStatus status) {
-  return status == FileStatus::kNotFound || alloy::site_records::IsAdmissionRefusal(status);
+  return status == FileStatus::kNotFound || status == FileStatus::kBusy;
 }
 
 // Collects `count` results; `done` gets true when all were.
@@ -63,7 +64,8 @@ base::RepeatingCallback<void(bool)> AllOf(size_t count, base::OnceCallback<void(
 // Owns the lease for as long as the native database is open.
 class LocalStorageFiles final : public storage::AlloyRecordFiles {
  public:
-  LocalStorageFiles(scoped_refptr<RecordShard> shard, base::RepeatingClosure failed)
+  using Failed = base::RepeatingCallback<void(FileStatus)>;
+  LocalStorageFiles(scoped_refptr<RecordShard> shard, Failed failed)
       : shard_(std::move(shard)), failed_(std::move(failed)) {
     shard_->KeepLogName();
   }
@@ -76,19 +78,18 @@ class LocalStorageFiles final : public storage::AlloyRecordFiles {
                                              AlloyRecordLocalStorage::kFileName, &info);
     return status == FileStatus::kNotFound || (status == FileStatus::kOk && !info.length);
   }
-  void OnFailure() override {
-    auto status = shard_->last_status();
+  void OnFailure(int sqlite_error) override {
+    auto status = shard_->StatusOf(sqlite_error);
     // The files were readable, so what they contain is not this database.
-    if (status == FileStatus::kOk || status == FileStatus::kNotFound ||
-        status == FileStatus::kNoSpace) status = FileStatus::kIntegrity;
+    if (status == FileStatus::kOk || status == FileStatus::kNotFound) status = FileStatus::kIntegrity;
     shard_->ReportError(status);
-    failed_.Run();
+    failed_.Run(status);
   }
 
  private:
   ~LocalStorageFiles() override = default;
   const scoped_refptr<RecordShard> shard_;
-  const base::RepeatingClosure failed_;
+  const Failed failed_;
 };
 
 }  // namespace
@@ -254,6 +255,11 @@ void AlloyRecordLocalStorage::EndOnSequence() {
     Abandon();
     return;
   }
+  if (retry_timer_.IsRunning()) {
+    // The last chance for what pages have sent.
+    retry_timer_.Stop();
+    RetryOpen();
+  }
   // Most of the work is done before the last page has closed its pipe.
   if (state_ == State::kOpen) storage_->Flush();
   MaybeClose();
@@ -319,11 +325,20 @@ void AlloyRecordLocalStorage::OnOpened(FileStatus status, scoped_refptr<RecordSh
   MaybeClose();
 }
 
-void AlloyRecordLocalStorage::OnFailed() {
+void AlloyRecordLocalStorage::OnFailed(FileStatus status) {
   if (state_ != State::kOpen) return;
+  if (status == FileStatus::kNoSpace && !ended_) {
+    // The values are there, but the disk has no room to open their database. An
+    // answer would look like empty storage, so pages wait until there is room.
+    retry_timer_.Start(FROM_HERE, kRetryTime,
+                       base::BindOnce(&AlloyRecordLocalStorage::RetryOpen, base::Unretained(this)));
+    return;
+  }
   state_ = State::kFailed;
   if (ended_) Abandon();
 }
+
+void AlloyRecordLocalStorage::RetryOpen() { storage_->RetryAlloyRecordOpen(); }
 
 bool AlloyRecordLocalStorage::Unused() const {
   // At the end also a pipe that was never used can hold a change that is not read.
@@ -356,6 +371,7 @@ void AlloyRecordLocalStorage::OnUnused() {
 
 void AlloyRecordLocalStorage::Close() {
   idle_slot_.reset();
+  retry_timer_.Stop();
   // Every commit is durable in the log. A lock has little time, so it leaves the
   // log to the next open; a database that closes for lack of use empties it.
   if (ended_ && shard_) shard_->StopCheckpoints();
@@ -370,8 +386,9 @@ void AlloyRecordLocalStorage::Close() {
 void AlloyRecordLocalStorage::Abandon() {
   auto keep_alive = base::WrapRefCounted(this);
   areas_.clear();
-  // After damage nobody can say what is left. Otherwise the record is gone.
-  const auto status = state_ == State::kFailed ? FileStatus::kIo : FileStatus::kDenied;
+  // After damage nobody can say what is left. Otherwise the record is locked, or gone.
+  const auto status = state_ == State::kFailed ? FileStatus::kIo
+      : stores_->files().unlocked() ? FileStatus::kNotFound : FileStatus::kDenied;
   for (auto& action : std::exchange(waiting_, {})) std::move(action).Run(nullptr, status);
   Close();
 }
@@ -421,8 +438,11 @@ void ClearDomains(base::WeakPtr<StoragePartitionImpl> partition,
     return;
   }
   auto stores = partition ? GetAlloyRecordStores(*partition) : nullptr;
-  // The profile is locked by now, so nothing can be read.
-  if (!stores) domains->clear();
+  if (!stores) {
+    // The profile is locked by now, with these sites in it.
+    std::move(done).Run(domains->empty());
+    return;
+  }
   auto cleared = AllOf(domains->size(), std::move(done));
   for (const auto& domain : *domains) {
     auto* storage = StorageForRecord(*partition, stores,
@@ -480,7 +500,7 @@ void DeleteAlloyRecordLocalStorage(StoragePartitionImpl& partition, const blink:
   const auto origin = AlloyRecordOriginForStorageKey(key);
   auto* storage = stores && origin ? StorageForRecord(partition, std::move(stores), *origin) : nullptr;
   if (storage) storage->Delete(key, std::move(done));
-  else std::move(done).Run(true);
+  else std::move(done).Run(!origin || !HasLockedAlloyRecords(partition));
 }
 
 void ClearAlloyRecordLocalStorage(StoragePartitionImpl& partition, BrowsingDataFilterBuilder* filter,
@@ -491,7 +511,7 @@ void ClearAlloyRecordLocalStorage(StoragePartitionImpl& partition, BrowsingDataF
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   auto stores = GetAlloyRecordStores(partition);
   if (!stores) {
-    std::move(done).Run(true);
+    std::move(done).Run(!HasLockedAlloyRecords(partition));
     return;
   }
   auto clear = base::BindOnce(&ClearDomains, partition.GetWeakPtr(), std::move(matcher),

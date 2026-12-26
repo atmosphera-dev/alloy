@@ -500,6 +500,18 @@ TEST_F(RecordStoresTest, DamageReachesTheOwnerAndRefusalsDoNot) {
   EXPECT_EQ(std::vector<FileStatus>{FileStatus::kIntegrity}, errors_);
 }
 
+TEST_F(RecordStoresTest, AFailedPublicationIsNoSuccess) {
+  auto shard = OpenNow(a_);
+  EXPECT_EQ(FileStatus::kOk, stores_->Publish());
+  files_->SetFaultForTesting([](PublishFence, const base::FilePath&) { return FileStatus::kIo; });
+  std::shared_ptr<RecordFile> file;
+  EXPECT_NE(FileStatus::kOk, files_->OpenFile(shard->capability(), shard->purpose(), "new",
+                                              RecordOpen::kCreate, &file));
+  EXPECT_NE(FileStatus::kOk, stores_->Publish());
+  files_->SetFaultForTesting({});
+  shard = nullptr;
+}
+
 TEST_F(RecordStoresTest, TwoSequencesWriteAtTheSameTime) {
   struct Writer {
     scoped_refptr<base::SequencedTaskRunner> runner;

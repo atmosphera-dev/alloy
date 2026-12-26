@@ -388,7 +388,7 @@ FileStatus RecordStores::DomainsWithFile(StorePurpose purpose, std::string_view 
   return FileStatus::kOk;
 }
 
-void RecordStores::Publish() { Report(files_->Sync()); }
+FileStatus RecordStores::Publish() { return Report(files_->Sync()); }
 
 FileStatus RecordStores::Report(FileStatus status) const {
   if (status != FileStatus::kOk && status != FileStatus::kNotFound &&

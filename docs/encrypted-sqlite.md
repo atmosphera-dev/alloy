@@ -81,7 +81,13 @@ A write that would touch the reserve (see
 [Authenticated record files](encrypted-record-files.md#a-full-disk)) is refused
 with `SQLITE_FULL`. The statement fails and SQLite undoes it. The connection and
 the profile stay usable, and the database can be read, also after it is opened
-again while the disk is still full.
+again while the disk is still full. A `COMMIT` that fails like this can still have
+taken effect, for example when only the padding of the log behind it was refused. So
+nobody may conclude from the error that the old values are there: read them.
+
+Stores ask `RecordShard::StatusOf()` why a call failed, with its result code. Only
+that call counts, not an older refusal of the same files. So damage after a full disk
+is still damage, and a full disk is never called damage.
 
 With a rollback journal, undoing means writing the old pages back. SQLite reads
 its journal for nothing else, so the VFS lets a database write through that

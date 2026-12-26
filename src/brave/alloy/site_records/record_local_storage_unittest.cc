@@ -30,6 +30,7 @@
 #include "components/content_settings/core/browser/host_content_settings_map.h"
 #include "components/services/storage/public/mojom/local_storage_control.mojom.h"
 #include "content/browser/alloy_embedded_state.h"
+#include "content/browser/alloy_record_stores.h"
 #include "content/browser/dom_storage/dom_storage_context_wrapper.h"
 #include "content/browser/storage_partition_impl.h"
 #include "content/public/browser/browsing_data_filter_builder.h"
@@ -190,6 +191,15 @@ class RecordLocalStorageTest : public testing::Test {
     base::test::TestFuture<bool> deleted;
     storage.Delete(Key(url), deleted.GetCallback());
     return deleted.Get();
+  }
+  // It has a value, but was closed without keeping the name of its log.
+  void MakeDatabaseThatNeedsANewName() {
+    EXPECT_TRUE(Open(Storage(kA), kA)->Set("k", "v"));
+    storages_.clear();
+    auto shard = Shard(kA);
+    sql::Database db(shard->Options(sql::DatabaseOptions().set_wal_mode(true)), sql::test::kTestTag);
+    ASSERT_TRUE(db.Open(base::FilePath(AlloyRecordLocalStorage::kFileName)));
+    ASSERT_TRUE(db.Execute("UPDATE maps SET last_accessed=1"));
   }
   void FillDisk() {
     files_->SetFreeSpaceForTesting([] { return DiskSpace{.bytes = 1}; });
@@ -451,26 +461,69 @@ TEST_F(RecordLocalStorageTest, AFullDiskHasNoRoomForANewDatabaseButReadsAnOldOne
 }
 
 TEST_F(RecordLocalStorageTest, AFullDiskNeverMakesAnExistingDatabaseLookEmpty) {
-  EXPECT_TRUE(Open(Storage(kA), kA)->Set("k", "v"));
-  storages_.clear();
-  {
-    // Closed without keeping the name of its log, so it needs a new name to open.
-    auto shard = Shard(kA);
-    sql::Database db(shard->Options(sql::DatabaseOptions().set_wal_mode(true)), sql::test::kTestTag);
-    ASSERT_TRUE(db.Open(base::FilePath(AlloyRecordLocalStorage::kFileName)));
-    ASSERT_TRUE(db.Execute("UPDATE maps SET last_accessed=1"));
-  }
+  MakeDatabaseThatNeedsANewName();
   FillDisk();
   auto page = Open(Storage(kA), kA);
   base::test::TestFuture<Values> values;
   page->Load(values.GetCallback());
-  ASSERT_TRUE(base::test::RunUntil([&] { return !errors_.empty(); }));
-  tasks_.RunUntilIdle();
+  page->Send("l", "sent");
+  tasks_.FastForwardBy(3 * AlloyRecordLocalStorage::kRetryTime);
+  // No answer, and no error: nothing is damaged.
   EXPECT_FALSE(values.IsReady());
-  storages_.clear();
-  tasks_.RunUntilIdle();
+  EXPECT_TRUE(page->connected());
+  EXPECT_TRUE(errors_.empty());
+  EXPECT_TRUE(files_->unlocked());
+  // The same page gets its values once there is room.
   files_->SetFreeSpaceForTesting({});
-  EXPECT_EQ((Values{{"k", "v"}}), Open(Storage(kA), kA)->Read());
+  tasks_.FastForwardBy(AlloyRecordLocalStorage::kRetryTime);
+  EXPECT_EQ((Values{{"k", "v"}}), values.Get());
+  page.reset();
+  Relock();
+  EXPECT_EQ((Values{{"k", "v"}, {"l", "sent"}}), Open(Storage(kA), kA)->Read());
+  EXPECT_TRUE(errors_.empty());
+}
+
+TEST_F(RecordLocalStorageTest, ALockDoesNotWaitForRoomToOpenADatabase) {
+  for (const bool room : {false, true}) {
+    SCOPED_TRACE(room);
+    MakeDatabaseThatNeedsANewName();
+    FillDisk();
+    auto page = Open(Storage(kA), kA);
+    page->Send("l", "sent");
+    page->FlushPipe();
+    tasks_.RunUntilIdle();
+    if (room) files_->SetFreeSpaceForTesting({});
+    page.reset();
+    Relock();
+    files_->SetFreeSpaceForTesting({});
+    EXPECT_TRUE(errors_.empty());
+    // The lock tries once more, for what the page has sent.
+    Values expected{{"k", "v"}};
+    if (room) expected["l"] = "sent";
+    EXPECT_EQ(expected, Open(Storage(kA), kA)->Read());
+    storages_.clear();
+    tasks_.RunUntilIdle();
+  }
+}
+
+TEST_F(RecordLocalStorageTest, ASiteWaitingForRoomCanBeDeleted) {
+  MakeDatabaseThatNeedsANewName();
+  FillDisk();
+  auto page = Open(Storage(kA), kA);
+  page->Send("l", "sent");
+  page->FlushPipe();
+  tasks_.RunUntilIdle();
+  RecordInfo record;
+  ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(GURL(kA), Site(kA), false, &record));
+  RecordDeletion deletion;
+  ASSERT_EQ(FileStatus::kOk, files_->DeleteRecord(record.id, {}, &deletion));
+  base::test::TestFuture<bool> retired;
+  stores_->Retire(GURL(kA), Site(kA), retired.GetCallback());
+  EXPECT_TRUE(retired.Get());
+  EXPECT_TRUE(errors_.empty());
+  files_->SetFreeSpaceForTesting({});
+  storages_.clear();
+  EXPECT_EQ(Values(), Open(Storage(kA), kA)->Read());
 }
 
 TEST_F(RecordLocalStorageTest, ADeletedSiteStaysEmptyWhilePagesStillWrite) {
@@ -554,10 +607,40 @@ TEST_F(RecordLocalStorageTest, ADeletionThatAFullDiskRefusesDoesNotCountAsDone) 
   EXPECT_EQ(Values(), Open(storage, kA)->Read());
 }
 
-TEST_F(RecordLocalStorageTest, ALockedRecordHasNothingLeftToDelete) {
+TEST_F(RecordLocalStorageTest, ALockedRecordStillHasItsValues) {
   EXPECT_TRUE(Open(Storage(kA), kA)->Set("k", "v"));
   storages_.clear();
   ASSERT_TRUE(CloseAll());
+  for (const bool locked : {false, true}) {
+    SCOPED_TRACE(locked);
+    if (locked) ASSERT_EQ(FileStatus::kOk, files_->Lock());
+    auto& storage = Storage(kA);
+    EXPECT_FALSE(Delete(storage, kA));
+    base::test::TestFuture<AlloyRecordLocalStorage::Usage> usage;
+    storage.GetUsage(usage.GetCallback());
+    EXPECT_FALSE(usage.Get());
+  }
+  EXPECT_TRUE(errors_.empty());
+  storages_.clear();
+  tasks_.RunUntilIdle();
+  stores_ = nullptr;
+  files_.reset();
+  ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(path(), TestKey(), &files_));
+  NewStores();
+  EXPECT_EQ((Values{{"k", "v"}}), Open(Storage(kA), kA)->Read());
+}
+
+TEST_F(RecordLocalStorageTest, ASiteThatIsBeingDeletedHasNothingLeft) {
+  EXPECT_TRUE(Open(Storage(kA), kA)->Set("k", "v"));
+  storages_.clear();
+  tasks_.RunUntilIdle();
+  RecordInfo record;
+  base::UnguessableToken ticket;
+  ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(GURL(kA), Site(kA), false, &record));
+  ASSERT_EQ(FileStatus::kOk, files_->RetireRecordWithSettings(record.id, {}, &ticket));
+  EXPECT_TRUE(Delete(Storage(kA), kA));
+  RecordDeletion deletion;
+  ASSERT_EQ(FileStatus::kOk, files_->FinishRecordDeletion(ticket, &deletion));
   EXPECT_TRUE(Delete(Storage(kA), kA));
 }
 
@@ -667,6 +750,29 @@ TEST_F(RecordLocalStorageRoutingTest, ClearingFollowsTheFilterAndTheKey) {
   EXPECT_EQ("---+", left());
   clear(nullptr);
   EXPECT_EQ("----", left());
+}
+
+TEST_F(RecordLocalStorageRoutingTest, NothingCountsAsClearedInALockedProfile) {
+  EXPECT_TRUE(Open("https://alpha.test/")->Set("k", "v"));
+  auto& partition = Default(*encrypted_);
+  const auto clear = [](content::StoragePartitionImpl& partition) {
+    base::test::TestFuture<bool> all, one;
+    content::ClearAlloyRecordLocalStorage(partition, nullptr, {}, nullptr, base::Time(),
+                                          base::Time::Max(), all.GetCallback());
+    content::DeleteAlloyRecordLocalStorage(partition, Key("https://alpha.test/"), one.GetCallback());
+    EXPECT_EQ(all.Get(), one.Get());
+    return all.Get();
+  };
+  EXPECT_FALSE(content::HasLockedAlloyRecords(partition));
+  EXPECT_TRUE(clear(partition));
+  // A context without records has nothing to clear there.
+  EXPECT_FALSE(content::HasLockedAlloyRecords(Default(*profile())));
+  EXPECT_TRUE(clear(Default(*profile())));
+  content::ShutdownAlloyEmbeddedState(*encrypted_);
+  task_environment()->RunUntilIdle();
+  ASSERT_EQ(FileStatus::kOk, files_->Lock());
+  EXPECT_TRUE(content::HasLockedAlloyRecords(partition));
+  EXPECT_FALSE(clear(partition));
 }
 
 TEST_F(RecordLocalStorageRoutingTest, ASessionOnlySiteLosesItsStoredValuesAndStoresNoMore) {

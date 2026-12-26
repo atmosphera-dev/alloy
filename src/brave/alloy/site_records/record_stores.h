@@ -51,9 +51,9 @@ class RecordShard final : public base::RefCountedThreadSafe<RecordShard> {
   // Damage and I/O faults close the profile. Expected refusals after a lock or a
   // deletion are ignored, and so is a full disk.
   void ReportError(FileStatus status) const;
-  // The first failure of this record's files, which SQLite only knows as an I/O
-  // error. It tells a lock or a deletion from damage.
-  FileStatus last_status() const { return vfs_->last_status(); }
+  // Why a call of SQLite failed. It tells a full disk, a lock and a deletion from
+  // damage. Every store asks here, with the code of the call that failed.
+  FileStatus StatusOf(int sqlite_error) const { return vfs_->StatusOf(sqlite_error); }
   void KeepLogName() { vfs_->KeepLogName(); }
 
  private:
@@ -126,8 +126,9 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
                              std::vector<std::string>* domains);
   // Blocking. Makes every finished write of every store durable in one step. A
   // store that uses it needs no sync of its own: what is published is always the
-  // content of all files at one moment.
-  void Publish();
+  // content of all files at one moment. After any other answer than kOk nothing may
+  // be called saved: the profile closes, or is locked already.
+  FileStatus Publish();
 
   // After the record's key is gone. Asks this site's stores to close, refuses
   // every Open of this site until they have, and runs `done` with true once none

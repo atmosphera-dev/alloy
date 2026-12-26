@@ -70,8 +70,10 @@ class CONTENT_EXPORT AlloyRecordDatabases final
   // The bucket's own directory. Never empty.
   const base::FilePath& directory() const { return directory_; }
   bool CreateDirectory() const;
-  bool HasDatabase() const;
-  bool Exists(const base::FilePath& path) const;
+  // Both answer nothing when the record cannot be read now. That is an error for the
+  // page: taken for "no", it would look like deleted data.
+  std::optional<bool> HasDatabase() const;
+  std::optional<bool> Exists(const base::FilePath& path) const;
   // Runs `visit` for each database file of the bucket, not for its write-ahead log.
   // False when the directory cannot be read.
   bool ForEachDatabase(base::FunctionRef<void(const base::FilePath&)> visit) const;
@@ -81,9 +83,12 @@ class CONTENT_EXPORT AlloyRecordDatabases final
   bool DeleteAll() const;
 
   sql::DatabaseOptions Options(sql::DatabaseOptions options) const;
-  // Call after a database error. Faults of the record close the profile, and so
-  // does `damaged` content. Refusals after a lock or a deletion do not.
-  void ReportError(bool damaged) const;
+  // Call after an error of SQLite, with its extended code. Faults of the record and
+  // damaged content close the profile. Refusals after a lock or a deletion and a
+  // full disk do not.
+  void ReportError(int sqlite_error) const;
+  // For content that SQLite could read and that makes no sense.
+  void ReportDamage() const;
 
  private:
   friend class base::RefCountedThreadSafe<AlloyRecordDatabases>;

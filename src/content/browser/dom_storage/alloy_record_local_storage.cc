@@ -4,9 +4,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <functional>
 #include <utility>
 
-#include "base/barrier_closure.h"
+#include "base/barrier_callback.h"
 #include "base/functional/bind.h"
 #include "base/task/bind_post_task.h"
 #include "base/task/thread_pool.h"
@@ -43,6 +44,20 @@ scoped_refptr<base::SequencedTaskRunner> BlockingRunner() {
   return base::ThreadPool::CreateSequencedTaskRunner(
       {base::MayBlock(), base::WithBaseSyncPrimitives(), base::TaskPriority::USER_BLOCKING,
        base::TaskShutdownBehavior::BLOCK_SHUTDOWN});
+}
+
+// Whether this answer means that no value of the site can be read any more: there
+// is no database, or the record is locked or deleted.
+bool HoldsNothing(FileStatus status) {
+  return status == FileStatus::kNotFound || alloy::site_records::IsAdmissionRefusal(status);
+}
+
+// Collects `count` results; `done` gets true when all were.
+base::RepeatingCallback<void(bool)> AllOf(size_t count, base::OnceCallback<void(bool)> done) {
+  return base::BarrierCallback<bool>(count, base::BindOnce(
+      [](base::OnceCallback<void(bool)> done, std::vector<bool> results) {
+        std::move(done).Run(std::ranges::all_of(results, std::identity()));
+      }, std::move(done)));
 }
 
 // Owns the lease for as long as the native database is open.
@@ -123,7 +138,7 @@ class AlloyRecordLocalStorage::Area final : public blink::mojom::StorageArea {
       observers_.clear();
       owner_->Use(base::BindOnce(
           [](const blink::StorageKey& key, mojo::PendingReceiver<blink::mojom::StorageArea> receiver,
-             storage::LocalStorageImpl* storage) {
+             storage::LocalStorageImpl* storage, FileStatus) {
             if (storage) storage->BindStorageArea(key, std::move(receiver));
           }, key_, std::move(receiver)), source_.get());
     }
@@ -173,12 +188,13 @@ void AlloyRecordLocalStorage::GetUsage(UsageCallback done) {
   owning_task_runner()->PostTask(FROM_HERE, base::BindOnce(
       &AlloyRecordLocalStorage::GetUsageOnSequence, base::WrapRefCounted(this),
       base::BindPostTaskToCurrentDefault(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
-          std::move(done), std::vector<storage::mojom::StorageUsageInfoPtr>()))));
+          std::move(done), Usage()))));
 }
-void AlloyRecordLocalStorage::Delete(const blink::StorageKey& key, base::OnceClosure done) {
+void AlloyRecordLocalStorage::Delete(const blink::StorageKey& key, DeletedCallback done) {
   owning_task_runner()->PostTask(FROM_HERE, base::BindOnce(
       &AlloyRecordLocalStorage::DeleteOnSequence, base::WrapRefCounted(this), key,
-      base::BindPostTaskToCurrentDefault(mojo::WrapCallbackWithDefaultInvokeIfNotRun(std::move(done)))));
+      base::BindPostTaskToCurrentDefault(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+          std::move(done), false))));
 }
 void AlloyRecordLocalStorage::End() {
   owning_task_runner()->PostTask(FROM_HERE, base::BindOnce(
@@ -192,10 +208,16 @@ void AlloyRecordLocalStorage::BindOnSequence(
 }
 
 void AlloyRecordLocalStorage::GetUsageOnSequence(UsageCallback done) {
-  if (!HasDatabase()) return;
+  if (const auto status = FindDatabase(); status != FileStatus::kOk) {
+    std::move(done).Run(HoldsNothing(status) ? Usage(std::in_place) : Usage());
+    return;
+  }
   Use(base::BindOnce([](base::ScopedClosureRunner operation, UsageCallback done,
-                        storage::LocalStorageImpl* storage) {
-    if (!storage) return;
+                        storage::LocalStorageImpl* storage, FileStatus status) {
+    if (!storage) {
+      std::move(done).Run(HoldsNothing(status) ? Usage(std::in_place) : Usage());
+      return;
+    }
     storage->GetUsage(base::BindOnce(
         [](base::ScopedClosureRunner, UsageCallback done,
            std::vector<storage::mojom::StorageUsageInfoPtr> usage) {
@@ -204,15 +226,21 @@ void AlloyRecordLocalStorage::GetUsageOnSequence(UsageCallback done) {
   }, StartOperation(), std::move(done)));
 }
 
-void AlloyRecordLocalStorage::DeleteOnSequence(const blink::StorageKey& key,
-                                               base::OnceClosure done) {
-  if (!HasDatabase()) return;
+void AlloyRecordLocalStorage::DeleteOnSequence(const blink::StorageKey& key, DeletedCallback done) {
+  if (const auto status = FindDatabase(); status != FileStatus::kOk) {
+    std::move(done).Run(HoldsNothing(status));
+    return;
+  }
   Use(base::BindOnce([](base::ScopedClosureRunner operation, const blink::StorageKey& key,
-                        base::OnceClosure done, storage::LocalStorageImpl* storage) {
-    if (!storage) return;
-    storage->DeleteStorage(key, base::BindOnce(
-        [](base::ScopedClosureRunner, base::OnceClosure done) { std::move(done).Run(); },
-        std::move(operation), std::move(done)));
+                        DeletedCallback done, storage::LocalStorageImpl* storage, FileStatus status) {
+    if (!storage) {
+      std::move(done).Run(HoldsNothing(status));
+      return;
+    }
+    storage->DeleteAlloyRecordStorage(key, base::BindOnce(
+        [](base::ScopedClosureRunner, DeletedCallback done, bool deleted) {
+          std::move(done).Run(deleted);
+        }, std::move(operation), std::move(done)));
   }, StartOperation(), key, std::move(done)));
 }
 
@@ -238,9 +266,9 @@ void AlloyRecordLocalStorage::Remove(Area* area) {
   MaybeClose();
 }
 
-bool AlloyRecordLocalStorage::HasDatabase() {
-  return state_ != State::kClosed ||
-         stores_->HasFile(origin_.GetURL(), origin_, StorePurpose::kDomStorage, kFileName) == FileStatus::kOk;
+FileStatus AlloyRecordLocalStorage::FindDatabase() {
+  if (state_ != State::kClosed) return FileStatus::kOk;
+  return stores_->HasFile(origin_.GetURL(), origin_, StorePurpose::kDomStorage, kFileName);
 }
 
 base::ScopedClosureRunner AlloyRecordLocalStorage::StartOperation() {
@@ -257,7 +285,7 @@ void AlloyRecordLocalStorage::Use(Action action, const RecordSource* source) {
   idle_timer_.Stop();
   idle_slot_.reset();
   if (state_ == State::kOpen) {
-    std::move(action).Run(storage_.get());
+    std::move(action).Run(storage_.get(), FileStatus::kOk);
     return;
   }
   // After a failure this waits for good. An answer would look like empty storage;
@@ -287,7 +315,7 @@ void AlloyRecordLocalStorage::OnOpened(FileStatus status, scoped_refptr<RecordSh
     if (ended_) Abandon();
     return;
   }
-  for (auto& action : std::exchange(waiting_, {})) std::move(action).Run(storage_.get());
+  for (auto& action : std::exchange(waiting_, {})) std::move(action).Run(storage_.get(), status);
   MaybeClose();
 }
 
@@ -342,7 +370,9 @@ void AlloyRecordLocalStorage::Close() {
 void AlloyRecordLocalStorage::Abandon() {
   auto keep_alive = base::WrapRefCounted(this);
   areas_.clear();
-  waiting_.clear();
+  // After damage nobody can say what is left. Otherwise the record is gone.
+  const auto status = state_ == State::kFailed ? FileStatus::kIo : FileStatus::kDenied;
+  for (auto& action : std::exchange(waiting_, {})) std::move(action).Run(nullptr, status);
   Close();
 }
 
@@ -384,30 +414,41 @@ AlloyRecordLocalStorage* StorageForRecord(StoragePartitionImpl& partition,
 void ClearDomains(base::WeakPtr<StoragePartitionImpl> partition,
                   StoragePartition::StorageKeyPolicyMatcherFunction matcher,
                   scoped_refptr<storage::SpecialStoragePolicy> policy,
-                  base::Time begin, base::Time end, base::OnceClosure done,
-                  std::vector<std::string> domains) {
+                  base::Time begin, base::Time end, base::OnceCallback<void(bool)> done,
+                  std::optional<std::vector<std::string>> domains) {
+  if (!domains) {
+    std::move(done).Run(false);
+    return;
+  }
   auto stores = partition ? GetAlloyRecordStores(*partition) : nullptr;
-  if (!stores) domains.clear();
-  auto cleared = base::BarrierClosure(domains.size(), std::move(done));
-  for (const auto& domain : domains) {
+  // The profile is locked by now, so nothing can be read.
+  if (!stores) domains->clear();
+  auto cleared = AllOf(domains->size(), std::move(done));
+  for (const auto& domain : *domains) {
     auto* storage = StorageForRecord(*partition, stores,
                                      url::Origin::Create(GURL("https://" + domain)));
     if (!storage) {
-      cleared.Run();
+      // The whole site is being deleted.
+      cleared.Run(true);
       continue;
     }
     storage->GetUsage(base::BindOnce(
         [](scoped_refptr<AlloyRecordLocalStorage> storage,
            StoragePartition::StorageKeyPolicyMatcherFunction matcher,
            scoped_refptr<storage::SpecialStoragePolicy> policy, base::Time begin, base::Time end,
-           base::OnceClosure done, std::vector<storage::mojom::StorageUsageInfoPtr> usage) {
-          std::erase_if(usage, [&](const auto& info) {
+           base::OnceCallback<void(bool)> done, AlloyRecordLocalStorage::Usage usage) {
+          if (!usage) {
+            std::move(done).Run(false);
+            return;
+          }
+          std::erase_if(*usage, [&](const auto& info) {
             return info->last_modified < begin || info->last_modified > end ||
                    (matcher && !matcher.Run(info->storage_key, policy.get()));
           });
-          auto deleted = base::BarrierClosure(usage.size(), std::move(done));
-          for (const auto& info : usage) storage->Delete(info->storage_key, deleted);
-        }, base::WrapRefCounted(storage), matcher, policy, begin, end, base::OnceClosure(cleared)));
+          auto deleted = AllOf(usage->size(), std::move(done));
+          for (const auto& info : *usage) storage->Delete(info->storage_key, deleted);
+        }, base::WrapRefCounted(storage), matcher, policy, begin, end,
+        base::OnceCallback<void(bool)>(cleared)));
   }
 }
 
@@ -433,23 +474,24 @@ bool BindAlloyRecordLocalStorage(StoragePartitionImpl& partition, const blink::S
 }
 
 void DeleteAlloyRecordLocalStorage(StoragePartitionImpl& partition, const blink::StorageKey& key,
-                                   base::OnceClosure done) {
+                                   base::OnceCallback<void(bool)> done) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   auto stores = GetAlloyRecordStores(partition);
   const auto origin = AlloyRecordOriginForStorageKey(key);
   auto* storage = stores && origin ? StorageForRecord(partition, std::move(stores), *origin) : nullptr;
   if (storage) storage->Delete(key, std::move(done));
-  else std::move(done).Run();
+  else std::move(done).Run(true);
 }
 
 void ClearAlloyRecordLocalStorage(StoragePartitionImpl& partition, BrowsingDataFilterBuilder* filter,
                                   StoragePartition::StorageKeyPolicyMatcherFunction matcher,
                                   scoped_refptr<storage::SpecialStoragePolicy> policy,
-                                  base::Time begin, base::Time end, base::OnceClosure done) {
+                                  base::Time begin, base::Time end,
+                                  base::OnceCallback<void(bool)> done) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
   auto stores = GetAlloyRecordStores(partition);
   if (!stores) {
-    std::move(done).Run();
+    std::move(done).Run(true);
     return;
   }
   auto clear = base::BindOnce(&ClearDomains, partition.GetWeakPtr(), std::move(matcher),
@@ -460,13 +502,15 @@ void ClearAlloyRecordLocalStorage(StoragePartitionImpl& partition, BrowsingDataF
       auto domain = alloy::site_records::RecordDomainForPrincipal(origin.GetURL(), origin);
       if (!domain.empty()) domains.insert(std::move(domain));
     }
-    std::move(clear).Run({domains.begin(), domains.end()});
+    std::move(clear).Run(std::vector<std::string>(domains.begin(), domains.end()));
     return;
   }
   BlockingRunner()->PostTaskAndReplyWithResult(FROM_HERE, base::BindOnce(
-      [](scoped_refptr<RecordStores> stores) {
+      [](scoped_refptr<RecordStores> stores) -> std::optional<std::vector<std::string>> {
         std::vector<std::string> domains;
-        stores->DomainsWithFile(StorePurpose::kDomStorage, AlloyRecordLocalStorage::kFileName, &domains);
+        const auto status = stores->DomainsWithFile(StorePurpose::kDomStorage,
+                                                    AlloyRecordLocalStorage::kFileName, &domains);
+        if (status != FileStatus::kOk && !HoldsNothing(status)) return std::nullopt;
         return domains;
       }, std::move(stores)), std::move(clear));
 }

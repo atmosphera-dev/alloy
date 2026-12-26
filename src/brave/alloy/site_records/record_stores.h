@@ -54,6 +54,7 @@ class RecordShard final : public base::RefCountedThreadSafe<RecordShard> {
   // The first failure of this record's files, which SQLite only knows as an I/O
   // error. It tells a lock or a deletion from damage.
   FileStatus last_status() const { return vfs_->last_status(); }
+  void StopCheckpoints() const { vfs_->StopCheckpoints(); }
   void KeepLogName() { vfs_->KeepLogName(); }
 
  private:

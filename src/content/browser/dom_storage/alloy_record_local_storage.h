@@ -45,8 +45,11 @@ class StoragePartitionImpl;
 class CONTENT_EXPORT AlloyRecordLocalStorage
     : public base::RefCountedDeleteOnSequence<AlloyRecordLocalStorage> {
  public:
-  using UsageCallback =
-      base::OnceCallback<void(std::vector<storage::mojom::StorageUsageInfoPtr>)>;
+  // The usage of all keys, or nothing when it cannot be read now.
+  using Usage = std::optional<std::vector<storage::mojom::StorageUsageInfoPtr>>;
+  using UsageCallback = base::OnceCallback<void(Usage)>;
+  // False when the values may still be on the disk and readable.
+  using DeletedCallback = base::OnceCallback<void(bool)>;
   static constexpr char kFileName[] = "LocalStorage";
   static constexpr base::TimeDelta kIdleTime = base::Seconds(10);
   // Databases of all sites that stay open for `kIdleTime` without a page.
@@ -61,9 +64,10 @@ class CONTENT_EXPORT AlloyRecordLocalStorage
 
   void Bind(const blink::StorageKey& key,
             mojo::PendingReceiver<blink::mojom::StorageArea> receiver);
-  // The next two never create a database. `done` always runs.
+  // The next two never create a database. `done` always runs. A record that is
+  // locked or deleted has no usage and counts as deleted.
   void GetUsage(UsageCallback done);
-  void Delete(const blink::StorageKey& key, base::OnceClosure done);
+  void Delete(const blink::StorageKey& key, DeletedCallback done);
   // The context or the record is gone. What pages have sent until their pipes
   // closed is still saved, unless the record is deleted.
   void End();
@@ -74,18 +78,20 @@ class CONTENT_EXPORT AlloyRecordLocalStorage
   class Area;
   class IdleSlot;
   enum class State { kClosed, kOpening, kOpen, kFailed };
-  // Gets null when the store was refused.
-  using Action = base::OnceCallback<void(storage::LocalStorageImpl*)>;
+  // Gets null and the reason when there is no store.
+  using Action = base::OnceCallback<void(storage::LocalStorageImpl*,
+                                         alloy::site_records::FileStatus)>;
   ~AlloyRecordLocalStorage();
 
   void BindOnSequence(const blink::StorageKey& key,
                       mojo::PendingReceiver<blink::mojom::StorageArea> receiver,
                       std::unique_ptr<alloy::site_records::RecordSource> source);
   void GetUsageOnSequence(UsageCallback done);
-  void DeleteOnSequence(const blink::StorageKey& key, base::OnceClosure done);
+  void DeleteOnSequence(const blink::StorageKey& key, DeletedCallback done);
   void EndOnSequence();
   void Remove(Area* area);
-  bool HasDatabase();
+  // kOk when there is a database to open.
+  alloy::site_records::FileStatus FindDatabase();
   // Runs `action` now or once the database is open. While the profile closes, it
   // opens only for a page that was there before, named by its live `source`.
   void Use(Action action, const alloy::site_records::RecordSource* source = nullptr);
@@ -127,13 +133,15 @@ CONTENT_EXPORT bool BindAlloyRecordLocalStorage(
     const blink::StorageKey& key,
     mojo::PendingReceiver<blink::mojom::StorageArea>& receiver);
 
-// UI-only. Deletes one key from its record, if it has one there.
+// UI-only. Deletes one key from its record, if it has one there. `done` gets false
+// when the values may still be there, for example on a full disk.
 CONTENT_EXPORT void DeleteAlloyRecordLocalStorage(StoragePartitionImpl& partition,
                                                   const blink::StorageKey& key,
-                                                  base::OnceClosure done);
+                                                  base::OnceCallback<void(bool)> done);
 
 // UI-only. The part of StoragePartition::ClearData() that concerns records. It
-// opens only records which `filter` can select, or all without a filter.
+// opens only records which `filter` can select, or all without a filter. `done`
+// gets false when any selected values may still be there.
 CONTENT_EXPORT void ClearAlloyRecordLocalStorage(
     StoragePartitionImpl& partition,
     BrowsingDataFilterBuilder* filter,
@@ -141,7 +149,7 @@ CONTENT_EXPORT void ClearAlloyRecordLocalStorage(
     scoped_refptr<storage::SpecialStoragePolicy> policy,
     base::Time begin,
     base::Time end,
-    base::OnceClosure done);
+    base::OnceCallback<void(bool)> done);
 
 }  // namespace content
 #endif  // CONTENT_BROWSER_DOM_STORAGE_ALLOY_RECORD_LOCAL_STORAGE_H_

@@ -38,6 +38,7 @@
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "sql/database.h"
+#include "sql/statement.h"
 #include "sql/test/test_helpers.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "third_party/blink/public/common/storage_key/storage_key.h"
@@ -184,6 +185,11 @@ class RecordLocalStorageTest : public testing::Test {
     EXPECT_EQ(FileStatus::kOk, file->Read(0, base::as_writable_byte_span(bytes), &read));
     EXPECT_EQ(bytes.size(), read);
     return bytes;
+  }
+  bool Delete(AlloyRecordLocalStorage& storage, std::string_view url) {
+    base::test::TestFuture<bool> deleted;
+    storage.Delete(Key(url), deleted.GetCallback());
+    return deleted.Get();
   }
   void FillDisk() {
     files_->SetFreeSpaceForTesting([] { return DiskSpace{.bytes = 1}; });
@@ -500,19 +506,59 @@ TEST_F(RecordLocalStorageTest, UsageAndDeletionWorkWithoutAPage) {
   EXPECT_TRUE(Open(*storages_.back()->storage, www)->Set("k", "v"));
   Relock();
   auto& storage = Storage(kA);
-  base::test::TestFuture<std::vector<storage::mojom::StorageUsageInfoPtr>> usage;
+  base::test::TestFuture<AlloyRecordLocalStorage::Usage> usage;
   storage.GetUsage(usage.GetCallback());
-  EXPECT_EQ(2u, usage.Get().size());
-  base::test::TestFuture<void> deleted;
-  storage.Delete(Key(kA), deleted.GetCallback());
-  EXPECT_TRUE(deleted.Wait());
+  ASSERT_TRUE(usage.Get());
+  EXPECT_EQ(2u, usage.Get()->size());
+  EXPECT_TRUE(Delete(storage, kA));
   EXPECT_EQ(Values(), Open(storage, kA)->Read());
   EXPECT_EQ((Values{{"k", "v"}}), Open(storage, www)->Read());
   // A site without a database does not get one.
-  base::test::TestFuture<void> nothing;
-  Storage(kB).Delete(Key(kB), nothing.GetCallback());
-  EXPECT_TRUE(nothing.Wait());
+  EXPECT_TRUE(Delete(Storage(kB), kB));
   EXPECT_FALSE(HasDatabase(kB));
+}
+
+TEST_F(RecordLocalStorageTest, ADeletedKeyLeavesNoValueInTheDatabase) {
+  for (bool loaded : {false, true}) {
+    SCOPED_TRACE(loaded);
+    auto& storage = Storage(kA);
+    auto page = Open(storage, kA);
+    EXPECT_TRUE(page->Set("k", "v"));
+    if (!loaded) {
+      page.reset();
+      tasks_.RunUntilIdle();
+      tasks_.FastForwardBy(AlloyRecordLocalStorage::kIdleTime);
+    }
+    EXPECT_TRUE(Delete(storage, kA));
+    page.reset();
+    storages_.clear();
+    auto shard = Shard(kA);
+    sql::Database db(shard->Options(sql::DatabaseOptions().set_wal_mode(true)), sql::test::kTestTag);
+    ASSERT_TRUE(db.Open(base::FilePath(AlloyRecordLocalStorage::kFileName)));
+    sql::Statement rows(db.GetUniqueStatement("SELECT COUNT(*) FROM map_entries"));
+    ASSERT_TRUE(rows.Step());
+    EXPECT_EQ(0, rows.ColumnInt(0));
+  }
+}
+
+TEST_F(RecordLocalStorageTest, ADeletionThatAFullDiskRefusesDoesNotCountAsDone) {
+  EXPECT_TRUE(Open(Storage(kA), kA)->Set("k", "v"));
+  Relock();
+  FillDisk();
+  auto& storage = Storage(kA);
+  EXPECT_FALSE(Delete(storage, kA));
+  EXPECT_EQ((Values{{"k", "v"}}), Open(storage, kA)->Read());
+  EXPECT_TRUE(errors_.empty());
+  files_->SetFreeSpaceForTesting({});
+  EXPECT_TRUE(Delete(storage, kA));
+  EXPECT_EQ(Values(), Open(storage, kA)->Read());
+}
+
+TEST_F(RecordLocalStorageTest, ALockedRecordHasNothingLeftToDelete) {
+  EXPECT_TRUE(Open(Storage(kA), kA)->Set("k", "v"));
+  storages_.clear();
+  ASSERT_TRUE(CloseAll());
+  EXPECT_TRUE(Delete(Storage(kA), kA));
 }
 
 // The routes from a storage partition: what reaches a record, and what does not.

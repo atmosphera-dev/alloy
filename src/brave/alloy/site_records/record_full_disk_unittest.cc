@@ -511,6 +511,57 @@ TEST_P(RecordJournalModeTest, StaysReadableWhileTheDiskStaysFull) {
   EXPECT_GT(refused, 5);
 }
 
+// Going back to a savepoint can be refused half way. SQLite then undoes the
+// whole transaction: the mix never becomes the content of the database, also
+// when there is room again.
+TEST_P(RecordJournalModeTest, RefusedSavepointUndoesTheWholeTransaction) {
+  bool finished = false;
+  int refused = 0;
+  for (int writes = 0; writes < 100 && !finished; ++writes) {
+    for (const std::string& end : {std::string("COMMIT"), std::string("ROLLBACK"),
+                                   std::string("RELEASE s")}) {
+      SCOPED_TRACE(testing::Message() << writes << " " << end);
+      const auto name = "db" + std::to_string(writes) + end.substr(0, 2);
+      auto store = Open(name);
+      auto& db = *store.db;
+      ASSERT_NO_FATAL_FAILURE(Fill4(db, 'o'));
+      std::vector<std::string> at_savepoint = Fours('o');
+      at_savepoint[0] = at_savepoint[1] = std::string(3500, 'm');
+      std::ranges::sort(at_savepoint);
+      ASSERT_TRUE(db.Execute("BEGIN"));
+      ASSERT_TRUE(Run(db, "UPDATE t SET v='" + std::string(3500, 'm') + "' WHERE rowid<3"));
+      ASSERT_TRUE(db.Execute("SAVEPOINT s"));
+      ASSERT_TRUE(Run(db, "UPDATE t SET v='" + std::string(3500, 'n') + "'"));
+      ASSERT_TRUE(Run(db, "INSERT INTO t VALUES('" + std::string(9000, 'n') + "')"));
+      int asked = 0;
+      fs_->SetFreeSpaceForTesting([&] {
+        return DiskSpace{.bytes = ++asked > writes ? kReserve - 1 : uint64_t{1} << 40};
+      });
+      const bool undone = db.Execute("ROLLBACK TO s");
+      if (!undone) {
+        ++refused;
+        EXPECT_EQ(SQLITE_FULL, db.GetErrorCode());
+        EXPECT_EQ(Fours('o'), Rows(db));
+      }
+      finished = undone && asked <= writes;
+      Clear();
+      const bool ended = db.Execute(end);
+      if (end == "RELEASE s") std::ignore = db.Execute("COMMIT");
+      std::ignore = db.Execute("ROLLBACK");
+      const auto rows = Rows(db);
+      EXPECT_TRUE(rows == Fours('o') ||
+                  (undone && end != "ROLLBACK" && rows == at_savepoint));
+      EXPECT_EQ(undone, ended);
+      EXPECT_EQ("ok", sql::test::IntegrityCheck(db));
+      EXPECT_TRUE(db.Execute("INSERT INTO t VALUES('later')"));
+      EXPECT_EQ(5u, Rows(db).size());
+    }
+  }
+  EXPECT_TRUE(finished);
+  // A log is not written back, so nothing asks for room there.
+  EXPECT_EQ(GetParam().wal, refused == 0);
+}
+
 // The process ends in the middle of a transaction, and the disk is full when
 // the database is opened again.
 TEST_P(RecordJournalModeTest, UnfinishedTransactionIsUndoneOnAFullDisk) {
@@ -646,11 +697,14 @@ TEST_F(RecordFullDiskTest, SqliteCannotGiveUpItsJournal) {
   ASSERT_EQ(SQLITE_OK, sqlite3_open_v2("/db", &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
                                        vfs->name()));
   for (const char* sql : {"PRAGMA journal_mode=MEMORY", "PRAGMA journal_mode=off",
-                          "PRAGMA main.Journal_Mode('Memory')"}) {
+                          "PRAGMA main.Journal_Mode('Memory')", "PRAGMA journal_mode=MEM",
+                          "PRAGMA journal_mode=m", "PRAGMA journal_mode=OF"}) {
     EXPECT_NE(SQLITE_OK, sqlite3_exec(db, sql, nullptr, nullptr, nullptr)) << sql;
   }
   for (const char* sql : {"PRAGMA journal_mode", "PRAGMA journal_mode=PERSIST",
-                          "PRAGMA journal_mode=WAL", "CREATE TABLE t(v)"}) {
+                          "PRAGMA journal_mode=trunc", "PRAGMA journal_mode=''",
+                          "PRAGMA journal_mode=offline", "PRAGMA journal_mode=WAL",
+                          "CREATE TABLE t(v)"}) {
     EXPECT_EQ(SQLITE_OK, sqlite3_exec(db, sql, nullptr, nullptr, nullptr)) << sql;
   }
   EXPECT_EQ(SQLITE_OK, sqlite3_close(db));

@@ -98,6 +98,13 @@ FileStatus LogicalPath(const char* path, std::string* out) {
 // SQLite names the journal that can undo changes to a database after it.
 constexpr std::string_view kJournalSuffix = "-journal";
 
+// SQLite takes any beginning of a mode's name for that mode.
+bool KeepsNoJournal(const char* mode) {
+  const int length = static_cast<int>(std::string_view(mode).size());
+  return length && (sqlite3_strnicmp(mode, "memory", length) == 0 ||
+                    sqlite3_strnicmp(mode, "off", length) == 0);
+}
+
 int Error(FileStatus status, int io_error = SQLITE_IOERR) {
   switch (status) {
     case FileStatus::kOk: return SQLITE_OK;
@@ -318,7 +325,7 @@ struct RecordSqliteVfs::Impl {
         // Name and value follow the slot for an answer.
         auto pragma = UNSAFE_BUFFERS(base::span(static_cast<char**>(arg), 3u));
         if (sqlite3_stricmp(pragma[1], "journal_mode") != 0 || !pragma[2] ||
-            (sqlite3_stricmp(pragma[2], "memory") != 0 && sqlite3_stricmp(pragma[2], "off") != 0)) {
+            !KeepsNoJournal(pragma[2])) {
           return SQLITE_NOTFOUND;
         }
         // Nothing in the record could undo a transaction that is cut short.

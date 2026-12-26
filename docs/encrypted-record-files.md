@@ -130,8 +130,11 @@ it authenticates every map of the record and removes what is not reachable. It
 runs at the first store open of each record. Reading site settings does not
 start it, because their owner reads one file of every record after unlock. A
 background thread of the open profile walks the records that nobody opens, one
-at a time, and gives way to a lock. Damage it finds closes the profile, like
-damage found by any other read.
+at a time. It is woken again when a removed file's map could not be read. A
+record that fails for the moment does not hold up the others and is retried
+with growing pauses, eight times at most. A lock stops any such walk between two
+objects. Damage it finds closes the profile, like damage found by any other
+read.
 
 Unlock removes stale key envelopes and the directories of deleted records
 before returning any record admission. It authenticates every namespace, not
@@ -144,7 +147,8 @@ failed coordinator publication also closes admission and clears keys, including
 an I/O failure before root rename: native namespace/file roots may already have
 been staged, and later Sync/Close/Lock must never publish a refused operation.
 A write error on a waiting object therefore surfaces at `Sync` and has the same
-effect. Torn files are removed at once, and no ciphertext is sealed twice.
+effect. Torn files are removed at once, or right before the same object is
+written again if that fails. No ciphertext is sealed twice.
 The original pre-rename error is retained; authoritative reopen is required.
 Data-chunk COW failures before publication that leave logical roots unchanged
 remain retryable. A
@@ -156,8 +160,10 @@ translation for these failures. A native adapter must preserve this distinction.
 ### A full disk
 
 A store asks for room before it adds data. When less than the reserve of 32 MiB
-would remain after everything that still waits, the write is refused with
-`kNoSpace`. Nothing has changed then and the profile stays open. Reading,
+would remain after everything that was accepted and still has to be written, the
+write is refused with `kNoSpace`. That counts staged objects, buffered appends,
+new entries of changed files, and the room to undo open SQLite transactions.
+Nothing has changed then and the profile stays open. Reading,
 truncating, renaming and removing still work, and so do settings, visits and
 site deletion, which live on the reserve. Creating an empty file may use half of
 it, because SQLite creates its log to read a database. Free inodes count too. A

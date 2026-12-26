@@ -72,9 +72,32 @@ not a missing file, empty DB or cache miss. They remain latched in the adapter
 even if SQLite later makes cleanup calls on revoked handles. The underlying
 filesystem also quarantines the profile, so recovery attempts cannot truncate,
 raze, recreate plaintext or seed from another profile. Locked/revoked admission
-is an I/O access error. A full disk is `SQLITE_FULL`: the statement fails, the
-connection and the profile stay usable. Ordinary absence is reported only for genuinely absent
+is an I/O access error. Ordinary absence is reported only for genuinely absent
 authenticated namespace entries.
+
+## A full disk
+
+A write that would touch the reserve (see
+[Authenticated record files](encrypted-record-files.md#a-full-disk)) is refused
+with `SQLITE_FULL`. The statement fails and SQLite undoes it. The connection and
+the profile stay usable, and the database can be read, also after it is opened
+again while the disk is still full.
+
+With a rollback journal, undoing means writing the old pages back. SQLite reads
+its journal for nothing else, so the VFS lets a database write through that
+directly follows a journal read. It also lets SQLite end a journal by zeroing
+its header. While a journal has content, no store gets the room that writing it
+back takes. `journal_mode=MEMORY` and `OFF` are refused, because the record
+would have nothing to undo a transaction with. With WAL nothing is written back:
+a refused transaction is ignored in the log, and a log that a refused checkpoint
+could not move stays and is read from.
+
+This holds for refused writes only. If another program uses up the reserve after
+a write was accepted, its publication fails. SQLite sees an I/O error, the
+profile closes, and it has to be opened again. It then has the state of the last
+publication. To read a WAL database that was closed cleanly, SQLite creates an
+empty log. That fails with `SQLITE_FULL` when less than half of the reserve is
+left.
 
 The shared namespace decoder validates into a separate local value before
 replacing caller output. This matters when a lookup's input name aliases its
@@ -91,7 +114,9 @@ as part of teardown.
 
 `alloy_site_records_unittests` exercises real sql::Database rollback/WAL reads
 after profile reopen, normal-mode concurrent WAL through separate registrations,
-all eight xOpen file types, temp cleanup, short reads, mmap refusal, revocation
+all eight xOpen file types, temp cleanup, short reads, mmap refusal, revocation,
+a disk that fills up at any write of a transaction and stays full (every journal
+mode)
 and physical-tamper error propagation. A multiprocess child acknowledges a FULL
 WAL commit then exits without close/checkpoint/Lock; its parent observes the
 committed row after cold reopen. Read-only `rg -a` scans of the actual profile

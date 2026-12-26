@@ -235,11 +235,15 @@ FileStatus EncryptedFileContents::Reachable(std::set<ObjectId>* objects,
   if (status != FileStatus::kOk) {
     return status;
   }
+  const auto stopped = [stop] { return stop && *stop; };
+  if (stopped()) {
+    return FileStatus::kCancelled;
+  }
   EncryptedTree tree(directory_, ObjectType::kChunkMap, map_key_, binding_);
   std::set<ObjectId> live;
   status = tree.Visit(root_.chunks,
       [&](const ObjectId& key, base::span<const uint8_t> value) {
-        if (stop && *stop) {
+        if (stopped()) {
           return FileStatus::kCancelled;
         }
         uint64_t index;

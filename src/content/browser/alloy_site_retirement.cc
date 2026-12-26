@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "content/public/browser/alloy_site_retirement.h"
 
+#include <limits>
 #include <set>
 #include <vector>
 
@@ -10,6 +11,7 @@
 #include "base/task/bind_post_task.h"
 #include "base/memory/ref_counted.h"
 #include "base/task/single_thread_task_runner.h"
+#include "components/services/storage/privileged/mojom/indexed_db_control.mojom.h"
 #include "components/services/storage/public/mojom/local_storage_control.mojom.h"
 #include "components/services/storage/public/mojom/session_storage_control.mojom.h"
 #include "content/browser/dom_storage/dom_storage_context_wrapper.h"
@@ -117,7 +119,7 @@ class FirstPartyStoresRetirement final : public BrowsingDataRemover::Observer {
       scoped_refptr<storage::QuotaManager> quota = impl->GetQuotaManager();
       auto ui = GetUIThreadTaskRunner({});
       auto target = *net::AlloyNetworkRecordTarget::FromCanonicalDomain(domain_);
-      GetIOThreadTaskRunner({})->PostTask(FROM_HERE, base::BindOnce(
+      auto remove_buckets = base::BindPostTask(GetIOThreadTaskRunner({}), base::BindOnce(
           [](scoped_refptr<storage::QuotaManager> quota,
              net::AlloyNetworkRecordTarget target, base::OnceCallback<void(bool)> done) {
             quota->GetBucketsModifiedBetween(base::Time(), base::Time::Max(),
@@ -144,6 +146,11 @@ class FirstPartyStoresRetirement final : public BrowsingDataRemover::Observer {
           }, quota, target, base::BindPostTask(ui,
                base::BindOnce(&FirstPartyStoresRetirement::NativeDone,
                               base::Unretained(this)))));
+      // A closed page can still have a request for its bucket on the IndexedDB pipe.
+      // The answer on the same pipe proves that the quota manager was asked before
+      // the list below is made, so no bucket is created after it.
+      impl->GetIndexedDBControl().ForceClose(storage::BucketId(std::numeric_limits<int64_t>::max()),
+          mojo::WrapCallbackWithDefaultInvokeIfNotRun(std::move(remove_buckets)));
     });
     NativeDone(true);
   }

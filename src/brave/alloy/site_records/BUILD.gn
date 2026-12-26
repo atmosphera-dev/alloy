@@ -646,6 +646,7 @@ test("alloy_native_grants_unittests") {
     "native_profile_preferences_unittest.cc",
     "profile_settings_lifecycle_unittest.cc",
     "producer_composition_unittest.cc",
+    "record_buckets_unittest.cc",
     "site_retirement_unittest.cc",
     "stateless_spelling_owner_unittest.cc",
     "upstream_defaults_unittest.cc",

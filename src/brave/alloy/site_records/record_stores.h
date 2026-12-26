@@ -102,6 +102,13 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   // profile reference in `done` keeps the keys until released stores have saved.
   void WhenUnused(base::TimeDelta limit, base::OnceClosure done);
 
+  // For a store that keeps no database open, such as the bucket lists: it makes
+  // each change at once and holds no lease. Refusals come from the record itself.
+  RecordFileSystem& files() const { return *files_; }
+  // Damage and I/O faults close the profile, as with RecordShard::ReportError.
+  // Refusals and a full disk do not.
+  void ReportError(FileStatus status) const;
+
   bool HasOpenStoresForTesting() const;
 
  private:

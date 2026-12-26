@@ -1,0 +1,391 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+#include <array>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "base/files/file_util.h"
+#include "base/files/scoped_temp_dir.h"
+#include "base/functional/bind.h"
+#include "base/system/sys_info.h"
+#include "base/test/task_environment.h"
+#include "base/test/test_future.h"
+#include "brave/alloy/site_records/record_file_system.h"
+#include "brave/alloy/site_records/record_stores.h"
+#include "components/services/storage/public/cpp/buckets/bucket_init_params.h"
+#include "components/services/storage/public/cpp/buckets/constants.h"
+#include "content/browser/quota/alloy_record_buckets.h"
+#include "net/base/schemeful_site.h"
+#include "storage/browser/quota/quota_database.h"
+#include "storage/browser/quota/quota_internals.mojom.h"
+#include "storage/browser/quota/quota_settings.h"
+#include "storage/browser/test/mock_special_storage_policy.h"
+#include "testing/gtest/include/gtest/gtest.h"
+#include "third_party/blink/public/common/storage_key/storage_key.h"
+#include "url/gurl.h"
+
+namespace alloy::site_records {
+namespace {
+using storage::BucketInfo;
+using storage::BucketInitParams;
+using storage::QuotaDatabase;
+using storage::QuotaError;
+
+blink::StorageKey Key(const char* url) {
+  return blink::StorageKey::CreateFirstParty(url::Origin::Create(GURL(url)));
+}
+
+// The native in-memory quota table on real encrypted records.
+class RecordBucketsTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_TRUE(temp_.CreateUniqueTempDir());
+    ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Create(Path(), ProfileKey(), {}, &files_));
+    table_ = Table(files_);
+  }
+  base::FilePath Path() const { return temp_.GetPath().AppendASCII("profile"); }
+  static SecretKey ProfileKey() {
+    ObjectId bytes{};
+    bytes.fill(0x47);
+    return SecretKey(bytes);
+  }
+  std::unique_ptr<QuotaDatabase> Table(std::shared_ptr<RecordFileSystem> files) {
+    auto table = std::make_unique<QuotaDatabase>(base::FilePath());
+    table->SetAlloyBucketRecords(content::MakeAlloyRecordBuckets(
+        base::MakeRefCounted<RecordStores>(std::move(files), base::BindRepeating(
+            [](std::vector<FileStatus>* errors, FileStatus status) { errors->push_back(status); },
+            &errors_)), policy_));
+    return table;
+  }
+  void Restart() {
+    table_.reset();
+    ASSERT_EQ(FileStatus::kOk, files_->Lock());
+    files_.reset();
+    ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(Path(), ProfileKey(), &files_));
+    table_ = Table(files_);
+  }
+  // What a new process would find if this one were killed now.
+  std::vector<BucketInfo> AfterKill() {
+    const auto copy = temp_.GetPath().AppendASCII("killed" + std::to_string(++copies_));
+    EXPECT_TRUE(base::CopyDirectory(Path(), copy, true));
+    std::shared_ptr<RecordFileSystem> files;
+    EXPECT_EQ(FileStatus::kOk, RecordFileSystem::Open(copy, ProfileKey(), &files));
+    auto table = Table(files);
+    auto found = table->GetAllBuckets();
+    EXPECT_TRUE(found.has_value());
+    return {found->begin(), found->end()};
+  }
+  BucketInfo Make(const BucketInitParams& params) {
+    auto made = table_->UpdateOrCreateBucket(params, 0);
+    EXPECT_TRUE(made.has_value());
+    return *made;
+  }
+  std::vector<BucketInfo> All() {
+    auto found = table_->GetAllBuckets();
+    EXPECT_TRUE(found.has_value());
+    return {found->begin(), found->end()};
+  }
+  RecordInfo Record(const blink::StorageKey& key, FileStatus expected = FileStatus::kOk) {
+    RecordInfo record;
+    EXPECT_EQ(expected, files_->ResolveRecord(key.origin().GetURL(), key.origin(), false, &record));
+    return record;
+  }
+
+  scoped_refptr<storage::MockSpecialStoragePolicy> policy_ =
+      base::MakeRefCounted<storage::MockSpecialStoragePolicy>();
+  base::test::TaskEnvironment environment_{base::test::TaskEnvironment::TimeSource::MOCK_TIME};
+  base::ScopedTempDir temp_;
+  std::vector<FileStatus> errors_;
+  std::shared_ptr<RecordFileSystem> files_;
+  std::unique_ptr<QuotaDatabase> table_;
+  int copies_ = 0;
+};
+
+TEST_F(RecordBucketsTest, DefaultAndNamedBucketsSurviveARestart) {
+  const auto normal = Make(BucketInitParams::ForDefaultBucket(Key("https://www.alpha.test")));
+  BucketInitParams params(Key("https://beta.test"), "inbox");
+  params.expiration = base::Time::Now() + base::Days(30);
+  params.persistent = true;
+  params.quota = 4321;
+  params.durability = blink::mojom::BucketDurability::kStrict;
+  const auto named = Make(params);
+  ASSERT_EQ(QuotaError::kNone, table_->SetBucketLastModifiedTime(named.id, base::Time::Now()));
+  Restart();
+  const auto found = All();
+  ASSERT_EQ(2u, found.size());
+  auto again = table_->GetBucket(Key("https://beta.test"), "inbox");
+  ASSERT_TRUE(again.has_value());
+  EXPECT_EQ(named.id, again->id);
+  EXPECT_EQ(params.expiration, again->expiration);
+  EXPECT_TRUE(again->persistent);
+  EXPECT_EQ(4321, again->quota);
+  EXPECT_EQ(blink::mojom::BucketDurability::kStrict, again->durability);
+  auto default_again = table_->GetBucket(Key("https://www.alpha.test"), storage::kDefaultBucketName);
+  ASSERT_TRUE(default_again.has_value());
+  EXPECT_EQ(normal.id, default_again->id);
+  EXPECT_TRUE(errors_.empty());
+}
+
+TEST_F(RecordBucketsTest, EveryAnsweredChangeSurvivesAKill) {
+  const auto key = Key("https://alpha.test");
+  const auto made = Make(BucketInitParams(key, "drafts"));
+  auto killed = AfterKill();
+  ASSERT_EQ(1u, killed.size());
+  EXPECT_EQ(made.id, killed[0].id);
+  const auto expiration = base::Time::Now() + base::Days(1);
+  ASSERT_TRUE(table_->UpdateBucketExpiration(made.id, expiration).has_value());
+  EXPECT_EQ(expiration, AfterKill().at(0).expiration);
+  ASSERT_TRUE(table_->UpdateBucketPersistence(made.id, true).has_value());
+  EXPECT_TRUE(AfterKill().at(0).persistent);
+  ASSERT_TRUE(table_->DeleteBucketData(made.ToBucketLocator()).has_value());
+  EXPECT_TRUE(AfterKill().empty());
+  EXPECT_TRUE(All().empty());
+}
+
+TEST_F(RecordBucketsTest, TimesFollowWithTheNextCommit) {
+  const auto made = Make(BucketInitParams::ForDefaultBucket(Key("https://alpha.test")));
+  const auto later = base::Time::Now() + base::Hours(3);
+  ASSERT_EQ(QuotaError::kNone, table_->SetBucketLastAccessTime(made.id, later));
+  ASSERT_EQ(QuotaError::kNone, table_->SetBucketLastModifiedTime(made.id, later));
+  table_->CommitNow();
+  Restart();
+  auto entry = table_->GetBucketInfoForTest(made.id);
+  ASSERT_TRUE(entry.has_value());
+  EXPECT_EQ(later, (*entry)->last_accessed);
+  EXPECT_EQ(later, (*entry)->last_modified);
+  EXPECT_EQ(1, (*entry)->use_count);
+}
+
+TEST_F(RecordBucketsTest, OtherKeysStayInMemory) {
+  const auto alpha = url::Origin::Create(GURL("https://alpha.test"));
+  using Ancestor = blink::mojom::AncestorChainBit;
+  const std::vector<blink::StorageKey> keys = {
+      blink::StorageKey::CreateWithNonce(alpha, base::UnguessableToken::Create()),
+      blink::StorageKey::Create(alpha, net::SchemefulSite(GURL("https://beta.test")), Ancestor::kCrossSite),
+      blink::StorageKey::Create(alpha, net::SchemefulSite(alpha), Ancestor::kCrossSite),
+      blink::StorageKey::CreateFirstParty(url::Origin::Create(GURL("file:///page")))};
+  for (const auto& key : keys) {
+    const auto made = Make(BucketInitParams(key, "memory"));
+    EXPECT_TRUE(table_->UpdateBucketPersistence(made.id, true).has_value()) << key.GetDebugString();
+    EXPECT_EQ(QuotaError::kNone, table_->SetBucketLastAccessTime(made.id, base::Time::Now()));
+  }
+  table_->CommitNow();
+  EXPECT_EQ(keys.size(), All().size());
+  std::vector<RecordInfo> records;
+  ASSERT_EQ(FileStatus::kOk, files_->ListRecords(&records));
+  EXPECT_TRUE(records.empty());
+  Restart();
+  EXPECT_TRUE(All().empty());
+}
+
+TEST_F(RecordBucketsTest, KeptIdsAreNeverReusedByOtherBuckets) {
+  const auto kept = Make(BucketInitParams::ForDefaultBucket(Key("https://alpha.test")));
+  Restart();
+  const auto other = Make(BucketInitParams::ForDefaultBucket(Key("https://beta.test")));
+  const auto memory = Make(BucketInitParams(blink::StorageKey::CreateWithNonce(
+      url::Origin::Create(GURL("https://alpha.test")), base::UnguessableToken::Create()), "memory"));
+  EXPECT_NE(kept.id, other.id);
+  EXPECT_NE(kept.id, memory.id);
+  EXPECT_NE(other.id, memory.id);
+}
+
+TEST_F(RecordBucketsTest, ExpiredBucketIsFoundAfterARestart) {
+  BucketInitParams params(Key("https://alpha.test"), "short");
+  params.expiration = base::Time::Now() + base::Minutes(5);
+  const auto made = Make(params);
+  Restart();
+  environment_.FastForwardBy(base::Minutes(6));
+  table_->SetAlreadyEvictedStaleStorageForTesting(true);
+  auto expired = table_->GetExpiredBuckets(nullptr);
+  ASSERT_TRUE(expired.has_value());
+  ASSERT_EQ(1u, expired->size());
+  EXPECT_EQ(made.id, expired->begin()->id);
+  ASSERT_TRUE(table_->DeleteBucketData(made.ToBucketLocator()).has_value());
+  Restart();
+  EXPECT_TRUE(All().empty());
+}
+
+TEST_F(RecordBucketsTest, NothingComesBackAfterTheSiteWasDeleted) {
+  const auto key = Key("https://alpha.test"), beta = Key("https://beta.test");
+  const auto made = Make(BucketInitParams(key, "drafts"));
+  Make(BucketInitParams::ForDefaultBucket(beta));
+  base::UnguessableToken ticket;
+  ASSERT_EQ(FileStatus::kOk, files_->RetireRecordWithSettings(Record(key).id, {}, &ticket));
+  // Late work of pages that are still closing is refused, not a crash.
+  EXPECT_FALSE(table_->UpdateOrCreateBucket(BucketInitParams(key, "late"), 0).has_value());
+  EXPECT_FALSE(table_->UpdateOrCreateBucket(BucketInitParams::ForDefaultBucket(key), 0).has_value());
+  BucketInitParams changed(key, "drafts");
+  changed.persistent = true;
+  EXPECT_FALSE(table_->UpdateOrCreateBucket(changed, 0).has_value());
+  changed.persistent.reset();
+  changed.expiration = base::Time::Now() + base::Days(1);
+  EXPECT_FALSE(table_->UpdateOrCreateBucket(changed, 0).has_value());
+  EXPECT_EQ(QuotaError::kNone, table_->SetBucketLastAccessTime(made.id, base::Time::Now()));
+  table_->CommitNow();
+  // The row goes although its record is gone already.
+  EXPECT_TRUE(table_->DeleteBucketData(made.ToBucketLocator()).has_value());
+  RecordDeletion result;
+  ASSERT_EQ(FileStatus::kOk, files_->FinishRecordDeletion(ticket, &result));
+  EXPECT_EQ(QuotaError::kNone, table_->SetBucketLastAccessTime(made.id, base::Time::Now()));
+  table_->CommitNow();
+  Record(key, FileStatus::kNotFound);
+  Restart();
+  ASSERT_EQ(1u, All().size());
+  EXPECT_EQ(beta, All()[0].storage_key);
+  Record(key, FileStatus::kNotFound);
+  EXPECT_TRUE(errors_.empty());
+}
+
+TEST_F(RecordBucketsTest, LateTimesNeitherRecreateARecordNorABucket) {
+  const auto key = Key("https://alpha.test");
+  const auto made = Make(BucketInitParams(key, "drafts"));
+  RecordDeletion result;
+  ASSERT_EQ(FileStatus::kOk, files_->DeleteRecord(Record(key).id, [] {}, &result));
+  // The row is still in the table: its deletion did not get here yet.
+  ASSERT_EQ(QuotaError::kNone, table_->SetBucketLastAccessTime(made.id, base::Time::Now()));
+  table_->CommitNow();
+  Record(key, FileStatus::kNotFound);
+  // The site is visited again and starts with a new record.
+  auto newer = Table(files_);
+  ASSERT_TRUE(newer->UpdateOrCreateBucket(BucketInitParams::ForDefaultBucket(key), 0).has_value());
+  ASSERT_EQ(QuotaError::kNone, table_->SetBucketLastAccessTime(made.id, base::Time::Now()));
+  table_->CommitNow();
+  const auto found = AfterKill();
+  ASSERT_EQ(1u, found.size());
+  EXPECT_TRUE(found[0].is_default());
+}
+
+TEST_F(RecordBucketsTest, DeletingAllSitesRefusesNewBuckets) {
+  const auto key = Key("https://alpha.test");
+  Make(BucketInitParams(key, "drafts"));
+  base::UnguessableToken fence;
+  ASSERT_EQ(FileStatus::kOk, files_->BeginSiteDeletion(&fence));
+  EXPECT_FALSE(table_->UpdateOrCreateBucket(BucketInitParams(key, "late"), 0).has_value());
+  EXPECT_FALSE(table_->UpdateOrCreateBucket(
+      BucketInitParams::ForDefaultBucket(Key("https://beta.test")), 0).has_value());
+  EXPECT_EQ(1u, All().size());
+  RecordDeletion result;
+  ASSERT_EQ(FileStatus::kOk, files_->DeleteRecord(Record(key).id, [] {}, &result));
+  EXPECT_FALSE(table_->UpdateOrCreateBucket(BucketInitParams(key, "late"), 0).has_value());
+  ASSERT_EQ(FileStatus::kOk, files_->EndSiteDeletion(fence));
+  EXPECT_TRUE(AfterKill().empty());
+  EXPECT_TRUE(table_->UpdateOrCreateBucket(BucketInitParams(key, "new"), 0).has_value());
+  EXPECT_EQ(1u, AfterKill().size());
+}
+
+TEST_F(RecordBucketsTest, TwoTablesOfOneProfileKeepEachOthersBuckets) {
+  const auto key = Key("https://alpha.test");
+  const auto first = Make(BucketInitParams(key, "first"));
+  auto newer = Table(files_);
+  ASSERT_TRUE(newer->UpdateOrCreateBucket(BucketInitParams(key, "second"), 0).has_value());
+  // The older context saves its times when it closes.
+  ASSERT_EQ(QuotaError::kNone, table_->SetBucketLastAccessTime(first.id, base::Time::Now()));
+  table_.reset();
+  EXPECT_EQ(2u, AfterKill().size());
+}
+
+TEST_F(RecordBucketsTest, LockedProfileRefusesInsteadOfAnsweringWithNothing) {
+  const auto made = Make(BucketInitParams::ForDefaultBucket(Key("https://alpha.test")));
+  ASSERT_EQ(FileStatus::kOk, files_->Lock());
+  EXPECT_FALSE(table_->UpdateBucketPersistence(made.id, true).has_value());
+  EXPECT_FALSE(table_->DeleteBucketData(made.ToBucketLocator()).has_value());
+  EXPECT_FALSE(Table(files_)->GetAllBuckets().has_value());
+  EXPECT_TRUE(errors_.empty());
+}
+
+TEST_F(RecordBucketsTest, SessionOnlySitesLeaveNoBuckets) {
+  const auto session = Key("https://alpha.test"), normal = Key("https://beta.test");
+  policy_->AddSessionOnly(session.origin().GetURL());
+  Make(BucketInitParams::ForDefaultBucket(session));
+  const auto named = Make(BucketInitParams(session, "drafts"));
+  Make(BucketInitParams::ForDefaultBucket(normal));
+  EXPECT_TRUE(table_->UpdateBucketPersistence(named.id, true).has_value());
+  EXPECT_EQ(QuotaError::kNone, table_->SetBucketLastAccessTime(named.id, base::Time::Now()));
+  table_->CommitNow();
+  EXPECT_EQ(3u, All().size());
+  Record(session, FileStatus::kNotFound);
+  Restart();
+  ASSERT_EQ(1u, All().size());
+  EXPECT_EQ(normal, All()[0].storage_key);
+}
+
+TEST_F(RecordBucketsTest, SiteThatBecameSessionOnlyLosesItsBucketsAtTheNextStart) {
+  const auto key = Key("https://alpha.test");
+  Make(BucketInitParams(key, "drafts"));
+  // As after a kill: nothing ran between the change and the next start.
+  const auto copy = temp_.GetPath().AppendASCII("changed");
+  ASSERT_TRUE(base::CopyDirectory(Path(), copy, true));
+  policy_->AddSessionOnly(key.origin().GetURL());
+  std::shared_ptr<RecordFileSystem> files;
+  ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(copy, ProfileKey(), &files));
+  auto found = Table(files)->GetAllBuckets();
+  ASSERT_TRUE(found.has_value());
+  EXPECT_TRUE(found->empty());
+  policy_->RemoveSessionOnly(key.origin().GetURL());
+  found = Table(files)->GetAllBuckets();
+  ASSERT_TRUE(found.has_value());
+  EXPECT_TRUE(found->empty());
+  EXPECT_TRUE(errors_.empty());
+}
+
+TEST_F(RecordBucketsTest, ChangedSessionOnlySettingIsFollowedWhileOpen) {
+  const auto key = Key("https://alpha.test");
+  const auto on_disk = [&] {
+    // The copy is read without the setting, so it shows everything there is.
+    policy_->RemoveSessionOnly(key.origin().GetURL());
+    return AfterKill();
+  };
+  const auto used = Make(BucketInitParams(key, "used")), unused = Make(BucketInitParams(key, "unused"));
+  policy_->AddSessionOnly(key.origin().GetURL());
+  // A lookup takes its row out at once, the next commit takes out the others.
+  ASSERT_TRUE(table_->GetBucket(key, "used").has_value());
+  auto left = on_disk();
+  ASSERT_EQ(1u, left.size());
+  EXPECT_EQ(unused.id, left[0].id);
+  policy_->AddSessionOnly(key.origin().GetURL());
+  table_->CommitNow();
+  EXPECT_TRUE(on_disk().empty());
+  // Both live on in this session, and are kept again when they are used.
+  EXPECT_EQ(2u, All().size());
+  ASSERT_TRUE(table_->GetBucket(key, "used").has_value());
+  left = on_disk();
+  ASSERT_EQ(1u, left.size());
+  EXPECT_EQ(used.id, left[0].id);
+}
+
+TEST(RecordQuotaTest, EncryptedContextsHaveTheLimitsOfIncognitoMode) {
+  base::test::TaskEnvironment environment;
+  base::test::TestFuture<std::optional<storage::QuotaSettings>> encrypted;
+  content::GetAlloyRecordQuotaSettings(encrypted.GetCallback());
+  const int64_t ram = base::SysInfo::AmountOfTotalPhysicalMemory().InBytes();
+  ASSERT_TRUE(encrypted.Get());
+  EXPECT_GE(encrypted.Get()->pool_size, ram * 15 / 100 - 1);
+  EXPECT_LE(encrypted.Get()->pool_size, ram / 5 + 1);
+  EXPECT_EQ(encrypted.Get()->pool_size / 3, encrypted.Get()->per_storage_key_quota);
+}
+
+TEST_F(RecordBucketsTest, AnUnreadableListIsAnErrorAndStaysUnchanged) {
+  const auto key = Key("https://alpha.test");
+  Make(BucketInitParams::ForDefaultBucket(key));
+  const auto capability = files_->Capability(Record(key).id, StorePurpose::kQuota);
+  std::shared_ptr<RecordFile> file;
+  ASSERT_EQ(FileStatus::kOk, files_->OpenFile(capability, StorePurpose::kQuota, "buckets",
+                                              RecordOpen::kOpen, &file));
+  const std::string garbage = "not a bucket list";
+  ASSERT_EQ(FileStatus::kOk, file->SetLength(0));
+  ASSERT_EQ(FileStatus::kOk, file->Write(0, base::as_byte_span(garbage)));
+  ASSERT_EQ(FileStatus::kOk, file->Sync());
+  auto reopened = Table(files_);
+  EXPECT_FALSE(reopened->GetAllBuckets().has_value());
+  EXPECT_FALSE(reopened->UpdateOrCreateBucket(BucketInitParams(key, "new"), 0).has_value());
+  EXPECT_FALSE(errors_.empty());
+  for (const auto status : errors_) EXPECT_EQ(FileStatus::kIntegrity, status);
+  RecordFileInfo info;
+  ASSERT_EQ(FileStatus::kOk, file->GetInfo(&info));
+  EXPECT_EQ(garbage.size(), info.length);
+}
+
+}  // namespace
+}  // namespace alloy::site_records

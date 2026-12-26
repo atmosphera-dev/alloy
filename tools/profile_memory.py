@@ -34,6 +34,8 @@ async function write(c,marker){return value(c,`(async()=>{
     tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error)});
   }finally{db.close()}
   await(await caches.open('guest-cache')).put('/guest-saved',new Response(marker));
+  // The number of buckets follows from the storage limit of the context.
+  await navigator.storageBuckets.open('guest-bucket');
   return {http:await(await fetch('/memory-cache')).text()};
 })()`)}
 async function read(c){return value(c,`(async()=>{

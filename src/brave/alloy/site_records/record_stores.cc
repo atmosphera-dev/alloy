@@ -60,7 +60,7 @@ sql::DatabaseOptions RecordShard::Options(sql::DatabaseOptions options) const {
   return vfs_->Options(std::move(options));
 }
 void RecordShard::ReportError(FileStatus status) const {
-  if (status != FileStatus::kOk && !IsAdmissionRefusal(status)) owner_->on_error_.Run(status);
+  owner_->ReportError(status);
 }
 
 RecordStores::RecordStores(std::shared_ptr<RecordFileSystem> files, ErrorCallback on_error)
@@ -69,6 +69,11 @@ RecordStores::RecordStores(std::shared_ptr<RecordFileSystem> files, ErrorCallbac
   CHECK(on_error_);
 }
 RecordStores::~RecordStores() = default;
+void RecordStores::ReportError(FileStatus status) const {
+  // A write that a full disk refused changed nothing, and the site hears of it.
+  if (status != FileStatus::kOk && status != FileStatus::kNoSpace && !IsAdmissionRefusal(status))
+    on_error_.Run(status);
+}
 
 void RecordStores::Open(const GURL& url, const url::Origin& origin, StorePurpose purpose,
                         Admission admission, base::OnceClosure close, Opened opened) {

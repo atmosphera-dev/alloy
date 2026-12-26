@@ -176,8 +176,9 @@ native databases kept in site records, one instance per unlocked generation.
 `content/browser/alloy_record_stores.h` is the one way to reach it. It returns
 nothing for memory-only and stateless contexts, for partitions other than the
 default one and for a locked profile, and it names no record for embedded,
-nonce or opaque storage keys. A store that does not ask stays in memory. **No
-store uses it yet**: cookies and site storage are still lost on lock and quit.
+nonce or opaque storage keys. A store that does not ask stays in memory. Only
+**storage buckets** use it so far: cookies and the other site storage are still
+lost on lock and quit.
 
 The native object that owns a database holds a `RecordShard` until the database
 is closed. One store of a record is open at a time; the next open waits.
@@ -190,6 +191,31 @@ is closed. One store of a record is open at a time; the next open waits.
 
 Rows 1 and 2 wait at most two seconds. After that the keys are wiped anyway, and
 a lock reports an I/O error instead of success. Row 3 has no time limit.
+
+### Storage buckets
+
+The quota table stays Chromium's in-memory one. The buckets of each site are also
+listed in the encrypted `buckets` file of that site's record: storage key, name,
+id, expiry, persistence, quota, durability, use count and times. No file outside
+the records lists sites or buckets. The table is filled from all records at its
+first use after unlock. One unreadable list fails the whole table, because a
+shorter one would look like deleted data.
+
+Creating, changing or deleting a bucket is durable before the page gets its
+answer. Access times and use counts follow within 30 seconds and may be lost at a
+lock or a kill; they only order evictions. A kept bucket has a random id that
+never changes, which also names its files in other stores of the record.
+
+Only first-party keys are kept, by the rule above. After a deletion no bucket can
+be created or changed until it has finished, and a late change never makes a new
+record. A site whose cookie setting is session-only keeps nothing: its buckets stay
+in memory, and rows from before the setting changed are removed when the table is
+filled, before a page can read them.
+
+An encrypted context has the storage limits of Chromium's incognito mode: 15 to
+20 percent of the memory for all sites, and a third of that for one. Cache Storage
+and managed file systems count too and are still in memory. A larger write fails
+with the native `QuotaExceededError`. Memory-only contexts have the same limits.
 
 ### Native first-party working state
 

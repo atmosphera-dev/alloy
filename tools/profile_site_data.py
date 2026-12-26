@@ -32,10 +32,10 @@ HOSTS = ('alpha.test', 'beta.test', 'gamma.co.uk', 'delta.herokuapp.com', 'shop.
          'localhost', '127.0.0.1')
 # Every name and value the pages store starts with this, so one search finds all.
 MARK = 'sdmark'
-KINDS = ('cookie', 'httponly', 'domain', 'partitioned', 'local', 'idb', 'blob')
+KINDS = ('cookie', 'httponly', 'domain', 'partitioned', 'local', 'idb', 'blob', 'bucket')
 # The kinds that site records keep so far. Each store adds its kinds here when it
 # moves into the records; until then its data must be gone once the profile closed.
-KEPT = ()
+KEPT = ('bucket',)
 SQLITE_MAGIC = b'SQLite format 3\x00'
 LEVELDB_TABLE_MAGIC = bytes.fromhex('57fb808b247547db')
 
@@ -57,20 +57,38 @@ async function putRecord(value,durability){
       blob:new Blob([value.repeat(4000)],{type:'text/plain'})});
     tx.oncomplete=resolve;tx.onerror=tx.onabort=()=>reject(tx.error)});
   db.close()}
+// One named bucket per page. Its name allows no dots, so they are two dashes.
+const bucketName=()=>('sdmark_bucket_'+scheme+'_'+host).replaceAll('.','--');
+async function seedBucket(){
+  if(window.isSecureContext)await navigator.storageBuckets.open(bucketName(),{expires:Date.now()+86400000})}
+async function readBucket(){
+  if(!window.isSecureContext)return null;
+  const names=await navigator.storageBuckets.keys();if(!names.length)return null;
+  const bucket=await navigator.storageBuckets.open(names[0]),left=await bucket.expires()-Date.now();
+  if(names.length>1||!(left>0&&left<=86400000))return'wrong:'+names.join()+':'+left;
+  return names[0].replaceAll('--','.')}
+// More than one site may use on any machine, without that much memory: the same
+// 16 MB again and again. Refused before anything of it is written.
+async function overLimit(){
+  const part=new Blob([new Uint8Array(2**24)]),db=await openDb(true);
+  const error=await new Promise(resolve=>{const tx=db.transaction('sdmark_store','readwrite');
+    tx.objectStore('sdmark_store').put({id:2,tag:'sdmark_large',blob:new Blob(Array(1024).fill(part))});
+    tx.oncomplete=()=>resolve('stored');tx.onabort=()=>resolve(tx.error?.name)});
+  db.close();return error}
 async function seed(tag){
   const value='sdmark_'+tag+'_'+scheme+'_'+host;
   await(await fetch('/set?value='+encodeURIComponent(value)+'&scheme='+scheme)).text();
   document.cookie=name('cookie')+'='+value+'; Path=/; Max-Age=86400; SameSite=Lax';
   document.cookie=name('session')+'='+value+'; Path=/; SameSite=Lax';
   localStorage.setItem(name('local'),value);sessionStorage.setItem(name('sessionstorage'),value);
-  await putRecord(value,'relaxed');return value}
+  await putRecord(value,'relaxed');await seedBucket();return value}
 async function read(){
   const cookies=Object.fromEntries((await(await fetch('/echo',{cache:'no-store'})).json()).map(c=>c.split('=')));
   const result={value:null};
   for(const kind of ['cookie','httponly','domain','partitioned','session'])result[kind]=cookies[name(kind)]??null;
   result.scriptSeesHttpOnly=document.cookie.includes(name('httponly'));
   result.local=localStorage.getItem(name('local'));result.sessionstorage=sessionStorage.getItem(name('sessionstorage'));
-  result.idb=null;result.blob=null;
+  result.bucket=await readBucket();result.idb=null;result.blob=null;
   if((await indexedDB.databases()).some(db=>db.name==='sdmark_db')){
     const db=await openDb(false);
     const record=await new Promise((resolve,reject)=>{
@@ -113,9 +131,10 @@ for(const [step,argument,label] of steps){
       .map(c=>[c.name,c.session?null:Math.round(c.expires),c.httpOnly,c.partitionKey??null]).sort()])));
   else if(step==='writer')await value(page(urls[0],suffix),`window.writer=setInterval(()=>{
     localStorage.setItem(name('local'),'sdmark_late');document.cookie=name('cookie')+'=sdmark_late; Path=/; Max-Age=86400';
-    putRecord('sdmark_late','relaxed').catch(()=>{})},10);new Promise(r=>setTimeout(()=>r(true),200))`);
+    putRecord('sdmark_late','relaxed').catch(()=>{});navigator.storageBuckets?.open('sdmark_late').catch(()=>{})},10);new Promise(r=>setTimeout(()=>r(true),200))`);
   else if(step==='commit')output[label]=await value(page(urls[0],suffix),
     `putRecord('sdmark_'+${JSON.stringify(argument)},'relaxed').then(()=>'sdmark_'+${JSON.stringify(argument)})`);
+  else if(step==='limit')output[label]=await value(page(urls.find(url=>url.startsWith('https:'))),'overLimit()');
   else if(step==='relock'){await command('relock');await waitEvent('relock-locked');sockets.clear();
     suffix='?relocked';await open(suffix)}
   else if(step==='command'){await command(argument);if(label)await waitEvent(label)}
@@ -161,6 +180,9 @@ def applies(kind, url):
     parts = urlsplit(url)
     if kind == 'domain':
         return parts.hostname == 'shop.epsilon.test'
+    if kind == 'bucket':
+        # Storage buckets need a secure context.
+        return parts.scheme == 'https' or parts.hostname in ('localhost', '127.0.0.1')
     return kind != 'partitioned' or parts.scheme == 'https'
 
 
@@ -170,6 +192,8 @@ def compare(row, label, expected, found, kinds=KINDS):
     for url, wanted in expected.items():
         for kind in (kind for kind in kinds if applies(kind, url)):
             value = wanted[kind] if isinstance(wanted, dict) else wanted
+            if kind == 'bucket' and value is not None:
+                value = '{}_bucket_{}_{}'.format(MARK, *urlsplit(url)[:2]).rsplit(':', 1)[0]
             results.append(dict(row=row, case=label, url=url, kind=kind, ok=found[url][kind] == value,
                                 expected=value, found=found[url][kind]))
     return results
@@ -311,13 +335,14 @@ def run(out, evidence, profile_hashes):
         got = phase('create', 'data-create', [['open', ''], ['open', '?other-profile', 'one'],
             ['seed', 'one', 'seeded'], ['read', '', 'live'], ['expires', '', 'expires'],
             ['command', 'second-context'], ['open', '?second-context', 'one'], ['read', '?second-context', 'shared'],
-            ['read', '?other-profile', 'separate'], ['seed-one', 'other', 'other'], ['read', '', 'after-other'],
+            ['limit', '', 'limit'], ['read', '?other-profile', 'separate'], ['seed-one', 'other', 'other'], ['read', '', 'after-other'],
             ['command', 'quit', 'quit']], other=other)
         expires = got['expires']
         results += compare(0, 'control: same process', same(urls, 'one'), got['live'], (*KINDS, 'session', 'sessionstorage'))
         boolean(0, 'control: same process', 'script cannot see HttpOnly',
                 not any(page['scriptSeesHttpOnly'] for page in got['live'].values()))
         results += compare(7, 'second context shares', {urls[0]:same(urls, 'one')[urls[0]]}, got['shared'])
+        boolean(8, 'a write over the limit of a site is refused', 'idb', got['limit'] == 'QuotaExceededError', got['limit'])
         results += compare(7, 'second profile starts empty', first, got['separate'])
         results += compare(7, 'second profile leaves the first alone', same(urls, 'one'), got['after-other'])
         # Refused credentials must neither read nor recreate anything.

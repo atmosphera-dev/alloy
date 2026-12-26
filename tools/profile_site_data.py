@@ -34,38 +34,85 @@ HOSTS = ('alpha.test', 'beta.test', 'gamma.co.uk', 'delta.herokuapp.com', 'shop.
 EMBEDDED = 'embedded.test'
 # Every name and value the pages store starts with this, so one search finds all.
 MARK = 'sdmark'
-KINDS = ('cookie', 'httponly', 'domain', 'partitioned', 'local', 'idb', 'blob')
+KINDS = ('cookie', 'httponly', 'domain', 'partitioned', 'local', 'idb', 'blob', 'bucket', 'worker',
+         'serviceworker')
 # The kinds that site records keep so far. Each store adds its kinds here when it
 # moves into the records; until then its data must be gone once the profile closed.
-KEPT = ('cookie', 'httponly', 'domain', 'partitioned')
+KEPT = ('cookie', 'httponly', 'domain', 'partitioned', 'idb', 'blob', 'bucket', 'worker', 'serviceworker')
 SQLITE_MAGIC = b'SQLite format 3\x00'
 LEVELDB_TABLE_MAGIC = bytes.fromhex('57fb808b247547db')
 
 PAGE_HELPERS = r'''
 const scheme=location.protocol.slice(0,-1),host=location.hostname;
+const secure=self.isSecureContext;
 const name=kind=>'sdmark_'+kind+'_'+scheme;
-function openDb(create){return new Promise((resolve,reject)=>{
-  const request=indexedDB.open('sdmark_db',1);
+function openDb(create,name='sdmark_db'){return new Promise((resolve,reject)=>{
+  const request=indexedDB.open(name,1);
   request.onupgradeneeded=()=>{
     if(!create){request.transaction.abort();return}
     const store=request.result.createObjectStore('sdmark_store',{keyPath:'id'});
     store.createIndex('sdmark_index','tag')};
   request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error)})}
-async function putRecord(value,durability){
-  const db=await openDb(true);
+async function putRecord(value,durability,name){
+  const db=await openDb(true,name);
   await new Promise((resolve,reject)=>{
     const tx=db.transaction('sdmark_store','readwrite',{durability});
     tx.objectStore('sdmark_store').put({id:1,tag:'sdmark_tag',text:value,
       blob:new Blob([value.repeat(4000)],{type:'text/plain'})});
     tx.oncomplete=resolve;tx.onerror=tx.onabort=()=>reject(tx.error)});
   db.close()}
+// The same script is the dedicated worker and the service worker of the site.
+self.onmessage=event=>{if(!event.ports[0])return;const [value,name]=event.data;
+  const done=putRecord(value,'relaxed',name).then(()=>'ok',String).then(answer=>event.ports[0].postMessage(answer));
+  event.waitUntil?.(done)};
+function ask(target,value,name){return new Promise((resolve,reject)=>{const channel=new MessageChannel();
+  channel.port1.onmessage=event=>event.data==='ok'?resolve():reject(Error(event.data));
+  target.postMessage([value,name],[channel.port2])})}
+async function seedWorkers(value){
+  const worker=new Worker('/helpers.js');await ask(worker,value,'sdmark_worker');worker.terminate();
+  if(!secure)return;
+  await navigator.serviceWorker.register('/helpers.js');
+  await ask((await navigator.serviceWorker.ready).active,value,'sdmark_serviceworker')}
+async function readText(name){
+  if(!(await indexedDB.databases()).some(db=>db.name===name))return null;
+  const db=await openDb(false,name);
+  const record=await new Promise((resolve,reject)=>{
+    const request=db.transaction('sdmark_store').objectStore('sdmark_store').get(1);
+    request.onsuccess=()=>resolve(request.result??null);request.onerror=()=>reject(request.error)});
+  db.close();return record?.text??null}
+// One tab holds a database open while another one asks for a newer version.
+function hold(){return new Promise((resolve,reject)=>{const request=indexedDB.open('sdmark_upgrade',1);
+  request.onupgradeneeded=()=>request.result.createObjectStore('sdmark_first');request.onerror=()=>reject(request.error);
+  request.onsuccess=()=>{window.asked=0;request.result.onversionchange=()=>{++window.asked;request.result.close()};resolve(1)}})}
+function upgrade(){return new Promise((resolve,reject)=>{const request=indexedDB.open('sdmark_upgrade',2);
+  request.onupgradeneeded=()=>request.result.createObjectStore('sdmark_second');request.onerror=()=>reject(request.error);
+  request.onsuccess=()=>{const stores=[...request.result.objectStoreNames];request.result.close();resolve(stores.length)}})}
+async function upgraded(){return(await indexedDB.databases()).find(db=>db.name==='sdmark_upgrade')?.version??null}
+// One named bucket per page. Its name allows no dots, so they are two dashes.
+const bucketName=()=>('sdmark_bucket_'+scheme+'_'+host).replaceAll('.','--');
+async function seedBucket(){
+  if(secure)await navigator.storageBuckets.open(bucketName(),{expires:Date.now()+86400000})}
+async function readBucket(){
+  if(!secure)return null;
+  const names=await navigator.storageBuckets.keys();if(!names.length)return null;
+  const bucket=await navigator.storageBuckets.open(names[0]),left=await bucket.expires()-Date.now();
+  if(names.length>1||!(left>0&&left<=86400000))return'wrong:'+names.join()+':'+left;
+  return names[0].replaceAll('--','.')}
+// More than one site may use on any machine, without that much memory: the same
+// 16 MB again and again. Refused before anything of it is written.
+async function overLimit(){
+  const part=new Blob([new Uint8Array(2**24)]),db=await openDb(true);
+  const error=await new Promise(resolve=>{const tx=db.transaction('sdmark_store','readwrite');
+    tx.objectStore('sdmark_store').put({id:2,tag:'sdmark_large',blob:new Blob(Array(1024).fill(part))});
+    tx.oncomplete=()=>resolve('stored');tx.onabort=()=>resolve(tx.error?.name)});
+  db.close();return error}
 async function seed(tag){
   const value='sdmark_'+tag+'_'+scheme+'_'+host;
   await(await fetch('/set?value='+encodeURIComponent(value)+'&scheme='+scheme)).text();
   document.cookie=name('cookie')+'='+value+'; Path=/; Max-Age=86400; SameSite=Lax';
   document.cookie=name('session')+'='+value+'; Path=/; SameSite=Lax';
   localStorage.setItem(name('local'),value);sessionStorage.setItem(name('sessionstorage'),value);
-  await putRecord(value,'relaxed');return value}
+  await putRecord(value,'relaxed');await seedBucket();await seedWorkers(value);return value}
 // A page, a worker and their requests that go on setting data until they are ended.
 // Each writer waits for its own last write, so slow storage slows it down instead of
 // piling up work that keeps the page from doing anything else.
@@ -76,6 +123,7 @@ async function write(){
   keep(async()=>{localStorage.setItem(name('local'),'sdmark_late');
     document.cookie=name('cookie')+'=sdmark_late; Path=/; Max-Age=86400'});
   keep(()=>putRecord('sdmark_late','relaxed'));
+  keep(async()=>navigator.storageBuckets?.open('sdmark_late'));
   keep(async()=>(await fetch('/set?value=sdmark_late&scheme='+scheme)).text());
   while(!document.cookie.includes('sdmark_late'))await new Promise(r=>setTimeout(r,10));
   return true}
@@ -91,7 +139,8 @@ async function read(){
   for(const kind of ['cookie','httponly','domain','partitioned','session'])result[kind]=cookies[name(kind)]??null;
   result.scriptSeesHttpOnly=document.cookie.includes(name('httponly'));
   result.local=localStorage.getItem(name('local'));result.sessionstorage=sessionStorage.getItem(name('sessionstorage'));
-  result.idb=null;result.blob=null;
+  result.bucket=await readBucket();result.worker=await readText('sdmark_worker');
+  result.serviceworker=await readText('sdmark_serviceworker');result.idb=null;result.blob=null;
   if((await indexedDB.databases()).some(db=>db.name==='sdmark_db')){
     const db=await openDb(false);
     const record=await new Promise((resolve,reject)=>{
@@ -144,6 +193,8 @@ async function endNetworkProcess(){
   await until(async()=>(await networkProcesses()).some(pid=>pid!==before[0]),'new network process')}
 let suffix='';
 for(const [step,argument,label] of steps){
+  // Shown with the error when a step does not finish.
+  console.error('STEP '+step+' '+(label??argument??''));
   if(step==='open')await open(argument,label?[urls[0]]:urls);
   else if(step==='seed')output[label]=await each(suffix,`seed(${JSON.stringify(argument)})`);
   else if(step==='read')output[label]=await each(argument,'read()',argument==='?second-context'||argument==='?other-profile'?[urls[0]]:urls);
@@ -156,6 +207,10 @@ for(const [step,argument,label] of steps){
   else if(step==='end-network')await endNetworkProcess();
   else if(step==='commit')output[label]=await value(page(urls[0],suffix),
     `putRecord('sdmark_'+${JSON.stringify(argument)},'relaxed').then(()=>'sdmark_'+${JSON.stringify(argument)})`);
+  else if(step==='limit')output[label]=await value(page(urls.find(url=>url.startsWith('https:'))),'overLimit()');
+  else if(step==='versionchange'){await value(page(urls[0],'?second-context'),'hold()');
+    output[label]=[await value(page(urls[0]),'upgrade()'),await value(page(urls[0],'?second-context'),'window.asked')]}
+  else if(step==='upgraded')output[label]=await value(page(urls[0]),'upgraded()');
   else if(step==='relock'){await command('relock');await waitEvent('relock-locked');sockets.clear();
     suffix='?relocked';await open(suffix)}
   else if(step==='command'){await command(argument);if(label)await waitEvent(label)}
@@ -210,6 +265,9 @@ def applies(kind, url):
     parts = urlsplit(url)
     if kind == 'domain':
         return parts.hostname == 'shop.epsilon.test'
+    if kind in ('bucket', 'serviceworker'):
+        # Both need a secure context.
+        return parts.scheme == 'https' or parts.hostname in ('localhost', '127.0.0.1')
     return kind != 'partitioned' or parts.scheme == 'https'
 
 
@@ -219,6 +277,8 @@ def compare(row, label, expected, found, kinds=KINDS):
     for url, wanted in expected.items():
         for kind in (kind for kind in kinds if applies(kind, url)):
             value = wanted[kind] if isinstance(wanted, dict) else wanted
+            if kind == 'bucket' and value is not None:
+                value = '{}_bucket_{}_{}'.format(MARK, *urlsplit(url)[:2]).rsplit(':', 1)[0]
             results.append(dict(row=row, case=label, url=url, kind=kind, ok=found[url][kind] == value,
                                 expected=value, found=found[url][kind]))
     return results
@@ -360,8 +420,8 @@ def run(out, evidence, profile_hashes):
         got = phase('create', 'data-create', [['open', ''], ['open', '?other-profile', 'one'],
             ['seed', 'one', 'seeded'], ['read', '', 'live'], ['expires', '', 'expires'],
             ['embedded', 'set', 'embedded'],
-            ['command', 'second-context'], ['open', '?second-context', 'one'], ['read', '?second-context', 'shared'],
-            ['read', '?other-profile', 'separate'], ['seed-one', 'other', 'other'], ['read', '', 'after-other'],
+            ['command', 'second-context'], ['open', '?second-context', 'one'], ['read', '?second-context', 'shared'], ['versionchange', '', 'versionchange'],
+            ['limit', '', 'limit'], ['read', '?other-profile', 'separate'], ['seed-one', 'other', 'other'], ['read', '', 'after-other'],
             ['command', 'quit', 'quit']], other=other)
         expires = got['expires']
         boolean(0, 'control: an embedded site has cookies', 'cookies',
@@ -370,6 +430,8 @@ def run(out, evidence, profile_hashes):
         boolean(0, 'control: same process', 'script cannot see HttpOnly',
                 not any(page['scriptSeesHttpOnly'] for page in got['live'].values()))
         results += compare(7, 'second context shares', {urls[0]:same(urls, 'one')[urls[0]]}, got['shared'])
+        boolean(8, 'a write over the limit of a site is refused', 'idb', got['limit'] == 'QuotaExceededError', got['limit'])
+        boolean(7, 'one tab upgrades a database that another holds', 'idb', got['versionchange'] == [2, 1], got['versionchange'])
         results += compare(7, 'second profile starts empty', first, got['separate'])
         results += compare(7, 'second profile leaves the first alone', same(urls, 'one'), got['after-other'])
         # Refused credentials must neither read nor recreate anything.
@@ -377,12 +439,13 @@ def run(out, evidence, profile_hashes):
         for refused in ('locked', 'wrong'):
             phase(refused, refused, None)
             boolean(4, refused+' profile unchanged', 'files', profile_hashes(profile) == before)
-        got = phase('restart', 'data-open', [['open', ''], ['open', '?other-profile', 'one'], ['read', '', 'restarted'],
+        got = phase('restart', 'data-open', [['open', ''], ['open', '?other-profile', 'one'], ['read', '', 'restarted'], ['upgraded', '', 'upgraded'],
             ['expires', '', 'expires'], ['embedded', 'read', 'embedded'], ['read', '?other-profile', 'other'], ['seed', 'two', 'seeded'],
             ['end-network'], ['read', '', 'new-network-process'], ['relock'],
             ['read', '?relocked', 'relocked'], ['seed', 'three', 'reseeded'], ['command', 'finish', 'locked']], other=other)
         results += compare(1, 'quit, new process, unlock', kept(same(urls, 'one')), got['restarted'])
         boolean(8, 'embedded cookies stay in memory', 'cookies', got['embedded'] == [], got['embedded'])
+        boolean(1, 'upgraded version after a restart', 'idb', got['upgraded'] == 2, got['upgraded'])
         results += compare(1, 'not restored after a restart', none, got['restarted'], ('session', 'sessionstorage'))
         for url in urls:
             lasting = [c for c in expires[url] if c[1] is not None] if 'cookie' in KEPT else []

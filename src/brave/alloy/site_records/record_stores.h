@@ -49,6 +49,8 @@ class RecordShard final : public base::RefCountedThreadSafe<RecordShard> {
   // The first failure of this record's files, which SQLite only knows as an I/O
   // error. It tells a lock or a deletion from damage.
   FileStatus last_status() const { return vfs_->last_status(); }
+  // Leaves each write-ahead log as it is from now on, for a quick close.
+  void StopCheckpoints() const { vfs_->StopCheckpoints(); }
   // Damage and I/O faults close the profile. Expected refusals after a lock or a
   // deletion are ignored, and so is a full disk.
   void ReportError(FileStatus status) const;
@@ -141,6 +143,13 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   // `limit`. Without open stores it runs before this returns. Holding the last
   // profile reference in `done` keeps the keys until released stores have saved.
   void WhenUnused(base::TimeDelta limit, base::OnceClosure done);
+
+  // For a store that keeps no database open, such as the bucket lists: it makes
+  // each change at once and holds no lease. Refusals come from the record itself.
+  RecordFileSystem& files() const { return *files_; }
+  // Damage and I/O faults close the profile, as with RecordShard::ReportError.
+  // Refusals and a full disk do not.
+  void ReportError(FileStatus status) const;
 
   bool HasOpenStoresForTesting() const;
 

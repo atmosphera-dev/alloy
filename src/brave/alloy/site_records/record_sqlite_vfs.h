@@ -31,6 +31,11 @@ class RecordSqliteVfs {
   // first and remains unchanged; only this explicitly named VFS is selected.
   sql::DatabaseOptions Options(sql::DatabaseOptions options = {}) const;
   FileStatus last_status() const;
+  // For a store that has to close soon, from any sequence. Refuses all further
+  // writes to database files, so that a running checkpoint ends. In WAL mode this
+  // loses nothing: every commit is in the log, which can still be written, and the
+  // next connection reads it.
+  void StopCheckpoints();
   sqlite3_vfs* vfs_for_testing();
 
  private:

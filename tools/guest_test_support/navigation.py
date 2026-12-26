@@ -1,9 +1,17 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Real-guest scenarios for history, reload, stop and navigation state."""
+import http.server
+import socket
+import threading
+import time
+
 from .session import OwnedProcesses, RENDERER_CRASH_ABORT, kill_renderers
 
 ABORTED = -3
+REFUSED = -102
+# Chromium reloads an error page this long after it was shown, then less often.
+FIRST_RELOAD_SECONDS = 1
 
 
 class View:
@@ -291,6 +299,78 @@ def page_stops_itself(view):
     gate.release.set()
 
 
+class RefusingAddress:
+    """An address that refuses connections until serve() is called."""
+
+    def __init__(self):
+        self.requests = []
+        self.requested = threading.Event()
+        self.server = None
+        self.socket = socket.socket()
+        self.socket.bind(('127.0.0.1', 0))
+        self.url = f'http://127.0.0.1:{self.socket.getsockname()[1]}/refused'
+
+    def serve(self):
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                outer.requests.append(self.path)
+                outer.requested.set()
+                body = b'<!doctype html><title>NOW_SERVED</title>'
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = http.server.ThreadingHTTPServer(
+            self.socket.getsockname(), Handler, bind_and_activate=False)
+        self.server.socket.close()
+        self.server.socket = self.socket
+        self.server.server_activate()
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *error):
+        if self.server is not None:
+            self.server.shutdown()
+        self.socket.close()
+
+
+def show_refused(view, address):
+    shown = view.outcome(view.queue(f'navigate guest {view.id} {address.url}')[0], REFUSED)
+    assert shown['document'] > 0, shown
+    return shown
+
+
+def error_page_stays(view):
+    """Nothing but the app loads an address again, also when it would work now."""
+    with RefusingAddress() as address:
+        show_refused(view, address)
+        address.serve()
+        assert not address.requested.wait(10 * FIRST_RELOAD_SECONDS), address.requests
+        loaded = view.outcome(view.control('reload')[0], 200)
+        view.title('NOW_SERVED', loaded['document'])
+        # A served page may also ask for its icon.
+        assert address.requests.count('/refused') == 1, address.requests
+
+
+def navigate_while_error_page_would_reload(view):
+    """Every navigation from an error page starts, whenever it is sent."""
+    with RefusingAddress() as address:
+        for step in range(40):
+            show_refused(view, address)
+            # Sweep the milliseconds around the moment of the reload.
+            time.sleep(FIRST_RELOAD_SECONDS - 0.03 + step * 0.0015)
+            view.load(f'/title/AFTER_ERROR_{step}', f'AFTER_ERROR_{step}')
+
+
 def crash_while_held(view, path, start):
     """Kill the page's renderer and the request's own before the response."""
     gate = view.fixtures.hold(path)
@@ -333,7 +413,8 @@ def close_with_pending(view):
 # those come last.
 SCENARIOS = (back_and_forward, two_quick_backs, no_history, cached_restore, same_document,
              same_document_title, subframe_only, script_history, reloads, post_reload_refused,
-             stop_slow_response, stop_slow_body, page_stops_itself, crash_during_back,
+             stop_slow_response, stop_slow_body, page_stops_itself, error_page_stays,
+             navigate_while_error_page_would_reload, crash_during_back,
              crash_during_navigate, close_with_pending)
 
 

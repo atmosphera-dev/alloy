@@ -28,10 +28,11 @@ class ProfileResources final:public content::DocumentService<mojom::CosmeticFilt
   ProfileResources(content::RenderFrameHost& frame,
       mojo::PendingReceiver<mojom::CosmeticFiltersResources> receiver,
       brave_shields::AdBlockServiceLease original,
+      Native& service,
       base::SelfDeletingPassKey key)
       :DocumentService(frame,std::move(receiver),key),WebContentsObserver(content::WebContents::FromRenderFrameHost(&frame)),original_(std::move(original)),
        document_(content::AlloyDocumentStateOwner(&frame)) {
-    close_=original_.Get()->ObserveClose(base::BindRepeating(&ProfileResources::Retire,weak_.GetWeakPtr()));
+    close_=service.ObserveClose(base::BindRepeating(&ProfileResources::Retire,weak_.GetWeakPtr()));
   }
   void HiddenClassIdSelectors(const std::string& input,const std::vector<std::string>& exceptions,
       HiddenClassIdSelectorsCallback callback) override {
@@ -87,7 +88,9 @@ class ProfileResources final:public content::DocumentService<mojom::CosmeticFilt
 void BindProfileCosmeticFiltersResources(content::RenderFrameHost& frame,
     mojo::PendingReceiver<mojom::CosmeticFiltersResources> receiver){
   if(!CanQuery(frame))return;
-  brave_shields::AdBlockServiceLease original(*frame.GetBrowserContext());if(!original.Get())return;
-  base::MakeSelfDeleting<ProfileResources>(frame,std::move(receiver),std::move(original));
+  // Asked once: another thread can close the files at any time, and the lease then
+  // answers null to the next question.
+  brave_shields::AdBlockServiceLease original(*frame.GetBrowserContext());auto* service=original.Get();if(!service)return;
+  base::MakeSelfDeleting<ProfileResources>(frame,std::move(receiver),std::move(original),*service);
 }
 }

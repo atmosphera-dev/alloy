@@ -268,9 +268,9 @@
 +  }
 +  if (selected.backing == Backing::kTemporary && !quota_manager_proxy_) {
 +    auto* storage = GetAlloyEmbeddedBucketStorage(*storage_partition_, selected.temporary);
-+    if (storage && storage->buckets()) {
-+      storage->buckets()->BindReceiver(context, std::move(receiver),
-+                                      std::move(bad_message_callback));
++    if (auto* buckets = storage ? storage->buckets() : nullptr) {
++      buckets->BindReceiver(context, std::move(receiver),
++                            std::move(bad_message_callback));
 +    }
 +    return;
 +  }

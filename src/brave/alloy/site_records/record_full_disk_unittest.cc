@@ -549,8 +549,7 @@ TEST_P(RecordJournalModeTest, RefusedSavepointUndoesTheWholeTransaction) {
       if (end == "RELEASE s") std::ignore = db.Execute("COMMIT");
       std::ignore = db.Execute("ROLLBACK");
       const auto rows = Rows(db);
-      EXPECT_TRUE(rows == Fours('o') ||
-                  (undone && end != "ROLLBACK" && rows == at_savepoint));
+      EXPECT_EQ(undone && end != "ROLLBACK" ? at_savepoint : Fours('o'), rows);
       EXPECT_EQ(undone, ended);
       EXPECT_EQ("ok", sql::test::IntegrityCheck(db));
       EXPECT_TRUE(db.Execute("INSERT INTO t VALUES('later')"));

@@ -34,8 +34,9 @@ MANY = 300
 # So many sites were written just before a lock.
 CHANGED_SITES = (8, 24, 64)
 DAMAGED_FILES = 30
-# Damaged files per store that are found while two pages navigate, and how often each page does.
-MOVING_FILES, MOVES = 5, 150
+# Runs with pages that navigate without a pause, how often each page does, and after how many
+# documents the profile is damaged.
+MOVING_RUNS, MOVES, MOVES_BEFORE_DAMAGE = 5, 150, 20
 
 WRITERS = r'''
 // Runs in pages, workers and service workers. One key per writer in each store.
@@ -165,6 +166,8 @@ class WriterHandler(SiteHandler):
     lock = threading.Lock()
     acks, reports, lost = {}, {}, []
     answers = 0
+    # Hears of every document that a navigating page asks for.
+    on_move = None
 
     def reply(self, kind, body, cookie=None, cache='no-store'):
         self.send_response(200)
@@ -195,10 +198,12 @@ class WriterHandler(SiteHandler):
         elif url.path == '/damaged':
             self.reply('text/html', b'<!doctype html><script src="/writers.js"></script><script>reportDamaged()</script>')
         elif url.path == '/moving':
+            number = int(parse_qs(url.query).get('n', ['0'])[0])
+            if WriterHandler.on_move:
+                WriterHandler.on_move(number)
             # Each document commits and leaves for the next one at once.
-            self.reply('text/html', """<!doctype html><script>
-const next=Number(new URLSearchParams(location.search).get('n')||0)+1;localStorage.sdmark_moving=next;
-if(next<%d)location.replace('/moving?n='+next);else document.title='ALLOY_ENCRYPTED:1:finish'</script>""".replace('%d', str(MOVES)).encode())
+            leave = f"location.replace('/moving?n={number+1}')" if number < MOVES else "document.title='ALLOY_ENCRYPTED:1:finish'"
+            self.reply('text/html', f'<!doctype html><script>localStorage.sdmark_moving={number};{leave}</script>'.encode())
         elif url.path == '/frame-tools':
             self.reply('text/html', FRAME)
         elif url.path == '/writers.js':
@@ -306,6 +311,22 @@ def damage(path, way):
     else:
         body[len(body)//2] ^= 1
     path.write_bytes(body)
+
+
+def damage_all(profile):
+    """Change every stored file, so that the next read of any of them meets the damage. The process goes on
+    writing meanwhile, and some files are gone before their turn."""
+    for path in sorted(profile.rglob('*')):
+        try:
+            if path.is_file():
+                damage(path, 'changed')
+        except (FileNotFoundError, IndexError):
+            pass
+
+
+def met_while_navigating(closed, needed):
+    """Whether a profile closed itself with an error after its pages had committed `needed` documents."""
+    return bool(closed) and closed['result'] != 0 and closed['moves'] >= needed
 
 
 def outcome(found, value, unlocked):
@@ -612,18 +633,28 @@ class Whole:
                         self.results.append(dict(row=10, case='nothing is lost once the file is back', url=file, kind=name,
                                                  ok=bool(found) and set(found) == {value}, expected=value, found=found))
                 shutil.rmtree(copy)
-            for number, file in enumerate(spread(files, MOVING_FILES)):
-                run, copy = f'moving-{name}-{number}', self.root/f'moving-{name}-{number}'
-                shutil.copytree(original, copy)
-                damage(copy/file, ('changed', 'cut', 'removed')[number % 3])
-                self.phase(run, 'data-damaged', copy, None, urls=[page+'moving', page+'moving'])
-                end = ('closed' if self.closed_with_error(run, file, name) else
-                       'locked out' if self.event(run, 'refused') else 'unharmed')
-                outcomes['moving '+end] = outcomes.get('moving '+end, 0)+1
-                shutil.rmtree(copy)
-            self.boolean(10, 'control: damage is noticed while pages navigate', name, outcomes.get('moving closed'), outcomes)
             self.reports.append(f'damage {name}: {len(files)} files, {outcomes}')
             self.boolean(10, 'control: damage behind the password is noticed', name, outcomes.get('error'), outcomes)
+        self.damaged_while_navigating(original, page)
+
+    def damaged_while_navigating(self, original, page):
+        """Two pages commit one document after the other. Damage comes in between, so a commit is always near."""
+        for number in range(MOVING_RUNS):
+            run, copy, once = f'moving-{number}', self.root/f'moving-{number}', threading.Lock()
+            shutil.copytree(original, copy)
+
+            def on_move(moves):
+                if moves >= MOVES_BEFORE_DAMAGE and once.acquire(blocking=False):
+                    damage_all(copy)
+            WriterHandler.on_move = on_move
+            try:
+                self.phase(run, 'data-damaged', copy, None, urls=[page+'moving', page+'moving'])
+            finally:
+                WriterHandler.on_move = None
+            closed = self.event(run, 'closed')
+            self.boolean(10, 'damage while pages navigate closes the profile with an error', run,
+                         met_while_navigating(closed, MOVES_BEFORE_DAMAGE), closed)
+            shutil.rmtree(copy)
 
     def closed_with_error(self, run, file, name):
         """Whether the profile closed by itself. It then has to say why."""

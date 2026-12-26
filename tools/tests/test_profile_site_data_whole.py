@@ -71,6 +71,20 @@ class WholeSiteDataTest(unittest.TestCase):
                 whole.damage(file, way)
                 self.assertEqual(left, file.read_bytes() if file.exists() else None, way)
 
+    def test_damage_to_everything_changes_each_file_and_bears_empty_ones(self):
+        with tempfile.TemporaryDirectory() as root:
+            files = [Path(root)/'root', Path(root)/'objects'/'one', Path(root)/'objects'/'empty']
+            files[1].parent.mkdir()
+            for file, body in zip(files, (b'abcd', b'efgh', b'')):
+                file.write_bytes(body)
+            whole.damage_all(Path(root))
+            self.assertEqual([b'abbd', b'effh', b''], [file.read_bytes() for file in files])
+
+    def test_damage_counts_only_when_pages_have_navigated(self):
+        for closed, met in ((None, False), (dict(result=4, moves=0), False), (dict(result=4, moves=19), False),
+                            (dict(result=0, moves=40), False), (dict(result=4, moves=20), True)):
+            self.assertEqual(met, whole.met_while_navigating(closed, 20), closed)
+
     def test_an_empty_store_is_never_an_acceptable_outcome(self):
         for found, unlocked, end in ((['v', 'v'], {}, 'unharmed'), (['v', None], {}, 'empty'), ([None], {}, 'empty'),
                                      (['other'], {}, 'empty'), ([], {}, 'error'), (['error NotFoundError'], {}, 'error'),

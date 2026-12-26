@@ -334,9 +334,12 @@ def damage_after(needed, profile):
 
     def on_move(number):
         with lock:
-            if number >= needed and not done:
+            first = number >= needed and not done
+            if first:
                 done.append(number)
-                damage_all(profile)
+        # Without the lock, so that the other page goes on navigating meanwhile.
+        if first:
+            damage_all(profile)
     return on_move
 
 

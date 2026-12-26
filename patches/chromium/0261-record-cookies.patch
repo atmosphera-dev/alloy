@@ -30,7 +30,16 @@
        network_context_owner_->network_context.BindNewPipeAndPassReceiver(),
 --- a/net/BUILD.gn
 +++ b/net/BUILD.gn
-@@ -2175,6 +2175,7 @@
+@@ -463,6 +463,8 @@
+     "cert/x509_util.h",
+     "cert_net/cert_net_fetcher_url_request.cc",
+     "cert_net/cert_net_fetcher_url_request.h",
++    "cookies/alloy_cookie_changes.cc",
++    "cookies/alloy_cookie_changes.h",
+     "cookies/canonical_cookie.cc",
+     "cookies/canonical_cookie.h",
+     "cookies/cookie_access_delegate.cc",
+@@ -2175,6 +2177,7 @@
  
  component("extras") {
    sources = [
@@ -81,7 +90,44 @@
  
    DeleteTopFrameSiteKeys(std::move(top_frame_site_keys_to_delete));
    DeleteNonCanonicalCookies(std::move(non_canonical_cookies_to_delete));
-@@ -1532,6 +1542,9 @@
+@@ -1252,8 +1262,11 @@
+     PendingOperationsForKey& ops_for_key = iter_and_result.first->second;
+     if (!iter_and_result.second) {
+       // Insert failed -> already have ops.
+-      if (po->op() == PendingOperation::OperationType::kDelete) {
+-        // A delete op makes all the previous ones irrelevant.
++      if (po->op() == PendingOperation::OperationType::kDelete ||
++          (in_alloy_record() &&
++           po->op() == PendingOperation::OperationType::kAdd)) {
++        // A delete op makes all the previous ones irrelevant. So does an add in
++        // a site record, where it replaces the row.
+         ops_for_key.clear();
+       } else if (po->op() ==
+                  PendingOperation::OperationType::kUpdateLastAccessTime) {
+@@ -1307,14 +1320,18 @@
+   if (!db() || ops.empty())
+     return;
+ 
+-  sql::Statement add_statement(db()->GetCachedStatement(
+-      SQL_FROM_HERE,
+-      "INSERT INTO cookies (creation_utc, host_key, top_frame_site_key, name, "
++  // In a site record one statement replaces a cookie, so that no commit can hold
++  // neither the old nor the new one.
++  const std::string add_sql = base::StrCat({
++      in_alloy_record() ? "INSERT OR REPLACE" : "INSERT",
++      " INTO cookies (creation_utc, host_key, top_frame_site_key, name, "
+       "value, encrypted_value, path, expires_utc, is_secure, is_httponly, "
+       "last_access_utc, has_expires, is_persistent, priority, samesite, "
+       "source_scheme, source_port, last_update_utc, source_type, "
+       "has_cross_site_ancestor) "
+-      "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"));
++      "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"});
++  sql::Statement add_statement(
++      db()->GetCachedStatement(SQL_FROM_HERE, add_sql));
+   if (!add_statement.is_valid())
+     return;
+ 
+@@ -1532,6 +1549,9 @@
    TRACE_EVENT("loading",
                "SQLitePersistentCookieStore::Backend::FinishedLoadingCookies",
                perfetto::Flow::FromPointer(this));
@@ -91,7 +137,7 @@
    PostClientTask(FROM_HERE,
                   base::BindOnce(&Backend::NotifyLoadCompleteInForeground, this,
                                  std::move(loaded_callback), success));
-@@ -1543,13 +1556,15 @@
+@@ -1543,13 +1563,15 @@
      const scoped_refptr<base::SequencedTaskRunner>& background_task_runner,
      bool restore_old_session_cookies,
      std::unique_ptr<CookieCryptoDelegate> crypto_delegate,

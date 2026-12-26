@@ -380,6 +380,38 @@ TEST_F(RecordBucketsTest, BucketMadeWhileAnotherTableLoadsKeepsItsFiles) {
   EXPECT_EQ(2u, AfterKill().size());
 }
 
+TEST_F(RecordBucketsTest, OlderTableChangesNothingButWhatItWasAskedFor) {
+  const auto key = Key("https://alpha.test");
+  const auto made = Make(BucketInitParams(key, "drafts"));
+  auto newer = Table(files_);
+  const auto expiration = base::Time::Now() + base::Days(3);
+  ASSERT_TRUE(newer->UpdateBucketExpiration(made.id, expiration).has_value());
+  ASSERT_TRUE(newer->UpdateBucketPersistence(made.id, true).has_value());
+  const auto late = base::Time::Now() + base::Hours(2), early = late - base::Hours(1);
+  ASSERT_EQ(QuotaError::kNone, newer->SetBucketLastAccessTime(made.id, late));
+  newer->CommitNow();
+  // The older context saves its times when it closes.
+  ASSERT_EQ(QuotaError::kNone, table_->SetBucketLastAccessTime(made.id, early));
+  ASSERT_EQ(QuotaError::kNone, table_->SetBucketLastModifiedTime(made.id, late));
+  table_->CommitNow();
+  std::vector<storage::AlloyBucketRecords::Row> rows;
+  auto records = content::MakeAlloyRecordBuckets(
+      base::MakeRefCounted<RecordStores>(files_, base::DoNothing()), policy_);
+  ASSERT_TRUE(records->Load(&rows));
+  ASSERT_EQ(1u, rows.size());
+  EXPECT_TRUE(rows[0].persistent);
+  EXPECT_EQ(expiration, rows[0].expiration);
+  EXPECT_EQ(late, rows[0].last_accessed);
+  EXPECT_EQ(late, rows[0].last_modified);
+  // A change of one field leaves the others alone, too.
+  const auto sooner = base::Time::Now() + base::Days(1);
+  ASSERT_TRUE(table_->UpdateBucketExpiration(made.id, sooner).has_value());
+  const auto found = AfterKill();
+  ASSERT_EQ(1u, found.size());
+  EXPECT_TRUE(found[0].persistent);
+  EXPECT_EQ(sooner, found[0].expiration);
+}
+
 TEST_F(RecordBucketsTest, LockedProfileRefusesInsteadOfAnsweringWithNothing) {
   const auto made = Make(BucketInitParams::ForDefaultBucket(Key("https://alpha.test")));
   ASSERT_EQ(FileStatus::kOk, files_->Lock());

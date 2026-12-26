@@ -136,7 +136,17 @@ class RecordBuckets final : public storage::AlloyBucketRecords {
     }) == sr::FileStatus::kOk;
   }
 
-  bool Update(const Rows& changed) override {
+  bool Update(const blink::StorageKey& key, int64_t id,
+              base::FunctionRef<void(Row&)> change) override {
+    return Change(key, false, [&](Rows& rows) {
+      const auto row = std::ranges::find(rows, id, &Row::id);
+      if (row == rows.end()) return false;
+      change(*row);
+      return true;
+    }) == sr::FileStatus::kOk;
+  }
+
+  bool UpdateTimes(const Rows& changed) override {
     std::map<std::string, Rows> sites;
     for (const auto& row : changed) sites[Domain(row.storage_key)].push_back(row);
     bool saved = true;
@@ -146,7 +156,9 @@ class RecordBuckets final : public storage::AlloyBucketRecords {
         for (const auto& update : updates) {
           const auto old = std::ranges::find(rows, update.id, &Row::id);
           if (old == rows.end()) continue;
-          *old = update;
+          old->last_accessed = std::max(old->last_accessed, update.last_accessed);
+          old->last_modified = std::max(old->last_modified, update.last_modified);
+          old->use_count = std::max(old->use_count, update.use_count);
           found = true;
         }
         return found;

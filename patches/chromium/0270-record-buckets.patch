@@ -384,13 +384,13 @@
 +  if (!alloy_kept_.contains(bucket_id)) {
 +    return QuotaError::kNone;
 +  }
-+  auto row = GetAlloyRow(bucket_id);
++  const auto row = GetAlloyRow(bucket_id);
 +  if (!row.has_value()) {
 +    return row.error().quota_error;
 +  }
-+  change(*row);
-+  return alloy_records_->Update({*row}) ? QuotaError::kNone
-+                                        : QuotaError::kUnknownError;
++  return alloy_records_->Update(row->storage_key, row->id, change)
++             ? QuotaError::kNone
++             : QuotaError::kUnknownError;
 +}
 +
 +void QuotaDatabase::CommitAlloyRows() {
@@ -415,7 +415,7 @@
 +  // Times only order evictions. A refusal after a lock or a deletion is expected,
 +  // and a fault has been reported by the records.
 +  if (!rows.empty()) {
-+    std::ignore = alloy_records_->Update(rows);
++    std::ignore = alloy_records_->UpdateTimes(rows);
 +  }
  }
  

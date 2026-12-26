@@ -396,6 +396,27 @@ TEST_F(RecordCookieStoreTest, ALockedProfileDoesNotAnswer) {
   EXPECT_TRUE(errors_.empty());
 }
 
+TEST_F(RecordCookieStoreTest, AFullDiskKeepsTheProfileAndItsStoredCookies) {
+  pipe_->Add(Cookie(a_, "saved", "one"));
+  Reopen();
+  files_->SetFreeSpaceForTesting([] { return DiskSpace{.bytes = 0, .files = 1000}; });
+  EXPECT_EQ((Expected{{"www.alpha.test saved", "one"}}), Values(LoadKey("alpha.test")));
+  pipe_->Add(Cookie(a_, "refused", "two"));
+  pipe_->Add(Cookie(b_, "refused-site", "three"));
+  Flush();
+  tasks_.RunUntilIdle();
+  // Other sites are still answered, and nothing closes the profile.
+  EXPECT_TRUE(LoadKey("beta.test").empty());
+  EXPECT_TRUE(LoadAll().empty());
+  EXPECT_TRUE(errors_.empty());
+  EXPECT_TRUE(files_->unlocked());
+  files_->SetFreeSpaceForTesting({});
+  pipe_->Add(Cookie(a_, "later", "four"));
+  Reopen();
+  EXPECT_EQ((Expected{{"www.alpha.test saved", "one"}, {"www.alpha.test later", "four"}}), Values(LoadAll()));
+  EXPECT_TRUE(errors_.empty());
+}
+
 // The authenticated content is not a cookie database, or not a whole one.
 TEST_F(RecordCookieStoreTest, AnUnusableDatabaseIsAnErrorAndStaysAsItIs) {
   const std::string garbage(3 * 4096, 'x');

@@ -50,7 +50,7 @@ class RecordShard final : public base::RefCountedThreadSafe<RecordShard> {
   // error. It tells a lock or a deletion from damage.
   FileStatus last_status() const { return vfs_->last_status(); }
   // Damage and I/O faults close the profile. Expected refusals after a lock or a
-  // deletion are ignored.
+  // deletion are ignored, and so is a full disk.
   void ReportError(FileStatus status) const;
 
  private:
@@ -168,8 +168,8 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   // refusals.
   std::vector<base::OnceClosure> Refuse(const std::string& domain, FileStatus status)
       EXCLUSIVE_LOCKS_REQUIRED(lock_);
-  // Closes the profile when `status` is damage or an I/O fault. Absence and
-  // refusals are answers.
+  // Closes the profile when `status` is damage or an I/O fault. Absence, refusals
+  // and a full disk are answers.
   FileStatus Report(FileStatus status) const;
   bool InUse(const std::string& domain) const EXCLUSIVE_LOCKS_REQUIRED(lock_);
   bool Retiring(const std::string& domain) const EXCLUSIVE_LOCKS_REQUIRED(lock_);

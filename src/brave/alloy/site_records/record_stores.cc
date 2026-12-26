@@ -62,7 +62,8 @@ sql::DatabaseOptions RecordShard::Options(sql::DatabaseOptions options) const {
   return vfs_->Options(std::move(options));
 }
 void RecordShard::ReportError(FileStatus status) const {
-  if (status != FileStatus::kOk && !IsAdmissionRefusal(status)) owner_->on_error_.Run(status);
+  if (status != FileStatus::kOk && status != FileStatus::kNoSpace && !IsAdmissionRefusal(status))
+    owner_->on_error_.Run(status);
 }
 
 RecordSource::RecordSource(scoped_refptr<RecordStores> owner) : owner_(std::move(owner)) {}
@@ -345,8 +346,8 @@ FileStatus RecordStores::DomainsWithFile(StorePurpose purpose, std::string_view 
 void RecordStores::Publish() { Report(files_->Sync()); }
 
 FileStatus RecordStores::Report(FileStatus status) const {
-  if (status != FileStatus::kOk && status != FileStatus::kNotFound && !IsAdmissionRefusal(status))
-    on_error_.Run(status);
+  if (status != FileStatus::kOk && status != FileStatus::kNotFound &&
+      status != FileStatus::kNoSpace && !IsAdmissionRefusal(status)) on_error_.Run(status);
   return status;
 }
 

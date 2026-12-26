@@ -243,9 +243,11 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
       // The first cookie of the site arrived after the question was asked.
       Open(domain, *site);
       return;
-    } else if (status == FileStatus::kNotFound || status == FileStatus::kBusy) {
+    } else if (status == FileStatus::kNotFound || status == FileStatus::kBusy ||
+               (status == FileStatus::kNoSpace && site->replies.empty() && loading_all_ != domain)) {
       // No cookies, or a record whose key is already destroyed. Its changes go
-      // with it: they must not start a new record.
+      // with it: they must not start a new record. On a full disk they stay in
+      // the memory of the jar.
       site->changes.clear();
       Answer(domain, *site, {});
       Forget(domain);
@@ -341,7 +343,9 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
 
   void OnFailed(const std::string& domain, uint64_t id, FileStatus status) {
     if (auto* site = Find(domain, id)) {
+      const bool only_changes = site->replies.empty() && loading_all_ != domain;
       if (IsAdmissionRefusal(status)) Reopen(domain, *site);
+      else if (status == FileStatus::kNoSpace && only_changes) Forget(domain);
       else LeaveUnanswered(domain);
     }
     SaveIfNothingOpens();

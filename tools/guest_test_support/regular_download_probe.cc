@@ -445,7 +445,7 @@ int main(int argc, char** argv) {
   if (int result = CefExecuteProcess(args, app, nullptr); result >= 0) return result;
   CefSettings settings;
   settings.windowless_rendering_enabled = true;
-  CefString(&settings.root_cache_path) = root;
+  if (root != "no-folder") CefString(&settings.root_cache_path) = root;
   if (!CefInitialize(args, settings, app, nullptr)) return 1;
   std::thread([] {
     for (std::string line; std::getline(std::cin, line);) {

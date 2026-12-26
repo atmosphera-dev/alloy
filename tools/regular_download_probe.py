@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
-"""Downloads, notifications, background sync and page source in regular off-screen
-views.
+"""Downloads, notifications, background sync, page source and idling in regular
+off-screen views.
 
 Every case runs in its own app process, once per storage mode. The app decides
 through CefDownloadHandler; the case checks what the page, the app, the disk and
@@ -194,7 +194,7 @@ class Missing(AssertionError):
 
 
 class App:
-    def __init__(self, binary, library, root, bus=None):
+    def __init__(self, binary, library, root, bus=None, data=None, switches=()):
         self.root = root
         folders = {name: root / name for name in ('home', 'config', 'data', 'cache', 'tmp', 'run')}
         for folder in folders.values():
@@ -208,8 +208,8 @@ class App:
         }
         self.errors = (root / 'stderr.log').open('ab')
         self.process = subprocess.Popen(
-            [binary, root / 'app', '--ozone-platform=headless', '--disable-gpu',
-             '--disable-gpu-compositing'], cwd=library, env=environment, stdin=subprocess.PIPE,
+            [binary, data or root / 'app', '--ozone-platform=headless', '--disable-gpu',
+             '--disable-gpu-compositing', *switches], cwd=library, env=environment, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=self.errors, text=True, bufsize=1)
         self.events = []
         self.arrivals = queue.Queue()
@@ -849,6 +849,34 @@ def view_source(case, app):
     return dict(items=items)
 
 
+def processor_seconds(process):
+    fields = Path(f'/proc/{process}/stat').read_text().rpartition(')')[2].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
+
+
+# Chromium holds low-priority work back until its start is complete, which without
+# a visible window is after three minutes. This makes it one second.
+START_COMPLETES_SOON = '--enable-features=ImprovedStartupBestEffortDelay:StartupDelayFailsafeTimeout/1s'
+
+
+def idle_without_folder(case, _app):
+    """An app that names no folder for its data gets a browser that comes to rest."""
+    app = case.start(data='no-folder', switches=[START_COMPLETES_SOON])
+    case.context(app)
+    case.view(app)
+    time.sleep(10)
+    used = processor_seconds(app.process.pid)
+    time.sleep(10)
+    used = processor_seconds(app.process.pid) - used
+    app.answers('view')
+    app.quit()
+    assert used < 5, f'busy for {used} of 10 seconds with nothing to do'
+    return dict(processor_seconds=used)
+
+
+idle_without_folder.starts_itself = True
+
+
 CASES = {
     **{f'kind-{kind}': kind_case(kind) for kind in KINDS},
     'slow-attachment': slow_case('held-attachment'),
@@ -873,6 +901,7 @@ CASES = {
     'record-decayed': record_removed('decay'),
     'side-by-side': side_by_side,
     'view-source': view_source,
+    'idle-without-folder': idle_without_folder,
 }
 
 
@@ -894,8 +923,8 @@ def run_case(context, mode, name):
     run = CASES[name]
     apps = []
 
-    def start(bus=None):
-        apps.append(App(case.binary, case.library, case.root, bus))
+    def start(bus=None, **options):
+        apps.append(App(case.binary, case.library, case.root, bus, **options))
         return apps[-1]
 
     case.start = start

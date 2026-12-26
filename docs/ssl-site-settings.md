@@ -27,6 +27,13 @@ error therefore supply that actual error in the simulated SSLInfo. A separate
 clean-response consumer observes selective revocation while another site's grant
 survives. The security algorithm is the same for encrypted settings.
 
+A certificate error carries the address of the connection that received the
+certificate (`net::SSLInfo::cert_error_peer`), taken from the TLS socket. It is
+empty behind a proxy, where the browser cannot know it. The permission to
+continue one request counts for that certificate from that address. If the site
+moves to another address in between, the error is raised again; a stored
+exception then continues as before, because native decisions know no address.
+
 Delegate metadata and request-reply admission are distinct from cached SSLConfig
 and socket/session authority in the network layer. Clearing the delegate is not
 a transport completion fence; that layer needs its own retirement consumer and

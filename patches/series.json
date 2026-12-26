@@ -1642,6 +1642,11 @@
       "patch": "chromium/0260-record-stores-access.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0300-certificate-error-address.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

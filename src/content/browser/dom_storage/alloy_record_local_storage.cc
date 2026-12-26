@@ -222,7 +222,7 @@ void AlloyRecordLocalStorage::EndOnSequence() {
     self_ = this;
     idle_timer_.Stop();
   }
-  if (state_ == State::kFailed || (state_ == State::kOpen && !capability_->active())) {
+  if (state_ == State::kFailed || (state_ == State::kOpen && !shard_->capability().active())) {
     Abandon();
     return;
   }
@@ -274,7 +274,7 @@ void AlloyRecordLocalStorage::OnOpened(FileStatus status, scoped_refptr<RecordSh
   CHECK(state_ == State::kOpening);
   if (status == FileStatus::kOk) {
     state_ = State::kOpen;
-    capability_ = shard->capability();
+    shard_ = shard;
     storage_ = std::make_unique<storage::LocalStorageImpl>(base::MakeRefCounted<LocalStorageFiles>(
         std::move(shard), base::BindPostTaskToCurrentDefault(base::BindRepeating(
             &AlloyRecordLocalStorage::OnFailed, weak_factory_.GetWeakPtr()))));
@@ -328,7 +328,10 @@ void AlloyRecordLocalStorage::OnUnused() {
 
 void AlloyRecordLocalStorage::Close() {
   idle_slot_.reset();
-  capability_.reset();
+  // Every commit is durable in the log. A lock has little time, so it leaves the
+  // log to the next open; a database that closes for lack of use empties it.
+  if (ended_ && shard_) shard_->StopCheckpoints();
+  shard_ = nullptr;
   state_ = State::kClosed;
   // Commits what is left, then closes the database on this sequence. An Open that
   // comes before that waits in RecordStores for the lease.

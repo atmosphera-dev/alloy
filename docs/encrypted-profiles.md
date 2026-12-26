@@ -310,7 +310,7 @@ browser process: the storage service never gets files or keys. The code is
 |---|---|---|
 | 1 | Open and close | The database opens when a page first uses localStorage, not for every document. It closes 10 s after the last such page is gone, at once when 16 others already wait like this |
 | 2 | Save | As in Chromium: about 5 s after a change, at once when the last page is gone. Every commit is durable (`synchronous=FULL`). A killed browser can lose what was not yet committed |
-| 3 | Lock, quit, context released | The pipes of all pages are read to their end, then everything is committed and the database is closed |
+| 3 | Lock, quit, context released | The pipes of all pages are read to their end, then everything is committed and the database is closed. Its log is left for the next open to read, because emptying it takes most of the time |
 | 4 | Damage | The profile closes with an error. The page gets no answer, the file is not changed, and no empty or in-memory database takes its place |
 | 5 | Full disk | The profile stays open. New or longer values are refused the way values over the quota are. Values accepted just before are written when there is room, but are lost if the site or the profile is closed first |
 | 6 | Site set to "session only" | Stays in memory. What the record holds from before is deleted when a page of the origin next opens |

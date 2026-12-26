@@ -8,6 +8,12 @@ capture the original RequestContextPolicy capability for kVisitedLinks before
 initialization. That capability, not the OTR boolean, controls initialization,
 new links, origin salts and asynchronous rebuild publication.
 
+A refused writer is no failure of the history service. Damage can close the files of
+an encrypted profile while its context is being built, and upstream ends the process
+when visited links cannot start. `ContentVisitDelegate` drops the refused writer, and
+the service comes up without visited links. A refusal is never taken back, so the
+check after a failed start sees it whichever thread closed the files.
+
 Stateless, locked/revoked and ordinary unconfigured off-the-record contexts
 refuse admission. A retained writer cannot acquire a replacement generation.
 Native projections in every configured Alloy mode stay RAM-only; real encrypted

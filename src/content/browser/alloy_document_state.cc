@@ -16,16 +16,22 @@
 
 namespace content {
 void RecordAlloyCommittedSiteVisit(NavigationHandle* navigation) {
-  if (!navigation || !navigation->HasCommitted() || !navigation->IsInPrimaryMainFrame() ||
-      navigation->IsSameDocument() || navigation->IsErrorPage()) return;
+  if (!navigation || !navigation->HasCommitted() || navigation->IsSameDocument()) return;
   auto* frame = navigation->GetRenderFrameHost();
-  if (!AlloyDocumentStateAdmitted(frame)) return;
   const auto* input = alloy::site_records::NativeProfileConfiguration::Get(*frame->GetBrowserContext());
+  // This commit was sent before a lock began. The page ends in a moment, and until then
+  // it leaves no visit and opens no store.
+  if (input && !input->navigation_open()) {
+    RetireAlloyDocumentState(frame);
+    return;
+  }
+  if (!navigation->IsInPrimaryMainFrame() || navigation->IsErrorPage() ||
+      !AlloyDocumentStateAdmitted(frame)) return;
   if (input) input->DidCommitSiteVisit(navigation->GetURL(), frame->GetLastCommittedOrigin());
 }
 bool AlloyDocumentStateAdmitted(RenderFrameHost* frame) {
   return frame && !frame->GetBrowserContext()->ShutdownStarted() &&
-         ServiceCreationGate::Allows(*frame->GetBrowserContext()) &&
+         ServiceCreationGate::AllowsNewGrants(*frame->GetBrowserContext()) &&
          static_cast<RenderFrameHostImpl*>(frame)->IsAlloyStateAdmissionOpen();
 }
 
@@ -59,7 +65,7 @@ base::WeakPtr<base::SupportsUserData> AlloyPendingNavigationStateOwner(
 base::SupportsUserData* AlloyStateOwnerForContext(
     const base::WeakPtr<base::SupportsUserData>& owner,
     BrowserContext* context) {
-  if (!owner || !context || !ServiceCreationGate::Allows(*context))
+  if (!owner || !context || !ServiceCreationGate::AllowsNewGrants(*context))
     return nullptr;
   auto* handle = static_cast<NavigationOrDocumentHandle*>(owner.get());
   return handle->GetAlloyStateBrowserContext() == context ? owner.get()

@@ -828,5 +828,57 @@ TEST_F(RecordFileSystemTest, HeapSizedNamesResolveBeforeReplacingTheirInputs) {
   EXPECT_EQ(FileStatus::kNotFound, fs_->Stat(cap_, kPurpose, directory, &info));
 }
 
+TEST_F(RecordFileSystemTest, RemembersTheErrorThatClosedItAlsoAfterALock) {
+  EXPECT_EQ(FileStatus::kOk, fs_->failure());
+  std::shared_ptr<RecordFile> file;
+  ASSERT_EQ(FileStatus::kOk, fs_->OpenFile(cap_, kPurpose, "lost", RecordOpen::kCreate, &file));
+  ASSERT_EQ(FileStatus::kOk, file->Write(0, base::as_byte_span(std::string_view("lost"))));
+  fs_->SetFaultForTesting([](PublishFence, const base::FilePath&) { return FileStatus::kIo; });
+  const auto failure = file->Sync();
+  ASSERT_NE(FileStatus::kOk, failure); ASSERT_FALSE(fs_->unlocked());
+  EXPECT_EQ(failure, fs_->failure());
+  fs_->Lock();
+  EXPECT_EQ(failure, fs_->failure());
+}
+TEST_F(RecordFileSystemTest, TellsItsOwnerOnceOfTheErrorThatClosedIt) {
+  std::vector<FileStatus> told;
+  const auto observer = [&](FileStatus status) { told.push_back(status); };
+  fs_->SetFailureObserver(observer);
+  std::shared_ptr<RecordFile> file;
+  ASSERT_EQ(FileStatus::kOk, fs_->OpenFile(cap_, kPurpose, "lost", RecordOpen::kCreate, &file));
+  ASSERT_EQ(FileStatus::kOk, file->Write(0, base::as_byte_span(std::string_view("lost"))));
+  EXPECT_TRUE(told.empty());
+  fs_->SetFaultForTesting([](PublishFence, const base::FilePath&) { return FileStatus::kIo; });
+  const auto failure = file->Sync();
+  ASSERT_NE(FileStatus::kOk, failure);
+  fs_->Sync();
+  fs_->Lock();
+  EXPECT_EQ(std::vector<FileStatus>{failure}, told);
+  // An owner that comes later hears of it as well.
+  fs_->SetFailureObserver(observer);
+  EXPECT_EQ(std::vector<FileStatus>(2, failure), told);
+}
+// A deletion cannot tell what a failed publication left on disk, so its error is
+// another one than that of the publication. Everybody hears the same one.
+TEST_F(RecordFileSystemTest, GivesOneReasonForClosingToEverybody) {
+  std::vector<FileStatus> told;
+  fs_->SetFailureObserver([&](FileStatus status) { told.push_back(status); });
+  fs_->SetFaultForTesting([](PublishFence fence, const base::FilePath&) {
+    return fence == PublishFence::kRootWritten ? FileStatus::kIo : FileStatus::kOk;
+  });
+  RecordDeletion deleted;
+  const auto status = fs_->DeleteRecord(record_.id, [] {}, &deleted);
+  EXPECT_EQ(FileStatus::kCommitUncertain, status);
+  EXPECT_EQ(std::vector<FileStatus>{status}, told);
+  EXPECT_EQ(status, fs_->failure());
+  EXPECT_EQ(status, fs_->Lock());
+}
+TEST_F(RecordFileSystemTest, ALockIsNoFailure) {
+  bool told = false;
+  fs_->SetFailureObserver([&](FileStatus) { told = true; });
+  ASSERT_EQ(FileStatus::kOk, fs_->Lock());
+  EXPECT_EQ(FileStatus::kOk, fs_->failure());
+  EXPECT_FALSE(told);
+}
 }  // namespace
 }  // namespace alloy::site_records

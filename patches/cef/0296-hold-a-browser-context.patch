@@ -1,0 +1,91 @@
+--- a/libcef/browser/browser_context.h
++++ b/libcef/browser/browser_context.h
+@@ -123,10 +123,27 @@
+   virtual void StoreOrTriggerInitCallback(base::OnceClosure callback) = 0;
+ 
+   // Called from CefRequestContextImpl to track associated objects. This
+-  // object will delete itself when the count reaches zero.
++  // object will delete itself when the count reaches zero and nothing holds it.
+   void AddCefRequestContext(CefRequestContextImpl* context);
+   virtual void RemoveCefRequestContext(CefRequestContextImpl* context);
+ 
++  // Keeps this object for engine code that works on it over several tasks. UI thread
++  // only. Its profile can still end before that, so every step asks for it again.
++  // A reference to one of the CefRequestContextImpl objects is no substitute: the last
++  // one can go on any thread, and then that object is deleted although a new reference
++  // was taken meanwhile.
++  class Hold {
++   public:
++    explicit Hold(CefBrowserContext& context);
++    Hold(Hold&& other);
++    Hold& operator=(Hold&&) = delete;
++    ~Hold();
++    CefBrowserContext* get() const { return context_; }
++
++   private:
++    raw_ptr<CefBrowserContext> context_;
++  };
++
+   // Called from CefRequestContextImpl::OnRenderFrameCreated.
+   void OnRenderFrameCreated(CefRequestContextImpl* request_context,
+                             const content::GlobalRenderFrameHostId& global_id,
+@@ -209,6 +226,9 @@
+   base::FilePath cache_path_;
+ 
+  private:
++  // Deletes this object when nothing uses it any longer.
++  void EndIfUnused();
++
+   // Update the handler for worker requests without an associated frame/process
+   // handler. Chooses an arbitrary non-null handler from the sharing contexts.
+   void UpdateWorkerRequestContextHandler();
+@@ -221,6 +241,7 @@
+ 
+   // CefRequestContextImpl objects referencing this object.
+   std::set<raw_ptr<CefRequestContextImpl>> request_context_set_;
++  size_t holds_ = 0;
+ 
+   // Map IDs to CefRequestContextHandler objects.
+   CefRequestContextHandlerMap handler_map_;
+--- a/libcef/browser/browser_context.cc
++++ b/libcef/browser/browser_context.cc
+@@ -242,9 +242,12 @@
+ 
+   request_context_set_.erase(context);
+   UpdateWorkerRequestContextHandler();
++  EndIfUnused();
++}
+ 
++void CefBrowserContext::EndIfUnused() {
+   // Delete ourselves when the reference count reaches zero.
+-  if (request_context_set_.empty()) {
++  if (request_context_set_.empty() && !holds_) {
+     Shutdown();
+ 
+     // Allow the current call stack to unwind before deleting |this|.
+@@ -253,6 +256,25 @@
+   }
+ }
+ 
++CefBrowserContext::Hold::Hold(CefBrowserContext& context) : context_(&context) {
++  CEF_REQUIRE_UIT();
++  ++context_->holds_;
++}
++
++CefBrowserContext::Hold::Hold(Hold&& other)
++    : context_(std::exchange(other.context_, nullptr)) {}
++
++CefBrowserContext::Hold::~Hold() {
++  if (!context_) {
++    return;
++  }
++  CEF_REQUIRE_UIT();
++  CefBrowserContext* context = std::exchange(context_, nullptr);
++  CHECK(context->holds_);
++  --context->holds_;
++  context->EndIfUnused();
++}
++
+ void CefBrowserContext::UpdateWorkerRequestContextHandler() {
+   CEF_REQUIRE_UIT();
+   CefRefPtr<CefRequestContextHandler> handler;

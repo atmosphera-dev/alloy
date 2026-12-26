@@ -34,6 +34,12 @@ MANY = 300
 # So many sites were written just before a lock.
 CHANGED_SITES = (8, 24, 64)
 DAMAGED_FILES = 30
+# Runs with pages that navigate without a pause, how often each page does, and after how many
+# documents the profile is damaged.
+MOVING_RUNS, MOVES, MOVES_BEFORE_DAMAGE = 5, 150, 20
+# What a profile that damage closed may give as the reason: an I/O or an integrity error, see cef_types.h.
+# "Cancelled" is no reason.
+DAMAGE_RESULTS = (4, 5)
 
 WRITERS = r'''
 // Runs in pages, workers and service workers. One key per writer in each store.
@@ -163,6 +169,8 @@ class WriterHandler(SiteHandler):
     lock = threading.Lock()
     acks, reports, lost = {}, {}, []
     answers = 0
+    # By run: what hears of every document that its navigating pages ask for.
+    on_move = {}
 
     def reply(self, kind, body, cookie=None, cache='no-store'):
         self.send_response(200)
@@ -192,6 +200,8 @@ class WriterHandler(SiteHandler):
             self.reply('text/html', b'<!doctype html><body><script src="/writers.js"></script><script src="/helpers.js"></script></body>')
         elif url.path == '/damaged':
             self.reply('text/html', b'<!doctype html><script src="/writers.js"></script><script>reportDamaged()</script>')
+        elif url.path == '/moving':
+            self.reply('text/html', moving_document(parse_qs(url.query), self.on_move).encode())
         elif url.path == '/frame-tools':
             self.reply('text/html', FRAME)
         elif url.path == '/writers.js':
@@ -223,6 +233,17 @@ class WriterHandler(SiteHandler):
             else:
                 self.reports.setdefault(told['run'], []).append(told['found'])
         self.reply('text/plain', b'ok')
+
+
+def moving_document(query, hooks):
+    """A document that commits and leaves for the next one at once. It names its run, so that a late request
+    never reaches the hook of another one."""
+    run, number = query['run'][0], int(query.get('n', ['0'])[0])
+    if hook := hooks.get(run):
+        hook(number)
+    leave = (f"location.replace('/moving?run={run}&n={number+1}')" if number < MOVES
+             else "document.title='ALLOY_ENCRYPTED:1:finish'")
+    return f'<!doctype html><script>localStorage.sdmark_moving={number};{leave}</script>'
 
 
 def ack_key(host, writer, tag):
@@ -299,6 +320,38 @@ def damage(path, way):
     else:
         body[len(body)//2] ^= 1
     path.write_bytes(body)
+
+
+def damage_all(profile):
+    """Change every stored file, so that the next read of any of them meets the damage. The process goes on
+    writing meanwhile, and some files are gone before their turn."""
+    for path in sorted(profile.rglob('*')):
+        try:
+            if path.is_file():
+                damage(path, 'changed')
+        except (FileNotFoundError, IndexError):
+            pass
+
+
+def damage_after(needed, profile):
+    """A hook for `on_move` that damages this profile once, when a page asks for document `needed`. Requests
+    have threads of their own, and one can still be running when the next run has begun."""
+    lock, done = threading.Lock(), []
+
+    def on_move(number):
+        with lock:
+            first = number >= needed and not done
+            if first:
+                done.append(number)
+        # Without the lock, so that the other page goes on navigating meanwhile.
+        if first:
+            damage_all(profile)
+    return on_move
+
+
+def met_while_navigating(closed, needed):
+    """Whether a profile closed itself with an error after its pages had committed `needed` documents."""
+    return bool(closed) and closed['result'] in DAMAGE_RESULTS and closed['moves'] >= needed
 
 
 def outcome(found, value, unlocked):
@@ -466,6 +519,23 @@ class Whole:
         got = self.phase('after-delete-all-kill', 'data-open', profile, self.steps(['open', ''], self.look('left'),
             ['command', 'finish', 'locked']))
         self.results += whole_or_gone(6, 'kill during the deletion of all sites', self.urls, got['left'], self.acks(), 'allkill', before)
+        # A lock does not wait for a deletion that has just begun.
+        self.phase('delete-lock', 'data-open', profile, self.steps(['open', ''], self.write('deletelock'),
+            ['command', 'delete-and-lock', 'locked']))
+        end = self.event('delete-lock', 'deletion-result')
+        self.boolean(6, 'a deletion that a lock overtakes is answered', 'native', end and end['result'] in (0, 1), end)
+        got = self.phase('after-delete-lock', 'data-open', profile, self.steps(['open', ''], self.look('left'), ['command', 'finish', 'locked']))
+        self.results += gone(6, 'a site deleted right before a lock', self.first, got['left'])
+        self.results += judge(6, 'other sites when a lock follows a deletion at once', self.others, got['left'], self.acks(), 'deletelock')
+        # An app drops its context on any thread, also right when a lock or a deletion begins.
+        self.phase('drop-lock', 'data-open', profile, self.steps(['open', ''], self.write('droplock'), ['command', 'drop-and-lock', 'locked']))
+        self.phase('drop-delete', 'data-open', profile, self.steps(['open', ''], self.look('left'), self.write('dropdelete'),
+            ['command', 'drop-and-delete', 'locked']))
+        end = self.event('drop-delete', 'deletion-result')
+        self.boolean(6, 'dropping the context does not cancel a deletion', 'native', end and end['result'] == 0, end)
+        got = self.phase('after-drop', 'data-open', profile, self.steps(['open', ''], self.look('left'), ['command', 'finish', 'locked']))
+        self.results += gone(6, 'a site deleted while the app drops its context', self.first, got['left'])
+        self.results += judge(6, 'other sites when the app drops its context', self.others, got['left'], self.acks(), 'dropdelete')
 
     def decay(self):
         """Sites decay below their open pages, and while no browser runs."""
@@ -589,6 +659,7 @@ class Whole:
                 damage(copy/file, way)
                 broken = (copy/file).read_bytes() if (copy/file).exists() else None
                 found = self.damaged_run(run, copy, page, writer)
+                self.closed_with_error(run, file, name)
                 end = outcome(found, value, self.event(run, 'unlocked'))
                 outcomes[end] = outcomes.get(end, 0)+1
                 self.results.append(dict(row=10, case='a file is '+way, url=file, kind=name, ok=end != 'empty', expected=value, found=found))
@@ -606,6 +677,32 @@ class Whole:
                 shutil.rmtree(copy)
             self.reports.append(f'damage {name}: {len(files)} files, {outcomes}')
             self.boolean(10, 'control: damage behind the password is noticed', name, outcomes.get('error'), outcomes)
+        self.damaged_while_navigating(original, page)
+
+    def damaged_while_navigating(self, original, page):
+        """Two pages commit one document after the other. Damage comes in between, so a commit is always near."""
+        for number in range(MOVING_RUNS):
+            run, copy = f'moving-{number}', self.root/f'moving-{number}'
+            shutil.copytree(original, copy)
+            WriterHandler.on_move[run] = damage_after(MOVES_BEFORE_DAMAGE, copy)
+            try:
+                self.phase(run, 'data-damaged', copy, None, urls=[f'{page}moving?run={run}']*2)
+            finally:
+                del WriterHandler.on_move[run]
+            closed = self.event(run, 'closed')
+            self.boolean(10, 'damage while pages navigate closes the profile with an error', run,
+                         met_while_navigating(closed, MOVES_BEFORE_DAMAGE), closed)
+            gone = self.event(run, 'renderer-gone')
+            self.boolean(10, 'no page is ended as hostile meanwhile', run, not gone, gone)
+            shutil.rmtree(copy, ignore_errors=True)  # A last request may still be at it.
+
+    def closed_with_error(self, run, file, name):
+        """Whether the profile closed by itself. It then has to say why."""
+        closed = self.event(run, 'closed')
+        if closed:
+            self.results.append(dict(row=10, case='a profile that closes by itself reports an error', url=file, kind=name,
+                                     ok=closed['result'] in DAMAGE_RESULTS, expected='I/O or integrity', found=closed['result']))
+        return bool(closed)
 
     def damaged_run(self, run, profile, page, writer):
         """What a page reads from a damaged profile; nothing when the profile closes first."""

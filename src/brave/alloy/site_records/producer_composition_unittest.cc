@@ -4,9 +4,11 @@
 #include "brave/alloy/site_records/site_profile_configuration.h"
 #include "brave/alloy/site_records/request_context_policy.h"
 #include "brave/alloy/site_records/site_pref_store.h"
+#include <thread>
 #include <tuple>
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
+#include "base/synchronization/waitable_event.h"
 #include "base/test/bind.h"
 #include "base/test/test_future.h"
 #include "chrome/browser/apps/app_service/alloy_preferred_app_storage.h"
@@ -14,12 +16,14 @@
 #include "chrome/browser/device_api/managed_configuration_api.h"
 #include "chrome/browser/device_api/managed_configuration_api_factory.h"
 #include "chrome/browser/external_protocol/external_protocol_handler.h"
+#include "chrome/browser/content_settings/alloy_document_permission_context.h"
 #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
 #include "chrome/browser/permissions/permission_manager_factory.h"
 #include "chrome/browser/shell_integration.h"
 #include "chrome/browser/prefs/browser_prefs.h"
 #include "chrome/common/pref_names.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
+#include "components/keyed_service/core/service_creation_gate.h"
 #include "components/pref_registry/pref_registry_syncable.h"
 #include "components/prefs/testing_pref_store.h"
 #include "components/permissions/permission_manager.h"
@@ -97,8 +101,8 @@ class ProducerCompositionTest : public ChromeRenderViewHostTestHarness {
     ChromeRenderViewHostTestHarness::TearDown();
   }
   void Open() {
-    store_ = base::MakeRefCounted<SitePrefStore>(files_, base::BindRepeating([](FileStatus status) {
-      ADD_FAILURE() << "native settings backing failure " << static_cast<int>(status);
+    store_ = base::MakeRefCounted<SitePrefStore>(files_, base::BindLambdaForTesting([this](FileStatus status) {
+      if (!damaged_) ADD_FAILURE() << "native settings backing failure " << static_cast<int>(status);
     }));
     ASSERT_EQ(PersistentPrefStore::PREF_READ_ERROR_NONE, store_->ReadPrefs());
     auto view = store_->CreateNativeView(); ASSERT_TRUE(view);
@@ -172,6 +176,7 @@ class ProducerCompositionTest : public ChromeRenderViewHostTestHarness {
   std::unique_ptr<ManagedConfigurationAPI> managed_;
   network::TestURLLoaderFactory network_;
   int round_ = 0;
+  bool damaged_ = false;
   const url::Origin a_ = url::Origin::Create(GURL("https://alpha.test"));
   const url::Origin b_ = url::Origin::Create(GURL("https://beta.test"));
 };
@@ -306,6 +311,78 @@ TEST_F(ProducerCompositionTest, ExternalProtocolRetiredOriginalDocumentCannotRea
   ASSERT_FALSE(content::AlloyDocumentStateAdmitted(frame));
   ExternalProtocolHandler::LaunchUrlWithoutSecurityCheck(target,contents.get(),original);
   EXPECT_EQ(1,transport.launches);
+}
+
+// Damage closes the files at once. The page keeps its services until it ends, but it
+// gets nothing new any more, also while browser UI has not heard of the damage.
+TEST_F(ProducerCompositionTest, PageOfADamagedProfileGetsNothingNewButKeepsItsServices) {
+  auto contents = content::WebContentsTester::CreateTestWebContents(native_.get(), nullptr);
+  content::WebContentsTester::For(contents.get())->NavigateAndCommit(a_.GetURL());
+  auto* frame = contents->GetPrimaryMainFrame();
+  auto permission = CaptureDocumentPermissionAdmission(frame, base::BindRepeating([] { return true; }));
+  const auto owner = content::AlloyDocumentStateOwner(frame);
+  ExternalTransport transport;
+  const GURL target("alloy-owned-protocol:payload");
+  const auto launch = [&] {
+    ExternalProtocolHandler::LaunchUrlWithoutSecurityCheck(target, contents.get(), frame->GetWeakDocumentPtr());
+  };
+  launch(); ASSERT_EQ(1, transport.launches);
+  ASSERT_TRUE(permission.Run()); ASSERT_TRUE(owner);
+  ASSERT_TRUE(ExternalProtocolHandler::MayRememberAllowDecisionsForThisOrigin(&a_, native_.get()));
+  damaged_ = true;
+  files_->SetFaultForTesting([](PublishFence, const base::FilePath&) { return FileStatus::kIo; });
+  RecordInfo record;
+  ASSERT_NE(FileStatus::kOk, files_->ResolveRecord(b_.GetURL(), b_, true, &record));
+  ASSERT_FALSE(files_->unlocked());
+  launch(); EXPECT_EQ(1, transport.launches);
+  EXPECT_FALSE(ExternalProtocolHandler::MayRememberAllowDecisionsForThisOrigin(&a_, native_.get()));
+  EXPECT_FALSE(permission.Run());
+  // What camera, microphone and screen capture hold on to.
+  EXPECT_FALSE(content::AlloyDocumentStateOwner(frame));
+  EXPECT_FALSE(content::AlloyStateOwnerForContext(owner, native_.get()));
+  EXPECT_TRUE(ServiceCreationGate::Allows(*native_));
+  contents.reset();
+}
+
+TEST_F(ProducerCompositionTest, DeletingOneSiteRefusesNothingToPagesOfOthers) {
+  ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_.GetURL(), {GURL("https://listed.test/")}));
+  auto contents = content::WebContentsTester::CreateTestWebContents(native_.get(), nullptr);
+  content::WebContentsTester::For(contents.get())->NavigateAndCommit(b_.GetURL());
+  task_environment()->RunUntilIdle();
+  auto* frame = contents->GetPrimaryMainFrame();
+  auto permission = CaptureDocumentPermissionAdmission(frame, base::BindRepeating([] { return true; }));
+  ExternalTransport transport;
+  bool deleted = false;
+  store_->DeleteSiteWithTeardownAsync(a_.GetURL(), base::BindOnce([](SitePrefStore::Completion done) {
+    std::move(done).Run(FileStatus::kOk);
+  }), base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) {
+    EXPECT_EQ(FileStatus::kOk, status); deleted = true;
+  }));
+  base::WaitableEvent key_gone;
+  store_->CommitPendingWrite({}, base::BindLambdaForTesting([&] { key_gone.Signal(); }));
+  ASSERT_TRUE(key_gone.TimedWait(base::Seconds(5))); ASSERT_FALSE(deleted);
+  EXPECT_TRUE(permission.Run());
+  ExternalProtocolHandler::LaunchUrlWithoutSecurityCheck(GURL("alloy-owned-protocol:payload"), contents.get(),
+                                                         frame->GetWeakDocumentPtr());
+  EXPECT_EQ(1, transport.launches);
+  task_environment()->RunUntilIdle(); EXPECT_TRUE(deleted);
+  contents.reset();
+}
+
+// The checks run on browser UI all the time. A publication holds the files for as long
+// as the disk takes, and none of them may wait for it.
+TEST_F(ProducerCompositionTest, GrantChecksNeverWaitForTheFiles) {
+  base::WaitableEvent publishing, go_on;
+  files_->SetFaultForTesting([&](PublishFence, const base::FilePath&) {
+    publishing.Signal(); go_on.Wait(); return FileStatus::kOk;
+  });
+  std::thread writer([&] {
+    RecordInfo record;
+    EXPECT_EQ(FileStatus::kOk, files_->ResolveRecord(b_.GetURL(), b_, true, &record));
+  });
+  publishing.Wait();
+  EXPECT_TRUE(ServiceCreationGate::AllowsNewGrants(*native_));
+  go_on.Signal(); writer.join(); files_->SetFaultForTesting({});
 }
 
 TEST_F(ProducerCompositionTest, ExternalProtocolNativeSchemeReplyKeepsOriginalDocument) {

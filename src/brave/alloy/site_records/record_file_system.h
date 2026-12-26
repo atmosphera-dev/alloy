@@ -89,6 +89,14 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
   // emergency wipe, not a substitute for handling native Close/Sync errors.
   FileStatus Lock();
   bool unlocked() const;
+  // The damage or I/O error that closed the files, also after a later Lock(). kOk
+  // while they are open and after a lock without an error.
+  FileStatus failure() const;
+  // Runs once with that error, at once if it has happened already. Whoever finds
+  // damage may have nobody to tell: a background cleanup, or an open store that only
+  // sees refusals afterwards. It is called under the commit barrier: it must only
+  // signal, never call back.
+  void SetFailureObserver(std::function<void(FileStatus)> observer);
   // A publication error preserves its status, closes admission and wipes keys;
   // only reopening the authenticated authoritative root can resume operation.
   // Clearing a transient fault cannot publish a previously refused mutation.

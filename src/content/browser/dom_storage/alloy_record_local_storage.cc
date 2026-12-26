@@ -428,6 +428,16 @@ AlloyRecordLocalStorage* StorageForRecord(StoragePartitionImpl& partition,
   return service ? service->storage() : nullptr;
 }
 
+// Records that nobody can read look empty. A deletion counts only when that has not
+// happened by its end, which speaks for all of it.
+base::OnceCallback<void(bool)> UnlessLocked(StoragePartitionImpl& partition,
+                                            base::OnceCallback<void(bool)> done) {
+  return base::BindOnce([](base::WeakPtr<StoragePartitionImpl> partition,
+                           base::OnceCallback<void(bool)> done, bool deleted) {
+    std::move(done).Run(deleted && !(partition && HasLockedAlloyRecords(*partition)));
+  }, partition.GetWeakPtr(), std::move(done));
+}
+
 void ClearDomains(base::WeakPtr<StoragePartitionImpl> partition,
                   StoragePartition::StorageKeyPolicyMatcherFunction matcher,
                   scoped_refptr<storage::SpecialStoragePolicy> policy,
@@ -496,11 +506,13 @@ bool BindAlloyRecordLocalStorage(StoragePartitionImpl& partition, const blink::S
 void DeleteAlloyRecordLocalStorage(StoragePartitionImpl& partition, const blink::StorageKey& key,
                                    base::OnceCallback<void(bool)> done) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
-  auto stores = GetAlloyRecordStores(partition);
   const auto origin = AlloyRecordOriginForStorageKey(key);
-  auto* storage = stores && origin ? StorageForRecord(partition, std::move(stores), *origin) : nullptr;
+  if (!origin) { std::move(done).Run(true); return; }
+  done = UnlessLocked(partition, std::move(done));
+  auto stores = GetAlloyRecordStores(partition);
+  auto* storage = stores ? StorageForRecord(partition, std::move(stores), *origin) : nullptr;
   if (storage) storage->Delete(key, std::move(done));
-  else std::move(done).Run(!origin || !HasLockedAlloyRecords(partition));
+  else std::move(done).Run(true);
 }
 
 void ClearAlloyRecordLocalStorage(StoragePartitionImpl& partition, BrowsingDataFilterBuilder* filter,
@@ -509,9 +521,10 @@ void ClearAlloyRecordLocalStorage(StoragePartitionImpl& partition, BrowsingDataF
                                   base::Time begin, base::Time end,
                                   base::OnceCallback<void(bool)> done) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);
+  done = UnlessLocked(partition, std::move(done));
   auto stores = GetAlloyRecordStores(partition);
   if (!stores) {
-    std::move(done).Run(!HasLockedAlloyRecords(partition));
+    std::move(done).Run(true);
     return;
   }
   auto clear = base::BindOnce(&ClearDomains, partition.GetWeakPtr(), std::move(matcher),

@@ -291,8 +291,8 @@ void BindAlloyBucketQuotaManagerHost(
   } else if (selected.backing == Backing::kTemporary) {
     auto* storage =
         GetAlloyEmbeddedBucketStorage(partition, selected.temporary);
-    if (storage && storage->quota_context()) {
-      storage->quota_context()->BindQuotaManagerHost(
+    if (auto* quota = storage ? storage->quota_context() : nullptr) {
+      quota->BindQuotaManagerHost(
           context.GetBucketStorageKey(), std::move(receiver));
     }
   }
@@ -315,8 +315,8 @@ void BindAlloyBucketIndexedDB(
       return;
     }
     auto* store = GetAlloyEmbeddedBucketStorage(partition, owner.temporary);
-    if (store && store->indexed_db()) {
-      store->indexed_db()->BindIndexedDB(
+    if (auto* indexed_db = store ? store->indexed_db() : nullptr) {
+      indexed_db->BindIndexedDB(
           *selected, context.GetBucketClientInfo(), std::move(receiver));
     }
   }
@@ -347,8 +347,8 @@ void BindAlloyBucketCacheStorage(
     auto& partition =
         *static_cast<StoragePartitionImpl*>(process.GetStoragePartition());
     auto* store = GetAlloyEmbeddedBucketStorage(partition, owner.temporary);
-    if (store && store->cache_storage()) {
-      store->cache_storage()->AddReceiver(
+    if (auto* caches = store ? store->cache_storage() : nullptr) {
+      caches->AddReceiver(
           coep, std::move(coep_reporter), dip, std::move(dip_reporter),
           *selected, storage::mojom::CacheStorageOwner::kCacheAPI,
           std::move(receiver));
@@ -405,13 +405,14 @@ FileSystemAccessEntryFactory::BindingContext WithAlloyBucketFileSystem(
         }
         auto* store =
             GetAlloyEmbeddedBucketStorage(*partition, owner.temporary);
-        if (!store || !store->file_system_access()) {
+        auto* files = store ? store->file_system_access() : nullptr;
+        if (!files) {
           denied();
           return;
         }
         auto native_binding = binding;
         native_binding.storage_key = native_key;
-        store->file_system_access()->GetSandboxedFileSystem(
+        files->GetSandboxedFileSystem(
             native_binding, selected, path, std::move(callback));
       },
       partition.GetWeakPtr(), std::move(owner), native_key);

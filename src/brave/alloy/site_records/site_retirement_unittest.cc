@@ -139,6 +139,44 @@ TEST_F(SiteRecordVisitTest, OnlyCommittedTopLevelDocumentsRefreshTheRecordClock)
   configuration.reset(); task_environment()->RunUntilIdle();
 }
 
+// Nobody can take back a commit that was sent before a lock began.
+TEST_F(SiteRecordVisitTest, ADocumentThatArrivesDuringALockLeavesNothing) {
+  base::ScopedTempDir temp; ASSERT_TRUE(temp.CreateUniqueTempDir());
+  ObjectId key{}; key.fill(0x32);
+  std::shared_ptr<RecordFileSystem> files;
+  ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Create(temp.GetPath().AppendASCII("profile"), SecretKey(key), {}, &files));
+  auto prefs = base::MakeRefCounted<SitePrefStore>(files, base::BindRepeating([](FileStatus) {}));
+  ASSERT_EQ(PersistentPrefStore::PREF_READ_ERROR_NONE, prefs->ReadPrefs());
+  auto configuration = MakeSiteProfileConfiguration(files->ProfileCapability(StorePurpose::kProfileSettings),
+      prefs->CreateNativeView(), prefs, {});
+  bool locking = false;
+  configuration->SetNavigationAdmission(base::BindLambdaForTesting([&] { return !locking; }));
+  ASSERT_TRUE(configuration->BeginConstruction());
+  configuration->SetTeardownHandler(base::DoNothing());
+  configuration->Attach(*profile()); configuration->ConstructionFinished();
+  const GURL before("https://before.test/page"), late("https://late.test/page");
+  const auto recorded = [&](const GURL& site) {
+    RecordInfo info;
+    return files->ResolveRecord(site, url::Origin::Create(site), false, &info);
+  };
+  NavigateAndCommit(before); task_environment()->RunUntilIdle();
+  EXPECT_EQ(FileStatus::kOk, recorded(before));
+  EXPECT_TRUE(content::AlloyDocumentStateAdmitted(main_rfh()));
+  auto arriving = content::NavigationSimulator::CreateBrowserInitiated(late, web_contents());
+  arriving->ReadyToCommit();
+  locking = true;
+  arriving->Commit(); task_environment()->RunUntilIdle();
+  ASSERT_EQ(late, main_rfh()->GetLastCommittedURL());
+  EXPECT_EQ(FileStatus::kNotFound, recorded(late));
+  // No store, no network of the profile, no permission.
+  EXPECT_FALSE(content::AlloyDocumentStateAdmitted(main_rfh()));
+  EXPECT_FALSE(content::AlloyDocumentStateOwner(main_rfh()));
+  EXPECT_EQ(FileStatus::kOk, prefs->last_status());
+  DeleteContents();
+  EXPECT_EQ(FileStatus::kOk, files->Lock());
+  configuration.reset(); task_environment()->RunUntilIdle();
+}
+
 class RecordStoresAccessTest : public ChromeRenderViewHostTestHarness {};
 TEST_F(RecordStoresAccessTest, OnlyTheDefaultPartitionOfAnEncryptedContextReachesRecords) {
   const auto stores_of = [](content::BrowserContext* context, content::StoragePartition* partition) {
@@ -180,7 +218,20 @@ TEST_F(RecordStoresAccessTest, OnlyTheDefaultPartitionOfAnEncryptedContextReache
       content::StoragePartitionConfig::Create(&encrypted, "guest", "part", false));
   EXPECT_FALSE(stores_of(&encrypted, guest));
   EXPECT_FALSE(keeps_cookies(&encrypted, guest));
+  // Null would mean that a store starts empty in memory. Files that closed below a
+  // live context refuse instead.
   ASSERT_EQ(FileStatus::kOk, files->Lock());
+  EXPECT_EQ(stores, stores_of(&encrypted, nullptr));
+  EXPECT_TRUE(keeps_cookies(&encrypted, nullptr));
+  EXPECT_FALSE(stores_of(&encrypted, guest));
+  EXPECT_FALSE(keeps_cookies(&encrypted, guest));
+  base::test::TestFuture<FileStatus, scoped_refptr<RecordShard>> opened;
+  const GURL site("https://closed.test/");
+  stores->Open(site, url::Origin::Create(site), StorePurpose::kCookies,
+      RecordStores::Admission::kCreate, base::DoNothing(), opened.GetCallback());
+  EXPECT_EQ(FileStatus::kDenied, opened.Get<0>()); EXPECT_FALSE(opened.Get<1>());
+  // Only its owner ends the context.
+  prefs->CloseNativeCacheAsync({});
   EXPECT_FALSE(stores_of(&encrypted, nullptr));
   EXPECT_FALSE(keeps_cookies(&encrypted, nullptr));
   configuration.reset(); task_environment()->RunUntilIdle();

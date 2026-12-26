@@ -26,6 +26,7 @@
 #include "base/test/run_until.h"
 #include "base/test/scoped_command_line.h"
 #include "base/test/scoped_feature_list.h"
+#include "base/test/bind.h"
 #include "base/test/test_future.h"
 #include "base/threading/sequence_bound.h"
 #include "base/time/time.h"
@@ -76,6 +77,7 @@
 #include "components/persistent_cache/persistent_cache_collection.h"
 #include "components/persistent_cache/transaction_error.h"
 #include "components/prefs/pref_service.h"
+#include "components/profile_metrics/browser_profile_type.h"
 #include "components/services/storage/public/cpp/buckets/bucket_info.h"
 #include "components/services/storage/public/mojom/blob_storage_context.mojom.h"
 #include "components/services/storage/public/mojom/service_worker_storage_control.mojom.h"
@@ -859,6 +861,84 @@ TEST_F(NativeEmbeddedStateTest, FirstPartyRetirementWithoutLoadedPartitionsCompl
   content::RetireAlloyFirstPartyStores(browser.get(), GURL("https://alpha.test/"), retired.GetCallback());
   EXPECT_FALSE(retired.IsReady());
   EXPECT_TRUE(retired.Get());
+}
+
+class EndingProfile final : public TestingProfile {
+ public:
+  explicit EndingProfile(bool clear_first) : clear_first_(clear_first) {}
+  ~EndingProfile() override {
+    if (!clear_first_) return;
+    ClearAllUserData();
+    // A real profile does this at its very end. The rest of this one still asks for it.
+    profile_metrics::SetBrowserProfileType(this, profile_metrics::BrowserProfileType::kRegular);
+  }
+ private:
+  const bool clear_first_;
+};
+// A lock does not wait for a deletion, so a context can end between any two steps. Each
+// step still answers, or the lock would wait forever.
+TEST_F(NativeEmbeddedStateTest, FirstPartyRetirementAnswersWhenItsContextEndsFirst) {
+  const GURL site("https://alpha.test/");
+  const auto browser_with_stores = [] {
+    auto browser = TestingProfile::Builder().Build();
+    RequestContextPolicy::AttachMemory(*browser);
+    EXPECT_TRUE(browser->GetDefaultStoragePartition());
+    return browser;
+  };
+  // It ends at once, or after some of the tasks have run.
+  for (const int tasks : {0, 1, 2, 4, 8, 16, 32}) {
+    auto browser = browser_with_stores();
+    base::test::TestFuture<bool> stores;
+    content::RetireAlloyFirstPartyStores(browser.get(), site, stores.GetCallback());
+    for (int i = 0; i < tasks; ++i) {
+      base::RunLoop turn;
+      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, turn.QuitClosure());
+      turn.Run();
+    }
+    const bool complete = stores.IsReady();
+    browser.reset();
+    EXPECT_TRUE(stores.Wait()) << tasks;
+    if (tasks == 0) EXPECT_FALSE(complete || stores.Get());
+  }
+
+  // It ends while its remover works, which then answers from its destructor: after the
+  // watch of the retirement has gone, as in a real profile, or before.
+  for (const bool watch_first : {true, false}) {
+    std::unique_ptr<TestingProfile> removing = std::make_unique<EndingProfile>(watch_first);
+    RequestContextPolicy::AttachMemory(*removing);
+    ASSERT_TRUE(removing->GetDefaultStoragePartition());
+    const auto state = removing->lifecycle_state();
+    removing->set_lifecycle_state(Profile::LifecycleState::kNotRegistered);
+    auto* downloads = DownloadCoreServiceFactory::GetForBrowserContext(removing.get());
+    downloads->SetDownloadManagerDelegateForTesting(
+        std::make_unique<ChromeDownloadManagerDelegate>(removing.get()));
+    base::test::TestFuture<base::OnceClosure> working;
+    removing->GetBrowsingDataRemover()->SetWouldCompleteCallbackForTesting(working.GetRepeatingCallback());
+    int answers = 0;
+    base::test::TestFuture<void> answered;
+    content::RetireAlloyFirstPartyStores(removing.get(), site, base::BindLambdaForTesting([&](bool success) {
+      EXPECT_FALSE(success);
+      ++answers;
+      answered.SetValue();
+    }));
+    ASSERT_TRUE(working.Wait());
+    EXPECT_EQ(0, answers);
+    downloads->SetDownloadManagerDelegateForTesting(nullptr);
+    removing->set_lifecycle_state(state);
+    removing.reset();
+    EXPECT_TRUE(answered.Wait());
+    task_environment()->RunUntilIdle();
+    EXPECT_EQ(1, answers);
+  }
+
+  auto browser = browser_with_stores();
+  base::test::TestFuture<bool, base::OnceClosure> documents;
+  auto start = content::PrepareAlloySiteRetirement(browser.get(),
+      base::BindRepeating([](const url::Origin&) { return true; }),
+      base::BindRepeating([](content::WebContents*) {}), documents.GetCallback());
+  browser.reset();
+  std::move(start).Run();
+  EXPECT_FALSE(documents.Get<0>());
 }
 
 TEST_F(NativeEmbeddedStateTest, FirstPartyLoadedStoresUseStandaloneNativeOwnership) {

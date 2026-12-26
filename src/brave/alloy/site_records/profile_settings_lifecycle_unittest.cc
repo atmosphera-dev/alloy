@@ -7,6 +7,8 @@
 #include <optional>
 
 #include "base/files/scoped_temp_dir.h"
+#include "base/files/file_enumerator.h"
+#include "base/files/file_util.h"
 #include "base/test/bind.h"
 #include "base/test/run_until.h"
 #include "base/containers/span.h"
@@ -32,11 +34,14 @@
 #include "cef/include/alloy/alloy_profile.h"
 #include "cef/include/cef_api_hash.h"
 #include "cef/libcef/browser/alloy/profile_settings.h"
+#include "cef/libcef/browser/browser_context.h"
+#include "cef/libcef/browser/chrome/chrome_content_browser_client_cef.h"
 #include "components/pref_registry/pref_registry_syncable.h"
 #include "components/prefs/pref_service.h"
 #include "components/prefs/pref_service_factory.h"
 #include "components/content_settings/core/browser/host_content_settings_map.h"
 #include "content/public/test/browser_task_environment.h"
+#include "content/public/test/mock_render_process_host.h"
 #include "chrome/test/base/testing_profile.h"
 #include "chrome/browser/profiles/profile_key.h"
 #include "components/keyed_service/content/browser_context_dependency_manager.h"
@@ -48,6 +53,8 @@
 #include "components/keyed_service/core/simple_dependency_manager.h"
 #include "components/keyed_service/core/simple_keyed_service_factory.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "url/gurl.h"
+#include "url/origin.h"
 
 namespace alloy::site_records {
 namespace {
@@ -448,6 +455,36 @@ std::unique_ptr<PrefService> NativeFilterPrefs(scoped_refptr<ProfileFilterPrefer
   PrefServiceFactory factory; factory.set_user_prefs(prefs); return factory.Create(registry);
 }
 
+class HeldContext final : public CefBrowserContext {
+ public:
+  explicit HeldContext(bool* ended) : CefBrowserContext(CefRequestContextSettings()), ended_(ended) {}
+  content::BrowserContext* AsBrowserContext() override { return nullptr; }
+  Profile* AsProfile() override { return nullptr; }
+  bool IsInitialized() const override { return false; }
+  void StoreOrTriggerInitCallback(base::OnceClosure) override {}
+ private:
+  ~HeldContext() override { *ended_ = true; }
+  bool* const ended_;
+};
+TEST_F(ProfileSettingsLifecycleTest, ABrowserContextEndsWithItsLastHold) {
+  bool ended = false;
+  auto* context = new HeldContext(&ended);
+  {
+    std::vector<CefBrowserContext::Hold> holds;
+    holds.emplace_back(*context);
+    CefBrowserContext::Hold second(*context);
+    holds.emplace_back(*context);
+    holds.clear();
+    tasks_.RunUntilIdle(); EXPECT_FALSE(ended);
+    const CefBrowserContext::Hold moved(std::move(second));
+    EXPECT_EQ(context, moved.get()); EXPECT_FALSE(second.get());
+    tasks_.RunUntilIdle(); EXPECT_FALSE(ended);
+  }
+  // Only later, so that whoever let go can still finish.
+  EXPECT_FALSE(ended);
+  tasks_.RunUntilIdle(); EXPECT_TRUE(ended);
+}
+
 TEST_F(ProfileSettingsLifecycleTest, EntryClosesNavigationBeforePostedTeardownAndJoinsLocks) {
   std::unique_ptr<NativeProfileConfiguration> input;
   PrepareFilterInput(profile_, tasks_, &input); ASSERT_TRUE(input);
@@ -459,6 +496,12 @@ TEST_F(ProfileSettingsLifecycleTest, EntryClosesNavigationBeforePostedTeardownAn
   }));
   input->ConstructionFinished();
   ASSERT_TRUE(alloy::ProfileNavigationAllowed(*input));
+  // A document whose commit is under way when the lock begins still arrives. The answer
+  // to that judges the renderer, so a refusal would end it as hostile.
+  ChromeContentBrowserClientCef client;
+  auto process = std::make_unique<content::MockRenderProcessHost>(native.get());
+  const GURL arriving("https://arriving.test/");
+  ASSERT_TRUE(client.CanCommitURL(process.get(), arriving));
   int completed = 0;
   auto reply = [&] {
     return new LockReply([&](alloy_site_settings_result_t status) {
@@ -468,6 +511,8 @@ TEST_F(ProfileSettingsLifecycleTest, EntryClosesNavigationBeforePostedTeardownAn
   };
   ASSERT_TRUE(profile_->LockAsync(reply()));
   EXPECT_FALSE(alloy::ProfileNavigationAllowed(*input));
+  EXPECT_TRUE(client.CanCommitURL(process.get(), arriving));
+  process.reset();
   EXPECT_TRUE(input->admitted()); EXPECT_FALSE(retired); EXPECT_EQ(0, completed);
   ASSERT_TRUE(profile_->LockAsync(reply()));
   EXPECT_FALSE(retired); EXPECT_EQ(0, completed);
@@ -794,6 +839,116 @@ TEST_F(SiteStoreLifecycleTest, DeletionIsAcknowledgedAfterTheSiteStoresAreClosed
   EXPECT_TRUE(deleted);
   EXPECT_EQ(std::nullopt, StoredLength(*OpenStore(a_)));
   EXPECT_EQ(10u, StoredLength(*other));
+}
+
+// Damage closes the files at once, on whichever sequence finds it. The pages end
+// later, and until then a navigation can ask for a service for the first time.
+TEST_F(ProfileSettingsLifecycleTest, FilesClosedByDamageLeaveThePagesTheirServices) {
+  ConstructionCount late_count, ref_count, simple_count;
+  CountedBrowserFactory late("AlloyDamagedLateCreation", &late_count);
+  CountedRefFactory ref(&ref_count);
+  CountedSimpleFactory simple(&simple_count);
+  std::unique_ptr<NativeProfileConfiguration> input;
+  PrepareFilterInput(profile_, tasks_, &input); ASSERT_TRUE(input); ASSERT_TRUE(input->BeginConstruction());
+  auto native = std::make_unique<TestingProfile>(); input->Attach(*native);
+  native->GetProfileKey()->SetServiceCreationGate(input->service_creation_gate());
+  bool retired = false;
+  input->SetTeardownHandler(base::BindLambdaForTesting([&] {
+    // The order of a lock: no navigation can commit any more when a context ends.
+    EXPECT_FALSE(alloy::ProfileNavigationAllowed(*input));
+    native.reset(); input.reset(); retired = true;
+  }));
+  input->ConstructionFinished();
+  base::FileEnumerator stored(temp_.GetPath(), true, base::FileEnumerator::FILES);
+  for (auto file = stored.Next(); !file.empty(); file = stored.Next()) {
+    auto bytes = base::ReadFileToBytes(file); ASSERT_TRUE(bytes);
+    for (auto& byte : *bytes) byte ^= 1;
+    ASSERT_TRUE(base::WriteFile(file, *bytes));
+  }
+  base::WaitableEvent tried;
+  prefs_->SetString(kNativeSetting, "never-published");
+  store_->CommitPendingWrite({}, base::BindLambdaForTesting([&] { tried.Signal(); }));
+  ASSERT_TRUE(tried.TimedWait(base::Seconds(5)));  // Browser UI has not heard of it yet.
+  ASSERT_TRUE(store_->ReadOnly());
+  EXPECT_TRUE(input->admitted());
+  EXPECT_TRUE(late.Get(native.get()));
+  EXPECT_TRUE(ref.Get(native.get()));
+  EXPECT_TRUE(simple.Get(native->GetProfileKey()));
+  // What such a service opens is refused, and nothing takes its place.
+  const GURL site("https://late.test/");
+  const auto origin = url::Origin::Create(site);
+  EXPECT_FALSE(SiteProfileManagedOrigin(*input, origin));
+  EXPECT_FALSE(ProfileFilterPreferences::Get(*native));
+  EXPECT_FALSE(ProfileFilterPreferences::EnsureTransient(*native));
+  EXPECT_TRUE(input->prefs()->ReadOnly());
+  base::test::TestFuture<FileStatus, scoped_refptr<RecordShard>> opened;
+  auto stores = GetRecordStores(*input); ASSERT_TRUE(stores);
+  stores->Open(site, origin, StorePurpose::kCookies, RecordStores::Admission::kCreate,
+               base::DoNothing(), opened.GetCallback());
+  EXPECT_FALSE(retired);
+  tasks_.RunUntilIdle();
+  ASSERT_TRUE(opened.IsReady());
+  EXPECT_NE(FileStatus::kOk, opened.Get<0>()); EXPECT_FALSE(opened.Get<1>());
+  EXPECT_TRUE(retired); EXPECT_NE(ALLOY_PROFILE_UNLOCKED, profile_->GetState());
+  EXPECT_EQ(1, late_count.destroyed); EXPECT_EQ(1, simple_count.destroyed);
+  base::FileEnumerator left(temp_.GetPath(), false,
+                            base::FileEnumerator::FILES | base::FileEnumerator::DIRECTORIES);
+  EXPECT_EQ("encrypted", left.Next().BaseName().value()); EXPECT_TRUE(left.Next().empty());
+}
+
+// The background cleanup, or a store that only gets refusals afterwards, has nobody
+// to tell. A page that asks for nothing more must not stay open for ever.
+TEST_F(ProfileSettingsLifecycleTest, DamageThatItsFinderReportsToNobodyEndsTheProfile) {
+  std::unique_ptr<NativeProfileConfiguration> input;
+  PrepareFilterInput(profile_, tasks_, &input); ASSERT_TRUE(input); ASSERT_TRUE(input->BeginConstruction());
+  auto native = std::make_unique<TestingProfile>(); input->Attach(*native);
+  bool retired = false;
+  input->SetTeardownHandler(base::BindLambdaForTesting([&] {
+    EXPECT_FALSE(alloy::ProfileNavigationAllowed(*input));
+    native.reset(); input.reset(); retired = true;
+  }));
+  input->ConstructionFinished();
+  const GURL site("https://quiet.test/");
+  base::test::TestFuture<FileStatus, scoped_refptr<RecordShard>> opened;
+  GetRecordStores(*input)->Open(site, url::Origin::Create(site), StorePurpose::kCookies,
+      RecordStores::Admission::kCreate, base::DoNothing(), opened.GetCallback());
+  tasks_.RunUntilIdle(); ASSERT_TRUE(opened.IsReady());
+  auto [status, shard] = opened.Take();
+  ASSERT_EQ(FileStatus::kOk, status);
+  ASSERT_EQ(FileStatus::kOk, shard->files().CreateDirectory(shard->capability(), StorePurpose::kCookies, "d"));
+  shard->files().SetFaultForTesting([](PublishFence, const base::FilePath&) { return FileStatus::kIo; });
+  ASSERT_NE(FileStatus::kOk, shard->files().Sync());
+  ASSERT_FALSE(shard->files().unlocked());
+  shard.reset();
+  EXPECT_FALSE(retired);
+  tasks_.RunUntilIdle();
+  EXPECT_TRUE(retired); EXPECT_NE(ALLOY_PROFILE_UNLOCKED, profile_->GetState());
+}
+
+// The key of a deleted site is gone before browser UI hears of it.
+TEST_F(ProfileSettingsLifecycleTest, DeletingOneSiteNeverTakesServicesFromThePagesOfOthers) {
+  const GURL site("https://deleted.test/");
+  bool listed = false, deleted = false;
+  store_->SetFirstPartyEmbedsAsync(site, {GURL("https://other.test/")}, base::BindLambdaForTesting(
+      [&](FileStatus status) { EXPECT_EQ(FileStatus::kOk, status); listed = true; }));
+  tasks_.RunUntilIdle(); ASSERT_TRUE(listed);
+  ConstructionCount count;
+  CountedBrowserFactory late("AlloyDeletionLateCreation", &count);
+  std::unique_ptr<NativeProfileConfiguration> input;
+  PrepareFilterInput(profile_, tasks_, &input); ASSERT_TRUE(input); ASSERT_TRUE(input->BeginConstruction());
+  auto native = std::make_unique<TestingProfile>(); input->Attach(*native);
+  input->SetTeardownHandler(base::DoNothing()); input->ConstructionFinished();
+  store_->DeleteSiteWithTeardownAsync(site, base::BindOnce([](SitePrefStore::Completion done) {
+    std::move(done).Run(FileStatus::kOk);
+  }), base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) {
+    EXPECT_EQ(FileStatus::kOk, status); deleted = true;
+  }));
+  base::WaitableEvent key_gone;
+  store_->CommitPendingWrite({}, base::BindLambdaForTesting([&] { key_gone.Signal(); }));
+  ASSERT_TRUE(key_gone.TimedWait(base::Seconds(5))); ASSERT_FALSE(deleted);
+  EXPECT_TRUE(input->admitted()); EXPECT_TRUE(late.Get(native.get()));
+  tasks_.RunUntilIdle(); EXPECT_TRUE(deleted); EXPECT_TRUE(input->admitted());
+  native.reset(); input.reset(); tasks_.RunUntilIdle();
 }
 }  // namespace
 }  // namespace alloy::site_records

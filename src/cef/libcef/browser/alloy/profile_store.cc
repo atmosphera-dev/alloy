@@ -3,6 +3,7 @@
 #include "cef/include/alloy/alloy_profile.h"
 #include "cef/include/alloy/alloy_request_context.h"
 
+#include <algorithm>
 #include <memory>
 #include <atomic>
 #include <mutex>
@@ -178,6 +179,9 @@ void RetireBrowser(CefRefPtr<CefBrowserHostBase> browser) {
   if (window && !window->IsClosed()) window->Close();
 }
 
+// The contexts of one deletion. Each step asks content::LivingAlloyContext() again.
+using NativeContexts = std::vector<base::WeakPtr<content::BrowserContext>>;
+
 void RetireNativeSite(scoped_refptr<sr::SitePrefStore> prefs,
                       scoped_refptr<sr::RecordStores> stores, GURL site,
                       sr::SitePrefStore::Completion done) {
@@ -197,42 +201,47 @@ void RetireNativeSite(scoped_refptr<sr::SitePrefStore> prefs,
           std::move(done).Run(status);
         }, std::move(done), status));
   }, std::move(stores), site, std::move(done));
-  std::vector<content::BrowserContext*> native;
-  std::vector<CefRefPtr<CefRequestContextImpl>> keepalive;
+  NativeContexts native;
+  // An app that only drops its context does not cancel the deletion.
+  std::vector<CefBrowserContext::Hold> holds;
   for (auto* context : CefBrowserContext::GetAll()) {
     auto* browser_context = context->AsBrowserContext();
     auto* input = browser_context ? sr::NativeProfileConfiguration::Get(*browser_context) : nullptr;
     if (!input || sr::GetSiteProfileSettings(*input).get() != prefs.get()) continue;
     prefs->DeferNativeRetirementNotification(
         content::BeginAlloyFirstPartyRetirement(*browser_context, site));
-    native.push_back(browser_context);
-    keepalive.push_back(context->GetAnyRequestContext(false));
+    native.push_back(browser_context->GetWeakPtr());
+    holds.emplace_back(*context);
   }
   auto success = std::make_shared<bool>(true);
   // One completion from each site owner and each network owner, plus the
-  // commit-iteration gate. A synchronous drain cannot release our keepalives.
+  // commit-iteration gate. A synchronous drain cannot release our holds.
   auto completed = base::BarrierClosure(native.size() * 2 + 1, base::BindOnce(
-      [](std::vector<CefRefPtr<CefRequestContextImpl>> keepalive,
-         std::vector<content::BrowserContext*> contexts, GURL site,
-         std::shared_ptr<bool> success,
+      [](std::vector<CefBrowserContext::Hold> holds,
+         NativeContexts contexts, GURL site, std::shared_ptr<bool> success,
          sr::SitePrefStore::Completion done) {
         // No clear while old writers can still refill a context-wide backend.
         // Keep replacement admission closed until native completion AND the
         // coordinator's FinishRecordDeletion/publication, not just scheduling.
         auto removed = base::BarrierClosure(contexts.size() * 2, base::BindOnce(
-            [](std::vector<CefRefPtr<CefRequestContextImpl>>,
+            [](std::vector<CefBrowserContext::Hold>, NativeContexts contexts,
                std::shared_ptr<bool> success, sr::SitePrefStore::Completion done) {
-              std::move(done).Run(*success ? sr::FileStatus::kOk : sr::FileStatus::kIo);
-            }, std::move(keepalive), success, std::move(done)));
-        for (auto* context : contexts) {
+              // What an ended context could not answer any more is no I/O error.
+              std::move(done).Run(*success ? sr::FileStatus::kOk
+                  : std::ranges::all_of(contexts, &content::LivingAlloyContext) ? sr::FileStatus::kIo
+                                                           : sr::FileStatus::kCancelled);
+            }, std::move(holds), contexts, success, std::move(done)));
+        for (const auto& weak : contexts) {
           auto result = base::BindRepeating([](std::shared_ptr<bool> success,
                                                base::RepeatingClosure removed, bool ok) {
             *success = *success && ok; removed.Run();
           }, success, removed);
+          auto* context = content::LivingAlloyContext(weak);
+          if (!context) { result.Run(false); result.Run(false); continue; }
           RetireNativeHistory(context, site, result);
           content::RetireAlloyFirstPartyStores(context, site, result);
         }
-      }, std::move(keepalive), native, site, success, std::move(done)));
+      }, std::move(holds), native, site, success, std::move(done)));
   auto owns = base::BindRepeating([](net::AlloyNetworkRecordTarget target,
                                     const url::Origin& origin) {
     return target.Owns(origin);
@@ -244,22 +253,23 @@ void RetireNativeSite(scoped_refptr<sr::SitePrefStore> prefs,
   auto networks = std::make_shared<std::vector<base::OnceClosure>>();
   auto sites = std::make_shared<std::vector<base::OnceClosure>>();
   auto prepared = base::BarrierClosure(native.size() + 1, base::BindOnce(
-      [](std::vector<content::BrowserContext*> contexts, GURL site,
+      [](NativeContexts contexts, GURL site,
          std::shared_ptr<std::vector<base::OnceClosure>> networks,
          std::shared_ptr<std::vector<base::OnceClosure>> sites,
          base::OnceClosure committed) {
         auto network_commits = std::move(*networks);
         auto site_commits = std::move(*sites);
         for (auto& commit : network_commits) std::move(commit).Run();
-        for (auto* context : contexts)
-          content::RevokeAlloyEmbeddedSite(*context, site, url::Origin::Create(site));
+        for (const auto& weak : contexts)
+          if (auto* context = content::LivingAlloyContext(weak))
+            content::RevokeAlloyEmbeddedSite(*context, site, url::Origin::Create(site));
         for (auto& commit : site_commits) std::move(commit).Run();
         std::move(committed).Run();
       }, native, site, networks, sites, completed));
   // Capture/retain every original network endpoint before document preparation
   // shuts down CUT admission. No native commit runs during either prepare pass.
-  for (auto* context : native) {
-    content::PrepareAlloyNetworkServiceRetirement(context, *target,
+  for (const auto& context : native) {
+    content::PrepareAlloyNetworkServiceRetirement(context.get(), *target,
         base::BindOnce([](std::shared_ptr<std::vector<base::OnceClosure>> networks,
                           base::OnceClosure prepared, base::OnceClosure commit) {
           networks->push_back(std::move(commit)); std::move(prepared).Run();
@@ -269,7 +279,7 @@ void RetireNativeSite(scoped_refptr<sr::SitePrefStore> prefs,
           *success = *success && ok; std::move(completed).Run();
         }, success, completed));
   }
-  for (auto* context : native) sites->push_back(content::PrepareAlloySiteRetirement(context, owns, close,
+  for (const auto& context : native) sites->push_back(content::PrepareAlloySiteRetirement(context.get(), owns, close,
       base::BindOnce([](scoped_refptr<sr::SitePrefStore> prefs, std::shared_ptr<bool> success,
                        base::OnceClosure completed, bool ok, base::OnceClosure publication) {
         prefs->DeferNativeRetirementNotification(std::move(publication));
@@ -292,6 +302,11 @@ class SettingsOwner final : public CefBaseRefCounted {
         CEF_TASK_RUNNER<CEF_UIT>(),
         base::BindRepeating(&SettingsOwner::OnError, weak_factory_.GetWeakPtr())));
     cookies_ = base::MakeRefCounted<sr::RecordCookieStore>(stores_);
+    // Damage ends the profile whoever finds it, also when no store reports it.
+    files_->SetFailureObserver([post = base::BindPostTask(CEF_TASK_RUNNER<CEF_UIT>(),
+        base::BindRepeating(&SettingsOwner::OnError, weak_factory_.GetWeakPtr()))](sr::FileStatus status) {
+      post.Run(status);
+    });
   }
   ~SettingsOwner() override {
     CEF_REQUIRE_UIT(); prefs_->Invalidate();
@@ -529,16 +544,15 @@ struct ProfileRuntime final : public CefContext::Observer,
     }
     // Navigation and native service admission are distinct boundaries. Existing
     // observers and service destructors retain their original admitted settings.
-    std::vector<CefRefPtr<CefRequestContextImpl>> keepalive;
-    std::vector<ChromeBrowserContext*> contexts;
+    // Destroying the browsers can let go of the last user of a context.
+    std::vector<CefBrowserContext::Hold> contexts;
     std::vector<base::WeakPtr<sr::NativeProfileConfiguration>> native;
     std::vector<CefRefPtr<CefBrowserHostBase>> browsers;
     for (auto* context : CefBrowserContext::GetAll()) {
       auto* browser_context = context->AsBrowserContext();
       auto* input = browser_context ? sr::NativeProfileConfiguration::Get(*browser_context) : nullptr;
       if (!input || sr::GetSiteProfileSettings(*input) != settings->prefs()) continue;
-      contexts.push_back(static_cast<ChromeBrowserContext*>(context));
-      keepalive.push_back(context->GetAnyRequestContext(false));
+      contexts.emplace_back(*context);
       native.push_back(input->GetWeakPtr());
       for (const auto& info : CefBrowserInfoManager::GetInstance()->GetBrowserInfoList()) {
         auto browser = info->browser();
@@ -548,8 +562,9 @@ struct ProfileRuntime final : public CefContext::Observer,
     }
     // Security retirement is not an embedder-vetoable window-close request.
     for (const auto& browser : browsers) if (browser->GetWebContents()) browser->DestroyBrowser();
-    for (auto* context : contexts) context->RetireForProfileLock();
-    keepalive.clear();
+    for (const auto& context : contexts)
+      static_cast<ChromeBrowserContext*>(context.get())->RetireForProfileLock();
+    contexts.clear();
     AwaitNativeTeardown(std::move(native), reason, retry_busy, std::move(completion));
   }
   void AwaitNativeTeardown(std::vector<base::WeakPtr<sr::NativeProfileConfiguration>> native,
@@ -689,10 +704,8 @@ struct ProfileRuntime final : public CefContext::Observer,
 
 const char kProfileActivityKey = 0;
 struct ProfileActivity final : base::SupportsUserData::Data {
-  ProfileActivity(base::RepeatingClosure activity, CefRefPtr<SettingsOwner> settings)
-      : activity(std::move(activity)), settings(std::move(settings)) {}
+  explicit ProfileActivity(base::RepeatingClosure activity) : activity(std::move(activity)) {}
   const base::RepeatingClosure activity;
-  const CefRefPtr<SettingsOwner> settings;
 };
 
 struct ProfileLifecycle {
@@ -981,11 +994,14 @@ class AlloyProfileImpl final : public AlloyProfile {
                                         base::SupportsUserData& context) {
                         sr::ProfileFilterPreferences::Attach(context, filters);
                       }, filters), base::BindRepeating([](scoped_refptr<sr::ProfileFilterPreferences> filters) {
-                        return filters->available();
+                        return filters->open();
                        }, filters));
                   if (configuration) {
                     configuration->SetConsumerData(&kProfileActivityKey,
-                        std::make_unique<ProfileActivity>(std::move(activity), settings));
+                        std::make_unique<ProfileActivity>(std::move(activity)));
+                    configuration->SetNavigationAdmission(base::BindRepeating(
+                        [](CefRefPtr<SettingsOwner> settings) { return settings->navigation_open(); },
+                        settings));
                     sr::SetRecordStores(*configuration, settings->stores());
                     sr::SetRecordCookieStore(*configuration, settings->cookies());
                   }
@@ -1224,8 +1240,7 @@ scoped_refptr<sr::SitePrefStore> alloy::GetProfilePrefStore(CefRefPtr<AlloyProfi
 }
 
 bool alloy::ProfileNavigationAllowed(const sr::NativeProfileConfiguration& configuration) {
-  const auto* activity = static_cast<const ProfileActivity*>(configuration.GetConsumerData(&kProfileActivityKey));
-  return !activity || activity->settings->navigation_open();
+  return configuration.navigation_open();
 }
 bool alloy::ProfileNavigationAllowed(content::BrowserContext& context) {
   const auto* configuration = sr::NativeProfileConfiguration::Get(context);

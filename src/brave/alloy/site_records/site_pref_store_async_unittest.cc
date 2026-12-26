@@ -718,5 +718,45 @@ TEST_F(SitePrefStoreAsyncTest, FailedNativeBarrierNeverAcknowledgesSuccessfulDel
   tasks_.RunUntilIdle(); EXPECT_TRUE(completed); EXPECT_FALSE(old.active());
   ColdRead(a_, b_, false);
 }
+
+TEST_F(SitePrefStoreAsyncTest, ARequestOnDamagedFilesReportsTheDamageAndEndsNoPage) {
+  std::vector<FileStatus> errors;
+  store_ = base::MakeRefCounted<SitePrefStore>(files_, base::BindLambdaForTesting(
+      [&](FileStatus status) { errors.push_back(status); }));
+  Initialize();
+  auto view = store_->CreateNativeView(); ASSERT_TRUE(view);
+  bool teardown = false;
+  ASSERT_TRUE(view->BeginConstruction(base::BindLambdaForTesting([&] { teardown = true; })));
+  view->ConstructionFinished();
+  // Found by someone who tells nobody, like the background cleanup.
+  files_->SetFaultForTesting([](PublishFence, const base::FilePath&) { return FileStatus::kIo; });
+  RecordInfo record;
+  const auto damage = files_->ResolveRecord(b_, url::Origin::Create(b_), true, &record);
+  ASSERT_FALSE(IsAdmissionRefusal(damage)); ASSERT_FALSE(files_->unlocked());
+  tasks_.RunUntilIdle(); EXPECT_TRUE(errors.empty());
+  EXPECT_TRUE(view->CanStartServiceConstruction());
+  store_->RecordVisitAsync(a_, 1);
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(std::vector<FileStatus>{damage}, errors);
+  EXPECT_FALSE(teardown); EXPECT_TRUE(view->CanStartServiceConstruction());
+  EXPECT_FALSE(store_->CreateNativeView());
+  view->FinishTeardown(); view.reset(); store_.reset(); tasks_.RunUntilIdle();
+}
+
+TEST_F(SitePrefStoreAsyncTest, ARequestAfterALockEndsTheNativeViewsWithoutAnError) {
+  std::vector<FileStatus> errors;
+  store_ = base::MakeRefCounted<SitePrefStore>(files_, base::BindLambdaForTesting(
+      [&](FileStatus status) { errors.push_back(status); }));
+  Initialize();
+  auto view = store_->CreateNativeView(); ASSERT_TRUE(view);
+  bool teardown = false;
+  ASSERT_TRUE(view->BeginConstruction(base::BindLambdaForTesting([&] { teardown = true; })));
+  view->ConstructionFinished();
+  ASSERT_EQ(FileStatus::kOk, files_->Lock());
+  store_->RecordVisitAsync(a_, 1);
+  tasks_.RunUntilIdle();
+  EXPECT_TRUE(errors.empty()); EXPECT_TRUE(teardown); EXPECT_FALSE(view->CanStartServiceConstruction());
+  view->FinishTeardown(); view.reset(); store_.reset(); tasks_.RunUntilIdle();
+}
 }  // namespace
 }  // namespace alloy::site_records

@@ -41,7 +41,8 @@ scoped_refptr<alloy::site_records::RecordStores> GetAlloyRecordStores(
 
 bool HasLockedAlloyRecords(StoragePartitionImpl& partition) {
   const auto* profile = AnyProfile(partition);
-  return profile && !profile->admitted() && alloy::site_records::GetRecordStores(*profile);
+  return profile && (!profile->admitted() || !profile->files_open()) &&
+         alloy::site_records::GetRecordStores(*profile);
 }
 
 mojo::PendingRemote<network::mojom::AlloyCookieStore> BindAlloyCookieStore(

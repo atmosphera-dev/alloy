@@ -26,6 +26,7 @@
 #include "brave/components/brave_shields/core/browser/ad_block_custom_resource_provider.h"
 #include "brave/components/brave_shields/core/common/features.h"
 #include "chrome/test/base/chrome_render_view_host_test_harness.h"
+#include "components/keyed_service/core/service_creation_gate.h"
 #include "chrome/test/base/testing_profile.h"
 #include "content/public/test/test_web_ui.h"
 #include "content/public/browser/alloy_document_state.h"
@@ -146,6 +147,30 @@ TEST_F(AdBlockConsumersTest, CosmeticMojoDisconnectsOnCrossDocumentNavigation) {
   cosmetic_filters::BindProfileCosmeticFiltersResources(*main_rfh(),remote.BindNewPipeAndPassReceiver());
   bool disconnected=false;remote.set_disconnect_handler(base::BindLambdaForTesting([&]{disconnected=true;}));
   NavigateAndCommit(GURL("https://cosmetics.invalid/second"));task_environment()->RunUntilIdle();EXPECT_TRUE(disconnected);
+}
+// Another thread can close the files at any time. Here they close right before each of
+// the questions that one binding asks.
+TEST_F(AdBlockConsumersTest, CosmeticMojoBindsOnOneAnswerWhenFilesCloseMeanwhile) {
+  const auto bind=[&](int close_at) {
+    auto peer=TestingProfile::Builder().Build();RequestContextPolicy::AttachMemory(*peer);EXPECT_TRUE(Prepare(*peer));
+    auto contents=content::WebContentsTester::CreateTestWebContents(peer.get(),nullptr);
+    content::WebContentsTester::For(contents.get())->NavigateAndCommit(GURL("https://cosmetics.invalid/page"));
+    int questions=0;
+    ServiceCreationGate::Attach(*peer,base::BindLambdaForTesting([&,context=peer.get()]{
+      if(++questions==close_at)RequestContextPolicy::Get(*context)->Revoke();
+      return true;
+    }));
+    mojo::Remote<cosmetic_filters::mojom::CosmeticFiltersResources> remote;
+    cosmetic_filters::BindProfileCosmeticFiltersResources(*contents->GetPrimaryMainFrame(),remote.BindNewPipeAndPassReceiver());
+    const int asked=questions;bool answered=false;
+    remote->UrlCosmeticResources("https://cosmetics.invalid/page",true,base::BindLambdaForTesting([&](base::Value){answered=true;}));
+    task_environment()->RunUntilIdle();
+    EXPECT_EQ(close_at==0,answered)<<close_at;
+    remote.reset();contents.reset();task_environment()->RunUntilIdle();
+    return asked;
+  };
+  const int all=bind(0);ASSERT_GT(all,1);
+  for(int close_at=1;close_at<=all;++close_at)bind(close_at);
 }
 TEST_F(AdBlockConsumersTest, CosmeticMojoRefusesRetiredCanonicalDocumentInsteadOfReturningPrivateData) {
   ASSERT_TRUE(Prepare(*profile()));NavigateAndCommit(GURL("https://cosmetics.invalid/page"));

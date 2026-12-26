@@ -1,0 +1,36 @@
+--- a/libcef/browser/browser_host_create.cc
++++ b/libcef/browser/browser_host_create.cc
+@@ -282,6 +282,14 @@
+     return nullptr;
+   }
+ 
++  // A BrowserView creates its browser only when it is added to a window. The
++  // context can have ended since the view was made.
++  auto request_context_impl =
++      static_cast<CefRequestContextImpl*>(create_params.request_context.get());
++  if (request_context_impl && !request_context_impl->VerifyBrowserContext()) {
++    return nullptr;
++  }
++
+   auto browser = AlloyBrowserHostImpl::Create(create_params);
+   return browser.get();
+ }
+--- a/libcef/browser/views/browser_view_impl.cc
++++ b/libcef/browser/views/browser_view_impl.cc
+@@ -322,11 +322,15 @@
+     pending_browser_create_params_->browser_view = this;
+ 
+     CefBrowserHostBase::Create(*pending_browser_create_params_);
+-    DCHECK(browser_);
+ 
+     pending_browser_create_params_.reset(nullptr);
+   }
+ 
++  if (!browser_) {
++    // The request context ended before this view was added. It stays empty.
++    return;
++  }
++
+   cef_widget_ = cef_widget;
+   profile_ = Profile::FromBrowserContext(browser_->GetBrowserContext());
+   DCHECK(profile_);

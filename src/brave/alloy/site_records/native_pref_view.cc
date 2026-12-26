@@ -36,7 +36,7 @@ bool NativePrefView::BeginConstruction(base::OnceClosure teardown) {
 void NativePrefView::ConstructionFinished() {
   if (stage_ != Stage::kConstructing) return;
   stage_ = Stage::kActive;
-  if (teardown_requested_ || !CanStartServiceConstruction()) RequestTeardown();
+  if (teardown_requested_ || !source_->CanStartNativeConstruction()) RequestTeardown();
 }
 void NativePrefView::RequestTeardown() {
   scoped_refptr<NativePrefView> alive(this);
@@ -54,7 +54,7 @@ void NativePrefView::FinishTeardown() {
 }
 bool NativePrefView::CanStartServiceConstruction() const {
   return (stage_ == Stage::kConstructing || stage_ == Stage::kActive) &&
-      !teardown_requested_ && source_->CanStartNativeConstruction();
+      !teardown_requested_ && source_->NativeOwnerOpen();
 }
 bool NativePrefView::Live() const {
   return stage_ != Stage::kPrepared && stage_ != Stage::kClosed && source_->NativeCacheAlive();

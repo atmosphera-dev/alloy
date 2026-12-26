@@ -95,6 +95,17 @@ class Site final : public CefClient, public CefLifeSpanHandler, public CefLoadHa
     info.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
     Check(CefBrowserHost::CreateBrowser(info, this, url_, settings, nullptr, context), "windowed browser");
   }
+  // The view first, its window later: the embedder may take its time in between.
+  void Prepare(CefRefPtr<CefRequestContext> context) {
+    view_ = CefBrowserView::CreateBrowserView(this, url_, CefBrowserSettings(), nullptr, context, new ViewDelegate);
+    Check(!!view_, "view prepared");
+  }
+  void ShowPrepared() {
+    CefWindow::CreateTopLevelWindow(this);
+    Check(window_ && view_ && !view_->GetBrowser() && !browser_, "no browser in an ended context");
+    window_->Close();
+  }
+  bool window_gone() const { return !window_; }
   void ReleaseWindow() { claims_window_ = false; }
   void CloseOwnWindow() { Check(!!window_, "embedder window retained"); window_->Close(); }
   void ReleaseObjects() { browser_ = nullptr; view_ = nullptr; window_ = nullptr; }
@@ -245,9 +256,17 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler {
   }
   void Finish() {
     retired_->ReleaseObjects(); kept_->ReleaseObjects();
-    Check(profile_->LockAsync(new LockReply([](auto result) {
+    CefRefPtr<Site> late = new Site(kKept, true, false, [] {});
+    if (views_) late->Prepare(context_);
+    Check(profile_->LockAsync(new LockReply([self = CefRefPtr<Consumer>(this), late](auto result) {
       Check(result == ALLOY_SETTINGS_OK, "profile locked");
-      CefQuitMessageLoop();
+      if (!self->views_) { CefQuitMessageLoop(); return; }
+      late->ShowPrepared();
+      self->WaitUntil([late] { return late->window_gone(); }, "window of an ended context closes", [late] {
+        late->ReleaseObjects();
+        Event("late-window-stays-empty");
+        CefQuitMessageLoop();
+      });
     })), "lock queued");
   }
 

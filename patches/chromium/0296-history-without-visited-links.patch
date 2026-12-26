@@ -1,0 +1,59 @@
+--- a/components/history/content/browser/content_visit_delegate.h
++++ b/components/history/content/browser/content_visit_delegate.h
+@@ -10,6 +10,7 @@
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "base/task/cancelable_task_tracker.h"
++#include "brave/alloy/site_records/visited_link_policy.h"
+ #include "components/history/core/browser/visit_delegate.h"
+ #include "components/visitedlink/browser/partitioned_visitedlink_writer.h"
+ #include "components/visitedlink/browser/visitedlink_delegate.h"
+@@ -64,7 +65,12 @@
+           visitedlink::VisitedLinkDelegate::VisitedLinkEnumerator>& enumerator)
+       override;
+ 
++  // Whether a writer that could not start was refused. Then there are no visited
++  // links, and both writers are null. Every other reason is a failure.
++  bool DropRefusedWriter();
++
+   raw_ptr<HistoryService> history_service_;
++  const alloy::site_records::VisitedLinkPolicy alloy_policy_;
+ 
+   // Visited Links -----------------------------------------------------------
+   // To keep the partitioned visited links experiments performant, we want to
+--- a/components/history/content/browser/content_visit_delegate.cc
++++ b/components/history/content/browser/content_visit_delegate.cc
+@@ -131,7 +131,8 @@
+ 
+ ContentVisitDelegate::ContentVisitDelegate(
+     content::BrowserContext* browser_context)
+-    : history_service_(nullptr) {
++    : history_service_(nullptr),
++      alloy_policy_(browser_context, browser_context->IsOffTheRecord()) {
+   // To keep the partitioned visited links experiments performant, we will only
+   // construct and initialize one writer (partitioned or unpartitioned) at a
+   // time. Callers of either `partitioned_writer_` or `visitedlink_writer_`
+@@ -162,10 +163,21 @@
+   if (base::FeatureList::IsEnabled(
+           blink::features::kPartitionVisitedLinkDatabaseWithSelfLinks)) {
+     DCHECK(partitioned_writer_);
+-    return partitioned_writer_->Init();
++    return partitioned_writer_->Init() || DropRefusedWriter();
+   }
+   DCHECK(visitedlink_writer_);
+-  return visitedlink_writer_->Init();
++  return visitedlink_writer_->Init() || DropRefusedWriter();
++}
++
++bool ContentVisitDelegate::DropRefusedWriter() {
++  // Damage can close the files of an encrypted profile while its context is being
++  // built. HistoryService would end the process for a delegate that failed.
++  if (alloy_policy_.CanWriteMemory()) {
++    return false;
++  }
++  partitioned_writer_.reset();
++  visitedlink_writer_.reset();
++  return true;
+ }
+ 
+ void ContentVisitDelegate::AddURL(const GURL& url) {

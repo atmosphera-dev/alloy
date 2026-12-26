@@ -126,13 +126,15 @@ class RecordBuckets final : public storage::AlloyBucketRecords {
       const auto old = std::ranges::find_if(rows, [&](const Row& other) {
         return other.storage_key == row->storage_key && other.name == row->name;
       });
-      if (old != rows.end()) {
+      const bool added = old == rows.end();
+      if (!added) {
         *row = *old;
-        Lists().removed.erase(row->id);
-        return false;
+      } else {
+        rows.push_back(*row);
       }
-      rows.push_back(*row);
-      return true;
+      // The same bucket can come back after a time as session-only.
+      Lists().removed.erase(row->id);
+      return added;
     }) == sr::FileStatus::kOk;
   }
 

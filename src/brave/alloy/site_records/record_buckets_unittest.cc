@@ -507,6 +507,10 @@ TEST_F(RecordBucketsTest, ChangedSessionOnlySettingIsFollowedWhileOpen) {
   left = on_disk();
   ASSERT_EQ(1u, left.size());
   EXPECT_EQ(used.id, left[0].id);
+  // Its removal in between does not count any more.
+  const auto again = table_->GetBucket(key, "used");
+  ASSERT_TRUE(again.has_value());
+  EXPECT_EQ(used.id, again->id);
 }
 
 class PageBuckets final : public content::BucketContext {

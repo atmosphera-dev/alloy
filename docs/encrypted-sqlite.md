@@ -68,7 +68,8 @@ not a missing file, empty DB or cache miss. They remain latched in the adapter
 even if SQLite later makes cleanup calls on revoked handles. The underlying
 filesystem also quarantines the profile, so recovery attempts cannot truncate,
 raze, recreate plaintext or seed from another profile. Locked/revoked admission
-is an I/O access error. Ordinary absence is reported only for genuinely absent
+is an I/O access error. A full disk is `SQLITE_FULL`: the statement fails, the
+connection and the profile stay usable. Ordinary absence is reported only for genuinely absent
 authenticated namespace entries.
 
 The shared namespace decoder validates into a separate local value before

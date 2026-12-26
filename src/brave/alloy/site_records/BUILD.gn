@@ -391,6 +391,7 @@ test("alloy_site_records_unittests") {
     "record_file_system_unittest.cc",
     "record_format_unittest.cc",
     "record_format_v1_test_util.h",
+    "record_full_disk_unittest.cc",
     "record_leveldb_env_unittest.cc",
     "record_pref_store_unittest.cc",
     "site_pref_store_unittest.cc",

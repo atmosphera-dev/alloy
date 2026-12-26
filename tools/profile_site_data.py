@@ -104,7 +104,7 @@ async function read(){
 '''
 
 DRIVE = r'''
-import {readFile,readdir} from 'node:fs/promises';
+import {readFile,readdir,readlink} from 'node:fs/promises';
 const [port,eventLog,input]=process.argv.slice(1);
 const {urls,steps}=JSON.parse(input);
 ''' + CDP_HELPERS + r'''
@@ -131,10 +131,11 @@ async function waitEvent(name){
     if((await events()).some(e=>e.event===name))return;await sleep(100)}
   throw Error('native event '+name)}
 // A renamed child shows its arguments as one text, and this script names the type too.
-async function networkProcesses(){const found=[];
+// Another browser on this machine lives outside of this run's network namespace.
+async function networkProcesses(){const found=[],space=pid=>readlink('/proc/'+pid+'/ns/net').catch(()=>''),ours=await space('self');
   for(const pid of (await readdir('/proc')).filter(name=>/^\d+$/.test(name)&&+name!==process.pid)){
     const command=await readFile('/proc/'+pid+'/cmdline','utf8').catch(()=>'');
-    if(command.split(/[\0 ]/).includes('--utility-sub-type=network.mojom.NetworkService'))found.push(+pid)}
+    if(command.split(/[\0 ]/).includes('--utility-sub-type=network.mojom.NetworkService')&&await space(pid)===ours)found.push(+pid)}
   return found}
 // Its successor must exist before a page can load anything again.
 async function endNetworkProcess(){

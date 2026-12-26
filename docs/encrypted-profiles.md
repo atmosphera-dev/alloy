@@ -317,8 +317,8 @@ browser process: the storage service never gets files or keys. The code is
 | 7 | Embedded sites, nonce and cross-site-ancestor keys, other partitions, memory and stateless contexts | Never reach a record |
 
 sessionStorage stays in memory in the storage service. It ends with its tab and is
-never restored after a restart. A page that uses localStorage for the first time
-while the profile is already closing can lose that value.
+never restored after a restart. A page may also use localStorage for the first time
+while the profile closes, for example in a `pagehide` handler: its value is saved.
 
 ### Native first-party working state
 

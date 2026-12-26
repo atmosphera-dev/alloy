@@ -32,6 +32,7 @@ namespace {
 
 using alloy::site_records::FileStatus;
 using alloy::site_records::RecordShard;
+using alloy::site_records::RecordSource;
 using alloy::site_records::RecordStores;
 using alloy::site_records::StorePurpose;
 using Bytes = std::vector<uint8_t>;
@@ -83,8 +84,8 @@ class LocalStorageFiles final : public storage::AlloyRecordFiles {
 class AlloyRecordLocalStorage::Area final : public blink::mojom::StorageArea {
  public:
   Area(AlloyRecordLocalStorage& owner, const blink::StorageKey& key,
-       mojo::PendingReceiver<blink::mojom::StorageArea> receiver)
-      : owner_(owner), key_(key), receiver_(this, std::move(receiver)) {
+       mojo::PendingReceiver<blink::mojom::StorageArea> receiver, std::unique_ptr<RecordSource> source)
+      : owner_(owner), key_(key), source_(std::move(source)), receiver_(this, std::move(receiver)) {
     // Runs after the last message of the page has been handled.
     receiver_.set_disconnect_handler(
         base::BindOnce(&AlloyRecordLocalStorage::Remove, base::Unretained(&owner), this));
@@ -124,13 +125,15 @@ class AlloyRecordLocalStorage::Area final : public blink::mojom::StorageArea {
           [](const blink::StorageKey& key, mojo::PendingReceiver<blink::mojom::StorageArea> receiver,
              storage::LocalStorageImpl* storage) {
             if (storage) storage->BindStorageArea(key, std::move(receiver));
-          }, key_, std::move(receiver)));
+          }, key_, std::move(receiver)), source_.get());
     }
     return *backend_.get();
   }
 
   const raw_ref<AlloyRecordLocalStorage> owner_;
   const blink::StorageKey key_;
+  // The page can still send its first change. Null when it came too late for that.
+  const std::unique_ptr<RecordSource> source_;
   std::vector<mojo::PendingRemote<Observer>> observers_;
   mojo::Remote<blink::mojom::StorageArea> backend_;
   // Closed first, so that a reply which will not come needs no answer.
@@ -161,8 +164,10 @@ AlloyRecordLocalStorage::~AlloyRecordLocalStorage() = default;
 
 void AlloyRecordLocalStorage::Bind(const blink::StorageKey& key,
                                    mojo::PendingReceiver<blink::mojom::StorageArea> receiver) {
+  // Taken here and not later: a lock that begins now has to wait for this pipe.
   owning_task_runner()->PostTask(FROM_HERE, base::BindOnce(
-      &AlloyRecordLocalStorage::BindOnSequence, base::WrapRefCounted(this), key, std::move(receiver)));
+      &AlloyRecordLocalStorage::BindOnSequence, base::WrapRefCounted(this), key, std::move(receiver),
+      stores_->AddSource()));
 }
 void AlloyRecordLocalStorage::GetUsage(UsageCallback done) {
   owning_task_runner()->PostTask(FROM_HERE, base::BindOnce(
@@ -181,8 +186,9 @@ void AlloyRecordLocalStorage::End() {
 }
 
 void AlloyRecordLocalStorage::BindOnSequence(
-    const blink::StorageKey& key, mojo::PendingReceiver<blink::mojom::StorageArea> receiver) {
-  areas_.insert(std::make_unique<Area>(*this, key, std::move(receiver)));
+    const blink::StorageKey& key, mojo::PendingReceiver<blink::mojom::StorageArea> receiver,
+    std::unique_ptr<RecordSource> source) {
+  areas_.insert(std::make_unique<Area>(*this, key, std::move(receiver), std::move(source)));
 }
 
 void AlloyRecordLocalStorage::GetUsageOnSequence(UsageCallback done) {
@@ -247,7 +253,7 @@ base::ScopedClosureRunner AlloyRecordLocalStorage::StartOperation() {
       }, base::WrapRefCounted(this))));
 }
 
-void AlloyRecordLocalStorage::Use(Action action) {
+void AlloyRecordLocalStorage::Use(Action action, const RecordSource* source) {
   idle_timer_.Stop();
   idle_slot_.reset();
   if (state_ == State::kOpen) {
@@ -261,7 +267,7 @@ void AlloyRecordLocalStorage::Use(Action action) {
   state_ = State::kOpening;
   stores_->Open(origin_.GetURL(), origin_, StorePurpose::kDomStorage, RecordStores::Admission::kCreate,
       base::BindOnce(&AlloyRecordLocalStorage::EndOnSequence, weak_factory_.GetWeakPtr()),
-      base::BindOnce(&AlloyRecordLocalStorage::OnOpened, base::WrapRefCounted(this)));
+      base::BindOnce(&AlloyRecordLocalStorage::OnOpened, base::WrapRefCounted(this)), source);
 }
 
 void AlloyRecordLocalStorage::OnOpened(FileStatus status, scoped_refptr<RecordShard> shard) {

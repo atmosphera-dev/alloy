@@ -375,7 +375,7 @@ void RecordStores::WhenUnused(base::TimeDelta limit, base::OnceClosure done) {
 
 bool RecordStores::HasOpenStoresForTesting() const {
   base::AutoLock lock(lock_);
-  return InUse({});
+  return !active_.empty();
 }
 
 void SetRecordStores(NativeProfileConfiguration& configuration,

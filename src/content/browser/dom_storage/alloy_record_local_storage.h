@@ -112,7 +112,8 @@ class CONTENT_EXPORT AlloyRecordLocalStorage
   bool ended_ = false;
   size_t operations_ = 0;
   std::vector<Action> waiting_;
-  std::optional<alloy::site_records::RecordCapability> capability_;
+  // Set while the database is open. The database holds its own reference.
+  scoped_refptr<alloy::site_records::RecordShard> shard_;
   std::unique_ptr<storage::LocalStorageImpl> storage_;
   std::set<std::unique_ptr<Area>, base::UniquePtrComparator> areas_;
   std::unique_ptr<IdleSlot> idle_slot_;

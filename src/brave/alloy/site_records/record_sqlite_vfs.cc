@@ -132,6 +132,7 @@ struct RecordSqliteVfs::Impl {
     uint64_t journal_bytes = 0;
     bool readonly = false;
     bool remove_on_close = false;
+    bool main_database = false;
     int persist_wal = 0;
   };
   struct Bridge {
@@ -146,6 +147,7 @@ struct RecordSqliteVfs::Impl {
   std::string name;
   sqlite3_vfs vfs{};
   std::atomic<size_t> open_files{0};
+  std::atomic<bool> stop_checkpoints{false};
   std::atomic<bool> keep_log_name{false};
   std::atomic<FileStatus> last{FileStatus::kOk};
   std::mutex restoring_mutex;
@@ -231,6 +233,7 @@ struct RecordSqliteVfs::Impl {
     auto& file = As(f);
     if (file.readonly) return SQLITE_READONLY;
     if (amount < 0 || offset < 0) return SQLITE_IOERR_WRITE;
+    if (file.main_database && file.owner->stop_checkpoints) return SQLITE_IOERR_WRITE;
     // SQLite supplies exactly amount readable bytes for the xWrite protocol.
     auto bytes = UNSAFE_BUFFERS(base::span(static_cast<const uint8_t*>(in), static_cast<size_t>(amount)));
     if (file.journal) return file.owner->Result(WriteJournal(file, offset, bytes), SQLITE_IOERR_WRITE);
@@ -434,6 +437,7 @@ struct RecordSqliteVfs::Impl {
     file->persist_wal = self.keep_log_name;
     file->readonly = (flags & SQLITE_OPEN_READONLY) != 0;
     file->remove_on_close = (flags & SQLITE_OPEN_DELETEONCLOSE) != 0;
+    file->main_database = (flags & SQLITE_OPEN_MAIN_DB) != 0;
     file->journal = (flags & SQLITE_OPEN_MAIN_JOURNAL) != 0 && file->path.ends_with(kJournalSuffix);
     if (file->journal) {
       file->database = file->path.substr(0, file->path.size() - kJournalSuffix.size());
@@ -538,6 +542,7 @@ sql::DatabaseOptions RecordSqliteVfs::Options(sql::DatabaseOptions options) cons
   return std::move(options.set_vfs_name_discouraged(name()).set_mmap_enabled(false));
 }
 FileStatus RecordSqliteVfs::last_status() const { return impl_->last.load(); }
+void RecordSqliteVfs::StopCheckpoints() { impl_->stop_checkpoints = true; }
 void RecordSqliteVfs::KeepLogName() { impl_->keep_log_name = true; }
 sqlite3_vfs* RecordSqliteVfs::vfs_for_testing() { return &impl_->vfs; }
 

@@ -245,11 +245,11 @@ class App:
                 raise Stopped(f'waiting for {event}, exit code {self.process.wait(WAIT)}')
             self.events.append(row)
 
-    def ask(self, verb, name, event, **fields):
+    def ask(self, verb, name, event, check=True, **fields):
         after = len(self.events)
         self.send(verb, name, **fields)
         row = self.wait(event, name, after=after)
-        assert row.get('ok', True), row
+        assert not check or row.get('ok', True), row
         return row
 
     def seen(self, event, name):
@@ -761,6 +761,12 @@ def leftovers(case, _app):
     return result
 
 
+def record_is_gone(row, site):
+    """A listing that the removal itself overtakes is cancelled, as documented: ask again."""
+    assert row['ok'] or row['cancelled'], row
+    return row['ok'] and site not in row['domains']
+
+
 def record_removed(how):
     def run(case, app):
         if case.mode != 'encrypted':
@@ -778,7 +784,7 @@ def record_removed(how):
             app.ask('delete', 'context', 'deleted', url=site)
         else:
             app.ask('close', 'view', 'closed')
-            case.eventually(lambda: SITE not in app.ask('records', 'context', 'records')['domains'],
+            case.eventually(lambda: record_is_gone(app.ask('records', 'context', 'records', check=False), SITE),
                             'the record did not decay')
         assert SITE not in app.ask('records', 'context', 'records')['domains']
         assert Path(done['path']).read_bytes() == BODY, 'the saved file must stay'

@@ -63,8 +63,8 @@ index bbf8e6b..4efbcfd 100644
               : root;
  }
  
-+// The document that an answer may outlive the request for: the top-level one,
-+// or the navigation that is about to replace it.
++// The top-level document that a certificate error counts for. The error of a
++// top-level navigation counts for the document this navigation will create.
 +base::WeakPtr<base::SupportsUserData> TopLevelOwner(
 +    NavigationOrDocumentHandle* handle) {
 +  RenderFrameHostImpl* frame =

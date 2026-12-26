@@ -10,6 +10,7 @@ _implementation = [
   "session/supervisor.cc", "session/supervisor.h", "session/host.cc",
   "session/control_queue.h",
   "session/extensions.h", "session/extensions.cc", "session/event_scope.h",
+  "session/action_order.h", "session/action_order.cc",
   "session/view_referee.h", "session/view_referee.cc",
   "stream/resource_lane.h", "stream/resource_lane.cc",
   "stream/frame_pool.h", "stream/frame_pool.cc",
@@ -212,6 +213,7 @@ action("build_identity") {
 
 source_set("provider_api") {
   sources = [ "providers.h", "session/extensions.h", "session/extensions.cc",
+              "session/action_order.h", "session/action_order.cc",
               "session/view_referee.h", "session/view_referee.cc" ]
   public_deps = [ "protocol", "stream:resources", "//brave/alloy/status:data_readiness" ]
 }
@@ -388,6 +390,7 @@ test("alloy_guest_gpu_lease_unittests") {
 
 test("alloy_guest_stream_unittests") {
   sources = [ "stream/stream_unittest.cc", "stream/native_frame_clock_unittest.cc",
+              "session/action_order_unittest.cc",
               "session/view_referee_unittest.cc",
               "stream/gpu_recovery_unittest.cc", "stream/capture_policy_unittest.cc" ]
   deps = [ ":foundation", "stream", "stream:resources", "//base/test:run_all_unittests",

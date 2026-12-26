@@ -3,6 +3,7 @@
 #include "brave/alloy/guest/session/client.h"
 #include "brave/alloy/guest/session/supervisor.h"
 #include "brave/alloy/guest/providers.h"
+#include "brave/alloy/guest/session/action_order.h"
 #include "brave/alloy/guest/session/control_queue.h"
 #include "brave/alloy/guest/session/extensions.h"
 #include "brave/alloy/guest/stream/view.h"
@@ -51,9 +52,11 @@
 #include <unistd.h>
 #include <utility>
 
+#include "base/barrier_closure.h"
 #include "base/check.h"
 #include "base/files/file_path.h"
 #include "base/memory/weak_ptr.h"
+#include "base/task/bind_post_task.h"
 #include "base/process/alloy_guest_runtime.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/token.h"
@@ -80,8 +83,15 @@
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/navigation_handle_user_data.h"
 #include "content/public/browser/page_navigator.h"
+#include "components/input/input_router.h"
+#include "components/input/render_widget_host_input_event_router.h"
 #include "content/browser/gpu/gpu_process_host.h"
+#include "content/browser/renderer_host/render_widget_host_impl.h"
+#include "content/browser/renderer_host/render_widget_host_view_base.h"
+#include "content/browser/web_contents/web_contents_impl.h"
+#include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/render_widget_host_iterator.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "net/http/http_response_headers.h"
@@ -144,14 +154,25 @@ class NativeView final : public CefClient,
                   resource, clock,
                   [reference_clock](base::TimeTicks value) { return reference_clock->Map(value); },
                   std::move(gpu_adapter), gpu_frames, std::move(gpu_pictures_lost),
-                  std::move(picture_sent), referee_),
+                  std::move(picture_sent), referee_,
+                  [this](const std::string& kind, std::function<void()> send) {
+                    order_->Dispatch([kind] { return InputRoute(kind); }, std::move(send));
+                  }),
           integration_(owner, std::move(integration_event), [this](Owner original) {
             return !closing_ && original == owner_ && DocumentReady();
            }, clock, [this] { return stream_.generation(); },
             [this](Owner original, const stream::InteractionData& action,
                         std::function<void(std::string)> completion, DeliveryCheck admitted) {
-               if (actions_) actions_->Dispatch(original, action, std::move(completion), std::move(admitted));
-              else completion("rejected:invalid");
+               if (!actions_) { completion("rejected:invalid"); return; }
+               // Drags stay outside the view's one order, as documented.
+               if (action.kind != "edit") {
+                 actions_->Dispatch(original, action, std::move(completion), std::move(admitted));
+                 return;
+               }
+               order_->Dispatch([this] { return EditRoute(browser_ ? browser_->GetFocusedFrame() : nullptr); },
+                   [this, original, action, completion = std::move(completion), admitted = std::move(admitted)] {
+                     actions_->Dispatch(original, action, completion, admitted);
+                   });
              }, referee_),
            clock_(std::move(clock)),
            capture_clock_(reference_clock),
@@ -168,7 +189,8 @@ class NativeView final : public CefClient,
          create_popup_(std::move(create_popup)), created_(std::move(created)),
          abort_popup_(std::move(abort_popup)) {
      auto weak = weak_.GetWeakPtr();
-      menus_ = new integration::Menus([weak] { return weak ? weak->stream_.generation() : 0; });
+      menus_ = new integration::Menus([weak] { return weak ? weak->stream_.generation() : 0; },
+          [weak](CefRefPtr<CefFrame> frame) { return weak ? weak->EditSent(frame) : [] {}; });
      actions_ = std::make_unique<integration::Actions>(owner,
          [weak](Owner original, uint64_t generation) {
            return weak && !weak->closing_ && weak->DocumentReady() &&
@@ -180,7 +202,8 @@ class NativeView final : public CefClient,
          },
          [weak](std::string operation, base::DictValue details) {
            if (weak) weak->integration_.Notify(std::move(operation), std::move(details));
-         });
+         },
+         [weak](CefRefPtr<CefFrame> frame) { return weak ? weak->EditSent(frame) : [] {}; });
    }
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
   CefRefPtr<CefAudioHandler> GetAudioHandler() override { return this; }
@@ -445,6 +468,8 @@ class NativeView final : public CefClient,
       std::string packed;
       if (PackExtension({Feature::kAccessibility, 0, std::move(operation), std::move(payload)}, &packed))
         emit_({Message::kExtensionEvent, {}, 0, original, std::move(packed)});
+    }, referee_, [this](const std::string& tree, std::function<void()> perform) {
+      order_->Dispatch([tree] { return ActionRoute{ActionRoute::Way::kElement, tree}; }, std::move(perform));
     });
     if (!closing_ && web_contents()) {
       devtools_ = std::make_unique<devtools::DevToolsHost>(
@@ -467,6 +492,7 @@ class NativeView final : public CefClient,
       current_token_ = content::AlloyDocumentNoiseIdentity(web_contents()->GetPrimaryMainFrame());
       emit_({Message::kDocumentStarted, {}, 0, owner_, {}});
       stream_.SetOwner(owner_);
+      ForgetActions();
       integration_.SetOwner(owner_);
       actions_->SetOwner(owner_);
       accessibility_->SetOwner(owner_);
@@ -617,6 +643,7 @@ class NativeView final : public CefClient,
      integration_.Close();
      actions_->Reset();
     stream_.Retire();
+    ForgetActions();
     if (accessibility_) accessibility_->Retire();
     media_.Retire();
     pending_.clear();
@@ -628,6 +655,8 @@ class NativeView final : public CefClient,
       closed_ = true;
   }
   bool closed() const { return closed_; }
+  // The page changed or is gone. The referee has retired what was waiting.
+  void ForgetActions() { order_->Reset(); edits_.Reset(); }
   void StreamLost(bool document_lost) {
     if (closing_)
       return;
@@ -647,6 +676,7 @@ class NativeView final : public CefClient,
      actions_->SetOwner(owner_);
      emit_({Message::kGenerationChanged, {}, 0, owner_, {}});
     stream_.SetOwner(owner_);
+    ForgetActions();
     if (accessibility_) accessibility_->SetOwner(owner_);
     media_.OwnerChanged(owner_, DocumentReady());
   }
@@ -688,6 +718,7 @@ class NativeView final : public CefClient,
      actions_->SetOwner(owner_);
     emit_({Message::kDocumentStarted, {}, 0, owner_, {}});
     stream_.SetOwner(owner_);
+    ForgetActions();
     if (accessibility_) accessibility_->SetOwner(owner_);
     media_.OwnerChanged(owner_, DocumentReady());
   }
@@ -1102,8 +1133,84 @@ class NativeView final : public CefClient,
       emit_({Message::kNavigationComplete, {}, 0, *original, std::to_string(status)});
     }
   }
+  // The widgets of the page: one per renderer that draws a part of it, and an
+  // open drop-down list.
+  std::vector<content::RenderWidgetHostImpl*> Widgets() {
+    std::vector<content::RenderWidgetHostImpl*> widgets;
+    if (!web_contents()) return widgets;
+    web_contents()->GetPrimaryMainFrame()->ForEachRenderFrameHost([&](content::RenderFrameHost* frame) {
+      auto* widget = static_cast<content::RenderWidgetHostImpl*>(frame->GetRenderWidgetHost());
+      if (widget && frame->IsRenderFrameLive() && std::ranges::find(widgets, widget) == widgets.end())
+        widgets.push_back(widget);
+    });
+    const auto all = content::RenderWidgetHost::GetRenderWidgetHosts();
+    while (auto* host = all->GetNextHost()) {
+      auto* widget = static_cast<content::RenderWidgetHostImpl*>(host);
+      auto* view = static_cast<content::RenderWidgetHostViewBase*>(widget->GetView());
+      if (view && widget->delegate() == static_cast<content::WebContentsImpl*>(web_contents()) &&
+          view->GetWidgetType() == content::WidgetType::kPopup)
+        widgets.push_back(widget);
+    }
+    return widgets;
+  }
+  static ActionRoute InputRoute(const std::string& kind) {
+    const bool pointer = kind == "pointer" || kind == "wheel" || kind == "touch" || kind == "capture-lost";
+    return {ActionRoute::Way::kInput, InputPart(pointer)};
+  }
+  static ActionRoute EditRoute(CefRefPtr<CefFrame> frame) {
+    return {ActionRoute::Way::kEdit, frame ? frame->GetIdentifier().ToString() : std::string()};
+  }
+  std::function<void()> EditSent(CefRefPtr<CefFrame> frame) {
+    const auto route = EditRoute(frame);
+    order_->Sent(route);
+    return edits_.Sent(route.target);
+  }
+  void Settle(const ActionRoute& route, const ActionRoute& next, std::function<void()> settled) {
+    switch (route.way) {
+      case ActionRoute::Way::kInput: SettleInput(next, std::move(settled)); return;
+      case ActionRoute::Way::kElement:
+        if (accessibility_) accessibility_->WhenPerformed(route.target, std::move(settled));
+        else settled();
+        return;
+      case ActionRoute::Way::kEdit: edits_.WhenAnswered(route.target, std::move(settled)); return;
+    }
+  }
+  // Pointer events can wait in the browser for the widget they hit, also in a
+  // page with one widget: the browser keeps earlier pages. This question queues
+  // behind them. It is answered at once when there are none.
+  void SettleInput(const ActionRoute& next, std::function<void()> settled) {
+    auto sent = base::BindOnce([](base::WeakPtr<NativeView> view, ActionRoute next, std::function<void()> settled) {
+      if (view) view->SettleSentInput(next, std::move(settled));
+    }, weak_.GetWeakPtr(), next, std::move(settled));
+    auto* contents = static_cast<content::WebContentsImpl*>(web_contents());
+    auto* root = contents ? static_cast<content::RenderWidgetHostViewBase*>(contents->GetRenderWidgetHostView()) : nullptr;
+    auto* router = contents ? contents->GetInputEventRouter() : nullptr;
+    if (!root || !router) { std::move(sent).Run(); return; }
+    router->GetRenderWidgetHostAtPointAsynchronously(root, gfx::PointF(), base::BindOnce(
+        [](base::OnceClosure sent, base::WeakPtr<input::RenderWidgetHostViewInput>,
+           std::optional<gfx::PointF>) { std::move(sent).Run(); }, std::move(sent)));
+  }
+  // A ping queues behind all input that the widget's main thread still has.
+  void SettleSentInput(const ActionRoute& next, std::function<void()> settled) {
+    const auto widgets = Widgets();
+    const bool queued = std::ranges::any_of(widgets, [](auto* widget) {
+      return widget->input_router()->HasPendingEvents();
+    });
+    if (!PageMustHandleInput(next, widgets.size(), queued)) { settled(); return; }
+    // What is queued now leaves after this ping, so it needs another one.
+    auto answered = queued ? base::BindPostTaskToCurrentDefault(base::BindOnce(
+        [](base::WeakPtr<NativeView> view, ActionRoute next, std::function<void()> settled) {
+          if (view) view->SettleSentInput(next, std::move(settled));
+        }, weak_.GetWeakPtr(), next, std::move(settled)))
+        : base::BindOnce([](std::function<void()> settled) { settled(); }, std::move(settled));
+    const auto all = base::BarrierClosure(widgets.size(), std::move(answered));
+    for (auto* widget : widgets)
+      widget->GetWidgetInputHandler()->PingMainThread(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+          base::OnceClosure(all)));
+  }
   void GeometryChanged(uint64_t previous) {
     if (stream_.generation() == previous) return;
+    order_->DropWaiting();
     actions_->Reset();
     if (accessibility_) accessibility_->GeometryChanged();
     integration_.Sweep();
@@ -1134,6 +1241,11 @@ class NativeView final : public CefClient,
   bool closing_ = false;
   bool closed_ = false;
   const std::shared_ptr<ViewReferee> referee_;
+  const std::shared_ptr<ActionOrder> order_ = std::make_shared<ActionOrder>(
+      [this](const ActionRoute& route, const ActionRoute& next, std::function<void()> settled) {
+        Settle(route, next, std::move(settled));
+      });
+  UnansweredActions edits_;
   stream::View stream_;
   integration::NativeRequests integration_;
   CefRefPtr<integration::Menus> menus_;

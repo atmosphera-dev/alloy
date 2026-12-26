@@ -214,5 +214,9 @@ class ViewReferee {
   };
   std::optional<CpuObservation> cpu_;
 };
+// Reports an action's end once, on the feature's own event, then answers the call.
+ViewReferee::ClaimedEffect InteractionReceipt(
+    std::function<void(Owner, std::string, std::string)> event, Owner owner,
+    stream::InteractionData action, ProviderReply reply);
 }  // namespace alloy::guest
 #endif

@@ -126,6 +126,8 @@ size and updates its stream viewport explicitly.
 
 Edit, menu/drag/fullscreen decisions and clipboard sink outcomes use M3's shared
 view-local IDs, source/capture time and session-clock dispatch/outcome receipts.
+`Edit` has its place in the view's one order of actions, see
+[guest-streaming.md](guest-streaming.md); drag calls and answers to requests do not.
 An accepted dispatch is not proof of a DOM effect. No interaction history or
 clipboard content is written to product logs.
 

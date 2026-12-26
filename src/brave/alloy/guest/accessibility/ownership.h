@@ -3,9 +3,14 @@
 #ifndef BRAVE_ALLOY_GUEST_ACCESSIBILITY_OWNERSHIP_H_
 #define BRAVE_ALLOY_GUEST_ACCESSIBILITY_OWNERSHIP_H_
 #include <functional>
+#include <memory>
 #include <set>
+#include <utility>
+#include <vector>
 #include "brave/alloy/guest/accessibility/tree_stream.h"
+#include "brave/alloy/guest/session/action_order.h"
 #include "brave/alloy/guest/session/extensions.h"
+#include "brave/alloy/guest/session/view_referee.h"
 #include "cef/include/cef_browser.h"
 #include "content/public/browser/web_contents_observer.h"
 namespace alloy::guest::accessibility {
@@ -17,10 +22,14 @@ class Connector final : public content::WebContentsObserver {
  public:
   Connector(Owner owner, CefRefPtr<CefBrowser> browser,
             std::function<Geometry()> geometry, std::function<uint64_t()> clock,
-            Event event);
+            Event event, std::shared_ptr<ViewReferee> referee, InOrder in_order);
   ~Connector() override;
   void SetOwner(Owner owner);
   void GeometryChanged();
+  // Runs |handled| when the page has performed every action sent to |tree|.
+  void WhenPerformed(const std::string& tree, std::function<void()> handled) {
+    unanswered_.WhenAnswered(tree, std::move(handled));
+  }
   void Retire();
   void Call(Owner owner, const std::string& operation, const std::string& payload,
             ProviderReply reply);
@@ -41,13 +50,26 @@ class Connector final : public content::WebContentsObserver {
   void Publish(bool snapshot, const ui::AXTreeID& id = ui::AXTreeIDUnknown(),
                const ui::AXUpdatesAndEvents* events = nullptr);
   void ResetNative();
+  // A restart of accessibility closes the pipe that an answer was to come on.
+  // That does not say that the page has performed the action.
+  struct Answers {
+    bool restarting = false;
+    std::vector<std::pair<ui::AXTreeID, std::function<void()>>> cut_off;
+  };
+  // Runs |performed|, or keeps it for the next pipe when a restart cut it off.
+  std::function<void()> Answer(const ui::AXTreeID& tree, std::function<void()> performed);
   void Remove(content::RenderFrameHost* frame);
-  void Action(const std::string& payload);
+  void Action(const std::string& payload, ProviderReply reply);
+  void Perform(ViewReferee::Ticket ticket, const stream::InteractionData& input);
   Owner owner_;
   CefRefPtr<CefBrowser> browser_;
   const std::function<Geometry()> geometry_;
   const std::function<uint64_t()> clock_;
   const Event event_;
+  const std::shared_ptr<ViewReferee> referee_;
+  const InOrder in_order_;
+  UnansweredActions unanswered_;
+  const std::shared_ptr<Answers> answers_ = std::make_shared<Answers>();
   TreeStream trees_;
   std::set<content::FrameTreeNodeId> pending_frames_;
   uint64_t sequence_ = 0, last_action_ = 0;

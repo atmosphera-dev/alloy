@@ -124,7 +124,8 @@ detach. See [guest DevTools](guest-devtools.md).
 
 `session->SetCertificateHandler()` lets the app decide about certificates that
 the guest does not trust, for example for a self-hosted site. Without a handler
-they are refused. See [untrusted certificates](guest-certificates.md).
+new questions are refused. Removing the handler keeps what was accepted; that
+ends with the session. See [untrusted certificates](guest-certificates.md).
 
 [Capture](capture.md) (`alloy_capture.h`) uses one app-owned provider for
 microphone, camera and display inputs, with `AlloyCaptureBindGuestView` for

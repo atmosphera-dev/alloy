@@ -374,8 +374,8 @@ class AlloyGuestSession : public virtual CefBaseRefCounted {
   /// Let |handler| decide about certificates the guest does not trust. Without
   /// one the guest refuses them. Set it while ACTIVE, before CreateView, so that
   /// no request is refused earlier. True means queued. Setting another handler
-  /// or NULL refuses the open questions without a further callback; accepted
-  /// certificates stay accepted.
+  /// or NULL refuses the open questions without a further callback. Accepted
+  /// certificates stay accepted until the session ends.
   ///
   /*--cef(optional_param=handler)--*/
   virtual bool SetCertificateHandler(

@@ -565,6 +565,7 @@ test("alloy_network_ipc_retirement_unittests") {
   sources = [
     "test_main.cc",
     "network_ipc_retirement_unittest.cc",
+    "certificate_trust_unittest.cc",
     "//net/socket/transport_client_socket_pool_test_util.cc",
   ]
   deps = [
@@ -572,6 +573,7 @@ test("alloy_network_ipc_retirement_unittests") {
     "//base", "//base/test:test_support", "//mojo/core/embedder",
     "//net", "//net:test_support", "//components/web_package", "//third_party/boringssl",
     "//services/network:network_service", "//services/network:test_support",
+    "//services/cert_verifier:lib", "//services/cert_verifier/public/mojom",
     "//services/network/public/cpp", "//services/network/public/mojom", "//testing/gtest",
   ]
 }

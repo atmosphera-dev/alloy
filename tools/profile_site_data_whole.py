@@ -34,6 +34,11 @@ MANY = 300
 # So many sites were written just before a lock.
 CHANGED_SITES = (8, 24, 64)
 DAMAGED_FILES = 30
+# What a page can ask of a bucket that nothing else refers to.
+CALLS = {'bucket.estimate':'bucket.estimate()', 'bucket.persisted':'bucket.persisted()', 'bucket.expires':'bucket.expires()',
+         'bucket.setExpires':'bucket.setExpires(Date.now()+86400000)', 'bucket.getDirectory':'bucket.getDirectory()',
+         'storageBuckets.open':'openBucket()', 'storageBuckets.keys':'navigator.storageBuckets.keys()'}
+DROP_ROUNDS = 5
 # Runs with pages that navigate without a pause, how often each page does, and after how many
 # documents the profile is damaged.
 MOVING_RUNS, MOVES, MOVES_BEFORE_DAMAGE = 5, 150, 20
@@ -121,6 +126,10 @@ async function reportDamaged(){
   try{found=await storeOf(writer).read(writerKey(writer))}catch(error){found='error '+error.name}
   await(await fetch('/report',{method:'POST',body:JSON.stringify({run,found})})).text();
   document.title='ALLOY_ENCRYPTED:1:finish'}
+// How a promise ended. The limit only ends a run that hangs.
+const answered=promise=>Promise.race([promise.then(()=>'answer',error=>'error '+error?.name),
+  new Promise(resolve=>setTimeout(()=>resolve('no answer'),20000))]);
+const openBucket=()=>navigator.storageBuckets.open('sdmark_dropped');
 // Runs an expression in a frame of another site inside this page.
 function inFrame(url,expression){return new Promise((resolve,reject)=>{const frame=document.createElement('iframe');
   frame.src=url+'frame-tools';
@@ -151,6 +160,13 @@ STEPS = r'''
   records:async()=>{const before=(await events()).filter(e=>e.event==='records').length;await command('list-records');
     return until(async()=>{const found=(await events()).filter(e=>e.event==='records');
       return found.length>before?found.at(-1).records.map(r=>r.domain).sort():null},'record list')},
+  // A bucket that a page has let go of. Each of `calls` still waits when the garbage collection comes.
+  dropped:async(url,label,{calls,rounds})=>{const c=page(url),found={};
+    const note=(name,answer)=>(found[name]??=[]).push(answer),collect=()=>c.send('HeapProfiler.collectGarbage');
+    for(let n=0;n<rounds;n++){
+      for(const [name,call] of Object.entries(calls)){await value(c,'openBucket().then(bucket=>{window.bucket=bucket;return true})');
+        const answer=value(c,`(()=>{const answer=answered(${call});bucket=null;return answer})()`);await collect();note(name,await answer)}}
+    return found},
   sleep:milliseconds=>sleep(milliseconds),
   now:async()=>Date.now(),
   fill:async(directory,label,{leave})=>{const {statfs,writeFile}=await import('node:fs/promises');const s=await statfs(directory);
@@ -633,6 +649,17 @@ class Whole:
             self.results += compare(1, 'first localStorage use at '+('lock' if number else 'quit'),
                                     site_data.last(same(self.urls, 'any')), got['last'], ('local',))
 
+    def dropped(self):
+        """A page that lets go of a bucket gets every answer it waits for."""
+        page = self.urls[-1]
+        got = self.phase('dropped', 'data-create', self.profile('dropped'), self.steps(['open', ''],
+            ['dropped', page, 'answers', dict(calls=CALLS, rounds=DROP_ROUNDS)], ['command', 'finish', 'locked']))
+        for name, answers in got['answers'].items():
+            self.results += [dict(row=11, case='a dropped bucket: its call is answered', url=page, kind=name, ok=answer == 'answer',
+                                  expected='answer', found=answer) for answer in answers]
+        gone = self.event('dropped', 'renderer-gone')
+        self.boolean(11, 'a dropped bucket: no page crashes', 'renderer', not gone, gone)
+
     def damaged(self):
         """Damage in a file of one store ends in an error, never in an empty store."""
         page = self.urls[2]
@@ -769,7 +796,8 @@ class Whole:
 
 
 GROUPS = {'writing': Whole.writing, 'decay': Whole.decay, 'session': Whole.session, 'embedded': Whole.embedded,
-          'memory': Whole.memory, 'last-moment': Whole.last_moment, 'damaged': Whole.damaged, 'full': Whole.full, 'many': Whole.many}
+          'memory': Whole.memory, 'dropped': Whole.dropped, 'last-moment': Whole.last_moment,
+          'damaged': Whole.damaged, 'full': Whole.full, 'many': Whole.many}
 
 
 def run(out, evidence, profile_hashes, groups=None):

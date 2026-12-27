@@ -85,6 +85,7 @@ struct SitePrefStore::Request {
   base::OnceCallback<void(Completion)> teardown;
   base::RepeatingCallback<void(GURL, Completion)> all_teardown;
   bool files_pending = false;
+  // How the native owners ended, or for kEndDeleteAll the deletion before it.
   FileStatus retired_status = FileStatus::kOk;
   base::OnceCallback<void(FileStatus, PreferredVersion, RecordDeletion,
                           std::vector<std::string>)> reply;
@@ -510,9 +511,12 @@ void SitePrefStore::Pump() {
 
 FileStatus SitePrefStore::CompletionStatus(const Request& request, FileStatus status) const {
   if (status_ != FileStatus::kOk) return status_;
+  // A flush saves what is current when its turn comes, so a deletion that ran before
+  // it does not outdate it.
+  const bool outdated = request.kind != Request::kFlush && request.admission != admission_;
   if ((status == FileStatus::kOk || status == FileStatus::kDenied) &&
-      (invalidated_ || !profile_.active() || (admitted_ && !admitted_.Run()) ||
-       request.admission != admission_)) return FileStatus::kCancelled;
+      (invalidated_ || !profile_.active() || (admitted_ && !admitted_.Run()) || outdated))
+    return FileStatus::kCancelled;
   return status;
 }
 
@@ -644,7 +648,11 @@ void SitePrefStore::Complete(std::unique_ptr<Request> request, bool from_backend
       request->kind == Request::kDeleteAll)
     PublishRetirementNotifications(status == FileStatus::kOk);
   status = CompletionStatus(*request, status);
-  if (request->kind == Request::kEndDeleteAll) {
+  // A lock that overtook the deletion left records behind, so the fence cannot open any
+  // more. That is no fault: changes stay refused until the keys are gone.
+  const bool overtaken = request->retired_status == FileStatus::kCancelled &&
+                         status == FileStatus::kBusy;
+  if (request->kind == Request::kEndDeleteAll && !overtaken) {
     deleting_all_ = false;
     if (cache_) ClearPrefCache(cache_->refused);
     if (status != FileStatus::kOk && status != FileStatus::kCancelled)
@@ -657,7 +665,11 @@ void SitePrefStore::Complete(std::unique_ptr<Request> request, bool from_backend
     std::move(request->records_reply).Run(status, std::move(state.records));
   }
   if (request->reply) std::move(request->reply).Run(status, published, state.deletion, std::move(domains));
-  if (end_all) Enqueue(std::make_unique<Request>(Request::kEndDeleteAll));
+  if (end_all) {
+    auto end = std::make_unique<Request>(Request::kEndDeleteAll);
+    end->retired_status = status;
+    Enqueue(std::move(end));
+  }
   if (!requests_.empty()) base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE, base::BindOnce(&SitePrefStore::Pump, base::WrapRefCounted(this)));
   MaybeCloseNativeCache();

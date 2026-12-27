@@ -194,14 +194,17 @@ bool CertificateDecisions::Refuse(uint64_t id, bool rest_of_document) {
   }
   auto pending = std::move(*found);
   pending_.erase(found);
+  // Others may wait for the same answer. Only the document that the app was told
+  // about loses its later questions, also when it was stopped and no longer waits.
+  if (const auto named = pending.asker.document) {
+    refused_[named].insert(pending.error.key);
+    if (rest_of_document) {
+      refused_documents_.insert(named);
+    }
+  }
   std::vector<Answered> answered;
   for (auto& waiter : pending.waiters) {
     refused_[waiter.asker.document].insert(pending.error.key);
-    // Others may wait for the same answer. Only the document that the app was
-    // told about loses its later questions, and only while it still exists.
-    if (rest_of_document && waiter.asker.document == pending.asker.document) {
-      refused_documents_.insert(waiter.asker.document);
-    }
     answered.push_back({std::move(waiter.reply), false});
   }
   TakeOutRefused();
@@ -221,6 +224,12 @@ void CertificateDecisions::RetireDocument(uint64_t document) {
   replaced_documents_.erase(document);
   std::erase_if(shown_documents_,
                 [&](const auto& entry) { return entry.second == document; });
+  // An answer that still comes for it has nothing left to refuse.
+  for (auto& pending : pending_) {
+    if (pending.asker.document == document) {
+      pending.asker.document = 0;
+    }
+  }
   if (lifetime_ == Lifetime::kDocument) {
     std::erase_if(accepted_, [&](const auto& entry) {
       return entry.first.first == document;

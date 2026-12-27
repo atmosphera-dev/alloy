@@ -142,7 +142,12 @@ class Example final : public AlloyGuestSessionHandler,
   }
   void OnNavigationStateChanged(CefRefPtr<AlloyGuestView>, const CefString&,
                                 bool, bool, bool) override {}
-  void OnClosed(CefRefPtr<AlloyGuestView>, const CefString&) override {}
+  // Also comes alone, when the guest could not create the view.
+  void OnClosed(CefRefPtr<AlloyGuestView>, const CefString&) override {
+    if (session_) {
+      session_->Close();
+    }
+  }
 
  private:
   const std::string url_;

@@ -11,6 +11,7 @@
 #include "include/cef_render_handler.h"
 #include "include/cef_request_handler.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -152,13 +153,16 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
       Check(policy_ == Policy::kAccept && !deleted_, "certificate control order");
       policy_ = Policy::kHold; std::puts("SSL_EVENT {\"event\":\"armed\"}");
     }
-    if (command == "SSL_PROBE:delete") {
+    if (command == "SSL_PROBE:delete" || command == "SSL_PROBE:delete-held") {
       Check(policy_ == Policy::kHold && !deleting_, "delete order"); deleting_ = true;
       Check(profile_->DeleteSiteRecord(first_, new DeleteReply(
           [self = CefRefPtr<Consumer>(this)](auto result, bool pending) {
             Check(result == ALLOY_SETTINGS_OK && !pending, "key/native deletion completion");
             self->deleted_ = true; std::puts("SSL_EVENT {\"event\":\"deleted\"}");
           })), "record delete queued");
+      // The files sequence destroys the key meanwhile. What the page asks for right after
+      // this command then arrives here before the news of the ended key does.
+      if (command == "SSL_PROBE:delete-held") std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
     if (command == "SSL_PROBE:fresh") {
       Check(deleted_ && !fresh_, "fresh browser order"); fresh_ = true; CreateBrowser(first_+"/page/fresh");

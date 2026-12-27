@@ -25,6 +25,7 @@ import profile_system_cache as system_cache
 
 REPO = Path(__file__).resolve().parents[1]
 W = workspace_path(REPO)
+LONG_BODY = 16*1024*1024
 DRIVE = r'''
 import {readFile} from 'node:fs/promises';
 const [port,first,second,eventLog,serverControl,scenario]=process.argv.slice(1);
@@ -32,7 +33,7 @@ const [port,first,second,eventLog,serverControl,scenario]=process.argv.slice(1);
 async function events(){return(await readFile(eventLog,'utf8')).split('\n')
  .filter(l=>l.startsWith('SSL_EVENT ')).map(l=>JSON.parse(l.slice(10)))}
 async function state(action='state'){return(await(await fetch(serverControl+'/'+action)).json())}
-const proof={scenario};let beta;
+const LONG_BODY=__LONG_BODY__,proof={scenario};let beta;
 try {
  const pages=await until(async()=>{const p=await pageTargets();return p.length===2&&
    p.some(t=>t.url===first+'/page/initial')&&p.some(t=>t.url===second+'/page/initial')?p:null},'initial SSL browsers');
@@ -127,6 +128,29 @@ try {
    check(proof.page===true,'the open page load '+JSON.stringify(proof.page));
    proof.alphaClosed=await until(async()=>{const s=await state();return s.open.some(c=>c.host==='alpha.test')?null:s},'the end of the connections of alpha');
    await command('release');await finish();a.ws.close();b.ws.close();
+   console.log(JSON.stringify({pass_:true,...proof}));process.exit(0);
+ }
+ if(scenario==='start'){
+   // What beta asks for in the moment in which the key of alpha ends.
+   await command('arm');
+   const go='document.title='+JSON.stringify('SSL_PROBE:'+(++controlSequence)+':delete-held')+';';
+   await value(b,`(()=>{window.started={};${go}
+     fetch('/echo/started').then(r=>r.json()).then(r=>started.fetch=r.path,e=>started.fetch=String(e));
+     fetch('/redirect/echo/redirected').then(r=>r.json()).then(r=>started.redirect=r.path,e=>started.redirect=String(e));
+     fetch('/long').then(r=>r.text()).then(t=>started.long=t.length,e=>started.long=String(e));
+     const socket=new WebSocket('wss://'+location.host+'/socket');socket.onopen=()=>socket.send('started');
+     socket.onmessage=e=>started.socket=e.data;socket.onclose=e=>started.socket??='closed '+e.code;
+     const frame=document.createElement('iframe');frame.src='/page/started-frame';
+     frame.onload=()=>started.frame=frame.contentDocument?.body.dataset.site??'error page';document.body.append(frame);return true})()`);
+   await until(async()=>await value(b,'started.fetch!==undefined&&started.socket!==undefined&&started.frame!==undefined&&started.redirect!==undefined&&started.long!==undefined'),'answers to what began beside the deletion');
+   proof.started=await value(b,'started');
+   check(proof.started.fetch==='/echo/started','fetch '+JSON.stringify(proof.started));
+   check(proof.started.redirect==='/echo/redirected','redirect '+JSON.stringify(proof.started));
+   check(proof.started.long===LONG_BODY,'body whose connection ends with it '+JSON.stringify(proof.started));
+   check(proof.started.socket==='started','WebSocket '+JSON.stringify(proof.started));
+   check(proof.started.frame==='beta.test','frame '+JSON.stringify(proof.started));
+   await until(async()=>(await events()).some(e=>e.event==='deleted'),'deletion acknowledgement');
+   await settings();await command('release');await finish();a.ws.close();b.ws.close();
    console.log(JSON.stringify({pass_:true,...proof}));process.exit(0);
  }
  const embedded=scenario.startsWith('embedded'),sessionCase=scenario.includes('resumed');
@@ -290,6 +314,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.server.events.append(proof)
         if path == '/socket':
             return self.echo_socket()
+        if path.startswith('/redirect/'):
+            self.send_response(302)
+            self.send_header('Location', path.removeprefix('/redirect'))
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return None
+        if path == '/long':
+            return self.answer_long()
         if path.startswith(('/held/', '/silent/')):
             return self.answer_late(path)
         if path.startswith('/echo/'):
@@ -309,6 +341,15 @@ if(parent!==window)parent.postMessage({kind:'ssl-ready'},'*');
         self.send_header('Cache-Control', 'no-store')
         self.end_headers()
         self.wfile.write(body)
+
+    def answer_long(self):
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/plain')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        for _ in range(LONG_BODY//65536):
+            self.wfile.write(b'l'*65536)
 
     def answer_late(self, path):
         """/held/ begins its answer and ends it when told to; /silent/ answers only then."""
@@ -374,7 +415,7 @@ class Control(http.server.BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--scenario', choices=['pooled', 'resumed', 'embedded', 'embedded-resumed', 'moved', 'open'], required=True)
+    parser.add_argument('--scenario', choices=['pooled', 'resumed', 'embedded', 'embedded-resumed', 'moved', 'open', 'start'], required=True)
     parser.add_argument('--inside', action='store_true')
     args = parser.parse_args()
     assert os.environ['TMPDIR'] == str(temp_path(W))
@@ -444,7 +485,7 @@ def main():
                     pass
                 assert time.monotonic()<deadline, 'native DevTools readiness'
                 time.sleep(.05)
-            driver = subprocess.run(['node','--input-type=module','-e',DRIVE,str(port),first,second,
+            driver = subprocess.run(['node','--input-type=module','-e',DRIVE.replace('__LONG_BODY__',str(LONG_BODY)),str(port),first,second,
                 str(evidence/'stdio.log'),f'http://127.0.0.1:{control.server_port}',args.scenario],
                 capture_output=True,text=True,timeout=180)
             (evidence/'driver.stdout').write_text(driver.stdout)

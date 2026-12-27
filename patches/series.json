@@ -1742,6 +1742,11 @@
       "patch": "chromium/0310-same-certificates-are-no-change.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "brave-core/0311-end-a-request-without-a-target.patch",
+      "root": "brave",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

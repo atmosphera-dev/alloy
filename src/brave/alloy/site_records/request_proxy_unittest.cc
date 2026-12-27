@@ -15,6 +15,7 @@
 #include "chrome/test/base/testing_profile.h"
 #include "content/public/browser/content_browser_client.h"
 #include "content/public/test/browser_task_environment.h"
+#include "content/public/test/test_utils.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
 #include "mojo/public/cpp/bindings/remote.h"
 #include "mojo/public/cpp/system/data_pipe_utils.h"
@@ -86,10 +87,11 @@ class Target final : public network::mojom::URLLoaderFactory {
 class RequestProxyTest : public testing::Test {
  protected:
   RequestProxyTest() : profile_(TestingProfile::Builder().Build()) {}
-  // The profile leaves work behind that has to end before the environment does.
+  // The profile leaves work behind that has to end before the environment does, also in
+  // the thread pool, which answers on this thread.
   void TearDown() override {
     loader_.reset(); factory_.reset(); proxy_.reset(); profile_.reset();
-    tasks_.RunUntilIdle();
+    content::RunAllTasksUntilIdle();
   }
   void Ask(const GURL& url) {
     network::URLLoaderFactoryBuilder builder;

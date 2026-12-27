@@ -566,6 +566,42 @@ TEST_F(CertificateDecisionsTest, RefusedKeyLeavesTheQuestionsOfOthers) {
   EXPECT_TRUE(first.accepted());
 }
 
+// Another view can keep a question open whose own page was stopped meanwhile.
+TEST_F(CertificateDecisionsTest, StoppedPageThatTheAppWasToldAboutIsRefused) {
+  Request before(decisions_, kOtherView, Untrusted("accepted.home"));
+  ASSERT_TRUE(decisions_.Accept(app_.questions[0].id));
+  Request named(decisions_, kResource, Untrusted());
+  Request joined(decisions_, kOtherResource, Untrusted());
+  decisions_.StopView(kResource.view);
+  ASSERT_TRUE(named.refused() && joined.waiting());
+  ASSERT_TRUE(decisions_.Refuse(app_.questions[1].id, true));
+  EXPECT_TRUE(joined.refused());
+  EXPECT_TRUE(Request(decisions_, kResource, Untrusted("b.home")).refused());
+  EXPECT_TRUE(Request(decisions_, kResource, Untrusted("accepted.home")).refused());
+  // Only that page: neither the next one in the view nor the one that also waited.
+  EXPECT_TRUE(Request(decisions_, kReload, Untrusted("accepted.home")).accepted());
+  EXPECT_TRUE(Request(decisions_, kOtherResource, Untrusted("b.home")).waiting());
+  EXPECT_THAT(app_.questions, SizeIs(3));
+}
+
+TEST_F(CertificateDecisionsTest, StoppedPageKeepsARefusalOfOneCertificate) {
+  Request named(decisions_, kResource, Untrusted());
+  Request joined(decisions_, kOtherResource, Untrusted());
+  decisions_.StopView(kResource.view);
+  ASSERT_TRUE(decisions_.Refuse(app_.questions[0].id, false));
+  EXPECT_TRUE(Request(decisions_, kResource, Untrusted()).refused());
+  EXPECT_TRUE(Request(decisions_, kResource, Untrusted("b.home")).waiting());
+}
+
+TEST_F(CertificateDecisionsTest, RefusalKeepsNothingOfADocumentThatIsGone) {
+  Request named(decisions_, kResource, Untrusted());
+  Request joined(decisions_, kOtherResource, Untrusted());
+  decisions_.RetireDocument(kResource.document);
+  ASSERT_TRUE(decisions_.Refuse(app_.questions[0].id, true));
+  EXPECT_TRUE(joined.refused());
+  EXPECT_TRUE(Request(decisions_, kResource, Untrusted()).waiting());
+}
+
 TEST_F(CertificateDecisionsTest, QuestionThatARefusalEmptiesIsWithdrawn) {
   Request first(decisions_, kPage, Untrusted());
   Request worse(decisions_, kOtherView, AlsoExpired());

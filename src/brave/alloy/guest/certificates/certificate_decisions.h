@@ -138,7 +138,9 @@ class CertificateDecisions {
   };
   struct Pending {
     uint64_t id = 0;  // Zero until the app was asked.
-    Asker asker;      // The one the app was told about. It may be gone since.
+    // The one the app was told about. It may wait no longer, and its document is
+    // zero once that is gone.
+    Asker asker;
     uint64_t scope = 0;
     Error error;
     std::vector<Waiter> waiters;

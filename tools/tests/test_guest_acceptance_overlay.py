@@ -40,6 +40,15 @@ class OverlayDecodeTest(unittest.TestCase):
                 self.decode(markers)
 
 
+class AudioStartTest(unittest.TestCase):
+    def test_the_start_is_rounded_to_a_sample_and_then_to_a_tick(self):
+        # Measured with the ffmpeg command of the reference player.
+        for offset, start in ((0, 0), (489, 0), (490, 1000), (500, 1000), (130_599, 131_000),
+                              (137_489, 137_000), (137_494, 138_000), (137_500, 138_000)):
+            with self.subTest(offset=offset):
+                self.assertEqual(verify_overlay.audio_start_us(offset), start)
+
+
 class OverlayTimelineTest(unittest.TestCase):
     def setUp(self):
         self.origin = 100_000

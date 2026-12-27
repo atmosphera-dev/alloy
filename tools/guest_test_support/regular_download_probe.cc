@@ -127,6 +127,7 @@ class Requests final : public CefRequestHandler,
   ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
                                    CefRefPtr<CefRequest> request,
                                    CefRefPtr<CefCallback> callback) override {
+    Report("requested", request);
     if (!Has(request, "held")) return RV_CONTINUE;
     {
       std::lock_guard lock(mutex_);
@@ -157,6 +158,7 @@ class Requests final : public CefRequestHandler,
                               URLRequestStatus status, int64_t received) override {
     auto fields = Event("request-complete", name_);
     fields->SetString("url", request->GetURL());
+    fields->SetString("request", std::to_string(request->GetIdentifier()));
     fields->SetInt("status", status);
     fields->SetInt("received", static_cast<int>(received));
     Emit(fields);
@@ -184,6 +186,7 @@ class Requests final : public CefRequestHandler,
   void Report(const char* event, CefRefPtr<CefRequest> request) {
     auto fields = Event(event, name_);
     fields->SetString("url", request->GetURL());
+    fields->SetString("request", std::to_string(request->GetIdentifier()));
     Emit(fields);
   }
 

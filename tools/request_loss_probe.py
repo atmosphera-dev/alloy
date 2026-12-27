@@ -57,11 +57,24 @@ def selection(names, modes):
             for kill in (False, True) for mode in modes if mode in CASES[name].get('modes', MODES)]
 
 
+def before_next_load(rows):
+    """The events up to the load after this one. A second after an error Chromium loads the page again by itself."""
+    ended = False
+    for index, row in enumerate(rows):
+        if row['event'] == 'loading':
+            if ended and row['loading']:
+                return rows[:index]
+            ended = ended or not row['loading']
+    return rows
+
+
 def check_outcome(name, kind, kill, rows, url):
-    """The page and the app heard once how the request for this address ended."""
+    """The page and the app heard once how the first request for this address ended."""
     case = CASES[name]
-    complete = [row['status'] for row in rows
-                if row['event'] == 'request-complete' and row['url'] == url]
+    first = next(row['request'] for row in rows if row['event'] == 'requested' and row['url'] == url)
+    complete = [row['status'] for row in rows if row['event'] == 'request-complete' and row['request'] == first]
+    if kind == 'page':
+        rows = before_next_load(rows)
     errors = [row['error'] for row in rows if row['event'] == 'load-error' and row['url'] == url]
     texts = [row['text'] for row in rows
              if row['event'] == 'console' and row['text'].startswith(('fetched ', 'failed '))]
@@ -146,7 +159,9 @@ class NetworkProcess:
     def __init__(self, app):
         self.pid = until(lambda: network_process(app), 'no network process')
         self.descriptor = os.pidfd_open(self.pid)
-        assert network_process(app) == self.pid, 'the network process changed'
+        if network_process(app) != self.pid:
+            os.close(self.descriptor)
+            raise AssertionError('the network process changed')
 
     def __enter__(self):
         return self
@@ -216,6 +231,8 @@ def run(app, server, mode, name, kind, kill, root):
             assert asked.wait(WAIT), 'the server was not asked'
         elif case['at'] == 'read':
             app.wait('console', 'view', lambda row: row['text'] == 'read', after)
+            if 'filtered' in case['path']:
+                app.wait('response-filter', 'view', after=after)
         else:
             app.wait(case['at'], 'view', after=after)
         if case['path'] == 'held/own/cookies':
@@ -237,6 +254,7 @@ def run(app, server, mode, name, kind, kill, root):
         app.answers('view')
         loaded(app, plain + '?again', request(app, plain + '?again', 'page'))  # Whatever comes twice has come by then.
         app.answers('view')
+        assert kill or network_process(app) == network.pid, 'the network process changed without a kill'
         app.quit()
     return check_outcome(name, kind, kill, app.events[after:], url)
 

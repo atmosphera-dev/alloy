@@ -86,6 +86,11 @@ class Target final : public network::mojom::URLLoaderFactory {
 class RequestProxyTest : public testing::Test {
  protected:
   RequestProxyTest() : profile_(TestingProfile::Builder().Build()) {}
+  // The profile leaves work behind that has to end before the environment does.
+  void TearDown() override {
+    loader_.reset(); factory_.reset(); proxy_.reset(); profile_.reset();
+    tasks_.RunUntilIdle();
+  }
   void Ask(const GURL& url) {
     network::URLLoaderFactoryBuilder builder;
     proxy_ = std::make_unique<BraveProxyingURLLoaderFactory<std::shared_ptr>>(

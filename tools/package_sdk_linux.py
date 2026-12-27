@@ -16,7 +16,7 @@ import tempfile
 
 from workspace import runtime_lock, validate_output, workspace_path
 
-ALLOY_VERSION = '0.2.2'
+ALLOY_VERSION = '0.3.0'
 SDK_NAME = f'alloy-{ALLOY_VERSION}-linux-x64'
 SDK_API_HASH = '5b500135044e681f45ca9c19b9bdf27f2fb13658'
 SDK_HEADER_LISTS = {

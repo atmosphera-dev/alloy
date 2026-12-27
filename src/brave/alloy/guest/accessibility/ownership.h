@@ -6,7 +6,6 @@
 #include <memory>
 #include <set>
 #include <utility>
-#include <vector>
 #include "brave/alloy/guest/accessibility/tree_stream.h"
 #include "brave/alloy/guest/session/action_order.h"
 #include "brave/alloy/guest/session/extensions.h"
@@ -47,17 +46,16 @@ class Connector final : public content::WebContentsObserver {
   void OnWebContentsLostFocus(content::RenderWidgetHost*) override;
  private:
   content::RenderFrameHost* Frame(const ui::AXTreeID& id) const;
+  // The document that this frame of the page shows now.
+  content::RenderFrameHost* PageFrame(content::FrameTreeNodeId node) const;
   void Publish(bool snapshot, const ui::AXTreeID& id = ui::AXTreeIDUnknown(),
                const ui::AXUpdatesAndEvents* events = nullptr);
-  void ResetNative();
-  // A restart of accessibility closes the pipe that an answer was to come on.
-  // That does not say that the page has performed the action.
-  struct Answers {
-    bool restarting = false;
-    std::vector<std::pair<ui::AXTreeID, std::function<void()>>> cut_off;
-  };
-  // Runs |performed|, or keeps it for the next pipe when a restart cut it off.
-  std::function<void()> Answer(const ui::AXTreeID& tree, std::function<void()> performed);
+  // Makes the page describe itself for the first time.
+  void Start();
+  // Forgets the trees of |frame| and the frames in it, and asks for them again
+  // on their open pipes. Other frames keep their trees and their node identity.
+  void DescribeAgain(content::RenderFrameHost* frame);
+  void DescribePageAgain();
   void Remove(content::RenderFrameHost* frame);
   void Action(const std::string& payload, ProviderReply reply);
   void Perform(ViewReferee::Ticket ticket, const stream::InteractionData& input);
@@ -69,7 +67,6 @@ class Connector final : public content::WebContentsObserver {
   const std::shared_ptr<ViewReferee> referee_;
   const InOrder in_order_;
   UnansweredActions unanswered_;
-  const std::shared_ptr<Answers> answers_ = std::make_shared<Answers>();
   TreeStream trees_;
   std::set<content::FrameTreeNodeId> pending_frames_;
   uint64_t sequence_ = 0, last_action_ = 0;

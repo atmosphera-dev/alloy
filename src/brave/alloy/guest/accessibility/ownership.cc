@@ -13,7 +13,6 @@
 #include "content/public/browser/navigation_handle.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
-#include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "ui/accessibility/ax_enum_util.h"
 #include "ui/accessibility/ax_event_intent.h"
 #include "ui/accessibility/ax_node.h"
@@ -33,11 +32,11 @@ void Connector::SetOwner(Owner owner) {
   owner_ = owner;
   unanswered_.Reset();
   trees_.Clear(); pending_frames_.clear();
-  if (started_) { Publish(true); ResetNative(); }
+  if (started_) DescribePageAgain();
 }
 void Connector::GeometryChanged() {
   if (!started_ || retired_) return;
-  trees_.Clear(); Publish(true); ResetNative();
+  DescribePageAgain();
 }
 void Connector::Retire() {
   retired_ = true; trees_.Clear(); Observe(nullptr); browser_ = nullptr;
@@ -52,38 +51,39 @@ content::RenderFrameHost* Connector::Frame(const ui::AXTreeID& id) const {
     if (pending_frames_.contains(ancestor->GetFrameTreeNodeId())) return nullptr;
   return frame;
 }
-void Connector::ResetNative() {
-  if (!browser_ || retired_) return;
+content::RenderFrameHost* Connector::PageFrame(content::FrameTreeNodeId node) const {
+  content::RenderFrameHost* found = nullptr;
+  if (web_contents()) web_contents()->GetPrimaryMainFrame()->ForEachRenderFrameHost(
+      [&](content::RenderFrameHost* frame) { if (frame->GetFrameTreeNodeId() == node) found = frame; });
+  return found;
+}
+void Connector::Start() {
   // Pinned CEF selects kAXModeWebContentsOnly for OSR. It deliberately does
   // not create BrowserAccessibilityManager/platform accessible objects.
-  answers_->restarting = true;
+  // An earlier owner of the view can have left it on.
   browser_->GetHost()->SetAccessibilityState(STATE_DISABLED);
-  answers_->restarting = false;
   browser_->GetHost()->SetAccessibilityState(STATE_ENABLED);
-  // The new pipe of a frame queues behind the old one. A question about a point
-  // outside the page has no effect there.
-  for (auto& [tree, performed] : std::exchange(answers_->cut_off, {})) {
-    auto* frame = content::RenderFrameHost::FromAXTreeID(tree);
-    if (!frame || !frame->IsRenderFrameLive()) { performed(); continue; }
-    static_cast<content::RenderFrameHostImpl*>(frame)->AccessibilityHitTest(gfx::Point(-1, -1),
-        ax::mojom::Event::kNone, 0, mojo::WrapCallbackWithDefaultInvokeIfNotRun(
-            base::BindOnce([](std::function<void()> answered, ui::AXPlatformTreeManager*,
-                              ui::AXNodeID) { answered(); }, Answer(tree, performed)),
-            nullptr, ui::kInvalidAXNodeID));
-  }
 }
-std::function<void()> Connector::Answer(const ui::AXTreeID& tree, std::function<void()> performed) {
-  return [answers = answers_, tree, performed = std::move(performed)] {
-    if (answers->restarting) answers->cut_off.emplace_back(tree, performed);
-    else performed();
-  };
+void Connector::DescribeAgain(content::RenderFrameHost* frame) {
+  if (retired_ || !web_contents()) return;
+  frame->ForEachRenderFrameHost([this](content::RenderFrameHost* described) {
+    if (content::WebContents::FromRenderFrameHost(described) != web_contents()) return;
+    trees_.Remove(described->GetAXTreeID());
+    // The same mode with a new token: the page sends its whole tree, also while
+    // it is loading, and Chromium ignores what it sent before.
+    static_cast<content::RenderFrameHostImpl*>(described)->UpdateAccessibilityMode();
+  });
+}
+void Connector::DescribePageAgain() {
+  trees_.Clear(); Publish(true);
+  if (!retired_ && web_contents()) DescribeAgain(web_contents()->GetPrimaryMainFrame());
 }
 void Connector::Call(Owner owner, const std::string& operation,
                        const std::string& payload, ProviderReply reply) {
   if (retired_ || owner != owner_ || !browser_) { reply(ProviderResult::kCancelled, {}); return; }
   if (operation == "start") {
     if (started_ || !payload.empty()) { reply(ProviderResult::kFailed, {}); return; }
-    started_ = true; Publish(true); ResetNative();
+    started_ = true; Publish(true); Start();
   } else if (operation == "resync") {
     if (!started_ || !payload.empty()) { reply(ProviderResult::kFailed, {}); return; }
     Publish(true);
@@ -162,16 +162,18 @@ void Connector::Publish(bool snapshot, const ui::AXTreeID& id,
   }
 }
 void Connector::AccessibilityEventReceived(const ui::AXUpdatesAndEvents& details) {
-  if (!started_ || !Frame(details.ax_tree_id) || trees_.IsEarly(details)) return;
-  if (!trees_.Update(details)) { trees_.Clear(); Publish(true); ResetNative(); return; }
+  auto* frame = started_ ? Frame(details.ax_tree_id) : nullptr;
+  if (!frame || trees_.IsEarly(details)) return;
+  if (!trees_.Update(details)) { DescribeAgain(frame); Publish(true); return; }
   // A parent mutation can move a whole child frame, so publish a complete
   // snapshot when cross-frame bounds may have changed. Native events stay live.
   Publish(false, details.ax_tree_id, &details);
 }
 void Connector::AccessibilityLocationChangesReceived(const ui::AXTreeID& id,
     ui::AXLocationAndScrollUpdates& details) {
-  if (!started_ || !Frame(id)) return;
-  if (!trees_.Location(id, details)) { trees_.Clear(); Publish(true); ResetNative(); return; }
+  auto* frame = started_ ? Frame(id) : nullptr;
+  if (!frame) return;
+  if (!trees_.Location(id, details)) { DescribeAgain(frame); Publish(true); return; }
   Publish(true);
 }
 void Connector::Remove(content::RenderFrameHost* frame) {
@@ -182,22 +184,24 @@ void Connector::Remove(content::RenderFrameHost* frame) {
 }
 void Connector::DidStartNavigation(content::NavigationHandle* navigation) {
   if (navigation->IsSameDocument()) return;
-  auto node = navigation->GetFrameTreeNodeId();
+  const auto node = navigation->GetFrameTreeNodeId();
   pending_frames_.insert(node);
-  if (web_contents()) web_contents()->GetPrimaryMainFrame()->ForEachRenderFrameHost(
-      [this, node](content::RenderFrameHost* frame) {
-    if (frame->GetFrameTreeNodeId() != node) return;
-    frame->ForEachRenderFrameHost([this](content::RenderFrameHost* descendant) {
-      if (content::WebContents::FromRenderFrameHost(descendant) == web_contents())
-        trees_.Remove(descendant->GetAXTreeID());
-    });
+  if (auto* frame = PageFrame(node)) frame->ForEachRenderFrameHost(
+      [this](content::RenderFrameHost* descendant) {
+    if (content::WebContents::FromRenderFrameHost(descendant) == web_contents())
+      trees_.Remove(descendant->GetAXTreeID());
   });
   if (started_ && !retired_) Publish(true);
 }
 void Connector::DidFinishNavigation(content::NavigationHandle* navigation) {
   if (navigation->IsSameDocument()) return;
-  pending_frames_.erase(navigation->GetFrameTreeNodeId());
-  if (started_ && !retired_) { trees_.Clear(); Publish(true); ResetNative(); }
+  const auto node = navigation->GetFrameTreeNodeId();
+  pending_frames_.erase(node);
+  if (!started_ || retired_) return;
+  // Whatever these frames sent during the navigation was refused, also when
+  // the navigation failed and the old document stays.
+  if (auto* frame = PageFrame(node)) DescribeAgain(frame);
+  Publish(true);
 }
 void Connector::RenderFrameDeleted(content::RenderFrameHost* frame) { Remove(frame); }
 void Connector::RenderFrameHostChanged(content::RenderFrameHost* old_frame,
@@ -256,8 +260,7 @@ void Connector::Perform(ViewReferee::Ticket ticket, const stream::InteractionDat
       [this, frame, action = *action] {
         static_cast<content::RenderFrameHostImpl*>(frame)->AlloyAccessibilityPerformAction(
             action, base::BindOnce([](std::function<void()> performed) { performed(); },
-                                   Answer(action.target_tree_id,
-                                          unanswered_.Sent(action.target_tree_id.ToString()))));
+                                   unanswered_.Sent(action.target_tree_id.ToString())));
       });
 }
 }  // namespace alloy::guest::accessibility

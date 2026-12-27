@@ -1,0 +1,56 @@
+--- a/browser/net/brave_proxying_url_loader_factory.cc
++++ b/browser/net/brave_proxying_url_loader_factory.cc
+@@ -583,7 +583,14 @@
+     proxied_client_receiver_.Resume();
+   }
+ 
+-  if (!target_loader_.is_bound() && factory_->target_factory_.is_bound()) {
++  if (!target_loader_.is_bound()) {
++    if (!factory_->target_factory_.is_bound()) {
++      // The target went away while the request handler worked. Nobody else will
++      // answer.
++      OnRequestError(network::URLLoaderCompletionStatus(net::ERR_FAILED));
++      return;
++    }
++
+     // Nothing has cancelled us up to this point, so it's now OK to
+     // initiate the real network request.
+     uint32_t options = options_;
+@@ -594,6 +601,10 @@
+         proxied_client_receiver_.BindNewPipeAndPassRemote(
+             navigation_response_task_runner_),
+         traffic_annotation_);
++    // Everything that the target sent before, also OnComplete(), is delivered
++    // first, and OnComplete() deletes |this|.
++    proxied_client_receiver_.set_disconnect_handler(base::BindOnce(
++        &InProgressRequest::OnTargetLost, weak_factory_.GetWeakPtr()));
+   }
+ 
+   // From here the lifecycle of this request is driven by subsequent events on
+@@ -763,6 +774,15 @@
+ }
+ 
+ template <template <typename> class T>
++void BraveProxyingURLLoaderFactory<T>::InProgressRequest::OnTargetLost() {
++  // As WebRequestProxyingURLLoaderFactory does for a lost network side. For
++  // other schemes CEF's proxy ends a request that it gave to the system without
++  // a word, and means that it is canceled.
++  OnRequestError(network::URLLoaderCompletionStatus(
++      request_.url.SchemeIsHTTPOrHTTPS() ? net::ERR_FAILED : net::ERR_ABORTED));
++}
++
++template <template <typename> class T>
+ void BraveProxyingURLLoaderFactory<T>::InProgressRequest::OnRequestError(
+     const network::URLLoaderCompletionStatus& status) {
+   // Make a non-const copy of status so that |should_collapse_initiator| can be
+--- a/browser/net/brave_proxying_url_loader_factory.h
++++ b/browser/net/brave_proxying_url_loader_factory.h
+@@ -142,6 +142,8 @@
+                                   int error_code);
+     void HandleResponseOrRedirectHeaders(
+         net::CompletionOnceCallback continuation);
++    // The pipe to the target closed before the request was complete.
++    void OnTargetLost();
+     void OnRequestError(const network::URLLoaderCompletionStatus& status);
+     void HandleBeforeRequestRedirect();
+ 

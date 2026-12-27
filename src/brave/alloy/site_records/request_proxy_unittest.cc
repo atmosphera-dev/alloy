@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "base/functional/callback_helpers.h"
+#include "base/test/scoped_feature_list.h"
 #include "brave/browser/net/fake_brave_request_handler.h"
 #include "chrome/test/base/testing_profile.h"
 #include "content/public/browser/content_browser_client.h"
@@ -85,7 +86,12 @@ class Target final : public network::mojom::URLLoaderFactory {
 
 class RequestProxyTest : public testing::Test {
  protected:
-  RequestProxyTest() : profile_(TestingProfile::Builder().Build()) {}
+  // The end of a profile asks the desktop for global shortcuts over D-Bus, and the answer
+  // can come when this environment ends.
+  RequestProxyTest() {
+    features_.InitFromCommandLine("", "GlobalShortcutsPortal");
+    profile_ = TestingProfile::Builder().Build();
+  }
   // The profile leaves work behind that has to end before the environment does.
   void TearDown() override {
     loader_.reset(); factory_.reset(); proxy_.reset(); profile_.reset();
@@ -124,6 +130,7 @@ class RequestProxyTest : public testing::Test {
     EXPECT_EQ(error, client_.completion_status().error_code);
     EXPECT_FALSE(loader_.is_connected());
   }
+  base::test::ScopedFeatureList features_;
   content::BrowserTaskEnvironment tasks_;
   SlowHandler handler_;
   std::unique_ptr<TestingProfile> profile_;

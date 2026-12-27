@@ -1445,6 +1445,22 @@ FileStatus RecordFileSystem::ListRecords(std::vector<RecordInfo>* out) {
   return FileStatus::kOk;
 }
 
+FileStatus RecordFileSystem::RecordSize(base::UnguessableToken id, uint64_t* bytes) {
+  std::lock_guard lock(impl_->mutex);
+  *bytes = 0;
+  auto status = impl_->Admission();
+  if (status != FileStatus::kOk) return status;
+  const auto found = impl_->records.find(id);
+  if (found == impl_->records.end() || found->second->profile_private) return FileStatus::kNotFound;
+  uint64_t total = 0;
+  status = impl_->VisitEntries(*found->second, [&](const ObjectId&, const NamespaceEntry& entry) {
+    if (!entry.directory) total += impl_->Info(*found->second, entry).length;
+    return FileStatus::kOk;
+  });
+  if (status == FileStatus::kOk) *bytes = total;
+  return impl_->Observe(status);
+}
+
 /// Persist a top-level visit only while the site's generation remains writable.
 FileStatus RecordFileSystem::RecordVisit(base::UnguessableToken id, int64_t now_us) {
   std::lock_guard lock(impl_->mutex);

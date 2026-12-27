@@ -130,6 +130,34 @@ TEST_F(RecordFileSystemTest, WholeCatalogueFenceRefusesEverySiteMutationUntilEmp
   EXPECT_EQ(FileStatus::kDenied, fs_->EndSiteDeletion(fence));
 }
 
+TEST_F(RecordFileSystemTest, RecordSizeIsTheLengthOfItsFiles) {
+  const auto size = [&](base::UnguessableToken id) {
+    uint64_t bytes = 1;
+    EXPECT_EQ(FileStatus::kOk, fs_->RecordSize(id, &bytes));
+    return bytes;
+  };
+  EXPECT_EQ(0u, size(record_.id));
+  ASSERT_EQ(FileStatus::kOk, fs_->CreateDirectory(cap_, kPurpose, "folder"));
+  std::shared_ptr<RecordFile> file;
+  ASSERT_EQ(FileStatus::kOk, fs_->OpenFile(cap_, kPurpose, "folder/value", RecordOpen::kCreate, &file));
+  ASSERT_EQ(FileStatus::kOk, file->Write(0, base::as_byte_span(std::string(5000, 'x'))));
+  EXPECT_EQ(5000u, size(record_.id));
+  ASSERT_EQ(FileStatus::kOk, file->AppendBuffered(base::as_byte_span(std::string_view("tail"))));
+  EXPECT_EQ(5004u, size(record_.id));
+  RecordInfo other;
+  Resolve("https://beta.test/", true, &other);
+  EXPECT_EQ(0u, size(other.id));
+  ASSERT_EQ(FileStatus::kOk, file->Close());
+  file.reset();
+  Reopen();
+  EXPECT_EQ(5004u, size(record_.id));
+  uint64_t bytes = 1;
+  EXPECT_EQ(FileStatus::kNotFound, fs_->RecordSize(base::UnguessableToken::Create(), &bytes));
+  EXPECT_EQ(0u, bytes);
+  ASSERT_EQ(FileStatus::kOk, fs_->Lock());
+  EXPECT_EQ(FileStatus::kDenied, fs_->RecordSize(record_.id, &bytes));
+}
+
 TEST_F(RecordFileSystemTest, NativeNamespaceAndDurableCloseRoundTrip) {
   ASSERT_EQ(FileStatus::kOk,
             fs_->CreateDirectory(cap_, kPurpose, "db/journals", true));

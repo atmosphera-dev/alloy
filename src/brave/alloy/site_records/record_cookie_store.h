@@ -6,6 +6,8 @@
 #include <stddef.h>
 
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "base/memory/ref_counted.h"
 #include "base/memory/scoped_refptr.h"
@@ -24,6 +26,13 @@ class NativeProfileConfiguration;
 // belongs to embedded state (partitioned to another site, below a cross-site
 // ancestor, or with a nonce).
 std::string RecordDomainForCookie(const net::CanonicalCookie& cookie);
+
+struct CookieCounts {
+  int stored = 0;   // The record keeps them.
+  int session = 0;  // In memory only: without an expiry time.
+};
+// The cookies of this record's site. Those that other sites hold for it are theirs.
+CookieCounts CountCookies(const std::vector<net::CanonicalCookie>& cookies, std::string_view domain);
 
 // The persistent cookies of one unlocked profile generation. Each site record has
 // its own native cookie database; the network process sees one store. A change is

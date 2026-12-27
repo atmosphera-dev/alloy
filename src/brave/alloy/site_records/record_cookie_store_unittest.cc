@@ -294,6 +294,19 @@ TEST_F(RecordCookieStoreTest, OnlyPersistentFirstPartyCookiesReachARecord) {
   EXPECT_EQ("127.0.0.1", RecordDomainForCookie(Cookie(ip_, "kept", "x")));
 }
 
+TEST_F(RecordCookieStoreTest, CountsTheCookiesOfOneSite) {
+  const auto embedded = CookieOptions{.partition = net::CookiePartitionKey::FromURLForTesting(
+      ip_, net::CookiePartitionKey::AncestorChainBit::kCrossSite)};
+  const Cookies cookies{Cookie(a_, "one", "x"), Cookie(GURL("https://sub.alpha.test/"), "two", "x"),
+                        Cookie(a_, "session", "x", {.persistent = false}), Cookie(ip_, "other", "x"),
+                        Cookie(a_, "embedded", "x", embedded)};
+  const auto counts = CountCookies(cookies, "alpha.test");
+  EXPECT_EQ(2, counts.stored);
+  EXPECT_EQ(1, counts.session);
+  EXPECT_EQ(1, CountCookies(cookies, "127.0.0.1").stored);
+  EXPECT_EQ(0, CountCookies(cookies, "").stored + CountCookies(cookies, "missing.test").session);
+}
+
 TEST_F(RecordCookieStoreTest, ThePagesOwnCookiesGoAheadOfAllOthers) {
   for (int i = 0; i < 12; ++i)
     pipe_->Add(Cookie(GURL("https://site" + std::to_string(i) + ".test/"), "name", std::to_string(i)));

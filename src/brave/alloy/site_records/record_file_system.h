@@ -122,6 +122,8 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
                             bool create,
                             RecordInfo* out);
   FileStatus ListRecords(std::vector<RecordInfo>* out);
+  // The lengths of all files in the record, as their stores see them.
+  FileStatus RecordSize(base::UnguessableToken id, uint64_t* bytes);
   // Hold a profile-generation fence across whole-catalogue live retirement.
   // Ordinary site creation/writes return kBusy; reads and profile-private files
   // remain admitted. Only key/reference retirement may write through the fence.

@@ -811,6 +811,63 @@ def record_removed(how):
     return run
 
 
+SETTINGS_OK, SETTINGS_CANCELLED, SETTINGS_INVALID = range(3)  # alloy_site_settings_result_t
+
+
+def record_details(case, app):
+    """What the app hears about a site's record follows what the page stores, and deletion ends it."""
+    if case.mode != 'encrypted':
+        app.quit()
+        return dict(skipped='only a password profile has records')
+    site, other = (f'http://{name}:{case.port}/' for name in (SITE, OTHER))
+
+    def ask(url=site):
+        row = app.ask('details', 'context', 'details', url=url)
+        return {key: row[key] for key in ('result', 'domain', 'size', 'stored', 'session') if key in row}
+    case.context(app)
+    nothing = dict(result=SETTINGS_OK)
+    assert ask() == nothing, 'a question created a record'
+    assert ask('about:blank') == dict(result=SETTINGS_INVALID)
+    case.view(app)
+    empty = ask()
+    assert (empty['domain'], empty['stored'], empty['session']) == (SITE, 0, 0), empty
+    after = len(app.events)
+    app.send('script', 'view', code="""
+        document.cookie = 'kept=1; max-age=1000'; document.cookie = 'also=1; max-age=1000'; document.cookie = 'brief=1';
+        // Both stores compress, so the data must not repeat.
+        const noise = size => { const bytes = new Uint8Array(size);
+          for (let at = 0; at < size; at += 65536) crypto.getRandomValues(bytes.subarray(at, Math.min(at + 65536, size)));
+          return bytes; };
+        localStorage.setItem('large', Array.from(noise(1 << 20), byte => String.fromCharCode(byte)).join(''));
+        const open = indexedDB.open('database');
+        open.onupgradeneeded = () => open.result.createObjectStore('store').put(noise(3 << 20), 'key');
+        open.onsuccess = () => { open.result.close(); console.log('stored'); };""")
+    app.wait('console', 'view', lambda row: row['text'] == 'stored', after)
+    deadline = time.monotonic() + WAIT
+    while (full := ask())['size'] < 4 << 20:  # localStorage is saved some seconds later.
+        assert time.monotonic() < deadline, full
+        time.sleep(0.2)
+    assert (full['stored'], full['session']) == (2, 1), full
+    assert ask(other) == nothing
+    app.send('second-context', 'context', second='second')
+    app.wait('context', 'second')
+    case.view(app, name='second-view', context='second')
+    after = len(app.events)
+    app.send('script', 'second-view', code="document.cookie = 'more=1'; console.log('set')")
+    app.wait('console', 'second-view', lambda row: row['text'] == 'set', after)
+    both = ask()
+    assert (both['stored'], both['session']) == (2, 2), both  # The contexts of one profile share their cookies.
+    app.quit()
+    case.app = app = case.start()
+    case.context(app)
+    again = ask()
+    assert (again['stored'], again['session']) == (2, 0) and again['size'] >= 4 << 20, again
+    app.ask('delete', 'context', 'deleted', url=site)
+    assert ask() == nothing
+    app.quit()
+    return dict(empty=empty['size'], full=full['size'])
+
+
 # Row 5: contexts that download at the same time.
 def side_by_side(case, app):
     names = ('first', 'second') if case.mode in ('memory', 'encrypted') else ('first',)
@@ -906,6 +963,7 @@ CASES = {
     'leftovers': leftovers,
     'record-deleted': record_removed('delete'),
     'record-decayed': record_removed('decay'),
+    'record-details': record_details,
     'side-by-side': side_by_side,
     'view-source': view_source,
     'idle-without-folder': idle_without_folder,

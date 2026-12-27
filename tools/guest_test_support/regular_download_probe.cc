@@ -442,6 +442,26 @@ class Records final : public AlloySiteRecordsCallback {
   IMPLEMENT_REFCOUNTING(Records);
 };
 
+class Details final : public AlloySiteRecordDetailsCallback {
+ public:
+  explicit Details(std::string name) : name_(std::move(name)) {}
+  void OnComplete(alloy_site_settings_result_t result, CefRefPtr<AlloySiteRecordDetails> details) override {
+    auto fields = Event("details", name_);
+    fields->SetInt("result", result);
+    if (details) {
+      fields->SetString("domain", details->GetDomain());
+      fields->SetInt("size", static_cast<int>(details->GetStoredSize()));
+      fields->SetInt("stored", details->GetStoredCookieCount());
+      fields->SetInt("session", details->GetSessionCookieCount());
+    }
+    Emit(fields);
+  }
+
+ private:
+  const std::string name_;
+  IMPLEMENT_REFCOUNTING(Details);
+};
+
 void CreateContext(const std::string& name, const std::string& mode,
                    const std::string& path) {
   Context& context = contexts[name];
@@ -508,6 +528,12 @@ void Perform(const std::string& line) {
     contexts[name].profile->DeleteSiteRecord(text("url"), new Deleted(name));
   } else if (verb == "records") {
     contexts[name].profile->ListSiteRecords(new Records(name));
+  } else if (verb == "details") {
+    contexts[name].profile->GetSiteRecordDetails(text("url"), new Details(name));
+  } else if (verb == "second-context") {
+    // Another context of the profile of |name|.
+    contexts[text("second")].profile = contexts[name].profile;
+    AlloyCreateEncryptedRequestContext(contexts[name].profile, nullptr, new Encrypted(text("second")));
   } else if (verb == "decay") {
     EmitResult("decay", name, contexts[name].profile->SetDecaySettings(
         command->GetInt("seconds"), ALLOY_DECAY_SINCE_LAST_VISIT));

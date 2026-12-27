@@ -60,6 +60,9 @@ class SitePrefStore final : public NativePrefSource {
   void InitializeAsync(Completion completion);
   void FlushAsync(Completion completion);
   void ListRecordsAsync(base::OnceCallback<void(FileStatus, std::vector<RecordInfo>)> completion);
+  // The record of `site` and the length of its files, or kNotFound.
+  void GetRecordSizeAsync(GURL site,
+      base::OnceCallback<void(FileStatus, std::string domain, uint64_t bytes)> completion);
   void SetFirstPartyEmbedsAsync(GURL outer, std::vector<GURL> embedded, Completion completion);
   void GetFirstPartyEmbedsAsync(GURL outer,
       base::OnceCallback<void(FileStatus, std::vector<std::string>)> completion);

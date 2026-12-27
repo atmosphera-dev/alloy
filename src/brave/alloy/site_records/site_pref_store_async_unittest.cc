@@ -260,6 +260,25 @@ TEST_F(SitePrefStoreAsyncTest, RecordListFollowsQueuedWritesAndExcludesProfileCo
   EXPECT_TRUE(replied);
 }
 
+TEST_F(SitePrefStoreAsyncTest, RecordSizeFollowsQueuedWritesAndCreatesNothing) {
+  Initialize();
+  std::vector<std::string> answers;
+  const auto ask = [&](const GURL& site) {
+    store_->GetRecordSizeAsync(site, base::BindLambdaForTesting(
+        [&](FileStatus status, std::string domain, uint64_t bytes) {
+          EXPECT_EQ(status == FileStatus::kOk, bytes > 0);
+          answers.push_back(status == FileStatus::kOk ? domain : status == FileStatus::kNotFound ? "none" : "failed");
+        }));
+  };
+  ask(a_);
+  store_->SetFirstPartyEmbedsAsync(a_, {b_}, base::DoNothing());
+  ask(a_); ask(b_); ask(GURL("about:blank"));
+  EXPECT_TRUE(answers.empty());
+  tasks_.RunUntilIdle();
+  EXPECT_EQ((std::vector<std::string>{"none", "alpha.test", "none", "failed"}), answers);
+  EXPECT_EQ(FileStatus::kOk, store_->last_status());
+}
+
 TEST_F(SitePrefStoreAsyncTest, RecordListNeverReturnsTheOldOrReplacementUnlockCatalogue) {
   Initialize(); ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {b_}));
   auto old = store_;

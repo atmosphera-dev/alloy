@@ -89,8 +89,8 @@ class CookieFiles final : public net::AlloyStoreFiles {
 
 }  // namespace
 
-std::string RecordDomainForCookie(const net::CanonicalCookie& cookie) {
-  if (!cookie.IsPersistent()) return {};
+// The site a cookie belongs to, or empty for embedded state.
+static std::string SiteOfCookie(const net::CanonicalCookie& cookie) {
   const auto domain = DomainForHost(cookie.DomainWithoutDot());
   if (const auto& partition = cookie.PartitionKey(); partition && !domain.empty()) {
     const GURL site = partition->site().GetURL();
@@ -98,6 +98,18 @@ std::string RecordDomainForCookie(const net::CanonicalCookie& cookie) {
         RecordDomainForPrincipal(site, url::Origin::Create(site)) != domain) return {};
   }
   return domain;
+}
+
+std::string RecordDomainForCookie(const net::CanonicalCookie& cookie) {
+  return cookie.IsPersistent() ? SiteOfCookie(cookie) : std::string();
+}
+
+CookieCounts CountCookies(const std::vector<net::CanonicalCookie>& cookies, std::string_view domain) {
+  CookieCounts counts;
+  for (const auto& cookie : cookies)
+    if (!domain.empty() && SiteOfCookie(cookie) == domain)
+      ++(cookie.IsPersistent() ? counts.stored : counts.session);
+  return counts;
 }
 
 // Lives on one sequence that may block. The databases work on a second one, as

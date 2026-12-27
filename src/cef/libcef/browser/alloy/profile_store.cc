@@ -7,6 +7,7 @@
 #include <memory>
 #include <atomic>
 #include <mutex>
+#include <optional>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -25,6 +26,7 @@
 #include "base/run_loop.h"
 #include "components/dbus/thread_linux/dbus_thread_linux.h"
 #include "base/files/file_util.h"
+#include "base/numerics/safe_conversions.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
 #include "base/barrier_closure.h"
@@ -46,10 +48,14 @@
 #include "chrome/browser/history/history_service_factory.h"
 #include "components/history/core/browser/history_service.h"
 #include "components/prefs/pref_service.h"
+#include "mojo/public/cpp/bindings/callback_helpers.h"
+#include "net/cookies/canonical_cookie.h"
+#include "services/network/public/mojom/cookie_manager.mojom.h"
 #include "content/public/browser/alloy_capture_view.h"
 #include "content/public/browser/alloy_site_retirement.h"
 #include "content/public/browser/alloy_network_retirement.h"
 #include "content/public/browser/browser_context.h"
+#include "content/public/browser/storage_partition.h"
 #include "content/browser/alloy_embedded_state.h"
 #include "cef/libcef/common/api_version_util.h"
 #include "third_party/icu/source/common/unicode/ustring.h"
@@ -777,6 +783,59 @@ class AlloySiteRecordImpl final : public AlloySiteRecord {
   IMPLEMENT_REFCOUNTING(AlloySiteRecordImpl);
 };
 
+class AlloySiteRecordDetailsImpl final : public AlloySiteRecordDetails {
+ public:
+  AlloySiteRecordDetailsImpl(std::string domain, uint64_t bytes, std::optional<sr::CookieCounts> cookies)
+      : domain_(std::move(domain)), bytes_(base::saturated_cast<int64_t>(bytes)), cookies_(cookies) {}
+  CefString GetDomain() override { return domain_; }
+  int64_t GetStoredSize() override { return bytes_; }
+  int GetStoredCookieCount() override { return cookies_ ? cookies_->stored : -1; }
+  int GetSessionCookieCount() override { return cookies_ ? cookies_->session : -1; }
+ private:
+  ~AlloySiteRecordDetailsImpl() override = default;
+  const std::string domain_;
+  const int64_t bytes_;
+  const std::optional<sr::CookieCounts> cookies_;
+  IMPLEMENT_REFCOUNTING(AlloySiteRecordDetailsImpl);
+};
+
+// Asks every context of this profile for its cookies. Empty if there is none, or if
+// one cannot answer.
+void CountSiteCookies(const sr::SitePrefStore* prefs, const std::string& domain,
+                      base::OnceCallback<void(std::optional<sr::CookieCounts>)> done) {
+  CEF_REQUIRE_UIT();
+  std::vector<content::BrowserContext*> native;
+  for (auto* context : CefBrowserContext::GetAll()) {
+    auto* browser_context = context->AsBrowserContext();
+    auto* input = browser_context ? sr::NativeProfileConfiguration::Get(*browser_context) : nullptr;
+    if (input && sr::GetSiteProfileSettings(*input).get() == prefs) native.push_back(browser_context);
+  }
+  struct Sum { sr::CookieCounts counts; bool known; };
+  auto sum = std::make_shared<Sum>(sr::CookieCounts(), !native.empty());
+  auto counted = base::BarrierClosure(native.size() + 1, base::BindOnce(
+      [](std::shared_ptr<Sum> sum, base::OnceCallback<void(std::optional<sr::CookieCounts>)> done) {
+        std::move(done).Run(sum->known ? std::optional(sum->counts) : std::nullopt);
+      }, sum, std::move(done)));
+  for (auto* context : native) {
+    context->GetDefaultStoragePartition()->GetCookieManagerForBrowserProcess()->GetAllCookies(
+        mojo::WrapCallbackWithDropHandler(base::BindOnce(
+            [](std::shared_ptr<Sum> sum, std::string domain, base::RepeatingClosure counted,
+               const std::vector<net::CanonicalCookie>& cookies) {
+              const auto found = sr::CountCookies(cookies, domain);
+              // Should a profile ever have several native contexts: each of them loads
+              // what the record keeps, and has its own session.
+              sum->counts.stored = std::max(sum->counts.stored, found.stored);
+              sum->counts.session += found.session;
+              counted.Run();
+            }, sum, domain, counted), base::BindOnce(
+            [](std::shared_ptr<Sum> sum, base::RepeatingClosure counted) {
+              sum->known = false;  // The network process ended.
+              counted.Run();
+            }, sum, counted)));
+  }
+  counted.Run();
+}
+
 class AlloyProfileImpl final : public AlloyProfile {
  public:
   explicit AlloyProfileImpl(std::unique_ptr<sr::EncryptedProfile> profile)
@@ -1065,6 +1124,42 @@ class AlloyProfileImpl final : public AlloyProfile {
             for (const auto& record : records) result.push_back(new AlloySiteRecordImpl(record));
           callback->OnComplete(SettingsResult(status), result);
         }, RetainForReply(), prefs, std::move(callback)));
+    return true;
+  }
+  bool GetSiteRecordDetails(const CefString& site,
+                            CefRefPtr<AlloySiteRecordDetailsCallback> callback) override {
+    if (!CONTEXT_STATE_VALID() || !CEF_CURRENTLY_ON_UIT() || !callback) return false;
+    const GURL url(site.ToString());
+    const auto domain = sr::RecordDomainForPrincipal(url, url::Origin::Create(url));
+    auto prefs = SettingsProjection();
+    if (!prefs || domain.empty()) {
+      CEF_POST_TASK(CEF_UIT, base::BindOnce([](base::OnceClosure release, bool invalid,
+          CefRefPtr<AlloySiteRecordDetailsCallback> callback) {
+        callback->OnComplete(invalid ? ALLOY_SETTINGS_INVALID : ALLOY_SETTINGS_CANCELLED, nullptr);
+        std::move(release).Run();
+      }, RetainForReply(), !!prefs, std::move(callback)));
+      return true;
+    }
+    // The record last: a deletion that began meanwhile then says so.
+    auto* store = prefs.get();
+    CountSiteCookies(store, domain, base::BindOnce(
+        [](base::OnceClosure release, scoped_refptr<sr::SitePrefStore> prefs, GURL url,
+           CefRefPtr<AlloySiteRecordDetailsCallback> callback, std::optional<sr::CookieCounts> cookies) {
+          auto* store = prefs.get();
+          store->GetRecordSizeAsync(std::move(url), base::BindOnce(
+              [](base::OnceClosure release, scoped_refptr<sr::SitePrefStore> prefs,
+                 CefRefPtr<AlloySiteRecordDetailsCallback> callback, std::optional<sr::CookieCounts> cookies,
+                 sr::FileStatus status, std::string domain, uint64_t bytes) {
+                base::ScopedClosureRunner keepalive(std::move(release));
+                const bool missing = status == sr::FileStatus::kNotFound;
+                if (missing) status = sr::FileStatus::kOk;
+                if (status == sr::FileStatus::kOk && prefs->ReadOnly()) status = sr::FileStatus::kCancelled;
+                CefRefPtr<AlloySiteRecordDetails> details;
+                if (status == sr::FileStatus::kOk && !missing)
+                  details = new AlloySiteRecordDetailsImpl(std::move(domain), bytes, cookies);
+                callback->OnComplete(SettingsResult(status), details);
+              }, std::move(release), prefs, std::move(callback), cookies));
+        }, RetainForReply(), prefs, url, std::move(callback)));
     return true;
   }
   /// Retire every site through the native barrier while retaining profile and callback ownership.

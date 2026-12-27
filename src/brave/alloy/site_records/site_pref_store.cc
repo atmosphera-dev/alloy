@@ -29,7 +29,8 @@ GURL HostUrl(std::string_view host) {
 
 std::optional<RecordValueStoreBinding> SitePrefStore::BindManagedOrigin(const url::Origin& origin) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (!Admitted() || Domain(origin.GetURL()).empty()) return std::nullopt;
+  const auto domain = Domain(origin.GetURL());
+  if (!Admitted() || domain.empty() || !SiteKeyActive(domain)) return std::nullopt;
   auto error = base::BindPostTask(base::SequencedTaskRunner::GetCurrentDefault(),
       base::BindRepeating([](base::WeakPtr<SitePrefStore> owner, FileStatus status) {
         if (owner) owner->Fail(status);
@@ -265,10 +266,15 @@ SitePrefStore::~SitePrefStore() {
 
 bool SitePrefStore::Admitted() const {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (!cache_ || invalidated_ || status_ != FileStatus::kOk || (admitted_ && !admitted_.Run()) ||
-      !profile_.Allows(StorePurpose::kProfileSettings, StorageAccess::kReadRecordFiles)) return false;
-  for (const auto& [owner, cap] : capabilities_) if (!cap.active()) return false;
-  return true;
+  return cache_ && !invalidated_ && status_ == FileStatus::kOk && (!admitted_ || admitted_.Run()) &&
+      profile_.Allows(StorePurpose::kProfileSettings, StorageAccess::kReadRecordFiles);
+}
+bool SitePrefStore::SiteKeyActive(std::string_view domain) const {
+  const auto own = capabilities_.find(std::string(domain));
+  return own == capabilities_.end() || own->second.active();
+}
+bool SitePrefStore::SiteAdmitted(std::string_view domain) const {
+  return Admitted() && SiteKeyActive(domain) && retiring_record_ != domain;
 }
 bool SitePrefStore::GetValue(std::string_view key, const base::Value** value) const {
   return initialized_ && Admitted() && cache_->values.GetValue(key, value);
@@ -360,7 +366,7 @@ void SitePrefStore::RemoveValuesByPrefixSilently(std::string_view prefix) {
 }
 
 bool SitePrefStore::RecordWorkingStateAdmitted(std::string_view domain) const {
-  return initialized_ && Admitted() && retiring_record_ != domain;
+  return initialized_ && SiteAdmitted(domain);
 }
 
 bool SitePrefStore::CanStartNativeConstruction() const {
@@ -881,6 +887,7 @@ FileStatus SitePrefStore::GetFirstPartyEmbeds(const GURL& outer, std::vector<std
   if (!domains) return FileStatus::kInvalid;
   if (!initialized_ || !Admitted()) return last_status() == FileStatus::kOk ? FileStatus::kDenied : last_status();
   const auto owner = Domain(outer); if (owner.empty()) return FileStatus::kInvalid;
+  if (!SiteKeyActive(owner)) return FileStatus::kDenied;
   std::vector<std::string> result;
   const base::Value* value = nullptr;
   if (cache_->values.GetValue(kEmbedList, &value)) {
@@ -898,9 +905,8 @@ FileStatus SitePrefStore::GetFirstPartyEmbeds(const GURL& outer, std::vector<std
   *domains = std::move(result); return FileStatus::kOk;
 }
 bool SitePrefStore::IsConsideredFirstParty(const GURL& outer, const GURL& embedded) const {
-  if (!Admitted()) return false;
   const auto owner = Domain(outer), child = Domain(embedded);
-  if (owner.empty() || child.empty()) return false;
+  if (owner.empty() || child.empty() || !SiteAdmitted(owner) || !SiteAdmitted(child)) return false;
   const base::Value* value = nullptr;
   if (!cache_->values.GetValue(kEmbedList, &value) || !value->is_dict()) return false;
   const auto* list = value->GetDict().FindList(owner);

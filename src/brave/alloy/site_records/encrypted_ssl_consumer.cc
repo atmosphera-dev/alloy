@@ -6,10 +6,12 @@
 #include "include/cef_api_hash.h"
 #include "include/cef_app.h"
 #include "include/cef_client.h"
+#include "include/cef_download_handler.h"
 #include "include/cef_load_handler.h"
 #include "include/cef_render_handler.h"
 #include "include/cef_request_handler.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -60,10 +62,10 @@ class LockReply final : public AlloyProfileLockCallback {
 };
 class Consumer final : public CefApp, public CefBrowserProcessHandler, public CefClient,
     public CefRenderHandler, public CefLifeSpanHandler, public CefDisplayHandler,
-    public CefRequestHandler, public CefLoadHandler {
+    public CefRequestHandler, public CefLoadHandler, public CefDownloadHandler {
  public:
-  Consumer(std::string path, std::string first, std::string second)
-      : first_(std::move(first)), second_(std::move(second)) {
+  Consumer(std::string path, std::string first, std::string second, std::string downloads)
+      : first_(std::move(first)), second_(std::move(second)), downloads_(std::move(downloads)) {
     Check(first_.starts_with("https://alpha.test:") && second_.starts_with("https://beta.test:"), "fixture origins");
     profile_ = AlloyCreateProfile(path, "SSL_TRANSPORT_FIXTURE_PASSWORD_43");
     Check(!!profile_, "encrypted profile create");
@@ -74,6 +76,18 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
+  CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
+  bool OnBeforeDownload(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem>, const CefString&,
+                        CefRefPtr<CefBeforeDownloadCallback> callback) override {
+    callback->Continue(downloads_+"/held", false);
+    return true;
+  }
+  void OnDownloadUpdated(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem> item,
+                         CefRefPtr<CefDownloadItemCallback>) override {
+    if (!item->IsComplete() && !item->IsCanceled() && !item->IsInterrupted()) return;
+    std::printf("SSL_EVENT {\"event\":\"download\",\"complete\":%s,\"reason\":%d}\n",
+        item->IsComplete() ? "true" : "false", static_cast<int>(item->GetInterruptReason()));
+  }
   void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override { rect = CefRect(0, 0, 1000, 700); }
   void OnPaint(CefRefPtr<CefBrowser>, PaintElementType, const RectList&, const void*, int, int) override {}
   void OnContextInitialized() override {
@@ -134,17 +148,21 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     last_control_ = sequence;
     const auto command = prefix+raw.substr(separator+1);
     if (command == "SSL_PROBE:audit") Audit();
+    if (command == "SSL_PROBE:held-page") CreateBrowser(second_+"/silent/page");
     if (command == "SSL_PROBE:arm") {
       Check(policy_ == Policy::kAccept && !deleted_, "certificate control order");
       policy_ = Policy::kHold; std::puts("SSL_EVENT {\"event\":\"armed\"}");
     }
-    if (command == "SSL_PROBE:delete") {
+    if (command == "SSL_PROBE:delete" || command == "SSL_PROBE:delete-held") {
       Check(policy_ == Policy::kHold && !deleting_, "delete order"); deleting_ = true;
       Check(profile_->DeleteSiteRecord(first_, new DeleteReply(
           [self = CefRefPtr<Consumer>(this)](auto result, bool pending) {
             Check(result == ALLOY_SETTINGS_OK && !pending, "key/native deletion completion");
             self->deleted_ = true; std::puts("SSL_EVENT {\"event\":\"deleted\"}");
           })), "record delete queued");
+      // The files sequence destroys the key meanwhile. What the page asks for right after
+      // this command then arrives here before the news of the ended key does.
+      if (command == "SSL_PROBE:delete-held") std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
     if (command == "SSL_PROBE:fresh") {
       Check(deleted_ && !fresh_, "fresh browser order"); fresh_ = true; CreateBrowser(first_+"/page/fresh");
@@ -196,7 +214,7 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
           std::printf("SSL_EVENT {\"event\":\"embed-list\",\"sequence\":%d,\"count\":%zu}\n", sequence, values.size());
         })), "native embed-list read queued");
   }
-  const std::string first_, second_;
+  const std::string first_, second_, downloads_;
   CefRefPtr<AlloyProfile> profile_;
   CefRefPtr<CefRequestContext> context_;
   std::vector<CefRefPtr<CefBrowser>> browsers_;
@@ -218,8 +236,9 @@ int main(int argc, char** argv) {
   const char* path = std::getenv("ALLOY_SSL_PATH");
   const char* first = std::getenv("ALLOY_SSL_FIRST");
   const char* second = std::getenv("ALLOY_SSL_SECOND");
-  Check(path && first && second, "fixture inputs");
-  CefRefPtr<Consumer> consumer = new Consumer(path, first, second);
+  const char* downloads = std::getenv("ALLOY_SSL_DOWNLOADS");
+  Check(path && first && second && downloads, "fixture inputs");
+  CefRefPtr<Consumer> consumer = new Consumer(path, first, second, downloads);
   CefSettings settings; settings.windowless_rendering_enabled = true;
   Check(CefInitialize(args, settings, consumer, nullptr), "CEF initialize");
   CefRunMessageLoop(); consumer->ReleaseRuntime(); CefDoMessageLoopWork(); CefShutdown(); consumer = nullptr;

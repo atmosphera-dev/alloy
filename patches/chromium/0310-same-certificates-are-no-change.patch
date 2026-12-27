@@ -1,0 +1,52 @@
+--- a/services/cert_verifier/cert_verifier_service.cc
++++ b/services/cert_verifier/cert_verifier_service.cc
+@@ -148,6 +148,12 @@
+ 
+ void CertVerifierServiceImpl::UpdateAdditionalCertificates(
+     mojom::AdditionalCertificatesPtr additional_certificates) {
++  if (!ReplaceAdditionalCertificates(additional_certificates)) {
++    if (update_complete_callback_) {
++      std::move(update_complete_callback_).Run();
++    }
++    return;
++  }
+   UpdateCertVerifierInstanceParams(additional_certificates, &instance_params_);
+   // TODO(hchao, mattm): figure out what to do if the CertVerifierServiceFactory
+   // is destroyed before the CertVerifierService (or if this is not possible in
+@@ -170,6 +176,17 @@
+   }
+ }
+ 
++bool CertVerifierServiceImpl::ReplaceAdditionalCertificates(
++    const mojom::AdditionalCertificatesPtr& additional_certificates) {
++  // Compares every field there is, also one that is added later.
++  if (additional_certificates_ &&
++      additional_certificates_.Equals(additional_certificates)) {
++    return false;
++  }
++  additional_certificates_ = additional_certificates.Clone();
++  return true;
++}
++
+ void CertVerifierServiceImpl::WaitUntilNextUpdateForTesting(
+     WaitUntilNextUpdateForTestingCallback callback) {
+   update_complete_callback_ = std::move(callback);
+--- a/services/cert_verifier/cert_verifier_service.h
++++ b/services/cert_verifier/cert_verifier_service.h
+@@ -114,7 +114,16 @@
+       const net::NetLogSource& net_log_source,
+       mojo::PendingRemote<mojom::CertVerifierRequest> cert_verifier_request);
+ 
++  // Returns whether they differ in anything from the last ones received. A
++  // profile sends its certificates to the verifiers of all its network contexts
++  // whenever one of them is new. Every change that a verifier reports closes the
++  // idle connections of its context, so the same certificates are no change.
++  bool ReplaceAdditionalCertificates(
++      const mojom::AdditionalCertificatesPtr& additional_certificates);
++
+   net::CertVerifyProc::InstanceParams instance_params_;
++  // As last received from UpdateAdditionalCertificates(), null before.
++  mojom::AdditionalCertificatesPtr additional_certificates_;
+   std::unique_ptr<net::CertVerifierWithUpdatableProc> verifier_;
+   mojo::Receiver<mojom::CertVerifierService> service_receiver_;
+   mojo::Receiver<mojom::CertVerifierServiceUpdater> updater_receiver_;

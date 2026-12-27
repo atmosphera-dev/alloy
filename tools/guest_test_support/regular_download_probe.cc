@@ -157,6 +157,7 @@ class Requests final : public CefRequestHandler,
                               URLRequestStatus status, int64_t received) override {
     auto fields = Event("request-complete", name_);
     fields->SetString("url", request->GetURL());
+    fields->SetString("request", std::to_string(request->GetIdentifier()));
     fields->SetInt("status", status);
     fields->SetInt("received", static_cast<int>(received));
     Emit(fields);

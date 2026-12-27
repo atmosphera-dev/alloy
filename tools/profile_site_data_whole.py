@@ -37,7 +37,30 @@ DAMAGED_FILES = 30
 # What a page can ask of a bucket that nothing else refers to.
 CALLS = {'bucket.estimate':'bucket.estimate()', 'bucket.persisted':'bucket.persisted()', 'bucket.expires':'bucket.expires()',
          'bucket.setExpires':'bucket.setExpires(Date.now()+86400000)', 'bucket.getDirectory':'bucket.getDirectory()',
-         'storageBuckets.open':'openBucket()', 'storageBuckets.keys':'navigator.storageBuckets.keys()'}
+         'storageBuckets.open':'openBucket()', 'storageBuckets.keys':'navigator.storageBuckets.keys()',
+         'indexedDB.open':"requested(bucket.indexedDB.open('sdmark_open',1))", 'indexedDB.databases':'bucket.indexedDB.databases()',
+         'indexedDB.deleteDatabase':"requested(bucket.indexedDB.deleteDatabase('sdmark_none'))",
+         'caches.open':"bucket.caches.open('sdmark')", 'caches.has':"bucket.caches.has('sdmark')", 'caches.keys':'bucket.caches.keys()',
+         'caches.match':"bucket.caches.match('/cacheable')", 'caches.delete':"bucket.caches.delete('sdmark')"}
+# What a page can keep of such a bucket, and a write through it.
+KEPT_PARTS = {'database':dict(make="openIn(bucket.indexedDB,'sdmark_kept',true)", use="writeTo(left,'kept','sdmark_kept')"),
+              'database of the page':dict(make="openIn(indexedDB,'sdmark_kept',true)", use="writeTo(left,'kept','sdmark_kept')"),
+              'cache':dict(make="bucket.caches.open('sdmark')", use="left.put('/kept',new Response('sdmark_kept'))"),
+              'directory':dict(make='bucket.getDirectory()', use="left.getFileHandle('sdmark_kept',{create:true})"),
+              'file stream':dict(make="bucket.getDirectory().then(d=>d.getFileHandle('sdmark_kept',{create:true})).then(f=>f.createWritable())",
+                                 use="left.write('sdmark_kept').then(()=>left.close())")}
+# Steps of one page, and which objects of a connection exist after each. An open connection needs its
+# factory; nothing may outlive the last use of it or its document.
+OPEN = ("openBucket().then(async bucket=>{const db=await openIn(bucket.indexedDB,'sdmark_watched',true);window.left=db;"
+        "watch({bucket,factory:bucket.indexedDB,database:db})})")
+LIFETIMES = {'the page keeps the open connection':(OPEN, ['database', 'factory']),
+             'the page has closed it':('left.close()', ['database']),
+             'the page has let go of it':('left=null', []),
+             'the page lets go of an open one':(OPEN+'.then(()=>{left=null})', []),
+             'its document has ended':('endFrame({calls})', [])}
+# A connection that is still open in the browser would block this.
+DELETE_WATCHED = ("openBucket().then(bucket=>Promise.all(['sdmark_watched','sdmark_frame'].map(name=>"
+                  "answered(requested(bucket.indexedDB.deleteDatabase(name))))))")
 DROP_ROUNDS = 5
 # Runs with pages that navigate without a pause, how often each page does, and after how many
 # documents the profile is damaged.
@@ -51,16 +74,22 @@ WRITERS = r'''
 const WHERE=typeof document==='undefined'?(typeof clients==='undefined'?'worker':'serviceworker'):'page';
 const writerKey=writer=>('sdmark_w_'+writer+'_'+location.protocol.slice(0,-1)).replaceAll('-','_');
 const connections=new Map();
+// The step each writer of this context is in, by its key. Shown when one stands still.
+const steps=new Map();
+const at=(key,step)=>steps.set(key,step);
 function openIn(factory,key,create){return new Promise((resolve,reject)=>{const request=factory.open(key,1);
   request.onupgradeneeded=()=>{if(create)request.result.createObjectStore('sdmark_writes',{keyPath:'id'});else request.transaction.abort()};
   request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error)})}
 // The page keeps its connection, so a store is open when the profile ends. Others open it each time.
 async function putIn(factory,key,value,keep){
+  at(key,'open the database');
   const db=connections.get(key)??await openIn(factory,key,true);if(keep)connections.set(key,db);
-  await new Promise((resolve,reject)=>{const tx=db.transaction('sdmark_writes','readwrite');
-    tx.objectStore('sdmark_writes').put({id:1,text:value,blob:new Blob([value.repeat(100)])});
-    tx.oncomplete=resolve;tx.onerror=tx.onabort=()=>reject(tx.error??Error('aborted'))});
+  await writeTo(db,key,value);
   if(!keep)db.close()}
+function writeTo(db,key,value){at(key,'transaction');
+  return new Promise((resolve,reject)=>{const tx=db.transaction('sdmark_writes','readwrite');
+    const put=tx.objectStore('sdmark_writes').put({id:1,text:value,blob:new Blob([value.repeat(100)])});
+    put.onsuccess=()=>at(key,'commit');tx.oncomplete=resolve;tx.onerror=tx.onabort=()=>reject(tx.error??Error('aborted'))})}
 async function getIn(factory,key){
   if(!(await factory.databases()).some(db=>db.name===key))return null;
   const db=await openIn(factory,key,false);
@@ -76,32 +105,46 @@ const STORES={
     read:async key=>cookieIn((await(await fetch('/echo',{cache:'no-store'})).json()).join('; '),key)},
   local:{write:(key,value)=>localStorage.setItem(key,value),read:key=>localStorage.getItem(key)},
   idb:{write:(key,value,keep)=>putIn(indexedDB,key,value,keep),read:key=>getIn(indexedDB,key)},
-  bucket:{write:async(key,value,keep)=>putIn((await navigator.storageBuckets.open(key)).indexedDB,key,value,keep),
+  bucket:{write:async(key,value,keep)=>{at(key,'open the bucket');
+    return putIn((await navigator.storageBuckets.open(key)).indexedDB,key,value,keep)},
     read:async key=>(await navigator.storageBuckets.keys()).includes(key)?
       getIn((await navigator.storageBuckets.open(key)).indexedDB,key):null}};
 const storeOf=writer=>STORES[writer.split('-')[1]];
 async function writeOn(writer,tag){
-  for(let n=1;;n++){let error='';
+  for(let n=1;;n++){let error='';at(writerKey(writer),'write');
     try{await storeOf(writer).write(writerKey(writer),'sdmark_'+tag+'_'+n,writer.startsWith('page'))}
     catch(e){error=e.name+' '+e.message}
-    await tell({writer,tag,n,error});if(error)return}}
+    at(writerKey(writer),'tell the server');await tell({writer,tag,n,error});if(error)return}}
 // A request that fails is told as well, and tried again: nobody else's deletion may cost this site one.
 async function tell(news){for(const lost=[];;){
   try{await(await fetch('/ack',{method:'POST',body:JSON.stringify({...news,lost})})).text();return}
   catch(error){lost.push(error.message);if(lost.length>100)throw error;await new Promise(r=>setTimeout(r,20))}}}
 const startOwn=(writers,tag)=>Promise.all(writers.map(writer=>writeOn(writer,tag).catch(()=>{})));
-self.addEventListener('message',event=>{if(!event.data?.writers)return;
+self.addEventListener('message',event=>{
+  if(event.data?.steps)event.ports[0].postMessage(Object.fromEntries(steps));
+  if(!event.data?.writers)return;
   const done=startOwn(event.data.writers,event.data.tag);event.waitUntil?.(done)});
+// The steps of all writers that this page started. A context that does not answer says so.
+const helpers=new Map();
+async function writerSteps(writers){
+  const askSteps=target=>new Promise(resolve=>{const channel=new MessageChannel();
+    channel.port1.onmessage=event=>resolve(event.data);setTimeout(()=>resolve(null),5000);
+    target.postMessage({steps:true},[channel.port2])});
+  const known={};for(const [where,target] of helpers)known[where]=await askSteps(target);
+  known.page=known.tab=Object.fromEntries(steps);
+  return Object.fromEntries(writers.map(writer=>{const mine=known[writer.split('-')[0]];
+    return[writer,mine?mine[writerKey(writer)]??'not started':'its context does not answer']}))}
 // Every writer of this page, and those of its worker and service worker.
 async function startWriters(writers,tag){
   const of=where=>writers.filter(writer=>writer.startsWith(where+'-'));
-  if(of('worker').length)new Worker('/writers.js').postMessage({writers:of('worker'),tag});
+  if(of('worker').length){const worker=new Worker('/writers.js');helpers.set('worker',worker);
+    worker.postMessage({writers:of('worker'),tag})}
   if(of('serviceworker').length){
     const registration=await navigator.serviceWorker.register('/writers.js',{scope:'/writers/'});
     const worker=registration.active??registration.waiting??registration.installing;
     if(worker.state!=='activated')await new Promise(resolve=>worker.addEventListener('statechange',
       ()=>worker.state==='activated'&&resolve()));
-    worker.postMessage({writers:of('serviceworker'),tag})}
+    helpers.set('serviceworker',worker);worker.postMessage({writers:of('serviceworker'),tag})}
   startOwn([...of('page'),...of('tab')],tag);return true}
 async function writeOnce(writers,value){for(const writer of writers)await storeOf(writer).write(writerKey(writer),value);return true}
 async function readWriters(writers){const found={};
@@ -129,7 +172,21 @@ async function reportDamaged(){
 // How a promise ended. The limit only ends a run that hangs.
 const answered=promise=>Promise.race([promise.then(()=>'answer',error=>'error '+error?.name),
   new Promise(resolve=>setTimeout(()=>resolve('no answer'),20000))]);
+const requested=request=>new Promise((resolve,reject)=>{request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error)});
+// Which of the watched objects still exist. Ask after a garbage collection.
+const watched=new Map();
+const watch=objects=>{for(const [name,object] of Object.entries(objects))watched.set(name,new WeakRef(object))};
+const existing=()=>[...watched].filter(([,object])=>object.deref()).map(([name])=>name).sort();
 const openBucket=()=>navigator.storageBuckets.open('sdmark_dropped');
+// A document that ends while it has a connection, a transaction and all these calls under way.
+async function endFrame(calls){const frame=document.createElement('iframe');frame.src='/';
+  await new Promise(resolve=>{frame.onload=resolve;document.body.append(frame)});
+  const inside=code=>frame.contentWindow.eval(code);
+  await inside("openBucket().then(async bucket=>{window.bucket=bucket;window.db=await openIn(bucket.indexedDB,'sdmark_frame',true)})");
+  watch({document:frame.contentDocument,bucket:inside('bucket'),factory:inside('bucket.indexedDB'),database:inside('db')});
+  inside("void writeTo(db,'frame','sdmark_frame').catch(()=>{})");
+  for(const call of calls)inside(`void Promise.resolve(${call}).catch(()=>{})`);
+  frame.remove();return true}
 // Runs an expression in a frame of another site inside this page.
 function inFrame(url,expression){return new Promise((resolve,reject)=>{const frame=document.createElement('iframe');
   frame.src=url+'frame-tools';
@@ -150,22 +207,35 @@ STEPS = r'''
   tabs:async()=>{await command('second-tabs');await open('?second-tab')},
   start:async(tag,label,{where,writers})=>{await Promise.all(Object.entries(writers).map(([url,mine])=>
     value(page(url,where??suffix),`startWriters(${JSON.stringify(mine)},${JSON.stringify(tag)})`)))},
+  // Which step each of these writers is in, by its key in /acks.
+  stuckAt:waiting=>Promise.all(waiting.map(async key=>{const [host,writer]=key.split('|');
+    const url=urls.find(url=>new URL(url).host===host),c=page(url,writer.startsWith('tab-')?'?second-tab':suffix)??page(url);
+    return key+' at: '+await value(c,`writerSteps(${JSON.stringify([writer])})`).then(steps=>steps[writer],String)})),
   // Every named writer finishes `more` further writes. The limit only ends a run that hangs.
   progress:async(more,label,{server,writers})=>{
     const acks=async()=>(await fetch(server+'acks')).json(),before=await acks();
     for(let n=0;n<3000;n++){const now=await acks(),failed=writers.filter(key=>now[key]?.error);
       if(failed.length)throw Error('a writer failed: '+failed.map(key=>key+' '+now[key].error).join('; '));
       const waiting=writers.filter(key=>(now[key]?.n??0)<(before[key]?.n??0)+more);if(!waiting.length)return;
-      if(n===2999)throw Error('writers stand still: '+waiting.join(' '));await sleep(100)}},
+      if(n===2999)throw Error('writers stand still: '+(await EXTRA_STEPS.stuckAt(waiting)).join('; '));await sleep(100)}},
   records:async()=>{const before=(await events()).filter(e=>e.event==='records').length;await command('list-records');
     return until(async()=>{const found=(await events()).filter(e=>e.event==='records');
       return found.length>before?found.at(-1).records.map(r=>r.domain).sort():null},'record list')},
-  // A bucket that a page has let go of. Each of `calls` still waits when the garbage collection comes.
-  dropped:async(url,label,{calls,rounds})=>{const c=page(url),found={};
+  // A bucket that a page has let go of. Each of `calls` still waits when the garbage collection comes;
+  // each of `uses` begins after it, with the one thing that `make` left.
+  dropped:async(url,label,{calls,uses,rounds})=>{const c=page(url),found={};
     const note=(name,answer)=>(found[name]??=[]).push(answer),collect=()=>c.send('HeapProfiler.collectGarbage');
     for(let n=0;n<rounds;n++){
       for(const [name,call] of Object.entries(calls)){await value(c,'openBucket().then(bucket=>{window.bucket=bucket;return true})');
-        const answer=value(c,`(()=>{const answer=answered(${call});bucket=null;return answer})()`);await collect();note(name,await answer)}}
+        const answer=value(c,`(()=>{const answer=answered(${call});bucket=null;return answer})()`);await collect();note(name,await answer)}
+      for(const [name,{make,use}] of Object.entries(uses)){await value(c,`openBucket().then(async bucket=>{window.left=await ${make};return true})`);
+        await collect();note(name,await value(c,`answered(${use})`));await value(c,'left=null;true')}}
+    return found},
+  // What exists after each of these steps of a page, each followed by a garbage collection.
+  existing:async(url,label,{steps})=>{const c=page(url),found={};
+    for(const [name,step] of Object.entries(steps)){await value(c,`Promise.resolve(${step}).then(()=>true)`);
+      for(let n=0;n<3;n++){await c.send('HeapProfiler.collectGarbage');await sleep(100)}
+      found[name]=await value(c,'existing()')}
     return found},
   sleep:milliseconds=>sleep(milliseconds),
   now:async()=>Date.now(),
@@ -650,13 +720,20 @@ class Whole:
                                     site_data.last(same(self.urls, 'any')), got['last'], ('local',))
 
     def dropped(self):
-        """A page that lets go of a bucket gets every answer it waits for."""
-        page = self.urls[-1]
+        """A page that lets go of a bucket gets every answer it waits for, and what it keeps goes on working."""
+        page, calls = self.urls[-1], json.dumps(list(CALLS.values()))
+        steps = {name:step.replace('{calls}', calls) for name, (step, _) in LIFETIMES.items()}
         got = self.phase('dropped', 'data-create', self.profile('dropped'), self.steps(['open', ''],
-            ['dropped', page, 'answers', dict(calls=CALLS, rounds=DROP_ROUNDS)], ['command', 'finish', 'locked']))
+            ['dropped', page, 'answers', dict(calls=CALLS, uses=KEPT_PARTS, rounds=DROP_ROUNDS)],
+            ['existing', page, 'existing', dict(steps=steps)],
+            ['each', '', 'deleted', dict(only=[page], expression=DELETE_WATCHED)], ['command', 'finish', 'locked']))
         for name, answers in got['answers'].items():
-            self.results += [dict(row=11, case='a dropped bucket: its call is answered', url=page, kind=name, ok=answer == 'answer',
+            case = 'its call is answered' if name in CALLS else 'what the page kept of it works'
+            self.results += [dict(row=11, case='a dropped bucket: '+case, url=page, kind=name, ok=answer == 'answer',
                                   expected='answer', found=answer) for answer in answers]
+        for name, (_, left) in LIFETIMES.items():
+            self.boolean(11, 'what exists: '+name, 'objects', got['existing'][name] == left, got['existing'][name])
+        self.boolean(11, 'no connection is left in the browser', 'idb', got['deleted'][page] == ['answer', 'answer'], got['deleted'][page])
         gone = self.event('dropped', 'renderer-gone')
         self.boolean(11, 'a dropped bucket: no page crashes', 'renderer', not gone, gone)
 

@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
+import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,7 +25,31 @@ def failed(results):
     return [result['kind'] for result in results if not result['ok']]
 
 
+# A page whose stores answer up to the step that is asked for, and no further.
+STALLED = r'''
+const stop=process.argv[1],heard=[],never=()=>new Promise(()=>{});
+globalThis.location={protocol:'https:'};globalThis.self={addEventListener:(type,listener)=>heard.push(listener)};
+const answer=(step,target,name)=>{if(stop!==step)setTimeout(()=>target[name]?.());return target};
+const db={transaction:()=>{const tx={objectStore:()=>({put:()=>{const put=answer('transaction',{},'onsuccess');if(stop!=='transaction')answer('commit',tx,'oncomplete');return put}})};return tx},close(){}};
+const bucket={indexedDB:{open:()=>answer('open the database',{result:db},'onsuccess')}};
+Object.defineProperty(globalThis,'navigator',{value:{storageBuckets:{open:()=>stop==='open the bucket'?never():Promise.resolve(bucket)}}});
+globalThis.fetch=()=>stop==='tell the server'?never():Promise.resolve({text:()=>''});
+globalThis.document={};
+'''
+SHOW = r'''
+helpers.set('worker',{postMessage:(message,[port])=>port.postMessage({[writerKey('worker-idb')]:'commit'})});
+void writeOn('page-bucket','tag');
+setTimeout(async()=>{console.log(JSON.stringify(await writerSteps(['page-bucket','page-idb','worker-idb'])));process.exit()},200);
+'''
+
+
 class WholeSiteDataTest(unittest.TestCase):
+    def test_a_writer_that_stands_still_names_its_step(self):
+        for step in ('open the bucket', 'open the database', 'transaction', 'commit', 'tell the server'):
+            shown = subprocess.run(['node', '-e', STALLED+whole.WRITERS+SHOW, step], capture_output=True, text=True, timeout=60)
+            self.assertEqual({'page-bucket':step, 'page-idb':'not started', 'worker-idb':'commit'},
+                             json.loads(shown.stdout or 'null'), shown.stderr)
+
     def test_writers_follow_the_context_and_its_security(self):
         self.assertNotIn('worker-local', whole.writers(HTTPS))
         self.assertIn('serviceworker-idb', whole.writers(HTTPS))

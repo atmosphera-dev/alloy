@@ -49,6 +49,12 @@ site's considered-first-party list belongs to its record; generated references
 to a deleted embedded site are removed too. A later record for the same domain
 has a fresh key/generation even if its opaque directory name is the same.
 
+Other sites go on during a deletion: their pages, their open requests and connections,
+page loads that begin meanwhile, and settings that they read or change. The deleted
+site is refused from the moment on which its key has ended. A setting that holds
+several sites in one value can still show it to native code until the deletion reaches
+the browser UI thread, but is never saved with it again.
+
 ## Delete all
 
 `DeleteAllSiteRecords(callback)` fences profile record creation and writes,

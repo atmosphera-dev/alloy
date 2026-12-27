@@ -133,6 +133,7 @@ void CertificateDecisions::Ask(const Asker& asker,
     }
     std::move(reply).Run(*settled);
     if (report) {
+      TakeOutRefused();
       Tell(asker, error);
     }
     return;
@@ -175,7 +176,11 @@ bool CertificateDecisions::Accept(uint64_t id) {
       ErrorBits(pending.error.status);
   std::vector<Answered> answered;
   for (auto& waiter : pending.waiters) {
-    answered.push_back({std::move(waiter.reply), true});
+    // The answer that a new request would get, so that no rule is passed by
+    // having waited.
+    const bool accepted =
+        Settled(waiter.asker, pending.error, waiter.errors) == true;
+    answered.push_back({std::move(waiter.reply), accepted});
   }
   Advance();
   Run(std::move(answered));
@@ -199,7 +204,7 @@ bool CertificateDecisions::Refuse(uint64_t id, bool rest_of_document) {
     }
     answered.push_back({std::move(waiter.reply), false});
   }
-  Advance();
+  TakeOutRefused();
   Run(std::move(answered));
   return true;
 }
@@ -282,11 +287,22 @@ void CertificateDecisions::Close() {
 void CertificateDecisions::Drop(base::FunctionRef<bool(const Asker&)> gone) {
   std::erase_if(held_reports_,
                 [&](const Report& report) { return gone(report.asker); });
+  TakeOut([&](const Asker& asker, const Key&) { return gone(asker); });
+}
+
+void CertificateDecisions::TakeOutRefused() {
+  TakeOut([&](const Asker& asker, const Key& key) {
+    return Refused(asker, key);
+  });
+}
+
+void CertificateDecisions::TakeOut(
+    base::FunctionRef<bool(const Asker&, const Key&)> ended) {
   std::vector<Answered> answered;
   std::vector<uint64_t> withdrawn;
   for (auto& pending : pending_) {
     std::erase_if(pending.waiters, [&](Waiter& waiter) {
-      if (!gone(waiter.asker)) {
+      if (!ended(waiter.asker, pending.error.key)) {
         return false;
       }
       answered.push_back({std::move(waiter.reply), false});
@@ -310,10 +326,7 @@ void CertificateDecisions::Drop(base::FunctionRef<bool(const Asker&)> gone) {
 
 bool CertificateDecisions::Busy(uint64_t view) const {
   return std::ranges::any_of(pending_, [&](const Pending& pending) {
-    return pending.id &&
-           std::ranges::any_of(pending.waiters, [&](const Waiter& waiter) {
-             return waiter.asker.view == view;
-           });
+    return pending.id && pending.asker.view == view;
   });
 }
 

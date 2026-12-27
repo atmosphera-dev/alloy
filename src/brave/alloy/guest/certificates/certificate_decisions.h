@@ -111,6 +111,8 @@ class CertificateDecisions {
 
   // Answers an open question. False for any other ID.
   bool Accept(uint64_t id);
+  // Counts for every request it covers, also for those that wait for another
+  // question. An accept can't bring them back.
   bool Refuse(uint64_t id, bool rest_of_document);
 
   // The site showed a valid certificate: what was accepted for it is over.
@@ -159,8 +161,15 @@ class CertificateDecisions {
   bool Refused(const Asker& asker, const Key& key) const;
   // Tells the app about a request that was refused without a question.
   void Tell(const Asker& asker, const Error& error);
-  // Refuses the waiters that |gone| selects and withdraws empty questions.
+  // Ends everything of the askers that |gone| selects.
   void Drop(base::FunctionRef<bool(const Asker&)> gone);
+  // A refusal also counts for requests that wait already, in every question,
+  // whoever the app was told about.
+  void TakeOutRefused();
+  // Refuses the waiters that |ended| selects and withdraws empty questions.
+  void TakeOut(base::FunctionRef<bool(const Asker&, const Key&)> ended);
+  // Whether the app has an open question that names |view|. Waiting for the
+  // answer to another view's question does not count.
   bool Busy(uint64_t view) const;
   // Asks the app wherever a view has no open question, main frames first.
   void Advance();

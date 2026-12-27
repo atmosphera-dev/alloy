@@ -21,22 +21,27 @@ Check `IsAvailable("certificates")` in PREPARED, or query
    stays usable; a resource stays pending in its page. [DevTools](guest-devtools.md)
    commands wait as long as a navigation does.
 3. `OnCertificateRequestWithdrawn` says that nobody waits any more: the view
-   navigated, stopped or closed, the page's renderer ended, or the session
-   ended. Close the prompt.
+   navigated, stopped or closed, the page's renderer ended, another refusal
+   covered it, or the session ended. Close the prompt.
 
 An answer counts once. `Accept()` returns false after an answer or a withdrawal.
 Dropping the last reference to an unanswered request refuses it. Setting NULL or
-another handler refuses the open questions without a further callback; what was
-accepted stays accepted.
+another handler refuses the open questions without a further callback, but keeps
+what was accepted. There is no call that takes an accept back: close the session to
+end it. (Stateless with `cut`, it ends with its document.)
+
+A refusal counts at once for every request it covers, also for one that waits for a
+question about another view. A later `Accept()` does not bring it back.
 
 Callbacks run on the session's client sequence. The methods of a request are
 thread-safe.
 
-A view has one open question at a time, its own navigation first. Its other
-questions wait in the guest, so a page that invents hosts holds up only itself;
-`Refuse(true)` ends it for that document. Requests with the same certificate,
-host, port and address share one question, also across views. A popup's questions
-wait until the app has attached the popup.
+The app has at most one open question that names a view, the view's own navigation
+first. Its other questions wait in the guest, so a page that invents hosts holds up
+only itself; `Refuse(true)` ends it for that document. Requests with the same
+certificate, host, port and address share one question, also across views; it names
+the view that asked first. A popup's questions wait until the app has attached the
+popup.
 
 ## What the app can check
 
@@ -46,13 +51,14 @@ wait until the app has attached the popup.
 | 2 | `GetAddress` | The address of the connection that showed this certificate, taken from its TLS socket. **Empty if it is not known, as behind a proxy. Never treat that as a match** |
 | 3 | `GetFingerprint`, `GetCertificate` | What the server sent. Compare the fingerprint with a stored one to notice an attacker who was in the network before the first visit |
 | 4 | `GetError`, `GetCertStatus` | There can be more than one error, for example unknown issuer and expired |
-| 5 | `IsMainFrame`, `GetTopLevelOrigin` | Whether the view itself goes there, or a page of another origin loads something from it |
+| 5 | `IsMainFrame`, `GetTopLevelOrigin` | Whether the view itself goes there, or a page of another origin loads something from it. A page can also navigate its view, by a link or a redirect, so `IsMainFrame` alone does not mean that the app or the user chose the site |
 | 6 | `GetViewId`, `GetDocumentId` | Who asked first. A document that is still loading has its ID already |
 
 Everything in a request is hostile input: it comes from the guest and from a
 server. Do not use a guest's answer for decisions elsewhere.
 
-Name and address together keep a public name that was pointed to the home network,
+Compare scheme, host, port and address with what the user chose, not only one of
+them. Name and address together keep a public name that was pointed to the home network,
 or a home name that was pointed outside, from matching. Once a certificate is
 accepted, every page in the session can reach that site, still subject to
 Shields, the [Network Guard](guard-api.md) and Chromium's local network checks.

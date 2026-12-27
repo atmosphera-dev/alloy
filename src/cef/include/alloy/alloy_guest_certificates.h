@@ -35,8 +35,9 @@ class AlloyGuestCertificateRequest : public virtual CefBaseRefCounted {
   /*--cef()--*/
   virtual uint64_t GetDocumentId() = 0;
   ///
-  /// True for a navigation of the view itself. False for a frame, resource,
-  /// worker or WebSocket of its page.
+  /// True for a navigation of the view itself, also one that its page or a
+  /// redirect started. False for a frame, resource, worker or WebSocket of its
+  /// page.
   ///
   /*--cef()--*/
   virtual bool IsMainFrame() = 0;
@@ -114,8 +115,9 @@ class AlloyGuestCertificateRequest : public virtual CefBaseRefCounted {
   virtual bool Accept() = 0;
   ///
   /// Refuse this certificate until the document is replaced. If
-  /// |rest_of_document| is true, also refuse every later question of this
-  /// document. No effect after an answer or a withdrawal.
+  /// |rest_of_document| is true, also refuse everything else this document
+  /// waits for or asks later. A refused request stays refused, whatever the
+  /// answer to another question is. No effect after an answer or a withdrawal.
   ///
   /*--cef()--*/
   virtual void Refuse(bool rest_of_document) = 0;
@@ -130,8 +132,8 @@ class AlloyGuestCertificateHandler : public virtual CefBaseRefCounted {
  public:
   ///
   /// The guest does not trust a certificate. Answer now, or keep |request| and
-  /// answer later: Alloy sets no time limit, and the page waits. A view has one
-  /// open question at a time.
+  /// answer later: Alloy sets no time limit, and the page waits. At most one
+  /// open question names the same view.
   ///
   /*--cef()--*/
   virtual void OnCertificateRequest(
@@ -139,7 +141,8 @@ class AlloyGuestCertificateHandler : public virtual CefBaseRefCounted {
       CefRefPtr<AlloyGuestCertificateRequest> request) = 0;
   ///
   /// Nobody waits for an answer to |request_id| any more, because the view
-  /// navigated, stopped or closed, or the session ended. Close the prompt.
+  /// navigated, stopped or closed, another refusal covered it, or the session
+  /// ended. Close the prompt.
   ///
   /*--cef()--*/
   virtual void OnCertificateRequestWithdrawn(

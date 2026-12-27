@@ -304,6 +304,31 @@ def flow(app):
     return dict(hosts=len(crowd))
 
 
+def two_views(app):
+    """What one page refuses does not come back through another view's question."""
+    shared, own = app.servers.https(), app.servers.https()
+    first, _ = app.page()
+    second, _ = app.page()
+    after, asking = app.start(app.guest.attach(first), f"load('{url_of(shared, '/data')}')")
+    asked = app.question(after, view=first)
+    channel = app.guest.attach(second)
+    _, waiting = app.start(channel, f"load('{url_of(shared, '/data')}')")
+    wait_until(lambda: len(shared.connections) >= 2, 'the second view waits too')
+    app.settle()
+    assert len(app.questions(after)) == 1
+    # Waiting for the other view's answer does not hold back its own question.
+    _, refused = app.start(channel, f"load('{url_of(own, '/data')}')")
+    other = app.question(after, view=second)
+    assert other['port'] == own.server_port and app.tell(other['id'], 'refuse-document')
+    assert waiting() == 'blocked' and refused() == 'blocked'
+    assert app.tell(asked['id'], 'accept') and asking() == 'loaded'
+    assert shared.requests == ['/data'] and not own.requests
+    assert channel.evaluate(f"load('{url_of(shared, '/data')}')", awaitPromise=True) == 'blocked'
+    app.settle()
+    assert len(app.questions(after)) == 2 and shared.requests == ['/data']
+    return dict(first=asked['id'], second=other['id'])
+
+
 def refusals(app):
     """Every way of not accepting is a refusal."""
     server = app.servers.https()
@@ -438,7 +463,7 @@ def popups(app):
     return results
 
 
-CASES = (main_frame, remembered, resources, workers, flow, refusals, fatal, withdrawals, popups)
+CASES = (main_frame, remembered, resources, workers, flow, two_views, refusals, fatal, withdrawals, popups)
 
 
 def session_end(client, servers, how):

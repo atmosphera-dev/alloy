@@ -150,6 +150,8 @@ PROBES = (
     Probe('profile-store', (5,), 'profile_store_probe.py', ('--out', '{out}'), ('PASS profile-core-api',)),
     Probe('regular-downloads', (5,), 'regular_download_probe.py',
           ('--out', '{out}', '--evidence', '{case}'), ('REGULAR_DOWNLOADS_PASS',)),
+    Probe('request-loss', (5,), 'request_loss_probe.py',
+          ('--out', '{out}', '--evidence', '{case}'), ('REQUEST_LOSS_PASS',)),
     Probe('regular-devtools', (5,), 'regular_devtools_probe.py',
           ('--out', '{out}', '--evidence', '{case}'), ('REGULAR_DEVTOOLS_PASS',)),
     Probe('store-inventory', (5,), 'store_inventory_probe.py', ('--out', '{out}'), ('PASS store-inventory',)),

@@ -483,6 +483,17 @@ python3 repo/tools/regular_download_probe.py --out src/out/Release_Alloy \
     --evidence evidence/regular-downloads
 ```
 
+`request_loss_probe.py` ends the network process under a request of a regular view:
+before the answer, halfway through it, while the app holds the request, while CEF
+asks for its cookies, and with a response filter or an answer of the app at work.
+The page and the app must hear once how the request ended, and the next page must
+load. It uses the app of the download probe, in the same four contexts.
+
+```sh
+python3 repo/tools/request_loss_probe.py --out src/out/Release_Alloy \
+    --evidence evidence/request-loss
+```
+
 `regular_devtools_probe.py` checks in-process DevTools in regular off-screen
 views: stateless, memory and encrypted contexts, one app process per case, no
 debugging port. Its app sends with `SendDevToolsMessage`, and the cases read

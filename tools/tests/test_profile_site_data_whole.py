@@ -39,7 +39,10 @@ globalThis.document={};
 SHOW = r'''
 helpers.set('worker',{postMessage:(message,[port])=>port.postMessage({[writerKey('worker-idb')]:'commit'})});
 void writeOn('page-bucket','tag');
-setTimeout(async()=>{console.log(JSON.stringify(await writerSteps(['page-bucket','page-idb','worker-idb'])));process.exit()},200);
+// The writer goes no further than its step, so whoever waits for that never takes an earlier one.
+(async()=>{for(;;){const steps=await writerSteps(['page-bucket','page-idb','worker-idb']);
+  if(steps['page-bucket']===stop){console.log(JSON.stringify(steps));process.exit()}
+  await new Promise(resolve=>setTimeout(resolve,10))}})();
 '''
 
 

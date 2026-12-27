@@ -1777,6 +1777,11 @@
       "patch": "chromium/0313-late-wheel-end-of-a-replaced-view.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0322-guest-dialogs.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

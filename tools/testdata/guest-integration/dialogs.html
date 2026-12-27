@@ -1,0 +1,31 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>dialogs-loading</title>
+<style>button { display:block; margin:8px; width:200px; height:30px; } iframe { width:300px; height:80px; }</style>
+<button id="alert">alert</button><button id="confirm">confirm</button><button id="prompt">prompt</button>
+<button id="long">long</button><button id="huge">huge</button><button id="many">many</button><button id="guard">guard</button><button id="again">again</button><button id="frame">frame</button>
+<iframe id="peer"></iframe>
+<script>
+const state = {};
+function report(kind, extra = {}) {
+  const rectangles = {};
+  for (const node of document.querySelectorAll('[id]')) {
+    const box = node.getBoundingClientRect();
+    rectangles[node.id] = {x: box.x, y: box.y, width: box.width, height: box.height};
+  }
+  document.title = JSON.stringify({kind, rectangles, receipt: state.receipt = (state.receipt || 0) + 1, ...extra});
+}
+const on = (id, run) => document.getElementById(id).onclick = run;
+const answer = value => report('answer', {answer: value === undefined ? 'nothing' : value});
+on('alert', () => answer(alert('Saved')));
+on('confirm', () => answer(confirm('Delete this?')));
+on('prompt', () => answer(prompt('New name', 'old name')));
+on('long', () => answer((prompt('\u202e<b>\n"&' + 'x'.repeat(1 << 20), '\u4e2d'.repeat(20000)) || '').length));
+on('huge', () => answer(prompt('Too much', '\u4e2d'.repeat(1 << 20))));
+on('many', () => { let yes = 0; for (let i = 0; i < 20; ++i) yes += confirm('Number ' + i); report('answer', {answer: yes}); });
+on('guard', () => { onbeforeunload = event => event.preventDefault(); report('guarded'); });
+on('again', () => location.reload());
+onmessage = event => report('peer', {answer: event.data});
+onload = () => requestAnimationFrame(() => requestAnimationFrame(() => report('ready')));
+on('frame', () => document.getElementById('peer').src = 'http://127.0.0.1:' + location.port + '/dialogs-peer.html');
+</script>

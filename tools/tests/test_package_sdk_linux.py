@@ -59,7 +59,7 @@ class LinuxSdkTest(unittest.TestCase):
                    '#define CHROME_VERSION_BUILD 100\n#define CHROME_VERSION_PATCH 0\n')
         api = path / 'cef_api_versions.h'
         self.write(api, '#if defined(OS_LINUX)\n'
-                   '#define CEF_API_HASH_999999 "5b500135044e681f45ca9c19b9bdf27f2fb13658"\n'
+                   '#define CEF_API_HASH_999999 "49fbfdb2bfd4de3eca507218dcc0d456368945a5"\n'
                    '#endif\n')
         pins = json.loads((Path(sdk.__file__).resolve().parents[1] / 'pins.json').read_text())
         version = sdk.sdk_version(path, pins)
@@ -68,7 +68,7 @@ class LinuxSdkTest(unittest.TestCase):
         self.assertEqual(version['cef_commit'], pins['cef']['revision'])
         self.assertEqual(version['cef_version'], '158.0.0-HEAD.1+g8900448+chromium-158.1.100.0')
         self.assertEqual(version['linux_x64_experimental_api_hash'],
-                         '5b500135044e681f45ca9c19b9bdf27f2fb13658')
+                         '49fbfdb2bfd4de3eca507218dcc0d456368945a5')
         self.write(api, api.read_text().replace(sdk.SDK_API_HASH, '0' * 40))
         with self.assertRaisesRegex(RuntimeError, 'experimental API hash'):
             sdk.sdk_version(path, pins)

@@ -10,6 +10,7 @@
 #include "brave/alloy/guest/stream/gpu_recovery.h"
 #include "brave/alloy/guest/stream/popup.h"
 #include "brave/alloy/guest/integration/native_requests.h"
+#include "brave/alloy/guest/integration/dialogs.h"
 #include "brave/alloy/guest/integration/menus.h"
 #include "brave/alloy/guest/integration/drag.h"
 #include "brave/alloy/guest/accessibility/ownership.h"
@@ -192,6 +193,14 @@ class NativeView final : public CefClient,
          abort_popup_(std::move(abort_popup)),
          certificate_events_(std::move(certificate_events)) {
      auto weak = weak_.GetWeakPtr();
+     dialogs_ = new integration::Dialogs(
+         [weak](content::AlloyGuestIntegrationData data, content::AlloyGuestIntegration::Reply reply) {
+           auto* integration = content::AlloyGuestIntegration::Get(weak ? weak->web_contents() : nullptr);
+           auto* original = integration ? integration->DialogSource() : nullptr;
+           if (!original) { std::move(reply).Run(std::nullopt); return; }
+           integration->Request(original, content::AlloyGuestIntegration::Operation::kDialog,
+                                std::move(data), std::move(reply));
+         }, [weak] { if (weak) weak->SweepIntegration(); });
       menus_ = new integration::Menus([weak] { return weak ? weak->stream_.generation() : 0; },
           [weak](CefRefPtr<CefFrame> frame) { return weak ? weak->EditSent(frame) : [] {}; });
      actions_ = std::make_unique<integration::Actions>(owner,
@@ -354,6 +363,7 @@ class NativeView final : public CefClient,
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
    CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
     CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return menus_; }
+  CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return dialogs_; }
   void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override {
     rect = stream_.rect();
   }
@@ -692,6 +702,7 @@ class NativeView final : public CefClient,
     media_.OwnerChanged(owner_, DocumentReady());
   }
   void PrimaryMainFrameRenderProcessGone(base::TerminationStatus) override {
+    dialogs_->OnResetDialogState(browser_);
     if (!closing_) {
       emit_({Message::kRendererGone, {}, 0, owner_,
              PackLostDocument(std::exchange(page_document_, 0))});
@@ -1287,6 +1298,7 @@ class NativeView final : public CefClient,
   stream::View stream_;
   integration::NativeRequests integration_;
   CefRefPtr<integration::Menus> menus_;
+  CefRefPtr<integration::Dialogs> dialogs_;
   std::unique_ptr<integration::Actions> actions_;
   const std::function<uint64_t()> clock_;
   const std::shared_ptr<const media::SessionClock> capture_clock_;

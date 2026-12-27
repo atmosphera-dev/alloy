@@ -25,10 +25,11 @@ using Operation = content::AlloyGuestIntegration::Operation;
 // its Linux clipboard transfer bound, not an invented app setting:
 // ui/base/x/selection_owner.cc, kIncrementalTransferTimeout = 10 seconds.
 constexpr auto kClipboardReadTimeout = content::AlloyGuestIntegration::kClipboardReadTimeout;
-constexpr std::array<const char*, 14> kOperations = {
+constexpr std::array<const char*, 15> kOperations = {
     "clipboard-read", "clipboard-write", "clipboard-sequence", "menu",
     "drag-source", "fullscreen", "select-files", "file-read", "file-write",
-    "file-truncate", "file-close", "download", "clipboard-permission", nullptr};
+    "file-truncate", "file-close", "download", "clipboard-permission", "dialog",
+    nullptr};
 
 class Bridge final : public content::AlloyGuestIntegration {
  public:
@@ -301,6 +302,7 @@ void NativeRequests::Request(content::RenderFrameHost* original,
   info->ui_reply = operation == Operation::kMenu || operation == Operation::kDragSource ||
       operation == Operation::kFullscreen || operation == Operation::kClipboardWrite ||
       operation == Operation::kSelectFiles || operation == Operation::kDownload ||
+      operation == Operation::kDialog ||
       data.details.FindBool("interaction").value_or(false);
   info->validate = std::move(data.validate_reply);
   auto native_reply = std::make_shared<content::AlloyGuestIntegration::Reply>(

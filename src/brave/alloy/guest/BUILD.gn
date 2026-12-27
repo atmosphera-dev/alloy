@@ -78,6 +78,7 @@ _implementation = [
   "integration/native_requests.h", "integration/native_requests.cc",
   "integration/integration_client.h", "integration/integration_client.cc",
   "integration/clipboard.h", "integration/clipboard.cc",
+  "integration/dialogs.h", "integration/dialogs.cc",
   "integration/menus.h", "integration/menus.cc",
   "integration/drag.h", "integration/drag.cc",
   "//cef/include/alloy/alloy_guest_integration.h",

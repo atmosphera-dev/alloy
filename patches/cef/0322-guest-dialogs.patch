@@ -1,0 +1,52 @@
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -1259,6 +1259,8 @@
+       "//brave/alloy/guest/integration/integration_client.h",
+       "//brave/alloy/guest/integration/clipboard.cc",
+       "//brave/alloy/guest/integration/clipboard.h",
++      "//brave/alloy/guest/integration/dialogs.cc",
++      "//brave/alloy/guest/integration/dialogs.h",
+       "//brave/alloy/guest/integration/menus.cc",
+       "//brave/alloy/guest/integration/menus.h",
+       "//brave/alloy/guest/integration/drag.cc",
+--- a/libcef/browser/javascript_dialog_manager.cc
++++ b/libcef/browser/javascript_dialog_manager.cc
+@@ -14,6 +14,7 @@
+ #include "cef/libcef/browser/browser_host_base.h"
+ #include "cef/libcef/browser/thread_util.h"
+ #include "components/javascript_dialogs/tab_modal_dialog_manager.h"
++#include "content/public/browser/alloy_guest_integration.h"
+ 
+ namespace {
+ 
+@@ -79,6 +80,14 @@
+   return nullptr;
+ }
+ 
++// The handler of a guest needs the frame behind the dialog.
++void NoteDialogFrame(content::RenderFrameHost* render_frame_host) {
++  if (auto* integration =
++          content::AlloyGuestIntegration::Get(render_frame_host)) {
++    integration->BeginDialog(render_frame_host);
++  }
++}
++
+ }  // namespace
+ 
+ CefJavaScriptDialogManager::CefJavaScriptDialogManager(
+@@ -115,6 +124,7 @@
+ 
+   if (auto client = browser_->GetClient()) {
+     if (auto handler = client->GetJSDialogHandler()) {
++      NoteDialogFrame(render_frame_host);
+       // If the dialog is handled this will be cleared in DialogClosed().
+       handler_ = handler;
+ 
+@@ -190,6 +200,7 @@
+ 
+   if (auto client = browser_->GetClient()) {
+     if (auto handler = client->GetJSDialogHandler()) {
++      NoteDialogFrame(render_frame_host);
+       // If the dialog is handled this will be cleared in DialogClosed().
+       handler_ = handler;
+ 

@@ -753,6 +753,7 @@ test("alloy_native_grants_unittests") {
     "https_warning_unittest.cc",
     "native_test_lifetime_unittest.cc",
     "../guest/integration/native_grants_unittest.cc",
+    "../guest/integration/dialogs_unittest.cc",
     "../guest/integration/native_requests_unittest.cc",
     "../guest/integration/clipboard_native_unittest.cc",
     "../guest/stream/paint_holding_unittest.cc",

@@ -178,6 +178,7 @@ PROBES = (
     *selection_probes('stream', (8,), {'input': STREAM_PASS}),
     *selection_probes('integration', (8,), {
         'ui': 'GUEST_INTEGRATION_PASS', 'close-racing-ui': 'GUEST_CLOSE_RACING_UI_PASS',
+        'dialogs': 'GUEST_DIALOGS_PASS',
     }),
     Probe('capture', (8,), 'guest_capture_probe.py',
           ('--out', '{out}', '--evidence', '{case}'), ('GUEST_CAPTURE_PASS',)),

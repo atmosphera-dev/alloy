@@ -632,6 +632,172 @@ def fullscreen(client, base):
             'native_exit_observed': True}
 
 
+ALERT, CONFIRM, PROMPT = range(3)  # cef_jsdialog_type_t
+
+
+def dialog_page(client, base):
+    page = client.page(base, 'dialogs.html')
+    client.action(op='focus', focused=True)
+    return page['rectangles']
+
+
+def open_dialog(client, spots, button):
+    """The open dialog and the position in the events before it. The page says nothing until it is answered."""
+    after = len(client.events)
+    client.click(spots[button])
+    dialog = client.wait('dialog', after=after)
+    assert not titles(client, after), 'the page went on without an answer'
+    return dialog, after
+
+
+def titles(client, after):
+    return [value['title'] for value in client.events[after:]
+            if value['event'] == 'title' and '"answer"' in value['title']]
+
+
+def answer(client, dialog, accept, text='', **options):
+    assert client.command(op='dialog-answer', request=dialog['request'], accept=accept, text=text, **options)['ok']
+
+
+def ended(client, dialog, reason='retired', after=0):
+    client.wait('request-ended', lambda value: value['request'] == dialog['request'] and value['reason'] == reason, after)
+
+
+def guard(client, spots):
+    """From now on the page asks before it is left."""
+    after = len(client.events)
+    client.click(spots['guard'])
+    client.title('guarded', after)
+
+
+def dialog_answers(client, base):
+    spots = dialog_page(client, base)
+    dialog, after = open_dialog(client, spots, 'alert')
+    assert (dialog['type'], dialog['text'], dialog['origin']) == (ALERT, 'Saved', base), dialog
+    time.sleep(1)  # Longer than anything closes it by itself.
+    assert not titles(client, after)
+    answer(client, dialog, True)
+    assert client.title('answer', after)['answer'] == 'nothing'
+    ended(client, dialog, 'completed', after)
+    for button, accept, text, expected in (
+            ('confirm', True, 'unused', True), ('confirm', False, '', False), ('prompt', True, 'neu \u4e2d', 'neu \u4e2d'),
+            ('prompt', True, '', ''), ('prompt', False, 'unused', None)):
+        dialog, after = open_dialog(client, spots, button)
+        assert not dialog['leaving'] and dialog['type'] == (CONFIRM if button == 'confirm' else PROMPT), dialog
+        assert (dialog['text'], dialog['default']) == (
+            ('Delete this?', '') if button == 'confirm' else ('New name', 'old name')), dialog
+        answer(client, dialog, accept, text, source='agent')
+        assert client.title('answer', after)['answer'] == expected
+        receipt = client.wait('interaction', lambda value: value['kind'] == 'dialog-decision', after)
+        assert (receipt['source'], receipt['outcome']) == ('agent', 'accepted'), receipt
+        assert not client.command(op='dialog-answer', request=dialog['request'], accept=True)['ok'], 'a second answer'
+    dialog, after = open_dialog(client, spots, 'long')
+    assert dialog['text'] == '\u202e<b>\n"&' + 'x' * (10240 - 7), len(dialog['text'])
+    assert dialog['default'] == '\u4e2d' * 20000, len(dialog['default'])
+    answer(client, dialog, True, 'y' * 100000)
+    assert client.title('answer', after)['answer'] == 100000
+    after = len(client.events)
+    client.click(spots['huge'])
+    assert client.title('answer', after)['answer'] is None
+    assert not [value for value in client.events[after:] if value['event'] == 'dialog']
+
+
+def dialog_without_app(client, base):
+    """An app that drops requests, or stops, gets what an app without dialogs gets."""
+    assert client.command(op='dialogs', drop=True)['ok']
+    spots = dialog_page(client, base)
+    for button, expected in (('alert', 'nothing'), ('confirm', False), ('prompt', None)):
+        after = len(client.events)
+        client.click(spots[button])
+        assert client.title('answer', after)['answer'] == expected
+    after = len(client.events)
+    guard(client, spots)
+    dialog_page(client, base)  # Leaving goes on.
+    assert client.wait('dialog', after=after)['leaving']
+    assert client.command(op='dialogs', drop=False)['ok']
+    dialog, after = open_dialog(client, spots, 'confirm')
+    assert client.command(op='dialogs', drop=True)['ok']
+    assert client.title('answer', after)['answer'] is False
+    assert client.command(op='dialogs', drop=False)['ok']
+    dialog, after = open_dialog(client, spots, 'confirm')
+    assert client.command(op='stop-provider')['ok']
+    client.wait('integration-closed', after=after)
+    assert client.title('answer', after)['answer'] is False
+
+
+def dialog_leaving(client, base):
+    spots = dialog_page(client, base)
+    guard(client, spots)
+    for accept in (False, True):
+        after = len(client.events)
+        assert client.command(op='navigate', url=base + '/frame.html')['ok']
+        dialog = client.wait('dialog', after=after)
+        assert (dialog['leaving'], dialog['reload'], dialog['type'], dialog['text']) == (True, False, CONFIRM, ''), dialog
+        answer(client, dialog, accept)
+        if accept:
+            client.wait('load', lambda value: value['status'] == 200, after)
+        else:
+            ended(client, dialog, 'completed', after)
+            guard(client, spots)  # The page is still there.
+            loads = [(value['status'], value['document']) for value in client.events[after:] if value['event'] == 'load']
+            assert loads == [(-3, '0')], loads  # The app's request was aborted.
+    spots = dialog_page(client, base)
+    guard(client, spots)
+    dialog, after = open_dialog(client, spots, 'again')
+    assert dialog['leaving'] and dialog['reload'], dialog
+    answer(client, dialog, True)
+    client.title('ready', after)
+
+
+def dialog_retired(client, base):
+    spots = dialog_page(client, base)
+    dialog, after = open_dialog(client, spots, 'confirm')
+    assert client.command(op='resize', width=700, height=500, scale=1.0)['ok']
+    client.wait('configured', lambda value: value['width'] == 700, after)
+    answer(client, dialog, True)
+    assert client.title('answer', after)['answer'] is True, 'the answer was lost with the old size'
+    dialog, after = open_dialog(client, spots, 'many')
+    for number in range(1, 10):
+        answer(client, dialog, True)
+        dialog = client.wait('dialog', lambda value, text=f'Number {number}': value['text'] == text, after)
+    left = len(client.events)
+    dialog_page(client, base)
+    ended(client, dialog, after=after)
+    assert not client.command(op='dialog-answer', request=dialog['request'], accept=True)['ok']
+    assert not [value for value in client.events[left:] if value['event'] == 'dialog'], 'the page before asked on'
+    dialog, after = open_dialog(client, spots, 'prompt')
+    assert client.command(op='close-view')['ok']
+    client.wait('view-closed', after=after)
+    ended(client, dialog, after=after)
+
+
+def dialog_frames(client, base):
+    """The origin is that of the frame that asks, also when the page is another site."""
+    port = base.rpartition(':')[2]
+    for page in (base, f'http://localhost:{port}'):
+        dialog, after = open_dialog(client, dialog_page(client, page), 'frame')
+        assert (dialog['text'], dialog['origin']) == ('From a frame', base), dialog
+        answer(client, dialog, True)
+        assert client.title('peer', after)['answer'] is True
+
+
+def dialog_devtools(client, base):
+    def send(number, method, **params):
+        assert client.command(op='devtools', message=json.dumps(dict(id=number, method=method, params=params)))['ok']
+        return client.wait('devtools', lambda value: json.loads(value['message']).get('id') == number)['message']
+    spots = dialog_page(client, base)
+    assert 'error' not in json.loads(send(1, 'Page.enable'))
+    for number, params, expected in ((2, dict(accept=True, promptText='by DevTools'), 'by DevTools'),
+                                     (3, dict(accept=False), None)):
+        dialog, after = open_dialog(client, spots, 'prompt')
+        opened = client.wait('devtools', lambda value: 'Page.javascriptDialogOpening' in value['message'], after)
+        assert json.loads(opened['message'])['params']['message'] == 'New name', opened
+        assert 'error' not in json.loads(send(number, 'Page.handleJavaScriptDialog', **params))
+        assert client.title('answer', after)['answer'] == expected
+        ended(client, dialog, after=after)
+        assert not client.command(op='dialog-answer', request=dialog['request'], accept=True)['ok']
+
+
 def pending_read(client, base, operation):
     page = client.page(base)
     client.action(op='focus', focused=True)
@@ -1187,7 +1353,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--check', choices=('native-grants-unit', 'ui', 'file-handles', 'files', 'close-racing-ui',
-                                           'document-after-abort', 'all'), required=True)
+                                           'document-after-abort', 'dialogs', 'all'), required=True)
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--race-case', choices=tuple(f'{op}-{order}' for op in ('edit', 'drag-drop')
                                                     for order in ('native-first', 'close-first')))
@@ -1226,6 +1392,14 @@ def main(argv=None):
                 if args.check == 'document-after-abort':
                     result.update(status='passed', seconds=time.monotonic() - started)
                     print('GUEST_DOCUMENT_AFTER_ABORT_PASS', flush=True)
+                    return
+            if args.check in ('dialogs', 'all'):
+                for check in (dialog_answers, dialog_without_app, dialog_leaving, dialog_retired, dialog_frames,
+                              dialog_devtools):
+                    result['cases'].append(case(out, evidence, check.__name__, lambda client: check(client, base)))
+                if args.check == 'dialogs':
+                    result.update(status='passed', seconds=time.monotonic() - started)
+                    print('GUEST_DIALOGS_PASS', flush=True)
                     return
             if args.check == 'file-handles':
                 result['cases'].append(case(out, evidence, 'file-handles', lambda client: file_handles(client, base)))

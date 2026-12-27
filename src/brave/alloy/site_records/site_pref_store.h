@@ -130,7 +130,15 @@ class SitePrefStore final : public NativePrefSource {
   class IO;
   struct State;
   struct Request;
+  // Whether the profile is open. The key of a deleted site ends on the file sequence at any
+  // time before Retired() hears of it, and that says nothing about the other sites. Until
+  // then the cache still holds what the deleted site had, for a deletion without an answer.
   bool Admitted() const;
+  // Not from the moment on which the site's own key has ended. A site without a key has no
+  // record yet.
+  bool SiteKeyActive(std::string_view domain) const;
+  // For a question about one site: also not while it is being deleted.
+  bool SiteAdmitted(std::string_view domain) const;
   FileStatus Fail(FileStatus status);
   void FilesClosed();
   base::DictValue Snapshot() const;

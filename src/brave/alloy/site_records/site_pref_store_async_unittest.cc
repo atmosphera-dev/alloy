@@ -4,13 +4,16 @@
 
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/test/bind.h"
 #include "base/test/task_environment.h"
 #include "base/threading/thread_restrictions.h"
 #include "base/synchronization/waitable_event.h"
+#include "base/task/thread_pool.h"
 #include "brave/alloy/site_records/record_value_store.h"
 
+#include <algorithm>
 #include <atomic>
 #include "testing/gtest/include/gtest/gtest.h"
 #include "url/gurl.h"
@@ -123,7 +126,33 @@ class SitePrefStoreAsyncTest : public testing::Test {
     ASSERT_TRUE(store_->GetValue("appearance.theme", &value));
     EXPECT_EQ(expected, value->GetString()); EXPECT_EQ(FileStatus::kOk, store_->last_status());
   }
+  // Opens the store with its files on `io_` and gives alpha, beta and gamma a record.
+  void OpenOnOwnSequence() {
+    io_ = base::ThreadPool::CreateSequencedTaskRunner({base::MayBlock()});
+    store_ = base::MakeRefCounted<SitePrefStore>(files_, base::BindRepeating([](FileStatus) {}), io_);
+    Initialize();
+    for (const auto& site : {a_, b_, c_})
+      ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(site, {GURL("https://listed.test/")}));
+    ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(b_, {a_, c_}));
+  }
+  // Returns when all files work ordered so far is done. This sequence has not heard of it.
+  void FilesOnly() {
+    base::WaitableEvent done;
+    io_->PostTask(FROM_HERE, base::BindLambdaForTesting([&] { done.Signal(); }));
+    done.Wait();
+  }
+  bool KeyActive(const GURL& site) {
+    RecordInfo record;
+    return files_->ResolveRecord(site, url::Origin::Create(site), false, &record) == FileStatus::kOk;
+  }
+  std::vector<std::string> Domains() {
+    std::vector<RecordInfo> records; std::vector<std::string> domains;
+    EXPECT_EQ(FileStatus::kOk, files_->ListRecords(&records));
+    for (const auto& record : records) domains.push_back(record.domain);
+    return domains;
+  }
   base::test::TaskEnvironment tasks_;
+  scoped_refptr<base::SequencedTaskRunner> io_;
   base::ScopedTempDir temp_;
   base::FilePath path_;
   std::shared_ptr<RecordFileSystem> files_;
@@ -703,6 +732,135 @@ TEST_F(SitePrefStoreAsyncTest, AsyncNativeBarrierWaitsAfterDurableKeyRetirement)
   ColdRead(c_, b_, true); EXPECT_FALSE(store_->IsConsideredFirstParty(a_, b_));
 }
 
+// The key of a deleted site ends on the file sequence, and this one hears of it later.
+TEST_F(SitePrefStoreAsyncTest, AnEndedKeyRefusesOnlyItsOwnSite) {
+  OpenOnOwnSequence();
+  store_->SetValue("appearance.theme", base::Value("dark"), 0);
+  bool torn_down = false;
+  store_->DeleteSiteWithTeardownAsync(a_, base::BindLambdaForTesting(
+      [&](SitePrefStore::Completion next) { torn_down = true; std::move(next).Run(FileStatus::kOk); }),
+      base::DoNothing());
+  FilesOnly();
+  ASSERT_FALSE(KeyActive(a_)); ASSERT_FALSE(torn_down);
+
+  EXPECT_TRUE(store_->RecordWorkingStateAdmitted("beta.test"));
+  EXPECT_TRUE(store_->RecordWorkingStateAdmitted("new.test"));
+  auto view = store_->CreateNativeView();
+  ASSERT_TRUE(view); EXPECT_TRUE(view->BeginConstruction(base::DoNothing()));
+  view->ConstructionFinished(); view->FinishTeardown(); view = nullptr;
+  EXPECT_TRUE(store_->IsConsideredFirstParty(b_, c_));
+  std::vector<std::string> listed;
+  EXPECT_EQ(FileStatus::kOk, store_->GetFirstPartyEmbeds(c_, &listed));
+  EXPECT_EQ(std::vector<std::string>{"listed.test"}, listed);
+  const base::Value* theme = nullptr;
+  ASSERT_TRUE(store_->GetValue("appearance.theme", &theme)); EXPECT_EQ("dark", theme->GetString());
+  EXPECT_FALSE(store_->ReadOnly()); EXPECT_EQ(FileStatus::kOk, store_->last_status());
+  EXPECT_TRUE(store_->BindManagedOrigin(url::Origin::Create(b_)));
+
+  EXPECT_FALSE(store_->RecordWorkingStateAdmitted("alpha.test"));
+  EXPECT_FALSE(store_->IsConsideredFirstParty(a_, GURL("https://listed.test/")));
+  EXPECT_FALSE(store_->IsConsideredFirstParty(b_, a_));
+  EXPECT_EQ(FileStatus::kDenied, store_->GetFirstPartyEmbeds(a_, &listed));
+  EXPECT_FALSE(store_->BindManagedOrigin(url::Origin::Create(a_)));
+
+  tasks_.RunUntilIdle(); EXPECT_TRUE(torn_down);
+  EXPECT_TRUE(store_->RecordWorkingStateAdmitted("beta.test"));
+  EXPECT_FALSE(store_->IsConsideredFirstParty(b_, a_));
+  // A closed profile refuses every site.
+  ASSERT_EQ(FileStatus::kOk, files_->Lock());
+  EXPECT_FALSE(store_->RecordWorkingStateAdmitted("beta.test"));
+  EXPECT_FALSE(store_->IsConsideredFirstParty(b_, c_)); EXPECT_TRUE(store_->ReadOnly());
+}
+
+// The same moment, for settings that a page of another site changes. Most of them hold
+// several sites in one value.
+TEST_F(SitePrefStoreAsyncTest, AWriteBesideAnEndedKeyIsSavedWithoutTheDeletedSite) {
+  for (const bool native : {false, true}) {
+    SCOPED_TRACE(native ? "native view" : "store");
+    if (native) {
+      store_.reset(); tasks_.RunUntilIdle();
+    }
+    OpenOnOwnSequence();
+    auto view = store_->CreateNativeView(); ASSERT_TRUE(view);
+    ASSERT_TRUE(view->BeginConstruction(base::BindOnce([] {}))); view->ConstructionFinished();
+    PersistentPrefStore* writer = native ? static_cast<PersistentPrefStore*>(view.get()) : store_.get();
+    const std::string theme = native ? "light" : "dark";
+    bool deleted = false;
+    store_->DeleteSiteAsync(a_, base::DoNothing(), base::BindLambdaForTesting(
+        [&](FileStatus status, RecordDeletion) { EXPECT_EQ(FileStatus::kOk, status); deleted = true; }));
+    FilesOnly();
+    ASSERT_FALSE(KeyActive(a_)); ASSERT_FALSE(deleted);
+
+    base::DictValue lists;
+    lists.Set("alpha.test", base::ListValue().Append("beta.test"));
+    lists.Set("beta.test", base::ListValue().Append("alpha.test").Append("new.test"));
+    lists.Set("gamma.test", base::ListValue().Append("beta.test"));
+    writer->SetValue(SitePrefStore::kEmbedList, base::Value(std::move(lists)), 0);
+    writer->SetValue("appearance.theme", base::Value(theme), 0);
+    // Saved before this sequence hears of the ended key, as if the app ended here.
+    FilesOnly();
+    EXPECT_FALSE(KeyActive(a_));
+
+    tasks_.RunUntilIdle(); EXPECT_TRUE(deleted);
+    EXPECT_FALSE(store_->IsConsideredFirstParty(a_, b_));
+    EXPECT_FALSE(store_->IsConsideredFirstParty(b_, a_));
+    EXPECT_TRUE(store_->IsConsideredFirstParty(b_, GURL("https://new.test/")));
+    view->FinishTeardown(); view = nullptr;
+    ColdRead(c_, b_, true);
+    EXPECT_TRUE(store_->IsConsideredFirstParty(b_, GURL("https://new.test/")));
+    EXPECT_FALSE(store_->IsConsideredFirstParty(b_, a_));
+    EXPECT_FALSE(store_->IsConsideredFirstParty(a_, b_));
+    const base::Value* saved = nullptr;
+    ASSERT_TRUE(store_->GetValue("appearance.theme", &saved)); EXPECT_EQ(theme, saved->GetString());
+    const auto domains = Domains();
+    EXPECT_EQ(0, std::ranges::count(domains, "alpha.test"));
+    EXPECT_EQ(1, std::ranges::count(domains, "gamma.test"));
+  }
+}
+
+TEST_F(SitePrefStoreAsyncTest, ASaveBesideAnEndedKeySurvivesTheEndOfTheApp) {
+  OpenOnOwnSequence();
+  store_->DeleteSiteAsync(a_, base::DoNothing(), base::DoNothing());
+  FilesOnly();
+  ASSERT_FALSE(KeyActive(a_));
+  base::DictValue lists;
+  lists.Set("alpha.test", base::ListValue().Append("beta.test"));
+  lists.Set("gamma.test", base::ListValue().Append("beta.test"));
+  store_->SetValue(SitePrefStore::kEmbedList, base::Value(std::move(lists)), 0);
+  FilesOnly();
+  // Nobody on this sequence hears anything any more.
+  ASSERT_EQ(FileStatus::kOk, files_->Lock());
+  files_.reset(); store_.reset(); tasks_.RunUntilIdle();
+  ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(path_, AsyncKey(), &files_));
+  store_ = base::MakeRefCounted<SitePrefStore>(files_, base::BindRepeating([](FileStatus) {}));
+  Initialize();
+  EXPECT_TRUE(store_->IsConsideredFirstParty(c_, b_));
+  EXPECT_FALSE(store_->IsConsideredFirstParty(a_, b_));
+  EXPECT_EQ(0, std::ranges::count(Domains(), "alpha.test"));
+}
+
+TEST_F(SitePrefStoreAsyncTest, AWriteWhileEverySiteIsDeletedIsRefusedAlsoBesideAnEndedKey) {
+  OpenOnOwnSequence();
+  store_->SetValue("appearance.theme", base::Value("accepted"), 0);
+  bool deleted = false;
+  store_->DeleteAllSitesWithTeardownAsync(base::BindLambdaForTesting(
+      [&](GURL, SitePrefStore::Completion next) {
+        store_->SetValue("appearance.theme", base::Value("refused"), 0);
+        std::move(next).Run(FileStatus::kOk);
+      }), base::BindLambdaForTesting(
+      [&](FileStatus status, RecordDeletion) { EXPECT_EQ(FileStatus::kOk, status); deleted = true; }));
+  FilesOnly();
+  EXPECT_LT(KeyActive(a_) + KeyActive(b_) + KeyActive(c_), 3);
+  store_->SetValue("appearance.theme", base::Value("refused"), 0);
+  store_->SetValue(SitePrefStore::kEmbedList, base::Value(base::DictValue().Set(
+      "new.test", base::ListValue().Append("beta.test"))), 0);
+  tasks_.RunUntilIdle(); EXPECT_TRUE(deleted);
+  EXPECT_TRUE(Domains().empty());
+  const base::Value* theme = nullptr;
+  ASSERT_TRUE(store_->GetValue("appearance.theme", &theme)); EXPECT_EQ("accepted", theme->GetString());
+  EXPECT_FALSE(store_->IsConsideredFirstParty(GURL("https://new.test/"), b_));
+}
+
 TEST_F(SitePrefStoreAsyncTest, FailedNativeBarrierNeverAcknowledgesSuccessfulDeletion) {
   Initialize(); ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {b_}));
   RecordInfo original;
@@ -717,6 +875,102 @@ TEST_F(SitePrefStoreAsyncTest, FailedNativeBarrierNeverAcknowledgesSuccessfulDel
       }));
   tasks_.RunUntilIdle(); EXPECT_TRUE(completed); EXPECT_FALSE(old.active());
   ColdRead(a_, b_, false);
+}
+
+// A lock flushes the settings behind whatever is queued. What it answers depends on
+// that flush alone, never on the deletion that it overtook.
+TEST_F(SitePrefStoreAsyncTest, AFlushBehindADeletionSavesWhatIsCurrent) {
+  for (const auto native : {FileStatus::kOk, FileStatus::kCancelled}) {
+    SCOPED_TRACE(static_cast<int>(native));
+    std::vector<FileStatus> errors;
+    store_ = base::MakeRefCounted<SitePrefStore>(files_, base::BindLambdaForTesting(
+        [&](FileStatus status) { errors.push_back(status); }));
+    Initialize(); ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {b_}));
+    SitePrefStore::Completion resume;
+    std::vector<std::string> order;
+    store_->DeleteSiteWithTeardownAsync(a_, base::BindLambdaForTesting(
+        [&](SitePrefStore::Completion next) { resume = std::move(next); }),
+        base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) {
+          EXPECT_EQ(native, status); order.push_back("deletion");
+        }));
+    store_->FlushAsync(base::BindLambdaForTesting([&](FileStatus status) {
+      EXPECT_EQ(FileStatus::kOk, status); order.push_back("flush");
+    }));
+    tasks_.RunUntilIdle(); ASSERT_TRUE(resume); EXPECT_TRUE(order.empty());
+    std::move(resume).Run(native); tasks_.RunUntilIdle();
+    EXPECT_EQ((std::vector<std::string>{"deletion", "flush"}), order);
+    EXPECT_TRUE(errors.empty()); EXPECT_EQ(FileStatus::kOk, store_->last_status());
+  }
+}
+
+TEST_F(SitePrefStoreAsyncTest, AFlushBehindADeleteAllAnswersForItselfWithSitesLeftOrNot) {
+  for (const auto native : {FileStatus::kOk, FileStatus::kCancelled}) {
+    for (const bool flush_first : {true, false}) {
+      SCOPED_TRACE(testing::Message() << static_cast<int>(native) << flush_first);
+      std::vector<FileStatus> errors;
+      store_ = base::MakeRefCounted<SitePrefStore>(files_, base::BindLambdaForTesting(
+          [&](FileStatus status) { errors.push_back(status); }));
+      Initialize(); ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {b_}));
+      ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(c_, {b_}));
+      SitePrefStore::Completion resume;
+      int deletions = 0, flushes = 0;
+      const auto flush = [&] {
+        store_->FlushAsync(base::BindLambdaForTesting([&](FileStatus status) {
+          EXPECT_EQ(FileStatus::kOk, status); ++flushes;
+        }));
+      };
+      store_->DeleteAllSitesWithTeardownAsync(base::BindLambdaForTesting(
+          [&](GURL, SitePrefStore::Completion next) {
+            if (native == FileStatus::kOk) std::move(next).Run(native);
+            else resume = std::move(next);
+          }), base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) {
+            EXPECT_EQ(native, status); ++deletions;
+          }));
+      if (flush_first) flush();
+      tasks_.RunUntilIdle();
+      if (resume) std::move(resume).Run(native);
+      tasks_.RunUntilIdle();
+      if (!flush_first) { flush(); tasks_.RunUntilIdle(); }
+      EXPECT_EQ(1, deletions); EXPECT_EQ(1, flushes);
+      EXPECT_TRUE(errors.empty()); EXPECT_EQ(FileStatus::kOk, store_->last_status());
+      // With a site left the fence stays, and a change is refused instead of being lost.
+      const bool open = native == FileStatus::kOk;
+      store_->SetValue("appearance.theme", base::Value("late"), 0);
+      const base::Value* value = nullptr;
+      EXPECT_EQ(open, store_->GetValue("appearance.theme", &value));
+      RecordInfo record;
+      EXPECT_EQ(open ? FileStatus::kOk : FileStatus::kBusy,
+                files_->ResolveRecord(b_, url::Origin::Create(b_), true, &record));
+      // As the lock does. The next unlock has a new store and no fence.
+      store_.reset(); tasks_.RunUntilIdle();
+      ASSERT_EQ(FileStatus::kOk, files_->Lock()); files_.reset();
+      ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(path_, AsyncKey(), &files_));
+      EXPECT_EQ(FileStatus::kOk, files_->ResolveRecord(b_, url::Origin::Create(b_), true, &record));
+      ASSERT_EQ(FileStatus::kOk, files_->Lock()); files_.reset();
+      path_ = path_.AddExtensionASCII("next");
+      ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Create(path_, AsyncKey(), {}, &files_));
+    }
+  }
+}
+
+TEST_F(SitePrefStoreAsyncTest, AFlushBehindAnOvertakenDeletionStillReportsAFault) {
+  std::vector<FileStatus> errors;
+  store_ = base::MakeRefCounted<SitePrefStore>(files_, base::BindLambdaForTesting(
+      [&](FileStatus status) { errors.push_back(status); }));
+  Initialize(); ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {b_}));
+  SitePrefStore::Completion resume;
+  store_->DeleteSiteWithTeardownAsync(a_, base::BindLambdaForTesting(
+      [&](SitePrefStore::Completion next) { resume = std::move(next); }),
+      base::BindLambdaForTesting([](FileStatus, RecordDeletion) {}));
+  std::optional<FileStatus> flushed;
+  store_->FlushAsync(base::BindLambdaForTesting([&](FileStatus status) { flushed = status; }));
+  tasks_.RunUntilIdle(); ASSERT_TRUE(resume);
+  files_->SetFaultForTesting([](PublishFence, const base::FilePath&) { return FileStatus::kIo; });
+  store_->SetValue("appearance.theme", base::Value("dark"), 0);
+  std::move(resume).Run(FileStatus::kCancelled); tasks_.RunUntilIdle();
+  ASSERT_TRUE(flushed);
+  EXPECT_NE(FileStatus::kOk, *flushed); EXPECT_FALSE(IsAdmissionRefusal(*flushed));
+  EXPECT_EQ(1u, errors.size());
 }
 
 TEST_F(SitePrefStoreAsyncTest, ARequestOnDamagedFilesReportsTheDamageAndEndsNoPage) {

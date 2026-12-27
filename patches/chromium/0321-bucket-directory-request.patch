@@ -1,0 +1,94 @@
+--- a/third_party/blink/renderer/modules/buckets/storage_bucket.cc
++++ b/third_party/blink/renderer/modules/buckets/storage_bucket.cc
+@@ -215,7 +215,7 @@
+   return StorageManagerFileSystemAccess::CheckStorageAccessIsAllowed(
+       script_state, exception_state,
+       blink::BindOnce(&StorageBucket::GetSandboxedFileSystem,
+-                      WrapWeakPersistent(this)));
++                      WrapPersistent(this)));
+ }
+ 
+ void StorageBucket::GetDirectoryForDevTools(
+@@ -226,7 +226,7 @@
+   StorageManagerFileSystemAccess::CheckStorageAccessIsAllowed(
+       context, blink::BindOnce(
+                    &StorageBucket::GetSandboxedFileSystemForDevtools,
+-                   WrapWeakPersistent(this), WrapWeakPersistent(context),
++                   WrapPersistent(this), WrapWeakPersistent(context),
+                    std::move(directory_path_components), std::move(callback)));
+ }
+ 
+@@ -341,9 +341,11 @@
+     return;
+   }
+ 
++  // The bucket has to outlive its request: collecting it would run the default
++  // answer inside the garbage collection.
+   remote_->GetDirectory(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+       resolver->WrapCallbackInScriptScope(blink::BindOnce(
+-          &StorageManagerFileSystemAccess::DidGetSandboxedFileSystem)),
++          &StorageBucket::DidGetSandboxedFileSystem, WrapPersistent(this))),
+       mojom::blink::FileSystemAccessError::New(
+           mojom::blink::FileSystemAccessStatus::kInvalidState,
+           base::File::Error::FILE_ERROR_FAILED,
+@@ -351,6 +353,24 @@
+       mojo::NullRemote()));
+ }
+ 
++void StorageBucket::DidGetSandboxedFileSystem(
++    ScriptPromiseResolver<FileSystemDirectoryHandle>* resolver,
++    mojom::blink::FileSystemAccessErrorPtr result,
++    mojo::PendingRemote<mojom::blink::FileSystemAccessDirectoryHandle> handle) {
++  StorageManagerFileSystemAccess::DidGetSandboxedFileSystem(
++      resolver, std::move(result), std::move(handle));
++}
++
++void StorageBucket::DidGetSandboxedFileSystemForDevtools(
++    ExecutionContext* context,
++    base::OnceCallback<void(mojom::blink::FileSystemAccessErrorPtr,
++                            FileSystemDirectoryHandle*)> callback,
++    mojom::blink::FileSystemAccessErrorPtr result,
++    mojo::PendingRemote<mojom::blink::FileSystemAccessDirectoryHandle> handle) {
++  StorageManagerFileSystemAccess::DidGetSandboxedFileSystemForDevtools(
++      context, std::move(callback), std::move(result), std::move(handle));
++}
++
+ void StorageBucket::GetSandboxedFileSystemForDevtools(
+     ExecutionContext* context,
+     const Vector<String>& directory_path_components,
+@@ -374,9 +394,10 @@
+   remote_->GetDirectoryForDevtools(
+       directory_path_components,
+       mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+-          blink::BindOnce(&StorageManagerFileSystemAccess::
+-                              DidGetSandboxedFileSystemForDevtools,
+-                          WrapWeakPersistent(context), std::move(callback)),
++          blink::BindOnce(
++              &StorageBucket::DidGetSandboxedFileSystemForDevtools,
++              WrapPersistent(this), WrapWeakPersistent(context),
++              std::move(callback)),
+           mojom::blink::FileSystemAccessError::New(
+               mojom::blink::FileSystemAccessStatus::kInvalidState,
+               base::File::Error::FILE_ERROR_FAILED,
+--- a/third_party/blink/renderer/modules/buckets/storage_bucket.h
++++ b/third_party/blink/renderer/modules/buckets/storage_bucket.h
+@@ -88,6 +88,19 @@
+       bool success);
+   void GetSandboxedFileSystem(
+       ScriptPromiseResolver<FileSystemDirectoryHandle>* resolver);
++  // Each holds the bucket until its request is answered.
++  void DidGetSandboxedFileSystem(
++      ScriptPromiseResolver<FileSystemDirectoryHandle>* resolver,
++      mojom::blink::FileSystemAccessErrorPtr result,
++      mojo::PendingRemote<mojom::blink::FileSystemAccessDirectoryHandle>
++          handle);
++  void DidGetSandboxedFileSystemForDevtools(
++      ExecutionContext* context,
++      base::OnceCallback<void(mojom::blink::FileSystemAccessErrorPtr,
++                              FileSystemDirectoryHandle*)> callback,
++      mojom::blink::FileSystemAccessErrorPtr result,
++      mojo::PendingRemote<mojom::blink::FileSystemAccessDirectoryHandle>
++          handle);
+   void GetSandboxedFileSystemForDevtools(
+       ExecutionContext* context,
+       const Vector<String>& directory_path_components,

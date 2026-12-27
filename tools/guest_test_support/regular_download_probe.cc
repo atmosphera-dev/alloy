@@ -1,11 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// An app with regular off-screen views, driven by regular_download_probe.py:
-// one JSON command per input line, one JSON event per output line.
+// An app with regular off-screen views, driven by regular_download_probe.py
+// and request_loss_probe.py: one JSON command per input line, one JSON event per output line.
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -18,8 +21,12 @@
 #include "include/cef_context_menu_handler.h"
 #include "include/cef_download_handler.h"
 #include "include/cef_parser.h"
+#include "include/cef_request_handler.h"
+#include "include/cef_resource_request_handler.h"
+#include "include/cef_response_filter.h"
 #include "include/cef_string_visitor.h"
 #include "include/cef_task.h"
+#include "include/wrapper/cef_stream_resource_handler.h"
 
 namespace {
 
@@ -77,6 +84,118 @@ class Source final : public CefStringVisitor {
   IMPLEMENT_REFCOUNTING(Source);
 };
 
+// Hands the body on unchanged.
+class CopyFilter final : public CefResponseFilter {
+ public:
+  bool InitFilter() override { return true; }
+  FilterStatus Filter(void* in, size_t in_size, size_t& in_read, void* out,
+                      size_t out_size, size_t& out_written) override {
+    in_read = out_written = std::min(in_size, out_size);
+    if (in_read) std::memcpy(out, in, in_read);
+    return in_read < in_size ? RESPONSE_FILTER_NEED_MORE_DATA : RESPONSE_FILTER_DONE;
+  }
+
+ private:
+  IMPLEMENT_REFCOUNTING(CopyFilter);
+};
+
+// Takes part in the requests of a view. The path of a request says how: "held" waits for the
+// command "continue", "cookies" and "filtered" ask for the matching filter, "own" is
+// answered by the app.
+class Requests final : public CefRequestHandler,
+                       public CefResourceRequestHandler,
+                       public CefCookieAccessFilter {
+ public:
+  explicit Requests(std::string name) : name_(std::move(name)) {}
+
+  CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
+      CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest>, bool, bool,
+      const CefString&, bool&) override {
+    return this;
+  }
+  CefRefPtr<CefCookieAccessFilter> GetCookieAccessFilter(
+      CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest> request) override {
+    if (!Has(request, "cookies")) return nullptr;
+    Report("cookie-filter", request);
+    return this;
+  }
+  bool CanSaveCookie(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest> request,
+                     CefRefPtr<CefResponse>, const CefCookie&) override {
+    Report("cookie-save", request);
+    return true;
+  }
+  ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+                                   CefRefPtr<CefRequest> request,
+                                   CefRefPtr<CefCallback> callback) override {
+    Report("requested", request);
+    if (!Has(request, "held")) return RV_CONTINUE;
+    {
+      std::lock_guard lock(mutex_);
+      held_ = callback;
+    }
+    Report("held", request);
+    return RV_CONTINUE_ASYNC;
+  }
+  CefRefPtr<CefResourceHandler> GetResourceHandler(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+                                                   CefRefPtr<CefRequest> request) override {
+    if (!Has(request, "own")) return nullptr;
+    static char body[] = "<!doctype html><title>own</title>from the app";
+    CefResponse::HeaderMap headers;
+    if (Has(request, "cookies")) headers.emplace("Set-Cookie", "from=app");
+    return new CefStreamResourceHandler(
+        200, "OK", "text/html", headers,
+        CefStreamReader::CreateForData(body, sizeof(body) - 1));
+  }
+  CefRefPtr<CefResponseFilter> GetResourceResponseFilter(
+      CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest> request,
+      CefRefPtr<CefResponse>) override {
+    if (!Has(request, "filtered")) return nullptr;
+    Report("response-filter", request);
+    return new CopyFilter;
+  }
+  void OnResourceLoadComplete(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+                              CefRefPtr<CefRequest> request, CefRefPtr<CefResponse>,
+                              URLRequestStatus status, int64_t received) override {
+    auto fields = Event("request-complete", name_);
+    fields->SetString("url", request->GetURL());
+    fields->SetString("request", std::to_string(request->GetIdentifier()));
+    fields->SetInt("status", status);
+    fields->SetInt("received", static_cast<int>(received));
+    Emit(fields);
+  }
+  void OnProtocolExecution(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+                           CefRefPtr<CefRequest> request, bool& allow) override {
+    allow = false;
+    Report("protocol", request);
+  }
+
+  bool Continue() {
+    CefRefPtr<CefCallback> held;
+    {
+      std::lock_guard lock(mutex_);
+      held.swap(held_);
+    }
+    if (held) held->Continue();
+    return !!held;
+  }
+
+ private:
+  static bool Has(CefRefPtr<CefRequest> request, const char* word) {
+    return request->GetURL().ToString().find(word) != std::string::npos;
+  }
+  void Report(const char* event, CefRefPtr<CefRequest> request) {
+    auto fields = Event(event, name_);
+    fields->SetString("url", request->GetURL());
+    fields->SetString("request", std::to_string(request->GetIdentifier()));
+    Emit(fields);
+  }
+
+  const std::string name_;
+  std::mutex mutex_;
+  CefRefPtr<CefCallback> held_;
+  IMPLEMENT_REFCOUNTING(Requests);
+};
+
 class View;
 struct Context {
   CefRefPtr<CefRequestContext> request;
@@ -96,8 +215,8 @@ class View final : public CefClient,
                    public CefLoadHandler,
                    public CefRenderHandler {
  public:
-  View(std::string name, std::string folder)
-      : name_(std::move(name)), folder_(std::move(folder)) {}
+  View(std::string name, std::string folder, CefRefPtr<Requests> requests = nullptr)
+      : requests(std::move(requests)), name_(std::move(name)), folder_(std::move(folder)) {}
 
   CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
@@ -105,6 +224,7 @@ class View final : public CefClient,
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
+  CefRefPtr<CefRequestHandler> GetRequestHandler() override { return requests; }
 
   void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override {
     rect = CefRect(0, 0, 800, 600);
@@ -143,6 +263,19 @@ class View final : public CefClient,
     auto fields = Event("loaded", name_);
     fields->SetString("url", frame->GetURL());
     fields->SetInt("status", status);
+    Emit(fields);
+  }
+  void OnLoadError(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, ErrorCode error,
+                   const CefString&, const CefString& url) override {
+    if (!frame->IsMain()) return;
+    auto fields = Event("load-error", name_);
+    fields->SetString("url", url);
+    fields->SetInt("error", error);
+    Emit(fields);
+  }
+  void OnLoadingStateChange(CefRefPtr<CefBrowser>, bool loading, bool, bool) override {
+    auto fields = Event("loading", name_);
+    fields->SetBool("loading", loading);
     Emit(fields);
   }
   bool OnConsoleMessage(CefRefPtr<CefBrowser>, cef_log_severity_t,
@@ -219,6 +352,7 @@ class View final : public CefClient,
   }
   CefRefPtr<CefBrowser> browser() const { return browser_; }
 
+  const CefRefPtr<Requests> requests;
   bool allowed = true;
   std::string answer = "save";
   std::map<int, CefRefPtr<CefDownloadItemCallback>> controls;
@@ -333,8 +467,9 @@ void CreateContext(const std::string& name, const std::string& mode,
 }
 
 void CreateView(const std::string& name, const Context& context,
-                const std::string& url, const std::string& folder) {
-  CefRefPtr<View> view = new View(name, folder);
+                const std::string& url, const std::string& folder, bool requests) {
+  CefRefPtr<View> view =
+      new View(name, folder, requests ? CefRefPtr<Requests>(new Requests(name)) : nullptr);
   views[name] = view;
   CefWindowInfo info;
   info.SetAsWindowless(kNullWindowHandle);
@@ -377,7 +512,13 @@ void Perform(const std::string& line) {
     EmitResult("decay", name, contexts[name].profile->SetDecaySettings(
         command->GetInt("seconds"), ALLOY_DECAY_SINCE_LAST_VISIT));
   } else if (verb == "view") {
-    CreateView(name, contexts[text("context")], text("url"), text("folder"));
+    CreateView(name, contexts[text("context")], text("url"), text("folder"),
+               command->GetBool("requests"));
+  } else if (verb == "settle") {
+    // The answer comes after every task that the UI and the IO thread had open for each other.
+    CefPostTask(TID_IO, new Task([name] {
+      CefPostTask(TID_UI, new Task([name] { EmitResult("settled", name, true); }));
+    }));
   } else if (verb == "quit") {
     quitting = true;
     std::vector<CefRefPtr<CefBrowser>> open;
@@ -390,6 +531,8 @@ void Perform(const std::string& line) {
     EmitResult("no-view", name, false);
   } else if (CefRefPtr<View> view = found->second; verb == "load") {
     view->browser()->GetMainFrame()->LoadURL(text("url"));
+  } else if (verb == "continue") {
+    EmitResult("continued", name, view->requests && view->requests->Continue());
   } else if (verb == "script") {
     view->browser()->GetMainFrame()->ExecuteJavaScript(text("code"), "", 0);
   } else if (verb == "click") {

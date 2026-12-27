@@ -1,0 +1,110 @@
+--- a/libcef/browser/net_service/cookie_helper.cc
++++ b/libcef/browser/net_service/cookie_helper.cc
+@@ -10,6 +10,7 @@
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/storage_partition.h"
+ #include "content/public/common/url_constants.h"
++#include "mojo/public/cpp/bindings/callback_helpers.h"
+ #include "net/base/load_flags.h"
+ #include "net/cookies/cookie_options.h"
+ #include "net/cookies/cookie_util.h"
+@@ -128,11 +129,14 @@
+     return;
+   }
+ 
++  // The request waits for this answer, also if the network service is gone.
+   GetCookieManager(browser_context)
+       ->GetCookieList(
+           url, options, cookie_partition_key_collection,
+-          base::BindOnce(GetCookieListCallback, allow_cookie_callback,
+-                         std::move(done_callback)));
++          mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++              base::BindOnce(GetCookieListCallback, allow_cookie_callback,
++                             std::move(done_callback)),
++              net::CookieAccessResultList(), net::CookieAccessResultList()));
+ }
+ 
+ //
+@@ -195,17 +199,22 @@
+   // Make sure to wait for the loop to complete.
+   progress->num_cookie_lines_left_ = 1;
+ 
++  net::CookieInclusionStatus status;
++  status.AddExclusionReason(
++      net::CookieInclusionStatus::ExclusionReason::EXCLUDE_UNKNOWN_ERROR);
++
+   for (const auto& cookie : cookies) {
+     progress->num_cookie_lines_left_++;
+     cookie_manager->SetCanonicalCookie(
+         cookie, url, options,
+-        base::BindOnce(&SetCanonicalCookieCallback, base::Unretained(progress),
+-                       cookie));
++        // The request waits for every answer, also if the network service is
++        // gone.
++        mojo::WrapCallbackWithDefaultInvokeIfNotRun(
++            base::BindOnce(&SetCanonicalCookieCallback,
++                           base::Unretained(progress), cookie),
++            net::CookieAccessResult(status)));
+   }
+ 
+-  net::CookieInclusionStatus status;
+-  status.AddExclusionReason(
+-      net::CookieInclusionStatus::ExclusionReason::EXCLUDE_UNKNOWN_ERROR);
+   SetCanonicalCookieCallback(progress, net::CanonicalCookie(),
+                              net::CookieAccessResult(std::move(status)));
+ }
+--- a/libcef/browser/net_service/proxy_url_loader_factory.cc
++++ b/libcef/browser/net_service/proxy_url_loader_factory.cc
+@@ -349,6 +349,9 @@
+   // This is called when the original URLLoader has a connection error.
+   void OnURLLoaderError(uint32_t custom_reason, const std::string& description);
+ 
++  // Called when the pipe from the target closes before the request is complete.
++  void OnTargetLost();
++
+   // Call OnComplete on |target_client_|. If |wait_for_loader_error| is true
+   // then this object will wait for |proxied_loader_receiver_| to have a
+   // connection error before destructing.
+@@ -901,7 +904,13 @@
+ }
+ 
+ void InterceptedRequest::ContinueAfterIntercept() {
+-  if (!target_loader_ && target_factory_) {
++  if (!target_loader_) {
++    if (!target_factory_) {
++      // Nobody else will answer.
++      OnTargetLost();
++      return;
++    }
++
+     // Even if this request does not use the header client, future redirects
+     // might, so we need to set the option on the loader.
+     uint32_t options = options_ | network::mojom::kURLLoadOptionUseHeaderClient;
+@@ -909,6 +918,11 @@
+         target_loader_.BindNewPipeAndPassReceiver(), id_, options, request_,
+         proxied_client_receiver_.BindNewPipeAndPassRemote(),
+         traffic_annotation_);
++    // Also covers a |target_factory_| that is gone already: it drops the other
++    // end. Everything that the target sent before is delivered first, and
++    // OnComplete() closes the receiver.
++    proxied_client_receiver_.set_disconnect_handler(base::BindOnce(
++        &InterceptedRequest::OnTargetLost, base::Unretained(this)));
+     if (original_crendentials_mode_) {
+       // Restore the original |credentials_mode| value after calling
+       // CreateLoaderAndStart. This matches the logic in CorsURLLoader::
+@@ -1273,6 +1287,15 @@
+   }
+ }
+ 
++void InterceptedRequest::OnTargetLost() {
++  // The same errors as in BraveProxyingURLLoaderFactory.
++  CallOnComplete(
++      network::URLLoaderCompletionStatus(
++          request_.url.SchemeIsHTTPOrHTTPS() ? net::ERR_FAILED
++                                             : net::ERR_ABORTED),
++      false /* wait_for_loader_error */);
++}
++
+ void InterceptedRequest::CallOnComplete(
+     const network::URLLoaderCompletionStatus& status,
+     bool wait_for_loader_error) {

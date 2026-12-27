@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 //
 // Standalone SDK consumer: open one self-hosted https: site in a protected
-// guest although its certificate is not trusted. The app's rule is the site's
-// name and its address in the home network; everything else stays refused.
+// guest although its certificate is not trusted. The app's rule is the site it
+// was told to open, as scheme, host and port, and that site's address in the home
+// network. Everything else stays refused, also at the same address.
 // Compile strictly against an unpacked alloy-*-linux-x64 SDK archive, and run
 // with the site's URL and address: guest_certificates https://nas.home 192.168.1.5
 #include <condition_variable>
@@ -15,15 +16,40 @@
 
 #include "include/alloy/alloy_guest_session.h"
 #include "include/cef_api_hash.h"
+#include "include/cef_parser.h"
 
 namespace {
+
+// What a certificate belongs to. Paths and names of users do not matter.
+struct Site {
+  std::string scheme;
+  std::string host;
+  int port = 0;
+  bool operator==(const Site&) const = default;
+};
+
+// The https: site of |url|, with the same canonical spelling that a request
+// has. False for any other URL.
+bool ParseSite(const std::string& url, Site* site) {
+  CefURLParts parts;
+  if (!CefParseURL(url, parts)) {
+    return false;
+  }
+  const std::string port = CefString(&parts.port).ToString();
+  *site = {CefString(&parts.scheme).ToString(),
+           CefString(&parts.host).ToString(),
+           port.empty() ? 443 : std::stoi(port)};
+  return site->scheme == "https" && !site->host.empty();
+}
 
 class Example final : public AlloyGuestSessionHandler,
                       public AlloyGuestViewHandler,
                       public AlloyGuestCertificateHandler {
  public:
-  Example(std::string url, std::string address)
-      : url_(std::move(url)), address_(std::move(address)) {}
+  Example(std::string url, Site site, std::string address)
+      : url_(std::move(url)),
+        site_(std::move(site)),
+        address_(std::move(address)) {}
 
   bool Run() {
     auto settings = AlloyCreateGuestSettings("memory", "keep",
@@ -42,18 +68,21 @@ class Example final : public AlloyGuestSessionHandler,
   void OnCertificateRequest(
       CefRefPtr<AlloyGuestSession>,
       CefRefPtr<AlloyGuestCertificateRequest> request) override {
-    const std::string site = request->GetScheme().ToString() + "://" +
-                             request->GetHost().ToString() + ":" +
-                             std::to_string(request->GetPort());
+    const Site site{request->GetScheme().ToString(),
+                    request->GetHost().ToString(), request->GetPort()};
     const std::string address = request->GetAddress().ToString();
-    std::printf("%s at %s, error %d, SHA-256 %s\n", site.c_str(),
+    std::printf("%s://%s:%d at %s, error %d, SHA-256 %s\n",
+                site.scheme.c_str(), site.host.c_str(), site.port,
                 address.empty() ? "an unknown address" : address.c_str(),
                 request->GetError(),
                 request->GetFingerprint().ToString().c_str());
-    // An empty address is never a match. IsMainFrame keeps other pages from
-    // opening the site: only the app navigates this view.
+    // All of it has to match. A redirect or a link leads the view to other
+    // sites too, also to another port or name at the same address, and
+    // IsMainFrame is true for those as well: it only leaves out what a page
+    // loads into itself. An empty address is not known, so it never matches.
     const bool match = request->CanAccept() && request->IsMainFrame() &&
-                       !address.empty() && address == address_;
+                       site == site_ && !address.empty() &&
+                       address == address_;
     std::puts(match ? "Accepted" : "Refused");
     if (match) {
       request->Accept();
@@ -117,6 +146,7 @@ class Example final : public AlloyGuestSessionHandler,
 
  private:
   const std::string url_;
+  const Site site_;
   const std::string address_;
   // Used on the session's client sequence only, like every callback here.
   CefRefPtr<AlloyGuestSession> session_;
@@ -135,11 +165,12 @@ int main(int argc, char** argv) {
     std::fputs("SDK API hash mismatch\n", stderr);
     return 1;
   }
-  if (argc != 3) {
+  Site site;
+  if (argc != 3 || !ParseSite(argv[1], &site)) {
     std::fprintf(stderr, "usage: %s <https url> <address>\n", argv[0]);
     return 2;
   }
-  CefRefPtr<Example> example = new Example(argv[1], argv[2]);
+  CefRefPtr<Example> example = new Example(argv[1], site, argv[2]);
   if (!example->Run()) {
     std::fputs("Guest certificates example failed\n", stderr);
     return 1;

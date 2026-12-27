@@ -3,13 +3,22 @@
 import("//testing/test.gni")
 
 test("alloy_navigation_mock_unittests") {
-  sources = [ "navigation_mock_unittest.cc", "test_main.cc" ]
+  sources = [
+    "navigation_mock_unittest.cc",
+    "test_main.cc",
+    "//content/browser/renderer_host/render_widget_host_input_event_router_unittest.cc",
+  ]
+  configs += [ "//content:content_implementation" ]
   deps = [
     "//base/test:test_support",
+    "//components/input",
+    "//components/viz/host",
+    "//components/viz/test:test_support",
     "//content/test:test_support",
     "//mojo/core/embedder",
     "//services/network:alloy_buildflags",
     "//services/network/public/mojom",
     "//testing/gtest",
+    "//ui/aura:test_support",
   ]
 }

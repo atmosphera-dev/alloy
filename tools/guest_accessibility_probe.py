@@ -523,9 +523,7 @@ def order_paste(out, evidence, base, server):
 
 
 def order_wheel(out, evidence, base, server, rounds=100):
-    """Wheel events leave the browser one by one. An element action follows the last one.
-
-    On one page: Chromium can drop a wheel event right after a navigation, when the scrolling of the old page ends."""
+    """Wheel events leave the browser one by one. An element action follows the last one."""
     page = OrderPage(out, evidence, base, server)
     try:
         with busy_machine():
@@ -533,6 +531,26 @@ def order_wheel(out, evidence, base, server, rounds=100):
                 actions = [*(page.send('wheel', x=340, y=40, delta=-120) for _ in range(3)), page.element('Press')]
                 assert [page.outcome(action) for action in actions] == ['accepted'] * len(actions), count
                 page.saw('press', second='old', wheel=str(360 * count))
+        page.client.close(endpoints=3)
+        return {'rounds': rounds}
+    finally:
+        page.dispose()
+
+
+def order_wheel_navigation(out, evidence, base, server, rounds=5):
+    """Half a second after its last wheel event the page before ends its scrolling. The new page goes on with its own."""
+    page = OrderPage(out, evidence, base, server)
+    try:
+        for count in range(1, rounds + 1):
+            assert page.outcome(page.send('wheel', x=340, y=40, delta=-120)) == 'accepted'
+            with server.lock:
+                server.receipts.clear()
+            page.load(f'{base}/order.html?{count}')
+            for _ in range(20):  # Closer together than half a second, so this is one scrolling.
+                assert page.outcome(page.send('wheel', x=340, y=40, delta=-120)) == 'accepted'
+                time.sleep(0.05)
+            assert page.outcome(page.element('Press')) == 'accepted'
+            page.saw('press', second='old', wheel=str(120 * 20))
         page.client.close(endpoints=3)
         return {'rounds': rounds}
     finally:
@@ -733,7 +751,7 @@ def main():
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--case', choices=('native', 'scroll-visible', 'many-frames', 'starts', 'popup-starts',
                                            'order-waits', 'order-restart', 'order-paste', 'order-list', 'order-wheel',
-                                           'order-sequences'),
+                                           'order-wheel-navigation', 'order-sequences'),
                         help='run one part of tree-actions alone')
     args = parser.parse_args()
     out = args.out.resolve()
@@ -763,6 +781,7 @@ def main():
         'order-paste': lambda: order_paste(out, evidence / 'order-paste', base, server),
         'order-list': lambda: order_list(out, evidence / 'order-list', base, server),
         'order-wheel': lambda: order_wheel(out, evidence / 'order-wheel', base, server),
+        'order-wheel-navigation': lambda: order_wheel_navigation(out, evidence / 'order-wheel-navigation', base, server),
         'order-sequences': lambda: order_sequences(out, evidence / 'order-sequences', base, server),
     }
     try:

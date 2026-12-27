@@ -1772,6 +1772,11 @@
       "patch": "cef/0312-end-a-request-without-a-target.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0313-late-wheel-end-of-a-replaced-view.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

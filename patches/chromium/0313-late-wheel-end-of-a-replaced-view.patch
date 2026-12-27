@@ -1,0 +1,146 @@
+--- a/components/input/render_widget_host_input_event_router.cc
++++ b/components/input/render_widget_host_input_event_router.cc
+@@ -416,6 +416,10 @@
+     wheel_target_ = nullptr;
+   }
+ 
++  if (view == wheel_root_view_) {
++    wheel_root_view_ = nullptr;
++  }
++
+   if (view == mouse_capture_target_) {
+     mouse_capture_target_ = nullptr;
+   }
+@@ -822,10 +826,23 @@
+               PhaseToString(mouse_wheel_event.momentum_phase), "target",
+               static_cast<void*>(target), "wheel_target_",
+               static_cast<void*>(wheel_target_));
++  const bool sequence_ends =
++      mouse_wheel_event.phase == blink::WebMouseWheelEvent::kPhaseEnded ||
++      mouse_wheel_event.momentum_phase ==
++          blink::WebMouseWheelEvent::kPhaseEnded;
+   if (!root_view->IsPointerLocked()) {
+     if (mouse_wheel_event.phase == blink::WebMouseWheelEvent::kPhaseBegan ||
+         mouse_wheel_event.phase == blink::WebMouseWheelEvent::kPhaseMayBegin) {
+       wheel_target_ = target;
++      wheel_root_view_ = root_view;
++    } else if (sequence_ends && wheel_root_view_ &&
++               wheel_root_view_ != root_view) {
++      // The timer of a view that a navigation has replaced ends its sequence
++      // late. Another view scrolls by now, and its sequence goes on.
++      root_view->WheelEventAck(
++          mouse_wheel_event,
++          blink::mojom::InputEventResultState::kNoConsumerExists);
++      return;
+     } else {
+       if (wheel_target_) {
+         // If middle click autoscroll is in progress, browser routes all input
+@@ -834,11 +851,7 @@
+         DCHECK(!target || event_targeter_->is_auto_scroll_in_progress());
+         if (!event_targeter_->is_auto_scroll_in_progress())
+           target = wheel_target_;
+-      } else if ((mouse_wheel_event.phase ==
+-                      blink::WebMouseWheelEvent::kPhaseEnded ||
+-                  mouse_wheel_event.momentum_phase ==
+-                      blink::WebMouseWheelEvent::kPhaseEnded) &&
+-                 bubbling_gesture_scroll_target_) {
++      } else if (sequence_ends && bubbling_gesture_scroll_target_) {
+         // Send a GSE to the bubbling target and cancel scroll bubbling since
+         // the wheel target view is destroyed and the wheel end event won't get
+         // processed.
+@@ -848,6 +861,9 @@
+   }
+ 
+   if (!target) {
++    if (sequence_ends) {
++      wheel_root_view_ = nullptr;
++    }
+     root_view->WheelEventAck(
+         mouse_wheel_event,
+         blink::mojom::InputEventResultState::kNoConsumerExists);
+@@ -867,10 +883,9 @@
+   event.SetPositionInWidget(point_in_target.x(), point_in_target.y());
+   target->ProcessMouseWheelEvent(event, latency);
+ 
+-  if (mouse_wheel_event.phase == blink::WebMouseWheelEvent::kPhaseEnded ||
+-      mouse_wheel_event.momentum_phase ==
+-          blink::WebMouseWheelEvent::kPhaseEnded) {
++  if (sequence_ends) {
+     wheel_target_ = nullptr;
++    wheel_root_view_ = nullptr;
+   }
+ }
+ 
+--- a/components/input/render_widget_host_input_event_router.h
++++ b/components/input/render_widget_host_input_event_router.h
+@@ -434,6 +434,8 @@
+   raw_ptr<RenderWidgetHostViewInput> bubbling_gesture_scroll_origin_ = nullptr;
+   // Used to target wheel events for the duration of a scroll.
+   raw_ptr<RenderWidgetHostViewInput> wheel_target_ = nullptr;
++  // The root view that the current wheel scroll sequence began on.
++  raw_ptr<RenderWidgetHostViewInput> wheel_root_view_ = nullptr;
+   // Maintains the same target between mouse down and mouse up.
+   raw_ptr<RenderWidgetHostViewInput> mouse_capture_target_ = nullptr;
+   // There is no mouse capture set if a mouse down event dispatches to main
+--- a/content/browser/renderer_host/render_widget_host_input_event_router_unittest.cc
++++ b/content/browser/renderer_host/render_widget_host_input_event_router_unittest.cc
+@@ -2218,6 +2218,59 @@
+   EXPECT_EQ(nullptr, wheel_target());
+ }
+ 
++// A navigation can leave the old root view alive, for example in the
++// back-forward cache. The timer that ends its scrolling must not end the
++// scrolling of the new root view.
++TEST_F(RenderWidgetHostInputEventRouterTest, LateWheelEndOfAnotherRootView) {
++  auto process = std::make_unique<MockRenderProcessHost>(browser_context_.get());
++  auto group = base::WrapRefCounted(
++      SiteInstanceGroup::CreateForTesting(browser_context_.get(), process.get()));
++  const auto routing_id = process->GetNextRoutingID();
++  auto widget = RenderWidgetHostFactory::Create(
++      /*frame_tree=*/nullptr, delegate_.get(),
++      RenderWidgetHostImpl::DefaultFrameSinkId(*group, routing_id),
++      group->GetSafeRef(), routing_id,
++      /*hidden=*/false, /*renderer_initiated_creation=*/false);
++  widget->SetViewIsFrameSinkIdOwner(true);
++  auto new_root = std::make_unique<MockRootRenderWidgetHostView>(widget.get());
++  view_root_->SetHittestResult(view_root_.get(), false);
++  new_root->SetHittestResult(new_root.get(), false);
++
++  const auto route = [&](MockRootRenderWidgetHostView* root,
++                         blink::WebMouseWheelEvent::Phase phase) {
++    blink::WebMouseWheelEvent event(
++        blink::WebInputEvent::Type::kMouseWheel,
++        blink::WebInputEvent::kNoModifiers,
++        blink::WebInputEvent::GetStaticTimeStampForTests());
++    event.SetPositionInWidget(gfx::PointF(20, 21));
++    event.delta_y =
++        phase == blink::WebMouseWheelEvent::kPhaseEnded ? 0 : 10;
++    event.phase = phase;
++    rwhier()->RouteMouseWheelEvent(root, &event, ui::LatencyInfo());
++  };
++
++  route(view_root_.get(), blink::WebMouseWheelEvent::kPhaseBegan);
++  EXPECT_EQ(view_root_.get(), wheel_target());
++  route(new_root.get(), blink::WebMouseWheelEvent::kPhaseBegan);
++  EXPECT_EQ(new_root.get(), wheel_target());
++  route(view_root_.get(), blink::WebMouseWheelEvent::kPhaseEnded);
++  EXPECT_EQ(new_root.get(), wheel_target());
++  route(new_root.get(), blink::WebMouseWheelEvent::kPhaseChanged);
++  EXPECT_EQ(new_root.get(), wheel_target());
++  route(new_root.get(), blink::WebMouseWheelEvent::kPhaseEnded);
++  EXPECT_EQ(nullptr, wheel_target());
++
++  // The end of a sequence that nothing followed still counts.
++  route(view_root_.get(), blink::WebMouseWheelEvent::kPhaseBegan);
++  route(view_root_.get(), blink::WebMouseWheelEvent::kPhaseEnded);
++  EXPECT_EQ(nullptr, wheel_target());
++
++  new_root.reset();
++  widget.reset();
++  group.reset();
++  process->Cleanup();
++}
++
+ // Regression test for crbug.com/567673405. When a view that is the current
+ // scroll bubbling target is destroyed with an unacked touch event in the
+ // queue, events generated while flushing the queue must not cancel scroll

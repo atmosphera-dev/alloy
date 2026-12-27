@@ -489,12 +489,16 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
       queued = request && (data->GetBool("accept") ? request->Accept(Text(data, "text"), source, capture)
                                                    : request->Dismiss(source, capture));
     } else if (op == "devtools") {
-      if (!devtools_ && view) {
-        devtools_ = view->GetDevTools();
-        if (devtools_ && !devtools_->Start(new DevTools)) devtools_ = nullptr;
+      CefRefPtr<AlloyGuestDevTools> devtools;
+      { std::lock_guard lock(mutex_); devtools = devtools_; }
+      if (!devtools && view) {
+        devtools = view->GetDevTools();
+        if (devtools && !devtools->Start(new DevTools)) devtools = nullptr;
+        std::lock_guard lock(mutex_);
+        if (!closed_) devtools_ = devtools;
       }
       const auto message = Text(data, "message");
-      queued = devtools_ && devtools_->SendMessage(message.data(), message.size());
+      queued = devtools && devtools->SendMessage(message.data(), message.size());
     } else if (op == "fullscreen-decide") {
       CefRefPtr<AlloyGuestFullscreenRequest> request;
       bool retired = false;

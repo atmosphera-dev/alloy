@@ -147,6 +147,9 @@ dialog at a time.
 | 3 | The app does not implement the callback, drops the request, or stops the endpoint; the view has no endpoint | No; a page that is left goes. As in Alloy 0.3.0 |
 | 4 | A navigation, the end of the view or its renderer, `Page.handleJavaScriptDialog` through [DevTools](guest-devtools.md) | The request ends: `OnRequestEnded` with `retired`. Close the prompt; a later answer is refused |
 
+The receipt of an answer in the interaction feed contains the text of the answer, as
+receipts of typed text do. Keep that in mind before you record or show the feed.
+
 A new view size does not end a dialog. `Navigate`, `Stop`, `Reload` and `Close` work while
 one is open.
 

@@ -35,6 +35,58 @@ class AlloySiteRecord : public virtual CefBaseRefCounted {
 };
 
 ///
+/// EXPERIMENTAL: Copied summary of what one site has stored. Retaining it does
+/// not retain record access or a key.
+///
+/*--cef(source=library,added=experimental)--*/
+class AlloySiteRecordDetails : public virtual CefBaseRefCounted {
+ public:
+  ///
+  /// The record's domain, as in AlloySiteRecord.
+  ///
+  /*--cef()--*/
+  virtual CefString GetDomain() = 0;
+
+  ///
+  /// Bytes of all files in the record before encryption: cookies, site storage
+  /// and settings, with the unused space of their databases. Data that only lives
+  /// in memory is not included. The encrypted files on disk take more.
+  ///
+  /*--cef()--*/
+  virtual int64_t GetStoredSize() = 0;
+
+  ///
+  /// Cookies of the site with an expiry time. The record keeps them, unless a
+  /// setting ends the site's cookies with the session. -1 if not known: the profile
+  /// has no request context, or the network process ended while it was asked.
+  ///
+  /*--cef()--*/
+  virtual int GetStoredCookieCount() = 0;
+
+  ///
+  /// Cookies of the site without an expiry time, which end with the request
+  /// context. -1 if not known.
+  ///
+  /*--cef()--*/
+  virtual int GetSessionCookieCount() = 0;
+};
+
+///
+/// EXPERIMENTAL: Completion of GetSiteRecordDetails on browser UI. |details| is
+/// NULL unless |result| is OK, and also on OK if the site has no record.
+///
+/*--cef(source=client,added=experimental)--*/
+class AlloySiteRecordDetailsCallback : public virtual CefBaseRefCounted {
+ public:
+  ///
+  /// Complete the request with |result| and |details|. May reenter.
+  ///
+  /*--cef(optional_param=details)--*/
+  virtual void OnComplete(alloy_site_settings_result_t result,
+                          CefRefPtr<AlloySiteRecordDetails> details) = 0;
+};
+
+///
 /// EXPERIMENTAL: Site-record enumeration completion on browser UI. On OK,
 /// |records| is a copied snapshot of the live site catalogue, not a subscription.
 /// Failure/cancellation returns an empty vector, never a partial catalogue.
@@ -301,6 +353,19 @@ class AlloyProfile : public virtual CefBaseRefCounted {
   ///
   /*--cef()--*/
   virtual bool ListSiteRecords(CefRefPtr<AlloySiteRecordsCallback> callback) = 0;
+
+  ///
+  /// Sum up what the record containing |site_url| holds. Thread, queue and result
+  /// rules as for ListSiteRecords; does not create a record or count as a visit.
+  /// An address that can have no record, such as about:blank, reports INVALID. A
+  /// deletion or lock that overtakes the request reports CANCELLED; a request made
+  /// during a deletion is answered after it. Ask per site: a list of all sites
+  /// would read all of them.
+  ///
+  /*--cef()--*/
+  virtual bool GetSiteRecordDetails(
+      const CefString& site_url,
+      CefRefPtr<AlloySiteRecordDetailsCallback> callback) = 0;
 
   ///
   /// Delete the R16 record containing |site_url|. Browser UI only. True means

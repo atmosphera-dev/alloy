@@ -165,7 +165,8 @@ Unrelated records and user-selected external files are preserved. `LockAsync`
 revokes the original context's keys, native owners and preference caches before
 completion. Unlocking does not reauthorize an old context.
 
-`ListSiteRecords` returns owned domain/last-visit snapshots; `DeleteAllSiteRecords`
+`ListSiteRecords` returns owned domain/last-visit snapshots, `GetSiteRecordDetails`
+the size and cookie counts of one record; `DeleteAllSiteRecords`
 holds a write/create fence through whole-profile site retirement, not through
 navigation. Profile-wide configuration survives. See [site records](site-records.md)
 for callback ordering and the honest deletion boundary. [Decay](profile-decay.md)

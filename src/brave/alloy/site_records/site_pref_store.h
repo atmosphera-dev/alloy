@@ -60,6 +60,13 @@ class SitePrefStore final : public NativePrefSource {
   void InitializeAsync(Completion completion);
   void FlushAsync(Completion completion);
   void ListRecordsAsync(base::OnceCallback<void(FileStatus, std::vector<RecordInfo>)> completion);
+  // Changes when a site is deleted or decays, and with a lock.
+  base::UnguessableToken admission() const { return admission_; }
+  // The record of `site` and the length of its files, or kNotFound. For an answer
+  // that has a first part: kCancelled if `since`, the admission() before that part,
+  // is over.
+  void GetRecordSizeAsync(GURL site, base::UnguessableToken since,
+      base::OnceCallback<void(FileStatus, std::string domain, uint64_t bytes)> completion);
   void SetFirstPartyEmbedsAsync(GURL outer, std::vector<GURL> embedded, Completion completion);
   void GetFirstPartyEmbedsAsync(GURL outer,
       base::OnceCallback<void(FileStatus, std::vector<std::string>)> completion);

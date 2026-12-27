@@ -67,14 +67,18 @@ struct SitePrefStore::State {
   RecordDeletion deletion = RecordDeletion::kDeleted;
   GURL retired_site;
   std::vector<RecordInfo> records;
+  uint64_t record_size = 0;
   bool all_empty = false;
 };
 
 struct SitePrefStore::Request {
   enum Kind { kInitialize, kFlush, kEmbeds, kPreferred, kDelete, kQuery, kVisit, kDecay,
-              kList, kDeleteAll, kEndDeleteAll } kind;
+              kList, kSize, kDeleteAll, kEndDeleteAll } kind;
   explicit Request(Kind kind) : kind(kind) {}
+  // Answers from what is stored. Changes nothing, also during a deletion of all sites.
+  static bool OnlyReads(Kind kind) { return kind == kQuery || kind == kList || kind == kSize; }
   base::UnguessableToken admission;
+  base::UnguessableToken since;  // The admission it counts for, if not the current one.
   uint64_t mutation = 0;
   PreferredVersion expected;
   PreferredVersion before;
@@ -91,6 +95,7 @@ struct SitePrefStore::Request {
   base::OnceCallback<void(FileStatus, PreferredVersion, RecordDeletion,
                           std::vector<std::string>)> reply;
   base::OnceCallback<void(FileStatus, std::vector<RecordInfo>)> records_reply;
+  base::OnceCallback<void(FileStatus, std::string, uint64_t)> size_reply;
 };
 
 class SitePrefStore::IO {
@@ -130,8 +135,7 @@ class SitePrefStore::IO {
       state.all_empty = status == FileStatus::kOk && records.empty();
       return state;
     }
-    if (status == FileStatus::kOk && kind != Request::kInitialize &&
-        kind != Request::kQuery && kind != Request::kList) {
+    if (status == FileStatus::kOk && kind != Request::kInitialize && !Request::OnlyReads(kind)) {
       store_->ApplySnapshot(std::move(values));
       if (kind == Request::kEmbeds) status = store_->SetFirstPartyEmbeds(site, embeds);
       else if (kind == Request::kPreferred) status = store_->SetPreferredApps(entries);
@@ -159,6 +163,14 @@ class SitePrefStore::IO {
     if (status == FileStatus::kOk && kind == Request::kList) {
       state.status = files_->ListRecords(&state.records);
       if (state.status != FileStatus::kOk && state.status != FileStatus::kDenied)
+        state.failure = state.status;
+    }
+    if (status == FileStatus::kOk && kind == Request::kSize) {
+      RecordInfo record;
+      state.status = files_->ResolveRecord(site, url::Origin::Create(site), false, &record);
+      if (state.status == FileStatus::kOk) state.status = files_->RecordSize(record.id, &state.record_size);
+      if (state.status == FileStatus::kOk) state.records.push_back(std::move(record));
+      else if (state.status != FileStatus::kNotFound && !IsAdmissionRefusal(state.status))
         state.failure = state.status;
     }
     state.ticket = ticket;
@@ -470,7 +482,7 @@ void SitePrefStore::BackendClosed() {
 /// Serialize requests and asynchronously refuse new mutations during delete-all.
 void SitePrefStore::Enqueue(std::unique_ptr<Request> request) {
   if (deleting_all_ && request->kind != Request::kDeleteAll && request->kind != Request::kEndDeleteAll &&
-      request->kind != Request::kList && request->kind != Request::kQuery &&
+      !Request::OnlyReads(request->kind) &&
       request->kind != Request::kInitialize && request->kind != Request::kFlush) {
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, base::BindOnce(
         [](std::unique_ptr<Request> request) {
@@ -479,7 +491,7 @@ void SitePrefStore::Enqueue(std::unique_ptr<Request> request) {
         }, std::move(request)));
     return;
   }
-  request->admission = admission_;
+  request->admission = request->since.is_empty() ? admission_ : request->since;
   requests_.push_back(std::move(request));
   Pump();
 }
@@ -670,6 +682,11 @@ void SitePrefStore::Complete(std::unique_ptr<Request> request, bool from_backend
     if (status != FileStatus::kOk) state.records.clear();
     std::move(request->records_reply).Run(status, std::move(state.records));
   }
+  if (request->size_reply) {
+    const bool found = status == FileStatus::kOk && !state.records.empty();
+    std::move(request->size_reply).Run(status, found ? state.records.front().domain : std::string(),
+                                       found ? state.record_size : 0);
+  }
   if (request->reply) std::move(request->reply).Run(status, published, state.deletion, std::move(domains));
   if (end_all) {
     auto end = std::make_unique<Request>(Request::kEndDeleteAll);
@@ -686,6 +703,14 @@ void SitePrefStore::ListRecordsAsync(
     base::OnceCallback<void(FileStatus, std::vector<RecordInfo>)> completion) {
   auto request = std::make_unique<Request>(Request::kList);
   request->records_reply = std::move(completion);
+  Enqueue(std::move(request));
+}
+void SitePrefStore::GetRecordSizeAsync(GURL site, base::UnguessableToken since,
+    base::OnceCallback<void(FileStatus, std::string, uint64_t)> completion) {
+  auto request = std::make_unique<Request>(Request::kSize);
+  request->site = std::move(site);
+  request->since = since;
+  request->size_reply = std::move(completion);
   Enqueue(std::move(request));
 }
 void SitePrefStore::InitializeAsync(Completion completion) {

@@ -56,8 +56,9 @@ class AlloySiteRecordDetails : public virtual CefBaseRefCounted {
   virtual int64_t GetStoredSize() = 0;
 
   ///
-  /// Cookies of the site that the record keeps. -1 if not known: the profile has no
-  /// request context, or the network process ended while it was asked.
+  /// Cookies of the site with an expiry time. The record keeps them, unless a
+  /// setting ends the site's cookies with the session. -1 if not known: the profile
+  /// has no request context, or the network process ended while it was asked.
   ///
   /*--cef()--*/
   virtual int GetStoredCookieCount() = 0;
@@ -356,9 +357,10 @@ class AlloyProfile : public virtual CefBaseRefCounted {
   ///
   /// Sum up what the record containing |site_url| holds. Thread, queue and result
   /// rules as for ListSiteRecords; does not create a record or count as a visit.
-  /// An address without a site record reports INVALID, a record that is being
-  /// deleted CONFLICT, and a deletion or lock that overtakes the request
-  /// CANCELLED. Ask per site: a list of all sites would read all of them.
+  /// An address that can have no record, such as about:blank, reports INVALID. A
+  /// deletion or lock that overtakes the request reports CANCELLED; a request made
+  /// during a deletion is answered after it. Ask per site: a list of all sites
+  /// would read all of them.
   ///
   /*--cef()--*/
   virtual bool GetSiteRecordDetails(

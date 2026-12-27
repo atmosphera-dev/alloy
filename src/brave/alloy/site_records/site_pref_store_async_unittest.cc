@@ -264,7 +264,7 @@ TEST_F(SitePrefStoreAsyncTest, RecordSizeFollowsQueuedWritesAndCreatesNothing) {
   Initialize();
   std::vector<std::string> answers;
   const auto ask = [&](const GURL& site) {
-    store_->GetRecordSizeAsync(site, base::BindLambdaForTesting(
+    store_->GetRecordSizeAsync(site, {}, base::BindLambdaForTesting(
         [&](FileStatus status, std::string domain, uint64_t bytes) {
           EXPECT_EQ(status == FileStatus::kOk, bytes > 0);
           answers.push_back(status == FileStatus::kOk ? domain : status == FileStatus::kNotFound ? "none" : "failed");
@@ -277,6 +277,29 @@ TEST_F(SitePrefStoreAsyncTest, RecordSizeFollowsQueuedWritesAndCreatesNothing) {
   tasks_.RunUntilIdle();
   EXPECT_EQ((std::vector<std::string>{"none", "alpha.test", "none", "failed"}), answers);
   EXPECT_EQ(FileStatus::kOk, store_->last_status());
+}
+
+TEST_F(SitePrefStoreAsyncTest, RecordSizeIsCancelledWhenADeletionCameAfterTheFirstPart) {
+  Initialize(); ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {b_}));
+  const auto since = store_->admission();
+  std::vector<FileStatus> answers;
+  const auto ask = [&](base::UnguessableToken part) {
+    store_->GetRecordSizeAsync(a_, part, base::BindLambdaForTesting(
+        [&](FileStatus status, std::string domain, uint64_t bytes) {
+          EXPECT_EQ(status == FileStatus::kOk, domain == "alpha.test" && bytes > 0);
+          answers.push_back(status);
+        }));
+    tasks_.RunUntilIdle();
+  };
+  ask(since);
+  RecordDeletion deleted;
+  ASSERT_EQ(FileStatus::kOk, store_->DeleteSite(a_, [] {}, &deleted));
+  ask(since);
+  // The site is back: its size does not belong to what was counted before.
+  ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {b_}));
+  ask(since);
+  ask(store_->admission());
+  EXPECT_EQ((std::vector{FileStatus::kOk, FileStatus::kCancelled, FileStatus::kCancelled, FileStatus::kOk}), answers);
 }
 
 TEST_F(SitePrefStoreAsyncTest, RecordListNeverReturnsTheOldOrReplacementUnlockCatalogue) {

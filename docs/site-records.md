@@ -40,13 +40,15 @@ Native C owns each delivered record reference and frees userfree domain strings.
 `GetSiteRecordDetails(site_url, callback)` sums up one record under the same rules.
 `AlloySiteRecordDetails` has the domain, `GetStoredSize()`, `GetStoredCookieCount()`
 and `GetSessionCookieCount()`. OK without details means that the site has no record.
+A deletion that begins meanwhile, of any site, cancels the request; ask again.
 
 The size is that of the record's files before encryption: cookies, `localStorage`,
 IndexedDB, buckets and settings, with the unused space of their databases. The files on
 disk take more. What the site keeps in memory only is not in it, and `localStorage`
 follows some seconds after the page wrote it. While a database is being written, the
 size can be larger for a moment. Stored cookies are those with an expiry
-time; session cookies end with the request context. Both are -1 if they are not known,
+time; the record keeps them unless a setting makes the site's cookies end with the
+session. Session cookies end with the request context. Both are -1 if they are not known,
 because the profile has no request context or the network process ended meanwhile.
 Pages that the user visited are remembered in memory only and end with the context.
 

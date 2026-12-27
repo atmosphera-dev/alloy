@@ -1140,13 +1140,15 @@ class AlloyProfileImpl final : public AlloyProfile {
       }, RetainForReply(), !!prefs, std::move(callback)));
       return true;
     }
-    // The record last: a deletion that began meanwhile then says so.
+    // Both parts are of the same record: a deletion in between cancels the second.
     auto* store = prefs.get();
+    const auto since = store->admission();
     CountSiteCookies(store, domain, base::BindOnce(
         [](base::OnceClosure release, scoped_refptr<sr::SitePrefStore> prefs, GURL url,
+           base::UnguessableToken since,
            CefRefPtr<AlloySiteRecordDetailsCallback> callback, std::optional<sr::CookieCounts> cookies) {
           auto* store = prefs.get();
-          store->GetRecordSizeAsync(std::move(url), base::BindOnce(
+          store->GetRecordSizeAsync(std::move(url), since, base::BindOnce(
               [](base::OnceClosure release, scoped_refptr<sr::SitePrefStore> prefs,
                  CefRefPtr<AlloySiteRecordDetailsCallback> callback, std::optional<sr::CookieCounts> cookies,
                  sr::FileStatus status, std::string domain, uint64_t bytes) {
@@ -1159,7 +1161,7 @@ class AlloyProfileImpl final : public AlloyProfile {
                   details = new AlloySiteRecordDetailsImpl(std::move(domain), bytes, cookies);
                 callback->OnComplete(SettingsResult(status), details);
               }, std::move(release), prefs, std::move(callback), cookies));
-        }, RetainForReply(), prefs, url, std::move(callback)));
+        }, RetainForReply(), prefs, url, since, std::move(callback)));
     return true;
   }
   /// Retire every site through the native barrier while retaining profile and callback ownership.

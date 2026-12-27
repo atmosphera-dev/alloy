@@ -78,6 +78,7 @@ struct SitePrefStore::Request {
   // Answers from what is stored. Changes nothing, also during a deletion of all sites.
   static bool OnlyReads(Kind kind) { return kind == kQuery || kind == kList || kind == kSize; }
   base::UnguessableToken admission;
+  base::UnguessableToken since;  // The admission it counts for, if not the current one.
   uint64_t mutation = 0;
   PreferredVersion expected;
   PreferredVersion before;
@@ -490,7 +491,7 @@ void SitePrefStore::Enqueue(std::unique_ptr<Request> request) {
         }, std::move(request)));
     return;
   }
-  request->admission = admission_;
+  request->admission = request->since.is_empty() ? admission_ : request->since;
   requests_.push_back(std::move(request));
   Pump();
 }
@@ -704,10 +705,11 @@ void SitePrefStore::ListRecordsAsync(
   request->records_reply = std::move(completion);
   Enqueue(std::move(request));
 }
-void SitePrefStore::GetRecordSizeAsync(GURL site,
+void SitePrefStore::GetRecordSizeAsync(GURL site, base::UnguessableToken since,
     base::OnceCallback<void(FileStatus, std::string, uint64_t)> completion) {
   auto request = std::make_unique<Request>(Request::kSize);
   request->site = std::move(site);
+  request->since = since;
   request->size_reply = std::move(completion);
   Enqueue(std::move(request));
 }

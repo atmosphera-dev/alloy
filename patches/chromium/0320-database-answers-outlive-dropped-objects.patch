@@ -1,0 +1,187 @@
+--- a/third_party/blink/renderer/modules/cache_storage/cache_storage.cc
++++ b/third_party/blink/renderer/modules/cache_storage/cache_storage.cc
+@@ -304,8 +304,10 @@
+                                          base::OnceCallback<void()> callback) {
+   DCHECK(context->IsWindow() || context->IsWorkerGlobalScope());
+ 
++  // The page may keep nothing but the promise. Once it is allowed, an operation
++  // holds this object by `ever_used_`.
+   auto wrapped_callback = blink::BindOnce(
+-      &CacheStorage::OnCacheStorageAllowed, WrapWeakPersistent(this),
++      &CacheStorage::OnCacheStorageAllowed, WrapPersistent(this),
+       std::move(callback), WrapPersistent(resolver));
+ 
+   if (allowed_.has_value()) {
+--- a/third_party/blink/renderer/modules/file_system_access/file_system_file_handle.cc
++++ b/third_party/blink/renderer/modules/file_system_access/file_system_file_handle.cc
+@@ -147,12 +147,12 @@
+ 
+   auto on_allowed_callback =
+       BindOnce(&FileSystemFileHandle::CreateSyncAccessHandleImpl,
+-               WrapWeakPersistent(this), WrapPersistent(options),
++               WrapPersistent(this), WrapPersistent(options),
+                WrapPersistent(resolver));
+ 
+   auto on_got_storage_access_status_cb =
+       blink::BindOnce(&FileSystemFileHandle::OnGotFileSystemStorageAccessStatus,
+-                      WrapWeakPersistent(this), WrapPersistent(resolver),
++                      WrapPersistent(this), WrapPersistent(resolver),
+                       std::move(on_allowed_callback));
+ 
+   if (storage_access_status_.has_value()) {
+--- a/third_party/blink/renderer/modules/indexeddb/idb_database.cc
++++ b/third_party/blink/renderer/modules/indexeddb/idb_database.cc
+@@ -50,6 +50,7 @@
+ #include "third_party/blink/renderer/modules/indexeddb/idb_any.h"
+ #include "third_party/blink/renderer/modules/indexeddb/idb_cursor.h"
+ #include "third_party/blink/renderer/modules/indexeddb/idb_event_dispatcher.h"
++#include "third_party/blink/renderer/modules/indexeddb/idb_factory.h"
+ #include "third_party/blink/renderer/modules/indexeddb/idb_index.h"
+ #include "third_party/blink/renderer/modules/indexeddb/idb_key_path.h"
+ #include "third_party/blink/renderer/modules/indexeddb/idb_key_range.h"
+@@ -199,6 +200,7 @@
+ }
+ 
+ void IDBDatabase::Trace(Visitor* visitor) const {
++  visitor->Trace(factory_);
+   visitor->Trace(database_remote_);
+   visitor->Trace(shared_connection_);
+   visitor->Trace(version_change_transaction_);
+@@ -220,6 +222,11 @@
+   metadata_ = metadata;
+ }
+ 
++void IDBDatabase::HoldFactory(IDBFactory* factory) {
++  DCHECK(IsConnectionOpen());
++  factory_ = factory;
++}
++
+ void IDBDatabase::SetDatabaseMetadata(const IDBDatabaseMetadata& metadata) {
+   metadata_.CopyFrom(metadata);
+ }
+@@ -575,6 +582,7 @@
+   if (callbacks_receiver_.is_bound()) {
+     callbacks_receiver_.reset();
+   }
++  factory_ = nullptr;
+ }
+ 
+ void IDBDatabase::Dispose() {
+@@ -681,6 +689,7 @@
+     ClearExternalMemory();
+     database_remote_.reset();
+   }
++  factory_ = nullptr;
+ }
+ 
+ void IDBDatabase::ContextEnteredBackForwardCache() {
+--- a/third_party/blink/renderer/modules/indexeddb/idb_database.h
++++ b/third_party/blink/renderer/modules/indexeddb/idb_database.h
+@@ -56,6 +56,7 @@
+ 
+ class ExceptionState;
+ class ExecutionContext;
++class IDBFactory;
+ class ScriptState;
+ class V8UnionStringOrStringSequence;
+ class SharedIDBDatabaseConnection;
+@@ -87,6 +88,11 @@
+   // Overwrites the database metadata, including object store and index
+   // metadata. Used to pass metadata to the database when it is opened.
+   void SetMetadata(const IDBDatabaseMetadata&);
++
++  // This connection and its transactions are associated with the pipe of
++  // `factory`, which closes when the factory is collected. The page may have
++  // nothing left but the connection, so it holds the factory while it is open.
++  void HoldFactory(IDBFactory* factory);
+   SharedIDBDatabaseConnection* shared_connection_for_testing() const {
+     return shared_connection_.Get();
+   }
+@@ -310,6 +316,7 @@
+   void ClearExternalMemory();
+ 
+   IDBDatabaseMetadata metadata_;
++  Member<IDBFactory> factory_;
+   HeapMojoAssociatedRemote<mojom::blink::IDBDatabase> database_remote_;
+   Member<SharedIDBDatabaseConnection> shared_connection_;
+   Member<IDBTransaction> version_change_transaction_;
+--- a/third_party/blink/renderer/modules/indexeddb/idb_factory.cc
++++ b/third_party/blink/renderer/modules/indexeddb/idb_factory.cc
+@@ -167,9 +167,9 @@
+     return resolver->Promise();
+   }
+ 
++  // Nothing else may refer to this factory, and the answer needs its pipe.
+   AllowIndexedDB(BindOnce(&IDBFactory::GetDatabaseInfoImpl,
+-                          WrapPersistent(weak_factory_.GetWeakCell()),
+-                          WrapPersistent(resolver)));
++                          WrapPersistent(this), WrapPersistent(resolver)));
+   return resolver->Promise();
+ }
+ 
+@@ -184,9 +184,9 @@
+     return;
+   }
+ 
+-  GetRemote()->GetDatabaseInfo(BindOnce(
+-      &IDBFactory::DidGetDatabaseInfo,
+-      WrapPersistent(weak_factory_.GetWeakCell()), WrapPersistent(resolver)));
++  GetRemote()->GetDatabaseInfo(BindOnce(&IDBFactory::DidGetDatabaseInfo,
++                                        WrapPersistent(this),
++                                        WrapPersistent(resolver)));
+ }
+ 
+ void IDBFactory::DidGetDatabaseInfo(
+@@ -235,12 +235,13 @@
+   DCHECK(context->IsContextThread());
+ 
+   AllowIndexedDB(blink::BindOnce(&IDBFactory::GetDatabaseInfoForDevToolsHelper,
+-                                 WrapPersistent(weak_factory_.GetWeakCell()),
+-                                 std::move(callback)));
++                                 WrapPersistent(this), std::move(callback)));
+ }
+ 
+ void IDBFactory::ContextDestroyed() {
+   weak_factory_.Invalidate();
++  // These hold this factory, and no decision comes any more.
++  callbacks_waiting_on_permission_decision_.clear();
+ }
+ 
+ void IDBFactory::GetDatabaseInfoForDevToolsHelper(
+@@ -252,7 +253,14 @@
+     return;
+   }
+ 
+-  GetRemote()->GetDatabaseInfo(std::move(callback));
++  GetRemote()->GetDatabaseInfo(blink::BindOnce(
++      [](IDBFactory*, mojom::blink::IDBFactory::GetDatabaseInfoCallback callback,
++         Vector<mojom::blink::IDBNameAndVersionPtr> names_and_versions,
++         mojom::blink::IDBErrorPtr error) {
++        std::move(callback).Run(std::move(names_and_versions),
++                                std::move(error));
++      },
++      WrapPersistent(this), std::move(callback)));
+ }
+ 
+ IDBOpenDBRequest* IDBFactory::open(ScriptState* script_state,
+--- a/third_party/blink/renderer/modules/indexeddb/idb_open_db_request.cc
++++ b/third_party/blink/renderer/modules/indexeddb/idb_open_db_request.cc
+@@ -196,6 +196,7 @@
+   }
+ 
+   idb_database->SetMetadata(metadata);
++  idb_database->HoldFactory(factory_);
+ 
+   if (old_version == IDBDatabaseMetadata::kNoVersion) {
+     // This database hasn't had a version before.
+@@ -276,6 +277,10 @@
+     SetResult(MakeGarbageCollected<IDBAny>(idb_database));
+   }
+   idb_database->SetMetadata(metadata);
++  // Script can have closed it between "upgradeneeded" and now.
++  if (idb_database->IsConnectionOpen()) {
++    idb_database->HoldFactory(factory_);
++  }
+   OnRequestComplete();
+   DispatchEvent(*Event::Create(event_type_names::kSuccess));
+ }

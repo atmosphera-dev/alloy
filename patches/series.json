@@ -1747,6 +1747,16 @@
       "patch": "brave-core/0311-end-a-request-without-a-target.patch",
       "root": "brave",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0320-database-answers-outlive-dropped-objects.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0321-bucket-directory-request.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

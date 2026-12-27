@@ -214,7 +214,8 @@ own. A lock or quit does not wait for a deletion: it ends the contexts below it,
 gives up on a store after the two seconds. The deletion then ends too and reports
 CANCELLED. The key of that site is destroyed, and the next unlock removes its files.
 A delete-all stops there: sites that it had not reached keep their data, so call it
-again after the unlock.
+again after the unlock. The lock answers for itself: OK when the keys are wiped and
+everything that it had to save is saved, whatever became of the deletion.
 
 ### Cookies
 

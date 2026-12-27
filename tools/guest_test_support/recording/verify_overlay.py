@@ -138,6 +138,13 @@ def decode_media(recording):
     return pictures, pcm, start
 
 
+def audio_start_us(offset_us):
+    """Where the recording shows the start of the sound: ffmpeg rounds it to a sample, and Matroska that to its tick."""
+    nearest = lambda value: math.floor(value + Fraction(1, 2))
+    sample = nearest(Fraction(offset_us * RATE, 1_000_000))
+    return nearest(Fraction(sample * 1000, RATE)) * 1000
+
+
 def audio_frame(reference_us, base_us):
     return round(Fraction((reference_us - base_us) * RATE, 1_000_000))
 
@@ -233,7 +240,7 @@ def verify(recording_dir, attempts_path, overlay_path=None):
     events = [row for row in records if row['type'] == 'interaction']
     gaps = [row for row in records if row['type'] == 'pcm-gap']
     count = verify_timeline(events, attempts['interactions'], pictures, origin, header)
-    if abs(audio_start - (recorder['audio_admission_base_us'] - origin)) > 500:
+    if audio_start != audio_start_us(recorder['audio_admission_base_us'] - origin):
         raise ValueError('Decoded PCM starts outside its mux timestamp tick.')
     target = {(row['view'], row['document']) for row in [*events, *gaps]}
     if len(target) != 1:

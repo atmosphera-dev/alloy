@@ -31,14 +31,15 @@ def console(text):
 
 class CheckOutcomeTest(unittest.TestCase):
     def check(self, *rows, name='held', kind='page', kill=True):
-        return probe.check_outcome(name, kind, kill, rows, URL)
+        started = dict(event='requested', url=URL, request='1')
+        return probe.check_outcome(name, kind, kill, [started, *rows], URL)
 
     def refused(self, *rows, **options):
         with self.assertRaises(AssertionError):
             self.check(*rows, **options)
 
     def test_a_lost_page_load_is_one_error_for_page_and_app(self):
-        self.check(complete(4), error(-2), complete(1, 'http://site.test/plain'))
+        self.check(complete(4), error(-2), complete(1, 'http://site.test/plain', '2'))
         self.refused(error(-2))
         self.refused(complete(4))
         self.refused(complete(4), complete(4), error(-2))
@@ -52,6 +53,7 @@ class CheckOutcomeTest(unittest.TestCase):
         self.check(*first, *again)
         self.refused(*first, error(-2), *again)
         self.refused(*first, *again, complete(4))
+        self.refused(*first[:-1], *again)
 
     def test_a_lost_fetch_fails_once(self):
         self.check(complete(4), console('failed TypeError'), kind='fetch')

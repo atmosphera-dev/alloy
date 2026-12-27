@@ -71,8 +71,8 @@ def before_next_load(rows):
 def check_outcome(name, kind, kill, rows, url):
     """The page and the app heard once how the first request for this address ended."""
     case = CASES[name]
-    ends = [row for row in rows if row['event'] == 'request-complete' and row['url'] == url]
-    complete = [row['status'] for row in ends if row['request'] == ends[0]['request']]
+    first = next(row['request'] for row in rows if row['event'] == 'requested' and row['url'] == url)
+    complete = [row['status'] for row in rows if row['event'] == 'request-complete' and row['request'] == first]
     if kind == 'page':
         rows = before_next_load(rows)
     errors = [row['error'] for row in rows if row['event'] == 'load-error' and row['url'] == url]

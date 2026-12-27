@@ -387,6 +387,35 @@ def many_frames(out, evidence, base, server):
         client.dispose()
 
 
+def one_frame(out, evidence, base):
+    """A frame that navigates describes itself again. The others stay known, and what the app knows of them stays valid."""
+    evidence.mkdir()
+    client = Process([str(out / 'alloy_guest_accessibility_consumer')],
+                     environment(evidence / 'runtime', out), evidence, 'GUEST_AX_EVENT ')
+    names = ['Hold page', 'Change frame'] + [f'Frame button {i}' for i in range(2, 61)]
+    try:
+        client.wait('ready')
+        assert client.command({'op': 'navigate', 'url': base + '/frames.html'})['ok']
+        client.wait('load', lambda v: v['status'] == 200)
+        known = {name: client.node(name)[0] for name in names}
+        client.node('Frame button 1')
+        before = len(client.events)
+        for change in range(1, 6):
+            assert client.action(known['Change frame'])['outcome'] == 'accepted'
+            client.node(f'Changed button {change}')
+        updates = [event for event in client.events[before:] if event['event'] == 'update']
+        kept = {node['tree'] for node in known.values()}
+        for update in updates:
+            missing = kept - {tree['id'] for tree in update['trees']}
+            assert not missing, (len(missing), 'frames went although another one navigated')
+        assert {name: client.node(name)[0] for name in names} == known
+        assert client.action(known['Frame button 60'])['outcome'] == 'accepted'
+        client.close()
+        return {'updates': len(updates), 'frames': len(kept)}
+    finally:
+        client.dispose()
+
+
 SELECT_ALL, COPY, PASTE = 117, 113, 114  # CEF MENU_ID constants
 
 
@@ -482,7 +511,7 @@ def order_waits(out, evidence, base, server):
 
 
 def order_restart(out, evidence, base, server):
-    """Accessibility restarts when a frame navigates. That is no sign that the page has performed an action."""
+    """A frame navigates and describes itself again. That is no sign that the page has performed an action."""
     page = OrderPage(out, evidence, base, server)
     try:
         assert page.outcome(page.element('First field', 'focus')) == 'accepted'
@@ -493,14 +522,14 @@ def order_restart(out, evidence, base, server):
         assert page.outcome(held) == 'accepted'
         assert server.page_held.wait(60), 'the page did not ask to be held'
         page.unanswered(text)
-        before = len(page.client.events)
         server.frame_release.set()
-        # The frame's new document restarts accessibility: every tree goes, and the held page cannot send its own.
-        page.client.wait('update', lambda v: v['snapshot'] and not v['trees'], after=before)
+        page.saw('later')  # The frame has a renderer of its own, so it loads while this page is held.
         page.unanswered(text)
+        assert page.nodes['Press']['tree'] in page.client.trees, 'the page went although only its frame navigated'
         server.page_release.set()
         assert page.outcome(text) == 'accepted'
         page.client.wait('update', lambda _: (page.client.named('First field') or [0, {'value': ''}])[1]['value'] == 'one')
+        page.client.node('Later button')
         page.client.close(endpoints=3)
     finally:
         page.dispose()
@@ -749,7 +778,7 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--check', choices=('tree-actions', 'all'), default='all')
     parser.add_argument('--evidence', type=Path, required=True)
-    parser.add_argument('--case', choices=('native', 'scroll-visible', 'many-frames', 'starts', 'popup-starts',
+    parser.add_argument('--case', choices=('native', 'scroll-visible', 'many-frames', 'one-frame', 'starts', 'popup-starts',
                                            'order-waits', 'order-restart', 'order-paste', 'order-list', 'order-wheel',
                                            'order-wheel-navigation', 'order-sequences'),
                         help='run one part of tree-actions alone')
@@ -770,6 +799,7 @@ def main():
         'native': lambda: native(out, evidence / 'native', base, server),
         'scroll-visible': lambda: scroll_visible(out, evidence / 'scroll-visible', base, server),
         'many-frames': lambda: many_frames(out, evidence / 'many-frames', base, server),
+        'one-frame': lambda: one_frame(out, evidence / 'one-frame', base),
         'starts': lambda: starts(out, evidence / 'starts', base + '/replacement.html',
                                  [('app', 'Replacement Action')]),
         # A popup goes from its blank document to its page while the app starts its endpoints.

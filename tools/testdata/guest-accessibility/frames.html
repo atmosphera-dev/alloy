@@ -2,12 +2,17 @@
 <meta charset="utf-8">
 <title>AX_FRAMES</title>
 <button onclick="hold()">Hold page</button>
+<button onclick="change()">Change frame</button>
 <script>
 // A request that blocks the page's main thread until the server answers.
 function hold() {
   const request = new XMLHttpRequest();
   request.open('GET', '/hold', false);
   request.send();
+}
+let changes = 0;
+function change() {
+  document.querySelector('iframe').srcdoc = '<button>Changed button ' + (++changes) + '</button>';
 }
 for (let i = 1; i <= 60; ++i) {
   const frame = document.createElement('iframe');

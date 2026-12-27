@@ -1,8 +1,11 @@
 # SPDX-FileCopyrightText: 2026 Alex Indigo
 # SPDX-License-Identifier: LGPL-3.0-or-later
 from pathlib import Path
+import signal
+import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import request_loss_probe as probe
@@ -57,6 +60,24 @@ class SelectionTest(unittest.TestCase):
         rows = probe.selection(['held', 'own-answer-saves-cookies'], probe.MODES)
         self.assertEqual(len(rows), 16 + 8)
         self.assertEqual({row[0] for row in rows if row[1] != 'held'}, set(probe.COOKIE_MODES))
+
+    def test_a_selection_without_a_case_is_an_error_and_no_pass(self):
+        self.assertEqual(probe.selection(['own-answer-saves-cookies'], ['default']), [])
+        arguments = ['probe', '--out', 'out', '--evidence', 'evidence', '--mode', 'default',
+                     '--case', 'own-answer-saves-cookies']
+        with patch.object(sys, 'argv', arguments), patch('sys.stderr'), self.assertRaises(SystemExit) as end:
+            probe.main()
+        self.assertEqual(end.exception.code, 2)
+
+
+class NetworkProcessTest(unittest.TestCase):
+    def test_a_stopped_process_does_not_outlive_its_case(self):
+        child = subprocess.Popen(['sleep', '600'])
+        with patch.object(probe, 'network_process', lambda _app: child.pid):
+            with self.assertRaises(ValueError), probe.NetworkProcess(None) as network:
+                network.send(signal.SIGSTOP)
+                raise ValueError
+        self.assertEqual(child.wait(60), -signal.SIGKILL)
 
 
 if __name__ == '__main__':

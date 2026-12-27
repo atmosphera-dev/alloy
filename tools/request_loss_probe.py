@@ -8,7 +8,7 @@ must go on with the new network process. Every case runs in its own app process,
 once as a page load and once as a fetch. The same steps without a kill succeed."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -32,7 +32,7 @@ COOKIE_MODES = ('memory', 'encrypted')  # The others store no cookies.
 SITE = 'requestsite.localhost'
 WAIT = 60  # Only ends a stuck case; no result depends on how long something takes.
 OWN = '<!doctype html><title>own</title>from the app'
-BODY = ('<!doctype html><title>probe</title>' + 'x' * 200000).encode()
+BODY = ("<!doctype html><title>probe</title><script>console.log('read')</script>" + 'x' * 200000).encode()
 UR_SUCCESS = 1
 ERR_FAILED = -2
 
@@ -40,11 +40,11 @@ ERR_FAILED = -2
 # process takes questions without an answer before its end.
 CASES = {
     'waiting': dict(path='slow', at='asked'),
-    'half-received': dict(path='half', at='half'),
+    'half-received': dict(path='half', at='read'),
     'held': dict(path='held', at='held'),
     'held-new-network': dict(path='held', at='held', renewed=True),
     'cookies': dict(path='cookies', at='cookie-filter', stopped=True),
-    'filtered': dict(path='filtered/half', at='half'),
+    'filtered': dict(path='filtered/half', at='read'),
     'own-answer': dict(path='held/own', at='held', succeeds=True),
     'own-answer-saves-cookies': dict(path='held/own/cookies', at='held', succeeds=True,
                                      modes=COOKIE_MODES),
@@ -80,7 +80,7 @@ def check_outcome(name, kind, kill, rows, url):
 @contextmanager
 def site_server():
     """Answers at once, except for `slow` (nothing) and `half` (half the body) until `go` is set."""
-    go, asked, half = threading.Event(), threading.Event(), threading.Event()
+    go, asked = threading.Event(), threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
@@ -98,7 +98,6 @@ def site_server():
                 self.wfile.write(BODY[:len(BODY) // 2])
                 self.wfile.flush()
                 if 'half' in self.path:
-                    half.set()
                     go.wait()
                 self.wfile.write(BODY[len(BODY) // 2:])
             except OSError:
@@ -113,7 +112,7 @@ def site_server():
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
-        yield server.server_port, go, dict(asked=asked, half=half)
+        yield server.server_port, go, asked
     finally:
         go.set()
         server.shutdown()
@@ -142,6 +141,26 @@ def network_process(app):
     return None
 
 
+class NetworkProcess:
+    """The current network process of the app, held by a descriptor, so no signal can reach another one."""
+    def __init__(self, app):
+        self.pid = until(lambda: network_process(app), 'no network process')
+        self.descriptor = os.pidfd_open(self.pid)
+        assert network_process(app) == self.pid, 'the network process changed'
+
+    def __enter__(self):
+        return self
+
+    def send(self, number):
+        signal.pidfd_send_signal(self.descriptor, number)
+
+    def __exit__(self, *_error):
+        """A failed case leaves no stopped process behind."""
+        with suppress(ProcessLookupError):
+            self.send(signal.SIGKILL)
+        os.close(self.descriptor)
+
+
 def until(check, why):
     deadline = time.monotonic() + WAIT
     while not (found := check()):
@@ -163,8 +182,13 @@ def request(app, url, kind):
     if kind == 'page':
         app.send('load', 'view', url=url)
     else:
-        app.send('script', 'view', code=f"""fetch('{url}').then(answer => answer.text()).then(
-            text => console.log('fetched ' + text.length), error => console.log('failed ' + error.name))""")
+        app.send('script', 'view', code=f"""(async () => {{ try {{
+            const reader = (await fetch('{url}')).body.getReader();
+            let length = 0;
+            for (let part; !(part = await reader.read()).done; length += part.value.length)
+              if (!length) console.log('read');
+            console.log('fetched ' + length);
+          }} catch (error) {{ console.log('failed ' + error.name); }} }})()""")
     return after
 
 
@@ -177,44 +201,43 @@ def outcome(app, url, kind, after):
     app.wait('request-complete', 'view', lambda row: row['url'] == url, after)
 
 
-def run(app, server, mode, name, kind, kill, evidence_root):
-    port, go, reached = server
+def run(app, server, mode, name, kind, kill, root):
+    port, go, asked = server
     case = CASES[name]
-    app.ask('context', 'context', 'context', mode=mode, path=str(evidence_root / 'profile'))
+    app.ask('context', 'context', 'context', mode=mode, path=str(root / 'profile'))
     plain, url = (f'http://{SITE}:{port}/{path}' for path in ('plain', case['path']))
-    app.send('view', 'view', context='context', url=plain, folder=str(evidence_root), requests=True)
+    app.send('view', 'view', context='context', url=plain, folder=str(root), requests=True)
     loaded(app, plain)
-    old = until(lambda: network_process(app), 'no network process')
-    if kill and case.get('stopped') is True:
-        os.kill(old, signal.SIGSTOP)
-    after = request(app, url, kind)
-    if case['at'] in reached:
-        assert reached[case['at']].wait(WAIT), 'the server was not asked'
-        if 'filtered' in case['path']:
-            app.wait('response-filter', 'view', after=after)
-    else:
-        app.wait(case['at'], 'view', after=after)
-    if case['path'] == 'held/own/cookies':
+    with NetworkProcess(app) as network:
+        if kill and case.get('stopped'):
+            network.send(signal.SIGSTOP)
+        after = request(app, url, kind)
+        if case['at'] == 'asked':
+            assert asked.wait(WAIT), 'the server was not asked'
+        elif case['at'] == 'read':
+            app.wait('console', 'view', lambda row: row['text'] == 'read', after)
+        else:
+            app.wait(case['at'], 'view', after=after)
+        if case['path'] == 'held/own/cookies':
+            if kill:
+                network.send(signal.SIGSTOP)
+            app.ask('continue', 'view', 'continued')
+            app.wait('cookie-save', 'view', after=after)
+        app.ask('settle', 'view', 'settled')
         if kill:
-            os.kill(old, signal.SIGSTOP)
-        app.ask('continue', 'view', 'continued')
-        app.wait('cookie-save', 'view', after=after)
-    app.ask('settle', 'view', 'settled')
-    if kill:
-        os.kill(old, signal.SIGKILL)
-        until(lambda: network_process(app) != old, 'the network process stayed')
-        if case.get('renewed'):
-            until(lambda: network_process(app), 'no new network process')
-    if case['path'] in ('held', 'held/own'):
-        app.ask('continue', 'view', 'continued')
-    if not kill:
-        go.set()
-    outcome(app, url, kind, after)
-    app.answers('view')
-    app.send('load', 'view', url=plain + '?again')  # Whatever comes twice has come by then.
-    loaded(app, plain + '?again', after)
-    app.answers('view')
-    app.quit()
+            network.send(signal.SIGKILL)
+            until(lambda: network_process(app) != network.pid, 'the network process stayed')
+            if case.get('renewed'):
+                until(lambda: network_process(app), 'no new network process')
+        if case['path'] in ('held', 'held/own'):
+            app.ask('continue', 'view', 'continued')
+        if not kill:
+            go.set()
+        outcome(app, url, kind, after)
+        app.answers('view')
+        loaded(app, plain + '?again', request(app, plain + '?again', 'page'))  # Whatever comes twice has come by then.
+        app.answers('view')
+        app.quit()
     return check_outcome(name, kind, kill, app.events[after:], url)
 
 
@@ -254,6 +277,9 @@ def main():
     parser.add_argument('--mode', action='append', choices=MODES)
     parser.add_argument('--jobs', type=int, default=4)
     args = parser.parse_args()
+    chosen = selection(args.case or CASES, args.mode or MODES)
+    if not chosen:
+        parser.error('none of these cases runs in these modes')
     out, evidence = args.out.resolve(), args.evidence.resolve()
     validate_output(WORK, out, REPO)
     assert evidence.is_relative_to(WORK) and Path(os.environ['TMPDIR']).resolve() == temp_path(WORK)
@@ -262,8 +288,7 @@ def main():
     compile_consumer(SUPPORT / 'regular_download_probe.cc', binary, out, evidence)
     context = dict(binary=binary, library=out, evidence=evidence)
     with ThreadPoolExecutor(args.jobs) as pool:
-        rows = list(pool.map(lambda each: run_case(context, *each),
-                             selection(args.case or CASES, args.mode or MODES)))
+        rows = list(pool.map(lambda each: run_case(context, *each), chosen))
     (evidence / 'results.json').write_text(json.dumps(rows, indent=1) + '\n')
     failed = [row for row in rows if not row['pass_']]
     print(f'{len(rows) - len(failed)} passed, {len(failed)} failed', flush=True)

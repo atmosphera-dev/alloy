@@ -1,0 +1,51 @@
+diff --git a/content/browser/ssl/ssl_manager.cc b/content/browser/ssl/ssl_manager.cc
+index 1fa7ac5..233d711 100644
+--- a/content/browser/ssl/ssl_manager.cc
++++ b/content/browser/ssl/ssl_manager.cc
+@@ -74,6 +74,24 @@ base::WeakPtr<base::SupportsUserData> TopLevelOwner(
+   return AlloyDocumentStateOwner(frame->GetOutermostMainFrame());
+ }
+ 
++// The page that needs a request which is not a navigation of the view itself.
++url::Origin TopLevelOrigin(NavigationOrDocumentHandle* handle) {
++  RenderFrameHostImpl* frame =
++      static_cast<RenderFrameHostImpl*>(handle->GetDocument());
++  if (!frame) {
++    auto* navigation = handle->GetNavigationRequest();
++    if (!navigation) {
++      return url::Origin();
++    }
++    if (navigation->IsInOutermostMainFrame()) {
++      // A preload for the page that this navigation will show.
++      return url::Origin::Create(navigation->GetURL());
++    }
++    frame = navigation->frame_tree_node()->current_frame_host();
++  }
++  return frame->GetOutermostMainFrame()->GetLastCommittedOrigin();
++}
++
+ // A guest's only way to an answer. The callback owns |handler| and always runs,
+ // because a handler that is only destroyed leaves its request waiting.
+ void AskCertificateAuthority(NavigationOrDocumentHandle* owner,
+@@ -82,6 +100,9 @@ void AskCertificateAuthority(NavigationOrDocumentHandle* owner,
+   asker.contents = handler->web_contents();
+   asker.document = TopLevelOwner(owner);
+   asker.main_frame = handler->is_primary_main_frame_request();
++  if (!asker.main_frame) {
++    asker.top_level_origin = TopLevelOrigin(owner).Serialize();
++  }
+   AlloyCertificateError error;
+   error.url = handler->request_url();
+   error.net_error = handler->cert_error();
+@@ -423,6 +444,11 @@ void SSLManager::DidStartResourceResponse(
+   if (!GURL::SchemeIsCryptographic(scheme) || has_certificate_errors) {
+     return;
+   }
++  // A guest keeps its own exceptions. They end for the same reason as below.
++  if (AlloyCertificateAuthority::Decides()) {
++    AlloyCertificateAuthority::TrustedResponse(final_response_url);
++    return;
++  }
+   // If the scheme is https: or wss and the cert did not have any errors, revoke
+   // any previous decisions that have occurred.
+   if (!state_delegate ||

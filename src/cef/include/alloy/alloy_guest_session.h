@@ -12,6 +12,7 @@
 #include "include/alloy/alloy_guest_media.h"
 #include "include/alloy/alloy_guest_integration.h"
 #include "include/alloy/alloy_guest_accessibility.h"
+#include "include/alloy/alloy_guest_certificates.h"
 #include "include/alloy/alloy_guest_devtools.h"
 #include "include/alloy/alloy_guest_namespace_lock.h"
 #include "include/alloy/alloy_guard.h"
@@ -82,8 +83,8 @@ class AlloyGuestCapabilities : public virtual CefBaseRefCounted {
  public:
   ///
   /// Query an extension name: linux_lock, stream, media, integration,
-  /// accessibility, namespace_lock, capture, devtools or gpu_pictures. For
-  /// gpu_pictures, this reports whether the prepared session negotiated DMA-BUF pictures,
+  /// accessibility, namespace_lock, capture, devtools, certificates or
+  /// gpu_pictures. For gpu_pictures, this reports whether the prepared session negotiated DMA-BUF pictures,
   /// not whether a particular view has delivered one. Foundation reports all
   /// false.
   ///
@@ -135,6 +136,17 @@ class AlloyGuestViewHandler : public virtual CefBaseRefCounted {
   virtual void OnNavigationStateChanged(CefRefPtr<AlloyGuestView> view,
                                         const CefString& url, bool can_go_back,
                                         bool can_go_forward, bool is_loading) = 0;
+  ///
+  /// The renderer of the view's page ended, also while the page was idle.
+  /// |document| is the document that was lost, zero if the view had none. The
+  /// view stays open: the last picture is out of date, input is refused, and a
+  /// new Navigate or Reload loads in a new renderer. A request that was still
+  /// loading also completes with ALLOY_GUEST_NAVIGATION_RENDERER_CRASHED, after
+  /// this call. A crash of a cross-site frame inside the page is not reported.
+  ///
+  /*--cef()--*/
+  virtual void OnRendererGone(CefRefPtr<AlloyGuestView> view,
+                              uint64_t document) {}
   ///
   /// View requests/owners retired. No further callback is delivered for it.
   /// |reason| distinguishes "closed", "cancelled" and "failed".
@@ -358,6 +370,16 @@ class AlloyGuestSession : public virtual CefBaseRefCounted {
   /*--cef(optional_param=observer)--*/
   virtual bool ObserveDataReadiness(
       CefRefPtr<AlloyDataReadinessObserver> observer) = 0;
+  ///
+  /// Let |handler| decide about certificates the guest does not trust. Without
+  /// one the guest refuses them. Set it while ACTIVE, before CreateView, so that
+  /// no request is refused earlier. True means queued. Setting another handler
+  /// or NULL refuses the open questions without a further callback. Accepted
+  /// certificates stay accepted until the session ends.
+  ///
+  /*--cef(optional_param=handler)--*/
+  virtual bool SetCertificateHandler(
+      CefRefPtr<AlloyGuestCertificateHandler> handler) = 0;
   ///
   /// Stop admitting work immediately; cancel views and close/reap the owned
   /// browser-host and its remaining children gracefully. Page unload handlers

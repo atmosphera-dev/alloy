@@ -78,6 +78,12 @@ Native document adoption is independent of that single-use outcome: a pending
 cross-site renderer can still commit after the old primary crashes. Its matching
 document, title and stream become live without a second completion callback.
 
+`OnRendererGone(view, document)` reports that the page's renderer ended, also
+while the page was idle and no request is there to complete. The view stays open;
+`Reload` or `Navigate` loads in a new renderer. A request that was still loading
+completes after this call. Closing a view does not cause it, and the crash of a
+cross-site frame inside the page is not reported.
+
 ## Navigation controls
 
 `GoBack()`, `GoForward()` and `Reload(ignore_cache)` return IDs from the same
@@ -113,15 +119,13 @@ the last committed URL and may be empty.
 
 ## Untrusted certificates
 
-A guest refuses every certificate it does not trust, by itself and in every
-view, frame, worker and WebSocket. Nothing in a guest can accept one: not a
-stored exception, a localhost switch, DevTools or a warning page.
+A guest refuses every certificate it does not trust, in every view, frame,
+worker and WebSocket, unless the app decides otherwise with
+`SetCertificateHandler`. See [untrusted certificates](guest-certificates.md).
 
 A refused navigation completes with the certificate error, for example
 `ERR_CERT_AUTHORITY_INVALID` (-202), and the view shows Chromium's plain error
-page. It has no link, key sequence or script call that continues. A refused
-resource fails like any network error. The app cannot decide about certificates
-yet. `tools/guest_certificate_probe.py` checks this against self-signed servers.
+page. A refused resource fails like any network error.
 
 ## Sequences, ownership and shutdown
 

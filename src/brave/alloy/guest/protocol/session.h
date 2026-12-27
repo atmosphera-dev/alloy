@@ -53,6 +53,8 @@ enum class Message : uint16_t {
   kNavigationControl,
   // Host to client: the view's latest URL, history and loading state.
   kNavigationState,
+  // Host to client: the renderer of the view's page ended.
+  kRendererGone,
 #if BUILDFLAG(ALLOY_ENABLE_DIAGNOSTIC_LOGGING)
   kMediaDiagnostic,
 #endif

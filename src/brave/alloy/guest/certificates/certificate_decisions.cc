@@ -8,6 +8,7 @@
 #include "base/check.h"
 #include "net/base/net_errors.h"
 #include "net/cert/x509_certificate.h"
+#include "net/cert/x509_util.h"
 #include "net/ssl/ssl_info.h"
 #include "url/gurl.h"
 
@@ -48,6 +49,10 @@ Error MakeError(const GURL& url,
   if (info.unverified_cert && url.SchemeIsCryptographic() && url.has_host()) {
     error.key.leaf = net::X509Certificate::CalculateFingerprint256(
         info.unverified_cert->cert_buffer());
+    for (const auto& received : info.unverified_cert->cert_buffers()) {
+      error.certificates.emplace_back(
+          net::x509_util::CryptoBufferAsStringPiece(received.get()));
+    }
     error.complete = true;
   }
   return error;
@@ -86,7 +91,9 @@ std::optional<bool> CertificateDecisions::Settled(
     const Error& error,
     net::CertStatus errors) const {
   if (closed_ || !asker.view || !asker.document ||
-      closed_views_.contains(asker.view) || !CanAccept(error) ||
+      closed_views_.contains(asker.view) ||
+      (!asker.main_frame && replaced_documents_.contains(asker.document)) ||
+      !CanAccept(error) ||
       Refused(asker, error.key)) {
     return false;
   }
@@ -125,8 +132,9 @@ void CertificateDecisions::Ask(const Asker& asker,
       refused_[asker.document].insert(error.key);
     }
     std::move(reply).Run(*settled);
-    if (report && handler_) {
-      handler_->OnQuestion({next_id_++, asker, error, false});
+    if (report) {
+      TakeOutRefused();
+      Tell(asker, error);
     }
     return;
   }
@@ -141,6 +149,14 @@ void CertificateDecisions::Ask(const Asker& asker,
   }
   same->waiters.push_back({asker, errors, std::move(reply)});
   Advance();
+}
+
+void CertificateDecisions::Tell(const Asker& asker, const Error& error) {
+  if (held_views_.contains(asker.view)) {
+    held_reports_.push_back({asker, error});
+  } else if (handler_) {
+    handler_->OnQuestion({next_id_++, asker, error, false});
+  }
 }
 
 bool CertificateDecisions::IsAccepted(const Error& error) const {
@@ -160,7 +176,11 @@ bool CertificateDecisions::Accept(uint64_t id) {
       ErrorBits(pending.error.status);
   std::vector<Answered> answered;
   for (auto& waiter : pending.waiters) {
-    answered.push_back({std::move(waiter.reply), true});
+    // The answer that a new request would get, so that no rule is passed by
+    // having waited.
+    const bool accepted =
+        Settled(waiter.asker, pending.error, waiter.errors) == true;
+    answered.push_back({std::move(waiter.reply), accepted});
   }
   Advance();
   Run(std::move(answered));
@@ -174,17 +194,20 @@ bool CertificateDecisions::Refuse(uint64_t id, bool rest_of_document) {
   }
   auto pending = std::move(*found);
   pending_.erase(found);
+  // Others may wait for the same answer. Only the document that the app was told
+  // about loses its later questions, also when it was stopped and no longer waits.
+  if (const auto named = pending.asker.document) {
+    refused_[named].insert(pending.error.key);
+    if (rest_of_document) {
+      refused_documents_.insert(named);
+    }
+  }
   std::vector<Answered> answered;
   for (auto& waiter : pending.waiters) {
     refused_[waiter.asker.document].insert(pending.error.key);
-    // Others may wait for the same answer. Only the document that the app was
-    // told about loses its later questions, and only while it still exists.
-    if (rest_of_document && waiter.asker.document == pending.asker.document) {
-      refused_documents_.insert(waiter.asker.document);
-    }
     answered.push_back({std::move(waiter.reply), false});
   }
-  Advance();
+  TakeOutRefused();
   Run(std::move(answered));
   return true;
 }
@@ -198,6 +221,15 @@ void CertificateDecisions::ForgetSite(const std::string& host, uint16_t port) {
 void CertificateDecisions::RetireDocument(uint64_t document) {
   refused_.erase(document);
   refused_documents_.erase(document);
+  replaced_documents_.erase(document);
+  std::erase_if(shown_documents_,
+                [&](const auto& entry) { return entry.second == document; });
+  // An answer that still comes for it has nothing left to refuse.
+  for (auto& pending : pending_) {
+    if (pending.asker.document == document) {
+      pending.asker.document = 0;
+    }
+  }
   if (lifetime_ == Lifetime::kDocument) {
     std::erase_if(accepted_, [&](const auto& entry) {
       return entry.first.first == document;
@@ -206,8 +238,52 @@ void CertificateDecisions::RetireDocument(uint64_t document) {
   Drop([&](const Asker& asker) { return asker.document == document; });
 }
 
+void CertificateDecisions::ShowDocument(uint64_t view, uint64_t document) {
+  auto& shown = shown_documents_[view];
+  if (shown == document) {
+    return;
+  }
+  const uint64_t previous = std::exchange(shown, document);
+  replaced_documents_.erase(document);
+  if (previous) {
+    replaced_documents_.insert(previous);
+    // A new navigation that waits is a document of its own.
+    Drop([&](const Asker& asker) {
+      return asker.document == previous && !asker.main_frame;
+    });
+  }
+}
+
+void CertificateDecisions::StopView(uint64_t view) {
+  Drop([&](const Asker& asker) { return asker.view == view; });
+}
+
+void CertificateDecisions::HoldView(uint64_t view) {
+  held_views_.insert(view);
+}
+
+void CertificateDecisions::ReleaseView(uint64_t view) {
+  if (!held_views_.erase(view)) {
+    return;
+  }
+  std::vector<Report> told;
+  std::erase_if(held_reports_, [&](Report& report) {
+    if (report.asker.view != view) {
+      return false;
+    }
+    told.push_back(std::move(report));
+    return true;
+  });
+  for (const auto& report : told) {
+    Tell(report.asker, report.error);
+  }
+  Advance();
+}
+
 void CertificateDecisions::CloseView(uint64_t view) {
   closed_views_.insert(view);
+  held_views_.erase(view);
+  shown_documents_.erase(view);
   Drop([&](const Asker& asker) { return asker.view == view; });
 }
 
@@ -218,11 +294,24 @@ void CertificateDecisions::Close() {
 }
 
 void CertificateDecisions::Drop(base::FunctionRef<bool(const Asker&)> gone) {
+  std::erase_if(held_reports_,
+                [&](const Report& report) { return gone(report.asker); });
+  TakeOut([&](const Asker& asker, const Key&) { return gone(asker); });
+}
+
+void CertificateDecisions::TakeOutRefused() {
+  TakeOut([&](const Asker& asker, const Key& key) {
+    return Refused(asker, key);
+  });
+}
+
+void CertificateDecisions::TakeOut(
+    base::FunctionRef<bool(const Asker&, const Key&)> ended) {
   std::vector<Answered> answered;
   std::vector<uint64_t> withdrawn;
   for (auto& pending : pending_) {
     std::erase_if(pending.waiters, [&](Waiter& waiter) {
-      if (!gone(waiter.asker)) {
+      if (!ended(waiter.asker, pending.error.key)) {
         return false;
       }
       answered.push_back({std::move(waiter.reply), false});
@@ -246,10 +335,7 @@ void CertificateDecisions::Drop(base::FunctionRef<bool(const Asker&)> gone) {
 
 bool CertificateDecisions::Busy(uint64_t view) const {
   return std::ranges::any_of(pending_, [&](const Pending& pending) {
-    return pending.id &&
-           std::ranges::any_of(pending.waiters, [&](const Waiter& waiter) {
-             return waiter.asker.view == view;
-           });
+    return pending.id && pending.asker.view == view;
   });
 }
 
@@ -281,7 +367,8 @@ void CertificateDecisions::Advance() {
         continue;
       }
       for (const auto& waiter : pending.waiters) {
-        if (!Busy(waiter.asker.view) &&
+        if (!held_views_.contains(waiter.asker.view) &&
+            !Busy(waiter.asker.view) &&
             (!asking ||
              (waiter.asker.main_frame && !asking->asker.main_frame))) {
           next = &pending;

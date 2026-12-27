@@ -122,6 +122,11 @@ against an allowlist inside the guest; input, targets, tracing and host paths
 are refused. It stays attached across navigations and keeps nothing after
 detach. See [guest DevTools](guest-devtools.md).
 
+`session->SetCertificateHandler()` lets the app decide about certificates that
+the guest does not trust, for example for a self-hosted site. Without a handler
+new questions are refused. Removing the handler keeps what was accepted; that
+ends with the session. See [untrusted certificates](guest-certificates.md).
+
 [Capture](capture.md) (`alloy_capture.h`) uses one app-owned provider for
 microphone, camera and display inputs, with `AlloyCaptureBindGuestView` for
 guests and `AlloyCaptureBindBrowser` for regular views. It replaces native CEF
@@ -180,4 +185,6 @@ for the build and run check.
 
 The [DevTools example](../tools/guest_test_support/sdk_examples/guest_devtools.cc)
 launches a protected guest, evaluates JavaScript and receives console and
-network events.
+network events. The
+[certificates example](../tools/guest_test_support/sdk_examples/guest_certificates.cc)
+opens one self-hosted site whose certificate is not trusted.

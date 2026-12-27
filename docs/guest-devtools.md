@@ -37,7 +37,7 @@ app's memory, so return promptly when a busy page has many events.
 | # | Event | Result |
 |---:|---|---|
 | 1 | Navigation, including to another site | The channel and its enabled domains stay |
-| 2 | Renderer crash | The channel stays and reports `Inspector.targetCrashed`; a new navigation resumes |
+| 2 | Renderer crash | The channel stays and reports `Inspector.targetCrashed`; a new navigation resumes. Without a channel, `OnRendererGone` tells the app |
 | 3 | `Stop()`, view close or session close | `OnClosed` |
 | 4 | Lost guest connection, channel failure, a message over 64 MiB, or DevTools not offered | `OnUnavailable`, then `OnClosed` |
 

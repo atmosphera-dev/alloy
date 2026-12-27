@@ -227,8 +227,8 @@ TEST(GuestExtensions, OneWireFormatForAllFeatures) {
     EXPECT_EQ(1234567u, response.completed_us);
     EXPECT_EQ(original.payload, response.payload);
   }
-  // The loop includes every feature through kDevTools; the next wire ID is invalid.
-  static_assert(static_cast<size_t>(Feature::kDevTools) + 1 ==
+  // The loop includes every feature through kCertificates; the next wire ID is invalid.
+  static_assert(static_cast<size_t>(Feature::kCertificates) + 1 ==
                 kFeatureNames.size());
   ExtensionRequest decoded;
   std::string invalid;

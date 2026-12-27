@@ -78,6 +78,7 @@
 #include "content/browser/alloy_microphone_capture.h"
 #include "ui/gfx/color_space.h"
 #include "content/public/browser/alloy_document_identity.h"
+#include "content/public/browser/alloy_document_state.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_discard_reason.h"
 #include "content/public/browser/navigation_handle.h"
@@ -146,7 +147,8 @@ class NativeView final : public CefClient,
               std::shared_ptr<const media::SessionClock> reference_clock, CreatePopup create_popup,
               Created created, std::function<void(uint64_t)> abort_popup,
               bool pending_popup, std::string gpu_adapter, bool gpu_frames,
-              std::function<void()> gpu_pictures_lost, std::function<void(bool)> picture_sent)
+              std::function<void()> gpu_pictures_lost, std::function<void(bool)> picture_sent,
+              certificates::ViewEvents certificate_events)
       : owner_(owner), emit_(std::move(emit)),
           begin_document_(std::move(begin_document)), restart_(std::move(restart)),
           referee_(std::make_shared<ViewReferee>(owner.view, pending_popup)),
@@ -187,7 +189,8 @@ class NativeView final : public CefClient,
                     host->RefreshAlloyGuestAudioCapture(reset);
               }),
          create_popup_(std::move(create_popup)), created_(std::move(created)),
-         abort_popup_(std::move(abort_popup)) {
+         abort_popup_(std::move(abort_popup)),
+         certificate_events_(std::move(certificate_events)) {
      auto weak = weak_.GetWeakPtr();
       menus_ = new integration::Menus([weak] { return weak ? weak->stream_.generation() : 0; },
           [weak](CefRefPtr<CefFrame> frame) { return weak ? weak->EditSent(frame) : [] {}; });
@@ -489,6 +492,7 @@ class NativeView final : public CefClient,
       auto owner = begin_document_(0);
       if (!owner) { Close(true); return; }
       owner_ = *owner;
+      page_document_ = owner_.document;
       current_token_ = content::AlloyDocumentNoiseIdentity(web_contents()->GetPrimaryMainFrame());
       emit_({Message::kDocumentStarted, {}, 0, owner_, {}});
       stream_.SetOwner(owner_);
@@ -500,6 +504,7 @@ class NativeView final : public CefClient,
     }
   }
    void OnBeforeClose(CefRefPtr<CefBrowser>) override {
+     certificate_events_.closed();
      if (devtools_) devtools_->Close();
      integration_.Close();
      actions_->Bind(nullptr);
@@ -635,6 +640,7 @@ class NativeView final : public CefClient,
     if (closing_)
       return;
      closing_ = true;
+     certificate_events_.closed();
      // The client completes requests ended by close. This only keeps a deferred
      // load from starting.
      if (auto attempt = unstarted_.lock()) attempt->Finish(net::ERR_ABORTED);
@@ -655,6 +661,11 @@ class NativeView final : public CefClient,
       closed_ = true;
   }
   bool closed() const { return closed_; }
+  // The app's ID of the document that a request belongs to: of the page in the
+  // view, or of the navigation that will replace it.
+  uint64_t AskingDocument(bool main_frame) const {
+    return main_frame ? owner_.document : page_document_;
+  }
   // The page changed or is gone. The referee has retired what was waiting.
   void ForgetActions() { order_->Reset(); edits_.Reset(); }
   void StreamLost(bool document_lost) {
@@ -681,6 +692,11 @@ class NativeView final : public CefClient,
     media_.OwnerChanged(owner_, DocumentReady());
   }
   void PrimaryMainFrameRenderProcessGone(base::TerminationStatus) override {
+    if (!closing_) {
+      emit_({Message::kRendererGone, {}, 0, owner_,
+             PackLostDocument(std::exchange(page_document_, 0))});
+      certificate_events_.document_shown({});
+    }
     StreamLost(true);
     // Native completion can follow crash retirement, or a committed page can
     // die before DidFinishLoad. Both use the same original outcome exactly once.
@@ -714,6 +730,7 @@ class NativeView final : public CefClient,
     if (tag && !tag->attempt->ClaimStarted()) outcome_.Retire();
     pending_.clear();
      pending_.emplace(navigation->GetNavigationId(), owner_);
+     started_documents_[navigation->GetNavigationId()] = owner_.document;
      integration_.SetOwner(owner_);
      actions_->SetOwner(owner_);
     emit_({Message::kDocumentStarted, {}, 0, owner_, {}});
@@ -724,6 +741,7 @@ class NativeView final : public CefClient,
   }
   void DidFinishNavigation(content::NavigationHandle* navigation) override {
     if (KeepsDocument(navigation)) SendChangedTitle();
+    ShowPage(navigation);
     FinishNavigation(navigation);
     if (navigation->IsInPrimaryMainFrame()) UpdateNavigationState();
   }
@@ -736,6 +754,17 @@ class NativeView final : public CefClient,
     // gesture, right after this call.
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE, base::BindOnce(&NativeView::UpdateNavigationState, weak_.GetWeakPtr()));
+  }
+  // Follows what the view shows, also when a newer navigation has already
+  // taken over the view's owner.
+  void ShowPage(content::NavigationHandle* navigation) {
+    const auto started = started_documents_.extract(navigation->GetNavigationId());
+    if (!navigation->IsInPrimaryMainFrame() || navigation->IsSameDocument() ||
+        !navigation->HasCommitted())
+      return;
+    page_document_ = started.empty() ? 0 : started.mapped();
+    certificate_events_.document_shown(
+        content::AlloyDocumentStateOwner(navigation->GetRenderFrameHost()));
   }
   void FinishNavigation(content::NavigationHandle* navigation) {
     if (!closing_ && navigation->IsInPrimaryMainFrame() && navigation->IsSameDocument()) {
@@ -767,7 +796,10 @@ class NativeView final : public CefClient,
       auto* frame = web_contents() ? web_contents()->GetPrimaryMainFrame() : nullptr;
       if (frame && frame->IsRenderFrameLive())
         current_token_ = content::AlloyDocumentNoiseIdentity(frame);
-      if (DocumentReady()) browser_->GetHost()->Invalidate(PET_VIEW);
+      if (DocumentReady()) {
+        page_document_ = owner_.document;
+        browser_->GetHost()->Invalidate(PET_VIEW);
+      }
     }
     media_.OwnerChanged(owner_, DocumentReady());
     if (!navigation->HasCommitted() || navigation->GetNetErrorCode() != net::OK) {
@@ -1071,6 +1103,8 @@ class NativeView final : public CefClient,
     if (closing_ || !web_contents()) return;
     if (auto attempt = unstarted_.lock()) attempt->Finish(net::ERR_ABORTED);
     web_contents()->Stop();
+    // A stopped page no longer waits for its resources either.
+    certificate_events_.stopped();
     CompleteNavigation(net::ERR_ABORTED);
   }
   // The first state follows kViewCreated, so none is sent before this call.
@@ -1232,6 +1266,10 @@ class NativeView final : public CefClient,
   CefRefPtr<CefBrowser> browser_;
   base::Token current_token_;
   std::map<int64_t, Owner> pending_;
+  // The app's document IDs of the navigations that still run, and of the page
+  // in the view. The page keeps its ID while a navigation waits to replace it.
+  std::map<int64_t, uint64_t> started_documents_;
+  uint64_t page_document_ = 0;
   NavigationOutcome outcome_;
   std::weak_ptr<NavigationAttempt> unstarted_;
   int status_ = 0;
@@ -1267,6 +1305,7 @@ class NativeView final : public CefClient,
   const CreatePopup create_popup_;
   const Created created_;
   const std::function<void(uint64_t)> abort_popup_;
+  const certificates::ViewEvents certificate_events_;
    std::map<int, uint64_t> popup_requests_;
    base::WeakPtrFactory<NativeView> weak_{this};
   IMPLEMENT_REFCOUNTING(NativeView);
@@ -1727,11 +1766,25 @@ int RunBrowser(const CefMainArgs& args) {
   certificates::CertificateHost certificate_host(
       settings.network == "cut" ? CertificateLifetime::kDocument : CertificateLifetime::kSession,
       base::BindRepeating([](std::map<uint64_t, CefRefPtr<NativeView>>* views,
-                             content::WebContents* contents) -> uint64_t {
+                             content::WebContents* contents, bool main_frame)
+                              -> certificates::CertificateHost::Page {
         for (const auto& [id, view] : *views)
-          if (contents && view->web_contents() == contents) return id;
-        return 0;
-      }, base::Unretained(&views)));
+          if (contents && view->web_contents() == contents)
+            return {id, view->AskingDocument(main_frame)};
+        return {};
+      }, base::Unretained(&views)),
+      base::BindRepeating([](const Emit& send, std::string operation, std::string payload) {
+        std::string packed;
+        if (PackExtension({Feature::kCertificates, 0, std::move(operation),
+                           std::move(payload)}, &packed))
+          send({Message::kExtensionEvent, {}, 0, {}, std::move(packed)});
+      }, Emit(emit)));
+  providers.Install(Feature::kCertificates, Provider{
+      [&certificate_host](const Owner&, const std::string& operation,
+                          const std::string& payload, ProviderReply reply) {
+        const bool ok = certificate_host.Call(operation, payload);
+        reply(ok ? ProviderResult::kOk : ProviderResult::kFailed, {});
+      }});
   GuardHost guard_host(context, emit);
   providers.Install(Feature::kGuard, Provider{
       [&guard_host](const Owner& owner, const std::string& operation,
@@ -1869,7 +1922,8 @@ int RunBrowser(const CefMainArgs& args) {
           return resources.Send(std::move(envelope), handles);
         }, std::move(integration_event), clock, reference_clock, create_popup, std::move(created),
         [&popups](uint64_t id) { popups->Abort(id); }, pending, settings.gpu_adapter,
-         gpu_capture_requested, gpu_pictures_lost, picture_sent));
+         gpu_capture_requested, gpu_pictures_lost, picture_sent,
+         certificate_host.EventsOf(owner.view)));
     if (recovery_epoch && !gpu_capture_requested) view->ArmCpu(recovery_epoch);
     return view;
   };
@@ -1895,8 +1949,13 @@ int RunBrowser(const CefMainArgs& args) {
       popups->Ready(value.view);
     });
     views.emplace(owner->view, child);
+    certificate_host.HoldView(owner->view);
     popups->Add(opener, *owner, std::move(metadata),
-        [child](int width, int height, double scale) { return child->AttachWindow(width, height, scale); },
+        [child, &certificate_host, id = owner->view](int width, int height, double scale) {
+          if (!child->AttachWindow(width, height, scale)) return false;
+          certificate_host.ReleaseView(id);
+          return true;
+        },
         [&session, &providers, child, id = owner->view] {
           if (session.Find(id)) providers.CancelView(id);
           session.RetireView(id); child->Close(true);
@@ -1969,7 +2028,6 @@ int RunBrowser(const CefMainArgs& args) {
           providers.CancelView(found->first); popups->Cancel(*original); session.RetireView(found->first);
         }
         popups->Abort(found->first);
-        certificate_host.CloseView(found->first);
         found = views.erase(found);
       } else
         ++found;

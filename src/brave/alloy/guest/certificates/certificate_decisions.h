@@ -45,6 +45,7 @@ struct Error {
   bool fatal = false;  // HSTS or pinning protects the host.
   // A certificate was received, and the app can be told about it in full.
   bool complete = false;
+  std::vector<std::string> certificates;  // DER, as received, leaf first.
 };
 
 // What the network service reported. |fatal| is its word on HSTS and pinning.
@@ -59,6 +60,10 @@ struct Asker {
   uint64_t view = 0;
   uint64_t document = 0;
   bool main_frame = false;
+  // Only for the app, never part of a decision.
+  uint64_t page = 0;             // The app's ID of the document.
+  std::string scheme;            // Of the request.
+  std::string top_level_origin;  // Empty for a main frame.
 };
 
 // False for errors that nobody may override, whatever the app answers.
@@ -106,11 +111,22 @@ class CertificateDecisions {
 
   // Answers an open question. False for any other ID.
   bool Accept(uint64_t id);
+  // Counts for every request it covers, also for those that wait for another
+  // question. An accept can't bring them back.
   bool Refuse(uint64_t id, bool rest_of_document);
 
   // The site showed a valid certificate: what was accepted for it is over.
   void ForgetSite(const std::string& host, uint16_t port);
   void RetireDocument(uint64_t document);
+  // |document| is now what |view| shows. The one before it may live on in the
+  // back-forward cache, but its resources no longer wait or ask. Zero if the
+  // view's page is gone.
+  void ShowDocument(uint64_t view, uint64_t document);
+  // Everything |view| was loading has ended.
+  void StopView(uint64_t view);
+  // The app does not know |view| yet. Its questions wait for ReleaseView.
+  void HoldView(uint64_t view);
+  void ReleaseView(uint64_t view);
   void CloseView(uint64_t view);
   void Close();
 
@@ -122,7 +138,9 @@ class CertificateDecisions {
   };
   struct Pending {
     uint64_t id = 0;  // Zero until the app was asked.
-    Asker asker;      // The one the app was told about. It may be gone since.
+    // The one the app was told about. It may wait no longer, and its document is
+    // zero once that is gone.
+    Asker asker;
     uint64_t scope = 0;
     Error error;
     std::vector<Waiter> waiters;
@@ -130,6 +148,10 @@ class CertificateDecisions {
   struct Answered {
     Reply reply;
     bool accepted;
+  };
+  struct Report {
+    Asker asker;
+    Error error;
   };
 
   uint64_t ScopeOf(const Asker& asker) const;
@@ -139,8 +161,17 @@ class CertificateDecisions {
                               const Error& error,
                               net::CertStatus errors) const;
   bool Refused(const Asker& asker, const Key& key) const;
-  // Refuses the waiters that |gone| selects and withdraws empty questions.
+  // Tells the app about a request that was refused without a question.
+  void Tell(const Asker& asker, const Error& error);
+  // Ends everything of the askers that |gone| selects.
   void Drop(base::FunctionRef<bool(const Asker&)> gone);
+  // A refusal also counts for requests that wait already, in every question,
+  // whoever the app was told about.
+  void TakeOutRefused();
+  // Refuses the waiters that |ended| selects and withdraws empty questions.
+  void TakeOut(base::FunctionRef<bool(const Asker&, const Key&)> ended);
+  // Whether the app has an open question that names |view|. Waiting for the
+  // answer to another view's question does not count.
   bool Busy(uint64_t view) const;
   // Asks the app wherever a view has no open question, main frames first.
   void Advance();
@@ -156,6 +187,10 @@ class CertificateDecisions {
   std::map<uint64_t, std::set<Key>> refused_;
   std::set<uint64_t> refused_documents_;
   std::set<uint64_t> closed_views_;
+  std::set<uint64_t> held_views_;
+  std::vector<Report> held_reports_;
+  std::map<uint64_t, uint64_t> shown_documents_;  // By view.
+  std::set<uint64_t> replaced_documents_;
 };
 
 }  // namespace alloy::guest::certificates

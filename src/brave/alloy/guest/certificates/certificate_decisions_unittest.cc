@@ -11,6 +11,7 @@
 #include "base/functional/bind.h"
 #include "net/base/net_errors.h"
 #include "net/cert/x509_certificate.h"
+#include "net/cert/x509_util.h"
 #include "net/ssl/ssl_info.h"
 #include "net/test/cert_test_util.h"
 #include "net/test/test_data_directory.h"
@@ -121,6 +122,10 @@ TEST(CertificateErrorTest, KeyComesFromTheReportedConnection) {
   EXPECT_EQ(net::X509Certificate::CalculateFingerprint256(
                 info.unverified_cert->cert_buffer()), error.key.leaf);
   EXPECT_TRUE(CanAccept(error));
+  // What the server sent, not the chain that was built from it.
+  EXPECT_THAT(error.certificates,
+              ElementsAre(std::string(net::x509_util::CryptoBufferAsStringPiece(
+                  info.unverified_cert->cert_buffer()))));
   EXPECT_FALSE(CanAccept(MakeError(GURL("https://nas.home:8443/"),
                                    net::ERR_CERT_DATE_INVALID, info, true)));
   info.is_fatal_cert_error = true;
@@ -468,6 +473,262 @@ TEST_F(CertificateDecisionsTest, AnswersAreSingleUseAndIdsOnlyRise) {
   EXPECT_FALSE(decisions_.Refuse(id, false));
   EXPECT_FALSE(decisions_.IsAccepted(Untrusted("a.home")));
   EXPECT_GT(app_.questions[1].id, id);
+}
+
+// The app hears of a popup's question only after it knows the popup.
+TEST_F(CertificateDecisionsTest, HeldViewAsksAfterItsRelease) {
+  auto fatal = Untrusted("fatal.home");
+  fatal.fatal = true;
+  decisions_.HoldView(kPage.view);
+  Request refused(decisions_, kPage, fatal);
+  Request held(decisions_, kPage, Untrusted());
+  EXPECT_TRUE(refused.refused());
+  EXPECT_TRUE(held.waiting());
+  EXPECT_THAT(app_.questions, IsEmpty());
+  decisions_.ReleaseView(kPage.view);
+  EXPECT_THAT(app_.Hosts(), ElementsAre("fatal.home", "nas.home"));
+  EXPECT_LT(app_.questions[0].id, app_.questions[1].id);
+  EXPECT_TRUE(decisions_.Accept(app_.questions[1].id));
+  EXPECT_TRUE(held.accepted());
+}
+
+TEST_F(CertificateDecisionsTest, HeldViewSharesAnAnswerButNeverNamesItself) {
+  decisions_.HoldView(kPage.view);
+  Request held(decisions_, kPage, Untrusted());
+  Request other(decisions_, kOtherView, Untrusted());
+  ASSERT_THAT(app_.questions, SizeIs(1));
+  EXPECT_EQ(kOtherView.view, app_.questions[0].asker.view);
+  EXPECT_TRUE(decisions_.Accept(app_.questions[0].id));
+  EXPECT_TRUE(held.accepted() && other.accepted());
+}
+
+TEST_F(CertificateDecisionsTest, HeldViewThatEndsIsNeverMentioned) {
+  auto fatal = Untrusted("fatal.home");
+  fatal.fatal = true;
+  decisions_.HoldView(kPage.view);
+  Request refused(decisions_, kPage, fatal);
+  Request held(decisions_, kPage, Untrusted());
+  decisions_.CloseView(kPage.view);
+  EXPECT_TRUE(held.refused());
+  decisions_.ReleaseView(kPage.view);
+  EXPECT_THAT(app_.questions, IsEmpty());
+  EXPECT_THAT(app_.withdrawn, IsEmpty());
+}
+
+TEST_F(CertificateDecisionsTest, HeldViewIsRefusedWithoutAHandler) {
+  decisions_.HoldView(kPage.view);
+  Request held(decisions_, kPage, Untrusted());
+  decisions_.SetHandler(nullptr);
+  EXPECT_TRUE(held.refused());
+}
+
+constexpr Asker kOtherResource{.view = 2, .document = 20};
+
+// Two views, one certificate: what one document refuses never comes back to it
+// through a question that another view was asked.
+TEST_F(CertificateDecisionsTest, RefusedDocumentLeavesTheQuestionsOfOthers) {
+  Request own(decisions_, kOtherResource, Untrusted("b.home"));
+  Request first(decisions_, kPage, Untrusted("a.home"));
+  Request joined(decisions_, kOtherResource, Untrusted("a.home"));
+  ASSERT_THAT(app_.Hosts(), ElementsAre("b.home", "a.home"));
+  ASSERT_TRUE(decisions_.Refuse(app_.questions[0].id, true));
+  EXPECT_TRUE(own.refused());
+  EXPECT_TRUE(joined.refused());
+  EXPECT_TRUE(first.waiting());
+  EXPECT_THAT(app_.withdrawn, IsEmpty());
+  ASSERT_TRUE(decisions_.Accept(app_.questions[1].id));
+  EXPECT_TRUE(first.accepted());
+  // The accept counts for the session, but not for the refused document.
+  EXPECT_TRUE(Request(decisions_, kOtherResource, Untrusted("a.home")).refused());
+}
+
+TEST_F(CertificateDecisionsTest, WaitingViewRefusesTheRestBeforeTheOtherAccepts) {
+  Request first(decisions_, kPage, Untrusted("a.home"));
+  Request joined(decisions_, kOtherResource, Untrusted("a.home"));
+  Request own(decisions_, kOtherResource, Untrusted("b.home"));
+  ASSERT_THAT(app_.Hosts(), ElementsAre("a.home", "b.home"));
+  EXPECT_EQ(2u, app_.questions[1].asker.view);
+  ASSERT_TRUE(decisions_.Refuse(app_.questions[1].id, true));
+  EXPECT_TRUE(joined.refused() && own.refused());
+  ASSERT_TRUE(decisions_.Accept(app_.questions[0].id));
+  EXPECT_TRUE(first.accepted());
+}
+
+TEST_F(CertificateDecisionsTest, RefusedKeyLeavesTheQuestionsOfOthers) {
+  Request first(decisions_, kPage, Untrusted());
+  Request worse(decisions_, kOtherResource, AlsoExpired());
+  Request joined(decisions_, kOtherResource, Untrusted());
+  ASSERT_THAT(app_.questions, SizeIs(2));
+  ASSERT_TRUE(decisions_.Refuse(app_.questions[1].id, false));
+  EXPECT_TRUE(worse.refused());
+  EXPECT_TRUE(joined.refused());
+  ASSERT_TRUE(decisions_.Accept(app_.questions[0].id));
+  EXPECT_TRUE(first.accepted());
+}
+
+// Another view can keep a question open whose own page was stopped meanwhile.
+TEST_F(CertificateDecisionsTest, StoppedPageThatTheAppWasToldAboutIsRefused) {
+  Request before(decisions_, kOtherView, Untrusted("accepted.home"));
+  ASSERT_TRUE(decisions_.Accept(app_.questions[0].id));
+  Request named(decisions_, kResource, Untrusted());
+  Request joined(decisions_, kOtherResource, Untrusted());
+  decisions_.StopView(kResource.view);
+  ASSERT_TRUE(named.refused() && joined.waiting());
+  ASSERT_TRUE(decisions_.Refuse(app_.questions[1].id, true));
+  EXPECT_TRUE(joined.refused());
+  EXPECT_TRUE(Request(decisions_, kResource, Untrusted("b.home")).refused());
+  EXPECT_TRUE(Request(decisions_, kResource, Untrusted("accepted.home")).refused());
+  // Only that page: neither the next one in the view nor the one that also waited.
+  EXPECT_TRUE(Request(decisions_, kReload, Untrusted("accepted.home")).accepted());
+  EXPECT_TRUE(Request(decisions_, kOtherResource, Untrusted("b.home")).waiting());
+  EXPECT_THAT(app_.questions, SizeIs(3));
+}
+
+TEST_F(CertificateDecisionsTest, StoppedPageKeepsARefusalOfOneCertificate) {
+  Request named(decisions_, kResource, Untrusted());
+  Request joined(decisions_, kOtherResource, Untrusted());
+  decisions_.StopView(kResource.view);
+  ASSERT_TRUE(decisions_.Refuse(app_.questions[0].id, false));
+  EXPECT_TRUE(Request(decisions_, kResource, Untrusted()).refused());
+  EXPECT_TRUE(Request(decisions_, kResource, Untrusted("b.home")).waiting());
+}
+
+TEST_F(CertificateDecisionsTest, RefusalKeepsNothingOfADocumentThatIsGone) {
+  Request named(decisions_, kResource, Untrusted());
+  Request joined(decisions_, kOtherResource, Untrusted());
+  decisions_.RetireDocument(kResource.document);
+  ASSERT_TRUE(decisions_.Refuse(app_.questions[0].id, true));
+  EXPECT_TRUE(joined.refused());
+  EXPECT_TRUE(Request(decisions_, kResource, Untrusted()).waiting());
+}
+
+TEST_F(CertificateDecisionsTest, QuestionThatARefusalEmptiesIsWithdrawn) {
+  Request first(decisions_, kPage, Untrusted());
+  Request worse(decisions_, kOtherView, AlsoExpired());
+  Request joined(decisions_, kPage, AlsoExpired());
+  ASSERT_THAT(app_.questions, SizeIs(2));
+  ASSERT_TRUE(decisions_.Refuse(app_.questions[1].id, false));
+  EXPECT_TRUE(first.refused() && worse.refused() && joined.refused());
+  EXPECT_THAT(app_.withdrawn, ElementsAre(app_.questions[0].id));
+  EXPECT_FALSE(decisions_.Accept(app_.questions[0].id));
+}
+
+// HSTS can begin to apply while the first request still waits.
+TEST_F(CertificateDecisionsTest, ErrorNobodyMayOverrideEndsTheWaitForItsKey) {
+  Request first(decisions_, kPage, Untrusted());
+  Request joined(decisions_, kOtherResource, Untrusted());
+  auto fatal = Untrusted();
+  fatal.fatal = true;
+  Request protected_now(decisions_, kOtherResource, fatal);
+  EXPECT_TRUE(protected_now.refused());
+  EXPECT_TRUE(joined.refused());
+  ASSERT_TRUE(decisions_.Accept(app_.questions[0].id));
+  EXPECT_TRUE(first.accepted());
+}
+
+// Waiting for another view's answer does not hold back a view's own question.
+TEST_F(CertificateDecisionsTest, OnlyTheViewThatTheAppWasToldAboutIsBusy) {
+  Request first(decisions_, kPage, Untrusted("a.home"));
+  Request joined(decisions_, kOtherResource, Untrusted("a.home"));
+  constexpr Asker kNavigation{.view = 2, .document = 21, .main_frame = true};
+  Request navigation(decisions_, kNavigation, Untrusted("b.home"));
+  EXPECT_THAT(app_.Hosts(), ElementsAre("a.home", "b.home"));
+  // Still one open question for each view.
+  Request third(decisions_, kResource, Untrusted("c.home"));
+  Request fourth(decisions_, kOtherResource, Untrusted("d.home"));
+  EXPECT_THAT(app_.questions, SizeIs(2));
+  ASSERT_TRUE(decisions_.Accept(app_.questions[1].id));
+  EXPECT_TRUE(navigation.accepted());
+  ASSERT_THAT(app_.Hosts(), ElementsAre("a.home", "b.home", "d.home"));
+  ASSERT_TRUE(decisions_.Accept(app_.questions[0].id));
+  EXPECT_TRUE(first.accepted() && joined.accepted());
+  EXPECT_THAT(app_.Hosts(), ElementsAre("a.home", "b.home", "d.home", "c.home"));
+}
+
+// The prompt that the app shows for a view stays the only one, also when just
+// another view still waits for its answer.
+TEST_F(CertificateDecisionsTest, QuestionOfAReplacedDocumentStillCountsForItsView) {
+  Request first(decisions_, kPage, Untrusted("a.home"));
+  Request joined(decisions_, kOtherView, Untrusted("a.home"));
+  decisions_.RetireDocument(kPage.document);
+  Request navigation(decisions_, kReload, Untrusted("b.home"));
+  EXPECT_THAT(app_.Hosts(), ElementsAre("a.home"));
+  ASSERT_TRUE(decisions_.Refuse(app_.questions[0].id, false));
+  EXPECT_THAT(app_.Hosts(), ElementsAre("a.home", "b.home"));
+  EXPECT_TRUE(navigation.waiting());
+}
+
+TEST_F(CertificateDecisionsTest, WaiterThatEndsLeavesTheQuestionOfAnother) {
+  uint64_t document = 100;
+  decisions_.ShowDocument(2, 99);
+  const std::vector<std::function<void(uint64_t)>> ends = {
+      [&](uint64_t gone) { decisions_.RetireDocument(gone); },
+      [&](uint64_t) { decisions_.StopView(2); },
+      [&](uint64_t) { decisions_.ShowDocument(2, 0); },
+      [&](uint64_t) { decisions_.CloseView(2); },
+  };
+  for (const auto& end : ends) {
+    const auto host = "host" + std::to_string(++document) + ".home";
+    const Asker other{.view = 2, .document = document};
+    decisions_.ShowDocument(2, document);
+    Request first(decisions_, kPage, Untrusted(host));
+    Request joined(decisions_, other, Untrusted(host));
+    const auto id = app_.questions.back().id;
+    end(document);
+    EXPECT_TRUE(joined.refused()) << host;
+    EXPECT_TRUE(first.waiting()) << host;
+    EXPECT_TRUE(decisions_.Accept(id)) << host;
+    EXPECT_TRUE(first.accepted()) << host;
+  }
+  EXPECT_THAT(app_.withdrawn, IsEmpty());
+}
+
+// The site can show both certificates, for example from two machines. An open
+// question is still about the one that its requests received.
+TEST_F(CertificateDecisionsTest, ValidCertificateLeavesOpenQuestions) {
+  Request first(decisions_, kPage, Untrusted());
+  Request joined(decisions_, kOtherView, Untrusted());
+  decisions_.ForgetSite("nas.home", 443);
+  EXPECT_TRUE(first.waiting() && joined.waiting());
+  ASSERT_TRUE(decisions_.Accept(app_.questions[0].id));
+  EXPECT_TRUE(first.accepted() && joined.accepted());
+}
+
+// The old page can live on in the back-forward cache.
+TEST_F(CertificateDecisionsTest, ReplacedPageNoLongerWaitsOrAsks) {
+  decisions_.ShowDocument(1, kResource.document);
+  Request resource(decisions_, kResource, Untrusted("a.home"));
+  Request navigation(decisions_, kReload, Untrusted("b.home"));
+  ASSERT_THAT(app_.Hosts(), ElementsAre("a.home"));
+  decisions_.ShowDocument(1, 12);  // Another navigation than kReload.
+  EXPECT_TRUE(resource.refused());
+  EXPECT_THAT(app_.withdrawn, ElementsAre(app_.questions[0].id));
+  EXPECT_TRUE(navigation.waiting());
+  EXPECT_THAT(app_.Hosts(), ElementsAre("a.home", "b.home"));
+  EXPECT_TRUE(Request(decisions_, kResource, Untrusted("c.home")).refused());
+  // Restored, it may ask again. Nothing was held against it.
+  EXPECT_TRUE(decisions_.Refuse(app_.questions[1].id, false));
+  decisions_.ShowDocument(1, kResource.document);
+  EXPECT_TRUE(Request(decisions_, kResource, Untrusted("a.home")).waiting());
+}
+
+TEST_F(CertificateDecisionsTest, LostPageNoLongerWaits) {
+  decisions_.ShowDocument(1, kResource.document);
+  Request resource(decisions_, kResource, Untrusted("a.home"));
+  Request navigation(decisions_, kReload, Untrusted("b.home"));
+  decisions_.ShowDocument(1, 0);
+  EXPECT_TRUE(resource.refused());
+  EXPECT_TRUE(navigation.waiting());
+}
+
+TEST_F(CertificateDecisionsTest, StoppedViewWithdrawsAndMayAskAgain) {
+  Request resource(decisions_, kResource, Untrusted());
+  Request other(decisions_, kOtherView, Untrusted("b.home"));
+  decisions_.StopView(kResource.view);
+  EXPECT_TRUE(resource.refused());
+  EXPECT_THAT(app_.withdrawn, ElementsAre(app_.questions[0].id));
+  EXPECT_TRUE(other.waiting());
+  EXPECT_TRUE(Request(decisions_, kResource, Untrusted()).waiting());
 }
 
 TEST_F(CertificateDecisionsTest, HandlerMayAnswerAtOnce) {

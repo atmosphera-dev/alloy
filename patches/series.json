@@ -1757,6 +1757,16 @@
       "patch": "chromium/0321-bucket-directory-request.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0302-guest-certificate-handler.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0302-guest-certificate-handler.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

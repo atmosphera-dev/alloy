@@ -4,13 +4,24 @@ import("//testing/test.gni")
 
 # Plain decisions: no CEF, no content.
 source_set("decisions") {
-  sources = [ "certificate_decisions.cc", "certificate_decisions.h" ]
+  sources = [
+    "certificate_decisions.cc",
+    "certificate_decisions.h",
+    "question_lane.cc",
+    "question_lane.h",
+    "wire.cc",
+    "wire.h",
+  ]
   public_deps = [ "//base", "//net" ]
-  deps = [ "//url" ]
+  deps = [ "..:provider_api", "../protocol", "//url" ]
 }
 
 test("alloy_guest_certificate_unittests") {
-  sources = [ "certificate_decisions_unittest.cc" ]
+  sources = [
+    "certificate_decisions_unittest.cc",
+    "question_lane_unittest.cc",
+    "wire_unittest.cc",
+  ]
   deps = [
     ":decisions",
     "//base",

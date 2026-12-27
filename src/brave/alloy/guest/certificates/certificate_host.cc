@@ -5,6 +5,8 @@
 #include <memory>
 #include <utility>
 
+#include "url/scheme_host_port.h"
+
 namespace alloy::guest::certificates {
 namespace {
 Error FromNative(const content::AlloyCertificateError& error) {
@@ -31,8 +33,11 @@ class CertificateHost::DocumentTag final : public base::SupportsUserData::Data {
 };
 
 CertificateHost::CertificateHost(CertificateDecisions::Lifetime lifetime,
-                                 ViewOf view_of)
-    : decisions_(lifetime), view_of_(std::move(view_of)) {
+                                 PageOf page_of,
+                                 QuestionLane::Send send)
+    : decisions_(lifetime),
+      lane_(decisions_, std::move(send)),
+      page_of_(std::move(page_of)) {
   Install(this);
 }
 
@@ -40,8 +45,41 @@ CertificateHost::~CertificateHost() {
   Install(nullptr);
 }
 
-void CertificateHost::CloseView(uint64_t view) {
-  decisions_.CloseView(view);
+bool CertificateHost::Call(const std::string& operation,
+                           const std::string& payload) {
+  return lane_.Call(operation, payload);
+}
+
+ViewEvents CertificateHost::EventsOf(uint64_t view) {
+  const auto host = weak_factory_.GetWeakPtr();
+  return {
+      .document_shown =
+          [host, view](base::WeakPtr<base::SupportsUserData> document) {
+            if (host) {
+              host->decisions_.ShowDocument(view, host->DocumentOf(document));
+            }
+          },
+      .stopped =
+          [host, view] {
+            if (host) {
+              host->decisions_.StopView(view);
+            }
+          },
+      .closed =
+          [host, view] {
+            if (host) {
+              host->decisions_.CloseView(view);
+            }
+          },
+  };
+}
+
+void CertificateHost::HoldView(uint64_t view) {
+  decisions_.HoldView(view);
+}
+
+void CertificateHost::ReleaseView(uint64_t view) {
+  decisions_.ReleaseView(view);
 }
 
 void CertificateHost::Close() {
@@ -51,13 +89,27 @@ void CertificateHost::Close() {
 void CertificateHost::Ask(const content::AlloyCertificateAsker& asker,
                           const content::AlloyCertificateError& error,
                           Reply reply) {
-  decisions_.Ask({view_of_.Run(asker.contents), DocumentOf(asker.document),
-                  asker.main_frame},
-                 FromNative(error), std::move(reply));
+  const Page page = page_of_.Run(asker.contents, asker.main_frame);
+  const Asker waiter{.view = page.view,
+                     .document = DocumentOf(asker.document),
+                     .main_frame = asker.main_frame,
+                     .page = page.document,
+                     .scheme = std::string(error.url.scheme()),
+                     .top_level_origin = asker.top_level_origin};
+  Error question = FromNative(error);
+  if (!QuestionLane::Fits(waiter, question)) {
+    question.complete = false;
+    question.certificates.clear();
+  }
+  decisions_.Ask(waiter, question, std::move(reply));
 }
 
 bool CertificateHost::IsAccepted(const content::AlloyCertificateError& error) {
   return decisions_.IsAccepted(FromNative(error));
+}
+
+void CertificateHost::OnTrustedResponse(const url::SchemeHostPort& site) {
+  decisions_.ForgetSite(std::string(site.host()), site.port());
 }
 
 uint64_t CertificateHost::DocumentOf(

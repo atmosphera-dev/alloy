@@ -21,6 +21,7 @@ enum class Capability {
   kDevToolsProtocol,
   kRegularGpuFrames,
   kGuestDevTools,
+  kGuestCertificates,
 };
 
 enum class CapabilityState {

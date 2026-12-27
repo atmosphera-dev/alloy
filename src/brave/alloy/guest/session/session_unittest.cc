@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <deque>
+#include <limits>
 #include <map>
 #include <memory>
 #include <cstring>
@@ -184,6 +185,8 @@ TEST(GuestProtocol, StatusRequestsKeepTheirSessionOrViewAuthority) {
   EXPECT_TRUE(IsSessionScopedCall(Feature::kStatus, kGetStatusReadiness));
   EXPECT_TRUE(IsSessionScopedCall(Feature::kStatus, kObserveStatusReadiness));
   EXPECT_FALSE(IsSessionScopedCall(Feature::kStatus, kGetStatusProtection));
+  EXPECT_TRUE(IsSessionScopedCall(Feature::kCertificates, "answer"));
+  EXPECT_FALSE(IsViewScopedCall(Feature::kCertificates, "answer"));
   EXPECT_TRUE(IsViewScopedCall(Feature::kStatus, kGetStatusProtection));
   EXPECT_FALSE(IsViewScopedCall(Feature::kStatus, kGetStatusReadiness));
 }
@@ -480,6 +483,23 @@ TEST(GuestNavigationControl, EveryCommandRoundTripsAndUnknownValuesFail) {
     EXPECT_FALSE(UnpackNavigationControl(wire, &received));
   }
   EXPECT_EQ(NavigationControl::kStop, received);
+}
+TEST(GuestRendererGone, LostDocumentRoundTripsAndOtherPayloadsFail) {
+  for (uint64_t document : {uint64_t{0}, uint64_t{7}, std::numeric_limits<uint64_t>::max()})
+    EXPECT_EQ(document, UnpackLostDocument(PackLostDocument(document)));
+  for (const auto* payload : {"", "-1", "07", " 7", "7 ", "18446744073709551616"})
+    EXPECT_FALSE(UnpackLostDocument(payload)) << payload;
+}
+TEST(GuestRendererGone, MessageIsPartOfTheProtocol) {
+  Channel channel;
+  Peer guest(Id()), app(Id());
+  ASSERT_TRUE(guest.Send(channel.fds[0], {Message::kRendererGone, {}, 0, {1, 2, 3, 4},
+                                          PackLostDocument(2)}));
+  Envelope received;
+  ASSERT_TRUE(app.Receive(channel.fds[1], &received));
+  EXPECT_EQ(Message::kRendererGone, received.message);
+  EXPECT_EQ((Owner{1, 2, 3, 4}), received.owner);
+  EXPECT_EQ(2u, UnpackLostDocument(received.payload));
 }
 TEST(GuestNavigationControl, OnlyStopHasNoRequest) {
   for (auto control : {NavigationControl::kBack, NavigationControl::kForward,

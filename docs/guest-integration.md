@@ -133,6 +133,36 @@ view-local IDs, source/capture time and session-clock dispatch/outcome receipts.
 An accepted dispatch is not proof of a DOM effect. No interaction history or
 clipboard content is written to product logs.
 
+## Page dialogs
+
+`OnDialogRequest` delivers `alert`, `confirm`, `prompt` and the question of a page
+that is left or loaded again. The dialog stays open until the app answers with
+`Accept` or `Dismiss`; there is no time limit, and the page waits. A view shows one
+dialog at a time.
+
+| # | Case | What the page gets |
+|---:|---|---|
+| 1 | `Accept(answer, ...)` | Yes; a prompt also the answer. A page that is left goes |
+| 2 | `Dismiss(...)` | No; a prompt `null`. A page that is left stays, and the app's own `Navigate` completes with `ERR_ABORTED` |
+| 3 | The app does not implement the callback, drops the request, or stops the endpoint; the view has no endpoint | No; a page that is left goes. As in Alloy 0.3.0 |
+| 4 | A navigation, the end of the view or its renderer, `Page.handleJavaScriptDialog` through [DevTools](guest-devtools.md) | The request ends: `OnRequestEnded` with `retired`. Close the prompt; a later answer is refused |
+
+The receipt of an answer in the interaction feed contains the text of the answer, as
+receipts of typed text do. Keep that in mind before you record or show the feed.
+
+A new view size does not end a dialog. `Navigate`, `Stop`, `Reload` and `Close` work while
+one is open.
+
+The text and the suggested answer come from the page. Show them as plain text next to
+`GetRequestingOrigin()`, which is the origin of the frame that asks: a frame of
+another site can open a dialog, too. Chromium cuts a message at 10240 UTF-16 units. A
+prompt whose suggested answer does not fit into one control message (2 MiB) closes
+like row 3. The question of a page that is left has no text, and Chromium asks it only
+after the user has used the page.
+
+A page can open one dialog after another. An app that has seen enough drops the
+requests, navigates or closes the view.
+
 ## Files, uploads and transactional sinks
 
 `OnFileSelection` supplies a typed request for native open/save/directory,
@@ -225,6 +255,9 @@ Async Clipboard, menu ownership, drag data/effects, fullscreen transitions and
 pending-read retirement. `--check native-grants-unit` invokes the existing
 native-grants binary. Run these only in the assigned build guest; evidence is
 explicit synthetic fixture output, not production logging.
+
+`--check dialogs` answers, drops and retires every kind of page dialog, through
+the app and through DevTools, and compares what the page got.
 
 `--check files` exercises native file reads/writes/directories/locks, upload bytes
 at page and HTTP receiver, clipboard/drop handles, shared/serialized retirement,

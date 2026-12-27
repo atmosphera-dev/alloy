@@ -6,10 +6,12 @@
 #include "include/cef_base.h"
 #include "include/cef_values.h"
 #include "include/cef_drag_data.h"
+#include "include/cef_jsdialog_handler.h"
 #if CEF_API_ADDED(CEF_EXPERIMENTAL)
 class AlloyGuestIntegrationHandler;
 class AlloyGuestDataHandler;
 class AlloyGuestMenuRequest;
+class AlloyGuestDialogRequest;
 class AlloyGuestDragRequest;
 class AlloyGuestFullscreenRequest;
 class AlloyGuestFile;
@@ -390,6 +392,74 @@ class AlloyGuestFullscreenRequest : public virtual CefBaseRefCounted {
   /*--cef()--*/
   virtual bool Decide(bool allow, const CefString& source,
                         uint64_t app_capture_time_us) = 0;
+};
+
+///
+/// EXPERIMENTAL: An open dialog of a page: alert, confirm, prompt or "leave this
+/// page?". The page waits, however long the app takes. All texts come from the
+/// page: show them as text, together with the origin. The dialog also ends
+/// without the app, by a navigation, the end of the view or
+/// Page.handleJavaScriptDialog: OnRequestEnded then says "retired". Dropping an
+/// unanswered request closes the dialog as for an app without dialogs: the page
+/// hears "no", and leaving a page goes on.
+///
+/*--cef(source=library,added=experimental)--*/
+class AlloyGuestDialogRequest : public virtual CefBaseRefCounted {
+ public:
+  ///
+  /// Pending native request ID.
+  ///
+  /*--cef()--*/
+  virtual uint64_t GetId() = 0;
+  ///
+  /// Original document ID.
+  ///
+  /*--cef()--*/
+  virtual uint64_t GetDocumentId() = 0;
+  ///
+  /// Origin of the frame that opened the dialog, from the browser process.
+  ///
+  /*--cef()--*/
+  virtual CefString GetRequestingOrigin() = 0;
+  ///
+  /// The kind of dialog. Leaving a page is JSDIALOGTYPE_CONFIRM.
+  ///
+  /*--cef(default_retval=JSDIALOGTYPE_ALERT)--*/
+  virtual cef_jsdialog_type_t GetType() = 0;
+  ///
+  /// True if the page asks to stay when it is left or loaded again. Such a
+  /// dialog has no text. Accept leaves the page.
+  ///
+  /*--cef()--*/
+  virtual bool IsLeavingPage() = 0;
+  ///
+  /// True if IsLeavingPage() and the page is to be loaded again.
+  ///
+  /*--cef()--*/
+  virtual bool IsReload() = 0;
+  ///
+  /// Text of the page, at most 10240 UTF-16 units; Chromium cuts longer ones.
+  ///
+  /*--cef()--*/
+  virtual CefString GetText() = 0;
+  ///
+  /// The answer that a prompt suggests, whole. A prompt that suggests more than
+  /// fits into one control message (2 MiB) closes without asking the app.
+  ///
+  /*--cef()--*/
+  virtual CefString GetDefaultAnswer() = 0;
+  ///
+  /// Close the dialog with yes. Only a prompt uses |answer|. False means
+  /// unqueued, for example because the dialog has ended.
+  ///
+  /*--cef(optional_param=answer)--*/
+  virtual bool Accept(const CefString& answer, const CefString& source,
+                      uint64_t app_capture_time_us) = 0;
+  ///
+  /// Close the dialog with no. An alert knows no difference.
+  ///
+  /*--cef()--*/
+  virtual bool Dismiss(const CefString& source, uint64_t app_capture_time_us) = 0;
 };
 
 ///
@@ -796,6 +866,12 @@ class AlloyGuestIntegrationHandler : public virtual CefBaseRefCounted {
   ///
   /*--cef()--*/
   virtual void OnFullscreenRequest(CefRefPtr<AlloyGuestFullscreenRequest> request) = 0;
+  ///
+  /// A page opened a dialog. An app that does nothing drops the request, and the
+  /// dialog closes at once.
+  ///
+  /*--cef()--*/
+  virtual void OnDialogRequest(CefRefPtr<AlloyGuestDialogRequest> request) {}
   ///
   /// Actual native fullscreen state, including page/user exit.
   ///

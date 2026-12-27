@@ -74,7 +74,7 @@ struct Request : public std::enable_shared_from_this<Request> {
                  std::string source = "app-integration", uint64_t capture = 0, bool reserved = false);
   bool IsUiReply() const {
     return announced && (kind == "clipboard-write" || kind == "menu" ||
-                         kind == "drag-source" || kind == "fullscreen" ||
+                         kind == "drag-source" || kind == "fullscreen" || kind == "dialog" ||
                          kind == "select-files" || kind == "download" ||
                          (kind.starts_with("file-") &&
                           details->GetBool("interaction")));
@@ -445,6 +445,39 @@ class FullscreenRequest final : public AlloyGuestFullscreenRequest {
  private:
   const std::shared_ptr<Request> request_;
   IMPLEMENT_REFCOUNTING(FullscreenRequest);
+};
+class DialogRequest final : public AlloyGuestDialogRequest {
+ public:
+  explicit DialogRequest(std::shared_ptr<Request> request) : request_(std::move(request)) {}
+  ~DialogRequest() override { request_->Abandon(); }
+  uint64_t GetId() override { return request_->id; }
+  uint64_t GetDocumentId() override { return request_->owner.document; }
+  CefString GetRequestingOrigin() override { return String(request_->details, "requesting-origin"); }
+  cef_jsdialog_type_t GetType() override {
+    const auto type = String(request_->details, "type");
+    return type == "prompt" ? JSDIALOGTYPE_PROMPT
+        : type == "alert" ? JSDIALOGTYPE_ALERT : JSDIALOGTYPE_CONFIRM;
+  }
+  bool IsLeavingPage() override { return IsReload() || String(request_->details, "type") == "leave"; }
+  bool IsReload() override { return String(request_->details, "type") == "reload"; }
+  CefString GetText() override { return String(request_->details, "text"); }
+  CefString GetDefaultAnswer() override { return String(request_->details, "default-answer"); }
+  bool Accept(const CefString& answer, const CefString& source, uint64_t capture) override {
+    return Answer(true, answer, source, capture);
+  }
+  bool Dismiss(const CefString& source, uint64_t capture) override {
+    return Answer(false, CefString(), source, capture);
+  }
+ private:
+  bool Answer(bool accept, const CefString& answer, const CefString& source, uint64_t capture) {
+    if (source.empty()) return false;
+    auto reply = CefDictionaryValue::Create();
+    reply->SetBool("accept", accept);
+    reply->SetString("answer", GetType() == JSDIALOGTYPE_PROMPT ? answer : CefString());
+    return request_->Respond(stream::WriteDetails(reply), {}, source.ToString(), capture);
+  }
+  const std::shared_ptr<Request> request_;
+  IMPLEMENT_REFCOUNTING(DialogRequest);
 };
 class DragRequest final : public AlloyGuestDragRequest {
  public:
@@ -832,6 +865,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
     if (request->kind != "clipboard-read" && request->kind != "clipboard-write" &&
         request->kind != "clipboard-sequence" && request->kind != "clipboard-permission" &&
         request->kind != "menu" && request->kind != "drag-source" && request->kind != "fullscreen" &&
+        request->kind != "dialog" &&
         request->kind != "select-files" && request->kind != "download" &&
         request->kind != "file-read" && request->kind != "file-write" &&
         request->kind != "file-truncate" && request->kind != "file-close") {
@@ -882,6 +916,7 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
         else if (request->kind.starts_with("file-")) request->file->OnOperation(new FileOperation(request));
         else if (request->kind == "menu") handler_->OnMenuRequest(new MenuRequest(request));
         else if (request->kind == "fullscreen") handler_->OnFullscreenRequest(new FullscreenRequest(request));
+        else if (request->kind == "dialog") handler_->OnDialogRequest(new DialogRequest(request));
         else if (request->kind == "drag-source") handler_->OnDragRequest(new DragRequest(request));
         else handler_->OnClipboardRequest(new ClipboardRequest(request));
       });

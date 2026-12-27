@@ -66,6 +66,17 @@ int Edit(CefRefPtr<CefDictionaryValue> data, bool quick = false) {
   if (command == "redo") return MENU_ID_REDO;
   return -1;
 }
+class DevTools final : public AlloyGuestDevToolsHandler {
+ public:
+  void OnMessage(const void* message, size_t size) override {
+    auto event = CefDictionaryValue::Create();
+    event->SetString("message", std::string(static_cast<const char*>(message), size)); Event("devtools", event);
+  }
+  void OnUnavailable() override { Event("devtools-unavailable"); }
+  void OnClosed() override {}
+ private:
+  IMPLEMENT_REFCOUNTING(DevTools);
+};
 class Reader final : public AlloyGuestDataHandler {
  public:
   explicit Reader(std::function<void(bool, uint64_t, CefRefPtr<CefBinaryValue>)> done)
@@ -231,6 +242,7 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   void OnClosed(CefRefPtr<AlloyGuestSession>, const CefString& reason) override {
     auto event = CefDictionaryValue::Create(); event->SetString("reason", reason); Event("closed", event);
     std::lock_guard lock(mutex_);
+    devtools_ = nullptr; dialogs_.clear();
     session_ = nullptr; view_ = nullptr; stream_ = nullptr; integration_ = nullptr;
     closed_ = true; cv_.notify_all();
   }
@@ -348,6 +360,15 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
     event->SetInt("x", request->GetX()); event->SetInt("y", request->GetY());
     event->SetBool("quick", request->IsQuickMenu()); event->SetList("items", request->GetItems()); Event("menu", event);
   }
+  void OnDialogRequest(CefRefPtr<AlloyGuestDialogRequest> request) override {
+    auto event = CefDictionaryValue::Create(); event->SetString("request", std::to_string(request->GetId()));
+    event->SetString("document", std::to_string(request->GetDocumentId()));
+    event->SetString("origin", request->GetRequestingOrigin()); event->SetInt("type", request->GetType());
+    event->SetBool("leaving", request->IsLeavingPage()); event->SetBool("reload", request->IsReload());
+    event->SetString("text", request->GetText()); event->SetString("default", request->GetDefaultAnswer());
+    { std::lock_guard lock(mutex_); if (!drop_dialogs_) dialogs_[request->GetId()] = request; }
+    Event("dialog", event);
+  }
   void OnDragRequest(CefRefPtr<AlloyGuestDragRequest> request) override {
     { std::lock_guard lock(mutex_); drags_[request->GetId()] = request; }
     auto event = CefDictionaryValue::Create(); event->SetString("request", std::to_string(request->GetId()));
@@ -457,6 +478,27 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
         if (auto found = drags_.find(number); found != drags_.end()) request = found->second;
         else if (auto old = retired_drags_.find(number); old != retired_drags_.end()) request = old->second; }
       queued = request && request->Finish(data->GetInt("x"), data->GetInt("y"), data->GetInt("operation"), source, capture);
+    } else if (op == "dialogs") {
+      std::map<uint64_t, CefRefPtr<AlloyGuestDialogRequest>> dropped;
+      { std::lock_guard lock(mutex_); drop_dialogs_ = data->GetBool("drop"); if (drop_dialogs_) dropped.swap(dialogs_); }
+      queued = true;
+    } else if (op == "dialog-answer") {
+      CefRefPtr<AlloyGuestDialogRequest> request;
+      { std::lock_guard lock(mutex_);
+        if (auto found = dialogs_.find(U(data, "request")); found != dialogs_.end()) request = found->second; }
+      queued = request && (data->GetBool("accept") ? request->Accept(Text(data, "text"), source, capture)
+                                                   : request->Dismiss(source, capture));
+    } else if (op == "devtools") {
+      CefRefPtr<AlloyGuestDevTools> devtools;
+      { std::lock_guard lock(mutex_); devtools = devtools_; }
+      if (!devtools && view) {
+        devtools = view->GetDevTools();
+        if (devtools && !devtools->Start(new DevTools)) devtools = nullptr;
+        std::lock_guard lock(mutex_);
+        if (!closed_) devtools_ = devtools;
+      }
+      const auto message = Text(data, "message");
+      queued = devtools && devtools->SendMessage(message.data(), message.size());
     } else if (op == "fullscreen-decide") {
       CefRefPtr<AlloyGuestFullscreenRequest> request;
       bool retired = false;
@@ -557,6 +599,9 @@ class Consumer final : public AlloyGuestSessionHandler, public AlloyGuestViewHan
   std::map<uint64_t, CefRefPtr<AlloyGuestMenuRequest>> menus_;
   std::map<uint64_t, CefRefPtr<AlloyGuestDragRequest>> drags_;
   std::map<uint64_t, CefRefPtr<AlloyGuestFullscreenRequest>> fullscreen_;
+  std::map<uint64_t, CefRefPtr<AlloyGuestDialogRequest>> dialogs_;  // Ended ones too, for late answers.
+  bool drop_dialogs_ = false;
+  CefRefPtr<AlloyGuestDevTools> devtools_;
   // Explicit synthetic app retention to exercise the real SDK objects after
   // retirement, not merely absence from the fixture's active-request maps.
   std::map<uint64_t, CefRefPtr<AlloyGuestClipboardRequest>> retired_reads_;

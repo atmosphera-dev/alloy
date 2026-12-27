@@ -57,6 +57,7 @@ class AlloyGuestIntegration : public base::SupportsUserData::Data {
     kFileClose,
     kDownload,
     kClipboardPermission,
+    kDialog,
   };
 
   // Called on the native UI sequence. Never waits for the app. Absence, native
@@ -93,6 +94,14 @@ class AlloyGuestIntegration : public base::SupportsUserData::Data {
     return drag_source_.AsRenderFrameHostIfValid();
   }
 
+  // The same for the frame behind a dialog.
+  void BeginDialog(RenderFrameHost* original) {
+    dialog_source_ = original ? original->GetWeakDocumentPtr() : WeakDocumentPtr();
+  }
+  RenderFrameHost* DialogSource() const {
+    return dialog_source_.AsRenderFrameHostIfValid();
+  }
+
   static AlloyGuestIntegration* Get(WebContents* contents) {
     if (contents) contents = contents->GetOutermostWebContents();
     return contents ? static_cast<AlloyGuestIntegration*>(
@@ -112,7 +121,7 @@ class AlloyGuestIntegration : public base::SupportsUserData::Data {
 
  private:
   static inline const int key_ = 0;
-  WeakDocumentPtr drag_source_;
+  WeakDocumentPtr drag_source_, dialog_source_;
 };
 
 }  // namespace content

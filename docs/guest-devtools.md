@@ -78,6 +78,10 @@ The guest attaches as an untrusted Chromium DevTools client without local file
 access. This is a second barrier behind the allowlist. Navigating to `file:`
 URLs is therefore refused by Chromium too.
 
+`Page.handleJavaScriptDialog` answers a dialog that is open. Dialogs stay open only
+if the app keeps the request it gets from the [native
+integration](guest-integration.md#page-dialogs); otherwise they close at once.
+
 Cross-site iframes run as separate CDP targets. The channel reaches the page's
 main target only; there is no way to attach to child targets.
 

@@ -125,7 +125,7 @@ try {
    check(proof.held.messages.includes('after')&&proof.held.socketClosed===undefined,'the open WebSocket '+JSON.stringify(proof.held));
    check(proof.download.complete,'the open download '+JSON.stringify(proof.download));
    check(proof.page===true,'the open page load '+JSON.stringify(proof.page));
-   check(!proof.after.open.some(c=>c.host==='alpha.test'),'a connection of alpha is still open '+JSON.stringify(proof.after.open));
+   proof.alphaClosed=await until(async()=>{const s=await state();return s.open.some(c=>c.host==='alpha.test')?null:s},'the end of the connections of alpha');
    await command('release');await finish();a.ws.close();b.ws.close();
    console.log(JSON.stringify({pass_:true,...proof}));process.exit(0);
  }

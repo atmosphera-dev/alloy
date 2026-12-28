@@ -1,0 +1,47 @@
+--- a/components/cosmetic_filters/renderer/cosmetic_filters_js_render_frame_observer.cc
++++ b/components/cosmetic_filters/renderer/cosmetic_filters_js_render_frame_observer.cc
+@@ -85,9 +85,12 @@
+     url_ = url::Origin(render_frame()->GetWebFrame()->GetSecurityOrigin())
+                .GetURL();
+ 
+-  if (!url_.SchemeIsHTTPOrHTTPS())
+-    return;
++  // The browser answers for one document. Until the commit that is the one
++  // before: its answers end with it, and a first page would get none.
++  ask_ = url_.SchemeIsHTTPOrHTTPS();
++}
+ 
++void CosmeticFiltersJsRenderFrameObserver::AskForRules() {
+   if (base::FeatureList::IsEnabled(
+           ::brave_shields::features::kCosmeticFilteringSyncLoad)) {
+     if (native_javascript_handle_->ProcessURL(url_, std::nullopt)) {
+@@ -102,6 +105,10 @@
+ }
+ 
+ void CosmeticFiltersJsRenderFrameObserver::RunScriptsAtDocumentStart() {
++  if (std::exchange(ask_, false)) {
++    AskForRules();
++  }
++
+   if (ready_->is_signaled()) {
+     ApplyRules();
+   } else {
+--- a/components/cosmetic_filters/renderer/cosmetic_filters_js_render_frame_observer.h
++++ b/components/cosmetic_filters/renderer/cosmetic_filters_js_render_frame_observer.h
+@@ -53,6 +53,7 @@
+   void RunScriptsAtDocumentStart();
+ 
+  private:
++  void AskForRules();
+   void OnProcessURL();
+   void ApplyRules();
+ 
+@@ -69,6 +70,8 @@
+   base::RepeatingCallback<bool(void)> get_de_amp_enabled_closure_;
+ 
+   std::unique_ptr<base::OneShotEvent> ready_;
++  // The page has rules that nobody has asked for yet.
++  bool ask_ = false;
+ 
+   base::WeakPtrFactory<CosmeticFiltersJsRenderFrameObserver> weak_factory_{
+       this};

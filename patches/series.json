@@ -1782,6 +1782,16 @@
       "patch": "cef/0322-guest-dialogs.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "brave-core/0330-ask-for-hiding-rules-after-the-commit.patch",
+      "root": "brave",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "brave-core/0331-redirect-rules-without-a-disk.patch",
+      "root": "brave",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

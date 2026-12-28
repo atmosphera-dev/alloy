@@ -483,6 +483,16 @@ python3 repo/tools/regular_download_probe.py --out src/out/Release_Alloy \
     --evidence evidence/regular-downloads
 ```
 
+`filter_page_probe.py` shows real pages with advertisements in the same four
+contexts: those in a page from its beginning and later ones stay hidden, on the
+first page of a view, on the next ones and in frames. A redirect through
+a tracker goes straight to its target. It takes `--out` or `--sdk`, too.
+
+```sh
+python3 repo/tools/filter_page_probe.py --out src/out/Release_Alloy \
+    --evidence evidence/filter-pages
+```
+
 `request_loss_probe.py` ends the network process under a request of a regular view:
 before the answer, halfway through it, while the app holds the request, while CEF
 asks for its cookies, and with a response filter or an answer of the app at work.

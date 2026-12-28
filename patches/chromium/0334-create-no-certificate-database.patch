@@ -1,0 +1,35 @@
+--- a/crypto/nss_util.cc
++++ b/crypto/nss_util.cc
+@@ -69,18 +69,12 @@
+ 
+ namespace {
+ 
+-base::FilePath PrepareDefaultConfigDirectory() {
++// A database that the user has is read, for example for the certificate of a
++// server at home. None is created: an app that shows web pages has no reason to
++// leave one in the user's home.
++base::FilePath FindDefaultConfigDirectory() {
+   base::FilePath dir = GetDefaultNSSConfigDirectory();
+-  if (dir.empty()) {
+-    LOG(ERROR) << "Failed to get PKI directory.";
+-    return dir;
+-  }
+-  if (!base::CreateDirectory(dir)) {
+-    LOG(ERROR) << "Failed to create " << dir.value() << " directory.";
+-    dir.clear();
+-  }
+-  DVLOG(2) << "DefaultConfigDirectory: " << dir.value();
+-  return dir;
++  return base::PathExists(dir.AppendASCII("cert9.db")) ? dir : base::FilePath();
+ }
+ #endif  // BUILDFLAG!(IS_CHROMEOS)
+ 
+@@ -91,7 +85,7 @@
+ #if BUILDFLAG(IS_CHROMEOS)
+   return base::FilePath();
+ #else
+-  return PrepareDefaultConfigDirectory();
++  return FindDefaultConfigDirectory();
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ }
+ 

@@ -1,0 +1,14 @@
+--- a/libcef/browser/alloy/alloy_browser_host_impl.cc
++++ b/libcef/browser/alloy/alloy_browser_host_impl.cc
+@@ -1124,8 +1124,10 @@
+     scoped_refptr<content::FileSelectListener> listener,
+     const blink::mojom::FileChooserParams& params) {
+   // This will eventually call into CefFileDialogManager.
++  // The app has shown the folder. Chrome's own question whether to upload it
++  // needs a Chrome window, which this browser doesn't have.
+   FileSelectHelper::RunFileChooser(render_frame_host, std::move(listener),
+-                                   params);
++                                   params, /*run_from_cef=*/true);
+ }
+ 
+ bool AlloyBrowserHostImpl::ShowContextMenu(

@@ -1792,6 +1792,21 @@
       "patch": "brave-core/0331-redirect-rules-without-a-disk.patch",
       "root": "brave",
       "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0332-upload-a-chosen-folder.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0333-notifications-end-with-their-profile.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0334-create-no-certificate-database.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

@@ -4,7 +4,7 @@
 #define CEF_LIBCEF_BROWSER_ALLOY_ALLOY_STATUS_IMPL_H_
 
 #include "base/functional/callback.h"
-#include "base/memory/raw_ref.h"
+#include "base/memory/weak_ptr.h"
 #include "brave/alloy/status/data_readiness.h"
 #include "cef/include/alloy/alloy_status.h"
 
@@ -30,14 +30,15 @@ CefRefPtr<AlloyEffectiveProtection> MakeProtection(ProtectionSnapshot data);
 using ReadinessDelivery = base::RepeatingCallback<void(DataReadinessSnapshot)>;
 
 // Subscriptions live on the UI sequence for the request context wrapper that
-// registered them. The wrapper keeps its browser context alive.
+// registered them. An encrypted profile ends when it is locked, although the
+// wrapper is still there; its registration is then silent.
 class ReadinessObservation final : public DataReadiness::Observer {
  public:
   ReadinessObservation(Profile& profile, ReadinessDelivery delivery);
   void OnDataReadinessChanged(DataProvider, ProviderReadiness) override;
 
  private:
-  const raw_ref<Profile> profile_;
+  const base::WeakPtr<Profile> profile_;
   const ReadinessDelivery delivery_;
   DataReadinessSnapshot last_;
   base::ScopedClosureRunner process_;

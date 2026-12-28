@@ -19,7 +19,7 @@ and multi-account designs.
 | 5 | `alloy_guest_stream.h` | Pictures, remote input and live interaction receipts |
 | 6 | `alloy_guest_media.h` | Guest PCM and clock mapping (uses `AlloyGpuBuffer` from `alloy_gpu.h`) |
 | 7 | `alloy_gpu.h` | Shared `AlloyGpuBuffer` lease and regular OSR GPU frame binding |
-| 8 | `alloy_guest_integration.h` | App providers for native UI, clipboard and files of guests; `alloy_clipboard.h` connects regular views to the clipboard |
+| 8 | `alloy_guest_integration.h` | App providers for native UI, clipboard and files |
 | 9 | `alloy_guest_accessibility.h` | Guest semantic updates and native actions |
 | 10 | `alloy_guest_devtools.h` | Private DevTools Protocol channel to a guest view |
 | 11 | `alloy_guest_certificates.h` | App decisions about untrusted certificates in guests |
@@ -29,6 +29,7 @@ and multi-account designs.
 | 15 | `alloy_guard.h` | Traffic classes, traffic settings, transient block events and deny-only parental policy |
 | 16 | `alloy_status.h` | Bundled-data readiness, engine capabilities and effective protection |
 | 17 | `alloy_app_network.h` | Purpose-declared regular-profile app requests and downloads |
+| 18 | `alloy_clipboard.h` | [Clipboard of the desktop](app-clipboard.md) for regular views without a window system |
 
 Define `CEF_API_VERSION=CEF_EXPERIMENTAL` for an SDK consumer. Before using
 the API, call `cef_api_hash(CEF_API_VERSION, 0)` and compare the non-null result
@@ -123,7 +124,7 @@ headers in an isolated SDK include tree. Both examples must compile, link and
 run with public SDK dependencies only. Each calls `cef_api_hash(999999, 0)`
 and compares it with its own generated `CEF_API_HASH_PLATFORM`. Acceptance
 also checks the pinned Linux hash
-`65c1049cda24b88d4d23a5763ec883729ae583ed`; update that pin for an intentional
+`e31d245eaade6daef23de77a89fdf2db5bed5641`; update that pin for an intentional
 experimental ABI change. Require `SDK_EXAMPLES_PASS`. Repeat with
 `src/out/Release_Alloy` and a fresh evidence directory. The full
 `--check cpu` run includes this SDK gate.

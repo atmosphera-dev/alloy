@@ -47,9 +47,10 @@ chosen goes on writing IndexedDB and `localStorage` to the record until it close
 site that finds its IndexedDB but not its service worker registers it again on the
 next visit, as after a partial clean-up in any browser.
 
-A lock and a quit wait at most two seconds for the stores. If a slow disk needs
-longer, the lock reports an I/O error, and changes not saved by then are lost like
-in a kill. Earlier data is never damaged by this.
+A lock and a quit wait until the stores have saved everything, on a slow disk as
+well. Before the system sleeps there is time for two seconds only, and a store that
+hangs is given up when nothing has been written for 30. The lock reports an I/O error then, and changes not
+saved by that time are lost like in a kill. Earlier data is never damaged by this.
 
 All sites together may use 15 to 20 percent of the machine's memory size for storage,
 and one site a third of that. Rows 3 and 6 (Cache Storage and file systems) count.

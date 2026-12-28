@@ -313,6 +313,45 @@ TEST_F(RecordStoresTest, CloseAllWaitsForEveryStoreAndRefusesTheRest) {
   EXPECT_EQ(std::vector<std::string>{"saved while closing"}, NativeStore(OpenNow(a_)).Values());
 }
 
+TEST_F(RecordStoresTest, ASlowDiskGetsTheTimeItNeedsAndSilenceEndsTheWait) {
+  Result one, two;
+  Open(a_, one);
+  Open(b_, two);
+  auto first = std::get<1>(one.Take());
+  auto second = std::get<1>(two.Take());
+  base::test::TestFuture<bool> closed;
+  stores_->CloseAllWhileWriting(kLimit, closed.GetCallback());
+  {
+    NativeStore store(std::move(first));
+    for (int round = 0; round < 10; ++round) {
+      tasks_.FastForwardBy(kLimit * 0.7);
+      ASSERT_FALSE(closed.IsReady()) << round;
+      ASSERT_TRUE(store.Put("saved slowly"));
+    }
+  }
+  tasks_.FastForwardBy(kLimit * 0.7);
+  EXPECT_FALSE(closed.IsReady());
+  // The other store writes nothing and does not end.
+  tasks_.FastForwardBy(kLimit);
+  ASSERT_TRUE(closed.IsReady());
+  EXPECT_FALSE(closed.Get());
+  second = nullptr;
+}
+
+TEST_F(RecordStoresTest, SleepCutsAWaitShortThatHasBegun) {
+  auto open = OpenNow(a_);
+  base::test::TestFuture<bool> closed, hurried;
+  stores_->CloseAllWhileWriting(kLimit * 100, closed.GetCallback());
+  tasks_.FastForwardBy(kLimit);
+  EXPECT_FALSE(closed.IsReady());
+  stores_->CloseAll(kLimit, hurried.GetCallback());
+  tasks_.FastForwardBy(kLimit);
+  ASSERT_TRUE(closed.IsReady());
+  EXPECT_FALSE(closed.Get());
+  EXPECT_FALSE(hurried.Get());
+  open = nullptr;
+}
+
 // Changes of cookies that are still on their way exist nowhere else. The other stores
 // use the same disk, so they are asked only when those are saved.
 TEST_F(RecordStoresTest, CloseAllAsksTheOtherStoresAfterTheCookiesAreSaved) {

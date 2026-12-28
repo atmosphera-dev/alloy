@@ -89,6 +89,8 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
   // emergency wipe, not a substitute for handling native Close/Sync errors.
   FileStatus Lock();
   bool unlocked() const;
+  // Goes up with every step of what is written to the disk. Never waits.
+  uint64_t written_steps() const;
   // The damage or I/O error that closed the files, also after a later Lock(). kOk
   // while they are open and after a lock without an error.
   FileStatus failure() const;
@@ -221,6 +223,7 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
   struct Impl;
   explicit RecordFileSystem(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
+  const std::shared_ptr<const std::atomic<uint64_t>> steps_;
 };
 
 // What a write asks of a disk that is nearly full.

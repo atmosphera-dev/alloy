@@ -720,17 +720,40 @@ TEST_F(SiteStoreLifecycleTest, LockKeepsTheKeysUntilEveryStoreHasSaved) {
   EXPECT_EQ(ALLOY_PROFILE_LOCKED, profile_->GetState());
 }
 
-TEST_F(SiteStoreLifecycleTest, LockGoesOnWithoutAStoreThatNeverCloses) {
+TEST_F(SiteStoreLifecycleTest, SleepEndsALockThatWaitsForAStoreThatNeverCloses) {
   shard_ = OpenStore(a_);
   input_.reset();
   base::test::TestFuture<alloy_site_settings_result_t> locked;
   ASSERT_TRUE(profile_->LockAsync(new LockReply([&](alloy_site_settings_result_t result) {
     locked.SetValue(result);
   })));
-  // Real time: this is the bound that keeps a lock inside the sleep delay.
+  tasks_.RunUntilIdle();
+  EXPECT_FALSE(locked.IsReady());
+  // Real time: this is the bound that keeps a lock inside the sleep delay. Without
+  // it the lock would go on for longer than Get() waits.
+  alloy::SignalSleepForTesting();
   EXPECT_EQ(ALLOY_SETTINGS_IO, locked.Get());
   EXPECT_EQ(ALLOY_PROFILE_LOCKED, profile_->GetState());
   EXPECT_FALSE(shard_->capability().active());
+  EXPECT_EQ(FileStatus::kDenied, Write(*shard_, "late"));
+}
+
+TEST_F(SiteStoreLifecycleTest, SleepEndsAQuitThatWaitsForAStoreThatNeverCloses) {
+  // Nothing but the sleep ends this quit.
+  const auto silence = alloy::SetStoreSilenceForTesting(base::Hours(1));
+  shard_ = OpenStore(a_);
+  input_.reset();
+  bool waits = false;
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(FROM_HERE,
+      base::BindLambdaForTesting([&] {
+        waits = profile_->GetState() == ALLOY_PROFILE_TRANSITION &&
+                shard_->capability().active();
+        alloy::SignalSleepForTesting();
+      }), base::Milliseconds(200));
+  alloy::LockProfilesForBrowserClose();
+  EXPECT_TRUE(waits);
+  EXPECT_EQ(ALLOY_PROFILE_LOCKED, profile_->GetState());
+  EXPECT_TRUE(shard_->files().KeysClearedForTesting());
   EXPECT_EQ(FileStatus::kDenied, Write(*shard_, "late"));
 }
 
@@ -763,7 +786,11 @@ TEST_F(SiteStoreLifecycleTest, DroppedProfileStaysUnlockedUntilItsStoresHaveSave
 // profile has to close.
 enum class Removal { kOne, kAll, kDecay };
 class StuckDeletionTest : public SiteStoreLifecycleTest,
-                          public testing::WithParamInterface<std::tuple<Removal, bool>> {};
+                          public testing::WithParamInterface<std::tuple<Removal, bool>> {
+ private:
+  const base::AutoReset<base::TimeDelta> silence_ =
+      alloy::SetStoreSilenceForTesting(base::Seconds(2));
+};
 TEST_P(StuckDeletionTest, EndsWithTheLimitOfTheLock) {
   const auto [removal, quit] = GetParam();
   shard_ = OpenStore(a_);

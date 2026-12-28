@@ -3,6 +3,8 @@
 #ifndef CEF_LIBCEF_BROWSER_ALLOY_PROFILE_SETTINGS_H_
 #define CEF_LIBCEF_BROWSER_ALLOY_PROFILE_SETTINGS_H_
 
+#include "base/auto_reset.h"
+#include "base/time/time.h"
 #include "brave/alloy/site_records/site_pref_store.h"
 #include "cef/libcef/browser/alloy/profile_configuration.h"
 
@@ -31,6 +33,10 @@ void LockProfilesForBrowserClose();
 void SetProfileStandaloneLockHookForTesting(CefRefPtr<AlloyProfile> profile,
                                            base::RepeatingClosure hook);
 // AlloyProfile::DeleteAllSiteRecords without a running CEF context.
+// How long nothing may be written before a store that does not close is given up.
+[[nodiscard]] base::AutoReset<base::TimeDelta> SetStoreSilenceForTesting(base::TimeDelta silence);
+// The same as if the system had said that it goes to sleep.
+void SignalSleepForTesting();
 bool DeleteAllSiteRecordsForTesting(CefRefPtr<AlloyProfile> profile,
                                     CefRefPtr<AlloyRecordDeletionCallback> callback);
 }  // namespace alloy

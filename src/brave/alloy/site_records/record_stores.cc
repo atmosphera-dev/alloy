@@ -293,10 +293,17 @@ void RecordStores::Expire(uint64_t id) {
 }
 
 void RecordStores::GiveUp(uint64_t id) {
-  std::vector<base::OnceClosure> given_up;
   {
     base::AutoLock lock(lock_);
     if (!waiters_.contains(id)) return;
+  }
+  GiveUpAll();
+}
+
+void RecordStores::GiveUpAll() {
+  std::vector<base::OnceClosure> given_up;
+  {
+    base::AutoLock lock(lock_);
     gave_up_ = true;
     for (auto& [waiter_id, waiter] : std::exchange(waiters_, {}))
       given_up.push_back(base::BindOnce(std::move(waiter.done), false));
@@ -317,17 +324,58 @@ void RecordStores::Retire(const GURL& url, const url::Origin& origin,
 }
 
 void RecordStores::CloseAll(base::TimeDelta limit, base::OnceCallback<void(bool)> done) {
+  if (BeginClose(limit, std::move(done)) && !limit.is_max())
+    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(FROM_HERE,
+        base::BindOnce(&RecordStores::AskTheRest, base::WrapRefCounted(this)), limit / 2);
+}
+
+void RecordStores::CloseAllWhileWriting(base::TimeDelta silence,
+                                        base::OnceCallback<void(bool)> done) {
+  BeginClose(base::TimeDelta::Max(), std::move(done));
+  WatchSilence(silence, base::BindRepeating([](RecordStores& self, bool over) {
+    {
+      base::AutoLock lock(self.lock_);
+      if (self.gave_up_ || !self.InUse({})) return false;
+    }
+    if (over) self.GiveUpAll();
+    // The cookies that the rest waits for do not come any more.
+    else self.AskTheRest();
+    return !over;
+  }));
+}
+
+void RecordStores::WatchSilence(base::TimeDelta silence,
+                                base::RepeatingCallback<bool(RecordStores&, bool)> tell,
+                                uint64_t steps, base::TimeDelta quiet) {
+  // Often, so that nothing holds the stores for long once they are done.
+  const auto pause = std::min(base::Seconds(1), silence / 2);
+  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(FROM_HERE, base::BindOnce(
+      [](scoped_refptr<RecordStores> self, base::TimeDelta silence,
+         base::RepeatingCallback<bool(RecordStores&, bool)> tell, uint64_t steps,
+         base::TimeDelta quiet, base::TimeDelta pause) {
+        const auto now = self->files_->written_steps();
+        quiet = now == steps ? quiet + pause : base::TimeDelta();
+        if (quiet < silence / 2) {
+          base::AutoLock lock(self->lock_);
+          if (!self->InUse({})) return;
+        } else if (!tell.Run(*self, quiet >= silence)) {
+          return;
+        }
+        self->WatchSilence(silence, std::move(tell), now, quiet);
+      }, base::WrapRefCounted(this), silence, std::move(tell), steps, quiet, pause), pause);
+}
+
+bool RecordStores::BeginClose(base::TimeDelta limit, base::OnceCallback<void(bool)> done) {
+  bool cookies_first;
   std::vector<base::OnceClosure> tasks;
   {
     base::AutoLock lock(lock_);
     closing_ = true;
-    cookies_first_ = cookie_sources_ != 0;
-    if (cookies_first_ && !limit.is_max())
-      base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(FROM_HERE,
-          base::BindOnce(&RecordStores::AskTheRest, base::WrapRefCounted(this)), limit / 2);
+    cookies_first = cookies_first_ = cookie_sources_ != 0;
     tasks = Leave({}, FileStatus::kDenied, limit, std::move(done));
   }
   RunAll(std::move(tasks));
+  return cookies_first;
 }
 
 void RecordStores::AskTheRest() {
@@ -396,13 +444,23 @@ FileStatus RecordStores::Report(FileStatus status) const {
   return status;
 }
 
-void RecordStores::WhenUnused(base::TimeDelta limit, base::OnceClosure done) {
+void RecordStores::WhenUnused(base::TimeDelta silence, base::OnceClosure done) {
   base::OnceClosure task;
+  uint64_t id;
+  bool waits;
   {
     base::AutoLock lock(lock_);
-    task = AddWaiter({}, limit, &RecordStores::Expire, base::IgnoreArgs<bool>(std::move(done)));
+    task = AddWaiter({}, base::TimeDelta::Max(), &RecordStores::Expire,
+                     base::IgnoreArgs<bool>(std::move(done)));
+    id = next_id_;
+    waits = waiters_.contains(id);
   }
   std::move(task).Run();
+  if (!waits) return;
+  WatchSilence(silence, base::BindRepeating([](uint64_t id, RecordStores& self, bool over) {
+    if (over) self.Expire(id);
+    return !over;
+  }, id));
 }
 
 bool RecordStores::HasOpenStoresForTesting() const {

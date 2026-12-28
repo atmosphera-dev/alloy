@@ -1183,7 +1183,7 @@ struct RecordFileSystem::Impl {
 };
 
 RecordFileSystem::RecordFileSystem(std::unique_ptr<Impl> impl)
-    : impl_(std::move(impl)) {}
+    : impl_(std::move(impl)), steps_(impl_->root->steps()) {}
 RecordFileSystem::~RecordFileSystem() {
   Lock();
 }
@@ -1307,6 +1307,9 @@ FileStatus RecordFileSystem::Lock() {
 bool RecordFileSystem::unlocked() const {
   std::lock_guard lock(impl_->mutex);
   return impl_->Admission() == FileStatus::kOk;
+}
+uint64_t RecordFileSystem::written_steps() const {
+  return *steps_;
 }
 FileStatus RecordFileSystem::failure() const {
   std::lock_guard lock(impl_->mutex);

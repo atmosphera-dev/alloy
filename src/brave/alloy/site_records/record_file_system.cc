@@ -11,6 +11,7 @@
 #include <tuple>
 #include <utility>
 
+#include "base/files/file_util.h"
 #include "brave/alloy/site_records/commit_barrier.h"
 #include "brave/alloy/site_records/encrypted_tree.h"
 #include "url/gurl.h"
@@ -1192,10 +1193,20 @@ FileStatus RecordFileSystem::Create(const base::FilePath& path,
                                      SecretKey profile_key,
                                      std::vector<uint8_t> public_bootstrap,
                                      std::shared_ptr<RecordFileSystem>* out) {
-  auto impl = std::make_unique<Impl>(std::move(profile_key));
-  auto status = ObjectDirectory::Open(path, true, true, &impl->root);
-  if (status != FileStatus::kOk) {
+  // Made beside its place, so that nobody ever finds a part of a profile there.
+  const auto place = path.StripTrailingSeparators();
+  const base::FilePath unfinished(place.value() + ".creating");
+  if (base::IsLink(place) || base::PathExists(place)) {
+    return FileStatus::kExists;
+  }
+  auto status = ObjectDirectory::RemoveUnfinished(unfinished);
+  if (status != FileStatus::kOk && status != FileStatus::kNotFound) {
     return status;
+  }
+  auto impl = std::make_unique<Impl>(std::move(profile_key));
+  status = ObjectDirectory::Open(unfinished, true, true, &impl->root);
+  if (status != FileStatus::kOk) {
+    return status == FileStatus::kExists ? FileStatus::kBusy : status;
   }
   impl->profile = base::UnguessableToken::Create();
   impl->public_bootstrap = std::move(public_bootstrap);
@@ -1209,8 +1220,21 @@ FileStatus RecordFileSystem::Create(const base::FilePath& path,
     status = impl->Commit();
   }
   if (status == FileStatus::kOk) {
+    status = impl->root->MoveTo(place);
+  }
+  if (status == FileStatus::kOk) {
+    impl->catalogue_objects->MovedInto(*impl->root);
+    for (const auto& [_, record] : impl->records) {
+      record->objects->MovedInto(*impl->root);
+    }
+  }
+  if (status == FileStatus::kOk) {
     *out = std::shared_ptr<RecordFileSystem>(
         new RecordFileSystem(std::move(impl)));
+  } else {
+    // The next creation does this again if it can't be done now.
+    impl.reset();
+    std::ignore = ObjectDirectory::RemoveUnfinished(unfinished);
   }
   return status;
 }

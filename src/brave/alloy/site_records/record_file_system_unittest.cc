@@ -2,18 +2,25 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/site_records/record_file_system.h"
 
+#include <unistd.h>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 
+#include "base/command_line.h"
 #include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
+#include "base/strings/string_number_conversions.h"
+#include "base/test/multiprocess_test.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "testing/multiprocess_func_list.h"
 #include "url/gurl.h"
 
 namespace alloy::site_records {
@@ -81,6 +88,116 @@ class RecordFileSystemTest : public testing::Test {
   RecordInfo record_;
   RecordCapability cap_;
 };
+
+class ProfileCreationTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_TRUE(temp_.CreateUniqueTempDir());
+    path_ = temp_.GetPath().AppendASCII("profile");
+  }
+  // Another process makes the profile and ends at |step|, as if it were killed
+  // there. Its exit code tells whether there was such a step.
+  int CreateUntil(int step) {
+    auto command = base::GetMultiProcessTestChildBaseCommandLine();
+    command.AppendSwitchPath("profile-path", path_);
+    command.AppendSwitchASCII("last-step", base::NumberToString(step));
+    auto child = base::SpawnMultiProcessTestChild("AlloyProfileCreationChild",
+                                                  command, {});
+    int exit = -1;
+    EXPECT_TRUE(base::WaitForMultiprocessTestChildExit(child, base::Seconds(60),
+                                                       &exit));
+    return exit;
+  }
+  std::set<std::string> Names() const {
+    std::set<std::string> names;
+    base::FileEnumerator(temp_.GetPath(), false,
+                         base::FileEnumerator::FILES |
+                             base::FileEnumerator::DIRECTORIES)
+        .ForEach([&](const base::FilePath& path) {
+          names.insert(path.BaseName().value());
+        });
+    return names;
+  }
+  base::ScopedTempDir temp_;
+  base::FilePath path_;
+};
+
+TEST_F(ProfileCreationTest, AKillAtAnyStepLeavesThePlaceFreeOrAWholeProfile) {
+  // Which outcomes there were: some kills come before the profile is whole, some
+  // after.
+  bool free = false;
+  bool whole = false;
+  bool killed_whole = false;
+  for (int step = 1;; ++step) {
+    SCOPED_TRACE(step);
+    ASSERT_LT(step, 1000);
+    const int exit = CreateUntil(step);
+    ASSERT_TRUE(exit == 0 || exit == 9) << exit;
+    std::shared_ptr<RecordFileSystem> files;
+    auto status = RecordFileSystem::Open(path_, TestProfileKey(), &files);
+    if (status == FileStatus::kNotFound) {
+      // Never away again once it was there.
+      EXPECT_FALSE(whole);
+      free = true;
+      status = RecordFileSystem::Create(path_, TestProfileKey(), {}, &files);
+    } else {
+      whole = true;
+      killed_whole |= exit != 0;
+    }
+    ASSERT_EQ(FileStatus::kOk, status);
+    EXPECT_EQ(std::set<std::string>{"profile"}, Names());
+    // It is a profile like any other: it takes a record and opens again.
+    RecordInfo record;
+    const GURL url("https://example.com/");
+    ASSERT_EQ(FileStatus::kOk, files->ResolveRecord(
+        url, url::Origin::Create(url), true, &record));
+    ASSERT_EQ(FileStatus::kOk, files->Lock());
+    files.reset();
+    ASSERT_EQ(FileStatus::kOk,
+              RecordFileSystem::Open(path_, TestProfileKey(), &files));
+    ASSERT_EQ(FileStatus::kOk, files->Lock());
+    files.reset();
+    ASSERT_TRUE(base::DeletePathRecursively(path_));
+    if (exit == 0) {
+      RecordProperty("steps", step - 1);
+      EXPECT_TRUE(free);
+      EXPECT_TRUE(killed_whole);
+      return;
+    }
+  }
+}
+
+TEST_F(ProfileCreationTest, WhatIsNoProfileStays) {
+  std::shared_ptr<RecordFileSystem> files;
+  // Something else in the place, and something else beside it.
+  ASSERT_TRUE(base::WriteFile(path_, "mine"));
+  EXPECT_EQ(FileStatus::kExists,
+            RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
+  ASSERT_TRUE(base::DeleteFile(path_));
+  const base::FilePath beside(path_.value() + ".creating");
+  ASSERT_TRUE(base::CreateDirectoryAndGetError(beside, nullptr));
+  ASSERT_TRUE(base::SetPosixFilePermissions(beside, 0700));
+  ASSERT_TRUE(base::WriteFile(beside.AppendASCII("letter.txt"), "mine"));
+  EXPECT_EQ(FileStatus::kIntegrity,
+            RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
+  std::string text;
+  EXPECT_TRUE(base::ReadFileToString(beside.AppendASCII("letter.txt"), &text));
+  EXPECT_EQ("mine", text);
+  EXPECT_FALSE(base::PathExists(path_));
+}
+
+TEST_F(ProfileCreationTest, AFailedCreationLeavesNothing) {
+  std::shared_ptr<RecordFileSystem> files;
+  ObjectDirectory::SetFaultOfNewDirectoriesForTesting(
+      [](PublishFence fence, const base::FilePath&) {
+        return fence == PublishFence::kProfileComplete ? FileStatus::kIo
+                                                       : FileStatus::kOk;
+      });
+  EXPECT_EQ(FileStatus::kIo,
+            RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
+  ObjectDirectory::SetFaultOfNewDirectoriesForTesting({});
+  EXPECT_TRUE(Names().empty());
+}
 
 TEST_F(RecordFileSystemTest, WholeCatalogueFenceRefusesEverySiteMutationUntilEmptyRetirement) {
   std::shared_ptr<RecordFile> file;
@@ -909,4 +1026,26 @@ TEST_F(RecordFileSystemTest, ALockIsNoFailure) {
   EXPECT_FALSE(told);
 }
 }  // namespace
+
+MULTIPROCESS_TEST_MAIN(AlloyProfileCreationChild) {
+  const auto* command = base::CommandLine::ForCurrentProcess();
+  // One count for all directories: each keeps its own copy of the function.
+  static int left = 0;
+  if (!base::StringToInt(command->GetSwitchValueASCII("last-step"), &left)) {
+    return 1;
+  }
+  ObjectDirectory::SetFaultOfNewDirectoriesForTesting(
+      [](PublishFence, const base::FilePath&) {
+        if (--left == 0) {
+          _exit(9);
+        }
+        return FileStatus::kOk;
+      });
+  std::shared_ptr<RecordFileSystem> files;
+  // Nothing is written after the creation, not even at the end.
+  _exit(RecordFileSystem::Create(command->GetSwitchValuePath("profile-path"),
+                                 TestProfileKey(), {}, &files) == FileStatus::kOk
+            ? 0
+            : 2);
+}
 }  // namespace alloy::site_records

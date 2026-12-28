@@ -7,15 +7,18 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <utility>
 
 #include "base/check_op.h"
 #include "base/compiler_specific.h"
+#include "base/no_destructor.h"
 #include "base/posix/eintr_wrapper.h"
 #include "crypto/aead.h"
 #include "crypto/hash.h"
@@ -329,10 +332,13 @@ FileStatus ObjectDirectory::Open(const base::FilePath& path,
                                   std::unique_ptr<ObjectDirectory>* out) {
   base::File directory;
   const auto status = OpenDirectory(path, create, exclusive_owner, &directory);
-  if (status == FileStatus::kOk) {
-    out->reset(new ObjectDirectory(path, std::move(directory)));
+  if (status != FileStatus::kOk) {
+    return status;
   }
-  return status;
+  out->reset(new ObjectDirectory(path, std::move(directory)));
+  (*out)->fault_ = FaultOfNewDirectories();
+  return create ? (*out)->Fault(PublishFence::kProfileStarted, path)
+                : FileStatus::kOk;
 }
 
 FileStatus ObjectDirectory::Child(const ObjectId& name,
@@ -365,6 +371,15 @@ FileStatus ObjectDirectory::Child(const ObjectId& name,
 FileStatus ObjectDirectory::Fault(PublishFence fence,
                                    const base::FilePath& path) const {
   return fault_ ? fault_(fence, path) : FileStatus::kOk;
+}
+// static
+FileFault& ObjectDirectory::FaultOfNewDirectories() {
+  static base::NoDestructor<FileFault> fault;
+  return *fault;
+}
+// static
+void ObjectDirectory::SetFaultOfNewDirectoriesForTesting(FileFault fault) {
+  FaultOfNewDirectories() = std::move(fault);
 }
 void ObjectDirectory::SetFaultForTesting(FileFault fault) {
   fault_ = std::move(fault);
@@ -951,6 +966,51 @@ FileStatus ObjectDirectory::RemoveChild(const ObjectId& name) {
     return status == FileStatus::kOk ? FileStatus::kIo : status;
   }
   return Fault(PublishFence::kRecordDirectorySynced, physical);
+}
+
+FileStatus ObjectDirectory::MoveTo(const base::FilePath& path) {
+  auto status = Fault(PublishFence::kProfileComplete, path_);
+  if (status != FileStatus::kOk) {
+    return status;
+  }
+  if (syscall(SYS_renameat2, AT_FDCWD, path_.value().c_str(), AT_FDCWD,
+              path.value().c_str(), RENAME_NOREPLACE) != 0) {
+    if (errno == EEXIST) {
+      return FileStatus::kExists;
+    }
+    // A filesystem without this flag. Create() has looked for |path|, and
+    // rename() never replaces a directory that holds anything.
+    if (errno != EINVAL ||
+        rename(path_.value().c_str(), path.value().c_str()) != 0) {
+      return errno == ENOTEMPTY || errno == EEXIST ? FileStatus::kExists
+                                                   : FileStatus::kIo;
+    }
+  }
+  path_ = path;
+  status = Fault(PublishFence::kProfileMoved, path_);
+  if (status != FileStatus::kOk) {
+    return status;
+  }
+  base::File parent(HANDLE_EINTR(open(path.DirName().value().c_str(),
+                                      O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
+  return parent.IsValid() && parent.Flush() ? FileStatus::kOk : FileStatus::kIo;
+}
+
+// static
+FileStatus ObjectDirectory::RemoveUnfinished(const base::FilePath& path) {
+  std::unique_ptr<ObjectDirectory> left;
+  auto status = Open(path, false, true, &left);
+  if (status == FileStatus::kOk) {
+    status = left->CleanupRoot({});
+  }
+  if (status != FileStatus::kOk) {
+    return status;
+  }
+  if (unlinkat(left->directory_.GetPlatformFile(), "root", 0) != 0 &&
+      errno != ENOENT) {
+    return FileStatus::kIo;
+  }
+  return rmdir(path.value().c_str()) == 0 ? FileStatus::kOk : FileStatus::kIo;
 }
 
 FileStatus ObjectDirectory::CleanupRoot(

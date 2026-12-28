@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
+#include <atomic>
 #include <memory>
 #include <string>
 #include <utility>
@@ -51,13 +52,19 @@ class ReadCallback final : public AlloyClipboardReadCallback {
     }
   }
   void Complete(CefRefPtr<CefBinaryValue> data) override {
-    if (!CEF_CURRENTLY_ON_UIT()) {
-      CEF_POST_TASK(CEF_UIT, base::BindOnce(&ReadCallback::Complete, this, std::move(data)));
+    // The first call counts, whichever thread it is on.
+    if (completed_.exchange(true)) {
       return;
     }
-    if (!callback_) {
-      return;
+    if (CEF_CURRENTLY_ON_UIT()) {
+      Deliver(std::move(data));
+    } else {
+      CEF_POST_TASK(CEF_UIT, base::BindOnce(&ReadCallback::Deliver, this, std::move(data)));
     }
+  }
+
+ private:
+  void Deliver(CefRefPtr<CefBinaryValue> data) {
     std::vector<uint8_t> bytes(data ? data->GetSize() : 0);
     if (!bytes.empty()) {
       data->GetData(bytes.data(), bytes.size(), 0);
@@ -66,7 +73,8 @@ class ReadCallback final : public AlloyClipboardReadCallback {
         data ? base::MakeRefCounted<base::RefCountedBytes>(std::move(bytes)) : nullptr);
   }
 
- private:
+  std::atomic<bool> completed_ = false;
+  // UI only.
   PlatformClipboard::RequestDataClosure callback_;
   IMPLEMENT_REFCOUNTING_DELETE_ON_UIT(ReadCallback);
 };

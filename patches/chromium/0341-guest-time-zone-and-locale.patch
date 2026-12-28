@@ -1,0 +1,56 @@
+--- a/third_party/blink/renderer/core/inspector/DEPS
++++ b/third_party/blink/renderer/core/inspector/DEPS
+@@ -4,6 +4,7 @@
+     "+base/profiler/module_cache.h",
+     "+base/sampling_heap_profiler/poisson_allocation_sampler.h",
+     "+base/sampling_heap_profiler/sampling_heap_profiler.h",
++    "+base/process/alloy_guest_runtime.h",
+     # for base::GetUniqueIdForProcess
+     "+base/process/process.h",
+     "+base/process/process_handle.h",
+--- a/third_party/blink/renderer/core/inspector/inspector_emulation_agent.cc
++++ b/third_party/blink/renderer/core/inspector/inspector_emulation_agent.cc
+@@ -7,6 +7,7 @@
+ #include <cmath>
+ 
+ #include "base/feature_list.h"
++#include "base/process/alloy_guest_runtime.h"
+ #include "third_party/blink/public/common/buildflags.h"
+ #include "third_party/blink/public/common/features.h"
+ #include "third_party/blink/public/common/input/web_touch_event.h"
+@@ -1051,9 +1052,15 @@
+   return protocol::Response::Success();
+ }
+ 
++bool InspectorEmulationAgent::MayOverrideProcess() const {
++  // Time zone and locale belong to the whole renderer. All pages of a guest's
++  // renderers belong to the app that sends the command.
++  return IsTrustedClient() || alloy_guest_is_runtime();
++}
++
+ protocol::Response InspectorEmulationAgent::setLocaleOverride(
+     std::optional<String> maybe_locale) {
+-  if (!IsTrustedClient()) {
++  if (!MayOverrideProcess()) {
+     return protocol::Response::ServerError(
+         "Locale override is only available to trusted clients");
+   }
+@@ -1068,7 +1075,7 @@
+ 
+ protocol::Response InspectorEmulationAgent::setTimezoneOverride(
+     const String& timezone_id) {
+-  if (!IsTrustedClient()) {
++  if (!MayOverrideProcess()) {
+     return protocol::Response::ServerError(
+         "Timezone override is only available to trusted clients");
+   }
+--- a/third_party/blink/renderer/core/inspector/inspector_emulation_agent.h
++++ b/third_party/blink/renderer/core/inspector/inspector_emulation_agent.h
+@@ -146,6 +146,7 @@
+  private:
+   WebViewImpl* GetWebViewImpl();
+   protocol::Response AssertPage();
++  bool MayOverrideProcess() const;
+   void VirtualTimeBudgetExpired();
+   void InnerEnable();
+   void SetSystemThemeState();

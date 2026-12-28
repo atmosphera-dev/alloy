@@ -1812,6 +1812,11 @@
       "patch": "brave-core/0335-wait-for-the-first-lists.patch",
       "root": "brave",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0341-guest-time-zone-and-locale.patch",
+      "root": ".",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

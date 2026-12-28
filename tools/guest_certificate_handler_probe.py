@@ -620,14 +620,12 @@ def main():
             assert client.wait('guest', 'prepared')['certificates'], 'both capability reports'
             guest.command('certificate-handler', handler='ask')
             app = Driver(guest, servers)
-            before = None
             for case in CASES:
                 if args.case and case.__name__ not in args.case:
                     continue
                 passed(case.__name__, case(app))
-                # Chromium creates its empty database with the first certificate.
-                before = before or databases(client, evidence)
-            assert before and databases(client, evidence) == before, 'a certificate database changed'
+                # Decisions live in memory, accepted certificates too.
+                assert not databases(client, evidence), 'a certificate database appeared'
             guest.command('close')
             client.closed()
             client.finish()

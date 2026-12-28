@@ -5,7 +5,7 @@
 certificates and offers no way around.
 
 Nothing here trusts the fixture's certificate, and no switch ignores certificate
-errors. The guest keeps its own certificate database unwritten.
+errors. The guest gets no certificate database.
 """
 import argparse
 import base64
@@ -304,6 +304,8 @@ def stored_objects(database):
 def databases(client, evidence):
     """The guest's certificate databases by content, and proof that they are empty."""
     _, _, scratch = scratch_of(snapshot(client.process.pid))
+    # Finding none counts only where the guest really keeps its files.
+    assert run(['sudo', '-n', 'find', scratch, '-type', 'f'], capture_output=True).stdout.split(), scratch
     paths = run(['sudo', '-n', 'find', scratch, '-name', 'cert*.db'], capture_output=True).stdout.split()
     found = {}
     for path in paths:
@@ -339,13 +341,13 @@ def main():
                     command=[str(out / 'alloy_guest_devtools_consumer')]) as client:
             guest = activate(client)
             view = guest.create()
-            # Chromium creates its empty database with the first certificate check.
+            # A guest has nothing to read a database for, and Alloy creates none.
             assert visit(guest, view, f'https://127.0.0.1:{opened["first"].server_port}/page') == AUTHORITY_INVALID
             before = databases(client, evidence)
-            assert before, 'the guest has no certificate database to compare'
+            assert not before, before
             for case, check in CASES.items():
                 if case == 'endings':
-                    assert databases(client, evidence) == before, 'a certificate database changed'
+                    assert databases(client, evidence) == before, 'a certificate database appeared'
                 results[case] = check(guest, view, opened)
                 print('CASE', case, 'passed', flush=True)
             client.finish()

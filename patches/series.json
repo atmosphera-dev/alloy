@@ -1807,6 +1807,11 @@
       "patch": "chromium/0334-create-no-certificate-database.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "brave-core/0335-wait-for-the-first-lists.patch",
+      "root": "brave",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

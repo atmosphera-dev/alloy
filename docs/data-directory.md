@@ -34,9 +34,14 @@ match the pinned Brave/Chromium providers:
 | 5 | `lists/local-data/1/` | Other Brave local-data files, such as `debounce.json`, `clean-urls.json`, `clean-urls-permissions.json`, `https-upgrade-exceptions-list.txt`, `request-otr.json` and `webcompat-exceptions.json`, for the corresponding consumers |
 | 6 | `dictionaries/<language-version>.bdic` | Chromium Hunspell dictionaries, for example `en-US-10-2.bdic` for the pinned English provider |
 
+The lists are read after startup, once per context. Pages that are opened
+earlier wait: their requests and what they hide are decided when the lists are
+there. An app needs no waiting of its own.
+
 Startup validates the directory itself, not each optional payload. Missing or
 invalid individual files retain their native provider's unavailable-data
-behavior; they never trigger downloads. Only supplied catalog entries are
+behavior; they never trigger downloads, and no page waits for
+them forever. Only supplied catalog entries are
 registered. Dictionary contents are not copied into the profile.
 The embedder owns licensing and distribution of its selected data.
 

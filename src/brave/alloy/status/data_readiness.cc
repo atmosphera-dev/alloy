@@ -205,6 +205,27 @@ void BundledFilterReadiness::RecordEngineResult(
   }
 }
 
+void FirstFilterLoad::Expect() {
+  pending_ = {true, true};
+}
+
+bool FirstFilterLoad::RecordEngineResult(bool is_default_engine,
+                                         bool cached,
+                                         bool loaded,
+                                         bool resources_only) {
+  const std::size_t engine = is_default_engine ? 0 : 1;
+  if (!pending_[engine]) {
+    return false;
+  }
+  // A cached engine that could not be used is followed by the lists.
+  has_filters_[engine] |= cached ? loaded : !resources_only;
+  if (cached || !has_filters_[engine]) {
+    return false;
+  }
+  pending_[engine] = false;
+  return !pending();
+}
+
 bool CustomFilterReadiness::RecordEnginePublication(
     std::optional<bool> custom_rules,
     bool source_epoch_current) {

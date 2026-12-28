@@ -1,0 +1,20 @@
+--- a/browser/debounce/debounce_service_factory.cc
++++ b/browser/debounce/debounce_service_factory.cc
+@@ -10,6 +10,7 @@
+ 
+ #include "base/feature_list.h"
+ #include "base/no_destructor.h"
++#include "brave/alloy/site_records/request_context_policy.h"
+ #include "brave/browser/brave_browser_process.h"
+ #include "brave/components/debounce/core/browser/debounce_service.h"
+ #include "brave/components/debounce/core/common/features.h"
+@@ -58,6 +59,9 @@
+ 
+ content::BrowserContext* DebounceServiceFactory::GetBrowserContextToUse(
+     content::BrowserContext* context) const {
++  if (alloy::site_records::RequestContextPolicy::IsNoDisk(*context)) {
++    return context;
++  }
+   return GetBrowserContextRedirectedInIncognito(context);
+ }
+ 

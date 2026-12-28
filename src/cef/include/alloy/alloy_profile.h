@@ -301,6 +301,18 @@ class AlloyProfile : public virtual CefBaseRefCounted {
   virtual bool NotifyLockSignal(alloy_profile_lock_reason_t reason) = 0;
 
   ///
+  /// Choose which events of the system lock this profile. |reasons| adds up
+  /// `1 << reason` for ALLOY_LOCK_SLEEP, ALLOY_LOCK_SCREEN and
+  /// ALLOY_LOCK_USER_SWITCH; zero ignores all of them. By default all three lock.
+  /// Idle locking, NotifyLockSignal, LockAsync and closing the browser are not
+  /// affected. Call on browser UI, before creating a context if an event that is
+  /// already going on must not lock. This is runtime policy and is not stored.
+  /// Returns false for another reason, invalid initialization or thread.
+  ///
+  /*--cef()--*/
+  virtual bool SetSystemLockReasons(int reasons) = 0;
+
+  ///
   /// Persist the decay policy encrypted with this unlocked profile. Call on an
   /// embedder background thread, like Lock. Zero disables decay; positive
   /// |period_seconds| counts from the last committed top-level document visit.

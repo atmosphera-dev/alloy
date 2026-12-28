@@ -230,7 +230,7 @@ static_assert(CookieBlocking::kBlock == static_cast<CookieBlocking>(ALLOY_COOKIE
 
 ReadinessObservation::ReadinessObservation(Profile& profile,
                                            ReadinessDelivery delivery)
-    : profile_(profile), delivery_(std::move(delivery)) {
+    : profile_(profile.GetWeakPtr()), delivery_(std::move(delivery)) {
   process_ = ProcessDataReadiness().Subscribe(this);
   if (HasExplicitAdblockOwner(profile)) {
     // Start the admitted native owner if the embedder subscribed before
@@ -245,7 +245,7 @@ ReadinessObservation::ReadinessObservation(Profile& profile,
 
 void ReadinessObservation::OnDataReadinessChanged(DataProvider,
                                                    ProviderReadiness) {
-  if (!IsAdmitted(*profile_))
+  if (!profile_ || !IsAdmitted(*profile_))
     return;
   auto current = ReadProfile(*profile_);
   if (last_.providers == current.providers &&
@@ -273,14 +273,19 @@ std::optional<DataReadinessSnapshot> ReadReadiness(
 
 bool ObserveReadiness(CefRefPtr<CefRequestContext> context,
                       ReadinessDelivery delivery) {
+  if (!CONTEXT_STATE_VALID() || !CEF_CURRENTLY_ON_UIT() || !context)
+    return false;
+  auto* impl = static_cast<CefRequestContextImpl*>(context.get());
+  // An observer can be removed after its profile has ended.
+  if (!delivery) {
+    impl->SetAlloyReadinessObservation(nullptr);
+    return true;
+  }
   auto* profile = ResolveProfile(context);
   if (!profile)
     return false;
-  auto* impl = static_cast<CefRequestContextImpl*>(context.get());
   impl->SetAlloyReadinessObservation(
-      delivery
-          ? std::make_unique<ReadinessObservation>(*profile, std::move(delivery))
-          : nullptr);
+      std::make_unique<ReadinessObservation>(*profile, std::move(delivery)));
   return true;
 }
 
@@ -351,6 +356,15 @@ CefRefPtr<AlloyCapabilityStatus> AlloyQueryCapability(
 #endif
   return new CapabilityResult(
       QueryCapability(static_cast<Capability>(capability), data, regular_gpu));
+}
+
+bool AlloySetAdblockMode(CefRefPtr<CefRequestContext> context,
+                         alloy_adblock_mode_t mode) {
+  CEF_API_REQUIRE_ADDED(CEF_EXPERIMENTAL);
+  const auto native = static_cast<brave_shields::mojom::AdBlockMode>(mode);
+  auto* profile = alloy::status::ResolveProfile(context);
+  return profile && brave_shields::mojom::IsKnownEnumValue(native) &&
+         alloy::status::SetDefaultAdblockMode(*profile, native);
 }
 
 CefRefPtr<AlloyEffectiveProtection> AlloyGetEffectiveProtection(

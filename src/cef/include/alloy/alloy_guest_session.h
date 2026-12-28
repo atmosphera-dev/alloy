@@ -341,6 +341,14 @@ class AlloyGuestSession : public virtual CefBaseRefCounted {
       bool enabled,
       CefRefPtr<AlloyGuardUpdateCallback> callback) = 0;
   ///
+  /// Queue the default ad blocking mode while ACTIVE, from the next page on.
+  /// The modes are those of AlloySetAdblockMode and last for this session.
+  /// |callback| reports whether the guest applied it.
+  ///
+  /*--cef()--*/
+  virtual bool SetAdblockMode(alloy_adblock_mode_t mode,
+                              CefRefPtr<AlloyGuardUpdateCallback> callback) = 0;
+  ///
   /// Replace the live session observer while ACTIVE. NULL clears pending
   /// events and their drop count. True means queued.
   ///

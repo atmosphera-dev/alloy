@@ -131,6 +131,7 @@ inline constexpr uint32_t kGuardDenyClassMask =
     (1u << kGuardUnknownTrafficClass) - 1;
 inline constexpr char kGetGuardTraffic[] = "get-traffic";
 inline constexpr char kSetGuardTraffic[] = "set-traffic";
+inline constexpr char kSetGuardAdblockMode[] = "set-adblock-mode";
 inline constexpr char kSetGuardPolicy[] = "set-parental-policy";
 inline constexpr char kObserveGuardEvents[] = "observe-block-events";
 inline constexpr char kGuardBlockEvent[] = "block-event";

@@ -61,6 +61,29 @@ TEST(EffectiveProtectionTest, DocumentCookieAllowOverridesFirstPartyBlock) {
   map->ShutdownOnUIThread();
 }
 
+TEST(EffectiveProtectionTest, DefaultAdblockModeCountsWhereASiteHasNoneOfItsOwn) {
+  base::test::TaskEnvironment task_environment;
+  sync_preferences::TestingPrefServiceSyncable prefs;
+  HostContentSettingsMap::RegisterProfilePrefs(prefs.registry());
+  brave_shields::BraveShieldsSettingsService::RegisterProfilePrefs(
+      prefs.registry());
+  auto map = base::MakeRefCounted<HostContentSettingsMap>(
+      &prefs, false, false, false, false);
+  {
+    brave_shields::BraveShieldsSettingsService shields(*map, nullptr, &prefs);
+    const GURL own("https://alpha.invalid");
+    const GURL other("https://beta.invalid");
+    shields.SetAdBlockMode(AdBlockMode::ALLOW, own);
+    for (auto mode : {AdBlockMode::AGGRESSIVE, AdBlockMode::ALLOW,
+                      AdBlockMode::STANDARD}) {
+      shields.SetDefaultAdBlockMode(mode);
+      EXPECT_EQ(mode, shields.GetAdBlockMode(other));
+      EXPECT_EQ(AdBlockMode::ALLOW, shields.GetAdBlockMode(own));
+    }
+  }
+  map->ShutdownOnUIThread();
+}
+
 TEST(EffectiveProtectionTest, ReadsNativeOverridesAndMasksDisabledShields) {
   base::test::TaskEnvironment task_environment;
   sync_preferences::TestingPrefServiceSyncable prefs;

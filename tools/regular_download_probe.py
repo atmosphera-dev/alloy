@@ -17,6 +17,7 @@ from pathlib import Path
 import queue
 import select
 import shutil
+import ssl
 import struct
 import subprocess
 import sys
@@ -27,7 +28,7 @@ import traceback
 from urllib.parse import parse_qs, urlsplit
 import zlib
 
-from guest_test_support.sdk_compile import compile_consumer
+from guest_test_support.sdk_compile import compile_consumer, compile_with_sdk
 from workspace import temp_path, validate_output, workspace_path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -74,6 +75,9 @@ SCRIPTS = {
     'held': f"{LINK}a.href='/{SECRET_PATH}/held';a.download='{SECRET_NAME}.bin'",
     'held-attachment': f"{LINK}a.href='/{SECRET_PATH}/attachment/held'",
     'held-popup': BUTTON % f"window.open('/{SECRET_PATH}/attachment/held','w','width=320,height=240')",
+    'folder': """const i=document.createElement('input');i.id='go';i.type='file';i.webkitdirectory=true;
+        document.body.append(i);i.onchange=async()=>console.log('chosen '+JSON.stringify(Object.fromEntries(
+          await Promise.all([...i.files].map(async each=>[each.webkitRelativePath,await each.text()])))));""",
     **{name: script for name, (script, _) in KINDS.items()},
 }
 PAGE = """<!doctype html><meta charset=utf-8><title>probe</title>
@@ -662,6 +666,38 @@ def worker_notification(case, app, service):
     app.answers('view')
 
 
+def outlived_notification(from_worker, daemon):
+    """The profile ends while its notification is on the screen. Nobody is left who could hear of it."""
+    def run(case, _app):
+        if case.mode in ('stateless', 'default'):
+            return 'has no notifications, or never ends'
+        with session_bus(case, daemon) as (address, service):
+            app = case.start(address)
+            case.context(app, 'other', mode='memory', profile='other')
+            case.view(app, name='other', context='other')
+            allowed_site(case, app)
+            if from_worker:
+                after = worker(app, "await registration.showNotification('probe title', {tag: 'worker'});"
+                                    "console.log('shown ' + (await registration.getNotifications()).length)")
+                said(app, 'shown 1', after)
+            else:
+                app.send('script', 'view', code="window.shown = new Notification('probe title', {tag: 'page'});"
+                                                "shown.onshow = () => console.log('page show')")
+                said(app, 'page show')
+            shown = service.expect('shown') if service else None
+            app.ask('close', 'view', 'closed')
+            if case.mode == 'encrypted':
+                app.ask('lock', 'context', 'locked')
+            app.ask('release', 'context', 'released')
+            app.ask('settle', 'other', 'settled')
+            if service:  # The desktop may still show it for a moment.
+                service.act('click', shown)
+            app.answers('other')
+            app.quit()
+    run.starts_itself = True
+    return run
+
+
 def notification_case(show, daemon):
     def run(case, _app):
         with session_bus(case, daemon) as (address, service):
@@ -718,6 +754,141 @@ def other_services(case, app):
 
 
 # Row 4: what a finished download leaves behind.
+def folder_upload(case, app):
+    """The app chooses the folder. The page gets its files, and no Chrome window asks once more."""
+    source = case.root / 'upload'
+    (source / 'inner').mkdir(parents=True)
+    (source / 'one.txt').write_text('first')
+    (source / 'inner/two.txt').write_text('second')
+    case.context(app)
+    case.view(app, 'folder')
+    app.send('click', 'view')
+    assert app.wait('file-dialog', 'view')['folder']
+    app.answers('view')
+    app.ask('upload', 'view', 'upload', path=str(source))
+    app.send('click', 'view')
+    row = app.wait('console', 'view', lambda row: row['text'].startswith('chosen '))
+    chosen = json.loads(row['text'][len('chosen '):])
+    assert chosen == {'upload/one.txt': 'first', 'upload/inner/two.txt': 'second'}, chosen
+    app.answers('view')
+    app.quit()
+
+
+def observer_outlives_profile(case, _app):
+    """The lists arrive only after the profile has ended. Its observer hears nothing and can be removed."""
+    data = case.root / 'lists-for-probe'
+    shutil.copytree(REPO / 'tools/testdata/alloy-data', data)
+    text, = (data / 'lists/components').glob('*/list.txt')
+    rules = text.read_bytes()
+    text.unlink()
+    os.mkfifo(text)  # Reading waits for the case.
+    app = case.start(switches=[f'--alloy-data-dir={data}'])
+    case.context(app)
+    app.ask('observe', 'context', 'observe')
+    pipe = []
+
+    def being_read():
+        with suppress(OSError):  # There is no reader yet.
+            pipe.append(os.open(text, os.O_WRONLY | os.O_NONBLOCK))
+        return pipe
+    case.eventually(being_read, 'nobody reads the lists')
+    text.unlink()
+    text.write_bytes(rules)  # For whoever asks later.
+    if case.mode == 'encrypted':
+        app.ask('lock', 'context', 'locked')
+    after = len(app.events)
+    os.write(pipe[0], rules)
+    os.close(pipe[0])
+
+    def read_to_the_end():
+        for each in Path(f'/proc/{app.process.pid}/fd').iterdir():
+            with suppress(FileNotFoundError):  # The browser closes others meanwhile.
+                if os.readlink(each) == f'{text} (deleted)':
+                    return False
+        return True
+    case.eventually(read_to_the_end, 'the lists are still being read')
+    app.ask('settle', 'app', 'settled')
+    if case.mode == 'encrypted':
+        case.context(app, 'other', mode='memory')
+        app.ask('observe', 'other', 'observe')
+        case.view(app, name='other', context='other')
+        # Both observers would hear of a change on the same thread, the older one first.
+        app.wait('readiness', 'other', after=after)
+        app.ask('settle', 'other', 'settled')
+        app.answers('other')
+        assert not [row for row in app.events[after:] if (row['event'], row['name']) == ('readiness', 'context')]
+    else:
+        app.wait('readiness', 'context', after=after)
+    app.ask('stop-observing', 'context', 'stop-observing')
+    app.quit()
+
+
+observer_outlives_profile.starts_itself = True
+
+
+@contextmanager
+def home_server(root):
+    """A server with a certificate that only its owner trusts. Yields its port and the authority."""
+    def openssl(*words):
+        subprocess.run(['openssl', *map(str, words)], check=True, capture_output=True, cwd=root)
+    openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', 30, '-subj', '/CN=Home', '-keyout', 'ca.key',
+            '-out', 'ca.pem', '-addext', 'basicConstraints=critical,CA:TRUE')
+    openssl('req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=localhost', '-keyout', 'server.key', '-out', 'server.csr')
+    (root / 'server.ext').write_text('subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n')
+    openssl('x509', '-req', '-in', 'server.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key', '-CAcreateserial', '-days', 30,
+            '-extfile', 'server.ext', '-out', 'server.pem')
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html')
+            self.end_headers()
+            self.wfile.write(b'<!doctype html>home')
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server.daemon_threads = True
+    server.handle_error = lambda *_args: None  # The browser hangs up on a certificate it refuses.
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(root / 'server.pem', root / 'server.key')
+    server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        yield server.server_port, root / 'ca.pem'
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def certificate_database(case, _app):
+    """HTTPS leaves no certificate database in the user's home. One that is there already counts."""
+    with home_server(case.root) as (port, authority):
+        url = f'https://localhost:{port}/'
+        app = case.start()
+        case.context(app)
+        app.send('view', 'view', context='context', url=url, folder=str(case.folder))
+        app.wait('load-error', 'view', lambda row: row['error'] == -202)  # ERR_CERT_AUTHORITY_INVALID
+        app.quit()
+        made = [name for name in listing(case.root) if Path(name).name in ('cert9.db', 'key4.db', 'pkcs11.txt')]
+        assert not made and not (case.root / 'data/pki').exists() and not (case.root / 'home/.pki').exists(), made
+        database = case.root / 'data/pki/nssdb'
+        database.mkdir(parents=True)
+        for words in (['-N', '--empty-password'], ['-A', '-n', 'Home', '-t', 'C,,', '-i', str(authority)]):
+            subprocess.run(['certutil', *words, '-d', f'sql:{database}'], check=True, capture_output=True)
+        app = case.start()
+        case.context(app)
+        app.send('view', 'view', context='context', url=url, folder=str(case.folder))
+        assert app.wait('loaded', 'view', lambda row: row['url'] == url)['status'] == 200
+        app.quit()
+
+
+certificate_database.starts_itself = True
+
+
 def traces(root, skip=()):
     """Files whose name or content names the site, the address or the saved file."""
     words = [word.encode(code) for word in (SITE, SECRET_PATH, SECRET_NAME, SECRET_FOLDER)
@@ -958,6 +1129,11 @@ CASES = {
     'page-notification-service': notification_case(page_notification, daemon=True),
     'worker-notification': notification_case(worker_notification, daemon=False),
     'worker-notification-service': notification_case(worker_notification, daemon=True),
+    **{f'outlived-{"worker" if from_worker else "page"}-notification{"-service" if daemon else ""}':
+       outlived_notification(from_worker, daemon) for from_worker in (False, True) for daemon in (False, True)},
+    'folder-upload': folder_upload,
+    'certificate-database': certificate_database,
+    'observer-outlives-profile': observer_outlives_profile,
     'background-sync': background_sync,
     'other-services': other_services,
     'leftovers': leftovers,
@@ -1022,20 +1198,25 @@ def run_case(context, mode, name):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--out', type=Path, required=True)
+    where = parser.add_mutually_exclusive_group(required=True)
+    where.add_argument('--out', type=Path, help='a build in this workspace')
+    where.add_argument('--sdk', type=Path, help='an unpacked SDK; needs no Chromium build')
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--case', action='append', choices=CASES)
     parser.add_argument('--mode', action='append', choices=MODES)
     parser.add_argument('--jobs', type=int, default=4)
     parser.add_argument('--library', type=Path, help='run against another copy of the built runtime')
     args = parser.parse_args()
-    out, evidence = args.out.resolve(), args.evidence.resolve()
-    validate_output(WORK, out, REPO)
+    evidence = args.evidence.resolve()
     assert evidence.is_relative_to(WORK) and Path(os.environ['TMPDIR']).resolve() == temp_path(WORK)
     evidence.mkdir(parents=True)
-    library = args.library.resolve() if args.library else out
+    library = (args.library or args.out or args.sdk / 'lib').resolve()
     binary = library / 'alloy_regular_download_probe'
-    compile_consumer(SUPPORT / 'regular_download_probe.cc', binary, out, evidence)
+    if args.sdk:
+        compile_with_sdk(SUPPORT / 'regular_download_probe.cc', binary, args.sdk.resolve(), evidence)
+    else:
+        validate_output(WORK, args.out.resolve(), REPO)
+        compile_consumer(SUPPORT / 'regular_download_probe.cc', binary, args.out.resolve(), evidence)
     context = dict(binary=binary, library=library, evidence=evidence)
     names, modes = args.case or list(CASES), args.mode or list(MODES)
     with ThreadPoolExecutor(args.jobs) as pool:

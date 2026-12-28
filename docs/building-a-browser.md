@@ -1,6 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Alex Indigo -->
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
-# Building a browser with Alloy 0.3.1
+# Building a browser with Alloy 0.3.2
 
 This guide targets the experimental Linux x64 SDK. It covers single-profile
 shells such as Wakaba or T1000 and workspace browsers that keep several
@@ -79,9 +79,11 @@ contexts, wait for `OnRequestContextInitialized` before UI-side setup.
   must keep the profile unavailable. On browser UI use `SetAutoLock` with an
    `AlloyProfileLockHandler`. Set it before context creation to see initial
    trigger availability. Feed trusted app activity with
-  `NotifyUserActivity` and trusted sleep, screen-lock or user-switch events
-  with `NotifyLockSignal`. Handle missing triggers in `OnLockTriggersChanged`
-  and wait for successful `OnLocked` before showing a completed lock.
+  `NotifyUserActivity`. Alloy itself hears of sleep, screen lock and user switch;
+  choose with `SetSystemLockReasons` which of them lock the profile, by default
+  all. Where `OnLockTriggersChanged` reports one as missing that should lock,
+  supply it with `NotifyLockSignal`. That call always locks, so leave out what
+  you did not choose. Wait for successful `OnLocked` before showing a completed lock.
   `LockAsync` is the explicit UI-side lock. Clear app-owned plaintext
   snapshots on lock; unlock requires a new context.
 - **Expose site data controls.** `ListSiteRecords`, `DeleteSiteRecord` and
@@ -112,9 +114,10 @@ and [site records](site-records.md) for ownership and completion semantics.
 | 3 | `AlloyCreateParentalPolicy`, `AlloySetParentalPolicy` | Install additional in-memory denials by traffic class and bare host/registrable domain on the owning context. They cannot grant anything denied by the baseline. An invalid update leaves the prior policy intact. |
 | 4 | `AlloyGetEffectiveProtection` | Show current Shields, AdBlock, script, fingerprint, cookie and embedded-state protection. On browser UI pass the owning context and HTTP(S) origin; for document-aware results supply its active browser or exact frame. Treat a null snapshot as unavailable. |
 
-Register on the owning regular context. For guests use ACTIVE session
-methods `GetTrafficSettings`, `SetTrafficSetting`, `SetBlockEventObserver`
-and `SetParentalPolicy`; wait for completion where the API provides it.
+Register on the owning regular context. Choose the ad blocking
+mode with `AlloySetAdblockMode`. For guests use ACTIVE session
+methods `GetTrafficSettings`, `SetTrafficSetting`, `SetAdblockMode`,
+`SetBlockEventObserver` and `SetParentalPolicy`; wait for completion where the API provides it.
 Use the guest view's `GetEffectiveProtection` for its protection UI.
 See the [Guard API](guard-api.md) and [status API](status-api.md).
 
@@ -392,7 +395,7 @@ controls while the account panes remain live.
    takes a regular request context; guest sessions do not expose one.
 5. **Share lists, not policy.** Point regular startup and guest settings at
    the shared read-only data, if desired. In regular tenants target
-   `AlloySetAdBlockCustomFilters`, `AlloySetTrafficSetting`,
+   `AlloySetAdBlockCustomFilters`, `AlloySetAdblockMode`, `AlloySetTrafficSetting`,
    `AlloySetParentalPolicy` and `AlloySetFirstPartyEmbeds` at the explicit
    owner. Wait for the embed-list callback to acknowledge publication;
    a custom-filter setter's success is not readiness. Apply guest policy via

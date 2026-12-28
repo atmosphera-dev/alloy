@@ -38,6 +38,24 @@ TEST(ProfileAutoLockTest, DisabledIdleDoesNotDisableOtherTriggersOrUnlock) {
   ASSERT_EQ(4u, reasons.size());
   timer.UserActivity(); EXPECT_TRUE(generation.is_empty());
 }
+TEST(ProfileAutoLockTest, SystemReasonsAreTheConsumersChoiceAndItsOwnSignalsAlwaysCount) {
+  base::test::TaskEnvironment tasks;
+  std::vector<ProfileLockReason> reasons;
+  ProfileAutoLock timer(base::BindRepeating([] { return base::UnguessableToken::Create(); }),
+      base::BindLambdaForTesting([&](ProfileLockReason reason) { reasons.push_back(reason); }));
+  const std::vector<ProfileLockReason> all = {ProfileLockReason::kSleep, ProfileLockReason::kScreenLock,
+                                             ProfileLockReason::kUserSwitch};
+  for (auto reason : all) timer.SystemSignal(reason);
+  EXPECT_EQ(all, reasons);
+  reasons.clear(); timer.SetSystemReasons({ProfileLockReason::kScreenLock});
+  for (auto reason : all) timer.SystemSignal(reason);
+  EXPECT_EQ(std::vector<ProfileLockReason>{ProfileLockReason::kScreenLock}, reasons);
+  reasons.clear(); timer.SetSystemReasons({});
+  for (auto reason : all) timer.SystemSignal(reason);
+  EXPECT_TRUE(reasons.empty());
+  for (auto reason : all) timer.Signal(reason);
+  EXPECT_EQ(all, reasons);
+}
 TEST(ProfileAutoLockTest, DestroyedTimerCannotDispatchOrRetainConsumer) {
   base::test::TaskEnvironment tasks(base::test::TaskEnvironment::TimeSource::MOCK_TIME);
   int calls = 0;

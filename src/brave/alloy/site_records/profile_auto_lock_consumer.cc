@@ -284,6 +284,10 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
       Check(profile_->NotifyUserActivity(), "trusted embedder input accepted"); Event("embedder-input");
     } else if (command == "embedder-sleep") {
       Check(profile_->NotifyLockSignal(ALLOY_LOCK_SLEEP), "trusted embedder sleep signal accepted");
+    } else if (command == "lock-with-screen-only") {
+      Check(!profile_->SetSystemLockReasons(1 << ALLOY_LOCK_IDLE), "idle is no reason of the system");
+      Check(profile_->SetSystemLockReasons(1 << ALLOY_LOCK_SCREEN), "system reasons chosen");
+      Event("lock-with-screen-only");
     } else if (command == "unlock") {
       Check(profile_->SetAutoLock(0, this), "idle disabled while checking fresh unlock");
       bool unlocked = false;

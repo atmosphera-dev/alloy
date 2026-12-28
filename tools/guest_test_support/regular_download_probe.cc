@@ -16,9 +16,11 @@
 #include "include/alloy/alloy_app_network.h"
 #include "include/alloy/alloy_profile.h"
 #include "include/alloy/alloy_request_context.h"
+#include "include/alloy/alloy_status.h"
 #include "include/cef_app.h"
 #include "include/cef_client.h"
 #include "include/cef_context_menu_handler.h"
+#include "include/cef_dialog_handler.h"
 #include "include/cef_download_handler.h"
 #include "include/cef_parser.h"
 #include "include/cef_request_handler.h"
@@ -209,6 +211,7 @@ void QuitWhenClosed();
 
 class View final : public CefClient,
                    public CefContextMenuHandler,
+                   public CefDialogHandler,
                    public CefDisplayHandler,
                    public CefDownloadHandler,
                    public CefLifeSpanHandler,
@@ -219,6 +222,7 @@ class View final : public CefClient,
       : requests(std::move(requests)), name_(std::move(name)), folder_(std::move(folder)) {}
 
   CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
+  CefRefPtr<CefDialogHandler> GetDialogHandler() override { return this; }
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
@@ -305,6 +309,22 @@ class View final : public CefClient,
     return true;
   }
 
+  // Chooses |upload|, or lets go of the question if there is none.
+  bool OnFileDialog(CefRefPtr<CefBrowser>, FileDialogMode mode, const CefString&,
+                    const CefString&, const std::vector<CefString>&,
+                    const std::vector<CefString>&, const std::vector<CefString>&,
+                    CefRefPtr<CefFileDialogCallback> callback) override {
+    auto fields = Event("file-dialog", name_);
+    fields->SetBool("folder", mode == FILE_DIALOG_OPEN_FOLDER);
+    Emit(fields);
+    if (upload.empty()) {
+      callback->Cancel();
+    } else {
+      callback->Continue({upload});
+    }
+    return true;
+  }
+
   bool CanDownload(CefRefPtr<CefBrowser>, const CefString& url,
                    const CefString&) override {
     auto fields = Event("can-download", name_);
@@ -355,6 +375,7 @@ class View final : public CefClient,
   const CefRefPtr<Requests> requests;
   bool allowed = true;
   std::string answer = "save";
+  std::string upload;
   std::map<int, CefRefPtr<CefDownloadItemCallback>> controls;
 
  private:
@@ -407,6 +428,18 @@ class Locked final : public AlloyProfileLockCallback {
  private:
   const std::string name_;
   IMPLEMENT_REFCOUNTING(Locked);
+};
+
+class Readiness final : public AlloyDataReadinessObserver {
+ public:
+  explicit Readiness(std::string name) : name_(std::move(name)) {}
+  void OnDataReadinessChanged(CefRefPtr<AlloyDataReadiness>) override {
+    Emit(Event("readiness", name_));
+  }
+
+ private:
+  const std::string name_;
+  IMPLEMENT_REFCOUNTING(Readiness);
 };
 
 class Deleted final : public AlloyRecordDeletionCallback {
@@ -524,6 +557,18 @@ void Perform(const std::string& line) {
     EmitResult("allowed", name, true);
   } else if (verb == "lock") {
     contexts[name].profile->LockAsync(new Locked(name));
+  } else if (verb == "observe") {
+    EmitResult("observe", name, AlloyObserveDataReadiness(contexts[name].request, new Readiness(name)));
+  } else if (verb == "stop-observing") {
+    EmitResult("stop-observing", name, AlloyObserveDataReadiness(contexts[name].request, nullptr));
+  } else if (verb == "adblock-mode") {
+    EmitResult("adblock-mode", name, AlloySetAdblockMode(
+        contexts[name].request, static_cast<alloy_adblock_mode_t>(command->GetInt("mode"))));
+  } else if (verb == "protection") {
+    auto protection = AlloyGetEffectiveProtection(contexts[name].request, text("url"), nullptr, nullptr);
+    auto fields = Event("protection", name);
+    fields->SetInt("adblock", protection ? protection->GetAdblockMode() : -1);
+    Emit(fields);
   } else if (verb == "delete") {
     contexts[name].profile->DeleteSiteRecord(text("url"), new Deleted(name));
   } else if (verb == "records") {
@@ -582,6 +627,9 @@ void Perform(const std::string& line) {
     view->allowed = command->GetBool("allowed");
     view->answer = text("answer");
     EmitResult("policy", name, true);
+  } else if (verb == "upload") {
+    view->upload = text("path");
+    EmitResult("upload", name, true);
   } else if (verb == "close") {
     view->browser()->GetHost()->CloseBrowser(true);
   } else if (auto control = view->controls[command->GetInt("id")]; !control) {

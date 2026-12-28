@@ -129,6 +129,18 @@ class Pictures final : public AlloyGuestStreamHandler {
   IMPLEMENT_REFCOUNTING(Pictures);
 };
 
+class Applied final : public AlloyGuardUpdateCallback {
+ public:
+  explicit Applied(std::string name) : name_(std::move(name)) {}
+  void OnComplete(bool applied) override {
+    Event(name_, "adblock-mode", std::string(",\"ok\":") + (applied ? "true" : "false"));
+  }
+
+ private:
+  const std::string name_;
+  IMPLEMENT_REFCOUNTING(Applied);
+};
+
 class Guest final : public AlloyGuestSessionHandler,
                     public AlloyGuestViewHandler {
  public:
@@ -241,6 +253,12 @@ class Guest final : public AlloyGuestSessionHandler,
     CefRefPtr<AlloyGuestSession> session;
     { std::lock_guard guard(mutex_); session = session_; }
     Event(name_, "accept-queued", ",\"ok\":" + std::string(session && session->Accept() ? "true" : "false"));
+  }
+  void SetAdblockMode(int mode) {
+    CefRefPtr<AlloyGuestSession> session;
+    { std::lock_guard guard(mutex_); session = session_; }
+    if (!session || !session->SetAdblockMode(static_cast<alloy_adblock_mode_t>(mode), new Applied(name_)))
+      Event(name_, "adblock-mode", ",\"ok\":false");
   }
   void Create(const std::string& url, const std::string& next_url) {
     CefRefPtr<AlloyGuestSession> session;
@@ -566,6 +584,10 @@ int main(int argc, char** argv) {
           std::string url, next_url;
           command >> url >> next_url;
           found->second->Create(url == "-" ? "" : url, next_url);
+        } else if (operation == "adblock-mode") {
+          int mode = -1;
+          command >> mode;
+          found->second->SetAdblockMode(mode);
         } else if (operation == "navigate") {
           uint64_t view;
           std::string url;

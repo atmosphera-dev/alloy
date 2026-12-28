@@ -3,6 +3,7 @@
 #ifndef BRAVE_ALLOY_SITE_RECORDS_PROFILE_AUTO_LOCK_H_
 #define BRAVE_ALLOY_SITE_RECORDS_PROFILE_AUTO_LOCK_H_
 
+#include "base/containers/enum_set.h"
 #include "base/functional/callback.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
@@ -16,6 +17,7 @@ enum class ProfileLockReason { kExplicit, kBrowserClose, kIdle, kSleep, kScreenL
 // meaning of a locked tab. No browser default idle duration is selected here.
 class ProfileAutoLock final {
  public:
+  using SystemReasons = base::EnumSet<ProfileLockReason, ProfileLockReason::kSleep, ProfileLockReason::kUserSwitch>;
   using RequestLock = base::RepeatingCallback<void(ProfileLockReason)>;
   // Empty means locked/transition; a new token is a fresh admitted unlock.
   ProfileAutoLock(base::RepeatingCallback<base::UnguessableToken()> generation, RequestLock request);
@@ -23,6 +25,10 @@ class ProfileAutoLock final {
   void SetIdleTimeout(base::TimeDelta timeout);
   void UserActivity();
   void Signal(ProfileLockReason reason);
+  // What the system reports locks only for these reasons, by default all. The
+  // consumer decides, for example because its user wants to go on after sleep.
+  void SetSystemReasons(SystemReasons reasons);
+  void SystemSignal(ProfileLockReason reason);
 
  private:
   void Tick();
@@ -32,6 +38,7 @@ class ProfileAutoLock final {
   base::TimeTicks last_activity_;
   base::UnguessableToken observed_generation_;
   base::RepeatingTimer timer_;
+  SystemReasons system_reasons_ = SystemReasons::All();
 };
 
 }  // namespace alloy::site_records

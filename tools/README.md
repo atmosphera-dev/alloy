@@ -477,10 +477,24 @@ in regular off-screen views: default, stateless, memory and encrypted contexts,
 one app process per case. It also searches the disk and the session bus for the
 site, address and file name of a finished download, checks that viewing the page
 source writes no file, and that a browser without a data folder comes to rest.
+Other cases upload a folder that the app chose, let a notification and a readiness
+observer outlive their profile, and look for a certificate database in the home.
+With `--sdk <unpacked SDK>` instead of `--out` it tests a published release.
 
 ```sh
 python3 repo/tools/regular_download_probe.py --out src/out/Release_Alloy \
     --evidence evidence/regular-downloads
+```
+
+`filter_page_probe.py` shows real pages with advertisements in the same four
+contexts: those in a page from its beginning and later ones stay hidden, on the
+first page of a view, on the next ones and in frames. It also checks the three ad
+blocking modes and that a redirect through a tracker goes straight to its target.
+It takes `--out` or `--sdk`, too.
+
+```sh
+python3 repo/tools/filter_page_probe.py --out src/out/Release_Alloy \
+    --evidence evidence/filter-pages
 ```
 
 `request_loss_probe.py` ends the network process under a request of a regular view:

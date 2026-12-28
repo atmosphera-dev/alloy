@@ -967,6 +967,12 @@ class SessionImpl final : public AlloyGuestSession {
     }
     return UpdateGuard(kSetGuardTraffic, std::move(payload), std::move(callback));
   }
+  bool SetAdblockMode(alloy_adblock_mode_t mode,
+                      CefRefPtr<AlloyGuardUpdateCallback> callback) override {
+    return UpdateGuard(kSetGuardAdblockMode,
+                       std::to_string(static_cast<unsigned>(mode)),
+                       std::move(callback));
+  }
   bool SetBlockEventObserver(
       CefRefPtr<AlloyBlockEventObserver> observer) override {
     return core_->ObserveGuard(std::move(observer));

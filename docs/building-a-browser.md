@@ -81,8 +81,9 @@ contexts, wait for `OnRequestContextInitialized` before UI-side setup.
    trigger availability. Feed trusted app activity with
   `NotifyUserActivity`. Alloy itself hears of sleep, screen lock and user switch;
   choose with `SetSystemLockReasons` which of them lock the profile, by default
-  all. Where `OnLockTriggersChanged` reports one as missing, supply it with
-  `NotifyLockSignal`, which always locks, whatever was chosen. Wait for successful `OnLocked` before showing a completed lock.
+  all. Where `OnLockTriggersChanged` reports one as missing that should lock,
+  supply it with `NotifyLockSignal`. That call always locks, so leave out what
+  you did not choose. Wait for successful `OnLocked` before showing a completed lock.
   `LockAsync` is the explicit UI-side lock. Clear app-owned plaintext
   snapshots on lock; unlock requires a new context.
 - **Expose site data controls.** `ListSiteRecords`, `DeleteSiteRecord` and

@@ -163,23 +163,30 @@ def lists_ready(app, port):
         time.sleep(0.2)
 
 
+@contextmanager
+def held_back(path):
+    """Whoever opens the file waits until the block ends, and then reads all of it. Yields whether somebody waits."""
+    signal.signal(signal.SIGIO, signal.SIG_IGN)  # The kernel's way to say so.
+    held = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.fcntl(held, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+        yield lambda: fcntl.fcntl(held, fcntl.F_GETLEASE) != fcntl.F_WRLCK
+    finally:
+        os.close(held)
+
+
 def early_page(mode, root, start, port, asked, data):
     """The app opens a page at once, long before the lists are read. Nothing leaves the browser until then,
     and the page is as clean as every later one."""
     text, = (data / 'lists/components').glob('*/list.txt')
-    # Whoever opens the list waits until the case gives up its lease, and then reads all of it.
-    signal.signal(signal.SIGIO, signal.SIG_IGN)  # The kernel's way to say that somebody waits.
-    held = os.open(text, os.O_RDONLY)
-    fcntl.fcntl(held, fcntl.F_SETLEASE, fcntl.F_WRLCK)
-    app = start()
-    app.ask('context', 'context', 'context', mode=mode, path=str(root / 'profile'))
-    here = f'http://{SITE}:{port}'
-    app.send('view', 'view', context='context', url=f'{here}/first', folder='/nowhere')
-    until(lambda: fcntl.fcntl(held, fcntl.F_GETLEASE) != fcntl.F_WRLCK, 'nobody reads the lists')
-    with suppress(Missing):  # Time enough for a page that does not wait.
-        raise AssertionError(app.wait('loaded', 'view', limit=4))
-    assert not asked, asked
-    os.close(held)
+    with held_back(text) as awaited:
+        app = start()
+        app.ask('context', 'context', 'context', mode=mode, path=str(root / 'profile'))
+        app.send('view', 'view', context='context', url=f'http://{SITE}:{port}/first', folder='/nowhere')
+        until(awaited, 'nobody reads the lists')
+        with suppress(Missing):  # Time enough for a page that does not wait.
+            raise AssertionError(app.wait('loaded', 'view', limit=4))
+        assert not asked, asked
     app.wait('loaded', 'view')
     app.send('script', 'view', code=f"fetch('http://{ADS}:{port}/x/blocked', {{mode: 'no-cors'}}).then("
              "() => console.log('fetched'), () => console.log('blocked'))")

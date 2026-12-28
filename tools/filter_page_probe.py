@@ -5,12 +5,14 @@
 page from its beginning or come later stay hidden, on the first page of a view as on
 every other one, and a redirect through a tracker goes straight to its target."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import tempfile
 import threading
 import time
@@ -18,7 +20,7 @@ import traceback
 from urllib.parse import quote
 
 from guest_test_support.sdk_compile import compile_consumer, compile_with_sdk
-from regular_download_probe import App, crash_stack
+from regular_download_probe import App, Missing, crash_stack
 from workspace import temp_path, validate_output, workspace_path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -116,6 +118,13 @@ def ask(app, view, code):
     return json.loads(row['text'][len('answer '):])
 
 
+def until(check, why):
+    deadline = time.monotonic() + WAIT
+    while not check():
+        assert time.monotonic() < deadline, why
+        time.sleep(0.05)
+
+
 def shown(app, view, names, limit=WAIT):
     """The adverts that stay visible in the page and in its own frame. Class names are asked for after the page
     has begun, so this gives the answer time; whatever is lost stays lost."""
@@ -152,6 +161,70 @@ def lists_ready(app, port):
             return
         assert time.monotonic() < deadline, 'the lists never came into effect'
         time.sleep(0.2)
+
+
+@contextmanager
+def held_back(path):
+    """Whoever opens the file waits until the block ends, and then reads all of it. Yields whether somebody waits."""
+    signal.signal(signal.SIGIO, signal.SIG_IGN)  # The kernel's way to say so.
+    held = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.fcntl(held, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+        yield lambda: fcntl.fcntl(held, fcntl.F_GETLEASE) != fcntl.F_WRLCK
+    finally:
+        os.close(held)
+
+
+def early_page(mode, root, start, port, asked, data):
+    """The app opens a page at once, long before the lists are read. Nothing leaves the browser until then,
+    and the page is as clean as every later one."""
+    text, = (data / 'lists/components').glob('*/list.txt')
+    with held_back(text) as awaited:
+        app = start()
+        app.ask('context', 'context', 'context', mode=mode, path=str(root / 'profile'))
+        app.send('view', 'view', context='context', url=f'http://{SITE}:{port}/first', folder='/nowhere')
+        until(awaited, 'nobody reads the lists')
+        with suppress(Missing):  # Time enough for a page that does not wait.
+            raise AssertionError(app.wait('loaded', 'view', limit=4))
+        assert not asked, asked
+    app.wait('loaded', 'view')
+    app.send('script', 'view', code=f"fetch('http://{ADS}:{port}/x/blocked', {{mode: 'no-cors'}}).then("
+             "() => console.log('fetched'), () => console.log('blocked'))")
+    row = app.wait('console', 'view', lambda row: row['text'] in ('fetched', 'blocked'))
+    assert row['text'] == 'blocked', row
+    left = shown(app, 'view', list(ADVERTS))
+    assert not left, left
+    app.quit()
+
+
+BROKEN = {
+    'no list': lambda lists: next(lists.glob('components/*/list.txt')).unlink(),
+    'no catalog': lambda lists: (lists / 'catalog/list_catalog.json').unlink(),
+    'broken catalog': lambda lists: (lists / 'catalog/list_catalog.json').write_text('[{'),
+    'empty catalog': lambda lists: (lists / 'catalog/list_catalog.json').write_text('[]'),
+    'no resources': lambda lists: (lists / 'resources/resources.json').unlink(),
+    'nothing': shutil.rmtree,
+}
+
+
+def broken_lists(mode, root, start, port, asked, data):
+    """Lists that are missing or damaged block nothing, and no page waits for them forever."""
+    good = root / 'good'
+    shutil.copytree(data / 'lists', good)
+    for name, damage in BROKEN.items():
+        shutil.rmtree(data / 'lists', ignore_errors=True)
+        shutil.copytree(good, data / 'lists')
+        damage(data / 'lists')
+        app = start()
+        app.ask('context', 'context', 'context', mode=mode, path=str(root / f'profile {name}'))
+        after = len(asked)
+        app.send('view', 'view', context='context', url=f'http://{SITE}:{port}/first', folder='/nowhere')
+        try:
+            app.wait('loaded', 'view')  # Not before its frames, which a list could have blocked.
+        except Missing:
+            raise AssertionError(f'{name}: the page waits forever') from None
+        assert [each for each in asked[after:] if each[0] == ADS], name
+        app.quit()
 
 
 def judge(case, mode, root, app, port, asked, restart):
@@ -219,7 +292,8 @@ def judge(case, mode, root, app, port, asked, restart):
     return result
 
 
-CASES = ('adverts', 'mode', 'redirect')
+STARTS = {'early-page': early_page, 'broken-lists': broken_lists}  # They start the app themselves.
+CASES = ('adverts', 'mode', 'redirect', *(name + cache for name in STARTS for cache in ('', '-uncached')))
 
 
 def run_case(context, mode, case):
@@ -232,9 +306,14 @@ def run_case(context, mode, case):
         with site_server() as (port, asked):
             def start():
                 nonlocal app
-                app = App(context['binary'], context['library'], root, switches=[f'--alloy-data-dir={data}'])
+                # An app can switch off the copy of the lists that the engine keeps in a profile.
+                switches = ['--disable-features=AdblockDATCache'] if case.endswith('-uncached') else []
+                app = App(context['binary'], context['library'], root,
+                          switches=[f'--alloy-data-dir={data}', *switches])
                 return app
-            row.update(pass_=True, detail=judge(case, mode, root, start(), port, asked, start))
+            run = STARTS.get(case.removesuffix('-uncached'))
+            row.update(pass_=True, detail=run(mode, root, start, port, asked, data) if run
+                       else judge(case, mode, root, start(), port, asked, start))
     except Exception as error:
         errors = root / 'stderr.log'
         text = errors.read_text(errors='replace') if errors.exists() else ''

@@ -112,6 +112,37 @@ class ReadinessObserver : public DataReadiness::Observer {
   std::vector<std::pair<DataProvider, ProviderReadiness>> changes;
 };
 
+TEST(FirstFilterLoadTest, EndsOnceBothEnginesKnowTheirLists) {
+  FirstFilterLoad load;
+  // Without lists nothing waits, whatever engines report.
+  EXPECT_FALSE(load.pending());
+  EXPECT_FALSE(load.RecordEngineResult(true, false, true, false));
+
+  load.Expect();
+  // Resources alone are no lists, and one engine is not both.
+  EXPECT_FALSE(load.RecordEngineResult(true, false, true, true));
+  EXPECT_FALSE(load.RecordEngineResult(true, false, true, false));
+  EXPECT_TRUE(load.pending());
+  EXPECT_FALSE(load.RecordEngineResult(true, false, true, false));
+  EXPECT_TRUE(load.pending());
+  // Lists that could not be used end the wait, too, and only once.
+  EXPECT_TRUE(load.RecordEngineResult(false, false, false, false));
+  EXPECT_FALSE(load.pending());
+  EXPECT_FALSE(load.RecordEngineResult(false, false, true, false));
+}
+
+TEST(FirstFilterLoadTest, ACachedEngineCountsWithItsResources) {
+  FirstFilterLoad load;
+  load.Expect();
+  EXPECT_FALSE(load.RecordEngineResult(false, false, true, false));
+  // A cache that is no good is followed by the lists.
+  EXPECT_FALSE(load.RecordEngineResult(true, true, false, false));
+  EXPECT_FALSE(load.RecordEngineResult(true, false, true, true));
+  EXPECT_FALSE(load.RecordEngineResult(true, true, true, false));
+  EXPECT_TRUE(load.pending());
+  EXPECT_TRUE(load.RecordEngineResult(true, false, true, true));
+}
+
 TEST(DataReadinessTest, NoProviderCanStartWithoutAnAcceptedDirectory) {
   DataReadiness readiness;
   for (const auto& provider : readiness.GetSnapshot().providers) {

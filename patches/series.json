@@ -1809,6 +1809,11 @@
       "stage": "after-prune"
     },
     {
+      "patch": "brave-core/0335-wait-for-the-first-lists.patch",
+      "root": "brave",
+      "stage": "after-prune"
+    },
+    {
       "patch": "chromium/0340-app-clipboard.patch",
       "root": ".",
       "stage": "after-prune"

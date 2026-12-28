@@ -490,7 +490,9 @@ python3 repo/tools/regular_download_probe.py --out src/out/Release_Alloy \
 `filter_page_probe.py` shows real pages with advertisements in the same four
 contexts: those in a page from its beginning and later ones stay hidden, on the
 first page of a view, on the next ones and in frames. It also checks the three ad
-blocking modes and that a redirect through a tracker goes straight to its target.
+blocking modes and that a redirect through a tracker goes straight to its target,
+that a page opened at once waits for the lists, and that no page waits forever for
+lists that are missing or damaged.
 It takes `--out` or `--sdk`, too.
 
 ```sh

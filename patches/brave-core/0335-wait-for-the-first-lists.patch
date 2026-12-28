@@ -1,0 +1,139 @@
+--- a/components/brave_shields/content/browser/ad_block_service.cc
++++ b/components/brave_shields/content/browser/ad_block_service.cc
+@@ -317,6 +317,11 @@
+                  << "Extra CPU and memory usage are expected.";
+   }
+ 
++  // Without a data directory no list ever arrives, and nothing waits.
++  if (component_update_service_ && alloy::DataDirectory()) {
++    first_load_.Expect();
++  }
++
+   dat_cache_manager_ = backends
+       ? std::make_unique<AdBlockDATCacheManager>(std::move(backends->dat))
+       : std::make_unique<AdBlockDATCacheManager>(profile_dir_);
+@@ -430,6 +435,7 @@
+     resource_provider_.reset();
+     filters_provider_manager_.reset();
+     dat_cache_manager_.reset();
++    AnswerWaitingCalls();
+     engine_wrapper_.Reset();
+     closing_in_progress_=false;
+   }
+@@ -452,7 +458,7 @@
+   if(!epoch->current())return;
+   const bool cached=dat.has_value();
+   const bool serialize=use_dat_cache_;
+-  AsyncCallAndReplyWithResult<AdBlockEngineWrapper::LoadResult>(base::BindOnce(
++  engine_wrapper_.PostTaskWithThisObject(EngineCall<AdBlockEngineWrapper::LoadResult>(base::BindOnce(
+       [](bool which,bool serialize,std::shared_ptr<AdBlockLoadEpoch> epoch,
+           std::unique_ptr<rust::Box<adblock::FilterSet>> filters,AdblockResourceStorageBox resources,
+           std::optional<DATFileDataBuffer> dat,AdBlockEngineWrapper* wrapper) {
+@@ -465,6 +471,10 @@
+           AdBlockEngineWrapper::LoadResult result) {
+         if (!self || !result.current)
+           return;
++        if (self->first_load_.RecordEngineResult(which, cached, result.loaded,
++                                                 result.resources_only)) {
++          self->AnswerWaitingCalls();
++        }
+         const bool replaced_additional =
+             !which && result.loaded && !result.resources_only;
+         const auto custom_rules = replaced_additional
+@@ -485,7 +495,14 @@
+         else self->OnEngineLoaded(which,{!result.loaded ? FilterListLoadResult::kFailed :
+             result.resources_only ? FilterListLoadResult::kResourcesOnly : FilterListLoadResult::kLoaded,
+             std::move(result.dat)});
+-      },weak_factory_.GetWeakPtr(),epoch,is_default_engine,cached,sources));
++      },weak_factory_.GetWeakPtr(),epoch,is_default_engine,cached,sources)));
++}
++
++void AdBlockService::AnswerWaitingCalls() {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  for (auto& call : std::exchange(waiting_calls_, {})) {
++    engine_wrapper_.PostTaskWithThisObject(std::move(call));
++  }
+ }
+ 
+ void AdBlockService::OnDATLoaded(bool is_default_engine, bool success) {
+--- a/components/brave_shields/content/browser/ad_block_service.h
++++ b/components/brave_shields/content/browser/ad_block_service.h
+@@ -207,14 +207,30 @@
+   }
+ 
+   // Call a callback on the task runner with the engine wrapper and post the
+-  // result back to the calling sequence (current default task runner).
++  // result back to the calling sequence (current default task runner). An engine
++  // whose lists are still being read for the first time would let everything
++  // through, so until then calls wait. Closing answers them, too.
+   template <typename T>
+   bool AsyncCallAndReplyWithResult(
+       base::OnceCallback<T(AdBlockEngineWrapper* wrapper)> task,
+       base::OnceCallback<void(T)> reply) {
+     DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+     if (closed_) return false;
+-    engine_wrapper_.PostTaskWithThisObject(base::BindOnce(
++    auto call = EngineCall(std::move(task), std::move(reply));
++    if (first_load_.pending()) {
++      waiting_calls_.push_back(std::move(call));
++    } else {
++      engine_wrapper_.PostTaskWithThisObject(std::move(call));
++    }
++    return true;
++  }
++
++ private:
++  template <typename T>
++  static base::OnceCallback<void(AdBlockEngineWrapper*)> EngineCall(
++      base::OnceCallback<T(AdBlockEngineWrapper* wrapper)> task,
++      base::OnceCallback<void(T)> reply) {
++    return base::BindOnce(
+         [](base::OnceCallback<T(AdBlockEngineWrapper * wrapper)> task,
+            base::OnceCallback<void(T)> reply,
+            scoped_refptr<base::SequencedTaskRunner> task_runner,
+@@ -224,9 +240,11 @@
+               FROM_HERE, base::BindOnce(std::move(reply), std::move(result)));
+         },
+         std::move(task), std::move(reply),
+-        base::SequencedTaskRunner::GetCurrentDefault()));
+-    return true;
++        base::SequencedTaskRunner::GetCurrentDefault());
+   }
++  void AnswerWaitingCalls();
++
++ public:
+ 
+   void AddObserver(Observer* observer);
+   void RemoveObserver(Observer* observer);
+@@ -342,6 +360,8 @@
+ 
+   const std::unique_ptr<alloy::status::DataReadiness> profile_readiness_;
+   alloy::status::BundledFilterReadiness bundled_filters_readiness_;
++  alloy::status::FirstFilterLoad first_load_;
++  std::vector<base::OnceCallback<void(AdBlockEngineWrapper*)>> waiting_calls_;
+   // The custom source belongs to the additional engine only.
+   alloy::status::CustomFilterReadiness custom_filter_readiness_
+       GUARDED_BY_CONTEXT(sequence_checker_);
+--- a/components/brave_shields/core/browser/ad_block_component_service_manager.cc
++++ b/components/brave_shields/core/browser/ad_block_component_service_manager.cc
+@@ -23,6 +23,7 @@
+ #include "base/sequence_checker.h"
+ #include "base/time/time.h"
+ #include "base/values.h"
++#include "brave/alloy/bundled_data.h"
+ #include "brave/alloy/status/data_readiness.h"
+ #include "brave/components/brave_component_updater/browser/brave_on_demand_updater.h"
+ #include "brave/components/brave_shields/core/browser/ad_block_component_filters_provider.h"
+@@ -156,8 +157,10 @@
+   // since that's the path that benefits from deferring the first build;
+   // without DAT cache, the pre-existing startup-suppression flag is
+   // sufficient and we want to avoid changing behavior for users not on
+-  // the new path.
+-  if (base::FeatureList::IsEnabled(features::kAdblockDATCache)) {
++  // the new path. With bundled lists Alloy always wants them: they are what
++  // tells an engine without any list that it has all there is.
++  if (base::FeatureList::IsEnabled(features::kAdblockDATCache) ||
++      (cus && alloy::DataDirectory())) {
+     default_gate_ = std::make_unique<ComponentProvidersGate>(
+         true, filters_provider_manager_);
+     additional_gate_ = std::make_unique<ComponentProvidersGate>(

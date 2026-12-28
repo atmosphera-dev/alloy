@@ -136,6 +136,25 @@ class BundledFilterReadiness {
   std::array<EngineResult, 2> engine_results_{};
 };
 
+// Whether the engines of one native AdBlockService still wait for their lists.
+class FirstFilterLoad {
+ public:
+  // Both engines will report what became of their lists.
+  void Expect();
+  bool pending() const { return pending_[0] || pending_[1]; }
+  // A list that could not be read ends the wait like one that was. A cached
+  // engine counts once its resources are there, too. True if the wait is over
+  // with this result.
+  bool RecordEngineResult(bool is_default_engine,
+                          bool cached,
+                          bool loaded,
+                          bool resources_only);
+
+ private:
+  std::array<bool, 2> pending_{};
+  std::array<bool, 2> has_filters_{};
+};
+
 class CustomFilterReadiness {
  public:
   // A value describes a committed replacement of the additional engine.

@@ -1195,10 +1195,13 @@ FileStatus RecordFileSystem::Create(const base::FilePath& path,
                                      std::shared_ptr<RecordFileSystem>* out) {
   // Made beside its place, so that nobody ever finds a part of a profile there.
   const auto place = path.StripTrailingSeparators();
-  const base::FilePath unfinished(place.value() + ".creating");
+  if (ObjectDirectory::IsUnfinishedPlace(place)) {
+    return FileStatus::kInvalid;
+  }
   if (base::IsLink(place) || base::PathExists(place)) {
     return FileStatus::kExists;
   }
+  const auto unfinished = ObjectDirectory::UnfinishedPlace(place);
   auto status = ObjectDirectory::RemoveUnfinished(unfinished);
   if (status != FileStatus::kOk && status != FileStatus::kNotFound) {
     return status;

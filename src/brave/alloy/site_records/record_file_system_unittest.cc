@@ -174,7 +174,7 @@ TEST_F(ProfileCreationTest, WhatIsNoProfileStays) {
   EXPECT_EQ(FileStatus::kExists,
             RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
   ASSERT_TRUE(base::DeleteFile(path_));
-  const base::FilePath beside(path_.value() + ".creating");
+  const auto beside = ObjectDirectory::UnfinishedPlace(path_);
   ASSERT_TRUE(base::CreateDirectoryAndGetError(beside, nullptr));
   ASSERT_TRUE(base::SetPosixFilePermissions(beside, 0700));
   ASSERT_TRUE(base::WriteFile(beside.AppendASCII("letter.txt"), "mine"));
@@ -183,7 +183,70 @@ TEST_F(ProfileCreationTest, WhatIsNoProfileStays) {
   std::string text;
   EXPECT_TRUE(base::ReadFileToString(beside.AppendASCII("letter.txt"), &text));
   EXPECT_EQ("mine", text);
+  ASSERT_TRUE(base::DeleteFile(beside.AppendASCII("letter.txt")));
+  ASSERT_TRUE(base::CreateSymbolicLink(path_, beside.AppendASCII("root")));
+  EXPECT_EQ(FileStatus::kIntegrity,
+            RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
+  EXPECT_TRUE(base::IsLink(beside.AppendASCII("root")));
   EXPECT_FALSE(base::PathExists(path_));
+}
+
+TEST_F(ProfileCreationTest, ACreationNeverTouchesACompletedProfile) {
+  std::shared_ptr<RecordFileSystem> files;
+  const auto whole = [&](const base::FilePath& path) {
+    std::shared_ptr<RecordFileSystem> opened;
+    return RecordFileSystem::Open(path, TestProfileKey(), &opened) ==
+               FileStatus::kOk &&
+           opened->Lock() == FileStatus::kOk;
+  };
+  // The names of unfinished ones are nobody else's.
+  const auto unfinished = ObjectDirectory::UnfinishedPlace(path_);
+  EXPECT_EQ(FileStatus::kInvalid,
+            RecordFileSystem::Create(unfinished, TestProfileKey(), {}, &files));
+  EXPECT_TRUE(Names().empty());
+  // Another process completes the same profile while this one waits for the lock.
+  ASSERT_EQ(FileStatus::kOk,
+            RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
+  ASSERT_EQ(FileStatus::kOk, files->Lock());
+  files.reset();
+  ASSERT_TRUE(base::Move(path_, unfinished));
+  ObjectDirectory::SetFaultOfNewDirectoriesForTesting(
+      [from = unfinished, to = path_](PublishFence fence, const base::FilePath&) {
+        if (fence == PublishFence::kUnfinishedLocked && !base::PathExists(to)) {
+          EXPECT_TRUE(base::Move(from, to));
+        }
+        return FileStatus::kOk;
+      });
+  EXPECT_EQ(FileStatus::kExists,
+            RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
+  ObjectDirectory::SetFaultOfNewDirectoriesForTesting({});
+  EXPECT_TRUE(whole(path_));
+  EXPECT_EQ(std::set<std::string>{"profile"}, Names());
+}
+
+TEST_F(ProfileCreationTest, ALongNameIsAPlaceLikeAnyOther) {
+  std::shared_ptr<RecordFileSystem> files;
+  const auto path = temp_.GetPath().AppendASCII(std::string(255, 'p'));
+  ASSERT_EQ(FileStatus::kOk,
+            RecordFileSystem::Create(path, TestProfileKey(), {}, &files));
+  EXPECT_EQ(std::set<std::string>{path.BaseName().value()}, Names());
+  EXPECT_EQ(FileStatus::kOk, files->Lock());
+}
+
+TEST_F(ProfileCreationTest, AFailureAfterTheMoveIsUncertainAndTheProfileOpens) {
+  std::shared_ptr<RecordFileSystem> files;
+  ObjectDirectory::SetFaultOfNewDirectoriesForTesting(
+      [](PublishFence fence, const base::FilePath&) {
+        return fence == PublishFence::kProfileMoved ? FileStatus::kIo
+                                                    : FileStatus::kOk;
+      });
+  EXPECT_EQ(FileStatus::kCommitUncertain,
+            RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
+  ObjectDirectory::SetFaultOfNewDirectoriesForTesting({});
+  ASSERT_FALSE(files);
+  ASSERT_EQ(FileStatus::kOk,
+            RecordFileSystem::Open(path_, TestProfileKey(), &files));
+  EXPECT_EQ(FileStatus::kOk, files->Lock());
 }
 
 TEST_F(ProfileCreationTest, AFailedCreationLeavesNothing) {

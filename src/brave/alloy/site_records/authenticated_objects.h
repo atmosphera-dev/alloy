@@ -158,6 +158,8 @@ enum class PublishFence {
   kProfileStarted,
   kProfileComplete,
   kProfileMoved,
+  // What is left of an earlier creation is locked, and not looked at yet.
+  kUnfinishedLocked,
 };
 
 // Used by fault-injection tests; the production default is empty. The path is
@@ -255,14 +257,19 @@ class ObjectDirectory {
 
   // A new profile is made beside its place and appears there only once it is
   // complete, whatever ends the process before. Refuses an existing |path|.
+  // kCommitUncertain: it is there, but might not survive a loss of power.
   FileStatus MoveTo(const base::FilePath& path);
+  // Where the profile for |path| is made. Such names are for this alone, so
+  // nothing with one is ever a profile that somebody has completed.
+  static base::FilePath UnfinishedPlace(const base::FilePath& path);
+  static bool IsUnfinishedPlace(const base::FilePath& path);
   // A child follows its parent.
   void MovedInto(const ObjectDirectory& parent) {
     path_ = parent.path_.Append(path_.BaseName());
   }
   // Removes what an ended process left of a profile it was making. kBusy while
   // another one still does. Anything that no profile holds stays and is
-  // reported.
+  // reported. |path| is an UnfinishedPlace().
   static FileStatus RemoveUnfinished(const base::FilePath& path);
 
   void SetFaultForTesting(FileFault fault);

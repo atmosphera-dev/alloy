@@ -14,12 +14,15 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 #include <utility>
 
 #include "base/check_op.h"
 #include "base/compiler_specific.h"
 #include "base/no_destructor.h"
 #include "base/posix/eintr_wrapper.h"
+#include "base/strings/string_number_conversions.h"
+#include "base/strings/string_util.h"
 #include "crypto/aead.h"
 #include "crypto/hash.h"
 #include "crypto/kdf.h"
@@ -31,6 +34,7 @@
 namespace alloy::site_records {
 namespace {
 
+constexpr std::string_view kUnfinished = ".alloy-creating-";
 constexpr size_t kCipherSize = kRecordChunkSize + 16;
 constexpr size_t kMaxBootstrap = 4096;
 constexpr size_t kRootPrefix = 8 + 32 + 4;
@@ -978,31 +982,72 @@ FileStatus ObjectDirectory::MoveTo(const base::FilePath& path) {
     if (errno == EEXIST) {
       return FileStatus::kExists;
     }
-    // A filesystem without this flag. Create() has looked for |path|, and
-    // rename() never replaces a directory that holds anything.
-    if (errno != EINVAL ||
+    // Without this flag or call, rename() does the same as far as anything can
+    // be lost: it refuses every place that is no directory or holds something.
+    if ((errno != EINVAL && errno != ENOSYS) ||
         rename(path_.value().c_str(), path.value().c_str()) != 0) {
-      return errno == ENOTEMPTY || errno == EEXIST ? FileStatus::kExists
-                                                   : FileStatus::kIo;
+      return errno == ENOTEMPTY || errno == EEXIST || errno == ENOTDIR
+                 ? FileStatus::kExists
+                 : FileStatus::kIo;
     }
   }
+  // From here on the profile is in its place, whatever fails.
   path_ = path;
-  status = Fault(PublishFence::kProfileMoved, path_);
-  if (status != FileStatus::kOk) {
-    return status;
+  if (Fault(PublishFence::kProfileMoved, path_) != FileStatus::kOk) {
+    return FileStatus::kCommitUncertain;
   }
   base::File parent(HANDLE_EINTR(open(path.DirName().value().c_str(),
                                       O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
-  return parent.IsValid() && parent.Flush() ? FileStatus::kOk : FileStatus::kIo;
+  return parent.IsValid() && parent.Flush() ? FileStatus::kOk
+                                            : FileStatus::kCommitUncertain;
+}
+
+// static
+base::FilePath ObjectDirectory::UnfinishedPlace(const base::FilePath& path) {
+  // A hash, because the name of |path| can be as long as a name may be.
+  const auto hash = crypto::hash::Sha256(path.BaseName().value());
+  return path.DirName().AppendASCII(
+      std::string(kUnfinished) +
+      base::ToLowerASCII(base::HexEncode(base::span(hash).first<16>())));
+}
+
+// static
+bool ObjectDirectory::IsUnfinishedPlace(const base::FilePath& path) {
+  return path.BaseName().value().starts_with(kUnfinished);
 }
 
 // static
 FileStatus ObjectDirectory::RemoveUnfinished(const base::FilePath& path) {
+  CHECK(IsUnfinishedPlace(path));
   std::unique_ptr<ObjectDirectory> left;
   auto status = Open(path, false, true, &left);
   if (status == FileStatus::kOk) {
-    status = left->CleanupRoot({});
+    status = left->Fault(PublishFence::kUnfinishedLocked, path);
   }
+  if (status != FileStatus::kOk) {
+    return status;
+  }
+  // Another process can have completed and moved it between its opening and its
+  // lock. Then this is a whole profile, and not here any more.
+  const int directory = left->directory_.GetPlatformFile();
+  struct stat held, here, root;
+  if (fstat(directory, &held) != 0) {
+    return FileStatus::kIo;
+  }
+  if (lstat(path.value().c_str(), &here) != 0) {
+    return errno == ENOENT ? FileStatus::kNotFound : FileStatus::kIo;
+  }
+  if (held.st_dev != here.st_dev || held.st_ino != here.st_ino) {
+    return FileStatus::kBusy;
+  }
+  if (fstatat(directory, "root", &root, AT_SYMLINK_NOFOLLOW) == 0) {
+    if (!S_ISREG(root.st_mode)) {
+      return FileStatus::kIntegrity;
+    }
+  } else if (errno != ENOENT) {
+    return FileStatus::kIo;
+  }
+  status = left->CleanupRoot({});
   if (status != FileStatus::kOk) {
     return status;
   }

@@ -614,6 +614,28 @@ TEST(GuestControlQueue, NavigationStateBeingSentNeverChanges) {
   queue.pop_front();
   EXPECT_EQ("newest", queue.front().payload);
 }
+// Apps ask something to learn that they have heard every state until then.
+TEST(GuestControlQueue, ALaterStateNeverReplacesOneFromBeforeAnAnswer) {
+  base::test::SingleThreadTaskEnvironment tasks;
+  ControlQueue queue;
+  const std::pair<Message, std::string> produced[] = {
+      {Message::kNavigationState, "before"}, {Message::kExtensionReply, "answer"},
+      {Message::kNavigationState, "after"}};
+  for (const auto& [message, payload] : produced) {
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce([](ControlQueue* queue, Message message, std::string payload) {
+          queue->Push({message, {}, 0, Owner{1, 1, 1, 1}, std::move(payload)});
+        }, base::Unretained(&queue), message, payload));
+  }
+  for (const auto& [message, payload] : produced) {
+    // However often the host turns while the app is slow, nothing joins the queue.
+    for (int turn = 0; turn < 10; ++turn) queue.Pump();
+    ASSERT_EQ(1u, queue.size());
+    EXPECT_EQ(message, queue.front().message);
+    EXPECT_EQ(payload, queue.front().payload);
+    queue.pop_front();
+  }
+}
 TEST(GuestControlQueue, SlowConsumerStopsFurtherProducerBatches) {
   base::test::SingleThreadTaskEnvironment tasks;
   ControlQueue queue;

@@ -117,6 +117,11 @@ supplies what an address bar and its buttons need. The first call follows
 but the latest state always arrives, after the events that caused it. `url` is
 the last committed URL and may be empty.
 
+To learn that you have heard every state up to a moment, call the view's
+`GetEffectiveProtection` then. Its answer comes in line with the states: those from
+before the guest answered arrive first, and none of them arrives later. A null answer
+says nothing, because the session was ending.
+
 ## Untrusted certificates
 
 A guest refuses every certificate it does not trust, in every view, frame,

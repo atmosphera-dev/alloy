@@ -1,0 +1,10 @@
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -1205,6 +1205,7 @@
+   sources += [ "libcef/browser/alloy/alloy_guard_impl.cc",
+                "libcef/browser/alloy/alloy_guard_impl.h" ]
+   sources += [
++    "libcef/browser/alloy/alloy_clipboard_impl.cc",
+     "libcef/browser/alloy/alloy_status_impl.cc",
+     "libcef/browser/alloy/alloy_status_impl.h",
+   ]

@@ -19,7 +19,7 @@ and multi-account designs.
 | 5 | `alloy_guest_stream.h` | Pictures, remote input and live interaction receipts |
 | 6 | `alloy_guest_media.h` | Guest PCM and clock mapping (uses `AlloyGpuBuffer` from `alloy_gpu.h`) |
 | 7 | `alloy_gpu.h` | Shared `AlloyGpuBuffer` lease and regular OSR GPU frame binding |
-| 8 | `alloy_guest_integration.h` | App providers for native UI, clipboard and files |
+| 8 | `alloy_guest_integration.h` | App providers for native UI, clipboard and files of guests; `alloy_clipboard.h` connects regular views to the clipboard |
 | 9 | `alloy_guest_accessibility.h` | Guest semantic updates and native actions |
 | 10 | `alloy_guest_devtools.h` | Private DevTools Protocol channel to a guest view |
 | 11 | `alloy_guest_certificates.h` | App decisions about untrusted certificates in guests |

@@ -799,6 +799,15 @@ def observer_outlives_profile(case, _app):
     after = len(app.events)
     os.write(pipe[0], rules)
     os.close(pipe[0])
+
+    def read_to_the_end():
+        for each in Path(f'/proc/{app.process.pid}/fd').iterdir():
+            with suppress(FileNotFoundError):  # The browser closes others meanwhile.
+                if os.readlink(each) == f'{text} (deleted)':
+                    return False
+        return True
+    case.eventually(read_to_the_end, 'the lists are still being read')
+    app.ask('settle', 'app', 'settled')
     if case.mode == 'encrypted':
         case.context(app, 'other', mode='memory')
         app.ask('observe', 'other', 'observe')

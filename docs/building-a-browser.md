@@ -79,10 +79,10 @@ contexts, wait for `OnRequestContextInitialized` before UI-side setup.
   must keep the profile unavailable. On browser UI use `SetAutoLock` with an
    `AlloyProfileLockHandler`. Set it before context creation to see initial
    trigger availability. Feed trusted app activity with
-  `NotifyUserActivity` and trusted sleep, screen-lock or user-switch events
-  with `NotifyLockSignal`. Choose with `SetSystemLockReasons` whether sleep,
-  screen lock and user switch lock the profile; all do by default. Handle missing triggers in `OnLockTriggersChanged`
-  and wait for successful `OnLocked` before showing a completed lock.
+  `NotifyUserActivity`. Alloy itself hears of sleep, screen lock and user switch;
+  choose with `SetSystemLockReasons` which of them lock the profile, by default
+  all. Where `OnLockTriggersChanged` reports one as missing, supply it with
+  `NotifyLockSignal`, which always locks, whatever was chosen. Wait for successful `OnLocked` before showing a completed lock.
   `LockAsync` is the explicit UI-side lock. Clear app-owned plaintext
   snapshots on lock; unlock requires a new context.
 - **Expose site data controls.** `ListSiteRecords`, `DeleteSiteRecord` and

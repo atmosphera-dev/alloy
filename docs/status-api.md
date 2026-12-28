@@ -71,9 +71,9 @@ There are no farbling seeds or phishing-list claims in this API.
 
 ## Ad blocking mode
 
-`AlloySetAdblockMode(context, mode)` sets the AdBlock mode for all sites of an
+`AlloySetAdblockMode(context, mode)` sets the default AdBlock mode of an
 initialized regular context, `session->SetAdblockMode(mode, callback)` that of an
-active guest. It counts from the next page on.
+active guest. It counts from the next page on, for all sites without a mode of their own.
 
 | # | Mode | Requests | What the lists hide |
 |---|---|---|---|

@@ -508,6 +508,9 @@ def hiding(client, fixtures):
     assert not client.wait('guest', 'adblock-mode', after=after)['ok']
     time.sleep(4)  # Brave decides at the latest 2.5 seconds after it began to look.
     view, after, _ = rows[-1]
+    asked = len(client.events)
+    client.send('adblock-mode guest 0')  # Its answer comes after every title so far.
+    assert client.wait('guest', 'adblock-mode', after=asked)['ok']
     titles = [row['title'] for row in client.events[after:]
               if row['event'] == 'title' and row['view'] == view['view'] and row['title'].startswith('HIDING:')]
     assert titles[-1] == 'HIDING:;', titles

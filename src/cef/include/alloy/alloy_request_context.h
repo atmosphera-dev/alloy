@@ -128,8 +128,8 @@ bool AlloySetAdBlockCustomFilters(CefRefPtr<CefRequestContext> context,
                                 const CefString& filters);
 
 ///
-/// EXPERIMENTAL: Choose how an initialized |context| treats advertisements on
-/// all sites, from the next page on. STANDARD, the default, blocks requests and
+/// EXPERIMENTAL: Choose how an initialized |context| treats advertisements,
+/// from the next page on, on all sites without an ad blocking mode of their own. STANDARD, the default, blocks requests and
 /// hides what the filter lists name, but shows it again where it, or what follows
 /// it, holds something of the site itself. AGGRESSIVE keeps that hidden too and
 /// can hide something that is no advertisement. ALLOW does neither. An encrypted

@@ -803,6 +803,9 @@ def observer_outlives_profile(case, _app):
         case.context(app, 'other', mode='memory')
         app.ask('observe', 'other', 'observe')
         case.view(app, name='other', context='other')
+        # Both observers would hear of a change on the same thread, the older one first.
+        app.wait('readiness', 'other', after=after)
+        app.ask('settle', 'other', 'settled')
         app.answers('other')
         assert not [row for row in app.events[after:] if (row['event'], row['name']) == ('readiness', 'context')]
     else:

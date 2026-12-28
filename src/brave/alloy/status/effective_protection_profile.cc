@@ -7,6 +7,7 @@
 #include "brave/browser/brave_shields/brave_shields_settings_service_factory.h"
 #include "brave/browser/brave_shields/profile_adblock_service_factory.h"
 #include "brave/components/brave_shields/content/browser/ad_block_service.h"
+#include "brave/components/brave_shields/core/browser/brave_shields_settings_service.h"
 #include "chrome/browser/content_settings/cookie_settings_factory.h"
 #include "chrome/browser/profiles/profile.h"
 #include "components/content_settings/core/browser/cookie_settings.h"
@@ -39,6 +40,24 @@ DataReadinessSnapshot ReadAdblockReadiness(content::BrowserContext& context) {
     }
   }
   return data;
+}
+
+bool SetDefaultAdblockMode(content::BrowserContext& context,
+                           brave_shields::mojom::AdBlockMode mode) {
+  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  const auto* configuration =
+      site_records::NativeProfileConfiguration::Get(context);
+  if (context.ShutdownStarted() ||
+      (configuration && !configuration->admitted())) {
+    return false;
+  }
+  auto* shields = BraveShieldsSettingsServiceFactory::GetForProfile(
+      Profile::FromBrowserContext(&context));
+  if (!shields) {
+    return false;
+  }
+  shields->SetDefaultAdBlockMode(mode);
+  return true;
 }
 
 std::optional<EffectiveProtection> QueryEffectiveProtection(

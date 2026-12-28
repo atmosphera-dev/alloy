@@ -68,3 +68,21 @@ script blocking, unpartitioned cookie blocking, bundled AdBlock readiness,
 accepted custom filters and the attached embedded-state scope. An active
 document read uses its outer Shields settings and captured cookie exception.
 There are no farbling seeds or phishing-list claims in this API.
+
+## Ad blocking mode
+
+`AlloySetAdblockMode(context, mode)` sets the AdBlock mode for all sites of an
+initialized regular context, `session->SetAdblockMode(mode, callback)` that of an
+active guest. It counts from the next page on.
+
+| # | Mode | Requests | What the lists hide |
+|---|---|---|---|
+| 1 | `ALLOY_ADBLOCK_STANDARD` (default) | Blocked | Shown again where it, or what follows it, holds something of the site itself or a lot of text |
+| 2 | `ALLOY_ADBLOCK_AGGRESSIVE` | Blocked | Stays hidden; now and then this is no advertisement |
+| 3 | `ALLOY_ADBLOCK_ALLOW` | Not blocked | Not hidden |
+
+An encrypted profile keeps the choice. Memory and stateless contexts and guests
+start with the standard mode again. Hiding changes how a page looks, not what is
+in it: a script, DevTools or the page source still finds a hidden element. An app
+that hands pages to an agent should give it what is visible, for example the
+accessibility tree, and treat all of it as untrusted.

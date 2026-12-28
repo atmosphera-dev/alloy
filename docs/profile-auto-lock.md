@@ -22,6 +22,12 @@ the browser. Abrupt process death relies on OS process teardown, not a callback.
 | 4 | Screen lock | Own logind Session `Lock` and `LockedHint`, plus session-bus ScreenSaver `ActiveChanged(true)` |
 | 5 | User switch | Own logind Session `Active=false` or removal |
 
+Triggers 3 to 5 lock by default. `SetSystemLockReasons(reasons)` chooses among
+them: it adds up `1 << reason`, and zero ignores what the system reports. An app
+whose user wants to go on after sleep leaves `ALLOY_LOCK_SLEEP` out. Idle time,
+`NotifyLockSignal`, `LockAsync` and closing the browser lock as before. The
+choice is runtime policy of the app and is not stored in the profile.
+
 Alloy resolves its own session with `GetSessionByPID`, never the arbitrary
 currently active session. It subscribes before reading initial properties.
 The existing Linux ScreenSaver service names from Chromium's idle implementation

@@ -133,11 +133,18 @@ if(trigger==='close'){
   }else if(trigger==='embedder-sleep'){
     await control(controlPage,'embedder-sleep');
   }else{
-    await promisify(execFile)('dbus-send',['--session','--print-reply','--dest=org.alloy.AutoLockFixture',
-      '/org/alloy/Test','org.alloy.AutoLockFixture.Trigger','string:'+trigger]);
+    // All three come over one connection, so they arrive in this order.
+    const signals=trigger==='chosen'?['sleep','switch','logind-lock']:[trigger];
+    if(trigger==='chosen'){
+      await control(controlPage,'lock-with-screen-only');
+      await until(async()=>(await events()).some(e=>e.event==='lock-with-screen-only'),'system reasons chosen');
+    }
+    for(const signal of signals)await promisify(execFile)('dbus-send',['--session','--print-reply',
+      '--dest=org.alloy.AutoLockFixture','/org/alloy/Test','org.alloy.AutoLockFixture.Trigger','string:'+signal]);
   }
-  const expected=trigger.startsWith('ime-')?2:{explicit:0,'title-callback':0,'navigation-callback':0,idle:2,sleep:3,screen:4,switch:5,'logind-lock':4,'embedder-sleep':3}[trigger];
+  const expected=trigger.startsWith('ime-')?2:{explicit:0,'title-callback':0,'navigation-callback':0,idle:2,sleep:3,screen:4,switch:5,'logind-lock':4,chosen:4,'embedder-sleep':3}[trigger];
   await until(async()=>(await events()).some(e=>e.event==='locked'&&e.value===expected),'lock acknowledgement and refused read');
+  if(trigger==='chosen')check((await events()).filter(e=>e.event==='callback').every(e=>e.value===4),'a reason that was not chosen locked');
   if(trigger==='explicit')await until(async()=>(await events()).some(e=>e.event==='late-context-refused'),
     'queued native context refused after navigation admission closed');
   if(trigger.endsWith('-callback')){
@@ -248,7 +255,7 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--check', choices=['autolock'], default='autolock')
     parser.add_argument('--inside', action='store_true')
-    parser.add_argument('--case', choices=['title-callback', 'navigation-callback', 'explicit', 'idle', 'ime-set', 'ime-commit', 'ime-finish', 'ime-cancel', 'sleep', 'screen', 'logind-lock', 'switch', 'embedder-sleep', 'close'])
+    parser.add_argument('--case', choices=['title-callback', 'navigation-callback', 'explicit', 'idle', 'ime-set', 'ime-commit', 'ime-finish', 'ime-cancel', 'sleep', 'screen', 'logind-lock', 'switch', 'chosen', 'embedder-sleep', 'close'])
     args = parser.parse_args()
     out = args.out.resolve()
     validate_output(W, out, REPO)
@@ -270,7 +277,7 @@ def main():
     print('AUTOLOCK_EVIDENCE', evidence, flush=True)
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    cases = [args.case] if args.case else ['title-callback', 'navigation-callback', 'explicit', 'idle', 'ime-set', 'ime-commit', 'ime-finish', 'ime-cancel', 'sleep', 'screen', 'logind-lock', 'switch', 'embedder-sleep', 'close']
+    cases = [args.case] if args.case else ['title-callback', 'navigation-callback', 'explicit', 'idle', 'ime-set', 'ime-commit', 'ime-finish', 'ime-cancel', 'sleep', 'screen', 'logind-lock', 'switch', 'chosen', 'embedder-sleep', 'close']
     try:
         for trigger in cases:
             for choice in (['close'] if trigger == 'close' else ['close', 'locked-page']):

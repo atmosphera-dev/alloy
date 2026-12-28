@@ -28,6 +28,7 @@ DATA = REPO / 'tools/testdata/alloy-data'
 MODES = ('default', 'stateless', 'memory', 'encrypted')
 SITE, OTHER, ADS = 'news.localhost', 'shop.localhost', 'adserver.localhost'
 WRAPPER, TARGET = 'wrapper.localhost', 'target.localhost'
+AGGRESSIVE, STANDARD, ALLOW = range(3)
 WAIT = 60  # Only ends a stuck case; no result depends on how long something takes.
 RULES = f"""! Rules of the filter page probe
 {SITE}##.site-ad
@@ -36,6 +37,7 @@ RULES = f"""! Rules of the filter page probe
 ##.ClassAd
 ###IdAd
 ##.LateAd
+##.BesideAd
 ||{ADS}^*/blocked
 """
 DEBOUNCE = [{'include': [f'*://{WRAPPER}/*'], 'exclude': [], 'action': 'redirect', 'param': 'url'}]
@@ -51,7 +53,8 @@ def page(port, framed=True):
     frame = '<iframe id="inner" width=300 height=200 src="/inner"></iframe>' if framed else ''
     return f"""<!doctype html><meta charset=utf-8><title>probe</title><body>
 <p data-name="content">Words of the page</p>
-{frame}{''.join(block(*each) for each in ADVERTS.items())}
+{frame}<section>{block('beside', 'class="BesideAd"')}<img src="/own.png"></section>
+{''.join(block(*each) for each in ADVERTS.items())}
 <script>
 const shown = root => Object.fromEntries([...root.querySelectorAll('[data-name]')].map(
   each => [each.dataset.name, getComputedStyle(each).display !== 'none']));
@@ -151,7 +154,7 @@ def lists_ready(app, port):
         time.sleep(0.2)
 
 
-def judge(case, mode, root, app, port, asked):
+def judge(case, mode, root, app, port, asked, restart):
     app.ask('context', 'context', 'context', mode=mode, path=str(root / 'profile'))
     lists_ready(app, port)
     here, there = (f'http://{name}:{port}' for name in (SITE, OTHER))
@@ -170,6 +173,41 @@ def judge(case, mode, root, app, port, asked):
         visit(app, 'view', f'{there}/other')
         look('other site')
         assert not any(result.values()), {name: left for name, left in result.items() if left}
+    elif case == 'mode':
+        beside = "getComputedStyle(document.querySelector('.BesideAd')).display !== 'none'"
+
+        def protection():
+            after = len(app.events)
+            app.send('protection', 'context', url=here)
+            return app.wait('protection', 'context', after=after)['adblock']
+
+        def choose(mode, name, ok=True):
+            assert app.ask('adblock-mode', 'context', 'adblock-mode', check=False, mode=mode)['ok'] is ok
+            visit(app, 'view', f'{here}/{name}')
+        deadline = time.monotonic() + WAIT
+        while not ask(app, 'view', beside):  # The site's own picture follows it.
+            assert time.monotonic() < deadline, 'the standard mode is another one now'
+            time.sleep(0.1)
+        assert protection() == STANDARD
+        choose(AGGRESSIVE, 'aggressive')
+        app.send('script', 'view', code='late()')
+        assert not shown(app, 'view', [*everything, 'beside']) and protection() == AGGRESSIVE
+        time.sleep(4)  # Brave decides at the latest 2.5 seconds after it began to look.
+        assert not shown(app, 'view', [*everything, 'beside'], limit=0)
+        choose(3, 'no-mode', ok=False)
+        choose(ALLOW, 'allow')
+        time.sleep(4)
+        assert protection() == ALLOW and shown(app, 'view', [*ADVERTS, 'beside'], limit=0) == [
+            *ADVERTS, 'beside', *('inner ' + name for name in [*ADVERTS, 'beside'])]
+        choose(AGGRESSIVE, 'again')
+        if mode == 'encrypted':  # The profile keeps it.
+            app.quit()
+            app = restart()
+            app.ask('context', 'context', 'context', mode=mode, path=str(root / 'profile'))
+            app.send('view', 'view', context='context', url=f'{here}/first', folder='/nowhere')
+            app.wait('loaded', 'view')
+            assert protection() == AGGRESSIVE
+        assert not shown(app, 'view', [*ADVERTS, 'beside'])
     else:
         after = len(app.events)
         target = f'http://{TARGET}:{port}/there'
@@ -181,7 +219,7 @@ def judge(case, mode, root, app, port, asked):
     return result
 
 
-CASES = ('adverts', 'redirect')
+CASES = ('adverts', 'mode', 'redirect')
 
 
 def run_case(context, mode, case):
@@ -192,8 +230,11 @@ def run_case(context, mode, case):
     try:
         data = data_directory(root)
         with site_server() as (port, asked):
-            app = App(context['binary'], context['library'], root, switches=[f'--alloy-data-dir={data}'])
-            row.update(pass_=True, detail=judge(case, mode, root, app, port, asked))
+            def start():
+                nonlocal app
+                app = App(context['binary'], context['library'], root, switches=[f'--alloy-data-dir={data}'])
+                return app
+            row.update(pass_=True, detail=judge(case, mode, root, start(), port, asked, start))
     except Exception as error:
         errors = root / 'stderr.log'
         text = errors.read_text(errors='replace') if errors.exists() else ''

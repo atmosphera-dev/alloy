@@ -80,7 +80,8 @@ contexts, wait for `OnRequestContextInitialized` before UI-side setup.
    `AlloyProfileLockHandler`. Set it before context creation to see initial
    trigger availability. Feed trusted app activity with
   `NotifyUserActivity` and trusted sleep, screen-lock or user-switch events
-  with `NotifyLockSignal`. Handle missing triggers in `OnLockTriggersChanged`
+  with `NotifyLockSignal`. Choose with `SetSystemLockReasons` whether sleep,
+  screen lock and user switch lock the profile; all do by default. Handle missing triggers in `OnLockTriggersChanged`
   and wait for successful `OnLocked` before showing a completed lock.
   `LockAsync` is the explicit UI-side lock. Clear app-owned plaintext
   snapshots on lock; unlock requires a new context.
@@ -112,9 +113,10 @@ and [site records](site-records.md) for ownership and completion semantics.
 | 3 | `AlloyCreateParentalPolicy`, `AlloySetParentalPolicy` | Install additional in-memory denials by traffic class and bare host/registrable domain on the owning context. They cannot grant anything denied by the baseline. An invalid update leaves the prior policy intact. |
 | 4 | `AlloyGetEffectiveProtection` | Show current Shields, AdBlock, script, fingerprint, cookie and embedded-state protection. On browser UI pass the owning context and HTTP(S) origin; for document-aware results supply its active browser or exact frame. Treat a null snapshot as unavailable. |
 
-Register on the owning regular context. For guests use ACTIVE session
-methods `GetTrafficSettings`, `SetTrafficSetting`, `SetBlockEventObserver`
-and `SetParentalPolicy`; wait for completion where the API provides it.
+Register on the owning regular context. Choose the ad blocking
+mode with `AlloySetAdblockMode`. For guests use ACTIVE session
+methods `GetTrafficSettings`, `SetTrafficSetting`, `SetAdblockMode`,
+`SetBlockEventObserver` and `SetParentalPolicy`; wait for completion where the API provides it.
 Use the guest view's `GetEffectiveProtection` for its protection UI.
 See the [Guard API](guard-api.md) and [status API](status-api.md).
 
@@ -392,7 +394,7 @@ controls while the account panes remain live.
    takes a regular request context; guest sessions do not expose one.
 5. **Share lists, not policy.** Point regular startup and guest settings at
    the shared read-only data, if desired. In regular tenants target
-   `AlloySetAdBlockCustomFilters`, `AlloySetTrafficSetting`,
+   `AlloySetAdBlockCustomFilters`, `AlloySetAdblockMode`, `AlloySetTrafficSetting`,
    `AlloySetParentalPolicy` and `AlloySetFirstPartyEmbeds` at the explicit
    owner. Wait for the embed-list callback to acknowledge publication;
    a custom-filter setter's success is not readiness. Apply guest policy via

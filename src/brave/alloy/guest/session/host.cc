@@ -1351,6 +1351,8 @@ class GuardHost {
       return payload.empty() && GetTraffic(response);
     if (operation == kSetGuardTraffic)
       return SetTraffic(payload);
+    if (operation == kSetGuardAdblockMode)
+      return SetAdblockMode(payload);
     if (operation == kSetGuardPolicy)
       return SetPolicy(payload);
     if (operation == kObserveGuardEvents)
@@ -1385,6 +1387,12 @@ class GuardHost {
     return AlloySetTrafficSetting(context_,
                                   static_cast<alloy_traffic_setting_t>(setting),
                                   fields[1] == "1");
+  }
+
+  bool SetAdblockMode(const std::string& payload) {
+    uint64_t mode = 0;
+    return ParseUnsigned(payload, &mode) && mode <= ALLOY_ADBLOCK_ALLOW &&
+           AlloySetAdblockMode(context_, static_cast<alloy_adblock_mode_t>(mode));
   }
 
   bool SetPolicy(const std::string& payload) {

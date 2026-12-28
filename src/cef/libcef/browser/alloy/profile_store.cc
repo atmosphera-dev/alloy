@@ -508,7 +508,7 @@ struct ProfileRuntime final : public CefContext::Observer,
     // Subscribe before starting initial-state reads.
     signal_subscription = source.events.Add(base::BindRepeating(
         [](std::weak_ptr<ProfileRuntime> weak, sr::ProfileLockReason reason) {
-          if (auto self = weak.lock()) self->automatic->Signal(reason);
+          if (auto self = weak.lock()) self->automatic->SystemSignal(reason);
         }, weak));
     available_subscription = source.available.Add(base::BindRepeating(
         [](std::weak_ptr<ProfileRuntime> weak, int mask) {
@@ -951,6 +951,17 @@ class AlloyProfileImpl final : public AlloyProfile {
     if (!CONTEXT_STATE_VALID() || !CEF_CURRENTLY_ON_UIT() || reason < ALLOY_LOCK_SLEEP ||
         reason > ALLOY_LOCK_USER_SWITCH) return false;
     Runtime()->automatic->Signal(static_cast<sr::ProfileLockReason>(reason)); return true;
+  }
+  bool SetSystemLockReasons(int reasons) override {
+    if (!CONTEXT_STATE_VALID() || !CEF_CURRENTLY_ON_UIT()) return false;
+    sr::ProfileAutoLock::SystemReasons chosen;
+    for (auto reason : sr::ProfileAutoLock::SystemReasons::All()) {
+      const int bit = 1 << static_cast<int>(reason);
+      if (reasons & bit) chosen.Put(reason);
+      reasons &= ~bit;
+    }
+    if (reasons) return false;
+    Runtime()->automatic->SetSystemReasons(chosen); return true;
   }
   bool SetDecaySettings(int64_t period_seconds, alloy_decay_timebase_t timebase) override {
     if (lock_pending_->load() || period_seconds < 0 ||

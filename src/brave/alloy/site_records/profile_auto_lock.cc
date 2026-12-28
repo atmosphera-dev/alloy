@@ -19,6 +19,10 @@ void ProfileAutoLock::SetIdleTimeout(base::TimeDelta timeout) {
 }
 void ProfileAutoLock::UserActivity() { last_activity_ = base::TimeTicks::Now(); }
 void ProfileAutoLock::Signal(ProfileLockReason reason) { request_.Run(reason); }
+void ProfileAutoLock::SetSystemReasons(SystemReasons reasons) { system_reasons_ = reasons; }
+void ProfileAutoLock::SystemSignal(ProfileLockReason reason) {
+  if (system_reasons_.Has(reason)) Signal(reason);
+}
 void ProfileAutoLock::Tick() {
   const auto generation = generation_.Run();
   const auto now = base::TimeTicks::Now();

@@ -358,6 +358,15 @@ CefRefPtr<AlloyCapabilityStatus> AlloyQueryCapability(
       QueryCapability(static_cast<Capability>(capability), data, regular_gpu));
 }
 
+bool AlloySetAdblockMode(CefRefPtr<CefRequestContext> context,
+                         alloy_adblock_mode_t mode) {
+  CEF_API_REQUIRE_ADDED(CEF_EXPERIMENTAL);
+  const auto native = static_cast<brave_shields::mojom::AdBlockMode>(mode);
+  auto* profile = alloy::status::ResolveProfile(context);
+  return profile && brave_shields::mojom::IsKnownEnumValue(native) &&
+         alloy::status::SetDefaultAdblockMode(*profile, native);
+}
+
 CefRefPtr<AlloyEffectiveProtection> AlloyGetEffectiveProtection(
     CefRefPtr<CefRequestContext> context,
     const CefString& origin,

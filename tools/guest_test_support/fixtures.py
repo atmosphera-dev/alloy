@@ -237,6 +237,15 @@ let count=0;setInterval(()=>document.title='FLOOD_'+(++count),0);
                 elif path in [urlsplit(url).path for url in TRACKERS.values()]:
                     content_type = 'application/javascript'
                     body = b'window.trackerExecuted=true;'
+                elif path == '/hiding':
+                    # Two boxes with something of another site. The site's own picture follows the second one.
+                    body = f'''<!doctype html><title>HIDING_PENDING</title><script>
+let last;setInterval(()=>{{const left=[...document.querySelectorAll('[data-ad]')].filter(
+each=>getComputedStyle(each).display!=='none').map(each=>each.dataset.ad).sort().join();
+if(left!==last)document.title='HIDING:'+(last=left)+';'}},50);</script>
+<p><b class=alloy-probe-ad data-ad=alone><iframe src="{list(TRACKERS.values())[0]}"></iframe></b></p>
+<p><b class=alloy-probe-ad-beside data-ad=beside><iframe src="{list(TRACKERS.values())[0]}"></iframe></b><img src="/own.png"></p>
+'''.encode()
                 elif path == '/blocking':
                     urls = list(TRACKERS.values()) if outer.tracker_https else [
                         f'{outer.scheme}://{urlsplit(url).hostname}:{outer.port}{urlsplit(url).path}'

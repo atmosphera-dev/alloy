@@ -70,6 +70,11 @@ EffectiveProtection ReadProtectionSettings(
 
 // UI sequence. A supplied document must be live, admitted and match the
 // queried context and origin. Its captured embed exception is authoritative.
+// Sets the ad blocking mode of all sites that have none of their own. False for
+// a context that is ending.
+bool SetDefaultAdblockMode(content::BrowserContext& context,
+                           brave_shields::mojom::AdBlockMode mode);
+
 std::optional<EffectiveProtection> QueryEffectiveProtection(
     content::BrowserContext& context,
     const GURL& origin,

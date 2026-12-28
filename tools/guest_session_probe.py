@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shutil
 import socket
 import struct
 import subprocess
@@ -484,8 +485,41 @@ def smoke(out, evidence, fixtures):
                  'load': load, 'owned_processes_exited': processes}]
 
 
+HIDING_RULES = '\n##.alloy-probe-ad\n##.alloy-probe-ad-beside\n'
+
+
+def hiding(client, fixtures):
+    """Boxes that the lists name are hidden from the beginning of the first page of a view. In the standard mode
+    Brave shows one again that the site's own picture follows; the aggressive mode keeps it hidden."""
+    rows = []
+
+    def left(what, mode):
+        after = len(client.events)
+        client.send('create guest ' + fixtures.base + '/hiding')
+        return client.wait('guest', 'title', lambda v: v['title'] == f'HIDING:{what};', after=after), after, mode
+    rows.append(left('beside', 'standard'))
+    for mode, name in ((0, 'aggressive'), (2, 'allow'), (0, 'aggressive')):
+        after = len(client.events)
+        client.send(f'adblock-mode guest {mode}')
+        assert client.wait('guest', 'adblock-mode', after=after)['ok']
+        rows.append(left('alone,beside' if name == 'allow' else '', name))
+    after = len(client.events)
+    client.send('adblock-mode guest 3')
+    assert not client.wait('guest', 'adblock-mode', after=after)['ok']
+    time.sleep(4)  # Brave decides at the latest 2.5 seconds after it began to look.
+    view, after, _ = rows[-1]
+    titles = [row['title'] for row in client.events[after:]
+              if row['event'] == 'title' and row['view'] == view['view'] and row['title'].startswith('HIDING:')]
+    assert titles[-1] == 'HIDING:;', titles
+    return [dict(case='hiding-' + mode, title=row['title']) for row, _, mode in rows]
+
+
 def blocking(out, evidence, fixtures, data):
     rows = []
+    shutil.copytree(data, evidence / 'lists')
+    data = evidence / 'lists'
+    with next(data.glob('lists/components/*/list.txt')).open('a') as rules:
+        rules.write(HIDING_RULES)
     with tracker_loopback_aliases():
         for with_data in (False, True):
             label = 'with-data' if with_data else 'without-data'
@@ -515,6 +549,8 @@ def blocking(out, evidence, fixtures, data):
                 assert observed['neutral'] is True, observed
                 assert observed['outcomes'] == ['error' if with_data else 'load'] * 3, observed
                 assert observed['trackerExecuted'] is (not with_data), observed
+                if with_data:
+                    rows.extend(hiding(client, fixtures))
                 close_and_observe(client, out)
                 rows.append({'case': label, 'query_consumer': query, 'script_consumer': observed})
     return rows

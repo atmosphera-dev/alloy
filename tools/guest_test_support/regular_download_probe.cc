@@ -561,6 +561,14 @@ void Perform(const std::string& line) {
     EmitResult("observe", name, AlloyObserveDataReadiness(contexts[name].request, new Readiness(name)));
   } else if (verb == "stop-observing") {
     EmitResult("stop-observing", name, AlloyObserveDataReadiness(contexts[name].request, nullptr));
+  } else if (verb == "adblock-mode") {
+    EmitResult("adblock-mode", name, AlloySetAdblockMode(
+        contexts[name].request, static_cast<alloy_adblock_mode_t>(command->GetInt("mode"))));
+  } else if (verb == "protection") {
+    auto protection = AlloyGetEffectiveProtection(contexts[name].request, text("url"), nullptr, nullptr);
+    auto fields = Event("protection", name);
+    fields->SetInt("adblock", protection ? protection->GetAdblockMode() : -1);
+    Emit(fields);
   } else if (verb == "delete") {
     contexts[name].profile->DeleteSiteRecord(text("url"), new Deleted(name));
   } else if (verb == "records") {

@@ -12,6 +12,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import itertools
 import json
 import os
 from pathlib import Path
@@ -296,6 +297,9 @@ class App:
 
     def quit(self):
         self.send('quit')
+        self.ends()
+
+    def ends(self):
         self.process.stdin.close()  # The app reads commands until its input ends.
         self.wait('shutdown', 'app')
         code = self.process.wait(WAIT)
@@ -1232,6 +1236,45 @@ def idle_without_folder(case, _app):
 idle_without_folder.starts_itself = True
 
 
+QUITS = {
+    'at-once': None,
+    'when-ready': lambda case, app: None,
+    'after-a-context': lambda case, app: case.context(app),
+    'with-a-page': lambda case, app: (case.context(app), case.view(app)),
+    'after-the-last-view': lambda case, app: (case.context(app), case.view(app), app.ask('close', 'view', 'closed')),
+}
+
+
+APPS = {
+    'a folder, the loop of Alloy': {},
+    'no folder, the loop of Alloy': dict(data='no-folder'),
+    'no folder, a loop of its own': dict(data='no-folder', extra={'PROBE_OWN_LOOP': '1'}),
+}
+
+
+def orderly_quits(case, _app):
+    """A browser that did next to nothing ends without a crash, whatever its app gives it."""
+    ended = {}
+    with session_bus(case, daemon=False) as (address, _):
+        for (how, act), (kind, options), bus in itertools.product(QUITS.items(), APPS.items(), (None, address)):
+            what = f'{how}, {kind}, {"a" if bus else "no"} session bus'
+            for _ in range(4):
+                extra = dict(options.get('extra', {}), **({} if act else {'PROBE_QUIT_AT_ONCE': '1'}))
+                app = case.start(bus=bus, data=options.get('data'), extra=extra)
+                if act:
+                    act(case, app)
+                try:
+                    app.quit() if act else app.ends()
+                    ended.setdefault(what, []).append(0)
+                except (Stopped, AssertionError) as error:
+                    ended.setdefault(what, []).append(str(error))
+    assert not any(any(ends) for ends in ended.values()), ended
+    return {what: len(ends) for what, ends in ended.items()}
+
+
+orderly_quits.starts_itself = True
+
+
 CASES = {
     **{f'kind-{kind}': kind_case(kind) for kind in KINDS},
     'slow-attachment': slow_case('held-attachment'),
@@ -1253,6 +1296,7 @@ CASES = {
        outlived_notification(from_worker, daemon) for from_worker in (False, True) for daemon in (False, True)},
     'app-clipboard': app_clipboard,
     'folder-upload': folder_upload,
+    'orderly-quits': orderly_quits,
     'slow-disk-lock': saved_at_the_end('lock'),
     'slow-disk-quit': saved_at_the_end('quit'),
     'certificate-database': certificate_database,

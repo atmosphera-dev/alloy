@@ -35,6 +35,8 @@ void SetProfileStandaloneLockHookForTesting(CefRefPtr<AlloyProfile> profile,
 // AlloyProfile::DeleteAllSiteRecords without a running CEF context.
 // How long nothing may be written before a store that does not close is given up.
 [[nodiscard]] base::AutoReset<base::TimeDelta> SetStoreSilenceForTesting(base::TimeDelta silence);
+// AlloyProfile::SetSystemLockReasons without a running CEF context.
+bool SetSystemLockReasonsForTesting(CefRefPtr<AlloyProfile> profile, int reasons);
 // The same as if the system had said that it goes to sleep.
 void SignalSleepForTesting();
 bool DeleteAllSiteRecordsForTesting(CefRefPtr<AlloyProfile> profile,

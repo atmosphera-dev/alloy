@@ -24,7 +24,8 @@ the browser. Abrupt process death relies on OS process teardown, not a callback.
 
 Triggers 3 to 5 lock by default. `SetSystemLockReasons(reasons)` chooses among
 them: it adds up `1 << reason`, and zero ignores what the system reports. An app
-whose user wants to go on after sleep leaves `ALLOY_LOCK_SLEEP` out. Idle time,
+whose user wants to go on after sleep leaves `ALLOY_LOCK_SLEEP` out. Sleep then
+begins no lock, but still shortens one that is already running. Idle time,
 `NotifyLockSignal`, `LockAsync` and closing the browser lock as before. The
 choice is runtime policy of the app and is not stored in the profile.
 

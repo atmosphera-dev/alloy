@@ -523,7 +523,13 @@ struct ProfileRuntime final : public CefContext::Observer,
     // Subscribe before starting initial-state reads.
     signal_subscription = source.events.Add(base::BindRepeating(
         [](std::weak_ptr<ProfileRuntime> weak, sr::ProfileLockReason reason) {
-          if (auto self = weak.lock()) self->automatic->SystemSignal(reason);
+          auto self = weak.lock();
+          if (!self) return;
+          // Whatever has begun this lock or quit, and also if the app does not want
+          // sleep to begin one: there is no time left for the stores.
+          if (reason == sr::ProfileLockReason::kSleep && self->ui_lock_in_flight && self->settings)
+            self->settings->Hurry();
+          self->automatic->SystemSignal(reason);
         }, weak));
     available_subscription = source.available.Add(base::BindRepeating(
         [](std::weak_ptr<ProfileRuntime> weak, int mask) {
@@ -975,7 +981,9 @@ class AlloyProfileImpl final : public AlloyProfile {
     Runtime()->automatic->Signal(static_cast<sr::ProfileLockReason>(reason)); return true;
   }
   bool SetSystemLockReasons(int reasons) override {
-    if (!CONTEXT_STATE_VALID() || !CEF_CURRENTLY_ON_UIT()) return false;
+    return CONTEXT_STATE_VALID() && CEF_CURRENTLY_ON_UIT() && ChooseSystemLockReasons(reasons);
+  }
+  bool ChooseSystemLockReasons(int reasons) {
     sr::ProfileAutoLock::SystemReasons chosen;
     for (auto reason : sr::ProfileAutoLock::SystemReasons::All()) {
       const int bit = 1 << static_cast<int>(reason);
@@ -1405,6 +1413,12 @@ bool alloy::DeleteAllSiteRecordsForTesting(CefRefPtr<AlloyProfile> profile,
                                            CefRefPtr<AlloyRecordDeletionCallback> callback) {
   CHECK(profile);
   return static_cast<AlloyProfileImpl*>(profile.get())->DeleteAllSites(std::move(callback));
+}
+
+bool alloy::SetSystemLockReasonsForTesting(CefRefPtr<AlloyProfile> profile, int reasons) {
+  CEF_REQUIRE_UIT();
+  CHECK(profile);
+  return static_cast<AlloyProfileImpl*>(profile.get())->ChooseSystemLockReasons(reasons);
 }
 
 base::AutoReset<base::TimeDelta> alloy::SetStoreSilenceForTesting(base::TimeDelta silence) {

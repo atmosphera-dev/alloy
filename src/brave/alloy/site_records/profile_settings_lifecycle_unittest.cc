@@ -720,29 +720,42 @@ TEST_F(SiteStoreLifecycleTest, LockKeepsTheKeysUntilEveryStoreHasSaved) {
   EXPECT_EQ(ALLOY_PROFILE_LOCKED, profile_->GetState());
 }
 
-TEST_F(SiteStoreLifecycleTest, SleepEndsALockThatWaitsForAStoreThatNeverCloses) {
-  shard_ = OpenStore(a_);
-  input_.reset();
+// With and without sleep among the reasons that the app wants to lock for.
+class SleepDuringLockTest : public SiteStoreLifecycleTest,
+                            public testing::WithParamInterface<bool> {
+ protected:
+  void SetUp() override {
+    SiteStoreLifecycleTest::SetUp();
+    if (!GetParam()) ASSERT_TRUE(alloy::SetSystemLockReasonsForTesting(profile_, 0));
+    shard_ = OpenStore(a_);
+    input_.reset();
+  }
+  void ExpectLockedWithoutTheStore() {
+    EXPECT_EQ(ALLOY_PROFILE_LOCKED, profile_->GetState());
+    EXPECT_FALSE(shard_->capability().active());
+    EXPECT_TRUE(shard_->files().KeysClearedForTesting());
+    EXPECT_EQ(FileStatus::kDenied, Write(*shard_, "late"));
+  }
+ private:
+  // Nothing but the sleep ends the wait for a store that never closes.
+  const base::AutoReset<base::TimeDelta> silence_ =
+      alloy::SetStoreSilenceForTesting(base::Hours(1));
+};
+INSTANTIATE_TEST_SUITE_P(All, SleepDuringLockTest, testing::Bool());
+
+TEST_P(SleepDuringLockTest, EndsTheWaitOfALock) {
   base::test::TestFuture<alloy_site_settings_result_t> locked;
   ASSERT_TRUE(profile_->LockAsync(new LockReply([&](alloy_site_settings_result_t result) {
     locked.SetValue(result);
   })));
   tasks_.RunUntilIdle();
   EXPECT_FALSE(locked.IsReady());
-  // Real time: this is the bound that keeps a lock inside the sleep delay. Without
-  // it the lock would go on for longer than Get() waits.
   alloy::SignalSleepForTesting();
   EXPECT_EQ(ALLOY_SETTINGS_IO, locked.Get());
-  EXPECT_EQ(ALLOY_PROFILE_LOCKED, profile_->GetState());
-  EXPECT_FALSE(shard_->capability().active());
-  EXPECT_EQ(FileStatus::kDenied, Write(*shard_, "late"));
+  ExpectLockedWithoutTheStore();
 }
 
-TEST_F(SiteStoreLifecycleTest, SleepEndsAQuitThatWaitsForAStoreThatNeverCloses) {
-  // Nothing but the sleep ends this quit.
-  const auto silence = alloy::SetStoreSilenceForTesting(base::Hours(1));
-  shard_ = OpenStore(a_);
-  input_.reset();
+TEST_P(SleepDuringLockTest, EndsTheWaitOfAQuit) {
   bool waits = false;
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(FROM_HERE,
       base::BindLambdaForTesting([&] {
@@ -752,9 +765,31 @@ TEST_F(SiteStoreLifecycleTest, SleepEndsAQuitThatWaitsForAStoreThatNeverCloses) 
       }), base::Milliseconds(200));
   alloy::LockProfilesForBrowserClose();
   EXPECT_TRUE(waits);
-  EXPECT_EQ(ALLOY_PROFILE_LOCKED, profile_->GetState());
-  EXPECT_TRUE(shard_->files().KeysClearedForTesting());
-  EXPECT_EQ(FileStatus::kDenied, Write(*shard_, "late"));
+  ExpectLockedWithoutTheStore();
+}
+
+// The sleep before must not shorten the lock after it.
+TEST_F(SiteStoreLifecycleTest, SleepThatTheAppDoesNotLockForChangesNothing) {
+  ASSERT_TRUE(alloy::SetSystemLockReasonsForTesting(profile_, 0));
+  shard_ = OpenStore(a_);
+  input_.reset();
+  alloy::SignalSleepForTesting();
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(ALLOY_PROFILE_UNLOCKED, profile_->GetState());
+  EXPECT_EQ(FileStatus::kOk, Write(*shard_, "goes on"));
+  base::test::TestFuture<alloy_site_settings_result_t> locked;
+  ASSERT_TRUE(profile_->LockAsync(new LockReply([&](alloy_site_settings_result_t result) {
+    locked.SetValue(result);
+  })));
+  // Longer than sleep would grant.
+  base::RunLoop later;
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(FROM_HERE,
+      later.QuitClosure(), base::Seconds(3));
+  later.Run();
+  EXPECT_FALSE(locked.IsReady());
+  EXPECT_EQ(FileStatus::kOk, Write(*shard_, "saved in its own time"));
+  shard_ = nullptr;
+  EXPECT_EQ(ALLOY_SETTINGS_OK, locked.Get());
 }
 
 TEST_F(SiteStoreLifecycleTest, DroppedProfileStaysUnlockedUntilItsStoresHaveSaved) {

@@ -657,22 +657,44 @@ TEST(RecordQuotaTest, EncryptedContextsHaveTheLimitsOfIncognitoMode) {
   EXPECT_EQ(encrypted.Get()->pool_size / 3, encrypted.Get()->per_storage_key_quota);
 }
 
-TEST_F(RecordBucketsTest, AnUnreadableListIsAnErrorAndStaysUnchanged) {
-  const auto key = Key("https://alpha.test");
+// Only this site: the table has the buckets of all others, and nobody gets a new one for
+// the damaged one.
+TEST_F(RecordBucketsTest, AnUnreadableListCostsItsSiteAndStaysUnchanged) {
+  const auto key = Key("https://alpha.test"), other = Key("https://beta.test");
   Make(BucketInitParams::ForDefaultBucket(key));
-  const auto capability = files_->Capability(Record(key).id, StorePurpose::kQuota);
-  std::shared_ptr<RecordFile> file;
-  ASSERT_EQ(FileStatus::kOk, files_->OpenFile(capability, StorePurpose::kQuota, "buckets",
-                                              RecordOpen::kOpen, &file));
+  const auto kept = Make(BucketInitParams(other, "kept"));
+  const auto open = [&] {
+    const auto capability = files_->Capability(Record(key).id, StorePurpose::kQuota);
+    std::shared_ptr<RecordFile> file;
+    EXPECT_EQ(FileStatus::kOk, files_->OpenFile(capability, StorePurpose::kQuota, "buckets",
+                                                RecordOpen::kOpen, &file));
+    return file;
+  };
   const std::string garbage = "not a bucket list";
+  auto file = open();
   ASSERT_EQ(FileStatus::kOk, file->SetLength(0));
   ASSERT_EQ(FileStatus::kOk, file->Write(0, base::as_byte_span(garbage)));
   ASSERT_EQ(FileStatus::kOk, file->Sync());
-  auto reopened = Table(files_);
-  EXPECT_FALSE(reopened->GetAllBuckets().has_value());
-  EXPECT_FALSE(reopened->UpdateOrCreateBucket(BucketInitParams(key, "new"), 0).has_value());
-  EXPECT_FALSE(errors_.empty());
-  for (const auto status : errors_) EXPECT_EQ(FileStatus::kIntegrity, status);
+  file.reset();
+  Restart();
+  const auto all = All();
+  ASSERT_EQ(1u, all.size());
+  EXPECT_EQ(kept.id, all.front().id);
+  EXPECT_TRUE(Record(key).damaged);
+  EXPECT_FALSE(Record(other).damaged);
+  EXPECT_FALSE(table_->UpdateOrCreateBucket(BucketInitParams(key, "new"), 0).has_value());
+  EXPECT_TRUE(table_->UpdateOrCreateBucket(BucketInitParams(other, "new"), 0).has_value());
+  EXPECT_TRUE(errors_.empty());
+  // Also a table that is made while the site is damaged already.
+  auto second = Table(files_);
+  auto found = second->GetAllBuckets();
+  ASSERT_TRUE(found.has_value());
+  EXPECT_EQ(2u, found->size());
+  second.reset();
+  table_.reset();
+  ASSERT_EQ(FileStatus::kOk, files_->Lock());
+  ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(Path(), ProfileKey(), &files_));
+  file = open();
   RecordFileInfo info;
   ASSERT_EQ(FileStatus::kOk, file->GetInfo(&info));
   EXPECT_EQ(garbage.size(), info.length);

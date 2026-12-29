@@ -54,7 +54,7 @@ uint64_t AlloyRecordAccess::ReadUsage(const blink::StorageKey& key, storage::Buc
     status = List(stores->files(), stores->files().Capability(record.id, kPurpose),
                   Directory(bucket), &entries);
   }
-  stores->ReportError(status);
+  stores->ReportError(status, record.id);
   uint64_t size = 0;
   for (const auto& entry : entries) size += entry.info.length;
   return size;
@@ -71,7 +71,7 @@ bool AlloyRecordAccess::Delete(const blink::StorageKey& key, storage::BucketId b
                                     Directory(bucket), true);
   }
   if (status == sr::FileStatus::kNotFound) return true;
-  stores->ReportError(status);
+  stores->ReportError(status, record.id);
   return status == sr::FileStatus::kOk;
 }
 

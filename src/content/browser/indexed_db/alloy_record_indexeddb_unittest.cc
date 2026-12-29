@@ -15,6 +15,7 @@
 #include "base/strings/cstring_view.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/bind_post_task.h"
 #include "base/task/thread_pool.h"
 #include "base/test/bind.h"
 #include "base/test/test_future.h"
@@ -113,6 +114,9 @@ class AlloyRecordIndexedDbTest : public IndexedDBTestBase {
     stores_ = base::MakeRefCounted<sr::RecordStores>(files_, base::BindRepeating(
         [](std::vector<sr::FileStatus>* errors, sr::FileStatus status) { errors->push_back(status); },
         &errors_));
+    files_->SetDamageObserver([post = base::BindPostTaskToCurrentDefault(base::BindRepeating(
+        [](std::vector<std::string>* damaged, const std::string& domain) { damaged->push_back(domain); },
+        &damaged_))](const std::string& domain) { post.Run(domain); });
     mojo::PendingRemote<storage::mojom::BlobStorageContext> blobs;
     blob_storage_context_.Clone(blobs.InitWithNewPipeAndPassReceiver());
     mojo::PendingRemote<storage::mojom::FileSystemAccessContext> handles;
@@ -191,12 +195,15 @@ class AlloyRecordIndexedDbTest : public IndexedDBTestBase {
   BackingStore* Store(const storage::BucketInfo& bucket) {
     auto* context = Bind(bucket, factory_remote_);
     if (!context) return nullptr;
-    if (!context->backing_store()) {
-      const auto status = std::get<0>(context->InitBackingStore(/*create_if_missing=*/true));
+    bucket_ = context;
+    return Opened(*context);
+  }
+  static BackingStore* Opened(BucketContext& context) {
+    if (!context.backing_store()) {
+      const auto status = std::get<0>(context.InitBackingStore(/*create_if_missing=*/true));
       EXPECT_TRUE(status.ok());
     }
-    bucket_ = context;
-    return context->backing_store();
+    return context.backing_store();
   }
   // What indexedDB.databases() and deleteDatabase() do in a bucket that is not open.
   static std::pair<Status, DatabaseError> OpenExisting(BucketContext& context) {
@@ -321,6 +328,7 @@ class AlloyRecordIndexedDbTest : public IndexedDBTestBase {
   base::ScopedTempDir profiles_;
   int copies_ = 0;
   std::vector<sr::FileStatus> errors_;
+  std::vector<std::string> damaged_;
   std::shared_ptr<sr::RecordFileSystem> files_;
   scoped_refptr<sr::RecordStores> stores_;
   raw_ptr<BucketContext, DanglingUntriaged> bucket_ = nullptr;
@@ -649,8 +657,14 @@ TEST_F(AlloyRecordIndexedDbTest, UnreadableDatabaseIsAnErrorAndStaysUnchanged) {
   ASSERT_EQ(sr::FileStatus::kOk, file->GetInfo(&before));
   EXPECT_FALSE(Open(Store(bucket), u"db"));
   EXPECT_FALSE(Store(bucket)->GetDatabaseNamesAndVersions().has_value());
-  ASSERT_FALSE(errors_.empty());
-  EXPECT_EQ(sr::FileStatus::kIntegrity, errors_.front());
+  task_environment_.RunUntilIdle();
+  EXPECT_EQ(std::vector<std::string>{"alpha.test"}, damaged_);
+  EXPECT_TRUE(errors_.empty());
+  file.reset();
+  bucket_ = nullptr;
+  Restart();
+  ASSERT_EQ(sr::FileStatus::kOk, files_->OpenFile(Record("https://alpha.test"), kPurpose, name,
+                                                  sr::RecordOpen::kOpen, &file));
   ASSERT_EQ(sr::FileStatus::kOk, file->GetInfo(&after));
   EXPECT_EQ(before.length, after.length);
   EXPECT_EQ(before.identity, after.identity);
@@ -680,10 +694,20 @@ TEST_F(AlloyRecordIndexedDbTest, DamageIsAnErrorAlsoAfterAFullDisk) {
                                                   sr::RecordOpen::kOpen, &file));
   ASSERT_EQ(sr::FileStatus::kOk, file->Write(0, std::vector<uint8_t>(8192, 0x5a)));
   file.reset();
+  // Another site, which goes on.
+  const auto other = Bucket("https://beta.test");
+  mojo::Remote<blink::mojom::IDBFactory> page;
+  auto* beside = Bind(other, page);
+  ASSERT_TRUE(beside);
+  auto* second = Opened(*beside);
   EXPECT_FALSE(Open(store, u"damaged"));
-  ASSERT_FALSE(errors_.empty());
-  EXPECT_EQ(sr::FileStatus::kIntegrity, errors_.front());
-  EXPECT_EQ("value", Read(*open));
+  task_environment_.RunUntilIdle();
+  EXPECT_EQ(std::vector<std::string>{"alpha.test"}, damaged_);
+  EXPECT_TRUE(errors_.empty());
+  // One damaged database closes its site, with the databases that are whole.
+  EXPECT_EQ("error", Read(*open));
+  EXPECT_TRUE(Create(second, u"other", "value", ""));
+  EXPECT_TRUE(files_->unlocked());
 }
 
 TEST_F(AlloyRecordIndexedDbTest, DamagedCiphertextIsAnErrorAndStaysUnchanged) {
@@ -708,6 +732,7 @@ TEST_F(AlloyRecordIndexedDbTest, DamagedCiphertextIsAnErrorAndStaysUnchanged) {
     damaged[damaged.size() / 2] ^= 1;
     ASSERT_TRUE(base::WriteFile(path, damaged));
     errors_.clear();
+    damaged_.clear();
     const auto opened = sr::RecordFileSystem::Open(Path(), ProfileKey(), &files_);
     if (opened == sr::FileStatus::kOk) {
       StartContext();
@@ -715,8 +740,9 @@ TEST_F(AlloyRecordIndexedDbTest, DamagedCiphertextIsAnErrorAndStaysUnchanged) {
       auto database = store ? Open(store, u"db") : nullptr;
       // Either this object does not belong to the database, or there is an error.
       if (!database || Read(*database) != "value|" + std::string(40000, 'b')) {
-        EXPECT_FALSE(errors_.empty()) << path;
-        if (!errors_.empty()) EXPECT_EQ(sr::FileStatus::kIntegrity, errors_.front()) << path;
+        task_environment_.RunUntilIdle();
+        EXPECT_EQ(std::vector<std::string>{"alpha.test"}, damaged_) << path;
+        EXPECT_TRUE(errors_.empty()) << path;
         ++reported;
       }
       database.reset();
@@ -759,8 +785,9 @@ TEST_F(AlloyRecordIndexedDbTest, BlobInASeparateFileIsAnErrorAndNoFileIsAskedFor
   }
   shard.reset();
   EXPECT_EQ("error", Read(*Open(Store(bucket), u"db")));
-  ASSERT_FALSE(errors_.empty());
-  EXPECT_EQ(sr::FileStatus::kIntegrity, errors_.front());
+  task_environment_.RunUntilIdle();
+  EXPECT_EQ(std::vector<std::string>{"alpha.test"}, damaged_);
+  EXPECT_TRUE(errors_.empty());
 }
 
 TEST_F(AlloyRecordIndexedDbTest, DatabaseThatCannotBeRemovedKeepsItsLog) {

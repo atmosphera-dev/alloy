@@ -3,6 +3,7 @@
 #ifndef CONTENT_BROWSER_DOM_STORAGE_ALLOY_RECORD_LOCAL_STORAGE_H_
 #define CONTENT_BROWSER_DOM_STORAGE_ALLOY_RECORD_LOCAL_STORAGE_H_
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -68,8 +69,8 @@ class CONTENT_EXPORT AlloyRecordLocalStorage
   void Bind(const blink::StorageKey& key,
             mojo::PendingReceiver<blink::mojom::StorageArea> receiver);
   // The next two never create a database. `done` always runs. A record that is
-  // deleted has no usage and counts as deleted. A locked one gives no usage, and its
-  // values are still there.
+  // deleted has no usage and counts as deleted. A locked or damaged one gives no usage,
+  // and its values are still there.
   void GetUsage(UsageCallback done);
   void Delete(const blink::StorageKey& key, DeletedCallback done);
   // The context or the record is gone. What pages have sent until their pipes
@@ -97,10 +98,18 @@ class CONTENT_EXPORT AlloyRecordLocalStorage
   // kOk when there is a database to open.
   alloy::site_records::FileStatus FindDatabase();
   // Runs `action` now or once the database is open. While the profile closes, it
-  // opens only for a page that was there before, named by its live `source`.
-  void Use(Action action, const alloy::site_records::RecordSource* source = nullptr);
-  // An operation that keeps the database open until the returned closure is gone.
-  base::ScopedClosureRunner StartOperation();
+  // opens only for a page that was there before, named by its live `source`. After
+  // damage a page waits for its end, because an answer would look like empty storage.
+  void UseForPage(Action action, const alloy::site_records::RecordSource* source);
+  void Use(Action action, bool of_page, const alloy::site_records::RecordSource* source);
+  // Runs `action` on the open database for something that is no page. The database
+  // stays open until the returned closure is gone. After damage, or when it is met
+  // meanwhile, `failed` runs instead of what `action` was to do.
+  using Operation = base::OnceCallback<void(base::ScopedClosureRunner, storage::LocalStorageImpl*,
+                                            alloy::site_records::FileStatus)>;
+  void Operate(Operation operation, base::OnceClosure failed);
+  // The database cannot be read. The site is closed, or the profile.
+  void Fail();
   void OnOpened(alloy::site_records::FileStatus status,
                 scoped_refptr<alloy::site_records::RecordShard> shard);
   void OnFailed(alloy::site_records::FileStatus status);
@@ -117,8 +126,14 @@ class CONTENT_EXPORT AlloyRecordLocalStorage
   const url::Origin origin_;
   State state_ = State::kClosed;
   bool ended_ = false;
-  size_t operations_ = 0;
-  std::vector<Action> waiting_;
+  // What to run for each unfinished operation when the database fails.
+  std::map<uint64_t, base::OnceClosure> operations_;
+  uint64_t next_operation_ = 0;
+  struct Waiting {
+    Action action;
+    bool of_page;
+  };
+  std::vector<Waiting> waiting_;
   // Set while the database is open. The database holds its own reference.
   scoped_refptr<alloy::site_records::RecordShard> shard_;
   std::unique_ptr<storage::LocalStorageImpl> storage_;

@@ -138,6 +138,10 @@ class RecordLocalStorageTest : public testing::Test {
   void NewStores() {
     stores_ = base::MakeRefCounted<RecordStores>(files_, base::BindPostTaskToCurrentDefault(
         base::BindLambdaForTesting([this](FileStatus status) { errors_.push_back(status); })));
+    files_->SetDamageObserver([post = base::BindPostTaskToCurrentDefault(base::BindLambdaForTesting(
+        [this](const std::string& domain) { damaged_.push_back(domain); }))](const std::string& domain) {
+      post.Run(domain);
+    });
   }
   // The service that a context keeps for one site.
   AlloyRecordLocalStorage& Storage(std::string_view url) {
@@ -217,6 +221,7 @@ class RecordLocalStorageTest : public testing::Test {
   std::vector<std::unique_ptr<Owner>> storages_;
   std::vector<std::unique_ptr<Page>> pages_;
   std::vector<FileStatus> errors_;
+  std::vector<std::string> damaged_;
   static constexpr char kA[] = "https://alpha.test/", kB[] = "https://beta.test/";
 };
 
@@ -385,14 +390,73 @@ TEST_F(RecordLocalStorageTest, ADamagedDatabaseIsNeitherAnsweredNorReplaced) {
   base::test::TestFuture<Values> values;
   page->Load(values.GetCallback());
   page->Send("k", "v");
-  ASSERT_TRUE(base::test::RunUntil([&] { return !errors_.empty(); }));
+  ASSERT_TRUE(base::test::RunUntil([&] { return !damaged_.empty(); }));
   tasks_.RunUntilIdle();
-  EXPECT_EQ(std::vector{FileStatus::kIntegrity}, errors_);
+  EXPECT_EQ(std::vector<std::string>{"alpha.test"}, damaged_);
+  EXPECT_TRUE(errors_.empty());
   EXPECT_FALSE(values.IsReady());
   EXPECT_TRUE(page->connected());
-  // The profile closes now. It does not wait for this page.
-  storages_.clear();
+  // Another site goes on.
+  auto other = Open(Storage(kB), kB);
+  EXPECT_TRUE(other->Set("k", "v"));
+  EXPECT_EQ((Values{{"k", "v"}}), other->Read());
+  // The site or the profile closes now. It does not wait for this page.
+  other.reset();
+  Relock();
   EXPECT_EQ(garbage, Contents(kA));
+}
+
+// The database answers that it could not do it, and reports why. Whoever asked hears of
+// it once.
+TEST_F(RecordLocalStorageTest, AnOperationThatMeetsDamageIsAnsweredOnce) {
+  for (const bool remove : {true, false}) {
+    const std::string url = remove ? kA : kB;
+    auto& storage = Storage(url);
+    auto page = Open(storage, url);
+    EXPECT_TRUE(page->Set("k", "v"));
+    RecordInfo record;
+    ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(GURL(url), Site(url), false, &record));
+    files_->ReportDamage(record.id);
+    if (remove) {
+      EXPECT_FALSE(Delete(storage, url));
+    } else {
+      base::test::TestFuture<AlloyRecordLocalStorage::Usage> usage;
+      storage.GetUsage(usage.GetCallback());
+      EXPECT_TRUE(usage.Wait());
+    }
+    tasks_.RunUntilIdle();
+    EXPECT_EQ(record.domain, damaged_.back());
+  }
+  EXPECT_TRUE(errors_.empty());
+}
+
+// Clearing data is no page that somebody ends. It hears that the values are still there.
+TEST_F(RecordLocalStorageTest, NoOperationWaitsForADamagedDatabase) {
+  EXPECT_TRUE(Open(Storage(kB), kB)->Set("k", "v"));
+  {
+    // A database that had been open would have a log, and be read from that.
+    auto shard = Shard(kA);
+    std::shared_ptr<RecordFile> file;
+    ASSERT_EQ(FileStatus::kOk, shard->files().OpenFile(shard->capability(), kPurpose,
+        AlloyRecordLocalStorage::kFileName, RecordOpen::kOpenOrCreate, &file));
+    ASSERT_EQ(FileStatus::kOk, file->Write(0, base::as_byte_span(std::string(8192, 'x'))));
+    ASSERT_EQ(FileStatus::kOk, file->Sync());
+  }
+  auto& storage = Storage(kA);
+  auto page = Open(storage, kA);
+  base::test::TestFuture<Values> values;
+  page->Load(values.GetCallback());
+  // The first meets the damage, the second finds it.
+  for (int i = 0; i < 2; ++i) {
+    base::test::TestFuture<AlloyRecordLocalStorage::Usage> usage;
+    storage.GetUsage(usage.GetCallback());
+    EXPECT_FALSE(usage.Take());
+    EXPECT_FALSE(Delete(storage, kA));
+  }
+  EXPECT_FALSE(values.IsReady());
+  EXPECT_TRUE(Delete(Storage(kB), kB));
+  EXPECT_EQ(std::vector<std::string>{"alpha.test"}, damaged_);
+  EXPECT_TRUE(errors_.empty());
 }
 
 TEST_F(RecordLocalStorageTest, AMapThatCannotBeReadIsNotAnswered) {
@@ -409,10 +473,10 @@ TEST_F(RecordLocalStorageTest, AMapThatCannotBeReadIsNotAnswered) {
   base::test::TestFuture<Values> values;
   page->Load(values.GetCallback());
   page->Send("k", "other");
-  ASSERT_TRUE(base::test::RunUntil([&] { return !errors_.empty(); }));
+  ASSERT_TRUE(base::test::RunUntil([&] { return !damaged_.empty(); }));
   tasks_.RunUntilIdle();
   EXPECT_FALSE(values.IsReady());
-  storages_.clear();
+  Relock();
   EXPECT_EQ(before, Contents(kA));
 }
 
@@ -797,6 +861,22 @@ TEST_F(RecordLocalStorageRoutingTest, NothingCountsAsClearedOnFilesThatDamageHas
   base::test::TestFuture<bool> key;
   content::DeleteAlloyRecordLocalStorage(partition, Key("https://alpha.test/"), key.GetCallback());
   EXPECT_FALSE(key.Get());
+}
+
+TEST_F(RecordLocalStorageRoutingTest, ClearingEverythingIsNotCompleteBesideADamagedSite) {
+  EXPECT_TRUE(Open("https://alpha.test/")->Set("k", "v"));
+  EXPECT_TRUE(Open("https://beta.test/")->Set("k", "v"));
+  task_environment()->RunUntilIdle();
+  RecordInfo record;
+  const GURL alpha("https://alpha.test/");
+  ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(alpha, url::Origin::Create(alpha), false, &record));
+  files_->ReportDamage(record.id);
+  base::test::TestFuture<bool> all;
+  content::ClearAlloyRecordLocalStorage(Default(*encrypted_), nullptr, {}, nullptr, base::Time(),
+                                        base::Time::Max(), all.GetCallback());
+  EXPECT_FALSE(all.Get());
+  EXPECT_EQ(Values(), Open("https://beta.test/")->Read());
+  EXPECT_TRUE(files_->unlocked());
 }
 
 TEST_F(RecordLocalStorageRoutingTest, ASessionOnlySiteLosesItsStoredValuesAndStoresNoMore) {

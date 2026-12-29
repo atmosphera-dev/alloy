@@ -132,13 +132,14 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
   // network::mojom::AlloyCookieStore:
   void Load(LoadCallback reply) override {
     load_all_ = std::move(reply);
-    std::vector<std::string> domains;
-    if (stores_->DomainsWithFile(StorePurpose::kCookies, kCookieFile, &domains) != FileStatus::kOk) {
+    std::vector<std::string> domains, damaged;
+    if (stores_->DomainsWithFile(StorePurpose::kCookies, kCookieFile, &domains, &damaged) != FileStatus::kOk) {
       // Locked or damaged: there is no answer.
       unanswered_ = true;
       return;
     }
     to_load_.assign(domains.begin(), domains.end());
+    damaged_.insert(damaged.begin(), damaged.end());
     // Behind messages that have arrived: the page that caused this load asks for
     // its own site right after it.
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
@@ -157,7 +158,8 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
     }
     auto& site = sites_[domain];
     site.replies.push_back(std::move(reply));
-    Read(domain, site);
+    if (damaged_.contains(domain)) AnswerDamaged(domain);
+    else Read(domain, site);
   }
   void Add(const net::CanonicalCookie& cookie) override { Change(Operation::kAdd, cookie); }
   void UpdateAccessTime(const net::CanonicalCookie& cookie) override {
@@ -166,6 +168,17 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
   void Delete(const net::CanonicalCookie& cookie) override { Change(Operation::kDelete, cookie); }
   void Flush(FlushCallback reply) override {
     FlushThen(base::BindOnce(&Jar::AnswerFlush, base::Unretained(this), std::move(reply)));
+  }
+
+  void LeaveOut(const std::string& domain) {
+    refused_.insert(domain);
+    SetAside(domain);
+    OpenEnded(domain);
+    LoadNext();
+  }
+  void Readmit(const std::string& domain) {
+    refused_.erase(domain);
+    damaged_.erase(domain);
   }
 
  private:
@@ -208,7 +221,8 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
 
   void Change(Operation operation, const net::CanonicalCookie& cookie) {
     const auto domain = RecordDomainForCookie(cookie);
-    if (domain.empty()) return;
+    // What a damaged site had stored stays as it is.
+    if (domain.empty() || damaged_.contains(domain)) return;
     auto& site = sites_[domain];
     if (site.store) {
       Apply(site, operation, cookie);
@@ -315,11 +329,37 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
       site->changes.clear();
       Answer(domain, *site, {});
       Forget(domain);
+    } else if (stores_->IsDamageOfSite(status)) {
+      SetAside(domain);
     } else {
       LeaveUnanswered(domain);
     }
     OpenEnded(domain);
     LoadNext();
+  }
+
+  // Closes the database of a damaged site. Whoever asked for its cookies goes on waiting
+  // until its requests are refused, and nobody else waits for them.
+  void SetAside(const std::string& domain) {
+    damaged_.insert(domain);
+    if (loading_all_ == domain) loading_all_.clear();
+    if (const auto found = sites_.find(domain); found != sites_.end()) {
+      // A new one, so that nothing that the old database still reports is for it.
+      auto replies = std::move(found->second.replies);
+      sites_.erase(found);
+      if (!replies.empty()) sites_[domain].replies = std::move(replies);
+    }
+    AnswerDamaged(domain);
+  }
+  void AnswerDamaged(const std::string& domain) {
+    if (!refused_.contains(domain)) return;
+    answered_.insert(domain);
+    loaded_.erase(domain);
+    const auto found = sites_.find(domain);
+    if (found == sites_.end()) return;
+    auto replies = std::move(found->second.replies);
+    Forget(domain);
+    for (auto& reply : replies) std::move(reply).Run({});
   }
 
   void Use(const std::string& domain, Site& site, scoped_refptr<RecordShard> shard) {
@@ -385,14 +425,16 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
     while (!to_load_.empty()) {
       auto domain = std::move(to_load_.front());
       to_load_.pop_front();
-      if (answered_.contains(domain)) continue;
+      if (answered_.contains(domain) || damaged_.contains(domain)) continue;
       auto& site = sites_[domain];
       if (!site.replies.empty()) continue;
       loading_all_ = domain;
       Read(domain, site);
       return;
     }
-    // The jar takes this answer as complete, so no site may still be on its way.
+    // The jar takes this answer as complete, so no site may still be on its way, and a
+    // damaged one has to be refused by then.
+    if (!std::ranges::includes(refused_, damaged_)) return;
     if (std::ranges::any_of(sites_, [](const auto& entry) { return !entry.second.replies.empty(); }))
       return;
     Cookies all;
@@ -416,7 +458,10 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
   void OnFailed(const std::string& domain, uint64_t id, FileStatus status) {
     if (auto* site = Find(domain, id)) {
       const bool only_changes = site->replies.empty() && loading_all_ != domain;
-      if (IsAdmissionRefusal(status)) Reopen(domain, *site);
+      if (stores_->IsDamageOfSite(status)) {
+        SetAside(domain);
+        LoadNext();
+      } else if (IsAdmissionRefusal(status)) Reopen(domain, *site);
       else if (status == FileStatus::kNoSpace && (only_changes || !HasDatabase(domain)))
         CloseUntilRoom(domain, *site);
       else LeaveUnanswered(domain);
@@ -588,6 +633,10 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
   std::deque<std::pair<std::unique_ptr<RecordSource>,
                        mojo::PendingReceiver<network::mojom::AlloyCookieStore>>> next_pipes_;
 
+  // Sites whose record is closed for damage, and those of them to which every request is
+  // refused. Until then a site has no answer.
+  std::set<std::string> damaged_, refused_;
+
   // Of the current pipe.
   std::unique_ptr<RecordSource> source_;
   LoadCallback load_all_;
@@ -625,6 +674,13 @@ mojo::PendingRemote<network::mojom::AlloyCookieStore> RecordCookieStore::Bind() 
   if (source)
     jar_.AsyncCall(&Jar::Serve).WithArgs(std::move(source), remote.InitWithNewPipeAndPassReceiver());
   return remote;
+}
+
+void RecordCookieStore::LeaveOut(const std::string& domain) {
+  jar_.AsyncCall(&Jar::LeaveOut).WithArgs(domain);
+}
+void RecordCookieStore::Readmit(const std::string& domain) {
+  jar_.AsyncCall(&Jar::Readmit).WithArgs(domain);
 }
 
 void SetRecordCookieStore(NativeProfileConfiguration& configuration,

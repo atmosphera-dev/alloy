@@ -64,7 +64,7 @@ sql::DatabaseOptions RecordShard::Options(sql::DatabaseOptions options) const {
   return vfs_->Options(std::move(options));
 }
 void RecordShard::ReportError(FileStatus status) const {
-  owner_->ReportError(status);
+  owner_->ReportError(status, capability_.record());
 }
 
 RecordSource::RecordSource(scoped_refptr<RecordStores> owner, StorePurpose purpose)
@@ -77,7 +77,14 @@ RecordStores::RecordStores(std::shared_ptr<RecordFileSystem> files, ErrorCallbac
   CHECK(on_error_);
 }
 RecordStores::~RecordStores() = default;
-void RecordStores::ReportError(FileStatus status) const {
+bool RecordStores::IsDamageOfSite(FileStatus status) const {
+  return status == FileStatus::kIntegrity && files_->failure() == FileStatus::kOk;
+}
+void RecordStores::ReportError(FileStatus status, base::UnguessableToken record) const {
+  if (IsDamageOfSite(status) && !record.is_empty()) {
+    files_->ReportDamage(record);
+    return;
+  }
   // A write that a full disk refused changed nothing, and the site hears of it.
   if (status != FileStatus::kOk && status != FileStatus::kNoSpace && !IsAdmissionRefusal(status))
     on_error_.Run(status);
@@ -420,7 +427,8 @@ FileStatus RecordStores::HasFile(const GURL& url, const url::Origin& origin, Sto
 }
 
 FileStatus RecordStores::DomainsWithFile(StorePurpose purpose, std::string_view name,
-                                         std::vector<std::string>* domains) {
+                                         std::vector<std::string>* domains,
+                                         std::vector<std::string>* damaged) {
   std::vector<RecordInfo> records;
   auto status = files_->ListRecords(&records);
   if (status != FileStatus::kOk) return status;
@@ -428,6 +436,7 @@ FileStatus RecordStores::DomainsWithFile(StorePurpose purpose, std::string_view 
     RecordFileInfo info;
     status = files_->Stat(files_->Capability(record.id, purpose), purpose, name, &info);
     if (status == FileStatus::kOk) domains->push_back(std::move(record.domain));
+    else if (IsDamageOfSite(status)) damaged->push_back(std::move(record.domain));
     // A record that is being deleted has nothing to offer. A lock is an answer
     // about all of them, so it is not taken for absence.
     else if (status != FileStatus::kNotFound && (status != FileStatus::kDenied || !files_->unlocked()) &&
@@ -439,7 +448,7 @@ FileStatus RecordStores::DomainsWithFile(StorePurpose purpose, std::string_view 
 FileStatus RecordStores::Publish() { return Report(files_->Sync()); }
 
 FileStatus RecordStores::Report(FileStatus status) const {
-  if (status != FileStatus::kOk && status != FileStatus::kNotFound &&
+  if (status != FileStatus::kOk && status != FileStatus::kNotFound && !IsDamageOfSite(status) &&
       status != FileStatus::kNoSpace && !IsAdmissionRefusal(status)) on_error_.Run(status);
   return status;
 }

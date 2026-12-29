@@ -84,8 +84,8 @@ class CONTENT_EXPORT AlloyRecordDatabases final
 
   sql::DatabaseOptions Options(sql::DatabaseOptions options) const;
   // Call after an error of SQLite, with its extended code. Faults of the record and
-  // damaged content close the profile. Refusals after a lock or a deletion and a
-  // full disk do not.
+  // damaged content close the record, and an I/O fault the profile. Refusals after a
+  // lock or a deletion and a full disk do neither.
   void ReportError(int sqlite_error) const;
   // For content that SQLite could read and that makes no sense.
   void ReportDamage() const;

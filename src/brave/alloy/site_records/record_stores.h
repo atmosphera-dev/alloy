@@ -48,8 +48,8 @@ class RecordShard final : public base::RefCountedThreadSafe<RecordShard> {
   sql::DatabaseOptions Options(sql::DatabaseOptions options = {}) const;
   // Leaves each write-ahead log as it is from now on, for a quick close.
   void StopCheckpoints() const { vfs_->StopCheckpoints(); }
-  // Damage and I/O faults close the profile. Expected refusals after a lock or a
-  // deletion are ignored, and so is a full disk.
+  // Damage closes the record of this site, and I/O faults the profile. Expected
+  // refusals after a lock or a deletion are ignored, and so is a full disk.
   void ReportError(FileStatus status) const;
   // Why a call of SQLite failed. It tells a full disk, a lock and a deletion from
   // damage. Every store asks here, with the code of the call that failed.
@@ -121,9 +121,10 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   // creating a record. kNotFound also means that there is no record.
   FileStatus HasFile(const GURL& url, const url::Origin& origin, StorePurpose purpose,
                      std::string_view name);
-  // Blocking. The domains of all records that have this file.
+  // Blocking. The domains of all records that have this file, and of those that cannot
+  // tell because they are damaged.
   FileStatus DomainsWithFile(StorePurpose purpose, std::string_view name,
-                             std::vector<std::string>* domains);
+                             std::vector<std::string>* domains, std::vector<std::string>* damaged);
   // Blocking. Makes every finished write of every store durable in one step. A
   // store that uses it needs no sync of its own: what is published is always the
   // content of all files at one moment. After any other answer than kOk nothing may
@@ -158,9 +159,12 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   // For a store that keeps no database open, such as the bucket lists: it makes
   // each change at once and holds no lease. Refusals come from the record itself.
   RecordFileSystem& files() const { return *files_; }
-  // Damage and I/O faults close the profile, as with RecordShard::ReportError.
-  // Refusals and a full disk do not.
-  void ReportError(FileStatus status) const;
+  // As RecordShard::ReportError, for a fault that was met in |record|. Empty if that is
+  // none of a single site.
+  void ReportError(FileStatus status, base::UnguessableToken record) const;
+  // Whether this answer of a call for one site says that its record is damaged, and not
+  // that the profile has been closed.
+  bool IsDamageOfSite(FileStatus status) const;
 
   bool HasOpenStoresForTesting() const;
 
@@ -202,8 +206,8 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   // refusals.
   std::vector<base::OnceClosure> Refuse(const std::string& domain, FileStatus status)
       EXCLUSIVE_LOCKS_REQUIRED(lock_);
-  // Closes the profile when `status` is damage or an I/O fault. Absence, refusals
-  // and a full disk are answers.
+  // For an answer of the files themselves. Closes the profile after an I/O fault.
+  // Absence, refusals and a full disk are answers, and a damaged site is closed already.
   FileStatus Report(FileStatus status) const;
   bool InUse(const std::string& domain) const EXCLUSIVE_LOCKS_REQUIRED(lock_);
   bool Retiring(const std::string& domain) const EXCLUSIVE_LOCKS_REQUIRED(lock_);

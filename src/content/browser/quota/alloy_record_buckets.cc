@@ -115,6 +115,12 @@ class RecordBuckets final : public storage::AlloyBucketRecords {
       status = LoadSite(record, &all);
       // The site was deleted since the list was made.
       if (sr::IsAdmissionRefusal(status) && files().unlocked()) status = sr::FileStatus::kOk;
+      // Nobody asks for the buckets of a damaged one: its pages end, and it gets no new
+      // ones before it is deleted.
+      if (stores_->IsDamageOfSite(status)) {
+        stores_->ReportError(status, record.id);
+        status = sr::FileStatus::kOk;
+      }
     }
     if (!Succeeded(status)) return false;
     *out = std::move(all);
@@ -199,9 +205,9 @@ class RecordBuckets final : public storage::AlloyBucketRecords {
     return sr::RecordDomainForPrincipal(key.origin().GetURL(), key.origin());
   }
 
-  // Damage and I/O faults close the profile. Absence and refusals are answers.
+  // For work on the files of all sites. A fault there is one of the profile.
   bool Succeeded(sr::FileStatus status) const {
-    stores_->ReportError(status);
+    stores_->ReportError(status, {});
     return status == sr::FileStatus::kOk;
   }
 
@@ -314,7 +320,7 @@ class RecordBuckets final : public storage::AlloyBucketRecords {
         status = unpublished ? WriteInPlace(capability, rows, unpublished) : Write(capability, rows);
       if (status == sr::FileStatus::kOk && removed) Lists().removed.insert(removed);
     }
-    if (status != sr::FileStatus::kNotFound) stores_->ReportError(status);
+    if (status != sr::FileStatus::kNotFound) stores_->ReportError(status, record.id);
     return status;
   }
 

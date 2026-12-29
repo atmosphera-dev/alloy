@@ -503,8 +503,19 @@ TEST_F(RecordStoresTest, FilesAreFoundWithoutOpeningAStore) {
   EXPECT_EQ(FileStatus::kNotFound, has(GURL("https://gamma.test/")));
   EXPECT_FALSE(HasRecord(GURL("https://gamma.test/")));
   std::vector<std::string> domains;
-  EXPECT_EQ(FileStatus::kOk, stores_->DomainsWithFile(StorePurpose::kCookies, "store", &domains));
+  std::vector<std::string> damaged;
+  EXPECT_EQ(FileStatus::kOk, stores_->DomainsWithFile(StorePurpose::kCookies, "store", &domains, &damaged));
   EXPECT_EQ(std::vector<std::string>{"alpha.test"}, domains);
+  EXPECT_TRUE(damaged.empty());
+  // A damaged site is neither one with the file nor one without.
+  lease->ReportError(FileStatus::kIntegrity);
+  EXPECT_EQ(FileStatus::kIntegrity, has(a_));
+  EXPECT_EQ(FileStatus::kNotFound, has(b_));
+  domains.clear();
+  EXPECT_EQ(FileStatus::kOk, stores_->DomainsWithFile(StorePurpose::kCookies, "store", &domains, &damaged));
+  EXPECT_TRUE(domains.empty());
+  EXPECT_EQ(std::vector<std::string>{"alpha.test"}, damaged);
+  EXPECT_TRUE(errors_.empty());
 }
 
 TEST_F(RecordStoresTest, LastProfileReferenceOutlivesOpenStoresOnly) {
@@ -530,13 +541,29 @@ TEST_F(RecordStoresTest, LastProfileReferenceOutlivesOpenStoresOnly) {
   EXPECT_TRUE(released);
 }
 
-TEST_F(RecordStoresTest, DamageReachesTheOwnerAndRefusalsDoNot) {
-  auto shard = OpenNow(a_);
+TEST_F(RecordStoresTest, DamageClosesTheSiteAndOnlyOtherFaultsReachTheOwner) {
+  auto shard = OpenNow(a_), other = OpenNow(b_);
   for (const auto status : {FileStatus::kOk, FileStatus::kDenied, FileStatus::kBusy, FileStatus::kCancelled})
     shard->ReportError(status);
   EXPECT_TRUE(errors_.empty());
+  EXPECT_TRUE(shard->capability().active());
   shard->ReportError(FileStatus::kIntegrity);
-  EXPECT_EQ(std::vector<FileStatus>{FileStatus::kIntegrity}, errors_);
+  EXPECT_FALSE(shard->capability().active());
+  EXPECT_TRUE(other->capability().active());
+  EXPECT_TRUE(files_->unlocked());
+  EXPECT_TRUE(errors_.empty());
+  EXPECT_TRUE(stores_->IsDamageOfSite(FileStatus::kIntegrity));
+  // Its stores are refused with the reason, and those of others are not.
+  shard = nullptr;
+  other = nullptr;
+  base::test::TestFuture<FileStatus, scoped_refptr<RecordShard>> refused;
+  stores_->Open(a_, url::Origin::Create(a_), StorePurpose::kCookies, RecordStores::Admission::kCreate,
+                base::DoNothing(), refused.GetCallback());
+  EXPECT_EQ(FileStatus::kIntegrity, refused.Get<0>());
+  EXPECT_TRUE(OpenNow(b_));
+  EXPECT_TRUE(errors_.empty());
+  stores_->ReportError(FileStatus::kIo, {});
+  EXPECT_EQ(std::vector<FileStatus>{FileStatus::kIo}, errors_);
 }
 
 TEST_F(RecordStoresTest, AFailedPublicationIsNoSuccess) {

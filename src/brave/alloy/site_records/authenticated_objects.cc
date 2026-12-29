@@ -999,22 +999,33 @@ void ObjectUpdate::AcceptInto(ObjectUpdate& outer) {
 }
 
 FileStatus ObjectDirectory::RemoveChild(const ObjectId& name) {
-  std::unique_ptr<ObjectDirectory> child;
-  auto status = Child(name, false, &child);
-  if (status == FileStatus::kNotFound) {
-    return FileStatus::kOk;
+  // It can have become a file or a link, or have got other rights. Nobody reads it any
+  // more, so that is no reason to keep it: the next unlock would find it without an owner.
+  const std::string physical_name = ObjectName(name);
+  struct stat st;
+  if (fstatat(directory_.GetPlatformFile(), physical_name.c_str(), &st,
+              AT_SYMLINK_NOFOLLOW) != 0) {
+    return errno == ENOENT ? FileStatus::kOk : FileStatus::kIo;
   }
-  if (status != FileStatus::kOk) {
-    return status;
+  const bool directory = S_ISDIR(st.st_mode);
+  auto status = FileStatus::kOk;
+  if (directory) {
+    if (st.st_uid == geteuid() && (st.st_mode & 0777) != 0700 &&
+        fchmodat(directory_.GetPlatformFile(), physical_name.c_str(), 0700, 0) != 0) {
+      return FileStatus::kIo;
+    }
+    std::unique_ptr<ObjectDirectory> child;
+    status = Child(name, false, &child);
+    if (status == FileStatus::kOk) {
+      status = child->Prune({});
+    }
+    if (status != FileStatus::kOk) {
+      return status;
+    }
   }
-  status = child->Prune({});
-  if (status != FileStatus::kOk) {
-    return status;
-  }
-  child.reset();
-  const auto physical = path_.AppendASCII(ObjectName(name));
-  if (unlinkat(directory_.GetPlatformFile(), ObjectName(name).c_str(),
-               AT_REMOVEDIR) != 0) {
+  const auto physical = path_.AppendASCII(physical_name);
+  if (unlinkat(directory_.GetPlatformFile(), physical_name.c_str(),
+               directory ? AT_REMOVEDIR : 0) != 0) {
     return FileStatus::kIo;
   }
   status = Fault(PublishFence::kRecordDirectoryUnlinked, physical);
@@ -1152,17 +1163,22 @@ FileStatus ObjectDirectory::CleanupRoot(
     }
     ObjectId id;
     struct stat st;
-    if (!ParseId(name, &id) ||
-        fstatat(directory_.GetPlatformFile(), name.c_str(), &st,
+    if (!ParseId(name, &id)) {
+      status = FileStatus::kIntegrity;
+      break;
+    }
+    // Whoever reads it finds out what has become of it, and whom that concerns.
+    if (live_directories.contains(id)) {
+      continue;
+    }
+    if (fstatat(directory_.GetPlatformFile(), name.c_str(), &st,
                 AT_SYMLINK_NOFOLLOW) != 0) {
       status = FileStatus::kIntegrity;
       break;
     }
     if (S_ISDIR(st.st_mode)) {
-      if (!live_directories.contains(id)) {
-        obsolete.push_back(id);
-      }
-    } else if (S_ISREG(st.st_mode) && !live_directories.contains(id)) {
+      obsolete.push_back(id);
+    } else if (S_ISREG(st.st_mode)) {
       if (unlinkat(directory_.GetPlatformFile(), name.c_str(), 0) != 0) {
         status = FileStatus::kIo;
         break;

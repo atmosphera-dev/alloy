@@ -414,6 +414,90 @@ TEST_F(RecordDamageTest, AMissingDirectoryIsDamageAndNotAnEmptySite) {
   ExpectWhole(kA);
 }
 
+// Something else in the place of its directory concerns that site only. Nothing is done to
+// what is there before the user deletes the site, and then it is gone for good: a link is
+// not followed, and the next unlock finds nothing that belongs to nobody.
+TEST_F(RecordDamageTest, SomethingElseInThePlaceOfADirectoryIsDamageOfItsSite) {
+  const auto directory = DirectoryOf(kA), beside = temp_.GetPath().AppendASCII("beside");
+  const auto target = temp_.GetPath().AppendASCII("target");
+  ASSERT_TRUE(base::CreateDirectory(target));
+  ASSERT_TRUE(base::WriteFile(target.AppendASCII("kept"), "kept"));
+  enum Kind { kFile, kLink, kLinkToItself, kOthersMayRead, kNobodyMayRead };
+  for (const auto kind : {kFile, kLink, kLinkToItself, kOthersMayRead, kNobodyMayRead}) {
+    SCOPED_TRACE(kind);
+    const auto put = [&] {
+      if (kind >= kOthersMayRead) {
+        ASSERT_TRUE(base::SetPosixFilePermissions(directory, kind == kOthersMayRead ? 0755 : 0));
+        return;
+      }
+      ASSERT_TRUE(base::Move(directory, beside));
+      if (kind == kFile) ASSERT_TRUE(base::WriteFile(directory, "a file"));
+      else ASSERT_TRUE(base::CreateSymbolicLink(kind == kLink ? target : beside, directory));
+    };
+    const auto put_back = [&] {
+      if (kind >= kOthersMayRead) {
+        ASSERT_TRUE(base::SetPosixFilePermissions(directory, 0700));
+        return;
+      }
+      ASSERT_TRUE(base::DeleteFile(directory));
+      ASSERT_TRUE(base::Move(beside, directory));
+    };
+    Lock();
+    put();
+    for (int i = 0; i < 2; ++i) {
+      ASSERT_EQ(FileStatus::kOk, Unlock());
+      ExpectLost(kA);
+      ExpectWhole(kB);
+      Lock();
+    }
+    put_back();
+    ASSERT_EQ(FileStatus::kOk, Unlock());
+    ExpectWhole(kA);
+    // Deleted while it is like that, once with a new record at once and once without.
+    for (const bool at_once : {true, false}) {
+      Lock();
+      put();
+      ASSERT_EQ(FileStatus::kOk, Unlock());
+      ExpectLost(kA);
+      RecordDeletion deletion;
+      EXPECT_EQ(FileStatus::kOk, fs_->DeleteRecord(Info(kA).id, {}, &deletion));
+      EXPECT_EQ(RecordDeletion::kDeleted, deletion);
+      EXPECT_FALSE(base::PathExists(directory));
+      EXPECT_FALSE(base::IsLink(directory));
+      if (!at_once) {
+        Lock();
+        ASSERT_EQ(FileStatus::kOk, Unlock());
+      }
+      Save(kA, "data", Old(kA));
+      Save(kA, "more", "more");
+      ExpectWhole(kA);
+      ExpectWhole(kB);
+      std::string kept;
+      EXPECT_TRUE(base::ReadFileToString(target.AppendASCII("kept"), &kept));
+      EXPECT_EQ("kept", kept);
+      base::DeletePathRecursively(beside);
+    }
+  }
+}
+
+// The place of the catalogue belongs to the profile, and so does a name that no site has.
+TEST_F(RecordDamageTest, AStrangerInTheRootStillRefusesTheProfile) {
+  ObjectId id;
+  ASSERT_EQ(FileStatus::kOk, RandomId(&id));
+  const auto stranger = path_.AppendASCII(ObjectName(id)), named = path_.AppendASCII("stranger");
+  Lock();
+  ASSERT_TRUE(base::CreateSymbolicLink(temp_.GetPath(), stranger));
+  EXPECT_EQ(FileStatus::kIntegrity, Unlock());
+  EXPECT_TRUE(base::IsLink(stranger));
+  ASSERT_TRUE(base::DeleteFile(stranger));
+  ASSERT_TRUE(base::WriteFile(named, "a file"));
+  EXPECT_EQ(FileStatus::kIntegrity, Unlock());
+  ASSERT_TRUE(base::DeleteFile(named));
+  ASSERT_EQ(FileStatus::kOk, Unlock());
+  ExpectWhole(kA);
+  ExpectWhole(kB);
+}
+
 // The unlock removes what belongs to no site. A damaged site is still one.
 TEST_F(RecordDamageTest, CleanupNeverTakesADamagedSiteForLeftovers) {
   const auto directory = DirectoryOf(kA);

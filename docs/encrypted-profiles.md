@@ -431,9 +431,10 @@ the profile or a site ends. The server notes each finished write, and the next p
 must find it. After a kill that holds for IndexedDB and buckets; cookies and
 `localStorage` may miss their last moment. This check also covers damage to every file
 of a store, also while pages navigate without a pause, to every file of a small profile
-in turn (`--group each-file`), deleting a damaged site and opening it again, a full disk, session-only and
+in turn, deleting a damaged site and opening it again, a full disk, session-only and
 embedded sites, stores that stay in memory, and 300 sites, whose unlock and lock times
-it reports.
+it reports. `--group` runs one part of it alone, here the one that damages every file:
+`tools/profile_encrypted.py --out <build output> --check site-data-whole --group each-file`.
 
 `tools/profile_probe.py --check core` is the native API proof on the assigned
 build/test guest. It drives the generated C ABI and a C++ wrapper consumer

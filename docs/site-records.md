@@ -69,7 +69,7 @@ repaired, shown as empty or deleted by itself.
 | 5 | The list | `IsDamaged()` is true. Damage is known once something has read the damaged file: at unlock for settings and the list of files, otherwise when a store is opened or by the background cleanup. There is no event. Ask after an unlock, after a page closed by itself, and after that load error |
 | 6 | `GetSiteRecordDetails` | INTEGRITY without details |
 | 7 | Settings of the site | Cannot be read or changed (INTEGRITY). What native code changes for it is not saved |
-| 8 | Starting again | `DeleteSiteRecord`. From its callback on the site opens as a new one |
+| 8 | Starting again | `DeleteSiteRecord`. Once its callback has reported OK, the site opens as a new one. After any other result it stays refused |
 | 9 | Decay | Deletes it when its time is up, like any other record |
 | 10 | The file is put back, for example from a backup | The site is whole again after the next unlock |
 

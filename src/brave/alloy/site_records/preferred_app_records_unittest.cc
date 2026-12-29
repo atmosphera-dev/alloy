@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/site_records/preferred_app_records.h"
 
+#include <map>
+
 #include "base/command_line.h"
+#include "base/files/file_enumerator.h"
+#include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
 #include "base/json/json_writer.h"
@@ -76,6 +80,34 @@ class PreferredAppRecordsTest : public testing::Test {
     const base::Value* value = nullptr;
     if (!shard->GetValue("values", &value)) return {};
     return value->GetDict().Clone();
+  }
+  // Damages everything of a site, and returns what was there.
+  std::map<base::FilePath, std::string> Damage(const GURL& site) {
+    RecordInfo record;
+    EXPECT_EQ(FileStatus::kOk, files_->ResolveRecord(site, url::Origin::Create(site), false, &record));
+    std::map<base::FilePath, std::string> whole;
+    base::FileEnumerator scan(path_.AppendASCII(ObjectName(record.directory)), false, base::FileEnumerator::FILES);
+    for (auto name = scan.Next(); !name.empty(); name = scan.Next()) {
+      EXPECT_TRUE(base::ReadFileToString(name, &whole[name]));
+      auto bytes = whole[name];
+      bytes[bytes.size() / 2] ^= 1;
+      EXPECT_TRUE(base::WriteFile(name, bytes));
+    }
+    EXPECT_FALSE(whole.empty());
+    return whole;
+  }
+  void PutBack(const std::map<base::FilePath, std::string>& whole) {
+    store_.reset();
+    ASSERT_EQ(FileStatus::kOk, files_->Lock());
+    files_.reset();
+    for (const auto& [name, bytes] : whole) ASSERT_TRUE(base::WriteFile(name, bytes));
+    ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(path_, AppKey(), &files_));
+    Open();
+  }
+  std::optional<std::string> AppFor(const std::string& url) {
+    apps::PreferredAppsList native(nullptr);
+    native.Init(Read());
+    return native.FindPreferredAppForUrl(GURL(url));
   }
   void NoPlaintext() {
     base::CommandLine command(base::FilePath("/usr/bin/timeout"));
@@ -259,6 +291,25 @@ TEST_F(PreferredAppRecordsTest, MalformedOrSplicedFragmentsFailWithoutAReplaceme
   ASSERT_EQ(FileStatus::kOk, store_->SetPreferredApps(original));
   EXPECT_EQ(FileStatus::kOk, store_->SetPreferredApps(original));
   EXPECT_EQ(1u, Read().size());
+}
+
+// The entries of a damaged site stay as they are, and those of the others are numbered anew.
+TEST_F(PreferredAppRecordsTest, ChoicesSavedBesideADamagedSiteOpenWithItsOwnOnceItIsWhole) {
+  apps::PreferredApps choices;
+  choices.push_back(App("first", Filter("alpha.test:443")));
+  choices.push_back(App("second", Filter("beta.test:443")));
+  ASSERT_EQ(FileStatus::kOk, store_->SetPreferredApps(choices));
+  const auto whole = Damage(GURL("https://alpha.test/"));
+  Reopen();
+  EXPECT_FALSE(AppFor("https://alpha.test/"));
+  EXPECT_EQ("second", AppFor("https://beta.test/"));
+  // Now at the place that the entry of the damaged site has.
+  choices.clear();
+  choices.push_back(App("third", Filter("beta.test:443")));
+  ASSERT_EQ(FileStatus::kOk, store_->SetPreferredApps(choices));
+  PutBack(whole);
+  EXPECT_EQ("first", AppFor("https://alpha.test/"));
+  EXPECT_EQ("third", AppFor("https://beta.test/"));
 }
 
 TEST_F(PreferredAppRecordsTest, FailedPublicationDoesNotPersistOrReplayAChangedChoice) {

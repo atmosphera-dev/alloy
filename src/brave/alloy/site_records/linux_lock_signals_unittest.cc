@@ -6,6 +6,7 @@
 #include <functional>
 #include <unistd.h>
 #include <vector>
+#include "base/scoped_environment_variable_override.h"
 #include "base/test/bind.h"
 #include "base/test/task_environment.h"
 #include "dbus/message.h"
@@ -20,6 +21,7 @@ using testing::_;
 using testing::NiceMock;
 constexpr char kManager[] = "/org/freedesktop/login1";
 constexpr char kOwn[] = "/org/freedesktop/login1/session/own";
+constexpr char kSessions[] = "/org/freedesktop/login1/session/";
 constexpr char kProperties[] = "org.freedesktop.DBus.Properties";
 constexpr char kSession[] = "org.freedesktop.login1.Session";
 
@@ -38,7 +40,7 @@ class LinuxLockSignalsTest : public testing::Test {
               signals_[key+iface+signal] = std::move(cb); std::move(connected).Run(iface, signal, true);
             });
         ON_CALL(*proxy, CallMethod(_, _, _)).WillByDefault(
-            [&](dbus::MethodCall* call, int timeout, auto done) {
+            [&, path](dbus::MethodCall* call, int timeout, auto done) {
               EXPECT_EQ(3000, timeout);
               EXPECT_FALSE(dbus_message_get_auto_start(call->raw_message()));
               if (hold_reads_ && (call->GetMember() == "Get" || call->GetMember() == "GetAll")) {
@@ -47,11 +49,32 @@ class LinuxLockSignalsTest : public testing::Test {
               auto response = dbus::Response::CreateEmpty();
               dbus::MessageWriter writer(response.get());
               if (missing_) { std::move(done).Run(nullptr); return; }
+              dbus::MessageReader reader(call);
               if (call->GetMember() == "GetSessionByPID") {
-                uint32_t pid; dbus::MessageReader reader(call); EXPECT_TRUE(reader.PopUint32(&pid));
-                EXPECT_EQ(static_cast<uint32_t>(getpid()), pid); writer.AppendObjectPath(dbus::ObjectPath(kOwn));
+                uint32_t pid; EXPECT_TRUE(reader.PopUint32(&pid));
+                EXPECT_EQ(static_cast<uint32_t>(getpid()), pid);
+                if (outside_a_session_) { std::move(done).Run(nullptr); return; }
+                writer.AppendObjectPath(dbus::ObjectPath(kOwn));
+              } else if (call->GetMember() == "GetSession") {
+                std::string id; EXPECT_TRUE(reader.PopString(&id));
+                asked_.push_back(id);
+                const auto found = logins_.find(id);
+                if (found == logins_.end()) { std::move(done).Run(nullptr); return; }
+                writer.AppendObjectPath(dbus::ObjectPath(kSessions + id));
+              } else if (call->GetMember() == "GetUser") {
+                uint32_t uid; EXPECT_TRUE(reader.PopUint32(&uid)); EXPECT_EQ(geteuid(), uid);
+                writer.AppendObjectPath(dbus::ObjectPath("/org/freedesktop/login1/user/self"));
+              } else if (IsDisplayRead(*call)) {
+                asked_.push_back("display");
+                dbus::MessageWriter variant(nullptr), display(nullptr);
+                writer.OpenVariant("(so)", &variant); variant.OpenStruct(&display);
+                display.AppendString(display_);
+                display.AppendObjectPath(dbus::ObjectPath(display_.empty() ? "/" : kSessions + display_));
+                variant.CloseContainer(&display); writer.CloseContainer(&variant);
               } else if (call->GetMember() == "GetAll") {
                 dbus::MessageWriter properties(nullptr); writer.OpenArray("{sv}", &properties);
+                const auto login = logins_.find(path.value().substr(sizeof(kSessions) - 1));
+                if (login != logins_.end()) Login(properties, login->second);
                 Property(properties, "LockedHint", initially_locked_);
                 Property(properties, "Active", !initially_inactive_);
                 writer.CloseContainer(&properties);
@@ -62,6 +85,26 @@ class LinuxLockSignalsTest : public testing::Test {
       }
       return proxy.get();
     });
+  }
+  struct LoginOf { uint32_t uid; std::string kind; std::string seat = "seat0"; };
+  static void Login(dbus::MessageWriter& writer, const LoginOf& login) {
+    dbus::MessageWriter user(nullptr), variant(nullptr), fields(nullptr), kind(nullptr);
+    writer.OpenDictEntry(&user); user.AppendString("User"); user.OpenVariant("(uo)", &variant);
+    variant.OpenStruct(&fields); fields.AppendUint32(login.uid);
+    fields.AppendObjectPath(dbus::ObjectPath("/org/freedesktop/login1/user/self"));
+    variant.CloseContainer(&fields); user.CloseContainer(&variant); writer.CloseContainer(&user);
+    writer.OpenDictEntry(&kind); kind.AppendString("Class"); kind.AppendVariantOfString(login.kind);
+    writer.CloseContainer(&kind);
+    dbus::MessageWriter seat(nullptr), place(nullptr), names(nullptr);
+    writer.OpenDictEntry(&seat); seat.AppendString("Seat"); seat.OpenVariant("(so)", &place);
+    place.OpenStruct(&names); names.AppendString(login.seat);
+    names.AppendObjectPath(dbus::ObjectPath(login.seat.empty() ? "/" : "/org/freedesktop/login1/seat/" + login.seat));
+    place.CloseContainer(&names); seat.CloseContainer(&place); writer.CloseContainer(&seat);
+  }
+  static bool IsDisplayRead(dbus::MethodCall& call) {
+    dbus::MessageReader reader(&call); std::string interface, property;
+    return call.GetMember() == "Get" && reader.PopString(&interface) && reader.PopString(&property) &&
+        interface == "org.freedesktop.login1.User" && property == "Display";
   }
   static void Property(dbus::MessageWriter& writer, const char* name, bool value) {
     dbus::MessageWriter entry(nullptr); writer.OpenDictEntry(&entry);
@@ -93,7 +136,11 @@ class LinuxLockSignalsTest : public testing::Test {
   std::vector<ProfileLockReason> reasons_;
   std::vector<int> masks_;
   bool missing_ = false, initially_locked_ = false, initially_inactive_ = false, initially_sleeping_ = false;
-  bool hold_reads_ = false;
+  bool hold_reads_ = false, outside_a_session_ = false;
+  // What logind knows: sessions by ID, and the one the own user looks at.
+  std::map<std::string, LoginOf> logins_;
+  std::string display_;
+  std::vector<std::string> asked_;
   std::vector<dbus::ObjectProxy::ResponseCallback> held_reads_;
   std::unique_ptr<LinuxLockSignals> source_;
 };
@@ -154,6 +201,68 @@ TEST_F(LinuxLockSignalsTest, DelayedRepliesCannotResurrectDepartedProviderOrSess
   writer.OpenArray("{sv}", &props); Property(props, "LockedHint", true); Property(props, "Active", false);
   writer.CloseContainer(&props); std::move(held_reads_[1]).Run(session.get());
   EXPECT_EQ(0, source_->available()); EXPECT_TRUE(reasons_.empty());
+}
+
+// A desktop starts programs in units that belong to no session.
+class LockSignalsOutsideASessionTest : public LinuxLockSignalsTest {
+ protected:
+  void SetUp() override {
+    LinuxLockSignalsTest::SetUp();
+    outside_a_session_ = true;
+    logins_["mine"] = {geteuid(), "user"};
+    logins_["early"] = {geteuid(), "user-early"};
+    logins_["manager"] = {geteuid(), "manager"};
+    logins_["somebody"] = {geteuid() + 1, "user"};
+    logins_["remote"] = {geteuid(), "user", ""};
+  }
+  // Lock and switch come from `session` and nowhere else.
+  void ExpectFollows(const std::string& session) {
+    const std::string path = kSessions + session;
+    EXPECT_EQ((1 << 3) | (1 << 4) | (1 << 5), source_->available());
+    EXPECT_TRUE(reasons_.empty());
+    Emit(path.c_str(), kSession, "Lock", [](auto&) {});
+    Emit(path.c_str(), kProperties, "PropertiesChanged", [&](auto& writer) {
+      writer.AppendString(kSession); dbus::MessageWriter props(nullptr); writer.OpenArray("{sv}", &props);
+      Property(props, "LockedHint", true); Property(props, "Active", false); writer.CloseContainer(&props);
+      writer.AppendArrayOfStrings({});
+    });
+    EXPECT_EQ((std::vector{ProfileLockReason::kScreenLock, ProfileLockReason::kScreenLock,
+                           ProfileLockReason::kUserSwitch}), reasons_);
+    for (const auto& [id, login] : logins_)
+      EXPECT_EQ(id == session, signals_.contains("org.freedesktop.login1" + (kSessions + id) + kSession + "Lock")) << id;
+  }
+  void ExpectOnlySleep() {
+    EXPECT_EQ(1 << 3, source_->available());
+    for (const auto& [id, login] : logins_)
+      EXPECT_FALSE(signals_.contains("org.freedesktop.login1" + (kSessions + id) + kSession + "Lock")) << id;
+  }
+};
+TEST_F(LockSignalsOutsideASessionTest, TheSessionOfTheEnvironmentComesFirst) {
+  const base::ScopedEnvironmentVariableOverride id("XDG_SESSION_ID", "early");
+  display_ = "mine"; Start(); ExpectFollows("early");
+  EXPECT_EQ(std::vector<std::string>{"early"}, asked_);
+}
+TEST_F(LockSignalsOutsideASessionTest, TheDisplayIsUsedWithoutOne) {
+  const base::ScopedEnvironmentVariableOverride id("XDG_SESSION_ID");
+  display_ = "mine"; Start(); ExpectFollows("mine");
+  EXPECT_EQ(std::vector<std::string>{"display"}, asked_);
+}
+TEST_F(LockSignalsOutsideASessionTest, StaleForeignManagerAndRemoteSessionsAreNotTheOwnOne) {
+  for (const char* named : {"gone", "somebody", "manager", "remote"}) {
+    SCOPED_TRACE(named);
+    source_.reset(); signals_.clear(); proxies_.clear(); reasons_.clear();
+    const base::ScopedEnvironmentVariableOverride id("XDG_SESSION_ID", named);
+    display_ = "mine"; Start(); ExpectFollows("mine");
+  }
+}
+TEST_F(LockSignalsOutsideASessionTest, NoSessionIsToldAsUnavailable) {
+  for (const char* shown : {"", "somebody", "manager", "remote"}) {
+    SCOPED_TRACE(shown);
+    source_.reset(); signals_.clear(); proxies_.clear();
+    const base::ScopedEnvironmentVariableOverride id("XDG_SESSION_ID", "somebody");
+    display_ = shown; Start(); ExpectOnlySleep();
+    EXPECT_TRUE(reasons_.empty());
+  }
 }
 }  // namespace
 }  // namespace alloy::site_records

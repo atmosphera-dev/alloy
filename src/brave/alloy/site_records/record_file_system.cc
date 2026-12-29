@@ -774,10 +774,13 @@ struct RecordFileSystem::Impl {
             return FileStatus::kIntegrity;
           }
           const auto active = record.files.find(entry.root.file_id);
-          if (active != record.files.end()) {
-            return active->second->contents->Reachable(&live, &locking);
-          }
-          return FileObjects(record, entry, &live, &locking);
+          const auto status = active != record.files.end()
+              ? active->second->contents->Reachable(&live, &locking)
+              : FileObjects(record, entry, &live, &locking);
+          // What its map cannot name any more goes, and the next read finds out.
+          return status == FileStatus::kIntegrity &&
+                         IsDerivedFile(PurposeForTag(entry.purpose), entry.name)
+                     ? FileStatus::kOk : status;
         }, &live);
     if (status != FileStatus::kOk) {
       return status;
@@ -1182,7 +1185,8 @@ struct RecordFileSystem::Impl {
   FileStatus OpenNative(const RecordCapability& cap, StorePurpose purpose,
                           std::string_view path, RecordOpen mode,
                           std::weak_ptr<RecordFileSystem> owner,
-                          std::shared_ptr<RecordFile>* out, Record** worked_on) {
+                          std::shared_ptr<RecordFile>* out, Record** worked_on,
+                          bool* only_derived) {
     Record*& record = *worked_on;
     auto status = Check(cap, purpose,
         mode == RecordOpen::kOpen ? StorageAccess::kReadRecordFiles
@@ -1243,6 +1247,7 @@ struct RecordFileSystem::Impl {
       } else {
         status = EncryptedFileContents::Open(*record->objects, record->key,
             cap, purpose, entry.root, &state->contents);
+        *only_derived = status == FileStatus::kIntegrity && IsDerivedFile(purpose, path);
       }
       if (status != FileStatus::kOk) {
         return status;
@@ -1853,8 +1858,10 @@ FileStatus RecordFileSystem::OpenFile(const RecordCapability& cap,
   {
     const StoreCall lock(impl_->mutex, purpose);
     Impl::Record* record = nullptr;
-    status = impl_->OpenNative(cap, purpose, path, mode, weak_from_this(), &opened, &record);
-    status = impl_->Observe(status, record);
+    bool only_derived = false;
+    status = impl_->OpenNative(cap, purpose, path, mode, weak_from_this(), &opened, &record,
+                               &only_derived);
+    if (!only_derived) status = impl_->Observe(status, record);
   }
   // Replacing a caller-owned handle can run its destructor and native Close.
   // Transfer ownership only after releasing the commit barrier, just like
@@ -2219,6 +2226,10 @@ bool RecordFileSystem::KeysClearedForTesting() const {
   return true;
 }
 
+bool IsDerivedFile(StorePurpose purpose, std::string_view path) {
+  return purpose == StorePurpose::kProfileCustomFilters && path.starts_with("adblock-dat-");
+}
+
 RecordFile::RecordFile(std::weak_ptr<RecordFileSystem> owner,
                          RecordCapability capability, StorePurpose purpose,
                          std::shared_ptr<RecordFileState> state)
@@ -2243,6 +2254,7 @@ FileStatus RecordFile::Read(uint64_t offset, base::span<uint8_t> bytes,
   if (status == FileStatus::kOk) status = owner->impl_->FlushAppend(*record, *state_);
   if (status == FileStatus::kOk) {
     status = state_->contents->Read(offset, bytes, read);
+    if (status == FileStatus::kIntegrity && IsDerivedFile(purpose_, state_->entry.name)) return status;
   }
   return owner->impl_->Observe(status, record);
 }

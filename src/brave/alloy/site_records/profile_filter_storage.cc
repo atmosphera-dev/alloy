@@ -104,8 +104,16 @@ FileStatus ProfileFilterStorage::Read(std::string_view name, Bytes* out) {
     if (found == memory_.end()) return FileStatus::kNotFound;
     *out = found->second; return FileStatus::kOk;
   }
+  status = ReadFile(Name(name), out);
+  if (status != FileStatus::kIntegrity || !files_->unlocked() || !IsDerivedFile(kPurpose, Name(name)))
+    return status;
+  // Damaged, and so is nothing else. It is built again like one that was never there.
+  status = files_->Remove(original_, kPurpose, Name(name));
+  return status == FileStatus::kOk ? FileStatus::kNotFound : status;
+}
+FileStatus ProfileFilterStorage::ReadFile(std::string_view path, Bytes* out) {
   std::shared_ptr<RecordFile> file;
-  status = files_->OpenFile(original_, kPurpose, Name(name), RecordOpen::kOpen, &file);
+  auto status = files_->OpenFile(original_, kPurpose, path, RecordOpen::kOpen, &file);
   if (status != FileStatus::kOk) return status;
   RecordFileInfo info;
   status = file->GetInfo(&info);

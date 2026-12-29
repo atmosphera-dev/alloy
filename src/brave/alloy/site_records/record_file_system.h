@@ -17,6 +17,11 @@ class GURL;
 
 namespace alloy::site_records {
 
+// Whether this file only holds what the engine can make again from other files: the
+// compiled filter lists. Damage in the content of such a file closes nothing. Its reads
+// answer kIntegrity, and whoever owns it removes it and makes it again.
+bool IsDerivedFile(StorePurpose purpose, std::string_view path);
+
 struct RecordInfo {
   base::UnguessableToken id;
   base::UnguessableToken generation;

@@ -248,8 +248,13 @@ TEST_F(SiteRecordDecayTest, EngineTimerExpiresRecordsWithoutAnyNativeContextOrUi
   while (old.active() && std::chrono::steady_clock::now() < deadline)
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   EXPECT_FALSE(old.active());
+  // The key goes first. Until the files are gone too, the site is busy.
   RecordInfo absent;
-  EXPECT_EQ(FileStatus::kNotFound, files_->ResolveRecord(a_, url::Origin::Create(a_), false, &absent));
+  auto found = FileStatus::kBusy;
+  while ((found = files_->ResolveRecord(a_, url::Origin::Create(a_), false, &absent)) == FileStatus::kBusy &&
+         std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  EXPECT_EQ(FileStatus::kNotFound, found);
   EXPECT_TRUE(profile_->unlocked());
 }
 TEST_F(SiteRecordDecayTest, ExpirationSnapshotCannotBorrowAReplacementGenerationWithTheSameTimestamp) {

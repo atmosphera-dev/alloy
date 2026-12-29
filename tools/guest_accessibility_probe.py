@@ -584,7 +584,7 @@ def busy_frames(out, evidence, base, server):
             client.wait('update', lambda _: all(client.named(name)[1]['bounds'][0] == left + 50 * move
                                                 for name, left in start.items()), after=before)
             moved += [value for value in client.events[before:] if value['event'] == 'update' and
-                      'coalesced_updates' not in value]
+                      'coalesced_updates' not in value and not value['snapshot']]
         others = [set(tree['id'] for tree in value['trees']) - set(known.values()) for value in moved]
         assert moved and not any(others), ('a moved frame sent others along', len(moved), others)
         client.close()

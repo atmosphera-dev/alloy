@@ -528,14 +528,15 @@ TEST_F(GuestAccessibilityUpdate, AChangedTreeCannotContradictOneThatStays) {
 TEST(GuestAccessibilityUpdates, DeltasSayTheSameAsSnapshotsForRandomPages) {
   Totals totals;
   const char* chosen = std::getenv("ALLOY_AX_SEED");
-  const unsigned first = chosen ? std::strtoul(chosen, nullptr, 10) : 1, last = chosen ? first : 400;
-  for (unsigned seed = first; seed <= last; ++seed) {
+  const unsigned first = chosen ? std::strtoul(chosen, nullptr, 10) : 1, count = chosen ? 1 : 400;
+  for (unsigned done = 0; done < count; ++done) {
+    const unsigned seed = first + done;
     SCOPED_TRACE(testing::Message() << "ALLOY_AX_SEED=" << seed);
     DeltasSayTheSameAsSnapshots(seed, totals);
     if (HasFatalFailure()) break;
   }
-  std::printf("GUEST_AX_RANDOM seeds %u to %u: %zu updates listed %zu trees of %zu, %zu updates not usable\n",
-              first, last, totals.updates, totals.listed, totals.held, totals.refused);
+  std::printf("GUEST_AX_RANDOM %u seeds from %u: %zu updates listed %zu trees of %zu, %zu updates not usable\n",
+              count, first, totals.updates, totals.listed, totals.held, totals.refused);
   if (chosen) return;
   // It has to be a test of partial updates that the app can use.
   EXPECT_LT(totals.listed * 2, totals.held);

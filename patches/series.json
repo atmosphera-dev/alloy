@@ -1837,6 +1837,11 @@
       "patch": "cef/0360-answer-questions-nobody-takes.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0361-keep-the-place-of-a-resumed-download.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

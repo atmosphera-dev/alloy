@@ -1,0 +1,38 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index 5784144..feb6a6b 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -1220,6 +1220,7 @@ source_set("libcef_static") {
+     "libcef/browser/alloy/alloy_app_network_impl.h",
+   ]
+   deps += [ "//brave/alloy/app_network:browser_context" ]
++  deps += [ "//brave/alloy/downloads" ]
+   if (is_linux) {
+     deps += [ "//brave/alloy/guest:session", "//brave/alloy/guest/media",
+               "//brave/alloy/guest/media:reference_time" ]
+diff --git a/libcef/browser/download_manager_delegate_impl.cc b/libcef/browser/download_manager_delegate_impl.cc
+index ed66d09..9bd3d65 100644
+--- a/libcef/browser/download_manager_delegate_impl.cc
++++ b/libcef/browser/download_manager_delegate_impl.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "cef/libcef/browser/download_manager_delegate_impl.h"
+ #include "base/process/alloy_guest_runtime.h"
++#include "brave/alloy/downloads/download_answers.h"
+ 
+ #include <tuple>
+ 
+@@ -414,6 +415,13 @@ bool CefDownloadManagerDelegateImpl::DetermineDownloadTarget(
+     return false;
+   }
+ 
++  // A download that goes on after an interruption keeps its place. Asking again
++  // would leave it in progress for ever if the client expects one question.
++  if (auto accepted = alloy::downloads::AcceptedTarget(*item)) {
++    std::move(*callback).Run(std::move(*accepted));
++    return true;
++  }
++
+   bool handled = false;
+   CefRefPtr<CefDownloadHandler> handler = GetDownloadHandler(browser);
+   if (handler) {

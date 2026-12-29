@@ -81,7 +81,7 @@ settings](guard-api.md) for Alloy's app-owned networking and policy APIs.
 | 48 | `CefDownloadItemCallback::Resume` | Retained with Alloy qualification | Resumed traffic must retain a valid page or declared app download owner. |
 | 49 | `CefDownloadHandler::OnDownloadUpdated` | Retained with Alloy qualification | Reports lifecycle changes, including interruptions. Valid owners can continue and fetch ranges under guard policy. |
 | 50 | `CefDownloadItem::GetInterruptReason` | Retained with Alloy qualification | Returns a download interruption reason; consult guard events for policy details when available. |
-| 51 | `CefDownloadHandler::OnBeforeDownload` | Retained with Alloy qualification | Supply the download destination or use the appropriate guest sink. Alloy does not provide Chrome's default download UI. |
+| 51 | `CefDownloadHandler::OnBeforeDownload` | Retained with Alloy qualification | Supply the download destination or use the appropriate guest sink. Asked once per download, and again only if its place failed. Alloy does not provide Chrome's default download UI. |
 | 52 | `CefClient::GetDownloadHandler` | Retained with Alloy qualification | An OSR embedder must supply a handler to accept the download. |
 | 53 | `CefBrowserHost::DownloadImage` | Retained with Alloy qualification | Favicon loads obey the favicon setting. Ordinary image loads retain page ownership. |
 | 54 | `CefDownloadImageCallback::OnDownloadImageFinished` | Retained with Alloy qualification | Denied favicon fetches yield no decoded image; no particular HTTP status is guaranteed. |

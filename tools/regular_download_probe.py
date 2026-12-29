@@ -88,6 +88,8 @@ SCRIPTS = {
     'ask': ASK,
     'several': BUTTON % (f"for(let i=0;i<{SEVERAL};++i){{const a=document.createElement('a');"
                          f"a.href='/{SECRET_PATH}/bytes?'+i;a.download='{SECRET_NAME}-'+i+'.bin';a.click()}}"),
+    'dropped': f"{LINK}a.href='/{SECRET_PATH}/dropped';a.download='{SECRET_NAME}.bin'",
+    'dropped-attachment': f"{LINK}a.href='/{SECRET_PATH}/attachment/dropped'",
     'held': f"{LINK}a.href='/{SECRET_PATH}/held';a.download='{SECRET_NAME}.bin'",
     'held-attachment': f"{LINK}a.href='/{SECRET_PATH}/attachment/held'",
     'held-popup': BUTTON % f"window.open('/{SECRET_PATH}/attachment/held','w','width=320,height=240')",
@@ -136,6 +138,7 @@ class Held:
         self.release = threading.Event()
         self.lost = threading.Event()
         self.given_up = threading.Event()  # The browser closed the connection.
+        self.ranges = []  # Asked for by requests that go on with a dropped response.
 
 
 @contextmanager
@@ -183,6 +186,16 @@ def site_server():
             elif url.path.endswith('/attachment'):
                 self.reply(BODY, 'text/plain',
                            Content_Disposition=f'attachment; filename="{SECRET_NAME}.txt"')
+            elif url.path.endswith('/dropped'):
+                offset = int((self.headers['Range'] or 'bytes=0-')[len('bytes='):].rstrip('-'))
+                if offset:
+                    held.ranges.append(offset)
+                self.start(BODY, url.path, offset, ETag='"one"', Accept_Ranges='bytes')
+                self.wfile.write(BODY[offset:len(BODY) if offset else len(BODY) // 2])
+                self.wfile.flush()
+                if not offset:
+                    held.lost.wait()
+                    self.close_connection = True
             elif url.path.endswith('/held'):
                 self.start(BODY, url.path)
                 try:
@@ -215,6 +228,7 @@ def site_server():
         yield server.server_port, held
     finally:
         held.release.set()
+        held.lost.set()
         server.shutdown()
         thread.join()
         server.server_close()
@@ -556,6 +570,20 @@ def server_lost(case, app, kind):
     assert app.wait('loaded', 'view', after=after)['status'] == 200
     app.answers('view')
     app.quit()
+
+
+def resumed_by_itself(case, app, kind):
+    """A download that goes on after a lost connection keeps the place that the app chose."""
+    case.context(app)
+    start_held(case, app, kind=kind)
+    case.held.lost.set()
+    case.downloaded(app)
+    assert case.held.ranges, 'the server never heard from the download again'
+    asked = app.seen('before-download', 'view')
+    assert len(asked) == 1, asked
+    app.answers('view')
+    app.quit()
+    return dict(ranges=case.held.ranges)
 
 
 # Row 3: what a page asks the user goes to the app, on every platform.
@@ -1347,6 +1375,7 @@ CASES = {
         ('server-lost', server_lost)) for suffix, run in both_requests(check).items()},
     **{f'several-downloads-{how}': several_downloads(how) for how in ('accept', 'deny', 'decline', 'none')},
     **{f'permission-question-{how}': permission_question(how) for how in ('accept', 'deny', 'decline', 'none')},
+    **{'resumed-by-itself' + suffix: run for suffix, run in both_requests(resumed_by_itself, 'dropped').items()},
     'page-notification': notification_case(page_notification, daemon=False),
     'page-notification-service': notification_case(page_notification, daemon=True),
     'worker-notification': notification_case(worker_notification, daemon=False),

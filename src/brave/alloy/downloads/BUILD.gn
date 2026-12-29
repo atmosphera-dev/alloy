@@ -2,14 +2,27 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 import("//testing/test.gni")
 
-# Chromium's tests of files that our patches change.
+source_set("downloads") {
+  sources = [
+    "download_answers.cc",
+    "download_answers.h",
+  ]
+  public_deps = [
+    "//base",
+    "//components/download/public/common:public",
+  ]
+}
+
+# Our own tests, and Chromium's of the files that our patches change.
 test("alloy_download_unittests") {
   sources = [
     "//components/download/internal/common/download_file_unittest.cc",
     "//components/download/public/common/download_file_utils_unittest.cc",
     "//components/permissions/permission_request_manager_unittest.cc",
+    "download_answers_unittest.cc",
   ]
   deps = [
+    ":downloads",
     "//base",
     "//base/test:test_support",
     "//components/content_settings/core/common",

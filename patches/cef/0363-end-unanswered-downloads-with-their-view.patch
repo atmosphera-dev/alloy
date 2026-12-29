@@ -1,0 +1,36 @@
+diff --git a/libcef/browser/download_manager_delegate_impl.cc b/libcef/browser/download_manager_delegate_impl.cc
+index fa77034..1f8567d 100644
+--- a/libcef/browser/download_manager_delegate_impl.cc
++++ b/libcef/browser/download_manager_delegate_impl.cc
+@@ -7,6 +7,7 @@
+ #include "brave/alloy/downloads/download_answers.h"
+ 
+ #include <tuple>
++#include <vector>
+ 
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+@@ -480,14 +481,23 @@ bool CefDownloadManagerDelegateImpl::DetermineDownloadTarget(
+ 
+ void CefDownloadManagerDelegateImpl::OnBrowserDestroyed(
+     CefBrowserHostBase* browser) {
++  std::vector<DownloadItem*> unanswered;
+   for (auto& [item, item_browser] : item_browser_map_) {
+     if (item_browser == browser) {
+       // Don't call back into browsers that have been destroyed. We're not
+       // canceling the download so it will continue silently until it completes
+       // or until the associated browser context is destroyed.
+       item_browser = nullptr;
++      if (alloy::downloads::WaitsForPlace(*item)) {
++        unanswered.push_back(item);
++      }
+     }
+   }
++  // Nobody is left who could say where these go, and they would hold their
++  // connection and what they have received until somebody does.
++  for (DownloadItem* item : unanswered) {
++    item->Cancel(/*user_cancel=*/true);
++  }
+ }
+ 
+ CefRefPtr<CefBrowserHostBase>

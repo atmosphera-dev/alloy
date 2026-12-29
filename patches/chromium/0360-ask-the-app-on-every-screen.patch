@@ -1,0 +1,184 @@
+diff --git a/chrome/browser/download/download_request_limiter.cc b/chrome/browser/download/download_request_limiter.cc
+index 8521380..4f20e33 100644
+--- a/chrome/browser/download/download_request_limiter.cc
++++ b/chrome/browser/download/download_request_limiter.cc
+@@ -10,6 +10,7 @@
+ 
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
++#include "base/process/alloy_guest_runtime.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/content_settings/chrome_content_settings_utils.h"
+ #include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+@@ -89,6 +90,12 @@ DownloadRequestLimiter::DownloadUiStatus GetUiStatusFromDownloadStatus(
+   NOTREACHED();
+ }
+ 
++// In a guest the app chooses the place of every single file or refuses it, so a
++// page needs no permission for several downloads.
++bool AppDecidesEveryDownload() {
++  return alloy_guest_is_runtime();
++}
++
+ }  // namespace
+ 
+ // TabDownloadState ------------------------------------------------------------
+@@ -626,7 +633,7 @@ void DownloadRequestLimiter::CanDownloadImpl(
+ 
+   // Always allow download resulted from a cross-origin redirect from a previous
+   // download attempt, and there's no need to update any state.
+-  if (from_download_cross_origin_redirect) {
++  if (from_download_cross_origin_redirect || AppDecidesEveryDownload()) {
+     std::move(callback).Run(true);
+     if (!on_can_download_decided_callback_.is_null())
+       on_can_download_decided_callback_.Run(true);
+diff --git a/components/permissions/permission_request_manager.cc b/components/permissions/permission_request_manager.cc
+index 6da8a8a..89334c8 100644
+--- a/components/permissions/permission_request_manager.cc
++++ b/components/permissions/permission_request_manager.cc
+@@ -61,7 +61,6 @@
+ #include "content/public/browser/web_contents.h"
+ #include "third_party/blink/public/mojom/devtools/inspector_issue.mojom.h"
+ #include "ui/base/window_open_disposition_utils.h"
+-#include "ui/display/screen.h"
+ #include "ui/display/types/display_constants.h"
+ #include "ui/events/event.h"
+ #include "url/gurl.h"
+@@ -189,6 +188,8 @@ tabs::TabInterface* GetTabInterface(content::WebContents* web_contents) {
+ #endif  // BUILDFLAG(IS_ANDROID)
+ }
+ 
++PermissionRequestManager::AppTakesQuestions g_app_takes_questions = nullptr;
++
+ }  // namespace
+ 
+ // PermissionRequestManager ----------------------------------------------------
+@@ -216,6 +217,17 @@ PermissionRequestManager::~PermissionRequestManager() {
+   tab_subscriptions_.clear();
+ }
+ 
++// static
++void PermissionRequestManager::SetAppTakesQuestions(
++    AppTakesQuestions function) {
++  g_app_takes_questions = function;
++}
++
++// static
++bool PermissionRequestManager::CanAsk(content::WebContents* web_contents) {
++  return !g_app_takes_questions || g_app_takes_questions(web_contents);
++}
++
+ void PermissionRequestManager::AddRequest(
+     content::RenderFrameHost* source_frame,
+     std::unique_ptr<PermissionRequest> request) {
+@@ -229,8 +241,10 @@ void PermissionRequestManager::AddRequest(
+     return;
+   }
+ 
+-  if (display::Screen::Get()->IsHeadless()) {
+-    request->PermissionDenied();
++  // Every view belongs to an app, so a screen without a desktop does not mean
++  // that nobody is there. An app that takes no questions is not waited for.
++  if (!CanAsk(web_contents())) {
++    request->Cancelled();
+     return;
+   }
+ 
+diff --git a/components/permissions/permission_request_manager.h b/components/permissions/permission_request_manager.h
+index 0b4b3ba..fca0eb9 100644
+--- a/components/permissions/permission_request_manager.h
++++ b/components/permissions/permission_request_manager.h
+@@ -133,6 +133,13 @@ class PermissionRequestManager
+ 
+   ~PermissionRequestManager() override;
+ 
++  // Tells whether the app of a view takes permission questions. If it does not,
++  // each question ends at once as ignored, on every platform. Without a function
++  // all views are asked.
++  using AppTakesQuestions = bool (*)(content::WebContents* web_contents);
++  static void SetAppTakesQuestions(AppTakesQuestions function);
++  static bool CanAsk(content::WebContents* web_contents);
++
+   // Takes ownership of a new request and adds it to the permission bubble. The
+   // PermissionRequestManager will destroy the request after handling it.
+   // If a bubble is visible when this call is made, the request will be queued
+diff --git a/components/permissions/permission_request_manager_unittest.cc b/components/permissions/permission_request_manager_unittest.cc
+index 17007d1..4b57d75 100644
+--- a/components/permissions/permission_request_manager_unittest.cc
++++ b/components/permissions/permission_request_manager_unittest.cc
+@@ -54,6 +54,8 @@
+ #include "testing/gmock/include/gmock/gmock.h"
+ #include "testing/gtest/include/gtest/gtest.h"
+ #include "third_party/blink/public/mojom/devtools/inspector_issue.mojom.h"
++#include "ui/display/display.h"
++#include "ui/display/screen_base.h"
+ #include "ui/events/base_event_utils.h"
+ #include "ui/events/event.h"
+ #include "url/gurl.h"
+@@ -309,6 +311,66 @@ TEST_F(PermissionRequestManagerTest, SingleRequest) {
+   EXPECT_TRUE(request1_state.granted);
+ }
+ 
++TEST_F(PermissionRequestManagerTest, AsksOnAScreenWithoutADesktop) {
++  class HeadlessScreen : public display::ScreenBase {
++   public:
++    HeadlessScreen() {
++      ProcessDisplayChanged(display::Display(1, gfx::Rect(1, 1)),
++                            /*is_primary=*/true);
++    }
++    gfx::Point GetCursorScreenPoint() override { return gfx::Point(); }
++    bool IsWindowUnderCursor(gfx::NativeWindow window) override {
++      return false;
++    }
++    gfx::NativeWindow GetWindowAtScreenPoint(const gfx::Point& point) override {
++      return gfx::NativeWindow();
++    }
++    display::Display GetDisplayNearestWindow(
++        gfx::NativeWindow window) const override {
++      return GetPrimaryDisplay();
++    }
++    bool IsHeadless() const override { return true; }
++  };
++  display::Screen* const before = display::Screen::SetScreenInstance(nullptr);
++  HeadlessScreen screen;
++  display::Screen::SetScreenInstance(&screen);
++
++  MockPermissionRequest::MockPermissionRequestState state;
++  manager_->AddRequest(web_contents()->GetPrimaryMainFrame(),
++                       CreateRequest(request2_, state.GetWeakPtr()));
++  WaitForBubbleToBeShown();
++  EXPECT_FALSE(state.finished);
++  EXPECT_TRUE(prompt_factory_->is_visible());
++  if (prompt_factory_->is_visible()) {
++    Accept();
++  }
++  EXPECT_TRUE(state.granted);
++
++  display::Screen::SetScreenInstance(nullptr);
++  display::Screen::SetScreenInstance(before);
++}
++
++TEST_F(PermissionRequestManagerTest, EndsAQuestionThatTheAppDoesNotTake) {
++  static const content::WebContents* asked = nullptr;
++  PermissionRequestManager::SetAppTakesQuestions(
++      [](content::WebContents* contents) {
++        asked = contents;
++        return false;
++      });
++  // A hidden view would keep a question that has a taker until it is shown.
++  MockTabSwitchAway();
++  MockPermissionRequest::MockPermissionRequestState state;
++  manager_->AddRequest(web_contents()->GetPrimaryMainFrame(),
++                       CreateRequest(request1_, state.GetWeakPtr()));
++  PermissionRequestManager::SetAppTakesQuestions(nullptr);
++  EXPECT_EQ(web_contents(), asked);
++  asked = nullptr;
++  EXPECT_TRUE(state.finished);
++  EXPECT_TRUE(state.cancelled);
++  EXPECT_FALSE(state.granted);
++  EXPECT_FALSE(manager_->IsRequestInProgress());
++}
++
+ TEST_F(PermissionRequestManagerTest, EmptyOptionsForGeolocation) {
+   base::test::ScopedFeatureList enable_approximate_location{
+       content_settings::features::kApproximateGeolocationPermission};

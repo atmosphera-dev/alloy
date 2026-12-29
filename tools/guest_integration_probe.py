@@ -1154,6 +1154,35 @@ def file_download_selection_retry(client, base, server):
     return dict(native_restart=True, retained_download_metadata=True, final_app_bytes=True)
 
 
+def file_several_downloads(client, base, server):
+    """The app decides about every file, so a page needs no permission for several, twice in a row."""
+    server.download_bytes = b'one-of-several'
+    page = client.page(base, 'files.html'); client.action(op='focus', focused=True)
+    seen = set()
+    for _ in range(2):
+        after = len(client.events); client.click(page['rectangles']['several'])
+        chosen = set()
+        while len(chosen) < 4:
+            chosen.add(client.wait('file-selection', lambda value: value['mode'] == 'download' and
+                                   value['download'] not in chosen, after)['download'])
+        for identity in chosen:
+            finished = client.wait('download-state', lambda value: value['download'] == identity and
+                                   value['state'] in ('complete', 'interrupted', 'cancelled'), after)
+            assert finished['state'] == 'complete', finished
+        assert not chosen & seen, (chosen, seen)
+        seen |= chosen
+    return dict(files=len(seen))
+
+
+def permission_refused(client, base):
+    """A guest has nobody who takes these questions, so the page hears a refusal at once."""
+    page = client.page(base, 'files.html'); client.action(op='focus', focused=True)
+    after = len(client.events); client.click(page['rectangles']['ask'])
+    told = client.title('asked', after)['told']
+    assert told['notifications'] in ('default', 'denied') and told['location'] == 1, told
+    return told
+
+
 def file_download_retirement(client, base, server):
     server.download_bytes = b'pending-app-download' * 65536
     page = client.page(base, 'files.html'); client.action(op='focus', focused=True)
@@ -1260,7 +1289,9 @@ def file_checks(base, server):
             ('native-file-download-retirement', lambda client: file_download_retirement(client, base, server)),
             ('native-file-download-pause-resume', lambda client: file_download_controls(client, base, server)),
             ('native-file-download-cancel-picker', lambda client: file_download_cancel_picker(client, base)),
-            ('native-file-download-range-resume', lambda client: file_download_resume(client, base, server))]
+            ('native-file-download-range-resume', lambda client: file_download_resume(client, base, server)),
+            ('native-several-downloads', lambda client: file_several_downloads(client, base, server)),
+            ('native-permission-refused', lambda client: permission_refused(client, base))]
 
 
 def native_grants(out, evidence):

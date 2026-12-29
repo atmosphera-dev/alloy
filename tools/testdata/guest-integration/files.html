@@ -12,6 +12,7 @@
 <div id="filePaste" contenteditable>File paste target</div>
 <button id="largeWrite">Large native write</button>
 <button id="recursive">Remove retained child's parent</button>
+<button id="several">Several downloads</button><button id="ask">Ask for permissions</button>
 <iframe id="peer"></iframe>
 <script>
 const state={kind:'ready',serial:0};let fileHandle,retainedUpload;let sharedReady=false;
@@ -46,6 +47,11 @@ action('share',async()=>{if(!sharedReady)throw new Error('child not ready');peer
 action('change',async()=>{peer.src='/files-child.html?replacement=1';});
 action('download',async()=>{const a=document.createElement('a');const marker=new URLSearchParams(location.search).get('downloadCase');
  a.href='/file-download.bin'+(marker?'?case='+encodeURIComponent(marker):'');a.download='download.bin';a.click();report('download-started');});
+action('several',async()=>{for(let i=0;i<4;++i){const a=document.createElement('a');
+ a.href='/file-download.bin?'+i;a.download='download.bin';a.click();}report('several-started');});
+action('ask',async()=>{const told={notifications:await Notification.requestPermission(),
+ location:await new Promise(done=>navigator.geolocation.getCurrentPosition(()=>done('granted'),error=>done(error.code)))};
+ report('asked',{told});});
 // Selection and the new write permission use distinct gestures, rather than
 // racing the picker's activation reconciliation against createWritable.
 action('locks',async()=>{const writer=await fileHandle.createWritable();

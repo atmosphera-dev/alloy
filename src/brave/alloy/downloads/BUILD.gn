@@ -1,0 +1,49 @@
+# SPDX-FileCopyrightText: 2026 Alex Indigo
+# SPDX-License-Identifier: LGPL-3.0-or-later
+import("//testing/test.gni")
+
+source_set("downloads") {
+  sources = [
+    "download_answers.cc",
+    "download_answers.h",
+  ]
+  public_deps = [
+    "//base",
+    "//components/download/public/common:public",
+  ]
+}
+
+# Our own tests, and Chromium's of the files that our patches change.
+test("alloy_download_unittests") {
+  sources = [
+    "//components/download/internal/common/download_file_unittest.cc",
+    "//components/download/public/common/download_file_utils_unittest.cc",
+    "//components/permissions/permission_request_manager_unittest.cc",
+    "download_answers_unittest.cc",
+  ]
+  deps = [
+    ":downloads",
+    "//base",
+    "//base/test:test_support",
+    "//components/content_settings/core/common",
+    "//components/download/public/common:public",
+    "//components/download/public/common:test_support",
+    "//components/omnibox/common",
+    "//components/permissions",
+    "//components/permissions:test_support",
+    "//components/prefs:test_support",
+    "//components/services/quarantine/public/mojom",
+    "//components/test:run_all_unittests",
+    "//components/ukm:test_support",
+    "//components/ukm/content",
+    "//components/unified_consent",
+    "//components/user_prefs",
+    "//content/test:test_support",
+    "//crypto",
+    "//net",
+    "//testing/gmock",
+    "//testing/gtest",
+    "//ui/display",
+    "//ui/events",
+  ]
+}

@@ -20,6 +20,7 @@ test("alloy_download_unittests") {
     "//components/download/public/common/download_file_utils_unittest.cc",
     "//components/permissions/permission_request_manager_unittest.cc",
     "download_answers_unittest.cc",
+    "test_main.cc",
   ]
   deps = [
     ":downloads",
@@ -33,7 +34,7 @@ test("alloy_download_unittests") {
     "//components/permissions:test_support",
     "//components/prefs:test_support",
     "//components/services/quarantine/public/mojom",
-    "//components/test:run_all_unittests",
+    "//components/test:test_support",
     "//components/ukm:test_support",
     "//components/ukm/content",
     "//components/unified_consent",
@@ -41,6 +42,7 @@ test("alloy_download_unittests") {
     "//content/test:test_support",
     "//crypto",
     "//net",
+    "//services/network/public/mojom",
     "//testing/gmock",
     "//testing/gtest",
     "//ui/display",

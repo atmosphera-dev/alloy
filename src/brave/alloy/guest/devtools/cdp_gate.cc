@@ -37,8 +37,10 @@ constexpr auto kDomainGroups = std::to_array<std::string_view>({
 // Default-deny allowlist of guest-permitted CDP methods. Excluded explicitly:
 // Input.*, Target.*, Browser.*, Tracing.*, Profiler.*, HeapProfiler.*,
 // Storage.*, DOM.setFileInputFiles, DOM.getFileInfo, Page.setDownloadBehavior,
-// Page.printToPDF, Page.startScreencast, Page.close, and
-// Network.loadNetworkResource. IO allows read/close only.
+// Page.printToPDF, Page.startScreencast, Page.close,
+// Network.loadNetworkResource, and what Chromium keeps for trusted clients:
+// Runtime.getHeapUsage, Runtime.getIsolateId and Runtime.terminateExecution.
+// IO allows read/close only.
 constexpr auto kAllowedMethods = std::to_array<std::string_view>({
     // Runtime
     "Runtime.addBinding",
@@ -50,8 +52,6 @@ constexpr auto kAllowedMethods = std::to_array<std::string_view>({
     "Runtime.enable",
     "Runtime.evaluate",
     "Runtime.getExceptionDetails",
-    "Runtime.getHeapUsage",
-    "Runtime.getIsolateId",
     "Runtime.getProperties",
     "Runtime.globalLexicalScopeNames",
     "Runtime.queryObjects",
@@ -63,7 +63,6 @@ constexpr auto kAllowedMethods = std::to_array<std::string_view>({
     "Runtime.setAsyncCallStackDepth",
     "Runtime.setCustomObjectFormatterEnabled",
     "Runtime.setMaxCallStackSizeToCapture",
-    "Runtime.terminateExecution",
     // Log
     "Log.clear",
     "Log.disable",
@@ -354,6 +353,11 @@ std::string_view ExplicitRefusalMessage(std::string_view method,
   if (method == "Page.printToPDF" || method == "Page.startScreencast") {
     return "File-writing Page.printToPDF and Page.startScreencast are "
            "disabled in guest sessions";
+  }
+  if (method == "Runtime.getHeapUsage" || method == "Runtime.getIsolateId" ||
+      method == "Runtime.terminateExecution") {
+    return "Chromium allows this method to trusted DevTools clients only; a "
+           "guest channel is not one";
   }
   if (method == "Page.close") {
     return "Page.close is disabled in guest sessions; use AlloyGuestView::Close";

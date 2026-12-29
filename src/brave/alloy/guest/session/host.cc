@@ -54,6 +54,7 @@
 #include <utility>
 
 #include "base/barrier_closure.h"
+#include "base/functional/callback_helpers.h"
 #include "base/check.h"
 #include "base/files/file_path.h"
 #include "base/memory/weak_ptr.h"
@@ -1213,23 +1214,31 @@ class NativeView final : public CefClient,
     order_->Sent(route);
     return edits_.Sent(route.target);
   }
-  void Settle(const ActionRoute& route, const ActionRoute& next, std::function<void()> settled) {
+  Question Settle(const ActionRoute& route, const ActionRoute& next, std::function<void()> settled) {
     switch (route.way) {
-      case ActionRoute::Way::kInput: SettleInput(next, std::move(settled)); return;
+      case ActionRoute::Way::kInput: return SettleInput(next, std::move(settled));
       case ActionRoute::Way::kElement:
-        if (accessibility_) accessibility_->WhenPerformed(route.target, std::move(settled));
-        else settled();
-        return;
-      case ActionRoute::Way::kEdit: edits_.WhenAnswered(route.target, std::move(settled)); return;
+        if (accessibility_) return accessibility_->WhenPerformed(route.target, std::move(settled));
+        settled();
+        return {};
+      case ActionRoute::Way::kEdit: return edits_.WhenAnswered(route.target, std::move(settled));
     }
   }
   // Pointer events can wait in the browser for the widget they hit, also in a
   // page with one widget: the browser keeps earlier pages. This question queues
-  // behind them. It is answered at once when there are none.
-  void SettleInput(const ActionRoute& next, std::function<void()> settled) {
-    auto sent = base::BindOnce([](base::WeakPtr<NativeView> view, ActionRoute next, std::function<void()> settled) {
-      if (view) view->SettleSentInput(next, std::move(settled));
-    }, weak_.GetWeakPtr(), next, std::move(settled));
+  // behind them. It is answered at once when there are none. Neither it nor a ping
+  // can be taken back, so they only know |Settled| weakly.
+  using Settled = std::weak_ptr<const std::function<void()>>;
+  static void Run(const Settled& settled) { if (const auto held = settled.lock()) (*held)(); }
+  Question SettleInput(const ActionRoute& next, std::function<void()> settled) {
+    const auto held = std::make_shared<const std::function<void()>>(std::move(settled));
+    AskInput(next, held);
+    return Question(base::DoNothingWithBoundArgs(held));
+  }
+  void AskInput(const ActionRoute& next, const Settled& settled) {
+    auto sent = base::BindOnce([](base::WeakPtr<NativeView> view, ActionRoute next, Settled settled) {
+      if (view) view->SettleSentInput(next, settled);
+    }, weak_.GetWeakPtr(), next, settled);
     auto* contents = static_cast<content::WebContentsImpl*>(web_contents());
     auto* root = contents ? static_cast<content::RenderWidgetHostViewBase*>(contents->GetRenderWidgetHostView()) : nullptr;
     auto* router = contents ? contents->GetInputEventRouter() : nullptr;
@@ -1239,18 +1248,19 @@ class NativeView final : public CefClient,
            std::optional<gfx::PointF>) { std::move(sent).Run(); }, std::move(sent)));
   }
   // A ping queues behind all input that the widget's main thread still has.
-  void SettleSentInput(const ActionRoute& next, std::function<void()> settled) {
+  void SettleSentInput(const ActionRoute& next, const Settled& settled) {
+    if (settled.expired()) return;  // The question was dropped.
     const auto widgets = Widgets();
     const bool queued = std::ranges::any_of(widgets, [](auto* widget) {
       return widget->input_router()->HasPendingEvents();
     });
-    if (!PageMustHandleInput(next, widgets.size(), queued)) { settled(); return; }
+    if (!PageMustHandleInput(next, widgets.size(), queued)) { Run(settled); return; }
     // What is queued now leaves after this ping, so it needs another one.
     auto answered = queued ? base::BindPostTaskToCurrentDefault(base::BindOnce(
-        [](base::WeakPtr<NativeView> view, ActionRoute next, std::function<void()> settled) {
-          if (view) view->SettleSentInput(next, std::move(settled));
-        }, weak_.GetWeakPtr(), next, std::move(settled)))
-        : base::BindOnce([](std::function<void()> settled) { settled(); }, std::move(settled));
+        [](base::WeakPtr<NativeView> view, ActionRoute next, Settled settled) {
+          if (view) view->SettleSentInput(next, settled);
+        }, weak_.GetWeakPtr(), next, settled))
+        : base::BindOnce([](Settled settled) { Run(settled); }, settled);
     const auto all = base::BarrierClosure(widgets.size(), std::move(answered));
     for (auto* widget : widgets)
       widget->GetWidgetInputHandler()->PingMainThread(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
@@ -1295,7 +1305,7 @@ class NativeView final : public CefClient,
   const std::shared_ptr<ViewReferee> referee_;
   const std::shared_ptr<ActionOrder> order_ = std::make_shared<ActionOrder>(
       [this](const ActionRoute& route, const ActionRoute& next, std::function<void()> settled) {
-        Settle(route, next, std::move(settled));
+        return Settle(route, next, std::move(settled));
       });
   UnansweredActions edits_;
   stream::View stream_;

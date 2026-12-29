@@ -4,7 +4,9 @@
 #define BRAVE_ALLOY_GUEST_ACCESSIBILITY_MODEL_H_
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
+#include <vector>
 #include "base/values.h"
 namespace alloy::guest::accessibility {
 // Portable app-side validation. A gap invalidates action admission until a new
@@ -13,14 +15,23 @@ class Model {
  public:
   enum class Result { kApplied, kOld, kResync };
   Result Apply(const base::DictValue& update);
+  // |context| with every tree, or with the named ones only.
   base::DictValue Snapshot(const base::DictValue& context) const;
+  base::DictValue Delta(const base::DictValue& context, const std::vector<std::string>& ids) const;
+  // The tree as it is now. An update that does not list it keeps the same object.
+  std::shared_ptr<const base::DictValue> Find(const std::string& id) const;
   void Clear();
   bool ready() const { return ready_; }
   uint64_t sequence() const { return sequence_; }
  private:
+  // Never changed once it is in the forest, so forests can share it.
+  struct Tree {
+    std::shared_ptr<const base::DictValue> value;
+    std::vector<std::string> hosted;  // The trees of the frames in it.
+  };
   bool ready_ = false;
   uint64_t sequence_ = 0;
-  std::map<std::string, base::DictValue> trees_;
+  std::map<std::string, Tree> trees_;
 };
 bool ValidateTree(const base::DictValue& tree);
 

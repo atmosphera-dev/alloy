@@ -45,6 +45,24 @@ class GuestDevToolsProbe(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 probe.channel_history(rows(*kinds), 1)
 
+    def test_every_listed_method_is_sent_once_and_in_a_working_order(self):
+        methods = probe.listed_methods()
+        order = probe.sending_order(methods)
+        self.assertEqual(sorted(order), sorted(methods))
+        place = {method: index for index, method in enumerate(order)}
+        for earlier, later in (('DOM.enable', 'CSS.enable'), ('CSS.enable', 'CSS.addRule'),
+                               ('CSS.addRule', 'DOM.getDocument'), ('DOM.getDocument', 'Page.navigate'),
+                               ('Page.navigate', 'Page.reload'), ('Page.stopLoading', 'DOM.disable')):
+            self.assertLess(place[earlier], place[later])
+
+    def test_only_words_about_trust_count_as_such_a_refusal(self):
+        for message in ('Runtime.getHeapUsage is not allowed for untrusted clients',
+                        'Locale override is only available to trusted clients'):
+            self.assertEqual(probe.trust_refusal(dict(error=dict(code=-32000, message=message))), message)
+        for reply in (dict(result={}), dict(error=dict(message='No dialog is showing')),
+                      dict(error=dict(message='untrustedclients'))):
+            self.assertIsNone(probe.trust_refusal(reply))
+
     def test_fixture_serves_pages_and_named_bodies(self):
         with probe.fixture_server() as (port, requests):
             base = f'http://127.0.0.1:{port}'

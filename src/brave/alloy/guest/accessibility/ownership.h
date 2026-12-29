@@ -26,8 +26,8 @@ class Connector final : public content::WebContentsObserver {
   void SetOwner(Owner owner);
   void GeometryChanged();
   // Runs |handled| when the page has performed every action sent to |tree|.
-  void WhenPerformed(const std::string& tree, std::function<void()> handled) {
-    unanswered_.WhenAnswered(tree, std::move(handled));
+  [[nodiscard]] Question WhenPerformed(const std::string& tree, std::function<void()> handled) {
+    return unanswered_.WhenAnswered(tree, std::move(handled));
   }
   void Retire();
   void Call(Owner owner, const std::string& operation, const std::string& payload,
@@ -48,6 +48,8 @@ class Connector final : public content::WebContentsObserver {
   content::RenderFrameHost* Frame(const ui::AXTreeID& id) const;
   // The document that this frame of the page shows now.
   content::RenderFrameHost* PageFrame(content::FrameTreeNodeId node) const;
+  // A snapshot starts over: after a start, and for a new owner or geometry. Anything
+  // else tells the difference, also when a frame or the focus comes or goes.
   void Publish(bool snapshot, const ui::AXTreeID& id = ui::AXTreeIDUnknown(),
                const ui::AXUpdatesAndEvents* events = nullptr);
   // Makes the page describe itself for the first time.

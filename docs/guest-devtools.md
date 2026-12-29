@@ -72,7 +72,8 @@ Allowed domains: `Runtime`, `Log`, `DOM`, `CSS`, `Page`, `Network`, `Fetch`,
 | 5 | `Page.printToPDF`, `Page.startScreencast` | Use the guest stream or `Page.captureScreenshot`, which returns its image in the reply |
 | 6 | `Network.loadNetworkResource` | It would fetch outside any page |
 | 7 | `Page.close` | Use `AlloyGuestView::Close` |
-| 8 | Other domains and unlisted methods | Not reviewed for guests |
+| 8 | `Runtime.terminateExecution`, `Runtime.getIsolateId`, `Runtime.getHeapUsage` | Chromium allows them to trusted clients only, and a guest channel is not one. To bound a script use the `timeout` of `Runtime.evaluate`; for memory use `Performance.getMetrics` |
+| 9 | Other domains and unlisted methods | Not reviewed for guests |
 
 The guest attaches as an untrusted Chromium DevTools client without local file
 access. This is a second barrier behind the allowlist. Navigating to `file:`

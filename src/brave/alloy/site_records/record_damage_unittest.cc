@@ -369,7 +369,9 @@ TEST_F(RecordDamageTest, NoObjectOfASiteKeepsTheProfileFromOpening) {
         std::string data, more;
         const auto first = Load(kA, "data", &data), second = Load(kA, "more", &more);
         EXPECT_TRUE(first == FileStatus::kIntegrity || second == FileStatus::kIntegrity) << path;
-        if (first == FileStatus::kOk) EXPECT_EQ(Old(kA), data);
+        if (first == FileStatus::kOk) {
+          EXPECT_EQ(Old(kA), data);
+        }
       }
       ExpectLost(kA);
       ExpectWhole(kB);

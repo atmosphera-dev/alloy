@@ -2,6 +2,10 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/site_records/site_pref_store.h"
 
+#include <map>
+
+#include "base/files/file_enumerator.h"
+#include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/command_line.h"
 #include "base/functional/bind.h"
@@ -366,6 +370,203 @@ TEST_F(SitePrefStoreTest, AuthenticatedWrongOwnerCannotBecomeProfileConfiguratio
   const base::Value* original = nullptr;
   ASSERT_TRUE(raw->GetValue("values", &original));
   EXPECT_TRUE(original->GetDict().FindDict(kPermission));
+}
+
+// Damage in the record of one site. The settings of all others are read and saved.
+class SitePrefStoreDamageTest : public SitePrefStoreTest {
+ protected:
+  static constexpr char kPair[] = "profile.content_settings.exceptions.storage_access";
+  RecordInfo Record(const GURL& site) {
+    RecordInfo record;
+    EXPECT_EQ(FileStatus::kOk, files_->ResolveRecord(site, url::Origin::Create(site), false, &record));
+    return record;
+  }
+  base::FilePath DirectoryOf(const GURL& site) {
+    return path_.AppendASCII(ObjectName(Record(site).directory));
+  }
+  static std::map<base::FilePath, std::string> Content(const base::FilePath& directory) {
+    std::map<base::FilePath, std::string> files;
+    base::FileEnumerator scan(directory, false, base::FileEnumerator::FILES);
+    for (auto path = scan.Next(); !path.empty(); path = scan.Next())
+      EXPECT_TRUE(base::ReadFileToString(path, &files[path]));
+    return files;
+  }
+  static void Damage(const base::FilePath& directory) {
+    for (auto [path, bytes] : Content(directory)) {
+      bytes[bytes.size() / 2] ^= 1;
+      ASSERT_TRUE(base::WriteFile(path, bytes));
+    }
+  }
+  static void PutBack(const std::map<base::FilePath, std::string>& files) {
+    for (const auto& [path, bytes] : files) ASSERT_TRUE(base::WriteFile(path, bytes));
+  }
+  void Lock() {
+    CloseNative();
+    ASSERT_EQ(FileStatus::kOk, files_->Lock());
+    files_.reset();
+  }
+  void Unlock() {
+    ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(path_, SettingsKey(), &files_));
+    Open();
+  }
+  // Replaces the settings of a site by something that the file layer finds nothing
+  // wrong with.
+  void WriteRaw(const GURL& site, base::DictValue values) {
+    auto raw = base::MakeRefCounted<RecordPrefStore>(files_,
+        files_->Capability(Record(site).id, StorePurpose::kSiteSettings), StorePurpose::kSiteSettings,
+        "preferences", base::BindRepeating([](FileStatus) {}));
+    ASSERT_EQ(PersistentPrefStore::PREF_READ_ERROR_NONE, raw->ReadPrefs());
+    raw->SetValue("values", base::Value(std::move(values)), 0);
+    ASSERT_EQ(FileStatus::kOk, raw->Flush());
+  }
+  // A rule for `b_` below `a_`, kept in the record of `b_`. That it is one to keep says
+  // only the list in the record of `a_`.
+  void AddPair() {
+    base::DictValue rules;
+    rules.Set("https://beta.test:443,https://one.alpha.test:443", base::DictValue().Set("setting", 1));
+    store_->SetValue(kPair, base::Value(std::move(rules)), 0);
+    ASSERT_EQ(FileStatus::kOk, store_->Flush());
+    ASSERT_TRUE(Shard(b_).FindDict(kPair));
+  }
+};
+
+TEST_F(SitePrefStoreDamageTest, TheOthersAreReadAndSavedBesideASiteDamagedFromTheStart) {
+  Populate();
+  const auto directory = DirectoryOf(a_);
+  Lock();
+  const auto whole = Content(directory);
+  Damage(directory);
+  const auto broken = Content(directory);
+  Unlock();
+  EXPECT_TRUE(Record(a_).damaged);
+  EXPECT_EQ(CONTENT_SETTING_BLOCK, Permission(b_));
+  EXPECT_EQ("dark", prefs_->GetString("appearance.theme"));
+  EXPECT_FALSE(store_->RecordWorkingStateAdmitted("alpha.test"));
+  EXPECT_TRUE(store_->RecordWorkingStateAdmitted("beta.test"));
+  Permission(b_, CONTENT_SETTING_ALLOW);
+  prefs_->SetString("appearance.theme", "light");
+  EXPECT_EQ(FileStatus::kOk, store_->Flush());
+  EXPECT_EQ(FileStatus::kOk, store_->last_status());
+  // A value for the damaged site refuses nobody, and is not saved.
+  Permission(a_, CONTENT_SETTING_BLOCK);
+  Zoom("beta.test", 3.5);
+  EXPECT_EQ(FileStatus::kOk, store_->Flush());
+  EXPECT_EQ(FileStatus::kIntegrity, store_->SetFirstPartyEmbeds(a_, {c_}));
+  EXPECT_EQ(FileStatus::kOk, store_->last_status());
+  EXPECT_TRUE(errors_.empty());
+  EXPECT_EQ(broken, Content(directory));
+  Lock();
+  PutBack(whole);
+  Unlock();
+  EXPECT_EQ(CONTENT_SETTING_ALLOW, Permission(a_));
+  EXPECT_TRUE(store_->IsConsideredFirstParty(a_, b_));
+  EXPECT_EQ(CONTENT_SETTING_ALLOW, Permission(b_));
+  EXPECT_EQ(3.5, prefs_->GetDict(kZoom).FindDict("x")->FindDict("beta.test")->FindDouble("zoom_level"));
+  EXPECT_EQ("light", prefs_->GetString("appearance.theme"));
+}
+
+// Whatever finds the damage first: a save that has to write the site itself, one that
+// does not, or somebody else.
+TEST_F(SitePrefStoreDamageTest, TheOthersAreSavedWhenASiteIsDamagedMeanwhile) {
+  Populate();
+  const auto directory = DirectoryOf(a_);
+  const auto whole = Content(directory);
+  Damage(directory);
+  Permission(a_, CONTENT_SETTING_BLOCK);
+  Permission(b_, CONTENT_SETTING_ALLOW);
+  EXPECT_EQ(FileStatus::kOk, store_->Flush());
+  EXPECT_TRUE(Record(a_).damaged);
+  EXPECT_EQ(FileStatus::kOk, files_->failure());
+  // What was read before stays in effect until the end of the session.
+  EXPECT_EQ(CONTENT_SETTING_BLOCK, Permission(a_));
+  prefs_->SetString("appearance.theme", "light");
+  EXPECT_EQ(FileStatus::kOk, store_->Flush());
+  EXPECT_TRUE(errors_.empty());
+  Lock();
+  PutBack(whole);
+  Unlock();
+  EXPECT_EQ(CONTENT_SETTING_ALLOW, Permission(a_));
+  EXPECT_EQ(CONTENT_SETTING_ALLOW, Permission(b_));
+  EXPECT_EQ("light", prefs_->GetString("appearance.theme"));
+}
+
+TEST_F(SitePrefStoreDamageTest, ARuleForTwoSitesOutlivesTheDamageOfTheOther) {
+  Populate();
+  AddPair();
+  const auto directory = DirectoryOf(a_);
+  Lock();
+  const auto whole = Content(directory);
+  Damage(directory);
+  Unlock();
+  EXPECT_TRUE(Record(a_).damaged);
+  // The healthy site is not taken for a damaged one, and saving it keeps the rule.
+  EXPECT_FALSE(Record(b_).damaged);
+  Zoom("beta.test", 3.5);
+  ASSERT_EQ(FileStatus::kOk, store_->Flush());
+  EXPECT_TRUE(Shard(b_).FindDict(kPair));
+  Lock();
+  PutBack(whole);
+  Unlock();
+  EXPECT_FALSE(Record(b_).damaged);
+  EXPECT_TRUE(Shard(b_).FindDict(kPair));
+  EXPECT_TRUE(store_->IsConsideredFirstParty(a_, b_));
+}
+
+TEST_F(SitePrefStoreDamageTest, NonsenseInOneShardIsTheDamageOfItsSite) {
+  Populate();
+  const auto good = Shard(a_);
+  for (int kind = 0; kind < 3; ++kind) {
+    base::DictValue values;
+    if (kind == 0) values.Set(kPermission, "not a dictionary");
+    // Settings of another site, and one of the whole profile.
+    if (kind == 1) values = Shard(b_);
+    if (kind == 2) values.Set("appearance.theme", "stolen");
+    CloseNative();
+    WriteRaw(a_, std::move(values));
+    ASSERT_EQ(FileStatus::kOk, files_->Lock());
+    files_.reset();
+    Unlock();
+    EXPECT_TRUE(Record(a_).damaged) << kind;
+    EXPECT_FALSE(Record(b_).damaged) << kind;
+    EXPECT_EQ(CONTENT_SETTING_BLOCK, Permission(b_));
+    EXPECT_EQ("dark", prefs_->GetString("appearance.theme"));
+    EXPECT_TRUE(errors_.empty());
+    CloseNative();
+    ASSERT_EQ(FileStatus::kOk, files_->Lock());
+    files_.reset();
+    ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(path_, SettingsKey(), &files_));
+    WriteRaw(a_, good.Clone());
+    Open();
+    EXPECT_FALSE(Record(a_).damaged);
+  }
+}
+
+TEST_F(SitePrefStoreDamageTest, SitesAreDeletedBesideAndWithDamage) {
+  Populate();
+  ASSERT_EQ(FileStatus::kOk, store_->SetConsideredFirstParty(b_, a_, true));
+  ASSERT_EQ(FileStatus::kOk, store_->SetConsideredFirstParty(b_, c_, true));
+  Zoom("gamma.test", 1.5);
+  ASSERT_EQ(FileStatus::kOk, store_->Flush());
+  const auto directory = DirectoryOf(a_);
+  Lock();
+  Damage(directory);
+  Unlock();
+  RecordDeletion deletion;
+  ASSERT_EQ(FileStatus::kOk, store_->DeleteSite(c_, {}, &deletion));
+  EXPECT_FALSE(store_->IsConsideredFirstParty(b_, c_));
+  EXPECT_TRUE(base::PathExists(directory));
+  ASSERT_EQ(FileStatus::kOk, store_->DeleteSite(a_, {}, &deletion));
+  EXPECT_FALSE(base::PathExists(directory));
+  EXPECT_EQ(std::string::npos, Text(Shard(b_)).find("alpha.test"));
+  EXPECT_TRUE(errors_.empty());
+  // It starts again, and its settings are saved.
+  Permission(a_, CONTENT_SETTING_ALLOW);
+  ASSERT_EQ(FileStatus::kOk, store_->Flush());
+  EXPECT_TRUE(store_->RecordWorkingStateAdmitted("alpha.test"));
+  Reopen();
+  EXPECT_FALSE(Record(a_).damaged);
+  EXPECT_EQ(CONTENT_SETTING_ALLOW, Permission(a_));
+  EXPECT_EQ(CONTENT_SETTING_BLOCK, Permission(b_));
 }
 
 }  // namespace

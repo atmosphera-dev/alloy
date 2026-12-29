@@ -28,6 +28,15 @@ struct OriginBinding {
             StorageAccess::kWriteRecordFiles) == FileStatus::kOk;
   }
 };
+/// Damage of this database ends the record of its site. Only other faults are the profile's.
+void ReportStoreError(const OriginBinding& state, bool corrupted,
+                      const base::RepeatingCallback<void(FileStatus)>& on_error) {
+  if (corrupted) state.files->ReportDamage(state.record.record());
+  const auto access = state.files->CheckAccess(state.record, StorePurpose::kSiteSettings,
+                                               StorageAccess::kReadRecordFiles);
+  if (access != FileStatus::kIntegrity || state.files->failure() != FileStatus::kOk)
+    on_error.Run(FileStatus::kIo);
+}
 }  // namespace
 
 base::FilePath ManagedOriginDatabasePath(const url::Origin& origin) {
@@ -66,6 +75,17 @@ RecordValueStoreBinding BindOriginValueStore(
             status != FileStatus::kDenied && status != FileStatus::kBusy) error.Run(status);
       }, state, origin, on_error));
   RecordValueStoreBinding result;
+  result.error = base::BindRepeating([](std::shared_ptr<OriginBinding> state,
+      scoped_refptr<base::SequencedTaskRunner> runner, base::RepeatingCallback<void(FileStatus)> error,
+      const value_store::ValueStore::Status& status) {
+    if (status.ok() || status.code == value_store::ValueStore::READ_ONLY) return;
+    // The files can only be asked where it may block.
+    runner->PostTask(FROM_HERE, base::BindOnce(
+        [](std::shared_ptr<OriginBinding> state, bool corrupted,
+           base::RepeatingCallback<void(FileStatus)> error) {
+          ReportStoreError(*state, corrupted, error);
+        }, state, status.IsCorrupted(), error));
+  }, state, runner, std::move(on_error));
   result.runner = std::move(runner);
   result.admitted = base::BindRepeating([](std::shared_ptr<OriginBinding> state) {
     return state->Admitted();
@@ -79,11 +99,6 @@ RecordValueStoreBinding BindOriginValueStore(
         database, &store) != FileStatus::kOk) return nullptr;
     return store;
   }, state, ManagedOriginDatabasePath(origin));
-  result.error = base::BindRepeating([](base::RepeatingCallback<void(FileStatus)> error,
-      const value_store::ValueStore::Status& status) {
-    if (status.code == value_store::ValueStore::READ_ONLY) return;
-    if (!status.ok()) error.Run(status.IsCorrupted() ? FileStatus::kIntegrity : FileStatus::kIo);
-  }, std::move(on_error));
   return result;
 }
 }  // namespace alloy::site_records

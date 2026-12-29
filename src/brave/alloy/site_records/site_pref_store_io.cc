@@ -103,8 +103,23 @@ bool SitePrefStore::Admitted() const {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   if (invalidated_ || status_ != FileStatus::kOk || !files_ ||
       !profile_.Allows(StorePurpose::kProfileSettings, StorageAccess::kReadRecordFiles)) return false;
-  for (const auto& [domain, cap] : capabilities_) if (!cap.active()) return false;
+  for (const auto& [domain, cap] : capabilities_)
+    if (!cap.active() && !ClosedForDamage(cap)) return false;
   return true;
+}
+
+bool SitePrefStore::ClosedForDamage(const RecordCapability& site) const {
+  return files_->CheckAccess(site, StorePurpose::kSiteSettings, StorageAccess::kReadRecordFiles) ==
+      FileStatus::kIntegrity && files_->failure() == FileStatus::kOk;
+}
+bool SitePrefStore::ClosedForDamage(const std::string& owner) const {
+  const auto found = capabilities_.find(owner);
+  return !owner.empty() && found != capabilities_.end() && !found->second.active() &&
+      ClosedForDamage(found->second);
+}
+size_t SitePrefStore::SitesClosedForDamage() const {
+  return std::ranges::count_if(capabilities_,
+      [&](const auto& site) { return ClosedForDamage(site.first); });
 }
 
 bool SitePrefStore::GetValue(std::string_view key, const base::Value** result) const {
@@ -185,7 +200,8 @@ void SitePrefStore::RemoveValuesByPrefixSilently(std::string_view prefix) {
 FileStatus SitePrefStore::Split(const PrefValueMap& values, std::string_view key, const base::Value& value,
                                 std::string_view excluding, Shards* shards,
                                 base::Value* retained,
-                                const content_settings::WebsiteSettingsRegistry* registry) {
+                                const content_settings::WebsiteSettingsRegistry* registry,
+                                Keeps keeps) {
   *retained = value.Clone();
   if (key == kPreferredApps) {
     if (!value.is_list()) return FileStatus::kInvalid;
@@ -299,8 +315,8 @@ FileStatus SitePrefStore::Split(const PrefValueMap& values, std::string_view key
       // must not become profile-private simply because its record key is empty.
       if (owner.empty()) persistent = pair.first.MatchesAllHosts() && pair.second.MatchesAllHosts();
       if (!primary.empty() && !secondary.empty() && primary != secondary) {
-        persistent = ConsideredFirstParty(values, pair.second.ToRepresentativeUrl(),
-                                           pair.first.ToRepresentativeUrl());
+        persistent = keeps(owner, key, entry_key, pair.second.ToRepresentativeUrl(),
+                           pair.first.ToRepresentativeUrl());
       }
       const auto* sharing = registry->Get(
           ContentSettingsType::FEDERATED_IDENTITY_SHARING);
@@ -335,16 +351,27 @@ FileStatus SitePrefStore::Split(const PrefValueMap& values, std::string_view key
   return FileStatus::kOk;
 }
 
-FileStatus SitePrefStore::Build(std::string_view excluding, Shards* shards,
-                                PrefValueMap* retained) const {
-  return BuildValues(values_, excluding, shards, retained, registry_);
+FileStatus SitePrefStore::Build(const PrefValueMap& values, std::string_view excluding,
+                                Shards* shards, PrefValueMap* retained) const {
+  return BuildValues(values, excluding, shards, retained, registry_,
+      [&](const std::string& owner, std::string_view key, const std::string& entry,
+          const GURL& outer, const GURL& embedded) {
+        if (ConsideredFirstParty(values, outer, embedded)) return true;
+        // The list that says so is in the record of the outer site. While that one is
+        // damaged nobody can read it, so what was kept stays as it is.
+        if (!ClosedForDamage(Domain(outer))) return false;
+        const auto saved = persisted_.find(owner);
+        const auto* entries = saved == persisted_.end() ? nullptr : saved->second.FindDict(key);
+        return entries && entries->Find(entry);
+      });
 }
 FileStatus SitePrefStore::BuildValues(const PrefValueMap& values, std::string_view excluding,
                                       Shards* shards, PrefValueMap* retained,
-                                      const content_settings::WebsiteSettingsRegistry* registry) {
+                                      const content_settings::WebsiteSettingsRegistry* registry,
+                                      Keeps keeps) {
   for (const auto& [key, value] : values) {
     base::Value next;
-    const auto status = Split(values, key, value, excluding, shards, &next, registry);
+    const auto status = Split(values, key, value, excluding, shards, &next, registry, keeps);
     if (status != FileStatus::kOk) return status;
     retained->SetValue(key, std::move(next));
   }
@@ -370,7 +397,11 @@ FileStatus SitePrefStore::Prepare(const Shards& shards, std::string_view excludi
       const auto found = capabilities_.find(owner);
       if (found != capabilities_.end()) {
         cap = found->second;
-        if (!cap.active()) return FileStatus::kDenied;
+        if (!cap.active()) {
+          // One site that cannot be written must not refuse the others.
+          if (ClosedForDamage(cap)) continue;
+          return FileStatus::kDenied;
+        }
       } else {
         RecordInfo record;
         const auto url = HostUrl(owner);
@@ -378,6 +409,7 @@ FileStatus SitePrefStore::Prepare(const Shards& shards, std::string_view excludi
         if (status != FileStatus::kOk) return status;
         cap = files_->Capability(record.id, purpose);
         capabilities_.emplace(owner, cap);
+        if (record.damaged) continue;
       }
     }
     base::DictValue envelope;
@@ -389,37 +421,88 @@ FileStatus SitePrefStore::Prepare(const Shards& shards, std::string_view excludi
   return FileStatus::kOk;
 }
 
+FileStatus SitePrefStore::Publish(const Shards& shards, std::string_view excluding,
+    base::FunctionRef<FileStatus(base::span<const SettingsReplacement>)> write) {
+  for (;;) {
+    const auto closed = SitesClosedForDamage();
+    std::map<std::string, std::string> buffers;
+    std::vector<SettingsReplacement> replacements;
+    auto status = Prepare(shards, excluding, &buffers, &replacements);
+    if (status == FileStatus::kOk) status = write(replacements);
+    WipeBuffers(&buffers);
+    if (status != FileStatus::kIntegrity || SitesClosedForDamage() == closed) return status;
+  }
+}
+
+FileStatus SitePrefStore::LoadShard(const std::string& owner, const RecordCapability& cap,
+                                    std::optional<base::DictValue>* values) const {
+  auto shard = base::MakeRefCounted<RecordPrefStore>(files_, cap,
+      owner.empty() ? StorePurpose::kProfileSettings : StorePurpose::kSiteSettings, "preferences",
+      base::BindRepeating([](FileStatus) {}));
+  if (shard->ReadPrefs() != PREF_READ_ERROR_NONE) return shard->last_status();
+  const base::Value* value = nullptr;
+  if (!shard->GetValue("values", &value)) return FileStatus::kOk;
+  if (!value->is_dict()) return FileStatus::kIntegrity;
+  // Authenticate the semantic owner as well as the ciphertext. Misplaced facts must
+  // fail, not silently become an extra copy. Each shard for itself, because later
+  // nobody can tell whose they were. Whether a pair of sites is still listed is a
+  // question to all shards together.
+  PrefValueMap own, retained;
+  for (auto [key, entry] : value->GetDict()) own.SetValue(key, entry.Clone());
+  Shards expected;
+  const auto status = BuildValues(own, {}, &expected, &retained, registry_,
+      [](const std::string&, std::string_view, const std::string&, const GURL&, const GURL&) {
+        return true;
+      });
+  if (status != FileStatus::kOk) return FileStatus::kIntegrity;
+  if (!value->GetDict().empty() &&
+      (expected.size() != 1 || expected.begin()->first != owner ||
+       expected.begin()->second != value->GetDict())) return FileStatus::kIntegrity;
+  *values = value->GetDict().Clone();
+  return FileStatus::kOk;
+}
+
 FileStatus SitePrefStore::Load() {
   if (!Admitted()) return FileStatus::kDenied;
   std::vector<RecordInfo> records;
   auto status = files_->ListRecords(&records);
   if (status != FileStatus::kOk) return status;
   capabilities_[""] = profile_;
+  // Also of a damaged site, whose capability says that it is closed.
   for (const auto& record : records) capabilities_[record.domain] = files_->Capability(record.id, StorePurpose::kSiteSettings);
-  base::DictValue merged;
+  // Damage ends the record of the site, or everything if it is the profile's own.
+  const auto lose = [&](const std::string& owner) {
+    if (!owner.empty()) files_->ReportDamage(capabilities_[owner].record());
+    persisted_.erase(owner);
+    return ClosedForDamage(owner);
+  };
   for (const auto& [owner, cap] : capabilities_) {
-    const auto purpose = owner.empty() ? StorePurpose::kProfileSettings : StorePurpose::kSiteSettings;
-    auto shard = base::MakeRefCounted<RecordPrefStore>(files_, cap, purpose, "preferences",
-        base::BindRepeating([](FileStatus) {}));
-    if (shard->ReadPrefs() != PREF_READ_ERROR_NONE) return shard->last_status();
-    const base::Value* value = nullptr;
-    if (!shard->GetValue("values", &value)) continue;
-    if (!value->is_dict()) return FileStatus::kIntegrity;
-    if (!Merge(&merged, value->GetDict())) return FileStatus::kIntegrity;
-    persisted_[owner] = value->GetDict().Clone();
+    if (ClosedForDamage(owner)) continue;
+    std::optional<base::DictValue> values;
+    status = LoadShard(owner, cap, &values);
+    if ((status == FileStatus::kIntegrity || status == FileStatus::kInvalid) && lose(owner)) continue;
+    if (status != FileStatus::kOk) return status;
+    if (values) persisted_[owner] = std::move(*values);
   }
-  for (auto [key, value] : merged) values_.SetValue(key, std::move(value));
-  // Authenticate the semantic owner as well as the ciphertext. Misplaced site
-  // facts in a profile shard must fail, not silently become an extra copy.
-  Shards expected;
-  PrefValueMap retained;
-  status = Build({}, &expected, &retained);
-  if (status != FileStatus::kOk) return FileStatus::kIntegrity;
-  for (const auto& [owner, value] : persisted_) {
-    const auto found = expected.find(owner);
-    if (found == expected.end() ? !value.empty() : value != found->second) return FileStatus::kIntegrity;
+  // Until the shards fit together. Every round but the last loses one of them.
+  for (;;) {
+    base::DictValue merged;
+    for (const auto& [owner, values] : persisted_)
+      if (!Merge(&merged, values)) return FileStatus::kIntegrity;
+    PrefValueMap values, retained;
+    for (auto [key, value] : merged) values.SetValue(key, std::move(value));
+    Shards expected;
+    if (Build(values, {}, &expected, &retained) != FileStatus::kOk) return FileStatus::kIntegrity;
+    const auto misfit = std::ranges::find_if(persisted_, [&](const auto& shard) {
+      const auto found = expected.find(shard.first);
+      return found == expected.end() ? !shard.second.empty() : shard.second != found->second;
+    });
+    if (misfit == persisted_.end()) {
+      values_.Swap(&values);
+      return FileStatus::kOk;
+    }
+    if (const auto owner = misfit->first; !lose(owner)) return FileStatus::kIntegrity;
   }
-  return FileStatus::kOk;
 }
 
 PersistentPrefStore::PrefReadError SitePrefStore::ReadPrefs() {
@@ -444,12 +527,9 @@ FileStatus SitePrefStore::FlushImpl() {
   if (!dirty_) return FileStatus::kOk;
   Shards shards;
   PrefValueMap retained;
-  auto status = Build({}, &shards, &retained);
-  std::map<std::string, std::string> buffers;
-  std::vector<SettingsReplacement> replacements;
-  if (status == FileStatus::kOk) status = Prepare(shards, {}, &buffers, &replacements);
-  if (status == FileStatus::kOk) status = files_->ReplaceSettings(replacements);
-  WipeBuffers(&buffers);
+  auto status = Build(values_, {}, &shards, &retained);
+  if (status == FileStatus::kOk) status = Publish(shards, {},
+      [&](base::span<const SettingsReplacement> changed) { return files_->ReplaceSettings(changed); });
   if (status != FileStatus::kOk) return Fail(status);
   persisted_ = std::move(shards);
   dirty_ = false;
@@ -512,6 +592,7 @@ FileStatus SitePrefStore::SetConsideredFirstParty(const GURL& outer, const GURL&
   if (!initialized_ || !Admitted()) return FileStatus::kDenied;
   const auto outer_domain = Domain(outer), embedded_domain = Domain(embedded);
   if (outer_domain.empty() || embedded_domain.empty()) return FileStatus::kInvalid;
+  if (ClosedForDamage(outer_domain)) return FileStatus::kIntegrity;
   std::vector<std::string> previous;
   const auto status = GetFirstPartyEmbeds(outer, &previous);
   if (status != FileStatus::kOk) return status;
@@ -538,6 +619,7 @@ FileStatus SitePrefStore::SetFirstPartyEmbeds(const GURL& outer, const std::vect
   if (!initialized_ || !Admitted()) return FileStatus::kDenied;
   auto replacement = embed_list::Canonicalize(outer, embedded);
   if (!replacement) return FileStatus::kInvalid;
+  if (ClosedForDamage(replacement->outer)) return FileStatus::kIntegrity;
   return ReplaceFirstPartyEmbeds(replacement->outer, std::move(replacement->embedded));
 }
 
@@ -629,12 +711,9 @@ FileStatus SitePrefStore::PublishValue(std::string_view key, base::Value value,
   candidate.SetValue(key, std::move(value));
   Shards shards;
   PrefValueMap retained;
-  auto status = BuildValues(candidate, {}, &shards, &retained, registry_);
-  std::map<std::string, std::string> buffers;
-  std::vector<SettingsReplacement> replacements;
-  if (status == FileStatus::kOk) status = Prepare(shards, {}, &buffers, &replacements);
-  if (status == FileStatus::kOk) status = files_->ReplaceSettings(replacements);
-  WipeBuffers(&buffers);
+  auto status = Build(candidate, {}, &shards, &retained);
+  if (status == FileStatus::kOk) status = Publish(shards, {},
+      [&](base::span<const SettingsReplacement> changed) { return files_->ReplaceSettings(changed); });
   if (status != FileStatus::kOk) return Fail(status);
   timer_.Stop();
   dirty_ = false;
@@ -691,12 +770,11 @@ FileStatus SitePrefStore::RetireSelectedRecord(const RecordInfo& record,
   if (principal.is_empty() || Domain(principal) != owner) return FileStatus::kInvalid;
   Shards shards;
   PrefValueMap retained;
-  auto status = Build(owner, &shards, &retained);
-  std::map<std::string, std::string> buffers;
-  std::vector<SettingsReplacement> replacements;
-  if (status == FileStatus::kOk) status = Prepare(shards, owner, &buffers, &replacements);
-  if (status == FileStatus::kOk) status = files_->RetireRecordWithSettings(record.id, replacements, ticket,
-      unchanged_visit);
+  auto status = Build(values_, owner, &shards, &retained);
+  if (status == FileStatus::kOk) status = Publish(shards, owner,
+      [&](base::span<const SettingsReplacement> changed) {
+        return files_->RetireRecordWithSettings(record.id, changed, ticket, unchanged_visit);
+      });
   if (status == FileStatus::kOk) {
     timer_.Stop();
     dirty_ = false;
@@ -705,7 +783,6 @@ FileStatus SitePrefStore::RetireSelectedRecord(const RecordInfo& record,
     RetireAdmission();
     Install(&retained, true, true);
   }
-  WipeBuffers(&buffers);
   if (unchanged_visit && (status == FileStatus::kBusy || status == FileStatus::kNotFound)) return status;
   return status == FileStatus::kOk ? status : Fail(status);
 }
@@ -724,7 +801,11 @@ FileStatus SitePrefStore::PruneSnapshot(base::DictValue values, std::string_view
   PrefValueMap input, output;
   for (auto [key, value] : values) input.SetValue(key, std::move(value));
   Shards shards;
-  const auto status = BuildValues(input, excluding, &shards, &output);
+  // Only what is left matters here, not where it would be kept.
+  const auto status = BuildValues(input, excluding, &shards, &output, nullptr,
+      [](const std::string&, std::string_view, const std::string&, const GURL&, const GURL&) {
+        return false;
+      });
   if (status != FileStatus::kOk) return status;
   for (const auto& [key, value] : output) retained->Set(key, value.Clone());
   return FileStatus::kOk;

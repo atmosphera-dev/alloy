@@ -170,7 +170,9 @@ class SitePrefStore::IO {
       state.status = files_->ResolveRecord(site, url::Origin::Create(site), false, &record);
       if (state.status == FileStatus::kOk) state.status = files_->RecordSize(record.id, &state.record_size);
       if (state.status == FileStatus::kOk) state.records.push_back(std::move(record));
-      else if (state.status != FileStatus::kNotFound && !IsAdmissionRefusal(state.status))
+      // Damage of one site is an answer about that site, and no failure of this store.
+      else if (state.status != FileStatus::kNotFound && !IsAdmissionRefusal(state.status) &&
+               (state.status != FileStatus::kIntegrity || files_->failure() != FileStatus::kOk))
         state.failure = state.status;
     }
     state.ticket = ticket;

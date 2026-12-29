@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/site_records/encrypted_profile.h"
 
+#include "base/files/file_enumerator.h"
+#include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/bind.h"
 #include "base/test/bind.h"
@@ -168,6 +170,44 @@ TEST_F(SiteRecordDecayTest, UnlockPrunesWholeExpiredRecordAndReferencesBeforePub
   EXPECT_FALSE(old.active()); EXPECT_TRUE(pending->KeysClearedForTesting());
   EXPECT_EQ(FileStatus::kDenied, pending->FlushBuffered());
   EXPECT_EQ(FileStatus::kDenied, pending->Write(0, base::as_byte_span(std::string_view("late"))));
+}
+// The unlock reads the settings of all sites to forget one of them.
+TEST_F(SiteRecordDecayTest, ADamagedSiteNeitherStopsDecayNorEscapesIt) {
+  auto prefs = Prefs();
+  for (const auto& site : {a_, b_, c_})
+    ASSERT_EQ(FileStatus::kOk, prefs->SetFirstPartyEmbeds(site, {GURL("https://listed.test/")}));
+  prefs.reset(); tasks_.RunUntilIdle();
+  const auto now = DecayNowMicros();
+  ASSERT_EQ(FileStatus::kOk, files_->RecordVisit(Site(a_).id, now));
+  ASSERT_EQ(FileStatus::kOk, files_->RecordVisit(Site(b_).id, now - 3'600'000'000));
+  ASSERT_EQ(FileStatus::kOk, files_->RecordVisit(Site(c_).id, now));
+  const auto directory = path_.AppendASCII(ObjectName(Site(a_).directory));
+  ASSERT_EQ(FileStatus::kOk, profile_->SetDecayPolicy({1'800'000'000}));
+  const auto unlocked = [&] {
+    files_.reset();
+    ASSERT_EQ(FileStatus::kOk, profile_->Lock());
+    ASSERT_EQ(FileStatus::kOk, profile_->Unlock(source_));
+    files_ = profile_->files(); profile_->BindNativeDecay(files_, [] {});
+  };
+  const auto domains = [&] {
+    std::vector<RecordInfo> records; std::set<std::string> found;
+    EXPECT_EQ(FileStatus::kOk, files_->ListRecords(&records));
+    for (const auto& record : records) found.insert(record.domain);
+    return found;
+  };
+  base::FileEnumerator scan(directory, false, base::FileEnumerator::FILES);
+  for (auto path = scan.Next(); !path.empty(); path = scan.Next())
+    ASSERT_TRUE(base::WriteFile(path, "damaged"));
+  unlocked();
+  EXPECT_EQ((std::set<std::string>{"alpha.test", "gamma.test"}), domains());
+  EXPECT_TRUE(Site(a_).damaged);
+  EXPECT_TRUE(base::PathExists(directory));
+  // Its own time is up, too.
+  ASSERT_EQ(FileStatus::kOk, files_->RecordVisit(Site(c_).id, DecayNowMicros() + 1));
+  ASSERT_EQ(FileStatus::kOk, profile_->SetDecayPolicy({1}));
+  unlocked();
+  EXPECT_FALSE(domains().contains("alpha.test"));
+  EXPECT_FALSE(base::PathExists(directory));
 }
 TEST_F(SiteRecordDecayTest, NeverVisitedUsesCreationAndFutureVisitsClampOnce) {
   const auto created = Site(a_);

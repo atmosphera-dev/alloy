@@ -279,6 +279,59 @@ TEST_F(SitePrefStoreAsyncTest, RecordSizeFollowsQueuedWritesAndCreatesNothing) {
   EXPECT_EQ(FileStatus::kOk, store_->last_status());
 }
 
+TEST_F(SitePrefStoreAsyncTest, QuestionsAboutADamagedSiteAreAnsweredForThatSiteOnly) {
+  std::vector<FileStatus> errors;
+  store_ = base::MakeRefCounted<SitePrefStore>(files_, base::BindLambdaForTesting(
+      [&](FileStatus status) { errors.push_back(status); }));
+  Initialize();
+  for (const auto& site : {a_, b_})
+    ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(site, {c_}));
+  RecordInfo record;
+  ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), false, &record));
+  files_->ReportDamage(record.id);
+  std::vector<FileStatus> sizes;
+  for (const auto& site : {a_, b_})
+    store_->GetRecordSizeAsync(site, {}, base::BindLambdaForTesting(
+        [&](FileStatus status, std::string, uint64_t) { sizes.push_back(status); }));
+  store_->RecordVisitAsync(a_, 1);
+  store_->RecordVisitAsync(b_, 1);
+  tasks_.RunUntilIdle();
+  EXPECT_EQ((std::vector<FileStatus>{FileStatus::kIntegrity, FileStatus::kOk}), sizes);
+  EXPECT_FALSE(store_->BindManagedOrigin(url::Origin::Create(a_)));
+  EXPECT_TRUE(store_->BindManagedOrigin(url::Origin::Create(b_)));
+  SharedPreferenceRemainsWritable("dark");
+  EXPECT_TRUE(errors.empty());
+}
+
+TEST_F(SitePrefStoreAsyncTest, ADamagedManagedDatabaseIsTheDamageOfItsSite) {
+  std::vector<FileStatus> errors;
+  store_ = base::MakeRefCounted<SitePrefStore>(files_, base::BindLambdaForTesting(
+      [&](FileStatus status) { errors.push_back(status); }));
+  Initialize();
+  const auto origin = url::Origin::Create(a_);
+  ManagedValue(origin, "policy", true);
+  auto binding = store_->BindManagedOrigin(origin); ASSERT_TRUE(binding);
+  tasks_.RunUntilIdle();
+  // It holds something else than a database.
+  binding->error.Run(value_store::ValueStore::Status(value_store::ValueStore::CORRUPTION, "nonsense"));
+  tasks_.RunUntilIdle();
+  RecordInfo record;
+  ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, origin, false, &record));
+  EXPECT_TRUE(record.damaged);
+  EXPECT_FALSE(binding->admitted.Run());
+  // What still fails because of that is no new fault.
+  binding->error.Run(value_store::ValueStore::Status(value_store::ValueStore::OTHER_ERROR, "closed"));
+  tasks_.RunUntilIdle();
+  EXPECT_TRUE(errors.empty());
+  ManagedValue(url::Origin::Create(b_), "other", true);
+  auto other = store_->BindManagedOrigin(url::Origin::Create(b_)); ASSERT_TRUE(other);
+  tasks_.RunUntilIdle();
+  // An I/O error of a healthy site is one of the disk.
+  other->error.Run(value_store::ValueStore::Status(value_store::ValueStore::OTHER_ERROR, "disk"));
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(std::vector<FileStatus>{FileStatus::kIo}, errors);
+}
+
 TEST_F(SitePrefStoreAsyncTest, RecordSizeIsCancelledWhenADeletionCameAfterTheFirstPart) {
   Initialize(); ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {b_}));
   const auto since = store_->admission();

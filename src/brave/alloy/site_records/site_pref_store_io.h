@@ -4,8 +4,10 @@
 #define BRAVE_ALLOY_SITE_RECORDS_SITE_PREF_STORE_IO_H_
 
 #include <map>
+#include <optional>
 #include <set>
 #include <vector>
+#include "base/functional/function_ref.h"
 #include "base/memory/raw_ptr.h"
 
 #include "brave/alloy/site_records/embed_list_settings.h"
@@ -82,19 +84,37 @@ class SitePrefStore final : public PersistentPrefStore {
  private:
   ~SitePrefStore() override;
   using Shards = std::map<std::string, base::DictValue>;
+  // Whether a setting |entry| of |key| that |owner| holds for |embedded| below |outer|
+  // is one to keep, or ends with the session.
+  using Keeps = base::FunctionRef<bool(const std::string& owner, std::string_view key,
+      const std::string& entry, const GURL& outer, const GURL& embedded)>;
   bool Admitted() const;
+  // The site's record is closed for damage. It keeps its settings on disk as they are,
+  // and all others go on without it.
+  bool ClosedForDamage(const RecordCapability& site) const;
+  bool ClosedForDamage(const std::string& owner) const;
+  size_t SitesClosedForDamage() const;
   FileStatus Load();
+  // The settings of one site, or of the profile for an empty |owner|. kIntegrity also
+  // for settings that belong to somebody else.
+  FileStatus LoadShard(const std::string& owner, const RecordCapability& cap,
+                       std::optional<base::DictValue>* values) const;
   FileStatus Fail(FileStatus status);
   static FileStatus Split(const PrefValueMap& values, std::string_view key, const base::Value& value,
                    std::string_view excluding, Shards* shards, base::Value* retained,
-                   const content_settings::WebsiteSettingsRegistry* registry);
-  FileStatus Build(std::string_view excluding, Shards* shards, PrefValueMap* retained) const;
+                   const content_settings::WebsiteSettingsRegistry* registry, Keeps keeps);
+  FileStatus Build(const PrefValueMap& values, std::string_view excluding, Shards* shards,
+                   PrefValueMap* retained) const;
   static FileStatus BuildValues(const PrefValueMap& values, std::string_view excluding,
                         Shards* shards, PrefValueMap* retained,
-                        const content_settings::WebsiteSettingsRegistry* registry = nullptr);
+                        const content_settings::WebsiteSettingsRegistry* registry, Keeps keeps);
   FileStatus Prepare(const Shards& shards, std::string_view excluding,
                      std::map<std::string, std::string>* buffers,
                      std::vector<SettingsReplacement>* replacements);
+  // Hands |write| what differs from the disk. Damage that this finds costs its site
+  // only: the others are written without it.
+  FileStatus Publish(const Shards& shards, std::string_view excluding,
+      base::FunctionRef<FileStatus(base::span<const SettingsReplacement>)> write);
   FileStatus FlushImpl();
   FileStatus RetireSelectedRecord(const RecordInfo& record, base::UnguessableToken* ticket,
                                  std::optional<int64_t> unchanged_visit);

@@ -1827,6 +1827,16 @@
       "patch": "chromium/0341-guest-time-zone-and-locale.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0360-ask-the-app-on-every-screen.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0360-answer-questions-nobody-takes.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

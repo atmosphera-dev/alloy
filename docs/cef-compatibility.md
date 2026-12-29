@@ -125,7 +125,7 @@ settings](guard-api.md) for Alloy's app-owned networking and policy APIs.
 | 87 | `CefRequestContext::SetWebsiteSetting` | Retained with Alloy qualification | A stored setting does not supply a missing service or local phishing provider. |
 | 88 | `CefPermissionHandler::OnRequestMediaAccessPermission` | Runtime-curtailed | Does not grant native mic/camera access or replace display capture policy. Use the shared [capture API](capture.md). |
 | 89 | `CefMediaAccessCallback::Continue` | Runtime-curtailed | Cannot bypass provider-only capture; WebRTC traffic and local discovery are governed separately. |
-| 90 | `CefPermissionHandler::OnShowPermissionPrompt` | Retained with Alloy qualification | OSR has no default Chrome prompt. A grant cannot restore missing services or override the guard. |
+| 90 | `CefPermissionHandler::OnShowPermissionPrompt` | Retained with Alloy qualification | Asked on every platform, also `headless`. OSR has no default Chrome prompt: without a handler, or if it returns false, the answer is `IGNORE` at once. A grant cannot restore missing services or override the guard. |
 | 91 | `CefPermissionPromptCallback::Continue` | Retained with Alloy qualification | Resolves web permission only; it cannot enable multicast discovery or admit denied traffic. |
 | 92 | `CEF_CONTENT_SETTING_TYPE_BACKGROUND_FETCH` | Runtime-curtailed | Enum retained; granting it cannot admit Background Fetch service traffic. |
 | 93 | `CEF_CONTENT_SETTING_TYPE_DIRECT_SOCKETS` | Runtime-curtailed | Enum retained; permission does not admit the raw-socket service owner. |

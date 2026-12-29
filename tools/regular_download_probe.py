@@ -71,8 +71,23 @@ KINDS = {
                SMALL),
     'popup': (BUTTON % f"window.open('/{SECRET_PATH}/attachment','w','width=320,height=240')", BODY),
 }
+SEVERAL = 9
+ASK = f"""
+const ask = {{
+  notifications: () => Notification.requestPermission(),
+  location: () => new Promise(done => navigator.geolocation.getCurrentPosition(
+    () => done('granted'), error => done(error.code === 1 ? 'denied' : 'error ' + error.code))),
+  clipboard: () => navigator.clipboard.readText().then(() => 'granted'),
+  windows: () => getScreenDetails().then(() => 'granted'),
+}};
+let next = 'none';
+const answer = what => ask[what]().catch(error => error.name).then(text => console.log(`answer ${{what}} ${{text}}`));
+{BUTTON % 'answer(next)'}"""
 SCRIPTS = {
     'none': '',
+    'ask': ASK,
+    'several': BUTTON % (f"for(let i=0;i<{SEVERAL};++i){{const a=document.createElement('a');"
+                         f"a.href='/{SECRET_PATH}/bytes?'+i;a.download='{SECRET_NAME}-'+i+'.bin';a.click()}}"),
     'held': f"{LINK}a.href='/{SECRET_PATH}/held';a.download='{SECRET_NAME}.bin'",
     'held-attachment': f"{LINK}a.href='/{SECRET_PATH}/attachment/held'",
     'held-popup': BUTTON % f"window.open('/{SECRET_PATH}/attachment/held','w','width=320,height=240')",
@@ -139,6 +154,19 @@ def site_server():
             self.end_headers()
             self.wfile.write(body)
 
+        def start(self, body, path, offset=0, **headers):
+            """The headers of a file, or of its rest."""
+            self.send_response(206 if offset else 200)
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Length', str(len(body) - offset))
+            if offset:
+                self.send_header('Content-Range', f'bytes {offset}-{len(body) - 1}/{len(body)}')
+            if '/attachment/' in path:
+                self.send_header('Content-Disposition', f'attachment; filename="{SECRET_NAME}.bin"')
+            for name, value in headers.items():
+                self.send_header(name.replace('_', '-'), value)
+            self.end_headers()
+
         def do_GET(self):
             url = urlsplit(self.path)
             if url.path == '/page':
@@ -156,12 +184,7 @@ def site_server():
                 self.reply(BODY, 'text/plain',
                            Content_Disposition=f'attachment; filename="{SECRET_NAME}.txt"')
             elif url.path.endswith('/held'):
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/octet-stream')
-                self.send_header('Content-Length', str(len(BODY)))
-                if '/attachment/' in url.path:
-                    self.send_header('Content-Disposition', f'attachment; filename="{SECRET_NAME}.bin"')
-                self.end_headers()
+                self.start(BODY, url.path)
                 try:
                     self.wfile.write(BODY[:len(BODY) // 2])
                     self.wfile.flush()
@@ -206,6 +229,8 @@ class Missing(AssertionError):
 
 
 class App:
+    platform = 'headless'
+
     def __init__(self, binary, library, root, bus=None, data=None, switches=(), extra=None):
         self.root = root
         folders = {name: root / name for name in ('home', 'config', 'data', 'cache', 'tmp', 'run')}
@@ -218,9 +243,11 @@ class App:
             'XDG_RUNTIME_DIR': str(folders['run']), 'TMPDIR': str(folders['tmp']),
             'DBUS_SESSION_BUS_ADDRESS': bus or 'disabled:', **(extra or {}),
         }
+        if self.platform == 'x11':
+            environment.update({name: os.environ[name] for name in ('DISPLAY', 'XAUTHORITY')})
         self.errors = (root / 'stderr.log').open('ab')
         self.process = subprocess.Popen(
-            [binary, data or root / 'app', '--ozone-platform=headless', '--disable-gpu',
+            [binary, data or root / 'app', f'--ozone-platform={self.platform}', '--disable-gpu',
              '--disable-gpu-compositing', *switches], cwd=library, env=environment, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=self.errors, text=True, bufsize=1)
         self.events = []
@@ -443,10 +470,10 @@ def start_held(case, app, view='view', kind='held', **options):
     return app.wait('update', view, lambda row: row['received'] > 0 and row['path'])
 
 
-def both_requests(run):
+def both_requests(run, kind='held'):
     """Once for a request of the page, once for a page load that became a download."""
-    return {'': lambda case, app: run(case, app, 'held'),
-            '-attachment': lambda case, app: run(case, app, 'held-attachment')}
+    return {'': lambda case, app: run(case, app, kind),
+            '-attachment': lambda case, app: run(case, app, kind + '-attachment')}
 
 
 def given_up(case):
@@ -529,6 +556,79 @@ def server_lost(case, app, kind):
     assert app.wait('loaded', 'view', after=after)['status'] == 200
     app.answers('view')
     app.quit()
+
+
+# Row 3: what a page asks the user goes to the app, on every platform.
+QUESTIONS = dict(location=1 << 8, notifications=1 << 15, clipboard=1 << 4, windows=1 << 23)
+SEVERAL_DOWNLOADS = 1 << 14
+
+
+def page_asks(app, what):
+    """Asks from a click and returns what the page was told."""
+    after = len(app.events)
+    app.send('script', 'view', code=f"next = '{what}'; console.log('next ' + next)")
+    app.wait('console', 'view', lambda row: row['text'] == f'next {what}', after)
+    app.send('click', 'view')
+    said = app.wait('console', 'view', lambda row: row['text'].startswith(f'answer {what} '), after)
+    asked = [row['permissions'] for row in app.events[after:] if row['event'] == 'question']
+    return said['text'].split(' ', 2)[2], asked
+
+
+def permission_question(how):
+    def run(case, app):
+        case.context(app)
+        case.view(app, 'ask')
+        app.ask('policy', 'view', 'policy', allowed=True, answer='save', questions=how)
+        told = {}
+        for what, permission in QUESTIONS.items():
+            if how == 'accept' and what == 'location':
+                continue  # Nobody here knows where this machine is.
+            told[what], asked = page_asks(app, what)
+            # Like a private window, a context that keeps nothing refuses notifications itself.
+            reaches_app = how != 'none' and (what != 'notifications' or case.mode == 'encrypted')
+            assert asked == ([permission] if reaches_app else []), (what, asked, told)
+            assert (told[what] == 'granted') == (reaches_app and how == 'accept'), told
+        if how == 'none' and case.mode == 'encrypted':
+            # A question that somebody takes would wait until the view is shown.
+            app.ask('hide', 'view', 'hidden')
+            after = len(app.events)
+            app.send('script', 'view', code="answer('notifications')")
+            app.wait('console', 'view', lambda row: row['text'].startswith('answer notifications '), after)
+        app.answers('view')
+        app.quit()
+        return told
+    return run
+
+
+def several_downloads(how):
+    """One click starts nine downloads. All but the first need the app's permission."""
+    def click(case, app, view, folder, answers):
+        case.view(app, 'several', view, folder=folder)
+        app.ask('policy', view, 'policy', allowed=True, answer='save', questions=answers)
+        app.send('click', view)
+        expected = SEVERAL if answers == 'accept' else 1
+        done = set()
+        while len(done) < expected:
+            done.add(app.wait('update', view, lambda row: row['state'] == 'complete' and
+                              row['id'] not in done)['id'])
+        app.answers(view)
+        assert len(app.seen('can-download', view)) == SEVERAL, app.seen('can-download', view)
+        assert len(app.seen('before-download', view)) == expected, app.seen('before-download', view)
+        files = case.files(folder)
+        assert list(files.values()) == [BODY] * expected, {name: len(data) for name, data in files.items()}
+        return [row['permissions'] for row in app.seen('question', view)]
+
+    def run(case, app):
+        case.context(app)
+        asked = click(case, app, 'view', case.folder, how)
+        assert asked == ([] if how == 'none' else [SEVERAL_DOWNLOADS]), asked
+        # A refusal of the user counts for the site. That nobody answered does not.
+        if how in ('none', 'decline'):
+            assert click(case, app, 'later', case.root / 'later', 'accept') == [SEVERAL_DOWNLOADS]
+        elif how == 'deny':
+            assert click(case, app, 'later', case.root / 'later', 'deny') == []
+        app.quit()
+    return run
 
 
 # Row 3: notifications and background sync, allowed by the app.
@@ -1245,6 +1345,8 @@ CASES = {
         ('cancelled', cancelled), ('paused', paused), ('view-closed', view_closed),
         ('context-released', context_released), ('app-ended', app_ended),
         ('server-lost', server_lost)) for suffix, run in both_requests(check).items()},
+    **{f'several-downloads-{how}': several_downloads(how) for how in ('accept', 'deny', 'decline', 'none')},
+    **{f'permission-question-{how}': permission_question(how) for how in ('accept', 'deny', 'decline', 'none')},
     'page-notification': notification_case(page_notification, daemon=False),
     'page-notification-service': notification_case(page_notification, daemon=True),
     'worker-notification': notification_case(worker_notification, daemon=False),
@@ -1328,6 +1430,8 @@ def main():
     parser.add_argument('--case', action='append', choices=CASES)
     parser.add_argument('--mode', action='append', choices=MODES)
     parser.add_argument('--jobs', type=int, default=4)
+    parser.add_argument('--platform', choices=('headless', 'x11'), default='headless',
+                        help='x11 needs a display: xvfb-run -a python3 ...')
     parser.add_argument('--library', type=Path, help='run against another copy of the built runtime')
     args = parser.parse_args()
     evidence = args.evidence.resolve()
@@ -1341,6 +1445,7 @@ def main():
         validate_output(WORK, args.out.resolve(), REPO)
         compile_consumer(SUPPORT / 'regular_download_probe.cc', binary, args.out.resolve(), evidence)
     context = dict(binary=binary, library=library, evidence=evidence)
+    App.platform = args.platform
     names, modes = args.case or list(CASES), args.mode or list(MODES)
     with ThreadPoolExecutor(args.jobs) as pool:
         rows = list(pool.map(lambda pair: run_case(context, *pair),

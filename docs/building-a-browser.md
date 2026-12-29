@@ -282,7 +282,7 @@ with main-frame `LoadURL` and browser `GoBack`, `GoForward`, `Reload` and
 | 4 | `CefDownloadHandler` | Choose the save destination with `OnBeforeDownload`; show progress, interruption and cancellation via `OnDownloadUpdated`. A download ends with the view that started it, so keep that view open until it completes. Alloy shows no download UI. |
 | 5 | `CefContextMenuHandler`, `CefDialogHandler` | Present context menus and mediate file selection and uploads in the owning view. |
 | 6 | `CefKeyboardHandler` | Handle browser shortcuts without swallowing ordinary page input or feeding duplicate events. |
-| 7 | `CefJSDialogHandler`, `CefPermissionHandler` | Present script dialogs, unload confirmation and supported non-capture web permission prompts. |
+| 7 | `CefJSDialogHandler`, `CefPermissionHandler` | Present script dialogs, unload confirmation and supported non-capture web permission prompts. See [Permission questions](#permission-questions). |
 
 On shutdown, stop admitting new work and detach input, capture and app
 requests. For regular browsers call `CloseBrowser(false)` and keep the CEF
@@ -293,6 +293,23 @@ call `Close()` and wait for the session `OnClosed` after endpoints retire and
 children are reaped. Escalate to `Terminate()` only if unload hangs; Alloy
 chooses no timeout. In a hybrid app drain both lifecycles before app exit.
 See the [133-entry CEF boundary](cef-compatibility.md) and [guest mode](guest-mode.md).
+
+#### Permission questions
+
+`OnShowPermissionPrompt` is asked on every platform, also with
+`--ozone-platform=headless`. Return true and call `Continue`, now or later.
+
+- **A question that you took must be answered.** Until then the page waits, and
+  so do all later questions of that view.
+- Without a `CefPermissionHandler`, or if you return false, the answer is
+  `CEF_PERMISSION_RESULT_IGNORE` at once: nothing is granted and no refusal is
+  stored for the site. After you returned false four times for the same question,
+  Chromium stops asking on behalf of that site for a while.
+- `ACCEPT` and `DENY` are stored as the site's setting. `SetContentSetting` with
+  `CEF_CONTENT_SETTING_VALUE_DEFAULT` on the request context takes one back.
+- `CEF_PERMISSION_TYPE_MULTIPLE_DOWNLOADS` comes when a page starts a second
+  download without another click. After a refusal, or `IGNORE`, the view refuses
+  the downloads of that site until your app navigates it.
 
 ## Building a multi-tenant / multi-account browser
 

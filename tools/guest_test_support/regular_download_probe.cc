@@ -24,6 +24,7 @@
 #include "include/cef_dialog_handler.h"
 #include "include/cef_download_handler.h"
 #include "include/cef_parser.h"
+#include "include/cef_permission_handler.h"
 #include "include/cef_request_handler.h"
 #include "include/cef_resource_request_handler.h"
 #include "include/cef_response_filter.h"
@@ -217,6 +218,7 @@ class View final : public CefClient,
                    public CefDownloadHandler,
                    public CefLifeSpanHandler,
                    public CefLoadHandler,
+                   public CefPermissionHandler,
                    public CefRenderHandler {
  public:
   View(std::string name, std::string folder, CefRefPtr<Requests> requests = nullptr)
@@ -228,6 +230,9 @@ class View final : public CefClient,
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
+  CefRefPtr<CefPermissionHandler> GetPermissionHandler() override {
+    return questions == "none" ? nullptr : this;
+  }
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return requests; }
 
@@ -344,6 +349,19 @@ class View final : public CefClient,
     if (answer == "save") callback->Continue(folder_ + "/" + suggested.ToString(), false);
     return true;  // Any other answer drops the callback, which cancels.
   }
+
+  // "decline" leaves the question to the engine.
+  bool OnShowPermissionPrompt(CefRefPtr<CefBrowser>, uint64_t, const CefString&,
+                              uint32_t permissions,
+                              CefRefPtr<CefPermissionPromptCallback> callback) override {
+    auto fields = Event("question", name_);
+    fields->SetInt("permissions", static_cast<int>(permissions));
+    Emit(fields);
+    if (questions == "decline") return false;
+    callback->Continue(questions == "accept" ? CEF_PERMISSION_RESULT_ACCEPT
+                                             : CEF_PERMISSION_RESULT_DENY);
+    return true;
+  }
   void OnDownloadUpdated(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem> item,
                          CefRefPtr<CefDownloadItemCallback> callback) override {
     controls[static_cast<int>(item->GetId())] = callback;
@@ -376,6 +394,7 @@ class View final : public CefClient,
   const CefRefPtr<Requests> requests;
   bool allowed = true;
   std::string answer = "save";
+  std::string questions = "none";
   std::string upload;
   std::map<int, CefRefPtr<CefDownloadItemCallback>> controls;
 
@@ -681,6 +700,9 @@ void Perform(const std::string& line) {
     // The answer to the second call follows whatever the first one did.
     view->browser()->GetMainFrame()->ViewSource();
     view->browser()->GetMainFrame()->GetSource(new Source(name));
+  } else if (verb == "hide") {
+    view->browser()->GetHost()->WasHidden(true);
+    EmitResult("hidden", name, true);
   } else if (verb == "point") {
     view->Point();
   } else if (verb == "app-download") {
@@ -693,6 +715,7 @@ void Perform(const std::string& line) {
   } else if (verb == "policy") {
     view->allowed = command->GetBool("allowed");
     view->answer = text("answer");
+    if (command->HasKey("questions")) view->questions = text("questions");
     EmitResult("policy", name, true);
   } else if (verb == "upload") {
     view->upload = text("path");

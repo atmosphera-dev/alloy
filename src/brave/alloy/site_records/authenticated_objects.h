@@ -154,6 +154,12 @@ enum class PublishFence {
   kObsoleteDirectorySynced,
   kRecordDirectoryUnlinked,
   kRecordDirectorySynced,
+  // A new profile has a directory, is complete, or is in its place.
+  kProfileStarted,
+  kProfileComplete,
+  kProfileMoved,
+  // What is left of an earlier creation is locked, and not looked at yet.
+  kUnfinishedLocked,
 };
 
 // Used by fault-injection tests; the production default is empty. The path is
@@ -248,7 +254,27 @@ class ObjectDirectory {
   // An unexpected name/type is an integrity error, never followed or ignored.
   FileStatus CleanupRoot(const std::set<ObjectId>& live_directories);
   FileStatus RemoveChild(const ObjectId& name);
+
+  // A new profile is made beside its place and appears there only once it is
+  // complete, whatever ends the process before. Refuses an existing |path|.
+  // kCommitUncertain: it is there, but might not survive a loss of power.
+  FileStatus MoveTo(const base::FilePath& path);
+  // Where the profile for |path| is made. Such names are for this alone, so
+  // nothing with one is ever a profile that somebody has completed.
+  static base::FilePath UnfinishedPlace(const base::FilePath& path);
+  static bool IsUnfinishedPlace(const base::FilePath& path);
+  // A child follows its parent.
+  void MovedInto(const ObjectDirectory& parent) {
+    path_ = parent.path_.Append(path_.BaseName());
+  }
+  // Removes what an ended process left of a profile it was making. kBusy while
+  // another one still does. Anything that no profile holds stays and is
+  // reported. |path| is an UnfinishedPlace().
+  static FileStatus RemoveUnfinished(const base::FilePath& path);
+
   void SetFaultForTesting(FileFault fault);
+  // Also for what no caller can reach yet: directories opened from now on.
+  static void SetFaultOfNewDirectoriesForTesting(FileFault fault);
   // Counts every step of every publication, for this directory and its children.
   // Whoever waits for a slow disk can tell that it still works.
   std::shared_ptr<const std::atomic<uint64_t>> steps() const { return steps_; }
@@ -256,6 +282,7 @@ class ObjectDirectory {
 
  private:
   ObjectDirectory(base::FilePath path, base::File directory);
+  static FileFault& FaultOfNewDirectories();
   FileStatus Fault(PublishFence fence, const base::FilePath& path) const;
   std::shared_ptr<std::atomic<uint64_t>> steps_ =
       std::make_shared<std::atomic<uint64_t>>(0);
@@ -281,7 +308,7 @@ class ObjectDirectory {
   FileStatus CreateStaged(BatchObject& object, bool* no_descriptor);
 
   static constexpr size_t kStagingLimit = 8 * 1024 * 1024;
-  const base::FilePath path_;
+  base::FilePath path_;
   base::File directory_;
   FileFault fault_;
   // Ciphertext only, in creation order: children before the pages naming them.

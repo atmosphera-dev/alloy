@@ -11,6 +11,7 @@
 #include <tuple>
 #include <utility>
 
+#include "base/files/file_util.h"
 #include "brave/alloy/site_records/commit_barrier.h"
 #include "brave/alloy/site_records/encrypted_tree.h"
 #include "url/gurl.h"
@@ -297,7 +298,7 @@ struct RecordFileSystem::Impl {
     SecretKey naming_key;
     std::vector<uint8_t> binding;
     std::vector<uint8_t> wrapped_key;
-    std::unique_ptr<RecordCapabilityIssuer> issuer;
+    std::shared_ptr<RecordCapabilityIssuer> issuer;
     std::unique_ptr<ObjectDirectory> objects;
     ObjectRef names;
     bool dirty = false;
@@ -335,8 +336,10 @@ struct RecordFileSystem::Impl {
   mutable CommitBarrier mutex;
   // The last publication of this process contains what these holders did.
   std::optional<uint64_t> published_through;
-  bool open = true;
-  FileStatus failure = FileStatus::kOk;
+  // Written behind the barrier. The main thread asks for them at any time and
+  // must not wait for what is being written to the disk.
+  std::atomic<bool> open{true};
+  std::atomic<FileStatus> failure{FileStatus::kOk};
   SecretKey profile_key;
   SecretKey lookup_key;
   SecretKey catalogue_key;
@@ -356,13 +359,15 @@ struct RecordFileSystem::Impl {
   // Set before Lock() waits for the mutex, so a running cleanup gives way.
   std::atomic<bool> locking{false};
   std::function<void()> leftover_observer;
+  // Never held while anything is written.
+  std::mutex failure_mutex;
   std::function<void(FileStatus)> failure_observer;
   FileFault fault;
   std::optional<size_t> staging_limit;
   std::function<DiskSpace()> free_space;
 
   FileStatus Admission() const {
-    return !open ? FileStatus::kDenied : failure;
+    return !open ? FileStatus::kDenied : failure.load();
   }
 
   void WipeKeys() {
@@ -383,8 +388,13 @@ struct RecordFileSystem::Impl {
   void CloseWith(FileStatus status) {
     WipeKeys();
     if (failure != FileStatus::kOk) return;
-    failure = status;
-    if (failure_observer) std::exchange(failure_observer, nullptr)(status);
+    std::function<void(FileStatus)> observer;
+    {
+      std::lock_guard lock(failure_mutex);
+      failure = status;
+      observer = std::exchange(failure_observer, nullptr);
+    }
+    if (observer) observer(status);
   }
 
   FileStatus Observe(FileStatus status) {
@@ -439,7 +449,7 @@ struct RecordFileSystem::Impl {
         base::as_byte_span(std::string_view("alloy-namespace-v1")));
     record.naming_key = DeriveKey(record.key, record.binding,
         base::as_byte_span(std::string_view("alloy-native-naming-v1")));
-    record.issuer = std::make_unique<RecordCapabilityIssuer>(
+    record.issuer = std::make_shared<RecordCapabilityIssuer>(
         profile, record.info.id, record.info.generation, StorageMode::kEncrypted);
   }
 
@@ -1183,7 +1193,9 @@ struct RecordFileSystem::Impl {
 };
 
 RecordFileSystem::RecordFileSystem(std::unique_ptr<Impl> impl)
-    : impl_(std::move(impl)), steps_(impl_->root->steps()) {}
+    : impl_(std::move(impl)),
+      profile_issuer_(impl_->records.at(impl_->private_record)->issuer),
+      steps_(impl_->root->steps()) {}
 RecordFileSystem::~RecordFileSystem() {
   Lock();
 }
@@ -1192,10 +1204,23 @@ FileStatus RecordFileSystem::Create(const base::FilePath& path,
                                      SecretKey profile_key,
                                      std::vector<uint8_t> public_bootstrap,
                                      std::shared_ptr<RecordFileSystem>* out) {
-  auto impl = std::make_unique<Impl>(std::move(profile_key));
-  auto status = ObjectDirectory::Open(path, true, true, &impl->root);
-  if (status != FileStatus::kOk) {
+  // Made beside its place, so that nobody ever finds a part of a profile there.
+  const auto place = path.StripTrailingSeparators();
+  if (ObjectDirectory::IsUnfinishedPlace(place)) {
+    return FileStatus::kInvalid;
+  }
+  if (base::IsLink(place) || base::PathExists(place)) {
+    return FileStatus::kExists;
+  }
+  const auto unfinished = ObjectDirectory::UnfinishedPlace(place);
+  auto status = ObjectDirectory::RemoveUnfinished(unfinished);
+  if (status != FileStatus::kOk && status != FileStatus::kNotFound) {
     return status;
+  }
+  auto impl = std::make_unique<Impl>(std::move(profile_key));
+  status = ObjectDirectory::Open(unfinished, true, true, &impl->root);
+  if (status != FileStatus::kOk) {
+    return status == FileStatus::kExists ? FileStatus::kBusy : status;
   }
   impl->profile = base::UnguessableToken::Create();
   impl->public_bootstrap = std::move(public_bootstrap);
@@ -1209,8 +1234,21 @@ FileStatus RecordFileSystem::Create(const base::FilePath& path,
     status = impl->Commit();
   }
   if (status == FileStatus::kOk) {
+    status = impl->root->MoveTo(place);
+  }
+  if (status == FileStatus::kOk) {
+    impl->catalogue_objects->MovedInto(*impl->root);
+    for (const auto& [_, record] : impl->records) {
+      record->objects->MovedInto(*impl->root);
+    }
+  }
+  if (status == FileStatus::kOk) {
     *out = std::shared_ptr<RecordFileSystem>(
         new RecordFileSystem(std::move(impl)));
+  } else {
+    // The next creation does this again if it can't be done now.
+    impl.reset();
+    std::ignore = ObjectDirectory::RemoveUnfinished(unfinished);
   }
   return status;
 }
@@ -1305,23 +1343,25 @@ FileStatus RecordFileSystem::Lock() {
 }
 
 bool RecordFileSystem::unlocked() const {
-  std::lock_guard lock(impl_->mutex);
   return impl_->Admission() == FileStatus::kOk;
 }
 uint64_t RecordFileSystem::written_steps() const {
   return *steps_;
 }
 FileStatus RecordFileSystem::failure() const {
-  std::lock_guard lock(impl_->mutex);
   return impl_->failure;
 }
 void RecordFileSystem::SetFailureObserver(std::function<void(FileStatus)> observer) {
-  std::lock_guard lock(impl_->mutex);
-  if (impl_->failure == FileStatus::kOk) impl_->failure_observer = std::move(observer);
-  else if (observer) observer(impl_->failure);
+  {
+    std::lock_guard lock(impl_->failure_mutex);
+    if (impl_->failure == FileStatus::kOk) {
+      impl_->failure_observer = std::move(observer);
+      return;
+    }
+  }
+  if (observer) observer(impl_->failure);
 }
 base::UnguessableToken RecordFileSystem::profile_id() const {
-  std::lock_guard lock(impl_->mutex);
   return impl_->Admission() == FileStatus::kOk ? impl_->profile
                                               : base::UnguessableToken();
 }
@@ -1564,12 +1604,9 @@ RecordCapability RecordFileSystem::Capability(base::UnguessableToken id,
 }
 
 RecordCapability RecordFileSystem::ProfileCapability(StorePurpose purpose) {
-  std::lock_guard lock(impl_->mutex);
-  const auto found = impl_->records.find(impl_->private_record);
-  return impl_->Admission() == FileStatus::kOk &&
-                 found != impl_->records.end() && PersistentStoreTag(purpose) &&
+  return unlocked() && PersistentStoreTag(purpose) &&
                  IsProfileStorePurpose(purpose)
-             ? found->second->issuer->Issue(purpose) : RecordCapability();
+             ? profile_issuer_->Issue(purpose) : RecordCapability();
 }
 
 FileStatus RecordFileSystem::RecordKeyEnvelopePathForTesting(

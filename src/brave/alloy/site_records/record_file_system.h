@@ -88,6 +88,9 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
   // failure is never reported as a successful durable close. Destructor is an
   // emergency wipe, not a substitute for handling native Close/Sync errors.
   FileStatus Lock();
+  // unlocked(), failure(), SetFailureObserver(), profile_id() and
+  // ProfileCapability() never wait for the disk: the main thread asks them while
+  // others write.
   bool unlocked() const;
   // Goes up with every step of what is written to the disk. Never waits.
   uint64_t written_steps() const;
@@ -223,6 +226,8 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
   struct Impl;
   explicit RecordFileSystem(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
+  // Of the profile's own record, for as long as the files are open.
+  const std::shared_ptr<const RecordCapabilityIssuer> profile_issuer_;
   const std::shared_ptr<const std::atomic<uint64_t>> steps_;
 };
 

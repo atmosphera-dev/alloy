@@ -8,6 +8,7 @@ Every case runs in its own app process, once per storage mode. The app decides
 through CefDownloadHandler; the case checks what the page, the app, the disk and
 the session bus see afterwards."""
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -75,6 +76,13 @@ SCRIPTS = {
     'held': f"{LINK}a.href='/{SECRET_PATH}/held';a.download='{SECRET_NAME}.bin'",
     'held-attachment': f"{LINK}a.href='/{SECRET_PATH}/attachment/held'",
     'held-popup': BUTTON % f"window.open('/{SECRET_PATH}/attachment/held','w','width=320,height=240')",
+    'clipboard': """const e=document.createElement('div');e.id='go';e.contentEditable=true;e.innerHTML='own <b>words</b>';
+        document.body.append(e);e.onclick=()=>getSelection().selectAllChildren(e);
+        e.onpaste=async event=>{event.preventDefault();const d=event.clipboardData,file=d.files[0];
+          const row={text:d.getData('text/plain'),html:d.getData('text/html')};
+          row.picture=file?[file.type,(await createImageBitmap(file)).width]:null;console.log('pasted '+JSON.stringify(row))};
+        window.picture=async()=>{const c=new OffscreenCanvas(9,9);c.getContext('2d').fillRect(0,0,9,9);
+          await navigator.clipboard.write([new ClipboardItem({'image/png':await c.convertToBlob()})])};""",
     'folder': """const i=document.createElement('input');i.id='go';i.type='file';i.webkitdirectory=true;
         document.body.append(i);i.onchange=async()=>console.log('chosen '+JSON.stringify(Object.fromEntries(
           await Promise.all([...i.files].map(async each=>[each.webkitRelativePath,await each.text()])))));""",
@@ -754,6 +762,55 @@ def other_services(case, app):
 
 
 # Row 4: what a finished download leaves behind.
+def app_clipboard(case, app):
+    """Text, HTML and pictures go both ways between pages and the desktop that the app stands for."""
+    def encoded(content):
+        return {name: base64.b64encode(data).decode() for name, data in content.items()}
+
+    def pasted():
+        after = len(app.events)
+        app.send('ctrl', 'view', key='V')
+        row = app.wait('console', 'view', lambda row: row['text'].startswith('pasted '), after)
+        return json.loads(row['text'][len('pasted '):])
+
+    def copied(after):
+        content = app.wait('copied', 'app', after=after)['content']
+        return {name: base64.b64decode(data) for name, data in content.items()}
+    case.context(app)
+    case.view(app, 'clipboard')
+    app.send('click', 'view')
+    app.answers('view')
+    # Without the app a copy stays inside, and the desktop can't be told about.
+    app.send('ctrl', 'view', key='C')
+    assert pasted()['text'] == 'own words' and not app.ask(
+        'desktop-copy', 'app', 'desktop-copy', check=False, content=encoded({'text/plain': b'lost'}))['ok']
+    app.ask('clipboard', 'app', 'clipboard', connected=True)
+    assert pasted()['text'] == '', 'the copy from before is not on the desktop'
+    after = len(app.events)
+    app.send('ctrl', 'view', key='C')
+    content = copied(after)
+    assert content['text/plain'] == b'own words' and b'<b' in content['text/html'], content
+    assert case.page() not in str(content) and SITE not in str(content), content
+    assert pasted()['text'] == 'own words'
+    after = len(app.events)
+    app.send('script', 'view', code="picture().catch(error => console.log('refused ' + error))")
+    assert copied(after)['image/png'].startswith(PNG[:8])
+    assert pasted()['picture'] == ['image/png', 9]
+    app.ask('desktop-copy', 'app', 'desktop-copy', content=encoded(
+        {'text/plain': 'Grüße'.encode(), 'text/html': '<i>Grüße</i>'.encode()}))
+    row = pasted()
+    assert row['text'] == 'Grüße' and '<i>Grüße</i>' in row['html'] and not row['picture'], row
+    app.ask('desktop-copy', 'app', 'desktop-copy', content=encoded({'image/png': PNG}))
+    row = pasted()
+    assert row['picture'] == ['image/png', 64] and not row['text'], row
+    app.ask('clipboard', 'app', 'clipboard', connected=False)
+    row = pasted()
+    assert not row['text'] and not row['picture'], row
+    app.answers('view')
+    app.ask('clipboard', 'app', 'clipboard', connected=True)  # Ends with the browser.
+    app.quit()
+
+
 SLOW_DISK = """
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -1194,6 +1251,7 @@ CASES = {
     'worker-notification-service': notification_case(worker_notification, daemon=True),
     **{f'outlived-{"worker" if from_worker else "page"}-notification{"-service" if daemon else ""}':
        outlived_notification(from_worker, daemon) for from_worker in (False, True) for daemon in (False, True)},
+    'app-clipboard': app_clipboard,
     'folder-upload': folder_upload,
     'slow-disk-lock': saved_at_the_end('lock'),
     'slow-disk-quit': saved_at_the_end('quit'),

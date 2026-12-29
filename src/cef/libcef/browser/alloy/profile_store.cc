@@ -9,7 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <limits>
-#include <set>
+#include <map>
 #include <utility>
 #include <vector>
 
@@ -357,10 +357,16 @@ class SettingsOwner final : public CefBaseRefCounted {
   scoped_refptr<sr::RecordStores> stores() const { return stores_; }
   scoped_refptr<sr::RecordCookieStore> cookies() const { return cookies_; }
   sr::FileStatus failure() const { return failure_; }
-  std::vector<std::string> refused_sites() const { return {refused_.begin(), refused_.end()}; }
+  std::vector<std::string> refused_sites() const {
+    std::vector<std::string> sites;
+    for (const auto& [domain, refusal] : refused_) sites.push_back(domain);
+    return sites;
+  }
   // This runs inside a navigation observer, and ending the document destroys its tab.
   void OnRefusedDocument(const std::string& domain) {
-    CEF_POST_TASK(CEF_UIT, base::BindOnce(&SettingsOwner::EndDocuments, weak_factory_.GetWeakPtr(), domain));
+    if (const auto found = refused_.find(domain); found != refused_.end())
+      CEF_POST_TASK(CEF_UIT, base::BindOnce(&SettingsOwner::EndDocuments, weak_factory_.GetWeakPtr(),
+                                           domain, found->second));
   }
   // The native part of deleting any site. A damaged one is a site like any other after it.
   base::RepeatingCallback<void(GURL, sr::SitePrefStore::Completion)> SiteTeardown() {
@@ -475,8 +481,16 @@ class SettingsOwner final : public CefBaseRefCounted {
   // answers for all sites together, is told that there is nothing to wait for.
   void OnSiteDamaged(const std::string& domain) {
     CEF_REQUIRE_UIT();
-    if (!refused_.insert(domain).second) return;
-    RefreshRefusedSites(base::BindOnce(&SettingsOwner::EndDocuments, weak_factory_.GetWeakPtr(), domain));
+    const auto [refusal, first] = refused_.try_emplace(domain, base::UnguessableToken::Create());
+    if (!first) return;
+    RefreshRefusedSites(base::BindOnce(&SettingsOwner::EndDocuments, weak_factory_.GetWeakPtr(),
+                                       domain, refusal->second));
+  }
+  // The user can delete the site between any two steps, and its new record can be damaged
+  // too. Then the steps of the first time say nothing about the second.
+  bool StillRefused(const std::string& domain, const base::UnguessableToken& refusal) const {
+    const auto found = refused_.find(domain);
+    return found != refused_.end() && found->second == refusal;
   }
   void RefreshRefusedSites(base::OnceClosure done) {
     const auto native = ContextsOf(prefs_.get());
@@ -487,16 +501,17 @@ class SettingsOwner final : public CefBaseRefCounted {
       else refreshed.Run();
     }
   }
-  void EndDocuments(const std::string& domain) {
+  void EndDocuments(const std::string& domain, const base::UnguessableToken& refusal) {
     CEF_REQUIRE_UIT();
+    if (!StillRefused(domain, refusal)) return;
     const auto target = net::AlloyNetworkRecordTarget::FromCanonicalDomain(domain);
     CHECK(target);
     const auto native = ContextsOf(prefs_.get());
     auto ended = base::BarrierClosure(native.size(), base::BindOnce(
-        [](base::WeakPtr<SettingsOwner> owner, const std::string& domain) {
-          // The user may have deleted the site meanwhile.
-          if (owner && owner->refused_.contains(domain)) owner->cookies_->LeaveOut(domain);
-        }, weak_factory_.GetWeakPtr(), domain));
+        [](base::WeakPtr<SettingsOwner> owner, const std::string& domain,
+           const base::UnguessableToken& refusal) {
+          if (owner && owner->StillRefused(domain, refusal)) owner->cookies_->LeaveOut(domain);
+        }, weak_factory_.GetWeakPtr(), domain, refusal));
     for (const auto& weak : native) {
       // Ending a page can let go of the last user of a context.
       if (auto* context = content::LivingAlloyContext(weak))
@@ -531,8 +546,8 @@ class SettingsOwner final : public CefBaseRefCounted {
   bool decay_running_ = false;
   std::vector<FiltersReady> filters_ready_;
   sr::FileStatus failure_ = sr::FileStatus::kOk;
-  // Sites whose record is damaged, until it is deleted.
-  std::set<std::string> refused_;
+  // Sites whose record is damaged, until it is deleted. Each refusal has its own name.
+  std::map<std::string, base::UnguessableToken> refused_;
   bool retiring_ = false;
   bool hurry_ = false;
   bool closing_stores_ = false;

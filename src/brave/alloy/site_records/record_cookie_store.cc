@@ -139,7 +139,7 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
       return;
     }
     to_load_.assign(domains.begin(), domains.end());
-    damaged_.insert(damaged.begin(), damaged.end());
+    for (const auto& domain : damaged) damaged_.try_emplace(domain, Damage::kFound);
     // Behind messages that have arrived: the page that caused this load asks for
     // its own site right after it.
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
@@ -158,7 +158,7 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
     }
     auto& site = sites_[domain];
     site.replies.push_back(std::move(reply));
-    if (damaged_.contains(domain)) AnswerDamaged(domain);
+    if (damaged_.contains(domain)) Settle(domain);
     else Read(domain, site);
   }
   void Add(const net::CanonicalCookie& cookie) override { Change(Operation::kAdd, cookie); }
@@ -171,14 +171,12 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
   }
 
   void LeaveOut(const std::string& domain) {
-    refused_.insert(domain);
-    SetAside(domain);
-    OpenEnded(domain);
-    LoadNext();
+    damaged_[domain] = Damage::kRefused;
+    Settle(domain);
   }
   void Readmit(const std::string& domain) {
-    refused_.erase(domain);
     damaged_.erase(domain);
+    Settle(domain);
   }
 
  private:
@@ -186,6 +184,8 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
   using Changes = net::AlloyCookieChanges;
   // Gets whether every change is saved.
   using Flushed = base::OnceCallback<void(bool)>;
+  // What is known of a site whose record is damaged.
+  enum class Damage { kFound, kRefused };
   struct PendingFlush {
     Flushed done;
     // Sites whose changes wait for their database since before this flush.
@@ -330,7 +330,8 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
       Answer(domain, *site, {});
       Forget(domain);
     } else if (stores_->IsDamageOfSite(status)) {
-      SetAside(domain);
+      OnDamaged(domain);
+      return;
     } else {
       LeaveUnanswered(domain);
     }
@@ -338,28 +339,41 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
     LoadNext();
   }
 
-  // Closes the database of a damaged site. Whoever asked for its cookies goes on waiting
-  // until its requests are refused, and nobody else waits for them.
-  void SetAside(const std::string& domain) {
-    damaged_.insert(domain);
-    if (loading_all_ == domain) loading_all_.clear();
-    if (const auto found = sites_.find(domain); found != sites_.end()) {
-      // A new one, so that nothing that the old database still reports is for it.
-      auto replies = std::move(found->second.replies);
-      sites_.erase(found);
-      if (!replies.empty()) sites_[domain].replies = std::move(replies);
-    }
-    AnswerDamaged(domain);
+  void OnDamaged(const std::string& domain) {
+    // One that is refused already stays so.
+    damaged_.try_emplace(domain, Damage::kFound);
+    Settle(domain);
   }
-  void AnswerDamaged(const std::string& domain) {
-    if (!refused_.contains(domain)) return;
-    answered_.insert(domain);
-    loaded_.erase(domain);
-    const auto found = sites_.find(domain);
-    if (found == sites_.end()) return;
-    auto replies = std::move(found->second.replies);
-    Forget(domain);
-    for (auto& reply : replies) std::move(reply).Run({});
+
+  // The one place that says what becomes of a damaged site and of whoever has asked for
+  // its cookies, after each event: the damage is found, all its requests are refused, or
+  // its record is deleted. The events can come in any order, and again for a new record.
+  void Settle(const std::string& domain) {
+    std::vector<LoadForKeyCallback> held;
+    if (const auto found = sites_.find(domain); found != sites_.end()) {
+      held = std::move(found->second.replies);
+      // With its database and its changes, so that nothing which these still report, or
+      // an attempt to open them, is taken for news of what comes next.
+      sites_.erase(found);
+    }
+    if (loading_all_ == domain) loading_all_.clear();
+    if (const auto damage = damaged_.find(domain); damage == damaged_.end()) {
+      // Its record is gone. The questions are still there, now about the new one.
+      if (!held.empty()) {
+        auto& site = sites_[domain];
+        site.replies = std::move(held);
+        Read(domain, site);
+      }
+    } else if (damage->second == Damage::kFound) {
+      // They wait. An empty answer would send requests that look signed out.
+      if (!held.empty()) sites_[domain].replies = std::move(held);
+    } else {
+      answered_.insert(domain);
+      loaded_.erase(domain);
+      for (auto& reply : held) std::move(reply).Run({});
+    }
+    OpenEnded(domain);
+    LoadNext();
   }
 
   void Use(const std::string& domain, Site& site, scoped_refptr<RecordShard> shard) {
@@ -434,7 +448,8 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
     }
     // The jar takes this answer as complete, so no site may still be on its way, and a
     // damaged one has to be refused by then.
-    if (!std::ranges::includes(refused_, damaged_)) return;
+    if (std::ranges::any_of(damaged_, [](const auto& entry) { return entry.second == Damage::kFound; }))
+      return;
     if (std::ranges::any_of(sites_, [](const auto& entry) { return !entry.second.replies.empty(); }))
       return;
     Cookies all;
@@ -459,9 +474,10 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
     if (auto* site = Find(domain, id)) {
       const bool only_changes = site->replies.empty() && loading_all_ != domain;
       if (stores_->IsDamageOfSite(status)) {
-        SetAside(domain);
-        LoadNext();
-      } else if (IsAdmissionRefusal(status)) Reopen(domain, *site);
+        OnDamaged(domain);
+        return;
+      }
+      if (IsAdmissionRefusal(status)) Reopen(domain, *site);
       else if (status == FileStatus::kNoSpace && (only_changes || !HasDatabase(domain)))
         CloseUntilRoom(domain, *site);
       else LeaveUnanswered(domain);
@@ -633,9 +649,8 @@ class RecordCookieStore::Jar final : public network::mojom::AlloyCookieStore {
   std::deque<std::pair<std::unique_ptr<RecordSource>,
                        mojo::PendingReceiver<network::mojom::AlloyCookieStore>>> next_pipes_;
 
-  // Sites whose record is closed for damage, and those of them to which every request is
-  // refused. Until then a site has no answer.
-  std::set<std::string> damaged_, refused_;
+  // Sites whose record is closed for damage, until it is deleted. Only Settle() acts on it.
+  std::map<std::string, Damage> damaged_;
 
   // Of the current pipe.
   std::unique_ptr<RecordSource> source_;

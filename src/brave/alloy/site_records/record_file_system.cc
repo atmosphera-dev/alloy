@@ -398,6 +398,10 @@ struct RecordFileSystem::Impl {
   }
 
   FileStatus Observe(FileStatus status) {
+    // Reads wait for a descriptor, and only a lock ends that. It is on its way.
+    if (status == FileStatus::kTryAgain) {
+      return FileStatus::kDenied;
+    }
     if (status == FileStatus::kIntegrity ||
         status == FileStatus::kCommitUncertain) {
       CloseWith(status);
@@ -894,9 +898,10 @@ struct RecordFileSystem::Impl {
     if (admitted != FileStatus::kOk) return admitted;
     auto status = CommitRoots(retiring_key);
     if (status != FileStatus::kOk) {
-      // Another program can use up the reserve. kNoSpace promises an open
-      // profile, so a publication that failed for it reports an I/O error.
-      if (status == FileStatus::kNoSpace) status = FileStatus::kIo;
+      // Another program can use up the reserve, and a lock does not wait for a file
+      // descriptor. Both promise an open profile, so a publication that failed for
+      // one of them reports an I/O error.
+      if (status == FileStatus::kNoSpace || status == FileStatus::kTryAgain) status = FileStatus::kIo;
       if (failed) status = *failed;
       // Native callers may already have staged namespace/file roots. Never
       // let a later Close/Sync publish an operation whose publication failed.
@@ -1195,7 +1200,13 @@ struct RecordFileSystem::Impl {
 RecordFileSystem::RecordFileSystem(std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)),
       profile_issuer_(impl_->records.at(impl_->private_record)->issuer),
-      steps_(impl_->root->steps()) {}
+      steps_(impl_->root->steps()) {
+  impl_->root->WaitForDescriptorsUntil(&impl_->locking);
+  impl_->catalogue_objects->WaitForDescriptorsUntil(&impl_->locking);
+  for (const auto& [id, record] : impl_->records) {
+    record->objects->WaitForDescriptorsUntil(&impl_->locking);
+  }
+}
 RecordFileSystem::~RecordFileSystem() {
   Lock();
 }
@@ -2037,6 +2048,15 @@ void RecordFileSystem::SetFaultForTesting(FileFault fault) {
     for (auto& [id, record] : impl_->records) {
       record->objects->SetFaultForTesting(impl_->fault);
     }
+  }
+}
+
+void RecordFileSystem::SetReadFaultForTesting(ReadFault fault) {
+  std::lock_guard lock(impl_->mutex);
+  impl_->root->SetReadFaultForTesting(fault);
+  impl_->catalogue_objects->SetReadFaultForTesting(fault);
+  for (auto& [id, record] : impl_->records) {
+    record->objects->SetReadFaultForTesting(fault);
   }
 }
 

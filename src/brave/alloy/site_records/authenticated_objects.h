@@ -17,6 +17,7 @@
 #include "base/containers/span.h"
 #include "base/files/file.h"
 #include "base/files/file_path.h"
+#include "base/functional/function_ref.h"
 #include "base/memory/raw_ptr.h"
 
 namespace alloy::site_records {
@@ -44,6 +45,10 @@ enum class FileStatus {
   // The disk is too full for this write. It was refused before it changed
   // anything: the profile stays open, and reading and deleting still work.
   kNoSpace,
+  // The system had no file descriptor or memory left for reading. That says
+  // nothing about the file, and nothing was changed. An unlock hands this out and
+  // can be repeated. An open profile waits until there is one again.
+  kTryAgain,
 };
 
 // Expected lifecycle/admission refusals are not storage failures. Keep their
@@ -168,6 +173,14 @@ enum class PublishFence {
 using FileFault =
     std::function<FileStatus(PublishFence, const base::FilePath&)>;
 
+// What a failed read says about the object it was for. |error| is an errno, or
+// zero for a file that ended early. An object that is gone, replaced or on a bad
+// sector is lost, and only a system that is short of something is no answer.
+FileStatus ReadFailure(int error);
+// Stands in for the system in tests: the errno with which reading this object
+// fails, or zero to read it.
+using ReadFault = std::function<int(const base::FilePath&)>;
+
 // One owning directory descriptor; relative operations never follow a symlink.
 // The profile root is flock-locked for the entire coordinator lifetime. This
 // rejects accidental second owners across processes AND within one process.
@@ -273,6 +286,12 @@ class ObjectDirectory {
   static FileStatus RemoveUnfinished(const base::FilePath& path);
 
   void SetFaultForTesting(FileFault fault);
+  // Also for the children that are opened from now on.
+  void SetReadFaultForTesting(ReadFault fault) { read_fault_ = std::move(fault); }
+  // Reads wait for a file descriptor from now on, also those of children that are
+  // opened later. Once |hurry| is true they give up with kTryAgain. It has to
+  // outlive this directory.
+  void WaitForDescriptorsUntil(const std::atomic<bool>* hurry) { hurry_ = hurry; }
   // Also for what no caller can reach yet: directories opened from now on.
   static void SetFaultOfNewDirectoriesForTesting(FileFault fault);
   // Counts every step of every publication, for this directory and its children.
@@ -286,9 +305,14 @@ class ObjectDirectory {
   FileStatus Fault(PublishFence fence, const base::FilePath& path) const;
   std::shared_ptr<std::atomic<uint64_t>> steps_ =
       std::make_shared<std::atomic<uint64_t>>(0);
+  // Repeats |read| for as long as the system is short of something.
+  FileStatus Patiently(base::FunctionRef<FileStatus()> read) const;
   FileStatus ReadPhysical(const std::string& name,
                           size_t maximum,
                           std::vector<uint8_t>* out) const;
+  FileStatus TryReadPhysical(const std::string& name,
+                             size_t maximum,
+                             std::vector<uint8_t>* out) const;
   struct StagedObject {
     uint64_t sequence = 0;
     std::vector<uint8_t> ciphertext;
@@ -311,6 +335,8 @@ class ObjectDirectory {
   base::FilePath path_;
   base::File directory_;
   FileFault fault_;
+  ReadFault read_fault_;
+  raw_ptr<const std::atomic<bool>> hurry_ = nullptr;
   // Ciphertext only, in creation order: children before the pages naming them.
   std::map<ObjectId, StagedObject> staged_;
   std::map<uint64_t, ObjectId> staged_order_;

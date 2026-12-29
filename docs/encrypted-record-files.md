@@ -157,6 +157,11 @@ every file map: a damaged map is an error when its record is first walked. A
 deletion also walks the whole catalogue and lists its directory before it is
 acknowledged.
 
+An object that is missing, replaced, too short or on a bad sector is damaged. A read
+that fails only because the process or the system has no file descriptor or memory
+left says nothing about the object: an unlock fails and can be repeated, and an open
+profile waits until there is one again, unless a lock is due.
+
 Authentication/coverage failures latch an integrity error and clear keys. A
 failed coordinator publication also closes admission and clears keys, including
 an I/O failure before root rename: native namespace/file roots may already have

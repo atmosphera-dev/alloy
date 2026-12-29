@@ -206,6 +206,8 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
                     std::string_view to);
 
   void SetFaultForTesting(FileFault fault);
+  // Runs behind the barrier, for every object that is read from the disk.
+  void SetReadFaultForTesting(ReadFault fault);
   // Stands in for what the filesystem reports.
   void SetFreeSpaceForTesting(std::function<DiskSpace()> space);
   // Zero writes every sealed object at once.

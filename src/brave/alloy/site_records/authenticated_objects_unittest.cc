@@ -2,10 +2,14 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/site_records/authenticated_objects.h"
 
+#include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <string>
 #include <type_traits>
 
@@ -261,6 +265,65 @@ TEST_F(AuthenticatedObjectsTest, SubstitutedFifoCannotBlockObjectOrRootRead) {
             directory_->ReadBootstrap(&bootstrap));
   EXPECT_EQ(FileStatus::kIntegrity,
             directory_->ReadRoot(key_, &output, &bootstrap));
+}
+
+TEST(ReadFailureTest, OnlyAShortageSaysNothingAboutTheFile) {
+  for (const int error : {EMFILE, ENFILE, ENOMEM}) {
+    EXPECT_EQ(FileStatus::kTryAgain, ReadFailure(error)) << error;
+  }
+  // A bad sector, a missing or replaced file, and one that ends early.
+  for (const int error : {EIO, ENOENT, ELOOP, EACCES, EISDIR, 0}) {
+    EXPECT_EQ(FileStatus::kIntegrity, ReadFailure(error)) << error;
+  }
+}
+
+TEST_F(AuthenticatedObjectsTest, WithoutAFreeDescriptorAnObjectIsNotDamaged) {
+  ObjectRef ref;
+  ASSERT_EQ(FileStatus::kOk, directory_->Seal(ObjectType::kData, key_, binding_, 0, page_, &ref));
+  ASSERT_EQ(FileStatus::kOk, directory_->Sync());
+  ObjectId name;
+  ASSERT_EQ(FileStatus::kOk, RandomId(&name));
+  std::unique_ptr<ObjectDirectory> child;
+  ASSERT_EQ(FileStatus::kOk, directory_->Child(name, true, &child));
+  rlimit limit;
+  ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &limit));
+  // Every descriptor below the next free one is in use.
+  const int next = open("/dev/null", O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(next, 0);
+  close(next);
+  rlimit full = limit;
+  full.rlim_cur = next;
+  ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &full));
+  ObjectPage output{};
+  const auto read = directory_->Read(ObjectType::kData, key_, binding_, 0, ref, &output);
+  std::unique_ptr<ObjectDirectory> again;
+  const auto opened = directory_->Child(name, false, &again);
+  ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &limit));
+  EXPECT_EQ(FileStatus::kTryAgain, read);
+  EXPECT_EQ(FileStatus::kTryAgain, opened);
+  EXPECT_EQ(FileStatus::kOk, directory_->Read(ObjectType::kData, key_, binding_, 0, ref, &output));
+  EXPECT_EQ(page_, output);
+}
+
+TEST_F(AuthenticatedObjectsTest, AReadWaitsForADescriptorUntilItHasToHurry) {
+  ObjectRef ref;
+  ASSERT_EQ(FileStatus::kOk, directory_->Seal(ObjectType::kData, key_, binding_, 0, page_, &ref));
+  ASSERT_EQ(FileStatus::kOk, directory_->Sync());
+  std::atomic<bool> hurry{false};
+  directory_->WaitForDescriptorsUntil(&hurry);
+  int reads = 0;
+  directory_->SetReadFaultForTesting([&](const base::FilePath&) { return ++reads < 4 ? EMFILE : 0; });
+  ObjectPage output{};
+  EXPECT_EQ(FileStatus::kOk, directory_->Read(ObjectType::kData, key_, binding_, 0, ref, &output));
+  EXPECT_EQ(4, reads);
+  EXPECT_EQ(page_, output);
+  directory_->SetReadFaultForTesting([&](const base::FilePath&) {
+    hurry = ++reads == 7;
+    return ENFILE;
+  });
+  EXPECT_EQ(FileStatus::kTryAgain,
+            directory_->Read(ObjectType::kData, key_, binding_, 0, ref, &output));
+  EXPECT_EQ(7, reads);
 }
 
 TEST(SecretKeyTest, MoveReplacementAndExplicitLockWipe) {

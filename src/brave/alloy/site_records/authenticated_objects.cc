@@ -23,6 +23,8 @@
 #include "base/posix/eintr_wrapper.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
+#include "base/threading/platform_thread.h"
+#include "base/time/time.h"
 #include "crypto/aead.h"
 #include "crypto/hash.h"
 #include "crypto/kdf.h"
@@ -96,6 +98,21 @@ FileStatus WriteError() {
   return errno == ENOSPC || errno == EDQUOT ? FileStatus::kNoSpace
                                             : FileStatus::kIo;
 }
+
+}  // namespace
+
+FileStatus ReadFailure(int error) {
+  switch (error) {
+    case EMFILE:
+    case ENFILE:
+    case ENOMEM:
+      return FileStatus::kTryAgain;
+    default:
+      return FileStatus::kIntegrity;
+  }
+}
+
+namespace {
 
 FileStatus OpenDirectory(const base::FilePath& path,
                           bool create,
@@ -353,11 +370,18 @@ FileStatus ObjectDirectory::Child(const ObjectId& name,
                     0) {
     return errno == EEXIST ? FileStatus::kExists : FileStatus::kIo;
   }
-  base::File child(HANDLE_EINTR(openat(
-      directory_.GetPlatformFile(), physical.c_str(),
-      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)));
-  if (!child.IsValid()) {
-    return errno == ENOENT ? FileStatus::kNotFound : FileStatus::kIntegrity;
+  base::File child;
+  const auto opened = Patiently([&] {
+    child = base::File(HANDLE_EINTR(openat(
+        directory_.GetPlatformFile(), physical.c_str(),
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)));
+    if (child.IsValid()) {
+      return FileStatus::kOk;
+    }
+    return errno == ENOENT ? FileStatus::kNotFound : ReadFailure(errno);
+  });
+  if (opened != FileStatus::kOk) {
+    return opened;
   }
   struct stat st;
   if (fstat(child.GetPlatformFile(), &st) != 0 || st.st_uid != geteuid() ||
@@ -367,6 +391,8 @@ FileStatus ObjectDirectory::Child(const ObjectId& name,
   auto result = std::unique_ptr<ObjectDirectory>(
       new ObjectDirectory(path_.AppendASCII(physical), std::move(child)));
   result->fault_ = fault_;
+  result->read_fault_ = read_fault_;
+  result->hurry_ = hurry_;
   result->steps_ = steps_;
   result->staging_limit_ = staging_limit_;
   *out = std::move(result);
@@ -645,14 +671,34 @@ void ObjectDirectory::DropStaged() {
   torn_.clear();
 }
 
+FileStatus ObjectDirectory::Patiently(
+    base::FunctionRef<FileStatus()> read) const {
+  for (;;) {
+    const auto status = read();
+    if (status != FileStatus::kTryAgain || !hurry_ || *hurry_) {
+      return status;
+    }
+    base::PlatformThread::Sleep(base::Milliseconds(20));
+  }
+}
+
 FileStatus ObjectDirectory::ReadPhysical(const std::string& name,
                                           size_t maximum,
                                           std::vector<uint8_t>* out) const {
+  return Patiently([&] { return TryReadPhysical(name, maximum, out); });
+}
+
+FileStatus ObjectDirectory::TryReadPhysical(const std::string& name,
+                                             size_t maximum,
+                                             std::vector<uint8_t>* out) const {
+  if (const int error = read_fault_ ? read_fault_(path_.AppendASCII(name)) : 0) {
+    return ReadFailure(error);
+  }
   base::File file(HANDLE_EINTR(openat(directory_.GetPlatformFile(), name.c_str(),
                                     O_RDONLY | O_NOFOLLOW | O_NONBLOCK |
                                         O_CLOEXEC)));
   if (!file.IsValid()) {
-    return FileStatus::kIntegrity;
+    return ReadFailure(errno);
   }
   // The physical layer admits regular ciphertext objects only. O_NONBLOCK
   // prevents a substituted FIFO/device from blocking before we can inspect it;
@@ -666,8 +712,9 @@ FileStatus ObjectDirectory::ReadPhysical(const std::string& name,
     return FileStatus::kIntegrity;
   }
   out->resize(length);
-  return file.ReadAndCheck(0, *out) ? FileStatus::kOk
-                                  : FileStatus::kIntegrity;
+  // A file that ends early leaves no error behind.
+  errno = 0;
+  return file.ReadAndCheck(0, *out) ? FileStatus::kOk : ReadFailure(errno);
 }
 
 FileStatus ObjectDirectory::Read(ObjectType type,
@@ -689,6 +736,9 @@ FileStatus ObjectDirectory::Read(ObjectType type,
   } else {
     status = ReadPhysical(ObjectName(ref.id), kCipherSize, &physical);
     ciphertext = physical;
+  }
+  if (status == FileStatus::kTryAgain) {
+    return status;
   }
   if (status != FileStatus::kOk || ciphertext.size() != kCipherSize ||
       Digest(ciphertext) != ref.digest) {

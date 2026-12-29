@@ -299,9 +299,10 @@ class RandomPage {
   }
   void Send(const Frame& frame, ui::AXTreeUpdate update) {
     if (!described_.contains(frame.id)) return;
-    const bool taken = sender_.Update(frame.Message(update));
-    EXPECT_EQ(taken, reference_.Update(frame.Message(update)));
-    if (!taken) described_.erase(frame.id);
+    // Only what a renderer would send, so nothing is refused. A refusal drops the tree,
+    // and the change would not be tested.
+    EXPECT_TRUE(sender_.Update(frame.Message(update)));
+    EXPECT_TRUE(reference_.Update(frame.Message(update)));
   }
   void Describe(const ui::AXTreeID& id) {
     described_.insert(id);
@@ -410,7 +411,10 @@ class RandomPage {
     const int node = hosts[Up(static_cast<int>(hosts.size()))].second, under = frame.ParentOf(node);
     std::erase(frame.nodes.at(under).child_ids, node);
     frame.nodes.at(under == kRoot ? kArea : kRoot).child_ids.push_back(node);
-    Send(frame, frame.Part(kRoot));
+    // AXTreeSerializer clears the closest node above both places, here the root.
+    auto update = frame.Part(kRoot);
+    update.node_id_to_clear = kRoot;
+    Send(frame, std::move(update));
   }
 
   std::mt19937 random_;

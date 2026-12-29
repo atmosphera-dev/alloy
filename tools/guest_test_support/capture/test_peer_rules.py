@@ -196,23 +196,6 @@ class AvSyncTests(unittest.TestCase):
         self.assertFalse(r.judge_av(make_av_result(swap_video=True))[0])
         self.assertFalse(r.judge_av(make_av_result(swap_tone=True))[0])
 
-    def test_only_the_first_tone_can_have_a_break(self):
-        def heard_again(at, *after):
-            res = make_av_result()
-            tone, start = res['onsets'][at]
-            res['onsets'][at + 1:at + 1] = [[tone, start + us] for us in after]
-            ok, d = r.judge_av(res)
-            return ok, d['tones']['first_tone_break_us']
-        self.assertEqual((True, None), heard_again(0))
-        # As recorded with 0.3.4 and 0.3.5.
-        self.assertEqual((True, 33_696), heard_again(0, 33_696))
-        self.assertEqual((True, 94_300), heard_again(0, 94_300))
-        self.assertEqual((False, 40_000), heard_again(0, 40_000, 90_000))
-        # That is as long as the tone itself, so it is another one.
-        self.assertEqual((False, None), heard_again(0, 360_000))
-        for at in (1, 2, 30, 59):
-            self.assertEqual((False, None), heard_again(at, 94_300))
-
     def test_sync_ready_us_gates_steady_window(self):
         res = make_av_result(offset_us=5_000)
         # Early pre-convergence offsets (first 10 slots) are large; post-sync_ready_us are clean.

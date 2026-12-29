@@ -16,6 +16,7 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/unguessable_token.h"
 #include "brave/alloy/guest/accessibility/model.h"
+#include "brave/alloy/guest/accessibility/projection.h"
 #include "brave/alloy/guest/accessibility/tree_stream.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "ui/accessibility/ax_node_data.h"
@@ -446,12 +447,33 @@ class Numbers {
  private:
   std::map<std::pair<std::string, std::string>, std::string> theirs_, ours_;
 };
+// The app: it takes what is delivered, as the documentation tells it to.
+class App {
+ public:
+  void Take(const base::DictValue& delivery) {
+    if (*delivery.FindBool("snapshot")) trees_.clear();
+    if (const auto* removed = delivery.FindList("removed"))
+      for (const auto& id : *removed) trees_.erase(id.GetString());
+    for (const auto& tree : *delivery.FindList("trees"))
+      trees_.insert_or_assign(*tree.GetDict().FindString("id"), tree.GetDict().Clone());
+  }
+  base::ListValue Trees() const {
+    base::ListValue trees;
+    for (const auto& [id, tree] : trees_) trees.Append(tree.Clone());
+    return trees;
+  }
+
+ private:
+  std::map<std::string, base::DictValue> trees_;
+};
 struct Totals { size_t updates = 0, listed = 0, held = 0, refused = 0; };
 void DeltasSayTheSameAsSnapshots(unsigned seed, Totals& totals) {
   TreeStream sender, reference;
   RandomPage page(seed, sender, reference);
   Model app;
   Numbers numbers;
+  Projection projection;
+  App slow;  // It does not take every update.
   uint64_t sequence = 0;
   for (int step = 0; step < 60; ++step) {
     SCOPED_TRACE(testing::Message() << "step " << step);
@@ -465,13 +487,41 @@ void DeltasSayTheSameAsSnapshots(unsigned seed, Totals& totals) {
     const auto everything = Framed(reference.Snapshot(page.scale(), page.ready()), sequence, true);
     const auto expected = fresh.Apply(everything);
     ASSERT_EQ(expected, app.Apply(update));
+    projection.Receive(update);
     if (expected != Model::Result::kApplied) { ++totals.refused; continue; }
     const auto wanted = fresh.Snapshot(everything);
     const auto& trees = *wanted.FindList("trees");
     auto got = app.Snapshot(everything);
     got.Set("trees", numbers.AsIn(trees, got.FindList("trees")->Clone()));
     ASSERT_EQ(wanted, got);
+    if ((seed + step) % 3) continue;
+    const auto delivery = projection.Take();
+    ASSERT_TRUE(delivery);
+    slow.Take(*delivery);
+    ASSERT_EQ(trees, numbers.AsIn(trees, slow.Trees()));
   }
+}
+TEST_F(GuestAccessibilityUpdate, TheAppsModelSharesWhatADeltaDoesNotName) {
+  Model app;
+  ASSERT_EQ(Model::Result::kApplied, app.Apply(Framed(trees_.Snapshot(), 1, true)));
+  const auto main = app.Find(Id(1).ToString()), last = app.Find(Id(3).ToString());
+  ASSERT_TRUE(main && last);
+  Rename(trees_, last_, kText, "last");
+  ASSERT_EQ(Model::Result::kApplied, app.Apply(Framed(trees_.Delta(), 2, false)));
+  EXPECT_EQ(main, app.Find(Id(1).ToString()));
+  EXPECT_NE(last, app.Find(Id(3).ToString()));
+  EXPECT_FALSE(app.Find(Id(99).ToString()));
+}
+TEST_F(GuestAccessibilityUpdate, AChangedTreeCannotContradictOneThatStays) {
+  Model app;
+  ASSERT_EQ(Model::Result::kApplied, app.Apply(Framed(trees_.Snapshot(), 1, true)));
+  // The main frame takes the last frame, too, which still is in the middle one.
+  main_.AddHost(kArea, last_.id, gfx::RectF(0, 0, 10, 10));
+  ASSERT_TRUE(trees_.Update(main_.Whole()));
+  const auto update = trees_.Delta();
+  EXPECT_EQ(Names({1}), Trees(update));
+  EXPECT_EQ(Model::Result::kResync, app.Apply(Framed(update.Clone(), 2, false)));
+  EXPECT_FALSE(app.ready());
 }
 // The heart of partial updates. Every seed is another page; a failure names it, and
 // ALLOY_AX_SEED=<seed> runs that page alone.

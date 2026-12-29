@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/accessibility/projection.h"
+#include <map>
+#include <string>
 #include "base/strings/string_number_conversions.h"
 #include "testing/gtest/include/gtest/gtest.h"
 namespace alloy::guest::accessibility {
@@ -36,6 +38,31 @@ TEST(GuestAccessibilityProjection, SlowConsumerGetsLatestCompleteProjectionNotHi
   EXPECT_EQ(*latest->FindString("coalesced_updates"), "2");
   EXPECT_EQ(*(*(*latest->FindList("trees"))[0].GetDict().FindList("nodes"))[0].GetDict().FindString("name"), "four");
   EXPECT_FALSE(projection.Take()); EXPECT_FALSE(projection.pending());
+}
+TEST(GuestAccessibilityProjection, ADeltaArrivesAsItWasSentAndSeveralAsEverything) {
+  const auto of_tree = [](base::DictValue update, const std::string& id) {
+    (*update.FindList("trees"))[0].GetDict().Set("id", id);
+    return update;
+  };
+  Projection projection;
+  auto first = Update(1, true, "one");
+  first.FindList("trees")->Append((*of_tree(Update(1, true, "other"), "other").FindList("trees"))[0].Clone());
+  ASSERT_EQ(projection.Receive(first), Projection::Result::kQueued);
+  EXPECT_EQ(*projection.Take(), first);
+  auto alone = of_tree(Update(2, false, "two"), "other");
+  alone.Set("removed", base::ListValue().Append("gone"));
+  ASSERT_EQ(projection.Receive(alone), Projection::Result::kQueued);
+  EXPECT_EQ(*projection.Take(), alone);
+  // The first is not taken before the second comes. Each lists another tree.
+  ASSERT_EQ(projection.Receive(Update(3, false, "three")), Projection::Result::kQueued);
+  ASSERT_EQ(projection.Receive(of_tree(Update(4, false, "four"), "other")), Projection::Result::kQueued);
+  auto both = projection.Take(); ASSERT_TRUE(both);
+  EXPECT_TRUE(*both->FindBool("snapshot")); EXPECT_FALSE(both->contains("removed"));
+  EXPECT_EQ(*both->FindString("coalesced_updates"), "1");
+  std::map<std::string, std::string> names;
+  for (const auto& tree : *both->FindList("trees"))
+    names[*tree.GetDict().FindString("id")] = *(*tree.GetDict().FindList("nodes"))[0].GetDict().FindString("name");
+  EXPECT_EQ((std::map<std::string, std::string>{{"other", "four"}, {"tree", "three"}}), names);
 }
 TEST(GuestAccessibilityProjection, SequenceGapRequestsResyncAndReceivesCurrentSnapshot) {
   Projection projection;

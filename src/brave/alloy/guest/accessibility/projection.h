@@ -3,6 +3,8 @@
 #ifndef BRAVE_ALLOY_GUEST_ACCESSIBILITY_PROJECTION_H_
 #define BRAVE_ALLOY_GUEST_ACCESSIBILITY_PROJECTION_H_
 #include <optional>
+#include <string>
+#include <vector>
 #include "brave/alloy/guest/accessibility/model.h"
 #include "brave/alloy/guest/protocol/session.h"
 namespace alloy::guest::accessibility {
@@ -23,8 +25,11 @@ class Projection {
   bool TakeUnavailable();
   std::optional<base::DictValue> Take();
  private:
+  // The latest update without its trees; the model has them. An app that is slow
+  // costs nothing for an update that it never gets.
+  struct Pending { base::DictValue context; std::vector<std::string> trees; };
   Model model_;
-  std::optional<base::DictValue> pending_;
+  std::optional<Pending> pending_;
   uint64_t coalesced_ = 0;
   bool resync_pending_ = false, unavailable_ = false;
   std::optional<Owner> owner_;

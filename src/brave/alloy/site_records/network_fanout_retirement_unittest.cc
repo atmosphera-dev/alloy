@@ -46,12 +46,12 @@ namespace {
 class FanoutBrowserClient final : public content::TestContentBrowserClient {
  public:
   FanoutBrowserClient() { CHECK(logs_.CreateUniqueTempDir()); }
-  bool ConfigureNetworkContextParams(content::BrowserContext*,bool,
+  bool ConfigureNetworkContextParams(content::BrowserContext* context,bool,
       const base::FilePath&,network::mojom::NetworkContextParams* params,
       cert_verifier::mojom::CertVerifierCreationParams*) override {
     params->user_agent="alloy-fanout-test";params->accept_language="en";
     params->alloy_stateless=true;
-    parental_policy.Configure(*params);
+    parental_policy.Configure(context,*params);
 #if BUILDFLAG(ALLOY_ENABLE_GUARD_LOG)
     params->alloy_guard_log=base::File(logs_.GetPath().AppendASCII(
         "guard-"+std::to_string(++next_log_)+".log"),
@@ -59,7 +59,11 @@ class FanoutBrowserClient final : public content::TestContentBrowserClient {
 #endif
     return true;
   }
-  AlloyProfileParentalPolicy parental_policy;
+  // What the profile refuses by itself.
+  std::vector<std::string> refused_sites;
+  AlloyProfileParentalPolicy parental_policy{base::BindRepeating(
+      [](const std::vector<std::string>* sites, content::BrowserContext*) { return *sites; },
+      base::Unretained(&refused_sites))};
 
  private:
   base::ScopedTempDir logs_;
@@ -273,6 +277,63 @@ TEST_F(BrowserNetworkFanoutTest, ParentalPolicyReachesLiveAndNewNetworkContexts)
   EXPECT_EQ(net::OK, ResolvePageHost(second->GetNetworkContext(), host));
   EXPECT_EQ(net::OK, ResolvePageHost(new_context, host));
   EXPECT_EQ(net::OK, ResolvePageHost(new_generation->GetNetworkContext(), host));
+}
+
+// The app can neither admit a site that the profile refuses, nor lose its own policy to it.
+TEST_F(BrowserNetworkFanoutTest, RefusedSitesJoinThePolicyOfTheApp) {
+  const std::string damaged = "127.0.0.1", denied = "127.0.0.2", other = "127.0.0.3";
+  auto* client = static_cast<FanoutBrowserClient*>(content::GetContentClientForTesting()->browser());
+  auto& policy = client->parental_policy;
+  auto* shared = Partition().GetNetworkContext();
+  auto cut = Partition().CreateAlloyNetworkGeneration();
+  const auto expect = [&](const std::string& host, bool allowed) {
+    const int result = allowed ? net::OK : net::ERR_NETWORK_ACCESS_DENIED;
+    EXPECT_EQ(result, ResolvePageHost(shared, host)) << host;
+    EXPECT_EQ(result, ResolvePageHost(cut->GetNetworkContext(), host)) << host;
+    auto later = Partition().CreateAlloyNetworkGeneration();
+    EXPECT_EQ(result, ResolvePageHost(later->GetNetworkContext(), host)) << host;
+  };
+  const auto refresh = [&](std::vector<std::string> sites) {
+    client->refused_sites = std::move(sites);
+    base::test::TestFuture<void> applied;
+    policy.Refresh(*context_, applied.GetCallback());
+    EXPECT_TRUE(applied.Wait());
+  };
+  // Before the app has a policy.
+  refresh({damaged});
+  expect(damaged, false);
+  expect(other, true);
+  ASSERT_TRUE(policy.Update(*context_, 0, {denied}));
+  expect(damaged, false);
+  expect(denied, false);
+  expect(other, true);
+  ASSERT_TRUE(policy.Update(*context_, 0, {}));
+  expect(damaged, false);
+  expect(denied, true);
+  // The app denies the same site, and goes on doing so once the profile does not.
+  ASSERT_TRUE(policy.Update(*context_, 0, {damaged, denied}));
+  refresh({});
+  expect(damaged, false);
+  expect(denied, false);
+  ASSERT_TRUE(policy.Update(*context_, 0, {}));
+  expect(damaged, true);
+}
+
+TEST_F(BrowserNetworkFanoutTest, RefusingIsAcknowledgedByEveryLoadedContextOrItsEnd) {
+  auto& policy = static_cast<FanoutBrowserClient*>(
+      content::GetContentClientForTesting()->browser())->parental_policy;
+  // No context has to agree to anything.
+  base::test::TestFuture<void> none;
+  policy.Refresh(*context_, none.GetCallback());
+  EXPECT_TRUE(none.IsReady());
+  FanoutNetworkActor shared, ending;
+  Shared(shared);
+  auto lease = Cut(ending);
+  base::test::TestFuture<void> applied;
+  policy.Refresh(*context_, applied.GetCallback());
+  EXPECT_FALSE(applied.IsReady());
+  ending.Drop();
+  EXPECT_TRUE(applied.Wait());
 }
 
 TEST_F(BrowserNetworkFanoutTest, SharedAndCutPrepareBeforeReadyAndAllRepliesDrain) {

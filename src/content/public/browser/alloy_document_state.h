@@ -26,6 +26,15 @@ GetAttachedAlloyEmbeddedStateScope(BrowserContext& context);
 // R12: the final committed primary top-level document, never an embed/worker,
 // same-document update, failed navigation or intermediate redirect hop.
 CONTENT_EXPORT void RecordAlloyCommittedSiteVisit(NavigationHandle* navigation);
+// Whether the profile refuses the site of the document that this navigation is about to
+// commit. The guard refuses its requests. This is for a response that was on its way, and
+// for documents without a request, as an about:blank from the session history. Only once
+// the response is there, or when none is needed.
+CONTENT_EXPORT bool AlloyRefusesDocument(NavigationHandle& navigation);
+// Whether this navigation has failed only because its site is refused. The guard says so
+// with ERR_NETWORK_ACCESS_DENIED. A document that is refused its state fails before that
+// with ERR_FAILED, which would tell the app nothing.
+CONTENT_EXPORT bool AlloyRefusalNeedsItsName(NavigationHandle& navigation);
 
 using AlloyEmbeddedResolution =
     alloy::site_records::EmbeddedStateRegistry::Resolution;

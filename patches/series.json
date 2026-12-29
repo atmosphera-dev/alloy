@@ -1827,6 +1827,16 @@
       "patch": "chromium/0341-guest-time-zone-and-locale.patch",
       "root": ".",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0342-refuse-damaged-sites.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0343-refuse-damaged-sites.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

@@ -37,5 +37,11 @@ CONTENT_EXPORT void RetireAlloySiteState(
     BrowserContext* context, base::RepeatingCallback<bool(const url::Origin&)> owns,
     base::RepeatingCallback<void(WebContents*)> close_page,
     base::OnceCallback<void(bool, base::OnceClosure)> done);
+// Ends the documents and workers of a site as above, but leaves everything that is stored
+// as it is, permissions included. For a site whose record cannot be read any more. `done`
+// comes when they are gone, or with the context.
+CONTENT_EXPORT void EndAlloySiteDocuments(
+    BrowserContext* context, base::RepeatingCallback<bool(const url::Origin&)> owns,
+    base::RepeatingCallback<void(WebContents*)> close_page, base::OnceClosure done);
 }  // namespace content
 #endif

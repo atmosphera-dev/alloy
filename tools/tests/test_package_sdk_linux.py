@@ -18,7 +18,7 @@ class LinuxSdkTest(unittest.TestCase):
         self.root = Path(temporary.name)
         self.out = self.root / 'src/out/Release_Alloy'
         self.cef = self.root / 'src/cef'
-        self.stage = self.root / 'alloy-0.3.2-linux-x64'
+        self.stage = self.root / 'alloy-0.3.3-linux-x64'
         self.stage.mkdir()
 
     def write(self, path, text='fixture'):
@@ -59,16 +59,16 @@ class LinuxSdkTest(unittest.TestCase):
                    '#define CHROME_VERSION_BUILD 100\n#define CHROME_VERSION_PATCH 0\n')
         api = path / 'cef_api_versions.h'
         self.write(api, '#if defined(OS_LINUX)\n'
-                   '#define CEF_API_HASH_999999 "65c1049cda24b88d4d23a5763ec883729ae583ed"\n'
+                   '#define CEF_API_HASH_999999 "e31d245eaade6daef23de77a89fdf2db5bed5641"\n'
                    '#endif\n')
         pins = json.loads((Path(sdk.__file__).resolve().parents[1] / 'pins.json').read_text())
         version = sdk.sdk_version(path, pins)
-        self.assertEqual(version['alloy'], '0.3.2')
+        self.assertEqual(version['alloy'], '0.3.3')
         self.assertEqual(version['chromium'], '158.0.8127.108')
         self.assertEqual(version['cef_commit'], pins['cef']['revision'])
         self.assertEqual(version['cef_version'], '158.0.0-HEAD.1+g8900448+chromium-158.1.100.0')
         self.assertEqual(version['linux_x64_experimental_api_hash'],
-                         '65c1049cda24b88d4d23a5763ec883729ae583ed')
+                         'e31d245eaade6daef23de77a89fdf2db5bed5641')
         self.write(api, api.read_text().replace(sdk.SDK_API_HASH, '0' * 40))
         with self.assertRaisesRegex(RuntimeError, 'experimental API hash'):
             sdk.sdk_version(path, pins)

@@ -2,18 +2,25 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/site_records/record_file_system.h"
 
+#include <unistd.h>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 
+#include "base/command_line.h"
 #include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
+#include "base/strings/string_number_conversions.h"
+#include "base/test/multiprocess_test.h"
 #include "testing/gtest/include/gtest/gtest.h"
+#include "testing/multiprocess_func_list.h"
 #include "url/gurl.h"
 
 namespace alloy::site_records {
@@ -82,6 +89,179 @@ class RecordFileSystemTest : public testing::Test {
   RecordCapability cap_;
 };
 
+class ProfileCreationTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_TRUE(temp_.CreateUniqueTempDir());
+    path_ = temp_.GetPath().AppendASCII("profile");
+  }
+  // Another process makes the profile and ends at |step|, as if it were killed
+  // there. Its exit code tells whether there was such a step.
+  int CreateUntil(int step) {
+    auto command = base::GetMultiProcessTestChildBaseCommandLine();
+    command.AppendSwitchPath("profile-path", path_);
+    command.AppendSwitchASCII("last-step", base::NumberToString(step));
+    auto child = base::SpawnMultiProcessTestChild("AlloyProfileCreationChild",
+                                                  command, {});
+    int exit = -1;
+    EXPECT_TRUE(base::WaitForMultiprocessTestChildExit(child, base::Seconds(60),
+                                                       &exit));
+    return exit;
+  }
+  std::set<std::string> Names() const {
+    std::set<std::string> names;
+    base::FileEnumerator(temp_.GetPath(), false,
+                         base::FileEnumerator::FILES |
+                             base::FileEnumerator::DIRECTORIES)
+        .ForEach([&](const base::FilePath& path) {
+          names.insert(path.BaseName().value());
+        });
+    return names;
+  }
+  base::ScopedTempDir temp_;
+  base::FilePath path_;
+};
+
+TEST_F(ProfileCreationTest, AKillAtAnyStepLeavesThePlaceFreeOrAWholeProfile) {
+  // Which outcomes there were: some kills come before the profile is whole, some
+  // after.
+  bool free = false;
+  bool whole = false;
+  bool killed_whole = false;
+  for (int step = 1;; ++step) {
+    SCOPED_TRACE(step);
+    ASSERT_LT(step, 1000);
+    const int exit = CreateUntil(step);
+    ASSERT_TRUE(exit == 0 || exit == 9) << exit;
+    std::shared_ptr<RecordFileSystem> files;
+    auto status = RecordFileSystem::Open(path_, TestProfileKey(), &files);
+    if (status == FileStatus::kNotFound) {
+      // Never away again once it was there.
+      EXPECT_FALSE(whole);
+      free = true;
+      status = RecordFileSystem::Create(path_, TestProfileKey(), {}, &files);
+    } else {
+      whole = true;
+      killed_whole |= exit != 0;
+    }
+    ASSERT_EQ(FileStatus::kOk, status);
+    EXPECT_EQ(std::set<std::string>{"profile"}, Names());
+    // It is a profile like any other: it takes a record and opens again.
+    RecordInfo record;
+    const GURL url("https://example.com/");
+    ASSERT_EQ(FileStatus::kOk, files->ResolveRecord(
+        url, url::Origin::Create(url), true, &record));
+    ASSERT_EQ(FileStatus::kOk, files->Lock());
+    files.reset();
+    ASSERT_EQ(FileStatus::kOk,
+              RecordFileSystem::Open(path_, TestProfileKey(), &files));
+    ASSERT_EQ(FileStatus::kOk, files->Lock());
+    files.reset();
+    ASSERT_TRUE(base::DeletePathRecursively(path_));
+    if (exit == 0) {
+      RecordProperty("steps", step - 1);
+      EXPECT_TRUE(free);
+      EXPECT_TRUE(killed_whole);
+      return;
+    }
+  }
+}
+
+TEST_F(ProfileCreationTest, WhatIsNoProfileStays) {
+  std::shared_ptr<RecordFileSystem> files;
+  // Something else in the place, and something else beside it.
+  ASSERT_TRUE(base::WriteFile(path_, "mine"));
+  EXPECT_EQ(FileStatus::kExists,
+            RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
+  ASSERT_TRUE(base::DeleteFile(path_));
+  const auto beside = ObjectDirectory::UnfinishedPlace(path_);
+  ASSERT_TRUE(base::CreateDirectoryAndGetError(beside, nullptr));
+  ASSERT_TRUE(base::SetPosixFilePermissions(beside, 0700));
+  ASSERT_TRUE(base::WriteFile(beside.AppendASCII("letter.txt"), "mine"));
+  EXPECT_EQ(FileStatus::kIntegrity,
+            RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
+  std::string text;
+  EXPECT_TRUE(base::ReadFileToString(beside.AppendASCII("letter.txt"), &text));
+  EXPECT_EQ("mine", text);
+  ASSERT_TRUE(base::DeleteFile(beside.AppendASCII("letter.txt")));
+  ASSERT_TRUE(base::CreateSymbolicLink(path_, beside.AppendASCII("root")));
+  EXPECT_EQ(FileStatus::kIntegrity,
+            RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
+  EXPECT_TRUE(base::IsLink(beside.AppendASCII("root")));
+  EXPECT_FALSE(base::PathExists(path_));
+}
+
+TEST_F(ProfileCreationTest, ACreationNeverTouchesACompletedProfile) {
+  std::shared_ptr<RecordFileSystem> files;
+  const auto whole = [&](const base::FilePath& path) {
+    std::shared_ptr<RecordFileSystem> opened;
+    return RecordFileSystem::Open(path, TestProfileKey(), &opened) ==
+               FileStatus::kOk &&
+           opened->Lock() == FileStatus::kOk;
+  };
+  // The names of unfinished ones are nobody else's.
+  const auto unfinished = ObjectDirectory::UnfinishedPlace(path_);
+  EXPECT_EQ(FileStatus::kInvalid,
+            RecordFileSystem::Create(unfinished, TestProfileKey(), {}, &files));
+  EXPECT_TRUE(Names().empty());
+  // Another process completes the same profile while this one waits for the lock.
+  ASSERT_EQ(FileStatus::kOk,
+            RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
+  ASSERT_EQ(FileStatus::kOk, files->Lock());
+  files.reset();
+  ASSERT_TRUE(base::Move(path_, unfinished));
+  ObjectDirectory::SetFaultOfNewDirectoriesForTesting(
+      [from = unfinished, to = path_](PublishFence fence, const base::FilePath&) {
+        if (fence == PublishFence::kUnfinishedLocked && !base::PathExists(to)) {
+          EXPECT_TRUE(base::Move(from, to));
+        }
+        return FileStatus::kOk;
+      });
+  EXPECT_EQ(FileStatus::kExists,
+            RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
+  ObjectDirectory::SetFaultOfNewDirectoriesForTesting({});
+  EXPECT_TRUE(whole(path_));
+  EXPECT_EQ(std::set<std::string>{"profile"}, Names());
+}
+
+TEST_F(ProfileCreationTest, ALongNameIsAPlaceLikeAnyOther) {
+  std::shared_ptr<RecordFileSystem> files;
+  const auto path = temp_.GetPath().AppendASCII(std::string(255, 'p'));
+  ASSERT_EQ(FileStatus::kOk,
+            RecordFileSystem::Create(path, TestProfileKey(), {}, &files));
+  EXPECT_EQ(std::set<std::string>{path.BaseName().value()}, Names());
+  EXPECT_EQ(FileStatus::kOk, files->Lock());
+}
+
+TEST_F(ProfileCreationTest, AFailureAfterTheMoveIsUncertainAndTheProfileOpens) {
+  std::shared_ptr<RecordFileSystem> files;
+  ObjectDirectory::SetFaultOfNewDirectoriesForTesting(
+      [](PublishFence fence, const base::FilePath&) {
+        return fence == PublishFence::kProfileMoved ? FileStatus::kIo
+                                                    : FileStatus::kOk;
+      });
+  EXPECT_EQ(FileStatus::kCommitUncertain,
+            RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
+  ObjectDirectory::SetFaultOfNewDirectoriesForTesting({});
+  ASSERT_FALSE(files);
+  ASSERT_EQ(FileStatus::kOk,
+            RecordFileSystem::Open(path_, TestProfileKey(), &files));
+  EXPECT_EQ(FileStatus::kOk, files->Lock());
+}
+
+TEST_F(ProfileCreationTest, AFailedCreationLeavesNothing) {
+  std::shared_ptr<RecordFileSystem> files;
+  ObjectDirectory::SetFaultOfNewDirectoriesForTesting(
+      [](PublishFence fence, const base::FilePath&) {
+        return fence == PublishFence::kProfileComplete ? FileStatus::kIo
+                                                       : FileStatus::kOk;
+      });
+  EXPECT_EQ(FileStatus::kIo,
+            RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
+  ObjectDirectory::SetFaultOfNewDirectoriesForTesting({});
+  EXPECT_TRUE(Names().empty());
+}
+
 TEST_F(RecordFileSystemTest, WholeCatalogueFenceRefusesEverySiteMutationUntilEmptyRetirement) {
   std::shared_ptr<RecordFile> file;
   ASSERT_EQ(FileStatus::kOk, fs_->OpenFile(cap_, kPurpose, "value", RecordOpen::kCreate, &file));
@@ -128,6 +308,61 @@ TEST_F(RecordFileSystemTest, WholeCatalogueFenceRefusesEverySiteMutationUntilEmp
   ASSERT_EQ(FileStatus::kOk, fs_->ResolveRecord(fresh, url::Origin::Create(fresh), true, &refused));
   EXPECT_NE(record_.generation, refused.generation);
   EXPECT_EQ(FileStatus::kDenied, fs_->EndSiteDeletion(fence));
+}
+
+TEST_F(RecordFileSystemTest, TheMainThreadsQuestionsNeverWaitForTheDisk) {
+  // The publication stands still until every question has its answer. One that
+  // queued behind it would never get there, so the publication gives up.
+  std::mutex mutex;
+  std::condition_variable changed;
+  bool publishing = false;
+  bool written = false;
+  bool answered = false;
+  bool in_time = false;
+  fs_->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
+    if (fence == PublishFence::kRootSynced) {
+      std::unique_lock lock(mutex);
+      publishing = true;
+      changed.notify_all();
+      in_time = changed.wait_for(lock, std::chrono::seconds(20),
+                                 [&] { return answered; });
+    }
+    return FileStatus::kOk;
+  });
+  RecordInfo other;
+  std::thread writer([&] {
+    Resolve("https://example.com/", true, &other);
+    std::lock_guard lock(mutex);
+    written = true;
+    changed.notify_all();
+  });
+  {
+    std::unique_lock lock(mutex);
+    changed.wait(lock, [&] { return publishing || written; });
+    // Without a publication there is nothing to wait behind.
+    EXPECT_TRUE(publishing);
+  }
+  EXPECT_TRUE(fs_->unlocked());
+  EXPECT_EQ(FileStatus::kOk, fs_->failure());
+  EXPECT_TRUE(fs_->ProfileCapability(StorePurpose::kProfileSettings).active());
+  EXPECT_FALSE(fs_->ProfileCapability(StorePurpose::kIndexedDb).active());
+  EXPECT_FALSE(fs_->profile_id().is_empty());
+  fs_->SetFailureObserver([](FileStatus) {});
+  {
+    std::lock_guard lock(mutex);
+    answered = true;
+  }
+  changed.notify_all();
+  writer.join();
+  fs_->SetFaultForTesting({});
+  EXPECT_TRUE(in_time);
+
+  // What they answer changes with the files.
+  const auto profile = fs_->ProfileCapability(StorePurpose::kProfileSettings);
+  ASSERT_EQ(FileStatus::kOk, fs_->Lock());
+  EXPECT_FALSE(fs_->unlocked());
+  EXPECT_FALSE(profile.active());
+  EXPECT_FALSE(fs_->ProfileCapability(StorePurpose::kProfileSettings).active());
 }
 
 TEST_F(RecordFileSystemTest, RecordSizeIsTheLengthOfItsFiles) {
@@ -909,4 +1144,26 @@ TEST_F(RecordFileSystemTest, ALockIsNoFailure) {
   EXPECT_FALSE(told);
 }
 }  // namespace
+
+MULTIPROCESS_TEST_MAIN(AlloyProfileCreationChild) {
+  const auto* command = base::CommandLine::ForCurrentProcess();
+  // One count for all directories: each keeps its own copy of the function.
+  static int left = 0;
+  if (!base::StringToInt(command->GetSwitchValueASCII("last-step"), &left)) {
+    return 1;
+  }
+  ObjectDirectory::SetFaultOfNewDirectoriesForTesting(
+      [](PublishFence, const base::FilePath&) {
+        if (--left == 0) {
+          _exit(9);
+        }
+        return FileStatus::kOk;
+      });
+  std::shared_ptr<RecordFileSystem> files;
+  // Nothing is written after the creation, not even at the end.
+  _exit(RecordFileSystem::Create(command->GetSwitchValuePath("profile-path"),
+                                 TestProfileKey(), {}, &files) == FileStatus::kOk
+            ? 0
+            : 2);
+}
 }  // namespace alloy::site_records

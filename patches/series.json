@@ -1814,6 +1814,16 @@
       "stage": "after-prune"
     },
     {
+      "patch": "chromium/0340-app-clipboard.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0340-app-clipboard.patch",
+      "root": "cef",
+      "stage": "after-prune"
+    },
+    {
       "patch": "chromium/0341-guest-time-zone-and-locale.patch",
       "root": ".",
       "stage": "after-prune"

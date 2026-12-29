@@ -29,8 +29,20 @@ class LinuxLockSignals final {
 
  private:
   void SetAvailable(ProfileLockReason reason, bool available);
+  // Where the own session is looked for, in this order. Desktops start programs
+  // in units of their own, which belong to no session for logind.
+  enum class SessionSource { kProcess, kEnvironment, kDisplay };
+  using SessionPath = base::OnceCallback<void(const dbus::ObjectPath&)>;
   void DiscoverLogind();
-  void SessionFound(dbus::Response* response);
+  void CallLogind(dbus::ObjectProxy* proxy, dbus::MethodCall* call,
+                  dbus::ObjectProxy::ResponseCallback done);
+  void FindSession(SessionSource source);
+  void FindSessionAfter(SessionSource source);
+  // Uses the session only if it is a login of the own user at the machine. An ID
+  // can be stale, a user manager has a session of its own that is never locked,
+  // and a login over the network ends without anybody leaving the screen.
+  void UseOwnSession(SessionSource source, const dbus::ObjectPath& path);
+  void UseSession(const dbus::ObjectPath& path);
   void ReadSession();
   void SessionProperties(dbus::Response* response);
   void PropertyChanged(dbus::Signal* signal);

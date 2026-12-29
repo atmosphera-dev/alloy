@@ -3,7 +3,11 @@
 // An app with regular off-screen views, driven by regular_download_probe.py
 // and request_loss_probe.py: one JSON command per input line, one JSON event per output line.
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <iostream>
@@ -417,11 +421,43 @@ class View final : public CefClient,
   IMPLEMENT_REFCOUNTING(View);
 };
 
+// An app with a loop of its own gives Alloy its turns, as a toolkit's app does.
+class OwnLoop {
+ public:
+  // Any thread.
+  void Schedule(int64_t delay_ms) {
+    std::lock_guard lock(mutex_);
+    due_ = Clock::now() + std::chrono::milliseconds(std::max<int64_t>(delay_ms, 0));
+    changed_.notify_one();
+  }
+  void Quit() { quit_ = true; }
+  void Run() {
+    while (!quit_) {
+      {
+        std::unique_lock lock(mutex_);
+        const auto latest = Clock::now() + std::chrono::milliseconds(30);
+        while (Clock::now() < std::min(due_, latest)) changed_.wait_until(lock, std::min(due_, latest));
+        due_ = Clock::time_point::max();
+      }
+      CefDoMessageLoopWork();
+    }
+  }
+
+ private:
+  using Clock = std::chrono::steady_clock;
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  Clock::time_point due_ = Clock::time_point::max();
+  bool quit_ = false;  // Main thread.
+};
+OwnLoop* own_loop = nullptr;
+
 void QuitWhenClosed() {
   if (!quitting || !views.empty()) return;
   unanswered.clear();
   contexts.clear();
-  CefQuitMessageLoop();
+  if (own_loop) own_loop->Quit();
+  else CefQuitMessageLoop();
 }
 
 class Initialized final : public CefRequestContextHandler {
@@ -754,7 +790,17 @@ void Perform(const std::string& line) {
 class App final : public CefApp, public CefBrowserProcessHandler {
  public:
   CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
-  void OnContextInitialized() override { EmitResult("ready", "app", true); }
+  void OnContextInitialized() override {
+    EmitResult("ready", "app", true);
+    // Before any job runs that the start has left for later.
+    if (std::getenv("PROBE_QUIT_AT_ONCE")) {
+      quitting = true;
+      QuitWhenClosed();
+    }
+  }
+  void OnScheduleMessagePumpWork(int64_t delay_ms) override {
+    if (own_loop) own_loop->Schedule(delay_ms);
+  }
 
  private:
   IMPLEMENT_REFCOUNTING(App);
@@ -771,13 +817,23 @@ int main(int argc, char** argv) {
   CefSettings settings;
   settings.windowless_rendering_enabled = true;
   if (root != "no-folder") CefString(&settings.root_cache_path) = root;
+  OwnLoop loop;
+  if (std::getenv("PROBE_OWN_LOOP")) {
+    own_loop = &loop;
+    settings.external_message_pump = true;
+  }
   if (!CefInitialize(args, settings, app, nullptr)) return 1;
   std::thread([] {
     for (std::string line; std::getline(std::cin, line);) {
       CefPostTask(TID_UI, new Task([line] { Perform(line); }));
     }
   }).detach();
-  CefRunMessageLoop();
+  if (own_loop) {
+    loop.Run();
+    CefDoMessageLoopWork();  // Alloy sees that the last contexts are gone.
+  } else if (!quitting) {  // The loop would not hear of a quit from before it.
+    CefRunMessageLoop();
+  }
   CefShutdown();
   std::puts("{\"event\":\"shutdown\",\"name\":\"app\"}");
   return 0;

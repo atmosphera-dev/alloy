@@ -1,15 +1,14 @@
 --- a/content/renderer/accessibility/render_accessibility_impl.cc
 +++ b/content/renderer/accessibility/render_accessibility_impl.cc
-@@ -439,6 +439,14 @@
+@@ -439,6 +439,13 @@
    FireLoadCompleteIfLoaded();
  }
  
 +void RenderAccessibilityImpl::DescribeAgain(uint32_t reset_token) {
 +  DCHECK(ax_context_);
 +  set_reset_token(reset_token);
-+  ax_context_->MarkDocumentDirty();
++  ax_context_->DescribeAgain();
 +  FireLoadCompleteIfLoaded();
-+  ScheduleImmediateAXUpdate();
 +}
 +
  void RenderAccessibilityImpl::MarkWebAXObjectDirty(
@@ -42,3 +41,127 @@
      }
      return;
    }
+--- a/third_party/blink/public/web/web_ax_context.h
++++ b/third_party/blink/public/web/web_ax_context.h
+@@ -69,6 +69,10 @@
+   // soon as possible.
+   void ScheduleImmediateSerialization();
+ 
++  // Recomputes and serializes the entire tree at the next opportunity, also when
++  // the parser waits for more content that perhaps never comes.
++  void DescribeAgain();
++
+   // Add an event to the queue of events to be processed as well as mark the
+   // AXObject dirty. If immediate_serialization is set, it schedules a
+   // serialization to be done at the next lifecycle update without delays.
+--- a/third_party/blink/renderer/core/accessibility/ax_object_cache.h
++++ b/third_party/blink/renderer/core/accessibility/ax_object_cache.h
+@@ -275,6 +275,10 @@
+   // soon as possible.
+   virtual void ScheduleImmediateSerialization() = 0;
+ 
++  // Recomputes and serializes the entire tree at the next opportunity, also when
++  // the parser waits for more content that perhaps never comes.
++  virtual void DescribeAgain() = 0;
++
+   // Add an event to the queue of events to be processed as well as mark as
+   // dirty if needed.
+   virtual void AddEventToSerializationQueue(const ui::AXEvent& event,
+--- a/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.cc
++++ b/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.cc
+@@ -3491,9 +3491,11 @@
+   // Don't update the tree at an awkward time during page load.
+   // Example: when the last node is whitespace, there is not yet enough context
+   // to determine the relevance of the whitespace.
++  // A browser that has asked for the whole tree has none until it comes, and
++  // the rest of the page may never come.
+   if ((allowed_tree_update_pauses_remaining_ ||
+        node_to_parse_before_more_tree_updates_) &&
+-      !force) {
++      !force && !description_owed_) {
+     if (IsParsingMainDocument()) {
+       return false;
+     }
+@@ -3955,6 +3957,9 @@
+   }
+ 
+   CHECK(serialization_in_flight_ == success);
++  if (success) {
++    description_owed_ = false;
++  }
+   return success;
+ }
+ 
+@@ -3976,7 +3981,9 @@
+ }
+ 
+ bool AXObjectCacheImpl::IsParsingMainDocument() const {
+-  return GetDocument().Parser() &&
++  // The parser object stays until the load ends, and a load can wait for a
++  // picture forever. No more content comes once the parsing is over.
++  return GetDocument().Parser() && !GetDocument().HasFinishedParsing() &&
+          !GetDocument().GetAgent().isolate()->InContext();
+ }
+ 
+@@ -4269,7 +4276,10 @@
+   // interfere with event ordering. In any case, at least one visual update will
+   // occur between now and when the document load is complete, unless an
+   // accessibility action explicitly requires immediate serialization.
+-  if (!GetDocument().IsLoadCompleted() && !serialize_immediately_for_action_)
++  // That is no help for a browser that waits for the tree: the load can hang,
++  // and a load that is stopped is complete without another visual update.
++  if (!GetDocument().IsLoadCompleted() && !serialize_immediately_for_action_ &&
++      !description_owed_)
+     return;
+ 
+   // If there was a document change that doesn't trigger a lifecycle update on
+@@ -5902,6 +5912,12 @@
+   ResetSerializer();
+ }
+ 
++void AXObjectCacheImpl::DescribeAgain() {
++  description_owed_ = true;
++  MarkDocumentDirty();
++  ScheduleImmediateSerialization();
++}
++
+ void AXObjectCacheImpl::MarkDocumentDirtyWithCleanLayout() {
+   // This function will cause everything to be reserialized from the root down,
+   // but will not create new AXObjects, which avoids resetting the user's
+--- a/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.h
++++ b/third_party/blink/renderer/modules/accessibility/ax_object_cache_impl.h
+@@ -692,6 +692,7 @@
+ 
+   void UpdateAXForAllDocuments() override;
+   void MarkDocumentDirty() override;
++  void DescribeAgain() override;
+   void ResetSerializer() override;
+   void MarkElementDirty(const Node*) override;
+   void MarkElementDirtyWithCleanLayout(const Node*);
+@@ -1149,6 +1150,10 @@
+   // CommitAXUpdates(). Will be set to 0 when more content
+   // is loaded or the load is completed.
+   size_t allowed_tree_update_pauses_remaining_ = 0;
++
++  // If true, the browser asked for the whole tree and none was sent since. That
++  // waits neither for more content nor for the end of the load.
++  bool description_owed_ = false;
+   // If null, then any new connected node will unpause tree updates.
+   // Otherwise, tree updates will unpause once the node is fully parsed.
+   WeakMember<Node> node_to_parse_before_more_tree_updates_;
+--- a/third_party/blink/renderer/modules/exported/web_ax_context.cc
++++ b/third_party/blink/renderer/modules/exported/web_ax_context.cc
+@@ -70,6 +70,13 @@
+   cache.ScheduleImmediateSerialization();
+ }
+ 
++void WebAXContext::DescribeAgain() {
++  if (!HasActiveDocument()) {
++    return;
++  }
++  private_->GetAXObjectCache().DescribeAgain();
++}
++
+ void WebAXContext::AddEventToSerializationQueue(const ui::AXEvent& event,
+                                                 bool immediate_serialization) {
+   if (!HasActiveDocument()) {

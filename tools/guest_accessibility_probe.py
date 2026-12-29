@@ -19,6 +19,7 @@ from urllib.parse import urlparse, parse_qs
 from guest_test_support.display import environment
 from guest_test_support.accessibility.display import PrivateDisplay
 from guest_test_support.cleanup import cleanup_steps, stop_process
+from guest_test_support.session import OwnedProcesses
 from workspace import validate_output, workspace_path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -46,6 +47,22 @@ class Fixture(http.server.SimpleHTTPRequestHandler):
         elif url.path == '/later.html':
             assert self.server.frame_release.wait(120), 'frame was not released'
             super().do_GET()
+        elif url.path == '/loading.html' and url.query.startswith('tight'):
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.end_headers()
+            self.wfile.write((Path(self.directory) / 'loading.html').read_bytes().rstrip())
+        elif url.path == '/half.html':  # The rest of the page does not come.
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.end_headers()
+            self.wfile.write(b'<!doctype html><title>AX_LOADING</title>\n<button>Loading button</button>\n<p>Text</p>\n')
+            self.wfile.flush()
+            self.server.picture_release.wait(600)
+        elif url.path == '/held-picture':
+            self.server.picture_release.wait(600)
+            self.send_response(204)
+            self.end_headers()
         elif url.path == '/hold':
             self.server.page_held.set()
             assert self.server.page_release.wait(120), 'held page was not released'
@@ -53,6 +70,16 @@ class Fixture(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
         else:
             super().do_GET()
+
+
+def take_update(trees, update):
+    """What an app does with an update: a snapshot is everything, a delta is the difference."""
+    if update['snapshot']:
+        trees.clear()
+    for tree in update.get('removed', []):
+        trees.pop(tree, None)
+    for tree in update['trees']:
+        trees[tree['id']] = tree
 
 
 class Process:
@@ -82,12 +109,7 @@ class Process:
                 assert event['event'] not in ('failed', 'unavailable', 'start-unavailable', 'invalid-command'), event
                 self.events.append(event)
                 if event['event'] == 'update':
-                    if event['snapshot']:
-                        self.trees.clear()
-                    for tree in event.get('removed', []):
-                        self.trees.pop(tree, None)
-                    for tree in event['trees']:
-                        self.trees[tree['id']] = tree
+                    take_update(self.trees, event)
                     self.update = event
 
     def wait(self, event, predicate=lambda _: True, after=0, timeout=90):
@@ -124,6 +146,11 @@ class Process:
         return {'document': self.update['document'], 'geometry': self.update['geometry'],
                 'tree': tree['id'], 'tree_generation': tree['generation'],
                 'node': node['id'], 'node_generation': node['generation']}, node
+
+    def placed(self, name):
+        """The node once its bounds are known: a frame can come before the page says where it is."""
+        self.wait('update', lambda _: self.named(name) and self.named(name)[1]['bounds_available'])
+        return self.node(name)
 
     def absent(self, name):
         deadline = time.monotonic() + 90
@@ -189,12 +216,12 @@ def native(out, evidence, base, server):
         client.wait('configured')
         assert client.command({'op': 'navigate', 'url': base + '/index.html'})['ok']
         client.wait('load', lambda v: v['status'] == 200)
-        button, button_data = client.node('Native Action')
-        child, child_data = client.node('Frame Action')
+        button, button_data = client.placed('Native Action')
+        child, child_data = client.placed('Frame Action')
         nested, _ = client.node('Nested Action')
         assert button['tree'] != child['tree'], 'cross-frame identity was flattened'
-        assert button_data['bounds_available'] and button_data['bounds'] == [40, 80, 180, 40], button_data
-        assert child_data['bounds_available'] and child_data['bounds'] == [50, 300, 200, 40], child_data
+        assert button_data['bounds'] == [40, 80, 180, 40], button_data
+        assert child_data['bounds'] == [50, 300, 200, 40], child_data
         results['initial'] = {'button': button, 'bounds': button_data['bounds'], 'frame': child}
         invalid = client.action(dict(button, tree='not-a-native-token'))
         assert invalid['outcome'] == 'rejected:invalid', invalid
@@ -400,13 +427,15 @@ def one_frame(out, evidence, base):
         known = {name: client.node(name)[0] for name in names}
         client.node('Frame button 1')
         before = len(client.events)
+        held = dict(client.trees)
         for change in range(1, 6):
             assert client.action(known['Change frame'])['outcome'] == 'accepted'
             client.node(f'Changed button {change}')
         updates = [event for event in client.events[before:] if event['event'] == 'update']
         kept = {node['tree'] for node in known.values()}
         for update in updates:
-            missing = kept - {tree['id'] for tree in update['trees']}
+            take_update(held, update)
+            missing = kept - set(held)
             assert not missing, (len(missing), 'frames went although another one navigated')
         assert {name: client.node(name)[0] for name in names} == known
         assert client.action(known['Frame button 60'])['outcome'] == 'accepted'
@@ -414,6 +443,161 @@ def one_frame(out, evidence, base):
         return {'updates': len(updates), 'frames': len(kept)}
     finally:
         client.dispose()
+
+
+def loading_page(out, evidence, base, server, rounds=3):
+    """A page whose load never ends describes itself, tells what changes, and does so each time it is asked.
+
+    It ends with a line break, as most pages do: after white space Chromium waits for more content. Every part
+    runs, also after another one failed. A page with ?tight has no white space at its end."""
+    evidence.mkdir()
+    button = 'Loading button'
+
+    def load(client, path):
+        before = len(client.events)
+        assert client.command({'op': 'navigate', 'url': base + path})['ok']
+        client.wait('title', lambda v: v['title'] == 'AX_LOADING', after=before)
+
+    def described(client, after, **update):
+        client.wait('update', lambda v: all(v[key] == value for key, value in update.items()) and
+                    client.named(button), after=after)
+
+    def arrives(client):
+        load(client, '/loading.html')
+        client.node(button)
+
+    def changes(client):
+        load(client, '/loading.html?changing')
+        client.node('Changed 10')
+
+    def asked(client, path):
+        load(client, path)
+        client.node(button)
+        for _ in range(rounds):
+            before = len(client.events)
+            assert client.command({'op': 'configure', 'width': 800, 'height': 600, 'scale': 1.0})['ok']
+            geometry = client.wait('configured', after=before)
+            described(client, before, geometry=geometry['geometry'])
+        for turn in range(rounds):
+            load(client, f'{path}&{turn}')
+            client.node(button)
+            server.page_held.clear()
+            before = len(client.events)
+            queued = client.command({'op': 'navigate', 'url': base + '/hold'})
+            assert queued['ok'] and server.page_held.wait(60), 'the navigation did not reach the server'
+            assert client.command({'op': 'stop'})['ok']
+            # The load of the page that is there ends, too, and is reported first.
+            ended = client.wait('load', lambda v: v['request'] == queued['id'], after=before)
+            assert ended['status'] == -3, ended
+            described(client, before, document=ended['document'])
+
+    def configured_and_stopped(client):
+        asked(client, '/loading.html?')
+
+    def without_white_space(client):
+        asked(client, '/loading.html?tight')
+
+    def half_a_page(client):
+        asked(client, '/half.html?')
+
+    def started_late(client):
+        load(client, '/loading.html')
+        assert client.command({'op': 'start-accessibility'})['ok']
+        client.node(button)
+    failures = {}
+    server.page_release.clear()
+    for part in (arrives, changes, configured_and_stopped, without_white_space, half_a_page, started_late):
+        directory = evidence / part.__name__
+        directory.mkdir()
+        client = Process([str(out / 'alloy_guest_accessibility_consumer'),
+                          *(['--start-late'] if part is started_late else [])],
+                         environment(directory / 'runtime', out), directory, 'GUEST_AX_EVENT ')
+        try:
+            client.wait('ready')
+            part(client)
+            assert not any(value['event'] == 'load' and value['status'] == 200 for value in client.events), 'a load ended'
+            client.close()
+        except AssertionError as error:
+            failures[part.__name__] = str(error)[:300]
+        finally:
+            client.dispose()
+        print('LOADING', part.__name__, 'failed' if part.__name__ in failures else 'passed', flush=True)
+    server.page_release.set()
+    assert not server.picture_release.is_set()
+    assert not failures, failures
+    return {'rounds': rounds}
+
+
+def processor_seconds(pids):
+    """The time that these processes have used so far, in user mode and in the kernel."""
+    ticks = 0
+    for pid in pids:
+        fields = (Path('/proc') / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
+        ticks += int(fields[11]) + int(fields[12])
+    return ticks / os.sysconf('SC_CLK_TCK')
+
+
+def busy_frames(out, evidence, base, server):
+    """An update carries the trees that changed, and those in a frame that moved. The numbers are only reported."""
+    evidence.mkdir()
+    client = Process([str(out / 'alloy_guest_accessibility_consumer')],
+                     environment(evidence / 'runtime', out), evidence, 'GUEST_AX_EVENT ')
+    processes = None
+    try:
+        client.wait('ready')
+        assert client.command({'op': 'navigate', 'url': base + '/busy.html'})['ok']
+        client.wait('load', lambda v: v['status'] == 200)
+        names = [f'Busy {i} text 0' for i in range(1, 31)] + ['Moving text 0', 'Inner text 0']
+        for name in names:
+            client.node(name)
+        # A frame has no place before the page around it names it. Until then the page still builds itself.
+        client.wait('update', lambda _: all(client.named(name)[1]['bounds_available'] for name in names))
+        known = {name: client.node(name)[0]['tree'] for name in ('Move frame', 'Moving text 0', 'Inner text 0')}
+        frames = len(client.trees)
+        processes = OwnedProcesses(client.child.pid, out)
+        browser = [row['pid'] for row in processes.members if row['role'] == 'browser']
+        assert browser, processes.members
+
+        assert client.command({'op': 'summarize', 'on': True})['ok']
+        before = len(client.events)
+        guest, app = processor_seconds(browser), processor_seconds([client.child.pid])
+        assert client.action(client.node('Change texts')[0])['outcome'] == 'accepted'
+        wait_receipt(server, '/order', client, {'step': ['texts']})
+        assert client.command({'op': 'summarize', 'on': False})['ok']
+        assert client.command({'op': 'resync'})['ok']
+        for i in range(1, 31):
+            client.node(f'Busy {i} text 40')
+        guest, app = processor_seconds(browser) - guest, processor_seconds([client.child.pid]) - app
+        updates = [value for value in client.events[before:] if value['event'] == 'update-summary']
+        single = [value for value in updates if value['coalesced_updates'] == '0']
+        numbers = {'frames': frames, 'page_changes': 30 * 40, 'updates': len(updates),
+                   'not_coalesced': len(single),
+                   'trees': sum(len(value['trees']) for value in updates),
+                   'most_trees_in_one_not_coalesced': max((len(value['trees']) for value in single), default=0),
+                   'bytes': sum(value['bytes'] for value in updates),
+                   'guest_browser_seconds': round(guest, 2), 'app_seconds': round(app, 2)}
+        (evidence / 'numbers.json').write_text(json.dumps(numbers, indent=2) + '\n')
+        print('BUSY_FRAMES', json.dumps(numbers), flush=True)
+        assert single and all(len(value['trees']) <= 1 and not value['snapshot'] for value in single), (
+            'a changed text sent other trees along', numbers)
+
+        moved = []
+        start = {name: client.node(name)[1]['bounds'][0] for name in ('Moving text 0', 'Inner text 0')}
+        for move in range(1, 6):
+            before = len(client.events)
+            assert client.action(client.node('Move frame')[0])['outcome'] == 'accepted'
+            client.wait('update', lambda _: all(client.named(name)[1]['bounds'][0] == left + 50 * move
+                                                for name, left in start.items()), after=before)
+            moved += [value for value in client.events[before:] if value['event'] == 'update' and
+                      'coalesced_updates' not in value and not value['snapshot']]
+        others = [set(tree['id'] for tree in value['trees']) - set(known.values()) for value in moved]
+        assert moved and not any(others), ('a moved frame sent others along', len(moved), others)
+        client.close()
+        return numbers
+    finally:
+        client.dispose()
+        if processes is not None:
+            processes.close()
 
 
 SELECT_ALL, COPY, PASTE = 117, 113, 114  # CEF MENU_ID constants
@@ -778,7 +962,8 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--check', choices=('tree-actions', 'all'), default='all')
     parser.add_argument('--evidence', type=Path, required=True)
-    parser.add_argument('--case', choices=('native', 'scroll-visible', 'many-frames', 'one-frame', 'starts', 'popup-starts',
+    parser.add_argument('--case', choices=('native', 'scroll-visible', 'many-frames', 'one-frame', 'loading-page',
+                                           'busy-frames', 'starts', 'popup-starts',
                                            'order-waits', 'order-restart', 'order-paste', 'order-list', 'order-wheel',
                                            'order-wheel-navigation', 'order-sequences'),
                         help='run one part of tree-actions alone')
@@ -792,6 +977,7 @@ def main():
     server.lock, server.receipts = threading.Lock(), []
     server.page_held, server.page_release = threading.Event(), threading.Event()
     server.hold_page, server.frame_release = threading.Event(), threading.Event()
+    server.picture_release = threading.Event()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f'http://127.0.0.1:{server.server_port}'
@@ -800,6 +986,8 @@ def main():
         'scroll-visible': lambda: scroll_visible(out, evidence / 'scroll-visible', base, server),
         'many-frames': lambda: many_frames(out, evidence / 'many-frames', base, server),
         'one-frame': lambda: one_frame(out, evidence / 'one-frame', base),
+        'loading-page': lambda: loading_page(out, evidence / 'loading-page', base, server),
+        'busy-frames': lambda: busy_frames(out, evidence / 'busy-frames', base, server),
         'starts': lambda: starts(out, evidence / 'starts', base + '/replacement.html',
                                  [('app', 'Replacement Action')]),
         # A popup goes from its blank document to its page while the app starts its endpoints.
@@ -825,6 +1013,7 @@ def main():
         results['protected_acceptance'] = 'pending M2 merge; explicit developmental protection used'
         (evidence / 'results.json').write_text(json.dumps(results, ensure_ascii=True, indent=2) + '\n')
     finally:
+        server.picture_release.set()
         server.shutdown()
         server.server_close()
         thread.join(timeout=30)

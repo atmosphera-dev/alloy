@@ -60,9 +60,10 @@ content::RenderFrameHost* Connector::PageFrame(content::FrameTreeNodeId node) co
 void Connector::Start() {
   // Pinned CEF selects kAXModeWebContentsOnly for OSR. It deliberately does
   // not create BrowserAccessibilityManager/platform accessible objects.
-  // An earlier owner of the view can have left it on.
-  browser_->GetHost()->SetAccessibilityState(STATE_DISABLED);
   browser_->GetHost()->SetAccessibilityState(STATE_ENABLED);
+  // It can have been on already, and a page that is still loading describes
+  // itself only when it is asked.
+  if (web_contents()) DescribeAgain(web_contents()->GetPrimaryMainFrame());
 }
 void Connector::DescribeAgain(content::RenderFrameHost* frame) {
   if (retired_ || !web_contents()) return;
@@ -115,7 +116,7 @@ void Connector::Publish(bool snapshot, const ui::AXTreeID& id,
       native_root->data().relative_bounds.bounds.width() == geometry.pixel_width &&
       native_root->data().relative_bounds.bounds.height() == geometry.pixel_height;
   auto body = snapshot ? trees_.Snapshot(geometry.scale, bounds_ready)
-                       : trees_.Delta(id, geometry.scale, bounds_ready);
+                       : trees_.Delta(geometry.scale, bounds_ready);
   body.Set("document", base::NumberToString(owner_.document));
   body.Set("geometry", base::NumberToString(geometry.generation));
   body.Set("scale", geometry.scale);
@@ -164,23 +165,21 @@ void Connector::Publish(bool snapshot, const ui::AXTreeID& id,
 void Connector::AccessibilityEventReceived(const ui::AXUpdatesAndEvents& details) {
   auto* frame = started_ ? Frame(details.ax_tree_id) : nullptr;
   if (!frame || trees_.IsEarly(details)) return;
-  if (!trees_.Update(details)) { DescribeAgain(frame); Publish(true); return; }
-  // A parent mutation can move a whole child frame, so publish a complete
-  // snapshot when cross-frame bounds may have changed. Native events stay live.
+  if (!trees_.Update(details)) { DescribeAgain(frame); Publish(false); return; }
   Publish(false, details.ax_tree_id, &details);
 }
 void Connector::AccessibilityLocationChangesReceived(const ui::AXTreeID& id,
     ui::AXLocationAndScrollUpdates& details) {
   auto* frame = started_ ? Frame(id) : nullptr;
   if (!frame) return;
-  if (!trees_.Location(id, details)) { DescribeAgain(frame); Publish(true); return; }
-  Publish(true);
+  if (!trees_.Location(id, details)) { DescribeAgain(frame); Publish(false); return; }
+  Publish(false);
 }
 void Connector::Remove(content::RenderFrameHost* frame) {
   if (!frame) return;
   auto id = frame->GetAXTreeID();
   trees_.Remove(id);
-  if (started_ && !retired_) Publish(true);
+  if (started_ && !retired_) Publish(false);
 }
 void Connector::DidStartNavigation(content::NavigationHandle* navigation) {
   if (navigation->IsSameDocument()) return;
@@ -191,7 +190,7 @@ void Connector::DidStartNavigation(content::NavigationHandle* navigation) {
     if (content::WebContents::FromRenderFrameHost(descendant) == web_contents())
       trees_.Remove(descendant->GetAXTreeID());
   });
-  if (started_ && !retired_) Publish(true);
+  if (started_ && !retired_) Publish(false);
 }
 void Connector::DidFinishNavigation(content::NavigationHandle* navigation) {
   if (navigation->IsSameDocument()) return;
@@ -201,17 +200,17 @@ void Connector::DidFinishNavigation(content::NavigationHandle* navigation) {
   // Whatever these frames sent during the navigation was refused, also when
   // the navigation failed and the old document stays.
   if (auto* frame = PageFrame(node)) DescribeAgain(frame);
-  Publish(true);
+  Publish(false);
 }
 void Connector::RenderFrameDeleted(content::RenderFrameHost* frame) { Remove(frame); }
 void Connector::RenderFrameHostChanged(content::RenderFrameHost* old_frame,
                                        content::RenderFrameHost*) { Remove(old_frame); }
 void Connector::RenderFrameHostStateChanged(content::RenderFrameHost*,
     content::RenderFrameHost::LifecycleState, content::RenderFrameHost::LifecycleState) {
-  if (started_ && !retired_) Publish(true);
+  if (started_ && !retired_) Publish(false);
 }
-void Connector::OnWebContentsFocused(content::RenderWidgetHost*) { if (started_ && !retired_) Publish(true); }
-void Connector::OnWebContentsLostFocus(content::RenderWidgetHost*) { if (started_ && !retired_) Publish(true); }
+void Connector::OnWebContentsFocused(content::RenderWidgetHost*) { if (started_ && !retired_) Publish(false); }
+void Connector::OnWebContentsLostFocus(content::RenderWidgetHost*) { if (started_ && !retired_) Publish(false); }
 void Connector::Action(const std::string& payload, ProviderReply reply) {
   stream::InteractionData input;
   if (!stream::UnpackInteraction(payload, &input) || !stream::FitsInteraction(input)) {

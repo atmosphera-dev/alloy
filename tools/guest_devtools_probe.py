@@ -9,6 +9,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import threading
 import time
@@ -23,6 +24,7 @@ from guest_test_support.session import RENDERER_CRASH_ABORT, Client
 from workspace import validate_output, workspace_path
 
 REPO = Path(__file__).resolve().parents[1]
+GATE = REPO / 'src/brave/alloy/guest/devtools/cdp_gate.cc'
 WORK = workspace_path(REPO)
 DENIED_HOST = 'denied.localhost'
 CHUNK = 512 * 1024
@@ -552,6 +554,212 @@ def activate(client, **settings):
     return guest
 
 
+def listed_methods():
+    """The methods that the guest's gate lets through, from its source."""
+    source = GATE.read_text()
+    start = source.index('kAllowedMethods = ')
+    methods = re.findall(r'^    "(\w+\.\w+)",$', source[start:source.index('});', start)], re.M)
+    assert len(methods) > 150 and len(set(methods)) == len(methods), methods
+    return methods
+
+
+def sending_order(methods):
+    """Domains are on while their methods run. What ends node IDs, the page itself or its clock comes late.
+
+    Page.navigate is answered when the new page is there, so nothing may be loading when it is sent."""
+    late = ('DOM.getFlattenedDocument', 'DOM.getDocument', 'Page.setDocumentContent', 'Page.navigateToHistoryEntry',
+            'Page.navigate', 'Page.reload', 'Page.stopLoading', 'Emulation.setVirtualTimePolicy')
+
+    def turn(method):
+        if method.endswith('.enable'):
+            return 0
+        if method in late:
+            return 2 + late.index(method)
+        return 2 + len(late) if method.endswith('.disable') else 1
+    return sorted(methods, key=turn)
+
+
+def harmless_parameters(channel, base):
+    """Parameters of the right form for every listed method that needs some.
+
+    Chromium looks at the form first, so with a wrong one the answer would not
+    say whether it trusts the client. IDs that do not matter are made up."""
+    def remote(expression):
+        return channel.call('Runtime.evaluate', expression=expression)['result']['objectId']
+
+    def node(selector):
+        return channel.call('DOM.querySelector', nodeId=root, selector=selector)['nodeId']
+    root = channel.call('DOM.getDocument')['root']['nodeId']
+    frame = channel.call('Page.getFrameTree')['frameTree']['frame']['id']
+    probe, field, body = node('#probe'), node('input'), node('body')
+    promise, element, prototype, spare = (remote(expression) for expression in (
+        'Promise.resolve(1)', 'document.body', 'Map.prototype', '({})'))
+    start = dict(startLine=0, startColumn=0, endLine=0, endColumn=0)
+    sheet = dict(styleSheetId='0', range=start)
+    of_node = dict(nodeId=probe)
+    by_node = ('DOM.collectClassNamesFromSubtree DOM.describeNode DOM.focus DOM.getAttributes DOM.getBoxModel '
+               'DOM.getContainerForNode DOM.getContentQuads DOM.getNodeStackTraces DOM.getOuterHTML '
+               'DOM.getQueryingDescendantsForContainer DOM.getRelayoutBoundary DOM.requestChildNodes '
+               'DOM.resolveNode DOM.scrollIntoViewIfNeeded DOM.setInspectedNode CSS.getBackgroundColors '
+               'CSS.getComputedStyleForNode CSS.getInlineStylesForNode CSS.getLayersForNode '
+               'CSS.getMatchedStylesForNode CSS.getPlatformFontsForNode')
+    by_request = ('Network.getRequestPostData Network.getResponseBody Network.replayXHR Network.streamResourceContent '
+                  'Fetch.continueRequest Fetch.continueResponse Fetch.getResponseBody Fetch.takeResponseBodyAsStream')
+    return {
+        **{method: of_node for method in by_node.split()},
+        **{method: dict(requestId='0') for method in by_request.split()},
+        'Runtime.addBinding': dict(name='probeBinding'),
+        'Runtime.awaitPromise': dict(promiseObjectId=promise),
+        'Runtime.callFunctionOn': dict(functionDeclaration='function() {}', objectId=spare),
+        'Runtime.compileScript': dict(expression='0', sourceURL='', persistScript=False),
+        'Runtime.evaluate': dict(expression='0'),
+        'Runtime.getExceptionDetails': dict(errorObjectId=spare),
+        'Runtime.getProperties': dict(objectId=spare),
+        'Runtime.queryObjects': dict(prototypeObjectId=prototype),
+        'Runtime.releaseObject': dict(objectId=spare),
+        'Runtime.releaseObjectGroup': dict(objectGroup='none'),
+        'Runtime.removeBinding': dict(name='probeBinding'),
+        'Runtime.runScript': dict(scriptId='0'),
+        'Runtime.setAsyncCallStackDepth': dict(maxDepth=0),
+        'Runtime.setCustomObjectFormatterEnabled': dict(enabled=False),
+        'Runtime.setMaxCallStackSizeToCapture': dict(size=10),
+        'Log.startViolationsReport': dict(config=[]),
+        'DOM.copyTo': dict(nodeId=probe, targetNodeId=body),
+        'DOM.discardSearchResults': dict(searchId='0'),
+        'DOM.getFrameOwner': dict(frameId=frame),
+        'DOM.getNodeForLocation': dict(x=1, y=1),
+        'DOM.getSearchResults': dict(searchId='0', fromIndex=0, toIndex=1),
+        'DOM.moveTo': dict(nodeId=probe, targetNodeId=body),
+        'DOM.performSearch': dict(query='#probe'),
+        'DOM.pushNodeByPathToFrontend': dict(path='1,HTML'),
+        'DOM.pushNodesByBackendIdsToFrontend': dict(backendNodeIds=[1]),
+        'DOM.querySelector': dict(nodeId=root, selector='body'),
+        'DOM.querySelectorAll': dict(nodeId=root, selector='body'),
+        'DOM.removeAttribute': dict(nodeId=probe, name='title'),
+        'DOM.removeNode': dict(nodeId=field),
+        'DOM.requestNode': dict(objectId=element),
+        'DOM.setAttributeValue': dict(nodeId=probe, name='title', value='probe'),
+        'DOM.setAttributesAsText': dict(nodeId=probe, text='title="probe"'),
+        'DOM.setNodeName': dict(nodeId=probe, name='div'),
+        'DOM.setNodeStackTracesEnabled': dict(enable=False),
+        'DOM.setNodeValue': dict(nodeId=probe, value='text'),
+        'DOM.setOuterHTML': dict(nodeId=probe, outerHTML='<div id="probe">text</div>'),
+        'CSS.addRule': dict(styleSheetId='0', ruleText='p {}', location=start),
+        'CSS.collectClassNames': dict(styleSheetId='0'),
+        'CSS.createStyleSheet': dict(frameId=frame),
+        'CSS.forcePseudoState': dict(nodeId=body, forcedPseudoClasses=[]),
+        'CSS.forceStartingStyle': dict(nodeId=body, forced=False),
+        'CSS.getLocationForSelector': dict(styleSheetId='0', selectorText='p'),
+        'CSS.getStyleSheetText': dict(styleSheetId='0'),
+        'CSS.setContainerQueryText': dict(sheet, text=''),
+        'CSS.setEffectivePropertyValueForNode': dict(nodeId=body, propertyName='color', value='red'),
+        'CSS.setKeyframeKey': dict(sheet, keyText=''),
+        'CSS.setLocalFontsEnabled': dict(enabled=True),
+        'CSS.setMediaText': dict(sheet, text=''),
+        'CSS.setPropertyRulePropertyName': dict(sheet, propertyName='--probe'),
+        'CSS.setRuleSelector': dict(sheet, selector='p'),
+        'CSS.setScopeText': dict(sheet, text=''),
+        'CSS.setStyleSheetText': dict(styleSheetId='0', text=''),
+        'CSS.setStyleTexts': dict(edits=[]),
+        'CSS.setSupportsText': dict(sheet, text=''),
+        'CSS.trackComputedStyleUpdates': dict(propertiesToTrack=[]),
+        'Page.addScriptToEvaluateOnNewDocument': dict(source='0'),
+        'Page.createIsolatedWorld': dict(frameId=frame),
+        'Page.getOriginTrials': dict(frameId=frame),
+        'Page.getPermissionsPolicyState': dict(frameId=frame),
+        'Page.getResourceContent': dict(frameId=frame, url=base + '/page'),
+        'Page.handleJavaScriptDialog': dict(accept=False),
+        'Page.navigate': dict(url=base + '/page'),
+        'Page.navigateToHistoryEntry': dict(entryId=-1),
+        'Page.removeScriptToEvaluateOnNewDocument': dict(identifier='1'),
+        'Page.setDocumentContent': dict(frameId=frame, html='<title>SET</title>'),
+        'Page.setFontFamilies': dict(fontFamilies={}),
+        'Page.setFontSizes': dict(fontSizes={}),
+        'Page.setLifecycleEventsEnabled': dict(enabled=False),
+        'Page.setPrerenderingAllowed': dict(isAllowed=True),
+        'Page.setWebLifecycleState': dict(state='active'),
+        'Network.deleteCookies': dict(name='probe', url=base),
+        'Network.emulateNetworkConditions': dict(offline=False, latency=0, downloadThroughput=-1,
+                                                 uploadThroughput=-1),
+        'Network.getCertificate': dict(origin=base),
+        'Network.searchInResponseBody': dict(requestId='0', query='body'),
+        'Network.setBypassServiceWorker': dict(bypass=False),
+        'Network.setCacheDisabled': dict(cacheDisabled=False),
+        'Network.setCookie': dict(name='probe', value='1', url=base),
+        'Network.setCookies': dict(cookies=[]),
+        'Network.setExtraHTTPHeaders': dict(headers={}),
+        'Network.setUserAgentOverride': dict(userAgent=''),
+        'Fetch.continueWithAuth': dict(requestId='0', authChallengeResponse=dict(response='Default')),
+        # Without a pattern it would hold back the page's own requests.
+        'Fetch.enable': dict(patterns=[dict(urlPattern='http://none.invalid/*')]),
+        'Fetch.failRequest': dict(requestId='0', errorReason='Aborted'),
+        'Fetch.fulfillRequest': dict(requestId='0', responseCode=200),
+        'IO.close': dict(handle='0'),
+        'IO.read': dict(handle='0'),
+        'Performance.setTimeDomain': dict(timeDomain='timeTicks'),
+        'Emulation.setCPUThrottlingRate': dict(rate=1),
+        'Emulation.setDeviceMetricsOverride': dict(width=0, height=0, deviceScaleFactor=0, mobile=False),
+        'Emulation.setDevicePostureOverride': dict(posture=dict(type='continuous')),
+        'Emulation.setDisabledImageTypes': dict(imageTypes=[]),
+        'Emulation.setDocumentCookieDisabled': dict(disabled=False),
+        'Emulation.setEmulatedVisionDeficiency': dict(type='none'),
+        'Emulation.setFocusEmulationEnabled': dict(enabled=False),
+        'Emulation.setHardwareConcurrencyOverride': dict(hardwareConcurrency=2),
+        'Emulation.setIdleOverride': dict(isUserActive=True, isScreenUnlocked=True),
+        'Emulation.setPageScaleFactor': dict(pageScaleFactor=1),
+        'Emulation.setScriptExecutionDisabled': dict(value=False),
+        'Emulation.setScrollbarsHidden': dict(hidden=False),
+        'Emulation.setTimezoneOverride': dict(timezoneId=''),
+        'Emulation.setTouchEmulationEnabled': dict(enabled=False),
+        'Emulation.setUserAgentOverride': dict(userAgent=''),
+        # The page's clock is changed for good, so this runs in a session of its own.
+        'Emulation.setVirtualTimePolicy': dict(policy='advance'),
+    }
+
+
+def trust_refusal(reply):
+    """What Chromium says to a client that it does not trust, or None."""
+    message = reply.get('error', {}).get('message', '')
+    return message if re.search(r'\b(un)?trusted clients?\b', message) else None
+
+
+def every_listed_method(client, port):
+    """Chromium itself refuses no listed method because the guest's client is not trusted.
+
+    All of them are sent. None of them can harm more than this session."""
+    guest = activate(client)
+    view = guest.create()
+    base = f'http://127.0.0.1:{port}'
+    guest.navigate(view, base + '/page')
+    channel = guest.attach(view)
+    channel.call('DOM.enable')
+    methods = listed_methods()
+    parameters = harmless_parameters(channel, base)
+    assert not set(parameters) - set(methods), set(parameters) - set(methods)
+    refused, unformed, unknown = {}, {}, []
+    for method in sending_order(methods):
+        try:
+            reply = channel.reply(method, **parameters.get(method, {}))
+        except AssertionError as error:
+            raise AssertionError(f'{method} was not answered') from error
+        error = reply.get('error', {})
+        if trust_refusal(reply):
+            refused[method] = error['message']
+        if error.get('message') == 'Invalid parameters':
+            unformed[method] = error
+        if error.get('code') == METHOD_REFUSED:
+            assert 'guest' not in error['message'], (method, reply)
+            unknown.append(method)
+    assert not unformed, unformed
+    assert not refused, refused
+    guest.command('close-view', view=view)
+    channel.closed()
+    guest.command('close')
+    client.closed()
+    client.finish()
+    return dict(sent=len(methods), unknown_to_chromium=unknown)
+
+
 def lost_connection(client, port):
     """The guest's browser process dies: unavailable, then closed, both once."""
     guest = activate(client)
@@ -634,6 +842,8 @@ def main():
             results = exercise(client, port, requests, unchanged)
         with launch('lost') as client:
             results['lost_connection'] = lost_connection(client, port)
+        with launch('methods') as client:
+            results['every_listed_method'] = every_listed_method(client, port)
         assert_no_runtime_entries(out)
         unchanged()
         results['unchanged_paths'] = len(baseline)

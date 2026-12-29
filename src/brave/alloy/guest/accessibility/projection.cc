@@ -16,13 +16,9 @@ Projection::Result Projection::Receive(const base::DictValue& update) {
     resync_pending_ = true; return Result::kResync;
   }
   resync_pending_ = false;
-  if (pending_) {
-    auto snapshot = model_.Snapshot(update);
-    snapshot.Set("coalesced_updates", base::NumberToString(++coalesced_));
-    pending_ = std::move(snapshot);
-  } else {
-    coalesced_ = 0; pending_ = update.Clone();
-  }
+  if (pending_) ++coalesced_; else coalesced_ = 0;
+  pending_.emplace(Pending{model_.Delta(update, {}), {}});
+  for (const auto& tree : *update.FindList("trees")) pending_->trees.push_back(*tree.GetDict().FindString("id"));
   return Result::kQueued;
 }
 bool Projection::RequestResync() {
@@ -45,6 +41,12 @@ void Projection::Fail() { model_.Clear(); pending_.reset(); coalesced_ = 0; resy
 void Projection::Clear() { model_.Clear(); pending_.reset(); coalesced_ = 0; resync_pending_ = unavailable_ = false; }
 bool Projection::TakeUnavailable() { return std::exchange(unavailable_, false); }
 std::optional<base::DictValue> Projection::Take() {
-  auto result = std::move(pending_); pending_.reset(); coalesced_ = 0; return result;
+  const auto pending = std::exchange(pending_, std::nullopt);
+  const auto coalesced = std::exchange(coalesced_, 0);
+  if (!pending) return std::nullopt;
+  if (!coalesced) return model_.Delta(pending->context, pending->trees);
+  auto snapshot = model_.Snapshot(pending->context);
+  snapshot.Set("coalesced_updates", base::NumberToString(coalesced));
+  return snapshot;
 }
 }

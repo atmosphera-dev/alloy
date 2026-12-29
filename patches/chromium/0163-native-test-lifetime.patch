@@ -52,7 +52,7 @@
  #include "content/browser/scheduler/browser_io_thread_delegate.h"
  #include "content/browser/scheduler/browser_task_executor.h"
  #include "content/browser/scheduler/browser_task_priority.h"
-@@ -134,6 +141,13 @@ BrowserTaskEnvironment::~BrowserTaskEnvironment() {
+@@ -134,6 +141,15 @@ BrowserTaskEnvironment::~BrowserTaskEnvironment() {
    // it will blow up).
    RunUntilIdle();
  
@@ -61,12 +61,14 @@
 +  // Retire it after that work drains, before its task runners lose their pool.
 +  // This owner also covers tests that do not use RenderViewHostTestHarness.
 +  dbus_thread_linux::Shutdown();
++  // Calls that were under way are answered now, on this thread.
++  RunUntilIdle();
 +#endif
 +
    // Reset audio service state (NoDestructor remote + listener) so each test
    // starts clean. This replaces the old SequenceLocalStorageSlot auto-teardown.
    ResetAudioServiceForTesting();
-@@ -145,6 +159,14 @@ BrowserTaskEnvironment::~BrowserTaskEnvironment() {
+@@ -145,6 +161,14 @@ BrowserTaskEnvironment::~BrowserTaskEnvironment() {
      RunUntilIdle();
    }
  

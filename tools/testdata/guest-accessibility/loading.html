@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>AX_LOADING</title>
+<button>Loading button</button>
+<!-- The server never answers, so the load does not end. -->
+<img src="/held-picture" width="20" height="20" alt="">
+<script>
+let changes = 0;
+if (location.search === '?changing') setInterval(() => {
+  if (changes < 10) document.querySelector('button').textContent = 'Changed ' + ++changes;
+}, 200);
+</script>

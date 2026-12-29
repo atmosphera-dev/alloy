@@ -1119,6 +1119,66 @@ def first_picture_input(out, evidence, base, server):
         (evidence / 'events.json').write_text(json.dumps(client.events, indent=2) + '\n')
 
 
+def moment_after_commit(out, evidence, base, server, rounds=5):
+    """No picture of the page before carries the number of the page that has just taken its place.
+
+    The new page is held back before its first picture, and the app has the view drawn anew meanwhile."""
+    evidence.mkdir()
+    client = Client(out, evidence)
+    red, new = [200, 0, 0], [20, 60, 100]
+    seen = []
+    try:
+        client.wait('configured')
+        for turn in range(rounds):
+            for site in ('same', 'other'):
+                for again in ('no', 'same size', 'new size'):
+                    server.style_waiting.clear()
+                    server.style_release.clear()
+                    before = len(client.events)
+                    client.command(f'navigate {base}/red.html?{turn}', 'navigate-queued', lambda v: v['ok'])
+                    old = client.wait('title', lambda v: v['title'] == 'RED', after=before)
+                    client.wait('frame', lambda v: v['document'] == old['document'] and v['color'] == red, after=before)
+                    before = len(client.events)
+                    host = base if site == 'same' else base.replace('127.0.0.1', 'localhost')
+                    client.command(f'navigate {host}/held.html?{turn}', 'navigate-queued', lambda v: v['ok'])
+                    page = client.wait('title', lambda v: v['title'] == 'HELD:', after=before)
+                    assert server.style_waiting.wait(30), 'the page did not ask for its style sheet'
+                    if again != 'no':
+                        for width in ((128, 128, 128) if again == 'same size' else (160, 144, 128)):
+                            asked = len(client.events)
+                            client.command(f'configure {width} 96 1', 'configure-queued', lambda v: v['ok'])
+                            client.wait('configured', after=asked)
+                    # Nothing has to come now. Whatever does come is judged below.
+                    deadline = time.monotonic() + 1
+                    while time.monotonic() < deadline:
+                        client.pump(0.1)
+                    held = len(client.events)
+                    server.style_release.set()
+                    client.wait('frame', lambda v: v['document'] == page['document'] and v['color'] == new, after=before)
+                    pictures = [v for v in client.events[before:] if v['event'] == 'frame' and
+                                v['document'] == page['document'] and v['surface'] == 0]
+                    seen.append(dict(site=site, drawn_anew=again, old=old['document'], new=page['document'],
+                                     judged=len(pictures),
+                                     while_held=sum(v['event'] == 'frame' and v['document'] == page['document']
+                                                    for v in client.events[before:held]),
+                                     red_with_new_number=[{key: v[key] for key in ('sequence', 'generation', 'document',
+                                                                                  'capture_us', 'color')}
+                                                          for v in pictures if v['color'] == red]))
+        for row in seen:
+            print('MOMENT', json.dumps(row), flush=True)
+        wrong = [row for row in seen if row['red_with_new_number']]
+        assert not wrong, (f'{len(wrong)} of {len(seen)}: the old page under the number of the new one', wrong[0])
+        client.send('close')
+        client.wait('closed')
+        client.finish()
+        return {'case': 'moment-after-commit', 'status': 'passed', 'rounds': seen}
+    finally:
+        server.style_release.set()
+        client.dispose()
+        (evidence / 'moment.json').write_text(json.dumps(seen, indent=2) + '\n')
+        (evidence / 'events.json').write_text(json.dumps(client.events, indent=2) + '\n')
+
+
 def startup_failure(out, evidence):
     evidence.mkdir()
     library = evidence / 'refuse-eventfd.so'
@@ -1171,6 +1231,8 @@ def run_stream_probe(out, evidence, check, gpu_node=None):
             rows.append(cross_site_crash(out, evidence / 'cross-site-crash', base, server))
         if check in ('first-picture-input', 'all'):
             rows.append(first_picture_input(out, evidence / 'first-picture-input', base, server))
+        if check in ('moment-after-commit', 'all'):
+            rows.append(moment_after_commit(out, evidence / 'moment-after-commit', base, server))
         if check in ('input', 'all'):
             rows.extend(input_checks(out, evidence / 'input', base, server))
         if check == 'all':
@@ -1199,7 +1261,8 @@ def main(argv=None):
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--check', choices=('frames', 'cross-site-crash', 'resize-during-press', 'held-touch-epoch',
                                             'close-before-native', 'close-after-native', 'session-close-after-native',
-                                            *GPU_STREAM_CHECKS, 'input', 'first-picture-input', 'window-open',
+                                            *GPU_STREAM_CHECKS, 'input', 'first-picture-input', 'moment-after-commit',
+                                            'window-open',
                                             'seat-retirement', 'queued-seat-retirement',
                                             'in-flight-seat-retirement', 'popup-timing', 'open-list', 'all'),
                         required=True)

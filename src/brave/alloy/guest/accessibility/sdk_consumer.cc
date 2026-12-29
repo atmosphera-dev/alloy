@@ -175,7 +175,8 @@ class Edits final : public AlloyGuestIntegrationHandler {
 class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
                   public AlloyGuestAccessibilityHandler, public AlloyGuestStreamHandler {
  public:
-  explicit App(std::string navigate_first) : navigate_first_(std::move(navigate_first)) {}
+  App(std::string navigate_first, bool start_late)
+      : navigate_first_(std::move(navigate_first)), start_late_(start_late) {}
   bool Start() {
     auto settings = AlloyCreateGuestSettings("memory", "keep", "unavailable", true, "");
     auto session = AlloyStartGuestSession(settings, this);
@@ -202,7 +203,8 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
   void OnReady(CefRefPtr<AlloyGuestView> view) override {
     auto stream = view->GetStream(); auto ax = view->GetAccessibility();
     { std::lock_guard guard(mutex_); view_ = view; stream_ = stream; ax_ = ax; }
-    if (!stream || !ax || !stream->Start(this, 2, 32 * 1024 * 1024) || !ax->Start(this)) Event("unavailable");
+    if (!stream || !ax || !stream->Start(this, 2, 32 * 1024 * 1024) || (!start_late_ && !ax->Start(this)))
+      Event("unavailable");
     Event("ready");
   }
   void OnTitleChanged(CefRefPtr<AlloyGuestView>, uint64_t document, const CefString& title) override {
@@ -264,6 +266,8 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
       id = view->Navigate(data->GetString("url"));
       ok = id != 0;
     }
+    else if (operation == "stop" && view) { view->Stop(); ok = true; }
+    else if (operation == "start-accessibility" && ax) ok = ax->Start(this);
     else if (operation == "resync" && ax) ok = ax->Resync();
     else if (operation == "configure" && stream)
       ok = stream->Configure(data->GetInt("width"), data->GetInt("height"), data->GetDouble("scale"), 30);
@@ -312,6 +316,7 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
     return parsed.ec == std::errc() && parsed.ptr == text.data() + text.size() ? result : 0;
   }
   const std::string navigate_first_;
+  const bool start_late_;  // Accessibility starts by command, not in OnReady.
   std::mutex mutex_; std::condition_variable cv_;
   bool closed_ = false;
   CefRefPtr<AlloyGuestSession> session_;
@@ -327,8 +332,9 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
 int main(int argc, char** argv) {
   const char* hash = cef_api_hash(CEF_API_VERSION, 0);
   if (!hash || std::string(hash) != CEF_API_HASH_PLATFORM) return 2;
-  if (argc != 1 && (argc != 3 || std::string(argv[1]) != "--navigate-first")) return 2;
-  CefRefPtr<App> app = new App(argc == 3 ? argv[2] : "");
+  const bool start_late = argc == 2 && std::string(argv[1]) == "--start-late";
+  if (argc != 1 && !start_late && (argc != 3 || std::string(argv[1]) != "--navigate-first")) return 2;
+  CefRefPtr<App> app = new App(argc == 3 ? argv[2] : "", start_late);
   if (!app->Start()) return 3;
   std::string line;
   while (std::getline(std::cin, line)) {

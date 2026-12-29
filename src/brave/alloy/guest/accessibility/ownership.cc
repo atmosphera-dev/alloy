@@ -60,9 +60,10 @@ content::RenderFrameHost* Connector::PageFrame(content::FrameTreeNodeId node) co
 void Connector::Start() {
   // Pinned CEF selects kAXModeWebContentsOnly for OSR. It deliberately does
   // not create BrowserAccessibilityManager/platform accessible objects.
-  // An earlier owner of the view can have left it on.
-  browser_->GetHost()->SetAccessibilityState(STATE_DISABLED);
   browser_->GetHost()->SetAccessibilityState(STATE_ENABLED);
+  // It can have been on already, and a page that is still loading describes
+  // itself only when it is asked.
+  if (web_contents()) DescribeAgain(web_contents()->GetPrimaryMainFrame());
 }
 void Connector::DescribeAgain(content::RenderFrameHost* frame) {
   if (retired_ || !web_contents()) return;

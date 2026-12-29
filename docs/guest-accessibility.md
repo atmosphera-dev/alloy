@@ -50,7 +50,8 @@ model and requests a complete snapshot; deltas cannot leave it permanently
 stale. Apps that reset their own bridge can explicitly call `Resync()`.
 An update from a page that does not fit the tree held in the guest is refused, and
 the guest asks for the whole tree again. It never ends the session. Every frame
-answers such a request, also when the next one comes before its answer arrived.
+answers such a request, also when the next one comes before its answer arrived, and
+also while its page is still loading or after `Stop()` ended the load.
 
 A slow AX handler does not build an unbounded history queue. Pending updates
 coalesce into one complete current snapshot with decimal-string

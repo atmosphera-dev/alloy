@@ -46,6 +46,22 @@ class Fixture(http.server.SimpleHTTPRequestHandler):
         elif url.path == '/later.html':
             assert self.server.frame_release.wait(120), 'frame was not released'
             super().do_GET()
+        elif url.path == '/loading.html' and url.query.startswith('tight'):
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.end_headers()
+            self.wfile.write((Path(self.directory) / 'loading.html').read_bytes().rstrip())
+        elif url.path == '/half.html':  # The rest of the page does not come.
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.end_headers()
+            self.wfile.write(b'<!doctype html><title>AX_LOADING</title>\n<button>Loading button</button>\n<p>Text</p>\n')
+            self.wfile.flush()
+            self.server.picture_release.wait(600)
+        elif url.path == '/held-picture':
+            self.server.picture_release.wait(600)
+            self.send_response(204)
+            self.end_headers()
         elif url.path == '/hold':
             self.server.page_held.set()
             assert self.server.page_release.wait(120), 'held page was not released'
@@ -416,6 +432,89 @@ def one_frame(out, evidence, base):
         client.dispose()
 
 
+def loading_page(out, evidence, base, server, rounds=3):
+    """A page whose load never ends describes itself, tells what changes, and does so each time it is asked.
+
+    It ends with a line break, as most pages do: after white space Chromium waits for more content. Every part
+    runs, also after another one failed. A page with ?tight has no white space at its end."""
+    evidence.mkdir()
+    button = 'Loading button'
+
+    def load(client, path):
+        before = len(client.events)
+        assert client.command({'op': 'navigate', 'url': base + path})['ok']
+        client.wait('title', lambda v: v['title'] == 'AX_LOADING', after=before)
+
+    def described(client, after, **update):
+        client.wait('update', lambda v: all(v[key] == value for key, value in update.items()) and
+                    client.named(button), after=after)
+
+    def arrives(client):
+        load(client, '/loading.html')
+        client.node(button)
+
+    def changes(client):
+        load(client, '/loading.html?changing')
+        client.node('Changed 10')
+
+    def asked(client, path):
+        load(client, path)
+        client.node(button)
+        for _ in range(rounds):
+            before = len(client.events)
+            assert client.command({'op': 'configure', 'width': 800, 'height': 600, 'scale': 1.0})['ok']
+            geometry = client.wait('configured', after=before)
+            described(client, before, geometry=geometry['geometry'])
+        for turn in range(rounds):
+            load(client, f'{path}&{turn}')
+            client.node(button)
+            server.page_held.clear()
+            before = len(client.events)
+            queued = client.command({'op': 'navigate', 'url': base + '/hold'})
+            assert queued['ok'] and server.page_held.wait(60), 'the navigation did not reach the server'
+            assert client.command({'op': 'stop'})['ok']
+            # The load of the page that is there ends, too, and is reported first.
+            ended = client.wait('load', lambda v: v['request'] == queued['id'], after=before)
+            assert ended['status'] == -3, ended
+            described(client, before, document=ended['document'])
+
+    def configured_and_stopped(client):
+        asked(client, '/loading.html?')
+
+    def without_white_space(client):
+        asked(client, '/loading.html?tight')
+
+    def half_a_page(client):
+        asked(client, '/half.html?')
+
+    def started_late(client):
+        load(client, '/loading.html')
+        assert client.command({'op': 'start-accessibility'})['ok']
+        client.node(button)
+    failures = {}
+    server.page_release.clear()
+    for part in (arrives, changes, configured_and_stopped, without_white_space, half_a_page, started_late):
+        directory = evidence / part.__name__
+        directory.mkdir()
+        client = Process([str(out / 'alloy_guest_accessibility_consumer'),
+                          *(['--start-late'] if part is started_late else [])],
+                         environment(directory / 'runtime', out), directory, 'GUEST_AX_EVENT ')
+        try:
+            client.wait('ready')
+            part(client)
+            assert not any(value['event'] == 'load' and value['status'] == 200 for value in client.events), 'a load ended'
+            client.close()
+        except AssertionError as error:
+            failures[part.__name__] = str(error)[:300]
+        finally:
+            client.dispose()
+        print('LOADING', part.__name__, 'failed' if part.__name__ in failures else 'passed', flush=True)
+    server.page_release.set()
+    assert not server.picture_release.is_set()
+    assert not failures, failures
+    return {'rounds': rounds}
+
+
 SELECT_ALL, COPY, PASTE = 117, 113, 114  # CEF MENU_ID constants
 
 
@@ -778,7 +877,8 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--check', choices=('tree-actions', 'all'), default='all')
     parser.add_argument('--evidence', type=Path, required=True)
-    parser.add_argument('--case', choices=('native', 'scroll-visible', 'many-frames', 'one-frame', 'starts', 'popup-starts',
+    parser.add_argument('--case', choices=('native', 'scroll-visible', 'many-frames', 'one-frame', 'loading-page',
+                                           'starts', 'popup-starts',
                                            'order-waits', 'order-restart', 'order-paste', 'order-list', 'order-wheel',
                                            'order-wheel-navigation', 'order-sequences'),
                         help='run one part of tree-actions alone')
@@ -792,6 +892,7 @@ def main():
     server.lock, server.receipts = threading.Lock(), []
     server.page_held, server.page_release = threading.Event(), threading.Event()
     server.hold_page, server.frame_release = threading.Event(), threading.Event()
+    server.picture_release = threading.Event()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f'http://127.0.0.1:{server.server_port}'
@@ -800,6 +901,7 @@ def main():
         'scroll-visible': lambda: scroll_visible(out, evidence / 'scroll-visible', base, server),
         'many-frames': lambda: many_frames(out, evidence / 'many-frames', base, server),
         'one-frame': lambda: one_frame(out, evidence / 'one-frame', base),
+        'loading-page': lambda: loading_page(out, evidence / 'loading-page', base, server),
         'starts': lambda: starts(out, evidence / 'starts', base + '/replacement.html',
                                  [('app', 'Replacement Action')]),
         # A popup goes from its blank document to its page while the app starts its endpoints.
@@ -825,6 +927,7 @@ def main():
         results['protected_acceptance'] = 'pending M2 merge; explicit developmental protection used'
         (evidence / 'results.json').write_text(json.dumps(results, ensure_ascii=True, indent=2) + '\n')
     finally:
+        server.picture_release.set()
         server.shutdown()
         server.server_close()
         thread.join(timeout=30)

@@ -3,6 +3,7 @@
 #include "brave/alloy/site_records/site_pref_store.h"
 #include "brave/alloy/site_records/site_pref_store_io.h"
 
+#include <atomic>
 #include <map>
 #include <set>
 
@@ -604,6 +605,105 @@ TEST_F(SitePrefStoreDamageTest, ARuleIsKeptForAListThatWasSavedBeforeTheDamage) 
   EXPECT_FALSE(Record(b_).damaged);
   EXPECT_TRUE(Shard(b_).FindDict(kPair));
   EXPECT_TRUE(store_->IsConsideredFirstParty(a_, b_));
+}
+
+// A typed call is about what is on the disk when it answers, so what it leaves to put right
+// after a site was closed cannot wait for the next save.
+TEST_F(SitePrefStoreDamageTest, TheCorrectionEndsBeforeATypedCallAnswers) {
+  for (const bool deletion : {false, true}) {
+    SCOPED_TRACE(deletion);
+    Populate();
+    Zoom("gamma.test", 1.5);
+    ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {}));
+    HiddenDamage hidden;
+    Hide(a_, &hidden);
+    auto writer = OpenWriter();
+    writer->SetValue(kPair, Pair(), 0);
+    base::UnguessableToken ticket;
+    if (deletion) {
+      writer->SetValue(SitePrefStore::kEmbedList, List(), 0);
+      Break(hidden);
+      EXPECT_EQ(FileStatus::kOk, writer->RetireSite(c_, &ticket));
+      EXPECT_FALSE(ticket.is_empty());
+    } else {
+      Break(hidden);
+      EXPECT_EQ(FileStatus::kIntegrity, writer->SetFirstPartyEmbeds(a_, {b_}));
+    }
+    // Before anything else has a turn.
+    files_->SetReadFaultForTesting({});
+    EXPECT_TRUE(Record(a_).damaged);
+    EXPECT_FALSE(Shard(b_).FindDict(kPair));
+    EXPECT_EQ(FileStatus::kOk, writer->last_status());
+    if (deletion) {
+      RecordDeletion result;
+      EXPECT_EQ(FileStatus::kOk, files_->FinishRecordDeletion(ticket, &result));
+      RecordInfo record;
+      EXPECT_EQ(FileStatus::kNotFound, files_->ResolveRecord(c_, url::Origin::Create(c_), false, &record));
+    }
+    writer = nullptr;
+    hidden.file.reset();
+    ASSERT_EQ(FileStatus::kOk, files_->Lock());
+    files_.reset();
+    Unlock();
+    EXPECT_FALSE(Record(a_).damaged);
+    EXPECT_FALSE(Record(b_).damaged);
+  }
+}
+
+// The part that writes has both to tell: the ticket of the deletion, and its own end.
+TEST_F(SitePrefStoreDamageTest, ADeletionGoesOnWhenItsCorrectionFails) {
+  Populate();
+  Zoom("gamma.test", 1.5);
+  ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {}));
+  HiddenDamage hidden;
+  Hide(a_, &hidden);
+  auto writer = OpenWriter();
+  writer->SetValue(SitePrefStore::kEmbedList, List(), 0);
+  writer->SetValue(kPair, Pair(), 0);
+  int roots = 0;
+  files_->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
+    return fence == PublishFence::kRootWritten && ++roots == 2 ? FileStatus::kIo : FileStatus::kOk;
+  });
+  Break(hidden);
+  base::UnguessableToken ticket;
+  EXPECT_EQ(FileStatus::kOk, writer->RetireSite(c_, &ticket));
+  EXPECT_FALSE(ticket.is_empty());
+  EXPECT_EQ(FileStatus::kCommitUncertain, writer->last_status());
+  hidden.file.reset();
+}
+
+// The key is gone by then. The profile closes for the error, and says so itself.
+TEST_F(SitePrefStoreDamageTest, AnErrorOfTheCorrectionIsNoFailedDeletion) {
+  Populate();
+  Zoom("gamma.test", 1.5);
+  ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {}));
+  store_->SetValue(kPair, Pair(), 0);
+  ASSERT_EQ(FileStatus::kOk, store_->Flush());
+  ASSERT_FALSE(Shard(b_).FindDict(kPair));
+  HiddenDamage hidden;
+  Hide(a_, &hidden);
+  // Without a report, so that the deletion is the first to save it.
+  base::Value* list = nullptr;
+  ASSERT_TRUE(store_->GetMutableValue(SitePrefStore::kEmbedList, &list));
+  *list = List();
+  std::atomic<int> roots = 0;
+  files_->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
+    return fence == PublishFence::kRootWritten && ++roots == 2 ? FileStatus::kIo : FileStatus::kOk;
+  });
+  Break(hidden);
+  RecordDeletion deletion;
+  EXPECT_EQ(FileStatus::kOk, store_->DeleteSite(c_, {}, &deletion));
+  EXPECT_EQ(2, roots);
+  EXPECT_EQ(std::vector<FileStatus>{FileStatus::kCommitUncertain}, errors_);
+  EXPECT_EQ(FileStatus::kCommitUncertain, store_->last_status());
+  hidden.file.reset();
+  CloseNative();
+  files_->SetFaultForTesting({});
+  EXPECT_NE(FileStatus::kOk, files_->Lock());
+  files_.reset();
+  Unlock();
+  RecordInfo record;
+  EXPECT_EQ(FileStatus::kNotFound, files_->ResolveRecord(c_, url::Origin::Create(c_), false, &record));
 }
 
 // OK means that the list is on the disk. It cannot get there when the save finds the site

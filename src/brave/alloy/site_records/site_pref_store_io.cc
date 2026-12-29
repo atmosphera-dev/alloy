@@ -464,11 +464,11 @@ FileStatus SitePrefStore::Publish(const PrefValueMap& values, std::string_view e
     Persisted(std::move(shards));
     retained->Swap(&left);
     // A site can be closed by the publication itself, which goes on without it. Then the
-    // others were saved as if its list was, and are saved once more.
+    // others were saved as if its list was, and are saved once more. Every round but the
+    // last loses a site.
     timer_.Stop();
     dirty_ = more_closed;
-    if (dirty_) SaveSoon();
-    return FileStatus::kOk;
+    if (!dirty_) return FileStatus::kOk;
   }
 }
 
@@ -599,14 +599,10 @@ void SitePrefStore::ReadPrefsAsync(ReadErrorDelegate* error_delegate) {
 FileStatus SitePrefStore::FlushImpl() {
   timer_.Stop();
   if (!initialized_ || !Admitted()) return FileStatus::kDenied;
-  // Every round but the last loses a site.
-  while (dirty_) {
-    PrefValueMap retained;
-    const auto status = Publish(values_, {}, &retained,
-        [&](base::span<const SettingsReplacement> changed) { return files_->ReplaceSettings(changed); });
-    if (status != FileStatus::kOk) return Fail(status);
-  }
-  return FileStatus::kOk;
+  if (!dirty_) return FileStatus::kOk;
+  PrefValueMap retained;
+  return Fail(Publish(values_, {}, &retained,
+      [&](base::span<const SettingsReplacement> changed) { return files_->ReplaceSettings(changed); }));
 }
 FileStatus SitePrefStore::Flush() {
   scoped_refptr<SitePrefStore> keep_alive(this);
@@ -844,18 +840,26 @@ FileStatus SitePrefStore::RetireSelectedRecord(const RecordInfo& record,
   const auto principal = RecordPrincipalForHost(owner);
   if (principal.is_empty() || Domain(principal) != owner) return FileStatus::kInvalid;
   PrefValueMap retained;
+  base::UnguessableToken retired;
   const auto status = Publish(values_, owner, &retained,
       [&](base::span<const SettingsReplacement> changed) {
-        return files_->RetireRecordWithSettings(record.id, changed, ticket, unchanged_visit);
+        return retired.is_empty()
+            ? files_->RetireRecordWithSettings(record.id, changed, &retired, unchanged_visit)
+            : files_->ReplaceSettings(changed);
       });
-  if (status == FileStatus::kOk) {
-    capabilities_.erase(owner);
-    persisted_.erase(owner);
-    RetireAdmission();
-    Install(&retained, true, true);
+  if (retired.is_empty()) {
+    if (unchanged_visit && (status == FileStatus::kBusy || status == FileStatus::kNotFound)) return status;
+    return Fail(status);
   }
-  if (unchanged_visit && (status == FileStatus::kBusy || status == FileStatus::kNotFound)) return status;
-  return status == FileStatus::kOk ? status : Fail(status);
+  *ticket = retired;
+  capabilities_.erase(owner);
+  persisted_.erase(owner);
+  RetireAdmission();
+  Install(&retained, true, true);
+  // The key is gone, whatever has become of the settings of the others since. An error
+  // there closes this store, and the deletion goes on.
+  Fail(status);
+  return FileStatus::kOk;
 }
 
 bool SitePrefStore::IsRegisteredExceptionPref(std::string_view key,

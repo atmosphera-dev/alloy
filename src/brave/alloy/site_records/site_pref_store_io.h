@@ -113,7 +113,8 @@ class SitePrefStore final : public PersistentPrefStore {
                      std::vector<SettingsReplacement>* replacements);
   // Hands |write| what of |values| differs from the disk, and says what of them is left
   // for this session. Damage that this finds costs its site only: the others are written
-  // without it.
+  // without it. |write| runs again for what that changes for them, also after it has
+  // succeeded, so that nothing is left to correct once this returns OK.
   FileStatus Publish(const PrefValueMap& values, std::string_view excluding, PrefValueMap* retained,
       base::FunctionRef<FileStatus(base::span<const SettingsReplacement>)> write);
   // Notes down what is on the disk now. A damaged site still has what it had.

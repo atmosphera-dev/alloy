@@ -90,6 +90,8 @@ struct SitePrefStore::Request {
   base::OnceCallback<void(Completion)> teardown;
   base::RepeatingCallback<void(GURL, Completion)> all_teardown;
   bool files_pending = false;
+  // The key of the site is gone, so the deletion cannot fail any more.
+  bool retired = false;
   // How the native owners ended, or for kEndDeleteAll the deletion before it.
   FileStatus retired_status = FileStatus::kOk;
   base::OnceCallback<void(FileStatus, PreferredVersion, RecordDeletion,
@@ -553,6 +555,7 @@ void SitePrefStore::Retired(std::unique_ptr<Request> request, State state) {
   if (!dirty_) dirty_keys_.clear();
   RetireAdmission();
   request->admission = admission_;
+  request->retired = true;
   in_teardown_ = true;
   retiring_record_ = Domain(request->site);
   Install(&next, true, true);
@@ -682,6 +685,10 @@ void SitePrefStore::Complete(std::unique_ptr<Request> request, bool from_backend
     if (status != FileStatus::kOk && status != FileStatus::kCancelled)
       Fail(IsAdmissionRefusal(status) ? FileStatus::kIo : status);
   }
+  // An error that closed this store meanwhile is no failure of the deletion. The owner has
+  // heard of it.
+  if (request->retired && request->kind != Request::kDeleteAll && status_ != FileStatus::kOk)
+    status = request->retired_status;
   const bool end_all = request->kind == Request::kDeleteAll;
   if (request->files_pending) state.deletion = RecordDeletion::kDeletedFilesPending;
   if (request->records_reply) {

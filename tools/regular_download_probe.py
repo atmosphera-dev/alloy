@@ -586,6 +586,55 @@ def resumed_by_itself(case, app, kind):
     return dict(ranges=case.held.ranges)
 
 
+# While the question where a download goes is open.
+def ask_later(case, app, kind, **options):
+    """Clicks a download whose question stays open and returns the question."""
+    case.view(app, kind, **options)
+    app.ask('policy', 'view', 'policy', allowed=True, answer='later')
+    app.send('click', 'view')
+    return app.wait('before-download', 'view')
+
+
+def answer(app, question, save):
+    app.ask('answer', 'view', 'answered', id=question['id'], save=save)
+
+
+def pause_while_asked(case, app):
+    """The pause begins with the answer, and waiting for it costs nothing."""
+    case.context(app)
+    question = ask_later(case, app, 'held')
+    app.wait('update', 'view')
+    app.send('pause', 'view', id=question['id'])
+    app.ask('settle', 'view', 'settled')
+    used = processor_seconds(app.process.pid)
+    time.sleep(10)
+    used = processor_seconds(app.process.pid) - used
+    assert used < 5, f'busy for {used} of 10 seconds with a wish to pause'
+    answer(app, question, save=True)
+    app.wait('update', 'view', lambda row: row['paused'] and row['path'])
+    case.held.release.set()
+    app.answers('view')
+    assert not [row for row in app.seen('update', 'view') if row['state'] == 'complete']
+    app.send('resume', 'view', id=question['id'])
+    case.downloaded(app)
+    app.quit()
+    return dict(processor_seconds=used)
+
+
+def pause_taken_back(case, app):
+    case.context(app)
+    question = ask_later(case, app, 'held')
+    app.wait('update', 'view')
+    app.send('pause', 'view', id=question['id'])
+    app.send('resume', 'view', id=question['id'])
+    app.ask('settle', 'view', 'settled')
+    answer(app, question, save=True)
+    case.held.release.set()
+    case.downloaded(app)
+    assert not [row for row in app.seen('update', 'view') if row['paused']]
+    app.quit()
+
+
 # Row 3: what a page asks the user goes to the app, on every platform.
 QUESTIONS = dict(location=1 << 8, notifications=1 << 15, clipboard=1 << 4, windows=1 << 23)
 SEVERAL_DOWNLOADS = 1 << 14
@@ -1376,6 +1425,8 @@ CASES = {
     **{f'several-downloads-{how}': several_downloads(how) for how in ('accept', 'deny', 'decline', 'none')},
     **{f'permission-question-{how}': permission_question(how) for how in ('accept', 'deny', 'decline', 'none')},
     **{'resumed-by-itself' + suffix: run for suffix, run in both_requests(resumed_by_itself, 'dropped').items()},
+    'pause-while-asked': pause_while_asked,
+    'pause-taken-back': pause_taken_back,
     'page-notification': notification_case(page_notification, daemon=False),
     'page-notification-service': notification_case(page_notification, daemon=True),
     'worker-notification': notification_case(worker_notification, daemon=False),

@@ -20,6 +20,15 @@ namespace alloy::downloads {
 std::optional<download::DownloadTargetInfo> AcceptedTarget(
     const download::DownloadItem& item);
 
+// An app may ask for a pause while the question where the file goes is still
+// open. Chromium cannot pause a download before it has a place, so the wish
+// stays with the download until then. The last wish counts.
+void SetPauseWish(download::DownloadItem& item, bool pause);
+// True once, as soon as the download has a place and is wished to pause.
+bool TakePauseWish(download::DownloadItem& item);
+// True while the download has no place yet.
+bool WaitsForPlace(const download::DownloadItem& item);
+
 }  // namespace alloy::downloads
 
 #endif  // BRAVE_ALLOY_DOWNLOADS_DOWNLOAD_ANSWERS_H_

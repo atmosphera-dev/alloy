@@ -1842,6 +1842,11 @@
       "patch": "cef/0361-keep-the-place-of-a-resumed-download.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0362-pause-once-there-is-a-place.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

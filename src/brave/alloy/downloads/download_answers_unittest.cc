@@ -20,9 +20,13 @@ class DownloadAnswersTest : public testing::Test {
     ON_CALL(item_, GetTargetFilePath()).WillByDefault(ReturnRef(target_));
     ON_CALL(item_, GetFullPath()).WillByDefault(ReturnRef(file_));
     LastReason(download::DOWNLOAD_INTERRUPT_REASON_NONE);
+    State(download::DownloadItem::IN_PROGRESS);
   }
   void LastReason(download::DownloadInterruptReason reason) {
     ON_CALL(item_, GetLastReason()).WillByDefault(Return(reason));
+  }
+  void State(download::DownloadItem::DownloadState state) {
+    ON_CALL(item_, GetState()).WillByDefault(Return(state));
   }
 
   base::FilePath target_;
@@ -66,6 +70,31 @@ TEST_F(DownloadAnswersTest, AFailedPlaceIsAskedAgain) {
     LastReason(reason);
     EXPECT_FALSE(AcceptedTarget(item_)) << reason;
   }
+}
+
+TEST_F(DownloadAnswersTest, APauseWishWaitsForThePlaceAndCountsOnce) {
+  EXPECT_TRUE(WaitsForPlace(item_));
+  EXPECT_FALSE(TakePauseWish(item_));
+  SetPauseWish(item_, true);
+  EXPECT_FALSE(TakePauseWish(item_));
+  file_ = base::FilePath("/kept/name");
+  EXPECT_FALSE(WaitsForPlace(item_));
+  EXPECT_TRUE(TakePauseWish(item_));
+  EXPECT_FALSE(TakePauseWish(item_));
+}
+
+TEST_F(DownloadAnswersTest, TheLastWishCounts) {
+  SetPauseWish(item_, true);
+  SetPauseWish(item_, false);
+  file_ = base::FilePath("/kept/name");
+  EXPECT_FALSE(TakePauseWish(item_));
+}
+
+TEST_F(DownloadAnswersTest, AnEndedDownloadIsNotPaused) {
+  SetPauseWish(item_, true);
+  State(download::DownloadItem::CANCELLED);
+  EXPECT_FALSE(WaitsForPlace(item_));
+  EXPECT_FALSE(TakePauseWish(item_));
 }
 
 }  // namespace

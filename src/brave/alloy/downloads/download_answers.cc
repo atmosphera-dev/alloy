@@ -2,11 +2,16 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/downloads/download_answers.h"
 
+#include <memory>
+
+#include "base/supports_user_data.h"
 #include "components/download/public/common/download_interrupt_reasons.h"
 #include "components/download/public/common/download_item.h"
 
 namespace alloy::downloads {
 namespace {
+
+const int kPauseWish = 0;
 
 bool FailedBecauseOfItsPlace(download::DownloadInterruptReason reason) {
   switch (reason) {
@@ -36,6 +41,28 @@ std::optional<download::DownloadTargetInfo> AcceptedTarget(
                                  ? item.GetTargetFilePath()
                                  : item.GetFullPath();
   return target;
+}
+
+bool WaitsForPlace(const download::DownloadItem& item) {
+  return item.GetState() == download::DownloadItem::IN_PROGRESS &&
+         item.GetFullPath().empty();
+}
+
+void SetPauseWish(download::DownloadItem& item, bool pause) {
+  if (pause) {
+    item.SetUserData(&kPauseWish, std::make_unique<base::SupportsUserData::Data>());
+  } else {
+    item.RemoveUserData(&kPauseWish);
+  }
+}
+
+bool TakePauseWish(download::DownloadItem& item) {
+  if (!item.GetUserData(&kPauseWish) || item.GetFullPath().empty() ||
+      item.GetState() != download::DownloadItem::IN_PROGRESS) {
+    return false;
+  }
+  SetPauseWish(item, false);
+  return true;
 }
 
 }  // namespace alloy::downloads

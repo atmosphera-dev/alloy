@@ -209,6 +209,13 @@ std::map<std::string, Context> contexts;
 std::map<std::string, CefRefPtr<View>> views;
 bool quitting = false;
 
+// A question about a download that the app answers later, also after its view is gone.
+struct Unanswered {
+  CefRefPtr<CefBeforeDownloadCallback> callback;
+  std::string path;
+};
+std::map<int, Unanswered> unanswered;
+
 void QuitWhenClosed();
 
 class View final : public CefClient,
@@ -346,6 +353,9 @@ class View final : public CefClient,
     fields->SetString("suggested", suggested);
     Emit(fields);
     if (answer == "refuse") return false;
+    if (answer == "later") {
+      unanswered[static_cast<int>(item->GetId())] = {callback, folder_ + "/" + suggested.ToString()};
+    }
     if (answer == "save") callback->Continue(folder_ + "/" + suggested.ToString(), false);
     return true;  // Any other answer drops the callback, which cancels.
   }
@@ -408,6 +418,7 @@ class View final : public CefClient,
 
 void QuitWhenClosed() {
   if (!quitting || !views.empty()) return;
+  unanswered.clear();
   contexts.clear();
   CefQuitMessageLoop();
 }
@@ -668,6 +679,12 @@ void Perform(const std::string& line) {
     CefPostTask(TID_IO, new Task([name] {
       CefPostTask(TID_UI, new Task([name] { EmitResult("settled", name, true); }));
     }));
+  } else if (verb == "answer") {
+    auto question = unanswered.extract(command->GetInt("id"));
+    if (question && command->GetBool("save")) {
+      question.mapped().callback->Continue(question.mapped().path, false);
+    }
+    EmitResult("answered", name, !question.empty());
   } else if (verb == "quit") {
     quitting = true;
     std::vector<CefRefPtr<CefBrowser>> open;

@@ -1,0 +1,59 @@
+diff --git a/libcef/browser/download_manager_delegate_impl.cc b/libcef/browser/download_manager_delegate_impl.cc
+index 9bd3d65..fa77034 100644
+--- a/libcef/browser/download_manager_delegate_impl.cc
++++ b/libcef/browser/download_manager_delegate_impl.cc
+@@ -266,14 +266,11 @@ class CefDownloadItemCallbackImpl : public CefDownloadItemCallback {
+     if (manager_) {
+       DownloadItem* item = manager_->GetDownload(download_id_);
+       if (item && item->GetState() == DownloadItem::IN_PROGRESS) {
+-        // Verify the download has a full path, which indicates it's truly in
+-        // IN_PROGRESS_INTERNAL state (not TARGET_PENDING_INTERNAL which also
+-        // maps to external IN_PROGRESS state).
+-        if (item->GetFullPath().empty()) {
+-          // Still in TARGET_PENDING_INTERNAL, retry later.
+-          CEF_POST_TASK(
+-              CEF_UIT,
+-              base::BindOnce(&CefDownloadItemCallbackImpl::DoPause, this));
++        // Without a full path the download is in TARGET_PENDING_INTERNAL state,
++        // which also maps to external IN_PROGRESS state. It can't pause there.
++        // OnDownloadUpdated applies the wish.
++        if (alloy::downloads::WaitsForPlace(*item)) {
++          alloy::downloads::SetPauseWish(*item, true);
+           return;
+         }
+         item->Pause();
+@@ -288,16 +285,10 @@ class CefDownloadItemCallbackImpl : public CefDownloadItemCallback {
+ 
+     if (manager_) {
+       DownloadItem* item = manager_->GetDownload(download_id_);
+-      if (item && item->CanResume()) {
+-        // Verify the download has a full path if it's in IN_PROGRESS state.
+-        if (item->GetState() == DownloadItem::IN_PROGRESS &&
+-            item->GetFullPath().empty()) {
+-          // Still in TARGET_PENDING_INTERNAL, retry later.
+-          CEF_POST_TASK(
+-              CEF_UIT,
+-              base::BindOnce(&CefDownloadItemCallbackImpl::DoResume, this));
+-          return;
+-        }
++      if (item && alloy::downloads::WaitsForPlace(*item)) {
++        // It isn't paused yet, see DoPause.
++        alloy::downloads::SetPauseWish(*item, false);
++      } else if (item && item->CanResume()) {
+         item->Resume(true);
+       }
+     }
+@@ -329,6 +320,13 @@ CefDownloadManagerDelegateImpl::~CefDownloadManagerDelegateImpl() {
+ }
+ 
+ void CefDownloadManagerDelegateImpl::OnDownloadUpdated(DownloadItem* download) {
++  if (alloy::downloads::TakePauseWish(*download)) {
++    // An observer can't change the state of the download that it is told about.
++    CefRefPtr<CefDownloadItemCallback> callback(new CefDownloadItemCallbackImpl(
++        manager_ptr_factory_.GetWeakPtr(), download->GetId()));
++    callback->Pause();
++  }
++
+   CefRefPtr<CefBrowserHostBase> browser = GetBrowser(download);
+   CefRefPtr<CefDownloadHandler> handler;
+   if (browser.get()) {

@@ -78,6 +78,13 @@ The guest attaches as an untrusted Chromium DevTools client without local file
 access. This is a second barrier behind the allowlist. Navigating to `file:`
 URLs is therefore refused by Chromium too.
 
+`Emulation.setTimezoneOverride` and `Emulation.setLocaleOverride` show a page the
+time zone, dates and numbers of another country. The choice stays with the view, also
+on other sites, until it is taken back or the channel stops. Chromium keeps it for a
+whole renderer, so another open view of the same site can see it too, and a second view
+that sets it there can get an error. Use a session of its own for a page that must not
+notice. What a site is told about languages in `Accept-Language` does not change with it.
+
 `Page.handleJavaScriptDialog` answers a dialog that is open. Dialogs stay open only
 if the app keeps the request it gets from the [native
 integration](guest-integration.md#page-dialogs); otherwise they close at once.

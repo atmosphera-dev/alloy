@@ -625,6 +625,9 @@ class NativeView final : public CefClient,
     }
   }
   bool ReadProtection(const std::string& origin, std::string* response) {
+    // The answer promises that every state until now comes first, also one whose
+    // report still waits for its turn.
+    UpdateNavigationState();
     if (closing_ || !browser_ || origin.find('\0') != std::string::npos)
       return false;
     const auto principal = url::Origin::Create(GURL(origin));

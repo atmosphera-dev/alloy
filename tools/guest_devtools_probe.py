@@ -317,6 +317,38 @@ def navigation_and_crash(channel, view, port):
     return dict(renderers_killed=len(killed))
 
 
+def other_country(channel, view, port):
+    """A page sees the time zone and the forms of dates and numbers the app chose."""
+    guest = channel.guest
+    seen = """(day => [day.getHours(), Intl.DateTimeFormat().resolvedOptions().timeZone,
+        Intl.DateTimeFormat().resolvedOptions().locale, (1234.5).toLocaleString(),
+        day.toLocaleDateString()])(new Date(Date.UTC(2026, 0, 31, 20)))"""
+    abroad = [5, 'Asia/Tokyo', 'de-DE', '1.234,5', '1.2.2026']
+    own = channel.evaluate(seen)
+    assert own[1:3] != abroad[1:3], own
+    reply = channel.reply('Emulation.setTimezoneOverride', timezoneId='Nowhere/Land')
+    assert 'error' in reply and channel.evaluate(seen) == own, reply
+    channel.call('Emulation.setTimezoneOverride', timezoneId='Asia/Tokyo')
+    channel.call('Emulation.setLocaleOverride', locale='de-DE')
+    assert channel.evaluate(seen) == abroad, channel.evaluate(seen)
+    # It stays with the view: another site means another renderer.
+    guest.navigate(view, f'http://localhost:{port}/page')
+    assert channel.evaluate(seen) == abroad, channel.evaluate(seen)
+    # A view without the choice keeps its own country on another site.
+    other = guest.create()
+    guest.navigate(other, f'http://127.0.0.1:{port}/page')
+    beside = guest.attach(other)
+    assert beside.evaluate(seen) == own, beside.evaluate(seen)
+    guest.command('close-view', view=other)
+    beside.closed()
+    channel.call('Emulation.setTimezoneOverride', timezoneId='')
+    channel.call('Emulation.setLocaleOverride')
+    assert channel.evaluate(seen) == own, channel.evaluate(seen)
+    guest.navigate(view, f'http://127.0.0.1:{port}/page')
+    assert channel.evaluate(seen) == own, channel.evaluate(seen)
+    return dict(own=own, abroad=abroad)
+
+
 def renderer_gone(channel, view, base, requests):
     """The app hears once of each lost page, idle or not, before any completion."""
     guest, client = channel.guest, channel.guest.client
@@ -414,10 +446,10 @@ def guarded(channel, view, port, requests):
 def restart(channel, old_requests):
     client = channel.guest.client
     assert channel.evaluate('ticks') > 0
-    channel.guest.command('cdp-stop', channel=channel.number)
+    after = channel.guest.command('cdp-stop', channel=channel.number)
     channel.closed()
     # The consumer starts the next endpoint from inside OnClosed.
-    started = client.wait('guest', 'cdp-started', lambda row: row['channel'] > channel.number)
+    started = client.wait('guest', 'cdp-started', after=after)
     assert started['ok'], started
     fresh = Channel(channel.guest, started['channel'])
     after = len(client.events)
@@ -549,6 +581,7 @@ def exercise(client, port, requests, unchanged):
     results['inspection'] = inspection(channel)
     results['network'] = network(channel, base)
     results['streamed_body'] = streamed_body(channel, base)
+    results['other_country'] = other_country(channel, view, port)
     results['navigation_and_crash'] = navigation_and_crash(channel, view, port)
     results['renderer_gone'] = renderer_gone(channel, view, base, requests)
     results['back_while_attached'] = back_while_attached(channel, view, port)

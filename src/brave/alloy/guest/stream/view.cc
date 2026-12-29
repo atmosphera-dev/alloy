@@ -146,7 +146,9 @@ void View::Configured() {
   referee_->Boundary([event = event_, owner = owner_, payload = std::move(payload)]() mutable {
     event(owner, "configured", std::move(payload));
   });
+  // Pictures belong to one generation, the one of an open list as well.
   if (browser_) browser_->GetHost()->Invalidate(PET_VIEW);
+  if (browser_ && popup_visible_) browser_->GetHost()->Invalidate(PET_POPUP);
 }
 bool View::UseCpuPictures() {
   if (retired_ || !std::exchange(gpu_frames_, false)) return false;

@@ -916,6 +916,23 @@ def edge_checks(out, evidence, base, case, server=None, gpu_node=None):
             assert not replacement['phased'], replacement
             assert not any(v['event'] == 'native-frame-clock' and v['epoch'] == epoch
                            for v in client.events[popup_at + 1:]), 'popup relabelled a retired phase receipt'
+        elif case == 'open-list':
+            # Whoever has the view drawn anew gets the list that is open, too, without touching it.
+            select_rect = snapshot['rectangles']['select']
+            sx, sy = round(select_rect['x'] + 10), round(select_rect['y'] + 10)
+            before = len(client.events)
+            action('pointer', f'down {sx} {sy} 0 0 1 16')
+            action('pointer', f'up {sx} {sy} 0 0 1 0', outcomes=('accepted', 'retired'))
+            client.wait('popup', lambda v: v['visible'] and v['width'] > 0, after=before)
+            client.wait('frame', lambda v: v['surface'] == 1, after=before)
+            for _ in range(5):
+                time.sleep(0.5)  # A list that has just opened still draws by itself.
+                before = len(client.events)
+                client.command('configure 520 360 1', 'configure-queued', lambda v: v['ok'])
+                geometry = client.wait('configured', after=before)
+                for surface in (0, 1):
+                    client.wait('frame', lambda v: v['surface'] == surface and
+                                v['generation'] == geometry['generation'], after=before)
         elif case == 'resize-during-press':
             rectangle = snapshot['rectangles']['capture']
             x, y = round(rectangle['x'] + 10), round(rectangle['y'] + 10)
@@ -1148,7 +1165,7 @@ def run_stream_probe(out, evidence, check, gpu_node=None):
         if check in ('resize-during-press', 'held-touch-epoch', 'held-touch-picture-kind',
                      'close-before-native', 'close-after-native', 'session-close-after-native',
                      'seat-retirement', 'queued-seat-retirement',
-                     'in-flight-seat-retirement', 'popup-timing', 'window-open'):
+                     'in-flight-seat-retirement', 'popup-timing', 'open-list', 'window-open'):
             rows.append(edge_checks(out, evidence / check, base, check, server, gpu_node))
         if check in ('cross-site-crash', 'all'):
             rows.append(cross_site_crash(out, evidence / 'cross-site-crash', base, server))
@@ -1158,7 +1175,7 @@ def run_stream_probe(out, evidence, check, gpu_node=None):
             rows.extend(input_checks(out, evidence / 'input', base, server))
         if check == 'all':
             for case in ('empty-text', 'touch-capture', 'pointer-capture', 'seat-retirement',
-                         'queued-seat-retirement', 'in-flight-seat-retirement', 'popup-timing', 'resize-during-press',
+                         'queued-seat-retirement', 'in-flight-seat-retirement', 'popup-timing', 'open-list', 'resize-during-press',
                          'held-touch-epoch', 'close-before-native', 'close-after-native', 'session-close-after-native',
                          'non-committing-navigation', 'full-budget-resize'):
                 rows.append(edge_checks(out, evidence / case, base, case, server))
@@ -1184,7 +1201,7 @@ def main(argv=None):
                                             'close-before-native', 'close-after-native', 'session-close-after-native',
                                             *GPU_STREAM_CHECKS, 'input', 'first-picture-input', 'window-open',
                                             'seat-retirement', 'queued-seat-retirement',
-                                            'in-flight-seat-retirement', 'popup-timing', 'all'),
+                                            'in-flight-seat-retirement', 'popup-timing', 'open-list', 'all'),
                         required=True)
     parser.add_argument('--evidence', type=Path, required=True)
     parser.add_argument('--gpu-node')

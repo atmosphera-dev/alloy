@@ -93,7 +93,7 @@ class SitePrefStore final : public PersistentPrefStore {
   // and all others go on without it.
   bool ClosedForDamage(const RecordCapability& site) const;
   bool ClosedForDamage(const std::string& owner) const;
-  size_t SitesClosedForDamage() const;
+  size_t SitesClosedForDamage(std::string_view except) const;
   FileStatus Load();
   // The settings of one site, or of the profile for an empty |owner|. kIntegrity also
   // for settings that belong to somebody else.
@@ -111,10 +111,14 @@ class SitePrefStore final : public PersistentPrefStore {
   FileStatus Prepare(const Shards& shards, std::string_view excluding,
                      std::map<std::string, std::string>* buffers,
                      std::vector<SettingsReplacement>* replacements);
-  // Hands |write| what differs from the disk. Damage that this finds costs its site
-  // only: the others are written without it.
-  FileStatus Publish(const Shards& shards, std::string_view excluding,
+  // Hands |write| what of |values| differs from the disk, and says what of them is left
+  // for this session. Damage that this finds costs its site only: the others are written
+  // without it.
+  FileStatus Publish(const PrefValueMap& values, std::string_view excluding, PrefValueMap* retained,
       base::FunctionRef<FileStatus(base::span<const SettingsReplacement>)> write);
+  // Notes down what is on the disk now. A damaged site still has what it had.
+  void Persisted(Shards shards);
+  void SaveSoon();
   FileStatus FlushImpl();
   FileStatus RetireSelectedRecord(const RecordInfo& record, base::UnguessableToken* ticket,
                                  std::optional<int64_t> unchanged_visit);

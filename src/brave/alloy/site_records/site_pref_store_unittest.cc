@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/site_records/site_pref_store.h"
+#include "brave/alloy/site_records/site_pref_store_io.h"
 
 #include <map>
+#include <set>
 
 #include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
@@ -503,6 +505,85 @@ TEST_F(SitePrefStoreDamageTest, ARuleForTwoSitesOutlivesTheDamageOfTheOther) {
   EXPECT_FALSE(Record(b_).damaged);
   Zoom("beta.test", 3.5);
   ASSERT_EQ(FileStatus::kOk, store_->Flush());
+  EXPECT_TRUE(Shard(b_).FindDict(kPair));
+  Lock();
+  PutBack(whole);
+  Unlock();
+  EXPECT_FALSE(Record(b_).damaged);
+  EXPECT_TRUE(Shard(b_).FindDict(kPair));
+  EXPECT_TRUE(store_->IsConsideredFirstParty(a_, b_));
+}
+
+// The list of a site that is damaged by then is not saved, so neither is a rule of another
+// one that rests on it. Otherwise the healthy site would be the one that does not fit,
+// once the files of the damaged one are whole again.
+TEST_F(SitePrefStoreDamageTest, ARuleIsNotKeptForAListThatWasNeverSaved) {
+  // The save finds the damage where it writes the list, or in another change of the site.
+  for (const bool in_list : {true, false}) {
+    SCOPED_TRACE(in_list);
+    Populate();
+    ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {}));
+    ASSERT_FALSE(store_->IsConsideredFirstParty(a_, b_));
+    const auto directory = DirectoryOf(a_);
+    std::shared_ptr<RecordFile> other;
+    std::set<base::FilePath> content;
+    if (!in_list) {
+      // Another file of the site with a change that only the publication brings to it. For
+      // that it reads what the file holds, and nobody else does.
+      ASSERT_EQ(FileStatus::kOk, files_->OpenFile(files_->Capability(Record(a_).id, StorePurpose::kCookies),
+          StorePurpose::kCookies, "other", RecordOpen::kOpenOrCreate, &other));
+      ASSERT_EQ(FileStatus::kOk, other->Write(0, base::as_byte_span(std::string_view("saved"))));
+      ASSERT_EQ(FileStatus::kOk, other->Sync());
+      files_->SetReadFaultForTesting([&](const base::FilePath& path) { content.insert(path); return 0; });
+      std::vector<uint8_t> bytes(5);
+      size_t read = 0;
+      ASSERT_EQ(FileStatus::kOk, other->Read(0, bytes, &read));
+      files_->SetReadFaultForTesting({});
+      ASSERT_FALSE(content.empty());
+      ASSERT_EQ(FileStatus::kOk, other->AppendBuffered(base::as_byte_span(std::string_view(" and more"))));
+    }
+    const auto whole = Content(directory);
+    base::DictValue list, rules;
+    list.Set("alpha.test", base::ListValue().Append("beta.test"));
+    rules.Set("https://beta.test:443,https://one.alpha.test:443", base::DictValue().Set("setting", 1));
+    // Both have to be in one save, as they are when an earlier one is still running. So this
+    // speaks to the part that writes: the one before it hands over each change at once.
+    CloseNative();
+    auto writer = base::MakeRefCounted<internal::SitePrefStore>(files_, base::BindRepeating([](FileStatus) {}));
+    ASSERT_EQ(PersistentPrefStore::PREF_READ_ERROR_NONE, writer->ReadPrefs());
+    writer->SetValue("alloy.considered_first_party", base::Value(std::move(list)), 0);
+    writer->SetValue(kPair, base::Value(std::move(rules)), 0);
+    ASSERT_TRUE(writer->IsConsideredFirstParty(a_, b_));
+    if (in_list) Damage(directory);
+    else files_->SetReadFaultForTesting([&](const base::FilePath& path) { return content.contains(path) ? EIO : 0; });
+    EXPECT_EQ(FileStatus::kOk, writer->Flush());
+    files_->SetReadFaultForTesting({});
+    writer = nullptr;
+    EXPECT_TRUE(Record(a_).damaged);
+    EXPECT_FALSE(Record(b_).damaged);
+    EXPECT_FALSE(Shard(b_).FindDict(kPair));
+    other.reset();
+    Lock();
+    PutBack(whole);
+    Unlock();
+    EXPECT_FALSE(Record(a_).damaged);
+    EXPECT_FALSE(Record(b_).damaged);
+    EXPECT_FALSE(store_->IsConsideredFirstParty(a_, b_));
+    EXPECT_TRUE(errors_.empty());
+  }
+}
+
+// What the outer site has stored counts, also when it was damaged only after that.
+TEST_F(SitePrefStoreDamageTest, ARuleIsKeptForAListThatWasSavedBeforeTheDamage) {
+  Populate();
+  const auto directory = DirectoryOf(a_);
+  const auto whole = Content(directory);
+  Damage(directory);
+  files_->ReportDamage(Record(a_).id);
+  base::DictValue rules;
+  rules.Set("https://beta.test:443,https://one.alpha.test:443", base::DictValue().Set("setting", 1));
+  store_->SetValue(kPair, base::Value(std::move(rules)), 0);
+  EXPECT_EQ(FileStatus::kOk, store_->Flush());
   EXPECT_TRUE(Shard(b_).FindDict(kPair));
   Lock();
   PutBack(whole);

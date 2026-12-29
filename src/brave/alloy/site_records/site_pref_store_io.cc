@@ -117,9 +117,9 @@ bool SitePrefStore::ClosedForDamage(const std::string& owner) const {
   return !owner.empty() && found != capabilities_.end() && !found->second.active() &&
       ClosedForDamage(found->second);
 }
-size_t SitePrefStore::SitesClosedForDamage() const {
+size_t SitePrefStore::SitesClosedForDamage(std::string_view except) const {
   return std::ranges::count_if(capabilities_,
-      [&](const auto& site) { return ClosedForDamage(site.first); });
+      [&](const auto& site) { return site.first != except && ClosedForDamage(site.first); });
 }
 
 bool SitePrefStore::GetValue(std::string_view key, const base::Value** result) const {
@@ -168,12 +168,15 @@ FileStatus SitePrefStore::Fail(FileStatus status) {
   return status;
 }
 
+void SitePrefStore::SaveSoon() {
+  if (!timer_.IsRunning()) timer_.Start(FROM_HERE, base::Seconds(1),
+      base::BindOnce([](SitePrefStore* store) { store->Flush(); }, base::Unretained(this)));
+}
 void SitePrefStore::Changed(std::string_view key, bool notify) {
   scoped_refptr<SitePrefStore> keep_alive(this);
   AdvanceRevision(key);
   dirty_ = true;
-  if (!timer_.IsRunning()) timer_.Start(FROM_HERE, base::Seconds(1),
-      base::BindOnce([](SitePrefStore* store) { store->Flush(); }, base::Unretained(this)));
+  SaveSoon();
   if (notify) observers_.NotifyAllowReentrancy(&PrefStore::Observer::OnPrefValueChanged, key);
 }
 void SitePrefStore::ReportValueChanged(std::string_view key, uint32_t flags) {
@@ -356,10 +359,14 @@ FileStatus SitePrefStore::Build(const PrefValueMap& values, std::string_view exc
   return BuildValues(values, excluding, shards, retained, registry_,
       [&](const std::string& owner, std::string_view key, const std::string& entry,
           const GURL& outer, const GURL& embedded) {
-        if (ConsideredFirstParty(values, outer, embedded)) return true;
         // The list that says so is in the record of the outer site. While that one is
-        // damaged nobody can read it, so what was kept stays as it is.
-        if (!ClosedForDamage(Domain(outer))) return false;
+        // damaged only what it has stored counts, because that is what an unlock finds
+        // once its files are whole again.
+        const auto listing = Domain(outer);
+        if (!ClosedForDamage(listing)) return ConsideredFirstParty(values, outer, embedded);
+        if (const auto stored = persisted_.find(listing); stored != persisted_.end())
+          return embed_list::Contains(stored->second.Find(kEmbedList), outer, embedded);
+        // It was damaged from the start, so nobody knows. What was kept stays as it is.
         const auto saved = persisted_.find(owner);
         const auto* entries = saved == persisted_.end() ? nullptr : saved->second.FindDict(key);
         return entries && entries->Find(entry);
@@ -421,17 +428,42 @@ FileStatus SitePrefStore::Prepare(const Shards& shards, std::string_view excludi
   return FileStatus::kOk;
 }
 
-FileStatus SitePrefStore::Publish(const Shards& shards, std::string_view excluding,
+FileStatus SitePrefStore::Publish(const PrefValueMap& values, std::string_view excluding,
+    PrefValueMap* retained,
     base::FunctionRef<FileStatus(base::span<const SettingsReplacement>)> write) {
   for (;;) {
-    const auto closed = SitesClosedForDamage();
+    const auto closed = SitesClosedForDamage(excluding);
+    // Made anew each time, because the list of a site that was closed meanwhile has not
+    // been saved, and no rule of another site can rest on it.
+    Shards shards;
+    PrefValueMap left;
     std::map<std::string, std::string> buffers;
     std::vector<SettingsReplacement> replacements;
-    auto status = Prepare(shards, excluding, &buffers, &replacements);
+    auto status = Build(values, excluding, &shards, &left);
+    if (status == FileStatus::kOk) status = Prepare(shards, excluding, &buffers, &replacements);
     if (status == FileStatus::kOk) status = write(replacements);
     WipeBuffers(&buffers);
-    if (status != FileStatus::kIntegrity || SitesClosedForDamage() == closed) return status;
+    const bool more_closed = SitesClosedForDamage(excluding) != closed;
+    if (status == FileStatus::kIntegrity && more_closed) continue;
+    if (status != FileStatus::kOk) return status;
+    Persisted(std::move(shards));
+    retained->Swap(&left);
+    // A site can be closed by the publication itself, which goes on without it. Then the
+    // others were saved as if its list was, and are saved once more.
+    timer_.Stop();
+    dirty_ = more_closed;
+    if (dirty_) SaveSoon();
+    return FileStatus::kOk;
   }
+}
+
+void SitePrefStore::Persisted(Shards shards) {
+  for (const auto& [owner, cap] : capabilities_) {
+    if (!ClosedForDamage(owner)) continue;
+    shards.erase(owner);
+    if (auto stored = persisted_.extract(owner)) shards.insert(std::move(stored));
+  }
+  persisted_ = std::move(shards);
 }
 
 FileStatus SitePrefStore::LoadShard(const std::string& owner, const RecordCapability& cap,
@@ -524,15 +556,13 @@ void SitePrefStore::ReadPrefsAsync(ReadErrorDelegate* error_delegate) {
 FileStatus SitePrefStore::FlushImpl() {
   timer_.Stop();
   if (!initialized_ || !Admitted()) return FileStatus::kDenied;
-  if (!dirty_) return FileStatus::kOk;
-  Shards shards;
-  PrefValueMap retained;
-  auto status = Build(values_, {}, &shards, &retained);
-  if (status == FileStatus::kOk) status = Publish(shards, {},
-      [&](base::span<const SettingsReplacement> changed) { return files_->ReplaceSettings(changed); });
-  if (status != FileStatus::kOk) return Fail(status);
-  persisted_ = std::move(shards);
-  dirty_ = false;
+  // Every round but the last loses a site.
+  while (dirty_) {
+    PrefValueMap retained;
+    const auto status = Publish(values_, {}, &retained,
+        [&](base::span<const SettingsReplacement> changed) { return files_->ReplaceSettings(changed); });
+    if (status != FileStatus::kOk) return Fail(status);
+  }
   return FileStatus::kOk;
 }
 FileStatus SitePrefStore::Flush() {
@@ -709,15 +739,10 @@ FileStatus SitePrefStore::PublishValue(std::string_view key, base::Value value,
   PrefValueMap candidate;
   for (const auto& [name, current] : values_) candidate.SetValue(name, current.Clone());
   candidate.SetValue(key, std::move(value));
-  Shards shards;
   PrefValueMap retained;
-  auto status = Build(candidate, {}, &shards, &retained);
-  if (status == FileStatus::kOk) status = Publish(shards, {},
+  const auto status = Publish(candidate, {}, &retained,
       [&](base::span<const SettingsReplacement> changed) { return files_->ReplaceSettings(changed); });
   if (status != FileStatus::kOk) return Fail(status);
-  timer_.Stop();
-  dirty_ = false;
-  persisted_ = std::move(shards);
   // The same installation owner captures the published identity before
   // notifications, even if a callback replaces or deletes it synchronously.
   const auto version = Install(&retained, true, false, key);
@@ -768,18 +793,14 @@ FileStatus SitePrefStore::RetireSelectedRecord(const RecordInfo& record,
   const auto& owner = record.domain;
   const auto principal = RecordPrincipalForHost(owner);
   if (principal.is_empty() || Domain(principal) != owner) return FileStatus::kInvalid;
-  Shards shards;
   PrefValueMap retained;
-  auto status = Build(values_, owner, &shards, &retained);
-  if (status == FileStatus::kOk) status = Publish(shards, owner,
+  const auto status = Publish(values_, owner, &retained,
       [&](base::span<const SettingsReplacement> changed) {
         return files_->RetireRecordWithSettings(record.id, changed, ticket, unchanged_visit);
       });
   if (status == FileStatus::kOk) {
-    timer_.Stop();
-    dirty_ = false;
     capabilities_.erase(owner);
-    persisted_ = std::move(shards);
+    persisted_.erase(owner);
     RetireAdmission();
     Install(&retained, true, true);
   }

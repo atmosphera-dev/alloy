@@ -131,13 +131,38 @@ class WholeSiteDataTest(unittest.TestCase):
         self.assertEqual([], heard)
         self.assertIn("'/moving?run=second&n=1'", whole.moving_document(dict(run=['second']), hooks))
         self.assertEqual([0], heard)
-        self.assertIn(':finish', whole.moving_document(dict(run=['second'], n=[str(whole.MOVES)]), hooks))
+        self.assertIn("moveOn('')", whole.moving_document(dict(run=['second'], n=[str(whole.MOVES)]), hooks))
 
-    def test_damage_counts_only_when_pages_have_navigated(self):
-        for closed, met in ((None, False), (dict(result=4, moves=0), False), (dict(result=4, moves=19), False),
-                            (dict(result=0, moves=40), False), (dict(result=1, moves=40), False),
-                            (dict(result=4, moves=20), True), (dict(result=5, moves=20), True)):
-            self.assertEqual(met, whole.met_while_navigating(closed, 20), closed)
+    def test_one_damaged_file_costs_nothing_one_site_or_the_profile(self):
+        page = lambda host, *values: dict(host=host, values=dict(enumerate(values)))
+        refused = lambda *hosts: {'load-error':[dict(url=f'https://{host}:1/', code=whole.REFUSED) for host in hosts]}
+        a, b = page('a.test', 'v', 'v'), page('b.test', 'v', 'v')
+        listed = lambda *damaged: {'locked':[dict(result=0)], 'records':[dict(records=[
+            dict(domain=domain, damaged=domain in damaged) for domain in ('a.test', 'b.test')])]}
+        locked, lost = listed(), listed('a.test')
+        for found, events, end in (
+                ([a, b], locked, whole.FINE), ([b], lost | refused('a.test'), whole.SITE_LOST),
+                ([page('a.test', 'v', 'error NotReadableError'), b], lost, whole.SITE_LOST),
+                # A second tab can still have read everything before the damage was met.
+                ([a, b], lost | refused('a.test'), whole.SITE_LOST),
+                ([a, b], lost, 'the list names other damaged sites'),
+                ([b], locked | refused('a.test'), 'the list names other damaged sites'),
+                ([], {'refused':[{}]}, whole.PROFILE_REFUSED), ([b], {'closed':[dict(result=4)]}, whole.PROFILE_REFUSED),
+                ([b], {'closed':[dict(result=1)]}, 'closed without a reason'),
+                ([], listed('a.test', 'b.test') | refused('a.test', 'b.test'), 'several sites lost'),
+                ([page('a.test', 'v', None), b], locked, 'empty store'),
+                # The profile can close, a page can crash or a second site can be met after that.
+                ([page('a.test', 'v', None), b], {'closed':[dict(result=4)]}, 'empty store'),
+                ([page('a.test', 'v', None), b], locked | {'renderer-gone':[{}]}, 'empty store'),
+                ([page('a.test', 'v', None)], listed('a.test', 'b.test') | refused('a.test', 'b.test'), 'empty store'), ([page('a.test', 'old', 'v'), b], locked, 'empty store'),
+                ([b], locked, 'a page ended without a reason'),
+                ([b], locked | {'load-error':[dict(url='https://a.test/', code=-2)]}, 'a page ended without a reason'),
+                ([a, b], {'locked':[dict(result=5)]}, 'lock with an error'), ([a, b], {}, 'lock with an error'),
+                ([a, b], locked | {'renderer-gone':[{}]}, 'a renderer was ended')):
+            self.assertEqual(end, whole.each_file_end(found, ['a.test', 'b.test'], 'v', events), (found, events))
+
+    def test_the_folder_of_a_site_has_most_of_its_files(self):
+        self.assertEqual('records/x', whole.Whole.site_folder(['root', 'records/x/1', 'catalogue/2', 'records/x/3']))
 
     def test_an_empty_store_is_never_an_acceptable_outcome(self):
         for found, unlocked, end in ((['v', 'v'], {}, 'unharmed'), (['v', None], {}, 'empty'), ([None], {}, 'empty'),

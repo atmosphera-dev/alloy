@@ -72,3 +72,7 @@ queues the same deny-only rules in the guest and reports acceptance on the
 client sequence. Rules are in-memory for the lifetime of the original profile
 or guest session. A rule can only deny traffic the baseline would admit; the
 Guard consults it without calling the embedder on network admission.
+
+A site whose [record is damaged](site-records.md#a-damaged-record) is denied in the
+same way and with the same reason until the record is deleted. That is not part of
+the app's policy: changing or clearing the policy does not admit the site.

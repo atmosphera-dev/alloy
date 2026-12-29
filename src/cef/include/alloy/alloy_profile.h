@@ -32,6 +32,15 @@ class AlloySiteRecord : public virtual CefBaseRefCounted {
   ///
   /*--cef()--*/
   virtual int64_t GetLastVisit() = 0;
+
+  ///
+  /// Return true if what the site has stored is damaged. Until its record is
+  /// deleted, the site does not load in this profile and every request to it is
+  /// refused, from other sites too. Damage is known once something has read the
+  /// damaged file, so ask again after a page of the site ended or did not load.
+  ///
+  /*--cef()--*/
+  virtual bool IsDamaged() = 0;
 };
 
 ///

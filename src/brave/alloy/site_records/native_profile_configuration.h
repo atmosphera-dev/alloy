@@ -4,7 +4,9 @@
 #define BRAVE_ALLOY_SITE_RECORDS_NATIVE_PROFILE_CONFIGURATION_H_
 
 #include <memory>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "base/functional/callback_helpers.h"
 #include "base/memory/weak_ptr.h"
@@ -52,6 +54,16 @@ class NativeProfileConfiguration final {
   // begins, while the services go on until the pages have ended.
   bool navigation_open() const { return !navigation_open_ || navigation_open_.Run(); }
   void SetNavigationAdmission(base::RepeatingCallback<bool()> open);
+  // Sites whose record is damaged. Without what it holds, a site would look like one
+  // that was never visited, so until the record is deleted no request to them leaves
+  // and no document of them stays. The UI owner has the list, and ends the documents of
+  // a site when it hears of one that was on its way.
+  using RefusedSites = base::RepeatingCallback<std::vector<std::string>()>;
+  void SetRefusedSites(RefusedSites sites,
+                       base::RepeatingCallback<void(const std::string&)> document_arrived);
+  std::vector<std::string> refused_sites() const;
+  bool RefusesSite(const url::Origin& origin) const;
+  void RefusedDocumentArrived(const url::Origin& origin) const;
   base::RepeatingCallback<bool(std::string_view)> record_working_state_admission() const {
     return bindings_.record_working_state_admitted;
   }
@@ -86,6 +98,8 @@ class NativeProfileConfiguration final {
   const RecordCapability profile_settings_;
   Bindings bindings_;
   base::RepeatingCallback<bool()> navigation_open_;
+  RefusedSites refused_sites_;
+  base::RepeatingCallback<void(const std::string&)> refused_document_arrived_;
   bool construction_started_ = false;
   bool teardown_requested_ = false;
   base::OnceClosure teardown_;

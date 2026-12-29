@@ -177,6 +177,78 @@ TEST_F(SiteRecordVisitTest, ADocumentThatArrivesDuringALockLeavesNothing) {
   configuration.reset(); task_environment()->RunUntilIdle();
 }
 
+// The guard refuses the requests of a refused site. A response that was on its way is
+// recognized before its commit, and a commit that was sent already is reported.
+TEST_F(SiteRecordVisitTest, ADocumentOfARefusedSiteIsReportedAndLeavesNothing) {
+  base::ScopedTempDir temp; ASSERT_TRUE(temp.CreateUniqueTempDir());
+  ObjectId key{}; key.fill(0x33);
+  std::shared_ptr<RecordFileSystem> files;
+  ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Create(temp.GetPath().AppendASCII("profile"), SecretKey(key), {}, &files));
+  auto prefs = base::MakeRefCounted<SitePrefStore>(files, base::BindRepeating([](FileStatus) {}));
+  ASSERT_EQ(PersistentPrefStore::PREF_READ_ERROR_NONE, prefs->ReadPrefs());
+  auto configuration = MakeSiteProfileConfiguration(files->ProfileCapability(StorePurpose::kProfileSettings),
+      prefs->CreateNativeView(), prefs, {});
+  std::vector<std::string> refused, arrived;
+  EXPECT_TRUE(configuration->refused_sites().empty());
+  configuration->SetRefusedSites(
+      base::BindLambdaForTesting([&] { return refused; }),
+      base::BindLambdaForTesting([&](const std::string& site) { arrived.push_back(site); }));
+  ASSERT_TRUE(configuration->BeginConstruction());
+  configuration->SetTeardownHandler(base::DoNothing());
+  configuration->Attach(*profile()); configuration->ConstructionFinished();
+  const GURL beta("https://beta.test/page"), late("https://www.late.test/page");
+  const auto recorded = [&](const GURL& site) {
+    RecordInfo info;
+    return files->ResolveRecord(site, url::Origin::Create(site), false, &info);
+  };
+  refused = {"late.test"};
+  EXPECT_TRUE(configuration->RefusesSite(url::Origin::Create(GURL("http://late.test:81"))));
+  EXPECT_FALSE(configuration->RefusesSite(url::Origin::Create(GURL("https://notlate.test"))));
+  EXPECT_FALSE(configuration->RefusesSite(url::Origin()));
+  // Another site goes on.
+  auto other = content::NavigationSimulator::CreateBrowserInitiated(beta, web_contents());
+  other->ReadyToCommit();
+  EXPECT_FALSE(content::AlloyRefusesDocument(*other->GetNavigationHandle()));
+  other->Commit(); task_environment()->RunUntilIdle();
+  EXPECT_EQ(FileStatus::kOk, recorded(beta));
+  EXPECT_TRUE(arrived.empty());
+  // In a frame of that site, and in the tab.
+  auto* child = content::RenderFrameHostTester::For(main_rfh())->AppendChild("embedded");
+  auto embedded = content::NavigationSimulator::CreateRendererInitiated(late, child);
+  embedded->ReadyToCommit();
+  EXPECT_TRUE(content::AlloyRefusesDocument(*embedded->GetNavigationHandle()));
+  embedded->Commit();
+  EXPECT_EQ(std::vector<std::string>{"late.test"}, arrived);
+  EXPECT_FALSE(content::AlloyDocumentStateAdmitted(embedded->GetFinalRenderFrameHost()));
+  EXPECT_TRUE(content::AlloyDocumentStateAdmitted(main_rfh()));
+  auto arriving = content::NavigationSimulator::CreateBrowserInitiated(late, web_contents());
+  arriving->ReadyToCommit();
+  EXPECT_TRUE(content::AlloyRefusesDocument(*arriving->GetNavigationHandle()));
+  arriving->Commit(); task_environment()->RunUntilIdle();
+  EXPECT_EQ((std::vector<std::string>{"late.test", "late.test"}), arrived);
+  EXPECT_FALSE(content::AlloyDocumentStateAdmitted(main_rfh()));
+  EXPECT_EQ(FileStatus::kNotFound, recorded(late));
+  // Its error page is a document of nobody.
+  arrived.clear();
+  const auto unnamed = [&](const GURL& url, net::Error error) {
+    auto failing = content::NavigationSimulator::CreateBrowserInitiated(url, web_contents());
+    failing->Fail(error);
+    const bool found = content::AlloyRefusalNeedsItsName(*failing->GetNavigationHandle());
+    failing->CommitErrorPage();
+    return found;
+  };
+  EXPECT_TRUE(unnamed(late, net::ERR_FAILED));
+  EXPECT_FALSE(unnamed(late, net::ERR_NETWORK_ACCESS_DENIED));
+  // Whatever else went wrong keeps its name, and so does a failure of another site.
+  EXPECT_FALSE(unnamed(late, net::ERR_NAME_NOT_RESOLVED));
+  EXPECT_FALSE(unnamed(beta, net::ERR_FAILED));
+  EXPECT_TRUE(arrived.empty());
+  EXPECT_EQ(FileStatus::kOk, prefs->last_status());
+  DeleteContents();
+  EXPECT_EQ(FileStatus::kOk, files->Lock());
+  configuration.reset(); task_environment()->RunUntilIdle();
+}
+
 class RecordStoresAccessTest : public ChromeRenderViewHostTestHarness {};
 TEST_F(RecordStoresAccessTest, OnlyTheDefaultPartitionOfAnEncryptedContextReachesRecords) {
   const auto stores_of = [](content::BrowserContext* context, content::StoragePartition* partition) {
@@ -601,6 +673,47 @@ TEST_F(SiteRetirementTest, WebIdRetiresEveryTypedParticipantAndPreservesUnrelate
   ASSERT_TRUE(base::JSONWriter::Write(cold->GetValues(), &snapshot));
   EXPECT_EQ(std::string::npos, snapshot.find("alpha.test"));
   EXPECT_NE(std::string::npos, snapshot.find("delta.test"));
+}
+
+// Of a site whose record is damaged. Its pages end, in the tab of another site too, and
+// what the user has allowed it stays.
+TEST_F(SiteRetirementTest, EndingTheDocumentsOfASiteDeletesNothingOfIt) {
+  auto* settings = HostContentSettingsMapFactory::GetForProfile(native_.get());
+  for (const auto& site : {a_, b_})
+    settings->SetContentSettingDefaultScope(site, site, ContentSettingsType::NOTIFICATIONS, CONTENT_SETTING_ALLOW);
+  auto* child = content::RenderFrameHostTester::For(beta_->GetPrimaryMainFrame())->AppendChild("embedded");
+  content::NavigationSimulator::CreateRendererInitiated(a_, child)->Commit();
+  auto* sibling = content::RenderFrameHostTester::For(beta_->GetPrimaryMainFrame())->AppendChild("own");
+  content::NavigationSimulator::CreateRendererInitiated(GURL("https://beta.test/frame"), sibling)->Commit();
+  const auto frames = [&] {
+    std::vector<std::string> hosts;
+    beta_->GetPrimaryMainFrame()->ForEachRenderFrameHost([&](content::RenderFrameHost* frame) {
+      hosts.push_back(frame->GetLastCommittedOrigin().host());
+    });
+    return hosts;
+  };
+  ASSERT_EQ((std::vector<std::string>{"beta.test", "alpha.test", "beta.test"}), frames());
+  const auto end = [&] {
+    base::test::TestFuture<void> ended;
+    content::EndAlloySiteDocuments(native_.get(),
+        base::BindRepeating([](const url::Origin& origin) { return origin.host() == "alpha.test"; }),
+        base::BindLambdaForTesting([&](content::WebContents* contents) {
+          EXPECT_EQ(alpha_.get(), contents);
+          alpha_.reset();
+        }), ended.GetCallback());
+    return ended.Wait();
+  };
+  EXPECT_TRUE(end());
+  EXPECT_FALSE(alpha_);
+  EXPECT_EQ((std::vector<std::string>{"beta.test", "beta.test"}), frames());
+  EXPECT_TRUE(content::AlloyDocumentStateAdmitted(beta_->GetPrimaryMainFrame()));
+  for (const auto& site : {a_, b_})
+    EXPECT_EQ(CONTENT_SETTING_ALLOW, settings->GetContentSetting(site, site, ContentSettingsType::NOTIFICATIONS));
+  RecordInfo record;
+  EXPECT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), false, &record));
+  EXPECT_TRUE(files_->Capability(record.id, StorePurpose::kSiteSettings).active());
+  // Also when there is nothing to end.
+  EXPECT_TRUE(end());
 }
 
 TEST_F(SiteRetirementTest, PublicationCannotNotifyWhileOriginalDocumentAdmissionRemainsOpen) {

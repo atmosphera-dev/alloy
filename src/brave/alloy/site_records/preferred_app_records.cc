@@ -6,6 +6,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <utility>
 
 #include "base/unguessable_token.h"
 #include "brave/alloy/site_records/record_capability.h"
@@ -203,7 +204,9 @@ FileStatus DecodePreferredAppRecords(const base::ListValue& fragments, apps::Pre
     std::set<std::string> owners;
   };
   std::map<std::string, Group> groups;
-  std::map<int, std::string> orders;
+  // Two entries can have the same place: a damaged site keeps its records as they are, while
+  // those of the others are numbered anew. Once its files are whole again they meet.
+  std::set<std::pair<int, std::string>> orders;
   for (const auto& value : fragments) {
     Fragment fragment;
     if (Parse(value, &fragment) != FileStatus::kOk) return FileStatus::kInvalid;
@@ -213,7 +216,7 @@ FileStatus DecodePreferredAppRecords(const base::ListValue& fragments, apps::Pre
     for (auto& condition : common->conditions) if (Authority(*condition)) condition->condition_values.clear();
     auto found = groups.find(fragment.id);
     if (found == groups.end()) {
-      if (!orders.emplace(fragment.order, fragment.id).second) return FileStatus::kInvalid;
+      orders.emplace(fragment.order, fragment.id);
       Group group;
       group.order = fragment.order;
       group.app = fragment.app;

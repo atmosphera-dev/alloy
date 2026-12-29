@@ -1,0 +1,60 @@
+--- a/libcef/browser/chrome/chrome_content_browser_client_cef.cc
++++ b/libcef/browser/chrome/chrome_content_browser_client_cef.cc
+@@ -4,10 +4,12 @@
+ // found in the LICENSE file.
+ 
+ #include "cef/libcef/browser/chrome/chrome_content_browser_client_cef.h"
+ #include "cef/libcef/browser/alloy/profile_settings.h"
++#include "content/public/browser/alloy_document_state.h"
+ #include "content/public/browser/navigation_handle.h"
+ #include "content/public/browser/web_contents.h"
++#include "net/base/net_errors.h"
+ #include "base/alloy/storage_policy.h"
+ #include "content/public/browser/generated_code_cache_settings.h"
+ #include "content/public/browser/allow_service_worker_result.h"
+ #include "content/public/browser/browser_context.h"
+@@ -697,11 +699,12 @@
+   return BraveContentBrowserClient::GetGeneratedCodeCacheSettings(context);
+ }
+ 
+ namespace {
+-// The one place where a lock refuses a navigation. Not in CanCommitURL(): that judges
+-// what a renderer claims to have committed, and a refusal there ends the renderer. A
+-// commit that was sent before the lock may arrive: RecordAlloyCommittedSiteVisit().
++// The one place where a lock refuses a navigation, and a refused site the documents that
++// the guard does not see. Not in CanCommitURL(): that judges what a renderer claims to
++// have committed, and a refusal there ends the renderer. A commit that was sent before
++// the lock may arrive: RecordAlloyCommittedSiteVisit().
+ class ProfileLockNavigationThrottle final : public content::NavigationThrottle {
+  public:
+   explicit ProfileLockNavigationThrottle(content::NavigationThrottleRegistry& registry)
+       : NavigationThrottle(registry) {}
+@@ -710,10 +713,26 @@
+         ? PROCEED : CANCEL_AND_IGNORE;
+   }
+   ThrottleCheckResult WillStartRequest() override { return CheckAdmission(); }
+   ThrottleCheckResult WillRedirectRequest() override { return CheckAdmission(); }
+-  ThrottleCheckResult WillProcessResponse() override { return CheckAdmission(); }
+-  ThrottleCheckResult WillCommitWithoutUrlLoader() override { return CheckAdmission(); }
++  // The guard has refused every request to a refused site, with this error. What it does
++  // not see is a response that was on its way, and a document that needs no request, as
++  // an about:blank from the session history.
++  ThrottleCheckResult WillProcessResponse() override {
++    if (content::AlloyRefusesDocument(*navigation_handle()))
++      return ThrottleCheckResult(CANCEL, net::ERR_NETWORK_ACCESS_DENIED);
++    return CheckAdmission();
++  }
++  ThrottleCheckResult WillCommitWithoutUrlLoader() override {
++    if (content::AlloyRefusesDocument(*navigation_handle())) return CANCEL_AND_IGNORE;
++    return CheckAdmission();
++  }
++  // The app hears one error for a refused site, whoever refused it first.
++  ThrottleCheckResult WillFailRequest() override {
++    if (content::AlloyRefusalNeedsItsName(*navigation_handle()))
++      return ThrottleCheckResult(CANCEL, net::ERR_NETWORK_ACCESS_DENIED);
++    return PROCEED;
++  }
+   const char* GetNameForLogging() override { return "AlloyProfileLock"; }
+ };
+ }  // namespace
+ 

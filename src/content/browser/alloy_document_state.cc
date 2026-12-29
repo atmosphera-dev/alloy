@@ -13,6 +13,8 @@
 #include "brave/alloy/site_records/native_profile_configuration.h"
 #include "components/keyed_service/core/service_creation_gate.h"
 #include "content/public/browser/storage_partition.h"
+#include "net/base/net_errors.h"
+#include "content/public/browser/web_contents.h"
 
 namespace content {
 void RecordAlloyCommittedSiteVisit(NavigationHandle* navigation) {
@@ -25,9 +27,28 @@ void RecordAlloyCommittedSiteVisit(NavigationHandle* navigation) {
     RetireAlloyDocumentState(frame);
     return;
   }
+  // It was sent before the site was refused.
+  if (input && !navigation->IsErrorPage() && input->RefusesSite(frame->GetLastCommittedOrigin())) {
+    RetireAlloyDocumentState(frame);
+    input->RefusedDocumentArrived(frame->GetLastCommittedOrigin());
+    return;
+  }
   if (!navigation->IsInPrimaryMainFrame() || navigation->IsErrorPage() ||
       !AlloyDocumentStateAdmitted(frame)) return;
   if (input) input->DidCommitSiteVisit(navigation->GetURL(), frame->GetLastCommittedOrigin());
+}
+bool AlloyRefusesDocument(NavigationHandle& navigation) {
+  const auto* input = alloy::site_records::NativeProfileConfiguration::Get(
+      *navigation.GetWebContents()->GetBrowserContext());
+  if (!input) return false;
+  const auto origin = navigation.GetOriginToCommit();
+  return origin && input->RefusesSite(*origin);
+}
+bool AlloyRefusalNeedsItsName(NavigationHandle& navigation) {
+  const auto* input = alloy::site_records::NativeProfileConfiguration::Get(
+      *navigation.GetWebContents()->GetBrowserContext());
+  return input && navigation.GetNetErrorCode() == net::ERR_FAILED &&
+         input->RefusesSite(url::Origin::Create(navigation.GetURL()));
 }
 bool AlloyDocumentStateAdmitted(RenderFrameHost* frame) {
   return frame && !frame->GetBrowserContext()->ShutdownStarted() &&

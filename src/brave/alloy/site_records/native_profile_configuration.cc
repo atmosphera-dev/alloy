@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/site_records/native_profile_configuration.h"
 
+#include <algorithm>
 #include <memory>
 #include <utility>
 
@@ -9,6 +10,8 @@
 #include "base/functional/bind.h"
 #include "brave/alloy/site_records/request_context_policy.h"
 #include "components/prefs/wrap_with_prefix_pref_store.h"
+#include "url/gurl.h"
+#include "url/origin.h"
 
 namespace alloy::site_records {
 namespace {
@@ -75,6 +78,23 @@ bool NativeProfileConfiguration::files_open() const {
 void NativeProfileConfiguration::SetNavigationAdmission(base::RepeatingCallback<bool()> open) {
   CHECK(open && !navigation_open_);
   navigation_open_ = std::move(open);
+}
+void NativeProfileConfiguration::SetRefusedSites(
+    RefusedSites sites, base::RepeatingCallback<void(const std::string&)> document_arrived) {
+  CHECK(sites && document_arrived && !refused_sites_);
+  refused_sites_ = std::move(sites);
+  refused_document_arrived_ = std::move(document_arrived);
+}
+std::vector<std::string> NativeProfileConfiguration::refused_sites() const {
+  return refused_sites_ ? refused_sites_.Run() : std::vector<std::string>();
+}
+bool NativeProfileConfiguration::RefusesSite(const url::Origin& origin) const {
+  const auto domain = RecordDomainForPrincipal(origin.GetURL(), origin);
+  return !domain.empty() && std::ranges::contains(refused_sites(), domain);
+}
+void NativeProfileConfiguration::RefusedDocumentArrived(const url::Origin& origin) const {
+  CHECK(RefusesSite(origin));
+  refused_document_arrived_.Run(RecordDomainForPrincipal(origin.GetURL(), origin));
 }
 void NativeProfileConfiguration::Attach(base::SupportsUserData& context) {
   CHECK(construction_started_); CHECK(!Get(context));

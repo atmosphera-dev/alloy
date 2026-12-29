@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <limits>
+#include <map>
 #include <utility>
 #include <vector>
 
@@ -44,6 +45,8 @@
 #include "content/public/browser/web_contents.h"
 #include "cef/libcef/browser/context.h"
 #include "cef/libcef/browser/request_context_impl.h"
+#include "chrome/browser/net/profile_network_context_service.h"
+#include "chrome/browser/net/profile_network_context_service_factory.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/history/history_service_factory.h"
 #include "components/history/core/browser/history_service.h"
@@ -188,8 +191,31 @@ void RetireBrowser(CefRefPtr<CefBrowserHostBase> browser) {
   if (window && !window->IsClosed()) window->Close();
 }
 
-// The contexts of one deletion. Each step asks content::LivingAlloyContext() again.
+// The contexts of one profile, for work with several steps. Each step asks
+// content::LivingAlloyContext() again.
 using NativeContexts = std::vector<base::WeakPtr<content::BrowserContext>>;
+
+bool BelongsTo(content::BrowserContext* context, const sr::SitePrefStore* prefs) {
+  const auto* input = context ? sr::NativeProfileConfiguration::Get(*context) : nullptr;
+  return input && sr::GetSiteProfileSettings(*input).get() == prefs;
+}
+NativeContexts ContextsOf(const sr::SitePrefStore* prefs) {
+  CEF_REQUIRE_UIT();
+  NativeContexts native;
+  for (auto* context : CefBrowserContext::GetAll())
+    if (auto* native_context = context->AsBrowserContext(); BelongsTo(native_context, prefs))
+      native.push_back(native_context->GetWeakPtr());
+  return native;
+}
+base::RepeatingCallback<bool(const url::Origin&)> OwnerOf(net::AlloyNetworkRecordTarget target) {
+  return base::BindRepeating([](const net::AlloyNetworkRecordTarget& target, const url::Origin& origin) {
+    return target.Owns(origin);
+  }, std::move(target));
+}
+void RetireBrowserOf(content::WebContents* contents) {
+  auto browser = CefBrowserHostBase::GetBrowserForContents(contents);
+  CHECK(browser); RetireBrowser(std::move(browser));
+}
 
 void RetireNativeSite(scoped_refptr<sr::SitePrefStore> prefs,
                       scoped_refptr<sr::RecordStores> stores, GURL site,
@@ -215,8 +241,7 @@ void RetireNativeSite(scoped_refptr<sr::SitePrefStore> prefs,
   std::vector<CefBrowserContext::Hold> holds;
   for (auto* context : CefBrowserContext::GetAll()) {
     auto* browser_context = context->AsBrowserContext();
-    auto* input = browser_context ? sr::NativeProfileConfiguration::Get(*browser_context) : nullptr;
-    if (!input || sr::GetSiteProfileSettings(*input).get() != prefs.get()) continue;
+    if (!BelongsTo(browser_context, prefs.get())) continue;
     prefs->DeferNativeRetirementNotification(
         content::BeginAlloyFirstPartyRetirement(*browser_context, site));
     native.push_back(browser_context->GetWeakPtr());
@@ -251,14 +276,8 @@ void RetireNativeSite(scoped_refptr<sr::SitePrefStore> prefs,
           content::RetireAlloyFirstPartyStores(context, site, result);
         }
       }, std::move(holds), native, site, success, std::move(done)));
-  auto owns = base::BindRepeating([](net::AlloyNetworkRecordTarget target,
-                                    const url::Origin& origin) {
-    return target.Owns(origin);
-  }, *target);
-  auto close = base::BindRepeating([](content::WebContents* contents) {
-    auto browser = CefBrowserHostBase::GetBrowserForContents(contents);
-    CHECK(browser); RetireBrowser(std::move(browser));
-  });
+  auto owns = OwnerOf(*target);
+  auto close = base::BindRepeating(&RetireBrowserOf);
   auto networks = std::make_shared<std::vector<base::OnceClosure>>();
   auto sites = std::make_shared<std::vector<base::OnceClosure>>();
   auto prepared = base::BarrierClosure(native.size() + 1, base::BindOnce(
@@ -307,14 +326,24 @@ class SettingsOwner final : public CefBaseRefCounted {
         fail_closed_(std::move(fail_closed)) {
     prefs_ = base::MakeRefCounted<sr::SitePrefStore>(files_,
         base::BindRepeating(&SettingsOwner::OnError, weak_factory_.GetWeakPtr()), runner_, admitted_);
+    prefs_->SetAdmitDeletedSites(base::BindRepeating(
+        [](base::WeakPtr<SettingsOwner> owner, std::vector<std::string> domains, base::OnceClosure done) {
+          if (owner) owner->Readmit(domains, std::move(done));
+          else std::move(done).Run();
+        }, weak_factory_.GetWeakPtr()));
     stores_ = base::MakeRefCounted<sr::RecordStores>(files_, base::BindPostTask(
         CEF_TASK_RUNNER<CEF_UIT>(),
         base::BindRepeating(&SettingsOwner::OnError, weak_factory_.GetWeakPtr())));
     cookies_ = base::MakeRefCounted<sr::RecordCookieStore>(stores_);
-    // Damage ends the profile whoever finds it, also when no store reports it.
+    // Damage of the profile itself ends it whoever finds it, also when no store reports
+    // it. Damage of a site costs that site.
     files_->SetFailureObserver([post = base::BindPostTask(CEF_TASK_RUNNER<CEF_UIT>(),
         base::BindRepeating(&SettingsOwner::OnError, weak_factory_.GetWeakPtr()))](sr::FileStatus status) {
       post.Run(status);
+    });
+    files_->SetDamageObserver([post = base::BindPostTask(CEF_TASK_RUNNER<CEF_UIT>(),
+        base::BindRepeating(&SettingsOwner::OnSiteDamaged, weak_factory_.GetWeakPtr()))](const std::string& domain) {
+      post.Run(domain);
     });
   }
   ~SettingsOwner() override {
@@ -333,6 +362,21 @@ class SettingsOwner final : public CefBaseRefCounted {
   scoped_refptr<sr::RecordStores> stores() const { return stores_; }
   scoped_refptr<sr::RecordCookieStore> cookies() const { return cookies_; }
   sr::FileStatus failure() const { return failure_; }
+  std::vector<std::string> refused_sites() const {
+    std::vector<std::string> sites;
+    for (const auto& [domain, refusal] : refused_) sites.push_back(domain);
+    return sites;
+  }
+  // This runs inside a navigation observer, and ending the document destroys its tab.
+  void OnRefusedDocument(const std::string& domain) {
+    if (const auto found = refused_.find(domain); found != refused_.end())
+      CEF_POST_TASK(CEF_UIT, base::BindOnce(&SettingsOwner::EndDocuments, weak_factory_.GetWeakPtr(),
+                                           domain, found->second));
+  }
+  // The native part of deleting any site.
+  base::RepeatingCallback<void(GURL, sr::SitePrefStore::Completion)> SiteTeardown() {
+    return base::BindRepeating(&RetireNativeSite, prefs_, stores_);
+  }
   // A store that does not close in time loses what it had not saved. The lock
   // goes on and reports that, because keeping the keys would be worse.
   void CloseStores(base::OnceClosure done) {
@@ -405,11 +449,7 @@ class SettingsOwner final : public CefBaseRefCounted {
     DecayNext();
   }
   void DecayNext() {
-    prefs_->DecayNextAsync(base::BindOnce(
-        [](scoped_refptr<sr::SitePrefStore> prefs, scoped_refptr<sr::RecordStores> stores,
-           GURL site, sr::SitePrefStore::Completion done) {
-          RetireNativeSite(std::move(prefs), std::move(stores), std::move(site), std::move(done));
-        }, prefs_, stores_), base::BindOnce(
+    prefs_->DecayNextAsync(SiteTeardown(), base::BindOnce(
         [](base::WeakPtr<SettingsOwner> owner, sr::FileStatus status, bool deleted) {
           if (!owner) return;
           if (status == sr::FileStatus::kOk && deleted) owner->DecayNext();
@@ -429,6 +469,63 @@ class SettingsOwner final : public CefBaseRefCounted {
           sr::FileStatus::kCancelled : status;
       std::move(callback).Run(result, result == sr::FileStatus::kOk ? filters_ : nullptr);
     }
+  }
+  // The record of this site is closed, and without what it holds the site would look like
+  // one that was never visited. So nothing may reach it: first its requests are refused,
+  // from other sites too, then its documents end, and only then the cookie jar, which
+  // answers for all sites together, is told that there is nothing to wait for.
+  void OnSiteDamaged(const std::string& domain) {
+    CEF_REQUIRE_UIT();
+    const auto [refusal, first] = refused_.try_emplace(domain, base::UnguessableToken::Create());
+    if (!first) return;
+    RefreshRefusedSites(base::BindOnce(&SettingsOwner::EndDocuments, weak_factory_.GetWeakPtr(),
+                                       domain, refusal->second));
+  }
+  // The user can delete the site between any two steps, and its new record can be damaged
+  // too. Then the steps of the first time say nothing about the second.
+  bool StillRefused(const std::string& domain, const base::UnguessableToken& refusal) const {
+    const auto found = refused_.find(domain);
+    return found != refused_.end() && found->second == refusal;
+  }
+  void RefreshRefusedSites(base::OnceClosure done) {
+    const auto native = ContextsOf(prefs_.get());
+    auto refreshed = base::BarrierClosure(native.size(), std::move(done));
+    for (const auto& weak : native) {
+      if (auto* context = content::LivingAlloyContext(weak))
+        ProfileNetworkContextServiceFactory::GetForContext(context)->RefreshAlloyRefusedSites(refreshed);
+      else refreshed.Run();
+    }
+  }
+  void EndDocuments(const std::string& domain, const base::UnguessableToken& refusal) {
+    CEF_REQUIRE_UIT();
+    if (!StillRefused(domain, refusal)) return;
+    const auto target = net::AlloyNetworkRecordTarget::FromCanonicalDomain(domain);
+    CHECK(target);
+    const auto native = ContextsOf(prefs_.get());
+    auto ended = base::BarrierClosure(native.size(), base::BindOnce(
+        [](base::WeakPtr<SettingsOwner> owner, const std::string& domain,
+           const base::UnguessableToken& refusal) {
+          if (owner && owner->StillRefused(domain, refusal)) owner->cookies_->LeaveOut(domain);
+        }, weak_factory_.GetWeakPtr(), domain, refusal));
+    for (const auto& weak : native) {
+      // Ending a page can let go of the last user of a context.
+      if (auto* context = content::LivingAlloyContext(weak))
+        content::EndAlloySiteDocuments(context, OwnerOf(*target), base::BindRepeating(&RetireBrowserOf), ended);
+      else ended.Run();
+    }
+  }
+  // Deleted sites, whether they were damaged or not. A new record of each can be opened, so
+  // nothing that it stores from now on is lost. `done` runs when a request to them is admitted
+  // everywhere.
+  void Readmit(const std::vector<std::string>& domains, base::OnceClosure done) {
+    bool refused = false;
+    for (const auto& domain : domains) {
+      if (!refused_.erase(domain)) continue;
+      cookies_->Readmit(domain);
+      refused = true;
+    }
+    if (refused) RefreshRefusedSites(std::move(done));
+    else std::move(done).Run();
   }
   /// Route genuine settings faults through profile teardown, not ordinary write refusals.
   void OnError(sr::FileStatus status) {
@@ -451,6 +548,8 @@ class SettingsOwner final : public CefBaseRefCounted {
   bool decay_running_ = false;
   std::vector<FiltersReady> filters_ready_;
   sr::FileStatus failure_ = sr::FileStatus::kOk;
+  // Sites whose record is damaged, until it is deleted. Each refusal has its own name.
+  std::map<std::string, base::UnguessableToken> refused_;
   bool retiring_ = false;
   bool hurry_ = false;
   bool closing_stores_ = false;
@@ -801,13 +900,15 @@ void RegisterLifecycle(const std::shared_ptr<ProfileLifecycle>& state) {
 class AlloySiteRecordImpl final : public AlloySiteRecord {
  public:
   explicit AlloySiteRecordImpl(const sr::RecordInfo& record)
-      : domain_(record.domain), last_visit_(record.last_visit_us) {}
+      : domain_(record.domain), last_visit_(record.last_visit_us), damaged_(record.damaged) {}
   CefString GetDomain() override { return domain_; }
   int64_t GetLastVisit() override { return last_visit_; }
+  bool IsDamaged() override { return damaged_; }
  private:
   ~AlloySiteRecordImpl() override = default;
   const std::string domain_;
   const int64_t last_visit_;
+  const bool damaged_;
   IMPLEMENT_REFCOUNTING(AlloySiteRecordImpl);
 };
 
@@ -832,19 +933,14 @@ class AlloySiteRecordDetailsImpl final : public AlloySiteRecordDetails {
 void CountSiteCookies(const sr::SitePrefStore* prefs, const std::string& domain,
                       base::OnceCallback<void(std::optional<sr::CookieCounts>)> done) {
   CEF_REQUIRE_UIT();
-  std::vector<content::BrowserContext*> native;
-  for (auto* context : CefBrowserContext::GetAll()) {
-    auto* browser_context = context->AsBrowserContext();
-    auto* input = browser_context ? sr::NativeProfileConfiguration::Get(*browser_context) : nullptr;
-    if (input && sr::GetSiteProfileSettings(*input).get() == prefs) native.push_back(browser_context);
-  }
+  const auto native = ContextsOf(prefs);
   struct Sum { sr::CookieCounts counts; bool known; };
   auto sum = std::make_shared<Sum>(sr::CookieCounts(), !native.empty());
   auto counted = base::BarrierClosure(native.size() + 1, base::BindOnce(
       [](std::shared_ptr<Sum> sum, base::OnceCallback<void(std::optional<sr::CookieCounts>)> done) {
         std::move(done).Run(sum->known ? std::optional(sum->counts) : std::nullopt);
       }, sum, std::move(done)));
-  for (auto* context : native) {
+  for (const auto& context : native) {
     context->GetDefaultStoragePartition()->GetCookieManagerForBrowserProcess()->GetAllCookies(
         mojo::WrapCallbackWithDropHandler(base::BindOnce(
             [](std::shared_ptr<Sum> sum, std::string domain, base::RepeatingClosure counted,
@@ -1102,6 +1198,11 @@ class AlloyProfileImpl final : public AlloyProfile {
                     configuration->SetNavigationAdmission(base::BindRepeating(
                         [](CefRefPtr<SettingsOwner> settings) { return settings->navigation_open(); },
                         settings));
+                    configuration->SetRefusedSites(base::BindRepeating(
+                        [](CefRefPtr<SettingsOwner> settings) { return settings->refused_sites(); }, settings),
+                        base::BindRepeating([](CefRefPtr<SettingsOwner> settings, const std::string& domain) {
+                          settings->OnRefusedDocument(domain);
+                        }, settings));
                     sr::SetRecordStores(*configuration, settings->stores());
                     sr::SetRecordCookieStore(*configuration, settings->cookies());
                   }
@@ -1220,7 +1321,7 @@ class AlloyProfileImpl final : public AlloyProfile {
       return true;
     }
     prefs->DeleteAllSitesWithTeardownAsync(
-        base::BindRepeating(&RetireNativeSite, prefs, Runtime()->settings->stores()),
+        Runtime()->settings->SiteTeardown(),
         base::BindOnce([](base::OnceClosure release, scoped_refptr<sr::SitePrefStore> prefs,
             CefRefPtr<AlloyRecordDeletionCallback> callback, sr::FileStatus status, sr::RecordDeletion deleted) {
           base::ScopedClosureRunner keepalive(std::move(release));
@@ -1242,7 +1343,7 @@ class AlloyProfileImpl final : public AlloyProfile {
     }
     GURL url(site.ToString());
     prefs->DeleteSiteWithTeardownAsync(url,
-        base::BindOnce(&RetireNativeSite, prefs, Runtime()->settings->stores(), url),
+        base::BindOnce(Runtime()->settings->SiteTeardown(), url),
         base::BindOnce([](base::OnceClosure release, scoped_refptr<sr::SitePrefStore> prefs,
             CefRefPtr<AlloyRecordDeletionCallback> callback, sr::FileStatus status, sr::RecordDeletion deleted) {
           if (status == sr::FileStatus::kOk && prefs->ReadOnly()) status = sr::FileStatus::kCancelled;

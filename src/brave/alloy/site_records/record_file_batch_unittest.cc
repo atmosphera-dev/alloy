@@ -202,7 +202,9 @@ TEST_F(RecordFileBatchTest, CommitDoesNotReadOtherFilesOfTheRecord) {
   std::shared_ptr<RecordFile> refused;
   EXPECT_EQ(FileStatus::kIntegrity,
             fs_->OpenFile(cap_, kPurpose, "other", RecordOpen::kOpen, &refused));
-  EXPECT_FALSE(fs_->unlocked());
+  // This record is closed. The profile is not.
+  EXPECT_FALSE(cap_.active());
+  EXPECT_TRUE(fs_->unlocked());
 }
 
 TEST_F(RecordFileBatchTest, FencesKeepTheirOrder) {
@@ -753,39 +755,36 @@ TEST_F(RecordFileBatchTest, DamagedFileMapIsReportedByTheStoreThatOpensIt) {
   ASSERT_EQ(12u, content.size());
   Lock();
   RecordInfo found;
-  // Unlock authenticates the namespace; a page of it is what fails here.
-  size_t unlock_refused = 0;
-  size_t open_refused = 0;
+  // Unlock authenticates the namespace, so damage of that page is known by then.
+  size_t damaged_at_unlock = 0;
+  size_t damaged_at_open = 0;
   for (const auto& path : content) {
     const auto bytes = base::ReadFileToBytes(path);
     ASSERT_TRUE(bytes);
     ASSERT_TRUE(base::DeleteFile(path));
     std::shared_ptr<RecordFileSystem> damaged;
-    const auto status = RecordFileSystem::Open(path_, TestKey(), &damaged);
-    if (status == FileStatus::kIntegrity) {
-      ++unlock_refused;
-    } else {
-      ASSERT_EQ(FileStatus::kOk, status);
-      const GURL url("https://batch.example/");
-      ASSERT_EQ(FileStatus::kOk, damaged->ResolveRecord(
-          url, url::Origin::Create(url), false, &found));
-      std::shared_ptr<RecordFile> opened;
-      auto result = damaged->OpenFile(damaged->Capability(found.id, kPurpose),
-          kPurpose, "database", RecordOpen::kOpen, &opened);
-      if (result == FileStatus::kOk) {
-        std::vector<uint8_t> output(4 * kPage);
-        size_t read = 0;
-        result = opened->Read(0, output, &read);
-      }
-      EXPECT_EQ(FileStatus::kIntegrity, result);
-      EXPECT_FALSE(damaged->unlocked());
-      open_refused += result == FileStatus::kIntegrity;
+    ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(path_, TestKey(), &damaged));
+    const GURL url("https://batch.example/");
+    ASSERT_EQ(FileStatus::kOk, damaged->ResolveRecord(
+        url, url::Origin::Create(url), false, &found));
+    damaged_at_unlock += found.damaged;
+    damaged_at_open += !found.damaged;
+    std::shared_ptr<RecordFile> opened;
+    auto result = damaged->OpenFile(damaged->Capability(found.id, kPurpose),
+        kPurpose, "database", RecordOpen::kOpen, &opened);
+    if (result == FileStatus::kOk) {
+      std::vector<uint8_t> output(4 * kPage);
+      size_t read = 0;
+      result = opened->Read(0, output, &read);
     }
+    EXPECT_EQ(FileStatus::kIntegrity, result);
+    EXPECT_TRUE(damaged->unlocked());
+    opened.reset();
     damaged.reset();
     ASSERT_TRUE(base::WriteFile(path, *bytes));
   }
-  EXPECT_EQ(1u, unlock_refused);
-  EXPECT_EQ(11u, open_refused);
+  EXPECT_EQ(1u, damaged_at_unlock);
+  EXPECT_EQ(11u, damaged_at_open);
 }
 
 // ---- staging limit and leftovers ----

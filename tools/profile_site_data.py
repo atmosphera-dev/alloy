@@ -374,7 +374,7 @@ def fixture(evidence, handler=SiteHandler):
 
 
 def run_phase(out, evidence, name, phase, profile, urls, trusted_key, steps, other=None, kill=False, extra_steps='',
-              hosts=()):
+              hosts=(), env=()):
     """One cold browser process; returns what the driver read."""
     root = evidence/('data-'+name)
     root.mkdir()
@@ -389,10 +389,11 @@ def run_phase(out, evidence, name, phase, profile, urls, trusted_key, steps, oth
         '--alloy-no-disk', '--off-screen-rendering-enabled', '--ozone-platform=x11', '--disable-gpu',
         '--ignore-certificate-errors-spki-list='+trusted_key, '--remote-debugging-port='+str(port),
         '--host-resolver-rules='+', '.join(f'MAP {host} 127.0.0.1' for host in (*HOSTS[:5], EMBEDDED, *hosts))]
-    env = dict(os.environ, TMPDIR=str(temp_path(W)), HOME=str(owned['home']), XDG_CACHE_HOME=str(xdg_cache),
+    more, env = env, dict(os.environ, TMPDIR=str(temp_path(W)), HOME=str(owned['home']), XDG_CACHE_HOME=str(xdg_cache),
         XDG_CONFIG_HOME=str(owned['config']), XDG_DATA_HOME=str(owned['data']),
         XDG_RUNTIME_DIR=str(owned['runtime']), ALLOY_ENCRYPTED_PHASE=phase, ALLOY_ENCRYPTED_PATH=str(profile),
         ALLOY_ENCRYPTED_FIRST=urls[0], ALLOY_ENCRYPTED_SECOND=urls[1], ALLOY_ENCRYPTED_URLS='\n'.join(urls))
+    env.update(more)
     if other:
         env['ALLOY_ENCRYPTED_OTHER'] = str(other)
     found = {}

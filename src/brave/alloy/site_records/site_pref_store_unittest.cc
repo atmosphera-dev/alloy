@@ -1,7 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Alex Indigo
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/site_records/site_pref_store.h"
+#include "brave/alloy/site_records/site_pref_store_io.h"
 
+#include <atomic>
+#include <map>
+#include <set>
+
+#include "base/files/file_enumerator.h"
+#include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/command_line.h"
 #include "base/functional/bind.h"
@@ -366,6 +373,461 @@ TEST_F(SitePrefStoreTest, AuthenticatedWrongOwnerCannotBecomeProfileConfiguratio
   const base::Value* original = nullptr;
   ASSERT_TRUE(raw->GetValue("values", &original));
   EXPECT_TRUE(original->GetDict().FindDict(kPermission));
+}
+
+// Damage in the record of one site. The settings of all others are read and saved.
+class SitePrefStoreDamageTest : public SitePrefStoreTest {
+ protected:
+  static constexpr char kPair[] = "profile.content_settings.exceptions.storage_access";
+  RecordInfo Record(const GURL& site) {
+    RecordInfo record;
+    EXPECT_EQ(FileStatus::kOk, files_->ResolveRecord(site, url::Origin::Create(site), false, &record));
+    return record;
+  }
+  base::FilePath DirectoryOf(const GURL& site) {
+    return path_.AppendASCII(ObjectName(Record(site).directory));
+  }
+  static std::map<base::FilePath, std::string> Content(const base::FilePath& directory) {
+    std::map<base::FilePath, std::string> files;
+    base::FileEnumerator scan(directory, false, base::FileEnumerator::FILES);
+    for (auto path = scan.Next(); !path.empty(); path = scan.Next())
+      EXPECT_TRUE(base::ReadFileToString(path, &files[path]));
+    return files;
+  }
+  static void Damage(const base::FilePath& directory) {
+    for (auto [path, bytes] : Content(directory)) {
+      bytes[bytes.size() / 2] ^= 1;
+      ASSERT_TRUE(base::WriteFile(path, bytes));
+    }
+  }
+  static void PutBack(const std::map<base::FilePath, std::string>& files) {
+    for (const auto& [path, bytes] : files) ASSERT_TRUE(base::WriteFile(path, bytes));
+  }
+  void Lock() {
+    CloseNative();
+    ASSERT_EQ(FileStatus::kOk, files_->Lock());
+    files_.reset();
+  }
+  void Unlock() {
+    ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(path_, SettingsKey(), &files_));
+    Open();
+  }
+  // Damage in a file of a site that only a publication finds. The file has a change that only
+  // the publication brings to it. For that it reads what the file holds, and nobody else does.
+  struct HiddenDamage {
+    std::shared_ptr<RecordFile> file;
+    std::set<base::FilePath> content;
+  };
+  void Hide(const GURL& site, HiddenDamage* hidden) {
+    ASSERT_EQ(FileStatus::kOk, files_->OpenFile(files_->Capability(Record(site).id, StorePurpose::kCookies),
+        StorePurpose::kCookies, "other", RecordOpen::kOpenOrCreate, &hidden->file));
+    ASSERT_EQ(FileStatus::kOk, hidden->file->Write(0, base::as_byte_span(std::string_view("saved"))));
+    ASSERT_EQ(FileStatus::kOk, hidden->file->Sync());
+    files_->SetReadFaultForTesting([&](const base::FilePath& path) { hidden->content.insert(path); return 0; });
+    std::vector<uint8_t> bytes(5);
+    size_t read = 0;
+    ASSERT_EQ(FileStatus::kOk, hidden->file->Read(0, bytes, &read));
+    files_->SetReadFaultForTesting({});
+    ASSERT_FALSE(hidden->content.empty());
+    ASSERT_EQ(FileStatus::kOk, hidden->file->AppendBuffered(base::as_byte_span(std::string_view(" and more"))));
+  }
+  void Break(const HiddenDamage& hidden) {
+    files_->SetReadFaultForTesting([content = hidden.content](const base::FilePath& path) {
+      return content.contains(path) ? EIO : 0;
+    });
+  }
+  // The part that writes, for changes that have to be in one save, as they are when an
+  // earlier one is still running. The one before it hands over each change at once.
+  scoped_refptr<internal::SitePrefStore> OpenWriter() {
+    CloseNative();
+    auto writer = base::MakeRefCounted<internal::SitePrefStore>(files_, base::BindRepeating([](FileStatus) {}));
+    EXPECT_EQ(PersistentPrefStore::PREF_READ_ERROR_NONE, writer->ReadPrefs());
+    return writer;
+  }
+  static base::Value List() {
+    return base::Value(base::DictValue().Set("alpha.test", base::ListValue().Append("beta.test")));
+  }
+  static base::Value Pair() {
+    return base::Value(base::DictValue().Set("https://beta.test:443,https://one.alpha.test:443",
+                                             base::DictValue().Set("setting", 1)));
+  }
+  // Replaces the settings of a site by something that the file layer finds nothing
+  // wrong with.
+  void WriteRaw(const GURL& site, base::DictValue values) {
+    auto raw = base::MakeRefCounted<RecordPrefStore>(files_,
+        files_->Capability(Record(site).id, StorePurpose::kSiteSettings), StorePurpose::kSiteSettings,
+        "preferences", base::BindRepeating([](FileStatus) {}));
+    ASSERT_EQ(PersistentPrefStore::PREF_READ_ERROR_NONE, raw->ReadPrefs());
+    raw->SetValue("values", base::Value(std::move(values)), 0);
+    ASSERT_EQ(FileStatus::kOk, raw->Flush());
+  }
+  // A rule for `b_` below `a_`, kept in the record of `b_`. That it is one to keep says
+  // only the list in the record of `a_`.
+  void AddPair() {
+    store_->SetValue(kPair, Pair(), 0);
+    ASSERT_EQ(FileStatus::kOk, store_->Flush());
+    ASSERT_TRUE(Shard(b_).FindDict(kPair));
+  }
+};
+
+TEST_F(SitePrefStoreDamageTest, TheOthersAreReadAndSavedBesideASiteDamagedFromTheStart) {
+  Populate();
+  const auto directory = DirectoryOf(a_);
+  Lock();
+  const auto whole = Content(directory);
+  Damage(directory);
+  const auto broken = Content(directory);
+  Unlock();
+  EXPECT_TRUE(Record(a_).damaged);
+  EXPECT_EQ(CONTENT_SETTING_BLOCK, Permission(b_));
+  EXPECT_EQ("dark", prefs_->GetString("appearance.theme"));
+  EXPECT_FALSE(store_->RecordWorkingStateAdmitted("alpha.test"));
+  EXPECT_TRUE(store_->RecordWorkingStateAdmitted("beta.test"));
+  Permission(b_, CONTENT_SETTING_ALLOW);
+  prefs_->SetString("appearance.theme", "light");
+  EXPECT_EQ(FileStatus::kOk, store_->Flush());
+  EXPECT_EQ(FileStatus::kOk, store_->last_status());
+  // A value for the damaged site refuses nobody, and is not saved.
+  Permission(a_, CONTENT_SETTING_BLOCK);
+  Zoom("beta.test", 3.5);
+  EXPECT_EQ(FileStatus::kOk, store_->Flush());
+  EXPECT_EQ(FileStatus::kIntegrity, store_->SetFirstPartyEmbeds(a_, {c_}));
+  EXPECT_EQ(FileStatus::kOk, store_->last_status());
+  EXPECT_TRUE(errors_.empty());
+  EXPECT_EQ(broken, Content(directory));
+  Lock();
+  PutBack(whole);
+  Unlock();
+  EXPECT_EQ(CONTENT_SETTING_ALLOW, Permission(a_));
+  EXPECT_TRUE(store_->IsConsideredFirstParty(a_, b_));
+  EXPECT_EQ(CONTENT_SETTING_ALLOW, Permission(b_));
+  EXPECT_EQ(3.5, prefs_->GetDict(kZoom).FindDict("x")->FindDict("beta.test")->FindDouble("zoom_level"));
+  EXPECT_EQ("light", prefs_->GetString("appearance.theme"));
+}
+
+// Whatever finds the damage first: a save that has to write the site itself, one that
+// does not, or somebody else.
+TEST_F(SitePrefStoreDamageTest, TheOthersAreSavedWhenASiteIsDamagedMeanwhile) {
+  Populate();
+  const auto directory = DirectoryOf(a_);
+  const auto whole = Content(directory);
+  Damage(directory);
+  Permission(a_, CONTENT_SETTING_BLOCK);
+  Permission(b_, CONTENT_SETTING_ALLOW);
+  EXPECT_EQ(FileStatus::kOk, store_->Flush());
+  EXPECT_TRUE(Record(a_).damaged);
+  EXPECT_EQ(FileStatus::kOk, files_->failure());
+  // What was read before stays in effect until the end of the session.
+  EXPECT_EQ(CONTENT_SETTING_BLOCK, Permission(a_));
+  prefs_->SetString("appearance.theme", "light");
+  EXPECT_EQ(FileStatus::kOk, store_->Flush());
+  EXPECT_TRUE(errors_.empty());
+  Lock();
+  PutBack(whole);
+  Unlock();
+  EXPECT_EQ(CONTENT_SETTING_ALLOW, Permission(a_));
+  EXPECT_EQ(CONTENT_SETTING_ALLOW, Permission(b_));
+  EXPECT_EQ("light", prefs_->GetString("appearance.theme"));
+}
+
+TEST_F(SitePrefStoreDamageTest, ARuleForTwoSitesOutlivesTheDamageOfTheOther) {
+  Populate();
+  AddPair();
+  const auto directory = DirectoryOf(a_);
+  Lock();
+  const auto whole = Content(directory);
+  Damage(directory);
+  Unlock();
+  EXPECT_TRUE(Record(a_).damaged);
+  // The healthy site is not taken for a damaged one, and saving it keeps the rule.
+  EXPECT_FALSE(Record(b_).damaged);
+  Zoom("beta.test", 3.5);
+  ASSERT_EQ(FileStatus::kOk, store_->Flush());
+  EXPECT_TRUE(Shard(b_).FindDict(kPair));
+  Lock();
+  PutBack(whole);
+  Unlock();
+  EXPECT_FALSE(Record(b_).damaged);
+  EXPECT_TRUE(Shard(b_).FindDict(kPair));
+  EXPECT_TRUE(store_->IsConsideredFirstParty(a_, b_));
+}
+
+// The list of a site that is damaged by then is not saved, so neither is a rule of another
+// one that rests on it. Otherwise the healthy site would be the one that does not fit,
+// once the files of the damaged one are whole again.
+TEST_F(SitePrefStoreDamageTest, ARuleIsNotKeptForAListThatWasNeverSaved) {
+  // The save finds the damage where it writes the list, or in another change of the site.
+  for (const bool in_list : {true, false}) {
+    SCOPED_TRACE(in_list);
+    Populate();
+    ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {}));
+    ASSERT_FALSE(store_->IsConsideredFirstParty(a_, b_));
+    const auto directory = DirectoryOf(a_);
+    HiddenDamage hidden;
+    if (!in_list) Hide(a_, &hidden);
+    const auto whole = Content(directory);
+    auto writer = OpenWriter();
+    writer->SetValue(SitePrefStore::kEmbedList, List(), 0);
+    writer->SetValue(kPair, Pair(), 0);
+    ASSERT_TRUE(writer->IsConsideredFirstParty(a_, b_));
+    if (in_list) Damage(directory);
+    else Break(hidden);
+    EXPECT_EQ(FileStatus::kOk, writer->Flush());
+    files_->SetReadFaultForTesting({});
+    writer = nullptr;
+    EXPECT_TRUE(Record(a_).damaged);
+    EXPECT_FALSE(Record(b_).damaged);
+    EXPECT_FALSE(Shard(b_).FindDict(kPair));
+    hidden.file.reset();
+    Lock();
+    PutBack(whole);
+    Unlock();
+    EXPECT_FALSE(Record(a_).damaged);
+    EXPECT_FALSE(Record(b_).damaged);
+    EXPECT_FALSE(store_->IsConsideredFirstParty(a_, b_));
+    EXPECT_TRUE(errors_.empty());
+  }
+}
+
+// What the outer site has stored counts, also when it was damaged only after that.
+TEST_F(SitePrefStoreDamageTest, ARuleIsKeptForAListThatWasSavedBeforeTheDamage) {
+  Populate();
+  const auto directory = DirectoryOf(a_);
+  const auto whole = Content(directory);
+  Damage(directory);
+  files_->ReportDamage(Record(a_).id);
+  store_->SetValue(kPair, Pair(), 0);
+  EXPECT_EQ(FileStatus::kOk, store_->Flush());
+  EXPECT_TRUE(Shard(b_).FindDict(kPair));
+  Lock();
+  PutBack(whole);
+  Unlock();
+  EXPECT_FALSE(Record(b_).damaged);
+  EXPECT_TRUE(Shard(b_).FindDict(kPair));
+  EXPECT_TRUE(store_->IsConsideredFirstParty(a_, b_));
+}
+
+// A typed call is about what is on the disk when it answers, so what it leaves to put right
+// after a site was closed cannot wait for the next save.
+TEST_F(SitePrefStoreDamageTest, TheCorrectionEndsBeforeATypedCallAnswers) {
+  for (const bool deletion : {false, true}) {
+    SCOPED_TRACE(deletion);
+    Populate();
+    Zoom("gamma.test", 1.5);
+    ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {}));
+    HiddenDamage hidden;
+    Hide(a_, &hidden);
+    auto writer = OpenWriter();
+    writer->SetValue(kPair, Pair(), 0);
+    base::UnguessableToken ticket;
+    if (deletion) {
+      writer->SetValue(SitePrefStore::kEmbedList, List(), 0);
+      Break(hidden);
+      EXPECT_EQ(FileStatus::kOk, writer->RetireSite(c_, &ticket));
+      EXPECT_FALSE(ticket.is_empty());
+    } else {
+      Break(hidden);
+      EXPECT_EQ(FileStatus::kIntegrity, writer->SetFirstPartyEmbeds(a_, {b_}));
+    }
+    // Before anything else has a turn.
+    files_->SetReadFaultForTesting({});
+    EXPECT_TRUE(Record(a_).damaged);
+    EXPECT_FALSE(Shard(b_).FindDict(kPair));
+    EXPECT_EQ(FileStatus::kOk, writer->last_status());
+    if (deletion) {
+      RecordDeletion result;
+      EXPECT_EQ(FileStatus::kOk, files_->FinishRecordDeletion(ticket, &result));
+      RecordInfo record;
+      EXPECT_EQ(FileStatus::kNotFound, files_->ResolveRecord(c_, url::Origin::Create(c_), false, &record));
+    }
+    writer = nullptr;
+    hidden.file.reset();
+    ASSERT_EQ(FileStatus::kOk, files_->Lock());
+    files_.reset();
+    Unlock();
+    EXPECT_FALSE(Record(a_).damaged);
+    EXPECT_FALSE(Record(b_).damaged);
+  }
+}
+
+// The part that writes has both to tell: the ticket of the deletion, and its own end.
+TEST_F(SitePrefStoreDamageTest, ADeletionGoesOnWhenItsCorrectionFails) {
+  Populate();
+  Zoom("gamma.test", 1.5);
+  ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {}));
+  HiddenDamage hidden;
+  Hide(a_, &hidden);
+  auto writer = OpenWriter();
+  writer->SetValue(SitePrefStore::kEmbedList, List(), 0);
+  writer->SetValue(kPair, Pair(), 0);
+  int roots = 0;
+  files_->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
+    return fence == PublishFence::kRootWritten && ++roots == 2 ? FileStatus::kIo : FileStatus::kOk;
+  });
+  Break(hidden);
+  base::UnguessableToken ticket;
+  EXPECT_EQ(FileStatus::kOk, writer->RetireSite(c_, &ticket));
+  EXPECT_FALSE(ticket.is_empty());
+  EXPECT_EQ(FileStatus::kCommitUncertain, writer->last_status());
+  hidden.file.reset();
+}
+
+// The key is gone by then. The profile closes for the error, and says so itself.
+TEST_F(SitePrefStoreDamageTest, AnErrorOfTheCorrectionIsNoFailedDeletion) {
+  Populate();
+  Zoom("gamma.test", 1.5);
+  ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {}));
+  store_->SetValue(kPair, Pair(), 0);
+  ASSERT_EQ(FileStatus::kOk, store_->Flush());
+  ASSERT_FALSE(Shard(b_).FindDict(kPair));
+  HiddenDamage hidden;
+  Hide(a_, &hidden);
+  // Without a report, so that the deletion is the first to save it.
+  base::Value* list = nullptr;
+  ASSERT_TRUE(store_->GetMutableValue(SitePrefStore::kEmbedList, &list));
+  *list = List();
+  std::atomic<int> roots = 0;
+  files_->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
+    return fence == PublishFence::kRootWritten && ++roots == 2 ? FileStatus::kIo : FileStatus::kOk;
+  });
+  Break(hidden);
+  RecordDeletion deletion;
+  EXPECT_EQ(FileStatus::kOk, store_->DeleteSite(c_, {}, &deletion));
+  EXPECT_EQ(2, roots);
+  EXPECT_EQ(std::vector<FileStatus>{FileStatus::kCommitUncertain}, errors_);
+  EXPECT_EQ(FileStatus::kCommitUncertain, store_->last_status());
+  hidden.file.reset();
+  CloseNative();
+  files_->SetFaultForTesting({});
+  EXPECT_NE(FileStatus::kOk, files_->Lock());
+  files_.reset();
+  Unlock();
+  RecordInfo record;
+  EXPECT_EQ(FileStatus::kNotFound, files_->ResolveRecord(c_, url::Origin::Create(c_), false, &record));
+}
+
+// OK means that the list is on the disk. It cannot get there when the save finds the site
+// damaged, in its settings or in another change of it.
+TEST_F(SitePrefStoreDamageTest, ASetterAnswersForASiteThatIsClosedMeanwhile) {
+  using Setter = base::RepeatingCallback<FileStatus()>;
+  const Setter setters[] = {
+      base::BindLambdaForTesting([&] { return store_->SetFirstPartyEmbeds(a_, {b_}); }),
+      base::BindLambdaForTesting([&] { return store_->SetFirstPartyEmbeds(a_, {}); }),
+      base::BindLambdaForTesting([&] { return store_->SetConsideredFirstParty(a_, GURL("https://delta.test/"), true); }),
+      base::BindLambdaForTesting([&] { return store_->SetConsideredFirstParty(a_, b_, false); })};
+  for (size_t i = 0; i < std::size(setters); ++i) for (const bool in_list : {true, false}) {
+    SCOPED_TRACE(testing::Message() << i << in_list);
+    Populate();
+    const auto directory = DirectoryOf(a_);
+    HiddenDamage hidden;
+    if (!in_list) Hide(a_, &hidden);
+    const auto whole = Content(directory);
+    const base::Value* list = nullptr;
+    ASSERT_TRUE(store_->GetValue(SitePrefStore::kEmbedList, &list));
+    const auto before = list->Clone();
+    if (in_list) Damage(directory);
+    else Break(hidden);
+    EXPECT_EQ(FileStatus::kIntegrity, setters[i].Run());
+    files_->SetReadFaultForTesting({});
+    EXPECT_TRUE(Record(a_).damaged);
+    EXPECT_EQ(FileStatus::kOk, store_->last_status());
+    ASSERT_TRUE(store_->GetValue(SitePrefStore::kEmbedList, &list));
+    EXPECT_EQ(before, *list);
+    // The others go on.
+    EXPECT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(b_, {c_}));
+    hidden.file.reset();
+    Lock();
+    PutBack(whole);
+    Unlock();
+    EXPECT_TRUE(store_->IsConsideredFirstParty(a_, b_));
+    EXPECT_TRUE(store_->IsConsideredFirstParty(a_, c_));
+    EXPECT_TRUE(store_->IsConsideredFirstParty(b_, c_));
+    EXPECT_TRUE(errors_.empty());
+  }
+}
+
+// The same for a list that is as it was, so that only something else is saved.
+TEST_F(SitePrefStoreDamageTest, AnUnchangedListIsNoAnswerForAClosedSite) {
+  for (const bool one : {true, false}) {
+    SCOPED_TRACE(one);
+    Populate();
+    const auto directory = DirectoryOf(a_);
+    const auto whole = Content(directory);
+    auto writer = OpenWriter();
+    const base::Value* zooms = nullptr;
+    ASSERT_TRUE(writer->GetValue(kZoom, &zooms));
+    auto changed = zooms->Clone();
+    changed.GetDict().FindDict("x")->FindDict("one.alpha.test")->Set("zoom_level", 4.5);
+    writer->SetValue(kZoom, std::move(changed), 0);
+    Damage(directory);
+    EXPECT_EQ(FileStatus::kIntegrity, one ? writer->SetConsideredFirstParty(a_, b_, true)
+                                          : writer->SetFirstPartyEmbeds(a_, {b_, c_}));
+    EXPECT_TRUE(Record(a_).damaged);
+    EXPECT_EQ(FileStatus::kOk, writer->last_status());
+    writer = nullptr;
+    ASSERT_EQ(FileStatus::kOk, files_->Lock());
+    files_.reset();
+    PutBack(whole);
+    Unlock();
+    EXPECT_FALSE(Record(a_).damaged);
+  }
+}
+
+TEST_F(SitePrefStoreDamageTest, NonsenseInOneShardIsTheDamageOfItsSite) {
+  Populate();
+  const auto good = Shard(a_);
+  for (int kind = 0; kind < 3; ++kind) {
+    base::DictValue values;
+    if (kind == 0) values.Set(kPermission, "not a dictionary");
+    // Settings of another site, and one of the whole profile.
+    if (kind == 1) values = Shard(b_);
+    if (kind == 2) values.Set("appearance.theme", "stolen");
+    CloseNative();
+    WriteRaw(a_, std::move(values));
+    ASSERT_EQ(FileStatus::kOk, files_->Lock());
+    files_.reset();
+    Unlock();
+    EXPECT_TRUE(Record(a_).damaged) << kind;
+    EXPECT_FALSE(Record(b_).damaged) << kind;
+    EXPECT_EQ(CONTENT_SETTING_BLOCK, Permission(b_));
+    EXPECT_EQ("dark", prefs_->GetString("appearance.theme"));
+    EXPECT_TRUE(errors_.empty());
+    CloseNative();
+    ASSERT_EQ(FileStatus::kOk, files_->Lock());
+    files_.reset();
+    ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(path_, SettingsKey(), &files_));
+    WriteRaw(a_, good.Clone());
+    Open();
+    EXPECT_FALSE(Record(a_).damaged);
+  }
+}
+
+TEST_F(SitePrefStoreDamageTest, SitesAreDeletedBesideAndWithDamage) {
+  Populate();
+  ASSERT_EQ(FileStatus::kOk, store_->SetConsideredFirstParty(b_, a_, true));
+  ASSERT_EQ(FileStatus::kOk, store_->SetConsideredFirstParty(b_, c_, true));
+  Zoom("gamma.test", 1.5);
+  ASSERT_EQ(FileStatus::kOk, store_->Flush());
+  const auto directory = DirectoryOf(a_);
+  Lock();
+  Damage(directory);
+  Unlock();
+  RecordDeletion deletion;
+  ASSERT_EQ(FileStatus::kOk, store_->DeleteSite(c_, {}, &deletion));
+  EXPECT_FALSE(store_->IsConsideredFirstParty(b_, c_));
+  EXPECT_TRUE(base::PathExists(directory));
+  ASSERT_EQ(FileStatus::kOk, store_->DeleteSite(a_, {}, &deletion));
+  EXPECT_FALSE(base::PathExists(directory));
+  EXPECT_EQ(std::string::npos, Text(Shard(b_)).find("alpha.test"));
+  EXPECT_TRUE(errors_.empty());
+  // It starts again, and its settings are saved.
+  Permission(a_, CONTENT_SETTING_ALLOW);
+  ASSERT_EQ(FileStatus::kOk, store_->Flush());
+  EXPECT_TRUE(store_->RecordWorkingStateAdmitted("alpha.test"));
+  Reopen();
+  EXPECT_FALSE(Record(a_).damaged);
+  EXPECT_EQ(CONTENT_SETTING_ALLOW, Permission(a_));
+  EXPECT_EQ(CONTENT_SETTING_BLOCK, Permission(b_));
 }
 
 }  // namespace

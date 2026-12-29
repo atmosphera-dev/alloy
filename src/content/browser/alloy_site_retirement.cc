@@ -277,10 +277,12 @@ class PartitionWatch final : public DedicatedWorkerService::Observer,
 
 class Retirement final : public base::RefCounted<Retirement> {
  public:
+  enum class Permissions { kRevoke, kKeep };
   Retirement(base::RepeatingCallback<bool(const url::Origin&)> owns,
              base::RepeatingCallback<void(WebContents*)> close,
-             base::OnceCallback<void(bool, base::OnceClosure)> done)
-      : owns_(std::move(owns)), close_(std::move(close)), done_(std::move(done)) {}
+             base::OnceCallback<void(bool, base::OnceClosure)> done, Permissions permissions)
+      : owns_(std::move(owns)), close_(std::move(close)), done_(std::move(done)),
+        permissions_(permissions) {}
   bool Owns(const url::Origin& origin) const { return !origin.opaque() && owns_.Run(origin); }
   void Prepare(BrowserContext* context) {
     for (const auto& entry : WebContentsImpl::GetAllWebContents()) {
@@ -294,6 +296,7 @@ class Retirement final : public base::RefCounted<Retirement> {
         }
       });
     }
+    if (permissions_ == Permissions::kKeep) return;
     auto* permissions = context->GetPermissionControllerDelegate();
     if (permissions) revoke_ = permissions->PrepareSitePermissions(owns_);
     success_ = !!revoke_;
@@ -328,7 +331,7 @@ class Retirement final : public base::RefCounted<Retirement> {
     // admission and stages revocation before delivering any notification.
     auto* permissions = context->GetPermissionControllerDelegate();
     if (revoke_) std::move(revoke_).Run();
-    if (permissions && success_) {
+    if (permissions_ == Permissions::kRevoke && permissions && success_) {
       ++pending_;
       permissions->DrainSitePermissions(base::BindOnce(
           [](scoped_refptr<Retirement> self, bool ok) {
@@ -411,6 +414,7 @@ class Retirement final : public base::RefCounted<Retirement> {
   const base::RepeatingCallback<bool(const url::Origin&)> owns_;
   const base::RepeatingCallback<void(WebContents*)> close_;
   base::OnceCallback<void(bool, base::OnceClosure)> done_;
+  const Permissions permissions_;
   base::OnceClosure publication_;
   base::OnceClosure revoke_;
   scoped_refptr<Retirement> alive_;
@@ -506,7 +510,8 @@ base::OnceClosure PrepareAlloySiteRetirement(BrowserContext* context,
     base::RepeatingCallback<void(WebContents*)> close_page,
     base::OnceCallback<void(bool, base::OnceClosure)> done) {
   CHECK(context); CHECK(owns); CHECK(close_page); CHECK(done);
-  auto retirement = base::MakeRefCounted<Retirement>(std::move(owns), std::move(close_page), std::move(done));
+  auto retirement = base::MakeRefCounted<Retirement>(std::move(owns), std::move(close_page), std::move(done),
+                                                     Retirement::Permissions::kRevoke);
   retirement->Prepare(context);
   return base::BindOnce(&Retirement::Start, std::move(retirement), context->GetWeakPtr());
 }
@@ -516,5 +521,16 @@ void RetireAlloySiteState(BrowserContext* context,
     base::OnceCallback<void(bool, base::OnceClosure)> done) {
   CHECK(context); CHECK(owns); CHECK(close_page); CHECK(done);
   PrepareAlloySiteRetirement(context, std::move(owns), std::move(close_page), std::move(done)).Run();
+}
+void EndAlloySiteDocuments(BrowserContext* context,
+    base::RepeatingCallback<bool(const url::Origin&)> owns,
+    base::RepeatingCallback<void(WebContents*)> close_page, base::OnceClosure done) {
+  CHECK(context); CHECK(owns); CHECK(close_page); CHECK(done);
+  auto ending = base::MakeRefCounted<Retirement>(std::move(owns), std::move(close_page),
+      base::BindOnce([](base::OnceClosure done, bool, base::OnceClosure) {
+        std::move(done).Run();
+      }, std::move(done)), Retirement::Permissions::kKeep);
+  ending->Prepare(context);
+  ending->Start(context->GetWeakPtr());
 }
 }  // namespace content

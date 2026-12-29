@@ -279,6 +279,59 @@ TEST_F(SitePrefStoreAsyncTest, RecordSizeFollowsQueuedWritesAndCreatesNothing) {
   EXPECT_EQ(FileStatus::kOk, store_->last_status());
 }
 
+TEST_F(SitePrefStoreAsyncTest, QuestionsAboutADamagedSiteAreAnsweredForThatSiteOnly) {
+  std::vector<FileStatus> errors;
+  store_ = base::MakeRefCounted<SitePrefStore>(files_, base::BindLambdaForTesting(
+      [&](FileStatus status) { errors.push_back(status); }));
+  Initialize();
+  for (const auto& site : {a_, b_})
+    ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(site, {c_}));
+  RecordInfo record;
+  ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), false, &record));
+  files_->ReportDamage(record.id);
+  std::vector<FileStatus> sizes;
+  for (const auto& site : {a_, b_})
+    store_->GetRecordSizeAsync(site, {}, base::BindLambdaForTesting(
+        [&](FileStatus status, std::string, uint64_t) { sizes.push_back(status); }));
+  store_->RecordVisitAsync(a_, 1);
+  store_->RecordVisitAsync(b_, 1);
+  tasks_.RunUntilIdle();
+  EXPECT_EQ((std::vector<FileStatus>{FileStatus::kIntegrity, FileStatus::kOk}), sizes);
+  EXPECT_FALSE(store_->BindManagedOrigin(url::Origin::Create(a_)));
+  EXPECT_TRUE(store_->BindManagedOrigin(url::Origin::Create(b_)));
+  SharedPreferenceRemainsWritable("dark");
+  EXPECT_TRUE(errors.empty());
+}
+
+TEST_F(SitePrefStoreAsyncTest, ADamagedManagedDatabaseIsTheDamageOfItsSite) {
+  std::vector<FileStatus> errors;
+  store_ = base::MakeRefCounted<SitePrefStore>(files_, base::BindLambdaForTesting(
+      [&](FileStatus status) { errors.push_back(status); }));
+  Initialize();
+  const auto origin = url::Origin::Create(a_);
+  ManagedValue(origin, "policy", true);
+  auto binding = store_->BindManagedOrigin(origin); ASSERT_TRUE(binding);
+  tasks_.RunUntilIdle();
+  // It holds something else than a database.
+  binding->error.Run(value_store::ValueStore::Status(value_store::ValueStore::CORRUPTION, "nonsense"));
+  tasks_.RunUntilIdle();
+  RecordInfo record;
+  ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, origin, false, &record));
+  EXPECT_TRUE(record.damaged);
+  EXPECT_FALSE(binding->admitted.Run());
+  // What still fails because of that is no new fault.
+  binding->error.Run(value_store::ValueStore::Status(value_store::ValueStore::OTHER_ERROR, "closed"));
+  tasks_.RunUntilIdle();
+  EXPECT_TRUE(errors.empty());
+  ManagedValue(url::Origin::Create(b_), "other", true);
+  auto other = store_->BindManagedOrigin(url::Origin::Create(b_)); ASSERT_TRUE(other);
+  tasks_.RunUntilIdle();
+  // An I/O error of a healthy site is one of the disk.
+  other->error.Run(value_store::ValueStore::Status(value_store::ValueStore::OTHER_ERROR, "disk"));
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(std::vector<FileStatus>{FileStatus::kIo}, errors);
+}
+
 TEST_F(SitePrefStoreAsyncTest, RecordSizeIsCancelledWhenADeletionCameAfterTheFirstPart) {
   Initialize(); ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {b_}));
   const auto since = store_->admission();
@@ -772,6 +825,52 @@ TEST_F(SitePrefStoreAsyncTest, AsyncNativeBarrierWaitsAfterDurableKeyRetirement)
   std::move(resume).Run(FileStatus::kOk);
   tasks_.RunUntilIdle(); EXPECT_TRUE(deleted); EXPECT_TRUE(fresh);
   ColdRead(c_, b_, true); EXPECT_FALSE(store_->IsConsideredFirstParty(a_, b_));
+}
+
+// Whoever refused a deleted site admits it when its next record can be opened, and the
+// deletion is answered after that.
+TEST_F(SitePrefStoreAsyncTest, ADeletedSiteIsAdmittedBetweenTheEndOfItsRecordAndTheAnswer) {
+  for (const bool all : {false, true}) {
+    SCOPED_TRACE(all);
+    if (!store_->IsInitializationComplete()) Initialize();
+    ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {b_}));
+    ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(c_, {b_}));
+    std::vector<std::string> order;
+    base::OnceClosure admitted;
+    store_->SetAdmitDeletedSites(base::BindLambdaForTesting(
+        [&](std::vector<std::string> domains, base::OnceClosure done) {
+          std::ranges::sort(domains);
+          for (const auto& domain : domains) order.push_back("admit " + domain);
+          RecordInfo fresh;
+          EXPECT_EQ(FileStatus::kNotFound, files_->ResolveRecord(a_, url::Origin::Create(a_), false, &fresh));
+          if (!all) EXPECT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), true, &fresh));
+          admitted = std::move(done);
+        }));
+    const auto answer = base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) {
+      EXPECT_EQ(FileStatus::kOk, status); order.push_back("answer");
+    });
+    if (all) store_->DeleteAllSitesWithTeardownAsync({}, answer);
+    else store_->DeleteSiteWithTeardownAsync(a_, {}, answer);
+    tasks_.RunUntilIdle();
+    std::vector<std::string> expected{"admit alpha.test"};
+    if (all) expected.push_back("admit gamma.test");
+    EXPECT_EQ(expected, order);
+    ASSERT_TRUE(admitted);
+    std::move(admitted).Run(); tasks_.RunUntilIdle();
+    expected.push_back("answer");
+    EXPECT_EQ(expected, order);
+  }
+}
+
+TEST_F(SitePrefStoreAsyncTest, ASiteWhoseDeletionDoesNotEndIsNotAdmitted) {
+  Initialize(); ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {b_}));
+  store_->SetAdmitDeletedSites(base::BindLambdaForTesting(
+      [&](std::vector<std::string>, base::OnceClosure done) { ADD_FAILURE(); std::move(done).Run(); }));
+  std::optional<FileStatus> answer;
+  store_->DeleteSiteWithTeardownAsync(a_, base::BindLambdaForTesting(
+      [&](SitePrefStore::Completion next) { std::move(next).Run(FileStatus::kCancelled); }),
+      base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) { answer = status; }));
+  tasks_.RunUntilIdle(); EXPECT_EQ(FileStatus::kCancelled, answer);
 }
 
 // The key of a deleted site ends on the file sequence, and this one hears of it later.

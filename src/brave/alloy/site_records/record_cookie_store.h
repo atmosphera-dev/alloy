@@ -54,6 +54,13 @@ class RecordCookieStore final : public base::RefCountedThreadSafe<RecordCookieSt
   // invalid when the profile is closing.
   mojo::PendingRemote<network::mojom::AlloyCookieStore> Bind();
 
+  // A jar that hears nothing of a site takes it for one without cookies, and all other
+  // sites wait for its first load. So the cookies of a damaged site are held back, and
+  // only once every request to it is refused is the jar told that it has none.
+  void LeaveOut(const std::string& domain);
+  // The record of this site is gone. A new one is a site like any other.
+  void Readmit(const std::string& domain);
+
  private:
   friend class base::RefCountedThreadSafe<RecordCookieStore>;
   class Jar;

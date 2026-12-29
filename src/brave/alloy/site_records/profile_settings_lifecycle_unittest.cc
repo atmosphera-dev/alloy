@@ -23,6 +23,7 @@
 #include "components/prefs/in_memory_pref_store.h"
 #include "components/sync_preferences/dual_layer_user_pref_store.h"
 #include "brave/alloy/site_records/native_pref_view.h"
+#include "brave/alloy/site_records/record_cookie_store.h"
 #include "brave/alloy/site_records/record_stores.h"
 #include "brave/alloy/site_records/site_profile_configuration.h"
 #include "brave/alloy/site_records/profile_filter_preferences.h"
@@ -52,6 +53,9 @@
 #include "components/keyed_service/core/service_creation_gate.h"
 #include "components/keyed_service/core/simple_dependency_manager.h"
 #include "components/keyed_service/core/simple_keyed_service_factory.h"
+#include "mojo/public/cpp/bindings/remote.h"
+#include "net/cookies/canonical_cookie.h"
+#include "services/network/public/mojom/alloy_cookie_store.mojom.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "url/gurl.h"
 #include "url/origin.h"
@@ -986,6 +990,161 @@ TEST_F(ProfileSettingsLifecycleTest, DamageThatItsFinderReportsToNobodyEndsThePr
   EXPECT_FALSE(retired);
   tasks_.RunUntilIdle();
   EXPECT_TRUE(retired); EXPECT_NE(ALLOY_PROFILE_UNLOCKED, profile_->GetState());
+}
+
+// Damage of one site costs that site. It is refused until its record is deleted, the
+// others go on, and a lock has nothing to complain about.
+TEST_F(ProfileSettingsLifecycleTest, DamageOfASiteRefusesItUntilItIsDeleted) {
+  std::unique_ptr<NativeProfileConfiguration> input;
+  PrepareFilterInput(profile_, tasks_, &input); ASSERT_TRUE(input); ASSERT_TRUE(input->BeginConstruction());
+  auto native = std::make_unique<TestingProfile>(); input->Attach(*native);
+  bool retired = false;
+  input->SetTeardownHandler(base::BindLambdaForTesting([&] { native.reset(); input.reset(); retired = true; }));
+  input->ConstructionFinished();
+  const GURL damaged("https://www.damaged.test/"), whole("https://whole.test/");
+  const auto open = [&](const GURL& site) {
+    base::test::TestFuture<FileStatus, scoped_refptr<RecordShard>> opened;
+    GetRecordStores(*input)->Open(site, url::Origin::Create(site), StorePurpose::kCookies,
+        RecordStores::Admission::kCreate, base::DoNothing(), opened.GetCallback());
+    tasks_.RunUntilIdle(); EXPECT_TRUE(opened.IsReady());
+    return opened.Take();
+  };
+  auto [status, shard] = open(damaged); ASSERT_EQ(FileStatus::kOk, status);
+  auto [other_status, other] = open(whole); ASSERT_EQ(FileStatus::kOk, other_status);
+  EXPECT_TRUE(input->refused_sites().empty());
+  shard->ReportError(FileStatus::kIntegrity);
+  EXPECT_FALSE(shard->capability().active());
+  shard.reset();
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(std::vector<std::string>{"damaged.test"}, input->refused_sites());
+  EXPECT_TRUE(input->RefusesSite(url::Origin::Create(damaged)));
+  EXPECT_FALSE(input->RefusesSite(url::Origin::Create(whole)));
+  EXPECT_FALSE(retired); EXPECT_TRUE(input->admitted()); EXPECT_TRUE(input->navigation_open());
+  EXPECT_EQ(ALLOY_PROFILE_UNLOCKED, profile_->GetState());
+  EXPECT_TRUE(other->capability().active());
+  EXPECT_EQ(FileStatus::kIntegrity, std::get<0>(open(damaged)));
+  // Another deletion does not admit it.
+  bool deleted = false;
+  ASSERT_TRUE(profile_->DeleteSiteRecord("https://unrelated.test/", new DeletionReply(
+      [&](alloy_site_settings_result_t) { deleted = true; })));
+  tasks_.RunUntilIdle(); EXPECT_TRUE(deleted);
+  EXPECT_EQ(std::vector<std::string>{"damaged.test"}, input->refused_sites());
+  deleted = false;
+  ASSERT_TRUE(profile_->DeleteSiteRecord(damaged.spec(), new DeletionReply(
+      [&](alloy_site_settings_result_t result) {
+        EXPECT_EQ(ALLOY_SETTINGS_OK, result);
+        // Whoever hears that it is gone can open it at once.
+        EXPECT_TRUE(input->refused_sites().empty());
+        deleted = true;
+      })));
+  tasks_.RunUntilIdle(); EXPECT_TRUE(deleted);
+  EXPECT_EQ(FileStatus::kOk, std::get<0>(open(damaged)));
+  EXPECT_TRUE(other->capability().active());
+  other.reset();
+  bool locked = false;
+  ASSERT_TRUE(profile_->LockAsync(new LockReply([&](alloy_site_settings_result_t result) {
+    EXPECT_EQ(ALLOY_SETTINGS_OK, result); locked = true;
+  })));
+  ASSERT_TRUE(base::test::RunUntil([&] { return locked; }));
+  EXPECT_TRUE(retired);
+}
+
+// From the moment on which a request to the deleted site is admitted, what it stores is kept.
+TEST_F(ProfileSettingsLifecycleTest, ACookieOfADeletedSiteIsKeptOnceTheSiteIsAdmitted) {
+  std::unique_ptr<NativeProfileConfiguration> input;
+  PrepareFilterInput(profile_, tasks_, &input); ASSERT_TRUE(input); ASSERT_TRUE(input->BeginConstruction());
+  auto native = std::make_unique<TestingProfile>(); input->Attach(*native);
+  input->SetTeardownHandler(base::BindLambdaForTesting([&] { native.reset(); input.reset(); }));
+  input->ConstructionFinished();
+  const GURL site("https://www.damaged.test/");
+  mojo::Remote<network::mojom::AlloyCookieStore> pipe(GetRecordCookieStore(*input)->Bind());
+  base::test::TestFuture<FileStatus, scoped_refptr<RecordShard>> opened;
+  GetRecordStores(*input)->Open(site, url::Origin::Create(site), StorePurpose::kDomStorage,
+      RecordStores::Admission::kCreate, base::DoNothing(), opened.GetCallback());
+  tasks_.RunUntilIdle(); ASSERT_TRUE(opened.IsReady());
+  auto [status, shard] = opened.Take(); ASSERT_EQ(FileStatus::kOk, status);
+  auto& files = shard->files();
+  shard->ReportError(FileStatus::kIntegrity);
+  shard.reset(); tasks_.RunUntilIdle();
+  ASSERT_EQ(std::vector<std::string>{"damaged.test"}, input->refused_sites());
+  bool deleted = false;
+  std::optional<FileStatus> record_when_admitted;
+  // Between any two tasks of browser UI, and when the deletion is answered.
+  base::RepeatingClosure look = base::BindLambdaForTesting([&] {
+    if (!record_when_admitted && input->refused_sites().empty()) {
+      // kBusy as long as the old record stands in the way of a new one.
+      RecordInfo record;
+      record_when_admitted = files.ResolveRecord(site, url::Origin::Create(site), false, &record);
+      const auto now = base::Time::Now();
+      pipe->Add(*net::CanonicalCookie::CreateSanitizedCookie(site, "login", "new", "", "/", now,
+          now + base::Days(30), now, /*secure=*/true, /*http_only=*/true, net::CookieSameSite::NO_RESTRICTION,
+          net::COOKIE_PRIORITY_HIGH, std::nullopt, /*status=*/nullptr));
+    }
+    if (!deleted) base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE, look);
+  });
+  ASSERT_TRUE(profile_->DeleteSiteRecord(site.spec(), new DeletionReply([&](alloy_site_settings_result_t result) {
+    EXPECT_EQ(ALLOY_SETTINGS_OK, result);
+    deleted = true;
+    look.Run();
+  })));
+  look.Run();
+  ASSERT_TRUE(base::test::RunUntil([&] { return deleted; }));
+  EXPECT_EQ(FileStatus::kNotFound, record_when_admitted);
+  base::test::TestFuture<void> flushed;
+  pipe->Flush(flushed.GetCallback()); ASSERT_TRUE(flushed.Wait());
+  // The next network process loads what is stored.
+  pipe.reset(); pipe.Bind(GetRecordCookieStore(*input)->Bind());
+  base::test::TestFuture<const std::vector<net::CanonicalCookie>&> loaded;
+  pipe->LoadForKey("damaged.test", loaded.GetCallback());
+  ASSERT_EQ(1u, loaded.Get().size());
+  EXPECT_EQ("new", loaded.Get()[0].Value());
+  pipe.reset();
+  bool locked = false;
+  ASSERT_TRUE(profile_->LockAsync(new LockReply([&](alloy_site_settings_result_t result) {
+    EXPECT_EQ(ALLOY_SETTINGS_OK, result); locked = true;
+  })));
+  ASSERT_TRUE(base::test::RunUntil([&] { return locked; }));
+}
+
+// The same for sites without a registrable domain, each beside a neighbour whose name is
+// almost its own. Every step with the name of a site has to bear them.
+TEST_F(ProfileSettingsLifecycleTest, DamageOfAnAddressOrAPlainHostRefusesExactlyThat) {
+  std::unique_ptr<NativeProfileConfiguration> input;
+  PrepareFilterInput(profile_, tasks_, &input); ASSERT_TRUE(input); ASSERT_TRUE(input->BeginConstruction());
+  auto native = std::make_unique<TestingProfile>(); input->Attach(*native);
+  input->SetTeardownHandler(base::BindLambdaForTesting([&] { native.reset(); input.reset(); }));
+  input->ConstructionFinished();
+  std::vector<std::string> refused;
+  for (const auto& [site, neighbour] : std::initializer_list<std::pair<const char*, const char*>>{
+           {"http://127.0.0.1:81/", "http://127.0.0.11:81/"}, {"https://192.168.1.10/", "https://192.168.1.1/"},
+           {"http://[::1]/", "http://[::11]/"}, {"http://localhost:81/", "http://localhost.test/"},
+           {"http://intranet/", "http://intranet2/"}}) {
+    SCOPED_TRACE(site);
+    std::vector<scoped_refptr<RecordShard>> shards;
+    for (const char* url : {site, neighbour}) {
+      base::test::TestFuture<FileStatus, scoped_refptr<RecordShard>> opened;
+      GetRecordStores(*input)->Open(GURL(url), url::Origin::Create(GURL(url)), StorePurpose::kCookies,
+          RecordStores::Admission::kCreate, base::DoNothing(), opened.GetCallback());
+      tasks_.RunUntilIdle(); ASSERT_TRUE(opened.IsReady());
+      auto [status, shard] = opened.Take();
+      ASSERT_EQ(FileStatus::kOk, status);
+      shards.push_back(std::move(shard));
+    }
+    shards[0]->ReportError(FileStatus::kIntegrity);
+    tasks_.RunUntilIdle();
+    EXPECT_TRUE(input->RefusesSite(url::Origin::Create(GURL(site))));
+    EXPECT_FALSE(input->RefusesSite(url::Origin::Create(GURL(neighbour))));
+    EXPECT_TRUE(shards[1]->capability().active());
+    refused.push_back(RecordDomainForPrincipal(GURL(site), url::Origin::Create(GURL(site))));
+  }
+  std::ranges::sort(refused);
+  EXPECT_EQ(refused, input->refused_sites());
+  EXPECT_EQ(ALLOY_PROFILE_UNLOCKED, profile_->GetState());
+  bool locked = false;
+  ASSERT_TRUE(profile_->LockAsync(new LockReply([&](alloy_site_settings_result_t result) {
+    EXPECT_EQ(ALLOY_SETTINGS_OK, result); locked = true;
+  })));
+  ASSERT_TRUE(base::test::RunUntil([&] { return locked; }));
 }
 
 // The key of a deleted site is gone before browser UI hears of it.

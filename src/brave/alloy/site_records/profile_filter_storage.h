@@ -34,6 +34,7 @@ class ProfileFilterStorage final {
   const RecordCapability& original_generation() const { return original_; }
   bool admitted() const;
   void Invalidate();
+  // A compiled filter list that is damaged is removed and not found.
   FileStatus Read(std::string_view name, Bytes* out);
   FileStatus Write(std::string_view name, base::span<const uint8_t> bytes);
   FileStatus Remove(std::string_view name);
@@ -44,6 +45,7 @@ class ProfileFilterStorage final {
   ProfileFilterStorage(std::shared_ptr<RecordFileSystem> files,
                        RecordCapability original);
   FileStatus Prepare();
+  FileStatus ReadFile(std::string_view path, Bytes* out);
   bool Writable() const;
   static bool ValidName(std::string_view name);
   const std::shared_ptr<RecordFileSystem> files_;

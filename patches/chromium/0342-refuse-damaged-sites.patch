@@ -1,0 +1,147 @@
+--- a/chrome/browser/net/BUILD.gn
++++ b/chrome/browser/net/BUILD.gn
+@@ -43,12 +43,14 @@
+ source_set("alloy_profile_parental_policy") {
+   public = [ "alloy_profile_parental_policy.h" ]
+   sources = [ "alloy_profile_parental_policy.cc" ]
+   public_deps = [
++    "//base",
+     "//mojo/public/cpp/bindings",
+     "//services/network/public/mojom",
+   ]
+   deps = [
++    "//brave/alloy/site_records:native_profile_configuration",
+     "//content/public/browser",
+     "//net",
+     "//url",
+   ]
+--- a/chrome/browser/net/profile_network_context_service.cc
++++ b/chrome/browser/net/profile_network_context_service.cc
+@@ -708,8 +708,17 @@
+   return alloy_parental_policy_.Update(*profile_, denied_classes,
+                                         std::move(denied_hosts));
+ }
+ 
++void ProfileNetworkContextService::RefreshAlloyRefusedSites(
++    base::OnceClosure done) {
++  if (is_shutting_down_) {
++    std::move(done).Run();
++    return;
++  }
++  alloy_parental_policy_.Refresh(*profile_, std::move(done));
++}
++
+ bool ProfileNetworkContextService::ObserveAlloyTrafficSettings(
+     alloy::TrafficSettingsObserver::Callback observer) {
+   if (is_shutting_down_)
+     return false;
+@@ -1479,9 +1488,9 @@
+   network_context_params->alloy_dns_prefetch_enabled =
+       alloy_prefs->GetBoolean(alloy::kDnsPrefetchEnabled);
+   network_context_params->alloy_preconnect_enabled =
+       alloy_prefs->GetBoolean(alloy::kPreconnectEnabled);
+-  alloy_parental_policy_.Configure(*network_context_params);
++  alloy_parental_policy_.Configure(profile_, *network_context_params);
+   alloy_block_events_.Configure(*network_context_params);
+   network_context_params->accept_language = ComputeAcceptLanguage();
+   network_context_params->enable_referrers = enable_referrers_.GetValue();
+ 
+--- a/chrome/browser/net/profile_network_context_service.h
++++ b/chrome/browser/net/profile_network_context_service.h
+@@ -115,8 +115,11 @@
+ 
+   // In-memory policy for new and already loaded NetworkContexts.
+   bool SetAlloyParentalPolicy(uint32_t denied_classes,
+                              std::vector<std::string> denied_hosts);
++  // After the profile has changed the list of sites that it refuses. `done` runs
++  // once every loaded NetworkContext goes by it.
++  void RefreshAlloyRefusedSites(base::OnceClosure done);
+   bool ObserveAlloyTrafficSettings(
+       alloy::TrafficSettingsObserver::Callback observer);
+   bool ObserveAlloyBlockEvents(
+       alloy::AlloyProfileBlockEvents::Observer observer);
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -778,9 +778,10 @@
+          params_->alloy_dns_prefetch_enabled,
+          params_->alloy_preconnect_enabled});
+   }
+   if (params_ && params_->alloy_parental_policy)
+-    SetAlloyParentalPolicy(std::move(params_->alloy_parental_policy));
++    SetAlloyParentalPolicy(std::move(params_->alloy_parental_policy),
++                           base::DoNothing());
+ 
+   if (features::ShouldBindNetworkContextDirectReceiver()) {
+     receiver_.emplace<DirectReceiver>(mojo::DirectReceiverKey{}, this);
+   }
+@@ -1011,9 +1012,10 @@
+          params_->alloy_dns_prefetch_enabled,
+          params_->alloy_preconnect_enabled});
+   }
+   if (params_ && params_->alloy_parental_policy)
+-    SetAlloyParentalPolicy(std::move(params_->alloy_parental_policy));
++    SetAlloyParentalPolicy(std::move(params_->alloy_parental_policy),
++                           base::DoNothing());
+ 
+   if (features::ShouldBindNetworkContextDirectReceiver()) {
+     receiver_.emplace<DirectReceiver>(mojo::DirectReceiverKey{}, this);
+   }
+@@ -3114,11 +3116,13 @@
+   alloy_guard_->SetOptions({favicons, open_search, dns_prefetch, preconnect});
+ }
+ 
+ void NetworkContext::SetAlloyParentalPolicy(
+-    mojom::AlloyParentalPolicyPtr policy) {
++    mojom::AlloyParentalPolicyPtr policy,
++    SetAlloyParentalPolicyCallback callback) {
+   alloy_guard_->SetParentalPolicy(
+       {policy->denied_classes, std::move(policy->denied_hosts)});
++  std::move(callback).Run();
+ }
+ 
+ std::optional<base::UnguessableToken> NetworkContext::alloy_block_event_source()
+     const {
+--- a/services/network/network_context.h
++++ b/services/network/network_context.h
+@@ -556,9 +556,10 @@
+   void SetAlloyTrafficOptions(bool favicons,
+                               bool open_search,
+                               bool dns_prefetch,
+                               bool preconnect) override;
+-  void SetAlloyParentalPolicy(mojom::AlloyParentalPolicyPtr policy) override;
++  void SetAlloyParentalPolicy(mojom::AlloyParentalPolicyPtr policy,
++                              SetAlloyParentalPolicyCallback callback) override;
+   AlloyGuard& alloy_guard() { return *alloy_guard_; }
+   scoped_refptr<AlloyGuard> alloy_guard_ref() { return alloy_guard_; }
+   std::optional<base::UnguessableToken> alloy_block_event_source() const;
+   void CreateMdnsResponder(
+--- a/services/network/public/mojom/network_context.mojom
++++ b/services/network/public/mojom/network_context.mojom
+@@ -1095,9 +1095,10 @@
+ [RequireContext=sandbox.mojom.Context.kPrivilegedUtility]
+ interface NetworkContext {
+   // Updates the same policy owner retained by existing socket capabilities.
+   SetAlloyTrafficOptions(bool favicons, bool open_search, bool dns_prefetch, bool preconnect);
+-  SetAlloyParentalPolicy(AlloyParentalPolicy policy);
++  // The reply says that every request from now on is decided by the new policy.
++  SetAlloyParentalPolicy(AlloyParentalPolicy policy) => ();
+   // Sets a client for this network context.
+   SetClient(pending_remote<NetworkContextClient> client);
+ 
+   // Binds a `receiver` for the restricted `SocketFactory` interface. This
+--- a/services/network/test/test_network_context.h
++++ b/services/network/test/test_network_context.h
+@@ -352,9 +352,12 @@
+       mojo::PendingReceiver<mojom::P2PSocketManager> socket_manager_receiver)
+       override {}
+ #endif  // BUILDFLAG(IS_P2P_ENABLED)
+   void SetAlloyTrafficOptions(bool, bool, bool, bool) override {}
+-  void SetAlloyParentalPolicy(mojom::AlloyParentalPolicyPtr) override {}
++  void SetAlloyParentalPolicy(mojom::AlloyParentalPolicyPtr,
++                              SetAlloyParentalPolicyCallback callback) override {
++    std::move(callback).Run();
++  }
+   void CreateMdnsResponder(
+       mojo::PendingReceiver<mojom::MdnsResponder> responder_receiver) override {
+   }
+   void ResetURLLoaderFactories() override {}

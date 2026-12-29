@@ -83,6 +83,7 @@ static void CEF_CALLBACK listed(alloy_site_records_callback_t* self,
     cef_string_t expected = text("alpha.test");
     check(domain && cef_string_utf16_cmp(domain, &expected) == 0, "canonical domain");
     check(retained->get_last_visit(retained) == 0, "settings-only record never visited");
+    check(!retained->is_damaged(retained), "whole record");
     cef_string_userfree_free(domain); cef_string_clear(&expected);
     check(profile->delete_all_site_records(profile, PASS(deletion_reply)), "delete-all queued");
   } else if (stage == 2) {

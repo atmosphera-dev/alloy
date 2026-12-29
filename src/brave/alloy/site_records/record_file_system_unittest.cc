@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/site_records/record_file_system.h"
 
+#include <fcntl.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <map>
@@ -775,7 +778,7 @@ TEST_F(RecordFileSystemTest, PartialRootReplayIsNotAnEmptyProfileFallback) {
   EXPECT_FALSE(fs_);
 }
 
-TEST_F(RecordFileSystemTest, MissingCurrentRecordObjectsFailUnlock) {
+TEST_F(RecordFileSystemTest, MissingCurrentRecordObjectsAreDamageAndNoEmptyRecord) {
   std::shared_ptr<RecordFile> file;
   ASSERT_EQ(FileStatus::kOk, fs_->OpenFile(cap_, kPurpose, "missing",
                                            RecordOpen::kCreate, &file));
@@ -789,9 +792,13 @@ TEST_F(RecordFileSystemTest, MissingCurrentRecordObjectsFailUnlock) {
   for (auto path = objects.Next(); !path.empty(); path = objects.Next()) {
     ASSERT_TRUE(base::DeleteFile(path));
   }
-  EXPECT_EQ(FileStatus::kIntegrity,
+  ASSERT_EQ(FileStatus::kOk,
             RecordFileSystem::Open(path_, TestProfileKey(), &fs_));
-  EXPECT_FALSE(fs_);
+  Resolve("https://en.wikipedia.org/", true, &record_);
+  EXPECT_TRUE(record_.damaged);
+  cap_ = fs_->Capability(record_.id, kPurpose);
+  EXPECT_EQ(FileStatus::kIntegrity, fs_->OpenFile(cap_, kPurpose, "missing",
+                                                  RecordOpen::kOpenOrCreate, &file));
 }
 
 TEST_F(RecordFileSystemTest, AfterRenameFailureQuarantinesUntilReopen) {
@@ -991,8 +998,11 @@ TEST_F(RecordFileSystemTest, ReplayedDataCannotBeReadOrSilentlyRazed) {
   EXPECT_EQ(FileStatus::kIntegrity, file->SetLength(0));
   EXPECT_EQ(FileStatus::kIntegrity,
             file->Write(0, base::as_byte_span(std::string_view("overwrite"))));
-  EXPECT_TRUE(fs_->KeysClearedForTesting());
+  // Of this site only. The profile stays open.
   EXPECT_TRUE(file->KeysClearedForTesting());
+  EXPECT_TRUE(fs_->unlocked());
+  Resolve("http://ru.wikipedia.org/", false, &record_);
+  EXPECT_TRUE(record_.damaged);
 }
 
 TEST_F(RecordFileSystemTest, TruncateExtendZeroTailSurvivesCatalogueReopen) {
@@ -1135,6 +1145,47 @@ TEST_F(RecordFileSystemTest, GivesOneReasonForClosingToEverybody) {
   EXPECT_EQ(std::vector<FileStatus>{status}, told);
   EXPECT_EQ(status, fs_->failure());
   EXPECT_EQ(status, fs_->Lock());
+}
+// A process that has used up its descriptors knows nothing about the files.
+TEST_F(RecordFileSystemTest, AShortageOfDescriptorsClosesNothing) {
+  std::shared_ptr<RecordFile> file;
+  ASSERT_EQ(FileStatus::kOk, fs_->OpenFile(cap_, kPurpose, "kept", RecordOpen::kCreate, &file));
+  ASSERT_EQ(FileStatus::kOk, file->Write(0, base::as_byte_span(std::string_view("kept"))));
+  ASSERT_EQ(FileStatus::kOk, file->Sync());
+  int reads = 0;
+  fs_->SetReadFaultForTesting([&](const base::FilePath&) { return ++reads % 3 ? EMFILE : 0; });
+  EXPECT_EQ("kept", Read(file, 4));
+  EXPECT_EQ(FileStatus::kOk, file->Write(2, base::as_byte_span(std::string_view("ep"))));
+  EXPECT_EQ(FileStatus::kOk, file->Sync());
+  EXPECT_GT(reads, 3);
+  EXPECT_EQ(FileStatus::kOk, fs_->failure());
+  // A lock does not wait. Whoever does hears that the files are being closed.
+  fs_->SetReadFaultForTesting([&](const base::FilePath&) { return EMFILE; });
+  std::vector<uint8_t> bytes(4);
+  size_t read = 0;
+  FileStatus answer = FileStatus::kOk;
+  std::thread reader([&] { answer = file->Read(0, bytes, &read); });
+  EXPECT_EQ(FileStatus::kOk, fs_->Lock());
+  reader.join();
+  EXPECT_EQ(FileStatus::kDenied, answer);
+  EXPECT_EQ(FileStatus::kOk, fs_->failure());
+}
+TEST_F(RecordFileSystemTest, AnUnlockWithoutDescriptorsCanBeRepeated) {
+  ASSERT_EQ(FileStatus::kOk, fs_->Lock());
+  fs_.reset();
+  rlimit limit;
+  ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &limit));
+  const int next = open("/dev/null", O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(next, 0);
+  close(next);
+  // One for the profile and none for what is in it.
+  rlimit one = limit;
+  one.rlim_cur = next + 1;
+  ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &one));
+  const auto refused = RecordFileSystem::Open(path_, TestProfileKey(), &fs_);
+  ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &limit));
+  EXPECT_EQ(FileStatus::kTryAgain, refused);
+  EXPECT_EQ(FileStatus::kOk, RecordFileSystem::Open(path_, TestProfileKey(), &fs_));
 }
 TEST_F(RecordFileSystemTest, ALockIsNoFailure) {
   bool told = false;

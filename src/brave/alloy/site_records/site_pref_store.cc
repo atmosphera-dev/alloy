@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <utility>
 
 #include "base/functional/bind.h"
 #include "base/run_loop.h"
@@ -90,6 +91,10 @@ struct SitePrefStore::Request {
   base::OnceCallback<void(Completion)> teardown;
   base::RepeatingCallback<void(GURL, Completion)> all_teardown;
   bool files_pending = false;
+  // The key of the site is gone, so the deletion cannot fail any more.
+  bool retired = false;
+  // Deleted sites that nobody has admitted again yet.
+  std::vector<std::string> gone;
   // How the native owners ended, or for kEndDeleteAll the deletion before it.
   FileStatus retired_status = FileStatus::kOk;
   base::OnceCallback<void(FileStatus, PreferredVersion, RecordDeletion,
@@ -170,7 +175,9 @@ class SitePrefStore::IO {
       state.status = files_->ResolveRecord(site, url::Origin::Create(site), false, &record);
       if (state.status == FileStatus::kOk) state.status = files_->RecordSize(record.id, &state.record_size);
       if (state.status == FileStatus::kOk) state.records.push_back(std::move(record));
-      else if (state.status != FileStatus::kNotFound && !IsAdmissionRefusal(state.status))
+      // Damage of one site is an answer about that site, and no failure of this store.
+      else if (state.status != FileStatus::kNotFound && !IsAdmissionRefusal(state.status) &&
+               (state.status != FileStatus::kIntegrity || files_->failure() != FileStatus::kOk))
         state.failure = state.status;
     }
     state.ticket = ticket;
@@ -551,6 +558,7 @@ void SitePrefStore::Retired(std::unique_ptr<Request> request, State state) {
   if (!dirty_) dirty_keys_.clear();
   RetireAdmission();
   request->admission = admission_;
+  request->retired = true;
   in_teardown_ = true;
   retiring_record_ = Domain(request->site);
   Install(&next, true, true);
@@ -577,8 +585,16 @@ void SitePrefStore::FinishRetirement(std::unique_ptr<Request> request,
   if (teardown_status != FileStatus::kOk) request->retired_status = teardown_status;
   ++pending_backend_calls_;
   io_.AsyncCall(&IO::Finish).WithArgs(ticket).Then(base::BindOnce(
-      &SitePrefStore::Complete, base::WrapRefCounted(this), std::move(request), true));
+      &SitePrefStore::Finished, base::WrapRefCounted(this), std::move(request)));
 }
+
+/// Note down whose next record can be opened. Until now the old one stood in its way.
+void SitePrefStore::Finished(std::unique_ptr<Request> request, State state) {
+  if (state.status == FileStatus::kOk && request->retired_status == FileStatus::kOk)
+    request->gone.push_back(Domain(request->site));
+  Complete(std::move(request), true, std::move(state));
+}
+void SitePrefStore::SetAdmitDeletedSites(Admit admit) { admit_ = std::move(admit); }
 
 /// Complete only the original admission, keeping whole-set retirement serialized and fail-closed.
 void SitePrefStore::Complete(std::unique_ptr<Request> request, bool from_backend, State state) {
@@ -608,6 +624,13 @@ void SitePrefStore::Complete(std::unique_ptr<Request> request, bool from_backend
             &SitePrefStore::Complete, base::WrapRefCounted(this), std::move(request), true));
     return;
   }
+  if (admit_ && !request->gone.empty()) {
+    auto gone = std::exchange(request->gone, {});
+    ++pending_backend_calls_;
+    admit_.Run(std::move(gone), base::BindOnce(&SitePrefStore::Complete, base::WrapRefCounted(this),
+                                               std::move(request), true, std::move(state)));
+    return;
+  }
   // Native retirement publications may call observers that pump a nested loop.
   // Keep this transaction serialized until every context has published; queued
   // work must not start a second deletion against an unpublished native owner.
@@ -615,6 +638,9 @@ void SitePrefStore::Complete(std::unique_ptr<Request> request, bool from_backend
       request->kind == Request::kDeleteAll;
   PreferredVersion published;
   std::vector<std::string> domains;
+  // A damaged site has kept what it had, and what the others got is saved.
+  const bool partly = status == FileStatus::kIntegrity && state.failure == FileStatus::kOk && Admitted() &&
+      (request->kind == Request::kEmbeds || request->kind == Request::kPreferred);
   if (request->kind == Request::kInitialize && !initialized_) {
     initialized_ = true; reading_ = false;
     if (status == FileStatus::kOk) {
@@ -622,26 +648,27 @@ void SitePrefStore::Complete(std::unique_ptr<Request> request, bool from_backend
       if (cache_) for (auto [key, value] : state.values) cache_->values.SetValue(key, std::move(value));
     } else Fail(status);
     observers_.NotifyAllowReentrancy(&PrefStore::Observer::OnInitializationCompleted, status == FileStatus::kOk);
-  } else if (status == FileStatus::kOk) {
+  } else if (status == FileStatus::kOk || partly) {
     if (request->kind == Request::kFlush) {
       capabilities_ = std::move(state.capabilities);
       if (mutation_ == request->mutation) { dirty_ = false; dirty_keys_.clear(); }
     } else if (request->kind == Request::kEmbeds || request->kind == Request::kPreferred) {
       const std::string_view key = request->kind == Request::kPreferred ? kPreferredApps : kEmbedList;
       capabilities_ = std::move(state.capabilities);
-      if (Version(key) != request->before) status = FileStatus::kBusy;
+      if (Version(key) != request->before) status = partly ? status : FileStatus::kBusy;
       else {
         PrefValueMap next;
         if (cache_) for (const auto& [name, value] : cache_->values) next.SetValue(name, value.Clone());
         if (const auto* value = state.values.Find(key)) next.SetValue(key, value->Clone());
         else next.RemoveValue(key);
-        dirty_ = mutation_ != request->mutation;
+        // Also refused without a save, so that says nothing about other changes.
+        if (!partly) dirty_ = mutation_ != request->mutation;
         if (!dirty_) dirty_keys_.clear();
         const auto previous_publication = preferred_publication_;
-        if (request->kind == Request::kPreferred) preferred_publication_ = request->expected;
+        if (request->kind == Request::kPreferred && !partly) preferred_publication_ = request->expected;
         published = Install(&next, true, false, key);
         preferred_publication_ = previous_publication;
-        if (Version(key) != published) status = FileStatus::kBusy;
+        if (Version(key) != published && !partly) status = FileStatus::kBusy;
       }
     } else if (request->kind == Request::kQuery) {
       status = GetFirstPartyEmbeds(request->site, &domains);
@@ -676,6 +703,10 @@ void SitePrefStore::Complete(std::unique_ptr<Request> request, bool from_backend
     if (status != FileStatus::kOk && status != FileStatus::kCancelled)
       Fail(IsAdmissionRefusal(status) ? FileStatus::kIo : status);
   }
+  // An error that closed this store meanwhile is no failure of the deletion. The owner has
+  // heard of it.
+  if (request->retired && request->kind != Request::kDeleteAll && status_ != FileStatus::kOk)
+    status = request->retired_status;
   const bool end_all = request->kind == Request::kDeleteAll;
   if (request->files_pending) state.deletion = RecordDeletion::kDeletedFilesPending;
   if (request->records_reply) {

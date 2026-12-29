@@ -147,6 +147,10 @@ class RecordCookieStoreTest : public testing::Test {
   void MakeStores() {
     stores_ = base::MakeRefCounted<RecordStores>(files_, base::BindPostTaskToCurrentDefault(
         base::BindLambdaForTesting([this](FileStatus status) { errors_.push_back(status); })));
+    files_->SetDamageObserver([post = base::BindPostTaskToCurrentDefault(base::BindLambdaForTesting(
+        [this](const std::string& domain) { damaged_.push_back(domain); }))](const std::string& domain) {
+      post.Run(domain);
+    });
     cookies_ = base::MakeRefCounted<RecordCookieStore>(stores_);
     pipe_.Bind(cookies_->Bind());
   }
@@ -246,6 +250,7 @@ class RecordCookieStoreTest : public testing::Test {
   scoped_refptr<RecordCookieStore> cookies_;
   mojo::Remote<network::mojom::AlloyCookieStore> pipe_;
   std::vector<FileStatus> errors_;
+  std::vector<std::string> damaged_;
   int copies_ = 0;
   const GURL a_{"https://www.alpha.test/"}, b_{"https://beta.test/"}, ip_{"https://127.0.0.1/"};
 };
@@ -860,13 +865,263 @@ TEST_F(RecordCookieStoreTest, AnUnusableDatabaseIsAnErrorAndStaysAsItIs) {
   tasks_.RunUntilIdle();
   EXPECT_FALSE(own.IsReady());
   EXPECT_FALSE(rest.IsReady());
-  ASSERT_FALSE(errors_.empty());
-  EXPECT_EQ(FileStatus::kIntegrity, errors_.front());
+  EXPECT_EQ(std::vector<std::string>{"alpha.test"}, damaged_);
+  EXPECT_TRUE(errors_.empty());
+  EXPECT_EQ(before.size(), DiskContent().size());
+  Reopen();
   const auto shard = OpenShard(a_);
   RecordFileInfo info;
   ASSERT_EQ(FileStatus::kOk, files_->Stat(shard->capability(), StorePurpose::kCookies, "Cookies", &info));
   EXPECT_EQ(garbage.size(), info.length);
-  EXPECT_EQ(before.size(), DiskContent().size());
+}
+
+// One damaged site must not keep the cookies of all others waiting. It has no answer
+// itself before its requests are refused, and what it had stored is not touched.
+TEST_F(RecordCookieStoreTest, TheOtherSitesHaveTheirCookiesBesideADamagedOne) {
+  pipe_->Add(Cookie(a_, "login", "alpha"));
+  pipe_->Add(Cookie(b_, "login", "beta"));
+  pipe_->Add(Cookie(ip_, "login", "ip"));
+  Reopen();
+  RecordInfo record;
+  ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), false, &record));
+  const auto directory = path().AppendASCII(ObjectName(record.directory));
+  const auto whole = DiskContent();
+  for (auto [name, content] : whole) {
+    if (!directory.IsParent(name)) continue;
+    content[content.size() / 2] ^= 1;
+    ASSERT_TRUE(base::WriteFile(name, content));
+  }
+  Loaded all, damaged, again;
+  pipe_->Load(all.GetCallback());
+  pipe_->LoadForKey("alpha.test", damaged.GetCallback());
+  EXPECT_EQ((Expected{{"beta.test login", "beta"}}), Values(LoadKey("beta.test")));
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(std::vector<std::string>{"alpha.test"}, damaged_);
+  EXPECT_FALSE(damaged.IsReady());
+  EXPECT_FALSE(all.IsReady());
+  cookies_->LeaveOut("alpha.test");
+  EXPECT_EQ((Expected{{"127.0.0.1 login", "ip"}}), Values(all.Take()));
+  EXPECT_TRUE(damaged.Take().empty());
+  pipe_->LoadForKey("alpha.test", again.GetCallback());
+  EXPECT_TRUE(again.Take().empty());
+  // A change of its cookies is not saved, and the others are.
+  pipe_->Add(Cookie(a_, "login", "new"));
+  pipe_->Add(Cookie(b_, "login", "new"));
+  Flush();
+  for (const auto& [name, content] : DiskContent()) {
+    if (directory.IsParent(name)) {
+      EXPECT_NE(whole.at(name), content);
+    }
+  }
+  EXPECT_TRUE(errors_.empty());
+  // The next process with the files put back.
+  EXPECT_TRUE(CloseStores());
+  cookies_ = nullptr;
+  stores_ = nullptr;
+  tasks_.RunUntilIdle();
+  ASSERT_EQ(FileStatus::kOk, files_->Lock());
+  files_.reset();
+  for (const auto& [name, content] : whole) {
+    if (directory.IsParent(name)) {
+      ASSERT_TRUE(base::WriteFile(name, content));
+    }
+  }
+  ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(path(), TestKey(), &files_));
+  MakeStores();
+  EXPECT_EQ((Expected{{"www.alpha.test login", "alpha"}, {"beta.test login", "new"}, {"127.0.0.1 login", "ip"}}),
+            Values(LoadAll()));
+}
+
+// The jar takes the answer about all sites as complete. As long as a request to the damaged
+// one can still leave, it would go without its cookies.
+TEST_F(RecordCookieStoreTest, TheAnswerAboutAllSitesWaitsUntilADamagedOneIsRefused) {
+  pipe_->Add(Cookie(a_, "login", "alpha"));
+  pipe_->Add(Cookie(b_, "login", "beta"));
+  Reopen();
+  RecordInfo record;
+  ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), false, &record));
+  files_->ReportDamage(record.id);
+  Loaded all;
+  pipe_->Load(all.GetCallback());
+  tasks_.RunUntilIdle();
+  EXPECT_FALSE(all.IsReady());
+  cookies_->LeaveOut("alpha.test");
+  EXPECT_EQ((Expected{{"beta.test login", "beta"}}), Values(all.Take()));
+  EXPECT_TRUE(errors_.empty());
+}
+
+// A page of the damaged site can be the first to ask, before anybody asks for all.
+TEST_F(RecordCookieStoreTest, AQuestionAboutADamagedSiteLeavesTheOthersTheirAnswers) {
+  pipe_->Add(Cookie(a_, "login", "alpha"));
+  pipe_->Add(Cookie(b_, "login", "beta"));
+  Reopen();
+  RecordInfo record;
+  ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), false, &record));
+  files_->ReportDamage(record.id);
+  Loaded damaged, all;
+  pipe_->LoadForKey("alpha.test", damaged.GetCallback());
+  tasks_.RunUntilIdle();
+  EXPECT_FALSE(damaged.IsReady());
+  pipe_->Load(all.GetCallback());
+  EXPECT_EQ((Expected{{"beta.test login", "beta"}}), Values(LoadKey("beta.test")));
+  cookies_->LeaveOut("alpha.test");
+  EXPECT_TRUE(damaged.Take().empty());
+  EXPECT_TRUE(all.Take().empty());
+  EXPECT_TRUE(errors_.empty());
+}
+
+// The user deletes the site before its requests are refused, so nobody ever says that they
+// are. Whoever has asked is still there, and so is everybody who waits for all sites.
+TEST_F(RecordCookieStoreTest, QuestionsGoOnWhenADamagedSiteIsDeletedBeforeItIsRefused) {
+  for (const bool found_first : {true, false}) {
+    SCOPED_TRACE(found_first);
+    pipe_->Add(Cookie(a_, "login", "old"));
+    pipe_->Add(Cookie(b_, "login", "beta"));
+    Reopen();
+    Loaded own, all;
+    if (!found_first) {
+      // The answer from the old database, or that it is closed, is still on its way.
+      pipe_->LoadForKey("alpha.test", own.GetCallback());
+      pipe_.FlushForTesting();
+    }
+    RecordInfo record;
+    ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), false, &record));
+    files_->ReportDamage(record.id);
+    if (found_first) {
+      pipe_->LoadForKey("alpha.test", own.GetCallback());
+      pipe_->Load(all.GetCallback());
+      tasks_.RunUntilIdle();
+      EXPECT_FALSE(own.IsReady());
+      EXPECT_FALSE(all.IsReady());
+    }
+    RecordDeletion deletion;
+    ASSERT_EQ(FileStatus::kOk, files_->DeleteRecord(record.id, {}, &deletion));
+    cookies_->Readmit("alpha.test");
+    if (!found_first) pipe_->Load(all.GetCallback());
+    // Nobody asks again before they are answered: that would start the reading anew.
+    tasks_.RunUntilIdle();
+    ASSERT_TRUE(own.IsReady());
+    ASSERT_TRUE(all.IsReady());
+    EXPECT_TRUE(own.Take().empty());
+    EXPECT_EQ((Expected{{"beta.test login", "beta"}}), Values(all.Take()));
+    EXPECT_TRUE(LoadKey("alpha.test").empty());
+    // What the site stores from now on is saved and found again.
+    pipe_->Add(Cookie(a_, "login", "new"));
+    Flush();
+    EXPECT_EQ((Expected{{"www.alpha.test login", "new"}, {"beta.test login", "beta"}}), LoadCopy());
+    EXPECT_TRUE(errors_.empty());
+  }
+}
+
+// The second time is a new one: that the first was refused answers nothing.
+TEST_F(RecordCookieStoreTest, ASiteThatIsDamagedAgainIsHeldAgain) {
+  for (const bool refused_first : {true, false}) {
+    SCOPED_TRACE(refused_first);
+    pipe_->Add(Cookie(b_, "login", "beta"));
+    pipe_->Add(Cookie(a_, "login", "old"));
+    Reopen();
+    const auto damage = [&] {
+      RecordInfo record;
+      ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), true, &record));
+      files_->ReportDamage(record.id);
+    };
+    damage();
+    Loaded first, held, all;
+    pipe_->LoadForKey("alpha.test", first.GetCallback());
+    tasks_.RunUntilIdle();
+    EXPECT_FALSE(first.IsReady());
+    if (refused_first) {
+      cookies_->LeaveOut("alpha.test");
+      EXPECT_TRUE(first.Take().empty());
+    }
+    RecordInfo record;
+    RecordDeletion deletion;
+    ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), false, &record));
+    ASSERT_EQ(FileStatus::kOk, files_->DeleteRecord(record.id, {}, &deletion));
+    // The new record is damaged before anything else has a turn.
+    damage();
+    cookies_->Readmit("alpha.test");
+    // Another process of the jar asks, which has heard no answer yet.
+    pipe_.reset();
+    pipe_.Bind(cookies_->Bind());
+    pipe_->Load(all.GetCallback());
+    pipe_->LoadForKey("alpha.test", held.GetCallback());
+    EXPECT_EQ((Expected{{"beta.test login", "beta"}}), Values(LoadKey("beta.test")));
+    tasks_.RunUntilIdle();
+    EXPECT_FALSE(held.IsReady());
+    EXPECT_FALSE(all.IsReady());
+    cookies_->LeaveOut("alpha.test");
+    EXPECT_TRUE(held.Take().empty());
+    EXPECT_TRUE(all.Take().empty());
+    // For the next round.
+    ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), false, &record));
+    ASSERT_EQ(FileStatus::kOk, files_->DeleteRecord(record.id, {}, &deletion));
+    cookies_->Readmit("alpha.test");
+  }
+  EXPECT_TRUE(errors_.empty());
+}
+
+// The network process ends while a question is held. The next one starts from the same
+// state, whatever has happened to the site between them.
+TEST_F(RecordCookieStoreTest, AHeldQuestionEndsWithItsPipe) {
+  for (const bool deleted_between : {true, false}) {
+    SCOPED_TRACE(deleted_between);
+    pipe_->Add(Cookie(a_, "login", "old"));
+    pipe_->Add(Cookie(b_, "login", "beta"));
+    Reopen();
+    RecordInfo record;
+    ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), false, &record));
+    files_->ReportDamage(record.id);
+    Loaded lost, held, all;
+    pipe_->LoadForKey("alpha.test", lost.GetCallback());
+    tasks_.RunUntilIdle();
+    pipe_.reset();
+    RecordDeletion deletion;
+    if (deleted_between) {
+      ASSERT_EQ(FileStatus::kOk, files_->DeleteRecord(record.id, {}, &deletion));
+      cookies_->Readmit("alpha.test");
+    }
+    pipe_.Bind(cookies_->Bind());
+    pipe_->Load(all.GetCallback());
+    pipe_->LoadForKey("alpha.test", held.GetCallback());
+    tasks_.RunUntilIdle();
+    EXPECT_FALSE(lost.IsReady());
+    EXPECT_EQ(deleted_between, held.IsReady());
+    EXPECT_EQ(deleted_between, all.IsReady());
+    if (!deleted_between) cookies_->LeaveOut("alpha.test");
+    EXPECT_TRUE(held.Take().empty());
+    EXPECT_EQ((Expected{{"beta.test login", "beta"}}), Values(all.Take()));
+  }
+  EXPECT_TRUE(errors_.empty());
+}
+
+// Found while its database is open, by another store or by a save.
+TEST_F(RecordCookieStoreTest, DamageBelowAnOpenDatabaseHoldsUpNobody) {
+  EXPECT_TRUE(LoadAll().empty());
+  pipe_->Add(Cookie(a_, "one", "1"));
+  pipe_->Add(Cookie(b_, "one", "1"));
+  Flush();
+  RecordInfo record;
+  ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), false, &record));
+  files_->ReportDamage(record.id);
+  pipe_->Add(Cookie(a_, "two", "2"));
+  pipe_->Add(Cookie(b_, "two", "2"));
+  Flush();
+  EXPECT_TRUE(errors_.empty());
+  cookies_->LeaveOut("alpha.test");
+  pipe_->Add(Cookie(b_, "three", "3"));
+  Flush();
+  EXPECT_EQ((Expected{{"www.alpha.test one", "1"}, {"beta.test one", "1"}, {"beta.test two", "2"},
+                      {"beta.test three", "3"}}), LoadCopy());
+  // Deleted, it is a site like any other.
+  RecordDeletion deletion;
+  ASSERT_EQ(FileStatus::kOk, files_->DeleteRecord(record.id, {}, &deletion));
+  cookies_->Readmit("alpha.test");
+  pipe_->Add(Cookie(a_, "again", "4"));
+  Flush();
+  const auto stored = LoadCopy();
+  EXPECT_EQ(4u, stored.size());
+  EXPECT_EQ("4", stored.at("www.alpha.test again"));
 }
 
 // Whichever object of the site is damaged: the answer is whole, or there is none.
@@ -902,12 +1157,8 @@ TEST_F(RecordCookieStoreTest, NoDamageLeadsToAPartOfTheCookies) {
       ++none;
       continue;
     }
-    size_t errors = 0;
     auto stores = base::MakeRefCounted<RecordStores>(files, base::BindPostTaskToCurrentDefault(
-        base::BindLambdaForTesting([&](FileStatus status) {
-          EXPECT_EQ(FileStatus::kIntegrity, status);
-          ++errors;
-        })));
+        base::BindLambdaForTesting([&](FileStatus) { ADD_FAILURE() << "only the site is damaged"; })));
     auto cookies = base::MakeRefCounted<RecordCookieStore>(stores);
     mojo::Remote<network::mojom::AlloyCookieStore> pipe(cookies->Bind());
     Loaded loaded;
@@ -918,7 +1169,9 @@ TEST_F(RecordCookieStoreTest, NoDamageLeadsToAPartOfTheCookies) {
       EXPECT_EQ(all, Values(loaded.Get()));
     } else {
       ++none;
-      EXPECT_GT(errors, 0u);
+      RecordInfo closed;
+      ASSERT_EQ(FileStatus::kOk, files->ResolveRecord(a_, url::Origin::Create(a_), false, &closed));
+      EXPECT_TRUE(closed.damaged);
     }
     pipe.reset();
     cookies = nullptr;
@@ -948,8 +1201,8 @@ TEST_F(RecordCookieStoreTest, ADamagedObjectIsAnErrorAndNothingIsRewritten) {
   pipe_->LoadForKey("alpha.test", own.GetCallback());
   tasks_.RunUntilIdle();
   EXPECT_FALSE(own.IsReady());
-  ASSERT_FALSE(errors_.empty());
-  EXPECT_EQ(FileStatus::kIntegrity, errors_.front());
+  EXPECT_EQ(std::vector<std::string>{"alpha.test"}, damaged_);
+  EXPECT_TRUE(errors_.empty());
   EXPECT_EQ(before, DiskContent());
 }
 

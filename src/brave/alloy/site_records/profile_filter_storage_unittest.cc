@@ -201,6 +201,73 @@ TEST_F(ProfileFilterStorageTest, AuthenticationFailureCannotBecomeNativeCacheMis
   ASSERT_EQ(1u, errors_.size()); EXPECT_EQ(FileStatus::kIntegrity, errors_[0]);
 }
 
+// The compiled lists can be made again from the lists, so their damage costs nothing. What
+// the user wrote is in no other place, and its damage closes the profile.
+TEST_F(ProfileFilterStorageTest, OnlyDamagedCompiledListsAreMadeAgain) {
+  const std::string mine = "||my-own-rule.invalid^";
+  const auto dat = PrivateDAT();
+  const auto reopen = [&] {
+    store_.reset(); files_.reset(); errors_.clear();
+    if (RecordFileSystem::Open(root_, FilterKey(), &files_) != FileStatus::kOk) return false;
+    OpenStorage(); return true;
+  };
+  const auto write = [&](bool compiled) {
+    const auto before = DiskImage();
+    if (compiled) {
+      auto cache = Cache(store_); cache->WriteDATFile(false, dat); task_environment()->RunUntilIdle();
+    } else {
+      EXPECT_EQ(FileStatus::kOk, store_->Write("configuration", base::as_byte_span(mine)));
+    }
+    EXPECT_TRUE(errors_.empty()); EXPECT_EQ(FileStatus::kOk, files_->Sync());
+    std::vector<base::FilePath> written;
+    for (const auto& [path, bytes] : DiskImage())
+      if (!before.contains(path) || before.at(path) != bytes) written.emplace_back(path);
+    return written;
+  };
+  const auto configuration = write(false), compiled = write(true);
+  store_.reset(); files_.reset();
+  const auto whole = DiskImage();
+  size_t made_again = 0, closed = 0;
+  for (const auto* files : {&configuration, &compiled}) {
+    for (const auto& damaged : *files) {
+      if (!whole.contains(damaged.value())) continue;
+      auto bytes = whole.at(damaged.value()); bytes[bytes.size()/2] ^= 1;
+      ASSERT_TRUE(base::WriteFile(damaged, bytes));
+      if (!reopen()) {
+        ++closed;
+      } else {
+        base::test::TestFuture<std::optional<DATFileDataBuffer>, std::optional<DATFileDataBuffer>> reply;
+        auto cache = Cache(store_); cache->MaybeReadCachedDATFiles(reply.GetCallback());
+        task_environment()->RunUntilIdle();
+        ProfileFilterStorage::Bytes rules;
+        const auto status = store_->Read("configuration", &rules);
+        if (status == FileStatus::kOk) {
+          EXPECT_EQ(mine, std::string(rules.begin(), rules.end()));
+          EXPECT_TRUE(errors_.empty()); EXPECT_TRUE(files_->unlocked());
+          ASSERT_TRUE(reply.IsReady());
+          const auto found = std::get<1>(reply.Take());
+          if (found) EXPECT_EQ(dat, *found);
+          else ++made_again;
+          cache->WriteDATFile(false, dat); task_environment()->RunUntilIdle();
+          const auto again = ReadCache(*cache).second;
+          ASSERT_TRUE(again); EXPECT_EQ(dat, *again);
+          EXPECT_TRUE(errors_.empty());
+          EXPECT_EQ(FileStatus::kOk, files_->Lock());
+        } else {
+          // Never a file that is simply not there.
+          EXPECT_NE(FileStatus::kNotFound, status); EXPECT_FALSE(files_->unlocked());
+          ++closed;
+        }
+        cache.reset(); store_.reset(); files_.reset();
+      }
+      // As it was, without what was written since.
+      for (const auto& [path, old] : DiskImage()) if (!whole.contains(path)) base::DeleteFile(base::FilePath(path));
+      for (const auto& [path, content] : whole) ASSERT_TRUE(base::WriteFile(base::FilePath(path), content));
+    }
+  }
+  EXPECT_GT(made_again, 0u); EXPECT_GT(closed, 0u);
+}
+
 TEST_F(ProfileFilterStorageTest, FailedReplacementPreservesPreviousConfiguration) {
   const ProfileFilterStorage::Bytes old{1, 3, 5}, replacement{2, 4, 6};
   ASSERT_EQ(FileStatus::kOk, store_->Write("configuration", old));

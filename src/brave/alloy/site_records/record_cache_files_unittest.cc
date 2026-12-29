@@ -218,7 +218,9 @@ TEST_F(RecordCacheFilesTest, TamperedBackendFailsWithIntegrityNotPlaintextReset)
   auto failed = OpenBackend(kCachePath, disk_cache::ResetHandling::kResetOnError);
   EXPECT_NE(net::OK, failed.net_error);
   EXPECT_EQ(FileStatus::kIntegrity, factory_->last_status());
-  EXPECT_FALSE(files_->unlocked());
+  // This record is closed. The profile is not.
+  EXPECT_FALSE(cap_.active());
+  EXPECT_TRUE(files_->unlocked());
   auto operations = factory_->Create(base::SequencedTaskRunner::GetCurrentDefault());
   EXPECT_FALSE(operations->CreateDirectory(kCachePath));
 }

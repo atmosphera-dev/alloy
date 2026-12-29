@@ -271,7 +271,9 @@ TEST_F(RecordPrefStoreTest, CiphertextTamperReachesOwnerWithoutRepair) {
   EXPECT_EQ(FileStatus::kIntegrity, errors_[0]);
   EXPECT_EQ(FileStatus::kIntegrity, store->Flush());
   EXPECT_TRUE(store->GetValues().empty());
-  EXPECT_FALSE(files_->unlocked());
+  // This record is closed. The profile is not.
+  EXPECT_FALSE(files_->Capability(record_.id, StorePurpose::kSiteSettings).active());
+  EXPECT_TRUE(files_->unlocked());
 }
 
 TEST_F(RecordPrefStoreTest, DelayedWriteFailureReachesOwner) {

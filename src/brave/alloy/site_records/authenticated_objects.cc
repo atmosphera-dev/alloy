@@ -23,6 +23,8 @@
 #include "base/posix/eintr_wrapper.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
+#include "base/threading/platform_thread.h"
+#include "base/time/time.h"
 #include "crypto/aead.h"
 #include "crypto/hash.h"
 #include "crypto/kdf.h"
@@ -96,6 +98,21 @@ FileStatus WriteError() {
   return errno == ENOSPC || errno == EDQUOT ? FileStatus::kNoSpace
                                             : FileStatus::kIo;
 }
+
+}  // namespace
+
+FileStatus ReadFailure(int error) {
+  switch (error) {
+    case EMFILE:
+    case ENFILE:
+    case ENOMEM:
+      return FileStatus::kTryAgain;
+    default:
+      return FileStatus::kIntegrity;
+  }
+}
+
+namespace {
 
 FileStatus OpenDirectory(const base::FilePath& path,
                           bool create,
@@ -353,11 +370,18 @@ FileStatus ObjectDirectory::Child(const ObjectId& name,
                     0) {
     return errno == EEXIST ? FileStatus::kExists : FileStatus::kIo;
   }
-  base::File child(HANDLE_EINTR(openat(
-      directory_.GetPlatformFile(), physical.c_str(),
-      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)));
-  if (!child.IsValid()) {
-    return errno == ENOENT ? FileStatus::kNotFound : FileStatus::kIntegrity;
+  base::File child;
+  const auto opened = Patiently([&] {
+    child = base::File(HANDLE_EINTR(openat(
+        directory_.GetPlatformFile(), physical.c_str(),
+        O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)));
+    if (child.IsValid()) {
+      return FileStatus::kOk;
+    }
+    return errno == ENOENT ? FileStatus::kNotFound : ReadFailure(errno);
+  });
+  if (opened != FileStatus::kOk) {
+    return opened;
   }
   struct stat st;
   if (fstat(child.GetPlatformFile(), &st) != 0 || st.st_uid != geteuid() ||
@@ -367,6 +391,8 @@ FileStatus ObjectDirectory::Child(const ObjectId& name,
   auto result = std::unique_ptr<ObjectDirectory>(
       new ObjectDirectory(path_.AppendASCII(physical), std::move(child)));
   result->fault_ = fault_;
+  result->read_fault_ = read_fault_;
+  result->hurry_ = hurry_;
   result->steps_ = steps_;
   result->staging_limit_ = staging_limit_;
   *out = std::move(result);
@@ -645,14 +671,34 @@ void ObjectDirectory::DropStaged() {
   torn_.clear();
 }
 
+FileStatus ObjectDirectory::Patiently(
+    base::FunctionRef<FileStatus()> read) const {
+  for (;;) {
+    const auto status = read();
+    if (status != FileStatus::kTryAgain || !hurry_ || *hurry_) {
+      return status;
+    }
+    base::PlatformThread::Sleep(base::Milliseconds(20));
+  }
+}
+
 FileStatus ObjectDirectory::ReadPhysical(const std::string& name,
                                           size_t maximum,
                                           std::vector<uint8_t>* out) const {
+  return Patiently([&] { return TryReadPhysical(name, maximum, out); });
+}
+
+FileStatus ObjectDirectory::TryReadPhysical(const std::string& name,
+                                             size_t maximum,
+                                             std::vector<uint8_t>* out) const {
+  if (const int error = read_fault_ ? read_fault_(path_.AppendASCII(name)) : 0) {
+    return ReadFailure(error);
+  }
   base::File file(HANDLE_EINTR(openat(directory_.GetPlatformFile(), name.c_str(),
                                     O_RDONLY | O_NOFOLLOW | O_NONBLOCK |
                                         O_CLOEXEC)));
   if (!file.IsValid()) {
-    return FileStatus::kIntegrity;
+    return ReadFailure(errno);
   }
   // The physical layer admits regular ciphertext objects only. O_NONBLOCK
   // prevents a substituted FIFO/device from blocking before we can inspect it;
@@ -666,8 +712,9 @@ FileStatus ObjectDirectory::ReadPhysical(const std::string& name,
     return FileStatus::kIntegrity;
   }
   out->resize(length);
-  return file.ReadAndCheck(0, *out) ? FileStatus::kOk
-                                  : FileStatus::kIntegrity;
+  // A file that ends early leaves no error behind.
+  errno = 0;
+  return file.ReadAndCheck(0, *out) ? FileStatus::kOk : ReadFailure(errno);
 }
 
 FileStatus ObjectDirectory::Read(ObjectType type,
@@ -689,6 +736,9 @@ FileStatus ObjectDirectory::Read(ObjectType type,
   } else {
     status = ReadPhysical(ObjectName(ref.id), kCipherSize, &physical);
     ciphertext = physical;
+  }
+  if (status == FileStatus::kTryAgain) {
+    return status;
   }
   if (status != FileStatus::kOk || ciphertext.size() != kCipherSize ||
       Digest(ciphertext) != ref.digest) {
@@ -949,22 +999,33 @@ void ObjectUpdate::AcceptInto(ObjectUpdate& outer) {
 }
 
 FileStatus ObjectDirectory::RemoveChild(const ObjectId& name) {
-  std::unique_ptr<ObjectDirectory> child;
-  auto status = Child(name, false, &child);
-  if (status == FileStatus::kNotFound) {
-    return FileStatus::kOk;
+  // It can have become a file or a link, or have got other rights. Nobody reads it any
+  // more, so that is no reason to keep it: the next unlock would find it without an owner.
+  const std::string physical_name = ObjectName(name);
+  struct stat st;
+  if (fstatat(directory_.GetPlatformFile(), physical_name.c_str(), &st,
+              AT_SYMLINK_NOFOLLOW) != 0) {
+    return errno == ENOENT ? FileStatus::kOk : FileStatus::kIo;
   }
-  if (status != FileStatus::kOk) {
-    return status;
+  const bool directory = S_ISDIR(st.st_mode);
+  auto status = FileStatus::kOk;
+  if (directory) {
+    if (st.st_uid == geteuid() && (st.st_mode & 0777) != 0700 &&
+        fchmodat(directory_.GetPlatformFile(), physical_name.c_str(), 0700, 0) != 0) {
+      return FileStatus::kIo;
+    }
+    std::unique_ptr<ObjectDirectory> child;
+    status = Child(name, false, &child);
+    if (status == FileStatus::kOk) {
+      status = child->Prune({});
+    }
+    if (status != FileStatus::kOk) {
+      return status;
+    }
   }
-  status = child->Prune({});
-  if (status != FileStatus::kOk) {
-    return status;
-  }
-  child.reset();
-  const auto physical = path_.AppendASCII(ObjectName(name));
-  if (unlinkat(directory_.GetPlatformFile(), ObjectName(name).c_str(),
-               AT_REMOVEDIR) != 0) {
+  const auto physical = path_.AppendASCII(physical_name);
+  if (unlinkat(directory_.GetPlatformFile(), physical_name.c_str(),
+               directory ? AT_REMOVEDIR : 0) != 0) {
     return FileStatus::kIo;
   }
   status = Fault(PublishFence::kRecordDirectoryUnlinked, physical);
@@ -972,6 +1033,18 @@ FileStatus ObjectDirectory::RemoveChild(const ObjectId& name) {
     return status == FileStatus::kOk ? FileStatus::kIo : status;
   }
   return Fault(PublishFence::kRecordDirectorySynced, physical);
+}
+
+FileStatus ObjectDirectory::SetAside(const ObjectId& name) {
+  ObjectId other;
+  const auto status = RandomId(&other);
+  if (status != FileStatus::kOk) {
+    return status;
+  }
+  return renameat(directory_.GetPlatformFile(), ObjectName(name).c_str(),
+                  directory_.GetPlatformFile(), ObjectName(other).c_str()) == 0
+             ? FileStatus::kOk
+             : FileStatus::kIo;
 }
 
 FileStatus ObjectDirectory::MoveTo(const base::FilePath& path) {
@@ -1061,7 +1134,8 @@ FileStatus ObjectDirectory::RemoveUnfinished(const base::FilePath& path) {
 }
 
 FileStatus ObjectDirectory::CleanupRoot(
-    const std::set<ObjectId>& live_directories) {
+    const std::set<ObjectId>& live_directories,
+    bool leave_strangers) {
   const int copy = HANDLE_EINTR(openat(directory_.GetPlatformFile(), ".",
                                       O_RDONLY | O_DIRECTORY | O_CLOEXEC));
   if (copy < 0) {
@@ -1089,17 +1163,22 @@ FileStatus ObjectDirectory::CleanupRoot(
     }
     ObjectId id;
     struct stat st;
-    if (!ParseId(name, &id) ||
-        fstatat(directory_.GetPlatformFile(), name.c_str(), &st,
+    if (!ParseId(name, &id)) {
+      status = FileStatus::kIntegrity;
+      break;
+    }
+    // Whoever reads it finds out what has become of it, and whom that concerns.
+    if (live_directories.contains(id)) {
+      continue;
+    }
+    if (fstatat(directory_.GetPlatformFile(), name.c_str(), &st,
                 AT_SYMLINK_NOFOLLOW) != 0) {
       status = FileStatus::kIntegrity;
       break;
     }
     if (S_ISDIR(st.st_mode)) {
-      if (!live_directories.contains(id)) {
-        obsolete.push_back(id);
-      }
-    } else if (S_ISREG(st.st_mode) && !live_directories.contains(id)) {
+      obsolete.push_back(id);
+    } else if (S_ISREG(st.st_mode)) {
       if (unlinkat(directory_.GetPlatformFile(), name.c_str(), 0) != 0) {
         status = FileStatus::kIo;
         break;
@@ -1115,7 +1194,8 @@ FileStatus ObjectDirectory::CleanupRoot(
   }
   for (const auto& id : obsolete) {
     status = RemoveChild(id);
-    if (status != FileStatus::kOk) {
+    if (status != FileStatus::kOk &&
+        !(leave_strangers && status == FileStatus::kIntegrity)) {
       return status;
     }
   }

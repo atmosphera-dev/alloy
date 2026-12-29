@@ -4,8 +4,10 @@
 #define BRAVE_ALLOY_SITE_RECORDS_SITE_PREF_STORE_IO_H_
 
 #include <map>
+#include <optional>
 #include <set>
 #include <vector>
+#include "base/functional/function_ref.h"
 #include "base/memory/raw_ptr.h"
 
 #include "brave/alloy/site_records/embed_list_settings.h"
@@ -82,24 +84,54 @@ class SitePrefStore final : public PersistentPrefStore {
  private:
   ~SitePrefStore() override;
   using Shards = std::map<std::string, base::DictValue>;
+  // Whether a setting |entry| of |key| that |owner| holds for |embedded| below |outer|
+  // is one to keep, or ends with the session.
+  using Keeps = base::FunctionRef<bool(const std::string& owner, std::string_view key,
+      const std::string& entry, const GURL& outer, const GURL& embedded)>;
   bool Admitted() const;
+  // The site's record is closed for damage. It keeps its settings on disk as they are,
+  // and all others go on without it.
+  bool ClosedForDamage(const RecordCapability& site) const;
+  bool ClosedForDamage(const std::string& owner) const;
+  size_t SitesClosedForDamage(std::string_view except) const;
   FileStatus Load();
+  // The settings of one site, or of the profile for an empty |owner|. kIntegrity also
+  // for settings that belong to somebody else.
+  FileStatus LoadShard(const std::string& owner, const RecordCapability& cap,
+                       std::optional<base::DictValue>* values) const;
   FileStatus Fail(FileStatus status);
   static FileStatus Split(const PrefValueMap& values, std::string_view key, const base::Value& value,
                    std::string_view excluding, Shards* shards, base::Value* retained,
-                   const content_settings::WebsiteSettingsRegistry* registry);
-  FileStatus Build(std::string_view excluding, Shards* shards, PrefValueMap* retained) const;
+                   const content_settings::WebsiteSettingsRegistry* registry, Keeps keeps);
+  FileStatus Build(const PrefValueMap& values, std::string_view excluding, Shards* shards,
+                   PrefValueMap* retained) const;
   static FileStatus BuildValues(const PrefValueMap& values, std::string_view excluding,
                         Shards* shards, PrefValueMap* retained,
-                        const content_settings::WebsiteSettingsRegistry* registry = nullptr);
+                        const content_settings::WebsiteSettingsRegistry* registry, Keeps keeps);
   FileStatus Prepare(const Shards& shards, std::string_view excluding,
                      std::map<std::string, std::string>* buffers,
                      std::vector<SettingsReplacement>* replacements);
+  // Hands |write| what of |values| differs from the disk, and says what of them is left
+  // for this session. Damage that this finds costs its site only: the others are written
+  // without it. |write| runs again for what that changes for them, also after it has
+  // succeeded, so that nothing is left to correct once this returns OK.
+  FileStatus Publish(const PrefValueMap& values, std::string_view excluding, PrefValueMap* retained,
+      base::FunctionRef<FileStatus(base::span<const SettingsReplacement>)> write);
+  // Notes down what is on the disk now. A damaged site still has what it had.
+  void Persisted(Shards shards);
+  // Puts what the damaged sites have stored under |key| in the place of what |values| has
+  // for them, and says whether that is something else.
+  bool KeepStored(std::string_view key, PrefValueMap* values) const;
+  void SaveSoon();
   FileStatus FlushImpl();
   FileStatus RetireSelectedRecord(const RecordInfo& record, base::UnguessableToken* ticket,
                                  std::optional<int64_t> unchanged_visit);
+  // kIntegrity if a damaged site has a part in it that is not stored. The parts of the
+  // others are saved and installed all the same.
   FileStatus PublishValue(std::string_view key, base::Value value, PreferredVersion* published);
   FileStatus ReplaceFirstPartyEmbeds(const std::string& outer, base::ListValue embedded);
+  // An OK is about the list of |outer|, which a site that was closed meanwhile has not saved.
+  FileStatus AnswerFor(const std::string& outer, FileStatus status) const;
   static bool ConsideredFirstParty(const PrefValueMap& values, const GURL& outer, const GURL& embedded);
   PreferredVersion Version(std::string_view key) const;
   void AdvanceRevision(std::string_view key);

@@ -63,11 +63,18 @@ DELETE_WATCHED = ("openBucket().then(bucket=>Promise.all(['sdmark_watched','sdma
                   "answered(requested(bucket.indexedDB.deleteDatabase(name))))))")
 DROP_ROUNDS = 5
 # Runs with pages that navigate without a pause, how often each page does, and after how many
-# documents the profile is damaged.
+# documents one site is damaged.
 MOVING_RUNS, MOVES, MOVES_BEFORE_DAMAGE = 5, 150, 20
 # What a profile that damage closed may give as the reason: an I/O or an integrity error, see cef_types.h.
 # "Cancelled" is no reason.
 DAMAGE_RESULTS = (4, 5)
+# What a page of a damaged site gets when it is opened: ERR_NETWORK_ACCESS_DENIED.
+REFUSED = -138
+# How a profile with one damaged file may end. Anything else is an error.
+FINE, SITE_LOST, PROFILE_REFUSED = 'all sites fine', 'one site lost', 'profile refused'
+WAYS = ('changed', 'cut', 'removed')
+# How many damaged files of the `each-file` group are put back afterwards.
+RESTORED = 4
 
 WRITERS = r'''
 // Runs in pages, workers and service workers. One key per writer in each store.
@@ -164,11 +171,18 @@ async function readMemory(){
     // The server gives every request another answer, so an old one comes from the cache.
     http:await(await fetch('/cacheable')).text()}}
 // A damaged store may answer with an error or end the page, but never with "nothing there".
+// Several writers make a table with the host.
 async function reportDamaged(){
-  const {writer,run}=Object.fromEntries(new URLSearchParams(location.search));let found;
-  try{found=await storeOf(writer).read(writerKey(writer))}catch(error){found='error '+error.name}
+  const {writer,run}=Object.fromEntries(new URLSearchParams(location.search));
+  const read=async one=>{try{return await storeOf(one).read(writerKey(one))}catch(error){return 'error '+error.name}};
+  let found;if(!writer.includes(','))found=await read(writer);
+  else{found={host:location.hostname,values:{}};for(const one of writer.split(','))found.values[one]=await read(one)}
   await(await fetch('/report',{method:'POST',body:JSON.stringify({run,found})})).text();
-  document.title='ALLOY_ENCRYPTED:1:finish'}
+  document.title='ALLOY_ENCRYPTED:1:done'}
+// A document that commits and leaves for the next one at once. Its write opens the stored files of its site.
+async function moveOn(next){localStorage.sdmark_moving=next;
+  await putIn(indexedDB,writerKey('page-idb'),'sdmark_moving_'+next);
+  if(next)location.replace(next);else document.title='ALLOY_ENCRYPTED:1:done'}
 // How a promise ended. The limit only ends a run that hangs.
 const answered=promise=>Promise.race([promise.then(()=>'answer',error=>'error '+error?.name),
   new Promise(resolve=>setTimeout(()=>resolve('no answer'),20000))]);
@@ -327,9 +341,8 @@ def moving_document(query, hooks):
     run, number = query['run'][0], int(query.get('n', ['0'])[0])
     if hook := hooks.get(run):
         hook(number)
-    leave = (f"location.replace('/moving?run={run}&n={number+1}')" if number < MOVES
-             else "document.title='ALLOY_ENCRYPTED:1:finish'")
-    return f'<!doctype html><script>localStorage.sdmark_moving={number};{leave}</script>'
+    following = f"'/moving?run={run}&n={number+1}'" if number < MOVES else "''"
+    return f'<!doctype html><script src="/writers.js"></script><script>moveOn({following})</script>'
 
 
 def ack_key(host, writer, tag):
@@ -419,8 +432,8 @@ def damage_all(profile):
             pass
 
 
-def damage_after(needed, profile):
-    """A hook for `on_move` that damages this profile once, when a page asks for document `needed`. Requests
+def damage_after(needed, folder):
+    """A hook for `on_move` that damages the files in this folder once, when a page asks for document `needed`. Requests
     have threads of their own, and one can still be running when the next run has begun."""
     lock, done = threading.Lock(), []
 
@@ -431,13 +444,34 @@ def damage_after(needed, profile):
                 done.append(number)
         # Without the lock, so that the other page goes on navigating meanwhile.
         if first:
-            damage_all(profile)
+            damage_all(folder)
     return on_move
 
 
-def met_while_navigating(closed, needed):
-    """Whether a profile closed itself with an error after its pages had committed `needed` documents."""
-    return bool(closed) and closed['result'] in DAMAGE_RESULTS and closed['moves'] >= needed
+def refused_hosts(errors):
+    """The sites whose pages could not be opened because of their damage."""
+    return {urlsplit(error['url']).hostname for error in errors if error['code'] == REFUSED}
+
+
+def each_file_end(found, hosts, value, events):
+    """What one damaged file led to, from the tables of the pages. A damaged store may answer with an error, or
+    the page ends without a report and its site cannot be opened again. Nothing is ever empty."""
+    if 'refused' in events:
+        return PROFILE_REFUSED
+    if 'closed' in events:
+        return PROFILE_REFUSED if events['closed'][0]['result'] in DAMAGE_RESULTS else 'closed without a reason'
+    if 'renderer-gone' in events:
+        return 'a renderer was ended'
+    if any(answer != value and not str(answer).startswith('error') for page in found for answer in page['values'].values()):
+        return 'empty store'
+    if [event['result'] for event in events.get('locked', ())] != [0]:
+        return 'lock with an error'
+    whole = {page['host'] for page in found if set(page['values'].values()) == {value}}
+    reported, refused = {page['host'] for page in found}, refused_hosts(events.get('load-error', ()))
+    if set(hosts)-reported-refused:
+        return 'a page ended without a reason'
+    lost = set(hosts)-whole | refused
+    return FINE if not lost else SITE_LOST if len(lost) == 1 else 'several sites lost'
 
 
 def outcome(found, value, unlocked):
@@ -497,11 +531,18 @@ class Whole:
     def boolean(self, row, case, kind, ok, found=None):
         self.results.append(dict(row=row, case=case, url='', kind=kind, ok=bool(ok), expected=True, found=found))
 
+    def events(self, name):
+        """The native events of a finished phase, by kind."""
+        lines, events = (self.root/('data-'+name)/'stdio.log').read_text().splitlines(), {}
+        for line in lines:
+            if line.startswith('ENCRYPTED_EVENT '):
+                event = json.loads(line[16:])
+                events.setdefault(event['event'], []).append(event)
+        return events
+
     def event(self, name, event):
-        """One native event of a finished phase."""
-        lines = (self.root/('data-'+name)/'stdio.log').read_text().splitlines()
-        return next((found for found in (json.loads(line[16:]) for line in lines if line.startswith('ENCRYPTED_EVENT '))
-                     if found['event'] == event), None)
+        """The first native event of this kind."""
+        return self.events(name).get(event, [None])[0]
 
     def keys(self, tag, urls=None, contexts=tuple(CONTEXTS)):
         return [ack_key(urlsplit(url).netloc, writer, tag) for url in urls or self.urls for writer in writers(url, contexts)]
@@ -757,7 +798,7 @@ class Whole:
                                      ok=bool(answer) and set(answer) == {value}, expected=value, found=answer))
             outcomes = {}
             for number, file in enumerate(spread(files, DAMAGED_FILES)):
-                way, run = ('changed', 'cut', 'removed')[number % 3], f'damaged-{name}-{number}'
+                way, run = WAYS[number % 3], f'damaged-{name}-{number}'
                 copy = self.root/run
                 shutil.copytree(original, copy)
                 damage(copy/file, way)
@@ -781,24 +822,110 @@ class Whole:
                 shutil.rmtree(copy)
             self.reports.append(f'damage {name}: {len(files)} files, {outcomes}')
             self.boolean(10, 'control: damage behind the password is noticed', name, outcomes.get('error'), outcomes)
-        self.damaged_while_navigating(original, page)
+        # The files that the page of the last store changed are those of its site and a few of the profile.
+        folder = self.site_folder(files)
+        self.damaged_while_navigating(original, page, folder)
+        self.started_again(original, page, folder)
 
-    def damaged_while_navigating(self, original, page):
-        """Two pages commit one document after the other. Damage comes in between, so a commit is always near."""
+    @staticmethod
+    def site_folder(files):
+        """The folder with most of these files. Each site has one of its own."""
+        folders = [str(Path(file).parent) for file in files]
+        return max(sorted(set(folders)), key=folders.count)
+
+    def damaged_while_navigating(self, original, page, folder):
+        """Pages of two sites commit one document after the other. Damage of one site comes in between, so a commit
+        is always near. Its page ends and cannot be opened again; the other one goes on to its last document."""
+        other, lost = self.urls[1], urlsplit(page).hostname
         for number in range(MOVING_RUNS):
             run, copy = f'moving-{number}', self.root/f'moving-{number}'
             shutil.copytree(original, copy)
-            WriterHandler.on_move[run] = damage_after(MOVES_BEFORE_DAMAGE, copy)
+            WriterHandler.on_move[run] = damage_after(MOVES_BEFORE_DAMAGE, copy/folder)
             try:
-                self.phase(run, 'data-damaged', copy, None, urls=[f'{page}moving?run={run}']*2)
+                self.phase(run, 'data-damaged', copy, None, urls=[f'{url}moving?run={run}' for url in (page, other)])
             finally:
                 del WriterHandler.on_move[run]
-            closed = self.event(run, 'closed')
-            self.boolean(10, 'damage while pages navigate closes the profile with an error', run,
-                         met_while_navigating(closed, MOVES_BEFORE_DAMAGE), closed)
-            gone = self.event(run, 'renderer-gone')
+            events = self.events(run)
+            self.boolean(10, 'damage while pages navigate ends the pages of that site only', run,
+                         refused_hosts(events.get('load-error', ())) == {lost} and 'closed' not in events, events.get('load-error'))
+            self.boolean(10, 'the profile goes on and locks without an error', run,
+                         [event['result'] for event in events.get('locked', ())] == [0], events.get('locked'))
+            gone = events.get('renderer-gone')
             self.boolean(10, 'no page is ended as hostile meanwhile', run, not gone, gone)
             shutil.rmtree(copy, ignore_errors=True)  # A last request may still be at it.
+
+    def started_again(self, original, page, folder):
+        """The user deletes a damaged site. In the same run it opens as a new one, and the other site keeps everything."""
+        copy, run, other = self.root/'started-again', 'started-again', self.urls[1]
+        shutil.copytree(original, copy)
+        value, mine = f'{MARK}_fresh', writers(page, ('page',))
+        self.phase(run+'-seed', 'data-open', copy, self.steps(['open', ''], ['each', '', 'written', dict(
+            only=[other], expression=f'writeOnce({json.dumps(mine)},{json.dumps(value)})')], ['command', 'finish', 'locked']),
+            urls=[page, other])
+        damage_all(copy/folder)
+        table = lambda url, name: f"{url}damaged?writer={','.join(mine)}&run={name}"
+        self.phase(run, 'data-damaged', copy, None, urls=[table(page, run), table(other, run)],
+                   env=dict(ALLOY_ENCRYPTED_RESET=table(page, run+'-new')))
+        events = self.events(run)
+        self.boolean(10, 'a damaged site is refused until it is deleted', run,
+                     refused_hosts(events.get('load-error', ())) == {urlsplit(page).hostname}, events.get('load-error'))
+        with WriterHandler.lock:
+            before, after = (list(WriterHandler.reports.get(name, ())) for name in (run, run+'-new'))
+        self.boolean(10, 'the other site has everything beside the damaged one', run,
+                     [table['values'] for table in before if table['host'] == urlsplit(other).hostname] == [dict.fromkeys(mine, value)], before)
+        self.boolean(10, 'a deleted damaged site opens as a new one', run,
+                     [table['values'] for table in after] == [dict.fromkeys(mine)], after)
+        got = self.phase(run+'-later', 'data-open', copy, self.steps(['open', ''],
+            ['each', '', 'fresh', dict(only=[page], expression=f'writeOnce({json.dumps(mine)},{json.dumps(value)})')],
+            ['command', 'finish', 'locked']), urls=[page, other])
+        got = self.phase(run+'-kept', 'data-open', copy, self.steps(['open', ''],
+            ['each', '', 'left', dict(expression=f'readWriters({json.dumps(mine)})')], ['command', 'finish', 'locked']), urls=[page, other])
+        self.results += self.values(10, 'both sites keep their data after that', got['left'], value)
+
+    def each_file(self):
+        """Every file of a small profile, one after the other. Damage in it costs nothing, exactly one site, or the
+        profile, and the other sites have everything."""
+        sites, value = [self.urls[2], self.urls[1], self.urls[3]], f'{MARK}_intact'
+        mine, hosts = writers(sites[0], ('page',)), [urlsplit(url).hostname for url in sites]
+        original = self.profile('each-file')
+        self.phase('each-file-fill', 'data-create', original, self.steps(['open', ''], ['each', '', 'written', dict(
+            expression=f'writeOnce({json.dumps(mine)},{json.dumps(value)})')], ['command', 'finish', 'locked']), urls=sites)
+
+        def look(run, profile):
+            self.phase(run, 'data-damaged', profile, None,
+                       urls=[f"{url}damaged?writer={','.join(mine)}&run={run}" for url in sites])
+            with WriterHandler.lock:
+                found = list(WriterHandler.reports.get(run, ()))
+            return each_file_end(found, hosts, value, self.events(run)), found
+        end, found = look('each-file-intact', shutil.copytree(original, self.root/'each-file-intact-copy'))
+        self.results.append(dict(row=10, case='control: the profile before the damage', url='', kind='each-file',
+                                 ok=end == FINE, expected=FINE, found=found if end != FINE else end))
+        ends, restored, files = {}, 0, sorted(self.hashes(original))
+        for number, file in enumerate(files):
+            way, run, copy = WAYS[number % 3], f'each-file-{number}', self.root/f'each-file-{number}'
+            shutil.copytree(original, copy)
+            damage(copy/file, way)
+            folder = Path(file).parent
+            before = {name:digest for name, digest in self.hashes(copy).items() if Path(name).parent == folder}
+            end, found = look(run, copy)
+            ends[end] = ends.get(end, 0)+1
+            self.results.append(dict(row=10, case='every file: '+way, url=file, kind='each-file',
+                                     ok=end in (FINE, SITE_LOST, PROFILE_REFUSED), expected='fine, one site or refused',
+                                     found=end if end in (FINE, SITE_LOST, PROFILE_REFUSED) else [end, found]))
+            if end == SITE_LOST:
+                after = {name:digest for name, digest in self.hashes(copy).items() if Path(name).parent == folder}
+                self.results.append(dict(row=10, case='the files of a lost site stay as they are', url=file, kind='each-file',
+                                         ok=after == before, expected=True, found=after == before))
+                if restored < RESTORED:
+                    restored += 1
+                    shutil.copy2(original/file, copy/file)
+                    end, found = look(run+'-restored', copy)
+                    self.results.append(dict(row=10, case='a lost site is back once its file is', url=file, kind='each-file',
+                                             ok=end == FINE, expected=FINE, found=end if end == FINE else [end, found]))
+            shutil.rmtree(copy)
+        self.reports.append(f'each file: {len(files)} files, {ends}')
+        for end in (SITE_LOST, PROFILE_REFUSED):
+            self.boolean(10, 'control: some files cost '+end, 'each-file', ends.get(end), ends)
 
     def closed_with_error(self, run, file, name):
         """Whether the profile closed by itself. It then has to say why."""
@@ -874,7 +1001,7 @@ class Whole:
 
 GROUPS = {'writing': Whole.writing, 'decay': Whole.decay, 'session': Whole.session, 'embedded': Whole.embedded,
           'memory': Whole.memory, 'dropped': Whole.dropped, 'last-moment': Whole.last_moment,
-          'damaged': Whole.damaged, 'full': Whole.full, 'many': Whole.many}
+          'damaged': Whole.damaged, 'each-file': Whole.each_file, 'full': Whole.full, 'many': Whole.many}
 
 
 def run(out, evidence, profile_hashes, groups=None):

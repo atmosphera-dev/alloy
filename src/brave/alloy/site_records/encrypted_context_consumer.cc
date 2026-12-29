@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -122,6 +123,7 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
         // A lock that gave up on a store is reported there and does not end the run.
         measured_(phase_ == "data-measured") {
     if (data_) {
+      if (const char* reset = std::getenv("ALLOY_ENCRYPTED_RESET")) reset_ = reset;
       OpenDataProfiles(path);
       return;
     }
@@ -157,8 +159,18 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
                 static_cast<int>(status), code);
   }
   // Every committed document of a page that navigates without a pause.
-  void OnLoadStart(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, TransitionType) override {
-    if (damaged_ && frame->IsMain() && frame->GetURL().ToString().find("/moving") != std::string::npos) ++moves_;
+  void OnLoadStart(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, TransitionType) override {
+    if (!damaged_ || !frame->IsMain()) return;
+    const auto url = frame->GetURL().ToString();
+    shown_[browser->GetIdentifier()] = url;
+    if (url.find("/moving") != std::string::npos) ++moves_;
+  }
+  void OnLoadError(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, ErrorCode code,
+                   const CefString&, const CefString& url) override {
+    if (!damaged_ || !frame->IsMain() || code == ERR_ABORTED) return;
+    std::printf("ENCRYPTED_EVENT {\"event\":\"load-error\",\"url\":\"%s\",\"code\":%d}\n",
+                url.ToString().c_str(), static_cast<int>(code));
+    PageDone(browser->GetIdentifier());
   }
   void ReleaseRuntime() {
     // Retained SDK objects must leave the live CEF runtime before CefShutdown.
@@ -203,6 +215,18 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
   void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
     ++closed_;
     std::printf("ENCRYPTED_EVENT {\"event\":\"browser-closed\",\"id\":%d}\n", browser->GetIdentifier());
+    // Damage ended this page. Opening it again has to say so.
+    if (damaged_ && !finishing_ && !quitting_ && profile_->GetState() == ALLOY_PROFILE_UNLOCKED) {
+      const auto id = browser->GetIdentifier();
+      if (const auto url = shown_[id]; !url.empty()) {
+        CefPostTask(TID_UI, base::BindOnce([](CefRefPtr<Consumer> self, std::string url, int closed) {
+          self->OpenSites(self->context_, {url}, "");
+          self->PageDone(closed);
+        }, CefRefPtr<Consumer>(this), url, id));
+      } else {
+        PageDone(id);
+      }
+    }
     // An ordinary quit: the pages close, no explicit profile lock is requested.
     if (drop_ && closed_ == static_cast<int>(browsers_.size())) {
       // The browsers let go of the context a little later than this.
@@ -221,6 +245,11 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     const auto raw = title.ToString();
     const std::string prefix = "ALLOY_ENCRYPTED:";
     if (!raw.starts_with(prefix)) return;
+    // Every page of a damaged profile says this for itself.
+    if (damaged_ && raw == prefix + "1:done") {
+      CefPostTask(TID_UI, base::BindOnce(&Consumer::PageDone, CefRefPtr<Consumer>(this), browser->GetIdentifier()));
+      return;
+    }
     const auto separator = raw.find(':', prefix.size());
     Check(separator != std::string::npos, "control sequence present");
     const auto serial = raw.substr(prefix.size(), separator-prefix.size());
@@ -330,9 +359,22 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
       CefWindowInfo window;
       window.SetAsWindowless(0);
       window.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
-      Check(CefBrowserHost::CreateBrowser(window, this, url + suffix, CefBrowserSettings(), nullptr, context) ||
-                damaged_, "data site browser");
+      const bool created = CefBrowserHost::CreateBrowser(window, this, url + suffix, CefBrowserSettings(), nullptr, context);
+      Check(created || damaged_, "data site browser");
+      if (created) ++open_pages_;
     }
+  }
+  /// Every page of a damaged profile ends in one of three ways: it has reported, it was
+  /// ended, or it could not be loaded. After the last one the user may start the damaged
+  /// site again, and then the run is over.
+  void PageDone(int browser) {
+    if (!done_pages_.insert(browser).second || --open_pages_ > 0) return;
+    if (!reset_.empty()) {
+      Check(profile_->DeleteSiteRecord(first_, new DeleteReply([self = CefRefPtr<Consumer>(this),
+          url = std::exchange(reset_, {})] { self->OpenSites(self->context_, {url}, ""); })), "damaged site deletion queued");
+      return;
+    }
+    FinishData();
   }
   void OpenOther() {
     if (!other_profile_) return;
@@ -436,6 +478,7 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     Check(profile_->LockAsync(new LockReply([start, any_result = damaged_ || measured_](auto result) {
       std::printf("ENCRYPTED_EVENT {\"event\":\"locked\",\"result\":%d,\"milliseconds\":%lld}\n",
                   static_cast<int>(result), MillisecondsSince(start));
+      // The driver judges the result of a damaged profile.
       Check(result == ALLOY_SETTINGS_OK || any_result, "data profile locked");
       CefQuitMessageLoop();
     })), "data lock queued");
@@ -629,6 +672,12 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
   unsigned long last_control_ = 0;
   std::map<int, unsigned long> close_controls_;
   int closed_ = 0, moves_ = 0;
+  // Of a damaged profile: what each page shows, and which pages have come to their end.
+  std::map<int, std::string> shown_;
+  std::set<int> done_pages_;
+  int open_pages_ = 0;
+  // What to open once the damaged site, which is the first one, has been deleted.
+  std::string reset_;
   IMPLEMENT_REFCOUNTING(Consumer);
 };
 }  // namespace

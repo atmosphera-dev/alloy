@@ -1,0 +1,495 @@
+// SPDX-FileCopyrightText: 2026 Alex Indigo
+// SPDX-License-Identifier: LGPL-3.0-or-later
+// Which trees an update carries, and that they are enough for the app.
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <map>
+#include <memory>
+#include <random>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "base/strings/string_number_conversions.h"
+#include "base/unguessable_token.h"
+#include "brave/alloy/guest/accessibility/model.h"
+#include "brave/alloy/guest/accessibility/tree_stream.h"
+#include "testing/gtest/include/gtest/gtest.h"
+#include "ui/accessibility/ax_node_data.h"
+
+namespace alloy::guest::accessibility {
+namespace {
+constexpr int kRoot = 1, kArea = 2, kText = 3;
+using Scroll = std::pair<int, int>;
+
+// One frame of a page as its renderer knows it: a root, a scrolling area and
+// whatever is added to them.
+struct Frame {
+  ui::AXTreeID id, parent;
+  std::map<int, ui::AXNodeData> nodes;
+  int focus = 0, next = 4;
+
+  Frame(ui::AXTreeID id, ui::AXTreeID parent) : id(id), parent(parent) {
+    Add(0, kRoot, gfx::RectF(0, 0, 800, 600));
+    Add(kRoot, kArea, gfx::RectF(10, 20, 700, 500));
+    Add(kRoot, kText, gfx::RectF(5, 5, 100, 20), kRoot);
+  }
+  void Add(int under, int node, const gfx::RectF& bounds, int container = 0) {
+    auto& data = nodes[node];
+    data.id = node;
+    data.role = node == kRoot ? ax::mojom::Role::kRootWebArea : ax::mojom::Role::kGroup;
+    data.relative_bounds.bounds = bounds;
+    data.relative_bounds.offset_container_id = container;
+    if (under) nodes.at(under).child_ids.push_back(node);
+  }
+  int AddHost(int under, const ui::AXTreeID& child, const gfx::RectF& bounds, int container = 0) {
+    const int node = next++;
+    Add(under, node, bounds, container);
+    nodes.at(node).role = ax::mojom::Role::kIframe;
+    nodes.at(node).AddChildTreeId(child);
+    return node;
+  }
+  int ParentOf(int node) const {
+    for (const auto& [above, data] : nodes)
+      if (std::ranges::find(data.child_ids, node) != data.child_ids.end()) return above;
+    return 0;
+  }
+  void Drop(int node) {
+    for (int child : std::vector<int>(nodes.at(node).child_ids)) Drop(child);
+    if (const int under = ParentOf(node)) std::erase(nodes.at(under).child_ids, node);
+    if (focus == node) focus = 0;
+    nodes.erase(node);
+  }
+  ui::AXTreeUpdate Data() const {
+    ui::AXTreeUpdate update;
+    update.has_tree_data = true;
+    update.tree_data.tree_id = id;
+    update.tree_data.parent_tree_id = parent;
+    update.tree_data.focus_id = focus;
+    update.tree_data.loaded = true;
+    return update;
+  }
+  // |from| and what is in it, parents first.
+  ui::AXTreeUpdate Part(int from) const {
+    auto update = Data();
+    if (from == kRoot) update.root_id = kRoot;
+    std::vector<int> work{from};
+    for (size_t i = 0; i < work.size(); ++i) {
+      update.nodes.push_back(nodes.at(work[i]));
+      for (int child : nodes.at(work[i]).child_ids) work.push_back(child);
+    }
+    return update;
+  }
+  ui::AXUpdatesAndEvents Message(ui::AXTreeUpdate update) const {
+    ui::AXUpdatesAndEvents message;
+    message.ax_tree_id = id;
+    message.updates.push_back(std::move(update));
+    return message;
+  }
+  ui::AXUpdatesAndEvents Whole() const { return Message(Part(kRoot)); }
+};
+ui::AXTreeID Id(uint64_t number) {
+  return ui::AXTreeID::FromToken(base::UnguessableToken::CreateForTesting(1, number));
+}
+base::DictValue Framed(base::DictValue update, uint64_t sequence, bool snapshot) {
+  update.Set("sequence", base::NumberToString(sequence)); update.Set("snapshot", snapshot);
+  update.Set("document", "1"); update.Set("geometry", "2"); update.Set("capture_us", "3");
+  update.Set("root_tree", Id(1).ToString()); update.Set("view_focused", true);
+  update.Set("scale", 1.0); update.Set("events", base::ListValue());
+  return update;
+}
+std::set<std::string> Trees(const base::DictValue& update) {
+  std::set<std::string> ids;
+  for (const auto& tree : *update.FindList("trees")) ids.insert(*tree.GetDict().FindString("id"));
+  return ids;
+}
+std::set<std::string> Removed(const base::DictValue& update) {
+  std::set<std::string> ids;
+  for (const auto& id : *update.FindList("removed")) ids.insert(id.GetString());
+  return ids;
+}
+std::set<std::string> Names(std::initializer_list<uint64_t> numbers) {
+  std::set<std::string> ids;
+  for (auto number : numbers) ids.insert(Id(number).ToString());
+  return ids;
+}
+void Rename(TreeStream& trees, Frame& frame, int node, const std::string& name) {
+  frame.nodes.at(node).AddStringAttribute(ax::mojom::StringAttribute::kName, name);
+  auto update = frame.Data();
+  update.nodes.push_back(frame.nodes.at(node));
+  ASSERT_TRUE(trees.Update(frame.Message(std::move(update))));
+}
+void Place(TreeStream& trees, Frame& frame, int node, const gfx::RectF& bounds) {
+  frame.nodes.at(node).relative_bounds.bounds = bounds;
+  ui::AXLocationAndScrollUpdates changes;
+  changes.location_changes.emplace_back(node, frame.nodes.at(node).relative_bounds);
+  ASSERT_TRUE(trees.Location(frame.id, changes));
+}
+
+// A main frame (1) with a frame (2) in its scrolling area, and one (3) in that.
+class GuestAccessibilityUpdate : public testing::Test {
+ protected:
+  void SetUp() override {
+    outer_ = main_.AddHost(kArea, middle_.id, gfx::RectF(30, 40, 300, 200), kArea);
+    inner_ = middle_.AddHost(kArea, last_.id, gfx::RectF(3, 4, 100, 50), kArea);
+    for (const auto* frame : {&main_, &middle_, &last_}) ASSERT_TRUE(trees_.Update(frame->Whole()));
+    EXPECT_EQ(Names({1, 2, 3}), Trees(trees_.Snapshot()));
+    EXPECT_TRUE(Trees(trees_.Delta()).empty());
+  }
+  TreeStream trees_;
+  Frame main_{Id(1), ui::AXTreeIDUnknown()}, middle_{Id(2), Id(1)}, last_{Id(3), Id(2)};
+  int outer_ = 0, inner_ = 0;
+};
+
+TEST_F(GuestAccessibilityUpdate, AChangedTextSendsItsTreeOnly) {
+  Rename(trees_, main_, kText, "main");
+  EXPECT_EQ(Names({1}), Trees(trees_.Delta()));
+  Rename(trees_, last_, kText, "last");
+  EXPECT_EQ(Names({3}), Trees(trees_.Delta()));
+  EXPECT_TRUE(Trees(trees_.Delta()).empty());
+}
+TEST_F(GuestAccessibilityUpdate, OneOfManyFramesTravelsAlone) {
+  std::vector<Frame> frames;
+  for (uint64_t i = 10; i < 40; ++i) {
+    frames.emplace_back(Id(i), main_.id);
+    main_.AddHost(kArea, Id(i), gfx::RectF(0, i, 10, 10));
+  }
+  ASSERT_TRUE(trees_.Update(main_.Whole()));
+  for (const auto& frame : frames) ASSERT_TRUE(trees_.Update(frame.Whole()));
+  EXPECT_EQ(31u, Trees(trees_.Delta()).size());  // The frames and their page, not the two that lie elsewhere.
+  Rename(trees_, frames[7], kText, "seven");
+  EXPECT_EQ(Names({17}), Trees(trees_.Delta()));
+}
+TEST_F(GuestAccessibilityUpdate, WhatIsInAMovedFrameGoesAlong) {
+  Place(trees_, main_, outer_, gfx::RectF(31, 40, 300, 200));
+  EXPECT_EQ(Names({1, 2, 3}), Trees(trees_.Delta()));
+  Place(trees_, middle_, inner_, gfx::RectF(3, 5, 100, 50));
+  EXPECT_EQ(Names({2, 3}), Trees(trees_.Delta()));
+  Place(trees_, main_, kText, gfx::RectF(6, 5, 100, 20));
+  EXPECT_EQ(Names({1}), Trees(trees_.Delta()));
+}
+TEST_F(GuestAccessibilityUpdate, EveryTreeThatIsGoneIsNamed) {
+  trees_.Prune([](const ui::AXTreeID& id) { return id == Id(1); });
+  auto update = trees_.Delta();
+  EXPECT_EQ(Names({2, 3}), Removed(update));
+  EXPECT_TRUE(Trees(update).empty());
+  EXPECT_TRUE(Removed(trees_.Delta()).empty());
+  trees_.Clear();
+  EXPECT_EQ(Names({1}), Removed(trees_.Delta()));
+}
+TEST_F(GuestAccessibilityUpdate, ATreeThatIsDescribedAgainIsSentAgain) {
+  trees_.Remove(last_.id);
+  ASSERT_TRUE(trees_.Update(last_.Whole()));
+  auto update = trees_.Delta();
+  EXPECT_EQ(Names({3}), Trees(update));
+  EXPECT_TRUE(Removed(update).empty());
+}
+TEST_F(GuestAccessibilityUpdate, BoundsThatBecomeAvailableConcernEveryTree) {
+  EXPECT_EQ(3u, Trees(trees_.Delta(1, false)).size());
+  EXPECT_TRUE(Trees(trees_.Delta(1, false)).empty());
+  EXPECT_EQ(3u, Trees(trees_.Delta(1, true)).size());
+  EXPECT_EQ(3u, Trees(trees_.Delta(2, true)).size());
+}
+
+TEST_F(GuestAccessibilityUpdate, PlacementChangesWithEveryValueOnTheWayToTheRoot) {
+  struct Case { const char* name; Frame* frame; int node; std::function<void(ui::AXNodeData&)> change; };
+  const auto scroll = [](ui::AXNodeData& data) {
+    data.AddIntAttribute(ax::mojom::IntAttribute::kScrollX, 0);
+    data.AddIntAttribute(ax::mojom::IntAttribute::kScrollY, 7);
+  };
+  const auto move = [](ui::AXNodeData& data) { data.relative_bounds.bounds.Offset(1, 0); };
+  const auto turn = [](ui::AXNodeData& data) {
+    data.relative_bounds.transform = std::make_unique<gfx::Transform>(gfx::Transform::MakeScale(0.5f));
+  };
+  const auto loosen = [](ui::AXNodeData& data) { data.relative_bounds.offset_container_id = 0; };
+  const auto forget = [](ui::AXNodeData& data) {
+    data.RemoveStringAttribute(ax::mojom::StringAttribute::kChildTreeId);
+  };
+  for (auto& [name, frame, node, change] : std::vector<Case>{
+           {"host moves", &middle_, inner_, move}, {"host is transformed", &middle_, inner_, turn},
+           {"host has another container", &middle_, inner_, loosen},
+           {"container moves", &middle_, kArea, move}, {"container scrolls", &middle_, kArea, scroll},
+           {"container is transformed", &middle_, kArea, turn}, {"root scrolls", &middle_, kRoot, scroll},
+           {"outer host moves", &main_, outer_, move}, {"outer container scrolls", &main_, kArea, scroll},
+           {"outer root moves", &main_, kRoot, move}, {"host holds the frame no more", &middle_, inner_, forget}}) {
+    SCOPED_TRACE(name);
+    const auto before = trees_.PlacementOf(last_.id);
+    EXPECT_TRUE(before.reaches_root);
+    const auto original = frame->nodes.at(node);
+    change(frame->nodes.at(node));
+    ASSERT_TRUE(trees_.Update(frame->Message(frame->Part(node))));
+    EXPECT_NE(before, trees_.PlacementOf(last_.id));
+    frame->nodes.at(node) = original;
+    ASSERT_TRUE(trees_.Update(frame->Message(frame->Part(node))));
+    EXPECT_EQ(before, trees_.PlacementOf(last_.id));
+  }
+}
+TEST_F(GuestAccessibilityUpdate, PlacementIgnoresWhatDoesNotMoveTheFrame) {
+  const auto before = trees_.PlacementOf(last_.id);
+  Rename(trees_, main_, outer_, "a name");
+  Rename(trees_, last_, kText, "a text");
+  Place(trees_, main_, kText, gfx::RectF(1, 2, 3, 4));
+  Place(trees_, last_, kArea, gfx::RectF(1, 2, 3, 4));
+  EXPECT_EQ(before, trees_.PlacementOf(last_.id));
+}
+TEST_F(GuestAccessibilityUpdate, PlacementKnowsWhereARectangleWithoutSizeTakesItFrom) {
+  // The content of a host is what a page shows instead of the frame.
+  middle_.Add(inner_, 50, gfx::RectF(1, 1, 20, 20));
+  middle_.nodes.at(inner_).relative_bounds.bounds = gfx::RectF(3, 4, 0, 0);
+  ASSERT_TRUE(trees_.Update(middle_.Whole()));
+  auto before = trees_.PlacementOf(last_.id);
+  Place(trees_, middle_, 50, gfx::RectF(1, 1, 30, 20));
+  EXPECT_NE(before, trees_.PlacementOf(last_.id));
+  middle_.Drop(50);
+  ASSERT_TRUE(trees_.Update(middle_.Whole()));
+  before = trees_.PlacementOf(last_.id);
+  // No container of the host any more, but still around it.
+  middle_.nodes.at(inner_).relative_bounds.offset_container_id = 0;
+  ASSERT_TRUE(trees_.Update(middle_.Whole()));
+  before = trees_.PlacementOf(last_.id);
+  Place(trees_, middle_, kArea, gfx::RectF(10, 20, 70, 50));
+  EXPECT_NE(before, trees_.PlacementOf(last_.id));
+}
+TEST_F(GuestAccessibilityUpdate, PlacementOfAFrameWithoutAWayToTheRootIsNone) {
+  trees_.Remove(middle_.id);
+  EXPECT_FALSE(trees_.PlacementOf(last_.id).reaches_root);
+  EXPECT_FALSE(trees_.Bounds(last_.id, kText));
+  EXPECT_EQ(Names({3}), Trees(trees_.Delta()));  // Its bounds are not available any more.
+  EXPECT_FALSE(trees_.PlacementOf(Id(77)).reaches_root);
+}
+
+// A page that changes at random. Everything it does reaches both streams alike.
+class RandomPage {
+ public:
+  RandomPage(unsigned seed, TreeStream& sender, TreeStream& reference)
+      : random_(seed), sender_(sender), reference_(reference) {
+    frames_.emplace(Id(1), Frame(Id(1), ui::AXTreeIDUnknown()));
+    Describe(Id(1));
+  }
+  bool ready() const { return ready_; }
+  double scale() const { return scale_; }
+  size_t size() const { return described_.size(); }
+  void Step() {
+    switch (Up(12)) {
+      case 0: Text(); break;
+      case 1: case 2: Move(); break;
+      case 3: ScrollArea(); break;
+      case 4: case 5: AddFrame(); break;
+      case 6: RemoveFrame(); break;
+      case 7: Reparent(); break;
+      case 8: Focus(); break;
+      case 9: if (Up(4) == 0) ready_ = !ready_; else if (Up(8) == 0) scale_ = 1 + Up(2); break;
+      case 10: DescribeAgain(); break;
+      case 11: MoveWithinTree(); break;
+    }
+  }
+
+ private:
+  int Up(int limit) { return std::uniform_int_distribution<int>(0, limit - 1)(random_); }
+  template <typename Map> auto& Any(Map& map) { return *std::next(map.begin(), Up(static_cast<int>(map.size()))); }
+  Frame& AnyFrame() { return Any(frames_).second; }
+  gfx::RectF Rectangle() {
+    // Without a size, one takes it from elsewhere.
+    const bool flat = Up(3) == 0;
+    return gfx::RectF(Up(3) * 10, Up(50), flat ? 0 : 1 + Up(200), flat && Up(2) ? 0 : 1 + Up(100));
+  }
+  void Send(const Frame& frame, ui::AXTreeUpdate update) {
+    if (!described_.contains(frame.id)) return;
+    const bool taken = sender_.Update(frame.Message(update));
+    EXPECT_EQ(taken, reference_.Update(frame.Message(update)));
+    if (!taken) described_.erase(frame.id);
+  }
+  void Describe(const ui::AXTreeID& id) {
+    described_.insert(id);
+    Send(frames_.at(id), frames_.at(id).Part(kRoot));
+  }
+  void Forget(const ui::AXTreeID& id) { sender_.Remove(id); reference_.Remove(id); described_.erase(id); }
+  std::vector<std::pair<ui::AXTreeID, int>> Hosts(const Frame& frame) {
+    std::vector<std::pair<ui::AXTreeID, int>> hosts;
+    for (const auto& [node, data] : frame.nodes)
+      if (const auto child = data.GetChildTreeID(); child && frames_.contains(*child)) hosts.emplace_back(*child, node);
+    return hosts;
+  }
+  std::set<ui::AXTreeID> Within(const ui::AXTreeID& id) {
+    std::set<ui::AXTreeID> within{id};
+    for (const auto& [child, node] : Hosts(frames_.at(id))) within.merge(Within(child));
+    return within;
+  }
+  void Text() {
+    auto& frame = AnyFrame(); auto& [node, data] = Any(frame.nodes);
+    data.AddStringAttribute(ax::mojom::StringAttribute::kName, base::NumberToString(Up(1000)));
+    auto update = frame.Data(); update.nodes.push_back(data);
+    Send(frame, std::move(update));
+  }
+  void Move() {
+    auto& frame = AnyFrame(); auto& [node, data] = Any(frame.nodes);
+    auto& place = data.relative_bounds;
+    place.bounds = Rectangle();
+    if (node != kRoot && Up(3) == 0) place.offset_container_id = Up(2) ? frame.ParentOf(node) : 0;
+    if (Up(4) == 0) place.transform = std::make_unique<gfx::Transform>(gfx::Transform::MakeScale(1 + Up(3)));
+    else if (Up(3) == 0) place.transform.reset();
+    if (Up(2)) {
+      auto update = frame.Data(); update.nodes.push_back(data);
+      Send(frame, std::move(update));
+      return;
+    }
+    for (auto* trees : {&sender_, &reference_}) {
+      ui::AXLocationAndScrollUpdates changes;
+      changes.location_changes.emplace_back(node, place);
+      EXPECT_TRUE(trees->Location(frame.id, changes));
+    }
+  }
+  void ScrollArea() {
+    auto& frame = AnyFrame();
+    const int node = Up(2) ? kRoot : kArea, x = Up(20), y = Up(200);
+    frame.nodes.at(node).AddIntAttribute(ax::mojom::IntAttribute::kScrollX, x);
+    frame.nodes.at(node).AddIntAttribute(ax::mojom::IntAttribute::kScrollY, y);
+    for (auto* trees : {&sender_, &reference_}) {
+      ui::AXLocationAndScrollUpdates changes;
+      changes.scroll_changes.emplace_back(node, x, y);
+      EXPECT_TRUE(trees->Location(frame.id, changes));
+    }
+  }
+  void AddFrame() {
+    if (frames_.size() > 12) return;
+    auto& parent = AnyFrame();
+    const auto id = Id(next_++);
+    const int node = parent.AddHost(Up(2) ? kRoot : kArea, id, Rectangle(), Up(2) ? kArea : 0);
+    if (Up(3) == 0) parent.Add(node, parent.next++, Rectangle(), Up(2) ? node : 0);
+    frames_.emplace(id, Frame(id, parent.id));
+    // A frame can be described before the page around it, and the other way round.
+    const bool first = Up(2);
+    if (first) Describe(id);
+    Send(parent, parent.Part(kRoot));
+    if (!first && Up(4)) Describe(id);
+  }
+  void RemoveFrame() {
+    auto& parent = AnyFrame();
+    const auto hosts = Hosts(parent);
+    if (hosts.empty()) return;
+    const auto [child, node] = hosts[Up(static_cast<int>(hosts.size()))];
+    for (const auto& id : Within(child)) { Forget(id); frames_.erase(id); }
+    parent.Drop(node);
+    Send(parent, parent.Part(kRoot));
+  }
+  void Reparent() {
+    auto& from = AnyFrame();
+    const auto hosts = Hosts(from);
+    if (hosts.empty()) return;
+    const auto [child, node] = hosts[Up(static_cast<int>(hosts.size()))];
+    auto& to = AnyFrame();
+    if (Within(child).contains(to.id)) return;
+    from.Drop(node);
+    to.AddHost(kArea, child, Rectangle(), kArea);
+    frames_.at(child).parent = to.id;
+    Send(from, from.Part(kRoot));
+    if (to.id != from.id) Send(to, to.Part(kRoot));
+    Send(frames_.at(child), frames_.at(child).Data());
+  }
+  void Focus() {
+    auto& frame = AnyFrame();
+    frame.focus = Up(3) ? Any(frame.nodes).first : 0;
+    auto update = frame.Data();
+    update.tree_data.sel_anchor_object_id = update.tree_data.sel_focus_object_id = Up(2) ? kText : 0;
+    update.tree_data.sel_focus_offset = Up(5);
+    Send(frame, std::move(update));
+  }
+  void DescribeAgain() {
+    const auto id = AnyFrame().id;
+    Forget(id);
+    if (Up(4)) Describe(id);
+  }
+  void MoveWithinTree() {
+    auto& frame = AnyFrame();
+    const auto hosts = Hosts(frame);
+    if (hosts.empty()) return;
+    const int node = hosts[Up(static_cast<int>(hosts.size()))].second, under = frame.ParentOf(node);
+    std::erase(frame.nodes.at(under).child_ids, node);
+    frame.nodes.at(under == kRoot ? kArea : kRoot).child_ids.push_back(node);
+    Send(frame, frame.Part(kRoot));
+  }
+
+  std::mt19937 random_;
+  TreeStream& sender_;
+  TreeStream& reference_;
+  std::map<ui::AXTreeID, Frame> frames_;
+  std::set<ui::AXTreeID> described_;
+  uint64_t next_ = 2;
+  bool ready_ = true;
+  double scale_ = 1;
+};
+// AXTree creates new nodes in no particular order, so two streams number them
+// differently. A number still has to mean the same node for as long as a page lives.
+class Numbers {
+ public:
+  // |got| with the numbers of |wanted|. A number that meant another node is no match.
+  base::ListValue AsIn(const base::ListValue& wanted, base::ListValue got) {
+    for (size_t i = 0; i < std::min(wanted.size(), got.size()); ++i) {
+      const auto& tree = wanted[i].GetDict();
+      const auto name = *tree.FindString("id") + "/" + *tree.FindString("generation");
+      const auto& there = *tree.FindList("nodes");
+      auto& here = *got[i].GetDict().FindList("nodes");
+      for (size_t j = 0; j < std::min(there.size(), here.size()); ++j) {
+        const auto theirs = *there[j].GetDict().FindString("generation");
+        const auto ours = *here[j].GetDict().FindString("generation");
+        const bool same = theirs_.try_emplace({name, ours}, theirs).first->second == theirs &&
+                          ours_.try_emplace({name, theirs}, ours).first->second == ours;
+        here[j].GetDict().Set("generation", same ? theirs : "of another node");
+      }
+    }
+    return got;
+  }
+
+ private:
+  std::map<std::pair<std::string, std::string>, std::string> theirs_, ours_;
+};
+struct Totals { size_t updates = 0, listed = 0, held = 0, refused = 0; };
+void DeltasSayTheSameAsSnapshots(unsigned seed, Totals& totals) {
+  TreeStream sender, reference;
+  RandomPage page(seed, sender, reference);
+  Model app;
+  Numbers numbers;
+  uint64_t sequence = 0;
+  for (int step = 0; step < 60; ++step) {
+    SCOPED_TRACE(testing::Message() << "step " << step);
+    for (int change = seed % 3; change >= 0; --change) page.Step();
+    // The app asks for everything after it could not use an update.
+    const bool whole = !app.ready();
+    auto update = whole ? sender.Snapshot(page.scale(), page.ready()) : sender.Delta(page.scale(), page.ready());
+    ++totals.updates; totals.listed += update.FindList("trees")->size(); totals.held += page.size();
+    update = Framed(std::move(update), ++sequence, whole);
+    Model fresh;
+    const auto everything = Framed(reference.Snapshot(page.scale(), page.ready()), sequence, true);
+    const auto expected = fresh.Apply(everything);
+    ASSERT_EQ(expected, app.Apply(update));
+    if (expected != Model::Result::kApplied) { ++totals.refused; continue; }
+    const auto wanted = fresh.Snapshot(everything);
+    const auto& trees = *wanted.FindList("trees");
+    auto got = app.Snapshot(everything);
+    got.Set("trees", numbers.AsIn(trees, got.FindList("trees")->Clone()));
+    ASSERT_EQ(wanted, got);
+  }
+}
+// The heart of partial updates. Every seed is another page; a failure names it, and
+// ALLOY_AX_SEED=<seed> runs that page alone.
+TEST(GuestAccessibilityUpdates, DeltasSayTheSameAsSnapshotsForRandomPages) {
+  Totals totals;
+  const char* chosen = std::getenv("ALLOY_AX_SEED");
+  const unsigned first = chosen ? std::strtoul(chosen, nullptr, 10) : 1, last = chosen ? first : 400;
+  for (unsigned seed = first; seed <= last; ++seed) {
+    SCOPED_TRACE(testing::Message() << "ALLOY_AX_SEED=" << seed);
+    DeltasSayTheSameAsSnapshots(seed, totals);
+    if (HasFatalFailure()) break;
+  }
+  std::printf("GUEST_AX_RANDOM seeds %u to %u: %zu updates listed %zu trees of %zu, %zu updates not usable\n",
+              first, last, totals.updates, totals.listed, totals.held, totals.refused);
+  if (chosen) return;
+  // It has to be a test of partial updates that the app can use.
+  EXPECT_LT(totals.listed * 2, totals.held);
+  EXPECT_LT(totals.refused * 10, totals.updates);
+}
+}  // namespace
+}  // namespace alloy::guest::accessibility

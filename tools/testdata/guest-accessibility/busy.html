@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>AX_BUSY</title>
+<style>iframe { position: absolute; width: 200px; height: 30px; border: 0; }</style>
+<button onclick="work()">Change texts</button>
+<button onclick="move()">Move frame</button>
+<script>
+const CHANGES = 40, frames = [];
+function add(parent, name, style) {
+  const frame = parent.createElement('iframe');
+  Object.assign(frame.style, style);
+  frame.srcdoc = '<style>body { margin: 0; } button { width: 180px; height: 20px; }</style><button>' + name + ' text 0</button>';
+  parent.body.append(frame);
+  return frame;
+}
+for (let i = 1; i <= 30; ++i)
+  frames.push(add(document, 'Busy ' + i, {left: 10 + (i % 3) * 210 + 'px', top: 40 + Math.floor(i / 3) * 34 + 'px'}));
+// This one is moved, and what is in it moves along.
+const mover = add(document, 'Moving', {left: '10px', top: '440px', height: '90px'});
+mover.addEventListener('load', () => {
+  if (!mover.contentDocument.querySelector('iframe')) add(mover.contentDocument, 'Inner', {left: '0px', top: '40px', width: '190px'});
+});
+let finished = 0;
+function work() {
+  frames.forEach((frame, i) => {
+    let change = 0;
+    const timer = setInterval(() => {
+      frame.contentDocument.querySelector('button').textContent = 'Busy ' + (i + 1) + ' text ' + ++change;
+      if (change < CHANGES) return;
+      clearInterval(timer);
+      if (++finished === frames.length) fetch('/order?step=texts');
+    }, 100);
+  });
+}
+let moves = 0;
+function move() { mover.style.left = 10 + 50 * ++moves + 'px'; }
+</script>

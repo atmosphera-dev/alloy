@@ -4,6 +4,7 @@
 #include "include/alloy/alloy_guest_session.h"
 #include "include/cef_api_hash.h"
 #include "include/cef_parser.h"
+#include <atomic>
 #include <condition_variable>
 #include <charconv>
 #include <iostream>
@@ -220,7 +221,10 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
   void OnNavigationStateChanged(CefRefPtr<AlloyGuestView>, const CefString&,
                                 bool, bool, bool) override {}
   void OnClosed(CefRefPtr<AlloyGuestView>, const CefString&) override { Event("view-closed"); }
-  void OnUpdate(CefRefPtr<CefDictionaryValue> update) override { Event("update", update); }
+  void OnUpdate(CefRefPtr<CefDictionaryValue> update) override {
+    if (summarize_) Event("update-summary", Summary(update));
+    else Event("update", update);
+  }
   void OnUnavailable() override { Event("unavailable"); }
   void OnClosed() override { Event("endpoint-closed"); }
   void OnConfigured(uint64_t generation, int width, int height, double scale) override {
@@ -268,6 +272,7 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
     }
     else if (operation == "stop" && view) { view->Stop(); ok = true; }
     else if (operation == "start-accessibility" && ax) ok = ax->Start(this);
+    else if (operation == "summarize") { summarize_ = data->GetBool("on"); ok = true; }
     else if (operation == "resync" && ax) ok = ax->Resync();
     else if (operation == "configure" && stream)
       ok = stream->Configure(data->GetInt("width"), data->GetInt("height"), data->GetDouble("scale"), 30);
@@ -309,6 +314,21 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
     return true;
   }
  private:
+  // What an update carries, without its content: for a page with many updates.
+  static CefRefPtr<CefDictionaryValue> Summary(CefRefPtr<CefDictionaryValue> update) {
+    auto value = CefValue::Create(); value->SetDictionary(update);
+    auto data = CefDictionaryValue::Create();
+    data->SetInt("bytes", static_cast<int>(CefWriteJSON(value, JSON_WRITER_DEFAULT).size()));
+    data->SetBool("snapshot", update->GetBool("snapshot"));
+    data->SetString("sequence", update->GetString("sequence"));
+    data->SetString("coalesced_updates",
+                    update->HasKey("coalesced_updates") ? update->GetString("coalesced_updates") : "0");
+    auto ids = CefListValue::Create();
+    auto trees = update->GetList("trees");
+    for (size_t i = 0; trees && i < trees->GetSize(); ++i) ids->SetString(i, trees->GetDictionary(i)->GetString("id"));
+    data->SetList("trees", ids);
+    return data;
+  }
   static uint64_t Number(CefRefPtr<CefDictionaryValue> data, const char* key) {
     auto text = data->GetString(key).ToString();
     uint64_t result = 0;
@@ -319,6 +339,7 @@ class App final : public AlloyGuestSessionHandler, public AlloyGuestViewHandler,
   const bool start_late_;  // Accessibility starts by command, not in OnReady.
   std::mutex mutex_; std::condition_variable cv_;
   bool closed_ = false;
+  std::atomic<bool> summarize_ = false;
   CefRefPtr<AlloyGuestSession> session_;
   CefRefPtr<AlloyGuestView> view_;
   CefRefPtr<AlloyGuestStream> stream_;

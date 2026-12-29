@@ -19,9 +19,11 @@ OnUpdate runs on a dedicated serialized AX client sequence. Dictionaries are
 independent copies. A snapshot replaces the app's entire view forest. A delta
 replaces the listed frame subtrees and removes the listed retired tree IDs.
 Replacement subtrees avoid making apps implement Chromium's internal mutation
-algorithm. Derived bounds can change across frame boundaries, so a delta may
-replace several or all current frame subtrees. This is functional transport,
-not a minimal-bandwidth claim.
+algorithm. A delta lists a frame's tree when its content changed, and the trees of
+the frames inside a frame that moved, because their bounds changed with it. All
+other trees stay as they are: **keep what a delta does not name.** When bounds
+become available or unavailable, it lists every tree. A snapshot comes after
+`Start` and `Resync()`, for a new document or geometry, and when updates coalesced.
 
 | # | Update field | Meaning |
 |---|---|---|

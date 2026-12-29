@@ -48,6 +48,8 @@ class Connector final : public content::WebContentsObserver {
   content::RenderFrameHost* Frame(const ui::AXTreeID& id) const;
   // The document that this frame of the page shows now.
   content::RenderFrameHost* PageFrame(content::FrameTreeNodeId node) const;
+  // A snapshot starts over: after a start, and for a new owner or geometry. Anything
+  // else tells the difference, also when a frame or the focus comes or goes.
   void Publish(bool snapshot, const ui::AXTreeID& id = ui::AXTreeIDUnknown(),
                const ui::AXUpdatesAndEvents* events = nullptr);
   // Makes the page describe itself for the first time.

@@ -159,6 +159,21 @@ def check_tone_order(tones, min_tones=MIN_TONES):
     }
 
 
+def join_first_tone(onsets):
+    """The onsets without a break in the first tone of a call, and how long after the
+    first onset the tone came back, or None.
+
+    About one call in ten starts like that, with 0.3.4 too: the receiver has played what
+    it had before more arrives. The first tone is then heard twice within its own slot.
+    It happens once and nowhere else, so any other repeat stays a failure.
+    """
+    if len(onsets) > 1 and onsets[0][0] == onsets[1][0]:
+        after = onsets[1][1] - onsets[0][1]
+        if 0 < after < SLOT_PERIOD_US - ONSET_OFFSET_US:
+            return onsets[1:], after
+    return onsets, None
+
+
 def assign_tone_slots(onsets, video_anchors):
     """Map each far-side audio onset (tone, recv_us) to its source slot index m.
 
@@ -314,11 +329,12 @@ def judge_av(result):
         return False, {'error': result}
     stats_ok, stats_detail = check_webrtc_stats(result.get('stats'), expect_audio=True)
     video_ok, video_detail = check_video_order(extract_video_numbers(result), MIN_CAMERA_FRAMES)
-    tones = [o[0] for o in result.get('onsets', [])]
-    tones_ok, tones_detail = check_tone_order(tones, MIN_TONES)
+    onsets, first_tone_break_us = join_first_tone(result.get('onsets', []))
+    tones_ok, tones_detail = check_tone_order([tone for tone, _ in onsets], MIN_TONES)
+    tones_detail['first_tone_break_us'] = first_tone_break_us
     sync_ok, sync_detail = check_av_sync(
         result.get('video_anchors', []),
-        result.get('onsets', []),
+        onsets,
         sync_ready_us=result.get('sync_ready_us'),
     )
     rules = {

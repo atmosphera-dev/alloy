@@ -1,0 +1,32 @@
+--- a/ui/ozone/BUILD.gn
++++ b/ui/ozone/BUILD.gn
+@@ -98,6 +98,8 @@
+     "public/overlay_surface.h",
+     "public/overlay_surface_candidate.cc",
+     "public/overlay_surface_candidate.h",
++    "public/alloy_app_clipboard.cc",
++    "public/alloy_app_clipboard.h",
+     "public/platform_clipboard.h",
+     "public/platform_gl_egl_utility.cc",
+     "public/platform_gl_egl_utility.h",
+--- a/ui/ozone/platform/headless/ozone_platform_headless.cc
++++ b/ui/ozone/platform/headless/ozone_platform_headless.cc
+@@ -23,6 +23,7 @@
+ #include "ui/ozone/platform/headless/headless_surface_factory.h"
+ #include "ui/ozone/platform/headless/headless_window.h"
+ #include "ui/ozone/platform/headless/headless_window_manager.h"
++#include "ui/ozone/public/alloy_app_clipboard.h"
+ #include "ui/ozone/public/gpu_platform_support_host.h"
+ #include "ui/ozone/public/input_controller.h"
+ #include "ui/ozone/public/ozone_switches.h"
+@@ -162,6 +163,10 @@
+   GpuPlatformSupportHost* GetGpuPlatformSupportHost() override {
+     return gpu_platform_support_host_.get();
+   }
++  // There is no desktop here. The app can stand in for its clipboard.
++  PlatformClipboard* GetPlatformClipboard() override {
++    return &AlloyAppClipboard::Get();
++  }
+   std::unique_ptr<SystemInputInjector> CreateSystemInputInjector() override {
+     return nullptr;  // no input injection support.
+   }

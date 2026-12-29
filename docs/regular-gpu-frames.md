@@ -18,7 +18,7 @@ See [experimental API](experimental-api.md), [building a browser](building-a-bro
 On Linux, Alloy delivers regular OSR GPU frames without owning a Wayland or
 X11 display connection. Launch the browser process with:
 
-- `--ozone-platform=headless`
+- `--ozone-platform=headless` (connect copy and paste [through your app](app-clipboard.md))
 - `--alloy-headless-render-node=/dev/dri/renderDN` (canonical DRM render node,
   major 226, minor 128..255, opened with `O_NOFOLLOW`)
 

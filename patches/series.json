@@ -1812,6 +1812,16 @@
       "patch": "brave-core/0335-wait-for-the-first-lists.patch",
       "root": "brave",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0340-app-clipboard.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0340-app-clipboard.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

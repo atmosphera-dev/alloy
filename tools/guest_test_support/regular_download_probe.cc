@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "include/alloy/alloy_app_network.h"
+#include "include/alloy/alloy_clipboard.h"
 #include "include/alloy/alloy_profile.h"
 #include "include/alloy/alloy_request_context.h"
 #include "include/alloy/alloy_status.h"
@@ -533,6 +534,49 @@ void CreateView(const std::string& name, const Context& context,
   }
 }
 
+// The clipboard of a desktop, kept by the app. Content travels as base64.
+class Desktop final : public AlloyClipboardHandler {
+ public:
+  std::map<std::string, std::string> has;
+  void OnCopy(bool selection, CefRefPtr<AlloyClipboardContent> content) override {
+    if (selection) return;  // Selecting text would change it all the time.
+    has.clear();
+    auto copied = CefDictionaryValue::Create();
+    std::vector<CefString> formats;
+    content->GetFormats(formats);
+    for (const auto& format : formats) {
+      std::string bytes;
+      if (auto data = content->GetData(format)) {
+        bytes.resize(data->GetSize());
+        data->GetData(bytes.data(), bytes.size(), 0);
+      }
+      has[format.ToString()] = bytes;
+      copied->SetString(format, CefBase64Encode(bytes.data(), bytes.size()));
+    }
+    auto fields = Event("copied", "app");
+    fields->SetDictionary("content", copied);
+    Emit(fields);
+  }
+  void GetFormats(bool selection, std::vector<CefString>& formats) override {
+    if (selection) return;
+    for (const auto& [format, _] : has) formats.push_back(format);
+  }
+  void OnRead(bool selection, const CefString& format,
+              CefRefPtr<AlloyClipboardReadCallback> callback) override {
+    auto found = has.find(format.ToString());
+    if (selection || found == has.end()) return;  // Letting go answers, too.
+    // A toolkit answers later and somewhere else.
+    std::thread([bytes = found->second, callback] {
+      callback->Complete(CefBinaryValue::Create(bytes.data(), bytes.size()));
+      callback->Complete(nullptr);  // Only the first call counts.
+    }).detach();
+  }
+
+ private:
+  IMPLEMENT_REFCOUNTING(Desktop);
+};
+CefRefPtr<Desktop> desktop;
+
 void Perform(const std::string& line) {
   auto parsed = CefParseJSON(line, JSON_PARSER_RFC);
   if (!parsed || parsed->GetType() != VTYPE_DICTIONARY) {
@@ -585,6 +629,21 @@ void Perform(const std::string& line) {
   } else if (verb == "view") {
     CreateView(name, contexts[text("context")], text("url"), text("folder"),
                command->GetBool("requests"));
+  } else if (verb == "clipboard") {
+    desktop = command->GetBool("connected") ? new Desktop : nullptr;
+    EmitResult("clipboard", name, AlloySetClipboardHandler(desktop));
+  } else if (verb == "desktop-copy") {
+    auto content = command->GetDictionary("content");
+    CefDictionaryValue::KeyList formats;
+    content->GetKeys(formats);
+    if (desktop) desktop->has.clear();
+    for (const auto& format : formats) {
+      auto data = CefBase64Decode(content->GetString(format));
+      std::string bytes(data->GetSize(), 0);
+      data->GetData(bytes.data(), bytes.size(), 0);
+      if (desktop) desktop->has[format.ToString()] = bytes;
+    }
+    EmitResult("desktop-copy", name, AlloyClipboardChanged(false));
   } else if (verb == "settle") {
     // The answer comes after every task that the UI and the IO thread had open for each other.
     CefPostTask(TID_IO, new Task([name] {
@@ -608,6 +667,14 @@ void Perform(const std::string& line) {
     view->browser()->GetMainFrame()->ExecuteJavaScript(text("code"), "", 0);
   } else if (verb == "click") {
     view->Click();
+  } else if (verb == "ctrl") {
+    CefKeyEvent key;
+    key.windows_key_code = text("key")[0];
+    key.modifiers = EVENTFLAG_CONTROL_DOWN;
+    for (auto type : {KEYEVENT_RAWKEYDOWN, KEYEVENT_KEYUP}) {
+      key.type = type;
+      view->browser()->GetHost()->SendKeyEvent(key);
+    }
   } else if (verb == "menu") {
     view->Click(MBT_RIGHT);
   } else if (verb == "view-source") {

@@ -19,9 +19,11 @@ OnUpdate runs on a dedicated serialized AX client sequence. Dictionaries are
 independent copies. A snapshot replaces the app's entire view forest. A delta
 replaces the listed frame subtrees and removes the listed retired tree IDs.
 Replacement subtrees avoid making apps implement Chromium's internal mutation
-algorithm. Derived bounds can change across frame boundaries, so a delta may
-replace several or all current frame subtrees. This is functional transport,
-not a minimal-bandwidth claim.
+algorithm. A delta lists a frame's tree when its content changed, and the trees of
+the frames inside a frame that moved, because their bounds changed with it. All
+other trees stay as they are: **keep what a delta does not name.** When bounds
+become available or unavailable, it lists every tree. A snapshot comes after
+`Start` and `Resync()`, for a new document or geometry, and when updates coalesced.
 
 | # | Update field | Meaning |
 |---|---|---|
@@ -50,7 +52,8 @@ model and requests a complete snapshot; deltas cannot leave it permanently
 stale. Apps that reset their own bridge can explicitly call `Resync()`.
 An update from a page that does not fit the tree held in the guest is refused, and
 the guest asks for the whole tree again. It never ends the session. Every frame
-answers such a request, also when the next one comes before its answer arrived.
+answers such a request, also when the next one comes before its answer arrived, and
+also while its page is still loading or after `Stop()` ended the load.
 
 A slow AX handler does not build an unbounded history queue. Pending updates
 coalesce into one complete current snapshot with decimal-string
@@ -69,7 +72,8 @@ close/release endpoints; closing never authorizes a callback to resurrect one.
 
 Bounds are root-view-relative DIP after native offset-container, scroll and
 frame transforms. An unavailable parent transform is explicit through
-`bounds_available=false`, not a fabricated screen position. Apply the same
+`bounds_available=false`, not a fabricated screen position. A frame can arrive
+before the page around it says where it is; a later update brings its bounds. Apply the same
 app presentation transform used for M3 pictures/input: device scale followed
 by the app's own view-to-screen placement. Do not apply scroll twice or invent
 an independent AX scale/origin. Native popup geometry changes share M3's

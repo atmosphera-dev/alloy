@@ -7,29 +7,30 @@ Chromium Embedded Framework (CEF). It blocks unsolicited browser background
 traffic and lets your application decide what sites can store, which filters
 to use and when to run a browser in a separate process group.
 
-**Alloy 0.3.3** is an experimental release. It targets **Linux x64 only** and
-uses Chromium `158.0.8127.108`. Its API hash differs from 0.3.2, so rebuild your
-app against the new SDK. Use this release to validate the
-[`Alloy*` API](docs/experimental-api.md) before `1.0.0`; it may still change.
+**Alloy 0.3.4** is an experimental release. It targets **Linux x64 only** and
+uses Chromium `158.0.8127.108`. Its API hash is the one of 0.3.3 and differs from
+earlier releases, so rebuild an app that used one of those. Use this release to
+validate the [`Alloy*` API](docs/experimental-api.md) before `1.0.0`; it may still
+change.
 
 ## Get started
 
 ### Use the prebuilt SDK
 
-Download `alloy-0.3.3-linux-x64.tar.zst` and its `.sha256` file from
+Download `alloy-0.3.4-linux-x64.tar.zst` and its `.sha256` file from
 [GitHub Releases](https://github.com/atmosphera-dev/alloy/releases).
 In the download directory, verify the checksum before unpacking:
 
 ```sh
-sha256sum -c alloy-0.3.3-linux-x64.tar.zst.sha256 && \
-  tar --zstd -xf alloy-0.3.3-linux-x64.tar.zst
+sha256sum -c alloy-0.3.4-linux-x64.tar.zst.sha256 && \
+  tar --zstd -xf alloy-0.3.4-linux-x64.tar.zst
 ```
 
 Use the headers in `include/`, wrapper and runtime from the same SDK. Do not
 mix them with stock CEF or another Alloy build.
 
 - **C++ (CMake 3.20+, C++20):** Add the unpacked SDK with
-  `add_subdirectory("/path/to/alloy-0.3.3-linux-x64" alloy-sdk)` and link
+  `add_subdirectory("/path/to/alloy-0.3.4-linux-x64" alloy-sdk)` and link
   your target to `Alloy::wrapper`. CMake builds the wrapper from `libcef_dll/`
   and links the matching `lib/libcef.so`.
 - **C:** Add the SDK root to your include path, use the headers under
@@ -45,8 +46,8 @@ Stop if the result is null or its contents differ from `CEF_API_HASH_PLATFORM`.
 - 0.3.0: `5b500135044e681f45ca9c19b9bdf27f2fb13658`
 - 0.3.1: `0b4bec006d6a082e19081636441d17f4760cc25c`
 - 0.3.2: `65c1049cda24b88d4d23a5763ec883729ae583ed`
-- 0.3.3: `e31d245eaade6daef23de77a89fdf2db5bed5641`
-- 0.3.4: `63c2e713a1f05b8e53a301d89c63b4744da9eaad`
+- 0.3.3 and 0.3.4: `e31d245eaade6daef23de77a89fdf2db5bed5641`
+- `main` after 0.3.4: `63c2e713a1f05b8e53a301d89c63b4744da9eaad`
 
 Keep `lib/` and `Resources/` in their original relative layout. See the
 [SDK guide](tools/sdk_linux/README.md) for executable placement, library

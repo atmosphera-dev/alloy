@@ -282,6 +282,21 @@ TEST(CdpGateTest, RefusesFileWritingPageMethodsAndLoadNetworkResource) {
   }
 }
 
+// Chromium refuses these to every client that it does not trust.
+TEST(CdpGateTest, RefusesWhatChromiumKeepsForTrustedClients) {
+  for (std::string_view method : {
+           "Runtime.getHeapUsage",
+           "Runtime.getIsolateId",
+           "Runtime.terminateExecution",
+       }) {
+    const std::string cmd =
+        R"({"id":21,"method":")" + std::string(method) + R"("})";
+    const CdpGateResult result = EvaluateCdpCommand(cmd);
+    EXPECT_EQ(result.method, method);
+    ExpectRefusedWithCode(result, "21", "trusted DevTools clients only");
+  }
+}
+
 TEST(CdpGateTest, DefaultDeniesUnlistedAndMalformedMethodNames) {
   for (std::string_view method : {
            "Custom.doThing",

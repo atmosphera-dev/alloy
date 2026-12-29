@@ -129,12 +129,25 @@
    message_center::Notification notification_;
    NotificationHandler::Type notification_type_;
  };
-@@ -179,4 +189,17 @@
+@@ -111,6 +121,7 @@
+       g_browser_process->notification_ui_manager();
+   if (!ui_manager)
+     return;  // The process is shutting down.
++  has_displayed_ = true;
+ 
+   if (notification.delegate() ||
+       notification_type == NotificationHandler::Type::TRANSIENT) {
+@@ -179,4 +190,22 @@
  }
  
  void NotificationPlatformBridgeMessageCenter::DisplayServiceShutDown(
 -    Profile* profile) {}
 +    Profile* profile) {
++  // Asking for the manager makes one if there is none, which needs the
++  // ProfileManager. Profiles also end while that is being destroyed.
++  if (!has_displayed_) {
++    return;
++  }
 +  // Chrome keeps a profile alive while it shows a notification. A profile that
 +  // ProfileManager doesn't own ends anyway and takes its notifications along.
 +  NotificationUIManager* ui_manager =
@@ -148,3 +161,16 @@
 +    ui_manager->CancelById(notification_id, id);
 +  }
 +}
+--- a/chrome/browser/notifications/notification_platform_bridge_message_center.h
++++ b/chrome/browser/notifications/notification_platform_bridge_message_center.h
+@@ -38,6 +38,10 @@
+       GetDisplayedNotificationsCallback callback) const override;
+   void SetReadyCallback(NotificationBridgeReadyCallback callback) override;
+   void DisplayServiceShutDown(Profile* profile) override;
++
++ private:
++  // Whether there can be anything to close when a profile ends.
++  bool has_displayed_ = false;
+ };
+ 
+ #endif  // CHROME_BROWSER_NOTIFICATIONS_NOTIFICATION_PLATFORM_BRIDGE_MESSAGE_CENTER_H_

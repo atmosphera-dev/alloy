@@ -72,6 +72,7 @@ bool TreeStream::Update(const ui::AXUpdatesAndEvents& update) {
       return false;
     }
   }
+  found->second->changed = true;
   return found->second->value.root() != nullptr;
 }
 bool TreeStream::IsEarly(const ui::AXUpdatesAndEvents& update) const {
@@ -99,6 +100,7 @@ bool TreeStream::Location(const ui::AXTreeID& id, const ui::AXLocationAndScrollU
   }
   ui::AXTreeUpdate change;
   for (auto& [node, data] : changed) change.nodes.push_back(std::move(data));
+  if (!change.nodes.empty()) found->second->changed = true;
   return found->second->value.Unserialize(change);
 }
 void TreeStream::Remove(const ui::AXTreeID& id) { trees_.erase(id); }
@@ -123,22 +125,62 @@ const ui::AXNode* TreeStream::Resolve(const std::string& id, uint64_t generation
   return current != found->second->nodes.end() && current->second == incarnation
       ? found->second->value.GetFromId(node) : nullptr;
 }
-std::optional<gfx::RectF> TreeStream::Bounds(const ui::AXTreeID& id, int node) const {
-  auto* tree = Find(id);
-  auto* native = tree ? tree->GetFromId(node) : nullptr;
-  if (!native) return std::nullopt;
-  auto result = tree->GetTreeBounds(native, nullptr, false);
+std::optional<std::vector<TreeStream::Host>> TreeStream::HostsOf(const ui::AXTreeID& id) const {
+  const auto* tree = Find(id);
+  if (!tree) return std::nullopt;
+  std::vector<Host> hosts;
   std::set<ui::AXTreeID> visited{id};
   while (tree->data().parent_tree_id != ui::AXTreeIDUnknown()) {
-    auto child_id = tree->GetAXTreeID();
-    auto parent_id = tree->data().parent_tree_id;
+    const auto child_id = tree->GetAXTreeID();
+    const auto parent_id = tree->data().parent_tree_id;
     if (!visited.insert(parent_id).second || !(tree = Find(parent_id))) return std::nullopt;
-    auto hosts = tree->GetNodeIdsForChildTreeId(child_id);
-    if (hosts.size() != 1) return std::nullopt;
-    auto* host = tree->GetFromId(*hosts.begin());
-    result = tree->RelativeToTreeBounds(host, result, nullptr, false);
+    const auto nodes = tree->GetNodeIdsForChildTreeId(child_id);
+    if (nodes.size() != 1) return std::nullopt;
+    hosts.push_back({tree, tree->GetFromId(*nodes.begin())});
   }
+  return hosts;
+}
+std::optional<gfx::RectF> TreeStream::BoundsIn(const ui::AXTree& tree, const ui::AXNode& node,
+                                               const std::optional<std::vector<Host>>& hosts) {
+  if (!hosts) return std::nullopt;
+  auto result = tree.GetTreeBounds(&node, nullptr, false);
+  for (const auto& host : *hosts) result = host.tree->RelativeToTreeBounds(host.node, result, nullptr, false);
   return Finite(result) ? std::optional(result) : std::nullopt;
+}
+std::optional<gfx::RectF> TreeStream::Bounds(const ui::AXTreeID& id, int node) const {
+  const auto* tree = Find(id);
+  const auto* native = tree ? tree->GetFromId(node) : nullptr;
+  return native ? BoundsIn(*tree, *native, HostsOf(id)) : std::nullopt;
+}
+Placement TreeStream::PlacementOf(const ui::AXTreeID& id) const {
+  const auto hosts = HostsOf(id);
+  if (!hosts) return {};
+  Placement placement{true, {}};
+  for (const auto& host : *hosts) {
+    Placement::Host inputs{host.tree->GetAXTreeID(), host.node->id(), {}};
+    // The node and each container that it is relative to, up to the root.
+    const auto collect = [&](const ui::AXNode* node) {
+      while (node && !inputs.around.contains(node->id())) {
+        const auto& data = node->data();
+        const auto& place = data.relative_bounds;
+        Placement::Node values{node->parent() ? node->parent()->id() : 0, place.offset_container_id, place.bounds, {}, {}};
+        if (place.transform) values.transform = *place.transform;
+        if (data.HasIntAttribute(ax::mojom::IntAttribute::kScrollX) &&
+            data.HasIntAttribute(ax::mojom::IntAttribute::kScrollY))
+          values.scroll = gfx::Point(data.GetIntAttribute(ax::mojom::IntAttribute::kScrollX),
+                                     data.GetIntAttribute(ax::mojom::IntAttribute::kScrollY));
+        inputs.around.emplace(node->id(), std::move(values));
+        const auto* container = host.tree->GetFromId(place.offset_container_id);
+        node = container ? container : host.tree->root();
+      }
+    };
+    // For a rectangle without a size AXTree takes one from the children of the host
+    // or from its nearest ancestor that has one.
+    for (const auto* node = host.node; node; node = node->parent()) collect(node);
+    for (const ui::AXNode* child : host.node->children()) collect(child);
+    placement.hosts.push_back(std::move(inputs));
+  }
+  return placement;
 }
 base::DictValue TreeStream::Serialize(const ui::AXTreeID& id, const Tree& tree,
     double pixel_scale, bool bounds_ready) const {
@@ -154,6 +196,7 @@ base::DictValue TreeStream::Serialize(const ui::AXTreeID& id, const Tree& tree,
   result.Set("selection_focus", data.sel_focus_object_id);
   result.Set("selection_focus_offset", data.sel_focus_offset);
   base::ListValue nodes;
+  const auto hosts = bounds_ready ? HostsOf(id) : std::nullopt;
   // Iterative traversal avoids recursion on deeply nested untrusted pages.
   std::vector<const ui::AXNode*> work{tree.value.root()};
   while (!work.empty()) {
@@ -177,7 +220,7 @@ base::DictValue TreeStream::Serialize(const ui::AXTreeID& id, const Tree& tree,
     for (const ui::AXNode* child : node->children()) { children.Append(child->id()); work.push_back(child); }
     item.Set("states", std::move(states)); item.Set("actions", std::move(actions));
     item.Set("children", std::move(children));
-    auto bounds = bounds_ready ? Bounds(id, node->id()) : std::nullopt;
+    auto bounds = BoundsIn(tree.value, *node, hosts);
     if (bounds) bounds->Scale(1.0f / static_cast<float>(pixel_scale));
     item.Set("bounds_available", bounds.has_value());
     item.Set("bounds", Rectangle(bounds.value_or(gfx::RectF())));
@@ -204,22 +247,35 @@ base::DictValue TreeStream::Serialize(const ui::AXTreeID& id, const Tree& tree,
   result.Set("nodes", std::move(nodes));
   return result;
 }
-base::DictValue TreeStream::Snapshot(double pixel_scale, bool bounds_ready) const {
-  base::DictValue result;
+base::ListValue TreeStream::Send(bool all, double pixel_scale, bool bounds_ready) {
+  // Both are part of the bounds in every tree.
+  all |= pixel_scale != sent_scale_ || bounds_ready != sent_bounds_ready_;
+  sent_scale_ = pixel_scale; sent_bounds_ready_ = bounds_ready;
   base::ListValue trees;
-  for (const auto& [id, tree] : trees_) trees.Append(Serialize(id, *tree, pixel_scale, bounds_ready));
-  result.Set("trees", std::move(trees));
+  std::map<ui::AXTreeID, Sent> sent;
+  for (const auto& [id, tree] : trees_) {
+    const auto before = sent_.find(id);
+    Sent now{tree->generation, PlacementOf(id)};
+    if (all || tree->changed || before == sent_.end() || before->second.generation != now.generation ||
+        before->second.placement != now.placement)
+      trees.Append(Serialize(id, *tree, pixel_scale, bounds_ready));
+    tree->changed = false;
+    sent.emplace(id, std::move(now));
+  }
+  sent_ = std::move(sent);
+  return trees;
+}
+base::DictValue TreeStream::Snapshot(double pixel_scale, bool bounds_ready) {
+  base::DictValue result;
+  result.Set("trees", Send(true, pixel_scale, bounds_ready));
   return result;
 }
-base::DictValue TreeStream::Delta(const ui::AXTreeID& id, double pixel_scale, bool bounds_ready) const {
-  // Derived view bounds can change in other trees when an embedding node or
-  // scroll container moves. Replace all currently known frame subtrees in this
-  // delta so every consumer sees the same geometry, without independent math.
-  auto result = Snapshot(pixel_scale, bounds_ready);
+base::DictValue TreeStream::Delta(double pixel_scale, bool bounds_ready) {
+  base::DictValue result;
   base::ListValue removed;
-  auto found = trees_.find(id);
-  if (found == trees_.end()) removed.Append(id.ToString());
+  for (const auto& [id, sent] : sent_) if (!trees_.contains(id)) removed.Append(id.ToString());
   result.Set("removed", std::move(removed));
+  result.Set("trees", Send(false, pixel_scale, bounds_ready));
   return result;
 }
 }  // namespace alloy::guest::accessibility

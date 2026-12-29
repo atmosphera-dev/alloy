@@ -99,34 +99,37 @@ Model::Result Model::Apply(const base::DictValue& update) {
   if (!*snapshot && (!ready_ || sequence != sequence_ + 1)) {
     Clear(); return Result::kResync;
   }
-  std::map<std::string, base::DictValue> candidate;
-  if (!*snapshot) for (const auto& [id, tree] : trees_) candidate.emplace(id, tree.Clone());
+  std::map<std::string, Tree> candidate;
+  if (!*snapshot) candidate = trees_;
   if (const auto* removed = update.FindList("removed")) for (const auto& id : *removed) {
     if (!id.is_string()) { Clear(); return Result::kResync; }
     candidate.erase(id.GetString());
   }
   std::set<std::string> ids;
-  for (const auto& tree : *changed) {
-    if (!tree.is_dict() || !ValidateTree(tree.GetDict())) { Clear(); return Result::kResync; }
-    const auto& id = *tree.GetDict().FindString("id");
+  for (const auto& item : *changed) {
+    if (!item.is_dict() || !ValidateTree(item.GetDict())) { Clear(); return Result::kResync; }
+    const auto& id = *item.GetDict().FindString("id");
     if (!ids.insert(id).second) { Clear(); return Result::kResync; }
-    candidate.insert_or_assign(id, tree.GetDict().Clone());
+    Tree tree{std::make_shared<const base::DictValue>(item.GetDict().Clone()), {}};
+    for (const auto& node : *tree.value->FindList("nodes"))
+      if (const auto& child = *node.GetDict().FindString("child_tree"); !child.empty()) tree.hosted.push_back(child);
+    candidate.insert_or_assign(id, std::move(tree));
   }
+  // An unchanged tree can contradict a changed one, so all relations count.
   std::map<std::string, size_t> hosts;
   for (const auto& [id, tree] : candidate) {
-    for (const auto& node : *tree.FindList("nodes")) {
-      const auto& child = *node.GetDict().FindString("child_tree");
-      if (!child.empty() && candidate.contains(child)) {
-        if (*candidate.at(child).FindString("parent") != id || ++hosts[child] != 1) {
-          Clear(); return Result::kResync;
-        }
+    for (const auto& child : tree.hosted) {
+      const auto found = candidate.find(child);
+      if (found != candidate.end() &&
+          (*found->second.value->FindString("parent") != id || ++hosts[child] != 1)) {
+        Clear(); return Result::kResync;
       }
     }
     std::set<std::string> seen{id};
-    const auto* parent = tree.FindString("parent");
+    const auto* parent = tree.value->FindString("parent");
     while (parent && !parent->empty() && candidate.contains(*parent)) {
       if (!seen.insert(*parent).second) { Clear(); return Result::kResync; }
-      parent = candidate.at(*parent).FindString("parent");
+      parent = candidate.at(*parent).value->FindString("parent");
     }
   }
   trees_ = std::move(candidate); sequence_ = sequence; ready_ = true;
@@ -134,12 +137,24 @@ Model::Result Model::Apply(const base::DictValue& update) {
 }
 void Model::Clear() { ready_ = false; trees_.clear(); }
 base::DictValue Model::Snapshot(const base::DictValue& context) const {
-  auto result = context.Clone();
-  base::ListValue trees;
-  for (const auto& [id, tree] : trees_) trees.Append(tree.Clone());
-  result.Set("trees", std::move(trees)); result.Set("snapshot", true);
+  std::vector<std::string> ids;
+  for (const auto& [id, tree] : trees_) ids.push_back(id);
+  auto result = Delta(context, ids);
+  result.Set("snapshot", true);
   result.Remove("removed");
   return result;
+}
+base::DictValue Model::Delta(const base::DictValue& context, const std::vector<std::string>& ids) const {
+  base::DictValue result;
+  for (const auto [key, value] : context) if (key != "trees") result.Set(key, value.Clone());
+  base::ListValue trees;
+  for (const auto& id : ids) trees.Append(trees_.at(id).value->Clone());
+  result.Set("trees", std::move(trees));
+  return result;
+}
+std::shared_ptr<const base::DictValue> Model::Find(const std::string& id) const {
+  const auto found = trees_.find(id);
+  return found == trees_.end() ? nullptr : found->second.value;
 }
 UpdateParts::Result UpdateParts::Add(uint64_t sequence, uint64_t total,
     uint64_t offset, const std::string& part, std::string* complete) {

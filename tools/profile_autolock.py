@@ -22,6 +22,8 @@ from profile_control import page_control_script
 
 REPO = Path(__file__).resolve().parents[1]
 W = workspace_path(REPO)
+# Started by a desktop, the program belongs to no session. The signal that the driver sends.
+OUTSIDE = {'outside-lock': 'logind-lock', 'outside-switch': 'switch'}
 DRIVE = r'''
 import {readFile} from 'node:fs/promises';
 import {execFile} from 'node:child_process';
@@ -255,7 +257,7 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--check', choices=['autolock'], default='autolock')
     parser.add_argument('--inside', action='store_true')
-    parser.add_argument('--case', choices=['title-callback', 'navigation-callback', 'explicit', 'idle', 'ime-set', 'ime-commit', 'ime-finish', 'ime-cancel', 'sleep', 'screen', 'logind-lock', 'switch', 'chosen', 'embedder-sleep', 'close'])
+    parser.add_argument('--case', choices=['title-callback', 'navigation-callback', 'explicit', 'idle', 'ime-set', 'ime-commit', 'ime-finish', 'ime-cancel', 'sleep', 'screen', 'logind-lock', 'switch', *OUTSIDE, 'chosen', 'embedder-sleep', 'close'])
     args = parser.parse_args()
     out = args.out.resolve()
     validate_output(W, out, REPO)
@@ -277,7 +279,7 @@ def main():
     print('AUTOLOCK_EVIDENCE', evidence, flush=True)
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    cases = [args.case] if args.case else ['title-callback', 'navigation-callback', 'explicit', 'idle', 'ime-set', 'ime-commit', 'ime-finish', 'ime-cancel', 'sleep', 'screen', 'logind-lock', 'switch', 'chosen', 'embedder-sleep', 'close']
+    cases = [args.case] if args.case else ['title-callback', 'navigation-callback', 'explicit', 'idle', 'ime-set', 'ime-commit', 'ime-finish', 'ime-cancel', 'sleep', 'screen', 'logind-lock', 'switch', *OUTSIDE, 'chosen', 'embedder-sleep', 'close']
     try:
         for trigger in cases:
             for choice in (['close'] if trigger == 'close' else ['close', 'locked-page']):
@@ -297,6 +299,9 @@ def main():
                     DBUS_SESSION_BUS_ADDRESS=address, DBUS_SYSTEM_BUS_ADDRESS=address,
                     ALLOY_AUTOLOCK_ROOT=str(root), ALLOY_AUTOLOCK_BASE=f'http://127.0.0.1:{server.server_port}',
                     ALLOY_AUTOLOCK_CHOICE=choice)
+                if trigger in OUTSIDE:
+                    env['ALLOY_AUTOLOCK_OUTSIDE'] = '1'
+                    env.pop('XDG_SESSION_ID', None)
                 fixture = process = None
                 try:
                     with (root/'bus.log').open('x') as bus_log, (root/'consumer.log').open('x') as log:
@@ -311,7 +316,7 @@ def main():
                             start_new_session=True)
                         wait_for(lambda:'control-created' in (root/'consumer.log').read_text(), process, 'CEF control')
                         driver = subprocess.run(['node', '--input-type=module', '-e', DRIVE,
-                            str(port), str(root/'consumer.log'), trigger, choice], env=env, text=True,
+                            str(port), str(root/'consumer.log'), OUTSIDE.get(trigger, trigger), choice], env=env, text=True,
                             capture_output=True, timeout=150)
                         (root/'driver.stdout').write_text(driver.stdout)
                         (root/'driver.stderr').write_text(driver.stderr)
@@ -338,6 +343,7 @@ def main():
                         assert reopened.returncode == 0, str(root/'close-write-readback.log')
                         assert 'completed-write-readback' in (root/'close-write-readback.log').read_text()
                     assert 'SESSION_BY_PID' in (root/'bus.log').read_text()
+                    assert ('USER ' in (root/'bus.log').read_text()) == (trigger in OUTSIDE)
                     proof = json.loads(driver.stdout)
                     for pid in proof['ownedPids']:
                         assert not Path('/proc', str(pid)).exists(), 'profile page process survived browser close'

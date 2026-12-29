@@ -5,6 +5,7 @@
 #include <array>
 #include <algorithm>
 #include <unistd.h>
+#include "base/environment.h"
 #include "base/functional/bind.h"
 #include "dbus/message.h"
 
@@ -13,6 +14,7 @@ namespace {
 constexpr char kLogind[] = "org.freedesktop.login1";
 constexpr char kManager[] = "org.freedesktop.login1.Manager";
 constexpr char kSession[] = "org.freedesktop.login1.Session";
+constexpr char kUser[] = "org.freedesktop.login1.User";
 constexpr char kProperties[] = "org.freedesktop.DBus.Properties";
 struct ScreenProvider { const char* name; const char* path; };
 constexpr auto kScreens = std::to_array<ScreenProvider>({
@@ -21,6 +23,48 @@ constexpr auto kScreens = std::to_array<ScreenProvider>({
     {"org.cinnamon.ScreenSaver", "/org/cinnamon/ScreenSaver"},
     {"org.mate.ScreenSaver", "/org/mate/ScreenSaver"},
     {"org.xfce.ScreenSaver", "/org/xfce/ScreenSaver"}});
+
+// Invalid if the answer has none. logind says "/" for no session.
+dbus::ObjectPath PopSessionPath(dbus::MessageReader& reader) {
+  dbus::ObjectPath path;
+  return reader.PopObjectPath(&path) && path.value() != "/" ? path : dbus::ObjectPath();
+}
+dbus::ObjectPath ReadPath(dbus::Response* response) {
+  dbus::MessageReader reader(response);
+  return response ? PopSessionPath(reader) : dbus::ObjectPath();
+}
+// The property Display: the ID and the path of the user's graphical session.
+dbus::ObjectPath ReadDisplay(dbus::Response* response) {
+  dbus::MessageReader reader(response), variant(nullptr), display(nullptr);
+  std::string id;
+  return response && reader.PopVariant(&variant) && variant.PopStruct(&display) &&
+      display.PopString(&id) ? PopSessionPath(display) : dbus::ObjectPath();
+}
+// Whether the properties are those of a session in which `uid` has logged in at
+// the machine. One over the network has no screen to lock, and its end says
+// nothing about who sits in front of the program.
+bool IsDesktopLoginOf(dbus::Response* response, uint32_t uid) {
+  dbus::MessageReader reader(response), properties(nullptr);
+  if (!response || !reader.PopArray(&properties)) return false;
+  bool own = false, login = false, at_a_seat = false;
+  while (properties.HasMoreData()) {
+    dbus::MessageReader entry(nullptr), variant(nullptr), fields(nullptr);
+    std::string name, kind, seat;
+    if (!properties.PopDictEntry(&entry) || !entry.PopString(&name)) return false;
+    if (name == "User") {
+      uint32_t owner;
+      own = entry.PopVariant(&variant) && variant.PopStruct(&fields) &&
+          fields.PopUint32(&owner) && owner == uid;
+    } else if (name == "Class") {
+      // "user", "user-early" and the like. Not "greeter", "background" or "manager".
+      login = entry.PopVariantOfString(&kind) && kind.starts_with("user");
+    } else if (name == "Seat") {
+      at_a_seat = entry.PopVariant(&variant) && variant.PopStruct(&fields) &&
+          fields.PopString(&seat) && !seat.empty();
+    }
+  }
+  return own && login && at_a_seat;
+}
 }
 
 LinuxLockSignals::LinuxLockSignals(scoped_refptr<dbus::Bus> system,
@@ -86,17 +130,73 @@ void LinuxLockSignals::DiscoverLogind() {
         self->SetAvailable(ProfileLockReason::kSleep, ok && self->sleep_connected_);
         if (ok && preparing) self->signal_.Run(ProfileLockReason::kSleep);
       }, logind_requests_.GetWeakPtr()));
-  dbus::MethodCall method(kManager, "GetSessionByPID");
-  dbus::MessageWriter(&method).AppendUint32(getpid());
-  dbus_message_set_auto_start(method.raw_message(), false);
-  manager_->CallMethod(&method, 3000, base::BindOnce(
-      &LinuxLockSignals::SessionFound, logind_requests_.GetWeakPtr()));
+  FindSession(SessionSource::kProcess);
 }
-void LinuxLockSignals::SessionFound(dbus::Response* response) {
-  dbus::ObjectPath path;
-  if (!response) return;
-  dbus::MessageReader reader(response);
-  if (!reader.PopObjectPath(&path)) return;
+void LinuxLockSignals::CallLogind(dbus::ObjectProxy* proxy, dbus::MethodCall* call,
+                                  dbus::ObjectProxy::ResponseCallback done) {
+  dbus_message_set_auto_start(call->raw_message(), false);
+  proxy->CallMethod(call, 3000, std::move(done));
+}
+void LinuxLockSignals::FindSession(SessionSource source) {
+  auto next = base::BindOnce(&LinuxLockSignals::UseOwnSession,
+                             logind_requests_.GetWeakPtr(), source);
+  switch (source) {
+    case SessionSource::kProcess: {
+      dbus::MethodCall method(kManager, "GetSessionByPID");
+      dbus::MessageWriter(&method).AppendUint32(getpid());
+      CallLogind(manager_, &method, base::BindOnce([](base::WeakPtr<LinuxLockSignals> self,
+                                                      dbus::Response* response) {
+        if (!self) return;
+        const auto path = ReadPath(response);
+        if (path.IsValid()) self->UseSession(path);
+        else self->FindSessionAfter(SessionSource::kProcess);
+      }, logind_requests_.GetWeakPtr()));
+      return;
+    }
+    case SessionSource::kEnvironment: {
+      const auto id = base::Environment::Create()->GetVar("XDG_SESSION_ID");
+      if (!id || id->empty()) return FindSessionAfter(source);
+      dbus::MethodCall method(kManager, "GetSession");
+      dbus::MessageWriter(&method).AppendString(*id);
+      CallLogind(manager_, &method, base::BindOnce(&ReadPath).Then(std::move(next)));
+      return;
+    }
+    case SessionSource::kDisplay: {
+      dbus::MethodCall method(kManager, "GetUser");
+      dbus::MessageWriter(&method).AppendUint32(geteuid());
+      CallLogind(manager_, &method, base::BindOnce([](base::WeakPtr<LinuxLockSignals> self,
+                                                      SessionPath next, dbus::Response* response) {
+        if (!self) return;
+        const auto user = ReadPath(response);
+        if (!user.IsValid()) return;
+        dbus::MethodCall display(kProperties, "Get");
+        dbus::MessageWriter writer(&display);
+        writer.AppendString(kUser); writer.AppendString("Display");
+        self->CallLogind(self->system_->GetObjectProxy(kLogind, user), &display,
+                         base::BindOnce(&ReadDisplay).Then(std::move(next)));
+      }, logind_requests_.GetWeakPtr(), std::move(next)));
+      return;
+    }
+  }
+}
+void LinuxLockSignals::FindSessionAfter(SessionSource source) {
+  // Without a session the triggers stay unavailable, and the app is told so.
+  if (source == SessionSource::kProcess) FindSession(SessionSource::kEnvironment);
+  else if (source == SessionSource::kEnvironment) FindSession(SessionSource::kDisplay);
+}
+void LinuxLockSignals::UseOwnSession(SessionSource source, const dbus::ObjectPath& path) {
+  if (!path.IsValid()) return FindSessionAfter(source);
+  dbus::MethodCall method(kProperties, "GetAll");
+  dbus::MessageWriter(&method).AppendString(kSession);
+  CallLogind(system_->GetObjectProxy(kLogind, path), &method, base::BindOnce(
+      [](base::WeakPtr<LinuxLockSignals> self, SessionSource source, dbus::ObjectPath path,
+         dbus::Response* response) {
+        if (!self) return;
+        if (IsDesktopLoginOf(response, geteuid())) self->UseSession(path);
+        else self->FindSessionAfter(source);
+      }, logind_requests_.GetWeakPtr(), source, path));
+}
+void LinuxLockSignals::UseSession(const dbus::ObjectPath& path) {
   session_path_ = path.value();
   own_session_ = system_->GetObjectProxy(kLogind, path);
   own_session_->ConnectToSignal(kSession, "Lock", base::BindRepeating(

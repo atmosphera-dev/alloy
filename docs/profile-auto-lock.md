@@ -29,8 +29,17 @@ begins no lock, but still shortens one that is already running. Idle time,
 `NotifyLockSignal`, `LockAsync` and closing the browser lock as before. The
 choice is runtime policy of the app and is not stored in the profile.
 
-Alloy resolves its own session with `GetSessionByPID`, never the arbitrary
-currently active session. It subscribes before reading initial properties.
+Alloy looks for its own session and never takes the arbitrary currently active one:
+
+1. `GetSessionByPID` of its process. Desktops start programs in units of their own,
+   which belong to no session. Then
+2. the session named by `XDG_SESSION_ID`, and then
+3. the `Display` session of its own logind user,
+
+the last two only if they are a login of the own user at the machine, so with a seat.
+A login over the network has no screen to lock, and nobody leaves the machine when it
+ends. Without a session, screen lock through logind and user switch are reported as
+unavailable. Alloy subscribes before it reads the session's state.
 The existing Linux ScreenSaver service names from Chromium's idle implementation
 are supported. These mechanisms do not start a service or install a daemon.
 Resume, unlock and becoming active never unlock a profile.

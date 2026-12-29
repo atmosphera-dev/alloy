@@ -778,7 +778,7 @@ TEST_F(RecordFileSystemTest, PartialRootReplayIsNotAnEmptyProfileFallback) {
   EXPECT_FALSE(fs_);
 }
 
-TEST_F(RecordFileSystemTest, MissingCurrentRecordObjectsFailUnlock) {
+TEST_F(RecordFileSystemTest, MissingCurrentRecordObjectsAreDamageAndNoEmptyRecord) {
   std::shared_ptr<RecordFile> file;
   ASSERT_EQ(FileStatus::kOk, fs_->OpenFile(cap_, kPurpose, "missing",
                                            RecordOpen::kCreate, &file));
@@ -792,9 +792,13 @@ TEST_F(RecordFileSystemTest, MissingCurrentRecordObjectsFailUnlock) {
   for (auto path = objects.Next(); !path.empty(); path = objects.Next()) {
     ASSERT_TRUE(base::DeleteFile(path));
   }
-  EXPECT_EQ(FileStatus::kIntegrity,
+  ASSERT_EQ(FileStatus::kOk,
             RecordFileSystem::Open(path_, TestProfileKey(), &fs_));
-  EXPECT_FALSE(fs_);
+  Resolve("https://en.wikipedia.org/", true, &record_);
+  EXPECT_TRUE(record_.damaged);
+  cap_ = fs_->Capability(record_.id, kPurpose);
+  EXPECT_EQ(FileStatus::kIntegrity, fs_->OpenFile(cap_, kPurpose, "missing",
+                                                  RecordOpen::kOpenOrCreate, &file));
 }
 
 TEST_F(RecordFileSystemTest, AfterRenameFailureQuarantinesUntilReopen) {

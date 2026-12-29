@@ -349,6 +349,159 @@ TEST_F(RecordDamageTest, DeletingAnotherSiteWorksBesideADamagedOne) {
   EXPECT_EQ(1u, records.size());
 }
 
+// Every object of the site, in every way. Unlocking works, the site is damaged from
+// the start or once its files are read, the other one is whole, nothing of the
+// damaged one is touched, and with the file put back it is whole again.
+TEST_F(RecordDamageTest, NoObjectOfASiteKeepsTheProfileFromOpening) {
+  const auto directory = DirectoryOf(kA);
+  Lock();
+  const auto whole = Content(directory);
+  size_t at_unlock = 0, at_read = 0;
+  for (const auto& [path, bytes] : whole) {
+    for (const auto way : {Way::kChanged, Way::kCut, Way::kRemoved}) {
+      Damage(path, way);
+      const auto broken = Content(directory);
+      ASSERT_EQ(FileStatus::kOk, Unlock()) << path;
+      const bool known = Info(kA).damaged;
+      ++(known ? at_unlock : at_read);
+      if (!known) {
+        // Two files, so that one of them can still be read.
+        std::string data, more;
+        const auto first = Load(kA, "data", &data), second = Load(kA, "more", &more);
+        EXPECT_TRUE(first == FileStatus::kIntegrity || second == FileStatus::kIntegrity) << path;
+        if (first == FileStatus::kOk) EXPECT_EQ(Old(kA), data);
+      }
+      ExpectLost(kA);
+      ExpectWhole(kB);
+      Save(kB, "more", "more");
+      EXPECT_EQ(broken, Content(directory)) << path;
+      Lock();
+      EXPECT_EQ(broken, Content(directory)) << path;
+      ASSERT_TRUE(base::WriteFile(path, bytes));
+    }
+  }
+  EXPECT_GT(at_unlock, 0u);
+  EXPECT_GT(at_read, at_unlock);
+  ASSERT_EQ(FileStatus::kOk, Unlock());
+  ExpectWhole(kA);
+}
+
+TEST_F(RecordDamageTest, AMissingDirectoryIsDamageAndNotAnEmptySite) {
+  const auto directory = DirectoryOf(kA), other = DirectoryOf(kB);
+  const auto old = Info(kA);
+  Lock();
+  const auto beside = temp_.GetPath().AppendASCII("beside");
+  ASSERT_TRUE(base::Move(directory, beside));
+  ASSERT_EQ(FileStatus::kOk, Unlock());
+  ExpectLost(kA);
+  EXPECT_FALSE(base::PathExists(directory));
+  EXPECT_TRUE(base::PathExists(other));
+  ExpectWhole(kB);
+  Save(kB, "later", "later");
+  Lock();
+  ASSERT_TRUE(base::Move(beside, directory));
+  ASSERT_EQ(FileStatus::kOk, Unlock());
+  ExpectWhole(kA);
+  Lock();
+  ASSERT_TRUE(base::DeletePathRecursively(directory));
+  ASSERT_EQ(FileStatus::kOk, Unlock());
+  RecordDeletion deletion;
+  EXPECT_EQ(FileStatus::kOk, fs_->DeleteRecord(old.id, {}, &deletion));
+  Save(kA, "data", Old(kA));
+  Save(kA, "more", "more");
+  ExpectWhole(kA);
+}
+
+// The unlock removes what belongs to no site. A damaged site is still one.
+TEST_F(RecordDamageTest, CleanupNeverTakesADamagedSiteForLeftovers) {
+  const auto directory = DirectoryOf(kA);
+  ObjectId id;
+  ASSERT_EQ(FileStatus::kOk, RandomId(&id));
+  const auto orphan = path_.AppendASCII(ObjectName(id));
+  Lock();
+  DamageAll(directory);
+  const auto broken = Content(directory);
+  ASSERT_TRUE(base::CreateDirectory(orphan));
+  ASSERT_TRUE(base::SetPosixFilePermissions(orphan, 0700));
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_EQ(FileStatus::kOk, Unlock());
+    ExpectLost(kA);
+    EXPECT_FALSE(base::PathExists(orphan));
+    // Nor does a visit start a new record in its place.
+    EXPECT_TRUE(Info(kA, true).damaged);
+    Lock();
+    EXPECT_EQ(broken, Content(directory));
+  }
+}
+
+TEST_F(RecordDamageTest, TheBackgroundCleanupGoesOnWithTheNextSite) {
+  const auto directory = DirectoryOf(kA), other = DirectoryOf(kB);
+  ObjectId id;
+  ASSERT_EQ(FileStatus::kOk, RandomId(&id));
+  const auto leftover = other.AppendASCII(ObjectName(id));
+  Lock();
+  ASSERT_TRUE(base::WriteFile(leftover, "left"));
+  size_t found = 0;
+  const auto whole = Content(directory);
+  for (const auto& [path, bytes] : whole) {
+    Damage(path, Way::kChanged);
+    ASSERT_EQ(FileStatus::kOk, Unlock());
+    if (!Info(kA).damaged) {
+      LeftoverRound round;
+      while (round.more) fs_->CollectLeftovers(&round);
+      EXPECT_TRUE(round.failed.empty());
+      if (Info(kA).damaged) {
+        ++found;
+        ExpectLost(kA);
+      }
+      EXPECT_FALSE(base::PathExists(leftover));
+    }
+    ExpectWhole(kB);
+    Lock();
+    ASSERT_TRUE(base::WriteFile(path, bytes));
+    ASSERT_TRUE(base::WriteFile(leftover, "left"));
+  }
+  EXPECT_GT(found, 0u);
+}
+
+// A clock that was wrong must not keep a site for ever, also when it is damaged.
+TEST_F(RecordDamageTest, ATimeInTheFutureCountsAsNowAndIsNotWritten) {
+  ASSERT_EQ(FileStatus::kOk, fs_->RecordVisit(Info(kA).id, 2'000'000));
+  ASSERT_EQ(FileStatus::kOk, fs_->RecordVisit(Info(kB).id, 2'000'000));
+  fs_->ReportDamage(Info(kA).id);
+  EXPECT_EQ(FileStatus::kOk, fs_->ClampFutureRecordTimes(1'000'000));
+  EXPECT_EQ(1'000'000, Info(kA).last_visit_us);
+  EXPECT_EQ(1'000'000, Info(kB).last_visit_us);
+  Lock();
+  ASSERT_EQ(FileStatus::kOk, Unlock());
+  EXPECT_EQ(2'000'000, Info(kA).last_visit_us);
+  EXPECT_EQ(1'000'000, Info(kB).last_visit_us);
+}
+
+// A file that is not ours cannot be removed. That is no reason to refuse the profile,
+// neither when its site is deleted nor when it is opened next, nor to refuse the site.
+TEST_F(RecordDamageTest, AStrangeFileInADeletedSiteStaysAndHarmsNobody) {
+  const auto directory = DirectoryOf(kA);
+  const auto strange = directory.AppendASCII("not ours");
+  ASSERT_TRUE(base::WriteFile(strange, "mine"));
+  RecordDeletion deletion;
+  ASSERT_EQ(FileStatus::kOk, fs_->DeleteRecord(Info(kA).id, {}, &deletion));
+  EXPECT_EQ(RecordDeletion::kDeletedFilesPending, deletion);
+  EXPECT_TRUE(fs_->unlocked());
+  Lock();
+  ASSERT_EQ(FileStatus::kOk, Unlock());
+  ExpectWhole(kB);
+  Save(kA, "data", Old(kA));
+  Save(kA, "more", "more");
+  ExpectWhole(kA);
+  Lock();
+  ASSERT_EQ(FileStatus::kOk, Unlock());
+  ExpectWhole(kA);
+  size_t kept = 0;
+  for (const auto& [path, bytes] : Content(path_)) kept += path.BaseName() == strange.BaseName();
+  EXPECT_EQ(1u, kept);
+}
+
 // Content that no object can show: the store reads it and finds nonsense.
 TEST_F(RecordDamageTest, AStoreCanReportWhatOnlyItSees) {
   fs_->ReportDamage(Info(kA).id);

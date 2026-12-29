@@ -1024,6 +1024,18 @@ FileStatus ObjectDirectory::RemoveChild(const ObjectId& name) {
   return Fault(PublishFence::kRecordDirectorySynced, physical);
 }
 
+FileStatus ObjectDirectory::SetAside(const ObjectId& name) {
+  ObjectId other;
+  const auto status = RandomId(&other);
+  if (status != FileStatus::kOk) {
+    return status;
+  }
+  return renameat(directory_.GetPlatformFile(), ObjectName(name).c_str(),
+                  directory_.GetPlatformFile(), ObjectName(other).c_str()) == 0
+             ? FileStatus::kOk
+             : FileStatus::kIo;
+}
+
 FileStatus ObjectDirectory::MoveTo(const base::FilePath& path) {
   auto status = Fault(PublishFence::kProfileComplete, path_);
   if (status != FileStatus::kOk) {
@@ -1111,7 +1123,8 @@ FileStatus ObjectDirectory::RemoveUnfinished(const base::FilePath& path) {
 }
 
 FileStatus ObjectDirectory::CleanupRoot(
-    const std::set<ObjectId>& live_directories) {
+    const std::set<ObjectId>& live_directories,
+    bool leave_strangers) {
   const int copy = HANDLE_EINTR(openat(directory_.GetPlatformFile(), ".",
                                       O_RDONLY | O_DIRECTORY | O_CLOEXEC));
   if (copy < 0) {
@@ -1165,7 +1178,8 @@ FileStatus ObjectDirectory::CleanupRoot(
   }
   for (const auto& id : obsolete) {
     status = RemoveChild(id);
-    if (status != FileStatus::kOk) {
+    if (status != FileStatus::kOk &&
+        !(leave_strangers && status == FileStatus::kIntegrity)) {
       return status;
     }
   }

@@ -264,9 +264,14 @@ class ObjectDirectory {
   // The profile root contains the authoritative "root", catalogue directory,
   // record directories and possibly unpublished opaque root envelopes. After
   // authenticating root, remove ONLY unreferenced owned opaque objects/dirs.
-  // An unexpected name/type is an integrity error, never followed or ignored.
-  FileStatus CleanupRoot(const std::set<ObjectId>& live_directories);
+  // An unexpected name/type is an integrity error, never followed or ignored. With
+  // |leave_strangers| one in the directory of a deleted record stays there, and so
+  // does that directory: no key is left for it, and no site is concerned.
+  FileStatus CleanupRoot(const std::set<ObjectId>& live_directories,
+                         bool leave_strangers = false);
   FileStatus RemoveChild(const ObjectId& name);
+  // Gives a directory that cannot be removed a name that no record has.
+  FileStatus SetAside(const ObjectId& name);
 
   // A new profile is made beside its place and appears there only once it is
   // complete, whatever ends the process before. Refuses an existing |path|.

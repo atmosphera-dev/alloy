@@ -486,6 +486,13 @@ struct RecordFileSystem::Impl {
         profile, record.info.id, record.info.generation, StorageMode::kEncrypted);
   }
 
+  // Of all records. A damaged one may have none.
+  void ForEachDirectory(base::FunctionRef<void(ObjectDirectory&)> visit) const {
+    for (const auto& [id, record] : records) {
+      if (record->objects) visit(*record->objects);
+    }
+  }
+
   ObjectId PrivateDirectory() const {
     Encoder out;
     out.U32(0);  // Cannot be a canonical host/domain.
@@ -721,20 +728,32 @@ struct RecordFileSystem::Impl {
       return status;
     }
     InitializeRecordKeys(*record);
-    status = root->Child(directory, false, &record->objects);
+    status = OpenNames(*record);
+    if (status == FileStatus::kTryAgain ||
+        (status != FileStatus::kOk && record->profile_private)) {
+      return status;
+    }
+    // A damaged site is listed like the others. If it was missing here, the cleanup
+    // of the root would remove its directory and a new record would take its place.
+    auto& loaded = *records.emplace(record->info.id, std::move(record)).first->second;
+    loaded.leftovers = true;
+    if (status != FileStatus::kOk) {
+      CloseRecord(loaded);
+    }
+    return FileStatus::kOk;
+  }
+
+  // Validates the whole namespace of a record on unlock, so that its damage is known
+  // before anybody uses it. Chunk data is verified on request; missing children are
+  // never interpreted as an absent native file.
+  FileStatus OpenNames(Record& record) {
+    const auto status = root->Child(record.info.directory, false, &record.objects);
     if (status != FileStatus::kOk) {
       return status == FileStatus::kNotFound ? FileStatus::kIntegrity : status;
     }
-    // Validate the namespace root/tree on unlock. Chunk data is verified on
-    // request; missing children are never interpreted as an absent native file.
-    status = VisitEntries(*record, [](const ObjectId&, const NamespaceEntry&) {
+    return VisitEntries(record, [](const ObjectId&, const NamespaceEntry&) {
       return FileStatus::kOk;
     });
-    if (status == FileStatus::kOk) {
-      record->leftovers = true;
-      records.emplace(record->info.id, std::move(record));
-    }
-    return status;
   }
 
   // The full walk: authenticates every map and removes what nothing names.
@@ -1260,9 +1279,9 @@ RecordFileSystem::RecordFileSystem(std::unique_ptr<Impl> impl)
       steps_(impl_->root->steps()) {
   impl_->root->WaitForDescriptorsUntil(&impl_->locking);
   impl_->catalogue_objects->WaitForDescriptorsUntil(&impl_->locking);
-  for (const auto& [id, record] : impl_->records) {
-    record->objects->WaitForDescriptorsUntil(&impl_->locking);
-  }
+  impl_->ForEachDirectory([this](ObjectDirectory& objects) {
+    objects.WaitForDescriptorsUntil(&impl_->locking);
+  });
 }
 RecordFileSystem::~RecordFileSystem() {
   Lock();
@@ -1374,7 +1393,7 @@ FileStatus RecordFileSystem::Open(const base::FilePath& path,
     // No keys or record access are returned before the key envelopes and the
     // directories of deleted records are gone. Leftover objects of live records
     // hold no key; CollectRecord() removes them.
-    status = impl->root->CleanupRoot(impl->LiveDirectories());
+    status = impl->root->CleanupRoot(impl->LiveDirectories(), /*leave_strangers=*/true);
   }
   if (status == FileStatus::kOk) {
     *out = std::shared_ptr<RecordFileSystem>(
@@ -1533,8 +1552,12 @@ FileStatus RecordFileSystem::ResolveRecord(const GURL& url,
   status = impl_->root->Child(directory, true, &record->objects);
   if (status == FileStatus::kExists) {
     // A deleted generation's files may still be pending. Never reuse them or
-    // admit the replacement until their owned directory has been removed.
+    // admit the replacement until their owned directory has been removed, or is
+    // out of the way with what cannot be.
     status = impl_->root->RemoveChild(directory);
+    if (status == FileStatus::kIntegrity) {
+      status = impl_->root->SetAside(directory);
+    }
     if (status == FileStatus::kOk) {
       status = impl_->root->Child(directory, true, &record->objects);
     }
@@ -1816,8 +1839,9 @@ FileStatus RecordFileSystem::FinishRecordDeletion(base::UnguessableToken ticket,
   impl_->deleting.erase(directory);
   *result = status == FileStatus::kOk ? RecordDeletion::kDeleted
                                      : RecordDeletion::kDeletedFilesPending;
-  return status == FileStatus::kIntegrity ? impl_->Observe(status)
-                                         : FileStatus::kOk;
+  // Also for something in there that is none of ours: the key is gone, and nobody
+  // else is concerned. The files stay until an unlock can remove them.
+  return FileStatus::kOk;
 }
 
 FileStatus RecordFileSystem::OpenFile(const RecordCapability& cap,
@@ -2126,9 +2150,9 @@ void RecordFileSystem::SetFaultForTesting(FileFault fault) {
   if (impl_->root) {
     impl_->root->SetFaultForTesting(impl_->fault);
     impl_->catalogue_objects->SetFaultForTesting(impl_->fault);
-    for (auto& [id, record] : impl_->records) {
-      record->objects->SetFaultForTesting(impl_->fault);
-    }
+    impl_->ForEachDirectory([this](ObjectDirectory& objects) {
+      objects.SetFaultForTesting(impl_->fault);
+    });
   }
 }
 
@@ -2136,9 +2160,9 @@ void RecordFileSystem::SetReadFaultForTesting(ReadFault fault) {
   std::lock_guard lock(impl_->mutex);
   impl_->root->SetReadFaultForTesting(fault);
   impl_->catalogue_objects->SetReadFaultForTesting(fault);
-  for (auto& [id, record] : impl_->records) {
-    record->objects->SetReadFaultForTesting(fault);
-  }
+  impl_->ForEachDirectory([&](ObjectDirectory& objects) {
+    objects.SetReadFaultForTesting(fault);
+  });
 }
 
 void RecordFileSystem::SetFreeSpaceForTesting(std::function<DiskSpace()> space) {
@@ -2150,18 +2174,18 @@ void RecordFileSystem::SetStagingLimitForTesting(size_t bytes) {
   std::lock_guard lock(impl_->mutex);
   impl_->staging_limit = bytes;
   impl_->catalogue_objects->SetStagingLimitForTesting(bytes);
-  for (auto& [id, record] : impl_->records) {
-    record->objects->SetStagingLimitForTesting(bytes);
-  }
+  impl_->ForEachDirectory([&](ObjectDirectory& objects) {
+    objects.SetStagingLimitForTesting(bytes);
+  });
 }
 
 size_t RecordFileSystem::StagedBytesForTesting() const {
   std::lock_guard lock(impl_->mutex);
   size_t bytes =
       impl_->catalogue_objects ? impl_->catalogue_objects->staged_bytes() : 0;
-  for (const auto& [id, record] : impl_->records) {
-    bytes += record->objects->staged_bytes();
-  }
+  impl_->ForEachDirectory([&](ObjectDirectory& objects) {
+    bytes += objects.staged_bytes();
+  });
   return bytes;
 }
 

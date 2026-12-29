@@ -150,7 +150,11 @@ class WholeSiteDataTest(unittest.TestCase):
                 ([], {'refused':[{}]}, whole.PROFILE_REFUSED), ([b], {'closed':[dict(result=4)]}, whole.PROFILE_REFUSED),
                 ([b], {'closed':[dict(result=1)]}, 'closed without a reason'),
                 ([], listed('a.test', 'b.test') | refused('a.test', 'b.test'), 'several sites lost'),
-                ([page('a.test', 'v', None), b], locked, 'empty store'), ([page('a.test', 'old', 'v'), b], locked, 'empty store'),
+                ([page('a.test', 'v', None), b], locked, 'empty store'),
+                # The profile can close, a page can crash or a second site can be met after that.
+                ([page('a.test', 'v', None), b], {'closed':[dict(result=4)]}, 'empty store'),
+                ([page('a.test', 'v', None), b], locked | {'renderer-gone':[{}]}, 'empty store'),
+                ([page('a.test', 'v', None)], listed('a.test', 'b.test') | refused('a.test', 'b.test'), 'empty store'), ([page('a.test', 'old', 'v'), b], locked, 'empty store'),
                 ([b], locked, 'a page ended without a reason'),
                 ([b], locked | {'load-error':[dict(url='https://a.test/', code=-2)]}, 'a page ended without a reason'),
                 ([a, b], {'locked':[dict(result=5)]}, 'lock with an error'), ([a, b], {}, 'lock with an error'),

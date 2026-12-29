@@ -458,12 +458,13 @@ def each_file_end(found, hosts, value, events):
     the page ends without a report and its site cannot be opened again. Nothing is ever empty."""
     if 'refused' in events:
         return PROFILE_REFUSED
+    # Before anything that would explain it: a page that has seen an empty store is wrong, whatever came after.
+    if any(answer != value and not str(answer).startswith('error') for page in found for answer in page['values'].values()):
+        return 'empty store'
     if 'closed' in events:
         return PROFILE_REFUSED if events['closed'][0]['result'] in DAMAGE_RESULTS else 'closed without a reason'
     if 'renderer-gone' in events:
         return 'a renderer was ended'
-    if any(answer != value and not str(answer).startswith('error') for page in found for answer in page['values'].values()):
-        return 'empty store'
     if [event['result'] for event in events.get('locked', ())] != [0]:
         return 'lock with an error'
     whole = {page['host'] for page in found if set(page['values'].values()) == {value}}

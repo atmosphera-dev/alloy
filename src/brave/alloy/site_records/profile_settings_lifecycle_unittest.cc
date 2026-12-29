@@ -781,7 +781,8 @@ TEST_F(SiteStoreLifecycleTest, SleepThatTheAppDoesNotLockForChangesNothing) {
   ASSERT_TRUE(profile_->LockAsync(new LockReply([&](alloy_site_settings_result_t result) {
     locked.SetValue(result);
   })));
-  // Longer than sleep would grant.
+  // Longer than sleep would grant, counted from when the stores are asked to close.
+  tasks_.RunUntilIdle();
   base::RunLoop later;
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(FROM_HERE,
       later.QuitClosure(), base::Seconds(3));

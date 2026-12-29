@@ -259,6 +259,11 @@ class Missing(AssertionError):
     """The app is running but never reported the event a case waits for."""
 
 
+def display_access(environment):
+    """What a program needs to reach the X11 display. Not every display asks for an authority."""
+    return {name: environment[name] for name in ('DISPLAY', 'XAUTHORITY') if name in environment}
+
+
 class App:
     platform = 'headless'
 
@@ -276,7 +281,7 @@ class App:
             'DBUS_SESSION_BUS_ADDRESS': bus or 'disabled:', **(extra or {}),
         }
         if self.platform == 'x11':
-            environment.update({name: os.environ[name] for name in ('DISPLAY', 'XAUTHORITY')})
+            environment.update(display_access(os.environ))
         self.errors = (root / 'stderr.log').open('ab')
         self.process = subprocess.Popen(
             [binary, data or root / 'app', f'--ozone-platform={self.platform}', '--disable-gpu',
@@ -665,6 +670,27 @@ def user_files(case):
             if name.startswith(('home', 'tmp', 'run', SECRET_FOLDER)) or '.org.chromium.' in name}
 
 
+def sent_until_it_stops(held, app):
+    """How much of a large response was sent when its open connection takes nothing more."""
+    deadline = time.monotonic() + WAIT
+    before = 0
+    while True:
+        time.sleep(1)
+        sent = held.sent
+        assert app.process.poll() is None, 'the app ended while its question was open'
+        assert not held.given_up.is_set(), f'the connection ended after {sent} bytes'
+        if sent and sent == before:
+            return sent
+        assert time.monotonic() < deadline, f'still sending after {WAIT} seconds: {sent} bytes'
+        before = sent
+
+
+def early_reports(app, other):
+    """Reports of received bytes or of a file, with everything that the app has said until now."""
+    app.answers(other)  # Its answer comes after all that, and waiting for it collects the rest.
+    return [row for row in app.seen('update', 'view') if row['received'] or row['path']]
+
+
 def question_open(ending):
     """Until the app answers there is no file anywhere, and the server cannot send everything."""
     def run(case, app, kind):
@@ -674,14 +700,12 @@ def question_open(ending):
         before = user_files(case)
         question = ask_later(case, app, kind)
         assert question['total'] == len(LARGE), question
-        sent = -1
-        while sent != case.held.sent or not sent:  # Until the connection takes nothing more.
-            sent = case.held.sent
-            time.sleep(1)
+        sent = sent_until_it_stops(case.held, app)
         made = user_files(case) - before
         assert not made, f'files before the answer: {made}'
         assert sent < len(LARGE), 'everything was sent before the answer'
-        assert not [row for row in app.seen('update', 'view') if row['received'] or row['path']]
+        early = early_reports(app, 'other')
+        assert not early, f'reports before the answer: {early}'
         ending(case, app, question)
         case.eventually(lambda: not case.files() or ending is saved, 'a file stayed')
         made = user_files(case) - before

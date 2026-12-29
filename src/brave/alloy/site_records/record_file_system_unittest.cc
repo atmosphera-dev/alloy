@@ -310,6 +310,61 @@ TEST_F(RecordFileSystemTest, WholeCatalogueFenceRefusesEverySiteMutationUntilEmp
   EXPECT_EQ(FileStatus::kDenied, fs_->EndSiteDeletion(fence));
 }
 
+TEST_F(RecordFileSystemTest, TheMainThreadsQuestionsNeverWaitForTheDisk) {
+  // The publication stands still until every question has its answer. One that
+  // queued behind it would never get there, so the publication gives up.
+  std::mutex mutex;
+  std::condition_variable changed;
+  bool publishing = false;
+  bool written = false;
+  bool answered = false;
+  bool in_time = false;
+  fs_->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
+    if (fence == PublishFence::kRootSynced) {
+      std::unique_lock lock(mutex);
+      publishing = true;
+      changed.notify_all();
+      in_time = changed.wait_for(lock, std::chrono::seconds(20),
+                                 [&] { return answered; });
+    }
+    return FileStatus::kOk;
+  });
+  RecordInfo other;
+  std::thread writer([&] {
+    Resolve("https://example.com/", true, &other);
+    std::lock_guard lock(mutex);
+    written = true;
+    changed.notify_all();
+  });
+  {
+    std::unique_lock lock(mutex);
+    changed.wait(lock, [&] { return publishing || written; });
+    // Without a publication there is nothing to wait behind.
+    EXPECT_TRUE(publishing);
+  }
+  EXPECT_TRUE(fs_->unlocked());
+  EXPECT_EQ(FileStatus::kOk, fs_->failure());
+  EXPECT_TRUE(fs_->ProfileCapability(StorePurpose::kProfileSettings).active());
+  EXPECT_FALSE(fs_->ProfileCapability(StorePurpose::kIndexedDb).active());
+  EXPECT_FALSE(fs_->profile_id().is_empty());
+  fs_->SetFailureObserver([](FileStatus) {});
+  {
+    std::lock_guard lock(mutex);
+    answered = true;
+  }
+  changed.notify_all();
+  writer.join();
+  fs_->SetFaultForTesting({});
+  EXPECT_TRUE(in_time);
+
+  // What they answer changes with the files.
+  const auto profile = fs_->ProfileCapability(StorePurpose::kProfileSettings);
+  ASSERT_EQ(FileStatus::kOk, fs_->Lock());
+  EXPECT_FALSE(fs_->unlocked());
+  EXPECT_FALSE(profile.active());
+  EXPECT_FALSE(fs_->ProfileCapability(StorePurpose::kProfileSettings).active());
+}
+
 TEST_F(RecordFileSystemTest, RecordSizeIsTheLengthOfItsFiles) {
   const auto size = [&](base::UnguessableToken id) {
     uint64_t bytes = 1;

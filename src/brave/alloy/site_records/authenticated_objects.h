@@ -275,12 +275,17 @@ class ObjectDirectory {
   void SetFaultForTesting(FileFault fault);
   // Also for what no caller can reach yet: directories opened from now on.
   static void SetFaultOfNewDirectoriesForTesting(FileFault fault);
+  // Counts every step of every publication, for this directory and its children.
+  // Whoever waits for a slow disk can tell that it still works.
+  std::shared_ptr<const std::atomic<uint64_t>> steps() const { return steps_; }
   const base::FilePath& path() const { return path_; }
 
  private:
   ObjectDirectory(base::FilePath path, base::File directory);
   static FileFault& FaultOfNewDirectories();
   FileStatus Fault(PublishFence fence, const base::FilePath& path) const;
+  std::shared_ptr<std::atomic<uint64_t>> steps_ =
+      std::make_shared<std::atomic<uint64_t>>(0);
   FileStatus ReadPhysical(const std::string& name,
                           size_t maximum,
                           std::vector<uint8_t>* out) const;

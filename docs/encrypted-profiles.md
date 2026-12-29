@@ -212,10 +212,12 @@ moment the files close: no program is started, and no permission, capture or nat
 grant is given (`ServiceCreationGate::AllowsNewGrants()`). `OnLocked` and the result of a
 lock report the error.
 
-Rows 1 and 2 wait at most two seconds. After that the keys are wiped anyway, and
-a lock reports an I/O error instead of success. Row 3 has no time limit of its
+Rows 1 and 2 wait until everything is saved, on a slow disk as well. They
+give up once nothing has been written for 30 seconds, because then a store hangs, and
+before the system sleeps after two seconds, also when a lock is already running. The keys are wiped then anyway, and
+the lock reports an I/O error instead of success. Row 3 has no time limit of its
 own. A lock or quit does not wait for a deletion: it ends the contexts below it, and
-gives up on a store after the two seconds. The deletion then ends too and reports
+gives up on a store at the same limit. The deletion then ends too and reports
 CANCELLED. The key of that site is destroyed, and the next unlock removes its files.
 A delete-all stops there: sites that it had not reached keep their data, so call it
 again after the unlock. The lock answers for itself: OK when the keys are wiped and

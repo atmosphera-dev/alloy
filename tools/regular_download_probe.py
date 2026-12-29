@@ -206,7 +206,7 @@ class Missing(AssertionError):
 
 
 class App:
-    def __init__(self, binary, library, root, bus=None, data=None, switches=()):
+    def __init__(self, binary, library, root, bus=None, data=None, switches=(), extra=None):
         self.root = root
         folders = {name: root / name for name in ('home', 'config', 'data', 'cache', 'tmp', 'run')}
         for folder in folders.values():
@@ -216,7 +216,7 @@ class App:
             'HOME': str(folders['home']), 'XDG_CONFIG_HOME': str(folders['config']),
             'XDG_DATA_HOME': str(folders['data']), 'XDG_CACHE_HOME': str(folders['cache']),
             'XDG_RUNTIME_DIR': str(folders['run']), 'TMPDIR': str(folders['tmp']),
-            'DBUS_SESSION_BUS_ADDRESS': bus or 'disabled:',
+            'DBUS_SESSION_BUS_ADDRESS': bus or 'disabled:', **(extra or {}),
         }
         self.errors = (root / 'stderr.log').open('ab')
         self.process = subprocess.Popen(
@@ -811,6 +811,69 @@ def app_clipboard(case, app):
     app.quit()
 
 
+SLOW_DISK = """
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <unistd.h>
+static void wait_for_the_disk(void) {
+  const char* slow = getenv("SLOW_DISK");
+  if (slow && !access(slow, F_OK)) usleep(100000);
+}
+#define SLOW(name) int name(int fd) { \\
+  static int (*real)(int); if (!real) real = (int (*)(int))dlsym(RTLD_NEXT, #name); \\
+  wait_for_the_disk(); return real(fd); }
+SLOW(fsync)
+SLOW(fdatasync)
+"""
+
+
+def saved_at_the_end(how):
+    """What a page has stored is there again after an orderly end, however slow the disk is."""
+    def run(case, _app):
+        if case.mode != 'encrypted':
+            return 'keeps nothing'
+        source, shim, slow = (case.root / name for name in ('slow.c', 'slow.so', 'slow'))
+        source.write_text(SLOW_DISK)
+        subprocess.run(['gcc', '-shared', '-fPIC', '-o', shim, source, '-ldl'], check=True, capture_output=True)
+        extra = {'LD_PRELOAD': str(shim), 'SLOW_DISK': str(slow)}
+        app = case.start(extra=extra)
+        case.context(app)
+        case.view(app)
+        # The page hears that the database has the value, so it counts on it.
+        app.send('script', 'view', code="""const asked = indexedDB.open('stone');
+            asked.onupgradeneeded = () => asked.result.createObjectStore('stones').put('kept', 'stone');
+            asked.onsuccess = () => console.log('stored')""")
+        said(app, 'stored')
+        app.send('script', 'view', code="""document.cookie = 'stone=kept; max-age=86400';
+            localStorage.stone = 'kept'; console.log('has ' + document.cookie)""")
+        said(app, 'has stone=kept')
+        slow.touch()
+        result = None
+        if how == 'lock':
+            result = app.ask('lock', 'context', 'locked', check=False)['ok']
+            slow.unlink()
+            app.quit()
+        else:
+            app.quit()
+            slow.unlink()
+        app = case.start()
+        case.context(app)
+        case.view(app)
+        app.send('script', 'view', code="""indexedDB.open('stone').onsuccess = event => {
+            const all = event.target.result, read = all.objectStoreNames.length &&
+                all.transaction('stones').objectStore('stones').get('stone');
+            const tell = value => console.log('kept ' + JSON.stringify(
+                [document.cookie, localStorage.stone || '', value || '']));
+            if (read) read.onsuccess = () => tell(read.result); else tell(''); }""")
+        kept = json.loads(said(app, 'kept ')[len('kept '):])
+        app.quit()
+        assert kept == ['stone=kept', 'kept', 'kept'], (kept, result)
+        assert result in (None, True), result
+    run.starts_itself = True
+    return run
+
+
 def folder_upload(case, app):
     """The app chooses the folder. The page gets its files, and no Chrome window asks once more."""
     source = case.root / 'upload'
@@ -1190,6 +1253,8 @@ CASES = {
        outlived_notification(from_worker, daemon) for from_worker in (False, True) for daemon in (False, True)},
     'app-clipboard': app_clipboard,
     'folder-upload': folder_upload,
+    'slow-disk-lock': saved_at_the_end('lock'),
+    'slow-disk-quit': saved_at_the_end('quit'),
     'certificate-database': certificate_database,
     'observer-outlives-profile': observer_outlives_profile,
     'background-sync': background_sync,

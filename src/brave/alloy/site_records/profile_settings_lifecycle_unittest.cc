@@ -720,18 +720,77 @@ TEST_F(SiteStoreLifecycleTest, LockKeepsTheKeysUntilEveryStoreHasSaved) {
   EXPECT_EQ(ALLOY_PROFILE_LOCKED, profile_->GetState());
 }
 
-TEST_F(SiteStoreLifecycleTest, LockGoesOnWithoutAStoreThatNeverCloses) {
-  shard_ = OpenStore(a_);
-  input_.reset();
+// With and without sleep among the reasons that the app wants to lock for.
+class SleepDuringLockTest : public SiteStoreLifecycleTest,
+                            public testing::WithParamInterface<bool> {
+ protected:
+  void SetUp() override {
+    SiteStoreLifecycleTest::SetUp();
+    if (!GetParam()) ASSERT_TRUE(alloy::SetSystemLockReasonsForTesting(profile_, 0));
+    shard_ = OpenStore(a_);
+    input_.reset();
+  }
+  void ExpectLockedWithoutTheStore() {
+    EXPECT_EQ(ALLOY_PROFILE_LOCKED, profile_->GetState());
+    EXPECT_FALSE(shard_->capability().active());
+    EXPECT_TRUE(shard_->files().KeysClearedForTesting());
+    EXPECT_EQ(FileStatus::kDenied, Write(*shard_, "late"));
+  }
+ private:
+  // Nothing but the sleep ends the wait for a store that never closes.
+  const base::AutoReset<base::TimeDelta> silence_ =
+      alloy::SetStoreSilenceForTesting(base::Hours(1));
+};
+INSTANTIATE_TEST_SUITE_P(All, SleepDuringLockTest, testing::Bool());
+
+TEST_P(SleepDuringLockTest, EndsTheWaitOfALock) {
   base::test::TestFuture<alloy_site_settings_result_t> locked;
   ASSERT_TRUE(profile_->LockAsync(new LockReply([&](alloy_site_settings_result_t result) {
     locked.SetValue(result);
   })));
-  // Real time: this is the bound that keeps a lock inside the sleep delay.
+  tasks_.RunUntilIdle();
+  EXPECT_FALSE(locked.IsReady());
+  alloy::SignalSleepForTesting();
   EXPECT_EQ(ALLOY_SETTINGS_IO, locked.Get());
-  EXPECT_EQ(ALLOY_PROFILE_LOCKED, profile_->GetState());
-  EXPECT_FALSE(shard_->capability().active());
-  EXPECT_EQ(FileStatus::kDenied, Write(*shard_, "late"));
+  ExpectLockedWithoutTheStore();
+}
+
+TEST_P(SleepDuringLockTest, EndsTheWaitOfAQuit) {
+  bool waits = false;
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(FROM_HERE,
+      base::BindLambdaForTesting([&] {
+        waits = profile_->GetState() == ALLOY_PROFILE_TRANSITION &&
+                shard_->capability().active();
+        alloy::SignalSleepForTesting();
+      }), base::Milliseconds(200));
+  alloy::LockProfilesForBrowserClose();
+  EXPECT_TRUE(waits);
+  ExpectLockedWithoutTheStore();
+}
+
+// The sleep before must not shorten the lock after it.
+TEST_F(SiteStoreLifecycleTest, SleepThatTheAppDoesNotLockForChangesNothing) {
+  ASSERT_TRUE(alloy::SetSystemLockReasonsForTesting(profile_, 0));
+  shard_ = OpenStore(a_);
+  input_.reset();
+  alloy::SignalSleepForTesting();
+  tasks_.RunUntilIdle();
+  EXPECT_EQ(ALLOY_PROFILE_UNLOCKED, profile_->GetState());
+  EXPECT_EQ(FileStatus::kOk, Write(*shard_, "goes on"));
+  base::test::TestFuture<alloy_site_settings_result_t> locked;
+  ASSERT_TRUE(profile_->LockAsync(new LockReply([&](alloy_site_settings_result_t result) {
+    locked.SetValue(result);
+  })));
+  // Longer than sleep would grant, counted from when the stores are asked to close.
+  tasks_.RunUntilIdle();
+  base::RunLoop later;
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(FROM_HERE,
+      later.QuitClosure(), base::Seconds(3));
+  later.Run();
+  EXPECT_FALSE(locked.IsReady());
+  EXPECT_EQ(FileStatus::kOk, Write(*shard_, "saved in its own time"));
+  shard_ = nullptr;
+  EXPECT_EQ(ALLOY_SETTINGS_OK, locked.Get());
 }
 
 TEST_F(SiteStoreLifecycleTest, DroppedProfileStaysUnlockedUntilItsStoresHaveSaved) {
@@ -763,7 +822,11 @@ TEST_F(SiteStoreLifecycleTest, DroppedProfileStaysUnlockedUntilItsStoresHaveSave
 // profile has to close.
 enum class Removal { kOne, kAll, kDecay };
 class StuckDeletionTest : public SiteStoreLifecycleTest,
-                          public testing::WithParamInterface<std::tuple<Removal, bool>> {};
+                          public testing::WithParamInterface<std::tuple<Removal, bool>> {
+ private:
+  const base::AutoReset<base::TimeDelta> silence_ =
+      alloy::SetStoreSilenceForTesting(base::Seconds(2));
+};
 TEST_P(StuckDeletionTest, EndsWithTheLimitOfTheLock) {
   const auto [removal, quit] = GetParam();
   shard_ = OpenStore(a_);

@@ -65,10 +65,13 @@
 namespace {
 namespace sr = alloy::site_records;
 
-// How long a lock, a quit or the last profile reference waits for open site
-// stores. Alloy takes no logind inhibitor, so before sleep this must stay well
-// inside the 5 s that logind grants by default to all inhibitors together.
-constexpr base::TimeDelta kStoreCloseLimit = base::Seconds(2);
+// How long the end of a profile waits for its open site stores. Before sleep
+// time is short: Alloy takes no logind inhibitor, and this must stay well inside
+// the 5 s that logind grants by default to all inhibitors together. Nothing else
+// is in a hurry, and on a slow disk a new cookie takes longer than that: the end
+// waits for as long as something is being written. Silence means a store hangs.
+constexpr base::TimeDelta kSleepCloseLimit = base::Seconds(2);
+constinit base::TimeDelta g_store_silence = base::Seconds(30);
 
 alloy_keyring_result_t KeyringResult(sr::FileStatus status,
                                     const sr::SecretServiceKeySource& source) {
@@ -334,11 +337,21 @@ class SettingsOwner final : public CefBaseRefCounted {
   // goes on and reports that, because keeping the keys would be worse.
   void CloseStores(base::OnceClosure done) {
     CEF_REQUIRE_UIT();
-    stores_->CloseAll(kStoreCloseLimit, base::BindOnce(
+    closing_stores_ = true;
+    auto closed = base::BindOnce(
         [](CefRefPtr<SettingsOwner> owner, base::OnceClosure done, bool closed) {
           if (!closed && owner->failure_ == sr::FileStatus::kOk) owner->failure_ = sr::FileStatus::kIo;
           std::move(done).Run();
-        }, CefRefPtr<SettingsOwner>(this), std::move(done)));
+        }, CefRefPtr<SettingsOwner>(this), std::move(done));
+    if (hurry_) stores_->CloseAll(kSleepCloseLimit, std::move(closed));
+    else stores_->CloseAllWhileWriting(g_store_silence, std::move(closed));
+  }
+  // The system goes to sleep while the stores close, or before they begin to.
+  void Hurry() {
+    CEF_REQUIRE_UIT();
+    if (std::exchange(hurry_, true) || !closing_stores_) return;
+    // Whichever limit ends first ends the wait for all.
+    stores_->CloseAll(kSleepCloseLimit, base::DoNothing());
   }
   using FiltersReady = sr::ProfileFilterPreferences::Loaded;
   void PrepareFilters(FiltersReady ready) {
@@ -439,6 +452,8 @@ class SettingsOwner final : public CefBaseRefCounted {
   std::vector<FiltersReady> filters_ready_;
   sr::FileStatus failure_ = sr::FileStatus::kOk;
   bool retiring_ = false;
+  bool hurry_ = false;
+  bool closing_stores_ = false;
   base::WeakPtrFactory<SettingsOwner> weak_factory_{this};
   IMPLEMENT_REFCOUNTING_DELETE_ON_UIT(SettingsOwner);
 };
@@ -508,7 +523,13 @@ struct ProfileRuntime final : public CefContext::Observer,
     // Subscribe before starting initial-state reads.
     signal_subscription = source.events.Add(base::BindRepeating(
         [](std::weak_ptr<ProfileRuntime> weak, sr::ProfileLockReason reason) {
-          if (auto self = weak.lock()) self->automatic->SystemSignal(reason);
+          auto self = weak.lock();
+          if (!self) return;
+          // Whatever has begun this lock or quit, and also if the app does not want
+          // sleep to begin one: there is no time left for the stores.
+          if (reason == sr::ProfileLockReason::kSleep && self->ui_lock_in_flight && self->settings)
+            self->settings->Hurry();
+          self->automatic->SystemSignal(reason);
         }, weak));
     available_subscription = source.available.Add(base::BindRepeating(
         [](std::weak_ptr<ProfileRuntime> weak, int mask) {
@@ -521,6 +542,7 @@ struct ProfileRuntime final : public CefContext::Observer,
     }
   }
   void AutomaticLock(sr::ProfileLockReason reason) {
+    if (reason == sr::ProfileLockReason::kSleep && settings) settings->Hurry();
     if (profile->state() == sr::ProfileState::kLocked || pending->exchange(true)) return;
     if (!StartLock(reason, true, {})) *pending = false;
   }
@@ -674,17 +696,23 @@ struct ProfileRuntime final : public CefContext::Observer,
     CEF_REQUIRE_UIT();
     if (observing) CefContext::Get()->RemoveObserver(this);
     observing = false;
-    automatic.reset(); signal_subscription = {}; available_subscription = {};
+    available_subscription = {};
     // A last-reference release may already have posted deletion to UI. In that
     // case the queued deleter, not this observer, owns the final blocking lock.
     auto keepalive = weak_from_this().lock();
-    if (!keepalive) { closed = true; return; }
+    if (!keepalive) {
+      automatic.reset(); signal_subscription = {};
+      closed = true;
+      return;
+    }
     // CefShutdown must not return with an externally retained unlocked profile.
     // UI is still pumping here and native retirement already uses event fences.
     base::RunLoop finished(base::RunLoop::Type::kNestableTasksAllowed);
     shutdown_done = finished.QuitClosure();
     StartBrowserCloseLockWhenIdle();
+    // Sleep cuts this lock short, too, so the signals stay until it is done.
     finished.Run();
+    automatic.reset(); signal_subscription = {};
     handler = nullptr;
     closed = true;
   }
@@ -953,7 +981,9 @@ class AlloyProfileImpl final : public AlloyProfile {
     Runtime()->automatic->Signal(static_cast<sr::ProfileLockReason>(reason)); return true;
   }
   bool SetSystemLockReasons(int reasons) override {
-    if (!CONTEXT_STATE_VALID() || !CEF_CURRENTLY_ON_UIT()) return false;
+    return CONTEXT_STATE_VALID() && CEF_CURRENTLY_ON_UIT() && ChooseSystemLockReasons(reasons);
+  }
+  bool ChooseSystemLockReasons(int reasons) {
     sr::ProfileAutoLock::SystemReasons chosen;
     for (auto reason : sr::ProfileAutoLock::SystemReasons::All()) {
       const int bit = 1 << static_cast<int>(reason);
@@ -1054,7 +1084,7 @@ class AlloyProfileImpl final : public AlloyProfile {
                   // stores of this context to close.
                   auto release_profile = base::BindOnce(
                       [](scoped_refptr<sr::RecordStores> stores, base::OnceClosure release) {
-                        stores->WhenUnused(kStoreCloseLimit, std::move(release));
+                        stores->WhenUnused(g_store_silence, std::move(release));
                       }, settings->stores());
                   if (!view) status = sr::FileStatus::kCancelled;
                   else configuration = sr::MakeSiteProfileConfiguration(
@@ -1383,6 +1413,22 @@ bool alloy::DeleteAllSiteRecordsForTesting(CefRefPtr<AlloyProfile> profile,
                                            CefRefPtr<AlloyRecordDeletionCallback> callback) {
   CHECK(profile);
   return static_cast<AlloyProfileImpl*>(profile.get())->DeleteAllSites(std::move(callback));
+}
+
+bool alloy::SetSystemLockReasonsForTesting(CefRefPtr<AlloyProfile> profile, int reasons) {
+  CEF_REQUIRE_UIT();
+  CHECK(profile);
+  return static_cast<AlloyProfileImpl*>(profile.get())->ChooseSystemLockReasons(reasons);
+}
+
+base::AutoReset<base::TimeDelta> alloy::SetStoreSilenceForTesting(base::TimeDelta silence) {
+  CEF_REQUIRE_UIT();
+  return base::AutoReset<base::TimeDelta>(&g_store_silence, silence);
+}
+
+void alloy::SignalSleepForTesting() {
+  CEF_REQUIRE_UIT();
+  SystemLockSource::Get().events.Notify(sr::ProfileLockReason::kSleep);
 }
 
 void alloy::LockProfilesForBrowserClose() {

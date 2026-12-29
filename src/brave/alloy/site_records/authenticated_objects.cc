@@ -367,6 +367,7 @@ FileStatus ObjectDirectory::Child(const ObjectId& name,
   auto result = std::unique_ptr<ObjectDirectory>(
       new ObjectDirectory(path_.AppendASCII(physical), std::move(child)));
   result->fault_ = fault_;
+  result->steps_ = steps_;
   result->staging_limit_ = staging_limit_;
   *out = std::move(result);
   return FileStatus::kOk;
@@ -374,6 +375,7 @@ FileStatus ObjectDirectory::Child(const ObjectId& name,
 
 FileStatus ObjectDirectory::Fault(PublishFence fence,
                                    const base::FilePath& path) const {
+  ++*steps_;
   return fault_ ? fault_(fence, path) : FileStatus::kOk;
 }
 // static

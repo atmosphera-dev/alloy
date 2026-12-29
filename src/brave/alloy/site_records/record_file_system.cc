@@ -1194,7 +1194,8 @@ struct RecordFileSystem::Impl {
 
 RecordFileSystem::RecordFileSystem(std::unique_ptr<Impl> impl)
     : impl_(std::move(impl)),
-      profile_issuer_(impl_->records.at(impl_->private_record)->issuer) {}
+      profile_issuer_(impl_->records.at(impl_->private_record)->issuer),
+      steps_(impl_->root->steps()) {}
 RecordFileSystem::~RecordFileSystem() {
   Lock();
 }
@@ -1343,6 +1344,9 @@ FileStatus RecordFileSystem::Lock() {
 
 bool RecordFileSystem::unlocked() const {
   return impl_->Admission() == FileStatus::kOk;
+}
+uint64_t RecordFileSystem::written_steps() const {
+  return *steps_;
 }
 FileStatus RecordFileSystem::failure() const {
   return impl_->failure;

@@ -145,11 +145,15 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   // Retire of a site in use. The caller revokes the keys, so a store that is still
   // open can only fail.
   void CloseAll(base::TimeDelta limit, base::OnceCallback<void(bool)> done);
+  // The same without a limit for a disk that is slow but works: gives up once
+  // nothing has been written for `silence`. A later CloseAll can still set a limit.
+  void CloseAllWhileWriting(base::TimeDelta silence, base::OnceCallback<void(bool)> done);
 
-  // Runs `done` when no store is open or being opened and no source is left, at the latest after
-  // `limit`. Without open stores it runs before this returns. Holding the last
-  // profile reference in `done` keeps the keys until released stores have saved.
-  void WhenUnused(base::TimeDelta limit, base::OnceClosure done);
+  // Runs `done` when no store is open or being opened and no source is left, or once
+  // nothing has been written for `silence`. Without open stores it runs before this
+  // returns. Holding the last profile reference in `done` keeps the keys until
+  // released stores have saved.
+  void WhenUnused(base::TimeDelta silence, base::OnceClosure done);
 
   // For a store that keeps no database open, such as the bucket lists: it makes
   // each change at once and holds no lease. Refusals come from the record itself.
@@ -179,6 +183,18 @@ class RecordStores final : public base::RefCountedThreadSafe<RecordStores> {
   void AskTheRest();
   void Expire(uint64_t waiter);
   void GiveUp(uint64_t waiter);
+  void GiveUpAll();
+  // Whether the other stores wait for the cookies.
+  bool BeginClose(base::TimeDelta limit, base::OnceCallback<void(bool)> done);
+  // While a store is in use, asks `tell` once nothing has been written for half of
+  // `silence`, and with true for all of it. False ends the watch.
+  void WatchSilence(base::TimeDelta silence,
+                    base::RepeatingCallback<bool(RecordStores&, bool)> tell) {
+    WatchSilence(silence, std::move(tell), files_->written_steps(), {});
+  }
+  void WatchSilence(base::TimeDelta silence,
+                    base::RepeatingCallback<bool(RecordStores&, bool)> tell,
+                    uint64_t steps, base::TimeDelta quiet);
   // Frees the key, starts the next Open for it and returns finished waiters.
   std::vector<base::OnceClosure> Finish(const Key& key) EXCLUSIVE_LOCKS_REQUIRED(lock_);
   std::vector<base::OnceClosure> FinishWaiters() EXCLUSIVE_LOCKS_REQUIRED(lock_);

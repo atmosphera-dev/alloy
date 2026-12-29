@@ -92,6 +92,8 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
   // ProfileCapability() never wait for the disk: the main thread asks them while
   // others write.
   bool unlocked() const;
+  // Goes up with every step of what is written to the disk. Never waits.
+  uint64_t written_steps() const;
   // The damage or I/O error that closed the files, also after a later Lock(). kOk
   // while they are open and after a lock without an error.
   FileStatus failure() const;
@@ -226,6 +228,7 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
   std::unique_ptr<Impl> impl_;
   // Of the profile's own record, for as long as the files are open.
   const std::shared_ptr<const RecordCapabilityIssuer> profile_issuer_;
+  const std::shared_ptr<const std::atomic<uint64_t>> steps_;
 };
 
 // What a write asks of a disk that is nearly full.

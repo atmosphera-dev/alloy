@@ -24,7 +24,8 @@ the browser. Abrupt process death relies on OS process teardown, not a callback.
 
 Triggers 3 to 5 lock by default. `SetSystemLockReasons(reasons)` chooses among
 them: it adds up `1 << reason`, and zero ignores what the system reports. An app
-whose user wants to go on after sleep leaves `ALLOY_LOCK_SLEEP` out. Idle time,
+whose user wants to go on after sleep leaves `ALLOY_LOCK_SLEEP` out. Sleep then
+begins no lock, but still shortens one that is already running. Idle time,
 `NotifyLockSignal`, `LockAsync` and closing the browser lock as before. The
 choice is runtime policy of the app and is not stored in the profile.
 
@@ -69,7 +70,9 @@ services used during teardown. Profile setters and record deletion reject the
 pending transition before obtaining their settings projection. Queued APIs may
 return true for delivering a CANCELLED reply; that is not mutation admission.
 `OnLocked(reason, result)` is a transient UI callback, not a stored event log.
-Open site stores get at most two seconds to save before the keys are wiped;
+Once the pages are gone, open site stores get time to save: at most two seconds before
+sleep, otherwise as long as something is being written, until nothing has been written
+for 30 seconds. The profile's settings are saved after that, and then the keys are wiped.
 Alloy takes no logind delay inhibitor, so an embedder that needs the lock to
 finish before sleep must hold one until `OnLocked`.
 Only OK acknowledges completed teardown. Failed operations are not represented

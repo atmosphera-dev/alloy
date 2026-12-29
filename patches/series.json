@@ -1847,6 +1847,16 @@
       "patch": "cef/0362-pause-once-there-is-a-place.patch",
       "root": "cef",
       "stage": "after-prune"
+    },
+    {
+      "patch": "chromium/0363-wait-for-the-place-of-a-download.patch",
+      "root": ".",
+      "stage": "after-prune"
+    },
+    {
+      "patch": "cef/0363-end-unanswered-downloads-with-their-view.patch",
+      "root": "cef",
+      "stage": "after-prune"
     }
   ],
   "cef_resolutions": [

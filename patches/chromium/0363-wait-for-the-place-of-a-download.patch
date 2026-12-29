@@ -1,0 +1,434 @@
+diff --git a/components/download/internal/common/download_file_impl.cc b/components/download/internal/common/download_file_impl.cc
+index feac445..dffef62 100644
+--- a/components/download/internal/common/download_file_impl.cc
++++ b/components/download/internal/common/download_file_impl.cc
+@@ -23,6 +23,7 @@
+ #include "components/download/public/common/download_create_info.h"
+ #include "components/download/public/common/download_destination_observer.h"
+ #include "components/download/public/common/download_features.h"
++#include "components/download/public/common/download_file_utils.h"
+ #include "components/download/public/common/download_interrupt_reasons_utils.h"
+ #include "components/download/public/common/download_stats.h"
+ #include "crypto/hash.h"
+@@ -50,6 +51,9 @@ const int kInitialRenameRetryDelayMs = 200;
+ // Number of times a failing rename is retried before giving up.
+ const int kMaxRenameRetries = 3;
+ 
++// Number of names that are tried for a new file.
++const int kMaxNameAttempts = 10;
++
+ // Because DownloadSaveInfo::kLengthFullContent is 0, we should avoid using
+ // 0 for length if we found that a stream can no longer write any data.
+ const int kNoBytesToWrite = -1;
+@@ -246,13 +250,20 @@ void DownloadFileImpl::Initialize(
+   }
+ #endif
+ 
++  waits_for_place_ = save_info_->wait_for_place;
++  if (waits_for_place_) {
++    SendUpdate();
++    main_task_runner_->PostTask(
++        FROM_HERE, base::BindOnce(std::move(initialize_callback),
++                                  DOWNLOAD_INTERRUPT_REASON_NONE,
++                                  /*bytes_wasted=*/0));
++    return;
++  }
++
+   int64_t bytes_wasted = 0;
+   DownloadInterruptReason reason =
+-      file_.Initialize(save_info_->file_path, default_download_directory_,
+-                       std::move(save_info_->file), bytes_so_far,
+-                       save_info_->hash_of_partial_file,
+-                       std::exchange(save_info_->hash_state, std::nullopt),
+-                       IsSparseFile(), &bytes_wasted);
++      OpenFile(save_info_->file_path, std::move(save_info_->file), bytes_so_far,
++               &bytes_wasted);
+   if (reason != DOWNLOAD_INTERRUPT_REASON_NONE) {
+     main_task_runner_->PostTask(
+         FROM_HERE,
+@@ -273,6 +284,56 @@ void DownloadFileImpl::Initialize(
+     RegisterAndActivateStream(source_stream.second.get());
+ }
+ 
++DownloadInterruptReason DownloadFileImpl::OpenFile(const base::FilePath& path,
++                                                   base::File file,
++                                                   int64_t bytes_so_far,
++                                                   int64_t* bytes_wasted) {
++  return file_.Initialize(path, default_download_directory_, std::move(file),
++                          bytes_so_far, save_info_->hash_of_partial_file,
++                          std::exchange(save_info_->hash_state, std::nullopt),
++                          IsSparseFile(), bytes_wasted);
++}
++
++void DownloadFileImpl::StartAtPlace(const base::FilePath& full_path,
++                                    RenameCompletionCallback callback) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  waits_for_place_ = false;
++  base::CreateDirectory(full_path.DirName());
++
++  // Something else can take a free name before it is used here.
++  base::FilePath path;
++  base::File file;
++  for (int attempt = 0; attempt < kMaxNameAttempts; ++attempt) {
++    path = base::GetUniquePath(full_path);
++    if (path.empty()) {
++      break;
++    }
++    file = CreateFileWithDefaultPermissions(path);
++    if (file.IsValid() ||
++        file.error_details() != base::File::FILE_ERROR_EXISTS) {
++      break;
++    }
++  }
++
++  DownloadInterruptReason reason = DOWNLOAD_INTERRUPT_REASON_FILE_FAILED;
++  if (file.IsValid()) {
++    int64_t bytes_wasted = 0;  // The file is new.
++    reason = OpenFile(path, std::move(file),
++                      save_info_->GetStartingFileWriteOffset(), &bytes_wasted);
++  } else if (!path.empty()) {
++    reason = ConvertFileErrorToInterruptReason(file.error_details());
++  }
++
++  OnRenameComplete(path, std::move(callback), reason);
++  if (reason != DOWNLOAD_INTERRUPT_REASON_NONE) {
++    return;
++  }
++  download_start_ = base::TimeTicks::Now();
++  for (auto& source_stream : source_streams_) {
++    RegisterAndActivateStream(source_stream.second.get());
++  }
++}
++
+ void DownloadFileImpl::AddInputStream(std::unique_ptr<InputStream> stream,
+                                       int64_t offset) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+@@ -402,6 +463,10 @@ void DownloadFileImpl::RenameAndUniquify(const base::FilePath& full_path,
+     return;
+   }
+ #endif  // BUILDFLAG(IS_ANDROID)
++  if (waits_for_place_) {
++    StartAtPlace(full_path, std::move(callback));
++    return;
++  }
+   std::unique_ptr<RenameParameters> parameters(
+       new RenameParameters(UNIQUIFY, full_path, std::move(callback)));
+   RenameWithRetryInternal(std::move(parameters));
+@@ -623,7 +688,7 @@ void DownloadFileImpl::Resume() {
+ void DownloadFileImpl::StreamActive(SourceStream* source_stream,
+                                     MojoResult result) {
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+-  if (is_paused_)
++  if (is_paused_ || waits_for_place_)
+     return;
+ 
+   base::TimeTicks start(base::TimeTicks::Now());
+diff --git a/components/download/internal/common/download_file_unittest.cc b/components/download/internal/common/download_file_unittest.cc
+index 429f4e3..7a36c56 100644
+--- a/components/download/internal/common/download_file_unittest.cc
++++ b/components/download/internal/common/download_file_unittest.cc
+@@ -322,6 +322,39 @@ class DownloadFileTest : public testing::Test {
+     return result == DOWNLOAD_INTERRUPT_REASON_NONE;
+   }
+ 
++  // A file that has no place yet. The strict mock fails if anything is read.
++  void CreateWaitingDownloadFile() {
++    DCHECK(!download_file_);
++    input_stream_ = new StrictMock<MockInputStream>();
++    auto save_info = std::make_unique<DownloadSaveInfo>();
++    save_info->wait_for_place = true;
++    download_file_ = std::make_unique<TestDownloadFileImpl>(
++        std::move(save_info), download_dir_.GetPath(),
++        std::unique_ptr<MockInputStream>(input_stream_),
++        DownloadItem::kInvalidId, observer_factory_.GetWeakPtr());
++    base::RunLoop loop;
++    DownloadInterruptReason result = DOWNLOAD_INTERRUPT_REASON_FILE_FAILED;
++    download_file_->Initialize(
++        base::BindRepeating(&DownloadFileTest::SetInterruptReasonCallback,
++                            base::Unretained(this), loop.QuitClosure(),
++                            &result),
++        DownloadFile::CancelRequestCallback(), DownloadItem::ReceivedSlices());
++    loop.Run();
++    EXPECT_EQ(DOWNLOAD_INTERRUPT_REASON_NONE, result);
++    EXPECT_TRUE(download_file_->FullPath().empty());
++    EXPECT_TRUE(base::IsDirectoryEmpty(download_dir_.GetPath()));
++  }
++
++  // The stream is read for the first time, and has nothing yet.
++  void ExpectFirstRead() {
++    EXPECT_CALL(*input_stream_, Read(_, _))
++        .WillOnce(Return(InputStream::EMPTY))
++        .RetiresOnSaturation();
++    EXPECT_CALL(*input_stream_, RegisterDataReadyCallback(_))
++        .WillOnce(Invoke(this, &DownloadFileTest::RegisterCallback))
++        .RetiresOnSaturation();
++  }
++
+   void DestroyDownloadFile(int offset, bool compare_disk_data = true) {
+     EXPECT_FALSE(download_file_->InProgress());
+ 
+@@ -591,6 +624,82 @@ class DownloadFileTest : public testing::Test {
+   base::test::TaskEnvironment task_environment_;
+ };
+ 
++TEST_F(DownloadFileTest, StartsWhenItHasAPlace) {
++  CreateWaitingDownloadFile();
++  const base::FilePath place = download_dir_.GetPath()
++                                   .AppendASCII("new folder")
++                                   .AppendASCII("name.txt");
++  ExpectFirstRead();
++  base::FilePath path;
++  EXPECT_EQ(DOWNLOAD_INTERRUPT_REASON_NONE, RenameAndUniquify(place, &path));
++  EXPECT_EQ(place, path);
++  EXPECT_EQ(place, download_file_->FullPath());
++  EXPECT_CALL(*input_stream_, RegisterDataReadyCallback(_))
++      .WillOnce(Invoke(this, &DownloadFileTest::RegisterCallback))
++      .RetiresOnSaturation();
++  const char* chunks[] = {kTestData1, kTestData2};
++  AppendDataToFile(chunks, 2);
++  FinishStream(DOWNLOAD_INTERRUPT_REASON_NONE, false, std::string());
++  EXPECT_CALL(*observer_, MockDestinationCompleted(expected_data_.size(), _));
++  base::RunLoop().RunUntilIdle();
++  DestroyDownloadFile(0);
++}
++
++TEST_F(DownloadFileTest, LeavesWhatIsAtItsPlace) {
++  CreateWaitingDownloadFile();
++  const base::FilePath place = download_dir_.GetPath().AppendASCII("name.txt");
++  ASSERT_TRUE(base::WriteFile(place, "older"));
++  ExpectFirstRead();
++  base::FilePath path;
++  EXPECT_EQ(DOWNLOAD_INTERRUPT_REASON_NONE, RenameAndUniquify(place, &path));
++  EXPECT_EQ(download_dir_.GetPath().AppendASCII("name (1).txt"), path);
++  download_file_->Cancel();
++  EXPECT_FALSE(base::PathExists(path));
++  std::string older;
++  EXPECT_TRUE(base::ReadFileToString(place, &older));
++  EXPECT_EQ("older", older);
++  DestroyDownloadFile(0, false);
++}
++
++TEST_F(DownloadFileTest, EndsBeforeItHasAPlace) {
++  CreateWaitingDownloadFile();
++  download_file_->Cancel();
++  EXPECT_TRUE(base::IsDirectoryEmpty(download_dir_.GetPath()));
++  DestroyDownloadFile(0, false);
++}
++
++TEST_F(DownloadFileTest, SaysThatItsPlaceIsNoPlace) {
++  CreateWaitingDownloadFile();
++  const base::FilePath file = download_dir_.GetPath().AppendASCII("file");
++  ASSERT_TRUE(base::WriteFile(file, "older"));
++  EXPECT_CALL(*input_stream_, ClearDataReadyCallback());
++  EXPECT_NE(DOWNLOAD_INTERRUPT_REASON_NONE,
++            RenameAndUniquify(file.AppendASCII("name.txt"), nullptr));
++  EXPECT_TRUE(download_file_->FullPath().empty());
++  download_file_->Cancel();
++  std::string older;
++  EXPECT_TRUE(base::ReadFileToString(file, &older));
++  EXPECT_EQ("older", older);
++  DestroyDownloadFile(0, false);
++}
++
++TEST_F(DownloadFileTest, ResumingDoesNotEndTheWaitForAPlace) {
++  CreateWaitingDownloadFile();
++  EXPECT_CALL(*input_stream_, ClearDataReadyCallback()).Times(2);
++  download_file_->Pause();
++  download_file_->Resume();
++  download_file_->Pause();
++  EXPECT_TRUE(base::IsDirectoryEmpty(download_dir_.GetPath()));
++  // Paused, it opens its file and reads only after it goes on.
++  const base::FilePath place = download_dir_.GetPath().AppendASCII("name.txt");
++  EXPECT_EQ(DOWNLOAD_INTERRUPT_REASON_NONE, RenameAndUniquify(place, nullptr));
++  EXPECT_TRUE(base::PathExists(place));
++  ExpectFirstRead();
++  download_file_->Resume();
++  download_file_->Cancel();
++  DestroyDownloadFile(0, false);
++}
++
+ // DownloadFile::RenameAndAnnotate and DownloadFile::RenameAndUniquify have a
+ // considerable amount of functional overlap. In order to re-use test logic, we
+ // are going to introduce this value parameterized test fixture. It will take a
+diff --git a/components/download/internal/common/in_progress_download_manager.cc b/components/download/internal/common/in_progress_download_manager.cc
+index 736ccb5..df6b763 100644
+--- a/components/download/internal/common/in_progress_download_manager.cc
++++ b/components/download/internal/common/in_progress_download_manager.cc
+@@ -595,6 +595,7 @@ void InProgressDownloadManager::StartDownloadWithItem(
+   std::unique_ptr<DownloadFile> download_file;
+   if (info->result == DOWNLOAD_INTERRUPT_REASON_NONE) {
+     DCHECK(stream);
++    info->save_info->wait_for_place = !info->save_info->HasPlace();
+     download_file.reset(file_factory_->CreateFile(
+         std::move(info->save_info), default_download_directory,
+         std::move(stream), download->GetId(), duplicate_download_file_path,
+diff --git a/components/download/public/common/download_file_impl.h b/components/download/public/common/download_file_impl.h
+index c115830..a8e1a20 100644
+--- a/components/download/public/common/download_file_impl.h
++++ b/components/download/public/common/download_file_impl.h
+@@ -258,6 +258,17 @@ class COMPONENTS_DOWNLOAD_EXPORT DownloadFileImpl : public DownloadFile {
+   // Rename file_ based on |parameters|.
+   void RenameWithRetryInternal(std::unique_ptr<RenameParameters> parameters);
+ 
++  // Opens |file_| at |path|. |file| is its handle, if it exists already.
++  DownloadInterruptReason OpenFile(const base::FilePath& path,
++                                   base::File file,
++                                   int64_t bytes_so_far,
++                                   int64_t* bytes_wasted);
++
++  // Ends the wait for a place: creates the file at |full_path|, or beside it if
++  // something is there, and starts to read.
++  void StartAtPlace(const base::FilePath& full_path,
++                    RenameCompletionCallback callback);
++
+   // Called after |file_| was renamed.
+   void OnRenameComplete(const base::FilePath& content_path,
+                         RenameCompletionCallback callback,
+@@ -381,6 +392,9 @@ class COMPONENTS_DOWNLOAD_EXPORT DownloadFileImpl : public DownloadFile {
+   // by DownloadRequestCore in that case.
+   bool is_paused_;
+ 
++  // There is no file yet, see DownloadSaveInfo::wait_for_place.
++  bool waits_for_place_ = false;
++
+   uint32_t download_id_;
+ 
+   // TaskRunner to post updates to the |observer_|.
+diff --git a/components/download/public/common/download_file_utils.cc b/components/download/public/common/download_file_utils.cc
+index 56bebb6..d19e361 100644
+--- a/components/download/public/common/download_file_utils.cc
++++ b/components/download/public/common/download_file_utils.cc
+@@ -6,8 +6,10 @@
+ 
+ #include "base/files/file.h"
+ #include "base/files/file_util.h"
++#include "base/posix/eintr_wrapper.h"
+ 
+ #if BUILDFLAG(IS_POSIX)
++#include <fcntl.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+@@ -46,6 +48,22 @@ bool ReplaceFileWithPermissions(const base::FilePath& from_path,
+ #endif
+ }
+ 
++base::File CreateFileWithDefaultPermissions(const base::FilePath& path) {
++#if BUILDFLAG(IS_POSIX)
++  // base::File creates files that only the user can read.
++  const int fd = HANDLE_EINTR(open(path.value().c_str(),
++                                   O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC,
++                                   S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP |
++                                       S_IROTH | S_IWOTH));
++  return fd < 0 ? base::File(base::File::GetLastFileError()) : base::File(fd);
++#else
++  return base::File(path, base::File::FLAG_CREATE | base::File::FLAG_READ |
++                              base::File::FLAG_WRITE |
++                              base::File::FLAG_WIN_EXCLUSIVE_WRITE |
++                              base::File::FLAG_WIN_SHARE_DELETE);
++#endif
++}
++
+ bool WriteFileAtomicallyWithPermissions(const base::FilePath& path,
+                                         base::span<const uint8_t> data) {
+   base::FilePath temp_path;
+diff --git a/components/download/public/common/download_file_utils.h b/components/download/public/common/download_file_utils.h
+index ef7404c..1a19674 100644
+--- a/components/download/public/common/download_file_utils.h
++++ b/components/download/public/common/download_file_utils.h
+@@ -8,6 +8,7 @@
+ #include <stdint.h>
+ 
+ #include "base/containers/span.h"
++#include "base/files/file.h"
+ #include "base/files/file_path.h"
+ #include "components/download/public/common/download_export.h"
+ 
+@@ -19,6 +20,11 @@ COMPONENTS_DOWNLOAD_EXPORT bool ReplaceFileWithPermissions(
+     const base::FilePath& from_path,
+     const base::FilePath& to_path);
+ 
++// Creates the new file `path` for reading and writing, with the permissions that
++// new files have by default. Fails if something exists there.
++COMPONENTS_DOWNLOAD_EXPORT base::File CreateFileWithDefaultPermissions(
++    const base::FilePath& path);
++
+ // Atomically writes `data` to `filename` by first writing to a temporary file
+ // in the same directory and replacing `filename` while preserving existing
+ // permissions.
+diff --git a/components/download/public/common/download_file_utils_unittest.cc b/components/download/public/common/download_file_utils_unittest.cc
+index 2e06e13..300bc77 100644
+--- a/components/download/public/common/download_file_utils_unittest.cc
++++ b/components/download/public/common/download_file_utils_unittest.cc
+@@ -59,6 +59,32 @@ TEST_F(DownloadFileUtilsTest,
+   EXPECT_GE(updated_info.last_modified, initial_info.last_modified);
+ }
+ 
++TEST_F(DownloadFileUtilsTest, CreateFileWithDefaultPermissions) {
++  const auto usual = temp_dir_.GetPath().Append(FILE_PATH_LITERAL("usual"));
++  const auto created = temp_dir_.GetPath().Append(FILE_PATH_LITERAL("created"));
++  ASSERT_TRUE(base::WriteFile(usual, "usual"));
++
++  base::File file = CreateFileWithDefaultPermissions(created);
++  ASSERT_TRUE(file.IsValid());
++  EXPECT_TRUE(
++      file.WriteAndCheck(0, base::as_byte_span(std::string_view("text"))));
++#if BUILDFLAG(IS_POSIX)
++  int expected = 0;
++  int actual = 0;
++  ASSERT_TRUE(base::GetPosixFilePermissions(usual, &expected));
++  ASSERT_TRUE(base::GetPosixFilePermissions(created, &actual));
++  EXPECT_EQ(expected, actual);
++#endif
++
++  // What is there stays.
++  base::File second = CreateFileWithDefaultPermissions(usual);
++  EXPECT_FALSE(second.IsValid());
++  EXPECT_EQ(base::File::FILE_ERROR_EXISTS, second.error_details());
++  std::string content;
++  ASSERT_TRUE(base::ReadFileToString(usual, &content));
++  EXPECT_EQ("usual", content);
++}
++
+ TEST_F(DownloadFileUtilsTest, ReplaceFileWithPermissionsSuccess) {
+   base::FilePath from_path =
+       temp_dir_.GetPath().Append(FILE_PATH_LITERAL("from.txt"));
+diff --git a/components/download/public/common/download_save_info.cc b/components/download/public/common/download_save_info.cc
+index 8eb4d17..1ad4834 100644
+--- a/components/download/public/common/download_save_info.cc
++++ b/components/download/public/common/download_save_info.cc
+@@ -24,4 +24,9 @@ bool DownloadSaveInfo::IsArbitraryRangeRequest() const {
+          range_request_to != kInvalidRange;
+ }
+ 
++bool DownloadSaveInfo::HasPlace() const {
++  return !file_path.empty() || file.IsValid() || use_in_memory_file ||
++         !app_destination_factory.is_null();
++}
++
+ }  // namespace download
+diff --git a/components/download/public/common/download_save_info.h b/components/download/public/common/download_save_info.h
+index a7bb3b3..4cf492f 100644
+--- a/components/download/public/common/download_save_info.h
++++ b/components/download/public/common/download_save_info.h
+@@ -56,6 +56,9 @@ struct COMPONENTS_DOWNLOAD_EXPORT DownloadSaveInfo {
+ 
+   bool IsArbitraryRangeRequest() const;
+ 
++  // True if it is known where the content goes: into a file or to the app.
++  bool HasPlace() const;
++
+   // If non-empty, contains the full target path of the download that has been
+   // determined prior to download initiation. This is considered to be a trusted
+   // path.
+@@ -108,6 +111,10 @@ struct COMPONENTS_DOWNLOAD_EXPORT DownloadSaveInfo {
+   // Whether the file should be stored in memory.
+   bool use_in_memory_file = false;
+ 
++  // The embedder has not said yet where the file goes. Until it does, with the
++  // first rename, no file is created and nothing is read from the network.
++  bool wait_for_place = false;
++
+   // Whether the file contents need to be obfuscated.
+   bool needs_obfuscation = false;
+ 

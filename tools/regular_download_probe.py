@@ -55,6 +55,7 @@ def png(size):
 
 
 PNG = png(64)
+LARGE = bytes(range(251)) * 133700  # Over 33 MB, more than the browser and all sockets hold.
 SMALL = bytes((index * 7) % 256 for index in range(5000))
 BYTES = 'Uint8Array.from({length:5000},(_,i)=>(i*7)%256)'
 LINK = "const a=document.createElement('a');a.id='go';a.textContent='go';document.body.append(a);"
@@ -90,6 +91,8 @@ SCRIPTS = {
                          f"a.href='/{SECRET_PATH}/bytes?'+i;a.download='{SECRET_NAME}-'+i+'.bin';a.click()}}"),
     'dropped': f"{LINK}a.href='/{SECRET_PATH}/dropped';a.download='{SECRET_NAME}.bin'",
     'dropped-attachment': f"{LINK}a.href='/{SECRET_PATH}/attachment/dropped'",
+    'large': f"{LINK}a.href='/{SECRET_PATH}/large';a.download='{SECRET_NAME}.bin'",
+    'large-attachment': f"{LINK}a.href='/{SECRET_PATH}/attachment/large'",
     'held': f"{LINK}a.href='/{SECRET_PATH}/held';a.download='{SECRET_NAME}.bin'",
     'held-attachment': f"{LINK}a.href='/{SECRET_PATH}/attachment/held'",
     'held-popup': BUTTON % f"window.open('/{SECRET_PATH}/attachment/held','w','width=320,height=240')",
@@ -138,6 +141,8 @@ class Held:
         self.release = threading.Event()
         self.lost = threading.Event()
         self.given_up = threading.Event()  # The browser closed the connection.
+        self.complete = threading.Event()  # A small file was sent.
+        self.sent = 0  # Of the last large response, by what the connection took.
         self.ranges = []  # Asked for by requests that go on with a dropped response.
 
 
@@ -181,11 +186,22 @@ def site_server():
                 self.reply(PNG, 'image/png')
             elif url.path.endswith('/bytes'):
                 self.reply(BODY, 'application/octet-stream')
+                held.complete.set()
             elif url.path.endswith('.zip'):
                 self.reply(BODY, 'application/zip')
             elif url.path.endswith('/attachment'):
                 self.reply(BODY, 'text/plain',
                            Content_Disposition=f'attachment; filename="{SECRET_NAME}.txt"')
+                held.complete.set()
+            elif url.path.endswith('/large'):
+                self.start(LARGE, url.path)
+                try:
+                    for start in range(0, len(LARGE), 1 << 16):
+                        self.wfile.write(LARGE[start:start + (1 << 16)])
+                        held.sent = min(start + (1 << 16), len(LARGE))
+                except OSError:
+                    held.given_up.set()
+                    self.close_connection = True
             elif url.path.endswith('/dropped'):
                 offset = int((self.headers['Range'] or 'bytes=0-')[len('bytes='):].rstrip('-'))
                 if offset:
@@ -248,7 +264,8 @@ class App:
     def __init__(self, binary, library, root, bus=None, data=None, switches=(), extra=None):
         self.root = root
         folders = {name: root / name for name in ('home', 'config', 'data', 'cache', 'tmp', 'run')}
-        for folder in folders.values():
+        # Without its own Downloads folder a home hides what the browser puts there.
+        for folder in (*folders.values(), folders['home'] / 'Downloads'):
             folder.mkdir(mode=0o700, exist_ok=True)
         environment = {
             'PATH': f'{root}/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8', 'LD_LIBRARY_PATH': str(library),
@@ -632,6 +649,111 @@ def pause_taken_back(case, app):
     case.held.release.set()
     case.downloaded(app)
     assert not [row for row in app.seen('update', 'view') if row['paused']]
+    app.quit()
+
+
+def user_files(case):
+    """Every file outside the engine's own data."""
+    return {name for name in listing(case.root)
+            if name.startswith(('home', 'tmp', 'run', SECRET_FOLDER)) or '.org.chromium.' in name}
+
+
+def question_open(ending):
+    """Until the app answers there is no file anywhere, and the server cannot send everything."""
+    def run(case, app, kind):
+        case.context(app)
+        case.context(app, 'other', mode='memory')
+        case.view(app, name='other', context='other')
+        before = user_files(case)
+        question = ask_later(case, app, kind)
+        assert question['total'] == len(LARGE), question
+        sent = -1
+        while sent != case.held.sent or not sent:  # Until the connection takes nothing more.
+            sent = case.held.sent
+            time.sleep(1)
+        made = user_files(case) - before
+        assert not made, f'files before the answer: {made}'
+        assert sent < len(LARGE), 'everything was sent before the answer'
+        assert not [row for row in app.seen('update', 'view') if row['received'] or row['path']]
+        ending(case, app, question)
+        case.eventually(lambda: not case.files() or ending is saved, 'a file stayed')
+        made = user_files(case) - before
+        assert ending is saved or not made, f'files that nobody asked for: {made}'
+        if app.process.poll() is None:
+            app.answers('other')
+            app.quit()
+        return dict(sent=sent)
+    return run
+
+
+def saved(case, app, question):
+    answer(app, question, save=True)
+    case.downloaded(app, body=LARGE)
+
+
+def refused(case, app, question):
+    answer(app, question, save=False)
+    app.state('view', 'canceled')
+    given_up(case)
+
+
+def killed(case, app, question):
+    app.process.kill()
+    app.process.wait()
+
+
+def left_with_its_view(case, app, question):
+    """The app forgot the question, but the view that it belongs to is gone."""
+    app.ask('close', 'view', 'closed')
+    given_up(case)
+    answer(app, question, save=True)
+
+
+def left_with_its_context(case, app, question):
+    app.ask('close', 'view', 'closed')
+    if case.mode == 'encrypted':
+        app.ask('lock', 'context', 'locked')
+    app.ask('release', 'context', 'released')
+    given_up(case)
+
+
+def left_at_the_end(case, app, question):
+    app.quit()
+
+
+def page_left(case, app, question):
+    """Another page changes nothing for the download, as for one that runs already."""
+    app.send('load', 'view', url=case.page())
+    app.wait('loaded', 'view', lambda row: row['url'].endswith('kind=none'))
+    answer(app, question, save=False)
+    app.state('view', 'canceled')
+    given_up(case)
+
+
+def small_while_asked(case, app, kind):
+    """A file that fits is sent completely, as if the app had answered."""
+    case.context(app)
+    question = ask_later(case, app, kind)
+    assert question['total'] == len(BODY), question
+    assert case.held.complete.wait(WAIT), 'the server could not send a small file'
+    assert not case.files(), case.files().keys()
+    answer(app, question, save=True)
+    case.downloaded(app)
+    app.quit()
+
+
+def lost_while_asked(case, app, kind):
+    """A connection that is lost with the question open is reported after the answer.
+
+    Chromium first tries a few times by itself, without another question."""
+    case.context(app)
+    question = ask_later(case, app, kind)
+    case.held.lost.set()
+    app.answers('view')
+    answer(app, question, save=True)
+    app.state('view', 'interrupted')
+    assert len(app.seen('before-download', 'view')) == 1, app.seen('before-download', 'view')
+    app.answers('view')
     app.quit()
 
 
@@ -1427,6 +1549,13 @@ CASES = {
     **{'resumed-by-itself' + suffix: run for suffix, run in both_requests(resumed_by_itself, 'dropped').items()},
     'pause-while-asked': pause_while_asked,
     'pause-taken-back': pause_taken_back,
+    **{f'question-open-{name}{suffix}': run for name, ending in (
+        ('saved', saved), ('refused', refused), ('killed', killed), ('view-closed', left_with_its_view),
+        ('context-released', left_with_its_context), ('app-ended', left_at_the_end), ('page-left', page_left))
+       for suffix, run in both_requests(question_open(ending), 'large').items()},
+    'question-open-small': lambda case, app: small_while_asked(case, app, 'link'),
+    'question-open-small-attachment': lambda case, app: small_while_asked(case, app, 'attachment'),
+    **{'question-open-server-lost' + suffix: run for suffix, run in both_requests(lost_while_asked).items()},
     'page-notification': notification_case(page_notification, daemon=False),
     'page-notification-service': notification_case(page_notification, daemon=True),
     'worker-notification': notification_case(worker_notification, daemon=False),

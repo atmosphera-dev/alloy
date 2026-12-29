@@ -479,8 +479,9 @@ site, address and file name of a finished download, checks that viewing the page
 source writes no file, and that a browser without a data folder comes to rest.
 Other cases upload a folder that the app chose, let a notification and a readiness
 observer outlive their profile, copy and paste through the app's clipboard, and look
-for a certificate database in the home. The cases `several-downloads-*`
-and `permission-question-*` check what becomes of a question to the app. With `--platform x11` under `xvfb-run -a` the same cases run
+for a certificate database in the home. The cases `several-downloads-*`,
+`permission-question-*` and `question-open-*` check what a page and the disk see while
+the app has not answered. With `--platform x11` under `xvfb-run -a` the same cases run
 with a window system.
 With `--sdk <unpacked SDK>` instead of `--out` it tests a published release.
 

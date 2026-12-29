@@ -2,8 +2,15 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/downloads/download_answers.h"
 
+#include <memory>
+
 #include "base/files/file_path.h"
+#include "base/functional/bind.h"
+#include "components/download/public/common/download_destination_observer.h"
+#include "components/download/public/common/download_file.h"
 #include "components/download/public/common/download_interrupt_reasons.h"
+#include "components/download/public/common/download_save_info.h"
+#include "components/download/public/common/input_stream.h"
 #include "components/download/public/common/mock_download_item.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -70,6 +77,25 @@ TEST_F(DownloadAnswersTest, AFailedPlaceIsAskedAgain) {
     LastReason(reason);
     EXPECT_FALSE(AcceptedTarget(item_)) << reason;
   }
+}
+
+TEST_F(DownloadAnswersTest, OnlyADownloadWithoutAPlaceWaitsForOne) {
+  download::DownloadSaveInfo info;
+  EXPECT_FALSE(info.HasPlace());
+  info.file_path = base::FilePath("/kept/name");
+  EXPECT_TRUE(info.HasPlace());
+
+  download::DownloadSaveInfo memory;
+  memory.use_in_memory_file = true;
+  EXPECT_TRUE(memory.HasPlace());
+
+  download::DownloadSaveInfo app;
+  app.app_destination_factory = base::BindOnce(
+      [](std::unique_ptr<download::DownloadSaveInfo>,
+         std::unique_ptr<download::InputStream>,
+         base::WeakPtr<download::DownloadDestinationObserver>)
+          -> download::DownloadFile* { return nullptr; });
+  EXPECT_TRUE(app.HasPlace());
 }
 
 TEST_F(DownloadAnswersTest, APauseWishWaitsForThePlaceAndCountsOnce) {

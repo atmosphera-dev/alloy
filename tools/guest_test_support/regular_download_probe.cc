@@ -351,6 +351,7 @@ class View final : public CefClient,
     auto fields = Event("before-download", name_);
     fields->SetInt("id", static_cast<int>(item->GetId()));
     fields->SetString("suggested", suggested);
+    fields->SetInt("total", static_cast<int>(item->GetTotalBytes()));
     Emit(fields);
     if (answer == "refuse") return false;
     if (answer == "later") {

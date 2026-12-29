@@ -143,13 +143,18 @@ before `CefInitialize`, whose sandbox check forks and does not bear another thre
 that opens files. It is woken again when a removed file's map could not be read. A
 record that fails for the moment does not hold up the others and is retried
 with growing pauses, eight times at most. A lock stops any such walk between two
-objects. Damage it finds closes the profile, like damage found by any other
-read.
+objects. Damage it finds counts like damage found by any other read.
 
-Damage and failed publications close the files at once, on the sequence that meets
-them. Every later call is refused, so neither the background cleanup nor an open
-store has anyone to tell. The coordinator therefore tells its owner itself, once
-(`SetFailureObserver`), and keeps the error (`failure()`).
+Damage in a site's record closes that record at once, on the sequence that meets it
+(`RecordInfo::damaged`, in memory only). Its keys go, its files and its catalogue entry
+stay as they are, and calls for it answer `kIntegrity` while `failure()` is `kOk`. It
+stays in the list of records, so the cleanup at unlock does not take its directory for
+that of a deleted one. Publications leave it out. A store that finds nonsense in what it
+could read says so with `ReportDamage`. Everything else is shared: damage in the root, in
+the catalogue or in the profile's own record, and failed publications, close all files.
+Whoever is refused afterwards has nobody to tell, so the coordinator tells its owner
+itself, once for each site (`SetDamageObserver`) and once for the profile
+(`SetFailureObserver`).
 
 Unlock removes stale key envelopes and the directories of deleted records
 before returning any record admission. It authenticates every namespace, not
@@ -162,8 +167,8 @@ that fails only because the process or the system has no file descriptor or memo
 left says nothing about the object: an unlock fails and can be repeated, and an open
 profile waits until there is one again, unless a lock is due.
 
-Authentication/coverage failures latch an integrity error and clear keys. A
-failed coordinator publication also closes admission and clears keys, including
+Outside of a site's record, authentication/coverage failures latch an integrity error
+and clear keys. A failed coordinator publication also closes admission and clears keys, including
 an I/O failure before root rename: native namespace/file roots may already have
 been staged, and later Sync/Close/Lock must never publish a refused operation.
 A write error on a waiting object therefore surfaces at `Sync` and has the same

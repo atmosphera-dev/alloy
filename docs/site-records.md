@@ -21,8 +21,8 @@ On browser UI after `CefInitialize`, call
 `AlloyProfile::ListSiteRecords(callback)`. True means queued, not success.
 `AlloySiteRecordsCallback::OnComplete(result, records)` supplies copied
 `AlloySiteRecord` snapshots only on OK. Each has `GetDomain()` and
-`GetLastVisit()` (Unix-epoch microseconds, zero if never visited). No order is
-promised. Listing does not create a record or count as a visit. Profile-wide
+`GetLastVisit()` (Unix-epoch microseconds, zero if never visited) and `IsDamaged()`.
+No order is promised. Listing does not create a record or count as a visit. Profile-wide
 settings are not sites and never appear here.
 
 Only a committed top-level document refreshes last visit. Listing, embedded
@@ -54,6 +54,29 @@ Pages that the user visited are remembered in memory only and end with the conte
 
 Ask when the user opens a site's entry. There is no such data in the list, because it
 would have to read every record.
+
+## A damaged record
+
+Damage in what one site has stored costs that site, not the profile. Nothing of it is
+repaired, shown as empty or deleted by itself.
+
+| # | What | Behavior |
+|---|---|---|
+| 1 | The site | Its pages, frames, workers and grants end, as at a deletion. `OnBeforeClose` tells the app |
+| 2 | Opening it | `OnLoadError` with `ERR_NETWORK_ACCESS_DENIED` (-138) |
+| 3 | Requests to it from other sites | Refused the same way, because without its cookies and block rules the site would look like one that was never visited. The app's own requests in this profile too. Guard observers get `ALLOY_BLOCK_REASON_PARENTAL_POLICY_DENIED`, and the app's parental policy does not contain the site |
+| 4 | All other sites, and the lock | Go on. A lock reports no error |
+| 5 | The list | `IsDamaged()` is true. Damage is known once something has read the damaged file: at unlock for settings and the list of files, otherwise when a store is opened or by the background cleanup. There is no event. Ask after an unlock, after a page closed by itself, and after that load error |
+| 6 | `GetSiteRecordDetails` | INTEGRITY without details |
+| 7 | Settings of the site | Cannot be read or changed (INTEGRITY). What native code changes for it is not saved |
+| 8 | Starting again | `DeleteSiteRecord`. From its callback on the site opens as a new one |
+| 9 | Decay | Deletes it when its time is up, like any other record |
+| 10 | The file is put back, for example from a backup | The site is whole again after the next unlock |
+
+The mark is kept in memory only. Settings of a damaged site can still name another site
+that was deleted meanwhile; they stay unreadable until the damaged one is deleted.
+Damage of what all sites share, the root, the catalogue or the profile's own settings,
+still [ends the profile](encrypted-profiles.md#site-stores-and-their-lifetime).
 
 ## Delete one
 

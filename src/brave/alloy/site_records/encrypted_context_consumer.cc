@@ -322,18 +322,22 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
     if (value == "ALLOY_ENCRYPTED:finish" && !locking_) Finish();
   }
  private:
-  void ListRecords() {
-    Check(profile_->ListSiteRecords(new RecordsReply([](auto status, const auto& records) {
+  void ListRecords(std::function<void()> done = {}) {
+    Check(profile_->ListSiteRecords(new RecordsReply([this, done](auto status, const auto& records) {
+      // A damaged profile can close meanwhile.
+      if (damaged_ && status != ALLOY_SETTINGS_OK) return;
       Check(status == ALLOY_SETTINGS_OK, "public record listing completed");
       std::printf("ENCRYPTED_EVENT {\"event\":\"records\",\"records\":[");
       bool comma = false;
       for (const auto& record : records) {
-        std::printf("%s{\"domain\":\"%s\",\"last_visit\":%lld}", comma ? "," : "",
-            record->GetDomain().ToString().c_str(), static_cast<long long>(record->GetLastVisit()));
+        std::printf("%s{\"domain\":\"%s\",\"last_visit\":%lld,\"damaged\":%s}", comma ? "," : "",
+            record->GetDomain().ToString().c_str(), static_cast<long long>(record->GetLastVisit()),
+            record->IsDamaged() ? "true" : "false");
         comma = true;
       }
       std::puts("]}");
-    })), "public record listing queued");
+      if (done) done();
+    })) || damaged_, "public record listing queued");
   }
   // Site-data phases: the page list comes from the driver and every page keeps
   // its own origin. Only public profile and context calls are used.
@@ -374,7 +378,7 @@ class Consumer final : public CefApp, public CefBrowserProcessHandler, public Ce
           url = std::exchange(reset_, {})] { self->OpenSites(self->context_, {url}, ""); })), "damaged site deletion queued");
       return;
     }
-    FinishData();
+    ListRecords([self = CefRefPtr<Consumer>(this)] { self->FinishData(); });
   }
   void OpenOther() {
     if (!other_profile_) return;

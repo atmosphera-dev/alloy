@@ -471,6 +471,8 @@ def each_file_end(found, hosts, value, events):
     if set(hosts)-reported-refused:
         return 'a page ended without a reason'
     lost = set(hosts)-whole | refused
+    if {row['domain'] for row in events['records'][-1]['records'] if row['damaged']} != {site_of(f'https://{host}/') for host in lost}:
+        return 'the list names other damaged sites'
     return FINE if not lost else SITE_LOST if len(lost) == 1 else 'several sites lost'
 
 

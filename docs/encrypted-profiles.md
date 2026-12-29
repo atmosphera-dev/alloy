@@ -201,8 +201,11 @@ one before it. A `localStorage` change that still waits for its commit is not in
 So while stores close, only data of the user may cost a publication of its own; what
 the browser notes down for itself goes with the last one or is left out.
 
-Damage or an I/O error ends a profile in the order of row 1: pages, contexts, stores,
-keys. The files are closed before that begins. Until its context ends a page keeps all
+Damage in the record of one site closes that record and
+[costs that site only](site-records.md#a-damaged-record). First every request to it is
+refused, then its documents end, and only then the cookie jar, which loads the cookies of
+all sites together, goes on without it. Damage of what all sites share, or an I/O error
+while saving, ends a profile in the order of row 1: pages, contexts, stores, keys. The files are closed before that begins. Until its context ends a page keeps all
 its services, also those Chromium creates only now, because their callers expect
 them. Whether a service may be created depends on the life of the context, which only
 browser UI ends (`NativeProfileConfiguration::admitted()`), and never on the files.
@@ -314,7 +317,7 @@ inside the database. All buckets of one site share one `RecordShard`.
   transaction, because nothing else needs it. The next open removes such notes.
 - **Damage is an error, never an empty database.** Nothing is recovered, razed or
   recreated, and `indexedDB.databases()` fails instead of leaving a database out.
-  A damaged database closes the profile with an integrity error. Only a database
+  A damaged database closes its site with an integrity error. Only a database
   whose first version was never committed is replaced.
 - **A full disk** fails the transaction. The profile stays open.
 - **A blob over the site's limit** is refused before any space is reserved for it.
@@ -350,7 +353,7 @@ browser process: the storage service never gets files or keys. The code is
 | 1 | Open and close | The database opens when a page first uses localStorage, not for every document. It closes 10 s after the last such page is gone, at once when 16 others already wait like this |
 | 2 | Save | As in Chromium: about 5 s after a change, at once when the last page is gone. Every commit is durable (`synchronous=FULL`). A killed browser can lose what was not yet committed |
 | 3 | Lock, quit, context released | The pipes of all pages are read to their end, then everything is committed and the database is closed. Its log is left for the next open to read, because emptying it takes most of the time |
-| 4 | Damage | The profile closes with an error. The page gets no answer, the file is not changed, and no empty or in-memory database takes its place |
+| 4 | Damage | The site is closed. The page gets no answer and ends, the file is not changed, and no empty or in-memory database takes its place |
 | 5 | Full disk, site with a database | The profile stays open. New or longer values are refused the way values over the quota are. Values accepted just before are written when there is room, but are lost if the site or the profile is closed first |
 | 6 | Full disk, site without a database | The page sees empty storage and every value is refused. That lasts until its pages are closed, also when there is room again |
 | 7 | Full disk, and the site's database needs a new log file before it can be read. Rare, because a closed database keeps its empty log | The profile stays open. The page waits for its first answer, because empty storage would look like deleted data. Opening is tried again every 5 s and once more by a lock. If there is still no room then, what the page has sent is lost, and the stored values stay |
@@ -427,7 +430,8 @@ a second tab, a worker and a service worker of each site write all stores at onc
 the profile or a site ends. The server notes each finished write, and the next process
 must find it. After a kill that holds for IndexedDB and buckets; cookies and
 `localStorage` may miss their last moment. This check also covers damage to every file
-of a store, also while pages navigate without a pause, a full disk, session-only and
+of a store, also while pages navigate without a pause, to every file of a small profile
+in turn (`--group each-file`), deleting a damaged site and opening it again, a full disk, session-only and
 embedded sites, stores that stay in memory, and 300 sites, whose unlock and lock times
 it reports.
 

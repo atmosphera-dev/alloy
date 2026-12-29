@@ -883,13 +883,15 @@ void RegisterLifecycle(const std::shared_ptr<ProfileLifecycle>& state) {
 class AlloySiteRecordImpl final : public AlloySiteRecord {
  public:
   explicit AlloySiteRecordImpl(const sr::RecordInfo& record)
-      : domain_(record.domain), last_visit_(record.last_visit_us) {}
+      : domain_(record.domain), last_visit_(record.last_visit_us), damaged_(record.damaged) {}
   CefString GetDomain() override { return domain_; }
   int64_t GetLastVisit() override { return last_visit_; }
+  bool IsDamaged() override { return damaged_; }
  private:
   ~AlloySiteRecordImpl() override = default;
   const std::string domain_;
   const int64_t last_visit_;
+  const bool damaged_;
   IMPLEMENT_REFCOUNTING(AlloySiteRecordImpl);
 };
 

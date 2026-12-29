@@ -120,8 +120,8 @@ the last committed URL and may be empty.
 To learn that you have heard every state up to a moment, call the view's
 `GetEffectiveProtection` then, with any `http` or `https` address. Its answer comes in
 line with the states: those from before the guest answered arrive first, and none of
-them arrives later. A null answer says nothing about the states: the address was
-refused, or the view or session ended.
+them arrives later. False from the call means that no answer comes. A null answer says
+nothing about the states: the address was refused, or the view or session ended.
 
 ## Untrusted certificates
 

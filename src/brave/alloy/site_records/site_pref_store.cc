@@ -617,6 +617,9 @@ void SitePrefStore::Complete(std::unique_ptr<Request> request, bool from_backend
       request->kind == Request::kDeleteAll;
   PreferredVersion published;
   std::vector<std::string> domains;
+  // A damaged site has kept what it had, and what the others got is saved.
+  const bool partly = status == FileStatus::kIntegrity && state.failure == FileStatus::kOk && Admitted() &&
+      (request->kind == Request::kEmbeds || request->kind == Request::kPreferred);
   if (request->kind == Request::kInitialize && !initialized_) {
     initialized_ = true; reading_ = false;
     if (status == FileStatus::kOk) {
@@ -624,26 +627,27 @@ void SitePrefStore::Complete(std::unique_ptr<Request> request, bool from_backend
       if (cache_) for (auto [key, value] : state.values) cache_->values.SetValue(key, std::move(value));
     } else Fail(status);
     observers_.NotifyAllowReentrancy(&PrefStore::Observer::OnInitializationCompleted, status == FileStatus::kOk);
-  } else if (status == FileStatus::kOk) {
+  } else if (status == FileStatus::kOk || partly) {
     if (request->kind == Request::kFlush) {
       capabilities_ = std::move(state.capabilities);
       if (mutation_ == request->mutation) { dirty_ = false; dirty_keys_.clear(); }
     } else if (request->kind == Request::kEmbeds || request->kind == Request::kPreferred) {
       const std::string_view key = request->kind == Request::kPreferred ? kPreferredApps : kEmbedList;
       capabilities_ = std::move(state.capabilities);
-      if (Version(key) != request->before) status = FileStatus::kBusy;
+      if (Version(key) != request->before) status = partly ? status : FileStatus::kBusy;
       else {
         PrefValueMap next;
         if (cache_) for (const auto& [name, value] : cache_->values) next.SetValue(name, value.Clone());
         if (const auto* value = state.values.Find(key)) next.SetValue(key, value->Clone());
         else next.RemoveValue(key);
-        dirty_ = mutation_ != request->mutation;
+        // Also refused without a save, so that says nothing about other changes.
+        if (!partly) dirty_ = mutation_ != request->mutation;
         if (!dirty_) dirty_keys_.clear();
         const auto previous_publication = preferred_publication_;
-        if (request->kind == Request::kPreferred) preferred_publication_ = request->expected;
+        if (request->kind == Request::kPreferred && !partly) preferred_publication_ = request->expected;
         published = Install(&next, true, false, key);
         preferred_publication_ = previous_publication;
-        if (Version(key) != published) status = FileStatus::kBusy;
+        if (Version(key) != published && !partly) status = FileStatus::kBusy;
       }
     } else if (request->kind == Request::kQuery) {
       status = GetFirstPartyEmbeds(request->site, &domains);

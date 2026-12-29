@@ -257,6 +257,34 @@ TEST_F(PreferredAppPersistenceTest, FailedPublicationRetainsDesiredStateReportsE
   EXPECT_EQ("old", Find("alpha.test"));
 }
 
+// Damage of one site refuses the choice for that site. The model goes on for all others.
+TEST_F(PreferredAppPersistenceTest, AChoiceForADamagedSiteLeavesTheModelOpen) {
+  Start();
+  // Alone it is a write that changes nothing, and beside another site one that does.
+  for (const bool alone : {true, false}) {
+    SCOPED_TRACE(alone);
+    impl_->SetSupportedLinksPreference("first", Links("alpha.test"));
+    if (!alone) impl_->SetSupportedLinksPreference("second", Links("beta.test"));
+    tasks_.RunUntilIdle();
+    RecordInfo record;
+    const GURL url("https://alpha.test/");
+    ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(url, url::Origin::Create(url), false, &record));
+    files_->ReportDamage(record.id);
+    host_.errors.clear();
+    impl_->SetSupportedLinksPreference("refused", Links("alpha.test"));
+    tasks_.RunUntilIdle();
+    EXPECT_EQ(std::vector<Result>{Result::kConflict}, host_.errors);
+    EXPECT_EQ(1u, impl_->GetUnsavedValues().size());
+    EXPECT_TRUE(impl_->preferred_apps_list().IsInitialized());
+    impl_->SetSupportedLinksPreference("third", Links("gamma.test"));
+    tasks_.RunUntilIdle();
+    EXPECT_EQ(1u, host_.errors.size());
+    Reopen();
+    EXPECT_EQ("first", Find("alpha.test")); EXPECT_EQ("third", Find("gamma.test"));
+    if (!alone) EXPECT_EQ("second", Find("beta.test"));
+  }
+}
+
 TEST_F(PreferredAppPersistenceTest, WholeMultiFilterMutationIsCancelledByDelegateReentry) {
   Start();
   impl_->SetSupportedLinksPreference("first", Links("alpha.test"));

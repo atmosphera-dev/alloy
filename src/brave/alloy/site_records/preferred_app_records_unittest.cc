@@ -312,6 +312,37 @@ TEST_F(PreferredAppRecordsTest, ChoicesSavedBesideADamagedSiteOpenWithItsOwnOnce
   EXPECT_EQ("third", AppFor("https://beta.test/"));
 }
 
+// One call can have a part for several sites. OK means that all of them are on the disk.
+TEST_F(PreferredAppRecordsTest, AChoiceForASiteThatIsClosedMeanwhileIsNotAcknowledged) {
+  apps::PreferredApps choices;
+  choices.push_back(App("first", Filter("alpha.test:443")));
+  choices.push_back(App("second", Filter("beta.test:443")));
+  ASSERT_EQ(FileStatus::kOk, store_->SetPreferredApps(choices));
+  const auto whole = Damage(GURL("https://alpha.test/"));
+  choices.clear();
+  choices.push_back(App("new second", Filter("beta.test:443")));
+  choices.push_back(App("new first", Filter("alpha.test:443")));
+  EXPECT_EQ(FileStatus::kIntegrity, store_->SetPreferredApps(choices));
+  EXPECT_EQ(FileStatus::kOk, store_->last_status());
+  // Each site has what is stored for it.
+  EXPECT_EQ("first", AppFor("https://alpha.test/"));
+  EXPECT_EQ("new second", AppFor("https://beta.test/"));
+  EXPECT_NE(std::string::npos, Text(Shard("beta.test")).find("new second"));
+  // What does not concern the damaged site is saved and acknowledged.
+  choices = Read();
+  ASSERT_EQ(2u, choices.size());
+  choices.push_back(App("third", Filter("gamma.test:443")));
+  EXPECT_EQ(FileStatus::kOk, store_->SetPreferredApps(choices));
+  // To take its entry away is a change of it.
+  std::erase_if(choices, [](const auto& choice) { return choice->app_id == "first"; });
+  EXPECT_EQ(FileStatus::kIntegrity, store_->SetPreferredApps(choices));
+  EXPECT_EQ("first", AppFor("https://alpha.test/"));
+  PutBack(whole);
+  EXPECT_EQ("first", AppFor("https://alpha.test/"));
+  EXPECT_EQ("new second", AppFor("https://beta.test/"));
+  EXPECT_EQ("third", AppFor("https://gamma.test/"));
+}
+
 TEST_F(PreferredAppRecordsTest, FailedPublicationDoesNotPersistOrReplayAChangedChoice) {
   apps::PreferredApps original;
   original.push_back(App("old", Filter("alpha.test:443")));

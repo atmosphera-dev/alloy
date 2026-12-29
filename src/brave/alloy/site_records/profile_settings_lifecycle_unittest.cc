@@ -1045,6 +1045,47 @@ TEST_F(ProfileSettingsLifecycleTest, DamageOfASiteRefusesItUntilItIsDeleted) {
   EXPECT_TRUE(retired);
 }
 
+// The same for sites without a registrable domain, each beside a neighbour whose name is
+// almost its own. Every step with the name of a site has to bear them.
+TEST_F(ProfileSettingsLifecycleTest, DamageOfAnAddressOrAPlainHostRefusesExactlyThat) {
+  std::unique_ptr<NativeProfileConfiguration> input;
+  PrepareFilterInput(profile_, tasks_, &input); ASSERT_TRUE(input); ASSERT_TRUE(input->BeginConstruction());
+  auto native = std::make_unique<TestingProfile>(); input->Attach(*native);
+  input->SetTeardownHandler(base::BindLambdaForTesting([&] { native.reset(); input.reset(); }));
+  input->ConstructionFinished();
+  std::vector<std::string> refused;
+  for (const auto& [site, neighbour] : std::initializer_list<std::pair<const char*, const char*>>{
+           {"http://127.0.0.1:81/", "http://127.0.0.11:81/"}, {"https://192.168.1.10/", "https://192.168.1.1/"},
+           {"http://[::1]/", "http://[::11]/"}, {"http://localhost:81/", "http://localhost.test/"},
+           {"http://intranet/", "http://intranet2/"}}) {
+    SCOPED_TRACE(site);
+    std::vector<scoped_refptr<RecordShard>> shards;
+    for (const char* url : {site, neighbour}) {
+      base::test::TestFuture<FileStatus, scoped_refptr<RecordShard>> opened;
+      GetRecordStores(*input)->Open(GURL(url), url::Origin::Create(GURL(url)), StorePurpose::kCookies,
+          RecordStores::Admission::kCreate, base::DoNothing(), opened.GetCallback());
+      tasks_.RunUntilIdle(); ASSERT_TRUE(opened.IsReady());
+      auto [status, shard] = opened.Take();
+      ASSERT_EQ(FileStatus::kOk, status);
+      shards.push_back(std::move(shard));
+    }
+    shards[0]->ReportError(FileStatus::kIntegrity);
+    tasks_.RunUntilIdle();
+    EXPECT_TRUE(input->RefusesSite(url::Origin::Create(GURL(site))));
+    EXPECT_FALSE(input->RefusesSite(url::Origin::Create(GURL(neighbour))));
+    EXPECT_TRUE(shards[1]->capability().active());
+    refused.push_back(RecordDomainForPrincipal(GURL(site), url::Origin::Create(GURL(site))));
+  }
+  std::ranges::sort(refused);
+  EXPECT_EQ(refused, input->refused_sites());
+  EXPECT_EQ(ALLOY_PROFILE_UNLOCKED, profile_->GetState());
+  bool locked = false;
+  ASSERT_TRUE(profile_->LockAsync(new LockReply([&](alloy_site_settings_result_t result) {
+    EXPECT_EQ(ALLOY_SETTINGS_OK, result); locked = true;
+  })));
+  ASSERT_TRUE(base::test::RunUntil([&] { return locked; }));
+}
+
 // The key of a deleted site is gone before browser UI hears of it.
 TEST_F(ProfileSettingsLifecycleTest, DeletingOneSiteNeverTakesServicesFromThePagesOfOthers) {
   const GURL site("https://deleted.test/");

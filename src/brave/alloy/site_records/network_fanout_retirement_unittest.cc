@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "base/check.h"
@@ -317,6 +318,35 @@ TEST_F(BrowserNetworkFanoutTest, RefusedSitesJoinThePolicyOfTheApp) {
   expect(denied, false);
   ASSERT_TRUE(policy.Update(*context_, 0, {}));
   expect(damaged, true);
+}
+
+// Not every site has a registrable domain. Such a one is its host, exactly: an address that
+// begins or ends like it is another site.
+TEST_F(BrowserNetworkFanoutTest, AddressesAndPlainHostsAreRefusedWithoutTheirNeighbours) {
+  auto* client = static_cast<FanoutBrowserClient*>(content::GetContentClientForTesting()->browser());
+  auto* shared = Partition().GetNetworkContext();
+  for (const auto& [site, host, neighbours] : std::initializer_list<
+           std::tuple<const char*, const char*, std::vector<const char*>>>{
+           {"http://127.0.0.1:81/", "127.0.0.1", {"127.0.0.11", "27.0.0.1", "::1"}},
+           {"https://192.168.1.1/", "192.168.1.1", {"192.168.1.10", "192.168.1.11", "192.168.1.2"}},
+           {"https://192.168.1.10/", "192.168.1.10", {"192.168.1.1", "192.168.1.100"}},
+           {"http://[::1]/", "::1", {"::11", "127.0.0.1"}},
+           {"http://localhost:81/", "localhost", {"127.0.0.1"}},
+           {"http://intranet/", "intranet", {"127.0.0.1"}},
+           {"https://co.uk/", "co.uk", {"127.0.0.1"}}}) {
+    SCOPED_TRACE(site);
+    // As the profile names it.
+    const auto domain = RecordDomainForPrincipal(GURL(site), url::Origin::Create(GURL(site)));
+    ASSERT_FALSE(domain.empty());
+    client->refused_sites = {domain};
+    base::test::TestFuture<void> applied;
+    client->parental_policy.Refresh(*context_, applied.GetCallback());
+    ASSERT_TRUE(applied.Wait());
+    EXPECT_EQ(net::ERR_NETWORK_ACCESS_DENIED, ResolvePageHost(shared, host));
+    auto later = Partition().CreateAlloyNetworkGeneration();
+    EXPECT_EQ(net::ERR_NETWORK_ACCESS_DENIED, ResolvePageHost(later->GetNetworkContext(), host));
+    for (const char* neighbour : neighbours) EXPECT_EQ(net::OK, ResolvePageHost(shared, neighbour)) << neighbour;
+  }
 }
 
 TEST_F(BrowserNetworkFanoutTest, RefusingIsAcknowledgedByEveryLoadedContextOrItsEnd) {

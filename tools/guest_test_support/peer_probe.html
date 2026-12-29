@@ -84,12 +84,12 @@ function sampleRecvUs(sampleIndex, chunks, rate) {
 
 // Name the sound in pcm[from, to) by its own samples only. A call can begin in
 // the last moments of a tone: what follows its pause is already the next one.
-// Returns 0 for a sound that is still going on at the end of the recording, or
-// that is none of the tones.
+// Returns null for a sound to leave out: it goes on at the end of the recording,
+// or it is long and none of the tones. A short sound that is none of them is 0.
 function nameTone(pcm, from, to, rate) {
   const skip = Math.round(rate * 0.060), whole = Math.round(rate * 0.160);
   const cut = to - from < skip + whole;
-  if (cut && to === pcm.length) return 0;
+  if (cut && to === pcm.length) return null;
   // 10 ms hold whole periods of every tone.
   const step = Math.round(rate * 0.010);
   const len = cut ? Math.max(step, Math.floor((to - from) / step) * step) : whole;
@@ -97,9 +97,10 @@ function nameTone(pcm, from, to, rate) {
   const powers = Array.from({length: 8}, (_, k) => goertzel(pcm, start, len, 500 + 100 * k, rate));
   const best = Math.max(...powers);
   const others = powers.reduce((a, b) => a + b, 0) - best;
-  // A cut tone is too short for a clear answer, but it is never left out: a
-  // tone with a break in it has to be heard twice.
-  return cut || (best > 0.002 && best > 5 * others) ? powers.indexOf(best) + 1 : 0;
+  // A short sound is never left out: a tone with a break in it has to be heard
+  // twice, and 0 fails the order of the tones.
+  if (best > 0.002 && best > (cut ? 1 : 5) * others) return powers.indexOf(best) + 1;
+  return cut ? 0 : null;
 }
 
 // Detect numbered tones (1..8, 500..1200 Hz) and their onset times from the
@@ -131,7 +132,7 @@ function detectTones(pcm, chunks, rate) {
         let end = i + 1;
         while (end < env.length && env[end].rms >= lowThresh) ++end;
         const tone = nameTone(pcm, onsetSample, end < env.length ? env[end].s : pcm.length, rate);
-        if (tone) {
+        if (tone !== null) {
           onsets.push({
             tone,
             sample: onsetSample,

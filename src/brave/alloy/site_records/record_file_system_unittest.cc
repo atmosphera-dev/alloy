@@ -136,6 +136,7 @@ TEST_F(RecordFileSystemTest, TheMainThreadsQuestionsNeverWaitForTheDisk) {
   std::mutex mutex;
   std::condition_variable changed;
   bool publishing = false;
+  bool written = false;
   bool answered = false;
   bool in_time = false;
   fs_->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
@@ -149,10 +150,17 @@ TEST_F(RecordFileSystemTest, TheMainThreadsQuestionsNeverWaitForTheDisk) {
     return FileStatus::kOk;
   });
   RecordInfo other;
-  std::thread writer([&] { Resolve("https://example.com/", true, &other); });
+  std::thread writer([&] {
+    Resolve("https://example.com/", true, &other);
+    std::lock_guard lock(mutex);
+    written = true;
+    changed.notify_all();
+  });
   {
     std::unique_lock lock(mutex);
-    changed.wait(lock, [&] { return publishing; });
+    changed.wait(lock, [&] { return publishing || written; });
+    // Without a publication there is nothing to wait behind.
+    EXPECT_TRUE(publishing);
   }
   EXPECT_TRUE(fs_->unlocked());
   EXPECT_EQ(FileStatus::kOk, fs_->failure());

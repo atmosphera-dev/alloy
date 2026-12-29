@@ -72,7 +72,8 @@ close/release endpoints; closing never authorizes a callback to resurrect one.
 
 Bounds are root-view-relative DIP after native offset-container, scroll and
 frame transforms. An unavailable parent transform is explicit through
-`bounds_available=false`, not a fabricated screen position. Apply the same
+`bounds_available=false`, not a fabricated screen position. A frame can arrive
+before the page around it says where it is; a later update brings its bounds. Apply the same
 app presentation transform used for M3 pictures/input: device scale followed
 by the app's own view-to-screen placement. Do not apply scroll twice or invent
 an independent AX scale/origin. Native popup geometry changes share M3's

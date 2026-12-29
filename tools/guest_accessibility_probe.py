@@ -147,6 +147,11 @@ class Process:
                 'tree': tree['id'], 'tree_generation': tree['generation'],
                 'node': node['id'], 'node_generation': node['generation']}, node
 
+    def placed(self, name):
+        """The node once its bounds are known: a frame can come before the page says where it is."""
+        self.wait('update', lambda _: self.named(name) and self.named(name)[1]['bounds_available'])
+        return self.node(name)
+
     def absent(self, name):
         deadline = time.monotonic() + 90
         while self.named(name):
@@ -211,12 +216,12 @@ def native(out, evidence, base, server):
         client.wait('configured')
         assert client.command({'op': 'navigate', 'url': base + '/index.html'})['ok']
         client.wait('load', lambda v: v['status'] == 200)
-        button, button_data = client.node('Native Action')
-        child, child_data = client.node('Frame Action')
+        button, button_data = client.placed('Native Action')
+        child, child_data = client.placed('Frame Action')
         nested, _ = client.node('Nested Action')
         assert button['tree'] != child['tree'], 'cross-frame identity was flattened'
-        assert button_data['bounds_available'] and button_data['bounds'] == [40, 80, 180, 40], button_data
-        assert child_data['bounds_available'] and child_data['bounds'] == [50, 300, 200, 40], child_data
+        assert button_data['bounds'] == [40, 80, 180, 40], button_data
+        assert child_data['bounds'] == [50, 300, 200, 40], child_data
         results['initial'] = {'button': button, 'bounds': button_data['bounds'], 'frame': child}
         invalid = client.action(dict(button, tree='not-a-native-token'))
         assert invalid['outcome'] == 'rejected:invalid', invalid

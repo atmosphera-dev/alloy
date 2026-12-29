@@ -56,6 +56,7 @@ def png(size):
 
 
 PNG = png(64)
+LARGE = bytes(range(251)) * 133700  # Over 33 MB, more than the browser and all sockets hold.
 SMALL = bytes((index * 7) % 256 for index in range(5000))
 BYTES = 'Uint8Array.from({length:5000},(_,i)=>(i*7)%256)'
 LINK = "const a=document.createElement('a');a.id='go';a.textContent='go';document.body.append(a);"
@@ -72,8 +73,27 @@ KINDS = {
                SMALL),
     'popup': (BUTTON % f"window.open('/{SECRET_PATH}/attachment','w','width=320,height=240')", BODY),
 }
+SEVERAL = 9
+ASK = f"""
+const ask = {{
+  notifications: () => Notification.requestPermission(),
+  location: () => new Promise(done => navigator.geolocation.getCurrentPosition(
+    () => done('granted'), error => done(error.code === 1 ? 'denied' : 'error ' + error.code))),
+  clipboard: () => navigator.clipboard.readText().then(() => 'granted'),
+  windows: () => getScreenDetails().then(() => 'granted'),
+}};
+let next = 'none';
+const answer = what => ask[what]().catch(error => error.name).then(text => console.log(`answer ${{what}} ${{text}}`));
+{BUTTON % 'answer(next)'}"""
 SCRIPTS = {
     'none': '',
+    'ask': ASK,
+    'several': BUTTON % (f"for(let i=0;i<{SEVERAL};++i){{const a=document.createElement('a');"
+                         f"a.href='/{SECRET_PATH}/bytes?'+i;a.download='{SECRET_NAME}-'+i+'.bin';a.click()}}"),
+    'dropped': f"{LINK}a.href='/{SECRET_PATH}/dropped';a.download='{SECRET_NAME}.bin'",
+    'dropped-attachment': f"{LINK}a.href='/{SECRET_PATH}/attachment/dropped'",
+    'large': f"{LINK}a.href='/{SECRET_PATH}/large';a.download='{SECRET_NAME}.bin'",
+    'large-attachment': f"{LINK}a.href='/{SECRET_PATH}/attachment/large'",
     'held': f"{LINK}a.href='/{SECRET_PATH}/held';a.download='{SECRET_NAME}.bin'",
     'held-attachment': f"{LINK}a.href='/{SECRET_PATH}/attachment/held'",
     'held-popup': BUTTON % f"window.open('/{SECRET_PATH}/attachment/held','w','width=320,height=240')",
@@ -122,6 +142,9 @@ class Held:
         self.release = threading.Event()
         self.lost = threading.Event()
         self.given_up = threading.Event()  # The browser closed the connection.
+        self.complete = threading.Event()  # A small file was sent.
+        self.sent = 0  # Of the last large response, by what the connection took.
+        self.ranges = []  # Asked for by requests that go on with a dropped response.
 
 
 @contextmanager
@@ -140,6 +163,19 @@ def site_server():
             self.end_headers()
             self.wfile.write(body)
 
+        def start(self, body, path, offset=0, **headers):
+            """The headers of a file, or of its rest."""
+            self.send_response(206 if offset else 200)
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Length', str(len(body) - offset))
+            if offset:
+                self.send_header('Content-Range', f'bytes {offset}-{len(body) - 1}/{len(body)}')
+            if '/attachment/' in path:
+                self.send_header('Content-Disposition', f'attachment; filename="{SECRET_NAME}.bin"')
+            for name, value in headers.items():
+                self.send_header(name.replace('_', '-'), value)
+            self.end_headers()
+
         def do_GET(self):
             url = urlsplit(self.path)
             if url.path == '/page':
@@ -151,18 +187,34 @@ def site_server():
                 self.reply(PNG, 'image/png')
             elif url.path.endswith('/bytes'):
                 self.reply(BODY, 'application/octet-stream')
+                held.complete.set()
             elif url.path.endswith('.zip'):
                 self.reply(BODY, 'application/zip')
             elif url.path.endswith('/attachment'):
                 self.reply(BODY, 'text/plain',
                            Content_Disposition=f'attachment; filename="{SECRET_NAME}.txt"')
+                held.complete.set()
+            elif url.path.endswith('/large'):
+                self.start(LARGE, url.path)
+                try:
+                    for start in range(0, len(LARGE), 1 << 16):
+                        self.wfile.write(LARGE[start:start + (1 << 16)])
+                        held.sent = min(start + (1 << 16), len(LARGE))
+                except OSError:
+                    held.given_up.set()
+                    self.close_connection = True
+            elif url.path.endswith('/dropped'):
+                offset = int((self.headers['Range'] or 'bytes=0-')[len('bytes='):].rstrip('-'))
+                if offset:
+                    held.ranges.append(offset)
+                self.start(BODY, url.path, offset, ETag='"one"', Accept_Ranges='bytes')
+                self.wfile.write(BODY[offset:len(BODY) if offset else len(BODY) // 2])
+                self.wfile.flush()
+                if not offset:
+                    held.lost.wait()
+                    self.close_connection = True
             elif url.path.endswith('/held'):
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/octet-stream')
-                self.send_header('Content-Length', str(len(BODY)))
-                if '/attachment/' in url.path:
-                    self.send_header('Content-Disposition', f'attachment; filename="{SECRET_NAME}.bin"')
-                self.end_headers()
+                self.start(BODY, url.path)
                 try:
                     self.wfile.write(BODY[:len(BODY) // 2])
                     self.wfile.flush()
@@ -193,6 +245,7 @@ def site_server():
         yield server.server_port, held
     finally:
         held.release.set()
+        held.lost.set()
         server.shutdown()
         thread.join()
         server.server_close()
@@ -206,11 +259,19 @@ class Missing(AssertionError):
     """The app is running but never reported the event a case waits for."""
 
 
+def display_access(environment):
+    """What a program needs to reach the X11 display. Not every display asks for an authority."""
+    return {name: environment[name] for name in ('DISPLAY', 'XAUTHORITY') if name in environment}
+
+
 class App:
+    platform = 'headless'
+
     def __init__(self, binary, library, root, bus=None, data=None, switches=(), extra=None):
         self.root = root
         folders = {name: root / name for name in ('home', 'config', 'data', 'cache', 'tmp', 'run')}
-        for folder in folders.values():
+        # Without its own Downloads folder a home hides what the browser puts there.
+        for folder in (*folders.values(), folders['home'] / 'Downloads'):
             folder.mkdir(mode=0o700, exist_ok=True)
         environment = {
             'PATH': f'{root}/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8', 'LD_LIBRARY_PATH': str(library),
@@ -219,9 +280,11 @@ class App:
             'XDG_RUNTIME_DIR': str(folders['run']), 'TMPDIR': str(folders['tmp']),
             'DBUS_SESSION_BUS_ADDRESS': bus or 'disabled:', **(extra or {}),
         }
+        if self.platform == 'x11':
+            environment.update(display_access(os.environ))
         self.errors = (root / 'stderr.log').open('ab')
         self.process = subprocess.Popen(
-            [binary, data or root / 'app', '--ozone-platform=headless', '--disable-gpu',
+            [binary, data or root / 'app', f'--ozone-platform={self.platform}', '--disable-gpu',
              '--disable-gpu-compositing', *switches], cwd=library, env=environment, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=self.errors, text=True, bufsize=1)
         self.events = []
@@ -450,10 +513,10 @@ def start_held(case, app, view='view', kind='held', **options):
     return app.wait('update', view, lambda row: row['received'] > 0 and row['path'])
 
 
-def both_requests(run):
+def both_requests(run, kind='held'):
     """Once for a request of the page, once for a page load that became a download."""
-    return {'': lambda case, app: run(case, app, 'held'),
-            '-attachment': lambda case, app: run(case, app, 'held-attachment')}
+    return {'': lambda case, app: run(case, app, kind),
+            '-attachment': lambda case, app: run(case, app, kind + '-attachment')}
 
 
 def given_up(case):
@@ -536,6 +599,266 @@ def server_lost(case, app, kind):
     assert app.wait('loaded', 'view', after=after)['status'] == 200
     app.answers('view')
     app.quit()
+
+
+def resumed_by_itself(case, app, kind):
+    """A download that goes on after a lost connection keeps the place that the app chose."""
+    case.context(app)
+    start_held(case, app, kind=kind)
+    case.held.lost.set()
+    case.downloaded(app)
+    assert case.held.ranges, 'the server never heard from the download again'
+    asked = app.seen('before-download', 'view')
+    assert len(asked) == 1, asked
+    app.answers('view')
+    app.quit()
+    return dict(ranges=case.held.ranges)
+
+
+# While the question where a download goes is open.
+def ask_later(case, app, kind, **options):
+    """Clicks a download whose question stays open and returns the question."""
+    case.view(app, kind, **options)
+    app.ask('policy', 'view', 'policy', allowed=True, answer='later')
+    app.send('click', 'view')
+    return app.wait('before-download', 'view')
+
+
+def answer(app, question, save):
+    app.ask('answer', 'view', 'answered', id=question['id'], save=save)
+
+
+def pause_while_asked(case, app):
+    """The pause begins with the answer, and waiting for it costs nothing."""
+    case.context(app)
+    question = ask_later(case, app, 'held')
+    app.wait('update', 'view')
+    app.send('pause', 'view', id=question['id'])
+    app.ask('settle', 'view', 'settled')
+    used = processor_seconds(app.process.pid)
+    time.sleep(10)
+    used = processor_seconds(app.process.pid) - used
+    assert used < 5, f'busy for {used} of 10 seconds with a wish to pause'
+    answer(app, question, save=True)
+    app.wait('update', 'view', lambda row: row['paused'] and row['path'])
+    case.held.release.set()
+    app.answers('view')
+    assert not [row for row in app.seen('update', 'view') if row['state'] == 'complete']
+    app.send('resume', 'view', id=question['id'])
+    case.downloaded(app)
+    app.quit()
+    return dict(processor_seconds=used)
+
+
+def pause_taken_back(case, app):
+    case.context(app)
+    question = ask_later(case, app, 'held')
+    app.wait('update', 'view')
+    app.send('pause', 'view', id=question['id'])
+    app.send('resume', 'view', id=question['id'])
+    app.ask('settle', 'view', 'settled')
+    answer(app, question, save=True)
+    case.held.release.set()
+    case.downloaded(app)
+    assert not [row for row in app.seen('update', 'view') if row['paused']]
+    app.quit()
+
+
+def user_files(case):
+    """Every file outside the engine's own data."""
+    return {name for name in listing(case.root)
+            if name.startswith(('home', 'tmp', 'run', SECRET_FOLDER)) or '.org.chromium.' in name}
+
+
+def sent_until_it_stops(held, app):
+    """How much of a large response was sent when its open connection takes nothing more."""
+    deadline = time.monotonic() + WAIT
+    before = 0
+    while True:
+        time.sleep(1)
+        sent = held.sent
+        assert app.process.poll() is None, 'the app ended while its question was open'
+        assert not held.given_up.is_set(), f'the connection ended after {sent} bytes'
+        if sent and sent == before:
+            return sent
+        assert time.monotonic() < deadline, f'still sending after {WAIT} seconds: {sent} bytes'
+        before = sent
+
+
+def early_reports(app, other):
+    """Reports of received bytes or of a file, with everything that the app has said until now."""
+    app.answers(other)  # Its answer comes after all that, and waiting for it collects the rest.
+    return [row for row in app.seen('update', 'view') if row['received'] or row['path']]
+
+
+def question_open(ending):
+    """Until the app answers there is no file anywhere, and the server cannot send everything."""
+    def run(case, app, kind):
+        case.context(app)
+        case.context(app, 'other', mode='memory')
+        case.view(app, name='other', context='other')
+        before = user_files(case)
+        question = ask_later(case, app, kind)
+        assert question['total'] == len(LARGE), question
+        sent = sent_until_it_stops(case.held, app)
+        made = user_files(case) - before
+        assert not made, f'files before the answer: {made}'
+        assert sent < len(LARGE), 'everything was sent before the answer'
+        early = early_reports(app, 'other')
+        assert not early, f'reports before the answer: {early}'
+        ending(case, app, question)
+        case.eventually(lambda: not case.files() or ending is saved, 'a file stayed')
+        made = user_files(case) - before
+        assert ending is saved or not made, f'files that nobody asked for: {made}'
+        if app.process.poll() is None:
+            app.answers('other')
+            app.quit()
+        return dict(sent=sent)
+    return run
+
+
+def saved(case, app, question):
+    answer(app, question, save=True)
+    case.downloaded(app, body=LARGE)
+
+
+def refused(case, app, question):
+    answer(app, question, save=False)
+    app.state('view', 'canceled')
+    given_up(case)
+
+
+def killed(case, app, question):
+    app.process.kill()
+    app.process.wait()
+
+
+def left_with_its_view(case, app, question):
+    """The app forgot the question, but the view that it belongs to is gone."""
+    app.ask('close', 'view', 'closed')
+    given_up(case)
+    answer(app, question, save=True)
+
+
+def left_with_its_context(case, app, question):
+    app.ask('close', 'view', 'closed')
+    if case.mode == 'encrypted':
+        app.ask('lock', 'context', 'locked')
+    app.ask('release', 'context', 'released')
+    given_up(case)
+
+
+def left_at_the_end(case, app, question):
+    app.quit()
+
+
+def page_left(case, app, question):
+    """Another page changes nothing for the download, as for one that runs already."""
+    app.send('load', 'view', url=case.page())
+    app.wait('loaded', 'view', lambda row: row['url'].endswith('kind=none'))
+    answer(app, question, save=False)
+    app.state('view', 'canceled')
+    given_up(case)
+
+
+def small_while_asked(case, app, kind):
+    """A file that fits is sent completely, as if the app had answered."""
+    case.context(app)
+    question = ask_later(case, app, kind)
+    assert question['total'] == len(BODY), question
+    assert case.held.complete.wait(WAIT), 'the server could not send a small file'
+    assert not case.files(), case.files().keys()
+    answer(app, question, save=True)
+    case.downloaded(app)
+    app.quit()
+
+
+def lost_while_asked(case, app, kind):
+    """A connection that is lost with the question open is reported after the answer.
+
+    Chromium first tries a few times by itself, without another question."""
+    case.context(app)
+    question = ask_later(case, app, kind)
+    case.held.lost.set()
+    app.answers('view')
+    answer(app, question, save=True)
+    app.state('view', 'interrupted')
+    assert len(app.seen('before-download', 'view')) == 1, app.seen('before-download', 'view')
+    app.answers('view')
+    app.quit()
+
+
+# Row 3: what a page asks the user goes to the app, on every platform.
+QUESTIONS = dict(location=1 << 8, notifications=1 << 15, clipboard=1 << 4, windows=1 << 23)
+SEVERAL_DOWNLOADS = 1 << 14
+
+
+def page_asks(app, what):
+    """Asks from a click and returns what the page was told."""
+    after = len(app.events)
+    app.send('script', 'view', code=f"next = '{what}'; console.log('next ' + next)")
+    app.wait('console', 'view', lambda row: row['text'] == f'next {what}', after)
+    app.send('click', 'view')
+    said = app.wait('console', 'view', lambda row: row['text'].startswith(f'answer {what} '), after)
+    asked = [row['permissions'] for row in app.events[after:] if row['event'] == 'question']
+    return said['text'].split(' ', 2)[2], asked
+
+
+def permission_question(how):
+    def run(case, app):
+        case.context(app)
+        case.view(app, 'ask')
+        app.ask('policy', 'view', 'policy', allowed=True, answer='save', questions=how)
+        told = {}
+        for what, permission in QUESTIONS.items():
+            if how == 'accept' and what == 'location':
+                continue  # Nobody here knows where this machine is.
+            told[what], asked = page_asks(app, what)
+            # Like a private window, a context that keeps nothing refuses notifications itself.
+            reaches_app = how != 'none' and (what != 'notifications' or case.mode == 'encrypted')
+            assert asked == ([permission] if reaches_app else []), (what, asked, told)
+            assert (told[what] == 'granted') == (reaches_app and how == 'accept'), told
+        if how == 'none' and case.mode == 'encrypted':
+            # A question that somebody takes would wait until the view is shown.
+            app.ask('hide', 'view', 'hidden')
+            after = len(app.events)
+            app.send('script', 'view', code="answer('notifications')")
+            app.wait('console', 'view', lambda row: row['text'].startswith('answer notifications '), after)
+        app.answers('view')
+        app.quit()
+        return told
+    return run
+
+
+def several_downloads(how):
+    """One click starts nine downloads. All but the first need the app's permission."""
+    def click(case, app, view, folder, answers):
+        case.view(app, 'several', view, folder=folder)
+        app.ask('policy', view, 'policy', allowed=True, answer='save', questions=answers)
+        app.send('click', view)
+        expected = SEVERAL if answers == 'accept' else 1
+        done = set()
+        while len(done) < expected:
+            done.add(app.wait('update', view, lambda row: row['state'] == 'complete' and
+                              row['id'] not in done)['id'])
+        app.answers(view)
+        assert len(app.seen('can-download', view)) == SEVERAL, app.seen('can-download', view)
+        assert len(app.seen('before-download', view)) == expected, app.seen('before-download', view)
+        files = case.files(folder)
+        assert list(files.values()) == [BODY] * expected, {name: len(data) for name, data in files.items()}
+        return [row['permissions'] for row in app.seen('question', view)]
+
+    def run(case, app):
+        case.context(app)
+        asked = click(case, app, 'view', case.folder, how)
+        assert asked == ([] if how == 'none' else [SEVERAL_DOWNLOADS]), asked
+        # A refusal of the user counts for the site. That nobody answered does not.
+        if how in ('none', 'decline'):
+            assert click(case, app, 'later', case.root / 'later', 'accept') == [SEVERAL_DOWNLOADS]
+        elif how == 'deny':
+            assert click(case, app, 'later', case.root / 'later', 'deny') == []
+        app.quit()
+    return run
 
 
 # Row 3: notifications and background sync, allowed by the app.
@@ -1294,6 +1617,18 @@ CASES = {
         ('cancelled', cancelled), ('paused', paused), ('view-closed', view_closed),
         ('context-released', context_released), ('app-ended', app_ended),
         ('server-lost', server_lost)) for suffix, run in both_requests(check).items()},
+    **{f'several-downloads-{how}': several_downloads(how) for how in ('accept', 'deny', 'decline', 'none')},
+    **{f'permission-question-{how}': permission_question(how) for how in ('accept', 'deny', 'decline', 'none')},
+    **{'resumed-by-itself' + suffix: run for suffix, run in both_requests(resumed_by_itself, 'dropped').items()},
+    'pause-while-asked': pause_while_asked,
+    'pause-taken-back': pause_taken_back,
+    **{f'question-open-{name}{suffix}': run for name, ending in (
+        ('saved', saved), ('refused', refused), ('killed', killed), ('view-closed', left_with_its_view),
+        ('context-released', left_with_its_context), ('app-ended', left_at_the_end), ('page-left', page_left))
+       for suffix, run in both_requests(question_open(ending), 'large').items()},
+    'question-open-small': lambda case, app: small_while_asked(case, app, 'link'),
+    'question-open-small-attachment': lambda case, app: small_while_asked(case, app, 'attachment'),
+    **{'question-open-server-lost' + suffix: run for suffix, run in both_requests(lost_while_asked).items()},
     'page-notification': notification_case(page_notification, daemon=False),
     'page-notification-service': notification_case(page_notification, daemon=True),
     'worker-notification': notification_case(worker_notification, daemon=False),
@@ -1378,6 +1713,8 @@ def main():
     parser.add_argument('--case', action='append', choices=CASES)
     parser.add_argument('--mode', action='append', choices=MODES)
     parser.add_argument('--jobs', type=int, default=4)
+    parser.add_argument('--platform', choices=('headless', 'x11'), default='headless',
+                        help='x11 needs a display: xvfb-run -a python3 ...')
     parser.add_argument('--library', type=Path, help='run against another copy of the built runtime')
     args = parser.parse_args()
     evidence = args.evidence.resolve()
@@ -1391,6 +1728,7 @@ def main():
         validate_output(WORK, args.out.resolve(), REPO)
         compile_consumer(SUPPORT / 'regular_download_probe.cc', binary, args.out.resolve(), evidence)
     context = dict(binary=binary, library=library, evidence=evidence)
+    App.platform = args.platform
     names, modes = args.case or list(CASES), args.mode or list(MODES)
     with ThreadPoolExecutor(args.jobs) as pool:
         rows = list(pool.map(lambda pair: run_case(context, *pair),

@@ -245,6 +245,8 @@ and OS open/reveal actions; guest mode does not initialize Chrome's download UI.
 `DownloadControl` pauses/resumes/cancels through the existing ordered interaction
 route. `OnDownloadProgress` reports native preparing/active/paused/complete/
 cancelled/interrupted state; sink queue admission alone never means complete.
+A page may start several downloads without a separate permission, because the app
+chooses the place of each file or refuses it.
 
 ## Verification surface
 

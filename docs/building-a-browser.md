@@ -1,6 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Alex Indigo -->
 <!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
-# Building a browser with Alloy 0.3.4
+# Building a browser with Alloy 0.3.5
 
 This guide targets the experimental Linux x64 SDK. It covers single-profile
 shells such as Wakaba or T1000 and workspace browsers that keep several
@@ -279,10 +279,10 @@ with main-frame `LoadURL` and browser `GoBack`, `GoForward`, `Reload` and
 | 1 | `CefLifeSpanHandler` | Attach views on `OnAfterCreated`; route supported Alloy popups into windows or tabs in `OnBeforePopup`. Release the browser in `OnBeforeClose`. |
 | 2 | `CefRequestHandler` | Apply navigation policy in `OnBeforeBrowse`, and present recovery when `OnRenderProcessTerminated` reports a renderer exit. |
 | 3 | `CefDisplayHandler`, `CefLoadHandler` | Use main-frame address changes, title, load state and load errors to keep the owning tab and toolbar current. |
-| 4 | `CefDownloadHandler` | Choose the save destination with `OnBeforeDownload`; show progress, interruption and cancellation via `OnDownloadUpdated`. A download ends with the view that started it, so keep that view open until it completes. Alloy shows no download UI. |
+| 4 | `CefDownloadHandler` | Choose the save destination with `OnBeforeDownload`; show progress, interruption and cancellation via `OnDownloadUpdated`. A download ends with the view that started it, so keep that view open until it completes. Alloy shows no download UI. See [Downloads that wait for your app](#downloads-that-wait-for-your-app). |
 | 5 | `CefContextMenuHandler`, `CefDialogHandler` | Present context menus and mediate file selection and uploads in the owning view. |
 | 6 | `CefKeyboardHandler` | Handle browser shortcuts without swallowing ordinary page input or feeding duplicate events. |
-| 7 | `CefJSDialogHandler`, `CefPermissionHandler` | Present script dialogs, unload confirmation and supported non-capture web permission prompts. |
+| 7 | `CefJSDialogHandler`, `CefPermissionHandler` | Present script dialogs, unload confirmation and supported non-capture web permission prompts. See [Permission questions](#permission-questions). |
 
 On shutdown, stop admitting new work and detach input, capture and app
 requests. For regular browsers call `CloseBrowser(false)` and keep the CEF
@@ -293,6 +293,44 @@ call `Close()` and wait for the session `OnClosed` after endpoints retire and
 children are reaped. Escalate to `Terminate()` only if unload hangs; Alloy
 chooses no timeout. In a hybrid app drain both lifecycles before app exit.
 See the [133-entry CEF boundary](cef-compatibility.md) and [guest mode](guest-mode.md).
+
+#### Permission questions
+
+`OnShowPermissionPrompt` is asked on every platform, also with
+`--ozone-platform=headless`. Return true and call `Continue`, now or later.
+
+- **A question that you took must be answered.** Until then the page waits, and
+  so do all later questions of that view.
+- Without a `CefPermissionHandler`, or if you return false, the answer is
+  `CEF_PERMISSION_RESULT_IGNORE` at once: nothing is granted and no refusal is
+  stored for the site. After you returned false four times for the same question,
+  Chromium stops asking on behalf of that site for a while.
+- `ACCEPT` and `DENY` are stored as the site's setting. `SetContentSetting` with
+  `CEF_CONTENT_SETTING_VALUE_DEFAULT` on the request context takes one back.
+- `CEF_PERMISSION_TYPE_MULTIPLE_DOWNLOADS` comes when a page starts a second
+  download without another click. After a refusal, or `IGNORE`, the view refuses
+  the downloads of that site until your app navigates it.
+
+#### Downloads that wait for your app
+
+Until you answer `OnBeforeDownload`, the download has no file. The browser holds
+at most about 2 MB of it in memory, and the network buffers of the system some
+more, so a small file arrives completely and a large one stops. `GetReceivedBytes`
+stays 0, `GetTotalBytes` is what the server announced.
+
+- The file is created at the place that you give to `Continue`.
+- You are asked once per download. It is not asked again when Chromium continues
+  it after a lost connection, but it is if its place failed, for example because
+  the disk is full.
+- `Pause` before your answer takes effect with the answer.
+- A connection that is lost while the question is open is reported after the
+  answer, when Chromium's own attempts to go on have failed as well. Servers may
+  give up on a large file if the answer takes long.
+- Large downloads with open questions hold up others from the same site. Over
+  HTTP/2, a site has one connection, and it stops when about 15 MB on it wait:
+  with three large downloads also its pages stop loading. Over HTTP/1.1 the
+  seventh one is not offered before another is answered, and pages go on. So ask
+  soon, or answer at once with a place of your own and move the file later.
 
 ## Building a multi-tenant / multi-account browser
 

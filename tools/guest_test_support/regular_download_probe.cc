@@ -28,6 +28,7 @@
 #include "include/cef_dialog_handler.h"
 #include "include/cef_download_handler.h"
 #include "include/cef_parser.h"
+#include "include/cef_permission_handler.h"
 #include "include/cef_request_handler.h"
 #include "include/cef_resource_request_handler.h"
 #include "include/cef_response_filter.h"
@@ -212,6 +213,13 @@ std::map<std::string, Context> contexts;
 std::map<std::string, CefRefPtr<View>> views;
 bool quitting = false;
 
+// A question about a download that the app answers later, also after its view is gone.
+struct Unanswered {
+  CefRefPtr<CefBeforeDownloadCallback> callback;
+  std::string path;
+};
+std::map<int, Unanswered> unanswered;
+
 void QuitWhenClosed();
 
 class View final : public CefClient,
@@ -221,6 +229,7 @@ class View final : public CefClient,
                    public CefDownloadHandler,
                    public CefLifeSpanHandler,
                    public CefLoadHandler,
+                   public CefPermissionHandler,
                    public CefRenderHandler {
  public:
   View(std::string name, std::string folder, CefRefPtr<Requests> requests = nullptr)
@@ -232,6 +241,9 @@ class View final : public CefClient,
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
   CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
   CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
+  CefRefPtr<CefPermissionHandler> GetPermissionHandler() override {
+    return questions == "none" ? nullptr : this;
+  }
   CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return requests; }
 
@@ -343,10 +355,27 @@ class View final : public CefClient,
     auto fields = Event("before-download", name_);
     fields->SetInt("id", static_cast<int>(item->GetId()));
     fields->SetString("suggested", suggested);
+    fields->SetInt("total", static_cast<int>(item->GetTotalBytes()));
     Emit(fields);
     if (answer == "refuse") return false;
+    if (answer == "later") {
+      unanswered[static_cast<int>(item->GetId())] = {callback, folder_ + "/" + suggested.ToString()};
+    }
     if (answer == "save") callback->Continue(folder_ + "/" + suggested.ToString(), false);
     return true;  // Any other answer drops the callback, which cancels.
+  }
+
+  // "decline" leaves the question to the engine.
+  bool OnShowPermissionPrompt(CefRefPtr<CefBrowser>, uint64_t, const CefString&,
+                              uint32_t permissions,
+                              CefRefPtr<CefPermissionPromptCallback> callback) override {
+    auto fields = Event("question", name_);
+    fields->SetInt("permissions", static_cast<int>(permissions));
+    Emit(fields);
+    if (questions == "decline") return false;
+    callback->Continue(questions == "accept" ? CEF_PERMISSION_RESULT_ACCEPT
+                                             : CEF_PERMISSION_RESULT_DENY);
+    return true;
   }
   void OnDownloadUpdated(CefRefPtr<CefBrowser>, CefRefPtr<CefDownloadItem> item,
                          CefRefPtr<CefDownloadItemCallback> callback) override {
@@ -380,6 +409,7 @@ class View final : public CefClient,
   const CefRefPtr<Requests> requests;
   bool allowed = true;
   std::string answer = "save";
+  std::string questions = "none";
   std::string upload;
   std::map<int, CefRefPtr<CefDownloadItemCallback>> controls;
 
@@ -424,6 +454,7 @@ OwnLoop* own_loop = nullptr;
 
 void QuitWhenClosed() {
   if (!quitting || !views.empty()) return;
+  unanswered.clear();
   contexts.clear();
   if (own_loop) own_loop->Quit();
   else CefQuitMessageLoop();
@@ -685,6 +716,12 @@ void Perform(const std::string& line) {
     CefPostTask(TID_IO, new Task([name] {
       CefPostTask(TID_UI, new Task([name] { EmitResult("settled", name, true); }));
     }));
+  } else if (verb == "answer") {
+    auto question = unanswered.extract(command->GetInt("id"));
+    if (question && command->GetBool("save")) {
+      question.mapped().callback->Continue(question.mapped().path, false);
+    }
+    EmitResult("answered", name, !question.empty());
   } else if (verb == "quit") {
     quitting = true;
     std::vector<CefRefPtr<CefBrowser>> open;
@@ -717,6 +754,9 @@ void Perform(const std::string& line) {
     // The answer to the second call follows whatever the first one did.
     view->browser()->GetMainFrame()->ViewSource();
     view->browser()->GetMainFrame()->GetSource(new Source(name));
+  } else if (verb == "hide") {
+    view->browser()->GetHost()->WasHidden(true);
+    EmitResult("hidden", name, true);
   } else if (verb == "point") {
     view->Point();
   } else if (verb == "app-download") {
@@ -729,6 +769,7 @@ void Perform(const std::string& line) {
   } else if (verb == "policy") {
     view->allowed = command->GetBool("allowed");
     view->answer = text("answer");
+    if (command->HasKey("questions")) view->questions = text("questions");
     EmitResult("policy", name, true);
   } else if (verb == "upload") {
     view->upload = text("path");

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <utility>
 
 #include "base/functional/bind.h"
 #include "base/run_loop.h"
@@ -92,6 +93,8 @@ struct SitePrefStore::Request {
   bool files_pending = false;
   // The key of the site is gone, so the deletion cannot fail any more.
   bool retired = false;
+  // Deleted sites that nobody has admitted again yet.
+  std::vector<std::string> gone;
   // How the native owners ended, or for kEndDeleteAll the deletion before it.
   FileStatus retired_status = FileStatus::kOk;
   base::OnceCallback<void(FileStatus, PreferredVersion, RecordDeletion,
@@ -582,8 +585,16 @@ void SitePrefStore::FinishRetirement(std::unique_ptr<Request> request,
   if (teardown_status != FileStatus::kOk) request->retired_status = teardown_status;
   ++pending_backend_calls_;
   io_.AsyncCall(&IO::Finish).WithArgs(ticket).Then(base::BindOnce(
-      &SitePrefStore::Complete, base::WrapRefCounted(this), std::move(request), true));
+      &SitePrefStore::Finished, base::WrapRefCounted(this), std::move(request)));
 }
+
+/// Note down whose next record can be opened. Until now the old one stood in its way.
+void SitePrefStore::Finished(std::unique_ptr<Request> request, State state) {
+  if (state.status == FileStatus::kOk && request->retired_status == FileStatus::kOk)
+    request->gone.push_back(Domain(request->site));
+  Complete(std::move(request), true, std::move(state));
+}
+void SitePrefStore::SetAdmitDeletedSites(Admit admit) { admit_ = std::move(admit); }
 
 /// Complete only the original admission, keeping whole-set retirement serialized and fail-closed.
 void SitePrefStore::Complete(std::unique_ptr<Request> request, bool from_backend, State state) {
@@ -611,6 +622,13 @@ void SitePrefStore::Complete(std::unique_ptr<Request> request, bool from_backend
     io_.AsyncCall(&IO::Execute).WithArgs(Request::kDeleteAll, Snapshot(), GURL(),
         std::vector<GURL>(), apps::PreferredApps(), int64_t{0}).Then(base::BindOnce(
             &SitePrefStore::Complete, base::WrapRefCounted(this), std::move(request), true));
+    return;
+  }
+  if (admit_ && !request->gone.empty()) {
+    auto gone = std::exchange(request->gone, {});
+    ++pending_backend_calls_;
+    admit_.Run(std::move(gone), base::BindOnce(&SitePrefStore::Complete, base::WrapRefCounted(this),
+                                               std::move(request), true, std::move(state)));
     return;
   }
   // Native retirement publications may call observers that pump a nested loop.

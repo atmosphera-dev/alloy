@@ -827,6 +827,52 @@ TEST_F(SitePrefStoreAsyncTest, AsyncNativeBarrierWaitsAfterDurableKeyRetirement)
   ColdRead(c_, b_, true); EXPECT_FALSE(store_->IsConsideredFirstParty(a_, b_));
 }
 
+// Whoever refused a deleted site admits it when its next record can be opened, and the
+// deletion is answered after that.
+TEST_F(SitePrefStoreAsyncTest, ADeletedSiteIsAdmittedBetweenTheEndOfItsRecordAndTheAnswer) {
+  for (const bool all : {false, true}) {
+    SCOPED_TRACE(all);
+    if (!store_->IsInitializationComplete()) Initialize();
+    ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {b_}));
+    ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(c_, {b_}));
+    std::vector<std::string> order;
+    base::OnceClosure admitted;
+    store_->SetAdmitDeletedSites(base::BindLambdaForTesting(
+        [&](std::vector<std::string> domains, base::OnceClosure done) {
+          std::ranges::sort(domains);
+          for (const auto& domain : domains) order.push_back("admit " + domain);
+          RecordInfo fresh;
+          EXPECT_EQ(FileStatus::kNotFound, files_->ResolveRecord(a_, url::Origin::Create(a_), false, &fresh));
+          if (!all) EXPECT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), true, &fresh));
+          admitted = std::move(done);
+        }));
+    const auto answer = base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) {
+      EXPECT_EQ(FileStatus::kOk, status); order.push_back("answer");
+    });
+    if (all) store_->DeleteAllSitesWithTeardownAsync({}, answer);
+    else store_->DeleteSiteWithTeardownAsync(a_, {}, answer);
+    tasks_.RunUntilIdle();
+    std::vector<std::string> expected{"admit alpha.test"};
+    if (all) expected.push_back("admit gamma.test");
+    EXPECT_EQ(expected, order);
+    ASSERT_TRUE(admitted);
+    std::move(admitted).Run(); tasks_.RunUntilIdle();
+    expected.push_back("answer");
+    EXPECT_EQ(expected, order);
+  }
+}
+
+TEST_F(SitePrefStoreAsyncTest, ASiteWhoseDeletionDoesNotEndIsNotAdmitted) {
+  Initialize(); ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {b_}));
+  store_->SetAdmitDeletedSites(base::BindLambdaForTesting(
+      [&](std::vector<std::string>, base::OnceClosure done) { ADD_FAILURE(); std::move(done).Run(); }));
+  std::optional<FileStatus> answer;
+  store_->DeleteSiteWithTeardownAsync(a_, base::BindLambdaForTesting(
+      [&](SitePrefStore::Completion next) { std::move(next).Run(FileStatus::kCancelled); }),
+      base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) { answer = status; }));
+  tasks_.RunUntilIdle(); EXPECT_EQ(FileStatus::kCancelled, answer);
+}
+
 // The key of a deleted site ends on the file sequence, and this one hears of it later.
 TEST_F(SitePrefStoreAsyncTest, AnEndedKeyRefusesOnlyItsOwnSite) {
   OpenOnOwnSequence();

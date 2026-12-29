@@ -123,6 +123,12 @@ class SitePrefStore final : public NativePrefSource {
   void DeleteAllSitesWithTeardownAsync(
       base::RepeatingCallback<void(GURL, Completion)> teardown,
       base::OnceCallback<void(FileStatus, RecordDeletion)> completion);
+  // Whoever refuses a site until it is deleted admits it again in |admit|. That runs once new
+  // records of the deleted sites can be opened, and the deletion is answered after |admit| has
+  // run its closure. A deletion of all sites names them together: their records can be opened
+  // when the fence is lifted, right after the answer.
+  using Admit = base::RepeatingCallback<void(std::vector<std::string> domains, base::OnceClosure)>;
+  void SetAdmitDeletedSites(Admit admit);
   // Native contexts return publication separately from completed revocation.
   // The shared owner releases all publications after every context has drained.
   void DeferNativeRetirementNotification(base::OnceClosure publication);
@@ -155,6 +161,7 @@ class SitePrefStore final : public NativePrefSource {
   void Retired(std::unique_ptr<Request> request, State state);
   void FinishRetirement(std::unique_ptr<Request> request, base::UnguessableToken ticket,
                         FileStatus teardown_status);
+  void Finished(std::unique_ptr<Request> request, State state);
   void NativeFence(base::UnguessableToken admission, uint64_t mutation,
                    base::OnceClosure reply, State state);
   FileStatus Wait(base::OnceCallback<void(Completion)> operation);
@@ -186,6 +193,7 @@ class SitePrefStore final : public NativePrefSource {
   const RecordCapability profile_;
   const RecordPrefStore::ErrorCallback on_error_;
   const base::RepeatingCallback<bool()> admitted_;
+  Admit admit_;
   const scoped_refptr<base::SequencedTaskRunner> io_runner_;
   base::SequenceBound<IO> io_;
   std::map<std::string, RecordCapability> capabilities_;

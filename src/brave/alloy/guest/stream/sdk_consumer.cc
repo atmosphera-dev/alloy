@@ -349,6 +349,8 @@ class Consumer final : public AlloyGuestSessionHandler,
           ",\"source_frame\":" + std::to_string(first[0]) +
           ",\"left_frame\":" + std::to_string(left[0]) +
           ",\"right_frame\":" + std::to_string(right[0]) +
+          ",\"color\":[" + std::to_string(middle[2]) + "," + std::to_string(middle[1]) + "," +
+          std::to_string(middle[0]) + "]"
           ",\"split_pattern\":" + std::string(split ? "true" : "false") +
           ",\"pattern\":" + std::string(pattern ? "true" : "false"));
     std::unique_lock lock(mutex_);

@@ -113,17 +113,25 @@ class SitePrefStore final : public PersistentPrefStore {
                      std::vector<SettingsReplacement>* replacements);
   // Hands |write| what of |values| differs from the disk, and says what of them is left
   // for this session. Damage that this finds costs its site only: the others are written
-  // without it.
+  // without it. |write| runs again for what that changes for them, also after it has
+  // succeeded, so that nothing is left to correct once this returns OK.
   FileStatus Publish(const PrefValueMap& values, std::string_view excluding, PrefValueMap* retained,
       base::FunctionRef<FileStatus(base::span<const SettingsReplacement>)> write);
   // Notes down what is on the disk now. A damaged site still has what it had.
   void Persisted(Shards shards);
+  // Puts what the damaged sites have stored under |key| in the place of what |values| has
+  // for them, and says whether that is something else.
+  bool KeepStored(std::string_view key, PrefValueMap* values) const;
   void SaveSoon();
   FileStatus FlushImpl();
   FileStatus RetireSelectedRecord(const RecordInfo& record, base::UnguessableToken* ticket,
                                  std::optional<int64_t> unchanged_visit);
+  // kIntegrity if a damaged site has a part in it that is not stored. The parts of the
+  // others are saved and installed all the same.
   FileStatus PublishValue(std::string_view key, base::Value value, PreferredVersion* published);
   FileStatus ReplaceFirstPartyEmbeds(const std::string& outer, base::ListValue embedded);
+  // An OK is about the list of |outer|, which a site that was closed meanwhile has not saved.
+  FileStatus AnswerFor(const std::string& outer, FileStatus status) const;
   static bool ConsideredFirstParty(const PrefValueMap& values, const GURL& outer, const GURL& embedded);
   PreferredVersion Version(std::string_view key) const;
   void AdvanceRevision(std::string_view key);

@@ -51,6 +51,9 @@ class Storage final : public Native::Storage, private PrefStore::Observer,
           if (status == FileStatus::kOk) {
             snapshot.entries = std::move(entries);
             self->BindSnapshot(published, &snapshot);
+          } else if (status == FileStatus::kIntegrity && self->store_->last_status() == FileStatus::kOk) {
+            // Damage of one site, which has kept what it had. The model reads that and goes on.
+            status = FileStatus::kBusy;
           }
           std::move(reply).Run(Result(status), std::move(snapshot));
         }, shared_from_this(), std::move(retained), std::move(reply)));

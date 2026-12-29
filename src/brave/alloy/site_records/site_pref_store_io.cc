@@ -80,6 +80,21 @@ bool Merge(base::DictValue* into, const base::DictValue& from) {
   return true;
 }
 
+// Whether two parts of a typed setting say the same. No part is like an empty one.
+bool SameSetting(std::string_view key, const base::Value* a, const base::Value* b) {
+  const auto empty = [](const base::Value* value) {
+    return !value || (value->is_dict() && value->GetDict().empty()) ||
+        (value->is_list() && value->GetList().empty());
+  };
+  if (empty(a) || empty(b)) return empty(a) && empty(b);
+  if (key != SitePrefStore::kPreferredApps) return *a == *b;
+  // Every save names and numbers all entries anew.
+  apps::PreferredApps first, second;
+  return a->is_list() && b->is_list() &&
+      DecodePreferredAppRecords(a->GetList(), &first) == FileStatus::kOk &&
+      DecodePreferredAppRecords(b->GetList(), &second) == FileStatus::kOk && apps::IsEqual(first, second);
+}
+
 void WipeBuffers(std::map<std::string, std::string>* buffers) {
   for (auto& [domain, bytes] : *buffers) Cleanse(base::as_writable_byte_span(bytes));
 }
@@ -449,11 +464,11 @@ FileStatus SitePrefStore::Publish(const PrefValueMap& values, std::string_view e
     Persisted(std::move(shards));
     retained->Swap(&left);
     // A site can be closed by the publication itself, which goes on without it. Then the
-    // others were saved as if its list was, and are saved once more.
+    // others were saved as if its list was, and are saved once more. Every round but the
+    // last loses a site.
     timer_.Stop();
     dirty_ = more_closed;
-    if (dirty_) SaveSoon();
-    return FileStatus::kOk;
+    if (!dirty_) return FileStatus::kOk;
   }
 }
 
@@ -464,6 +479,34 @@ void SitePrefStore::Persisted(Shards shards) {
     if (auto stored = persisted_.extract(owner)) shards.insert(std::move(stored));
   }
   persisted_ = std::move(shards);
+}
+
+bool SitePrefStore::KeepStored(std::string_view key, PrefValueMap* values) const {
+  const base::Value* value = nullptr;
+  Shards parts;
+  base::Value whole;
+  if (values->GetValue(key, &value) &&
+      Split(*values, key, *value, {}, &parts, &whole, registry_,
+            [](const std::string&, std::string_view, const std::string&, const GURL&, const GURL&) {
+              return true;
+            }) != FileStatus::kOk) return false;
+  bool changed = false;
+  for (const auto& [owner, cap] : capabilities_) {
+    if (!ClosedForDamage(owner)) continue;
+    const auto wanted = parts.find(owner);
+    const auto stored = persisted_.find(owner);
+    const auto* has = stored == persisted_.end() ? nullptr : stored->second.Find(key);
+    if (SameSetting(key, wanted == parts.end() ? nullptr : wanted->second.Find(key), has)) continue;
+    changed = true;
+    if (wanted != parts.end()) parts.erase(wanted);
+    if (has) parts[owner].Set(key, has->Clone());
+  }
+  if (!changed) return false;
+  base::DictValue merged;
+  for (const auto& [owner, part] : parts) CHECK(Merge(&merged, part));
+  if (auto* kept = merged.Find(key)) values->SetValue(key, std::move(*kept));
+  else values->RemoveValue(key);
+  return true;
 }
 
 FileStatus SitePrefStore::LoadShard(const std::string& owner, const RecordCapability& cap,
@@ -556,14 +599,10 @@ void SitePrefStore::ReadPrefsAsync(ReadErrorDelegate* error_delegate) {
 FileStatus SitePrefStore::FlushImpl() {
   timer_.Stop();
   if (!initialized_ || !Admitted()) return FileStatus::kDenied;
-  // Every round but the last loses a site.
-  while (dirty_) {
-    PrefValueMap retained;
-    const auto status = Publish(values_, {}, &retained,
-        [&](base::span<const SettingsReplacement> changed) { return files_->ReplaceSettings(changed); });
-    if (status != FileStatus::kOk) return Fail(status);
-  }
-  return FileStatus::kOk;
+  if (!dirty_) return FileStatus::kOk;
+  PrefValueMap retained;
+  return Fail(Publish(values_, {}, &retained,
+      [&](base::span<const SettingsReplacement> changed) { return files_->ReplaceSettings(changed); }));
 }
 FileStatus SitePrefStore::Flush() {
   scoped_refptr<SitePrefStore> keep_alive(this);
@@ -626,7 +665,8 @@ FileStatus SitePrefStore::SetConsideredFirstParty(const GURL& outer, const GURL&
   std::vector<std::string> previous;
   const auto status = GetFirstPartyEmbeds(outer, &previous);
   if (status != FileStatus::kOk) return status;
-  if ((std::ranges::find(previous, embedded_domain) != previous.end()) == allowed) return Flush();
+  if ((std::ranges::find(previous, embedded_domain) != previous.end()) == allowed)
+    return AnswerFor(outer_domain, Flush());
   base::ListValue list;
   for (const auto& domain : previous) if (domain != embedded_domain) list.Append(domain);
   if (allowed) list.Append(embedded_domain);
@@ -663,11 +703,15 @@ FileStatus SitePrefStore::ReplaceFirstPartyEmbeds(const std::string& outer, base
   const auto* previous_value = value.Find(outer);
   if (previous_value && !previous_value->is_list()) return Fail(FileStatus::kIntegrity);
   const auto* previous = previous_value ? &previous_value->GetList() : nullptr;
-  if (previous ? *previous == embedded : embedded.empty()) return Flush();
+  if (previous ? *previous == embedded : embedded.empty()) return AnswerFor(outer, Flush());
   if (embedded.empty()) value.Remove(outer);
   else value.Set(outer, std::move(embedded));
   PreferredVersion published;
-  return PublishValue(kEmbedList, base::Value(std::move(value)), &published);
+  return AnswerFor(outer, PublishValue(kEmbedList, base::Value(std::move(value)), &published));
+}
+
+FileStatus SitePrefStore::AnswerFor(const std::string& outer, FileStatus status) const {
+  return status == FileStatus::kOk && ClosedForDamage(outer) ? FileStatus::kIntegrity : status;
 }
 
 FileStatus SitePrefStore::GetPreferredApps(apps::PreferredApps* entries) {
@@ -743,9 +787,11 @@ FileStatus SitePrefStore::PublishValue(std::string_view key, base::Value value,
   const auto status = Publish(candidate, {}, &retained,
       [&](base::span<const SettingsReplacement> changed) { return files_->ReplaceSettings(changed); });
   if (status != FileStatus::kOk) return Fail(status);
+  const bool refused = KeepStored(key, &retained);
   // The same installation owner captures the published identity before
   // notifications, even if a callback replaces or deletes it synchronously.
   const auto version = Install(&retained, true, false, key);
+  if (refused) return FileStatus::kIntegrity;
   if (!PreferredAdmission(version) || version != Version(key)) return FileStatus::kBusy;
   *published = version;
   return FileStatus::kOk;
@@ -794,18 +840,26 @@ FileStatus SitePrefStore::RetireSelectedRecord(const RecordInfo& record,
   const auto principal = RecordPrincipalForHost(owner);
   if (principal.is_empty() || Domain(principal) != owner) return FileStatus::kInvalid;
   PrefValueMap retained;
+  base::UnguessableToken retired;
   const auto status = Publish(values_, owner, &retained,
       [&](base::span<const SettingsReplacement> changed) {
-        return files_->RetireRecordWithSettings(record.id, changed, ticket, unchanged_visit);
+        return retired.is_empty()
+            ? files_->RetireRecordWithSettings(record.id, changed, &retired, unchanged_visit)
+            : files_->ReplaceSettings(changed);
       });
-  if (status == FileStatus::kOk) {
-    capabilities_.erase(owner);
-    persisted_.erase(owner);
-    RetireAdmission();
-    Install(&retained, true, true);
+  if (retired.is_empty()) {
+    if (unchanged_visit && (status == FileStatus::kBusy || status == FileStatus::kNotFound)) return status;
+    return Fail(status);
   }
-  if (unchanged_visit && (status == FileStatus::kBusy || status == FileStatus::kNotFound)) return status;
-  return status == FileStatus::kOk ? status : Fail(status);
+  *ticket = retired;
+  capabilities_.erase(owner);
+  persisted_.erase(owner);
+  RetireAdmission();
+  Install(&retained, true, true);
+  // The key is gone, whatever has become of the settings of the others since. An error
+  // there closes this store, and the deletion goes on.
+  Fail(status);
+  return FileStatus::kOk;
 }
 
 bool SitePrefStore::IsRegisteredExceptionPref(std::string_view key,

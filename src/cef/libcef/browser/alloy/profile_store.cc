@@ -326,6 +326,11 @@ class SettingsOwner final : public CefBaseRefCounted {
         fail_closed_(std::move(fail_closed)) {
     prefs_ = base::MakeRefCounted<sr::SitePrefStore>(files_,
         base::BindRepeating(&SettingsOwner::OnError, weak_factory_.GetWeakPtr()), runner_, admitted_);
+    prefs_->SetAdmitDeletedSites(base::BindRepeating(
+        [](base::WeakPtr<SettingsOwner> owner, std::vector<std::string> domains, base::OnceClosure done) {
+          if (owner) owner->Readmit(domains, std::move(done));
+          else std::move(done).Run();
+        }, weak_factory_.GetWeakPtr()));
     stores_ = base::MakeRefCounted<sr::RecordStores>(files_, base::BindPostTask(
         CEF_TASK_RUNNER<CEF_UIT>(),
         base::BindRepeating(&SettingsOwner::OnError, weak_factory_.GetWeakPtr())));
@@ -368,19 +373,9 @@ class SettingsOwner final : public CefBaseRefCounted {
       CEF_POST_TASK(CEF_UIT, base::BindOnce(&SettingsOwner::EndDocuments, weak_factory_.GetWeakPtr(),
                                            domain, found->second));
   }
-  // The native part of deleting any site. A damaged one is a site like any other after it.
+  // The native part of deleting any site.
   base::RepeatingCallback<void(GURL, sr::SitePrefStore::Completion)> SiteTeardown() {
-    return base::BindRepeating([](base::WeakPtr<SettingsOwner> owner, scoped_refptr<sr::SitePrefStore> prefs,
-                                  scoped_refptr<sr::RecordStores> stores, GURL site,
-                                  sr::SitePrefStore::Completion done) {
-      const auto domain = sr::RecordDomainForPrincipal(site, url::Origin::Create(site));
-      RetireNativeSite(std::move(prefs), std::move(stores), std::move(site), base::BindOnce(
-          [](base::WeakPtr<SettingsOwner> owner, std::string domain,
-             sr::SitePrefStore::Completion done, sr::FileStatus status) {
-            if (owner && status == sr::FileStatus::kOk) owner->Readmit(domain, base::BindOnce(std::move(done), status));
-            else std::move(done).Run(status);
-          }, std::move(owner), domain, std::move(done)));
-    }, weak_factory_.GetWeakPtr(), prefs_, stores_);
+    return base::BindRepeating(&RetireNativeSite, prefs_, stores_);
   }
   // A store that does not close in time loses what it had not saved. The lock
   // goes on and reports that, because keeping the keys would be worse.
@@ -519,11 +514,18 @@ class SettingsOwner final : public CefBaseRefCounted {
       else ended.Run();
     }
   }
-  // Its record is gone. `done` runs when a request to it is admitted everywhere.
-  void Readmit(const std::string& domain, base::OnceClosure done) {
-    if (!refused_.erase(domain)) { std::move(done).Run(); return; }
-    cookies_->Readmit(domain);
-    RefreshRefusedSites(std::move(done));
+  // Deleted sites, whether they were damaged or not. A new record of each can be opened, so
+  // nothing that it stores from now on is lost. `done` runs when a request to them is admitted
+  // everywhere.
+  void Readmit(const std::vector<std::string>& domains, base::OnceClosure done) {
+    bool refused = false;
+    for (const auto& domain : domains) {
+      if (!refused_.erase(domain)) continue;
+      cookies_->Readmit(domain);
+      refused = true;
+    }
+    if (refused) RefreshRefusedSites(std::move(done));
+    else std::move(done).Run();
   }
   /// Route genuine settings faults through profile teardown, not ordinary write refusals.
   void OnError(sr::FileStatus status) {

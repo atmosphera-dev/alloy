@@ -3,6 +3,7 @@
 #include "brave/alloy/site_records/site_pref_store.h"
 #include "brave/alloy/site_records/site_pref_store_io.h"
 
+#include <atomic>
 #include <map>
 #include <set>
 
@@ -411,6 +412,45 @@ class SitePrefStoreDamageTest : public SitePrefStoreTest {
     ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(path_, SettingsKey(), &files_));
     Open();
   }
+  // Damage in a file of a site that only a publication finds. The file has a change that only
+  // the publication brings to it. For that it reads what the file holds, and nobody else does.
+  struct HiddenDamage {
+    std::shared_ptr<RecordFile> file;
+    std::set<base::FilePath> content;
+  };
+  void Hide(const GURL& site, HiddenDamage* hidden) {
+    ASSERT_EQ(FileStatus::kOk, files_->OpenFile(files_->Capability(Record(site).id, StorePurpose::kCookies),
+        StorePurpose::kCookies, "other", RecordOpen::kOpenOrCreate, &hidden->file));
+    ASSERT_EQ(FileStatus::kOk, hidden->file->Write(0, base::as_byte_span(std::string_view("saved"))));
+    ASSERT_EQ(FileStatus::kOk, hidden->file->Sync());
+    files_->SetReadFaultForTesting([&](const base::FilePath& path) { hidden->content.insert(path); return 0; });
+    std::vector<uint8_t> bytes(5);
+    size_t read = 0;
+    ASSERT_EQ(FileStatus::kOk, hidden->file->Read(0, bytes, &read));
+    files_->SetReadFaultForTesting({});
+    ASSERT_FALSE(hidden->content.empty());
+    ASSERT_EQ(FileStatus::kOk, hidden->file->AppendBuffered(base::as_byte_span(std::string_view(" and more"))));
+  }
+  void Break(const HiddenDamage& hidden) {
+    files_->SetReadFaultForTesting([content = hidden.content](const base::FilePath& path) {
+      return content.contains(path) ? EIO : 0;
+    });
+  }
+  // The part that writes, for changes that have to be in one save, as they are when an
+  // earlier one is still running. The one before it hands over each change at once.
+  scoped_refptr<internal::SitePrefStore> OpenWriter() {
+    CloseNative();
+    auto writer = base::MakeRefCounted<internal::SitePrefStore>(files_, base::BindRepeating([](FileStatus) {}));
+    EXPECT_EQ(PersistentPrefStore::PREF_READ_ERROR_NONE, writer->ReadPrefs());
+    return writer;
+  }
+  static base::Value List() {
+    return base::Value(base::DictValue().Set("alpha.test", base::ListValue().Append("beta.test")));
+  }
+  static base::Value Pair() {
+    return base::Value(base::DictValue().Set("https://beta.test:443,https://one.alpha.test:443",
+                                             base::DictValue().Set("setting", 1)));
+  }
   // Replaces the settings of a site by something that the file layer finds nothing
   // wrong with.
   void WriteRaw(const GURL& site, base::DictValue values) {
@@ -424,9 +464,7 @@ class SitePrefStoreDamageTest : public SitePrefStoreTest {
   // A rule for `b_` below `a_`, kept in the record of `b_`. That it is one to keep says
   // only the list in the record of `a_`.
   void AddPair() {
-    base::DictValue rules;
-    rules.Set("https://beta.test:443,https://one.alpha.test:443", base::DictValue().Set("setting", 1));
-    store_->SetValue(kPair, base::Value(std::move(rules)), 0);
+    store_->SetValue(kPair, Pair(), 0);
     ASSERT_EQ(FileStatus::kOk, store_->Flush());
     ASSERT_TRUE(Shard(b_).FindDict(kPair));
   }
@@ -525,44 +563,22 @@ TEST_F(SitePrefStoreDamageTest, ARuleIsNotKeptForAListThatWasNeverSaved) {
     ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {}));
     ASSERT_FALSE(store_->IsConsideredFirstParty(a_, b_));
     const auto directory = DirectoryOf(a_);
-    std::shared_ptr<RecordFile> other;
-    std::set<base::FilePath> content;
-    if (!in_list) {
-      // Another file of the site with a change that only the publication brings to it. For
-      // that it reads what the file holds, and nobody else does.
-      ASSERT_EQ(FileStatus::kOk, files_->OpenFile(files_->Capability(Record(a_).id, StorePurpose::kCookies),
-          StorePurpose::kCookies, "other", RecordOpen::kOpenOrCreate, &other));
-      ASSERT_EQ(FileStatus::kOk, other->Write(0, base::as_byte_span(std::string_view("saved"))));
-      ASSERT_EQ(FileStatus::kOk, other->Sync());
-      files_->SetReadFaultForTesting([&](const base::FilePath& path) { content.insert(path); return 0; });
-      std::vector<uint8_t> bytes(5);
-      size_t read = 0;
-      ASSERT_EQ(FileStatus::kOk, other->Read(0, bytes, &read));
-      files_->SetReadFaultForTesting({});
-      ASSERT_FALSE(content.empty());
-      ASSERT_EQ(FileStatus::kOk, other->AppendBuffered(base::as_byte_span(std::string_view(" and more"))));
-    }
+    HiddenDamage hidden;
+    if (!in_list) Hide(a_, &hidden);
     const auto whole = Content(directory);
-    base::DictValue list, rules;
-    list.Set("alpha.test", base::ListValue().Append("beta.test"));
-    rules.Set("https://beta.test:443,https://one.alpha.test:443", base::DictValue().Set("setting", 1));
-    // Both have to be in one save, as they are when an earlier one is still running. So this
-    // speaks to the part that writes: the one before it hands over each change at once.
-    CloseNative();
-    auto writer = base::MakeRefCounted<internal::SitePrefStore>(files_, base::BindRepeating([](FileStatus) {}));
-    ASSERT_EQ(PersistentPrefStore::PREF_READ_ERROR_NONE, writer->ReadPrefs());
-    writer->SetValue("alloy.considered_first_party", base::Value(std::move(list)), 0);
-    writer->SetValue(kPair, base::Value(std::move(rules)), 0);
+    auto writer = OpenWriter();
+    writer->SetValue(SitePrefStore::kEmbedList, List(), 0);
+    writer->SetValue(kPair, Pair(), 0);
     ASSERT_TRUE(writer->IsConsideredFirstParty(a_, b_));
     if (in_list) Damage(directory);
-    else files_->SetReadFaultForTesting([&](const base::FilePath& path) { return content.contains(path) ? EIO : 0; });
+    else Break(hidden);
     EXPECT_EQ(FileStatus::kOk, writer->Flush());
     files_->SetReadFaultForTesting({});
     writer = nullptr;
     EXPECT_TRUE(Record(a_).damaged);
     EXPECT_FALSE(Record(b_).damaged);
     EXPECT_FALSE(Shard(b_).FindDict(kPair));
-    other.reset();
+    hidden.file.reset();
     Lock();
     PutBack(whole);
     Unlock();
@@ -580,9 +596,7 @@ TEST_F(SitePrefStoreDamageTest, ARuleIsKeptForAListThatWasSavedBeforeTheDamage) 
   const auto whole = Content(directory);
   Damage(directory);
   files_->ReportDamage(Record(a_).id);
-  base::DictValue rules;
-  rules.Set("https://beta.test:443,https://one.alpha.test:443", base::DictValue().Set("setting", 1));
-  store_->SetValue(kPair, base::Value(std::move(rules)), 0);
+  store_->SetValue(kPair, Pair(), 0);
   EXPECT_EQ(FileStatus::kOk, store_->Flush());
   EXPECT_TRUE(Shard(b_).FindDict(kPair));
   Lock();
@@ -591,6 +605,172 @@ TEST_F(SitePrefStoreDamageTest, ARuleIsKeptForAListThatWasSavedBeforeTheDamage) 
   EXPECT_FALSE(Record(b_).damaged);
   EXPECT_TRUE(Shard(b_).FindDict(kPair));
   EXPECT_TRUE(store_->IsConsideredFirstParty(a_, b_));
+}
+
+// A typed call is about what is on the disk when it answers, so what it leaves to put right
+// after a site was closed cannot wait for the next save.
+TEST_F(SitePrefStoreDamageTest, TheCorrectionEndsBeforeATypedCallAnswers) {
+  for (const bool deletion : {false, true}) {
+    SCOPED_TRACE(deletion);
+    Populate();
+    Zoom("gamma.test", 1.5);
+    ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {}));
+    HiddenDamage hidden;
+    Hide(a_, &hidden);
+    auto writer = OpenWriter();
+    writer->SetValue(kPair, Pair(), 0);
+    base::UnguessableToken ticket;
+    if (deletion) {
+      writer->SetValue(SitePrefStore::kEmbedList, List(), 0);
+      Break(hidden);
+      EXPECT_EQ(FileStatus::kOk, writer->RetireSite(c_, &ticket));
+      EXPECT_FALSE(ticket.is_empty());
+    } else {
+      Break(hidden);
+      EXPECT_EQ(FileStatus::kIntegrity, writer->SetFirstPartyEmbeds(a_, {b_}));
+    }
+    // Before anything else has a turn.
+    files_->SetReadFaultForTesting({});
+    EXPECT_TRUE(Record(a_).damaged);
+    EXPECT_FALSE(Shard(b_).FindDict(kPair));
+    EXPECT_EQ(FileStatus::kOk, writer->last_status());
+    if (deletion) {
+      RecordDeletion result;
+      EXPECT_EQ(FileStatus::kOk, files_->FinishRecordDeletion(ticket, &result));
+      RecordInfo record;
+      EXPECT_EQ(FileStatus::kNotFound, files_->ResolveRecord(c_, url::Origin::Create(c_), false, &record));
+    }
+    writer = nullptr;
+    hidden.file.reset();
+    ASSERT_EQ(FileStatus::kOk, files_->Lock());
+    files_.reset();
+    Unlock();
+    EXPECT_FALSE(Record(a_).damaged);
+    EXPECT_FALSE(Record(b_).damaged);
+  }
+}
+
+// The part that writes has both to tell: the ticket of the deletion, and its own end.
+TEST_F(SitePrefStoreDamageTest, ADeletionGoesOnWhenItsCorrectionFails) {
+  Populate();
+  Zoom("gamma.test", 1.5);
+  ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {}));
+  HiddenDamage hidden;
+  Hide(a_, &hidden);
+  auto writer = OpenWriter();
+  writer->SetValue(SitePrefStore::kEmbedList, List(), 0);
+  writer->SetValue(kPair, Pair(), 0);
+  int roots = 0;
+  files_->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
+    return fence == PublishFence::kRootWritten && ++roots == 2 ? FileStatus::kIo : FileStatus::kOk;
+  });
+  Break(hidden);
+  base::UnguessableToken ticket;
+  EXPECT_EQ(FileStatus::kOk, writer->RetireSite(c_, &ticket));
+  EXPECT_FALSE(ticket.is_empty());
+  EXPECT_EQ(FileStatus::kCommitUncertain, writer->last_status());
+  hidden.file.reset();
+}
+
+// The key is gone by then. The profile closes for the error, and says so itself.
+TEST_F(SitePrefStoreDamageTest, AnErrorOfTheCorrectionIsNoFailedDeletion) {
+  Populate();
+  Zoom("gamma.test", 1.5);
+  ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {}));
+  store_->SetValue(kPair, Pair(), 0);
+  ASSERT_EQ(FileStatus::kOk, store_->Flush());
+  ASSERT_FALSE(Shard(b_).FindDict(kPair));
+  HiddenDamage hidden;
+  Hide(a_, &hidden);
+  // Without a report, so that the deletion is the first to save it.
+  base::Value* list = nullptr;
+  ASSERT_TRUE(store_->GetMutableValue(SitePrefStore::kEmbedList, &list));
+  *list = List();
+  std::atomic<int> roots = 0;
+  files_->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
+    return fence == PublishFence::kRootWritten && ++roots == 2 ? FileStatus::kIo : FileStatus::kOk;
+  });
+  Break(hidden);
+  RecordDeletion deletion;
+  EXPECT_EQ(FileStatus::kOk, store_->DeleteSite(c_, {}, &deletion));
+  EXPECT_EQ(2, roots);
+  EXPECT_EQ(std::vector<FileStatus>{FileStatus::kCommitUncertain}, errors_);
+  EXPECT_EQ(FileStatus::kCommitUncertain, store_->last_status());
+  hidden.file.reset();
+  CloseNative();
+  files_->SetFaultForTesting({});
+  EXPECT_NE(FileStatus::kOk, files_->Lock());
+  files_.reset();
+  Unlock();
+  RecordInfo record;
+  EXPECT_EQ(FileStatus::kNotFound, files_->ResolveRecord(c_, url::Origin::Create(c_), false, &record));
+}
+
+// OK means that the list is on the disk. It cannot get there when the save finds the site
+// damaged, in its settings or in another change of it.
+TEST_F(SitePrefStoreDamageTest, ASetterAnswersForASiteThatIsClosedMeanwhile) {
+  using Setter = base::RepeatingCallback<FileStatus()>;
+  const Setter setters[] = {
+      base::BindLambdaForTesting([&] { return store_->SetFirstPartyEmbeds(a_, {b_}); }),
+      base::BindLambdaForTesting([&] { return store_->SetFirstPartyEmbeds(a_, {}); }),
+      base::BindLambdaForTesting([&] { return store_->SetConsideredFirstParty(a_, GURL("https://delta.test/"), true); }),
+      base::BindLambdaForTesting([&] { return store_->SetConsideredFirstParty(a_, b_, false); })};
+  for (size_t i = 0; i < std::size(setters); ++i) for (const bool in_list : {true, false}) {
+    SCOPED_TRACE(testing::Message() << i << in_list);
+    Populate();
+    const auto directory = DirectoryOf(a_);
+    HiddenDamage hidden;
+    if (!in_list) Hide(a_, &hidden);
+    const auto whole = Content(directory);
+    const base::Value* list = nullptr;
+    ASSERT_TRUE(store_->GetValue(SitePrefStore::kEmbedList, &list));
+    const auto before = list->Clone();
+    if (in_list) Damage(directory);
+    else Break(hidden);
+    EXPECT_EQ(FileStatus::kIntegrity, setters[i].Run());
+    files_->SetReadFaultForTesting({});
+    EXPECT_TRUE(Record(a_).damaged);
+    EXPECT_EQ(FileStatus::kOk, store_->last_status());
+    ASSERT_TRUE(store_->GetValue(SitePrefStore::kEmbedList, &list));
+    EXPECT_EQ(before, *list);
+    // The others go on.
+    EXPECT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(b_, {c_}));
+    hidden.file.reset();
+    Lock();
+    PutBack(whole);
+    Unlock();
+    EXPECT_TRUE(store_->IsConsideredFirstParty(a_, b_));
+    EXPECT_TRUE(store_->IsConsideredFirstParty(a_, c_));
+    EXPECT_TRUE(store_->IsConsideredFirstParty(b_, c_));
+    EXPECT_TRUE(errors_.empty());
+  }
+}
+
+// The same for a list that is as it was, so that only something else is saved.
+TEST_F(SitePrefStoreDamageTest, AnUnchangedListIsNoAnswerForAClosedSite) {
+  for (const bool one : {true, false}) {
+    SCOPED_TRACE(one);
+    Populate();
+    const auto directory = DirectoryOf(a_);
+    const auto whole = Content(directory);
+    auto writer = OpenWriter();
+    const base::Value* zooms = nullptr;
+    ASSERT_TRUE(writer->GetValue(kZoom, &zooms));
+    auto changed = zooms->Clone();
+    changed.GetDict().FindDict("x")->FindDict("one.alpha.test")->Set("zoom_level", 4.5);
+    writer->SetValue(kZoom, std::move(changed), 0);
+    Damage(directory);
+    EXPECT_EQ(FileStatus::kIntegrity, one ? writer->SetConsideredFirstParty(a_, b_, true)
+                                          : writer->SetFirstPartyEmbeds(a_, {b_, c_}));
+    EXPECT_TRUE(Record(a_).damaged);
+    EXPECT_EQ(FileStatus::kOk, writer->last_status());
+    writer = nullptr;
+    ASSERT_EQ(FileStatus::kOk, files_->Lock());
+    files_.reset();
+    PutBack(whole);
+    Unlock();
+    EXPECT_FALSE(Record(a_).damaged);
+  }
 }
 
 TEST_F(SitePrefStoreDamageTest, NonsenseInOneShardIsTheDamageOfItsSite) {

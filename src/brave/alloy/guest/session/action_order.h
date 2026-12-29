@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+#include "base/functional/callback_helpers.h"
+
 namespace alloy::guest {
 // A message pipe to the page that keeps its own order, and only its own.
 struct ActionRoute {
@@ -32,6 +34,10 @@ inline bool PageMustHandleInput(const ActionRoute& next, size_t widgets, bool qu
   return next.way != ActionRoute::Way::kInput || widgets > 1 || queued;
 }
 
+// A question to the page that has no answer yet. It belongs to whoever asked:
+// when this goes, so does everything that waits for the answer.
+using Question = base::ScopedClosureRunner;
+
 // One per view: the page gets the view's actions in the order they were given.
 // An action that takes the same route as the one before leaves at once. One
 // that takes another route waits until the page has handled the earlier one.
@@ -39,9 +45,10 @@ inline bool PageMustHandleInput(const ActionRoute& next, size_t widgets, bool qu
 class ActionOrder : public std::enable_shared_from_this<ActionOrder> {
  public:
   // Runs |settled| once nothing sent on |route| can come after an action on
-  // |next|, or the route is gone. It may do so at once.
-  using Settle = std::function<void(const ActionRoute& route, const ActionRoute& next,
-                                    std::function<void()> settled)>;
+  // |next|, or the route is gone. It may do so at once. |settled| must go
+  // together with the question.
+  using Settle = std::function<Question(const ActionRoute& route, const ActionRoute& next,
+                                        std::function<void()> settled)>;
   // Asked when it is the action's turn, because an earlier action can change it.
   using Route = std::function<ActionRoute()>;
 
@@ -55,7 +62,7 @@ class ActionOrder : public std::enable_shared_from_this<ActionOrder> {
   // The waiting actions are void. The page is still the same, so what it was sent
   // before still counts. The question under way was asked for a void action: its
   // answer says nothing about another one.
-  void DropWaiting() { waiting_.clear(); settling_ = 0; }
+  void DropWaiting();
   // The page is gone, and with it every route to it.
   void Reset();
 
@@ -74,6 +81,7 @@ class ActionOrder : public std::enable_shared_from_this<ActionOrder> {
   std::map<ActionRoute, uint64_t> unsettled_;
   uint64_t uses_ = 0;
   uint64_t settling_ = 0;  // Zero, or the attempt that is under way.
+  Question question_;  // What that attempt asked.
   uint64_t attempts_ = 0;
   bool running_ = false;
 };
@@ -89,17 +97,18 @@ class UnansweredActions {
   // its pipe closes. It is safe to run late or twice.
   std::function<void()> Sent(const std::string& target);
   // Runs |answered| when no action for |target| is open, possibly at once.
-  void WhenAnswered(const std::string& target, std::function<void()> answered);
+  [[nodiscard]] Question WhenAnswered(const std::string& target, std::function<void()> answered);
   // Every pipe is gone: nothing will be answered any more.
   void Reset();
 
  private:
   struct Target {
     uint64_t open = 0;
-    std::vector<std::function<void()>> waiting;
+    std::map<uint64_t, std::function<void()>> waiting;
   };
   using Targets = std::map<std::string, Target>;
   std::shared_ptr<Targets> targets_ = std::make_shared<Targets>();
+  uint64_t questions_ = 0;
 };
 }  // namespace alloy::guest
 #endif  // BRAVE_ALLOY_GUEST_SESSION_ACTION_ORDER_H_

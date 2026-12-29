@@ -26,8 +26,8 @@ class Connector final : public content::WebContentsObserver {
   void SetOwner(Owner owner);
   void GeometryChanged();
   // Runs |handled| when the page has performed every action sent to |tree|.
-  void WhenPerformed(const std::string& tree, std::function<void()> handled) {
-    unanswered_.WhenAnswered(tree, std::move(handled));
+  [[nodiscard]] Question WhenPerformed(const std::string& tree, std::function<void()> handled) {
+    return unanswered_.WhenAnswered(tree, std::move(handled));
   }
   void Retire();
   void Call(Owner owner, const std::string& operation, const std::string& payload,

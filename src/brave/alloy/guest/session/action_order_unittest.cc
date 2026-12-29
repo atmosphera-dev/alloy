@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #include "brave/alloy/guest/session/action_order.h"
 
+#include <memory>
+#include <tuple>
 #include <utility>
 
 #include "brave/alloy/guest/session/view_referee.h"
@@ -26,6 +28,7 @@ class GuestActionOrder : public testing::Test {
   std::shared_ptr<ActionOrder> order_ = std::make_shared<ActionOrder>(
       [this](const ActionRoute& route, const ActionRoute& next, std::function<void()> settled) {
         asked_.emplace_back(route, std::move(settled)); next_.push_back(next);
+        return Question();
       });
 };
 using Names = std::vector<std::string>;
@@ -70,6 +73,7 @@ TEST_F(GuestActionOrder, AClosedPipeAnswersAtOnce) {
   std::vector<ActionRoute> asked;
   order_ = std::make_shared<ActionOrder>([&](const ActionRoute& route, const ActionRoute&, std::function<void()> settled) {
     asked.push_back(route); settled();
+    return Question();
   });
   Send(kInput, "text"); Send(kButton, "press"); Send(kEdit, "copy");
   EXPECT_EQ((Names{"text", "press", "copy"}), Sent());
@@ -199,24 +203,87 @@ TEST(GuestUnansweredActions, WaitsForEveryAnswerOfItsTarget) {
   UnansweredActions actions;
   int answered = 0;
   const auto count = [&] { ++answered; };
-  actions.WhenAnswered("tree", count);
+  std::ignore = actions.WhenAnswered("tree", count);
   EXPECT_EQ(1, answered);
   const auto first = actions.Sent("tree"), second = actions.Sent("tree"), other = actions.Sent("other");
-  actions.WhenAnswered("tree", count);
+  const auto of_tree = actions.WhenAnswered("tree", count);
   first(); first();
   EXPECT_EQ(1, answered);
   second();
   EXPECT_EQ(2, answered);
-  actions.WhenAnswered("other", count);
+  const auto of_other = actions.WhenAnswered("other", count);
   EXPECT_EQ(2, answered);
   actions.Reset();
   EXPECT_EQ(3, answered);
   const auto next = actions.Sent("other");
   other();  // An answer from before the reset.
-  actions.WhenAnswered("other", count);
+  const auto of_next = actions.WhenAnswered("other", count);
   EXPECT_EQ(3, answered);
   next();
   EXPECT_EQ(4, answered);
+}
+TEST(GuestUnansweredActions, ADroppedQuestionTakesItsCallbackAlong) {
+  UnansweredActions actions;
+  const auto held = std::make_shared<int>(0);
+  const auto answer = actions.Sent("tree");
+  auto dropped = actions.WhenAnswered("tree", [held] { ++*held; });
+  const auto kept = actions.WhenAnswered("tree", [held] { *held += 10; });
+  EXPECT_EQ(3, held.use_count());
+  dropped = {};
+  EXPECT_EQ(2, held.use_count());
+  answer();
+  EXPECT_EQ(10, *held);
+  EXPECT_EQ(1, held.use_count());
+}
+// A page that hangs, and an app that changes the geometry again and again.
+TEST(GuestUnansweredActions, RoundsOfAskingAndDroppingLeaveNothingBehind) {
+  UnansweredActions elements;
+  const auto held = std::make_shared<int>(0);
+  const auto order = std::make_shared<ActionOrder>(
+      [&](const ActionRoute& route, const ActionRoute&, std::function<void()> settled) {
+        return elements.WhenAnswered(route.target, [held, settled = std::move(settled)] { settled(); });
+      });
+  std::vector<std::string> sent;
+  const auto send = [&](const std::string& name) {
+    order->Dispatch([] { return kInput; }, [&sent, name] { sent.push_back(name); });
+  };
+  order->Sent(kButton);
+  const auto answer = elements.Sent(kButton.target);
+  for (int round = 0; round < 100; ++round) {
+    send("void");
+    EXPECT_EQ(2, held.use_count());
+    order->DropWaiting();
+    EXPECT_EQ(1, held.use_count()) << round;
+  }
+  send("text");
+  EXPECT_TRUE(sent.empty());
+  answer();  // It comes late, but the question that is open now gets it.
+  EXPECT_EQ((Names{"text"}), sent);
+  EXPECT_EQ(1, held.use_count());
+  answer();
+  EXPECT_EQ((Names{"text"}), sent);
+}
+TEST(GuestUnansweredActions, AnAnswerAfterTheDropDoesNoHarm) {
+  UnansweredActions elements;
+  const auto order = std::make_shared<ActionOrder>(
+      [&](const ActionRoute& route, const ActionRoute&, std::function<void()> settled) {
+        return elements.WhenAnswered(route.target, std::move(settled));
+      });
+  std::vector<std::string> sent;
+  const auto send = [&](const std::string& name) {
+    order->Dispatch([] { return kInput; }, [&sent, name] { sent.push_back(name); });
+  };
+  for (bool reset : {false, true}) {
+    sent.clear();
+    order->Sent(kButton);
+    const auto answer = elements.Sent(kButton.target);
+    send("void");
+    if (reset) { order->Reset(); elements.Reset(); } else { order->DropWaiting(); }
+    answer();
+    EXPECT_TRUE(sent.empty());
+    send("text");
+    EXPECT_EQ((Names{"text"}), sent);
+  }
 }
 }  // namespace
 }  // namespace alloy::guest

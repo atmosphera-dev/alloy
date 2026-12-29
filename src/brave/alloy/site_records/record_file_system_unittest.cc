@@ -994,8 +994,11 @@ TEST_F(RecordFileSystemTest, ReplayedDataCannotBeReadOrSilentlyRazed) {
   EXPECT_EQ(FileStatus::kIntegrity, file->SetLength(0));
   EXPECT_EQ(FileStatus::kIntegrity,
             file->Write(0, base::as_byte_span(std::string_view("overwrite"))));
-  EXPECT_TRUE(fs_->KeysClearedForTesting());
+  // Of this site only. The profile stays open.
   EXPECT_TRUE(file->KeysClearedForTesting());
+  EXPECT_TRUE(fs_->unlocked());
+  Resolve("http://ru.wikipedia.org/", false, &record_);
+  EXPECT_TRUE(record_.damaged);
 }
 
 TEST_F(RecordFileSystemTest, TruncateExtendZeroTailSurvivesCatalogueReopen) {

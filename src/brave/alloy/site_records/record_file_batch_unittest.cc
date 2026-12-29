@@ -202,7 +202,9 @@ TEST_F(RecordFileBatchTest, CommitDoesNotReadOtherFilesOfTheRecord) {
   std::shared_ptr<RecordFile> refused;
   EXPECT_EQ(FileStatus::kIntegrity,
             fs_->OpenFile(cap_, kPurpose, "other", RecordOpen::kOpen, &refused));
-  EXPECT_FALSE(fs_->unlocked());
+  // This record is closed. The profile is not.
+  EXPECT_FALSE(cap_.active());
+  EXPECT_TRUE(fs_->unlocked());
 }
 
 TEST_F(RecordFileBatchTest, FencesKeepTheirOrder) {
@@ -778,7 +780,7 @@ TEST_F(RecordFileBatchTest, DamagedFileMapIsReportedByTheStoreThatOpensIt) {
         result = opened->Read(0, output, &read);
       }
       EXPECT_EQ(FileStatus::kIntegrity, result);
-      EXPECT_FALSE(damaged->unlocked());
+      EXPECT_TRUE(damaged->unlocked());
       open_refused += result == FileStatus::kIntegrity;
     }
     damaged.reset();

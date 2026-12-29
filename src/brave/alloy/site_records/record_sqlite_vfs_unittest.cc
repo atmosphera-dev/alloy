@@ -254,7 +254,9 @@ TEST_F(RecordSqliteVfsTest, TamperingSurfacesIntegrityAndCannotRaze) {
   const int result = OpenRaw("tampered.sqlite", &db);
   EXPECT_EQ(SQLITE_IOERR, result & 0xff);
   EXPECT_EQ(FileStatus::kIntegrity, vfs_->last_status());
-  EXPECT_FALSE(files_->unlocked());
+  // This record is closed. The profile is not.
+  EXPECT_FALSE(cap_.active());
+  EXPECT_TRUE(files_->unlocked());
   EXPECT_EQ(FileStatus::kIntegrity, files_->Remove(cap_, kPurpose, "tampered.sqlite"));
   if (db) sqlite3_close(db);
 }

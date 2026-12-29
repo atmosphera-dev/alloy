@@ -316,6 +316,10 @@ class SettingsOwner final : public CefBaseRefCounted {
         base::BindRepeating(&SettingsOwner::OnError, weak_factory_.GetWeakPtr()))](sr::FileStatus status) {
       post.Run(status);
     });
+    files_->SetDamageObserver([post = base::BindPostTask(CEF_TASK_RUNNER<CEF_UIT>(),
+        base::BindRepeating(&SettingsOwner::OnError, weak_factory_.GetWeakPtr()))](const std::string&) {
+      post.Run(sr::FileStatus::kIntegrity);
+    });
   }
   ~SettingsOwner() override {
     CEF_REQUIRE_UIT(); prefs_->Invalidate();

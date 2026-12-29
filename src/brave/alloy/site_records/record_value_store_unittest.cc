@@ -251,7 +251,9 @@ TEST_F(RecordValueStoreTest, CiphertextTamperCannotReachPhysicalBackendOrEmptyFa
   const auto status = CreateRecordValueStore(files_, cap_, kPurpose, database_, &store_);
   if (status == FileStatus::kOk) EXPECT_FALSE(store_->Get().status().ok());
   else EXPECT_EQ(FileStatus::kIntegrity, status);
-  EXPECT_FALSE(files_->unlocked());
+  // This record is closed. The profile is not.
+  EXPECT_FALSE(cap_.active());
+  EXPECT_TRUE(files_->unlocked());
   std::string saved;
   ASSERT_TRUE(base::ReadFileToString(canary, &saved));
   EXPECT_EQ("must remain untouched", saved);

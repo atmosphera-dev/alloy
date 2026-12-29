@@ -25,6 +25,10 @@ struct RecordInfo {
   int64_t created_us = 0;
   int64_t last_visit_us = 0;
   std::vector<uint8_t> metadata;
+  // Damage in the files of one site closes its record until the next unlock, and no
+  // other. It stays listed. Its files and its catalogue entry are left as they are,
+  // so a file that is put back heals it. Only a deletion removes it.
+  bool damaged = false;
 };
 
 struct RecordFileInfo {
@@ -95,13 +99,21 @@ class RecordFileSystem : public std::enable_shared_from_this<RecordFileSystem> {
   // Goes up with every step of what is written to the disk. Never waits.
   uint64_t written_steps() const;
   // The damage or I/O error that closed the files, also after a later Lock(). kOk
-  // while they are open and after a lock without an error.
+  // while they are open and after a lock without an error. A call for one site can
+  // answer kIntegrity while this is kOk: then that site's record is closed.
   FileStatus failure() const;
   // Runs once with that error, at once if it has happened already. Whoever finds
   // damage may have nobody to tell: a background cleanup, or an open store that only
   // sees refusals afterwards. It is called under the commit barrier: it must only
   // signal, never call back.
   void SetFailureObserver(std::function<void(FileStatus)> observer);
+  // Runs once for each site whose record is closed for damage, at once for those that
+  // are already. The same rules as for the failure observer.
+  using DamageObserver = std::function<void(const std::string& domain)>;
+  void SetDamageObserver(DamageObserver observer);
+  // For damage that only a store can see, because the files could be read and hold
+  // something else than they should. An unknown |record| is one that was deleted.
+  void ReportDamage(base::UnguessableToken record);
   // A publication error preserves its status, closes admission and wipes keys;
   // only reopening the authenticated authoritative root can resume operation.
   // Clearing a transient fault cannot publish a previously refused mutation.

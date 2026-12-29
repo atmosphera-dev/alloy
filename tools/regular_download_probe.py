@@ -226,7 +226,8 @@ class App:
             stdout=subprocess.PIPE, stderr=self.errors, text=True, bufsize=1)
         self.events = []
         self.arrivals = queue.Queue()
-        threading.Thread(target=self.read, daemon=True).start()
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
         try:
             self.wait('ready', 'app')
         except BaseException:
@@ -309,6 +310,8 @@ class App:
         if self.process.poll() is None:
             self.process.kill()
         self.process.wait()
+        self.reader.join()  # It ends with the last process that can write.
+        self.process.stdout.close()
         self.errors.close()
 
 
@@ -1261,13 +1264,16 @@ def orderly_quits(case, _app):
             for _ in range(4):
                 extra = dict(options.get('extra', {}), **({} if act else {'PROBE_QUIT_AT_ONCE': '1'}))
                 app = case.start(bus=bus, data=options.get('data'), extra=extra)
-                if act:
-                    act(case, app)
                 try:
-                    app.quit() if act else app.ends()
-                    ended.setdefault(what, []).append(0)
-                except (Stopped, AssertionError) as error:
-                    ended.setdefault(what, []).append(str(error))
+                    if act:
+                        act(case, app)
+                    try:
+                        app.quit() if act else app.ends()
+                        ended.setdefault(what, []).append(0)
+                    except (Stopped, AssertionError) as error:
+                        ended.setdefault(what, []).append(str(error))
+                finally:
+                    app.close()
     assert not any(any(ends) for ends in ended.values()), ended
     return {what: len(ends) for what, ends in ended.items()}
 

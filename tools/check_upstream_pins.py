@@ -215,28 +215,39 @@ def read_brave_record(url, tag, revision):
     return parse_brave_package(package, tag, revision)
 
 
-def is_stable_brave_release(tag):
+def brave_release_state(tag):
+    """'final', 'not final yet' or None: Brave marks a nightly as a normal release at
+    times, so only its own word for users, a name that begins with "Release", counts."""
     url = f'https://api.github.com/repos/brave/brave-browser/releases/tags/{tag}'
     try:
         release = json.loads(fetch_text(url))
     except HTTPError as error:
         if error.code == 404:
-            return False
+            return None
         raise
-    return (release['tag_name'] == tag and not release['draft'] and not release['prerelease']
-            and bool(release['published_at']))
+    if (release['tag_name'] != tag or release['draft'] or not release['published_at']
+            or not (release['name'] or '').startswith('Release')):
+        return None
+    return 'not final yet' if release['prerelease'] else 'final'
 
 
 def published_brave_records(records, chromium_tags):
-    """Core's numbered tags also include builds that Brave never promoted to stable."""
+    """The newest final release for each Chromium tag, and newer ones that are not final yet.
+
+    Core's numbered tags also include builds that Brave never promoted to a release."""
     remaining = set(chromium_tags)
-    stable = []
+    final, not_final = [], {}
     for record in sorted(records, key=lambda row: brave_version(row['tag']), reverse=True):
         tag = record['chromium_tag']
-        if tag in remaining and is_stable_brave_release(record['tag']):
+        if tag not in remaining:
+            continue
+        state = brave_release_state(record['tag'])
+        if state == 'final':
             remaining.remove(tag)
-            stable.append(record)
-    return stable
+            final.append(record)
+        elif state:
+            not_final.setdefault(tag, record)
+    return final, list(not_final.values())
 
 
 def discover_brave(pins, chromium_tags):
@@ -245,7 +256,7 @@ def discover_brave(pins, chromium_tags):
     current_version = brave_version(current_tag)
     pinned = read_brave_record(url, current_tag, pins['brave-core']['revision'])
     if not chromium_tags:
-        return pinned, []
+        return pinned, [], []
     refs = remote_refs(url, ['--tags'], 'refs/tags/v*')
     releases = [(ref.removeprefix('refs/tags/'), refs.get(ref + '^{}', revision))
                 for ref, revision in refs.items() if full_match(rf'refs/tags/v{TOOL_VERSION}', ref)]
@@ -256,7 +267,7 @@ def discover_brave(pins, chromium_tags):
 
     with ThreadPoolExecutor(max_workers=12) as pool:
         upcoming_records = list(pool.map(read_release, upcoming))
-    return pinned, published_brave_records(upcoming_records, chromium_tags)
+    return pinned, *published_brave_records(upcoming_records, chromium_tags)
 
 
 def resolve_chromium_revision(tag):
@@ -282,6 +293,8 @@ def print_report(report, as_json):
               f"Brave {candidate['brave']['tag']}  CEF {candidate['cef']['branch']}")
     for cef in report['unmatched_cef_heads']:
         print(f"Unmatched CEF {cef['branch']}: Chromium {cef['chromium_tag']}")
+    for brave in report['brave_not_final_yet']:
+        print(f"Brave {brave['tag']} for Chromium {brave['chromium_tag']}: not final yet")
     if not report['candidates']:
         print('No newer exact match.')
     if not report['current_tooling_matches']:
@@ -310,7 +323,7 @@ def main(argv=None):
         cef = discover_cef(pins, args.branches)
         chromium_tags = {row['chromium_tag'] for row in cef
                          if parse_chromium_tag(row['chromium_tag']) > current_version}
-        pinned_brave, brave = discover_brave(pins, chromium_tags)
+        pinned_brave, brave, not_final = discover_brave(pins, chromium_tags)
         if pinned_brave['chromium_tag'] != current:
             raise ValueError('Pinned Brave does not select the pinned Chromium tag')
         current_tooling = pins['tooling']
@@ -323,6 +336,7 @@ def main(argv=None):
         if selected is None and (args.target or args.write):
             raise ValueError(f'No newer exact match for {args.target or "a candidate pins document"}')
         report = dict(current_chromium=current, candidates=candidates, unmatched_cef_heads=unmatched,
+                      brave_not_final_yet=not_final,
                       current_tooling_matches=expected_current == current_tooling,
                       tooling_changes={})
         if selected:

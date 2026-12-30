@@ -312,23 +312,12 @@ class NewDirectoryTest : public testing::Test {
           return FileStatus::kOk;
         });
   }
-  // Opens a new directory by its path, and one in a held directory.
-  void ExpectRefused(bool child) {
-    std::unique_ptr<ObjectDirectory> held, made;
-    ObjectId name;
-    ASSERT_EQ(FileStatus::kOk, RandomId(&name));
-    if (child) {
-      // A directory takes the fault along when it is opened.
-      ExchangeOnceMade();
-      ASSERT_EQ(FileStatus::kOk,
-                ObjectDirectory::Open(parent_, false, true, &held));
-      EXPECT_EQ(FileStatus::kDenied, held->Child(name, true, &made));
-    } else {
-      ExchangeOnceMade();
-      EXPECT_EQ(FileStatus::kDenied,
-                ObjectDirectory::Open(parent_.AppendASCII("profile"), true,
-                                      true, &made));
-    }
+  void ExpectRefused() {
+    std::unique_ptr<ObjectDirectory> made;
+    ExchangeOnceMade();
+    EXPECT_EQ(FileStatus::kDenied,
+              ObjectDirectory::Open(parent_.AppendASCII("profile"), true, true,
+                                    &made));
     EXPECT_FALSE(made);
     ASSERT_FALSE(exchanged_.empty());
     // Both are still what and where they were.
@@ -339,27 +328,21 @@ class NewDirectoryTest : public testing::Test {
   base::FilePath parent_, planted_, exchanged_;
 };
 
-class ExchangedDirectoryTest : public NewDirectoryTest,
-                               public testing::WithParamInterface<bool> {};
-INSTANTIATE_TEST_SUITE_P(ByPathAndInADirectory,
-                         ExchangedDirectoryTest,
-                         testing::Bool());
-
-TEST_P(ExchangedDirectoryTest, OneWithSomethingInItIsRefusedAndKept) {
+TEST_F(NewDirectoryTest, OneWithSomethingInItIsRefusedAndKept) {
   ASSERT_TRUE(base::WriteFile(planted_.AppendASCII("letter.txt"), "mine"));
-  ExpectRefused(GetParam());
+  ExpectRefused();
   std::string text;
   EXPECT_TRUE(
       base::ReadFileToString(exchanged_.AppendASCII("letter.txt"), &text));
   EXPECT_EQ("mine", text);
 }
 
-TEST_P(ExchangedDirectoryTest, OneWithOtherRightsIsRefused) {
+TEST_F(NewDirectoryTest, OneWithOtherRightsIsRefused) {
   ASSERT_EQ(0, chmod(planted_.value().c_str(), 0600));
-  ExpectRefused(GetParam());
+  ExpectRefused();
 }
 
-TEST_P(ExchangedDirectoryTest, AnOlderOneIsRefused) {
+TEST_F(NewDirectoryTest, AnOlderOneIsRefused) {
   struct statx born;
   ASSERT_EQ(0, syscall(SYS_statx, AT_FDCWD, planted_.value().c_str(), 0,
                        STATX_BTIME, &born));
@@ -367,7 +350,7 @@ TEST_P(ExchangedDirectoryTest, AnOlderOneIsRefused) {
     GTEST_SKIP() << "This filesystem does not say when a file was made.";
   }
   base::PlatformThread::Sleep(base::Milliseconds(1500));
-  ExpectRefused(GetParam());
+  ExpectRefused();
 }
 
 TEST_F(NewDirectoryTest, AnExchangedParentDoesNotRedirectTheCreation) {

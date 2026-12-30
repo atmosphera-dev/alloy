@@ -121,6 +121,20 @@ class ProfileCreationTest : public testing::Test {
         });
     return names;
   }
+  // Every file with its content, and every directory.
+  static std::map<std::string, std::string> Tree(const base::FilePath& root) {
+    std::map<std::string, std::string> tree;
+    base::FileEnumerator(root, true,
+                         base::FileEnumerator::FILES |
+                             base::FileEnumerator::DIRECTORIES)
+        .ForEach([&](const base::FilePath& path) {
+          auto& text = tree[path.value()];
+          if (!base::DirectoryExists(path)) {
+            EXPECT_TRUE(base::ReadFileToString(path, &text));
+          }
+        });
+    return tree;
+  }
   base::ScopedTempDir temp_;
   base::FilePath path_;
 };
@@ -248,10 +262,130 @@ TEST_F(ProfileCreationTest, ADirectoryPutInThePlaceOfTheNewOneIsLeftAlone) {
   EXPECT_FALSE(files);
   EXPECT_FALSE(base::PathExists(path_));
   EXPECT_FALSE(base::PathExists(unfinished.AppendASCII("root")));
+  // The next creation does not take it for what an earlier one left either.
+  EXPECT_EQ(FileStatus::kIntegrity,
+            RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
   std::string text;
   EXPECT_TRUE(
       base::ReadFileToString(unfinished.AppendASCII("letter.txt"), &text));
   EXPECT_EQ("mine", text);
+}
+
+// Names like those of a profile, so that only the rest tells it is none.
+TEST_F(ProfileCreationTest, NothingGoesFromADirectoryThatIsNotFromACreation) {
+  const auto unfinished = ObjectDirectory::UnfinishedPlace(path_);
+  const auto name = [](char digit) { return std::string(64, digit); };
+  const auto make = [](const base::FilePath& path) {
+    ASSERT_TRUE(base::CreateDirectoryAndGetError(path, nullptr));
+    ASSERT_TRUE(base::SetPosixFilePermissions(path, 0700));
+  };
+  const auto refuse = [&](const char* what, auto fill) {
+    SCOPED_TRACE(what);
+    make(unfinished);
+    // What a creation leaves would go, and must stay beside the rest.
+    make(unfinished.AppendASCII(name('1')));
+    ASSERT_TRUE(base::WriteFile(
+        unfinished.AppendASCII(name('1')).AppendASCII(name('2')), "object"));
+    fill();
+    const auto before = Tree(unfinished);
+    std::shared_ptr<RecordFileSystem> files;
+    EXPECT_EQ(FileStatus::kIntegrity,
+              RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
+    EXPECT_EQ(before, Tree(unfinished));
+    EXPECT_FALSE(base::PathExists(path_));
+    ASSERT_TRUE(base::DeletePathRecursively(unfinished));
+  };
+  refuse("a file with the name of an envelope", [&] {
+    ASSERT_TRUE(base::WriteFile(unfinished.AppendASCII(name('a')), "mine"));
+  });
+  refuse("a file called root", [&] {
+    ASSERT_TRUE(base::WriteFile(unfinished.AppendASCII("root"), "mine"));
+  });
+  refuse("a large file with the name of an object", [&] {
+    ASSERT_TRUE(base::WriteFile(
+        unfinished.AppendASCII(name('1')).AppendASCII(name('3')),
+        std::string(5000, 'm')));
+  });
+  refuse("another name in a directory", [&] {
+    ASSERT_TRUE(base::WriteFile(
+        unfinished.AppendASCII(name('1')).AppendASCII("letter.txt"), "mine"));
+  });
+  refuse("a profile with a site", [&] {
+    make(unfinished.AppendASCII(name('4')));
+    make(unfinished.AppendASCII(name('5')));
+  });
+  // The same without a stranger is what a creation leaves, also after a loss of power.
+  make(unfinished);
+  make(unfinished.AppendASCII(name('1')));
+  ASSERT_TRUE(base::WriteFile(
+      unfinished.AppendASCII(name('1')).AppendASCII(name('2')), "torn"));
+  ASSERT_TRUE(base::WriteFile(unfinished.AppendASCII(name('a')),
+                              std::string(4200, '\0')));
+  ASSERT_TRUE(base::WriteFile(unfinished.AppendASCII(name('b')), ""));
+  ASSERT_TRUE(base::WriteFile(unfinished.AppendASCII(name('c')), "ALLO"));
+  std::shared_ptr<RecordFileSystem> files;
+  EXPECT_EQ(FileStatus::kOk,
+            RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
+  EXPECT_EQ(std::set<std::string>{"profile"}, Names());
+  EXPECT_EQ(FileStatus::kOk, files->Lock());
+}
+
+TEST_F(ProfileCreationTest, OnlyTheDirectoryThatWasMadeIsPublished) {
+  std::shared_ptr<RecordFileSystem> files;
+  const auto made = temp_.GetPath().AppendASCII("made");
+  const auto unfinished = ObjectDirectory::UnfinishedPlace(path_);
+  for (const bool other : {true, false}) {
+    SCOPED_TRACE(other);
+    ObjectDirectory::SetFaultOfNewDirectoriesForTesting(
+        [&](PublishFence fence, const base::FilePath&) {
+          if (fence == PublishFence::kProfileComplete) {
+            EXPECT_TRUE(base::Move(unfinished, made));
+            if (other) {
+              EXPECT_TRUE(base::CreateDirectoryAndGetError(unfinished, nullptr));
+              EXPECT_TRUE(base::SetPosixFilePermissions(unfinished, 0700));
+            }
+          }
+          return FileStatus::kOk;
+        });
+    EXPECT_EQ(FileStatus::kDenied,
+              RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
+    ObjectDirectory::SetFaultOfNewDirectoriesForTesting({});
+    EXPECT_FALSE(files);
+    EXPECT_FALSE(base::PathExists(path_));
+    EXPECT_EQ(other, base::DirectoryExists(unfinished));
+    EXPECT_TRUE(base::PathExists(made.AppendASCII("root")));
+    ASSERT_TRUE(base::DeletePathRecursively(made));
+    ASSERT_TRUE(base::DeletePathRecursively(unfinished));
+  }
+}
+
+TEST_F(ProfileCreationTest, AProfileIsPublishedInTheParentItWasMadeIn) {
+  std::shared_ptr<RecordFileSystem> files;
+  const auto parent = temp_.GetPath().AppendASCII("parent");
+  const auto moved = temp_.GetPath().AppendASCII("moved");
+  ASSERT_TRUE(base::CreateDirectoryAndGetError(parent, nullptr));
+  const auto place = parent.AppendASCII("profile");
+  const auto unfinished = ObjectDirectory::UnfinishedPlace(place);
+  ObjectDirectory::SetFaultOfNewDirectoriesForTesting(
+      [&](PublishFence fence, const base::FilePath&) {
+        if (fence == PublishFence::kDirectoryMade) {
+          EXPECT_TRUE(base::Move(parent, moved));
+          EXPECT_TRUE(base::CreateDirectoryAndGetError(parent, nullptr));
+          EXPECT_TRUE(base::CreateDirectoryAndGetError(unfinished, nullptr));
+        }
+        return FileStatus::kOk;
+      });
+  ASSERT_EQ(FileStatus::kOk,
+            RecordFileSystem::Create(place, TestProfileKey(), {}, &files));
+  ObjectDirectory::SetFaultOfNewDirectoriesForTesting({});
+  EXPECT_FALSE(base::PathExists(place));
+  EXPECT_TRUE(base::IsDirectoryEmpty(unfinished));
+  ASSERT_EQ(FileStatus::kOk, files->Lock());
+  files.reset();
+  ASSERT_EQ(FileStatus::kOk,
+            RecordFileSystem::Open(moved.AppendASCII("profile"),
+                                   TestProfileKey(), &files));
+  EXPECT_EQ(FileStatus::kOk, files->Lock());
 }
 
 TEST_F(ProfileCreationTest, ALongNameIsAPlaceLikeAnyOther) {

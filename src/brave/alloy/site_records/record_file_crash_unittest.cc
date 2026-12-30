@@ -4,6 +4,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <charconv>
 #include <set>
 #include <string>
@@ -14,6 +15,8 @@
 #include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
+#include "base/strings/string_split.h"
+#include "base/strings/string_util.h"
 #include "base/test/multiprocess_test.h"
 #include "base/time/time.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -30,6 +33,16 @@ constexpr size_t kPayloadSize = 9000;
 constexpr size_t kSmallStagingLimit = 4 * 4112;
 // Sites that change in one publication.
 constexpr int kManyRecords = 3;
+// That has so many points to crash at, each with real flushes, that one test for all
+// of them took most of the time a test may take.
+constexpr int kParts = 4;
+// More than any change has.
+constexpr int kNoCrash = 1 << 20;
+
+// Every part goes through the whole change, from its beginning to its end.
+bool IsPointOfPart(int point, int part, int parts) {
+  return point % parts == part;
+}
 
 GURL CrashSite(int index) {
   return GURL("https://crash" + (index ? std::to_string(index) : std::string()) + ".example/");
@@ -95,7 +108,9 @@ MULTIPROCESS_TEST_MAIN(AlloyRecordCrashChild) {
     fs->SetStagingLimitForTesting(kSmallStagingLimit);
   }
   int count = 0;
+  std::vector<std::string> passed;
   fs->SetFaultForTesting([&](PublishFence fence, const base::FilePath&) {
+    passed.push_back(std::to_string(static_cast<int>(fence)));
     if (++count == target) {
       if (!base::WriteFile(receipt, std::to_string(static_cast<int>(fence)))) {
         _exit(5);
@@ -120,6 +135,9 @@ MULTIPROCESS_TEST_MAIN(AlloyRecordCrashChild) {
     if (status == FileStatus::kOk) {
       status = file->Sync();
     }
+  }
+  if (target == kNoCrash && !base::WriteFile(receipt, base::JoinString(passed, " "))) {
+    _exit(5);
   }
   // The non-faulted final iteration crashes AFTER the operation acknowledged
   // success, proving its result survives without a later close/Lock flush.
@@ -185,121 +203,141 @@ class RecordFileCrashTest : public testing::Test {
     return std::string(bytes.begin(), bytes.begin() + read);
   }
 
-  void RunEveryFence(bool deleting, bool early, int sites = 1) {
-    std::set<PublishFence> covered;
-    bool reached_acknowledgement = false;
-    int crashes = 0;
-    for (int index = 1; index <= 128 * sites; ++index) {
-      SCOPED_TRACE(index);
-      base::ScopedTempDir temp;
-      ASSERT_TRUE(temp.CreateUniqueTempDir());
-      const auto path = temp.GetPath().AppendASCII("profile");
-      const auto receipt = temp.GetPath().AppendASCII("fault-receipt");
-      std::shared_ptr<RecordFileSystem> fs;
-      ASSERT_EQ(FileStatus::kOk,
-                RecordFileSystem::Create(path, CrashTestKey(), {}, &fs));
-      const GURL principal("https://crash.example/");
-      RecordInfo record;
-      ASSERT_EQ(FileStatus::kOk, fs->ResolveRecord(principal,
-          url::Origin::Create(principal), true, &record));
-      std::shared_ptr<RecordFile> file;
-      ASSERT_EQ(FileStatus::kOk, fs->OpenFile(fs->Capability(record.id, kPurpose),
-          kPurpose, "database", RecordOpen::kCreate, &file));
-      const auto directory = path.AppendASCII(ObjectName(record.directory));
-      const std::string old(kPayloadSize, 'O');
-      ASSERT_EQ(FileStatus::kOk, file->Write(0, base::as_byte_span(old)));
-      ASSERT_EQ(FileStatus::kOk, file->Close());
-      for (int i = 1; i < sites; ++i) {
-        RecordInfo other;
-        std::shared_ptr<RecordFile> written;
-        ASSERT_EQ(FileStatus::kOk, fs->ResolveRecord(CrashSite(i),
-            url::Origin::Create(CrashSite(i)), true, &other));
-        ASSERT_EQ(FileStatus::kOk, fs->OpenFile(fs->Capability(other.id, kPurpose),
-            kPurpose, "database", RecordOpen::kCreate, &written));
-        ASSERT_EQ(FileStatus::kOk, written->Write(0, base::as_byte_span(old)));
-        ASSERT_EQ(FileStatus::kOk, written->Close());
-      }
-      ASSERT_EQ(FileStatus::kOk, fs->Lock());
-      fs.reset();
+  // Makes a profile, changes it in another process that dies at `point`, and looks at
+  // what is there. `passed` gets the fence of the crash, or all of them for kNoCrash.
+  static void CrashAt(int point, bool deleting, bool early, int sites,
+                      bool* crashed, std::vector<PublishFence>* passed) {
+    SCOPED_TRACE(point);
+    base::ScopedTempDir temp;
+    ASSERT_TRUE(temp.CreateUniqueTempDir());
+    const auto path = temp.GetPath().AppendASCII("profile");
+    const auto receipt = temp.GetPath().AppendASCII("fault-receipt");
+    std::shared_ptr<RecordFileSystem> fs;
+    ASSERT_EQ(FileStatus::kOk,
+              RecordFileSystem::Create(path, CrashTestKey(), {}, &fs));
+    const GURL principal("https://crash.example/");
+    RecordInfo record;
+    ASSERT_EQ(FileStatus::kOk, fs->ResolveRecord(principal,
+        url::Origin::Create(principal), true, &record));
+    std::shared_ptr<RecordFile> file;
+    ASSERT_EQ(FileStatus::kOk, fs->OpenFile(fs->Capability(record.id, kPurpose),
+        kPurpose, "database", RecordOpen::kCreate, &file));
+    const auto directory = path.AppendASCII(ObjectName(record.directory));
+    const std::string old(kPayloadSize, 'O');
+    ASSERT_EQ(FileStatus::kOk, file->Write(0, base::as_byte_span(old)));
+    ASSERT_EQ(FileStatus::kOk, file->Close());
+    for (int i = 1; i < sites; ++i) {
+      RecordInfo other;
+      std::shared_ptr<RecordFile> written;
+      ASSERT_EQ(FileStatus::kOk, fs->ResolveRecord(CrashSite(i),
+          url::Origin::Create(CrashSite(i)), true, &other));
+      ASSERT_EQ(FileStatus::kOk, fs->OpenFile(fs->Capability(other.id, kPurpose),
+          kPurpose, "database", RecordOpen::kCreate, &written));
+      ASSERT_EQ(FileStatus::kOk, written->Write(0, base::as_byte_span(old)));
+      ASSERT_EQ(FileStatus::kOk, written->Close());
+    }
+    ASSERT_EQ(FileStatus::kOk, fs->Lock());
+    fs.reset();
 
-      auto command = base::GetMultiProcessTestChildBaseCommandLine();
-      command.AppendSwitchPath("record-profile", path);
-      command.AppendSwitchPath("record-fault-receipt", receipt);
-      command.AppendSwitchASCII("record-fault", std::to_string(index));
-      if (deleting) {
-        command.AppendSwitch("record-delete");
-      }
-      if (early) {
-        command.AppendSwitch("record-early-writes");
-      }
-      if (sites > 1) {
-        command.AppendSwitch("record-many");
-      }
-      auto child = base::SpawnMultiProcessTestChild("AlloyRecordCrashChild",
-                                                     command, {});
-      ASSERT_TRUE(child.IsValid());
-      int exit = -1;
-      const bool stopped = base::WaitForMultiprocessTestChildExit(
-          child, base::Seconds(30), &exit);
-      if (!stopped) {
-        base::TerminateMultiProcessTestChild(child, 99, true);
-      }
-      ASSERT_TRUE(stopped);
-      ASSERT_TRUE(exit == 0 || exit == kInjectedCrash) << exit;
-      if (exit == kInjectedCrash) {
-        std::string fence;
-        ASSERT_TRUE(base::ReadFileToString(receipt, &fence));
+    auto command = base::GetMultiProcessTestChildBaseCommandLine();
+    command.AppendSwitchPath("record-profile", path);
+    command.AppendSwitchPath("record-fault-receipt", receipt);
+    command.AppendSwitchASCII("record-fault", std::to_string(point));
+    if (deleting) {
+      command.AppendSwitch("record-delete");
+    }
+    if (early) {
+      command.AppendSwitch("record-early-writes");
+    }
+    if (sites > 1) {
+      command.AppendSwitch("record-many");
+    }
+    auto child = base::SpawnMultiProcessTestChild("AlloyRecordCrashChild",
+                                                   command, {});
+    ASSERT_TRUE(child.IsValid());
+    int exit = -1;
+    const bool stopped = base::WaitForMultiprocessTestChildExit(
+        child, base::Seconds(30), &exit);
+    if (!stopped) {
+      base::TerminateMultiProcessTestChild(child, 99, true);
+    }
+    ASSERT_TRUE(stopped);
+    ASSERT_TRUE(exit == 0 || exit == kInjectedCrash) << exit;
+    *crashed = exit == kInjectedCrash;
+    if (*crashed || point == kNoCrash) {
+      std::string fences;
+      ASSERT_TRUE(base::ReadFileToString(receipt, &fences));
+      for (const auto fence : base::SplitStringPiece(
+               fences, " ", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL)) {
         const auto number = ParseNumber(fence);
         ASSERT_GE(number, 0);
         ASSERT_LE(number, static_cast<int>(PublishFence::kRecordDirectorySynced));
-        covered.insert(static_cast<PublishFence>(number));
-        ++crashes;
-      }
-
-      ASSERT_EQ(FileStatus::kOk,
-                RecordFileSystem::Open(path, CrashTestKey(), &fs));
-      const auto found = fs->ResolveRecord(principal,
-          url::Origin::Create(principal), false, &record);
-      if (deleting && found == FileStatus::kNotFound) {
-        std::vector<RecordInfo> records;
-        ASSERT_EQ(FileStatus::kOk, fs->ListRecords(&records));
-        EXPECT_TRUE(records.empty());
-        EXPECT_FALSE(base::DirectoryExists(directory));
-      } else {
-        ASSERT_EQ(FileStatus::kOk, found);
-        ASSERT_EQ(FileStatus::kOk, fs->OpenFile(fs->Capability(record.id, kPurpose),
-            kPurpose, "database", RecordOpen::kOpen, &file));
-        // Whatever the crash left is gone with the first open: one namespace
-        // page, 3 data pages and 5 map pages.
-        EXPECT_EQ(9u, CountFiles(directory));
-        std::vector<uint8_t> bytes(kPayloadSize);
-        size_t read = 0;
-        ASSERT_EQ(FileStatus::kOk, file->Read(0, bytes, &read));
-        ASSERT_EQ(kPayloadSize, read);
-        const std::string actual(bytes.begin(), bytes.end());
-        if (deleting) {
-          EXPECT_EQ(old, actual);
-        } else {
-          EXPECT_TRUE(actual == old || actual == std::string(kPayloadSize, 'N'));
-          if (exit == 0) {
-            EXPECT_EQ(std::string(kPayloadSize, 'N'), actual);
-          }
-          // One publication: what the first site shows, all of them show.
-          for (int i = 1; i < sites; ++i) {
-            EXPECT_EQ(actual, ReadSite(*fs, i)) << i;
-          }
-        }
-      }
-      if (exit == 0) {
-        reached_acknowledgement = true;
-        if (deleting) {
-          EXPECT_EQ(FileStatus::kNotFound, found);
-        }
-        break;
+        passed->push_back(static_cast<PublishFence>(number));
       }
     }
-    EXPECT_TRUE(reached_acknowledgement);
+
+    ASSERT_EQ(FileStatus::kOk,
+              RecordFileSystem::Open(path, CrashTestKey(), &fs));
+    const auto found = fs->ResolveRecord(principal,
+        url::Origin::Create(principal), false, &record);
+    if (deleting && found == FileStatus::kNotFound) {
+      std::vector<RecordInfo> records;
+      ASSERT_EQ(FileStatus::kOk, fs->ListRecords(&records));
+      EXPECT_TRUE(records.empty());
+      EXPECT_FALSE(base::DirectoryExists(directory));
+    } else {
+      ASSERT_EQ(FileStatus::kOk, found);
+      ASSERT_EQ(FileStatus::kOk, fs->OpenFile(fs->Capability(record.id, kPurpose),
+          kPurpose, "database", RecordOpen::kOpen, &file));
+      // Whatever the crash left is gone with the first open: one namespace
+      // page, 3 data pages and 5 map pages.
+      EXPECT_EQ(9u, CountFiles(directory));
+      std::vector<uint8_t> bytes(kPayloadSize);
+      size_t read = 0;
+      ASSERT_EQ(FileStatus::kOk, file->Read(0, bytes, &read));
+      ASSERT_EQ(kPayloadSize, read);
+      const std::string actual(bytes.begin(), bytes.end());
+      if (deleting) {
+        EXPECT_EQ(old, actual);
+      } else {
+        EXPECT_TRUE(actual == old || actual == std::string(kPayloadSize, 'N'));
+        if (exit == 0) {
+          EXPECT_EQ(std::string(kPayloadSize, 'N'), actual);
+        }
+        // One publication: what the first site shows, all of them show.
+        for (int i = 1; i < sites; ++i) {
+          EXPECT_EQ(actual, ReadSite(*fs, i)) << i;
+        }
+      }
+    }
+    if (exit == 0 && deleting) {
+      EXPECT_EQ(FileStatus::kNotFound, found);
+    }
+  }
+
+  // Dies at each point of the change, or at those of one part, and once after it.
+  void RunEveryFence(bool deleting, bool early, int sites = 1, int part = 0,
+                     int parts = 1) {
+    std::vector<PublishFence> covered;
+    bool crashed = true;
+    int crashes = 0;
+    for (int point = 1; point <= 128 * sites && crashed; ++point) {
+      if (IsPointOfPart(point, part, parts)) {
+        ASSERT_NO_FATAL_FAILURE(CrashAt(point, deleting, early, sites, &crashed, &covered));
+        crashes += crashed;
+      }
+    }
+    EXPECT_FALSE(crashed);
     EXPECT_GT(crashes, 0);
+    if (parts == 1) {
+      ExpectEveryKind(covered, deleting, early);
+    }
+    RecordProperty("crashed_fence_occurrences", crashes);
+  }
+
+  static void ExpectEveryKind(const std::vector<PublishFence>& passed,
+                              bool deleting, bool early) {
+    const std::set<PublishFence> covered(passed.begin(), passed.end());
     for (auto fence : {PublishFence::kAllObjectsSynced,
                        PublishFence::kObjectsDirectorySynced,
                        PublishFence::kAllDirectoriesSynced,
@@ -319,7 +357,6 @@ class RecordFileCrashTest : public testing::Test {
       EXPECT_TRUE(covered.contains(PublishFence::kRecordDirectoryUnlinked));
       EXPECT_TRUE(covered.contains(PublishFence::kRecordDirectorySynced));
     }
-    RecordProperty("crashed_fence_occurrences", crashes);
     RecordProperty("covered_fence_types", static_cast<int>(covered.size()));
   }
 
@@ -375,8 +412,34 @@ TEST_F(RecordFileCrashTest, SyncAnsweredByAnotherPublicationSurvivesACrash) {
   }
 }
 
-TEST_F(RecordFileCrashTest, ActualProcessCrashWhileSeveralSitesArePublished) {
-  RunEveryFence(false, false, kManyRecords);
+class SeveralSitesCrashTest : public RecordFileCrashTest,
+                              public testing::WithParamInterface<int> {};
+INSTANTIATE_TEST_SUITE_P(Parts, SeveralSitesCrashTest, testing::Range(0, kParts));
+
+TEST_P(SeveralSitesCrashTest, ActualProcessCrashWhileTheyArePublished) {
+  RunEveryFence(false, false, kManyRecords, GetParam(), kParts);
+}
+
+TEST_F(RecordFileCrashTest, ThePartsOfSeveralSitesHaveEveryPointOnce) {
+  bool crashed = true;
+  std::vector<PublishFence> points;
+  ASSERT_NO_FATAL_FAILURE(CrashAt(kNoCrash, false, false, kManyRecords, &crashed, &points));
+  EXPECT_FALSE(crashed);
+  ExpectEveryKind(points, false, false);
+  std::vector<int> taken(kParts);
+  for (int point = 1; point <= static_cast<int>(points.size()); ++point) {
+    int parts = 0;
+    for (int part = 0; part < kParts; ++part) {
+      const bool takes = IsPointOfPart(point, part, kParts);
+      parts += takes;
+      taken[part] += takes;
+    }
+    EXPECT_EQ(1, parts) << point;
+  }
+  // And about as many each.
+  const auto [least, most] = std::ranges::minmax(taken);
+  EXPECT_GT(least, 0);
+  EXPECT_LE(most - least, 1);
 }
 
 TEST_F(RecordFileCrashTest, ActualProcessCrashAtEveryDeletionPublishFence) {

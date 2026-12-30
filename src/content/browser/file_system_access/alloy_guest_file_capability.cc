@@ -12,6 +12,7 @@
 #include "base/task/sequenced_task_runner.h"
 #include "base/unguessable_token.h"
 #include "base/uuid.h"
+#include "brave/alloy/guest/integration/file_access.h"
 #include "content/public/browser/storage_partition.h"
 #include "content/public/browser/browser_context.h"
 #include "storage/browser/file_system/external_mount_points.h"
@@ -277,23 +278,15 @@ void AlloyGuestFileCapability::Call(std::string operation, base::DictValue detai
     std::vector<std::string> bytes, Reply reply, base::RepeatingCallback<bool()> extra) {
   auto* bridge = AlloyGuestIntegration::Get(original());
   if (!Admitted() || !bridge || (extra && !extra.Run())) { std::move(reply).Run(std::nullopt); return; }
+  const auto access = alloy::guest::integration::RequiredFileAccess(operation,
+      details.FindBool("write").value_or(false), details.FindBool("create").value_or(false));
+  if (!access || (access->write && !metadata_.writable) || (access->read && !metadata_.readable)) {
+    std::move(reply).Run(std::nullopt); return;
+  }
   AlloyGuestIntegration::Operation kind = AlloyGuestIntegration::Operation::kFileRead;
   if (operation == "truncate") kind = AlloyGuestIntegration::Operation::kFileTruncate;
   else if (operation == "close" || operation == "abort") kind = AlloyGuestIntegration::Operation::kFileClose;
-  else if (operation == "write" || operation == "open-write" || operation == "remove" || operation == "child-entry" ||
-           operation == "rename" || operation == "move" ||
-           (operation == "permission" && details.FindBool("write").value_or(false)) ||
-           details.FindBool("create").value_or(false))
-    kind = AlloyGuestIntegration::Operation::kFileWrite;
-  const bool writes = kind == AlloyGuestIntegration::Operation::kFileWrite ||
-      kind == AlloyGuestIntegration::Operation::kFileTruncate ||
-      kind == AlloyGuestIntegration::Operation::kFileClose;
-  const bool reads = operation == "read" || operation == "entries" ||
-      operation == "child-file" || operation == "child-directory" ||
-      (operation == "permission" && !details.FindBool("write").value_or(false));
-  if ((writes && !metadata_.writable) || (reads && !metadata_.readable)) {
-    std::move(reply).Run(std::nullopt); return;
-  }
+  else if (access->write) kind = AlloyGuestIntegration::Operation::kFileWrite;
   details.Set("interaction", operation == "open-write" || operation == "close" ||
       operation == "abort" || operation == "remove" || operation == "rename" || operation == "move" ||
       operation == "truncate" || operation == "permission");

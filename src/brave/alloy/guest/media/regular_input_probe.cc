@@ -66,19 +66,27 @@ class Client final : public CefClient, public CefLifeSpanHandler,
   }
   void OnPopupShow(CefRefPtr<CefBrowser>, bool) override { Retire(); }
   void OnPopupSize(CefRefPtr<CefBrowser>, const CefRect&) override { Retire(); }
-  void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override { rect = rect_; }
+  void GetViewRect(CefRefPtr<CefBrowser>, CefRect& rect) override { rect = Rect(); }
+  bool GetScreenInfo(CefRefPtr<CefBrowser>, CefScreenInfo& info) override {
+    info.device_scale_factor = geometry_.scale;
+    info.rect = info.available_rect = Rect();
+    return true;
+  }
   void OnPaint(CefRefPtr<CefBrowser> browser, PaintElementType type,
                const RectList&, const void* pixels, int width, int height) override {
-    if (type != PET_VIEW || width != rect_.width || height != rect_.height) return;
+    if (type != PET_VIEW || width != geometry_.width * geometry_.scale ||
+        height != geometry_.height * geometry_.scale) return;
     auto picture = std::make_shared<WindowPicture>();
-    auto* bgra = static_cast<const uint8_t*>(pixels);
-    picture->pixels = std::make_shared<const std::vector<uint8_t>>(bgra, bgra + width * height * 4);
+    auto copy = std::make_shared<PixelStorage>(size_t(width) * height * 4);
+    std::memcpy(copy->data(), pixels, copy->size());
+    picture->pixels = std::move(copy);
+    picture->geometry = geometry_;
     picture->width = width; picture->height = height; picture->stride = width * 4;
     picture->document = 1; picture->generation = generation_;
     picture->reference_us = NowUs();
     {
       std::lock_guard lock(mutex_);
-      if (!target_) target_ = AlloyCreateBrowserInputTarget(browser->GetHost(), rect_);
+      if (!target_) target_ = AlloyCreateBrowserInputTarget(browser->GetHost(), Rect());
       picture_ = std::move(picture);
     }
     wake_();
@@ -94,11 +102,15 @@ class Client final : public CefClient, public CefLifeSpanHandler,
       if (self->host_) { self->Retire(); self->host_->CloseBrowser(true); }
     }));
   }
-  void Resize(int width, int height) {
-    CefPostTask(TID_UI, new Task([self = CefRefPtr<Client>(this), width, height] {
-      if (!self->host_ || (self->rect_.width == width && self->rect_.height == height)) return;
+  // The window shows a picture only if it was made for the size it has now.
+  bool Resize(WindowGeometry geometry) {
+    return CefPostTask(TID_UI, new Task([self = CefRefPtr<Client>(this), geometry] {
+      if (self->geometry_ == geometry) return;
+      const bool scaled = self->geometry_.scale != geometry.scale;
+      self->geometry_ = geometry;
+      if (!self->host_) return;
       self->Retire();
-      self->rect_.width = width; self->rect_.height = height;
+      if (scaled) self->host_->NotifyScreenInfoChanged();
       self->host_->WasResized();
     }));
   }
@@ -117,6 +129,7 @@ class Client final : public CefClient, public CefLifeSpanHandler,
   Client(std::function<void()> wake, const std::string& scratch)
       : wake_(std::move(wake)), page_events_(scratch + "/page-console.log") {}
  private:
+  CefRect Rect() const { return CefRect(0, 0, geometry_.width, geometry_.height); }
   void Retire() {
     CefRefPtr<AlloyInputTarget> target;
     {
@@ -128,7 +141,7 @@ class Client final : public CefClient, public CefLifeSpanHandler,
     ++generation_;
   }
   CefRefPtr<CefBrowserHost> host_;  // CEF UI.
-  CefRect rect_{0, 0, 1920, 1080};
+  WindowGeometry geometry_;  // CEF UI.
   uint64_t generation_ = 1;
   std::mutex mutex_;
   std::condition_variable finished_;
@@ -170,13 +183,13 @@ int main(int argc, char** argv) {
     return result && result->GetStatus() == 2;
   };
   interactive->repeat_deadline = [&] { return seat->GetRepeatDeadlineUs(); };
-  // Match the guest's initial DIP fixture size on the smaller virtual output.
-  interactive->resize = [&](int w, int h) { client->Resize(w * 2, h * 2); };
-  const bool ok = window.Run(scratch, NowUs, [&](uint64_t t) { return client->Select(t); },
+  const OutputDirectory none;  // An interactive window writes no log.
+  const bool ok = window.Run(none, NowUs, [&](uint64_t t) { return client->Select(t); },
       [](const WindowPicture&, const WindowPresentation&) {},
       [](const std::string& name, const std::string& fields) {
         std::cout << "OSR_INPUT {\"event\":\"" << name << '"' << fields << "}\n" << std::flush;
-      }, [] { return false; }, {}, interactive);
+      }, [] { return false; }, {}, interactive,
+      [&](WindowGeometry geometry) { return client->Resize(geometry); });
   client->Close();
   client->WaitClosed();
   client = nullptr;

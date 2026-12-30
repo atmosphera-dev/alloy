@@ -24,6 +24,7 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 
 sys.dont_write_bytecode = True
+from guest_test_support.ending_server import EndingServer
 from workspace import PRIMARY, temp_path, validate_output, workspace_path
 import profile_system_cache as system_cache
 from profile_control import CDP_CONTROL, page_control_script
@@ -452,9 +453,7 @@ def publish_case(evidence, page_root, results, proof):
     save(evidence/'results.json', results)
 
 
-class Fixture(http.server.ThreadingHTTPServer):
-    daemon_threads = True
-
+class Fixture(EndingServer):
     def __init__(self, certificate, key, evidence, secure=True):
         super().__init__(('127.0.0.1', 0), Handler)
         self.tls = None
@@ -495,6 +494,13 @@ class Fixture(http.server.ThreadingHTTPServer):
             return connection, peer
         return self.tls.wrap_socket(connection, server_side=True,
                                     do_handshake_on_connect=False), peer
+
+    def server_close(self):
+        """Every user ends with this, also after a failure. No request adds to the history any more
+        then, and it is written, once."""
+        super().server_close()
+        with self.lock:
+            save(self.evidence/'server.json', self.events)
 
     def close_pool(self):
         time.sleep(.1)
@@ -558,7 +564,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 proof['cdnToken']=secrets.token_hex(16)
         with self.server.lock:
             self.server.events.append(proof)
-            save(self.server.evidence / 'server.json', self.server.events)
         close = path.startswith('/ticket-') or '/page/ticket-' in path or path == '/close-pool'
         kind = 'application/json'
         body = json.dumps(proof).encode()

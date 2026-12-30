@@ -16,7 +16,8 @@ from guest_test_support.media import suppression, visibility
 
 
 def wait_for_recovery(probe, path, hidden, resumed, deadline):
-    """Close on confirmed post-show feedback, not on a fixed capture duration."""
+    """Close on confirmed post-show feedback, not on a fixed capture duration. The window writes its
+    log at the end, so this reads the events that the probe prints."""
     rows = []
     last_error = 'No post-show events observed'
     with path.open() as trace:
@@ -82,7 +83,7 @@ def main():
                     # commits and callback-only repaints. Arrival during a
                     # repaint may publish, but a new source waits for its own
                     # latch acknowledgement before another source replaces it.
-                    probe = subprocess.Popen([str(root / 'probe'), str(stage),
+                    probe = subprocess.Popen([str(root / 'probe'), str(stage / 'window'),
                         'until-stdin-closed' if supervised else '6', *(['20'] if source_updates else [])], env=env,
                         stdin=subprocess.PIPE if supervised else None, stdout=output, stderr=subprocess.STDOUT)
                     try:
@@ -94,7 +95,7 @@ def main():
                                 resumed = suppression.show(compositor)
                         deadline = time.monotonic() + 15
                         if supervised:
-                            confirmation = wait_for_recovery(probe, stage / 'display.jsonl', hidden, resumed, deadline)
+                            confirmation = wait_for_recovery(probe, stage / 'probe.log', hidden, resumed, deadline)
                         assert probe.wait(timeout=max(0, deadline - time.monotonic())) == 0, (name, (stage / 'probe.log').read_text())
                         ended = suppression.app_us()
                     finally:
@@ -103,7 +104,7 @@ def main():
                             probe.terminate(); probe.wait(timeout=10)
                         if probe.stdin is not None:
                             probe.stdin.close()
-                rows = [json.loads(line) for line in (stage / 'display.jsonl').read_text().splitlines()]
+                rows = [json.loads(line) for line in (stage / 'window/display.jsonl').read_text().splitlines()]
                 check = visibility.inspect(rows)
                 commits = {row['commit']: row for row in rows if row['event'] == 'surface-commit'}
                 shown = [row for row in rows if row['event'] == 'presentation-feedback']

@@ -4,7 +4,12 @@
 #include "brave/alloy/guest/accessibility/model.h"
 #include "brave/alloy/guest/accessibility/ax_actions.h"
 #include "brave/alloy/guest/protocol/session.h"
+#include <algorithm>
 #include <limits>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
 #include "base/dcheck_is_on.h"
 #include "base/strings/string_number_conversions.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -306,6 +311,80 @@ TEST(GuestAccessibility, CrossFrameLinksCannotContradictNativeParentOwnership) {
   EXPECT_EQ(client.Apply(message), Model::Result::kResync);
   EXPECT_FALSE(client.ready());
   EXPECT_EQ(client.Apply(Message(trees, 2, true)), Model::Result::kApplied);
+}
+// Frame |number| of a page whose frames are nested, or a wrong claim about it.
+base::DictValue NestedTree(int number, int parent, int child) {
+  const auto name = [](int number) { return number < 0 ? std::string() : "tree-" + base::NumberToString(number); };
+  base::DictValue node;
+  node.Set("id", 1); node.Set("generation", "1"); node.Set("role", "rootWebArea");
+  for (const char* text : {"name", "value", "description"}) node.Set(text, "");
+  node.Set("child_tree", name(child)); node.Set("ignored", false); node.Set("bounds_available", false);
+  for (const char* list : {"states", "actions", "children"}) node.Set(list, base::ListValue());
+  node.Set("bounds", base::ListValue().Append(0).Append(0).Append(0).Append(0));
+  node.Set("attributes", base::DictValue());
+  base::DictValue tree;
+  tree.Set("id", name(number)); tree.Set("generation", "1"); tree.Set("parent", name(parent));
+  tree.Set("focused_tree", ""); tree.Set("loaded", true); tree.Set("root", 1); tree.Set("focus", 0);
+  tree.Set("nodes", base::ListValue().Append(std::move(node)));
+  return tree;
+}
+base::DictValue Forest(base::ListValue trees) {
+  base::DictValue update;
+  for (const char* counter : {"sequence", "document", "geometry", "capture_us"}) update.Set(counter, "1");
+  update.Set("snapshot", true); update.Set("scale", 1.0); update.Set("root_tree", "tree-0");
+  update.Set("view_focused", true); update.Set("events", base::ListValue());
+  update.Set("trees", std::move(trees));
+  return update;
+}
+TEST(GuestAccessibility, NestedFramesAreAcceptedAndAskedOnceEach) {
+  constexpr int kDepth = 300;
+  base::ListValue trees;
+  std::vector<std::string> ids;
+  std::map<std::string, std::string> parents;
+  for (int i = 0; i < kDepth; ++i) {
+    ids.push_back(base::NumberToString(i));
+    if (i) parents[ids[i]] = ids[i - 1];
+    trees.Append(NestedTree(i, i - 1, i + 1 < kDepth ? i + 1 : -1));
+  }
+  Model client;
+  EXPECT_EQ(client.Apply(Forest(std::move(trees))), Model::Result::kApplied);
+  size_t asked = 0;
+  const auto parent = [&](const std::string& id) -> const std::string* {
+    ++asked;
+    const auto found = parents.find(id);
+    return found == parents.end() ? nullptr : &found->second;
+  };
+  EXPECT_TRUE(AllParentsEnd(ids, parent));
+  EXPECT_EQ(asked, ids.size());
+  // The deepest first, where nothing is known yet.
+  asked = 0;
+  std::ranges::reverse(ids);
+  EXPECT_TRUE(AllParentsEnd(ids, parent));
+  EXPECT_EQ(asked, ids.size());
+  // A circle far from where the way begins, and one of a single name.
+  parents["0"] = "150";
+  EXPECT_FALSE(AllParentsEnd(ids, parent));
+  EXPECT_FALSE(AllParentsEnd({"299"}, parent));
+  parents = {{"7", "7"}};
+  EXPECT_FALSE(AllParentsEnd({"8", "7"}, parent));
+  EXPECT_TRUE(AllParentsEnd({"8"}, parent));
+  EXPECT_TRUE(AllParentsEnd({}, parent));
+}
+TEST(GuestAccessibility, FramesInACircleAreRefused) {
+  for (const auto& [first, second] : {std::pair(0, 0), std::pair(1, 0)}) {
+    SCOPED_TRACE(first);
+    Model client;
+    base::ListValue trees;
+    trees.Append(NestedTree(0, first, -1)); trees.Append(NestedTree(1, second, -1));
+    trees.Append(NestedTree(2, 1, -1));
+    EXPECT_EQ(client.Apply(Forest(std::move(trees))), Model::Result::kResync);
+    EXPECT_FALSE(client.ready());
+  }
+  // A parent that is not there is no circle: a frame can arrive before its page.
+  Model client;
+  base::ListValue trees;
+  trees.Append(NestedTree(1, 0, -1)); trees.Append(NestedTree(2, 1, -1));
+  EXPECT_EQ(client.Apply(Forest(std::move(trees))), Model::Result::kApplied);
 }
 }  // namespace
 }  // namespace alloy::guest::accessibility

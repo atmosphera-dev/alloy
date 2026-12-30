@@ -14,7 +14,9 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 #include "base/check_op.h"
@@ -101,6 +103,13 @@ FileStatus WriteError() {
 
 }  // namespace
 
+bool IsOlderThanItsCreation(base::Time born,
+                            base::Time asked,
+                            base::Time parent_changed) {
+  // Some filesystems keep whole seconds only.
+  return born < std::min(asked, parent_changed) - base::Seconds(1);
+}
+
 FileStatus ReadFailure(int error) {
   switch (error) {
     case EMFILE:
@@ -114,16 +123,88 @@ FileStatus ReadFailure(int error) {
 
 namespace {
 
-FileStatus OpenDirectory(const base::FilePath& path,
-                          bool create,
-                          bool exclusive_owner,
-                          base::File* directory) {
-  if (create && mkdir(path.value().c_str(), 0700) != 0) {
+// Shows |visit| each name in a directory until it refuses one.
+FileStatus ForEachName(
+    int directory,
+    base::FunctionRef<FileStatus(const std::string&)> visit) {
+  // openat(".") has a position of its own, dup() would share the one of |directory|.
+  const int copy = HANDLE_EINTR(
+      openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  if (copy < 0) {
+    return FileStatus::kIo;
+  }
+  DIR* stream = fdopendir(copy);
+  if (!stream) {
+    close(copy);
+    return FileStatus::kIo;
+  }
+  auto status = FileStatus::kOk;
+  while (status == FileStatus::kOk) {
+    errno = 0;
+    const auto* entry = readdir(stream);
+    if (!entry) {
+      status = errno ? FileStatus::kIo : FileStatus::kOk;
+      break;
+    }
+    const std::string name(entry->d_name);
+    if (name != "." && name != "..") {
+      status = visit(name);
+    }
+  }
+  closedir(stream);
+  return status;
+}
+
+// Makes |name| in the held |parent|. |asked| gets the time before that, from the
+// clock that stamps files.
+FileStatus MakeDirectory(int parent, const std::string& name, base::Time* asked) {
+  timespec now;
+  if (clock_gettime(CLOCK_REALTIME_COARSE, &now) != 0) {
+    return FileStatus::kIo;
+  }
+  *asked = base::Time::FromTimeSpec(now);
+  if (mkdirat(parent, name.c_str(), 0700) != 0) {
     return errno == EEXIST ? FileStatus::kExists : FileStatus::kIo;
   }
-  base::File opened(HANDLE_EINTR(open(path.value().c_str(),
-                                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
-                                        O_CLOEXEC)));
+  return FileStatus::kOk;
+}
+
+// Nothing says that an opened directory is the one just made, because mkdir()
+// gives no handle. Another one that took its place is refused as far as it shows.
+FileStatus CheckJustMade(int parent, int directory, base::Time asked) {
+  struct stat made, above;
+  if (fstat(directory, &made) != 0 || fstat(parent, &above) != 0) {
+    return FileStatus::kIo;
+  }
+  if (made.st_uid != geteuid() || (made.st_mode & 0777) != 0700) {
+    return FileStatus::kDenied;
+  }
+  // Not every filesystem remembers when a file was made.
+  struct statx born;
+  if (syscall(SYS_statx, directory, "", AT_EMPTY_PATH, STATX_BTIME, &born) ==
+          0 &&
+      (born.stx_mask & STATX_BTIME) &&
+      IsOlderThanItsCreation(
+          base::Time::FromTimeSpec({static_cast<time_t>(born.stx_btime.tv_sec),
+                                    static_cast<long>(born.stx_btime.tv_nsec)}),
+          asked, base::Time::FromTimeSpec(above.st_mtim))) {
+    return FileStatus::kDenied;
+  }
+  return ForEachName(directory,
+                     [](const std::string&) { return FileStatus::kDenied; });
+}
+
+// Opens |path|, or its last name in |parent| if that is held.
+FileStatus OpenDirectory(const base::FilePath& path,
+                         const base::File& parent,
+                         bool exclusive_owner,
+                         base::File* directory) {
+  constexpr int kFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+  base::File opened(HANDLE_EINTR(
+      parent.IsValid()
+          ? openat(parent.GetPlatformFile(), path.BaseName().value().c_str(),
+                   kFlags)
+          : open(path.value().c_str(), kFlags)));
   if (!opened.IsValid()) {
     return errno == ENOENT ? FileStatus::kNotFound : FileStatus::kIo;
   }
@@ -183,6 +264,26 @@ FileStatus ParseRoot(base::span<const uint8_t> bytes,
   bootstrap->assign(header.begin(), header.end());
   *ciphertext = bytes.last(kCipherSize);
   return FileStatus::kOk;
+}
+
+// Whether a file can be a root envelope, or what a loss of power left of one.
+bool MayBeEnvelope(int directory, const std::string& name) {
+  base::File file(HANDLE_EINTR(openat(
+      directory, name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)));
+  struct stat st;
+  if (!file.IsValid() || fstat(file.GetPlatformFile(), &st) != 0 ||
+      !S_ISREG(st.st_mode) ||
+      static_cast<uint64_t>(st.st_size) >
+          kRootPrefix + kMaxBootstrap + kCipherSize) {
+    return false;
+  }
+  std::array<uint8_t, kMagic.size()> start{};
+  const auto bytes = base::span(start).first(
+      std::min(start.size(), static_cast<size_t>(st.st_size)));
+  return bytes.empty() ||
+         (file.ReadAndCheck(0, bytes) &&
+          (IsZero(bytes) ||
+           std::ranges::equal(bytes, base::span(kMagic).first(bytes.size()))));
 }
 
 }  // namespace
@@ -351,12 +452,38 @@ FileStatus ObjectDirectory::Open(const base::FilePath& path,
                                   bool create,
                                   bool exclusive_owner,
                                   std::unique_ptr<ObjectDirectory>* out) {
+  base::File parent;
+  base::Time asked;
+  if (create || IsUnfinishedPlace(path)) {
+    parent = base::File(HANDLE_EINTR(open(path.DirName().value().c_str(),
+                                          O_PATH | O_DIRECTORY | O_CLOEXEC)));
+    if (!parent.IsValid()) {
+      return errno == ENOENT && !create ? FileStatus::kNotFound
+                                        : FileStatus::kIo;
+    }
+  }
+  if (create) {
+    const auto status = MakeDirectory(parent.GetPlatformFile(),
+                                      path.BaseName().value(), &asked);
+    if (status != FileStatus::kOk) {
+      return status;
+    }
+    if (const auto& fault = FaultOfNewDirectories()) {
+      std::ignore = fault(PublishFence::kDirectoryMade, path);
+    }
+  }
   base::File directory;
-  const auto status = OpenDirectory(path, create, exclusive_owner, &directory);
+  auto status = OpenDirectory(path, parent, exclusive_owner, &directory);
+  if (status == FileStatus::kOk && create) {
+    // After the lock: whoever had it can have completed a profile in there.
+    status = CheckJustMade(parent.GetPlatformFile(),
+                           directory.GetPlatformFile(), asked);
+  }
   if (status != FileStatus::kOk) {
     return status;
   }
   out->reset(new ObjectDirectory(path, std::move(directory)));
+  (*out)->parent_ = std::move(parent);
   (*out)->fault_ = FaultOfNewDirectories();
   return create ? (*out)->Fault(PublishFence::kProfileStarted, path)
                 : FileStatus::kOk;
@@ -1047,20 +1174,40 @@ FileStatus ObjectDirectory::SetAside(const ObjectId& name) {
              : FileStatus::kIo;
 }
 
-FileStatus ObjectDirectory::MoveTo(const base::FilePath& path) {
-  auto status = Fault(PublishFence::kProfileComplete, path_);
-  if (status != FileStatus::kOk) {
-    return status;
+FileStatus ObjectDirectory::CheckInPlace() const {
+  struct stat held, here;
+  if (!parent_.IsValid() || fstat(directory_.GetPlatformFile(), &held) != 0) {
+    return FileStatus::kIo;
   }
-  if (syscall(SYS_renameat2, AT_FDCWD, path_.value().c_str(), AT_FDCWD,
-              path.value().c_str(), RENAME_NOREPLACE) != 0) {
+  if (fstatat(parent_.GetPlatformFile(), path_.BaseName().value().c_str(),
+              &here, AT_SYMLINK_NOFOLLOW) != 0) {
+    return errno == ENOENT ? FileStatus::kNotFound : FileStatus::kIo;
+  }
+  return held.st_dev == here.st_dev && held.st_ino == here.st_ino
+             ? FileStatus::kOk
+             : FileStatus::kDenied;
+}
+
+FileStatus ObjectDirectory::MoveTo(const base::FilePath& path) {
+  CHECK_EQ(path.DirName(), path_.DirName());
+  auto status = Fault(PublishFence::kProfileComplete, path_);
+  if (status == FileStatus::kOk) {
+    status = CheckInPlace();
+  }
+  if (status != FileStatus::kOk) {
+    return status == FileStatus::kNotFound ? FileStatus::kDenied : status;
+  }
+  const int above = parent_.GetPlatformFile();
+  const auto from = path_.BaseName(), to = path.BaseName();
+  if (syscall(SYS_renameat2, above, from.value().c_str(), above,
+              to.value().c_str(), RENAME_NOREPLACE) != 0) {
     if (errno == EEXIST) {
       return FileStatus::kExists;
     }
     // Without this flag or call, rename() does the same as far as anything can
     // be lost: it refuses every place that is no directory or holds something.
     if ((errno != EINVAL && errno != ENOSYS) ||
-        rename(path_.value().c_str(), path.value().c_str()) != 0) {
+        renameat(above, from.value().c_str(), above, to.value().c_str()) != 0) {
       return errno == ENOTEMPTY || errno == EEXIST || errno == ENOTDIR
                  ? FileStatus::kExists
                  : FileStatus::kIo;
@@ -1068,11 +1215,13 @@ FileStatus ObjectDirectory::MoveTo(const base::FilePath& path) {
   }
   // From here on the profile is in its place, whatever fails.
   path_ = path;
+  const base::File place = std::move(parent_);
   if (Fault(PublishFence::kProfileMoved, path_) != FileStatus::kOk) {
     return FileStatus::kCommitUncertain;
   }
-  base::File parent(HANDLE_EINTR(open(path.DirName().value().c_str(),
-                                      O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
+  // The held handle only names the directory, it cannot flush it.
+  base::File parent(HANDLE_EINTR(openat(place.GetPlatformFile(), ".",
+                                        O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
   return parent.IsValid() && parent.Flush() ? FileStatus::kOk
                                             : FileStatus::kCommitUncertain;
 }
@@ -1104,33 +1253,66 @@ FileStatus ObjectDirectory::RemoveUnfinished(const base::FilePath& path) {
   }
   // Another process can have completed and moved it between its opening and its
   // lock. Then this is a whole profile, and not here any more.
-  const int directory = left->directory_.GetPlatformFile();
-  struct stat held, here, root;
-  if (fstat(directory, &held) != 0) {
-    return FileStatus::kIo;
+  status = left->RemoveUnfinished();
+  return status == FileStatus::kDenied ? FileStatus::kBusy : status;
+}
+
+FileStatus ObjectDirectory::RemoveUnfinished() {
+  auto status = CheckInPlace();
+  if (status == FileStatus::kOk) {
+    // First all of it, so that nothing goes if one thing is not from a creation.
+    status = CheckUnfinished();
   }
-  if (lstat(path.value().c_str(), &here) != 0) {
-    return errno == ENOENT ? FileStatus::kNotFound : FileStatus::kIo;
+  if (status == FileStatus::kOk) {
+    status = CleanupRoot({});
   }
-  if (held.st_dev != here.st_dev || held.st_ino != here.st_ino) {
-    return FileStatus::kBusy;
-  }
-  if (fstatat(directory, "root", &root, AT_SYMLINK_NOFOLLOW) == 0) {
-    if (!S_ISREG(root.st_mode)) {
-      return FileStatus::kIntegrity;
-    }
-  } else if (errno != ENOENT) {
-    return FileStatus::kIo;
-  }
-  status = left->CleanupRoot({});
   if (status != FileStatus::kOk) {
     return status;
   }
-  if (unlinkat(left->directory_.GetPlatformFile(), "root", 0) != 0 &&
+  if (unlinkat(directory_.GetPlatformFile(), "root", 0) != 0 &&
       errno != ENOENT) {
     return FileStatus::kIo;
   }
-  return rmdir(path.value().c_str()) == 0 ? FileStatus::kOk : FileStatus::kIo;
+  return unlinkat(parent_.GetPlatformFile(), path_.BaseName().value().c_str(),
+                  AT_REMOVEDIR) == 0
+             ? FileStatus::kOk
+             : FileStatus::kIo;
+}
+
+FileStatus ObjectDirectory::CheckUnfinished() const {
+  const int root = directory_.GetPlatformFile();
+  size_t directories = 0;
+  return ForEachName(root, [&](const std::string& name) {
+    ObjectId id;
+    struct stat st;
+    if ((name != "root" && !ParseId(name, &id)) ||
+        fstatat(root, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+      return FileStatus::kIntegrity;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+      return MayBeEnvelope(root, name) ? FileStatus::kOk
+                                       : FileStatus::kIntegrity;
+    }
+    // The catalogue and what is private to the profile. Sites come later.
+    if (name == "root" || ++directories > 2) {
+      return FileStatus::kIntegrity;
+    }
+    const base::File child(HANDLE_EINTR(
+        openat(root, name.c_str(),
+               O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)));
+    if (!child.IsValid()) {
+      return FileStatus::kIntegrity;
+    }
+    return ForEachName(child.GetPlatformFile(), [&](const std::string& object) {
+      return ParseId(object, &id) &&
+                     fstatat(child.GetPlatformFile(), object.c_str(), &st,
+                             AT_SYMLINK_NOFOLLOW) == 0 &&
+                     S_ISREG(st.st_mode) &&
+                     static_cast<uint64_t>(st.st_size) <= kCipherSize
+                 ? FileStatus::kOk
+                 : FileStatus::kIntegrity;
+    });
+  });
 }
 
 FileStatus ObjectDirectory::CleanupRoot(

@@ -64,14 +64,14 @@ class WaylandWindow::State {
     if (display_) wl_display_disconnect(display_);
     if (wake_ >= 0) close(wake_);
   }
-  bool Run(const std::string& root, Clock clock, Select select, Presented presented,
+  bool Run(const OutputDirectory& directory, Clock clock, Select select, Presented presented,
            Report report, std::function<bool()> stop, std::function<void()> timing_reset,
            std::shared_ptr<InteractiveWindow> interactive, Resize resize) {
     clock_ = std::move(clock); report_ = std::move(report); presented_ = std::move(presented);
     timing_reset_ = std::move(timing_reset);
     interactive_ = std::move(interactive);
     resize_ = std::move(resize);
-    if (!interactive_) log_path_ = root + "/display.jsonl";
+    if (!interactive_) log_directory_ = &directory;
     if (wake_ < 0) return false;
     display_ = wl_display_connect(nullptr);
     if (!display_) return false;
@@ -182,8 +182,9 @@ class WaylandWindow::State {
     return !failed_;
   }
   bool WriteLog() {
-    if (log_path_.empty()) return true;
-    std::ofstream log(log_path_);
+    if (!log_directory_) return true;
+    std::ofstream log;
+    log_directory_->Open(log, "display.jsonl");
     for (const auto& row : log_) log << row;
     log.close();
     log_.clear();
@@ -911,7 +912,7 @@ class WaylandWindow::State {
   Report report_;
   Presented presented_;
   std::function<void()> timing_reset_;
-  std::string log_path_;
+  const OutputDirectory* log_directory_ = nullptr;
   std::deque<std::string> log_;
   std::shared_ptr<InteractiveWindow> interactive_;
   std::unique_ptr<WaylandClipboard> clipboard_;
@@ -984,10 +985,10 @@ WaylandWindow::WaylandWindow(WindowGpuRetirements* failed_gpu) : state_(std::mak
 WaylandWindow::~WaylandWindow() = default;
 void WaylandWindow::Wake() { state_->Wake(); }
 bool WaylandWindow::WriteLog() { return state_->WriteLog(); }
-bool WaylandWindow::Run(const std::string& root, Clock clock, Select select, Presented presented,
+bool WaylandWindow::Run(const OutputDirectory& directory, Clock clock, Select select, Presented presented,
                         Report report, std::function<bool()> stop, std::function<void()> timing_reset,
                         std::shared_ptr<InteractiveWindow> interactive, Resize resize) {
-  return state_->Run(root, std::move(clock), std::move(select), std::move(presented), std::move(report),
+  return state_->Run(directory, std::move(clock), std::move(select), std::move(presented), std::move(report),
                      std::move(stop), std::move(timing_reset), std::move(interactive), std::move(resize));
 }
 }  // namespace alloy::reference

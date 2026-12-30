@@ -10,7 +10,7 @@ function inputReport(type, data) {
   const path = local ? '/' + location.pathname.split('/').at(-1).split('.')[0] : location.pathname;
   const row = JSON.stringify({path, seq: ++inputSequence, type, ...data});
   if (local) console.log('ALLOY_INPUT_PAGE ' + row);
-  else navigator.sendBeacon('/event', row);
+  else navigator.sendBeacon('/event?report=__ALLOY_REPORT_TOKEN__', row);
 }
 function canvasAlpha(x, y) {
   const box = draw.getBoundingClientRect();

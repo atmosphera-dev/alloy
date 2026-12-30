@@ -8,10 +8,12 @@ No campaign/harness imports. All data writes are beneath --output. Event data
 is streamed once; the per-run dedup set retains annotated event keys only.
 """
 import argparse
+import bisect
 import collections
 import datetime
 import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -112,22 +114,37 @@ def semantics(block):
     return {'text': raw, 'fields': values}
 
 
+def listed_paths(output):
+    """The names in the output of a listing that ends each one with a zero byte."""
+    return sorted({os.fsdecode(name) for name in output.split(b'\0') if name})
+
+
+def line_ends(text):
+    return [m.start() for m in re.finditer('\n', text)]
+
+
+def line_number(ends, position):
+    """The line of a position, counted from 1, by the ends of all lines."""
+    return bisect.bisect_left(ends, position) + 1
+
+
 def build_catalog(src):
     started = time.monotonic()
     records = collections.defaultdict(lambda: {'xml_files': [], 'definitions': []})
     items = ET.parse(src / 'tools/traffic_annotation/summary/annotations.xml').getroot().findall('item')
     for item in items:
         records[item.attrib['id']]['xml_files'].append(item.attrib.get('file_path'))
-    command = ['timeout', '180', 'rg', '--hidden', '--no-ignore', '-l', '--glob', '!**/.git/**', '--glob', '!out/**',
+    command = ['timeout', '180', 'rg', '--hidden', '--no-ignore', '-l', '-0', '--glob', '!**/.git/**', '--glob', '!out/**',
                r'\b(DefineNetworkTrafficAnnotation|DefinePartialNetworkTrafficAnnotation|CompleteNetworkTrafficAnnotation)\b', '.']
-    result = subprocess.run(command, cwd=src, capture_output=True, text=True, timeout=190)
+    result = subprocess.run(command, cwd=src, capture_output=True, timeout=190)
     if result.returncode != 0:
-        raise RuntimeError(f'Source discovery failed rc={result.returncode}: {result.stderr}')
-    paths = sorted(set(result.stdout.splitlines()))
+        raise RuntimeError(f'Source discovery failed rc={result.returncode}: {os.fsdecode(result.stderr)}')
+    paths = listed_paths(result.stdout)
     for rel in paths:
         path = src / rel
         text = path.read_text(errors='replace')
         calls = list(CALL.finditer(text))
+        ends = line_ends(text)
         for index, m in enumerate(calls):
             end = calls[index + 1].start() if index + 1 < len(calls) else len(text)
             # A raw annotation string ends before an unrelated subsequent semantics block.
@@ -136,7 +153,7 @@ def build_catalog(src):
             if raw_end:
                 block = block[:raw_end.start()]
             records[m.group(2)]['definitions'].append({
-                'file': str(path.relative_to(src)), 'line': text.count('\n', 0, m.start()) + 1,
+                'file': str(path.relative_to(src)), 'line': line_number(ends, m.start()),
                 'macro': m.group(1), '_source_body': block,
             })
     hashes = collections.defaultdict(list)
@@ -191,7 +208,15 @@ def bounds(data, stamp):
         data['last_time'] = stamp
 
 
-def record(data, event, constants):
+def event_names(constants):
+    """The names of the event types by their values. The first of two names wins."""
+    names = {}
+    for name, value in constants.get('logEventTypes', {}).items():
+        names.setdefault(value, name)
+    return names
+
+
+def record(data, event, names):
     params = event['params']
     url = params.get('url', '')
     try:
@@ -205,8 +230,7 @@ def record(data, event, constants):
         host_data['sample_urls'].append(sample)
     data['requests'] += 1
     bounds(data, event['time'])
-    types = constants.get('logEventTypes', {})
-    typename = next((k for k, v in types.items() if v == event['type']), str(event['type']))
+    typename = names.get(event['type'], str(event['type']))
     data['event_types'][typename] = data['event_types'].get(typename, 0) + 1
     phase = str(event.get('phase'))
     data['phases'][phase] = data['phases'].get(phase, 0) + 1
@@ -263,6 +287,7 @@ def process_run(run, paths, lane_total):
     snapshots = sorted({p.parent for p in paths}, key=lambda p: (0 if 'after-stop' in p.name else 1, p.name))
     for snapshot in snapshots:
         constants = load_constants(snapshot / 'constants.json')
+        names = event_names(constants)
         provenance = json.loads((snapshot / 'provenance.json').read_text())
         coverage['snapshots'].append({'path': str(snapshot), 'provenance': provenance,
                                       'timeTickOffset': constants.get('timeTickOffset'),
@@ -284,8 +309,8 @@ def process_run(run, paths, lane_total):
                     continue
                 seen.add(key)
                 h = str(params['traffic_annotation'])
-                record(annotations.setdefault(h, blank()), event, constants)
-                record(lane_total.setdefault(h, blank()), event, constants)
+                record(annotations.setdefault(h, blank()), event, names)
+                record(lane_total.setdefault(h, blank()), event, names)
                 coverage['requests'] += 1
                 coverage['after_stop_requests' if 'after-stop' in snapshot.name else 'before_only_requests'] += 1
     offsets = {x['timeTickOffset'] for x in coverage['snapshots']}

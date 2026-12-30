@@ -76,6 +76,7 @@ _implementation = [
   "namespace_lock/provider.cc", "capture/provider.cc",
   "integration/request_owner.h", "integration/request_owner.cc",
   "integration/native_requests.h", "integration/native_requests.cc",
+  "integration/file_access.h",
   "integration/integration_client.h", "integration/integration_client.cc",
   "integration/clipboard.h", "integration/clipboard.cc",
   "integration/dialogs.h", "integration/dialogs.cc",
@@ -460,7 +461,7 @@ test("alloy_guest_session_unittests") {
 }
 
 test("alloy_guest_integration_unittests") {
-  sources = [ "integration/request_owner_unittest.cc" ]
+  sources = [ "integration/file_access_unittest.cc", "integration/request_owner_unittest.cc" ]
   deps = [ "integration", "protocol", "//base/test:run_all_unittests",
            "//base/test:test_support", "//testing/gtest" ]
 }

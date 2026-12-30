@@ -28,6 +28,7 @@
 #include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
+#include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
 #include "base/functional/callback_helpers.h"
 #include "base/test/task_environment.h"
@@ -616,9 +617,61 @@ TEST(GuestReferencePlayer, InvalidOutputDirectoryReturnsStartupFailure) {
   ASSERT_TRUE(root.CreateUniqueTempDir());
   const auto file = root.GetPath().AppendASCII("file").value();
   ASSERT_TRUE(std::ofstream(file).good());
-  EXPECT_FALSE(reference::CreateOutputDirectory(file + "/output"));
-  EXPECT_TRUE(reference::CreateOutputDirectory(root.GetPath().AppendASCII("fresh").value()));
-  EXPECT_FALSE(reference::CreateOutputDirectory(root.GetPath().AppendASCII("fresh").value()));
+  EXPECT_FALSE(reference::OutputDirectory().Make(file + "/output"));
+  EXPECT_FALSE(reference::OutputDirectory().Make(""));
+  EXPECT_TRUE(reference::OutputDirectory().Make(root.GetPath().AppendASCII("fresh").value()));
+  EXPECT_FALSE(reference::OutputDirectory().Make(root.GetPath().AppendASCII("fresh").value()));
+  EXPECT_TRUE(reference::OutputDirectory().Make(root.GetPath().AppendASCII("a/b/c/").value()));
+  EXPECT_TRUE(base::DirectoryExists(root.GetPath().AppendASCII("a/b/c")));
+}
+
+TEST(GuestReferencePlayer, AnExchangedRecordingDirectoryGetsNoFile) {
+  base::ScopedTempDir root;
+  ASSERT_TRUE(root.CreateUniqueTempDir());
+  const auto path = root.GetPath().AppendASCII("recording"), moved = root.GetPath().AppendASCII("moved");
+  reference::OutputDirectory output;
+  ASSERT_TRUE(output.Make(path.value()));
+  ASSERT_TRUE(base::Move(path, moved));
+  ASSERT_TRUE(base::CreateDirectoryAndGetError(path, nullptr));
+  std::ofstream stream;
+  ASSERT_TRUE(output.Open(stream, "presented.jsonl"));
+  stream << "{}\n";
+  stream.close();
+  EXPECT_TRUE(output.Write("result.json", "{}\n"));
+  EXPECT_TRUE(output.Write("part", "0"));
+  EXPECT_TRUE(output.Rename("part", "video.mkv"));
+  const std::string in_child = reference::OutputDirectory::kInChild;
+  EXPECT_TRUE(reference::Wait(output.Spawn(
+      {"sh", "-c", "cat \"$0/video.mkv\" > \"$0/recording.mkv\"; echo done", in_child}, -1, "muxer.log")));
+  EXPECT_TRUE(base::IsDirectoryEmpty(path));
+  std::string text;
+  EXPECT_TRUE(base::ReadFileToString(moved.AppendASCII("presented.jsonl"), &text)); EXPECT_EQ("{}\n", text);
+  EXPECT_TRUE(base::ReadFileToString(moved.AppendASCII("result.json"), &text)); EXPECT_EQ("{}\n", text);
+  EXPECT_TRUE(base::ReadFileToString(moved.AppendASCII("recording.mkv"), &text)); EXPECT_EQ("0", text);
+  EXPECT_TRUE(base::ReadFileToString(moved.AppendASCII("muxer.log"), &text)); EXPECT_EQ("done\n", text);
+  EXPECT_FALSE(base::PathExists(moved.AppendASCII("part")));
+  EXPECT_TRUE(output.Remove("video.mkv"));
+  EXPECT_FALSE(base::PathExists(moved.AppendASCII("video.mkv")));
+}
+
+TEST(GuestReferencePlayer, ARecordingTakesNoFileOverAndFollowsNoLink) {
+  base::ScopedTempDir root;
+  ASSERT_TRUE(root.CreateUniqueTempDir());
+  const auto path = root.GetPath().AppendASCII("recording"), outside = root.GetPath().AppendASCII("outside");
+  reference::OutputDirectory output;
+  ASSERT_TRUE(output.Make(path.value()));
+  ASSERT_TRUE(base::CreateSymbolicLink(outside, path.AppendASCII("result.json")));
+  ASSERT_TRUE(base::WriteFile(path.AppendASCII("playback.jsonl"), "mine"));
+  EXPECT_FALSE(output.Write("result.json", "{}"));
+  std::ofstream stream;
+  EXPECT_FALSE(output.Open(stream, "playback.jsonl"));
+  EXPECT_FALSE(stream.good());
+  EXPECT_EQ(-1, output.Spawn({"true"}, -1, "playback.jsonl"));
+  EXPECT_FALSE(output.Rename("playback.jsonl", "result.json"));
+  EXPECT_FALSE(base::PathExists(outside));
+  std::string text;
+  EXPECT_TRUE(base::ReadFileToString(path.AppendASCII("playback.jsonl"), &text));
+  EXPECT_EQ("mine", text);
 }
 
 TEST(GuestReferencePlayer, PlaybackEvidenceReportsBufferedCloseFailure) {

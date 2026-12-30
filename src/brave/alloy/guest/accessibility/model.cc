@@ -83,6 +83,17 @@ bool ValidateTree(const base::DictValue& tree) {
   }
   return visited.size() == children.size();
 }
+bool AllParentsEnd(const std::vector<std::string>& ids,
+                   base::FunctionRef<const std::string*(const std::string&)> parent) {
+  std::set<std::string> ended;
+  for (const auto& id : ids) {
+    std::set<std::string> way;
+    for (const auto* next = &id; next && !ended.contains(*next); next = parent(*next))
+      if (!way.insert(*next).second) return false;
+    ended.merge(way);
+  }
+  return true;
+}
 Model::Result Model::Apply(const base::DictValue& update) {
   uint64_t sequence = 0, geometry = 0, document = 0, time = 0;
   auto snapshot = update.FindBool("snapshot");
@@ -117,7 +128,9 @@ Model::Result Model::Apply(const base::DictValue& update) {
   }
   // An unchanged tree can contradict a changed one, so all relations count.
   std::map<std::string, size_t> hosts;
+  std::vector<std::string> all;
   for (const auto& [id, tree] : candidate) {
+    all.push_back(id);
     for (const auto& child : tree.hosted) {
       const auto found = candidate.find(child);
       if (found != candidate.end() &&
@@ -125,13 +138,11 @@ Model::Result Model::Apply(const base::DictValue& update) {
         Clear(); return Result::kResync;
       }
     }
-    std::set<std::string> seen{id};
-    const auto* parent = tree.value->FindString("parent");
-    while (parent && !parent->empty() && candidate.contains(*parent)) {
-      if (!seen.insert(*parent).second) { Clear(); return Result::kResync; }
-      parent = candidate.at(*parent).value->FindString("parent");
-    }
   }
+  if (!AllParentsEnd(all, [&](const std::string& id) {
+        const auto* parent = candidate.at(id).value->FindString("parent");
+        return candidate.contains(*parent) ? parent : nullptr;
+      })) { Clear(); return Result::kResync; }
   trees_ = std::move(candidate); sequence_ = sequence; ready_ = true;
   return Result::kApplied;
 }

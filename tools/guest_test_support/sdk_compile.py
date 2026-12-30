@@ -40,6 +40,23 @@ def compile_consumer(source, binary, out, evidence, *, support=(), sdk_root=None
                 raise RuntimeError(f'{source.name} build exited {result.returncode}; see {log}')
 
 
+def check_program(source, out, log):
+    """Check that a test program of ours still fits the headers it uses. It is not linked."""
+    src = out.parents[1]
+    clang = src / 'third_party/llvm-build/Release+Asserts/bin/clang'
+    command = [clang, '--sysroot=build/linux/debian_bullseye_amd64-sysroot', '-fsyntax-only', '-Wall', '-Werror',
+               '-Wno-macro-redefined', '-D_GNU_SOURCE', '-DUSING_CEF_SHARED', '-DCEF_API_VERSION=999999']
+    if source.suffix == '.cc':
+        command += ['-x', 'c++', '-std=c++23', '-nostdinc++', '-isystem', 'third_party/libc++/src/include',
+                    '-Ibuildtools/third_party/libc++', '-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE']
+    else:
+        command += ['-std=c11']
+    command += ['-I', out / 'gen/cef', '-I.', '-Icef', source]
+    with log.open('x') as stream:
+        print(' '.join(map(str, command)), file=stream, flush=True)
+        return subprocess.run(command, cwd=src, stdout=stream, stderr=subprocess.STDOUT).returncode == 0
+
+
 SDK_PROJECT = """cmake_minimum_required(VERSION 3.20)
 project(consumer LANGUAGES C CXX)
 add_subdirectory("{sdk}" alloy-sdk)

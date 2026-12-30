@@ -19,6 +19,7 @@
 #include "base/files/file_path.h"
 #include "base/functional/function_ref.h"
 #include "base/memory/raw_ptr.h"
+#include "base/time/time.h"
 
 namespace alloy::site_records {
 
@@ -159,6 +160,9 @@ enum class PublishFence {
   kObsoleteDirectorySynced,
   kRecordDirectoryUnlinked,
   kRecordDirectorySynced,
+  // The directory of a new profile was made and is not opened yet. Nothing is
+  // written here, so this step cannot fail: the answer is ignored.
+  kDirectoryMade,
   // A new profile has a directory, is complete, or is in its place.
   kProfileStarted,
   kProfileComplete,
@@ -166,6 +170,13 @@ enum class PublishFence {
   // What is left of an earlier creation is locked, and not looked at yet.
   kUnfinishedLocked,
 };
+
+// Whether a directory is too old to be the one that a mkdir() just made. |asked|
+// was read before that call, |parent_changed| is what it left in the parent: a
+// file server has a clock of its own, and both stand on the same one.
+bool IsOlderThanItsCreation(base::Time born,
+                            base::Time asked,
+                            base::Time parent_changed);
 
 // Used by fault-injection tests; the production default is empty. The path is
 // an opaque physical object, never a native filename or domain. Runs on the
@@ -274,7 +285,9 @@ class ObjectDirectory {
   FileStatus SetAside(const ObjectId& name);
 
   // A new profile is made beside its place and appears there only once it is
-  // complete, whatever ends the process before. Refuses an existing |path|.
+  // complete, whatever ends the process before. Refuses an existing |path|, and
+  // with kDenied to publish anything else than the directory that was made.
+  // |path| is beside its present place, in the directory that is held since.
   // kCommitUncertain: it is there, but might not survive a loss of power.
   FileStatus MoveTo(const base::FilePath& path);
   // Where the profile for |path| is made. Such names are for this alone, so
@@ -289,6 +302,9 @@ class ObjectDirectory {
   // another one still does. Anything that no profile holds stays and is
   // reported. |path| is an UnfinishedPlace().
   static FileStatus RemoveUnfinished(const base::FilePath& path);
+  // The same for one that this process holds, after a failure. Removes nothing
+  // unless it is still in its place.
+  FileStatus RemoveUnfinished();
 
   void SetFaultForTesting(FileFault fault);
   // Also for the children that are opened from now on.
@@ -307,6 +323,11 @@ class ObjectDirectory {
  private:
   ObjectDirectory(base::FilePath path, base::File directory);
   static FileFault& FaultOfNewDirectories();
+  // Whether the name of an unfinished profile still is this directory: kDenied
+  // if it is another one, kNotFound if there is none.
+  FileStatus CheckInPlace() const;
+  // Whether everything in here can be from a creation that did not end.
+  FileStatus CheckUnfinished() const;
   FileStatus Fault(PublishFence fence, const base::FilePath& path) const;
   std::shared_ptr<std::atomic<uint64_t>> steps_ =
       std::make_shared<std::atomic<uint64_t>>(0);
@@ -339,6 +360,8 @@ class ObjectDirectory {
   static constexpr size_t kStagingLimit = 8 * 1024 * 1024;
   base::FilePath path_;
   base::File directory_;
+  // Where an unfinished profile is, until it is in its place.
+  base::File parent_;
   FileFault fault_;
   ReadFault read_fault_;
   raw_ptr<const std::atomic<bool>> hurry_ = nullptr;

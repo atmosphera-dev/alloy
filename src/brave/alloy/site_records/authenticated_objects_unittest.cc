@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -16,6 +17,8 @@
 #include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
 #include "base/files/scoped_temp_dir.h"
+#include "base/threading/platform_thread.h"
+#include "base/time/time.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
 namespace alloy::site_records {
@@ -265,6 +268,122 @@ TEST_F(AuthenticatedObjectsTest, SubstitutedFifoCannotBlockObjectOrRootRead) {
             directory_->ReadBootstrap(&bootstrap));
   EXPECT_EQ(FileStatus::kIntegrity,
             directory_->ReadRoot(key_, &output, &bootstrap));
+}
+
+TEST(DirectoryAgeTest, TheOlderClockDecidesAndASecondIsAllowed) {
+  const auto asked = base::Time::UnixEpoch() + base::Days(20000);
+  const auto old = asked - base::Milliseconds(1001);
+  EXPECT_FALSE(IsOlderThanItsCreation(asked, asked, asked));
+  EXPECT_FALSE(IsOlderThanItsCreation(asked + base::Seconds(9), asked, asked));
+  EXPECT_FALSE(IsOlderThanItsCreation(asked - base::Seconds(1), asked, asked));
+  EXPECT_TRUE(IsOlderThanItsCreation(old, asked, asked));
+  EXPECT_TRUE(IsOlderThanItsCreation(old, asked, asked + base::Hours(1)));
+  // A server whose clock is an hour behind stamps both alike.
+  const auto behind = asked - base::Hours(1);
+  EXPECT_FALSE(IsOlderThanItsCreation(behind, asked, behind));
+  EXPECT_TRUE(IsOlderThanItsCreation(old - base::Hours(1), asked, behind));
+}
+
+// Somebody who may write in the parent acts between mkdir() and the opening.
+class NewDirectoryTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_TRUE(temp_.CreateUniqueTempDir());
+    parent_ = temp_.GetPath().AppendASCII("parent");
+    MakePrivate(parent_);
+    planted_ = temp_.GetPath().AppendASCII("planted");
+    MakePrivate(planted_);
+  }
+  void TearDown() override {
+    ObjectDirectory::SetFaultOfNewDirectoriesForTesting({});
+  }
+  static void MakePrivate(const base::FilePath& path) {
+    ASSERT_EQ(0, mkdir(path.value().c_str(), 0700)) << path;
+  }
+  // Puts |planted_| where the new directory was made.
+  void ExchangeOnceMade() {
+    ObjectDirectory::SetFaultOfNewDirectoriesForTesting(
+        [this](PublishFence fence, const base::FilePath& path) {
+          if (fence == PublishFence::kDirectoryMade) {
+            EXPECT_TRUE(base::Move(path, temp_.GetPath().AppendASCII("made")));
+            EXPECT_TRUE(base::Move(planted_, path));
+            exchanged_ = path;
+          }
+          return FileStatus::kOk;
+        });
+  }
+  void ExpectRefused() {
+    std::unique_ptr<ObjectDirectory> made;
+    ExchangeOnceMade();
+    EXPECT_EQ(FileStatus::kDenied,
+              ObjectDirectory::Open(parent_.AppendASCII("profile"), true, true,
+                                    &made));
+    EXPECT_FALSE(made);
+    ASSERT_FALSE(exchanged_.empty());
+    // Both are still what and where they were.
+    EXPECT_TRUE(base::DirectoryExists(exchanged_));
+    EXPECT_TRUE(base::DirectoryExists(temp_.GetPath().AppendASCII("made")));
+  }
+  base::ScopedTempDir temp_;
+  base::FilePath parent_, planted_, exchanged_;
+};
+
+TEST_F(NewDirectoryTest, OneWithSomethingInItIsRefusedAndKept) {
+  ASSERT_TRUE(base::WriteFile(planted_.AppendASCII("letter.txt"), "mine"));
+  ExpectRefused();
+  std::string text;
+  EXPECT_TRUE(
+      base::ReadFileToString(exchanged_.AppendASCII("letter.txt"), &text));
+  EXPECT_EQ("mine", text);
+}
+
+TEST_F(NewDirectoryTest, OneWithOtherRightsIsRefused) {
+  ASSERT_EQ(0, chmod(planted_.value().c_str(), 0600));
+  ExpectRefused();
+}
+
+TEST_F(NewDirectoryTest, AnOlderOneIsRefused) {
+  struct statx born;
+  ASSERT_EQ(0, syscall(SYS_statx, AT_FDCWD, planted_.value().c_str(), 0,
+                       STATX_BTIME, &born));
+  if (!(born.stx_mask & STATX_BTIME)) {
+    GTEST_SKIP() << "This filesystem does not say when a file was made.";
+  }
+  base::PlatformThread::Sleep(base::Milliseconds(1500));
+  ExpectRefused();
+}
+
+TEST_F(NewDirectoryTest, AnExchangedParentDoesNotRedirectTheCreation) {
+  const auto moved = temp_.GetPath().AppendASCII("moved");
+  MakePrivate(planted_.AppendASCII("profile"));
+  ObjectDirectory::SetFaultOfNewDirectoriesForTesting(
+      [&](PublishFence fence, const base::FilePath&) {
+        if (fence == PublishFence::kDirectoryMade && !base::PathExists(moved)) {
+          EXPECT_TRUE(base::Move(parent_, moved));
+          EXPECT_TRUE(base::Move(planted_, parent_));
+        }
+        return FileStatus::kOk;
+      });
+  std::unique_ptr<ObjectDirectory> made, child;
+  ASSERT_EQ(FileStatus::kOk,
+            ObjectDirectory::Open(parent_.AppendASCII("profile"), true, true,
+                                  &made));
+  ObjectId name;
+  ASSERT_EQ(FileStatus::kOk, RandomId(&name));
+  ASSERT_EQ(FileStatus::kOk, made->Child(name, true, &child));
+  EXPECT_TRUE(base::PathExists(
+      moved.AppendASCII("profile").AppendASCII(ObjectName(name))));
+  EXPECT_TRUE(base::IsDirectoryEmpty(parent_.AppendASCII("profile")));
+}
+
+TEST_F(NewDirectoryTest, WhatIsThereAlreadyIsNoNewDirectory) {
+  std::unique_ptr<ObjectDirectory> made;
+  EXPECT_EQ(FileStatus::kExists,
+            ObjectDirectory::Open(planted_, true, true, &made));
+  EXPECT_EQ(FileStatus::kIo,
+            ObjectDirectory::Open(temp_.GetPath().AppendASCII("no/profile"),
+                                  true, true, &made));
+  EXPECT_FALSE(made);
 }
 
 TEST(ReadFailureTest, OnlyAShortageSaysNothingAboutTheFile) {

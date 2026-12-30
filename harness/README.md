@@ -137,7 +137,8 @@ mislabelled as browser sockets.
 
 Observe permits/logs outside attempts through the proxy/all-protocol capture;
 enforce drops/logs them. Both seal host services, DNS bypass, QUIC and routed
-IPv6, as in phase 1. The workload's only outside page contact is
+IPv6, as in phase 1. The redirect to the proxy leaves out every address of the
+host, so the seal applies to them on ports 80 and 443 too. The workload's only outside page contact is
 `https://example.com/wakaba-canary`; the separately denied service canary is
 `https://example.com/alloy-guard-canary`. Their paths and consumers must not be
 conflated. Calibration runs before the recorded browser-collection boundary;

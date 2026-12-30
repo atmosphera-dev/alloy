@@ -19,6 +19,7 @@ import sys
 from tempfile import TemporaryDirectory
 import threading
 import time
+from urllib.parse import parse_qs, urlsplit
 
 from ark_media_test import MediaClient, ScratchTracker, environment
 from bundle_interactive_harness import BundleInteractiveRun
@@ -26,6 +27,7 @@ from guest_test_support.media.devices import AudioService
 from guest_test_support.media.input_checks import check_input
 from guest_test_support.media.input_wayland import VirtualSeat
 from guest_test_support.media.selection_fixture import SelectionFixture
+from guest_test_support.report_token import ReportToken
 from workspace import is_build_host, temp_path, validate_output, workspace_path
 
 
@@ -99,7 +101,8 @@ class Fixture:
     def __init__(self, fixture, evidence):
         page = Path(__file__).parent / 'guest_test_support/media'
         logger = (page / 'input_observer.js').read_bytes().replace(b'</script>', b'<\\/script>')
-        self.page = fixture.read_bytes() + b'\n<script>\n' + logger + b'\n</script>\n'
+        self.reports = ReportToken()
+        self.page = self.reports.page(fixture.read_bytes() + b'\n<script>\n' + logger + b'\n</script>\n')
         self.rows = []
         self.evidence = evidence
         self.lock = threading.Lock()
@@ -140,8 +143,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 print(message % args, file=log)
 
     def do_POST(self):
-        if self.path != '/event':
+        url = urlsplit(self.path)
+        if url.path != '/event':
             self.send_error(404)
+            return
+        if not self.fixture.reports.admit(self, parse_qs(url.query).get('report', [''])[0]):
             return
         self.fixture.observe(json.loads(self.rfile.read(int(self.headers['Content-Length']))))
         self.send_response(204)
@@ -640,6 +646,7 @@ def run_layout_in(bundle, guest_out, regular, fixture_path, output, layout, runt
         if bundle:
             for name in ('consumer.log', 'summary.json'):
                 (output / name).write_bytes((result / name).read_bytes())
+        fixture.reports.check()
         return parity_failures + clipboard_failures
 
 

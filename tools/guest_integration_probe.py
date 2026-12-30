@@ -20,6 +20,7 @@ from email.parser import BytesParser
 from email.policy import default as mail_policy
 
 from guest_test_support.display import environment
+from guest_test_support.report_token import ReportToken
 from guest_test_support.session import OwnedProcesses
 from guest_stream_probe import stopped_control, wait_for_buffered_command
 from workspace import validate_output, workspace_path
@@ -104,6 +105,8 @@ class Fixture(http.server.SimpleHTTPRequestHandler):
 
     def do_POST(self):
         if self.path.startswith('/close-race/'):
+            if not self.server.close_race_token.admit(self, self.path.split('/')[2]):
+                return
             self.server.close_race_effect = (self.path, self.rfile.read(int(self.headers['Content-Length'])))
             self.server.close_race_native.set()
             self.send_response(204)
@@ -524,7 +527,8 @@ def popup_drag_retirement(client, base):
 
 
 def close_racing_ui(client, base, server, operation, native_first):
-    token = f'{operation}-{int(native_first)}'
+    server.close_race_token = ReportToken()
+    token = server.close_race_token.value
     server.close_race_native = threading.Event()
     server.close_race_effect = None
     page = client.page(base, 'ui.html?close-race=' + token)
@@ -568,6 +572,7 @@ def close_racing_ui(client, base, server, operation, native_first):
     assert receipt['document'] == document, receipt
     assert receipt['outcome'] == ('accepted' if native_first else 'retired'), receipt
     assert bool(int(receipt['dispatch_us'])) == native_first, receipt
+    server.close_race_token.check()
     assert server.close_race_native.is_set() == native_first, server.close_race_effect
     assert [v for v in client.events if v['event'] == 'interaction' and v['id'] == queued['id']] == [receipt]
     assert client.events.index(receipt) < next(i for i, v in enumerate(client.events) if v['event'] == 'stream-closed')

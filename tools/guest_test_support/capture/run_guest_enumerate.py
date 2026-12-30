@@ -20,6 +20,7 @@ import time
 import urllib.parse
 
 from guest_test_support.display import environment
+from guest_test_support.report_token import ReportToken
 from guest_test_support.session import OwnedProcesses
 import enumerate_rules
 import trace_coverage
@@ -136,6 +137,8 @@ def check_no_native(folder):
 def run_case(spec, out, probe, page_bytes, root):
     mode, tracer_killed = trace_coverage.split_mode(spec)
     case = Case(out, probe, root / spec)
+    reports = ReportToken()
+    page_bytes = reports.page(page_bytes)
     stash_holder = {'body': b'null'}
     result_holder = {'body': None}
 
@@ -145,6 +148,9 @@ def run_case(spec, out, probe, page_bytes, root):
 
         def do_POST(self):
             parsed = urllib.parse.urlparse(self.path)
+            if parsed.path in ('/stash', '/result') and not reports.admit(
+                    self, urllib.parse.parse_qs(parsed.query).get('report', [''])[0]):
+                return
             if parsed.path == '/stash':
                 length = int(self.headers.get('Content-Length', '0'))
                 stash_holder['body'] = self.rfile.read(length)
@@ -217,6 +223,7 @@ def run_case(spec, out, probe, page_bytes, root):
         if tracer_killed:
             trace_coverage.kill_tracer(case.tracer)
         case.wait('title', lambda e: e['value'] == 'ALLOY_ENUM_DONE', timeout=90)
+        reports.check()
         assert result_holder['body'] is not None, 'missing /result POST'
         receipt['page'] = json.loads(result_holder['body'].decode('utf-8'))
         processes = OwnedProcesses(case.process.pid, out)

@@ -180,7 +180,7 @@ when the operation needs what the file does not allow. The app hears nothing of 
 | # | Operation | Needs |
 |---:|---|---|
 | 1 | `read`, `entries`, `child-file`, `child-directory`, `permission` to read | `CanRead()` |
-| 2 | `open-write`, `write`, `truncate`, `close`, `abort`, `remove`, `child-entry`, `rename`, `move`, `permission` to write, everything with `GetCreate()` | `CanWrite()`; for `rename` and `move` also that of the destination |
+| 2 | `open-write`, `write`, `truncate`, `close`, `abort`, `remove`, `child-entry`, `rename`, `move`, `permission` to write, everything with `GetCreate()` | `CanWrite()`; for `rename` and `move` also that of the destination, which has to belong to the same document |
 | 3 | `stat`, `compare`, `resolve` | Nothing |
 | 4 | Any other kind | Always denied |
 

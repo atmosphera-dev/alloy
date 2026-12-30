@@ -913,7 +913,10 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
         }
         const auto destination = String(request->details, "destination");
         if (!destination.empty()) {
-          request->destination = files_->Find(destination);
+          // A file of another view answers on that view's callback sequence only, so
+          // nothing here may ask it whether it can be changed.
+          request->destination = ChangesDestination(String(request->details, "operation"))
+              ? files_->Find(destination, owner) : files_->Find(destination);
           if (!request->destination) {
             lock.unlock(); request->Deny(); return;
           }

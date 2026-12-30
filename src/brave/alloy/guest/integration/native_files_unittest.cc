@@ -17,6 +17,7 @@
 #include "base/files/file_util.h"
 #include "base/files/scoped_file.h"
 #include "base/files/scoped_temp_dir.h"
+#include "base/memory/raw_ptr.h"
 #include "base/task/thread_pool.h"
 #include "base/task/bind_post_task.h"
 #include "base/task/single_thread_task_runner.h"
@@ -143,9 +144,9 @@ class JoinedFile final : public AlloyGuestFile {
  public:
   using OperationCallback = base::RepeatingCallback<void(CefRefPtr<AlloyGuestFileOperation>)>;
   JoinedFile(Metadata metadata, OperationCallback operation,
-      base::RepeatingCallback<void(std::string, bool)> destroyed)
+      base::RepeatingCallback<void(std::string, bool)> destroyed, std::atomic<int>* getters)
       : metadata_(std::move(metadata)), operation_(std::move(operation)),
-        destroyed_(std::move(destroyed)) {}
+        destroyed_(std::move(destroyed)), getters_(getters) {}
   CefString GetIdentifier() override {
     callback_thread_ = std::this_thread::get_id();
     return metadata_.identity;
@@ -155,8 +156,8 @@ class JoinedFile final : public AlloyGuestFile {
   }
   CefString GetName() override { return metadata_.name; }
   bool IsDirectory() override { return metadata_.directory; }
-  bool CanRead() override { return metadata_.readable; }
-  bool CanWrite() override { return metadata_.writable; }
+  bool CanRead() override { ++*getters_; return metadata_.readable; }
+  bool CanWrite() override { ++*getters_; return metadata_.writable; }
   uint64_t GetSize() override { return metadata_.size; }
   int64_t GetModifiedTimeMs() override { return metadata_.modified_ms; }
   CefString GetMimeType() override { return metadata_.mime; }
@@ -171,6 +172,7 @@ class JoinedFile final : public AlloyGuestFile {
   const Metadata metadata_;
   const OperationCallback operation_;
   const base::RepeatingCallback<void(std::string, bool)> destroyed_;
+  const raw_ptr<std::atomic<int>> getters_;  // How often a permission was asked for.
   std::thread::id callback_thread_;
   IMPLEMENT_REFCOUNTING(JoinedFile);
 };
@@ -233,6 +235,10 @@ class GuestJoinedFilesTest : public ChromeRenderViewHostTestHarness {
             EXPECT_EQ(ProviderResult::kOk, result);
           })) return uint64_t{0};
       return id;
+    };
+    endpoint.shared_state = [this](Feature, std::function<std::shared_ptr<ExtensionClientState>()> make) {
+      if (!session_state_) session_state_ = make();
+      return session_state_;
     };
     client_ = MakeClient(std::move(endpoint));
     handler_ = new JoinedFileHandler(
@@ -309,7 +315,42 @@ class GuestJoinedFilesTest : public ChromeRenderViewHostTestHarness {
   CefRefPtr<AlloyGuestFile> AppFile(Metadata metadata) {
     return new JoinedFile(std::move(metadata), base::BindPostTask(ui_, operations_.GetRepeatingCallback()),
         base::BindPostTask(ui_, base::BindRepeating(&GuestJoinedFilesTest::RecordDestruction,
-            base::Unretained(this))));
+            base::Unretained(this))), &getters_);
+  }
+  // Another view of the session, with a worker of its own, in which the app selected |entry|.
+  // Its guest only takes what the client sends. Returns the token, and the view to retire.
+  std::pair<std::string, std::shared_ptr<ExtensionSink>> SelectInAnotherView(const Metadata& entry) {
+    const Owner owner{2, 1, 1, 1};
+    base::test::TestFuture<std::string> entries;
+    base::test::TestFuture<CefRefPtr<AlloyGuestFileSelection>> selection;
+    std::shared_ptr<ExtensionSink> sink;
+    ExtensionEndpoint endpoint;
+    endpoint.attach = [&](Feature, std::shared_ptr<ExtensionSink> attached) {
+      sink = std::move(attached); sink->OwnerChanged(owner); return true;
+    };
+    endpoint.call = [](Feature, std::string, std::string, ExtensionCompletion) { return true; };
+    endpoint.owned_call = [ui = ui_, sent = base::BindPostTask(ui_, entries.GetRepeatingCallback())](
+        Feature, Owner, std::string operation, std::string payload, ExtensionCompletion reply) {
+      if (operation == "append") { sent.Run(std::move(payload)); return true; }
+      return ui->PostTask(FROM_HERE, base::BindOnce(
+          [](ExtensionCompletion reply) { reply(ProviderResult::kOk, 42, {}); }, std::move(reply)));
+    };
+    endpoint.shared_state = [this](Feature, std::function<std::shared_ptr<ExtensionClientState>()>) {
+      return session_state_;
+    };
+    auto client = MakeClient(std::move(endpoint));
+    EXPECT_TRUE(client->Start(new JoinedFileHandler(
+        base::BindPostTask(ui_, selection.GetRepeatingCallback()), base::DoNothing(), base::DoNothing())));
+    std::string request;
+    EXPECT_TRUE(PackFields({"1", "select-files", R"({"mode":"open","generation":"5"})", "0", ""}, &request));
+    sink->Event(owner, "request", std::move(request));
+    EXPECT_TRUE(selection.Take()->Complete({AppFile(entry)}, "joined-files", 7));
+    std::vector<std::string> fields;
+    EXPECT_TRUE(UnpackFields(entries.Take(), 4, &fields));
+    const auto body = base::JSONReader::ReadDict(fields[3], base::JSON_PARSE_RFC);
+    const auto* token = body ? (*body->FindList("entries"))[0].GetDict().FindString("capability") : nullptr;
+    EXPECT_TRUE(token);
+    return {token ? *token : std::string(), std::move(sink)};
   }
   std::optional<Cap::Entries> Select(const std::vector<Metadata>& entries) {
     base::test::TestFuture<std::optional<Cap::Entries>> selected;
@@ -391,6 +432,8 @@ class GuestJoinedFilesTest : public ChromeRenderViewHostTestHarness {
   base::test::TestFuture<CefRefPtr<AlloyGuestFileSelection>> selections_;
   base::test::TestFuture<CefRefPtr<AlloyGuestFileOperation>> operations_;
   std::atomic<uint64_t> next_action_{0};
+  std::atomic<int> getters_{0};
+  std::shared_ptr<ExtensionClientState> session_state_;
   std::map<std::string, unsigned> releases_, destroyed_;
   std::vector<std::string> native_endings_, app_endings_;
   base::OnceClosure after_completed_;
@@ -557,6 +600,32 @@ TEST_F(GuestJoinedFilesTest, TheAppIsNeverAskedForWhatItsFileDoesNotAllow) {
     SCOPED_TRACE(operation);
     EXPECT_EQ("denied", Forge(both, operation));
   }
+}
+
+TEST_F(GuestJoinedFilesTest, NothingAsksAFileOfAnotherViewWhetherItCanBeChanged) {
+  auto mine = Entry(), other = Entry(); other.name = "other-view";
+  auto selected = Select({mine});
+  ASSERT_TRUE(selected);
+  const auto file = selected->front()->metadata().capability;
+  const auto [token, view] = SelectInAnotherView(other);
+  const auto to = [&token] { base::DictValue details; details.Set("destination", token); return details; };
+  for (const char* operation : {"rename", "move"}) {
+    SCOPED_TRACE(operation);
+    getters_ = 0;
+    EXPECT_EQ("none", Forge(file, operation, to()));
+    EXPECT_EQ(0, getters_);
+  }
+  // These look across views, as before, and ask it for nothing.
+  for (const char* operation : {"compare", "resolve"}) {
+    SCOPED_TRACE(operation);
+    getters_ = 0;
+    EXPECT_EQ("asked", Forge(file, operation, to()));
+    EXPECT_EQ(0, getters_);
+  }
+  view->Retire();
+  view->Wait();
+  base::RunLoop().RunUntilIdle();
+  EXPECT_EQ(1u, destroyed_["other-view"]);
 }
 
 TEST_F(GuestJoinedFilesTest, TheAppHearsNothingOfARefusedOperation) {

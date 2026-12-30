@@ -473,7 +473,7 @@ def regular_retirement(seat, ready, env, fixture, path, case):
     def resize(_):
         sway_command(env, '[app_id="alloy-m4-reference"] floating enable, resize set 850 480')
         resized = wait(lambda: next((r for r in fixture.events(path) if r['type'] == 'resized' and
-                                     r['seq'] > held['seq'] and r['size'] == [1700, 960]), None), case)
+                                     r['seq'] > held['seq'] and r['size'] == [850, 480]), None), case)
         await_input_target(seat, fixture, path, case, resized['seq'], 500, 200)
 
     balanced = check_held_key(seat, fixture, path, case, resize)

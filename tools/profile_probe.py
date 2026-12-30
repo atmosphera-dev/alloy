@@ -496,6 +496,12 @@ class Fixture(http.server.ThreadingHTTPServer):
         return self.tls.wrap_socket(connection, server_side=True,
                                     do_handshake_on_connect=False), peer
 
+    def server_close(self):
+        """Every user ends with this, also after a failure. Then the history is written, once."""
+        super().server_close()
+        with self.lock:
+            save(self.evidence/'server.json', self.events)
+
     def close_pool(self):
         time.sleep(.1)
         with self.lock:
@@ -558,7 +564,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 proof['cdnToken']=secrets.token_hex(16)
         with self.server.lock:
             self.server.events.append(proof)
-            save(self.server.evidence / 'server.json', self.server.events)
         close = path.startswith('/ticket-') or '/page/ticket-' in path or path == '/close-pool'
         kind = 'application/json'
         body = json.dumps(proof).encode()

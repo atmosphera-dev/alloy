@@ -15,7 +15,9 @@ not change existing Cef wrapper names. These APIs may evolve while experimental.
 Existing paths are refused. The profile is made beside `path`, in a directory whose
 name begins with `.alloy-creating-`, and moved to `path` once it is complete. If the
 app ends before that, nothing is at `path`, and the next creation there removes what
-was left. Such names are refused as a `path`. `AlloyOpenProfile(path)` opens an existing profile
+was left. Such names are refused as a `path`. If another directory takes the place of
+the new one while it is made, the creation is refused as far as Linux lets Alloy tell,
+and nothing in there is changed. `AlloyOpenProfile(path)` opens an existing profile
 while locked, reading only public bootstrap parameters. `UnlockWithPassword`
 authenticates/decrypts the profile and returns false on failure; it never selects
 another source or substitutes a fresh profile. `Lock` flushes completed writes,

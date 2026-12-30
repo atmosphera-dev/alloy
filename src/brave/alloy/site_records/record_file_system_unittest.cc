@@ -227,6 +227,33 @@ TEST_F(ProfileCreationTest, ACreationNeverTouchesACompletedProfile) {
   EXPECT_EQ(std::set<std::string>{"profile"}, Names());
 }
 
+TEST_F(ProfileCreationTest, ADirectoryPutInThePlaceOfTheNewOneIsLeftAlone) {
+  std::shared_ptr<RecordFileSystem> files;
+  const auto mine = temp_.GetPath().AppendASCII("mine");
+  ASSERT_TRUE(base::CreateDirectoryAndGetError(mine, nullptr));
+  ASSERT_TRUE(base::SetPosixFilePermissions(mine, 0700));
+  ASSERT_TRUE(base::WriteFile(mine.AppendASCII("letter.txt"), "mine"));
+  const auto unfinished = ObjectDirectory::UnfinishedPlace(path_);
+  ObjectDirectory::SetFaultOfNewDirectoriesForTesting(
+      [&](PublishFence fence, const base::FilePath& path) {
+        if (fence == PublishFence::kDirectoryMade && path == unfinished) {
+          EXPECT_TRUE(base::DeleteFile(unfinished));
+          EXPECT_TRUE(base::Move(mine, unfinished));
+        }
+        return FileStatus::kOk;
+      });
+  EXPECT_EQ(FileStatus::kDenied,
+            RecordFileSystem::Create(path_, TestProfileKey(), {}, &files));
+  ObjectDirectory::SetFaultOfNewDirectoriesForTesting({});
+  EXPECT_FALSE(files);
+  EXPECT_FALSE(base::PathExists(path_));
+  EXPECT_FALSE(base::PathExists(unfinished.AppendASCII("root")));
+  std::string text;
+  EXPECT_TRUE(
+      base::ReadFileToString(unfinished.AppendASCII("letter.txt"), &text));
+  EXPECT_EQ("mine", text);
+}
+
 TEST_F(ProfileCreationTest, ALongNameIsAPlaceLikeAnyOther) {
   std::shared_ptr<RecordFileSystem> files;
   const auto path = temp_.GetPath().AppendASCII(std::string(255, 'p'));

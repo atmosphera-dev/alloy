@@ -19,6 +19,7 @@
 #include "base/files/file_path.h"
 #include "base/functional/function_ref.h"
 #include "base/memory/raw_ptr.h"
+#include "base/time/time.h"
 
 namespace alloy::site_records {
 
@@ -159,6 +160,9 @@ enum class PublishFence {
   kObsoleteDirectorySynced,
   kRecordDirectoryUnlinked,
   kRecordDirectorySynced,
+  // A directory was made and is not opened yet. Nothing is written here, so this
+  // step cannot fail: the answer is ignored.
+  kDirectoryMade,
   // A new profile has a directory, is complete, or is in its place.
   kProfileStarted,
   kProfileComplete,
@@ -166,6 +170,13 @@ enum class PublishFence {
   // What is left of an earlier creation is locked, and not looked at yet.
   kUnfinishedLocked,
 };
+
+// Whether a directory is too old to be the one that a mkdir() just made. |asked|
+// was read before that call, |parent_changed| is what it left in the parent: a
+// file server has a clock of its own, and both stand on the same one.
+bool IsOlderThanItsCreation(base::Time born,
+                            base::Time asked,
+                            base::Time parent_changed);
 
 // Used by fault-injection tests; the production default is empty. The path is
 // an opaque physical object, never a native filename or domain. Runs on the

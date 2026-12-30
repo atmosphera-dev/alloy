@@ -14,7 +14,9 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 #include "base/check_op.h"
@@ -101,6 +103,13 @@ FileStatus WriteError() {
 
 }  // namespace
 
+bool IsOlderThanItsCreation(base::Time born,
+                            base::Time asked,
+                            base::Time parent_changed) {
+  // Some filesystems keep whole seconds only.
+  return born < std::min(asked, parent_changed) - base::Seconds(1);
+}
+
 FileStatus ReadFailure(int error) {
   switch (error) {
     case EMFILE:
@@ -114,16 +123,95 @@ FileStatus ReadFailure(int error) {
 
 namespace {
 
+// Makes |name| in the held |parent|. |asked| gets the time before that, from the
+// clock that stamps files.
+FileStatus MakeDirectory(int parent, const std::string& name, base::Time* asked) {
+  timespec now;
+  if (clock_gettime(CLOCK_REALTIME_COARSE, &now) != 0) {
+    return FileStatus::kIo;
+  }
+  *asked = base::Time::FromTimeSpec(now);
+  if (mkdirat(parent, name.c_str(), 0700) != 0) {
+    return errno == EEXIST ? FileStatus::kExists : FileStatus::kIo;
+  }
+  return FileStatus::kOk;
+}
+
+// Nothing says that an opened directory is the one just made, because mkdir()
+// gives no handle. Another one that took its place is refused as far as it shows.
+FileStatus CheckJustMade(int parent, int directory, base::Time asked) {
+  struct stat made, above;
+  if (fstat(directory, &made) != 0 || fstat(parent, &above) != 0) {
+    return FileStatus::kIo;
+  }
+  if (made.st_uid != geteuid() || (made.st_mode & 0777) != 0700) {
+    return FileStatus::kDenied;
+  }
+  // Not every filesystem remembers when a file was made.
+  struct statx born;
+  if (syscall(SYS_statx, directory, "", AT_EMPTY_PATH, STATX_BTIME, &born) ==
+          0 &&
+      (born.stx_mask & STATX_BTIME) &&
+      IsOlderThanItsCreation(
+          base::Time::FromTimeSpec({static_cast<time_t>(born.stx_btime.tv_sec),
+                                    static_cast<long>(born.stx_btime.tv_nsec)}),
+          asked, base::Time::FromTimeSpec(above.st_mtim))) {
+    return FileStatus::kDenied;
+  }
+  const int copy = HANDLE_EINTR(
+      openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+  if (copy < 0) {
+    return ReadFailure(errno) == FileStatus::kTryAgain ? FileStatus::kTryAgain
+                                                       : FileStatus::kIo;
+  }
+  DIR* stream = fdopendir(copy);
+  if (!stream) {
+    close(copy);
+    return FileStatus::kIo;
+  }
+  auto status = FileStatus::kOk;
+  errno = 0;
+  while (const auto* entry = readdir(stream)) {
+    const std::string_view name(entry->d_name);
+    if (name != "." && name != "..") {
+      status = FileStatus::kDenied;
+      break;
+    }
+  }
+  if (status == FileStatus::kOk && errno != 0) {
+    status = FileStatus::kIo;
+  }
+  closedir(stream);
+  return status;
+}
+
 FileStatus OpenDirectory(const base::FilePath& path,
                           bool create,
                           bool exclusive_owner,
+                          const FileFault& fault,
                           base::File* directory) {
-  if (create && mkdir(path.value().c_str(), 0700) != 0) {
-    return errno == EEXIST ? FileStatus::kExists : FileStatus::kIo;
+  base::File parent;
+  base::Time asked;
+  if (create) {
+    parent = base::File(HANDLE_EINTR(open(path.DirName().value().c_str(),
+                                          O_PATH | O_DIRECTORY | O_CLOEXEC)));
+    if (!parent.IsValid()) {
+      return FileStatus::kIo;
+    }
+    const auto status = MakeDirectory(parent.GetPlatformFile(),
+                                      path.BaseName().value(), &asked);
+    if (status != FileStatus::kOk) {
+      return status;
+    }
+    if (fault) {
+      std::ignore = fault(PublishFence::kDirectoryMade, path);
+    }
   }
-  base::File opened(HANDLE_EINTR(open(path.value().c_str(),
-                                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW |
-                                        O_CLOEXEC)));
+  constexpr int kFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+  base::File opened(HANDLE_EINTR(
+      create ? openat(parent.GetPlatformFile(), path.BaseName().value().c_str(),
+                      kFlags)
+             : open(path.value().c_str(), kFlags)));
   if (!opened.IsValid()) {
     return errno == ENOENT ? FileStatus::kNotFound : FileStatus::kIo;
   }
@@ -135,6 +223,14 @@ FileStatus OpenDirectory(const base::FilePath& path,
   if (exclusive_owner &&
       flock(opened.GetPlatformFile(), LOCK_EX | LOCK_NB) != 0) {
     return FileStatus::kBusy;
+  }
+  // After the lock: whoever had it can have completed a profile in there.
+  if (create) {
+    const auto status = CheckJustMade(parent.GetPlatformFile(),
+                                      opened.GetPlatformFile(), asked);
+    if (status != FileStatus::kOk) {
+      return status == FileStatus::kTryAgain ? FileStatus::kIo : status;
+    }
   }
   *directory = std::move(opened);
   return FileStatus::kOk;
@@ -352,7 +448,8 @@ FileStatus ObjectDirectory::Open(const base::FilePath& path,
                                   bool exclusive_owner,
                                   std::unique_ptr<ObjectDirectory>* out) {
   base::File directory;
-  const auto status = OpenDirectory(path, create, exclusive_owner, &directory);
+  const auto status = OpenDirectory(path, create, exclusive_owner,
+                                    FaultOfNewDirectories(), &directory);
   if (status != FileStatus::kOk) {
     return status;
   }
@@ -366,9 +463,15 @@ FileStatus ObjectDirectory::Child(const ObjectId& name,
                                    bool create,
                                    std::unique_ptr<ObjectDirectory>* out) {
   const std::string physical = ObjectName(name);
-  if (create && mkdirat(directory_.GetPlatformFile(), physical.c_str(), 0700) !=
-                    0) {
-    return errno == EEXIST ? FileStatus::kExists : FileStatus::kIo;
+  base::Time asked;
+  if (create) {
+    const auto status =
+        MakeDirectory(directory_.GetPlatformFile(), physical, &asked);
+    if (status != FileStatus::kOk) {
+      return status;
+    }
+    std::ignore =
+        Fault(PublishFence::kDirectoryMade, path_.AppendASCII(physical));
   }
   base::File child;
   const auto opened = Patiently([&] {
@@ -387,6 +490,15 @@ FileStatus ObjectDirectory::Child(const ObjectId& name,
   if (fstat(child.GetPlatformFile(), &st) != 0 || st.st_uid != geteuid() ||
       (st.st_mode & 0077) != 0) {
     return FileStatus::kDenied;
+  }
+  if (create) {
+    const auto status = Patiently([&] {
+      return CheckJustMade(directory_.GetPlatformFile(),
+                           child.GetPlatformFile(), asked);
+    });
+    if (status != FileStatus::kOk) {
+      return status;
+    }
   }
   auto result = std::unique_ptr<ObjectDirectory>(
       new ObjectDirectory(path_.AppendASCII(physical), std::move(child)));

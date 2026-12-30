@@ -20,7 +20,9 @@ python3 tools/check_upstream_pins.py --target <chromium-tag> --write candidate-p
 `--json` gives machine-readable output. `--branches` limits discovery to the
 listed CEF branch heads. `--check` exits 0 if there is no newer match, 2 when
 there is one, and 1 on error. The checker writes no file unless asked. Compare
-the candidate with [`pins.json`](../pins.json) before using it.
+the candidate with [`pins.json`](../pins.json) before using it. Of Brave, only
+releases whose name begins with "Release" count. One that is still a prerelease
+is named as "not final yet" and never selected.
 
 Review Brave's Node and pnpm requirements and the pinned `brave_depot_tools`
 revision. The checker retains compatible versions and reports any proposed

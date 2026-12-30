@@ -18,7 +18,7 @@ class LinuxSdkTest(unittest.TestCase):
         self.root = Path(temporary.name)
         self.out = self.root / 'src/out/Release_Alloy'
         self.cef = self.root / 'src/cef'
-        self.stage = self.root / 'alloy-0.3.5-linux-x64'
+        self.stage = self.root / 'alloy-0.3.7-beta.1-linux-x64'
         self.stage.mkdir()
 
     def write(self, path, text='fixture'):
@@ -63,7 +63,7 @@ class LinuxSdkTest(unittest.TestCase):
                    '#endif\n')
         pins = json.loads((Path(sdk.__file__).resolve().parents[1] / 'pins.json').read_text())
         version = sdk.sdk_version(path, pins)
-        self.assertEqual(version['alloy'], '0.3.5')
+        self.assertEqual(version['alloy'], '0.3.7-beta.1')
         self.assertEqual(version['chromium'], '160.0.8195.60')
         self.assertEqual(version['cef_commit'], pins['cef']['revision'])
         self.assertEqual(version['cef_version'], '160.0.0-HEAD.1+g2ac1e63+chromium-160.1.102.0')

@@ -3004,3 +3004,15 @@ diff --git a/v8/src/flags/flag-definitions.h b/v8/src/flags/flag-definitions.h
 +#undef ALLOY_DEFINE_PERF_PROF_BOOL
 +#undef ALLOY_DEFINE_STRING
 +#undef ALLOY_DEFINE_INT
+diff --git a/v8/src/logging/log.cc b/v8/src/logging/log.cc
+--- a/v8/src/logging/log.cc
++++ b/v8/src/logging/log.cc
+@@ -1264,7 +1264,7 @@ void V8FileLogger::ProfilerBeginEvent() {
+   VMStateIfMainThread<LOGGING> state(isolate_);
+   MSG_BUILDER();
+   msg << "profiler" << kNext << "begin" << kNext
+-      << v8_flags.prof_sampling_interval;
++      << static_cast<int>(v8_flags.prof_sampling_interval);
+   msg.WriteToLogFile();
+ }
+ 

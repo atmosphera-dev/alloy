@@ -78,6 +78,12 @@ struct SitePrefStore::Request {
   explicit Request(Kind kind) : kind(kind) {}
   // Answers from what is stored. Changes nothing, also during a deletion of all sites.
   static bool OnlyReads(Kind kind) { return kind == kQuery || kind == kList || kind == kSize; }
+  // Whether the end of this site's record outdates the request. App choices are one list
+  // that was made from what all sites had, so its owner has to make it again.
+  bool DependsOn(std::string_view domain) const {
+    return kind == kPreferred || Domain(site) == domain ||
+           std::ranges::any_of(embeds, [&](const GURL& embed) { return Domain(embed) == domain; });
+  }
   base::UnguessableToken admission;
   base::UnguessableToken since;  // The admission it counts for, if not the current one.
   uint64_t mutation = 0;
@@ -556,11 +562,11 @@ void SitePrefStore::Retired(std::unique_ptr<Request> request, State state) {
   for (auto [key, value] : retained) next.SetValue(key, std::move(value));
   dirty_ = mutation_ != request->mutation;
   if (!dirty_) dirty_keys_.clear();
-  RetireAdmission();
-  request->admission = admission_;
-  request->retired = true;
   in_teardown_ = true;
   retiring_record_ = Domain(request->site);
+  RetireSite(retiring_record_);
+  request->admission = admission_;
+  request->retired = true;
   Install(&next, true, true);
   const auto ticket = state.ticket;
   auto teardown = std::move(request->teardown);
@@ -895,6 +901,12 @@ void SitePrefStore::AdvanceRevision(std::string_view key) {
   if (found != revisions_.end()) found->second = base::UnguessableToken::Create();
 }
 void SitePrefStore::RetireAdmission() { admission_ = base::UnguessableToken::Create(); }
+void SitePrefStore::RetireSite(std::string_view domain) {
+  const auto before = admission_;
+  RetireAdmission();
+  for (auto& waiting : requests_)
+    if (waiting->admission == before && !waiting->DependsOn(domain)) waiting->admission = admission_;
+}
 SitePrefStore::PreferredVersion SitePrefStore::preferred_version() const { return Version(kPreferredApps); }
 bool SitePrefStore::PreferredAdmission(const PreferredVersion& version) const {
   return initialized_ && Admitted() && version.admission == admission_;

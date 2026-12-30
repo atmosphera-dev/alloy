@@ -714,6 +714,107 @@ TEST_F(SitePrefStoreAsyncTest, DeleteRetiresTheOldQueuedAdmissionBeforeFreshOper
   EXPECT_FALSE(store_->IsConsideredFirstParty(a_, c_));
 }
 
+TEST_F(SitePrefStoreAsyncTest, WhatWaitsForOtherSitesOutlivesADeletion) {
+  Initialize();
+  const GURL d("https://delta.test/");
+  for (const auto& site : {a_, b_, c_}) ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(site, {d}));
+  std::vector<std::pair<std::string, FileStatus>> answers;
+  const auto answer = [&](std::string name) {
+    return base::BindLambdaForTesting([&answers, name](FileStatus status) { answers.emplace_back(name, status); });
+  };
+  const auto remove = [&](const GURL& site) {
+    store_->DeleteSiteAsync(site, base::DoNothing(), base::BindOnce(
+        [](SitePrefStore::Completion done, FileStatus status, RecordDeletion) {
+          std::move(done).Run(status);
+        }, SitePrefStore::Completion(answer(std::string(site.host())))));
+  };
+  std::vector<std::string> embeds, listed, sized;
+  remove(a_); remove(b_);
+  store_->SetFirstPartyEmbedsAsync(c_, {GURL("https://other.test/")}, answer("set"));
+  store_->GetFirstPartyEmbedsAsync(c_, base::BindLambdaForTesting(
+      [&](FileStatus status, std::vector<std::string> domains) { answers.emplace_back("get", status); embeds = domains; }));
+  store_->RecordVisitAsync(d, 1234567);
+  store_->ListRecordsAsync(base::BindLambdaForTesting([&](FileStatus status, std::vector<RecordInfo> records) {
+    answers.emplace_back("list", status);
+    for (const auto& record : records) listed.push_back(record.domain);
+  }));
+  store_->GetRecordSizeAsync(c_, store_->admission(), base::BindLambdaForTesting(
+      [&](FileStatus status, std::string domain, uint64_t) { answers.emplace_back("size", status); sized = {domain}; }));
+  EXPECT_TRUE(answers.empty());
+  tasks_.RunUntilIdle();
+  const auto ok = FileStatus::kOk;
+  EXPECT_EQ((std::vector<std::pair<std::string, FileStatus>>{{"alpha.test", ok}, {"beta.test", ok}, {"set", ok},
+      {"get", ok}, {"list", ok}, {"size", ok}}), answers);
+  std::ranges::sort(listed);
+  EXPECT_EQ((std::vector<std::string>{"delta.test", "gamma.test"}), listed);
+  EXPECT_EQ((std::vector<std::string>{"other.test"}), embeds);
+  EXPECT_EQ((std::vector<std::string>{"gamma.test"}), sized);
+}
+
+TEST_F(SitePrefStoreAsyncTest, ADeletionOfAllSitesOutlivesTheDeletionBeforeIt) {
+  Initialize();
+  for (const auto& site : {a_, b_, c_}) ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(site, {}));
+  for (const auto& site : {a_, b_, c_}) store_->RecordVisitAsync(site, 1234567);
+  tasks_.RunUntilIdle(); ASSERT_EQ(3u, Domains().size());
+  std::vector<FileStatus> answers;
+  store_->DeleteSiteAsync(a_, base::DoNothing(), base::BindLambdaForTesting(
+      [&](FileStatus status, RecordDeletion) { answers.push_back(status); }));
+  store_->DeleteAllSitesWithTeardownAsync(base::BindLambdaForTesting(
+      [&](GURL, SitePrefStore::Completion done) { std::move(done).Run(FileStatus::kOk); }),
+      base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) { answers.push_back(status); }));
+  tasks_.RunUntilIdle();
+  EXPECT_EQ((std::vector{FileStatus::kOk, FileStatus::kOk}), answers);
+  EXPECT_TRUE(Domains().empty());
+}
+
+TEST_F(SitePrefStoreAsyncTest, WhatWaitsForADeletedSiteDoesNotReachItsNextRecord) {
+  Initialize();
+  ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(a_, {b_}));
+  ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(c_, {b_}));
+  RecordInfo next;
+  std::vector<FileStatus> answers;
+  const auto answer = [&](FileStatus status) { answers.push_back(status); };
+  store_->DeleteSiteAsync(a_, base::DoNothing(), base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) {
+    answers.push_back(status);
+    // The site is visited again before anything that waits has its turn.
+    EXPECT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), true, &next));
+  }));
+  store_->DeleteSiteAsync(a_, base::BindLambdaForTesting([&] { ADD_FAILURE() << "took the next record"; }),
+      base::BindLambdaForTesting([&](FileStatus status, RecordDeletion) { answers.push_back(status); }));
+  store_->SetFirstPartyEmbedsAsync(a_, {c_}, base::BindLambdaForTesting(answer));
+  store_->SetFirstPartyEmbedsAsync(c_, {b_, a_}, base::BindLambdaForTesting(answer));
+  store_->PublishPreferredAppsAsync(store_->preferred_version(), {}, base::BindLambdaForTesting(
+      [&](FileStatus status, SitePrefStore::PreferredVersion) { answers.push_back(status); }));
+  tasks_.RunUntilIdle();
+  const auto no = FileStatus::kCancelled;
+  // App choices are refused as outdated, for a reason of their own.
+  EXPECT_EQ((std::vector{FileStatus::kOk, no, no, no, FileStatus::kBusy}), answers);
+  RecordInfo left;
+  ASSERT_EQ(FileStatus::kOk, files_->ResolveRecord(a_, url::Origin::Create(a_), false, &left));
+  EXPECT_EQ(next.generation, left.generation);
+  EXPECT_FALSE(store_->IsConsideredFirstParty(c_, a_)); EXPECT_TRUE(store_->IsConsideredFirstParty(c_, b_));
+}
+
+TEST_F(SitePrefStoreAsyncTest, AWaitingDeletionDoesNotReachAProfileThatWasOpenedAgain) {
+  Initialize();
+  for (const auto& site : {a_, b_}) ASSERT_EQ(FileStatus::kOk, store_->SetFirstPartyEmbeds(site, {c_}));
+  SitePrefStore::Completion resume;
+  std::vector<FileStatus> answers;
+  const auto answer = [&](FileStatus status, RecordDeletion) { answers.push_back(status); };
+  store_->DeleteSiteWithTeardownAsync(a_, base::BindLambdaForTesting(
+      [&](SitePrefStore::Completion next) { resume = std::move(next); }), base::BindLambdaForTesting(answer));
+  store_->DeleteSiteAsync(b_, base::BindLambdaForTesting([&] { ADD_FAILURE() << "ran after the lock"; }),
+      base::BindLambdaForTesting(answer));
+  tasks_.RunUntilIdle(); ASSERT_TRUE(resume); ASSERT_TRUE(answers.empty());
+  ASSERT_EQ(FileStatus::kOk, files_->Lock());
+  std::shared_ptr<RecordFileSystem> fresh;
+  ASSERT_EQ(FileStatus::kOk, RecordFileSystem::Open(path_, AsyncKey(), &fresh));
+  std::move(resume).Run(FileStatus::kOk); tasks_.RunUntilIdle();
+  EXPECT_EQ((std::vector{FileStatus::kCancelled, FileStatus::kCancelled}), answers);
+  RecordInfo record;
+  EXPECT_EQ(FileStatus::kOk, fresh->ResolveRecord(b_, url::Origin::Create(b_), false, &record));
+}
+
 TEST_F(SitePrefStoreAsyncTest, PendingInitializationAndEveryQueuedWriteRefuseALockedGeneration) {
   int cancelled = 0;
   store_->InitializeAsync(base::BindLambdaForTesting([&](FileStatus status) {

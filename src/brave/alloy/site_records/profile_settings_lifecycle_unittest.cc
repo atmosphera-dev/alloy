@@ -908,6 +908,23 @@ TEST_F(SiteStoreLifecycleTest, DeletionIsAcknowledgedAfterTheSiteStoresAreClosed
   EXPECT_EQ(10u, StoredLength(*other));
 }
 
+TEST_F(SiteStoreLifecycleTest, TwoSitesDeletedInARowAreBothGone) {
+  shard_ = OpenStore(a_);
+  auto other = OpenStore(b_);
+  ASSERT_EQ(FileStatus::kOk, Write(*shard_, "first"));
+  ASSERT_EQ(FileStatus::kOk, Write(*other, "second"));
+  std::vector<alloy_site_settings_result_t> replies;
+  for (const auto& site : {a_, b_})
+    ASSERT_TRUE(profile_->DeleteSiteRecord(site.spec(), new DeletionReply(
+        [&](alloy_site_settings_result_t result) { replies.push_back(result); })));
+  shard_ = nullptr;
+  other = nullptr;
+  tasks_.RunUntilIdle();
+  EXPECT_EQ((std::vector{ALLOY_SETTINGS_OK, ALLOY_SETTINGS_OK}), replies);
+  EXPECT_EQ(std::nullopt, StoredLength(*OpenStore(a_)));
+  EXPECT_EQ(std::nullopt, StoredLength(*OpenStore(b_)));
+}
+
 // Damage closes the files at once, on whichever sequence finds it. The pages end
 // later, and until then a navigation can ask for a service for the first time.
 TEST_F(ProfileSettingsLifecycleTest, FilesClosedByDamageLeaveThePagesTheirServices) {

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 
 import copy
+import io
 import json
 from pathlib import Path
 import sys
@@ -99,23 +100,53 @@ class CheckUpstreamPinsTest(unittest.TestCase):
         self.assertEqual(self.checker.candidate_tooling(current, brave)['brave_depot_tools'],
                          'd' * 40)
 
-    def test_only_published_stable_brave_tags_are_candidates(self):
-        chromium_tag = '158.0.8127.108'
-        unpublished = brave_record(chromium_tag, 'v1.101.2')
-        prerelease = brave_record(chromium_tag, 'v1.100.63')
-        stable = brave_record(chromium_tag, 'v1.100.62')
-        wrong_chromium = brave_record('158.0.8127.109', 'v1.101.3')
-        responses = [
-            HTTPError('https://api.github.com/', 404, 'not found', None, None),
-            json.dumps(dict(tag_name=prerelease['tag'], draft=False, prerelease=True,
-                            published_at='2026-12-02T11:00:00Z')),
-            json.dumps(dict(tag_name=stable['tag'], draft=False, prerelease=False,
-                            published_at='2026-12-02T11:00:00Z')),
-        ]
-        with patch.object(self.checker, 'fetch_text', side_effect=responses) as fetch:
-            self.assertEqual(self.checker.published_brave_records(
-                [stable, prerelease, unpublished, wrong_chromium], {chromium_tag}), [stable])
-        self.assertEqual(fetch.call_count, 3)
+    def published(self, records, releases):
+        """`releases` maps a tag to (name, draft, prerelease); a tag it lacks is not found."""
+        def fetch(url):
+            tag = url.rsplit('/', 1)[1]
+            if tag not in releases:
+                raise HTTPError(url, 404, 'not found', None, None)
+            name, draft, prerelease = releases[tag]
+            return json.dumps(dict(tag_name=tag, name=name, draft=draft, prerelease=prerelease,
+                                   published_at='2026-12-02T11:00:00Z'))
+
+        with patch.object(self.checker, 'fetch_text', side_effect=fetch):
+            return self.checker.published_brave_records(records, {'160.0.8195.60'})
+
+    def test_a_nightly_or_beta_marked_as_release_is_no_candidate(self):
+        nightly, beta, release = (brave_record('160.0.8195.60', tag)
+                                  for tag in ('v1.104.32', 'v1.103.58', 'v1.102.73'))
+        other = brave_record('160.0.8195.61', 'v1.105.1')
+        for unusable in (('Nightly v1.104.32 (Chromium 160.0.8195.60)', False, False),
+                         (None, False, False), ('Release v1.104.32', True, False)):
+            with self.subTest(unusable=unusable):
+                self.assertEqual(self.published([release, beta, nightly, other], {
+                    'v1.104.32': unusable,
+                    'v1.103.58': ('Beta v1.103.58 (Chromium 160.0.8195.60)', False, False),
+                    'v1.102.73': ('Release v1.102.73 (Chromium 160.0.8195.60)', False, False),
+                    'v1.105.1': ('Release v1.105.1', False, False),
+                }), ([release], []))
+
+    def test_a_prerelease_is_reported_and_no_candidate(self):
+        old, new, newest = (brave_record('160.0.8195.60', tag)
+                            for tag in ('v1.102.71', 'v1.102.73', 'v1.102.74'))
+        name = 'Release v1.102 (Chromium 160.0.8195.60)'
+        self.assertEqual(self.published([old, new, newest], {
+            'v1.102.73': (name, False, True), 'v1.102.74': (name, False, True)}), ([], [newest]))
+        # A final release is still taken; the newer one is only named.
+        self.assertEqual(self.published([old, new], {
+            'v1.102.71': (name, False, False), 'v1.102.73': (name, False, True)}), ([old], [new]))
+        # Nothing older than the final release is of interest.
+        self.assertEqual(self.published([old, new], {
+            'v1.102.71': (name, False, True), 'v1.102.73': (name, False, False)}), ([new], []))
+
+    def test_report_names_a_release_that_is_not_final_yet(self):
+        report = dict(current_chromium='158.0.8127.108', candidates=[], unmatched_cef_heads=[],
+                      brave_not_final_yet=[brave_record('160.0.8195.60', 'v1.102.73')],
+                      current_tooling_matches=True, tooling_changes={})
+        with patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.checker.print_report(report, False)
+        self.assertIn('Brave v1.102.73 for Chromium 160.0.8195.60: not final yet', out.getvalue())
 
     def test_brave_metadata_uses_the_commit_and_actual_chromium_tag(self):
         package = dict(config=dict(projects=dict(chrome=dict(tag='158.0.8127.108'))),
@@ -136,7 +167,7 @@ class CheckUpstreamPinsTest(unittest.TestCase):
             output = Path(tmp) / 'candidate.json'
             with (patch.object(self.checker, 'discover_cef', return_value=[cef]),
                   patch.object(self.checker, 'discover_brave',
-                               return_value=(brave_record('156.0.8078.48', 'v1.99.52'), [brave])),
+                               return_value=(brave_record('156.0.8078.48', 'v1.99.52'), [brave], [])),
                   patch.object(self.checker, 'resolve_chromium_revision',
                                return_value='c' * 40) as resolve,
                   patch.object(self.checker, 'print_report'),

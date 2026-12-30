@@ -26,6 +26,7 @@
 #include "base/json/json_reader.h"
 #include "base/run_loop.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/test/run_until.h"
 #include "base/test/test_future.h"
 #include "base/unguessable_token.h"
 #include "brave/alloy/guest/integration/integration_client.h"
@@ -341,6 +342,25 @@ class GuestJoinedFilesTest : public ChromeRenderViewHostTestHarness {
     files.clear(); request = nullptr;
     return result.Take();
   }
+  // What a guest can send that keeps none of its own rules: no Cap checks this.
+  // Returns the status the native side gets, and "asked" if the app was called.
+  std::string Forge(const std::string& capability, const std::string& operation, base::DictValue details = {}) {
+    details.Set("operation", operation); details.Set("capability", capability);
+    content::AlloyGuestIntegrationData data; data.details = std::move(details);
+    base::test::TestFuture<Cap::Result> result;
+    auto* original = web_contents()->GetPrimaryMainFrame();
+    content::AlloyGuestIntegration::Get(original)->Request(original,
+        content::AlloyGuestIntegration::Operation::kFileWrite, std::move(data), result.GetCallback());
+    if (!base::test::RunUntil([&] { return result.IsReady() || operations_.IsReady(); })) return "no answer";
+    if (operations_.IsReady()) {
+      operations_.Take()->Fail("aborted");
+      EXPECT_TRUE(result.Wait());
+      return "asked";
+    }
+    const auto reply = result.Take();
+    const auto* status = reply ? reply->details.FindString("status") : nullptr;
+    return status ? *status : "none";
+  }
   std::vector<std::string> Tokens(const Cap::Result& result) {
     std::vector<std::string> tokens;
     auto body = Cap::Body(result);
@@ -498,6 +518,59 @@ TEST_F(GuestJoinedFilesTest, ChildEntryAndOpenWriteKeepOnlyTheirNativeOwnership)
   EXPECT_TRUE(document.AsRenderFrameHostIfValid()); EXPECT_TRUE(root->Admitted());
   EXPECT_EQ((std::vector<std::string>{"completed", "completed", "completed"}), app_endings_);
   ReleaseRoot(root);
+}
+
+TEST_F(GuestJoinedFilesTest, TheAppIsNeverAskedForWhatItsFileDoesNotAllow) {
+  auto read_only = Entry(), write_only = Entry(), open = Entry();
+  read_only.name = "read-only"; read_only.writable = false;
+  write_only.name = "write-only"; write_only.readable = false;
+  open.name = "open";
+  auto selected = Select({read_only, write_only, open});
+  ASSERT_TRUE(selected); ASSERT_EQ(3u, selected->size());
+  const auto reader = (*selected)[0]->metadata().capability, writer = (*selected)[1]->metadata().capability,
+             both = (*selected)[2]->metadata().capability;
+  const auto with = [](const char* name, auto value) { base::DictValue details; details.Set(name, value); return details; };
+  for (const char* operation : {"open-write", "write", "truncate", "close", "abort", "remove", "child-entry",
+                                "rename", "move"}) {
+    SCOPED_TRACE(operation);
+    EXPECT_EQ("denied", Forge(reader, operation));
+    EXPECT_EQ("asked", Forge(writer, operation));
+  }
+  for (const char* operation : {"read", "entries", "child-file", "child-directory"}) {
+    SCOPED_TRACE(operation);
+    EXPECT_EQ("denied", Forge(writer, operation));
+    EXPECT_EQ("asked", Forge(reader, operation));
+    EXPECT_EQ("denied", Forge(reader, operation, with("create", true)));
+    EXPECT_EQ("asked", Forge(both, operation, with("create", true)));
+  }
+  EXPECT_EQ("denied", Forge(reader, "permission", with("write", true)));
+  EXPECT_EQ("denied", Forge(writer, "permission", with("write", false)));
+  EXPECT_EQ("asked", Forge(writer, "permission", with("write", true)));
+  EXPECT_EQ("asked", Forge(reader, "stat"));
+  for (const char* operation : {"rename", "move"}) {
+    SCOPED_TRACE(operation);
+    EXPECT_EQ("denied", Forge(both, operation, with("destination", reader)));
+    EXPECT_EQ("asked", Forge(both, operation, with("destination", writer)));
+  }
+  EXPECT_EQ("asked", Forge(both, "resolve", with("destination", reader)));
+  for (const char* operation : {"", "erase", "file-read"}) {
+    SCOPED_TRACE(operation);
+    EXPECT_EQ("denied", Forge(both, operation));
+  }
+}
+
+TEST_F(GuestJoinedFilesTest, TheAppHearsNothingOfARefusedOperation) {
+  auto read_only = Entry(); read_only.writable = false;
+  auto selected = Select({read_only});
+  ASSERT_TRUE(selected);
+  FlushClient();
+  const auto before = app_endings_;
+  // As one that the user takes part in, whose answers normally give a receipt.
+  base::DictValue details; details.Set("interaction", true);
+  EXPECT_EQ("denied", Forge(selected->front()->metadata().capability, "remove", std::move(details)));
+  sink_->Event(owner_, "fullscreen-changed", R"({"generation":"5","fullscreen":false})");
+  ASSERT_TRUE(barrier_.WaitAndClear());
+  EXPECT_EQ(before, app_endings_);
 }
 
 struct PickerRegistration {

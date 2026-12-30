@@ -20,6 +20,7 @@
 #include "base/unguessable_token.h"
 #include "base/strings/string_number_conversions.h"
 #include "brave/alloy/guest/integration/clipboard.h"
+#include "brave/alloy/guest/integration/file_access.h"
 #include "cef/include/cef_api_hash.h"
 #include "cef/libcef/common/api_version_util.h"
 
@@ -678,6 +679,17 @@ class FileOperation final : public AlloyGuestFileOperation {
   IMPLEMENT_REFCOUNTING(FileOperation);
 };
 
+// The guest refuses the same, but somebody can have taken it over, and the app
+// would do this with its own rights. Runs where the app answers for its files.
+bool AppAllowsOperation(const std::shared_ptr<Request>& request) {
+  const auto operation = String(request->details, "operation");
+  const auto access = RequiredFileAccess(operation, request->details->GetBool("write"),
+                                         request->details->GetBool("create"));
+  return access && (!access->read || request->file->CanRead()) &&
+      (!access->write || request->file->CanWrite()) &&
+      (!request->destination || !ChangesDestination(operation) || request->destination->CanWrite());
+}
+
 class FilesContext final : public ExtensionClientState {
  public:
   struct Record { Owner owner; CefRefPtr<AlloyGuestFile> file; };
@@ -910,6 +922,11 @@ class State final : public ExtensionSink, public std::enable_shared_from_this<St
       requests_.emplace(id, request);
       tasks_.push_back([this, request] {
         if (!request->active) return;
+        if (request->kind.starts_with("file-") && !AppAllowsOperation(request)) {
+          CefRefPtr<FileOperation> refused = new FileOperation(request);
+          refused->Fail("denied");
+          return;
+        }
         request->announced = true;
         if (request->kind == "select-files" || request->kind == "download")
           handler_->OnFileSelection(new FileSelection(request));
